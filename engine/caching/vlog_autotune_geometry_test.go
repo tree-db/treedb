@@ -125,12 +125,12 @@ func TestApplyValueLogDictProfileForClass_PersistsGeometryBoundedK(t *testing.T)
 
 	store := &geometryRecordingDictStore{}
 	db := &DB{
-		dictStore:                store,
 		valueLogAutoPolicy:       uint8(vlogAutoBalanced),
 		valueLogBlockCodec:       valuelog.BlockCodecZSTD,
 		valueLogBlockTargetBytes: 16384,
 		valueLogDictMaxK:         128,
 	}
+	db.storeDictStore(store)
 	db.valueLogDictTrainerByClass[vlogDictClassSingleValue] = tr
 	db.applyValueLogDictProfileForClass(vlogDictClassSingleValue)
 
@@ -277,12 +277,12 @@ func TestApplyValueLogDictProfileForClass_SameHashDowngradesToK1(t *testing.T) {
 	})
 
 	db := &DB{
-		dictStore:                store,
 		valueLogAutoPolicy:       uint8(vlogAutoBalanced),
 		valueLogBlockCodec:       valuelog.BlockCodecZSTD,
 		valueLogBlockTargetBytes: 16384,
 		valueLogDictMaxK:         128,
 	}
+	db.storeDictStore(store)
 	db.valueLogDictTrainerByClass[vlogDictClassSingleValue] = tr
 	db.valueLogDictLastAppliedDictHashByClass[vlogDictClassSingleValue].Store(dictHash)
 	db.valueLogDictLastAppliedDictIDByClass[vlogDictClassSingleValue].Store(dictID)
@@ -317,12 +317,12 @@ func TestApplyValueLogDictProfileForClass_SameHashDowngradesToK1(t *testing.T) {
 	}
 	// Fresh reopen restoring persisted K=1 must also keep K=1.
 	reopened := &DB{
-		dictStore:                store,
 		valueLogAutoPolicy:       uint8(vlogAutoBalanced),
 		valueLogBlockCodec:       valuelog.BlockCodecZSTD,
 		valueLogBlockTargetBytes: 16384,
 		valueLogDictMaxK:         128,
 	}
+	reopened.storeDictStore(store)
 	if restored := reopened.valueLogDictK(dictID); restored != 1 {
 		t.Fatalf("reopened valueLogDictK=%d want 1", restored)
 	} else if got := reopened.chooseValueLogDictWriteK(restored, 128, 128*256); got != 1 {
@@ -335,12 +335,12 @@ func TestChooseValueLogDictWriteK_ReopenPreservesPersistedBoundedK(t *testing.T)
 	store := &geometryRecordingDictStore{dictID: dictID, currentID: dictID, k: 8}
 	// Simulate freshly reopened DB with no in-memory valueLogAutotuneLastProfile.
 	reopened := &DB{
-		dictStore:                store,
 		valueLogAutoPolicy:       uint8(vlogAutoBalanced),
 		valueLogBlockCodec:       valuelog.BlockCodecZSTD,
 		valueLogBlockTargetBytes: 16384,
 		valueLogDictMaxK:         128,
 	}
+	reopened.storeDictStore(store)
 	restoredK := reopened.valueLogDictK(dictID)
 	if restoredK != 8 {
 		t.Fatalf("valueLogDictK=%d want 8", restoredK)
@@ -358,12 +358,12 @@ func TestDictMixedSizeFrameBoundaries(t *testing.T) {
 	const dictID = uint64(42)
 	store := &geometryRecordingDictStore{dictID: dictID, currentID: dictID, k: 8}
 	db := &DB{
-		dictStore:                store,
 		valueLogCompressionMode:  uint8(vlogCompressionDict),
 		valueLogAutoPolicy:       uint8(vlogAutoBalanced),
 		valueLogBlockTargetBytes: 16 << 10,
 		valueLogDictMaxK:         128,
 	}
+	db.storeDictStore(store)
 	baseK := db.valueLogDictK(dictID)
 	l := &lane{}
 	rawLimit := db.valueLogBlockRawLimit(l, vlogWriteDict, valuelog.BlockCodecZSTD, false)
@@ -527,7 +527,6 @@ func TestDictWrite_DisableJournalAndNoBlockKMetricPollution(t *testing.T) {
 
 			store := &geometryRecordingDictStore{dictID: dictID, dictBytes: dictBytes, currentID: dictID, k: 1}
 			db := &DB{
-				dictStore:                store,
 				closeCh:                  make(chan struct{}),
 				disableJournal:           true,
 				valueLogCompressionMode:  uint8(vlogCompressionDict),
@@ -538,6 +537,7 @@ func TestDictWrite_DisableJournalAndNoBlockKMetricPollution(t *testing.T) {
 				valueLogThreshold:        1,
 				lanes:                    []lane{{id: 0, vlog: w}},
 			}
+			db.storeDictStore(store)
 			t.Cleanup(func() { close(db.closeCh); db.wg.Wait() })
 			db.dictCurrentCached.Store(dictID)
 			db.valueLogDictLastAppliedDictID.Store(dictID)

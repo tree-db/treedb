@@ -150,7 +150,7 @@ func TestCOWDictionaryTwoLiveIteratorsDefaultBudget(t *testing.T) {
 func cowIteratorDictionaryPointers(t *testing.T) (*DB, [2][]byte, [2]uint64) {
 	t.Helper()
 	db, _, _ := cowSuccessorDictionaryLeafFixture(t)
-	store := db.dictStore.(*dictdb.Store)
+	store := db.loadDictStore().(*dictdb.Store)
 	var wants [2][]byte
 	var ids [2]uint64
 	for d := range ids {

@@ -37,7 +37,7 @@ func (db *DB) CaptureNativeSemanticState(owner *transactionowner.Owner) (*Native
 		lease.Close()
 		return nil, backenddb.ErrClosed
 	}
-	provider, _ := db.dictStore.(cowDictionaryReadProvider)
+	provider, _ := db.loadDictStore().(cowDictionaryReadProvider)
 	return &NativeSemanticCapture{cache: db.cow, cut: cut, leaseStorage: lease, dictionary: provider}, nil
 }
 
@@ -420,7 +420,7 @@ func (c *cowReadCut) dictionaryProvider() cowDictionaryReadProvider {
 	if c == nil || c.cache == nil || c.cache.ownerDB == nil {
 		return nil
 	}
-	provider, _ := c.cache.ownerDB.dictStore.(cowDictionaryReadProvider)
+	provider, _ := c.cache.ownerDB.loadDictStore().(cowDictionaryReadProvider)
 	return provider
 }
 

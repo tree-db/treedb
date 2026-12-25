@@ -172,7 +172,7 @@ func (tx *nativeConditionalTxn) NativeEntriesAtRootAdmitted(root uint64, keys []
 	if len(keys) == 0 {
 		return nil
 	}
-	provider, _ := tx.db.dictStore.(cowDictionaryReadProvider)
+	provider, _ := tx.db.loadDictStore().(cowDictionaryReadProvider)
 	_, err := tx.snap.cowCut.basis.nativeEntriesAtRootWithAdmit(tx.db.cow, provider, root, keys, dst, found, true, nil, admitOutput)
 	return err
 }

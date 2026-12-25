@@ -155,10 +155,10 @@ func TestCOWDictionaryLeafColdCacheAdmissionAndPolicy(t *testing.T) {
 			// existing verified bytes under the same fixed cache policy.
 			db.cow.closePhysicalReader()
 			refusal := errors.New("cold dictionary definition refused")
-			db.dictStore = cowDictionaryLeafAdmissionStore{DictStore: store, prepare: func(uint64, valuelog.COWReadLimits, int, func(dictdb.DictionaryReadAllocationSizes) (func(), error)) (*dictdb.DictionaryReadDefinition, error) {
+			restore := swapDictStoreForTest(db, cowDictionaryLeafAdmissionStore{DictStore: store, prepare: func(uint64, valuelog.COWReadLimits, int, func(dictdb.DictionaryReadAllocationSizes) (func(), error)) (*dictdb.DictionaryReadDefinition, error) {
 				return nil, refusal
-			}}
-			defer func() { db.dictStore = store }()
+			}})
+			defer restore()
 			if got, err := read(); err != nil || !bytes.Equal(got, want) {
 				t.Fatalf("verified dictionary page required a retired decoder: %q %v", got, err)
 			}
@@ -181,7 +181,7 @@ func TestCOWDictionaryLeafColdCacheAdmissionAndPolicy(t *testing.T) {
 			if !errors.Is(err, refusal) {
 				t.Fatalf("alternate limits bypassed dictionary definition policy: %v", err)
 			}
-			db.dictStore = store
+			restore()
 			// The verified cache remains subordinate to inspection, even after
 			// successful full-record CRC and normal tree page validation.
 			var version [1]byte
@@ -219,11 +219,10 @@ func TestCOWDictionaryLeafCapableAdmissionRefundsFreshBasis(t *testing.T) {
 	if basis.reader != nil {
 		t.Fatal("fixture must begin with fresh basis traversal")
 	}
-	store := db.dictStore
-	defer func() { db.dictStore = store }()
+	store := db.loadDictStore()
 	provider := store.(cowDictionaryReadProvider)
 	refusals, captures, unlockedRetry := 0, 0, false
-	db.dictStore = cowDictionaryLeafAdmissionStore{DictStore: store, prepare: func(id uint64, limits valuelog.COWReadLimits, maxResources int, admit func(dictdb.DictionaryReadAllocationSizes) (func(), error)) (*dictdb.DictionaryReadDefinition, error) {
+	restore := swapDictStoreForTest(db, cowDictionaryLeafAdmissionStore{DictStore: store, prepare: func(id uint64, limits valuelog.COWReadLimits, maxResources int, admit func(dictdb.DictionaryReadAllocationSizes) (func(), error)) (*dictdb.DictionaryReadDefinition, error) {
 		// Initial decode legitimately holds basis.readMu. A subsequent local
 		// materializer also refuses while that fresh owner survives. Only its
 		// existing refund permits this real provider's final capture to proceed.
@@ -247,7 +246,8 @@ func TestCOWDictionaryLeafCapableAdmissionRefundsFreshBasis(t *testing.T) {
 		unlockedRetry = locked
 		captures++
 		return provider.PrepareDictionaryReadDefinition(id, limits, maxResources, admit)
-	}}
+	}})
+	defer restore()
 	refs, views := cut.refs.Load(), db.COWMemoryStats().Views
 	got, err := db.GetAppend([]byte("a000"), []byte("prefix:"))
 	if err != nil || !bytes.Equal(got, append([]byte("prefix:"), want...)) {

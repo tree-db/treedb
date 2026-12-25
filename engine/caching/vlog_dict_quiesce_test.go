@@ -29,10 +29,10 @@ func TestQuiesceValueLogDictTrainingDetachesAndPreventsRestart(t *testing.T) {
 		t.Fatal("NewTrainer returned nil")
 	}
 	database := &DB{
-		dictStore:           quiesceValueLogDictStore{},
 		valueLogDictTrain:   compression.TrainConfig{TrainBytes: 1 << 20},
 		valueLogDictTrainer: trainer,
 	}
+	database.storeDictStore(quiesceValueLogDictStore{})
 	database.valueLogDictTrainerByClass[vlogDictClassSingleValue] = trainer
 	if !database.valueLogDictTrainingEnabled() {
 		t.Fatal("test DB did not enable dictionary training")

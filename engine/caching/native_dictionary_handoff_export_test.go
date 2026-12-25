@@ -239,7 +239,7 @@ func CheckNativeDictionaryHandoffForTest(db *DB, capture backenddb.NativeSemanti
 	// Bind the persisted definition's SHA-256 directly from maindb's
 	// SystemRootPageID before entering maintenance.
 	resultErr = func() error {
-		dictBytes, err := db.dictStore.GetDictBytes(context.Background(), dictID)
+		dictBytes, err := db.loadDictStore().GetDictBytes(context.Background(), dictID)
 		if err != nil {
 			return err
 		}
@@ -345,7 +345,7 @@ func CheckNativeDictionaryHandoffForTest(db *DB, capture backenddb.NativeSemanti
 		if !afterShape.Compressed || afterShape.DictID != dictID || afterShape.Codec != valuelog.BlockCodecNone {
 			return fmt.Errorf("actual AFTER SYSTEM dictionary shape: compressed=%t dictionaryMatches=%t codec=%d", afterShape.Compressed, afterShape.DictID == dictID, afterShape.Codec)
 		}
-		store := db.dictStore.(*dictdb.Store)
+		store := db.loadDictStore().(*dictdb.Store)
 		definition, err := store.GetDictBytes(context.Background(), dictID)
 		if err != nil || len(definition) == 0 {
 			return errors.Join(errors.New("persisted dictionary definition unavailable"), err)

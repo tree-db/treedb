@@ -52,7 +52,7 @@ func (db *DB) prepareCOWMaintenanceLeaves() (*cowMaintenanceLeafScope, error) {
 		return nil, err
 	}
 	s := &cowMaintenanceLeafScope{cache: c, entries: make([]cowMaintenanceDictionaryEntry, n), lease: lease}
-	s.provider, _ = db.dictStore.(cowMaintenanceDictionaryProvider)
+	s.provider, _ = db.loadDictStore().(cowMaintenanceDictionaryProvider)
 	s.cleanup.Work = s
 	return s, nil
 }

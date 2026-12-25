@@ -474,7 +474,7 @@ func TestCOWNativeDictionaryCacheBidirectionalPolicyAndConstruction(t *testing.T
 	// capture envelope. Reopening the real store starts its next append file;
 	// the target dictionary and producer credit are never fabricated.
 	db.cow.closePhysicalReader()
-	if err := db.dictStore.(*dictdb.Store).Close(); err != nil {
+	if err := db.loadDictStore().(*dictdb.Store).Close(); err != nil {
 		t.Fatal(err)
 	}
 	store, err := dictdb.Open(filepath.Join(filepath.Dir(db.dir), "dictdb"), backenddb.Options{ChunkSize: 64 << 10})
@@ -488,7 +488,7 @@ func TestCOWNativeDictionaryCacheBidirectionalPolicyAndConstruction(t *testing.T
 	}
 	db.SetDictStore(store)
 	basis := db.cow.cut.basis
-	original := db.dictStore
+	original := db.loadDictStore()
 	provider := original.(cowDictionaryReadProvider)
 	independent := cowCacheDictionaryRead{provider: provider, cache: db.cow}
 	native := valuelog.COWReadLimits{MaxRecordBytes: 512 << 20, MaxRawBytes: 512 << 20, MaxValueBytes: 512 << 20}

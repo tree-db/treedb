@@ -618,7 +618,7 @@ func (s *Snapshot) cowWorkspacePhysicalSuccessorLocked(w *cowReadWorkspace, star
 	}
 	point.leafGen++
 	var independent *cowCacheDictionaryRead
-	if provider, ok := s.db.dictStore.(cowDictionaryReadProvider); ok {
+	if provider, ok := s.db.loadDictStore().(cowDictionaryReadProvider); ok {
 		definition := cowCacheDictionaryRead{provider: provider, cache: s.cowCache}
 		independent = &definition
 	}

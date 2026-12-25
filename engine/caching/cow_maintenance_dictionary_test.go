@@ -114,7 +114,7 @@ func cowMaintenanceActualShape(t *testing.T, snapshot *backenddb.Snapshot, ptr p
 func TestCOWMaintenanceDictionaryPairedSidesAndRefund(t *testing.T) {
 	db, want, ptr := cowSuccessorDictionaryLeafFixture(t)
 	c := db.cow
-	provider, ok := db.dictStore.(cowDictionaryReadProvider)
+	provider, ok := db.loadDictStore().(cowDictionaryReadProvider)
 	if !ok {
 		t.Fatal("fixture lacks original supported dictionary reader")
 	}
@@ -126,7 +126,7 @@ func TestCOWMaintenanceDictionaryPairedSidesAndRefund(t *testing.T) {
 	before := c.maintenance.Stats()
 	ordinary := c.budget.Stats()
 	s, after := cowMaintenanceDictionaryPair(t, db)
-	p := &cowMaintenanceProviderControl{store: db.dictStore.(*dictdb.Store), cache: c}
+	p := &cowMaintenanceProviderControl{store: db.loadDictStore().(*dictdb.Store), cache: c}
 	s.provider = p
 	if !s.MatchesNativeMaintenanceSnapshots(s.before, s.after) || s.MatchesNativeMaintenanceSnapshots(s.after, s.before) {
 		t.Fatal("scope did not bind exact ordered pair")
@@ -196,7 +196,7 @@ func TestCOWMaintenanceDictionaryAfterOnlyFile(t *testing.T) {
 		}
 	}()
 	shape := cowMaintenanceActualShape(t, before.snapshot, originalPtr, c.maintenance.Limits().MaxInFlightBytes)
-	store := db.dictStore.(*dictdb.Store)
+	store := db.loadDictStore().(*dictdb.Store)
 	definition, err := store.GetDictBytes(context.Background(), shape.DictID)
 	if err != nil {
 		t.Fatal(err)
@@ -272,7 +272,7 @@ func TestCOWMaintenanceDictionaryRefusalAndUnwind(t *testing.T) {
 			c := db.cow
 			before := c.maintenance.Stats()
 			s, after := cowMaintenanceDictionaryPair(t, db)
-			p := &cowMaintenanceProviderControl{store: db.dictStore.(*dictdb.Store), cache: c, mode: mode, wrongBytes: mode == "wrong_definition"}
+			p := &cowMaintenanceProviderControl{store: db.loadDictStore().(*dictdb.Store), cache: c, mode: mode, wrongBytes: mode == "wrong_definition"}
 			s.provider = p
 			shape := cowMaintenanceActualShape(t, s.before, ptr, c.maintenance.Limits().MaxInFlightBytes)
 			if mode == "shape" {
@@ -347,7 +347,7 @@ func TestCOWMaintenanceDictionaryDistinctBoundAndOriginalPair(t *testing.T) {
 	db, _, ptr := cowSuccessorDictionaryLeafFixture(t)
 	s, after := cowMaintenanceDictionaryPair(t, db)
 	defer cowFinishMaintenancePair(t, db, &s, after)
-	store := db.dictStore.(*dictdb.Store)
+	store := db.loadDictStore().(*dictdb.Store)
 	p := &cowMaintenanceProviderControl{store: store, cache: db.cow}
 	s.provider = p
 	shape := cowMaintenanceActualShape(t, s.before, ptr, db.cow.maintenance.Limits().MaxInFlightBytes)
@@ -464,7 +464,7 @@ func TestCOWMaintenanceDictionaryFailedCompletionKeepsOriginalDebt(t *testing.T)
 	db, _, ptr := cowSuccessorDictionaryLeafFixture(t)
 	s, after := cowMaintenanceDictionaryPair(t, db)
 	c := db.cow
-	s.provider = &cowMaintenanceProviderControl{store: db.dictStore.(*dictdb.Store), cache: c, mode: "missing_completion"}
+	s.provider = &cowMaintenanceProviderControl{store: db.loadDictStore().(*dictdb.Store), cache: c, mode: "missing_completion"}
 	shape := cowMaintenanceActualShape(t, s.before, ptr, c.maintenance.Limits().MaxInFlightBytes)
 	var dst [page.PageSize]byte
 	if _, err := s.ReadNativeMaintenanceDictionaryLeaf(s.before, ptr, shape, dst[:]); err != nil {
@@ -510,10 +510,10 @@ func TestCOWMaintenanceDictionaryInstallUnwindKeepsOpeningCut(t *testing.T) {
 			c.cut.semanticRootSet = state
 			opening := c.cut
 			c.writerMu.Unlock()
-			original := db.dictStore
-			defer func() { db.dictStore = original }()
+			original := db.loadDictStore()
 			p := &cowMaintenanceProviderControl{store: original.(*dictdb.Store), cache: c, mode: mode}
-			db.dictStore = &cowMaintenanceControlStore{DictStore: original, cowMaintenanceProviderControl: p}
+			restore := swapDictStoreForTest(db, &cowMaintenanceControlStore{DictStore: original, cowMaintenanceProviderControl: p})
+			defer restore()
 			before := c.maintenance.Stats()
 			panicked := false
 			done := make(chan struct{})
@@ -527,7 +527,7 @@ func TestCOWMaintenanceDictionaryInstallUnwindKeepsOpeningCut(t *testing.T) {
 				}
 			}()
 			<-done
-			db.dictStore = original
+			restore()
 			if err := db.joinSemanticCleanupFrontier(); err != nil {
 				t.Fatal(err)
 			}

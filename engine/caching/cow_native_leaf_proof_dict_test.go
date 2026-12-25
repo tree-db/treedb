@@ -103,7 +103,7 @@ func verifyNativeEntryAtRootDictionaryPolicy(t *testing.T, db *DB, backend *back
 	refusal := errors.New("canonical policy definition refused")
 	providerCalls := 0
 	refusingProvider := cowDictionaryLeafAdmissionStore{
-		DictStore: db.dictStore,
+		DictStore: db.loadDictStore(),
 		prepare: func(_ uint64, _ valuelog.COWReadLimits, _ int, _ func(dictdb.DictionaryReadAllocationSizes) (func(), error)) (*dictdb.DictionaryReadDefinition, error) {
 			providerCalls++
 			return nil, refusal

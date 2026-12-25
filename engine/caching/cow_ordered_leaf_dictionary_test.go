@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"unsafe"
@@ -480,13 +481,27 @@ func TestCOWSuccessorFreshDictionaryLaneRefundsBeforeLocalTraversal(t *testing.T
 	}
 }
 
+// swapDictStoreForTest atomically swaps db.dictStore so white-box tests
+// injecting a dictionary store wrapper do not race with valueLogDictLoop or
+// concurrent readers.
+func swapDictStoreForTest(db *DB, store DictStore) (restore func()) {
+	prev := db.loadDictStore()
+	db.storeDictStore(store)
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			db.storeDictStore(prev)
+		})
+	}
+}
+
 func TestCOWPublicPointFreshDictionaryRefundsBeforeLocalAdmission(t *testing.T) {
 	db, want, pointer := cowSuccessorDictionaryLeafFixture(t)
 	cowCapturePendingLeafDictionary(t, db, pointer, want)
 	// Keep the captured-only provider handoff/refund contract explicit.
-	store := db.dictStore
-	defer func() { db.dictStore = store }()
-	db.dictStore = cowCapturedDictionaryOnlyStore{store}
+	store := db.loadDictStore()
+	restore := swapDictStoreForTest(db, cowCapturedDictionaryOnlyStore{store})
+	defer restore()
 	cowAssertFreshPointHandoffRefundsBeforeLocalAdmission(t, db, []byte("a000"), want, false)
 }
 
@@ -496,9 +511,9 @@ func TestCOWSuccessorDictionaryHandoffKeepsWarmTraversal(t *testing.T) {
 			db, want, pointer := cowSuccessorDictionaryLeafFixture(t)
 			cowCapturePendingLeafDictionary(t, db, pointer, want)
 			// Keep the captured-only provider handoff/refund contract explicit.
-			store := db.dictStore
-			defer func() { db.dictStore = store }()
-			db.dictStore = cowCapturedDictionaryOnlyStore{store}
+			store := db.loadDictStore()
+			restore := swapDictStoreForTest(db, cowCapturedDictionaryOnlyStore{store})
+			defer restore()
 			cowAssertSuccessorHandoffKeepsWarmOwner(t, db, []byte("a000"), []byte("a001"), want, busy)
 		})
 	}
@@ -517,7 +532,7 @@ func cowCapturePendingLeafDictionary(t *testing.T, db *DB, pointer page.LeafLogP
 	if err != nil || shape.DictID == 0 {
 		t.Fatalf("pending dictionary shape: %+v %v", shape, err)
 	}
-	store := db.dictStore.(*dictdb.Store)
+	store := db.loadDictStore().(*dictdb.Store)
 	if err := store.SetCurrent(context.Background(), shape.DictID); err != nil {
 		t.Fatal(err)
 	}

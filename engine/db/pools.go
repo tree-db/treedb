@@ -525,9 +525,10 @@ type indexGhostManager struct {
 	deferredTail   *indexGen
 	deferredLen    int
 	nextSeq        uint64
+	loopRunning    bool
 	scavengeCh     chan struct{}
 	stopCh         chan struct{}
-	doneCh         chan struct{}
+	wg             sync.WaitGroup
 	stopOnce       sync.Once
 }
 
@@ -586,39 +587,115 @@ func (m *indexGhostManager) closeOriginalGeneration(gen *indexGen) (*retainedall
 }
 
 func (m *indexGhostManager) start(db *DB) {
+	m.mu.Lock()
 	m.db = db
 	m.scavengeCh = make(chan struct{}, 1)
 	m.stopCh = make(chan struct{})
-	m.doneCh = make(chan struct{})
-	go m.loop()
+	if !m.stopped && (len(m.ghosts) > 0 || m.deferredLen > 0) {
+		m.ensureLoopLocked()
+	}
+	m.mu.Unlock()
+}
+
+func (m *indexGhostManager) ensureLoopLocked() {
+	if m.stopped || m.stopCh == nil || m.loopRunning {
+		return
+	}
+	m.loopRunning = true
+	m.wg.Add(1)
+	go m.loop(m.stopCh, m.scavengeCh)
 }
 
 func (m *indexGhostManager) signalScavenge() {
 	m.mu.Lock()
-	ch := m.scavengeCh
+	if !m.stopped && m.scavengeCh != nil && (len(m.ghosts) > 0 || m.deferredLen > 0 || m.loopRunning) {
+		m.signalScavengeLocked()
+	}
 	m.mu.Unlock()
-	if ch == nil {
-		return
-	}
-	select {
-	case ch <- struct{}{}:
-	default:
-	}
 }
 
-func (m *indexGhostManager) loop() {
-	defer close(m.doneCh)
-	ticker := time.NewTicker(1 * time.Second)
-	defer ticker.Stop()
+func (m *indexGhostManager) loop(stopCh <-chan struct{}, scavengeCh chan struct{}) {
+	defer m.wg.Done()
+
+	var timer *time.Timer
+	var timerC <-chan time.Time
+	stopTimer := func() {
+		if timer == nil {
+			return
+		}
+		if !timer.Stop() {
+			select {
+			case <-timer.C:
+			default:
+			}
+		}
+		timerC = nil
+	}
+	armTimer := func(d time.Duration) {
+		if d <= 0 {
+			d = time.Second
+		}
+		if timer == nil {
+			timer = time.NewTimer(d)
+		} else {
+			stopTimer()
+			timer.Reset(d)
+		}
+		timerC = timer.C
+	}
+	defer stopTimer()
 
 	for {
 		select {
-		case <-m.stopCh:
+		case <-stopCh:
+			m.mu.Lock()
+			m.loopRunning = false
+			m.mu.Unlock()
 			return
-		case <-m.scavengeCh:
-			m.scavenge(defaultIndexGhostMaxAge)
-		case <-ticker.C:
-			m.scavenge(defaultIndexGhostMaxAge)
+		default:
+		}
+		select {
+		case <-scavengeCh:
+		default:
+		}
+
+		m.scavenge(defaultIndexGhostMaxAge)
+
+		m.mu.Lock()
+		if m.stopped {
+			m.loopRunning = false
+			m.mu.Unlock()
+			return
+		}
+		if len(m.ghosts) == 0 && m.deferredLen == 0 && !m.disposing {
+			stopTimer()
+			hasSignal := false
+			select {
+			case <-scavengeCh:
+				hasSignal = true
+			default:
+			}
+			if !hasSignal && len(m.ghosts) == 0 && m.deferredLen == 0 && !m.disposing {
+				m.loopRunning = false
+				m.mu.Unlock()
+				return
+			}
+			m.mu.Unlock()
+			continue
+		}
+		m.mu.Unlock()
+
+		armTimer(time.Second)
+		select {
+		case <-stopCh:
+			m.mu.Lock()
+			m.loopRunning = false
+			m.mu.Unlock()
+			return
+		case <-scavengeCh:
+			stopTimer()
+		case <-timerC:
+			timerC = nil
 		}
 	}
 }
@@ -740,11 +817,13 @@ func (m *indexGhostManager) flushDeferredLocked() {
 }
 
 func (m *indexGhostManager) signalScavengeLocked() {
-	if ch := m.scavengeCh; ch != nil {
-		select {
-		case ch <- struct{}{}:
-		default:
-		}
+	if m.stopped || m.scavengeCh == nil {
+		return
+	}
+	m.ensureLoopLocked()
+	select {
+	case m.scavengeCh <- struct{}{}:
+	default:
 	}
 }
 
@@ -810,6 +889,9 @@ func (m *indexGhostManager) addWithDrain(gen *indexGen, allowWait bool) (*retain
 		return nil, 0, nil
 	}
 	needsScavenge := m.needsScavengeLocked(time.Now(), defaultIndexGhostMaxAge, defaultIndexGhostMaxCount, defaultIndexGhostMaxBytes)
+	if !needsScavenge && (len(m.ghosts) > 0 || m.deferredLen > 0) {
+		m.signalScavengeLocked()
+	}
 	m.mu.Unlock()
 	// Release retirementMu before any acquisition drain so synchronous drains
 	// never block callbacks holding active acquisition phases.
@@ -927,6 +1009,9 @@ func (m *indexGhostManager) closeOverflowDeferredBatch(ownerDB *DB, drainCutoffS
 	}
 	m.disposing = false
 	m.flushDeferredLocked()
+	if len(m.ghosts) > 0 || m.deferredLen > 0 {
+		m.ensureLoopLocked()
+	}
 	if m.hasUnpinnedDeferredLocked() || m.needsScavengeLocked(time.Now(), 0, 0, 0) {
 		m.signalScavengeLocked()
 	}
@@ -958,6 +1043,9 @@ func (m *indexGhostManager) scavengeWithCaps(maxAge time.Duration, maxCount int,
 		hadDeferredRemain = m.hasUnpinnedDeferredLocked()
 		now = time.Now()
 		if !hadDeferredRemain && (len(m.ghosts) == 0 || !m.needsScavengeLocked(now, maxAge, maxCount, maxBytes)) {
+			if len(m.ghosts) > 0 || m.deferredLen > 0 {
+				m.ensureLoopLocked()
+			}
 			m.mu.Unlock()
 			m.retirementMu.Unlock()
 			return
@@ -975,6 +1063,9 @@ func (m *indexGhostManager) scavengeWithCaps(maxAge time.Duration, maxCount int,
 		hadDeferredRemain = m.hasUnpinnedDeferredLocked()
 		now = time.Now()
 		if !hadDeferredRemain && (len(m.ghosts) == 0 || !m.needsScavengeLocked(now, maxAge, maxCount, maxBytes)) {
+			if len(m.ghosts) > 0 || m.deferredLen > 0 {
+				m.ensureLoopLocked()
+			}
 			m.mu.Unlock()
 			return
 		}
@@ -1128,6 +1219,9 @@ func (m *indexGhostManager) scavengeWithCaps(maxAge time.Duration, maxCount int,
 	m.mu.Lock()
 	m.disposing = false
 	m.flushDeferredLocked()
+	if len(m.ghosts) > 0 || m.deferredLen > 0 {
+		m.ensureLoopLocked()
+	}
 	stillNeedsScavenge := m.hasUnpinnedDeferredLocked() || m.needsScavengeLocked(now, maxAge, maxCount, maxBytes)
 	if stillNeedsScavenge {
 		m.signalScavengeLocked()
@@ -1137,14 +1231,14 @@ func (m *indexGhostManager) scavengeWithCaps(maxAge time.Duration, maxCount int,
 }
 
 func (m *indexGhostManager) stopWithCompletionV6() (*retainedalloc.Owner, uint64) {
+	m.mu.Lock()
+	m.stopped = true
 	stopCh := m.stopCh
-	doneCh := m.doneCh
 	if stopCh != nil {
 		m.stopOnce.Do(func() { close(stopCh) })
 	}
-	if doneCh != nil {
-		<-doneCh
-	}
+	m.mu.Unlock()
+	m.wg.Wait()
 	return m.closeAllWithCompletionV6()
 }
 
@@ -1153,6 +1247,7 @@ func (m *indexGhostManager) closeAllWithCompletionV6() (*retainedalloc.Owner, ui
 	m.mu.Lock()
 	m.stopped = true
 	m.disposing = false
+	m.loopRunning = false
 	original := m.ghosts
 	m.ghosts = nil
 	deferredHead := m.deferredHead
@@ -1183,7 +1278,7 @@ func (m *indexGhostManager) closeAllWithCompletionV6() (*retainedalloc.Owner, ui
 	m.mu.Lock()
 	owner, charge := m.metadata, m.ghostCharge+m.metadataCharge
 	m.metadata, m.ghostCharge, m.metadataCharge = nil, 0, 0
-	m.scavengeCh, m.stopCh, m.doneCh = nil, nil, nil
+	m.scavengeCh, m.stopCh = nil, nil
 	m.db = nil
 	m.mu.Unlock()
 	m.retirementMu.Unlock()

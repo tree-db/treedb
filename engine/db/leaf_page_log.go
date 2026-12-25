@@ -349,8 +349,14 @@ func (l *leafPageLogWithRecordLengthHints) appendLeafPage(leafPage []byte, noDic
 		if !l.skipReadCache {
 			l.db.storeLeafPageReadCache(ptr, leafPage)
 		}
-		if provider, ok := l.inner.(leafPageLogRecordLengthProvider); ok {
-			l.db.noteLeafGenerationRecordLengthRaw(ptr.FileID, ptr.Offset, provider.LastLeafPageRecordLength())
+		if !l.syncInnerWriterObserver() {
+			recordLen := ptr.RecordLength()
+			if recordLen == 0 {
+				if provider, ok := l.inner.(leafPageLogRecordLengthProvider); ok {
+					recordLen = provider.LastLeafPageRecordLength()
+				}
+			}
+			l.db.noteLeafGenerationRecordLengthFromLeafPtr(ptr, recordLen)
 		}
 	}
 	return ptr, nil
@@ -713,18 +719,19 @@ func (l *leafPageLogWithRecordLengthHints) AppendPreparedLeafPageChildRefs(leafP
 		if len(out) != len(leafPages) {
 			return nil, fmt.Errorf("leaf page prepared child-ref batch returned %d refs for %d leaf pages", len(out), len(leafPages))
 		}
+		ptrs := make([]page.LeafLogPtr, len(out))
 		for i, ref := range out {
 			if !ref.IsLeafLog() {
 				return nil, fmt.Errorf("leaf page prepared child-ref batch returned non-leaf-log ref at %d", i)
 			}
-			out[i].Log = ref.Log.WithKnownNoValuePtrs(leafPageHasKnownNoValuePtrs(leafPages[i]))
-			l.noteLeafPagePointer(leafPages[i], out[i].Log)
+			stamped := ref.Log.WithKnownNoValuePtrs(leafPageHasKnownNoValuePtrs(leafPages[i]))
+			out[i].Log = stamped
+			ptrs[i] = stamped
+		}
+		if err := l.noteLeafPageBatchPointers(leafPages, ptrs); err != nil {
+			return nil, err
 		}
 		if durabilitycut.Enabled() {
-			ptrs := make([]page.LeafLogPtr, len(out))
-			for i := range out {
-				ptrs[i] = out[i].Log
-			}
 			if err := l.emitDependencyAppend(durabilitycut.AfterDependencyAppend, ptrs...); err != nil {
 				return nil, err
 			}
@@ -798,8 +805,8 @@ func (l *leafPageLogWithRecordLengthHints) AppendPreparedLeafPageChildRefsWithSt
 	if err := l.emitDependencyAppend(durabilitycut.AfterDependencyAppend, ptrs...); err != nil {
 		return nil, nil, l.discardStableAppend(resources, err)
 	}
-	for i, ptr := range ptrs {
-		l.noteLeafPagePointer(leafPages[i], ptr)
+	if err := l.noteLeafPageBatchPointers(leafPages, ptrs); err != nil {
+		return nil, nil, l.discardStableAppend(resources, err)
 	}
 	return out, resources, nil
 }
@@ -828,6 +835,49 @@ func (l *leafPageLogWithRecordLengthHints) emitDependencyAppend(point durability
 	return durabilitycut.Emit(durabilitycut.Event{Point: point, Resource: durabilitycut.ResourceOuterLeaf, Root: root, Paths: paths})
 }
 
+func installLeafFrameObserverOnRewriteWriter(db *DB, rw *rewriteWriter) bool {
+	if db == nil || rw == nil {
+		return false
+	}
+	bind := func(w *valuelog.Writer) bool {
+		if w == nil {
+			return false
+		}
+		if !w.HasLeafFrameObserver() {
+			w.SetLeafFrameObserver(func(meta valuelog.ProducedLeafFrameMeta) {
+				db.NoteProducedLeafGenerationFrame(meta)
+			})
+		}
+		return true
+	}
+	if rw.leafDir != "" {
+		return bind(rw.leafW)
+	}
+	return bind(rw.w)
+}
+
+func (l *leafPageLogWithRecordLengthHints) syncInnerWriterObserver() bool {
+	if l == nil || l.db == nil || l.inner == nil {
+		return false
+	}
+	switch inner := l.inner.(type) {
+	case *rewriteWriter:
+		return !inner.leafDirectDest && installLeafFrameObserverOnRewriteWriter(l.db, inner)
+	case replayInlineLeafPageLog:
+		if inner.appender != nil {
+			inner.appender.mu.Lock()
+			ok := inner.appender.writer != nil && !inner.appender.writer.leafDirectDest && installLeafFrameObserverOnRewriteWriter(l.db, inner.appender.writer)
+			inner.appender.mu.Unlock()
+			return ok
+		}
+	default:
+		if direct, ok := l.inner.(interface{ RecordsLeafGenerationFramesDirectly() bool }); ok && direct.RecordsLeafGenerationFramesDirectly() {
+			return true
+		}
+	}
+	return false
+}
+
 func (l *leafPageLogWithRecordLengthHints) noteLeafPageBatchPointers(leafPages [][]byte, ptrs []page.LeafLogPtr) error {
 	if len(ptrs) != len(leafPages) {
 		return fmt.Errorf("leaf page batch log returned %d ptrs for %d leaf pages", len(ptrs), len(leafPages))
@@ -841,6 +891,9 @@ func (l *leafPageLogWithRecordLengthHints) noteLeafPageBatchPointers(leafPages [
 			// references leafPages[i].
 			l.db.storeLeafPageReadCache(ptr, leafPages[i])
 		}
+	}
+	if l.syncInnerWriterObserver() {
+		return nil
 	}
 	var fallbackRecordLen uint32
 	if provider, ok := l.inner.(leafPageLogRecordLengthProvider); ok {
@@ -862,13 +915,16 @@ func (l *leafPageLogWithRecordLengthHints) noteLeafPagePointer(leafPage []byte, 
 	if !l.skipReadCache {
 		l.db.storeLeafPageReadCache(ptr, leafPage)
 	}
+	if l.syncInnerWriterObserver() {
+		return
+	}
 	recordLen := ptr.RecordLength()
 	if recordLen == 0 {
 		if provider, ok := l.inner.(leafPageLogRecordLengthProvider); ok {
 			recordLen = provider.LastLeafPageRecordLength()
 		}
 	}
-	l.db.noteLeafGenerationRecordLengthRaw(ptr.FileID, ptr.Offset, recordLen)
+	l.db.noteLeafGenerationRecordLengthFromLeafPtr(ptr, recordLen)
 }
 
 func (l *leafPageLogWithRecordLengthHints) Flush() error {
@@ -1284,6 +1340,7 @@ func (db *DB) RegisterValueLogSegmentReplacing(path string, fileID, previousFile
 	}
 	db.recordObservedLeafSegmentRegistration(fileID, previousFileID)
 	if db.isLeafGenerationSegmentPath(path) {
+		db.attachCachedLeafFrameIndexToRegisteredFile(fileID)
 		db.queueLeafGenerationWritableFileID(fileID)
 	}
 	return nil
@@ -1343,6 +1400,7 @@ func (db *DB) registerLeafPageLogSegmentsForPublish() (bool, error) {
 		db.recordObservedLeafSegmentRegistration(seg.FileID, 0)
 		registeredSegments = append(registeredSegments, seg)
 		if db.isLeafGenerationSegmentPath(seg.Path) {
+			db.attachCachedLeafFrameIndexToRegisteredFile(seg.FileID)
 			db.queueLeafGenerationWritableFileID(seg.FileID)
 		}
 	}
@@ -1370,6 +1428,9 @@ func (db *DB) ensureLeafPageLogSegmentRegisteredAt(path string, fileID uint32, c
 			return false, err
 		}
 		db.recordObservedLeafSegmentRegistration(fileID, 0)
+		if db.isLeafGenerationSegmentPath(path) {
+			db.attachCachedLeafFrameIndexToRegisteredFile(fileID)
+		}
 		if commitSeq > 0 {
 			db.queueLeafGenerationWritableFileIDAtCommit(fileID, commitSeq)
 		}
@@ -1387,6 +1448,9 @@ func (db *DB) ensureLeafPageLogSegmentRegisteredAt(path string, fileID uint32, c
 		return false, err
 	}
 	db.recordObservedLeafSegmentRegistration(fileID, 0)
+	if db.isLeafGenerationSegmentPath(path) {
+		db.attachCachedLeafFrameIndexToRegisteredFile(fileID)
+	}
 	if commitSeq > 0 {
 		db.queueLeafGenerationWritableFileIDAtCommit(fileID, commitSeq)
 	}

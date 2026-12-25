@@ -226,16 +226,18 @@ type File struct {
 	cacheStart atomic.Int64
 	cacheK     int
 	cacheFlags byte
-	cacheLen   int
-	cacheOffs  [MaxFrameK + 1]uint32
-	cacheRaw   []byte
+	// cacheRawPooled tracks whether cacheRaw currently owns a pooled decode
+	// scratch buffer that must be returned on eviction. Packed into the
+	// alignment hole after cacheFlags so leafFrameIndex adds 0 bytes to File.
+	cacheRawPooled bool
+	cacheLen       int
+	cacheOffs      [MaxFrameK + 1]uint32
+	cacheRaw       []byte
 	// decodeScratch retains reusable decode buffers for compressed grouped reads,
 	// reducing sync.Pool churn across adjacent and parallel frame misses.
 	decodeScratch      []byte
 	decodeScratchSpare [][]byte
-	// cacheRawPooled tracks whether cacheRaw currently owns a pooled decode
-	// scratch buffer that must be returned on eviction.
-	cacheRawPooled bool
+	leafFrameIndex     atomic.Pointer[LeafFrameIndex]
 
 	groupedFrameCacheEntries  int
 	groupedFrameCacheMaxRaw   int
@@ -327,6 +329,41 @@ func (f *File) RegisteredParentIdentity() rootpublication.StableIdentity {
 
 func (f *File) IsCurrentWritable() bool {
 	return f != nil && !f.IsZombie.Load() && f.currentWritable.Load()
+}
+
+// LeafFrameIndex returns the cached per-segment leaf frame directory bound to f.
+func (f *File) LeafFrameIndex() *LeafFrameIndex {
+	if f == nil {
+		return nil
+	}
+	return f.leafFrameIndex.Load()
+}
+
+// SetSealedLeafFrameIndex installs an immutable leaf frame directory on f.
+func (f *File) SetSealedLeafFrameIndex(idx *LeafFrameIndex) {
+	if f == nil {
+		return
+	}
+	if idx == nil {
+		f.leafFrameIndex.Store(nil)
+		return
+	}
+	sealed := idx.Seal()
+	f.leafFrameIndex.Store(sealed)
+	if sealed.FastBlockCodecKnown() {
+		if epoch, cacheable := f.SealedCodecEpoch(); cacheable {
+			f.SetCachedSealedHasFastBlockCodecIfEpoch(epoch, sealed.HasFastBlockCodec())
+		}
+	}
+}
+
+// NoteAppendedLeafFrame records an appended leaf frame or record onto f's live
+// per-segment leaf frame directory.
+func (f *File) NoteAppendedLeafFrame(offset uint64, expectedLen uint32, k8 uint8, fastBlockCodec bool) {
+	if f == nil || expectedLen == 0 {
+		return
+	}
+	f.ensureMutableLeafFrameIndex().NoteAppendedLeafFrame(offset, expectedLen, k8, fastBlockCodec)
 }
 
 const (
@@ -624,6 +661,11 @@ func atomicMaxInt64(dst *atomic.Int64, val int64) bool {
 			return true
 		}
 	}
+}
+
+// NoteVerifiedFileSize records a monotonic verified physical byte length on f.
+func (f *File) NoteVerifiedFileSize(size int64) {
+	f.noteVerifiedFileSize(size)
 }
 
 func (f *File) noteVerifiedFileSize(size int64) {
@@ -3257,6 +3299,21 @@ func segmentPath(dir string, id uint32) string {
 }
 
 // HasSegment reports whether id is already registered and not marked zombie.
+// RegisteredFileNoRefresh returns the currently registered non-zombie *File
+// for id without allocating a Set snapshot or scanning the filesystem.
+func (m *Manager) RegisteredFileNoRefresh(id uint32) *File {
+	if m == nil || id == 0 {
+		return nil
+	}
+	m.mu.RLock()
+	f := m.files[id]
+	m.mu.RUnlock()
+	if f == nil || f.IsZombie.Load() {
+		return nil
+	}
+	return f
+}
+
 func (m *Manager) HasSegment(id uint32) bool {
 	if m == nil {
 		return false

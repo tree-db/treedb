@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"go.mongodb.org/mongo-driver/v2/bson"
 )
@@ -426,6 +427,36 @@ func extractColumnDeclaredRowsFromTemplateV1Documents(cfg ColumnStoreConfig, doc
 	return extractColumnDeclaredRowsFromJSONDocuments(cfg, jsonDocs)
 }
 
+func normalizeTemplateV1JSONUTF8String(b []byte) string {
+	if utf8.Valid(b) {
+		return string(b)
+	}
+	var out strings.Builder
+	out.Grow(len(b) + 8)
+	start := 0
+	for i := 0; i < len(b); {
+		if b[i] < utf8.RuneSelf {
+			i++
+			continue
+		}
+		r, size := utf8.DecodeRune(b[i:])
+		if r == utf8.RuneError && size == 1 {
+			if start < i {
+				out.Write(b[start:i])
+			}
+			out.WriteRune(utf8.RuneError)
+			i++
+			start = i
+			continue
+		}
+		i += size
+	}
+	if start < len(b) {
+		out.Write(b[start:])
+	}
+	return out.String()
+}
+
 func columnStoreSupportsDirectTemplateV1Extract(cfg ColumnStoreConfig) bool {
 	for _, col := range cfg.Columns {
 		switch col.ValueType {
@@ -646,7 +677,7 @@ func convertColumnDeclaredTemplateV1Value(col ColumnStoreColumn, raw []byte, fou
 			if err != nil || n > uint64(len(raw)-pos) {
 				return columnDeclaredValue{}, fmt.Errorf("malformed string_list[%d] string", i)
 			}
-			out[i] = string(raw[pos : pos+int(n)])
+			out[i] = normalizeTemplateV1JSONUTF8String(raw[pos : pos+int(n)])
 			pos += int(n)
 		}
 		if pos != len(raw) {

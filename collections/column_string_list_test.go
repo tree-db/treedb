@@ -1032,7 +1032,7 @@ func TestRLS_ContainsAny_PreFilterAndPreFilterGranuleMultiBlockParity(t *testing
 				}
 				return false, nil
 			},
-		}, int64(len(authorizedAll)))
+		}, int64(len(wantBlock1Authorized)))
 	})
 
 	t.Run("PreFilterGranule_ZeroCopy_DropBlock0_KeepBlock1", func(t *testing.T) {
@@ -1102,6 +1102,51 @@ func TestStringList_DirectTemplateV1ExtractAndReconcile(t *testing.T) {
 	goodArr := encodeTD1DArray(encodeTD1DString("Team-A"), encodeTD1DString("ops"), encodeTD1DString("日本語"))
 	if v, err := convertColumnDeclaredTemplateV1Value(strListCol, goodArr, true); err != nil || !v.Present || !slices.Equal(v.StringList, []string{"Team-A", "ops", "日本語"}) {
 		t.Fatalf("non-empty array string_list: v=%+v err=%v", v, err)
+	}
+	// Invalid UTF-8 bytes MUST normalize per-invalid-byte to U+FFFD, matching TemplateV1 JSON fallback.
+	invalidUTF8Arr := encodeTD1DArray(
+		encodeTD1DString(string([]byte{0xff})),
+		encodeTD1DString(string([]byte{0xff, 0xfe})),
+		encodeTD1DString("a"+string([]byte{0xff})+"b"),
+		encodeTD1DString("日本語"+string([]byte{0xff})),
+		encodeTD1DString("ok"),
+	)
+	wantNormalized := []string{"\ufffd", "\ufffd\ufffd", "a\ufffdb", "日本語\ufffd", "ok"}
+	if v, err := convertColumnDeclaredTemplateV1Value(strListCol, invalidUTF8Arr, true); err != nil || !v.Present || !slices.Equal(v.StringList, wantNormalized) {
+		t.Fatalf("invalid UTF-8 string_list: v=%+v err=%v, want %q", v, err, wantNormalized)
+	}
+	// End-to-end EncodeDocument parity between direct TemplateV1 extraction and JSON fallback.
+	{
+		rawEnc := &TemplateV1Encoder{}
+		docEnv, encErr := rawEnc.EncodeDocument(
+			[]string{"row_id", "tenant_id", "acl_groups"},
+			[]any{int64(77), "t1", []any{string([]byte{0xff}), string([]byte{0xff, 0xfe}), "ok"}},
+		)
+		if encErr != nil {
+			t.Fatalf("EncodeDocument(invalid UTF-8 string_list): %v", encErr)
+		}
+		directRows, err := extractColumnDeclaredRowsFromTemplateV1Documents(directCfg, []columnWriteDocument{{ID: []byte("utf8_1"), Document: docEnv}}, nil)
+		if err != nil {
+			t.Fatalf("extractColumnDeclaredRowsFromTemplateV1Documents: %v", err)
+		}
+		prepared, _, _, resolver, err := prepareTemplateV1InsertDocuments([][]byte{docEnv}, nil, false, true)
+		if err != nil {
+			t.Fatalf("prepareTemplateV1InsertDocuments: %v", err)
+		}
+		jsonBytes, err := templateV1StoredDocumentJSON(prepared[0], resolver)
+		if err != nil {
+			t.Fatalf("templateV1StoredDocumentJSON: %v", err)
+		}
+		jsonRows, err := extractColumnDeclaredRowsFromJSONDocuments(directCfg, []columnWriteDocument{{ID: []byte("utf8_1"), Document: jsonBytes}})
+		if err != nil {
+			t.Fatalf("extractColumnDeclaredRowsFromJSONDocuments: %v", err)
+		}
+		gotDirect := directRows[0].Values[2].StringList
+		gotJSON := jsonRows[0].Values[2].StringList
+		wantParity := []string{"\ufffd", "\ufffd\ufffd", "ok"}
+		if !slices.Equal(gotDirect, wantParity) || !slices.Equal(gotDirect, gotJSON) {
+			t.Fatalf("TemplateV1 direct vs JSON UTF-8 parity mismatch: direct=%q json=%q want=%q", gotDirect, gotJSON, wantParity)
+		}
 	}
 	// Invalid values MUST fail with parity against convertJSONStringList.
 	for name, badRaw := range map[string][]byte{
@@ -1601,8 +1646,9 @@ func TestColumnZoneOpContainsAny_CaseInsensitivePartAndRowMasking(t *testing.T) 
 		zp := []ColumnZonePredicate{
 			{Column: "acl_groups", Op: ColumnZoneOpContainsAny, IsString: true, StrSet: []string{"tEaM-tArGeT"}, CaseInsensitive: true},
 		}
-		verify := func(t *testing.T, label string, opts ColumnarBatchScanOptions, wantStatsVisible int64) {
+		verify := func(t *testing.T, label string, opts ColumnarBatchScanOptions, wantIDs []int64, wantStatsVisible int64) {
 			t.Helper()
+			var gotAll []int64
 			var gotBlock1 []int64
 			var actualVisible int64
 			opts.Workers = 1
@@ -1621,6 +1667,7 @@ func TestColumnZoneOpContainsAny_CaseInsensitivePartAndRowMasking(t *testing.T) 
 					if !allowedAll[id] {
 						return fmt.Errorf("%s: leaked unauthorized row_id=%d (bucket=%d)", label, id, buckets[r])
 					}
+					gotAll = append(gotAll, id)
 					if buckets[r] == 1 {
 						gotBlock1 = append(gotBlock1, id)
 					}
@@ -1630,9 +1677,13 @@ func TestColumnZoneOpContainsAny_CaseInsensitivePartAndRowMasking(t *testing.T) 
 			if err != nil {
 				t.Fatalf("%s: ScanProjectedColumnsParallel: %v", label, err)
 			}
+			sort.Slice(gotAll, func(i, j int) bool { return gotAll[i] < gotAll[j] })
 			sort.Slice(gotBlock1, func(i, j int) bool { return gotBlock1[i] < gotBlock1[j] })
 			if !slices.Equal(gotBlock1, wantBlock1) {
 				t.Fatalf("%s: block-1 ids len=%d want %d", label, len(gotBlock1), len(wantBlock1))
+			}
+			if wantIDs != nil && !slices.Equal(gotAll, wantIDs) {
+				t.Fatalf("%s: delivered visible ids len=%d want %d (exact granule parity)", label, len(gotAll), len(wantIDs))
 			}
 			if stats.VisibleRows != actualVisible || stats.VisibleRows != wantStatsVisible {
 				t.Fatalf("%s: stats.VisibleRows=%d actual=%d want=%d", label, stats.VisibleRows, actualVisible, wantStatsVisible)
@@ -1652,7 +1703,7 @@ func TestColumnZoneOpContainsAny_CaseInsensitivePartAndRowMasking(t *testing.T) 
 					}
 					return false, nil
 				},
-			}, int64(len(allowedAll)))
+			}, nil, int64(len(allowedAll)))
 		})
 
 		t.Run("PreFilterGranule_NonZeroCopy", func(t *testing.T) {
@@ -1667,7 +1718,31 @@ func TestColumnZoneOpContainsAny_CaseInsensitivePartAndRowMasking(t *testing.T) 
 					}
 					return false, nil
 				},
-			}, int64(len(allowedAll)))
+			}, wantBlock1, int64(len(wantBlock1)))
+		})
+
+		t.Run("PreFilterGranule_NonZeroCopy_RejectAllGranules", func(t *testing.T) {
+			restoreOff := setGlobalColumnBlockCacheForTest(newColumnBlockCache(0))
+			defer restoreOff()
+			called := false
+			stats, err := col.ScanProjectedColumnsParallel(context.Background(), []string{"row_id", "bucket"}, ColumnarBatchScanOptions{
+				Workers:                         1,
+				EnforceStringListZonePredicates: true,
+				ZonePredicates:                  zp,
+				PreFilterColumns:                []string{"bucket"},
+				PreFilterGranule: func(_ int, _ *ProjectedColumnBatch) (bool, error) {
+					return false, nil
+				},
+			}, func(_ int, _ *ProjectedColumnBatch) error {
+				called = true
+				return nil
+			})
+			if err != nil {
+				t.Fatalf("RejectAllGranules: %v", err)
+			}
+			if called || stats.VisibleRows != 0 || stats.PartsPruned != 1 || stats.PreFilterPartsPruned != 1 {
+				t.Fatalf("RejectAllGranules: called=%v stats=%+v", called, stats)
+			}
 		})
 
 		t.Run("PreFilterGranule_ZeroCopy", func(t *testing.T) {
@@ -1684,7 +1759,7 @@ func TestColumnZoneOpContainsAny_CaseInsensitivePartAndRowMasking(t *testing.T) 
 					}
 					return false, nil
 				},
-			}, int64(len(wantBlock1)))
+			}, wantBlock1, int64(len(wantBlock1)))
 		})
 	})
 
@@ -1703,6 +1778,7 @@ func TestColumnZoneOpContainsAny_CaseInsensitivePartAndRowMasking(t *testing.T) 
 				ColumnSidecars: &ProjectedColumnSidecarsConfig{
 					Columns: []ColumnStoreColumn{
 						{Name: "row_id", Path: "row_id", ValueType: ColumnStoreValueInt64, Owner: TypedStorageOwnerColumnPart},
+						{Name: "label", Path: "label", ValueType: ColumnStoreValueString, Dictionary: true, Owner: TypedStorageOwnerColumnPart},
 					},
 				},
 			},
@@ -1717,9 +1793,9 @@ func TestColumnZoneOpContainsAny_CaseInsensitivePartAndRowMasking(t *testing.T) 
 		// Pre-evolution part stores ACL array under nested path "meta.acl_groups".
 		preIDs := [][]byte{[]byte("a1"), []byte("a2"), []byte("a3")}
 		preDocs := [][]byte{
-			[]byte(`{"row_id":1,"meta":{"acl_groups":["Team-Alpha"]}}`),
-			[]byte(`{"row_id":2,"meta":{"acl_groups":["ops"]}}`),
-			[]byte(`{"row_id":3,"meta":{"acl_groups":["` + "\u212a" + `"]}}`),
+			[]byte(`{"row_id":1,"label":"pre-alpha","meta":{"acl_groups":["Team-Alpha"]}}`),
+			[]byte(`{"row_id":2,"label":"pre-ops","meta":{"acl_groups":["ops"]}}`),
+			[]byte(`{"row_id":3,"label":"pre-kelvin","meta":{"acl_groups":["` + "\u212a" + `"]}}`),
 		}
 		if _, err := col.InsertBatch(preIDs, preDocs); err != nil {
 			t.Fatalf("pre InsertBatch: %v", err)
@@ -1735,12 +1811,63 @@ func TestColumnZoneOpContainsAny_CaseInsensitivePartAndRowMasking(t *testing.T) 
 		// Post-evolution part has physical column "acl_col".
 		postIDs := [][]byte{[]byte("a4"), []byte("a5")}
 		postDocs := [][]byte{
-			[]byte(`{"row_id":4,"meta":{"acl_groups":["TEAM-ALPHA"]}}`),
-			[]byte(`{"row_id":5,"meta":{"acl_groups":["sec"]}}`),
+			[]byte(`{"row_id":4,"label":"post-alpha","meta":{"acl_groups":["TEAM-ALPHA"]}}`),
+			[]byte(`{"row_id":5,"label":"post-sec","meta":{"acl_groups":["sec"]}}`),
 		}
 		if _, err := col.InsertBatch(postIDs, postDocs); err != nil {
 			t.Fatalf("post InsertBatch: %v", err)
 		}
+
+		// Regression for ReadAt non-mmap fallback: physical TCS1 image read in
+		// applyMissingStringListRLSPredicatesForPart MUST use a separate read cache
+		// so parsed.image bytes are not overwritten before payload column decoding.
+		t.Run("ColdReadAtFallbackPreservesProjectedPayload", func(t *testing.T) {
+			globalColumnPartHeaderCache.clear()
+			defer globalColumnPartHeaderCache.clear()
+			restoreOff := setGlobalColumnBlockCacheForTest(newColumnBlockCache(0))
+			defer restoreOff()
+			columnProjectedScanForceReadAtFallback.Store(true)
+			defer columnProjectedScanForceReadAtFallback.Store(false)
+
+			gotLabels := make(map[int64]string)
+			stats, err := col.ScanProjectedColumnsParallel(context.Background(), []string{"row_id", "label"}, ColumnarBatchScanOptions{
+				Workers:                         1,
+				EnforceStringListZonePredicates: true,
+				ZonePredicates: []ColumnZonePredicate{
+					{Column: "acl_col", Op: ColumnZoneOpContainsAny, IsString: true, StrSet: []string{"team-alpha", "k"}, CaseInsensitive: true},
+				},
+			}, func(_ int, batch *ProjectedColumnBatch) error {
+				rowIDs := batch.Columns[0].Int64s
+				lblCol := &batch.Columns[1]
+				for r := 0; r < batch.Rows; r++ {
+					if batch.Visible != nil && !batch.Visible[r] {
+						continue
+					}
+					var s string
+					if lblCol.Dict != nil {
+						s = lblCol.Dict[lblCol.DictCodes[r]]
+					} else if lblCol.DictBytes != nil {
+						s = string(lblCol.DictBytes[lblCol.DictCodes[r]])
+					} else {
+						s = lblCol.Strings[r]
+					}
+					gotLabels[rowIDs[r]] = s
+				}
+				return nil
+			})
+			if err != nil {
+				t.Fatalf("ColdReadAtFallback scan: %v", err)
+			}
+			wantLabels := map[int64]string{1: "pre-alpha", 3: "pre-kelvin", 4: "post-alpha"}
+			if len(gotLabels) != len(wantLabels) || stats.DocFallbackParts != 1 {
+				t.Fatalf("ColdReadAtFallback got=%v stats=%+v want=%v", gotLabels, stats, wantLabels)
+			}
+			for id, want := range wantLabels {
+				if gotLabels[id] != want {
+					t.Fatalf("ColdReadAtFallback row_id=%d label=%q want %q", id, gotLabels[id], want)
+				}
+			}
+		})
 
 		// Query using BOTH alias Name ("acl_col") and document Path ("meta.acl_groups").
 		for _, colRef := range []string{"acl_col", "meta.acl_groups"} {

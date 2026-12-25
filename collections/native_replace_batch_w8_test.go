@@ -703,6 +703,9 @@ func TestW8_NativeReplaceBatchInto_ParityWithUpdateBatchInto(t *testing.T) {
 		}
 
 		// 1. Budget strictly below repNeed must fail with ErrCOWCapacity and leak zero bytes on Close.
+		if err := mgr.nativeJSON.db.JoinNativeSemanticCleanup(); err != nil {
+			t.Fatal(err)
+		}
 		beforeFail := budget.Stats()
 		txFail, err := mgr.nativeJSON.Begin("tight_rep")
 		if err != nil {
@@ -732,6 +735,9 @@ func TestW8_NativeReplaceBatchInto_ParityWithUpdateBatchInto(t *testing.T) {
 			t.Fatalf("txFail.failure=%v, want ErrCOWCapacity", txFail.failure)
 		}
 		if err := txFail.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if err := mgr.nativeJSON.db.JoinNativeSemanticCleanup(); err != nil {
 			t.Fatal(err)
 		}
 		if st := budget.Stats(); st.ExternalBytes != beforeFail.ExternalBytes || st.ExternalLeases != beforeFail.ExternalLeases || st.HistoryBytes != beforeFail.HistoryBytes {
@@ -1060,6 +1066,9 @@ func TestW8_PrefetchInlineChunkedSlab_BudgetAndAllocs(t *testing.T) {
 
 	// 3. Tight COW budget failure during chunked inline prefetch must unwind g.rows.rows cleanly
 	//    with zero leaked external bytes/leases after Close.
+	if err := mgr.nativeJSON.db.JoinNativeSemanticCleanup(); err != nil {
+		t.Fatal(err)
+	}
 	beforeCap := budget.Stats()
 	txCap, err := mgr.nativeJSON.Begin("inline_chunk")
 	if err != nil {
@@ -1094,6 +1103,9 @@ func TestW8_PrefetchInlineChunkedSlab_BudgetAndAllocs(t *testing.T) {
 		t.Fatalf("expected gCap.rows.rows unwound to 0 on ErrCOWCapacity, got %d", len(gCap.rows.rows))
 	}
 	if err := txCap.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := mgr.nativeJSON.db.JoinNativeSemanticCleanup(); err != nil {
 		t.Fatal(err)
 	}
 	if st := budget.Stats(); st.ExternalBytes != beforeCap.ExternalBytes || st.ExternalLeases != beforeCap.ExternalLeases || st.HistoryBytes != beforeCap.HistoryBytes {

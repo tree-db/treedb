@@ -1508,7 +1508,7 @@ func (w *bgStorageMaintainWorker) runOnceUnderLocks(runCtx context.Context, db *
 			anyWork := hookDidWork || partialCoreWork
 			if autonomous && errors.Is(err, errCompactStorageDeferredVectorBuildActive) {
 				w.deferredVectorBuildDeferred.Store(true)
-				if !db.bgVac.deferredVectorBuildActive(now, db) && w.deferredVectorBuildDeferred.Swap(false) {
+				if !db.bgVac.deferredVectorBuildActive(w.now(), db) && w.deferredVectorBuildDeferred.Swap(false) {
 					w.Kick()
 				}
 				db.bgVac.deferredVectorBuildDebt.Store(true)
@@ -1809,7 +1809,7 @@ func (w *bgStorageMaintainWorker) runFallbackFullCompactionOnStalePlan(ctx conte
 	if err != nil {
 		if errors.Is(err, errCompactStorageDeferredVectorBuildActive) {
 			w.deferredVectorBuildDeferred.Store(true)
-			if !db.bgVac.deferredVectorBuildActive(now, db) && w.deferredVectorBuildDeferred.Swap(false) {
+			if !db.bgVac.deferredVectorBuildActive(w.now(), db) && w.deferredVectorBuildDeferred.Swap(false) {
 				w.Kick()
 			}
 			db.bgVac.deferredVectorBuildDebt.Store(true)

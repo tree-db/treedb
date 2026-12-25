@@ -112,13 +112,14 @@ func (db *DB) CompactStoragePlan(ctx context.Context, opts CompactStorageOptions
 	return db.backend.CompactStoragePlan(ctx, treedbdb.CompactStorageOptions(opts))
 }
 
+var errCompactStorageDeferredVectorBuildActive = errors.New("treedb: compact storage deferred while vector build active")
+
 // CompactStorage runs the canonical full storage cleanup sequence across all
 // TreeDB storage domains: value_vlog rewrite & GC, leaf_vlog active-lane
 // sealing + ZSTD repack & GC (in CompactStorageFull / CompactStorageExhaustive),
 // system metadata GC, index.db online vacuum, final GC settle passes, empty
 // value-log file cleanup, and a final audit.
-var errCompactStorageDeferredVectorBuildActive = errors.New("treedb: compact storage deferred while vector build active")
-
+//
 // Maintenance taxonomy (3 verbs):
 //   - Checkpoint: durability boundary that flushes buffered memtables and
 //     advances the durable root (does not repack or defragment storage).

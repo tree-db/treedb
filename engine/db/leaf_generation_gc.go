@@ -22,8 +22,10 @@ type LeafGenerationGCOptions struct {
 	// onto the current root (and refreshes conservative outer-leaf durable slot
 	// pins if deleted records remain unpruned) when unpinned dead generations
 	// are retained solely by an older recoverable fallback root, then runs a
-	// settle pass to reclaim them. Ordinary GC (false) retains existing
-	// fallback roots.
+	// settle pass to reclaim them. Ordinary GC (false) retains distinct older
+	// fallback roots, though it still refreshes conservative outer-leaf durable
+	// slot pins for already-deleted unreachable generations when both durable
+	// root slots are already converged onto the current visible root.
 	ConvergeFallback bool
 
 	// ProtectedRootIDs are additional ordinary root page IDs whose leaf-log

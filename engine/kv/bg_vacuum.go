@@ -64,7 +64,8 @@ const (
 )
 
 type bgIndexVacuumConfig struct {
-	Interval time.Duration
+	Interval  time.Duration
+	Coalesced bool
 
 	SpanRatioPPM uint32
 
@@ -233,7 +234,8 @@ func releaseBgIndexVacuumGate() {
 }
 
 type bgIndexVacuumWorker struct {
-	enabled atomic.Bool
+	enabled   atomic.Bool
+	coalesced atomic.Bool
 
 	interval time.Duration
 
@@ -432,11 +434,12 @@ func (c *DeferredVectorBuildMaintenance) Finalize(ctx context.Context, index str
 			return errors.New("treedb: deferred vector-build insert is still pending")
 		}
 	}
-	valueLogMaintenanceServiced := false
+	cachedVlogServiced := false
+	bgStorageVlogServiced := false
 	if matching {
 		defer func() {
 			c.db.bgVac.deferredVectorBuildEpoch.CompareAndSwap(epoch, nil)
-			c.db.releaseDeferredVectorBuildVlogMaintenance(valueLogMaintenanceServiced)
+			c.db.releaseDeferredVectorBuildMaintenance(cachedVlogServiced, bgStorageVlogServiced)
 		}()
 	}
 	if drain != nil {
@@ -452,7 +455,8 @@ func (c *DeferredVectorBuildMaintenance) Finalize(ctx context.Context, index str
 			if err := c.db.cached.FinalizeDeferredVectorBuildMaintenance(ctx); err != nil {
 				return err
 			}
-			valueLogMaintenanceServiced = true
+			cachedVlogServiced = true
+			bgStorageVlogServiced = !c.db.cached.ExternalNonCOWStorageMaintenanceOwned()
 		}
 		if c.db.bgVac.deferredVectorBuildDebt.Load() {
 			if err := c.db.bgVac.runOnceContextLocked(ctx, c.db, true); err != nil && !errors.Is(err, errVacuumUnsupported) {
@@ -657,11 +661,23 @@ func (db *DB) endDeferredVectorBuild() {
 }
 
 func (db *DB) releaseDeferredVectorBuildVlogMaintenance(serviced bool) {
+	bgServiced := serviced && db != nil && db.cached != nil && !db.cached.ExternalNonCOWStorageMaintenanceOwned()
+	db.releaseDeferredVectorBuildMaintenance(serviced, bgServiced)
+}
+
+func (db *DB) releaseDeferredVectorBuildMaintenance(cachedServiced, bgStorageServiced bool) {
 	if db == nil {
 		return
 	}
 	if db.cached != nil {
-		db.cached.EndDeferredVectorBuildMaintenance(serviced)
+		db.cached.EndDeferredVectorBuildMaintenance(cachedServiced)
+	}
+	wasDeferred := db.bgStorageMaintain.deferredVectorBuildDeferred.Swap(false)
+	if db.bgStorageMaintain.Enabled() {
+		db.bgStorageMaintain.wakeFromCleanLatch()
+		if wasDeferred || !bgStorageServiced {
+			db.bgStorageMaintain.Kick()
+		}
 	}
 }
 
@@ -850,15 +866,17 @@ func backgroundIndexVacuumFreelistDebtSnapshot(db *DB) (backenddb.IndexVacuumFre
 	return db.backend.IndexVacuumFreelistDebtSnapshot()
 }
 
-// Start launches the background index vacuum loop with the provided interval.
+// Start launches the background index vacuum loop with the provided interval
+// (or configures thresholds without spawning a standalone 30s ticker goroutine
+// when Coalesced into bgStorageMaintainWorker).
 func (w *bgIndexVacuumWorker) Start(db *DB, cfg bgIndexVacuumConfig) {
 	cfg = normalizeBGIndexVacuumConfig(cfg)
 	if cfg.Interval <= 0 || db == nil {
 		w.enabled.Store(false)
+		w.coalesced.Store(false)
 		return
 	}
 
-	w.enabled.Store(true)
 	w.interval = cfg.Interval
 	w.spanRatioPPM = cfg.SpanRatioPPM
 	w.maxBacklogSkips = cfg.MaxBacklogSkips
@@ -866,15 +884,24 @@ func (w *bgIndexVacuumWorker) Start(db *DB, cfg bgIndexVacuumConfig) {
 	w.freelistReclaimablePages = cfg.FreelistReclaimablePages
 	w.collectionRootSpanRatioPPM = cfg.CollectionRootSpanRatioPPM
 	w.collectionRootPages = cfg.CollectionRootPages
+	w.lastErr.Store("")
+	w.lastDebtReason.Store(backgroundIndexVacuumDebtReasonNone)
+	w.lastRetryReason.Store(backgroundIndexVacuumRetryReasonNone)
+	w.lastOutcome.Store(backgroundIndexVacuumOutcomeNone)
+
+	if cfg.Coalesced {
+		w.enabled.Store(false)
+		w.coalesced.Store(true)
+		return
+	}
+
+	w.coalesced.Store(false)
+	w.enabled.Store(true)
 	w.stopCh = make(chan struct{})
 	w.doneCh = make(chan struct{})
 	w.kickCh = make(chan struct{}, 1)
 	ctx, cancel := context.WithCancel(context.Background())
 	w.cancel = cancel
-	w.lastErr.Store("")
-	w.lastDebtReason.Store(backgroundIndexVacuumDebtReasonNone)
-	w.lastRetryReason.Store(backgroundIndexVacuumRetryReasonNone)
-	w.lastOutcome.Store(backgroundIndexVacuumOutcomeNone)
 
 	go func() {
 		defer close(w.doneCh)
@@ -904,7 +931,10 @@ func (w *bgIndexVacuumWorker) Enabled() bool {
 // vacuum worker sees high reclaimable freelist debt (>= 50%), signaling
 // periodic leaf-pack slices to yield so index vacuum is not starved.
 func (w *bgIndexVacuumWorker) priorityDebtPending(db *DB) bool {
-	if w == nil || !w.Enabled() || w.unsupported.Load() || db == nil {
+	if w == nil || w.unsupported.Load() || db == nil {
+		return false
+	}
+	if !w.Enabled() && !(w.coalesced.Load() && db.bgStorageMaintain.Enabled()) {
 		return false
 	}
 	if db.backend != nil && db.backend.BulkIngestActive() {
@@ -955,6 +985,7 @@ func (w *bgIndexVacuumWorker) highFreelistDebtFromSnapshot(snap backenddb.IndexV
 
 // Stop terminates the background vacuum loop and waits for it to exit.
 func (w *bgIndexVacuumWorker) Stop() {
+	w.coalesced.Store(false)
 	clearBgIndexVacuumHighDebtReservation(w)
 	if !w.Enabled() {
 		return

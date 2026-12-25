@@ -80,6 +80,42 @@ func (db *DB) SetWriteVolumeObserver(fn func(deltaBytes int64)) {
 	db.writeVolumeObserver.Store(&fn)
 }
 
+// SetStorageMaintenanceWakeObserver registers (or clears, when fn == nil) a
+// lightweight observer notified when storage maintenance hooks are registered
+// or higher-layer coordinator state transitions dirty while the outer
+// maintenance scheduler may be parked at 0 Hz.
+func (db *DB) SetStorageMaintenanceWakeObserver(fn func()) {
+	if db == nil {
+		return
+	}
+	if fn == nil {
+		db.storageMaintenanceWakeObserver.Store(nil)
+		return
+	}
+	db.storageMaintenanceWakeObserver.Store(&fn)
+}
+
+// NotifyStorageMaintenanceDirty notifies any registered outer storage
+// maintenance scheduler that higher-layer coordinator state became dirty
+// without necessarily issuing a backend commit, invalidating any clean latch
+// and re-arming 0-Hz parked periodic maintenance.
+func (db *DB) NotifyStorageMaintenanceDirty() {
+	if db == nil || db.readOnly || db.closing.Load() {
+		return
+	}
+	db.storageMaintenanceCoordEpoch.Add(1)
+	db.notifyStorageMaintenanceWakeObserver()
+}
+
+func (db *DB) notifyStorageMaintenanceWakeObserver() {
+	if db == nil || db.closing.Load() {
+		return
+	}
+	if fnPtr := db.storageMaintenanceWakeObserver.Load(); fnPtr != nil && *fnPtr != nil {
+		(*fnPtr)()
+	}
+}
+
 func (db *DB) observePublishedWriteBytes(delta int64, isMaintenance bool) {
 	if db == nil || delta <= 0 {
 		return
@@ -139,6 +175,7 @@ func (db *DB) RegisterStorageMaintenanceCoordinatorHook(name string, hook Storag
 	})
 	db.storageMaintenanceCoordEpoch.Add(1)
 	db.storageMaintenanceHooksMu.Unlock()
+	db.notifyStorageMaintenanceWakeObserver()
 
 	var once sync.Once
 	return func() {
@@ -357,7 +394,9 @@ func (db *DB) RegisterStorageMaintenanceHook(name string, hook StorageMaintenanc
 		name: name,
 		fn:   hook,
 	})
+	db.storageMaintenanceCoordEpoch.Add(1)
 	db.storageMaintenanceHooksMu.Unlock()
+	db.notifyStorageMaintenanceWakeObserver()
 
 	var once sync.Once
 	return func() {

@@ -1099,6 +1099,14 @@ func openValidatedWithCacheRole(opts Options, backendOnly bool) (*DB, error) {
 	if opts.IndexPackedValuePtr || opts.IndexOuterLeavesInValueLog {
 		valueLogMaxSegmentBytes = int64(^uint32(0)) - 4
 	}
+	storageCompactInterval := opts.BackgroundStorageCompactionInterval
+	if storageCompactInterval == 0 {
+		storageCompactInterval = defaultBackgroundStorageCompactionInterval
+	}
+	if storageCompactInterval < 0 {
+		storageCompactInterval = 0
+	}
+	bgStorageMaintainActive := storageCompactInterval > 0 && !opts.ReadOnly && !isBackgroundStorageCompactionDisabledByEnv()
 
 	txnOwner := transactionowner.New()
 	if nativeSemanticOwner {
@@ -1109,6 +1117,8 @@ func openValidatedWithCacheRole(opts Options, backendOnly bool) (*DB, error) {
 	}
 	cached, err := caching.Open(opts.Dir, backend, caching.Options{
 		FlushThreshold:                             opts.FlushThreshold,
+		BackendOnly:                                backendOnly,
+		ExternalStorageMaintenanceOwner:            bgStorageMaintainActive,
 		MemtableMode:                               cacheMode,
 		COWMemtableLimits:                          opts.COWMemtableLimits,
 		TransactionOwner:                           txnOwner,
@@ -1296,6 +1306,13 @@ func openValidatedWithCacheRole(opts Options, backendOnly bool) (*DB, error) {
 		cached.StartCOWPressureDrain()
 	}
 
+	explicitVacuumConfig := opts.BackgroundIndexVacuumInterval > 0 ||
+		opts.BackgroundIndexVacuumSpanRatioPPM != 0 ||
+		opts.BackgroundIndexVacuumMaxBacklogSkips != 0 ||
+		opts.BackgroundIndexVacuumFreelistReclaimableRatioPPM != 0 ||
+		opts.BackgroundIndexVacuumFreelistReclaimablePages != 0 ||
+		opts.BackgroundIndexVacuumCollectionRootSpanRatioPPM != 0 ||
+		opts.BackgroundIndexVacuumCollectionRootPages != 0
 	vacuumInterval := opts.BackgroundIndexVacuumInterval
 	if vacuumInterval == 0 {
 		vacuumInterval = 30 * time.Second
@@ -1306,6 +1323,7 @@ func openValidatedWithCacheRole(opts Options, backendOnly bool) (*DB, error) {
 	if vacuumInterval > 0 && !opts.ReadOnly && runtime.GOOS != "windows" {
 		out.bgVac.Start(out, bgIndexVacuumConfig{
 			Interval:                    vacuumInterval,
+			Coalesced:                   !explicitVacuumConfig && bgStorageMaintainActive,
 			SpanRatioPPM:                opts.BackgroundIndexVacuumSpanRatioPPM,
 			MaxBacklogSkips:             opts.BackgroundIndexVacuumMaxBacklogSkips,
 			FreelistReclaimableRatioPPM: opts.BackgroundIndexVacuumFreelistReclaimableRatioPPM,
@@ -1317,14 +1335,7 @@ func openValidatedWithCacheRole(opts Options, backendOnly bool) (*DB, error) {
 			return out.bgVac.priorityDebtPending(out)
 		})
 	}
-	storageCompactInterval := opts.BackgroundStorageCompactionInterval
-	if storageCompactInterval == 0 {
-		storageCompactInterval = defaultBackgroundStorageCompactionInterval
-	}
-	if storageCompactInterval < 0 {
-		storageCompactInterval = 0
-	}
-	if storageCompactInterval > 0 && !opts.ReadOnly {
+	if bgStorageMaintainActive {
 		out.bgStorageMaintain.Start(out, storageCompactInterval)
 	}
 	if out.backend != nil {

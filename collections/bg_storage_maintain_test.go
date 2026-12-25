@@ -279,12 +279,18 @@ func TestBgStorageMaintain_AutoMaintainsTextV2AndLatchesClean(t *testing.T) {
 		t.Fatal("expected below-threshold text_v2 coordinator hook to report acted=false")
 	}
 
-	// Let several autonomous ticks execute and verify clean latch / zero backoff /
-	// zero spurious text_v2 rewrites.
-	waitForBGStorageStat(t, 5*time.Second, backend.Stats, "at least 2 bg runs while below threshold", func(st map[string]string) bool {
-		return bgStorageStatUint64(t, st, "treedb.bg_storage_compact.runs") >= 2
+	// Let the initial autonomous audit execute and verify 0-Hz clean latch /
+	// zero idle wakeups across 3 intervals / zero backoff / zero spurious
+	// text_v2 rewrites.
+	waitForBGStorageStat(t, 5*time.Second, backend.Stats, "initial bg run while below threshold", func(st map[string]string) bool {
+		return bgStorageStatUint64(t, st, "treedb.bg_storage_compact.runs") >= 1
 	})
+	latchedRuns := bgStorageStatUint64(t, backend.Stats(), "treedb.bg_storage_compact.runs")
+	time.Sleep(3 * 25 * time.Millisecond)
 	stBelow := backend.Stats()
+	if got := bgStorageStatUint64(t, stBelow, "treedb.bg_storage_compact.runs"); got != latchedRuns {
+		t.Fatalf("expected clean-latched worker to stay parked at 0 Hz (runs=%d) across 3 idle intervals, got %d (stats=%v)", latchedRuns, got, stBelow)
+	}
 	if got := bgStorageStatUint64(t, stBelow, "treedb.bg_storage_compact.no_progress_streak"); got != 0 {
 		t.Fatalf("expected no_progress_streak=0 while below threshold, got %d (stats=%v)", got, stBelow)
 	}

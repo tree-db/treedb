@@ -76,6 +76,9 @@ func (b *Batch) PrepareExternalCommandWALPublication() (err error) {
 	if c.cut.logicalSeq == ^uint64(0) {
 		return memtable.ErrCOWCapacity
 	}
+	if g := b.db.cowCombiner.activeGroup; g != nil && g.cur == b {
+		return b.prepareCOWCombinerBatch(g)
+	}
 	if c.prefix != nil && !b.cowState.accepted.Valid() {
 		ticket, err := c.prefix.ReserveAccepted(false)
 		if err != nil {
@@ -349,6 +352,18 @@ func (b *Batch) ExternalCommandWALFinalizer() backenddb.RawKVCommandWALFinalize 
 }
 
 func (b *Batch) finalizeCOWPublication(payload []byte, lookup func(page.ValuePtr) (uint64, bool)) error {
+	if b.db != nil {
+		if g := b.db.cowCombiner.activeGroup; g != nil && g.cur == b {
+			if !g.curPrepared {
+				return fmt.Errorf("COW publication was not prepared")
+			}
+			if err := validateCOWCanonicalEntries(payload, b.entries, lookup); err != nil {
+				return err
+			}
+			g.curFinalized = true
+			return durabilitycut.EmitBasic(durabilitycut.AfterCOWCanonicalPreparation, durabilitycut.ResourceAuxiliary, b.db.dir)
+		}
+	}
 	if b.cowState.prepared == nil || b.cowState.prepared.cut == nil {
 		return fmt.Errorf("COW publication was not prepared")
 	}
@@ -359,6 +374,18 @@ func (b *Batch) finalizeCOWPublication(payload []byte, lookup func(page.ValuePtr
 }
 
 func (b *Batch) finalizeCOWPublicationDirect(scan func(func(commitlog.RawKVOperation) error) error, lookup func(page.ValuePtr) (uint64, bool)) error {
+	if b.db != nil {
+		if g := b.db.cowCombiner.activeGroup; g != nil && g.cur == b {
+			if !g.curPrepared {
+				return fmt.Errorf("COW publication was not prepared")
+			}
+			if err := validateCOWCanonicalOperationStream(scan, b.entries, lookup); err != nil {
+				return err
+			}
+			g.curFinalized = true
+			return durabilitycut.EmitBasic(durabilitycut.AfterCOWCanonicalPreparation, durabilitycut.ResourceAuxiliary, b.db.dir)
+		}
+	}
 	if b.cowState.prepared == nil || b.cowState.prepared.cut == nil {
 		return fmt.Errorf("COW publication was not prepared")
 	}
@@ -380,6 +407,18 @@ func (b *Batch) eligibleCOWInlinePoint(syncWrite bool) bool {
 }
 
 func (b *Batch) finalizeCOWInlinePoint(op commitlog.RawKVOperation) error {
+	if b.db != nil {
+		if g := b.db.cowCombiner.activeGroup; g != nil && g.cur == b {
+			if !g.curPrepared || !b.eligibleCOWInlinePoint(false) {
+				return ErrCOWUnsupported
+			}
+			if err := validateCOWCanonicalEntry(0, &b.entries[0], op.Op, op.Key, op.Value, op.Revision, nil); err != nil {
+				return err
+			}
+			g.curFinalized = true
+			return durabilitycut.EmitBasic(durabilitycut.AfterCOWCanonicalPreparation, durabilitycut.ResourceAuxiliary, b.db.dir)
+		}
+	}
 	if b.cowState.prepared == nil || b.cowState.prepared.cut == nil || !b.eligibleCOWInlinePoint(false) {
 		return ErrCOWUnsupported
 	}

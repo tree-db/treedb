@@ -10727,6 +10727,7 @@ type DB struct {
 	flushRequested               atomic.Bool
 	ownedCloseGuard              *backenddb.OwnedCallbackCloseGuard
 	cow                          *cowCache
+	cowCombiner                  cowFlatCombiner
 	writeWaitForCheckpointActive atomic.Int64
 
 	mu                         sync.RWMutex
@@ -39141,6 +39142,11 @@ func (db *DB) Stats() map[string]string {
 		stats = make(map[string]string)
 	}
 	db.cowStatsInto(stats)
+	if db.cow != nil {
+		stats["treedb.cache.cow.combiner_groups"] = strconv.FormatUint(db.cowCombiner.groups.Load(), 10)
+		stats["treedb.cache.cow.combiner_coalesced_commits"] = strconv.FormatUint(db.cowCombiner.coalescedCommits.Load(), 10)
+		stats["treedb.cache.cow.combiner_fallbacks"] = strconv.FormatUint(db.cowCombiner.fallbacks.Load(), 10)
+	}
 	backendVlogMmap := backendVlogMmapStatsSnapshot(stats)
 	stats["treedb.process.identity.wal_dir"] = db.dir
 	stats["treedb.cache.memtable_shards"] = fmt.Sprintf("%d", len(db.mutableShards))
@@ -46101,8 +46107,31 @@ func (b *Batch) writeRegularLocked(syncWrite bool, unlockWriteMu func(), release
 			lastPressureSealed   rootpublication.LogicalFrontiers
 		)
 		pressureRolloverUsed := false
+		soloCombinerLeader := false
+		writerMuHeld := false
+		if b.eligibleForCOWFlatCombiner(syncWrite, cowAllDeletes, cowDurability, cowValueLogEnabled, cowEligibleIdxs) {
+			handled, soloLeader, held, err := b.tryCOWFlatCombiner(
+				syncWrite,
+				cowAllDeletes,
+				cowDurability,
+				cowDebugPtr,
+				cowValueLogEnabled,
+				cowEligibleIdxs,
+				&cowPreflight,
+				unlockWriteMu,
+			)
+			if handled {
+				return err
+			}
+			soloCombinerLeader = soloLeader
+			writerMuHeld = held
+		}
 		for {
-			b.db.cow.writerMu.Lock()
+			if writerMuHeld {
+				writerMuHeld = false
+			} else {
+				b.db.cow.writerMu.Lock()
+			}
 			rollover, pressure, pressureRollover, err := b.cowGenerationRolloverWithPreflight(!pressureRolloverUsed, &cowPreflight)
 			if pressureRollover {
 				pressureRolloverUsed = true
@@ -46115,6 +46144,10 @@ func (b *Batch) writeRegularLocked(syncWrite bool, unlockWriteMu func(), release
 					sealedNow = b.db.cow.prefix.LogicalFrontiers()
 				}
 				b.db.cow.writerMu.Unlock()
+				if soloCombinerLeader {
+					soloCombinerLeader = false
+					b.db.cowCombiner.releaseOrHandoff()
+				}
 				unlockWriteMu()
 				if b.cowState.guard != nil {
 					b.cowState.guard.Release()
@@ -46168,6 +46201,10 @@ func (b *Batch) writeRegularLocked(syncWrite bool, unlockWriteMu func(), release
 					b.db.mutableBytes.Store(0)
 				}
 				b.db.cow.writerMu.Unlock()
+				if soloCombinerLeader {
+					soloCombinerLeader = false
+					b.db.cowCombiner.releaseOrHandoff()
+				}
 				unlockWriteMu()
 				if cleanupErr := rollover.drain(); cleanupErr != nil {
 					b.db.reportError(cleanupErr)
@@ -46207,6 +46244,10 @@ func (b *Batch) writeRegularLocked(syncWrite bool, unlockWriteMu func(), release
 				holdDur = time.Since(b.cowState.holdBegan)
 			}
 			b.db.cow.writerMu.Unlock()
+			if soloCombinerLeader {
+				soloCombinerLeader = false
+				b.db.cowCombiner.releaseOrHandoff()
+			}
 			if valuelog.HotPathStatsCompiledIn {
 				b.db.cow.commitHoldNs.Add(uint64(holdDur))
 			}

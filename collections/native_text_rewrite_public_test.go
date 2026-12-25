@@ -156,6 +156,9 @@ func TestNativeTextRewritePublicLifecycle(t *testing.T) {
 						return e
 					}
 					defer blocker.Close()
+					if e = c.nativeJSON.db.JoinNativeSemanticCleanup(); e != nil {
+						return e
+					}
 					available := budget.Limits().MaxInFlightBytes - budget.Stats().ReservedBytes
 					if e = blocker.Resize(available); e != nil {
 						return e

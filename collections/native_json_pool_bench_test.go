@@ -105,6 +105,9 @@ func TestNativeJSONReadPhysicalScratchPoolCOWZeroLeakAndRace(t *testing.T) {
 	if err := warm.Close(); err != nil {
 		t.Fatal(err)
 	}
+	if err := mgr.nativeJSON.db.JoinNativeSemanticCleanup(); err != nil {
+		t.Fatal(err)
+	}
 
 	before := budget.Stats()
 

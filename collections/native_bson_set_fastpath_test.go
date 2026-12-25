@@ -665,6 +665,9 @@ func TestNativeBSONSetFastPathCOWCapacityEnforcementNoLeak(t *testing.T) {
 
 	sawCapacityErr := false
 	for _, headroom := range []uint64{0, 64, 512, 2048, 4096, 8192, 16384} {
+		if err := backend.JoinNativeSemanticCleanup(); err != nil {
+			t.Fatal(err)
+		}
 		blocker, err := budget.AcquireExternal(0)
 		if err != nil {
 			t.Fatal(err)

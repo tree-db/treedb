@@ -321,6 +321,9 @@ func TestNativeIndexCursorCorrectnessAndOverlays(t *testing.T) {
 			}
 
 			// 7. Capacity exhaustion returns ErrCOWCapacity without leaking leases.
+			if err := oldRead.database.JoinNativeSemanticCleanup(); err != nil {
+				t.Fatal(err)
+			}
 			budget := oldRead.capture.NativeAllocator().(nativeHNSWAdmissionBudget)
 			blocker, err := oldRead.capture.NativeAllocator().AdmitNativeBytes(0)
 			if err != nil {

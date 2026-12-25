@@ -366,6 +366,9 @@ func TestTouchNativeRowUpdateCOWCapacityNoLeak(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	if err := col.nativeJSON.db.JoinNativeSemanticCleanup(); err != nil {
+		t.Fatal(err)
+	}
 	beforeDirect := budget.Stats()
 	var refusedCharge uint64
 	gotEntry, directErr := ar.NativeEntryAtRootAdmitted(primaryRoot, []byte("inline-doc"), func(n uint64) error {
@@ -403,6 +406,9 @@ func TestTouchNativeRowUpdateCOWCapacityNoLeak(t *testing.T) {
 		{name: "pointer_tight", id: []byte("pointer-doc"), docLen: len(pointerDoc), headroom: 1024},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			if err := col.nativeJSON.db.JoinNativeSemanticCleanup(); err != nil {
+				t.Fatal(err)
+			}
 			before := budget.Stats()
 			tx, err := col.nativeJSON.Begin(col.name)
 			if err != nil {
@@ -448,6 +454,9 @@ func TestTouchNativeRowUpdateCOWCapacityNoLeak(t *testing.T) {
 			}
 			if gotErr := tx.Commit(); !errors.Is(gotErr, backenddb.ErrClosed) {
 				t.Fatalf("closed tx commit err=%v want ErrClosed", gotErr)
+			}
+			if err := col.nativeJSON.db.JoinNativeSemanticCleanup(); err != nil {
+				t.Fatal(err)
 			}
 			after := budget.Stats()
 			if after.ReservedBytes != before.ReservedBytes || after.ExternalLeases != before.ExternalLeases {

@@ -114,6 +114,9 @@ func TestNativeJSONScalarStateCopyPartialAdmission(t *testing.T) {
 		}
 		return blocker.Resize(available - headroom)
 	}
+	if err := txn.db.JoinNativeSemanticCleanup(); err != nil {
+		t.Fatal(err)
+	}
 	if err = leave(charge - 1); err != nil {
 		t.Fatal(err)
 	}

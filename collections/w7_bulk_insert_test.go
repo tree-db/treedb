@@ -754,6 +754,9 @@ func TestW7BulkInsertAsyncWALEarlyErrorDocsLifetimeAndCapacityRefusal(t *testing
 			}
 			// Hold most of MaxInFlightBytes so preimage hits ErrCOWCapacity cleanly
 			// without leaking pooled buffers or wedging coord.nativeBulkInsertMu.
+			if err := col.nativeJSON.db.JoinNativeSemanticCleanup(); err != nil {
+				t.Fatalf("JoinNativeSemanticCleanup: %v", err)
+			}
 			avail := budget.Limits().MaxInFlightBytes - budget.Stats().ReservedBytes
 			hold := avail - 128<<10
 			blocker, err := budget.AdmitNativeBytes(hold)

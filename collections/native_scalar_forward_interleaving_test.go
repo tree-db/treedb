@@ -105,6 +105,9 @@ func testNativeScalarForwardConcurrentColdPublication(t *testing.T, otherTenant 
 	if state.scalarForwardCount != 0 {
 		t.Fatal("fixture was not cold")
 	}
+	if err := c.nativeJSON.db.JoinNativeSemanticCleanup(); err != nil {
+		t.Fatal(err)
+	}
 	before := budget.Stats()
 	const workers = 8
 	arrived := make(chan struct{}, workers)
@@ -165,6 +168,9 @@ func testNativeScalarForwardConcurrentColdPublication(t *testing.T, otherTenant 
 	state.scalarForwardMu.Lock()
 	count, bytes, lease := state.scalarForwardCount, state.scalarForwardBytes, state.scalarForwardLease
 	state.scalarForwardMu.Unlock()
+	if err := c.nativeJSON.db.JoinNativeSemanticCleanup(); err != nil {
+		t.Fatal(err)
+	}
 	after := budget.Stats()
 	// AdmitNativeBytes rounds the plan and charges the lease allocation itself.
 	charge := memtable.COWAllocationCharge(bytes) + memtable.COWAllocationCharge(uint64(unsafe.Sizeof(*lease)))

@@ -1685,12 +1685,15 @@ func (c *sqlConn) commitActiveTx(ctx context.Context, tx *collections.Transactio
 	stagedTemplateJSON := c.stagedTemplateJSON
 	unlockRead := c.detachTxDDLUnlock()
 	sessionUndo := c.detachTxLocalSessionUndo()
-	c.clearActiveTx(tx)
-	if c.beforeCommitTestHook != nil {
-		c.beforeCommitTestHook()
-	}
-
 	if !tx.HasStagedDDL() && len(ddlOps) == 0 {
+		// Keep tx-registered materializers alive across tx.Commit so commit-time
+		// READ COMMITTED conflict rebases reuse the cached template-v1 handle
+		// instead of opening a new materializer per conflicted row.
+		c.clearActiveTxState(tx)
+		defer closeTxMaterializers(tx)
+		if c.beforeCommitTestHook != nil {
+			c.beforeCommitTestHook()
+		}
 		if c.connector != nil {
 			defer releaseStagedCreateRefs(c.connector.mgr, stagedCreateRefs)
 		}
@@ -1707,6 +1710,11 @@ func (c *sqlConn) commitActiveTx(ctx context.Context, tx *collections.Transactio
 		}
 		c.applySessionUndoSlice(sessionUndo, true)
 		return nil
+	}
+
+	c.clearActiveTx(tx)
+	if c.beforeCommitTestHook != nil {
+		c.beforeCommitTestHook()
 	}
 
 	// Release shared DDL read lock before acquiring exclusive DDL barrier lock

@@ -974,6 +974,10 @@ func (c *sqlConn) detachTxStagedCreateRefs(tx *collections.Transaction) map[stri
 
 func (c *sqlConn) clearActiveTx(tx *collections.Transaction) {
 	closeTxMaterializers(tx)
+	c.clearActiveTxState(tx)
+}
+
+func (c *sqlConn) clearActiveTxState(tx *collections.Transaction) {
 	if c.activeTx == tx {
 		c.activeTx = nil
 		c.txStartMicros = 0
@@ -1442,19 +1446,53 @@ func setStagedTemplateJSONBatch(m *map[string]map[string][]byte, table string, i
 		(*m)[table] = tbl
 	}
 	var (
-		buf []byte
-		off int
+		buf     []byte
+		off     int
+		keySlab []byte
+		keyOff  int
 	)
+	internKey := func(idx int) string {
+		id := ids[idx]
+		if len(id) == 0 {
+			return ""
+		}
+		if len(id) > stagedTemplateJSONDirectMinBytes {
+			return string(id)
+		}
+		if len(keySlab)-keyOff < len(id) {
+			chunkBytes := 0
+			for j := idx; j < n; j++ {
+				sz := len(ids[j])
+				if sz == 0 || sz > stagedTemplateJSONDirectMinBytes {
+					continue
+				}
+				if chunkBytes+sz > stagedTemplateJSONChunkMaxBytes {
+					break
+				}
+				chunkBytes += sz
+			}
+			if chunkBytes < len(id) {
+				chunkBytes = len(id)
+			}
+			keySlab = make([]byte, chunkBytes)
+			keyOff = 0
+		}
+		start := keyOff
+		end := start + len(id)
+		keyOff = end
+		copy(keySlab[start:end], id)
+		return unsafe.String(&keySlab[start], len(id))
+	}
 	for i := 0; i < n; i++ {
 		raw := rawJSONs[i]
 		if len(raw) == 0 {
-			tbl[string(ids[i])] = nil
+			tbl[internKey(i)] = nil
 			continue
 		}
 		if len(raw) > stagedTemplateJSONDirectMinBytes {
 			cp := make([]byte, len(raw))
 			copy(cp, raw)
-			tbl[string(ids[i])] = cp
+			tbl[internKey(i)] = cp
 			continue
 		}
 		if len(buf)-off < len(raw) {
@@ -1479,7 +1517,7 @@ func setStagedTemplateJSONBatch(m *map[string]map[string][]byte, table string, i
 		end := start + len(raw)
 		off = end
 		copy(buf[start:end], raw)
-		tbl[string(ids[i])] = buf[start:end:end]
+		tbl[internKey(i)] = buf[start:end:end]
 	}
 }
 
@@ -3526,9 +3564,10 @@ func execUpdateInTx(
 				rowNarrow := opsHaveNarrowSignedIntInc(rowOps)
 				rowMat := stmtMat
 				// Commit-time safe rebase closure: reuses statement-scoped
-				// materializer/projector ONLY while stagingActive is true
-				// (synchronous stage-time evaluation), and falls back to fresh
-				// handles during deferred commit-time conflict rebase.
+				// materializer/projector while stagingActive is true, and during
+				// deferred commit-time conflict rebase reuses the still-live
+				// tx-registered materializer (closed after tx.Commit returns;
+				// stale template misses auto-refresh via replaceOrReuseRegisteredTxMaterializer).
 				// Never mutates docBytes and always returns newly allocated repl.
 				rebaseFn := func(docBytes []byte) ([]byte, bool, error) {
 					var (
@@ -3540,6 +3579,11 @@ func execUpdateInTx(
 						activeMat = rowMat
 						activeProj = stmtProj
 						activeProjPaths = incPaths
+					} else if !ownStmtMat {
+						activeMat = lookupCachedTxMaterializer(tx, col)
+						if activeMat != nil {
+							txMaterializerReuseHits.Add(1)
+						}
 					}
 					repl, patchedJSON, chg, pErr := patchDocBytesWithGeneratedColsMatProj(rebaseCtx, mgr, col, schema, stmt.Table, id, format, docBytes, nil, false, rowOps, activeMat, activeProj, activeProjPaths)
 					if pErr != nil {
@@ -4198,6 +4242,13 @@ func patchDocBytesForTxWithMat(
 	return patchDocBytesForTxWithMatProj(col, format, current, stagedRawJSON, hasStagedRawJSON, ops, mat, nil, nil)
 }
 
+var templateV1PatchSlicePool = sync.Pool{
+	New: func() any {
+		s := make([]collections.TemplateV1FieldPatch, 0, 4)
+		return &s
+	},
+}
+
 func patchDocBytesForTxWithMatProj(
 	col *collections.Collection,
 	format collections.DocumentFormat,
@@ -4237,24 +4288,24 @@ func patchDocBytesForTxWithMatProj(
 			}
 			activeOps = filtered
 		}
-		var (
-			singlePatchBuf [1]collections.TemplateV1FieldPatch
-			patches        []collections.TemplateV1FieldPatch
-			err            error
-		)
-		if len(activeOps) == 1 && activeOps[0].Kind == updateOpInc {
-			if activeOps[0].IsFloat {
-				singlePatchBuf[0] = collections.PatchIncFloat64(activeOps[0].Path, activeOps[0].DeltaF64)
-			} else {
-				singlePatchBuf[0] = collections.PatchIncInt64(activeOps[0].Path, activeOps[0].DeltaI64)
+		sp := templateV1PatchSlicePool.Get().(*[]collections.TemplateV1FieldPatch)
+		patches, err := buildTemplateV1PatchesInto((*sp)[:0], activeOps)
+		if err != nil {
+			buf := *sp
+			clear(buf[:cap(buf)])
+			if cap(buf) <= 32 {
+				*sp = buf[:0]
+				templateV1PatchSlicePool.Put(sp)
 			}
-			patches = singlePatchBuf[:]
-		} else {
-			patches, err = buildTemplateV1Patches(activeOps)
-			if err != nil {
-				return nil, nil, false, err
-			}
+			return nil, nil, false, err
 		}
+		defer func() {
+			clear(patches)
+			if cap(patches) <= 32 {
+				*sp = patches[:0]
+				templateV1PatchSlicePool.Put(sp)
+			}
+		}()
 		callerProvidedMat := mat != nil
 		if mat == nil {
 			mat, err = col.NewStoredDocumentJSONMaterializer()
@@ -4555,6 +4606,11 @@ func filterMultiDMLJoinResult(joinRes *multiDMLJoinResult, allowed map[string]st
 	}
 }
 
+// testBeforeMultiDMLRCLock is an optional package-internal test hook invoked
+// in evalMultiDMLJoinWithRCLock immediately after the initial join snapshot is
+// evaluated and right before lockTracker.lockIDsSorted acquires row locks.
+var testBeforeMultiDMLRCLock atomic.Pointer[func()]
+
 func evalMultiDMLJoinWithRCLock(
 	ctx context.Context,
 	mgr *collections.CollectionManager,
@@ -4610,10 +4666,6 @@ func evalMultiDMLJoinWithRCLock(
 			if len(joinRes.matchedIDs) == 0 {
 				return joinRes, budget, joinRes.usedPKFastPath, nil
 			}
-			origCandSet = make(map[string]struct{}, len(joinRes.matchedIDs))
-			for _, id := range joinRes.matchedIDs {
-				origCandSet[string(id)] = struct{}{}
-			}
 		} else {
 			// Keep refreshed join retries restricted to the initial target set
 			// so a concurrent commit cannot cause this statement to lock or
@@ -4637,6 +4689,9 @@ func evalMultiDMLJoinWithRCLock(
 		// sorted bytes.Compare lock acquisition.
 		if lockTracker.len() > 0 {
 			lockTracker.restoreAll()
+		}
+		if hook := testBeforeMultiDMLRCLock.Load(); hook != nil {
+			(*hook)()
 		}
 		_, anyRefreshed, err := lockTracker.lockIDsSorted(ctx, joinRes.matchedIDs)
 		if err != nil {
@@ -4662,6 +4717,15 @@ func evalMultiDMLJoinWithRCLock(
 			}
 			lockTracker.restoreUnmatched(joinRes.matchedIDs)
 			return joinRes, budget, joinRes.usedPKFastPath, nil
+		}
+		// Only materialize origCandSet when a snapshot refresh forces a retry
+		// pass, avoiding O(N) map + string allocations on the common allLocked
+		// or non-refreshed fast path.
+		if origCandSet == nil {
+			origCandSet = make(map[string]struct{}, len(joinRes.matchedIDs))
+			for _, id := range joinRes.matchedIDs {
+				origCandSet[string(id)] = struct{}{}
+			}
 		}
 		joinRes.releaseJoinedSlab()
 	}

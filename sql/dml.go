@@ -982,7 +982,17 @@ func buildTemplateV1PatchForRowColumn(op compiledUpdateOp) (collections.Template
 }
 
 func buildTemplateV1Patches(ops []compiledUpdateOp) ([]collections.TemplateV1FieldPatch, error) {
-	patches := make([]collections.TemplateV1FieldPatch, 0, len(ops))
+	if len(ops) == 0 {
+		return nil, nil
+	}
+	return buildTemplateV1PatchesInto(make([]collections.TemplateV1FieldPatch, 0, len(ops)), ops)
+}
+
+func buildTemplateV1PatchesInto(dst []collections.TemplateV1FieldPatch, ops []compiledUpdateOp) ([]collections.TemplateV1FieldPatch, error) {
+	patches := dst[:0]
+	if cap(patches) < len(ops) {
+		patches = make([]collections.TemplateV1FieldPatch, 0, len(ops))
+	}
 	for _, op := range ops {
 		switch op.Kind {
 		case updateOpInc:

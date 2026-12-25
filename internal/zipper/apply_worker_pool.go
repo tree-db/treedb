@@ -56,6 +56,15 @@ func NewApplyWorkerPool(workers int) *ApplyWorkerPool {
 	}
 }
 
+// MaxWorkers returns the maximum worker concurrency configured on p (or 0 when
+// p is nil).
+func (p *ApplyWorkerPool) MaxWorkers() int {
+	if p == nil {
+		return 0
+	}
+	return p.maxWorkers
+}
+
 var (
 	sharedApplyWorkerPoolMu   sync.Mutex
 	sharedApplyWorkerPoolRefs int

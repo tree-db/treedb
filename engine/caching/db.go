@@ -10950,6 +10950,7 @@ type DB struct {
 
 	valueLogDictTrainerMu         sync.RWMutex
 	valueLogDictTrainerClosed     bool
+	valueLogDictPublishRetryNeed  atomic.Bool
 	valueLogDictApplyMu           sync.Mutex
 	valueLogDictQuiesceMu         sync.Mutex
 	valueLogDictQuiesced          atomic.Bool
@@ -16334,7 +16335,7 @@ func (db *DB) StartAutoCheckpoint(interval time.Duration, maxWALBytes int64, idl
 	}
 }
 
-func (db *DB) ensureAutoCheckpointWorker() bool {
+func (db *DB) ensureAutoCheckpointWorkerWithEnqueue(enqueue func()) bool {
 	if db == nil || !db.autoCheckpointOn.Load() || db.closing.Load() {
 		return false
 	}
@@ -16342,6 +16343,9 @@ func (db *DB) ensureAutoCheckpointWorker() bool {
 	if db.autoCheckpointWorkerClosed || db.closing.Load() || !db.autoCheckpointOn.Load() {
 		db.autoCheckpointMu.Unlock()
 		return false
+	}
+	if enqueue != nil {
+		enqueue()
 	}
 	if db.autoCheckpointWorkerRunning {
 		db.autoCheckpointMu.Unlock()
@@ -16357,14 +16361,17 @@ func (db *DB) ensureAutoCheckpointWorker() bool {
 	return true
 }
 
+func (db *DB) ensureAutoCheckpointWorker() bool {
+	return db.ensureAutoCheckpointWorkerWithEnqueue(nil)
+}
+
 func (db *DB) wakeAutoCheckpointWorker() {
-	if !db.ensureAutoCheckpointWorker() {
-		return
-	}
-	select {
-	case db.autoCheckpointWakeCh <- struct{}{}:
-	default:
-	}
+	db.ensureAutoCheckpointWorkerWithEnqueue(func() {
+		select {
+		case db.autoCheckpointWakeCh <- struct{}{}:
+		default:
+		}
+	})
 }
 
 // StartCOWPressureDrain enables the lightweight background worker that drains
@@ -16415,17 +16422,16 @@ func (db *DB) TriggerAutoCheckpoint() {
 	if db == nil || !db.autoCheckpointOn.Load() {
 		return
 	}
-	if !db.ensureAutoCheckpointWorker() {
-		return
-	}
-	select {
-	case db.autoCheckpointOnceCh <- struct{}{}:
-	default:
-	}
-	select {
-	case db.autoCheckpointWakeCh <- struct{}{}:
-	default:
-	}
+	db.ensureAutoCheckpointWorkerWithEnqueue(func() {
+		select {
+		case db.autoCheckpointOnceCh <- struct{}{}:
+		default:
+		}
+		select {
+		case db.autoCheckpointWakeCh <- struct{}{}:
+		default:
+		}
+	})
 }
 
 func (db *DB) foregroundWriteQuietFor(now time.Time, quietWindow time.Duration) bool {
@@ -16976,12 +16982,12 @@ func (db *DB) noteWrite() {
 	if !sampled {
 		// Keep retries distinct from byte-qualified notifications. A pending
 		// retry must not displace a concurrent successful notification.
-		if db.ensureAutoCheckpointWorker() {
+		db.ensureAutoCheckpointWorkerWithEnqueue(func() {
 			select {
 			case db.autoCheckpointResampleCh <- struct{}{}:
 			default:
 			}
-		}
+		})
 		return
 	}
 	db.noteAutoCheckpointWALGrowth(current)
@@ -17026,13 +17032,12 @@ func (db *DB) noteAutoCheckpointWALGrowth(current int64) {
 			break
 		}
 	}
-	if !db.ensureAutoCheckpointWorker() {
-		return
-	}
-	select {
-	case db.autoCheckpointWriteCh <- struct{}{}:
-	default:
-	}
+	db.ensureAutoCheckpointWorkerWithEnqueue(func() {
+		select {
+		case db.autoCheckpointWriteCh <- struct{}{}:
+		default:
+		}
+	})
 }
 
 func (db *DB) noteRead() {

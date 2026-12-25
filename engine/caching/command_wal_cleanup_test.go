@@ -1,6 +1,7 @@
 package caching
 
 import (
+	"bytes"
 	"errors"
 	"sync"
 	"sync/atomic"
@@ -385,9 +386,10 @@ func TestAutoCheckpointLoop_IdleOnlySmallWritesAndTimerlessCommandWALCleanup(t *
 		}
 
 		deadline := time.Now().Add(withRaceTimeout(2 * time.Second))
-		for db.autoCheckpointCount.Load() == 0 {
+		for db.autoCheckpointCount.Load() == 0 || autoCheckpointReasonString(db.autoCheckpointLastReason.Load()) != "idle" {
 			if time.Now().After(deadline) {
-				t.Fatalf("idle-only autoCheckpointLoop never fired without autoCheckpointWriteCh (timersArmed=%t)", db.autoCheckpointTimersArmed.Load())
+				t.Fatalf("idle-only autoCheckpointLoop never completed idle pass without autoCheckpointWriteCh (count=%d reason=%q timersArmed=%t)",
+					db.autoCheckpointCount.Load(), autoCheckpointReasonString(db.autoCheckpointLastReason.Load()), db.autoCheckpointTimersArmed.Load())
 			}
 			time.Sleep(10 * time.Millisecond)
 		}
@@ -455,6 +457,37 @@ func TestAutoCheckpointLoop_IdleOnlySmallWritesAndTimerlessCommandWALCleanup(t *
 			}
 			if time.Now().After(deadline) {
 				t.Fatalf("expected timerless worker to park after cleanup completion (running=%t timersArmed=%t)", running, db.autoCheckpointTimersArmed.Load())
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	})
+
+	t.Run("trigger-auto-checkpoint-enqueues-under-worker-mutex", func(t *testing.T) {
+		dir := t.TempDir()
+		backend := NewMockBackend()
+		db, err := Open(dir, backend, Options{
+			FlushThreshold:           16 << 20,
+			ValueLogPointerThreshold: 16 << 20,
+			JournalLanes:             1,
+		})
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		defer func() { _ = db.Close() }()
+		db.testSkipVlogCheckpointKick = true
+
+		// Size-only mode (interval=0, idleInterval=0) so worker parks immediately after draining.
+		db.StartAutoCheckpoint(0, 1<<30, 0)
+		if err := db.Set([]byte("force-k"), bytes.Repeat([]byte("f"), 64<<10)); err != nil {
+			t.Fatalf("Set: %v", err)
+		}
+		db.TriggerAutoCheckpoint()
+
+		deadline := time.Now().Add(withRaceTimeout(2 * time.Second))
+		for db.autoCheckpointCount.Load() == 0 || autoCheckpointReasonString(db.autoCheckpointLastReason.Load()) != "force" {
+			if time.Now().After(deadline) {
+				t.Fatalf("TriggerAutoCheckpoint did not run force pass (count=%d reason=%q)",
+					db.autoCheckpointCount.Load(), autoCheckpointReasonString(db.autoCheckpointLastReason.Load()))
 			}
 			time.Sleep(10 * time.Millisecond)
 		}

@@ -3,11 +3,15 @@ package caching
 import (
 	"bytes"
 	"context"
+	"errors"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/cespare/xxhash/v2"
+	"github.com/tree-db/compress/zstd"
 	backenddb "treedb.dev/engine/db"
+	"treedb.dev/internal/compression"
 	"treedb.dev/internal/dictdb"
 )
 
@@ -208,5 +212,88 @@ func TestCurrentDictIDRefreshDefersWhileUnsyncedPiggybackPending(t *testing.T) {
 	}
 	if gotID != dictID {
 		t.Fatalf("expected synced dictID=%d, got %d", dictID, gotID)
+	}
+}
+
+type flakyDirectDictStore struct {
+	failRemaining atomic.Int32
+	publishedID   atomic.Uint64
+}
+
+func (s *flakyDirectDictStore) GetCurrent(context.Context) (uint64, error) {
+	return s.publishedID.Load(), nil
+}
+
+func (s *flakyDirectDictStore) GetDictBytes(context.Context, uint64) ([]byte, error) {
+	return []byte("flaky-dict-bytes"), nil
+}
+
+func (s *flakyDirectDictStore) PutDictBytes(context.Context, []byte) (uint64, error) {
+	if s.failRemaining.Add(-1) >= 0 {
+		return 0, errors.New("transient dict publish failure")
+	}
+	return 77, nil
+}
+
+func (s *flakyDirectDictStore) SetCurrent(_ context.Context, id uint64) error {
+	s.publishedID.Store(id)
+	return nil
+}
+
+func TestValueLogDictLoopRetriesUnpublishedActiveProfileAndParks(t *testing.T) {
+	dir := t.TempDir()
+	backend := NewMockBackend()
+	cached, err := Open(dir, backend, Options{
+		FlushThreshold: 4 << 20,
+	})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = cached.Close() }()
+
+	store := &flakyDirectDictStore{}
+	store.failRemaining.Store(2)
+	cached.SetDictStore(store)
+
+	dictBytes := bytes.Repeat([]byte("retry-active-profile|"), 32)
+	tr := compression.NewTrainer(compression.TrainConfig{
+		TrainBytes:     1 << 20,
+		MinRecords:     100,
+		MaxRecordBytes: 1024,
+	}, compression.Config{Kind: compression.KindZSTD, Level: zstd.SpeedFastest}, false, false)
+	if tr == nil {
+		t.Fatal("NewTrainer returned nil")
+	}
+	tr.AcceptProfile(&compression.ActiveProfile{
+		DictHash:     xxhash.Sum64(dictBytes),
+		DictBytes:    len(dictBytes),
+		Dict:         dictBytes,
+		K:            4,
+		PayloadRatio: 0.4,
+		TotalRatio:   0.4,
+		Timestamp:    time.Now(),
+	})
+	cached.valueLogDictTrainerMu.Lock()
+	cached.valueLogDictTrainer = tr
+	cached.valueLogDictTrainerByClass[vlogDictClassSingleValue] = tr
+	cached.valueLogDictTrainerMu.Unlock()
+
+	cached.wg.Add(1)
+	go cached.valueLogDictLoop()
+
+	// Simulate initial callback attempt + queued kick failing twice before backend recovers.
+	cached.applyValueLogDictProfile()
+	cached.valueLogDictKick()
+
+	deadline := time.Now().Add(withRaceTimeout(4 * time.Second))
+	for cached.valueLogDictLastAppliedDictID.Load() != 77 {
+		if time.Now().After(deadline) {
+			t.Fatalf("valueLogDictLoop did not retry unpublished active profile after transient failure (appliedID=%d retryNeed=%t)",
+				cached.valueLogDictLastAppliedDictID.Load(), cached.valueLogDictPublishRetryNeed.Load())
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if cached.valueLogDictPublishRetryNeed.Load() {
+		t.Fatal("expected valueLogDictPublishRetryNeed cleared once active profile published")
 	}
 }

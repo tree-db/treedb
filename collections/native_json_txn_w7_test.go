@@ -525,6 +525,7 @@ func TestW7_1384_TwoCollectionBatch4096_EndToEndCommitAndRace(t *testing.T) {
 		defer debug.SetGCPercent(prevGC)
 
 		var txNext *NativeJSONTxn
+		var round1Tx *NativeJSONTxn
 		for r, in := range rounds {
 			round := r + 1
 			var tx *NativeJSONTxn
@@ -538,9 +539,12 @@ func TestW7_1384_TwoCollectionBatch4096_EndToEndCommitAndRace(t *testing.T) {
 					t.Fatalf("round %d beginPooled: %v", round, err)
 				}
 			}
-			if round == 2 && tx.admitStage0 != nil {
-				// Under -race, Go's sync.Pool.Put drops ~25% of entries; when sync.Pool
-				// did return a recycled txn (admitStage0 != nil), all buffers MUST be warmed.
+			if round == 2 && tx == round1Tx {
+				// Under -race, Go's sync.Pool.Put drops ~25% of entries and Get() can
+				// return a different unwarmed *NativeJSONTxn left in the package-global
+				// nativeJSONTxnPool by an earlier test (which also has admitStage0 != nil
+				// yet zero-cap batch slices). Pointer identity checks whether sync.Pool
+				// actually returned round 1's promoted txn.
 				if cap(tx.pooledDeps) < 2*batchN+2 || cap(tx.batchRows) < batchN || cap(tx.batchChanged) < 2*batchN || cap(tx.batchMutations) < 2*batchN {
 					_ = tx.releasePooled()
 					t.Fatalf("round 2 recycled pool entry not warmed: deps=%d rows=%d changed=%d muts=%d effs=%d",
@@ -567,6 +571,7 @@ func TestW7_1384_TwoCollectionBatch4096_EndToEndCommitAndRace(t *testing.T) {
 					t.Fatalf("round 1 Commit did not promote pool buffers: deps=%d rows=%d changed=%d muts=%d effs=%d",
 						cap(tx.pooledDeps), cap(tx.batchRows), cap(tx.batchChanged), cap(tx.batchMutations), cap(tx.batchEffects))
 				}
+				round1Tx = tx
 				runtime.LockOSThread()
 				relErr := tx.releasePooled()
 				if relErr == nil {

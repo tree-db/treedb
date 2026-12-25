@@ -1838,9 +1838,12 @@ func (b *commandWALPublicBatch) submitCOWWrite(commandSync bool) error {
 		b.cowState.registration = publicCommandWALRegistration{}
 		if registration.awaiting {
 			b.db.commandWALGroupCommit.failPanickedCompletion(b.db)
-		} else if registration.ticket == publicCommandWALFastRelaxedTicket || registration.ticket == publicCommandWALFastRelaxedAppendedTicket {
-			// Registration transferred the public operation lease, but
-			// the caller will not reach completeCOWWrite.
+		} else if registration.ticket == publicCommandWALFastRelaxedTicket ||
+			registration.ticket == publicCommandWALFastRelaxedAppendedTicket ||
+			registration.ticket == publicCommandWALCombinerSharedFastRelaxedTicket ||
+			registration.ticket == publicCommandWALCombinerSharedFastRelaxedAppendedTicket {
+			// Registration transferred the public operation lease (or shared
+			// wave ownership), but the caller will not reach completeCOWWrite.
 			b.db.finishPublicCommandWALGroupPublication(registration.publicCommandWALPublication, db.ErrRecoveryRequired)
 		}
 	}()
@@ -1885,7 +1888,12 @@ func (b *commandWALPublicBatch) registerCOWAppend() error {
 	if err != nil {
 		return err
 	}
-	registration, err := b.db.registerPublicCommandWALCollectedWithSpare(b.opCount*64, nil, b.cowState.commandSync, b.cowState.commandSync, b.cowState.collectionSealed, false, nil, b.appendCOWFrame, spare)
+	sharedOpGate := inner.COWCombinerWaveActive(b.db.txnOwner)
+	if sharedOpGate && inner.COWCombinerNeedsOperationGate(b.db.txnOwner) {
+		b.db.commandWALPublicOperationGate.RLock()
+		inner.AttachCOWCombinerOperationGateUnlock(b.db.txnOwner, b.db.commandWALPublicOperationGate.RUnlock)
+	}
+	registration, err := b.db.registerPublicCommandWALCollectedWithSpareGateMode(b.opCount*64, nil, b.cowState.commandSync, b.cowState.commandSync, b.cowState.collectionSealed, false, sharedOpGate, nil, b.appendCOWFrame, spare)
 	b.cowState.registration = registration
 	return err
 }

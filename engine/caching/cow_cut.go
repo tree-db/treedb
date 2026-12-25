@@ -1436,6 +1436,93 @@ func (p *cowPreparedCut) publishAccepted(ticket rootpublication.AcceptedTicket) 
 	}
 	return nil, returnCustody, nil
 }
+
+// publishAcceptedWave validates the full wave under p.mu BEFORE publishing any
+// shard root or locking c.cutMu (strict lock order p.mu -> c.cutMu), swaps
+// p.next into c.cut, and infallibly commits all tickets atomically so
+// LogicalFrontiers().V/C never advance partially and publishAcceptedWave can
+// never fail after c.cut = p.next. Caller holds writerMu and the wave's shared
+// CommandWALStagingGuardV1 (commandWALRawPublishMu).
+func (p *cowPreparedCut) publishAcceptedWave(tickets []rootpublication.AcceptedTicket, startSeq uint64) (*cowReadCut, error) {
+	if p.consumed {
+		panic("consumed COW cut")
+	}
+	c := p.cache
+	hasTickets := false
+	for _, tk := range tickets {
+		if tk.Valid() {
+			hasTickets = true
+			break
+		}
+	}
+	var waveInstall rootpublication.AcceptedWaveInstall
+	waveCommitted := false
+	if hasTickets {
+		if c.prefix == nil {
+			return nil, rootpublication.ErrAcceptedReceipt
+		}
+		var stackDesc [cowFlatCombinerMaxGroup]rootpublication.AcceptedDescriptor
+		var descriptors []rootpublication.AcceptedDescriptor
+		if len(tickets) <= len(stackDesc) {
+			descriptors = stackDesc[:len(tickets)]
+		} else {
+			descriptors = make([]rootpublication.AcceptedDescriptor, len(tickets))
+		}
+		for i := range tickets {
+			descriptors[i] = rootpublication.AcceptedDescriptor{
+				Sequence:    startSeq + uint64(i+1),
+				RootNeutral: false,
+			}
+		}
+		var err error
+		waveInstall, err = c.prefix.BeginInstallWave(tickets, descriptors)
+		if err != nil {
+			return nil, err
+		}
+		defer func() {
+			if !waveCommitted {
+				waveInstall.Abort()
+			}
+		}()
+	}
+	for _, s := range p.prepared {
+		if s != nil {
+			s.Publish()
+		}
+	}
+	for i := range p.successors {
+		if p.successors[i].writer != nil {
+			if c.successors[i].writer != nil {
+				panic("duplicate raw rollover successor")
+			}
+			c.successors[i] = p.successors[i]
+			p.successors[i] = cowRawSuccessor{}
+		}
+	}
+	c.publications.Add(1)
+	c.cutMu.Lock()
+	old := c.cut
+	if p.opening != old {
+		c.cutMu.Unlock()
+		panic("COW opening cut changed")
+	}
+	c.cut = p.next
+	if hasTickets {
+		waveInstall.Commit()
+		waveCommitted = true
+	}
+	c.activeCuts.Add(1)
+	p.next.refs.Store(1)
+	c.liveCut.Store(p.next)
+	p.opening = nil
+	last := old.refs.Add(-2) == 0
+	c.cutMu.Unlock()
+	p.consumed = true
+	if last {
+		return old, nil
+	}
+	return nil, nil
+}
 func (c *cowCache) beginRead() bool {
 	return c.beginReadStripe(0)
 }

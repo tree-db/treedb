@@ -125,6 +125,8 @@ type publicCommandWALRegistration struct {
 
 const publicCommandWALFastRelaxedTicket = ^uint64(0)
 const publicCommandWALFastRelaxedAppendedTicket = publicCommandWALFastRelaxedTicket - 1
+const publicCommandWALCombinerSharedFastRelaxedTicket = publicCommandWALFastRelaxedTicket - 2
+const publicCommandWALCombinerSharedFastRelaxedAppendedTicket = publicCommandWALFastRelaxedTicket - 3
 
 func (tdb *DB) forcePublicCommandWALGroupCommit() error {
 	if tdb == nil || !tdb.commandWALCached {
@@ -357,6 +359,10 @@ func (tdb *DB) registerPublicCommandWALCollected(bytes int, preparedBytes *int, 
 }
 
 func (tdb *DB) registerPublicCommandWALCollectedWithSpare(bytes int, preparedBytes *int, durable, intentRegistered, collectionSealed, alreadyInstalled bool, pendingBookkeeping *time.Duration, appendFrame func(bool) (uint64, error), spare rootpublication.AcceptedTicket) (_ publicCommandWALRegistration, result error) {
+	return tdb.registerPublicCommandWALCollectedWithSpareGateMode(bytes, preparedBytes, durable, intentRegistered, collectionSealed, alreadyInstalled, false, pendingBookkeeping, appendFrame, spare)
+}
+
+func (tdb *DB) registerPublicCommandWALCollectedWithSpareGateMode(bytes int, preparedBytes *int, durable, intentRegistered, collectionSealed, alreadyInstalled, sharedOpGate bool, pendingBookkeeping *time.Duration, appendFrame func(bool) (uint64, error), spare rootpublication.AcceptedTicket) (_ publicCommandWALRegistration, result error) {
 	// A moved spare is never assigned here unless the existing pending
 	// group's ownership adopts it. Preserve clean error identity otherwise.
 	if spare.Valid() {
@@ -371,28 +377,47 @@ func (tdb *DB) registerPublicCommandWALCollectedWithSpare(bytes int, preparedByt
 	if tdb == nil || !tdb.commandWALCached || tdb.backend == nil || appendFrame == nil {
 		return publication, ErrClosed
 	}
-	if !durable && tdb.beginFastRelaxedPublicCommandWALPublication() {
-		publication.ticket = publicCommandWALFastRelaxedTicket
-		leasePending := true
-		defer func() {
-			if leasePending {
-				tdb.commandWALPublicOperationGate.RUnlock()
-			}
-		}()
-		lsn, err := appendFrame(false)
-		publication.assignedLSN = lsn
-		if lsn != 0 {
-			publication.ticket = publicCommandWALFastRelaxedAppendedTicket
-			if pendingBookkeeping != nil {
-				start := time.Now()
-				tdb.recordPublicCommandWALPendingLSN(lsn)
-				*pendingBookkeeping += time.Since(start)
-			} else {
-				tdb.recordPublicCommandWALPendingLSN(lsn)
-			}
+	if !durable {
+		idle := false
+		if sharedOpGate {
+			group := &tdb.commandWALGroupCommit
+			group.mu.Lock()
+			idle = group.fastRelaxedPublicationIdleLocked()
+			group.mu.Unlock()
+		} else {
+			idle = tdb.beginFastRelaxedPublicCommandWALPublication()
 		}
-		leasePending = false
-		return publication, err
+		if idle {
+			if sharedOpGate {
+				publication.ticket = publicCommandWALCombinerSharedFastRelaxedTicket
+			} else {
+				publication.ticket = publicCommandWALFastRelaxedTicket
+			}
+			leasePending := !sharedOpGate
+			defer func() {
+				if leasePending {
+					tdb.commandWALPublicOperationGate.RUnlock()
+				}
+			}()
+			lsn, err := appendFrame(false)
+			publication.assignedLSN = lsn
+			if lsn != 0 {
+				if sharedOpGate {
+					publication.ticket = publicCommandWALCombinerSharedFastRelaxedAppendedTicket
+				} else {
+					publication.ticket = publicCommandWALFastRelaxedAppendedTicket
+				}
+				if pendingBookkeeping != nil {
+					start := time.Now()
+					tdb.recordPublicCommandWALPendingLSN(lsn)
+					*pendingBookkeeping += time.Since(start)
+				} else {
+					tdb.recordPublicCommandWALPendingLSN(lsn)
+				}
+			}
+			leasePending = false
+			return publication, err
+		}
 	}
 	durableIntentPending := false
 	releaseDurableIntent := func() {
@@ -410,8 +435,10 @@ func (tdb *DB) registerPublicCommandWALCollectedWithSpare(bytes int, preparedByt
 	var leader bool
 	var err error
 	func() {
-		tdb.commandWALPublicOperationGate.RLock()
-		defer tdb.commandWALPublicOperationGate.RUnlock()
+		if !sharedOpGate {
+			tdb.commandWALPublicOperationGate.RLock()
+			defer tdb.commandWALPublicOperationGate.RUnlock()
+		}
 		tdb.commandWALPublicPublishMu.Lock()
 		defer tdb.commandWALPublicPublishMu.Unlock()
 
@@ -920,7 +947,10 @@ func (tdb *DB) finishPublicCommandWALGroupPublication(publication publicCommandW
 	case publicCommandWALFastRelaxedTicket:
 		tdb.commandWALPublicOperationGate.RUnlock()
 		return
-	case publicCommandWALFastRelaxedAppendedTicket:
+	case publicCommandWALCombinerSharedFastRelaxedTicket:
+		// The combiner wave owns and releases commandWALPublicOperationGate.RLock() once.
+		return
+	case publicCommandWALFastRelaxedAppendedTicket, publicCommandWALCombinerSharedFastRelaxedAppendedTicket:
 		if publishErr != nil {
 			if tdb.backend != nil {
 				tdb.backend.MarkCommandWALRecoveryRequired()
@@ -934,7 +964,9 @@ func (tdb *DB) finishPublicCommandWALGroupPublication(publication publicCommandW
 			}
 			group.mu.Unlock()
 		}
-		tdb.commandWALPublicOperationGate.RUnlock()
+		if publication.ticket == publicCommandWALFastRelaxedAppendedTicket {
+			tdb.commandWALPublicOperationGate.RUnlock()
+		}
 		return
 	}
 	ticket := publication.ticket

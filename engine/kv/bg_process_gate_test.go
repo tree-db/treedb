@@ -316,6 +316,13 @@ func TestBgStorageMaintain_ProcessGatePreservesPendingKick(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("pending kick was lost after process gate release")
 	}
+	finishDeadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(finishDeadline) {
+		if !w.inFlight.Load() && w.runs.Load() >= 1 {
+			break
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
 	if compactCalls.Load() != 1 || w.runs.Load() != 1 || w.gateWaits.Load() != 1 {
 		t.Fatalf("expected compactCalls=1 runs=1 gateWaits=1 after grant, got compacts=%d runs=%d waits=%d",
 			compactCalls.Load(), w.runs.Load(), w.gateWaits.Load())

@@ -279,11 +279,21 @@ func TestBgStorageMaintain_AutoMaintainsTextV2AndLatchesClean(t *testing.T) {
 		t.Fatal("expected below-threshold text_v2 coordinator hook to report acted=false")
 	}
 
-	// Let the initial autonomous audit execute and verify 0-Hz clean latch /
-	// zero idle wakeups across 3 intervals / zero backoff / zero spurious
-	// text_v2 rewrites.
-	waitForBGStorageStat(t, 5*time.Second, backend.Stats, "initial bg run while below threshold", func(st map[string]string) bool {
-		return bgStorageStatUint64(t, st, "treedb.bg_storage_compact.runs") >= 1
+	// Wait for a post-seed autonomous audit to complete and park at 0-Hz
+	// clean latch: first drain any in-flight pass that started during seeding,
+	// snapshot postSeedRuns, bump coordinator epoch via NotifyStorageMaintenanceDirty
+	// (so both an already-parked worker and an about-to-fire timer must execute
+	// a fresh post-Notify clean audit), wait for that audit to finish, and
+	// verify zero idle wakeups across 3 intervals / zero backoff / zero
+	// spurious text_v2 rewrites.
+	if err := backend.WaitBackgroundStorageMaintenanceIdle(context.Background()); err != nil {
+		t.Fatalf("WaitBackgroundStorageMaintenanceIdle: %v", err)
+	}
+	postSeedRuns := bgStorageStatUint64(t, backend.Stats(), "treedb.bg_storage_compact.runs")
+	backend.NotifyStorageMaintenanceDirty()
+	waitForBGStorageStat(t, 5*time.Second, backend.Stats, "post-seed bg audit completion while below threshold", func(st map[string]string) bool {
+		return st["treedb.bg_storage_compact.in_flight"] == "false" &&
+			bgStorageStatUint64(t, st, "treedb.bg_storage_compact.runs") > postSeedRuns
 	})
 	latchedRuns := bgStorageStatUint64(t, backend.Stats(), "treedb.bg_storage_compact.runs")
 	time.Sleep(3 * 25 * time.Millisecond)

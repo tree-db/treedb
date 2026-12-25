@@ -1770,6 +1770,8 @@ func TestTxnStageReadCommittedRebaseSavepointAndDelete(t *testing.T) {
 			_ = waiter.Abort()
 			t.Fatalf("expected waiter edge pruned on releaseOne, waiterCount=%d", tbl.waiterCount.Load())
 		}
+		// Clear waiter's FIFO handoff slot before testing the separate restoreMode case on the same key.
+		tbl.clearWait(waiter)
 		// Test restoreMode to non-conflicting mode (Share) when waiter wants Share.
 		if acq, _ := tbl.tryAcquire(key, holder, RowLockModeUpdate); !acq {
 			_ = holder.Abort()

@@ -146,7 +146,7 @@ func TestTxnRowLockTableW6C4_SingleHolderAndMultiHolderTransitions(t *testing.T)
 	s := &tbl.shards[txnRowLockShardIndex(key)]
 	s.mu.Lock()
 	e := s.locks[key]
-	if e == nil || e.owner != tx1 || e.ownerMode != RowLockModeShare || e.holders != nil || e.waitCh != nil {
+	if e == nil || e.owner != tx1 || e.ownerMode != RowLockModeShare || e.holders != nil || e.waitHead != nil || e.waitTail != nil {
 		s.mu.Unlock()
 		t.Fatalf("unexpected inline entry state: %+v", e)
 	}
@@ -159,7 +159,7 @@ func TestTxnRowLockTableW6C4_SingleHolderAndMultiHolderTransitions(t *testing.T)
 	}
 	s.mu.Lock()
 	e = s.locks[key]
-	if e == nil || e.owner != tx1 || e.ownerMode != RowLockModeUpdate || e.holders != nil || e.waitCh != nil {
+	if e == nil || e.owner != tx1 || e.ownerMode != RowLockModeUpdate || e.holders != nil || e.waitHead != nil || e.waitTail != nil {
 		s.mu.Unlock()
 		t.Fatalf("unexpected upgraded entry state: %+v", e)
 	}
@@ -187,9 +187,9 @@ func TestTxnRowLockTableW6C4_SingleHolderAndMultiHolderTransitions(t *testing.T)
 	}
 	s.mu.Lock()
 	e = s.locks[key]
-	if e == nil || e.owner != nil || len(e.holders) != 2 || e.waitCh != nil {
+	if e == nil || e.owner != nil || len(e.holders) != 2 || e.waitHead != nil || e.waitTail != nil {
 		s.mu.Unlock()
-		t.Fatalf("unexpected promoted multi-holder entry: owner=%v holders=%v waitCh=%v", e.owner, e.holders, e.waitCh)
+		t.Fatalf("unexpected promoted multi-holder entry: owner=%v holders=%v waitHead=%v waitTail=%v", e.owner, e.holders, e.waitHead, e.waitTail)
 	}
 	s.mu.Unlock()
 
@@ -299,7 +299,7 @@ func TestTxnRowLockTableW6C4_Concurrent64Stress(t *testing.T) {
 						}
 						select {
 						case <-waitCh:
-							tbl.clearWait(tx)
+							// Preserve FIFO queue position across wakeup.
 						case <-ctx.Done():
 							tbl.clearWait(tx)
 							return false
@@ -373,7 +373,6 @@ func TestTxnRowLockTableW6C4_Concurrent64Stress(t *testing.T) {
 				}
 				select {
 				case <-waitCh:
-					tblClose.clearWait(wtx)
 				case <-time.After(5 * time.Second):
 					t.Errorf("waiter not woken by wakeAllAndClear")
 					return

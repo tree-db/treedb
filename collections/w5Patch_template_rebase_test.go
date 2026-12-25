@@ -1146,6 +1146,9 @@ func TestW5Patch_DistinctPropagatesErrCOWCapacity(t *testing.T) {
 	if _, err := col.Insert([]byte("d1"), env); err != nil {
 		t.Fatalf("Insert d1: %v", err)
 	}
+	if err := owner.Checkpoint(); err != nil {
+		t.Fatalf("Checkpoint: %v", err)
+	}
 	stored, err := col.Get([]byte("d1"))
 	if err != nil {
 		t.Fatalf("Get d1: %v", err)
@@ -1166,6 +1169,11 @@ func TestW5Patch_DistinctPropagatesErrCOWCapacity(t *testing.T) {
 	alloc := mat.nativeRead.capture.NativeAllocator()
 	mat.nativeRead.mu.Unlock()
 
+	// Wait for queued asynchronous semantic cleanup refunds from the preceding
+	// Insert/Checkpoint/Get before draining the COW budget.
+	if err := mat.nativeRead.database.JoinNativeSemanticCleanup(); err != nil {
+		t.Fatalf("JoinNativeSemanticCleanup: %v", err)
+	}
 	var drainLeases []interface{ Close() }
 	defer func() {
 		for _, l := range drainLeases {

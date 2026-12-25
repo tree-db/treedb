@@ -5093,6 +5093,9 @@ func TestVlogGenerationRewriteQueue_LedgerOrdersByStaleRatio(t *testing.T) {
 	db.vlogGenerationRewriteBudgetLastUnixNano.Store(0)
 	db.vlogGenerationLastRewriteUnixNano.Store(time.Now().Add(-2 * vlogGenerationRewriteResumeMinInterval).UnixNano())
 	forceVlogMaintenanceIdle(db)
+	// Scope the exact call-count assertion to this explicit pass. A useful
+	// rewrite leaves eligible debt and otherwise launches an asynchronous drain.
+	holdVlogGenerationRewriteQueueRunnerForTest(t, db)
 	runRewriteQueueMaintenanceForTest(db)
 
 	opts, calls := recorder.recordedRewrite()
@@ -5276,6 +5279,9 @@ func TestVlogGenerationRewriteQueue_PrefersHistoricallyUsefulExpiredRetry(t *tes
 	db.vlogGenerationRewriteBudgetTokensBytes.Store(1024)
 	db.vlogGenerationLastRewriteUnixNano.Store(time.Now().Add(-2 * vlogGenerationRewriteResumeMinInterval).UnixNano())
 	forceVlogMaintenanceIdle(db)
+	// Scope the exact call-count assertion to this explicit pass. A useful
+	// rewrite leaves eligible debt and otherwise launches an asynchronous drain.
+	holdVlogGenerationRewriteQueueRunnerForTest(t, db)
 	runRewriteQueueMaintenanceForTest(db)
 
 	opts, calls := recorder.recordedRewrite()
@@ -5393,6 +5399,9 @@ func TestVlogGenerationRewriteQueue_AdmitsSingleExpiredPenaltyWhenAllDebtRetried
 	db.vlogGenerationRewriteBudgetTokensBytes.Store(1024)
 	db.vlogGenerationLastRewriteUnixNano.Store(time.Now().Add(-2 * vlogGenerationRewriteResumeMinInterval).UnixNano())
 	forceVlogMaintenanceIdle(db)
+	// Scope the exact call-count assertion to this explicit pass. A useful
+	// rewrite leaves eligible debt and otherwise launches an asynchronous drain.
+	holdVlogGenerationRewriteQueueRunnerForTest(t, db)
 	runRewriteQueueMaintenanceForTest(db)
 
 	opts, calls := recorder.recordedRewrite()

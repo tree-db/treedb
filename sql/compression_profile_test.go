@@ -38,7 +38,7 @@ func openCachedLeafLogSQLDB(t *testing.T) (*stdsql.DB, *collections.CollectionMa
 func showCreateTableDDL(t *testing.T, db *stdsql.DB, table string) string {
 	t.Helper()
 	var gotTable, ddl string
-	if err := db.QueryRow(`SHOW CREATE TABLE ` + table).Scan(&gotTable, &ddl); err != nil {
+	if err := db.QueryRow(`SHOW CREATE TABLE `+table).Scan(&gotTable, &ddl); err != nil {
 		t.Fatalf("SHOW CREATE TABLE %s: %v", table, err)
 	}
 	return ddl

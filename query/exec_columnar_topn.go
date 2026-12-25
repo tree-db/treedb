@@ -1350,7 +1350,7 @@ func (cp *CompiledPlan) execColumnarLateTopN(
 		preFilterCols = preFilter.preFilterColumns()
 	}
 	scanOpts := collections.ColumnarBatchScanOptions{
-		EnforceRLS: true,
+		EnforceRLS:                    true,
 		Workers:                       workers,
 		ReadIntegrity:                 collections.ColumnAssetReadIntegrityCachedVerify,
 		IncludeDocIDs:                 includeDocIDs,
@@ -3619,7 +3619,7 @@ func (cp *CompiledPlan) tryExecColumnarDictStringTopK(
 	}
 
 	scanStats, err := cp.col.ScanProjectedColumnsParallel(ctx, cp.columnarFields, collections.ColumnarBatchScanOptions{
-		EnforceRLS: true,
+		EnforceRLS:                    true,
 		Workers:                       workers,
 		ReadIntegrity:                 collections.ColumnAssetReadIntegrityCachedVerify,
 		IncludeDocIDs:                 false,

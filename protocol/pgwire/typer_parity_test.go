@@ -870,7 +870,9 @@ func TestPGWire_TyperParity(t *testing.T) {
 		{"binary_float64_overflow", func() ([]byte, error) { return appendEncodedBinary(nil, float64(1e50), OIDFloat4) }},
 		{"text_float64_overflow", func() ([]byte, error) { return appendEncodedText(nil, float64(1e50), OIDFloat4) }},
 		{"qv_text_float64_overflow", func() ([]byte, error) { return appendEncodedQueryValueText(nil, query.Float64Value(1e50), OIDFloat4) }},
-		{"qv_arr_float64_overflow", func() ([]byte, error) { return appendPGQueryValueArrayText(nil, []query.Value{query.Float64Value(1e50)}, OIDFloat4Array) }},
+		{"qv_arr_float64_overflow", func() ([]byte, error) {
+			return appendPGQueryValueArrayText(nil, []query.Value{query.Float64Value(1e50)}, OIDFloat4Array)
+		}},
 	} {
 		if _, err := fn.call(); err == nil {
 			t.Fatalf("expected 22003 for %s", fn.name)

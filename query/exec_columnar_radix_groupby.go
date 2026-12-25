@@ -16840,7 +16840,7 @@ func (cp *CompiledPlan) execRadixGroupByPass(
 	useZeroCopyGranules := !usePreFilterGranule && preFilter == nil && !partDictBeneficial && !(hasPushedFilter && fastFilterHasDictPred(fastFilter))
 
 	scanOpts := collections.ColumnarBatchScanOptions{
-		EnforceRLS: true,
+		EnforceRLS:                    true,
 		Workers:                       workers,
 		ZonePredicates:                zonePreds,
 		FilterOnlyColumns:             filterOnlyCols,

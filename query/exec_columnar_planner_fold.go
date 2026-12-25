@@ -700,7 +700,7 @@ func (cp *CompiledPlan) tryExecColumnarGroupByLimitEarlyExit(
 	emptyMeta := RowMeta{}
 
 	scanStats, err := cp.col.ScanProjectedColumnsParallel(ctx, cp.columnarFields, collections.ColumnarBatchScanOptions{
-		EnforceRLS: true,
+		EnforceRLS:                    true,
 		Workers:                       workers,
 		ZonePredicates:                zonePreds,
 		SkipStringDictMaterialization: true,

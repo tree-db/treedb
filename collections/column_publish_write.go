@@ -1371,6 +1371,16 @@ func (c *Collection) prepareColumnPublishPlanLease(input columnWritePublishInput
 			}
 		}
 	}
+	var releaseActiveBuild func()
+	if cfg.AssetManager != nil && c.db != nil {
+		releaseActiveBuild = enterActiveColumnAssetBuild(c.db.ColumnAssetRootDir(), cfg.AssetManager.Namespace)
+	}
+	releaseBuildOnErr := true
+	defer func() {
+		if releaseBuildOnErr && releaseActiveBuild != nil {
+			releaseActiveBuild()
+		}
+	}()
 	plan, err := BuildColumnPublishPlan(ColumnPublishPlanInput{
 		sourceDirectoryV2:        sourceDirectory,
 		Collection:               input.meta.Name,
@@ -1415,6 +1425,8 @@ func (c *Collection) prepareColumnPublishPlanLease(input columnWritePublishInput
 	if err != nil {
 		return nil, err
 	}
+	lease.releaseActiveBuild = releaseActiveBuild
+	releaseBuildOnErr = false
 	if input.catalog != nil {
 		if err := c.bindTypedGraphBasePlanClosure(lease, input.catalog.typedGraphBase); err != nil {
 			return nil, errors.Join(err, lease.Abandon())

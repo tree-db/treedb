@@ -478,6 +478,9 @@ func (c *Collection) columnStoreCompactWithPublishLock(ctx context.Context, opts
 		return stats, err
 	}
 
+	if releaseBuild := c.enterActiveColumnAssetBuild(); releaseBuild != nil {
+		defer releaseBuild()
+	}
 	prepState := state
 	prepState.cfg = state.cfg.copy()
 	allowCompactionZSTD := applyCompactionCompressionOverridesWithBalanceProfileExplicit(&prepState.cfg, opts.TypedColumnCompression, opts.AutoCodecProfile, opts.CompressionGoal, opts.BalanceProfile, opts.OverrideBalanceProfile)

@@ -1,6 +1,7 @@
 package collections
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -267,6 +268,15 @@ type ColumnarBatchScanOptions struct {
 	// ErrColumnQueryPlanUnsupported. When EnforceRLS is false, non-bypass RLS
 	// callers continue to fail closed with ErrColumnQueryPlanUnsupported.
 	EnforceRLS bool
+	// EnforceStringListZonePredicates opts in to row-level visibility masking
+	// for caller-supplied ColumnZoneOpContainsAny entries in ZonePredicates
+	// (in addition to part-level dictionary pruning). Callers setting
+	// EnforceStringListZonePredicates MUST honor ProjectedColumnBatch.Visible
+	// (returning rows only where Visible is nil or Visible[i] is true). When
+	// false, caller-supplied ColumnZoneOpContainsAny predicates act only as
+	// part-level zone pruning hints (RLS-injected ContainsAny predicates are
+	// still enforced whenever EnforceRLS is true).
+	EnforceStringListZonePredicates bool
 }
 
 // ColumnarBatchScanStats summarizes a completed parallel projected columnar scan.
@@ -420,15 +430,15 @@ func (c *Collection) ScanProjectedColumnsParallel(
 		colIdx  int
 		zoneIdx int
 	}
-	type projectedRLSStringListBinding struct {
+	type projectedStringListBinding struct {
 		pred    RLSPredicate
 		colName string
 		field   TypedStorageField
 		zoneIdx int
 	}
 	var (
-		rlsBindings           []projectedRLSBinding
-		rlsStringListBindings []projectedRLSStringListBinding
+		rlsBindings        []projectedRLSBinding
+		stringListBindings []projectedStringListBinding
 	)
 	if rlsEnforcePushdown {
 		// Resolve strictly by document Path (falling back to Name only when Path is empty)
@@ -512,7 +522,7 @@ func (c *Collection) ScanProjectedColumnsParallel(
 				opts.ZonePredicates = append(opts.ZonePredicates, zp)
 			}
 			if pred.Op == RLSPredicateContainsAny {
-				rlsStringListBindings = append(rlsStringListBindings, projectedRLSStringListBinding{
+				stringListBindings = append(stringListBindings, projectedStringListBinding{
 					pred:    pred,
 					colName: colName,
 					field:   f,
@@ -551,7 +561,7 @@ func (c *Collection) ScanProjectedColumnsParallel(
 
 	// Validate ColumnZoneOpContainsAny and string_list zone predicates fail-closed.
 	hasAlwaysEmptyZonePred := false
-	for _, zp := range opts.ZonePredicates {
+	for zi, zp := range opts.ZonePredicates {
 		f, hasField := fieldByName[zp.Column]
 		if zp.Op == ColumnZoneOpContainsAny {
 			if !zp.IsString {
@@ -560,14 +570,41 @@ func (c *Collection) ScanProjectedColumnsParallel(
 			if zp.Negated {
 				return ColumnarBatchScanStats{}, fmt.Errorf("%w: ColumnZoneOpContainsAny on %q does not support Negated=true", ErrColumnQueryPlanUnsupported, zp.Column)
 			}
-			if zp.CaseInsensitive {
-				return ColumnarBatchScanStats{}, fmt.Errorf("%w: ColumnZoneOpContainsAny on %q does not support CaseInsensitive=true", ErrColumnQueryPlanUnsupported, zp.Column)
-			}
 			if !hasField || f.ValueType != ColumnStoreValueStringList {
 				return ColumnarBatchScanStats{}, fmt.Errorf("%w: ColumnZoneOpContainsAny on %q requires a declared string_list column", ErrColumnQueryPlanUnsupported, zp.Column)
 			}
 			if len(zp.StrSet) == 0 {
 				hasAlwaysEmptyZonePred = true
+			}
+			if opts.EnforceStringListZonePredicates {
+				colName := cmp.Or(f.Name, f.Path)
+				docPath := cmp.Or(f.Path, f.Name)
+				normZP := zp
+				normZP.Column = colName
+				alreadyBound := false
+				for _, existing := range stringListBindings {
+					if existing.zoneIdx == zi {
+						alreadyBound = true
+						break
+					}
+					if existingZP, ok := existing.pred.ToZonePredicate(existing.colName); ok && columnZonePredicatesEqual(existingZP, normZP) {
+						alreadyBound = true
+						break
+					}
+				}
+				if !alreadyBound {
+					stringListBindings = append(stringListBindings, projectedStringListBinding{
+						pred: RLSPredicate{
+							Field:           docPath,
+							Op:              RLSPredicateContainsAny,
+							StrVals:         zp.StrSet,
+							CaseInsensitive: zp.CaseInsensitive,
+						},
+						colName: colName,
+						field:   f,
+						zoneIdx: zi,
+					})
+				}
 			}
 		} else if hasField && f.ValueType == ColumnStoreValueStringList {
 			return ColumnarBatchScanStats{}, fmt.Errorf("%w: column %q value_type string_list only supports ColumnZoneOpContainsAny", ErrColumnQueryPlanUnsupported, zp.Column)
@@ -1707,7 +1744,7 @@ func (c *Collection) ScanProjectedColumnsParallel(
 			partDocFallbackCounted bool
 		)
 
-		if len(rlsStringListBindings) > 0 && rowCount > 0 {
+		if len(stringListBindings) > 0 && rowCount > 0 {
 			if ws.batch.Visible == nil {
 				if cap(ws.visibleBuf) < rowCount {
 					ws.visibleBuf = make([]bool, rowCount)
@@ -1720,14 +1757,14 @@ func (c *Collection) ScanProjectedColumnsParallel(
 				ws.batch.Visible = ws.visibleBuf
 			}
 			var missingStringListPreds []RLSPredicate
-			for _, sb := range rlsStringListBindings {
+			for _, sb := range stringListBindings {
 				if !part.hasPhysicalColumn(sb.colName) {
 					missingStringListPreds = append(missingStringListPreds, sb.pred)
 					continue
 				}
 				col, ok := part.columnByName(sb.colName)
 				if !ok {
-					setErr(fmt.Errorf("%w: string_list RLS column %q missing from part", ErrColumnQueryPlanUnsupported, sb.colName))
+					setErr(fmt.Errorf("%w: string_list column %q missing from part", ErrColumnQueryPlanUnsupported, sb.colName))
 					return false
 				}
 				if col.Definition.Cardinality > 0 && usedLazy && pview.sectionScoped && lc != nil {
@@ -1736,7 +1773,7 @@ func (c *Collection) ScanProjectedColumnsParallel(
 						return false
 					}
 				}
-				kept, bitsetOut, err := typedColumnAdapterMaskStringListPart(parsed.image, col, rowCount, sb.pred.StrVals, ws.stringListBitset, ws.batch.Visible)
+				kept, bitsetOut, err := typedColumnAdapterMaskStringListPart(parsed.image, col, rowCount, sb.pred.StrVals, sb.pred.CaseInsensitive, ws.stringListBitset, ws.batch.Visible)
 				ws.stringListBitset = bitsetOut
 				if err != nil {
 					setErr(fmt.Errorf("collections: columnar scan string_list mask generation=%d part_id=%d: %w", task.typedRef.Ref.Generation, task.typedRef.Ref.PartID, err))
@@ -1756,6 +1793,8 @@ func (c *Collection) ScanProjectedColumnsParallel(
 					&parsed,
 					part,
 					hasSortKey,
+					usedLazy,
+					pview,
 					rowCount,
 					ws,
 					missingStringListPreds,
@@ -1778,7 +1817,7 @@ func (c *Collection) ScanProjectedColumnsParallel(
 					return true
 				}
 			}
-			// Keep batch rows 1:1 with physical part rows when string_list RLS
+			// Keep batch rows 1:1 with physical part rows when string_list masking
 			// has populated ws.batch.Visible (ZeroCopyGranules still skips 0-visible granules).
 			keepBlock = nil
 		}
@@ -1787,7 +1826,7 @@ func (c *Collection) ScanProjectedColumnsParallel(
 			activeTopKForBlocks = opts.TopKBound
 		}
 		allZonePredsTrue := (!hasNonStringZonePred || allNonStrTrue) && (!hasStringZonePred || allStrTrue)
-		if visState == nil && len(rlsStringListBindings) == 0 && !opts.IncludeDocIDs {
+		if visState == nil && len(stringListBindings) == 0 && !opts.IncludeDocIDs {
 			if preDictBlockPruned {
 				if (hasStringZonePred && !allStrTrue) || activeTopKForBlocks != nil {
 					mask, keptBlocks, _, active := typedColumnAdapterComputeBlockMaskWithTopKInto(part, stringZonePreds, activeTopKForBlocks, topKNullsLast, keepBlock, ws.zoneKeepBlock)
@@ -1939,7 +1978,7 @@ func (c *Collection) ScanProjectedColumnsParallel(
 			var preKeepGranules []bool
 			var preGranuleRowOffsets []int
 			var preGranulePhysicalFirstRows []int
-			if visState == nil && !opts.IncludeDocIDs && len(unionNames) > 0 && !partMissingAny && len(rlsStringListBindings) == 0 && ws.batch.Visible == nil {
+			if visState == nil && !opts.IncludeDocIDs && len(unionNames) > 0 && !partMissingAny && len(stringListBindings) == 0 && ws.batch.Visible == nil {
 				if firstCol, ok := part.columnByName(unionNames[0]); ok {
 					if pc, ok := part.Part.Columns[firstCol.Definition.Name]; ok && len(pc.Blocks) > 0 {
 						numBlocks = len(pc.Blocks)
@@ -2113,6 +2152,101 @@ func (c *Collection) ScanProjectedColumnsParallel(
 				ws.zcPreBatch.ZonePredicates = nil
 				ws.zcPreBatch.AlwaysTrueZoneMask = 0
 				ws.zcPreBatch.AlwaysTrueZonePreds = nil
+			} else if len(stringListBindings) > 0 && ws.batch.Visible != nil {
+				// Evaluate PreFilterGranule per physical granule/block so rejected
+				// granules have their rows masked out in ws.batch.Visible, matching
+				// the zero-copy PreFilterGranule path row-for-row.
+				var blocks []typedcolumn.ColumnBlock
+				for _, name := range unionNames {
+					if col, ok := part.columnByName(name); ok {
+						if pc, ok := part.Part.Columns[col.Definition.Name]; ok && len(pc.Blocks) > 0 {
+							validBlocks := true
+							expectedRow := 0
+							for _, blk := range pc.Blocks {
+								if blk.Descriptor.FirstRow != expectedRow || blk.Descriptor.RowCount < 0 {
+									validBlocks = false
+									break
+								}
+								expectedRow += blk.Descriptor.RowCount
+							}
+							if validBlocks && expectedRow == rowCount {
+								blocks = pc.Blocks
+								break
+							}
+						}
+					}
+				}
+				if len(blocks) > 0 {
+					if cap(ws.zcPreBatch.Columns) < len(ws.preBatch.Columns) {
+						ws.zcPreBatch.Columns = make([]ProjectedColumnSlice, len(ws.preBatch.Columns))
+					} else {
+						ws.zcPreBatch.Columns = ws.zcPreBatch.Columns[:len(ws.preBatch.Columns)]
+					}
+					ws.zcPreBatch.PartIdx = ws.preBatch.PartIdx
+					ws.zcPreBatch.Generation = ws.preBatch.Generation
+					ws.zcPreBatch.PartID = ws.preBatch.PartID
+					ws.zcPreBatch.DocIDs = nil
+					var keptVisCount int64
+					var rejectedGranules int64
+					for bi, blk := range blocks {
+						start := blk.Descriptor.FirstRow
+						end := start + blk.Descriptor.RowCount
+						blkGranules := blk.Descriptor.LastGranule - blk.Descriptor.FirstGranule + 1
+						var blkVis int64
+						for r := start; r < end; r++ {
+							if ws.batch.Visible[r] {
+								blkVis++
+							}
+						}
+						if blkVis == 0 {
+							continue
+						}
+						for ci := range ws.preBatch.Columns {
+							ws.zcPreBatch.Columns[ci] = sliceProjectedColumnRange(ws.preBatch.Columns[ci], start, end)
+						}
+						ws.zcPreBatch.Rows = end - start
+						ws.zcPreBatch.Granules = blkGranules
+						ws.zcPreBatch.Visible = ws.batch.Visible[start:end]
+						blkMask, blkSlice := typedColumnAdapterComputeBlockAlwaysTrueMask(part, opts.ZonePredicates, ws.preBatch.AlwaysTrueZoneMask, ws.preBatch.AlwaysTrueZonePreds, bi, &ws.preBatchScratch.zcAlwaysTrueBuf)
+						ws.zcPreBatch.AlwaysTrueZoneMask = blkMask
+						ws.zcPreBatch.AlwaysTrueZonePreds = blkSlice
+						if blkMask != 0 || len(blkSlice) > 0 {
+							ws.zcPreBatch.ZonePredicates = opts.ZonePredicates
+						} else {
+							ws.zcPreBatch.ZonePredicates = nil
+						}
+						ws.preBatchScratch.zcRowOffsets[0] = 0
+						ws.preBatchScratch.zcRowOffsets[1] = end - start
+						ws.preBatchScratch.zcPhysFirst[0] = start
+						ws.zcPreBatch.GranuleRowOffsets = ws.preBatchScratch.zcRowOffsets[:]
+						ws.zcPreBatch.GranulePhysicalFirstRows = ws.preBatchScratch.zcPhysFirst[:]
+						keep, err := opts.PreFilterGranule(workerID, &ws.zcPreBatch)
+						if err != nil {
+							preErr = err
+							break
+						}
+						if !keep {
+							clear(ws.batch.Visible[start:end])
+							rejectedGranules += int64(blkGranules)
+							continue
+						}
+						anyMatch = true
+						keptVisCount += blkVis
+					}
+					clear(ws.zcPreBatch.Columns)
+					ws.zcPreBatch.Visible = nil
+					ws.zcPreBatch.ZonePredicates = nil
+					ws.zcPreBatch.AlwaysTrueZoneMask = 0
+					ws.zcPreBatch.AlwaysTrueZonePreds = nil
+					if preErr == nil {
+						visCount = keptVisCount
+						if anyMatch && rejectedGranules > 0 {
+							preFilterGranulesPruned.Add(rejectedGranules)
+						}
+					}
+				} else {
+					anyMatch, preErr = opts.PreFilterGranule(workerID, &ws.preBatch)
+				}
 			} else {
 				anyMatch, preErr = opts.PreFilterGranule(workerID, &ws.preBatch)
 			}
@@ -4430,6 +4564,8 @@ func (c *Collection) applyMissingStringListRLSPredicatesForPart(
 	parsed *typedColumnAdapterProjectedPart,
 	part *typedColumnAdapterPart,
 	hasSortKey bool,
+	usedLazy bool,
+	pview columnPhysicalAssetProjectedView,
 	rowCount int,
 	ws *projectedWorkerState,
 	preds []RLSPredicate,
@@ -4449,12 +4585,17 @@ func (c *Collection) applyMissingStringListRLSPredicatesForPart(
 			return 0, 0, fmt.Errorf("%w: physical ref kind=%q unsupported for pre-evolution string_list RLS fallback", ErrColumnQueryPlanUnsupported, task.physical.Ref.Kind)
 		}
 		locatorPart := part.Part
-		if hasSortKey {
-			if _, ok := locatorPart.LocatePrimaryID(0); !ok && rowCount > 0 {
+		if hasSortKey && rowCount > 0 {
+			if _, ok := locatorPart.LocatePrimaryID(0); !ok {
+				if usedLazy && pview.sectionScoped {
+					if err := ws.rc.verifyReadChecksum(pview.raw, task.typedRef.Ref, pview.reader); err != nil {
+						return 0, 0, fmt.Errorf("collections: columnar scan pre-evolution row locators verify generation=%d part_id=%d: %w", task.typedRef.Ref.Generation, task.typedRef.Ref.PartID, err)
+					}
+				}
 				var locErr error
 				locatorPart, locErr = typedcolumn.ColumnPartFromImageWithOptions(parsed.image, typedcolumn.ColumnPartImageReadOptions{
 					IncludeRowLocators:       true,
-					ValidateRowLocators:      false,
+					ValidateRowLocators:      true,
 					IncludeAggregateMetadata: false,
 				})
 				if locErr != nil {
@@ -4462,11 +4603,21 @@ func (c *Collection) applyMissingStringListRLSPredicatesForPart(
 				}
 			}
 		}
-		physRaw, readErr := ws.rc.read(task.physical.Ref, ws.physScratch)
+		// Use a separate read cache for the physical TCS1 image so ReadAt
+		// fallback cannot overwrite ws.rc's reusable buffer backing parsed.image
+		// before projected payload columns are decoded.
+		physRC, rcErr := newColumnPhysicalAssetReadCacheForView(view, ws.rc.readIntegrity)
+		if rcErr != nil {
+			return 0, 0, fmt.Errorf("collections: columnar scan pre-evolution physical cache generation=%d part_id=%d: %w", task.physical.Ref.Generation, task.physical.Ref.PartID, rcErr)
+		}
+		physRC.returnViews = ws.rc.returnViews
+		physRC.forceReadAtFallback = ws.rc.forceReadAtFallback
+		physRC.operationLocal = ws.rc.operationLocal
+		physRaw, readErr := physRC.read(task.physical.Ref, nil)
 		if readErr != nil {
+			_ = physRC.close()
 			return 0, 0, fmt.Errorf("collections: columnar scan pre-evolution physical read generation=%d part_id=%d: %w", task.typedRef.Ref.Generation, task.typedRef.Ref.PartID, readErr)
 		}
-		ws.physScratch = physRaw
 		if cap(ws.docIDs) < rowCount {
 			ws.docIDs = make([][]byte, rowCount)
 		} else {
@@ -4484,6 +4635,13 @@ func (c *Collection) applyMissingStringListRLSPredicatesForPart(
 				physProj.outputByColumn[i] = -1
 			}
 		}
+		var (
+			seenDst   []bool
+			seenCount int
+		)
+		if hasSortKey && rowCount > 0 {
+			seenDst = make([]bool, rowCount)
+		}
 		_, scanErr := scanColumnPhysicalAssetRowsWithManifestOperation(physRaw, task.physical.Ref, view.CollectionName, &physCfg, physProj, task.physical.Reason, func(row columnPhysicalScanRowView) error {
 			if row.RowIndex < 0 || row.RowIndex >= rowCount {
 				return fmt.Errorf("collections: columnar scan pre-evolution doc ID row_index=%d outside part rows=%d", row.RowIndex, rowCount)
@@ -4495,6 +4653,11 @@ func (c *Collection) applyMissingStringListRLSPredicatesForPart(
 					return fmt.Errorf("collections: columnar scan missing sorted row locator for row_index=%d", row.RowIndex)
 				}
 				dstIdx = loc.PartRow
+				if seenDst[dstIdx] {
+					return fmt.Errorf("collections: columnar scan duplicate sorted row locator destination=%d for row_index=%d", dstIdx, row.RowIndex)
+				}
+				seenDst[dstIdx] = true
+				seenCount++
 			}
 			if len(row.ID) > 0 {
 				start := len(ws.docIDArena)
@@ -4503,8 +4666,12 @@ func (c *Collection) applyMissingStringListRLSPredicatesForPart(
 			}
 			return nil
 		})
+		_ = physRC.close()
 		if scanErr != nil {
 			return 0, 0, fmt.Errorf("collections: columnar scan pre-evolution doc ID decode generation=%d part_id=%d: %w", task.typedRef.Ref.Generation, task.typedRef.Ref.PartID, scanErr)
+		}
+		if hasSortKey && rowCount > 0 && seenCount != rowCount {
+			return 0, 0, fmt.Errorf("collections: columnar scan sorted row locator coverage=%d want %d", seenCount, rowCount)
 		}
 		*docIDsLoaded = true
 		docIDs = ws.docIDs

@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"go.mongodb.org/mongo-driver/v2/bson"
 )
@@ -426,13 +427,43 @@ func extractColumnDeclaredRowsFromTemplateV1Documents(cfg ColumnStoreConfig, doc
 	return extractColumnDeclaredRowsFromJSONDocuments(cfg, jsonDocs)
 }
 
+func normalizeTemplateV1JSONUTF8String(b []byte) string {
+	if utf8.Valid(b) {
+		return string(b)
+	}
+	var out strings.Builder
+	out.Grow(len(b) + 8)
+	start := 0
+	for i := 0; i < len(b); {
+		if b[i] < utf8.RuneSelf {
+			i++
+			continue
+		}
+		r, size := utf8.DecodeRune(b[i:])
+		if r == utf8.RuneError && size == 1 {
+			if start < i {
+				out.Write(b[start:i])
+			}
+			out.WriteRune(utf8.RuneError)
+			i++
+			start = i
+			continue
+		}
+		i += size
+	}
+	if start < len(b) {
+		out.Write(b[start:])
+	}
+	return out.String()
+}
+
 func columnStoreSupportsDirectTemplateV1Extract(cfg ColumnStoreConfig) bool {
 	for _, col := range cfg.Columns {
 		switch col.ValueType {
 		case ColumnStoreValueBool, ColumnStoreValueInt64, ColumnStoreValueDouble, ColumnStoreValueFloat32,
 			ColumnStoreValueString, ColumnStoreValueInt8, ColumnStoreValueInt16, ColumnStoreValueInt32,
 			ColumnStoreValueUint8, ColumnStoreValueUint16, ColumnStoreValueUint32, ColumnStoreValueUint64,
-			ColumnStoreValueBytes, ColumnStoreValueFloat32Vector:
+			ColumnStoreValueBytes, ColumnStoreValueFloat32Vector, ColumnStoreValueStringList:
 		default:
 			return false
 		}
@@ -442,6 +473,9 @@ func columnStoreSupportsDirectTemplateV1Extract(cfg ColumnStoreConfig) bool {
 
 func convertColumnDeclaredTemplateV1Value(col ColumnStoreColumn, raw []byte, found bool) (columnDeclaredValue, error) {
 	if !found {
+		if col.ValueType == ColumnStoreValueStringList {
+			return columnDeclaredValue{Type: ColumnStoreValueStringList, Present: true}, nil
+		}
 		if col.Nullable {
 			return columnDeclaredValue{Type: col.ValueType, Present: false, Null: true}, nil
 		}
@@ -451,6 +485,9 @@ func convertColumnDeclaredTemplateV1Value(col ColumnStoreColumn, raw []byte, fou
 		return columnDeclaredValue{}, errors.New("malformed empty template-v1 value")
 	}
 	if raw[0] == templateV1KindNull {
+		if col.ValueType == ColumnStoreValueStringList {
+			return columnDeclaredValue{Type: ColumnStoreValueStringList, Present: true}, nil
+		}
 		if col.Nullable {
 			return columnDeclaredValue{Type: col.ValueType, Present: true, Null: true}, nil
 		}
@@ -611,6 +648,42 @@ func convertColumnDeclaredTemplateV1Value(col ColumnStoreColumn, raw []byte, fou
 			return columnDeclaredValue{}, errors.New("malformed template-v1 string")
 		}
 		val.String = string(raw[pos:])
+	case ColumnStoreValueStringList:
+		if kind != templateV1KindArray {
+			return columnDeclaredValue{}, fmt.Errorf("expected string_list array got template-v1 kind %d", kind)
+		}
+		pos := 1
+		count, err := readTemplateV1Uvarint(raw, &pos)
+		if err != nil {
+			return columnDeclaredValue{}, err
+		}
+		if err := validateTemplateV1ArrayCount(raw, &pos, count); err != nil {
+			return columnDeclaredValue{}, err
+		}
+		var out []string
+		if count > 0 {
+			out = make([]string, int(count))
+		}
+		for i := 0; i < int(count); i++ {
+			if pos >= len(raw) {
+				return columnDeclaredValue{}, errors.New("malformed string_list array element")
+			}
+			ek := raw[pos]
+			pos++
+			if ek != templateV1KindString {
+				return columnDeclaredValue{}, fmt.Errorf("string_list[%d] expected string got template-v1 kind %d", i, ek)
+			}
+			n, err := readTemplateV1Uvarint(raw, &pos)
+			if err != nil || n > uint64(len(raw)-pos) {
+				return columnDeclaredValue{}, fmt.Errorf("malformed string_list[%d] string", i)
+			}
+			out[i] = normalizeTemplateV1JSONUTF8String(raw[pos : pos+int(n)])
+			pos += int(n)
+		}
+		if pos != len(raw) {
+			return columnDeclaredValue{}, errors.New("trailing string_list array data")
+		}
+		val.StringList = out
 	case ColumnStoreValueBytes:
 		switch kind {
 		case templateV1KindBytes:

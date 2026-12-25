@@ -57,13 +57,14 @@ const (
 // secondary indexes, and query-ready sidecar operators without materializing
 // full row documents.
 type RLSPredicate struct {
-	Field   string
-	Op      RLSPredicateOp
-	IsInt64 bool
-	StrVal  string
-	StrVals []string
-	IntVal  int64
-	IntVals []int64
+	Field           string
+	Op              RLSPredicateOp
+	IsInt64         bool
+	StrVal          string
+	StrVals         []string
+	IntVal          int64
+	IntVals         []int64
+	CaseInsensitive bool
 }
 
 // ToZonePredicate converts a declarative RLSPredicate into a ColumnZonePredicate
@@ -73,6 +74,9 @@ func (p RLSPredicate) ToZonePredicate(colName string) (ColumnZonePredicate, bool
 		colName = p.Field
 	}
 	if colName == "" {
+		return ColumnZonePredicate{}, false
+	}
+	if p.CaseInsensitive && (p.Op != RLSPredicateContainsAny || p.IsInt64) {
 		return ColumnZonePredicate{}, false
 	}
 	if p.IsInt64 {
@@ -96,7 +100,13 @@ func (p RLSPredicate) ToZonePredicate(colName string) (ColumnZonePredicate, bool
 		}
 		return ColumnZonePredicate{Column: colName, Op: ColumnZoneOpIn, IsString: true, StrSet: p.StrVals}, true
 	case RLSPredicateContainsAny:
-		return ColumnZonePredicate{Column: colName, Op: ColumnZoneOpContainsAny, IsString: true, StrSet: p.StrVals}, true
+		return ColumnZonePredicate{
+			Column:          colName,
+			Op:              ColumnZoneOpContainsAny,
+			IsString:        true,
+			StrSet:          p.StrVals,
+			CaseInsensitive: p.CaseInsensitive,
+		}, true
 	}
 	return ColumnZonePredicate{}, false
 }
@@ -109,9 +119,12 @@ type Principal struct {
 	// read access (multi-org / workspace-switching callers). Duplicate or empty
 	// entries are ignored; write checks continue to bind against TenantID unless
 	// a custom WriteCheck is configured.
-	TenantIDs   []string
-	SubjectID   string
-	Roles       []string
+	TenantIDs []string
+	SubjectID string
+	Roles     []string
+	// ACLGroups optionally carries ACL group memberships distinct from RBAC
+	// Roles (for example, team/group grants evaluated via RLSPredicateContainsAny).
+	ACLGroups   []string
 	AllowBypass bool
 }
 
@@ -432,6 +445,9 @@ func (c *Collection) ResolveRLSRead(ctx context.Context) (RLSResolvedRead, error
 			if ep.Field == "" {
 				return RLSResolvedRead{}, ErrRLSDenied
 			}
+			if ep.CaseInsensitive && (ep.Op != RLSPredicateContainsAny || ep.IsInt64) {
+				return RLSResolvedRead{}, ErrRLSDenied
+			}
 			switch ep.Op {
 			case RLSPredicateEq:
 			case RLSPredicateIn:
@@ -525,8 +541,11 @@ func matchRLSDocPredicates(doc []byte, format DocumentFormat, preds []RLSPredica
 		if pred.Field == "" {
 			return false
 		}
+		if pred.CaseInsensitive && (pred.Op != RLSPredicateContainsAny || pred.IsInt64) {
+			return false
+		}
 		if pred.Op == RLSPredicateContainsAny {
-			if pred.IsInt64 || !matchRLSStringListContainsAny(doc, format, pred.Field, pred.StrVals) {
+			if pred.IsInt64 || !matchRLSStringListContainsAny(doc, format, pred.Field, pred.StrVals, pred.CaseInsensitive) {
 				return false
 			}
 			continue
@@ -642,7 +661,7 @@ func extractRLSInt64Value(doc []byte, format DocumentFormat, field string) (int6
 }
 
 func matchRLSPredicateSliceValue(col *ProjectedColumnSlice, rowIdx int, pred RLSPredicate) bool {
-	if col == nil || rowIdx < 0 {
+	if col == nil || rowIdx < 0 || pred.CaseInsensitive {
 		return false
 	}
 	if col.Missing != nil && rowIdx < len(col.Missing) && col.Missing[rowIdx] {
@@ -730,6 +749,18 @@ func projectedColumnDictCodeAt(col *ProjectedColumnSlice, rowIdx int) (int, bool
 func rlsStringSliceContains(haystack []string, needle string) bool {
 	for _, v := range haystack {
 		if v == needle {
+			return true
+		}
+	}
+	return false
+}
+
+func rlsStringSliceContainsMatch(haystack []string, needle string, caseInsensitive bool) bool {
+	if !caseInsensitive {
+		return rlsStringSliceContains(haystack, needle)
+	}
+	for _, v := range haystack {
+		if strings.EqualFold(v, needle) {
 			return true
 		}
 	}
@@ -1169,24 +1200,24 @@ func extractRLSTenantValueJSON(doc []byte, field string) (string, bool) {
 	return string(val), true
 }
 
-func matchRLSStringListContainsAny(doc []byte, format DocumentFormat, field string, want []string) bool {
+func matchRLSStringListContainsAny(doc []byte, format DocumentFormat, field string, want []string, caseInsensitive bool) bool {
 	if len(doc) == 0 || field == "" || len(want) == 0 {
 		return false
 	}
 	isBSON := format == DocumentFormatBSON || (format == "" && looksLikeBSONDoc(doc))
 	if isBSON {
-		return matchRLSStringListContainsAnyBSON(doc, field, want)
+		return matchRLSStringListContainsAnyBSON(doc, field, want, caseInsensitive)
 	}
-	if matched, handled := matchRLSStringListContainsAnyJSON(doc, field, want); handled {
+	if matched, handled := matchRLSStringListContainsAnyJSON(doc, field, want, caseInsensitive); handled {
 		return matched
 	}
 	if format != DocumentFormatJSON && looksLikeBSONDoc(doc) {
-		return matchRLSStringListContainsAnyBSON(doc, field, want)
+		return matchRLSStringListContainsAnyBSON(doc, field, want, caseInsensitive)
 	}
 	return false
 }
 
-func matchRLSStringListContainsAnyBSON(doc []byte, field string, want []string) bool {
+func matchRLSStringListContainsAnyBSON(doc []byte, field string, want []string, caseInsensitive bool) bool {
 	var (
 		rv  bson.RawValue
 		err error
@@ -1208,14 +1239,14 @@ func matchRLSStringListContainsAnyBSON(doc []byte, field string, want []string) 
 		if elem.Type != bson.TypeString {
 			return false
 		}
-		if !matched && rlsStringSliceContains(want, elem.StringValue()) {
+		if !matched && rlsStringSliceContainsMatch(want, elem.StringValue(), caseInsensitive) {
 			matched = true
 		}
 	}
 	return matched
 }
 
-func matchRLSStringListContainsAnyJSON(doc []byte, field string, want []string) (matched bool, handled bool) {
+func matchRLSStringListContainsAnyJSON(doc []byte, field string, want []string, caseInsensitive bool) (matched bool, handled bool) {
 	if !utf8.Valid(doc) || bytes.Contains(doc, jsonUnicodeEscapeSeq) {
 		raw, ok := extractJSONLastKeyValueFallback(doc, field)
 		if !ok {
@@ -1231,7 +1262,7 @@ func matchRLSStringListContainsAnyJSON(doc []byte, field string, want []string) 
 			if !isStr {
 				return false, true
 			}
-			if !found && rlsStringSliceContains(want, s) {
+			if !found && rlsStringSliceContainsMatch(want, s, caseInsensitive) {
 				found = true
 			}
 		}
@@ -1269,10 +1300,20 @@ func matchRLSStringListContainsAnyJSON(doc []byte, field string, want []string) 
 			scratch = unescaped[:0]
 			elem = unescaped
 		}
-		for _, w := range want {
-			if len(elem) == len(w) && string(elem) == w {
-				found = true
-				break
+		if caseInsensitive {
+			elemStr := string(elem)
+			for _, w := range want {
+				if strings.EqualFold(elemStr, w) {
+					found = true
+					break
+				}
+			}
+		} else {
+			for _, w := range want {
+				if len(elem) == len(w) && string(elem) == w {
+					found = true
+					break
+				}
 			}
 		}
 	})

@@ -16508,7 +16508,7 @@ func typedColumnAdapterPartMatchesZone(
 	}
 	for _, pred := range preds {
 		if pred.Op == ColumnZoneOpContainsAny {
-			if !pred.IsString || pred.Negated || pred.CaseInsensitive {
+			if !pred.IsString || pred.Negated {
 				continue
 			}
 			if len(pred.StrSet) == 0 {
@@ -18566,7 +18566,18 @@ func evalStringColumnZonePredicate(col typedColumnAdapterColumn, pred ColumnZone
 			}
 			return false
 		case ColumnZoneOpContainsAny:
-			if pred.Negated || pred.CaseInsensitive || len(pred.StrSet) == 0 {
+			if pred.Negated || len(pred.StrSet) == 0 {
+				return false
+			}
+			if pred.CaseInsensitive {
+				for i := 0; i < nSorted; i++ {
+					s := getSorted(i)
+					for _, cand := range pred.StrSet {
+						if strings.EqualFold(s, cand) {
+							return true
+						}
+					}
+				}
 				return false
 			}
 			for _, cand := range pred.StrSet {
@@ -18595,7 +18606,17 @@ func evalStringColumnZonePredicate(col typedColumnAdapterColumn, pred ColumnZone
 		return true
 	}
 	if pred.Op == ColumnZoneOpContainsAny {
-		if pred.Negated || pred.CaseInsensitive || len(pred.StrSet) == 0 {
+		if pred.Negated || len(pred.StrSet) == 0 {
+			return false
+		}
+		if pred.CaseInsensitive {
+			for s := range col.Dictionary {
+				for _, cand := range pred.StrSet {
+					if strings.EqualFold(s, cand) {
+						return true
+					}
+				}
+			}
 			return false
 		}
 		for _, cand := range pred.StrSet {
@@ -18836,9 +18857,12 @@ func PruneTypedColumnAdapterBlocksByZoneMap(
 var typedColumnAdapterStringListPayloadReadCalls atomic.Int64
 
 // typedColumnAdapterBuildStringListAllowedCodeBitset builds a per-part uint64
-// bitset of dictionary codes present in strVals using O(|strVals| * log|dict|)
-// zero-allocation lookups against col's decoded dictionary.
-func typedColumnAdapterBuildStringListAllowedCodeBitset(col typedColumnAdapterColumn, strVals []string, dst []uint64) ([]uint64, bool) {
+// bitset of dictionary codes present in strVals. When caseInsensitive is false,
+// it uses O(|strVals| * log|dict|) zero-allocation lookups against col's decoded
+// dictionary. When caseInsensitive is true, it scans all dictionary entries
+// across col's representation using strings.EqualFold so one query token matches
+// every distinct case-variant dictionary code in the part.
+func typedColumnAdapterBuildStringListAllowedCodeBitset(col typedColumnAdapterColumn, strVals []string, caseInsensitive bool, dst []uint64) ([]uint64, bool) {
 	if len(strVals) == 0 || col.Definition.Cardinality == 0 {
 		return dst[:0], false
 	}
@@ -18850,14 +18874,70 @@ func typedColumnAdapterBuildStringListAllowedCodeBitset(col typedColumnAdapterCo
 		clear(dst)
 	}
 	anyAllowed := false
-	for _, s := range strVals {
-		code, ok := typedColumnAdapterLookupDictCode(col, s)
-		if !ok || code < 0 || uint64(code) >= uint64(col.Definition.Cardinality) {
-			continue
+	if !caseInsensitive {
+		for _, s := range strVals {
+			code, ok := typedColumnAdapterLookupDictCode(col, s)
+			if !ok || code < 0 || uint64(code) >= uint64(col.Definition.Cardinality) {
+				continue
+			}
+			w := int(uint64(code) >> 6)
+			dst[w] |= uint64(1) << (uint64(code) & 63)
+			anyAllowed = true
 		}
-		w := int(uint64(code) >> 6)
-		dst[w] |= uint64(1) << (uint64(code) & 63)
-		anyAllowed = true
+		return dst, anyAllowed
+	}
+	if cd := col.cachedProjectedDict; cd != nil && cd.count() > 0 {
+		n := cd.count()
+		for code := 0; code < n; code++ {
+			if uint64(code) >= uint64(col.Definition.Cardinality) {
+				break
+			}
+			s, ok := cd.valueAt(code)
+			if !ok {
+				continue
+			}
+			for _, want := range strVals {
+				if strings.EqualFold(s, want) {
+					w := int(uint64(code) >> 6)
+					dst[w] |= uint64(1) << (uint64(code) & 63)
+					anyAllowed = true
+					break
+				}
+			}
+		}
+		return dst, anyAllowed
+	}
+	if n := len(col.DictionaryValuesByCode); n > 0 {
+		for code := 0; code < n; code++ {
+			if uint64(code) >= uint64(col.Definition.Cardinality) {
+				break
+			}
+			s := col.DictionaryValuesByCode[code]
+			for _, want := range strVals {
+				if strings.EqualFold(s, want) {
+					w := int(uint64(code) >> 6)
+					dst[w] |= uint64(1) << (uint64(code) & 63)
+					anyAllowed = true
+					break
+				}
+			}
+		}
+		return dst, anyAllowed
+	}
+	if len(col.Dictionary) > 0 {
+		for s, code := range col.Dictionary {
+			if code < 0 || uint64(code) >= uint64(col.Definition.Cardinality) {
+				continue
+			}
+			for _, want := range strVals {
+				if strings.EqualFold(s, want) {
+					w := int(uint64(code) >> 6)
+					dst[w] |= uint64(1) << (uint64(code) & 63)
+					anyAllowed = true
+					break
+				}
+			}
+		}
 	}
 	return dst, anyAllowed
 }
@@ -18870,6 +18950,7 @@ func typedColumnAdapterMaskStringListPart(
 	col typedColumnAdapterColumn,
 	rowCount int,
 	strVals []string,
+	caseInsensitive bool,
 	bitsetDst []uint64,
 	visible []bool,
 ) (kept int, bitsetOut []uint64, err error) {
@@ -18880,7 +18961,7 @@ func typedColumnAdapterMaskStringListPart(
 		clear(visible[:rowCount])
 		return 0, bitsetDst[:0], nil
 	}
-	bitsetOut, anyAllowed := typedColumnAdapterBuildStringListAllowedCodeBitset(col, strVals, bitsetDst)
+	bitsetOut, anyAllowed := typedColumnAdapterBuildStringListAllowedCodeBitset(col, strVals, caseInsensitive, bitsetDst)
 	if !anyAllowed {
 		clear(visible[:rowCount])
 		return 0, bitsetOut, nil

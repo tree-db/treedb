@@ -432,7 +432,7 @@ func columnStoreSupportsDirectTemplateV1Extract(cfg ColumnStoreConfig) bool {
 		case ColumnStoreValueBool, ColumnStoreValueInt64, ColumnStoreValueDouble, ColumnStoreValueFloat32,
 			ColumnStoreValueString, ColumnStoreValueInt8, ColumnStoreValueInt16, ColumnStoreValueInt32,
 			ColumnStoreValueUint8, ColumnStoreValueUint16, ColumnStoreValueUint32, ColumnStoreValueUint64,
-			ColumnStoreValueBytes, ColumnStoreValueFloat32Vector:
+			ColumnStoreValueBytes, ColumnStoreValueFloat32Vector, ColumnStoreValueStringList:
 		default:
 			return false
 		}
@@ -442,6 +442,9 @@ func columnStoreSupportsDirectTemplateV1Extract(cfg ColumnStoreConfig) bool {
 
 func convertColumnDeclaredTemplateV1Value(col ColumnStoreColumn, raw []byte, found bool) (columnDeclaredValue, error) {
 	if !found {
+		if col.ValueType == ColumnStoreValueStringList {
+			return columnDeclaredValue{Type: ColumnStoreValueStringList, Present: true}, nil
+		}
 		if col.Nullable {
 			return columnDeclaredValue{Type: col.ValueType, Present: false, Null: true}, nil
 		}
@@ -451,6 +454,9 @@ func convertColumnDeclaredTemplateV1Value(col ColumnStoreColumn, raw []byte, fou
 		return columnDeclaredValue{}, errors.New("malformed empty template-v1 value")
 	}
 	if raw[0] == templateV1KindNull {
+		if col.ValueType == ColumnStoreValueStringList {
+			return columnDeclaredValue{Type: ColumnStoreValueStringList, Present: true}, nil
+		}
 		if col.Nullable {
 			return columnDeclaredValue{Type: col.ValueType, Present: true, Null: true}, nil
 		}
@@ -611,6 +617,42 @@ func convertColumnDeclaredTemplateV1Value(col ColumnStoreColumn, raw []byte, fou
 			return columnDeclaredValue{}, errors.New("malformed template-v1 string")
 		}
 		val.String = string(raw[pos:])
+	case ColumnStoreValueStringList:
+		if kind != templateV1KindArray {
+			return columnDeclaredValue{}, fmt.Errorf("expected string_list array got template-v1 kind %d", kind)
+		}
+		pos := 1
+		count, err := readTemplateV1Uvarint(raw, &pos)
+		if err != nil {
+			return columnDeclaredValue{}, err
+		}
+		if err := validateTemplateV1ArrayCount(raw, &pos, count); err != nil {
+			return columnDeclaredValue{}, err
+		}
+		var out []string
+		if count > 0 {
+			out = make([]string, int(count))
+		}
+		for i := 0; i < int(count); i++ {
+			if pos >= len(raw) {
+				return columnDeclaredValue{}, errors.New("malformed string_list array element")
+			}
+			ek := raw[pos]
+			pos++
+			if ek != templateV1KindString {
+				return columnDeclaredValue{}, fmt.Errorf("string_list[%d] expected string got template-v1 kind %d", i, ek)
+			}
+			n, err := readTemplateV1Uvarint(raw, &pos)
+			if err != nil || n > uint64(len(raw)-pos) {
+				return columnDeclaredValue{}, fmt.Errorf("malformed string_list[%d] string", i)
+			}
+			out[i] = string(raw[pos : pos+int(n)])
+			pos += int(n)
+		}
+		if pos != len(raw) {
+			return columnDeclaredValue{}, errors.New("trailing string_list array data")
+		}
+		val.StringList = out
 	case ColumnStoreValueBytes:
 		switch kind {
 		case templateV1KindBytes:

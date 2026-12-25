@@ -1,6 +1,7 @@
 package collections
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -267,6 +268,15 @@ type ColumnarBatchScanOptions struct {
 	// ErrColumnQueryPlanUnsupported. When EnforceRLS is false, non-bypass RLS
 	// callers continue to fail closed with ErrColumnQueryPlanUnsupported.
 	EnforceRLS bool
+	// EnforceStringListZonePredicates opts in to row-level visibility masking
+	// for caller-supplied ColumnZoneOpContainsAny entries in ZonePredicates
+	// (in addition to part-level dictionary pruning). Callers setting
+	// EnforceStringListZonePredicates MUST honor ProjectedColumnBatch.Visible
+	// (returning rows only where Visible is nil or Visible[i] is true). When
+	// false, caller-supplied ColumnZoneOpContainsAny predicates act only as
+	// part-level zone pruning hints (RLS-injected ContainsAny predicates are
+	// still enforced whenever EnforceRLS is true).
+	EnforceStringListZonePredicates bool
 }
 
 // ColumnarBatchScanStats summarizes a completed parallel projected columnar scan.
@@ -420,15 +430,15 @@ func (c *Collection) ScanProjectedColumnsParallel(
 		colIdx  int
 		zoneIdx int
 	}
-	type projectedRLSStringListBinding struct {
+	type projectedStringListBinding struct {
 		pred    RLSPredicate
 		colName string
 		field   TypedStorageField
 		zoneIdx int
 	}
 	var (
-		rlsBindings           []projectedRLSBinding
-		rlsStringListBindings []projectedRLSStringListBinding
+		rlsBindings        []projectedRLSBinding
+		stringListBindings []projectedStringListBinding
 	)
 	if rlsEnforcePushdown {
 		// Resolve strictly by document Path (falling back to Name only when Path is empty)
@@ -512,7 +522,7 @@ func (c *Collection) ScanProjectedColumnsParallel(
 				opts.ZonePredicates = append(opts.ZonePredicates, zp)
 			}
 			if pred.Op == RLSPredicateContainsAny {
-				rlsStringListBindings = append(rlsStringListBindings, projectedRLSStringListBinding{
+				stringListBindings = append(stringListBindings, projectedStringListBinding{
 					pred:    pred,
 					colName: colName,
 					field:   f,
@@ -551,7 +561,7 @@ func (c *Collection) ScanProjectedColumnsParallel(
 
 	// Validate ColumnZoneOpContainsAny and string_list zone predicates fail-closed.
 	hasAlwaysEmptyZonePred := false
-	for _, zp := range opts.ZonePredicates {
+	for zi, zp := range opts.ZonePredicates {
 		f, hasField := fieldByName[zp.Column]
 		if zp.Op == ColumnZoneOpContainsAny {
 			if !zp.IsString {
@@ -560,14 +570,41 @@ func (c *Collection) ScanProjectedColumnsParallel(
 			if zp.Negated {
 				return ColumnarBatchScanStats{}, fmt.Errorf("%w: ColumnZoneOpContainsAny on %q does not support Negated=true", ErrColumnQueryPlanUnsupported, zp.Column)
 			}
-			if zp.CaseInsensitive {
-				return ColumnarBatchScanStats{}, fmt.Errorf("%w: ColumnZoneOpContainsAny on %q does not support CaseInsensitive=true", ErrColumnQueryPlanUnsupported, zp.Column)
-			}
 			if !hasField || f.ValueType != ColumnStoreValueStringList {
 				return ColumnarBatchScanStats{}, fmt.Errorf("%w: ColumnZoneOpContainsAny on %q requires a declared string_list column", ErrColumnQueryPlanUnsupported, zp.Column)
 			}
 			if len(zp.StrSet) == 0 {
 				hasAlwaysEmptyZonePred = true
+			}
+			if opts.EnforceStringListZonePredicates {
+				colName := cmp.Or(f.Name, f.Path)
+				docPath := cmp.Or(f.Path, f.Name)
+				normZP := zp
+				normZP.Column = colName
+				alreadyBound := false
+				for _, existing := range stringListBindings {
+					if existing.zoneIdx == zi {
+						alreadyBound = true
+						break
+					}
+					if existingZP, ok := existing.pred.ToZonePredicate(existing.colName); ok && columnZonePredicatesEqual(existingZP, normZP) {
+						alreadyBound = true
+						break
+					}
+				}
+				if !alreadyBound {
+					stringListBindings = append(stringListBindings, projectedStringListBinding{
+						pred: RLSPredicate{
+							Field:           docPath,
+							Op:              RLSPredicateContainsAny,
+							StrVals:         zp.StrSet,
+							CaseInsensitive: zp.CaseInsensitive,
+						},
+						colName: colName,
+						field:   f,
+						zoneIdx: zi,
+					})
+				}
 			}
 		} else if hasField && f.ValueType == ColumnStoreValueStringList {
 			return ColumnarBatchScanStats{}, fmt.Errorf("%w: column %q value_type string_list only supports ColumnZoneOpContainsAny", ErrColumnQueryPlanUnsupported, zp.Column)
@@ -1707,7 +1744,7 @@ func (c *Collection) ScanProjectedColumnsParallel(
 			partDocFallbackCounted bool
 		)
 
-		if len(rlsStringListBindings) > 0 && rowCount > 0 {
+		if len(stringListBindings) > 0 && rowCount > 0 {
 			if ws.batch.Visible == nil {
 				if cap(ws.visibleBuf) < rowCount {
 					ws.visibleBuf = make([]bool, rowCount)
@@ -1720,14 +1757,14 @@ func (c *Collection) ScanProjectedColumnsParallel(
 				ws.batch.Visible = ws.visibleBuf
 			}
 			var missingStringListPreds []RLSPredicate
-			for _, sb := range rlsStringListBindings {
+			for _, sb := range stringListBindings {
 				if !part.hasPhysicalColumn(sb.colName) {
 					missingStringListPreds = append(missingStringListPreds, sb.pred)
 					continue
 				}
 				col, ok := part.columnByName(sb.colName)
 				if !ok {
-					setErr(fmt.Errorf("%w: string_list RLS column %q missing from part", ErrColumnQueryPlanUnsupported, sb.colName))
+					setErr(fmt.Errorf("%w: string_list column %q missing from part", ErrColumnQueryPlanUnsupported, sb.colName))
 					return false
 				}
 				if col.Definition.Cardinality > 0 && usedLazy && pview.sectionScoped && lc != nil {
@@ -1736,7 +1773,7 @@ func (c *Collection) ScanProjectedColumnsParallel(
 						return false
 					}
 				}
-				kept, bitsetOut, err := typedColumnAdapterMaskStringListPart(parsed.image, col, rowCount, sb.pred.StrVals, ws.stringListBitset, ws.batch.Visible)
+				kept, bitsetOut, err := typedColumnAdapterMaskStringListPart(parsed.image, col, rowCount, sb.pred.StrVals, sb.pred.CaseInsensitive, ws.stringListBitset, ws.batch.Visible)
 				ws.stringListBitset = bitsetOut
 				if err != nil {
 					setErr(fmt.Errorf("collections: columnar scan string_list mask generation=%d part_id=%d: %w", task.typedRef.Ref.Generation, task.typedRef.Ref.PartID, err))
@@ -1778,7 +1815,7 @@ func (c *Collection) ScanProjectedColumnsParallel(
 					return true
 				}
 			}
-			// Keep batch rows 1:1 with physical part rows when string_list RLS
+			// Keep batch rows 1:1 with physical part rows when string_list masking
 			// has populated ws.batch.Visible (ZeroCopyGranules still skips 0-visible granules).
 			keepBlock = nil
 		}
@@ -1787,7 +1824,7 @@ func (c *Collection) ScanProjectedColumnsParallel(
 			activeTopKForBlocks = opts.TopKBound
 		}
 		allZonePredsTrue := (!hasNonStringZonePred || allNonStrTrue) && (!hasStringZonePred || allStrTrue)
-		if visState == nil && len(rlsStringListBindings) == 0 && !opts.IncludeDocIDs {
+		if visState == nil && len(stringListBindings) == 0 && !opts.IncludeDocIDs {
 			if preDictBlockPruned {
 				if (hasStringZonePred && !allStrTrue) || activeTopKForBlocks != nil {
 					mask, keptBlocks, _, active := typedColumnAdapterComputeBlockMaskWithTopKInto(part, stringZonePreds, activeTopKForBlocks, topKNullsLast, keepBlock, ws.zoneKeepBlock)
@@ -1939,7 +1976,7 @@ func (c *Collection) ScanProjectedColumnsParallel(
 			var preKeepGranules []bool
 			var preGranuleRowOffsets []int
 			var preGranulePhysicalFirstRows []int
-			if visState == nil && !opts.IncludeDocIDs && len(unionNames) > 0 && !partMissingAny && len(rlsStringListBindings) == 0 && ws.batch.Visible == nil {
+			if visState == nil && !opts.IncludeDocIDs && len(unionNames) > 0 && !partMissingAny && len(stringListBindings) == 0 && ws.batch.Visible == nil {
 				if firstCol, ok := part.columnByName(unionNames[0]); ok {
 					if pc, ok := part.Part.Columns[firstCol.Definition.Name]; ok && len(pc.Blocks) > 0 {
 						numBlocks = len(pc.Blocks)

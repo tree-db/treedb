@@ -5,6 +5,8 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"unsafe"
@@ -910,4 +912,1036 @@ func TestForEachInternalEntryRef_IsolatedFromSameNodeReadsInCallback(t *testing.
 			}
 		})
 	}
+}
+
+type e1InternalFixtureEntry struct {
+	key []byte
+	ref page.ChildRef
+}
+
+func e1BaselineReadUvarintFast(data []byte, pos, limit int) (uint64, int, bool) {
+	if pos >= limit {
+		return 0, pos, false
+	}
+	b := data[pos]
+	if b < 0x80 {
+		return uint64(b), pos + 1, true
+	}
+	v, n := binary.Uvarint(data[pos:limit])
+	if n <= 0 {
+		return 0, pos, false
+	}
+	return v, pos + n, true
+}
+
+// e1BaselineWalkInternalPrefixLeafLogPtrs preserves the pre-E1 per-entry
+// decodeInternalPrefixChild + per-entry callback walk for characterization
+// parity and before/after benchmark comparison.
+func e1BaselineWalkInternalPrefixLeafLogPtrs(n *Node, visit func(page.LeafLogPtr) error) error {
+	m, err := n.parseInternalPrefixMeta()
+	if err != nil {
+		return err
+	}
+	if m.count == 0 {
+		return nil
+	}
+	data := n.data
+	limit := m.streamEnd
+	pos := m.streamStart
+	var st internalPrefixChildDecodeState
+	for i := 0; i < m.count; i++ {
+		isRestart := i%internalPrefixRestartInterval == 0
+		if !isRestart {
+			_, npos, ok := e1BaselineReadUvarintFast(data, pos, limit)
+			if !ok {
+				return ErrCorruptedNode
+			}
+			pos = npos
+		}
+		sufV, npos, ok := e1BaselineReadUvarintFast(data, pos, limit)
+		if !ok || sufV > uint64(limit-npos) {
+			return ErrCorruptedNode
+		}
+		pos = npos + int(sufV)
+		ref, np, derr := e1BaselineDecodeInternalPrefixChild(data, pos, limit, isRestart, &m, &st)
+		if derr != nil {
+			return derr
+		}
+		pos = np
+		if m.leafLogRefs && visit != nil {
+			if err := visit(ref.Log); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func e1BaselineAdvanceInternalPrefixChild(
+	data []byte,
+	pos int,
+	limit int,
+	isRestart bool,
+	m *internalPrefixMeta,
+	st *internalPrefixChildDecodeState,
+) (int, error) {
+	if m.leafLogRefs {
+		if !m.compactChildRefs {
+			if pos+page.LogRecordRefSize > limit {
+				return 0, ErrCorruptedNode
+			}
+			st.rawPos = pos
+			return pos + page.LogRecordRefSize, nil
+		}
+		if pos >= limit {
+			return 0, ErrCorruptedNode
+		}
+		if isRestart {
+			st.prevOffset = 0
+			st.prevLenFlags = 0
+			st.prevLen24 = 0
+		}
+		tag := data[pos]
+		pos++
+		var fileIdx int
+		var subIdx uint16
+		lenFlags := st.prevLenFlags
+		len24 := st.prevLen24
+		if tag < 0x0F {
+			fileIdx = int(tag)
+			if fileIdx >= m.numFiles {
+				return 0, ErrCorruptedNode
+			}
+		} else {
+			fileIdx = int(tag & 0x0F)
+			if fileIdx == 0x0F {
+				fv, npos, ok := e1BaselineReadUvarintFast(data, pos, limit)
+				if !ok || fv > uint64(^uint(0)>>1) {
+					return 0, ErrCorruptedNode
+				}
+				fileIdx = int(fv)
+				pos = npos
+			}
+			if fileIdx < 0 || fileIdx >= m.numFiles {
+				return 0, ErrCorruptedNode
+			}
+			if tag&0x10 != 0 {
+				sv, npos, ok := e1BaselineReadUvarintFast(data, pos, limit)
+				if !ok || sv > uint64(^uint16(0)) {
+					return 0, ErrCorruptedNode
+				}
+				subIdx = uint16(sv)
+				pos = npos
+			}
+			if tag&0x20 != 0 {
+				if pos >= limit {
+					return 0, ErrCorruptedNode
+				}
+				lenFlags = data[pos]
+				pos++
+			}
+			if tag&0x40 != 0 {
+				lv, npos, ok := e1BaselineReadUvarintFast(data, pos, limit)
+				if !ok || lv > 0x00FFFFFF {
+					return 0, ErrCorruptedNode
+				}
+				len24 = uint32(lv)
+				pos = npos
+			}
+		}
+		ov, npos, ok := e1BaselineReadUvarintFast(data, pos, limit)
+		if !ok {
+			return 0, ErrCorruptedNode
+		}
+		pos = npos
+		var offset uint64
+		if isRestart {
+			offset = ov
+		} else {
+			offset = uint64(int64(st.prevOffset) + zigzagDecode64(ov))
+		}
+		st.prevOffset = offset
+		st.prevLenFlags = lenFlags
+		st.prevLen24 = len24
+		st.fileIdx = fileIdx
+		st.subIdx = subIdx
+		return pos, nil
+	}
+	if !m.compactChildRefs {
+		if pos+8 > limit {
+			return 0, ErrCorruptedNode
+		}
+		st.rawPos = pos
+		return pos + 8, nil
+	}
+	dv, npos, ok := e1BaselineReadUvarintFast(data, pos, limit)
+	if !ok {
+		return 0, ErrCorruptedNode
+	}
+	var childID uint64
+	if isRestart {
+		childID = m.baseChildID + dv
+	} else {
+		childID = uint64(int64(st.prevChildID) + zigzagDecode64(dv))
+	}
+	st.prevChildID = childID
+	return npos, nil
+}
+
+func e1BaselineDecodeInternalPrefixChild(
+	data []byte,
+	pos int,
+	limit int,
+	isRestart bool,
+	m *internalPrefixMeta,
+	st *internalPrefixChildDecodeState,
+) (page.ChildRef, int, error) {
+	npos, err := e1BaselineAdvanceInternalPrefixChild(data, pos, limit, isRestart, m, st)
+	if err != nil {
+		return page.ChildRef{}, 0, err
+	}
+	return materializeInternalPrefixChild(data, m, st), npos, nil
+}
+
+func e1BuildInternalNode(
+	tb testing.TB,
+	pageSize int,
+	opts BuilderOptions,
+	entries []e1InternalFixtureEntry,
+) (*Node, []e1InternalFixtureEntry) {
+	tb.Helper()
+	buf := make([]byte, pageSize)
+	b := NewBuilderWithOptions(buf, page.PageTypeInternal, opts)
+	defer b.ReleaseScratch()
+	b.SetPageID(77)
+	var added []e1InternalFixtureEntry
+	for i, e := range entries {
+		if err := b.AddInternalChildRef(e.key, e.ref); err != nil {
+			if errors.Is(err, ErrNodeFull) {
+				break
+			}
+			tb.Fatalf("AddInternalChildRef(%d): %v", i, err)
+		}
+		added = append(added, e)
+	}
+	return b.Finish(), added
+}
+
+func e1AssertInternalWalkParity(
+	t *testing.T,
+	n *Node,
+	want []e1InternalFixtureEntry,
+	leafLog bool,
+	expectCompactHandled bool,
+) {
+	t.Helper()
+	if int(n.Count()) != len(want) {
+		t.Fatalf("Count()=%d want %d", n.Count(), len(want))
+	}
+
+	if !leafLog {
+		wantPages := make([]uint64, len(want))
+		for i, e := range want {
+			ref, err := n.GetInternalChildRef(uint16(i))
+			if err != nil {
+				t.Fatalf("GetInternalChildRef(%d): %v", i, err)
+			}
+			if ref != e.ref {
+				t.Fatalf("GetInternalChildRef(%d)=%+v want %+v", i, ref, e.ref)
+			}
+			wantPages[i] = e.ref.Page
+		}
+
+		seed := []uint64{900001, 900002}
+		stack1 := append([]uint64(nil), seed...)
+		leafCalled := false
+		if err := n.WalkInternalChildren(&stack1, func(page.LeafLogPtr) error {
+			leafCalled = true
+			return nil
+		}); err != nil {
+			t.Fatalf("WalkInternalChildren: %v", err)
+		}
+		if leafCalled {
+			t.Fatalf("WalkInternalChildren invoked leaf callback on !leafLogRefs node")
+		}
+		wantWithSeed := append(append([]uint64(nil), seed...), wantPages...)
+		if !slices.Equal(stack1, wantWithSeed) {
+			t.Fatalf("WalkInternalChildren pages=%v want %v", stack1, wantWithSeed)
+		}
+
+		stack2 := append([]uint64(nil), seed...)
+		batchCalled := false
+		if err := n.WalkInternalChildrenBatch(&stack2, func([]page.LeafLogPtr) error {
+			batchCalled = true
+			return nil
+		}); err != nil {
+			t.Fatalf("WalkInternalChildrenBatch: %v", err)
+		}
+		if batchCalled {
+			t.Fatalf("WalkInternalChildrenBatch invoked leaf batch callback on !leafLogRefs node")
+		}
+		if !slices.Equal(stack2, wantWithSeed) {
+			t.Fatalf("WalkInternalChildrenBatch pages=%v want %v", stack2, wantWithSeed)
+		}
+
+		if n.InternalPrefixCompressedEnabled() {
+			stack3 := append([]uint64(nil), seed...)
+			if err := n.walkInternalPrefixPageChildren(&stack3); err != nil {
+				t.Fatalf("walkInternalPrefixPageChildren: %v", err)
+			}
+			if !slices.Equal(stack3, wantWithSeed) {
+				t.Fatalf("walkInternalPrefixPageChildren pages=%v want %v", stack3, wantWithSeed)
+			}
+			if err := n.walkInternalPrefixLeafLogPtrsBatch(nil); !errors.Is(err, ErrInvalidType) {
+				t.Fatalf("walkInternalPrefixLeafLogPtrsBatch on page node=%v want ErrInvalidType", err)
+			}
+		}
+
+		handled, err := n.ForEachInternalCompactLeafLogFileID(func(uint32) error {
+			t.Fatalf("ForEachInternalCompactLeafLogFileID invoked callback on !leafLogRefs node")
+			return nil
+		})
+		if err != nil || handled {
+			t.Fatalf("ForEachInternalCompactLeafLogFileID=(%v, %v) want (false, nil)", handled, err)
+		}
+		if err := n.ForEachInternalLeafLogFileID(func(uint32) error {
+			t.Fatalf("ForEachInternalLeafLogFileID invoked callback on !leafLogRefs node")
+			return nil
+		}); err != nil {
+			t.Fatalf("ForEachInternalLeafLogFileID=%v want nil", err)
+		}
+		return
+	}
+
+	wantPtrs := make([]page.LeafLogPtr, len(want))
+	wantFileSet := make(map[uint32]struct{}, len(want))
+	var wantDedupOrder []uint32
+	for i, e := range want {
+		ref, err := n.GetInternalChildRef(uint16(i))
+		if err != nil {
+			t.Fatalf("GetInternalChildRef(%d): %v", i, err)
+		}
+		if ref != e.ref {
+			t.Fatalf("GetInternalChildRef(%d)=%+v want %+v", i, ref, e.ref)
+		}
+		wantPtrs[i] = e.ref.Log
+		if _, ok := wantFileSet[e.ref.Log.FileID]; !ok {
+			wantFileSet[e.ref.Log.FileID] = struct{}{}
+			wantDedupOrder = append(wantDedupOrder, e.ref.Log.FileID)
+		}
+	}
+
+	var gotWalk []page.LeafLogPtr
+	var stack1 []uint64
+	if err := n.WalkInternalChildren(&stack1, func(ptr page.LeafLogPtr) error {
+		gotWalk = append(gotWalk, ptr)
+		return nil
+	}); err != nil {
+		t.Fatalf("WalkInternalChildren: %v", err)
+	}
+	if len(stack1) != 0 {
+		t.Fatalf("WalkInternalChildren appended page children %v on leafLogRefs node", stack1)
+	}
+	if !slices.Equal(gotWalk, wantPtrs) {
+		t.Fatalf("WalkInternalChildren ptrs mismatch: got len=%d want len=%d", len(gotWalk), len(wantPtrs))
+	}
+
+	var gotBatch []page.LeafLogPtr
+	var batchSizes []int
+	var stack2 []uint64
+	if err := n.WalkInternalChildrenBatch(&stack2, func(ptrs []page.LeafLogPtr) error {
+		if len(ptrs) == 0 || len(ptrs) > 64 {
+			return fmt.Errorf("unexpected batch size %d", len(ptrs))
+		}
+		batchSizes = append(batchSizes, len(ptrs))
+		gotBatch = append(gotBatch, ptrs...)
+		return nil
+	}); err != nil {
+		t.Fatalf("WalkInternalChildrenBatch: %v", err)
+	}
+	if len(stack2) != 0 {
+		t.Fatalf("WalkInternalChildrenBatch appended page children %v on leafLogRefs node", stack2)
+	}
+	if !slices.Equal(gotBatch, wantPtrs) {
+		for i := 0; i < min(len(gotBatch), len(wantPtrs)); i++ {
+			if gotBatch[i] != wantPtrs[i] {
+				t.Fatalf("WalkInternalChildrenBatch[%d]=%+v (noVPtr=%v sub=%d) want %+v (noVPtr=%v sub=%d)",
+					i,
+					gotBatch[i], gotBatch[i].HasKnownNoValuePtrs(), gotBatch[i].GroupedSubIndex(),
+					wantPtrs[i], wantPtrs[i].HasKnownNoValuePtrs(), wantPtrs[i].GroupedSubIndex())
+			}
+		}
+		t.Fatalf("WalkInternalChildrenBatch len=%d want %d", len(gotBatch), len(wantPtrs))
+	}
+	for i := 0; i+1 < len(batchSizes); i++ {
+		if batchSizes[i] != 64 {
+			t.Fatalf("non-final batch[%d] size=%d want 64 (all=%v)", i, batchSizes[i], batchSizes)
+		}
+	}
+
+	// Nil callback still validates without error.
+	if err := n.WalkInternalChildrenBatch(nil, nil); err != nil {
+		t.Fatalf("WalkInternalChildrenBatch(nil, nil): %v", err)
+	}
+
+	if n.InternalPrefixCompressedEnabled() {
+		var dummy []uint64
+		if err := n.walkInternalPrefixPageChildren(&dummy); !errors.Is(err, ErrInvalidType) {
+			t.Fatalf("walkInternalPrefixPageChildren on leafLog node=%v want ErrInvalidType", err)
+		}
+	}
+
+	var compactFiles []uint32
+	handled, err := n.ForEachInternalCompactLeafLogFileID(func(fid uint32) error {
+		compactFiles = append(compactFiles, fid)
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("ForEachInternalCompactLeafLogFileID: %v", err)
+	}
+	if handled != expectCompactHandled {
+		t.Fatalf("ForEachInternalCompactLeafLogFileID handled=%v want %v", handled, expectCompactHandled)
+	}
+	if expectCompactHandled {
+		if !slices.Equal(compactFiles, wantDedupOrder) {
+			t.Fatalf("ForEachInternalCompactLeafLogFileID=%v want exact deduplicated footer %v", compactFiles, wantDedupOrder)
+		}
+	} else if len(compactFiles) != 0 {
+		t.Fatalf("ForEachInternalCompactLeafLogFileID emitted %v when handled=false", compactFiles)
+	}
+
+	gotFileSet := make(map[uint32]struct{}, len(wantFileSet))
+	if err := n.ForEachInternalLeafLogFileID(func(fid uint32) error {
+		gotFileSet[fid] = struct{}{}
+		return nil
+	}); err != nil {
+		t.Fatalf("ForEachInternalLeafLogFileID: %v", err)
+	}
+	if len(gotFileSet) != len(wantFileSet) {
+		t.Fatalf("ForEachInternalLeafLogFileID set=%v want %v", gotFileSet, wantFileSet)
+	}
+	for fid := range wantFileSet {
+		if _, ok := gotFileSet[fid]; !ok {
+			t.Fatalf("ForEachInternalLeafLogFileID missing FileID %d (got=%v want=%v)", fid, gotFileSet, wantFileSet)
+		}
+	}
+}
+
+func TestInternalPrefixWalkBatchAndCompactFooterFileIDs_ExactParityAndCorruptionRejection(t *testing.T) {
+	t.Run("page_children_encodings_and_long_varint_keys", func(t *testing.T) {
+		configs := []struct {
+			name string
+			opts BuilderOptions
+		}{
+			{name: "prefix_compact", opts: BuilderOptions{InternalPrefixCompression: true, InternalCompactChildRefs: true}},
+			{name: "prefix_plain_refs", opts: BuilderOptions{InternalPrefixCompression: true, InternalCompactChildRefs: false}},
+			{name: "base_delta", opts: BuilderOptions{InternalBaseDelta: true}},
+			{name: "plain_slotted", opts: BuilderOptions{}},
+		}
+		for _, cfg := range configs {
+			for _, targetCount := range []int{1, 15, 16, 17, 64, 65, 140} {
+				t.Run(fmt.Sprintf("%s/count=%d", cfg.name, targetCount), func(t *testing.T) {
+					entries := make([]e1InternalFixtureEntry, 0, targetCount)
+					for i := 0; i < targetCount; i++ {
+						var k []byte
+						switch {
+						case i == 0:
+							k = []byte{}
+						case i == 3 || i == 16 || i == 18:
+							// Exercise >128B shared prefix and >128B suffix varints on both
+							// restart (i==16) and non-restart (i==3, 18) entries.
+							longPrefix := strings.Repeat("p", 140)
+							longSuffix := strings.Repeat("s", 135)
+							k = []byte(fmt.Sprintf("a/%s/%04d/%s", longPrefix, i, longSuffix))
+						default:
+							k = []byte(fmt.Sprintf("m/tenant/collection/item_%05d", i))
+						}
+						pid := uint64(10000 + i*13)
+						switch {
+						case i == 5:
+							pid = 120 // negative delta + minChild recompute
+						case i == 17:
+							pid = 40 // negative delta across restart
+						case i%11 == 0:
+							pid = uint64(200000 + i*1024) // >u16 delta for base-delta u32 & multi-byte varint
+						}
+						entries = append(entries, e1InternalFixtureEntry{
+							key: k,
+							ref: page.PageChildRef(pid),
+						})
+					}
+					n, added := e1BuildInternalNode(t, page.PageSize, cfg.opts, entries)
+					if len(added) == 0 {
+						t.Fatalf("expected non-empty node")
+					}
+					e1AssertInternalWalkParity(t, n, added, false, false)
+				})
+			}
+		}
+	})
+
+	t.Run("leaf_log_numFiles_1_to_32_and_mixed_flags", func(t *testing.T) {
+		encodings := []struct {
+			name          string
+			opts          BuilderOptions
+			expectCompact bool
+		}{
+			{
+				name:          "prefix_compact",
+				opts:          BuilderOptions{InternalPrefixCompression: true, InternalCompactChildRefs: true},
+				expectCompact: true,
+			},
+			{
+				name:          "prefix_plain_refs",
+				opts:          BuilderOptions{InternalPrefixCompression: true, InternalCompactChildRefs: false},
+				expectCompact: false,
+			},
+			{
+				name:          "plain_slotted",
+				opts:          BuilderOptions{InternalPrefixCompression: false, InternalCompactChildRefs: false},
+				expectCompact: false,
+			},
+		}
+		for _, enc := range encodings {
+			t.Run(enc.name, func(t *testing.T) {
+				for numFiles := 1; numFiles <= 32; numFiles++ {
+					// Ensure >=65 entries (crosses 64-entry batch + 16-entry restarts)
+					// and touches every fileIdx in 0..numFiles-1 (covering tag < 0x0F,
+					// tag&0x0F == 0x0F with inlineFiles[15], and fileIdx >= 16).
+					total := max(70, numFiles*3)
+					entries := make([]e1InternalFixtureEntry, 0, total)
+					for i := 0; i < total; i++ {
+						var k []byte
+						if i == 0 {
+							k = []byte{}
+						} else {
+							k = []byte(fmt.Sprintf("t\x00repo/pkg/subpkg/symbol_%05d", i))
+						}
+						// Include synthetic FileID == 0 when numFiles == 32 to verify
+						// FileID == 0 parity with WalkInternalChildren.
+						var fid uint32
+						if numFiles == 32 && i%numFiles == 0 {
+							fid = 0
+						} else {
+							fid = uint32(1000 + (i%numFiles)*7)
+						}
+						offset := uint64(4096 * (50 + i*2 - (i%4)*3))
+						var lenHint uint32
+						switch i % 5 {
+						case 0:
+							lenHint = (uint32(0x80) << 24) | 4096 // grouped flag + 2-byte len24
+						case 1:
+							lenHint = (uint32(0x80) << 24) | 4096 // unchanged flags & len24
+						case 2:
+							lenHint = (uint32(0x00) << 24) | 4096 // changed flags only (tag&0x20)
+						case 3:
+							lenHint = (uint32(0x00) << 24) | 96 // changed len24 < 128 only (tag&0x40)
+						default:
+							lenHint = (uint32(0xC0) << 24) | 0x00AB1234 // both changed + 3-byte len24
+						}
+						ptr := page.LeafLogPtr{
+							FileID:           fid,
+							Offset:           offset,
+							RecordLengthHint: lenHint,
+							SubIndex:         uint16((i * 17) % 255),
+						}.WithKnownNoValuePtrs(i%2 == 1 || i%7 == 0)
+						entries = append(entries, e1InternalFixtureEntry{
+							key: k,
+							ref: page.LeafLogChildRef(ptr),
+						})
+					}
+					n, added := e1BuildInternalNode(t, page.PageSize, enc.opts, entries)
+					if enc.expectCompact && len(added) < 65 {
+						t.Fatalf("numFiles=%d fitted only %d entries, want >=65", numFiles, len(added))
+					}
+					e1AssertInternalWalkParity(t, n, added, true, enc.expectCompact)
+				}
+			})
+		}
+	})
+
+	t.Run("grouped_K_1_to_255_and_batch_boundaries", func(t *testing.T) {
+		for _, kGroup := range []int{1, 2, 15, 16, 17, 63, 64, 65, 128, 129, 255} {
+			t.Run(fmt.Sprintf("K=%d", kGroup), func(t *testing.T) {
+				entries := make([]e1InternalFixtureEntry, 0, kGroup)
+				const sharedFrameOffset = uint64(64 * 1024)
+				const sharedFrameLen = (uint32(0x80) << 24) | 12288
+				for sub := 0; sub < kGroup; sub++ {
+					k := []byte(fmt.Sprintf("grp/%04d", sub))
+					ptr := page.LeafLogPtr{
+						FileID:           uint32(42 + (sub / 128)),
+						Offset:           sharedFrameOffset,
+						RecordLengthHint: sharedFrameLen,
+						SubIndex:         uint16(sub),
+					}.WithKnownNoValuePtrs(sub%3 != 0)
+					entries = append(entries, e1InternalFixtureEntry{
+						key: k,
+						ref: page.LeafLogChildRef(ptr),
+					})
+				}
+				n, added := e1BuildInternalNode(t, page.PageSize, BuilderOptions{
+					InternalPrefixCompression: true,
+					InternalCompactChildRefs:  true,
+				}, entries)
+				if len(added) != kGroup {
+					t.Fatalf("K=%d fitted %d entries in 4KiB page, want all %d", kGroup, len(added), kGroup)
+				}
+				e1AssertInternalWalkParity(t, n, added, true, true)
+
+				var basePtrs []page.LeafLogPtr
+				if err := e1BaselineWalkInternalPrefixLeafLogPtrs(n, func(ptr page.LeafLogPtr) error {
+					basePtrs = append(basePtrs, ptr)
+					return nil
+				}); err != nil {
+					t.Fatalf("e1BaselineWalkInternalPrefixLeafLogPtrs: %v", err)
+				}
+				var candPtrs []page.LeafLogPtr
+				if err := n.walkInternalPrefixLeafLogPtrsBatch(func(ptrs []page.LeafLogPtr) error {
+					candPtrs = append(candPtrs, ptrs...)
+					return nil
+				}); err != nil {
+					t.Fatalf("walkInternalPrefixLeafLogPtrsBatch: %v", err)
+				}
+				if !slices.Equal(candPtrs, basePtrs) {
+					t.Fatalf("K=%d candidate != baseline", kGroup)
+				}
+			})
+		}
+	})
+
+	t.Run("empty_nodes_and_early_stop_errors_and_invalid_type", func(t *testing.T) {
+		// Leaf node rejects all internal walk/FileID methods with ErrInvalidType.
+		leafBuf := make([]byte, page.PageSize)
+		lb := NewBuilderWithOptions(leafBuf, page.PageTypeLeaf, BuilderOptions{})
+		lb.SetPageID(1)
+		leafNode := lb.Finish()
+		var stack []uint64
+		if err := leafNode.WalkInternalChildren(&stack, nil); !errors.Is(err, ErrInvalidType) {
+			t.Fatalf("leaf WalkInternalChildren=%v want ErrInvalidType", err)
+		}
+		if err := leafNode.WalkInternalChildrenBatch(&stack, nil); !errors.Is(err, ErrInvalidType) {
+			t.Fatalf("leaf WalkInternalChildrenBatch=%v want ErrInvalidType", err)
+		}
+		if _, err := leafNode.ForEachInternalCompactLeafLogFileID(nil); !errors.Is(err, ErrInvalidType) {
+			t.Fatalf("leaf ForEachInternalCompactLeafLogFileID=%v want ErrInvalidType", err)
+		}
+		if err := leafNode.ForEachInternalLeafLogFileID(nil); !errors.Is(err, ErrInvalidType) {
+			t.Fatalf("leaf ForEachInternalLeafLogFileID=%v want ErrInvalidType", err)
+		}
+
+		// Empty compact prefix leaf-log internal node (m.count == 0, m.numFiles == 0)
+		// handles cleanly with 0 callbacks and nil error.
+		emptyBuf := make([]byte, page.PageSize)
+		emptyNode := NewNode(emptyBuf)
+		emptyNode.SetPageID(2)
+		emptyNode.SetType(page.PageTypeInternal)
+		emptyNode.setRawFlags(uint16(page.PageTypeInternal) | internalPrefixCompressedFlag | internalCompactChildRefsFlag | internalLeafLogRefsFlag)
+		emptyNode.SetCount(0)
+		tailPos := len(emptyBuf) - internalPrefixFooterTailSize
+		metaStart := tailPos - 2
+		putUint16At(emptyBuf, metaStart, 0) // numFiles = 0
+		putUint16At(emptyBuf, tailPos, uint16(NodeHeaderSize))
+		putUint16At(emptyBuf, tailPos+2, 2) // metaSize = 2
+
+		handled, err := emptyNode.ForEachInternalCompactLeafLogFileID(func(uint32) error {
+			t.Fatalf("unexpected callback on empty compact node")
+			return nil
+		})
+		if err != nil || !handled {
+			t.Fatalf("empty compact ForEachInternalCompactLeafLogFileID=(%v, %v) want (true, nil)", handled, err)
+		}
+		if err := emptyNode.ForEachInternalLeafLogFileID(func(uint32) error {
+			t.Fatalf("unexpected callback on empty compact node")
+			return nil
+		}); err != nil {
+			t.Fatalf("empty compact ForEachInternalLeafLogFileID=%v want nil", err)
+		}
+		if err := emptyNode.WalkInternalChildrenBatch(&stack, func([]page.LeafLogPtr) error {
+			t.Fatalf("unexpected batch callback on empty compact node")
+			return nil
+		}); err != nil {
+			t.Fatalf("empty compact WalkInternalChildrenBatch=%v want nil", err)
+		}
+
+		// Early-stop error propagation from batch callback and FileID callback.
+		stopErr := errors.New("stop walk sentinel")
+		entries := make([]e1InternalFixtureEntry, 90)
+		for i := range entries {
+			entries[i] = e1InternalFixtureEntry{
+				key: []byte(fmt.Sprintf("k/%04d", i)),
+				ref: page.LeafLogChildRef(page.LeafLogPtr{
+					FileID:           uint32(10 + i%4),
+					Offset:           uint64(i * 4096),
+					RecordLengthHint: 4096,
+				}),
+			}
+		}
+		n, _ := e1BuildInternalNode(t, page.PageSize, BuilderOptions{
+			InternalPrefixCompression: true,
+			InternalCompactChildRefs:  true,
+		}, entries)
+		batchesSeen := 0
+		if err := n.WalkInternalChildrenBatch(nil, func([]page.LeafLogPtr) error {
+			batchesSeen++
+			if batchesSeen == 2 {
+				return stopErr
+			}
+			return nil
+		}); !errors.Is(err, stopErr) || batchesSeen != 2 {
+			t.Fatalf("early stop WalkInternalChildrenBatch=(%v, batches=%d) want (%v, 2)", err, batchesSeen, stopErr)
+		}
+		filesSeen := 0
+		if err := n.ForEachInternalLeafLogFileID(func(uint32) error {
+			filesSeen++
+			if filesSeen == 2 {
+				return stopErr
+			}
+			return nil
+		}); !errors.Is(err, stopErr) || filesSeen != 2 {
+			t.Fatalf("early stop ForEachInternalLeafLogFileID=(%v, files=%d) want (%v, 2)", err, filesSeen, stopErr)
+		}
+	})
+
+	t.Run("corruption_rejection", func(t *testing.T) {
+		cloneNode := func(src *Node) (*Node, []byte) {
+			cp := append([]byte(nil), src.Data()...)
+			return NewNode(cp), cp
+		}
+
+		// Build a clean 20-entry compact leaf-log prefix node and 20-entry page-ref prefix node.
+		leafEntries := make([]e1InternalFixtureEntry, 20)
+		pageEntries := make([]e1InternalFixtureEntry, 20)
+		for i := 0; i < 20; i++ {
+			k := []byte(fmt.Sprintf("corrupt/test/key_%04d", i))
+			leafEntries[i] = e1InternalFixtureEntry{
+				key: k,
+				ref: page.LeafLogChildRef(page.LeafLogPtr{
+					FileID:           uint32(5 + (i % 3)),
+					Offset:           uint64((i + 1) * 4096),
+					RecordLengthHint: (uint32(0x80) << 24) | 4096,
+					SubIndex:         uint16(i % 4),
+				}.WithKnownNoValuePtrs(i%2 == 1)),
+			}
+			pageEntries[i] = e1InternalFixtureEntry{
+				key: k,
+				ref: page.PageChildRef(uint64(500 + i*5)),
+			}
+		}
+		baseLeafCompact, _ := e1BuildInternalNode(t, page.PageSize, BuilderOptions{
+			InternalPrefixCompression: true,
+			InternalCompactChildRefs:  true,
+		}, leafEntries)
+		baseLeafPlain, _ := e1BuildInternalNode(t, page.PageSize, BuilderOptions{
+			InternalPrefixCompression: true,
+			InternalCompactChildRefs:  false,
+		}, leafEntries)
+		basePageCompact, _ := e1BuildInternalNode(t, page.PageSize, BuilderOptions{
+			InternalPrefixCompression: true,
+			InternalCompactChildRefs:  true,
+		}, pageEntries)
+		basePagePlain, _ := e1BuildInternalNode(t, page.PageSize, BuilderOptions{
+			InternalPrefixCompression: true,
+			InternalCompactChildRefs:  false,
+		}, pageEntries)
+
+		// 1. m.count > 0 && m.numFiles == 0 in compact leaf-log footer -> ErrCorruptedNode.
+		{
+			cn, raw := cloneNode(baseLeafCompact)
+			tailPos := len(raw) - internalPrefixFooterTailSize
+			metaStart := tailPos - 2
+			putUint16At(raw, metaStart, 0) // numFiles = 0
+			putUint16At(raw, tailPos+2, 2) // metaSize = 2 + 0*4
+			if getUint16At(raw, tailPos) > uint16(metaStart) {
+				putUint16At(raw, tailPos, uint16(metaStart))
+			}
+			if _, err := cn.ForEachInternalCompactLeafLogFileID(func(uint32) error { return nil }); !errors.Is(err, ErrCorruptedNode) {
+				t.Fatalf("numFiles=0 ForEachInternalCompactLeafLogFileID=%v want ErrCorruptedNode", err)
+			}
+			if err := cn.ForEachInternalLeafLogFileID(func(uint32) error { return nil }); !errors.Is(err, ErrCorruptedNode) {
+				t.Fatalf("numFiles=0 ForEachInternalLeafLogFileID=%v want ErrCorruptedNode", err)
+			}
+			if err := cn.WalkInternalChildrenBatch(nil, func([]page.LeafLogPtr) error { return nil }); !errors.Is(err, ErrCorruptedNode) {
+				t.Fatalf("numFiles=0 WalkInternalChildrenBatch=%v want ErrCorruptedNode", err)
+			}
+		}
+
+		// 2. Truncated / mismatched footer bounds -> ErrCorruptedNode.
+		{
+			// Buffer shorter than header + tail.
+			shortBuf := append([]byte(nil), baseLeafCompact.Data()[:NodeHeaderSize+internalPrefixFooterTailSize-1]...)
+			shortNode := NewNode(shortBuf)
+			if _, err := shortNode.ForEachInternalCompactLeafLogFileID(nil); !errors.Is(err, ErrCorruptedNode) {
+				t.Fatalf("short buffer ForEachInternalCompactLeafLogFileID=%v want ErrCorruptedNode", err)
+			}
+			if err := shortNode.WalkInternalChildrenBatch(nil, nil); !errors.Is(err, ErrCorruptedNode) {
+				t.Fatalf("short buffer WalkInternalChildrenBatch=%v want ErrCorruptedNode", err)
+			}
+
+			// metaSize inconsistent with 2 + numFiles*4 (truncated footer table).
+			cn, raw := cloneNode(baseLeafCompact)
+			tailPos := len(raw) - internalPrefixFooterTailSize
+			origMetaSize := getUint16At(raw, tailPos+2)
+			putUint16At(raw, tailPos+2, origMetaSize-2)
+			if _, err := cn.ForEachInternalCompactLeafLogFileID(nil); !errors.Is(err, ErrCorruptedNode) {
+				t.Fatalf("truncated metaSize ForEachInternalCompactLeafLogFileID=%v want ErrCorruptedNode", err)
+			}
+			if err := cn.ForEachInternalLeafLogFileID(nil); !errors.Is(err, ErrCorruptedNode) {
+				t.Fatalf("truncated metaSize ForEachInternalLeafLogFileID=%v want ErrCorruptedNode", err)
+			}
+
+			// metaSize == 1 (< 2).
+			cn2, raw2 := cloneNode(baseLeafCompact)
+			putUint16At(raw2, tailPos+2, 1)
+			putUint16At(raw2, tailPos, uint16(NodeHeaderSize+4))
+			if _, err := cn2.ForEachInternalCompactLeafLogFileID(nil); !errors.Is(err, ErrCorruptedNode) {
+				t.Fatalf("metaSize=1 ForEachInternalCompactLeafLogFileID=%v want ErrCorruptedNode", err)
+			}
+
+			// streamEnd == streamStart when count > 0 -> ErrCorruptedNode even on footer scan.
+			cn3, raw3 := cloneNode(baseLeafCompact)
+			m3, err := cn3.parseInternalPrefixMeta()
+			if err != nil {
+				t.Fatalf("parseInternalPrefixMeta: %v", err)
+			}
+			putUint16At(raw3, tailPos, uint16(m3.streamStart))
+			if _, err := cn3.ForEachInternalCompactLeafLogFileID(nil); !errors.Is(err, ErrCorruptedNode) {
+				t.Fatalf("empty stream with count>0 ForEachInternalCompactLeafLogFileID=%v want ErrCorruptedNode", err)
+			}
+		}
+
+		// 3. Exhaustive every-byte streamEnd truncation across all 4 prefix layouts -> ErrCorruptedNode.
+		for _, tc := range []struct {
+			name    string
+			base    *Node
+			leafLog bool
+		}{
+			{name: "leaf_compact", base: baseLeafCompact, leafLog: true},
+			{name: "leaf_plain", base: baseLeafPlain, leafLog: true},
+			{name: "page_compact", base: basePageCompact, leafLog: false},
+			{name: "page_plain", base: basePagePlain, leafLog: false},
+		} {
+			m, err := tc.base.parseInternalPrefixMeta()
+			if err != nil {
+				t.Fatalf("%s parseInternalPrefixMeta: %v", tc.name, err)
+			}
+			for truncEnd := m.streamStart; truncEnd < m.streamEnd; truncEnd++ {
+				cn, raw := cloneNode(tc.base)
+				tailPos := len(raw) - internalPrefixFooterTailSize
+				putUint16At(raw, tailPos, uint16(truncEnd))
+				var stack []uint64
+				if err := cn.WalkInternalChildrenBatch(&stack, nil); !errors.Is(err, ErrCorruptedNode) {
+					t.Fatalf("%s truncEnd=%d/%d WalkInternalChildrenBatch=%v want ErrCorruptedNode",
+						tc.name, truncEnd, m.streamEnd, err)
+				}
+				if err := cn.WalkInternalChildren(&stack, nil); !errors.Is(err, ErrCorruptedNode) {
+					t.Fatalf("%s truncEnd=%d/%d WalkInternalChildren=%v want ErrCorruptedNode",
+						tc.name, truncEnd, m.streamEnd, err)
+				}
+			}
+		}
+
+		// 4. Out-of-range fileIdx (inline tag < 0x0F, low nibble < 0x0F with flags, and 0x0F varint),
+		// out-of-range subIdx (> 0xFFFF), and out-of-range len24 (> 0x00FFFFFF).
+		{
+			oneEntry, _ := e1BuildInternalNode(t, page.PageSize, BuilderOptions{
+				InternalPrefixCompression: true,
+				InternalCompactChildRefs:  true,
+			}, []e1InternalFixtureEntry{
+				{
+					key: []byte("a"),
+					ref: page.LeafLogChildRef(page.LeafLogPtr{
+						FileID:           9,
+						Offset:           64,
+						RecordLengthHint: 64,
+					}),
+				},
+			})
+			m, err := oneEntry.parseInternalPrefixMeta()
+			if err != nil {
+				t.Fatalf("oneEntry meta: %v", err)
+			}
+			// Entry 0 layout: suffixLen=1 ('a') => tag is at streamStart + 2.
+			tagPos := m.streamStart + 2
+			tailPos := len(oneEntry.Data()) - internalPrefixFooterTailSize
+
+			// 4a. tag = 1 (>= numFiles=1, < 0x0F).
+			{
+				cn, raw := cloneNode(oneEntry)
+				raw[tagPos] = 1
+				if err := cn.WalkInternalChildrenBatch(nil, nil); !errors.Is(err, ErrCorruptedNode) {
+					t.Fatalf("inline tag fileIdx>=numFiles: got %v want ErrCorruptedNode", err)
+				}
+			}
+			// 4b. tag = 0x10 | 2 (low nibble 2 >= numFiles=1).
+			{
+				cn, raw := cloneNode(oneEntry)
+				raw[tagPos] = 0x10 | 2
+				if err := cn.WalkInternalChildrenBatch(nil, nil); !errors.Is(err, ErrCorruptedNode) {
+					t.Fatalf("flagged tag low>=numFiles: got %v want ErrCorruptedNode", err)
+				}
+			}
+			// 4c. tag = 0x0F followed by varint fileIdx = 1 (>= numFiles=1).
+			{
+				cn, raw := cloneNode(oneEntry)
+				pos := tagPos
+				raw[pos] = 0x0F
+				pos++
+				pos += binary.PutUvarint(raw[pos:], 1)
+				pos += binary.PutUvarint(raw[pos:], 64)
+				putUint16At(raw, tailPos, uint16(pos))
+				if err := cn.WalkInternalChildrenBatch(nil, nil); !errors.Is(err, ErrCorruptedNode) {
+					t.Fatalf("varint fileIdx>=numFiles: got %v want ErrCorruptedNode", err)
+				}
+			}
+			// 4d. tag = 0x10 with subIdx = 0x10000 (> 0xFFFF).
+			{
+				cn, raw := cloneNode(oneEntry)
+				pos := tagPos
+				raw[pos] = 0x10 // fileIdx=0, has subIdx
+				pos++
+				pos += binary.PutUvarint(raw[pos:], 0x10000)
+				pos += binary.PutUvarint(raw[pos:], 64)
+				putUint16At(raw, tailPos, uint16(pos))
+				if err := cn.WalkInternalChildrenBatch(nil, nil); !errors.Is(err, ErrCorruptedNode) {
+					t.Fatalf("subIdx>0xFFFF: got %v want ErrCorruptedNode", err)
+				}
+			}
+			// 4e. tag = 0x40 with len24 = 0x01000000 (> 0x00FFFFFF).
+			{
+				cn, raw := cloneNode(oneEntry)
+				pos := tagPos
+				raw[pos] = 0x40 // fileIdx=0, has len24
+				pos++
+				pos += binary.PutUvarint(raw[pos:], 0x01000000)
+				pos += binary.PutUvarint(raw[pos:], 64)
+				putUint16At(raw, tailPos, uint16(pos))
+				if err := cn.WalkInternalChildrenBatch(nil, nil); !errors.Is(err, ErrCorruptedNode) {
+					t.Fatalf("len24>0x00FFFFFF: got %v want ErrCorruptedNode", err)
+				}
+			}
+		}
+	})
+}
+
+func e1BuildBenchCompactLeafLogNode(b *testing.B, numFiles int, groupK int, knownNoValuePtrs bool) *Node {
+	b.Helper()
+	buf := make([]byte, page.PageSize)
+	bld := NewBuilderWithOptions(buf, page.PageTypeInternal, BuilderOptions{
+		InternalPrefixCompression: true,
+		InternalCompactChildRefs:  true,
+	})
+	defer bld.ReleaseScratch()
+	bld.SetPageID(101)
+	for i := 0; i < 256; i++ {
+		var k []byte
+		if i == 0 {
+			k = []byte{}
+		} else {
+			k = []byte(fmt.Sprintf("c\x00traces/spans/2026-12-24/service-api/span_%08d", i*17))
+		}
+		frameIdx := i / groupK
+		subIdx := i % groupK
+		ptr := page.LeafLogPtr{
+			FileID:           uint32(100 + (frameIdx % numFiles)),
+			Offset:           uint64(frameIdx * 16384),
+			RecordLengthHint: (uint32(0x80) << 24) | 12288,
+			SubIndex:         uint16(subIdx),
+		}.WithKnownNoValuePtrs(knownNoValuePtrs)
+		if err := bld.AddInternalChildRef(k, page.LeafLogChildRef(ptr)); err != nil {
+			if errors.Is(err, ErrNodeFull) {
+				break
+			}
+			b.Fatalf("AddInternalChildRef(%d): %v", i, err)
+		}
+	}
+	n := bld.Finish()
+	if n.Count() < 120 {
+		b.Fatalf("unexpectedly small benchmark page count=%d", n.Count())
+	}
+	return n
+}
+
+var e1BenchSink uint64
+
+func BenchmarkWalkInternalPrefixLeafLogPtrsBatch(b *testing.B) {
+	n := e1BuildBenchCompactLeafLogNode(b, 4, 16, true)
+
+	b.Run("baseline_per_entry_child_ref", func(b *testing.B) {
+		b.ReportAllocs()
+		var acc uint64
+		for i := 0; i < b.N; i++ {
+			if err := e1BaselineWalkInternalPrefixLeafLogPtrs(n, func(ptr page.LeafLogPtr) error {
+				acc += ptr.Offset + uint64(ptr.FileID) + uint64(ptr.SubIndex)
+				return nil
+			}); err != nil {
+				b.Fatal(err)
+			}
+		}
+		e1BenchSink = acc
+	})
+
+	b.Run("walk_internal_children_delegated", func(b *testing.B) {
+		b.ReportAllocs()
+		var acc uint64
+		var stack []uint64
+		for i := 0; i < b.N; i++ {
+			if err := n.WalkInternalChildren(&stack, func(ptr page.LeafLogPtr) error {
+				acc += ptr.Offset + uint64(ptr.FileID) + uint64(ptr.SubIndex)
+				return nil
+			}); err != nil {
+				b.Fatal(err)
+			}
+		}
+		e1BenchSink = acc
+	})
+
+	b.Run("batch_64", func(b *testing.B) {
+		b.ReportAllocs()
+		var acc uint64
+		var stack []uint64
+		for i := 0; i < b.N; i++ {
+			if err := n.WalkInternalChildrenBatch(&stack, func(ptrs []page.LeafLogPtr) error {
+				for j := range ptrs {
+					p := ptrs[j]
+					acc += p.Offset + uint64(p.FileID) + uint64(p.SubIndex)
+				}
+				return nil
+			}); err != nil {
+				b.Fatal(err)
+			}
+		}
+		e1BenchSink = acc
+	})
+}
+
+func BenchmarkForEachInternalCompactLeafLogFileID(b *testing.B) {
+	n := e1BuildBenchCompactLeafLogNode(b, 4, 16, true)
+
+	b.Run("baseline_full_entry_walk", func(b *testing.B) {
+		b.ReportAllocs()
+		var acc uint64
+		for i := 0; i < b.N; i++ {
+			if err := e1BaselineWalkInternalPrefixLeafLogPtrs(n, func(ptr page.LeafLogPtr) error {
+				acc += uint64(ptr.FileID)
+				return nil
+			}); err != nil {
+				b.Fatal(err)
+			}
+		}
+		e1BenchSink = acc
+	})
+
+	b.Run("compact_footer_scan", func(b *testing.B) {
+		b.ReportAllocs()
+		var acc uint64
+		for i := 0; i < b.N; i++ {
+			if err := n.ForEachInternalLeafLogFileID(func(fid uint32) error {
+				acc += uint64(fid)
+				return nil
+			}); err != nil {
+				b.Fatal(err)
+			}
+		}
+		e1BenchSink = acc
+	})
 }

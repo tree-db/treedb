@@ -308,18 +308,46 @@ func (n *Node) WalkInternalChildren(stack *[]uint64, visit func(page.LeafLogPtr)
 	if stack == nil {
 		return nil
 	}
+	if visit == nil {
+		return n.WalkInternalChildrenBatch(stack, nil)
+	}
+	return n.WalkInternalChildrenBatch(stack, func(ptrs []page.LeafLogPtr) error {
+		for i := range ptrs {
+			if err := visit(ptrs[i]); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+// WalkInternalChildrenBatch walks an internal node's children without
+// reconstructing separator keys or boxing page.ChildRef structs. For page-ref
+// internal nodes, decoded child page IDs are appended directly to *stack; for
+// leaf-log internal nodes, outer-leaf pointers are emitted in bounded slices to
+// visitLeafBatch (valid only for the duration of each callback invocation).
+func (n *Node) WalkInternalChildrenBatch(stack *[]uint64, visitLeafBatch func([]page.LeafLogPtr) error) error {
 	if n.Type() != page.PageTypeInternal {
 		return ErrInvalidType
 	}
-	children := *stack
 	if n.internalPrefixCompressed() {
-		return n.walkInternalPrefixChildren(stack, visit)
+		if n.internalLeafLogRefs() {
+			return n.walkInternalPrefixLeafLogPtrsBatch(visitLeafBatch)
+		}
+		if stack == nil {
+			return nil
+		}
+		return n.walkInternalPrefixPageChildren(stack)
 	}
 	if n.internalBaseDelta() {
+		if stack == nil {
+			return nil
+		}
 		meta, err := n.internalBaseDeltaMeta()
 		if err != nil {
 			return err
 		}
+		children := *stack
 		deltaWidth, entryHeader := n.internalBaseDeltaEntryWidths()
 		dirOff := NodeHeaderSize
 		for i := uint16(0); i < n.count; i++ {
@@ -344,6 +372,13 @@ func (n *Node) WalkInternalChildren(stack *[]uint64, visit func(page.LeafLogPtr)
 		return nil
 	}
 
+	if n.internalLeafLogRefs() {
+		return n.walkInternalPlainLeafLogPtrsBatch(visitLeafBatch)
+	}
+	if stack == nil {
+		return nil
+	}
+	children := *stack
 	dirOff := NodeHeaderSize
 	for i := uint16(0); i < n.count; i++ {
 		if dirOff+2 > len(n.data) {
@@ -351,17 +386,6 @@ func (n *Node) WalkInternalChildren(stack *[]uint64, visit func(page.LeafLogPtr)
 		}
 		ptr := int(getUint16At(n.data, dirOff))
 		dirOff += DirectoryEntrySize
-		if n.internalLeafLogRefs() {
-			if ptr+internalLeafLogRefHeaderSize > len(n.data) {
-				return ErrCorruptedNode
-			}
-			if visit != nil {
-				if err := visit(page.DecodeLogRecordRef(n.data[ptr+2 : ptr+2+page.LogRecordRefSize])); err != nil {
-					return err
-				}
-			}
-			continue
-		}
 		if ptr+10 > len(n.data) {
 			return ErrCorruptedNode
 		}
@@ -370,6 +394,98 @@ func (n *Node) WalkInternalChildren(stack *[]uint64, visit func(page.LeafLogPtr)
 	}
 	*stack = children
 	return nil
+}
+
+func (n *Node) walkInternalPlainLeafLogPtrsBatch(visitBatch func([]page.LeafLogPtr) error) error {
+	if n.count == 0 {
+		return nil
+	}
+	if visitBatch == nil {
+		dirOff := NodeHeaderSize
+		for i := uint16(0); i < n.count; i++ {
+			if dirOff+2 > len(n.data) {
+				return ErrCorruptedNode
+			}
+			ptr := int(getUint16At(n.data, dirOff))
+			dirOff += DirectoryEntrySize
+			if ptr+internalLeafLogRefHeaderSize > len(n.data) {
+				return ErrCorruptedNode
+			}
+		}
+		return nil
+	}
+	batch := internalLeafLogBatchPool.Get().(*[internalLeafLogWalkBatchStride]page.LeafLogPtr)
+	err := n.walkInternalPlainLeafLogPtrsWithBuf(batch, visitBatch)
+	internalLeafLogBatchPool.Put(batch)
+	return err
+}
+
+func (n *Node) walkInternalPlainLeafLogPtrsWithBuf(
+	batch *[internalLeafLogWalkBatchStride]page.LeafLogPtr,
+	visitBatch func([]page.LeafLogPtr) error,
+) error {
+	dirOff := NodeHeaderSize
+	batchLen := 0
+	for i := uint16(0); i < n.count; i++ {
+		if dirOff+2 > len(n.data) {
+			return ErrCorruptedNode
+		}
+		ptr := int(getUint16At(n.data, dirOff))
+		dirOff += DirectoryEntrySize
+		if ptr+internalLeafLogRefHeaderSize > len(n.data) {
+			return ErrCorruptedNode
+		}
+		batch[batchLen&(internalLeafLogWalkBatchStride-1)] = page.DecodeLogRecordRef(n.data[ptr+2 : ptr+2+page.LogRecordRefSize])
+		batchLen++
+		if batchLen == internalLeafLogWalkBatchStride {
+			if err := visitBatch(batch[:]); err != nil {
+				return err
+			}
+			batchLen = 0
+		}
+	}
+	if batchLen > 0 {
+		return visitBatch(batch[:batchLen])
+	}
+	return nil
+}
+
+// ForEachInternalLeafLogFileID visits the leaf-log FileIDs referenced by an
+// internal node across compact prefix-compressed (O(numFiles) footer scan),
+// non-compact prefix-compressed, base-delta, and plain internal node encodings.
+// Non-leaf-log internal nodes make zero callback invocations and return nil.
+func (n *Node) ForEachInternalLeafLogFileID(fn func(uint32) error) error {
+	if n.Type() != page.PageTypeInternal {
+		return ErrInvalidType
+	}
+	if !n.internalLeafLogRefs() {
+		return nil
+	}
+	if !n.internalPrefixCompressed() && n.internalBaseDelta() {
+		return ErrCorruptedNode
+	}
+	handled, err := n.ForEachInternalCompactLeafLogFileID(fn)
+	if err != nil || handled {
+		return err
+	}
+	if fn == nil {
+		return n.WalkInternalChildrenBatch(nil, nil)
+	}
+	var lastFileID uint32
+	hasLast := false
+	return n.WalkInternalChildrenBatch(nil, func(ptrs []page.LeafLogPtr) error {
+		for i := range ptrs {
+			fid := ptrs[i].FileID
+			if !hasLast || fid != lastFileID {
+				lastFileID = fid
+				hasLast = true
+				if err := fn(fid); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	})
 }
 
 func (n *Node) ForEachInternalChildID(fn func(uint64) error) error {

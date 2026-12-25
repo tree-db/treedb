@@ -431,14 +431,55 @@ func (c *Collection) planTypedStorageCompaction(ctx context.Context) (TypedStora
 		return stats, nil
 	}
 
-	gcDry, err := c.ColumnAssetGC(ctx, ColumnAssetGCOptions{DryRun: true})
-	if err != nil {
-		return stats, err
+	var (
+		gcDry       ColumnAssetGCStats
+		gcDryStale  bool
+		gcHasPinned bool
+	)
+	const maxStaleDryPlanRetries = 2
+	for attempt := 0; attempt <= maxStaleDryPlanRetries; attempt++ {
+		gcDry, err = c.ColumnAssetGC(ctx, ColumnAssetGCOptions{DryRun: true})
+		if err != nil {
+			return stats, err
+		}
+		if gcDry.SegmentsEligible == 0 && gcDry.BytesEligible == 0 {
+			gcDryStale = false
+			gcHasPinned = false
+			break
+		}
+		currentCommitSeq, currentSystemRoot := dbCommitSeqAndSystemRoot(c.db)
+		if currentCommitSeq != gcDry.Plan.PlanCommitSeq || currentSystemRoot != gcDry.Plan.SystemRoot {
+			// A concurrent foreground publish (e.g. InsertBatch or RebuildVectorIndex)
+			// committed between snapshot capture and disk scan, making newly published
+			// live .tca files appear unreferenced against the older PlanCommitSeq.
+			gcDryStale = true
+			continue
+		}
+		pinned, pinStale, pinErr := c.filterNonRecoverablePinnedDryRunGC(ctx, &gcDry)
+		if pinErr != nil {
+			return stats, pinErr
+		}
+		if pinStale {
+			gcDryStale = true
+			continue
+		}
+		gcDryStale = false
+		gcHasPinned = pinned
+		break
+	}
+	if gcDryStale {
+		// Continuous commits outpaced bounded dry-run retries: suppress
+		// unverified phantom GC candidates and mark hidden pinned debt so the
+		// worker stays awake without arming clean-latch or no-progress backoff.
+		gcDry.SegmentsEligible = 0
+		gcDry.BytesEligible = 0
+		gcHasPinned = true
 	}
 	stats.GCReclaimableSegmentsBefore = gcDry.SegmentsEligible
 	stats.GCReclaimableBytesBefore = gcDry.BytesEligible
 	stats.ColumnAssetsTotalBytes = gcDry.Plan.Segments.BytesTotal
-	stats.HasHiddenPinnedDebt = gcDry.Plan.Sources.PinnedRefs > 0 ||
+	stats.HasHiddenPinnedDebt = gcHasPinned ||
+		gcDry.Plan.Sources.PinnedRefs > 0 ||
 		gcDry.Plan.Sources.MappedResourcePins > 0 ||
 		gcDry.Plan.Sources.PreparedRefs > 0 ||
 		gcDry.Plan.Sources.PreparedQueryRefs > 0 ||
@@ -450,7 +491,7 @@ func (c *Collection) planTypedStorageCompaction(ctx context.Context) (TypedStora
 
 	allowEvacuateUnknown := summary.liveRows > 0 && c.nativeJSON == nil && ordinaryColumnStableAuthorityEnabled()
 	evacuateUnknown := allowEvacuateUnknown && !gcDry.Plan.Complete && gcDry.Plan.Segments.Unknown > 0
-	if (gcDry.Plan.Complete && gcDry.Plan.Segments.Mixed > 0) || evacuateUnknown {
+	if !gcDryStale && ((gcDry.Plan.Complete && gcDry.Plan.Segments.Mixed > 0) || evacuateUnknown) {
 		rwDry, err := c.columnAssetRewriteWithOptions(ctx, columnAssetRewriteOptions{
 			ColumnAssetRewriteOptions: ColumnAssetRewriteOptions{DryRun: true},
 			evacuateUnknownSegments:   allowEvacuateUnknown,
@@ -467,6 +508,93 @@ func (c *Collection) planTypedStorageCompaction(ctx context.Context) (TypedStora
 		stats.RemainingPartCompactionDebt = true
 	}
 	return stats, nil
+}
+
+// filterNonRecoverablePinnedDryRunGC suppresses dry-run GC candidates that are
+// currently held by an active stable-resource identity pin (such as an in-flight
+// InsertBatch / RebuildVectorIndex construction session or an external identity
+// pin) and are NOT referenced by any recoverable root (so neither ColumnAssetGC
+// nor AdvanceColumnAssetDurableFallback can reclaim them yet). Candidates
+// retained only by the older durable fallback root remain eligible so
+// background maintenance can advance the fallback and reclaim them.
+func (c *Collection) filterNonRecoverablePinnedDryRunGC(ctx context.Context, gcDry *ColumnAssetGCStats) (hasPinned bool, stale bool, err error) {
+	if c == nil || c.db == nil || gcDry == nil || gcDry.SegmentsEligible == 0 {
+		return false, false, nil
+	}
+	registry := c.db.StableResourceIdentityPinRegistry()
+	if registry == nil || registry.ActivePins() == 0 {
+		return false, false, nil
+	}
+	gcDryDet, err := c.ColumnAssetGC(ctx, ColumnAssetGCOptions{DryRun: true, SegmentDetails: true})
+	if err != nil {
+		return false, false, err
+	}
+	if gcDryDet.SegmentsEligible == 0 && gcDryDet.BytesEligible == 0 {
+		*gcDry = gcDryDet
+		return false, false, nil
+	}
+	currentCommitSeq, currentSystemRoot := dbCommitSeqAndSystemRoot(c.db)
+	if currentCommitSeq != gcDryDet.Plan.PlanCommitSeq || currentSystemRoot != gcDryDet.Plan.SystemRoot {
+		return false, true, nil
+	}
+	anyPinned := false
+	for _, entry := range gcDryDet.Plan.SegmentEntries {
+		if entry.Status == ColumnAssetReachabilitySegmentReclaimable && registry.PinCount(entry.plannedChildIdentity) > 0 {
+			anyPinned = true
+			break
+		}
+	}
+	if !anyPinned {
+		*gcDry = gcDryDet
+		return false, false, nil
+	}
+	recoverableRoots, err := c.db.CaptureRecoverableRootSet(ctx)
+	if err != nil {
+		if errors.Is(err, backenddb.ErrRecoverableRootSetStale) {
+			return false, true, nil
+		}
+		return false, false, err
+	}
+	defer recoverableRoots.Release()
+	recoverablePinnedMaxEnds, err := c.pinRecoverableColumnAssetSegmentsWithMaxEnds(ctx, recoverableRoots, nil, ColumnAssetGCOptions{}, gcDryDet.Plan.Namespace)
+	if err != nil {
+		if errors.Is(err, backenddb.ErrRecoverableRootSetStale) {
+			return false, true, nil
+		}
+		return false, false, err
+	}
+	if err := recoverableRoots.Revalidate(); err != nil {
+		if errors.Is(err, backenddb.ErrRecoverableRootSetStale) {
+			return false, true, nil
+		}
+		return false, false, err
+	}
+	currentCommitSeq, currentSystemRoot = dbCommitSeqAndSystemRoot(c.db)
+	if currentCommitSeq != gcDryDet.Plan.PlanCommitSeq || currentSystemRoot != gcDryDet.Plan.SystemRoot {
+		return false, true, nil
+	}
+	namespace, err := columnAssetManagerNamespaceForRoot(c.db.ColumnAssetRootDir(), gcDryDet.Plan.Namespace)
+	if err != nil {
+		return false, false, err
+	}
+	var eligibleSegs int
+	var eligibleBytes int64
+	for _, entry := range gcDryDet.Plan.SegmentEntries {
+		if !columnAssetGCSegmentEligibleForDelete(namespace.SegmentDir, entry) {
+			continue
+		}
+		_, inRecoverable := recoverablePinnedMaxEnds[entry.FileID]
+		if !inRecoverable && registry.PinCount(entry.plannedChildIdentity) > 0 {
+			hasPinned = true
+			continue
+		}
+		eligibleSegs++
+		eligibleBytes += entry.Bytes
+	}
+	gcDryDet.SegmentsEligible = eligibleSegs
+	gcDryDet.BytesEligible = eligibleBytes
+	*gcDry = gcDryDet
+	return hasPinned, false, nil
 }
 
 func (c *Collection) builtColumnGraphVectorIndexNames(ctx context.Context) ([]string, error) {

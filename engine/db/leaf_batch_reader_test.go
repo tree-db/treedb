@@ -293,10 +293,13 @@ func TestCachedLeafPageReader_BatchIntegrityVerifyAndCacheMix(t *testing.T) {
 		}
 	})
 
-	// 3. Unverified cache entry (RecordChecksumVerified == false) MUST be treated
-	// as a cache miss whenever ReadChecksumEnabled() == true, and MUST NOT bypass
-	// IntegrityVerify. When ReadChecksumEnabled() == false, it may be served.
-	t.Run("UnverifiedCacheEntryNotServedUnderIntegrityVerify", func(t *testing.T) {
+	// 3. Write-origin cache entries (RecordChecksumVerified == false, such as
+	// outer leaves written into an unflushed registeredLeafPageLog during a
+	// multi-batch RootPublicationBuildGroup) MUST be served from memory after
+	// verifying the 4 KiB leaf-page CRC (without caching page-checksum skip or
+	// falling back to an unflushed disk file), while corrupt write-origin bytes
+	// MUST fail closed under IntegrityVerify.
+	t.Run("WriteOriginCacheEntryVerifiesPageCRCAndCorruptFailsClosed", func(t *testing.T) {
 		set := mgr.CurrentSetNoRefresh()
 		if set == nil {
 			t.Fatal("expected non-nil valuelog Set")
@@ -304,51 +307,42 @@ func TestCachedLeafPageReader_BatchIntegrityVerifyAndCacheMix(t *testing.T) {
 		defer func() { _ = mgr.Release(set) }()
 
 		cache := newLeafPageReadCache(32)
-		// Store ptr 0 & ptr 1 with RecordChecksumVerified=false (cache.store sets
-		// recordChecksumVerified=false, simulating write-origin / unchecked cache entry).
-		// Put tampered bytes for ptr 0 in cache so we also prove cache bytes are
-		// never returned unchecked under IntegrityVerify.
-		tampered := append([]byte(nil), physPages[0]...)
-		tampered[page.PageSize-1] ^= 0xff
-		page.UpdateChecksum(tampered)
-		cache.store(physPtrs[0], tampered)
+		corruptWriteOrigin := append([]byte(nil), physPages[0]...)
+		corruptWriteOrigin[page.PageSize/2] ^= 0x01 // flip 1 byte without updating page CRC
+		cache.store(physPtrs[0], corruptWriteOrigin)
 		cache.store(physPtrs[1], physPages[1])
 
 		rec := &recordingLeafBatchFallback{inner: set, checksumEnabled: true}
 		reader := newCachedLeafPageReader(cache, rec)
 
-		dst := [][]byte{make([]byte, 0, page.PageSize), make([]byte, 0, page.PageSize)}
-		got, hits, err := reader.ReadLeafPagesBatchTo([]page.LeafLogPtr{physPtrs[0], physPtrs[1]}, dst, nil)
+		// Valid write-origin cache entry is served from cache after page CRC check
+		// without touching disk or permanently marking pageChecksumVerified.
+		got, hits, err := reader.ReadLeafPagesBatchTo([]page.LeafLogPtr{physPtrs[1]}, [][]byte{make([]byte, 0, page.PageSize)}, nil)
 		if err != nil {
-			t.Fatalf("ReadLeafPagesBatchTo: %v", err)
+			t.Fatalf("valid write-origin ReadLeafPagesBatchTo: %v", err)
 		}
-		if hits != 0 {
-			t.Fatalf("unverified cache entries served under IntegrityVerify: hits=%d want 0", hits)
+		if hits != 1 || rec.batchCalls != 0 || !bytes.Equal(got[0], physPages[1]) {
+			t.Fatalf("expected valid write-origin entry served from cache without disk fallback: hits=%d calls=%d", hits, rec.batchCalls)
 		}
-		if rec.batchCalls != 1 || len(rec.seenPtrs[0]) != 2 {
-			t.Fatalf("expected both unverified entries to fall through to fallback, calls=%d seen=%v", rec.batchCalls, rec.seenPtrs)
-		}
-		if !bytes.Equal(got[0], physPages[0]) || !bytes.Equal(got[1], physPages[1]) {
-			t.Fatalf("expected verified disk pages, got mismatch")
-		}
-		// ptr 1 matched disk bytes and was upgraded to RecordChecksumVerified=true;
-		// ptr 0 did not match tampered cache bytes so it stays unverified.
-		got2, hits2, err := reader.ReadLeafPagesBatchTo([]page.LeafLogPtr{physPtrs[1]}, [][]byte{make([]byte, 0, page.PageSize)}, nil)
-		if err != nil {
-			t.Fatalf("post-upgrade read: %v", err)
-		}
-		if hits2 != 1 || !bytes.Equal(got2[0], physPages[1]) {
-			t.Fatalf("expected upgraded ptr 1 to hit cache (hits=%d)", hits2)
+		if marks := cache.stats().PageChecksumVerifiedMarks; marks != 0 {
+			t.Fatalf("write-origin entry without record CRC must not cache page-checksum skip, got marks=%d", marks)
 		}
 
-		// With ReadChecksumEnabled() == false, unverified cache entry IS served.
+		// Corrupt write-origin cache entry fails closed under IntegrityVerify.
+		_, _, err = reader.ReadLeafPagesBatchTo([]page.LeafLogPtr{physPtrs[0]}, [][]byte{make([]byte, 0, page.PageSize)}, nil)
+		if err == nil || (!errors.Is(err, valuelog.ErrCorrupt) && !strings.Contains(err.Error(), "checksum mismatch")) {
+			t.Fatalf("expected corrupt write-origin entry to fail closed under IntegrityVerify, got %v", err)
+		}
+
+		// With ReadChecksumEnabled() == false, structural leaf-type check passes and
+		// page CRC is skipped as requested.
 		recUnchecked := &recordingLeafBatchFallback{inner: set, checksumEnabled: false}
 		readerUnchecked := newCachedLeafPageReader(cache, recUnchecked)
 		got3, hits3, err := readerUnchecked.ReadLeafPagesBatchTo([]page.LeafLogPtr{physPtrs[0]}, [][]byte{make([]byte, 0, page.PageSize)}, nil)
 		if err != nil {
 			t.Fatalf("unchecked read: %v", err)
 		}
-		if hits3 != 1 || recUnchecked.batchCalls != 0 || !bytes.Equal(got3[0], tampered) {
+		if hits3 != 1 || recUnchecked.batchCalls != 0 || !bytes.Equal(got3[0], corruptWriteOrigin) {
 			t.Fatalf("expected unchecked reader to serve cache entry: hits=%d calls=%d", hits3, recUnchecked.batchCalls)
 		}
 	})
@@ -488,20 +482,22 @@ func TestCachedLeafPageReader_BatchIntegrityVerifyAndCacheMix(t *testing.T) {
 		}
 	})
 
-	// 8. Preload batch view fast path (ReadLeafPageUnsafeViewForBatch) MUST NOT
-	// serve unverified (RecordChecksumVerified == false) adaptive-cache entries
-	// when IntegrityVerify is enabled, MUST verify page CRC on first verified view
-	// hit, and MUST fail closed (releasing its lease) on corrupt verified bytes.
-	t.Run("BatchViewReaderGatesUnverifiedEntriesUnderIntegrityVerify", func(t *testing.T) {
+	// 8. Preload batch view fast path (ReadLeafPageUnsafeViewForBatch) MUST serve
+	// valid write-origin (RecordChecksumVerified == false) entries after checking
+	// page CRC in memory (without caching page-checksum skip), MUST cache page-CRC
+	// verification on record-verified entries, and MUST fail closed (releasing its
+	// slot lock) on corrupt write-origin or record-verified bytes.
+	t.Run("BatchViewReaderVerifiesWriteOriginPageCRCAndFailsClosedOnCorrupt", func(t *testing.T) {
 		cache := newLeafPageReadCache(32)
 		cache.writeAdmissionPolicy = LeafPageReadCacheWriteAdmissionAdaptive
 
-		// Store ptr 0 unverified (write-origin) with tampered bytes, ptr 1 verified
-		// with intact bytes, and ptr 2 verified with 1-byte page CRC corruption.
-		tampered := append([]byte(nil), physPages[0]...)
-		tampered[page.PageSize-1] ^= 0xff
-		page.UpdateChecksum(tampered)
-		cache.store(physPtrs[0], tampered)
+		// Store ptr 0 valid write-origin (unverified record CRC), ptr 3 corrupt
+		// write-origin, ptr 1 verified intact, and ptr 2 verified with 1-byte
+		// page CRC corruption.
+		cache.store(physPtrs[0], physPages[0])
+		corruptWriteOrigin := append([]byte(nil), physPages[3]...)
+		corruptWriteOrigin[page.PageSize/2] ^= 0x01
+		cache.store(physPtrs[3], corruptWriteOrigin)
 		cache.storeWithRecordChecksumState(physPtrs[1], physPages[1], true)
 		corruptVerified := append([]byte(nil), physPages[2]...)
 		corruptVerified[page.PageSize/2] ^= 0x01
@@ -509,20 +505,29 @@ func TestCachedLeafPageReader_BatchIntegrityVerifyAndCacheMix(t *testing.T) {
 
 		reader := newCachedLeafPageReader(cache, mgr)
 
-		// Unverified write-origin entry must miss view fast path under IntegrityVerify
-		// and release its slot lock so batch verification reads intact bytes from disk.
-		if data, lease, hit, err := reader.ReadLeafPageUnsafeViewForBatch(physPtrs[0]); err != nil || hit || lease != nil || data != nil {
+		// Valid write-origin entry hits view fast path with page CRC verified on the
+		// fly, without incrementing PageChecksumVerifiedMarks.
+		data0, lease0, hit0, err := reader.ReadLeafPageUnsafeViewForBatch(physPtrs[0])
+		if err != nil || !hit0 || lease0 == nil || !bytes.Equal(data0, physPages[0]) {
+			if lease0 != nil {
+				lease0.ReleaseLeafLogPageView()
+			}
+			t.Fatalf("valid write-origin entry expected view hit: hit=%v err=%v", hit0, err)
+		}
+		lease0.ReleaseLeafLogPageView()
+		if marks := cache.stats().PageChecksumVerifiedMarks; marks != 0 {
+			t.Fatalf("write-origin view hit must not mark page checksum verified without record CRC, got %d", marks)
+		}
+
+		// Corrupt write-origin entry fails closed and releases its slot lock.
+		if _, lease, hit, err := reader.ReadLeafPageUnsafeViewForBatch(physPtrs[3]); err == nil || hit || lease != nil {
 			if lease != nil {
 				lease.ReleaseLeafLogPageView()
 			}
-			t.Fatalf("unverified cache entry must miss batch view under IntegrityVerify: hit=%v err=%v", hit, err)
-		}
-		got, hits, err := reader.ReadLeafPagesBatchTo([]page.LeafLogPtr{physPtrs[0]}, [][]byte{make([]byte, 0, page.PageSize)}, nil)
-		if err != nil || hits != 0 || !bytes.Equal(got[0], physPages[0]) {
-			t.Fatalf("fallthrough ReadLeafPagesBatchTo failed: hits=%d err=%v", hits, err)
+			t.Fatalf("corrupt write-origin entry must fail closed: hit=%v err=%v", hit, err)
 		}
 
-		// Verified intact entry must hit view fast path and mark page CRC verified.
+		// Verified intact entry hits view fast path and marks page CRC verified.
 		data, lease, hit, err := reader.ReadLeafPageUnsafeViewForBatch(physPtrs[1])
 		if err != nil || !hit || lease == nil || !bytes.Equal(data, physPages[1]) {
 			if lease != nil {
@@ -542,8 +547,74 @@ func TestCachedLeafPageReader_BatchIntegrityVerifyAndCacheMix(t *testing.T) {
 			}
 			t.Fatalf("corrupt verified entry must fail closed: hit=%v err=%v", hit, err)
 		}
-		// Prove slot lock was released by acquiring a write-lock mutation on the cache.
+		// Prove all slot locks were released by acquiring write locks across the cache.
 		cache.clearAndReleaseBacking()
+	})
+
+	// 9. Regression for multi-batch RootPublicationBuildGroup with an unflushed
+	// valuelog.Writer (0 bytes on disk until final WriteSync): resident write-origin
+	// leafPageReadCache entries must resolve in both ReadLeafPageUnsafeViewForBatch
+	// and ReadLeafPagesBatchTo without falling through to a 0-byte disk pread (EOF).
+	t.Run("UnflushedBufferedWriterCacheHitDoesNotEOFUnderZipperBatchPrefetch", func(t *testing.T) {
+		unflushedDir := t.TempDir()
+		unflushedFileID, err := valuelog.EncodeFileID(rewriteLeafLogLaneID, 2)
+		if err != nil {
+			t.Fatalf("EncodeFileID: %v", err)
+		}
+		unflushedPath := filepath.Join(unflushedDir, fmt.Sprintf("value-l%d-000002.log", rewriteLeafLogLaneID))
+		uw, err := valuelog.NewWriter(unflushedPath, unflushedFileID)
+		if err != nil {
+			t.Fatalf("NewWriter: %v", err)
+		}
+		defer func() { _ = uw.Close() }()
+
+		leafBytes := buildValidTestOuterLeafPage(t, "unflushed", 0, 8)
+		vp, err := uw.Append(0, nil, 1, leafBytes)
+		if err != nil {
+			t.Fatalf("Append(unflushed): %v", err)
+		}
+		// Confirm the buffered writer has NOT flushed bytes to the OS file yet (0 bytes).
+		fi, err := os.Stat(unflushedPath)
+		if err != nil {
+			t.Fatalf("Stat(%s): %v", unflushedPath, err)
+		}
+		if fi.Size() != 0 {
+			t.Fatalf("expected 0-byte unflushed segment on disk, got size=%d", fi.Size())
+		}
+
+		umgr, err := valuelog.NewManager(unflushedDir)
+		if err != nil {
+			t.Fatalf("NewManager(unflushed): %v", err)
+		}
+		defer func() { _ = umgr.Close() }()
+		if err := umgr.RegisterSegment(unflushedPath, unflushedFileID); err != nil {
+			t.Fatalf("RegisterSegment: %v", err)
+		}
+		umgr.SetDisableReadChecksum(false)
+
+		lp, err := page.LeafLogPtrFromValuePtr(vp)
+		if err != nil {
+			t.Fatalf("LeafLogPtrFromValuePtr: %v", err)
+		}
+		cache := newLeafPageReadCache(16)
+		cache.store(lp, leafBytes) // write-origin cache warming (recordChecksumVerified=false)
+		reader := newCachedLeafPageReader(cache, umgr)
+
+		// View path must hit in memory with 0 EOF.
+		viewData, lease, hit, err := reader.ReadLeafPageUnsafeViewForBatch(lp)
+		if err != nil || !hit || lease == nil || !bytes.Equal(viewData, leafBytes) {
+			if lease != nil {
+				lease.ReleaseLeafLogPageView()
+			}
+			t.Fatalf("unflushed view read failed: hit=%v err=%v", hit, err)
+		}
+		lease.ReleaseLeafLogPageView()
+
+		// Scratch-copy batch path must also hit in memory with 0 EOF.
+		got, hits, err := reader.ReadLeafPagesBatchTo([]page.LeafLogPtr{lp}, [][]byte{make([]byte, 0, page.PageSize)}, nil)
+		if err != nil || hits != 1 || !bytes.Equal(got[0], leafBytes) {
+			t.Fatalf("unflushed batch read failed: hits=%d err=%v", hits, err)
+		}
 	})
 }
 

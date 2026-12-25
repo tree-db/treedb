@@ -306,10 +306,12 @@ func execUpdateCore(
 	if stmt.From != nil {
 		budget := newMemBudget(qOpts)
 		var (
-			joinRes *multiDMLJoinResult
-			allOps  [][]compiledUpdateOp
-			err     error
+			joinRes  *multiDMLJoinResult
+			allOps   [][]compiledUpdateOp
+			opsLease updateOpsLease
+			err      error
 		)
+		defer opsLease.release()
 		if pf := preflightedChildUpdateFromCtx(ctx, stmt.Table); pf != nil {
 			ctx = withoutPreflightedChildUpdate(ctx)
 			joinRes = pf.joinRes
@@ -324,7 +326,7 @@ func execUpdateCore(
 				return 0, stats, err
 			}
 			defer joinRes.releaseJoinedSlab()
-			allOps, err = evalMultiUpdateOps(joinRes, stmt.Assignments, params, schema)
+			allOps, opsLease, err = evalMultiUpdateOpsCore(joinRes, stmt.Assignments, params, schema, true)
 			if err != nil {
 				return 0, stats, err
 			}
@@ -1979,7 +1981,13 @@ func extractPointIDSetPredicateForSchema(
 		}
 	}
 	ids = make([][]byte, 0, len(in.List))
-	for _, item := range in.List {
+	fixedHexPK := isPK && (pkCol.Type == collections.RowColInt64 || pkCol.Type == collections.RowColUint64 || pkCol.Type == collections.RowColFloat64)
+	var (
+		pkSlab    []byte
+		pkSlabPos int
+	)
+	const pointIDSetFixedPKMaxChunk = 4096
+	for idx, item := range in.List {
 		switch ve := item.(type) {
 		case *LiteralExpr:
 		case *ParamExpr:
@@ -1997,6 +2005,24 @@ func extractPointIDSetPredicateForSchema(
 			continue
 		}
 		if isPK {
+			if fixedHexPK {
+				if pkSlabPos+16 > len(pkSlab) {
+					rem := len(in.List) - idx
+					if rem > pointIDSetFixedPKMaxChunk {
+						rem = pointIDSetFixedPKMaxChunk
+					}
+					pkSlab = make([]byte, rem*16)
+					pkSlabPos = 0
+				}
+				dst := pkSlab[pkSlabPos : pkSlabPos+16 : pkSlabPos+16]
+				encoded, ok := encodePKQueryValueForSeekInto(pkCol, v, (*[16]byte)(dst))
+				if !ok {
+					return nil, false, nil
+				}
+				pkSlabPos += 16
+				ids = append(ids, encoded)
+				continue
+			}
 			encoded, ok := encodePKQueryValueForSeek(pkCol, v)
 			if !ok {
 				return nil, false, nil
@@ -5320,6 +5346,134 @@ func evalMultiDMLJoin(
 	}, nil
 }
 
+// Bounded power-of-two size-classed sync.Pool for transient []compiledUpdateOp
+// batch slabs (16 .. 65536 ops). Every returned slab is cleared across its full
+// capacity before Put so GC never retains dead string/slice/pointer references
+// and subsequent queries never observe stale ops.
+//
+// SAFETY INVARIANT: Callers that stage deferred commit-time RC rebase closures
+// capturing per-row []compiledUpdateOp slices MUST NOT call lease.release()
+// until strictly AFTER tx.Commit() or tx.Abort() returns!
+const (
+	minPooledUpdateOpsSlabShift = 4                                // 16 ops
+	maxPooledUpdateOpsSlabShift = 16                               // 65536 ops
+	maxPooledUpdateOpsSlabLen   = 1 << maxPooledUpdateOpsSlabShift // 65536 ops
+	updateOpsSlabPoolCount      = maxPooledUpdateOpsSlabShift - minPooledUpdateOpsSlabShift + 1
+)
+
+type pooledUpdateOpsSlab struct {
+	buf      []compiledUpdateOp
+	classIdx uint8
+}
+
+var updateOpsSlabPools [updateOpsSlabPoolCount]sync.Pool
+
+func updateOpsSlabPoolClass(n int) (classIdx int, classCap int, ok bool) {
+	if n <= 0 || n > maxPooledUpdateOpsSlabLen {
+		return 0, 0, false
+	}
+	if n <= (1 << minPooledUpdateOpsSlabShift) {
+		return 0, 1 << minPooledUpdateOpsSlabShift, true
+	}
+	shift := bits.Len(uint(n - 1))
+	return shift - minPooledUpdateOpsSlabShift, 1 << shift, true
+}
+
+func getPooledUpdateOpsSlab(n int) ([]compiledUpdateOp, *pooledUpdateOpsSlab) {
+	if n <= 0 {
+		return nil, nil
+	}
+	classIdx, classCap, ok := updateOpsSlabPoolClass(n)
+	if !ok {
+		return make([]compiledUpdateOp, n), nil
+	}
+	if v := updateOpsSlabPools[classIdx].Get(); v != nil {
+		if h, valid := v.(*pooledUpdateOpsSlab); valid && cap(h.buf) == classCap && int(h.classIdx) == classIdx {
+			return h.buf[:n:n], h
+		}
+	}
+	buf := make([]compiledUpdateOp, classCap)
+	h := &pooledUpdateOpsSlab{
+		buf:      buf,
+		classIdx: uint8(classIdx),
+	}
+	return buf[:n:n], h
+}
+
+func putPooledUpdateOpsSlab(h *pooledUpdateOpsSlab) {
+	if h == nil || cap(h.buf) == 0 {
+		return
+	}
+	idx := int(h.classIdx)
+	if idx >= len(updateOpsSlabPools) {
+		return
+	}
+	classCap := 1 << (minPooledUpdateOpsSlabShift + idx)
+	if cap(h.buf) != classCap {
+		return
+	}
+	full := h.buf[:classCap:classCap]
+	clear(full)
+	h.buf = full
+	updateOpsSlabPools[idx].Put(h)
+}
+
+func acquireUpdateOpsSlabForBudget(b *memBudget, rows, assigns int, usePool bool) ([]compiledUpdateOp, *pooledUpdateOpsSlab) {
+	if !b.canPreallocUpdateOpsSlab(rows, assigns) {
+		return nil, nil
+	}
+	n := rows * assigns
+	if !usePool {
+		return make([]compiledUpdateOp, n), nil
+	}
+	_, classCap, ok := updateOpsSlabPoolClass(n)
+	if !ok {
+		return make([]compiledUpdateOp, n), nil
+	}
+	if b != nil && b.limit > 0 && !b.canPreallocUpdateOpsSlab(classCap, 1) {
+		return make([]compiledUpdateOp, n), nil
+	}
+	return getPooledUpdateOpsSlab(n)
+}
+
+type updateOpsLease struct {
+	inline [8]*pooledUpdateOpsSlab
+	n      int
+	extra  []*pooledUpdateOpsSlab
+}
+
+func (l *updateOpsLease) add(h *pooledUpdateOpsSlab) {
+	if h == nil {
+		return
+	}
+	if l.n < len(l.inline) {
+		l.inline[l.n] = h
+		l.n++
+		return
+	}
+	l.extra = append(l.extra, h)
+}
+
+func (l *updateOpsLease) isEmpty() bool {
+	return l == nil || (l.n == 0 && len(l.extra) == 0)
+}
+
+func (l *updateOpsLease) release() {
+	if l == nil {
+		return
+	}
+	for i := 0; i < l.n; i++ {
+		putPooledUpdateOpsSlab(l.inline[i])
+		l.inline[i] = nil
+	}
+	l.n = 0
+	for i, h := range l.extra {
+		putPooledUpdateOpsSlab(h)
+		l.extra[i] = nil
+	}
+	l.extra = nil
+}
+
 // evalMultiUpdateOps validates all SET assignment targets against schema,
 // compiles RHS expressions against the joined memTable, and evaluates per-row
 // compiledUpdateOps before any mutations are applied.
@@ -5329,6 +5483,22 @@ func evalMultiUpdateOps(
 	params []ParamValue,
 	schema *collections.RowSchema,
 ) ([][]compiledUpdateOp, error) {
+	ops, _, err := evalMultiUpdateOpsCore(res, assignments, params, schema, false)
+	return ops, err
+}
+
+func evalMultiUpdateOpsCore(
+	res *multiDMLJoinResult,
+	assignments []Assignment,
+	params []ParamValue,
+	schema *collections.RowSchema,
+	usePool bool,
+) (retOps [][]compiledUpdateOp, lease updateOpsLease, retErr error) {
+	defer func() {
+		if retErr != nil {
+			lease.release()
+		}
+	}()
 	// Release joinedTbl's pooled backing slab once update ops are materialized
 	// ONLY on non-RETURNING, non-partitioned paths that explicitly marked
 	// withMultiDMLOmitDoc on ctx (execUpdateCore / execUpdateInTx). Callers
@@ -5381,38 +5551,38 @@ func evalMultiUpdateOps(
 	for i, a := range assignments {
 		vecParamIdx[i] = -1
 		if a.Column == "_id" {
-			return nil, fmt.Errorf("%w: updating _id is not supported", ErrUnsupportedSQL)
+			return nil, lease, fmt.Errorf("%w: updating _id is not supported", ErrUnsupportedSQL)
 		}
 		if schema != nil {
 			if dot := strings.IndexByte(a.Column, '.'); dot >= 0 {
 				top := a.Column[:dot]
 				sc, ok := rowSchemaColumnByName(schema, top)
 				if !ok {
-					return nil, fmt.Errorf("treedb/sql: unknown column %q for row_schema table", top)
+					return nil, lease, fmt.Errorf("treedb/sql: unknown column %q for row_schema table", top)
 				}
 				if sc.PrimaryKey {
-					return nil, fmt.Errorf("%w: updating PRIMARY KEY column %q is not supported", ErrUnsupportedSQL, top)
+					return nil, lease, fmt.Errorf("%w: updating PRIMARY KEY column %q is not supported", ErrUnsupportedSQL, top)
 				}
 				if sc.GeneratedExpr != "" {
-					return nil, errGeneratedUpdateWrite(sc.Name)
+					return nil, lease, errGeneratedUpdateWrite(sc.Name)
 				}
 				if sc.Type != collections.RowColJSON || sc.ArrayElementType != "" {
-					return nil, fmt.Errorf("treedb/sql: nested path %q only allowed on json columns", a.Column)
+					return nil, lease, fmt.Errorf("treedb/sql: nested path %q only allowed on json columns", a.Column)
 				}
 			} else {
 				sc, ok := rowSchemaColumnByName(schema, a.Column)
 				if !ok {
-					return nil, fmt.Errorf("treedb/sql: unknown column %q for row_schema table", a.Column)
+					return nil, lease, fmt.Errorf("treedb/sql: unknown column %q for row_schema table", a.Column)
 				}
 				if sc.PrimaryKey {
-					return nil, fmt.Errorf("%w: updating PRIMARY KEY column %q is not supported", ErrUnsupportedSQL, a.Column)
+					return nil, lease, fmt.Errorf("%w: updating PRIMARY KEY column %q is not supported", ErrUnsupportedSQL, a.Column)
 				}
 				if sc.GeneratedExpr != "" {
 					if isDefaultKeywordExpr(a.Value) {
 						skipAssign[i] = true
 						continue
 					}
-					return nil, errGeneratedUpdateWrite(sc.Name)
+					return nil, lease, errGeneratedUpdateWrite(sc.Name)
 				}
 				rowColCopies[i] = sc
 				rowCols[i] = &rowColCopies[i]
@@ -5434,7 +5604,7 @@ func evalMultiUpdateOps(
 						var eErr error
 						enumCols, eErr = loadTableEnumColumnsCtx(res.ec.ctx, res.ec.mgr, res.targetTable)
 						if eErr != nil {
-							return nil, eErr
+							return nil, lease, eErr
 						}
 						enumColsLoaded = true
 					}
@@ -5443,10 +5613,10 @@ func evalMultiUpdateOps(
 					}
 					expr, err := parseColumnDefaultExprCached(defCol.DefaultExpr)
 					if err != nil {
-						return nil, err
+						return nil, lease, err
 					}
 					if err := validateColumnDefaultExprASTWithMgr(defCol, expr, res.ec.mgr); err != nil {
-						return nil, err
+						return nil, lease, err
 					}
 					if defaultCols == nil {
 						defaultCols = make([]*collections.RowColumnDef, len(assignments))
@@ -5460,7 +5630,7 @@ func evalMultiUpdateOps(
 							if targetType == "" {
 								targetType = string(defCol.Type)
 							}
-							return nil, fmt.Errorf("treedb/sql: default for column %q produces %s which is incompatible with %s", defCol.Name, inferred, targetType)
+							return nil, lease, fmt.Errorf("treedb/sql: default for column %q produces %s which is incompatible with %s", defCol.Name, inferred, targetType)
 						}
 						defCopy := defCol
 						defaultCols[i] = &defCopy
@@ -5474,7 +5644,7 @@ func evalMultiUpdateOps(
 						valCol.Nullable = true
 						rv, err := evalColumnDefaultRowValue(defaultCtx, valCol, res.ec.mgr)
 						if err != nil {
-							return nil, err
+							return nil, lease, err
 						}
 						isJSONNull := defCol.Type == collections.RowColJSON && defCol.ArrayElementType == "" && !rv.IsNull && bytes.Equal(bytes.TrimSpace(rv.Bytes), []byte("null"))
 						if (rv.IsNull || isJSONNull) && !sc.Nullable {
@@ -5492,11 +5662,11 @@ func evalMultiUpdateOps(
 
 		if pe, ok := a.Value.(*ParamExpr); ok {
 			if pe.Index < 0 || pe.Index >= len(params) {
-				return nil, fmt.Errorf("%w: parameter index %d out of range", ErrSyntax, pe.Index+1)
+				return nil, lease, fmt.Errorf("%w: parameter index %d out of range", ErrSyntax, pe.Index+1)
 			}
 			if params[pe.Index].IsVec {
 				if rowCols[i] != nil && rowCols[i].Type != collections.RowColFloat32Vector {
-					return nil, fmt.Errorf("treedb/sql: vector parameter cannot be assigned to %s column %q", rowCols[i].Type, rowCols[i].Name)
+					return nil, lease, fmt.Errorf("treedb/sql: vector parameter cannot be assigned to %s column %q", rowCols[i].Type, rowCols[i].Name)
 				}
 				vecParamIdx[i] = pe.Index
 				continue
@@ -5505,11 +5675,11 @@ func evalMultiUpdateOps(
 
 		resolvedVal, err := res.ec.resolveSubqueriesInExpr(a.Value, res.curScope, res.joinedTbl)
 		if err != nil {
-			return nil, err
+			return nil, lease, err
 		}
 		ce, err := compileMemExpr(resolvedVal, res.joinedTbl, params)
 		if err != nil {
-			return nil, err
+			return nil, lease, err
 		}
 		compiledExprs[i] = ce
 	}
@@ -5531,13 +5701,15 @@ func evalMultiUpdateOps(
 		nextOpsChunkRows = 16
 	)
 	const maxOpsChunkRows = 256
-	if opsBudget.canPreallocUpdateOpsSlab(nRows, activeAssigns) {
-		opsSlab = make([]compiledUpdateOp, nRows*activeAssigns)
+	if activeAssigns > 0 && nRows > 0 {
+		var h *pooledUpdateOpsSlab
+		opsSlab, h = acquireUpdateOpsSlabForBudget(opsBudget, nRows, activeAssigns, usePool)
+		lease.add(h)
 	}
 	allOps := make([][]compiledUpdateOp, nRows)
 	for ri, row := range res.joinedTbl.rows {
 		if err := res.ec.ctx.Err(); err != nil {
-			return nil, err
+			return nil, lease, err
 		}
 		var rowOps []compiledUpdateOp
 		if activeAssigns > 0 {
@@ -5547,13 +5719,17 @@ func evalMultiUpdateOps(
 				if chunkRows > rem {
 					chunkRows = rem
 				}
-				if chunkRows > 1 && opsBudget.canPreallocUpdateOpsSlab(chunkRows, activeAssigns) {
-					opsSlab = make([]compiledUpdateOp, chunkRows*activeAssigns)
-					opsSlabPos = 0
-					if nextOpsChunkRows < maxOpsChunkRows {
-						nextOpsChunkRows *= 4
-						if nextOpsChunkRows > maxOpsChunkRows {
-							nextOpsChunkRows = maxOpsChunkRows
+				if chunkRows > 1 {
+					var h *pooledUpdateOpsSlab
+					opsSlab, h = acquireUpdateOpsSlabForBudget(opsBudget, chunkRows, activeAssigns, usePool)
+					lease.add(h)
+					if opsSlab != nil {
+						opsSlabPos = 0
+						if nextOpsChunkRows < maxOpsChunkRows {
+							nextOpsChunkRows *= 4
+							if nextOpsChunkRows > maxOpsChunkRows {
+								nextOpsChunkRows = maxOpsChunkRows
+							}
 						}
 					}
 				} else {
@@ -5586,7 +5762,7 @@ func evalMultiUpdateOps(
 					op.Vec = params[pIdx].Vec
 					v, err := evalDMLExpr(a.Value, params)
 					if err != nil {
-						return nil, err
+						return nil, lease, err
 					}
 					op.Val = v
 				}
@@ -5599,7 +5775,7 @@ func evalMultiUpdateOps(
 					defCol := *defaultCols[i]
 					rv, err := evalColumnDefaultRowValue(defaultCtx, defCol, res.ec.mgr)
 					if err != nil {
-						return nil, err
+						return nil, lease, err
 					}
 					op.Val = defaultRowValueToUpdateQueryValue(defCol, rv)
 				} else {
@@ -5610,23 +5786,23 @@ func evalMultiUpdateOps(
 			} else {
 				v, err := compiledExprs[i].eval(row)
 				if err != nil {
-					return nil, err
+					return nil, lease, err
 				}
 				op.Val = v
 			}
 			if err := normalizeUpdateOpUUIDValue(&op); err != nil {
-				return nil, err
+				return nil, lease, err
 			}
 			if rowCols[i] != nil && op.DefaultCol == nil {
 				if _, err := buildTemplateV1PatchForRowColumn(op); err != nil {
-					return nil, err
+					return nil, lease, err
 				}
 			}
 			rowOps = append(rowOps, op)
 		}
 		allOps[ri] = rowOps
 	}
-	return allOps, nil
+	return allOps, lease, nil
 }
 
 func indexFieldCoversColumn(field, colName string) bool {
@@ -6040,8 +6216,24 @@ func tryCompileMultiUpdateIntDeltaOps(
 	params []ParamValue,
 	schema *collections.RowSchema,
 ) ([][]compiledUpdateOp, bool, error) {
+	ops, _, ok, err := tryCompileMultiUpdateIntDeltaOpsCore(joinRes, assignments, params, schema, false)
+	return ops, ok, err
+}
+
+func tryCompileMultiUpdateIntDeltaOpsCore(
+	joinRes *multiDMLJoinResult,
+	assignments []Assignment,
+	params []ParamValue,
+	schema *collections.RowSchema,
+	usePool bool,
+) (retOps [][]compiledUpdateOp, lease updateOpsLease, retOK bool, retErr error) {
+	defer func() {
+		if retErr != nil || !retOK {
+			lease.release()
+		}
+	}()
 	if joinRes == nil || joinRes.joinedTbl == nil || schema == nil || len(assignments) == 0 {
-		return nil, false, nil
+		return nil, lease, false, nil
 	}
 	const stackAssignCap = 8
 	var (
@@ -6076,38 +6268,38 @@ func tryCompileMultiUpdateIntDeltaOps(
 
 	for i, a := range assignments {
 		if a.Column == "_id" || strings.IndexByte(a.Column, '.') >= 0 {
-			return nil, false, nil
+			return nil, lease, false, nil
 		}
 		sc, ok := rowSchemaColumnByName(schema, a.Column)
 		if !ok || sc.PrimaryKey || sc.GeneratedExpr != "" {
-			return nil, false, nil
+			return nil, lease, false, nil
 		}
 		if !isSignedIntKind(TypeFromRowColumn(sc).Kind) {
-			return nil, false, nil
+			return nil, lease, false, nil
 		}
 		if seen != nil {
 			if _, dup := seen[sc.Name]; dup {
-				return nil, false, nil
+				return nil, lease, false, nil
 			}
 			seen[sc.Name] = struct{}{}
 		} else {
 			for j := 0; j < i; j++ {
 				if rowCols[j] != nil && rowCols[j].Name == sc.Name {
-					return nil, false, nil
+					return nil, lease, false, nil
 				}
 			}
 		}
 		bin, ok := a.Value.(*BinaryExpr)
 		if !ok || bin == nil || (bin.Op != query.OpAdd && bin.Op != query.OpSub) {
-			return nil, false, nil
+			return nil, lease, false, nil
 		}
 		leftID, ok := bin.Left.(*IdentExpr)
 		if !ok || leftID == nil {
-			return nil, false, nil
+			return nil, lease, false, nil
 		}
 		leftIdx, ok := joinRes.joinedTbl.colIndex[leftID.Path()]
 		if !ok || leftIdx < 0 || leftIdx >= joinRes.nTarget || joinRes.joinedTbl.columns[leftIdx] != a.Column {
-			return nil, false, nil
+			return nil, lease, false, nil
 		}
 		if rhsID, ok := bin.Right.(*IdentExpr); ok && rhsID != nil && (len(rhsID.Parts) == 1 || len(rhsID.Parts) == 2) {
 			if idx, found := joinRes.joinedTbl.colIndex[rhsID.Path()]; found && idx >= joinRes.nTarget {
@@ -6126,11 +6318,11 @@ func tryCompileMultiUpdateIntDeltaOps(
 			return found && idx >= joinRes.nTarget
 		})
 		if !rhsPure {
-			return nil, false, nil
+			return nil, lease, false, nil
 		}
 		ce, err := compileMemExpr(bin.Right, joinRes.joinedTbl, params)
 		if err != nil {
-			return nil, false, nil
+			return nil, lease, false, nil
 		}
 		rowColCopies[i] = sc
 		rowCols[i] = &rowColCopies[i]
@@ -6149,14 +6341,16 @@ func tryCompileMultiUpdateIntDeltaOps(
 		nextOpsChunkRows = 16
 	)
 	const maxOpsChunkRows = 256
-	if opsBudget.canPreallocUpdateOpsSlab(nRows, nAssign) {
-		opsSlab = make([]compiledUpdateOp, nRows*nAssign)
+	if nRows > 0 && nAssign > 0 {
+		var h *pooledUpdateOpsSlab
+		opsSlab, h = acquireUpdateOpsSlabForBudget(opsBudget, nRows, nAssign, usePool)
+		lease.add(h)
 	}
 	allOps := make([][]compiledUpdateOp, nRows)
 	for ri, row := range joinRes.joinedTbl.rows {
 		if joinRes.ec != nil {
 			if err := joinRes.ec.ctx.Err(); err != nil {
-				return nil, false, err
+				return nil, lease, false, err
 			}
 		}
 		var rowOps []compiledUpdateOp
@@ -6166,13 +6360,17 @@ func tryCompileMultiUpdateIntDeltaOps(
 			if chunkRows > rem {
 				chunkRows = rem
 			}
-			if chunkRows > 1 && opsBudget.canPreallocUpdateOpsSlab(chunkRows, nAssign) {
-				opsSlab = make([]compiledUpdateOp, chunkRows*nAssign)
-				opsSlabPos = 0
-				if nextOpsChunkRows < maxOpsChunkRows {
-					nextOpsChunkRows *= 4
-					if nextOpsChunkRows > maxOpsChunkRows {
-						nextOpsChunkRows = maxOpsChunkRows
+			if chunkRows > 1 {
+				var h *pooledUpdateOpsSlab
+				opsSlab, h = acquireUpdateOpsSlabForBudget(opsBudget, chunkRows, nAssign, usePool)
+				lease.add(h)
+				if opsSlab != nil {
+					opsSlabPos = 0
+					if nextOpsChunkRows < maxOpsChunkRows {
+						nextOpsChunkRows *= 4
+						if nextOpsChunkRows > maxOpsChunkRows {
+							nextOpsChunkRows = maxOpsChunkRows
+						}
 					}
 				}
 			} else {
@@ -6200,13 +6398,13 @@ func tryCompileMultiUpdateIntDeltaOps(
 				dv, err = deltaExprs[i].eval(row)
 			}
 			if err != nil || dv.Kind != query.KindInt64 {
-				return nil, false, nil
+				return nil, lease, false, nil
 			}
 			if isSub[i] && dv.I64 == math.MinInt64 {
 				// Fall back to the normal UPDATE ... FROM evaluator so exact
 				// subtraction handles e.g. -1 - MinInt64 == MaxInt64 and only
 				// errors when the final result truly overflows.
-				return nil, false, nil
+				return nil, lease, false, nil
 			}
 			delta := dv.I64
 			if isSub[i] {
@@ -6225,7 +6423,7 @@ func tryCompileMultiUpdateIntDeltaOps(
 	// Release the pooled joined backing slab only on success so callers falling
 	// back to evalMultiUpdateOps on deltaOK==false still see intact joined rows.
 	joinRes.releaseJoinedSlab()
-	return allOps, true, nil
+	return allOps, lease, true, nil
 }
 
 func normalizeUpdateOpUUIDValue(op *compiledUpdateOp) error {

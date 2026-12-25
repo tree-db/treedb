@@ -117,15 +117,17 @@ func AdaptiveValueLogTargetSegmentBytes(totalBytes int64) int64 {
 	return target
 }
 
-// AdaptiveValueLogCoalesceMaxBytes returns the small-segment consolidation
-// ceiling given the current value_vlog footprint, segment count, baseline
-// ceiling (e.g. 4 MiB for lane 0 or 8 MiB for rewrite lanes), and any explicit
-// target segment cap. Scaling above baselineMaxBytes activates only when
-// totalSegCount exceeds the engine's sealed-mmap target count, avoiding
-// unnecessary rewrite churn on already-consolidated databases.
-func AdaptiveValueLogCoalesceMaxBytes(totalBytes int64, totalSegCount int, baselineMaxBytes, explicitTargetBytes int64) int64 {
+func adaptiveVlogCompactFullSegmentThreshold() int {
+	target := adaptiveVlogTargetSegmentCount()
+	return target + target/2
+}
+
+func adaptiveValueLogCoalesceMaxBytesWithMinSegs(totalBytes int64, totalSegCount, minSegCount int, baselineMaxBytes, explicitTargetBytes int64) int64 {
 	maxBytes := baselineMaxBytes
-	if totalSegCount > adaptiveVlogTargetSegmentCount() && totalBytes > 0 {
+	if minSegCount <= 0 {
+		minSegCount = adaptiveVlogTargetSegmentCount()
+	}
+	if totalSegCount > minSegCount && totalBytes > 0 {
 		if scaledHalf := AdaptiveValueLogTargetSegmentBytes(totalBytes) / 2; scaledHalf > maxBytes {
 			maxBytes = scaledHalf
 		}
@@ -136,6 +138,22 @@ func AdaptiveValueLogCoalesceMaxBytes(totalBytes int64, totalSegCount int, basel
 		}
 	}
 	return maxBytes
+}
+
+// AdaptiveValueLogCoalesceMaxBytes returns the small-segment consolidation
+// ceiling given the current value_vlog footprint, segment count, baseline
+// ceiling (e.g. 4 MiB for lane 0 or 8 MiB for rewrite lanes), and any explicit
+// target segment cap. Scaling above baselineMaxBytes activates only when
+// totalSegCount exceeds the engine's sealed-mmap target count, avoiding
+// unnecessary rewrite churn on already-consolidated databases.
+func AdaptiveValueLogCoalesceMaxBytes(totalBytes int64, totalSegCount int, baselineMaxBytes, explicitTargetBytes int64) int64 {
+	return adaptiveValueLogCoalesceMaxBytesWithMinSegs(
+		totalBytes,
+		totalSegCount,
+		adaptiveVlogTargetSegmentCount(),
+		baselineMaxBytes,
+		explicitTargetBytes,
+	)
 }
 
 func vlogInventoryBytesAndCountCtx(ctx context.Context, files map[uint32]*valuelog.File, knownSizes map[uint32]int64, bestEffort bool) (totalBytes int64, totalSegs int, err error) {
@@ -1047,14 +1065,16 @@ type rewriteCandidate struct {
 }
 
 type collectionRewriteRootState struct {
-	descriptorKey     []byte
-	descriptorAliases [][]byte
-	rootID            uint64
-	inspectedRootID   uint64
-	systemRoot        uint64
-	systemEpoch       uint64
-	systemEpochSet    bool
-	storagePolicy     OrderedRootStoragePolicy
+	descriptorKey          []byte
+	descriptorAliases      [][]byte
+	rootID                 uint64
+	inspectedRootID        uint64
+	systemRoot             uint64
+	systemEpoch            uint64
+	systemEpochSet         bool
+	storagePolicy          OrderedRootStoragePolicy
+	zeroOuterLeafRefs      bool
+	zeroOuterLeafRefsKnown bool
 }
 
 type rewriteSourceSelectionStats struct {
@@ -2085,7 +2105,233 @@ func evaluateReaderAtPromotion(ctx context.Context, r io.ReaderAt, size int64, i
 	return rwDec.Promotion, probed, complete, nil
 }
 
+const (
+	sealedRewriteCounterModeWinnerNone uint8 = iota
+	sealedRewriteCounterModeWinnerWithinHysteresis
+	sealedRewriteCounterModeRawNoBeneficial
+	sealedRewriteCounterModeKeepIncumbent
+)
+
+func normalizeRewriteCompetitionStream(intent compresspolicy.Intent, stream compresspolicy.StreamClass) (compresspolicy.Intent, compresspolicy.StreamClass) {
+	if stream != compresspolicy.StreamValueVLog &&
+		stream != compresspolicy.StreamLeafVLog &&
+		stream != compresspolicy.StreamWAL &&
+		stream != compresspolicy.StreamColumn {
+		stream = intent.Stream
+	}
+	intent.Stream = stream
+	return intent, stream
+}
+
+func sealedRewriteDecisionCacheKey(intent compresspolicy.Intent, stream compresspolicy.StreamClass) (uint32, bool) {
+	intent, stream = normalizeRewriteCompetitionStream(intent, stream)
+	if !intent.Goal.Valid() || !intent.BalanceProfile.Valid() {
+		return 0, false
+	}
+	if intent.Tier > compresspolicy.TierColdCompact ||
+		stream > compresspolicy.StreamColumn ||
+		intent.Access > compresspolicy.AccessSequentialScan ||
+		intent.Durability > compresspolicy.DurabilityStrictFsync {
+		return 0, false
+	}
+	if intent.CalibrationMode != compresspolicy.CalibrationLiveEWMA &&
+		intent.CalibrationMode != compresspolicy.CalibrationDeterministicPriors {
+		return 0, false
+	}
+	if intent.ObjectiveOverrides != (compresspolicy.BalanceObjectiveOverrides{}) ||
+		intent.Registry != nil ||
+		intent.Calibrator != nil {
+		return 0, false
+	}
+	ov := intent.Override
+	if ov.DisableCOWDictLZ4 ||
+		ov.DisableGenerational ||
+		ov.AllowOuterLeafZSTD ||
+		ov.DisableLeafHotMinLZ ||
+		ov.HotValueLogMinLZ {
+		return 0, false
+	}
+	if ov.HasAutoPolicy && ov.AutoPolicy != compresspolicy.AutoPolicyBalanced {
+		return 0, false
+	}
+	modeBlockBit := uint32(0)
+	if ov.HasMode {
+		switch ov.Mode {
+		case compresspolicy.ModeDefault, compresspolicy.ModeAuto:
+		case compresspolicy.ModeBlock:
+			modeBlockBit = 1
+		default:
+			// ModeDict, ModeOff (handled before cache), or unknown custom modes
+			// fail closed rather than aliasing standard block/auto decisions.
+			return 0, false
+		}
+	}
+	hasCodecBit := uint32(0)
+	codecBits := uint32(0)
+	if ov.HasBlockCodec {
+		if ov.BlockCodec > valuelog.BlockCodecMinLZ {
+			return 0, false
+		}
+		hasCodecBit = 1
+		codecBits = uint32(ov.BlockCodec) & 0x7
+	}
+	overridePin := modeBlockBit | (hasCodecBit << 1) | (codecBits << 2)
+	calDetBit := uint32(0)
+	if intent.CalibrationMode == compresspolicy.CalibrationDeterministicPriors {
+		calDetBit = 1
+	}
+	key := (uint32(intent.Tier) & 0x7) |
+		((uint32(stream) & 0x3) << 3) |
+		((uint32(intent.Goal) & 0x7) << 5) |
+		((uint32(intent.BalanceProfile) & 0x7) << 8) |
+		((uint32(intent.Access) & 0x3) << 11) |
+		((uint32(intent.Durability) & 0x3) << 13) |
+		((overridePin & 0x1F) << 15) |
+		(calDetBit << 20)
+	return key & valuelog.SealedRewritePolicyKeyMask, true
+}
+
+func buildSealedRewriteDecision(policyKey uint32, rwDec RewriteCompetitionDecision, probed bool) valuelog.SealedRewriteDecision {
+	if !probed {
+		return valuelog.SealedRewriteDecision{
+			PolicyKey:       policyKey & valuelog.SealedRewritePolicyKeyMask,
+			Probed:          false,
+			Action:          uint8(rwDec.Promotion.Action),
+			SkipReason:      uint8(rwDec.Promotion.SkipReason),
+			KeepSource:      rwDec.KeepSource,
+			WinnerCodec:     rwDec.WinnerCodec,
+			WinnerZSTDLevel: uint8(rwDec.WinnerZSTDLevel),
+			TargetZSTDLevel: uint8(rwDec.Promotion.TargetZSTDLevel),
+		}
+	}
+	counterMode := sealedRewriteCounterModeWinnerNone
+	switch {
+	case rwDec.Counters.WinnerCodec == "keep":
+		counterMode = sealedRewriteCounterModeKeepIncumbent
+	case rwDec.Promotion.Action == compresspolicy.PromotionEmitRaw:
+		counterMode = sealedRewriteCounterModeRawNoBeneficial
+	case rwDec.Counters.SkipReason == "within_hysteresis":
+		counterMode = sealedRewriteCounterModeWinnerWithinHysteresis
+	}
+	geomK := rwDec.Geometry.K
+	if geomK < 0 {
+		geomK = 0
+	} else if geomK > valuelog.MaxFrameK {
+		geomK = valuelog.MaxFrameK
+	}
+	return valuelog.SealedRewriteDecision{
+		PolicyKey:       policyKey & valuelog.SealedRewritePolicyKeyMask,
+		Probed:          true,
+		Action:          uint8(rwDec.Promotion.Action),
+		SkipReason:      uint8(rwDec.Promotion.SkipReason),
+		ShouldRewrite:   rwDec.Promotion.ShouldRewrite,
+		Incompressible:  rwDec.Promotion.Incompressible,
+		KeepSource:      rwDec.KeepSource,
+		WinnerCodec:     rwDec.WinnerCodec,
+		WinnerZSTDLevel: uint8(rwDec.WinnerZSTDLevel),
+		TargetZSTDLevel: uint8(rwDec.Promotion.TargetZSTDLevel),
+		CounterMode:     counterMode,
+		GeometryK:       uint8(geomK),
+	}
+}
+
+func promotionDecisionFromSealedRewriteCache(cached valuelog.SealedRewriteDecision) compresspolicy.PromotionDecision {
+	return compresspolicy.PromotionDecision{
+		Action:          compresspolicy.PromotionAction(cached.Action),
+		SkipReason:      compresspolicy.PromotionSkipReason(cached.SkipReason),
+		TargetCodec:     cached.WinnerCodec,
+		TargetZSTDLevel: compresspolicy.ZSTDLevelHint(cached.TargetZSTDLevel),
+		ShouldRewrite:   cached.ShouldRewrite,
+		Incompressible:  cached.Incompressible,
+	}
+}
+
+func rewriteCompetitionDecisionFromSealedCache(
+	cached valuelog.SealedRewriteDecision,
+	intent compresspolicy.Intent,
+	stream compresspolicy.StreamClass,
+) RewriteCompetitionDecision {
+	intent, stream = normalizeRewriteCompetitionStream(intent, stream)
+	promo := promotionDecisionFromSealedRewriteCache(cached)
+	if !cached.Probed {
+		return RewriteCompetitionDecision{
+			Promotion: promo,
+			Counters: compresspolicy.BoundedDecisionCounters{
+				RequestedIntent: intent.Goal.String(),
+				EffectiveIntent: stream.String(),
+				WinnerCodec:     "keep",
+				SkipReason:      compresspolicy.PromotionSkipNoSamples.String(),
+			},
+			WinnerCodec:     cached.WinnerCodec,
+			WinnerZSTDLevel: compresspolicy.ZSTDLevelHint(cached.WinnerZSTDLevel),
+			KeepSource:      cached.KeepSource,
+		}
+	}
+	obj := rewriteCompetitionObjective(intent)
+	effObj := obj
+	if effObj == compresspolicy.ObjectiveAuto {
+		effObj = compresspolicy.ObjectiveBalanced
+	}
+	baseComp, _ := compresspolicy.CompeteCandidates(intent, stream, obj, compresspolicy.CompetitionLimits{}, 0, nil)
+	winnerID := compresspolicy.CandidateID{
+		Codec:     cached.WinnerCodec,
+		ZSTDLevel: compresspolicy.ZSTDLevelHint(cached.WinnerZSTDLevel),
+	}
+	winnerLabel := winnerID.Name()
+	skipLabel := "none"
+	holdoffActive := false
+	switch cached.CounterMode {
+	case sealedRewriteCounterModeKeepIncumbent:
+		winnerLabel = "keep"
+		if promo.SkipReason == compresspolicy.PromotionSkipParetoOptimal {
+			skipLabel = "within_hysteresis"
+		} else {
+			skipLabel = "already_optimal"
+		}
+	case sealedRewriteCounterModeRawNoBeneficial:
+		winnerLabel = "raw"
+		if cached.Incompressible &&
+			intent.BalanceProfile == compresspolicy.BalanceAuto &&
+			intent.ObjectiveOverrides == (compresspolicy.BalanceObjectiveOverrides{}) {
+			skipLabel = "incompressible"
+			holdoffActive = true
+		} else {
+			skipLabel = "no_beneficial_candidate"
+		}
+	case sealedRewriteCounterModeWinnerWithinHysteresis:
+		skipLabel = "within_hysteresis"
+	}
+	counters := compresspolicy.BoundedDecisionCounters{
+		RequestedIntent: baseComp.Counters.RequestedIntent,
+		EffectiveIntent: baseComp.Counters.EffectiveIntent,
+		WinnerCodec:     winnerLabel,
+		SkipReason:      skipLabel,
+		HoldoffActive:   holdoffActive,
+	}
+	return RewriteCompetitionDecision{
+		Promotion: promo,
+		Competition: compresspolicy.CompetitionResult{
+			Winner:        winnerID,
+			Objective:     effObj,
+			KeptIncumbent: cached.KeepSource && promo.Action == compresspolicy.PromotionKeepCurrent,
+			HoldoffActive: holdoffActive,
+			SkipReason:    skipLabel,
+			Counters:      counters,
+		},
+		Geometry: valuelog.FrameGeometryDecision{
+			K:             int(cached.GeometryK),
+			UsesMinLZSIMD: cached.WinnerCodec == valuelog.BlockCodecMinLZ,
+		},
+		Counters:        counters,
+		WinnerCodec:     cached.WinnerCodec,
+		WinnerZSTDLevel: compresspolicy.ZSTDLevelHint(cached.WinnerZSTDLevel),
+		KeepSource:      cached.KeepSource,
+		ProbesRun:       0,
+	}
+}
+
 func evaluateValueLogFileRewriteCompetition(ctx context.Context, f *valuelog.File, intent compresspolicy.Intent, stream compresspolicy.StreamClass) (RewriteCompetitionDecision, bool, error) {
+	intent, stream = normalizeRewriteCompetitionStream(intent, stream)
 	enabled, targetCodec, targetLevel, _ := compresspolicy.PromotionTarget(intent)
 	if !enabled || targetCodec == valuelog.BlockCodecNone {
 		return RewriteCompetitionDecision{
@@ -2109,13 +2355,21 @@ func evaluateValueLogFileRewriteCompetition(ctx context.Context, f *valuelog.Fil
 			KeepSource:  true,
 		}, false, nil
 	}
+	decisionKey, decisionCacheable := sealedRewriteDecisionCacheKey(intent, stream)
 	cacheKey := compresspolicy.PromotionCacheKey(intent)
-	if verdict, known := f.CachedSealedPromotion(cacheKey); known && verdict == valuelog.SealedPromotionNoSamples {
-		return RewriteCompetitionDecision{
-			Promotion:   promotionDecisionFromSealedVerdict(verdict, intent),
-			WinnerCodec: targetCodec,
-			KeepSource:  true,
-		}, false, nil
+	if decisionCacheable {
+		if cached, known := f.CachedSealedRewriteDecision(decisionKey); known {
+			return rewriteCompetitionDecisionFromSealedCache(cached, intent, stream), cached.Probed, nil
+		}
+		if !f.HasCachedSealedRewriteDecision() {
+			if verdict, known := f.CachedSealedPromotion(cacheKey); known && verdict == valuelog.SealedPromotionNoSamples {
+				return RewriteCompetitionDecision{
+					Promotion:   promotionDecisionFromSealedVerdict(verdict, intent),
+					WinnerCodec: targetCodec,
+					KeepSource:  true,
+				}, false, nil
+			}
+		}
 	}
 	if ctx != nil {
 		if err := ctx.Err(); err != nil {
@@ -2141,24 +2395,21 @@ func evaluateValueLogFileRewriteCompetition(ctx context.Context, f *valuelog.Fil
 	if err != nil {
 		return RewriteCompetitionDecision{}, false, err
 	}
-	if complete && cacheable {
+	if complete && cacheable && decisionCacheable {
+		if rwDec.WinnerDictID == 0 {
+			f.SetCachedSealedRewriteDecisionIfEpoch(epoch, decisionKey, buildSealedRewriteDecision(decisionKey, rwDec, probed))
+		}
 		if !probed {
 			f.SetCachedSealedPromotionIfEpoch(epoch, cacheKey, valuelog.SealedPromotionNoSamples)
 		} else {
 			v := sealedPromotionVerdictFromAction(rwDec.Promotion.Action)
 			if rwDec.Promotion.Action == compresspolicy.PromotionUpgrade &&
 				(rwDec.Promotion.TargetCodec != targetCodec || (compresspolicy.IsZSTDCodec(targetCodec) && rwDec.Promotion.TargetZSTDLevel != targetLevel)) {
-				// SealedPromotionUpgrade only stores the action bit and reconstructs
-				// (targetCodec, targetLevel) on cache hit; avoid caching upgrades
-				// targeting a different codec or ZSTD level to prevent mis-rewriting
-				// on subsequent passes.
 				v = valuelog.SealedPromotionUnknown
 			}
 			if rwDec.Promotion.Action == compresspolicy.PromotionKeepCurrent && rwDec.Promotion.TargetCodec == valuelog.BlockCodecMinLZ {
 				v = valuelog.SealedPromotionKeepMinLZ
 			} else if rwDec.Promotion.Action == compresspolicy.PromotionKeepCurrent && rwDec.Promotion.TargetCodec != targetCodec {
-				// Preserve non-targetCodec fast incumbents (e.g. LZ4/Snappy) uncached
-				// rather than collapsing them into targetCodec on cache hit.
 				v = valuelog.SealedPromotionUnknown
 			}
 			if v != valuelog.SealedPromotionUnknown {
@@ -2171,9 +2422,16 @@ func evaluateValueLogFileRewriteCompetition(ctx context.Context, f *valuelog.Fil
 
 func evaluateValueLogFilePromotion(ctx context.Context, f *valuelog.File, intent compresspolicy.Intent) (compresspolicy.PromotionDecision, bool, error) {
 	if f != nil && !f.IsRemote() {
-		cacheKey := compresspolicy.PromotionCacheKey(intent)
-		if verdict, known := f.CachedSealedPromotion(cacheKey); known && verdict != valuelog.SealedPromotionUnknown {
-			return promotionDecisionFromSealedVerdict(verdict, intent), verdict != valuelog.SealedPromotionNoSamples, nil
+		if decisionKey, decisionCacheable := sealedRewriteDecisionCacheKey(intent, intent.Stream); decisionCacheable {
+			if cached, known := f.CachedSealedRewriteDecision(decisionKey); known {
+				return promotionDecisionFromSealedRewriteCache(cached), cached.Probed, nil
+			}
+			if !f.HasCachedSealedRewriteDecision() {
+				cacheKey := compresspolicy.PromotionCacheKey(intent)
+				if verdict, known := f.CachedSealedPromotion(cacheKey); known && verdict != valuelog.SealedPromotionUnknown {
+					return promotionDecisionFromSealedVerdict(verdict, intent), verdict != valuelog.SealedPromotionNoSamples, nil
+				}
+			}
 		}
 	}
 	rwDec, probed, err := evaluateValueLogFileRewriteCompetition(ctx, f, intent, intent.Stream)
@@ -3398,7 +3656,11 @@ func (db *DB) ValueLogRewritePlan(ctx context.Context, opts ValueLogRewriteOnlin
 	// skip estimation, except when callers provide stale-byte/ratio filters and
 	// need current live-byte economics for those exact IDs.
 	if rewritePlanNeedsLiveEstimate(opts) {
-		liveByID, liveCopyByID, err = db.estimateValueLogLiveAndCopyBytesBySegment(ctx)
+		liveByID, liveCopyByID, err = db.estimateValueLogLiveAndCopyBytesBySegmentWithProtected(
+			ctx,
+			db.valueLogRewriteLeafGenerationProtectedRootIDs(opts),
+			db.valueLogRewriteLeafGenerationProtectedSystemRootIDs(opts),
+		)
 		if err != nil {
 			return plan, err
 		}
@@ -3834,6 +4096,78 @@ func (db *DB) estimateValueLogLiveBytesBySegment(ctx context.Context) (map[uint3
 }
 
 func (db *DB) estimateValueLogLiveAndCopyBytesBySegment(ctx context.Context) (_ map[uint32]int64, _ map[uint32]int64, err error) {
+	if db == nil {
+		return nil, nil, fmt.Errorf("missing db")
+	}
+	return db.estimateValueLogLiveAndCopyBytesBySegmentWithProtected(
+		ctx,
+		db.protectedLeafGenerationRootIDsFromLeafPageLog(),
+		db.protectedLeafGenerationSystemRootIDsFromLeafPageLog(),
+	)
+}
+
+func (db *DB) estimateValueLogLiveAndCopyBytesBySegmentWithProtected(
+	ctx context.Context,
+	protectedRootIDs, protectedSystemRootIDs []uint64,
+) (_ map[uint32]int64, _ map[uint32]int64, err error) {
+	tryWarmSnapshotOrLedger := func(snap *Snapshot) (map[uint32]int64, map[uint32]int64, bool, bool) {
+		cacheKey, cacheable := rewritePlanLiveBytesKeyForState(snap.state)
+		if cacheable {
+			if liveByID, liveCopyByID, ok := db.loadCachedValueLogLiveAndCopyBytes(cacheKey); ok && liveCopyByID != nil {
+				return liveByID, liveCopyByID, true, false
+			}
+		}
+		if !db.indexOuterLeavesInValueLog {
+			return nil, nil, false, false
+		}
+		extraRoots, extraSystemRoots := filterExtraProtectedRootsForSnapshot(snap, protectedRootIDs, protectedSystemRootIDs)
+		if len(extraRoots) > 0 || len(extraSystemRoots) > 0 {
+			return nil, nil, false, false
+		}
+		if !db.hasOrdinaryValueLogSegments(snap.state.ValueLogSet) {
+			emptyLive := map[uint32]int64{}
+			emptyCopy := map[uint32]int64{}
+			if cacheable {
+				var segsByRoot map[uint64]map[uint32]struct{}
+				var rootLeaf map[uint64]bool
+				if cachedSegs, cachedLeaf, ok := db.loadCachedValueLogRewriteRootHints(cacheKey); ok {
+					segsByRoot, rootLeaf = cachedSegs, cachedLeaf
+				} else if snap.state.SystemRootPageID == 0 {
+					segsByRoot = map[uint64]map[uint32]struct{}{}
+				}
+				db.storeCachedValueLogLiveAndCopyBytes(cacheKey, emptyLive, emptyCopy, segsByRoot, rootLeaf)
+			}
+			return emptyLive, emptyCopy, true, true
+		}
+		vlogLedger := db.valueLogSegmentLedger()
+		if vlogLedger == nil {
+			return nil, nil, false, true
+		}
+		basis, basisOK := captureValueLogSegmentLedgerBasis(snap)
+		if !basisOK {
+			return nil, nil, false, true
+		}
+		refs, liveByID, liveCopyByID, ok := vlogLedger.lookupPlanTotals(db, basis, snap.state.ValueLogSet)
+		if !ok {
+			return nil, nil, false, true
+		}
+		if cacheable {
+			var segsByRoot map[uint64]map[uint32]struct{}
+			var rootLeaf map[uint64]bool
+			if cachedSegs, cachedLeaf, ok := db.loadCachedValueLogRewriteRootHints(cacheKey); ok {
+				segsByRoot, rootLeaf = cachedSegs, cachedLeaf
+			} else if snap.state.SystemRootPageID == 0 {
+				if snap.state.RootPageID != 0 {
+					segsByRoot = map[uint64]map[uint32]struct{}{snap.state.RootPageID: refs}
+				} else {
+					segsByRoot = map[uint64]map[uint32]struct{}{}
+				}
+			}
+			db.storeCachedValueLogLiveAndCopyBytes(cacheKey, liveByID, liveCopyByID, segsByRoot, rootLeaf)
+		}
+		return liveByID, liveCopyByID, true, true
+	}
+
 	estimate := func() (_ map[uint32]int64, _ map[uint32]int64, err error) {
 		if ctx == nil {
 			ctx = context.Background()
@@ -3844,17 +4178,84 @@ func (db *DB) estimateValueLogLiveAndCopyBytesBySegment(ctx context.Context) (_ 
 			closeRewriteSnapshot(&err, snap)
 			return nil, nil, fmt.Errorf("missing snapshot state")
 		}
-		defer closeRewriteSnapshot(&err, snap)
-		cacheKey, cacheable := rewritePlanLiveBytesKeyForState(snap.state)
-		if cacheable {
-			if liveByID, liveCopyByID, ok := db.loadCachedValueLogLiveAndCopyBytes(cacheKey); ok && liveCopyByID != nil {
-				return liveByID, liveCopyByID, nil
+		if liveByID, liveCopyByID, hit, canUseLedger := tryWarmSnapshotOrLedger(snap); hit {
+			closeRewriteSnapshot(&err, snap)
+			return liveByID, liveCopyByID, err
+		} else if canUseLedger {
+			if vlogLedger := db.valueLogSegmentLedger(); vlogLedger != nil {
+				vlogLedger.mu.RLock()
+				maybeInFlightCommit := vlogLedger.valid && vlogLedger.liveBytesValid
+				vlogLedger.mu.RUnlock()
+				if maybeInFlightCommit {
+					// Synchronize briefly with durablePublishMu in case snap observed
+					// a commit mid-post-activation or raced a newer publication, then
+					// retry the warm O(segments) ledger lookup once before scanning.
+					closeRewriteSnapshot(&err, snap)
+					snap = nil
+					if db.lockDurablePublishContextDeferOnPrivateBuild(ctx) {
+						db.durablePublishMu.Unlock()
+					}
+					snap = db.AcquireSnapshot()
+					if snap == nil || snap.state == nil || snap.idx == nil {
+						closeRewriteSnapshot(&err, snap)
+						return nil, nil, fmt.Errorf("missing snapshot state")
+					}
+					if liveByID2, liveCopyByID2, hit2, _ := tryWarmSnapshotOrLedger(snap); hit2 {
+						closeRewriteSnapshot(&err, snap)
+						return liveByID2, liveCopyByID2, err
+					}
+				}
 			}
 		}
-		runRewritePlanLiveEstimateHook()
-		result, err := db.maintenanceReachabilityScan(ctx, snap, maintenanceReachabilityScanOptions{
+
+		var vlogSeedScan *valueLogSeedScanHandle
+		releaseSeedScan := func() {
+			if vlogSeedScan != nil {
+				vlogSeedScan.release()
+				vlogSeedScan = nil
+			}
+		}
+		defer releaseSeedScan()
+
+		extraRoots, extraSystemRoots := filterExtraProtectedRootsForSnapshot(snap, protectedRootIDs, protectedSystemRootIDs)
+		seedEligible := db.indexOuterLeavesInValueLog && len(extraRoots) == 0 && len(extraSystemRoots) == 0
+		if seedEligible {
+			if vlogLedger := db.valueLogSegmentLedger(); vlogLedger != nil {
+				// Arm seed-scan catchup tracking BEFORE acquiring the scan snapshot
+				// so every concurrent commit after snap's CommitSeq is captured in
+				// vlogLedger.catchup without gaps.
+				vlogSeedScan = vlogLedger.beginSeedScanTracker()
+				closeRewriteSnapshot(&err, snap)
+				snap = db.AcquireSnapshot()
+				if snap == nil || snap.state == nil || snap.idx == nil {
+					closeRewriteSnapshot(&err, snap)
+					return nil, nil, fmt.Errorf("missing snapshot state")
+				}
+				if liveByID, liveCopyByID, hit, _ := tryWarmSnapshotOrLedger(snap); hit {
+					closeRewriteSnapshot(&err, snap)
+					return liveByID, liveCopyByID, err
+				}
+				extraRoots, extraSystemRoots = filterExtraProtectedRootsForSnapshot(snap, protectedRootIDs, protectedSystemRootIDs)
+				seedEligible = len(extraRoots) == 0 && len(extraSystemRoots) == 0
+				if seedEligible && vlogSeedScan != nil {
+					vlogSeedScan.pinBasis(snap.idx.id, snap.state.CommitSeq)
+				} else {
+					releaseSeedScan()
+				}
+			}
+		}
+		defer closeRewriteSnapshot(&err, snap)
+
+		cacheKey, cacheable := rewritePlanLiveBytesKeyForState(snap.state)
+		scanOpts := maintenanceReachabilityScanOptions{
 			Collectors: maintenanceReachabilityValueLogLiveBytes,
-		})
+		}
+		if seedEligible {
+			scanOpts.Collectors |= maintenanceReachabilityValueLogRefCounts | maintenanceReachabilityValueLogSegments
+			scanOpts.CollectGroupedFrameCounts = true
+		}
+		runRewritePlanLiveEstimateHook()
+		result, err := db.maintenanceReachabilityScan(ctx, snap, scanOpts)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -3863,6 +4264,62 @@ func (db *DB) estimateValueLogLiveAndCopyBytesBySegment(ctx context.Context) (_ 
 		if cacheable {
 			db.storeCachedValueLogLiveAndCopyBytes(cacheKey, liveByID, liveCopyByID, result.valueLogReferencedSegmentsByRoot, result.rootUsesAllOuterLeafRefs)
 		}
+		if seedEligible {
+			if vlogLedger := db.valueLogSegmentLedger(); vlogLedger != nil {
+				if seedBasis, basisOK := captureValueLogSegmentLedgerBasis(snap); basisOK {
+					totals := make(map[uint32]valueLogSegmentTotals, len(result.valueLogRefCounts))
+					var nonOrdinaryRefs map[uint32]uint64
+					for fileID, cnt := range result.valueLogRefCounts {
+						if fileID == 0 || cnt == 0 {
+							continue
+						}
+						if !isOrdinaryValueLogFileID(fileID) {
+							if nonOrdinaryRefs == nil {
+								nonOrdinaryRefs = make(map[uint32]uint64, 2)
+							}
+							nonOrdinaryRefs[fileID] = cnt
+							continue
+						}
+						totals[fileID] = valueLogSegmentTotals{
+							liveRefs:         cnt,
+							liveBytes:        liveByID[fileID],
+							liveRecords:      result.valueLogLiveRecordsBySegment[fileID],
+							maxGroupedOffset: result.valueLogMaxGroupedOffsetBySegment[fileID],
+							hasGrouped:       result.valueLogHasGroupedBySegment[fileID],
+						}
+					}
+					seed := valueLogSegmentLedgerSeed{
+						totals:                 totals,
+						liveBytesValid:         true,
+						groupedFrames:          result.valueLogGroupedFrames,
+						groupedFramesValid:     result.valueLogGroupedFramesComplete,
+						nonOrdinaryRefs:        nonOrdinaryRefs,
+						nonOrdinaryRefsTracked: true,
+					}
+					if db.lockDurablePublishContextDeferOnPrivateBuild(ctx) {
+						seeded := false
+						view := db.snapshotViewRO.Load()
+						if view != nil && view.state != nil && view.idx != nil {
+							seeded = vlogLedger.seedAndCatchUpWithDetails(
+								seedBasis,
+								seed,
+								0,
+								nil,
+								view.idx,
+								view.state.CommitSeq,
+								view.state.RootPageID,
+								view.state.SystemRootPageID,
+							)
+						}
+						db.durablePublishMu.Unlock()
+						if seeded && (ctx == nil || ctx.Err() == nil) && !db.readOnly && !db.publicationPoisoned.Load() {
+							db.persistValueLogSegmentLedger()
+						}
+					}
+				}
+			}
+		}
+		releaseSeedScan()
 		return liveByID, liveCopyByID, nil
 	}
 
@@ -4011,6 +4468,16 @@ func isCoalesceableRewriteLane(lane uint32, reserved []uint32) bool {
 	return !isRewriteLaneReserved(lane, reserved)
 }
 
+func isPrimaryConsolidationLane(lane uint32, reserved []uint32) bool {
+	if lane == 0 {
+		return true
+	}
+	if lane == valuelog.SystemLaneID || lane == rewriteLeafLogLaneID || lane == defaultRewriteLaneID {
+		return false
+	}
+	return isRewriteLaneReserved(lane, reserved)
+}
+
 func (db *DB) currentWritableFileIDSet() map[uint32]struct{} {
 	if db == nil || db.valueLogManager == nil {
 		return nil
@@ -4040,10 +4507,19 @@ func rewriteCoalesceMaxSegmentBytesForTarget(targetSegBytes int64) int64 {
 }
 
 func rewriteCoalesceMaxSegmentBytesForTargetAndInventory(targetSegBytes int64, totalVlogBytes int64, totalVlogSegs int) int64 {
+	return rewriteCoalesceMaxSegmentBytesForTargetInventoryAndThreshold(
+		targetSegBytes,
+		totalVlogBytes,
+		totalVlogSegs,
+		adaptiveVlogTargetSegmentCount(),
+	)
+}
+
+func rewriteCoalesceMaxSegmentBytesForTargetInventoryAndThreshold(targetSegBytes int64, totalVlogBytes int64, totalVlogSegs, minSegCount int) int64 {
 	if targetSegBytes <= 0 {
 		return 0
 	}
-	return AdaptiveValueLogCoalesceMaxBytes(totalVlogBytes, totalVlogSegs, defaultRewriteCoalesceMaxSegmentBytes, targetSegBytes)
+	return adaptiveValueLogCoalesceMaxBytesWithMinSegs(totalVlogBytes, totalVlogSegs, minSegCount, defaultRewriteCoalesceMaxSegmentBytes, targetSegBytes)
 }
 
 // HasSmallRewriteLaneCoalesceCandidates performs a cheap in-memory inventory
@@ -4070,8 +4546,23 @@ func effectiveConsolidateSmallPrimaryLimits(opts ValueLogRewriteOnlineOptions, t
 	if targetSegBytes > 0 && targetSegBytes <= compactStorageFullConsolidateSmallValueLogMinCapBytes {
 		return 0, 0, 0
 	}
-	maxBytes = AdaptiveValueLogCoalesceMaxBytes(totalVlogBytes, totalVlogSegs, compactStorageFullConsolidateSmallValueLogMaxBytes, targetSegBytes)
-	return maxBytes, compactStorageFullConsolidateSmallValueLogMinCount, compactStorageFullConsolidateSmallValueLogStandaloneCount
+	minCount = opts.consolidateSmallPrimarySegmentsMinCount
+	if minCount <= 0 {
+		minCount = compactStorageFullConsolidateSmallValueLogMinCount
+	}
+	standaloneCount = opts.consolidateSmallPrimarySegmentsStandaloneCount
+	if standaloneCount < minCount {
+		standaloneCount = compactStorageFullConsolidateSmallValueLogStandaloneCount
+	}
+	if standaloneCount < minCount {
+		standaloneCount = minCount
+	}
+	minSegCount := adaptiveVlogTargetSegmentCount()
+	if !isFollowUpCoalesceOnlyOptions(opts, opts.MinSegmentStaleBytes) {
+		minSegCount = adaptiveVlogCompactFullSegmentThreshold()
+	}
+	maxBytes = adaptiveValueLogCoalesceMaxBytesWithMinSegs(totalVlogBytes, totalVlogSegs, minSegCount, compactStorageFullConsolidateSmallValueLogMaxBytes, targetSegBytes)
+	return maxBytes, minCount, standaloneCount
 }
 
 func (db *DB) SmallRewriteLaneCoalesceSaturated() bool {
@@ -4107,10 +4598,15 @@ func (db *DB) HasSmallRewriteLaneCoalesceCandidates(opts ValueLogRewriteOnlineOp
 	}
 	totalVlogBytes, totalVlogSegs, _ := vlogInventoryBytesAndCountCtx(nil, files, nil, true)
 	targetSegBytes := db.effectiveValueLogRewriteMaxSegmentBytes(opts)
-	if isFollowUpCoalesceOnlyOptions(opts, opts.MinSegmentStaleBytes) {
+	followUpOnly := isFollowUpCoalesceOnlyOptions(opts, opts.MinSegmentStaleBytes)
+	if followUpOnly {
 		targetSegBytes = clampFollowUpCoalesceTargetBytes(targetSegBytes, totalVlogBytes)
 	}
-	smallCoalesceMaxBytes := rewriteCoalesceMaxSegmentBytesForTargetAndInventory(targetSegBytes, totalVlogBytes, totalVlogSegs)
+	coalesceMinSegCount := adaptiveVlogTargetSegmentCount()
+	if !opts.coalesceOnlyPass && !followUpOnly && opts.AllowSmallPrimarySegmentConsolidation && opts.consolidateSmallPrimarySegmentsMaxBytes == 0 {
+		coalesceMinSegCount = adaptiveVlogCompactFullSegmentThreshold()
+	}
+	smallCoalesceMaxBytes := rewriteCoalesceMaxSegmentBytesForTargetInventoryAndThreshold(targetSegBytes, totalVlogBytes, totalVlogSegs, coalesceMinSegCount)
 	smallPrimaryMaxBytes, _, smallPrimaryStandaloneCount := effectiveConsolidateSmallPrimaryLimits(opts, targetSegBytes, totalVlogBytes, totalVlogSegs)
 	if smallCoalesceMaxBytes <= 0 && smallPrimaryMaxBytes <= 0 {
 		return false
@@ -4156,7 +4652,7 @@ func (db *DB) HasSmallRewriteLaneCoalesceCandidates(opts ValueLogRewriteOnlineOp
 		if _, ok := writable[id]; ok {
 			continue
 		}
-		if _, ok := active[id]; ok && (writable == nil || lane == defaultRewriteLaneID || lane == 0) {
+		if _, ok := active[id]; ok && (writable == nil || lane == defaultRewriteLaneID || isPrimaryConsolidationLane(lane, reservedLanes)) {
 			continue
 		}
 		if _, ok := protectedIDs[id]; ok {
@@ -4167,7 +4663,7 @@ func (db *DB) HasSmallRewriteLaneCoalesceCandidates(opts ValueLogRewriteOnlineOp
 			continue
 		}
 		checkRewrite := smallCoalesceMaxBytes > 0 && isCoalesceableRewriteLane(lane, reservedLanes) && size <= smallCoalesceMaxBytes
-		checkPrimary := smallPrimaryMaxBytes > 0 && lane == 0 && size <= smallPrimaryMaxBytes
+		checkPrimary := smallPrimaryMaxBytes > 0 && isPrimaryConsolidationLane(lane, reservedLanes) && size <= smallPrimaryMaxBytes
 		if !checkRewrite && !checkPrimary {
 			continue
 		}
@@ -4552,8 +5048,13 @@ func selectRewriteSourceSegmentsWithStatsForCodecWithSizes(ctx context.Context, 
 			targetSegBytes = clampFollowUpCoalesceTargetBytes(targetSegBytes, totalVlogBytes)
 		}
 	}
-	smallCoalesceMaxBytes := rewriteCoalesceMaxSegmentBytesForTargetAndInventory(targetSegBytes, totalVlogBytes, totalVlogSegs)
+	coalesceMinSegCount := adaptiveVlogTargetSegmentCount()
+	if !opts.coalesceOnlyPass && !followUpCoalesceOnly && opts.AllowSmallPrimarySegmentConsolidation && opts.consolidateSmallPrimarySegmentsMaxBytes == 0 {
+		coalesceMinSegCount = adaptiveVlogCompactFullSegmentThreshold()
+	}
+	smallCoalesceMaxBytes := rewriteCoalesceMaxSegmentBytesForTargetInventoryAndThreshold(targetSegBytes, totalVlogBytes, totalVlogSegs, coalesceMinSegCount)
 	smallPrimaryMaxBytes, smallPrimaryMinCount, smallPrimaryStandaloneCount := effectiveConsolidateSmallPrimaryLimits(opts, targetSegBytes, totalVlogBytes, totalVlogSegs)
+	allowFullCoPack := !explicitSources && !explicitChunks && !opts.coalesceOnlyPass && !followUpCoalesceOnly && smallPrimaryMaxBytes > 0
 	var coalescePool []rewriteCoalesceCandidate
 	var coalesceSizes map[uint32]int64
 	for _, id := range candidateFileIDs {
@@ -4728,7 +5229,7 @@ func selectRewriteSourceSegmentsWithStatsForCodecWithSizes(ctx context.Context, 
 		}
 		if opts.coalesceOnlyPass || sealedSingletonSpill || (!staleEligible && !codecUpgrade) {
 			if !opts.coalesceOnlyPass && !sealedSingletonSpill && !explicitSources && !explicitChunks && smallPrimaryMaxBytes > 0 && !f.IsRemote() && liveBytes > 0 && size <= smallPrimaryMaxBytes {
-				if lane, _ := valuelog.DecodeFileID(id); lane == 0 {
+				if lane, _ := valuelog.DecodeFileID(id); isPrimaryConsolidationLane(lane, opts.reservedRewriteLanes) {
 					smallPrimaryCandidates = append(smallPrimaryCandidates, rewriteSourceSegment{
 						fileID:        id,
 						liveBytes:     liveBytes,
@@ -4752,8 +5253,10 @@ func selectRewriteSourceSegmentsWithStatsForCodecWithSizes(ctx context.Context, 
 
 	if !opts.coalesceOnlyPass && !explicitSources && !explicitChunks && smallPrimaryMaxBytes > 0 && len(smallPrimaryCandidates) > 0 {
 		if !(followUpCoalesceOnly && len(coalescePool) >= rewriteCoalesceMinCount) {
-			if (len(candidates) > 0 && len(smallPrimaryCandidates) >= smallPrimaryMinCount) ||
-				(len(candidates) == 0 && len(smallPrimaryCandidates) >= smallPrimaryStandaloneCount) {
+			hasCoPackRewritePeers := allowFullCoPack && len(coalescePool) >= rewriteCoalesceMinCount
+			if ((len(candidates) > 0 || hasCoPackRewritePeers) && len(smallPrimaryCandidates) >= smallPrimaryMinCount) ||
+				(len(candidates) == 0 && len(smallPrimaryCandidates) >= smallPrimaryStandaloneCount) ||
+				(hasCoPackRewritePeers && len(candidates) == 0 && len(smallPrimaryCandidates)+len(coalescePool) >= smallPrimaryStandaloneCount) {
 				candidates = append(candidates, smallPrimaryCandidates...)
 			}
 		}
@@ -4794,10 +5297,20 @@ func selectRewriteSourceSegmentsWithStatsForCodecWithSizes(ctx context.Context, 
 
 	selected := make(map[uint32]struct{}, len(candidates))
 	var selectedBytes int64
+	var selectedCopyBytes int64
+	copyBytesForFile := func(fileID uint32, fallbackLive int64) int64 {
+		if opts.coalesceCopyBytesByID != nil {
+			if cb, ok := opts.coalesceCopyBytesByID[fileID]; ok && cb > 0 {
+				return cb
+			}
+		}
+		return fallbackLive
+	}
 	for _, candidate := range candidates {
 		if _, dup := selected[candidate.fileID]; dup {
 			continue
 		}
+		candCopy := copyBytesForFile(candidate.fileID, candidate.liveBytes)
 		if !explicitSources {
 			if maxSourceSegments > 0 && len(selected) >= maxSourceSegments {
 				break
@@ -4808,9 +5321,13 @@ func selectRewriteSourceSegmentsWithStatsForCodecWithSizes(ctx context.Context, 
 					continue
 				}
 			}
+			if candidate.consolidation && opts.MaxCopiedBytes > 0 && selectedCopyBytes+candCopy > opts.MaxCopiedBytes {
+				continue
+			}
 		}
 		selected[candidate.fileID] = struct{}{}
 		selectedBytes += candidate.liveBytes
+		selectedCopyBytes += candCopy
 		if candidate.codecUpgrade {
 			if stats.codecUpgradeIDs == nil {
 				stats.codecUpgradeIDs = make(map[uint32]struct{})
@@ -4824,7 +5341,7 @@ func selectRewriteSourceSegmentsWithStatsForCodecWithSizes(ctx context.Context, 
 			stats.coalesceOnlyIDs[candidate.fileID] = struct{}{}
 		}
 	}
-	selectedHasUnrelatedStale := false
+	selectedHasNonCoalescePool := false
 	if len(selected) > 0 && len(coalescePool) > 0 {
 		coalescePoolIDs := make(map[uint32]struct{}, len(coalescePool))
 		for _, c := range coalescePool {
@@ -4832,16 +5349,18 @@ func selectRewriteSourceSegmentsWithStatsForCodecWithSizes(ctx context.Context, 
 		}
 		for id := range selected {
 			if _, ok := coalescePoolIDs[id]; !ok {
-				selectedHasUnrelatedStale = true
+				selectedHasNonCoalescePool = true
 				break
 			}
 		}
 	}
+	selectedHasUnrelatedStale := selectedHasNonCoalescePool && !allowFullCoPack
 	if selectedHasUnrelatedStale && !explicitSources && !explicitChunks && !opts.coalesceOnlyPass && coalesceAllowed && !opts.coalesceSaturated && len(coalescePool) >= rewriteCoalesceMinCount-1 {
 		stats.skippedCoalesceForUnrelatedStale = true
 	}
 	if !selectedHasUnrelatedStale && len(coalescePool) >= rewriteCoalesceMinCount && !(len(selected) == 0 && opts.coalesceSaturated) {
 		var additions []uint32
+		var coalesceGroupsAdded int
 		checkCandWithShrink := func(cand []uint32) []uint32 {
 			for len(cand) >= rewriteCoalesceMinCount {
 				addSet := make(map[uint32]struct{}, len(cand))
@@ -4873,20 +5392,111 @@ func selectRewriteSourceSegmentsWithStatsForCodecWithSizes(ctx context.Context, 
 			}
 			return nil
 		}
+		coalesceCopyByID := make(map[uint32]int64, len(coalescePool))
+		for _, c := range coalescePool {
+			cp := c.copyBytes
+			if cp <= 0 {
+				cp = c.liveBytes
+			}
+			coalesceCopyByID[c.fileID] = cp
+		}
 		// Phase 1: prefer disjoint alternative groups (and shrunk prefixes of
 		// a cached oversized group) before reusing any member of a rejected pair.
+		// In CompactStorageFull (allowFullCoPack), continue co-packing disjoint
+		// groups across remainingPool up to MaxSourceSegments / MaxSourceBytes /
+		// MaxCopiedBytes so all eligible small rewrite-lane segments pack into
+		// 64-128 MiB targets alongside primary & stale segments in one pass.
 		var rejectedCands [][]uint32
 		remainingPool := coalescePool
+		remainingCopyBudget := func(pool []rewriteCoalesceCandidate) int64 {
+			if opts.MaxCopiedBytes <= 0 {
+				return 0
+			}
+			// selectRewriteCoalesceAdditions adds copyBytes of any already-selected
+			// segments present in pool into alreadyCopyBytes, so subtract only
+			// copyBytes of selected segments outside pool to avoid double-counting.
+			var inPoolSelectedCopy int64
+			for _, c := range pool {
+				if _, ok := selected[c.fileID]; ok {
+					inPoolSelectedCopy += coalesceCopyByID[c.fileID]
+				}
+			}
+			nonPoolSelectedCopy := selectedCopyBytes - inPoolSelectedCopy
+			if nonPoolSelectedCopy < 0 {
+				nonPoolSelectedCopy = 0
+			}
+			rem := opts.MaxCopiedBytes - nonPoolSelectedCopy
+			if rem <= 0 {
+				return -1
+			}
+			return rem
+		}
+		stripSelectedFromRemainingPool := func() bool {
+			hasSelected := false
+			for _, c := range remainingPool {
+				if _, ok := selected[c.fileID]; ok {
+					hasSelected = true
+					break
+				}
+			}
+			if !hasSelected {
+				return false
+			}
+			next := make([]rewriteCoalesceCandidate, 0, len(remainingPool))
+			for _, c := range remainingPool {
+				if _, ok := selected[c.fileID]; !ok {
+					next = append(next, c)
+				}
+			}
+			remainingPool = next
+			return true
+		}
 		for len(remainingPool) >= rewriteCoalesceMinCount {
-			cand := selectRewriteCoalesceAdditions(remainingPool, selected, selectedBytes, maxSourceSegments, maxSourceBytes, opts.MaxCopiedBytes, targetSegBytes)
-			if len(cand) == 0 {
+			remCopy := remainingCopyBudget(remainingPool)
+			if remCopy < 0 {
 				break
+			}
+			cand := selectRewriteCoalesceAdditions(remainingPool, selected, selectedBytes, maxSourceSegments, maxSourceBytes, remCopy, targetSegBytes)
+			if len(cand) == 0 {
+				if allowFullCoPack && stripSelectedFromRemainingPool() {
+					continue
+				}
+				break
+			}
+			acceptCand := func(accepted []uint32) {
+				additions = append(additions, accepted...)
+				coalesceGroupsAdded++
+				if allowFullCoPack {
+					excludeSet := make(map[uint32]struct{}, len(accepted))
+					for _, id := range accepted {
+						excludeSet[id] = struct{}{}
+						if _, dup := selected[id]; !dup {
+							selected[id] = struct{}{}
+							selectedBytes += liveByID[id]
+							selectedCopyBytes += coalesceCopyByID[id]
+						}
+					}
+					next := make([]rewriteCoalesceCandidate, 0, len(remainingPool)-len(accepted))
+					for _, c := range remainingPool {
+						if _, excluded := excludeSet[c.fileID]; excluded {
+							continue
+						}
+						if _, already := selected[c.fileID]; already {
+							continue
+						}
+						next = append(next, c)
+					}
+					remainingPool = next
+				}
 			}
 			if len(opts.coalesceSkipGroups) == 0 {
-				additions = cand
-				break
+				acceptCand(cand)
+				if !allowFullCoPack {
+					break
+				}
+				continue
 			}
-			if len(selected) > 0 {
+			if len(selected) > 0 && !allowFullCoPack {
 				combinedSet := make(map[uint32]struct{}, len(selected)+len(cand))
 				for id := range selected {
 					combinedSet[id] = struct{}{}
@@ -4895,7 +5505,7 @@ func selectRewriteSourceSegmentsWithStatsForCodecWithSizes(ctx context.Context, 
 					combinedSet[id] = struct{}{}
 				}
 				if !rewriteCoalesceGroupSkipped(opts.coalesceSkipGroups, targetSegBytes, normalizeValueLogRewriteBatchSize(opts.BatchSize), combinedSet, coalesceSizes, liveByID) {
-					additions = cand
+					acceptCand(cand)
 					break
 				}
 				// Suppress this rejected mixed group's additions while keeping
@@ -4915,10 +5525,36 @@ func selectRewriteSourceSegmentsWithStatsForCodecWithSizes(ctx context.Context, 
 				remainingPool = next
 				continue
 			}
+			var inPoolSelectedIDs []uint32
+			if allowFullCoPack {
+				for _, c := range remainingPool {
+					if _, ok := selected[c.fileID]; ok {
+						inPoolSelectedIDs = append(inPoolSelectedIDs, c.fileID)
+					}
+				}
+			}
 			origCand := append([]uint32(nil), cand...)
-			if okCand := checkCandWithShrink(cand); len(okCand) > 0 {
-				additions = okCand
-				break
+			var okCand []uint32
+			if len(inPoolSelectedIDs) > 0 && len(inPoolSelectedIDs)+len(cand) >= rewriteCoalesceMinCount {
+				combinedSet := make(map[uint32]struct{}, len(inPoolSelectedIDs)+len(cand))
+				for _, id := range inPoolSelectedIDs {
+					combinedSet[id] = struct{}{}
+				}
+				for _, id := range cand {
+					combinedSet[id] = struct{}{}
+				}
+				if !rewriteCoalesceGroupSkipped(opts.coalesceSkipGroups, targetSegBytes, normalizeValueLogRewriteBatchSize(opts.BatchSize), combinedSet, coalesceSizes, liveByID) {
+					okCand = cand
+				}
+			} else {
+				okCand = checkCandWithShrink(cand)
+			}
+			if len(okCand) > 0 {
+				acceptCand(okCand)
+				if !allowFullCoPack {
+					break
+				}
+				continue
 			}
 			rejectedCands = append(rejectedCands, origCand)
 			excludeSet := make(map[uint32]struct{}, len(origCand))
@@ -4933,6 +5569,26 @@ func selectRewriteSourceSegmentsWithStatsForCodecWithSizes(ctx context.Context, 
 				next = append(next, c)
 			}
 			remainingPool = next
+		}
+		// In CompactStorageFull co-packing, if 1 trailing small rewrite-lane
+		// segment remains after >=1 co-packed group (or alongside >=2 selected
+		// primary/stale segments) and fits within budgets, pack it too rather
+		// than stranding a lone tail file.
+		if allowFullCoPack && len(remainingPool) == 1 && (len(additions) >= rewriteCoalesceMinCount || len(selected) >= rewriteCoalesceMinCount) {
+			tail := remainingPool[0]
+			if _, already := selected[tail.fileID]; !already {
+				remCopy := remainingCopyBudget(nil)
+				tailCopy := coalesceCopyByID[tail.fileID]
+				fitsSegs := maxSourceSegments <= 0 || len(selected) < maxSourceSegments
+				fitsBytes := maxSourceBytes <= 0 || selectedBytes+tail.liveBytes <= maxSourceBytes
+				fitsCopy := opts.MaxCopiedBytes <= 0 || (remCopy >= 0 && tailCopy <= remCopy)
+				if fitsSegs && fitsBytes && fitsCopy {
+					selected[tail.fileID] = struct{}{}
+					selectedBytes += tail.liveBytes
+					selectedCopyBytes += tailCopy
+					additions = append(additions, tail.fileID)
+				}
+			}
 		}
 		// Phase 2: if no disjoint group remained (e.g. 3 candidates [A, B, C]
 		// with MaxSourceSegments=2 and [A, B] cached), search bounded
@@ -4997,38 +5653,174 @@ func selectRewriteSourceSegmentsWithStatsForCodecWithSizes(ctx context.Context, 
 				origCand := append([]uint32(nil), cand...)
 				if okCand := checkCandWithShrink(cand); len(okCand) > 0 {
 					additions = okCand
+					coalesceGroupsAdded = 1
 					break
 				}
 				enqueue(entry.pool, origCand)
 			}
 		}
 		if len(additions) > 0 {
+			// Mark CoalesceOnly / CoalescePeer for standalone single-group
+			// coalescing (and incremental mixed stale+coalesce pairs) so
+			// non-reducible compressed groups abort and cache cleanly, while
+			// multi-group or co-packed CompactStorageFull runs stream swaps in
+			// bounded batches without hitting the 65k deferred swap cap.
+			markDeferredCoalesce := !allowFullCoPack || (!selectedHasNonCoalescePool && coalesceGroupsAdded <= 1 && selectedBytes <= targetSegBytes)
 			for _, id := range additions {
-				if _, alreadySelected := selected[id]; alreadySelected {
-					continue
-				}
 				selected[id] = struct{}{}
-				if stats.coalesceOnlyIDs == nil {
-					stats.coalesceOnlyIDs = make(map[uint32]struct{})
+				if markDeferredCoalesce {
+					if stats.coalesceOnlyIDs == nil {
+						stats.coalesceOnlyIDs = make(map[uint32]struct{})
+					}
+					stats.coalesceOnlyIDs[id] = struct{}{}
 				}
-				stats.coalesceOnlyIDs[id] = struct{}{}
 			}
-			// Mark every selected member of the coalescing pool (including
-			// already-selected small stale peers) as CoalescePeer so cached
-			// filtering and batching keep mixed stale+coalesce pairs together
-			// without allowing unrelated stale segments to qualify.
-			for _, c := range coalescePool {
-				if _, ok := selected[c.fileID]; !ok {
-					continue
+			if markDeferredCoalesce {
+				for _, c := range coalescePool {
+					if _, ok := selected[c.fileID]; !ok {
+						continue
+					}
+					if stats.coalescePeerIDs == nil {
+						stats.coalescePeerIDs = make(map[uint32]struct{})
+					}
+					stats.coalescePeerIDs[c.fileID] = struct{}{}
 				}
-				if stats.coalescePeerIDs == nil {
-					stats.coalescePeerIDs = make(map[uint32]struct{})
-				}
-				stats.coalescePeerIDs[c.fileID] = struct{}{}
 			}
 		}
 	}
 	return selected, stats, nil
+}
+
+// SelectStaleActiveValueLogIDs returns active value_vlog file IDs among
+// inUsePaths that are non-empty and either 100% dead (0 live bytes) or satisfy
+// CompactStorage's stale-segment evacuation thresholds, allowing CompactStorageFull
+// to selectively rotate only stale active lanes while leaving 0%-stale
+// underfilled active hot lanes open under BeginValueLogWriterFence.
+func (db *DB) SelectStaleActiveValueLogIDs(ctx context.Context, opts CompactStorageOptions, inUsePaths []string) ([]uint32, error) {
+	if db == nil || db.valueLogManager == nil || len(inUsePaths) == 0 {
+		return nil, nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	cleanValueDir := filepath.Clean(ValueLogDirPath(db.dir))
+	nonEmptyInUse := make(map[string]int64, len(inUsePaths))
+	for _, p := range inUsePaths {
+		if p == "" {
+			continue
+		}
+		clean := filepath.Clean(p)
+		if filepath.Dir(clean) != cleanValueDir {
+			continue
+		}
+		info, err := os.Stat(clean)
+		if err != nil || info.Size() <= 0 {
+			continue
+		}
+		nonEmptyInUse[clean] = info.Size()
+	}
+	if len(nonEmptyInUse) == 0 {
+		return nil, nil
+	}
+	if err := db.publishValueLogSetNoRefresh(); err != nil {
+		return nil, err
+	}
+	set := db.valueLogManager.CurrentSetNoRefresh()
+	needRefresh := set == nil
+	if !needRefresh {
+		knownPaths := make(map[string]struct{}, len(set.Files))
+		for _, f := range set.Files {
+			if f != nil && f.Path != "" {
+				knownPaths[filepath.Clean(f.Path)] = struct{}{}
+			}
+		}
+		for p := range nonEmptyInUse {
+			if _, ok := knownPaths[p]; !ok {
+				needRefresh = true
+				break
+			}
+		}
+	}
+	if needRefresh {
+		if set != nil {
+			_ = db.valueLogManager.Release(set)
+		}
+		if err := db.RefreshValueLogSet(); err != nil {
+			return nil, err
+		}
+		set = db.valueLogManager.CurrentSetNoRefresh()
+	}
+	if set == nil {
+		return nil, nil
+	}
+	activeSizesByID := make(map[uint32]int64, len(nonEmptyInUse))
+	for id, f := range db.valueOnlyValueLogFiles(set.Files) {
+		if f == nil || f.IsRemote() || f.Path == "" {
+			continue
+		}
+		if sz, ok := nonEmptyInUse[filepath.Clean(f.Path)]; ok && sz > 0 {
+			activeSizesByID[id] = sz
+		}
+	}
+	_ = db.valueLogManager.Release(set)
+	if len(activeSizesByID) == 0 {
+		return nil, nil
+	}
+
+	normOpts := normalizeCompactStorageOptions(opts)
+	protectedRootIDs, protectedSystemRootIDs := db.compactStorageLeafGenerationProtectedRootIDPair(normOpts)
+	liveByID, _, err := db.estimateValueLogLiveAndCopyBytesBySegmentWithProtected(ctx, protectedRootIDs, protectedSystemRootIDs)
+	if err != nil {
+		return nil, err
+	}
+	planOpts := compactStorageRewritePlanOptions(normOpts, nil)
+	minRatio := normalizeStaleRatio(planOpts.MinSegmentStaleRatio)
+	minStaleBytes := planOpts.MinSegmentStaleBytes
+	minStaleBytesCapRatio := normalizeStaleRatio(planOpts.MinSegmentStaleBytesCapRatio)
+
+	var out []uint32
+	for id, size := range activeSizesByID {
+		live := liveByID[id]
+		if live < 0 {
+			live = 0
+		}
+		if live > size {
+			live = size
+		}
+		stale := size - live
+		if stale <= 0 {
+			continue
+		}
+		if live == 0 {
+			out = append(out, id)
+			continue
+		}
+		staleRatio := float64(stale) / float64(size)
+		if minRatio > 0 && staleRatio < minRatio {
+			continue
+		}
+		effMinBytes := minStaleBytes
+		if minStaleBytesCapRatio > 0 {
+			capBytes := int64(math.Ceil(float64(size) * minStaleBytesCapRatio))
+			if capBytes < 1 {
+				capBytes = 1
+			}
+			if effMinBytes > capBytes {
+				effMinBytes = capBytes
+			}
+		}
+		if effMinBytes > 0 && stale < effMinBytes {
+			continue
+		}
+		out = append(out, id)
+	}
+	if len(out) > 1 {
+		slices.Sort(out)
+	}
+	return out, nil
 }
 
 // ValueLogRewriteOnline rewrites pointer-backed values in bounded commit
@@ -5726,7 +6518,11 @@ func (db *DB) valueLogRewriteOnlineOnceWithOwner(ctx context.Context, opts Value
 		var liveByID map[uint32]int64
 		var liveCopyByID map[uint32]int64
 		if rewritePlanNeedsLiveEstimate(opts) {
-			liveByID, liveCopyByID, err = db.estimateValueLogLiveAndCopyBytesBySegment(ctx)
+			liveByID, liveCopyByID, err = db.estimateValueLogLiveAndCopyBytesBySegmentWithProtected(
+				ctx,
+				db.valueLogRewriteLeafGenerationProtectedRootIDs(opts),
+				db.valueLogRewriteLeafGenerationProtectedSystemRootIDs(opts),
+			)
 			if err != nil {
 				releaseSet()
 				return stats, err
@@ -6304,32 +7100,40 @@ func (db *DB) valueLogRewriteOnlineOnceWithOwner(ctx context.Context, opts Value
 			descriptorAliases = valueLogRewriteCollectionRootDescriptorAliasMap(descriptors)
 			descriptorsLoaded = true
 		}
-		var storagePolicy OrderedRootStoragePolicy
+		var (
+			storagePolicy          OrderedRootStoragePolicy
+			zeroOuterLeafRefs      bool
+			zeroOuterLeafRefsKnown bool
+		)
 		if cachedUseLeafLog, ok := cachedRootUsesLeafLog[root.rootID]; ok {
 			if cachedUseLeafLog {
 				storagePolicy = OrderedRootStorageValueLogLeaves
+				zeroOuterLeafRefsKnown = true
 			} else {
 				storagePolicy = OrderedRootStoragePagerLeaves
 			}
 		} else {
 			var err error
-			storagePolicy, err = valueLogRewriteCollectionRootStoragePolicy(snap.idx.pager, root.rootID)
+			storagePolicy, zeroOuterLeafRefs, err = valueLogRewriteInspectCollectionRootStorage(snap.idx.pager, root.rootID)
 			if err != nil {
 				return nil, fmt.Errorf("vlog-rewrite: inspect collection root %q storage: %w", string(root.descriptorKey), err)
 			}
+			zeroOuterLeafRefsKnown = true
 		}
 		aliases := cloneCollectionRootDescriptorAliases(descriptorAliases[root.rootID])
 		if len(aliases) == 0 && len(root.descriptorKey) > 0 {
 			aliases = append(aliases, append([]byte(nil), root.descriptorKey...))
 		}
 		return &collectionRewriteRootState{
-			descriptorKey:     append([]byte(nil), root.descriptorKey...),
-			descriptorAliases: aliases,
-			rootID:            root.rootID,
-			inspectedRootID:   root.rootID,
-			systemRoot:        snap.state.SystemRootPageID,
-			systemEpochSet:    !deferPublishForSegmentReduction,
-			storagePolicy:     storagePolicy,
+			descriptorKey:          append([]byte(nil), root.descriptorKey...),
+			descriptorAliases:      aliases,
+			rootID:                 root.rootID,
+			inspectedRootID:        root.rootID,
+			systemRoot:             snap.state.SystemRootPageID,
+			systemEpochSet:         !deferPublishForSegmentReduction,
+			storagePolicy:          storagePolicy,
+			zeroOuterLeafRefs:      zeroOuterLeafRefs,
+			zeroOuterLeafRefsKnown: zeroOuterLeafRefsKnown,
 		}, nil
 	}
 
@@ -7881,8 +8685,13 @@ func (db *DB) applyRewriteSwapBatchToSystemRootWithOwner(swaps []rewriteSwap, sy
 			releaseValueLogRefDelta(vlogRefDelta)
 		}
 	}()
-	if vlogRefDelta != nil && vlogRefDelta.leafPtrsExact {
-		vlogRefDelta.leafPtrsOrderedGroupVerified = true
+	if vlogRefDelta != nil {
+		if !systemOpts.outerLeavesInValueLog && db.indexSystemLeavesInPager {
+			vlogRefDelta.setExactNoopLeafPtrs(idx.id, systemRoot, newSystemRoot)
+		}
+		if vlogRefDelta.leafPtrsExact {
+			vlogRefDelta.leafPtrsOrderedGroupVerified = true
+		}
 	}
 	if err := db.prepareRewriteOuterLeafDependencyReuse(vlogRefDelta, systemOpts.outerLeavesInValueLog || db.indexOuterLeavesInValueLog); err != nil {
 		if freeErr := tracker.FreeAll(); freeErr != nil {
@@ -7992,11 +8801,13 @@ func (db *DB) applyRewriteSwapBatchToCollectionRootWithOwner(target *collectionR
 	}
 	collectionRoot := target.rootID
 	if target.storagePolicy == OrderedRootStorageDefault || target.inspectedRootID != collectionRoot {
-		currentStoragePolicy, err := valueLogRewriteCollectionRootStoragePolicy(idx.pager, collectionRoot)
+		currentStoragePolicy, zeroOuterLeafRefs, err := valueLogRewriteInspectCollectionRootStorage(idx.pager, collectionRoot)
 		if err != nil {
 			return fmt.Errorf("vlog-rewrite: inspect current collection root %q storage: %w", string(target.descriptorKey), err)
 		}
 		target.storagePolicy = currentStoragePolicy
+		target.zeroOuterLeafRefs = zeroOuterLeafRefs
+		target.zeroOuterLeafRefsKnown = true
 		target.inspectedRootID = collectionRoot
 	}
 	rootOpts, err := db.orderedRootPublishOptionsForPolicy(target.storagePolicy)
@@ -8071,6 +8882,17 @@ func (db *DB) applyRewriteSwapBatchToCollectionRootWithOwner(target *collectionR
 	systemDelta.Freeze()
 	systemIter := systemDelta.NewIterator(nil, nil)
 	systemOpts := systemRootOrderedPublishOptions(db)
+	if vlogRefDelta != nil && !rootOpts.outerLeavesInValueLog && db.indexOuterLeavesInValueLog {
+		if !target.zeroOuterLeafRefsKnown {
+			if _, zeroOuter, inspectErr := valueLogRewriteInspectCollectionRootStorageNoHook(idx.pager, collectionRoot); inspectErr == nil {
+				target.zeroOuterLeafRefs = zeroOuter
+				target.zeroOuterLeafRefsKnown = true
+			}
+		}
+		if target.zeroOuterLeafRefsKnown && target.zeroOuterLeafRefs {
+			vlogRefDelta.setExactNoopLeafPtrs(idx.id, collectionRoot, newCollectionRoot)
+		}
+	}
 	trackSysLeafPtrs := vlogRefDelta != nil && vlogRefDelta.leafPtrsExact && systemOpts.outerLeavesInValueLog
 	newSystemRoot, systemRetired, systemMetrics, systemTouched, systemRefDelta, err := db.publishOrderedRootDeltaIteratorWithValueLogRefsAndAllocator(systemRoot, systemIter, systemOpts, 0, trackSysLeafPtrs, false, tracker)
 	if err != nil {
@@ -8197,7 +9019,29 @@ func (db *DB) applyRewriteSwapsToRootLocked(idx *indexGen, state *DBState, rootI
 }
 
 func (db *DB) canTrackRewriteValueLogRefDelta(baseSeq uint64, outerLeavesInValueLog bool) bool {
-	return db != nil && db.valueLogRefTracker != nil && db.canTrackValueLogRefs(baseSeq)
+	if db == nil {
+		return false
+	}
+	if db.valueLogRefTracker != nil && db.canTrackValueLogRefs(baseSeq) {
+		return true
+	}
+	if l := db.existingLeafGenerationLedger(); l != nil {
+		if l.seedScanActive.Load() > 0 {
+			return true
+		}
+		l.mu.RLock()
+		active := l.valid
+		l.mu.RUnlock()
+		if active {
+			return true
+		}
+	}
+	if l := db.existingValueLogSegmentLedger(); l != nil {
+		if l.seedScanActive.Load() > 0 || l.isValid() {
+			return true
+		}
+	}
+	return false
 }
 
 func (db *DB) prepareRewriteOuterLeafDependencyReuse(delta *valueLogRefDelta, outerLeavesTouched bool) error {
@@ -8614,6 +9458,7 @@ func (db *DB) applyRewriteSwapBatchOptimisticWithOwner(swaps []rewriteSwap, sync
 
 	entries := b.SortedEntries()
 	if len(entries) == 0 {
+		releaseValueLogRefDelta(rewriteDelta)
 		return true, nil
 	}
 	noteRewriteSwapTouchedSegments(b, swaps)
@@ -8814,6 +9659,7 @@ func (db *DB) applyRewriteSwapBatchSerializedWithOwner(swaps []rewriteSwap, sync
 
 	entries := b.SortedEntries()
 	if len(entries) == 0 {
+		releaseValueLogRefDelta(rewriteDelta)
 		return nil
 	}
 	noteRewriteSwapTouchedSegments(b, swaps)
@@ -9749,16 +10595,97 @@ func valueLogRewriteCollectionRootUsesLeafLog(oldPager *pager.Pager, rootID uint
 	return treeUsesAllOuterLeafRefs(oldPager, rootID)
 }
 
-func valueLogRewriteCollectionRootStoragePolicy(oldPager *pager.Pager, rootID uint64) (OrderedRootStoragePolicy, error) {
-	runValueLogRewriteInspectRootStorageHook(rootID)
-	useLeafLog, err := valueLogRewriteCollectionRootUsesLeafLog(oldPager, rootID)
+func treeInspectOuterLeafRefsWalk(p *pager.Pager, id uint64) (allOuter bool, anyOuter bool, hasPrimaryDir bool, err error) {
+	data, err := p.Get(id)
 	if err != nil {
-		return OrderedRootStorageDefault, err
+		return false, false, false, err
 	}
-	if useLeafLog {
-		return OrderedRootStorageValueLogLeaves, nil
+	n := node.NewNodeView(data)
+	switch n.Type() {
+	case page.PageTypeInternal:
+		if n.Count() == 0 {
+			return true, false, false, nil
+		}
+		if n.InternalLeafLogRefsEnabled() {
+			if err := n.ValidateInternalLeafLogRefs(); err != nil {
+				return false, false, false, err
+			}
+			return true, true, false, nil
+		}
+		it, err := n.NewInternalChildIter()
+		if err != nil {
+			return false, false, false, err
+		}
+		allOuter = true
+		for {
+			childID, ok, err := it.Next()
+			if err != nil {
+				return false, false, false, err
+			}
+			if !ok {
+				return allOuter, anyOuter, hasPrimaryDir, nil
+			}
+			childAll, childAny, childPrimary, err := treeInspectOuterLeafRefsWalk(p, childID)
+			if err != nil {
+				return false, false, false, err
+			}
+			if !childAll {
+				allOuter = false
+			}
+			if childAny {
+				anyOuter = true
+			}
+			if childPrimary {
+				hasPrimaryDir = true
+			}
+			// Short-circuit once we know the tree is either mixed (both outer
+			// and pager leaves) or contains a primary directory: neither
+			// all-outer nor zero-outer can hold.
+			if hasPrimaryDir || (!allOuter && anyOuter) {
+				return false, anyOuter, hasPrimaryDir, nil
+			}
+		}
+	case page.PageTypePrimaryDirectory:
+		if _, err := node.DecodePrimaryDirectory(data); err != nil {
+			return false, false, false, err
+		}
+		return false, false, true, nil
+	case page.PageTypeLeaf:
+		return false, false, false, nil
+	default:
+		return false, false, false, fmt.Errorf("vlog-rewrite: unexpected page type %d at page %d", n.Type(), id)
 	}
-	return OrderedRootStoragePagerLeaves, nil
+}
+
+func valueLogRewriteInspectCollectionRootStorageNoHook(oldPager *pager.Pager, rootID uint64) (OrderedRootStoragePolicy, bool, error) {
+	if rootID == 0 {
+		return OrderedRootStoragePagerLeaves, true, nil
+	}
+	if oldPager == nil {
+		return OrderedRootStorageDefault, false, errors.New("vacuum: missing pager")
+	}
+	allOuter, anyOuter, hasPrimaryDir, err := treeInspectOuterLeafRefsWalk(oldPager, rootID)
+	if err != nil {
+		return OrderedRootStorageDefault, false, err
+	}
+	if allOuter && anyOuter && !hasPrimaryDir {
+		return OrderedRootStorageValueLogLeaves, false, nil
+	}
+	// Only affirmatively certify zero outer leaf refs when no ChildRefLeafLog
+	// internal page and no PrimaryDirectory exists anywhere in the tree. Mixed
+	// pager+outer-leaf trees return zeroOuterLeafRefs=false so ledger tracking
+	// fails closed instead of stamping an unsound no-op leaf-ptr delta.
+	return OrderedRootStoragePagerLeaves, !anyOuter && !hasPrimaryDir, nil
+}
+
+func valueLogRewriteInspectCollectionRootStorage(oldPager *pager.Pager, rootID uint64) (OrderedRootStoragePolicy, bool, error) {
+	runValueLogRewriteInspectRootStorageHook(rootID)
+	return valueLogRewriteInspectCollectionRootStorageNoHook(oldPager, rootID)
+}
+
+func valueLogRewriteCollectionRootStoragePolicy(oldPager *pager.Pager, rootID uint64) (OrderedRootStoragePolicy, error) {
+	policy, _, err := valueLogRewriteInspectCollectionRootStorage(oldPager, rootID)
+	return policy, err
 }
 
 type rewriteCreatedSegment struct {

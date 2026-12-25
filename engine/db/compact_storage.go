@@ -2773,6 +2773,7 @@ func compactStorageRewritePlanOptions(opts CompactStorageOptions, protectedPaths
 	staleBytes := int64(1)
 	staleBytesCapRatio := float64(0)
 	allowCoalesce := true
+	allowSmallPrimaryConsolidation := false
 	consolidateSmallMaxBytes := int64(0)
 	consolidateSmallMinCount := 0
 	consolidateSmallStandaloneCount := 0
@@ -2795,12 +2796,7 @@ func compactStorageRewritePlanOptions(opts CompactStorageOptions, protectedPaths
 			opts.ValueLogRewriteMinSegmentStaleRatio == 0 &&
 			opts.ValueLogRewriteMinSegmentStaleBytes == 0 &&
 			(opts.ValueLogRewriteMaxSegmentBytes == 0 || opts.ValueLogRewriteMaxSegmentBytes > compactStorageFullConsolidateSmallValueLogMinCapBytes) {
-			consolidateSmallMaxBytes = compactStorageFullConsolidateSmallValueLogMaxBytes
-			if opts.ValueLogRewriteMaxSegmentBytes > 0 {
-				if half := opts.ValueLogRewriteMaxSegmentBytes / 2; half < consolidateSmallMaxBytes {
-					consolidateSmallMaxBytes = half
-				}
-			}
+			allowSmallPrimaryConsolidation = true
 			consolidateSmallMinCount = compactStorageFullConsolidateSmallValueLogMinCount
 			consolidateSmallStandaloneCount = compactStorageFullConsolidateSmallValueLogStandaloneCount
 		}
@@ -2815,6 +2811,7 @@ func compactStorageRewritePlanOptions(opts CompactStorageOptions, protectedPaths
 		ProtectedPaths:                                 protectedPaths,
 		CodecUpgradeToZSTD:                             opts.Mode == CompactStorageFull || opts.Mode == CompactStorageExhaustive,
 		AllowSmallRewriteLaneCoalesce:                  allowCoalesce,
+		AllowSmallPrimarySegmentConsolidation:          allowSmallPrimaryConsolidation,
 		consolidateSmallPrimarySegmentsMaxBytes:        consolidateSmallMaxBytes,
 		consolidateSmallPrimarySegmentsMinCount:        consolidateSmallMinCount,
 		consolidateSmallPrimarySegmentsStandaloneCount: consolidateSmallStandaloneCount,

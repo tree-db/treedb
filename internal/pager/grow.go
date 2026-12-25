@@ -9,8 +9,6 @@ const minAsyncPregrowChunkSize = 256 << 10 // 256KiB
 func (p *Pager) startGrower() {
 	p.growStop = make(chan struct{})
 	p.growWake = make(chan struct{}, 1)
-	p.growDone = make(chan struct{})
-	go p.growLoop()
 }
 
 // QuiesceBackgroundGrowth stops and joins the existing capacity pre-grower.
@@ -20,11 +18,17 @@ func (p *Pager) startGrower() {
 func (p *Pager) QuiesceBackgroundGrowth() { p.stopGrower() }
 
 func (p *Pager) stopGrower() {
+	p.growMu.Lock()
 	if p.growStop == nil {
+		p.growMu.Unlock()
 		return
 	}
 	p.growStopOnce.Do(func() { close(p.growStop) })
-	<-p.growDone
+	done := p.growDone
+	p.growMu.Unlock()
+	if done != nil {
+		<-done
+	}
 }
 
 func (p *Pager) maybeSchedulePreGrow(requiredBytes int64) {
@@ -48,14 +52,28 @@ func (p *Pager) maybeSchedulePreGrow(requiredBytes int64) {
 		}
 	}
 
+	p.growMu.Lock()
+	p.mu.RLock()
+	if p.growDone == nil && !p.closing {
+		select {
+		case <-p.growStop:
+		default:
+			done := make(chan struct{})
+			p.growDone = done
+			go p.growLoop(done)
+		}
+	}
+	p.mu.RUnlock()
+	p.growMu.Unlock()
+
 	select {
 	case p.growWake <- struct{}{}:
 	default:
 	}
 }
 
-func (p *Pager) growLoop() {
-	defer close(p.growDone)
+func (p *Pager) growLoop(done chan struct{}) {
+	defer close(done)
 
 	for {
 		select {

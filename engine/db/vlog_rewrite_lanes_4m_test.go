@@ -186,8 +186,11 @@ func TestCompactStorageFullSmallPrimaryConsolidationCeiling4MiB(t *testing.T) {
 		Mode:                           CompactStorageFull,
 		ValueLogRewriteMaxSegmentBytes: 2 << 20,
 	}), nil)
-	if got, want := cappedOpts.consolidateSmallPrimarySegmentsMaxBytes, int64(1<<20); got != want {
-		t.Fatalf("2 MiB cap consolidateSmallPrimarySegmentsMaxBytes=%d want %d", got, want)
+	if !cappedOpts.AllowSmallPrimarySegmentConsolidation || cappedOpts.consolidateSmallPrimarySegmentsMaxBytes != 0 {
+		t.Fatalf("2 MiB cap expected adaptive AllowSmallPrimarySegmentConsolidation=true and max=0, got %+v", cappedOpts)
+	}
+	if got, _, _ := effectiveConsolidateSmallPrimaryLimits(cappedOpts, cappedOpts.MaxSegmentBytes, 0, 0); got != int64(1<<20) {
+		t.Fatalf("2 MiB cap effectiveConsolidateSmallPrimaryLimits max=%d want %d", got, int64(1<<20))
 	}
 	id := func(seq uint32) uint32 {
 		t.Helper()
@@ -224,5 +227,14 @@ func TestCompactStorageFullSmallPrimaryConsolidationCeiling4MiB(t *testing.T) {
 		if _, ok := sel[skip]; ok {
 			t.Fatalf("unexpectedly selected >4 MiB or active lane-0 segment %d in %v", skip, sel)
 		}
+	}
+
+	// When segment count exceeds 1.5x target count on a multi-GiB footprint,
+	// CompactStorageFull scales above the 4 MiB baseline up to AdaptiveValueLogTargetSegmentBytes(totalBytes)/2.
+	origCap := valuelog.MaxMappedSealedSegments
+	t.Cleanup(func() { valuelog.MaxMappedSealedSegments = origCap })
+	valuelog.MaxMappedSealedSegments = 16 // 1.5x threshold = 24 segments
+	if scaledMax, _, _ := effectiveConsolidateSmallPrimaryLimits(planOpts, defaultValueLogRewriteSegmentBytes, 512<<20, 25); scaledMax != int64(16<<20) {
+		t.Fatalf("adaptive scaled max=%d want %d", scaledMax, int64(16<<20))
 	}
 }

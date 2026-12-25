@@ -203,11 +203,19 @@ var snapshotGetCallerSampleSeq atomic.Uint64
 var snapshotGetCallerStatsMap sync.Map
 var poolPressureState poolPressureSnapshotCache
 var poolPressureLevelState atomic.Uint64
+
+type poolPressureSubscriber struct {
+	mu     sync.Mutex
+	closed bool
+	db     *DB
+}
+
 var poolPressureMu sync.Mutex
 var poolPressureSamplerMu sync.Mutex
 var poolPressureSamplerRefs int
 var poolPressureSamplerStop chan struct{}
 var poolPressureSamplerDone chan struct{}
+var poolPressureSamplerSubscribers []*poolPressureSubscriber
 var poolPressureLastLeaseTrimUnixNano atomic.Int64
 var poolPressureNormalSamplesTotal atomic.Uint64
 var poolPressureHighSamplesTotal atomic.Uint64
@@ -940,10 +948,39 @@ func runPoolPressureSampler(stop <-chan struct{}, done chan<- struct{}) {
 	defer close(done)
 	ticker := time.NewTicker(poolPressureRefreshInterval)
 	defer ticker.Stop()
+	const subscriberSampleStride = int(processMemorySampleInterval / poolPressureRefreshInterval)
+	stride := subscriberSampleStride
+	if stride < 1 {
+		stride = 1
+	}
+	ticks := 0
+	var subs []*poolPressureSubscriber
 	for {
 		select {
 		case <-ticker.C:
-			_ = sampleAndPublishPoolPressureSnapshot()
+			snap := sampleAndPublishPoolPressureSnapshot()
+			ticks++
+			if ticks%stride == 0 {
+				poolPressureSamplerMu.Lock()
+				subs = append(subs[:0], poolPressureSamplerSubscribers...)
+				poolPressureSamplerMu.Unlock()
+				if len(subs) > 0 {
+					rssBytes, rssHWMBytes, rssOK := currentProcessRSSBytes()
+					for i, entry := range subs {
+						subs[i] = nil
+						if entry == nil {
+							continue
+						}
+						entry.mu.Lock()
+						target := entry.db
+						if !entry.closed && target != nil && !target.closing.Load() {
+							target.applyProcessMemorySample(snap, rssBytes, rssHWMBytes, rssOK, vlogMmapStatsSnapshot{})
+						}
+						entry.mu.Unlock()
+					}
+					subs = subs[:0]
+				}
+			}
 		case <-stop:
 			return
 		}
@@ -951,17 +988,41 @@ func runPoolPressureSampler(stop <-chan struct{}, done chan<- struct{}) {
 }
 
 func retainPoolPressureSampler() func() {
+	return retainPoolPressureSamplerForDB(nil)
+}
+
+func retainPoolPressureSamplerForDB(sub *DB) func() {
+	var (
+		initialSnap poolPressureSnapshot
+		entry       *poolPressureSubscriber
+	)
+	if sub != nil {
+		entry = &poolPressureSubscriber{db: sub}
+	}
 	poolPressureSamplerMu.Lock()
 	if poolPressureSamplerRefs == 0 {
-		_ = sampleAndPublishPoolPressureSnapshot()
+		initialSnap = sampleAndPublishPoolPressureSnapshot()
 		stop := make(chan struct{})
 		done := make(chan struct{})
 		poolPressureSamplerStop = stop
 		poolPressureSamplerDone = done
 		go runPoolPressureSampler(stop, done)
+	} else if entry != nil {
+		initialSnap = poolPressureState.Load()
+		if initialSnap.sampledUnixNano == 0 {
+			initialSnap = sampleAndPublishPoolPressureSnapshot()
+		}
 	}
 	poolPressureSamplerRefs++
+	if entry != nil {
+		poolPressureSamplerSubscribers = append(poolPressureSamplerSubscribers, entry)
+	}
 	poolPressureSamplerMu.Unlock()
+
+	if sub != nil {
+		rssBytes, rssHWMBytes, rssOK := currentProcessRSSBytes()
+		sub.applyProcessMemorySample(initialSnap, rssBytes, rssHWMBytes, rssOK, vlogMmapStatsSnapshot{})
+	}
 
 	var released atomic.Bool
 	return func() {
@@ -971,6 +1032,17 @@ func retainPoolPressureSampler() func() {
 
 		var done chan struct{}
 		poolPressureSamplerMu.Lock()
+		if entry != nil {
+			for i, cur := range poolPressureSamplerSubscribers {
+				if cur == entry {
+					last := len(poolPressureSamplerSubscribers) - 1
+					poolPressureSamplerSubscribers[i] = poolPressureSamplerSubscribers[last]
+					poolPressureSamplerSubscribers[last] = nil
+					poolPressureSamplerSubscribers = poolPressureSamplerSubscribers[:last]
+					break
+				}
+			}
+		}
 		if poolPressureSamplerRefs > 0 {
 			poolPressureSamplerRefs--
 		}
@@ -979,8 +1051,16 @@ func retainPoolPressureSampler() func() {
 			done = poolPressureSamplerDone
 			poolPressureSamplerStop = nil
 			poolPressureSamplerDone = nil
+			poolPressureSamplerSubscribers = nil
 		}
 		poolPressureSamplerMu.Unlock()
+
+		if entry != nil {
+			entry.mu.Lock()
+			entry.closed = true
+			entry.db = nil
+			entry.mu.Unlock()
+		}
 
 		if done != nil {
 			<-done
@@ -5190,7 +5270,6 @@ func (db *DB) SetDictStore(store DictStore) {
 			return store.GetDictBytes(context.Background(), dictID)
 		})
 	}
-	db.ensureValueLogDictTrainer()
 }
 
 // SetCommandWALCheckpointPublishHook installs an optional hook that lets a
@@ -9414,6 +9493,15 @@ func (db *DB) NotifyRetiredValueLogSegment(_ uint32) {
 	case db.retiredVlogReconcileCh <- struct{}{}:
 	default:
 	}
+	if db.retiredVlogReconcileState.Load() == 0 && db.retiredVlogReconcileState.CompareAndSwap(0, 1) {
+		done := db.retiredVlogReconcileDone
+		go func() {
+			if done != nil {
+				defer close(done)
+			}
+			db.retiredVlogReconcileLoop()
+		}()
+	}
 }
 
 func appendUniqueError(dst []error, err error) []error {
@@ -9489,7 +9577,6 @@ func (db *DB) reportRetiredVlogReconcileError(err error) {
 }
 
 func (db *DB) retiredVlogReconcileLoop() {
-	defer db.wg.Done()
 	for {
 		if db.closing.Load() {
 			return
@@ -10722,7 +10809,10 @@ type DB struct {
 	// Immutable public-owned legacy command-WAL configurations do not expose
 	// cached conditional transactions. Bare caching callers retain their API.
 	conditionalTxnUnsupported          bool
+	hashSortedIndexerMu                sync.Mutex
 	hashSortedIndexer                  *memtable.HashSortedIndexer
+	releaseHashSortedIndexer           func()
+	hashSortedIndexerClosed            bool
 	hashSortedMemPool                  atomic.Pointer[sync.Pool]
 	hashSortedMemLeaseMu               sync.Mutex
 	hashSortedMemLeases                []*memtable.HashSorted
@@ -10863,6 +10953,8 @@ type DB struct {
 	valueLogReader                       *valuelog.Manager
 	frameCipher                          *crypto.FrameCipher
 	retiredVlogReconcileCh               chan struct{}
+	retiredVlogReconcileDone             chan struct{}
+	retiredVlogReconcileState            atomic.Uint32
 	retiredVlogReconcileRunMu            sync.Mutex
 	retiredVlogReconcileErrMu            sync.Mutex
 	retiredVlogReconcileErrs             []error
@@ -10906,6 +10998,8 @@ type DB struct {
 	valueLogDictMetricsPauseBytes  int
 
 	valueLogDictTrainerMu         sync.RWMutex
+	valueLogDictTrainerClosed     bool
+	valueLogDictPublishRetryNeed  atomic.Bool
 	valueLogDictApplyMu           sync.Mutex
 	valueLogDictQuiesceMu         sync.Mutex
 	valueLogDictQuiesced          atomic.Bool
@@ -10926,11 +11020,12 @@ type DB struct {
 		attempted atomic.Uint64
 		kept      atomic.Uint64
 	}
-	valueLogAutotuneMetrics          vlogAutotuneMetrics
-	valueLogAutotuneOptions          valuelog.AutotuneOptions
-	valueLogAutotuneCandidateKSet    bool
-	valueLogAutotuneLastProfile      atomic.Value // *vlogAutotuneProfile
-	valueLogAutotuneLastSwitchFrames atomic.Uint64
+	valueLogAutotuneMetrics              vlogAutotuneMetrics
+	valueLogAutotuneOptions              valuelog.AutotuneOptions
+	valueLogAutotuneCandidateKSet        bool
+	valueLogAutotuneLastProfile          atomic.Value // *vlogAutotuneProfile
+	valueLogAutotuneLastSwitchFrames     atomic.Uint64
+	valueLogDictLastAutotuneKickUnixNano atomic.Int64
 
 	valueLogDictPauseRemaining               atomic.Uint64
 	valueLogDictProbeBytes                   uint64
@@ -11818,14 +11913,21 @@ type DB struct {
 	wg                         sync.WaitGroup
 	releasePoolPressureSampler func()
 
-	autoCheckpointOnceCh     chan struct{}
-	autoCheckpointWriteCh    chan struct{}
-	autoCheckpointResampleCh chan struct{}
-	nativeGenerationFlushCh  chan struct{}
-	nativeReservationFlushCh chan struct{}
-	autoCheckpointOn         atomic.Bool
-	cowPressureDrainOn       atomic.Bool
-	autoCheckpointBytesFn    atomic.Pointer[autoCheckpointBytesHookBox]
+	autoCheckpointOnceCh        chan struct{}
+	autoCheckpointWriteCh       chan struct{}
+	autoCheckpointResampleCh    chan struct{}
+	autoCheckpointWakeCh        chan struct{}
+	nativeGenerationFlushCh     chan struct{}
+	nativeReservationFlushCh    chan struct{}
+	autoCheckpointOn            atomic.Bool
+	autoCheckpointTimersArmed   atomic.Bool
+	autoCheckpointIdlePending   atomic.Bool
+	autoCheckpointMu            sync.Mutex
+	autoCheckpointWorkerRunning bool
+	autoCheckpointWorkerClosed  bool
+	autoCheckpointWorkerIdleDur time.Duration
+	cowPressureDrainOn          atomic.Bool
+	autoCheckpointBytesFn       atomic.Pointer[autoCheckpointBytesHookBox]
 	// autoCheckpointSizeArmed gates the maxWALBytes size-triggered checkpoint.
 	// It is normally re-armed after reclaimable WAL bytes fall below
 	// maxWALBytes/2. A successful pass that leaves reclaimable bytes above the
@@ -14029,10 +14131,29 @@ func (db *DB) newMutableMemtableWithCapacityMode(capacity int, mode memtable.Mod
 				}
 			}
 		}
-		return memtable.NewHashSortedWithCapacityAndIndexer(capacity, db.hashSortedIndexer), nil
+		return memtable.NewHashSortedWithCapacityAndIndexer(capacity, db.ensureHashSortedIndexer()), nil
 	}
 	capacity = mutableMemtableCapacityForMode(capacity, mode)
-	return memtable.NewWithCapacityModeAndIndexer(capacity, mode, db.hashSortedIndexer)
+	var indexer *memtable.HashSortedIndexer
+	if mode == memtable.ModeHashSorted {
+		indexer = db.ensureHashSortedIndexer()
+	}
+	return memtable.NewWithCapacityModeAndIndexer(capacity, mode, indexer)
+}
+
+func (db *DB) ensureHashSortedIndexer() *memtable.HashSortedIndexer {
+	if db == nil || db.backendOnly {
+		return nil
+	}
+	db.hashSortedIndexerMu.Lock()
+	defer db.hashSortedIndexerMu.Unlock()
+	if db.hashSortedIndexerClosed {
+		return nil
+	}
+	if db.hashSortedIndexer == nil {
+		db.hashSortedIndexer, db.releaseHashSortedIndexer = memtable.AcquireSharedHashSortedIndexer()
+	}
+	return db.hashSortedIndexer
 }
 
 func mutableMemtableCapacityForMode(capacity int, mode memtable.Mode) int {
@@ -15122,16 +15243,23 @@ func Open(dir string, backend BackendDB, opts Options) (*DB, error) {
 			return nil, err
 		}
 	}
-	var indexer *memtable.HashSortedIndexer
-	if !cowMode {
-		indexer = memtable.NewHashSortedIndexer()
+	var (
+		indexer        *memtable.HashSortedIndexer
+		releaseIndexer func()
+	)
+	if !cowMode && !opts.BackendOnly && mode == memtable.ModeHashSorted {
+		indexer, releaseIndexer = memtable.AcquireSharedHashSortedIndexer()
 	}
 	indexerPendingOwnership := true
 	defer func() {
-		// Stop the indexer workers if Open returns before the constructed
+		// Release the shared indexer hold if Open returns before the constructed
 		// DB takes ownership; successful opens disarm this before returning.
-		if indexerPendingOwnership && indexer != nil {
-			indexer.Close()
+		if indexerPendingOwnership {
+			if releaseIndexer != nil {
+				releaseIndexer()
+			} else if indexer != nil {
+				indexer.Close()
+			}
 		}
 	}()
 	const initialAppendOnlyShardCapacity = 16 << 10
@@ -15674,13 +15802,17 @@ func Open(dir string, backend BackendDB, opts Options) (*DB, error) {
 		mutableShards:                              mutableShards,
 		mutableShardMask:                           uint64(shardCount - 1),
 		hashSortedIndexer:                          indexer,
+		releaseHashSortedIndexer:                   releaseIndexer,
 		closeCh:                                    make(chan struct{}),
 		retiredVlogReconcileCh:                     make(chan struct{}, 1),
+		retiredVlogReconcileDone:                   make(chan struct{}),
+		valueLogDictKickCh:                         make(chan struct{}, 1),
 		flushCh:                                    make(chan struct{}, 1),
 		flushCoordinatorWaitCh:                     make(chan struct{}),
 		autoCheckpointOnceCh:                       make(chan struct{}, 1),
 		autoCheckpointWriteCh:                      make(chan struct{}, 1),
 		autoCheckpointResampleCh:                   make(chan struct{}, 1),
+		autoCheckpointWakeCh:                       make(chan struct{}, 1),
 		nativeGenerationFlushCh:                    make(chan struct{}, 1),
 		nativeReservationFlushCh:                   make(chan struct{}, 1),
 		journalLanesConfigured:                     journalLaneDefaults.Configured,
@@ -15740,6 +15872,14 @@ func Open(dir string, backend BackendDB, opts Options) (*DB, error) {
 	}
 	db.initSeqRecycler()
 	db.valueLogAutotuneMetrics.init(valuelog.RealClock{})
+	db.valueLogDictMetrics = compression.NewMetrics(compression.MetricsOptions{
+		AdaptiveRatio:  db.valueLogDictAdaptiveRatio,
+		WindowBytes:    db.valueLogDictMetricsWindow,
+		MinRecords:     db.valueLogDictMetricsMinRecords,
+		PauseBytes:     db.valueLogDictMetricsPauseBytes,
+		MetricsEnabled: false,
+	})
+	db.valueLogDictMetrics.SetSlab(1)
 	db.vlogGenerationSchedulerState.Store(vlogGenerationSchedulerDisabled)
 	db.maintenancePhase.Store(uint32(MaintenancePhaseSteady))
 	db.bpCond = sync.NewCond(&db.bpMu)
@@ -15902,7 +16042,7 @@ func Open(dir string, backend BackendDB, opts Options) (*DB, error) {
 	db.mu.Unlock()
 
 	db.startDomainIngressWorkers()
-	db.releasePoolPressureSampler = retainPoolPressureSampler()
+	db.releasePoolPressureSampler = retainPoolPressureSamplerForDB(db)
 	db.startProcessMemorySampler()
 	if registrar, ok := backend.(logicalOrderedRootObserverRegistrar); ok {
 		db.unregisterLogicalOrderedRootObserver = registrar.RegisterLogicalOrderedRootPublicationObserver(db.noteWrite)
@@ -15913,19 +16053,15 @@ func Open(dir string, backend BackendDB, opts Options) (*DB, error) {
 		db.unregisterForegroundReadObserver = registrar.RegisterForegroundReadObserver(db.noteRead, db.beginRawForegroundRead)
 	}
 
-	// Start background flusher (unless backend-only non-COW) and retired
-	// value-log reader reconciler.
+	// Start background flusher (unless backend-only non-COW). Retired value-log
+	// reader reconciliation spawns lazily on first NotifyRetiredValueLogSegment.
 	if db.cow != nil {
 		db.cow.flushWake = db.flushCh
 		db.cow.ownerDB = db
 	}
-	if db.backendOnly && db.cow == nil {
+	if !(db.backendOnly && db.cow == nil) {
 		db.wg.Add(1)
-		go db.retiredVlogReconcileLoop()
-	} else {
-		db.wg.Add(2)
 		go db.flushLoop()
-		go db.retiredVlogReconcileLoop()
 	}
 	db.startVlogGenerationLoop()
 	db.startVlogShapeLoop()
@@ -16168,15 +16304,14 @@ func cacheVlogMmapStatsSnapshot(reader *valuelog.Manager) vlogMmapStatsSnapshot 
 	}
 }
 
-func (db *DB) sampleProcessMemoryPeaks(backendMmap vlogMmapStatsSnapshot) {
+func (db *DB) applyProcessMemorySample(snap poolPressureSnapshot, rssBytes, rssHWMBytes uint64, rssOK bool, backendMmap vlogMmapStatsSnapshot) {
 	if db == nil {
 		return
 	}
-	snap := sampleAndPublishPoolPressureSnapshot()
 	updateAtomicMax(&db.processPeakHeapAllocBytes, snap.heapAllocBytes)
 	updateAtomicMax(&db.processPeakHeapInuseBytes, snap.heapInuseBytes)
 	updateAtomicMax(&db.processPeakTotalSysBytes, snap.totalSysBytes)
-	if rssBytes, rssHWMBytes, ok := currentProcessRSSBytes(); ok {
+	if rssOK {
 		db.processRSSBytes.Store(rssBytes)
 		db.processRSSHWMBytes.Store(rssHWMBytes)
 		updateAtomicMax(&db.processPeakRSSBytes, rssBytes)
@@ -16184,7 +16319,12 @@ func (db *DB) sampleProcessMemoryPeaks(backendMmap vlogMmapStatsSnapshot) {
 			updateAtomicMax(&db.processPeakRSSBytes, rssHWMBytes)
 		}
 	}
-	cacheMmap := cacheVlogMmapStatsSnapshot(db.valueLogReader)
+	db.valueLogReaderMu.RLock()
+	var cacheMmap vlogMmapStatsSnapshot
+	if db.valueLogReader != nil {
+		cacheMmap = cacheVlogMmapStatsSnapshot(db.valueLogReader)
+	}
+	db.valueLogReaderMu.RUnlock()
 	updateAtomicMax(&db.processPeakVlogMmapActiveBytes, cacheMmap.activeBytes+backendMmap.activeBytes)
 	updateAtomicMax(&db.processPeakVlogMmapCurrentBytes, cacheMmap.currentBytes+backendMmap.currentBytes)
 	updateAtomicMax(&db.processPeakVlogMmapSealedBytes, cacheMmap.sealedBytes+backendMmap.sealedBytes)
@@ -16193,25 +16333,20 @@ func (db *DB) sampleProcessMemoryPeaks(backendMmap vlogMmapStatsSnapshot) {
 	updateAtomicMax(&db.processPeakVlogMmapSealedSegments, cacheMmap.sealedSegments+backendMmap.sealedSegments)
 }
 
-func (db *DB) startProcessMemorySampler() {
+func (db *DB) sampleProcessMemoryPeaks(backendMmap vlogMmapStatsSnapshot) {
 	if db == nil {
 		return
 	}
-	db.sampleProcessMemoryPeaks(vlogMmapStatsSnapshot{})
-	db.wg.Add(1)
-	go func() {
-		defer db.wg.Done()
-		ticker := time.NewTicker(processMemorySampleInterval)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-ticker.C:
-				db.sampleProcessMemoryPeaks(vlogMmapStatsSnapshot{})
-			case <-db.closeCh:
-				return
-			}
-		}
-	}()
+	snap := sampleAndPublishPoolPressureSnapshot()
+	rssBytes, rssHWMBytes, rssOK := currentProcessRSSBytes()
+	db.applyProcessMemorySample(snap, rssBytes, rssHWMBytes, rssOK, backendMmap)
+}
+
+func (db *DB) startProcessMemorySampler() {
+	if db == nil || db.releasePoolPressureSampler != nil {
+		return
+	}
+	db.releasePoolPressureSampler = retainPoolPressureSamplerForDB(db)
 }
 
 // StartAutoCheckpoint enables a background loop that trims cached-mode WAL
@@ -16241,8 +16376,51 @@ func (db *DB) StartAutoCheckpoint(interval time.Duration, maxWALBytes int64, idl
 	}
 	db.autoCheckpointWorkerMaxWALBytes.Store(maxWALBytes)
 	db.autoCheckpointWorkerInterval.Store(int64(interval))
+	db.autoCheckpointMu.Lock()
+	db.autoCheckpointWorkerIdleDur = idleInterval
+	db.autoCheckpointMu.Unlock()
+	if db.cow != nil || (interval > 0 && db.effectiveWALBytes() > 0) || db.commandWALCleanupPending.Load() {
+		db.ensureAutoCheckpointWorker()
+	}
+}
+
+func (db *DB) ensureAutoCheckpointWorkerWithEnqueue(enqueue func()) bool {
+	if db == nil || !db.autoCheckpointOn.Load() || db.closing.Load() {
+		return false
+	}
+	db.autoCheckpointMu.Lock()
+	if db.autoCheckpointWorkerClosed || db.closing.Load() || !db.autoCheckpointOn.Load() {
+		db.autoCheckpointMu.Unlock()
+		return false
+	}
+	if enqueue != nil {
+		enqueue()
+	}
+	if db.autoCheckpointWorkerRunning {
+		db.autoCheckpointMu.Unlock()
+		return true
+	}
+	db.autoCheckpointWorkerRunning = true
+	interval := time.Duration(db.autoCheckpointWorkerInterval.Load())
+	maxWALBytes := db.autoCheckpointWorkerMaxWALBytes.Load()
+	idleInterval := db.autoCheckpointWorkerIdleDur
 	db.wg.Add(1)
+	db.autoCheckpointMu.Unlock()
 	go db.autoCheckpointLoop(interval, maxWALBytes, idleInterval)
+	return true
+}
+
+func (db *DB) ensureAutoCheckpointWorker() bool {
+	return db.ensureAutoCheckpointWorkerWithEnqueue(nil)
+}
+
+func (db *DB) wakeAutoCheckpointWorker() {
+	db.ensureAutoCheckpointWorkerWithEnqueue(func() {
+		select {
+		case db.autoCheckpointWakeCh <- struct{}{}:
+		default:
+		}
+	})
 }
 
 // StartCOWPressureDrain enables the lightweight background worker that drains
@@ -16283,6 +16461,9 @@ func (db *DB) SetAutoCheckpointWALBytesHooks(fn func() int64, try func() (int64,
 		return
 	}
 	db.autoCheckpointBytesFn.Store(&autoCheckpointBytesHookBox{fn: fn, try: try})
+	if db.autoCheckpointOn.Load() && time.Duration(db.autoCheckpointWorkerInterval.Load()) > 0 && db.effectiveWALBytes() > 0 {
+		db.wakeAutoCheckpointWorker()
+	}
 }
 
 // TriggerAutoCheckpoint schedules a best-effort immediate auto-checkpoint pass.
@@ -16290,10 +16471,16 @@ func (db *DB) TriggerAutoCheckpoint() {
 	if db == nil || !db.autoCheckpointOn.Load() {
 		return
 	}
-	select {
-	case db.autoCheckpointOnceCh <- struct{}{}:
-	default:
-	}
+	db.ensureAutoCheckpointWorkerWithEnqueue(func() {
+		select {
+		case db.autoCheckpointOnceCh <- struct{}{}:
+		default:
+		}
+		select {
+		case db.autoCheckpointWakeCh <- struct{}{}:
+		default:
+		}
+	})
 }
 
 func (db *DB) foregroundWriteQuietFor(now time.Time, quietWindow time.Duration) bool {
@@ -16822,8 +17009,9 @@ func (db *DB) noteWrite() {
 	if last := db.lastForegroundWriteUnixNano.Load(); last <= 0 || now-last >= int64(foregroundWriteStampMinAge) || now < last {
 		db.lastForegroundWriteUnixNano.Store(now)
 	}
+	wasClean := false
 	if db.autoCheckpointDirtySinceUnixNano.Load() == 0 {
-		db.autoCheckpointDirtySinceUnixNano.CompareAndSwap(0, now)
+		wasClean = db.autoCheckpointDirtySinceUnixNano.CompareAndSwap(0, now)
 	}
 	if db.foregroundMaintenanceGraceState.Load() != 0 {
 		db.noteForegroundMaintenanceGraceActivity(now)
@@ -16835,14 +17023,20 @@ func (db *DB) noteWrite() {
 	if db.disableJournal && hook == nil {
 		return
 	}
+	if wasClean || !db.autoCheckpointTimersArmed.Load() {
+		db.autoCheckpointIdlePending.Store(true)
+		db.wakeAutoCheckpointWorker()
+	}
 	current, sampled := db.sampleWALBytes(hook, true)
 	if !sampled {
 		// Keep retries distinct from byte-qualified notifications. A pending
 		// retry must not displace a concurrent successful notification.
-		select {
-		case db.autoCheckpointResampleCh <- struct{}{}:
-		default:
-		}
+		db.ensureAutoCheckpointWorkerWithEnqueue(func() {
+			select {
+			case db.autoCheckpointResampleCh <- struct{}{}:
+			default:
+			}
+		})
 		return
 	}
 	db.noteAutoCheckpointWALGrowth(current)
@@ -16887,10 +17081,12 @@ func (db *DB) noteAutoCheckpointWALGrowth(current int64) {
 			break
 		}
 	}
-	select {
-	case db.autoCheckpointWriteCh <- struct{}{}:
-	default:
-	}
+	db.ensureAutoCheckpointWorkerWithEnqueue(func() {
+		select {
+		case db.autoCheckpointWriteCh <- struct{}{}:
+		default:
+		}
+	})
 }
 
 func (db *DB) noteRead() {
@@ -18517,6 +18713,8 @@ func (db *DB) ensureVlogDictPrepWorkers(l *lane, wanted int) chan vlogDictPrepar
 	return prepCh
 }
 
+var vlogDictPrepareIdleTimeout = 30 * time.Second
+
 func (db *DB) vlogDictPrepareLoop(l *lane) {
 	defer db.wg.Done()
 	if l == nil || l.vlogPrepCh == nil {
@@ -18564,6 +18762,25 @@ func (db *DB) vlogDictPrepareLoop(l *lane) {
 			stats:   stats,
 		})
 	}
+
+	idleTimeout := vlogDictPrepareIdleTimeout
+	if idleTimeout <= 0 {
+		idleTimeout = 30 * time.Second
+	}
+	var idleTimer *time.Timer
+	stopIdle := func() {
+		if idleTimer == nil {
+			return
+		}
+		if !idleTimer.Stop() {
+			select {
+			case <-idleTimer.C:
+			default:
+			}
+		}
+	}
+	defer stopIdle()
+
 	for {
 		// Prefer queued work, even during close, so enqueued tasks are not stranded.
 		select {
@@ -18572,10 +18789,30 @@ func (db *DB) vlogDictPrepareLoop(l *lane) {
 			continue
 		default:
 		}
+		if idleTimer == nil {
+			idleTimer = time.NewTimer(idleTimeout)
+		} else {
+			resetTimer(idleTimer, idleTimeout)
+		}
 		select {
 		case task := <-l.vlogPrepCh:
+			stopIdle()
 			processTask(task)
+		case <-idleTimer.C:
+			l.vlogPrepMu.Lock()
+			select {
+			case task := <-l.vlogPrepCh:
+				l.vlogPrepMu.Unlock()
+				processTask(task)
+			default:
+				if l.vlogPrepWorkers > 0 {
+					l.vlogPrepWorkers--
+				}
+				l.vlogPrepMu.Unlock()
+				return
+			}
 		case <-db.closeCh:
+			stopIdle()
 			for {
 				select {
 				case task := <-l.vlogPrepCh:
@@ -20358,20 +20595,40 @@ func (db *DB) prepareAppendFramesWithOptions(
 		select {
 		case prepCh <- task:
 			submitted++
-		case <-db.closeCh:
-			// Submitted workers still reference records owned by the caller. Drain
-			// them before returning so the caller can safely recycle those slices.
-			for collected := 0; collected < submitted; collected++ {
-				res := receiveAfterClose()
-				if res.bodyBuf != nil {
-					putVlogPreparedFrameBody(res.bodyBuf)
+		default:
+			if db.ensureVlogDictPrepWorkers(l, wantedWorkers) == nil {
+				for collected := 0; collected < submitted; collected++ {
+					res := receiveAfterClose()
+					if res.bodyBuf != nil {
+						putVlogPreparedFrameBody(res.bodyBuf)
+					}
 				}
+				releasePreparedDictFrames(prepared)
+				putVlogPreparedFrames(prepared)
+				putVlogDictPrepareResults(results)
+				return nil, time.Since(prepStart).Nanoseconds(), errWALClosed
 			}
-			releasePreparedDictFrames(prepared)
-			putVlogPreparedFrames(prepared)
-			putVlogDictPrepareResults(results)
-			return nil, time.Since(prepStart).Nanoseconds(), errWALClosed
+			select {
+			case prepCh <- task:
+				submitted++
+			case <-db.closeCh:
+				// Submitted workers still reference records owned by the caller. Drain
+				// them before returning so the caller can safely recycle those slices.
+				for collected := 0; collected < submitted; collected++ {
+					res := receiveAfterClose()
+					if res.bodyBuf != nil {
+						putVlogPreparedFrameBody(res.bodyBuf)
+					}
+				}
+				releasePreparedDictFrames(prepared)
+				putVlogPreparedFrames(prepared)
+				putVlogDictPrepareResults(results)
+				return nil, time.Since(prepStart).Nanoseconds(), errWALClosed
+			}
 		}
+	}
+	if submitted > 0 {
+		_ = db.ensureVlogDictPrepWorkers(l, min(wantedWorkers, submitted))
 	}
 
 	var firstErr error
@@ -21460,6 +21717,7 @@ func (db *DB) appendValueLogInternalObservedWithWorkerOptionsPinned(l *lane, dic
 			storedForMetrics = int(bytesWrittenTotal)
 		}
 		db.valueLogAutotuneMetrics.observe(wallStart, rawPayloadBytes, storedForMetrics, encodeNsTotal, encodeRawBytes)
+		db.maybeKickValueLogDictAutotune()
 	}
 	if capture == nil {
 		return ptrs, nil, nil
@@ -22174,6 +22432,7 @@ func (db *DB) appendValueLogOneInternalPinned(l *lane, dictID uint64, dict []byt
 			storedForMetrics = int(totalBytes)
 		}
 		db.valueLogAutotuneMetrics.observe(wallStart, len(value), storedForMetrics, encodeNsTotal, encodeRawBytes)
+		db.maybeKickValueLogDictAutotune()
 	}
 	return ptr, retainPath, nil
 }
@@ -22773,67 +23032,216 @@ func (db *DB) cowPressureDrainLoop() {
 	}
 }
 
+func (db *DB) maybeKickValueLogDictAutotune() {
+	if db == nil || db.valueLogAutotuneOptions.Mode == valuelog.AutotuneOff || !db.valueLogDictHasPublishedDict() {
+		return
+	}
+	now := time.Now().UnixNano()
+	last := db.valueLogDictLastAutotuneKickUnixNano.Load()
+	if last > 0 && now-last < int64(500*time.Millisecond) && now >= last {
+		return
+	}
+	if db.valueLogDictLastAutotuneKickUnixNano.CompareAndSwap(last, now) {
+		db.valueLogDictKick()
+	}
+}
+
 func (db *DB) autoCheckpointLoop(interval time.Duration, maxWALBytes int64, idleInterval time.Duration) {
 	defer db.wg.Done()
 
 	var intervalTicker *time.Ticker
 	intervalCh := (<-chan time.Time)(nil)
-	if interval > 0 {
+	armInterval := func() {
+		if interval <= 0 || intervalTicker != nil {
+			return
+		}
 		intervalTicker = time.NewTicker(interval)
 		intervalCh = intervalTicker.C
-		defer intervalTicker.Stop()
 	}
+	disarmInterval := func() {
+		if intervalTicker == nil {
+			return
+		}
+		intervalTicker.Stop()
+		intervalTicker = nil
+		intervalCh = nil
+	}
+	defer disarmInterval()
 
 	var idleTimer *time.Timer
 	idleCh := (<-chan time.Time)(nil)
-	if idleInterval > 0 {
-		idleTimer = time.NewTimer(idleInterval)
-		if !idleTimer.Stop() {
-			<-idleTimer.C
+	armIdle := func(d time.Duration) {
+		if idleInterval <= 0 {
+			return
+		}
+		if d <= 0 {
+			d = idleInterval
+		}
+		if idleTimer == nil {
+			idleTimer = time.NewTimer(d)
+		} else {
+			resetTimer(idleTimer, d)
 		}
 		idleCh = idleTimer.C
+	}
+	disarmIdle := func() {
+		if idleTimer == nil {
+			return
+		}
+		if !idleTimer.Stop() {
+			select {
+			case <-idleTimer.C:
+			default:
+			}
+		}
+		idleCh = nil
+	}
+	defer disarmIdle()
+
+	const commandWALCleanupRetryInterval = 250 * time.Millisecond
+	var cleanupRetryTimer *time.Timer
+	cleanupRetryCh := (<-chan time.Time)(nil)
+	armCleanupRetry := func() {
+		if cleanupRetryTimer == nil {
+			cleanupRetryTimer = time.NewTimer(commandWALCleanupRetryInterval)
+		} else {
+			resetTimer(cleanupRetryTimer, commandWALCleanupRetryInterval)
+		}
+		cleanupRetryCh = cleanupRetryTimer.C
+	}
+	disarmCleanupRetry := func() {
+		if cleanupRetryTimer == nil {
+			return
+		}
+		if !cleanupRetryTimer.Stop() {
+			select {
+			case <-cleanupRetryTimer.C:
+			default:
+			}
+		}
+		cleanupRetryCh = nil
+	}
+	defer disarmCleanupRetry()
+
+	syncTimers := func() bool {
+		hasWAL := db.effectiveWALBytes() > 0
+		hasCleanup := db.commandWALCleanupPending.Load()
+		idlePending := db.autoCheckpointIdlePending.Swap(false)
+		if hasWAL || hasCleanup {
+			armInterval()
+			if idlePending && idleInterval > 0 && idleCh == nil && hasWAL {
+				delay := idleInterval
+				if last := db.lastForegroundWriteUnixNano.Load(); last > 0 {
+					if remaining := idleInterval - time.Since(time.Unix(0, last)); remaining > 0 && remaining < delay {
+						delay = remaining
+					}
+				}
+				armIdle(delay)
+			}
+			if hasCleanup && intervalCh == nil && idleCh == nil {
+				if cleanupRetryCh == nil {
+					armCleanupRetry()
+				}
+			} else {
+				disarmCleanupRetry()
+			}
+			db.autoCheckpointTimersArmed.Store(intervalCh != nil || idleCh != nil || cleanupRetryCh != nil)
+			return intervalCh != nil || idleCh != nil || cleanupRetryCh != nil
+		}
+		db.autoCheckpointDirtySinceUnixNano.Store(0)
+		db.autoCheckpointLastWALBytes.Store(0)
+		disarmInterval()
+		disarmIdle()
+		disarmCleanupRetry()
+		db.autoCheckpointTimersArmed.Store(false)
+		return false
 	}
 
 	var cowGen cowGenerationPressureLoopState
 	defer cowGen.stop()
+
+	if db.commandWALCleanupPending.Load() {
+		db.runPendingCommandWALCleanup()
+	}
+	_ = syncTimers()
 	for {
+		if db.cow == nil && cowGen.retryCh == nil && intervalCh == nil && idleCh == nil && cleanupRetryCh == nil {
+			if !syncTimers() {
+				db.autoCheckpointMu.Lock()
+				hasPending := len(db.autoCheckpointOnceCh) > 0 ||
+					len(db.autoCheckpointWriteCh) > 0 ||
+					len(db.autoCheckpointResampleCh) > 0 ||
+					len(db.autoCheckpointWakeCh) > 0 ||
+					db.autoCheckpointIdlePending.Load() ||
+					db.commandWALCleanupPending.Load() ||
+					(interval > 0 && db.effectiveWALBytes() > 0)
+				if !hasPending {
+					db.autoCheckpointWorkerRunning = false
+					db.autoCheckpointMu.Unlock()
+					return
+				}
+				db.autoCheckpointMu.Unlock()
+			}
+		}
+
 		select {
 		case <-db.closeCh:
 			return
+		case <-db.autoCheckpointWakeCh:
+			if db.commandWALCleanupPending.Load() {
+				db.runPendingCommandWALCleanup()
+			}
+			_ = syncTimers()
+		case <-cleanupRetryCh:
+			cleanupRetryCh = nil
+			if db.commandWALCleanupPending.Load() {
+				db.runPendingCommandWALCleanup()
+			}
+			_ = syncTimers()
 		case <-intervalCh:
 			db.maybeAutoCheckpoint(maxWALBytes, autoCheckpointModeInterval)
+			_ = syncTimers()
 		case <-db.nativeGenerationFlushCh:
 			cowGen.onFlushSignal(db)
-			if idleTimer != nil && !cowGen.blockedAllocation {
-				resetTimer(idleTimer, idleInterval)
+			if idleInterval > 0 && !cowGen.blockedAllocation {
+				armIdle(idleInterval)
 			}
+			_ = syncTimers()
 		case <-db.nativeReservationFlushCh:
 			db.maintainCOWReservationPressure()
-			if idleTimer != nil {
-				resetTimer(idleTimer, idleInterval)
+			if idleInterval > 0 {
+				armIdle(idleInterval)
 			}
+			_ = syncTimers()
 		case <-cowGen.retryCh:
 			cowGen.onRetryTimer(db)
-			if idleTimer != nil && cowGen.retryCh == nil {
-				resetTimer(idleTimer, idleInterval)
+			if idleInterval > 0 && cowGen.retryCh == nil {
+				armIdle(idleInterval)
 			}
+			_ = syncTimers()
 		case <-db.autoCheckpointOnceCh:
 			db.maybeAutoCheckpoint(maxWALBytes, autoCheckpointModeForce)
+			_ = syncTimers()
 		case <-db.autoCheckpointResampleCh:
-			db.noteAutoCheckpointWALGrowth(db.effectiveWALBytes())
+			current := db.effectiveWALBytes()
+			db.noteAutoCheckpointWALGrowth(current)
+			_ = syncTimers()
 		case <-db.autoCheckpointWriteCh:
 			if maxWALBytes > 0 {
 				db.maybeAutoCheckpoint(maxWALBytes, autoCheckpointModeSize)
 			}
-			if idleTimer != nil {
-				resetTimer(idleTimer, idleInterval)
+			if idleInterval > 0 {
+				armIdle(idleInterval)
 			}
+			_ = syncTimers()
 		case <-idleCh:
+			idleCh = nil
 			// Defer idle checkpoints while a checkpoint or any foreground
 			// writer/producer (including stalled COW pressure relief) is active,
 			// re-arming the timer so genuine idleness afterward still fires.
 			if db.checkpointing.Load() || db.activeForegroundWrites.Load() > 0 {
-				resetTimer(idleTimer, idleInterval)
+				armIdle(idleInterval)
+				db.autoCheckpointTimersArmed.Store(true)
 				continue
 			}
 			// Notifications coalesce WAL growth, so small actual writes can be
@@ -22841,11 +23249,13 @@ func (db *DB) autoCheckpointLoop(interval time.Duration, maxWALBytes int64, idle
 			// expiry and wait only for the remaining quiet interval.
 			if last := db.lastForegroundWriteUnixNano.Load(); last > 0 {
 				if remaining := idleInterval - time.Since(time.Unix(0, last)); remaining > 0 {
-					resetTimer(idleTimer, remaining)
+					armIdle(remaining)
+					db.autoCheckpointTimersArmed.Store(true)
 					continue
 				}
 			}
 			db.maybeAutoCheckpoint(maxWALBytes, autoCheckpointModeIdle)
+			_ = syncTimers()
 		}
 	}
 }
@@ -31370,6 +31780,10 @@ func (db *DB) requestCommandWALCleanup() {
 	db.commandWALCleanupRequests.Add(1)
 	if !db.commandWALCleanupPending.CompareAndSwap(false, true) {
 		db.commandWALCleanupCoalesced.Add(1)
+		return
+	}
+	if db.autoCheckpointOn.Load() {
+		db.wakeAutoCheckpointWorker()
 	}
 }
 
@@ -32576,6 +32990,13 @@ func (db *DB) Close() error {
 	}
 
 	close(db.closeCh)
+	db.autoCheckpointMu.Lock()
+	db.autoCheckpointWorkerClosed = true
+	db.autoCheckpointMu.Unlock()
+	db.valueLogDictTrainerMu.Lock()
+	db.valueLogDictTrainerClosed = true
+	db.valueLogDictTrainerMu.Unlock()
+	waitRetiredVlogReconcile := !db.retiredVlogReconcileState.CompareAndSwap(0, 3)
 	closeLaneWorkers := func(l *lane) {
 		if l == nil {
 			return
@@ -32604,6 +33025,9 @@ func (db *DB) Close() error {
 	}
 	db.flushMu.Unlock()
 	db.wg.Wait()
+	if waitRetiredVlogReconcile && db.retiredVlogReconcileDone != nil {
+		<-db.retiredVlogReconcileDone
+	}
 	if release := db.releasePoolPressureSampler; release != nil {
 		db.releasePoolPressureSampler = nil
 		release()
@@ -32663,9 +33087,17 @@ func (db *DB) Close() error {
 	if db.valueLogTemplateEngine != nil {
 		db.valueLogTemplateEngine.Close()
 	}
-	if db.hashSortedIndexer != nil {
-		db.hashSortedIndexer.Close()
-		db.hashSortedIndexer = nil
+	db.hashSortedIndexerMu.Lock()
+	db.hashSortedIndexerClosed = true
+	releaseIndexer := db.releaseHashSortedIndexer
+	db.releaseHashSortedIndexer = nil
+	ownedIndexer := db.hashSortedIndexer
+	db.hashSortedIndexer = nil
+	db.hashSortedIndexerMu.Unlock()
+	if releaseIndexer != nil {
+		releaseIndexer()
+	} else if ownedIndexer != nil {
+		ownedIndexer.Close()
 	}
 	db.valueLogReaderMu.Lock()
 	reader := db.valueLogReader

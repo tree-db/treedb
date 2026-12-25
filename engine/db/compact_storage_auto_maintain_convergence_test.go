@@ -36,8 +36,11 @@ func TestCompactStorage_ContendedLeafGenerationGCDefersAndAllowsIndexVacuum(t *t
 		closeNoErr(t, leafLog)
 	}()
 
-	// Create a dead sealed leaf generation so leaf-generation-gc actually runs
-	// a full reachability scan instead of taking the all-current shortcut.
+	// Create a dead sealed leaf generation and disable leafGenerationLedger so
+	// leaf-generation-gc actually runs a cold reachability scan (the path this
+	// test injects concurrent writes into via registerLeafGenerationLiveScanHook)
+	// instead of taking the warm-ledger fast path preserved across pack/rewrite.
+	disableLeafGenerationLedgerForTest(t, db)
 	writeLeafGenerationKeys(t, db, "dead-gen", 64, 'a')
 	deadPath, _ := currentLeafSegmentOrFatal(t, leafLog)
 	if err := leafLog.rotateLeaf(); err != nil {

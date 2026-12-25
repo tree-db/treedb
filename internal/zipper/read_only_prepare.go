@@ -966,6 +966,9 @@ func resolveParallelApplyWorkers(opts ApplyOptions, summary ReadOnlyLeafSpanSumm
 	if gomax := runtime.GOMAXPROCS(0); gomax > 0 && workers > gomax {
 		workers = gomax
 	}
+	if poolMax := opts.ParallelApplyWorkerPool.MaxWorkers(); poolMax > 0 && workers > poolMax {
+		workers = poolMax
+	}
 	if summary.Spans <= 1 {
 		return 0
 	}
@@ -997,6 +1000,9 @@ func resolveSpanNativeApplyWorkers(opts ApplyOptions, summary ReadOnlyLeafSpanSu
 	}
 	if gomax := runtime.GOMAXPROCS(0); gomax > 0 && workers > gomax {
 		workers = gomax
+	}
+	if poolMax := opts.ParallelApplyWorkerPool.MaxWorkers(); poolMax > 0 && workers > poolMax {
+		workers = poolMax
 	}
 	if summary.Spans > 0 && workers > summary.Spans {
 		if summary.Spans == 1 && !summary.Maintenance && summary.MaxSpanOps >= spanNativeSingleSpanParallelMinOps {

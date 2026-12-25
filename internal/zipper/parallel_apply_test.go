@@ -301,3 +301,41 @@ func TestApplyWithOptionsParallelLeafLogEncodeError(t *testing.T) {
 		t.Fatalf("ApplyWithOptions append err=%v want %v", err, appendErr)
 	}
 }
+
+func TestApplyWithOptionsSpanNativeClampsScheduledWorkersToPoolMaxWorkers(t *testing.T) {
+	_, z := newParallelApplyTestZipper(t)
+	seedRoot := newParallelApplyEmptyLeafRoot(t, z)
+	seed := buildParallelApplyBatch(t, 2048, "base")
+	rootID, _, _, err := z.Apply(seedRoot, seed)
+	_ = seed.Close()
+	if err != nil {
+		t.Fatalf("seed Apply: %v", err)
+	}
+
+	update := buildParallelApplyBatch(t, 1024, "upd")
+	defer func() { _ = update.Close() }()
+
+	pool := NewApplyWorkerPool(2)
+	defer pool.Close()
+
+	res, err := z.ApplyWithOptions(rootID, update, ApplyOptions{
+		PrepareReadOnly:           true,
+		ReadOnlyPrepareWorkers:    2,
+		SpanNativeApply:           true,
+		ParallelApplyConcurrency:  8,
+		ParallelApplyWorkerPool:   pool,
+		ParallelApplyMinSpans:     1,
+		ParallelApplyMinSpanOps:   1,
+		ParallelApplyMinSpanBytes: 1,
+	})
+	if err != nil {
+		t.Fatalf("ApplyWithOptions: %v", err)
+	}
+	if !res.SpanNativeUsed {
+		t.Fatalf("expected SpanNativeUsed=true, fallback=%q", res.SpanNativeFallbackReason)
+	}
+	if res.SpanNativeWorkers > pool.MaxWorkers() || res.Metrics.ZipperSpanNativeScheduledWorkersMax > pool.MaxWorkers() {
+		t.Fatalf("expected scheduled workers clamped to pool MaxWorkers=%d: SpanNativeWorkers=%d ScheduledWorkersMax=%d",
+			pool.MaxWorkers(), res.SpanNativeWorkers, res.Metrics.ZipperSpanNativeScheduledWorkersMax)
+	}
+}

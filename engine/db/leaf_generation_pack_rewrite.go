@@ -2062,26 +2062,58 @@ func (c *leafRefRewriteCtx) noteSourceLeafMoved(ptr page.LeafLogPtr) error {
 	if generationID == 0 {
 		return nil
 	}
+	var liveBytes uint32
+	resolvedFromFrameIndex := false
 	recordLen := ptr.RecordLength()
-	if recordLen == 0 {
-		var err error
-		recordLen, err = c.db.valueLogRecordLengthForRewriteInSet(ptr.ValuePtr(), c.sourceScan.snap.state.ValueLogSet)
-		if err != nil {
-			return err
+	if set := c.sourceScan.snap.state.ValueLogSet; set != nil && ptr.Offset >= 4 {
+		vptr := ptr.ValuePtr()
+		if f := set.Files[vptr.FileID]; f != nil {
+			fidx := f.LeafFrameIndex()
+			if fidx == nil && f.File != nil && !f.IsRemote() {
+				fidx, _ = c.db.ensureLeafGenerationFrameIndexForFile(c.ctx, f)
+			}
+			if fidx != nil {
+				if meta, found := fidx.Lookup(ptr.Offset, recordLen); found {
+					if ptr.IsGrouped() {
+						subIdx := ptr.GroupedSubIndex()
+						if meta.Grouped && subIdx < meta.K {
+							if share, shareOK := meta.ByteShare(subIdx); shareOK {
+								liveBytes = share
+								resolvedFromFrameIndex = true
+							}
+						}
+					} else if !meta.Grouped && meta.ExpectedLen != 0 {
+						liveBytes = meta.ExpectedLen
+						if liveBytes <= ^uint32(0)-4 {
+							liveBytes += 4
+						}
+						resolvedFromFrameIndex = true
+					}
+				}
+			}
 		}
 	}
-	liveBytes := recordLen
-	if liveBytes <= ^uint32(0)-4 {
-		liveBytes += 4
-	}
-	if ptr.IsGrouped() {
-		info, grouped, err := c.db.leafGenerationGroupedFrameInfo(c.sourceScan, ptr, recordLen)
-		if err != nil {
-			return err
+	if !resolvedFromFrameIndex {
+		if recordLen == 0 {
+			var err error
+			recordLen, err = c.db.valueLogRecordLengthForRewriteInSet(ptr.ValuePtr(), c.sourceScan.snap.state.ValueLogSet)
+			if err != nil {
+				return err
+			}
 		}
-		if grouped {
-			if contribution, ok := info.liveByteContribution(uint16(ptr.GroupedSubIndex())); ok {
-				liveBytes = contribution
+		liveBytes = recordLen
+		if liveBytes <= ^uint32(0)-4 {
+			liveBytes += 4
+		}
+		if ptr.IsGrouped() {
+			info, grouped, err := c.db.leafGenerationGroupedFrameInfo(c.sourceScan, ptr, recordLen)
+			if err != nil {
+				return err
+			}
+			if grouped {
+				if contribution, ok := info.liveByteContribution(uint16(ptr.GroupedSubIndex())); ok {
+					liveBytes = contribution
+				}
 			}
 		}
 	}
@@ -2093,6 +2125,221 @@ func (c *leafRefRewriteCtx) noteSourceLeafMoved(ptr page.LeafLogPtr) error {
 	totals.LiveBytes += int64(liveBytes)
 	c.sourceLiveMovedByGeneration[generationID] = totals
 	return nil
+}
+
+// diffOuterLeafPtrsForPackRoots computes the exact net added and retired
+// page.LeafLogPtr slices across all deduplicated (oldRoot -> newRoot) pack
+// transitions by walking only newly allocated internal/primary-directory pages
+// in allocatedPages/allocatedPrimaryRoots and their replaced counterparts in
+// oldRoot. It performs zero outer-leaf reads/decompressions and fails closed
+// (exact=false) if the net pointer count exceeds maxNetPtrs.
+func diffOuterLeafPtrsForPackRoots(
+	p *pager.Pager,
+	pairs [][2]uint64,
+	allocatedPages []uint64,
+	allocatedPrimaryRoots []uint64,
+	maxNetPtrs int,
+) (added, retired []page.LeafLogPtr, exact bool, err error) {
+	if p == nil {
+		return nil, nil, false, errors.New("vlog-rewrite: nil pager during pack leaf-ptr diff")
+	}
+	allocSet := make(map[uint64]struct{}, len(allocatedPages)+len(allocatedPrimaryRoots))
+	for _, pid := range allocatedPages {
+		if pid != 0 {
+			allocSet[pid] = struct{}{}
+		}
+	}
+	for _, pid := range allocatedPrimaryRoots {
+		if pid != 0 {
+			allocSet[pid] = struct{}{}
+		}
+	}
+	counts := make(map[page.LeafLogPtr]int, 64)
+	seenOldRoots := make(map[uint64]struct{}, len(pairs))
+	for _, pair := range pairs {
+		oldRoot, newRoot := pair[0], pair[1]
+		if oldRoot == newRoot {
+			if oldRoot != 0 {
+				seenOldRoots[oldRoot] = struct{}{}
+			}
+			continue
+		}
+		if oldRoot != 0 {
+			if _, dup := seenOldRoots[oldRoot]; dup {
+				continue
+			}
+			seenOldRoots[oldRoot] = struct{}{}
+		}
+		keptBoundaries := make(map[uint64]struct{}, 32)
+		visitedNew := make(map[uint64]struct{}, 32)
+		var walkNew func(pageID uint64) error
+		walkNew = func(pageID uint64) error {
+			if pageID == 0 {
+				return nil
+			}
+			if _, isNew := allocSet[pageID]; !isNew {
+				keptBoundaries[pageID] = struct{}{}
+				return nil
+			}
+			if _, seen := visitedNew[pageID]; seen {
+				return nil
+			}
+			visitedNew[pageID] = struct{}{}
+			data, getErr := p.Get(pageID)
+			if getErr != nil {
+				return getErr
+			}
+			n := node.NewNodeView(data)
+			if p.VerifyOnRead() || !p.IsVerified(pageID) {
+				if !n.VerifyChecksum() {
+					return fmt.Errorf("checksum mismatch on page %d", pageID)
+				}
+				if !p.VerifyOnRead() {
+					p.MarkVerified(pageID)
+				}
+			}
+			switch n.Type() {
+			case page.PageTypeLeaf:
+				return nil
+			case page.PageTypePrimaryDirectory:
+				directory, decErr := node.DecodePrimaryDirectory(data)
+				if decErr != nil {
+					return decErr
+				}
+				base, _ := directory.Base()
+				if err := walkNew(base.Ref.Page); err != nil {
+					return err
+				}
+				for i := 0; i < directory.Count(); i++ {
+					component, _ := directory.Entry(i)
+					if component.InlineAbsence() {
+						continue
+					}
+					if component.Operand.Ref.Kind != page.ChildRefPage {
+						return node.ErrPrimaryDirectory
+					}
+					keptBoundaries[component.Operand.Ref.Page] = struct{}{}
+				}
+				return nil
+			case page.PageTypeInternal:
+				count := n.Count()
+				for i := uint16(0); i < count; i++ {
+					_, childRef, entryErr := n.GetInternalEntryRefView(i)
+					if entryErr != nil {
+						return entryErr
+					}
+					if childRef.Kind == page.ChildRefLeafLog {
+						if childRef.Log.FileID == 0 {
+							return fmt.Errorf("vlog-rewrite: zero file id in new leaf ptr on page %d", pageID)
+						}
+						norm := childRef.Log.WithKnownNoValuePtrs(false)
+						counts[norm]++
+						continue
+					}
+					if err := walkNew(childRef.Page); err != nil {
+						return err
+					}
+				}
+				return nil
+			default:
+				return fmt.Errorf("vlog-rewrite: unexpected page type %d at page %d", n.Type(), pageID)
+			}
+		}
+		if err := walkNew(newRoot); err != nil {
+			return nil, nil, false, err
+		}
+
+		visitedOld := make(map[uint64]struct{}, len(visitedNew)+8)
+		var walkOld func(pageID uint64) error
+		walkOld = func(pageID uint64) error {
+			if pageID == 0 {
+				return nil
+			}
+			if _, kept := keptBoundaries[pageID]; kept {
+				return nil
+			}
+			if _, seen := visitedOld[pageID]; seen {
+				return nil
+			}
+			visitedOld[pageID] = struct{}{}
+			data, getErr := p.Get(pageID)
+			if getErr != nil {
+				return getErr
+			}
+			n := node.NewNodeView(data)
+			if p.VerifyOnRead() || !p.IsVerified(pageID) {
+				if !n.VerifyChecksum() {
+					return fmt.Errorf("checksum mismatch on page %d", pageID)
+				}
+				if !p.VerifyOnRead() {
+					p.MarkVerified(pageID)
+				}
+			}
+			switch n.Type() {
+			case page.PageTypeLeaf:
+				return nil
+			case page.PageTypePrimaryDirectory:
+				directory, decErr := node.DecodePrimaryDirectory(data)
+				if decErr != nil {
+					return decErr
+				}
+				base, _ := directory.Base()
+				return walkOld(base.Ref.Page)
+			case page.PageTypeInternal:
+				count := n.Count()
+				for i := uint16(0); i < count; i++ {
+					_, childRef, entryErr := n.GetInternalEntryRefView(i)
+					if entryErr != nil {
+						return entryErr
+					}
+					if childRef.Kind == page.ChildRefLeafLog {
+						if childRef.Log.FileID == 0 {
+							return fmt.Errorf("vlog-rewrite: zero file id in old leaf ptr on page %d", pageID)
+						}
+						norm := childRef.Log.WithKnownNoValuePtrs(false)
+						counts[norm]--
+						continue
+					}
+					if err := walkOld(childRef.Page); err != nil {
+						return err
+					}
+				}
+				return nil
+			default:
+				return fmt.Errorf("vlog-rewrite: unexpected page type %d at page %d", n.Type(), pageID)
+			}
+		}
+		if err := walkOld(oldRoot); err != nil {
+			return nil, nil, false, err
+		}
+	}
+
+	var nAdd, nRet int
+	for _, c := range counts {
+		if c > 0 {
+			nAdd += c
+		} else if c < 0 {
+			nRet += -c
+		}
+	}
+	if maxNetPtrs > 0 && nAdd+nRet > maxNetPtrs {
+		return nil, nil, false, nil
+	}
+	if nAdd > 0 {
+		added = make([]page.LeafLogPtr, 0, nAdd)
+	}
+	if nRet > 0 {
+		retired = make([]page.LeafLogPtr, 0, nRet)
+	}
+	for ptr, c := range counts {
+		for ; c > 0; c-- {
+			added = append(added, ptr)
+		}
+		for ; c < 0; c++ {
+			retired = append(retired, ptr)
+		}
+	}
+	return added, retired, true, nil
 }
 
 type internalRewriteEntry struct {
@@ -4408,6 +4655,36 @@ func (db *DB) rewriteLeafRefsOnline(ctx context.Context, writer *rewriteWriter, 
 					}
 				}
 			}
+		}
+		// Compute exact net added/retired outer-leaf pointers across user,
+		// system, and relocated collection roots so leafGenerationLedger
+		// advances cleanly across dual-root pack commits without forcing a
+		// follow-up full B+Tree reachability scan. Fails closed when the net
+		// pointer count exceeds leafGenerationLedgerMaxPendingPtrs or any page
+		// cannot be verified.
+		rootPairs := make([][2]uint64, 0, len(rootRelocations)+2)
+		rootPairs = append(rootPairs,
+			[2]uint64{curSnap.state.RootPageID, publishedRoot},
+			[2]uint64{curSnap.state.SystemRootPageID, publishedSysRoot},
+		)
+		for oldColRoot, newColRoot := range rootRelocations {
+			rootPairs = append(rootPairs, [2]uint64{oldColRoot, newColRoot})
+		}
+		if addedPtrs, retiredPtrs, ptrsExact, diffErr := diffOuterLeafPtrsForPackRoots(
+			idx.pager,
+			rootPairs,
+			publishAlloc.pages,
+			publishAlloc.primaryRoots,
+			leafGenerationLedgerMaxPendingPtrs,
+		); diffErr == nil && ptrsExact {
+			packDelta.leafPtrsExact = true
+			packDelta.leafPtrsMultiRoot = len(rootRelocations) > 0 || publishedSysRoot != curSnap.state.SystemRootPageID
+			packDelta.leafPtrsPackVerified = true
+			packDelta.leafRawIndexID = idx.id
+			packDelta.leafRawInput = curSnap.state.RootPageID
+			packDelta.leafRawOutput = publishedRoot
+			packDelta.leafAddedPtrs = append(packDelta.leafAddedPtrs[:0], addedPtrs...)
+			packDelta.leafRetiredPtrs = append(packDelta.leafRetiredPtrs[:0], retiredPtrs...)
 		}
 	}
 	defer func() {

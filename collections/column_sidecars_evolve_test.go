@@ -12,6 +12,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	backenddb "treedb.dev/engine/db"
 	"treedb.dev/internal/typedcolumn"
@@ -2842,14 +2843,27 @@ func TestReconcileColumnSidecars_CorruptedSortedRowLocatorFailsClosed(t *testing
 	default:
 		t.Fatalf("unexpected row locator encoding %s", locSec.Encoding)
 	}
-	// Replace segment file via rename so file identity (inode) changes cleanly
-	// and cached-verify / mmap / header caches reload the tampered segment.
-	tamperPath := segPath + ".tamper"
-	if err := os.WriteFile(tamperPath, segBytes, 0o644); err != nil {
-		t.Fatalf("WriteFile(%s): %v", tamperPath, err)
+	// Overwrite the segment in place (matching corruptColumnAssetPayloadByte)
+	// rather than renaming over an open handle, which fails with Access Denied
+	// on Windows where Go's os.Open omits FILE_SHARE_DELETE.
+	origInfo, err := os.Stat(segPath)
+	if err != nil {
+		t.Fatalf("Stat(%s): %v", segPath, err)
 	}
-	if err := os.Rename(tamperPath, segPath); err != nil {
-		t.Fatalf("Rename(%s -> %s): %v", tamperPath, segPath, err)
+	f, err := os.OpenFile(segPath, os.O_RDWR, 0)
+	if err != nil {
+		t.Fatalf("OpenFile(%s): %v", segPath, err)
+	}
+	if _, err := f.WriteAt(segBytes, 0); err != nil {
+		_ = f.Close()
+		t.Fatalf("WriteAt(%s): %v", segPath, err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatalf("Close(%s): %v", segPath, err)
+	}
+	future := origInfo.ModTime().Add(2 * time.Second)
+	if err := os.Chtimes(segPath, future, future); err != nil {
+		t.Fatalf("Chtimes(%s): %v", segPath, err)
 	}
 	globalColumnAssetMmapPool.InvalidateSegment(segPath)
 	globalColumnPartHeaderCache.clear()

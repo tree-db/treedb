@@ -58,7 +58,7 @@ type BatchApplier interface {
 type Options struct {
 	// KeyPrefix isolates replication metadata keys (watermarks + idempotency ring)
 	// inside a shared key-prefixed TreeDB instance. Defaults to "__treedb_repl/".
-	// Must not contain NUL ('\x00') bytes.
+	// Must not contain NUL ('\x00') bytes when UseSystemRangeNamespace is false.
 	KeyPrefix string
 	// MaxIdempotencyEntries bounds retained idempotency entries per partition
 	// (FIFO eviction inside the atomic apply batch). Defaults to 4096.
@@ -66,16 +66,29 @@ type Options struct {
 	// Sync commits batches synchronously when true (false when Loglet WAL already
 	// provides quorum/S3 durability and TreeDB acts as a recoverable materialized view).
 	Sync bool
+	// Bounds, when non-nil, fences all ApplyFunc mutations in Apply and
+	// ApplyBatch strictly inside [StartKey, EndKey) (plus range-local
+	// \x00sys/intent/ and \x00sys/txn/ keys) while blocking direct writes into
+	// reserved namespaces such as \x00TDBMVCC\x01 and \x00sys/range/.
+	Bounds *RangeBounds
+	// UseSystemRangeNamespace stores per-partition watermarks and idempotency
+	// rings under "\x00sys/range/<PartitionID>/..." (strictly disjoint from
+	// mvcc.Store's "\x00TDBMVCC\x01" physical namespace). When false (default),
+	// KeyPrefix retains legacy NUL-byte rejection.
+	UseSystemRangeNamespace bool
 }
 
 // StateApplier implements Applier over *treedb.DB using single-batch atomic
 // writes of (user mutation + Watermark + bounded idempotency window), serialized
 // per (db, KeyPrefix, partitionID) via a shared context-aware lock registry.
 type StateApplier struct {
-	db        *treedb.DB
-	keyPrefix string
-	maxIdem   int
-	sync      bool
+	db          *treedb.DB
+	keyPrefix   string
+	useSysRange bool
+	hasBounds   bool
+	bounds      RangeBounds
+	maxIdem     int
+	sync        bool
 }
 
 var (
@@ -168,20 +181,58 @@ func NewStateApplier(db *treedb.DB, opts Options) (*StateApplier, error) {
 	if opts.MaxIdempotencyEntries < 0 {
 		return nil, fmt.Errorf("replication: MaxIdempotencyEntries must be >= 0 (got %d)", opts.MaxIdempotencyEntries)
 	}
-	prefix, err := normalizeAndValidateKeyPrefix(opts.KeyPrefix)
-	if err != nil {
-		return nil, err
+	var prefix string
+	if opts.UseSystemRangeNamespace {
+		if opts.KeyPrefix != "" && opts.KeyPrefix != SystemRangePrefix {
+			return nil, fmt.Errorf("replication: custom KeyPrefix %q cannot be combined with UseSystemRangeNamespace", opts.KeyPrefix)
+		}
+		prefix = SystemRangePrefix
+	} else {
+		var err error
+		prefix, err = normalizeAndValidateKeyPrefix(opts.KeyPrefix)
+		if err != nil {
+			return nil, err
+		}
+	}
+	var (
+		hasBounds bool
+		bounds    RangeBounds
+	)
+	if opts.Bounds != nil {
+		if err := opts.Bounds.Validate(); err != nil {
+			return nil, err
+		}
+		hasBounds = true
+		bounds = opts.Bounds.Clone()
 	}
 	maxIdem := opts.MaxIdempotencyEntries
 	if maxIdem == 0 {
 		maxIdem = defaultMaxIdempotencyEntries
 	}
 	return &StateApplier{
-		db:        db,
-		keyPrefix: prefix,
-		maxIdem:   maxIdem,
-		sync:      opts.Sync,
+		db:          db,
+		keyPrefix:   prefix,
+		useSysRange: opts.UseSystemRangeNamespace,
+		hasBounds:   hasBounds,
+		bounds:      bounds,
+		maxIdem:     maxIdem,
+		sync:        opts.Sync,
 	}, nil
+}
+
+// Bounds returns a defensive copy of the configured RangeBounds and whether
+// range-bound fencing is active on a.
+func (a *StateApplier) Bounds() (RangeBounds, bool) {
+	if a == nil || !a.hasBounds {
+		return RangeBounds{}, false
+	}
+	return a.bounds.Clone(), true
+}
+
+// UsesSystemRangeNamespace reports whether a stores replication metadata under
+// "\x00sys/range/<PartitionID>/...".
+func (a *StateApplier) UsesSystemRangeNamespace() bool {
+	return a != nil && a.useSysRange
 }
 
 type innerApplyBatch interface {
@@ -190,7 +241,34 @@ type innerApplyBatch interface {
 
 type guardedApplyBatch struct {
 	innerApplyBatch
-	forbade atomic.Bool
+	hasBounds   bool
+	bounds      RangeBounds
+	forbade     atomic.Bool
+	outOfBounds atomic.Bool
+}
+
+func (b *guardedApplyBatch) Set(key, value []byte) error {
+	if b.hasBounds && !b.bounds.AllowsBatchKey(key) {
+		b.outOfBounds.Store(true)
+		return ErrOutOfRangeBounds
+	}
+	return b.innerApplyBatch.Set(key, value)
+}
+
+func (b *guardedApplyBatch) Delete(key []byte) error {
+	if b.hasBounds && !b.bounds.AllowsBatchKey(key) {
+		b.outOfBounds.Store(true)
+		return ErrOutOfRangeBounds
+	}
+	return b.innerApplyBatch.Delete(key)
+}
+
+func (b *guardedApplyBatch) DeleteRange(start, end []byte) error {
+	if b.hasBounds && !b.bounds.AllowsDeleteRange(start, end) {
+		b.outOfBounds.Store(true)
+		return ErrOutOfRangeBounds
+	}
+	return b.innerApplyBatch.DeleteRange(start, end)
 }
 
 func (b *guardedApplyBatch) Write() error {
@@ -209,6 +287,10 @@ func (b *guardedApplyBatch) Close() error {
 }
 
 func (b *guardedApplyBatch) SetView(key, value []byte) error {
+	if b.hasBounds && !b.bounds.AllowsBatchKey(key) {
+		b.outOfBounds.Store(true)
+		return ErrOutOfRangeBounds
+	}
 	if v, ok := b.innerApplyBatch.(interface{ SetView(key, value []byte) error }); ok {
 		return v.SetView(key, value)
 	}
@@ -216,6 +298,10 @@ func (b *guardedApplyBatch) SetView(key, value []byte) error {
 }
 
 func (b *guardedApplyBatch) DeleteView(key []byte) error {
+	if b.hasBounds && !b.bounds.AllowsBatchKey(key) {
+		b.outOfBounds.Store(true)
+		return ErrOutOfRangeBounds
+	}
 	if v, ok := b.innerApplyBatch.(interface{ DeleteView(key []byte) error }); ok {
 		return v.DeleteView(key)
 	}
@@ -254,9 +340,31 @@ func decodeWatermarkMeta(raw []byte) (watermarkMeta, error) {
 	}, nil
 }
 
+// systemRangeMetaPrefix returns "\x00sys/range/<PartitionID>/\x00". Because
+// validatePartitionID forbids NUL bytes in partitionID, distinct partition IDs
+// (including IDs containing '/') can never collide under this prefix.
+func systemRangeMetaPrefix(partitionID string) []byte {
+	key := make([]byte, 0, len(SystemRangePrefix)+len(partitionID)+2)
+	key = append(key, SystemRangePrefix...)
+	key = append(key, partitionID...)
+	key = append(key, '/', 0)
+	return key
+}
+
 // watermarkKey separates keyPrefix (which cannot contain '\x00') from metadata
 // sub-keys with a NUL delimiter so prefixes and partition IDs can never collide.
 func watermarkKey(prefix, partitionID string) []byte {
+	return watermarkKeyFor(false, prefix, partitionID)
+}
+
+func watermarkKeyFor(useSysRange bool, prefix, partitionID string) []byte {
+	if useSysRange {
+		key := make([]byte, 0, len(SystemRangePrefix)+len(partitionID)+4)
+		key = append(key, SystemRangePrefix...)
+		key = append(key, partitionID...)
+		key = append(key, '/', 0, 'w', 'm')
+		return key
+	}
 	key := make([]byte, 0, len(prefix)+4+len(partitionID))
 	key = append(key, prefix...)
 	key = append(key, 0)
@@ -269,6 +377,19 @@ func watermarkKey(prefix, partitionID string) []byte {
 // so arbitrary key prefixes, partition IDs (including '/'), and idempotency keys
 // can never collide.
 func idempotencyKey(prefix, partitionID, idemKey string) []byte {
+	return idempotencyKeyFor(false, prefix, partitionID, idemKey)
+}
+
+func idempotencyKeyFor(useSysRange bool, prefix, partitionID, idemKey string) []byte {
+	if useSysRange {
+		key := make([]byte, 0, len(SystemRangePrefix)+len(partitionID)+7+len(idemKey))
+		key = append(key, SystemRangePrefix...)
+		key = append(key, partitionID...)
+		key = append(key, '/', 0)
+		key = append(key, "idem/"...)
+		key = append(key, idemKey...)
+		return key
+	}
 	partLen := strconv.Itoa(len(partitionID))
 	key := make([]byte, 0, len(prefix)+6+len(partLen)+1+len(partitionID)+1+len(idemKey))
 	key = append(key, prefix...)
@@ -283,6 +404,21 @@ func idempotencyKey(prefix, partitionID, idemKey string) []byte {
 }
 
 func idempotencyRingKey(prefix, partitionID string, seq uint64) []byte {
+	return idempotencyRingKeyFor(false, prefix, partitionID, seq)
+}
+
+func idempotencyRingKeyFor(useSysRange bool, prefix, partitionID string, seq uint64) []byte {
+	if useSysRange {
+		key := make([]byte, 0, len(SystemRangePrefix)+len(partitionID)+7+8)
+		key = append(key, SystemRangePrefix...)
+		key = append(key, partitionID...)
+		key = append(key, '/', 0)
+		key = append(key, "ring/"...)
+		var seqBuf [8]byte
+		binary.BigEndian.PutUint64(seqBuf[:], seq)
+		key = append(key, seqBuf[:]...)
+		return key
+	}
 	partLen := strconv.Itoa(len(partitionID))
 	key := make([]byte, 0, len(prefix)+6+len(partLen)+1+len(partitionID)+1+8)
 	key = append(key, prefix...)
@@ -327,7 +463,11 @@ func cloneResp(src []byte) []byte {
 }
 
 func readPersistedWatermark(db *treedb.DB, keyPrefix, partitionID string) (watermarkMeta, bool, error) {
-	raw, err := db.Get(watermarkKey(keyPrefix, partitionID))
+	return readPersistedWatermarkFor(db, false, keyPrefix, partitionID)
+}
+
+func readPersistedWatermarkFor(db *treedb.DB, useSysRange bool, keyPrefix, partitionID string) (watermarkMeta, bool, error) {
+	raw, err := db.Get(watermarkKeyFor(useSysRange, keyPrefix, partitionID))
 	if err != nil {
 		if errors.Is(err, treedb.ErrKeyNotFound) {
 			return watermarkMeta{}, false, nil
@@ -344,8 +484,8 @@ func readPersistedWatermark(db *treedb.DB, keyPrefix, partitionID string) (water
 	return meta, true, nil
 }
 
-func readPersistedIdempotency(db *treedb.DB, keyPrefix, partitionID, key string) (found bool, seq uint64, resp []byte, err error) {
-	raw, err := db.Get(idempotencyKey(keyPrefix, partitionID, key))
+func readPersistedIdempotencyFor(db *treedb.DB, useSysRange bool, keyPrefix, partitionID, key string) (found bool, seq uint64, resp []byte, err error) {
+	raw, err := db.Get(idempotencyKeyFor(useSysRange, keyPrefix, partitionID, key))
 	if err != nil {
 		if errors.Is(err, treedb.ErrKeyNotFound) {
 			return false, 0, nil, nil
@@ -407,7 +547,7 @@ func (a *StateApplier) Apply(ctx context.Context, env CommandEnvelope, fn ApplyF
 		return ApplyResult{}, err
 	}
 
-	curMeta, hasCur, err := readPersistedWatermark(a.db, a.keyPrefix, partID)
+	curMeta, hasCur, err := readPersistedWatermarkFor(a.db, a.useSysRange, a.keyPrefix, partID)
 	if err != nil {
 		return ApplyResult{}, err
 	}
@@ -429,7 +569,7 @@ func (a *StateApplier) Apply(ctx context.Context, env CommandEnvelope, fn ApplyF
 			if env.Watermark.Index <= curWM.Index {
 				var cachedResp []byte
 				if env.IdempotencyKey != "" {
-					found, _, resp, lookupErr := readPersistedIdempotency(a.db, a.keyPrefix, partID, env.IdempotencyKey)
+					found, _, resp, lookupErr := readPersistedIdempotencyFor(a.db, a.useSysRange, a.keyPrefix, partID, env.IdempotencyKey)
 					if lookupErr != nil {
 						return ApplyResult{}, lookupErr
 					}
@@ -453,7 +593,7 @@ func (a *StateApplier) Apply(ctx context.Context, env CommandEnvelope, fn ApplyF
 
 	// Check for duplicate IdempotencyKey at a new Index > cur.Index (or higher Epoch).
 	if env.IdempotencyKey != "" {
-		found, _, cachedResp, lookupErr := readPersistedIdempotency(a.db, a.keyPrefix, partID, env.IdempotencyKey)
+		found, _, cachedResp, lookupErr := readPersistedIdempotencyFor(a.db, a.useSysRange, a.keyPrefix, partID, env.IdempotencyKey)
 		if lookupErr != nil {
 			return ApplyResult{}, lookupErr
 		}
@@ -468,7 +608,7 @@ func (a *StateApplier) Apply(ctx context.Context, env CommandEnvelope, fn ApplyF
 			nextMeta.epoch = env.Watermark.Epoch
 			nextMeta.term = env.Watermark.Term
 			nextMeta.index = env.Watermark.Index
-			if err := batch.Set(watermarkKey(a.keyPrefix, partID), encodeWatermarkMeta(nextMeta)); err != nil {
+			if err := batch.Set(watermarkKeyFor(a.useSysRange, a.keyPrefix, partID), encodeWatermarkMeta(nextMeta)); err != nil {
 				return ApplyResult{}, err
 			}
 			if err := a.commitBatch(batch); err != nil {
@@ -489,13 +629,20 @@ func (a *StateApplier) Apply(ctx context.Context, env CommandEnvelope, fn ApplyF
 	}
 	defer func() { _ = batch.Close() }()
 
-	guarded := &guardedApplyBatch{innerApplyBatch: batch}
+	guarded := &guardedApplyBatch{
+		innerApplyBatch: batch,
+		hasBounds:       a.hasBounds,
+		bounds:          a.bounds,
+	}
 	resp, err := fn(guarded, env)
 	if err != nil {
 		return ApplyResult{}, err
 	}
 	if guarded.forbade.Load() {
 		return ApplyResult{}, ErrBatchCommitForbidden
+	}
+	if guarded.outOfBounds.Load() {
+		return ApplyResult{}, ErrOutOfRangeBounds
 	}
 
 	nextMeta := curMeta
@@ -507,15 +654,15 @@ func (a *StateApplier) Apply(ctx context.Context, env CommandEnvelope, fn ApplyF
 		seq := nextMeta.idemTail
 		nextMeta.idemTail++
 
-		if err := batch.Set(idempotencyKey(a.keyPrefix, partID, env.IdempotencyKey), encodeIdempotencyValue(seq, resp)); err != nil {
+		if err := batch.Set(idempotencyKeyFor(a.useSysRange, a.keyPrefix, partID, env.IdempotencyKey), encodeIdempotencyValue(seq, resp)); err != nil {
 			return ApplyResult{}, err
 		}
-		if err := batch.Set(idempotencyRingKey(a.keyPrefix, partID, seq), []byte(env.IdempotencyKey)); err != nil {
+		if err := batch.Set(idempotencyRingKeyFor(a.useSysRange, a.keyPrefix, partID, seq), []byte(env.IdempotencyKey)); err != nil {
 			return ApplyResult{}, err
 		}
 
 		for nextMeta.idemTail-nextMeta.idemHead > uint64(a.maxIdem) {
-			evictRingKey := idempotencyRingKey(a.keyPrefix, partID, nextMeta.idemHead)
+			evictRingKey := idempotencyRingKeyFor(a.useSysRange, a.keyPrefix, partID, nextMeta.idemHead)
 			evictIdemKeyBytes, getErr := a.db.Get(evictRingKey)
 			if getErr != nil && !errors.Is(getErr, treedb.ErrKeyNotFound) {
 				return ApplyResult{}, getErr
@@ -526,12 +673,12 @@ func (a *StateApplier) Apply(ctx context.Context, env CommandEnvelope, fn ApplyF
 			if len(evictIdemKeyBytes) > 0 {
 				evictKey := string(evictIdemKeyBytes)
 				if evictKey != env.IdempotencyKey {
-					found, storedSeq, _, lookupErr := readPersistedIdempotency(a.db, a.keyPrefix, partID, evictKey)
+					found, storedSeq, _, lookupErr := readPersistedIdempotencyFor(a.db, a.useSysRange, a.keyPrefix, partID, evictKey)
 					if lookupErr != nil {
 						return ApplyResult{}, lookupErr
 					}
 					if found && storedSeq == nextMeta.idemHead {
-						if err := batch.Delete(idempotencyKey(a.keyPrefix, partID, evictKey)); err != nil {
+						if err := batch.Delete(idempotencyKeyFor(a.useSysRange, a.keyPrefix, partID, evictKey)); err != nil {
 							return ApplyResult{}, err
 						}
 					}
@@ -541,7 +688,7 @@ func (a *StateApplier) Apply(ctx context.Context, env CommandEnvelope, fn ApplyF
 		}
 	}
 
-	if err := batch.Set(watermarkKey(a.keyPrefix, partID), encodeWatermarkMeta(nextMeta)); err != nil {
+	if err := batch.Set(watermarkKeyFor(a.useSysRange, a.keyPrefix, partID), encodeWatermarkMeta(nextMeta)); err != nil {
 		return ApplyResult{}, err
 	}
 	if err := a.commitBatch(batch); err != nil {
@@ -620,7 +767,7 @@ func (a *StateApplier) ApplyBatch(ctx context.Context, envs []CommandEnvelope, f
 		return nil, err
 	}
 
-	curMeta, hasCur, err := readPersistedWatermark(a.db, a.keyPrefix, partID)
+	curMeta, hasCur, err := readPersistedWatermarkFor(a.db, a.useSysRange, a.keyPrefix, partID)
 	if err != nil {
 		return nil, err
 	}
@@ -630,7 +777,11 @@ func (a *StateApplier) ApplyBatch(ctx context.Context, envs []CommandEnvelope, f
 		return nil, treedb.ErrClosed
 	}
 	defer func() { _ = batch.Close() }()
-	guarded := &guardedApplyBatch{innerApplyBatch: batch}
+	guarded := &guardedApplyBatch{
+		innerApplyBatch: batch,
+		hasBounds:       a.hasBounds,
+		bounds:          a.bounds,
+	}
 
 	// Single unified in-batch idempotency overlay consulted by both
 	// Index <= cur.Index replays, higher-index/epoch duplicate checks, and FIFO
@@ -646,7 +797,7 @@ func (a *StateApplier) ApplyBatch(ctx context.Context, envs []CommandEnvelope, f
 			}
 			return true, entry.seq, entry.resp, nil
 		}
-		return readPersistedIdempotency(a.db, a.keyPrefix, partID, key)
+		return readPersistedIdempotencyFor(a.db, a.useSysRange, a.keyPrefix, partID, key)
 	}
 
 	lookupRing := func(seq uint64, ringKey []byte) (string, error) {
@@ -740,6 +891,9 @@ func (a *StateApplier) ApplyBatch(ctx context.Context, envs []CommandEnvelope, f
 		if guarded.forbade.Load() {
 			return nil, ErrBatchCommitForbidden
 		}
+		if guarded.outOfBounds.Load() {
+			return nil, ErrOutOfRangeBounds
+		}
 
 		nextMeta := curMeta
 		nextMeta.epoch = env.Watermark.Epoch
@@ -754,10 +908,10 @@ func (a *StateApplier) ApplyBatch(ctx context.Context, envs []CommandEnvelope, f
 			seq := nextMeta.idemTail
 			nextMeta.idemTail++
 
-			if err := batch.Set(idempotencyKey(a.keyPrefix, partID, env.IdempotencyKey), encodeIdempotencyValue(seq, resp)); err != nil {
+			if err := batch.Set(idempotencyKeyFor(a.useSysRange, a.keyPrefix, partID, env.IdempotencyKey), encodeIdempotencyValue(seq, resp)); err != nil {
 				return nil, err
 			}
-			if err := batch.Set(idempotencyRingKey(a.keyPrefix, partID, seq), []byte(env.IdempotencyKey)); err != nil {
+			if err := batch.Set(idempotencyRingKeyFor(a.useSysRange, a.keyPrefix, partID, seq), []byte(env.IdempotencyKey)); err != nil {
 				return nil, err
 			}
 			inBatchIdem[env.IdempotencyKey] = inBatchIdemEntry{
@@ -769,7 +923,7 @@ func (a *StateApplier) ApplyBatch(ctx context.Context, envs []CommandEnvelope, f
 
 			for nextMeta.idemTail-nextMeta.idemHead > uint64(a.maxIdem) {
 				evictSeq := nextMeta.idemHead
-				evictRingKey := idempotencyRingKey(a.keyPrefix, partID, evictSeq)
+				evictRingKey := idempotencyRingKeyFor(a.useSysRange, a.keyPrefix, partID, evictSeq)
 				evictKey, ringErr := lookupRing(evictSeq, evictRingKey)
 				if ringErr != nil {
 					return nil, ringErr
@@ -784,7 +938,7 @@ func (a *StateApplier) ApplyBatch(ctx context.Context, envs []CommandEnvelope, f
 						return nil, lookupErr
 					}
 					if found && storedSeq == evictSeq {
-						if err := batch.Delete(idempotencyKey(a.keyPrefix, partID, evictKey)); err != nil {
+						if err := batch.Delete(idempotencyKeyFor(a.useSysRange, a.keyPrefix, partID, evictKey)); err != nil {
 							return nil, err
 						}
 						inBatchIdem[evictKey] = inBatchIdemEntry{present: false}
@@ -809,7 +963,7 @@ func (a *StateApplier) ApplyBatch(ctx context.Context, envs []CommandEnvelope, f
 		return nil, err
 	}
 	if dirty {
-		if err := batch.Set(watermarkKey(a.keyPrefix, partID), encodeWatermarkMeta(curMeta)); err != nil {
+		if err := batch.Set(watermarkKeyFor(a.useSysRange, a.keyPrefix, partID), encodeWatermarkMeta(curMeta)); err != nil {
 			return nil, err
 		}
 		if err := a.commitBatch(batch); err != nil {
@@ -831,7 +985,7 @@ func (a *StateApplier) AppliedWatermark(partitionID string) (Watermark, error) {
 		return Watermark{}, err
 	}
 
-	meta, ok, err := readPersistedWatermark(a.db, a.keyPrefix, partitionID)
+	meta, ok, err := readPersistedWatermarkFor(a.db, a.useSysRange, a.keyPrefix, partitionID)
 	if err != nil {
 		return Watermark{}, err
 	}
@@ -861,7 +1015,7 @@ func (a *StateApplier) LookupIdempotency(partitionID, key string) (bool, []byte,
 		return false, nil, err
 	}
 
-	found, _, resp, err := readPersistedIdempotency(a.db, a.keyPrefix, partitionID, key)
+	found, _, resp, err := readPersistedIdempotencyFor(a.db, a.useSysRange, a.keyPrefix, partitionID, key)
 	if err != nil {
 		return false, nil, err
 	}

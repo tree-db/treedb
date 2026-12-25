@@ -343,50 +343,92 @@ func TestCompressPolicyCP8EncodingsValidateAndRoundTripPreparedState(t *testing.
 			name:  "int64_pco",
 			field: i64Field,
 			def:   typedcolumn.ColumnDefinition{Name: "cnt", Type: typedcolumn.ColumnTypeInt64, Encoding: typedcolumn.EncodingPCO, Compression: typedcolumn.CompressionNone},
-			vals:  func() []int64 { out := make([]int64, 64); for i := range out { out[i] = int64(i * 17) }; return out }(),
-			req:   typedColumnPreparedColumnRequest{Field: i64Field, Role: typedcolumn.ColumnRolePredicate, Operation: columnsemantics.OpAllRows},
+			vals: func() []int64 {
+				out := make([]int64, 64)
+				for i := range out {
+					out[i] = int64(i * 17)
+				}
+				return out
+			}(),
+			req: typedColumnPreparedColumnRequest{Field: i64Field, Role: typedcolumn.ColumnRolePredicate, Operation: columnsemantics.OpAllRows},
 		},
 		{
 			name:  "int64_delta_bitpack",
 			field: i64Field,
 			def:   typedcolumn.ColumnDefinition{Name: "cnt", Type: typedcolumn.ColumnTypeInt64, Encoding: typedcolumn.EncodingDeltaBitpack, Compression: typedcolumn.CompressionNone},
-			vals:  func() []int64 { out := make([]int64, 64); for i := range out { out[i] = int64(1000 + i) }; return out }(),
-			req:   typedColumnPreparedColumnRequest{Field: i64Field, Role: typedcolumn.ColumnRolePredicate, Operation: columnsemantics.OpAllRows},
+			vals: func() []int64 {
+				out := make([]int64, 64)
+				for i := range out {
+					out[i] = int64(1000 + i)
+				}
+				return out
+			}(),
+			req: typedColumnPreparedColumnRequest{Field: i64Field, Role: typedcolumn.ColumnRolePredicate, Operation: columnsemantics.OpAllRows},
 		},
 		{
 			name:  "int32_pco",
 			field: i32Field,
 			def:   typedcolumn.ColumnDefinition{Name: "i32", Type: typedcolumn.ColumnTypeInt32, Encoding: typedcolumn.EncodingPCO, Compression: typedcolumn.CompressionNone},
-			vals:  func() []int32 { out := make([]int32, 64); for i := range out { out[i] = int32(i * 5) }; return out }(),
-			req:   typedColumnPreparedColumnRequest{Field: i32Field, Role: typedcolumn.ColumnRoleProjection, Operation: columnsemantics.OpAllRows},
+			vals: func() []int32 {
+				out := make([]int32, 64)
+				for i := range out {
+					out[i] = int32(i * 5)
+				}
+				return out
+			}(),
+			req: typedColumnPreparedColumnRequest{Field: i32Field, Role: typedcolumn.ColumnRoleProjection, Operation: columnsemantics.OpAllRows},
 		},
 		{
 			name:  "uint32_pco",
 			field: u32Field,
 			def:   typedcolumn.ColumnDefinition{Name: "u32", Type: typedcolumn.ColumnTypeUint32, Encoding: typedcolumn.EncodingPCO, Compression: typedcolumn.CompressionNone},
-			vals:  func() []uint32 { out := make([]uint32, 64); for i := range out { out[i] = uint32(i * 9) }; return out }(),
-			req:   typedColumnPreparedColumnRequest{Field: u32Field, Role: typedcolumn.ColumnRoleProjection, Operation: columnsemantics.OpAllRows},
+			vals: func() []uint32 {
+				out := make([]uint32, 64)
+				for i := range out {
+					out[i] = uint32(i * 9)
+				}
+				return out
+			}(),
+			req: typedColumnPreparedColumnRequest{Field: u32Field, Role: typedcolumn.ColumnRoleProjection, Operation: columnsemantics.OpAllRows},
 		},
 		{
 			name:  "uint64_pco",
 			field: u64Field,
 			def:   typedcolumn.ColumnDefinition{Name: "u64", Type: typedcolumn.ColumnTypeUint64, Encoding: typedcolumn.EncodingPCO, Compression: typedcolumn.CompressionNone},
-			vals:  func() []uint64 { out := make([]uint64, 64); for i := range out { out[i] = uint64(i * 13) }; return out }(),
-			req:   typedColumnPreparedColumnRequest{Field: u64Field, Role: typedcolumn.ColumnRoleProjection, Operation: columnsemantics.OpAllRows},
+			vals: func() []uint64 {
+				out := make([]uint64, 64)
+				for i := range out {
+					out[i] = uint64(i * 13)
+				}
+				return out
+			}(),
+			req: typedColumnPreparedColumnRequest{Field: u64Field, Role: typedcolumn.ColumnRoleProjection, Operation: columnsemantics.OpAllRows},
 		},
 		{
 			name:  "float32_pco",
 			field: f32Field,
 			def:   typedcolumn.ColumnDefinition{Name: "f32", Type: typedcolumn.ColumnTypeFloat32, Encoding: typedcolumn.EncodingPCO, Compression: typedcolumn.CompressionNone},
-			vals:  func() []float32 { out := make([]float32, 64); for i := range out { out[i] = float32(i) * 0.5 }; return out }(),
-			req:   typedColumnPreparedColumnRequest{Field: f32Field, Role: typedcolumn.ColumnRoleProjection, Operation: columnsemantics.OpAllRows},
+			vals: func() []float32 {
+				out := make([]float32, 64)
+				for i := range out {
+					out[i] = float32(i) * 0.5
+				}
+				return out
+			}(),
+			req: typedColumnPreparedColumnRequest{Field: f32Field, Role: typedcolumn.ColumnRoleProjection, Operation: columnsemantics.OpAllRows},
 		},
 		{
 			name:  "float64_pco",
 			field: f64Field,
 			def:   typedcolumn.ColumnDefinition{Name: "f64", Type: typedcolumn.ColumnTypeFloat64, Encoding: typedcolumn.EncodingPCO, Compression: typedcolumn.CompressionNone},
-			vals:  func() []float64 { out := make([]float64, 64); for i := range out { out[i] = float64(i) * 0.25 }; return out }(),
-			req:   typedColumnPreparedColumnRequest{Field: f64Field, Role: typedcolumn.ColumnRoleProjection, Operation: columnsemantics.OpAllRows},
+			vals: func() []float64 {
+				out := make([]float64, 64)
+				for i := range out {
+					out[i] = float64(i) * 0.25
+				}
+				return out
+			}(),
+			req: typedColumnPreparedColumnRequest{Field: f64Field, Role: typedcolumn.ColumnRoleProjection, Operation: columnsemantics.OpAllRows},
 		},
 		{
 			name:  "float32_vector_bytesplit_minlz",

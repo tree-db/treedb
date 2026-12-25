@@ -2863,17 +2863,19 @@ func NewManager(dir string) (*Manager, error) {
 }
 
 // NewEmptyManager creates a Manager scoped to dir without scanning existing
-// segment files on disk. Callers register only the exact segments they own via
-// RegisterSegment.
+// segment files or quarantine directories on disk. Callers register only the
+// exact segments they own via RegisterSegment (e.g. private staging readers on
+// an already-open DB whose live directory may have in-flight deferred zombie
+// segment deletions).
 func NewEmptyManager(dir string) (*Manager, error) {
-	return newManagerWithStableResourcePinRegistry(dir, nil, false, false)
+	return newManagerWithStableResourcePinRegistry(dir, nil, false, false, false)
 }
 
 // NewManagerWithStableResourcePinRegistry installs the DB-scoped physical
 // identity gate before the initial directory scan, so every tracked handle is
 // observed from the moment it becomes deletable.
 func NewManagerWithStableResourcePinRegistry(dir string, registry *rootpublication.IdentityPinRegistry) (*Manager, error) {
-	return newManagerWithStableResourcePinRegistry(dir, registry, true, true)
+	return newManagerWithStableResourcePinRegistry(dir, registry, true, true, true)
 }
 
 // NewManagerForBoundedRecoveryWithStableResourcePinRegistry installs the
@@ -2881,24 +2883,24 @@ func NewManagerWithStableResourcePinRegistry(dir string, registry *rootpublicati
 // log segments. Recovery callers must RegisterSegment every exact path named by
 // their bounded durable inventory before taking a CurrentSetNoRefresh snapshot.
 func NewManagerForBoundedRecoveryWithStableResourcePinRegistry(dir string, registry *rootpublication.IdentityPinRegistry) (*Manager, error) {
-	return newManagerWithStableResourcePinRegistry(dir, registry, true, false)
+	return newManagerWithStableResourcePinRegistry(dir, registry, true, false, true)
 }
 
 // NewReadOnlyManagerWithStableResourcePinRegistry opens segment handles
 // without reconciling interrupted stable deletions. Pending quarantine intents
 // fail with ErrStableDeleteRecoveryRequired and are left untouched.
 func NewReadOnlyManagerWithStableResourcePinRegistry(dir string, registry *rootpublication.IdentityPinRegistry) (*Manager, error) {
-	return newManagerWithStableResourcePinRegistry(dir, registry, false, true)
+	return newManagerWithStableResourcePinRegistry(dir, registry, false, true, true)
 }
 
 // NewReadOnlyManagerForBoundedRecoveryWithStableResourcePinRegistry is the
 // read-only counterpart of NewManagerForBoundedRecoveryWithStableResourcePinRegistry.
 // It rejects pending stable-delete intents but does not enumerate segments.
 func NewReadOnlyManagerForBoundedRecoveryWithStableResourcePinRegistry(dir string, registry *rootpublication.IdentityPinRegistry) (*Manager, error) {
-	return newManagerWithStableResourcePinRegistry(dir, registry, false, false)
+	return newManagerWithStableResourcePinRegistry(dir, registry, false, false, true)
 }
 
-func newManagerWithStableResourcePinRegistry(dir string, registry *rootpublication.IdentityPinRegistry, recoverStableDeletes, refresh bool) (*Manager, error) {
+func newManagerWithStableResourcePinRegistry(dir string, registry *rootpublication.IdentityPinRegistry, recoverStableDeletes, refresh, prepareDir bool) (*Manager, error) {
 	metadata := registry.MetadataOwner()
 	charge := uint64(0)
 	if metadata != nil {
@@ -2923,7 +2925,7 @@ func newManagerWithStableResourcePinRegistry(dir string, registry *rootpublicati
 	var err error
 	if refresh {
 		err = m.Refresh()
-	} else {
+	} else if prepareDir {
 		err = m.prepareScanDir(dir)
 	}
 	if err != nil {

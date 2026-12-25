@@ -9,6 +9,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"treedb.dev/internal/memtable"
 )
@@ -1146,6 +1147,9 @@ func TestW5Patch_DistinctPropagatesErrCOWCapacity(t *testing.T) {
 	if _, err := col.Insert([]byte("d1"), env); err != nil {
 		t.Fatalf("Insert d1: %v", err)
 	}
+	if err := owner.Checkpoint(); err != nil {
+		t.Fatalf("Checkpoint: %v", err)
+	}
 	stored, err := col.Get([]byte("d1"))
 	if err != nil {
 		t.Fatalf("Get d1: %v", err)
@@ -1172,13 +1176,26 @@ func TestW5Patch_DistinctPropagatesErrCOWCapacity(t *testing.T) {
 			l.Close()
 		}
 	}()
-	for step := uint64(64 << 20); step >= 1; step >>= 1 {
-		for {
-			l, lErr := alloc.AdmitNativeBytes(step)
-			if lErr != nil {
-				break
+	drainAll := func() (admitted bool) {
+		for step := uint64(64 << 20); step >= 1; step >>= 1 {
+			for {
+				l, lErr := alloc.AdmitNativeBytes(step)
+				if lErr != nil {
+					break
+				}
+				drainLeases = append(drainLeases, l)
+				admitted = true
 			}
-			drainLeases = append(drainLeases, l)
+		}
+		return admitted
+	}
+	drainAll()
+	// Absorb any asynchronous semantic cleanup refunds from the preceding
+	// Insert/Checkpoint/Get before asserting ErrCOWCapacity.
+	for i := 0; i < 20; i++ {
+		time.Sleep(5 * time.Millisecond)
+		if !drainAll() {
+			break
 		}
 	}
 	var scratch []byte

@@ -726,9 +726,9 @@ func (db *DB) SealActiveMinLZValueLogLanesIfCOWIdleContext(ctx context.Context, 
 	// rewrite under CodecUpgradeToZSTD (MinLZ); follow-up #1187 (CP9a) adds LZ4/Snappy.
 	rewritableTargets := rewritableCodecUpgradeCodecs(suboptimalGen0CodecsForIntent(warmIntent))
 	var (
-		candidates      []minLZLaneCandidate
-		activePathSnap  = make(map[string]struct{})
-		closedSubList   []string
+		candidates     []minLZLaneCandidate
+		activePathSnap = make(map[string]struct{})
+		closedSubList  []string
 	)
 	for i := range db.lanes {
 		cand, activePath, found, scanErr := db.inspectLaneForBlockCodecsOffLock(ctx, &db.lanes[i], false, minActiveBytes, rewritableTargets)

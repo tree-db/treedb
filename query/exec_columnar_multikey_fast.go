@@ -6841,7 +6841,7 @@ func (cp *CompiledPlan) tryExecColumnarMultiKeyGroupBy(
 	}
 
 	scanOpts := collections.ColumnarBatchScanOptions{
-		EnforceRLS: true,
+		EnforceRLS:                    true,
 		Workers:                       workers,
 		ZonePredicates:                zonePreds,
 		FilterOnlyColumns:             filterOnlyCols,

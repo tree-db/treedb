@@ -7031,7 +7031,7 @@ func (cp *CompiledPlan) tryExecColumnarGlobalStringCountDistinct(
 		preFilter = buildColumnarPreFilterSpec(cp.columnarFields, cp.filterExpr, fastFilter, cp.opts.NullSemantics, workers, false)
 	}
 	scanOpts := collections.ColumnarBatchScanOptions{
-		EnforceRLS: true,
+		EnforceRLS:                    true,
 		Workers:                       workers,
 		ZonePredicates:                zonePreds,
 		FilterOnlyColumns:             filterOnlyCols,

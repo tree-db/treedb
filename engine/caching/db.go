@@ -11943,22 +11943,22 @@ type DB struct {
 	wg                         sync.WaitGroup
 	releasePoolPressureSampler func()
 
-	autoCheckpointOnceCh        chan struct{}
-	autoCheckpointWriteCh       chan struct{}
-	autoCheckpointResampleCh    chan struct{}
-	autoCheckpointWakeCh        chan struct{}
-	nativeGenerationFlushCh     chan struct{}
-	nativeReservationFlushCh    chan struct{}
-	autoCheckpointOn            atomic.Bool
-	autoCheckpointTimersArmed   atomic.Bool
-	autoCheckpointIdlePending   atomic.Bool
+	autoCheckpointOnceCh           chan struct{}
+	autoCheckpointWriteCh          chan struct{}
+	autoCheckpointResampleCh       chan struct{}
+	autoCheckpointWakeCh           chan struct{}
+	nativeGenerationFlushCh        chan struct{}
+	nativeReservationFlushCh       chan struct{}
+	autoCheckpointOn               atomic.Bool
+	autoCheckpointTimersArmed      atomic.Bool
+	autoCheckpointIdlePending      atomic.Bool
 	autoCheckpointMu               sync.Mutex
 	autoCheckpointWorkerConfigured bool
 	autoCheckpointWorkerRunning    bool
 	autoCheckpointWorkerClosed     bool
 	autoCheckpointWorkerIdleDur    time.Duration
-	cowPressureDrainOn          atomic.Bool
-	autoCheckpointBytesFn       atomic.Pointer[autoCheckpointBytesHookBox]
+	cowPressureDrainOn             atomic.Bool
+	autoCheckpointBytesFn          atomic.Pointer[autoCheckpointBytesHookBox]
 	// autoCheckpointSizeArmed gates the maxWALBytes size-triggered checkpoint.
 	// It is normally re-armed after reclaimable WAL bytes fall below
 	// maxWALBytes/2. A successful pass that leaves reclaimable bytes above the

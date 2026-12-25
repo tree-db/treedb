@@ -2323,7 +2323,7 @@ func (cp *CompiledPlan) execColumnarDictKeyPartitionedCountDistinct(
 	// codes are hashed on demand via sc.ensureCodeHash / xxh3.Hash.
 	populateDictHashes := wantPopulateDictHashes(dictDistinctPartWantPopulateDictHashes(hasFastFilter, p.keySlots, fastFilter))
 	scanOpts := collections.ColumnarBatchScanOptions{
-		EnforceRLS: true,
+		EnforceRLS:                    true,
 		Workers:                       workers,
 		ZonePredicates:                zonePreds,
 		FilterOnlyColumns:             filterOnlyCols,

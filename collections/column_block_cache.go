@@ -30,7 +30,7 @@ const (
 	// GOMEMLIMIT-trimmed via maybeTrimForMemoryLimit, and overridable via
 	// TREEDB_COLUMN_BLOCK_CACHE_MB.
 	defaultColumnBlockCacheMaxBytes64 int64 = 1536 << 20 // 1.5 GiB on 64-bit
-	defaultColumnBlockCacheMaxBytes32 int64 = 64 << 20  // 64 MiB on 32-bit
+	defaultColumnBlockCacheMaxBytes32 int64 = 64 << 20   // 64 MiB on 32-bit
 
 	columnBlockCacheEntryOverheadBytes   int64 = 128
 	columnBlockCacheGranuleOverheadBytes int64 = int64(unsafe.Sizeof(columnBlockCachedGranule{}))

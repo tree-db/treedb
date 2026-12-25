@@ -387,7 +387,7 @@ func TestUpdateFromValuesPKFastPath(t *testing.T) {
 	})
 }
 
-func mustIntValForTest(v int64) query.Value { return query.Int64Value(v) }
+func mustIntValForTest(v int64) query.Value   { return query.Int64Value(v) }
 func queryOptionsForTest() query.QueryOptions { return query.QueryOptions{} }
 
 func BenchmarkUpdateFromValuesPKFastPath(b *testing.B) {

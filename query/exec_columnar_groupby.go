@@ -3874,7 +3874,7 @@ func (cp *CompiledPlan) execColumnarPairHashCountDistinct(
 	usePreFilterGranule := preFilter != nil
 	useZeroCopyGranules := preFilter == nil
 	scanOpts := collections.ColumnarBatchScanOptions{
-		EnforceRLS: true,
+		EnforceRLS:                    true,
 		Workers:                       workers,
 		ZonePredicates:                zonePreds,
 		FilterOnlyColumns:             filterOnlyCols,

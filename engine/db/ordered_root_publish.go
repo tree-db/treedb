@@ -3261,7 +3261,7 @@ func (db *DB) publishOrderedRootDeltaGroupWithSystemDeltaBuilderWithMaintenanceP
 	var retired []uint64
 	var merged adaptive.Metrics
 	var touchedValueLogSegments []uint32
-	trackValueLogRefs := commandWALIntent == nil && !storageMaintenance
+	trackValueLogRefs := true
 	var vlogRefDelta *valueLogRefDelta
 	exactValueLogRefDelta := trackValueLogRefs
 	var ptrCollectors []*pendingValueLogAppendPtrCollectingIterator

@@ -3237,6 +3237,10 @@ func TestCompactStorageLeafPackMultiPassReusesLiveScan(t *testing.T) {
 func TestCompactStorageLeafPackMultiPassRescansAfterForegroundCommit(t *testing.T) {
 	requireLeafGenerationPackPromotionSupport(t)
 	d, leafLog, _ := openLeafGenerationPackTestDB(t)
+	// Isolate compactLeafPackPlanState carry invalidation from
+	// leafGenerationLedger, which otherwise stays valid across pack + same-root
+	// ForceCommit without rescanning.
+	disableLeafGenerationLedgerForTest(t, d)
 
 	writeLeafGenerationKeys(t, d, "left", 2048, 'a')
 	if err := leafLog.rotateLeaf(); err != nil {

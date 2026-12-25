@@ -158,6 +158,7 @@ type valueLogRefDelta struct {
 	leafPtrsExact                               bool
 	leafPtrsMultiRoot                           bool
 	leafPtrsOrderedGroupVerified                bool
+	leafPtrsPackVerified                        bool
 	leafRawIndexID, leafRawInput, leafRawOutput uint64
 	leafAddedPtrs                               []page.LeafLogPtr
 	leafRetiredPtrs                             []page.LeafLogPtr
@@ -234,6 +235,7 @@ func (d *valueLogRefDelta) resetForReuse() {
 	d.leafPtrsExact = false
 	d.leafPtrsMultiRoot = false
 	d.leafPtrsOrderedGroupVerified = false
+	d.leafPtrsPackVerified = false
 	d.leafRawIndexID, d.leafRawInput, d.leafRawOutput = 0, 0, 0
 	if cap(d.leafAddedPtrs) > valueLogRefDeltaPoolMaxRetainedEntries {
 		d.leafAddedPtrs = nil
@@ -1439,6 +1441,64 @@ func (db *DB) scanValueLogRefCountsOwnedWithBasis(ctx context.Context) (valueLog
 func (db *DB) referencedValueLogSegmentsForRecoverableRootSet(ctx context.Context, roots *RecoverableRootSet) (map[uint32]struct{}, error) {
 	referenced, _, _, err := db.referencedValueLogSegmentsAndVisibleCountsForRecoverableRootSet(ctx, roots, false)
 	return referenced, err
+}
+
+func (db *DB) referencedValueLogSegmentsForObservedGC(ctx context.Context, roots *RecoverableRootSet) (map[uint32]struct{}, error) {
+	if db != nil && db.indexOuterLeavesInValueLog && roots != nil {
+		if ledger := db.existingValueLogSegmentLedger(); ledger != nil && ledger.isValid() {
+			captured := roots.Roots()
+			if len(captured) > 0 {
+				baseRoot := captured[0]
+				for _, root := range captured[1:] {
+					if root.Visible && (!baseRoot.Visible || root.CommitSeq > baseRoot.CommitSeq) {
+						baseRoot = root
+					}
+				}
+				if snap := roots.AcquireSnapshotForRoot(baseRoot); snap != nil {
+					basis, haveBasis := captureValueLogSegmentLedgerBasis(snap)
+					allMatchVisible := haveBasis && recoverableRootsMatchSnapshotVisible(roots, snap.state)
+					futureRecoverable := false
+					var minRecSeq uint64
+					if haveBasis {
+						for _, r := range captured {
+							if r.CommitSeq > basis.commitSeq {
+								futureRecoverable = true
+								break
+							}
+							if !allMatchVisible {
+								if r.CommitSeq == 0 {
+									minRecSeq = 0
+									break
+								}
+								if minRecSeq == 0 || r.CommitSeq < minRecSeq {
+									minRecSeq = r.CommitSeq
+								}
+							}
+						}
+					}
+					var vlogSet *valuelog.Set
+					if snap.state != nil {
+						vlogSet = snap.state.ValueLogSet
+					}
+					var (
+						rec map[uint32]struct{}
+						ok  bool
+					)
+					if haveBasis && !futureRecoverable {
+						_, rec, ok = ledger.lookupGCLiveAndRecoverable(db, basis, vlogSet, minRecSeq, allMatchVisible, true)
+					}
+					closeErr := snap.Close()
+					if closeErr != nil {
+						return nil, closeErr
+					}
+					if ok {
+						return rec, nil
+					}
+				}
+			}
+		}
+	}
+	return db.referencedValueLogSegmentsForRecoverableRootSet(ctx, roots)
 }
 
 func (db *DB) referencedValueLogSegmentsAndVisibleCountsForRecoverableRootSet(ctx context.Context, roots *RecoverableRootSet, countVisible bool) (map[uint32]struct{}, valueLogRefCounts, valueLogRefScanBasis, error) {

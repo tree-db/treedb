@@ -185,6 +185,7 @@ func e7MustPointerMemtable(t *testing.T, entries []struct {
 }
 
 func TestLeafGenerationLedger_RemainsValidAcrossPackVlogRewriteAndStorageMaintenance(t *testing.T) {
+	requireLeafGenerationPackPromotionSupport(t)
 	ctx := context.Background()
 	d, leafLog, dir := e7OpenPackAndVlogTestDB(t)
 

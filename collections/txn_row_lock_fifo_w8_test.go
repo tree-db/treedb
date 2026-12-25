@@ -1028,6 +1028,104 @@ func TestW8_TailStall_RowLockDeadlockThroughQueuedWaiters(t *testing.T) {
 			t.Fatalf("totalLocks = %d, want 0", got)
 		}
 	})
+
+	t.Run("exclusive_barrier_cancel_restores_holder_edge_behind_share_waiter", func(t *testing.T) {
+		tbl := &txnRowLockTable{}
+		k1 := txnKeyID{collection: "dl", docID: "eb1"}
+		k2 := txnKeyID{collection: "dl", docID: "eb2"}
+
+		tx0 := &Transaction{}
+		tx1 := &Transaction{}
+		tx2 := &Transaction{}
+		tx3 := &Transaction{}
+
+		// tx0 holds k1(Share); tx3 holds k2(Update).
+		if acq, _, _, _ := tbl.tryAcquireCore(k1, tx0, RowLockModeShare, true); !acq {
+			t.Fatalf("tx0 k1 Share failed")
+		}
+		if acq, _, _, _ := tbl.tryAcquireCore(k2, tx3, RowLockModeUpdate, true); !acq {
+			t.Fatalf("tx3 k2 Update failed")
+		}
+		// Queue on k1: [tx1(U), tx2(S), tx3(U)].
+		// Because tx1(U) is an exclusive barrier, tx3 initially records [tx2, tx1] (omitting tx0).
+		if acq, _, dl, _ := tbl.tryAcquireCore(k1, tx1, RowLockModeUpdate, true); acq || dl {
+			t.Fatalf("tx1 k1 Update = (%v, %v), want blocked", acq, dl)
+		}
+		if acq, _, dl, _ := tbl.tryAcquireCore(k1, tx2, RowLockModeShare, true); acq || dl {
+			t.Fatalf("tx2 k1 Share = (%v, %v), want blocked", acq, dl)
+		}
+		if acq, _, dl, _ := tbl.tryAcquireCore(k1, tx3, RowLockModeUpdate, true); acq || dl {
+			t.Fatalf("tx3 k1 Update = (%v, %v), want blocked", acq, dl)
+		}
+
+		// Cancel barrier tx1: tx2 wakes (compatible with tx0), and tx3 MUST have
+		// its wait-for edges recomputed to include holder tx0 (not just [tx2]).
+		tbl.clearWait(tx1)
+
+		// Now tx0 requests k2(Update) held by tx3 -> MUST immediately detect tx0 -> tx3 -> tx0!
+		if acq, _, dl, _ := tbl.tryAcquireCore(k2, tx0, RowLockModeUpdate, true); acq || !dl {
+			t.Fatalf("tx0 k2 after barrier tx1 cancel = (acq=%v, dl=%v), want (false, true) deadlock", acq, dl)
+		}
+
+		tbl.clearWait(tx2)
+		tbl.clearWait(tx3)
+		tbl.releaseOne(tx0, k1)
+		tbl.releaseOne(tx3, k2)
+		if got := tbl.totalLocks(); got != 0 {
+			t.Fatalf("totalLocks = %d, want 0", got)
+		}
+	})
+
+	t.Run("front_upgrade_rewires_woken_share_waiter_edge_immediately", func(t *testing.T) {
+		tbl := &txnRowLockTable{}
+		k1 := txnKeyID{collection: "dl", docID: "fw1"}
+		k2 := txnKeyID{collection: "dl", docID: "fw2"}
+
+		txUpgrade := &Transaction{}
+		txHolder := &Transaction{}
+		txShareWaiter := &Transaction{}
+		txPrevExcl := &Transaction{}
+
+		// txUpgrade and txHolder hold k1(Share); txShareWaiter holds k2(Update).
+		if acq, _, _, _ := tbl.tryAcquireCore(k1, txUpgrade, RowLockModeShare, true); !acq {
+			t.Fatalf("txUpgrade k1 Share failed")
+		}
+		if acq, _, _, _ := tbl.tryAcquireCore(k1, txHolder, RowLockModeShare, true); !acq {
+			t.Fatalf("txHolder k1 Share failed")
+		}
+		if acq, _, _, _ := tbl.tryAcquireCore(k2, txShareWaiter, RowLockModeUpdate, true); !acq {
+			t.Fatalf("txShareWaiter k2 Update failed")
+		}
+		// Enqueue [txPrevExcl(U), txShareWaiter(S)], then cancel txPrevExcl so txShareWaiter
+		// is woken with an empty t.waiting entry while still in entry's queue.
+		if acq, _, dl, _ := tbl.tryAcquireCore(k1, txPrevExcl, RowLockModeUpdate, true); acq || dl {
+			t.Fatalf("txPrevExcl k1 Update failed to queue")
+		}
+		if acq, _, dl, _ := tbl.tryAcquireCore(k1, txShareWaiter, RowLockModeShare, true); acq || dl {
+			t.Fatalf("txShareWaiter k1 Share failed to queue")
+		}
+		tbl.clearWait(txPrevExcl)
+
+		// txUpgrade jumps in front of woken txShareWaiter -> must immediately rewire
+		// t.waiting[txShareWaiter] = [txUpgrade].
+		if acq, _, dl, _ := tbl.tryAcquireCore(k1, txUpgrade, RowLockModeUpdate, true); acq || dl {
+			t.Fatalf("txUpgrade k1 upgrade = (%v, %v), want blocked on txHolder", acq, dl)
+		}
+		// Before txShareWaiter even retries, txHolder requests k2(Update) held by txShareWaiter:
+		// cycle txHolder -> txShareWaiter -> txUpgrade -> txHolder MUST be detected immediately!
+		if acq, _, dl, _ := tbl.tryAcquireCore(k2, txHolder, RowLockModeUpdate, true); acq || !dl {
+			t.Fatalf("txHolder k2 after front upgrade rewire = (acq=%v, dl=%v), want (false, true) deadlock", acq, dl)
+		}
+
+		tbl.clearWait(txUpgrade)
+		tbl.clearWait(txShareWaiter)
+		tbl.releaseOne(txUpgrade, k1)
+		tbl.releaseOne(txHolder, k1)
+		tbl.releaseOne(txShareWaiter, k2)
+		if got := tbl.totalLocks(); got != 0 {
+			t.Fatalf("totalLocks = %d, want 0", got)
+		}
+	})
 }
 
 func TestW8_TailStall_RowLockNowaitAndSkipLocked(t *testing.T) {

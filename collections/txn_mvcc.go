@@ -1123,6 +1123,7 @@ func (t *txnRowLockTable) enqueueWaiterAndUnlock(
 			return false, nil, true, false
 		}
 		node := existing
+		insertedFront := false
 		if node == nil {
 			node = &txnRowLockQueueNode{
 				tx:            tx,
@@ -1132,6 +1133,7 @@ func (t *txnRowLockTable) enqueueWaiterAndUnlock(
 			}
 			if isUpgrade {
 				entry.enqueueFront(node)
+				insertedFront = node.next != nil
 			} else {
 				entry.enqueueTail(node)
 			}
@@ -1163,6 +1165,9 @@ func (t *txnRowLockTable) enqueueWaiterAndUnlock(
 			t.queuedCount.Add(1)
 		}
 		t.queued[tx] = txnRowLockQueued{key: key, shardIdx: shardIdx, node: node}
+		if insertedFront {
+			t.rewireAfterFrontInsertWhileWaitMuLocked(node, entry, key)
+		}
 		t.waitMu.Unlock()
 		s.mu.Unlock()
 		return false, waitCh, false, false
@@ -1171,6 +1176,7 @@ func (t *txnRowLockTable) enqueueWaiterAndUnlock(
 	// checkDeadlock == false: still track in t.queued so clearWait(tx) can
 	// unlink the node cleanly and never leave an orphaned entry pinned.
 	node := existing
+	insertedFront := false
 	if node == nil {
 		node = &txnRowLockQueueNode{
 			tx:   tx,
@@ -1179,6 +1185,7 @@ func (t *txnRowLockTable) enqueueWaiterAndUnlock(
 		}
 		if isUpgrade {
 			entry.enqueueFront(node)
+			insertedFront = node.next != nil
 		} else {
 			entry.enqueueTail(node)
 		}
@@ -1198,9 +1205,41 @@ func (t *txnRowLockTable) enqueueWaiterAndUnlock(
 		t.queuedCount.Add(1)
 	}
 	t.queued[tx] = txnRowLockQueued{key: key, shardIdx: shardIdx, node: node}
+	if insertedFront {
+		t.rewireAfterFrontInsertWhileWaitMuLocked(node, entry, key)
+	}
 	t.waitMu.Unlock()
 	s.mu.Unlock()
 	return false, waitCh, false, false
+}
+
+func (t *txnRowLockTable) rewireAfterFrontInsertWhileWaitMuLocked(front *txnRowLockQueueNode, entry *txnRowLockEntry, key txnKeyID) {
+	if front == nil || front.next == nil {
+		return
+	}
+	unheld := entry.isUnheld()
+	for n := front.next; n != nil; n = n.next {
+		if !n.checkDeadlock {
+			continue
+		}
+		cur, ok := t.waiting[n.tx]
+		if ok && cur.key != key {
+			continue
+		}
+		blockers := entry.collectBlockersForNodeLocked(n, unheld)
+		if len(blockers) > 0 {
+			if t.waiting == nil {
+				t.waiting = make(map[*Transaction]txnRowLockWaiter)
+			}
+			if !ok {
+				t.waiterCount.Add(1)
+			}
+			t.waiting[n.tx] = txnRowLockWaiter{key: key, mode: n.mode, holders: blockers}
+		}
+		if n.mode.isExclusive() && !n.woken {
+			break
+		}
+	}
 }
 
 func (t *txnRowLockTable) finishQueuedNodeLocked(tx *Transaction, key txnKeyID, grantedMode RowLockMode) {
@@ -1235,6 +1274,7 @@ func (t *txnRowLockTable) unlinkAndRewireWhileWaitMuLocked(tx *Transaction, node
 		t.pruneWaiterHolderWhileWaitMuLocked(tx, key, RowLockModeNone)
 	}
 	if entry.waitHead != nil {
+		unlinkedBarrier := node != nil && node.mode.isExclusive() && node.checkDeadlock
 		headCanProceed := entry.canWaitHeadProceed()
 		unheld := entry.isUnheld()
 		leadingShareOpen := headCanProceed && !entry.waitHead.mode.isExclusive() && !entry.hasExclusiveHolder()
@@ -1251,7 +1291,8 @@ func (t *txnRowLockTable) unlinkAndRewireWhileWaitMuLocked(tx *Transaction, node
 			if !n.checkDeadlock {
 				continue
 			}
-			if _, ok := t.waiting[n.tx]; ok {
+			cur, ok := t.waiting[n.tx]
+			if ok && (!unlinkedBarrier || cur.key != key) {
 				continue
 			}
 			blockers := entry.collectBlockersForNodeLocked(n, unheld)
@@ -1259,8 +1300,13 @@ func (t *txnRowLockTable) unlinkAndRewireWhileWaitMuLocked(tx *Transaction, node
 				if t.waiting == nil {
 					t.waiting = make(map[*Transaction]txnRowLockWaiter)
 				}
+				if !ok {
+					t.waiterCount.Add(1)
+				}
 				t.waiting[n.tx] = txnRowLockWaiter{key: key, mode: n.mode, holders: blockers}
-				t.waiterCount.Add(1)
+			} else if ok {
+				delete(t.waiting, n.tx)
+				t.waiterCount.Add(-1)
 			}
 		}
 	}
@@ -1571,10 +1617,10 @@ func (t *txnRowLockTable) clearWait(tx *Transaction) {
 		if cur, ok := t.queued[tx]; ok && cur.node == q.node {
 			delete(t.queued, tx)
 			t.queuedCount.Add(-1)
-		}
-		if w, ok := t.waiting[tx]; ok && w.key == q.key {
-			delete(t.waiting, tx)
-			t.waiterCount.Add(-1)
+			if w, ok := t.waiting[tx]; ok && w.key == q.key {
+				delete(t.waiting, tx)
+				t.waiterCount.Add(-1)
+			}
 		}
 		t.waitMu.Unlock()
 		return
@@ -1586,10 +1632,10 @@ func (t *txnRowLockTable) clearWait(tx *Transaction) {
 		if cur, ok := t.queued[tx]; ok && cur.node == q.node {
 			delete(t.queued, tx)
 			t.queuedCount.Add(-1)
-		}
-		if w, ok := t.waiting[tx]; ok && w.key == q.key {
-			delete(t.waiting, tx)
-			t.waiterCount.Add(-1)
+			if w, ok := t.waiting[tx]; ok && w.key == q.key {
+				delete(t.waiting, tx)
+				t.waiterCount.Add(-1)
+			}
 		}
 		t.waitMu.Unlock()
 		return
@@ -5037,9 +5083,6 @@ func (tx *Transaction) acquireRebaseLocksForCommitLocked(ctx context.Context) er
 					return ErrTxnConflict
 				}
 				if got {
-					if waited {
-						tbl.clearWait(tx)
-					}
 					prev, existed := tx.rowLocks[k]
 					acquired = append(acquired, acquiredUndo{key: k, prev: prev, existed: existed})
 					if tx.rowLocks == nil {

@@ -1640,11 +1640,14 @@ func TestW6C5PrepareNativeMultiPrimaryPartialRetirementRefundsImmediately(t *tes
 		t.Fatalf("expected next1.refund.lease to be *nativeDualPrimaryLeaseSlice, got %T", next1.refund.lease)
 	}
 	batch := engineSlice.parent
-	leaseHeaderCharge := memtable.COWAllocationCharge(uint64(unsafe.Sizeof(memtable.COWExternalLease{})))
+	leaseHeaderCharge := uint64(0)
+	batch.mu.Lock()
+	if batch.lease != &batch.leaseStorage {
+		leaseHeaderCharge = memtable.COWAllocationCharge(uint64(unsafe.Sizeof(memtable.COWExternalLease{})))
+	}
 
 	// 1. Unused map reserve and temporary intermediate map copies must already
 	//    be shrunk before prepareNativeCollectionChanges returns.
-	batch.mu.Lock()
 	if batch.preparing || batch.structRemaining != 0 || batch.mapRemaining != 0 {
 		batch.mu.Unlock()
 		t.Fatalf("batch still holds unassigned reserve after prepare: preparing=%t structRem=%d mapRem=%d",

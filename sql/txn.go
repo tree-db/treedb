@@ -3376,6 +3376,88 @@ func encodeRowSchemaValuesForTxPooled(schema *collections.RowSchema, rows [][]co
 	return encodeRowSchemaValuesFastPooled(schema, rows, format)
 }
 
+// sqlReadCommittedDeltaRebaseBatchHits counts multi-row READ COMMITTED UPDATE
+// statements staged via Transaction.StageReadCommittedRebaseBatchReadOnly.
+var sqlReadCommittedDeltaRebaseBatchHits atomic.Int64
+
+type sqlRCRebaseBatchState struct {
+	rebaseCtx       context.Context
+	mgr             *collections.CollectionManager
+	col             *collections.Collection
+	schema          *collections.RowSchema
+	tx              *collections.Transaction
+	tableName       string
+	targetIDs       [][]byte
+	single          []compiledUpdateOp
+	perRow          [][]compiledUpdateOp
+	format          collections.DocumentFormat
+	ownStmtMat      bool
+	hasDomainInc    bool
+	hasNarrowIntInc bool
+	hasChecks       bool
+}
+
+func (s *sqlRCRebaseBatchState) apply(
+	id []byte,
+	rowOps []compiledUpdateOp,
+	rowNarrow bool,
+	docBytes []byte,
+	activeMat *collections.StoredDocumentJSONMaterializer,
+	activeProj *collections.RowFieldProjector,
+	activeProjPaths []string,
+) ([]byte, bool, error) {
+	repl, patchedJSON, chg, pErr := patchDocBytesWithGeneratedColsMatProj(s.rebaseCtx, s.mgr, s.col, s.schema, s.tableName, id, s.format, docBytes, nil, false, rowOps, activeMat, activeProj, activeProjPaths)
+	if pErr != nil {
+		var se *SQLStateError
+		if !errors.As(pErr, &se) && (errors.Is(pErr, collections.ErrBSONIncOverflow) || strings.Contains(strings.ToLower(pErr.Error()), "overflow")) {
+			return nil, false, schemaErr("22003", "%s", pErr.Error())
+		}
+		return nil, false, pErr
+	}
+	if !chg {
+		return nil, false, nil
+	}
+	if s.hasDomainInc {
+		if dErr := validateDomainIncOpsOnTxDoc(s.rebaseCtx, s.mgr, s.col, s.schema, s.tableName, id, s.format, repl, patchedJSON, rowOps); dErr != nil {
+			return nil, false, dErr
+		}
+	}
+	if rowNarrow || s.hasChecks {
+		nt, tErr := extractSchemaTupleFromTxDoc(s.col, s.format, repl, patchedJSON, len(patchedJSON) > 0, id, s.schema)
+		if tErr != nil {
+			return nil, false, tErr
+		}
+		if rowNarrow {
+			if wErr := checkSignedIntWidthBounds(rowOps, s.schema, nt); wErr != nil {
+				return nil, false, wErr
+			}
+		}
+		if s.hasChecks {
+			if cErr := validateCheckConstraintsOnTupleContext(s.rebaseCtx, s.tableName, s.schema, nt); cErr != nil {
+				return nil, false, cErr
+			}
+		}
+	}
+	return repl, true, nil
+}
+
+func (s *sqlRCRebaseBatchState) applyCommitRebase(idx int, docBytes []byte) ([]byte, bool, error) {
+	var activeMat *collections.StoredDocumentJSONMaterializer
+	if !s.ownStmtMat {
+		activeMat = lookupCachedTxMaterializer(s.tx, s.col)
+		if activeMat != nil {
+			txMaterializerReuseHits.Add(1)
+		}
+	}
+	id := s.targetIDs[idx]
+	rowOps := s.single
+	if s.perRow != nil {
+		rowOps = s.perRow[idx]
+	}
+	rowNarrow := s.hasNarrowIntInc && (s.single != nil || opsHaveNarrowSignedIntInc(rowOps))
+	return s.apply(id, rowOps, rowNarrow, docBytes, activeMat, nil, nil)
+}
+
 func execUpdateInTx(
 	ctx context.Context,
 	conn *sqlConn,
@@ -3544,6 +3626,74 @@ func execUpdateInTx(
 				tx.ReserveStagedWrites(stmt.Table, len(targetIDs))
 			}
 			seenMatReplace := txMatReplaceCount.Load()
+			if len(targetIDs) > 1 {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+				batchState := &sqlRCRebaseBatchState{
+					rebaseCtx:       rebaseCtx,
+					mgr:             mgr,
+					col:             col,
+					schema:          schema,
+					tx:              tx,
+					tableName:       stmt.Table,
+					targetIDs:       targetIDs,
+					single:          single,
+					perRow:          perRow,
+					format:          format,
+					ownStmtMat:      ownStmtMat,
+					hasDomainInc:    hasDomainInc,
+					hasNarrowIntInc: hasNarrowIntInc,
+					hasChecks:       hasChecks,
+				}
+				var stagedTbl map[string][]byte
+				if format == collections.DocumentFormatTemplateV1 && *stagedTemplateJSON != nil {
+					stagedTbl = (*stagedTemplateJSON)[stmt.Table]
+				}
+				matched, sErr := tx.StageReadCommittedRebaseBatchReadOnly(
+					stmt.Table,
+					targetIDs,
+					func(i int, docBytes []byte) ([]byte, bool, error) {
+						if err := ctx.Err(); err != nil {
+							return nil, false, err
+						}
+						if !ownStmtMat && stmtMat != nil {
+							if curReplace := txMatReplaceCount.Load(); curReplace != seenMatReplace {
+								seenMatReplace = curReplace
+								if refreshedMat := lookupCachedTxMaterializer(tx, col); refreshedMat != nil {
+									stmtMat = refreshedMat
+								}
+							}
+						}
+						id := targetIDs[i]
+						rowOps := single
+						if perRow != nil {
+							rowOps = perRow[i]
+						}
+						rowNarrow := hasNarrowIntInc && (single != nil || opsHaveNarrowSignedIntInc(rowOps))
+						repl, chg, err := batchState.apply(id, rowOps, rowNarrow, docBytes, stmtMat, stmtProj, incPaths)
+						if err != nil {
+							return nil, false, err
+						}
+						if chg && stagedTbl != nil {
+							delete(stagedTbl, string(id))
+						}
+						return repl, chg, nil
+					},
+					func(i int) collections.TxnReadCommittedRebaseFunc {
+						idx := i
+						return func(docBytes []byte) ([]byte, bool, error) {
+							return batchState.applyCommitRebase(idx, docBytes)
+						}
+					},
+				)
+				if sErr != nil {
+					return sErr
+				}
+				affected = int64(matched)
+				sqlReadCommittedDeltaRebaseBatchHits.Add(1)
+				return nil
+			}
 			for i, rawID := range targetIDs {
 				if err := ctx.Err(); err != nil {
 					return err

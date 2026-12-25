@@ -371,6 +371,7 @@ func vacuumCollectCollectionEntriesFromRootWithLimits(ctx context.Context, p *pa
 		}); !hasSession {
 			iterReader = newValueReader(iterReader)
 		}
+		iterReader = withReadAheadCacheAdmission(iterReader)
 	}
 	// Defer allocating the descriptor ReadAheadWindow (and optional
 	// snapshotFrame) until the first pointer-backed descriptor passes budget

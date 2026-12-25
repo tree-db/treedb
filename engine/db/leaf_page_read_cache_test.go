@@ -1994,20 +1994,59 @@ func TestDB_OuterLeafCOWOverwriteRetiresSupersededCacheSlots(t *testing.T) {
 	}
 }
 
-func TestCachedLeafPageReader_ReadUnsafeViewAdaptiveOnlyAndDeadlockFreeUnderWriteCollision(t *testing.T) {
+func TestCachedLeafPageReader_ReadUnsafeViewImmediateAndAdaptiveDeadlockFreeUnderWriteCollision(t *testing.T) {
 	leaf := make([]byte, page.PageSize)
 	for i := range leaf {
 		leaf[i] = byte(i)
 	}
 	ptr := page.LeafLogPtr{FileID: 7, Offset: 4096}
 
-	t.Run("immediate_policy_declines_zero_copy_view", func(t *testing.T) {
+	t.Run("immediate_policy_zero_alloc_and_deadlock_free_under_same_bucket_writes", func(t *testing.T) {
+		cache := newLeafPageReadCacheWithWriteAdmission(4, LeafPageReadCacheWriteAdmissionImmediate)
+		cache.store(ptr, leaf)
+		reader := newCachedLeafPageReader(cache, nil)
+
+		data, lease, ok, err := reader.ReadUnsafeView(ptr.ValuePtr())
+		if err != nil || !ok || lease == nil {
+			t.Fatalf("immediate policy ReadUnsafeView=(%v, %v, %t, %v), want hit", data != nil, lease != nil, ok, err)
+		}
+		if !bytes.Equal(data, leaf) {
+			lease.ReleaseLeafLogPageView()
+			t.Fatal("ReadUnsafeView returned mismatched bytes")
+		}
+
+		// With only 1 bucket (4 ways), concurrent storeWrite calls collide in the
+		// exact same bucket and must skip non-blockingly via TryLock rather than
+		// deadlocking against the held view lease.
+		other := make([]byte, page.PageSize)
+		for i := uint64(1); i <= 16; i++ {
+			cache.storeWrite(page.LeafLogPtr{FileID: 7, Offset: 4096 * (i + 1)}, other)
+		}
+		lease.ReleaseLeafLogPageView()
+
+		// Verify 0 allocs/op on warm immediate ReadUnsafeView hits.
+		cache.store(ptr, leaf)
+		vptr := ptr.ValuePtr()
+		allocs := testing.AllocsPerRun(50, func() {
+			d, l, hit, readErr := reader.ReadUnsafeView(vptr)
+			if readErr != nil || !hit || l == nil || len(d) != page.PageSize {
+				t.Fatalf("unexpected ReadUnsafeView result: hit=%t err=%v", hit, readErr)
+			}
+			l.ReleaseLeafLogPageView()
+		})
+		if allocs != 0 {
+			t.Fatalf("ReadUnsafeView allocs/op=%v, want 0", allocs)
+		}
+	})
+
+	t.Run("disabled_cache_declines_zero_copy_view", func(t *testing.T) {
 		cache := newLeafPageReadCacheWithWriteAdmission(16, LeafPageReadCacheWriteAdmissionImmediate)
 		cache.store(ptr, leaf)
+		cache.disabled.Store(true)
 		reader := newCachedLeafPageReader(cache, nil)
 		data, lease, ok, err := reader.ReadUnsafeView(ptr.ValuePtr())
 		if err != nil || ok || lease != nil || data != nil {
-			t.Fatalf("immediate policy ReadUnsafeView=(%v, %v, %t, %v), want miss", data != nil, lease != nil, ok, err)
+			t.Fatalf("disabled cache ReadUnsafeView=(%v, %v, %t, %v), want miss", data != nil, lease != nil, ok, err)
 		}
 	})
 

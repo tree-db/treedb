@@ -179,6 +179,12 @@ func (db *DB) CompactStorage(ctx context.Context, opts CompactStorageOptions) (C
 		}
 	}
 	finishValueLogFence := func() {}
+	fenceActive := false
+	defer func() {
+		if fenceActive {
+			finishValueLogFence()
+		}
+	}()
 	var preReclaimedSegments int
 	var preReclaimedBytes int64
 	var preReclaimedPendingSegments int
@@ -222,6 +228,7 @@ func (db *DB) CompactStorage(ctx context.Context, opts CompactStorageOptions) (C
 		if err != nil {
 			return out, err
 		}
+		fenceActive = true
 		start := time.Now()
 		pruned, err := db.cached.PruneRetainedValueLogsForMaintenanceWithProgress(ctx)
 		if pruned {
@@ -234,20 +241,12 @@ func (db *DB) CompactStorage(ctx context.Context, opts CompactStorageOptions) (C
 			})
 		}
 		if err != nil {
-			finishValueLogFence()
 			return out, err
 		}
 		if err := db.backend.RefreshValueLogSet(); err != nil {
-			finishValueLogFence()
 			return out, err
 		}
 	}
-	fenceActive := true
-	defer func() {
-		if fenceActive {
-			finishValueLogFence()
-		}
-	}()
 	var stats treedbdb.CompactStorageStats
 	if db.cached != nil && db.cached.COWMode() {
 		stats, err = db.cached.CompactStorage(ctx, treedbdb.CompactStorageOptions(opts), nil)

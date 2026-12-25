@@ -2121,22 +2121,72 @@ func normalizeRewriteCompetitionStream(intent compresspolicy.Intent, stream comp
 	return intent, stream
 }
 
-func sealedRewriteDecisionPolicyKey(intent compresspolicy.Intent, stream compresspolicy.StreamClass) uint32 {
+func sealedRewriteDecisionCacheKey(intent compresspolicy.Intent, stream compresspolicy.StreamClass) (uint32, bool) {
 	intent, stream = normalizeRewriteCompetitionStream(intent, stream)
-	baseKey := uint32(compresspolicy.PromotionCacheKey(intent)) & 0x1FFF
-	obj := uint32(rewriteCompetitionObjective(intent)) & 0x3
-	goal := uint32(intent.Goal) & 0x7
-	pointRead := uint32(0)
-	if intent.Goal == compresspolicy.GoalReadLatency ||
-		intent.Tier == compresspolicy.TierGen0HotValue ||
-		intent.Access == compresspolicy.AccessPointRead {
-		pointRead = 1
+	if !intent.Goal.Valid() || !intent.BalanceProfile.Valid() {
+		return 0, false
 	}
-	return baseKey |
-		((uint32(stream) & 0x3) << 13) |
-		(obj << 15) |
-		(goal << 17) |
-		(pointRead << 20)
+	if intent.Tier > compresspolicy.TierColdCompact ||
+		stream > compresspolicy.StreamColumn ||
+		intent.Access > compresspolicy.AccessSequentialScan ||
+		intent.Durability > compresspolicy.DurabilityStrictFsync {
+		return 0, false
+	}
+	if intent.CalibrationMode != compresspolicy.CalibrationLiveEWMA &&
+		intent.CalibrationMode != compresspolicy.CalibrationDeterministicPriors {
+		return 0, false
+	}
+	if intent.ObjectiveOverrides != (compresspolicy.BalanceObjectiveOverrides{}) ||
+		intent.Registry != nil ||
+		intent.Calibrator != nil {
+		return 0, false
+	}
+	ov := intent.Override
+	if ov.DisableCOWDictLZ4 ||
+		ov.DisableGenerational ||
+		ov.AllowOuterLeafZSTD ||
+		ov.DisableLeafHotMinLZ ||
+		ov.HotValueLogMinLZ {
+		return 0, false
+	}
+	if ov.HasAutoPolicy && ov.AutoPolicy != compresspolicy.AutoPolicyBalanced {
+		return 0, false
+	}
+	modeBlockBit := uint32(0)
+	if ov.HasMode {
+		switch ov.Mode {
+		case compresspolicy.ModeDefault, compresspolicy.ModeAuto:
+		case compresspolicy.ModeBlock:
+			modeBlockBit = 1
+		default:
+			// ModeDict, ModeOff (handled before cache), or unknown custom modes
+			// fail closed rather than aliasing standard block/auto decisions.
+			return 0, false
+		}
+	}
+	hasCodecBit := uint32(0)
+	codecBits := uint32(0)
+	if ov.HasBlockCodec {
+		if ov.BlockCodec > valuelog.BlockCodecMinLZ {
+			return 0, false
+		}
+		hasCodecBit = 1
+		codecBits = uint32(ov.BlockCodec) & 0x7
+	}
+	overridePin := modeBlockBit | (hasCodecBit << 1) | (codecBits << 2)
+	calDetBit := uint32(0)
+	if intent.CalibrationMode == compresspolicy.CalibrationDeterministicPriors {
+		calDetBit = 1
+	}
+	key := (uint32(intent.Tier) & 0x7) |
+		((uint32(stream) & 0x3) << 3) |
+		((uint32(intent.Goal) & 0x7) << 5) |
+		((uint32(intent.BalanceProfile) & 0x7) << 8) |
+		((uint32(intent.Access) & 0x3) << 11) |
+		((uint32(intent.Durability) & 0x3) << 13) |
+		((overridePin & 0x1F) << 15) |
+		(calDetBit << 20)
+	return key & valuelog.SealedRewritePolicyKeyMask, true
 }
 
 func buildSealedRewriteDecision(policyKey uint32, rwDec RewriteCompetitionDecision, probed bool) valuelog.SealedRewriteDecision {
@@ -2227,6 +2277,7 @@ func rewriteCompetitionDecisionFromSealedCache(
 	}
 	winnerLabel := winnerID.Name()
 	skipLabel := "none"
+	holdoffActive := false
 	switch cached.CounterMode {
 	case sealedRewriteCounterModeKeepIncumbent:
 		winnerLabel = "keep"
@@ -2237,7 +2288,14 @@ func rewriteCompetitionDecisionFromSealedCache(
 		}
 	case sealedRewriteCounterModeRawNoBeneficial:
 		winnerLabel = "raw"
-		skipLabel = "no_beneficial_candidate"
+		if cached.Incompressible &&
+			intent.BalanceProfile == compresspolicy.BalanceAuto &&
+			intent.ObjectiveOverrides == (compresspolicy.BalanceObjectiveOverrides{}) {
+			skipLabel = "incompressible"
+			holdoffActive = true
+		} else {
+			skipLabel = "no_beneficial_candidate"
+		}
 	case sealedRewriteCounterModeWinnerWithinHysteresis:
 		skipLabel = "within_hysteresis"
 	}
@@ -2246,6 +2304,7 @@ func rewriteCompetitionDecisionFromSealedCache(
 		EffectiveIntent: baseComp.Counters.EffectiveIntent,
 		WinnerCodec:     winnerLabel,
 		SkipReason:      skipLabel,
+		HoldoffActive:   holdoffActive,
 	}
 	return RewriteCompetitionDecision{
 		Promotion: promo,
@@ -2253,6 +2312,7 @@ func rewriteCompetitionDecisionFromSealedCache(
 			Winner:        winnerID,
 			Objective:     effObj,
 			KeptIncumbent: cached.KeepSource && promo.Action == compresspolicy.PromotionKeepCurrent,
+			HoldoffActive: holdoffActive,
 			SkipReason:    skipLabel,
 			Counters:      counters,
 		},
@@ -2293,17 +2353,21 @@ func evaluateValueLogFileRewriteCompetition(ctx context.Context, f *valuelog.Fil
 			KeepSource:  true,
 		}, false, nil
 	}
-	decisionKey := sealedRewriteDecisionPolicyKey(intent, stream)
-	if cached, known := f.CachedSealedRewriteDecision(decisionKey); known {
-		return rewriteCompetitionDecisionFromSealedCache(cached, intent, stream), cached.Probed, nil
-	}
+	decisionKey, decisionCacheable := sealedRewriteDecisionCacheKey(intent, stream)
 	cacheKey := compresspolicy.PromotionCacheKey(intent)
-	if verdict, known := f.CachedSealedPromotion(cacheKey); known && verdict == valuelog.SealedPromotionNoSamples {
-		return RewriteCompetitionDecision{
-			Promotion:   promotionDecisionFromSealedVerdict(verdict, intent),
-			WinnerCodec: targetCodec,
-			KeepSource:  true,
-		}, false, nil
+	if decisionCacheable {
+		if cached, known := f.CachedSealedRewriteDecision(decisionKey); known {
+			return rewriteCompetitionDecisionFromSealedCache(cached, intent, stream), cached.Probed, nil
+		}
+		if !f.HasCachedSealedRewriteDecision() {
+			if verdict, known := f.CachedSealedPromotion(cacheKey); known && verdict == valuelog.SealedPromotionNoSamples {
+				return RewriteCompetitionDecision{
+					Promotion:   promotionDecisionFromSealedVerdict(verdict, intent),
+					WinnerCodec: targetCodec,
+					KeepSource:  true,
+				}, false, nil
+			}
+		}
 	}
 	if ctx != nil {
 		if err := ctx.Err(); err != nil {
@@ -2329,7 +2393,7 @@ func evaluateValueLogFileRewriteCompetition(ctx context.Context, f *valuelog.Fil
 	if err != nil {
 		return RewriteCompetitionDecision{}, false, err
 	}
-	if complete && cacheable {
+	if complete && cacheable && decisionCacheable {
 		if rwDec.WinnerDictID == 0 {
 			f.SetCachedSealedRewriteDecisionIfEpoch(epoch, decisionKey, buildSealedRewriteDecision(decisionKey, rwDec, probed))
 		}
@@ -2356,13 +2420,16 @@ func evaluateValueLogFileRewriteCompetition(ctx context.Context, f *valuelog.Fil
 
 func evaluateValueLogFilePromotion(ctx context.Context, f *valuelog.File, intent compresspolicy.Intent) (compresspolicy.PromotionDecision, bool, error) {
 	if f != nil && !f.IsRemote() {
-		decisionKey := sealedRewriteDecisionPolicyKey(intent, intent.Stream)
-		if cached, known := f.CachedSealedRewriteDecision(decisionKey); known {
-			return promotionDecisionFromSealedRewriteCache(cached), cached.Probed, nil
-		}
-		cacheKey := compresspolicy.PromotionCacheKey(intent)
-		if verdict, known := f.CachedSealedPromotion(cacheKey); known && verdict != valuelog.SealedPromotionUnknown {
-			return promotionDecisionFromSealedVerdict(verdict, intent), verdict != valuelog.SealedPromotionNoSamples, nil
+		if decisionKey, decisionCacheable := sealedRewriteDecisionCacheKey(intent, intent.Stream); decisionCacheable {
+			if cached, known := f.CachedSealedRewriteDecision(decisionKey); known {
+				return promotionDecisionFromSealedRewriteCache(cached), cached.Probed, nil
+			}
+			if !f.HasCachedSealedRewriteDecision() {
+				cacheKey := compresspolicy.PromotionCacheKey(intent)
+				if verdict, known := f.CachedSealedPromotion(cacheKey); known && verdict != valuelog.SealedPromotionUnknown {
+					return promotionDecisionFromSealedVerdict(verdict, intent), verdict != valuelog.SealedPromotionNoSamples, nil
+				}
+			}
 		}
 	}
 	rwDec, probed, err := evaluateValueLogFileRewriteCompetition(ctx, f, intent, intent.Stream)
@@ -5362,6 +5429,26 @@ func selectRewriteSourceSegmentsWithStatsForCodecWithSizes(ctx context.Context, 
 			}
 			return rem
 		}
+		stripSelectedFromRemainingPool := func() bool {
+			hasSelected := false
+			for _, c := range remainingPool {
+				if _, ok := selected[c.fileID]; ok {
+					hasSelected = true
+					break
+				}
+			}
+			if !hasSelected {
+				return false
+			}
+			next := make([]rewriteCoalesceCandidate, 0, len(remainingPool))
+			for _, c := range remainingPool {
+				if _, ok := selected[c.fileID]; !ok {
+					next = append(next, c)
+				}
+			}
+			remainingPool = next
+			return true
+		}
 		for len(remainingPool) >= rewriteCoalesceMinCount {
 			remCopy := remainingCopyBudget(remainingPool)
 			if remCopy < 0 {
@@ -5369,6 +5456,9 @@ func selectRewriteSourceSegmentsWithStatsForCodecWithSizes(ctx context.Context, 
 			}
 			cand := selectRewriteCoalesceAdditions(remainingPool, selected, selectedBytes, maxSourceSegments, maxSourceBytes, remCopy, targetSegBytes)
 			if len(cand) == 0 {
+				if allowFullCoPack && stripSelectedFromRemainingPool() {
+					continue
+				}
 				break
 			}
 			acceptCand := func(accepted []uint32) {
@@ -5386,9 +5476,13 @@ func selectRewriteSourceSegmentsWithStatsForCodecWithSizes(ctx context.Context, 
 					}
 					next := make([]rewriteCoalesceCandidate, 0, len(remainingPool)-len(accepted))
 					for _, c := range remainingPool {
-						if _, excluded := excludeSet[c.fileID]; !excluded {
-							next = append(next, c)
+						if _, excluded := excludeSet[c.fileID]; excluded {
+							continue
 						}
+						if _, already := selected[c.fileID]; already {
+							continue
+						}
+						next = append(next, c)
 					}
 					remainingPool = next
 				}
@@ -5429,8 +5523,31 @@ func selectRewriteSourceSegmentsWithStatsForCodecWithSizes(ctx context.Context, 
 				remainingPool = next
 				continue
 			}
+			var inPoolSelectedIDs []uint32
+			if allowFullCoPack {
+				for _, c := range remainingPool {
+					if _, ok := selected[c.fileID]; ok {
+						inPoolSelectedIDs = append(inPoolSelectedIDs, c.fileID)
+					}
+				}
+			}
 			origCand := append([]uint32(nil), cand...)
-			if okCand := checkCandWithShrink(cand); len(okCand) > 0 {
+			var okCand []uint32
+			if len(inPoolSelectedIDs) > 0 && len(inPoolSelectedIDs)+len(cand) >= rewriteCoalesceMinCount {
+				combinedSet := make(map[uint32]struct{}, len(inPoolSelectedIDs)+len(cand))
+				for _, id := range inPoolSelectedIDs {
+					combinedSet[id] = struct{}{}
+				}
+				for _, id := range cand {
+					combinedSet[id] = struct{}{}
+				}
+				if !rewriteCoalesceGroupSkipped(opts.coalesceSkipGroups, targetSegBytes, normalizeValueLogRewriteBatchSize(opts.BatchSize), combinedSet, coalesceSizes, liveByID) {
+					okCand = cand
+				}
+			} else {
+				okCand = checkCandWithShrink(cand)
+			}
+			if len(okCand) > 0 {
 				acceptCand(okCand)
 				if !allowFullCoPack {
 					break

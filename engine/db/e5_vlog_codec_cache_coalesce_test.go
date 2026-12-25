@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"encoding/binary"
 	"fmt"
+	"math"
 	"os"
 	"reflect"
 	"sync"
@@ -263,6 +264,9 @@ func TestEvaluateValueLogFileRewriteCompetition_CachesLZ4AndByteSplitWinners(t *
 	decRaw2, probedR2, err := evaluateValueLogFileRewriteCompetition(ctx, vfRaw, coldDenseIntent, compresspolicy.StreamValueVLog)
 	if err != nil || !probedR2 || decRaw2.ProbesRun != 0 || decRaw2.WinnerCodec != valuelog.BlockCodecNone || !decRaw2.Promotion.Incompressible {
 		t.Fatalf("warm Raw competition unexpected: probed=%t err=%v dec=%+v", probedR2, err, decRaw2)
+	}
+	if decRaw2.Counters != decRaw1.Counters || decRaw2.Competition.HoldoffActive != decRaw1.Competition.HoldoffActive || decRaw2.Competition.SkipReason != decRaw1.Competition.SkipReason {
+		t.Fatalf("warm Raw incompressible counters/holdoff mismatch:\ncold=%+v\nwarm=%+v", decRaw1, decRaw2)
 	}
 
 	// Switching tier/policy on vfByteSplit must miss the cold-tier cache once, then cache the warm-tier decision.
@@ -574,6 +578,235 @@ func TestE5_CompactStorageFullCoPacksStalePrimaryAndRewriteLanesMonotonically(t 
 		if _, ok := sel[packedID]; ok {
 			t.Fatalf("unexpectedly re-selected already-consolidated 36 MiB segment %d", packedID)
 		}
+	}
+
+	// Subcase B: pre-selected stale rewrite-lane segment S1 (55 MiB live) +
+	// small rewrite-lane peers U1..U4 (12 MiB live each) under target=64 MiB.
+	// S1 + U1 exceeds 64 MiB so pass 1 with S1 in remainingPool produces cand=[];
+	// allowFullCoPack must strip S1 from remainingPool and co-pack U1..U4!
+	filesStalePool := map[uint32]*valuelog.File{
+		id(defaultRewriteLaneID, 10): rewriteSelectorTestFile(t, "value-l253-000010.log", 80<<20),
+	}
+	liveStalePool := map[uint32]int64{id(defaultRewriteLaneID, 10): 55 << 20}
+	sizesStalePool := map[uint32]int64{id(defaultRewriteLaneID, 10): 80 << 20}
+	for i := uint32(11); i <= 14; i++ {
+		fid := id(defaultRewriteLaneID, i)
+		filesStalePool[fid] = rewriteSelectorTestFile(t, fmt.Sprintf("value-l253-%06d.log", i), 12<<20)
+		liveStalePool[fid] = 12 << 20
+		sizesStalePool[fid] = 12 << 20
+	}
+	// Pad inventory above 24 segments so adaptive ceiling > 12 MiB.
+	for i := uint32(200); i < 222; i++ {
+		fid := id(defaultRewriteLaneID, i)
+		filesStalePool[fid] = rewriteSelectorTestFile(t, fmt.Sprintf("value-l253-%06d.log", i), 50<<20)
+		liveStalePool[fid] = 50 << 20
+		sizesStalePool[fid] = 50 << 20
+	}
+	selStalePool, _, err := selectRewriteSourceSegmentsWithStatsForCodecWithSizes(
+		context.Background(), planOpts, filesStalePool, nil, liveStalePool, false, sizesStalePool,
+	)
+	if err != nil {
+		t.Fatalf("selectRewriteSourceSegmentsWithStatsForCodecWithSizes(stalePool): %v", err)
+	}
+	for _, wantSeq := range []uint32{10, 11, 12, 13, 14} {
+		fid := id(defaultRewriteLaneID, wantSeq)
+		if _, ok := selStalePool[fid]; !ok {
+			t.Fatalf("expected l253-%d co-packed after stripping oversized stale rewrite-lane peer, got %v", wantSeq, selStalePool)
+		}
+	}
+
+	// Subcase C: pre-selected small stale rewrite-lane segment S1 (8 MiB live,
+	// 16 MiB size = 50% stale) + single small rewrite-lane peer U1 (8 MiB live)
+	// with non-empty unrelated coalesceSkipGroups. len(cand)==1 ([U1]) paired
+	// with S1 must NOT be dropped by checkCandWithShrink!
+	s1 := id(defaultRewriteLaneID, 30)
+	u1 := id(defaultRewriteLaneID, 31)
+	unrelatedA := id(defaultRewriteLaneID, 32)
+	unrelatedB := id(defaultRewriteLaneID, 33)
+	filesSinglePeer := map[uint32]*valuelog.File{
+		s1: rewriteSelectorTestFile(t, "value-l253-000030.log", 16<<20),
+		u1: rewriteSelectorTestFile(t, "value-l253-000031.log", 8<<20),
+	}
+	liveSinglePeer := map[uint32]int64{s1: 8 << 20, u1: 8 << 20}
+	sizesSinglePeer := map[uint32]int64{s1: 16 << 20, u1: 8 << 20}
+	for i := uint32(300); i < 324; i++ {
+		fid := id(defaultRewriteLaneID, i)
+		filesSinglePeer[fid] = rewriteSelectorTestFile(t, fmt.Sprintf("value-l253-%06d.log", i), 50<<20)
+		liveSinglePeer[fid] = 50 << 20
+		sizesSinglePeer[fid] = 50 << 20
+	}
+	planOptsSkip := planOpts
+	skipKey := rewriteCoalesceGroupKey(64<<20, map[uint32]struct{}{
+		unrelatedA: {},
+		unrelatedB: {},
+	}, map[uint32]int64{unrelatedA: 8 << 20, unrelatedB: 8 << 20}, map[uint32]int64{unrelatedA: 8 << 20, unrelatedB: 8 << 20})
+	planOptsSkip.coalesceSkipGroups = map[string]struct{}{skipKey: {}}
+	selSinglePeer, _, err := selectRewriteSourceSegmentsWithStatsForCodecWithSizes(
+		context.Background(), planOptsSkip, filesSinglePeer, nil, liveSinglePeer, false, sizesSinglePeer,
+	)
+	if err != nil {
+		t.Fatalf("selectRewriteSourceSegmentsWithStatsForCodecWithSizes(singlePeer): %v", err)
+	}
+	if _, ok := selSinglePeer[s1]; !ok {
+		t.Fatalf("missing stale rewrite-lane segment s1 in singlePeer selection: %v", selSinglePeer)
+	}
+	if _, ok := selSinglePeer[u1]; !ok {
+		t.Fatalf("missing 1-element co-packed peer u1 under coalesceSkipGroups: %v", selSinglePeer)
+	}
+}
+
+func TestE5_SealedRewriteDecisionCacheKeyIsolationAndFailClosed(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	d, err := Open(Options{
+		Dir:                    dir,
+		Durability:             DurabilityWALOffRelaxed,
+		DisableBackgroundPrune: true,
+	})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	t.Cleanup(func() { closeNoErr(t, d) })
+
+	// 4-byte-aligned float32 ramp where ByteSplit4 wins under unpinned GoalAuto,
+	// while ModeBlock + BlockCodecZSTD must pin plain ZSTD!
+	_, vf := e5WriteSealedSegment(t, d, 0, 1, valuelog.BlockCodecMinLZ, 64, func(i int) []byte {
+		const nFloats = 1024
+		buf := make([]byte, nFloats*4)
+		base := float32(1000.0) + float32(i)*0.125
+		for j := 0; j < nFloats; j++ {
+			v := base + float32(j)*0.00390625
+			binary.LittleEndian.PutUint32(buf[j*4:(j+1)*4], math.Float32bits(v))
+		}
+		return buf
+	})
+
+	// 1. Standard distinct configurations must produce pairwise-distinct 21-bit keys.
+	autoWarm := compresspolicy.Intent{
+		Goal:            compresspolicy.GoalAuto,
+		Tier:            compresspolicy.TierGen1WarmRewrite,
+		CalibrationMode: compresspolicy.CalibrationDeterministicPriors,
+	}
+	modeBlockZSTD := autoWarm
+	modeBlockZSTD.Override = compresspolicy.ExplicitOverride{
+		HasMode:       true,
+		Mode:          compresspolicy.ModeBlock,
+		HasBlockCodec: true,
+		BlockCodec:    valuelog.BlockCodecZSTD,
+	}
+	modeAutoZSTD := autoWarm
+	modeAutoZSTD.Override = compresspolicy.ExplicitOverride{
+		HasMode:       true,
+		Mode:          compresspolicy.ModeAuto,
+		HasBlockCodec: true,
+		BlockCodec:    valuelog.BlockCodecZSTD,
+	}
+	bal := compresspolicy.Intent{
+		Goal:            compresspolicy.GoalBalanced,
+		Tier:            compresspolicy.TierGen1WarmRewrite,
+		BalanceProfile:  compresspolicy.BalanceBalanced,
+		CalibrationMode: compresspolicy.CalibrationDeterministicPriors,
+	}
+	balFast := bal
+	balFast.BalanceProfile = compresspolicy.BalanceBalancedPreferFast
+	accessSeq := bal
+	accessSeq.Access = compresspolicy.AccessSequentialScan
+	durStrict := bal
+	durStrict.Durability = compresspolicy.DurabilityStrictFsync
+
+	distinctCases := []struct {
+		name   string
+		intent compresspolicy.Intent
+		stream compresspolicy.StreamClass
+	}{
+		{"autoWarm", autoWarm, compresspolicy.StreamValueVLog},
+		{"modeBlockZSTD", modeBlockZSTD, compresspolicy.StreamValueVLog},
+		{"modeAutoZSTD", modeAutoZSTD, compresspolicy.StreamValueVLog},
+		{"balanceBalanced", bal, compresspolicy.StreamValueVLog},
+		{"balanceBalancedPreferFast", balFast, compresspolicy.StreamValueVLog},
+		{"accessPointRead", compresspolicy.Intent{Goal: compresspolicy.GoalBalanced, Tier: compresspolicy.TierGen1WarmRewrite, BalanceProfile: compresspolicy.BalanceBalanced, Access: compresspolicy.AccessPointRead, CalibrationMode: compresspolicy.CalibrationDeterministicPriors}, compresspolicy.StreamValueVLog},
+		{"accessSeqScan", accessSeq, compresspolicy.StreamValueVLog},
+		{"durabilityStrict", durStrict, compresspolicy.StreamValueVLog},
+		{"streamLeafVLog", autoWarm, compresspolicy.StreamLeafVLog},
+	}
+	seenKeys := make(map[uint32]string, len(distinctCases))
+	for _, tc := range distinctCases {
+		k, ok := sealedRewriteDecisionCacheKey(tc.intent, tc.stream)
+		if !ok {
+			t.Fatalf("expected standard intent %s to be cacheable", tc.name)
+		}
+		if prev, dup := seenKeys[k]; dup {
+			t.Fatalf("21-bit cache key collision (0x%x) between %s and %s", k, prev, tc.name)
+		}
+		seenKeys[k] = tc.name
+	}
+
+	// 2. Unkeyed custom dimensions (ObjectiveOverrides, Calibrator, Registry,
+	// ModeDict, non-default AutoPolicy, HotValueLogMinLZ, DisableGenerational)
+	// must fail closed (ok=false) and NEVER serve or overwrite cached decisions.
+	customOverrideIntent := bal
+	customOverrideIntent.ObjectiveOverrides = compresspolicy.BalanceObjectiveOverrides{EncodeTimeWeight: 99.0}
+	if _, ok := sealedRewriteDecisionCacheKey(customOverrideIntent, compresspolicy.StreamValueVLog); ok {
+		t.Fatal("expected non-zero ObjectiveOverrides to fail closed")
+	}
+	customCalIntent := bal
+	customCalIntent.Calibrator = compresspolicy.NewCalibrator(compresspolicy.CalibrationLiveEWMA)
+	if _, ok := sealedRewriteDecisionCacheKey(customCalIntent, compresspolicy.StreamValueVLog); ok {
+		t.Fatal("expected custom Calibrator to fail closed")
+	}
+	modeDictIntent := autoWarm
+	modeDictIntent.Override = compresspolicy.ExplicitOverride{HasMode: true, Mode: compresspolicy.ModeDict}
+	if _, ok := sealedRewriteDecisionCacheKey(modeDictIntent, compresspolicy.StreamValueVLog); ok {
+		t.Fatal("expected ModeDict to fail closed")
+	}
+
+	// 3. End-to-end cache isolation: unpinned autoWarm caches ZSTDByteSplit4,
+	// then ModeBlock + BlockCodecZSTD MUST miss the cache, re-probe, and return
+	// plain BlockCodecZSTD (never ZSTDByteSplit4!) across both competition and promotion!
+	decAuto, _, err := evaluateValueLogFileRewriteCompetition(ctx, vf, autoWarm, compresspolicy.StreamValueVLog)
+	if err != nil || decAuto.ProbesRun != 1 || decAuto.WinnerCodec != valuelog.BlockCodecZSTDByteSplit4 {
+		t.Fatalf("autoWarm cold probe: probes=%d winner=%v err=%v", decAuto.ProbesRun, decAuto.WinnerCodec, err)
+	}
+	promoPin, probedPin, err := evaluateValueLogFilePromotion(ctx, vf, modeBlockZSTD)
+	if err != nil || !probedPin || promoPin.TargetCodec != valuelog.BlockCodecZSTD {
+		t.Fatalf("ModeBlock+ZSTD promotion leaked unpinned cache! got (%+v, probed=%t, err=%v)", promoPin, probedPin, err)
+	}
+	decPinWarm, _, err := evaluateValueLogFileRewriteCompetition(ctx, vf, modeBlockZSTD, compresspolicy.StreamValueVLog)
+	if err != nil || decPinWarm.ProbesRun != 0 || decPinWarm.WinnerCodec != valuelog.BlockCodecZSTD {
+		t.Fatalf("ModeBlock+ZSTD warm hit mismatch: probes=%d winner=%v err=%v", decPinWarm.ProbesRun, decPinWarm.WinnerCodec, err)
+	}
+
+	// BalanceBalanced vs BalanceBalancedPreferFast and AccessMixed vs AccessSequentialScan
+	// must each miss on switch (ProbesRun=1) rather than colliding, and ObjectiveOverrides
+	// must fail closed (ProbesRun=1 every call, never latching).
+	decBal, _, err := evaluateValueLogFileRewriteCompetition(ctx, vf, bal, compresspolicy.StreamValueVLog)
+	if err != nil || decBal.ProbesRun != 1 {
+		t.Fatalf("BalanceBalanced expected cold probe (1), got %d err=%v", decBal.ProbesRun, err)
+	}
+	decBalFast, _, err := evaluateValueLogFileRewriteCompetition(ctx, vf, balFast, compresspolicy.StreamValueVLog)
+	if err != nil || decBalFast.ProbesRun != 1 {
+		t.Fatalf("BalanceBalancedPreferFast collided with BalanceBalanced! ProbesRun=%d want 1", decBalFast.ProbesRun)
+	}
+	decSeq, _, err := evaluateValueLogFileRewriteCompetition(ctx, vf, accessSeq, compresspolicy.StreamValueVLog)
+	if err != nil || decSeq.ProbesRun != 1 {
+		t.Fatalf("AccessSequentialScan collided with AccessMixed! ProbesRun=%d want 1 err=%v", decSeq.ProbesRun, err)
+	}
+	decSeqWarm, _, err := evaluateValueLogFileRewriteCompetition(ctx, vf, accessSeq, compresspolicy.StreamValueVLog)
+	if err != nil || decSeqWarm.ProbesRun != 0 || decSeqWarm.Geometry.K != decSeq.Geometry.K {
+		t.Fatalf("AccessSequentialScan warm hit mismatch: probes=%d geomK=%d want %d err=%v", decSeqWarm.ProbesRun, decSeqWarm.Geometry.K, decSeq.Geometry.K, err)
+	}
+	decOv1, _, err := evaluateValueLogFileRewriteCompetition(ctx, vf, customOverrideIntent, compresspolicy.StreamValueVLog)
+	if err != nil || decOv1.ProbesRun != 1 {
+		t.Fatalf("custom ObjectiveOverrides call 1 expected ProbesRun=1, got %d err=%v", decOv1.ProbesRun, err)
+	}
+	decOv2, _, err := evaluateValueLogFileRewriteCompetition(ctx, vf, customOverrideIntent, compresspolicy.StreamValueVLog)
+	if err != nil || decOv2.ProbesRun != 1 {
+		t.Fatalf("custom ObjectiveOverrides latched cache instead of failing closed! ProbesRun=%d want 1", decOv2.ProbesRun)
+	}
+	// And the previously cached accessSeq decision must still be intact (not overwritten by customOverrideIntent).
+	decSeqStillWarm, _, err := evaluateValueLogFileRewriteCompetition(ctx, vf, accessSeq, compresspolicy.StreamValueVLog)
+	if err != nil || decSeqStillWarm.ProbesRun != 0 {
+		t.Fatalf("fail-closed ObjectiveOverrides clobbered cached accessSeq entry! ProbesRun=%d want 0", decSeqStillWarm.ProbesRun)
 	}
 }
 

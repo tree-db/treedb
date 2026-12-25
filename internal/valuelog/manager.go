@@ -655,6 +655,29 @@ func UnpackSealedRewriteDecision(packed uint64) (epoch16 uint16, dec SealedRewri
 	return epoch16, dec, true
 }
 
+// HasCachedSealedRewriteDecision reports whether f is currently sealed and
+// holds a valid cached 64-bit rewrite competition decision at the current
+// sealed codec epoch (under any policyKey).
+func (f *File) HasCachedSealedRewriteDecision() bool {
+	if f == nil || f.currentWritable.Load() || f.IsCurrentWritable() {
+		return false
+	}
+	epoch1 := f.sealedCodecFlags.Load() >> sealedCodecEpochShift
+	if f.currentWritable.Load() {
+		return false
+	}
+	packed := f.sealedRewriteDecision.Load()
+	if packed == 0 {
+		return false
+	}
+	epoch2 := f.sealedCodecFlags.Load() >> sealedCodecEpochShift
+	if f.currentWritable.Load() || epoch1 != epoch2 {
+		return false
+	}
+	epoch16, _, ok := UnpackSealedRewriteDecision(packed)
+	return ok && epoch16 == uint16(epoch1&uint32(sealedRewriteEpochMask))
+}
+
 // CachedSealedRewriteDecision returns the cached 64-bit rewrite competition
 // decision for a sealed segment matching policyKey (21-bit key). Active
 // writable segments, uncached segments, or segments cached under a different

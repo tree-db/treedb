@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"sync/atomic"
@@ -1091,57 +1092,62 @@ func TestLeafGenerationFrameIndex_TLGIV2ContiguityCRCAndRetainedFDAuthority(t *t
 
 		// Retained-FD authority: hold open FD to original segPath1, then replace
 		// segPath1 AND sidecar1 atomically with a completely different valid segment!
-		retainedOSFile, err := os.Open(segPath1)
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer func() { _ = retainedOSFile.Close() }()
+		t.Run("retained_fd_authority", func(t *testing.T) {
+			if runtime.GOOS == "windows" {
+				t.Skip("Windows cannot rename over an open file handle to simulate POSIX unlink-while-open")
+			}
+			retainedOSFile, err := os.Open(segPath1)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = retainedOSFile.Close() }()
 
-		replacementTmp := filepath.Join(dir, "replacement.log")
-		replacementFrames := e2WriteMixedLeafSegment(t, replacementTmp, fileID1, valuelog.BlockCodecZSTD, false)
-		// Add one extra K=2 frame to replacement so both frame count, size, and firstRecordCRC differ.
-		if err := os.Rename(replacementTmp, segPath1); err != nil {
-			t.Fatal(err)
-		}
-		d.leafGenerationRecordLengthMu.Lock()
-		delete(d.leafGenerationRecordLengthByFile, rawID1)
-		d.leafGenerationRecordLengthMu.Unlock()
-		if sErr, iErr := d.persistLeafGenerationRecordLengthIndexWithMode(ctx, rawID1, false); sErr != nil || iErr != nil {
-			t.Fatalf("persist replacement v2: sErr=%v iErr=%v", sErr, iErr)
-		}
-		replacementSidecarBytes, err := os.ReadFile(sidecar1)
-		if err != nil {
-			t.Fatal(err)
-		}
+			replacementTmp := filepath.Join(dir, "replacement.log")
+			replacementFrames := e2WriteMixedLeafSegment(t, replacementTmp, fileID1, valuelog.BlockCodecZSTD, false)
+			// Add one extra K=2 frame to replacement so both frame count, size, and firstRecordCRC differ.
+			if err := os.Rename(replacementTmp, segPath1); err != nil {
+				t.Fatal(err)
+			}
+			d.leafGenerationRecordLengthMu.Lock()
+			delete(d.leafGenerationRecordLengthByFile, rawID1)
+			d.leafGenerationRecordLengthMu.Unlock()
+			if sErr, iErr := d.persistLeafGenerationRecordLengthIndexWithMode(ctx, rawID1, false); sErr != nil || iErr != nil {
+				t.Fatalf("persist replacement v2: sErr=%v iErr=%v", sErr, iErr)
+			}
+			replacementSidecarBytes, err := os.ReadFile(sidecar1)
+			if err != nil {
+				t.Fatal(err)
+			}
 
-		// Retained *valuelog.File still points at canonical Path=segPath1, but its
-		// open FD is the original MinLZ+ungrouped segment (expected1)!
-		retainedFile := &valuelog.File{ID: fileID1, Path: segPath1, File: retainedOSFile}
-		hopScans.Store(0)
-		retainedIdx, err := d.ensureLeafGenerationFrameIndexForFile(ctx, retainedFile)
-		if err != nil {
-			t.Fatalf("ensureLeafGenerationFrameIndexForFile(retained FD): %v", err)
-		}
-		if got := hopScans.Load(); got != 1 {
-			t.Fatalf("retained FD must reject replacement canonical .lenidx and scan retained FD once; scans=%d", got)
-		}
-		e2AssertFrameIndexMatches(t, retainedIdx, expected1, true)
+			// Retained *valuelog.File still points at canonical Path=segPath1, but its
+			// open FD is the original MinLZ+ungrouped segment (expected1)!
+			retainedFile := &valuelog.File{ID: fileID1, Path: segPath1, File: retainedOSFile}
+			hopScans.Store(0)
+			retainedIdx, err := d.ensureLeafGenerationFrameIndexForFile(ctx, retainedFile)
+			if err != nil {
+				t.Fatalf("ensureLeafGenerationFrameIndexForFile(retained FD): %v", err)
+			}
+			if got := hopScans.Load(); got != 1 {
+				t.Fatalf("retained FD must reject replacement canonical .lenidx and scan retained FD once; scans=%d", got)
+			}
+			e2AssertFrameIndexMatches(t, retainedIdx, expected1, true)
 
-		// Canonical replacement .lenidx on disk must NOT have been overwritten by the old retained FD scan!
-		afterSidecarBytes, err := os.ReadFile(sidecar1)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if !bytes.Equal(afterSidecarBytes, replacementSidecarBytes) {
-			t.Fatal("scanning stale retained FD unexpectedly overwrote canonical replacement .lenidx")
-		}
-		canonicalFile := openFreshRetainedFile(segPath1, fileID1)
-		hopScans.Store(0)
-		canonicalIdx, err := d.ensureLeafGenerationFrameIndexForFile(ctx, canonicalFile)
-		if err != nil || hopScans.Load() != 0 {
-			t.Fatalf("canonical replacement v2 reload failed: err=%v scans=%d", err, hopScans.Load())
-		}
-		e2AssertFrameIndexMatches(t, canonicalIdx, replacementFrames, false)
+			// Canonical replacement .lenidx on disk must NOT have been overwritten by the old retained FD scan!
+			afterSidecarBytes, err := os.ReadFile(sidecar1)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(afterSidecarBytes, replacementSidecarBytes) {
+				t.Fatal("scanning stale retained FD unexpectedly overwrote canonical replacement .lenidx")
+			}
+			canonicalFile := openFreshRetainedFile(segPath1, fileID1)
+			hopScans.Store(0)
+			canonicalIdx, err := d.ensureLeafGenerationFrameIndexForFile(ctx, canonicalFile)
+			if err != nil || hopScans.Load() != 0 {
+				t.Fatalf("canonical replacement v2 reload failed: err=%v scans=%d", err, hopScans.Load())
+			}
+			e2AssertFrameIndexMatches(t, canonicalIdx, replacementFrames, false)
+		})
 	})
 }
 
@@ -1621,11 +1627,15 @@ func TestE2EnsureLeafGenerationFrameIndex_SameFirstRecordAndSizeLaterKMismatchBy
 		t.Fatal(err)
 	}
 
-	retainedOSFile, err := os.Open(segPath)
-	if err != nil {
-		t.Fatal(err)
+	var retainedOSFile *os.File
+	if runtime.GOOS != "windows" {
+		var err error
+		retainedOSFile, err = os.Open(segPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = retainedOSFile.Close() }()
 	}
-	defer func() { _ = retainedOSFile.Close() }()
 
 	// Persist Segment A's .lenidx first, then replace segPath with Segment B
 	// having identical first record, identical last record, and identical total
@@ -1686,15 +1696,20 @@ func TestE2EnsureLeafGenerationFrameIndex_SameFirstRecordAndSizeLaterKMismatchBy
 	// retainedOSFile still points to unlinked Segment A (!os.SameFile).
 	// retainedOSFile must NEVER load Segment B's .lenidx and must scan Segment A
 	// directly to recover middle frame K=1!
-	hopScans.Store(0)
-	retainedIdx, err := d.ensureLeafGenerationFrameIndexForFile(ctx, &valuelog.File{ID: fileID, Path: segPath, File: retainedOSFile})
-	if err != nil {
-		t.Fatalf("ensureLeafGenerationFrameIndexForFile(unlinked retained FD): %v", err)
-	}
-	if got := hopScans.Load(); got != 1 {
-		t.Fatalf("unlinked retained FD loaded replacement .lenidx instead of scanning retained FD (scans=%d, want 1)", got)
-	}
-	e2AssertFrameIndexMatches(t, retainedIdx, origExpected, true)
+	t.Run("unlinked_retained_fd", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("Windows cannot rename over an open file handle to simulate POSIX unlink-while-open")
+		}
+		hopScans.Store(0)
+		retainedIdx, err := d.ensureLeafGenerationFrameIndexForFile(ctx, &valuelog.File{ID: fileID, Path: segPath, File: retainedOSFile})
+		if err != nil {
+			t.Fatalf("ensureLeafGenerationFrameIndexForFile(unlinked retained FD): %v", err)
+		}
+		if got := hopScans.Load(); got != 1 {
+			t.Fatalf("unlinked retained FD loaded replacement .lenidx instead of scanning retained FD (scans=%d, want 1)", got)
+		}
+		e2AssertFrameIndexMatches(t, retainedIdx, origExpected, true)
+	})
 }
 
 func TestE2UnparseableGroupedRawRecord_FailsClosedWithoutFabricatingUngroupedMetadata(t *testing.T) {

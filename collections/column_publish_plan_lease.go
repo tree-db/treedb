@@ -41,9 +41,10 @@ type columnPublishPlanLease struct {
 	transferred              bool
 	verifiedStableIdentities map[string]stableColumnAssetCleanupIdentity
 
-	preparedLease   *ColumnAssetLifecycleRegistryLease
-	pendingLease    *ColumnAssetLifecycleRegistryLease
-	quarantineLease *ColumnAssetLifecycleRegistryLease
+	preparedLease      *ColumnAssetLifecycleRegistryLease
+	pendingLease       *ColumnAssetLifecycleRegistryLease
+	quarantineLease    *ColumnAssetLifecycleRegistryLease
+	releaseActiveBuild func()
 }
 
 type columnPublishPlanQuarantineError struct {
@@ -267,6 +268,7 @@ func (l *columnPublishPlanLease) finishCommit() error {
 	}
 	l.state = columnPublishPlanLeaseCommitted
 	l.plan.releaseStableResources()
+	l.releaseActiveBuildLocked()
 	if l.pendingLease == nil {
 		return nil
 	}
@@ -348,6 +350,7 @@ func (l *columnPublishPlanLease) quarantineLocked(reason string, refs []ColumnAs
 		if err != nil {
 			l.state = columnPublishPlanLeaseQuarantined
 			l.plan.releaseStableResources()
+			l.releaseActiveBuildLocked()
 			return err
 		}
 		l.quarantineLease = quarantineLease
@@ -357,7 +360,24 @@ func (l *columnPublishPlanLease) quarantineLocked(reason string, refs []ColumnAs
 	return l.closeProtectionLeasesLocked()
 }
 
+func (l *columnPublishPlanLease) releaseActiveBuildLocked() {
+	if l.releaseActiveBuild != nil {
+		l.releaseActiveBuild()
+		l.releaseActiveBuild = nil
+	}
+}
+
+func (l *columnPublishPlanLease) releaseActiveBuildOnExit() {
+	if l == nil {
+		return
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.releaseActiveBuildLocked()
+}
+
 func (l *columnPublishPlanLease) closeProtectionLeasesLocked() error {
+	l.releaseActiveBuildLocked()
 	var errs []error
 	if l.preparedLease != nil {
 		errs = append(errs, l.preparedLease.Close())

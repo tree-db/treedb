@@ -440,6 +440,12 @@ func (c *Collection) columnStoreCompactWithPublishLock(ctx context.Context, opts
 		hasPreEvolParts = len(preEvolGens) > 0
 	}
 
+	if state.cfg.AssetManager != nil && c.db != nil {
+		if releaseBuild := enterActiveColumnAssetBuild(c.db.ColumnAssetRootDir(), state.cfg.AssetManager.Namespace); releaseBuild != nil {
+			defer releaseBuild()
+		}
+	}
+
 	if !opts.Force && !hasPreEvolParts && opts.MergeInsertOnlyParts && state.cfg.PhysicalMutationParts == 0 {
 		if opts.GlobalSortMerge {
 			gsStats, handled, err := c.columnStoreCompactGlobalSortMerge(ctx, state, opts, stats, &closeState, mutationLockTimeout)

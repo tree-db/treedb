@@ -185,8 +185,14 @@ func (c *Collection) FoldColumnGraphServing(ctx context.Context, index string) (
 	if p == nil || p.index != index || ctx == nil {
 		return ErrVectorIndexSearchUnavailable
 	}
-	if err := c.foldTypedGraph(ctx, p.options.Owners.Cold, p.options.FoldRows, p.options.CandidateOutput, nil); err != nil {
-		return err
+	foldErr := func() error {
+		if releaseBuild := c.enterActiveColumnAssetBuild(); releaseBuild != nil {
+			defer releaseBuild()
+		}
+		return c.foldTypedGraph(ctx, p.options.Owners.Cold, p.options.FoldRows, p.options.CandidateOutput, nil)
+	}()
+	if foldErr != nil {
+		return foldErr
 	}
 	// Publication already installed its ready immutable state. Checkpoint and
 	// bounded reclamation remain outside install admission; neither is a reason

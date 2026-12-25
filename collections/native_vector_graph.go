@@ -402,6 +402,9 @@ func nativeVectorGraphCapacity(meta CollectionMeta, snap *backenddb.Snapshot, ro
 }
 
 func (c *Collection) nativeRebuildVectorGraph(name string) (VectorIndexStatus, error) {
+	if releaseBuild := c.enterActiveColumnAssetBuild(); releaseBuild != nil {
+		defer releaseBuild()
+	}
 	// One physical-only preassignment refresh is bounded and has no assigned
 	// command to replay. The first attempt fully releases its original input
 	// before the new census; accepted/ambiguous failures never enter this path.

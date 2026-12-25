@@ -872,6 +872,11 @@ func (w *nativeTypedMaterialization) materialize() (resultErr error) {
 	if err != nil {
 		return err
 	}
+	if cfg := w.meta.Options.ColumnStore; cfg != nil && cfg.AssetManager != nil {
+		if releaseBuild := enterActiveColumnAssetBuild(rootDir, cfg.AssetManager.Namespace); releaseBuild != nil {
+			defer releaseBuild()
+		}
+	}
 	stage = "pending-source-validator"
 	validateOptions, err := w.ordinaryGraphPendingSourceValidator()
 	if err != nil {

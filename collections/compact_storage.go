@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -314,6 +316,7 @@ type typedStorageManifestSummary struct {
 	liveParts              int
 	liveRows               int
 	partCompactionNeeded   bool
+	assetNamespace         string
 }
 
 func (c *Collection) inspectTypedStorageManifestSummary(ctx context.Context) (typedStorageManifestSummary, error) {
@@ -410,6 +413,7 @@ func (c *Collection) inspectTypedStorageManifestSummary(ctx context.Context) (ty
 		liveParts:              liveParts,
 		liveRows:               manifest.RowCount,
 		partCompactionNeeded:   partCompactionNeeded,
+		assetNamespace:         cfg.AssetManager.Namespace,
 	}, nil
 }
 
@@ -436,12 +440,21 @@ func (c *Collection) planTypedStorageCompaction(ctx context.Context) (TypedStora
 		gcDryStale  bool
 		gcHasPinned bool
 	)
+	rootDir := c.db.ColumnAssetRootDir()
+	assetNamespace := summary.assetNamespace
+	if assetNamespace == "" {
+		assetNamespace = c.columnAssetNamespace()
+	}
 	const maxStaleDryPlanRetries = 2
 	for attempt := 0; attempt <= maxStaleDryPlanRetries; attempt++ {
+		seqBefore := columnAssetActiveBuildsSeq.Load()
+		activeBefore := activeColumnAssetBuildCount(rootDir, assetNamespace)
 		gcDry, err = c.ColumnAssetGC(ctx, ColumnAssetGCOptions{DryRun: true})
 		if err != nil {
 			return stats, err
 		}
+		activeAfter := activeColumnAssetBuildCount(rootDir, assetNamespace)
+		seqAfter := columnAssetActiveBuildsSeq.Load()
 		if gcDry.SegmentsEligible == 0 && gcDry.BytesEligible == 0 {
 			gcDryStale = false
 			gcHasPinned = false
@@ -455,16 +468,28 @@ func (c *Collection) planTypedStorageCompaction(ctx context.Context) (TypedStora
 			gcDryStale = true
 			continue
 		}
-		pinned, pinStale, pinErr := c.filterNonRecoverablePinnedDryRunGC(ctx, &gcDry)
-		if pinErr != nil {
-			return stats, pinErr
+		if activeBefore > 0 || activeAfter > 0 {
+			pinned, pinStale, pinErr := c.filterNonRecoverablePinnedDryRunGC(ctx, &gcDry)
+			if pinErr != nil {
+				return stats, pinErr
+			}
+			if pinStale {
+				gcDryStale = true
+				continue
+			}
+			gcDryStale = false
+			gcHasPinned = pinned
+			break
 		}
-		if pinStale {
+		if seqBefore != seqAfter {
+			// A column-asset build started and exited (e.g. aborted and cleaned
+			// up) inside the dry-run scan window without advancing CommitSeq.
+			// Re-plan instead of reporting a phantom transient candidate.
 			gcDryStale = true
 			continue
 		}
 		gcDryStale = false
-		gcHasPinned = pinned
+		gcHasPinned = false
 		break
 	}
 	if gcDryStale {
@@ -510,13 +535,79 @@ func (c *Collection) planTypedStorageCompaction(ctx context.Context) (TypedStora
 	return stats, nil
 }
 
-// filterNonRecoverablePinnedDryRunGC suppresses dry-run GC candidates that are
-// currently held by an active stable-resource identity pin (such as an in-flight
-// InsertBatch / RebuildVectorIndex construction session or an external identity
-// pin) and are NOT referenced by any recoverable root (so neither ColumnAssetGC
-// nor AdvanceColumnAssetDurableFallback can reclaim them yet). Candidates
-// retained only by the older durable fallback root remain eligible so
-// background maintenance can advance the fallback and reclaim them.
+type columnAssetActiveBuildKey struct {
+	rootDir   string
+	namespace string
+}
+
+var (
+	columnAssetActiveBuildsTotal atomic.Int64
+	columnAssetActiveBuildsSeq   atomic.Uint64
+	columnAssetActiveBuildsMu    sync.Mutex
+	columnAssetActiveBuilds      = make(map[columnAssetActiveBuildKey]int)
+)
+
+func enterActiveColumnAssetBuild(rootDir, namespace string) func() {
+	if rootDir == "" || namespace == "" {
+		return nil
+	}
+	key := columnAssetActiveBuildKey{rootDir: filepath.Clean(rootDir), namespace: namespace}
+	columnAssetActiveBuildsMu.Lock()
+	columnAssetActiveBuilds[key]++
+	columnAssetActiveBuildsTotal.Add(1)
+	columnAssetActiveBuildsSeq.Add(1)
+	columnAssetActiveBuildsMu.Unlock()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			columnAssetActiveBuildsMu.Lock()
+			if n := columnAssetActiveBuilds[key] - 1; n <= 0 {
+				delete(columnAssetActiveBuilds, key)
+			} else {
+				columnAssetActiveBuilds[key] = n
+			}
+			columnAssetActiveBuildsTotal.Add(-1)
+			columnAssetActiveBuildsMu.Unlock()
+		})
+	}
+}
+
+func activeColumnAssetBuildCount(rootDir, namespace string) int {
+	if rootDir == "" || namespace == "" || columnAssetActiveBuildsTotal.Load() == 0 {
+		return 0
+	}
+	key := columnAssetActiveBuildKey{rootDir: filepath.Clean(rootDir), namespace: namespace}
+	columnAssetActiveBuildsMu.Lock()
+	n := columnAssetActiveBuilds[key]
+	columnAssetActiveBuildsMu.Unlock()
+	return n
+}
+
+func (c *Collection) columnAssetNamespace() string {
+	if c == nil {
+		return ""
+	}
+	meta := c.Meta()
+	if meta.Options.ColumnStore == nil || meta.Options.ColumnStore.AssetManager == nil {
+		return ""
+	}
+	return meta.Options.ColumnStore.AssetManager.Namespace
+}
+
+func (c *Collection) enterActiveColumnAssetBuild() func() {
+	if c == nil || c.db == nil {
+		return nil
+	}
+	return enterActiveColumnAssetBuild(c.db.ColumnAssetRootDir(), c.columnAssetNamespace())
+}
+
+// filterNonRecoverablePinnedDryRunGC suppresses dry-run GC candidates observed
+// while an active column-asset build/publish is in flight in this namespace and
+// the candidate is held by an active stable-resource identity pin while absent
+// from every recoverable root. Candidates retained by recoverable roots (or
+// CommandWAL-pinned superseded segments on quiescent DBs when no active build
+// is running) remain eligible so CompactStorage and background maintenance
+// reclaim them normally.
 func (c *Collection) filterNonRecoverablePinnedDryRunGC(ctx context.Context, gcDry *ColumnAssetGCStats) (hasPinned bool, stale bool, err error) {
 	if c == nil || c.db == nil || gcDry == nil || gcDry.SegmentsEligible == 0 {
 		return false, false, nil
@@ -548,7 +639,7 @@ func (c *Collection) filterNonRecoverablePinnedDryRunGC(ctx context.Context, gcD
 		*gcDry = gcDryDet
 		return false, false, nil
 	}
-	recoverableRoots, err := c.db.CaptureRecoverableRootSet(ctx)
+	recoverableRoots, err := c.db.CaptureRecoverableRootSetForInspection(ctx)
 	if err != nil {
 		if errors.Is(err, backenddb.ErrRecoverableRootSetStale) {
 			return false, true, nil

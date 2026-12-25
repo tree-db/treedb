@@ -425,6 +425,11 @@ func (c *Collection) ConsolidateColumnAggregateMetadata(ctx context.Context) (Co
 	if len(pending) == 0 {
 		return stats, nil
 	}
+	if state.cfg.AssetManager != nil && c.db != nil {
+		if releaseBuild := enterActiveColumnAssetBuild(c.db.ColumnAssetRootDir(), state.cfg.AssetManager.Namespace); releaseBuild != nil {
+			defer releaseBuild()
+		}
+	}
 
 	appender, err := newNextColumnPhysicalAssetSegmentAppenderWithStableResources(
 		c.db.ColumnAssetRootDir(), state.cfg, c.db.StableResourceIdentityPinRegistry(),

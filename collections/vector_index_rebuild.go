@@ -301,6 +301,9 @@ func (c *Collection) rebuildVectorIndexWithCommandWALIntent(name string, replay 
 }
 
 func (c *Collection) rebuildVectorIndexWithCommandWALIntentAndOwner(name string, replay *backenddb.CommandWALIntent, owner *CommandWALAdmittedCollection) (status VectorIndexStatus, err error) {
+	if releaseBuild := c.enterActiveColumnAssetBuild(); releaseBuild != nil {
+		defer releaseBuild()
+	}
 	_, fromReplay := replay.ReplayAssignedLSN()
 	heldRaw := c != nil && (c.commandWALRawPublishLocked || replay.StagedForPublish())
 	canRetryPhysicalRewrite := c != nil && c.db != nil && c.db.CommandWALEnabled() && !fromReplay && !heldRaw && owner == nil

@@ -648,6 +648,10 @@ func (c *Collection) commitIngestBulkColumnBatch(ctx context.Context, prebuilt *
 	defer unlockMutation.Unlock()
 
 	var lastErr error
+	var activePlanLease *columnPublishPlanLease
+	defer func() {
+		activePlanLease.releaseActiveBuildOnExit()
+	}()
 	for attempt := 0; attempt < maxCollectionMutationRetries; attempt++ {
 		if err := ctx.Err(); err != nil {
 			usedBulk = true
@@ -723,6 +727,7 @@ func (c *Collection) commitIngestBulkColumnBatch(ctx context.Context, prebuilt *
 			usedBulk = true
 			return 0, true, err
 		}
+		activePlanLease = planLease
 		plan, err := planLease.beginInstall(baseMeta.Name, appliedLSN, columnBaseRoot)
 		if err != nil {
 			err = errors.Join(err, planLease.finishFailure(err))

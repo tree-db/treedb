@@ -435,11 +435,10 @@ func (c *DeferredVectorBuildMaintenance) Finalize(ctx context.Context, index str
 		}
 	}
 	cachedVlogServiced := false
-	bgStorageVlogServiced := false
 	if matching {
 		defer func() {
 			c.db.bgVac.deferredVectorBuildEpoch.CompareAndSwap(epoch, nil)
-			c.db.releaseDeferredVectorBuildMaintenance(cachedVlogServiced, bgStorageVlogServiced)
+			c.db.releaseDeferredVectorBuildVlogMaintenance(cachedVlogServiced)
 		}()
 	}
 	if drain != nil {
@@ -456,7 +455,6 @@ func (c *DeferredVectorBuildMaintenance) Finalize(ctx context.Context, index str
 				return err
 			}
 			cachedVlogServiced = true
-			bgStorageVlogServiced = !c.db.cached.ExternalNonCOWStorageMaintenanceOwned()
 		}
 		if c.db.bgVac.deferredVectorBuildDebt.Load() {
 			if err := c.db.bgVac.runOnceContextLocked(ctx, c.db, true); err != nil && !errors.Is(err, errVacuumUnsupported) {
@@ -660,12 +658,7 @@ func (db *DB) endDeferredVectorBuild() {
 	db.releaseDeferredVectorBuildVlogMaintenance(false)
 }
 
-func (db *DB) releaseDeferredVectorBuildVlogMaintenance(serviced bool) {
-	bgServiced := serviced && db != nil && db.cached != nil && !db.cached.ExternalNonCOWStorageMaintenanceOwned()
-	db.releaseDeferredVectorBuildMaintenance(serviced, bgServiced)
-}
-
-func (db *DB) releaseDeferredVectorBuildMaintenance(cachedServiced, bgStorageServiced bool) {
+func (db *DB) releaseDeferredVectorBuildVlogMaintenance(cachedServiced bool) {
 	if db == nil {
 		return
 	}
@@ -673,11 +666,9 @@ func (db *DB) releaseDeferredVectorBuildMaintenance(cachedServiced, bgStorageSer
 		db.cached.EndDeferredVectorBuildMaintenance(cachedServiced)
 	}
 	wasDeferred := db.bgStorageMaintain.deferredVectorBuildDeferred.Swap(false)
-	if db.bgStorageMaintain.Enabled() {
+	if db.bgStorageMaintain.Enabled() && wasDeferred {
 		db.bgStorageMaintain.wakeFromCleanLatch()
-		if wasDeferred || !bgStorageServiced {
-			db.bgStorageMaintain.Kick()
-		}
+		db.bgStorageMaintain.Kick()
 	}
 }
 

@@ -2,6 +2,7 @@ package kv
 
 import (
 	"context"
+	"errors"
 	"time"
 
 	"treedb.dev/engine/caching"
@@ -111,6 +112,8 @@ func (db *DB) CompactStoragePlan(ctx context.Context, opts CompactStorageOptions
 	return db.backend.CompactStoragePlan(ctx, treedbdb.CompactStorageOptions(opts))
 }
 
+var errCompactStorageDeferredVectorBuildActive = errors.New("treedb: compact storage deferred while vector build active")
+
 // CompactStorage runs the canonical full storage cleanup sequence across all
 // TreeDB storage domains: value_vlog rewrite & GC, leaf_vlog active-lane
 // sealing + ZSTD repack & GC (in CompactStorageFull / CompactStorageExhaustive),
@@ -128,6 +131,10 @@ func (db *DB) CompactStoragePlan(ctx context.Context, opts CompactStorageOptions
 //   - VacuumIndexOnline: low-level index.db-only B-tree defragmentation
 //     (< 1ms no-op when the published index root is already clean).
 func (db *DB) CompactStorage(ctx context.Context, opts CompactStorageOptions) (CompactStorageStats, error) {
+	return db.compactStorage(ctx, opts, false)
+}
+
+func (db *DB) compactStorage(ctx context.Context, opts CompactStorageOptions, respectDeferredVectorBuild bool) (CompactStorageStats, error) {
 	var out CompactStorageStats
 	if err := db.ensureOpen(); err != nil {
 		return out, err
@@ -153,11 +160,16 @@ func (db *DB) CompactStorage(ctx context.Context, opts CompactStorageOptions) (C
 	if db.bgVac.deferredVectorBuildClosed.Load() {
 		return out, ErrClosed
 	}
+	if respectDeferredVectorBuild && db.bgVac.deferredVectorBuildActive(time.Now(), db) {
+		return out, errCompactStorageDeferredVectorBuildActive
+	}
 	_, finishMaintenance, err := db.beginFullScanMaintenanceContext(ctx, "compact-storage")
 	if err != nil {
 		return out, err
 	}
-	db.endDeferredVectorBuild()
+	if !respectDeferredVectorBuild {
+		db.endDeferredVectorBuild()
+	}
 	success := false
 	defer func() { finishMaintenance(success) }()
 

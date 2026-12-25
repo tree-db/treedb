@@ -10,6 +10,9 @@ import (
 	"time"
 
 	"treedb.dev/engine/page"
+	"treedb.dev/internal/commitlog"
+	"treedb.dev/internal/iterator"
+	"treedb.dev/internal/memtable"
 	"treedb.dev/internal/valuelog"
 )
 
@@ -381,4 +384,435 @@ func TestLeafGenerationPackAndGC_ReclaimsSourcesWithoutManualFallbackRefresh(t *
 	if err != nil || !bytes.Equal(got900, bytes.Repeat([]byte{'a'}, 32)) {
 		t.Fatalf("pack-0900=%q err=%v", got900, err)
 	}
+}
+
+func TestLeafGenerationGC_OrdinaryGCReclaimsDeletedGenerationWithConservativePinsAfterFallbackRefresh(t *testing.T) {
+	d, leafLog, dir := openCommandWALLeafGCTestDB(t)
+
+	writeLeafGenerationKeys(t, d, "k", 64, 'a')
+	if err := d.Checkpoint(); err != nil {
+		t.Fatalf("Checkpoint gen1: %v", err)
+	}
+	if err := d.RefreshCommandWALCheckpointFallback(); err != nil {
+		t.Fatalf("RefreshCommandWALCheckpointFallback gen1: %v", err)
+	}
+	path1, fileID1 := currentLeafSegmentOrFatal(t, leafLog)
+	rawFileID1 := page.ValueLogSegmentID(fileID1)
+
+	if err := leafLog.rotateLeaf(); err != nil {
+		t.Fatalf("rotateLeaf: %v", err)
+	}
+	writeLeafGenerationKeys(t, d, "k", 64, 'b')
+	path2, _ := currentLeafSegmentOrFatal(t, leafLog)
+
+	// Before fallback refresh, ordinary GC (ConvergeFallback: false) must preserve
+	// the older fallback root and keep gen1 retiring.
+	beforeStats, err := d.LeafGenerationGC(context.Background(), LeafGenerationGCOptions{})
+	if err != nil {
+		t.Fatalf("ordinary LeafGenerationGC before fallback refresh: %v", err)
+	}
+	if beforeStats.GenerationsRetiring != 1 || beforeStats.GenerationsDeleted != 0 {
+		t.Fatalf("ordinary GC before fallback refresh=%+v want retiring=1 deleted=0", beforeStats)
+	}
+	if _, err := os.Stat(path1); err != nil {
+		t.Fatalf("ordinary GC removed fallback-protected gen1: %v", err)
+	}
+
+	// Converge the fallback slot via RefreshCommandWALCheckpointFallback. Even if
+	// both durable slots still hold conservative outerLeafDependencyReuse pins for
+	// gen1, ordinary LeafGenerationGC (ConvergeFallback: false) must drop those
+	// stale pins and reclaim the already-deleted generation.
+	if err := d.RefreshCommandWALCheckpointFallback(); err != nil {
+		t.Fatalf("RefreshCommandWALCheckpointFallback gen2: %v", err)
+	}
+	afterStats, err := d.LeafGenerationGC(context.Background(), LeafGenerationGCOptions{})
+	if err != nil {
+		t.Fatalf("ordinary LeafGenerationGC after fallback refresh: %v", err)
+	}
+	if afterStats.GenerationsDeleted != 1 || afterStats.FilesDeleted != 1 || afterStats.BytesDeleted <= 0 {
+		t.Fatalf("ordinary GC after fallback refresh did not reclaim dead gen1: %+v", afterStats)
+	}
+	if err := waitForPathRemoval(path1, 5*time.Second); err != nil {
+		t.Fatalf("waitForPathRemoval(%s): %v", path1, err)
+	}
+	if _, err := os.Stat(path2); err != nil {
+		t.Fatalf("live leaf segment removed: %v", err)
+	}
+	manifest := loadLeafGenerationManifestOrFatal(t, dir)
+	for _, gen := range manifest.Generations {
+		for _, fid := range gen.FileIDs {
+			if fid == rawFileID1 {
+				t.Fatalf("deleted generation file %d still in manifest: %+v", rawFileID1, gen)
+			}
+		}
+	}
+}
+
+// publishOrderedCollectionLeafKeys publishes a delta against an ordered
+// collection root (recorded under maintenanceTestCollectionRootKey). Unlike
+// ordinary DATA batches, ordered multi-root publishes use
+// planOuterLeafBaseDependencyReuseV1 (ordinaryRawProducer == false), so a
+// second overwrite into an already-known leaf generation conservatively retains
+// the superseded generation's durable pin even after all its leaves are dead.
+func publishOrderedCollectionLeafKeys(t *testing.T, d *DB, baseRoot uint64, start, count int, fill byte, commandKey string) uint64 {
+	t.Helper()
+	mt, err := memtable.NewWithCapacityMode(64*1024, memtable.ModeHashSorted)
+	if err != nil {
+		t.Fatalf("memtable.NewWithCapacityMode: %v", err)
+	}
+	val := bytes.Repeat([]byte{fill}, 32)
+	for i := 0; i < count; i++ {
+		mt.Set([]byte(fmt.Sprintf("col-%04d", start+i)), val)
+	}
+	mt.Freeze()
+	inputs := []OrderedRootDeltaPublishInput{{BaseRoot: baseRoot, Iter: mt.NewIterator(nil, nil)}}
+	var roots []uint64
+	if d.commandWAL {
+		_, roots, err = d.PublishOrderedRootDeltaGroupWithCommandWALContextAndSystemDeltaBuilder(
+			inputs,
+			mustRawKVCommandWALIntent(t, d, commandKey, "1"),
+			func(_ CommandWALPublishContext, roots []uint64) (iterator.UnsafeIterator, error) {
+				return mustFrozenRawMemtable(t, maintenanceTestCollectionRootKey, encodeMaintenanceRootID(roots[0])).NewIterator(nil, nil), nil
+			},
+		)
+	} else {
+		_, roots, err = d.PublishOrderedRootDeltaGroupWithSystemDeltaBuilder(
+			inputs,
+			func(roots []uint64) (iterator.UnsafeIterator, error) {
+				return mustFrozenRawMemtable(t, maintenanceTestCollectionRootKey, encodeMaintenanceRootID(roots[0])).NewIterator(nil, nil), nil
+			},
+		)
+	}
+	if err != nil {
+		t.Fatalf("publishOrderedCollectionLeafKeys(%s): %v", commandKey, err)
+	}
+	return roots[0]
+}
+
+func TestLeafGenerationGC_OrdinaryGCPreservesDistinctFallbackRootWhenDeletedGenerationUnpruned(t *testing.T) {
+	d, leafLog, dir := openCommandWALLeafGCTestDB(t)
+
+	root := publishOrderedCollectionLeafKeys(t, d, 0, 0, 512, 'a', "cmd/g1")
+	if err := d.Checkpoint(); err != nil {
+		t.Fatalf("Checkpoint gen1: %v", err)
+	}
+	if err := d.RefreshCommandWALCheckpointFallback(); err != nil {
+		t.Fatalf("RefreshCommandWALCheckpointFallback gen1: %v", err)
+	}
+	path1, fileID1 := currentLeafSegmentOrFatal(t, leafLog)
+	rawFileID1 := page.ValueLogSegmentID(fileID1)
+
+	// Two-step overwrite into gen2: batch 1 rotates to gen2 while gen1 still
+	// holds live keys [256,512), so the exact scan pins {gen1, gen2}; batch 2
+	// overwrites the remaining keys into already-known gen2 so
+	// planOuterLeafBaseDependencyReuseV1 conservatively retains gen1's durable
+	// pin even though gen1 is now completely unreachable from the B-tree.
+	if err := leafLog.rotateLeaf(); err != nil {
+		t.Fatalf("rotateLeaf gen2: %v", err)
+	}
+	root = publishOrderedCollectionLeafKeys(t, d, root, 0, 256, 'b', "cmd/g2a")
+	root = publishOrderedCollectionLeafKeys(t, d, root, 256, 256, 'b', "cmd/g2b")
+	if err := d.Checkpoint(); err != nil {
+		t.Fatalf("Checkpoint gen2: %v", err)
+	}
+	if err := d.RefreshCommandWALCheckpointFallback(); err != nil {
+		t.Fatalf("RefreshCommandWALCheckpointFallback gen2: %v", err)
+	}
+	path2, _ := currentLeafSegmentOrFatal(t, leafLog)
+
+	// Publish gen3 into one durable slot without converging the fallback slot so
+	// selected holds gen3 and fallback holds gen2, while gen1 is unreachable from
+	// both recoverable roots yet still conservatively pinned by durable slots.
+	if err := leafLog.rotateLeaf(); err != nil {
+		t.Fatalf("rotateLeaf gen3: %v", err)
+	}
+	_ = publishOrderedCollectionLeafKeys(t, d, root, 0, 256, 'c', "cmd/g3")
+	if err := d.Checkpoint(); err != nil {
+		t.Fatalf("Checkpoint gen3: %v", err)
+	}
+	path3, _ := currentLeafSegmentOrFatal(t, leafLog)
+
+	d.durablePublishMu.Lock()
+	selectedBefore := d.durableRoot.slotRecord[d.durableRoot.slot]
+	fallbackBefore := d.durableRoot.slotRecord[d.durableRoot.slot^1]
+	rootsEqualBefore := d.commandWALCheckpointRootsEqualLocked(selectedBefore, fallbackBefore)
+	d.durablePublishMu.Unlock()
+	if rootsEqualBefore || selectedBefore.AppliedCommandLSN == fallbackBefore.AppliedCommandLSN {
+		t.Fatalf("expected distinct selected and fallback roots before GC: selected=%+v fallback=%+v", selectedBefore, fallbackBefore)
+	}
+
+	// Ordinary GC (ConvergeFallback: false) marks gen1 deleted, leaves it
+	// unpruned (hasUnprunedDeleted == true) while conservative durable pins hold
+	// it, and MUST preserve the distinct older gen2 fallback root.
+	if _, err := d.LeafGenerationGC(context.Background(), LeafGenerationGCOptions{}); err != nil {
+		t.Fatalf("ordinary LeafGenerationGC with distinct fallback: %v", err)
+	}
+
+	d.durablePublishMu.Lock()
+	selectedAfter := d.durableRoot.slotRecord[d.durableRoot.slot]
+	fallbackAfter := d.durableRoot.slotRecord[d.durableRoot.slot^1]
+	rootsEqualAfter := d.commandWALCheckpointRootsEqualLocked(selectedAfter, fallbackAfter)
+	d.durablePublishMu.Unlock()
+	if rootsEqualAfter {
+		t.Fatalf("ordinary GC unexpectedly converged distinct fallback root: selected=%+v fallback=%+v", selectedAfter, fallbackAfter)
+	}
+	if selectedAfter != selectedBefore || fallbackAfter != fallbackBefore {
+		t.Fatalf("ordinary GC mutated durable slots: before=(%+v,%+v) after=(%+v,%+v)", selectedBefore, fallbackBefore, selectedAfter, fallbackAfter)
+	}
+	if _, err := os.Stat(path2); err != nil {
+		t.Fatalf("fallback-protected gen2 segment removed: %v", err)
+	}
+	if _, err := os.Stat(path3); err != nil {
+		t.Fatalf("live gen3 segment removed: %v", err)
+	}
+	manifestBeforeRefresh := loadLeafGenerationManifestOrFatal(t, dir)
+	foundDeletedGen1 := false
+	for _, gen := range manifestBeforeRefresh.Generations {
+		for _, fid := range gen.FileIDs {
+			if fid == rawFileID1 && gen.State == leafGenerationStateDeleted {
+				foundDeletedGen1 = true
+			}
+		}
+	}
+	if !foundDeletedGen1 {
+		t.Fatalf("expected gen1 (file %d) to remain unpruned deleted while slots diverge, manifest=%+v", rawFileID1, manifestBeforeRefresh.Generations)
+	}
+
+	// Once the caller explicitly converges the fallback slot onto gen3, ordinary
+	// GC drops conservative durable pins and reclaims gen1 while keeping live gen2/gen3.
+	if err := d.RefreshCommandWALCheckpointFallback(); err != nil {
+		t.Fatalf("RefreshCommandWALCheckpointFallback gen3: %v", err)
+	}
+	if _, err := d.LeafGenerationGC(context.Background(), LeafGenerationGCOptions{}); err != nil {
+		t.Fatalf("ordinary LeafGenerationGC after fallback convergence: %v", err)
+	}
+	if err := waitForPathRemoval(path1, 5*time.Second); err != nil {
+		t.Fatalf("waitForPathRemoval(%s): %v", path1, err)
+	}
+	if _, err := os.Stat(path2); err != nil {
+		t.Fatalf("live gen2 segment removed: %v", err)
+	}
+	if _, err := os.Stat(path3); err != nil {
+		t.Fatalf("live gen3 segment removed: %v", err)
+	}
+}
+
+func TestLeafGenerationGC_RefreshDeletedOuterLeafSlotsAbortsOnConcurrentWriteWithoutOverwritingFallback(t *testing.T) {
+	t.Run("command_wal_staged_lsn_advance", func(t *testing.T) {
+		d, leafLog, _ := openCommandWALLeafGCTestDB(t)
+
+		root := publishOrderedCollectionLeafKeys(t, d, 0, 0, 512, 'a', "cmd/g1")
+		if err := d.Checkpoint(); err != nil {
+			t.Fatalf("Checkpoint gen1: %v", err)
+		}
+		if err := d.RefreshCommandWALCheckpointFallback(); err != nil {
+			t.Fatalf("RefreshCommandWALCheckpointFallback gen1: %v", err)
+		}
+		if err := leafLog.rotateLeaf(); err != nil {
+			t.Fatalf("rotateLeaf gen2: %v", err)
+		}
+		root = publishOrderedCollectionLeafKeys(t, d, root, 0, 256, 'b', "cmd/g2a")
+		_ = publishOrderedCollectionLeafKeys(t, d, root, 256, 256, 'b', "cmd/g2b")
+		if err := d.Checkpoint(); err != nil {
+			t.Fatalf("Checkpoint gen2: %v", err)
+		}
+		if err := d.RefreshCommandWALCheckpointFallback(); err != nil {
+			t.Fatalf("RefreshCommandWALCheckpointFallback gen2: %v", err)
+		}
+
+		// Transition gen1 into State == deleted while both converged slots still
+		// conservatively pin gen1 in their StableResourceSets.
+		outcome, err := d.leafGenerationGCWithOutcome(context.Background(), LeafGenerationGCOptions{}, true)
+		if err != nil {
+			t.Fatalf("leafGenerationGCWithOutcome: %v", err)
+		}
+		if !outcome.hasUnprunedDeleted {
+			t.Fatalf("expected hasUnprunedDeleted=true while conservative pins remain, outcome=%+v", outcome)
+		}
+
+		d.durablePublishMu.Lock()
+		beforeSelected := d.durableRoot.slotRecord[d.durableRoot.slot]
+		d.durablePublishMu.Unlock()
+
+		var hookFired bool
+		var injectedCommitSeq uint64
+		var injectedLSN uint64
+		d.testCommandWALAfterBuilderAcquireHook = func() {
+			if hookFired {
+				return
+			}
+			hookFired = true
+			d.testCommandWALAfterBuilderAcquireHook = nil
+			payload, err := commitlog.EncodeRawKVBatchPayload(nil)
+			if err != nil {
+				t.Errorf("EncodeRawKVBatchPayload: %v", err)
+				return
+			}
+			intent, err := d.NewCommandWALIntent(commitlog.CommandKindRawKVBatch, commitlog.CommandScopeRawKV, commitlog.PayloadFormatRawKVBatchV1, payload)
+			if err != nil {
+				t.Errorf("NewCommandWALIntent: %v", err)
+				return
+			}
+			injectedLSN, err = d.AppendStagedCommandWALIntent(intent, true)
+			if err != nil {
+				t.Errorf("AppendStagedCommandWALIntent: %v", err)
+				return
+			}
+			if err := d.PublishStagedCommandWALNoop(intent, true); err != nil {
+				t.Errorf("PublishStagedCommandWALNoop: %v", err)
+				return
+			}
+			if st := d.State(); st != nil {
+				injectedCommitSeq = st.CommitSeq
+			}
+		}
+		defer func() { d.testCommandWALAfterBuilderAcquireHook = nil }()
+
+		refreshed, err := d.refreshDurableRootSlotsForDeletedOuterLeafFilesWithMode(nil, false)
+		if err != nil {
+			t.Fatalf("refreshDurableRootSlotsForDeletedOuterLeafFilesWithMode: %v", err)
+		}
+		if !hookFired {
+			t.Fatal("expected testCommandWALAfterBuilderAcquireHook to fire")
+		}
+		if refreshed {
+			t.Fatal("expected refreshDurableRootSlotsForDeletedOuterLeafFilesWithMode to abort cleanly without publishing")
+		}
+		if d.rootPublication != nil && d.rootPublication.coordinator != nil {
+			if err := d.rootPublication.coordinator.WaitThrough(context.Background(), injectedCommitSeq); err != nil {
+				t.Fatalf("WaitThrough injected publish: %v", err)
+			}
+		}
+
+		d.durablePublishMu.Lock()
+		gotSelected := d.durableRoot.slotRecord[d.durableRoot.slot]
+		gotFallback := d.durableRoot.slotRecord[d.durableRoot.slot^1]
+		d.durablePublishMu.Unlock()
+		if gotSelected.CommitSeq != injectedCommitSeq || gotSelected.AppliedCommandLSN != injectedLSN {
+			t.Fatalf("unexpected selected slot after concurrent publish: got=%+v want commitSeq=%d lsn=%d", gotSelected, injectedCommitSeq, injectedLSN)
+		}
+		if gotFallback != beforeSelected {
+			t.Fatalf("refresh overwrote older fallback slot after concurrent publish: got=%+v want=%+v", gotFallback, beforeSelected)
+		}
+	})
+
+	t.Run("non_command_wal_distinct_root_write", func(t *testing.T) {
+		dir := t.TempDir()
+		d, err := Open(Options{
+			Dir:                        dir,
+			CommandWAL:                 false,
+			Durability:                 DurabilityWALOnRelaxed,
+			DisableBackgroundPrune:     true,
+			IndexOuterLeavesInValueLog: true,
+			IndexPackedValuePtr:        true,
+		})
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		leafLog := newRewriteWriter(ValueLogDirPath(dir), 0, 0, 64<<20)
+		leafLog.ConfigureLeafLog(LeafLogDirPath(dir), rewriteLeafLogLaneID, 0)
+		d.SetLeafPageLog(leafLog)
+		t.Cleanup(func() {
+			_ = leafLog.Close()
+			_ = d.Close()
+		})
+
+		root := publishOrderedCollectionLeafKeys(t, d, 0, 0, 512, 'a', "cmd/g1")
+		if err := d.Checkpoint(); err != nil {
+			t.Fatalf("Checkpoint gen1: %v", err)
+		}
+		if err := d.refreshDurableRootFallback(); err != nil {
+			t.Fatalf("refreshDurableRootFallback gen1: %v", err)
+		}
+		if err := leafLog.rotateLeaf(); err != nil {
+			t.Fatalf("rotateLeaf gen2: %v", err)
+		}
+		root = publishOrderedCollectionLeafKeys(t, d, root, 0, 256, 'b', "cmd/g2a")
+		_ = publishOrderedCollectionLeafKeys(t, d, root, 256, 256, 'b', "cmd/g2b")
+		if err := d.Checkpoint(); err != nil {
+			t.Fatalf("Checkpoint gen2: %v", err)
+		}
+		if err := d.refreshDurableRootFallback(); err != nil {
+			t.Fatalf("refreshDurableRootFallback gen2: %v", err)
+		}
+
+		outcome, err := d.leafGenerationGCWithOutcome(context.Background(), LeafGenerationGCOptions{}, true)
+		if err != nil {
+			t.Fatalf("leafGenerationGCWithOutcome: %v", err)
+		}
+		if !outcome.hasUnprunedDeleted {
+			t.Fatalf("expected hasUnprunedDeleted=true while conservative pins remain, outcome=%+v", outcome)
+		}
+		if err := leafLog.rotateLeaf(); err != nil {
+			t.Fatalf("rotateLeaf gen3: %v", err)
+		}
+
+		d.durablePublishMu.Lock()
+		beforeSelected := d.durableRoot.slotRecord[d.durableRoot.slot]
+		d.durablePublishMu.Unlock()
+
+		var hookFired bool
+		var injectedCommitSeq uint64
+		var injectedUserRoot uint64
+		d.testCommandWALAfterBuilderAcquireHook = func() {
+			if hookFired {
+				return
+			}
+			hookFired = true
+			d.testCommandWALAfterBuilderAcquireHook = nil
+			// Use non-sync Write here: the outer publishCommandWALRootsWithConvergence
+			// already holds a coordinator builder token, so a synchronous WaitThrough
+			// inside this hook would wait for the outer builder to finish.
+			b := d.NewBatch()
+			val := bytes.Repeat([]byte{'c'}, 32)
+			for i := 0; i < 64; i++ {
+				if err := b.Set([]byte(fmt.Sprintf("k-%04d", i)), val); err != nil {
+					t.Errorf("Set k-%04d: %v", i, err)
+					_ = b.Close()
+					return
+				}
+			}
+			if err := b.Write(); err != nil {
+				t.Errorf("Write: %v", err)
+				_ = b.Close()
+				return
+			}
+			if err := b.Close(); err != nil {
+				t.Errorf("Close batch: %v", err)
+				return
+			}
+			if st := d.State(); st != nil {
+				injectedCommitSeq = st.CommitSeq
+				injectedUserRoot = st.RootPageID
+			}
+		}
+		defer func() { d.testCommandWALAfterBuilderAcquireHook = nil }()
+
+		refreshed, err := d.refreshDurableRootSlotsForDeletedOuterLeafFilesWithMode(nil, false)
+		if err != nil {
+			t.Fatalf("refreshDurableRootSlotsForDeletedOuterLeafFilesWithMode: %v", err)
+		}
+		if !hookFired {
+			t.Fatal("expected testCommandWALAfterBuilderAcquireHook to fire")
+		}
+		if refreshed {
+			t.Fatal("expected refreshDurableRootSlotsForDeletedOuterLeafFilesWithMode to abort cleanly without publishing")
+		}
+		if d.rootPublication != nil && d.rootPublication.coordinator != nil {
+			if err := d.rootPublication.coordinator.WaitThrough(context.Background(), injectedCommitSeq); err != nil {
+				t.Fatalf("WaitThrough concurrent write: %v", err)
+			}
+		}
+
+		d.durablePublishMu.Lock()
+		gotSelected := d.durableRoot.slotRecord[d.durableRoot.slot]
+		gotFallback := d.durableRoot.slotRecord[d.durableRoot.slot^1]
+		d.durablePublishMu.Unlock()
+		if gotSelected.CommitSeq != injectedCommitSeq || gotSelected.UserRootPageID != injectedUserRoot || gotSelected.UserRootPageID == beforeSelected.UserRootPageID {
+			t.Fatalf("unexpected selected slot after concurrent write: got=%+v want commitSeq=%d userRoot=%d (before=%d)", gotSelected, injectedCommitSeq, injectedUserRoot, beforeSelected.UserRootPageID)
+		}
+		if gotFallback != beforeSelected {
+			t.Fatalf("refresh overwrote distinct older fallback root after concurrent write: got=%+v want=%+v", gotFallback, beforeSelected)
+		}
+	})
 }

@@ -222,11 +222,15 @@ func (db *DB) publishCurrentCommandWALRootsTeardownPinned(appliedLSN uint64, cov
 	return db.publishCommandWALRootsWithMode(0, 0, appliedLSN, covered, sync, true, true, false, false, nil)
 }
 
-func (db *DB) publishCurrentCommandWALRootsExactTeardownPinned(appliedLSN uint64, covered []CommandWALLSNRange, sync bool, owner *transactionowner.Owner) error {
-	return db.publishCommandWALRootsWithMode(0, 0, appliedLSN, covered, sync, true, true, true, true, owner)
+func (db *DB) publishCurrentCommandWALRootsExactTeardownPinned(appliedLSN uint64, covered []CommandWALLSNRange, sync bool, owner *transactionowner.Owner, requireConvergedSlots bool) error {
+	return db.publishCommandWALRootsWithConvergence(0, 0, appliedLSN, covered, sync, true, true, true, true, owner, requireConvergedSlots)
 }
 
 func (db *DB) publishCommandWALRootsWithMode(newRootID uint64, sysRootID uint64, appliedLSN uint64, covered []CommandWALLSNRange, sync bool, currentRoots bool, teardownPinned bool, forceExactDependencyScan bool, maintenanceCommit bool, owner *transactionowner.Owner) error {
+	return db.publishCommandWALRootsWithConvergence(newRootID, sysRootID, appliedLSN, covered, sync, currentRoots, teardownPinned, forceExactDependencyScan, maintenanceCommit, owner, false)
+}
+
+func (db *DB) publishCommandWALRootsWithConvergence(newRootID uint64, sysRootID uint64, appliedLSN uint64, covered []CommandWALLSNRange, sync bool, currentRoots bool, teardownPinned bool, forceExactDependencyScan bool, maintenanceCommit bool, owner *transactionowner.Owner, requireConvergedSlots bool) error {
 	if db == nil {
 		return ErrClosed
 	}
@@ -292,19 +296,36 @@ func (db *DB) publishCommandWALRootsWithMode(newRootID uint64, sysRootID uint64,
 		// overwritten by roots captured before the wait.
 		db.mu.RLock()
 		baseSeq = db.meta.CommitSeq
+		metaAppliedLSN := db.meta.AppliedCommandLSN
 		newRootID = db.meta.UserRootPageID
 		sysRootID = db.meta.SystemRootPageID
 		db.mu.RUnlock()
+		if requireConvergedSlots &&
+			((owner == nil && appliedLSN != metaAppliedLSN) ||
+				!db.durableRootSlotsConvergedLocked(baseSeq, metaAppliedLSN)) {
+			return errDurableRootSlotsNotConverged
+		}
 		rootsUnchanged = true
 		// This path binds the existing user root, rather than accepting a
 		// constructed candidate. Transfer only coverage of this exact base.
 		negativeCoverage = db.prepareNegativeCoverage(idx, baseSeq, newRootID, newRootID, nil)
-	} else if rootsUnchanged {
-		// Re-verify under durablePublishMu so rawIndexID matches idx.id at
-		// publish time and concurrent commits/cutovers cannot alias a stale base.
-		db.mu.RLock()
-		rootsUnchanged = db.meta.CommitSeq == baseSeq && newRootID == db.meta.UserRootPageID && sysRootID == db.meta.SystemRootPageID
-		db.mu.RUnlock()
+	} else {
+		if requireConvergedSlots {
+			db.mu.RLock()
+			metaAppliedLSN := db.meta.AppliedCommandLSN
+			db.mu.RUnlock()
+			if (owner == nil && appliedLSN != metaAppliedLSN) ||
+				!db.durableRootSlotsConvergedLocked(baseSeq, metaAppliedLSN) {
+				return errDurableRootSlotsNotConverged
+			}
+		}
+		if rootsUnchanged {
+			// Re-verify under durablePublishMu so rawIndexID matches idx.id at
+			// publish time and concurrent commits/cutovers cannot alias a stale base.
+			db.mu.RLock()
+			rootsUnchanged = db.meta.CommitSeq == baseSeq && newRootID == db.meta.UserRootPageID && sysRootID == db.meta.SystemRootPageID
+			db.mu.RUnlock()
+		}
 	}
 	var vlogRefDelta *valueLogRefDelta
 	if rootsUnchanged && !forceExactDependencyScan {
@@ -439,7 +460,24 @@ func (db *DB) RefreshCommandWALCheckpointFallback() error {
 	return db.refreshDurableRootFallback()
 }
 
-var errDurableRootFallbackDidNotConverge = errors.New("command WAL checkpoint fallback refresh did not converge")
+var (
+	errDurableRootFallbackDidNotConverge = errors.New("command WAL checkpoint fallback refresh did not converge")
+	errDurableRootSlotsNotConverged      = errors.New("treedb: durable root slots not converged")
+)
+
+func (db *DB) durableRootSlotsConvergedLocked(expectedCommitSeq, expectedAppliedLSN uint64) bool {
+	if db.durableRoot.pending != nil || len(db.durableRoot.ambiguous) != 0 || db.durableRoot.slot > 1 {
+		return false
+	}
+	selected := db.durableRoot.slotRecord[db.durableRoot.slot]
+	fallback := db.durableRoot.slotRecord[db.durableRoot.slot^1]
+	return selected.CommitSeq > 0 &&
+		selected.CommitSeq == expectedCommitSeq &&
+		selected.AppliedCommandLSN == expectedAppliedLSN &&
+		(fallback.CommitSeq == 0 ||
+			(fallback.AppliedCommandLSN == selected.AppliedCommandLSN &&
+				db.commandWALCheckpointRootsEqualLocked(selected, fallback)))
+}
 
 // checkpointFallbackMinRetiredPages triggers same-CommitSeq two-slot fallback
 // convergence at the end of Checkpoint() when the lagging alternate slot pins
@@ -764,8 +802,14 @@ func (db *DB) refreshDurableRootFallbackWithOwnerAndHook(owner *transactionowner
 // and recoverable roots (State == deleted). Each refresh is a same-root,
 // same-LSN metadata publication using an exact dependency scan so both durable
 // slots drop those dead leaf identity pins safely on disk before GC unlinks
-// the files.
+// the files. When allowConvergeFallback is false, refresh only proceeds when
+// both durable root slots are already converged onto the current visible root
+// so ordinary GC never overwrites a distinct older fallback slot.
 func (db *DB) refreshDurableRootSlotsForDeletedOuterLeafFiles(owner *transactionowner.Owner) (bool, error) {
+	return db.refreshDurableRootSlotsForDeletedOuterLeafFilesWithMode(owner, true)
+}
+
+func (db *DB) refreshDurableRootSlotsForDeletedOuterLeafFilesWithMode(owner *transactionowner.Owner, allowConvergeFallback bool) (bool, error) {
 	if db == nil || db.readOnly || !db.indexOuterLeavesInValueLog {
 		return false, nil
 	}
@@ -841,10 +885,16 @@ func (db *DB) refreshDurableRootSlotsForDeletedOuterLeafFiles(owner *transaction
 			})
 		}
 		db.durablePublishMu.Lock()
-		checkSet(db.durableRoot.slotResources[0])
-		checkSet(db.durableRoot.slotResources[1])
+		canRefreshSlots := allowConvergeFallback
+		if !canRefreshSlots {
+			canRefreshSlots = db.durableRootSlotsConvergedLocked(visible.CommitSeq, visible.AppliedCommandLSN)
+		}
+		if canRefreshSlots {
+			checkSet(db.durableRoot.slotResources[0])
+			checkSet(db.durableRoot.slotResources[1])
+		}
 		db.durablePublishMu.Unlock()
-		if !needsRefresh && runtime != nil {
+		if canRefreshSlots && !needsRefresh && runtime != nil {
 			runtime.mu.Lock()
 			if runtime.poison == nil {
 				checkSet(runtime.visibleResources)
@@ -857,7 +907,10 @@ func (db *DB) refreshDurableRootSlotsForDeletedOuterLeafFiles(owner *transaction
 			return refreshedAny, nil
 		}
 
-		if err := db.publishCurrentCommandWALRootsExactTeardownPinned(appliedLSN, nil, true, owner); err != nil {
+		if err := db.publishCurrentCommandWALRootsExactTeardownPinned(appliedLSN, nil, true, owner, !allowConvergeFallback); err != nil {
+			if errors.Is(err, errDurableRootSlotsNotConverged) {
+				return refreshedAny, nil
+			}
 			return refreshedAny, err
 		}
 		refreshedAny = true

@@ -179,13 +179,48 @@ func (db *DB) CompactStorage(ctx context.Context, opts CompactStorageOptions) (C
 		}
 	}
 	finishValueLogFence := func() {}
+	fenceActive := false
+	defer func() {
+		if fenceActive {
+			finishValueLogFence()
+		}
+	}()
+	var preReclaimedSegments int
+	var preReclaimedBytes int64
+	var preReclaimedPendingSegments int
+	var preReclaimedPendingBytes int64
 	if db.cached != nil && opts.UnsafeValueLogReclaimFencedUnreferenced {
 		var err error
-		// Quick avoids rotating tiny active value/leaf lanes by fencing writers
-		// in place while protecting ValueLogInUsePaths. Default/Full/Exhaustive
-		// retain the rotating maintenance fence so a fully dead current segment
-		// can leave ValueLogInUsePaths and be reclaimed.
-		if !callerExplicitFence && autoFencedInUseOnly && opts.Mode == CompactStorageQuick {
+		// Quick and Full/Default avoid blindly rotating all 8 striped active
+		// value/leaf lanes when underfilled active writers have 0% (or below-policy)
+		// stale data. In Default/Full, selectively rotate only active value_vlog
+		// segments that are fully dead or cross stale-evacuation thresholds; only
+		// Exhaustive (or an explicit caller fence) rotates all active writers.
+		if !callerExplicitFence && autoFencedInUseOnly && opts.Mode != CompactStorageExhaustive {
+			if opts.Mode != CompactStorageQuick {
+				staleActiveIDs, staleErr := db.backend.SelectStaleActiveValueLogIDs(ctx, treedbdb.CompactStorageOptions(opts), db.cached.ValueLogInUsePaths())
+				if staleErr != nil {
+					return out, staleErr
+				}
+				if len(staleActiveIDs) > 0 {
+					reclaimStart := time.Now()
+					reclaimStats, reclaimErr := db.cached.ReclaimObservedValueLogSources(ctx, staleActiveIDs)
+					if reclaimErr != nil && !treedbdb.IsCompactStorageOnlyStaleRootError(reclaimErr) {
+						return out, reclaimErr
+					}
+					if reclaimStats.SegmentsDeleted > 0 || reclaimStats.ObservedSourceSegmentsDeleted > 0 {
+						preReclaimedSegments = max(reclaimStats.SegmentsDeleted, reclaimStats.ObservedSourceSegmentsDeleted)
+						preReclaimedBytes = max(reclaimStats.BytesDeleted, reclaimStats.ObservedSourceBytesDeleted)
+						out.Phases = append(out.Phases, treedbdb.CompactStoragePhaseStats{
+							Name:          "reclaim-stale-active-value-logs",
+							Status:        CompactStoragePhaseStatusSucceeded,
+							WallTimeNanos: time.Since(reclaimStart).Nanoseconds(),
+						})
+					}
+					preReclaimedPendingSegments = reclaimStats.SegmentsPending
+					preReclaimedPendingBytes = reclaimStats.BytesPending
+				}
+			}
 			finishValueLogFence, err = db.cached.BeginValueLogWriterFence(ctx)
 		} else {
 			finishValueLogFence, err = db.cached.BeginValueLogMaintenanceFence(ctx)
@@ -193,6 +228,7 @@ func (db *DB) CompactStorage(ctx context.Context, opts CompactStorageOptions) (C
 		if err != nil {
 			return out, err
 		}
+		fenceActive = true
 		start := time.Now()
 		pruned, err := db.cached.PruneRetainedValueLogsForMaintenanceWithProgress(ctx)
 		if pruned {
@@ -205,20 +241,12 @@ func (db *DB) CompactStorage(ctx context.Context, opts CompactStorageOptions) (C
 			})
 		}
 		if err != nil {
-			finishValueLogFence()
 			return out, err
 		}
 		if err := db.backend.RefreshValueLogSet(); err != nil {
-			finishValueLogFence()
 			return out, err
 		}
 	}
-	fenceActive := true
-	defer func() {
-		if fenceActive {
-			finishValueLogFence()
-		}
-	}()
 	var stats treedbdb.CompactStorageStats
 	if db.cached != nil && db.cached.COWMode() {
 		stats, err = db.cached.CompactStorage(ctx, treedbdb.CompactStorageOptions(opts), nil)
@@ -232,6 +260,16 @@ func (db *DB) CompactStorage(ctx context.Context, opts CompactStorageOptions) (C
 	}
 	if len(out.Phases) > 0 {
 		stats.Phases = append(out.Phases, stats.Phases...)
+	}
+	if preReclaimedSegments > 0 || preReclaimedBytes > 0 {
+		stats.ValueLogGC.SegmentsDeleted += preReclaimedSegments
+		stats.ValueLogGC.BytesDeleted += preReclaimedBytes
+	}
+	if preReclaimedPendingSegments > stats.ValueLogGC.SegmentsPending {
+		stats.ValueLogGC.SegmentsPending = preReclaimedPendingSegments
+	}
+	if preReclaimedPendingBytes > stats.ValueLogGC.BytesPending {
+		stats.ValueLogGC.BytesPending = preReclaimedPendingBytes
 	}
 	if err != nil {
 		return CompactStorageStats(stats), err

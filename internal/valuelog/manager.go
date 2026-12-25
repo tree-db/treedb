@@ -273,6 +273,9 @@ type File struct {
 	producerDeleteGuards atomic.Int64
 	deleteMu             sync.Mutex
 	deleteCompleted      bool // protected by deleteMu; never recheck a retired inode
+	// legacyMappingV6 packs into the 7-byte alignment hole after deleteCompleted
+	// so sealedRewriteDecision (8B, 8B-aligned) adds 0 bytes to File (3128B).
+	legacyMappingV6 bool
 
 	// mmapData holds the current read-only mapping. Readers load it without locks.
 	mmapData         atomic.Value // stores []byte (may be nil slice)
@@ -286,7 +289,7 @@ type File struct {
 	remapWorkers sync.WaitGroup
 
 	currentMappingV6       ownedMmapV6
-	legacyMappingV6        bool
+	sealedRewriteDecision  atomic.Uint64
 	deadMappings           []ownedMmapV6
 	deadMappedBytes        atomic.Uint64
 	remapCount             atomic.Uint64
@@ -408,6 +411,7 @@ func (f *File) bumpSealedCodecEpoch() {
 		next := ((old >> sealedCodecEpochShift) + 1) << sealedCodecEpochShift
 		if f.sealedCodecFlags.CompareAndSwap(old, next) {
 			f.sealedPromotionState.Store(0)
+			f.sealedRewriteDecision.Store(0)
 			return
 		}
 	}
@@ -576,6 +580,198 @@ func (f *File) SetCachedSealedPromotionIfEpoch(epoch uint32, policyKey uint16, v
 	f.sealedPromotionState.Store(packed)
 	if f.currentWritable.Load() || (f.sealedCodecFlags.Load()>>sealedCodecEpochShift) != epoch {
 		f.sealedPromotionState.CompareAndSwap(packed, 0)
+		return false
+	}
+	return true
+}
+
+// SealedRewriteDecision caches the full policy-scoped outcome of a bounded
+// multi-codec rewrite competition probe on an immutable value-log segment,
+// including non-targetCodec winners (LZ4, ZSTDByteSplit4, Snappy, MinLZ, Raw)
+// and non-default ZSTD levels, packed losslessly into 64 bits.
+type SealedRewriteDecision struct {
+	PolicyKey       uint32
+	Probed          bool
+	Action          uint8
+	SkipReason      uint8
+	ShouldRewrite   bool
+	Incompressible  bool
+	KeepSource      bool
+	WinnerCodec     BlockCodec
+	WinnerZSTDLevel uint8
+	TargetZSTDLevel uint8
+	CounterMode     uint8
+	GeometryK       uint8
+}
+
+const (
+	SealedRewritePolicyKeyMask uint32 = 0x1FFFFF
+
+	sealedRewriteValidBit             uint64 = 1 << 0
+	sealedRewriteEpochShift           uint64 = 1
+	sealedRewriteEpochMask            uint64 = 0xFFFF
+	sealedRewritePolicyKeyShift       uint64 = 17
+	sealedRewritePolicyKeyMask64      uint64 = uint64(SealedRewritePolicyKeyMask)
+	sealedRewriteProbedBit            uint64 = 1 << 38
+	sealedRewriteActionShift          uint64 = 39
+	sealedRewriteActionMask           uint64 = 0x3
+	sealedRewriteSkipReasonShift      uint64 = 41
+	sealedRewriteSkipReasonMask       uint64 = 0x7
+	sealedRewriteShouldRewriteBit     uint64 = 1 << 44
+	sealedRewriteIncompressibleBit    uint64 = 1 << 45
+	sealedRewriteKeepSourceBit        uint64 = 1 << 46
+	sealedRewriteWinnerCodecShift     uint64 = 47
+	sealedRewriteWinnerCodecMask      uint64 = 0x7
+	sealedRewriteWinnerZSTDLevelShift uint64 = 50
+	sealedRewriteWinnerZSTDLevelMask  uint64 = 0x3
+	sealedRewriteTargetZSTDLevelShift uint64 = 52
+	sealedRewriteTargetZSTDLevelMask  uint64 = 0x3
+	sealedRewriteCounterModeShift     uint64 = 54
+	sealedRewriteCounterModeMask      uint64 = 0x3
+	sealedRewriteGeometryKShift       uint64 = 56
+	sealedRewriteGeometryKMask        uint64 = 0xFF
+)
+
+// PackSealedRewriteDecision packs (validBit, epoch16, SealedRewriteDecision)
+// into a single 64-bit word. Returns (0, false) if any field exceeds its bit width.
+func PackSealedRewriteDecision(epoch uint32, dec SealedRewriteDecision) (uint64, bool) {
+	if dec.PolicyKey > SealedRewritePolicyKeyMask ||
+		uint64(dec.Action) > sealedRewriteActionMask ||
+		uint64(dec.SkipReason) > sealedRewriteSkipReasonMask ||
+		uint64(dec.WinnerCodec) > sealedRewriteWinnerCodecMask ||
+		uint64(dec.WinnerZSTDLevel) > sealedRewriteWinnerZSTDLevelMask ||
+		uint64(dec.TargetZSTDLevel) > sealedRewriteTargetZSTDLevelMask ||
+		uint64(dec.CounterMode) > sealedRewriteCounterModeMask {
+		return 0, false
+	}
+	packed := sealedRewriteValidBit |
+		((uint64(epoch) & sealedRewriteEpochMask) << sealedRewriteEpochShift) |
+		((uint64(dec.PolicyKey) & sealedRewritePolicyKeyMask64) << sealedRewritePolicyKeyShift) |
+		(uint64(dec.Action) << sealedRewriteActionShift) |
+		(uint64(dec.SkipReason) << sealedRewriteSkipReasonShift) |
+		(uint64(dec.WinnerCodec) << sealedRewriteWinnerCodecShift) |
+		(uint64(dec.WinnerZSTDLevel) << sealedRewriteWinnerZSTDLevelShift) |
+		(uint64(dec.TargetZSTDLevel) << sealedRewriteTargetZSTDLevelShift) |
+		(uint64(dec.CounterMode) << sealedRewriteCounterModeShift) |
+		(uint64(dec.GeometryK) << sealedRewriteGeometryKShift)
+	if dec.Probed {
+		packed |= sealedRewriteProbedBit
+	}
+	if dec.ShouldRewrite {
+		packed |= sealedRewriteShouldRewriteBit
+	}
+	if dec.Incompressible {
+		packed |= sealedRewriteIncompressibleBit
+	}
+	if dec.KeepSource {
+		packed |= sealedRewriteKeepSourceBit
+	}
+	return packed, true
+}
+
+// UnpackSealedRewriteDecision decodes a 64-bit word produced by PackSealedRewriteDecision.
+func UnpackSealedRewriteDecision(packed uint64) (epoch16 uint16, dec SealedRewriteDecision, ok bool) {
+	if packed&sealedRewriteValidBit == 0 {
+		return 0, SealedRewriteDecision{}, false
+	}
+	epoch16 = uint16((packed >> sealedRewriteEpochShift) & sealedRewriteEpochMask)
+	dec = SealedRewriteDecision{
+		PolicyKey:       uint32((packed >> sealedRewritePolicyKeyShift) & sealedRewritePolicyKeyMask64),
+		Probed:          packed&sealedRewriteProbedBit != 0,
+		Action:          uint8((packed >> sealedRewriteActionShift) & sealedRewriteActionMask),
+		SkipReason:      uint8((packed >> sealedRewriteSkipReasonShift) & sealedRewriteSkipReasonMask),
+		ShouldRewrite:   packed&sealedRewriteShouldRewriteBit != 0,
+		Incompressible:  packed&sealedRewriteIncompressibleBit != 0,
+		KeepSource:      packed&sealedRewriteKeepSourceBit != 0,
+		WinnerCodec:     BlockCodec((packed >> sealedRewriteWinnerCodecShift) & sealedRewriteWinnerCodecMask),
+		WinnerZSTDLevel: uint8((packed >> sealedRewriteWinnerZSTDLevelShift) & sealedRewriteWinnerZSTDLevelMask),
+		TargetZSTDLevel: uint8((packed >> sealedRewriteTargetZSTDLevelShift) & sealedRewriteTargetZSTDLevelMask),
+		CounterMode:     uint8((packed >> sealedRewriteCounterModeShift) & sealedRewriteCounterModeMask),
+		GeometryK:       uint8((packed >> sealedRewriteGeometryKShift) & sealedRewriteGeometryKMask),
+	}
+	return epoch16, dec, true
+}
+
+// HasCachedSealedRewriteDecision reports whether f is currently sealed and
+// holds a valid cached 64-bit rewrite competition decision at the current
+// sealed codec epoch (under any policyKey).
+func (f *File) HasCachedSealedRewriteDecision() bool {
+	if f == nil || f.currentWritable.Load() || f.IsCurrentWritable() {
+		return false
+	}
+	epoch1 := f.sealedCodecFlags.Load() >> sealedCodecEpochShift
+	if f.currentWritable.Load() {
+		return false
+	}
+	packed := f.sealedRewriteDecision.Load()
+	if packed == 0 {
+		return false
+	}
+	epoch2 := f.sealedCodecFlags.Load() >> sealedCodecEpochShift
+	if f.currentWritable.Load() || epoch1 != epoch2 {
+		return false
+	}
+	epoch16, _, ok := UnpackSealedRewriteDecision(packed)
+	return ok && epoch16 == uint16(epoch1&uint32(sealedRewriteEpochMask))
+}
+
+// CachedSealedRewriteDecision returns the cached 64-bit rewrite competition
+// decision for a sealed segment matching policyKey (21-bit key). Active
+// writable segments, uncached segments, or segments cached under a different
+// epoch or policyKey return (SealedRewriteDecision{}, false).
+func (f *File) CachedSealedRewriteDecision(policyKey uint32) (dec SealedRewriteDecision, known bool) {
+	if f == nil || f.currentWritable.Load() || f.IsCurrentWritable() {
+		return SealedRewriteDecision{}, false
+	}
+	epoch1 := f.sealedCodecFlags.Load() >> sealedCodecEpochShift
+	if f.currentWritable.Load() {
+		return SealedRewriteDecision{}, false
+	}
+	packed := f.sealedRewriteDecision.Load()
+	if packed == 0 {
+		return SealedRewriteDecision{}, false
+	}
+	epoch2 := f.sealedCodecFlags.Load() >> sealedCodecEpochShift
+	if f.currentWritable.Load() || epoch1 != epoch2 {
+		return SealedRewriteDecision{}, false
+	}
+	epoch16, unpacked, ok := UnpackSealedRewriteDecision(packed)
+	if !ok || epoch16 != uint16(epoch1&uint32(sealedRewriteEpochMask)) {
+		return SealedRewriteDecision{}, false
+	}
+	if unpacked.PolicyKey != (policyKey & SealedRewritePolicyKeyMask) {
+		return SealedRewriteDecision{}, false
+	}
+	return unpacked, true
+}
+
+// SetCachedSealedRewriteDecision latches a 64-bit rewrite competition decision
+// for a sealed segment under policyKey. Active writable segments are never latched.
+func (f *File) SetCachedSealedRewriteDecision(policyKey uint32, dec SealedRewriteDecision) bool {
+	if epoch, ok := f.SealedCodecEpoch(); ok {
+		return f.SetCachedSealedRewriteDecisionIfEpoch(epoch, policyKey, dec)
+	}
+	return false
+}
+
+// SetCachedSealedRewriteDecisionIfEpoch latches a 64-bit rewrite competition
+// decision only if the segment remains sealed at the exact epoch captured
+// before probing began.
+func (f *File) SetCachedSealedRewriteDecisionIfEpoch(epoch uint32, policyKey uint32, dec SealedRewriteDecision) bool {
+	if f == nil || f.currentWritable.Load() || f.IsCurrentWritable() {
+		return false
+	}
+	if (f.sealedCodecFlags.Load() >> sealedCodecEpochShift) != epoch {
+		return false
+	}
+	dec.PolicyKey = policyKey & SealedRewritePolicyKeyMask
+	packed, ok := PackSealedRewriteDecision(epoch, dec)
+	if !ok {
+		return false
+	}
+	f.sealedRewriteDecision.Store(packed)
+	if f.currentWritable.Load() || (f.sealedCodecFlags.Load()>>sealedCodecEpochShift) != epoch {
+		f.sealedRewriteDecision.CompareAndSwap(packed, 0)
 		return false
 	}
 	return true

@@ -4899,14 +4899,17 @@ func TestCompactStorageFullSmallPrimaryConsolidationSelectorRules(t *testing.T) 
 		{Mode: CompactStorageFull, ValueLogRewriteMaxSegmentBytes: compactStorageFullConsolidateSmallValueLogMinCapBytes},
 	} {
 		got := compactStorageRewritePlanOptions(normalizeCompactStorageOptions(opts), nil)
-		if got.consolidateSmallPrimarySegmentsMaxBytes != 0 {
+		if got.AllowSmallPrimarySegmentConsolidation || got.consolidateSmallPrimarySegmentsMaxBytes != 0 {
 			t.Fatalf("opts=%+v unexpectedly enabled small primary consolidation: %+v", opts, got)
 		}
 	}
 
 	fullOpts := compactStorageRewritePlanOptions(normalizeCompactStorageOptions(CompactStorageOptions{Mode: CompactStorageFull}), nil)
-	if fullOpts.consolidateSmallPrimarySegmentsMaxBytes != compactStorageFullConsolidateSmallValueLogMaxBytes {
-		t.Fatalf("full consolidation max=%d want %d", fullOpts.consolidateSmallPrimarySegmentsMaxBytes, compactStorageFullConsolidateSmallValueLogMaxBytes)
+	if !fullOpts.AllowSmallPrimarySegmentConsolidation || fullOpts.consolidateSmallPrimarySegmentsMaxBytes != 0 {
+		t.Fatalf("full consolidation expected adaptive AllowSmallPrimarySegmentConsolidation=true and max=0, got %+v", fullOpts)
+	}
+	if gotMax, _, _ := effectiveConsolidateSmallPrimaryLimits(fullOpts, defaultValueLogRewriteSegmentBytes, 0, 0); gotMax != compactStorageFullConsolidateSmallValueLogMaxBytes {
+		t.Fatalf("baseline full consolidation max=%d want %d", gotMax, compactStorageFullConsolidateSmallValueLogMaxBytes)
 	}
 
 	files := map[uint32]*valuelog.File{

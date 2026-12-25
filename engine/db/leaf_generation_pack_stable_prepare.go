@@ -773,7 +773,7 @@ func (db *DB) PrepareLeafGenerationPackStableClosure(ctx context.Context, leafPa
 			retErr = errors.Join(retErr, cleanupErr)
 		}
 	}()
-	writer = newRewriteWriter(layout.valueVLogDir, 0, 0, 0, db.valueLogIdentityPins)
+	writer = newRewriteWriter(layout.valueVLogDir, 0, 0, db.effectiveLeafGenerationPackMaxSegmentBytes(), db.valueLogIdentityPins)
 	writer.cipher = db.frameCipher
 	if directDest {
 		writer.ConfigureLeafLog(layout.leafVLogDir, rewriteLeafLogLaneID, leafStartSeq)
@@ -822,6 +822,11 @@ func (db *DB) PrepareLeafGenerationPackStableClosure(ctx context.Context, leafPa
 	created, err := writer.createdSegmentsSnapshot()
 	if err != nil {
 		return nil, err
+	}
+	if directDest && len(created) > 1 {
+		// Direct-destination leaf rotation syncs and closes each completed
+		// valuelog.Writer before opening the next segment's writer.
+		contentSyncs += uint64(len(created) - 1)
 	}
 	if err := writer.Close(); err != nil {
 		return nil, err

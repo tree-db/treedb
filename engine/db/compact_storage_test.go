@@ -4776,20 +4776,39 @@ func TestCompactStorageSettleStopsRetryingLeafPackAfterSkip(t *testing.T) {
 	if err := d.Checkpoint(); err != nil {
 		t.Fatalf("Checkpoint: %v", err)
 	}
-	// Force MaxBytesToCopyPerPass=1 so compactStorageLeafPackDebtFromPlan falls
-	// back to reporting candidate debt on the oversize selection error while
-	// packRunOnce skips with !pack.Ran. Settle must stop after 1 attempt instead
-	// of re-auditing and retrying across all 4 settle passes.
+	// Size MaxBytesToCopyPerPass to fit the audited candidate in
+	// populateCompactStorageAudit, while seeding carry with +1 live byte so
+	// settle's packRunOnce skips on the oversize copy-limit check (!pack.Ran).
+	// Settle must stop after 1 attempt instead of re-auditing and retrying
+	// across all 4 settle passes.
+	probeOpts := normalizeCompactStorageOptions(CompactStorageOptions{
+		Mode:                          CompactStorageFull,
+		LeafPackMaxPasses:             4,
+		LeafPackMaxGenerationsPerPass: 1,
+		LeafPackMinReclaimPerCopyPPM:  1,
+	})
+	probePlanOpts := leafGenerationPackFromPlanPlanOptions(compactStorageLeafPackFromPlanOptions(probeOpts, nil, nil))
+	var carry compactStorageLeafPackPlanState
+	basePlan, err := d.compactStorageLeafGenerationPlan(context.Background(), probePlanOpts, &carry)
+	if err != nil {
+		t.Fatalf("compactStorageLeafGenerationPlan: %v", err)
+	}
+	if len(basePlan.Candidates) == 0 || basePlan.Candidates[0].BytesLive <= 0 || basePlan.Candidates[0].BytesLive+1 >= basePlan.Candidates[0].BytesTotal {
+		t.Fatalf("unexpected base leaf generation plan candidates: %+v", basePlan.Candidates)
+	}
+	cand := basePlan.Candidates[0]
 	opts := normalizeCompactStorageOptions(CompactStorageOptions{
 		Mode:                          CompactStorageFull,
 		LeafPackMaxPasses:             4,
 		LeafPackMaxGenerationsPerPass: 1,
-		LeafPackMaxBytesToCopyPerPass: 1,
+		LeafPackMaxBytesToCopyPerPass: cand.BytesLive,
 		LeafPackMinReclaimPerCopyPPM:  1,
 	})
 	var stats CompactStorageStats
 	remaining := opts.LeafPackMaxPasses
-	var carry compactStorageLeafPackPlanState
+	liveEntry := carry.live.Generations[cand.GenerationID]
+	liveEntry.LiveBytes = cand.BytesLive + 1
+	carry.live.Generations[cand.GenerationID] = liveEntry
 	auditSession := &compactStorageAuditSession{}
 	defer auditSession.close()
 	ignored := make(map[uint32]struct{})

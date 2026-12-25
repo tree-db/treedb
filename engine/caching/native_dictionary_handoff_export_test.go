@@ -3,6 +3,7 @@
 package caching
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"errors"
@@ -28,11 +29,14 @@ func NewNativeDictionaryHandoffTestFixture(t *testing.T) (*DB, *backenddb.DB, ui
 }
 
 // PackNativeDictionaryHandoffTestFixture uses the SAME owner and maintained
-// operation/adoption path. It seals existing lanes; it fabricates no catalog,
-// root, pin or dictionary record and changes no codec or storage policy.
+// operation/adoption path. It seals existing lanes, packs the catalog and
+// collection leaves, and seals the resulting SYSTEM catalog generation into
+// its own sealed generation; it fabricates no catalog, root, pin or dictionary
+// record and changes no codec or storage policy.
 func PackNativeDictionaryHandoffTestFixture(db *DB) (backenddb.LeafGenerationPackRunOnceStats, error) {
 	var stats backenddb.LeafGenerationPackRunOnceStats
-	err := db.RunBackendMaintenance(func() error {
+	backend := db.backend.(*backenddb.DB)
+	rotateAllLanes := func() error {
 		for _, lane := range db.leafLogAppendLanesSnapshot() {
 			err := func() error {
 				lane.vlogMu.Lock()
@@ -43,18 +47,54 @@ func PackNativeDictionaryHandoffTestFixture(db *DB) (backenddb.LeafGenerationPac
 				return err
 			}
 		}
+		return nil
+	}
+	packOpts := backenddb.LeafGenerationPackFromPlanOptions{
+		Sync: true, Force: true, MinPublishedAgeCommits: 1, MinCandidateGenerations: 1,
+		MaxBytesToCopy: 32 << 20, ReserveRIDs: db.ReserveValueLogRIDs,
+	}
+	if err := db.RunBackendMaintenance(func() error {
+		if err := rotateAllLanes(); err != nil {
+			return err
+		}
+		// Pass 1 packs existing sealed generations and publishes the rotated
+		// lane into the leaf-generation manifest, sealing the lane that holds
+		// the newly created catalog and collection primary leaves.
 		var err error
-		stats, err = db.backend.(*backenddb.DB).LeafGenerationPackRunOnceForPrivateCOW(db.cow.txnOwner, context.Background(), backenddb.LeafGenerationPackFromPlanOptions{
-			Sync: true, Force: true, MinPublishedAgeCommits: 1, MinCandidateGenerations: 1,
-			MaxBytesToCopy: 32 << 20, ReserveRIDs: db.ReserveValueLogRIDs,
-		})
+		stats, err = backend.LeafGenerationPackRunOnceForPrivateCOW(db.cow.txnOwner, context.Background(), packOpts)
 		if err != nil || !stats.Ran {
 			return err
 		}
+		// Pass 2 packs the newly sealed lane (moving collection primary leaves
+		// into a sealed pack generation while publishing the updated SYSTEM
+		// catalog leaf into the active writable leaf-log lane).
+		stats, err = backend.LeafGenerationPackRunOnceForPrivateCOW(db.cow.txnOwner, context.Background(), packOpts)
+		if err != nil || !stats.Ran {
+			return err
+		}
+		return rotateAllLanes()
+	}); err != nil {
+		return stats, err
+	}
+	// Publish one disjoint raw-KV user-tree update onto the newly rotated lane
+	// so the lane holding only the SYSTEM catalog leaf becomes sealed without
+	// modifying SystemRootPageID or any collection root.
+	sealBatch := db.NewBatchWithSize(1)
+	defer sealBatch.Close()
+	if err := sealBatch.Set([]byte("pack-03000"), bytes.Repeat([]byte{6}, 128)); err != nil {
+		return stats, err
+	}
+	f := &cowPressureRolloverFixture{db: db, backend: backend}
+	if err := f.write(sealBatch, true, nil); err != nil {
+		return stats, err
+	}
+	if err := db.Checkpoint(); err != nil {
+		return stats, err
+	}
+	err := db.RunBackendMaintenance(func() error {
 		// Plan the actual published catalog cut under this same maintenance
 		// fence. This is no extra pack/checkpoint/retry and must not hide a
 		// missing generation behind a later dictionary-reader assertion.
-		backend := db.backend.(*backenddb.DB)
 		published, ok := backend.StateToken()
 		if !ok || published.SystemRootPageID == 0 {
 			return errors.New("packed native catalog has no published SYSTEM root")
@@ -211,11 +251,39 @@ func CheckNativeDictionaryHandoffForTest(db *DB, capture backenddb.NativeSemanti
 	}
 	resultErr = db.RunBackendMaintenance(func() error {
 		var err error
-		// This second pack rewrites the already packed, sealed real catalog.
+		beforeLeaf, err := nativeDictionaryCatalogPointer(capture.Snapshot())
+		if err != nil {
+			return err
+		}
+		beforeSegID := page.ValueLogSegmentID(beforeLeaf.FileID)
+		plan, err := backend.LeafGenerationPlan(context.Background(), backenddb.LeafGenerationPlanOptions{
+			Force: true, MinPublishedAgeCommits: 1, MinCandidateGenerations: 1,
+		})
+		if err != nil {
+			return fmt.Errorf("plan native dictionary handoff source: %w", err)
+		}
+		var beforeGenBytesToCopy int64
+		for _, cand := range plan.Candidates {
+			for _, fid := range cand.FileIDs {
+				if fid == beforeSegID {
+					beforeGenBytesToCopy = cand.BytesToCopy
+					break
+				}
+			}
+			if beforeGenBytesToCopy > 0 {
+				break
+			}
+		}
+		if beforeGenBytesToCopy <= 0 {
+			return fmt.Errorf("actual native SYSTEM dictionary operand segment %d is not in a sealed pack candidate generation", beforeSegID)
+		}
+		// This second pack rewrites the already packed, sealed real catalog
+		// generation alone (without also pulling in sealed collection-root
+		// generations, which defer SYSTEM leaf rewrites onto db.leafPageLog).
 		// Force selects dense sources but does not waive owner/root validation.
 		receipt.Pack, err = backend.LeafGenerationPackRunOnceForPrivateCOW(c.txnOwner, context.Background(), backenddb.LeafGenerationPackFromPlanOptions{
 			Sync: true, Force: true, MinPublishedAgeCommits: 1, MinCandidateGenerations: 1,
-			MaxBytesToCopy: 32 << 20, ReserveRIDs: db.ReserveValueLogRIDs,
+			MaxGenerations: 1, MaxBytesToCopy: beforeGenBytesToCopy, ReserveRIDs: db.ReserveValueLogRIDs,
 		})
 		if err != nil {
 			return err

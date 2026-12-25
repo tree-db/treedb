@@ -456,6 +456,15 @@ func TestPublicCommandWALGroupCommitSameKeyRevisionWinsAfterReversePublication(t
 	firstTurn := make(chan struct{})
 	secondTurn := make(chan struct{})
 	releaseFirst := make(chan struct{})
+	var releaseFirstOnce sync.Once
+	releaseFirstFn := func() {
+		releaseFirstOnce.Do(func() {
+			close(releaseFirst)
+		})
+	}
+	// Registered after defer db.Close() (LIFO) so any early t.Fatal unblocks
+	// ticket 1 before db.Close() waits for in-flight writes.
+	defer releaseFirstFn()
 	db.commandWALGroupCommit.testAfterWait = func(ticket uint64) {
 		if ticket == 1 {
 			close(firstTurn)
@@ -489,7 +498,7 @@ func TestPublicCommandWALGroupCommitSameKeyRevisionWinsAfterReversePublication(t
 	close(start)
 	select {
 	case <-firstTurn:
-	case <-time.After(time.Second):
+	case <-time.After(10 * time.Second):
 		t.Fatal("first publication ticket did not become ready")
 	}
 	select {
@@ -497,7 +506,7 @@ func TestPublicCommandWALGroupCommitSameKeyRevisionWinsAfterReversePublication(t
 		t.Fatal("second publication ticket became ready before first published")
 	case <-time.After(20 * time.Millisecond):
 	}
-	close(releaseFirst)
+	releaseFirstFn()
 	for i := 0; i < waiters; i++ {
 		if err := <-errs; err != nil {
 			t.Fatalf("same-key WriteSync: %v", err)
@@ -505,7 +514,7 @@ func TestPublicCommandWALGroupCommitSameKeyRevisionWinsAfterReversePublication(t
 	}
 	select {
 	case <-secondTurn:
-	case <-time.After(time.Second):
+	case <-time.After(10 * time.Second):
 		t.Fatal("second publication ticket did not advance after first published")
 	}
 

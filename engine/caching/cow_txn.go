@@ -30,6 +30,7 @@ type cowTxnState struct {
 	writeIndex              map[string]int
 	writeIndexCap           int
 	lease                   *memtable.COWExternalLease
+	leaseStorage            memtable.COWExternalLease
 	charged                 uint64
 	write                   func(*Batch, bool) error
 	ranges                  []cowTxnRange
@@ -91,7 +92,7 @@ func (db *DB) initOwnedCOWTxnWithOptions(tx *ConditionalTxn, owner *transactiono
 		return memtable.ErrCOWCapacity
 	}
 	charge += extraCharge
-	lease, err := c.budget.AcquireExternal(charge)
+	lease, err := c.budget.AcquireExternalResizableValue(charge)
 	if err != nil {
 		return err
 	}
@@ -121,7 +122,8 @@ func (db *DB) initOwnedCOWTxnWithOptions(tx *ConditionalTxn, owner *transactiono
 	tx.snap = snap
 	tx.startSeq = snap.cowCut.logicalSeq
 	tx.closed = false
-	tx.cowState = cowTxnState{lease: lease, charged: charge, write: write, durableOrdinaryEligible: durableOrdinaryEligible}
+	tx.cowState = cowTxnState{leaseStorage: lease, charged: charge, write: write, durableOrdinaryEligible: durableOrdinaryEligible}
+	tx.cowState.lease = &tx.cowState.leaseStorage
 	tx.cow = &tx.cowState
 	tx.reads = tx.inlineReads[:0]
 	tx.readIndex = nil

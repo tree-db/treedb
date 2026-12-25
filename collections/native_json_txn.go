@@ -82,6 +82,9 @@ type NativeJSONTxn struct {
 	pooledDepsHandedOut        bool
 	inlinePrefetchIDs          [256]byte
 	inlinePrefetchIDsUsed      int
+	inlineStageIDs             [4][]byte
+	inlineStageDocs            [4]commitlog.CollectionDocument
+	inlineStageOrder           [4]int
 	depKeySlab                 []byte
 	updatePayloadBuf           []byte
 	batchMutations             []memtable.COWMutation
@@ -714,6 +717,93 @@ func priceDepKeyChunkedSpill(n, inlineRem, slabRem int, spillBytes uint64, idAt 
 	return totalCharge, true
 }
 
+// trackPointDependenciesSliceInto appends point dependencies for ids without
+// allocating an index-callback closure on the common inline/slab fast path.
+func (t *NativeJSONTxn) trackPointDependenciesSliceInto(namespace txnhistory.Namespace, kind txnhistory.EffectKind, ids [][]byte, ownedDst [][]byte) error {
+	n := len(ids)
+	if n <= 0 {
+		return nil
+	}
+	if n > int(^uint(0)>>1)-len(t.dependencies) {
+		return memtable.ErrCOWCapacity
+	}
+	var totalIDBytes uint64
+	for i := 0; i < n; i++ {
+		idLen := uint64(len(ids[i]))
+		if idLen > ^uint64(0)-totalIDBytes {
+			return memtable.ErrCOWCapacity
+		}
+		totalIDBytes += idLen
+	}
+	useInlineKeys := totalIDBytes == 0 || (t.inlinePrefetchIDsUsed <= len(t.inlinePrefetchIDs) && totalIDBytes <= uint64(len(t.inlinePrefetchIDs)-t.inlinePrefetchIDsUsed))
+	useSlabKeys := !useInlineKeys && totalIDBytes <= uint64(cap(t.depKeySlab)-len(t.depKeySlab))
+	if !useInlineKeys && !useSlabKeys {
+		return t.trackPointDependenciesBatchInto(namespace, kind, n, func(i int) []byte { return ids[i] }, ownedDst)
+	}
+	depSize := uint64(unsafe.Sizeof(txnhistory.Dependency{}))
+	needLen := len(t.dependencies) + n
+	newCap := cap(t.dependencies)
+	var backing uint64
+	if needLen > newCap {
+		if newCap > 0 && newCap <= int(^uint(0)>>1)/2 && newCap*2 > needLen {
+			newCap *= 2
+		} else {
+			newCap = needLen
+		}
+		if uint64(newCap) > ^uint64(0)/depSize {
+			return memtable.ErrCOWCapacity
+		}
+		backing = memtable.COWAllocationCharge(uint64(newCap) * depSize)
+	}
+	if backing > ^uint64(0)-t.charge {
+		return memtable.ErrCOWCapacity
+	}
+	if backing != 0 {
+		if err := t.lease.Resize(t.charge + backing); err != nil {
+			return err
+		}
+		t.charge += backing
+	}
+	if needLen > cap(t.dependencies) {
+		t.growDependencies(newCap)
+	}
+	var keySlab []byte
+	if totalIDBytes > 0 {
+		if useInlineKeys {
+			start := t.inlinePrefetchIDsUsed
+			end := start + int(totalIDBytes)
+			keySlab = t.inlinePrefetchIDs[start:end:end]
+			t.inlinePrefetchIDsUsed = end
+		} else {
+			start := len(t.depKeySlab)
+			end := start + int(totalIDBytes)
+			keySlab = t.depKeySlab[start:end:end]
+			t.depKeySlab = t.depKeySlab[:end]
+		}
+	}
+	off := 0
+	for i := 0; i < n; i++ {
+		id := ids[i]
+		var dst []byte
+		if len(id) > 0 {
+			dst = keySlab[off : off+len(id) : off+len(id)]
+			copy(dst, id)
+			off += len(id)
+		} else if id != nil {
+			dst = []byte{}
+		}
+		if i < len(ownedDst) {
+			ownedDst[i] = dst
+		}
+		t.dependencies = append(t.dependencies, txnhistory.Dependency{
+			Namespace: namespace,
+			Kind:      kind,
+			Key:       dst,
+		})
+	}
+	return nil
+}
+
 func (t *NativeJSONTxn) trackPointDependenciesBatchInto(namespace txnhistory.Namespace, kind txnhistory.EffectKind, n int, idAt func(int) []byte, ownedDst [][]byte) error {
 	if n <= 0 {
 		return nil
@@ -960,6 +1050,13 @@ func (t *NativeJSONTxn) trackPointDependenciesBatchInto(namespace txnhistory.Nam
 
 func (t *NativeJSONTxn) Get(id []byte) ([]byte, error) { return t.GetFrom("", id) }
 func (t *NativeJSONTxn) GetFrom(name string, id []byte) ([]byte, error) {
+	return t.GetFromInto(name, id, nil)
+}
+
+// GetFromInto reads one document from collection name into dst[:0], reusing dst
+// when possible while preserving immutability of staged rows. Missing documents
+// return (nil, tree.ErrKeyNotFound).
+func (t *NativeJSONTxn) GetFromInto(name string, id, dst []byte) ([]byte, error) {
 	if t == nil {
 		return nil, backenddb.ErrClosed
 	}
@@ -977,20 +1074,48 @@ func (t *NativeJSONTxn) GetFrom(name string, id []byte) ([]byte, error) {
 	}
 	if g.typed != nil {
 		if row, residual, ok := g.typed.find(id); ok {
-			return g.probe.reconstructPendingTyped(row, residual)
+			val, err := g.probe.reconstructPendingTyped(row, residual)
+			if err != nil {
+				return nil, err
+			}
+			if val == nil {
+				return nil, tree.ErrKeyNotFound
+			}
+			if dst == nil {
+				return val, nil
+			}
+			out := append(dst[:0], val...)
+			if out == nil {
+				out = []byte{}
+			}
+			return out, nil
 		}
 	}
 	if row := g.rows.find(id); row != nil {
 		if row.current == nil {
 			return nil, tree.ErrKeyNotFound
 		}
-		return bytes.Clone(row.current), nil
+		out := append(dst[:0], row.current...)
+		if out == nil {
+			out = []byte{}
+		}
+		return out, nil
 	}
 	if err := t.trackRead(g, id); err != nil {
 		t.failure = err
 		return nil, err
 	}
-	return g.probe.Get(id)
+	out, _, found, err := g.probe.getIntoWithFormat(id, dst)
+	if err != nil {
+		return nil, err
+	}
+	if !found {
+		return nil, tree.ErrKeyNotFound
+	}
+	if out == nil {
+		out = []byte{}
+	}
+	return out, nil
 }
 
 // InsertBatch stages against the same opening and its own prior row operations.
@@ -2094,6 +2219,8 @@ func (t *NativeJSONTxn) closeLocked() (error, []*memtable.COWExternalLease, *mem
 	clear(t.inlineDeps[:])
 	t.clearAndPromoteBatchBuffersLocked()
 	t.inlinePrefetchIDsUsed = 0
+	clear(t.inlineStageIDs[:])
+	clear(t.inlineStageDocs[:])
 	t.depKeySlab = nil
 	t.preparedPub = backenddb.NativePreparedPublication{}
 	t.beforeDurableWait = nil

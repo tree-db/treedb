@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"hash"
 	"hash/crc32"
 	"math"
 	"strings"
@@ -57,6 +58,14 @@ var (
 
 	castagnoliTable = crc32.MakeTable(crc32.Castagnoli)
 )
+
+func crc32cSum(data []byte) uint32 {
+	return crc32.Checksum(data, castagnoliTable)
+}
+
+func newCRC32CHash() hash.Hash32 {
+	return crc32.New(castagnoliTable)
+}
 
 // Watermark identifies the exact consensus position applied to a partition.
 type Watermark struct {

@@ -226,16 +226,18 @@ type File struct {
 	cacheStart atomic.Int64
 	cacheK     int
 	cacheFlags byte
-	cacheLen   int
-	cacheOffs  [MaxFrameK + 1]uint32
-	cacheRaw   []byte
+	// cacheRawPooled tracks whether cacheRaw currently owns a pooled decode
+	// scratch buffer that must be returned on eviction. Packed into the
+	// alignment hole after cacheFlags so leafFrameIndex adds 0 bytes to File.
+	cacheRawPooled bool
+	cacheLen       int
+	cacheOffs      [MaxFrameK + 1]uint32
+	cacheRaw       []byte
 	// decodeScratch retains reusable decode buffers for compressed grouped reads,
 	// reducing sync.Pool churn across adjacent and parallel frame misses.
 	decodeScratch      []byte
 	decodeScratchSpare [][]byte
-	// cacheRawPooled tracks whether cacheRaw currently owns a pooled decode
-	// scratch buffer that must be returned on eviction.
-	cacheRawPooled bool
+	leafFrameIndex     atomic.Pointer[LeafFrameIndex]
 
 	groupedFrameCacheEntries  int
 	groupedFrameCacheMaxRaw   int
@@ -327,6 +329,41 @@ func (f *File) RegisteredParentIdentity() rootpublication.StableIdentity {
 
 func (f *File) IsCurrentWritable() bool {
 	return f != nil && !f.IsZombie.Load() && f.currentWritable.Load()
+}
+
+// LeafFrameIndex returns the cached per-segment leaf frame directory bound to f.
+func (f *File) LeafFrameIndex() *LeafFrameIndex {
+	if f == nil {
+		return nil
+	}
+	return f.leafFrameIndex.Load()
+}
+
+// SetSealedLeafFrameIndex installs an immutable leaf frame directory on f.
+func (f *File) SetSealedLeafFrameIndex(idx *LeafFrameIndex) {
+	if f == nil {
+		return
+	}
+	if idx == nil {
+		f.leafFrameIndex.Store(nil)
+		return
+	}
+	sealed := idx.Seal()
+	f.leafFrameIndex.Store(sealed)
+	if sealed.FastBlockCodecKnown() {
+		if epoch, cacheable := f.SealedCodecEpoch(); cacheable {
+			f.SetCachedSealedHasFastBlockCodecIfEpoch(epoch, sealed.HasFastBlockCodec())
+		}
+	}
+}
+
+// NoteAppendedLeafFrame records an appended leaf frame or record onto f's live
+// per-segment leaf frame directory.
+func (f *File) NoteAppendedLeafFrame(offset uint64, expectedLen uint32, k8 uint8, fastBlockCodec bool) {
+	if f == nil || expectedLen == 0 {
+		return
+	}
+	f.ensureMutableLeafFrameIndex().NoteAppendedLeafFrame(offset, expectedLen, k8, fastBlockCodec)
 }
 
 const (

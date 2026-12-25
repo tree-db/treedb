@@ -1,7 +1,6 @@
 package db
 
 import (
-	"bytes"
 	"context"
 	"encoding/binary"
 	"errors"
@@ -9,10 +8,12 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 	"sync"
 
 	"treedb.dev/engine/page"
 	"treedb.dev/internal/atomicfile"
+	"treedb.dev/internal/crc"
 	"treedb.dev/internal/node"
 	"treedb.dev/internal/rootpublication"
 	"treedb.dev/internal/tree"
@@ -20,20 +21,76 @@ import (
 )
 
 const (
-	leafGenerationRecordLengthIndexChunkBytes = 256 << 10
-	leafGenerationRecordLengthIndexMagic      = "TLGI"
-	leafGenerationRecordLengthIndexVersion    = 1
-	leafGenerationRecordLengthIndexSuffix     = ".lenidx"
+	leafGenerationRecordLengthIndexChunkBytes    = 256 << 10
+	leafGenerationRecordLengthIndexMagic         = "TLGI"
+	leafGenerationRecordLengthIndexVersionV1     = 1
+	leafGenerationRecordLengthIndexVersion       = 2
+	leafGenerationRecordLengthIndexHeaderSizeV2  = 32
+	leafGenerationRecordLengthIndexTrailerSizeV2 = 4
+	leafGenerationRecordLengthIndexSuffix        = ".lenidx"
+
+	leafGenerationFrameHeaderHopBytes = valuelog.HeaderSize + valuelog.FrameHeaderSize
+	leafGenerationRecordFlagGrouped   = byte(1 << 0)
+
+	tlgiV2Len24Mask     uint32 = 0x00FFFFFF
+	tlgiV2Len24Overflow uint32 = 0x00FFFFFF
+	tlgiV2K8Shift       uint32 = 24
+)
+
+const (
+	tlgiV2FlagHasFastBlockCodec uint32 = 1 << iota
+	tlgiV2FlagFastBlockCodecKnown
+	tlgiV2FlagAuthoritativeContiguous
+
+	tlgiV2KnownFlagsMask = tlgiV2FlagHasFastBlockCodec |
+		tlgiV2FlagFastBlockCodecKnown |
+		tlgiV2FlagAuthoritativeContiguous
 )
 
 type leafGenerationRecordLengthIndex struct {
-	offsets []uint32
-	lengths []uint32
+	offsets              []uint32
+	lengths              []uint32
+	k8s                  []uint8
+	highOffsets          []uint32
+	unknownCodecOffsets  map[uint64]struct{}
+	unknownKOffsets      map[uint64]struct{}
+	hasFastBlockCodec    bool
+	codecObserved        bool
+	hasUnknownCodecFrame bool
+	sealedFileBytes      uint64
+	firstRecordCRC       uint32
+	firstRecordCRCKnown  bool
 }
 
 var leafGenerationRecordLengthIndexScanHook struct {
 	mu sync.Mutex
 	fn func(rawFileID uint32)
+}
+
+var leafGenerationFrameIndexScanHook struct {
+	mu sync.Mutex
+	fn func(rawFileID uint32)
+}
+
+func e2RegisterLeafGenerationFrameIndexScanHook(hook func(rawFileID uint32)) func() {
+	leafGenerationFrameIndexScanHook.mu.Lock()
+	prev := leafGenerationFrameIndexScanHook.fn
+	leafGenerationFrameIndexScanHook.fn = hook
+	leafGenerationFrameIndexScanHook.mu.Unlock()
+	return func() {
+		leafGenerationFrameIndexScanHook.mu.Lock()
+		leafGenerationFrameIndexScanHook.fn = prev
+		leafGenerationFrameIndexScanHook.mu.Unlock()
+	}
+}
+
+func runLeafGenerationFrameIndexScanHook(rawFileID uint32) {
+	leafGenerationFrameIndexScanHook.mu.Lock()
+	hook := leafGenerationFrameIndexScanHook.fn
+	leafGenerationFrameIndexScanHook.mu.Unlock()
+	if hook != nil {
+		hook(rawFileID)
+	}
 }
 
 func registerLeafGenerationRecordLengthIndexScanHook(hook func(rawFileID uint32)) func() {
@@ -61,32 +118,188 @@ func (idx *leafGenerationRecordLengthIndex) clone() *leafGenerationRecordLengthI
 	if idx == nil {
 		return nil
 	}
-	return &leafGenerationRecordLengthIndex{
-		offsets: append([]uint32(nil), idx.offsets...),
-		lengths: append([]uint32(nil), idx.lengths...),
+	cp := &leafGenerationRecordLengthIndex{
+		offsets:              append([]uint32(nil), idx.offsets...),
+		lengths:              append([]uint32(nil), idx.lengths...),
+		hasFastBlockCodec:    idx.hasFastBlockCodec,
+		codecObserved:        idx.codecObserved,
+		hasUnknownCodecFrame: idx.hasUnknownCodecFrame,
+		sealedFileBytes:      idx.sealedFileBytes,
+		firstRecordCRC:       idx.firstRecordCRC,
+		firstRecordCRCKnown:  idx.firstRecordCRCKnown,
+	}
+	if len(idx.k8s) > 0 {
+		cp.k8s = append([]uint8(nil), idx.k8s...)
+	}
+	if len(idx.highOffsets) > 0 {
+		cp.highOffsets = append([]uint32(nil), idx.highOffsets...)
+	}
+	if len(idx.unknownCodecOffsets) > 0 {
+		cp.unknownCodecOffsets = make(map[uint64]struct{}, len(idx.unknownCodecOffsets))
+		for k := range idx.unknownCodecOffsets {
+			cp.unknownCodecOffsets[k] = struct{}{}
+		}
+	}
+	if len(idx.unknownKOffsets) > 0 {
+		cp.unknownKOffsets = make(map[uint64]struct{}, len(idx.unknownKOffsets))
+		for k := range idx.unknownKOffsets {
+			cp.unknownKOffsets[k] = struct{}{}
+		}
+	}
+	return cp
+}
+
+func (idx *leafGenerationRecordLengthIndex) allKKnown() bool {
+	return idx != nil && len(idx.unknownKOffsets) == 0
+}
+
+func (idx *leafGenerationRecordLengthIndex) allCodecKnown() bool {
+	if idx == nil {
+		return false
+	}
+	if idx.hasFastBlockCodec {
+		return true
+	}
+	return idx.codecObserved && !idx.hasUnknownCodecFrame && len(idx.unknownCodecOffsets) == 0
+}
+
+func (idx *leafGenerationRecordLengthIndex) k8At(i int) uint8 {
+	if idx == nil || i < 0 || i >= len(idx.k8s) {
+		return 0
+	}
+	return idx.k8s[i]
+}
+
+func (idx *leafGenerationRecordLengthIndex) highOffsetAt(i int) uint32 {
+	if idx == nil || i < 0 || i >= len(idx.highOffsets) {
+		return 0
+	}
+	return idx.highOffsets[i]
+}
+
+func (idx *leafGenerationRecordLengthIndex) fullOffsetAt(i int) uint64 {
+	return (uint64(idx.highOffsetAt(i)) << 32) | uint64(idx.offsets[i])
+}
+
+func (idx *leafGenerationRecordLengthIndex) ensureK8Slice() {
+	if len(idx.k8s) < len(idx.offsets) {
+		grown := make([]uint8, len(idx.offsets))
+		copy(grown, idx.k8s)
+		idx.k8s = grown
+	}
+}
+
+func (idx *leafGenerationRecordLengthIndex) ensureHighOffsetsSlice() {
+	if len(idx.highOffsets) < len(idx.offsets) {
+		grown := make([]uint32, len(idx.offsets))
+		copy(grown, idx.highOffsets)
+		idx.highOffsets = grown
 	}
 }
 
 func (idx *leafGenerationRecordLengthIndex) add(offset uint64, length uint32) bool {
-	if idx == nil || length == 0 || offset > uint64(^uint32(0)) {
+	return idx.addFrame(offset, length, 0, false, false, false)
+}
+
+func (idx *leafGenerationRecordLengthIndex) addFrame(offset uint64, length uint32, k8 uint8, fastBlockCodec bool, codecKnown bool, kKnown bool) bool {
+	if idx == nil || length == 0 {
 		return false
 	}
+	if len(idx.lengths) != len(idx.offsets) {
+		return false
+	}
+	if codecKnown {
+		idx.codecObserved = true
+		if fastBlockCodec {
+			idx.hasFastBlockCodec = true
+		}
+	}
+	storedK8 := k8
+	if !kKnown {
+		storedK8 = 0
+	}
 	off32 := uint32(offset)
+	high32 := uint32(offset >> 32)
 	n := len(idx.offsets)
-	if n == 0 || idx.offsets[n-1] < off32 {
+	if n == 0 || idx.fullOffsetAt(n-1) < offset {
+		if len(idx.k8s) > 0 || storedK8 != 0 {
+			idx.ensureK8Slice()
+			idx.k8s = append(idx.k8s, storedK8)
+		}
+		if len(idx.highOffsets) > 0 || high32 != 0 {
+			idx.ensureHighOffsetsSlice()
+			idx.highOffsets = append(idx.highOffsets, high32)
+		}
 		idx.offsets = append(idx.offsets, off32)
 		idx.lengths = append(idx.lengths, length)
+		if !codecKnown {
+			if idx.unknownCodecOffsets == nil {
+				idx.unknownCodecOffsets = make(map[uint64]struct{}, 4)
+			}
+			idx.unknownCodecOffsets[offset] = struct{}{}
+			idx.hasUnknownCodecFrame = true
+		}
+		if !kKnown {
+			if idx.unknownKOffsets == nil {
+				idx.unknownKOffsets = make(map[uint64]struct{}, 4)
+			}
+			idx.unknownKOffsets[offset] = struct{}{}
+		}
+		idx.sealedFileBytes = 0
 		return true
 	}
+
 	i := sort.Search(n, func(i int) bool {
-		return idx.offsets[i] >= off32
+		return idx.fullOffsetAt(i) >= offset
 	})
-	if i < n && idx.offsets[i] == off32 {
-		if idx.lengths[i] == length {
-			return false
+	if i < n && idx.fullOffsetAt(i) == offset {
+		curK8 := idx.k8At(i)
+		_, curWasUnknownK := idx.unknownKOffsets[offset]
+		upgraded := false
+		if codecKnown && len(idx.unknownCodecOffsets) > 0 {
+			if _, wasUnknown := idx.unknownCodecOffsets[offset]; wasUnknown {
+				delete(idx.unknownCodecOffsets, offset)
+				idx.hasUnknownCodecFrame = len(idx.unknownCodecOffsets) > 0
+				upgraded = true
+			}
+		} else if codecKnown && idx.hasUnknownCodecFrame && len(idx.unknownCodecOffsets) == 0 {
+			idx.hasUnknownCodecFrame = false
+			upgraded = true
+		}
+		if kKnown && curWasUnknownK {
+			delete(idx.unknownKOffsets, offset)
+			upgraded = true
+		}
+
+		nextK8 := k8
+		if !kKnown {
+			nextK8 = curK8
+		} else if !codecKnown && nextK8 == 0 && curK8 != 0 && !curWasUnknownK {
+			nextK8 = curK8
+		}
+		if idx.lengths[i] == length && curK8 == nextK8 {
+			return upgraded
 		}
 		idx.lengths[i] = length
+		if len(idx.k8s) > 0 || nextK8 != 0 {
+			idx.ensureK8Slice()
+			idx.k8s[i] = nextK8
+		}
+		idx.sealedFileBytes = 0
 		return true
+	}
+
+	if len(idx.k8s) > 0 || storedK8 != 0 {
+		idx.ensureK8Slice()
+		idx.k8s = append(idx.k8s, 0)
+		copy(idx.k8s[i+1:], idx.k8s[i:])
+		idx.k8s[i] = storedK8
+	}
+	if len(idx.highOffsets) > 0 || high32 != 0 {
+		idx.ensureHighOffsetsSlice()
+		idx.highOffsets = append(idx.highOffsets, 0)
+		copy(idx.highOffsets[i+1:], idx.highOffsets[i:])
+		idx.highOffsets[i] = high32
 	}
 	idx.offsets = append(idx.offsets, 0)
 	copy(idx.offsets[i+1:], idx.offsets[i:])
@@ -94,7 +307,123 @@ func (idx *leafGenerationRecordLengthIndex) add(offset uint64, length uint32) bo
 	idx.lengths = append(idx.lengths, 0)
 	copy(idx.lengths[i+1:], idx.lengths[i:])
 	idx.lengths[i] = length
+	if !codecKnown {
+		if idx.unknownCodecOffsets == nil {
+			idx.unknownCodecOffsets = make(map[uint64]struct{}, 4)
+		}
+		idx.unknownCodecOffsets[offset] = struct{}{}
+		idx.hasUnknownCodecFrame = true
+	}
+	if !kKnown {
+		if idx.unknownKOffsets == nil {
+			idx.unknownKOffsets = make(map[uint64]struct{}, 4)
+		}
+		idx.unknownKOffsets[offset] = struct{}{}
+	}
+	idx.sealedFileBytes = 0
 	return true
+}
+
+func (idx *leafGenerationRecordLengthIndex) isContiguousTo(sealedBytes uint64) bool {
+	if idx == nil || len(idx.offsets) != len(idx.lengths) {
+		return false
+	}
+	n := len(idx.offsets)
+	if n == 0 {
+		return sealedBytes == 0
+	}
+	if sealedBytes < uint64(valuelog.HeaderSize) {
+		return false
+	}
+	expectOff := uint64(4)
+	for i := 0; i < n; i++ {
+		expLen := idx.lengths[i]
+		if expLen < uint32(valuelog.HeaderSize-4) || expLen >= tlgiV2Len24Overflow {
+			return false
+		}
+		if idx.k8At(i) > 0 && expLen < uint32(valuelog.HeaderSize-4+valuelog.FrameHeaderSize) {
+			return false
+		}
+		if idx.fullOffsetAt(i) != expectOff {
+			return false
+		}
+		end := expectOff + uint64(expLen)
+		if i+1 < n {
+			if end+4 > sealedBytes {
+				return false
+			}
+			expectOff = end + 4
+		} else {
+			return end == sealedBytes
+		}
+	}
+	return false
+}
+
+func (idx *leafGenerationRecordLengthIndex) toLeafFrameIndex(sealed bool) *valuelog.LeafFrameIndex {
+	if idx == nil {
+		return nil
+	}
+	n := len(idx.offsets)
+	if len(idx.lengths) != n {
+		return nil
+	}
+	out := valuelog.NewLeafFrameIndexWithCapacity(n)
+	allCodecKnown := idx.allCodecKnown()
+	for i := 0; i < n; i++ {
+		off := idx.fullOffsetAt(i)
+		expLen := idx.lengths[i]
+		_, unknownK := idx.unknownKOffsets[off]
+		if unknownK {
+			out.NoteAppendedLeafUnknownKHint(off, expLen)
+			continue
+		}
+		_, unknownCodec := idx.unknownCodecOffsets[off]
+		k8 := idx.k8At(i)
+		if allCodecKnown || (idx.codecObserved && !unknownCodec) {
+			out.NoteAppendedLeafFrame(off, expLen, k8, idx.hasFastBlockCodec && i == 0)
+		} else {
+			out.NoteAppendedLeafLengthHint(off, expLen, k8)
+		}
+	}
+	if allCodecKnown {
+		out.SetHasFastBlockCodec(idx.hasFastBlockCodec)
+	}
+	if sealed {
+		return out.Seal()
+	}
+	return out
+}
+
+func leafGenerationRecordLengthIndexFromFrameIndex(fidx *valuelog.LeafFrameIndex) *leafGenerationRecordLengthIndex {
+	if fidx == nil {
+		return nil
+	}
+	n := fidx.Len()
+	out := &leafGenerationRecordLengthIndex{
+		offsets:              make([]uint32, 0, n),
+		lengths:              make([]uint32, 0, n),
+		k8s:                  make([]uint8, 0, n),
+		hasFastBlockCodec:    fidx.HasFastBlockCodec(),
+		codecObserved:        fidx.FastBlockCodecKnown(),
+		hasUnknownCodecFrame: !fidx.FastBlockCodecKnown(),
+	}
+	for i := 0; i < n; i++ {
+		off, expLen, k8, ok := fidx.Entry(i)
+		if !ok {
+			continue
+		}
+		if off > uint64(^uint32(0)) || len(out.highOffsets) > 0 {
+			if len(out.highOffsets) < len(out.offsets) {
+				out.highOffsets = make([]uint32, len(out.offsets), n)
+			}
+			out.highOffsets = append(out.highOffsets, uint32(off>>32))
+		}
+		out.offsets = append(out.offsets, uint32(off))
+		out.lengths = append(out.lengths, expLen)
+		out.k8s = append(out.k8s, k8)
+	}
+	return out
 }
 
 func leafGenerationRecordLengthIndexPath(rootDir string, rawFileID uint32) string {
@@ -126,28 +455,302 @@ func saveLeafGenerationRecordLengthIndexFile(path string, rawFileID uint32, idx 
 			}
 		}
 	}
-	const headerSize = 16
-	buf := bytes.NewBuffer(make([]byte, 0, headerSize+count*8))
-	buf.WriteString(leafGenerationRecordLengthIndexMagic)
-	var hdr [12]byte
-	binary.LittleEndian.PutUint32(hdr[0:4], leafGenerationRecordLengthIndexVersion)
-	binary.LittleEndian.PutUint32(hdr[4:8], rawFileID)
-	binary.LittleEndian.PutUint32(hdr[8:12], uint32(count))
-	buf.Write(hdr[:])
-	if idx != nil {
-		for i := 0; i < count; i++ {
-			if idx.lengths[i] == 0 {
-				return fmt.Errorf("leaf generation record-length index: encode %q: zero length at entry %d", path, i)
-			}
-			var entry [8]byte
-			binary.LittleEndian.PutUint32(entry[0:4], idx.offsets[i])
-			binary.LittleEndian.PutUint32(entry[4:8], idx.lengths[i])
-			buf.Write(entry[:])
+
+	var (
+		sealedBytes uint64
+		firstCRC    uint32
+		flags       uint32
+	)
+	if count == 0 {
+		flags = tlgiV2FlagFastBlockCodecKnown | tlgiV2FlagAuthoritativeContiguous
+	} else if idx != nil {
+		sealedBytes = idx.sealedFileBytes
+		firstCRC = idx.firstRecordCRC
+		if idx.hasFastBlockCodec {
+			flags |= tlgiV2FlagHasFastBlockCodec | tlgiV2FlagFastBlockCodecKnown
+		} else if idx.allCodecKnown() {
+			flags |= tlgiV2FlagFastBlockCodecKnown
+		}
+		if idx.allKKnown() && idx.firstRecordCRCKnown && sealedBytes > 0 && idx.isContiguousTo(sealedBytes) {
+			flags |= tlgiV2FlagAuthoritativeContiguous
 		}
 	}
-	// .lenidx is a strictly advisory rebuildable cache: if lost or stale after a
-	// crash, planning and reopen fall back to scanLeafGenerationRecordLengthIndexFromDisk.
-	return atomicfile.WriteNoSync(path, buf.Bytes(), 0o600)
+
+	totalBytes := leafGenerationRecordLengthIndexHeaderSizeV2 + count*8 + leafGenerationRecordLengthIndexTrailerSizeV2
+	out := make([]byte, totalBytes)
+	copy(out[0:4], leafGenerationRecordLengthIndexMagic)
+	binary.LittleEndian.PutUint32(out[4:8], leafGenerationRecordLengthIndexVersion)
+	binary.LittleEndian.PutUint32(out[8:12], rawFileID)
+	binary.LittleEndian.PutUint32(out[12:16], uint32(count))
+	binary.LittleEndian.PutUint64(out[16:24], sealedBytes)
+	binary.LittleEndian.PutUint32(out[24:28], firstCRC)
+	binary.LittleEndian.PutUint32(out[28:32], flags)
+
+	if idx != nil {
+		for i := 0; i < count; i++ {
+			expLen := idx.lengths[i]
+			if expLen == 0 {
+				return fmt.Errorf("leaf generation record-length index: encode %q: zero length at entry %d", path, i)
+			}
+			len24 := expLen
+			if len24 >= tlgiV2Len24Overflow {
+				len24 = tlgiV2Len24Overflow
+			}
+			k8 := idx.k8At(i)
+			base := leafGenerationRecordLengthIndexHeaderSizeV2 + i*8
+			binary.LittleEndian.PutUint32(out[base:base+4], idx.offsets[i])
+			binary.LittleEndian.PutUint32(out[base+4:base+8], (uint32(k8)<<tlgiV2K8Shift)|len24)
+		}
+	}
+
+	checksumOff := totalBytes - leafGenerationRecordLengthIndexTrailerSizeV2
+	binary.LittleEndian.PutUint32(out[checksumOff:], crc.Checksum(out[:checksumOff]))
+
+	// .lenidx is a strictly advisory rebuildable cache: if lost, v1, or stale
+	// after a crash, planning and reopen fall back to a 32-byte header-hop scan
+	// over the retained *valuelog.File.
+	return atomicfile.WriteNoSync(path, out, 0o600)
+}
+
+func loadLeafGenerationFrameIndexForRetainedFile(path string, f *valuelog.File) (*valuelog.LeafFrameIndex, *leafGenerationRecordLengthIndex, bool, error) {
+	if f == nil || f.File == nil {
+		return nil, nil, false, valuelog.ErrFileNotFound
+	}
+	info, statErr := f.File.Stat()
+	if statErr != nil {
+		return nil, nil, false, statErr
+	}
+	actualSize := info.Size()
+	if actualSize < 0 {
+		return nil, nil, false, nil
+	}
+	rawFileID := page.ValueLogSegmentID(f.ID)
+	if path == "" || rawFileID == 0 {
+		return nil, nil, false, nil
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, nil, false, nil
+		}
+		return nil, nil, false, nil
+	}
+	minBytes := leafGenerationRecordLengthIndexHeaderSizeV2 + leafGenerationRecordLengthIndexTrailerSizeV2
+	if len(raw) < minBytes {
+		return nil, nil, false, nil
+	}
+	if string(raw[0:4]) != leafGenerationRecordLengthIndexMagic {
+		return nil, nil, false, nil
+	}
+	version := binary.LittleEndian.Uint32(raw[4:8])
+	if version != leafGenerationRecordLengthIndexVersion {
+		return nil, nil, false, nil
+	}
+	gotRawFileID := binary.LittleEndian.Uint32(raw[8:12])
+	if gotRawFileID != rawFileID {
+		return nil, nil, false, nil
+	}
+	count64 := uint64(binary.LittleEndian.Uint32(raw[12:16]))
+	wantSidecarBytes := uint64(leafGenerationRecordLengthIndexHeaderSizeV2) + count64*8 + uint64(leafGenerationRecordLengthIndexTrailerSizeV2)
+	if uint64(len(raw)) != wantSidecarBytes {
+		return nil, nil, false, nil
+	}
+	checksumOff := len(raw) - leafGenerationRecordLengthIndexTrailerSizeV2
+	wantCRC := binary.LittleEndian.Uint32(raw[checksumOff:])
+	if crc.Checksum(raw[:checksumOff]) != wantCRC {
+		return nil, nil, false, nil
+	}
+
+	sealedFileBytes := binary.LittleEndian.Uint64(raw[16:24])
+	firstRecordCRC := binary.LittleEndian.Uint32(raw[24:28])
+	flags := binary.LittleEndian.Uint32(raw[28:32])
+	if flags&^tlgiV2KnownFlagsMask != 0 {
+		return nil, nil, false, nil
+	}
+	if flags&tlgiV2FlagAuthoritativeContiguous == 0 || flags&tlgiV2FlagFastBlockCodecKnown == 0 {
+		return nil, nil, false, nil
+	}
+	if uint64(actualSize) != sealedFileBytes {
+		return nil, nil, false, nil
+	}
+
+	count := int(count64)
+	hasFast := flags&tlgiV2FlagHasFastBlockCodec != 0
+	if count == 0 {
+		if sealedFileBytes != 0 || firstRecordCRC != 0 {
+			return nil, nil, false, nil
+		}
+		fidx := valuelog.NewLeafFrameIndex()
+		fidx.SetHasFastBlockCodec(false)
+		ridx := &leafGenerationRecordLengthIndex{
+			codecObserved: true,
+		}
+		return fidx.Seal(), ridx, true, nil
+	}
+
+	if actualSize < int64(valuelog.HeaderSize) {
+		return nil, nil, false, nil
+	}
+	var actualFirstCRC [4]byte
+	if _, err := f.File.ReadAt(actualFirstCRC[:], 0); err != nil {
+		if errors.Is(err, os.ErrClosed) {
+			return nil, nil, false, err
+		}
+		return nil, nil, false, nil
+	}
+	if binary.LittleEndian.Uint32(actualFirstCRC[:]) != firstRecordCRC {
+		return nil, nil, false, nil
+	}
+
+	fidx := valuelog.NewLeafFrameIndexWithCapacity(count)
+	ridx := &leafGenerationRecordLengthIndex{
+		offsets:             make([]uint32, count),
+		lengths:             make([]uint32, count),
+		k8s:                 make([]uint8, count),
+		hasFastBlockCodec:   hasFast,
+		codecObserved:       true,
+		sealedFileBytes:     sealedFileBytes,
+		firstRecordCRC:      firstRecordCRC,
+		firstRecordCRCKnown: true,
+	}
+
+	expectOffset64 := uint64(4)
+	for i := 0; i < count; i++ {
+		base := leafGenerationRecordLengthIndexHeaderSizeV2 + i*8
+		entryOffset32 := binary.LittleEndian.Uint32(raw[base : base+4])
+		metaWord := binary.LittleEndian.Uint32(raw[base+4 : base+8])
+		len24 := metaWord & tlgiV2Len24Mask
+		k8 := uint8(metaWord >> tlgiV2K8Shift)
+
+		if len24 < uint32(valuelog.HeaderSize-4) || len24 >= tlgiV2Len24Overflow {
+			return nil, nil, false, nil
+		}
+		if k8 > 0 && len24 < uint32(valuelog.HeaderSize-4+valuelog.FrameHeaderSize) {
+			return nil, nil, false, nil
+		}
+		if uint32(expectOffset64) != entryOffset32 {
+			return nil, nil, false, nil
+		}
+		end := expectOffset64 + uint64(len24)
+		if i+1 < count {
+			if end+4 > sealedFileBytes {
+				return nil, nil, false, nil
+			}
+		} else if end != sealedFileBytes {
+			return nil, nil, false, nil
+		}
+
+		fidx.NoteAppendedLeafFrame(expectOffset64, len24, k8, hasFast && i == 0)
+		if expectOffset64 > uint64(^uint32(0)) || len(ridx.highOffsets) > 0 {
+			if len(ridx.highOffsets) == 0 {
+				ridx.highOffsets = make([]uint32, count)
+			}
+			ridx.highOffsets[i] = uint32(expectOffset64 >> 32)
+		}
+		ridx.offsets[i] = entryOffset32
+		ridx.lengths[i] = len24
+		ridx.k8s[i] = k8
+
+		expectOffset64 = end + 4
+	}
+	fidx.SetHasFastBlockCodec(hasFast)
+	return fidx.Seal(), ridx, true, nil
+}
+
+func retainedFDMatchesCanonicalPath(fd *os.File, canonicalPath string) bool {
+	if fd == nil || canonicalPath == "" {
+		return false
+	}
+	fdInfo, err := fd.Stat()
+	if err != nil {
+		return false
+	}
+	pathInfo, err := os.Stat(canonicalPath)
+	if err != nil {
+		return false
+	}
+	return os.SameFile(fdInfo, pathInfo)
+}
+
+// ensureLeafGenerationFrameIndexForFile returns a validated per-segment
+// LeafFrameIndex bound to the retained *valuelog.File f. On missing, v1,
+// corrupt, or mismatched .lenidx files, it rebuilds the index via a one-time
+// 32-byte header+frameHeader hop scan over f.File, caches it on f, and persists
+// an upgraded TLGI v2 .lenidx when writable and f.File still matches f.Path.
+func (db *DB) ensureLeafGenerationFrameIndexForFile(ctx context.Context, f *valuelog.File) (*valuelog.LeafFrameIndex, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if f == nil || f.File == nil {
+		return nil, valuelog.ErrFileNotFound
+	}
+	writable := f.IsCurrentWritable()
+	if cached := f.LeafFrameIndex(); cached != nil && cached.IsAuthoritative() {
+		if !writable && !cached.IsSealed() {
+			f.SetSealedLeafFrameIndex(cached)
+			return f.LeafFrameIndex(), nil
+		}
+		return cached, nil
+	}
+
+	rawFileID := page.ValueLogSegmentID(f.ID)
+	sidecarPath := ""
+	if f.Path != "" {
+		sidecarPath = f.Path + leafGenerationRecordLengthIndexSuffix
+	} else if db != nil && db.dir != "" && rawFileID != 0 {
+		sidecarPath = leafGenerationRecordLengthIndexPath(db.dir, rawFileID)
+	}
+
+	if !writable && sidecarPath != "" && rawFileID != 0 {
+		loaded, rawIdx, ok, loadErr := loadLeafGenerationFrameIndexForRetainedFile(sidecarPath, f)
+		if loadErr != nil {
+			return nil, loadErr
+		}
+		if ok && loaded != nil {
+			f.SetSealedLeafFrameIndex(loaded)
+			if db != nil && rawIdx != nil {
+				db.storeLeafGenerationRecordLengthIndex(rawFileID, rawIdx)
+			}
+			return f.LeafFrameIndex(), nil
+		}
+	}
+
+	var validator func(recordOff, size int64) (bool, error)
+	if db != nil && rawFileID != 0 && db.idx.Load() != nil && db.state.Load() != nil {
+		validator = func(recordOff, size int64) (bool, error) {
+			return db.isLeafGenerationRecordCommittedWithMode(ctx, rawFileID, recordOff, size, false)
+		}
+	}
+
+	scannedRaw, err := scanLeafGenerationFrameIndexRecordWithContext(ctx, f, validator)
+	if err != nil {
+		return nil, err
+	}
+
+	if writable {
+		fidx := scannedRaw.toLeafFrameIndex(false)
+		f.MergeLeafFrameIndex(fidx)
+		if db != nil && rawFileID != 0 {
+			db.mergeLeafGenerationRecordLengthIndex(rawFileID, scannedRaw)
+		}
+		return f.LeafFrameIndex(), nil
+	}
+
+	fidx := scannedRaw.toLeafFrameIndex(true)
+	f.SetSealedLeafFrameIndex(fidx)
+	if db != nil && rawFileID != 0 {
+		db.storeLeafGenerationRecordLengthIndex(rawFileID, scannedRaw)
+	}
+	if (db == nil || !db.readOnly) && sidecarPath != "" && rawFileID != 0 && scannedRaw.isContiguousTo(scannedRaw.sealedFileBytes) {
+		canonicalPath := strings.TrimSuffix(sidecarPath, leafGenerationRecordLengthIndexSuffix)
+		if retainedFDMatchesCanonicalPath(f.File, canonicalPath) {
+			_ = saveLeafGenerationRecordLengthIndexFile(sidecarPath, rawFileID, scannedRaw)
+		}
+	}
+	return f.LeafFrameIndex(), nil
 }
 
 func (db *DB) loadLeafGenerationRecordLengthIndex(rawFileID uint32) (*leafGenerationRecordLengthIndex, bool) {
@@ -178,7 +781,144 @@ func (db *DB) storeLeafGenerationRecordLengthIndex(rawFileID uint32, idx *leafGe
 	db.leafGenerationRecordLengthMu.Unlock()
 }
 
+func (db *DB) mergeLeafGenerationRecordLengthIndex(rawFileID uint32, src *leafGenerationRecordLengthIndex) {
+	if db == nil || rawFileID == 0 || src == nil {
+		return
+	}
+	db.leafGenerationRecordLengthMu.Lock()
+	if db.leafGenerationRecordLengthByFile == nil {
+		db.leafGenerationRecordLengthByFile = make(map[uint32]*leafGenerationRecordLengthIndex)
+	}
+	dst := db.leafGenerationRecordLengthByFile[rawFileID]
+	if dst == nil {
+		db.leafGenerationRecordLengthByFile[rawFileID] = src.clone()
+		db.leafGenerationRecordLengthMu.Unlock()
+		return
+	}
+	allCodecKnown := src.allCodecKnown()
+	for i := range src.offsets {
+		off := src.fullOffsetAt(i)
+		_, unknownCodec := src.unknownCodecOffsets[off]
+		_, unknownK := src.unknownKOffsets[off]
+		codecKnown := allCodecKnown || (src.codecObserved && !unknownCodec)
+		dst.addFrame(off, src.lengths[i], src.k8At(i), src.hasFastBlockCodec && codecKnown && i == 0, codecKnown, !unknownK)
+	}
+	if src.hasFastBlockCodec {
+		dst.hasFastBlockCodec = true
+	}
+	db.leafGenerationRecordLengthMu.Unlock()
+}
+
+func (db *DB) withCurrentValueLogSetFilesRLocked(allowTeardown bool, fn func(files map[uint32]*valuelog.File)) {
+	if db == nil || fn == nil || (!allowTeardown && db.closing.Load()) {
+		return
+	}
+	db.mu.RLock()
+	defer db.mu.RUnlock()
+	vm := db.valueLogManager
+	if vm == nil || (!allowTeardown && db.closing.Load()) {
+		return
+	}
+	set := vm.CurrentSetNoRefresh()
+	if set == nil {
+		return
+	}
+	fn(set.Files)
+	_ = vm.Release(set)
+}
+
+func (db *DB) noteRegisteredValueLogFileFrame(valueFileID uint32, offset uint64, expectedLen uint32, k8 uint8, fastBlockCodec bool, codecKnown bool, kKnown bool) {
+	if db == nil || valueFileID == 0 || expectedLen == 0 {
+		return
+	}
+	db.withCurrentValueLogSetFilesRLocked(false, func(files map[uint32]*valuelog.File) {
+		if f := files[valueFileID]; f != nil {
+			if codecKnown && kKnown {
+				f.NoteAppendedLeafFrame(offset, expectedLen, k8, fastBlockCodec)
+			} else if kKnown {
+				f.NoteAppendedLeafLengthHint(offset, expectedLen, k8)
+			} else {
+				f.NoteAppendedLeafUnknownKHint(offset, expectedLen)
+			}
+		}
+	})
+}
+
+func (db *DB) attachCachedLeafFrameIndexToRegisteredFile(fileID uint32) {
+	if db == nil || fileID == 0 {
+		return
+	}
+	rawFileID, ok := rawLeafGenerationFileID(fileID)
+	if !ok || rawFileID == 0 {
+		return
+	}
+	idx, found := db.loadLeafGenerationRecordLengthIndex(rawFileID)
+	if !found || idx == nil || len(idx.offsets) == 0 || len(idx.lengths) != len(idx.offsets) {
+		return
+	}
+	fidx := idx.toLeafFrameIndex(false)
+	if fidx == nil {
+		return
+	}
+	valueFileID := page.ValueLogFileID(rawFileID)
+	db.withCurrentValueLogSetFilesRLocked(false, func(files map[uint32]*valuelog.File) {
+		if f := files[valueFileID]; f != nil {
+			f.MergeLeafFrameIndex(fidx)
+		}
+	})
+}
+
+// NoteLeafGenerationFrame records live per-frame metadata produced by a
+// leaf-log writer with zero syscalls, updating both DB's sidecar builder and
+// the registered active *valuelog.File when present.
+func (db *DB) NoteLeafGenerationFrame(fileID uint32, offset uint64, expectedLen uint32, k8 uint8, fastBlockCodec bool) {
+	if db == nil || fileID == 0 || expectedLen == 0 {
+		return
+	}
+	rawFileID, ok := rawLeafGenerationFileID(fileID)
+	if !ok || rawFileID == 0 {
+		return
+	}
+	db.noteLeafGenerationFrameRaw(rawFileID, offset, expectedLen, k8, fastBlockCodec)
+}
+
+func (db *DB) noteLeafGenerationFrameRaw(rawFileID uint32, offset uint64, expectedLen uint32, k8 uint8, fastBlockCodec bool) {
+	if db == nil || rawFileID == 0 || expectedLen == 0 {
+		return
+	}
+	db.leafGenerationRecordLengthMu.Lock()
+	if db.leafGenerationRecordLengthByFile == nil {
+		db.leafGenerationRecordLengthByFile = make(map[uint32]*leafGenerationRecordLengthIndex)
+	}
+	idx := db.leafGenerationRecordLengthByFile[rawFileID]
+	if idx == nil {
+		idx = &leafGenerationRecordLengthIndex{}
+		db.leafGenerationRecordLengthByFile[rawFileID] = idx
+	}
+	idx.addFrame(offset, expectedLen, k8, fastBlockCodec, true, true)
+	db.leafGenerationRecordLengthMu.Unlock()
+
+	db.noteRegisteredValueLogFileFrame(page.ValueLogFileID(rawFileID), offset, expectedLen, k8, fastBlockCodec, true, true)
+}
+
 func (db *DB) noteLeafGenerationRecordLengthRaw(rawFileID uint32, offset uint64, recordLen uint32) {
+	db.noteLeafGenerationRecordLengthRawWithK(rawFileID, offset, recordLen, 0, false)
+}
+
+func (db *DB) noteLeafGenerationRecordLengthFromLeafPtr(ptr page.LeafLogPtr, recordLen uint32) {
+	if db == nil || ptr.FileID == 0 || recordLen == 0 {
+		return
+	}
+	if page.ValuePtrIsGrouped(ptr.ValuePtr()) {
+		// A single LeafLogPtr from a grouped frame does not prove whether K == 1
+		// or K > 1; record length without fabricating ungrouped k8 == 0.
+		db.noteLeafGenerationRecordLengthRawWithK(ptr.FileID, ptr.Offset, recordLen, 0, false)
+		return
+	}
+	db.noteLeafGenerationRecordLengthRawWithK(ptr.FileID, ptr.Offset, recordLen, 0, true)
+}
+
+func (db *DB) noteLeafGenerationRecordLengthRawWithK(rawFileID uint32, offset uint64, recordLen uint32, k8 uint8, kKnown bool) {
 	if db == nil || rawFileID == 0 || recordLen == 0 {
 		return
 	}
@@ -191,42 +931,98 @@ func (db *DB) noteLeafGenerationRecordLengthRaw(rawFileID uint32, offset uint64,
 		idx = &leafGenerationRecordLengthIndex{}
 		db.leafGenerationRecordLengthByFile[rawFileID] = idx
 	}
-	idx.add(offset, recordLen)
+	idx.addFrame(offset, recordLen, k8, false, false, kKnown)
 	db.leafGenerationRecordLengthMu.Unlock()
+
+	db.noteRegisteredValueLogFileFrame(page.ValueLogFileID(rawFileID), offset, recordLen, k8, false, false, kKnown)
 }
 
 func (db *DB) noteLeafGenerationRecordLengthsBatch(ptrs []page.LeafLogPtr, fallbackRecordLen uint32) {
 	if db == nil || len(ptrs) == 0 {
 		return
 	}
+	type fileHint struct {
+		valueFileID uint32
+		offset      uint64
+		recordLen   uint32
+		k8          uint8
+		kKnown      bool
+	}
+	var regHints []fileHint
+	collectReg := !db.closing.Load()
+
 	db.leafGenerationRecordLengthMu.Lock()
 	if db.leafGenerationRecordLengthByFile == nil {
 		db.leafGenerationRecordLengthByFile = make(map[uint32]*leafGenerationRecordLengthIndex)
 	}
 	var lastFileID uint32
 	var lastIdx *leafGenerationRecordLengthIndex
-	for _, ptr := range ptrs {
-		if ptr.FileID == 0 {
+	for start := 0; start < len(ptrs); {
+		first := ptrs[start]
+		end := start + 1
+		if first.FileID != 0 {
+			for end < len(ptrs) && ptrs[end].FileID == first.FileID && ptrs[end].Offset == first.Offset {
+				end++
+			}
+		}
+		if first.FileID == 0 {
+			start = end
 			continue
 		}
-		recordLen := ptr.RecordLength()
+		recordLen := first.RecordLength()
 		if recordLen == 0 {
 			recordLen = fallbackRecordLen
 		}
 		if recordLen == 0 {
+			start = end
 			continue
 		}
-		if ptr.FileID != lastFileID || lastIdx == nil {
-			lastIdx = db.leafGenerationRecordLengthByFile[ptr.FileID]
+		k8 := uint8(0)
+		kKnown := false
+		runLen := end - start
+		if page.ValuePtrIsGrouped(first.ValuePtr()) {
+			if runLen >= 1 && runLen <= valuelog.MaxFrameK {
+				k8 = uint8(runLen)
+				kKnown = true
+			}
+		} else if runLen == 1 {
+			kKnown = true
+		}
+		if first.FileID != lastFileID || lastIdx == nil {
+			lastIdx = db.leafGenerationRecordLengthByFile[first.FileID]
 			if lastIdx == nil {
 				lastIdx = &leafGenerationRecordLengthIndex{}
-				db.leafGenerationRecordLengthByFile[ptr.FileID] = lastIdx
+				db.leafGenerationRecordLengthByFile[first.FileID] = lastIdx
 			}
-			lastFileID = ptr.FileID
+			lastFileID = first.FileID
 		}
-		lastIdx.add(ptr.Offset, recordLen)
+		lastIdx.addFrame(first.Offset, recordLen, k8, false, false, kKnown)
+		if collectReg {
+			regHints = append(regHints, fileHint{
+				valueFileID: first.ValueLogFileID(),
+				offset:      first.Offset,
+				recordLen:   recordLen,
+				k8:          k8,
+				kKnown:      kKnown,
+			})
+		}
+		start = end
 	}
 	db.leafGenerationRecordLengthMu.Unlock()
+
+	if collectReg && len(regHints) > 0 {
+		db.withCurrentValueLogSetFilesRLocked(false, func(files map[uint32]*valuelog.File) {
+			for _, h := range regHints {
+				if f := files[h.valueFileID]; f != nil {
+					if h.kKnown {
+						f.NoteAppendedLeafLengthHint(h.offset, h.recordLen, h.k8)
+					} else {
+						f.NoteAppendedLeafUnknownKHint(h.offset, h.recordLen)
+					}
+				}
+			}
+		})
+	}
 }
 
 func (db *DB) NoteLeafGenerationRecordLength(ptr page.ValuePtr) {
@@ -241,30 +1037,67 @@ func (db *DB) NoteLeafGenerationRecordLength(ptr page.ValuePtr) {
 	if !ok {
 		return
 	}
-	db.noteLeafGenerationRecordLengthRaw(rawFileID, ptr.Offset, recordLen)
+	if page.ValuePtrIsGrouped(ptr) {
+		// Never fabricate ungrouped k8 == 0 on a grouped single pointer whose
+		// total sub-leaf count K is unknown.
+		db.noteLeafGenerationRecordLengthRawWithK(rawFileID, ptr.Offset, recordLen, 0, false)
+		return
+	}
+	db.noteLeafGenerationRecordLengthRawWithK(rawFileID, ptr.Offset, recordLen, 0, true)
 }
 
 func (db *DB) NoteLeafGenerationRecordLengths(ptrs []page.ValuePtr) {
 	if db == nil || len(ptrs) == 0 {
 		return
 	}
+	type fileHint struct {
+		valueFileID uint32
+		offset      uint64
+		recordLen   uint32
+		k8          uint8
+		kKnown      bool
+	}
+	var regHints []fileHint
+	collectReg := !db.closing.Load()
+
 	db.leafGenerationRecordLengthMu.Lock()
 	if db.leafGenerationRecordLengthByFile == nil {
 		db.leafGenerationRecordLengthByFile = make(map[uint32]*leafGenerationRecordLengthIndex)
 	}
 	var lastFileID uint32
 	var lastIdx *leafGenerationRecordLengthIndex
-	for _, ptr := range ptrs {
+	for start := 0; start < len(ptrs); {
+		ptr := ptrs[start]
+		end := start + 1
+		if ptr.FileID != 0 {
+			for end < len(ptrs) && ptrs[end].FileID == ptr.FileID && ptrs[end].Offset == ptr.Offset {
+				end++
+			}
+		}
 		if ptr.FileID == 0 {
+			start = end
 			continue
 		}
 		recordLen := page.ValuePtrRecordLength(ptr)
 		if recordLen == 0 {
+			start = end
 			continue
 		}
 		rawFileID, ok := rawLeafGenerationFileID(ptr.FileID)
 		if !ok || rawFileID == 0 {
+			start = end
 			continue
+		}
+		k8 := uint8(0)
+		kKnown := false
+		runLen := end - start
+		if page.ValuePtrIsGrouped(ptr) {
+			if runLen >= 1 && runLen <= valuelog.MaxFrameK {
+				k8 = uint8(runLen)
+				kKnown = true
+			}
+		} else if runLen == 1 {
+			kKnown = true
 		}
 		if rawFileID != lastFileID || lastIdx == nil {
 			lastIdx = db.leafGenerationRecordLengthByFile[rawFileID]
@@ -274,9 +1107,33 @@ func (db *DB) NoteLeafGenerationRecordLengths(ptrs []page.ValuePtr) {
 			}
 			lastFileID = rawFileID
 		}
-		lastIdx.add(ptr.Offset, recordLen)
+		lastIdx.addFrame(ptr.Offset, recordLen, k8, false, false, kKnown)
+		if collectReg {
+			regHints = append(regHints, fileHint{
+				valueFileID: page.ValueLogFileID(rawFileID),
+				offset:      ptr.Offset,
+				recordLen:   recordLen,
+				k8:          k8,
+				kKnown:      kKnown,
+			})
+		}
+		start = end
 	}
 	db.leafGenerationRecordLengthMu.Unlock()
+
+	if collectReg && len(regHints) > 0 {
+		db.withCurrentValueLogSetFilesRLocked(false, func(files map[uint32]*valuelog.File) {
+			for _, h := range regHints {
+				if f := files[h.valueFileID]; f != nil {
+					if h.kKnown {
+						f.NoteAppendedLeafLengthHint(h.offset, h.recordLen, h.k8)
+					} else {
+						f.NoteAppendedLeafUnknownKHint(h.offset, h.recordLen)
+					}
+				}
+			}
+		})
+	}
 }
 
 func (db *DB) queueDeferredLeafGenerationRecordLengthIndexes(rawFileIDs []uint32) {
@@ -349,6 +1206,86 @@ func (db *DB) persistLeafGenerationRecordLengthIndex(rawFileID uint32) (sourceEr
 	return db.persistLeafGenerationRecordLengthIndexWithMode(context.Background(), rawFileID, false)
 }
 
+func (db *DB) enrichAndAttachPersistedLeafFrameIndex(ctx context.Context, rawFileID uint32, idx *leafGenerationRecordLengthIndex, teardown bool) *leafGenerationRecordLengthIndex {
+	if db == nil || rawFileID == 0 || idx == nil || len(idx.offsets) != len(idx.lengths) {
+		return idx
+	}
+	valueFileID := page.ValueLogFileID(rawFileID)
+
+	// Enrich firstRecordCRC and sealedFileBytes (and any missing K/codec
+	// flags from length-only hints) when the segment on disk matches idx's
+	// contiguous extent.
+	if len(idx.offsets) > 0 && (!idx.firstRecordCRCKnown || idx.sealedFileBytes == 0 || !idx.allCodecKnown() || !idx.allKKnown()) {
+		if segPath := leafGenerationFallbackPath(db.dir, rawFileID); segPath != "" {
+			if osFile, err := os.Open(segPath); err == nil {
+				if info, statErr := osFile.Stat(); statErr == nil && info.Size() >= int64(valuelog.HeaderSize) {
+					sizeU64 := uint64(info.Size())
+					if idx.isContiguousTo(sizeU64) {
+						if !idx.allCodecKnown() || !idx.allKKnown() {
+							seg := &valuelog.File{ID: valueFileID, Path: segPath, File: osFile}
+							var validator func(recordOff, size int64) (bool, error)
+							if db.idx.Load() != nil && db.state.Load() != nil {
+								validator = func(recordOff, size int64) (bool, error) {
+									return db.isLeafGenerationRecordCommittedWithMode(ctx, rawFileID, recordOff, size, teardown)
+								}
+							}
+							if scanned, scanErr := scanLeafGenerationFrameIndexRecordWithContext(ctx, seg, validator); scanErr == nil && scanned != nil && scanned.isContiguousTo(sizeU64) {
+								idx = scanned
+								db.storeLeafGenerationRecordLengthIndex(rawFileID, idx)
+							}
+						}
+						if !idx.firstRecordCRCKnown || idx.sealedFileBytes == 0 {
+							var crcBuf [4]byte
+							if _, readErr := osFile.ReadAt(crcBuf[:], 0); readErr == nil {
+								idx.firstRecordCRC = binary.LittleEndian.Uint32(crcBuf[:])
+								idx.firstRecordCRCKnown = true
+								idx.sealedFileBytes = sizeU64
+								db.storeLeafGenerationRecordLengthIndex(rawFileID, idx)
+							}
+						}
+					}
+				}
+				_ = osFile.Close()
+			}
+		}
+	}
+
+	// Warm the registered *valuelog.File in RAM when idx matches the retained FD.
+	db.withCurrentValueLogSetFilesRLocked(teardown, func(files map[uint32]*valuelog.File) {
+		regFile := files[valueFileID]
+		if regFile == nil || regFile.File == nil {
+			return
+		}
+		if regFile.IsCurrentWritable() {
+			if fidx := idx.toLeafFrameIndex(false); fidx != nil {
+				regFile.MergeLeafFrameIndex(fidx)
+			}
+			return
+		}
+		if !idx.allKKnown() || !idx.allCodecKnown() {
+			return
+		}
+		if info, err := regFile.File.Stat(); err == nil && info.Size() >= 0 {
+			sizeU64 := uint64(info.Size())
+			matchesFD := false
+			if len(idx.offsets) == 0 && sizeU64 == 0 {
+				matchesFD = true
+			} else if idx.firstRecordCRCKnown && idx.sealedFileBytes == sizeU64 && idx.isContiguousTo(sizeU64) {
+				var crcBuf [4]byte
+				if _, readErr := regFile.File.ReadAt(crcBuf[:], 0); readErr == nil && binary.LittleEndian.Uint32(crcBuf[:]) == idx.firstRecordCRC {
+					matchesFD = true
+				}
+			}
+			if matchesFD {
+				if fidx := idx.toLeafFrameIndex(true); fidx != nil {
+					regFile.SetSealedLeafFrameIndex(fidx)
+				}
+			}
+		}
+	})
+	return idx
+}
+
 func (db *DB) persistLeafGenerationRecordLengthIndexWithMode(ctx context.Context, rawFileID uint32, teardown bool) (sourceErr, indexErr error) {
 	if db == nil || db.readOnly || rawFileID == 0 {
 		return nil, nil
@@ -380,6 +1317,7 @@ func (db *DB) persistLeafGenerationRecordLengthIndexWithMode(ctx context.Context
 		}
 		db.storeLeafGenerationRecordLengthIndex(rawFileID, idx)
 	}
+	idx = db.enrichAndAttachPersistedLeafFrameIndex(ctx, rawFileID, idx, teardown)
 	return nil, saveLeafGenerationRecordLengthIndexFile(leafGenerationRecordLengthIndexPath(db.dir, rawFileID), rawFileID, idx)
 }
 
@@ -669,6 +1607,195 @@ func isTransientLeafGenerationExtentCheckErr(err error) bool {
 		errors.Is(err, context.DeadlineExceeded)
 }
 
+// scanLeafGenerationFrameIndexWithContext builds a sealed LeafFrameIndex via a
+// 32-byte (HeaderSize + FrameHeaderSize) header-hop scan over the retained
+// segment descriptor seg.File without reading frame payloads.
+func scanLeafGenerationFrameIndexWithContext(ctx context.Context, seg *valuelog.File, isCommitted func(recordOff, size int64) (bool, error)) (*valuelog.LeafFrameIndex, error) {
+	raw, err := scanLeafGenerationFrameIndexRecordWithContext(ctx, seg, isCommitted)
+	if err != nil {
+		return nil, err
+	}
+	return raw.toLeafFrameIndex(true), nil
+}
+
+func scanLeafGenerationFrameIndexRecordWithContext(ctx context.Context, seg *valuelog.File, isCommitted func(recordOff, size int64) (bool, error)) (*leafGenerationRecordLengthIndex, error) {
+	return scanLeafGenerationFrameIndexRecordInternal(ctx, seg, isCommitted, true)
+}
+
+func scanLeafGenerationFrameIndexRecordInternal(
+	ctx context.Context,
+	seg *valuelog.File,
+	isCommitted func(recordOff, size int64) (bool, error),
+	headerHopHook bool,
+) (*leafGenerationRecordLengthIndex, error) {
+	if seg == nil || seg.File == nil {
+		return &leafGenerationRecordLengthIndex{codecObserved: true}, nil
+	}
+	if seg.ID != 0 {
+		rawID := page.ValueLogSegmentID(seg.ID)
+		if headerHopHook {
+			runLeafGenerationFrameIndexScanHook(rawID)
+		} else {
+			runLeafGenerationRecordLengthIndexScanHook(rawID)
+		}
+	}
+	info, statErr := seg.File.Stat()
+	if statErr != nil {
+		return nil, statErr
+	}
+	size := info.Size()
+	if size <= 0 {
+		if s := fileSize(seg); s > 0 {
+			size = s
+		}
+	}
+	if size <= 0 {
+		if isCommitted != nil {
+			committed, checkErr := isCommitted(0, 0)
+			if isTransientLeafGenerationExtentCheckErr(checkErr) {
+				return nil, checkErr
+			}
+			if checkErr != nil || committed {
+				return nil, fmt.Errorf("leaf generation plan: truncated empty segment at %s", seg.Path)
+			}
+		}
+		return &leafGenerationRecordLengthIndex{codecObserved: true}, nil
+	}
+	if size < int64(valuelog.HeaderSize) {
+		if isCommitted != nil {
+			committed, checkErr := isCommitted(0, size)
+			if isTransientLeafGenerationExtentCheckErr(checkErr) {
+				return nil, checkErr
+			}
+			if checkErr == nil && !committed {
+				return &leafGenerationRecordLengthIndex{codecObserved: true}, nil
+			}
+		}
+		return nil, fmt.Errorf("leaf generation plan: truncated header at %s offset=0", seg.Path)
+	}
+
+	estimated := int(size / 4096)
+	if estimated < 16 {
+		estimated = 16
+	}
+	idx := &leafGenerationRecordLengthIndex{
+		offsets:       make([]uint32, 0, estimated),
+		lengths:       make([]uint32, 0, estimated),
+		k8s:           make([]uint8, 0, estimated),
+		codecObserved: true,
+	}
+
+	var (
+		hdrBuf [leafGenerationFrameHeaderHopBytes]byte
+		off    int64
+		steps  int
+	)
+	for off+int64(valuelog.HeaderSize) <= size {
+		if ctx != nil && steps&255 == 0 {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+		}
+		steps++
+
+		toRead := int64(leafGenerationFrameHeaderHopBytes)
+		if rem := size - off; rem < toRead {
+			toRead = rem
+		}
+		n, err := seg.File.ReadAt(hdrBuf[:toRead], off)
+		if err != nil && n == 0 {
+			return nil, err
+		}
+		if n < valuelog.HeaderSize {
+			break
+		}
+
+		if off == 0 {
+			idx.firstRecordCRC = binary.LittleEndian.Uint32(hdrBuf[0:4])
+			idx.firstRecordCRCKnown = true
+		}
+		if hdrBuf[4] != valuelog.Version {
+			return nil, fmt.Errorf("leaf generation plan: invalid value-log version at %s offset=%d", seg.Path, off)
+		}
+		grouped := hdrBuf[5]&leafGenerationRecordFlagGrouped != 0
+		bodyLen := int64(binary.LittleEndian.Uint32(hdrBuf[16:20]))
+		if grouped && bodyLen < int64(valuelog.FrameHeaderSize) {
+			return nil, fmt.Errorf("leaf generation plan: invalid grouped leaf record body at %s offset=%d", seg.Path, off)
+		}
+		if bodyLen > size-off-int64(valuelog.HeaderSize) {
+			// A hard crash (e.g. SIGKILL) mid-write can leave an unreferenced
+			// incomplete record at the tail of a leaf log segment. Accept the
+			// clean prefix ONLY when a trusted committed-extent check proves
+			// off lies beyond all committed leaf references; otherwise fail
+			// closed so sidecar persistence retains the source corruption error.
+			if isCommitted != nil {
+				committed, checkErr := isCommitted(off, size)
+				if isTransientLeafGenerationExtentCheckErr(checkErr) {
+					return nil, checkErr
+				}
+				if checkErr == nil && !committed {
+					return idx, nil
+				}
+			}
+			return nil, fmt.Errorf("leaf generation plan: record exceeds file size at %s offset=%d", seg.Path, off)
+		}
+		if bodyLen > int64(^uint32(0)-uint32(valuelog.HeaderSize-4)) {
+			return nil, fmt.Errorf("leaf generation plan: record length overflows uint32 at %s offset=%d", seg.Path, off)
+		}
+
+		k8 := uint8(0)
+		if grouped {
+			if n < leafGenerationFrameHeaderHopBytes {
+				return nil, fmt.Errorf("leaf generation plan: short grouped frame header at %s offset=%d", seg.Path, off)
+			}
+			fh := hdrBuf[valuelog.HeaderSize:leafGenerationFrameHeaderHopBytes]
+			if fh[0] != valuelog.FrameVersion || fh[2] == 0 {
+				return nil, fmt.Errorf("leaf generation plan: invalid grouped frame header at %s offset=%d", seg.Path, off)
+			}
+			k8 = fh[2]
+			frameHdr := valuelog.FrameHeader{
+				Version:  fh[0],
+				Flags:    fh[1],
+				K:        fh[2],
+				Reserved: fh[3],
+				DictID:   binary.LittleEndian.Uint64(fh[4:12]),
+			}
+			if valuelog.IsFastBlockCodecFrameHeader(frameHdr) {
+				idx.hasFastBlockCodec = true
+			}
+		}
+
+		recordOff64 := uint64(off + 4)
+		expectedLen := uint32(valuelog.HeaderSize-4) + uint32(bodyLen)
+		if recordOff64 > uint64(^uint32(0)) || len(idx.highOffsets) > 0 {
+			idx.ensureHighOffsetsSlice()
+			idx.highOffsets = append(idx.highOffsets, uint32(recordOff64>>32))
+		}
+		idx.offsets = append(idx.offsets, uint32(recordOff64))
+		idx.lengths = append(idx.lengths, expectedLen)
+		idx.k8s = append(idx.k8s, k8)
+
+		off += int64(valuelog.HeaderSize) + bodyLen
+	}
+
+	if off < size {
+		// Trailing partial record header (< valuelog.HeaderSize bytes) at EOF:
+		// accept only when proven outside committed leaf extent.
+		if isCommitted != nil {
+			committed, checkErr := isCommitted(off, size)
+			if isTransientLeafGenerationExtentCheckErr(checkErr) {
+				return nil, checkErr
+			}
+			if checkErr == nil && !committed {
+				return idx, nil
+			}
+		}
+		return nil, fmt.Errorf("leaf generation plan: truncated header at %s offset=%d", seg.Path, off)
+	}
+	idx.sealedFileBytes = uint64(size)
+	return idx, nil
+}
+
 func scanLeafGenerationRecordLengthIndexPath(path string, fileID uint32) (*leafGenerationRecordLengthIndex, error) {
 	return scanLeafGenerationRecordLengthIndexPathWithValidator(path, fileID, nil)
 }
@@ -703,130 +1830,5 @@ func scanLeafGenerationRecordLengthIndexWithValidator(seg *valuelog.File, isComm
 }
 
 func scanLeafGenerationRecordLengthIndexWithContext(ctx context.Context, seg *valuelog.File, isCommitted func(recordOff, size int64) (bool, error)) (*leafGenerationRecordLengthIndex, error) {
-	if seg == nil || seg.File == nil {
-		return &leafGenerationRecordLengthIndex{}, nil
-	}
-	if seg.ID != 0 {
-		runLeafGenerationRecordLengthIndexScanHook(page.ValueLogSegmentID(seg.ID))
-	}
-	size := fileSize(seg)
-	if seg.File != nil {
-		if info, err := seg.File.Stat(); err == nil && info.Size() > 0 {
-			size = info.Size()
-		}
-	}
-	if size <= 0 {
-		if isCommitted != nil {
-			committed, checkErr := isCommitted(0, 0)
-			if isTransientLeafGenerationExtentCheckErr(checkErr) {
-				return nil, checkErr
-			}
-			if checkErr != nil || committed {
-				return nil, fmt.Errorf("leaf generation plan: truncated empty segment at %s", seg.Path)
-			}
-		}
-		return &leafGenerationRecordLengthIndex{}, nil
-	}
-	if size < int64(valuelog.HeaderSize) {
-		if isCommitted != nil {
-			committed, checkErr := isCommitted(0, size)
-			if isTransientLeafGenerationExtentCheckErr(checkErr) {
-				return nil, checkErr
-			}
-			if checkErr == nil && !committed {
-				return &leafGenerationRecordLengthIndex{}, nil
-			}
-		}
-		return nil, fmt.Errorf("leaf generation plan: truncated header at %s offset=0", seg.Path)
-	}
-	buf := make([]byte, leafGenerationRecordLengthIndexChunkBytes)
-	estimated := int(size / 2048)
-	if estimated < 16 {
-		estimated = 16
-	}
-	idx := &leafGenerationRecordLengthIndex{
-		offsets: make([]uint32, 0, estimated),
-		lengths: make([]uint32, 0, estimated),
-	}
-	var off int64
-	for off = int64(0); off+int64(valuelog.HeaderSize) <= size; {
-		if ctx != nil {
-			if err := ctx.Err(); err != nil {
-				return nil, err
-			}
-		}
-		toRead := int64(len(buf))
-		if remaining := size - off; remaining < toRead {
-			toRead = remaining
-		}
-		n, err := seg.File.ReadAt(buf[:toRead], off)
-		if err != nil && n == 0 {
-			return nil, err
-		}
-		if n < valuelog.HeaderSize {
-			break
-		}
-		chunkAdvanced := int64(0)
-		for pos := 0; pos+valuelog.HeaderSize <= n; {
-			header := buf[pos : pos+valuelog.HeaderSize]
-			if header[4] != valuelog.Version {
-				return nil, fmt.Errorf("leaf generation plan: invalid value-log version at %s offset=%d", seg.Path, off+int64(pos))
-			}
-			bodyLen := int64(binary.LittleEndian.Uint32(header[16:20]))
-			if bodyLen < int64(valuelog.FrameHeaderSize) {
-				return nil, fmt.Errorf("leaf generation plan: invalid grouped leaf record body at %s offset=%d", seg.Path, off+int64(pos))
-			}
-			recordSize := int64(valuelog.HeaderSize) + bodyLen
-			recordOff := off + int64(pos)
-			if bodyLen > size-recordOff-int64(valuelog.HeaderSize) {
-				// A hard crash (e.g. SIGKILL) mid-write can leave an
-				// unreferenced incomplete record at the tail of a leaf log
-				// segment. Accept the clean prefix ONLY when a trusted
-				// committed-extent check proves recordOff lies beyond all
-				// committed leaf references; otherwise fail closed so sidecar
-				// persistence retains the source corruption error.
-				if isCommitted != nil {
-					committed, checkErr := isCommitted(recordOff, size)
-					if isTransientLeafGenerationExtentCheckErr(checkErr) {
-						return nil, checkErr
-					}
-					if checkErr == nil && !committed {
-						return idx, nil
-					}
-				}
-				return nil, fmt.Errorf("leaf generation plan: record exceeds file size at %s offset=%d", seg.Path, recordOff)
-			}
-			idx.offsets = append(idx.offsets, uint32(recordOff+4))
-			idx.lengths = append(idx.lengths, uint32(valuelog.HeaderSize-4)+uint32(bodyLen))
-			nextPos := pos + int(recordSize)
-			if nextPos > n {
-				off = recordOff + recordSize
-				chunkAdvanced = -1
-				break
-			}
-			pos = nextPos
-			chunkAdvanced = int64(pos)
-		}
-		if chunkAdvanced >= 0 {
-			if chunkAdvanced == 0 {
-				break
-			}
-			off += chunkAdvanced
-		}
-	}
-	if off < size {
-		// Trailing partial record header (< valuelog.HeaderSize bytes) at EOF:
-		// accept only when proven outside committed leaf extent.
-		if isCommitted != nil {
-			committed, checkErr := isCommitted(off, size)
-			if isTransientLeafGenerationExtentCheckErr(checkErr) {
-				return nil, checkErr
-			}
-			if checkErr == nil && !committed {
-				return idx, nil
-			}
-		}
-		return nil, fmt.Errorf("leaf generation plan: truncated header at %s offset=%d", seg.Path, off)
-	}
-	return idx, nil
+	return scanLeafGenerationFrameIndexRecordInternal(ctx, seg, isCommitted, false)
 }

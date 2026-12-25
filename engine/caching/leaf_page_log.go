@@ -162,6 +162,51 @@ func (l *cachingLeafPageLog) MarkLeafPageLogSegmentsRegistered(segments []backen
 	lane.vlogCreatedSegments = dst
 }
 
+type leafGenerationFrameNotifier interface {
+	NoteLeafGenerationFrame(fileID uint32, offset uint64, expectedLen uint32, k8 uint8, fastBlockCodec bool)
+}
+
+func (db *DB) noteLeafGenerationFrame(meta valuelog.ProducedLeafFrameMeta) {
+	if db == nil || db.backend == nil || meta.FileID == 0 || meta.Offset == 0 || meta.ExpectedLen == 0 {
+		return
+	}
+	if notifier, ok := db.backend.(leafGenerationFrameNotifier); ok {
+		notifier.NoteLeafGenerationFrame(meta.FileID, meta.Offset, meta.ExpectedLen, meta.K, meta.FastBlockCodec)
+	}
+}
+
+func (l *cachingLeafPageLog) syncLaneWriterObserver() bool {
+	if l == nil || l.db == nil || l.lane == nil || l.db.backend == nil {
+		return false
+	}
+	if _, ok := l.db.backend.(leafGenerationFrameNotifier); !ok {
+		return false
+	}
+	lane := l.lane
+	lane.vlogMu.Lock()
+	w, ok := lane.vlog.(*valuelog.Writer)
+	if ok && w != nil {
+		if !w.HasLeafFrameObserver() {
+			db := l.db
+			w.SetLeafFrameObserver(func(meta valuelog.ProducedLeafFrameMeta) {
+				db.noteLeafGenerationFrame(meta)
+			})
+		}
+		lane.vlogMu.Unlock()
+		return true
+	}
+	lane.vlogMu.Unlock()
+	return false
+}
+
+func (l *cachingLeafPageLog) RecordsLeafGenerationFramesDirectly() bool {
+	return l != nil && l.db != nil
+}
+
+func (g *cachingLeafPageLogGroup) RecordsLeafGenerationFramesDirectly() bool {
+	return g != nil && g.db != nil
+}
+
 func (db *DB) noteLeafGenerationRecordLength(ptr page.ValuePtr) {
 	if db == nil || db.backend == nil || ptr.FileID == 0 || ptr.Offset == 0 {
 		return
@@ -215,6 +260,7 @@ func (l *cachingLeafPageLog) AppendLeafPage(leafPage []byte) (page.LeafLogPtr, e
 	if err != nil {
 		return page.LeafLogPtr{}, err
 	}
+	_ = l.syncLaneWriterObserver()
 	rid := l.db.nextRID.Add(1)
 	ptr, retainPath, err := l.db.appendValueLogOneInternal(l.lane, 0, nil, rid, encodedLeafPage, journalDurabilityNone, false)
 	if retainPath != "" {
@@ -229,7 +275,9 @@ func (l *cachingLeafPageLog) AppendLeafPage(leafPage []byte) (page.LeafLogPtr, e
 		return page.LeafLogPtr{}, convErr
 	}
 	leafPtr = leafPtr.WithKnownNoValuePtrs(leafPageHasKnownNoValuePtrs(leafPage))
-	l.db.noteLeafGenerationRecordLength(ptr)
+	if !l.syncLaneWriterObserver() {
+		l.db.noteLeafGenerationRecordLength(ptr)
+	}
 	return leafPtr, nil
 }
 
@@ -383,6 +431,7 @@ func (l *cachingLeafPageLog) appendLeafPages(leafPages [][]byte, stable bool) ([
 	}
 	observeEncode()
 
+	_ = l.syncLaneWriterObserver()
 	var resources *rootpublication.StableResourceSet
 	var valuePtrs []page.ValuePtr
 	if stable {
@@ -412,7 +461,9 @@ func (l *cachingLeafPageLog) appendLeafPages(leafPages [][]byte, stable bool) ([
 		}
 		leafPtrs[i] = leafPtr.WithKnownNoValuePtrs(leafPageHasKnownNoValuePtrs(leafPages[i]))
 	}
-	l.db.noteLeafGenerationRecordLengths(valuePtrs)
+	if !l.syncLaneWriterObserver() {
+		l.db.noteLeafGenerationRecordLengths(valuePtrs)
+	}
 	releaseResources = false
 	return leafPtrs, resources, nil
 }
@@ -424,6 +475,7 @@ func (l *cachingLeafPageLog) AppendPreparedLeafPage(leafPage []byte, preparedPay
 	if len(leafPage) != page.PageSize {
 		return page.LeafLogPtr{}, fmt.Errorf("cachingdb: prepared leaf page has invalid size: got=%dB want=%dB", len(leafPage), page.PageSize)
 	}
+	_ = l.syncLaneWriterObserver()
 	rid := l.db.nextRID.Add(1)
 	ptr, retainPath, err := l.db.appendValueLogOneInternal(l.lane, 0, nil, rid, preparedPayload, journalDurabilityNone, false)
 	if retainPath != "" {
@@ -438,7 +490,9 @@ func (l *cachingLeafPageLog) AppendPreparedLeafPage(leafPage []byte, preparedPay
 		return page.LeafLogPtr{}, convErr
 	}
 	leafPtr = leafPtr.WithKnownNoValuePtrs(leafPageHasKnownNoValuePtrs(leafPage))
-	l.db.noteLeafGenerationRecordLength(ptr)
+	if !l.syncLaneWriterObserver() {
+		l.db.noteLeafGenerationRecordLength(ptr)
+	}
 	return leafPtr, nil
 }
 
@@ -501,6 +555,7 @@ func (l *cachingLeafPageLog) appendPreparedLeafPages(leafPages [][]byte, prepare
 			Value: preparedPayloads[i],
 		}
 	}
+	_ = l.syncLaneWriterObserver()
 	var resources *rootpublication.StableResourceSet
 	var valuePtrs []page.ValuePtr
 	if stable {
@@ -530,7 +585,9 @@ func (l *cachingLeafPageLog) appendPreparedLeafPages(leafPages [][]byte, prepare
 		}
 		leafPtrs[i] = leafPtr.WithKnownNoValuePtrs(leafPageHasKnownNoValuePtrs(leafPages[i]))
 	}
-	l.db.noteLeafGenerationRecordLengths(valuePtrs)
+	if !l.syncLaneWriterObserver() {
+		l.db.noteLeafGenerationRecordLengths(valuePtrs)
+	}
 	releaseResources = false
 	return leafPtrs, resources, nil
 }
@@ -574,6 +631,7 @@ func (l *cachingLeafPageLog) AppendPreparedLeafPageChildRefs(leafPages [][]byte,
 			Value: preparedPayloads[i],
 		}
 	}
+	_ = l.syncLaneWriterObserver()
 	valuePtrs, err := l.db.appendValueLog(l.lane, 0, nil, records, journalDurabilityNone)
 	if err != nil {
 		l.db.observeLeafLogLaneAppend(l.lane, 0, 0, 0, 0, err)
@@ -595,7 +653,9 @@ func (l *cachingLeafPageLog) AppendPreparedLeafPageChildRefs(leafPages [][]byte,
 		}
 		leafPtr = leafPtr.WithKnownNoValuePtrs(leafPageHasKnownNoValuePtrs(leafPages[i]))
 		refs[i] = page.LeafLogChildRef(leafPtr)
-		l.db.noteLeafGenerationRecordLength(ptr)
+	}
+	if !l.syncLaneWriterObserver() {
+		l.db.noteLeafGenerationRecordLengths(valuePtrs)
 	}
 	return refs, nil
 }
@@ -632,6 +692,7 @@ func (l *cachingLeafPageLog) AppendPreparedLeafPageChildRefsWithStableResources(
 			Value: preparedPayloads[i],
 		}
 	}
+	_ = l.syncLaneWriterObserver()
 	valuePtrs, resources, err := l.db.appendValueLogWithStableResources(l.lane, 0, nil, records, journalDurabilityNone)
 	if err != nil {
 		l.db.observeLeafLogLaneAppend(l.lane, 0, 0, 0, 0, err)
@@ -659,7 +720,9 @@ func (l *cachingLeafPageLog) AppendPreparedLeafPageChildRefsWithStableResources(
 		}
 		leafPtr = leafPtr.WithKnownNoValuePtrs(leafPageHasKnownNoValuePtrs(leafPages[i]))
 		refs[i] = page.LeafLogChildRef(leafPtr)
-		l.db.noteLeafGenerationRecordLength(ptr)
+	}
+	if !l.syncLaneWriterObserver() {
+		l.db.noteLeafGenerationRecordLengths(valuePtrs)
 	}
 	releaseResources = false
 	return refs, resources, nil

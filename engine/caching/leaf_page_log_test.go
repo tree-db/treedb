@@ -1104,3 +1104,137 @@ func TestCachingLeafPageLogSmallBlockBatchPreparesOffLock(t *testing.T) {
 		}
 	}
 }
+
+func TestE2CachingLeafPageLog_AppendPreparedLeafPagesFreshLaneDrainsObserver(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		codec    valuelog.BlockCodec
+		stable   bool
+		wantFast bool
+	}{
+		{"fast_snappy_ordinary", valuelog.BlockCodecSnappy, false, true},
+		{"fast_snappy_stable", valuelog.BlockCodecSnappy, true, true},
+		{"dense_zstd_ordinary", valuelog.BlockCodecZSTD, false, false},
+		{"dense_zstd_stable", valuelog.BlockCodecZSTD, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			backend, err := backenddb.Open(backenddb.Options{
+				Dir:                        dir,
+				IndexOuterLeavesInValueLog: true,
+			})
+			if err != nil {
+				t.Fatalf("backend open: %v", err)
+			}
+			db, err := Open(dir, backend, Options{
+				IndexOuterLeavesInValueLog: true,
+				FlushApplyConcurrency:      2,
+				RelaxedSync:                true,
+				AllowUnsafe:                true,
+				ValueLogAllowOuterLeafZSTD: true,
+			})
+			if err != nil {
+				_ = backend.Close()
+				t.Fatalf("cache open: %v", err)
+			}
+			defer func() { _ = db.Close() }()
+
+			db.valueLogCompressionMode = uint8(vlogCompressionBlock)
+			db.valueLogBlockCodec = tc.codec
+			db.valueLogAllowOuterLeafZSTD = true
+
+			targetLane := db.leafLogAppendLaneForWorkerIndex(2)
+			if targetLane == nil {
+				t.Fatal("missing worker lane 2")
+			}
+			targetLane.vlogMu.Lock()
+			wasNil := targetLane.vlog == nil
+			targetLane.vlogMu.Unlock()
+			if !wasNil {
+				t.Fatal("expected fresh cached leaf lane to start with lane.vlog == nil")
+			}
+
+			laneLog := &cachingLeafPageLog{db: db, lane: targetLane}
+			leafPages := [][]byte{
+				testLeafPageBytes("prep-a"),
+				testLeafPageBytes("prep-b"),
+				testLeafPageBytes("prep-c"),
+			}
+			payloads := make([][]byte, len(leafPages))
+			for i, lp := range leafPages {
+				enc, _, encErr := valuelog.MaybeCompactLeafLogPayloadTo(nil, lp)
+				if encErr != nil {
+					t.Fatalf("MaybeCompactLeafLogPayloadTo[%d]: %v", i, encErr)
+				}
+				payloads[i] = enc
+			}
+
+			var ptrs []page.LeafLogPtr
+			if tc.stable {
+				var appendErr error
+				ptrs2, resources, appendErr := laneLog.AppendPreparedLeafPagesWithStableResources(leafPages, payloads)
+				if resources != nil {
+					resources.Release()
+				}
+				ptrs = ptrs2
+				err = appendErr
+			} else {
+				ptrs, err = laneLog.AppendPreparedLeafPages(leafPages, payloads)
+			}
+			if err != nil {
+				t.Fatalf("AppendPreparedLeafPages(stable=%v): %v", tc.stable, err)
+			}
+			if len(ptrs) != 3 {
+				t.Fatalf("len(ptrs)=%d want 3", len(ptrs))
+			}
+
+			targetLane.vlogMu.Lock()
+			w, _ := targetLane.vlog.(*valuelog.Writer)
+			hasObs := w != nil && w.HasLeafFrameObserver()
+			targetLane.vlogMu.Unlock()
+			if !hasObs {
+				t.Fatal("expected fresh lane writer to have persistent LeafFrameObserver installed after first AppendPreparedLeafPages")
+			}
+
+			// Ensure segment is registered and published on backend and inspect its *valuelog.File.LeafFrameIndex().
+			segs, segErr := laneLog.CurrentLeafPageLogSegmentsSnapshot()
+			if segErr != nil || len(segs) != 1 {
+				t.Fatalf("CurrentLeafPageLogSegmentsSnapshot: segs=%+v err=%v", segs, segErr)
+			}
+			if regErr := backend.RegisterValueLogSegment(segs[0].Path, segs[0].FileID); regErr != nil {
+				t.Fatalf("RegisterValueLogSegment: %v", regErr)
+			}
+			if refErr := backend.RefreshValueLogSet(); refErr != nil {
+				t.Fatalf("RefreshValueLogSet: %v", refErr)
+			}
+			snap := backend.AcquireSnapshot()
+			if snap == nil {
+				t.Fatal("nil backend snapshot")
+			}
+			defer func() { _ = snap.Close() }()
+			state := snap.State()
+			if state == nil || state.ValueLogSet == nil {
+				t.Fatalf("nil snapshot state or ValueLogSet: %+v", state)
+			}
+			vf := state.ValueLogSet.Files[ptrs[0].ValueLogFileID()]
+			if vf == nil {
+				t.Fatalf("missing registered *valuelog.File for %d", ptrs[0].ValueLogFileID())
+			}
+			fidx := vf.LeafFrameIndex()
+			if fidx == nil {
+				t.Fatal("nil LeafFrameIndex on registered *valuelog.File after AppendPreparedLeafPages")
+			}
+			if !fidx.FastBlockCodecKnown() || !fidx.AuthoritativeKKnown() || !fidx.IsAuthoritative() {
+				t.Fatalf("LeafFrameIndex authority poisoned: CodecKnown=%v KKnown=%v Auth=%v (want all true)",
+					fidx.FastBlockCodecKnown(), fidx.AuthoritativeKKnown(), fidx.IsAuthoritative())
+			}
+			if got := fidx.HasFastBlockCodec(); got != tc.wantFast {
+				t.Fatalf("HasFastBlockCodec()=%v want %v", got, tc.wantFast)
+			}
+			meta, ok := fidx.Lookup(ptrs[0].Offset, ptrs[0].RecordLength())
+			if !ok || !meta.Grouped || meta.K != 3 {
+				t.Fatalf("Lookup(frame0)=(%+v,%v), want Grouped=true K=3", meta, ok)
+			}
+		})
+	}
+}

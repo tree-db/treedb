@@ -112,6 +112,10 @@ type Writer struct {
 	cleanupTokens           [2]*rootpublication.StableResourceToken
 	failedPredecessor       writerPredecessor
 	producedFrameObserver   ProducedFrameObserver
+	leafFrameObserver       LeafFrameObserver
+	lastLeafFrameMeta       ProducedLeafFrameMeta
+	hasLastLeafFrameMeta    bool
+	pendingLeafFrames       []ProducedLeafFrameMeta
 	flushedSizeObserver     func(fileID uint32, flushedBytes int64)
 	f                       *os.File
 	simFile                 dst.File
@@ -1811,6 +1815,7 @@ func (w *Writer) AppendRawRecord(raw []byte, length uint32) (page.ValuePtr, erro
 		return page.ValuePtr{}, err
 	}
 	w.size += int64(len(raw))
+	w.observeProducedRawRecord(raw, uint64(start+4), expected)
 	return page.ValuePtr{
 		Offset: uint64(start + 4),
 		Length: length,
@@ -3697,6 +3702,7 @@ func (w *Writer) Close() error {
 	w.releaseDictEncoder()
 	w.releaseAppendBuf()
 	w.releaseTransientScratchBuffers()
+	w.pendingLeafFrames = nil
 	clear(w.prefixBuf[:cap(w.prefixBuf)])
 	w.prefixBuf = nil
 	w.bw = nil

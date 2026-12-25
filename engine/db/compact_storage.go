@@ -264,6 +264,7 @@ type CompactStorageOptions struct {
 	// an explicit positive value.
 	LeafPackMaxGenerationsPerPass      int
 	LeafPackMaxBytesToCopyPerPass      int64
+	leafPackDefaultCopyBudget          bool
 	LeafPackMinExpectedReclaimBytes    int64
 	LeafPackMinExpectedReclaimRatioPPM int
 	LeafPackMinReclaimPerCopyPPM       int
@@ -2733,6 +2734,7 @@ func normalizeCompactStorageOptions(opts CompactStorageOptions) CompactStorageOp
 		opts.LeafPackMaxBytesToCopyPerPass = 0
 	}
 	if opts.LeafPackMaxBytesToCopyPerPass == 0 {
+		opts.leafPackDefaultCopyBudget = true
 		switch opts.Mode {
 		case CompactStorageQuick:
 			opts.LeafPackMaxBytesToCopyPerPass = defaultCompactStorageLeafPackMaxBytesToCopyPerPass
@@ -2740,6 +2742,14 @@ func normalizeCompactStorageOptions(opts CompactStorageOptions) CompactStorageOp
 			opts.LeafPackMaxBytesToCopyPerPass = 0
 		default:
 			opts.LeafPackMaxBytesToCopyPerPass = defaultCompactStorageLeafPackMaxBytesToCopyPerPass
+		}
+	} else if opts.leafPackDefaultCopyBudget {
+		wantDefault := defaultCompactStorageLeafPackMaxBytesToCopyPerPass
+		if opts.Mode == CompactStorageExhaustive {
+			wantDefault = 0
+		}
+		if opts.LeafPackMaxBytesToCopyPerPass != wantDefault {
+			opts.leafPackDefaultCopyBudget = false
 		}
 	}
 	return opts
@@ -2841,7 +2851,8 @@ func compactStorageLeafPackFromPlanOptions(opts CompactStorageOptions, protected
 		out.consolidateSmallGenerationMinCount = compactStorageFullConsolidateSmallGenMinCount
 		out.consolidateSmallGenerationStandaloneCount = compactStorageFullConsolidateSmallGenStandaloneCount
 		out.RepackCodecUpgradeToZSTD = true
-		if opts.LeafPackMaxBytesToCopyPerPass == 0 {
+		if opts.LeafPackMaxBytesToCopyPerPass <= 0 ||
+			(opts.leafPackDefaultCopyBudget && opts.LeafPackMaxBytesToCopyPerPass == defaultCompactStorageLeafPackMaxBytesToCopyPerPass) {
 			out.allowSingleOversize = true
 		}
 	}
@@ -2866,7 +2877,8 @@ func compactStorageLeafPackDebtFromPlan(plan LeafGenerationPlan, opts LeafGenera
 }
 
 func compactStorageLeafPackSelectionErrorMeansNoDebt(err error) bool {
-	return errors.Is(err, errLeafGenerationPackSelectionThreshold)
+	return errors.Is(err, errLeafGenerationPackSelectionThreshold) ||
+		errors.Is(err, errLeafGenerationPackSelectionCopyLimit)
 }
 
 const (
@@ -4322,7 +4334,7 @@ func (db *DB) installCompactStorageLeafPageLogContext(ctx context.Context, opts 
 		}
 	}
 	newWriter := func(startSeq uint32) *rewriteWriter {
-		w := newRewriteWriter(ValueLogDirPath(db.dir), 0, 0, 0, db.valueLogIdentityPins)
+		w := newRewriteWriter(ValueLogDirPath(db.dir), 0, 0, db.effectiveLeafGenerationPackMaxSegmentBytes(), db.valueLogIdentityPins)
 		w.cipher = db.frameCipher
 		w.ConfigureLeafLog(LeafLogDirPath(db.dir), rewriteLeafLogLaneID, startSeq)
 		w.ridAlloc = ridAlloc

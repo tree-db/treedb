@@ -710,14 +710,27 @@ func (db *DB) stagedLeafGenerationManifestWithPendingResultAndLimit(base *leafGe
 	if len(pending) == 0 {
 		return result, nil
 	}
+	isPromotedPackFile := func(rawFileID uint32) bool {
+		if len(promotedPackSet) == 0 || rawFileID == 0 {
+			return false
+		}
+		_, ok := promotedPackSet[rawFileID]
+		return ok
+	}
 	// Process pending and promoted files in ascending segment-sequence order so
-	// an earlier batch with a different commitSeq cannot raise maxSeq and
-	// suppress a lower-sequence segment that still needs registration.
+	// an earlier batch with a different commitSeq (or a higher-sequence promoted
+	// pack file) cannot raise maxSeq and suppress a lower-sequence writable
+	// segment that still needs registration.
 	sort.SliceStable(pending, func(i, j int) bool {
 		_, seqI := valuelog.DecodeSegmentID(pending[i].rawFileID)
 		_, seqJ := valuelog.DecodeSegmentID(pending[j].rawFileID)
 		if seqI != seqJ {
 			return seqI < seqJ
+		}
+		promI := isPromotedPackFile(pending[i].rawFileID)
+		promJ := isPromotedPackFile(pending[j].rawFileID)
+		if promI != promJ {
+			return !promI
 		}
 		return pending[i].rawFileID < pending[j].rawFileID
 	})
@@ -725,6 +738,7 @@ func (db *DB) stagedLeafGenerationManifestWithPendingResultAndLimit(base *leafGe
 	changedAny := false
 	batch := make([]uint32, 0, len(pending))
 	batchCommitSeq := uint64(0)
+	batchPromoted := false
 	flushBatch := func() error {
 		if len(batch) == 0 {
 			return nil
@@ -737,21 +751,36 @@ func (db *DB) stagedLeafGenerationManifestWithPendingResultAndLimit(base *leafGe
 		if len(registrable) == 0 {
 			batch = batch[:0]
 			batchCommitSeq = 0
+			batchPromoted = false
 			return nil
 		}
 		if working == base {
 			working = base.clone()
 		}
-		rawFileIDs, changed, err := noteLeafGenerationWritableFileIDsInManifest(working, registrable, batchCommitSeq)
-		if err != nil {
-			return err
-		}
-		if changed {
-			changedAny = true
-			result.rawFileIDs = append(result.rawFileIDs, rawFileIDs...)
+		if batchPromoted {
+			for _, rawFileID := range registrable {
+				changed, err := working.appendRecoveredSealedGenerationFileID(rawFileID, batchCommitSeq)
+				if err != nil {
+					return err
+				}
+				if changed {
+					changedAny = true
+					result.rawFileIDs = append(result.rawFileIDs, rawFileID)
+				}
+			}
+		} else {
+			rawFileIDs, changed, err := noteLeafGenerationWritableFileIDsInManifest(working, registrable, batchCommitSeq)
+			if err != nil {
+				return err
+			}
+			if changed {
+				changedAny = true
+				result.rawFileIDs = append(result.rawFileIDs, rawFileIDs...)
+			}
 		}
 		batch = batch[:0]
 		batchCommitSeq = 0
+		batchPromoted = false
 		return nil
 	}
 	for _, item := range pending {
@@ -762,13 +791,15 @@ func (db *DB) stagedLeafGenerationManifestWithPendingResultAndLimit(base *leafGe
 		if itemCommitSeq == 0 {
 			continue
 		}
-		if batchCommitSeq != 0 && itemCommitSeq != batchCommitSeq {
+		itemPromoted := isPromotedPackFile(item.rawFileID)
+		if batchCommitSeq != 0 && (itemCommitSeq != batchCommitSeq || itemPromoted != batchPromoted) {
 			if err := flushBatch(); err != nil {
 				return result, err
 			}
 		}
 		if batchCommitSeq == 0 {
 			batchCommitSeq = itemCommitSeq
+			batchPromoted = itemPromoted
 		}
 		batch = append(batch, item.rawFileID)
 	}

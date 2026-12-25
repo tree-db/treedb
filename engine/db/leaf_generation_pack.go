@@ -23,6 +23,38 @@ import (
 const leafGenerationPackDefaultMinReclaimPerByteCopiedPPM = 10000
 const leafGenerationPackDefaultLeafFrameK = 32
 const leafGenerationPackDirectIntentPrefix = ".leaf-pack-direct-"
+const defaultLeafGenerationPackMaxSegmentBytes int64 = 128 << 20
+
+var leafGenerationPackMaxSegmentBytesOverrides sync.Map // map[*DB]int64
+
+func setLeafGenerationPackMaxSegmentBytesForTest(db *DB, maxBytes int64) func() {
+	if db == nil {
+		return func() {}
+	}
+	if maxBytes <= 0 {
+		leafGenerationPackMaxSegmentBytesOverrides.Delete(db)
+		return func() {}
+	}
+	prev, hadPrev := leafGenerationPackMaxSegmentBytesOverrides.Swap(db, maxBytes)
+	return func() {
+		if hadPrev {
+			leafGenerationPackMaxSegmentBytesOverrides.Store(db, prev)
+		} else {
+			leafGenerationPackMaxSegmentBytesOverrides.Delete(db)
+		}
+	}
+}
+
+func (db *DB) effectiveLeafGenerationPackMaxSegmentBytes() int64 {
+	if db != nil {
+		if v, ok := leafGenerationPackMaxSegmentBytesOverrides.Load(db); ok {
+			if override, ok := v.(int64); ok && override > 0 {
+				return override
+			}
+		}
+	}
+	return defaultLeafGenerationPackMaxSegmentBytes
+}
 
 type leafPackEncodingProfile struct {
 	blockCompression bool
@@ -988,7 +1020,7 @@ func (db *DB) leafGenerationPackLocked(ctx context.Context, opts LeafGenerationP
 			}
 		}
 		var stagingDir string
-		writer := newRewriteWriter(layout.valueVLogDir, 0, 0, 0, db.valueLogIdentityPins)
+		writer := newRewriteWriter(layout.valueVLogDir, 0, 0, db.effectiveLeafGenerationPackMaxSegmentBytes(), db.valueLogIdentityPins)
 		writer.cipher = db.frameCipher
 		if directDest {
 			writer.ConfigureLeafLog(layout.leafVLogDir, rewriteLeafLogLaneID, leafStartSeq)

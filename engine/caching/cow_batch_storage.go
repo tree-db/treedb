@@ -122,6 +122,7 @@ type cowBatchState struct {
 	guard                        *backenddb.CommandWALStagingGuardV1
 	txn                          *ConditionalTxn
 	lease                        *memtable.COWExternalLease
+	leaseStorage                 memtable.COWExternalLease
 	storageBytes                 uint64
 	lastHint                     int
 	copyArenaHint                int
@@ -337,17 +338,18 @@ func (db *DB) newCOWBatchDeferred() *Batch {
 func (db *DB) initCOWBatchDeferredInto(owner *cowBatchOwner) *Batch {
 	guardReserved := db.externalCommandWAL && db.cow.txnOwner != nil
 	charge := cowBatchBaseBytes(guardReserved)
-	lease, err := db.cow.budget.AcquireExternal(charge)
+	lease, err := db.cow.budget.AcquireExternalResizableValue(charge)
 	if err != nil {
 		return &cowDeniedBatch
 	}
 	*owner = cowBatchOwner{
 		batch: Batch{db: db, streamBypassOff: true},
 		state: cowBatchState{
-			lease:         lease,
+			leaseStorage:  lease,
 			guardReserved: guardReserved,
 		},
 	}
+	owner.state.lease = &owner.state.leaseStorage
 	b := &owner.batch
 	b.cowState = &owner.state
 	return b

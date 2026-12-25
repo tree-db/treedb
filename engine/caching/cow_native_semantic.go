@@ -101,11 +101,32 @@ func (c *NativeSemanticCapture) IsCurrentNativeCut() bool {
 	}
 	return c.cache.liveCut.Load() == c.cut
 }
+
+var _ interface {
+	backenddb.NativeSemanticAllocator
+	AcquireExternalValue(uint64) (memtable.COWExternalLease, error)
+	AcquireExternalResizableValue(uint64) (memtable.COWExternalLease, error)
+} = (*memtable.COWBudget)(nil)
+
 func (c *NativeSemanticCapture) AdmitNativeBytes(bytes uint64) (backenddb.NativeAllocationReceipt, error) {
 	if c == nil || c.cut == nil || c.cache == nil {
 		return nil, backenddb.ErrClosed
 	}
 	return c.cache.budget.AdmitNativeBytes(bytes)
+}
+
+func (c *NativeSemanticCapture) AcquireExternalValue(bytes uint64) (memtable.COWExternalLease, error) {
+	if c == nil || c.cut == nil || c.cache == nil {
+		return memtable.COWExternalLease{}, backenddb.ErrClosed
+	}
+	return c.cache.budget.AcquireExternalValue(bytes)
+}
+
+func (c *NativeSemanticCapture) AcquireExternalResizableValue(bytes uint64) (memtable.COWExternalLease, error) {
+	if c == nil || c.cut == nil || c.cache == nil {
+		return memtable.COWExternalLease{}, backenddb.ErrClosed
+	}
+	return c.cache.budget.AcquireExternalResizableValue(bytes)
 }
 
 func (c *NativeSemanticCapture) NativeAllocator() backenddb.NativeSemanticAllocator {
@@ -164,7 +185,7 @@ type cowNativeOwner struct {
 	plan             *backenddb.NativePreparedPublication
 	custody          backenddb.NativeSemanticCustody
 	opening          *cowReadCut
-	lease            *memtable.COWExternalLease
+	lease            memtable.COWExternalLease
 	failed           error
 	failedResult     backenddb.NativeFinalizedPublication
 	sealTarget       rootpublication.PhysicalSealTarget
@@ -214,8 +235,8 @@ func (o *cowNativeOwner) detachAcceptedCleanup() (*cowCache, *rootpublication.Se
 	if o.opening != nil || o.plan != nil {
 		panic("native custody transferred before private aliases detached")
 	}
-	cache, custody, lease, seal := o.cache, o.custody, o.lease, o.sealReceipt
-	o.cache, o.custody, o.lease, o.sealReceipt, o.sealTarget = nil, nil, nil, nil, nil
+	cache, custody, seal := o.cache, o.custody, o.sealReceipt
+	o.cache, o.custody, o.sealReceipt, o.sealTarget, o.barrierSpareSlot = nil, nil, nil, nil, nil
 	var record *rootpublication.SemanticCleanup
 	if custody != nil {
 		record = custody.ReleaseNativeCustody()
@@ -225,7 +246,7 @@ func (o *cowNativeOwner) detachAcceptedCleanup() (*cowCache, *rootpublication.Se
 		sealRefund = seal.ReleaseNativeSeal()
 		seal = nil
 	}
-	return cache, record, rootpublication.AcceptedCleanupCompletion{Refund: lease, RequestRefund: sealRefund}, nil
+	return cache, record, rootpublication.AcceptedCleanupCompletion{Refund: &o.lease, RequestRefund: sealRefund}, nil
 }
 
 // SetNativeSemanticPublication attaches a preadmitted native composite to the
@@ -248,7 +269,7 @@ func (b *Batch) SetNativeSemanticPublication(owner *transactionowner.Owner, nati
 		return err
 	}
 	c := b.db.cow
-	lease, err := c.budget.AcquireExternal(memtable.COWAllocationCharge(uint64(unsafe.Sizeof(cowNativeOwner{}))))
+	lease, err := c.budget.AcquireExternalValue(memtable.COWAllocationCharge(uint64(unsafe.Sizeof(cowNativeOwner{}))))
 	if err != nil {
 		return err
 	}

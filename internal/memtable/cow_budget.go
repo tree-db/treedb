@@ -817,12 +817,13 @@ func COWAllocationCharge(n uint64) uint64 { return cowAllocation(n) }
 // It owns no callback or physical resource; Close follows the caller's cleanup.
 // Keep the returned pointer; do not copy the lease struct after acquisition.
 type COWExternalLease struct {
-	budget   *COWBudget
-	charge   uint64
-	state    uint32 // atomic when fastSlot != 0: cowLeaseStateOpen/Closed/Locked
-	fastSlot uint8  // 0 = b.mu-guarded; 1..cowFastExtShards = fast shard index + 1
-	closed   bool   // guarded by budget.mu (for fastSlot == 0 or promoted Locked leases)
-	embedded bool   // true when stored inside an already-charged caller wrapper
+	budget         *COWBudget
+	charge         uint64
+	state          uint32 // atomic when fastSlot != 0: cowLeaseStateOpen/Closed/Locked
+	fastSlot       uint8  // 0 = b.mu-guarded; 1..cowFastExtShards = fast shard index + 1
+	closed         bool   // guarded by budget.mu (for fastSlot == 0 or promoted Locked leases)
+	embedded       bool   // true when stored inside an already-charged caller wrapper
+	embeddedResize bool   // true when embedded lease permits Resize (without COWExternalLease header)
 }
 
 func (b *COWBudget) AcquireExternal(bytes uint64) (*COWExternalLease, error) {
@@ -854,10 +855,41 @@ func (b *COWBudget) AcquireExternalValue(bytes uint64) (COWExternalLease, error)
 			return COWExternalLease{budget: b, charge: bytes, fastSlot: idx4 + 1, embedded: true}, nil
 		}
 	}
-	return b.acquireExternalValueSlow(idx, bytes, fastEligible)
+	return b.acquireExternalValueSlow(idx, bytes, fastEligible, false)
 }
 
-func (b *COWBudget) acquireExternalValueSlow(idx uint8, bytes uint64, fastEligible bool) (COWExternalLease, error) {
+// AcquireExternalResizableValue admits caller-owned bytes BEFORE allocation and
+// returns an embedded lease by value, avoiding a separate heap allocation when
+// stored on the stack or directly inside an already-charged caller struct.
+// Unlike AcquireExternalValue, the returned lease permits Resize (charging
+// exact caller bytes without a COWExternalLease wrapper header). The caller
+// must move the returned value to its single final address before any Resize,
+// Close, or concurrent access and must never copy it afterward. Embedded leases
+// cannot be split, shrunk via ShrinkNativeBytes/ShrinkToNativeFloor, or
+// transferred into idle scratch.
+func (b *COWBudget) AcquireExternalResizableValue(bytes uint64) (COWExternalLease, error) {
+	var idx uint8
+	// b.fastExt is always nil when b.maintenanceChild is true.
+	fastEligible := b.fastExt != nil && bytes <= cowFastExtMaxLease
+	if fastEligible {
+		idx = cowFastShardIndex()
+		if b.tryFastAcquire(idx, bytes) {
+			return COWExternalLease{budget: b, charge: bytes, fastSlot: idx + 1, embedded: true, embeddedResize: true}, nil
+		}
+		if idx2 := (idx + 1) & cowFastExtShardMask; b.tryFastAcquire(idx2, bytes) {
+			return COWExternalLease{budget: b, charge: bytes, fastSlot: idx2 + 1, embedded: true, embeddedResize: true}, nil
+		}
+		if idx3 := (idx + 2) & cowFastExtShardMask; b.tryFastAcquire(idx3, bytes) {
+			return COWExternalLease{budget: b, charge: bytes, fastSlot: idx3 + 1, embedded: true, embeddedResize: true}, nil
+		}
+		if idx4 := (idx + 3) & cowFastExtShardMask; b.tryFastAcquire(idx4, bytes) {
+			return COWExternalLease{budget: b, charge: bytes, fastSlot: idx4 + 1, embedded: true, embeddedResize: true}, nil
+		}
+	}
+	return b.acquireExternalValueSlow(idx, bytes, fastEligible, true)
+}
+
+func (b *COWBudget) acquireExternalValueSlow(idx uint8, bytes uint64, fastEligible, resizable bool) (COWExternalLease, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if b.closed {
@@ -865,7 +897,7 @@ func (b *COWBudget) acquireExternalValueSlow(idx uint8, bytes uint64, fastEligib
 	}
 	if fastEligible {
 		if chosenIdx, ok := b.tryCarveOrRefillFastShardLocked(idx, bytes); ok {
-			return COWExternalLease{budget: b, charge: bytes, fastSlot: chosenIdx + 1, embedded: true}, nil
+			return COWExternalLease{budget: b, charge: bytes, fastSlot: chosenIdx + 1, embedded: true, embeddedResize: resizable}, nil
 		}
 	}
 	if b.stats.ExternalLeases == int(^uint(0)>>1) || !b.inFlightFitsLocked(bytes) ||
@@ -876,7 +908,7 @@ func (b *COWBudget) acquireExternalValueSlow(idx uint8, bytes uint64, fastEligib
 	b.stats.ExternalBytes += bytes
 	b.stats.ExternalLeases++
 	b.updateFastHeadroomLocked()
-	return COWExternalLease{budget: b, charge: bytes, embedded: true}, nil
+	return COWExternalLease{budget: b, charge: bytes, embedded: true, embeddedResize: resizable}, nil
 }
 
 func (l *COWExternalLease) liveChargeLocked() (uint64, bool) {
@@ -997,12 +1029,18 @@ func (l *COWExternalLease) Resize(bytes uint64) error {
 	if l == nil || l.budget == nil {
 		return ErrCOWClosed
 	}
+	var target uint64
 	if l.embedded {
-		return ErrCOWCapacity
-	}
-	target, ok := cowAdd(bytes, cowAllocation(uint64(unsafe.Sizeof(COWExternalLease{}))))
-	if !ok {
-		return ErrCOWCapacity
+		if !l.embeddedResize {
+			return ErrCOWCapacity
+		}
+		target = bytes
+	} else {
+		var ok bool
+		target, ok = cowAdd(bytes, cowAllocation(uint64(unsafe.Sizeof(COWExternalLease{}))))
+		if !ok {
+			return ErrCOWCapacity
+		}
 	}
 	b := l.budget
 	if slot := l.fastSlot; slot != 0 {

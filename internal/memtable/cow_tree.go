@@ -88,21 +88,22 @@ func (r *COWRetirement) Drain() {
 // iterators and legacy mode dispatch cannot accidentally reach this capability.
 // Only its private headers call Copy; published COWRoot headers never do.
 type COWWriter struct {
-	mu            sync.Mutex
-	private       *btree.Map[string, cowValue]
-	ordered       *cowOrderedTree
-	delta         []cowDeltaEntry
-	deltaTail     []cowDeltaEntry // writer-owned write-once append-tail backing for L0
-	l1            *cowDeltaL1
-	bulk          *cowBulkRuns
-	deltaAdded    int
-	privateMaxKey string
-	hasPrivateMax bool
-	hasTombstones bool
-	generation    *cowGeneration
-	pending       *COWPrepared
-	maxEntries    int
-	closed        bool
+	mu                sync.Mutex
+	private           *btree.Map[string, cowValue]
+	ordered           *cowOrderedTree
+	delta             []cowDeltaEntry
+	deltaTail         []cowDeltaEntry // writer-owned write-once append-tail backing for L0
+	l1                *cowDeltaL1
+	bulk              *cowBulkRuns
+	deltaAdded        int
+	privateMaxKey     string
+	hasPrivateMax     bool
+	hasTombstones     bool
+	generation        *cowGeneration
+	pending           *COWPrepared
+	maxEntries        int
+	closed            bool
+	transferDeltaTail bool // true on ephemeral COWRoot.PrepareInto/PrepareAndPublish writers
 }
 
 func NewCOWWriter(b *COWBudget) (*COWWriter, error) {
@@ -171,7 +172,7 @@ func forkCOWWriter(root *COWRoot, staged bool) (*COWWriter, uint64, error) {
 	g.activeWriters++
 	b.updateFastHeadroomLocked()
 	b.mu.Unlock()
-	w := &COWWriter{private: root.tree.ForkImmutable().SealOwned(), delta: root.delta, l1: root.l1, bulk: root.bulk, deltaAdded: root.deltaAdded, hasTombstones: root.hasTombstones, generation: g, maxEntries: root.Len()}
+	w := &COWWriter{private: root.tree.ForkImmutable().SealOwned(), delta: root.delta[:len(root.delta):len(root.delta)], l1: root.l1, bulk: root.bulk, deltaAdded: root.deltaAdded, hasTombstones: root.hasTombstones, generation: g, maxEntries: root.Len()}
 	w.privateMaxKey, _, w.hasPrivateMax = w.private.Max()
 	if root.ordered != nil {
 		w.ordered = root.ordered.fork()
@@ -219,14 +220,16 @@ func (r *COWRoot) PrepareAndPublish(entries []COWMutation, opts COWPrepareOption
 		return next, nil
 	}
 	w := COWWriter{
-		private:       r.tree,
-		delta:         r.delta,
-		l1:            r.l1,
-		bulk:          r.bulk,
-		deltaAdded:    r.deltaAdded,
-		hasTombstones: r.hasTombstones,
-		generation:    r.generation,
-		maxEntries:    r.Len(),
+		private:           r.tree,
+		delta:             r.delta[:len(r.delta):len(r.delta)],
+		deltaTail:         r.tryClaimDeltaTail(entries, opts),
+		l1:                r.l1,
+		bulk:              r.bulk,
+		deltaAdded:        r.deltaAdded,
+		hasTombstones:     r.hasTombstones,
+		generation:        r.generation,
+		maxEntries:        r.Len(),
+		transferDeltaTail: true,
 	}
 	if r.tree.Len() > 0 {
 		w.privateMaxKey, _, w.hasPrivateMax = r.tree.Max()
@@ -359,14 +362,16 @@ func (r *COWRoot) PrepareInto(dst *COWRootPrepared, entries []COWMutation, opts 
 	}
 	dst.owner = r
 	dst.writer = COWWriter{
-		private:       r.tree,
-		delta:         r.delta,
-		l1:            r.l1,
-		bulk:          r.bulk,
-		deltaAdded:    r.deltaAdded,
-		hasTombstones: r.hasTombstones,
-		generation:    r.generation,
-		maxEntries:    r.Len(),
+		private:           r.tree,
+		delta:             r.delta[:len(r.delta):len(r.delta)],
+		deltaTail:         r.tryClaimDeltaTail(entries, opts),
+		l1:                r.l1,
+		bulk:              r.bulk,
+		deltaAdded:        r.deltaAdded,
+		hasTombstones:     r.hasTombstones,
+		generation:        r.generation,
+		maxEntries:        r.Len(),
+		transferDeltaTail: true,
 	}
 	if r.tree.Len() > 0 {
 		dst.writer.privateMaxKey, _, dst.writer.hasPrivateMax = r.tree.Max()
@@ -827,6 +832,17 @@ func (w *COWWriter) canMergeToL1(entries []COWMutation, opts COWPrepareOptions) 
 	return idx, plan, true
 }
 
+func cowDeltaBatchL0Limit(batchLen int) int {
+	limit := batchLen * 2
+	if limit < 24 {
+		limit = 24
+	}
+	if limit > cowDeltaL0BatchMaxEntries {
+		limit = cowDeltaL0BatchMaxEntries
+	}
+	return limit
+}
+
 func (w *COWWriter) canUseBatchDelta(entries []COWMutation, opts COWPrepareOptions) (mergedL0Len int, l1Plan cowL1MergePlan, useL0 bool, useL1 bool) {
 	if w.ordered != nil || opts.ResourceSlots != 0 ||
 		len(entries) < 2 || len(entries) > cowDeltaBatchMaxEntries ||
@@ -834,7 +850,7 @@ func (w *COWWriter) canUseBatchDelta(entries []COWMutation, opts COWPrepareOptio
 		!cowEntriesStrictlySortedNonDelete(entries) {
 		return 0, cowL1MergePlan{}, false, false
 	}
-	if mergedLen := cowDeltaL0MergedLen(w.delta, entries); mergedLen <= cowDeltaL0BatchMaxEntries {
+	if mergedLen := cowDeltaL0MergedLen(w.delta, entries); mergedLen <= cowDeltaBatchL0Limit(len(entries)) {
 		return mergedLen, cowL1MergePlan{}, true, false
 	}
 	plan := cowDeltaL1PlanMergeBatch(w.l1, w.delta, entries)
@@ -1104,6 +1120,31 @@ func (w *COWWriter) canAppendDeltaTail(inL0 bool, deltaIdx int) bool {
 	return !inL0 && deltaIdx == len(w.delta) && len(w.delta) > 0 &&
 		len(w.delta) < cap(w.deltaTail) && len(w.deltaTail) == len(w.delta) &&
 		&w.delta[0] == &w.deltaTail[0]
+}
+
+func (w *COWWriter) canAppendDeltaTailBatch(entries []COWMutation) bool {
+	return len(w.delta) > 0 &&
+		len(w.deltaTail) == len(w.delta) &&
+		len(w.delta)+len(entries) <= cap(w.deltaTail) &&
+		&w.delta[0] == &w.deltaTail[0] &&
+		cowKeyCompare(w.delta[len(w.delta)-1].key, entries[0].Key) < 0
+}
+
+func (w *COWWriter) batchL0NodePlan(entries []COWMutation, mergedLen int) (nodeCharge uint64, tailCap int, appendTail bool) {
+	if w.canAppendDeltaTailBatch(entries) {
+		return 0, 0, true
+	}
+	l0Limit := cowDeltaBatchL0Limit(len(entries))
+	if len(w.delta) > 0 && mergedLen < l0Limit && cowKeyCompare(w.delta[len(w.delta)-1].key, entries[0].Key) < 0 {
+		if mergedLen < cowDeltaL0MaxEntries && cowDeltaL0MaxEntries <= l0Limit {
+			return cowDeltaCharge(cowDeltaL0MaxEntries), cowDeltaL0MaxEntries, false
+		}
+		if len(w.deltaTail) == len(w.delta) && cap(w.deltaTail) >= cowDeltaL0MaxEntries &&
+			&w.delta[0] == &w.deltaTail[0] {
+			return cowDeltaCharge(l0Limit), l0Limit, false
+		}
+	}
+	return cowDeltaCharge(mergedLen), mergedLen, false
 }
 
 func (w *COWWriter) estimateSingleDelta(e COWMutation, opts COWPrepareOptions, deltaIdx int, inL0, mergeToL1 bool, plan cowL1MergePlan, reusePrepared bool) (COWCharge, string, cowValue, bool, bool, bool, error) {
@@ -1483,7 +1524,7 @@ func (w *COWWriter) Estimate(entries []COWMutation, opts COWPrepareOptions) (COW
 	if batchL0Len, batchL1Plan, batchUseL0, batchUseL1 := w.canUseBatchDelta(entries, opts); batchUseL0 || batchUseL1 {
 		nodeCharge := batchL1Plan.nodeCharge
 		if batchUseL0 {
-			nodeCharge = cowDeltaCharge(batchL0Len)
+			nodeCharge, _, _ = w.batchL0NodePlan(entries, batchL0Len)
 		}
 		return w.estimateBatchDelta(entries, opts, nodeCharge, false)
 	}
@@ -1494,30 +1535,30 @@ func (w *COWWriter) Estimate(entries []COWMutation, opts COWPrepareOptions) (COW
 }
 
 type COWPrepared struct {
-	writer            *COWWriter
-	private           *btree.Map[string, cowValue]
-	ordered           *cowOrderedTree
-	delta             []cowDeltaEntry
-	deltaTail         []cowDeltaEntry
-	deltaTailAppended bool
-	l1                *cowDeltaL1
-	bulk              *cowBulkRuns
-	deltaAdded        int
-	privateMaxKey     string
-	hasPrivateMax     bool
-	hasTombstones     bool
-	root              *COWRoot
-	charge            COWCharge
-	buildScratch      uint64
-	ids               []COWResourceID
-	owners            []cowResourceOwner
-	maxEntries        int
-	deferredBudget    *COWBudget
-	deferredCharge    uint64
-	logicalBytes      int64
-	logicalOverflow   bool
-	drainClaimed      bool
-	staged            bool
+	writer          *COWWriter
+	private         *btree.Map[string, cowValue]
+	ordered         *cowOrderedTree
+	delta           []cowDeltaEntry
+	deltaTail       []cowDeltaEntry
+	deltaTailOldLen int
+	l1              *cowDeltaL1
+	bulk            *cowBulkRuns
+	deltaAdded      int
+	privateMaxKey   string
+	hasPrivateMax   bool
+	hasTombstones   bool
+	root            *COWRoot
+	charge          COWCharge
+	buildScratch    uint64
+	ids             []COWResourceID
+	owners          []cowResourceOwner
+	maxEntries      int
+	deferredBudget  *COWBudget
+	deferredCharge  uint64
+	logicalBytes    int64
+	logicalOverflow bool
+	drainClaimed    bool
+	staged          bool
 }
 
 func (p *COWPrepared) Charge() COWCharge { return p.charge }
@@ -1614,6 +1655,8 @@ func (w *COWWriter) prepare(dst *COWPrepared, entries []COWMutation, opts COWPre
 	batchUseL0 := false
 	batchUseL1 := false
 	batchL0Len := 0
+	batchL0TailCap := 0
+	batchL0AppendTail := false
 	useBulk := false
 	skippedNonEmptyProbes := false
 	var buildScratch uint64
@@ -1626,7 +1669,7 @@ func (w *COWWriter) prepare(dst *COWPrepared, entries []COWMutation, opts COWPre
 		batchL0Len, mergePlan, batchUseL0, batchUseL1 = bl0Len, bl1Plan, bL0, bL1
 		nodeCharge := mergePlan.nodeCharge
 		if batchUseL0 {
-			nodeCharge = cowDeltaCharge(batchL0Len)
+			nodeCharge, batchL0TailCap, batchL0AppendTail = w.batchL0NodePlan(entries, batchL0Len)
 		}
 		c, err = w.estimateBatchDelta(entries, opts, nodeCharge, dst != nil)
 	} else if bp, ok := w.canUseBulkRun(entries, opts); ok {
@@ -1783,7 +1826,7 @@ func (w *COWWriter) prepare(dst *COWPrepared, entries []COWMutation, opts COWPre
 				tail[len(w.delta)] = entry
 				p.delta = tail[:len(tail):len(tail)]
 				p.deltaTail = tail
-				p.deltaTailAppended = true
+				p.deltaTailOldLen = len(w.delta)
 				actualNodes = 0
 			} else if inL0 {
 				p.delta = cowDeltaReplace(w.delta, deltaIdx, entry)
@@ -1801,14 +1844,19 @@ func (w *COWWriter) prepare(dst *COWPrepared, entries []COWMutation, opts COWPre
 		p.root = &COWRoot{tree: p.private, delta: p.delta, l1: p.l1, bulk: p.bulk, deltaAdded: p.deltaAdded, generation: g}
 	} else if batchUseL0 || batchUseL1 {
 		var nextDelta []cowDeltaEntry
+		var nextDeltaTail []cowDeltaEntry
+		var nextDeltaTailOldLen int
 		var nextL1 *cowDeltaL1
 		var added int
 		knownBrandNew := opts.KnownBrandNewKeys && !w.hasTombstones
 		if batchUseL0 {
 			nextL1 = w.l1
-			nextDelta, added, logicalDelta, actualNodes = cowDeltaL0BuildMergeBatch(
-				w.private, w.privateMaxKey, w.hasPrivateMax, w.l1, w.bulk, w.delta, entries, batchL0Len, c.Payload, knownBrandNew,
+			nextDelta, nextDeltaTail, added, logicalDelta, actualNodes = cowDeltaL0BuildMergeBatch(
+				w.private, w.privateMaxKey, w.hasPrivateMax, w.l1, w.bulk, w.delta, w.deltaTail, batchL0TailCap, batchL0AppendTail, entries, batchL0Len, c.Payload, knownBrandNew,
 			)
+			if batchL0AppendTail {
+				nextDeltaTailOldLen = len(w.delta)
+			}
 		} else {
 			nextL1, added, logicalDelta, actualNodes = cowDeltaL1BuildMergeBatch(
 				w.private, w.privateMaxKey, w.hasPrivateMax, w.bulk, w.l1, w.delta, entries, c.Payload, knownBrandNew, mergePlan,
@@ -1820,6 +1868,8 @@ func (w *COWWriter) prepare(dst *COWPrepared, entries []COWMutation, opts COWPre
 				writer:          w,
 				private:         w.private,
 				delta:           nextDelta,
+				deltaTail:       nextDeltaTail,
+				deltaTailOldLen: nextDeltaTailOldLen,
 				l1:              nextL1,
 				bulk:            w.bulk,
 				privateMaxKey:   w.privateMaxKey,
@@ -1836,6 +1886,8 @@ func (w *COWWriter) prepare(dst *COWPrepared, entries []COWMutation, opts COWPre
 				writer:          w,
 				private:         w.private,
 				delta:           nextDelta,
+				deltaTail:       nextDeltaTail,
+				deltaTailOldLen: nextDeltaTailOldLen,
 				l1:              nextL1,
 				bulk:            w.bulk,
 				privateMaxKey:   w.privateMaxKey,
@@ -1980,11 +2032,11 @@ func (w *COWWriter) prepare(dst *COWPrepared, entries []COWMutation, opts COWPre
 	if err := p.reconcileNodes(actualNodes); err != nil {
 		// No resource callback or published source edge exists yet. End every
 		// private postimage alias before returning the original reservation.
-		if p.deltaTailAppended {
-			p.deltaTail[len(p.deltaTail)-1] = cowDeltaEntry{}
+		if p.deltaTailOldLen > 0 {
+			clear(p.deltaTail[p.deltaTailOldLen:])
 			w.deltaTail = nil
 		}
-		p.private, p.ordered, p.delta, p.deltaTail, p.deltaTailAppended, p.l1, p.bulk, p.deltaAdded, p.privateMaxKey, p.hasPrivateMax, p.root, p.ids, p.owners, p.writer = nil, nil, nil, nil, false, nil, nil, 0, "", false, nil, nil, nil, nil
+		p.private, p.ordered, p.delta, p.deltaTail, p.deltaTailOldLen, p.l1, p.bulk, p.deltaAdded, p.privateMaxKey, p.hasPrivateMax, p.root, p.ids, p.owners, p.writer = nil, nil, nil, nil, 0, nil, nil, 0, "", false, nil, nil, nil, nil
 		b.mu.Lock()
 		g.pending -= total
 		b.stats.ReservedBytes -= total
@@ -2206,7 +2258,14 @@ func (p *COWPrepared) Publish() *COWRoot {
 	w.private = p.private
 	w.ordered = p.ordered
 	w.delta = p.delta
-	w.deltaTail = p.deltaTail
+	if w.transferDeltaTail {
+		if len(p.deltaTail) > 0 && len(p.deltaTail) < cap(p.deltaTail) {
+			p.root.delta = p.deltaTail
+		}
+		w.deltaTail = nil
+	} else {
+		w.deltaTail = p.deltaTail
+	}
 	w.l1 = p.l1
 	w.bulk = p.bulk
 	w.deltaAdded = p.deltaAdded
@@ -2224,7 +2283,7 @@ func (p *COWPrepared) Publish() *COWRoot {
 	p.ordered = nil
 	p.delta = nil
 	p.deltaTail = nil
-	p.deltaTailAppended = false
+	p.deltaTailOldLen = 0
 	p.l1 = nil
 	p.bulk = nil
 	p.deltaAdded = 0
@@ -2269,12 +2328,12 @@ func (p *COWPrepared) Cancel() COWRetirement {
 	b.stats.TotalBytes -= p.charge.Total() - deferred
 	b.updateFastHeadroomLocked()
 	b.mu.Unlock()
-	if p.deltaTailAppended {
-		p.deltaTail[len(p.deltaTail)-1] = cowDeltaEntry{}
+	if p.deltaTailOldLen > 0 {
+		clear(p.deltaTail[p.deltaTailOldLen:])
 		w.deltaTail = nil
 	}
 	p.deltaTail = nil
-	p.deltaTailAppended = false
+	p.deltaTailOldLen = 0
 	w.pending = nil
 	r := COWRetirement{}
 	if deferred != 0 {
@@ -2437,15 +2496,41 @@ func (w *COWWriter) Close() COWRetirement {
 // and non-final Release is a single atomic decrement. All fields other than refs
 // are immutable after Publish stores refs=1 until the final Release observes 0.
 type COWRoot struct {
-	tree          *btree.Map[string, cowValue]
-	ordered       *cowOrderedTree
-	delta         []cowDeltaEntry
-	l1            *cowDeltaL1
-	bulk          *cowBulkRuns
-	deltaAdded    int
-	hasTombstones bool
-	generation    *cowGeneration
-	refs          atomic.Int64
+	tree             *btree.Map[string, cowValue]
+	ordered          *cowOrderedTree
+	delta            []cowDeltaEntry
+	l1               *cowDeltaL1
+	bulk             *cowBulkRuns
+	deltaAdded       int
+	hasTombstones    bool
+	deltaTailClaimed atomic.Bool
+	generation       *cowGeneration
+	refs             atomic.Int64
+}
+
+// tryClaimDeltaTail atomically claims exclusive write-once ownership of the
+// unused suffix r.delta[len(r.delta):cap(r.delta)] for at most one
+// strictly-greater append successor. Prior snapshots only read r.delta[0:len(r.delta)],
+// so concurrent readers and any losing writers are completely race-free and immutable.
+func (r *COWRoot) tryClaimDeltaTail(entries []COWMutation, opts COWPrepareOptions) []cowDeltaEntry {
+	if len(r.delta) == 0 || len(r.delta) >= cap(r.delta) ||
+		len(r.delta)+len(entries) > cap(r.delta) ||
+		len(entries) == 0 || opts.ResourceSlots != 0 ||
+		entries[0].Remove ||
+		cowKeyCompare(r.delta[len(r.delta)-1].key, entries[0].Key) >= 0 {
+		return nil
+	}
+	if len(entries) == 1 {
+		if len(r.delta) >= cowDeltaL0MaxEntries {
+			return nil
+		}
+	} else if r.tree.Len() < cowDeltaBatchMinTreeEntries || len(entries) > cowDeltaBatchMaxEntries || !cowEntriesStrictlySortedNonDelete(entries) {
+		return nil
+	}
+	if !r.deltaTailClaimed.CompareAndSwap(false, true) {
+		return nil
+	}
+	return r.delta
 }
 
 func (r *COWRoot) hasDelta() bool {

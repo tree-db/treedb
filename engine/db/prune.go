@@ -17,14 +17,18 @@ type pruneWorkerOptions struct {
 type pruneWorker struct {
 	enabled atomic.Bool
 
+	db          *DB
 	interval    time.Duration
 	maxPages    int
 	maxDuration time.Duration
 
+	mu       sync.Mutex
+	running  bool
+	stopped  bool
 	stopOnce sync.Once
 	stopCh   chan struct{}
-	doneCh   chan struct{}
 	kickCh   chan struct{}
+	wg       sync.WaitGroup
 
 	runs        atomic.Uint64
 	pagesFreed  atomic.Uint64
@@ -32,7 +36,16 @@ type pruneWorker struct {
 	lastErr     atomic.Value // string
 }
 
+func (db *DB) hasPendingRetiredPages() bool {
+	if db == nil {
+		return false
+	}
+	idx := db.idx.Load()
+	return idx != nil && idx.graveyard != nil && idx.graveyard.Stats().Batches > 0
+}
+
 func (w *pruneWorker) Start(db *DB, opts pruneWorkerOptions) {
+	w.db = db
 	w.interval = opts.interval
 	w.maxPages = opts.maxPages
 	w.maxDuration = opts.maxDuration
@@ -44,39 +57,111 @@ func (w *pruneWorker) Start(db *DB, opts pruneWorkerOptions) {
 
 	w.enabled.Store(true)
 	w.stopCh = make(chan struct{})
-	w.doneCh = make(chan struct{})
 	w.kickCh = make(chan struct{}, 1)
 	w.lastErr.Store("")
+	if db.hasPendingRetiredPages() {
+		w.Kick()
+	}
+}
 
-	go func() {
-		defer close(w.doneCh)
+func (w *pruneWorker) loop(db *DB, stopCh <-chan struct{}, kickCh chan struct{}) {
+	defer w.wg.Done()
 
-		ticker := time.NewTicker(w.interval)
-		defer ticker.Stop()
+	interval := w.interval
+	if interval <= 0 {
+		interval = 250 * time.Millisecond
+	}
 
-		for {
+	var timer *time.Timer
+	var timerC <-chan time.Time
+	stopTimer := func() {
+		if timer == nil {
+			return
+		}
+		if !timer.Stop() {
 			select {
-			case <-w.stopCh:
-				return
-			case <-w.kickCh:
-			case <-ticker.C:
-			}
-
-			pages, err := db.pruneSome(w.stopCh, w.maxPages, w.maxDuration)
-
-			w.runs.Add(1)
-			if pages > 0 {
-				w.pagesFreed.Add(uint64(pages))
-			}
-			w.lastRunUnix.Store(time.Now().Unix())
-			if err != nil {
-				w.lastErr.Store(err.Error())
-				db.reportError(err)
-			} else {
-				w.lastErr.Store("")
+			case <-timer.C:
+			default:
 			}
 		}
-	}()
+		timerC = nil
+	}
+	armTimer := func() {
+		if timer == nil {
+			timer = time.NewTimer(interval)
+		} else {
+			stopTimer()
+			timer.Reset(interval)
+		}
+		timerC = timer.C
+	}
+	defer stopTimer()
+
+	for {
+		// Coalesce any pending kick before running this pass.
+		select {
+		case <-stopCh:
+			w.mu.Lock()
+			w.running = false
+			w.mu.Unlock()
+			return
+		default:
+		}
+		select {
+		case <-kickCh:
+		default:
+		}
+
+		pages, err := db.pruneSome(stopCh, w.maxPages, w.maxDuration)
+
+		w.runs.Add(1)
+		if pages > 0 {
+			w.pagesFreed.Add(uint64(pages))
+		}
+		w.lastRunUnix.Store(time.Now().Unix())
+		if err != nil {
+			w.lastErr.Store(err.Error())
+			db.reportError(err)
+		} else {
+			w.lastErr.Store("")
+		}
+
+		if !db.hasPendingRetiredPages() {
+			stopTimer()
+			w.mu.Lock()
+			if w.stopped {
+				w.running = false
+				w.mu.Unlock()
+				return
+			}
+			hasKick := false
+			select {
+			case <-kickCh:
+				hasKick = true
+			default:
+			}
+			if !hasKick && !db.hasPendingRetiredPages() {
+				w.running = false
+				w.mu.Unlock()
+				return
+			}
+			w.mu.Unlock()
+			continue
+		}
+
+		armTimer()
+		select {
+		case <-stopCh:
+			w.mu.Lock()
+			w.running = false
+			w.mu.Unlock()
+			return
+		case <-kickCh:
+			stopTimer()
+		case <-timerC:
+			timerC = nil
+		}
+	}
 }
 
 func (w *pruneWorker) Enabled() bool {
@@ -87,10 +172,24 @@ func (w *pruneWorker) Kick() {
 	if !w.Enabled() || w.kickCh == nil {
 		return
 	}
+	if w.db != nil && !w.db.hasPendingRetiredPages() {
+		return
+	}
+	w.mu.Lock()
+	if w.stopped || w.stopCh == nil {
+		w.mu.Unlock()
+		return
+	}
 	select {
 	case w.kickCh <- struct{}{}:
 	default:
 	}
+	if !w.running {
+		w.running = true
+		w.wg.Add(1)
+		go w.loop(w.db, w.stopCh, w.kickCh)
+	}
+	w.mu.Unlock()
 }
 
 func (w *pruneWorker) Stop() {
@@ -98,8 +197,13 @@ func (w *pruneWorker) Stop() {
 		return
 	}
 	w.stopOnce.Do(func() {
-		close(w.stopCh)
-		<-w.doneCh
+		w.mu.Lock()
+		w.stopped = true
+		if w.stopCh != nil {
+			close(w.stopCh)
+		}
+		w.mu.Unlock()
+		w.wg.Wait()
 		w.enabled.Store(false)
 	})
 }

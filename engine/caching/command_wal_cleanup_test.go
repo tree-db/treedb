@@ -3,6 +3,7 @@ package caching
 import (
 	"errors"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -333,4 +334,146 @@ func TestCachingDBCheckpointCleanupPropagatesUnexpectedError(t *testing.T) {
 	if err := database.cleanupCommandWALCheckpoint(true); !errors.Is(err, want) {
 		t.Fatalf("cleanupCommandWALCheckpoint error=%v, want %v", err, want)
 	}
+}
+
+func TestAutoCheckpointLoop_IdleOnlySmallWritesAndTimerlessCommandWALCleanup(t *testing.T) {
+	t.Run("idle-only-small-writes-below-1mib-coalescing-threshold", func(t *testing.T) {
+		dir := t.TempDir()
+		backend := NewMockBackend()
+		db, err := Open(dir, backend, Options{
+			FlushThreshold:           16 << 20,
+			ValueLogPointerThreshold: 16 << 20,
+			JournalLanes:             1,
+		})
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		defer func() { _ = db.Close() }()
+		db.testSkipVlogCheckpointKick = true
+
+		var fakeWALBytes atomic.Int64
+		db.SetAutoCheckpointWALBytesHook(func() int64 {
+			return fakeWALBytes.Load()
+		})
+		// interval=0, maxWALBytes=0, idleInterval=40ms (idle-only mode).
+		db.StartAutoCheckpoint(0, 0, 40*time.Millisecond)
+
+		db.autoCheckpointMu.Lock()
+		initiallyRunning := db.autoCheckpointWorkerRunning
+		db.autoCheckpointMu.Unlock()
+		if initiallyRunning {
+			t.Fatal("expected autoCheckpointLoop parked at 0 Hz when clean")
+		}
+
+		// Simulate a write whose WAL byte growth is >= minIdleCheckpointWALBytes (1 MiB)
+		// for idle eligibility, OR test small incremental writes: first set hook to
+		// minIdleCheckpointWALBytes + 4 KiB, but pre-seed autoCheckpointLastWALBytes
+		// so noteAutoCheckpointWALGrowth does NOT send on autoCheckpointWriteCh!
+		targetBytes := db.minIdleCheckpointWALBytes() + (4 << 10)
+		db.autoCheckpointLastWALBytes.Store(targetBytes)
+		fakeWALBytes.Store(targetBytes)
+		db.SetAutoCheckpointWALBytesHook(func() int64 {
+			// Clear fake WAL bytes once Checkpoint runs.
+			if db.checkpointRuns.Load() > 0 {
+				return 0
+			}
+			return targetBytes
+		})
+
+		if err := db.Set([]byte("idle-only-k"), []byte("small-val")); err != nil {
+			t.Fatalf("Set: %v", err)
+		}
+
+		deadline := time.Now().Add(withRaceTimeout(2 * time.Second))
+		for db.autoCheckpointCount.Load() == 0 {
+			if time.Now().After(deadline) {
+				t.Fatalf("idle-only autoCheckpointLoop never fired without autoCheckpointWriteCh (timersArmed=%t)", db.autoCheckpointTimersArmed.Load())
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		if got := autoCheckpointReasonString(db.autoCheckpointLastReason.Load()); got != "idle" {
+			t.Fatalf("autoCheckpointLastReason=%q want idle", got)
+		}
+
+		// After WAL bytes drop to 0, worker must return to 0-Hz parked state.
+		deadline = time.Now().Add(withRaceTimeout(2 * time.Second))
+		for {
+			db.autoCheckpointMu.Lock()
+			running := db.autoCheckpointWorkerRunning
+			db.autoCheckpointMu.Unlock()
+			if !running && !db.autoCheckpointTimersArmed.Load() {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("expected autoCheckpointLoop to park at 0 Hz after clean idle checkpoint (running=%t timersArmed=%t)", running, db.autoCheckpointTimersArmed.Load())
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	})
+
+	t.Run("timerless-size-only-worker-drains-and-retries-command-wal-cleanup", func(t *testing.T) {
+		backend := newRetryOnceCleanupBackend()
+		db, err := Open(t.TempDir(), backend, Options{
+			ExternalCommandWAL: true,
+			FlushThreshold:     16 << 20,
+			JournalLanes:       1,
+		})
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		defer func() { _ = db.Close() }()
+
+		// Size-only auto-checkpoint worker (interval == 0 && idleInterval == 0) with 0 WAL bytes.
+		db.SetAutoCheckpointWALBytesHook(func() int64 { return 0 })
+		db.StartAutoCheckpoint(0, 1<<30, 0)
+
+		db.requestCommandWALCleanup()
+
+		deadline := time.Now().Add(withRaceTimeout(3 * time.Second))
+		for db.commandWALCleanupCompletions.Load() == 0 {
+			if time.Now().After(deadline) {
+				t.Fatalf("timerless autoCheckpointLoop stranded commandWALCleanupPending=%t calls=%d retries=%d",
+					db.commandWALCleanupPending.Load(), backend.calls.Load(), db.commandWALCleanupRetries.Load())
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		if got := backend.calls.Load(); got < 2 {
+			t.Fatalf("expected initial incomplete attempt + bounded retry (>=2 calls), got %d", got)
+		}
+		if db.commandWALCleanupPending.Load() {
+			t.Fatal("expected commandWALCleanupPending cleared after retry completion")
+		}
+
+		// Once cleanup completes and WAL bytes == 0, worker parks at 0 Hz again.
+		deadline = time.Now().Add(withRaceTimeout(2 * time.Second))
+		for {
+			db.autoCheckpointMu.Lock()
+			running := db.autoCheckpointWorkerRunning
+			db.autoCheckpointMu.Unlock()
+			if !running && !db.autoCheckpointTimersArmed.Load() {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("expected timerless worker to park after cleanup completion (running=%t timersArmed=%t)", running, db.autoCheckpointTimersArmed.Load())
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	})
+}
+
+type retryOnceCleanupBackend struct {
+	BackendDB
+	calls atomic.Int32
+}
+
+func newRetryOnceCleanupBackend() *retryOnceCleanupBackend {
+	return &retryOnceCleanupBackend{BackendDB: NewMockBackend()}
+}
+
+func (b *retryOnceCleanupBackend) PrepareCommandWALCoveredPrefixCleanup() (bool, error) {
+	return true, nil
+}
+
+func (b *retryOnceCleanupBackend) CleanupCommandWALCoveredPrefix() (bool, error) {
+	return b.calls.Add(1) >= 2, nil
 }

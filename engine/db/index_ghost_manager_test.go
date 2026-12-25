@@ -2161,6 +2161,113 @@ func TestIndexGhostManager_ConcurrentGettersAndOversizedVacuums(t *testing.T) {
 	<-readersDone
 }
 
+func TestIndexGhostManager_InlineScavengePinnedGhostArmsBackgroundLoop(t *testing.T) {
+	var owner retainedalloc.Owner
+	owner.Initialize(0)
+	m, err := newIndexGhostManager(&owner)
+	if err != nil {
+		t.Fatal(err)
+	}
+	db := &DB{ghostManager: m}
+	m.start(db)
+	defer func() {
+		db.closeGhostManagerCompletionV6(true)
+	}()
+
+	// Manager starts parked at 0 Hz with 0 ghosts.
+	m.mu.Lock()
+	if m.loopRunning {
+		m.mu.Unlock()
+		t.Fatal("expected ghostManager loop parked at 0 Hz when empty")
+	}
+	m.mu.Unlock()
+
+	// Create an oversized unpinned generation (> defaultIndexGhostMaxBytes) so
+	// addWithDrain sees needsScavenge == true and enters inline scavengeWithCaps
+	// without calling signalScavengeLocked beforehand.
+	p, err := pager.Open(filepath.Join(t.TempDir(), "oversize.db"), 32<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := p.Alloc(1); err != nil {
+		_ = p.Close()
+		t.Fatal(err)
+	}
+	gen, err := newIndexGenWithMetadata(1, p, nil, nil, &owner)
+	if err != nil {
+		_ = p.Close()
+		t.Fatal(err)
+	}
+	if rem := gen.release(); rem != 0 {
+		t.Fatalf("expected refs=0, got %d", rem)
+	}
+
+	// Hold an in-flight lock-free snapshot acquire so inline scavengeWithCaps
+	// blocks in drainSnapshotAcquiresForRetirement, then register a snapshot pin
+	// on gen before ending the acquire phase.
+	shard := snapshotAcquireShard()
+	phase := db.beginSnapshotAcquire(shard)
+
+	added := make(chan struct{})
+	go func() {
+		defer close(added)
+		if _, _, addErr := m.add(gen); addErr != nil {
+			t.Errorf("m.add: %v", addErr)
+		}
+	}()
+
+	time.Sleep(25 * time.Millisecond)
+	pinID, err := gen.registry.Register(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	db.endSnapshotAcquire(shard, phase)
+
+	select {
+	case <-added:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for m.add to complete")
+	}
+
+	if indexGenCloseCompleted(gen) {
+		t.Fatal("pinned generation closed prematurely")
+	}
+	m.mu.Lock()
+	loopRunning := m.loopRunning
+	ghostCount := len(m.ghosts)
+	m.mu.Unlock()
+	if !loopRunning || ghostCount != 1 {
+		t.Fatalf("expected background scavenger loop armed for retained pinned ghost: loopRunning=%t ghosts=%d", loopRunning, ghostCount)
+	}
+
+	// Unpinning without any explicit scavenge/addAsync call must still reclaim
+	// the oversized ghost on the background loop's timer and then park at 0 Hz.
+	gen.registry.Unregister(pinID)
+
+	deadline := time.Now().Add(5 * time.Second)
+	for !indexGenCloseCompleted(gen) {
+		if time.Now().After(deadline) {
+			t.Fatal("background scavenger did not reclaim unpinned ghost retained by inline scavenge")
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+
+	deadline = time.Now().Add(3 * time.Second)
+	for {
+		m.mu.Lock()
+		running := m.loopRunning
+		remGhosts := len(m.ghosts)
+		m.mu.Unlock()
+		if !running && remGhosts == 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("expected ghostManager loop to return to 0-Hz parked state: loopRunning=%t ghosts=%d", running, remGhosts)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
 func BenchmarkIndexGhostManager_ScavengeDeferredBacklog(b *testing.B) {
 	const backlog = 2048
 	for i := 0; i < b.N; i++ {

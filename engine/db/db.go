@@ -709,12 +709,13 @@ type DB struct {
 
 	flushAdmission FlushAdmissionDecision
 
-	flushApplyConcurrency int
-	flushApplyMinEntries  int
-	flushApplyMinSpans    int
-	flushApplyMinBytes    int
-	flushApplySpanNative  bool
-	flushApplyWorkerPool  *zipper.ApplyWorkerPool
+	flushApplyConcurrency       int
+	flushApplyMinEntries        int
+	flushApplyMinSpans          int
+	flushApplyMinBytes          int
+	flushApplySpanNative        bool
+	flushApplyWorkerPool        *zipper.ApplyWorkerPool
+	releaseFlushApplyWorkerPool func()
 
 	flushApplyReadOnlyPrepareMu   sync.Mutex
 	flushApplyReadOnlyPrepareFree []*flushApplyReadOnlyPrepareBuffer
@@ -3723,10 +3724,19 @@ func openWithLock(opts Options, lock *lockfile.Lock, nativeSemanticOwner bool) (
 
 	adaptiveCtrl, inlineThreshold := resolveInlineThresholdAndAdaptive(opts)
 	flushApplyConcurrency := normalizeFlushApplyConcurrency(opts.FlushApplyConcurrency)
-	var flushApplyWorkerPool *zipper.ApplyWorkerPool
+	var (
+		flushApplyWorkerPool        *zipper.ApplyWorkerPool
+		releaseFlushApplyWorkerPool func()
+	)
 	if flushApplyConcurrency > 1 {
-		flushApplyWorkerPool = zipper.NewApplyWorkerPool(flushApplyConcurrency)
+		flushApplyWorkerPool, releaseFlushApplyWorkerPool = zipper.AcquireSharedApplyWorkerPool()
 	}
+	flushApplyPoolTransferred := false
+	defer func() {
+		if !flushApplyPoolTransferred && releaseFlushApplyWorkerPool != nil {
+			releaseFlushApplyWorkerPool()
+		}
+	}()
 
 	modeInherited, codecInherited, policyInherited := valueLogIntentInheritance(opts)
 	*db = DB{
@@ -3782,6 +3792,7 @@ func openWithLock(opts Options, lock *lockfile.Lock, nativeSemanticOwner bool) (
 		flushApplyMinBytes:             opts.FlushApplyMinBytes,
 		flushApplySpanNative:           opts.FlushApplySpanNative,
 		flushApplyWorkerPool:           flushApplyWorkerPool,
+		releaseFlushApplyWorkerPool:    releaseFlushApplyWorkerPool,
 		dir:                            opts.Dir,
 		allowHybridRemoteReadWrite:     opts.ValueLog.AllowHybridRemoteReadWrite,
 		commandWALDir:                  layout.walDir,
@@ -3829,6 +3840,7 @@ func openWithLock(opts Options, lock *lockfile.Lock, nativeSemanticOwner bool) (
 	db.ghostManager.start(db)
 	db.idx.Store(gen)
 	gen.startupConstructed = true
+	flushApplyPoolTransferred = true
 	dirCipherTransferred = true
 	remoteColTransferred = true
 	if opts.testCommandWALRecoveryFailAfterLSN != 0 {
@@ -4616,12 +4628,17 @@ func (db *DB) closeAfterHooks() (outcome, cleanup error) {
 	// Wait for every already-admitted writer to finish constructing and handing
 	// off its immutable root candidate.
 	db.writeMu.Lock()
-	if db.flushApplyWorkerPool != nil {
-		db.flushApplyWorkerPool.Close()
-		db.flushApplyWorkerPool = nil
-	}
+	releaseApplyPool := db.releaseFlushApplyWorkerPool
+	db.releaseFlushApplyWorkerPool = nil
+	ownedApplyPool := db.flushApplyWorkerPool
+	db.flushApplyWorkerPool = nil
 	db.clearFlushApplyReadOnlyPrepareBuffers()
 	db.writeMu.Unlock()
+	if releaseApplyPool != nil {
+		releaseApplyPool()
+	} else if ownedApplyPool != nil {
+		ownedApplyPool.Close()
+	}
 
 	// A root producer releases writeMu after transferring its immutable build to
 	// the durable publisher, but it keeps teardownMu for reading until enqueue,

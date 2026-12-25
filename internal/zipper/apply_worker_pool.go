@@ -2,6 +2,7 @@ package zipper
 
 import (
 	"errors"
+	"runtime"
 	"sync"
 	"sync/atomic"
 )
@@ -28,26 +29,80 @@ type applyWorkerPoolRun struct {
 // Callers are responsible for collecting worker-local errors/stats and for
 // discarding unpublished output on guarded-publish failure.
 type ApplyWorkerPool struct {
-	tasks chan applyWorkerPoolTask
+	tasks      chan applyWorkerPoolTask
+	maxWorkers int
 
-	mu     sync.Mutex
-	closed bool
-	wg     sync.WaitGroup
+	mu      sync.Mutex
+	started int
+	closed  bool
+	wg      sync.WaitGroup
 }
 
-// NewApplyWorkerPool starts workers reusable across apply attempts. Values <=0
-// create a nil-equivalent pool with one worker slot; callers normally avoid
-// constructing a pool unless configured concurrency is >1.
+// NewApplyWorkerPool configures a reusable worker pool bounded to workers
+// goroutines across apply attempts, spawning worker goroutines lazily on first
+// parallel Run demand. Values <=0 create a 1-worker bounded pool; callers
+// normally avoid constructing a pool unless configured concurrency is >1.
 func NewApplyWorkerPool(workers int) *ApplyWorkerPool {
 	if workers < 1 {
 		workers = 1
 	}
-	p := &ApplyWorkerPool{tasks: make(chan applyWorkerPoolTask, workers*2)}
-	p.wg.Add(workers)
-	for i := 0; i < workers; i++ {
-		go p.worker()
+	buf := workers * 4
+	if buf < 16 {
+		buf = 16
 	}
-	return p
+	return &ApplyWorkerPool{
+		tasks:      make(chan applyWorkerPoolTask, buf),
+		maxWorkers: workers,
+	}
+}
+
+var (
+	sharedApplyWorkerPoolMu   sync.Mutex
+	sharedApplyWorkerPoolRefs int
+	sharedApplyWorkerPool     *ApplyWorkerPool
+)
+
+func sharedApplyWorkerPoolMaxWorkers() int {
+	procs := runtime.GOMAXPROCS(0)
+	if procs < 1 {
+		return 1
+	}
+	return procs
+}
+
+// AcquireSharedApplyWorkerPool returns a ref-counted process-wide
+// ApplyWorkerPool bounded to GOMAXPROCS workers and an idempotent release
+// callback. When the last holder calls release, the shared pool closes and
+// joins any spawned worker goroutines so leak checks observe zero residual
+// goroutines.
+func AcquireSharedApplyWorkerPool() (*ApplyWorkerPool, func()) {
+	sharedApplyWorkerPoolMu.Lock()
+	if sharedApplyWorkerPoolRefs == 0 || sharedApplyWorkerPool == nil {
+		sharedApplyWorkerPool = NewApplyWorkerPool(sharedApplyWorkerPoolMaxWorkers())
+	}
+	sharedApplyWorkerPoolRefs++
+	cur := sharedApplyWorkerPool
+	sharedApplyWorkerPoolMu.Unlock()
+
+	var releaseOnce sync.Once
+	release := func() {
+		releaseOnce.Do(func() {
+			var toClose *ApplyWorkerPool
+			sharedApplyWorkerPoolMu.Lock()
+			if sharedApplyWorkerPool == cur && sharedApplyWorkerPoolRefs > 0 {
+				sharedApplyWorkerPoolRefs--
+				if sharedApplyWorkerPoolRefs == 0 {
+					toClose = sharedApplyWorkerPool
+					sharedApplyWorkerPool = nil
+				}
+			}
+			sharedApplyWorkerPoolMu.Unlock()
+			if toClose != nil {
+				toClose.Close()
+			}
+		})
+	}
+	return cur, release
 }
 
 func (p *ApplyWorkerPool) worker() {
@@ -100,6 +155,9 @@ func (p *ApplyWorkerPool) run(workers, count int, fn func(workerID, job int), se
 	if workers > count {
 		workers = count
 	}
+	if p.maxWorkers > 0 && workers > p.maxWorkers {
+		workers = p.maxWorkers
+	}
 	if workers < 1 {
 		workers = 1
 	}
@@ -114,6 +172,11 @@ func (p *ApplyWorkerPool) run(workers, count int, fn func(workerID, job int), se
 	if p.closed {
 		p.mu.Unlock()
 		return errApplyWorkerPoolClosed
+	}
+	for p.started < workers {
+		p.started++
+		p.wg.Add(1)
+		go p.worker()
 	}
 	for workerID := 0; workerID < workers; workerID++ {
 		p.tasks <- applyWorkerPoolTask{run: run, workerID: workerID}

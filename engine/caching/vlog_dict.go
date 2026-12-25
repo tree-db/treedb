@@ -943,6 +943,9 @@ func (db *DB) CollectValueLogDictSamples(values [][]byte) {
 	if !db.valueLogDictShouldTrainClass(vlogDictClassSingleValue) || db.valueLogDictIncompressibleHoldRemaining.Load() > 0 {
 		return
 	}
+	if db.valueLogDictTrainerForClass(vlogDictClassSingleValue) == nil {
+		db.ensureValueLogDictTrainer()
+	}
 	db.valueLogDictTrainerMu.RLock()
 	defer db.valueLogDictTrainerMu.RUnlock()
 	if db.valueLogDictQuiesced.Load() {
@@ -1013,12 +1016,16 @@ func (db *DB) valueLogDictCollectSamplesForClass(records []valuelog.Record, clas
 	if db == nil || db.valueLogDictQuiesced.Load() {
 		return
 	}
-	tr := db.valueLogDictTrainerForClass(class)
-	if tr == nil {
-		return
-	}
 	if !db.valueLogDictShouldTrainClass(class) {
 		return
+	}
+	tr := db.valueLogDictTrainerForClass(class)
+	if tr == nil {
+		db.ensureValueLogDictTrainer()
+		tr = db.valueLogDictTrainerForClass(class)
+		if tr == nil {
+			return
+		}
 	}
 	outerLeafTraining := class == vlogDictClassOuterLeaf
 	if !outerLeafTraining && db.valueLogDictIncompressibleHoldRemaining.Load() > 0 {
@@ -1160,12 +1167,16 @@ func (db *DB) valueLogDictCollectSampleForClass(value []byte, class vlogDictClas
 	if db == nil || db.valueLogDictQuiesced.Load() {
 		return
 	}
-	tr := db.valueLogDictTrainerForClass(class)
-	if tr == nil {
-		return
-	}
 	if !db.valueLogDictShouldTrainClass(class) {
 		return
+	}
+	tr := db.valueLogDictTrainerForClass(class)
+	if tr == nil {
+		db.ensureValueLogDictTrainer()
+		tr = db.valueLogDictTrainerForClass(class)
+		if tr == nil {
+			return
+		}
 	}
 	if db.isNestedAlreadyEncodedValue(value) {
 		return
@@ -1207,12 +1218,12 @@ func (db *DB) valueLogDictCollectSampleForClass(value []byte, class vlogDictClas
 }
 
 func (db *DB) ensureValueLogDictTrainer() {
-	if db == nil || db.valueLogDictQuiesced.Load() || !db.valueLogDictTrainingEnabled() {
+	if db == nil || db.closing.Load() || db.valueLogDictQuiesced.Load() || !db.valueLogDictTrainingEnabled() {
 		return
 	}
 	db.valueLogDictTrainerMu.Lock()
 	defer db.valueLogDictTrainerMu.Unlock()
-	if db.valueLogDictQuiesced.Load() {
+	if db.valueLogDictTrainerClosed || db.closing.Load() || db.valueLogDictQuiesced.Load() {
 		return
 	}
 	if db.valueLogDictTrainerByClass[vlogDictClassSingleValue] != nil {
@@ -1333,8 +1344,10 @@ func (db *DB) ensureValueLogDictTrainer() {
 		MetricsEnabled: false,
 	})
 	db.valueLogDictMetrics.SetSlab(1)
-	db.wg.Add(1)
-	go db.valueLogDictLoop()
+	if db.closeCh != nil {
+		db.wg.Add(1)
+		go db.valueLogDictLoop()
+	}
 }
 
 // QuiesceValueLogDictTraining permanently stops dictionary training and
@@ -1446,8 +1459,6 @@ func intSlicesEqual(a, b []int) bool {
 
 func (db *DB) valueLogDictLoop() {
 	defer db.wg.Done()
-	ticker := time.NewTicker(500 * time.Millisecond)
-	defer ticker.Stop()
 	var idleTimer *time.Timer
 	var idleC <-chan time.Time
 	stopIdleTimer := func() {
@@ -1508,11 +1519,11 @@ func (db *DB) valueLogDictLoop() {
 		}
 	}
 
+	armIdleTimerIfStaged()
 	for {
 		select {
 		case <-db.closeCh:
 			return
-		case <-ticker.C:
 		case <-db.valueLogDictKickCh:
 		case <-idleC:
 			idleTimer = nil

@@ -129,9 +129,47 @@ func (x *HashSortedIndexer) Close() {
 }
 
 var (
+	sharedRefHashSortedIndexerMu   sync.Mutex
+	sharedRefHashSortedIndexerRefs int
+	sharedRefHashSortedIndexer     *HashSortedIndexer
+
 	globalHashSortedIndexerOnce sync.Once
 	globalHashSortedIndexer     *HashSortedIndexer
 )
+
+// AcquireSharedHashSortedIndexer returns a ref-counted process-wide
+// HashSortedIndexer and an idempotent release callback. When the active holder
+// count drops to zero, the shared workers drain queued work and exit cleanly so
+// package-level goroutine leak checks observe zero lingering background workers.
+func AcquireSharedHashSortedIndexer() (*HashSortedIndexer, func()) {
+	sharedRefHashSortedIndexerMu.Lock()
+	if sharedRefHashSortedIndexerRefs == 0 || sharedRefHashSortedIndexer == nil {
+		sharedRefHashSortedIndexer = NewHashSortedIndexer()
+	}
+	sharedRefHashSortedIndexerRefs++
+	cur := sharedRefHashSortedIndexer
+	sharedRefHashSortedIndexerMu.Unlock()
+
+	var releaseOnce sync.Once
+	release := func() {
+		releaseOnce.Do(func() {
+			var toClose *HashSortedIndexer
+			sharedRefHashSortedIndexerMu.Lock()
+			if sharedRefHashSortedIndexer == cur && sharedRefHashSortedIndexerRefs > 0 {
+				sharedRefHashSortedIndexerRefs--
+				if sharedRefHashSortedIndexerRefs == 0 {
+					toClose = sharedRefHashSortedIndexer
+					sharedRefHashSortedIndexer = nil
+				}
+			}
+			sharedRefHashSortedIndexerMu.Unlock()
+			if toClose != nil {
+				toClose.Close()
+			}
+		})
+	}
+	return cur, release
+}
 
 // sharedHashSortedIndexer returns the process-global fallback indexer used by
 // HashSorted memtables created without an explicit indexer. It starts on first

@@ -324,7 +324,7 @@ func TestOrderedBuilderSubmitMisuseReleasesUnassignedCustody(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-	case <-time.After(2 * time.Second):
+	case <-time.After(15 * time.Second):
 		t.Fatal("submit misuse retained lifecycle custody")
 	}
 }

@@ -121,6 +121,7 @@ type templateV1Resolver interface {
 }
 
 type templateV1MemoryResolver struct {
+	single          *templateV1Template
 	templatesByID   map[uint64]*templateV1Template
 	templatesByHash map[[32]byte]*templateV1Template
 }
@@ -426,36 +427,42 @@ func prepareTemplateV1InsertDocumentsWithOptions(documents [][]byte, fallback te
 			}
 		}
 	}
+	var inlineHashDocumentOffsets [4]int
 	var hashDocumentOffsets []int
+	var heapHashDocumentOffsets []int
 	if scratch != nil && cap(scratch.templateHashOffsets) >= len(documents) {
-		hashDocumentOffsets = scratch.templateHashOffsets[:len(documents)]
+		heapHashDocumentOffsets = scratch.templateHashOffsets[:len(documents)]
+		hashDocumentOffsets = heapHashDocumentOffsets
+	} else if scratch == nil && len(documents) <= len(inlineHashDocumentOffsets) {
+		hashDocumentOffsets = inlineHashDocumentOffsets[:len(documents)]
 	} else {
-		hashDocumentOffsets = make([]int, len(documents))
+		heapHashDocumentOffsets = make([]int, len(documents))
 		if scratch != nil {
-			scratch.templateHashOffsets = hashDocumentOffsets
+			scratch.templateHashOffsets = heapHashDocumentOffsets
 		}
+		hashDocumentOffsets = heapHashDocumentOffsets
 	}
-	var pendingRecords []templateV1Record
+	var inlinePendingRecords [4]templateV1Record
+	pendingRecords := inlinePendingRecords[:0]
 	var seenRaw templateV1SeenRawRecords
 	allStored := len(documents) > 0
 	allHash := len(documents) > 0
 	for i, document := range documents {
-		next, err := parseTemplateV1InsertDocumentDedup(document, allowStored, &seenRaw)
+		var hashDocumentOffset int
+		var err error
+		hashDocumentOffset, pendingRecords, err = parseTemplateV1InsertDocumentDedupInto(document, allowStored, &seenRaw, pendingRecords)
 		if err != nil {
 			return nil, nil, nil, nil, err
 		}
-		if len(next.records) > 0 {
-			pendingRecords = append(pendingRecords, next.records...)
-		}
-		hashDocumentOffsets[i] = next.hashDocumentOffset
-		if next.hashDocumentOffset == templateV1StoredDocumentOffset {
+		hashDocumentOffsets[i] = hashDocumentOffset
+		if hashDocumentOffset == templateV1StoredDocumentOffset {
 			allHash = false
 		} else {
 			allStored = false
 		}
 	}
 
-	memory, publishRecords, learnedTemplates, err := assignTemplateV1RecordIDs(pendingRecords, fallback, collectLearned)
+	memory, publishRecords, learnedTemplates, hintTpl, err := assignTemplateV1RecordIDsWithHint(pendingRecords, fallback, collectLearned)
 	if err != nil {
 		return nil, nil, nil, nil, err
 	}
@@ -471,151 +478,36 @@ func prepareTemplateV1InsertDocumentsWithOptions(documents [][]byte, fallback te
 	}
 
 	// Parallel conversion/validation path for large batches once template IDs
-	// have been assigned into resolver. Each worker caches its last resolved
-	// template locally so the shared locked resolver is touched at most once
-	// per distinct template.
+	// have been assigned into resolver. Kept in a separate helper so its worker
+	// goroutine closures never force small-batch local variables onto the heap.
 	if len(documents) >= parallelTemplateV1PrepareMin && resolver != nil && (allStored || allHash) {
-		workers := runtime.GOMAXPROCS(0)
-		if maxWorkers := len(documents) / 1024; workers > maxWorkers {
-			workers = maxWorkers
-		}
-		if workers > 1 {
-			lockedRes := &lockedTemplateV1Resolver{delegate: resolver}
-			chunkSize := (len(documents) + workers - 1) / workers
-			if allStored {
-				copy(prepared, documents)
-				errs := make([]error, workers)
-				var wg sync.WaitGroup
-				for w := 0; w < workers; w++ {
-					lo := w * chunkSize
-					if lo >= len(documents) {
-						break
-					}
-					hi := lo + chunkSize
-					if hi > len(documents) {
-						hi = len(documents)
-					}
-					wg.Add(1)
-					go func(workerIdx, start, end int) {
-						defer wg.Done()
-						errs[workerIdx] = validateTemplateV1PreparedDocuments(documents[start:end], lockedRes)
-					}(w, lo, hi)
-				}
-				wg.Wait()
-				for _, werr := range errs {
-					if werr != nil {
-						return nil, nil, nil, nil, werr
-					}
-				}
-				return prepared, publishRecords, learnedTemplates, resolver, nil
+		if preparedPar, learnedPar, ran, parErr := prepareTemplateV1InsertDocumentsParallel(
+			documents,
+			heapHashDocumentOffsets,
+			prepared,
+			resolver,
+			learnedTemplates,
+			collectLearned,
+			allStored,
+			forceSlotted,
+			scratch,
+		); ran {
+			if parErr != nil {
+				return nil, nil, nil, nil, parErr
 			}
-			// allHash == true: partition a single reusable conversionArena into
-			// disjoint 3-index sub-slices sized by each chunk's conservative
-			// upper bound so workers write lock-free with zero extra allocations.
-			chunkStarts := make([]int, workers)
-			chunkEnds := make([]int, workers)
-			chunkByteStart := make([]int, workers)
-			chunkByteEnd := make([]int, workers)
-			totalArena := 0
-			activeWorkers := 0
-			for w := 0; w < workers; w++ {
-				lo := w * chunkSize
-				if lo >= len(documents) {
-					break
-				}
-				hi := lo + chunkSize
-				if hi > len(documents) {
-					hi = len(documents)
-				}
-				chunkStarts[w] = lo
-				chunkEnds[w] = hi
-				chunkByteStart[w] = totalArena
-				chunkNeed := estimateTemplateV1ConversionArenaSize(documents[lo:hi], hashDocumentOffsets[lo:hi])
-				totalArena += chunkNeed
-				chunkByteEnd[w] = totalArena
-				activeWorkers++
-			}
-			var conversionArena []byte
-			if scratch != nil && cap(scratch.templateConversionArena) >= totalArena {
-				conversionArena = scratch.templateConversionArena[:totalArena]
-			} else {
-				conversionArena = make([]byte, totalArena)
-			}
-			errs := make([]error, activeWorkers)
-			workerLearned := make([][]templateV1LearnedTemplate, activeWorkers)
-			var wg sync.WaitGroup
-			for w := 0; w < activeWorkers; w++ {
-				wg.Add(1)
-				go func(workerIdx int) {
-					defer wg.Done()
-					lo := chunkStarts[workerIdx]
-					hi := chunkEnds[workerIdx]
-					bLo := chunkByteStart[workerIdx]
-					bHi := chunkByteEnd[workerIdx]
-					localArena := conversionArena[bLo:bLo:bHi]
-					var localLearned []templateV1LearnedTemplate
-					var localLearnedSet map[templateV1LearnedTemplate]struct{}
-					if collectLearned {
-						localLearnedSet = make(map[templateV1LearnedTemplate]struct{}, 4)
-					}
-					var lastHash [32]byte
-					var lastTpl *templateV1Template
-					for i := lo; i < hi; i++ {
-						nextArena, stored, nextLearned, tpl, convErr := appendTemplateV1InsertDocumentToStoredCachedWithSlotted(
-							localArena,
-							documents[i][hashDocumentOffsets[i]:],
-							lockedRes,
-							localLearned,
-							localLearnedSet,
-							collectLearned,
-							lastHash,
-							lastTpl,
-							forceSlotted,
-						)
-						if convErr != nil {
-							errs[workerIdx] = convErr
-							return
-						}
-						if tpl != nil {
-							lastHash = tpl.hash
-							lastTpl = tpl
-						}
-						localArena = nextArena
-						localLearned = nextLearned
-						prepared[i] = stored
-					}
-					workerLearned[workerIdx] = localLearned
-				}(w)
-			}
-			wg.Wait()
-			if scratch != nil {
-				scratch.templateConversionArena = conversionArena[:0]
-			}
-			for _, werr := range errs {
-				if werr != nil {
-					return nil, nil, nil, nil, werr
-				}
-			}
-			if collectLearned {
-				seen := make(map[templateV1LearnedTemplate]struct{}, len(learnedTemplates)+activeWorkers)
-				for _, l := range learnedTemplates {
-					seen[l] = struct{}{}
-				}
-				for _, wl := range workerLearned {
-					for _, l := range wl {
-						if _, ok := seen[l]; !ok {
-							seen[l] = struct{}{}
-							learnedTemplates = append(learnedTemplates, l)
-						}
-					}
-				}
-			}
-			return prepared, publishRecords, learnedTemplates, resolver, nil
+			return preparedPar, publishRecords, learnedPar, resolver, nil
 		}
 	}
 
-	validatePrepared := make([][]byte, 0)
-	arenaNeed := estimateTemplateV1ConversionArenaSize(documents, hashDocumentOffsets)
+	var inlineValidatePrepared [4][]byte
+	validatePrepared := inlineValidatePrepared[:0]
+	slottedExtraPerDoc := 0
+	if hintTpl != nil && (len(hintTpl.fields) >= td1sSlottedMinFields || (forceSlotted && len(hintTpl.fields) >= 1)) {
+		slottedExtraPerDoc = 2 + 2*len(hintTpl.fields)
+	} else if forceSlotted {
+		slottedExtraPerDoc = 32
+	}
+	arenaNeed := estimateTemplateV1ConversionArenaSize(documents, hashDocumentOffsets) + len(documents)*slottedExtraPerDoc
 	var conversionArena []byte
 	if scratch != nil && cap(scratch.templateConversionArena) >= arenaNeed {
 		conversionArena = scratch.templateConversionArena[:0]
@@ -623,7 +515,7 @@ func prepareTemplateV1InsertDocumentsWithOptions(documents [][]byte, fallback te
 		conversionArena = make([]byte, 0, arenaNeed)
 	}
 	var learnedSet map[templateV1LearnedTemplate]struct{}
-	if collectLearned {
+	if collectLearned && (len(learnedTemplates) > 8 || len(documents) > 8) {
 		learnedSet = make(map[templateV1LearnedTemplate]struct{}, len(learnedTemplates))
 		for _, learned := range learnedTemplates {
 			learnedSet[learned] = struct{}{}
@@ -631,6 +523,10 @@ func prepareTemplateV1InsertDocumentsWithOptions(documents [][]byte, fallback te
 	}
 	var lastHash [32]byte
 	var lastTpl *templateV1Template
+	if hintTpl != nil {
+		lastHash = hintTpl.hash
+		lastTpl = hintTpl
+	}
 	for i, document := range documents {
 		hashDocumentOffset := hashDocumentOffsets[i]
 		if hashDocumentOffset == templateV1StoredDocumentOffset {
@@ -661,6 +557,157 @@ func prepareTemplateV1InsertDocumentsWithOptions(documents [][]byte, fallback te
 		}
 	}
 	return prepared, publishRecords, learnedTemplates, resolver, nil
+}
+
+func prepareTemplateV1InsertDocumentsParallel(
+	documents [][]byte,
+	hashDocumentOffsets []int,
+	prepared [][]byte,
+	resolver templateV1Resolver,
+	learnedTemplates []templateV1LearnedTemplate,
+	collectLearned bool,
+	allStored bool,
+	forceSlotted bool,
+	scratch *insertBatchPlanScratch,
+) ([][]byte, []templateV1LearnedTemplate, bool, error) {
+	workers := runtime.GOMAXPROCS(0)
+	if maxWorkers := len(documents) / 1024; workers > maxWorkers {
+		workers = maxWorkers
+	}
+	if workers <= 1 {
+		return nil, nil, false, nil
+	}
+	lockedRes := &lockedTemplateV1Resolver{delegate: resolver}
+	chunkSize := (len(documents) + workers - 1) / workers
+	if allStored {
+		copy(prepared, documents)
+		errs := make([]error, workers)
+		var wg sync.WaitGroup
+		for w := 0; w < workers; w++ {
+			lo := w * chunkSize
+			if lo >= len(documents) {
+				break
+			}
+			hi := lo + chunkSize
+			if hi > len(documents) {
+				hi = len(documents)
+			}
+			wg.Add(1)
+			go func(workerIdx, start, end int) {
+				defer wg.Done()
+				errs[workerIdx] = validateTemplateV1PreparedDocuments(documents[start:end], lockedRes)
+			}(w, lo, hi)
+		}
+		wg.Wait()
+		for _, werr := range errs {
+			if werr != nil {
+				return nil, nil, true, werr
+			}
+		}
+		return prepared, learnedTemplates, true, nil
+	}
+	// allHash == true: partition a single reusable conversionArena into
+	// disjoint 3-index sub-slices sized by each chunk's conservative
+	// upper bound so workers write lock-free with zero extra allocations.
+	chunkStarts := make([]int, workers)
+	chunkEnds := make([]int, workers)
+	chunkByteStart := make([]int, workers)
+	chunkByteEnd := make([]int, workers)
+	totalArena := 0
+	activeWorkers := 0
+	for w := 0; w < workers; w++ {
+		lo := w * chunkSize
+		if lo >= len(documents) {
+			break
+		}
+		hi := lo + chunkSize
+		if hi > len(documents) {
+			hi = len(documents)
+		}
+		chunkStarts[w] = lo
+		chunkEnds[w] = hi
+		chunkByteStart[w] = totalArena
+		chunkNeed := estimateTemplateV1ConversionArenaSize(documents[lo:hi], hashDocumentOffsets[lo:hi])
+		totalArena += chunkNeed
+		chunkByteEnd[w] = totalArena
+		activeWorkers++
+	}
+	var conversionArena []byte
+	if scratch != nil && cap(scratch.templateConversionArena) >= totalArena {
+		conversionArena = scratch.templateConversionArena[:totalArena]
+	} else {
+		conversionArena = make([]byte, totalArena)
+	}
+	errs := make([]error, activeWorkers)
+	workerLearned := make([][]templateV1LearnedTemplate, activeWorkers)
+	var wg sync.WaitGroup
+	for w := 0; w < activeWorkers; w++ {
+		wg.Add(1)
+		go func(workerIdx int) {
+			defer wg.Done()
+			lo := chunkStarts[workerIdx]
+			hi := chunkEnds[workerIdx]
+			bLo := chunkByteStart[workerIdx]
+			bHi := chunkByteEnd[workerIdx]
+			localArena := conversionArena[bLo:bLo:bHi]
+			var localLearned []templateV1LearnedTemplate
+			var localLearnedSet map[templateV1LearnedTemplate]struct{}
+			if collectLearned {
+				localLearnedSet = make(map[templateV1LearnedTemplate]struct{}, 4)
+			}
+			var lastHash [32]byte
+			var lastTpl *templateV1Template
+			for i := lo; i < hi; i++ {
+				nextArena, stored, nextLearned, tpl, convErr := appendTemplateV1InsertDocumentToStoredCachedWithSlotted(
+					localArena,
+					documents[i][hashDocumentOffsets[i]:],
+					lockedRes,
+					localLearned,
+					localLearnedSet,
+					collectLearned,
+					lastHash,
+					lastTpl,
+					forceSlotted,
+				)
+				if convErr != nil {
+					errs[workerIdx] = convErr
+					return
+				}
+				if tpl != nil {
+					lastHash = tpl.hash
+					lastTpl = tpl
+				}
+				localArena = nextArena
+				localLearned = nextLearned
+				prepared[i] = stored
+			}
+			workerLearned[workerIdx] = localLearned
+		}(w)
+	}
+	wg.Wait()
+	if scratch != nil {
+		scratch.templateConversionArena = conversionArena[:0]
+	}
+	for _, werr := range errs {
+		if werr != nil {
+			return nil, nil, true, werr
+		}
+	}
+	if collectLearned {
+		seen := make(map[templateV1LearnedTemplate]struct{}, len(learnedTemplates)+activeWorkers)
+		for _, l := range learnedTemplates {
+			seen[l] = struct{}{}
+		}
+		for _, wl := range workerLearned {
+			for _, l := range wl {
+				if _, ok := seen[l]; !ok {
+					seen[l] = struct{}{}
+					learnedTemplates = append(learnedTemplates, l)
+				}
+			}
+		}
+	}
+	return prepared, learnedTemplates, true, nil
 }
 
 // templateV1SeenRawRecords deduplicates up to 8 bit-for-bit identical inline
@@ -707,21 +754,29 @@ func parseTemplateV1InsertDocument(raw []byte, allowStored bool) (templateV1Pars
 }
 
 func parseTemplateV1InsertDocumentDedup(raw []byte, allowStored bool, seen *templateV1SeenRawRecords) (templateV1ParsedInsertDocument, error) {
+	offset, records, err := parseTemplateV1InsertDocumentDedupInto(raw, allowStored, seen, nil)
+	if err != nil {
+		return templateV1ParsedInsertDocument{}, err
+	}
+	return templateV1ParsedInsertDocument{hashDocumentOffset: offset, records: records}, nil
+}
+
+func parseTemplateV1InsertDocumentDedupInto(raw []byte, allowStored bool, seen *templateV1SeenRawRecords, dst []templateV1Record) (int, []templateV1Record, error) {
 	if len(raw) >= 4 && raw[0] == 'T' && raw[1] == 'D' && raw[2] == '1' {
 		switch raw[3] {
 		case 'H':
 			if len(raw) < len(templateV1InsertDocumentMagic)+32 {
-				return templateV1ParsedInsertDocument{}, errors.New("collections: malformed template-v1 insert document")
+				return 0, dst, errors.New("collections: malformed template-v1 insert document")
 			}
-			return templateV1ParsedInsertDocument{hashDocumentOffset: 0}, nil
+			return 0, dst, nil
 		case 'D':
 			if !allowStored {
-				return templateV1ParsedInsertDocument{}, errors.New("collections: template-v1 stored documents require InsertBatchWithTemplateV1Encoder")
+				return 0, dst, errors.New("collections: template-v1 stored documents require InsertBatchWithTemplateV1Encoder")
 			}
-			return templateV1ParsedInsertDocument{hashDocumentOffset: templateV1StoredDocumentOffset}, nil
+			return templateV1StoredDocumentOffset, dst, nil
 		}
 	}
-	return parseTemplateV1InsertEnvelopeWithRootMagicDedup(raw, templateV1InsertDocumentMagic, seen)
+	return parseTemplateV1InsertEnvelopeWithRootMagicDedupInto(raw, templateV1InsertDocumentMagic, seen, dst)
 }
 
 func parseTemplateV1InsertEnvelope(raw []byte) (templateV1ParsedInsertDocument, error) {
@@ -733,33 +788,41 @@ func parseTemplateV1InsertEnvelopeWithRootMagic(raw []byte, rootMagic string) (t
 }
 
 func parseTemplateV1InsertEnvelopeWithRootMagicDedup(raw []byte, rootMagic string, seen *templateV1SeenRawRecords) (templateV1ParsedInsertDocument, error) {
+	offset, records, err := parseTemplateV1InsertEnvelopeWithRootMagicDedupInto(raw, rootMagic, seen, nil)
+	if err != nil {
+		return templateV1ParsedInsertDocument{}, err
+	}
+	return templateV1ParsedInsertDocument{hashDocumentOffset: offset, records: records}, nil
+}
+
+func parseTemplateV1InsertEnvelopeWithRootMagicDedupInto(raw []byte, rootMagic string, seen *templateV1SeenRawRecords, dst []templateV1Record) (int, []templateV1Record, error) {
 	pos := 0
 	if !consumeMagic(raw, &pos, templateV1InputMagic) {
-		return templateV1ParsedInsertDocument{}, errors.New("collections: template-v1 insert requires template input envelope")
+		return 0, dst, errors.New("collections: template-v1 insert requires template input envelope")
 	}
 	templateCount, err := readTemplateV1Uvarint(raw, &pos)
 	if err != nil {
-		return templateV1ParsedInsertDocument{}, err
+		return 0, dst, err
 	}
 	// A record requires its 32-byte hash, a length byte, TD1T and a field
 	// count byte. Reject impossible counts before allocating record headers.
 	if templateCount > uint64((len(raw)-pos)/38) {
-		return templateV1ParsedInsertDocument{}, errors.New("collections: malformed template-v1 template count")
+		return 0, dst, errors.New("collections: malformed template-v1 template count")
 	}
-	var records []templateV1Record
+	records := dst
 	for i := uint64(0); i < templateCount; i++ {
 		var hash [32]byte
 		if len(raw)-pos < len(hash) {
-			return templateV1ParsedInsertDocument{}, errors.New("collections: malformed template-v1 template hash")
+			return 0, records, errors.New("collections: malformed template-v1 template hash")
 		}
 		copy(hash[:], raw[pos:pos+len(hash)])
 		pos += len(hash)
 		recordLen, err := readTemplateV1Uvarint(raw, &pos)
 		if err != nil {
-			return templateV1ParsedInsertDocument{}, err
+			return 0, records, err
 		}
 		if recordLen > uint64(len(raw)-pos) {
-			return templateV1ParsedInsertDocument{}, errors.New("collections: malformed template-v1 template record length")
+			return 0, records, errors.New("collections: malformed template-v1 template record length")
 		}
 		recordRaw := raw[pos : pos+int(recordLen)]
 		pos += int(recordLen)
@@ -768,10 +831,10 @@ func parseTemplateV1InsertEnvelopeWithRootMagicDedup(raw []byte, rootMagic strin
 		}
 		record, err := parseTemplateV1Record(recordRaw)
 		if err != nil {
-			return templateV1ParsedInsertDocument{}, err
+			return 0, records, err
 		}
 		if record.hash != hash {
-			return templateV1ParsedInsertDocument{}, errors.New("collections: template-v1 template hash does not match record")
+			return 0, records, errors.New("collections: template-v1 template hash does not match record")
 		}
 		if seen != nil {
 			seen.add(hash, recordRaw)
@@ -783,12 +846,12 @@ func parseTemplateV1InsertEnvelopeWithRootMagicDedup(raw []byte, rootMagic strin
 	// Ordinary input still requires TD1H; numeric stored TD1D never enters here.
 	if !hasTemplateV1Magic(hashDocument, rootMagic) &&
 		!(rootMagic == templateV1StoredMagic && hasTemplateV1Magic(hashDocument, templateV1InsertDocumentMagic)) {
-		return templateV1ParsedInsertDocument{}, errors.New("collections: malformed template-v1 insert document")
+		return 0, records, errors.New("collections: malformed template-v1 insert document")
 	}
 	if len(hashDocument) < len(templateV1InsertDocumentMagic)+32 {
-		return templateV1ParsedInsertDocument{}, errors.New("collections: malformed template-v1 insert document")
+		return 0, records, errors.New("collections: malformed template-v1 insert document")
 	}
-	return templateV1ParsedInsertDocument{hashDocumentOffset: pos, records: records}, nil
+	return pos, records, nil
 }
 
 func estimateTemplateV1ConversionArenaSize(documents [][]byte, hashDocumentOffsets []int) int {
@@ -810,25 +873,31 @@ func estimateTemplateV1ConversionArenaSize(documents [][]byte, hashDocumentOffse
 }
 
 func assignTemplateV1RecordIDs(records []templateV1Record, fallback templateV1Resolver, collectLearned bool) (*templateV1MemoryResolver, []templateV1Record, []templateV1LearnedTemplate, error) {
-	memory := &templateV1MemoryResolver{}
+	memory, publish, learned, _, err := assignTemplateV1RecordIDsWithHint(records, fallback, collectLearned)
+	return memory, publish, learned, err
+}
+
+func assignTemplateV1RecordIDsWithHint(records []templateV1Record, fallback templateV1Resolver, collectLearned bool) (*templateV1MemoryResolver, []templateV1Record, []templateV1LearnedTemplate, *templateV1Template, error) {
 	if len(records) == 0 {
-		return memory, nil, nil, nil
+		return nil, nil, nil, nil, nil
 	}
-	sortTemplateV1Records(records)
-	var err error
-	records, err = dedupeTemplateV1Records(records)
-	if err != nil {
-		return nil, nil, nil, err
-	}
-	memory = &templateV1MemoryResolver{
-		templatesByID:   make(map[uint64]*templateV1Template, len(records)),
-		templatesByHash: make(map[[32]byte]*templateV1Template, len(records)),
+	if len(records) > 1 {
+		sortTemplateV1Records(records)
+		var err error
+		records, err = dedupeTemplateV1Records(records)
+		if err != nil {
+			return nil, nil, nil, nil, err
+		}
 	}
 
-	var nextID uint64
-	nextIDReady := false
-	publish := make([]templateV1Record, 0, len(records))
-	var learned []templateV1LearnedTemplate
+	var (
+		memory      *templateV1MemoryResolver
+		nextID      uint64
+		nextIDReady bool
+		publish     []templateV1Record
+		learned     []templateV1LearnedTemplate
+		hintTpl     *templateV1Template
+	)
 	if collectLearned {
 		learned = make([]templateV1LearnedTemplate, 0, len(records))
 	}
@@ -837,10 +906,15 @@ func assignTemplateV1RecordIDs(records []templateV1Record, fallback templateV1Re
 			existing, err := fallback.lookupTemplateV1ByHash(record.hash)
 			if err == nil {
 				if !equalStringSlices(existing.fields, record.tpl.fields) {
-					return nil, nil, nil, errors.New("collections: template-v1 template hash collision")
+					return nil, nil, nil, nil, errors.New("collections: template-v1 template hash collision")
 				}
-				if err := memory.addTemplate(existing); err != nil {
-					return nil, nil, nil, err
+				if hintTpl == nil {
+					hintTpl = existing
+				}
+				if memory != nil {
+					if err := memory.addTemplate(existing); err != nil {
+						return nil, nil, nil, nil, err
+					}
 				}
 				if collectLearned {
 					learned = append(learned, templateV1LearnedTemplate{hash: existing.hash, id: existing.id})
@@ -848,14 +922,14 @@ func assignTemplateV1RecordIDs(records []templateV1Record, fallback templateV1Re
 				continue
 			}
 			if !isMissingTemplateV1Lookup(err) {
-				return nil, nil, nil, err
+				return nil, nil, nil, nil, err
 			}
 		}
 		if !nextIDReady {
 			var err error
 			nextID, err = nextAssignableTemplateV1ID(fallback)
 			if err != nil {
-				return nil, nil, nil, err
+				return nil, nil, nil, nil, err
 			}
 			nextIDReady = true
 		}
@@ -866,15 +940,24 @@ func assignTemplateV1RecordIDs(records []templateV1Record, fallback templateV1Re
 			id:     record.id,
 			fields: record.tpl.fields,
 		}
+		if memory == nil {
+			memory = &templateV1MemoryResolver{}
+		}
 		if err := memory.addRecord(record); err != nil {
-			return nil, nil, nil, err
+			return nil, nil, nil, nil, err
+		}
+		if hintTpl == nil {
+			hintTpl = record.tpl
+		}
+		if publish == nil {
+			publish = make([]templateV1Record, 0, len(records))
 		}
 		publish = append(publish, record)
 		if collectLearned {
 			learned = append(learned, templateV1LearnedTemplate{hash: record.hash, id: record.id})
 		}
 	}
-	return memory, publish, learned, nil
+	return memory, publish, learned, hintTpl, nil
 }
 
 func nextAssignableTemplateV1ID(fallback templateV1Resolver) (uint64, error) {
@@ -1058,7 +1141,7 @@ func readTemplateV1TemplateID(raw []byte, pos *int) (uint64, error) {
 }
 
 func (r *templateV1MemoryResolver) empty() bool {
-	return r == nil || (len(r.templatesByID) == 0 && len(r.templatesByHash) == 0)
+	return r == nil || (r.single == nil && len(r.templatesByID) == 0 && len(r.templatesByHash) == 0)
 }
 
 func (r *templateV1MemoryResolver) addRecord(record templateV1Record) error {
@@ -1081,11 +1164,40 @@ func (r *templateV1MemoryResolver) addTemplate(tpl *templateV1Template) error {
 	if tpl.id == 0 {
 		return errors.New("collections: template-v1 template id must be non-zero")
 	}
+	if r.templatesByID == nil && r.templatesByHash == nil {
+		if r.single == nil {
+			r.single = tpl
+			return nil
+		}
+		if r.single.id == tpl.id {
+			if r.single.hash != tpl.hash || !equalStringSlices(r.single.fields, tpl.fields) {
+				return errors.New("collections: template-v1 template id collision")
+			}
+			r.single = tpl
+			return nil
+		}
+		if r.single.hash == tpl.hash {
+			return errors.New("collections: template-v1 template hash collision")
+		}
+		r.templatesByID = make(map[uint64]*templateV1Template, 4)
+		r.templatesByHash = make(map[[32]byte]*templateV1Template, 4)
+		r.templatesByID[r.single.id] = r.single
+		r.templatesByHash[r.single.hash] = r.single
+		r.single = nil
+		r.templatesByID[tpl.id] = tpl
+		r.templatesByHash[tpl.hash] = tpl
+		return nil
+	}
 	if r.templatesByID == nil {
-		r.templatesByID = make(map[uint64]*templateV1Template)
+		r.templatesByID = make(map[uint64]*templateV1Template, 4)
 	}
 	if r.templatesByHash == nil {
-		r.templatesByHash = make(map[[32]byte]*templateV1Template)
+		r.templatesByHash = make(map[[32]byte]*templateV1Template, 4)
+	}
+	if r.single != nil {
+		r.templatesByID[r.single.id] = r.single
+		r.templatesByHash[r.single.hash] = r.single
+		r.single = nil
 	}
 	if existing := r.templatesByID[tpl.id]; existing != nil {
 		if existing.hash != tpl.hash || !equalStringSlices(existing.fields, tpl.fields) {
@@ -1106,6 +1218,9 @@ func (r *templateV1MemoryResolver) lookupTemplateV1(id uint64) (*templateV1Templ
 	if r == nil {
 		return nil, errTemplateV1MissingResolver
 	}
+	if s := r.single; s != nil && s.id == id {
+		return s, nil
+	}
 	tpl := r.templatesByID[id]
 	if tpl == nil {
 		return nil, errTemplateV1TemplateNotFound
@@ -1116,6 +1231,9 @@ func (r *templateV1MemoryResolver) lookupTemplateV1(id uint64) (*templateV1Templ
 func (r *templateV1MemoryResolver) lookupTemplateV1ByHash(hash [32]byte) (*templateV1Template, error) {
 	if r == nil {
 		return nil, errTemplateV1MissingResolver
+	}
+	if s := r.single; s != nil && s.hash == hash {
+		return s, nil
 	}
 	tpl := r.templatesByHash[hash]
 	if tpl == nil {
@@ -1129,6 +1247,9 @@ func (r *templateV1MemoryResolver) nextTemplateV1ID() (uint64, error) {
 		return 0, errTemplateV1MissingResolver
 	}
 	var maxID uint64
+	if s := r.single; s != nil && s.id > maxID {
+		maxID = s.id
+	}
 	for id := range r.templatesByID {
 		if id > maxID {
 			maxID = id

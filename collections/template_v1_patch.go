@@ -2953,19 +2953,27 @@ func extractFlatStoredTemplateV1Values(objRef templateV1ObjectRef, tpl *template
 	return objRef.values, true, nil
 }
 
-func wrapSingleTemplateV1IngestEnvelope(rec templateV1Record, tplHash [32]byte, rawValues []byte) []byte {
+func appendSingleTemplateV1IngestEnvelope(dst []byte, rec templateV1Record, tplHash [32]byte, rawValues []byte) []byte {
 	recLenVarint := templateV1UvarintLen(uint64(len(rec.raw)))
 	totalLen := len(templateV1InputMagic) + 1 + len(rec.hash) + recLenVarint + len(rec.raw) +
 		len(templateV1InsertDocumentMagic) + len(tplHash) + len(rawValues)
-	out := make([]byte, 0, totalLen)
-	out = append(out, templateV1InputMagic...)
-	out = append(out, 1)
-	out = append(out, rec.hash[:]...)
-	out = appendTemplateV1Uvarint(out, uint64(len(rec.raw)))
-	out = append(out, rec.raw...)
-	out = append(out, templateV1InsertDocumentMagic...)
-	out = append(out, tplHash[:]...)
-	return append(out, rawValues...)
+	if cap(dst)-len(dst) < totalLen {
+		grown := make([]byte, len(dst), len(dst)+totalLen)
+		copy(grown, dst)
+		dst = grown
+	}
+	dst = append(dst, templateV1InputMagic...)
+	dst = append(dst, 1)
+	dst = append(dst, rec.hash[:]...)
+	dst = appendTemplateV1Uvarint(dst, uint64(len(rec.raw)))
+	dst = append(dst, rec.raw...)
+	dst = append(dst, templateV1InsertDocumentMagic...)
+	dst = append(dst, tplHash[:]...)
+	return append(dst, rawValues...)
+}
+
+func wrapSingleTemplateV1IngestEnvelope(rec templateV1Record, tplHash [32]byte, rawValues []byte) []byte {
+	return appendSingleTemplateV1IngestEnvelope(nil, rec, tplHash, rawValues)
 }
 
 func convertStoredTemplateV1ToHashDocument(dst []byte, stored []byte, resolver templateV1Resolver) ([]byte, error) {

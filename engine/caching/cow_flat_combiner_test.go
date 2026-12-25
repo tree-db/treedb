@@ -577,6 +577,235 @@ func TestCOWFlatCombiner_CrashRecoveryAndDurableSync64(t *testing.T) {
 	}
 }
 
+func keyForShard(db *DB, prefix string, targetShard int) []byte {
+	for i := 0; i < 10000; i++ {
+		k := []byte(fmt.Sprintf("%s:%04d", prefix, i))
+		if db.shardIndex(k) == targetShard {
+			return k
+		}
+	}
+	panic("could not find key for target shard")
+}
+
+func TestCOWFlatCombiner_ValueLogPointersAndMidGroupPreAssignShardMismatch(t *testing.T) {
+	db, backend, owner := openCOWCombinerFixture(t, "", true, backenddb.DurabilityWALOnRelaxed, 4, 32)
+	defer func() {
+		if err := db.Close(); err != nil {
+			t.Fatalf("close db: %v", err)
+		}
+		if s := db.COWMemoryStats(); s.TotalBytes != 0 || s.ExternalLeases != 0 {
+			t.Fatalf("COWBudget leak after Close: TotalBytes=%d ExternalLeases=%d", s.TotalBytes, s.ExternalLeases)
+		}
+		_ = backend.Close()
+	}()
+
+	k0 := keyForShard(db, "ptr0", 0)
+	k1 := keyForShard(db, "ptr1", 1)
+	k2 := keyForShard(db, "ptr2", 2)
+	v0 := bytes.Repeat([]byte("a"), 16)  // inline on shard 0
+	v1 := bytes.Repeat([]byte("b"), 128) // pointer on shard 1 (fails pre-assignment)
+	v2 := bytes.Repeat([]byte("c"), 128) // pointer on shard 2 (falls back standalone)
+
+	injectedErr := errors.New("injected pre-assignment failure on shard 1 pointer batch")
+	db.cow.writerMu.Lock()
+	db.cowCombiner.mu.Lock()
+	db.cowCombiner.active = true
+	db.cowCombiner.mu.Unlock()
+
+	var (
+		wg      sync.WaitGroup
+		results [3]error
+	)
+	enqueueInOrder := func(idx int, k, v []byte, hook func(int) error) {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			var seq atomic.Int64
+			results[idx] = cowCombinerWriteBatch(db, backend, owner, true, false, hook, &seq, [][2][]byte{{k, v}}, nil)
+		}()
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			if db.cowCombiner.queued.Load() >= int32(idx+1) {
+				return
+			}
+			time.Sleep(time.Millisecond)
+		}
+	}
+	enqueueInOrder(0, k0, v0, nil)
+	enqueueInOrder(1, k1, v1, func(int) error { return injectedErr })
+	enqueueInOrder(2, k2, v2, nil)
+
+	db.cow.writerMu.Unlock()
+	db.cowCombiner.releaseOrHandoff()
+	wg.Wait()
+
+	if results[0] != nil {
+		t.Fatalf("b0 failed: %v", results[0])
+	}
+	if !errors.Is(results[1], injectedErr) {
+		t.Fatalf("b1 err=%v, want %v", results[1], injectedErr)
+	}
+	if results[2] != nil {
+		t.Fatalf("b2 failed: %v", results[2])
+	}
+	if got, err := db.Get(k0); err != nil || !bytes.Equal(got, v0) {
+		t.Fatalf("k0 got=%q err=%v want=%q", got, err, v0)
+	}
+	if got, err := db.Get(k1); err != nil || got != nil {
+		t.Fatalf("k1 persisted despite pre-assign failure: got=%q err=%v", got, err)
+	}
+	if got, err := db.Get(k2); err != nil || !bytes.Equal(got, v2) {
+		t.Fatalf("k2 got=%q err=%v want=%q", got, err, v2)
+	}
+	if err := db.Checkpoint(); err != nil {
+		t.Fatalf("checkpoint: %v", err)
+	}
+}
+
+func TestCOWFlatCombiner_SameKeyWaveRevisionMonotonicity(t *testing.T) {
+	db, backend, owner := openCOWCombinerFixture(t, "", true, backenddb.DurabilityWALOnRelaxed, 4, 1<<30)
+	defer func() {
+		if err := db.Close(); err != nil {
+			t.Fatalf("close db: %v", err)
+		}
+		if s := db.COWMemoryStats(); s.TotalBytes != 0 || s.ExternalLeases != 0 {
+			t.Fatalf("COWBudget leak after Close: TotalBytes=%d ExternalLeases=%d", s.TotalBytes, s.ExternalLeases)
+		}
+		_ = backend.Close()
+	}()
+
+	key := []byte("same-key-wave")
+	db.cow.writerMu.Lock()
+	db.cowCombiner.mu.Lock()
+	db.cowCombiner.active = true
+	db.cowCombiner.mu.Unlock()
+
+	const n = 4
+	var (
+		wg      sync.WaitGroup
+		results [n]error
+	)
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			val := []byte(fmt.Sprintf("v-%d", idx))
+			results[idx] = cowCombinerWriteBatch(db, backend, owner, true, false, nil, nil, [][2][]byte{{key, val}}, nil)
+		}(i)
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			if db.cowCombiner.queued.Load() >= int32(i+1) {
+				break
+			}
+			time.Sleep(time.Millisecond)
+		}
+	}
+	db.cow.writerMu.Unlock()
+	db.cowCombiner.releaseOrHandoff()
+	wg.Wait()
+
+	for i := 0; i < n; i++ {
+		if results[i] != nil {
+			t.Fatalf("batch %d failed: %v", i, results[i])
+		}
+	}
+	got, err := db.Get(key)
+	if err != nil {
+		t.Fatalf("get %s: %v", key, err)
+	}
+	if !bytes.Equal(got, []byte("v-3")) {
+		t.Fatalf("same-key final value got=%q want=%q", got, "v-3")
+	}
+	snap := db.AcquireSnapshot()
+	if snap == nil {
+		t.Fatal("nil snapshot")
+	}
+	defer snap.Close()
+	_, rev, err := snap.GetVersioned(key)
+	if err != nil {
+		t.Fatalf("GetVersioned: %v", err)
+	}
+	if rev == 0 {
+		t.Fatalf("expected non-zero revision for same-key wave write")
+	}
+	if err := db.Checkpoint(); err != nil {
+		t.Fatalf("checkpoint: %v", err)
+	}
+}
+
+func TestCOWFlatCombiner_PanicUnwindNeverFalseAcksFollowers(t *testing.T) {
+	db, backend, owner := openCOWCombinerFixture(t, "", true, backenddb.DurabilityWALOnRelaxed, 4, 1<<30)
+	defer func() {
+		_ = db.Close()
+		if s := db.COWMemoryStats(); s.TotalBytes != 0 || s.ExternalLeases != 0 {
+			t.Fatalf("COWBudget leak after Close: TotalBytes=%d ExternalLeases=%d", s.TotalBytes, s.ExternalLeases)
+		}
+		_ = backend.Close()
+	}()
+
+	db.cowCombiner.onWaveAfterAssignForTest = func(assignedCount int) {
+		if assignedCount >= 2 {
+			panic("injected mid-wave panic after WAL assignment")
+		}
+	}
+
+	db.cow.writerMu.Lock()
+	db.cowCombiner.mu.Lock()
+	db.cowCombiner.active = true
+	db.cowCombiner.mu.Unlock()
+
+	var (
+		wg       sync.WaitGroup
+		results  [3]error
+		panicked atomic.Int32
+	)
+	for i := 0; i < 3; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			defer func() {
+				if recover() != nil {
+					panicked.Add(1)
+				}
+			}()
+			k := []byte(fmt.Sprintf("pn:%d", idx))
+			v := []byte(fmt.Sprintf("pv:%d", idx))
+			results[idx] = cowCombinerWriteBatch(db, backend, owner, true, false, nil, nil, [][2][]byte{{k, v}}, nil)
+		}(i)
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			if db.cowCombiner.queued.Load() >= int32(i+1) {
+				break
+			}
+			time.Sleep(time.Millisecond)
+		}
+	}
+	db.cow.writerMu.Unlock()
+	db.cowCombiner.releaseOrHandoff()
+	wg.Wait()
+
+	if panicked.Load() == 0 {
+		t.Fatal("expected wave leader to panic")
+	}
+	for i := 0; i < 3; i++ {
+		if results[i] == nil && panicked.Load() == 0 {
+			t.Fatalf("batch %d returned nil error during panicked wave", i)
+		}
+	}
+	// Non-panicking followers must receive non-nil error (never false ACK!).
+	for i := 1; i < 3; i++ {
+		if results[i] == nil {
+			t.Fatalf("follower %d received nil error (false ACK) during panicked wave!", i)
+		}
+	}
+	if !db.cowCombiner.poisoned.Load() {
+		t.Fatal("expected combiner to be poisoned after mid-wave panic")
+	}
+	if err := cowCombinerWriteBatch(db, backend, owner, true, false, nil, nil, [][2][]byte{{[]byte("after"), []byte("x")}}, nil); err == nil {
+		t.Fatal("expected subsequent write after panic poison to fail closed")
+	}
+}
+
 func BenchmarkCOWFlatCombiner_Concurrent64(b *testing.B) {
 	for _, tc := range []struct {
 		name       string

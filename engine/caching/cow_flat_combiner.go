@@ -10,10 +10,12 @@ import (
 
 	"treedb.dev/engine/batch"
 	backenddb "treedb.dev/engine/db"
+	"treedb.dev/engine/page"
 	"treedb.dev/internal/durabilitycut"
 	"treedb.dev/internal/memtable"
 	"treedb.dev/internal/node"
 	"treedb.dev/internal/rootpublication"
+	"treedb.dev/internal/transactionowner"
 	"treedb.dev/internal/txnhistory"
 	"treedb.dev/internal/valuelog"
 )
@@ -23,10 +25,10 @@ const (
 	cowFlatCombinerMaxGroupEntries = 4096
 )
 
-// cowCombinerReq represents one eligible raw-KV cow_btree batch waiting on
-// b.db.cow.writerMu flat combining. Pooled via cowCombinerReqPool so contended
-// waves incur no per-request channel or struct allocations; uncontended c=1
-// calls bypass the pool entirely.
+// cowCombinerReq represents one eligible relaxed raw-KV cow_btree batch
+// waiting on b.db.cow.writerMu flat combining. Pooled via cowCombinerReqPool
+// so contended waves incur no per-request channel or struct allocations;
+// uncontended c=1 calls bypass the pool entirely.
 type cowCombinerReq struct {
 	b                  *Batch
 	syncWrite          bool
@@ -93,11 +95,25 @@ func releaseCOWCombinerReq(r *cowCombinerReq) {
 // cowCombinerActiveGroup holds per-wave staging state while the leader holds
 // db.cow.writerMu.Lock(). Storing the active pointer on db.cowCombiner avoids
 // growing cowBatchState and guarantees standalone writes see nil immediately.
+//
+// Lock ownership:
+//   - opGateUnlock (engine/kv commandWALPublicOperationGate.RUnlock) is acquired
+//     at most once across the entire wave on the first public batch and released
+//     after sharedGuard releases and before writerMu unlocks.
+//   - sharedGuard (engine/db CommandWALStagingGuardV1 / commandWALRawPublishMu)
+//     is acquired at most once across the entire wave on the first batch and
+//     held continuously until publishAcceptedWave swaps c.cut and installs all
+//     tickets (or unwinds).
+//   - files, dictionaries, and resources are populated strictly in Step C over
+//     assigned batches [0:assignedCount] so a pre-assignment failure on a later
+//     batch can never leave an orphaned resource targeting a nil prepared shard.
 type cowCombinerActiveGroup struct {
 	cur          *Batch
 	curPrepared  bool
 	curFinalized bool
 	hasPointers  bool
+	opGateUnlock func()
+	sharedGuard  *backenddb.CommandWALStagingGuardV1
 	files        [][]uint32
 	dictionaries [][]uint64
 	resources    []*cowLiveResource
@@ -138,18 +154,53 @@ func (g *cowCombinerActiveGroup) closeUnattachedResources() {
 	}
 }
 
-// cowFlatCombiner coalesces concurrent eligible raw-KV cow_btree commits under
-// a single db.cow.writerMu.Lock() hold so K queued writers execute ONE combined
-// COW shard-cut build and ordered AcceptedTicket installation instead of K.
+// COWCombinerWaveActive reports whether b is currently executing as a member
+// of an active cowFlatCombiner wave owned by owner.
+func (b *Batch) COWCombinerWaveActive(owner *transactionowner.Owner) bool {
+	if b == nil || b.db == nil || b.db.cow == nil || owner == nil || owner != b.db.cow.txnOwner {
+		return false
+	}
+	g := b.db.cowCombiner.activeGroup
+	return g != nil && g.cur == b
+}
+
+// COWCombinerNeedsOperationGate reports whether the active combiner wave has
+// not yet acquired commandWALPublicOperationGate.RLock().
+func (b *Batch) COWCombinerNeedsOperationGate(owner *transactionowner.Owner) bool {
+	if !b.COWCombinerWaveActive(owner) {
+		return false
+	}
+	return b.db.cowCombiner.activeGroup.opGateUnlock == nil
+}
+
+// AttachCOWCombinerOperationGateUnlock transfers release custody of the wave's
+// single commandWALPublicOperationGate.RLock() acquisition to the wave leader.
+func (b *Batch) AttachCOWCombinerOperationGateUnlock(owner *transactionowner.Owner, unlock func()) {
+	if !b.COWCombinerWaveActive(owner) || unlock == nil {
+		return
+	}
+	g := b.db.cowCombiner.activeGroup
+	if g.opGateUnlock != nil {
+		panic("duplicate COW combiner operation gate registration")
+	}
+	g.opGateUnlock = unlock
+}
+
+// cowFlatCombiner coalesces concurrent eligible relaxed raw-KV cow_btree
+// commits under a single db.cow.writerMu.Lock() hold so K queued writers
+// execute ONE combined COW shard-cut build and atomic AcceptedPrefix wave
+// installation instead of K.
 //
 // Lock ordering:
 //   - Caller holds db.writeMu.RLock() on entry and releases it after return.
 //   - fc.mu is a leaf lock (never acquires writerMu, writeMu, or backend locks).
 //   - Leader holds db.cow.writerMu.Lock() across the entire coalesced wave.
-//   - Each batch's commandWALAppend() acquires/releases commandWALRawPublishMu
-//     sequentially; tickets 0..m-2 install as RootNeutral at curVisibleSeq
-//     before releasing guard so concurrent barrier producers cannot open an
-//     AcceptedPrefix LSN gap.
+//   - commandWALPublicOperationGate.RLock() is acquired once on the first
+//     public batch (never recursively!) and released before writerMu.Unlock().
+//   - sharedGuard (commandWALRawPublishMu) is acquired once on the first batch
+//     and held continuously through publishAcceptedWave so concurrent durable
+//     barrier producers cannot interleave an LSN gap and LogicalFrontiers().V
+//     never advances ahead of c.cut.logicalSeq.
 //   - Uncontended c=1 writers acquire writerMu directly with zero heap
 //     allocations and zero channel operations.
 type cowFlatCombiner struct {
@@ -161,6 +212,9 @@ type cowFlatCombiner struct {
 
 	poisoned    atomic.Bool
 	activeGroup *cowCombinerActiveGroup // guarded strictly by db.cow.writerMu
+
+	// Test-only hook invoked after Step B2 assigns LSNs and before Step C swaps c.cut.
+	onWaveAfterAssignForTest func(assignedCount int)
 
 	groups           atomic.Uint64
 	coalescedCommits atomic.Uint64
@@ -221,7 +275,6 @@ func (db *DB) markCOWRecoveryRequired() {
 func (b *Batch) eligibleForCOWFlatCombiner(
 	syncWrite bool,
 	allDeletes bool,
-	durability journalDurability,
 	valueLogEnabled bool,
 	eligibleIdxs []int,
 ) bool {
@@ -240,7 +293,7 @@ func (b *Batch) eligibleForCOWFlatCombiner(
 	if !b.db.disableJournal {
 		return false
 	}
-	if syncWrite || durability == journalDurabilitySync {
+	if syncWrite {
 		// Durable writes must release writerMu promptly after WAL registration
 		// so engine/kv's commandWALGroupCommit (and standalone durable callers)
 		// can coalesce a single physical fsync across all concurrent writers
@@ -251,23 +304,17 @@ func (b *Batch) eligibleForCOWFlatCombiner(
 	if b.db.closing.Load() || b.db.cow.readClosed.Load() || b.db.cowCombiner.poisoned.Load() {
 		return false
 	}
-	if !allDeletes && valueLogEnabled && len(eligibleIdxs) > 0 {
-		// Sync/materialized pointer batches reserve an exclusive lane; keep them
-		// on standalone writerMu so a coalesced wave cannot hold multiple lane
-		// reservations simultaneously.
-		if durability == journalDurabilitySync {
-			return false
-		}
-		_ = syncWrite
-	}
+	_ = allDeletes
+	_ = valueLogEnabled
+	_ = eligibleIdxs
 	return true
 }
 
 // tryCOWFlatCombiner coordinates entry into db.cow.writerMu flat combining.
 //
 // Return states:
-//   - handled == true: this request is completely done (unlockWriteMu and
-//     finishCOWCombinerAfterUnlock have already run). Caller returns err.
+//   - handled == true: this request is completely done (unlockWriteMu has
+//     already run). Caller returns err.
 //   - handled == false, soloLeader == true, writerMuHeld == true: caller owns
 //     both fc.active and db.cow.writerMu.Lock() on the uncontended c=1 path and
 //     must proceed into the standalone loop without re-locking writerMu.
@@ -318,9 +365,6 @@ func (b *Batch) tryCOWFlatCombiner(
 		return false, false, false, nil
 	}
 	unlockWriteMu()
-	if resErr == nil {
-		resErr = b.finishCOWCombinerAfterUnlock(syncWrite)
-	}
 	return true, false, false, resErr
 }
 
@@ -361,27 +405,21 @@ func (b *Batch) runCOWFlatCombinerLeader(
 		return false, true, true, nil
 	}
 
+	// Guarantee the leader's db.writeMu.RLock() releases even if
+	// executeCOWFlatCombinerGroup panics (otherwise db.Close hangs on Lock).
+	leaderCompleted := false
+	defer func() {
+		if !leaderCompleted {
+			unlockWriteMu()
+		}
+	}()
 	b.db.executeCOWFlatCombinerGroup(group)
+	leaderCompleted = true
 	if leaderReq.fallbackStandalone {
 		return false, false, false, nil
 	}
 	unlockWriteMu()
-	resErr := leaderReq.err
-	if resErr == nil {
-		resErr = b.finishCOWCombinerAfterUnlock(syncWrite)
-	}
-	return true, false, false, resErr
-}
-
-func (b *Batch) finishCOWCombinerAfterUnlock(syncWrite bool) error {
-	if syncWrite && b.commandWALAppend == nil {
-		err := b.db.Checkpoint()
-		if err == nil {
-			b.cowState.receipt.SealedLogicalSeq = b.cowState.receipt.LogicalSeq
-		}
-		return err
-	}
-	return nil
+	return true, false, false, leaderReq.err
 }
 
 // cowCombinerGroupPreflight checks whether the entire coalesced batch fits
@@ -480,7 +518,6 @@ func (db *DB) cowCombinerGroupPreflight(group []*cowCombinerReq) bool {
 	}
 	prepScratch := cowPreparationScratchCharge(shards, totalEntries, totalPointers, false)
 	if totalPointers > 0 {
-		// Combined deduplicated file/dict slices and resource slice headroom.
 		prepScratch += memtable.COWAllocationCharge(uint64(totalEntries) * uint64(unsafe.Sizeof(cowLiveResource{})))
 	}
 	cutCharge := cowPreparedCutCharge(shards, len(c.cut.frozen), needsSuccessors)
@@ -569,8 +606,7 @@ func (b *Batch) prepareCOWCombinerPointerPayloads(
 	if allDeletes || !valueLogEnabled || len(eligibleIdxs) == 0 {
 		return nil
 	}
-	allowPointers := b.db.allowValueLogPointers()
-	if !allowPointers {
+	if !b.db.allowValueLogPointers() {
 		return nil
 	}
 	eligibleCount := len(eligibleIdxs)
@@ -640,6 +676,25 @@ func (b *Batch) prepareCOWCombinerPointerPayloads(
 	return nil
 }
 
+// resetCOWCombinerPointerStaging clears pointer metadata on a batch that is
+// falling back standalone (or failed pre-assignment) while preserving op.Value
+// so standalone execution starts from clean inline state.
+func resetCOWCombinerPointerStaging(b *Batch, producers *[]*cowFrameCapture) {
+	for i := range b.entries {
+		if b.entries[i].IsPtr {
+			b.entries[i].IsPtr = false
+			b.entries[i].ValuePtr = page.ValuePtr{}
+		}
+	}
+	if cap := b.cowState.producer; cap != nil {
+		b.cowState.producer = nil
+		*producers = append(*producers, cap)
+	}
+}
+
+// prepareCOWCombinerBatch validates staged entries during Step B2 without
+// mutating activeGroup.files/dictionaries/resources (which are collected
+// strictly in Step C over actually-assigned batches [0:assignedCount]).
 func (b *Batch) prepareCOWCombinerBatch(g *cowCombinerActiveGroup) error {
 	c := b.db.cow
 	if c.prefix != nil && !b.cowState.accepted.Valid() {
@@ -652,8 +707,7 @@ func (b *Batch) prepareCOWCombinerBatch(g *cowCombinerActiveGroup) error {
 	if err := c.ensureTxnJournal(); err != nil {
 		return err
 	}
-	shards := len(c.writers)
-	for index, e := range b.entries {
+	for _, e := range b.entries {
 		switch e.Type {
 		case batch.OpDelete:
 		case batch.OpPut:
@@ -667,32 +721,10 @@ func (b *Batch) prepareCOWCombinerBatch(g *cowCombinerActiveGroup) error {
 			if !ok {
 				return ErrCOWUnsupported
 			}
-			g.ensurePointerSlices(shards)
-			shard := b.shardIdxs[index]
 			if header.Flags&valuelog.FrameFlagCompressed != 0 && header.DictID != 0 {
-				id := memtable.COWResourceID{Kind: cowResourceDictionary, ID: header.DictID}
-				if !c.writers[shard].HasResource(id) && !g.hasDict(shard, header.DictID) {
-					provider, ok := b.db.loadDictStore().(cowDictionaryReadProvider)
-					if !ok {
-						return ErrCOWUnsupported
-					}
-					ownerBytes := memtable.COWAllocationCharge(uint64(unsafe.Sizeof(cowLiveResource{}))) +
-						memtable.COWAllocationCharge(2*uint64(unsafe.Sizeof(uintptr(0))))
-					ownerLease, err := c.budget.AcquireExternal(ownerBytes)
-					if err != nil {
-						return err
-					}
-					resource := &cowLiveResource{id: id, lease: ownerLease, shard: shard}
-					g.addDict(shard, header.DictID, resource)
-					resource.definition, err = provider.PrepareDictionaryReadDefinition(header.DictID, c.readLimits(), c.budget.Limits().MaxResources, c.admitDictionaryRead)
-					if err != nil {
-						return err
-					}
+				if _, ok := b.db.loadDictStore().(cowDictionaryReadProvider); !ok {
+					return ErrCOWUnsupported
 				}
-			}
-			fileResID := memtable.COWResourceID{Kind: cowResourceValueLogFile, ID: uint64(e.ValuePtr.FileID)}
-			if !c.writers[shard].HasResource(fileResID) {
-				g.addFile(shard, e.ValuePtr.FileID)
 			}
 		default:
 			return ErrCOWUnsupported
@@ -726,6 +758,7 @@ func (db *DB) executeCOWFlatCombinerGroup(group []*cowCombinerReq) {
 	writerUnlocked := false
 	leaderReleased := false
 	followersWoken := false
+	waveCompleted := false
 
 	var holdBegan time.Time
 	if valuelog.HotPathStatsCompiledIn {
@@ -766,8 +799,50 @@ func (db *DB) executeCOWFlatCombinerGroup(group []*cowCombinerReq) {
 		mutation     txnMutationOwner
 	)
 	fc.activeGroup = &activeGroup
+	assignedCount := 0
+
+	releaseWaveGates := func() {
+		if activeGroup.sharedGuard != nil {
+			activeGroup.sharedGuard.Release()
+			activeGroup.sharedGuard = nil
+		}
+		if activeGroup.opGateUnlock != nil {
+			unlock := activeGroup.opGateUnlock
+			activeGroup.opGateUnlock = nil
+			unlock()
+		}
+	}
 
 	defer func() {
+		if !waveCompleted {
+			anyAssigned := assignedCount > 0
+			if !anyAssigned {
+				for _, r := range group {
+					if r.b.cowState.receipt.Assigned {
+						anyAssigned = true
+						break
+					}
+				}
+			}
+			if anyAssigned {
+				fc.poisoned.Store(true)
+				db.markCOWRecoveryRequired()
+				if c.prefix != nil {
+					c.prefix.PoisonAccepted(backenddb.ErrRecoveryRequired)
+				}
+				for _, r := range group {
+					if r.b.cowState.receipt.Assigned {
+						r.b.cowState.receipt.Uncertain = true
+					}
+				}
+			}
+			// Never false-ACK an uncommitted follower on panic unwind.
+			for _, r := range group {
+				if !r.fallbackStandalone && r.err == nil {
+					r.err = backenddb.ErrRecoveryRequired
+				}
+			}
+		}
 		if !writerUnlocked {
 			fc.activeGroup = nil
 		}
@@ -790,6 +865,7 @@ func (db *DB) executeCOWFlatCombinerGroup(group []*cowCombinerReq) {
 					producers = append(producers, cap)
 				}
 			}
+			releaseWaveGates()
 		}
 		unlockWriter()
 		releaseLeader()
@@ -823,12 +899,50 @@ func (db *DB) executeCOWFlatCombinerGroup(group []*cowCombinerReq) {
 		for _, r := range group {
 			r.fallbackStandalone = true
 		}
+		waveCompleted = true
 		return
 	}
 
 	curVisibleSeq := c.cut.logicalSeq
-	assignedCount := 0
-	preAssignFailIdx := -1
+	pointerPolicyAtPreflight := db.allowValueLogPointers()
+
+	// Step B1: run all value-log pointer writes BEFORE acquiring sharedGuard
+	// or any CommandWAL LSN so pre-assignment value-log failures leave zero
+	// WAL assignments and zero held backend locks.
+	stepB1Count := len(group)
+	for i, r := range group {
+		bi := r.b
+		var pin inFlightValueLogPin
+		if err := bi.prepareCOWCombinerPointerPayloads(r.allDeletes, r.durability, r.debugPtr, r.valueLogEnabled, r.eligibleIdxs, &pin); err != nil {
+			pin.Release()
+			resetCOWCombinerPointerStaging(bi, &producers)
+			r.err = err
+			stepB1Count = i
+			for k := i + 1; k < len(group); k++ {
+				group[k].fallbackStandalone = true
+			}
+			break
+		}
+		if pin.n > 0 || len(pin.extra) > 0 {
+			inFlightPins = append(inFlightPins, pin)
+		}
+	}
+	if stepB1Count == 0 {
+		waveCompleted = true
+		return
+	}
+	// If value-log hard-cap policy flipped during Step B1, abort cleanly before
+	// assigning any CommandWAL LSN so every batch retries standalone.
+	if db.allowValueLogPointers() != pointerPolicyAtPreflight {
+		fc.fallbacks.Add(uint64(stepB1Count))
+		for k := 0; k < stepB1Count; k++ {
+			resetCOWCombinerPointerStaging(group[k].b, &producers)
+			group[k].fallbackStandalone = true
+		}
+		waveCompleted = true
+		return
+	}
+
 	poisonWave := func(count int, err error) {
 		fc.poisoned.Store(true)
 		db.markCOWRecoveryRequired()
@@ -848,30 +962,20 @@ func (db *DB) executeCOWFlatCombinerGroup(group []*cowCombinerReq) {
 			bk.cowState.inPublication = false
 		}
 		for k := count; k < len(group); k++ {
+			if k < stepB1Count {
+				resetCOWCombinerPointerStaging(group[k].b, &producers)
+			}
 			group[k].fallbackStandalone = true
 		}
+		waveCompleted = true
 	}
 
-	// Step B: sequential per-batch value-log placement + CommandWAL append.
-	for i, r := range group {
+	// Step B2: sequential CommandWAL append under ONE shared opGate.RLock() and
+	// ONE shared CommandWALStagingGuardV1 (commandWALRawPublishMu).
+	// No AcceptedTicket is installed until Step C's atomic cut swap.
+	for i := 0; i < stepB1Count; i++ {
+		r := group[i]
 		bi := r.b
-		var pin inFlightValueLogPin
-		if err := bi.prepareCOWCombinerPointerPayloads(r.allDeletes, r.durability, r.debugPtr, r.valueLogEnabled, r.eligibleIdxs, &pin); err != nil {
-			pin.Release()
-			if cap := bi.cowState.producer; cap != nil {
-				bi.cowState.producer = nil
-				cap.close()
-			}
-			r.err = err
-			preAssignFailIdx = i
-			for k := i + 1; k < len(group); k++ {
-				group[k].fallbackStandalone = true
-			}
-			break
-		}
-		if pin.n > 0 || len(pin.extra) > 0 {
-			inFlightPins = append(inFlightPins, pin)
-		}
 		if db.disableJournal && !bi.commandWALPreparedRevision {
 			if _, hasLegacy := db.prepareEntryRevisionAssignment(bi.entries); hasLegacy {
 				assignLegacyPointEntryRevisions(bi.entries, db.nextEntryRevision())
@@ -913,9 +1017,10 @@ func (db *DB) executeCOWFlatCombinerGroup(group []*cowCombinerReq) {
 				bi.cowState.guard = nil
 			}
 			bi.cowState.inPublication = false
+			resetCOWCombinerPointerStaging(bi, &producers)
 			r.err = appendErr
-			preAssignFailIdx = i
-			for k := i + 1; k < len(group); k++ {
+			for k := i + 1; k < stepB1Count; k++ {
+				resetCOWCombinerPointerStaging(group[k].b, &producers)
 				group[k].fallbackStandalone = true
 			}
 			break
@@ -931,61 +1036,27 @@ func (db *DB) executeCOWFlatCombinerGroup(group []*cowCombinerReq) {
 				bi.cowState.guard = nil
 			}
 			bi.cowState.inPublication = false
+			resetCOWCombinerPointerStaging(bi, &producers)
 			r.err = err
-			preAssignFailIdx = i
-			for k := i + 1; k < len(group); k++ {
+			for k := i + 1; k < stepB1Count; k++ {
+				resetCOWCombinerPointerStaging(group[k].b, &producers)
 				group[k].fallbackStandalone = true
 			}
 			break
 		}
-
 		assignedCount = i + 1
-		if i < len(group)-1 {
-			// Install ticket_i with RootNeutral=false and monotonic Sequence
-			// curVisibleSeq+i+1 BEFORE releasing bi.cowState.guard
-			// (commandWALRawPublishMu) so:
-			//  1. Concurrent durable barrier producers cannot open an LSN gap.
-			//  2. coalesceCoveredTailLocked collapses the entire wave into ONE
-			//     FIFO slot (unlike RootNeutral=true, which is uncoalescable
-			//     and would fill AcceptedPrefix and trigger spurious checkpoints).
-			//  3. Mid-group pre-assignment failures leave an exact {V, C}
-			//     root-coverage endpoint with no anchor frame needed.
-			if bi.cowState.accepted.Valid() {
-				install, installErr := bi.cowState.accepted.BeginInstall(rootpublication.AcceptedDescriptor{
-					Sequence:    curVisibleSeq + uint64(assignedCount),
-					RootNeutral: false,
-				})
-				if installErr != nil {
-					poisonWave(i+1, installErr)
-					return
-				}
-				install.Commit()
-				bi.cowState.accepted = rootpublication.AcceptedTicket{}
-			}
-			if bi.cowState.guard != nil {
-				bi.cowState.guard.Release()
-				bi.cowState.guard = nil
-			}
-		}
 	}
 
 	if assignedCount == 0 {
+		waveCompleted = true
 		return
 	}
 
-	// Select the AcceptedTicket for the single combined cut.
-	// On a normal wave, ticket_{assignedCount-1} is still uninstalled and
-	// installs with combinedCut.publishAccepted at nextSeq = curVisibleSeq+assignedCount.
-	// On a mid-group pre-assignment failure (preAssignFailIdx >= 0), all
-	// ticket_0..ticket_{assignedCount-1} are already installed and coalesced at
-	// {V: curVisibleSeq+assignedCount, C: lastLSN}, so combinedCut swaps in via
-	// publish() matching that exact frontier.
-	var installTicket rootpublication.AcceptedTicket
-	if preAssignFailIdx < 0 {
-		installTicket = group[assignedCount-1].b.cowState.accepted
+	if hook := fc.onWaveAfterAssignForTest; hook != nil {
+		hook(assignedCount)
 	}
 
-	// Step C: build ONE combined COW shard cut for group[0:assignedCount].
+	// Step C: build ONE combined COW shard cut strictly for group[0:assignedCount].
 	shards := len(c.writers)
 	totalEntries := 0
 	totalPointers := 0
@@ -1037,6 +1108,7 @@ func (db *DB) executeCOWFlatCombinerGroup(group []*cowCombinerReq) {
 		combinedGroups[s] = mutations[start : start : start+cnt]
 		start += cnt
 	}
+	// Collect per-shard files/dictionaries/resources STRICTLY from assigned batches.
 	for k := 0; k < assignedCount; k++ {
 		bk := group[k].b
 		for idx, e := range bk.entries {
@@ -1052,6 +1124,40 @@ func (db *DB) executeCOWFlatCombinerGroup(group []*cowCombinerReq) {
 				if e.IsPtr {
 					m.Flags = node.FlagPointer
 					m.Value = nil
+					header, ok := bk.cowState.producer.frame(e.ValuePtr)
+					if !ok {
+						poisonWave(assignedCount, ErrCOWUnsupported)
+						return
+					}
+					activeGroup.ensurePointerSlices(shards)
+					if header.Flags&valuelog.FrameFlagCompressed != 0 && header.DictID != 0 {
+						id := memtable.COWResourceID{Kind: cowResourceDictionary, ID: header.DictID}
+						if !c.writers[s].HasResource(id) && !activeGroup.hasDict(s, header.DictID) {
+							provider, ok := db.loadDictStore().(cowDictionaryReadProvider)
+							if !ok {
+								poisonWave(assignedCount, ErrCOWUnsupported)
+								return
+							}
+							ownerBytes := memtable.COWAllocationCharge(uint64(unsafe.Sizeof(cowLiveResource{}))) +
+								memtable.COWAllocationCharge(2*uint64(unsafe.Sizeof(uintptr(0))))
+							ownerLease, leaseErr := c.budget.AcquireExternal(ownerBytes)
+							if leaseErr != nil {
+								poisonWave(assignedCount, leaseErr)
+								return
+							}
+							resource := &cowLiveResource{id: id, lease: ownerLease, shard: s}
+							activeGroup.addDict(s, header.DictID, resource)
+							resource.definition, leaseErr = provider.PrepareDictionaryReadDefinition(header.DictID, c.readLimits(), c.budget.Limits().MaxResources, c.admitDictionaryRead)
+							if leaseErr != nil {
+								poisonWave(assignedCount, leaseErr)
+								return
+							}
+						}
+					}
+					fileResID := memtable.COWResourceID{Kind: cowResourceValueLogFile, ID: uint64(e.ValuePtr.FileID)}
+					if !c.writers[s].HasResource(fileResID) {
+						activeGroup.addFile(s, e.ValuePtr.FileID)
+					}
 				}
 			default:
 				poisonWave(assignedCount, ErrCOWUnsupported)
@@ -1148,6 +1254,12 @@ func (db *DB) executeCOWFlatCombinerGroup(group []*cowCombinerReq) {
 
 	_ = durabilitycut.EmitBasic(durabilitycut.BeforeCOWCutSwap, durabilitycut.ResourceAuxiliary, db.dir)
 
+	var stackTickets [cowFlatCombinerMaxGroup]rootpublication.AcceptedTicket
+	tickets := stackTickets[:assignedCount]
+	for k := 0; k < assignedCount; k++ {
+		tickets[k] = group[k].b.cowState.accepted
+	}
+
 	nextSeq := curVisibleSeq + uint64(assignedCount)
 	combinedCut.next.logicalSeq = nextSeq
 	if mutation.Valid() {
@@ -1161,7 +1273,7 @@ func (db *DB) executeCOWFlatCombinerGroup(group []*cowCombinerReq) {
 		admission.ObserveSummary(group[k].b.mvccSummary)
 	}
 	var publishErr error
-	oldCut, _, publishErr = combinedCut.publishAccepted(installTicket)
+	oldCut, publishErr = combinedCut.publishAcceptedWave(tickets, curVisibleSeq)
 	if publishErr != nil {
 		admission.Abort()
 		poisonWave(assignedCount, publishErr)
@@ -1189,14 +1301,12 @@ func (db *DB) executeCOWFlatCombinerGroup(group []*cowCombinerReq) {
 			producers = append(producers, cap)
 		}
 	}
-	if last := group[assignedCount-1].b; last.cowState.guard != nil {
-		last.cowState.guard.Release()
-		last.cowState.guard = nil
-	}
+	waveCompleted = true
 
-	// Clear activeGroup BEFORE releasing writerMu / handing off leadership so
-	// the promoted next leader owns fc.activeGroup exclusively.
+	// Clear activeGroup and release shared backend/public gates BEFORE releasing
+	// writerMu / handing off leadership so the next leader owns them exclusively.
 	fc.activeGroup = nil
+	releaseWaveGates()
 	unlockWriter()
 	releaseLeader()
 

@@ -1436,6 +1436,96 @@ func (p *cowPreparedCut) publishAccepted(ticket rootpublication.AcceptedTicket) 
 	}
 	return nil, returnCustody, nil
 }
+
+// publishAcceptedWave atomically swaps p.next into c.cut AND installs all
+// tickets[0..len-1] sequentially under c.cutMu.Lock() so LogicalFrontiers().V
+// never advances ahead of c.cut.logicalSeq and coalesceCoveredTailLocked
+// collapses the entire wave into a single FIFO slot. Caller holds writerMu and
+// the wave's shared CommandWALStagingGuardV1 (commandWALRawPublishMu).
+func (p *cowPreparedCut) publishAcceptedWave(tickets []rootpublication.AcceptedTicket, startSeq uint64) (*cowReadCut, error) {
+	if p.consumed {
+		panic("consumed COW cut")
+	}
+	c := p.cache
+	// Validate ticket_0 before publishing any shard root or swapping c.cut so
+	// an invalid initial ticket leaves c.cut completely untouched.
+	var firstInstall rootpublication.AcceptedInstall
+	hasTickets := len(tickets) > 0 && tickets[0].Valid()
+	firstCommitted := false
+	if hasTickets {
+		var err error
+		firstInstall, err = tickets[0].BeginInstall(rootpublication.AcceptedDescriptor{
+			Sequence:    startSeq + 1,
+			RootNeutral: false,
+		})
+		if err != nil {
+			return nil, err
+		}
+		defer func() {
+			if !firstCommitted {
+				firstInstall.Abort()
+			}
+		}()
+	}
+	for _, s := range p.prepared {
+		if s != nil {
+			s.Publish()
+		}
+	}
+	for i := range p.successors {
+		if p.successors[i].writer != nil {
+			if c.successors[i].writer != nil {
+				panic("duplicate raw rollover successor")
+			}
+			c.successors[i] = p.successors[i]
+			p.successors[i] = cowRawSuccessor{}
+		}
+	}
+	c.publications.Add(1)
+	c.cutMu.Lock()
+	old := c.cut
+	if p.opening != old {
+		c.cutMu.Unlock()
+		panic("COW opening cut changed")
+	}
+	c.cut = p.next
+	var waveErr error
+	if hasTickets {
+		firstInstall.Commit()
+		firstCommitted = true
+		for i := 1; i < len(tickets); i++ {
+			if !tickets[i].Valid() {
+				continue
+			}
+			install, err := tickets[i].BeginInstall(rootpublication.AcceptedDescriptor{
+				Sequence:    startSeq + uint64(i+1),
+				RootNeutral: false,
+			})
+			if err != nil {
+				waveErr = err
+				break
+			}
+			install.Commit()
+		}
+	}
+	c.activeCuts.Add(1)
+	p.next.refs.Store(1)
+	c.liveCut.Store(p.next)
+	p.opening = nil
+	last := old.refs.Add(-2) == 0
+	c.cutMu.Unlock()
+	p.consumed = true
+	if waveErr != nil {
+		if last {
+			return old, waveErr
+		}
+		return nil, waveErr
+	}
+	if last {
+		return old, nil
+	}
+	return nil, nil
+}
 func (c *cowCache) beginRead() bool {
 	return c.beginReadStripe(0)
 }

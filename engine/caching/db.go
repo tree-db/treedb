@@ -46093,10 +46093,16 @@ func (b *Batch) writeRegularLocked(syncWrite bool, unlockWriteMu func(), release
 		if valuelog.HotPathStatsCompiledIn {
 			leaseWaitStart = time.Now()
 		}
+		soloCombinerLeader := false
+		writerMuHeld := false
 		defer func() {
 			if b.cowState.guard != nil {
 				b.cowState.guard.Release()
 				b.cowState.guard = nil
+			}
+			if soloCombinerLeader {
+				soloCombinerLeader = false
+				b.db.cowCombiner.releaseOrHandoff()
 			}
 		}()
 
@@ -46107,9 +46113,7 @@ func (b *Batch) writeRegularLocked(syncWrite bool, unlockWriteMu func(), release
 			lastPressureSealed   rootpublication.LogicalFrontiers
 		)
 		pressureRolloverUsed := false
-		soloCombinerLeader := false
-		writerMuHeld := false
-		if b.eligibleForCOWFlatCombiner(syncWrite, cowAllDeletes, cowDurability, cowValueLogEnabled, cowEligibleIdxs) {
+		if b.eligibleForCOWFlatCombiner(syncWrite, cowAllDeletes, cowValueLogEnabled, cowEligibleIdxs) {
 			handled, soloLeader, held, err := b.tryCOWFlatCombiner(
 				syncWrite,
 				cowAllDeletes,

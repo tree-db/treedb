@@ -346,3 +346,150 @@ func TestAcceptedNoWALRootCustodyCoalescesAndGuardsSparseObligations(t *testing.
 		})
 	}
 }
+
+func TestAcceptedPrefixCoalescesPreOrderedWaveAndRespectsStopGuards(t *testing.T) {
+	const capacity = 16
+	const waveSize = 6
+	newCoord := func(t *testing.T) *Coordinator {
+		t.Helper()
+		c, err := New(Options{StartupSynchronous: true, Publisher: PublisherFunc(func(context.Context, *PreparedRootCandidate) PublishResult {
+			return PublishResult{Outcome: PublishSucceeded}
+		})})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			stopClean(t, c)
+		})
+		if err = c.ConfigureAcceptedPrefix(capacity, LogicalFrontiers{}); err != nil {
+			t.Fatal(err)
+		}
+		return c
+	}
+	installWave := func(t *testing.T, c *Coordinator, seq, lsn *uint64, m int) {
+		t.Helper()
+		tickets := make([]AcceptedTicket, m)
+		for i := 0; i < m; i++ {
+			tk, err := c.ReserveAccepted(false)
+			if err != nil {
+				t.Fatalf("ReserveAccepted wave[%d]: %v", i, err)
+			}
+			tickets[i] = tk
+		}
+		for i := 0; i < m; i++ {
+			(*lsn)++
+			if err := tickets[i].RecordAssigned(*lsn, nil, false); err != nil {
+				t.Fatalf("RecordAssigned wave[%d]: %v", i, err)
+			}
+		}
+		for i := 0; i < m; i++ {
+			(*seq)++
+			install, err := tickets[i].BeginInstall(AcceptedDescriptor{
+				Sequence:    *seq,
+				RootNeutral: false,
+			})
+			if err != nil {
+				t.Fatalf("BeginInstall wave[%d]: %v", i, err)
+			}
+			install.Commit()
+		}
+	}
+
+	t.Run("RepeatedWavesRestoreFullCapacity", func(t *testing.T) {
+		c := newCoord(t)
+		defer c.CloseAccepted()
+		var seq, lsn uint64
+		for wave := 0; wave < 16; wave++ {
+			installWave(t, c, &seq, &lsn, waveSize)
+			if c.accepted.count != 1 || c.accepted.freeCount != capacity-1 {
+				t.Fatalf("wave %d: count=%d freeCount=%d, want 1/%d", wave, c.accepted.count, c.accepted.freeCount, capacity-1)
+			}
+		}
+		f := c.LogicalFrontiers()
+		if f.V != seq || f.C != lsn {
+			t.Fatalf("frontiers=%+v, want V=%d C=%d", f, seq, lsn)
+		}
+	})
+
+	t.Run("StopsAtBoundary", func(t *testing.T) {
+		c := newCoord(t)
+		defer c.CloseAccepted()
+		var seq, lsn uint64
+		installWave(t, c, &seq, &lsn, 3)
+		through := SealedPrefix{LogicalSequence: seq, CanonicalLSN: lsn}
+		if err := c.MarkAcceptedBoundary(through); err != nil {
+			t.Fatal(err)
+		}
+		installWave(t, c, &seq, &lsn, waveSize)
+		if c.accepted.count != 2 || c.accepted.freeCount != capacity-2 {
+			t.Fatalf("after boundary wave: count=%d freeCount=%d, want 2/%d", c.accepted.count, c.accepted.freeCount, capacity-2)
+		}
+	})
+
+	t.Run("StopsAtCustodyEntry", func(t *testing.T) {
+		c := newCoord(t)
+		defer c.CloseAccepted()
+		var seq, lsn uint64
+		tk, err := c.ReserveAccepted(false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		lsn++
+		if err = tk.RecordAssigned(lsn, nil, false); err != nil {
+			t.Fatal(err)
+		}
+		seq++
+		custody := &prefixOriginalCustody{release: func() error { return nil }}
+		if err = tk.InstallAccepted(AcceptedDescriptor{
+			Sequence:    seq,
+			Custody:     custody,
+			Projections: []ParticipantProjection{{Domain: 1}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		installWave(t, c, &seq, &lsn, waveSize)
+		if c.accepted.count != 2 || c.accepted.freeCount != capacity-2 {
+			t.Fatalf("after custody wave: count=%d freeCount=%d, want 2/%d", c.accepted.count, c.accepted.freeCount, capacity-2)
+		}
+	})
+
+	t.Run("StopsAtActiveCut", func(t *testing.T) {
+		c := newCoord(t)
+		defer c.CloseAccepted()
+		var seq, lsn uint64
+		installWave(t, c, &seq, &lsn, 3)
+		through := SealedPrefix{LogicalSequence: seq, CanonicalLSN: lsn}
+		if err := c.MarkAcceptedBoundary(through); err != nil {
+			t.Fatal(err)
+		}
+		cut, err := c.CaptureAcceptedCut(through, LogicalRootSet{Raw: new(int)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		installWave(t, c, &seq, &lsn, waveSize)
+		if c.accepted.count != 2 || c.accepted.freeCount != capacity-2 {
+			t.Fatalf("after activeCut wave: count=%d freeCount=%d, want 2/%d", c.accepted.count, c.accepted.freeCount, capacity-2)
+		}
+		// Unmark/complete cut via a valid seal so CloseAccepted succeeds cleanly.
+		builder, err := c.AcquireBuilder(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		accepted, err := c.EnqueueBuiltAcceptedCut(prefixPhysicalCandidate(t, 1, through.CanonicalLSN), builder, cut)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err = cut.CompleteHandoff(accepted.SealReceipt()); err != nil {
+			t.Fatal(err)
+		}
+		if err = accepted.SealReceipt().Wait(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		if err = c.WaitAccepted(context.Background(), through); err != nil {
+			t.Fatal(err)
+		}
+		if c.accepted.count != 1 || c.accepted.freeCount != capacity-1 {
+			t.Fatalf("after cut retire: count=%d freeCount=%d, want 1/%d", c.accepted.count, c.accepted.freeCount, capacity-1)
+		}
+	})
+}

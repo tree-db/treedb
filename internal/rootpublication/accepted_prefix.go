@@ -617,13 +617,23 @@ func (p *acceptedPrefixState) coalesceCoveredTailLocked(slot int, e *acceptedEnt
 	if p.count < 2 || p.order[(p.head+p.count-1)%len(p.order)] != slot || !rootCoverageEntry(e) {
 		return
 	}
-	previous := &p.entries[p.order[(p.head+p.count-2)%len(p.order)]]
-	if !rootCoverageEntry(previous) || (previous.receipt.CanonicalLSN == 0) != (e.receipt.CanonicalLSN == 0) || (p.activeCut != 0 && p.count-2 < p.cutCount) {
-		return
+	// Pre-ordered waves (cowFlatCombiner) call RecordAssigned for b_0..b_{m-1}
+	// before BeginInstall..Commit. Interior commits b_0..b_{m-2} are not at the
+	// tail and leave the FIFO untouched; when b_{m-1} commits at the tail, walk
+	// backward so the entire contiguous unguarded root-covered run collapses
+	// into one slot without changing boundary, custody, or activeCut guards.
+	for p.count >= 2 {
+		tailIdx := (p.head + p.count - 1) % len(p.order)
+		tailSlot := p.order[tailIdx]
+		tail := &p.entries[tailSlot]
+		previous := &p.entries[p.order[(p.head+p.count-2)%len(p.order)]]
+		if !rootCoverageEntry(previous) || (previous.receipt.CanonicalLSN == 0) != (tail.receipt.CanonicalLSN == 0) || (p.activeCut != 0 && p.count-2 < p.cutCount) {
+			return
+		}
+		previous.descriptor, previous.receipt = tail.descriptor, tail.receipt
+		p.count--
+		p.recycleLocked(tailSlot, tail)
 	}
-	previous.descriptor, previous.receipt = e.descriptor, e.receipt
-	p.count--
-	p.recycleLocked(slot, e)
 }
 
 func rootCoverageEntry(e *acceptedEntry) bool {

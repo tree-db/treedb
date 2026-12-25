@@ -871,6 +871,11 @@ func (b *Batch) COWAppendGuard() *backenddb.CommandWALStagingGuardV1 {
 	if b == nil || b.cowState == nil || !b.cowState.trustedAppend {
 		return nil
 	}
+	if b.db != nil {
+		if g := b.db.cowCombiner.activeGroup; g != nil && g.cur == b && g.sharedGuard != nil {
+			return g.sharedGuard
+		}
+	}
 	return b.cowState.guard
 }
 
@@ -940,6 +945,21 @@ func (b *Batch) AcquireCOWAppendGuard(owner *transactionowner.Owner) error {
 	})
 	if !ok {
 		return ErrCOWUnsupported
+	}
+	if g := b.db.cowCombiner.activeGroup; g != nil && g.cur == b {
+		if g.sharedGuard != nil {
+			return provider.PreflightPrivateCOWCommand(owner)
+		}
+		guard, err := provider.LockPrivateCOWStagingGuard(owner)
+		if err != nil {
+			return err
+		}
+		if err = provider.PreflightPrivateCOWCommand(owner); err != nil {
+			guard.Release()
+			return err
+		}
+		g.sharedGuard = guard
+		return nil
 	}
 	guard, err := provider.LockPrivateCOWStagingGuard(owner)
 	if err != nil {

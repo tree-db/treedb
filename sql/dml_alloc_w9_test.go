@@ -197,26 +197,37 @@ func TestW9_1434_EvalMultiDMLJoinWithRCLock_AllLockedAndRefreshParity(t *testing
 		t.Fatalf("holder INSERT 99: %v", err)
 	}
 
-	waiterStarted := make(chan struct{})
+	// Deterministically synchronize on txWaiter finishing its initial join
+	// evaluation (capturing initial snapshot without id=99) and entering
+	// lockTracker.lockIDsSorted before committing txHolder.
+	initialJoinDone := make(chan struct{})
+	var hookOnce sync.Once
+	hookFn := func() {
+		hookOnce.Do(func() { close(initialJoinDone) })
+	}
+	testBeforeMultiDMLRCLock.Store(&hookFn)
+	defer testBeforeMultiDMLRCLock.Store(nil)
+
 	done := make(chan error, 1)
 	go func() {
-		close(waiterStarted)
 		// Non-inc SET expression forces evalMultiDMLJoinWithRCLock (not RC delta rebase).
 		_, err := txWaiter.ExecContext(ctx, `UPDATE accounts SET balance = v.target FROM (VALUES (5, 7777), (99, 8888)) AS v(id, target) WHERE accounts.id = v.id`)
 		done <- err
 	}()
-	<-waiterStarted
-	// Confirm txWaiter has evaluated its initial join and blocked on txHolder's lock on id=5
-	// before committing txHolder (matches sql/update_rc_locking_test.go handshake).
 	select {
+	case <-initialJoinDone:
 	case err := <-done:
 		_ = txHolder.Rollback()
 		_ = txWaiter.Rollback()
-		t.Fatalf("waiter UPDATE did not block on holder row lock: err=%v", err)
-	case <-time.After(100 * time.Millisecond):
+		t.Fatalf("waiter UPDATE finished before entering lock acquisition: err=%v", err)
+	case <-time.After(10 * time.Second):
+		_ = txHolder.Rollback()
+		_ = txWaiter.Rollback()
+		t.Fatalf("timed out waiting for waiter UPDATE to complete initial join")
 	}
 
-	// Commit holder so waiter wakes, refreshes snapshot, and retries join restricted to origCandSet={5}.
+	// Commit holder so waiter refreshes its snapshot on id=5 (updated +500 by holder)
+	// and retries join restricted to origCandSet={5}, excluding newly committed id=99.
 	if err := txHolder.Commit(); err != nil {
 		_ = txWaiter.Rollback()
 		t.Fatalf("Commit holder: %v", err)

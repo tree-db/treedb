@@ -4291,9 +4291,10 @@ func patchDocBytesForTxWithMatProj(
 		sp := templateV1PatchSlicePool.Get().(*[]collections.TemplateV1FieldPatch)
 		patches, err := buildTemplateV1PatchesInto((*sp)[:0], activeOps)
 		if err != nil {
-			clear(patches)
-			if cap(patches) <= 32 {
-				*sp = patches[:0]
+			buf := *sp
+			clear(buf[:cap(buf)])
+			if cap(buf) <= 32 {
+				*sp = buf[:0]
 				templateV1PatchSlicePool.Put(sp)
 			}
 			return nil, nil, false, err
@@ -4605,6 +4606,11 @@ func filterMultiDMLJoinResult(joinRes *multiDMLJoinResult, allowed map[string]st
 	}
 }
 
+// testBeforeMultiDMLRCLock is an optional package-internal test hook invoked
+// in evalMultiDMLJoinWithRCLock immediately after the initial join snapshot is
+// evaluated and right before lockTracker.lockIDsSorted acquires row locks.
+var testBeforeMultiDMLRCLock atomic.Pointer[func()]
+
 func evalMultiDMLJoinWithRCLock(
 	ctx context.Context,
 	mgr *collections.CollectionManager,
@@ -4683,6 +4689,9 @@ func evalMultiDMLJoinWithRCLock(
 		// sorted bytes.Compare lock acquisition.
 		if lockTracker.len() > 0 {
 			lockTracker.restoreAll()
+		}
+		if hook := testBeforeMultiDMLRCLock.Load(); hook != nil {
+			(*hook)()
 		}
 		_, anyRefreshed, err := lockTracker.lockIDsSorted(ctx, joinRes.matchedIDs)
 		if err != nil {

@@ -53,8 +53,10 @@ var LeafPageReadCacheEntries = defaultLeafPageReadCacheEntries
 type LeafPageReadCacheWriteAdmissionPolicy uint8
 
 const (
-	// LeafPageReadCacheWriteAdmissionImmediate preserves the historical behavior:
-	// every valid write-side outer-leaf append is copied into the read cache.
+	// LeafPageReadCacheWriteAdmissionImmediate populates the read cache on
+	// write-side outer-leaf appends using non-blocking TryLock() on cache buckets
+	// and slots (skipping on contention and recording writeAdmissionLockSkips) so
+	// zero-copy LeafPageViewLease holders cannot deadlock with colliding writes.
 	LeafPageReadCacheWriteAdmissionImmediate LeafPageReadCacheWriteAdmissionPolicy = iota
 	// LeafPageReadCacheWriteAdmissionAdaptive is a write-heavy policy that
 	// warms a bounded prefix of the cache, samples cold write streams, re-admits

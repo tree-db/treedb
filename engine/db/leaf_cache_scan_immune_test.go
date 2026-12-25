@@ -143,8 +143,6 @@ func TestLeafPageReadCache_IteratorScansDoNotEvictHotPointLeaves(t *testing.T) {
 	cache.clearAndReleaseBacking()
 
 	hotStep := keyCount / hotTarget
-	hotKeys := make([]leafPageReadCacheKey, 0, hotTarget)
-	seen := make(map[leafPageReadCacheKey]struct{}, hotTarget)
 	// Point-read each hot key twice so second-touch admission caches all 32.
 	for i := 0; i < hotTarget; i++ {
 		k := keys[i*hotStep]
@@ -154,13 +152,8 @@ func TestLeafPageReadCache_IteratorScansDoNotEvictHotPointLeaves(t *testing.T) {
 				t.Fatalf("warm Get(%q) pass=%d: len=%d err=%v", k, pass, len(v), err)
 			}
 		}
-		for _, ck := range snapshotLeafCacheKeysLocked(cache) {
-			if _, ok := seen[ck]; !ok {
-				seen[ck] = struct{}{}
-				hotKeys = append(hotKeys, ck)
-			}
-		}
 	}
+	hotKeys := snapshotLeafCacheKeysLocked(cache)
 	if len(hotKeys) < hotTarget/2 {
 		t.Fatalf("expected at least %d distinct hot leaves admitted, got %d (stats=%+v)", hotTarget/2, len(hotKeys), cache.stats())
 	}
@@ -266,7 +259,6 @@ func TestLeafPageReadCache_IteratorScansDoNotEvictHotPointLeaves(t *testing.T) {
 	if postMissStats := cache.stats(); postMissStats.Misses != postHitStats.Misses {
 		t.Errorf("cold peek modified Misses (%d -> %d), want unchanged", postHitStats.Misses, postMissStats.Misses)
 	}
-	_ = context.Background()
 }
 
 type noopLeafPageFallbackReader struct {
@@ -357,6 +349,11 @@ func TestLeafPageReadCache_ZeroCopyViewImmediateNoDeadlock(t *testing.T) {
 
 func openAgedPackTestDB(t *testing.T, goal CompressionGoal) (*DB, *rewriteWriter, string) {
 	t.Helper()
+	return openAgedPackTestDBWithValueLog(t, ValueLogOptions{CompressionGoal: goal})
+}
+
+func openAgedPackTestDBWithValueLog(t *testing.T, vlogOpts ValueLogOptions) (*DB, *rewriteWriter, string) {
+	t.Helper()
 	dir := t.TempDir()
 	db, err := Open(Options{
 		Dir:                        dir,
@@ -366,9 +363,7 @@ func openAgedPackTestDB(t *testing.T, goal CompressionGoal) (*DB, *rewriteWriter
 		LeafPrefixCompression:      true,
 		IndexColumnarLeaves:        true,
 		IndexPackedValuePtr:        true,
-		ValueLog: ValueLogOptions{
-			CompressionGoal: goal,
-		},
+		ValueLog:                   vlogOpts,
 	})
 	if err != nil {
 		t.Fatalf("Open: %v", err)
@@ -427,6 +422,30 @@ func TestLeafGenerationPack_AgedMultiGenPromotesToColdCompact(t *testing.T) {
 		}
 		if stats.CompressionCounters.WinnerCodec != "zstd_default" {
 			t.Fatalf("fresh multi-gen WinnerCodec=%q, want %q", stats.CompressionCounters.WinnerCodec, "zstd_default")
+		}
+	})
+
+	t.Run("aged_multi_gen_promotes_to_cold_better_goal_auto", func(t *testing.T) {
+		db, leafLog, dir := openAgedPackTestDBWithValueLog(t, ValueLogOptions{
+			CompressionGoal: CompressionGoalAuto,
+			Compression:     ValueLogCompressionBlock,
+			BlockCodec:      ValueLogBlockZSTD,
+		})
+		gen1, gen2 := sealTwoMinLZLeafGenerations(t, db, leafLog, dir)
+		for i := 0; i < 65; i++ {
+			advanceLeafGenerationPackDurableRootHorizon(t, db, "age-commit")
+		}
+
+		stats, err := db.LeafGenerationPack(context.Background(), LeafGenerationPackOptions{
+			GenerationIDs: []uint64{gen1, gen2},
+			Force:         true,
+			Sync:          true,
+		})
+		if err != nil {
+			t.Fatalf("LeafGenerationPack aged GoalAuto: %v", err)
+		}
+		if stats.CompressionCounters.WinnerCodec != "zstd_better" {
+			t.Fatalf("GoalAuto aged multi-gen WinnerCodec=%q, want %q", stats.CompressionCounters.WinnerCodec, "zstd_better")
 		}
 	})
 

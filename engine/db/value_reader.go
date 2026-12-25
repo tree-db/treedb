@@ -35,8 +35,26 @@ type readChecksumCapability interface {
 
 // valueReader resolves value-log pointers for tree lookups/iterators.
 type valueReader struct {
-	vlogs         tree.ValueLogReader
-	leafPageCache *leafPageReadCache
+	vlogs                tree.ValueLogReader
+	leafPageCache        *leafPageReadCache
+	admitReadAheadMisses bool
+}
+
+func withReadAheadCacheAdmission(reader tree.ValueLogReader) tree.ValueLogReader {
+	switch r := reader.(type) {
+	case valueReader:
+		r.admitReadAheadMisses = true
+		return r
+	case *valueReader:
+		if r == nil {
+			return reader
+		}
+		cp := *r
+		cp.admitReadAheadMisses = true
+		return &cp
+	default:
+		return reader
+	}
 }
 
 type uncheckedLeafPageBatchScratch struct {
@@ -177,8 +195,9 @@ func (r valueReader) readLeafLogPageUnsafeToWithStateAndWindow(ptr page.LeafLogP
 }
 
 type leafLogReadAheadSession struct {
-	reader valueReader
-	win    valuelog.ReadAheadWindow
+	reader      valueReader
+	win         valuelog.ReadAheadWindow
+	admitOnMiss bool
 }
 
 var leafLogReadAheadSessionPool = sync.Pool{
@@ -190,6 +209,7 @@ var leafLogReadAheadSessionPool = sync.Pool{
 func (r valueReader) NewLeafLogReadAheadSession() tree.LeafLogReadAheadSession {
 	s := leafLogReadAheadSessionPool.Get().(*leafLogReadAheadSession)
 	s.reader = r
+	s.admitOnMiss = r.admitReadAheadMisses
 	s.win.Reset()
 	if _, ok := r.vlogs.(snapshotLogs); ok {
 		s.win.EnableSnapshotFrameReuse()
@@ -198,7 +218,7 @@ func (r valueReader) NewLeafLogReadAheadSession() tree.LeafLogReadAheadSession {
 }
 
 func (s *leafLogReadAheadSession) ReadLeafLogPageUnsafeToWithState(ptr page.LeafLogPtr, dst []byte) ([]byte, bool, tree.LeafLogPageReadState, error) {
-	return s.reader.readLeafLogPageUnsafeToWithStateAndWindow(ptr, dst, &s.win, false)
+	return s.reader.readLeafLogPageUnsafeToWithStateAndWindow(ptr, dst, &s.win, s.admitOnMiss)
 }
 
 func (s *leafLogReadAheadSession) Close() {
@@ -206,6 +226,7 @@ func (s *leafLogReadAheadSession) Close() {
 		return
 	}
 	s.reader = valueReader{}
+	s.admitOnMiss = false
 	s.win.Reset()
 	leafLogReadAheadSessionPool.Put(s)
 }

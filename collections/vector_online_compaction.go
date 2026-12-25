@@ -69,20 +69,25 @@ func (c *Collection) CompactVectorIndex(ctx context.Context, indexName string) (
 }
 
 func (c *Collection) compactVectorIndexIfAutoMaintainDue(ctx context.Context, indexName string) (bool, error) {
+	rebuilt, _, err := c.compactVectorIndexIfAutoMaintainDueDetailed(ctx, indexName)
+	return rebuilt, err
+}
+
+func (c *Collection) compactVectorIndexIfAutoMaintainDueDetailed(ctx context.Context, indexName string) (rebuilt bool, deferredInFlight bool, err error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	if err := ctx.Err(); err != nil {
-		return false, err
+		return false, false, err
 	}
 	if c == nil {
-		return false, errCollectionNil
+		return false, false, errCollectionNil
 	}
 	if c.db == nil {
-		return false, errCollectionDBNil
+		return false, false, errCollectionDBNil
 	}
 	if _, inFlight := c.inspectOnlineVectorAutoCompactState(indexName); inFlight {
-		return false, nil
+		return false, true, nil
 	}
 	var (
 		retrigger   bool
@@ -96,16 +101,16 @@ func (c *Collection) compactVectorIndexIfAutoMaintainDue(ctx context.Context, in
 	}()
 	releaseCompact, err := cs.acquireCompact(ctx)
 	if err != nil {
-		return false, err
+		return false, false, err
 	}
 	defer releaseCompact()
 
 	// Recheck eligibility after acquiring compaction ownership so a concurrent
 	// maybeTriggerAutoCompaction that just finished does not trigger a second
 	// redundant rebuild.
-	due, _, _, err := c.vectorIndexesMeetingMaintenancePolicy(ctx)
+	due, _, hasInFlight, err := c.vectorIndexesMeetingMaintenancePolicy(ctx)
 	if err != nil {
-		return false, err
+		return false, false, err
 	}
 	stillDue := false
 	for _, name := range due {
@@ -115,18 +120,18 @@ func (c *Collection) compactVectorIndexIfAutoMaintainDue(ctx context.Context, in
 		}
 	}
 	if !stillDue {
-		return false, nil
+		return false, hasInFlight, nil
 	}
 	// Coordinate per-index ownership with maybeTriggerAutoCompaction so online
 	// writes arriving during this rebuild coalesce instead of queuing a
 	// duplicate background CompactVectorIndex behind cs.compactSem.
 	def, defErr := c.declaredVectorIndexDefinition(indexName)
 	if defErr != nil {
-		return false, defErr
+		return false, false, defErr
 	}
 	st := cs.getOrCreate(def)
 	if !st.compacting.CompareAndSwap(false, true) {
-		return false, nil
+		return false, true, nil
 	}
 	st.pendingCompaction.Store(false)
 	defer func() {
@@ -147,9 +152,9 @@ func (c *Collection) compactVectorIndexIfAutoMaintainDue(ctx context.Context, in
 	}()
 
 	if _, err := c.compactVectorIndexHoldingLock(ctx, cs, indexName, time.Now()); err != nil {
-		return false, err
+		return false, false, err
 	}
-	return true, nil
+	return true, false, nil
 }
 
 func (c *Collection) compactOnlineVectorIndexIfNeeded(ctx context.Context, cs *onlineVectorCollectionState, st *onlineVectorIndexState) error {

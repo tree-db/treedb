@@ -5182,3 +5182,153 @@ func TestBgStorageMaintain_L0BufferFlushRespectsDeadlineUnderExclusiveVectorAdmi
 		t.Fatalf("expected buffered row to remain queued and flush after admission release, got %+v", res)
 	}
 }
+
+func TestBgStorageMaintain_TransientVectorDeferAndStaleCleanupProofYieldsBounded(t *testing.T) {
+	if !isBenignCollectionAutoMaintainError(backenddb.ErrDurableWALCleanupProofStale) {
+		t.Fatal("expected ErrDurableWALCleanupProofStale to be classified as benign auto-maintain error")
+	}
+
+	dir := t.TempDir()
+	opts := treedb.Options{
+		Dir:                                 dir,
+		BackgroundIndexVacuumInterval:       -1,
+		BackgroundStorageCompactionInterval: -1,
+	}
+	backend, cleanup, err := treedb.OpenBackendWithCachedLeafLog(opts)
+	if err != nil {
+		t.Fatalf("OpenBackendWithCachedLeafLog: %v", err)
+	}
+	defer func() { _ = cleanup() }()
+
+	mgr := NewCollectionManager(backend)
+	defer func() { _ = mgr.Close() }()
+
+	const deltaThreshold = 16
+	meta := &CollectionMeta{
+		Name: "vec_defer_yield",
+		Options: CollectionOptions{
+			DocumentFormat: DocumentFormatJSON,
+			ColumnStore: &ColumnStoreConfig{
+				Enabled:                 true,
+				RetainedPayload:         ColumnRetainedPayloadNonColumn,
+				RetainedPayloadEncoding: ColumnRetainedPayloadEncodingSemanticStreamV1,
+				Columns: []ColumnStoreColumn{
+					{
+						Name:       "embedding",
+						Path:       "embedding",
+						ValueType:  ColumnStoreValueFloat32Vector,
+						VectorDims: 16,
+						Owner:      TypedStorageOwnerColumnPart,
+					},
+				},
+			},
+		},
+		VectorIndexes: []VectorIndexDefinition{
+			{
+				Name:                  "embedding_graph",
+				Field:                 "embedding",
+				Metric:                VectorMetricCosine,
+				Dimensions:            16,
+				M:                     8,
+				EfConstruction:        32,
+				EfSearch:              32,
+				Strategy:              VectorIndexStrategyColumnGraph,
+				OnlineDeltaMaxVectors: deltaThreshold,
+			},
+		},
+	}
+	if _, err := mgr.CreateCollection(meta); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection(meta.Name)
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+
+	makeDocs := func(start, count int) ([][]byte, [][]byte) {
+		ids := make([][]byte, count)
+		docs := make([][]byte, count)
+		for i := 0; i < count; i++ {
+			idx := start + i
+			ids[i] = []byte(fmt.Sprintf("vd-%04d", idx))
+			raw, mErr := json.Marshal(map[string]any{
+				"embedding": makeDeterministicUnitVec16(idx + 1),
+				"seq":       idx,
+			})
+			if mErr != nil {
+				t.Fatalf("marshal %d: %v", idx, mErr)
+			}
+			docs[i] = raw
+		}
+		return ids, docs
+	}
+
+	initIDs, initDocs := makeDocs(0, 16)
+	if _, err := col.InsertBatch(initIDs, initDocs); err != nil {
+		t.Fatalf("InsertBatch init: %v", err)
+	}
+	if _, err := col.RebuildVectorIndex("embedding_graph"); err != nil {
+		t.Fatalf("RebuildVectorIndex: %v", err)
+	}
+	// Advance both durable fallback slots and clear superseded initial .tca
+	// segment so only delta-gated vector StructuralDebt remains.
+	if err := col.AdvanceColumnAssetDurableFallback(context.Background()); err != nil {
+		t.Fatalf("AdvanceColumnAssetDurableFallback: %v", err)
+	}
+	if _, err := col.ColumnAssetGC(context.Background(), ColumnAssetGCOptions{MaxStalePlanRetries: 2}); err != nil {
+		t.Fatalf("ColumnAssetGC: %v", err)
+	}
+
+	deltaIDs, deltaDocs := makeDocs(16, 20)
+	if _, err := col.InsertBatch(deltaIDs, deltaDocs); err != nil {
+		t.Fatalf("InsertBatch delta: %v", err)
+	}
+
+	plan, err := backend.PlanStorageMaintenanceCoordinatorHooks(context.Background())
+	if err != nil {
+		t.Fatalf("PlanStorageMaintenanceCoordinatorHooks: %v", err)
+	}
+	if !plan.StructuralDebt {
+		t.Fatalf("expected StructuralDebt=true after exceeding OnlineDeltaMaxVectors, got %+v", plan)
+	}
+
+	// Simulate transient in-flight compaction racing between Phase 1 (Plan) and Phase 2 (Run).
+	cs := col.getOnlineVectorCollectionState()
+	def, err := col.declaredVectorIndexDefinition("embedding_graph")
+	if err != nil {
+		t.Fatalf("declaredVectorIndexDefinition: %v", err)
+	}
+	st := cs.getOrCreate(def)
+	st.compacting.Store(true)
+	defer st.compacting.Store(false)
+
+	for attempt := 1; attempt <= maxAutoMaintainTransientDeferRetries; attempt++ {
+		didWork, runErr := backend.RunStorageMaintenanceCoordinatorHooks(context.Background())
+		if didWork {
+			t.Fatalf("attempt %d: expected didWork=false while compacting in flight", attempt)
+		}
+		if !errors.Is(runErr, errStorageMaintenanceBudgetYield) {
+			t.Fatalf("attempt %d: expected budget-yield error to avoid 10m backoff, got %v", attempt, runErr)
+		}
+	}
+	// Exceeding maxAutoMaintainTransientDeferRetries at the same CommitSeq
+	// stops yielding so genuinely stuck quiescent debt can engage normal backoff.
+	didWork, runErr := backend.RunStorageMaintenanceCoordinatorHooks(context.Background())
+	if didWork || runErr != nil {
+		t.Fatalf("post-cap attempt: expected (false, nil), got (%t, %v)", didWork, runErr)
+	}
+
+	// Once transient contention clears, the next pass rebuilds the vector index cleanly.
+	st.compacting.Store(false)
+	didWork, runErr = backend.RunStorageMaintenanceCoordinatorHooks(context.Background())
+	if !didWork || runErr != nil {
+		t.Fatalf("after contention cleared: expected (true, nil), got (%t, %v)", didWork, runErr)
+	}
+	afterStatus, err := col.VectorIndexStatus("embedding_graph")
+	if err != nil {
+		t.Fatalf("VectorIndexStatus: %v", err)
+	}
+	if !afterStatus.Loaded || afterStatus.RebuildNeeded || afterStatus.Stats.Nodes != 36 {
+		t.Fatalf("expected refreshed 36-node vector index, got %+v", afterStatus)
+	}
+}

@@ -474,6 +474,9 @@ func TestW5Patch_StoredDocumentJSONMaterializer_NativeBudgetAccountingAndTightSk
 	if _, err := col.Insert([]byte("k1"), env); err != nil {
 		t.Fatalf("Insert k1: %v", err)
 	}
+	if err := owner.Checkpoint(); err != nil {
+		t.Fatalf("Checkpoint k1: %v", err)
+	}
 	stored, err := col.Get([]byte("k1"))
 	if err != nil {
 		t.Fatalf("Get k1: %v", err)
@@ -500,7 +503,7 @@ func TestW5Patch_StoredDocumentJSONMaterializer_NativeBudgetAccountingAndTightSk
 		t.Fatalf("expected non-nil NativeAllocator")
 	}
 	var drainLeases []interface{ Close() }
-	for step := uint64(64 << 20); step >= 64; step >>= 1 {
+	for step := uint64(64 << 20); step >= 1; step >>= 1 {
 		for {
 			l, lErr := alloc.AdmitNativeBytes(step)
 			if lErr != nil {
@@ -604,6 +607,9 @@ func TestW5Patch_StoredDocumentJSONMaterializer_NativeBudgetReclaimOnCacheMiss(t
 	docC := insertDoc("uncached-c", `{"c1":20,"c2":"gamma","c3":false,"c4":3.5}`)
 	docD := insertDoc("uncached-d", `{"d1":30,"d2":"delta","d3":true,"d4":4.5}`)
 	docE := insertDoc("uncached-e", `{"e1":40,"e2":"epsilon","e3":false,"e4":5.5}`)
+	if err := owner.Checkpoint(); err != nil {
+		t.Fatalf("Checkpoint docs: %v", err)
+	}
 
 	mat, err := col.NewStoredDocumentJSONMaterializer()
 	if err != nil {
@@ -641,7 +647,7 @@ func TestW5Patch_StoredDocumentJSONMaterializer_NativeBudgetReclaimOnCacheMiss(t
 		if retained < 8<<10 {
 			t.Fatalf("%s: expected >= 8 KiB retained lease bytes before drain, got %d", stepName, retained)
 		}
-		for step := uint64(64 << 20); step >= 64; step >>= 1 {
+		for step := uint64(64 << 20); step >= 1; step >>= 1 {
 			for {
 				l, lErr := alloc.AdmitNativeBytes(step)
 				if lErr != nil {
@@ -748,6 +754,9 @@ func TestW5Patch_StoredDocumentJSONMaterializer_ReclaimNativeTemplateCacheOnCapa
 		warmDocs[w] = insertDoc(fmt.Sprintf("pc-%02d", w), buf.String())
 	}
 	targetDoc := insertDoc("pc-target", `{"t1":7,"t2":"target","t3":true,"t4":1.25}`)
+	if err := owner.Checkpoint(); err != nil {
+		t.Fatalf("Checkpoint pc-target: %v", err)
+	}
 
 	mat, err := col.NewStoredDocumentJSONMaterializer()
 	if err != nil {
@@ -783,7 +792,7 @@ func TestW5Patch_StoredDocumentJSONMaterializer_ReclaimNativeTemplateCacheOnCapa
 			l.Close()
 		}
 	}()
-	for step := uint64(64 << 20); step >= 64; step >>= 1 {
+	for step := uint64(64 << 20); step >= 1; step >>= 1 {
 		for {
 			l, lErr := alloc.AdmitNativeBytes(step)
 			if lErr != nil {
@@ -839,6 +848,9 @@ func TestW5Patch_StoredDocumentJSONMaterializer_StagedTD1ISelfContainedUnderTigh
 	if _, err := col.Insert([]byte("nested"), stagedNested); err != nil {
 		t.Fatalf("Insert nested: %v", err)
 	}
+	if err := owner.Checkpoint(); err != nil {
+		t.Fatalf("Checkpoint staged: %v", err)
+	}
 
 	// Open a fresh materializer with empty caches, then saturate the native COW
 	// budget to 0 free bytes so ANY fallback native lookup would fail with ErrCOWCapacity.
@@ -857,7 +869,7 @@ func TestW5Patch_StoredDocumentJSONMaterializer_StagedTD1ISelfContainedUnderTigh
 			l.Close()
 		}
 	}()
-	for step := uint64(64 << 20); step >= 64; step >>= 1 {
+	for step := uint64(64 << 20); step >= 1; step >>= 1 {
 		for {
 			l, lErr := alloc.AdmitNativeBytes(step)
 			if lErr != nil {
@@ -959,6 +971,9 @@ func TestW5Patch_StoredDocumentJSONMaterializer_NoCacheRetryNestedUnderTightBudg
 		buf.WriteByte('}')
 		warmDocs[w] = insertDoc(fmt.Sprintf("warm-nc-%02d", w), buf.String())
 	}
+	if err := owner.Checkpoint(); err != nil {
+		t.Fatalf("Checkpoint warm-nc: %v", err)
+	}
 
 	mat, err := col.NewStoredDocumentJSONMaterializer()
 	if err != nil {
@@ -987,7 +1002,7 @@ func TestW5Patch_StoredDocumentJSONMaterializer_NoCacheRetryNestedUnderTightBudg
 				t.Fatalf("%s warm(%d): chg=%v err=%v", name, i, chg, err)
 			}
 		}
-		for step := uint64(64 << 20); step >= 64; step >>= 1 {
+		for step := uint64(64 << 20); step >= 1; step >>= 1 {
 			for {
 				l, lErr := alloc.AdmitNativeBytes(step)
 				if lErr != nil {
@@ -1063,6 +1078,9 @@ func TestW5Patch_StoredDocumentJSONMaterializer_NoCacheRetryNestedUnderTightBudg
 	alloc = mat.nativeRead.capture.NativeAllocator()
 	mat.nativeRead.mu.Unlock()
 	smallNested := insertDoc("small-nested", `{"x":1,"sub":{"y":2}}`)
+	if err := owner.Checkpoint(); err != nil {
+		t.Fatalf("Checkpoint small-nested: %v", err)
+	}
 	_ = mat.Close()
 	mat, err = col.NewStoredDocumentJSONMaterializer()
 	if err != nil {
@@ -1076,7 +1094,7 @@ func TestW5Patch_StoredDocumentJSONMaterializer_NoCacheRetryNestedUnderTightBudg
 			t.Fatalf("warmDocsBig(%d): chg=%v err=%v", i, chg, err)
 		}
 	}
-	for step := uint64(64 << 20); step >= 64; step >>= 1 {
+	for step := uint64(64 << 20); step >= 1; step >>= 1 {
 		for {
 			l, lErr := alloc.AdmitNativeBytes(step)
 			if lErr != nil {
@@ -1154,7 +1172,7 @@ func TestW5Patch_DistinctPropagatesErrCOWCapacity(t *testing.T) {
 			l.Close()
 		}
 	}()
-	for step := uint64(64 << 20); step >= 64; step >>= 1 {
+	for step := uint64(64 << 20); step >= 1; step >>= 1 {
 		for {
 			l, lErr := alloc.AdmitNativeBytes(step)
 			if lErr != nil {

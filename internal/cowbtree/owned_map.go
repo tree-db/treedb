@@ -244,7 +244,10 @@ func ownedMapBuilderCharge[K ordered, V any](maxItems, degreeMax, mutations int)
 	return baseBytes + nodes*nodeBytes, nil
 }
 
-const ownedMapSingleLeafInlineCap = 4
+const (
+	ownedMapSingleLeafInlineCap = 4
+	ownedMapSmallBatchMax       = 8
+)
 
 type ownedMapSingleLeafSlab[K ordered, V any] struct {
 	alloc  ownedMapAllocation
@@ -358,6 +361,183 @@ func (m *OwnedMap[K, V]) SetSingle(key K, value V, lifetime OwnedValueLifetime[V
 		return nil, err
 	}
 	return b.Seal(), nil
+}
+
+// SetSmallBatch produces a new sealed OwnedMap with a small batch of key/value
+// inserts or replacements matching sequential SetSingle calls (last-write-wins
+// on duplicate keys). When the base map is a single-leaf tree that does not
+// require a split or opaque value copy and 2 <= len(keys) <= 8, it computes
+// the merged leaf in one stack-allocated pass, admits one single-leaf charge,
+// allocates one ownedMapSingleLeafSlab, and retains each final value once.
+// All other cases delegate to SetSingle (releasing intermediate maps on error).
+func (m *OwnedMap[K, V]) SetSmallBatch(keys []K, values []V, lifetime OwnedValueLifetime[V], admit OwnedMapAdmit) (*OwnedMap[K, V], error) {
+	if lifetime == nil || admit == nil || len(keys) != len(values) {
+		return nil, ErrOwnedMap
+	}
+	if m != nil && (m.refs.Load() <= 0 || !m.tree.sealed) {
+		return nil, ErrOwnedMap
+	}
+	if len(keys) == 0 {
+		if m != nil {
+			m.Retain()
+		}
+		return m, nil
+	}
+	if len(keys) == 1 {
+		return m.SetSingle(keys[0], values[0], lifetime, admit)
+	}
+	if m != nil && m.tree.root != nil && m.tree.root.leaf() && !m.tree.copyValues && !m.tree.isoCopyValues && len(keys) <= ownedMapSmallBatchMax {
+		// Deduplicate (last-write-wins) and sort the small batch on the stack.
+		var batch [ownedMapSmallBatchMax]mapPair[K, V]
+		bLen := 0
+		for i := 0; i < len(keys); i++ {
+			k, v := keys[i], values[i]
+			pos := bLen
+			replaced := false
+			for pos > 0 {
+				if batch[pos-1].key < k {
+					break
+				}
+				if batch[pos-1].key == k {
+					batch[pos-1].value = v
+					replaced = true
+					break
+				}
+				pos--
+			}
+			if replaced {
+				continue
+			}
+			for j := bLen; j > pos; j-- {
+				batch[j] = batch[j-1]
+			}
+			batch[pos] = mapPair[K, V]{key: k, value: v}
+			bLen++
+		}
+
+		src := m.tree.root.items
+		var idxs [ownedMapSmallBatchMax]int
+		var found [ownedMapSmallBatchMax]bool
+		newLen := len(src)
+		lo := 0
+		for bi := 0; bi < bLen; bi++ {
+			k := batch[bi].key
+			l, h := lo, len(src)
+			for l < h {
+				mid := int(uint(l+h) >> 1)
+				if src[mid].key < k {
+					l = mid + 1
+				} else {
+					h = mid
+				}
+			}
+			idxs[bi] = l
+			if l < len(src) && src[l].key == k {
+				found[bi] = true
+				lo = l + 1
+			} else {
+				newLen++
+				lo = l
+			}
+		}
+
+		if newLen <= m.tree.max {
+			charge, err := ownedMapSingleLeafCharge[K, V](newLen)
+			if err != nil {
+				return nil, err
+			}
+			lease, err := admit(charge)
+			if err != nil {
+				return nil, err
+			}
+			slab := &ownedMapSingleLeafSlab[K, V]{}
+			alloc := &slab.alloc
+			alloc.refund.Init(lease)
+			alloc.refs.Store(2) // 1 for OwnedMap header + 1 for the single mapOwnedLeafNode
+			out := &slab.out
+			out.allocation = alloc
+			out.lifetime = lifetime
+			out.refs.Store(1)
+			owned := &slab.owned
+			owned.ownership.refs.Store(1)
+			owned.ownership.allocation = alloc
+			owned.ownership.lifetime = lifetime
+
+			var items []mapPair[K, V]
+			if newLen <= ownedMapSingleLeafInlineCap {
+				items = slab.inline[:newLen:newLen]
+			} else {
+				items = make([]mapPair[K, V], newLen)
+			}
+			if newLen == len(src) {
+				copy(items, src)
+				for bi := 0; bi < bLen; bi++ {
+					items[idxs[bi]] = batch[bi]
+				}
+			} else {
+				srcPos := 0
+				dstPos := 0
+				for bi := 0; bi < bLen; bi++ {
+					idx := idxs[bi]
+					if idx > srcPos {
+						n := copy(items[dstPos:], src[srcPos:idx])
+						dstPos += n
+						srcPos = idx
+					}
+					items[dstPos] = batch[bi]
+					dstPos++
+					if found[bi] {
+						srcPos++
+					}
+				}
+				if srcPos < len(src) {
+					copy(items[dstPos:], src[srcPos:])
+				}
+			}
+			for i := range items {
+				lifetime.Retain(items[i].value)
+			}
+
+			iso := newIsoID()
+			owned.node = mapNode[K, V]{
+				ownership: &owned.ownership,
+				isoid:     iso,
+				count:     newLen,
+				items:     items,
+			}
+			out.tree = m.tree
+			out.tree.isoid = iso
+			out.tree.root = &owned.node
+			out.tree.count = newLen
+			out.tree.sealed = true
+			out.tree.ownedNodes = true
+			out.tree.allocationCharge = 0
+			return out, nil
+		}
+	}
+
+	cur := m
+	for i := range keys {
+		next, err := cur.SetSingle(keys[i], values[i], lifetime, admit)
+		if cur != m && cur != nil {
+			if cur.Release() {
+				done, ferr := cur.Finish()
+				done.Complete()
+				if err == nil && ferr != nil {
+					err = ferr
+				}
+			}
+		}
+		if err != nil {
+			if next != nil && next.Release() {
+				done, _ := next.Finish()
+				done.Complete()
+			}
+			return nil, err
+		}
+		cur = next
+	}
+	return cur, nil
 }
 
 func (b *OwnedMapBuilder[K, V]) Set(key K, value V) error {

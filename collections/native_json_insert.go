@@ -457,40 +457,16 @@ const (
 	nativeMultiPrimaryFastMin      = 2
 	nativeMultiPrimaryFastMax      = 4
 	nativeMultiPrimarySetSingleMax = 16
-	// At most 2 domain maps per collection (8) + 3 engine maps * 4 steps (12).
-	nativeMultiPrimaryMaxMapSlices = nativeMultiPrimaryFastMax*2 + nativeMultiPrimaryFastMax*3
+	// At most 2 domain maps per collection + 3 engine maps (1 each via SetSmallBatch).
+	nativeDualPrimaryMaxMapSlices  = nativeMultiPrimaryFastMin*2 + 3
+	nativeMultiPrimaryMaxMapSlices = nativeMultiPrimaryFastMax*2 + 3
 )
 
 type nativeResizableExternalAllocator interface {
 	AcquireExternal(bytes uint64) (*memtable.COWExternalLease, error)
 }
 
-type nativeMultiPrimaryLeaseSlice struct {
-	parent *nativeMultiPrimaryBatchLease
-	charge uint64
-}
-
-func (s *nativeMultiPrimaryLeaseSlice) Close() {
-	if s == nil {
-		return
-	}
-	parent := s.parent
-	if parent == nil {
-		return
-	}
-	parent.releaseSlice(s)
-}
-
-// nativeMultiPrimaryBatchLease acquires one lock-free COWExternalLease for a
-// 2..4 primary-only collection update while giving every distinct lifetime
-// owner (engine version, each collection, each domain, and each OwnedMap) its
-// own independently refundable receipt. Unused map reserve and temporary
-// intermediate map copies are shrunk immediately before preparation returns;
-// each retired owner shrinks the lease immediately on Close, and the final
-// Close releases the underlying COWExternalLease. Like nativeEngineRefund and
-// nativeOwnedRefundWithLease, it holds zero backpointers to any engine
-// version, preparation, collection, domain, or map.
-type nativeMultiPrimaryBatchLease struct {
+type nativePrimaryBatchCore struct {
 	mu              sync.Mutex
 	refs            int64
 	liveBytes       uint64
@@ -499,37 +475,9 @@ type nativeMultiPrimaryBatchLease struct {
 	mapRemaining    uint64
 	preparing       bool
 	lease           *memtable.COWExternalLease
-	engineRefund    nativeEngineRefund
-	engineSlice     nativeMultiPrimaryLeaseSlice
-	domainRefunds   [nativeMultiPrimaryFastMax]cowbtree.OwnedMapRefund
-	domainSlices    [nativeMultiPrimaryFastMax]nativeMultiPrimaryLeaseSlice
-	colRefunds      [nativeMultiPrimaryFastMax]cowbtree.OwnedMapRefund
-	colSlices       [nativeMultiPrimaryFastMax]nativeMultiPrimaryLeaseSlice
-	mapSlices       [nativeMultiPrimaryMaxMapSlices]nativeMultiPrimaryLeaseSlice
-	mapSliceCount   int
 }
 
-func (b *nativeMultiPrimaryBatchLease) assignStructSlice(s *nativeMultiPrimaryLeaseSlice, charge uint64) {
-	b.structRemaining -= charge
-	b.refs++
-	s.parent = b
-	s.charge = charge
-}
-
-func (b *nativeMultiPrimaryBatchLease) tryAssignMapSlice(charge uint64) (*nativeMultiPrimaryLeaseSlice, bool) {
-	if charge > b.mapRemaining || b.mapSliceCount >= len(b.mapSlices) {
-		return nil, false
-	}
-	b.mapRemaining -= charge
-	b.refs++
-	s := &b.mapSlices[b.mapSliceCount]
-	b.mapSliceCount++
-	s.parent = b
-	s.charge = charge
-	return s, true
-}
-
-func (b *nativeMultiPrimaryBatchLease) flushShrink() {
+func (b *nativePrimaryBatchCore) flushShrink() {
 	b.mu.Lock()
 	if b.lease != nil && b.liveBytes < b.admittedBytes {
 		_ = b.lease.Resize(b.liveBytes)
@@ -538,7 +486,7 @@ func (b *nativeMultiPrimaryBatchLease) flushShrink() {
 	b.mu.Unlock()
 }
 
-func (b *nativeMultiPrimaryBatchLease) finishPrepare() {
+func (b *nativePrimaryBatchCore) finishPrepare() {
 	b.mu.Lock()
 	if !b.preparing {
 		b.mu.Unlock()
@@ -569,14 +517,14 @@ func (b *nativeMultiPrimaryBatchLease) finishPrepare() {
 	b.mu.Unlock()
 }
 
-func (b *nativeMultiPrimaryBatchLease) releaseSlice(s *nativeMultiPrimaryLeaseSlice) {
+func (b *nativePrimaryBatchCore) releaseCharge(chargeSlot *uint64) {
 	b.mu.Lock()
-	if s.charge == ^uint64(0) {
+	if *chargeSlot == ^uint64(0) {
 		b.mu.Unlock()
 		return
 	}
-	charge := s.charge
-	s.charge = ^uint64(0)
+	charge := *chargeSlot
+	*chargeSlot = ^uint64(0)
 	b.refs--
 	if b.refs < 0 {
 		b.mu.Unlock()
@@ -597,6 +545,120 @@ func (b *nativeMultiPrimaryBatchLease) releaseSlice(s *nativeMultiPrimaryLeaseSl
 		b.admittedBytes = b.liveBytes
 	}
 	b.mu.Unlock()
+}
+
+type nativeDualPrimaryLeaseSlice struct {
+	parent *nativeDualPrimaryBatchLease
+	charge uint64
+}
+
+func (s *nativeDualPrimaryLeaseSlice) Close() {
+	if s == nil {
+		return
+	}
+	parent := s.parent
+	if parent == nil {
+		return
+	}
+	parent.releaseCharge(&s.charge)
+}
+
+// nativeDualPrimaryBatchLease is the compact 2-collection specialization of
+// nativeMultiPrimaryBatchLease with [2] inline descriptor/refund arrays and
+// exact unsafe.Sizeof COW admission accounting.
+type nativeDualPrimaryBatchLease struct {
+	nativePrimaryBatchCore
+	engineRefund  nativeEngineRefund
+	engineSlice   nativeDualPrimaryLeaseSlice
+	domainRefunds [nativeMultiPrimaryFastMin]cowbtree.OwnedMapRefund
+	domainSlices  [nativeMultiPrimaryFastMin]nativeDualPrimaryLeaseSlice
+	colRefunds    [nativeMultiPrimaryFastMin]cowbtree.OwnedMapRefund
+	colSlices     [nativeMultiPrimaryFastMin]nativeDualPrimaryLeaseSlice
+	mapSlices     [nativeDualPrimaryMaxMapSlices]nativeDualPrimaryLeaseSlice
+	mapSliceCount int
+}
+
+func (b *nativeDualPrimaryBatchLease) assignStructSlice(s *nativeDualPrimaryLeaseSlice, charge uint64) {
+	b.structRemaining -= charge
+	b.refs++
+	s.parent = b
+	s.charge = charge
+}
+
+func (b *nativeDualPrimaryBatchLease) tryAssignMapSlice(charge uint64) (*nativeDualPrimaryLeaseSlice, bool) {
+	if charge > b.mapRemaining || b.mapSliceCount >= len(b.mapSlices) {
+		return nil, false
+	}
+	b.mapRemaining -= charge
+	b.refs++
+	s := &b.mapSlices[b.mapSliceCount]
+	b.mapSliceCount++
+	s.parent = b
+	s.charge = charge
+	return s, true
+}
+
+type nativeDualPrimaryVersionHolder struct {
+	fused        nativeEngineVersionWithPrep
+	ownedDomains [nativeMultiPrimaryFastMin]*nativeDomainState
+	ownedCols    [nativeMultiPrimaryFastMin]*nativeCollectionState
+}
+
+type nativeMultiPrimaryLeaseSlice struct {
+	parent *nativeMultiPrimaryBatchLease
+	charge uint64
+}
+
+func (s *nativeMultiPrimaryLeaseSlice) Close() {
+	if s == nil {
+		return
+	}
+	parent := s.parent
+	if parent == nil {
+		return
+	}
+	parent.releaseCharge(&s.charge)
+}
+
+// nativeMultiPrimaryBatchLease acquires one lock-free COWExternalLease for a
+// 3..4 primary-only collection update while giving every distinct lifetime
+// owner (engine version, each collection, each domain, and each OwnedMap) its
+// own independently refundable receipt. Unused map reserve and temporary
+// intermediate map copies are shrunk immediately before preparation returns;
+// each retired owner shrinks the lease immediately on Close, and the final
+// Close releases the underlying COWExternalLease. Like nativeEngineRefund and
+// nativeOwnedRefundWithLease, it holds zero backpointers to any engine
+// version, preparation, collection, domain, or map.
+type nativeMultiPrimaryBatchLease struct {
+	nativePrimaryBatchCore
+	engineRefund  nativeEngineRefund
+	engineSlice   nativeMultiPrimaryLeaseSlice
+	domainRefunds [nativeMultiPrimaryFastMax]cowbtree.OwnedMapRefund
+	domainSlices  [nativeMultiPrimaryFastMax]nativeMultiPrimaryLeaseSlice
+	colRefunds    [nativeMultiPrimaryFastMax]cowbtree.OwnedMapRefund
+	colSlices     [nativeMultiPrimaryFastMax]nativeMultiPrimaryLeaseSlice
+	mapSlices     [nativeMultiPrimaryMaxMapSlices]nativeMultiPrimaryLeaseSlice
+	mapSliceCount int
+}
+
+func (b *nativeMultiPrimaryBatchLease) assignStructSlice(s *nativeMultiPrimaryLeaseSlice, charge uint64) {
+	b.structRemaining -= charge
+	b.refs++
+	s.parent = b
+	s.charge = charge
+}
+
+func (b *nativeMultiPrimaryBatchLease) tryAssignMapSlice(charge uint64) (*nativeMultiPrimaryLeaseSlice, bool) {
+	if charge > b.mapRemaining || b.mapSliceCount >= len(b.mapSlices) {
+		return nil, false
+	}
+	b.mapRemaining -= charge
+	b.refs++
+	s := &b.mapSlices[b.mapSliceCount]
+	b.mapSliceCount++
+	s.parent = b
+	s.charge = charge
+	return s, true
 }
 
 type nativeMultiPrimaryVersionHolder struct {
@@ -621,28 +683,7 @@ func setSmallOwnedMap[K interface{ ~string | ~uint64 }, V any](
 	admit cowbtree.OwnedMapAdmit,
 ) (*cowbtree.OwnedMap[K, V], error) {
 	if base != nil && base.Len() <= nativeMultiPrimarySetSingleMax {
-		cur := base
-		for i := range keys {
-			nextMap, err := cur.SetSingle(keys[i], vals[i], lifetime, admit)
-			if cur != base {
-				if cur.Release() {
-					done, ferr := cur.Finish()
-					done.Complete()
-					if err == nil && ferr != nil {
-						err = ferr
-					}
-				}
-			}
-			if err != nil {
-				if nextMap != nil && nextMap.Release() {
-					done, _ := nextMap.Finish()
-					done.Complete()
-				}
-				return nil, err
-			}
-			cur = nextMap
-		}
-		return cur, nil
+		return base.SetSmallBatch(keys, vals, lifetime, admit)
 	}
 	b, err := cowbtree.NewOwnedMapBuilder(base, len(keys), lifetime, admit)
 	if err != nil {
@@ -709,13 +750,67 @@ func prepareNativeDomainsParallel(
 	return preparedDomains, preparedStaged, preparedErrs
 }
 
+var nativeMultiPrimaryWarmStagingPool = sync.Pool{
+	New: func() any {
+		return new([nativeMultiPrimaryFastMax]memtable.COWRootPrepared)
+	},
+}
+
+func acquireNativeMultiPrimaryWarmStaging() *[nativeMultiPrimaryFastMax]memtable.COWRootPrepared {
+	return nativeMultiPrimaryWarmStagingPool.Get().(*[nativeMultiPrimaryFastMax]memtable.COWRootPrepared)
+}
+
+func releaseNativeMultiPrimaryWarmStaging(buf *[nativeMultiPrimaryFastMax]memtable.COWRootPrepared, used int) {
+	if buf == nil {
+		return
+	}
+	for j := 0; j < used; j++ {
+		buf[j] = memtable.COWRootPrepared{}
+	}
+	nativeMultiPrimaryWarmStagingPool.Put(buf)
+}
+
+// unwindNativeMultiPrimaryStaging cancels any staged warm roots, releases the
+// pooled warm staging buffer, releases any prepared cold roots, and closes the
+// optional staging lease without capturing stack state in a defer closure.
+func unwindNativeMultiPrimaryStaging(
+	warmStaging *[nativeMultiPrimaryFastMax]memtable.COWRootPrepared,
+	warmUsed int,
+	coldRoots *[nativeMultiPrimaryFastMax]*memtable.COWRoot,
+	count int,
+	hasStagingVal bool,
+	stagingLeaseVal *memtable.COWExternalLease,
+	stagingLeasePtr *memtable.COWExternalLease,
+) {
+	if warmStaging != nil {
+		for j := 0; j < warmUsed; j++ {
+			warmStaging[j].Cancel()
+		}
+		releaseNativeMultiPrimaryWarmStaging(warmStaging, warmUsed)
+	}
+	for i := 0; i < count; i++ {
+		if coldRoots[i] != nil {
+			retirement := coldRoots[i].Release()
+			coldRoots[i] = nil
+			retirement.Drain()
+		}
+	}
+	if hasStagingVal {
+		stagingLeaseVal.Close()
+	} else if stagingLeasePtr != nil {
+		stagingLeasePtr.Close()
+	}
+}
+
 // prepareNativeMultiPrimaryUpdates is the streamlined multi-collection
 // primary-only path for 2..4 distinct collections with no additional domains
 // and no typed delta. It validates all targets up front, computes exact
 // sharePending for 2..4 collections, batches structural COW admissions into a
-// single lock-free AcquireExternalValue call when supported by base.allocator,
-// avoids OwnedMapBuilder allocations on small directories via SetSingle, and
-// guarantees exact refcount and COWExternalLease cleanup on every failure path.
+// single lock-free AcquireExternal call when supported by base.allocator (with
+// a compact 2-slot lease/holder for count == 2), avoids OwnedMapBuilder
+// allocations on small directories via SetSmallBatch, keeps warm staging on
+// the stack, and guarantees exact refcount and COWExternalLease cleanup on
+// every failure path.
 func prepareNativeMultiPrimaryUpdates(base *nativeEngineVersion, changes []nativeJSONPrimaryChange, reportProjection bool) (*nativeEngineVersion, error) {
 	count := len(changes)
 	allocator := base.allocator
@@ -803,7 +898,7 @@ func prepareNativeMultiPrimaryUpdates(base *nativeEngineVersion, changes []nativ
 		interpretations [nativeMultiPrimaryFastMax]uint64
 		coldRoots       [nativeMultiPrimaryFastMax]*memtable.COWRoot
 		warmSlotIdx     [nativeMultiPrimaryFastMax]int
-		warmStaging     []memtable.COWRootPrepared
+		warmStagingBuf  *[nativeMultiPrimaryFastMax]memtable.COWRootPrepared
 		stagingLeaseVal memtable.COWExternalLease
 		stagingLeasePtr *memtable.COWExternalLease
 		hasStagingVal   bool
@@ -827,27 +922,8 @@ func prepareNativeMultiPrimaryUpdates(base *nativeEngineVersion, changes []nativ
 				return nil, serr
 			}
 		}
-		defer func() {
-			if hasStagingVal {
-				stagingLeaseVal.Close()
-			} else if stagingLeasePtr != nil {
-				stagingLeasePtr.Close()
-			}
-		}()
-		warmStaging = make([]memtable.COWRootPrepared, warmCount)
+		warmStagingBuf = acquireNativeMultiPrimaryWarmStaging()
 	}
-	defer func() {
-		for j := range warmStaging {
-			warmStaging[j].Cancel()
-		}
-		for i := 0; i < count; i++ {
-			if coldRoots[i] != nil {
-				retirement := coldRoots[i].Release()
-				coldRoots[i] = nil
-				retirement.Drain()
-			}
-		}
-	}()
 	nextWarmSlot := 0
 	for i := 0; i < count; i++ {
 		change := &changes[i]
@@ -862,6 +938,7 @@ func prepareNativeMultiPrimaryUpdates(base *nativeEngineVersion, changes []nativ
 			interpretation = old.interpretation
 		}
 		if err := validateNativeDomainPrepareArgs(old, "primary", rootID, interpretation, policy, allocator); err != nil {
+			unwindNativeMultiPrimaryStaging(warmStagingBuf, nextWarmSlot, &coldRoots, count, hasStagingVal, &stagingLeaseVal, stagingLeasePtr)
 			return nil, err
 		}
 		rootIDs[i] = rootID
@@ -876,7 +953,7 @@ func prepareNativeMultiPrimaryUpdates(base *nativeEngineVersion, changes []nativ
 				KnownBrandNewKeys: change.knownBrandNewKeys,
 				PrebuiltBulk:      change.prebuiltPrimary,
 			}
-			rerr = old.pending.PrepareInto(&warmStaging[slot], change.entries, prepareOpts, reportProjection)
+			rerr = old.pending.PrepareInto(&warmStagingBuf[slot], change.entries, prepareOpts, reportProjection)
 		} else {
 			coldRoots[i], rerr = prepareNativeDomainRoot(old, "primary", rootID, interpretation, policy, change.entries, allocator, reportProjection, change.knownBrandNewKeys, change.prebuiltPrimary)
 		}
@@ -887,16 +964,18 @@ func prepareNativeMultiPrimaryUpdates(base *nativeEngineVersion, changes []nativ
 					schema:   weak.Make(c.schema),
 				}
 			}
+			unwindNativeMultiPrimaryStaging(warmStagingBuf, nextWarmSlot, &coldRoots, count, hasStagingVal, &stagingLeaseVal, stagingLeasePtr)
 			return nil, rerr
 		}
 	}
 
 	// Only take the single batched COW reservation when every map update in
-	// this batch is guaranteed to stay on cowbtree.OwnedMap.SetSingle's
-	// single-leaf copy path (non-empty and <= nativeMultiPrimarySetSingleMax,
-	// so total items including newly inserted keys stay well below leaf max 63).
-	// When any map is empty or large enough to require an OwnedMapBuilder,
-	// skip the batch reservation and use unbatched per-allocation admission.
+	// this batch is guaranteed to stay on cowbtree.OwnedMap single-leaf copy
+	// paths (SetSingle for domain maps, SetSmallBatch for engine maps: non-empty
+	// and <= nativeMultiPrimarySetSingleMax, so total items including newly
+	// inserted keys stay well below leaf max 63). When any map is empty or
+	// large enough to require an OwnedMapBuilder, skip the batch reservation
+	// and use unbatched per-allocation admission.
 	canBatch := true
 	nLen := base.names.Len()
 	cLen := base.collections.Len()
@@ -927,27 +1006,37 @@ func prepareNativeMultiPrimaryUpdates(base *nativeEngineVersion, changes []nativ
 	}
 
 	var (
-		batch     *nativeMultiPrimaryBatchLease
-		domCharge uint64
-		colCharge uint64
-		next      *nativeEngineVersion
-		err       error
+		dualBatch  *nativeDualPrimaryBatchLease
+		multiBatch *nativeMultiPrimaryBatchLease
+		domCharge  uint64
+		colCharge  uint64
+		next       *nativeEngineVersion
+		err        error
 	)
 	if resizeAlloc, ok := allocator.(nativeResizableExternalAllocator); ok && canBatch {
-		batchCharge := memtable.COWAllocationCharge(uint64(unsafe.Sizeof(nativeMultiPrimaryBatchLease{})))
-		holderCharge := memtable.COWAllocationCharge(uint64(unsafe.Sizeof(nativeMultiPrimaryVersionHolder{})))
+		var batchCharge, holderCharge uint64
+		if count == nativeMultiPrimaryFastMin {
+			batchCharge = memtable.COWAllocationCharge(uint64(unsafe.Sizeof(nativeDualPrimaryBatchLease{})))
+			holderCharge = memtable.COWAllocationCharge(uint64(unsafe.Sizeof(nativeDualPrimaryVersionHolder{})))
+		} else {
+			batchCharge = memtable.COWAllocationCharge(uint64(unsafe.Sizeof(nativeMultiPrimaryBatchLease{})))
+			holderCharge = memtable.COWAllocationCharge(uint64(unsafe.Sizeof(nativeMultiPrimaryVersionHolder{})))
+		}
 		domCharge = nativeDomainStateCharge("primary")
 		colCharge = nativeCollectionStateCharge()
 		if uint64(count) > ^uint64(0)/domCharge || uint64(count) > ^uint64(0)/colCharge {
+			unwindNativeMultiPrimaryStaging(warmStagingBuf, nextWarmSlot, &coldRoots, count, hasStagingVal, &stagingLeaseVal, stagingLeasePtr)
 			return nil, memtable.ErrCOWCapacity
 		}
 		domTotal := uint64(count) * domCharge
 		colTotal := uint64(count) * colCharge
 		if domTotal > ^uint64(0)-holderCharge || colTotal > ^uint64(0)-holderCharge-domTotal {
+			unwindNativeMultiPrimaryStaging(warmStagingBuf, nextWarmSlot, &coldRoots, count, hasStagingVal, &stagingLeaseVal, stagingLeasePtr)
 			return nil, memtable.ErrCOWCapacity
 		}
 		structTotal := holderCharge + domTotal + colTotal
 		if structTotal > ^uint64(0)-batchCharge {
+			unwindNativeMultiPrimaryStaging(warmStagingBuf, nextWarmSlot, &coldRoots, count, hasStagingVal, &stagingLeaseVal, stagingLeasePtr)
 			return nil, memtable.ErrCOWCapacity
 		}
 		var mapReserve uint64
@@ -965,18 +1054,23 @@ func prepareNativeMultiPrimaryUpdates(base *nativeEngineVersion, changes []nativ
 				newLen++
 			}
 			if !addMap(nativeOwnedMapSingleLeafChargeBound(newLen)) {
+				unwindNativeMultiPrimaryStaging(warmStagingBuf, nextWarmSlot, &coldRoots, count, hasStagingVal, &stagingLeaseVal, stagingLeasePtr)
 				return nil, memtable.ErrCOWCapacity
 			}
 			if !shareDomains[i] {
 				if !addMap(nativeOwnedMapSingleLeafChargeBound(c.pending.Len() + 1)) {
+					unwindNativeMultiPrimaryStaging(warmStagingBuf, nextWarmSlot, &coldRoots, count, hasStagingVal, &stagingLeaseVal, stagingLeasePtr)
 					return nil, memtable.ErrCOWCapacity
 				}
 			}
 		}
-		if !addMap(uint64(count) * nativeOwnedMapSingleLeafChargeBound(nLen)) {
+		// SetSmallBatch produces one single-leaf slab per updated engine map.
+		if !addMap(nativeOwnedMapSingleLeafChargeBound(nLen)) {
+			unwindNativeMultiPrimaryStaging(warmStagingBuf, nextWarmSlot, &coldRoots, count, hasStagingVal, &stagingLeaseVal, stagingLeasePtr)
 			return nil, memtable.ErrCOWCapacity
 		}
-		if !addMap(uint64(count) * nativeOwnedMapSingleLeafChargeBound(cLen)) {
+		if !addMap(nativeOwnedMapSingleLeafChargeBound(cLen)) {
+			unwindNativeMultiPrimaryStaging(warmStagingBuf, nextWarmSlot, &coldRoots, count, hasStagingVal, &stagingLeaseVal, stagingLeasePtr)
 			return nil, memtable.ErrCOWCapacity
 		}
 		if !sharePending {
@@ -986,34 +1080,68 @@ func prepareNativeMultiPrimaryUpdates(base *nativeEngineVersion, changes []nativ
 					newPendingKeys++
 				}
 			}
-			if !addMap(uint64(count) * nativeOwnedMapSingleLeafChargeBound(pLen+newPendingKeys)) {
+			if !addMap(nativeOwnedMapSingleLeafChargeBound(pLen + newPendingKeys)) {
+				unwindNativeMultiPrimaryStaging(warmStagingBuf, nextWarmSlot, &coldRoots, count, hasStagingVal, &stagingLeaseVal, stagingLeasePtr)
 				return nil, memtable.ErrCOWCapacity
 			}
 		}
 		if mapReserve > ^uint64(0)-batchCharge-structTotal {
+			unwindNativeMultiPrimaryStaging(warmStagingBuf, nextWarmSlot, &coldRoots, count, hasStagingVal, &stagingLeaseVal, stagingLeasePtr)
 			return nil, memtable.ErrCOWCapacity
 		}
 		totalCharge := batchCharge + structTotal + mapReserve
 		lease, lerr := resizeAlloc.AcquireExternal(totalCharge)
 		if lerr != nil {
 			if !errors.Is(lerr, memtable.ErrCOWCapacity) {
+				unwindNativeMultiPrimaryStaging(warmStagingBuf, nextWarmSlot, &coldRoots, count, hasStagingVal, &stagingLeaseVal, stagingLeasePtr)
 				return nil, lerr
 			}
 			// Upfront upper-bound batch reservation did not fit under a tight
 			// COW budget; fall through to the unbatched per-allocation path
 			// below, reusing the already-prepared roots.
-		} else {
-			batch = &nativeMultiPrimaryBatchLease{
-				refs:            1, // preparation frame; released and trimmed by defer batch.finishPrepare()
-				liveBytes:       totalCharge,
-				admittedBytes:   totalCharge,
-				structRemaining: structTotal,
-				mapRemaining:    mapReserve,
-				preparing:       true,
-				lease:           lease,
+		} else if count == nativeMultiPrimaryFastMin {
+			dualBatch = &nativeDualPrimaryBatchLease{
+				nativePrimaryBatchCore: nativePrimaryBatchCore{
+					refs:            1, // preparation frame; released and trimmed by defer dualBatch.finishPrepare()
+					liveBytes:       totalCharge,
+					admittedBytes:   totalCharge,
+					structRemaining: structTotal,
+					mapRemaining:    mapReserve,
+					preparing:       true,
+					lease:           lease,
+				},
 			}
-			defer batch.finishPrepare()
-			batch.assignStructSlice(&batch.engineSlice, holderCharge)
+			defer dualBatch.finishPrepare()
+			dualBatch.assignStructSlice(&dualBatch.engineSlice, holderCharge)
+
+			holder := new(nativeDualPrimaryVersionHolder)
+			next = &holder.fused.version
+			p := &holder.fused.prep
+			next.nextIncarnation = base.nextIncarnation
+			next.allocator = base.allocator
+			next.maintenance = base.maintenance
+			next.noPendingTyped = base.noPendingTyped
+			dualBatch.engineRefund.lease = &dualBatch.engineSlice
+			next.refund = &dualBatch.engineRefund
+			next.preparation = p
+			p.ownedDomains = holder.ownedDomains[:0:count]
+			p.ownedCollections = holder.ownedCols[:0:count]
+			next.refs.Store(1)
+			next.cleanup.Work = next
+		} else {
+			multiBatch = &nativeMultiPrimaryBatchLease{
+				nativePrimaryBatchCore: nativePrimaryBatchCore{
+					refs:            1, // preparation frame; released and trimmed by defer multiBatch.finishPrepare()
+					liveBytes:       totalCharge,
+					admittedBytes:   totalCharge,
+					structRemaining: structTotal,
+					mapRemaining:    mapReserve,
+					preparing:       true,
+					lease:           lease,
+				},
+			}
+			defer multiBatch.finishPrepare()
+			multiBatch.assignStructSlice(&multiBatch.engineSlice, holderCharge)
 
 			holder := new(nativeMultiPrimaryVersionHolder)
 			next = &holder.fused.version
@@ -1022,8 +1150,8 @@ func prepareNativeMultiPrimaryUpdates(base *nativeEngineVersion, changes []nativ
 			next.allocator = base.allocator
 			next.maintenance = base.maintenance
 			next.noPendingTyped = base.noPendingTyped
-			batch.engineRefund.lease = &batch.engineSlice
-			next.refund = &batch.engineRefund
+			multiBatch.engineRefund.lease = &multiBatch.engineSlice
+			next.refund = &multiBatch.engineRefund
 			next.preparation = p
 			p.ownedDomains = holder.ownedDomains[:0:count]
 			p.ownedCollections = holder.ownedCols[:0:count]
@@ -1034,6 +1162,7 @@ func prepareNativeMultiPrimaryUpdates(base *nativeEngineVersion, changes []nativ
 	if next == nil {
 		next, err = newNativeEnginePreparation(base, count, count, allocator)
 		if err != nil {
+			unwindNativeMultiPrimaryStaging(warmStagingBuf, nextWarmSlot, &coldRoots, count, hasStagingVal, &stagingLeaseVal, stagingLeasePtr)
 			return nil, err
 		}
 	}
@@ -1045,12 +1174,18 @@ func prepareNativeMultiPrimaryUpdates(base *nativeEngineVersion, changes []nativ
 	}
 
 	mapAdmit := func(n uint64) (cowbtree.OwnedMapLease, error) {
-		if batch != nil {
+		if dualBatch != nil {
 			need := memtable.COWAllocationCharge(n)
-			if s, ok := batch.tryAssignMapSlice(need); ok {
+			if s, ok := dualBatch.tryAssignMapSlice(need); ok {
 				return s, nil
 			}
-			batch.flushShrink()
+			dualBatch.flushShrink()
+		} else if multiBatch != nil {
+			need := memtable.COWAllocationCharge(n)
+			if s, ok := multiBatch.tryAssignMapSlice(need); ok {
+				return s, nil
+			}
+			multiBatch.flushShrink()
 		}
 		return allocator.AdmitNativeBytes(n)
 	}
@@ -1062,16 +1197,22 @@ func prepareNativeMultiPrimaryUpdates(base *nativeEngineVersion, changes []nativ
 		policy := policies[i]
 		interpretation := interpretations[i]
 		var domain *nativeDomainState
-		if batch != nil {
-			batch.assignStructSlice(&batch.domainSlices[i], domCharge)
-			refund := &batch.domainRefunds[i]
-			refund.Init(&batch.domainSlices[i])
+		if dualBatch != nil {
+			dualBatch.assignStructSlice(&dualBatch.domainSlices[i], domCharge)
+			refund := &dualBatch.domainRefunds[i]
+			refund.Init(&dualBatch.domainSlices[i])
+			domain = newNativeDomainStateFromPreparedRoot(old, "primary", rootID, interpretation, policy, nil, refund)
+		} else if multiBatch != nil {
+			multiBatch.assignStructSlice(&multiBatch.domainSlices[i], domCharge)
+			refund := &multiBatch.domainRefunds[i]
+			refund.Init(&multiBatch.domainSlices[i])
 			domain = newNativeDomainStateFromPreparedRoot(old, "primary", rootID, interpretation, policy, nil, refund)
 		} else {
 			valAlloc, _ := allocator.(nativeExternalValueAllocator)
 			var refund *cowbtree.OwnedMapRefund
 			refund, err = admitNativeOwnedMapRefund(nativeDomainStateCharge("primary"), valAlloc, mapAdmit)
 			if err != nil {
+				unwindNativeMultiPrimaryStaging(warmStagingBuf, nextWarmSlot, &coldRoots, count, hasStagingVal, &stagingLeaseVal, stagingLeasePtr)
 				return next, err
 			}
 			domain = newNativeDomainStateFromPreparedRoot(old, "primary", rootID, interpretation, policy, nil, refund)
@@ -1080,6 +1221,7 @@ func prepareNativeMultiPrimaryUpdates(base *nativeEngineVersion, changes []nativ
 
 		p.domains, err = c.domains.SetSingle("primary", domain, nativeDomainLifetime{}, mapAdmit)
 		if err != nil {
+			unwindNativeMultiPrimaryStaging(warmStagingBuf, nextWarmSlot, &coldRoots, count, hasStagingVal, &stagingLeaseVal, stagingLeasePtr)
 			return next, err
 		}
 		if shareDomains[i] {
@@ -1088,16 +1230,30 @@ func prepareNativeMultiPrimaryUpdates(base *nativeEngineVersion, changes []nativ
 		} else {
 			p.pendingDomains, err = c.pending.SetSingle("primary", domain, nativeDomainLifetime{}, mapAdmit)
 			if err != nil {
+				unwindNativeMultiPrimaryStaging(warmStagingBuf, nextWarmSlot, &coldRoots, count, hasStagingVal, &stagingLeaseVal, stagingLeasePtr)
 				return next, err
 			}
 		}
 		c.schema.retain()
 		p.schema = c.schema
 		var replacement *nativeCollectionState
-		if batch != nil {
-			batch.assignStructSlice(&batch.colSlices[i], colCharge)
-			refund := &batch.colRefunds[i]
-			refund.Init(&batch.colSlices[i])
+		if dualBatch != nil {
+			dualBatch.assignStructSlice(&dualBatch.colSlices[i], colCharge)
+			refund := &dualBatch.colRefunds[i]
+			refund.Init(&dualBatch.colSlices[i])
+			replacement = &nativeCollectionState{
+				incarnation:        c.incarnation,
+				documentGeneration: generations[i],
+				schema:             p.schema,
+				domains:            p.domains,
+				pending:            p.pendingDomains,
+				refund:             refund,
+			}
+			replacement.refs.Store(1)
+		} else if multiBatch != nil {
+			multiBatch.assignStructSlice(&multiBatch.colSlices[i], colCharge)
+			refund := &multiBatch.colRefunds[i]
+			refund.Init(&multiBatch.colSlices[i])
 			replacement = &nativeCollectionState{
 				incarnation:        c.incarnation,
 				documentGeneration: generations[i],
@@ -1111,6 +1267,7 @@ func prepareNativeMultiPrimaryUpdates(base *nativeEngineVersion, changes []nativ
 			valAlloc, _ := allocator.(nativeExternalValueAllocator)
 			replacement, err = newNativeCollectionStateWithValueAllocator(c.incarnation, generations[i], p.schema, p.domains, p.pendingDomains, valAlloc, mapAdmit)
 			if err != nil {
+				unwindNativeMultiPrimaryStaging(warmStagingBuf, nextWarmSlot, &coldRoots, count, hasStagingVal, &stagingLeaseVal, stagingLeasePtr)
 				return next, err
 			}
 		}
@@ -1120,10 +1277,12 @@ func prepareNativeMultiPrimaryUpdates(base *nativeEngineVersion, changes []nativ
 
 	next.names, err = setSmallOwnedMap(base.names, names[:count], p.ownedCollections, nativeCollectionLifetime{}, mapAdmit)
 	if err != nil {
+		unwindNativeMultiPrimaryStaging(warmStagingBuf, nextWarmSlot, &coldRoots, count, hasStagingVal, &stagingLeaseVal, stagingLeasePtr)
 		return next, err
 	}
 	next.collections, err = setSmallOwnedMap(base.collections, incs[:count], p.ownedCollections, nativeCollectionLifetime{}, mapAdmit)
 	if err != nil {
+		unwindNativeMultiPrimaryStaging(warmStagingBuf, nextWarmSlot, &coldRoots, count, hasStagingVal, &stagingLeaseVal, stagingLeasePtr)
 		return next, err
 	}
 	if sharePending {
@@ -1132,6 +1291,7 @@ func prepareNativeMultiPrimaryUpdates(base *nativeEngineVersion, changes []nativ
 	} else {
 		next.pending, err = setSmallOwnedMap(base.pending, incs[:count], p.ownedCollections, nativeCollectionLifetime{}, mapAdmit)
 		if err != nil {
+			unwindNativeMultiPrimaryStaging(warmStagingBuf, nextWarmSlot, &coldRoots, count, hasStagingVal, &stagingLeaseVal, stagingLeasePtr)
 			return next, err
 		}
 	}
@@ -1143,8 +1303,14 @@ func prepareNativeMultiPrimaryUpdates(base *nativeEngineVersion, changes []nativ
 			p.ownedDomains[i].pending = coldRoots[i]
 			coldRoots[i] = nil
 		} else if slot := warmSlotIdx[i]; slot >= 0 {
-			p.ownedDomains[i].pending = warmStaging[slot].Publish()
+			p.ownedDomains[i].pending = warmStagingBuf[slot].Publish()
 		}
+	}
+	releaseNativeMultiPrimaryWarmStaging(warmStagingBuf, nextWarmSlot)
+	if hasStagingVal {
+		stagingLeaseVal.Close()
+	} else if stagingLeasePtr != nil {
+		stagingLeasePtr.Close()
 	}
 	return next, nil
 }

@@ -880,6 +880,7 @@ func TestW6C5PrepareNativeMultiPrimaryDeferredBatchDoesNotStarveRootPrepare(t *t
 		t.Fatalf("measure batch prepare: %v", err)
 	}
 	batchReserve := measureBatch.lastExternBytes.Load()
+	batchPeak := max(measureBatch.peakTotalBytes.Load(), budget.Stats().TotalBytes)
 	if err := finishPrivateNative(nBatch.Release()); err != nil {
 		t.Fatal(err)
 	}
@@ -903,10 +904,11 @@ func TestW6C5PrepareNativeMultiPrimaryDeferredBatchDoesNotStarveRootPrepare(t *t
 
 	// Choose a ceiling where:
 	// 1. An upfront batch reservation alone WOULD have fit (before + batchReserve + leaseHeader <= ceil),
-	// 2. Holding that batch reservation on top of the 2 prepared roots EXCEEDS ceil,
-	// 3. Deferring the batch reservation until after primary root prepare lets roots
-	//    succeed, triggers ErrCOWCapacity on AcquireExternal, and succeeds via the
-	//    unbatched fallback without repeating root preparation.
+	// 2. Deferring the batch reservation until after primary root prepare lets roots
+	//    succeed without starvation (externCallsBeforeWriter == 0, writerCalls == 2);
+	//    if batchPeak > ceil, AcquireExternal falls back to unbatched admission, while
+	//    with Wave 7A compact dual batch + SetSmallBatch, batchPeak <= unbatchedPeak
+	//    so the deferred batch itself fits directly under ceil.
 	ceil := unbatchedPeak + 512
 	if before.TotalBytes+batchReserve+leaseHeader > ceil {
 		t.Fatalf("expected upfront batch reserve (%d) to fit under ceil (%d) from baseline (%d)",
@@ -936,7 +938,7 @@ func TestW6C5PrepareNativeMultiPrimaryDeferredBatchDoesNotStarveRootPrepare(t *t
 	if tight.externCalls.Load() != 1 {
 		t.Fatalf("externCalls=%d want 1", tight.externCalls.Load())
 	}
-	if tight.admitCalls.Load() == 0 {
+	if batchPeak > ceil && tight.admitCalls.Load() == 0 {
 		t.Fatal("expected unbatched fallback AdmitNativeBytes calls when deferred batch AcquireExternal exceeded ceil")
 	}
 	for _, name := range []string{"ta", "tb"} {
@@ -1633,9 +1635,9 @@ func TestW6C5PrepareNativeMultiPrimaryPartialRetirementRefundsImmediately(t *tes
 			_ = finishPrivateNative(next1.Release())
 		}
 	}()
-	engineSlice, ok := next1.refund.lease.(*nativeMultiPrimaryLeaseSlice)
+	engineSlice, ok := next1.refund.lease.(*nativeDualPrimaryLeaseSlice)
 	if !ok || engineSlice == nil || engineSlice.parent == nil {
-		t.Fatalf("expected next1.refund.lease to be *nativeMultiPrimaryLeaseSlice, got %T", next1.refund.lease)
+		t.Fatalf("expected next1.refund.lease to be *nativeDualPrimaryLeaseSlice, got %T", next1.refund.lease)
 	}
 	batch := engineSlice.parent
 	leaseHeaderCharge := memtable.COWAllocationCharge(uint64(unsafe.Sizeof(memtable.COWExternalLease{})))
@@ -1654,7 +1656,7 @@ func TestW6C5PrepareNativeMultiPrimaryPartialRetirementRefundsImmediately(t *tes
 	}
 	liveAfterNext1 := batch.liveBytes
 	// Compute exact bytes owned by next1 engine + retired maps + A (everything except B + batch header).
-	batchCharge := memtable.COWAllocationCharge(uint64(unsafe.Sizeof(nativeMultiPrimaryBatchLease{})))
+	batchCharge := memtable.COWAllocationCharge(uint64(unsafe.Sizeof(nativeDualPrimaryBatchLease{})))
 	liveBExpected := batchCharge + batch.colSlices[1].charge + batch.domainSlices[1].charge + batch.mapSlices[1].charge
 	retiredExpected := liveAfterNext1 - liveBExpected
 	if retiredExpected == 0 {
@@ -1896,7 +1898,8 @@ func TestW6C5PrepareNativeMultiPrimaryCOWCapacityUnwindEverySite(t *testing.T) {
 				entries:    []memtable.COWMutation{{Key: []byte("k0"), Value: doc, Flags: node.FlagInline}},
 			}
 		}
-		w6c5AssertUnwindAtEveryAdmit(t, base, budget, changes, 16)
+		// With SetSmallBatch, names + collections drop from 8 admits to 2 (1 engine + 4*3 per-col + 2 engine maps = 15).
+		w6c5AssertUnwindAtEveryAdmit(t, base, budget, changes, 15)
 	})
 }
 

@@ -271,7 +271,7 @@ func (b RangeBounds) intentSubspaceBounds() (start, end []byte) {
 // "\x00sys/txn/<AnchorKey>/<TxnID>" key whose <AnchorKey> lies in
 // [b.StartKey, b.EndKey). Callers MUST still filter yielded keys via
 // b.AllowsBatchKey because AnchorKey prefixes followed by '/' can sort past
-// EndKey when EndKey contains bytes < '/' (0x2f).
+// EndKey when EndKey contains bytes <= '/' (0x2f).
 func (b RangeBounds) txnSubspaceBounds() (start, end []byte) {
 	start = make([]byte, 0, len(systemTxnPrefixBytes)+len(b.StartKey)+1)
 	start = append(start, systemTxnPrefixBytes...)
@@ -284,12 +284,14 @@ func (b RangeBounds) txnSubspaceBounds() (start, end []byte) {
 		end = prefixUpperBound(systemTxnPrefixBytes)
 		return start, end
 	}
-	// If EndKey has a byte < '/' at index i (i > 0), an AnchorKey equal to
-	// EndKey[:i] satisfies AnchorKey < EndKey, yet AnchorKey + '/' > EndKey.
-	// Extending the scan upper bound to EndKey[:i] + ('/'+1) guarantees such
-	// keys are visited and then filtered accurately by b.AllowsBatchKey.
+	// If EndKey has a byte <= '/' at index i (i > 0), an AnchorKey equal to
+	// EndKey[:i] satisfies AnchorKey < EndKey, yet AnchorKey + '/' + TxnID can
+	// sort >= EndKey (both when EndKey[i] < '/' and when EndKey[i] == '/' and
+	// TxnID > EndKey[i+1:]). Extending the scan upper bound to
+	// EndKey[:i] + ('/'+1) guarantees all such keys are visited and then
+	// filtered accurately by b.AllowsBatchKey.
 	for i := 1; i < len(b.EndKey); i++ {
-		if b.EndKey[i] < '/' {
+		if b.EndKey[i] <= '/' {
 			end = make([]byte, 0, len(systemTxnPrefixBytes)+i+1)
 			end = append(end, systemTxnPrefixBytes...)
 			end = append(end, b.EndKey[:i]...)

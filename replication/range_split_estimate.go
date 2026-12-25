@@ -10,10 +10,11 @@ import (
 )
 
 const (
-	splitExactSmallLimit = 64
-	splitLocalStepCount  = 8
-	splitMaxBuckets      = 16
-	splitMaxZoomDepth    = 3
+	splitExactSmallLimit    = 64
+	splitExactSmallMaxSteps = splitExactSmallLimit * 4
+	splitLocalStepCount     = 8
+	splitMaxBuckets         = 16
+	splitMaxZoomDepth       = 3
 )
 
 type weightedSplitSample struct {
@@ -62,12 +63,12 @@ func EstimateRangeSplitKey(db *treedb.DB, bounds RangeBounds) (splitKey []byte, 
 
 	all := make([]weightedSplitSample, 0, len(rawSamples)+len(mvccSamples))
 	for _, s := range rawSamples {
-		if len(s.key) > 0 && s.mass > 0 {
+		if bounds.ContainsKey(s.key) && s.mass > 0 {
 			all = append(all, s)
 		}
 	}
 	for _, s := range mvccSamples {
-		if len(s.key) > 0 && s.mass > 0 {
+		if bounds.ContainsKey(s.key) && s.mass > 0 {
 			all = append(all, s)
 		}
 	}
@@ -127,7 +128,7 @@ func EstimateRangeSplitKey(db *treedb.DB, bounds RangeBounds) (splitKey []byte, 
 			}
 		}
 	}
-	if len(candidate) == 0 || (len(bounds.EndKey) > 0 && bytes.Compare(candidate, bounds.EndKey) >= 0) {
+	if len(candidate) == 0 || !bounds.ContainsKey(candidate) {
 		return nil, false, nil
 	}
 	out := make([]byte, len(candidate))
@@ -145,14 +146,20 @@ func estimateSubspaceSamples(snap treedb.Snapshot, start, end []byte, isMVCC boo
 		return decodeMVCCLogicalKey(raw)
 	}
 
-	// Fast probe for empty or small ranges (<= splitExactSmallLimit entries).
+	// Fast probe for empty or small ranges (<= splitExactSmallLimit distinct
+	// keys AND <= splitExactSmallMaxSteps physical entries so a hot MVCC key
+	// with deep version history never degenerates into an O(N) scan).
 	it, err := snap.Iterator(start, end)
 	if err != nil {
 		return nil, err
 	}
 	small := make([][]byte, 0, splitExactSmallLimit+1)
-	var minPhys []byte
-	for it.Valid() && len(small) <= splitExactSmallLimit {
+	var (
+		minPhys []byte
+		steps   int
+	)
+	for it.Valid() && len(small) <= splitExactSmallLimit && steps < splitExactSmallMaxSteps {
+		steps++
 		if minPhys == nil {
 			minPhys = it.KeyCopy(nil)
 		}

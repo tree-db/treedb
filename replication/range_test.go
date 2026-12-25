@@ -539,6 +539,183 @@ func TestEstimateRangeSplitKey_AccuracyAndLatency(t *testing.T) {
 			t.Fatalf("single-key range: got ok=%v err=%v", ok, err)
 		}
 	})
+
+	t.Run("multiversion_mvcc_and_leading_nul_filter", func(t *testing.T) {
+		db := openTestEmbeddedDB(t)
+		batch := db.NewBatch()
+		// Leading-NUL logical keys in MVCC subspace must never be returned as splitKey.
+		if err := batch.Set(encodeTestMVCCPhysicalKey([]byte("\x00internal-a"), 1), []byte("v")); err != nil {
+			t.Fatalf("set nul mvcc: %v", err)
+		}
+		if err := batch.Set(encodeTestMVCCPhysicalKey([]byte("\x00internal-b"), 1), []byte("v")); err != nil {
+			t.Fatalf("set nul mvcc: %v", err)
+		}
+		// One hot MVCC key with 1000 versions + distinct keys in ["a", "z").
+		for v := uint64(1); v <= 1000; v++ {
+			if err := batch.Set(encodeTestMVCCPhysicalKey([]byte("a/hot"), v), []byte("h")); err != nil {
+				t.Fatalf("set hot: %v", err)
+			}
+		}
+		for i := 0; i < 200; i++ {
+			if err := batch.Set(encodeTestMVCCPhysicalKey([]byte(fmt.Sprintf("k/%04d", i)), 10), []byte("v")); err != nil {
+				t.Fatalf("set k: %v", err)
+			}
+		}
+		if err := batch.Write(); err != nil {
+			t.Fatalf("write: %v", err)
+		}
+		_ = batch.Close()
+
+		bounds := replication.RangeBounds{StartKey: nil, EndKey: nil}
+		splitKey, ok, err := replication.EstimateRangeSplitKey(db, bounds)
+		if err != nil || !ok {
+			t.Fatalf("EstimateRangeSplitKey multiversion got=(%q, %v, %v)", splitKey, ok, err)
+		}
+		if len(splitKey) == 0 || splitKey[0] == 0x00 {
+			t.Fatalf("EstimateRangeSplitKey returned leading-NUL splitKey: %x", splitKey)
+		}
+		if err := (replication.RangeBounds{StartKey: nil, EndKey: splitKey}).Validate(); err != nil {
+			t.Fatalf("splitKey %x fails RangeBounds.Validate: %v", splitKey, err)
+		}
+	})
+}
+
+func TestRangeSnapshot_SlashEndKeyTxnSubspaceAndInheritedApplierPurgeAndLegacyIsolation(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+
+	t.Run("slash_endkey_txn_records_preserved_and_purged", func(t *testing.T) {
+		for _, endKey := range [][]byte{[]byte("a/"), []byte("a/k-015")} {
+			srcDB := openTestEmbeddedDB(t)
+			bounds := replication.RangeBounds{StartKey: []byte("a"), EndKey: endKey}
+			applier, err := replication.NewStateApplier(srcDB, replication.Options{
+				Bounds:                  &bounds,
+				UseSystemRangeNamespace: true,
+			})
+			if err != nil {
+				t.Fatalf("applier: %v", err)
+			}
+			txnKey := []byte("\x00sys/txn/a/txn-999")
+			if _, err := applier.Apply(ctx, replication.CommandEnvelope{
+				Watermark:      replication.Watermark{PartitionID: "r-slash", Epoch: 1, Term: 1, Index: 1},
+				IdempotencyKey: "idem-slash-1",
+			}, func(batch treedb.Batch, _ replication.CommandEnvelope) ([]byte, error) {
+				if err := batch.Set([]byte("a"), []byte("val-a")); err != nil {
+					return nil, err
+				}
+				return []byte("ok"), batch.Set(txnKey, []byte("staging"))
+			}); err != nil {
+				t.Fatalf("apply(%q): %v", endKey, err)
+			}
+			wm, err := applier.AppliedWatermark("r-slash")
+			if err != nil {
+				t.Fatalf("wm: %v", err)
+			}
+			var buf bytes.Buffer
+			expStats, err := replication.ExportRangeSnapshotCutStream(ctx, srcDB, &buf, wm, replication.RangeSnapshotCutOptions{
+				Bounds:  bounds,
+				Applier: applier,
+			})
+			if err != nil || expStats.TxnKeys != 1 {
+				t.Fatalf("export(%q): stats=%+v err=%v (want TxnKeys=1)", endKey, expStats, err)
+			}
+
+			dstDB := openTestEmbeddedDB(t)
+			dstApplier, err := replication.NewStateApplier(dstDB, replication.Options{
+				Bounds:                  &bounds,
+				UseSystemRangeNamespace: true,
+			})
+			if err != nil {
+				t.Fatalf("dstApplier: %v", err)
+			}
+			// Seed a stale idempotency entry on dstDB before install; omit
+			// UseSystemRangeNamespace in opts so InstallRangeSnapshotCutStream
+			// inherits it from Applier and must purge the stale entry cleanly.
+			if _, err := dstApplier.Apply(ctx, replication.CommandEnvelope{
+				Watermark:      replication.Watermark{PartitionID: "r-slash", Epoch: 1, Term: 1, Index: 1},
+				IdempotencyKey: "stale-idem-must-be-purged",
+			}, func(batch treedb.Batch, _ replication.CommandEnvelope) ([]byte, error) {
+				return []byte("old"), batch.Set([]byte("a"), []byte("stale"))
+			}); err != nil {
+				t.Fatalf("seed stale dst: %v", err)
+			}
+
+			if _, err := replication.InstallRangeSnapshotCutStream(ctx, dstDB, bytes.NewReader(buf.Bytes()), replication.RangeSnapshotCutOptions{
+				Bounds:  bounds,
+				Applier: dstApplier,
+			}); err != nil {
+				t.Fatalf("install(%q): %v", endKey, err)
+			}
+			if v, err := dstDB.Get(txnKey); err != nil || !bytes.Equal(v, []byte("staging")) {
+				t.Fatalf("install(%q) missed txnKey %q: got=(%q, %v)", endKey, txnKey, v, err)
+			}
+			if found, _, err := dstApplier.LookupIdempotency("r-slash", "stale-idem-must-be-purged"); err != nil || found {
+				t.Fatalf("install(%q) failed to purge stale system-namespace idempotency key: found=%v err=%v", endKey, found, err)
+			}
+
+			purgeStats, err := replication.PurgeRangeKeys(ctx, dstDB, bounds, "r-slash", replication.RangeSnapshotCutOptions{
+				Applier: dstApplier,
+			})
+			if err != nil || purgeStats.TxnKeys != 1 {
+				t.Fatalf("purge(%q): stats=%+v err=%v (want TxnKeys=1)", endKey, purgeStats, err)
+			}
+			if has, err := dstDB.Has(txnKey); err != nil || has {
+				t.Fatalf("purge(%q) left orphan txnKey: has=%v err=%v", endKey, has, err)
+			}
+		}
+	})
+
+	t.Run("legacy_namespace_metadata_excluded_from_raw_subspace", func(t *testing.T) {
+		srcDB := openTestEmbeddedDB(t)
+		bounds := replication.RangeBounds{StartKey: []byte("A"), EndKey: []byte("z")} // spans "__treedb_repl/"
+		r1, err := replication.NewStateApplier(srcDB, replication.Options{Bounds: &bounds})
+		if err != nil {
+			t.Fatalf("r1: %v", err)
+		}
+		if _, err := r1.Apply(ctx, replication.CommandEnvelope{
+			Watermark: replication.Watermark{PartitionID: "p-legacy-1", Epoch: 1, Term: 1, Index: 1},
+		}, func(batch treedb.Batch, _ replication.CommandEnvelope) ([]byte, error) {
+			return nil, batch.Set([]byte("M/k1"), []byte("v1"))
+		}); err != nil {
+			t.Fatalf("apply p1: %v", err)
+		}
+		// Sibling partition using legacy metadata in the same DB must NOT leak
+		// into p-legacy-1's export or be deleted when purging p-legacy-1.
+		if _, err := r1.Apply(ctx, replication.CommandEnvelope{
+			Watermark: replication.Watermark{PartitionID: "p-legacy-sibling", Epoch: 1, Term: 1, Index: 7},
+		}, func(batch treedb.Batch, _ replication.CommandEnvelope) ([]byte, error) {
+			return nil, nil
+		}); err != nil {
+			t.Fatalf("apply sibling: %v", err)
+		}
+
+		wm1, err := r1.AppliedWatermark("p-legacy-1")
+		if err != nil {
+			t.Fatalf("wm1: %v", err)
+		}
+		var buf bytes.Buffer
+		stats, err := replication.ExportRangeSnapshotCutStream(ctx, srcDB, &buf, wm1, replication.RangeSnapshotCutOptions{
+			Bounds:  bounds,
+			Applier: r1,
+		})
+		if err != nil {
+			t.Fatalf("legacy export: %v", err)
+		}
+		if stats.RawKeys != 1 || stats.MetaKeys != 1 {
+			t.Fatalf("legacy metadata leaked into raw subspace: stats=%+v (want RawKeys=1 MetaKeys=1)", stats)
+		}
+
+		if _, err := replication.PurgeRangeKeys(ctx, srcDB, bounds, "p-legacy-1", replication.RangeSnapshotCutOptions{
+			Applier: r1,
+		}); err != nil {
+			t.Fatalf("legacy purge: %v", err)
+		}
+		sibWM, err := r1.AppliedWatermark("p-legacy-sibling")
+		if err != nil || sibWM.Index != 7 {
+			t.Fatalf("legacy purge wiped sibling partition watermark: got=(%+v, %v)", sibWM, err)
+		}
+	})
 }
 
 func BenchmarkStateApplier_RangeBoundsGuard(b *testing.B) {

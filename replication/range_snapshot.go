@@ -113,6 +113,23 @@ func resolveRangeNamespace(db *treedb.DB, opts RangeSnapshotCutOptions) (useSysR
 	return false, norm, nil
 }
 
+func legacyMetaNamespacePrefix(keyPrefix string) []byte {
+	out := make([]byte, 0, len(keyPrefix)+1)
+	out = append(out, keyPrefix...)
+	out = append(out, 0x00)
+	return out
+}
+
+func rawSubspaceFilter(useSysRange bool, keyPrefix string) func([]byte) bool {
+	if useSysRange {
+		return nil
+	}
+	legacyPrefix := legacyMetaNamespacePrefix(keyPrefix)
+	return func(k []byte) bool {
+		return !bytes.HasPrefix(k, legacyPrefix)
+	}
+}
+
 func legacyPartitionMetaPrefixes(keyPrefix, partitionID string) (wmKey, idemPrefix, ringPrefix []byte) {
 	wmKey = watermarkKeyFor(false, keyPrefix, partitionID)
 	partLen := strconv.Itoa(len(partitionID))
@@ -353,7 +370,7 @@ func ExportRangeSnapshotCutStream(
 	}
 
 	rawStart, rawEnd := opts.Bounds.RawSubspaceBounds()
-	if err := streamRange(subspaceRaw, rawStart, rawEnd, nil); err != nil {
+	if err := streamRange(subspaceRaw, rawStart, rawEnd, rawSubspaceFilter(useSysRange, keyPrefix)); err != nil {
 		return RangeSnapshotStats{}, err
 	}
 	intentStart, intentEnd := opts.Bounds.intentSubspaceBounds()
@@ -652,6 +669,7 @@ func InstallRangeSnapshotCutStream(
 		recordCount uint64
 		hasWMRecord bool
 		wmKeyBytes  = watermarkKeyFor(useSysRange, keyPrefix, partID)
+		rawFilter   = rawSubspaceFilter(useSysRange, keyPrefix)
 		recHdr      [10]byte
 		tagBuf      [1]byte
 		crcBuf      [4]byte
@@ -738,7 +756,7 @@ func InstallRangeSnapshotCutStream(
 		// Validate subspace membership and range bounds strictly before staging.
 		switch subspace {
 		case subspaceRaw:
-			if !opts.Bounds.ContainsKey(k) {
+			if !opts.Bounds.ContainsKey(k) || (rawFilter != nil && !rawFilter(k)) {
 				return RangeSnapshotStats{}, fmt.Errorf("%w: raw key outside range bounds", ErrOutOfRangeBounds)
 			}
 			stats.RawKeys++
@@ -805,6 +823,8 @@ func InstallRangeSnapshotCutStream(
 		batchBytes = defaultRangeBatchLen
 	}
 	purgeOpts := opts
+	purgeOpts.UseSystemRangeNamespace = useSysRange
+	purgeOpts.KeyPrefix = keyPrefix
 	purgeOpts.Applier = nil // already holding lock if opts.Applier != nil
 	if _, err := PurgeRangeKeys(ctx, db, opts.Bounds, partID, purgeOpts); err != nil {
 		return RangeSnapshotStats{}, err
@@ -1008,7 +1028,7 @@ func PurgeRangeKeys(
 	}
 
 	rawStart, rawEnd := bounds.RawSubspaceBounds()
-	if err := purgeSpan(subspaceRaw, rawStart, rawEnd, nil); err != nil {
+	if err := purgeSpan(subspaceRaw, rawStart, rawEnd, rawSubspaceFilter(useSysRange, keyPrefix)); err != nil {
 		return RangePurgeStats{}, err
 	}
 	intentStart, intentEnd := bounds.intentSubspaceBounds()

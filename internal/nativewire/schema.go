@@ -3,6 +3,7 @@ package nativewire
 import (
 	"fmt"
 	"sort"
+	"sync"
 )
 
 type CommandKind uint8
@@ -94,12 +95,17 @@ func NewRegistry(commands ...CommandSchema) (*Registry, error) {
 	return r, nil
 }
 
-func MustV1Registry() *Registry {
+var cachedV1Registry = sync.OnceValue(func() *Registry {
 	r, err := NewRegistry(v1CommandSchemas()...)
 	if err != nil {
 		panic(err)
 	}
 	return r
+})
+
+// MustV1Registry returns the shared, immutable v1 command schema registry.
+func MustV1Registry() *Registry {
+	return cachedV1Registry()
 }
 
 func (r *Registry) LookupCommand(id CommandID, version uint64) (*CommandSchema, bool) {

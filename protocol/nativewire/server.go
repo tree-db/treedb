@@ -104,37 +104,39 @@ type ServerOptions struct {
 
 // Server serves native-wire control and command frames for TreeDB.
 type Server struct {
-	limits                          iwire.Limits
-	maxInFlight                     int
-	maxConnections                  int
-	maxCollectionHandles            int
-	maxCachedCollections            int
-	maxOpenCursors                  int
-	maxCursorRetainedBytes          int
-	maxScanDocuments                int
-	defaultCursorBatchSize          int
-	cursorIdleTimeout               time.Duration
-	defaultAckPolicy                iwire.AckPolicy
-	maxMetadataIdempotencyEntries   int
-	insertBatchCombineMaxBatch      int
-	insertBatchCombineDrainYields   int
-	registry                        *iwire.Registry
-	collections                     *collections.CollectionManager
-	backend                         *backenddb.DB
-	clusterSubmitter                ClusterSubmitter
-	clusterReadCoordinator          ClusterReadCoordinator
-	vectorPartitionOperations       *public.OperationsV1
-	vectorPartitionNodeConfigSHA256 string
-	vectorPartitionDraining         func() bool
-	connectionIdleTimeout           time.Duration
-	documentService                 *documentservice.Service
-	catalogVersion                  atomic.Uint64
-	dropEpoch                       atomic.Uint64
-	dropMu                          sync.RWMutex
-	droppedEpochs                   map[string]uint64
-	droppedEpochFloor               uint64
-	retryCache                      nativeRetryWriteCache
-	insertBatchCombiner             nativewireInsertBatchCombiner
+	limits                            iwire.Limits
+	maxInFlight                       int
+	maxConnections                    int
+	maxCollectionHandles              int
+	maxCachedCollections              int
+	maxOpenCursors                    int
+	maxCursorRetainedBytes            int
+	maxScanDocuments                  int
+	defaultCursorBatchSize            int
+	cursorIdleTimeout                 time.Duration
+	defaultAckPolicy                  iwire.AckPolicy
+	maxMetadataIdempotencyEntries     int
+	insertBatchCombineMaxBatch        int
+	insertBatchCombineDrainYields     int
+	registry                          *iwire.Registry
+	collections                       *collections.CollectionManager
+	backend                           *backenddb.DB
+	clusterSubmitter                  ClusterSubmitter
+	clusterReadCoordinator            ClusterReadCoordinator
+	vectorPartitionOperations         *public.OperationsV1
+	vectorPartitionNodeConfigSHA256   string
+	vectorPartitionDraining           func() bool
+	connectionIdleTimeout             time.Duration
+	documentService                   *documentservice.Service
+	catalogVersion                    atomic.Uint64
+	allowCatalogVersionWithoutBackend bool
+	responseAckOverride               iwire.AckPolicy
+	dropEpoch                         atomic.Uint64
+	dropMu                            sync.RWMutex
+	droppedEpochs                     map[string]uint64
+	droppedEpochFloor                 uint64
+	retryCache                        nativeRetryWriteCache
+	insertBatchCombiner               nativewireInsertBatchCombiner
 
 	closed              atomic.Bool
 	connMu              sync.Mutex

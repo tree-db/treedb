@@ -8,7 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"slices"
-	"sync"
 	"unicode/utf8"
 
 	"treedb.dev/collections"
@@ -53,22 +52,10 @@ const (
 	maxDeterministicUint32                   = uint64(^uint32(0))
 )
 
-var (
-	deterministicEntryRegistryOnce sync.Once
-	deterministicEntryRegistry     *Registry
-	deterministicEntryRegistryErr  error
-
-	errDeterministicTemplateUnresolved = errors.New("deterministic template requires storage resolver")
-)
+var errDeterministicTemplateUnresolved = errors.New("deterministic template requires storage resolver")
 
 func deterministicRegistry() *Registry {
-	deterministicEntryRegistryOnce.Do(func() {
-		deterministicEntryRegistry, deterministicEntryRegistryErr = NewRegistry(v1CommandSchemas()...)
-	})
-	if deterministicEntryRegistryErr != nil {
-		panic(deterministicEntryRegistryErr)
-	}
-	return deterministicEntryRegistry
+	return MustV1Registry()
 }
 
 type DeterministicEntry struct {

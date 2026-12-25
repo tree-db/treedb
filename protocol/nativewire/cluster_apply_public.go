@@ -4,7 +4,7 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
-	"fmt"
+	"sync"
 
 	"treedb.dev/collections"
 	iwire "treedb.dev/internal/nativewire"
@@ -26,10 +26,7 @@ type ClusterCommandEntryMetadataV1 struct {
 // mutation command and extracts its public routing and idempotency metadata.
 func InspectClusterCommandEntryV1(entry []byte) (ClusterCommandEntryMetadataV1, error) {
 	limits := iwire.DefaultLimits()
-	if err := ValidateClusterCommandEntryV1(entry, limits); err != nil {
-		return ClusterCommandEntryMetadataV1{}, err
-	}
-	decoded, err := iwire.DecodeDeterministicEntry(entry, limits)
+	decoded, err := decodeValidatedClusterCommandEntryV1(entry, limits)
 	if err != nil {
 		return ClusterCommandEntryMetadataV1{}, err
 	}
@@ -166,6 +163,37 @@ func DecodeClusterSubmitResultV1(raw []byte) (ClusterSubmitResult, error) {
 	}, nil
 }
 
+var clusterApplyServerPool = sync.Pool{
+	New: func() any {
+		return &Server{
+			maxMetadataIdempotencyEntries: 1,
+		}
+	},
+}
+
+func acquireClusterApplyServer(limits iwire.Limits, localAck, actualAck AckPolicy, mgr *collections.CollectionManager, catalogVersion uint64, hasCatalogVersion bool) *Server {
+	srv := clusterApplyServerPool.Get().(*Server)
+	srv.limits = limits
+	srv.defaultAckPolicy = localAck
+	srv.responseAckOverride = actualAck
+	srv.collections = mgr
+	srv.allowCatalogVersionWithoutBackend = hasCatalogVersion
+	srv.catalogVersion.Store(catalogVersion)
+	return srv
+}
+
+func releaseClusterApplyServer(srv *Server) {
+	srv.collections = nil
+	srv.responseAckOverride = 0
+	srv.allowCatalogVersionWithoutBackend = false
+	srv.catalogVersion.Store(0)
+	if len(srv.metadataIdempotency) > 0 {
+		clear(srv.metadataIdempotency)
+		srv.metadataIdemOrder = srv.metadataIdemOrder[:0]
+	}
+	clusterApplyServerPool.Put(srv)
+}
+
 // ApplyClusterCommandEntryV1 deterministically validates and applies a single
 // replicated CommandEntryV1 payload against mgr, returning the shaped
 // ClusterSubmitResult ready for nativewire.Server and mongo_gateway.Server.
@@ -188,10 +216,7 @@ func ApplyClusterCommandEntryV1(
 		return ClusterSubmitResult{}, errors.New("nativewire: collection manager is nil")
 	}
 	limits := iwire.DefaultLimits()
-	if err := ValidateClusterCommandEntryV1(entry, limits); err != nil {
-		return ClusterSubmitResult{}, err
-	}
-	decoded, err := iwire.DecodeDeterministicEntry(entry, limits)
+	decoded, err := decodeValidatedClusterCommandEntryV1(entry, limits)
 	if err != nil {
 		return ClusterSubmitResult{}, err
 	}
@@ -219,31 +244,76 @@ func ApplyClusterCommandEntryV1(
 		)
 	}
 
-	// Build a local non-cluster Server facade over mgr so we reuse the exact
-	// production validation, BSON/JSON decoding, catalog-guard, and response
-	// section encoding logic with zero duplicated protocol semantics.
-	localSrv := NewServer(ServerOptions{
-		Limits:           limits,
-		DefaultAckPolicy: localAck,
-		Collections:      mgr,
-	})
-	defer func() { _ = localSrv.Close() }()
-	// Strip request-level AckPolicy/CatalogVersion overrides if AckRaftCommitted
-	// was requested so local handlers do not reject AckRaftCommitted locally.
-	execSections := rewriteSectionsForLocalApply(decoded.Sections, localAck)
+	expectedCatVer, hasExpectedCatVer, err := expectedCatalogVersionFromSections(decoded.Sections)
+	if err != nil {
+		return ClusterSubmitResult{}, err
+	}
+	if !hasExpectedCatVer && metadata.HasExpectedCatalogVersion {
+		expectedCatVer = metadata.ExpectedCatalogVersion
+		hasExpectedCatVer = true
+	}
+
+	// Reuse a pooled local non-cluster Server facade over mgr so we execute
+	// the exact production validation, BSON/JSON decoding, and response
+	// section encoding logic with zero duplicated protocol semantics and zero
+	// per-apply Server/registry/channel allocations.
+	actualAck := requestedAck
+	localSrv := acquireClusterApplyServer(limits, localAck, actualAck, mgr, expectedCatVer, hasExpectedCatVer)
+	defer releaseClusterApplyServer(localSrv)
+
+	// Strip request-level AckPolicy/CatalogVersion overrides so local handlers
+	// do not reject AckRaftCommitted or perform single-node catalog fencing
+	// (fencing is enforced at cluster admission/route preflight).
+	var execBuf [16]iwire.Section
+	var ackBuf [binary.MaxVarintLen64]byte
+	execSections := rewriteSectionsForLocalApplyInto(execBuf[:0], decoded.Sections, localAck, ackBuf[:0])
 
 	var respSections []iwire.Section
 	switch decoded.CommandID {
 	case iwire.CommandCreateCollection:
 		respSections, err = localSrv.handleCreateCollection(execSections)
 	case iwire.CommandInsertBatch:
-		respSections, err = localSrv.handleInsertBatch(nil, execSections)
+		var resultIDs [][]byte
+		var insertedCount int
+		var catVer uint64
+		var hasCatVer bool
+		resultIDs, insertedCount, _, catVer, hasCatVer, err = localSrv.insertBatch(nil, execSections, !metadata.OmitResultIDs)
+		if err == nil {
+			n := 0
+			if !metadata.OmitResultIDs {
+				n++
+			}
+			if !metadata.OmitResponseMeta {
+				n++
+			}
+			if n > 0 {
+				respSections = make([]iwire.Section, 0, n)
+				if !metadata.OmitResultIDs {
+					respSections = append(respSections, iwire.Section{
+						ID:    iwire.SectionDocumentIDs,
+						Bytes: iwire.AppendByteVector(nil, resultIDs...),
+					})
+				}
+				if !metadata.OmitResponseMeta {
+					respSections = append(respSections, ackMetaCountsVersion(actualAck, catVer, hasCatVer, responseMetaCount{key: "inserted_count", value: insertedCount}))
+				}
+			}
+		}
 	case iwire.CommandReplaceBatch:
 		respSections, err = localSrv.handleReplaceBatch(nil, execSections)
+		if err == nil && metadata.OmitResponseMeta {
+			respSections = nil
+		}
 	case iwire.CommandDeleteBatch:
 		respSections, err = localSrv.handleDeleteBatch(nil, execSections)
+		if err == nil && metadata.OmitResponseMeta {
+			respSections = nil
+		}
 	case iwire.CommandUpdateBSONSet:
 		respSections, err = localSrv.handleUpdateBSONSet(nil, execSections)
+		if err == nil && metadata.OmitResponseMeta {
+			respSections = nil
+		}
 	default:
 		return ClusterSubmitResult{}, protocolError(
 			iwire.ErrUnsupportedFeature,
@@ -255,59 +325,37 @@ func ApplyClusterCommandEntryV1(
 		return ClusterSubmitResult{}, err
 	}
 
-	actualAck := requestedAck
-	respSections, err = rewriteResponseAckPolicy(respSections, actualAck, metadata.OmitResultIDs, metadata.OmitResponseMeta)
-	if err != nil {
-		return ClusterSubmitResult{}, err
-	}
 	catVer, hasCatVer := localSrv.mutationCatalogVersion()
+	if hasCatVer && decoded.CommandID == iwire.CommandCreateCollection && expectedCatVer == ^uint64(0) && catVer == 0 {
+		catVer = ^uint64(0)
+	}
 	return ClusterSubmitResult{
 		ActualAck:            actualAck,
 		CommittedRecoverable: actualAck == AckRaftCommitted,
 		CommittedApplied:     true,
-		ResponseSections:     cloneSections(respSections),
+		ResponseSections:     respSections,
 		CatalogVersion:       catVer,
 		HasCatalogVersion:    hasCatVer,
 	}, nil
 }
 
-func rewriteSectionsForLocalApply(sections []iwire.Section, localAck AckPolicy) []iwire.Section {
-	out := make([]iwire.Section, 0, len(sections))
+func rewriteSectionsForLocalApplyInto(dst []iwire.Section, sections []iwire.Section, localAck AckPolicy, ackBuf []byte) []iwire.Section {
+	var ackPayload []byte
 	for _, sec := range sections {
 		switch sec.ID {
 		case iwire.SectionAckPolicy:
-			out = append(out, ackSection(localAck))
+			if ackPayload == nil {
+				ackPayload = binary.AppendUvarint(ackBuf[:0], uint64(localAck))
+			}
+			dst = append(dst, iwire.Section{ID: iwire.SectionAckPolicy, Bytes: ackPayload})
 		case iwire.SectionExpectedCatalogVersion:
 			// Catalog version fencing is enforced at cluster admission/route
 			// preflight; skipping the local single-node counter prevents false
 			// mismatches when replicas apply commands via a transient Server.
 			continue
 		default:
-			out = append(out, sec)
+			dst = append(dst, sec)
 		}
 	}
-	return out
-}
-
-func rewriteResponseAckPolicy(sections []iwire.Section, actualAck AckPolicy, omitResultIDs, omitMeta bool) ([]iwire.Section, error) {
-	out := make([]iwire.Section, 0, len(sections))
-	for _, sec := range sections {
-		if omitResultIDs && sec.ID == iwire.SectionDocumentIDs {
-			continue
-		}
-		if sec.ID == iwire.SectionResponseMeta {
-			if omitMeta {
-				continue
-			}
-			values, err := decodeStringMap(sec.Bytes)
-			if err != nil {
-				return nil, fmt.Errorf("nativewire: decode response_meta: %w", err)
-			}
-			values["actual_ack_policy"] = fmt.Sprintf("%d", actualAck)
-			out = append(out, iwire.Section{ID: iwire.SectionResponseMeta, Bytes: appendStringMap(nil, values)})
-			continue
-		}
-		out = append(out, sec)
-	}
-	return out, nil
+	return dst
 }

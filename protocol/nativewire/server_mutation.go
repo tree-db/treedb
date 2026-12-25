@@ -247,6 +247,13 @@ func (s *Server) mutationCatalogVersion() (uint64, bool) {
 	return version, err == nil
 }
 
+func (s *Server) effectiveResponseAck(ack iwire.AckPolicy) iwire.AckPolicy {
+	if s != nil && s.responseAckOverride != 0 {
+		return s.responseAckOverride
+	}
+	return ack
+}
+
 func (s *Server) decodeInsertBatchFastRequest(state *connState, sections []iwire.Section) (insertBatchFastRequest, bool, error) {
 	if len(sections) == 0 || sections[0].ID != iwire.SectionCommandHeader {
 		return insertBatchFastRequest{}, false, nil
@@ -477,7 +484,7 @@ func (s *Server) handleReplaceBatch(state *connState, sections []iwire.Section) 
 		return nil, err
 	}
 	catalogVersion, hasCatalogVersion := s.mutationCatalogVersion()
-	return []iwire.Section{ackMetaCountsVersionInto(state, actualAck, catalogVersion, hasCatalogVersion,
+	return []iwire.Section{ackMetaCountsVersionInto(state, s.effectiveResponseAck(actualAck), catalogVersion, hasCatalogVersion,
 		responseMetaCount{key: "matched_count", value: matched},
 		responseMetaCount{key: "modified_count", value: modified},
 	)}, nil
@@ -574,7 +581,7 @@ func (s *Server) handleUpdateBSONSet(state *connState, sections []iwire.Section)
 		return nil, err
 	}
 	catalogVersion, hasCatalogVersion := s.mutationCatalogVersion()
-	return []iwire.Section{ackMetaCountsVersionInto(state, actualAck, catalogVersion, hasCatalogVersion,
+	return []iwire.Section{ackMetaCountsVersionInto(state, s.effectiveResponseAck(actualAck), catalogVersion, hasCatalogVersion,
 		responseMetaCount{key: "matched_count", value: boolCount(matched)},
 		responseMetaCount{key: "modified_count", value: boolCount(modified)},
 	)}, nil
@@ -797,7 +804,7 @@ func (s *Server) handleDeleteBatch(state *connState, sections []iwire.Section) (
 		return nil, err
 	}
 	catalogVersion, hasCatalogVersion := s.mutationCatalogVersion()
-	return []iwire.Section{ackMetaSingleCountVersionInto(state, actualAck, catalogVersion, hasCatalogVersion, "deleted_count", deleted)}, nil
+	return []iwire.Section{ackMetaSingleCountVersionInto(state, s.effectiveResponseAck(actualAck), catalogVersion, hasCatalogVersion, "deleted_count", deleted)}, nil
 }
 
 func ackMetaSingleCountVersionInto(state *connState, policy AckPolicy, catalogVersion uint64, hasCatalogVersion bool, key string, value int) iwire.Section {

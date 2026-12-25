@@ -1437,33 +1437,51 @@ func (p *cowPreparedCut) publishAccepted(ticket rootpublication.AcceptedTicket) 
 	return nil, returnCustody, nil
 }
 
-// publishAcceptedWave atomically swaps p.next into c.cut AND installs all
-// tickets[0..len-1] sequentially under c.cutMu.Lock() so LogicalFrontiers().V
-// never advances ahead of c.cut.logicalSeq and coalesceCoveredTailLocked
-// collapses the entire wave into a single FIFO slot. Caller holds writerMu and
-// the wave's shared CommandWALStagingGuardV1 (commandWALRawPublishMu).
+// publishAcceptedWave validates the full wave under p.mu BEFORE publishing any
+// shard root or locking c.cutMu (strict lock order p.mu -> c.cutMu), swaps
+// p.next into c.cut, and infallibly commits all tickets atomically so
+// LogicalFrontiers().V/C never advance partially and publishAcceptedWave can
+// never fail after c.cut = p.next. Caller holds writerMu and the wave's shared
+// CommandWALStagingGuardV1 (commandWALRawPublishMu).
 func (p *cowPreparedCut) publishAcceptedWave(tickets []rootpublication.AcceptedTicket, startSeq uint64) (*cowReadCut, error) {
 	if p.consumed {
 		panic("consumed COW cut")
 	}
 	c := p.cache
-	// Validate ticket_0 before publishing any shard root or swapping c.cut so
-	// an invalid initial ticket leaves c.cut completely untouched.
-	var firstInstall rootpublication.AcceptedInstall
-	hasTickets := len(tickets) > 0 && tickets[0].Valid()
-	firstCommitted := false
+	hasTickets := false
+	for _, tk := range tickets {
+		if tk.Valid() {
+			hasTickets = true
+			break
+		}
+	}
+	var waveInstall rootpublication.AcceptedWaveInstall
+	waveCommitted := false
 	if hasTickets {
+		if c.prefix == nil {
+			return nil, rootpublication.ErrAcceptedReceipt
+		}
+		var stackDesc [cowFlatCombinerMaxGroup]rootpublication.AcceptedDescriptor
+		var descriptors []rootpublication.AcceptedDescriptor
+		if len(tickets) <= len(stackDesc) {
+			descriptors = stackDesc[:len(tickets)]
+		} else {
+			descriptors = make([]rootpublication.AcceptedDescriptor, len(tickets))
+		}
+		for i := range tickets {
+			descriptors[i] = rootpublication.AcceptedDescriptor{
+				Sequence:    startSeq + uint64(i+1),
+				RootNeutral: false,
+			}
+		}
 		var err error
-		firstInstall, err = tickets[0].BeginInstall(rootpublication.AcceptedDescriptor{
-			Sequence:    startSeq + 1,
-			RootNeutral: false,
-		})
+		waveInstall, err = c.prefix.BeginInstallWave(tickets, descriptors)
 		if err != nil {
 			return nil, err
 		}
 		defer func() {
-			if !firstCommitted {
-				firstInstall.Abort()
+			if !waveCommitted {
+				waveInstall.Abort()
 			}
 		}()
 	}
@@ -1489,24 +1507,9 @@ func (p *cowPreparedCut) publishAcceptedWave(tickets []rootpublication.AcceptedT
 		panic("COW opening cut changed")
 	}
 	c.cut = p.next
-	var waveErr error
 	if hasTickets {
-		firstInstall.Commit()
-		firstCommitted = true
-		for i := 1; i < len(tickets); i++ {
-			if !tickets[i].Valid() {
-				continue
-			}
-			install, err := tickets[i].BeginInstall(rootpublication.AcceptedDescriptor{
-				Sequence:    startSeq + uint64(i+1),
-				RootNeutral: false,
-			})
-			if err != nil {
-				waveErr = err
-				break
-			}
-			install.Commit()
-		}
+		waveInstall.Commit()
+		waveCommitted = true
 	}
 	c.activeCuts.Add(1)
 	p.next.refs.Store(1)
@@ -1515,12 +1518,6 @@ func (p *cowPreparedCut) publishAcceptedWave(tickets []rootpublication.AcceptedT
 	last := old.refs.Add(-2) == 0
 	c.cutMu.Unlock()
 	p.consumed = true
-	if waveErr != nil {
-		if last {
-			return old, waveErr
-		}
-		return nil, waveErr
-	}
 	if last {
 		return old, nil
 	}

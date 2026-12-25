@@ -961,10 +961,8 @@ func (db *DB) executeCOWFlatCombinerGroup(group []*cowCombinerReq) {
 			}
 			bk.cowState.inPublication = false
 		}
-		for k := count; k < len(group); k++ {
-			if k < stepB1Count {
-				resetCOWCombinerPointerStaging(group[k].b, &producers)
-			}
+		for k := count; k < stepB1Count; k++ {
+			resetCOWCombinerPointerStaging(group[k].b, &producers)
 			group[k].fallbackStandalone = true
 		}
 		waveCompleted = true

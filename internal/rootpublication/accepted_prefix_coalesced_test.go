@@ -493,3 +493,117 @@ func TestAcceptedPrefixCoalescesPreOrderedWaveAndRespectsStopGuards(t *testing.T
 		}
 	})
 }
+
+func TestAcceptedPrefixBeginInstallWaveAtomicityAndPoisonRejection(t *testing.T) {
+	const capacity = 16
+	newCoord := func(t *testing.T) *Coordinator {
+		t.Helper()
+		c, err := New(Options{StartupSynchronous: true, Publisher: PublisherFunc(func(context.Context, *PreparedRootCandidate) PublishResult {
+			return PublishResult{Outcome: PublishSucceeded}
+		})})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { stopClean(t, c) })
+		if err = c.ConfigureAcceptedPrefix(capacity, LogicalFrontiers{}); err != nil {
+			t.Fatal(err)
+		}
+		return c
+	}
+	reserveWave := func(t *testing.T, c *Coordinator, m int) ([]AcceptedTicket, []AcceptedDescriptor) {
+		t.Helper()
+		tickets := make([]AcceptedTicket, m)
+		descs := make([]AcceptedDescriptor, m)
+		for i := 0; i < m; i++ {
+			tk, err := c.ReserveAccepted(false)
+			if err != nil {
+				t.Fatalf("ReserveAccepted[%d]: %v", i, err)
+			}
+			tickets[i] = tk
+			if err = tk.RecordAssigned(uint64(i+1), nil, false); err != nil {
+				t.Fatalf("RecordAssigned[%d]: %v", i, err)
+			}
+			descs[i] = AcceptedDescriptor{Sequence: uint64(i + 1)}
+		}
+		return tickets, descs
+	}
+
+	t.Run("AtomicFrontierJumpAndTailCoalesce", func(t *testing.T) {
+		c := newCoord(t)
+		defer c.CloseAccepted()
+		tickets, descs := reserveWave(t, c, 5)
+		install, err := c.BeginInstallWave(tickets, descs)
+		if err != nil {
+			t.Fatalf("BeginInstallWave: %v", err)
+		}
+		install.Commit()
+		f := c.LogicalFrontiers()
+		if f.V != 5 || f.C != 5 {
+			t.Fatalf("frontiers=%+v, want V=5 C=5", f)
+		}
+		if c.accepted.count != 1 || c.accepted.freeCount != capacity-1 {
+			t.Fatalf("count=%d freeCount=%d, want 1/%d", c.accepted.count, c.accepted.freeCount, capacity-1)
+		}
+	})
+
+	t.Run("PreCommitPoisonRejectsWithoutPartialInstall", func(t *testing.T) {
+		c := newCoord(t)
+		defer c.CloseAccepted()
+		tickets, descs := reserveWave(t, c, 4)
+		poisonErr := errors.New("injected bg poison")
+		c.PoisonAccepted(poisonErr)
+		if _, err := c.BeginInstallWave(tickets, descs); !errors.Is(err, poisonErr) {
+			t.Fatalf("BeginInstallWave err=%v, want %v", err, poisonErr)
+		}
+		f := c.LogicalFrontiers()
+		if f.V != 0 || f.C != 0 {
+			t.Fatalf("partial frontiers after poisoned BeginInstallWave: %+v", f)
+		}
+		for i, tk := range tickets {
+			_, e := tk.entryLocked()
+			if e != nil && e.receipt.Installed {
+				t.Fatalf("ticket[%d] unexpectedly marked Installed", i)
+			}
+		}
+	})
+
+	t.Run("InvalidLaterDescriptorRejectsEntireWave", func(t *testing.T) {
+		c := newCoord(t)
+		defer c.CloseAccepted()
+		tickets, descs := reserveWave(t, c, 4)
+		// Corrupt sequence on ticket[2] (gap).
+		descs[2].Sequence = 99
+		if _, err := c.BeginInstallWave(tickets, descs); !errors.Is(err, ErrAcceptedReceipt) {
+			t.Fatalf("BeginInstallWave err=%v, want ErrAcceptedReceipt", err)
+		}
+		f := c.LogicalFrontiers()
+		if f.V != 0 || f.C != 0 {
+			t.Fatalf("partial frontiers after rejected BeginInstallWave: %+v", f)
+		}
+	})
+
+	t.Run("AbortReleasesLockWithoutInstalling", func(t *testing.T) {
+		c := newCoord(t)
+		defer c.CloseAccepted()
+		tickets, descs := reserveWave(t, c, 3)
+		install, err := c.BeginInstallWave(tickets, descs)
+		if err != nil {
+			t.Fatalf("BeginInstallWave: %v", err)
+		}
+		install.Abort()
+		f := c.LogicalFrontiers()
+		if f.V != 0 || f.C != 0 {
+			t.Fatalf("aborted wave modified frontiers: %+v", f)
+		}
+		// Must still be commit-able via a fresh BeginInstallWave.
+		install2, err := c.BeginInstallWave(tickets, descs)
+		if err != nil {
+			t.Fatalf("second BeginInstallWave after Abort: %v", err)
+		}
+		install2.Commit()
+		f = c.LogicalFrontiers()
+		if f.V != 3 || f.C != 3 {
+			t.Fatalf("frontiers=%+v, want V=3 C=3", f)
+		}
+	})
+}

@@ -540,6 +540,111 @@ func (ticket AcceptedTicket) BeginInstall(descriptor AcceptedDescriptor) (Accept
 	return AcceptedInstall{ticket: ticket, descriptor: descriptor}, nil
 }
 
+// AcceptedWaveInstall holds the logical kernel mutex across a multi-ticket
+// whole-cut swap. All tickets and descriptors are validated upfront before any
+// engine shard Publish or cut-lock acquisition, keeping lock order strictly
+// p.mu -> c.cutMu and ensuring Commit cannot fail after the live cut swaps.
+type AcceptedWaveInstall struct {
+	owner       *Coordinator
+	tickets     []AcceptedTicket
+	descriptors []AcceptedDescriptor
+	done        bool
+}
+
+func (c *Coordinator) BeginInstallWave(tickets []AcceptedTicket, descriptors []AcceptedDescriptor) (AcceptedWaveInstall, error) {
+	c = c.AcceptedPrefixOwner()
+	if c == nil || len(tickets) == 0 || len(tickets) != len(descriptors) {
+		return AcceptedWaveInstall{}, ErrAcceptedReceipt
+	}
+	p := &c.accepted
+	p.mu.Lock()
+	if p.poison != nil {
+		err := p.poison
+		p.mu.Unlock()
+		return AcceptedWaveInstall{}, err
+	}
+	if p.closed {
+		p.mu.Unlock()
+		return AcceptedWaveInstall{}, ErrClosed
+	}
+	expectedV := p.frontiers.V
+	expectedC := p.frontiers.C
+	for i := range tickets {
+		ticket := tickets[i]
+		descriptor := descriptors[i]
+		if ticket.owner != c {
+			p.mu.Unlock()
+			return AcceptedWaveInstall{}, ErrAcceptedReceipt
+		}
+		_, e := ticket.entryLocked()
+		duplicate := false
+		for j := 0; j < i; j++ {
+			if tickets[j].slot == ticket.slot {
+				duplicate = true
+				break
+			}
+		}
+		invalid := duplicate || e == nil || e.receipt.Installed ||
+			((expectedV == ^uint64(0) || descriptor.Sequence != expectedV+1) &&
+				!((descriptor.RootNeutral || e.maintenance) && descriptor.Sequence == expectedV)) ||
+			e.receipt.Uncertain ||
+			(e.receipt.CanonicalLSN != 0 && (expectedC == ^uint64(0) || e.firstCanonicalLSN != expectedC+1 || e.firstCanonicalLSN > e.receipt.CanonicalLSN)) ||
+			(len(descriptor.Projections) != 0 && descriptor.Custody == nil) ||
+			(e.descriptor.Custody != nil && e.descriptor.Custody != descriptor.Custody)
+		if invalid {
+			err := error(ErrAcceptedReceipt)
+			if e != nil && e.receipt.Assigned && p.poison == nil {
+				p.poison = err
+				p.changed.Broadcast()
+			}
+			p.mu.Unlock()
+			return AcceptedWaveInstall{}, err
+		}
+		expectedV = descriptor.Sequence
+		if e.receipt.CanonicalLSN != 0 {
+			expectedC = e.receipt.CanonicalLSN
+		}
+	}
+	return AcceptedWaveInstall{owner: c, tickets: tickets, descriptors: descriptors}, nil
+}
+
+func (install *AcceptedWaveInstall) Abort() {
+	if install == nil || install.done || install.owner == nil {
+		return
+	}
+	p := &install.owner.accepted
+	install.done = true
+	p.mu.Unlock()
+}
+
+func (install *AcceptedWaveInstall) Commit() {
+	if install == nil || install.done || install.owner == nil {
+		panic("invalid accepted wave installation")
+	}
+	p := &install.owner.accepted
+	var lastSlot int
+	var lastEntry *acceptedEntry
+	for i := range install.tickets {
+		ticket := install.tickets[i]
+		d := install.descriptors[i]
+		_, e := ticket.entryLocked()
+		e.descriptor = d
+		e.receipt.LogicalSequence, e.receipt.Installed = d.Sequence, true
+		p.orderEntryLocked(ticket.slot, e)
+		p.frontiers.V = d.Sequence
+		if e.receipt.CanonicalLSN != 0 {
+			p.frontiers.C = e.receipt.CanonicalLSN
+		}
+		lastSlot, lastEntry = ticket.slot, e
+	}
+	if lastEntry != nil {
+		p.coalesceCoveredTailLocked(lastSlot, lastEntry)
+	}
+	install.done = true
+	p.changed.Broadcast()
+	p.mu.Unlock()
+}
+
 func (install *AcceptedInstall) Commit() {
 	install.commit(false)
 }

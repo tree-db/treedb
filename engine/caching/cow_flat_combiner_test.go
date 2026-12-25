@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -803,6 +804,90 @@ func TestCOWFlatCombiner_PanicUnwindNeverFalseAcksFollowers(t *testing.T) {
 	}
 	if err := cowCombinerWriteBatch(db, backend, owner, true, false, nil, nil, [][2][]byte{{[]byte("after"), []byte("x")}}, nil); err == nil {
 		t.Fatal("expected subsequent write after panic poison to fail closed")
+	}
+}
+
+func TestCOWFlatCombiner_PublishAcceptedWavePreSwapPoisonLeavesCutIntact(t *testing.T) {
+	db, backend, owner := openCOWCombinerFixture(t, "", true, backenddb.DurabilityWALOnRelaxed, 4, 1<<30)
+	defer func() {
+		_ = db.Close()
+		_ = backend.Close()
+	}()
+	// Seed one committed baseline key so c.cut has known pre-wave state.
+	if err := cowCombinerWriteBatch(db, backend, owner, true, false, nil, nil, [][2][]byte{{[]byte("base"), []byte("ok")}}, nil); err != nil {
+		t.Fatalf("seed write: %v", err)
+	}
+	preCut := db.cow.liveCut.Load()
+	preSeq := preCut.logicalSeq
+	preFrontiers := db.cow.prefix.LogicalFrontiers()
+
+	poisonErr := errors.New("pre-swap accepted poison")
+	db.cowCombiner.onWaveAfterAssignForTest = func(assignedCount int) {
+		if assignedCount < 2 {
+			t.Errorf("expected coalesced wave >= 2, got %d", assignedCount)
+		}
+		db.cow.prefix.PoisonAccepted(poisonErr)
+	}
+	defer func() { db.cowCombiner.onWaveAfterAssignForTest = nil }()
+
+	db.cowCombiner.mu.Lock()
+	db.cowCombiner.active = true
+	db.cowCombiner.mu.Unlock()
+
+	const waveN = 3
+	release := make(chan struct{})
+	var ready atomic.Int32
+	errs := make([]error, waveN)
+	var wg sync.WaitGroup
+	for i := 0; i < waveN; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			ready.Add(1)
+			<-release
+			key := fmt.Sprintf("wave-%d", i)
+			errs[i] = cowCombinerWriteBatch(db, backend, owner, true, false, nil, nil, [][2][]byte{{[]byte(key), []byte("val")}}, nil)
+		}(i)
+	}
+	for ready.Load() < waveN {
+		runtime.Gosched()
+	}
+	close(release)
+	for db.cowCombiner.queued.Load() < waveN {
+		runtime.Gosched()
+	}
+	db.cowCombiner.releaseOrHandoff()
+	wg.Wait()
+
+	for i, err := range errs {
+		if !errors.Is(err, poisonErr) {
+			t.Fatalf("wave[%d] err=%v, want %v", i, err, poisonErr)
+		}
+	}
+	// Live cut must remain the untouched pre-wave cut (never swapped, never double-drained).
+	postCut := db.cow.liveCut.Load()
+	if postCut != preCut || postCut.logicalSeq != preSeq {
+		t.Fatalf("live cut changed after pre-swap poison: pre=%p/%d post=%p/%d", preCut, preSeq, postCut, postCut.logicalSeq)
+	}
+	postFrontiers := db.cow.prefix.LogicalFrontiers()
+	if postFrontiers != preFrontiers {
+		t.Fatalf("frontiers changed after pre-swap poison: pre=%+v post=%+v", preFrontiers, postFrontiers)
+	}
+	snap := db.AcquireSnapshot()
+	if snap == nil {
+		t.Fatal("AcquireSnapshot returned nil")
+	}
+	v, err := snap.Get([]byte("base"))
+	if err != nil || string(v) != "ok" {
+		_ = snap.Close()
+		t.Fatalf("baseline key unreadable after pre-swap poison: v=%q err=%v", v, err)
+	}
+	if _, err := snap.Get([]byte("wave-0")); !errors.Is(err, tree.ErrKeyNotFound) {
+		_ = snap.Close()
+		t.Fatalf("wave key leaked into live cut after pre-swap poison: err=%v", err)
+	}
+	if err := snap.Close(); err != nil {
+		t.Fatalf("snap.Close: %v", err)
 	}
 }
 

@@ -663,15 +663,19 @@ func rewriteCoalesceSwapCapGroupKey(targetSegBytes int64, batchSize int, ids map
 	return fmt.Sprintf("b=%d,%s", batchSize, base)
 }
 
-func rewriteCoalesceBudgetCapGroupKey(targetSegBytes int64, maxCopiedBytes int64, ids map[uint32]struct{}, sizes map[uint32]int64, liveByID map[uint32]int64) string {
-	if maxCopiedBytes <= 0 {
-		return ""
+func parseRewriteCoalesceBudgetCapKey(key string) (maxCopiedBytes int64, base string, ok bool) {
+	if !strings.HasPrefix(key, "c=") {
+		return 0, "", false
 	}
-	base := rewriteCoalesceGroupKey(targetSegBytes, ids, sizes, liveByID)
-	if base == "" {
-		return ""
+	comma := strings.IndexByte(key, ',')
+	if comma <= 2 || comma+1 >= len(key) {
+		return 0, "", false
 	}
-	return fmt.Sprintf("c=%d,%s", maxCopiedBytes, base)
+	v, err := strconv.ParseInt(key[2:comma], 10, 64)
+	if err != nil || v <= 0 {
+		return 0, "", false
+	}
+	return v, key[comma+1:], true
 }
 
 func rewriteCoalesceGroupSkipped(skipGroups map[string]struct{}, targetSegBytes int64, batchSize int, maxCopiedBytes int64, ids map[uint32]struct{}, sizes map[uint32]int64, liveByID map[uint32]int64) bool {
@@ -693,6 +697,15 @@ func rewriteCoalesceGroupSkipped(skipGroups map[string]struct{}, targetSegBytes 
 	if maxCopiedBytes > 0 {
 		if _, skip := skipGroups[fmt.Sprintf("c=%d,%s", maxCopiedBytes, base)]; skip {
 			return true
+		}
+		// Monotonic budget check: if this exact group already overflowed an
+		// equal or larger copy budget (cachedMax >= maxCopiedBytes), it will
+		// also overflow this smaller budget. Map size is bounded by
+		// maxRewriteCoalesceSkipGroups (64).
+		for k := range skipGroups {
+			if cachedMax, cachedBase, ok := parseRewriteCoalesceBudgetCapKey(k); ok && cachedBase == base && cachedMax >= maxCopiedBytes {
+				return true
+			}
 		}
 	}
 	return false
@@ -716,7 +729,58 @@ func (db *DB) recordBudgetCapCoalesceGroup(targetSegBytes int64, maxCopiedBytes 
 	if db == nil || maxCopiedBytes <= 0 {
 		return
 	}
-	db.recordCoalesceSkipKey(rewriteCoalesceBudgetCapGroupKey(targetSegBytes, maxCopiedBytes, ids, sizes, liveByID))
+	base := rewriteCoalesceGroupKey(targetSegBytes, ids, sizes, liveByID)
+	if base == "" {
+		return
+	}
+	db.recordBudgetCapCoalesceSkipKey(base, maxCopiedBytes)
+}
+
+func (db *DB) recordBudgetCapCoalesceSkipKey(base string, maxCopiedBytes int64) {
+	if db == nil || base == "" || maxCopiedBytes <= 0 {
+		return
+	}
+	now := time.Now()
+	db.rewriteCoalesceSkipMu.Lock()
+	defer db.rewriteCoalesceSkipMu.Unlock()
+	if db.rewriteCoalesceSkipGroups == nil {
+		db.rewriteCoalesceSkipGroups = make(map[string]time.Time)
+	} else {
+		for k, expiresAt := range db.rewriteCoalesceSkipGroups {
+			if !expiresAt.After(now) {
+				delete(db.rewriteCoalesceSkipGroups, k)
+				continue
+			}
+			if cachedMax, cachedBase, ok := parseRewriteCoalesceBudgetCapKey(k); ok && cachedBase == base {
+				if cachedMax >= maxCopiedBytes {
+					// Existing entry already covers this budget (equal or larger);
+					// refresh its TTL without duplicating keys or triggering eviction.
+					db.rewriteCoalesceSkipGroups[k] = now.Add(rewriteCoalesceSkipTTL)
+					return
+				}
+				// Supersede smaller budget entry for the same base group so
+				// varying followUp.MaxCopiedBytes values cannot churn the 64-entry map.
+				delete(db.rewriteCoalesceSkipGroups, k)
+			}
+		}
+		if len(db.rewriteCoalesceSkipGroups) >= maxRewriteCoalesceSkipGroups {
+			var oldestKey string
+			var oldestExp time.Time
+			first := true
+			for k, exp := range db.rewriteCoalesceSkipGroups {
+				if first || exp.Before(oldestExp) {
+					oldestKey = k
+					oldestExp = exp
+					first = false
+				}
+			}
+			if oldestKey != "" {
+				delete(db.rewriteCoalesceSkipGroups, oldestKey)
+			}
+			db.rewriteCoalesceSaturatedUntil = now.Add(rewriteCoalesceSkipTTL)
+		}
+	}
+	db.rewriteCoalesceSkipGroups[fmt.Sprintf("c=%d,%s", maxCopiedBytes, base)] = now.Add(rewriteCoalesceSkipTTL)
 }
 
 const maxSizeRotatedCoalescePairsPerCall = 16
@@ -7981,14 +8045,29 @@ func (db *DB) valueLogRewriteOnlineOnceWithOwner(ctx context.Context, opts Value
 			// decoded payload exceeded target/2, or an explicit pair where one
 			// existing peer had become completely unreferenced). Abort without
 			// publishing or mutating pointers so repeated passes do not churn.
-			if needReductionCheck && budgetSkippedRecord && opts.MaxCopiedBytes > 0 && len(skipGroupIDs) >= rewriteCoalesceMinCount {
-				liveForKey := sourceLiveByID
-				var estErr error
-				if liveForKey == nil && ctx.Err() == nil {
-					liveForKey, estErr = db.estimateValueLogLiveBytesBySegment(ctx)
-				}
-				if estErr == nil && liveForKey != nil {
-					db.recordBudgetCapCoalesceGroup(db.effectiveValueLogRewriteMaxSegmentBytes(opts), opts.MaxCopiedBytes, skipGroupIDs, skipGroupSizes, liveForKey)
+			if budgetSkippedRecord && opts.MaxCopiedBytes > 0 {
+				if (needReductionCheck || (autoRequireMultipleContributingSources && !callerHasContributorGuard)) && len(skipGroupIDs) >= rewriteCoalesceMinCount {
+					liveForKey := sourceLiveByID
+					var estErr error
+					if liveForKey == nil && ctx.Err() == nil {
+						liveForKey, estErr = db.estimateValueLogLiveBytesBySegment(ctx)
+					}
+					if estErr == nil && liveForKey != nil {
+						db.recordBudgetCapCoalesceGroup(db.effectiveValueLogRewriteMaxSegmentBytes(opts), opts.MaxCopiedBytes, skipGroupIDs, skipGroupSizes, liveForKey)
+					}
+				} else if onlyCoalesceOnlyContributors && len(contributingSourceIDs) >= rewriteCoalesceMinCount {
+					liveForKey := sourceLiveByID
+					var estErr error
+					if liveForKey == nil && ctx.Err() == nil {
+						liveForKey, estErr = db.estimateValueLogLiveBytesBySegment(ctx)
+					}
+					if estErr == nil && liveForKey != nil {
+						contribSizes := make(map[uint32]int64, len(contributingSourceIDs))
+						for id := range contributingSourceIDs {
+							contribSizes[id] = skipGroupSizes[id]
+						}
+						db.recordBudgetCapCoalesceGroup(db.effectiveValueLogRewriteMaxSegmentBytes(opts), opts.MaxCopiedBytes, contributingSourceIDs, contribSizes, liveForKey)
+					}
 				}
 			} else if needReductionCheck && !budgetSkippedRecord && len(createdForCheck) > 0 && len(createdForCheck) >= sourceSegmentCount &&
 				len(contributingSourceIDs) == sourceSegmentCount &&

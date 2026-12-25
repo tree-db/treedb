@@ -213,6 +213,67 @@ func TestBgStorageMaintain_ScaledWriteKickAndBackoffResetThresholds(t *testing.T
 		t.Fatalf("512 MiB write on 17.6 GiB DB failed to clear backoff: streak=%d until=%d",
 			mw.noProgressStreakAtomic.Load(), mw.backoffUntilUnix.Load())
 	}
+
+	// Verify noteWriteActivity write-kick arming uses scaled effectiveWriteKickBytes()
+	// (256 MiB on 17.6 GiB DB vs 32 MiB on small DB) and respects explicit
+	// writeKickThresholdBytes override precedence.
+	resetKickState := func(totalBytes int64, explicitThresh uint64) {
+		mw.lastTotalBytes.Store(totalBytes)
+		mw.stateMu.Lock()
+		if mw.debounceTimer != nil {
+			mw.debounceTimer.Stop()
+			mw.debounceTimer = nil
+		}
+		mw.debounceFirstArmedAt = time.Time{}
+		mw.writeKickThresholdBytes = explicitThresh
+		mw.writeQuietWindow = time.Hour
+		mw.writeKickMaxWait = time.Hour
+		mw.lastWriteKickFgBytes = mw.foregroundWriteBytes.Load()
+		mw.stateMu.Unlock()
+	}
+	isDebounceArmed := func() bool {
+		mw.stateMu.Lock()
+		defer mw.stateMu.Unlock()
+		return mw.debounceTimer != nil
+	}
+
+	// 17.6 GiB DB: 32 MiB and 256 MiB - 1 do NOT arm debounceTimer; reaching 256 MiB DOES.
+	resetKickState(db176GiB, 0)
+	mw.noteWriteActivity(defaultBgCompactWriteKickBytes, true, db.backend)
+	if isDebounceArmed() {
+		t.Fatalf("32 MiB write on 17.6 GiB DB unexpectedly armed write-kick debounce timer")
+	}
+	mw.noteWriteActivity(defaultBgCompactWriteKickMaxBytes-defaultBgCompactWriteKickBytes-1, true, db.backend)
+	if isDebounceArmed() {
+		t.Fatalf("256 MiB - 1 write on 17.6 GiB DB unexpectedly armed write-kick debounce timer")
+	}
+	mw.noteWriteActivity(1, true, db.backend)
+	if !isDebounceArmed() {
+		t.Fatalf("256 MiB write on 17.6 GiB DB failed to arm write-kick debounce timer")
+	}
+
+	// Small 512 MiB DB: 32 MiB - 1 does NOT arm; 32 MiB DOES arm.
+	resetKickState(512*mib, 0)
+	mw.noteWriteActivity(defaultBgCompactWriteKickBytes-1, true, db.backend)
+	if isDebounceArmed() {
+		t.Fatalf("32 MiB - 1 write on 512 MiB DB unexpectedly armed write-kick debounce timer")
+	}
+	mw.noteWriteActivity(1, true, db.backend)
+	if !isDebounceArmed() {
+		t.Fatalf("32 MiB write on 512 MiB DB failed to arm write-kick debounce timer")
+	}
+
+	// Explicit writeKickThresholdBytes override takes precedence over scaled lastTotalBytes.
+	resetKickState(db176GiB, 1<<20)
+	mw.noteWriteActivity((1<<20)-1, true, db.backend)
+	if isDebounceArmed() {
+		t.Fatalf("1 MiB - 1 write with explicit 1 MiB override unexpectedly armed debounce timer")
+	}
+	mw.noteWriteActivity(1, true, db.backend)
+	if !isDebounceArmed() {
+		t.Fatalf("1 MiB write with explicit 1 MiB override on 17.6 GiB DB failed to arm debounce timer")
+	}
+	resetKickState(db176GiB, 0)
 }
 
 func TestBgStorageMaintain_StuckRewriteAbortDoesNotCreditActiveWriteDilution(t *testing.T) {

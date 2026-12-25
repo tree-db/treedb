@@ -6255,6 +6255,14 @@ func TestValueLogRewriteOnline_BudgetCapAbortCachesAndShrinksCoalesceGroup(t *te
 	if !rewriteCoalesceGroupSkipped(skipGroups, targetSegBytes, normalizeValueLogRewriteBatchSize(0), maxCopied, groupSet, segSizes, liveEst) {
 		t.Fatalf("expected 4-segment group cached under budget-cap key for maxCopied=%d, skipGroups=%v", maxCopied, skipGroups)
 	}
+	// Monotonic <= budget check: any smaller budget must also be treated as
+	// skipped since the exact same group already overflowed maxCopied.
+	if !rewriteCoalesceGroupSkipped(skipGroups, targetSegBytes, normalizeValueLogRewriteBatchSize(0), maxCopied/2, groupSet, segSizes, liveEst) {
+		t.Fatalf("expected smaller budget (%d <= %d) to be skipped monotonically", maxCopied/2, maxCopied)
+	}
+	if !rewriteCoalesceGroupSkipped(skipGroups, targetSegBytes, normalizeValueLogRewriteBatchSize(0), maxCopied-1, groupSet, segSizes, liveEst) {
+		t.Fatalf("expected maxCopied-1 (%d <= %d) to be skipped monotonically", maxCopied-1, maxCopied)
+	}
 	// Budget-cap skip key must NOT suppress unlimited (maxCopiedBytes=0) or higher-budget passes.
 	if rewriteCoalesceGroupSkipped(skipGroups, targetSegBytes, normalizeValueLogRewriteBatchSize(0), 0, groupSet, segSizes, liveEst) {
 		t.Fatalf("budget-cap skip key must not skip unlimited (maxCopiedBytes=0) coalesce")
@@ -6262,6 +6270,29 @@ func TestValueLogRewriteOnline_BudgetCapAbortCachesAndShrinksCoalesceGroup(t *te
 	if rewriteCoalesceGroupSkipped(skipGroups, targetSegBytes, normalizeValueLogRewriteBatchSize(0), maxCopied*4, groupSet, segSizes, liveEst) {
 		t.Fatalf("budget-cap skip key must not skip higher-budget coalesce")
 	}
+
+	// Recording a smaller budget does not add a duplicate key, and recording a
+	// larger budget supersedes the smaller entry in-place without churning the
+	// 64-entry skip map.
+	d.recordBudgetCapCoalesceGroup(targetSegBytes, maxCopied/2, groupSet, segSizes, liveEst)
+	if sg, _ := d.snapshotRewriteCoalesceSkipState(); len(sg) != 1 {
+		t.Fatalf("smaller budget record duplicated entry: len=%d skipGroups=%v", len(sg), sg)
+	}
+	d.recordBudgetCapCoalesceGroup(targetSegBytes, maxCopied+1024, groupSet, segSizes, liveEst)
+	supersededSkip, saturated := d.snapshotRewriteCoalesceSkipState()
+	if saturated || len(supersededSkip) != 1 {
+		t.Fatalf("larger budget record should supersede smaller entry in-place: len=%d saturated=%v skipGroups=%v", len(supersededSkip), saturated, supersededSkip)
+	}
+	if !rewriteCoalesceGroupSkipped(supersededSkip, targetSegBytes, normalizeValueLogRewriteBatchSize(0), maxCopied, groupSet, segSizes, liveEst) {
+		t.Fatalf("superseded larger budget (%d) must still skip original budget (%d)", maxCopied+1024, maxCopied)
+	}
+	if !rewriteCoalesceGroupSkipped(supersededSkip, targetSegBytes, normalizeValueLogRewriteBatchSize(0), maxCopied+1024, groupSet, segSizes, liveEst) {
+		t.Fatalf("superseded larger budget (%d) must skip itself", maxCopied+1024)
+	}
+	if rewriteCoalesceGroupSkipped(supersededSkip, targetSegBytes, normalizeValueLogRewriteBatchSize(0), maxCopied+2048, groupSet, segSizes, liveEst) {
+		t.Fatalf("superseded larger budget (%d) must not skip even larger budget (%d)", maxCopied+1024, maxCopied+2048)
+	}
+	skipGroups = supersededSkip
 
 	// Re-running the exact same 4-segment budget-capped request must short-circuit
 	// via the skip cache with zero discarded copied bytes.
@@ -6317,5 +6348,98 @@ func TestValueLogRewriteOnline_BudgetCapAbortCachesAndShrinksCoalesceGroup(t *te
 	}
 	if stats2.SegmentCountReductionAborted || stats2.RecordsCopied != 2 {
 		t.Fatalf("pass 2: expected shrunk 2-segment coalesce to succeed copying 2 records, got=%+v", stats2)
+	}
+}
+
+func TestCompactStorage_ValueLogRewriteMaxCopiedBytesPreservesUncappedRemainingDebt(t *testing.T) {
+	dir := t.TempDir()
+	ctx := context.Background()
+
+	d, err := Open(Options{Dir: dir})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer closeNoErr(t, d)
+
+	// Create 3 sealed lane-0 segments, each with 1 live 4 KiB record and 1 dead
+	// 8 KiB record (~67% stale), plus a 4th active segment so all 3 are sealed
+	// and eligible for stale value-log rewrite.
+	const livePayload = 4096
+	const deadPayload = 8192
+	for seg := 1; seg <= 3; seg++ {
+		ptrs := appendPointersInNewSegment(t, dir, 0, uint32(seg), uint64(99_100_000+seg*10), 2, func(i int) []byte {
+			if i == 0 {
+				return bytes.Repeat([]byte{byte('L' + seg)}, livePayload)
+			}
+			return bytes.Repeat([]byte{byte('D' + seg)}, deadPayload)
+		})
+		b := d.NewBatch().(*Batch)
+		liveKey := []byte(fmt.Sprintf("live-%d", seg))
+		deadKey := []byte(fmt.Sprintf("dead-%d", seg))
+		if err := b.SetPointer(liveKey, ptrs[0]); err != nil {
+			t.Fatalf("SetPointer(live-%d): %v", seg, err)
+		}
+		if err := b.SetPointer(deadKey, ptrs[1]); err != nil {
+			t.Fatalf("SetPointer(dead-%d): %v", seg, err)
+		}
+		if err := b.Write(); err != nil {
+			t.Fatalf("Write(%d): %v", seg, err)
+		}
+		closeNoErr(t, b)
+		if err := d.Delete(deadKey); err != nil {
+			t.Fatalf("Delete(dead-%d): %v", seg, err)
+		}
+	}
+	// Create a 4th lane-0 segment (newest = active) so segments 1..3 are all
+	// sealed and eligible for stale value-log rewrite.
+	activePtrs := appendPointersInNewSegment(t, dir, 0, 4, 99_100_900, 1, func(int) []byte {
+		return bytes.Repeat([]byte("A"), 512)
+	})
+	ab := d.NewBatch().(*Batch)
+	if err := ab.SetPointer([]byte("active-4"), activePtrs[0]); err != nil {
+		t.Fatalf("SetPointer(active-4): %v", err)
+	}
+	if err := ab.Write(); err != nil {
+		t.Fatalf("Write(active-4): %v", err)
+	}
+	closeNoErr(t, ab)
+	if err := d.RefreshValueLogSet(); err != nil {
+		t.Fatalf("RefreshValueLogSet: %v", err)
+	}
+
+	// Cap per-pass copied bytes to 5 KiB so pass 1 rewrites only 1 of the 3
+	// stale segments (~4 KiB live each), leaving 2 stale segments remaining.
+	stats, err := d.CompactStorage(ctx, CompactStorageOptions{
+		Mode:                          CompactStorageFull,
+		ValueLogRewriteMaxCopiedBytes: 5 << 10,
+	})
+	if err != nil {
+		t.Fatalf("CompactStorage: %v", err)
+	}
+	if stats.ValueLogRewrite.RecordsCopied != 1 {
+		t.Fatalf("expected bounded pass to rewrite 1 live record (1 segment slice), got RecordsCopied=%d", stats.ValueLogRewrite.RecordsCopied)
+	}
+	if stats.PolicyFullyCompacted {
+		t.Fatalf("expected PolicyFullyCompacted=false while 2 stale segments remain, got stats=%+v", stats)
+	}
+	if stats.RemainingDebt.ValueLogRewriteSegments < 2 {
+		t.Fatalf("expected final audit to report full uncapped remaining rewrite segments (>=2), got %d (plan=%+v)",
+			stats.RemainingDebt.ValueLogRewriteSegments, stats.ValueLogRewritePlan)
+	}
+
+	// Verify final audit RemainingDebt matches an independent uncapped plan.
+	uncappedPlan, err := d.CompactStoragePlan(ctx, CompactStorageOptions{
+		Mode: CompactStorageFull,
+	})
+	if err != nil {
+		t.Fatalf("CompactStoragePlan: %v", err)
+	}
+	if stats.RemainingDebt.ValueLogRewriteSegments != uncappedPlan.RemainingDebt.ValueLogRewriteSegments {
+		t.Fatalf("final audit remaining rewrite segments=%d != uncapped plan=%d",
+			stats.RemainingDebt.ValueLogRewriteSegments, uncappedPlan.RemainingDebt.ValueLogRewriteSegments)
+	}
+	if stats.RemainingDebt.ValueLogRewriteBytes != uncappedPlan.RemainingDebt.ValueLogRewriteBytes {
+		t.Fatalf("final audit remaining rewrite bytes=%d != uncapped plan=%d",
+			stats.RemainingDebt.ValueLogRewriteBytes, uncappedPlan.RemainingDebt.ValueLogRewriteBytes)
 	}
 }

@@ -1520,12 +1520,17 @@ func (db *DB) compactStorageWithOwner(ctx context.Context, opts CompactStorageOp
 	var finalDebt CompactStorageDebt
 	refreshFinalAudit := func() error {
 		finalAudit = CompactStorageStats{}
+		finalAuditOpts := opts
+		// Measure full uncapped remaining storage debt in the final audit so a
+		// bounded per-pass ValueLogRewriteMaxCopiedBytes slice never truncates
+		// stats.RemainingDebt / ValueLogRewritePlan or reports false convergence.
+		finalAuditOpts.ValueLogRewriteMaxCopiedBytes = 0
 		var auditErr error
-		finalDebt, auditErr = db.populateCompactStorageAudit(ctx, opts, &finalAudit, !maintenanceLocked, nil, compactLeafPackCreatedFileIDs, auditSession)
+		finalDebt, auditErr = db.populateCompactStorageAudit(ctx, finalAuditOpts, &finalAudit, !maintenanceLocked, nil, compactLeafPackCreatedFileIDs, auditSession)
 		if auditErr != nil {
 			return auditErr
 		}
-		finalIndexDebt, auditErr := db.compactStorageIndexVacuumDebt(ctx, opts)
+		finalIndexDebt, auditErr := db.compactStorageIndexVacuumDebt(ctx, finalAuditOpts)
 		if auditErr != nil {
 			return auditErr
 		}

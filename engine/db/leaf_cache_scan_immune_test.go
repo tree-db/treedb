@@ -5,6 +5,8 @@ import (
 	"context"
 	"encoding/binary"
 	"fmt"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -525,8 +527,58 @@ func TestLeafGenerationPack_AgedMultiGenPromotesToColdCompact(t *testing.T) {
 		if err != nil {
 			t.Fatalf("LeafGenerationPack read latency: %v", err)
 		}
-		if stats.CompressionCounters.WinnerCodec != "minlz" {
-			t.Fatalf("GoalReadLatency aged multi-gen WinnerCodec=%q, want %q", stats.CompressionCounters.WinnerCodec, "minlz")
+		// Under CGO_ENABLED=0 only pure-Go minlz competes; under CGO_ENABLED=1
+		// native lz4 also competes alongside minlz across source generations,
+		// yielding "minlz", "lz4", or "mixed". Verify both WinnerCodec and every
+		// written grouped frame header on disk exclude ZSTD.
+		switch stats.CompressionCounters.WinnerCodec {
+		case "minlz", "lz4", "mixed":
+		default:
+			t.Fatalf("GoalReadLatency aged multi-gen WinnerCodec=%q, want fast non-ZSTD codec (minlz|lz4|mixed)", stats.CompressionCounters.WinnerCodec)
+		}
+		if len(stats.CreatedFileIDs) == 0 {
+			t.Fatalf("expected non-empty CreatedFileIDs after aged multi-gen pack")
+		}
+		framesChecked := 0
+		for _, rawID := range stats.CreatedFileIDs {
+			lane, seq := valuelog.DecodeFileID(page.ValueLogFileID(rawID))
+			segPath := filepath.Join(LeafLogDirPath(dir), fmt.Sprintf("value-l%d-%06d.log", lane, seq))
+			segBytes, err := os.ReadFile(segPath)
+			if err != nil {
+				t.Fatalf("ReadFile(%s): %v", segPath, err)
+			}
+			for off := 0; off < len(segBytes); {
+				if len(segBytes)-off < valuelog.HeaderSize {
+					t.Fatalf("truncated record header in %s at off=%d", segPath, off)
+				}
+				recFlags := segBytes[off+5]
+				payloadLen := int(binary.LittleEndian.Uint32(segBytes[off+16 : off+20]))
+				bodyStart := off + valuelog.HeaderSize
+				bodyEnd := bodyStart + payloadLen
+				if payloadLen < 0 || bodyEnd > len(segBytes) {
+					t.Fatalf("invalid record payloadLen=%d in %s at off=%d", payloadLen, segPath, off)
+				}
+				if recFlags&1 != 0 { // recordFlagGrouped
+					hdr, _, _, _, err := valuelog.DecodeFrame(segBytes[bodyStart:bodyEnd])
+					if err != nil {
+						t.Fatalf("DecodeFrame(%s off=%d): %v", segPath, off, err)
+					}
+					framesChecked++
+					if hdr.Flags&valuelog.FrameFlagCompressed != 0 {
+						if hdr.DictID != 0 {
+							t.Fatalf("GoalReadLatency emitted dictionary frame (DictID=%d) in %s", hdr.DictID, segPath)
+						}
+						codec := valuelog.BlockCodec(hdr.Reserved)
+						if codec != valuelog.BlockCodecMinLZ && codec != valuelog.BlockCodecLZ4 {
+							t.Fatalf("GoalReadLatency emitted unexpected compressed frame codec=%v in %s, want MinLZ or LZ4", codec, segPath)
+						}
+					}
+				}
+				off = bodyEnd
+			}
+		}
+		if framesChecked == 0 {
+			t.Fatalf("expected >= 1 grouped frame checked across CreatedFileIDs=%v", stats.CreatedFileIDs)
 		}
 	})
 

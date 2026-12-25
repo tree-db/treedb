@@ -41,10 +41,11 @@ func releaseLeafBatchReadAheadWindow(win *valuelog.ReadAheadWindow) {
 }
 
 // ReadLeafPageUnsafeViewForBatch borrows a zero-copy cached outer-leaf view for
-// Zipper's bounded batch preloader only when ReadUnsafeView is eligible AND the
-// cached entry satisfies the reader's IntegrityVerify checksum policy.
-// Unverified cache entries return hit=false so the preloader falls through to
-// ReadLeafPagesBatchTo record + page checksum verification.
+// Zipper's bounded batch preloader when ReadUnsafeView hits leafPageReadCache,
+// enforcing 4 KiB leaf-page checksum validation whenever IntegrityVerify is
+// enabled unless both record and page checksums were already verified on the
+// leased slot (matching Tree.loadLeafLogNodeViewInto and preserving resident
+// write-origin cache visibility before segment flush).
 func (r *cachedLeafPageReader) ReadLeafPageUnsafeViewForBatch(ptr page.LeafLogPtr) ([]byte, zipper.LeafPageViewLease, bool, error) {
 	if r == nil || r.cache == nil || r.cache.disabled.Load() {
 		return nil, nil, false, nil
@@ -62,16 +63,14 @@ func (r *cachedLeafPageReader) ReadLeafPageUnsafeViewForBatch(ptr page.LeafLogPt
 	}
 	slot, isSlot := lease.(*leafPageReadCacheSlot)
 	if verifyChecksum {
-		if !isSlot || !slot.recordChecksumVerified {
-			lease.ReleaseLeafLogPageView()
-			return nil, nil, false, nil
-		}
-		if !slot.pageChecksumVerified.Load() {
+		if !isSlot || !slot.recordChecksumVerified || !slot.pageChecksumVerified.Load() {
 			if err := verifyLeafLogPageChecksum(ptr, data, true); err != nil {
 				lease.ReleaseLeafLogPageView()
 				return nil, nil, false, err
 			}
-			slot.MarkLeafLogPageViewChecksumVerified()
+			if isSlot && slot.recordChecksumVerified {
+				slot.MarkLeafLogPageViewChecksumVerified()
+			}
 		}
 	} else {
 		if err := verifyLeafLogPageChecksum(ptr, data, false); err != nil {
@@ -173,7 +172,6 @@ func readLeafPagesBatchChunk(
 	cacheEnabled := cache != nil && !cache.disabled.Load()
 
 	var missOrder [leafBatchReaderWindowMax]uint8
-	var hadUnverifiedCacheEntry [leafBatchReaderWindowMax]bool
 	missCount := 0
 
 	for i := 0; i < m; i++ {
@@ -184,25 +182,20 @@ func readLeafPagesBatchChunk(
 				target = dst[i][:0]
 			}
 			if val, _, state, ok := cache.getToWithState(ptr, target); ok {
-				if !verifyChecksum || state.RecordChecksumVerified {
-					if !verifyChecksum || !state.PageChecksumVerified {
-						if err := verifyLeafLogPageChecksum(ptr, val, verifyChecksum); err != nil {
-							return 0, err
-						}
-						if verifyChecksum && state.RecordChecksumVerified {
-							cache.markCopiedPageChecksumVerified(ptr, val)
-						}
+				if !verifyChecksum || !(state.RecordChecksumVerified && state.PageChecksumVerified) {
+					if err := verifyLeafLogPageChecksum(ptr, val, verifyChecksum); err != nil {
+						return 0, err
 					}
-					dst[i] = val
-					if i < len(cacheHitsOut) {
-						cacheHitsOut[i] = true
+					if verifyChecksum && state.RecordChecksumVerified {
+						cache.markCopiedPageChecksumVerified(ptr, val)
 					}
-					cacheHits++
-					continue
 				}
-				// Unverified cache entry under IntegrityVerify: treat as miss so
-				// record CRC + leaf page CRC verification is never bypassed.
-				hadUnverifiedCacheEntry[i] = true
+				dst[i] = val
+				if i < len(cacheHitsOut) {
+					cacheHitsOut[i] = true
+				}
+				cacheHits++
+				continue
 			}
 		}
 		missOrder[missCount] = uint8(i)
@@ -258,17 +251,9 @@ func readLeafPagesBatchChunk(
 			return 0, err
 		}
 		dst[slot] = pageBytes
-		if cacheEnabled {
-			if hadUnverifiedCacheEntry[slot] {
-				if recordVerifiedOnMiss && verifyChecksum {
-					if cache.markRecordChecksumVerifiedWithLockPolicy(ptr, pageBytes, true) {
-						cache.markCopiedPageChecksumVerified(ptr, pageBytes)
-					}
-				}
-			} else if cache.storeReadMiss(ptr, pageBytes, recordVerifiedOnMiss) {
-				if recordVerifiedOnMiss && verifyChecksum {
-					cache.markCopiedPageChecksumVerified(ptr, pageBytes)
-				}
+		if cacheEnabled && cache.storeReadMiss(ptr, pageBytes, recordVerifiedOnMiss) {
+			if recordVerifiedOnMiss && verifyChecksum {
+				cache.markCopiedPageChecksumVerified(ptr, pageBytes)
 			}
 		}
 	}

@@ -27,9 +27,10 @@ type LeafPageBatchReader interface {
 }
 
 // LeafPageBatchViewReader is an optional checksum-policy-aware zero-copy view
-// fast path for bounded-window batch prefetching. Implementations must return
-// hit=false for unverified cache entries whenever record checksum verification
-// is enabled so preloaded views never bypass IntegrityVerify.
+// fast path for bounded-window batch prefetching. Implementations validate the
+// 4 KiB leaf-page checksum (skipping redundant re-verification only when both
+// record and page checksums were already verified) while preserving resident
+// write-origin cache visibility before segment flush.
 type LeafPageBatchViewReader interface {
 	ReadLeafPageUnsafeViewForBatch(ptr page.LeafLogPtr) (data []byte, lease LeafPageViewLease, hit bool, err error)
 }

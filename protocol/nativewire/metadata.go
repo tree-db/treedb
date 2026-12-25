@@ -1173,7 +1173,7 @@ func (s *Server) bumpCatalogVersionIfCatalogMetadataChanged(before []byte, befor
 }
 
 func (s *Server) currentCatalogVersion() (uint64, error) {
-	if s == nil || s.backend == nil {
+	if s == nil || (s.backend == nil && !s.allowCatalogVersionWithoutBackend) {
 		return 0, protocolError(iwire.ErrInvalidCommand, "catalog version guard requires a backend")
 	}
 	return s.catalogVersion.Load(), nil

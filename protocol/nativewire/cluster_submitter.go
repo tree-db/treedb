@@ -55,37 +55,42 @@ func IsClusterMutationCommandAcceptedV1(id iwire.CommandID) bool {
 // ValidateClusterCommandEntryV1 validates deterministic entry framing, version,
 // accepted command ID, and bounded idempotency key requirements.
 func ValidateClusterCommandEntryV1(entry []byte, limits iwire.Limits) error {
+	_, err := decodeValidatedClusterCommandEntryV1(entry, limits)
+	return err
+}
+
+func decodeValidatedClusterCommandEntryV1(entry []byte, limits iwire.Limits) (iwire.DeterministicEntry, error) {
 	maxFrame := limits.MaxFrameSize
 	if maxFrame == 0 {
 		maxFrame = iwire.DefaultLimits().MaxFrameSize
 	}
 	if uint64(len(entry)) > maxFrame {
-		return protocolError(iwire.ErrResourceExhausted, "deterministic entry length %d exceeds limit %d", len(entry), maxFrame)
+		return iwire.DeterministicEntry{}, protocolError(iwire.ErrResourceExhausted, "deterministic entry length %d exceeds limit %d", len(entry), maxFrame)
 	}
 	decoded, err := iwire.DecodeDeterministicEntry(entry, limits)
 	if err != nil {
-		return err
+		return iwire.DeterministicEntry{}, err
 	}
 	if decoded.Version != clusterEntryVersionV1 {
-		return protocolError(iwire.ErrUnsupportedVersion, "unsupported deterministic entry version %d", decoded.Version)
+		return iwire.DeterministicEntry{}, protocolError(iwire.ErrUnsupportedVersion, "unsupported deterministic entry version %d", decoded.Version)
 	}
 	if !IsClusterMutationCommandAcceptedV1(decoded.CommandID) {
-		return protocolError(iwire.ErrUnsupportedFeature, "cluster submitter does not support command %d", decoded.CommandID)
+		return iwire.DeterministicEntry{}, protocolError(iwire.ErrUnsupportedFeature, "cluster submitter does not support command %d", decoded.CommandID)
 	}
 	idempotencyKey, ok, err := singletonSection(decoded.Sections, iwire.SectionIdempotencyKey)
 	if err != nil {
-		return err
+		return iwire.DeterministicEntry{}, err
 	}
 	if !ok || len(idempotencyKey) == 0 {
-		return protocolError(iwire.ErrInvalidCommand, "replicated command missing idempotency key")
+		return iwire.DeterministicEntry{}, protocolError(iwire.ErrInvalidCommand, "replicated command missing idempotency key")
 	}
 	if len(idempotencyKey) > replication.MaxIdempotencyKeyBytesV1 {
-		return protocolError(iwire.ErrResourceExhausted, "idempotency key length %d exceeds %d", len(idempotencyKey), replication.MaxIdempotencyKeyBytesV1)
+		return iwire.DeterministicEntry{}, protocolError(iwire.ErrResourceExhausted, "idempotency key length %d exceeds %d", len(idempotencyKey), replication.MaxIdempotencyKeyBytesV1)
 	}
 	if string(idempotencyKey) == replication.NoIdempotencyTokenV1 {
-		return protocolError(iwire.ErrInvalidCommand, "%s is not accepted for replicated commands", replication.NoIdempotencyTokenV1)
+		return iwire.DeterministicEntry{}, protocolError(iwire.ErrInvalidCommand, "%s is not accepted for replicated commands", replication.NoIdempotencyTokenV1)
 	}
-	return nil
+	return decoded, nil
 }
 
 // ClusterRequestMetadata carries request-scoped fields that influence response

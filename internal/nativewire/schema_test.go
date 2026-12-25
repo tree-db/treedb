@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -353,4 +354,87 @@ func TestOrdinaryDenseRouteTagsRemainDisjoint(t *testing.T) {
 	if DenseVectorSearchOrdinaryVersion != 5 || DenseVectorSearchOrdinaryANNRouteTag != 4 || DenseVectorSearchOrdinaryExactRouteTag != 5 || DenseVectorSearchOrdinaryCompatibilityANNRouteTag != 6 || DenseVectorSearchTypedRouteTag != 2 || DenseVectorSearchTypedQuantizedRouteTag != 3 {
 		t.Fatal("dense route tag reservation changed")
 	}
+}
+
+func TestMustV1RegistryConcurrentAndImmutable(t *testing.T) {
+	t.Parallel()
+
+	first := MustV1Registry()
+	if first == nil {
+		t.Fatal("MustV1Registry returned nil")
+	}
+	if second := MustV1Registry(); second != first {
+		t.Fatal("MustV1Registry returned distinct *Registry instances; expected cached singleton")
+	}
+
+	// Mutating the slice returned by Schemas() must not affect the cached registry.
+	schemasCopy := first.Schemas()
+	if len(schemasCopy) == 0 {
+		t.Fatal("MustV1Registry().Schemas() returned empty slice")
+	}
+	origName := schemasCopy[0].Name
+	schemasCopy[0].Name = "mutated_name"
+	if again := first.Schemas(); again[0].Name != origName {
+		t.Fatalf("Schemas() mutation leaked into cached registry: got %q want %q", again[0].Name, origName)
+	}
+
+	const goroutines = 32
+	const iters = 200
+	var wg sync.WaitGroup
+	errs := make(chan error, goroutines)
+	for g := 0; g < goroutines; g++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			sections := insertBatchSections()
+			var scratch CommandScratch
+			for i := 0; i < iters; i++ {
+				reg := MustV1Registry()
+				if reg != first {
+					errs <- errRegistryPointerMismatch
+					return
+				}
+				if _, ok := reg.LookupCommand(CommandInsertBatch, 1); !ok {
+					errs <- errMissingInsertBatchSchema
+					return
+				}
+				if _, err := reg.ValidateRequestSectionsInto(sections, &scratch); err != nil {
+					errs <- err
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatalf("concurrent MustV1Registry validation failed: %v", err)
+	}
+}
+
+var (
+	errRegistryPointerMismatch  = protocolError(ErrInternal, "MustV1Registry returned different pointer concurrently")
+	errMissingInsertBatchSchema = protocolError(ErrInternal, "MustV1Registry missing CommandInsertBatch v1")
+)
+
+func BenchmarkMustV1Registry(b *testing.B) {
+	b.ReportAllocs()
+	var sink *Registry
+	for i := 0; i < b.N; i++ {
+		sink = MustV1Registry()
+	}
+	if sink == nil {
+		b.Fatal("nil registry")
+	}
+}
+
+func BenchmarkMustV1RegistryParallel(b *testing.B) {
+	b.ReportAllocs()
+	b.RunParallel(func(pb *testing.PB) {
+		for pb.Next() {
+			if MustV1Registry() == nil {
+				b.Error("nil registry")
+			}
+		}
+	})
 }

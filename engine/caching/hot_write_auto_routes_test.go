@@ -8,9 +8,22 @@ import (
 	"treedb.dev/internal/valuelog"
 )
 
+func newIsolatedTestSelectorWithSeed(policy vlogAutoPolicy, holdBytes, probeBytes uint64, seedCodec valuelog.BlockCodec) *vlogCompressionSelector {
+	sel := newVlogCompressionSelectorWithSeed(policy, holdBytes, probeBytes, seedCodec)
+	intent := sel.effectiveIntent()
+	intent.Calibrator = compresspolicy.NewCalibrator(compresspolicy.CalibrationLiveEWMA)
+	sel.intent = intent
+	sel.intentSet = true
+	return sel
+}
+
+func newIsolatedTestSelector(policy vlogAutoPolicy, holdBytes, probeBytes uint64) *vlogCompressionSelector {
+	return newIsolatedTestSelectorWithSeed(policy, holdBytes, probeBytes, valuelog.BlockCodecSnappy)
+}
+
 func TestAutoHotWriteRoutes(t *testing.T) {
 	t.Run("large_payload_fast_path_yields_to_measured_winner", func(t *testing.T) {
-		sel := newVlogCompressionSelectorWithSeed(vlogAutoBalanced, 64<<10, 16<<10, valuelog.BlockCodecZSTD)
+		sel := newIsolatedTestSelectorWithSeed(vlogAutoBalanced, 64<<10, 16<<10, valuelog.BlockCodecZSTD)
 		sel.exploreBytes = 0
 		sel.dwellBytes = 0
 		sel.currentCandidate = vlogAutoCandidateBlockZSTD
@@ -39,7 +52,7 @@ func TestAutoHotWriteRoutes(t *testing.T) {
 	t.Run("entropy_transition_holdoff_and_recovery_reprobe", func(t *testing.T) {
 		const holdBytes = 64 << 10
 		const probeBytes = 16 << 10
-		sel := newVlogCompressionSelectorWithSeed(vlogAutoBalanced, holdBytes, probeBytes, valuelog.BlockCodecMinLZ)
+		sel := newIsolatedTestSelectorWithSeed(vlogAutoBalanced, holdBytes, probeBytes, valuelog.BlockCodecMinLZ)
 		sel.exploreBytes = 0
 		sel.dwellBytes = 0
 
@@ -86,7 +99,7 @@ func TestAutoHotWriteRoutes(t *testing.T) {
 	})
 
 	t.Run("compete_cache_dict_invalidation_and_zero_alloc", func(t *testing.T) {
-		sel := newVlogCompressionSelectorWithSeed(vlogAutoBalanced, 64<<10, 16<<10, valuelog.BlockCodecMinLZ)
+		sel := newIsolatedTestSelectorWithSeed(vlogAutoBalanced, 64<<10, 16<<10, valuelog.BlockCodecMinLZ)
 		sel.observe(vlogWriteBlock, valuelog.BlockCodecMinLZ, 16<<10, 6<<10, 8000, false)
 		sel.observe(vlogWriteBlock, valuelog.BlockCodecZSTD, 16<<10, 4<<10, 40000, false)
 
@@ -165,7 +178,7 @@ func TestAutoHotWriteRoutes(t *testing.T) {
 	})
 
 	t.Run("measured_off_winner_outside_holdoff_falls_through", func(t *testing.T) {
-		sel := newVlogCompressionSelectorWithSeed(vlogAutoBalanced, 64<<10, 16<<10, valuelog.BlockCodecZSTD)
+		sel := newIsolatedTestSelectorWithSeed(vlogAutoBalanced, 64<<10, 16<<10, valuelog.BlockCodecZSTD)
 		sel.exploreBytes = 0
 		sel.dwellBytes = 0
 		sel.currentCandidate = vlogAutoCandidateBlockZSTD
@@ -184,7 +197,7 @@ func TestAutoHotWriteRoutes(t *testing.T) {
 	})
 
 	t.Run("production_resolve_vlog_write_mode_and_geometry", func(t *testing.T) {
-		sel := newVlogCompressionSelectorWithSeed(vlogAutoBalanced, 64<<10, 16<<10, valuelog.BlockCodecZSTD)
+		sel := newIsolatedTestSelectorWithSeed(vlogAutoBalanced, 64<<10, 16<<10, valuelog.BlockCodecZSTD)
 		sel.exploreBytes = 0
 		sel.dwellBytes = 0
 		sel.currentCandidate = vlogAutoCandidateBlockZSTD
@@ -220,7 +233,7 @@ func TestAutoHotWriteRoutes(t *testing.T) {
 	})
 
 	t.Run("throughput_stable_fast_path_does_not_get_stuck_at_k1", func(t *testing.T) {
-		sel := newVlogCompressionSelector(vlogAutoThroughput, 0, 0)
+		sel := newIsolatedTestSelector(vlogAutoThroughput, 0, 0)
 		db := &DB{
 			valueLogCompressionMode:  uint8(vlogCompressionAuto),
 			valueLogAutoPolicy:       uint8(vlogAutoThroughput),
@@ -258,7 +271,7 @@ func TestAutoHotWriteRoutes(t *testing.T) {
 	})
 
 	t.Run("resolve_vlog_write_mode_dict_id_transition_invalidates_dict_state", func(t *testing.T) {
-		sel := newVlogCompressionSelectorWithSeed(vlogAutoBalanced, 64<<10, 16<<10, valuelog.BlockCodecMinLZ)
+		sel := newIsolatedTestSelectorWithSeed(vlogAutoBalanced, 64<<10, 16<<10, valuelog.BlockCodecMinLZ)
 		sel.exploreBytes = 0
 		sel.dwellBytes = 0
 		sel.metrics[vlogAutoCandidateBlockMinLZ] = vlogCandidateMetrics{ratio: 0.45, throughput: 1.5, samples: 8}
@@ -304,7 +317,7 @@ func TestAutoHotWriteRoutes(t *testing.T) {
 	})
 
 	t.Run("semantic_goal_overrides_legacy_auto_policy", func(t *testing.T) {
-		sel := newVlogCompressionSelectorWithSeed(vlogAutoSize, 64<<10, 16<<10, valuelog.BlockCodecMinLZ)
+		sel := newIsolatedTestSelectorWithSeed(vlogAutoSize, 64<<10, 16<<10, valuelog.BlockCodecMinLZ)
 		sel.setIntent(compresspolicy.Intent{
 			Goal:       compresspolicy.GoalWriteSpeed,
 			Tier:       compresspolicy.TierGen0HotValue,
@@ -330,11 +343,12 @@ func TestAutoHotWriteRoutes(t *testing.T) {
 	})
 
 	t.Run("aggressive_dict_mode_preserves_block_and_dict_competition", func(t *testing.T) {
-		sel := newVlogCompressionSelectorWithSeed(vlogAutoBalanced, 64<<10, 16<<10, valuelog.BlockCodecMinLZ)
+		sel := newIsolatedTestSelectorWithSeed(vlogAutoBalanced, 64<<10, 16<<10, valuelog.BlockCodecMinLZ)
 		sel.setIntent(compresspolicy.Intent{
 			Goal:       compresspolicy.GoalAuto,
 			Tier:       compresspolicy.TierGen0HotValue,
 			Durability: compresspolicy.DurabilityRelaxed,
+			Calibrator: compresspolicy.NewCalibrator(compresspolicy.CalibrationLiveEWMA),
 			Override: compresspolicy.ExplicitOverride{
 				HasMode:       true,
 				Mode:          compresspolicy.ModeDict,
@@ -366,11 +380,12 @@ func TestAutoHotWriteRoutes(t *testing.T) {
 	})
 
 	t.Run("zstd_pin_does_not_drop_zstd_to_raw_on_minlz_pareto_gate", func(t *testing.T) {
-		sel := newVlogCompressionSelectorWithSeed(vlogAutoBalanced, 64<<10, 16<<10, valuelog.BlockCodecZSTD)
+		sel := newIsolatedTestSelectorWithSeed(vlogAutoBalanced, 64<<10, 16<<10, valuelog.BlockCodecZSTD)
 		sel.setIntent(compresspolicy.Intent{
 			Goal:       compresspolicy.GoalAuto,
 			Tier:       compresspolicy.TierGen0HotValue,
 			Durability: compresspolicy.DurabilityRelaxed,
+			Calibrator: compresspolicy.NewCalibrator(compresspolicy.CalibrationLiveEWMA),
 			Override: compresspolicy.ExplicitOverride{
 				HasMode:             true,
 				Mode:                compresspolicy.ModeAuto,
@@ -406,7 +421,7 @@ func TestAutoHotWriteRoutes(t *testing.T) {
 	})
 
 	t.Run("maybe_switch_uses_competition_winner_after_dwell", func(t *testing.T) {
-		sel := newVlogCompressionSelectorWithSeed(vlogAutoThroughput, 64<<10, 16<<10, valuelog.BlockCodecSnappy)
+		sel := newIsolatedTestSelectorWithSeed(vlogAutoThroughput, 64<<10, 16<<10, valuelog.BlockCodecSnappy)
 		sel.setIntent(compresspolicy.Intent{
 			Goal:       compresspolicy.GoalWriteSpeed,
 			Tier:       compresspolicy.TierGen0HotValue,
@@ -435,7 +450,7 @@ func TestAutoHotWriteRoutes(t *testing.T) {
 
 	t.Run("decision_counters_match_actual_probe_and_normalized_returns", func(t *testing.T) {
 		// 1. Exploration probe updates lastCounters to the actual probe candidate.
-		sel := newVlogCompressionSelectorWithSeed(vlogAutoBalanced, 64<<10, 16<<10, valuelog.BlockCodecMinLZ)
+		sel := newIsolatedTestSelectorWithSeed(vlogAutoBalanced, 64<<10, 16<<10, valuelog.BlockCodecMinLZ)
 		sel.exploreBytes = 4 << 10
 		sel.exploreRemaining = 512
 		sel.dwellBytes = 0
@@ -466,7 +481,7 @@ func TestAutoHotWriteRoutes(t *testing.T) {
 		// 3. CP5 (#1177, 81ec877e) retired the large_payload_normalized Snappy->LZ4
 		// rewrite; CompeteCandidates now selects measured Snappy directly and
 		// records its exact winner counter and geometry codec.
-		sel2 := newVlogCompressionSelectorWithSeed(vlogAutoBalanced, 64<<10, 16<<10, valuelog.BlockCodecSnappy)
+		sel2 := newIsolatedTestSelectorWithSeed(vlogAutoBalanced, 64<<10, 16<<10, valuelog.BlockCodecSnappy)
 		sel2.exploreBytes = 0
 		sel2.dwellBytes = 0
 		sel2.currentCandidate = vlogAutoCandidateBlockLZ4
@@ -485,7 +500,7 @@ func TestAutoHotWriteRoutes(t *testing.T) {
 	})
 
 	t.Run("dict_generation_transition_clears_incumbent_dwell_and_ignores_stale_obs", func(t *testing.T) {
-		sel := newVlogCompressionSelectorWithSeed(vlogAutoBalanced, 64<<10, 16<<10, valuelog.BlockCodecMinLZ)
+		sel := newIsolatedTestSelectorWithSeed(vlogAutoBalanced, 64<<10, 16<<10, valuelog.BlockCodecMinLZ)
 		sel.exploreBytes = 0
 		sel.dwellBytes = 4 << 20 // production 4 MiB dwell window enabled
 		sel.metrics[vlogAutoCandidateBlockMinLZ] = vlogCandidateMetrics{ratio: 0.45, throughput: 1.5, samples: 8}
@@ -533,7 +548,7 @@ func TestAutoHotWriteRoutes(t *testing.T) {
 	})
 
 	t.Run("maybe_switch_goal_write_speed_lz4_vs_minlz_unmeasured_off", func(t *testing.T) {
-		sel := newVlogCompressionSelectorWithSeed(vlogAutoThroughput, 64<<10, 16<<10, valuelog.BlockCodecLZ4)
+		sel := newIsolatedTestSelectorWithSeed(vlogAutoThroughput, 64<<10, 16<<10, valuelog.BlockCodecLZ4)
 		sel.setIntent(compresspolicy.Intent{
 			Goal:       compresspolicy.GoalWriteSpeed,
 			Tier:       compresspolicy.TierGen0HotValue,
@@ -558,7 +573,7 @@ func TestAutoHotWriteRoutes(t *testing.T) {
 	})
 
 	t.Run("dict_rotation_avoids_fresh_seed_dwell_window", func(t *testing.T) {
-		sel := newVlogCompressionSelectorWithSeed(vlogAutoBalanced, 64<<10, 16<<10, valuelog.BlockCodecSnappy)
+		sel := newIsolatedTestSelectorWithSeed(vlogAutoBalanced, 64<<10, 16<<10, valuelog.BlockCodecSnappy)
 		sel.exploreBytes = 0
 		sel.dwellBytes = defaultVlogModeDwellBytes
 		sel.modeBytes = 0
@@ -592,7 +607,7 @@ func TestAutoHotWriteRoutes(t *testing.T) {
 	})
 
 	t.Run("stale_captured_dict_id_does_not_rollback_published_generation", func(t *testing.T) {
-		sel := newVlogCompressionSelectorWithSeed(vlogAutoBalanced, 64<<10, 16<<10, valuelog.BlockCodecMinLZ)
+		sel := newIsolatedTestSelectorWithSeed(vlogAutoBalanced, 64<<10, 16<<10, valuelog.BlockCodecMinLZ)
 		sel.exploreBytes = 0
 		sel.dwellBytes = 0
 
@@ -656,7 +671,7 @@ func TestAutoHotWriteRoutes(t *testing.T) {
 	})
 
 	t.Run("split_outer_leaf_concurrent_dict_ids_preserve_metrics", func(t *testing.T) {
-		sel := newVlogCompressionSelectorWithSeed(vlogAutoBalanced, 64<<10, 16<<10, valuelog.BlockCodecMinLZ)
+		sel := newIsolatedTestSelectorWithSeed(vlogAutoBalanced, 64<<10, 16<<10, valuelog.BlockCodecMinLZ)
 		sel.exploreBytes = 0
 		sel.dwellBytes = 0
 
@@ -736,7 +751,7 @@ func TestAutoHotWriteRoutes(t *testing.T) {
 	})
 
 	t.Run("reopen_set_dict_store_preserves_non_rotated_class_after_single_class_rotation", func(t *testing.T) {
-		sel := newVlogCompressionSelectorWithSeed(vlogAutoBalanced, 64<<10, 16<<10, valuelog.BlockCodecMinLZ)
+		sel := newIsolatedTestSelectorWithSeed(vlogAutoBalanced, 64<<10, 16<<10, valuelog.BlockCodecMinLZ)
 		sel.exploreBytes = 0
 		sel.dwellBytes = 0
 		db := &DB{
@@ -814,7 +829,7 @@ func TestAutoHotWriteRoutes(t *testing.T) {
 				release: release,
 				retID:   101,
 			}
-			sel := newVlogCompressionSelectorWithSeed(vlogAutoBalanced, 64<<10, 16<<10, valuelog.BlockCodecMinLZ)
+			sel := newIsolatedTestSelectorWithSeed(vlogAutoBalanced, 64<<10, 16<<10, valuelog.BlockCodecMinLZ)
 			sel.exploreBytes = 0
 			sel.dwellBytes = 0
 			classMode := uint8(vlogDictClassModeSingle)
@@ -882,7 +897,7 @@ func TestAutoHotWriteRoutes(t *testing.T) {
 				retClassID: 0, // force global fallback on outer_leaf
 				useClassID: true,
 			}
-			sel := newVlogCompressionSelectorWithSeed(vlogAutoBalanced, 64<<10, 16<<10, valuelog.BlockCodecMinLZ)
+			sel := newIsolatedTestSelectorWithSeed(vlogAutoBalanced, 64<<10, 16<<10, valuelog.BlockCodecMinLZ)
 			sel.exploreBytes = 0
 			sel.dwellBytes = 0
 			db := &DB{
@@ -938,7 +953,7 @@ func TestAutoHotWriteRoutes(t *testing.T) {
 	})
 
 	t.Run("switch_active_dict_view_does_not_transfer_dwell", func(t *testing.T) {
-		sel := newVlogCompressionSelectorWithSeed(vlogAutoBalanced, 64<<10, 16<<10, valuelog.BlockCodecMinLZ)
+		sel := newIsolatedTestSelectorWithSeed(vlogAutoBalanced, 64<<10, 16<<10, valuelog.BlockCodecMinLZ)
 		sel.exploreBytes = 0
 		sel.dwellBytes = defaultVlogModeDwellBytes
 
@@ -978,7 +993,7 @@ func TestAutoHotWriteRoutes(t *testing.T) {
 	})
 
 	t.Run("retired_last_dict_discards_inflight_observation", func(t *testing.T) {
-		sel := newVlogCompressionSelectorWithSeed(vlogAutoBalanced, 64<<10, 16<<10, valuelog.BlockCodecMinLZ)
+		sel := newIsolatedTestSelectorWithSeed(vlogAutoBalanced, 64<<10, 16<<10, valuelog.BlockCodecMinLZ)
 		sel.exploreBytes = 0
 		sel.dwellBytes = 0
 
@@ -1019,7 +1034,7 @@ func TestAutoHotWriteRoutes(t *testing.T) {
 	})
 
 	t.Run("rotate_non_viewed_class_keeps_incumbent_and_does_not_transfer_dwell", func(t *testing.T) {
-		sel := newVlogCompressionSelectorWithSeed(vlogAutoBalanced, 64<<10, 16<<10, valuelog.BlockCodecMinLZ)
+		sel := newIsolatedTestSelectorWithSeed(vlogAutoBalanced, 64<<10, 16<<10, valuelog.BlockCodecMinLZ)
 		sel.exploreBytes = 0
 		sel.dwellBytes = defaultVlogModeDwellBytes
 
@@ -1078,7 +1093,7 @@ func TestAutoHotWriteRoutes(t *testing.T) {
 			indexOuterLeavesInValueLog: true,
 			closeCh:                    closeCh,
 		}
-		db.leafLog.vlogCompressionSelector = newVlogCompressionSelectorWithSeed(vlogAutoBalanced, 64<<10, 16<<10, valuelog.BlockCodecMinLZ)
+		db.leafLog.vlogCompressionSelector = newIsolatedTestSelectorWithSeed(vlogAutoBalanced, 64<<10, 16<<10, valuelog.BlockCodecMinLZ)
 		db.SetDictStore(store)
 
 		// Create a leaf-log append worker lane after SetDictStore (mirrors production).
@@ -1122,7 +1137,7 @@ func TestAutoHotWriteRoutes(t *testing.T) {
 	})
 
 	t.Run("shared_global_fallback_dict_preserves_metrics_when_one_class_rotates", func(t *testing.T) {
-		sel := newVlogCompressionSelectorWithSeed(vlogAutoBalanced, 64<<10, 16<<10, valuelog.BlockCodecMinLZ)
+		sel := newIsolatedTestSelectorWithSeed(vlogAutoBalanced, 64<<10, 16<<10, valuelog.BlockCodecMinLZ)
 		sel.exploreBytes = 0
 		sel.dwellBytes = 0
 		store := &classReadWriteDictStoreForClassPublishTest{
@@ -1165,7 +1180,7 @@ func TestAutoHotWriteRoutes(t *testing.T) {
 	})
 
 	t.Run("seed_dict_candidate_preserves_measured_active_and_inactive_slots", func(t *testing.T) {
-		sel := newVlogCompressionSelectorWithSeed(vlogAutoBalanced, 64<<10, 16<<10, valuelog.BlockCodecMinLZ)
+		sel := newIsolatedTestSelectorWithSeed(vlogAutoBalanced, 64<<10, 16<<10, valuelog.BlockCodecMinLZ)
 		sel.exploreBytes = 0
 		sel.dwellBytes = 0
 
@@ -1251,7 +1266,7 @@ func (s *blockingRefreshDictStore) SetCurrentForClass(context.Context, string, u
 }
 
 func BenchmarkAutoHotWriteRoutes(b *testing.B) {
-	sel := newVlogCompressionSelectorWithSeed(vlogAutoBalanced, 64<<10, 16<<10, valuelog.BlockCodecMinLZ)
+	sel := newIsolatedTestSelectorWithSeed(vlogAutoBalanced, 64<<10, 16<<10, valuelog.BlockCodecMinLZ)
 	sel.observe(vlogWriteBlock, valuelog.BlockCodecMinLZ, 16<<10, 6<<10, 8000, false)
 	sel.observe(vlogWriteBlock, valuelog.BlockCodecZSTD, 16<<10, 4<<10, 40000, false)
 	sel.mu.Lock()

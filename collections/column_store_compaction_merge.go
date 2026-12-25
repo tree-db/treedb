@@ -3816,7 +3816,7 @@ func (c *Collection) AdvanceColumnAssetDurableFallback(ctx context.Context) erro
 			return err
 		}
 	}
-	if err := c.db.Checkpoint(); err != nil {
+	if err := checkpointBackendAllowingStaleCleanupProof(c.db); err != nil {
 		return err
 	}
 	if ctx != nil {
@@ -3847,5 +3847,5 @@ func (c *Collection) AdvanceColumnAssetDurableFallback(ctx context.Context) erro
 			return err
 		}
 	}
-	return c.db.Checkpoint()
+	return checkpointBackendAllowingStaleCleanupProof(c.db)
 }

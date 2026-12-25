@@ -182,7 +182,7 @@ func (c *Collection) CompactStorage(ctx context.Context, opts CompactStorageOpti
 	needCheckpoint := rootResult.systemRootID != 0 ||
 		(!tsStats.DurableFallbackAdvanced && (tsStats.PartsCompacted || tsStats.VectorIndexesRebuilt > 0 || tsStats.RewriteSegmentsRewritten > 0))
 	if needCheckpoint {
-		if err := c.db.Checkpoint(); err != nil {
+		if err := checkpointBackendAllowingStaleCleanupProof(c.db); err != nil {
 			return stats, err
 		}
 	}
@@ -293,7 +293,7 @@ func (m *CollectionManager) CompactStorage(ctx context.Context, opts CompactStor
 		return stats, err
 	}
 	if typedStorageMutatedWithoutCheckpoint {
-		if err := m.db.Checkpoint(); err != nil {
+		if err := checkpointBackendAllowingStaleCleanupProof(m.db); err != nil {
 			return stats, err
 		}
 	}
@@ -829,6 +829,20 @@ func (c *Collection) compactTypedStorageWithContexts(ctx, postPublishRestoreCtx 
 	return stats, nil
 }
 
+func checkpointBackendAllowingStaleCleanupProof(db *backenddb.DB) error {
+	if db == nil {
+		return errCollectionDBNil
+	}
+	// Backend checkpointing establishes the durable root boundary before
+	// attempting opportunistic command-WAL segment cleanup. Concurrent WAL
+	// rotations or automatic checkpoints can stale that cleanup proof without
+	// invalidating the durable root cut (matching caching.DB.Checkpoint).
+	if err := db.Checkpoint(); err != nil && !errors.Is(err, backenddb.ErrDurableWALCleanupProofStale) {
+		return err
+	}
+	return nil
+}
+
 func checkpointCollectionCompactStorageFoldedRoots(db *backenddb.DB, results ...collectionRootOverlayCompactionResult) error {
 	if db == nil {
 		return errCollectionDBNil
@@ -838,7 +852,7 @@ func checkpointCollectionCompactStorageFoldedRoots(db *backenddb.DB, results ...
 			// Backend storage compaction protects collection roots by scanning
 			// the current system-root descriptors; make the folded descriptors
 			// durable before rewrite/pack/GC phases refresh their snapshots.
-			return db.Checkpoint()
+			return checkpointBackendAllowingStaleCleanupProof(db)
 		}
 	}
 	return nil
@@ -1090,6 +1104,7 @@ func (m *CollectionManager) runCollectionStorageMaintenance(ctx context.Context)
 	}
 
 	didWork := false
+	transientDeferred := false
 	rootResults := make([]collectionRootOverlayCompactionResult, 0, len(metas))
 	typedStorageMutatedWithoutCheckpoint := false
 	l0BufferDrainChecked := false
@@ -1120,6 +1135,7 @@ func (m *CollectionManager) runCollectionStorageMaintenance(ctx context.Context)
 				if m.isClosing() {
 					return didWork, nil
 				}
+				transientDeferred = true
 				continue
 			}
 			return didWork, err
@@ -1133,6 +1149,7 @@ func (m *CollectionManager) runCollectionStorageMaintenance(ctx context.Context)
 				if m.isClosing() {
 					return didWork, nil
 				}
+				transientDeferred = true
 				continue
 			}
 			return didWork, overlayCheckErr
@@ -1154,6 +1171,7 @@ func (m *CollectionManager) runCollectionStorageMaintenance(ctx context.Context)
 					if m.isClosing() {
 						return didWork, nil
 					}
+					transientDeferred = true
 					continue
 				}
 				return didWork, err
@@ -1165,13 +1183,19 @@ func (m *CollectionManager) runCollectionStorageMaintenance(ctx context.Context)
 		}
 		if meta.Options.ColumnStore != nil && meta.Options.ColumnStore.Enabled {
 			deferredDrain, drainErr := ensureL0BuffersDrained()
-			if drainErr != nil && !isBenignCollectionAutoMaintainError(drainErr) {
-				return didWork, drainErr
+			if drainErr != nil {
+				if !isBenignCollectionAutoMaintainError(drainErr) {
+					return didWork, drainErr
+				}
+				if !isClosedOnlyCollectionAutoMaintainError(drainErr) {
+					transientDeferred = true
+				}
 			}
 			if deferredDrain {
+				transientDeferred = true
 				continue
 			}
-			typedErrBenign := false
+			typedSkipVector := false
 			if !m.isAutoMaintainTypedBackedOff(autoMaintainTypedPhaseCompaction, meta.Name) {
 				tsTimeout := m.autoMaintainCollectionTimeout(false, meta.Name, defaultAutoMaintainColumnAssetGCMaxDuration)
 				tsCtx, tsCancel := autoMaintainBoundedSubContext(ctx, tsTimeout)
@@ -1185,7 +1209,7 @@ func (m *CollectionManager) runCollectionStorageMaintenance(ctx context.Context)
 					tsStats.GCSegmentsDeleted > 0
 				if err != nil {
 					if isLocalDeadlineOnlyError(ctx, err) {
-						typedErrBenign = true
+						typedSkipVector = true
 						m.recordAutoMaintainCollectionTimeout(false, meta.Name)
 						m.recordAutoMaintainTypedBackoff(autoMaintainTypedPhaseCompaction, meta.Name)
 						if tsStats.Enabled && tsMutated {
@@ -1195,7 +1219,12 @@ func (m *CollectionManager) runCollectionStorageMaintenance(ctx context.Context)
 							}
 						}
 					} else if isBenignCollectionAutoMaintainError(err) {
-						typedErrBenign = true
+						if !isClosedOnlyCollectionAutoMaintainError(err) {
+							transientDeferred = true
+						}
+						if tsStats.PartCompactionNeeded {
+							typedSkipVector = true
+						}
 						if tsStats.Enabled && tsMutated {
 							didWork = true
 							if !tsStats.DurableFallbackAdvanced && (tsStats.PartsCompacted || tsStats.VectorIndexesRebuilt > 0 || tsStats.RewriteSegmentsRewritten > 0) {
@@ -1216,11 +1245,11 @@ func (m *CollectionManager) runCollectionStorageMaintenance(ctx context.Context)
 					}
 				}
 			} else {
-				typedErrBenign = true
+				typedSkipVector = true
 			}
-			if !typedErrBenign && len(meta.VectorIndexes) > 0 && !m.isAutoMaintainTypedBackedOff(autoMaintainTypedPhaseVector, meta.Name) {
+			if !typedSkipVector && len(meta.VectorIndexes) > 0 && !m.isAutoMaintainTypedBackedOff(autoMaintainTypedPhaseVector, meta.Name) {
 				vecCtx, vecCancel := autoMaintainBoundedSubContext(ctx, defaultAutoMaintainVectorIndexMaxDuration)
-				vecDidWork, vecErr := collection.autoMaintainVectorIndexes(vecCtx)
+				vecDidWork, vecDeferred, vecErr := collection.autoMaintainVectorIndexes(vecCtx)
 				if vecCancel != nil {
 					vecCancel()
 				}
@@ -1228,11 +1257,16 @@ func (m *CollectionManager) runCollectionStorageMaintenance(ctx context.Context)
 					didWork = true
 					typedStorageMutatedWithoutCheckpoint = true
 				}
+				if vecDeferred {
+					transientDeferred = true
+				}
 				if vecErr != nil {
 					if isLocalDeadlineOnlyError(ctx, vecErr) {
 						m.recordAutoMaintainTypedBackoff(autoMaintainTypedPhaseVector, meta.Name)
 					} else if !isBenignCollectionAutoMaintainError(vecErr) {
 						return didWork, vecErr
+					} else if !isClosedOnlyCollectionAutoMaintainError(vecErr) {
+						transientDeferred = true
 					}
 				} else {
 					m.resetAutoMaintainTypedBackoff(autoMaintainTypedPhaseVector, meta.Name)
@@ -1251,14 +1285,19 @@ func (m *CollectionManager) runCollectionStorageMaintenance(ctx context.Context)
 	if textRewritten > 0 {
 		didWork = true
 	}
-	if textErr != nil && !isBenignCollectionAutoMaintainError(textErr) {
-		return didWork, textErr
+	if textErr != nil {
+		if !isBenignCollectionAutoMaintainError(textErr) {
+			return didWork, textErr
+		}
+		if !isClosedOnlyCollectionAutoMaintainError(textErr) {
+			transientDeferred = true
+		}
 	}
 	if err := checkpointCollectionCompactStorageFoldedRoots(m.db, rootResults...); err != nil {
 		return false, err
 	}
 	if typedStorageMutatedWithoutCheckpoint {
-		if err := m.db.Checkpoint(); err != nil {
+		if err := checkpointBackendAllowingStaleCleanupProof(m.db); err != nil {
 			return false, err
 		}
 	}
@@ -1274,8 +1313,13 @@ func (m *CollectionManager) runCollectionStorageMaintenance(ctx context.Context)
 	if gcDeleted > 0 {
 		didWork = true
 	}
-	if gcErr != nil && !isBenignCollectionAutoMaintainError(gcErr) {
-		return didWork, gcErr
+	if gcErr != nil {
+		if !isBenignCollectionAutoMaintainError(gcErr) {
+			return didWork, gcErr
+		}
+		if !isClosedOnlyCollectionAutoMaintainError(gcErr) {
+			transientDeferred = true
+		}
 	}
 	// If eligible segments were retained only by the previous durable fallback
 	// root, drain any pending L0 columnar buffers under a bounded lock timeout
@@ -1286,6 +1330,9 @@ func (m *CollectionManager) runCollectionStorageMaintenance(ctx context.Context)
 		deferredDrain, drainErr := ensureL0BuffersDrained()
 		if drainErr != nil && !isBenignCollectionAutoMaintainError(drainErr) {
 			return didWork, drainErr
+		}
+		if deferredDrain || (drainErr != nil && !isClosedOnlyCollectionAutoMaintainError(drainErr)) {
+			transientDeferred = true
 		}
 		if !deferredDrain && drainErr == nil && !m.isAutoMaintainTypedBackedOff(autoMaintainTypedPhaseFallback, fallbackCol.Name()) {
 			advCtx, advCancel := autoMaintainBoundedSubContext(ctx, defaultAutoMaintainDurableFallbackMaxDuration)
@@ -1298,6 +1345,8 @@ func (m *CollectionManager) runCollectionStorageMaintenance(ctx context.Context)
 					m.recordAutoMaintainTypedBackoff(autoMaintainTypedPhaseFallback, fallbackCol.Name())
 				} else if !isBenignCollectionAutoMaintainError(advErr) {
 					return didWork, advErr
+				} else if !isClosedOnlyCollectionAutoMaintainError(advErr) {
+					transientDeferred = true
 				}
 			} else {
 				m.resetAutoMaintainTypedBackoff(autoMaintainTypedPhaseFallback, fallbackCol.Name())
@@ -1312,8 +1361,13 @@ func (m *CollectionManager) runCollectionStorageMaintenance(ctx context.Context)
 					didWork = true
 					m.autoMaintainColumnAssetGCNoProgress.Store(0)
 				}
-				if retryErr != nil && !isLocalDeadlineOnlyError(ctx, retryErr) && !isBenignCollectionAutoMaintainError(retryErr) {
-					return didWork, retryErr
+				if retryErr != nil && !isLocalDeadlineOnlyError(ctx, retryErr) {
+					if !isBenignCollectionAutoMaintainError(retryErr) {
+						return didWork, retryErr
+					}
+					if !isClosedOnlyCollectionAutoMaintainError(retryErr) {
+						transientDeferred = true
+					}
 				}
 			}
 		}
@@ -1336,6 +1390,9 @@ func (m *CollectionManager) runCollectionStorageMaintenance(ctx context.Context)
 		deferredDrain, drainErr := ensureL0BuffersDrained()
 		if drainErr != nil && !isBenignCollectionAutoMaintainError(drainErr) {
 			return didWork, drainErr
+		}
+		if deferredDrain || (drainErr != nil && !isClosedOnlyCollectionAutoMaintainError(drainErr)) {
+			transientDeferred = true
 		}
 		if deferredDrain {
 			m.setAutoMaintainColumnAssetGCHint(rewriteCols[0].Name())
@@ -1374,7 +1431,7 @@ func (m *CollectionManager) runCollectionStorageMaintenance(ctx context.Context)
 			didWork = true
 			m.autoMaintainColumnAssetGCNoProgress.Store(0)
 			if !tsStats.DurableFallbackAdvanced && (tsStats.PartsCompacted || tsStats.VectorIndexesRebuilt > 0 || tsStats.RewriteSegmentsRewritten > 0) {
-				if cpErr := m.db.Checkpoint(); cpErr != nil {
+				if cpErr := checkpointBackendAllowingStaleCleanupProof(m.db); cpErr != nil {
 					return didWork, cpErr
 				}
 			}
@@ -1389,6 +1446,9 @@ func (m *CollectionManager) runCollectionStorageMaintenance(ctx context.Context)
 			if !isBenignCollectionAutoMaintainError(rwErr) {
 				return didWork, rwErr
 			}
+			if !isClosedOnlyCollectionAutoMaintainError(rwErr) {
+				transientDeferred = true
+			}
 		} else {
 			m.resetAutoMaintainTypedBackoff(autoMaintainTypedPhaseRewrite, rwCol.Name())
 		}
@@ -1396,10 +1456,18 @@ func (m *CollectionManager) runCollectionStorageMaintenance(ctx context.Context)
 	if len(rewriteCols) > 0 && !rewriteBudgetExhausted && !gcYieldContinue {
 		m.autoMaintainColumnAssetGCNoProgress.Store(0)
 	}
-	if !didWork && gcYieldContinue {
+	if didWork {
+		m.resetAutoMaintainTransientDefer()
+		return true, nil
+	}
+	if gcYieldContinue {
 		return false, errStorageMaintenanceBudgetYield
 	}
-	return didWork, nil
+	if transientDeferred && !m.isClosing() && m.shouldYieldAutoMaintainTransientDefer(m.currentAutoMaintainCommitSeq()) {
+		return false, errStorageMaintenanceBudgetYield
+	}
+	m.resetAutoMaintainTransientDefer()
+	return false, nil
 }
 
 type storageMaintenanceBudgetYieldError struct{}
@@ -1996,33 +2064,42 @@ func (c *Collection) vectorIndexesMeetingMaintenancePolicy(ctx context.Context) 
 	return due, isTypedScalar, hasInFlight, nil
 }
 
-func (c *Collection) autoMaintainVectorIndexes(ctx context.Context) (bool, error) {
-	due, isTypedScalar, _, err := c.vectorIndexesMeetingMaintenancePolicy(ctx)
-	if err != nil || len(due) == 0 {
-		return false, err
+func (c *Collection) autoMaintainVectorIndexes(ctx context.Context) (didWork bool, transientDeferred bool, err error) {
+	due, isTypedScalar, hasInFlight, err := c.vectorIndexesMeetingMaintenancePolicy(ctx)
+	if err != nil {
+		return false, false, err
 	}
-	didWork := false
+	if len(due) == 0 {
+		return false, hasInFlight, nil
+	}
 	for _, indexName := range due {
 		if ctx != nil {
 			if err := ctx.Err(); err != nil {
-				return didWork, err
+				return didWork, transientDeferred, err
 			}
 		}
 		var (
-			rebuilt    bool
-			rebuildErr error
+			rebuilt          bool
+			deferredInFlight bool
+			rebuildErr       error
 		)
 		if isTypedScalar {
 			_, rebuildErr = c.RebuildVectorIndex(indexName)
 			rebuilt = rebuildErr == nil
 		} else {
-			rebuilt, rebuildErr = c.compactVectorIndexIfAutoMaintainDue(ctx, indexName)
+			rebuilt, deferredInFlight, rebuildErr = c.compactVectorIndexIfAutoMaintainDueDetailed(ctx, indexName)
+		}
+		if deferredInFlight {
+			transientDeferred = true
 		}
 		if rebuildErr != nil {
 			if isBenignCollectionAutoMaintainError(rebuildErr) {
+				if !isClosedOnlyCollectionAutoMaintainError(rebuildErr) {
+					transientDeferred = true
+				}
 				continue
 			}
-			return didWork, rebuildErr
+			return didWork, transientDeferred, rebuildErr
 		}
 		if rebuilt {
 			didWork = true
@@ -2031,7 +2108,42 @@ func (c *Collection) autoMaintainVectorIndexes(ctx context.Context) (bool, error
 	if didWork && isTypedScalar {
 		c.closeCollectionAndSiblingVectorIndexPreparedSearchCaches()
 	}
-	return didWork, nil
+	return didWork, !didWork && (transientDeferred || hasInFlight), nil
+}
+
+const (
+	autoMaintainTransientDeferKey        = "\x00transient_defer"
+	maxAutoMaintainTransientDeferRetries = 4
+)
+
+func (m *CollectionManager) shouldYieldAutoMaintainTransientDefer(commitSeq uint64) bool {
+	if m == nil {
+		return false
+	}
+	m.autoMaintainTimeoutMu.Lock()
+	if m.autoMaintainTextBackoff == nil {
+		m.autoMaintainTextBackoff = make(map[string]autoMaintainTextBackoffState)
+	}
+	prev := m.autoMaintainTextBackoff[autoMaintainTransientDeferKey]
+	retries := uint32(1)
+	if prev.rootGeneration == commitSeq {
+		retries = prev.consecutiveTimeouts + 1
+	}
+	m.autoMaintainTextBackoff[autoMaintainTransientDeferKey] = autoMaintainTextBackoffState{
+		rootGeneration:      commitSeq,
+		consecutiveTimeouts: retries,
+	}
+	m.autoMaintainTimeoutMu.Unlock()
+	return retries <= maxAutoMaintainTransientDeferRetries
+}
+
+func (m *CollectionManager) resetAutoMaintainTransientDefer() {
+	if m == nil {
+		return
+	}
+	m.autoMaintainTimeoutMu.Lock()
+	delete(m.autoMaintainTextBackoff, autoMaintainTransientDeferKey)
+	m.autoMaintainTimeoutMu.Unlock()
 }
 
 const (
@@ -2780,6 +2892,7 @@ func isBenignCollectionAutoMaintainErrorWithContext(err error, allowInvalidCandi
 		errors.Is(err, errCollectionNotFound) ||
 		errors.Is(err, errColumnAssetRewritePublishPreflightFailed) ||
 		errors.Is(err, backenddb.ErrClosed) ||
+		errors.Is(err, backenddb.ErrDurableWALCleanupProofStale) ||
 		errors.Is(err, backenddb.ErrRecoverableRootSetStale) {
 		return true
 	}

@@ -31,6 +31,9 @@ func openBorrowedScanFixture(tb testing.TB, dir string, native bool, pointerThre
 		opts.MemtableMode = "cow_btree"
 		opts.BackgroundCheckpointInterval = -1
 		opts.BackgroundCheckpointIdleDuration = -1
+		opts.BackgroundIndexVacuumInterval = -1
+		opts.BackgroundStorageCompactionInterval = -1
+		opts.DisableBackgroundPrune = true
 		opts.ValueLog.PointerThreshold = pointerThreshold
 		db, err := treedb.Open(opts)
 		if err != nil {

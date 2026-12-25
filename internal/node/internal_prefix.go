@@ -4,14 +4,23 @@ import (
 	"bytes"
 	"encoding/binary"
 	"math"
+	"slices"
+	"sync"
 
 	"treedb.dev/engine/page"
 )
 
 const (
-	internalPrefixRestartInterval = 16
-	internalPrefixFooterTailSize  = 4 // u16 streamEnd + u16 metaSize
+	internalPrefixRestartInterval  = 16
+	internalPrefixFooterTailSize   = 4 // u16 streamEnd + u16 metaSize
+	internalLeafLogWalkBatchStride = 64
 )
+
+var internalLeafLogBatchPool = sync.Pool{
+	New: func() any {
+		return new([internalLeafLogWalkBatchStride]page.LeafLogPtr)
+	},
+}
 
 // ShortestSeparator returns a separator key S such that left < S <= right
 // (when left < right and len(right) > 0), truncating unnecessary trailing bytes
@@ -61,8 +70,8 @@ func zigzagDecode64(u uint64) int64 {
 	return int64((u >> 1) ^ -(u & 1))
 }
 
-// readUvarintFast decodes an unsigned varint from data[pos:limit] with a
-// single-byte fast path for values < 128.
+// readUvarintFast decodes an unsigned varint from data[pos:limit] with 1-byte
+// (< 128) and 2-byte (< 16384) inline fast paths.
 func readUvarintFast(data []byte, pos, limit int) (uint64, int, bool) {
 	if pos >= limit {
 		return 0, pos, false
@@ -70,6 +79,12 @@ func readUvarintFast(data []byte, pos, limit int) (uint64, int, bool) {
 	b := data[pos]
 	if b < 0x80 {
 		return uint64(b), pos + 1, true
+	}
+	if pos+1 < limit {
+		b1 := data[pos+1]
+		if b1 < 0x80 {
+			return uint64(b&0x7f) | (uint64(b1) << 7), pos + 2, true
+		}
 	}
 	v, n := binary.Uvarint(data[pos:limit])
 	if n <= 0 {
@@ -683,49 +698,470 @@ func (n *Node) getInternalPrefixEntryRefView(index uint16) ([]byte, page.ChildRe
 }
 
 func (n *Node) walkInternalPrefixChildren(stack *[]uint64, visit func(page.LeafLogPtr) error) error {
+	if n.internalLeafLogRefs() {
+		if visit == nil {
+			return n.walkInternalPrefixLeafLogPtrsBatch(nil)
+		}
+		return n.walkInternalPrefixLeafLogPtrsBatch(func(ptrs []page.LeafLogPtr) error {
+			for i := range ptrs {
+				if err := visit(ptrs[i]); err != nil {
+					return err
+				}
+			}
+			return nil
+		})
+	}
+	return n.walkInternalPrefixPageChildren(stack)
+}
+
+func (n *Node) walkInternalPrefixPageChildren(stack *[]uint64) error {
+	if stack == nil {
+		return nil
+	}
 	m, err := n.parseInternalPrefixMeta()
 	if err != nil {
 		return err
 	}
+	if m.leafLogRefs {
+		return ErrInvalidType
+	}
 	if m.count == 0 {
 		return nil
 	}
-	data := n.data
-	limit := m.streamEnd
+	if m.streamStart > m.streamEnd || m.streamEnd > len(n.data) {
+		return ErrCorruptedNode
+	}
+	data := n.data[:m.streamEnd]
+	limit := len(data)
 	pos := m.streamStart
-	var st internalPrefixChildDecodeState
 	children := *stack
-	for i := 0; i < m.count; i++ {
-		isRestart := i%internalPrefixRestartInterval == 0
-		if !isRestart {
-			_, npos, ok := readUvarintFast(data, pos, limit)
+	if cap(children)-len(children) < m.count && m.count <= (limit-pos)/2 {
+		children = slices.Grow(children, m.count)
+	}
+
+	if !m.compactChildRefs {
+		for blockStart := 0; blockStart < m.count; blockStart += internalPrefixRestartInterval {
+			blockEnd := blockStart + internalPrefixRestartInterval
+			if blockEnd > m.count {
+				blockEnd = m.count
+			}
+			// Restart entry: [suffixLen (uvarint)] [key bytes] [u64 childPageID]
+			if pos < limit && data[pos] < 0x80 {
+				sufLen := int(data[pos])
+				if sufLen > limit-(pos+1) {
+					return ErrCorruptedNode
+				}
+				pos += 1 + sufLen
+			} else {
+				sufV, npos, ok := readUvarintFast(data, pos, limit)
+				if !ok || sufV > uint64(limit-npos) {
+					return ErrCorruptedNode
+				}
+				pos = npos + int(sufV)
+			}
+			if limit-pos < 8 {
+				return ErrCorruptedNode
+			}
+			children = append(children, getUint64LEAt(data, pos))
+			pos += 8
+
+			for i := blockStart + 1; i < blockEnd; i++ {
+				if limit-pos >= 2 && (data[pos]|data[pos+1]) < 0x80 {
+					sufLen := int(data[pos+1])
+					if sufLen > limit-(pos+2) {
+						return ErrCorruptedNode
+					}
+					pos += 2 + sufLen
+				} else {
+					_, npos, ok := readUvarintFast(data, pos, limit)
+					if !ok {
+						return ErrCorruptedNode
+					}
+					sufV, npos2, ok := readUvarintFast(data, npos, limit)
+					if !ok || sufV > uint64(limit-npos2) {
+						return ErrCorruptedNode
+					}
+					pos = npos2 + int(sufV)
+				}
+				if limit-pos < 8 {
+					return ErrCorruptedNode
+				}
+				children = append(children, getUint64LEAt(data, pos))
+				pos += 8
+			}
+		}
+		*stack = children
+		return nil
+	}
+
+	var prevChildID uint64
+	for blockStart := 0; blockStart < m.count; blockStart += internalPrefixRestartInterval {
+		blockEnd := blockStart + internalPrefixRestartInterval
+		if blockEnd > m.count {
+			blockEnd = m.count
+		}
+		// Restart entry: [suffixLen (uvarint)] [key bytes] [uvarint (childID - baseChildID)]
+		if pos < limit && data[pos] < 0x80 {
+			sufLen := int(data[pos])
+			if sufLen > limit-(pos+1) {
+				return ErrCorruptedNode
+			}
+			pos += 1 + sufLen
+		} else {
+			sufV, npos, ok := readUvarintFast(data, pos, limit)
+			if !ok || sufV > uint64(limit-npos) {
+				return ErrCorruptedNode
+			}
+			pos = npos + int(sufV)
+		}
+		var dv uint64
+		if pos < limit && data[pos] < 0x80 {
+			dv = uint64(data[pos])
+			pos++
+		} else {
+			var ok bool
+			dv, pos, ok = readUvarintFast(data, pos, limit)
 			if !ok {
 				return ErrCorruptedNode
 			}
-			pos = npos
 		}
-		sufV, npos, ok := readUvarintFast(data, pos, limit)
-		if !ok || sufV > uint64(limit-npos) {
-			return ErrCorruptedNode
-		}
-		pos = npos + int(sufV)
-		ref, np, derr := decodeInternalPrefixChild(data, pos, limit, isRestart, &m, &st)
-		if derr != nil {
-			return derr
-		}
-		pos = np
-		if m.leafLogRefs {
-			if visit != nil {
-				if err := visit(ref.Log); err != nil {
-					return err
+		prevChildID = m.baseChildID + dv
+		children = append(children, prevChildID)
+
+		for i := blockStart + 1; i < blockEnd; i++ {
+			if limit-pos >= 2 && (data[pos]|data[pos+1]) < 0x80 {
+				sufLen := int(data[pos+1])
+				if sufLen > limit-(pos+2) {
+					return ErrCorruptedNode
+				}
+				pos += 2 + sufLen
+			} else {
+				_, npos, ok := readUvarintFast(data, pos, limit)
+				if !ok {
+					return ErrCorruptedNode
+				}
+				sufV, npos2, ok := readUvarintFast(data, npos, limit)
+				if !ok || sufV > uint64(limit-npos2) {
+					return ErrCorruptedNode
+				}
+				pos = npos2 + int(sufV)
+			}
+			var deltaV uint64
+			if pos < limit && data[pos] < 0x80 {
+				deltaV = uint64(data[pos])
+				pos++
+			} else {
+				var ok bool
+				deltaV, pos, ok = readUvarintFast(data, pos, limit)
+				if !ok {
+					return ErrCorruptedNode
 				}
 			}
-		} else {
-			children = append(children, ref.Page)
+			prevChildID = uint64(int64(prevChildID) + zigzagDecode64(deltaV))
+			children = append(children, prevChildID)
 		}
 	}
 	*stack = children
 	return nil
+}
+
+func (n *Node) walkInternalPrefixLeafLogPtrsBatch(visitBatch func([]page.LeafLogPtr) error) error {
+	m, err := n.parseInternalPrefixMeta()
+	if err != nil {
+		return err
+	}
+	if !m.leafLogRefs {
+		return ErrInvalidType
+	}
+	if m.count == 0 {
+		return nil
+	}
+	if visitBatch == nil {
+		return n.walkInternalPrefixLeafLogPtrsWithBuf(m, nil, nil)
+	}
+	batch := internalLeafLogBatchPool.Get().(*[internalLeafLogWalkBatchStride]page.LeafLogPtr)
+	err = n.walkInternalPrefixLeafLogPtrsWithBuf(m, batch, visitBatch)
+	internalLeafLogBatchPool.Put(batch)
+	return err
+}
+
+func (n *Node) walkInternalPrefixLeafLogPtrsWithBuf(
+	m internalPrefixMeta,
+	batch *[internalLeafLogWalkBatchStride]page.LeafLogPtr,
+	visitBatch func([]page.LeafLogPtr) error,
+) error {
+	if m.streamStart > m.streamEnd || m.streamEnd > len(n.data) {
+		return ErrCorruptedNode
+	}
+	data := n.data[:m.streamEnd]
+	limit := len(data)
+	pos := m.streamStart
+	batchLen := 0
+
+	if !m.compactChildRefs {
+		for blockStart := 0; blockStart < m.count; blockStart += internalPrefixRestartInterval {
+			blockEnd := blockStart + internalPrefixRestartInterval
+			if blockEnd > m.count {
+				blockEnd = m.count
+			}
+			if pos < limit && data[pos] < 0x80 {
+				sufLen := int(data[pos])
+				if sufLen > limit-(pos+1) {
+					return ErrCorruptedNode
+				}
+				pos += 1 + sufLen
+			} else {
+				sufV, npos, ok := readUvarintFast(data, pos, limit)
+				if !ok || sufV > uint64(limit-npos) {
+					return ErrCorruptedNode
+				}
+				pos = npos + int(sufV)
+			}
+			if limit-pos < page.LogRecordRefSize {
+				return ErrCorruptedNode
+			}
+			if batch != nil {
+				batch[batchLen&(internalLeafLogWalkBatchStride-1)] = page.DecodeLogRecordRef(data[pos : pos+page.LogRecordRefSize])
+				batchLen++
+				if batchLen == internalLeafLogWalkBatchStride {
+					if err := visitBatch(batch[:]); err != nil {
+						return err
+					}
+					batchLen = 0
+				}
+			}
+			pos += page.LogRecordRefSize
+
+			for i := blockStart + 1; i < blockEnd; i++ {
+				if limit-pos >= 2 && (data[pos]|data[pos+1]) < 0x80 {
+					sufLen := int(data[pos+1])
+					if sufLen > limit-(pos+2) {
+						return ErrCorruptedNode
+					}
+					pos += 2 + sufLen
+				} else {
+					_, npos, ok := readUvarintFast(data, pos, limit)
+					if !ok {
+						return ErrCorruptedNode
+					}
+					sufV, npos2, ok := readUvarintFast(data, npos, limit)
+					if !ok || sufV > uint64(limit-npos2) {
+						return ErrCorruptedNode
+					}
+					pos = npos2 + int(sufV)
+				}
+				if limit-pos < page.LogRecordRefSize {
+					return ErrCorruptedNode
+				}
+				if batch != nil {
+					batch[batchLen&(internalLeafLogWalkBatchStride-1)] = page.DecodeLogRecordRef(data[pos : pos+page.LogRecordRefSize])
+					batchLen++
+					if batchLen == internalLeafLogWalkBatchStride {
+						if err := visitBatch(batch[:]); err != nil {
+							return err
+						}
+						batchLen = 0
+					}
+				}
+				pos += page.LogRecordRefSize
+			}
+		}
+		if batchLen > 0 && batch != nil {
+			return visitBatch(batch[:batchLen])
+		}
+		return nil
+	}
+
+	if m.numFiles <= 0 || m.filesStart < NodeHeaderSize || m.numFiles > (len(n.data)-m.filesStart)/4 {
+		return ErrCorruptedNode
+	}
+	filesData := n.data[m.filesStart : m.filesStart+m.numFiles*4]
+	var inlineFiles [16]uint32
+	preload := m.numFiles
+	if preload > len(inlineFiles) {
+		preload = len(inlineFiles)
+	}
+	for i := 0; i < preload; i++ {
+		inlineFiles[i] = getUint32LEAt(filesData, i*4)
+	}
+
+	var prevOffset uint64
+	var curLenHint uint32
+	for blockStart := 0; blockStart < m.count; blockStart += internalPrefixRestartInterval {
+		blockEnd := blockStart + internalPrefixRestartInterval
+		if blockEnd > m.count {
+			blockEnd = m.count
+		}
+		for i := blockStart; i < blockEnd; i++ {
+			isRestart := i == blockStart
+			if isRestart {
+				if pos < limit && data[pos] < 0x80 {
+					sufLen := int(data[pos])
+					if sufLen > limit-(pos+1) {
+						return ErrCorruptedNode
+					}
+					pos += 1 + sufLen
+				} else {
+					sufV, npos, ok := readUvarintFast(data, pos, limit)
+					if !ok || sufV > uint64(limit-npos) {
+						return ErrCorruptedNode
+					}
+					pos = npos + int(sufV)
+				}
+				prevOffset = 0
+				curLenHint = 0
+			} else {
+				if limit-pos >= 2 && (data[pos]|data[pos+1]) < 0x80 {
+					sufLen := int(data[pos+1])
+					if sufLen > limit-(pos+2) {
+						return ErrCorruptedNode
+					}
+					pos += 2 + sufLen
+				} else {
+					_, npos, ok := readUvarintFast(data, pos, limit)
+					if !ok {
+						return ErrCorruptedNode
+					}
+					sufV, npos2, ok := readUvarintFast(data, npos, limit)
+					if !ok || sufV > uint64(limit-npos2) {
+						return ErrCorruptedNode
+					}
+					pos = npos2 + int(sufV)
+				}
+			}
+
+			if pos >= limit {
+				return ErrCorruptedNode
+			}
+			tag := data[pos]
+			pos++
+			var fileID uint32
+			var subIdx uint16
+			if tag < 0x0F {
+				if int(tag) >= m.numFiles {
+					return ErrCorruptedNode
+				}
+				fileID = inlineFiles[tag]
+			} else {
+				low := tag & 0x0F
+				if low < 0x0F {
+					if int(low) >= m.numFiles {
+						return ErrCorruptedNode
+					}
+					fileID = inlineFiles[low]
+				} else {
+					fv, npos, ok := readUvarintFast(data, pos, limit)
+					if !ok || fv >= uint64(m.numFiles) {
+						return ErrCorruptedNode
+					}
+					pos = npos
+					if fv < uint64(len(inlineFiles)) {
+						fileID = inlineFiles[fv]
+					} else {
+						fileID = getUint32LEAt(filesData, int(fv)*4)
+					}
+				}
+				if tag&0x10 != 0 {
+					sv, npos, ok := readUvarintFast(data, pos, limit)
+					if !ok || sv > uint64(^uint16(0)) {
+						return ErrCorruptedNode
+					}
+					subIdx = uint16(sv)
+					pos = npos
+				}
+				if tag&0x60 != 0 {
+					if tag&0x20 != 0 {
+						if pos >= limit {
+							return ErrCorruptedNode
+						}
+						curLenHint = (curLenHint & 0x00FFFFFF) | (uint32(data[pos]) << 24)
+						pos++
+					}
+					if tag&0x40 != 0 {
+						lv, npos, ok := readUvarintFast(data, pos, limit)
+						if !ok || lv > 0x00FFFFFF {
+							return ErrCorruptedNode
+						}
+						curLenHint = (curLenHint & 0xFF000000) | uint32(lv)
+						pos = npos
+					}
+				}
+			}
+
+			var ov uint64
+			if pos < limit && data[pos] < 0x80 {
+				ov = uint64(data[pos])
+				pos++
+			} else {
+				var ok bool
+				ov, pos, ok = readUvarintFast(data, pos, limit)
+				if !ok {
+					return ErrCorruptedNode
+				}
+			}
+			if isRestart {
+				prevOffset = ov
+			} else {
+				prevOffset = uint64(int64(prevOffset) + zigzagDecode64(ov))
+			}
+
+			if batch != nil {
+				batch[batchLen&(internalLeafLogWalkBatchStride-1)] = page.LeafLogPtr{
+					FileID:           fileID,
+					Offset:           prevOffset,
+					RecordLengthHint: curLenHint,
+					SubIndex:         subIdx,
+				}
+				batchLen++
+				if batchLen == internalLeafLogWalkBatchStride {
+					if err := visitBatch(batch[:]); err != nil {
+						return err
+					}
+					batchLen = 0
+				}
+			}
+		}
+	}
+	if batchLen > 0 && batch != nil {
+		return visitBatch(batch[:batchLen])
+	}
+	return nil
+}
+
+// ForEachInternalCompactLeafLogFileID emits the deduplicated uint32 leaf-log
+// FileID table stored in the footer of a compact prefix-compressed leaf-log
+// internal node in O(numFiles) without decoding prefix entries. It returns
+// handled=false for non-compact layouts so callers can fall back to an entry walk.
+func (n *Node) ForEachInternalCompactLeafLogFileID(fn func(uint32) error) (handled bool, err error) {
+	if n.Type() != page.PageTypeInternal {
+		return false, ErrInvalidType
+	}
+	if !n.internalPrefixCompressed() || !n.internalLeafLogRefs() || !n.internalCompactChildRefs() {
+		return false, nil
+	}
+	m, err := n.parseInternalPrefixMeta()
+	if err != nil {
+		return false, err
+	}
+	if m.count == 0 {
+		return true, nil
+	}
+	if m.numFiles <= 0 || m.filesStart < NodeHeaderSize || m.numFiles > (len(n.data)-m.filesStart)/4 {
+		return false, ErrCorruptedNode
+	}
+	minStreamBytes := m.count*4 - m.numRestarts
+	if m.streamEnd-m.streamStart < minStreamBytes {
+		return false, ErrCorruptedNode
+	}
+	if fn != nil {
+		filesData := n.data[m.filesStart : m.filesStart+m.numFiles*4]
+		for off := 0; off < len(filesData); off += 4 {
+			if err := fn(getUint32LEAt(filesData, off)); err != nil {
+				return true, err
+			}
+		}
+	}
+	return true, nil
 }
 
 func (n *Node) forEachInternalPrefixEntryRef(fn func(key []byte, ref page.ChildRef) error) error {

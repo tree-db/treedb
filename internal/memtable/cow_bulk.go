@@ -187,15 +187,22 @@ func cowFreeArenaSlack(used, charge uint64) uint64 {
 // sum(cowAllocation(alloc)) <= initialBudget whenever initialBudget >= perItemAdmitted
 // (and <= perItemAdmitted otherwise).
 type cowBulkChunkCursor struct {
-	entries     []COWMutation
-	forValues   bool
-	chunkEnd    int
-	curArena    []byte
-	curOff      int
-	remBytes    uint64
-	remAdmitted uint64
-	budgetCap   uint64
-	spent       uint64
+	entries      []COWMutation
+	forValues    bool
+	chunkEnd     int
+	curArena     []byte
+	curOff       int
+	remBytes     uint64
+	remAdmitted  uint64
+	budgetCap    uint64
+	spent        uint64
+	slabStart    int
+	slabEnd      int
+	slabMaxEnd   int
+	slabBytes    uint64
+	slabAdmitted uint64
+	slabNonZero  int
+	medSkipUntil int
 }
 
 func (c *cowBulkChunkCursor) itemSize(i int) uint64 {
@@ -246,8 +253,9 @@ func (c *cowBulkChunkCursor) refill(start int) bool {
 		}
 	}
 
-	// 2. Page-aligned large slab (>= 32 KiB, multiple of 8 KiB) stepping back
-	// out of the (32752, 32768) +16 GC-header cliff.
+	// 2. Page-aligned large slab (>= 32 KiB, multiple of 8 KiB) using a
+	// monotonic O(N) sliding window [c.slabStart, c.slabEnd) so rejected slabs
+	// never rescan previously examined entries on subsequent refills.
 	if c.remBytes >= 32768 && c.budgetCap >= 32768 {
 		slab := c.remBytes &^ 8191
 		if capSlab := c.budgetCap &^ 8191; capSlab < slab {
@@ -257,61 +265,158 @@ func (c *cowBulkChunkCursor) refill(start int) bool {
 			slab = uint64(maxInt) &^ 8191
 		}
 		if slab >= 32768 {
-			var cBytes, cAdmitted uint64
-			nonZero := 0
-			end := start
-			for end < len(c.entries) {
-				s := c.itemSize(end)
-				if cBytes+s > slab {
+			if c.slabMaxEnd == 0 {
+				c.slabMaxEnd = len(c.entries)
+			}
+			if c.slabEnd <= start {
+				c.slabStart = start
+				c.slabEnd = start
+				c.slabBytes = 0
+				c.slabAdmitted = 0
+				c.slabNonZero = 0
+			} else {
+				for c.slabStart < start {
+					s := c.itemSize(c.slabStart)
+					c.slabBytes -= s
+					if s > 0 {
+						c.slabAdmitted -= cowAllocation(s)
+						c.slabNonZero--
+					}
+					c.slabStart++
+				}
+				for c.slabEnd > c.slabStart && c.slabBytes > slab {
+					c.slabEnd--
+					c.slabMaxEnd = c.slabEnd
+					s := c.itemSize(c.slabEnd)
+					c.slabBytes -= s
+					if s > 0 {
+						c.slabAdmitted -= cowAllocation(s)
+						c.slabNonZero--
+					}
+				}
+			}
+
+			var bestEnd, bestNonZero int
+			var bestBytes, bestAdmitted uint64
+			if c.slabBytes <= slab && c.slabBytes >= 32768 && c.slabBytes&8191 == 0 && c.slabNonZero > 1 {
+				bestEnd = c.slabEnd
+				bestBytes = c.slabBytes
+				bestAdmitted = c.slabAdmitted
+				bestNonZero = c.slabNonZero
+			}
+			safeEnd, safeNonZero := c.slabEnd, c.slabNonZero
+			safeBytes, safeAdmitted := c.slabBytes, c.slabAdmitted
+			hasSafe := c.slabBytes <= 32752
+
+			for c.slabEnd < c.slabMaxEnd {
+				s := c.itemSize(c.slabEnd)
+				if c.slabBytes+s > slab {
 					break
 				}
-				cBytes += s
+				c.slabBytes += s
 				if s > 0 {
-					cAdmitted += cowAllocation(s)
-					nonZero++
+					c.slabAdmitted += cowAllocation(s)
+					c.slabNonZero++
 				}
-				end++
-			}
-			for end > start+1 && cBytes > 32752 && cBytes < 32768 {
-				end--
-				s := c.itemSize(end)
-				cBytes -= s
-				if s > 0 {
-					cAdmitted -= cowAllocation(s)
-					nonZero--
+				c.slabEnd++
+				if c.slabBytes <= 32752 {
+					safeEnd = c.slabEnd
+					safeBytes = c.slabBytes
+					safeAdmitted = c.slabAdmitted
+					safeNonZero = c.slabNonZero
+					hasSafe = true
+				} else if c.slabBytes >= 32768 && c.slabBytes&8191 == 0 && c.slabNonZero > 1 {
+					bestEnd = c.slabEnd
+					bestBytes = c.slabBytes
+					bestAdmitted = c.slabAdmitted
+					bestNonZero = c.slabNonZero
 				}
 			}
-			if nonZero > 1 && cBytes > 0 {
-				if charge := cowAllocation(cBytes); c.fits(charge, cAdmitted) {
-					return c.commitChunk(end, cBytes, cAdmitted, charge)
+
+			if c.slabNonZero > 1 && c.slabBytes > 0 && c.slabBytes <= slab &&
+				!(c.slabBytes > 32752 && c.slabBytes < 32768) {
+				if charge := cowAllocation(c.slabBytes); c.fits(charge, c.slabAdmitted) {
+					end := c.slabEnd
+					cb, ca := c.slabBytes, c.slabAdmitted
+					c.slabStart = end
+					c.slabBytes = 0
+					c.slabAdmitted = 0
+					c.slabNonZero = 0
+					return c.commitChunk(end, cb, ca, charge)
+				}
+			}
+			if bestEnd > start+1 && bestNonZero > 1 && bestBytes > 0 {
+				if charge := cowAllocation(bestBytes); c.fits(charge, bestAdmitted) {
+					c.slabStart = bestEnd
+					c.slabBytes -= bestBytes
+					c.slabAdmitted -= bestAdmitted
+					c.slabNonZero -= bestNonZero
+					return c.commitChunk(bestEnd, bestBytes, bestAdmitted, charge)
+				}
+			}
+			if hasSafe && c.slabBytes > 32752 && c.slabBytes < 32768 && safeNonZero > 1 && safeBytes > 0 {
+				if charge := cowAllocation(safeBytes); c.fits(charge, safeAdmitted) {
+					c.slabStart = safeEnd
+					c.slabBytes -= safeBytes
+					c.slabAdmitted -= safeAdmitted
+					c.slabNonZero -= safeNonZero
+					return c.commitChunk(safeEnd, safeBytes, safeAdmitted, charge)
 				}
 			}
 		}
 	}
 
 	// 3. Medium power-of-2 chunks (cowZeroOverheadChunkMax < target <= 32752)
-	// whenever slack or per-item rounding absorbs the +16 GC header overhead.
-	if c.remBytes > cowZeroOverheadChunkMax && (c.slack() >= 16 || c.remAdmitted > c.remBytes) {
-		var target uint64
+	// whenever slack or per-item rounding can absorb the +16 GC-header overhead.
+	// Single-pass forward scan bounded by medSkipUntil on failure keeps total
+	// lookahead work strictly O(N).
+	remSlack := uint64(0)
+	if c.remAdmitted > c.remBytes {
+		remSlack = c.remAdmitted - c.remBytes
+	}
+	if start >= c.medSkipUntil && c.remBytes > cowZeroOverheadChunkMax && c.slack()+remSlack >= 16 {
+		var maxTarget uint64
 		if c.remBytes >= 32752 {
-			target = 32752
+			maxTarget = 32752
 		} else {
 			pow2 := uint64(1) << (bits.Len64(c.remBytes+16) - 1)
 			if pow2 > 32768 {
 				pow2 = 32768
 			}
 			if pow2 > 16 && pow2-16 > cowZeroOverheadChunkMax {
-				target = pow2 - 16
+				maxTarget = pow2 - 16
 			}
 		}
-		for target > cowZeroOverheadChunkMax {
+		if maxTarget > cowZeroOverheadChunkMax {
 			var cBytes, cAdmitted uint64
+			var bestBytes, bestAdmitted, bestCharge uint64
+			bestEnd := 0
 			nonZero := 0
 			end := start
+			bucketCap := (cowZeroOverheadChunkMax << 1) - 16
+			if bucketCap > maxTarget {
+				bucketCap = maxTarget
+			}
 			for end < len(c.entries) {
 				s := c.itemSize(end)
-				if cBytes+s > target {
+				if cBytes+s > maxTarget {
 					break
+				}
+				if cBytes+s > bucketCap {
+					if nonZero > 1 && cBytes > cowZeroOverheadChunkMax {
+						if charge := cowAllocation(cBytes); c.fits(charge, cAdmitted) {
+							bestEnd = end
+							bestBytes = cBytes
+							bestAdmitted = cAdmitted
+							bestCharge = charge
+						}
+					}
+					for cBytes+s > bucketCap && bucketCap < maxTarget {
+						bucketCap = ((bucketCap + 16) << 1) - 16
+						if bucketCap > maxTarget {
+							bucketCap = maxTarget
+						}
+					}
 				}
 				cBytes += s
 				if s > 0 {
@@ -320,16 +425,18 @@ func (c *cowBulkChunkCursor) refill(start int) bool {
 				}
 				end++
 			}
-			if nonZero > 1 && cBytes > 0 {
+			if nonZero > 1 && cBytes > cowZeroOverheadChunkMax {
 				if charge := cowAllocation(cBytes); c.fits(charge, cAdmitted) {
-					return c.commitChunk(end, cBytes, cAdmitted, charge)
+					bestEnd = end
+					bestBytes = cBytes
+					bestAdmitted = cAdmitted
+					bestCharge = charge
 				}
 			}
-			nextPow2 := (target + 16) >> 1
-			if nextPow2 <= 16 || nextPow2-16 <= cowZeroOverheadChunkMax {
-				break
+			if bestEnd > start+1 {
+				return c.commitChunk(bestEnd, bestBytes, bestAdmitted, bestCharge)
 			}
-			target = nextPow2 - 16
+			c.medSkipUntil = end
 		}
 	}
 

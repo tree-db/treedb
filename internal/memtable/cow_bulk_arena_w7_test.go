@@ -565,6 +565,108 @@ func TestCOWBulkPayloadBudgetInvariantExhaustive_W7_1382(t *testing.T) {
 	})
 }
 
+func TestCOWBulkChunkCursorLinearLookahead_W7_1382(t *testing.T) {
+	// Regression test for PR #1390 review thread PRRT_kwDOWSOVKs7Ix1-k:
+	// a sorted batch with 4095x16B keys followed by 4096x512B keys (empty inline
+	// values) must pack in O(N) lookahead work without rescanning the remaining
+	// stream on each refill, while preserving actualPayload <= admittedPayload
+	// and low allocation counts across both groups.
+	makeGroupBatch := func(nSmall, smallLen, nLarge, largeLen, nTail, tailLen int) []COWMutation {
+		total := nSmall + nLarge + nTail
+		out := make([]COWMutation, total)
+		smallBuf := make([]byte, nSmall*smallLen)
+		largeBuf := make([]byte, nLarge*largeLen)
+		tailBuf := make([]byte, nTail*tailLen)
+		for i := 0; i < nSmall; i++ {
+			k := smallBuf[i*smallLen : (i+1)*smallLen]
+			copy(k[0:8], "a/small/")
+			binary.BigEndian.PutUint64(k[8:16], uint64(i))
+			out[i] = COWMutation{Key: k, Flags: node.FlagInline}
+		}
+		for i := 0; i < nLarge; i++ {
+			k := largeBuf[i*largeLen : (i+1)*largeLen]
+			if largeLen >= 16 {
+				copy(k[0:8], "b/large/")
+				binary.BigEndian.PutUint64(k[8:16], uint64(i))
+				for j := 16; j < largeLen; j++ {
+					k[j] = byte((i + j) & 0xff)
+				}
+			} else {
+				copy(k, fmt.Sprintf("b%0*d", largeLen-1, i))
+			}
+			out[nSmall+i] = COWMutation{Key: k, Flags: node.FlagInline}
+		}
+		for i := 0; i < nTail; i++ {
+			k := tailBuf[i*tailLen : (i+1)*tailLen]
+			copy(k[0:8], "c/tail//")
+			binary.BigEndian.PutUint64(k[8:16], uint64(i))
+			for j := 16; j < tailLen; j++ {
+				k[j] = byte((i + j) & 0xff)
+			}
+			out[nSmall+nLarge+i] = COWMutation{Key: k, Flags: node.FlagInline}
+		}
+		return out
+	}
+
+	cases := []struct {
+		name      string
+		nSmall    int
+		smallLen  int
+		nLarge    int
+		largeLen  int
+		nTail     int
+		tailLen   int
+		maxAllocs float64
+	}{
+		{name: "4095x16B_plus_4096x512B", nSmall: 4095, smallLen: 16, nLarge: 4096, largeLen: 512, maxAllocs: 32},
+		{name: "4095x16B_plus_4097x512B", nSmall: 4095, smallLen: 16, nLarge: 4097, largeLen: 512, maxAllocs: 32},
+		{name: "8190x16B_plus_8192x512B", nSmall: 8190, smallLen: 16, nLarge: 8192, largeLen: 512, maxAllocs: 32},
+		{name: "4095x16B_plus_128x32768B_plus_15x512B", nSmall: 4095, smallLen: 16, nLarge: 128, largeLen: 32768, nTail: 15, tailLen: 512, maxAllocs: 48},
+		{name: "2000x16B_plus_16x15B_step3", nSmall: 2000, smallLen: 16, nLarge: 16, largeLen: 15, maxAllocs: 70},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			muts := makeGroupBatch(tc.nSmall, tc.smallLen, tc.nLarge, tc.largeLen, tc.nTail, tc.tailLen)
+			want := w7_1382_cloneMutations(muts)
+			admitted := w7_1382_admittedPayload(muts)
+
+			enc := cowBulkInitPayloadEncoder(muts, admitted)
+			got := make([]cowDeltaEntry, len(muts))
+			for i, m := range muts {
+				got[i] = enc.encode(i, m)
+			}
+			if actual := enc.actualCharge(); actual > admitted {
+				t.Fatalf("%s: actualPayload=%d > admittedPayload=%d", tc.name, actual, admitted)
+			}
+
+			plan, ok := cowBulkPlanAppend(nil, len(muts))
+			if !ok {
+				t.Fatal("cowBulkPlanAppend failed")
+			}
+			priv := new(btree.Map[string, cowValue])
+			if !testRaceEnabled && bytesToStringZeroCopy && strconv.IntSize == 64 {
+				allocs := testing.AllocsPerRun(5, func() {
+					next, added, _, _ := cowBulkBuildAppend(
+						priv, "", false, nil, muts, plan, admitted, true, nil,
+					)
+					if added != len(muts) || next.count != len(muts) {
+						t.Fatalf("unexpected result: added=%d count=%d", added, next.count)
+					}
+					w7_1382_sink = next
+				})
+				t.Logf("%s: allocs=%.1f", tc.name, allocs)
+				if allocs > tc.maxAllocs {
+					t.Fatalf("%s: allocs=%.1f, want <= %.1f", tc.name, allocs, tc.maxAllocs)
+				}
+			}
+
+			w7_1382_mutateInputInPlace(muts)
+			w7_1382_verifyEntries(t, tc.name, got, want)
+		})
+	}
+}
+
 func BenchmarkCOWBulkBuildAppend_3500Keys16B(b *testing.B) {
 	cases := []struct {
 		name   string

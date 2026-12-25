@@ -5931,6 +5931,22 @@ func (c *Collection) MetaView() CollectionMeta {
 	return c.currentMeta()
 }
 
+// CachedMeta returns an immutable read-only *CollectionMeta snapshot without
+// deep-copying RowSchema/Indexes on steady-state reads. Callers MUST NOT mutate
+// the returned *CollectionMeta or any slice/map reachable from it.
+func (c *Collection) CachedMeta() *CollectionMeta {
+	if c == nil {
+		return nil
+	}
+	if c.nativeJSON != nil {
+		if meta, ok := c.nativeJSON.cachedMeta(c.collectionName()); ok {
+			return meta
+		}
+		return c.loadMetaPtr()
+	}
+	return c.loadMetaPtr()
+}
+
 // Native handles have no mutable catalog facade. Both metadata APIs return an
 // independent copy before their fresh original capture closes; MetaView cannot
 // lend a schema slice whose owner has already retired. Their no-error API keeps

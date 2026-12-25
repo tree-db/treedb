@@ -121,6 +121,126 @@ func (m *CollectionManager) OpenCollectionShared(name string) (*Collection, erro
 	return m.OpenCollection(name)
 }
 
+func nativeCachedMetaFromCut(cut backenddb.NativeSemanticBorrowedCut, name string) (meta *CollectionMeta, found bool, knownMissing bool) {
+	defer func() { _ = cut.Release() }()
+	engine, ok := cut.State().(*nativeEngineVersion)
+	if !ok || engine == nil || engine.inventory != nil {
+		return nil, false, false
+	}
+	colState, ok := engine.names.Get(name)
+	if !ok {
+		return nil, false, true
+	}
+	if colState == nil || colState.schema == nil {
+		return nil, false, false
+	}
+	if meta = colState.schema.immutableMetaCopy(); meta != nil {
+		return meta, true, false
+	}
+	return nil, false, false
+}
+
+func (n *NativeJSONManager) cachedMeta(name string) (*CollectionMeta, bool) {
+	if n == nil || n.db == nil || name == "" {
+		return nil, false
+	}
+	if cut, err := n.db.BorrowNativeSemanticCut(); err == nil {
+		meta, found, knownMissing := nativeCachedMetaFromCut(cut, name)
+		if found {
+			return meta, true
+		}
+		if knownMissing {
+			return nil, false
+		}
+	} else if errors.Is(err, backenddb.ErrClosed) {
+		return nil, false
+	} else {
+		var (
+			meta         *CollectionMeta
+			found        bool
+			knownMissing bool
+		)
+		n.db.WithNativeSemanticStateReadOnly(func(state backenddb.NativeSemanticState) bool {
+			engine, ok := state.(*nativeEngineVersion)
+			if !ok || engine == nil || engine.inventory != nil {
+				return false
+			}
+			colState, ok := engine.names.Get(name)
+			if !ok {
+				knownMissing = true
+				return true
+			}
+			if colState == nil || colState.schema == nil {
+				return false
+			}
+			if meta = colState.schema.immutableMetaCopy(); meta != nil {
+				found = true
+				return true
+			}
+			return false
+		})
+		if found {
+			return meta, true
+		}
+		if knownMissing {
+			return nil, false
+		}
+	}
+	read, err := n.captureCatalog(name)
+	if err != nil {
+		return nil, false
+	}
+	var meta *CollectionMeta
+	if read.collection != nil && read.collection.schema != nil {
+		meta = read.collection.schema.immutableMetaCopy()
+	}
+	_ = read.Close()
+	if meta == nil {
+		return nil, false
+	}
+	return meta, true
+}
+
+// CachedMeta returns an immutable read-only *CollectionMeta snapshot for the
+// named collection without allocating a *Collection handle or deep-copying
+// RowSchema/Indexes on steady-state reads. Callers MUST NOT mutate the returned
+// *CollectionMeta or any slice/map reachable from it.
+func (m *CollectionManager) CachedMeta(name string) (*CollectionMeta, bool) {
+	if m == nil || m.isClosing() || name == "" {
+		return nil, false
+	}
+	if m.nativeJSON != nil {
+		if err := ValidateCollectionName(name); err != nil {
+			return nil, false
+		}
+		return m.nativeJSON.cachedMeta(name)
+	}
+	if m.db == nil || m.initializationError != nil {
+		return nil, false
+	}
+	if err := ValidateCollectionName(name); err != nil {
+		return nil, false
+	}
+	if state, ok := m.db.StateToken(); ok && state.SystemRootPageID != 0 {
+		currentPager := m.db.Pager()
+		if domain := m.existingWriteDomainForCollection(name); domain != nil {
+			if catalog := cachedWriteDomainCatalogForState(domain, state.SystemRootPageID, state.CommitSeq); catalog != nil && catalog.pager == currentPager {
+				if currentState, ok := m.db.StateToken(); ok &&
+					currentState.SystemRootPageID == state.SystemRootPageID &&
+					currentState.CommitSeq == state.CommitSeq &&
+					m.db.Pager() == currentPager {
+					return &catalog.meta, true
+				}
+			}
+		}
+	}
+	col, err := m.OpenCollection(name)
+	if err != nil {
+		return nil, false
+	}
+	return col.loadMetaPtr(), true
+}
+
 // The existing API's native role owns no legacy coordinator, write domain or
 // raw barrier. Both public frontends use the same NativeJSONTxn preparation.
 func (m *CollectionManager) openNativeCollection(name string) (collection *Collection, resultErr error) {

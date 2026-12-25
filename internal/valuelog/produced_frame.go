@@ -16,6 +16,8 @@ type ProducedLeafFrameMeta struct {
 	ExpectedLen    uint32
 	K              uint8 // 0 = ungrouped (k=1), 1..255 = grouped K
 	FastBlockCodec bool
+	KKnown         bool
+	CodecKnown     bool
 }
 
 // LeafFrameObserver consumes live per-frame metadata on a Writer across
@@ -112,6 +114,8 @@ func (w *Writer) observeProducedFrame(header FrameHeader, first page.ValuePtr, c
 		ExpectedLen:    expectedLen,
 		K:              header.K,
 		FastBlockCodec: IsFastBlockCodecFrameHeader(header),
+		KKnown:         true,
+		CodecKnown:     true,
 	})
 	if w.producedFrameObserver != nil {
 		w.producedFrameObserver(header, first, count)
@@ -123,17 +127,53 @@ func (w *Writer) observeProducedPointer(header FrameHeader, ptr page.ValuePtr) p
 	return ptr
 }
 
-func (w *Writer) observeProducedRawRecord(raw []byte, offset uint64, expectedLen uint32) {
+func isValidProducedRawGroupedFrameHeader(hdr FrameHeader) bool {
+	if hdr.Version != FrameVersion || hdr.K == 0 || hdr.Flags&^frameFlagKnown != 0 {
+		return false
+	}
+	if hdr.Flags&FrameFlagCompressed == 0 {
+		return hdr.Reserved == 0
+	}
+	if hdr.Reserved == 0 {
+		return true
+	}
+	if hdr.DictID != 0 {
+		return BlockCodec(hdr.Reserved) == BlockCodecLZ4
+	}
+	return BlockCodec(hdr.Reserved) <= BlockCodecMinLZ
+}
+
+func (w *Writer) observeProducedRawRecord(raw []byte, length uint32, offset uint64, expectedLen uint32) {
 	if w == nil || len(raw) < 4 || expectedLen == 0 {
 		return
 	}
-	k8 := uint8(0)
-	fast := false
-	if len(raw) >= HeaderSize+FrameHeaderSize && raw[5]&recordFlagGrouped != 0 {
-		hdr := producedFrameHeader(raw[HeaderSize:])
-		if hdr.Version == FrameVersion && hdr.K >= 1 {
-			k8 = hdr.K
-			fast = IsFastBlockCodecFrameHeader(hdr)
+	var (
+		k8         uint8
+		fast       bool
+		kKnown     bool
+		codecKnown bool
+	)
+	groupedPtr := page.ValuePtrIsGrouped(page.ValuePtr{Length: length})
+	if len(raw) >= HeaderSize &&
+		raw[4] == Version &&
+		raw[5]&^recordFlagGrouped == 0 &&
+		raw[6] == 0 &&
+		raw[7] == 0 &&
+		uint64(HeaderSize)+uint64(binary.LittleEndian.Uint32(raw[16:20])) == uint64(len(raw)) {
+		rawGrouped := raw[5]&recordFlagGrouped != 0
+		if !rawGrouped {
+			if !groupedPtr {
+				kKnown = true
+				codecKnown = true
+			}
+		} else if len(raw) >= HeaderSize+FrameHeaderSize {
+			hdr := producedFrameHeader(raw[HeaderSize:])
+			if isValidProducedRawGroupedFrameHeader(hdr) {
+				k8 = hdr.K
+				fast = IsFastBlockCodecFrameHeader(hdr)
+				kKnown = true
+				codecKnown = true
+			}
 		}
 	}
 	w.recordProducedLeafFrameMeta(ProducedLeafFrameMeta{
@@ -142,6 +182,8 @@ func (w *Writer) observeProducedRawRecord(raw []byte, offset uint64, expectedLen
 		ExpectedLen:    expectedLen,
 		K:              k8,
 		FastBlockCodec: fast,
+		KKnown:         kKnown,
+		CodecKnown:     codecKnown,
 	})
 }
 
@@ -169,6 +211,8 @@ func (w *Writer) observeProducedRawFrames(ptrs []page.ValuePtr) {
 			ExpectedLen:    expectedLen,
 			K:              uint8(k),
 			FastBlockCodec: true,
+			KKnown:         true,
+			CodecKnown:     true,
 		}
 		w.hasLastLeafFrameMeta = expectedLen != 0
 		return
@@ -193,6 +237,8 @@ func (w *Writer) observeProducedRawFrames(ptrs []page.ValuePtr) {
 			ExpectedLen:    expectedLen,
 			K:              hdr.K,
 			FastBlockCodec: true,
+			KKnown:         true,
+			CodecKnown:     true,
 		})
 		if w.producedFrameObserver != nil {
 			w.producedFrameObserver(hdr, ptrs[start], end-start)

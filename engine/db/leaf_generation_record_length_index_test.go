@@ -175,8 +175,8 @@ func loadLeafGenerationRecordLengthIndexFile(path string, rawFileID uint32) (*le
 		return nil, false, err
 	}
 	const (
-		headerSize  = 32
-		trailerSize = 4
+		headerSize  = leafGenerationRecordLengthIndexHeaderSizeV2
+		trailerSize = leafGenerationRecordLengthIndexTrailerSizeV2
 	)
 	if len(raw) < headerSize+trailerSize {
 		return nil, false, fmt.Errorf("leaf generation record-length index: decode %q: short header (%dB)", path, len(raw))
@@ -927,7 +927,7 @@ func TestLeafGenerationFrameIndex_TLGIV2ContiguityCRCAndRetainedFDAuthority(t *t
 		if err != nil {
 			t.Fatalf("ReadFile(%s): %v", sidecar1, err)
 		}
-		if wantLen := 32 + 8*len(expected1) + 4; len(v2Bytes) != wantLen {
+		if wantLen := leafGenerationRecordLengthIndexHeaderSizeV2 + 8*len(expected1) + leafGenerationRecordLengthIndexTrailerSizeV2; len(v2Bytes) != wantLen {
 			t.Fatalf("TLGI v2 byte len=%d, want %d", len(v2Bytes), wantLen)
 		}
 
@@ -985,7 +985,8 @@ func TestLeafGenerationFrameIndex_TLGIV2ContiguityCRCAndRetainedFDAuthority(t *t
 
 		// Transparent v1 upgrade + all corruption/mismatch scenarios (including
 		// recomputed CRC32C so CRC alone cannot mask wrong_segment / wrong_lengths /
-		// wrong_sealed_bytes / wrong_first_record_crc).
+		// wrong_sealed_bytes / wrong_first_record_crc / wrong_last_record_crc /
+		// wrong_file_identity).
 		for _, scenario := range []string{
 			"v1_upgrade",
 			"missing",
@@ -997,10 +998,14 @@ func TestLeafGenerationFrameIndex_TLGIV2ContiguityCRCAndRetainedFDAuthority(t *t
 			"non_contiguous_offset",
 			"wrong_sealed_bytes",
 			"wrong_first_record_crc",
+			"wrong_last_record_crc",
+			"wrong_file_identity",
+			"nonzero_reserved",
 			"unknown_flags",
 		} {
 			t.Run(scenario, func(t *testing.T) {
 				corrupt := append([]byte(nil), v2Bytes...)
+				const hdrEnd = leafGenerationRecordLengthIndexHeaderSizeV2
 				switch scenario {
 				case "v1_upgrade":
 					corrupt = e2BuildTLGIV1(rawID1, expected1)
@@ -1016,11 +1021,11 @@ func TestLeafGenerationFrameIndex_TLGIV2ContiguityCRCAndRetainedFDAuthority(t *t
 					binary.LittleEndian.PutUint32(corrupt[8:12], rawID1+99)
 					corrupt = e2ResealTLGIV2CRC(corrupt)
 				case "wrong_lengths":
-					meta0 := binary.LittleEndian.Uint32(corrupt[36:40])
-					binary.LittleEndian.PutUint32(corrupt[36:40], (meta0&0xFF000000)|1)
+					meta0 := binary.LittleEndian.Uint32(corrupt[hdrEnd+4 : hdrEnd+8])
+					binary.LittleEndian.PutUint32(corrupt[hdrEnd+4:hdrEnd+8], (meta0&0xFF000000)|1)
 					corrupt = e2ResealTLGIV2CRC(corrupt)
 				case "non_contiguous_offset":
-					binary.LittleEndian.PutUint32(corrupt[32:36], 8) // offsets[0] != 4
+					binary.LittleEndian.PutUint32(corrupt[hdrEnd:hdrEnd+4], 8) // offsets[0] != 4
 					corrupt = e2ResealTLGIV2CRC(corrupt)
 				case "wrong_sealed_bytes":
 					sealed := binary.LittleEndian.Uint64(corrupt[16:24])
@@ -1030,9 +1035,20 @@ func TestLeafGenerationFrameIndex_TLGIV2ContiguityCRCAndRetainedFDAuthority(t *t
 					crc0 := binary.LittleEndian.Uint32(corrupt[24:28])
 					binary.LittleEndian.PutUint32(corrupt[24:28], crc0^0xDEADBEEF)
 					corrupt = e2ResealTLGIV2CRC(corrupt)
+				case "wrong_last_record_crc":
+					crcN := binary.LittleEndian.Uint32(corrupt[28:32])
+					binary.LittleEndian.PutUint32(corrupt[28:32], crcN^0xCAFEBABE)
+					corrupt = e2ResealTLGIV2CRC(corrupt)
+				case "wrong_file_identity":
+					idHash := binary.LittleEndian.Uint64(corrupt[32:40])
+					binary.LittleEndian.PutUint64(corrupt[32:40], idHash^0x0102030405060708)
+					corrupt = e2ResealTLGIV2CRC(corrupt)
+				case "nonzero_reserved":
+					binary.LittleEndian.PutUint32(corrupt[44:48], 1)
+					corrupt = e2ResealTLGIV2CRC(corrupt)
 				case "unknown_flags":
-					flags := binary.LittleEndian.Uint32(corrupt[28:32])
-					binary.LittleEndian.PutUint32(corrupt[28:32], flags|(1<<31))
+					flags := binary.LittleEndian.Uint32(corrupt[40:44])
+					binary.LittleEndian.PutUint32(corrupt[40:44], flags|(1<<31))
 					corrupt = e2ResealTLGIV2CRC(corrupt)
 				}
 				if scenario != "missing" {
@@ -1332,5 +1348,422 @@ func TestE2LeafGenerationFrameIndex_UnknownKHintPreparedChildRefsAndOverflowGuar
 	}
 	if _, err := scanLeafGenerationFrameIndexWithContext(ctx, &valuelog.File{ID: fileID, Path: sparsePath, File: sparseFile}, nil); err == nil || !strings.Contains(err.Error(), "overflows uint32") {
 		t.Fatalf("expected uint32 overflow error on corrupt >4GiB bodyLen, got %v", err)
+	}
+}
+
+func TestE2AttachCachedLeafFrameIndex_NoQuadraticReplayAcrossCommits(t *testing.T) {
+	dir := t.TempDir()
+	d, err := Open(Options{
+		Dir:                        dir,
+		Durability:                 DurabilityWALOffRelaxed,
+		DisableBackgroundPrune:     true,
+		IndexOuterLeavesInValueLog: true,
+	})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = d.Close() }()
+
+	ll := newRewriteWriter(ValueLogDirPath(dir), 0, 0, 64<<20)
+	ll.ConfigureLeafLog(LeafLogDirPath(dir), rewriteLeafLogLaneID, 0)
+	d.SetLeafPageLog(ll)
+	defer func() { _ = ll.Close() }()
+
+	for commit := 0; commit < 64; commit++ {
+		b := d.NewBatch()
+		if err := b.Set([]byte(fmt.Sprintf("q/%04d", commit)), bytes.Repeat([]byte{'a' + byte(commit%23)}, 128)); err != nil {
+			t.Fatal(err)
+		}
+		if err := b.WriteSync(); err != nil {
+			t.Fatal(err)
+		}
+		_ = b.Close()
+	}
+
+	segs, err := ll.CurrentLeafPageLogSegmentsSnapshot()
+	if err != nil || len(segs) != 1 {
+		t.Fatalf("CurrentLeafPageLogSegmentsSnapshot: segs=%+v err=%v", segs, err)
+	}
+	segID := segs[0].FileID
+	rawID := page.ValueLogSegmentID(segID)
+
+	set := d.valueLogManager.CurrentSetNoRefresh()
+	regFile := set.Files[segID]
+	_ = d.valueLogManager.Release(set)
+	if regFile == nil || regFile.LeafFrameIndex() == nil || regFile.LeafFrameIndex().Len() < 64 {
+		t.Fatalf("expected active registered file with >=64 frames, got file=%v idx=%v", regFile, regFile != nil && regFile.LeafFrameIndex() != nil)
+	}
+	baseCount := regFile.LeafFrameIndex().Len()
+
+	// Reattaching an already-synced active segment during repeated commit
+	// publication must short-circuit in O(1) without cloning and replaying the
+	// entire index on every commit.
+	allocs := testing.AllocsPerRun(50, func() {
+		d.attachCachedLeafFrameIndexToRegisteredFile(segID)
+	})
+	if allocs != 0 {
+		t.Fatalf("attachCachedLeafFrameIndexToRegisteredFile allocated %.1f objects/call on already-synced %d-frame segment; want 0 (O(1) no-replay)", allocs, baseCount)
+	}
+
+	// Simulate a genuinely new tail delta frame recorded in db's index before
+	// reaching regFile; attachment must propagate the delta entry cleanly and
+	// then return to 0-alloc O(1) steady state.
+	lastOff, lastLen, _, ok := regFile.LeafFrameIndex().Entry(baseCount - 1)
+	if !ok {
+		t.Fatal("missing last entry on active LeafFrameIndex")
+	}
+	deltaOff := lastOff + uint64(lastLen) + 4
+	d.leafGenerationRecordLengthMu.Lock()
+	d.leafGenerationRecordLengthByFile[rawID].addFrame(deltaOff, 512, 4, true, true, true)
+	d.leafGenerationRecordLengthMu.Unlock()
+
+	d.attachCachedLeafFrameIndexToRegisteredFile(segID)
+	meta, found := regFile.LeafFrameIndex().Lookup(deltaOff, 512)
+	if !found || !meta.Grouped || meta.K != 4 {
+		t.Fatalf("delta frame not propagated by attachCachedLeafFrameIndexToRegisteredFile: meta=%+v found=%v", meta, found)
+	}
+	if gotAllocs := testing.AllocsPerRun(20, func() {
+		d.attachCachedLeafFrameIndexToRegisteredFile(segID)
+	}); gotAllocs != 0 {
+		t.Fatalf("post-delta attachCachedLeafFrameIndexToRegisteredFile allocated %.1f objects/call, want 0", gotAllocs)
+	}
+}
+
+func TestE2EnsureLeafGenerationFrameIndex_SuffixOnlyAndIncompleteLiveIndexScansRetainedFD(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	d, err := Open(Options{
+		Dir:                        dir,
+		Durability:                 DurabilityWALOffRelaxed,
+		DisableBackgroundPrune:     true,
+		IndexOuterLeavesInValueLog: true,
+	})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = d.Close() }()
+
+	fileID, err := valuelog.EncodeFileID(rewriteLeafLogLaneID, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawID := page.ValueLogSegmentID(fileID)
+	segPath := leafGenerationFallbackPath(dir, rawID)
+	expected := e2WriteMixedLeafSegment(t, segPath, fileID, valuelog.BlockCodecMinLZ, true)
+	if len(expected) < 4 {
+		t.Fatalf("expected >=4 frames, got %d", len(expected))
+	}
+
+	var hopScans atomic.Int64
+	defer e2RegisterLeafGenerationFrameIndexScanHook(func(uint32) {
+		hopScans.Add(1)
+	})()
+
+	// 1. Writable reopened segment whose live index only observed suffix appends
+	// (frames [2..3]) must NOT fast-return incomplete coverage; it must scan the
+	// retained FD and merge the missing prefix [0..1].
+	if err := d.valueLogManager.RegisterSegment(segPath, fileID); err != nil {
+		t.Fatalf("RegisterSegment: %v", err)
+	}
+	if err := d.valueLogManager.PromoteCurrentWritable(fileID); err != nil {
+		t.Fatalf("PromoteCurrentWritable: %v", err)
+	}
+	set := d.valueLogManager.CurrentSetNoRefresh()
+	writableFile := set.Files[fileID]
+	_ = d.valueLogManager.Release(set)
+	if writableFile == nil || !writableFile.IsCurrentWritable() {
+		t.Fatal("expected current writable registered file")
+	}
+	for _, exp := range expected[2:] {
+		writableFile.NoteAppendedLeafFrame(exp.offset, exp.expectedLen, exp.k8, true)
+	}
+	hopScans.Store(0)
+	mergedWritable, err := d.ensureLeafGenerationFrameIndexForFile(ctx, writableFile)
+	if err != nil {
+		t.Fatalf("ensureLeafGenerationFrameIndexForFile(writable suffix-only): %v", err)
+	}
+	if got := hopScans.Load(); got != 1 {
+		t.Fatalf("writable suffix-only index scans=%d, want 1", got)
+	}
+	e2AssertFrameIndexMatches(t, mergedWritable, expected, true)
+
+	// Subsequent call on the now-complete writable index must fast-return with 0 scans.
+	hopScans.Store(0)
+	againWritable, err := d.ensureLeafGenerationFrameIndexForFile(ctx, writableFile)
+	if err != nil || hopScans.Load() != 0 {
+		t.Fatalf("complete writable index re-scanned: err=%v scans=%d", err, hopScans.Load())
+	}
+	e2AssertFrameIndexMatches(t, againWritable, expected, true)
+
+	// 2. Non-writable file with suffix-only mutable index must NOT seal the
+	// incomplete index; with no sidecar on disk it must scan f.File and seal
+	// full coverage.
+	_ = os.Remove(leafGenerationRecordLengthIndexPath(dir, rawID))
+	osFileSuffix, err := os.Open(segPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = osFileSuffix.Close() }()
+	demotedSuffix := &valuelog.File{ID: fileID, Path: segPath, File: osFileSuffix}
+	for _, exp := range expected[1:] {
+		demotedSuffix.NoteAppendedLeafFrame(exp.offset, exp.expectedLen, exp.k8, true)
+	}
+	hopScans.Store(0)
+	rebuiltSuffix, err := d.ensureLeafGenerationFrameIndexForFile(ctx, demotedSuffix)
+	if err != nil {
+		t.Fatalf("ensureLeafGenerationFrameIndexForFile(demoted suffix-only): %v", err)
+	}
+	if got := hopScans.Load(); got != 1 || !rebuiltSuffix.IsSealed() {
+		t.Fatalf("demoted suffix-only scans=%d sealed=%v, want 1 and true", got, rebuiltSuffix.IsSealed())
+	}
+	e2AssertFrameIndexMatches(t, rebuiltSuffix, expected, true)
+
+	// 3. Non-writable file with prefix-only mutable index (starts at offset 4,
+	// contiguous through frame 1, but missing frames 2..3 before EOF) must also
+	// detect coveredEnd != fileSize and rebuild full coverage instead of sealing.
+	_ = os.Remove(leafGenerationRecordLengthIndexPath(dir, rawID))
+	osFilePrefix, err := os.Open(segPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = osFilePrefix.Close() }()
+	demotedPrefix := &valuelog.File{ID: fileID, Path: segPath, File: osFilePrefix}
+	for _, exp := range expected[:2] {
+		demotedPrefix.NoteAppendedLeafFrame(exp.offset, exp.expectedLen, exp.k8, true)
+	}
+	hopScans.Store(0)
+	rebuiltPrefix, err := d.ensureLeafGenerationFrameIndexForFile(ctx, demotedPrefix)
+	if err != nil {
+		t.Fatalf("ensureLeafGenerationFrameIndexForFile(demoted prefix-only): %v", err)
+	}
+	if got := hopScans.Load(); got != 1 || !rebuiltPrefix.IsSealed() {
+		t.Fatalf("demoted prefix-only scans=%d sealed=%v, want 1 and true", got, rebuiltPrefix.IsSealed())
+	}
+	e2AssertFrameIndexMatches(t, rebuiltPrefix, expected, true)
+}
+
+func e2WriteUncompressedSegmentWithExactBodies(t *testing.T, path string, fileID uint32, frameRecords [][]valuelog.Record) []e2ExpectedFrame {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	w, err := valuelog.NewWriter(path, fileID)
+	if err != nil {
+		t.Fatalf("NewWriter(%s): %v", path, err)
+	}
+	defer func() { _ = w.Close() }()
+	w.SetBlockCompression(valuelog.BlockCodecNone, false)
+
+	var out []e2ExpectedFrame
+	for i, recs := range frameRecords {
+		dst := make([]page.ValuePtr, len(recs))
+		ptrs, _, err := w.AppendFrameWithStatsInto(0, nil, recs, dst)
+		if err != nil {
+			t.Fatalf("AppendFrameWithStatsInto[%d]: %v", i, err)
+		}
+		meta, ok := w.LastLeafFrameMeta()
+		if !ok {
+			t.Fatalf("missing LastLeafFrameMeta[%d]", i)
+		}
+		out = append(out, e2ExpectedFrame{
+			offset:      ptrs[0].Offset,
+			expectedLen: meta.ExpectedLen,
+			k8:          uint8(len(recs)),
+			grouped:     true,
+		})
+	}
+	if err := w.Flush(); err != nil {
+		t.Fatalf("Flush(%s): %v", path, err)
+	}
+	return out
+}
+
+func TestE2EnsureLeafGenerationFrameIndex_SameFirstRecordAndSizeLaterKMismatchBypassesReplacementSidecar(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	d, err := Open(Options{
+		Dir:                        dir,
+		Durability:                 DurabilityWALOffRelaxed,
+		DisableBackgroundPrune:     true,
+		IndexOuterLeavesInValueLog: true,
+	})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = d.Close() }()
+
+	fileID, err := valuelog.EncodeFileID(rewriteLeafLogLaneID, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawID := page.ValueLogSegmentID(fileID)
+	segPath := leafGenerationFallbackPath(dir, rawID)
+
+	// Uncompressed grouped frame body size = 12 (FrameHeader) + 8*K (RIDs) + 4*(K+1) (offsets) + sum(len(Value)) = 16 + 12*K + V.
+	// K=1, V=212 -> 16 + 12 + 212 = 240B body.
+	// K=2, V=200 (100+100) -> 16 + 24 + 200 = 240B body!
+	sharedFrame0 := []valuelog.Record{{RID: 1, Value: bytes.Repeat([]byte("same-first-record-"), 8)}}
+	frame1K1 := []valuelog.Record{{RID: 2, Value: bytes.Repeat([]byte("A"), 212)}}
+	frame1K2 := []valuelog.Record{
+		{RID: 2, Value: bytes.Repeat([]byte("B"), 100)},
+		{RID: 3, Value: bytes.Repeat([]byte("C"), 100)},
+	}
+	sharedTailFrame := []valuelog.Record{{RID: 9, Value: bytes.Repeat([]byte("same-last-record-"), 8)}}
+
+	// Segment A: [sharedFrame0 (K=1), frame1K1 (K=1, 240B body), sharedTailFrame (K=1)].
+	origExpected := e2WriteUncompressedSegmentWithExactBodies(t, segPath, fileID, [][]valuelog.Record{
+		sharedFrame0,
+		frame1K1,
+		sharedTailFrame,
+	})
+	origStat, err := os.Stat(segPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	retainedOSFile, err := os.Open(segPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = retainedOSFile.Close() }()
+
+	// Persist Segment A's .lenidx first, then replace segPath with Segment B
+	// having identical first record, identical last record, and identical total
+	// size, but middle frame changed from K=1 to K=2!
+	if sErr, iErr := d.persistLeafGenerationRecordLengthIndexWithMode(ctx, rawID, false); sErr != nil || iErr != nil {
+		t.Fatalf("persist Segment A .lenidx: sErr=%v iErr=%v", sErr, iErr)
+	}
+	staleSidecarA, err := os.ReadFile(leafGenerationRecordLengthIndexPath(dir, rawID))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	replTmp := filepath.Join(dir, "replacement-same-size-and-ends.log")
+	replExpected := e2WriteUncompressedSegmentWithExactBodies(t, replTmp, fileID, [][]valuelog.Record{
+		sharedFrame0,
+		frame1K2,
+		sharedTailFrame,
+	})
+	replStat, err := os.Stat(replTmp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if origStat.Size() != replStat.Size() || origExpected[1].expectedLen != replExpected[1].expectedLen {
+		t.Fatalf("size mismatch: orig=(%d,%d) repl=(%d,%d)", origStat.Size(), origExpected[1].expectedLen, replStat.Size(), replExpected[1].expectedLen)
+	}
+	if err := os.Rename(replTmp, segPath); err != nil {
+		t.Fatal(err)
+	}
+
+	var hopScans atomic.Int64
+	defer e2RegisterLeafGenerationFrameIndexScanHook(func(uint32) {
+		hopScans.Add(1)
+	})()
+
+	// Case A: Stale Segment A .lenidx still on disk while segPath now points to
+	// Segment B (same firstRecordCRC, same lastRecordCRC, same total size, but
+	// different inode/physical identity and middle frame K=2). Opening Segment B
+	// must reject stale Segment A .lenidx and scan Segment B to see K=2!
+	segBOSFile, err := os.Open(segPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = segBOSFile.Close() }()
+	if err := os.WriteFile(leafGenerationRecordLengthIndexPath(dir, rawID), staleSidecarA, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	hopScans.Store(0)
+	segBIdx, err := d.ensureLeafGenerationFrameIndexForFile(ctx, &valuelog.File{ID: fileID, Path: segPath, File: segBOSFile})
+	if err != nil {
+		t.Fatalf("ensureLeafGenerationFrameIndexForFile(Segment B with stale Segment A .lenidx): %v", err)
+	}
+	if got := hopScans.Load(); got != 1 {
+		t.Fatalf("Segment B unexpectedly accepted stale Segment A .lenidx (scans=%d, want 1)", got)
+	}
+	e2AssertFrameIndexMatches(t, segBIdx, replExpected, true)
+
+	// Case B: Segment B's valid .lenidx is now on disk at segPath.lenidx, while
+	// retainedOSFile still points to unlinked Segment A (!os.SameFile).
+	// retainedOSFile must NEVER load Segment B's .lenidx and must scan Segment A
+	// directly to recover middle frame K=1!
+	hopScans.Store(0)
+	retainedIdx, err := d.ensureLeafGenerationFrameIndexForFile(ctx, &valuelog.File{ID: fileID, Path: segPath, File: retainedOSFile})
+	if err != nil {
+		t.Fatalf("ensureLeafGenerationFrameIndexForFile(unlinked retained FD): %v", err)
+	}
+	if got := hopScans.Load(); got != 1 {
+		t.Fatalf("unlinked retained FD loaded replacement .lenidx instead of scanning retained FD (scans=%d, want 1)", got)
+	}
+	e2AssertFrameIndexMatches(t, retainedIdx, origExpected, true)
+}
+
+func TestE2UnparseableGroupedRawRecord_FailsClosedWithoutFabricatingUngroupedMetadata(t *testing.T) {
+	dir := t.TempDir()
+	d, err := Open(Options{
+		Dir:                        dir,
+		Durability:                 DurabilityWALOffRelaxed,
+		DisableBackgroundPrune:     true,
+		IndexOuterLeavesInValueLog: true,
+	})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = d.Close() }()
+
+	ll := newRewriteWriter(ValueLogDirPath(dir), 0, 0, 64<<20)
+	ll.ConfigureLeafLog(LeafLogDirPath(dir), rewriteLeafLogLaneID, 0)
+	d.SetLeafPageLog(ll)
+	defer func() { _ = ll.Close() }()
+
+	b := d.NewBatch()
+	if err := b.Set([]byte("seed/0"), bytes.Repeat([]byte("s"), 128)); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.WriteSync(); err != nil {
+		t.Fatal(err)
+	}
+	_ = b.Close()
+
+	if ll.leafW == nil {
+		t.Fatal("expected initialized leaf writer after first commit")
+	}
+	segs, err := ll.CurrentLeafPageLogSegmentsSnapshot()
+	if err != nil || len(segs) != 1 {
+		t.Fatalf("CurrentLeafPageLogSegmentsSnapshot: segs=%+v err=%v", segs, err)
+	}
+	set := d.valueLogManager.CurrentSetNoRefresh()
+	regFile := set.Files[segs[0].FileID]
+	_ = d.valueLogManager.Release(set)
+	if regFile == nil {
+		t.Fatal("missing registered active leaf file")
+	}
+
+	// Build a raw record marked recordFlagGrouped whose body is shorter than
+	// FrameHeaderSize (6B < 12B) so its grouped frame header is unparseable,
+	// while AppendRawRecord still accepts it for copy-through.
+	shortBody := []byte{valuelog.FrameVersion, 0, 4, 0, 1, 2}
+	shortGroupedRaw := make([]byte, valuelog.HeaderSize+len(shortBody))
+	shortGroupedRaw[4] = valuelog.Version
+	shortGroupedRaw[5] = leafGenerationRecordFlagGrouped
+	binary.LittleEndian.PutUint32(shortGroupedRaw[16:20], uint32(len(shortBody)))
+	copy(shortGroupedRaw[valuelog.HeaderSize:], shortBody)
+	binary.LittleEndian.PutUint32(shortGroupedRaw[:4], crc.Checksum(shortGroupedRaw[4:]))
+
+	expectedLen := uint32(len(shortGroupedRaw) - 4)
+	ptr, err := ll.leafW.AppendRawRecord(shortGroupedRaw, page.ValuePtrMarkGrouped(expectedLen, 0))
+	if err != nil {
+		t.Fatalf("AppendRawRecord copy-through failed: %v", err)
+	}
+
+	fidx := regFile.LeafFrameIndex()
+	if fidx == nil {
+		t.Fatal("nil LeafFrameIndex on registered file")
+	}
+	if fidx.IsAuthoritative() || fidx.AuthoritativeKKnown() {
+		t.Fatalf("unparseable grouped AppendRawRecord left index authoritative: IsAuthoritative=%v AuthoritativeKKnown=%v",
+			fidx.IsAuthoritative(), fidx.AuthoritativeKKnown())
+	}
+	if meta, ok := fidx.Lookup(ptr.Offset, expectedLen); ok {
+		t.Fatalf("Lookup on unparseable grouped raw record fabricated metadata (%+v, true); want (_, false)", meta)
 	}
 }

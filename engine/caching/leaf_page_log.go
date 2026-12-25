@@ -162,12 +162,32 @@ func (l *cachingLeafPageLog) MarkLeafPageLogSegmentsRegistered(segments []backen
 	lane.vlogCreatedSegments = dst
 }
 
+type producedLeafGenerationFrameNotifier interface {
+	NoteProducedLeafGenerationFrame(meta valuelog.ProducedLeafFrameMeta)
+}
+
 type leafGenerationFrameNotifier interface {
 	NoteLeafGenerationFrame(fileID uint32, offset uint64, expectedLen uint32, k8 uint8, fastBlockCodec bool)
 }
 
 func (db *DB) noteLeafGenerationFrame(meta valuelog.ProducedLeafFrameMeta) {
 	if db == nil || db.backend == nil || meta.FileID == 0 || meta.Offset == 0 || meta.ExpectedLen == 0 {
+		return
+	}
+	if notifier, ok := db.backend.(producedLeafGenerationFrameNotifier); ok {
+		notifier.NoteProducedLeafGenerationFrame(meta)
+		return
+	}
+	if !meta.KKnown || !meta.CodecKnown {
+		length := meta.ExpectedLen
+		if !meta.KKnown || meta.K > 0 {
+			length = page.ValuePtrMarkGrouped(length, 0)
+		}
+		db.noteLeafGenerationRecordLength(page.ValuePtr{
+			FileID: meta.FileID,
+			Offset: meta.Offset,
+			Length: length,
+		})
 		return
 	}
 	if notifier, ok := db.backend.(leafGenerationFrameNotifier); ok {
@@ -179,7 +199,9 @@ func (l *cachingLeafPageLog) syncLaneWriterObserver() bool {
 	if l == nil || l.db == nil || l.lane == nil || l.db.backend == nil {
 		return false
 	}
-	if _, ok := l.db.backend.(leafGenerationFrameNotifier); !ok {
+	_, hasProduced := l.db.backend.(producedLeafGenerationFrameNotifier)
+	_, hasLegacy := l.db.backend.(leafGenerationFrameNotifier)
+	if !hasProduced && !hasLegacy {
 		return false
 	}
 	lane := l.lane

@@ -528,3 +528,150 @@ func TestLeafFrameIndex_HintReplayUpgradesUnknownCodecAndUnknownK(t *testing.T) 
 		t.Fatalf("Lookup(4) after duplicate hint = (%+v, %v), want Grouped=true K=8", meta, ok)
 	}
 }
+
+func TestProducedLeafFrameMeta_UnparseableGroupedAppendRawRecordMarksUnknown(t *testing.T) {
+	dir := t.TempDir()
+	leafDir := filepath.Join(dir, "leaf_vlog")
+	if err := os.MkdirAll(leafDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	fileID, err := EncodeFileID(ReservedLeafLogLaneID, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w, err := NewWriter(filepath.Join(leafDir, "value-l255-000001.log"), fileID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = w.Close() }()
+
+	var observed []ProducedLeafFrameMeta
+	w.SetLeafFrameObserver(func(m ProducedLeafFrameMeta) {
+		observed = append(observed, m)
+	})
+
+	makeRaw := func(flags byte, body []byte) []byte {
+		raw := make([]byte, HeaderSize+len(body))
+		raw[4] = Version
+		raw[5] = flags
+		binary.LittleEndian.PutUint32(raw[16:20], uint32(len(body)))
+		copy(raw[HeaderSize:], body)
+		binary.LittleEndian.PutUint32(raw[:4], crc.Checksum(raw[4:]))
+		return raw
+	}
+
+	// 1. Valid ungrouped and valid grouped raw records must report KKnown=true, CodecKnown=true.
+	validUngrouped := e2MakeUngroupedRawRecord(1, bytes.Repeat([]byte("u"), 32))
+	if _, err := w.AppendRawRecord(validUngrouped, uint32(len(validUngrouped)-4)); err != nil {
+		t.Fatalf("valid ungrouped AppendRawRecord: %v", err)
+	}
+	validGrouped := e2MakeGroupedRawRecord(t, []Record{{RID: 2, Value: []byte("a")}, {RID: 3, Value: []byte("b")}})
+	if _, err := w.AppendRawRecord(validGrouped, page.ValuePtrMarkGrouped(uint32(len(validGrouped)-4), 0)); err != nil {
+		t.Fatalf("valid grouped AppendRawRecord: %v", err)
+	}
+
+	// 2. Unparseable grouped raw records (short frame header, wrong FrameVersion,
+	// K == 0, unknown codec ID, and ungrouped wire header with grouped pointer flag)
+	// must all preserve copy-through while reporting KKnown=false, CodecKnown=false.
+	badCases := []struct {
+		name      string
+		raw       []byte
+		markGroup bool
+	}{
+		{
+			name:      "short_grouped_frame_header",
+			raw:       makeRaw(recordFlagGrouped, []byte{FrameVersion, 0, 2, 0}),
+			markGroup: true,
+		},
+		{
+			name:      "bad_frame_version",
+			raw:       makeRaw(recordFlagGrouped, []byte{FrameVersion + 9, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0}),
+			markGroup: true,
+		},
+		{
+			name:      "zero_k_frame_header",
+			raw:       makeRaw(recordFlagGrouped, []byte{FrameVersion, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}),
+			markGroup: true,
+		},
+		{
+			name:      "unsupported_block_codec_id",
+			raw:       makeRaw(recordFlagGrouped, []byte{FrameVersion, FrameFlagCompressed, 2, 99, 0, 0, 0, 0, 0, 0, 0, 0}),
+			markGroup: true,
+		},
+		{
+			name:      "grouped_ptr_flag_on_ungrouped_wire_header",
+			raw:       e2MakeUngroupedRawRecord(99, []byte("mismatch")),
+			markGroup: true,
+		},
+	}
+
+	idx := NewLeafFrameIndex()
+	for i, m := range observed {
+		if !m.KKnown || !m.CodecKnown {
+			t.Fatalf("valid observed[%d] = %+v, want KKnown=true CodecKnown=true", i, m)
+		}
+		idx.NoteLeafFrame(m.Offset, m.ExpectedLen, m.K, m.FastBlockCodec, m.CodecKnown, m.KKnown)
+	}
+	if !idx.IsAuthoritative() || !idx.IsContiguousFromStart() {
+		t.Fatalf("after valid records: Auth=%v Contig=%v, want true/true", idx.IsAuthoritative(), idx.IsContiguousFromStart())
+	}
+
+	for _, tc := range badCases {
+		before := len(observed)
+		expLen := uint32(len(tc.raw) - 4)
+		lengthArg := expLen
+		if tc.markGroup {
+			lengthArg = page.ValuePtrMarkGrouped(expLen, 0)
+		}
+		ptr, err := w.AppendRawRecord(tc.raw, lengthArg)
+		if err != nil {
+			t.Fatalf("%s: AppendRawRecord copy-through failed: %v", tc.name, err)
+		}
+		if len(observed) != before+1 {
+			t.Fatalf("%s: observer not invoked", tc.name)
+		}
+		got := observed[len(observed)-1]
+		if got.KKnown || got.CodecKnown {
+			t.Fatalf("%s: ProducedLeafFrameMeta=%+v, want KKnown=false CodecKnown=false", tc.name, got)
+		}
+		idx.NoteLeafFrame(got.Offset, got.ExpectedLen, got.K, got.FastBlockCodec, got.CodecKnown, got.KKnown)
+		if idx.IsAuthoritative() || idx.AuthoritativeKKnown() {
+			t.Fatalf("%s: idx remained authoritative after unknown frame", tc.name)
+		}
+		if meta, ok := idx.Lookup(ptr.Offset, expLen); ok {
+			t.Fatalf("%s: Lookup fabricated metadata (%+v, true)", tc.name, meta)
+		}
+	}
+}
+
+func TestLeafFrameIndex_ContiguousExtentIncrementalAndOutOfOrderBackfill(t *testing.T) {
+	idx := NewLeafFrameIndex()
+	if contig, end := idx.ContiguousExtent(); !contig || end != 0 {
+		t.Fatalf("empty ContiguousExtent = (%v, %d), want (true, 0)", contig, end)
+	}
+
+	// Suffix-only append (starts at offset 104 instead of 4) is NOT contiguous from start.
+	idx.NoteAppendedLeafFrame(104, 200, 2, true)
+	idx.NoteAppendedLeafFrame(308, 100, 1, true)
+	if contig, end := idx.ContiguousExtent(); contig || end != 0 {
+		t.Fatalf("suffix-only ContiguousExtent = (%v, %d), want (false, 0)", contig, end)
+	}
+
+	// Backfilling offset 4..100 closes the prefix gap [4..100), +4 -> [104..304), +4 -> [308..408)!
+	idx.NoteAppendedLeafFrame(4, 96, 1, true)
+	if contig, end := idx.ContiguousExtent(); !contig || end != 408 || !idx.IsContiguousTo(408) {
+		t.Fatalf("backfilled ContiguousExtent = (%v, %d), want (true, 408)", contig, end)
+	}
+
+	// Appending with a 16-byte gap breaks contiguity immediately in O(1).
+	idx.NoteAppendedLeafFrame(428, 64, 1, true)
+	if contig, end := idx.ContiguousExtent(); contig || end != 0 {
+		t.Fatalf("gapped ContiguousExtent = (%v, %d), want (false, 0)", contig, end)
+	}
+
+	// Filling the missing middle frame [412..424) restores full contiguity to 492!
+	idx.NoteAppendedLeafFrame(412, 12, 0, false)
+	if contig, end := idx.ContiguousExtent(); !contig || end != 492 || !idx.IsContiguousTo(492) {
+		t.Fatalf("restored ContiguousExtent = (%v, %d), want (true, 492)", contig, end)
+	}
+}

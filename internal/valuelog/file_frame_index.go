@@ -96,6 +96,21 @@ type leafFrameHighOffsetSpan struct {
 	high32   uint32
 }
 
+// LeafFrameIndexSummary captures an O(1) zero-allocation structural and
+// authority snapshot of a LeafFrameIndex for fast synchronization checks.
+type LeafFrameIndexSummary struct {
+	Count               int
+	FirstOffset         uint64
+	LastOffset          uint64
+	CoveredEnd          uint64
+	VerifiedFileBytes   uint64
+	UnknownKCount       int
+	UnknownCodecCount   int
+	ContiguousFromStart bool
+	HasFastBlockCodec   bool
+	FastBlockCodecKnown bool
+}
+
 // LeafFrameIndex is a compact 8-byte-per-frame per-segment directory bound to a
 // *File. Active writable segments synchronize concurrent appends and lookups
 // via RWMutex; sealed immutable snapshots created via Seal() serve lock-free
@@ -108,6 +123,9 @@ type LeafFrameIndex struct {
 	highOffsets          []leafFrameHighOffsetSpan
 	unknownCodecOffsets  map[uint64]struct{}
 	unknownKOffsets      map[uint64]struct{}
+	coveredEnd           uint64
+	verifiedFileBytes    uint64
+	contiguous           bool
 	hasFastBlockCodec    atomic.Bool
 	codecObserved        atomic.Bool
 	hasUnknownCodecFrame atomic.Bool
@@ -117,18 +135,19 @@ type LeafFrameIndex struct {
 
 // NewLeafFrameIndex constructs an empty mutable LeafFrameIndex.
 func NewLeafFrameIndex() *LeafFrameIndex {
-	return &LeafFrameIndex{}
+	return &LeafFrameIndex{contiguous: true}
 }
 
 // NewLeafFrameIndexWithCapacity constructs a mutable LeafFrameIndex with
 // preallocated capacity for capHint frames.
 func NewLeafFrameIndexWithCapacity(capHint int) *LeafFrameIndex {
 	if capHint <= 0 {
-		return &LeafFrameIndex{}
+		return &LeafFrameIndex{contiguous: true}
 	}
 	return &LeafFrameIndex{
-		offsets: make([]uint32, 0, capHint),
-		meta:    make([]uint32, 0, capHint),
+		offsets:    make([]uint32, 0, capHint),
+		meta:       make([]uint32, 0, capHint),
+		contiguous: true,
 	}
 }
 
@@ -149,9 +168,12 @@ func (idx *LeafFrameIndex) cloneWithSealed(sealed bool) *LeafFrameIndex {
 		defer idx.mu.RUnlock()
 	}
 	cp := &LeafFrameIndex{
-		offsets:    make([]uint32, len(idx.offsets)),
-		meta:       make([]uint32, len(idx.meta)),
-		bornSealed: sealed,
+		offsets:           make([]uint32, len(idx.offsets)),
+		meta:              make([]uint32, len(idx.meta)),
+		coveredEnd:        idx.coveredEnd,
+		verifiedFileBytes: idx.verifiedFileBytes,
+		contiguous:        len(idx.offsets) == 0 || idx.contiguous,
+		bornSealed:        sealed,
 	}
 	copy(cp.offsets, idx.offsets)
 	copy(cp.meta, idx.meta)
@@ -327,6 +349,60 @@ func (idx *LeafFrameIndex) NoteAppendedLeafUnknownKHint(offset uint64, expectedL
 	return idx.noteFrame(offset, expectedLen, 0, false, false, false)
 }
 
+// NoteLeafFrame records an appended leaf frame or hint with explicit codec and
+// K authority flags.
+func (idx *LeafFrameIndex) NoteLeafFrame(offset uint64, expectedLen uint32, k8 uint8, fastBlockCodec bool, codecKnown bool, kKnown bool) bool {
+	return idx.noteFrame(offset, expectedLen, k8, fastBlockCodec, codecKnown, kKnown)
+}
+
+func (idx *LeafFrameIndex) recomputeContiguityLocked() {
+	n := len(idx.offsets)
+	if n == 0 {
+		idx.contiguous = true
+		idx.coveredEnd = 0
+		return
+	}
+	expectOff := uint64(4)
+	var high uint32
+	spanIdx := 0
+	for i := 0; i < n; i++ {
+		for spanIdx < len(idx.highOffsets) && i >= idx.highOffsets[spanIdx].startIdx {
+			high = idx.highOffsets[spanIdx].high32
+			spanIdx++
+		}
+		off := (uint64(high) << 32) | uint64(idx.offsets[i])
+		if off != expectOff {
+			idx.contiguous = false
+			idx.coveredEnd = 0
+			return
+		}
+		expLen, ok := idx.expectedLenAtLocked(i, off)
+		if !ok || expLen == 0 {
+			idx.contiguous = false
+			idx.coveredEnd = 0
+			return
+		}
+		end := off + uint64(expLen)
+		if end < off {
+			idx.contiguous = false
+			idx.coveredEnd = 0
+			return
+		}
+		if i+1 < n {
+			if end > ^uint64(0)-4 {
+				idx.contiguous = false
+				idx.coveredEnd = 0
+				return
+			}
+			expectOff = end + 4
+		} else {
+			idx.contiguous = true
+			idx.coveredEnd = end
+			return
+		}
+	}
+}
+
 func (idx *LeafFrameIndex) noteFrame(offset uint64, expectedLen uint32, k8 uint8, fastBlockCodec bool, codecKnown bool, kKnown bool) bool {
 	if idx == nil || idx.bornSealed || expectedLen == 0 {
 		return false
@@ -385,6 +461,27 @@ func (idx *LeafFrameIndex) noteFrame(offset uint64, expectedLen uint32, k8 uint8
 			idx.unknownKOffsets[offset] = struct{}{}
 			idx.hasUnknownKFrame.Store(true)
 		}
+		idx.verifiedFileBytes = 0
+		end := offset + uint64(expectedLen)
+		if end >= offset {
+			if n == 0 {
+				if offset == 4 {
+					idx.contiguous = true
+					idx.coveredEnd = end
+				} else {
+					idx.contiguous = false
+					idx.coveredEnd = 0
+				}
+			} else if idx.contiguous && idx.coveredEnd <= ^uint64(0)-4 && offset == idx.coveredEnd+4 {
+				idx.coveredEnd = end
+			} else {
+				idx.contiguous = false
+				idx.coveredEnd = 0
+			}
+		} else {
+			idx.contiguous = false
+			idx.coveredEnd = 0
+		}
 		return true
 	}
 
@@ -429,6 +526,10 @@ func (idx *LeafFrameIndex) noteFrame(offset uint64, expectedLen uint32, k8 uint8
 			idx.lenOverflow[offset] = expectedLen
 		} else if idx.lenOverflow != nil {
 			delete(idx.lenOverflow, offset)
+		}
+		if curLen != expectedLen {
+			idx.verifiedFileBytes = 0
+			idx.recomputeContiguityLocked()
 		}
 		return true
 	}
@@ -493,6 +594,8 @@ func (idx *LeafFrameIndex) noteFrame(offset uint64, expectedLen uint32, k8 uint8
 		idx.unknownKOffsets[offset] = struct{}{}
 		idx.hasUnknownKFrame.Store(true)
 	}
+	idx.verifiedFileBytes = 0
+	idx.recomputeContiguityLocked()
 	return true
 }
 
@@ -607,6 +710,99 @@ func (idx *LeafFrameIndex) IsAuthoritative() bool {
 	return idx.FastBlockCodecKnown() && idx.AuthoritativeKKnown()
 }
 
+// ContiguousExtent returns (true, coveredEndBytes) when idx covers a gap-free
+// prefix of frames starting at segment offset 4 (or (true, 0) when empty), and
+// (false, 0) when idx starts after offset 4 or contains any unindexed gap.
+func (idx *LeafFrameIndex) ContiguousExtent() (contiguous bool, coveredEnd uint64) {
+	if idx == nil {
+		return false, 0
+	}
+	if !idx.bornSealed {
+		idx.mu.RLock()
+		defer idx.mu.RUnlock()
+	}
+	if len(idx.offsets) == 0 {
+		return true, 0
+	}
+	if !idx.contiguous {
+		return false, 0
+	}
+	return true, idx.coveredEnd
+}
+
+// IsContiguousFromStart reports whether idx covers a gap-free prefix of frames
+// starting at segment offset 4 (or is empty).
+func (idx *LeafFrameIndex) IsContiguousFromStart() bool {
+	ok, _ := idx.ContiguousExtent()
+	return ok
+}
+
+// IsContiguousTo reports whether idx covers the entire segment from offset 4
+// through exact byte size fileBytes (or fileBytes == 0 when empty).
+func (idx *LeafFrameIndex) IsContiguousTo(fileBytes uint64) bool {
+	ok, end := idx.ContiguousExtent()
+	return ok && end == fileBytes
+}
+
+// VerifiedFileBytes returns the physical segment byte length against which idx
+// was validated (including segments with validated uncommitted crash tails).
+func (idx *LeafFrameIndex) VerifiedFileBytes() uint64 {
+	if idx == nil {
+		return 0
+	}
+	if !idx.bornSealed {
+		idx.mu.RLock()
+		defer idx.mu.RUnlock()
+	}
+	return idx.verifiedFileBytes
+}
+
+// SetVerifiedFileBytes records the validated physical segment byte length on a
+// mutable LeafFrameIndex prior to sealing.
+func (idx *LeafFrameIndex) SetVerifiedFileBytes(fileBytes uint64) {
+	if idx == nil || idx.bornSealed {
+		return
+	}
+	idx.mu.Lock()
+	idx.verifiedFileBytes = fileBytes
+	idx.mu.Unlock()
+}
+
+// Summary returns an O(1) zero-allocation structural and authority snapshot of idx.
+func (idx *LeafFrameIndex) Summary() LeafFrameIndexSummary {
+	if idx == nil {
+		return LeafFrameIndexSummary{}
+	}
+	if !idx.bornSealed {
+		idx.mu.RLock()
+		defer idx.mu.RUnlock()
+	}
+	n := len(idx.offsets)
+	contig := n == 0 || idx.contiguous
+	covered := uint64(0)
+	if n > 0 && idx.contiguous {
+		covered = idx.coveredEnd
+	}
+	var first, last uint64
+	if n > 0 {
+		first = idx.fullOffsetAtLocked(0)
+		last = idx.fullOffsetAtLocked(n - 1)
+	}
+	hasFast := idx.hasFastBlockCodec.Load()
+	return LeafFrameIndexSummary{
+		Count:               n,
+		FirstOffset:         first,
+		LastOffset:          last,
+		CoveredEnd:          covered,
+		VerifiedFileBytes:   idx.verifiedFileBytes,
+		UnknownKCount:       len(idx.unknownKOffsets),
+		UnknownCodecCount:   len(idx.unknownCodecOffsets),
+		ContiguousFromStart: contig,
+		HasFastBlockCodec:   hasFast,
+		FastBlockCodecKnown: hasFast || (idx.codecObserved.Load() && !idx.hasUnknownCodecFrame.Load()),
+	}
+}
+
 // SetHasFastBlockCodec sets an authoritative segment-level fast-block-codec flag.
 func (idx *LeafFrameIndex) SetHasFastBlockCodec(has bool) {
 	if idx == nil || idx.bornSealed {
@@ -638,6 +834,15 @@ func (f *File) ensureMutableLeafFrameIndex() *LeafFrameIndex {
 	}
 }
 
+// NoteLeafFrame records an appended leaf frame or hint onto f's live
+// LeafFrameIndex with explicit codec and K authority flags.
+func (f *File) NoteLeafFrame(offset uint64, expectedLen uint32, k8 uint8, fastBlockCodec bool, codecKnown bool, kKnown bool) {
+	if f == nil || expectedLen == 0 {
+		return
+	}
+	f.ensureMutableLeafFrameIndex().NoteLeafFrame(offset, expectedLen, k8, fastBlockCodec, codecKnown, kKnown)
+}
+
 // NoteAppendedLeafLengthHint records a fallback length/K hint onto f's live
 // LeafFrameIndex when K is known without clobbering authoritative writer
 // codec/K metadata.
@@ -656,6 +861,19 @@ func (f *File) NoteAppendedLeafUnknownKHint(offset uint64, expectedLen uint32) {
 		return
 	}
 	f.ensureMutableLeafFrameIndex().NoteAppendedLeafUnknownKHint(offset, expectedLen)
+}
+
+// InitOrMergeLeafFrameIndex installs an owned mutable LeafFrameIndex directly
+// onto f in O(1) without cloning when f currently has no index, falling back to
+// MergeLeafFrameIndex only if another writer initialized f concurrently.
+func (f *File) InitOrMergeLeafFrameIndex(ownedMutable *LeafFrameIndex) {
+	if f == nil || ownedMutable == nil {
+		return
+	}
+	if !ownedMutable.bornSealed && f.leafFrameIndex.CompareAndSwap(nil, ownedMutable) {
+		return
+	}
+	f.MergeLeafFrameIndex(ownedMutable)
 }
 
 // MergeLeafFrameIndex merges entries from src into f's mutable LeafFrameIndex

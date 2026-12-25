@@ -663,6 +663,11 @@ func atomicMaxInt64(dst *atomic.Int64, val int64) bool {
 	}
 }
 
+// NoteVerifiedFileSize records a monotonic verified physical byte length on f.
+func (f *File) NoteVerifiedFileSize(size int64) {
+	f.noteVerifiedFileSize(size)
+}
+
 func (f *File) noteVerifiedFileSize(size int64) {
 	if f == nil || size <= 0 {
 		return
@@ -3294,6 +3299,21 @@ func segmentPath(dir string, id uint32) string {
 }
 
 // HasSegment reports whether id is already registered and not marked zombie.
+// RegisteredFileNoRefresh returns the currently registered non-zombie *File
+// for id without allocating a Set snapshot or scanning the filesystem.
+func (m *Manager) RegisteredFileNoRefresh(id uint32) *File {
+	if m == nil || id == 0 {
+		return nil
+	}
+	m.mu.RLock()
+	f := m.files[id]
+	m.mu.RUnlock()
+	if f == nil || f.IsZombie.Load() {
+		return nil
+	}
+	return f
+}
+
 func (m *Manager) HasSegment(id uint32) bool {
 	if m == nil {
 		return false

@@ -845,7 +845,7 @@ func installLeafFrameObserverOnRewriteWriter(db *DB, rw *rewriteWriter) bool {
 		}
 		if !w.HasLeafFrameObserver() {
 			w.SetLeafFrameObserver(func(meta valuelog.ProducedLeafFrameMeta) {
-				db.NoteLeafGenerationFrame(meta.FileID, meta.Offset, meta.ExpectedLen, meta.K, meta.FastBlockCodec)
+				db.NoteProducedLeafGenerationFrame(meta)
 			})
 		}
 		return true

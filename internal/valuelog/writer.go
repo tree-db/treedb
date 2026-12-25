@@ -1815,7 +1815,7 @@ func (w *Writer) AppendRawRecord(raw []byte, length uint32) (page.ValuePtr, erro
 		return page.ValuePtr{}, err
 	}
 	w.size += int64(len(raw))
-	w.observeProducedRawRecord(raw, uint64(start+4), expected)
+	w.observeProducedRawRecord(raw, length, uint64(start+4), expected)
 	return page.ValuePtr{
 		Offset: uint64(start + 4),
 		Length: length,

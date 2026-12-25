@@ -1238,3 +1238,68 @@ func TestE2CachingLeafPageLog_AppendPreparedLeafPagesFreshLaneDrainsObserver(t *
 		})
 	}
 }
+
+func TestE2CachingLeafPageLog_UnparseableGroupedRawRecordDoesNotFabricateKnownMetadata(t *testing.T) {
+	dir := t.TempDir()
+	backend, err := backenddb.Open(backenddb.Options{
+		Dir:                        dir,
+		IndexOuterLeavesInValueLog: true,
+	})
+	if err != nil {
+		t.Fatalf("backend open: %v", err)
+	}
+	db, err := Open(dir, backend, Options{
+		IndexOuterLeavesInValueLog: true,
+		FlushApplyConcurrency:      2,
+		RelaxedSync:                true,
+		AllowUnsafe:                true,
+	})
+	if err != nil {
+		_ = backend.Close()
+		t.Fatalf("cache open: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+
+	targetLane := db.leafLogAppendLaneForWorkerIndex(1)
+	laneLog := &cachingLeafPageLog{db: db, lane: targetLane}
+	if _, err := laneLog.AppendLeafPage(testLeafPageBytes("seed")); err != nil {
+		t.Fatalf("AppendLeafPage: %v", err)
+	}
+	segs, err := laneLog.CurrentLeafPageLogSegmentsSnapshot()
+	if err != nil || len(segs) != 1 {
+		t.Fatalf("CurrentLeafPageLogSegmentsSnapshot: %+v %v", segs, err)
+	}
+	if err := backend.RegisterValueLogSegment(segs[0].Path, segs[0].FileID); err != nil {
+		t.Fatalf("RegisterValueLogSegment: %v", err)
+	}
+	if err := backend.RefreshValueLogSet(); err != nil {
+		t.Fatalf("RefreshValueLogSet: %v", err)
+	}
+
+	// Simulate an unparseable grouped raw record notification delivered through
+	// caching.DB.noteLeafGenerationFrame -> backend.NoteProducedLeafGenerationFrame.
+	db.noteLeafGenerationFrame(valuelog.ProducedLeafFrameMeta{
+		FileID:      segs[0].FileID,
+		Offset:      65536,
+		ExpectedLen: 24,
+		K:           0,
+		KKnown:      false,
+		CodecKnown:  false,
+	})
+
+	snap := backend.AcquireSnapshot()
+	if snap == nil {
+		t.Fatal("nil snapshot")
+	}
+	defer func() { _ = snap.Close() }()
+	vf := snap.State().ValueLogSet.Files[segs[0].FileID]
+	if vf == nil || vf.LeafFrameIndex() == nil {
+		t.Fatalf("missing registered *valuelog.File or LeafFrameIndex: vf=%v", vf)
+	}
+	if vf.LeafFrameIndex().IsAuthoritative() {
+		t.Fatal("expected unknown-K ProducedLeafFrameMeta to mark LeafFrameIndex non-authoritative")
+	}
+	if meta, ok := vf.LeafFrameIndex().Lookup(65536, 24); ok {
+		t.Fatalf("Lookup fabricated metadata (%+v, true) for unknown grouped raw record", meta)
+	}
+}

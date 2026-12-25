@@ -262,7 +262,7 @@ func TestPublishOrderedRootDeltaGroupWithCommandWALContextPreservesExactValueLog
 			[]OrderedRootDeltaPublishInput{{BaseRoot: baseRoot, Iter: delta.NewIterator(nil, nil)}},
 			mustRawKVCommandWALIntent(t, db, commandKey, "1"),
 			func(ctx CommandWALPublishContext, rootIDs []uint64) (iterator.UnsafeIterator, error) {
-				return mustFrozenSystemMemtable(t, "system/root", strconv.FormatUint(rootIDs[0], 10)).NewIterator(nil, nil), nil
+				return mustFrozenRawMemtable(t, maintenanceTestCollectionRootKey, encodeMaintenanceRootID(rootIDs[0])).NewIterator(nil, nil), nil
 			},
 		)
 		if err != nil {

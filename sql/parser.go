@@ -500,6 +500,8 @@ func (p *parser) allocParam(index int) *ParamExpr {
 
 func nextIdentSlabChunkSize(curCap int) int {
 	switch {
+	case curCap < 2:
+		return 2
 	case curCap < 8:
 		return 8
 	case curCap < 16:

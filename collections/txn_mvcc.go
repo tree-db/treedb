@@ -1307,78 +1307,83 @@ const (
 )
 
 func (st *txnCollectionState) ensureWritesMap(initCap int) {
+	if initCap > txnCollectionStatePoolMaxMapLen {
+		st.oversizedMaps |= txnStateOversizedWrites
+	}
 	if st.writes != nil {
 		return
 	}
-	if st.pooledWrites != nil {
+	if st.pooledWrites != nil && initCap <= txnCollectionStatePoolMaxMapLen {
 		st.writes = st.pooledWrites
 		st.pooledWrites = nil
 		return
 	}
+	st.pooledWrites = nil
 	st.writes = make(map[string]txnStagedWrite, initCap)
-	if initCap > txnCollectionStatePoolMaxMapLen {
-		st.oversizedMaps |= txnStateOversizedWrites
-	}
 }
 
 func (st *txnCollectionState) ensureRebasesMap(initCap int) {
+	if initCap > txnCollectionStatePoolMaxMapLen {
+		st.oversizedMaps |= txnStateOversizedRebases
+	}
 	if st.rebases != nil {
 		return
 	}
-	if st.pooledRebases != nil {
+	if st.pooledRebases != nil && initCap <= txnCollectionStatePoolMaxMapLen {
 		st.rebases = st.pooledRebases
 		st.pooledRebases = nil
 		return
 	}
+	st.pooledRebases = nil
 	st.rebases = make(map[string]TxnReadCommittedRebaseFunc, initCap)
-	if initCap > txnCollectionStatePoolMaxMapLen {
-		st.oversizedMaps |= txnStateOversizedRebases
-	}
 }
 
 func (st *txnCollectionState) ensureReadsMap(initCap int) {
+	if initCap > txnCollectionStatePoolMaxMapLen {
+		st.oversizedMaps |= txnStateOversizedReads
+	}
 	if st.reads != nil {
 		return
 	}
-	if st.pooledReads != nil {
+	if st.pooledReads != nil && initCap <= txnCollectionStatePoolMaxMapLen {
 		st.reads = st.pooledReads
 		st.pooledReads = nil
 		return
 	}
+	st.pooledReads = nil
 	st.reads = make(map[string]struct{}, initCap)
-	if initCap > txnCollectionStatePoolMaxMapLen {
-		st.oversizedMaps |= txnStateOversizedReads
-	}
 }
 
 func (st *txnCollectionState) ensureSnapBaselineMap(initCap int) {
+	if initCap > txnCollectionStatePoolMaxMapLen {
+		st.oversizedMaps |= txnStateOversizedSnapBaseline
+	}
 	if st.snapBaseline != nil {
 		return
 	}
-	if st.pooledSnapBaseline != nil {
+	if st.pooledSnapBaseline != nil && initCap <= txnCollectionStatePoolMaxMapLen {
 		st.snapBaseline = st.pooledSnapBaseline
 		st.pooledSnapBaseline = nil
 		return
 	}
+	st.pooledSnapBaseline = nil
 	st.snapBaseline = make(map[string]txnSnapBaseline, initCap)
-	if initCap > txnCollectionStatePoolMaxMapLen {
-		st.oversizedMaps |= txnStateOversizedSnapBaseline
-	}
 }
 
 func (st *txnCollectionState) ensureLockedReadCacheMap(initCap int) {
+	if initCap > txnCollectionStatePoolMaxMapLen {
+		st.oversizedMaps |= txnStateOversizedLockedReadCache
+	}
 	if st.lockedReadCache != nil {
 		return
 	}
-	if st.pooledLockedReadCache != nil {
+	if st.pooledLockedReadCache != nil && initCap <= txnCollectionStatePoolMaxMapLen {
 		st.lockedReadCache = st.pooledLockedReadCache
 		st.pooledLockedReadCache = nil
 		return
 	}
+	st.pooledLockedReadCache = nil
 	st.lockedReadCache = make(map[string]lockedReadSpan, initCap)
-	if initCap > txnCollectionStatePoolMaxMapLen {
-		st.oversizedMaps |= txnStateOversizedLockedReadCache
-	}
 }
 
 var txnCollectionStatePool = sync.Pool{

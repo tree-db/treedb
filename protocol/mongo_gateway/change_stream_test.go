@@ -739,6 +739,15 @@ func TestMongoChangeStream_GetMorePropagatesExtraDrainError(t *testing.T) {
 	})
 	server.cursorMu.Unlock()
 
+	_, err = mgr.CreateCollection(&collections.CollectionMeta{Name: "app.overflow"})
+	if err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection("app.overflow")
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+
 	type res struct {
 		doc bson.Raw
 		err error
@@ -753,25 +762,33 @@ func TestMongoChangeStream_GetMorePropagatesExtraDrainError(t *testing.T) {
 		done <- res{doc: bson.Raw(doc), err: err}
 	}()
 
-	time.Sleep(30 * time.Millisecond)
-
-	// Insert 4 documents into a BufferSize=1 stream: the first wakes Next(),
-	// and the remaining 3 overflow the buffer so drainImmediateLocked returns
-	// ErrChangeStreamHistoryLost as extraErr.
-	_, err = mgr.CreateCollection(&collections.CollectionMeta{Name: "app.overflow"})
-	if err != nil {
-		t.Fatalf("CreateCollection: %v", err)
-	}
-	col, err := mgr.OpenCollection("app.overflow")
-	if err != nil {
-		t.Fatalf("CreateCollection: %v", err)
-	}
-	for i := 0; i < 4; i++ {
-		id := []byte(fmt.Sprintf("o-%d", i))
-		doc := []byte(fmt.Sprintf(`{"_id":"o-%d"}`, i))
-		if _, err := col.Insert(id, doc); err != nil {
-			t.Fatalf("Insert %d: %v", i, err)
+	// Wait until getMore has acquired csCursor.mu so its initial non-blocking
+	// drainImmediateIntoLocked sees an empty stream and enters Next(waitCtx).
+	// Inserting all 4 documents in one InsertBatch atomically wakes Next() on
+	// o-0 and overflows BufferSize=1 on o-1..o-3 so drainImmediateIntoLocked
+	// deterministically encounters ErrChangeStreamHistoryLost as extraErr.
+	waitDeadline := time.Now().Add(2 * time.Second)
+	for {
+		if !csCursor.mu.TryLock() {
+			break
 		}
+		csCursor.mu.Unlock()
+		if time.Now().After(waitDeadline) {
+			break
+		}
+		time.Sleep(1 * time.Millisecond)
+	}
+	time.Sleep(5 * time.Millisecond)
+
+	ids := [][]byte{[]byte("o-0"), []byte("o-1"), []byte("o-2"), []byte("o-3")}
+	docs := [][]byte{
+		[]byte(`{"_id":"o-0"}`),
+		[]byte(`{"_id":"o-1"}`),
+		[]byte(`{"_id":"o-2"}`),
+		[]byte(`{"_id":"o-3"}`),
+	}
+	if _, err := col.InsertBatch(ids, docs); err != nil {
+		t.Fatalf("InsertBatch: %v", err)
 	}
 
 	select {

@@ -455,6 +455,65 @@ func TestLeafGenerationManifest_PromotedPackFilesRegisterDistinctSealedAndInterl
 			t.Fatalf("staged.rawFileIDs=%v missing sealed/promoted rawFileID %d", staged.rawFileIDs, wantRaw)
 		}
 	}
+
+	// Single-file promoted pack cases:
+	//   (a) [fg_seq17 (commit=40), pack_seq18 (commit=40, 1 promoted file)] must
+	//       keep fg_seq17 as CurrentGenerationID (writable) and register pack_seq18
+	//       as a distinct sealed 1-file generation.
+	//   (b) [pack_seq19 (commit=41, 1 promoted file), fg_seq20 (commit=0 -> 41)]
+	//       must register pack_seq19 as a distinct sealed 1-file generation and
+	//       fg_seq20 as CurrentGenerationID (writable) without co-grouping!
+	fid17, raw17 := makeSeg(17)
+	_, raw18 := makeSeg(18)
+	db.clearLeafGenerationPendingFileIDs(staged.pendingFileIDs)
+	db.queueLeafGenerationWritableFileIDAtCommit(fid17, 40)
+	stagedSingleAfter, err := db.stagedLeafGenerationManifestWithPendingResultAndLimit(
+		staged.manifest,
+		0,
+		40,
+		nil,
+		raw18,
+	)
+	if err != nil {
+		t.Fatalf("stagedSingleAfter: %v", err)
+	}
+	if err := validateLeafGenerationManifest(stagedSingleAfter.manifest); err != nil {
+		t.Fatalf("validateLeafGenerationManifest(stagedSingleAfter): %v", err)
+	}
+	gen17 := findLeafGenerationByFileID(t, stagedSingleAfter.manifest, raw17)
+	if gen17.State != leafGenerationStateWritable || !reflect.DeepEqual(gen17.FileIDs, []uint32{raw17}) || stagedSingleAfter.manifest.CurrentGenerationID != gen17.GenerationID {
+		t.Fatalf("gen17=%+v current=%d, want writable CurrentGenerationID [%d]", gen17, stagedSingleAfter.manifest.CurrentGenerationID, raw17)
+	}
+	gen18 := findLeafGenerationByFileID(t, stagedSingleAfter.manifest, raw18)
+	if gen18.State != leafGenerationStateSealed || !reflect.DeepEqual(gen18.FileIDs, []uint32{raw18}) || gen18.GenerationID == gen17.GenerationID {
+		t.Fatalf("gen18=%+v, want distinct sealed 1-file generation [%d]", gen18, raw18)
+	}
+
+	_, raw19 := makeSeg(19)
+	fid20, raw20 := makeSeg(20)
+	db.clearLeafGenerationPendingFileIDs(stagedSingleAfter.pendingFileIDs)
+	db.queueLeafGenerationWritableFileID(fid20) // commitSeq=0 -> resolves to 41
+	stagedSingleBefore, err := db.stagedLeafGenerationManifestWithPendingResultAndLimit(
+		stagedSingleAfter.manifest,
+		0,
+		41,
+		nil,
+		raw19,
+	)
+	if err != nil {
+		t.Fatalf("stagedSingleBefore: %v", err)
+	}
+	if err := validateLeafGenerationManifest(stagedSingleBefore.manifest); err != nil {
+		t.Fatalf("validateLeafGenerationManifest(stagedSingleBefore): %v", err)
+	}
+	gen19 := findLeafGenerationByFileID(t, stagedSingleBefore.manifest, raw19)
+	if gen19.State != leafGenerationStateSealed || !reflect.DeepEqual(gen19.FileIDs, []uint32{raw19}) {
+		t.Fatalf("gen19=%+v, want distinct sealed 1-file generation [%d]", gen19, raw19)
+	}
+	gen20 := findLeafGenerationByFileID(t, stagedSingleBefore.manifest, raw20)
+	if gen20.State != leafGenerationStateWritable || !reflect.DeepEqual(gen20.FileIDs, []uint32{raw20}) || stagedSingleBefore.manifest.CurrentGenerationID != gen20.GenerationID || gen20.GenerationID == gen19.GenerationID {
+		t.Fatalf("gen20=%+v current=%d, want distinct writable CurrentGenerationID [%d]", gen20, stagedSingleBefore.manifest.CurrentGenerationID, raw20)
+	}
 }
 
 func TestCompactStorageFull_DefaultOptionsSelectsOversizeLeafGenerationOverSmallTrickle(t *testing.T) {

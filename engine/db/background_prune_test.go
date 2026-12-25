@@ -98,3 +98,73 @@ func TestBackgroundPruneStopsOnClose(t *testing.T) {
 		t.Fatalf("Close() did not return; background pruner likely stuck")
 	}
 }
+
+func TestBackgroundPruneKickVsIdleExitDoesNotStrandRetiredPages(t *testing.T) {
+	d, err := Open(Options{
+		Dir:           t.TempDir(),
+		KeepRecent:    1,
+		PruneInterval: 5 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	defer func() { _ = d.Close() }()
+
+	idx := d.idx.Load()
+	if idx == nil || idx.allocator == nil || idx.graveyard == nil {
+		t.Fatal("missing active index generation")
+	}
+
+	// Stress the boundary where pruneWorker drains one batch and attempts to
+	// park at 0 Hz while a subsequent batch is retired and kicked concurrently.
+	for round := 0; round < 64; round++ {
+		p1, err := idx.allocator.Alloc(1)
+		if err != nil {
+			t.Fatalf("alloc p1 round=%d: %v", round, err)
+		}
+		p2, err := idx.allocator.Alloc(1)
+		if err != nil {
+			t.Fatalf("alloc p2 round=%d: %v", round, err)
+		}
+
+		// Advance CommitSeq so seq < currentSeq - keepRecent is immediately eligible.
+		cur := d.state.Load()
+		nextState := *cur
+		nextState.CommitSeq += 4
+		d.state.Store(&nextState)
+
+		idx.graveyard.Add(nextState.CommitSeq-3, []uint64{p1})
+		d.pruner.Kick()
+
+		doneKick := make(chan struct{})
+		go func(seq uint64, pageID uint64) {
+			defer close(doneKick)
+			idx.graveyard.Add(seq, []uint64{pageID})
+			d.pruner.Kick()
+		}(nextState.CommitSeq-2, p2)
+		<-doneKick
+
+		deadline := time.Now().Add(2 * time.Second)
+		for idx.graveyard.Stats().Batches > 0 {
+			if time.Now().After(deadline) {
+				t.Fatalf("round %d: graveyard stranded %+v", round, idx.graveyard.Stats())
+			}
+			time.Sleep(time.Millisecond)
+		}
+	}
+
+	// Verify pruneWorker returns to 0-Hz parked state once graveyard is empty.
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		d.pruner.mu.Lock()
+		running := d.pruner.running
+		d.pruner.mu.Unlock()
+		if !running {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("expected pruneWorker to park at 0 Hz after draining graveyard")
+		}
+		time.Sleep(time.Millisecond)
+	}
+}

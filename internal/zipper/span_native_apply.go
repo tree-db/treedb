@@ -776,6 +776,9 @@ func (z *Zipper) applySpanNativeWithPrepared(rootID uint64, ops []batch.Entry, p
 	if workers <= 0 {
 		workers = 1
 	}
+	if poolMax := workerPool.MaxWorkers(); poolMax > 0 && workers > poolMax {
+		workers = poolMax
+	}
 	if spanCount == 1 && workers > 1 && !prepared.Maintenance && (z.outputPageLimit == nil || z.outputPageLimit.max == 0) && len(ops) >= spanNativeSingleSpanParallelMinOps {
 		if res, handled, err := z.applySpanNativeSingleSpanParallel(rootID, ops, prepared, opts, workers, workerPool, applyStart, coordinatorScratch); handled {
 			return res, true, err

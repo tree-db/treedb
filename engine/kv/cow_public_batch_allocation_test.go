@@ -13,7 +13,13 @@ import (
 func TestCOWPublicCommandBatchOwnedStagingAndWrapperAdmission(t *testing.T) {
 	for _, profile := range []Profile{ProfileCommandWALDurable, ProfileCommandWALRelaxed} {
 		t.Run(string(profile), func(t *testing.T) {
-			database, _, _ := cowPublicContractOpen(t, profile)
+			database, _, _ := cowPublicContractOpen(t, profile, func(o *Options) {
+				o.BackgroundCheckpointInterval = -1
+				o.BackgroundCheckpointIdleDuration = -1
+				o.BackgroundIndexVacuumInterval = -1
+				o.BackgroundStorageCompactionInterval = -1
+				o.DisableBackgroundPrune = true
+			})
 			before := database.cached.COWMemoryStats()
 			command := database.NewBatch().(*commandWALPublicBatch)
 			if !command.isCOW() || command.cowState.lease == nil || !command.payloadBypass || command.commandWALPublicOrdinaryState != nil {

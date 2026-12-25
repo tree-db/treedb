@@ -2,6 +2,7 @@ package collections
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"runtime"
@@ -303,7 +304,7 @@ func TestBgStorageMaintain_ConcurrentBulkInsertAndPeriodicMerge_BoundedEvacuatio
 					if ctx.Err() != nil {
 						return
 					}
-					if isBenignCollectionAutoMaintainError(err) {
+					if errors.Is(err, errStorageMaintenanceBudgetYield) || isBenignCollectionAutoMaintainError(err) {
 						time.Sleep(5 * time.Millisecond)
 						continue
 					}

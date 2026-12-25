@@ -1065,14 +1065,16 @@ type rewriteCandidate struct {
 }
 
 type collectionRewriteRootState struct {
-	descriptorKey     []byte
-	descriptorAliases [][]byte
-	rootID            uint64
-	inspectedRootID   uint64
-	systemRoot        uint64
-	systemEpoch       uint64
-	systemEpochSet    bool
-	storagePolicy     OrderedRootStoragePolicy
+	descriptorKey          []byte
+	descriptorAliases      [][]byte
+	rootID                 uint64
+	inspectedRootID        uint64
+	systemRoot             uint64
+	systemEpoch            uint64
+	systemEpochSet         bool
+	storagePolicy          OrderedRootStoragePolicy
+	zeroOuterLeafRefs      bool
+	zeroOuterLeafRefsKnown bool
 }
 
 type rewriteSourceSelectionStats struct {
@@ -7098,32 +7100,40 @@ func (db *DB) valueLogRewriteOnlineOnceWithOwner(ctx context.Context, opts Value
 			descriptorAliases = valueLogRewriteCollectionRootDescriptorAliasMap(descriptors)
 			descriptorsLoaded = true
 		}
-		var storagePolicy OrderedRootStoragePolicy
+		var (
+			storagePolicy          OrderedRootStoragePolicy
+			zeroOuterLeafRefs      bool
+			zeroOuterLeafRefsKnown bool
+		)
 		if cachedUseLeafLog, ok := cachedRootUsesLeafLog[root.rootID]; ok {
 			if cachedUseLeafLog {
 				storagePolicy = OrderedRootStorageValueLogLeaves
+				zeroOuterLeafRefsKnown = true
 			} else {
 				storagePolicy = OrderedRootStoragePagerLeaves
 			}
 		} else {
 			var err error
-			storagePolicy, err = valueLogRewriteCollectionRootStoragePolicy(snap.idx.pager, root.rootID)
+			storagePolicy, zeroOuterLeafRefs, err = valueLogRewriteInspectCollectionRootStorage(snap.idx.pager, root.rootID)
 			if err != nil {
 				return nil, fmt.Errorf("vlog-rewrite: inspect collection root %q storage: %w", string(root.descriptorKey), err)
 			}
+			zeroOuterLeafRefsKnown = true
 		}
 		aliases := cloneCollectionRootDescriptorAliases(descriptorAliases[root.rootID])
 		if len(aliases) == 0 && len(root.descriptorKey) > 0 {
 			aliases = append(aliases, append([]byte(nil), root.descriptorKey...))
 		}
 		return &collectionRewriteRootState{
-			descriptorKey:     append([]byte(nil), root.descriptorKey...),
-			descriptorAliases: aliases,
-			rootID:            root.rootID,
-			inspectedRootID:   root.rootID,
-			systemRoot:        snap.state.SystemRootPageID,
-			systemEpochSet:    !deferPublishForSegmentReduction,
-			storagePolicy:     storagePolicy,
+			descriptorKey:          append([]byte(nil), root.descriptorKey...),
+			descriptorAliases:      aliases,
+			rootID:                 root.rootID,
+			inspectedRootID:        root.rootID,
+			systemRoot:             snap.state.SystemRootPageID,
+			systemEpochSet:         !deferPublishForSegmentReduction,
+			storagePolicy:          storagePolicy,
+			zeroOuterLeafRefs:      zeroOuterLeafRefs,
+			zeroOuterLeafRefsKnown: zeroOuterLeafRefsKnown,
 		}, nil
 	}
 
@@ -8675,8 +8685,13 @@ func (db *DB) applyRewriteSwapBatchToSystemRootWithOwner(swaps []rewriteSwap, sy
 			releaseValueLogRefDelta(vlogRefDelta)
 		}
 	}()
-	if vlogRefDelta != nil && vlogRefDelta.leafPtrsExact {
-		vlogRefDelta.leafPtrsOrderedGroupVerified = true
+	if vlogRefDelta != nil {
+		if !systemOpts.outerLeavesInValueLog && db.indexSystemLeavesInPager {
+			vlogRefDelta.setExactNoopLeafPtrs(idx.id, systemRoot, newSystemRoot)
+		}
+		if vlogRefDelta.leafPtrsExact {
+			vlogRefDelta.leafPtrsOrderedGroupVerified = true
+		}
 	}
 	if err := db.prepareRewriteOuterLeafDependencyReuse(vlogRefDelta, systemOpts.outerLeavesInValueLog || db.indexOuterLeavesInValueLog); err != nil {
 		if freeErr := tracker.FreeAll(); freeErr != nil {
@@ -8786,11 +8801,13 @@ func (db *DB) applyRewriteSwapBatchToCollectionRootWithOwner(target *collectionR
 	}
 	collectionRoot := target.rootID
 	if target.storagePolicy == OrderedRootStorageDefault || target.inspectedRootID != collectionRoot {
-		currentStoragePolicy, err := valueLogRewriteCollectionRootStoragePolicy(idx.pager, collectionRoot)
+		currentStoragePolicy, zeroOuterLeafRefs, err := valueLogRewriteInspectCollectionRootStorage(idx.pager, collectionRoot)
 		if err != nil {
 			return fmt.Errorf("vlog-rewrite: inspect current collection root %q storage: %w", string(target.descriptorKey), err)
 		}
 		target.storagePolicy = currentStoragePolicy
+		target.zeroOuterLeafRefs = zeroOuterLeafRefs
+		target.zeroOuterLeafRefsKnown = true
 		target.inspectedRootID = collectionRoot
 	}
 	rootOpts, err := db.orderedRootPublishOptionsForPolicy(target.storagePolicy)
@@ -8865,6 +8882,17 @@ func (db *DB) applyRewriteSwapBatchToCollectionRootWithOwner(target *collectionR
 	systemDelta.Freeze()
 	systemIter := systemDelta.NewIterator(nil, nil)
 	systemOpts := systemRootOrderedPublishOptions(db)
+	if vlogRefDelta != nil && !rootOpts.outerLeavesInValueLog && db.indexOuterLeavesInValueLog {
+		if !target.zeroOuterLeafRefsKnown {
+			if _, zeroOuter, inspectErr := valueLogRewriteInspectCollectionRootStorageNoHook(idx.pager, collectionRoot); inspectErr == nil {
+				target.zeroOuterLeafRefs = zeroOuter
+				target.zeroOuterLeafRefsKnown = true
+			}
+		}
+		if target.zeroOuterLeafRefsKnown && target.zeroOuterLeafRefs {
+			vlogRefDelta.setExactNoopLeafPtrs(idx.id, collectionRoot, newCollectionRoot)
+		}
+	}
 	trackSysLeafPtrs := vlogRefDelta != nil && vlogRefDelta.leafPtrsExact && systemOpts.outerLeavesInValueLog
 	newSystemRoot, systemRetired, systemMetrics, systemTouched, systemRefDelta, err := db.publishOrderedRootDeltaIteratorWithValueLogRefsAndAllocator(systemRoot, systemIter, systemOpts, 0, trackSysLeafPtrs, false, tracker)
 	if err != nil {
@@ -8991,7 +9019,29 @@ func (db *DB) applyRewriteSwapsToRootLocked(idx *indexGen, state *DBState, rootI
 }
 
 func (db *DB) canTrackRewriteValueLogRefDelta(baseSeq uint64, outerLeavesInValueLog bool) bool {
-	return db != nil && db.valueLogRefTracker != nil && db.canTrackValueLogRefs(baseSeq)
+	if db == nil {
+		return false
+	}
+	if db.valueLogRefTracker != nil && db.canTrackValueLogRefs(baseSeq) {
+		return true
+	}
+	if l := db.existingLeafGenerationLedger(); l != nil {
+		if l.seedScanActive.Load() > 0 {
+			return true
+		}
+		l.mu.RLock()
+		active := l.valid
+		l.mu.RUnlock()
+		if active {
+			return true
+		}
+	}
+	if l := db.existingValueLogSegmentLedger(); l != nil {
+		if l.seedScanActive.Load() > 0 || l.isValid() {
+			return true
+		}
+	}
+	return false
 }
 
 func (db *DB) prepareRewriteOuterLeafDependencyReuse(delta *valueLogRefDelta, outerLeavesTouched bool) error {
@@ -9408,6 +9458,7 @@ func (db *DB) applyRewriteSwapBatchOptimisticWithOwner(swaps []rewriteSwap, sync
 
 	entries := b.SortedEntries()
 	if len(entries) == 0 {
+		releaseValueLogRefDelta(rewriteDelta)
 		return true, nil
 	}
 	noteRewriteSwapTouchedSegments(b, swaps)
@@ -9608,6 +9659,7 @@ func (db *DB) applyRewriteSwapBatchSerializedWithOwner(swaps []rewriteSwap, sync
 
 	entries := b.SortedEntries()
 	if len(entries) == 0 {
+		releaseValueLogRefDelta(rewriteDelta)
 		return nil
 	}
 	noteRewriteSwapTouchedSegments(b, swaps)
@@ -10543,16 +10595,97 @@ func valueLogRewriteCollectionRootUsesLeafLog(oldPager *pager.Pager, rootID uint
 	return treeUsesAllOuterLeafRefs(oldPager, rootID)
 }
 
-func valueLogRewriteCollectionRootStoragePolicy(oldPager *pager.Pager, rootID uint64) (OrderedRootStoragePolicy, error) {
-	runValueLogRewriteInspectRootStorageHook(rootID)
-	useLeafLog, err := valueLogRewriteCollectionRootUsesLeafLog(oldPager, rootID)
+func treeInspectOuterLeafRefsWalk(p *pager.Pager, id uint64) (allOuter bool, anyOuter bool, hasPrimaryDir bool, err error) {
+	data, err := p.Get(id)
 	if err != nil {
-		return OrderedRootStorageDefault, err
+		return false, false, false, err
 	}
-	if useLeafLog {
-		return OrderedRootStorageValueLogLeaves, nil
+	n := node.NewNodeView(data)
+	switch n.Type() {
+	case page.PageTypeInternal:
+		if n.Count() == 0 {
+			return true, false, false, nil
+		}
+		if n.InternalLeafLogRefsEnabled() {
+			if err := n.ValidateInternalLeafLogRefs(); err != nil {
+				return false, false, false, err
+			}
+			return true, true, false, nil
+		}
+		it, err := n.NewInternalChildIter()
+		if err != nil {
+			return false, false, false, err
+		}
+		allOuter = true
+		for {
+			childID, ok, err := it.Next()
+			if err != nil {
+				return false, false, false, err
+			}
+			if !ok {
+				return allOuter, anyOuter, hasPrimaryDir, nil
+			}
+			childAll, childAny, childPrimary, err := treeInspectOuterLeafRefsWalk(p, childID)
+			if err != nil {
+				return false, false, false, err
+			}
+			if !childAll {
+				allOuter = false
+			}
+			if childAny {
+				anyOuter = true
+			}
+			if childPrimary {
+				hasPrimaryDir = true
+			}
+			// Short-circuit once we know the tree is either mixed (both outer
+			// and pager leaves) or contains a primary directory: neither
+			// all-outer nor zero-outer can hold.
+			if hasPrimaryDir || (!allOuter && anyOuter) {
+				return false, anyOuter, hasPrimaryDir, nil
+			}
+		}
+	case page.PageTypePrimaryDirectory:
+		if _, err := node.DecodePrimaryDirectory(data); err != nil {
+			return false, false, false, err
+		}
+		return false, false, true, nil
+	case page.PageTypeLeaf:
+		return false, false, false, nil
+	default:
+		return false, false, false, fmt.Errorf("vlog-rewrite: unexpected page type %d at page %d", n.Type(), id)
 	}
-	return OrderedRootStoragePagerLeaves, nil
+}
+
+func valueLogRewriteInspectCollectionRootStorageNoHook(oldPager *pager.Pager, rootID uint64) (OrderedRootStoragePolicy, bool, error) {
+	if rootID == 0 {
+		return OrderedRootStoragePagerLeaves, true, nil
+	}
+	if oldPager == nil {
+		return OrderedRootStorageDefault, false, errors.New("vacuum: missing pager")
+	}
+	allOuter, anyOuter, hasPrimaryDir, err := treeInspectOuterLeafRefsWalk(oldPager, rootID)
+	if err != nil {
+		return OrderedRootStorageDefault, false, err
+	}
+	if allOuter && anyOuter && !hasPrimaryDir {
+		return OrderedRootStorageValueLogLeaves, false, nil
+	}
+	// Only affirmatively certify zero outer leaf refs when no ChildRefLeafLog
+	// internal page and no PrimaryDirectory exists anywhere in the tree. Mixed
+	// pager+outer-leaf trees return zeroOuterLeafRefs=false so ledger tracking
+	// fails closed instead of stamping an unsound no-op leaf-ptr delta.
+	return OrderedRootStoragePagerLeaves, !anyOuter && !hasPrimaryDir, nil
+}
+
+func valueLogRewriteInspectCollectionRootStorage(oldPager *pager.Pager, rootID uint64) (OrderedRootStoragePolicy, bool, error) {
+	runValueLogRewriteInspectRootStorageHook(rootID)
+	return valueLogRewriteInspectCollectionRootStorageNoHook(oldPager, rootID)
+}
+
+func valueLogRewriteCollectionRootStoragePolicy(oldPager *pager.Pager, rootID uint64) (OrderedRootStoragePolicy, error) {
+	policy, _, err := valueLogRewriteInspectCollectionRootStorage(oldPager, rootID)
+	return policy, err
 }
 
 type rewriteCreatedSegment struct {

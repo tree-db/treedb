@@ -169,7 +169,10 @@ type dictStoreStager interface {
 	FlushStagedOps(sync bool) error
 }
 
-const valueLogDictStagedIdleFlushDelay = 150 * time.Millisecond
+const (
+	valueLogDictStagedIdleFlushDelay = 150 * time.Millisecond
+	valueLogDictPublishRetryDelay    = 500 * time.Millisecond
+)
 
 func (db *DB) valueLogDictTrainingEnabled() bool {
 	// Dict training is enabled when TrainBytes > 0. caching.Open defaults this
@@ -943,6 +946,9 @@ func (db *DB) CollectValueLogDictSamples(values [][]byte) {
 	if !db.valueLogDictShouldTrainClass(vlogDictClassSingleValue) || db.valueLogDictIncompressibleHoldRemaining.Load() > 0 {
 		return
 	}
+	if db.valueLogDictTrainerForClass(vlogDictClassSingleValue) == nil {
+		db.ensureValueLogDictTrainer()
+	}
 	db.valueLogDictTrainerMu.RLock()
 	defer db.valueLogDictTrainerMu.RUnlock()
 	if db.valueLogDictQuiesced.Load() {
@@ -1013,12 +1019,16 @@ func (db *DB) valueLogDictCollectSamplesForClass(records []valuelog.Record, clas
 	if db == nil || db.valueLogDictQuiesced.Load() {
 		return
 	}
-	tr := db.valueLogDictTrainerForClass(class)
-	if tr == nil {
-		return
-	}
 	if !db.valueLogDictShouldTrainClass(class) {
 		return
+	}
+	tr := db.valueLogDictTrainerForClass(class)
+	if tr == nil {
+		db.ensureValueLogDictTrainer()
+		tr = db.valueLogDictTrainerForClass(class)
+		if tr == nil {
+			return
+		}
 	}
 	outerLeafTraining := class == vlogDictClassOuterLeaf
 	if !outerLeafTraining && db.valueLogDictIncompressibleHoldRemaining.Load() > 0 {
@@ -1160,12 +1170,16 @@ func (db *DB) valueLogDictCollectSampleForClass(value []byte, class vlogDictClas
 	if db == nil || db.valueLogDictQuiesced.Load() {
 		return
 	}
-	tr := db.valueLogDictTrainerForClass(class)
-	if tr == nil {
-		return
-	}
 	if !db.valueLogDictShouldTrainClass(class) {
 		return
+	}
+	tr := db.valueLogDictTrainerForClass(class)
+	if tr == nil {
+		db.ensureValueLogDictTrainer()
+		tr = db.valueLogDictTrainerForClass(class)
+		if tr == nil {
+			return
+		}
 	}
 	if db.isNestedAlreadyEncodedValue(value) {
 		return
@@ -1207,12 +1221,12 @@ func (db *DB) valueLogDictCollectSampleForClass(value []byte, class vlogDictClas
 }
 
 func (db *DB) ensureValueLogDictTrainer() {
-	if db == nil || db.valueLogDictQuiesced.Load() || !db.valueLogDictTrainingEnabled() {
+	if db == nil || db.closing.Load() || db.valueLogDictQuiesced.Load() || !db.valueLogDictTrainingEnabled() {
 		return
 	}
 	db.valueLogDictTrainerMu.Lock()
 	defer db.valueLogDictTrainerMu.Unlock()
-	if db.valueLogDictQuiesced.Load() {
+	if db.valueLogDictTrainerClosed || db.closing.Load() || db.valueLogDictQuiesced.Load() {
 		return
 	}
 	if db.valueLogDictTrainerByClass[vlogDictClassSingleValue] != nil {
@@ -1333,8 +1347,10 @@ func (db *DB) ensureValueLogDictTrainer() {
 		MetricsEnabled: false,
 	})
 	db.valueLogDictMetrics.SetSlab(1)
-	db.wg.Add(1)
-	go db.valueLogDictLoop()
+	if db.closeCh != nil {
+		db.wg.Add(1)
+		go db.valueLogDictLoop()
+	}
 }
 
 // QuiesceValueLogDictTraining permanently stops dictionary training and
@@ -1446,8 +1462,6 @@ func intSlicesEqual(a, b []int) bool {
 
 func (db *DB) valueLogDictLoop() {
 	defer db.wg.Done()
-	ticker := time.NewTicker(500 * time.Millisecond)
-	defer ticker.Stop()
 	var idleTimer *time.Timer
 	var idleC <-chan time.Time
 	stopIdleTimer := func() {
@@ -1464,6 +1478,44 @@ func (db *DB) valueLogDictLoop() {
 		idleC = nil
 	}
 	defer stopIdleTimer()
+
+	var retryTimer *time.Timer
+	var retryC <-chan time.Time
+	stopRetryTimer := func() {
+		if retryTimer == nil {
+			return
+		}
+		if !retryTimer.Stop() {
+			select {
+			case <-retryTimer.C:
+			default:
+			}
+		}
+		retryTimer = nil
+		retryC = nil
+	}
+	defer stopRetryTimer()
+
+	armRetryTimerIfPending := func(pending bool) {
+		if !pending || db.closing.Load() || db.valueLogDictQuiesced.Load() {
+			stopRetryTimer()
+			return
+		}
+		if retryTimer == nil {
+			retryTimer = time.NewTimer(valueLogDictPublishRetryDelay)
+			retryC = retryTimer.C
+		} else if retryC == nil {
+			if !retryTimer.Stop() {
+				select {
+				case <-retryTimer.C:
+				default:
+				}
+			}
+			retryTimer.Reset(valueLogDictPublishRetryDelay)
+			retryC = retryTimer.C
+		}
+	}
+
 	armIdleTimerIfStaged := func() {
 		db.valueLogDictTrainerMu.RLock()
 		store := db.dictStore
@@ -1508,21 +1560,26 @@ func (db *DB) valueLogDictLoop() {
 		}
 	}
 
+	armIdleTimerIfStaged()
+	armRetryTimerIfPending(db.valueLogDictPublishRetryNeed.Load())
 	for {
 		select {
 		case <-db.closeCh:
 			return
-		case <-ticker.C:
 		case <-db.valueLogDictKickCh:
+		case <-retryC:
+			retryC = nil
 		case <-idleC:
 			idleTimer = nil
 			idleC = nil
 		}
+		db.valueLogDictPublishRetryNeed.Store(false)
 		db.applyValueLogDictProfileForClass(vlogDictClassSingleValue)
 		if db.dictClassMode() == vlogDictClassModeSplitOuterLeaf {
 			db.applyValueLogDictProfileForClass(vlogDictClassOuterLeaf)
 		}
 		armIdleTimerIfStaged()
+		armRetryTimerIfPending(db.valueLogDictPublishRetryNeed.Load())
 	}
 }
 
@@ -1639,6 +1696,7 @@ func (db *DB) applyValueLogDictProfileForClass(class vlogDictClass) {
 				db.valueLogDictStagedKByClass[class].Store(uint32(selectedK))
 				if err := stager.StageSetK(ctx, dictID, selectedK, applyKLocal); err != nil {
 					db.valueLogDictStagedKByClass[class].CompareAndSwap(uint32(selectedK), 0)
+					db.valueLogDictPublishRetryNeed.Store(true)
 					db.reportValueLogDictPublishError(err)
 					return
 				}
@@ -1646,6 +1704,7 @@ func (db *DB) applyValueLogDictProfileForClass(class vlogDictClass) {
 				return
 			}
 			if err := ks.SetK(ctx, dictID, selectedK); err != nil {
+				db.valueLogDictPublishRetryNeed.Store(true)
 				db.reportValueLogDictPublishError(err)
 				return
 			}
@@ -1773,6 +1832,7 @@ func (db *DB) applyValueLogDictProfileForClass(class vlogDictClass) {
 		stagedID, err := stager.StagePublishDict(ctx, profile.Dict, publishK, targetClass, alsoSetGlobal, activatePublished)
 		if err != nil {
 			db.valueLogDictStagedHashByClass[class].CompareAndSwap(profile.DictHash, 0)
+			db.valueLogDictPublishRetryNeed.Store(true)
 			db.reportValueLogDictPublishError(err)
 			return
 		}
@@ -1789,12 +1849,14 @@ func (db *DB) applyValueLogDictProfileForClass(class vlogDictClass) {
 	if publisher, ok := store.(dictStorePublisher); ok {
 		dictID, err = publisher.PublishDict(ctx, profile.Dict, publishK, targetClass, alsoSetGlobal)
 		if err != nil {
+			db.valueLogDictPublishRetryNeed.Store(true)
 			db.reportValueLogDictPublishError(err)
 			return
 		}
 	} else {
 		dictID, err = writer.PutDictBytes(ctx, profile.Dict)
 		if err != nil {
+			db.valueLogDictPublishRetryNeed.Store(true)
 			db.reportValueLogDictPublishError(err)
 			return
 		}
@@ -1803,6 +1865,7 @@ func (db *DB) applyValueLogDictProfileForClass(class vlogDictClass) {
 		// current so a later publisher pass can retry the complete operation.
 		if ks, ok := store.(dictStoreK); ok {
 			if err := ks.SetK(ctx, dictID, selectedK); err != nil {
+				db.valueLogDictPublishRetryNeed.Store(true)
 				db.reportValueLogDictPublishError(err)
 				return
 			}
@@ -1812,6 +1875,7 @@ func (db *DB) applyValueLogDictProfileForClass(class vlogDictClass) {
 			_, hasClassReader := store.(dictStoreCurrentByClass)
 			if hasClassWriter && hasClassReader {
 				if err := byClassWriter.SetCurrentForClass(ctx, vlogDictClassSuffix(class), dictID); err != nil {
+					db.valueLogDictPublishRetryNeed.Store(true)
 					db.reportValueLogDictPublishError(err)
 					return
 				}
@@ -1819,18 +1883,21 @@ func (db *DB) applyValueLogDictProfileForClass(class vlogDictClass) {
 					// Keep legacy global current in sync for mode switches/reopen paths
 					// that read only the global marker.
 					if err := writer.SetCurrent(ctx, dictID); err != nil {
+						db.valueLogDictPublishRetryNeed.Store(true)
 						db.reportValueLogDictPublishError(err)
 						return
 					}
 					publishedViaGlobalCurrent = true
 				}
 			} else if err := writer.SetCurrent(ctx, dictID); err != nil {
+				db.valueLogDictPublishRetryNeed.Store(true)
 				db.reportValueLogDictPublishError(err)
 				return
 			} else {
 				publishedViaGlobalCurrent = true
 			}
 		} else if err := writer.SetCurrent(ctx, dictID); err != nil {
+			db.valueLogDictPublishRetryNeed.Store(true)
 			db.reportValueLogDictPublishError(err)
 			return
 		} else {

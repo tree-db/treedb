@@ -1058,3 +1058,104 @@ func TestFlushPendingValueLogLanesParallelMultiLaneFlushAndSync(t *testing.T) {
 		}
 	}
 }
+
+func TestPrepareAppendFramesRespawnsIdleScaledDownWorkersOverLargeBatch(t *testing.T) {
+	savedIdle := vlogDictPrepareIdleTimeout
+	vlogDictPrepareIdleTimeout = 20 * time.Millisecond
+	defer func() { vlogDictPrepareIdleTimeout = savedIdle }()
+
+	dir := t.TempDir()
+	backend, err := backenddb.Open(backenddb.Options{Dir: dir, Durability: backenddb.DurabilityDurable})
+	if err != nil {
+		t.Fatalf("backend Open: %v", err)
+	}
+	db, err := Open(dir, backend, Options{
+		JournalLanes:                       1,
+		ValueLogCompression:                uint8(vlogCompressionBlock),
+		ValueLogBlockTargetCompressedBytes: 128,
+		ValueLogGenerationPolicy:           uint8(backenddb.ValueLogGenerationOff),
+	})
+	if err != nil {
+		_ = backend.Close()
+		t.Fatalf("cache Open: %v", err)
+	}
+	defer func() {
+		_ = db.Close()
+		_ = backend.Close()
+	}()
+
+	l := &db.lanes[0]
+	l.vlogPrepMu.Lock()
+	l.vlogPrepMaxWorkers = 4
+	l.vlogPrepMu.Unlock()
+
+	// Seed initial workers via ensureVlogDictPrepWorkers, then let them scale down to 0 on idle timeout.
+	if ch := db.ensureVlogDictPrepWorkers(l, 2); ch == nil {
+		t.Fatal("expected non-nil vlogPrepCh")
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		l.vlogPrepMu.Lock()
+		w := l.vlogPrepWorkers
+		l.vlogPrepMu.Unlock()
+		if w == 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("vlogPrepWorkers=%d did not scale down to 0 after idle timeout", w)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	// Submit > vlogDictPrepBuffer (1024) frames while vlogPrepWorkers == 0;
+	// prepareAppendFramesWithOptions must respawn workers mid-loop without blocking.
+	const frameCount = vlogDictPrepBuffer + 256
+	records := make([]valuelog.Record, frameCount)
+	payload := bytes.Repeat([]byte("frame-payload-"), 16)
+	rawBytes := 0
+	for i := range records {
+		records[i] = valuelog.Record{RID: uint64(i + 1), Value: payload}
+		rawBytes += len(payload)
+	}
+
+	done := make(chan struct{})
+	var (
+		prepared []preparedDictFrame
+		prepErr  error
+	)
+	go func() {
+		defer close(done)
+		prepared, _, prepErr = db.prepareAppendFramesWithOptions(
+			l,
+			0,
+			nil,
+			records,
+			1, // k=1 => 1,280 frames > vlogDictPrepBuffer (1,024)
+			0,
+			rawBytes,
+			vlogWriteBlock,
+			false,
+			valuelog.BlockCodecLZ4,
+			0,
+			0,
+			0,
+			time.Time{},
+			true,
+			true,
+		)
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("prepareAppendFramesWithOptions deadlocked with >1024 frames after worker idle scale-down")
+	}
+	if prepErr != nil {
+		t.Fatalf("prepareAppendFramesWithOptions error: %v", prepErr)
+	}
+	if len(prepared) != frameCount {
+		t.Fatalf("prepared frames=%d want %d", len(prepared), frameCount)
+	}
+	releasePreparedDictFrames(prepared)
+	putVlogPreparedFrames(prepared)
+}

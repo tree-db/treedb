@@ -153,175 +153,577 @@ func cowCopyKeyBytes(arena []byte, off int, src []byte) string {
 	return bytesToStringNoCopy(dst)
 }
 
+const cowZeroOverheadChunkMax = uint64(unsafe.Sizeof(uintptr(0))) * uint64(unsafe.Sizeof(uintptr(0))) * 8
+
+func cowFreeArenaSlack(used, charge uint64) uint64 {
+	if charge > 32768 {
+		if charge > used {
+			return charge - used
+		}
+		return 0
+	}
+	if charge == 32768 {
+		if used < 32752 {
+			return 32752 - used
+		}
+		return 0
+	}
+	if charge > cowZeroOverheadChunkMax {
+		if charge > 16 && used < charge-16 {
+			return (charge - 16) - used
+		}
+		return 0
+	}
+	if charge > used {
+		return charge - used
+	}
+	return 0
+}
+
+// cowBulkChunkCursor packs a sequential stream of entry keys (forValues=false)
+// or encoded values (forValues=true) into page-aligned (>=32KiB), medium
+// power-of-2, and zero-overhead <=cowZeroOverheadChunkMax arenas without any
+// auxiliary slice allocation. Every allocation satisfies
+// sum(cowAllocation(alloc)) <= initialBudget whenever initialBudget >= perItemAdmitted
+// (and <= perItemAdmitted otherwise).
+type cowBulkChunkCursor struct {
+	entries     []COWMutation
+	forValues   bool
+	chunkEnd    int
+	curArena    []byte
+	curOff      int
+	remBytes    uint64
+	remAdmitted uint64
+	budgetCap   uint64
+	spent       uint64
+}
+
+func (c *cowBulkChunkCursor) itemSize(i int) uint64 {
+	e := &c.entries[i]
+	if !c.forValues {
+		return uint64(len(e.Key))
+	}
+	if _, isConst := cowIsEmptyConstantValue(*e); isConst {
+		return 0
+	}
+	return uint64(cowValueMetadataBytes + len(e.Value))
+}
+
+func (c *cowBulkChunkCursor) slack() uint64 {
+	if c.budgetCap > c.remAdmitted {
+		return c.budgetCap - c.remAdmitted
+	}
+	return 0
+}
+
+func (c *cowBulkChunkCursor) fits(charge, cAdmitted uint64) bool {
+	return charge <= cAdmitted || charge-cAdmitted <= c.slack()
+}
+
+func (c *cowBulkChunkCursor) commitChunk(end int, cBytes, cAdmitted, charge uint64) bool {
+	c.curArena = make([]byte, cBytes)
+	c.curOff = 0
+	c.chunkEnd = end
+	c.remBytes -= cBytes
+	c.remAdmitted -= cAdmitted
+	c.spent += charge
+	if charge <= c.budgetCap {
+		c.budgetCap -= charge
+	} else {
+		c.budgetCap = 0
+	}
+	return true
+}
+
+func (c *cowBulkChunkCursor) refill(start int) bool {
+	maxInt := int(^uint(0) >> 1)
+
+	// 1. Single arena for all remaining items when it fits within remaining
+	// per-item admission plus accumulated slack.
+	if len(c.entries)-start > 1 && c.remBytes > 0 && c.remBytes <= uint64(maxInt) {
+		if charge := cowAllocation(c.remBytes); c.fits(charge, c.remAdmitted) {
+			return c.commitChunk(len(c.entries), c.remBytes, c.remAdmitted, charge)
+		}
+	}
+
+	// 2. Page-aligned large slab (>= 32 KiB, multiple of 8 KiB) stepping back
+	// out of the (32752, 32768) +16 GC-header cliff.
+	if c.remBytes >= 32768 && c.budgetCap >= 32768 {
+		slab := c.remBytes &^ 8191
+		if capSlab := c.budgetCap &^ 8191; capSlab < slab {
+			slab = capSlab
+		}
+		if slab > uint64(maxInt) {
+			slab = uint64(maxInt) &^ 8191
+		}
+		if slab >= 32768 {
+			var cBytes, cAdmitted uint64
+			nonZero := 0
+			end := start
+			for end < len(c.entries) {
+				s := c.itemSize(end)
+				if cBytes+s > slab {
+					break
+				}
+				cBytes += s
+				if s > 0 {
+					cAdmitted += cowAllocation(s)
+					nonZero++
+				}
+				end++
+			}
+			for end > start+1 && cBytes > 32752 && cBytes < 32768 {
+				end--
+				s := c.itemSize(end)
+				cBytes -= s
+				if s > 0 {
+					cAdmitted -= cowAllocation(s)
+					nonZero--
+				}
+			}
+			if nonZero > 1 && cBytes > 0 {
+				if charge := cowAllocation(cBytes); c.fits(charge, cAdmitted) {
+					return c.commitChunk(end, cBytes, cAdmitted, charge)
+				}
+			}
+		}
+	}
+
+	// 3. Medium power-of-2 chunks (cowZeroOverheadChunkMax < target <= 32752)
+	// whenever slack or per-item rounding absorbs the +16 GC header overhead.
+	if c.remBytes > cowZeroOverheadChunkMax && (c.slack() >= 16 || c.remAdmitted > c.remBytes) {
+		var target uint64
+		if c.remBytes >= 32752 {
+			target = 32752
+		} else {
+			pow2 := uint64(1) << (bits.Len64(c.remBytes+16) - 1)
+			if pow2 > 32768 {
+				pow2 = 32768
+			}
+			if pow2 > 16 && pow2-16 > cowZeroOverheadChunkMax {
+				target = pow2 - 16
+			}
+		}
+		for target > cowZeroOverheadChunkMax {
+			var cBytes, cAdmitted uint64
+			nonZero := 0
+			end := start
+			for end < len(c.entries) {
+				s := c.itemSize(end)
+				if cBytes+s > target {
+					break
+				}
+				cBytes += s
+				if s > 0 {
+					cAdmitted += cowAllocation(s)
+					nonZero++
+				}
+				end++
+			}
+			if nonZero > 1 && cBytes > 0 {
+				if charge := cowAllocation(cBytes); c.fits(charge, cAdmitted) {
+					return c.commitChunk(end, cBytes, cAdmitted, charge)
+				}
+			}
+			nextPow2 := (target + 16) >> 1
+			if nextPow2 <= 16 || nextPow2-16 <= cowZeroOverheadChunkMax {
+				break
+			}
+			target = nextPow2 - 16
+		}
+	}
+
+	// 4. Zero-overhead small chunks (<= cowZeroOverheadChunkMax), stepping down
+	// to the largest power of 2 < cBytes on partial tails so we pack in O(log)
+	// chunks instead of falling back to per-item heap allocations.
+	var cBytes, cAdmitted uint64
+	nonZero := 0
+	end := start
+	for end < len(c.entries) {
+		s := c.itemSize(end)
+		if cBytes+s > cowZeroOverheadChunkMax {
+			break
+		}
+		cBytes += s
+		if s > 0 {
+			cAdmitted += cowAllocation(s)
+			nonZero++
+		}
+		end++
+	}
+	if nonZero > 1 && cBytes > 0 {
+		charge := cowAllocation(cBytes)
+		if c.fits(charge, cAdmitted) {
+			return c.commitChunk(end, cBytes, cAdmitted, charge)
+		}
+		pow2 := uint64(1) << (bits.Len64(cBytes) - 1)
+		for end > start+1 && cBytes > pow2 {
+			end--
+			s := c.itemSize(end)
+			cBytes -= s
+			if s > 0 {
+				cAdmitted -= cowAllocation(s)
+				nonZero--
+			}
+		}
+		if nonZero > 1 && cBytes > 0 {
+			if charge = cowAllocation(cBytes); c.fits(charge, cAdmitted) {
+				return c.commitChunk(end, cBytes, cAdmitted, charge)
+			}
+		}
+	}
+
+	// Single-item fallback (e.g. item > cowZeroOverheadChunkMax or final item).
+	s := c.itemSize(start)
+	itemCharge := cowAllocation(s)
+	c.remBytes -= s
+	c.remAdmitted -= itemCharge
+	c.spent += itemCharge
+	if itemCharge <= c.budgetCap {
+		c.budgetCap -= itemCharge
+	} else {
+		c.budgetCap = 0
+	}
+	c.curArena = nil
+	c.curOff = 0
+	c.chunkEnd = start
+	return false
+}
+
+func (c *cowBulkChunkCursor) nextKey(idx int, key []byte) string {
+	if len(key) == 0 {
+		return ""
+	}
+	if idx >= c.chunkEnd {
+		if !c.refill(idx) {
+			return string(key)
+		}
+	}
+	ownedKey := cowCopyKeyBytes(c.curArena, c.curOff, key)
+	c.curOff += len(key)
+	return ownedKey
+}
+
+func (c *cowBulkChunkCursor) nextVal(idx int, e COWMutation) cowValue {
+	if v, isConst := cowIsEmptyConstantValue(e); isConst {
+		return v
+	}
+	if idx >= c.chunkEnd {
+		if !c.refill(idx) {
+			return cowEncodeValue(e)
+		}
+	}
+	val, nextOff := cowEncodeValueInto(c.curArena, c.curOff, e)
+	c.curOff = nextOff
+	return val
+}
+
 // cowPackChunkedKeysEmptyInline encodes entries whose values are all
 // cowEmptyInlineValue into runEntries using page-aligned (>=32KiB) and
-// zero-overhead <=512B key arenas so total cowAllocation(chunk) never exceeds
+// chunked key arenas so total cowAllocation(chunk) never exceeds
 // min(perKeyAdmitted, keyBudget).
 func cowPackChunkedKeysEmptyInline(entries []COWMutation, runEntries []cowDeltaEntry, totalKeyBytes, perKeyAdmitted, keyBudget uint64) {
 	limit := perKeyAdmitted
 	if keyBudget < limit {
 		limit = keyBudget
 	}
-	start := 0
-	if totalKeyBytes >= 32768 && limit >= 32768 {
-		slab := limit &^ 8191
-		if maxSlab := totalKeyBytes &^ 8191; maxSlab < slab {
-			slab = maxSlab
-		}
-		if slab >= 32768 {
-			var pBytes uint64
-			end := 0
-			for end < len(entries) {
-				kl := uint64(len(entries[end].Key))
-				if pBytes+kl > slab {
-					break
-				}
-				pBytes += kl
-				end++
-			}
-			// Because cowAllocation(kl) >= kl for every key, an exact 8KiB-aligned
-			// slab >= 32KiB (where cowAllocation(slab) == slab) automatically
-			// satisfies cowAllocation(pBytes) <= sum(cowAllocation(kl)) without
-			// recomputing per-key charges.
-			for end > 1 && pBytes > 32752 && pBytes < 32768 {
-				end--
-				pBytes -= uint64(len(entries[end].Key))
-			}
-			canPack := end > 1 && pBytes > 0
-			if canPack && pBytes < slab {
-				var pAdmitted uint64
-				for i := 0; i < end; i++ {
-					pAdmitted += cowAllocation(uint64(len(entries[i].Key)))
-				}
-				canPack = cowAllocation(pBytes) <= pAdmitted
-			}
-			if canPack {
-				arena := make([]byte, pBytes)
-				off := 0
-				for i := 0; i < end; i++ {
-					k := entries[i].Key
-					ownedKey := cowCopyKeyBytes(arena, off, k)
-					off += len(k)
-					runEntries[i] = cowDeltaEntry{key: ownedKey, value: cowEmptyInlineValue}
-				}
-				start = end
-			}
-		}
+	cur := cowBulkChunkCursor{
+		entries:     entries,
+		remBytes:    totalKeyBytes,
+		remAdmitted: perKeyAdmitted,
+		budgetCap:   limit,
 	}
-	for i := start; i < len(entries); {
-		var cBytes, cAdmitted uint64
-		j := i
-		for j < len(entries) {
-			kl := uint64(len(entries[j].Key))
-			if cBytes+kl > 512 {
-				break
-			}
-			cBytes += kl
-			cAdmitted += cowAllocation(kl)
-			j++
-		}
-		if j-i > 1 && cBytes > 0 && cowAllocation(cBytes) <= cAdmitted {
-			chunk := make([]byte, cBytes)
-			off := 0
-			for kIdx := i; kIdx < j; kIdx++ {
-				k := entries[kIdx].Key
-				ownedKey := cowCopyKeyBytes(chunk, off, k)
-				off += len(k)
-				runEntries[kIdx] = cowDeltaEntry{key: ownedKey, value: cowEmptyInlineValue}
-			}
-			i = j
-			continue
-		}
-		if j == i {
-			j = i + 1
-		}
-		for kIdx := i; kIdx < j; kIdx++ {
-			runEntries[kIdx] = cowDeltaEntry{key: string(entries[kIdx].Key), value: cowEmptyInlineValue}
-		}
-		i = j
+	for i := range entries {
+		runEntries[i] = cowDeltaEntry{key: cur.nextKey(i, entries[i].Key), value: cowEmptyInlineValue}
 	}
 }
 
 // cowPackChunkedKeyStrings packs entry keys into page-aligned (>=32KiB) and
-// zero-overhead <=512B arenas so total cowAllocation(chunk) never exceeds
+// chunked arenas so total cowAllocation(chunk) never exceeds
 // min(perKeyAdmitted, keyBudget). Callers fill runEntries[i].value separately.
 func cowPackChunkedKeyStrings(entries []COWMutation, runEntries []cowDeltaEntry, totalKeyBytes, perKeyAdmitted, keyBudget uint64) {
 	limit := perKeyAdmitted
 	if keyBudget < limit {
 		limit = keyBudget
 	}
-	start := 0
-	if totalKeyBytes >= 32768 && limit >= 32768 {
-		slab := limit &^ 8191
-		if maxSlab := totalKeyBytes &^ 8191; maxSlab < slab {
-			slab = maxSlab
-		}
-		if slab >= 32768 {
-			var pBytes uint64
-			end := 0
-			for end < len(entries) {
-				kl := uint64(len(entries[end].Key))
-				if pBytes+kl > slab {
-					break
-				}
-				pBytes += kl
-				end++
-			}
-			for end > 1 && pBytes > 32752 && pBytes < 32768 {
-				end--
-				pBytes -= uint64(len(entries[end].Key))
-			}
-			canPack := end > 1 && pBytes > 0
-			if canPack && pBytes < slab {
-				var pAdmitted uint64
-				for i := 0; i < end; i++ {
-					pAdmitted += cowAllocation(uint64(len(entries[i].Key)))
-				}
-				canPack = cowAllocation(pBytes) <= pAdmitted
-			}
-			if canPack {
-				arena := make([]byte, pBytes)
-				off := 0
-				for i := 0; i < end; i++ {
-					k := entries[i].Key
-					runEntries[i].key = cowCopyKeyBytes(arena, off, k)
-					off += len(k)
-				}
-				start = end
-			}
+	cur := cowBulkChunkCursor{
+		entries:     entries,
+		remBytes:    totalKeyBytes,
+		remAdmitted: perKeyAdmitted,
+		budgetCap:   limit,
+	}
+	for i := range entries {
+		runEntries[i].key = cur.nextKey(i, entries[i].Key)
+	}
+}
+
+// cowBulkPayloadEncoder owns the key/value arena encoding state for a single
+// cowBulkBuildAppend call without heap-allocating auxiliary key/entry slices.
+type cowBulkPayloadEncoder struct {
+	keyArena    []byte
+	valArena    []byte
+	keyOff      int
+	valOff      int
+	keyArenaEnd int
+	valArenaEnd int
+	keyCursor   cowBulkChunkCursor
+	valCursor   cowBulkChunkCursor
+	useKeyCur   bool
+	useValCur   bool
+	baseCharge  uint64
+	fallback    uint64
+}
+
+func cowBulkInitPayloadEncoder(entries []COWMutation, admittedPayload uint64) cowBulkPayloadEncoder {
+	var enc cowBulkPayloadEncoder
+	if !bytesToStringZeroCopy || len(entries) == 0 {
+		return enc
+	}
+	var totalKeyBytes, totalValBytes, perValAdmitted, perKeyAdmitted uint64
+	for i := range entries {
+		e := &entries[i]
+		kLen := uint64(len(e.Key))
+		totalKeyBytes += kLen
+		perKeyAdmitted += cowAllocation(kLen)
+		if _, isConst := cowIsEmptyConstantValue(*e); !isConst {
+			vSize := uint64(cowValueMetadataBytes + len(e.Value))
+			totalValBytes += vSize
+			perValAdmitted += cowAllocation(vSize)
 		}
 	}
-	for i := start; i < len(entries); {
-		var cBytes, cAdmitted uint64
-		j := i
-		for j < len(entries) {
-			kl := uint64(len(entries[j].Key))
-			if cBytes+kl > 512 {
-				break
-			}
-			cBytes += kl
-			cAdmitted += cowAllocation(kl)
-			j++
-		}
-		if j-i > 1 && cBytes > 0 && cowAllocation(cBytes) <= cAdmitted {
-			chunk := make([]byte, cBytes)
-			off := 0
-			for kIdx := i; kIdx < j; kIdx++ {
-				k := entries[kIdx].Key
-				runEntries[kIdx].key = cowCopyKeyBytes(chunk, off, k)
-				off += len(k)
-			}
-			i = j
-			continue
-		}
-		if j == i {
-			j = i + 1
-		}
-		for kIdx := i; kIdx < j; kIdx++ {
-			runEntries[kIdx].key = string(entries[kIdx].Key)
-		}
-		i = j
+	if totalKeyBytes == 0 && totalValBytes == 0 {
+		return enc
 	}
+	keyLimit := perKeyAdmitted
+	if totalKeyBytes > 0 {
+		if kc := cowAllocation(totalKeyBytes); kc < keyLimit {
+			keyLimit = kc
+		}
+	}
+	valLimit := perValAdmitted
+	if totalValBytes > 0 {
+		if vc := cowAllocation(totalValBytes); vc < valLimit {
+			valLimit = vc
+		}
+	}
+	// Cap total spend to min(admittedPayload, keyLimit+valLimit) so mixed
+	// rawInline compaction never consumes normalization budget reserved for
+	// older tail runs.
+	entriesBudget := admittedPayload
+	if sum, ok := cowAdd(keyLimit, valLimit); ok && sum < entriesBudget {
+		entriesBudget = sum
+	}
+	maxInt := int(^uint(0) >> 1)
+
+	// Fast path 1: one combined arena for all keys and values.
+	if totalBytes, ok := cowAdd(totalKeyBytes, totalValBytes); ok && totalBytes > 0 && totalBytes <= uint64(maxInt) {
+		if combinedCharge := cowAllocation(totalBytes); combinedCharge <= entriesBudget {
+			arena := make([]byte, totalBytes)
+			if totalKeyBytes > 0 {
+				enc.keyArena = arena[:totalKeyBytes]
+				enc.keyArenaEnd = len(entries)
+			}
+			if totalValBytes > 0 {
+				enc.valArena = arena[totalKeyBytes:]
+				enc.valArenaEnd = len(entries)
+			}
+			enc.baseCharge = combinedCharge
+			return enc
+		}
+	}
+
+	// Fast path 2: single valArena + single keyArena or piggybacked key prefix
+	// + chunked key cursor.
+	if totalValBytes > 0 && totalValBytes <= uint64(maxInt) {
+		valCharge := cowAllocation(totalValBytes)
+		if valCharge <= valLimit && valCharge <= entriesBudget {
+			keyBudget := entriesBudget - valCharge
+			if totalKeyBytes == 0 {
+				enc.valArena = make([]byte, totalValBytes)
+				enc.valArenaEnd = len(entries)
+				enc.baseCharge = valCharge
+				return enc
+			}
+			if totalKeyBytes <= uint64(maxInt) {
+				if keyCharge := cowAllocation(totalKeyBytes); keyCharge <= keyLimit && keyCharge <= keyBudget {
+					enc.valArena = make([]byte, totalValBytes)
+					enc.valArenaEnd = len(entries)
+					enc.keyArena = make([]byte, totalKeyBytes)
+					enc.keyArenaEnd = len(entries)
+					enc.baseCharge = valCharge + keyCharge
+					return enc
+				}
+			}
+			// Piggyback a leading prefix of keys into valArena's free rounding
+			// slack at zero additional allocation charge, turning that slack
+			// into budget headroom for the remaining chunked key cursor.
+			freeSlack := cowFreeArenaSlack(totalValBytes, valCharge)
+			pigEnd := 0
+			var pigBytes, pigAdmitted uint64
+			if freeSlack > 0 {
+				for pigEnd < len(entries) {
+					kl := uint64(len(entries[pigEnd].Key))
+					if pigBytes+kl > freeSlack {
+						break
+					}
+					pigBytes += kl
+					pigAdmitted += cowAllocation(kl)
+					pigEnd++
+				}
+				if pigBytes > 0 && (totalValBytes+pigBytes > uint64(maxInt) || cowAllocation(totalValBytes+pigBytes) > valCharge) {
+					pigEnd = 0
+					pigBytes = 0
+					pigAdmitted = 0
+				}
+			}
+			combined := make([]byte, totalValBytes+pigBytes)
+			enc.valArena = combined[:totalValBytes]
+			enc.valArenaEnd = len(entries)
+			if pigBytes > 0 {
+				enc.keyArena = combined[totalValBytes:]
+			}
+			enc.keyArenaEnd = pigEnd
+			enc.baseCharge = valCharge
+			if pigEnd < len(entries) && totalKeyBytes > pigBytes {
+				enc.keyCursor = cowBulkChunkCursor{
+					entries:     entries,
+					chunkEnd:    pigEnd,
+					remBytes:    totalKeyBytes - pigBytes,
+					remAdmitted: perKeyAdmitted - pigAdmitted,
+					budgetCap:   keyBudget,
+				}
+				enc.useKeyCur = true
+			}
+			return enc
+		}
+	}
+
+	// Fast path 3: single keyArena + piggybacked value prefix + chunked value cursor.
+	if totalKeyBytes > 0 && totalKeyBytes <= uint64(maxInt) {
+		keyCharge := cowAllocation(totalKeyBytes)
+		if keyCharge <= keyLimit && keyCharge <= entriesBudget {
+			valBudget := entriesBudget - keyCharge
+			if totalValBytes == 0 {
+				enc.keyArena = make([]byte, totalKeyBytes)
+				enc.keyArenaEnd = len(entries)
+				enc.baseCharge = keyCharge
+				return enc
+			}
+			freeSlack := cowFreeArenaSlack(totalKeyBytes, keyCharge)
+			pigEnd := 0
+			var pigBytes, pigAdmitted uint64
+			if freeSlack > 0 {
+				for pigEnd < len(entries) {
+					e := &entries[pigEnd]
+					var vl uint64
+					if _, isConst := cowIsEmptyConstantValue(*e); !isConst {
+						vl = uint64(cowValueMetadataBytes + len(e.Value))
+					}
+					if pigBytes+vl > freeSlack {
+						break
+					}
+					pigBytes += vl
+					if vl > 0 {
+						pigAdmitted += cowAllocation(vl)
+					}
+					pigEnd++
+				}
+				if pigBytes > 0 && (totalKeyBytes+pigBytes > uint64(maxInt) || cowAllocation(totalKeyBytes+pigBytes) > keyCharge) {
+					pigEnd = 0
+					pigBytes = 0
+					pigAdmitted = 0
+				}
+			}
+			combined := make([]byte, totalKeyBytes+pigBytes)
+			enc.keyArena = combined[:totalKeyBytes]
+			enc.keyArenaEnd = len(entries)
+			if pigBytes > 0 {
+				enc.valArena = combined[totalKeyBytes:]
+			}
+			enc.valArenaEnd = pigEnd
+			enc.baseCharge = keyCharge
+			if pigEnd < len(entries) && totalValBytes > pigBytes {
+				enc.valCursor = cowBulkChunkCursor{
+					entries:     entries,
+					forValues:   true,
+					chunkEnd:    pigEnd,
+					remBytes:    totalValBytes - pigBytes,
+					remAdmitted: perValAdmitted - pigAdmitted,
+					budgetCap:   valBudget,
+				}
+				enc.useValCur = true
+			}
+			return enc
+		}
+	}
+
+	// Path 4: chunked packing for whichever sides are non-empty.
+	valBudget := valLimit
+	if entriesBudget < valBudget {
+		valBudget = entriesBudget
+	}
+	if totalValBytes > 0 {
+		enc.valCursor = cowBulkChunkCursor{
+			entries:     entries,
+			forValues:   true,
+			remBytes:    totalValBytes,
+			remAdmitted: perValAdmitted,
+			budgetCap:   valBudget,
+		}
+		enc.useValCur = true
+	}
+	if totalKeyBytes > 0 {
+		keyBudget := entriesBudget
+		if totalValBytes > 0 {
+			if valBudget <= keyBudget {
+				keyBudget -= valBudget
+			} else {
+				keyBudget = 0
+			}
+		}
+		if keyLimit < keyBudget {
+			keyBudget = keyLimit
+		}
+		enc.keyCursor = cowBulkChunkCursor{
+			entries:     entries,
+			remBytes:    totalKeyBytes,
+			remAdmitted: perKeyAdmitted,
+			budgetCap:   keyBudget,
+		}
+		enc.useKeyCur = true
+	}
+	return enc
+}
+
+func (enc *cowBulkPayloadEncoder) encode(idx int, e COWMutation) cowDeltaEntry {
+	var ownedKey string
+	if idx < enc.keyArenaEnd {
+		if len(e.Key) > 0 {
+			ownedKey = cowCopyKeyBytes(enc.keyArena, enc.keyOff, e.Key)
+			enc.keyOff += len(e.Key)
+		}
+	} else if enc.useKeyCur {
+		ownedKey = enc.keyCursor.nextKey(idx, e.Key)
+	} else if len(e.Key) > 0 {
+		ownedKey = string(e.Key)
+		enc.fallback += cowAllocation(uint64(len(e.Key)))
+	}
+	var val cowValue
+	if idx < enc.valArenaEnd {
+		val, enc.valOff = cowEncodeValueInto(enc.valArena, enc.valOff, e)
+	} else if enc.useValCur {
+		val = enc.valCursor.nextVal(idx, e)
+	} else {
+		val = cowEncodeValue(e)
+		if _, isConst := cowIsEmptyConstantValue(e); !isConst {
+			enc.fallback += cowAllocation(uint64(cowValueMetadataBytes + len(e.Value)))
+		}
+	}
+	return cowDeltaEntry{key: ownedKey, value: val}
+}
+
+func (enc *cowBulkPayloadEncoder) actualCharge() uint64 {
+	return enc.baseCharge + enc.keyCursor.spent + enc.valCursor.spent + enc.fallback
 }
 
 // BuildCOWPrebuiltBulk encodes entries into immutable arenas off-gate so
@@ -799,55 +1201,9 @@ func cowBulkBuildAppend(
 	if prebuilt != nil && (len(prebuilt.entries) != len(entries) || !prebuilt.consumed.CompareAndSwap(false, true)) {
 		prebuilt = nil
 	}
-	var valArena, keyArena []byte
-	valOff := 0
-	keyOff := 0
+	var enc cowBulkPayloadEncoder
 	if prebuilt == nil {
-		var totalKeyBytes, totalValBytes, perValAdmitted, perKeyAdmitted uint64
-		for _, e := range entries {
-			kLen := uint64(len(e.Key))
-			totalKeyBytes += kLen
-			perKeyAdmitted += cowAllocation(kLen)
-			if _, isConst := cowIsEmptyConstantValue(e); !isConst {
-				vSize := uint64(cowValueMetadataBytes + len(e.Value))
-				totalValBytes += vSize
-				perValAdmitted += cowAllocation(vSize)
-			}
-		}
-		if bytesToStringZeroCopy {
-			valSide := perValAdmitted
-			if totalValBytes > 0 {
-				valCharge := cowAllocation(totalValBytes)
-				if valCharge <= perValAdmitted && valCharge <= admittedPayload {
-					valArena = make([]byte, totalValBytes)
-					valSide = valCharge
-				}
-			}
-			if totalKeyBytes > 0 && valSide < admittedPayload {
-				keyCharge := cowAllocation(totalKeyBytes)
-				if keyCharge <= perKeyAdmitted && keyCharge <= admittedPayload-valSide {
-					keyArena = make([]byte, totalKeyBytes)
-				}
-			}
-		}
-	}
-	encodeEntry := func(e COWMutation) cowDeltaEntry {
-		var ownedKey string
-		if keyArena != nil && len(e.Key) > 0 {
-			dst := keyArena[keyOff : keyOff+len(e.Key)]
-			copy(dst, e.Key)
-			keyOff += len(e.Key)
-			ownedKey = bytesToStringNoCopy(dst)
-		} else {
-			ownedKey = string(e.Key)
-		}
-		var val cowValue
-		if valArena != nil {
-			val, valOff = cowEncodeValueInto(valArena, valOff, e)
-		} else {
-			val = cowEncodeValue(e)
-		}
-		return cowDeltaEntry{key: ownedKey, value: val}
+		enc = cowBulkInitPayloadEncoder(entries, admittedPayload)
 	}
 
 	var oldRuns []cowBulkRun
@@ -941,7 +1297,7 @@ func cowBulkBuildAppend(
 		} else {
 			runEntries := make([]cowDeltaEntry, len(entries))
 			for i, e := range entries {
-				de := encodeEntry(e)
+				de := enc.encode(i, e)
 				runEntries[i] = de
 				prev, prevRaw, hasPrev := lookupOlderPrev(e.Key)
 				if !hasPrev {
@@ -1193,7 +1549,7 @@ func cowBulkBuildAppend(
 						de.value = cowEncodeRawInlineValue(de.value)
 					}
 				} else {
-					de = encodeEntry(raw)
+					de = enc.encode(newIdx, raw)
 				}
 				var prev cowValue
 				var prevRaw, hasPrev bool

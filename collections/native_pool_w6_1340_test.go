@@ -290,19 +290,51 @@ func TestW6C3_MultiCollectionPooledBatchMutationsAndEffectsIsolation(t *testing.
 		}
 	}
 
-	// Verify oversized allocations (> nativeJSONTxnBatchPoolMaxCap) are dropped on releasePooled.
+	// Verify oversized allocations (> per-buffer maxCap) are dropped on releasePooled for every buffer type.
 	txBig, err := mgr.nativeJSON.beginPooled("accounts")
 	if err != nil {
 		t.Fatalf("beginPooled big: %v", err)
 	}
-	bigMuts := txBig.allocBatchMutations(nativeJSONTxnBatchPoolMaxCap + 1)
-	if len(bigMuts) != nativeJSONTxnBatchPoolMaxCap+1 {
+	bigMuts := txBig.allocBatchMutations(nativeJSONTxnBatchMutPoolMaxCap + 1)
+	if len(bigMuts) != nativeJSONTxnBatchMutPoolMaxCap+1 {
 		_ = txBig.releasePooled()
 		t.Fatalf("bigMuts len=%d", len(bigMuts))
 	}
-	if cap(txBig.batchMutations) > nativeJSONTxnBatchPoolMaxCap {
+	if cap(txBig.batchMutations) > nativeJSONTxnBatchMutPoolMaxCap {
 		_ = txBig.releasePooled()
 		t.Fatalf("oversized batchMutations retained on txn: cap=%d", cap(txBig.batchMutations))
+	}
+	bigEffs := txBig.allocBatchEffects(nativeJSONTxnBatchEffPoolMaxCap + 1)
+	if len(bigEffs) != nativeJSONTxnBatchEffPoolMaxCap+1 {
+		_ = txBig.releasePooled()
+		t.Fatalf("bigEffs len=%d", len(bigEffs))
+	}
+	if cap(txBig.batchEffects) > nativeJSONTxnBatchEffPoolMaxCap {
+		_ = txBig.releasePooled()
+		t.Fatalf("oversized batchEffects retained on txn: cap=%d", cap(txBig.batchEffects))
+	}
+	bigRows := txBig.allocBatchRows(nativeJSONTxnBatchRowsPoolMaxCap + 1)
+	if len(bigRows) != nativeJSONTxnBatchRowsPoolMaxCap+1 {
+		_ = txBig.releasePooled()
+		t.Fatalf("bigRows len=%d", len(bigRows))
+	}
+	if cap(txBig.batchRows) > nativeJSONTxnBatchRowsPoolMaxCap {
+		_ = txBig.releasePooled()
+		t.Fatalf("oversized batchRows retained on txn: cap=%d", cap(txBig.batchRows))
+	}
+	bigChanged := txBig.allocBatchChanged(nativeJSONTxnBatchChangedPoolMaxCap + 1)
+	if len(bigChanged) != nativeJSONTxnBatchChangedPoolMaxCap+1 {
+		_ = txBig.releasePooled()
+		t.Fatalf("bigChanged len=%d", len(bigChanged))
+	}
+	if cap(txBig.batchChanged) > nativeJSONTxnBatchChangedPoolMaxCap {
+		_ = txBig.releasePooled()
+		t.Fatalf("oversized batchChanged retained on txn: cap=%d", cap(txBig.batchChanged))
+	}
+	txBig.growDependencies(nativeJSONTxnDepsPoolMaxCap + 1)
+	if cap(txBig.pooledDeps) > nativeJSONTxnDepsPoolMaxCap {
+		_ = txBig.releasePooled()
+		t.Fatalf("oversized pooledDeps retained on txn: cap=%d", cap(txBig.pooledDeps))
 	}
 	if err := txBig.releasePooled(); err != nil {
 		t.Fatalf("releasePooled big: %v", err)

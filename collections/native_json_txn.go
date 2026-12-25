@@ -86,12 +86,16 @@ type NativeJSONTxn struct {
 	updatePayloadBuf           []byte
 	batchMutations             []memtable.COWMutation
 	batchMutationsUsed         int
+	batchMutationsOverflow     [][]memtable.COWMutation
 	batchEffects               []txnhistory.Effect
 	batchEffectsUsed           int
+	batchEffectsOverflow       [][]txnhistory.Effect
 	batchRows                  []nativeJSONRow
 	batchRowsUsed              int
+	batchRowsOverflow          [][]nativeJSONRow
 	batchChanged               []preparedBatchUpdate
 	batchChangedUsed           int
+	batchChangedOverflow       [][]preparedBatchUpdate
 	custody                    *nativeMutationCustody
 	rawStaged                  bool
 	structuredBSONUpdate       bool
@@ -115,8 +119,22 @@ type NativeJSONTxn struct {
 }
 
 const (
-	nativeJSONMultiPoolMaxCount  = 4
-	nativeJSONTxnBatchPoolMaxCap = 4096
+	nativeJSONMultiPoolMaxCount         = 4
+	nativeJSONTxnPoolMaxBufferBytes     = 2 << 20 // 2 MiB hard ceiling per pooled backing slice
+	nativeJSONTxnDepsPoolMaxCap         = 16384   // 16384 * 88 B = 1.375 MiB <= 2 MiB
+	nativeJSONTxnBatchRowsPoolMaxCap    = 16384   // 16384 * 104 B = 1.625 MiB <= 2 MiB
+	nativeJSONTxnBatchChangedPoolMaxCap = 8192    // 8192 * 184 B = 1.4375 MiB <= 2 MiB
+	nativeJSONTxnBatchMutPoolMaxCap     = 8192    // 8192 * 88 B = 0.6875 MiB <= 2 MiB
+	nativeJSONTxnBatchEffPoolMaxCap     = 16384   // 16384 * 88 B = 1.375 MiB <= 2 MiB
+)
+
+// Compile-time guard: every pooled NativeJSONTxn backing slice cap stays <= 2 MiB.
+const (
+	_ uint = nativeJSONTxnPoolMaxBufferBytes - nativeJSONTxnDepsPoolMaxCap*uint(unsafe.Sizeof(txnhistory.Dependency{}))
+	_ uint = nativeJSONTxnPoolMaxBufferBytes - nativeJSONTxnBatchRowsPoolMaxCap*uint(unsafe.Sizeof(nativeJSONRow{}))
+	_ uint = nativeJSONTxnPoolMaxBufferBytes - nativeJSONTxnBatchChangedPoolMaxCap*uint(unsafe.Sizeof(preparedBatchUpdate{}))
+	_ uint = nativeJSONTxnPoolMaxBufferBytes - nativeJSONTxnBatchMutPoolMaxCap*uint(unsafe.Sizeof(memtable.COWMutation{}))
+	_ uint = nativeJSONTxnPoolMaxBufferBytes - nativeJSONTxnBatchEffPoolMaxCap*uint(unsafe.Sizeof(txnhistory.Effect{}))
 )
 
 type nativeJSONMultiBacking struct {
@@ -605,7 +623,7 @@ func (t *NativeJSONTxn) growDependencies(newCap int) {
 	copy(next, t.dependencies)
 	t.clearPooledDepsLocked()
 	t.dependencies = next
-	if t.pooled && cap(next) <= nativeJSONTxnBatchPoolMaxCap {
+	if t.pooled && cap(next) <= nativeJSONTxnDepsPoolMaxCap {
 		t.pooledDeps = next[:0]
 		t.pooledDepsUsed = len(next)
 		t.pooledDepsHandedOut = true
@@ -1851,33 +1869,33 @@ func (t *NativeJSONTxn) releasePooled() error {
 	admit0 := t.admitStage0
 	buf := t.updatePayloadBuf
 	// t.Close() (closeLocked) has already cleared every used prefix of these
-	// pooled slices; enforce only the retention cap here without re-clearing [:cap].
+	// pooled slices; enforce only the per-buffer retention cap here without re-clearing [:cap].
 	deps := t.pooledDeps
-	if cap(deps) > nativeJSONTxnBatchPoolMaxCap {
+	if cap(deps) > nativeJSONTxnDepsPoolMaxCap {
 		deps = nil
 	} else {
 		deps = deps[:0]
 	}
 	muts := t.batchMutations
-	if cap(muts) > nativeJSONTxnBatchPoolMaxCap {
+	if cap(muts) > nativeJSONTxnBatchMutPoolMaxCap {
 		muts = nil
 	} else {
 		muts = muts[:0]
 	}
 	effs := t.batchEffects
-	if cap(effs) > nativeJSONTxnBatchPoolMaxCap {
+	if cap(effs) > nativeJSONTxnBatchEffPoolMaxCap {
 		effs = nil
 	} else {
 		effs = effs[:0]
 	}
 	rows := t.batchRows
-	if cap(rows) > nativeJSONTxnBatchPoolMaxCap {
+	if cap(rows) > nativeJSONTxnBatchRowsPoolMaxCap {
 		rows = nil
 	} else {
 		rows = rows[:0]
 	}
 	changed := t.batchChanged
-	if cap(changed) > nativeJSONTxnBatchPoolMaxCap {
+	if cap(changed) > nativeJSONTxnBatchChangedPoolMaxCap {
 		changed = nil
 	} else {
 		changed = changed[:0]
@@ -1906,98 +1924,104 @@ func (t *NativeJSONTxn) releasePooled() error {
 	return err
 }
 
-func (t *NativeJSONTxn) allocBatchMutations(n int) []memtable.COWMutation {
-	if t.pooled && n > 0 && n <= nativeJSONTxnBatchPoolMaxCap {
-		used := t.batchMutationsUsed
-		if used == 0 {
-			if cap(t.batchMutations) < n {
-				t.batchMutations = make([]memtable.COWMutation, n)
-			} else {
-				t.batchMutations = t.batchMutations[:n]
+func allocPooledBatchSlice[T any](pooled bool, buf *[]T, used *int, overflow *[][]T, n, maxCap int, zeroReused bool) []T {
+	if !pooled || n <= 0 {
+		return make([]T, n)
+	}
+	curUsed := *used
+	if curUsed == 0 && n <= maxCap {
+		if cap(*buf) < n {
+			*buf = make([]T, n)
+		} else {
+			*buf = (*buf)[:n]
+			if zeroReused {
+				clear(*buf)
 			}
-			t.batchMutationsUsed = n
-			return t.batchMutations[:n:n]
 		}
-		if used+n <= cap(t.batchMutations) {
-			end := used + n
-			t.batchMutations = t.batchMutations[:end]
-			t.batchMutationsUsed = end
-			return t.batchMutations[used:end:end]
+		*used = n
+		return (*buf)[:n:n]
+	}
+	if curUsed > 0 && n <= cap(*buf)-curUsed {
+		end := curUsed + n
+		*buf = (*buf)[:end]
+		*used = end
+		out := (*buf)[curUsed:end:end]
+		if zeroReused {
+			clear(out)
+		}
+		return out
+	}
+	// Preserve *buf[:curUsed] intact while earlier staged rows still reference it.
+	// Size the overflow slice's backing capacity to the cumulative demand when
+	// <= maxCap so clearAndPromotePooledBatchSlice can zero every live span and
+	// adopt the larger backing for the next transaction without another alloc.
+	backingCap := n
+	if n <= maxCap {
+		total := curUsed
+		overflowedCap := total > maxCap
+		if !overflowedCap {
+			for _, ov := range *overflow {
+				if len(ov) > maxCap-total {
+					overflowedCap = true
+					break
+				}
+				total += len(ov)
+			}
+		}
+		if !overflowedCap && n <= maxCap-total {
+			backingCap = total + n
 		}
 	}
-	return make([]memtable.COWMutation, n)
+	backing := make([]T, n, backingCap)
+	*overflow = append(*overflow, backing)
+	return backing[:n:n]
+}
+
+func clearAndPromotePooledBatchSlice[T any](pooled bool, buf *[]T, used *int, overflow *[][]T, maxCap int) {
+	if *used > 0 {
+		clear((*buf)[:*used])
+		*buf = (*buf)[:0]
+		*used = 0
+	}
+	if len(*overflow) > 0 {
+		var promoted []T
+		bestCap := cap(*buf)
+		for i, ov := range *overflow {
+			clear(ov)
+			if pooled && cap(ov) > bestCap && cap(ov) <= maxCap {
+				promoted = ov
+				bestCap = cap(ov)
+			}
+			(*overflow)[i] = nil
+		}
+		*overflow = nil
+		if promoted != nil {
+			*buf = promoted[:0]
+		}
+	}
+}
+
+func (t *NativeJSONTxn) clearAndPromoteBatchBuffersLocked() {
+	clearAndPromotePooledBatchSlice(t.pooled, &t.batchRows, &t.batchRowsUsed, &t.batchRowsOverflow, nativeJSONTxnBatchRowsPoolMaxCap)
+	clearAndPromotePooledBatchSlice(t.pooled, &t.batchChanged, &t.batchChangedUsed, &t.batchChangedOverflow, nativeJSONTxnBatchChangedPoolMaxCap)
+	clearAndPromotePooledBatchSlice(t.pooled, &t.batchMutations, &t.batchMutationsUsed, &t.batchMutationsOverflow, nativeJSONTxnBatchMutPoolMaxCap)
+	clearAndPromotePooledBatchSlice(t.pooled, &t.batchEffects, &t.batchEffectsUsed, &t.batchEffectsOverflow, nativeJSONTxnBatchEffPoolMaxCap)
+}
+
+func (t *NativeJSONTxn) allocBatchMutations(n int) []memtable.COWMutation {
+	return allocPooledBatchSlice(t.pooled, &t.batchMutations, &t.batchMutationsUsed, &t.batchMutationsOverflow, n, nativeJSONTxnBatchMutPoolMaxCap, false)
 }
 
 func (t *NativeJSONTxn) allocBatchEffects(n int) []txnhistory.Effect {
-	if t.pooled && n > 0 && n <= nativeJSONTxnBatchPoolMaxCap {
-		used := t.batchEffectsUsed
-		if used == 0 {
-			if cap(t.batchEffects) < n {
-				t.batchEffects = make([]txnhistory.Effect, n)
-			} else {
-				t.batchEffects = t.batchEffects[:n]
-			}
-			t.batchEffectsUsed = n
-			return t.batchEffects[:n:n]
-		}
-		if used+n <= cap(t.batchEffects) {
-			end := used + n
-			t.batchEffects = t.batchEffects[:end]
-			t.batchEffectsUsed = end
-			return t.batchEffects[used:end:end]
-		}
-	}
-	return make([]txnhistory.Effect, n)
+	return allocPooledBatchSlice(t.pooled, &t.batchEffects, &t.batchEffectsUsed, &t.batchEffectsOverflow, n, nativeJSONTxnBatchEffPoolMaxCap, false)
 }
 
 func (t *NativeJSONTxn) allocBatchRows(n int) []nativeJSONRow {
-	if t.pooled && n > 0 && n <= nativeJSONTxnBatchPoolMaxCap {
-		used := t.batchRowsUsed
-		if used == 0 {
-			if cap(t.batchRows) < n {
-				t.batchRows = make([]nativeJSONRow, n)
-			} else {
-				t.batchRows = t.batchRows[:n]
-				clear(t.batchRows)
-			}
-			t.batchRowsUsed = n
-			return t.batchRows[:n:n]
-		}
-		if used+n <= cap(t.batchRows) {
-			end := used + n
-			t.batchRows = t.batchRows[:end]
-			t.batchRowsUsed = end
-			out := t.batchRows[used:end:end]
-			clear(out)
-			return out
-		}
-	}
-	return make([]nativeJSONRow, n)
+	return allocPooledBatchSlice(t.pooled, &t.batchRows, &t.batchRowsUsed, &t.batchRowsOverflow, n, nativeJSONTxnBatchRowsPoolMaxCap, true)
 }
 
 func (t *NativeJSONTxn) allocBatchChanged(n int) []preparedBatchUpdate {
-	if t.pooled && n > 0 && n <= nativeJSONTxnBatchPoolMaxCap {
-		used := t.batchChangedUsed
-		if used == 0 {
-			if cap(t.batchChanged) < n {
-				t.batchChanged = make([]preparedBatchUpdate, n)
-			} else {
-				t.batchChanged = t.batchChanged[:n]
-				clear(t.batchChanged)
-			}
-			t.batchChangedUsed = n
-			return t.batchChanged[:n:n]
-		}
-		if used+n <= cap(t.batchChanged) {
-			end := used + n
-			t.batchChanged = t.batchChanged[:end]
-			t.batchChangedUsed = end
-			out := t.batchChanged[used:end:end]
-			clear(out)
-			return out
-		}
-	}
-	return make([]preparedBatchUpdate, n)
+	return allocPooledBatchSlice(t.pooled, &t.batchChanged, &t.batchChangedUsed, &t.batchChangedOverflow, n, nativeJSONTxnBatchChangedPoolMaxCap, true)
 }
 
 func (t *NativeJSONTxn) releaseStageBuffersBeforeDurableWait() {
@@ -2011,29 +2035,11 @@ func (t *NativeJSONTxn) releaseStageBuffersBeforeDurableWait() {
 	t.preparedPub.Dependencies = nil
 	t.clearPooledDepsLocked()
 	t.dependencies = nil
-	// Clear only the used prefix of each pooled batch buffer before closing
-	// stage leases so no slice on t retains byte references into refunded
-	// staging buffers during durable wait, without rescanning unused capacity.
-	if t.batchRowsUsed > 0 {
-		clear(t.batchRows[:t.batchRowsUsed])
-		t.batchRows = t.batchRows[:0]
-		t.batchRowsUsed = 0
-	}
-	if t.batchChangedUsed > 0 {
-		clear(t.batchChanged[:t.batchChangedUsed])
-		t.batchChanged = t.batchChanged[:0]
-		t.batchChangedUsed = 0
-	}
-	if t.batchMutationsUsed > 0 {
-		clear(t.batchMutations[:t.batchMutationsUsed])
-		t.batchMutations = t.batchMutations[:0]
-		t.batchMutationsUsed = 0
-	}
-	if t.batchEffectsUsed > 0 {
-		clear(t.batchEffects[:t.batchEffectsUsed])
-		t.batchEffects = t.batchEffects[:0]
-		t.batchEffectsUsed = 0
-	}
+	// Clear only the used prefix of each pooled batch buffer (and any overflow
+	// slices) before closing stage leases so no slice on t retains byte
+	// references into refunded staging buffers during durable wait, without
+	// rescanning unused capacity.
+	t.clearAndPromoteBatchBuffersLocked()
 	for i := range t.bindings {
 		g := &t.bindings[i]
 		if g.typed != nil {
@@ -2086,26 +2092,7 @@ func (t *NativeJSONTxn) closeLocked() (error, []*memtable.COWExternalLease, *mem
 	t.clearPooledDepsLocked()
 	t.dependencies = nil
 	clear(t.inlineDeps[:])
-	if t.batchMutationsUsed > 0 {
-		clear(t.batchMutations[:t.batchMutationsUsed])
-		t.batchMutations = t.batchMutations[:0]
-		t.batchMutationsUsed = 0
-	}
-	if t.batchEffectsUsed > 0 {
-		clear(t.batchEffects[:t.batchEffectsUsed])
-		t.batchEffects = t.batchEffects[:0]
-		t.batchEffectsUsed = 0
-	}
-	if t.batchRowsUsed > 0 {
-		clear(t.batchRows[:t.batchRowsUsed])
-		t.batchRows = t.batchRows[:0]
-		t.batchRowsUsed = 0
-	}
-	if t.batchChangedUsed > 0 {
-		clear(t.batchChanged[:t.batchChangedUsed])
-		t.batchChanged = t.batchChanged[:0]
-		t.batchChangedUsed = 0
-	}
+	t.clearAndPromoteBatchBuffersLocked()
 	t.inlinePrefetchIDsUsed = 0
 	t.depKeySlab = nil
 	t.preparedPub = backenddb.NativePreparedPublication{}

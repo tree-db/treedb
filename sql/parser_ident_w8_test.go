@@ -76,8 +76,8 @@ func TestW8_ParserAllocIdentSmallStmtBytesAndParity(t *testing.T) {
 			}
 		}
 	})
-	if got := res.AllocedBytesPerOp(); got > 2200 {
-		t.Fatalf("ParseUncached(2-ident SELECT) B/op = %d, want <= 2200 (would regress with cap=8 ident slab)", got)
+	if got := res.AllocedBytesPerOp(); got > 1500 {
+		t.Fatalf("ParseUncached(2-ident SELECT) B/op = %d, want <= 1500 (would regress to ~1768 B/op with cap=8 ident slab)", got)
 	}
 }
 

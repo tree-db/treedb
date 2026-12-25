@@ -11,6 +11,8 @@ import (
 	"fmt"
 	"math"
 	"math/big"
+	"reflect"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -21,6 +23,7 @@ import (
 
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"treedb.dev/collections"
+	backenddb "treedb.dev/engine/db"
 	"treedb.dev/query"
 )
 
@@ -275,17 +278,63 @@ func txRegistryShardIdx(tx *collections.Transaction) uint64 {
 var (
 	txMaterializerOpenCount atomic.Int64
 	txMaterializerReuseHits atomic.Int64
+	txMatReplaceCount       atomic.Uint64
 )
 
+type txMatBackendEpoch struct {
+	valid       bool
+	native      bool
+	nativeCut   uintptr
+	hasStateTok bool
+	stateTok    backenddb.StateToken
+}
+
+func captureTxMatBackendEpoch(mgr *collections.CollectionManager) txMatBackendEpoch {
+	if mgr == nil {
+		return txMatBackendEpoch{}
+	}
+	db, ok := mgr.BackendIdentity().(*backenddb.DB)
+	if !ok || db == nil {
+		return txMatBackendEpoch{}
+	}
+	var ep txMatBackendEpoch
+	if tok, tokOK := db.StateToken(); tokOK {
+		ep.hasStateTok = true
+		ep.stateTok = tok
+	}
+	if mgr.UsesNativeCommandWALApply() {
+		cut, err := db.BorrowNativeSemanticCut()
+		if err != nil || cut == nil {
+			return txMatBackendEpoch{}
+		}
+		rv := reflect.ValueOf(cut)
+		_ = cut.Release()
+		if rv.Kind() != reflect.Pointer || rv.Pointer() == 0 {
+			return txMatBackendEpoch{}
+		}
+		ep.valid = true
+		ep.native = true
+		ep.nativeCut = rv.Pointer()
+		return ep
+	}
+	if ep.hasStateTok {
+		ep.valid = true
+	}
+	return ep
+}
+
 type txMatEntry struct {
-	col *collections.Collection
-	mat *collections.StoredDocumentJSONMaterializer
+	col   *collections.Collection
+	mat   *collections.StoredDocumentJSONMaterializer
+	epoch txMatBackendEpoch
 }
 
 type txMatCache struct {
-	inline [2]txMatEntry
-	n      int
-	extra  []txMatEntry
+	mgr     *collections.CollectionManager
+	inline  [2]txMatEntry
+	n       int
+	extra   []txMatEntry
+	retired []*collections.StoredDocumentJSONMaterializer
 }
 
 var txMatCachePool = sync.Pool{
@@ -340,6 +389,13 @@ func (c *sqlConn) acquireTxMaterializer(tx *collections.Transaction, col *collec
 	}
 	sh.mu.Unlock()
 
+	var mgr *collections.CollectionManager
+	if c != nil && c.connector != nil {
+		mgr = c.connector.mgr
+	}
+	// Capture backend epoch BEFORE opening the materializer so the materializer's
+	// snapshot is guaranteed to be at least as fresh as ep.
+	ep := captureTxMatBackendEpoch(mgr)
 	mat, err := col.NewStoredDocumentJSONMaterializer()
 	if err != nil {
 		return nil, false, err
@@ -353,8 +409,12 @@ func (c *sqlConn) acquireTxMaterializer(tx *collections.Transaction, col *collec
 	cache := sh.entries[tx]
 	if cache == nil {
 		cache = txMatCachePool.Get().(*txMatCache)
+		cache.mgr = mgr
 		sh.entries[tx] = cache
 	} else {
+		if cache.mgr == nil {
+			cache.mgr = mgr
+		}
 		for i := 0; i < cache.n; i++ {
 			if cache.inline[i].col == col {
 				existing := cache.inline[i].mat
@@ -375,13 +435,260 @@ func (c *sqlConn) acquireTxMaterializer(tx *collections.Transaction, col *collec
 		}
 	}
 	if cache.n < len(cache.inline) {
-		cache.inline[cache.n] = txMatEntry{col: col, mat: mat}
+		cache.inline[cache.n] = txMatEntry{col: col, mat: mat, epoch: ep}
 		cache.n++
 	} else {
-		cache.extra = append(cache.extra, txMatEntry{col: col, mat: mat})
+		cache.extra = append(cache.extra, txMatEntry{col: col, mat: mat, epoch: ep})
 	}
 	sh.mu.Unlock()
 	return mat, false, nil
+}
+
+func lookupCachedTxMaterializer(tx *collections.Transaction, col *collections.Collection) *collections.StoredDocumentJSONMaterializer {
+	if tx == nil || col == nil {
+		return nil
+	}
+	sh := &txMatRegistry[txRegistryShardIdx(tx)]
+	sh.mu.Lock()
+	defer sh.mu.Unlock()
+	cache := sh.entries[tx]
+	if cache == nil {
+		return nil
+	}
+	for i := 0; i < cache.n; i++ {
+		if cache.inline[i].col == col {
+			return cache.inline[i].mat
+		}
+	}
+	for i := range cache.extra {
+		if cache.extra[i].col == col {
+			return cache.extra[i].mat
+		}
+	}
+	return nil
+}
+
+// replaceOrReuseRegisteredTxMaterializer handles template-v1-not-found misses
+// on a caller-supplied materializer. When staleMat belongs to txMatRegistry,
+// it atomically replaces the cached entry with a fresh materializer (parking
+// staleMat in cache.retired until statement/tx cleanup so in-flight callers on
+// the current row never observe a closed handle) or reuses an already-installed
+// replacement, returning cached=true. When staleMat is not registered in
+// txMatRegistry, it opens an uncached one-shot materializer (cached=false).
+func replaceOrReuseRegisteredTxMaterializer(
+	col *collections.Collection,
+	staleMat *collections.StoredDocumentJSONMaterializer,
+) (*collections.StoredDocumentJSONMaterializer, bool, error) {
+	if col == nil {
+		return nil, false, nil
+	}
+	var (
+		foundShard int = -1
+		foundTx    *collections.Transaction
+		foundMgr   *collections.CollectionManager
+	)
+	if staleMat != nil {
+		for s := 0; s < txRegistryShards; s++ {
+			sh := &txMatRegistry[s]
+			sh.mu.Lock()
+			if len(sh.entries) == 0 {
+				sh.mu.Unlock()
+				continue
+			}
+			var existingReplacement *collections.StoredDocumentJSONMaterializer
+			for tx, cache := range sh.entries {
+				if cache == nil {
+					continue
+				}
+				for i := 0; i < cache.n; i++ {
+					if cache.inline[i].col == col && cache.inline[i].mat == staleMat {
+						foundShard = s
+						foundTx = tx
+						foundMgr = cache.mgr
+						break
+					}
+				}
+				if foundShard < 0 {
+					for i := range cache.extra {
+						if cache.extra[i].col == col && cache.extra[i].mat == staleMat {
+							foundShard = s
+							foundTx = tx
+							foundMgr = cache.mgr
+							break
+						}
+					}
+				}
+				if foundShard >= 0 {
+					break
+				}
+				if slices.Contains(cache.retired, staleMat) {
+					for i := 0; i < cache.n; i++ {
+						if cache.inline[i].col == col && cache.inline[i].mat != nil && cache.inline[i].mat != staleMat {
+							existingReplacement = cache.inline[i].mat
+							break
+						}
+					}
+					if existingReplacement == nil {
+						for i := range cache.extra {
+							if cache.extra[i].col == col && cache.extra[i].mat != nil && cache.extra[i].mat != staleMat {
+								existingReplacement = cache.extra[i].mat
+								break
+							}
+						}
+					}
+					if existingReplacement != nil {
+						break
+					}
+					foundShard = s
+					foundTx = tx
+					foundMgr = cache.mgr
+					break
+				}
+			}
+			sh.mu.Unlock()
+			if existingReplacement != nil {
+				txMaterializerReuseHits.Add(1)
+				return existingReplacement, true, nil
+			}
+			if foundShard >= 0 {
+				break
+			}
+		}
+	}
+
+	if foundShard < 0 {
+		freshMat, err := col.NewStoredDocumentJSONMaterializer()
+		if err != nil {
+			return nil, false, err
+		}
+		return freshMat, false, nil
+	}
+
+	ep := captureTxMatBackendEpoch(foundMgr)
+	freshMat, err := col.NewStoredDocumentJSONMaterializer()
+	if err != nil {
+		return nil, false, err
+	}
+	txMaterializerOpenCount.Add(1)
+
+	sh := &txMatRegistry[foundShard]
+	sh.mu.Lock()
+	cache := sh.entries[foundTx]
+	if cache == nil {
+		sh.mu.Unlock()
+		return freshMat, false, nil
+	}
+	for i := 0; i < cache.n; i++ {
+		if cache.inline[i].col == col {
+			if cache.inline[i].mat == staleMat {
+				cache.retired = append(cache.retired, staleMat)
+				cache.inline[i].mat = freshMat
+				cache.inline[i].epoch = ep
+				txMatReplaceCount.Add(1)
+				sh.mu.Unlock()
+				return freshMat, true, nil
+			}
+			if cache.inline[i].mat != nil {
+				existing := cache.inline[i].mat
+				sh.mu.Unlock()
+				_ = freshMat.Close()
+				txMaterializerReuseHits.Add(1)
+				return existing, true, nil
+			}
+		}
+	}
+	for i := range cache.extra {
+		if cache.extra[i].col == col {
+			if cache.extra[i].mat == staleMat {
+				cache.retired = append(cache.retired, staleMat)
+				cache.extra[i].mat = freshMat
+				cache.extra[i].epoch = ep
+				txMatReplaceCount.Add(1)
+				sh.mu.Unlock()
+				return freshMat, true, nil
+			}
+			if cache.extra[i].mat != nil {
+				existing := cache.extra[i].mat
+				sh.mu.Unlock()
+				_ = freshMat.Close()
+				txMaterializerReuseHits.Add(1)
+				return existing, true, nil
+			}
+		}
+	}
+	if cache.n < len(cache.inline) {
+		cache.inline[cache.n] = txMatEntry{col: col, mat: freshMat, epoch: ep}
+		cache.n++
+	} else {
+		cache.extra = append(cache.extra, txMatEntry{col: col, mat: freshMat, epoch: ep})
+	}
+	txMatReplaceCount.Add(1)
+	sh.mu.Unlock()
+	return freshMat, true, nil
+}
+
+func drainRetiredTxMaterializers(tx *collections.Transaction) {
+	if tx == nil {
+		return
+	}
+	sh := &txMatRegistry[txRegistryShardIdx(tx)]
+	var retired []*collections.StoredDocumentJSONMaterializer
+	sh.mu.Lock()
+	if cache := sh.entries[tx]; cache != nil && len(cache.retired) > 0 {
+		retired = cache.retired
+		cache.retired = nil
+		if cache.n == 0 && len(cache.extra) == 0 {
+			delete(sh.entries, tx)
+			cache.mgr = nil
+			cache.extra = nil
+			txMatCachePool.Put(cache)
+		}
+	}
+	sh.mu.Unlock()
+	for i, m := range retired {
+		if m != nil {
+			_ = m.Close()
+		}
+		retired[i] = nil
+	}
+}
+
+func hasTxMaterializers(tx *collections.Transaction) bool {
+	if tx == nil {
+		return false
+	}
+	sh := &txMatRegistry[txRegistryShardIdx(tx)]
+	sh.mu.Lock()
+	ok := sh.entries[tx] != nil
+	sh.mu.Unlock()
+	return ok
+}
+
+func txMaterializersNeedRefresh(tx *collections.Transaction, curEpoch txMatBackendEpoch) bool {
+	if tx == nil {
+		return false
+	}
+	sh := &txMatRegistry[txRegistryShardIdx(tx)]
+	sh.mu.Lock()
+	defer sh.mu.Unlock()
+	cache := sh.entries[tx]
+	if cache == nil {
+		return false
+	}
+	if !curEpoch.valid || len(cache.retired) > 0 {
+		return true
+	}
+	for i := 0; i < cache.n; i++ {
+		if !cache.inline[i].epoch.valid || cache.inline[i].epoch != curEpoch {
+			return true
+		}
+	}
+	for i := range cache.extra {
+		if !cache.extra[i].epoch.valid || cache.extra[i].epoch != curEpoch {
+			return true
+		}
+	}
+	return false
 }
 
 func (c *sqlConn) invalidateTxMaterializer(tx *collections.Transaction, col *collections.Collection) {
@@ -414,8 +721,9 @@ func (c *sqlConn) invalidateTxMaterializer(tx *collections.Transaction, col *col
 				}
 			}
 		}
-		if cache.n == 0 && len(cache.extra) == 0 {
+		if cache.n == 0 && len(cache.extra) == 0 && len(cache.retired) == 0 {
 			delete(sh.entries, tx)
+			cache.mgr = nil
 			cache.extra = nil
 			txMatCachePool.Put(cache)
 		}
@@ -454,6 +762,14 @@ func closeTxMaterializers(tx *collections.Transaction) {
 		cache.extra[i] = txMatEntry{}
 	}
 	cache.extra = nil
+	for i, m := range cache.retired {
+		if m != nil {
+			_ = m.Close()
+		}
+		cache.retired[i] = nil
+	}
+	cache.retired = nil
+	cache.mgr = nil
 	txMatCachePool.Put(cache)
 }
 
@@ -535,15 +851,6 @@ func (c *sqlConn) detachTxDDLUnlock() func() {
 	}
 	u := c.txDDLUnlock
 	c.txDDLUnlock = nil
-	if tx := c.activeTx; tx != nil && !tx.HasStagedDDL() && len(c.txDDLOps) == 0 && hasTxUpdateOpsLeases(tx) {
-		prev := u
-		return func() {
-			if prev != nil {
-				prev()
-			}
-			releaseTxUpdateOpsLeases(tx)
-		}
-	}
 	return u
 }
 
@@ -1693,7 +2000,19 @@ func (c *sqlConn) refreshReadCommittedSnapshot() error {
 	if c.activeTx == nil || c.activeTx.Isolation() != collections.IsolationReadCommitted {
 		return nil
 	}
-	return c.activeTx.RefreshSnapshot()
+	if err := c.activeTx.RefreshSnapshot(); err != nil {
+		return err
+	}
+	if hasTxMaterializers(c.activeTx) {
+		var mgr *collections.CollectionManager
+		if c.connector != nil {
+			mgr = c.connector.mgr
+		}
+		if txMaterializersNeedRefresh(c.activeTx, captureTxMatBackendEpoch(mgr)) {
+			closeTxMaterializers(c.activeTx)
+		}
+	}
+	return nil
 }
 
 // --- Transactional DML ---
@@ -3117,9 +3436,10 @@ func execUpdateInTx(
 			}
 		}
 		var (
-			stmtMat  *collections.StoredDocumentJSONMaterializer
-			stmtProj *collections.RowFieldProjector
-			incPaths []string
+			stmtMat    *collections.StoredDocumentJSONMaterializer
+			ownStmtMat bool
+			stmtProj   *collections.RowFieldProjector
+			incPaths   []string
 		)
 		if format == collections.DocumentFormatTemplateV1 && col != nil && len(targetIDs) > 0 {
 			appendIncPath := func(path string) {
@@ -3145,16 +3465,15 @@ func execUpdateInTx(
 					}
 				}
 			}
-			var (
-				ownStmtMat bool
-				mErr       error
-			)
+			var mErr error
 			stmtMat, ownStmtMat, mErr = conn.acquireTxMaterializer(tx, col)
 			if mErr != nil {
 				return 0, mErr
 			}
 			if ownStmtMat {
 				defer func() { _ = stmtMat.Close() }()
+			} else {
+				defer drainRetiredTxMaterializers(tx)
 			}
 			if len(incPaths) > 0 {
 				var pErr error
@@ -3165,9 +3484,10 @@ func execUpdateInTx(
 				defer func() { _ = stmtProj.Close() }()
 			}
 		}
-		// LIFO defer order: stagingActive flips false BEFORE stmtProj.Close()
-		// and stmtMat.Close() (or Commit/Rollback tx-materializer cleanup) run
-		// so later commit-time conflict rebases never touch closed handles.
+		// LIFO defer order: stagingActive flips false BEFORE stmtProj.Close(),
+		// drainRetiredTxMaterializers(tx), and stmtMat.Close() (or Commit/Rollback
+		// tx-materializer cleanup) run so later commit-time conflict rebases
+		// never touch closed handles.
 		var stagingActive atomic.Bool
 		stagingActive.Store(true)
 		defer stagingActive.Store(false)
@@ -3177,9 +3497,18 @@ func execUpdateInTx(
 			if len(targetIDs) > 8 {
 				tx.ReserveStagedWrites(stmt.Table, len(targetIDs))
 			}
+			seenMatReplace := txMatReplaceCount.Load()
 			for i, rawID := range targetIDs {
 				if err := ctx.Err(); err != nil {
 					return err
+				}
+				if !ownStmtMat && stmtMat != nil {
+					if curReplace := txMatReplaceCount.Load(); curReplace != seenMatReplace {
+						seenMatReplace = curReplace
+						if refreshedMat := lookupCachedTxMaterializer(tx, col); refreshedMat != nil {
+							stmtMat = refreshedMat
+						}
+					}
 				}
 				id := rawID
 				rowOps := single
@@ -3187,6 +3516,7 @@ func execUpdateInTx(
 					rowOps = perRow[i]
 				}
 				rowNarrow := opsHaveNarrowSignedIntInc(rowOps)
+				rowMat := stmtMat
 				// Commit-time safe rebase closure: reuses statement-scoped
 				// materializer/projector ONLY while stagingActive is true
 				// (synchronous stage-time evaluation), and falls back to fresh
@@ -3199,7 +3529,7 @@ func execUpdateInTx(
 						activeProjPaths []string
 					)
 					if stagingActive.Load() {
-						activeMat = stmtMat
+						activeMat = rowMat
 						activeProj = stmtProj
 						activeProjPaths = incPaths
 					}
@@ -3350,13 +3680,17 @@ func execUpdateInTx(
 									if err := validatePerRowUpdateOpsEnumColumns(ctx, mgr, stmt.Table, deltaOps); err != nil {
 										return 0, err
 									}
-									affected, err := stageDeltaRebases(joinRes.matchedIDs, nil, deltaOps)
-									if err == nil {
-										// Attach pooled []compiledUpdateOp slabs to tx so they stay
-										// alive through any commit-time RC conflict rebases and are
-										// cleared+returned strictly after Commit/Rollback returns.
+									if poolDeltaOps && !deltaLease.isEmpty() {
+										// Attach pooled []compiledUpdateOp slabs to tx BEFORE
+										// staging any rebase closures so they stay alive through
+										// commit-time RC conflict rebases (as well as panics,
+										// savepoint failures, or speculative fallbacks) and are
+										// cleared+returned strictly after Commit/Abort returns.
 										attachTxUpdateOpsLease(tx, deltaLease)
 										keepDeltaLease = true
+									}
+									affected, err := stageDeltaRebases(joinRes.matchedIDs, nil, deltaOps)
+									if err == nil {
 										commitLocks = true
 										return affected, nil
 									}
@@ -3367,6 +3701,9 @@ func execUpdateInTx(
 									// retry under the #1150 lock-and-refresh path before
 									// reporting SQLSTATE 23514.
 								}
+							}
+							if !keepDeltaLease {
+								deltaLease.release()
 							}
 						}
 					}
@@ -3437,6 +3774,9 @@ func execUpdateInTx(
 					}
 					var newRawJSON []byte
 					stagedRaw, hasStagedRaw := lookupStagedTemplateJSON(*stagedTemplateJSON, stmt.Table, pointID)
+					if format == collections.DocumentFormatTemplateV1 && col != nil && conn.canCacheTxMaterializer(tx) {
+						defer drainRetiredTxMaterializers(tx)
+					}
 					matched, changed, err := tx.Update(stmt.Table, pointID, func(current []byte) ([]byte, bool, error) {
 						var (
 							txMat    *collections.StoredDocumentJSONMaterializer
@@ -3508,10 +3848,11 @@ func execUpdateInTx(
 	}
 	pending := make([]pendingTxUpdate, 0, len(ids))
 	var (
-		mat          *collections.StoredDocumentJSONMaterializer
-		ownMat       bool
-		stmtProj     *collections.RowFieldProjector
-		stmtIncPaths []string
+		mat            *collections.StoredDocumentJSONMaterializer
+		ownMat         bool
+		seenMatReplace uint64
+		stmtProj       *collections.RowFieldProjector
+		stmtIncPaths   []string
 	)
 	defer func() {
 		if stmtProj != nil {
@@ -3519,6 +3860,8 @@ func execUpdateInTx(
 		}
 		if ownMat && mat != nil {
 			_ = mat.Close()
+		} else if !ownMat && tx != nil {
+			drainRetiredTxMaterializers(tx)
 		}
 	}()
 	if format == collections.DocumentFormatTemplateV1 && col != nil && len(ids) > 1 {
@@ -3567,10 +3910,20 @@ func execUpdateInTx(
 		if perRowOps != nil {
 			rowOps = perRowOps[i]
 		}
-		if format == collections.DocumentFormatTemplateV1 && col != nil && mat == nil {
-			mat, ownMat, err = conn.acquireTxMaterializer(tx, col)
-			if err != nil {
-				return 0, err
+		if format == collections.DocumentFormatTemplateV1 && col != nil {
+			if mat == nil {
+				mat, ownMat, err = conn.acquireTxMaterializer(tx, col)
+				if err != nil {
+					return 0, err
+				}
+				seenMatReplace = txMatReplaceCount.Load()
+			} else if !ownMat {
+				if curReplace := txMatReplaceCount.Load(); curReplace != seenMatReplace {
+					seenMatReplace = curReplace
+					if refreshedMat := lookupCachedTxMaterializer(tx, col); refreshedMat != nil {
+						mat = refreshedMat
+					}
+				}
 			}
 		}
 		stagedRaw, hasStagedRaw := lookupStagedTemplateJSON(*stagedTemplateJSON, stmt.Table, id)
@@ -3863,15 +4216,29 @@ func patchDocBytesForTxWithMatProj(
 		}
 		reencoded, changed, err := mat.PatchTemplateV1Document(current, patches)
 		if err != nil && callerProvidedMat && col != nil && isTemplateV1NotFoundError(err) {
-			// A newly learned template ID (e.g. inserted after the cached tx
-			// materializer capture) is not visible in the older snapshot: retry
-			// cleanly with a fresh materializer capture.
-			freshMat, fErr := col.NewStoredDocumentJSONMaterializer()
+			// A newly learned template ID (e.g. inserted or refreshed after the
+			// cached tx materializer capture) is not visible in the older
+			// snapshot: replace/reuse the cached tx materializer when registered
+			// so subsequent rows in the statement/tx reuse the fresh capture, or
+			// fall back to a one-shot materializer when mat is uncached.
+			retryMat, cached, fErr := replaceOrReuseRegisteredTxMaterializer(col, mat)
 			if fErr != nil {
 				return nil, nil, false, fErr
 			}
-			defer func() { _ = freshMat.Close() }()
-			reencoded, changed, err = freshMat.PatchTemplateV1Document(current, patches)
+			if !cached {
+				defer func() { _ = retryMat.Close() }()
+			}
+			reencoded, changed, err = retryMat.PatchTemplateV1Document(current, patches)
+			if err != nil && cached && isTemplateV1NotFoundError(err) {
+				freshMat, freshCached, fErr2 := replaceOrReuseRegisteredTxMaterializer(col, retryMat)
+				if fErr2 != nil {
+					return nil, nil, false, fErr2
+				}
+				if !freshCached {
+					defer func() { _ = freshMat.Close() }()
+				}
+				reencoded, changed, err = freshMat.PatchTemplateV1Document(current, patches)
+			}
 		}
 		if err != nil || !changed {
 			return nil, nil, false, err
@@ -5355,15 +5722,68 @@ const (
 )
 
 type txSelectValueChunker struct {
-	cols      int
-	exactOnly bool
-	usePool   bool
-	emitted   int
-	chunkRows int
-	buf       []query.Value
-	off       int
-	inline    [4]*pooledValuesSlab
-	handles   []*pooledValuesSlab
+	cols        int
+	exactOnly   bool
+	usePool     bool
+	emitted     int
+	chunkRows   int
+	buf         []query.Value
+	off         int
+	slackBytes  int64  // unconsumed chunk bytes + permanent rounded pool-class slack owned by this chunker
+	sharedSlack *int64 // optional shared slack accumulator across valChunker + orderChunker
+	inline      [4]*pooledValuesSlab
+	handles     []*pooledValuesSlab
+}
+
+func (c *txSelectValueChunker) addSlack(delta int64) {
+	if delta == 0 {
+		return
+	}
+	c.slackBytes += delta
+	if c.slackBytes < 0 {
+		c.slackBytes = 0
+	}
+	if c.sharedSlack != nil {
+		*c.sharedSlack += delta
+		if *c.sharedSlack < 0 {
+			*c.sharedSlack = 0
+		}
+	}
+}
+
+func (c *txSelectValueChunker) clearSlack() {
+	if c == nil {
+		return
+	}
+	if c.sharedSlack != nil && c.slackBytes > 0 {
+		*c.sharedSlack -= c.slackBytes
+		if *c.sharedSlack < 0 {
+			*c.sharedSlack = 0
+		}
+	}
+	c.slackBytes = 0
+}
+
+func (c *txSelectValueChunker) activeSlack() int64 {
+	if c == nil {
+		return 0
+	}
+	if c.sharedSlack != nil {
+		return *c.sharedSlack
+	}
+	return c.slackBytes
+}
+
+func (c *txSelectValueChunker) remainingBudget(maxMem, memUsed int64) int64 {
+	rem := maxMem - memUsed
+	if rem <= 0 {
+		return 0
+	}
+	slack := c.activeSlack()
+	if slack >= rem {
+		return 0
+	}
+	return rem - slack
 }
 
 func (c *txSelectValueChunker) addHandle(h *pooledValuesSlab) {
@@ -5386,6 +5806,7 @@ func (c *txSelectValueChunker) release() {
 	if c == nil {
 		return
 	}
+	c.clearSlack()
 	for i, h := range c.handles {
 		putPooledValuesSlab(h)
 		c.handles[i] = nil
@@ -5400,7 +5821,13 @@ func (c *txSelectValueChunker) release() {
 // idempotent cleanup closure (intended for Wave 7B #1386 queryRows.Close()).
 // Returns nil when no pooled slabs were borrowed.
 func (c *txSelectValueChunker) detachRelease() func() {
-	if c == nil || len(c.handles) == 0 {
+	if c == nil {
+		return nil
+	}
+	c.clearSlack()
+	if len(c.handles) == 0 {
+		c.buf = nil
+		c.off = 0
 		return nil
 	}
 	owned := make([]*pooledValuesSlab, len(c.handles))
@@ -5430,6 +5857,7 @@ func (c *txSelectValueChunker) alloc(maxMem, memUsed int64) []query.Value {
 		return make([]query.Value, n)
 	}
 	c.emitted++
+	valBytes := int64(unsafe.Sizeof(query.Value{}))
 	if len(c.buf)-c.off < n {
 		rows := c.chunkRows
 		if rows == 0 {
@@ -5444,8 +5872,8 @@ func (c *txSelectValueChunker) alloc(maxMem, memUsed int64) []query.Value {
 			rows = maxRowsByElems
 		}
 		if maxMem > 0 {
-			rem := maxMem - memUsed
-			rowBacking := int64(n) * int64(unsafe.Sizeof(query.Value{}))
+			rem := c.remainingBudget(maxMem, memUsed)
+			rowBacking := int64(n) * valBytes
 			if rem <= 0 || rowBacking <= 0 {
 				rows = 1
 			} else {
@@ -5460,23 +5888,33 @@ func (c *txSelectValueChunker) alloc(maxMem, memUsed int64) []query.Value {
 		}
 		c.chunkRows = rows
 		need := rows * n
+		var allocElems int
 		if c.usePool {
 			_, classCap, ok := valuesSlabPoolClass(need)
-			if ok && (maxMem <= 0 || int64(classCap)*int64(unsafe.Sizeof(query.Value{})) <= maxMem-memUsed) {
+			if ok && (maxMem <= 0 || int64(classCap)*valBytes <= c.remainingBudget(maxMem, memUsed)) {
 				buf, h := getPooledValuesSlab(need)
 				c.buf = buf
 				c.addHandle(h)
+				if h != nil {
+					allocElems = cap(h.buf)
+				} else {
+					allocElems = len(buf)
+				}
 			} else {
 				c.buf = make([]query.Value, need)
+				allocElems = need
 			}
 		} else {
 			c.buf = make([]query.Value, need)
+			allocElems = need
 		}
 		c.off = 0
+		c.addSlack(int64(allocElems) * valBytes)
 	}
 	s := c.off
 	e := s + n
 	c.off = e
+	c.addSlack(-int64(n) * valBytes)
 	return c.buf[s:e:e]
 }
 
@@ -5811,12 +6249,20 @@ func executeSelectInTxCore(
 	scalars := make([]collections.ProjectedScalar, len(paths))
 	tuple := make([]query.Value, len(paths))
 	var memUsed int64
+	var chunkerSlackBytes int64
 	if valChunker == nil {
 		valChunker = &txSelectValueChunker{}
 	}
 	valChunker.cols = len(compiledProj)
 	valChunker.exactOnly = hasPointID
-	orderChunker := txSelectValueChunker{cols: len(compiledOrder), exactOnly: hasPointID, usePool: true}
+	valChunker.sharedSlack = &chunkerSlackBytes
+	defer func() { valChunker.sharedSlack = nil }()
+	orderChunker := txSelectValueChunker{
+		cols:        len(compiledOrder),
+		exactOnly:   hasPointID,
+		usePool:     true,
+		sharedSlack: &chunkerSlackBytes,
+	}
 	defer orderChunker.release()
 	idChunker := txSelectByteChunker{exactOnly: hasPointID}
 
@@ -5881,9 +6327,10 @@ func executeSelectInTxCore(
 			}
 			vals[i] = cloneTxSelectValueOwned(v)
 		}
+		rowPendingMem := memUsed + int64(len(vals))*int64(unsafe.Sizeof(query.Value{}))
 		var orderVals []query.Value
 		if len(compiledOrder) > 0 {
-			orderVals = orderChunker.alloc(maxMem, memUsed)
+			orderVals = orderChunker.alloc(maxMem, rowPendingMem)
 			for i, ce := range compiledOrder {
 				v, err := ce.Eval(tuple, meta, arena, query.NullSemanticsSQL)
 				if err != nil {
@@ -5891,9 +6338,10 @@ func executeSelectInTxCore(
 				}
 				orderVals[i] = cloneTxSelectValueOwned(v)
 			}
+			rowPendingMem += int64(len(orderVals)) * int64(unsafe.Sizeof(query.Value{}))
 		}
 		return query.Row{
-			ID:     idChunker.copyID(id, maxMem, memUsed),
+			ID:     idChunker.copyID(id, maxMem, rowPendingMem+chunkerSlackBytes),
 			Values: vals,
 		}, orderVals, true, nil
 	}

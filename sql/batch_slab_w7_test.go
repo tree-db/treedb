@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	stdsql "database/sql"
+	"database/sql/driver"
+	"errors"
 	"fmt"
 	"strconv"
 	"strings"
@@ -757,6 +759,616 @@ func TestW7_1385_ValuesSlabAuditB4096AndErrorRelease(t *testing.T) {
 	wantRow0Bytes := estimateRowBytes([]query.Value{query.Int64Value(1), query.Int64Value(10)})
 	if ec.budget.used != wantRow0Bytes {
 		t.Fatalf("expected budget.used==%d (row0 exact bytes, pool slack refunded) after evalValuesListPooled error release, got %d", wantRow0Bytes, ec.budget.used)
+	}
+}
+
+func TestW7_1385_Helium1_DeltaLeaseAttachedBeforeStageDeltaRebases(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	_, conn, db := w7_1385_openNativeCOWDB(t)
+
+	if _, err := db.ExecContext(ctx, `
+		CREATE TABLE accts_h1_w7 (
+			id BIGINT PRIMARY KEY,
+			balance BIGINT NOT NULL CHECK (balance >= 0),
+			narrow SMALLINT NOT NULL,
+			tag TEXT NOT NULL,
+			active BOOLEAN NOT NULL
+		) ENGINE = row
+	`); err != nil {
+		t.Fatalf("create table: %v", err)
+	}
+	for i := 1; i <= 16; i++ {
+		if _, err := db.ExecContext(ctx, `INSERT INTO accts_h1_w7 (id, balance, narrow, tag, active) VALUES ($1, $2, $3, $4, $5)`,
+			i, i*100, i*10, fmt.Sprintf("r_%d", i), i%2 == 0); err != nil {
+			t.Fatalf("seed %d: %v", i, err)
+		}
+	}
+
+	// 1. Speculative CHECK failure after row 0 staged in stageDeltaRebases:
+	// deltaLease is attached BEFORE stageDeltaRebases runs, stays live until
+	// tx ends, and survives subsequent RC conflict rebase + Commit cleanly.
+	drvConn, err := conn.Connect(ctx)
+	if err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	defer func() { _ = drvConn.Close() }()
+	sc := drvConn.(*sqlConn)
+	drvTx, err := sc.BeginTx(ctx, driver.TxOptions{Isolation: driver.IsolationLevel(stdsql.LevelReadCommitted)})
+	if err != nil {
+		t.Fatalf("BeginTx: %v", err)
+	}
+	rawTx := sc.activeTx
+
+	if _, err := sc.ExecContext(ctx, `
+		UPDATE accts_h1_w7
+		SET balance = balance + v.delta
+		FROM (VALUES (1, 50), (2, -999999), (3, 50)) AS v(id, delta)
+		WHERE accts_h1_w7.id = v.id
+	`, nil); err == nil {
+		_ = drvTx.Rollback()
+		t.Fatalf("expected CHECK violation error")
+	}
+	if !hasTxUpdateOpsLeases(rawTx) {
+		_ = drvTx.Rollback()
+		t.Fatalf("expected deltaLease attached before stageDeltaRebases to remain owned by active tx until Commit/Rollback")
+	}
+
+	// Stage a valid delta rebase in the same tx, force a concurrent conflict, and commit.
+	if _, err := sc.ExecContext(ctx, `
+		UPDATE accts_h1_w7
+		SET balance = balance + v.delta
+		FROM (VALUES (1, 25), (3, 35)) AS v(id, delta)
+		WHERE accts_h1_w7.id = v.id
+	`, nil); err != nil {
+		_ = drvTx.Rollback()
+		t.Fatalf("valid multi-update after failed statement: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `
+		UPDATE accts_h1_w7
+		SET balance = balance + v.delta
+		FROM (VALUES (1, 5), (3, 7)) AS v(id, delta)
+		WHERE accts_h1_w7.id = v.id
+	`); err != nil {
+		_ = drvTx.Rollback()
+		t.Fatalf("concurrent conflict update: %v", err)
+	}
+	if err := drvTx.Commit(); err != nil {
+		t.Fatalf("Commit: %v", err)
+	}
+	if hasTxUpdateOpsLeases(rawTx) || txUpdateOpsRegistryLen() != 0 {
+		t.Fatalf("expected zero remaining updateOpsLeases after Commit, len=%d", txUpdateOpsRegistryLen())
+	}
+
+	var b1, b2, b3 int64
+	if err := db.QueryRowContext(ctx, `SELECT balance FROM accts_h1_w7 WHERE id = 1`).Scan(&b1); err != nil || b1 != 130 {
+		t.Fatalf("id=1 balance=%d err=%v want 130", b1, err)
+	}
+	if err := db.QueryRowContext(ctx, `SELECT balance FROM accts_h1_w7 WHERE id = 2`).Scan(&b2); err != nil || b2 != 200 {
+		t.Fatalf("id=2 balance=%d err=%v want 200", b2, err)
+	}
+	if err := db.QueryRowContext(ctx, `SELECT balance FROM accts_h1_w7 WHERE id = 3`).Scan(&b3); err != nil || b3 != 342 {
+		t.Fatalf("id=3 balance=%d err=%v want 342", b3, err)
+	}
+
+	// 2. Non-CHECK mid-loop error in stageDeltaRebases (SMALLINT overflow on row 2
+	// after row 1 staged): deltaLease remains attached until Rollback() completes.
+	drvTx2, err := sc.BeginTx(ctx, driver.TxOptions{Isolation: driver.IsolationLevel(stdsql.LevelReadCommitted)})
+	if err != nil {
+		t.Fatalf("BeginTx 2: %v", err)
+	}
+	rawTx2 := sc.activeTx
+	if _, err := sc.ExecContext(ctx, `
+		UPDATE accts_h1_w7
+		SET narrow = narrow + v.delta
+		FROM (VALUES (1, 5), (2, 40000)) AS v(id, delta)
+		WHERE accts_h1_w7.id = v.id
+	`, nil); err == nil {
+		_ = drvTx2.Rollback()
+		t.Fatalf("expected SMALLINT overflow error")
+	}
+	if !hasTxUpdateOpsLeases(rawTx2) {
+		_ = drvTx2.Rollback()
+		t.Fatalf("expected deltaLease to remain attached to rawTx2 until Rollback")
+	}
+	if err := drvTx2.Rollback(); err != nil {
+		t.Fatalf("Rollback 2: %v", err)
+	}
+	if hasTxUpdateOpsLeases(rawTx2) || txUpdateOpsRegistryLen() != 0 {
+		t.Fatalf("expected zero updateOpsLeases after Rollback 2, len=%d", txUpdateOpsRegistryLen())
+	}
+}
+
+func TestW7_1385_Helium2_DetachDDLUnlockDoesNotPrematurelyReleaseUpdateOpsLease(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	_, conn, db := w7_1385_openNativeCOWDB(t)
+
+	if _, err := db.ExecContext(ctx, `
+		CREATE TABLE accts_h2_w7 (
+			id BIGINT PRIMARY KEY,
+			balance BIGINT NOT NULL,
+			tag TEXT NOT NULL,
+			active BOOLEAN NOT NULL
+		) ENGINE = row
+	`); err != nil {
+		t.Fatalf("create accts_h2_w7: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, w7_1385_buildInsertSQL("accts_h2_w7", 1, 16)); err != nil {
+		t.Fatalf("seed accts_h2_w7: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `CREATE TABLE fk_parent_h2 (id BIGINT PRIMARY KEY) ENGINE = row`); err != nil {
+		t.Fatalf("create fk_parent_h2: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `CREATE TABLE fk_child_h2 (id BIGINT PRIMARY KEY, pid BIGINT REFERENCES fk_parent_h2(id) DEFERRABLE INITIALLY DEFERRED) ENGINE = row`); err != nil {
+		t.Fatalf("create fk_child_h2: %v", err)
+	}
+
+	drvConn, err := conn.Connect(ctx)
+	if err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	defer func() { _ = drvConn.Close() }()
+	sc := drvConn.(*sqlConn)
+
+	// 1. Verify beforeCommitTestHook (which runs AFTER detachTxDDLUnlock + clearActiveTx
+	// and BEFORE tx.Commit) observes intact updateOpsLeases, AND a concurrent conflict
+	// committed at that exact point rebases cleanly during tx.Commit!
+	drvTx, err := sc.BeginTx(ctx, driver.TxOptions{Isolation: driver.IsolationLevel(stdsql.LevelReadCommitted)})
+	if err != nil {
+		t.Fatalf("BeginTx 1: %v", err)
+	}
+	rawTx1 := sc.activeTx
+	if err := sc.acquireTxDDLReadLock(ctx); err != nil {
+		_ = drvTx.Rollback()
+		t.Fatalf("acquireTxDDLReadLock: %v", err)
+	}
+	if _, err := sc.ExecContext(ctx, `
+		UPDATE accts_h2_w7
+		SET balance = balance + v.delta
+		FROM (VALUES (1, 11), (2, 22)) AS v(id, delta)
+		WHERE accts_h2_w7.id = v.id
+	`, nil); err != nil {
+		_ = drvTx.Rollback()
+		t.Fatalf("stage multi-update 1: %v", err)
+	}
+	hookRan := false
+	sc.beforeCommitTestHook = func() {
+		hookRan = true
+		if !hasTxUpdateOpsLeases(rawTx1) {
+			t.Errorf("updateOpsLease was prematurely released before tx.Commit()")
+		}
+		if _, cErr := db.ExecContext(ctx, `
+			UPDATE accts_h2_w7
+			SET balance = balance + v.delta
+			FROM (VALUES (1, 1000), (2, 2000)) AS v(id, delta)
+			WHERE accts_h2_w7.id = v.id
+		`); cErr != nil {
+			t.Errorf("concurrent conflict in beforeCommitTestHook: %v", cErr)
+		}
+	}
+	err = drvTx.Commit()
+	sc.beforeCommitTestHook = nil
+	if err != nil {
+		t.Fatalf("Commit 1: %v", err)
+	}
+	if !hookRan {
+		t.Fatalf("expected beforeCommitTestHook to run")
+	}
+	if hasTxUpdateOpsLeases(rawTx1) || txUpdateOpsRegistryLen() != 0 {
+		t.Fatalf("updateOpsLease not released after Commit 1: len=%d", txUpdateOpsRegistryLen())
+	}
+	var got1, got2 int64
+	if err := db.QueryRowContext(ctx, `SELECT balance FROM accts_h2_w7 WHERE id = 1`).Scan(&got1); err != nil || got1 != 100+11+1000 {
+		t.Fatalf("id=1 balance=%d err=%v want %d", got1, err, 100+11+1000)
+	}
+	if err := db.QueryRowContext(ctx, `SELECT balance FROM accts_h2_w7 WHERE id = 2`).Scan(&got2); err != nil || got2 != 200+22+2000 {
+		t.Fatalf("id=2 balance=%d err=%v want %d", got2, err, 200+22+2000)
+	}
+
+	// 2. Verify detachTxDDLUnlock() + releaseTxDDLUnlock() before tx.Abort() does NOT
+	// release updateOpsLeases early on Rollback!
+	drvTx2, err := sc.BeginTx(ctx, driver.TxOptions{Isolation: driver.IsolationLevel(stdsql.LevelReadCommitted)})
+	if err != nil {
+		t.Fatalf("BeginTx 2: %v", err)
+	}
+	rawTx2 := sc.activeTx
+	if err := sc.acquireTxDDLReadLock(ctx); err != nil {
+		_ = drvTx2.Rollback()
+		t.Fatalf("acquireTxDDLReadLock 2: %v", err)
+	}
+	if _, err := sc.ExecContext(ctx, `
+		UPDATE accts_h2_w7
+		SET balance = balance + v.delta
+		FROM (VALUES (3, 33), (4, 44)) AS v(id, delta)
+		WHERE accts_h2_w7.id = v.id
+	`, nil); err != nil {
+		_ = drvTx2.Rollback()
+		t.Fatalf("stage multi-update 2: %v", err)
+	}
+	unlock := sc.detachTxDDLUnlock()
+	releaseTxDDLUnlock(unlock)
+	if !hasTxUpdateOpsLeases(rawTx2) {
+		_ = drvTx2.Rollback()
+		t.Fatalf("releaseTxDDLUnlock prematurely released updateOpsLeases before tx.Abort()")
+	}
+	if err := drvTx2.Rollback(); err != nil {
+		t.Fatalf("Rollback 2: %v", err)
+	}
+	if hasTxUpdateOpsLeases(rawTx2) || txUpdateOpsRegistryLen() != 0 {
+		t.Fatalf("updateOpsLease not released after Rollback 2: len=%d", txUpdateOpsRegistryLen())
+	}
+
+	// 3. Verify commitActiveTx deferred-FK violation abort path cleans up leases strictly after Commit returns error.
+	drvTx3, err := sc.BeginTx(ctx, driver.TxOptions{Isolation: driver.IsolationLevel(stdsql.LevelReadCommitted)})
+	if err != nil {
+		t.Fatalf("BeginTx 3: %v", err)
+	}
+	rawTx3 := sc.activeTx
+	if _, err := sc.ExecContext(ctx, `
+		UPDATE accts_h2_w7
+		SET balance = balance + v.delta
+		FROM (VALUES (5, 55), (6, 66)) AS v(id, delta)
+		WHERE accts_h2_w7.id = v.id
+	`, nil); err != nil {
+		_ = drvTx3.Rollback()
+		t.Fatalf("stage multi-update 3: %v", err)
+	}
+	if _, err := sc.ExecContext(ctx, `INSERT INTO fk_child_h2 (id, pid) VALUES (1, 999999)`, nil); err != nil {
+		_ = drvTx3.Rollback()
+		t.Fatalf("stage deferred FK child insert: %v", err)
+	}
+	if !hasTxUpdateOpsLeases(rawTx3) {
+		_ = drvTx3.Rollback()
+		t.Fatalf("expected active updateOpsLease before deferred-FK Commit failure")
+	}
+	if err := drvTx3.Commit(); err == nil {
+		t.Fatalf("expected deferred FK violation on Commit 3")
+	}
+	if hasTxUpdateOpsLeases(rawTx3) || txUpdateOpsRegistryLen() != 0 {
+		t.Fatalf("updateOpsLease leaked after deferred-FK Commit abort: len=%d", txUpdateOpsRegistryLen())
+	}
+}
+
+func TestW7_1385_Helium3_TxMaterializerRefreshAndTemplateNotFoundCacheReplace(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	owner, conn, db := w7_1385_openNativeCOWDB(t)
+
+	if _, err := db.ExecContext(ctx, `
+		CREATE TABLE accts_h3_w7 (
+			id BIGINT PRIMARY KEY,
+			balance BIGINT NOT NULL,
+			tag TEXT NOT NULL,
+			active BOOLEAN NOT NULL,
+			meta JSON
+		) ENGINE = row
+	`); err != nil {
+		t.Fatalf("create table: %v", err)
+	}
+	for i := 1; i <= 16; i++ {
+		if _, err := db.ExecContext(ctx, `INSERT INTO accts_h3_w7 (id, balance, tag, active, meta) VALUES ($1, $2, $3, $4, '{"seed":1}')`,
+			i, i*100, fmt.Sprintf("r_%d", i), i%2 == 0); err != nil {
+			t.Fatalf("seed %d: %v", i, err)
+		}
+	}
+
+	baseActiveCuts := w7_1385_cowStatUint64(t, owner, "treedb.cache.cow.active_cuts")
+
+	drvConn, err := conn.Connect(ctx)
+	if err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	defer func() { _ = drvConn.Close() }()
+	sc := drvConn.(*sqlConn)
+
+	// Part A: refreshReadCommittedSnapshot keeps cached txMat when no concurrent
+	// commit occurred, and closes it immediately when the RC snapshot advances.
+	drvTxA, err := sc.BeginTx(ctx, driver.TxOptions{Isolation: driver.IsolationLevel(stdsql.LevelReadCommitted)})
+	if err != nil {
+		t.Fatalf("BeginTx A: %v", err)
+	}
+	rawTxA := sc.activeTx
+	if _, err := sc.ExecContext(ctx, `UPDATE accts_h3_w7 SET tag = 'a1' WHERE id = 1`, nil); err != nil {
+		_ = drvTxA.Rollback()
+		t.Fatalf("update a1: %v", err)
+	}
+	if !hasTxMaterializers(rawTxA) {
+		_ = drvTxA.Rollback()
+		t.Fatalf("expected cached tx materializer after update a1")
+	}
+	if err := sc.refreshReadCommittedSnapshot(); err != nil {
+		_ = drvTxA.Rollback()
+		t.Fatalf("refreshReadCommittedSnapshot unchanged: %v", err)
+	}
+	if !hasTxMaterializers(rawTxA) {
+		_ = drvTxA.Rollback()
+		t.Fatalf("refreshReadCommittedSnapshot should preserve cached tx materializer when snapshot did not advance")
+	}
+	if _, err := db.ExecContext(ctx, `UPDATE accts_h3_w7 SET tag = 'concurrent_commit' WHERE id = 16`); err != nil {
+		_ = drvTxA.Rollback()
+		t.Fatalf("concurrent commit: %v", err)
+	}
+	if err := sc.refreshReadCommittedSnapshot(); err != nil {
+		_ = drvTxA.Rollback()
+		t.Fatalf("refreshReadCommittedSnapshot after concurrent commit: %v", err)
+	}
+	if hasTxMaterializers(rawTxA) {
+		_ = drvTxA.Rollback()
+		t.Fatalf("refreshReadCommittedSnapshot must close stale cached tx materializers when snapshot advances")
+	}
+	if err := drvTxA.Commit(); err != nil {
+		t.Fatalf("Commit A: %v", err)
+	}
+
+	// Part B: Mid-statement template-v1-not-found (e.g. snapshot advanced during
+	// row-lock refresh while txMatRegistry still holds an older cached txMat)
+	// replaces the cached txMat ONCE and reuses it across all remaining N-1 rows
+	// and subsequent statements!
+	drvTxB, err := sc.BeginTx(ctx, driver.TxOptions{Isolation: driver.IsolationLevel(stdsql.LevelReadCommitted)})
+	if err != nil {
+		t.Fatalf("BeginTx B: %v", err)
+	}
+	rawTxB := sc.activeTx
+	if _, err := sc.ExecContext(ctx, `UPDATE accts_h3_w7 SET tag = 'warm_b' WHERE id = 1`, nil); err != nil {
+		_ = drvTxB.Rollback()
+		t.Fatalf("warm_b: %v", err)
+	}
+	if !hasTxMaterializers(rawTxB) {
+		_ = drvTxB.Rollback()
+		t.Fatalf("expected warm cached tx materializer on rawTxB")
+	}
+
+	const newTplRows = 12
+	for i := 0; i < newTplRows; i++ {
+		id := 201 + i
+		if _, err := db.ExecContext(ctx,
+			`INSERT INTO accts_h3_w7 (id, balance, tag, active, meta) VALUES ($1, $2, 'new_tpl', true, '{"helium3_brand_new_tpl":{"deep":7,"arr":[1,2,3]}}')`,
+			id, id*10); err != nil {
+			_ = drvTxB.Rollback()
+			t.Fatalf("insert new template row %d: %v", id, err)
+		}
+	}
+	// Advance rawTxB directly (bypassing sc.refreshReadCommittedSnapshot) to
+	// simulate mid-statement LockKeyForReadCommittedRefresh advancing rawTxB
+	// while txMatRegistry[rawTxB] still holds the pre-insert materializer.
+	if err := rawTxB.RefreshSnapshot(); err != nil {
+		_ = drvTxB.Rollback()
+		t.Fatalf("rawTxB.RefreshSnapshot: %v", err)
+	}
+
+	parsedBatch, err := Parse(`UPDATE accts_h3_w7 SET tag = 'patched_batch_h3' WHERE id >= 201`)
+	if err != nil {
+		_ = drvTxB.Rollback()
+		t.Fatalf("Parse batch update: %v", err)
+	}
+	opensBefore := txMaterializerOpenCount.Load()
+	reusesBefore := txMaterializerReuseHits.Load()
+	affected, err := execUpdateInTx(ctx, sc, conn.mgr, rawTxB, &sc.stagedTemplateJSON, parsedBatch.(*UpdateStmt), nil, query.QueryOptions{})
+	if err != nil {
+		_ = drvTxB.Rollback()
+		t.Fatalf("execUpdateInTx 12 new-template rows: %v", err)
+	}
+	if affected != newTplRows {
+		_ = drvTxB.Rollback()
+		t.Fatalf("affected=%d want %d", affected, newTplRows)
+	}
+	deltaOpens := txMaterializerOpenCount.Load() - opensBefore
+	deltaReuses := txMaterializerReuseHits.Load() - reusesBefore
+	if deltaOpens != 1 {
+		_ = drvTxB.Rollback()
+		t.Fatalf("12 new-template rows opened %d materializers, want 1 (cached replacement reused for rows 1..11)", deltaOpens)
+	}
+	if deltaReuses < 1 {
+		_ = drvTxB.Rollback()
+		t.Fatalf("expected cached materializer reuse hits >= 1, got %d", deltaReuses)
+	}
+
+	// Subsequent single-row update on one of those new-template rows must reuse
+	// the replaced cached materializer with 0 new opens!
+	parsedSingle, err := Parse(`UPDATE accts_h3_w7 SET tag = 'patched_single_h3' WHERE id = 205`)
+	if err != nil {
+		_ = drvTxB.Rollback()
+		t.Fatalf("Parse single update: %v", err)
+	}
+	opensBeforeSingle := txMaterializerOpenCount.Load()
+	reusesBeforeSingle := txMaterializerReuseHits.Load()
+	affectedSingle, err := execUpdateInTx(ctx, sc, conn.mgr, rawTxB, &sc.stagedTemplateJSON, parsedSingle.(*UpdateStmt), nil, query.QueryOptions{})
+	if err != nil || affectedSingle != 1 {
+		_ = drvTxB.Rollback()
+		t.Fatalf("execUpdateInTx single row: affected=%d err=%v", affectedSingle, err)
+	}
+	if gotOpens := txMaterializerOpenCount.Load() - opensBeforeSingle; gotOpens != 0 {
+		_ = drvTxB.Rollback()
+		t.Fatalf("subsequent single-row update opened %d materializers, want 0", gotOpens)
+	}
+	if gotReuses := txMaterializerReuseHits.Load() - reusesBeforeSingle; gotReuses < 1 {
+		_ = drvTxB.Rollback()
+		t.Fatalf("subsequent single-row update reuses=%d, want >= 1", gotReuses)
+	}
+
+	if err := drvTxB.Commit(); err != nil {
+		t.Fatalf("Commit B: %v", err)
+	}
+	if regLen := txMatRegistryLen(); regLen != 0 {
+		t.Fatalf("post-commit txMatRegistryLen=%d want 0", regLen)
+	}
+	if views := w7_1385_cowStatUint64(t, owner, "treedb.cache.cow.views"); views != 0 {
+		t.Fatalf("post-commit cow.views=%d want 0", views)
+	}
+	if activeCuts := w7_1385_cowStatUint64(t, owner, "treedb.cache.cow.active_cuts"); activeCuts != baseActiveCuts {
+		t.Fatalf("post-commit cow.active_cuts=%d want %d", activeCuts, baseActiveCuts)
+	}
+
+	// Verify Rollback after cached txMat open + unchanged refresh releases all
+	// COW external leases/bytes back to exact pre-tx baseline.
+	preRBLeases := w7_1385_cowStatUint64(t, owner, "treedb.cache.cow.external_leases")
+	preRBBytes := w7_1385_cowStatUint64(t, owner, "treedb.cache.cow.external_bytes")
+	drvTxRB, err := sc.BeginTx(ctx, driver.TxOptions{Isolation: driver.IsolationLevel(stdsql.LevelReadCommitted)})
+	if err != nil {
+		t.Fatalf("BeginTx RB: %v", err)
+	}
+	if _, err := sc.ExecContext(ctx, `UPDATE accts_h3_w7 SET tag = 'rb_h3' WHERE id = 205`, nil); err != nil {
+		_ = drvTxRB.Rollback()
+		t.Fatalf("update rb_h3: %v", err)
+	}
+	if err := drvTxRB.Rollback(); err != nil {
+		t.Fatalf("Rollback RB: %v", err)
+	}
+	if leases := w7_1385_cowStatUint64(t, owner, "treedb.cache.cow.external_leases"); leases != preRBLeases {
+		t.Fatalf("post-rollback external_leases=%d want %d", leases, preRBLeases)
+	}
+	if extBytes := w7_1385_cowStatUint64(t, owner, "treedb.cache.cow.external_bytes"); extBytes != preRBBytes {
+		t.Fatalf("post-rollback external_bytes=%d want %d", extBytes, preRBBytes)
+	}
+}
+
+func TestW7_1385_Helium4_TxSelectValueChunkerSlackAccounting(t *testing.T) {
+	valBytes := int64(unsafe.Sizeof(query.Value{}))
+
+	// 1. Single pooled chunker retains rounded power-of-two pool-class slack
+	// across chunk progression so chunk 2 never over-borrows past maxMem.
+	{
+		vc := txSelectValueChunker{cols: 3, usePool: true}
+		// maxMem fits 51 consumed slots (row 0 exact + 16 chunk1 rows) + 256 slots.
+		// Because chunk1 (need=48, classCap=64) retains 16 slots of rounded pool
+		// slack in handles[0], only 240 slots remain at row 17 (< 256 classCap,
+		// >= 192 exact chunk2 need).
+		maxMem := (51 + 256) * valBytes
+		var used int64
+		_ = vc.alloc(maxMem, used) // row 0 exact (3 slots)
+		used += 3 * valBytes
+		if vc.slackBytes != 0 {
+			t.Fatalf("row 0 slackBytes=%d want 0", vc.slackBytes)
+		}
+		for row := 1; row <= 16; row++ {
+			_ = vc.alloc(maxMem, used)
+			used += 3 * valBytes
+		}
+		if len(vc.handles) != 1 {
+			t.Fatalf("after chunk1 expected 1 pooled handle, got %d", len(vc.handles))
+		}
+		if wantSlack := (64 - 48) * valBytes; vc.slackBytes != wantSlack {
+			t.Fatalf("after consuming chunk1 (48 of 64), slackBytes=%d want %d", vc.slackBytes, wantSlack)
+		}
+		// Row 17 triggers chunk2 (rows=64, need=192, classCap=256). With 16*valBytes
+		// slack still pinned by handles[0], remaining budget is 240*valBytes < 256*valBytes,
+		// so chunk2 MUST fall back to exact 192-slot unpooled allocation!
+		_ = vc.alloc(maxMem, used)
+		if len(vc.handles) != 1 {
+			t.Fatalf("chunk2 over-borrowed 256-slot pooled slab despite 16-slot active slack (handles=%d, want 1)", len(vc.handles))
+		}
+		if len(vc.buf) != 192 {
+			t.Fatalf("chunk2 exact fallback len=%d want 192", len(vc.buf))
+		}
+		vc.release()
+		if vc.slackBytes != 0 {
+			t.Fatalf("post-release slackBytes=%d want 0", vc.slackBytes)
+		}
+	}
+
+	// 2. Paired valChunker + orderChunker sharing sharedSlack on the same row
+	// never double-spend remaining maxMem.
+	{
+		var sharedSlack int64
+		valC := txSelectValueChunker{cols: 3, usePool: true, sharedSlack: &sharedSlack}
+		ordC := txSelectValueChunker{cols: 3, usePool: true, sharedSlack: &sharedSlack}
+		maxMem := 100 * valBytes
+
+		// Row 0 exact (3 + 3 = 6 slots)
+		_ = valC.alloc(maxMem, 0)
+		_ = ordC.alloc(maxMem, 3*valBytes)
+		memUsed := 6 * valBytes
+
+		// Row 1: 94 slots remain. valC borrows 64-slot pooled slab (consuming 3,
+		// leaving 61 slots of sharedSlack). ordC sees 100 - (6+3) - 61 = 30 slots
+		// remaining -> clamps to exact 30-slot unpooled chunk instead of a second
+		// 64-slot pooled slab!
+		vals := valC.alloc(maxMem, memUsed)
+		if len(valC.handles) != 1 || sharedSlack != 61*valBytes {
+			t.Fatalf("after valC row 1: handles=%d sharedSlack=%d want 1 / %d", len(valC.handles), sharedSlack, 61*valBytes)
+		}
+		_ = ordC.alloc(maxMem, memUsed+int64(len(vals))*valBytes)
+		if len(ordC.handles) != 0 {
+			t.Fatalf("ordC over-borrowed pooled slab exceeding shared maxMem (handles=%d)", len(ordC.handles))
+		}
+		if len(ordC.buf) != 30 {
+			t.Fatalf("ordC clamped chunk len=%d want 30", len(ordC.buf))
+		}
+		ordC.release()
+		releaseVal := valC.detachRelease()
+		if sharedSlack != 0 {
+			t.Fatalf("sharedSlack after release+detachRelease=%d want 0", sharedSlack)
+		}
+		if releaseVal != nil {
+			releaseVal()
+		}
+	}
+
+	// 3. End-to-end executeSelectInTxWithPool(..., true) with ORDER BY preserves
+	// exact MaxMemoryBytes success and exactBytes-1 ErrMemoryLimitExceeded.
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	_, conn, db := w7_1385_openNativeCOWDB(t)
+	if _, err := db.ExecContext(ctx, `CREATE TABLE sel_h4_w7 (id BIGINT PRIMARY KEY, balance BIGINT NOT NULL, tag TEXT NOT NULL, active BOOLEAN NOT NULL) ENGINE = row`); err != nil {
+		t.Fatalf("create table: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, w7_1385_buildInsertSQL("sel_h4_w7", 1, 10)); err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+	col, err := conn.mgr.OpenCollection("sel_h4_w7")
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+	parsed, err := Parse(`SELECT id, balance, tag FROM sel_h4_w7 WHERE id IN (1,2,3,4,5,6,7,8,9,10) ORDER BY balance DESC`)
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	sel := parsed.(*SelectStmt)
+	tx, err := conn.mgr.BeginTransaction(collections.TransactionOptions{Isolation: collections.IsolationReadCommitted})
+	if err != nil {
+		t.Fatalf("BeginTransaction: %v", err)
+	}
+	defer func() { _ = tx.Abort() }()
+
+	_, unbounded, relUnbounded, err := executeSelectInTxWithPool(ctx, col, conn.mgr, tx, nil, sel, nil, query.QueryOptions{}, true)
+	if err != nil {
+		t.Fatalf("unbounded executeSelectInTxWithPool: %v", err)
+	}
+	var exactBytes int64
+	for _, r := range unbounded.Rows {
+		rb := int64(len(r.ID)) + 64
+		for _, v := range r.Values {
+			rb += query.ValueApproxBytes(v)
+		}
+		rb += query.ValueApproxBytes(r.Values[1]) // ORDER BY balance
+		exactBytes += rb
+	}
+	if relUnbounded != nil {
+		relUnbounded()
+	}
+
+	_, resExact, relExact, err := executeSelectInTxWithPool(ctx, col, conn.mgr, tx, nil, sel, nil, query.QueryOptions{MaxMemoryBytes: exactBytes}, true)
+	if err != nil {
+		t.Fatalf("exact MaxMemoryBytes (%d) with poolValues=true failed: %v", exactBytes, err)
+	}
+	if len(resExact.Rows) != 10 || resExact.Rows[0].Values[0].I64 != 10 || resExact.Rows[9].Values[0].I64 != 1 {
+		if relExact != nil {
+			relExact()
+		}
+		t.Fatalf("exact budget rows mismatch: len=%d", len(resExact.Rows))
+	}
+	if relExact != nil {
+		relExact()
+	}
+
+	_, _, relFail, err := executeSelectInTxWithPool(ctx, col, conn.mgr, tx, nil, sel, nil, query.QueryOptions{MaxMemoryBytes: exactBytes - 1}, true)
+	if relFail != nil {
+		relFail()
+		t.Fatalf("expected nil releaseValues on error")
+	}
+	if !errors.Is(err, query.ErrMemoryLimitExceeded) {
+		t.Fatalf("MaxMemoryBytes=%d got err=%v, want ErrMemoryLimitExceeded", exactBytes-1, err)
 	}
 }
 

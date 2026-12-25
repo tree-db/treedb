@@ -52,6 +52,9 @@ func TestNativeCatalogCompactLifetimeAndAdmission(t *testing.T) {
 		t.Fatal(err)
 	}
 	budget := held.capture.NativeAllocator().(*memtable.COWBudget)
+	if err := m.nativeJSON.db.JoinNativeSemanticCleanup(); err != nil {
+		t.Fatal(err)
+	}
 	before := budget.Stats()
 	for range 50 {
 		s, err := m.nativeJSON.captureCatalog("docs")
@@ -97,6 +100,9 @@ func TestNativeCatalogCompactLifetimeAndAdmission(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := held.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.nativeJSON.db.JoinNativeSemanticCleanup(); err != nil {
 		t.Fatal(err)
 	}
 	blocker, err := budget.AcquireExternal(0)

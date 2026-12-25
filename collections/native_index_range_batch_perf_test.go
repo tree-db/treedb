@@ -516,6 +516,9 @@ func TestScanIndexRangeBatchedPrimaryParity(t *testing.T) {
 				// Leave strictly less than overflowExtra beyond the initial ~6 KiB headroom?
 				// Easier: leave 64 bytes of headroom -> initial admission fails cleanly,
 				// AND also test exact mid-scan failure by leaving initial + 128 bytes.
+				if err := read.database.JoinNativeSemanticCleanup(); err != nil {
+					t.Fatal(err)
+				}
 				blockerFull, err := read.capture.NativeAllocator().AdmitNativeBytes(0)
 				if err != nil {
 					t.Fatal(err)
@@ -546,6 +549,9 @@ func TestScanIndexRangeBatchedPrimaryParity(t *testing.T) {
 				//     while overflow needs +overflowExtra (~2.8 KiB) AFTER collecting 24 IDs (consuming ~1.5 KiB of preAdmitted).
 				//     With headroom = initial + overflowExtra/4, AdmitNativeBytes succeeds and
 				//     collector.admit(overflow) fails with ErrCOWCapacity and zero leaks!
+				if err := read.database.JoinNativeSemanticCleanup(); err != nil {
+					t.Fatal(err)
+				}
 				blockerMid, err := read.capture.NativeAllocator().AdmitNativeBytes(0)
 				if err != nil {
 					t.Fatal(err)

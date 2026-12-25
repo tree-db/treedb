@@ -78,6 +78,9 @@ func openPinnedNativeScalarAdmissionFixture(t *testing.T) (*Collection, nativeHN
 
 func nativeHNSWAdmissionCaptureBytes(t *testing.T, c *Collection, budget nativeHNSWAdmissionBudget) uint64 {
 	t.Helper()
+	if err := c.nativeJSON.db.JoinNativeSemanticCleanup(); err != nil {
+		t.Fatal(err)
+	}
 	before := budget.Stats()
 	probe, err := c.nativeJSON.Capture(c.name)
 	if err != nil {
@@ -89,6 +92,9 @@ func nativeHNSWAdmissionCaptureBytes(t *testing.T, c *Collection, budget nativeH
 	}
 	during := budget.Stats()
 	if err = probe.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.nativeJSON.db.JoinNativeSemanticCleanup(); err != nil {
 		t.Fatal(err)
 	}
 	after := budget.Stats()

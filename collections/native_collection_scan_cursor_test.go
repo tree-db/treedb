@@ -220,6 +220,9 @@ func TestNativeScanCursorCallbackCloseErrorAndAdmission(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer blocker.Close()
+	if err := read.database.JoinNativeSemanticCleanup(); err != nil {
+		t.Fatal(err)
+	}
 	available := budget.Limits().MaxInFlightBytes - budget.Stats().ReservedBytes
 	if err := blocker.Resize(available); err != nil {
 		t.Fatal(err)

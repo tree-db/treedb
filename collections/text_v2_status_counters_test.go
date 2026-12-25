@@ -946,6 +946,9 @@ func TestTextV2StatusCountersNativeCOWAndReopen5828(t *testing.T) {
 			return e
 		}
 		defer blocker.Close()
+		if e = col.nativeJSON.db.JoinNativeSemanticCleanup(); e != nil {
+			return e
+		}
 		available := budget.Limits().MaxInFlightBytes - budget.Stats().ReservedBytes
 		if e = blocker.Resize(available); e != nil {
 			return e

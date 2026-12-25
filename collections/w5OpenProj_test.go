@@ -41,6 +41,9 @@ func TestW5OpenProj_OpenNativeCollectionMissingWarmCut(t *testing.T) {
 		t.Fatalf("Unwrap() returned aliased slice that was mutated: %+v", unwrapped2)
 	}
 
+	if err := mgr.nativeJSON.db.JoinNativeSemanticCleanup(); err != nil {
+		t.Fatal(err)
+	}
 	beforeBudget := budget.Stats()
 	allocsDirect := testing.AllocsPerRun(200, func() {
 		c, openErr := mgr.openNativeCollection("missing_coll")

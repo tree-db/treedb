@@ -369,6 +369,9 @@ func TestNativeHybridPublicBoundsAndCleanup(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer blocker.Close()
+	if err = c.nativeJSON.db.JoinNativeSemanticCleanup(); err != nil {
+		t.Fatal(err)
+	}
 	if err = blocker.Resize(budget.Limits().MaxInFlightBytes - budget.Stats().ReservedBytes); err != nil {
 		t.Fatal(err)
 	}

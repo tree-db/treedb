@@ -642,6 +642,9 @@ func TestScanIndexRangeWarmLaneCOWBudgetExhausted(t *testing.T) {
 		t.Fatalf("warm baseline: len=%d trunc=%v found=%v err=%v", len(warmGot), trunc, found, err)
 	}
 
+	if err := read.database.JoinNativeSemanticCleanup(); err != nil {
+		t.Fatal(err)
+	}
 	budget := read.capture.NativeAllocator().(nativeHNSWAdmissionBudget)
 
 	// Case 1: Headroom strictly LESS than OwnedPointerProjectionAllocationSize()

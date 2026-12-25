@@ -335,6 +335,9 @@ func TestNativeTextPrivateRecordAdmissionAndFailure(t *testing.T) {
 	if scratchErr != nil {
 		t.Fatal(scratchErr)
 	}
+	if err := c.nativeJSON.db.JoinNativeSemanticCleanup(); err != nil {
+		t.Fatal(err)
+	}
 	beforeVisits, beforeBudget := read.visits, budget.Stats()
 	calls := 0
 	var successfulCharge uint64
@@ -351,6 +354,9 @@ func TestNativeTextPrivateRecordAdmissionAndFailure(t *testing.T) {
 	}}
 	if it, err := blocked.iterator(normRoot, encodeTextV2BlockKey(1), nil, false, 0, nil, nil); it != nil || !errors.Is(err, denied) {
 		t.Fatalf("construction refusal iterator=%v err=%v", it, err)
+	}
+	if err := c.nativeJSON.db.JoinNativeSemanticCleanup(); err != nil {
+		t.Fatal(err)
 	}
 	if after := budget.Stats(); read.visits != beforeVisits || after.ExternalLeases != beforeBudget.ExternalLeases || after.ReservedBytes != beforeBudget.ReservedBytes+successfulCharge {
 		t.Fatalf("refused construction retained unexpected debt visits=%d/%d successfulCharge=%d before=%+v after=%+v", read.visits, beforeVisits, successfulCharge, beforeBudget, after)

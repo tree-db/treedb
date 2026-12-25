@@ -145,6 +145,9 @@ func TestNativeEnginePreparationFusedLifecycleAndCleanup(t *testing.T) {
 	if err := owner.Checkpoint(); err != nil {
 		t.Fatal(err)
 	}
+	if err := col.nativeJSON.db.JoinNativeSemanticCleanup(); err != nil {
+		t.Fatal(err)
+	}
 
 	probe, err := col.nativeJSON.Capture(col.name)
 	if err != nil {

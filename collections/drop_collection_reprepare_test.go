@@ -321,6 +321,9 @@ func TestNativeDropCollection_TransientCOWCapacityRetriesAndSucceeds(t *testing.
 		t.Fatalf("capture.Close: %v", err)
 	}
 
+	if err := backend.JoinNativeSemanticCleanup(); err != nil {
+		t.Fatalf("JoinNativeSemanticCleanup: %v", err)
+	}
 	blocker, err := budget.AcquireExternal(0)
 	if err != nil {
 		t.Fatalf("AcquireExternal: %v", err)
@@ -402,6 +405,9 @@ func TestNativeDropCollection_ExhaustedCOWCapacityWrappedAsMutationNotAccepted(t
 		t.Fatalf("capture.Close: %v", err)
 	}
 
+	if err := backend.JoinNativeSemanticCleanup(); err != nil {
+		t.Fatalf("JoinNativeSemanticCleanup: %v", err)
+	}
 	blocker, err := budget.AcquireExternal(0)
 	if err != nil {
 		t.Fatalf("AcquireExternal: %v", err)

@@ -252,6 +252,10 @@ func TestW5CowTxnNativeJSONTxnTrackDependencySlabAndCOW(t *testing.T) {
 
 	// Saturate budget and verify trackDependency exceeding slab returns ErrCOWCapacity
 	// without mutating dependencies or charge.
+	if err := mgr.nativeJSON.db.JoinNativeSemanticCleanup(); err != nil {
+		_ = tx.Close()
+		t.Fatal(err)
+	}
 	blocker, err := budget.AcquireExternal(0)
 	if err != nil {
 		_ = tx.Close()

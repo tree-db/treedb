@@ -430,6 +430,9 @@ func TestPrepareNativeCollectionChangesSingleFastPathUnwindAndParity(t *testing.
 		if err := owner.Checkpoint(); err != nil {
 			t.Fatal(err)
 		}
+		if err := cols[0].nativeJSON.db.JoinNativeSemanticCleanup(); err != nil {
+			t.Fatal(err)
+		}
 
 		probeA, err := cols[0].nativeJSON.Capture("alpha")
 		if err != nil {

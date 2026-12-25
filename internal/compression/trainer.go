@@ -120,6 +120,7 @@ type Trainer struct {
 	sampleCh            chan trainerSample
 	trainWG             sync.WaitGroup
 	doneCh              chan struct{}
+	workerStarted       atomic.Bool
 	closed              atomic.Bool
 	closeOnce           sync.Once
 	measureCollect      bool
@@ -362,7 +363,6 @@ func NewTrainer(opts TrainConfig, cfg Config, readOnly bool, metricsEnabled bool
 	}
 	trainer.enabled.Store(true)
 	trainer.collecting.Store(true)
-	go trainer.run()
 	return trainer
 }
 
@@ -417,11 +417,16 @@ func (t *Trainer) Close() {
 	}
 	t.closeOnce.Do(func() {
 		// Serialize closing sampleCh against concurrent Collect senders so
-		// quiesce/close can never panic on a send-on-closed-channel.
+		// quiesce/close can never panic on a send-on-closed-channel, and
+		// prevent a late Collect from starting a worker after Close.
 		t.sendMu.Lock()
 		t.closed.Store(true)
 		close(t.sampleCh)
+		started := t.workerStarted.Load()
 		t.sendMu.Unlock()
+		if !started {
+			close(t.doneCh)
+		}
 	})
 }
 
@@ -432,6 +437,17 @@ func (t *Trainer) Wait() {
 		return
 	}
 	<-t.doneCh
+	t.trainWG.Wait()
+}
+
+// startWorkerLocked lazily launches the background drain goroutine on the first
+// enqueued sample. Callers must hold t.sendMu.RLock() after confirming
+// !t.closed.Load() so Close()'s sendMu.Lock() always observes workerStarted
+// consistently and closes doneCh iff no worker was started.
+func (t *Trainer) startWorkerLocked() {
+	if !t.workerStarted.Load() && t.workerStarted.CompareAndSwap(false, true) {
+		go t.run()
+	}
 }
 
 func (t *Trainer) ShouldCollect() bool {
@@ -755,6 +771,7 @@ func (t *Trainer) Collect(value []byte) {
 			if !t.closed.Load() {
 				select {
 				case t.sampleCh <- trainerSample{gen: gen}:
+					t.startWorkerLocked()
 				default:
 				}
 			}
@@ -775,6 +792,7 @@ func (t *Trainer) Collect(value []byte) {
 	select {
 	case t.sampleCh <- trainerSample{gen: gen, sample: cp}:
 		t.enqueued.Add(1)
+		t.startWorkerLocked()
 	default:
 		t.dropped.Add(1)
 		t.putSampleBuf(cp)

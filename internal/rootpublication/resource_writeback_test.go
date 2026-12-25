@@ -6,7 +6,10 @@ import (
 	"os"
 	"reflect"
 	"runtime"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"treedb.dev/internal/retainedalloc"
 )
@@ -299,5 +302,141 @@ func TestStableResourceSetWaitWritebackThroughAndTwoPhaseSync(t *testing.T) {
 	set.Release()
 	if owner.Bytes() != 0 {
 		t.Fatalf("metadata retained=%d want 0", owner.Bytes())
+	}
+}
+
+func TestStableResourceSetSyncThroughBoundsConcurrentSyncs(t *testing.T) {
+	const tokenCount = 24
+	dir := t.TempDir()
+	registry := NewIdentityPinRegistry()
+	defer registry.Close()
+
+	var (
+		inFlight      atomic.Int32
+		maxInFlight   atomic.Int32
+		syncCounts    [tokenCount]atomic.Int32
+		firstWaveFull sync.Once
+		waveReady     = make(chan struct{})
+		releaseWave   = make(chan struct{})
+	)
+	sentinels := map[int]error{
+		3:  errors.New("sync error token 03"),
+		11: errors.New("sync error token 11"),
+		23: errors.New("sync error token 23"),
+	}
+
+	var builder StableResourceSetBuilder
+	for i := 0; i < tokenCount; i++ {
+		idx := i
+		name := fmt.Sprintf("seg-%02d.vlog", idx)
+		f := writeStableResourceFixture(t, dir, name, "bounded-fsync-test-payload")
+		identity, err := StableIdentityFromFile(f)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := registry.Observe(identity); err != nil {
+			t.Fatal(err)
+		}
+		defer registry.Unobserve(identity)
+		tok, err := NewStableResourceToken(StableResourceSpec{
+			Kind:           ResourceValueLog,
+			LogicalLane:    "main",
+			ResourceID:     name,
+			Generation:     uint64(idx + 1),
+			DiagnosticPath: "value_vlog/" + name,
+			File:           f,
+			Frontier:       DurableFrontier{Bytes: 26},
+			Reachability:   ReachabilityValueLogPointer,
+			PinRegistry:    registry,
+			SyncThrough: func(_ *os.File, _ DurableFrontier) error {
+				cur := inFlight.Add(1)
+				defer inFlight.Add(-1)
+				for {
+					prev := maxInFlight.Load()
+					if cur <= prev || maxInFlight.CompareAndSwap(prev, cur) {
+						break
+					}
+				}
+				if cur == int32(maxConcurrentStableResourceSyncs) {
+					firstWaveFull.Do(func() { close(waveReady) })
+				}
+				<-releaseWave
+				syncCounts[idx].Add(1)
+				return sentinels[idx]
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := builder.Add(tok); err != nil {
+			tok.Release()
+			t.Fatal(err)
+		}
+	}
+	set, err := builder.Freeze()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer set.Release()
+
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- set.SyncThrough()
+	}()
+
+	select {
+	case <-waveReady:
+	case <-time.After(5 * time.Second):
+		close(releaseWave)
+		t.Fatalf("timed out waiting for %d concurrent syncs (inFlight=%d max=%d)", maxConcurrentStableResourceSyncs, inFlight.Load(), maxInFlight.Load())
+	}
+
+	// Give any excess goroutines (if fan-out were unbounded) a chance to enter
+	// SyncThrough while the first wave is blocked.
+	runtime.Gosched()
+	time.Sleep(15 * time.Millisecond)
+	if got := inFlight.Load(); got > int32(maxConcurrentStableResourceSyncs) {
+		close(releaseWave)
+		t.Fatalf("in-flight syncs=%d exceeded bound %d", got, maxConcurrentStableResourceSyncs)
+	}
+	close(releaseWave)
+
+	var syncErr error
+	select {
+	case syncErr = <-errCh:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for SyncThrough to finish")
+	}
+
+	if got := maxInFlight.Load(); got > int32(maxConcurrentStableResourceSyncs) {
+		t.Fatalf("max concurrent syncs=%d exceeded bound %d", got, maxConcurrentStableResourceSyncs)
+	}
+	if got := maxInFlight.Load(); got != int32(maxConcurrentStableResourceSyncs) {
+		t.Fatalf("max concurrent syncs=%d want %d", got, maxConcurrentStableResourceSyncs)
+	}
+	if got := inFlight.Load(); got != 0 {
+		t.Fatalf("in-flight syncs after completion=%d want 0", got)
+	}
+	for i := 0; i < tokenCount; i++ {
+		if got := syncCounts[i].Load(); got != 1 {
+			t.Fatalf("token %02d synced %d times, want 1", i, got)
+		}
+	}
+	if syncErr == nil {
+		t.Fatal("expected joined sentinel errors, got nil")
+	}
+	wantOrder := []int{3, 11, 23}
+	joined, ok := syncErr.(interface{ Unwrap() []error })
+	if !ok {
+		t.Fatalf("expected errors.Join multi-error, got %T: %v", syncErr, syncErr)
+	}
+	unwrapped := joined.Unwrap()
+	if len(unwrapped) != len(wantOrder) {
+		t.Fatalf("unwrapped error count=%d want %d (err=%v)", len(unwrapped), len(wantOrder), syncErr)
+	}
+	for i, idx := range wantOrder {
+		if !errors.Is(unwrapped[i], sentinels[idx]) {
+			t.Fatalf("error[%d]=%v want sentinel for token %02d (%v)", i, unwrapped[i], idx, sentinels[idx])
+		}
 	}
 }

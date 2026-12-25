@@ -4581,17 +4581,12 @@ func (set *StableResourceSet) FlushThrough() error {
 	}
 	if canParallel {
 		itemErrs := make([]error, len(items))
-		var wg sync.WaitGroup
-		wg.Add(len(items))
-		for i, item := range items {
-			go func(idx int, it stableResourceSyncItem) {
-				defer wg.Done()
-				if err := it.token.flushThrough(it.frontier); err != nil {
-					itemErrs[idx] = fmt.Errorf("flush stable resource %+v: %w", it.token.logicalKey(), err)
-				}
-			}(i, item)
-		}
-		wg.Wait()
+		runBoundedStableResourceWork(len(items), func(idx int) {
+			it := items[idx]
+			if err := it.token.flushThrough(it.frontier); err != nil {
+				itemErrs[idx] = fmt.Errorf("flush stable resource %+v: %w", it.token.logicalKey(), err)
+			}
+		})
 		for _, err := range itemErrs {
 			if err != nil {
 				errs = append(errs, err)
@@ -4605,6 +4600,37 @@ func (set *StableResourceSet) FlushThrough() error {
 		}
 	}
 	return errors.Join(errs...)
+}
+
+const maxConcurrentStableResourceSyncs = 4
+
+func runBoundedStableResourceWork(count int, fn func(idx int)) {
+	if count <= 0 {
+		return
+	}
+	workers := min(count, maxConcurrentStableResourceSyncs)
+	if workers <= 1 {
+		for idx := 0; idx < count; idx++ {
+			fn(idx)
+		}
+		return
+	}
+	var next atomic.Int64
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for w := 0; w < workers; w++ {
+		go func() {
+			defer wg.Done()
+			for {
+				idx := int(next.Add(1) - 1)
+				if idx >= count {
+					return
+				}
+				fn(idx)
+			}
+		}()
+	}
+	wg.Wait()
 }
 
 type stableResourceSyncItem struct {
@@ -4657,17 +4683,12 @@ func waitStableResourceWritebackItems(items []stableResourceSyncItem) error {
 		return nil
 	}
 	targetErrs := make([]error, len(targets))
-	var wg sync.WaitGroup
-	wg.Add(len(targets))
-	for i, target := range targets {
-		go func(idx int, t wbTarget) {
-			defer wg.Done()
-			if err := stableio.WaitWriteback(t.file, t.bytes); err != nil {
-				targetErrs[idx] = fmt.Errorf("wait writeback stable resource %+v: %w", t.token.logicalKey(), err)
-			}
-		}(i, target)
-	}
-	wg.Wait()
+	runBoundedStableResourceWork(len(targets), func(idx int) {
+		t := targets[idx]
+		if err := stableio.WaitWriteback(t.file, t.bytes); err != nil {
+			targetErrs[idx] = fmt.Errorf("wait writeback stable resource %+v: %w", t.token.logicalKey(), err)
+		}
+	})
 	for _, err := range targetErrs {
 		if err != nil {
 			errs = append(errs, err)
@@ -4763,17 +4784,12 @@ func (set *StableResourceSet) syncThroughWithWriteback(waitWriteback bool) error
 			}
 		}
 		itemErrs := make([]error, len(items))
-		var wg sync.WaitGroup
-		wg.Add(len(items))
-		for i, item := range items {
-			go func(idx int, it stableResourceSyncItem) {
-				defer wg.Done()
-				if err := it.token.syncThrough(it.frontier); err != nil {
-					itemErrs[idx] = fmt.Errorf("sync stable resource %+v: %w", it.token.logicalKey(), err)
-				}
-			}(i, item)
-		}
-		wg.Wait()
+		runBoundedStableResourceWork(len(items), func(idx int) {
+			it := items[idx]
+			if err := it.token.syncThrough(it.frontier); err != nil {
+				itemErrs[idx] = fmt.Errorf("sync stable resource %+v: %w", it.token.logicalKey(), err)
+			}
+		})
 		for _, err := range itemErrs {
 			if err != nil {
 				errs = append(errs, err)

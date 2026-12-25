@@ -125,6 +125,9 @@ func TestSegmentProbe_ValueLogRewritePlanSkipsIncompressibleAndParetoMinLZ(t *te
 			ValueLog: ValueLogOptions{
 				CompressionGoal:  CompressionGoalBalanced,
 				PointerThreshold: 64,
+				PolicyConfig: &CompressionPolicyConfig{
+					CalibrationMode: CompressionCalibrationDeterministicPriors,
+				},
 			},
 		})
 		if err != nil {
@@ -211,11 +214,17 @@ func TestSegmentProbe_ValueLogRewritePlanSkipsIncompressibleAndParetoMinLZ(t *te
 	t.Run("pareto_minlz_skipped_and_gc_keeps_minlz", func(t *testing.T) {
 		dir := t.TempDir()
 		d, err := Open(Options{
-			Dir:        dir,
-			Durability: DurabilityWALOffRelaxed,
+			Dir: dir,
+			// Use DurabilityDurable (wT=0.35, wS=0.65) with deterministic
+			// static priors so MinLZ beats Raw while remaining Pareto-optimal
+			// against ZSTD without single-probe wall-clock jitter on -race.
+			Durability: DurabilityDurable,
 			ValueLog: ValueLogOptions{
 				CompressionGoal:  CompressionGoalBalanced,
 				PointerThreshold: 64,
+				PolicyConfig: &CompressionPolicyConfig{
+					CalibrationMode: CompressionCalibrationDeterministicPriors,
+				},
 			},
 		})
 		if err != nil {
@@ -317,6 +326,9 @@ func TestSegmentProbe_OfflineColdCompactZSTDFastestToBetter(t *testing.T) {
 		ValueLog: ValueLogOptions{
 			CompressionGoal:  CompressionGoalStorageDense,
 			PointerThreshold: 64,
+			PolicyConfig: &CompressionPolicyConfig{
+				CalibrationMode: CompressionCalibrationDeterministicPriors,
+			},
 		},
 	}
 	srcDB, err := Open(baseOpts)
@@ -547,6 +559,9 @@ func TestSegmentProbe_OnlineRewriteHeterogeneousSegmentsPerFileVerdict(t *testin
 		ValueLog: ValueLogOptions{
 			CompressionGoal:  CompressionGoalBalanced,
 			PointerThreshold: 64,
+			PolicyConfig: &CompressionPolicyConfig{
+				CalibrationMode: CompressionCalibrationDeterministicPriors,
+			},
 		},
 	})
 	if err != nil {
@@ -733,6 +748,9 @@ func TestSegmentProbe_OfflineRewriteMixedSegmentDoesNotLeakCodecState(t *testing
 			ValueLog: ValueLogOptions{
 				CompressionGoal:  CompressionGoalStorageDense,
 				PointerThreshold: 64,
+				PolicyConfig: &CompressionPolicyConfig{
+					CalibrationMode: CompressionCalibrationDeterministicPriors,
+				},
 			},
 		}
 		d, err := Open(baseOpts)
@@ -1087,6 +1105,9 @@ func TestSegmentProbe_LeafGenerationPackHeterogeneousSourcesPerFileVerdict(t *te
 			ValueLog: ValueLogOptions{
 				CompressionGoal:  CompressionGoalBalanced,
 				PointerThreshold: 512,
+				PolicyConfig: &CompressionPolicyConfig{
+					CalibrationMode: CompressionCalibrationDeterministicPriors,
+				},
 				Generational: ValueLogGenerationConfig{
 					Policy: ValueLogGenerationHotWarmCold,
 				},
@@ -1248,6 +1269,9 @@ func TestSegmentProbe_LeafGenerationPackHeterogeneousSourcesPerFileVerdict(t *te
 			ValueLog: ValueLogOptions{
 				CompressionGoal:  CompressionGoalBalanced,
 				PointerThreshold: 512,
+				PolicyConfig: &CompressionPolicyConfig{
+					CalibrationMode: CompressionCalibrationDeterministicPriors,
+				},
 				Generational: ValueLogGenerationConfig{
 					Policy: ValueLogGenerationHotWarmCold,
 				},

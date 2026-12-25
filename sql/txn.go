@@ -3182,10 +3182,11 @@ func execInsertInTx(
 			return 0, err
 		}
 		defer rowLease.release()
-		docs, rawJSONs, err := encodeRowSchemaValuesForTx(meta.Options.RowSchema, rowValues, format)
+		docs, rawJSONs, encodeLease, err := encodeRowSchemaValuesForTxPooled(meta.Options.RowSchema, rowValues, format)
 		if err != nil {
 			return 0, err
 		}
+		defer encodeLease.release()
 		hasChecks := len(meta.Options.RowSchema.CheckConstraints) > 0
 		hasFKs := conn != nil && len(meta.Options.RowSchema.ForeignKeys) > 0
 		setAllStagedJSON := func() {
@@ -3331,6 +3332,10 @@ func rollbackStagedTxInserts(tx *collections.Transaction, stagedTemplateJSON map
 
 func encodeRowSchemaValuesForTx(schema *collections.RowSchema, rows [][]collections.RowValue, format collections.DocumentFormat) ([][]byte, [][]byte, error) {
 	return encodeRowSchemaValuesFast(schema, rows, format)
+}
+
+func encodeRowSchemaValuesForTxPooled(schema *collections.RowSchema, rows [][]collections.RowValue, format collections.DocumentFormat) ([][]byte, [][]byte, *rowSchemaEncodeLease, error) {
+	return encodeRowSchemaValuesFastPooled(schema, rows, format)
 }
 
 func execUpdateInTx(
@@ -6022,6 +6027,20 @@ func executeSelectInTxWithPool(
 	return cs, res, valChunker.detachRelease(), nil
 }
 
+var txSelectCompilerPool = sync.Pool{
+	New: func() any {
+		return &selectCompiler{}
+	},
+}
+
+func releaseTxSelectCompiler(sc *selectCompiler) {
+	if sc == nil {
+		return
+	}
+	*sc = selectCompiler{}
+	txSelectCompilerPool.Put(sc)
+}
+
 func executeSelectInTxCore(
 	ctx context.Context,
 	col *collections.Collection,
@@ -6041,16 +6060,25 @@ func executeSelectInTxCore(
 		return nil, nil, err
 	}
 
-	qParams := make([]query.Value, len(params))
-	for i, p := range params {
-		if p.IsVec {
-			qParams[i] = query.NullValue()
+	var qParamsBuf [8]query.Value
+	var qParams []query.Value
+	if len(params) > 0 {
+		if len(params) <= len(qParamsBuf) {
+			qParams = qParamsBuf[:len(params)]
 		} else {
-			qParams[i] = p.Val
+			qParams = make([]query.Value, len(params))
+		}
+		for i, p := range params {
+			if p.IsVec {
+				qParams[i] = query.NullValue()
+			} else {
+				qParams[i] = p.Val
+			}
 		}
 	}
 
-	sc := &selectCompiler{
+	sc := txSelectCompilerPool.Get().(*selectCompiler)
+	*sc = selectCompiler{
 		col:           col,
 		databaseName:  DatabaseNameFromContext(ctx),
 		sessionLookup: SessionParamLookupFromContext(ctx),
@@ -6059,7 +6087,6 @@ func executeSelectInTxCore(
 		params:        params,
 		primaryTable:  sel.From.Name,
 		primaryAlias:  sel.From.Alias,
-		aggIndex:      make(map[string]string),
 		docColIdx:     -1,
 	}
 	// DML predicates use this executor directly. Only provide catalog
@@ -6078,13 +6105,16 @@ func executeSelectInTxCore(
 
 	plan, err := sc.buildPlan()
 	if err != nil {
+		releaseTxSelectCompiler(sc)
 		return nil, nil, err
 	}
 
 	if plan.TextSearch != nil || plan.VectorSearch != nil || plan.HybridSearch != nil {
+		releaseTxSelectCompiler(sc)
 		return nil, nil, fmt.Errorf("%w: ranked search (MATCH/VECTOR_DISTANCE) is not supported inside a transaction", ErrUnsupportedSQL)
 	}
 	if plan.Lookup != nil || plan.Unnest != nil {
+		releaseTxSelectCompiler(sc)
 		return nil, nil, fmt.Errorf("%w: JOIN and UNNEST are not supported inside a transaction", ErrUnsupportedSQL)
 	}
 
@@ -6095,6 +6125,7 @@ func executeSelectInTxCore(
 		if len(sel.Locking.Tables) > 0 {
 			for _, tbl := range sel.Locking.Tables {
 				if !strings.EqualFold(tbl, sel.From.Name) && (sel.From.Alias == "" || !strings.EqualFold(tbl, sel.From.Alias)) {
+					releaseTxSelectCompiler(sc)
 					return nil, nil, fmt.Errorf("%w: relation %q in FOR UPDATE/SHARE clause not found in FROM clause", ErrSyntax, tbl)
 				}
 			}
@@ -6119,13 +6150,16 @@ func executeSelectInTxCore(
 		DocFormat:     docFmt,
 		Collection:    col,
 	}
+	releaseTxSelectCompiler(sc)
+	sc = nil
 	if cs.LimitZero {
 		return cs, &query.QueryResult{Columns: cs.Columns}, nil
 	}
 
 	// Collect all referenced document field paths for RowFieldProjector.
-	pathToSlot := make(map[string]int)
-	var paths []string
+	var inlinePaths [8]string
+	paths := inlinePaths[:0]
+	var pathToSlot map[string]int
 	needsDoc := cs.DocColIdx >= 0
 	resolveDocSlot := func(path string) int {
 		if path == "_id" {
@@ -6135,11 +6169,28 @@ func executeSelectInTxCore(
 			needsDoc = true
 			return -1
 		}
-		if idx, ok := pathToSlot[path]; ok {
+		if pathToSlot != nil {
+			if idx, ok := pathToSlot[path]; ok {
+				return idx
+			}
+			idx := len(paths)
+			pathToSlot[path] = idx
+			paths = append(paths, path)
 			return idx
 		}
+		for i, existing := range paths {
+			if existing == path {
+				return i
+			}
+		}
 		idx := len(paths)
-		pathToSlot[path] = idx
+		if idx == len(inlinePaths) {
+			pathToSlot = make(map[string]int, len(inlinePaths)*2)
+			for i, existing := range paths {
+				pathToSlot[existing] = i
+			}
+			pathToSlot[path] = idx
+		}
 		paths = append(paths, path)
 		return idx
 	}
@@ -6186,12 +6237,12 @@ func executeSelectInTxCore(
 		hasPointIDs bool
 	)
 	if sel.Join == nil && sel.Unnest == nil && plan.Lookup == nil && plan.Unnest == nil {
-		pointID, hasPointID, err = extractPointIDPredicateForSchema(sel.Where, params, sc.meta.Options.RowSchema, sel.From.Name, sel.From.Alias)
+		pointID, hasPointID, err = extractPointIDPredicateForSchema(sel.Where, params, txMeta.Options.RowSchema, sel.From.Name, sel.From.Alias)
 		if err != nil {
 			return nil, nil, err
 		}
 		if !hasPointID {
-			pointIDs, hasPointIDs, err = extractPointIDSetPredicateForSchema(sel.Where, params, sc.meta.Options.RowSchema, sel.From.Name, sel.From.Alias)
+			pointIDs, hasPointIDs, err = extractPointIDSetPredicateForSchema(sel.Where, params, txMeta.Options.RowSchema, sel.From.Name, sel.From.Alias)
 			if err != nil {
 				return nil, nil, err
 			}
@@ -6200,7 +6251,7 @@ func executeSelectInTxCore(
 
 	var compiledFilter *query.CompiledExpr
 	if plan.Filter != nil {
-		if canElideExactPKFilter(sel, plan, col, mgr, sc.meta.Options.RowSchema, hasPointID, hasPointIDs) {
+		if canElideExactPKFilter(sel, plan, col, mgr, txMeta.Options.RowSchema, hasPointID, hasPointIDs) {
 			txPKFilterElidedHits.Add(1)
 		} else {
 			compiledFilter, err = query.CompileExpr(plan.Filter, resolveDocSlot, qParams)
@@ -6211,22 +6262,36 @@ func executeSelectInTxCore(
 	}
 
 	// Non-grouped query path: compile PostProject and OrderBy against doc slots.
-	compiledProj := make([]*query.CompiledExpr, len(plan.PostProject))
+	var compiledProjBuf [8]*query.CompiledExpr
+	var compiledProj []*query.CompiledExpr
+	if len(plan.PostProject) <= len(compiledProjBuf) {
+		compiledProj = compiledProjBuf[:len(plan.PostProject)]
+	} else {
+		compiledProj = make([]*query.CompiledExpr, len(plan.PostProject))
+	}
 	for i, ne := range plan.PostProject {
 		compiledProj[i], err = query.CompileExpr(ne.Expr, resolveDocSlot, qParams)
 		if err != nil {
 			return nil, nil, err
 		}
 	}
-	compiledOrder := make([]*query.CompiledExpr, len(plan.OrderBy))
-	for i, ob := range plan.OrderBy {
-		expr := ob.Expr
-		if expr == nil && ob.Field != "" {
-			expr = query.Field(ob.Field)
+	var compiledOrderBuf [8]*query.CompiledExpr
+	var compiledOrder []*query.CompiledExpr
+	if len(plan.OrderBy) > 0 {
+		if len(plan.OrderBy) <= len(compiledOrderBuf) {
+			compiledOrder = compiledOrderBuf[:len(plan.OrderBy)]
+		} else {
+			compiledOrder = make([]*query.CompiledExpr, len(plan.OrderBy))
 		}
-		compiledOrder[i], err = query.CompileExpr(expr, resolveDocSlot, qParams)
-		if err != nil {
-			return nil, nil, err
+		for i, ob := range plan.OrderBy {
+			expr := ob.Expr
+			if expr == nil && ob.Field != "" {
+				expr = query.Field(ob.Field)
+			}
+			compiledOrder[i], err = query.CompileExpr(expr, resolveDocSlot, qParams)
+			if err != nil {
+				return nil, nil, err
+			}
 		}
 	}
 
@@ -6255,8 +6320,19 @@ func executeSelectInTxCore(
 	arena := query.NewByteArena(maxMem)
 	defer arena.Release()
 
-	scalars := make([]collections.ProjectedScalar, len(paths))
-	tuple := make([]query.Value, len(paths))
+	var scalarsBuf [8]collections.ProjectedScalar
+	var tupleBuf [8]query.Value
+	var scalars []collections.ProjectedScalar
+	var tuple []query.Value
+	if len(paths) > 0 {
+		if len(paths) <= len(scalarsBuf) {
+			scalars = scalarsBuf[:len(paths)]
+			tuple = tupleBuf[:len(paths)]
+		} else {
+			scalars = make([]collections.ProjectedScalar, len(paths))
+			tuple = make([]query.Value, len(paths))
+		}
+	}
 	var memUsed int64
 	var chunkerSlackBytes int64
 	if valChunker == nil {
@@ -6266,13 +6342,16 @@ func executeSelectInTxCore(
 	valChunker.exactOnly = hasPointID
 	valChunker.sharedSlack = &chunkerSlackBytes
 	defer func() { valChunker.sharedSlack = nil }()
-	orderChunker := txSelectValueChunker{
-		cols:        len(compiledOrder),
-		exactOnly:   hasPointID,
-		usePool:     true,
-		sharedSlack: &chunkerSlackBytes,
+	var orderChunker *txSelectValueChunker
+	if len(compiledOrder) > 0 {
+		orderChunker = &txSelectValueChunker{
+			cols:        len(compiledOrder),
+			exactOnly:   hasPointID,
+			usePool:     true,
+			sharedSlack: &chunkerSlackBytes,
+		}
+		defer orderChunker.release()
 	}
-	defer orderChunker.release()
 	idChunker := txSelectByteChunker{exactOnly: hasPointID}
 
 	evalDoc := func(id, doc []byte) (query.Row, []query.Value, bool, error) {
@@ -6735,77 +6814,96 @@ func executeSelectInTxCore(
 	if usedPKInFastPath && plan.Limit <= 0 && plan.Offset <= 0 {
 		if lockMode != collections.RowLockModeNone {
 			if tx.Isolation() == collections.IsolationReadCommitted {
-				surviving := staged[:0]
-				anyRefreshed := false
-				for _, sr := range staged {
-					prevMode, hadLock := tx.RowLockInfo(sel.From.Name, sr.row.ID)
-					acquired, refreshedDoc, refreshedExists, refreshed, err := tx.LockKeyForReadCommittedRefresh(ctx, sel.From.Name, sr.row.ID, lockMode, lockNoWait, lockSkipLocked)
+				if len(staged) > 0 {
+					var stackIDs [32][]byte
+					var ids [][]byte
+					if len(staged) <= len(stackIDs) {
+						ids = stackIDs[:len(staged)]
+					} else {
+						ids = make([][]byte, len(staged))
+					}
+					for i := range staged {
+						ids[i] = staged[i].row.ID
+					}
+					var stackEntries [32]collections.RowLockBatchEntry
+					entries, anyRefreshed, err := tx.LockKeysForReadCommittedRefreshBatch(
+						ctx,
+						sel.From.Name,
+						ids,
+						lockMode,
+						lockNoWait,
+						lockSkipLocked,
+						stackEntries[:0],
+					)
 					if err != nil {
 						return nil, nil, err
 					}
-					if refreshed {
-						anyRefreshed = true
+					surviving := staged[:0]
+					if !anyRefreshed {
+						for i, sr := range staged {
+							if !entries[i].Acquired {
+								continue
+							}
+							recordStagedLockedReadDoc(sr)
+							surviving = append(surviving, sr)
+						}
+					} else {
 						dropRawDocArena()
-					}
-					if !acquired {
-						continue
-					}
-					if refreshed || anyRefreshed {
-						dropRawDocArena()
-						docBytes, exists := refreshedDoc, refreshedExists
-						if !refreshed {
-							var readErr error
-							docBytes, exists, readErr = tx.GetInto(sel.From.Name, sr.row.ID, (*pkInBufPtr)[:0])
+						var stackRestore [16]collections.RowLockBatchEntry
+						restoreEntries := stackRestore[:0]
+						for i, sr := range staged {
+							e := entries[i]
+							if !e.Acquired {
+								continue
+							}
+							docBytes, exists, readErr := tx.GetInto(sel.From.Name, sr.row.ID, (*pkInBufPtr)[:0])
 							if cap(docBytes) <= 1<<20 {
 								*pkInBufPtr = docBytes[:0]
 							}
 							if readErr != nil {
-								tx.RestoreRowLock(sel.From.Name, sr.row.ID, prevMode, hadLock)
+								tx.RestoreRowLockBatch(sel.From.Name, entries)
 								return nil, nil, readErr
 							}
+							if !exists {
+								restoreEntries = append(restoreEntries, e)
+								continue
+							}
+							arena.Reset()
+							refreshedRow, refreshedOrderVals, stillMatched, err := evalDoc(sr.row.ID, docBytes)
+							if err != nil {
+								tx.RestoreRowLockBatch(sel.From.Name, entries)
+								return nil, nil, err
+							}
+							if !stillMatched {
+								restoreEntries = append(restoreEntries, e)
+								continue
+							}
+							rowBytes := int64(len(refreshedRow.ID)) + 64
+							for _, v := range refreshedRow.Values {
+								rowBytes += query.ValueApproxBytes(v)
+							}
+							for _, v := range refreshedOrderVals {
+								rowBytes += query.ValueApproxBytes(v)
+							}
+							memUsed += rowBytes
+							if maxMem > 0 && memUsed > maxMem {
+								tx.RestoreRowLockBatch(sel.From.Name, entries)
+								return nil, nil, query.ErrMemoryLimitExceeded
+							}
+							sr.row = refreshedRow
+							sr.orderVals = refreshedOrderVals
+							if lockMode == collections.RowLockModeUpdate && (maxMem <= 0 || int64(len(docBytes)) <= maxMem-memUsed) {
+								tx.RecordLockedReadDoc(sel.From.Name, sr.row.ID, docBytes)
+							}
+							surviving = append(surviving, sr)
 						}
-						if !exists {
-							tx.RestoreRowLock(sel.From.Name, sr.row.ID, prevMode, hadLock)
-							anyRefreshed = true
-							continue
+						if len(restoreEntries) > 0 {
+							tx.RestoreRowLockBatch(sel.From.Name, restoreEntries)
 						}
-						arena.Reset()
-						refreshedRow, refreshedOrderVals, stillMatched, err := evalDoc(sr.row.ID, docBytes)
-						if err != nil {
-							tx.RestoreRowLock(sel.From.Name, sr.row.ID, prevMode, hadLock)
-							return nil, nil, err
-						}
-						if !stillMatched {
-							tx.RestoreRowLock(sel.From.Name, sr.row.ID, prevMode, hadLock)
-							anyRefreshed = true
-							continue
-						}
-						rowBytes := int64(len(refreshedRow.ID)) + 64
-						for _, v := range refreshedRow.Values {
-							rowBytes += query.ValueApproxBytes(v)
-						}
-						for _, v := range refreshedOrderVals {
-							rowBytes += query.ValueApproxBytes(v)
-						}
-						memUsed += rowBytes
-						if maxMem > 0 && memUsed > maxMem {
-							tx.RestoreRowLock(sel.From.Name, sr.row.ID, prevMode, hadLock)
-							return nil, nil, query.ErrMemoryLimitExceeded
-						}
-						dropRawDocArenaIfOverBudget()
-						sr.row = refreshedRow
-						sr.orderVals = refreshedOrderVals
-						anyRefreshed = true
-						if !refreshed && lockMode == collections.RowLockModeUpdate && (maxMem <= 0 || int64(len(docBytes)) <= maxMem-memUsed) {
-							tx.RecordLockedReadDoc(sel.From.Name, sr.row.ID, docBytes)
-						}
-					} else {
-						recordStagedLockedReadDoc(sr)
 					}
-					surviving = append(surviving, sr)
+					clear(staged[len(surviving):])
+					staged = surviving
 				}
-				clear(staged[len(surviving):])
-				staged = surviving
 			} else {
 				surviving := staged[:0]
 				for _, sr := range staged {

@@ -1880,6 +1880,9 @@ func (c *selectCompiler) registerAggregate(fn *FuncExpr) (*query.Expr, error) {
 		Op:   op,
 		Expr: argExpr,
 	})
+	if c.aggIndex == nil {
+		c.aggIndex = make(map[string]string)
+	}
 	c.aggIndex[canon] = aggName
 	return query.Field(aggName), nil
 }

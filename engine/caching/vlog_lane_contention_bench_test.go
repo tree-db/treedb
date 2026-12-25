@@ -34,12 +34,12 @@ func BenchmarkAppendValueLogOneParallel(b *testing.B) {
 				queueTestValue('q', valueSize, 3),
 				queueTestValue('q', valueSize, 4),
 			}
-			db.dictStore = &queueDictStore{
+			db.storeDictStore(&queueDictStore{
 				current: dictID,
 				dicts: map[uint64][]byte{
 					dictID: buildQueueTestDict(b, dictID, samples),
 				},
-			}
+			})
 			db.valueLogDictCurrentK.Store(8)
 			db.valueLogDictLastAppliedDictID.Store(dictID)
 		}
@@ -110,12 +110,12 @@ func BenchmarkAppendValueLogOneParallelFile(b *testing.B) {
 				queueTestValue('q', valueSize, 3),
 				queueTestValue('q', valueSize, 4),
 			}
-			db.dictStore = &queueDictStore{
+			db.storeDictStore(&queueDictStore{
 				current: dictID,
 				dicts: map[uint64][]byte{
 					dictID: buildQueueTestDict(b, dictID, samples),
 				},
-			}
+			})
 			db.valueLogDictCurrentK.Store(8)
 			db.valueLogDictLastAppliedDictID.Store(dictID)
 		}

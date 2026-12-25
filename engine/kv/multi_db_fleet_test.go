@@ -43,6 +43,20 @@ func dumpAllGoroutineStacks() string {
 	}
 }
 
+// countOwnedHashSortedIndexerGoroutines counts active HashSortedIndexer worker
+// goroutines belonging to owned or ref-counted shared indexers, excluding the
+// intentional process-lifetime fallback sharedHashSortedIndexer() whose stack
+// runs through (*HashSortedIndexer).sharedLoop (see engine/caching/leak_test.go).
+func countOwnedHashSortedIndexerGoroutines(stacks string) int {
+	count := 0
+	for _, block := range strings.Split(stacks, "\n\n") {
+		if strings.Contains(block, "(*HashSortedIndexer).loop") && !strings.Contains(block, "(*HashSortedIndexer).sharedLoop") {
+			count++
+		}
+	}
+	return count
+}
+
 func parseUint64Stat(t *testing.T, stats map[string]string, key string) uint64 {
 	t.Helper()
 	raw := stats[key]
@@ -116,11 +130,11 @@ func TestMultiDBFleetOpen_BoundedGoroutinesAndZeroIdleTickers(t *testing.T) {
 	afterOpen := runtime.NumGoroutine()
 	openDelta := afterOpen - baseline
 	stacksAtOpen := dumpAllGoroutineStacks()
-	t.Logf("40-DB fleet goroutines: baseline=%d after_open=%d delta=%d (HashSortedIndexer=%d ApplyWorkerPool=%d growLoop=%d prune=%d ghost=%d autoCkpt=%d memSampler=%d)",
+	t.Logf("40-DB fleet goroutines: baseline=%d after_open=%d delta=%d (ownedHashSortedIndexer=%d ApplyWorkerPool=%d growLoop=%d prune=%d ghost=%d autoCkpt=%d memSampler=%d)",
 		baseline,
 		afterOpen,
 		openDelta,
-		strings.Count(stacksAtOpen, "HashSortedIndexer"),
+		countOwnedHashSortedIndexerGoroutines(stacksAtOpen),
 		strings.Count(stacksAtOpen, "(*ApplyWorkerPool).worker"),
 		strings.Count(stacksAtOpen, "(*Pager).growLoop"),
 		strings.Count(stacksAtOpen, "(*pruneWorker).Start"),
@@ -133,8 +147,8 @@ func TestMultiDBFleetOpen_BoundedGoroutinesAndZeroIdleTickers(t *testing.T) {
 		t.Fatalf("40-DB OpenBackendWithCachedLeafLog goroutine delta=%d (baseline=%d after_open=%d), want < 120\nstacks:\n%s",
 			openDelta, baseline, afterOpen, stacksAtOpen)
 	}
-	if got := strings.Count(stacksAtOpen, "HashSortedIndexer"); got != 0 {
-		t.Fatalf("expected 0 HashSortedIndexer goroutines for BackendOnly fleet, got %d", got)
+	if got := countOwnedHashSortedIndexerGoroutines(stacksAtOpen); got != 0 {
+		t.Fatalf("expected 0 owned HashSortedIndexer goroutines for BackendOnly fleet, got %d", got)
 	}
 	if got := strings.Count(stacksAtOpen, "startProcessMemorySampler"); got != 0 {
 		t.Fatalf("expected 0 per-DB startProcessMemorySampler goroutines, got %d", got)
@@ -322,9 +336,9 @@ func TestMultiDBFleetOpen_SharedHashSortedAndApplyPoolsTearDownOnRefcountZero(t 
 	}
 
 	stacksOpen := dumpAllGoroutineStacks()
-	indexerGoroutines := strings.Count(stacksOpen, "(*HashSortedIndexer).loop")
+	indexerGoroutines := countOwnedHashSortedIndexerGoroutines(stacksOpen)
 	applyGoroutines := strings.Count(stacksOpen, "(*ApplyWorkerPool).worker")
-	t.Logf("12 hash_sorted DBs active: HashSortedIndexer.loop=%d ApplyWorkerPool.worker=%d", indexerGoroutines, applyGoroutines)
+	t.Logf("12 hash_sorted DBs active: ownedHashSortedIndexer.loop=%d ApplyWorkerPool.worker=%d", indexerGoroutines, applyGoroutines)
 	if indexerGoroutines == 0 || indexerGoroutines > 8 {
 		t.Fatalf("expected shared HashSortedIndexer workers in [1,8] across 12 DBs, got %d", indexerGoroutines)
 	}
@@ -335,8 +349,8 @@ func TestMultiDBFleetOpen_SharedHashSortedAndApplyPoolsTearDownOnRefcountZero(t 
 	closeAll()
 	afterClose := settleGoroutineCount(baseline+2, 3*time.Second)
 	stacksClosed := dumpAllGoroutineStacks()
-	if got := strings.Count(stacksClosed, "(*HashSortedIndexer).loop"); got != 0 {
-		t.Fatalf("expected 0 HashSortedIndexer.loop goroutines after refcount=0 teardown, got %d", got)
+	if got := countOwnedHashSortedIndexerGoroutines(stacksClosed); got != 0 {
+		t.Fatalf("expected 0 owned HashSortedIndexer.loop goroutines after refcount=0 teardown, got %d", got)
 	}
 	if got := strings.Count(stacksClosed, "(*ApplyWorkerPool).worker"); got != 0 {
 		t.Fatalf("expected 0 ApplyWorkerPool.worker goroutines after refcount=0 teardown, got %d", got)

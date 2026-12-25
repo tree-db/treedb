@@ -287,7 +287,7 @@ func TestCOWOwnedDictionaryBusySharedPreservesBorrowedRefusal(t *testing.T) {
 	if err != nil || shape.DictID == 0 {
 		t.Fatalf("fixture dictionary: %+v %v", shape, err)
 	}
-	store := db.dictStore.(*dictdb.Store)
+	store := db.loadDictStore().(*dictdb.Store)
 	if err = store.SetCurrent(context.Background(), shape.DictID); err != nil {
 		t.Fatal(err)
 	}
@@ -318,8 +318,8 @@ func TestCOWOwnedDictionaryBusySharedPreservesBorrowedRefusal(t *testing.T) {
 		owner.Close()
 		t.Fatalf("pending definition was not captured by the real cut: %v", err)
 	}
-	db.dictStore = cowCapturedDictionaryOnlyStore{store}
-	defer func() { db.dictStore = store }()
+	restore := swapDictStoreForTest(db, cowCapturedDictionaryOnlyStore{store})
+	defer restore()
 	// Pre-admit only the real cut-local workspace's empty codec slot. The
 	// pressure control below must reach codec acquisition, not wrapper growth.
 	s.cowReadMu.Lock()

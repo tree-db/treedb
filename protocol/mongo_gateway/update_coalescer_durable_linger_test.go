@@ -491,13 +491,13 @@ func TestUpdateCoalescerDurableLinger_TightDeadlineSkipsLinger(t *testing.T) {
 	}
 	coalescer.lfMu.Lock()
 	coalescer.stickyIdleWindow = 10 * time.Second
-	coalescer.lingerMinOverride = 200 * time.Millisecond
-	coalescer.lingerMaxOverride = 200 * time.Millisecond
+	coalescer.lingerMinOverride = 500 * time.Millisecond
+	coalescer.lingerMaxOverride = 500 * time.Millisecond
 	coalescer.lfMu.Unlock()
 
 	// Make Wave 1 slow (4ms) with 4 writers so lastWaveDur=4ms and lingerTarget=4,
 	// then switch the hook off for the tight-deadline probe so we directly verify
-	// it does not sleep for the 200ms linger ceiling.
+	// it does not sleep for the 500ms linger ceiling.
 	var slowPhase atomic.Bool
 	slowPhase.Store(true)
 	coalescer.testWaveHook = func(batchLen int) {
@@ -532,9 +532,10 @@ func TestUpdateCoalescerDurableLinger_TightDeadlineSkipsLinger(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Switch off simulated sleep; submit a single request with a 20ms deadline
-	// (< 200ms linger ceiling). Linger must clamp to remaining/2 (~10ms) so the
-	// request completes well before its deadline instead of timing out in linger.
+	// Switch off simulated sleep; submit a single request with a 25ms deadline
+	// (< 500ms linger ceiling). Linger must clamp to remaining/2 (~12.5ms) so
+	// the request completes well below the unclamped 500ms linger ceiling even
+	// under loaded CI scheduling jitter.
 	slowPhase.Store(false)
 	clampedItem, err := parseMongoUpdateItem(0, mustDocument(t, bson.D{
 		{Key: "q", Value: bson.D{{Key: "_id", Value: int64(4)}}},
@@ -552,8 +553,8 @@ func TestUpdateCoalescerDurableLinger_TightDeadlineSkipsLinger(t *testing.T) {
 	if err != nil || !matched || !modified {
 		t.Fatalf("clamped deadline update failed (elapsed=%v): matched=%v modified=%v err=%v", elapsed, matched, modified, err)
 	}
-	if elapsed >= 150*time.Millisecond {
-		t.Fatalf("clamped deadline update waited %v >= 150ms (failed to clamp 200ms linger)", elapsed)
+	if elapsed >= 350*time.Millisecond {
+		t.Fatalf("clamped deadline update waited %v >= 350ms (failed to clamp 500ms linger)", elapsed)
 	}
 	if got := findDocN(t, s.Server, collName, 4); got != 444 {
 		t.Fatalf("doc 4 n=%d want 444", got)

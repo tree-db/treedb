@@ -18,9 +18,8 @@ func TestCOWPointerWorkspaceDictionarySanitizationAndReuse(t *testing.T) {
 			db, want, ptr := cowSuccessorDictionaryLeafFixture(t)
 			cowCapturePendingLeafDictionary(t, db, ptr, want)
 			if captured {
-				original := db.dictStore
-				db.dictStore = cowCapturedDictionaryOnlyStore{original}
-				defer func() { db.dictStore = original }()
+				restore := swapDictStoreForTest(db, cowCapturedDictionaryOnlyStore{db.loadDictStore()})
+				defer restore()
 			}
 			anchor, e := db.AcquireMVCCReadCut()
 			if e != nil {

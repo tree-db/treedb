@@ -838,9 +838,9 @@ func TestAutoHotWriteRoutes(t *testing.T) {
 			}
 			db := &DB{
 				valueLogDictClassMode: classMode,
-				dictStore:             store,
 				lanes:                 []lane{{vlogCompressionSelector: sel}},
 			}
+			db.storeDictStore(store)
 			db.dictCurrentCached.Store(101)
 			db.dictCurrentCachedByClass[vlogDictClassSingleValue].Store(101)
 			db.dictCurrentOps.Store((1 << 16) - 1)
@@ -902,9 +902,9 @@ func TestAutoHotWriteRoutes(t *testing.T) {
 			sel.dwellBytes = 0
 			db := &DB{
 				valueLogDictClassMode: uint8(vlogDictClassModeSplitOuterLeaf),
-				dictStore:             store,
 				lanes:                 []lane{{vlogCompressionSelector: sel}},
 			}
+			db.storeDictStore(store)
 			db.dictCurrentCached.Store(101)
 			db.dictCurrentCachedByClass[vlogDictClassSingleValue].Store(101)
 			db.dictCurrentCachedByClass[vlogDictClassOuterLeaf].Store(101)

@@ -301,7 +301,7 @@ func (b *Batch) PrepareExternalCommandWALPublication() (err error) {
 		opts[i].ResourceSlots = len(p.files[i])
 		opts[i].ResourceSlots += len(p.dictionaries[i])
 		if len(p.dictionaries[i]) > 0 {
-			provider, ok := b.db.dictStore.(cowDictionaryReadProvider)
+			provider, ok := b.db.loadDictStore().(cowDictionaryReadProvider)
 			if !ok {
 				return ErrCOWUnsupported
 			}

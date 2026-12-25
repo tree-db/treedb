@@ -112,10 +112,10 @@ func TestAutoDictionaryHoldout_ConcurrentCollectAndQuiesce(t *testing.T) {
 		t.Fatal("NewTrainer returned nil")
 	}
 	db := &DB{
-		dictStore:           quiesceValueLogDictStore{},
 		valueLogDictTrain:   compression.TrainConfig{TrainBytes: 1 << 20},
 		valueLogDictTrainer: tr,
 	}
+	db.storeDictStore(quiesceValueLogDictStore{})
 	db.valueLogDictTrainerByClass[vlogDictClassSingleValue] = tr
 
 	records := make([]valuelog.Record, 16)
@@ -212,11 +212,11 @@ func TestAutoDictionaryHoldout_PolicyRejectDoesNotMutateAppliedHashOrIncumbentK(
 	}()
 
 	db := &DB{
-		dictStore:               store,
 		valueLogDictTrainer:     tr,
 		valueLogCompressionMode: uint8(vlogCompressionDict),
 		valueLogAutoPolicy:      uint8(vlogAutoSize),
 	}
+	db.storeDictStore(store)
 	db.valueLogDictTrainerByClass[vlogDictClassSingleValue] = tr
 	db.valueLogDictLastAppliedDictHash.Store(incHash)
 	db.valueLogDictLastAppliedDictHashByClass[vlogDictClassSingleValue].Store(incHash)

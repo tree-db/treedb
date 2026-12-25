@@ -324,7 +324,7 @@ func (w *cowReadWorkspace) definition(id uint64) ([]byte, *dictdb.DictionaryRead
 			return r.definition.Bytes, nil, nil
 		}
 	}
-	provider, ok := w.snapshot.db.dictStore.(cowDictionaryReadProvider)
+	provider, ok := w.snapshot.db.loadDictStore().(cowDictionaryReadProvider)
 	if !ok {
 		return nil, nil, ErrCOWUnsupported
 	}
@@ -695,7 +695,7 @@ func (w *cowReadWorkspace) sharedDictionaryProvider(shape valuelog.COWRecordShap
 			return nil, false
 		}
 	}
-	provider, ok := w.snapshot.db.dictStore.(cowDictionaryReadProvider)
+	provider, ok := w.snapshot.db.loadDictStore().(cowDictionaryReadProvider)
 	return provider, ok
 }
 
@@ -1021,7 +1021,7 @@ func (b *cowBackendBasis) readPhysicalLeafWithDictionary(c *cowCache, w *cowRead
 }
 
 func (db *DB) cowPhysicalDictionary(c *cowCache) *cowCacheDictionaryRead {
-	provider, ok := db.dictStore.(cowDictionaryReadProvider)
+	provider, ok := db.loadDictStore().(cowDictionaryReadProvider)
 	if !ok {
 		return nil
 	}

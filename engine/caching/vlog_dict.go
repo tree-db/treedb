@@ -184,7 +184,7 @@ func (db *DB) valueLogDictTrainingEnabled() bool {
 	if !db.valueLogEnabled() {
 		return false
 	}
-	if db.dictStore == nil {
+	if db.loadDictStore() == nil {
 		return false
 	}
 	return true
@@ -1411,9 +1411,7 @@ func (db *DB) QuiesceValueLogDictTraining() {
 	// the trainers are detached. Drain it before returning. Later periodic-loop
 	// attempts see no trainer and cannot mutate the dictionary store.
 	db.valueLogDictApplyMu.Lock()
-	db.valueLogDictTrainerMu.RLock()
-	store := db.dictStore
-	db.valueLogDictTrainerMu.RUnlock()
+	store := db.loadDictStore()
 	db.valueLogDictApplyMu.Unlock()
 	if stager, ok := store.(dictStoreStager); ok && stager.HasStagedOps() && !db.closing.Load() {
 		if err := stager.FlushStagedOps(true); err != nil {
@@ -1517,9 +1515,7 @@ func (db *DB) valueLogDictLoop() {
 	}
 
 	armIdleTimerIfStaged := func() {
-		db.valueLogDictTrainerMu.RLock()
-		store := db.dictStore
-		db.valueLogDictTrainerMu.RUnlock()
+		store := db.loadDictStore()
 		stager, ok := store.(dictStoreStager)
 		if !ok || !stager.HasStagedOps() {
 			db.valueLogDictStagedAtUnixNano.Store(0)
@@ -1619,7 +1615,7 @@ func (db *DB) applyValueLogDictProfileForClass(class vlogDictClass) {
 	if tr == nil && class == vlogDictClassSingleValue {
 		tr = db.valueLogDictTrainer
 	}
-	store := db.dictStore
+	store := db.loadDictStore()
 	db.valueLogDictTrainerMu.Unlock()
 	if tr == nil || store == nil {
 		return
@@ -2189,7 +2185,7 @@ func (db *DB) valueLogDictK(dictID uint64) int {
 	}
 	db.valueLogDictKMu.RUnlock()
 
-	if ks, ok := db.dictStore.(dictStoreK); ok {
+	if ks, ok := db.loadDictStore().(dictStoreK); ok {
 		if k, err := ks.GetK(context.Background(), dictID); err == nil && k > 0 {
 			k = db.clampValueLogDictK(k)
 			db.valueLogDictKMu.Lock()

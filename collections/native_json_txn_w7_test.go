@@ -282,17 +282,18 @@ func TestW7_1384_TwoStatementBatch4096PooledZeroExtraSliceAllocs(t *testing.T) {
 
 	// Pin GC and OS thread across the sync.Pool Put -> Get handoff so background
 	// GC or P migration cannot evict the warmed entry. Under -race, Go's stdlib
-	// sync.Pool.Put intentionally drops ~25% of puts on the floor, so retry the
-	// warm-up -> beginPooled handoff until sync.Pool actually returns a recycled
-	// entry (identified by cap(tx.batchRows) > 0, which holds even on unpatched
-	// code so RED still fails deterministically on cap checks below).
+	// sync.Pool.Put intentionally drops ~25% of puts under -race, and earlier
+	// collections tests may leave smaller recycled NativeJSONTxn instances in
+	// the process-wide pool. Retry the warm-up -> beginPooled handoff until
+	// beginPooled returns the exact warmed txWarm instance (which still fails
+	// deterministically on unpatched code at the cap checks below).
 	prevGC := debug.SetGCPercent(-1)
 	defer debug.SetGCPercent(prevGC)
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 
 	var tx *NativeJSONTxn
-	for attempt := 0; attempt < 32; attempt++ {
+	for attempt := 0; attempt < 64; attempt++ {
 		txWarm := w7_1384_runTwoCollectionBatch4096Cycle(t, mgr, accIDs, txfIDs, ownedDst)
 		txWarm.releaseStageBuffersBeforeDurableWait()
 		if err := txWarm.releasePooled(); err != nil {
@@ -302,7 +303,7 @@ func TestW7_1384_TwoStatementBatch4096PooledZeroExtraSliceAllocs(t *testing.T) {
 		if err != nil {
 			t.Fatalf("steady beginPooled: %v", err)
 		}
-		if cap(cand.batchRows) > 0 {
+		if cand == txWarm {
 			tx = cand
 			break
 		}
@@ -311,7 +312,7 @@ func TestW7_1384_TwoStatementBatch4096PooledZeroExtraSliceAllocs(t *testing.T) {
 		}
 	}
 	if tx == nil {
-		t.Fatalf("failed to observe recycled NativeJSONTxn from sync.Pool after 32 attempts")
+		t.Fatalf("failed to observe recycled NativeJSONTxn from sync.Pool after 64 attempts")
 	}
 	if cap(tx.pooledDeps) < 2*batchN+2 {
 		_ = tx.releasePooled()

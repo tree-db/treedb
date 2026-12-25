@@ -125,13 +125,13 @@ func TestFlushVlogRequests_MixedDictAndRawPointersResolve(t *testing.T) {
 	}
 
 	db := &DB{
-		closeCh:   make(chan struct{}),
-		dictStore: store,
+		closeCh: make(chan struct{}),
 		valueLogAutotuneOptions: valuelog.AutotuneOptions{
 			Mode: valuelog.AutotuneOff,
 		},
 		lanes: []lane{{id: 0, vlog: writer}},
 	}
+	db.storeDictStore(store)
 	db.valueLogDictCurrentK.Store(8)
 	db.valueLogDictLastAppliedDictID.Store(dictID)
 
@@ -199,13 +199,13 @@ func TestAppendValueLogOne_QueuedDictProbeClearsPause(t *testing.T) {
 	}
 
 	db := &DB{
-		closeCh:   make(chan struct{}),
-		dictStore: store,
+		closeCh: make(chan struct{}),
 		valueLogAutotuneOptions: valuelog.AutotuneOptions{
 			Mode: valuelog.AutotuneOff,
 		},
 		lanes: []lane{{id: 0, vlog: writer}},
 	}
+	db.storeDictStore(store)
 	db.valueLogDictCurrentK.Store(8)
 	db.valueLogDictLastAppliedDictID.Store(dictID)
 	db.startVlogWriter(&db.lanes[0])

@@ -3617,11 +3617,12 @@ func (db *DB) appendValueLogForRecordsWithWorkerOptionsPinned(l *lane, records [
 	if len(records) == 0 {
 		return nil, nil
 	}
-	if db != nil && db.dictStore == nil {
+	store := db.loadDictStore()
+	if store == nil {
 		return db.appendValueLogObservedWithWorkerOptionsPinned(l, 0, nil, records, durability, observer, autoFlushDeferred, offLockBlockPrep, allowPrepWorkers, inFlight)
 	}
 	if observer != nil {
-		if _, ok := db.dictStore.(cowDictionaryReadProvider); !ok {
+		if _, ok := store.(cowDictionaryReadProvider); !ok {
 			return nil, ErrCOWUnsupported
 		}
 		id, err := db.currentDictIDForClass(context.Background(), vlogDictClassSingleValue)
@@ -3635,7 +3636,8 @@ func (db *DB) appendValueLogForRecordsWithWorkerOptionsPinned(l *lane, records [
 		return nil, nil
 	}
 	resolveDictID := func(class vlogDictClass, cache *[vlogDictClassCount]uint64, cached *[vlogDictClassCount]bool) (uint64, error) {
-		if db == nil || db.dictStore == nil {
+		curStore := db.loadDictStore()
+		if curStore == nil {
 			return 0, nil
 		}
 		classIdx := int(class)
@@ -3651,7 +3653,7 @@ func (db *DB) appendValueLogForRecordsWithWorkerOptionsPinned(l *lane, records [
 			return 0, err
 		}
 		if observer != nil && id != 0 {
-			if _, ok := db.dictStore.(cowDictionaryReadProvider); !ok {
+			if _, ok := curStore.(cowDictionaryReadProvider); !ok {
 				return 0, ErrCOWUnsupported
 			}
 		}
@@ -5203,12 +5205,37 @@ func (db *DB) flushDeferredValueLogUnits(units []flushUnit, backendBatch batch.I
 	return backendPendingOps, nil
 }
 
+type dictStoreBox struct {
+	store DictStore
+}
+
+func (db *DB) loadDictStore() DictStore {
+	if db == nil {
+		return nil
+	}
+	if box := db.dictStore.Load(); box != nil {
+		return box.store
+	}
+	return nil
+}
+
+func (db *DB) storeDictStore(store DictStore) {
+	if db == nil {
+		return
+	}
+	if store == nil {
+		db.dictStore.Store(nil)
+		return
+	}
+	db.dictStore.Store(&dictStoreBox{store: store})
+}
+
 // SetDictStore installs the dictionary store for current-ID freezing.
 func (db *DB) SetDictStore(store DictStore) {
 	if db == nil {
 		return
 	}
-	db.dictStore = store
+	db.storeDictStore(store)
 	var (
 		restoredIDs [vlogDictClassCount]uint64
 		globalID    uint64
@@ -5376,7 +5403,8 @@ func (db *DB) currentDictID(ctx context.Context) (uint64, error) {
 }
 
 func (db *DB) currentDictIDForClass(ctx context.Context, class vlogDictClass) (uint64, error) {
-	if db == nil || db.dictStore == nil {
+	store := db.loadDictStore()
+	if store == nil {
 		return 0, nil
 	}
 	const refreshEvery = uint64(1 << 16)
@@ -5387,14 +5415,14 @@ func (db *DB) currentDictIDForClass(ctx context.Context, class vlogDictClass) (u
 		classIdx = int(clampedClass)
 	}
 	if db.dictClassMode() == vlogDictClassModeSplitOuterLeaf {
-		byClass, hasClassReader := db.dictStore.(dictStoreCurrentByClass)
-		_, hasClassWriter := db.dictStore.(dictStoreWriterByClass)
+		byClass, hasClassReader := store.(dictStoreCurrentByClass)
+		_, hasClassWriter := store.(dictStoreWriterByClass)
 		if hasClassReader && hasClassWriter {
 			seq := db.dictCurrentOpsByClass[classIdx].Add(1)
 			if seq&(refreshEvery-1) != 0 {
 				return db.dictCurrentCachedByClass[classIdx].Load(), nil
 			}
-			if stager, ok := db.dictStore.(dictStoreStager); ok && stager.HasUnsyncedOps() {
+			if stager, ok := store.(dictStoreStager); ok && stager.HasUnsyncedOps() {
 				// Defer refreshes while an unsynced piggybacked dictionary is
 				// awaiting durability sync in SystemRootPageID.
 				return db.dictCurrentCachedByClass[classIdx].Load(), nil
@@ -5414,7 +5442,7 @@ func (db *DB) currentDictIDForClass(ctx context.Context, class vlogDictClass) (u
 			if dictID == 0 {
 				// Class marker can legitimately be unset; refresh legacy global current.
 				var globalErr error
-				globalDictID, globalErr = db.dictStore.GetCurrent(ctx)
+				globalDictID, globalErr = store.GetCurrent(ctx)
 				if globalErr != nil {
 					usedGlobalFallback = true
 				} else {
@@ -5467,14 +5495,14 @@ func (db *DB) currentDictIDForClass(ctx context.Context, class vlogDictClass) (u
 	if seq&(refreshEvery-1) != 0 {
 		return db.dictCurrentCached.Load(), nil
 	}
-	if stager, ok := db.dictStore.(dictStoreStager); ok && stager.HasUnsyncedOps() {
+	if stager, ok := store.(dictStoreStager); ok && stager.HasUnsyncedOps() {
 		// Defer refreshes while an unsynced piggybacked dictionary is awaiting
 		// durability sync in SystemRootPageID.
 		return db.dictCurrentCached.Load(), nil
 	}
 	globalEpochBefore := db.dictCurrentEpochByClass[vlogDictClassSingleValue].Load()
 	classEpochBefore := db.dictCurrentEpochByClass[classIdx].Load()
-	dictID, err := db.dictStore.GetCurrent(ctx)
+	dictID, err := store.GetCurrent(ctx)
 	if err != nil {
 		// Fall back to cached value on transient errors (best-effort).
 		return db.dictCurrentCached.Load(), nil
@@ -5503,7 +5531,8 @@ func (db *DB) dictBytes(ctx context.Context, dictID uint64) ([]byte, error) {
 	if dictID == 0 {
 		return nil, nil
 	}
-	if db == nil || db.dictStore == nil {
+	store := db.loadDictStore()
+	if store == nil {
 		return nil, valuelog.ErrMissingDict
 	}
 	db.valueLogDictBytesMu.Lock()
@@ -5514,7 +5543,7 @@ func (db *DB) dictBytes(ctx context.Context, dictID uint64) ([]byte, error) {
 	}
 	db.valueLogDictBytesMu.Unlock()
 
-	out, err := db.dictStore.GetDictBytes(ctx, dictID)
+	out, err := store.GetDictBytes(ctx, dictID)
 	if err != nil {
 		return nil, err
 	}
@@ -10978,7 +11007,7 @@ type DB struct {
 	backend                              BackendDB
 	unregisterLogicalOrderedRootObserver func()
 	unregisterForegroundReadObserver     func()
-	dictStore                            DictStore
+	dictStore                            atomic.Pointer[dictStoreBox]
 	templateStore                        template.Store
 
 	// Value-log dictionary compression (cached mode).
@@ -11922,10 +11951,11 @@ type DB struct {
 	autoCheckpointOn            atomic.Bool
 	autoCheckpointTimersArmed   atomic.Bool
 	autoCheckpointIdlePending   atomic.Bool
-	autoCheckpointMu            sync.Mutex
-	autoCheckpointWorkerRunning bool
-	autoCheckpointWorkerClosed  bool
-	autoCheckpointWorkerIdleDur time.Duration
+	autoCheckpointMu               sync.Mutex
+	autoCheckpointWorkerConfigured bool
+	autoCheckpointWorkerRunning    bool
+	autoCheckpointWorkerClosed     bool
+	autoCheckpointWorkerIdleDur    time.Duration
 	cowPressureDrainOn          atomic.Bool
 	autoCheckpointBytesFn       atomic.Pointer[autoCheckpointBytesHookBox]
 	// autoCheckpointSizeArmed gates the maxWALBytes size-triggered checkpoint.
@@ -16371,15 +16401,18 @@ func (db *DB) StartAutoCheckpoint(interval time.Duration, maxWALBytes int64, idl
 	if interval <= 0 && idleInterval <= 0 && maxWALBytes <= 0 {
 		return
 	}
-	if !db.autoCheckpointOn.CompareAndSwap(false, true) {
+	db.autoCheckpointMu.Lock()
+	if db.autoCheckpointOn.Load() || db.autoCheckpointWorkerClosed || db.closing.Load() {
+		db.autoCheckpointMu.Unlock()
 		return
 	}
 	db.autoCheckpointWorkerMaxWALBytes.Store(maxWALBytes)
 	db.autoCheckpointWorkerInterval.Store(int64(interval))
-	db.autoCheckpointMu.Lock()
 	db.autoCheckpointWorkerIdleDur = idleInterval
+	db.autoCheckpointWorkerConfigured = true
+	db.autoCheckpointOn.Store(true)
 	db.autoCheckpointMu.Unlock()
-	if db.cow != nil || (interval > 0 && db.effectiveWALBytes() > 0) || db.commandWALCleanupPending.Load() {
+	if db.cow != nil || (interval > 0 && db.effectiveWALBytes() > 0) || db.commandWALCleanupPending.Load() || db.autoCheckpointIdlePending.Load() {
 		db.ensureAutoCheckpointWorker()
 	}
 }
@@ -16389,7 +16422,7 @@ func (db *DB) ensureAutoCheckpointWorkerWithEnqueue(enqueue func()) bool {
 		return false
 	}
 	db.autoCheckpointMu.Lock()
-	if db.autoCheckpointWorkerClosed || db.closing.Load() || !db.autoCheckpointOn.Load() {
+	if !db.autoCheckpointWorkerConfigured || db.autoCheckpointWorkerClosed || db.closing.Load() || !db.autoCheckpointOn.Load() {
 		db.autoCheckpointMu.Unlock()
 		return false
 	}
@@ -23163,7 +23196,9 @@ func (db *DB) autoCheckpointLoop(interval time.Duration, maxWALBytes int64, idle
 	if db.commandWALCleanupPending.Load() {
 		db.runPendingCommandWALCleanup()
 	}
-	_ = syncTimers()
+	if interval > 0 || db.commandWALCleanupPending.Load() || db.autoCheckpointIdlePending.Load() {
+		_ = syncTimers()
+	}
 	for {
 		if db.cow == nil && cowGen.retryCh == nil && intervalCh == nil && idleCh == nil && cleanupRetryCh == nil {
 			if !syncTimers() {
@@ -23206,19 +23241,31 @@ func (db *DB) autoCheckpointLoop(interval time.Duration, maxWALBytes int64, idle
 			if idleInterval > 0 && !cowGen.blockedAllocation {
 				armIdle(idleInterval)
 			}
-			_ = syncTimers()
+			if interval > 0 && intervalCh == nil {
+				_ = syncTimers()
+			} else if idleCh != nil {
+				db.autoCheckpointTimersArmed.Store(true)
+			}
 		case <-db.nativeReservationFlushCh:
 			db.maintainCOWReservationPressure()
 			if idleInterval > 0 {
 				armIdle(idleInterval)
 			}
-			_ = syncTimers()
+			if interval > 0 && intervalCh == nil {
+				_ = syncTimers()
+			} else if idleCh != nil {
+				db.autoCheckpointTimersArmed.Store(true)
+			}
 		case <-cowGen.retryCh:
 			cowGen.onRetryTimer(db)
 			if idleInterval > 0 && cowGen.retryCh == nil {
 				armIdle(idleInterval)
 			}
-			_ = syncTimers()
+			if interval > 0 && intervalCh == nil {
+				_ = syncTimers()
+			} else if idleCh != nil {
+				db.autoCheckpointTimersArmed.Store(true)
+			}
 		case <-db.autoCheckpointOnceCh:
 			db.maybeAutoCheckpoint(maxWALBytes, autoCheckpointModeForce)
 			_ = syncTimers()
@@ -23233,7 +23280,11 @@ func (db *DB) autoCheckpointLoop(interval time.Duration, maxWALBytes int64, idle
 			if idleInterval > 0 {
 				armIdle(idleInterval)
 			}
-			_ = syncTimers()
+			if maxWALBytes > 0 || interval > 0 || db.commandWALCleanupPending.Load() {
+				_ = syncTimers()
+			} else if idleCh != nil {
+				db.autoCheckpointTimersArmed.Store(true)
+			}
 		case <-idleCh:
 			idleCh = nil
 			// Defer idle checkpoints while a checkpoint or any foreground
@@ -33222,8 +33273,8 @@ func (db *DB) Close() error {
 	if err := db.backend.Close(); err != nil {
 		errs = append(errs, err)
 	}
-	if db.dictStore != nil {
-		if closer, ok := db.dictStore.(interface{ Close() error }); ok {
+	if store := db.loadDictStore(); store != nil {
+		if closer, ok := store.(interface{ Close() error }); ok {
 			if err := closer.Close(); err != nil {
 				errs = append(errs, err)
 			}
@@ -33819,7 +33870,7 @@ func (db *DB) setDirectWithMVCCInput(key, value []byte, sync bool, input mvccadm
 	if allowPointers {
 		dictID := uint64(0)
 		class := db.valueLogDictClassForValue(value)
-		if db.dictStore != nil && (db.valueLogDictTrain.TrainBytes > 0 || db.dictClassMode() == vlogDictClassModeSplitOuterLeaf) {
+		if db.loadDictStore() != nil && (db.valueLogDictTrain.TrainBytes > 0 || db.dictClassMode() == vlogDictClassModeSplitOuterLeaf) {
 			id, err := db.currentDictIDForClass(context.Background(), class)
 			if err != nil {
 				db.writeMu.RUnlock()
@@ -34036,7 +34087,7 @@ func (db *DB) setDirectAfterCommandWALAppendCore(key, value []byte, input mvccad
 
 		dictID := uint64(0)
 		class := db.valueLogDictClassForValue(value)
-		if db.dictStore != nil && (db.valueLogDictTrain.TrainBytes > 0 || db.dictClassMode() == vlogDictClassModeSplitOuterLeaf) {
+		if db.loadDictStore() != nil && (db.valueLogDictTrain.TrainBytes > 0 || db.dictClassMode() == vlogDictClassModeSplitOuterLeaf) {
 			id, err := db.currentDictIDForClass(context.Background(), class)
 			if err != nil {
 				db.writeMu.RUnlock()
@@ -41696,9 +41747,11 @@ func (db *DB) Stats() map[string]string {
 			}
 		}
 	}
-	db.valueLogDictTrainerMu.Lock()
+	db.valueLogDictTrainerMu.RLock()
 	tr := db.valueLogDictTrainer
-	db.valueLogDictTrainerMu.Unlock()
+	trainerStatsEligible := tr == nil && !db.valueLogDictTrainerClosed && !db.valueLogDictQuiesced.Load() &&
+		db.valueLogDictTrain.TrainBytes > 0 && db.valueLogEnabled() && db.loadDictStore() != nil
+	db.valueLogDictTrainerMu.RUnlock()
 	if tr != nil {
 		snap := tr.Stats()
 		stats["treedb.cache.vlog_dict.trainer.profile_attempts"] = fmt.Sprintf("%d", snap.ProfileAttempts)
@@ -41710,6 +41763,12 @@ func (db *DB) Stats() map[string]string {
 		} else {
 			stats["treedb.cache.vlog_dict.trainer.last_accept_unix_nano"] = "0"
 		}
+	} else if trainerStatsEligible {
+		stats["treedb.cache.vlog_dict.trainer.profile_attempts"] = "0"
+		stats["treedb.cache.vlog_dict.trainer.profile_accepts"] = "0"
+		stats["treedb.cache.vlog_dict.trainer.profile_rejects"] = "0"
+		stats["treedb.cache.vlog_dict.trainer.profile_reject_reason"] = ""
+		stats["treedb.cache.vlog_dict.trainer.last_accept_unix_nano"] = "0"
 	}
 	switch vlogAutotuneMode {
 	case valuelog.AutotuneOff:

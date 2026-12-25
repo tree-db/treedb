@@ -180,9 +180,9 @@ func TestCOWReadBatchCapturedDictionaryFreshRefund(t *testing.T) {
 	if e != nil || w.point != nil || len(w.codecs) == 0 {
 		t.Fatal("warm real local decoder", e)
 	}
-	store := db.dictStore
-	db.dictStore = cowCapturedDictionaryOnlyStore{store}
-	defer func() { db.dictStore = store }()
+	store := db.loadDictStore()
+	restore := swapDictStoreForTest(db, cowCapturedDictionaryOnlyStore{store})
+	defer restore()
 	budget := db.cow.budget
 	before := budget.Stats()
 	overhead := memtable.COWAllocationCharge(uint64(unsafe.Sizeof(memtable.COWExternalLease{})))

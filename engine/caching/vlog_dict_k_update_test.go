@@ -254,9 +254,8 @@ func TestApplyValueLogDictProfileUpdatesKForSameDict(t *testing.T) {
 		Timestamp:    time.Now(),
 	})
 
-	db := &DB{
-		dictStore: store,
-	}
+	db := &DB{}
+	db.storeDictStore(store)
 	db.valueLogDictTrainer = tr
 	db.valueLogDictLastAppliedDictHash.Store(dictHash)
 	db.valueLogDictLastAppliedDictID.Store(dictID)
@@ -292,7 +291,8 @@ func TestApplyValueLogDictProfileForClass_SerializesConcurrentPublishers(t *test
 	})
 
 	store := newBlockingDictStoreForConcurrentPublishTest()
-	database := &DB{dictStore: store}
+	database := &DB{}
+	database.storeDictStore(store)
 	database.valueLogDictTrainerByClass[vlogDictClassSingleValue] = tr
 
 	var publishers sync.WaitGroup
@@ -357,11 +357,11 @@ func TestApplyValueLogDictProfileForClass_RetriesStaleCleanupWithoutBackgroundEr
 	}
 	notifications := 0
 	database := &DB{
-		dictStore: store,
 		notifyError: func(error) {
 			notifications++
 		},
 	}
+	database.storeDictStore(store)
 	database.valueLogDictTrainerByClass[vlogDictClassSingleValue] = tr
 
 	database.applyValueLogDictProfileForClass(vlogDictClassSingleValue)
@@ -402,11 +402,11 @@ func TestApplyValueLogDictProfileForClass_RetriesStaleKWithoutApplyingProfile(t 
 	}
 	notifications := 0
 	database := &DB{
-		dictStore: store,
 		notifyError: func(error) {
 			notifications++
 		},
 	}
+	database.storeDictStore(store)
 	database.valueLogDictTrainerByClass[vlogDictClassSingleValue] = tr
 
 	database.applyValueLogDictProfileForClass(vlogDictClassSingleValue)
@@ -448,7 +448,8 @@ func TestApplyValueLogDictProfileForClass_ClosingSkipsPublish(t *testing.T) {
 		dicts:     map[uint64][]byte{41: []byte("old-dict")},
 		nextID:    41,
 	}
-	db := &DB{dictStore: store}
+	db := &DB{}
+	db.storeDictStore(store)
 	db.valueLogDictTrainerByClass[vlogDictClassSingleValue] = tr
 	db.closing.Store(true)
 
@@ -482,9 +483,9 @@ func TestApplyValueLogDictProfileForClass_LegacyStoreFallbackRefreshesGlobalCach
 		nextID:    41,
 	}
 	db := &DB{
-		dictStore:             store,
 		valueLogDictClassMode: uint8(vlogDictClassModeSplitOuterLeaf),
 	}
+	db.storeDictStore(store)
 	db.valueLogDictTrainerByClass[vlogDictClassOuterLeaf] = tr
 	db.dictCurrentCached.Store(41)
 	db.dictCurrentOps.Store(77)
@@ -524,9 +525,9 @@ func TestApplyValueLogDictProfileForClass_ClassWriterWithoutClassReaderFallsBack
 		},
 	}
 	db := &DB{
-		dictStore:             store,
 		valueLogDictClassMode: uint8(vlogDictClassModeSplitOuterLeaf),
 	}
+	db.storeDictStore(store)
 	db.valueLogDictTrainerByClass[vlogDictClassOuterLeaf] = tr
 	db.dictCurrentCached.Store(41)
 	db.dictCurrentOps.Store(99)
@@ -570,9 +571,9 @@ func TestApplyValueLogDictProfileForClass_SingleClassUpdatesGlobalAndClassCurren
 		classCurrent: map[string]uint64{vlogDictClassSuffix(vlogDictClassSingleValue): 55},
 	}
 	db := &DB{
-		dictStore:             store,
 		valueLogDictClassMode: uint8(vlogDictClassModeSplitOuterLeaf),
 	}
+	db.storeDictStore(store)
 	db.valueLogDictTrainerByClass[vlogDictClassSingleValue] = tr
 
 	db.applyValueLogDictProfileForClass(vlogDictClassSingleValue)
@@ -620,9 +621,9 @@ func TestCurrentDictIDForClass_SplitModeClassZeroRefreshesGlobalCurrent(t *testi
 		classCurrent: map[string]uint64{},
 	}
 	db := &DB{
-		dictStore:             store,
 		valueLogDictClassMode: uint8(vlogDictClassModeSplitOuterLeaf),
 	}
+	db.storeDictStore(store)
 	db.dictCurrentCached.Store(88)
 	db.dictCurrentCachedByClass[vlogDictClassOuterLeaf].Store(88)
 	db.dictCurrentOpsByClass[vlogDictClassOuterLeaf].Store((1 << 16) - 1) // force refresh

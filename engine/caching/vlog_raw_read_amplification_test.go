@@ -62,7 +62,7 @@ func TestValueLogRawFrames_DurableSizingAndFallback(t *testing.T) {
 				dictID := uint64(0)
 				writeMode := vlogWriteOff
 				if shape.name == "missing_dict_raw" {
-					db.dictStore = &queueDictStore{}
+					db.storeDictStore(&queueDictStore{})
 					dictID = 99
 					writeMode = vlogWriteDict
 				}

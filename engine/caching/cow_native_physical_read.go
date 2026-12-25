@@ -203,7 +203,7 @@ func (tx *nativeConditionalTxn) NativeEntryAtRoot(root uint64, key []byte, copyV
 	if err := tx.ensureOpen(); err != nil {
 		return node.LeafEntry{}, err
 	}
-	provider, _ := tx.db.dictStore.(cowDictionaryReadProvider)
+	provider, _ := tx.db.loadDictStore().(cowDictionaryReadProvider)
 	return tx.snap.cowCut.basis.nativeEntryAtRoot(tx.db.cow, provider, root, key, copyValue)
 }
 
@@ -214,7 +214,7 @@ func (tx *nativeConditionalTxn) NativeEntryAtRootAdmitted(root uint64, key []byt
 	if err := tx.ensureOpen(); err != nil {
 		return node.LeafEntry{}, err
 	}
-	provider, _ := tx.db.dictStore.(cowDictionaryReadProvider)
+	provider, _ := tx.db.loadDictStore().(cowDictionaryReadProvider)
 	return tx.snap.cowCut.basis.nativeEntryAtRootAdmitted(tx.db.cow, provider, root, key, admitOutput)
 }
 
@@ -521,7 +521,7 @@ func (tx *nativeConditionalTxn) NativeLeafPage(ptr page.LeafLogPtr, dst []byte) 
 	if err := tx.ensureOpen(); err != nil {
 		return nil, err
 	}
-	provider, _ := tx.db.dictStore.(cowDictionaryReadProvider)
+	provider, _ := tx.db.loadDictStore().(cowDictionaryReadProvider)
 	return tx.snap.cowCut.basis.nativeLeafPage(tx.db.cow, provider, ptr, dst)
 }
 
@@ -1045,7 +1045,7 @@ func (tx *nativeConditionalTxn) NativeValueAtPointer(ptr page.ValuePtr, admitOut
 	if err := tx.ensureOpen(); err != nil {
 		return nil, err
 	}
-	provider, _ := tx.db.dictStore.(cowDictionaryReadProvider)
+	provider, _ := tx.db.loadDictStore().(cowDictionaryReadProvider)
 	return tx.snap.cowCut.basis.nativeValueAtPointer(tx.db.cow, provider, ptr, admitOutput)
 }
 
@@ -1056,6 +1056,6 @@ func (tx *nativeConditionalTxn) OpenNativeGroupedValueCursor() backenddb.NativeG
 	if err := tx.ensureOpen(); err != nil {
 		return nil
 	}
-	provider, _ := tx.db.dictStore.(cowDictionaryReadProvider)
+	provider, _ := tx.db.loadDictStore().(cowDictionaryReadProvider)
 	return openCOWGroupedValueCursor(tx.snap.cowCut.basis, tx.db.cow, provider)
 }

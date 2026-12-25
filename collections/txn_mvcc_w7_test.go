@@ -429,8 +429,54 @@ func TestW7_1383_LockKeysForReadCommittedRefreshBatch_ContentionNoWaitSkipLocked
 	if mode, ok := readerDel.RowLockInfo("items", ids[2]); !ok || mode != RowLockModeUpdate {
 		t.Fatalf("earlier row ids[2] must remain locked, got (%v,%v)", mode, ok)
 	}
+	// RestoreRowLockBatch must skip !e.Acquired entries (ids[3] deleted during wait)
+	// so the refreshed non-existence snapBaseline for ids[3] remains intact.
+	readerDel.RestoreRowLockBatch("items", delEntries)
+	if _, ok := readerDel.RowLockInfo("items", ids[2]); ok {
+		t.Fatalf("expected ids[2] released by RestoreRowLockBatch")
+	}
+	readerDel.mu.Lock()
+	delBase, delBaseOK := readerDel.collections["items"].snapBaseline[string(ids[3])]
+	readerDel.mu.Unlock()
+	if !delBaseOK || delBase.existed {
+		t.Fatalf("expected refreshed non-existence snapBaseline for deleted ids[3] to remain intact after RestoreRowLockBatch, got ok=%v base=%+v", delBaseOK, delBase)
+	}
 	if err := readerDel.Abort(); err != nil {
 		t.Fatalf("readerDel.Abort: %v", err)
+	}
+
+	// 3c. RowLockModeNone must preserve real PrevMode/HadLock so passing returned
+	// entries to RestoreRowLockBatch never releases a pre-existing row lock.
+	txNone, err := mgr.BeginTransaction(TransactionOptions{Isolation: IsolationReadCommitted})
+	if err != nil {
+		t.Fatalf("BeginTransaction txNone: %v", err)
+	}
+	defer func() { _ = txNone.Abort() }()
+	if ok, _, _, _, lErr := txNone.LockKeyForReadCommittedRefresh(ctx, "items", ids[0], RowLockModeUpdate, false, false); lErr != nil || !ok {
+		t.Fatalf("txNone pre-lock ids[0]: ok=%v err=%v", ok, lErr)
+	}
+	noneEntries, noneRefreshed, err := txNone.LockKeysForReadCommittedRefreshBatch(ctx, "items", [][]byte{ids[0], ids[2]}, RowLockModeNone, false, false, nil)
+	if err != nil || noneRefreshed {
+		t.Fatalf("RowLockModeNone batch: refreshed=%v err=%v", noneRefreshed, err)
+	}
+	if len(noneEntries) != 2 {
+		t.Fatalf("RowLockModeNone len=%d want 2", len(noneEntries))
+	}
+	if !noneEntries[0].HadLock || noneEntries[0].PrevMode != RowLockModeUpdate || !noneEntries[0].Acquired {
+		t.Fatalf("RowLockModeNone entry[0]=%+v want HadLock=true PrevMode=Update Acquired=true", noneEntries[0])
+	}
+	if noneEntries[1].HadLock || noneEntries[1].PrevMode != RowLockModeNone || !noneEntries[1].Acquired {
+		t.Fatalf("RowLockModeNone entry[1]=%+v want HadLock=false PrevMode=None Acquired=true", noneEntries[1])
+	}
+	txNone.RestoreRowLockBatch("items", noneEntries)
+	if mode, ok := txNone.RowLockInfo("items", ids[0]); !ok || mode != RowLockModeUpdate {
+		t.Fatalf("expected pre-existing Update lock on ids[0] preserved after RowLockModeNone+RestoreRowLockBatch, got (%v,%v)", mode, ok)
+	}
+	if _, ok := txNone.RowLockInfo("items", ids[2]); ok {
+		t.Fatalf("expected unlocked ids[2] to remain unlocked after RowLockModeNone+RestoreRowLockBatch")
+	}
+	if err := txNone.Abort(); err != nil {
+		t.Fatalf("txNone.Abort: %v", err)
 	}
 
 	// 4. Deadlock detection across two concurrent batch lockers.
@@ -579,6 +625,56 @@ func TestW7_1383_TxnCollectionStatePool_IsolationAndOversizedDrop(t *testing.T) 
 		big.pooledSnapBaseline != nil || big.pooledLockedReadCache != nil || big.pooledLockedReadArena != nil {
 		t.Fatalf("expected oversized maps (>%d) and arena (>%d) to be nilled on pool put",
 			txnCollectionStatePoolMaxMapLen, txnCollectionStatePoolMaxArenaCap)
+	}
+
+	// Maps pre-sized above 8192 (e.g. via ReserveStagedWrites) or grown above
+	// 8192 and subsequently shrunk via delete before close MUST also be dropped
+	// rather than pooled with large retained bucket arrays.
+	shrunk := &txnCollectionState{}
+	shrunk.ensureWritesMap(txnCollectionStatePoolMaxMapLen + 100)
+	shrunk.writes["k0"] = txnStagedWrite{op: txnOpPut}
+	shrunk.ensureRebasesMap(4)
+	shrunk.ensureReadsMap(4)
+	shrunk.ensureSnapBaselineMap(4)
+	for i := 0; i <= txnCollectionStatePoolMaxMapLen; i++ {
+		k := fmt.Sprintf("k%d", i)
+		shrunk.rebases[k] = func(doc []byte) ([]byte, bool, error) { return doc, false, nil }
+		shrunk.reads[k] = struct{}{}
+		shrunk.snapBaseline[k] = txnSnapBaseline{existed: true}
+	}
+	shrunk.oversizedMaps |= txnStateOversizedRebases | txnStateOversizedReads | txnStateOversizedSnapBaseline
+	for i := 1; i <= txnCollectionStatePoolMaxMapLen; i++ {
+		k := fmt.Sprintf("k%d", i)
+		delete(shrunk.rebases, k)
+		delete(shrunk.reads, k)
+		delete(shrunk.snapBaseline, k)
+	}
+	if len(shrunk.writes) != 1 || len(shrunk.rebases) != 1 || len(shrunk.reads) != 1 || len(shrunk.snapBaseline) != 1 {
+		t.Fatalf("unexpected pre-put shrunk lengths")
+	}
+	putTxnCollectionState(shrunk)
+	if shrunk.pooledWrites != nil || shrunk.pooledRebases != nil || shrunk.pooledReads != nil || shrunk.pooledSnapBaseline != nil || shrunk.oversizedMaps != 0 {
+		t.Fatalf("expected maps that ever exceeded %d buckets to be dropped on pool put even after shrinking, got %+v",
+			txnCollectionStatePoolMaxMapLen, shrunk)
+	}
+
+	txBigHint, err := mgr.BeginTransaction(TransactionOptions{Isolation: IsolationReadCommitted})
+	if err != nil {
+		t.Fatalf("BeginTransaction txBigHint: %v", err)
+	}
+	txBigHint.ReserveStagedWrites("accounts", txnCollectionStatePoolMaxMapLen+1024)
+	if _, err := txBigHint.Insert("accounts", []byte("hint_only_one"), w7_1383_makeBSONDoc(t, "hint_only_one", 1)); err != nil {
+		t.Fatalf("txBigHint.Insert: %v", err)
+	}
+	txBigHint.mu.Lock()
+	stBigHint := txBigHint.collections["accounts"]
+	if stBigHint.oversizedMaps&txnStateOversizedWrites == 0 {
+		txBigHint.mu.Unlock()
+		t.Fatalf("expected ReserveStagedWrites > %d to mark txnStateOversizedWrites", txnCollectionStatePoolMaxMapLen)
+	}
+	txBigHint.mu.Unlock()
+	if err := txBigHint.Abort(); err != nil {
+		t.Fatalf("txBigHint.Abort: %v", err)
 	}
 
 	// End-to-end back-to-back commit + rollback + DDL + RC rebase + serializable scan isolation.

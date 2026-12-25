@@ -1286,6 +1286,7 @@ type txnCollectionState struct {
 	schemaAltered bool
 	indexAltered  bool
 	existedInSnap bool
+	oversizedMaps uint8
 
 	// Cleared pooled maps/arena retained across transactions while keeping
 	// active staging fields lazily nil until actually needed.
@@ -1297,6 +1298,14 @@ type txnCollectionState struct {
 	pooledLockedReadArena []byte
 }
 
+const (
+	txnStateOversizedWrites uint8 = 1 << iota
+	txnStateOversizedRebases
+	txnStateOversizedReads
+	txnStateOversizedSnapBaseline
+	txnStateOversizedLockedReadCache
+)
+
 func (st *txnCollectionState) ensureWritesMap(initCap int) {
 	if st.writes != nil {
 		return
@@ -1307,6 +1316,9 @@ func (st *txnCollectionState) ensureWritesMap(initCap int) {
 		return
 	}
 	st.writes = make(map[string]txnStagedWrite, initCap)
+	if initCap > txnCollectionStatePoolMaxMapLen {
+		st.oversizedMaps |= txnStateOversizedWrites
+	}
 }
 
 func (st *txnCollectionState) ensureRebasesMap(initCap int) {
@@ -1319,6 +1331,9 @@ func (st *txnCollectionState) ensureRebasesMap(initCap int) {
 		return
 	}
 	st.rebases = make(map[string]TxnReadCommittedRebaseFunc, initCap)
+	if initCap > txnCollectionStatePoolMaxMapLen {
+		st.oversizedMaps |= txnStateOversizedRebases
+	}
 }
 
 func (st *txnCollectionState) ensureReadsMap(initCap int) {
@@ -1331,6 +1346,9 @@ func (st *txnCollectionState) ensureReadsMap(initCap int) {
 		return
 	}
 	st.reads = make(map[string]struct{}, initCap)
+	if initCap > txnCollectionStatePoolMaxMapLen {
+		st.oversizedMaps |= txnStateOversizedReads
+	}
 }
 
 func (st *txnCollectionState) ensureSnapBaselineMap(initCap int) {
@@ -1343,6 +1361,9 @@ func (st *txnCollectionState) ensureSnapBaselineMap(initCap int) {
 		return
 	}
 	st.snapBaseline = make(map[string]txnSnapBaseline, initCap)
+	if initCap > txnCollectionStatePoolMaxMapLen {
+		st.oversizedMaps |= txnStateOversizedSnapBaseline
+	}
 }
 
 func (st *txnCollectionState) ensureLockedReadCacheMap(initCap int) {
@@ -1355,6 +1376,9 @@ func (st *txnCollectionState) ensureLockedReadCacheMap(initCap int) {
 		return
 	}
 	st.lockedReadCache = make(map[string]lockedReadSpan, initCap)
+	if initCap > txnCollectionStatePoolMaxMapLen {
+		st.oversizedMaps |= txnStateOversizedLockedReadCache
+	}
 }
 
 var txnCollectionStatePool = sync.Pool{
@@ -1372,7 +1396,9 @@ func putTxnCollectionState(st *txnCollectionState) {
 		return
 	}
 	pooledWrites := st.pooledWrites
-	if st.writes != nil {
+	if st.oversizedMaps&txnStateOversizedWrites != 0 {
+		pooledWrites = nil
+	} else if st.writes != nil {
 		if len(st.writes) <= txnCollectionStatePoolMaxMapLen {
 			clear(st.writes)
 			pooledWrites = st.writes
@@ -1381,7 +1407,9 @@ func putTxnCollectionState(st *txnCollectionState) {
 		}
 	}
 	pooledRebases := st.pooledRebases
-	if st.rebases != nil {
+	if st.oversizedMaps&txnStateOversizedRebases != 0 {
+		pooledRebases = nil
+	} else if st.rebases != nil {
 		if len(st.rebases) <= txnCollectionStatePoolMaxMapLen {
 			clear(st.rebases)
 			pooledRebases = st.rebases
@@ -1390,7 +1418,9 @@ func putTxnCollectionState(st *txnCollectionState) {
 		}
 	}
 	pooledReads := st.pooledReads
-	if st.reads != nil {
+	if st.oversizedMaps&txnStateOversizedReads != 0 {
+		pooledReads = nil
+	} else if st.reads != nil {
 		if len(st.reads) <= txnCollectionStatePoolMaxMapLen {
 			clear(st.reads)
 			pooledReads = st.reads
@@ -1399,7 +1429,9 @@ func putTxnCollectionState(st *txnCollectionState) {
 		}
 	}
 	pooledSnapBaseline := st.pooledSnapBaseline
-	if st.snapBaseline != nil {
+	if st.oversizedMaps&txnStateOversizedSnapBaseline != 0 {
+		pooledSnapBaseline = nil
+	} else if st.snapBaseline != nil {
 		if len(st.snapBaseline) <= txnCollectionStatePoolMaxMapLen {
 			clear(st.snapBaseline)
 			pooledSnapBaseline = st.snapBaseline
@@ -1408,7 +1440,9 @@ func putTxnCollectionState(st *txnCollectionState) {
 		}
 	}
 	pooledLockedReadCache := st.pooledLockedReadCache
-	if st.lockedReadCache != nil {
+	if st.oversizedMaps&txnStateOversizedLockedReadCache != 0 {
+		pooledLockedReadCache = nil
+	} else if st.lockedReadCache != nil {
 		if len(st.lockedReadCache) <= txnCollectionStatePoolMaxMapLen {
 			clear(st.lockedReadCache)
 			pooledLockedReadCache = st.lockedReadCache
@@ -1494,6 +1528,9 @@ func (tx *Transaction) deleteLockedReadCacheLocked(st *txnCollectionState, docKe
 		return
 	}
 	if _, ok := st.lockedReadCache[docKey]; ok {
+		if len(st.lockedReadCache) > txnCollectionStatePoolMaxMapLen {
+			st.oversizedMaps |= txnStateOversizedLockedReadCache
+		}
 		delete(st.lockedReadCache, docKey)
 		if len(st.lockedReadCache) == 0 {
 			if cap(st.lockedReadArena) <= txnCollectionStatePoolMaxArenaCap {
@@ -1511,15 +1548,20 @@ func (tx *Transaction) clearLockedReadCacheLocked(st *txnCollectionState) {
 		return
 	}
 	if st.lockedReadCache != nil {
-		if len(st.lockedReadCache) <= txnCollectionStatePoolMaxMapLen {
+		if st.oversizedMaps&txnStateOversizedLockedReadCache == 0 && len(st.lockedReadCache) <= txnCollectionStatePoolMaxMapLen {
 			clear(st.lockedReadCache)
 			st.pooledLockedReadCache = st.lockedReadCache
+		} else {
+			st.pooledLockedReadCache = nil
 		}
 		st.lockedReadCache = nil
+		st.oversizedMaps &^= txnStateOversizedLockedReadCache
 	}
 	if st.lockedReadArena != nil {
 		if cap(st.lockedReadArena) <= txnCollectionStatePoolMaxArenaCap {
 			st.pooledLockedReadArena = st.lockedReadArena[:0]
+		} else {
+			st.pooledLockedReadArena = nil
 		}
 		st.lockedReadArena = nil
 	}
@@ -2071,6 +2113,9 @@ func (tx *Transaction) refreshSnapshotLocked() error {
 		// Prune cached baselines for keys that are neither currently staged for
 		// write nor protected by a row lock held by this transaction, so future
 		// writes to those keys capture fresh baselines from the refreshed view.
+		if len(st.snapBaseline) > txnCollectionStatePoolMaxMapLen {
+			st.oversizedMaps |= txnStateOversizedSnapBaseline
+		}
 		for docKey := range st.snapBaseline {
 			if st.writes != nil {
 				if _, written := st.writes[docKey]; written {
@@ -2586,6 +2631,12 @@ func (tx *Transaction) InsertBatch(collectionName string, ids, documents [][]byt
 			document: ownedDoc,
 		})
 	}
+	if len(st.reads) > txnCollectionStatePoolMaxMapLen {
+		st.oversizedMaps |= txnStateOversizedReads
+	}
+	if len(st.snapBaseline) > txnCollectionStatePoolMaxMapLen {
+		st.oversizedMaps |= txnStateOversizedSnapBaseline
+	}
 	return nil
 }
 
@@ -2894,6 +2945,12 @@ func (tx *Transaction) stageReadCommittedRebase(
 	st.ensureRebasesMap(tx.stagedWriteHintLocked(st.name, 8))
 	st.writes[docKey] = w
 	st.rebases[docKey] = nextRebase
+	if len(st.writes) > txnCollectionStatePoolMaxMapLen {
+		st.oversizedMaps |= txnStateOversizedWrites
+	}
+	if len(st.rebases) > txnCollectionStatePoolMaxMapLen {
+		st.oversizedMaps |= txnStateOversizedRebases
+	}
 	st.hasWrites = true
 	tx.deleteLockedReadCacheLocked(st, docKey)
 	tx.rebaseSetSeq++
@@ -3360,12 +3417,32 @@ func (tx *Transaction) LockKeysForReadCommittedRefreshBatch(
 		if cap(entries) < len(sortedUniqueIDs) {
 			entries = make([]RowLockBatchEntry, 0, len(sortedUniqueIDs))
 		}
-		for _, id := range sortedUniqueIDs {
-			entries = append(entries, RowLockBatchEntry{
-				ID:       id,
-				Acquired: true,
-			})
+		tx.mu.Lock()
+		if !tx.closed && len(tx.rowLocks) > 0 {
+			for _, id := range sortedUniqueIDs {
+				var (
+					prevMode RowLockMode
+					hadLock  bool
+				)
+				if len(id) > 0 {
+					prevMode, hadLock = tx.rowLocks[txnKeyID{collection: collectionName, docID: unsafeStringFromBytes(id)}]
+				}
+				entries = append(entries, RowLockBatchEntry{
+					ID:       id,
+					PrevMode: prevMode,
+					HadLock:  hadLock,
+					Acquired: true,
+				})
+			}
+		} else {
+			for _, id := range sortedUniqueIDs {
+				entries = append(entries, RowLockBatchEntry{
+					ID:       id,
+					Acquired: true,
+				})
+			}
 		}
+		tx.mu.Unlock()
 		return entries, false, nil
 	}
 	remainingIDBytes := 0
@@ -3718,14 +3795,25 @@ func (tx *Transaction) LockKeysForReadCommittedRefreshBatch(
 	}
 
 	if locked {
+		if st != nil {
+			if len(st.reads) > txnCollectionStatePoolMaxMapLen {
+				st.oversizedMaps |= txnStateOversizedReads
+			}
+			if len(st.snapBaseline) > txnCollectionStatePoolMaxMapLen {
+				st.oversizedMaps |= txnStateOversizedSnapBaseline
+			}
+		}
 		tx.mu.Unlock()
 	}
 	return entries, anyRefreshed, nil
 }
 
-// RestoreRowLockBatch restores each entry in entries to its prior lock state
-// (PrevMode if HadLock is true, or releases the lock if HadLock is false) under
-// a single tx.mu acquisition.
+// RestoreRowLockBatch restores each acquired entry (e.Acquired == true) in
+// entries to its prior lock state (PrevMode if HadLock is true, or releases
+// the lock if HadLock is false) under a single tx.mu acquisition. Entries with
+// Acquired == false (such as skipLocked rows or rows deleted during a READ
+// COMMITTED refresh) are skipped so their refreshed baselines and existing
+// locks remain untouched.
 func (tx *Transaction) RestoreRowLockBatch(collectionName string, entries []RowLockBatchEntry) {
 	if tx == nil || tx.manager == nil || len(entries) == 0 {
 		return
@@ -3735,7 +3823,7 @@ func (tx *Transaction) RestoreRowLockBatch(collectionName string, entries []RowL
 	if tx.closed {
 		return
 	}
-	tx.restoreRowLockBatchLocked(collectionName, entries, false)
+	tx.restoreRowLockBatchLocked(collectionName, entries, true)
 }
 
 func (tx *Transaction) restoreRowLockBatchLocked(collectionName string, entries []RowLockBatchEntry, onlyAcquired bool) {
@@ -3744,6 +3832,14 @@ func (tx *Transaction) restoreRowLockBatchLocked(collectionName string, entries 
 	}
 	tbl := tx.getRowLockTable()
 	st := tx.collections[collectionName]
+	if st != nil {
+		if len(st.reads) > txnCollectionStatePoolMaxMapLen {
+			st.oversizedMaps |= txnStateOversizedReads
+		}
+		if len(st.snapBaseline) > txnCollectionStatePoolMaxMapLen {
+			st.oversizedMaps |= txnStateOversizedSnapBaseline
+		}
+	}
 	trackReads := tx.shouldTrackReadsLocked()
 	needRecomputeSeq := false
 	for i := len(entries) - 1; i >= 0; i-- {
@@ -3766,7 +3862,7 @@ func (tx *Transaction) restoreRowLockBatchLocked(collectionName string, entries 
 			if wasLocked && tx.decRowLockCountLocked(collectionName) {
 				tx.forceFullRefresh = true
 			}
-			if !trackReads && st != nil {
+			if wasLocked && !trackReads && st != nil {
 				_, hasStagedWrite := st.writes[lookupDocID]
 				if !hasStagedWrite {
 					if b, ok := st.snapBaseline[lookupDocID]; ok && b.baseSeq < tx.startSeq {
@@ -3825,6 +3921,12 @@ func (tx *Transaction) RestoreRowLock(collectionName string, id []byte, prevMode
 			if st := tx.collections[collectionName]; st != nil {
 				_, hasStagedWrite := st.writes[key.docID]
 				if !hasStagedWrite {
+					if len(st.reads) > txnCollectionStatePoolMaxMapLen {
+						st.oversizedMaps |= txnStateOversizedReads
+					}
+					if len(st.snapBaseline) > txnCollectionStatePoolMaxMapLen {
+						st.oversizedMaps |= txnStateOversizedSnapBaseline
+					}
 					deletedOldBaseline := false
 					if b, ok := st.snapBaseline[key.docID]; ok && b.baseSeq < tx.startSeq {
 						deletedOldBaseline = true
@@ -4359,12 +4461,25 @@ func (tx *Transaction) RollbackToSavepoint(name string) error {
 		tx.clearLockedReadCacheLocked(st)
 		if saved, ok := sp.collections[colName]; ok {
 			st.writes = cloneTxnWritesMap(saved.writes)
+			if len(st.writes) > txnCollectionStatePoolMaxMapLen {
+				st.oversizedMaps |= txnStateOversizedWrites
+			} else {
+				st.oversizedMaps &^= txnStateOversizedWrites
+			}
 			st.rebases = cloneTxnRebasesMap(saved.rebases)
+			if len(st.rebases) > txnCollectionStatePoolMaxMapLen {
+				st.oversizedMaps |= txnStateOversizedRebases
+			} else {
+				st.oversizedMaps &^= txnStateOversizedRebases
+			}
 			st.hasWrites = saved.hasWrites
 			if len(saved.snapBaseline) > 0 {
 				st.ensureSnapBaselineMap(len(saved.snapBaseline))
 				for k, b := range saved.snapBaseline {
 					st.snapBaseline[k] = b
+				}
+				if len(st.snapBaseline) > txnCollectionStatePoolMaxMapLen {
+					st.oversizedMaps |= txnStateOversizedSnapBaseline
 				}
 			}
 			st.meta = saved.meta
@@ -4392,6 +4507,7 @@ func (tx *Transaction) RollbackToSavepoint(name string) error {
 			}
 			st.writes = nil
 			st.rebases = nil
+			st.oversizedMaps &^= txnStateOversizedWrites | txnStateOversizedRebases
 			st.hasWrites = false
 			st.stagedCreated = false
 			st.stagedDropped = false
@@ -5090,6 +5206,9 @@ func (tx *Transaction) captureSnapshotBaselineWithDocCapLocked(st *txnCollection
 		baseSeq: tx.startSeq,
 		doc:     doc,
 	}
+	if len(st.snapBaseline) > txnCollectionStatePoolMaxMapLen {
+		st.oversizedMaps |= txnStateOversizedSnapBaseline
+	}
 }
 
 func (tx *Transaction) captureSnapshotBaselineWithDocLocked(st *txnCollectionState, key string, found bool, ownedDoc []byte) {
@@ -5128,6 +5247,9 @@ func (tx *Transaction) recordReadWithKeyLocked(st *txnCollectionState, id []byte
 	st.ensureReadsMap(4)
 	if _, ok := st.reads[key]; !ok {
 		st.reads[key] = struct{}{}
+		if len(st.reads) > txnCollectionStatePoolMaxMapLen {
+			st.oversizedMaps |= txnStateOversizedReads
+		}
 		// Do not spend a ReserveStagedWrites write-capacity hint on a tracked
 		// read; use a small default map capacity instead.
 		_ = tx.captureSnapshotBaselineWithKeyCapLocked(st, id, key, 4)
@@ -5146,6 +5268,9 @@ func (tx *Transaction) stageWriteWithKeyLocked(st *txnCollectionState, key strin
 	st.ensureWritesMap(tx.stagedWriteHintLocked(st.name, 4))
 	if len(st.rebases) > 0 {
 		if _, had := st.rebases[key]; had {
+			if len(st.rebases) > txnCollectionStatePoolMaxMapLen {
+				st.oversizedMaps |= txnStateOversizedRebases
+			}
 			delete(st.rebases, key)
 			tx.rebaseSetSeq++
 		}
@@ -5159,6 +5284,9 @@ func (tx *Transaction) stageWriteWithKeyLocked(st *txnCollectionState, key strin
 		}
 	}
 	st.writes[key] = w
+	if len(st.writes) > txnCollectionStatePoolMaxMapLen {
+		st.oversizedMaps |= txnStateOversizedWrites
+	}
 	st.hasWrites = true
 	tx.deleteLockedReadCacheLocked(st, key)
 }
@@ -7230,6 +7358,7 @@ func (tx *Transaction) StageCreateCollection(meta CollectionMeta) error {
 				tx.rebaseSetSeq++
 			}
 			st.rebases = nil
+			st.oversizedMaps &^= txnStateOversizedWrites | txnStateOversizedRebases
 			st.hasWrites = false
 			tx.clearLockedReadCacheLocked(st)
 			return nil
@@ -7279,6 +7408,7 @@ func (tx *Transaction) StageDropCollection(name string) error {
 				tx.rebaseSetSeq++
 			}
 			st.rebases = nil
+			st.oversizedMaps &^= txnStateOversizedWrites | txnStateOversizedRebases
 			st.hasWrites = false
 			tx.clearLockedReadCacheLocked(st)
 			return nil
@@ -7316,6 +7446,7 @@ func (tx *Transaction) StageDropCollection(name string) error {
 		tx.rebaseSetSeq++
 	}
 	st.rebases = nil
+	st.oversizedMaps &^= txnStateOversizedWrites | txnStateOversizedRebases
 	st.hasWrites = false
 	tx.clearLockedReadCacheLocked(st)
 	return nil
@@ -7388,11 +7519,19 @@ func (tx *Transaction) StageReplaceAllDocuments(collectionName string, docs []Do
 	}); err != nil {
 		return err
 	}
-	st.writes = make(map[string]txnStagedWrite, len(docs)+len(snapIDs))
+	initWritesCap := len(docs) + len(snapIDs)
+	st.writes = make(map[string]txnStagedWrite, initWritesCap)
+	st.pooledWrites = nil
+	if initWritesCap > txnCollectionStatePoolMaxMapLen {
+		st.oversizedMaps |= txnStateOversizedWrites
+	} else {
+		st.oversizedMaps &^= txnStateOversizedWrites
+	}
 	if len(st.rebases) > 0 {
 		tx.rebaseSetSeq++
 	}
 	st.rebases = nil
+	st.oversizedMaps &^= txnStateOversizedRebases
 	st.hasWrites = false
 	tx.forceFullRefresh = true
 	for _, id := range snapIDs {
@@ -7530,6 +7669,12 @@ func (tx *Transaction) BindCreatedCollection(name string) error {
 	st.existedInSnap = false
 	if len(st.writes) > 0 {
 		st.snapBaseline = make(map[string]txnSnapBaseline, len(st.writes))
+		st.pooledSnapBaseline = nil
+		if len(st.writes) > txnCollectionStatePoolMaxMapLen {
+			st.oversizedMaps |= txnStateOversizedSnapBaseline
+		} else {
+			st.oversizedMaps &^= txnStateOversizedSnapBaseline
+		}
 		for k := range st.writes {
 			st.snapBaseline[k] = txnSnapBaseline{
 				existed: false,

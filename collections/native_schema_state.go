@@ -16,10 +16,31 @@ import (
 type nativeSchemaState struct {
 	refs          atomic.Int64
 	meta          *CollectionMeta
+	cachedMeta    atomic.Pointer[CollectionMeta]
 	refund        *cowbtree.OwnedMapRefund
 	canonicalBSON bool
 	plannerOK     bool
 	planner       insertBatchPlanner
+}
+
+// immutableMetaCopy returns a lazily initialized, Go-heap-owned immutable
+// *CollectionMeta snapshot that never references COW-retired memory and is
+// automatically invalidated whenever DDL allocates a new nativeSchemaState.
+func (s *nativeSchemaState) immutableMetaCopy() *CollectionMeta {
+	if s == nil || s.meta == nil {
+		return nil
+	}
+	if cached := s.cachedMeta.Load(); cached != nil {
+		return cached
+	}
+	copied := s.meta.copy()
+	if s.cachedMeta.CompareAndSwap(nil, copied) {
+		return copied
+	}
+	if existing := s.cachedMeta.Load(); existing != nil {
+		return existing
+	}
+	return copied
 }
 
 func nativeSchemaDerivedPlannerCharge(meta *CollectionMeta) (uint64, error) {
@@ -314,6 +335,7 @@ func (s *nativeSchemaState) release() cowbtree.OwnedMapCompletion {
 		return cowbtree.OwnedMapCompletion{}
 	}
 	s.meta = nil
+	s.cachedMeta.Store(nil)
 	s.planner = insertBatchPlanner{}
 	s.plannerOK = false
 	refund := s.refund

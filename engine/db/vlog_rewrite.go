@@ -663,7 +663,18 @@ func rewriteCoalesceSwapCapGroupKey(targetSegBytes int64, batchSize int, ids map
 	return fmt.Sprintf("b=%d,%s", batchSize, base)
 }
 
-func rewriteCoalesceGroupSkipped(skipGroups map[string]struct{}, targetSegBytes int64, batchSize int, ids map[uint32]struct{}, sizes map[uint32]int64, liveByID map[uint32]int64) bool {
+func rewriteCoalesceBudgetCapGroupKey(targetSegBytes int64, maxCopiedBytes int64, ids map[uint32]struct{}, sizes map[uint32]int64, liveByID map[uint32]int64) string {
+	if maxCopiedBytes <= 0 {
+		return ""
+	}
+	base := rewriteCoalesceGroupKey(targetSegBytes, ids, sizes, liveByID)
+	if base == "" {
+		return ""
+	}
+	return fmt.Sprintf("c=%d,%s", maxCopiedBytes, base)
+}
+
+func rewriteCoalesceGroupSkipped(skipGroups map[string]struct{}, targetSegBytes int64, batchSize int, maxCopiedBytes int64, ids map[uint32]struct{}, sizes map[uint32]int64, liveByID map[uint32]int64) bool {
 	if len(skipGroups) == 0 {
 		return false
 	}
@@ -676,6 +687,11 @@ func rewriteCoalesceGroupSkipped(skipGroups map[string]struct{}, targetSegBytes 
 	}
 	if batchSize > 0 {
 		if _, skip := skipGroups[fmt.Sprintf("b=%d,%s", batchSize, base)]; skip {
+			return true
+		}
+	}
+	if maxCopiedBytes > 0 {
+		if _, skip := skipGroups[fmt.Sprintf("c=%d,%s", maxCopiedBytes, base)]; skip {
 			return true
 		}
 	}
@@ -694,6 +710,13 @@ func (db *DB) recordSwapCapCoalesceGroup(targetSegBytes int64, batchSize int, id
 		return
 	}
 	db.recordCoalesceSkipKey(rewriteCoalesceSwapCapGroupKey(targetSegBytes, batchSize, ids, sizes, liveByID))
+}
+
+func (db *DB) recordBudgetCapCoalesceGroup(targetSegBytes int64, maxCopiedBytes int64, ids map[uint32]struct{}, sizes map[uint32]int64, liveByID map[uint32]int64) {
+	if db == nil || maxCopiedBytes <= 0 {
+		return
+	}
+	db.recordCoalesceSkipKey(rewriteCoalesceBudgetCapGroupKey(targetSegBytes, maxCopiedBytes, ids, sizes, liveByID))
 }
 
 const maxSizeRotatedCoalescePairsPerCall = 16
@@ -5321,7 +5344,7 @@ func selectRewriteSourceSegmentsWithStatsForCodecWithSizes(ctx context.Context, 
 					continue
 				}
 			}
-			if candidate.consolidation && opts.MaxCopiedBytes > 0 && selectedCopyBytes+candCopy > opts.MaxCopiedBytes {
+			if opts.MaxCopiedBytes > 0 && selectedCopyBytes+candCopy > opts.MaxCopiedBytes && (candidate.consolidation || len(selected) > 0) {
 				continue
 			}
 		}
@@ -5367,7 +5390,7 @@ func selectRewriteSourceSegmentsWithStatsForCodecWithSizes(ctx context.Context, 
 				for _, id := range cand {
 					addSet[id] = struct{}{}
 				}
-				if !rewriteCoalesceGroupSkipped(opts.coalesceSkipGroups, targetSegBytes, normalizeValueLogRewriteBatchSize(opts.BatchSize), addSet, coalesceSizes, liveByID) {
+				if !rewriteCoalesceGroupSkipped(opts.coalesceSkipGroups, targetSegBytes, normalizeValueLogRewriteBatchSize(opts.BatchSize), opts.MaxCopiedBytes, addSet, coalesceSizes, liveByID) {
 					return cand
 				}
 				if len(cand) == rewriteCoalesceMinCount {
@@ -5504,7 +5527,7 @@ func selectRewriteSourceSegmentsWithStatsForCodecWithSizes(ctx context.Context, 
 				for _, id := range cand {
 					combinedSet[id] = struct{}{}
 				}
-				if !rewriteCoalesceGroupSkipped(opts.coalesceSkipGroups, targetSegBytes, normalizeValueLogRewriteBatchSize(opts.BatchSize), combinedSet, coalesceSizes, liveByID) {
+				if !rewriteCoalesceGroupSkipped(opts.coalesceSkipGroups, targetSegBytes, normalizeValueLogRewriteBatchSize(opts.BatchSize), opts.MaxCopiedBytes, combinedSet, coalesceSizes, liveByID) {
 					acceptCand(cand)
 					break
 				}
@@ -5543,7 +5566,7 @@ func selectRewriteSourceSegmentsWithStatsForCodecWithSizes(ctx context.Context, 
 				for _, id := range cand {
 					combinedSet[id] = struct{}{}
 				}
-				if !rewriteCoalesceGroupSkipped(opts.coalesceSkipGroups, targetSegBytes, normalizeValueLogRewriteBatchSize(opts.BatchSize), combinedSet, coalesceSizes, liveByID) {
+				if !rewriteCoalesceGroupSkipped(opts.coalesceSkipGroups, targetSegBytes, normalizeValueLogRewriteBatchSize(opts.BatchSize), opts.MaxCopiedBytes, combinedSet, coalesceSizes, liveByID) {
 					okCand = cand
 				}
 			} else {
@@ -6741,7 +6764,7 @@ func (db *DB) valueLogRewriteOnlineOnceWithOwner(ctx context.Context, opts Value
 			if liveForKey == nil {
 				liveForKey, _ = db.estimateValueLogLiveBytesBySegment(ctx)
 			}
-			if rewriteCoalesceGroupSkipped(skipGroups, db.effectiveValueLogRewriteMaxSegmentBytes(opts), normalizeValueLogRewriteBatchSize(opts.BatchSize), skipGroupIDs, skipGroupSizes, liveForKey) {
+			if rewriteCoalesceGroupSkipped(skipGroups, db.effectiveValueLogRewriteMaxSegmentBytes(opts), normalizeValueLogRewriteBatchSize(opts.BatchSize), opts.MaxCopiedBytes, skipGroupIDs, skipGroupSizes, liveForKey) {
 				db.populateNoSourceOnlineRewriteCounters(opts, &stats)
 				releaseSet()
 				stats.SegmentsAfter = stats.SegmentsBefore
@@ -7958,7 +7981,16 @@ func (db *DB) valueLogRewriteOnlineOnceWithOwner(ctx context.Context, opts Value
 			// decoded payload exceeded target/2, or an explicit pair where one
 			// existing peer had become completely unreferenced). Abort without
 			// publishing or mutating pointers so repeated passes do not churn.
-			if needReductionCheck && !budgetSkippedRecord && len(createdForCheck) > 0 && len(createdForCheck) >= sourceSegmentCount &&
+			if needReductionCheck && budgetSkippedRecord && opts.MaxCopiedBytes > 0 && len(skipGroupIDs) >= rewriteCoalesceMinCount {
+				liveForKey := sourceLiveByID
+				var estErr error
+				if liveForKey == nil && ctx.Err() == nil {
+					liveForKey, estErr = db.estimateValueLogLiveBytesBySegment(ctx)
+				}
+				if estErr == nil && liveForKey != nil {
+					db.recordBudgetCapCoalesceGroup(db.effectiveValueLogRewriteMaxSegmentBytes(opts), opts.MaxCopiedBytes, skipGroupIDs, skipGroupSizes, liveForKey)
+				}
+			} else if needReductionCheck && !budgetSkippedRecord && len(createdForCheck) > 0 && len(createdForCheck) >= sourceSegmentCount &&
 				len(contributingSourceIDs) == sourceSegmentCount &&
 				(isCoalesceOnlyPlan || (opts.RequireSegmentCountReduction && (len(opts.SourceFileIDs) == 0 || sourceSegmentCount == len(opts.SourceFileIDs)))) {
 				liveForKey := sourceLiveByID

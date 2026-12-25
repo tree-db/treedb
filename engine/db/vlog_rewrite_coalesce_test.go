@@ -6058,11 +6058,11 @@ func TestRecordSizeRotatedCoalescePairs_IncludesNonAdjacentPairs(t *testing.T) {
 		}
 		// Non-adjacent (0, 2) has 504+560=1064 > 1024 in both directions -> skipped.
 		id0, id2, id3 := created[0].fileID, created[2].fileID, created[3].fileID
-		if !rewriteCoalesceGroupSkipped(skipGroups, 1024, 1, map[uint32]struct{}{id0: {}, id2: {}}, map[uint32]int64{id0: 504, id2: 504}, map[uint32]int64{id0: 504, id2: 504}) {
+		if !rewriteCoalesceGroupSkipped(skipGroups, 1024, 1, 0, map[uint32]struct{}{id0: {}, id2: {}}, map[uint32]int64{id0: 504, id2: 504}, map[uint32]int64{id0: 504, id2: 504}) {
 			t.Fatalf("expected proven-irreducible non-adjacent pair (%d, %d) skipped, got=%v", id0, id2, skipGroups)
 		}
 		// Fitting non-adjacent (0, 3) has 216+560=776 <= 1024 -> must stay selectable.
-		if rewriteCoalesceGroupSkipped(skipGroups, 1024, 1, map[uint32]struct{}{id0: {}, id3: {}}, map[uint32]int64{id0: 504, id3: 216}, map[uint32]int64{id0: 504, id3: 216}) {
+		if rewriteCoalesceGroupSkipped(skipGroups, 1024, 1, 0, map[uint32]struct{}{id0: {}, id3: {}}, map[uint32]int64{id0: 504, id3: 216}, map[uint32]int64{id0: 504, id3: 216}) {
 			t.Fatalf("expected fitting non-adjacent pair (%d, %d) to stay selectable, got=%v", id0, id3, skipGroups)
 		}
 		// 3 adjacent pairs + 1 proven-irreducible non-adjacent pair (0, 2).
@@ -6094,4 +6094,228 @@ func TestRecordSizeRotatedCoalescePairs_IncludesNonAdjacentPairs(t *testing.T) {
 			t.Fatalf("expected 0 skip groups with ineligible middle segment and unknown estimates, got=%v", skipGroups)
 		}
 	})
+}
+
+func TestSelectRewriteSourceSegments_MaxCopiedBytesCapsMultiSegmentSelection(t *testing.T) {
+	dir := t.TempDir()
+	mk := func(name string, size int64) *valuelog.File {
+		t.Helper()
+		p := filepath.Join(dir, name)
+		if err := os.WriteFile(p, make([]byte, size), 0o600); err != nil {
+			t.Fatalf("WriteFile(%s): %v", name, err)
+		}
+		return &valuelog.File{Path: p}
+	}
+	id := func(lane, seq uint32) uint32 {
+		fid, err := valuelog.EncodeFileID(lane, seq)
+		if err != nil {
+			t.Fatalf("EncodeFileID(%d,%d): %v", lane, seq, err)
+		}
+		return fid
+	}
+
+	t.Run("caps_multi_segment_stale_selection_and_packs_fitting_smaller_peer", func(t *testing.T) {
+		f1 := id(0, 1) // 200 KiB total, 100 KiB live (50% stale)
+		f2 := id(0, 2) // 200 KiB total, 100 KiB live (50% stale) -> exceeds 150 KiB with f1
+		f3 := id(0, 3) // 100 KiB total, 40 KiB live (60% stale -> sorted first: 40 KiB, then f1: 100 KiB -> total 140 KiB <= 150 KiB, f2 skipped)
+		files := map[uint32]*valuelog.File{
+			f1: mk("cap-1.log", 200<<10),
+			f2: mk("cap-2.log", 200<<10),
+			f3: mk("cap-3.log", 100<<10),
+		}
+		live := map[uint32]int64{
+			f1: 100 << 10,
+			f2: 100 << 10,
+			f3: 40 << 10,
+		}
+		opts := ValueLogRewriteOnlineOptions{
+			MinSegmentStaleRatio:            0.30,
+			MinSegmentStaleBytes:            1,
+			MaxCopiedBytes:                  150 << 10,
+			disableSmallRewriteLaneCoalesce: true,
+		}
+		got := selectRewriteSourceSegments(opts, files, map[uint32]struct{}{}, live)
+		if len(got) != 2 {
+			t.Fatalf("selected %d segments (%v), want 2 fitting within MaxCopiedBytes=150KiB", len(got), got)
+		}
+		if _, ok := got[f3]; !ok {
+			t.Fatalf("expected highest-stale segment f3=%d selected, got=%v", f3, got)
+		}
+		if _, ok := got[f1]; !ok {
+			t.Fatalf("expected fitting peer f1=%d selected, got=%v", f1, got)
+		}
+		if _, ok := got[f2]; ok {
+			t.Fatalf("expected over-budget peer f2=%d excluded, got=%v", f2, got)
+		}
+	})
+
+	t.Run("permits_single_oversized_stale_segment_for_incremental_slice", func(t *testing.T) {
+		f1 := id(0, 1) // 400 KiB total, 200 KiB live (> 150 KiB MaxCopiedBytes)
+		f2 := id(0, 2) // 400 KiB total, 200 KiB live (> 150 KiB MaxCopiedBytes)
+		files := map[uint32]*valuelog.File{
+			f1: mk("slice-1.log", 400<<10),
+			f2: mk("slice-2.log", 400<<10),
+		}
+		live := map[uint32]int64{
+			f1: 200 << 10,
+			f2: 200 << 10,
+		}
+		opts := ValueLogRewriteOnlineOptions{
+			MinSegmentStaleRatio:            0.30,
+			MinSegmentStaleBytes:            1,
+			MaxCopiedBytes:                  150 << 10,
+			disableSmallRewriteLaneCoalesce: true,
+		}
+		got := selectRewriteSourceSegments(opts, files, map[uint32]struct{}{}, live)
+		if len(got) != 1 {
+			t.Fatalf("selected %d segments (%v), want exactly 1 oversized segment for single-segment slice migration", len(got), got)
+		}
+	})
+}
+
+func TestValueLogRewriteOnline_BudgetCapAbortCachesAndShrinksCoalesceGroup(t *testing.T) {
+	dir := t.TempDir()
+	ctx := context.Background()
+
+	d, err := Open(Options{Dir: dir})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer closeNoErr(t, d)
+
+	// Create 4 small lane-253 rewrite segments with 1 live 4 KiB record each.
+	// All 4 together require >16 KiB to copy, while any 2 require ~8.2 KiB.
+	const payloadSize = 4096
+	const targetSegBytes = int64(1 << 20)
+	segIDs := make([]uint32, 4)
+	segSizes := make(map[uint32]int64, 4)
+	segLive := make(map[uint32]int64, 4)
+	b := d.NewBatch().(*Batch)
+	for i := 0; i < 4; i++ {
+		seq := uint32(i + 1)
+		ptrs := appendPointersInNewSegment(t, dir, defaultRewriteLaneID, seq, uint64(98_000_000+i), 1, func(int) []byte {
+			return bytes.Repeat([]byte{byte('A' + i)}, payloadSize)
+		})
+		segIDs[i] = ptrs[0].FileID
+		if err := b.SetPointer([]byte(fmt.Sprintf("k-%d", i)), ptrs[0]); err != nil {
+			t.Fatalf("SetPointer(%d): %v", i, err)
+		}
+	}
+	if err := b.Write(); err != nil {
+		t.Fatalf("Write: %v", err)
+	}
+	closeNoErr(t, b)
+	if err := d.RefreshValueLogSet(); err != nil {
+		t.Fatalf("RefreshValueLogSet: %v", err)
+	}
+
+	set := d.valueLogManager.CurrentSetNoRefresh()
+	files := make(map[uint32]*valuelog.File, len(segIDs))
+	for _, fid := range segIDs {
+		f := set.Files[fid]
+		if f == nil {
+			_ = d.valueLogManager.Release(set)
+			t.Fatalf("missing segment %d", fid)
+		}
+		info, statErr := os.Stat(f.Path)
+		if statErr != nil {
+			_ = d.valueLogManager.Release(set)
+			t.Fatalf("Stat(%s): %v", f.Path, statErr)
+		}
+		files[fid] = f
+		segSizes[fid] = info.Size()
+		segLive[fid] = info.Size()
+	}
+	_ = d.valueLogManager.Release(set)
+
+	// Budget allows copying 2 segments (~8.2 KiB) but rejects copying all 4 (>16 KiB).
+	const maxCopied = int64(10 << 10)
+	stats1, err := d.ValueLogRewriteOnline(ctx, ValueLogRewriteOnlineOptions{
+		SourceFileIDs:                segIDs,
+		MaxSegmentBytes:              targetSegBytes,
+		MaxCopiedBytes:               maxCopied,
+		RequireSegmentCountReduction: true,
+	})
+	if err != nil {
+		t.Fatalf("pass 1 ValueLogRewriteOnline: %v", err)
+	}
+	if !stats1.SegmentCountReductionAborted || stats1.RecordsCopied != 0 {
+		t.Fatalf("pass 1: expected budget-cap abort with 0 copied records, got=%+v", stats1)
+	}
+
+	skipGroups, _ := d.snapshotRewriteCoalesceSkipState()
+	groupSet := make(map[uint32]struct{}, len(segIDs))
+	for _, fid := range segIDs {
+		groupSet[fid] = struct{}{}
+	}
+	liveEst, err := d.estimateValueLogLiveBytesBySegment(ctx)
+	if err != nil {
+		t.Fatalf("estimateValueLogLiveBytesBySegment: %v", err)
+	}
+	if !rewriteCoalesceGroupSkipped(skipGroups, targetSegBytes, normalizeValueLogRewriteBatchSize(0), maxCopied, groupSet, segSizes, liveEst) {
+		t.Fatalf("expected 4-segment group cached under budget-cap key for maxCopied=%d, skipGroups=%v", maxCopied, skipGroups)
+	}
+	// Budget-cap skip key must NOT suppress unlimited (maxCopiedBytes=0) or higher-budget passes.
+	if rewriteCoalesceGroupSkipped(skipGroups, targetSegBytes, normalizeValueLogRewriteBatchSize(0), 0, groupSet, segSizes, liveEst) {
+		t.Fatalf("budget-cap skip key must not skip unlimited (maxCopiedBytes=0) coalesce")
+	}
+	if rewriteCoalesceGroupSkipped(skipGroups, targetSegBytes, normalizeValueLogRewriteBatchSize(0), maxCopied*4, groupSet, segSizes, liveEst) {
+		t.Fatalf("budget-cap skip key must not skip higher-budget coalesce")
+	}
+
+	// Re-running the exact same 4-segment budget-capped request must short-circuit
+	// via the skip cache with zero discarded copied bytes.
+	statsRepeat, err := d.ValueLogRewriteOnline(ctx, ValueLogRewriteOnlineOptions{
+		SourceFileIDs:                segIDs,
+		MaxSegmentBytes:              targetSegBytes,
+		MaxCopiedBytes:               maxCopied,
+		RequireSegmentCountReduction: true,
+	})
+	if err != nil {
+		t.Fatalf("repeat ValueLogRewriteOnline: %v", err)
+	}
+	if !statsRepeat.SegmentCountReductionAborted || statsRepeat.DiscardedValueBytesCopied != 0 || statsRepeat.SourceBytesProcessed != 0 {
+		t.Fatalf("repeat pass should short-circuit via budget-cap skip cache with zero work, got=%+v", statsRepeat)
+	}
+
+	// Selection with the cached skip group must immediately halve [S1,S2,S3,S4]
+	// to a 2-segment candidate via checkCandWithShrink when copy-byte estimates
+	// underestimate actual decoded bytes (e.g. compressed frames).
+	underestimatedCopy := make(map[uint32]int64, len(segIDs))
+	for _, fid := range segIDs {
+		underestimatedCopy[fid] = 1024
+	}
+	selOpts := ValueLogRewriteOnlineOptions{
+		MinSegmentStaleRatio:          0.30,
+		MinSegmentStaleBytes:          1,
+		AllowSmallRewriteLaneCoalesce: true,
+		MaxSegmentBytes:               targetSegBytes,
+		MaxCopiedBytes:                maxCopied,
+		coalesceTargetSegmentBytes:    targetSegBytes,
+		coalesceSkipGroups:            skipGroups,
+		coalesceCopyBytesByID:         underestimatedCopy,
+	}
+	shrunk := selectRewriteSourceSegments(selOpts, files, map[uint32]struct{}{}, liveEst)
+	if len(shrunk) != 2 {
+		t.Fatalf("expected checkCandWithShrink to halve 4-segment budget-capped group to 2 segments, got=%v", shrunk)
+	}
+
+	// Executing the shrunk 2-segment group under the same MaxCopiedBytes succeeds
+	// and reduces segment count (2 -> 1).
+	shrunkIDs := make([]uint32, 0, len(shrunk))
+	for fid := range shrunk {
+		shrunkIDs = append(shrunkIDs, fid)
+	}
+	stats2, err := d.ValueLogRewriteOnline(ctx, ValueLogRewriteOnlineOptions{
+		SourceFileIDs:                shrunkIDs,
+		MaxSegmentBytes:              targetSegBytes,
+		MaxCopiedBytes:               maxCopied,
+		RequireSegmentCountReduction: true,
+	})
+	if err != nil {
+		t.Fatalf("pass 2 ValueLogRewriteOnline: %v", err)
+	}
+	if stats2.SegmentCountReductionAborted || stats2.RecordsCopied != 2 {
+		t.Fatalf("pass 2: expected shrunk 2-segment coalesce to succeed copying 2 records, got=%+v", stats2)
+	}
 }

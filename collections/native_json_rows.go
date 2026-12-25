@@ -1012,6 +1012,80 @@ func nativeByteSlabVsSeparateCharge(totalBytes, separateSum uint64, separateOver
 	return slabCharge, true
 }
 
+const (
+	nativeByteSlabChunkMaxBytes = 64 << 10
+	nativeByteSlabChunkMaxItems = 2048
+)
+
+type nativeByteSlabChunk struct {
+	end   int
+	bytes int
+}
+
+// planNativeByteSlabChunks partitions count non-empty byte slices into bounded
+// contiguous slab chunks so every chunk strictly satisfies
+// COWAllocationCharge(chunkBytes) <= sum(COWAllocationCharge(lenAt(i)))
+// (with chunkBytes <= nativeByteSlabChunkMaxBytes unless a single slice itself
+// exceeds that bound). Consequently totalCharge <= separateSum always holds,
+// while eliminating O(N) per-row bytes.Clone allocations when one giant slab
+// would round past an allocator boundary.
+func planNativeByteSlabChunks(count int, lenAt func(int) int, dst []nativeByteSlabChunk) ([]nativeByteSlabChunk, uint64, bool) {
+	chunks := dst[:0]
+	var totalCharge uint64
+	maxInt := int(^uint(0) >> 1)
+	for pos := 0; pos < count; {
+		firstLen := lenAt(pos)
+		firstCharge := memtable.COWAllocationCharge(uint64(firstLen))
+		bestEnd := pos + 1
+		bestBytes := firstLen
+		bestCharge := firstCharge
+		if firstLen > 0 && firstLen < nativeByteSlabChunkMaxBytes {
+			runBytes := uint64(firstLen)
+			runSep := firstCharge
+			runSepOverflow := false
+			limit := pos + nativeByteSlabChunkMaxItems
+			if limit > count {
+				limit = count
+			}
+			for i := pos + 1; i < limit; i++ {
+				n := lenAt(i)
+				if n == 0 {
+					if bestEnd == i {
+						bestEnd = i + 1
+					}
+					continue
+				}
+				un := uint64(n)
+				if un > uint64(nativeByteSlabChunkMaxBytes)-runBytes || un > uint64(maxInt)-runBytes {
+					break
+				}
+				runBytes += un
+				if !runSepOverflow {
+					c := memtable.COWAllocationCharge(un)
+					if c > ^uint64(0)-runSep {
+						runSepOverflow = true
+					} else {
+						runSep += c
+					}
+				}
+				charge := memtable.COWAllocationCharge(runBytes)
+				if runSepOverflow || charge <= runSep {
+					bestEnd = i + 1
+					bestBytes = int(runBytes)
+					bestCharge = charge
+				}
+			}
+		}
+		if bestCharge > ^uint64(0)-totalCharge {
+			return nil, 0, false
+		}
+		totalCharge += bestCharge
+		chunks = append(chunks, nativeByteSlabChunk{end: bestEnd, bytes: bestBytes})
+		pos = bestEnd
+	}
+	return chunks, totalCharge, true
+}
+
 const prefetchBatchScratchMaxCap = 1024
 
 type prefetchBatchScratch struct {
@@ -1025,6 +1099,7 @@ type prefetchBatchScratch struct {
 	ptrVals       [][]byte
 	ptrErrs       []error
 	memInlineRows []int
+	inlineChunks  []nativeByteSlabChunk
 	frameStarts   []int
 }
 
@@ -1106,6 +1181,11 @@ func putPrefetchBatchScratch(sc *prefetchBatchScratch) {
 		sc.memInlineRows = nil
 	} else {
 		sc.memInlineRows = sc.memInlineRows[:0]
+	}
+	if cap(sc.inlineChunks) > prefetchBatchScratchMaxCap {
+		sc.inlineChunks = nil
+	} else {
+		sc.inlineChunks = sc.inlineChunks[:0]
 	}
 	if cap(sc.frameStarts) > prefetchBatchScratchMaxCap {
 		sc.frameStarts = nil
@@ -1427,14 +1507,14 @@ func (t *NativeJSONTxn) prefetchNativeBatchRowsWithOwnedIDs(g *nativeJSONTxnBind
 			return true, false, nil, memtable.ErrCOWCapacity
 		}
 		inlineCharge, useSlab := nativeByteSlabVsSeparateCharge(totalMemInlineBytes, separateMemInlineCharge, separateMemInlineOverflow)
-		if inlineCharge != 0 {
-			if err := t.admitStage(g, inlineCharge); err != nil {
-				clear(g.rows.rows)
-				g.rows.rows = g.rows.rows[:0]
-				return true, false, nil, err
-			}
-		}
 		if useSlab {
+			if inlineCharge != 0 {
+				if err := t.admitStage(g, inlineCharge); err != nil {
+					clear(g.rows.rows)
+					g.rows.rows = g.rows.rows[:0]
+					return true, false, nil, err
+				}
+			}
 			slab := make([]byte, totalMemInlineBytes)
 			off := 0
 			for _, r := range memInlineRows {
@@ -1447,11 +1527,45 @@ func (t *NativeJSONTxn) prefetchNativeBatchRowsWithOwnedIDs(g *nativeJSONTxnBind
 				g.rows.rows[r].currentExclusive = true
 			}
 		} else {
-			for _, r := range memInlineRows {
-				owned := bytes.Clone(g.rows.rows[r].opening)
-				g.rows.rows[r].opening = owned
-				g.rows.rows[r].current = owned
-				g.rows.rows[r].currentExclusive = true
+			chunks, chunkCharge, ok := planNativeByteSlabChunks(len(memInlineRows), func(i int) int {
+				return len(g.rows.rows[memInlineRows[i]].opening)
+			}, sc.inlineChunks[:0])
+			sc.inlineChunks = chunks
+			if !ok {
+				clear(g.rows.rows)
+				g.rows.rows = g.rows.rows[:0]
+				return true, false, nil, memtable.ErrCOWCapacity
+			}
+			if chunkCharge != 0 {
+				if err := t.admitStage(g, chunkCharge); err != nil {
+					clear(g.rows.rows)
+					g.rows.rows = g.rows.rows[:0]
+					return true, false, nil, err
+				}
+			}
+			start := 0
+			for _, ch := range chunks {
+				if ch.end-start == 1 {
+					r := memInlineRows[start]
+					owned := bytes.Clone(g.rows.rows[r].opening)
+					g.rows.rows[r].opening = owned
+					g.rows.rows[r].current = owned
+					g.rows.rows[r].currentExclusive = true
+				} else {
+					slab := make([]byte, ch.bytes)
+					off := 0
+					for i := start; i < ch.end; i++ {
+						r := memInlineRows[i]
+						src := g.rows.rows[r].opening
+						owned := slab[off : off+len(src) : off+len(src)]
+						copy(owned, src)
+						off += len(src)
+						g.rows.rows[r].opening = owned
+						g.rows.rows[r].current = owned
+						g.rows.rows[r].currentExclusive = true
+					}
+				}
+				start = ch.end
 			}
 		}
 	}
@@ -2690,18 +2804,46 @@ func (t *NativeJSONTxn) updateBatchInto(name string, items []UpdateBatchItem, pr
 			result[changedIndices[i]].Modified = true
 		}
 	}
-	if err = t.admitMemberPayload(g, docs, nil); err != nil {
+	if err = t.appendNativeUpdateBatchMember(g, docs); err != nil {
 		return nil, err
 	}
+	if primaryOnlyBSONSet {
+		allInPlace := len(g.rows.rows) > 0
+		modifiedCount := 0
+		for i := range g.rows.rows {
+			row := &g.rows.rows[i]
+			if row.opening == nil && row.current == nil {
+				continue
+			}
+			if row.opening == nil || row.current == nil {
+				allInPlace = false
+				break
+			}
+			if row.modified {
+				modifiedCount++
+			}
+		}
+		g.primaryOnlyBSONSet = allInPlace && modifiedCount > 0
+	}
+	return result, nil
+}
+
+func (t *NativeJSONTxn) appendNativeUpdateBatchMember(g *nativeJSONTxnBinding, docs []commitlog.CollectionDocument) error {
+	if err := t.admitMemberPayload(g, docs, nil); err != nil {
+		return err
+	}
 	compressWAL := t.db != nil && t.db.CommandWALEnabled() && t.db.DurabilityMode() == backenddb.DurabilityDurable
-	var payload []byte
-	var releaseWorkspace func()
+	var (
+		payload          []byte
+		releaseWorkspace func()
+		err              error
+	)
 	if compressWAL {
 		var wsErr error
 		releaseWorkspace, wsErr = t.admitMemberCompressionWorkspace(g, docs)
 		if wsErr != nil {
 			if !errors.Is(wsErr, memtable.ErrCOWCapacity) {
-				return nil, wsErr
+				return wsErr
 			}
 			// Optional compression workspace failed admission after the raw
 			// member was already admitted; fall back to uncompressed raw v1.
@@ -2723,28 +2865,400 @@ func (t *NativeJSONTxn) updateBatchInto(name string, items []UpdateBatchItem, pr
 		payload, err = commitlog.EncodeCollectionUpdateBatchByIDPayload(g.name, docs)
 	}
 	if err != nil {
-		return nil, err
+		return err
 	}
-	if err = t.appendNativeMember(g, commitlog.CommandKindCollectionUpdateBatchByID, commitlog.PayloadFormatCollectionUpdateBatchByIDV1, payload); err != nil {
-		return nil, err
+	return t.appendNativeMember(g, commitlog.CommandKindCollectionUpdateBatchByID, commitlog.PayloadFormatCollectionUpdateBatchByIDV1, payload)
+}
+
+func validateReplaceBatchInputsFast(ids, documents [][]byte) error {
+	if len(ids) != len(documents) {
+		return backenddb.ErrNativeSemanticUnsupported
 	}
-	if primaryOnlyBSONSet {
-		allInPlace := len(g.rows.rows) > 0
-		modifiedCount := 0
-		for i := range g.rows.rows {
-			row := &g.rows.rows[i]
-			if row.opening == nil && row.current == nil {
-				continue
-			}
-			if row.opening == nil || row.current == nil {
-				allInPlace = false
-				break
-			}
-			if row.modified {
-				modifiedCount++
+	if len(ids) == 0 {
+		return nil
+	}
+	if len(ids) == 1 {
+		if len(ids[0]) == 0 {
+			return fmt.Errorf("collections: document id cannot be empty at index 0")
+		}
+		if len(documents[0]) == 0 {
+			return updateBatchItemError(0, errors.New("changed replacement document cannot be empty"))
+		}
+		return nil
+	}
+	sortedUnique := true
+	for i := range ids {
+		if len(ids[i]) == 0 {
+			return fmt.Errorf("collections: document id cannot be empty at index %d", i)
+		}
+		if len(documents[i]) == 0 {
+			return updateBatchItemError(i, errors.New("changed replacement document cannot be empty"))
+		}
+		if i > 0 && bytes.Compare(ids[i-1], ids[i]) >= 0 {
+			sortedUnique = false
+			break
+		}
+	}
+	if sortedUnique {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(ids))
+	for i := range ids {
+		if len(ids[i]) == 0 {
+			return fmt.Errorf("collections: document id cannot be empty at index %d", i)
+		}
+		if len(documents[i]) == 0 {
+			return updateBatchItemError(i, errors.New("changed replacement document cannot be empty"))
+		}
+		key := unsafeStringFromBytes(ids[i])
+		if _, ok := seen[key]; ok {
+			return fmt.Errorf("%w at index %d", ErrDuplicateDocumentID, i)
+		}
+		seen[key] = struct{}{}
+	}
+	return nil
+}
+
+// replaceBatchInto applies pre-computed replacement documents for existing rows
+// in a single native transaction step without per-row callback closures or
+// defensive clones of row.current.
+func (t *NativeJSONTxn) replaceBatchInto(name string, ids, documents [][]byte) (result []UpdateBatchResult, resultErr error) {
+	if t == nil {
+		return nil, backenddb.ErrClosed
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.core == nil {
+		return nil, backenddb.ErrClosed
+	}
+	if t.failure != nil {
+		return nil, t.failure
+	}
+	defer func() {
+		if resultErr != nil {
+			t.failure = resultErr
+		}
+	}()
+	g := t.binding(name)
+	if g == nil {
+		return nil, backenddb.ErrNativeSemanticUnsupported
+	}
+	if columnStoreOmitPrimaryKeyIndex(g.probe.meta) {
+		return nil, ErrPrimaryKeyIndexOmitted
+	}
+	if len(ids) != len(documents) {
+		return nil, backenddb.ErrNativeSemanticUnsupported
+	}
+	if g.probe.meta.Options.ColumnStore != nil && !nativeOrdinaryColumnGraphMeta(g.probe.meta) {
+		g.primaryOnlyBSONSet = false
+		if len(ids) == 0 {
+			return t.stageNativeTypedUpdate(g, nil)
+		}
+		if !nativeTypedMeta(g.probe.meta) || columnRetainedPayloadEffectiveEncoding(g.probe.meta.Options.ColumnStore) != ColumnRetainedPayloadEncodingJSON {
+			return nil, backenddb.ErrNativeSemanticUnsupported
+		}
+		if err := validateReplaceBatchInputsFast(ids, documents); err != nil {
+			return nil, err
+		}
+		items := make([]UpdateBatchItem, len(ids))
+		for i := range ids {
+			doc := documents[i]
+			items[i] = UpdateBatchItem{
+				DocumentID: ids[i],
+				Update: func([]byte) ([]byte, bool, error) {
+					return doc, true, nil
+				},
 			}
 		}
-		g.primaryOnlyBSONSet = allInPlace && modifiedCount > 0
+		return t.stageNativeTypedUpdate(g, items)
+	}
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	g.resolvedFinal = nativeJSONResolvedFinalRows{}
+	g.primaryOnlyBSONSet = false
+	var docIDCharge uint64
+	for _, id := range ids {
+		idCharge := memtable.COWAllocationCharge(uint64(len(id)))
+		if idCharge > (^uint64(0)-docIDCharge)/2 {
+			return nil, memtable.ErrCOWCapacity
+		}
+		docIDCharge += 2 * idCharge
+	}
+	if err := t.admitRowControlsAndExtra(g, len(ids), docIDCharge); err != nil {
+		return nil, err
+	}
+	if err := validateReplaceBatchInputsFast(ids, documents); err != nil {
+		return nil, err
+	}
+	result = make([]UpdateBatchResult, len(ids))
+	var singleDoc [1]commitlog.CollectionDocument
+	var docs []commitlog.CollectionDocument
+	if len(ids) <= len(singleDoc) {
+		docs = singleDoc[:0]
+	} else {
+		docs = make([]commitlog.CollectionDocument, 0, len(ids))
+	}
+	planner, err := nativeJSONInsertPlannerForSchema(g.probe.collection.schema, g.probe.meta)
+	if err != nil {
+		return nil, err
+	}
+	runtimes, err := planner.indexRuntimes()
+	if err != nil {
+		return nil, err
+	}
+	templateBatch := normalizedDocumentFormat(planner.options.documentFormat) == DocumentFormatTemplateV1
+	var changedIndices []int
+	if templateBatch {
+		for _, size := range [2]uint64{uint64(unsafe.Sizeof(int(0))), uint64(unsafe.Sizeof([]byte{}))} {
+			if err = admitNativeInsertArray(len(ids), size, func(n uint64) error { return t.admitStage(g, n) }); err != nil {
+				return nil, err
+			}
+		}
+		changedIndices = make([]int, 0, len(ids))
+	}
+	var prefetched, directRowOrder bool
+	var prefetchedUnsortedIDs [][]byte
+	if len(ids) > 1 {
+		prefetched, directRowOrder, prefetchedUnsortedIDs, err = t.prefetchNativeBatchRowsWithOwnedIDs(g, len(ids), func(i int) []byte { return ids[i] }, true)
+		if err != nil {
+			return nil, err
+		}
+	}
+	var inlineTrackedIDs [32][]byte
+	var trackedIDs [][]byte
+	if !prefetched && len(ids) > 1 {
+		if len(ids) <= len(inlineTrackedIDs) {
+			trackedIDs = inlineTrackedIDs[:len(ids)]
+		} else {
+			trackedIDs = make([][]byte, len(ids))
+		}
+		if err = t.trackPointDependenciesBatchInto(g.namespace(), txnhistory.PointEffect, len(ids), func(i int) []byte {
+			return ids[i]
+		}, trackedIDs); err != nil {
+			return nil, err
+		}
+	}
+	var (
+		singleRow         *nativeJSONRow
+		matchedCount      int
+		totalDocBytes     uint64
+		separateDocCharge uint64
+		separateOverflow  bool
+	)
+	for i := range ids {
+		var row *nativeJSONRow
+		if prefetched {
+			if directRowOrder {
+				row = &g.rows.rows[i]
+			} else if prefetchedUnsortedIDs != nil {
+				row = g.rows.find(prefetchedUnsortedIDs[i])
+			} else {
+				row = g.rows.find(ids[i])
+			}
+		} else if trackedIDs != nil {
+			row, err = t.touchNativeRowTracked(g, trackedIDs[i], false, false)
+			if err != nil {
+				return nil, err
+			}
+		} else {
+			row, err = t.touchNativeRow(g, ids[i])
+			if err != nil {
+				return nil, err
+			}
+		}
+		if len(ids) == 1 {
+			singleRow = row
+		}
+		if row.current == nil {
+			continue
+		}
+		result[i].Matched = true
+		matchedCount++
+		docLen := uint64(len(documents[i]))
+		if docLen > ^uint64(0)-totalDocBytes {
+			return nil, memtable.ErrCOWCapacity
+		}
+		totalDocBytes += docLen
+		if !separateOverflow {
+			c := memtable.COWAllocationCharge(docLen)
+			if c > ^uint64(0)-separateDocCharge {
+				separateOverflow = true
+			} else {
+				separateDocCharge += c
+			}
+		}
+	}
+	if matchedCount == 0 {
+		return result, nil
+	}
+	if totalDocBytes > uint64(int(^uint(0)>>1)) {
+		return nil, memtable.ErrCOWCapacity
+	}
+	docCharge, useSingleSlab := nativeByteSlabVsSeparateCharge(totalDocBytes, separateDocCharge, separateOverflow)
+	var (
+		singleSlab      []byte
+		singleSlabOff   int
+		inlineChunksBuf [16]nativeByteSlabChunk
+		docChunks       []nativeByteSlabChunk
+		inlineMatchBuf  [64]int
+		matchedIndices  []int
+	)
+	if useSingleSlab {
+		if err = t.admitStage(g, docCharge); err != nil {
+			return nil, err
+		}
+		singleSlab = make([]byte, totalDocBytes)
+	} else {
+		if matchedCount < len(ids) {
+			if matchedCount <= len(inlineMatchBuf) {
+				matchedIndices = inlineMatchBuf[:0]
+			} else {
+				matchedIndices = make([]int, 0, matchedCount)
+			}
+			for i := range result {
+				if result[i].Matched {
+					matchedIndices = append(matchedIndices, i)
+				}
+			}
+		}
+		var ok bool
+		docChunks, docCharge, ok = planNativeByteSlabChunks(matchedCount, func(k int) int {
+			if matchedIndices != nil {
+				return len(documents[matchedIndices[k]])
+			}
+			return len(documents[k])
+		}, inlineChunksBuf[:0])
+		if !ok {
+			return nil, memtable.ErrCOWCapacity
+		}
+		if err = t.admitStage(g, docCharge); err != nil {
+			return nil, err
+		}
+	}
+	var singleDocInput [1][]byte
+	isJSONFormat := !templateBatch && normalizedDocumentFormat(planner.options.documentFormat) == DocumentFormatJSON
+	chunkIdx := 0
+	chunkStart := 0
+	var chunkSlab []byte
+	chunkOff := 0
+	matchedOrdinal := 0
+	for i := range ids {
+		if !result[i].Matched {
+			continue
+		}
+		var row *nativeJSONRow
+		if len(ids) == 1 {
+			row = singleRow
+		} else if prefetched {
+			if directRowOrder {
+				row = &g.rows.rows[i]
+			} else if prefetchedUnsortedIDs != nil {
+				row = g.rows.find(prefetchedUnsortedIDs[i])
+			} else {
+				row = g.rows.find(ids[i])
+			}
+		} else if trackedIDs != nil {
+			row = g.rows.find(trackedIDs[i])
+		} else {
+			row = g.rows.find(ids[i])
+		}
+		if row == nil || row.current == nil {
+			return nil, backenddb.ErrNativeSemanticUnsupported
+		}
+		document := documents[i]
+		if err := validateBSONReplacementPreservesID(row.current, document, planner.options); err != nil {
+			return nil, updateBatchItemError(i, err)
+		}
+		var ownedDocument []byte
+		if useSingleSlab {
+			n := len(document)
+			ownedDocument = singleSlab[singleSlabOff : singleSlabOff+n : singleSlabOff+n]
+			copy(ownedDocument, document)
+			singleSlabOff += n
+		} else {
+			ch := docChunks[chunkIdx]
+			if matchedOrdinal == chunkStart {
+				if ch.end-chunkStart == 1 {
+					ownedDocument = bytes.Clone(document)
+					chunkSlab = nil
+				} else {
+					chunkSlab = make([]byte, ch.bytes)
+					chunkOff = 0
+				}
+			}
+			if chunkSlab != nil {
+				n := len(document)
+				ownedDocument = chunkSlab[chunkOff : chunkOff+n : chunkOff+n]
+				copy(ownedDocument, document)
+				chunkOff += n
+			}
+			matchedOrdinal++
+			if matchedOrdinal == ch.end {
+				chunkStart = ch.end
+				chunkIdx++
+				chunkSlab = nil
+			}
+		}
+		if templateBatch {
+			docs = append(docs, commitlog.CollectionDocument{ID: row.id, Document: ownedDocument})
+			changedIndices = append(changedIndices, i)
+			continue
+		}
+		var preparedDoc []byte
+		if isJSONFormat {
+			preparedDoc = ownedDocument
+		} else {
+			singleDocInput[0] = ownedDocument
+			normalized, options, err := t.prepareTemplateDocuments(g, singleDocInput[:], planner.options)
+			planner.options = options
+			if err != nil {
+				return nil, updateBatchItemError(i, err)
+			}
+			preparedDoc = normalized[0]
+		}
+		state, err := t.validateDocument(g, preparedDoc, runtimes, planner.options, len(ids)-i)
+		if err != nil {
+			return nil, updateBatchItemError(i, err)
+		}
+		row.current = preparedDoc
+		row.currentExclusive = false
+		row.currentState = state
+		result[i].Modified = true
+		docs = append(docs, commitlog.CollectionDocument{ID: row.id, Document: row.current})
+	}
+	if len(docs) == 0 {
+		return result, nil
+	}
+	if templateBatch {
+		inputs := make([][]byte, len(docs))
+		for i := range docs {
+			inputs[i] = docs[i].Document
+		}
+		normalized, options, err := t.prepareTemplateDocuments(g, inputs, planner.options)
+		if err != nil {
+			return nil, fmt.Errorf("collections: update batch replacement prepare: %w", err)
+		}
+		planner.options = options
+		for i, document := range normalized {
+			state, err := t.validateDocument(g, document, runtimes, planner.options, len(docs)-i)
+			if err != nil {
+				return nil, updateBatchItemError(changedIndices[i], err)
+			}
+			// Later touches may grow or shift the sorted row slice. Only the
+			// separately owned ID survives that movement, never a saved row pointer.
+			row := g.rows.find(docs[i].ID)
+			if row == nil {
+				return nil, backenddb.ErrNativeSemanticUnsupported
+			}
+			row.current = document
+			row.currentExclusive = false
+			row.currentState = state
+			result[changedIndices[i]].Modified = true
+		}
+	}
+	if err = t.appendNativeUpdateBatchMember(g, docs); err != nil {
+		return nil, err
 	}
 	return result, nil
 }

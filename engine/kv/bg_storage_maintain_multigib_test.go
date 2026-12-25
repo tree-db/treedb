@@ -2,6 +2,7 @@ package kv
 
 import (
 	"context"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -289,10 +290,11 @@ func TestBgStorageMaintain_StuckRewriteAbortDoesNotCreditActiveWriteDilution(t *
 	defer func() { _ = db.Close() }()
 
 	w := &db.bgStorageMaintain
-	now := time.Unix(1_700_000_000, 0)
+	var nowUnix atomic.Int64
+	nowUnix.Store(1_700_000_000)
 
 	w.stateMu.Lock()
-	w.nowFn = func() time.Time { return now }
+	w.nowFn = func() time.Time { return time.Unix(nowUnix.Load(), 0) }
 	w.planCoreFn = func(_ context.Context, _ *DB, _ CompactStorageOptions) (CompactStorageStats, error) {
 		return CompactStorageStats{
 			Before: []CompactStorageUsage{{Name: "value_vlog", Bytes: 200 << 20}},
@@ -359,7 +361,7 @@ func TestBgStorageMaintain_StuckRewriteAbortDoesNotCreditActiveWriteDilution(t *
 			w.noProgressStreakAtomic.Load(), w.backoffUntilUnix.Load())
 	}
 
-	now = now.Add(time.Hour)
+	nowUnix.Add(int64(time.Hour / time.Second))
 	if _, err := w.runOnceMode(context.Background(), db, true); err != nil {
 		t.Fatalf("pass 2: %v", err)
 	}

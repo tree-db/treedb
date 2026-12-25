@@ -549,8 +549,10 @@ func (db *DB) settleCompactStorageCommandWAL(ctx context.Context, opts CompactSt
 // Applied phase outcomes and work counters still describe the original run.
 func (db *DB) RefreshCompactStorageReport(ctx context.Context, opts CompactStorageOptions, stats *CompactStorageStats) error {
 	// Applied reports need a full debt audit. Preserve the caller's snapshot
-	// staleness policy without opting into the metadata-only planning shortcut.
+	// staleness policy without opting into the metadata-only planning shortcut
+	// or truncating remaining debt to a single per-pass rewrite slice budget.
 	opts.DryRun = true
+	opts.ValueLogRewriteMaxCopiedBytes = 0
 	final, err := db.compactStorageWithOwner(ctx, opts, nil, false)
 	if err != nil {
 		return err

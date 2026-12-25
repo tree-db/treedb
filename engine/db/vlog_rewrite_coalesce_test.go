@@ -6442,4 +6442,26 @@ func TestCompactStorage_ValueLogRewriteMaxCopiedBytesPreservesUncappedRemainingD
 		t.Fatalf("final audit remaining rewrite bytes=%d != uncapped plan=%d",
 			stats.RemainingDebt.ValueLogRewriteBytes, uncappedPlan.RemainingDebt.ValueLogRewriteBytes)
 	}
+
+	// Calling RefreshCompactStorageReport with the same per-pass MaxCopiedBytes
+	// budget (as cached kv.DB.CompactStorage does after post-compaction cleanup)
+	// must also preserve full uncapped RemainingDebt and ValueLogRewritePlan.
+	refreshed := stats
+	if err := d.RefreshCompactStorageReport(ctx, CompactStorageOptions{
+		Mode:                          CompactStorageFull,
+		ValueLogRewriteMaxCopiedBytes: 5 << 10,
+	}, &refreshed); err != nil {
+		t.Fatalf("RefreshCompactStorageReport: %v", err)
+	}
+	if refreshed.PolicyFullyCompacted {
+		t.Fatalf("RefreshCompactStorageReport reported PolicyFullyCompacted=true with 2 stale segments remaining: %+v", refreshed)
+	}
+	if refreshed.RemainingDebt.ValueLogRewriteSegments != uncappedPlan.RemainingDebt.ValueLogRewriteSegments {
+		t.Fatalf("RefreshCompactStorageReport remaining rewrite segments=%d != uncapped plan=%d (plan=%+v)",
+			refreshed.RemainingDebt.ValueLogRewriteSegments, uncappedPlan.RemainingDebt.ValueLogRewriteSegments, refreshed.ValueLogRewritePlan)
+	}
+	if refreshed.RemainingDebt.ValueLogRewriteBytes != uncappedPlan.RemainingDebt.ValueLogRewriteBytes {
+		t.Fatalf("RefreshCompactStorageReport remaining rewrite bytes=%d != uncapped plan=%d",
+			refreshed.RemainingDebt.ValueLogRewriteBytes, uncappedPlan.RemainingDebt.ValueLogRewriteBytes)
+	}
 }

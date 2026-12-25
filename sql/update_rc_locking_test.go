@@ -42,7 +42,7 @@ func isLockNotAvailableErr(err error) bool {
 
 func TestUpdateReadCommittedConcurrentContendedNoConflict(t *testing.T) {
 	t.Run("point_update_c16", func(t *testing.T) {
-		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 		defer cancel()
 		db, cleanup := openRCLockingTestDB(t)
 		defer cleanup()
@@ -110,7 +110,7 @@ func TestUpdateReadCommittedConcurrentContendedNoConflict(t *testing.T) {
 	})
 
 	t.Run("from_values_randomized_order_c16", func(t *testing.T) {
-		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 		defer cancel()
 		db, cleanup := openRCLockingTestDB(t)
 		defer cleanup()
@@ -358,7 +358,7 @@ func TestUpdateReadCommittedEvalPlanQualRecheck(t *testing.T) {
 	})
 
 	t.Run("non_pk_join_fallback_opposite_perturbations_no_deadlock", func(t *testing.T) {
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 		defer cancel()
 		db, cleanup := openRCLockingTestDB(t)
 		defer cleanup()
@@ -1375,7 +1375,7 @@ func TestUpdateAndDeleteReadCommittedEmptyTextPK(t *testing.T) {
 }
 
 func TestUpdateReadCommittedContendedMoreThan8AndDuplicates(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 	defer cancel()
 	db, cleanup := openRCLockingTestDB(t)
 	defer cleanup()

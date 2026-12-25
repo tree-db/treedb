@@ -184,9 +184,23 @@ func TestW6C2_QueryContextCachingAndInvalidation(t *testing.T) {
 		t.Fatalf("expected ImplicitBatch=true after flip on activeCtx")
 	}
 	h.endActiveCtx(actCancel)
-	if actCtx.Err() != context.Canceled {
-		t.Fatalf("expected actCtx to be canceled after endActiveCtx")
+	if h.activeCancel != nil {
+		t.Fatalf("expected activeCancel to be nil after endActiveCtx")
 	}
+	if actCtx.Err() != nil {
+		t.Fatalf("expected reusable actCtx to stay live after normal endActiveCtx, got %v", actCtx.Err())
+	}
+	// Next statement reuses actCtx; cancelActiveQuery while active cancels it.
+	actCtx2, actCancel2 := h.beginActiveCtx()
+	if actCtx2 != actCtx {
+		t.Fatalf("expected beginActiveCtx to reuse live connection-scoped context")
+	}
+	h.cancelActiveQuery()
+	if actCtx2.Err() != context.Canceled {
+		t.Fatalf("expected actCtx to be canceled after cancelActiveQuery while active, got %v", actCtx2.Err())
+	}
+	h.endActiveCtx(actCancel2)
+	h.resetReusableCancelSlots()
 }
 
 func TestW6C2_QueryContextZeroAllocs(t *testing.T) {

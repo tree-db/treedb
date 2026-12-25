@@ -919,6 +919,16 @@ func (z *Zipper) applySpanNativeWithPrepared(rootID uint64, ops []batch.Entry, p
 			workerApplyCfg.oldPointerRefs = &rangeOldPointerRefs[job]
 			workerApplyCfg.oldEntriesRemoved = &rangeOldEntriesRemoved[job]
 		}
+		canPrefetch := z.canBatchPrefetchLeafLog() && workerRange.SpanCount >= 2
+		var prefetch *leafPrefetchWindow
+		defer func() {
+			if prefetch != nil {
+				prefetch.ReleaseRemaining()
+				releaseLeafPrefetchWindow(prefetch)
+			}
+		}()
+		var prefetchPtrs [zipperLeafPrefetchWindow]page.LeafLogPtr
+		var prefetchIndices [zipperLeafPrefetchWindow]int
 		for i := workerRange.FirstSpan; i < end; i++ {
 			if rangeBatcher != nil && rangeBatcher.count >= spanNativeRangeFlushThreshold {
 				if err := rangeBatcher.flush(z, &outputs, localSplits, &localMetrics); err != nil {
@@ -929,7 +939,37 @@ func (z *Zipper) applySpanNativeWithPrepared(rootID uint64, ops []batch.Entry, p
 				}
 			}
 			span := leafSpans[i]
-			newRef, splits, err := z.writeRecursive(span.Ref, ops[span.PointOpStart:span.PointOpEnd], nil, false, nil, &localMetrics, span.LowKey, span.HighKey, &localRetired, workerScratch, false, workerApplyCfg)
+			var preloaded preloadedLeafEntry
+			hasPreloaded := false
+			if canPrefetch && span.Ref.Kind == page.ChildRefLeafLog {
+				if prefetch != nil && prefetch.hasIndex(i) {
+					preloaded, hasPreloaded = prefetch.take(i)
+				} else if prefetch.empty() {
+					collected := collectSpanLeafPrefetchWindow(leafSpans, i, end, prefetchPtrs[:], prefetchIndices[:])
+					if collected >= 2 {
+						if prefetch == nil {
+							prefetch = acquireLeafPrefetchWindow()
+						}
+						if preloadErr := prefetch.preload(z, prefetchPtrs[:collected], prefetchIndices[:collected], workerScratch); preloadErr != nil {
+							recordFailedRange()
+							releaseLocalSplits()
+							errOnce.Do(func() { firstErr = preloadErr })
+							return
+						}
+						preloaded, hasPreloaded = prefetch.take(i)
+					}
+				}
+			}
+			var (
+				newRef page.ChildRef
+				splits []Split
+				err    error
+			)
+			if hasPreloaded {
+				newRef, splits, err = z.writeRecursivePreloadedLeaf(span.Ref, preloaded, ops[span.PointOpStart:span.PointOpEnd], nil, false, nil, &localMetrics, span.LowKey, span.HighKey, &localRetired, workerScratch, false, workerApplyCfg)
+			} else {
+				newRef, splits, err = z.writeRecursive(span.Ref, ops[span.PointOpStart:span.PointOpEnd], nil, false, nil, &localMetrics, span.LowKey, span.HighKey, &localRetired, workerScratch, false, workerApplyCfg)
+			}
 			if err != nil {
 				recordFailedRange()
 				releaseLocalSplits()

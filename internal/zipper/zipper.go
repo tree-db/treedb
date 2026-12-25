@@ -2877,6 +2877,23 @@ func (z *Zipper) writeRecursive(ref page.ChildRef, ops []batch.Entry, ranges []b
 	if err != nil {
 		return page.ChildRef{}, nil, err
 	}
+	return z.writeRecursiveLoaded(ref, oldNode, oldFromPager, leafScratch, leafScratchRef, leafViewLease, loadSource, ops, ranges, maintenance, budget, metrics, low, high, retired, scratch, isRoot, cfg)
+}
+
+func (z *Zipper) writeRecursivePreloadedLeaf(ref page.ChildRef, preloaded preloadedLeafEntry, ops []batch.Entry, ranges []batch.DeleteRange, maintenance bool, budget *maintenanceBudget, metrics *adaptive.Metrics, low, high []byte, retired *[]uint64, scratch *mergeScratch, isRoot bool, cfg applyRunConfig) (page.ChildRef, []Split, error) {
+	if cfg.writeDepth > maxWriteRecursiveDepth {
+		if preloaded.viewLease != nil {
+			preloaded.viewLease.ReleaseLeafLogPageView()
+		}
+		if preloaded.scratchRef && preloaded.scratch != nil {
+			releaseLeafPageScratch(scratch, preloaded.scratch)
+		}
+		return page.ChildRef{}, nil, fmt.Errorf("%w: internal page cycle or excessive write depth %d", ErrSpanNativeReducerValidation, cfg.writeDepth)
+	}
+	return z.writeRecursiveLoaded(ref, preloaded.node, false, preloaded.scratch, preloaded.scratchRef, preloaded.viewLease, preloaded.source, ops, ranges, maintenance, budget, metrics, low, high, retired, scratch, isRoot, cfg)
+}
+
+func (z *Zipper) writeRecursiveLoaded(ref page.ChildRef, oldNode node.Node, oldFromPager bool, leafScratch []byte, leafScratchRef bool, leafViewLease LeafPageViewLease, loadSource zipperNodeLoadSource, ops []batch.Entry, ranges []batch.DeleteRange, maintenance bool, budget *maintenanceBudget, metrics *adaptive.Metrics, low, high []byte, retired *[]uint64, scratch *mergeScratch, isRoot bool, cfg applyRunConfig) (page.ChildRef, []Split, error) {
 	recordZipperNodeLoad(metrics, ref, oldNode, loadSource)
 	if leafViewLease != nil {
 		defer leafViewLease.ReleaseLeafLogPageView()
@@ -3655,6 +3672,16 @@ func (z *Zipper) mergeInternal(oldNode *node.Node, builder *node.Builder, ops []
 				curKey = []byte{}
 			}
 		}
+		canPrefetch := z.canBatchPrefetchLeafLog() && count >= 2
+		var prefetch *leafPrefetchWindow
+		defer func() {
+			if prefetch != nil {
+				prefetch.ReleaseRemaining()
+				releaseLeafPrefetchWindow(prefetch)
+			}
+		}()
+		var prefetchPtrs [zipperLeafPrefetchWindow]page.LeafLogPtr
+		var prefetchIndices [zipperLeafPrefetchWindow]int
 		anyChildMutated := false
 		for i := uint16(0); i < count; i++ {
 			lowKey := cloneKey(curKey)
@@ -3714,55 +3741,124 @@ func (z *Zipper) mergeInternal(oldNode *node.Node, builder *node.Builder, ops []
 					}
 					firstEntry = false
 				}
-			} else if canBatchOuterLeaves && curChild.Kind == page.ChildRefLeafLog {
-				anyChildMutated = true
-				if leafBatcher == nil {
-					leafBatcher = acquireSerialLeafBatcher()
-				}
-				if leafBatcher.count >= serialLeafBatchFlushThreshold {
-					if err := flushStaged(); err != nil {
-						return page.ChildRef{}, nil, err
+			} else {
+				var preloaded preloadedLeafEntry
+				hasPreloaded := false
+				if canPrefetch && curChild.Kind == page.ChildRefLeafLog {
+					if prefetch != nil && prefetch.hasIndex(int(i)) {
+						preloaded, hasPreloaded = prefetch.take(int(i))
+					} else if prefetch.empty() && i+1 < count {
+						if copyKeys {
+							nextKey = cloneKey(nextKey)
+							endKey = nextKey
+							childHigh = high
+							if endKey != nil && (high == nil || bytes.Compare(endKey, high) < 0) {
+								childHigh = endKey
+							}
+						}
+						collected := collectSerialInternalLeafPrefetchWindow(
+							oldNode, count, copyKeys, cfg.eagerMalformedInternalCheck, high,
+							ops, ranges, i, curChild, nextKey, nextChild, opIdx,
+							prefetchPtrs[:], prefetchIndices[:],
+						)
+						if collected >= 2 {
+							if prefetch == nil {
+								prefetch = acquireLeafPrefetchWindow()
+							}
+							if preloadErr := prefetch.preload(z, prefetchPtrs[:collected], prefetchIndices[:collected], scratch); preloadErr != nil {
+								if leafBatcher != nil {
+									leafBatcher.resetStaged()
+								}
+								return page.ChildRef{}, nil, preloadErr
+							}
+							preloaded, hasPreloaded = prefetch.take(int(i))
+						}
 					}
 				}
-				childCfg := cfg
-				childCfg.writeDepth++
-				childCfg.leafPagePersister = leafBatcher
-				recurseLow := tightestLowerBound(low, childLowKey)
-				newChildRef, childSplits, writeErr := z.writeRecursive(curChild, childOps, childRanges, maintenance, budget, metrics, recurseLow, childHigh, retired, scratch, false, childCfg)
-				if writeErr != nil {
-					return page.ChildRef{}, nil, writeErr
-				}
-				leafBatcher.staged = append(leafBatcher.staged, serialStagedInternalEntry{
-					key: childLowKey,
-					ref: newChildRef,
-				})
-				for _, s := range childSplits {
+				if canBatchOuterLeaves && curChild.Kind == page.ChildRefLeafLog {
+					anyChildMutated = true
+					if leafBatcher == nil {
+						leafBatcher = acquireSerialLeafBatcher()
+					}
+					if leafBatcher.count >= serialLeafBatchFlushThreshold {
+						if err := flushStaged(); err != nil {
+							if hasPreloaded {
+								if preloaded.viewLease != nil {
+									preloaded.viewLease.ReleaseLeafLogPageView()
+								}
+								if preloaded.scratchRef && preloaded.scratch != nil {
+									releaseLeafPageScratch(scratch, preloaded.scratch)
+								}
+							}
+							return page.ChildRef{}, nil, err
+						}
+					}
+					childCfg := cfg
+					childCfg.writeDepth++
+					childCfg.leafPagePersister = leafBatcher
+					recurseLow := tightestLowerBound(low, childLowKey)
+					var (
+						newChildRef page.ChildRef
+						childSplits []Split
+						writeErr    error
+					)
+					if hasPreloaded {
+						newChildRef, childSplits, writeErr = z.writeRecursivePreloadedLeaf(curChild, preloaded, childOps, childRanges, maintenance, budget, metrics, recurseLow, childHigh, retired, scratch, false, childCfg)
+					} else {
+						newChildRef, childSplits, writeErr = z.writeRecursive(curChild, childOps, childRanges, maintenance, budget, metrics, recurseLow, childHigh, retired, scratch, false, childCfg)
+					}
+					if writeErr != nil {
+						return page.ChildRef{}, nil, writeErr
+					}
 					leafBatcher.staged = append(leafBatcher.staged, serialStagedInternalEntry{
-						key: s.Key,
-						ref: s.Ref,
+						key: childLowKey,
+						ref: newChildRef,
 					})
-				}
-			} else {
-				anyChildMutated = true
-				if err := flushStaged(); err != nil {
-					return page.ChildRef{}, nil, err
-				}
-				recurseLow := tightestLowerBound(low, childLowKey)
-				childCfg := cfg
-				childCfg.writeDepth++
-				newChildRef, childSplits, writeErr := z.writeRecursive(curChild, childOps, childRanges, maintenance, budget, metrics, recurseLow, childHigh, retired, scratch, false, childCfg)
-				if writeErr != nil {
-					return page.ChildRef{}, nil, writeErr
-				}
-				if err := appendInternal(childLowKey, newChildRef, firstEntry); err != nil {
-					return page.ChildRef{}, nil, err
-				}
-				firstEntry = false
-				for _, s := range childSplits {
-					if err := appendInternal(s.Key, s.Ref, firstEntry); err != nil {
+					for _, s := range childSplits {
+						leafBatcher.staged = append(leafBatcher.staged, serialStagedInternalEntry{
+							key: s.Key,
+							ref: s.Ref,
+						})
+					}
+				} else {
+					anyChildMutated = true
+					if err := flushStaged(); err != nil {
+						if hasPreloaded {
+							if preloaded.viewLease != nil {
+								preloaded.viewLease.ReleaseLeafLogPageView()
+							}
+							if preloaded.scratchRef && preloaded.scratch != nil {
+								releaseLeafPageScratch(scratch, preloaded.scratch)
+							}
+						}
+						return page.ChildRef{}, nil, err
+					}
+					recurseLow := tightestLowerBound(low, childLowKey)
+					childCfg := cfg
+					childCfg.writeDepth++
+					var (
+						newChildRef page.ChildRef
+						childSplits []Split
+						writeErr    error
+					)
+					if hasPreloaded {
+						newChildRef, childSplits, writeErr = z.writeRecursivePreloadedLeaf(curChild, preloaded, childOps, childRanges, maintenance, budget, metrics, recurseLow, childHigh, retired, scratch, false, childCfg)
+					} else {
+						newChildRef, childSplits, writeErr = z.writeRecursive(curChild, childOps, childRanges, maintenance, budget, metrics, recurseLow, childHigh, retired, scratch, false, childCfg)
+					}
+					if writeErr != nil {
+						return page.ChildRef{}, nil, writeErr
+					}
+					if err := appendInternal(childLowKey, newChildRef, firstEntry); err != nil {
 						return page.ChildRef{}, nil, err
 					}
 					firstEntry = false
+					for _, s := range childSplits {
+						if err := appendInternal(s.Key, s.Ref, firstEntry); err != nil {
+							return page.ChildRef{}, nil, err
+						}
+						firstEntry = false
+					}
 				}
 			}
 
@@ -3919,60 +4015,180 @@ func (z *Zipper) mergeInternal(oldNode *node.Node, builder *node.Builder, ops []
 				scratch.releaseSpanWorkerScratchSlots(childScratches)
 			}()
 		}
-		runChild := func(i int) {
-			if len(children[i].ops) == 0 {
-				return
+		activeLeafLog := 0
+		for i := range children {
+			if len(children[i].ops) > 0 && children[i].child.Kind == page.ChildRefLeafLog {
+				activeLeafLog++
 			}
-			childScratch := scratch
-			if childScratches != nil {
-				childScratch = z.acquireApplyScratch()
-				childScratches[i] = childScratch
-			}
-			var childMetrics adaptive.Metrics
-			childRet := children[i].retired[:0]
-			localCfg := childCfg
-			localCfg.writeDepth++
-			if childRawLeaves != nil {
-				localCfg.rawLeaves = &childRawLeaves[i]
-			}
-			if childOldPointerRefs != nil {
-				localCfg.oldPointerRefs = &childOldPointerRefs[i]
-			}
-			if childOldEntriesRemoved != nil {
-				localCfg.oldEntriesRemoved = &childOldEntriesRemoved[i]
-			}
-			ncID, cs, err := z.writeRecursive(children[i].child, children[i].ops, nil, maintenance, budget, &childMetrics, children[i].low, children[i].high, &childRet, childScratch, false, localCfg)
-			if err != nil {
-				errOnce.Do(func() { firstErr = err })
-				return
-			}
-			children[i].newChild = ncID
-			children[i].splits = cs
-			children[i].retired = childRet
-			children[i].childStat = childMetrics
 		}
-		if cfg.workerPool != nil {
-			if err := cfg.workerPool.Run(maxParallel, len(children), func(_ int, i int) { runChild(i) }); err != nil {
-				return page.ChildRef{}, nil, err
-			}
-		} else {
-			var nextJob int64 = -1
-			var wg sync.WaitGroup
-			worker := func() {
-				defer wg.Done()
-				for {
-					i := int(atomic.AddInt64(&nextJob, 1))
-					if i >= len(children) {
+		if z.canBatchPrefetchLeafLog() && activeLeafLog >= 2 {
+			var rangesStack [64]childWorkRange
+			ranges := buildParallelChildWorkRanges(children, activeLeafLog, maxParallel, rangesStack[:0])
+			var errOccurred atomic.Bool
+			runRange := func(rangeIdx int) {
+				r := ranges[rangeIdx]
+				workerScratch := scratch
+				if childScratches != nil {
+					workerScratch = z.acquireApplyScratch()
+					childScratches[r.start] = workerScratch
+				}
+				var prefetch *leafPrefetchWindow
+				defer func() {
+					if prefetch != nil {
+						prefetch.ReleaseRemaining()
+						releaseLeafPrefetchWindow(prefetch)
+					}
+				}()
+				var prefetchPtrs [zipperLeafPrefetchWindow]page.LeafLogPtr
+				var prefetchIndices [zipperLeafPrefetchWindow]int
+				for i := r.start; i < r.end; i++ {
+					if errOccurred.Load() {
 						return
 					}
-					runChild(i)
+					if len(children[i].ops) == 0 {
+						continue
+					}
+					var preloaded preloadedLeafEntry
+					hasPreloaded := false
+					if children[i].child.Kind == page.ChildRefLeafLog {
+						if prefetch != nil && prefetch.hasIndex(i) {
+							preloaded, hasPreloaded = prefetch.take(i)
+						} else if prefetch.empty() {
+							collected := collectChildWorkLeafPrefetchWindow(children, i, r.end, prefetchPtrs[:], prefetchIndices[:])
+							if collected >= 2 {
+								if prefetch == nil {
+									prefetch = acquireLeafPrefetchWindow()
+								}
+								if preloadErr := prefetch.preload(z, prefetchPtrs[:collected], prefetchIndices[:collected], workerScratch); preloadErr != nil {
+									errOccurred.Store(true)
+									errOnce.Do(func() { firstErr = preloadErr })
+									return
+								}
+								preloaded, hasPreloaded = prefetch.take(i)
+							}
+						}
+					}
+					var childMetrics adaptive.Metrics
+					childRet := children[i].retired[:0]
+					localCfg := childCfg
+					localCfg.writeDepth++
+					if childRawLeaves != nil {
+						localCfg.rawLeaves = &childRawLeaves[i]
+					}
+					if childOldPointerRefs != nil {
+						localCfg.oldPointerRefs = &childOldPointerRefs[i]
+					}
+					if childOldEntriesRemoved != nil {
+						localCfg.oldEntriesRemoved = &childOldEntriesRemoved[i]
+					}
+					var (
+						ncID page.ChildRef
+						cs   []Split
+						err  error
+					)
+					if hasPreloaded {
+						ncID, cs, err = z.writeRecursivePreloadedLeaf(children[i].child, preloaded, children[i].ops, nil, maintenance, budget, &childMetrics, children[i].low, children[i].high, &childRet, workerScratch, false, localCfg)
+					} else {
+						ncID, cs, err = z.writeRecursive(children[i].child, children[i].ops, nil, maintenance, budget, &childMetrics, children[i].low, children[i].high, &childRet, workerScratch, false, localCfg)
+					}
+					if err != nil {
+						errOccurred.Store(true)
+						errOnce.Do(func() { firstErr = err })
+						return
+					}
+					children[i].newChild = ncID
+					children[i].splits = cs
+					children[i].retired = childRet
+					children[i].childStat = childMetrics
 				}
 			}
-			for i := 0; i < maxParallel; i++ {
-				wg.Add(1)
-				go worker()
+			if cfg.workerPool != nil {
+				if err := cfg.workerPool.Run(maxParallel, len(ranges), func(_ int, rIdx int) { runRange(rIdx) }); err != nil {
+					return page.ChildRef{}, nil, err
+				}
+			} else if len(ranges) <= 1 {
+				for rIdx := range ranges {
+					runRange(rIdx)
+				}
+			} else {
+				var nextJob int64 = -1
+				var wg sync.WaitGroup
+				workers := maxParallel
+				if workers > len(ranges) {
+					workers = len(ranges)
+				}
+				worker := func() {
+					defer wg.Done()
+					for {
+						rIdx := int(atomic.AddInt64(&nextJob, 1))
+						if rIdx >= len(ranges) {
+							return
+						}
+						runRange(rIdx)
+					}
+				}
+				for i := 0; i < workers; i++ {
+					wg.Add(1)
+					go worker()
+				}
+				wg.Wait()
 			}
-			wg.Wait()
+		} else {
+			runChild := func(i int) {
+				if len(children[i].ops) == 0 {
+					return
+				}
+				childScratch := scratch
+				if childScratches != nil {
+					childScratch = z.acquireApplyScratch()
+					childScratches[i] = childScratch
+				}
+				var childMetrics adaptive.Metrics
+				childRet := children[i].retired[:0]
+				localCfg := childCfg
+				localCfg.writeDepth++
+				if childRawLeaves != nil {
+					localCfg.rawLeaves = &childRawLeaves[i]
+				}
+				if childOldPointerRefs != nil {
+					localCfg.oldPointerRefs = &childOldPointerRefs[i]
+				}
+				if childOldEntriesRemoved != nil {
+					localCfg.oldEntriesRemoved = &childOldEntriesRemoved[i]
+				}
+				ncID, cs, err := z.writeRecursive(children[i].child, children[i].ops, nil, maintenance, budget, &childMetrics, children[i].low, children[i].high, &childRet, childScratch, false, localCfg)
+				if err != nil {
+					errOnce.Do(func() { firstErr = err })
+					return
+				}
+				children[i].newChild = ncID
+				children[i].splits = cs
+				children[i].retired = childRet
+				children[i].childStat = childMetrics
+			}
+			if cfg.workerPool != nil {
+				if err := cfg.workerPool.Run(maxParallel, len(children), func(_ int, i int) { runChild(i) }); err != nil {
+					return page.ChildRef{}, nil, err
+				}
+			} else {
+				var nextJob int64 = -1
+				var wg sync.WaitGroup
+				worker := func() {
+					defer wg.Done()
+					for {
+						i := int(atomic.AddInt64(&nextJob, 1))
+						if i >= len(children) {
+							return
+						}
+						runChild(i)
+					}
+				}
+				for i := 0; i < maxParallel; i++ {
+					wg.Add(1)
+					go worker()
+				}
+				wg.Wait()
+			}
 		}
 		if firstErr != nil {
 			return page.ChildRef{}, nil, firstErr
@@ -4037,8 +4253,36 @@ func (z *Zipper) mergeInternal(oldNode *node.Node, builder *node.Builder, ops []
 			batchStartIdx = endIdx
 			return nil
 		}
+		canPrefetch := z.canBatchPrefetchLeafLog() && len(children) >= 2
+		var prefetch *leafPrefetchWindow
+		defer func() {
+			if prefetch != nil {
+				prefetch.ReleaseRemaining()
+				releaseLeafPrefetchWindow(prefetch)
+			}
+		}()
+		var prefetchPtrs [zipperLeafPrefetchWindow]page.LeafLogPtr
+		var prefetchIndices [zipperLeafPrefetchWindow]int
 		for i := range children {
 			if len(children[i].ops) > 0 {
+				var preloaded preloadedLeafEntry
+				hasPreloaded := false
+				if canPrefetch && children[i].child.Kind == page.ChildRefLeafLog {
+					if prefetch != nil && prefetch.hasIndex(i) {
+						preloaded, hasPreloaded = prefetch.take(i)
+					} else if prefetch.empty() {
+						collected := collectChildWorkLeafPrefetchWindow(children, i, len(children), prefetchPtrs[:], prefetchIndices[:])
+						if collected >= 2 {
+							if prefetch == nil {
+								prefetch = acquireLeafPrefetchWindow()
+							}
+							if preloadErr := prefetch.preload(z, prefetchPtrs[:collected], prefetchIndices[:collected], scratch); preloadErr != nil {
+								return page.ChildRef{}, nil, preloadErr
+							}
+							preloaded, hasPreloaded = prefetch.take(i)
+						}
+					}
+				}
 				childCfg := cfg
 				childCfg.writeDepth++
 				if canBatchOuterLeaves && children[i].child.Kind == page.ChildRefLeafLog {
@@ -4048,16 +4292,41 @@ func (z *Zipper) mergeInternal(oldNode *node.Node, builder *node.Builder, ops []
 					}
 					if leafBatcher.count >= serialLeafBatchFlushThreshold {
 						if err := flushChildrenBatch(i); err != nil {
+							if hasPreloaded {
+								if preloaded.viewLease != nil {
+									preloaded.viewLease.ReleaseLeafLogPageView()
+								}
+								if preloaded.scratchRef && preloaded.scratch != nil {
+									releaseLeafPageScratch(scratch, preloaded.scratch)
+								}
+							}
 							return page.ChildRef{}, nil, err
 						}
 					}
 					childCfg.leafPagePersister = leafBatcher
 				} else if leafBatcher != nil && leafBatcher.count > 0 {
 					if err := flushChildrenBatch(i); err != nil {
+						if hasPreloaded {
+							if preloaded.viewLease != nil {
+								preloaded.viewLease.ReleaseLeafLogPageView()
+							}
+							if preloaded.scratchRef && preloaded.scratch != nil {
+								releaseLeafPageScratch(scratch, preloaded.scratch)
+							}
+						}
 						return page.ChildRef{}, nil, err
 					}
 				}
-				ncID, cs, err := z.writeRecursive(children[i].child, children[i].ops, nil, maintenance, budget, metrics, children[i].low, children[i].high, retired, scratch, false, childCfg)
+				var (
+					ncID page.ChildRef
+					cs   []Split
+					err  error
+				)
+				if hasPreloaded {
+					ncID, cs, err = z.writeRecursivePreloadedLeaf(children[i].child, preloaded, children[i].ops, nil, maintenance, budget, metrics, children[i].low, children[i].high, retired, scratch, false, childCfg)
+				} else {
+					ncID, cs, err = z.writeRecursive(children[i].child, children[i].ops, nil, maintenance, budget, metrics, children[i].low, children[i].high, retired, scratch, false, childCfg)
+				}
 				if err != nil {
 					return page.ChildRef{}, nil, err
 				}

@@ -9,7 +9,6 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
-	"time"
 
 	"treedb.dev/internal/memtable"
 )
@@ -1170,32 +1169,24 @@ func TestW5Patch_DistinctPropagatesErrCOWCapacity(t *testing.T) {
 	alloc := mat.nativeRead.capture.NativeAllocator()
 	mat.nativeRead.mu.Unlock()
 
+	// Wait for queued asynchronous semantic cleanup refunds from the preceding
+	// Insert/Checkpoint/Get before draining the COW budget.
+	if err := mat.nativeRead.database.JoinNativeSemanticCleanup(); err != nil {
+		t.Fatalf("JoinNativeSemanticCleanup: %v", err)
+	}
 	var drainLeases []interface{ Close() }
 	defer func() {
 		for _, l := range drainLeases {
 			l.Close()
 		}
 	}()
-	drainAll := func() (admitted bool) {
-		for step := uint64(64 << 20); step >= 1; step >>= 1 {
-			for {
-				l, lErr := alloc.AdmitNativeBytes(step)
-				if lErr != nil {
-					break
-				}
-				drainLeases = append(drainLeases, l)
-				admitted = true
+	for step := uint64(64 << 20); step >= 1; step >>= 1 {
+		for {
+			l, lErr := alloc.AdmitNativeBytes(step)
+			if lErr != nil {
+				break
 			}
-		}
-		return admitted
-	}
-	drainAll()
-	// Absorb any asynchronous semantic cleanup refunds from the preceding
-	// Insert/Checkpoint/Get before asserting ErrCOWCapacity.
-	for i := 0; i < 20; i++ {
-		time.Sleep(5 * time.Millisecond)
-		if !drainAll() {
-			break
+			drainLeases = append(drainLeases, l)
 		}
 	}
 	var scratch []byte

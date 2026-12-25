@@ -41,6 +41,16 @@ func TestNewEmptyManagerIgnoresPendingStableDeleteQuarantine(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewEmptyManager with pending quarantine: %v", err)
 	}
+	// Explicit directory refresh on an empty manager must still fail closed and
+	// leave the quarantine directory untouched.
+	if err := empty.Refresh(); !errors.Is(err, ErrStableDeleteRecoveryRequired) {
+		_ = empty.Close()
+		t.Fatalf("NewEmptyManager.Refresh err=%v, want ErrStableDeleteRecoveryRequired", err)
+	}
+	if _, err := os.Stat(quarantineDir); err != nil {
+		_ = empty.Close()
+		t.Fatalf("expected quarantine dir preserved after NewEmptyManager.Refresh: %v", err)
+	}
 	if err := empty.Close(); err != nil {
 		t.Fatalf("NewEmptyManager Close: %v", err)
 	}

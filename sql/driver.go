@@ -1568,11 +1568,7 @@ func (c *sqlConn) execQueryAST(ctx context.Context, stmt Stmt, args []driver.Nam
 		}
 		return &showSearchPathRows{val: c.formatSearchPath()}, nil
 	}
-	ctx = c.withInsertStatementTimestamp(ctx, stmt)
-	ctx = c.withSeqSession(ctx)
-	ctx = c.withTypeSession(ctx)
-	ctx = c.withSearchPathSession(ctx)
-	ctx = c.withSessionSettings(ctx)
+	ctx = c.withConnStatementContext(ctx, stmt)
 	if resolved, err := c.resolveStmtSearchPath(ctx, stmt); err != nil {
 		return nil, err
 	} else {
@@ -1889,11 +1885,7 @@ func (c *sqlConn) execDMLAST(ctx context.Context, stmt Stmt, args []driver.Named
 		}
 		return c.execSetSearchPath(ctx, sp)
 	}
-	ctx = c.withInsertStatementTimestamp(ctx, stmt)
-	ctx = c.withSeqSession(ctx)
-	ctx = c.withTypeSession(ctx)
-	ctx = c.withSearchPathSession(ctx)
-	ctx = c.withSessionSettings(ctx)
+	ctx = c.withConnStatementContext(ctx, stmt)
 	if m, ok := stmt.(*MaintenanceStmt); ok {
 		return c.execMaintenance(ctx, m, args)
 	}

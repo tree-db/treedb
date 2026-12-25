@@ -352,13 +352,19 @@ func (s *sessionLookupCtx) Value(key any) any {
 }
 
 type connSessionSettingsCache struct {
-	mu                sync.Mutex
-	defaultLookup     func(string) (string, bool)
-	bgCtx             atomic.Pointer[sessionLookupCtx]
-	lastNoPrevParent  context.Context
-	lastNoPrevWrapped context.Context
-	lastPrevParent    context.Context
-	lastPrevWrapped   context.Context
+	mu                    sync.Mutex
+	defaultLookup         func(string) (string, bool)
+	bgCtx                 atomic.Pointer[sessionLookupCtx]
+	lastNoPrevParent      context.Context
+	lastNoPrevWrapped     context.Context
+	lastPrevParent        context.Context
+	lastPrevWrapped       context.Context
+	defaultStmtLookup     func(string) (string, bool)
+	bgStmtCtx             atomic.Pointer[catalogContext]
+	lastStmtNoPrevParent  context.Context
+	lastStmtNoPrevWrapped *catalogContext
+	lastStmtPrevParent    context.Context
+	lastStmtPrevWrapped   *catalogContext
 }
 
 var (
@@ -410,6 +416,10 @@ func (c *sqlConn) invalidateSessionSettingsCache() {
 	cache.lastNoPrevWrapped = nil
 	cache.lastPrevParent = nil
 	cache.lastPrevWrapped = nil
+	cache.lastStmtNoPrevParent = nil
+	cache.lastStmtNoPrevWrapped = nil
+	cache.lastStmtPrevParent = nil
+	cache.lastStmtPrevWrapped = nil
 	cache.mu.Unlock()
 }
 
@@ -425,6 +435,12 @@ func (c *sqlConn) clearSessionSettingsCache() {
 	cache.lastNoPrevWrapped = nil
 	cache.lastPrevParent = nil
 	cache.lastPrevWrapped = nil
+	cache.bgStmtCtx.Store(nil)
+	cache.defaultStmtLookup = nil
+	cache.lastStmtNoPrevParent = nil
+	cache.lastStmtNoPrevWrapped = nil
+	cache.lastStmtPrevParent = nil
+	cache.lastStmtPrevWrapped = nil
 	cache.mu.Unlock()
 }
 
@@ -535,6 +551,164 @@ func (c *sqlConn) withSessionSettings(ctx context.Context) context.Context {
 		return c.lookupSessionSetting(prev, key)
 	}
 	return &sessionLookupCtx{Context: ctx, lookup: lookup}
+}
+
+func (c *sqlConn) ensureDefaultStmtLookupLocked() (func(string) (string, bool), *catalogContext) {
+	cache := &c.sessionSettingsCache
+	if cache.defaultStmtLookup == nil {
+		cache.defaultStmtLookup = func(key string) (string, bool) {
+			return c.lookupConnStatementParam(nil, key)
+		}
+	}
+	bg := cache.bgStmtCtx.Load()
+	if bg == nil {
+		bg = &catalogContext{Context: context.Background(), conn: c, lookup: cache.defaultStmtLookup}
+		cache.bgStmtCtx.Store(bg)
+	}
+	return cache.defaultStmtLookup, bg
+}
+
+// lookupConnStatementParam fuses the per-statement lookup precedence stack
+// (sessionSettings -> searchPathSession -> typeSession -> seqSession -> prev)
+// into a single connection-bound method with zero per-statement allocations.
+func (c *sqlConn) lookupConnStatementParam(prev func(string) (string, bool), key string) (string, bool) {
+	if len(key) > 0 && key[0] == 0 {
+		if c.sessionParams != nil {
+			if v, ok := c.sessionParams[canonicalSessionParamKey(key)]; ok {
+				return v, true
+			}
+		}
+		if strings.HasPrefix(key, typeLookupPrefix) {
+			var mgr *collections.CollectionManager
+			if c.connector != nil {
+				mgr = c.connector.mgr
+			}
+			if mgr == nil {
+				return "", false
+			}
+			rawName := key[len(typeLookupPrefix):]
+			if c.searchPathSet && !strings.Contains(rawName, ".") {
+				if resolved, found := resolveExistingType(mgr, c.currentSearchPath(), rawName); found {
+					if ut, ok, err := lookupUserType(mgr, resolved); err == nil && ok {
+						if b, merr := json.Marshal(ut); merr == nil {
+							return string(b), true
+						}
+					}
+				}
+				// Unqualified type miss under explicit search_path shadows withTypeSession/prev.
+				return "", false
+			}
+			ut, ok, err := lookupUserType(mgr, rawName)
+			if err != nil || !ok {
+				return "", false
+			}
+			b, err := json.Marshal(ut)
+			if err != nil {
+				return "", false
+			}
+			return string(b), true
+		}
+		if strings.HasPrefix(key, typeTxColLookupPrefix) && c.activeTx != nil && c.txTypeBindings != nil {
+			tbl := key[len(typeTxColLookupPrefix):]
+			if cols, ok := c.txTypeBindings[tbl]; ok {
+				if len(cols) == 0 {
+					return "", true
+				}
+				b, err := json.Marshal(cols)
+				if err != nil {
+					return "", false
+				}
+				return string(b), true
+			}
+		}
+		if strings.HasPrefix(key, seqLookupPrefix) {
+			s := c.ensureSeqSession()
+			parts := strings.SplitN(key[len(seqLookupPrefix):], "\x00", 3)
+			for len(parts) < 3 {
+				parts = append(parts, "")
+			}
+			v, err := s.op(parts[0], parts[1], parts[2])
+			if err != nil {
+				return "e:" + err.Error(), true
+			}
+			return "v:" + strconv.FormatInt(v, 10), true
+		}
+		if prev != nil {
+			return prev(key)
+		}
+		return "", false
+	}
+	return c.lookupSessionSetting(prev, key)
+}
+
+// withConnStatementContext fuses withInsertStatementTimestamp, withSeqSession,
+// withTypeSession, withSearchPathSession, and withSessionSettings into a single
+// cached per-connection *catalogContext wrapper so repeated statements reusing
+// a connection context incur zero allocations.
+func (c *sqlConn) withConnStatementContext(ctx context.Context, stmt Stmt) context.Context {
+	if c == nil {
+		return ctx
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	cache := &c.sessionSettingsCache
+	var wrapped context.Context
+	if isBackgroundSessionCtx(ctx) {
+		if bg := cache.bgStmtCtx.Load(); bg != nil {
+			wrapped = bg
+		} else {
+			cache.mu.Lock()
+			_, wrapped = c.ensureDefaultStmtLookupLocked()
+			cache.mu.Unlock()
+		}
+	} else {
+		prev := SessionParamLookupFromContext(ctx)
+		cacheable := isComparableSessionCtx(ctx) && catalogConn(ctx) == nil
+		if prev == nil {
+			cache.mu.Lock()
+			defaultLookup, _ := c.ensureDefaultStmtLookupLocked()
+			if cacheable {
+				if cache.lastStmtNoPrevParent == ctx && cache.lastStmtNoPrevWrapped != nil {
+					wrapped = cache.lastStmtNoPrevWrapped
+					cache.mu.Unlock()
+				} else {
+					w := &catalogContext{Context: ctx, conn: c, lookup: defaultLookup}
+					cache.lastStmtNoPrevParent = ctx
+					cache.lastStmtNoPrevWrapped = w
+					cache.mu.Unlock()
+					wrapped = w
+				}
+			} else {
+				cache.mu.Unlock()
+				wrapped = &catalogContext{Context: ctx, conn: c, lookup: defaultLookup}
+			}
+		} else if cacheable {
+			cache.mu.Lock()
+			if cache.lastStmtPrevParent == ctx && cache.lastStmtPrevWrapped != nil {
+				wrapped = cache.lastStmtPrevWrapped
+				cache.mu.Unlock()
+			} else {
+				lookup := func(key string) (string, bool) {
+					return c.lookupConnStatementParam(prev, key)
+				}
+				w := &catalogContext{Context: ctx, conn: c, lookup: lookup}
+				cache.lastStmtPrevParent = ctx
+				cache.lastStmtPrevWrapped = w
+				cache.mu.Unlock()
+				wrapped = w
+			}
+		} else {
+			lookup := func(key string) (string, bool) {
+				return c.lookupConnStatementParam(prev, key)
+			}
+			wrapped = &catalogContext{Context: ctx, conn: c, lookup: lookup}
+		}
+	}
+	if c.txStartMicros == 0 && HasInsertCurrentTimestamp(stmt) {
+		return c.withInsertStatementTimestamp(wrapped, stmt)
+	}
+	return wrapped
 }
 
 func parseAggMetaMode(raw string) (aggregateMetadataMode, error) {

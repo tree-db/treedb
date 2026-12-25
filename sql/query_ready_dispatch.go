@@ -8,9 +8,12 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"reflect"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"treedb.dev/collections"
@@ -336,57 +339,202 @@ func effectiveMaxMemBytesFromCtx(ctx context.Context, base int64) int64 {
 	return base
 }
 
+type sessionLookupCtx struct {
+	context.Context
+	lookup func(string) (string, bool)
+}
+
+func (s *sessionLookupCtx) Value(key any) any {
+	if _, ok := key.(sessionParamLookupCtxKey); ok {
+		return s.lookup
+	}
+	return s.Context.Value(key)
+}
+
+type connSessionSettingsCache struct {
+	mu                sync.Mutex
+	defaultLookup     func(string) (string, bool)
+	bgCtx             atomic.Pointer[sessionLookupCtx]
+	lastNoPrevParent  context.Context
+	lastNoPrevWrapped context.Context
+	lastPrevParent    context.Context
+	lastPrevWrapped   context.Context
+}
+
+var (
+	bgSessionCtxType   = reflect.TypeOf(context.Background())
+	todoSessionCtxType = reflect.TypeOf(context.TODO())
+)
+
+func isBackgroundSessionCtx(ctx context.Context) bool {
+	return ctx != nil && reflect.TypeOf(ctx) == bgSessionCtxType
+}
+
+// isComparableSessionCtx restricts cached context key comparisons to pointer
+// dynamic types (e.g. *context.valueCtx, *context.cancelCtx, *sessionLookupCtx)
+// and the zero-field stdlib singletons context.Background() / context.TODO().
+// Never use reflect.Type.Comparable() here: a non-pointer struct containing an
+// interface field (such as context.Context or any) reports Comparable()==true
+// even when its dynamic interface payload holds an uncomparable func/slice/map,
+// which would panic on `==`.
+func isComparableSessionCtx(ctx context.Context) bool {
+	if ctx == nil {
+		return true
+	}
+	t := reflect.TypeOf(ctx)
+	return t != nil && (t.Kind() == reflect.Pointer || t == bgSessionCtxType || t == todoSessionCtxType)
+}
+
+func (c *sqlConn) ensureDefaultSessionLookupLocked() (func(string) (string, bool), *sessionLookupCtx) {
+	cache := &c.sessionSettingsCache
+	if cache.defaultLookup == nil {
+		cache.defaultLookup = func(key string) (string, bool) {
+			return c.lookupSessionSetting(nil, key)
+		}
+	}
+	bg := cache.bgCtx.Load()
+	if bg == nil {
+		bg = &sessionLookupCtx{Context: context.Background(), lookup: cache.defaultLookup}
+		cache.bgCtx.Store(bg)
+	}
+	return cache.defaultLookup, bg
+}
+
+func (c *sqlConn) invalidateSessionSettingsCache() {
+	if c == nil {
+		return
+	}
+	cache := &c.sessionSettingsCache
+	cache.mu.Lock()
+	cache.lastNoPrevParent = nil
+	cache.lastNoPrevWrapped = nil
+	cache.lastPrevParent = nil
+	cache.lastPrevWrapped = nil
+	cache.mu.Unlock()
+}
+
+func (c *sqlConn) clearSessionSettingsCache() {
+	if c == nil {
+		return
+	}
+	cache := &c.sessionSettingsCache
+	cache.mu.Lock()
+	cache.bgCtx.Store(nil)
+	cache.defaultLookup = nil
+	cache.lastNoPrevParent = nil
+	cache.lastNoPrevWrapped = nil
+	cache.lastPrevParent = nil
+	cache.lastPrevWrapped = nil
+	cache.mu.Unlock()
+}
+
+func (c *sqlConn) lookupSessionSetting(prev func(string) (string, bool), key string) (string, bool) {
+	lower := canonicalSessionParamKey(key)
+	if lower != "search_path" && c.sessionParams != nil {
+		if v, ok := c.sessionParams[lower]; ok {
+			return v, true
+		}
+	}
+	switch lower {
+	case "search_path":
+		if c.searchPathSet {
+			return c.formatSearchPath(), true
+		}
+		return pgDefaultSettings["search_path"], true
+	case "treedb.aggregate_metadata":
+		if c.aggMetaModeSet {
+			return c.aggMetaMode.String(), true
+		}
+		if prev != nil {
+			if v, ok := prev(key); ok {
+				return v, true
+			}
+		}
+		return aggMetaAuto.String(), true
+	case "max_memory_bytes", "treedb.max_memory_bytes":
+		if c.sessionMaxMemBytes > 0 {
+			return strconv.FormatInt(c.sessionMaxMemBytes, 10), true
+		}
+		if prev != nil {
+			if v, ok := prev("max_memory_bytes"); ok {
+				return v, true
+			}
+			if v, ok := prev("treedb.max_memory_bytes"); ok {
+				return v, true
+			}
+		}
+		var mem int64
+		if c.connector != nil {
+			mem = c.connector.cfg.queryOpts.MaxMemoryBytes
+		}
+		if mem <= 0 {
+			mem = query.DefaultMaxMemoryBytes
+		}
+		return strconv.FormatInt(mem, 10), true
+	}
+	if prev != nil {
+		return prev(key)
+	}
+	return "", false
+}
+
 func (c *sqlConn) withSessionSettings(ctx context.Context) context.Context {
 	if c == nil {
 		return ctx
 	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	cache := &c.sessionSettingsCache
+	if isBackgroundSessionCtx(ctx) {
+		if bg := cache.bgCtx.Load(); bg != nil {
+			return bg
+		}
+		cache.mu.Lock()
+		_, bg := c.ensureDefaultSessionLookupLocked()
+		cache.mu.Unlock()
+		return bg
+	}
 	prev := SessionParamLookupFromContext(ctx)
-	return WithSessionParamLookup(ctx, func(key string) (string, bool) {
-		lower := canonicalSessionParamKey(key)
-		if lower != "search_path" && c.sessionParams != nil {
-			if v, ok := c.sessionParams[lower]; ok {
-				return v, true
+	cacheable := isComparableSessionCtx(ctx) && catalogConn(ctx) == nil
+	if prev == nil {
+		cache.mu.Lock()
+		defaultLookup, _ := c.ensureDefaultSessionLookupLocked()
+		if cacheable {
+			if cache.lastNoPrevParent == ctx && cache.lastNoPrevWrapped != nil {
+				out := cache.lastNoPrevWrapped
+				cache.mu.Unlock()
+				return out
 			}
+			wrapped := &sessionLookupCtx{Context: ctx, lookup: defaultLookup}
+			cache.lastNoPrevParent = ctx
+			cache.lastNoPrevWrapped = wrapped
+			cache.mu.Unlock()
+			return wrapped
 		}
-		switch lower {
-		case "search_path":
-			if c.searchPathSet {
-				return c.formatSearchPath(), true
-			}
-			return pgDefaultSettings["search_path"], true
-		case "treedb.aggregate_metadata":
-			if c.aggMetaModeSet {
-				return c.aggMetaMode.String(), true
-			}
-			if prev != nil {
-				if v, ok := prev(key); ok {
-					return v, true
-				}
-			}
-			return aggMetaAuto.String(), true
-		case "max_memory_bytes", "treedb.max_memory_bytes":
-			if c.sessionMaxMemBytes > 0 {
-				return strconv.FormatInt(c.sessionMaxMemBytes, 10), true
-			}
-			if prev != nil {
-				if v, ok := prev("max_memory_bytes"); ok {
-					return v, true
-				}
-				if v, ok := prev("treedb.max_memory_bytes"); ok {
-					return v, true
-				}
-			}
-			mem := c.connector.cfg.queryOpts.MaxMemoryBytes
-			if mem <= 0 {
-				mem = query.DefaultMaxMemoryBytes
-			}
-			return strconv.FormatInt(mem, 10), true
+		cache.mu.Unlock()
+		return &sessionLookupCtx{Context: ctx, lookup: defaultLookup}
+	}
+	if cacheable {
+		cache.mu.Lock()
+		if cache.lastPrevParent == ctx && cache.lastPrevWrapped != nil {
+			out := cache.lastPrevWrapped
+			cache.mu.Unlock()
+			return out
 		}
-		if prev != nil {
-			return prev(key)
+		lookup := func(key string) (string, bool) {
+			return c.lookupSessionSetting(prev, key)
 		}
-		return "", false
-	})
+		wrapped := &sessionLookupCtx{Context: ctx, lookup: lookup}
+		cache.lastPrevParent = ctx
+		cache.lastPrevWrapped = wrapped
+		cache.mu.Unlock()
+		return wrapped
+	}
+	lookup := func(key string) (string, bool) {
+		return c.lookupSessionSetting(prev, key)
+	}
+	return &sessionLookupCtx{Context: ctx, lookup: lookup}
 }
 
 func parseAggMetaMode(raw string) (aggregateMetadataMode, error) {
@@ -612,6 +760,7 @@ func (c *sqlConn) execSessionSetting(cmd sqlSessionSettingCmd, args []driver.Nam
 		c.aggMetaModeSet = false
 		c.sessionMaxMemBytes = 0
 	}
+	c.invalidateSessionSettingsCache()
 	return driver.RowsAffected(0), nil
 }
 

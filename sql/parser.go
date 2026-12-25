@@ -215,6 +215,7 @@ type parser struct {
 	litChunk   []LiteralExpr
 	unaryChunk []UnaryExpr
 	paramChunk []ParamExpr
+	identChunk []IdentExpr
 }
 
 const (
@@ -494,6 +495,33 @@ func (p *parser) allocParam(index int) *ParamExpr {
 	p.paramChunk = p.paramChunk[:idx+1]
 	e := &p.paramChunk[idx]
 	e.Index = index
+	return e
+}
+
+func nextIdentSlabChunkSize(curCap int) int {
+	switch {
+	case curCap < 8:
+		return 8
+	case curCap < 16:
+		return 16
+	case curCap < 64:
+		return 64
+	case curCap < 256:
+		return 256
+	default:
+		return 512
+	}
+}
+
+func (p *parser) allocIdent() *IdentExpr {
+	if len(p.identChunk) == cap(p.identChunk) {
+		p.identChunk = make([]IdentExpr, 0, nextIdentSlabChunkSize(cap(p.identChunk)))
+	}
+	idx := len(p.identChunk)
+	p.identChunk = p.identChunk[:idx+1]
+	e := &p.identChunk[idx]
+	e.Parts = e.partsBuf[:0]
+	e.quotedParts = e.quotedPartsBuf[:0]
 	return e
 }
 
@@ -3397,10 +3425,25 @@ func (p *parser) parseBracketArrayLiteral() (*ArrayExpr, error) {
 }
 
 func (p *parser) parseIdentPath() (*IdentExpr, error) {
-	id := &IdentExpr{}
-	for {
-		quoted := p.cur.Kind == TokQuotedIdent
-		part, err := p.expectIdent()
+	quoted := p.cur.Kind == TokQuotedIdent
+	part, err := p.expectIdent()
+	if err != nil {
+		return nil, err
+	}
+	id := p.allocIdent()
+	id.Parts = append(id.Parts, part)
+	if quoted {
+		id.quotedParts = append(id.quotedParts, true)
+	}
+	for p.cur.Kind == TokDot {
+		p.advance()
+		if p.cur.Kind == TokStar && p.qualStarOK && p.qualStar == nil {
+			p.advance()
+			p.qualStar = id
+			break
+		}
+		quoted = p.cur.Kind == TokQuotedIdent
+		part, err = p.expectIdent()
 		if err != nil {
 			return nil, err
 		}
@@ -3411,16 +3454,10 @@ func (p *parser) parseIdentPath() (*IdentExpr, error) {
 			}
 			id.quotedParts = append(id.quotedParts, true)
 		}
-		if p.cur.Kind != TokDot {
-			return id, nil
-		}
-		p.advance()
-		if p.cur.Kind == TokStar && p.qualStarOK && p.qualStar == nil {
-			p.advance()
-			p.qualStar = id
-			return id, nil
-		}
 	}
+	id.Parts = id.Parts[:len(id.Parts):len(id.Parts)]
+	id.quotedParts = id.quotedParts[:len(id.quotedParts):len(id.quotedParts)]
+	return id, nil
 }
 
 func (p *parser) parseFuncCall() (Expr, error) {

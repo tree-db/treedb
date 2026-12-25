@@ -598,8 +598,10 @@ func (*MultiStmt) stmtNode() {}
 
 // IdentExpr represents a simple or dotted identifier path (e.g. user.country or "user.country").
 type IdentExpr struct {
-	Parts       []string
-	quotedParts []bool
+	Parts          []string
+	quotedParts    []bool
+	partsBuf       [2]string
+	quotedPartsBuf [2]bool
 }
 
 func (*IdentExpr) exprNode() {}

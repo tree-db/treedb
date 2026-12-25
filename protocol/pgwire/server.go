@@ -3836,20 +3836,20 @@ func astNumParams(ast tdbsql.Stmt) int {
 	}
 }
 
-func (c *connHandler) lookupCollectionMeta(table string) (collections.CollectionMeta, bool) {
+func (c *connHandler) lookupCollectionMeta(table string) (*collections.CollectionMeta, bool) {
 	if c.srv.mgr == nil || table == "" {
-		return collections.CollectionMeta{}, false
+		return nil, false
 	}
-	col, err := c.srv.mgr.OpenCollection(table)
-	if err != nil {
-		return collections.CollectionMeta{}, false
+	meta, ok := c.srv.mgr.CachedMeta(table)
+	if !ok || meta == nil {
+		return nil, false
 	}
-	return col.Meta(), true
+	return meta, true
 }
 
 func (c *connHandler) lookupRowSchema(table string) *collections.RowSchema {
 	meta, ok := c.lookupCollectionMeta(table)
-	if !ok {
+	if !ok || meta == nil {
 		return nil
 	}
 	return meta.Options.RowSchema

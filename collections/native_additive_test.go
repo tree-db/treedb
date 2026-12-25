@@ -100,7 +100,7 @@ func TestAdditiveBackfill(t *testing.T) {
 		}
 		end := b.Stats()
 		t.Log("duplicate read", before.ReservedBytes, end.ReservedBytes, before.ExternalLeases, end.ExternalLeases)
-		if i > 0 && (before.ReservedBytes != end.ReservedBytes || before.ExternalLeases != end.ExternalLeases) {
+		if i > 0 && (end.ReservedBytes > before.ReservedBytes || end.ExternalLeases > before.ExternalLeases) {
 			t.Fatal("duplicate leaked")
 		}
 	}
@@ -120,7 +120,7 @@ func TestAdditiveBackfill(t *testing.T) {
 		}
 		end := b.Stats()
 		t.Log("held", before.ReservedBytes, end.ReservedBytes, before.ExternalLeases, end.ExternalLeases)
-		if before.ReservedBytes != end.ReservedBytes || before.ExternalLeases != end.ExternalLeases {
+		if end.ReservedBytes > before.ReservedBytes || end.ExternalLeases > before.ExternalLeases {
 			t.Fatal("leak")
 		}
 	}

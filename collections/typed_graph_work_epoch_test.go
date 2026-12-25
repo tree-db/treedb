@@ -22,19 +22,37 @@ func typedGraphTestWorkEpochLimits() typedGraphWorkEpochLimits {
 func TestTypedGraphWorkEpochRecoverableManifestBudget(t *testing.T) {
 	col, base, _, _, _, _ := openTypedGraphQualityFixture(t, 8)
 	defer base.Close()
-	roots, err := col.db.CaptureRecoverableRootSet(context.Background())
-	if err != nil {
-		t.Fatal(err)
+	const maxStaleAttempts = 5
+	for attempt := 0; attempt < maxStaleAttempts; attempt++ {
+		roots, err := col.db.CaptureRecoverableRootSet(context.Background())
+		if err != nil {
+			if errors.Is(err, backenddb.ErrRecoverableRootSetStale) && attempt+1 < maxStaleAttempts {
+				continue
+			}
+			t.Fatal(err)
+		}
+		seq, system := dbCommitSeqAndSystemRoot(col.db)
+		err = col.pinRecoverableColumnAssetSegments(context.Background(), roots, nil, ColumnAssetGCOptions{MaxManifestRecords: 1, MaxManifestBytes: 1 << 20})
+		revalErr := roots.Revalidate()
+		roots.Release()
+		if afterSeq, afterSystem := dbCommitSeqAndSystemRoot(col.db); afterSeq != seq || afterSystem != system {
+			t.Fatal("recoverable rejection changed authority")
+		}
+		if errors.Is(err, backenddb.ErrRecoverableRootSetStale) && attempt+1 < maxStaleAttempts {
+			continue
+		}
+		if !errors.Is(err, ErrColumnAssetReachabilityManifestLimit) {
+			t.Fatalf("recoverable manifest budget=%v", err)
+		}
+		if revalErr != nil {
+			if errors.Is(revalErr, backenddb.ErrRecoverableRootSetStale) && attempt+1 < maxStaleAttempts {
+				continue
+			}
+			t.Fatalf("recoverable root revalidation=%v", revalErr)
+		}
+		return
 	}
-	defer roots.Release()
-	seq, system := dbCommitSeqAndSystemRoot(col.db)
-	err = col.pinRecoverableColumnAssetSegments(context.Background(), roots, nil, ColumnAssetGCOptions{MaxManifestRecords: 1, MaxManifestBytes: 1 << 20})
-	if !errors.Is(err, ErrColumnAssetReachabilityManifestLimit) {
-		t.Fatalf("recoverable manifest budget=%v", err)
-	}
-	if afterSeq, afterSystem := dbCommitSeqAndSystemRoot(col.db); afterSeq != seq || afterSystem != system {
-		t.Fatal("recoverable rejection changed authority")
-	}
+	t.Fatalf("exhausted %d stale recoverable-root attempts", maxStaleAttempts)
 }
 
 func TestTypedGraphWorkEpochRepeatedMaintenance(t *testing.T) {

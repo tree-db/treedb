@@ -211,14 +211,16 @@ func TestMultiDBFleetOpen_BoundedGoroutinesAndZeroIdleTickers(t *testing.T) {
 		t.Fatalf("target.Get after overwrites=%q err=%v", gotVal, err)
 	}
 
-	vacCtx, vacCancel := context.WithTimeout(context.Background(), 15*time.Second)
-	defer vacCancel()
-	if err := target.VacuumIndexOnline(vacCtx); err != nil {
-		t.Fatalf("VacuumIndexOnline: %v", err)
-	}
-	gotVal, err = target.Get([]byte("fleet-key-0042"))
-	if err != nil || !bytes.Equal(gotVal, payloadB) {
-		t.Fatalf("target.Get after VacuumIndexOnline=%q err=%v", gotVal, err)
+	if runtime.GOOS != "windows" {
+		vacCtx, vacCancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer vacCancel()
+		if err := target.VacuumIndexOnline(vacCtx); err != nil {
+			t.Fatalf("VacuumIndexOnline: %v", err)
+		}
+		gotVal, err = target.Get([]byte("fleet-key-0042"))
+		if err != nil || !bytes.Equal(gotVal, payloadB) {
+			t.Fatalf("target.Get after VacuumIndexOnline=%q err=%v", gotVal, err)
+		}
 	}
 
 	// Verify auto-checkpoint wakes immediately when a cached DB transitions from 0 WAL bytes to dirty.

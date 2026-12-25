@@ -9,6 +9,7 @@ import (
 	"unsafe"
 
 	backenddb "treedb.dev/engine/db"
+	"treedb.dev/engine/page"
 	"treedb.dev/internal/commitlog"
 	"treedb.dev/internal/memtable"
 	"treedb.dev/internal/node"
@@ -130,6 +131,72 @@ func (c *nativeCommittedTemplateCache) storeHash(domain templateV1DomainCacheKey
 	}
 }
 
+// nativeExternalResizableValueAllocator is an optional fast-path interface on
+// NativeSemanticAllocator implementations (such as COWBudget-backed adapters)
+// that returns a value-type COWExternalLease supporting Resize() without heap
+// allocating a *COWExternalLease. Callers must fall back to AdmitNativeBytes(0)
+// when not implemented and must NEVER call non-resizable AcquireExternalValue(0)
+// before Resize().
+type nativeExternalResizableValueAllocator interface {
+	AcquireExternalResizableValue(bytes uint64) (memtable.COWExternalLease, error)
+}
+
+type nativeResizableTempLease struct {
+	val    memtable.COWExternalLease
+	ptr    *memtable.COWExternalLease
+	charge uint64
+	useVal bool
+}
+
+func (l *nativeResizableTempLease) acquire(alloc backenddb.NativeSemanticAllocator) error {
+	if alloc == nil {
+		return backenddb.ErrNativeSemanticUnsupported
+	}
+	if resAlloc, ok := alloc.(nativeExternalResizableValueAllocator); ok {
+		v, err := resAlloc.AcquireExternalResizableValue(0)
+		if err != nil {
+			return err
+		}
+		l.val = v
+		l.useVal = true
+		return nil
+	}
+	p, err := alloc.AdmitNativeBytes(0)
+	if err != nil {
+		return err
+	}
+	l.ptr = p
+	return nil
+}
+
+func (l *nativeResizableTempLease) admit(n uint64) error {
+	if n > ^uint64(0)-l.charge {
+		return memtable.ErrCOWCapacity
+	}
+	next := l.charge + n
+	var err error
+	if l.useVal {
+		err = l.val.Resize(next)
+	} else {
+		err = l.ptr.Resize(next)
+	}
+	if err != nil {
+		return err
+	}
+	l.charge = next
+	return nil
+}
+
+func (l *nativeResizableTempLease) close() {
+	if l.useVal {
+		l.val.Close()
+		l.useVal = false
+	} else if l.ptr != nil {
+		l.ptr.Close()
+		l.ptr = nil
+	}
+}
+
 // This resolver binds to its caller's exact captured templates domain; misses
 // spend that same operation's admission and immutable committed templates may
 // be reused from globalNativeCommittedTemplateCache while preserving exact
@@ -138,6 +205,8 @@ func (c *nativeCommittedTemplateCache) storeHash(domain templateV1DomainCacheKey
 type nativeTemplateResolver struct {
 	read           func([]byte) ([]byte, error)
 	admit          func(uint64) error
+	probe          *NativeJSONRead
+	tempLease      *nativeResizableTempLease
 	txn            *NativeJSONTxn
 	binding        *nativeJSONTxnBinding
 	domainKey      templateV1DomainCacheKey
@@ -146,6 +215,43 @@ type nativeTemplateResolver struct {
 	localIDCount   int
 	localByHash    [4]*templateV1Template
 	localHashCount int
+}
+
+func (r *nativeTemplateResolver) admitBytes(n uint64) error {
+	if r.admit != nil {
+		return r.admit(n)
+	}
+	if r.tempLease != nil {
+		return r.tempLease.admit(n)
+	}
+	if r.txn != nil && r.binding != nil {
+		return r.txn.admitStage(r.binding, n)
+	}
+	return nil
+}
+
+func (r *nativeTemplateResolver) readKey(key []byte) ([]byte, *memtable.COWExternalLease, error) {
+	if r.read != nil {
+		raw, err := r.read(key)
+		return raw, nil, err
+	}
+	if r.txn != nil && r.binding != nil {
+		namespace := r.binding.namespace()
+		namespace.Domain = 2
+		if err := r.txn.trackDependency(namespace, txnhistory.PointEffect, key, nil); err != nil {
+			return nil, nil, err
+		}
+		raw, err := r.binding.probe.templateValue(key, r.admitBytes)
+		return raw, nil, err
+	}
+	if r.probe != nil {
+		if r.tempLease != nil {
+			return r.probe.templateValueWithTempLease(key, r.tempLease)
+		}
+		raw, err := r.probe.templateValue(key, r.admit)
+		return raw, nil, err
+	}
+	return nil, nil, errTemplateV1MissingResolver
 }
 
 func (r *nativeTemplateResolver) findLocalByID(id uint64) *templateV1Template {
@@ -404,13 +510,16 @@ func (r *nativeTemplateResolver) lookupTemplateV1(id uint64) (*templateV1Templat
 			return tpl, nil
 		}
 	}
-	if err := r.admit(memtable.COWAllocationCharge(12)); err != nil {
+	if err := r.admitBytes(memtable.COWAllocationCharge(12)); err != nil {
 		return nil, err
 	}
 	var keyBuf [1 + binary.MaxVarintLen64]byte
 	keyBuf[0] = 0x02
 	n := binary.PutUvarint(keyBuf[1:], id)
-	raw, err := r.read(keyBuf[:1+n])
+	raw, ptrLease, err := r.readKey(keyBuf[:1+n])
+	if ptrLease != nil {
+		defer ptrLease.Close()
+	}
 	if errors.Is(err, tree.ErrKeyNotFound) {
 		return nil, errTemplateV1TemplateNotFound
 	}
@@ -421,7 +530,7 @@ func (r *nativeTemplateResolver) lookupTemplateV1(id uint64) (*templateV1Templat
 	if err != nil {
 		return nil, err
 	}
-	if err = r.admit(amount); err != nil {
+	if err = r.admitBytes(amount); err != nil {
 		return nil, err
 	}
 	record, err := parseTemplateV1RecordWithID(id, raw)
@@ -457,13 +566,16 @@ func (r *nativeTemplateResolver) lookupTemplateV1ByHash(hash [32]byte) (*templat
 			return tpl, nil
 		}
 	}
-	if err := r.admit(memtable.COWAllocationCharge(33)); err != nil {
+	if err := r.admitBytes(memtable.COWAllocationCharge(33)); err != nil {
 		return nil, err
 	}
 	var hashKeyBuf [1 + 32]byte
 	hashKeyBuf[0] = 0x01
 	copy(hashKeyBuf[1:], hash[:])
-	raw, err := r.read(hashKeyBuf[:])
+	raw, ptrLease, err := r.readKey(hashKeyBuf[:])
+	if ptrLease != nil {
+		defer ptrLease.Close()
+	}
 	if errors.Is(err, tree.ErrKeyNotFound) {
 		return nil, errTemplateV1TemplateNotFound
 	}
@@ -488,10 +600,13 @@ func (r *nativeTemplateResolver) lookupTemplateV1ByHash(hash [32]byte) (*templat
 	return tpl, nil
 }
 func (r *nativeTemplateResolver) nextTemplateV1ID() (uint64, error) {
-	if err := r.admit(memtable.COWAllocationCharge(2)); err != nil {
+	if err := r.admitBytes(memtable.COWAllocationCharge(2)); err != nil {
 		return 0, err
 	}
-	raw, err := r.read(templateV1NextIDKey())
+	raw, ptrLease, err := r.readKey(templateV1NextIDKey())
+	if ptrLease != nil {
+		defer ptrLease.Close()
+	}
 	if errors.Is(err, tree.ErrKeyNotFound) {
 		return 1, nil
 	}
@@ -541,37 +656,89 @@ func (r *NativeJSONRead) templateValue(key []byte, admit func(uint64) error) ([]
 	}
 	return bytes.Clone(entry.Value), nil
 }
+func (r *NativeJSONRead) templateValueWithTempLease(key []byte, lease *nativeResizableTempLease) ([]byte, *memtable.COWExternalLease, error) {
+	if r.collection == nil {
+		return nil, nil, errTemplateV1MissingTemplateRoot
+	}
+	domain, ok := r.collection.domains.Get("templates")
+	if !ok {
+		return nil, nil, tree.ErrKeyNotFound
+	}
+	if domain == nil || domain.refs.Load() <= 0 {
+		return nil, nil, backenddb.ErrNativeSemanticUnsupported
+	}
+	td := nativeDomainRead{domain: domain, hasBase: domain.baseRoot != 0}
+	entry, resolved, err := td.memoryEntry(key)
+	if !resolved {
+		td, err = newNativeDomainRead(domain, r.capture.Snapshot())
+		if err != nil {
+			return nil, nil, err
+		}
+		scratch, scratchErr := r.physicalScratch()
+		if scratchErr != nil {
+			return nil, nil, scratchErr
+		}
+		entry, err = td.baseEntry(key, scratch, r.readLeaf)
+	}
+	if err != nil {
+		return nil, nil, err
+	}
+	if entry.Flags&node.FlagTombstone != 0 {
+		return nil, nil, tree.ErrKeyNotFound
+	}
+	if entry.Flags&node.FlagPointer != 0 {
+		return r.readTemplateValuePointer(entry.ValuePtr)
+	}
+	if err = lease.admit(memtable.COWAllocationCharge(uint64(len(entry.Value)))); err != nil {
+		return nil, nil, err
+	}
+	return bytes.Clone(entry.Value), nil, nil
+}
+
+func (r *NativeJSONRead) readTemplateValuePointer(ptr page.ValuePtr) ([]byte, *memtable.COWExternalLease, error) {
+	ptrLease, err := r.capture.NativeAllocator().AdmitNativeBytes(0)
+	if err != nil {
+		return nil, nil, err
+	}
+	var charge uint64
+	val, err := r.readValue(ptr, func(n uint64) error {
+		if n > ^uint64(0)-charge {
+			return memtable.ErrCOWCapacity
+		}
+		if err := ptrLease.Resize(charge + n); err != nil {
+			return err
+		}
+		charge += n
+		return nil
+	})
+	if err != nil {
+		ptrLease.Close()
+		return nil, nil, err
+	}
+	return val, ptrLease, nil
+}
+
 func (r *NativeJSONRead) templateResolver(admit func(uint64) error) templateV1Resolver {
-	return &nativeTemplateResolver{read: func(key []byte) ([]byte, error) { return r.templateValue(key, admit) }, admit: admit}
+	return &nativeTemplateResolver{probe: r, admit: admit}
 }
 func (t *NativeJSONTxn) templateOptions(g *nativeJSONTxnBinding, opts collectionOptions) (collectionOptions, error) {
 	if normalizedDocumentFormat(opts.documentFormat) != DocumentFormatTemplateV1 {
 		return opts, nil
 	}
 	if g.templates == nil {
-		// The resolver and its read/admit closures (including the synchronous
-		// nested read admission closure) belong to this same stage. Each closure
-		// carries only its entry address and the original transaction/binding.
+		// The resolver belongs to this same stage; readKey/admitBytes dispatch
+		// directly through txn/binding without allocating up-front read/admit
+		// closures (only a rare cold cache miss creates a single method value).
 		environment := uint64(unsafe.Sizeof(struct {
-			entry   uintptr
-			txn     *NativeJSONTxn
-			binding *nativeJSONTxnBinding
+			entry    uintptr
+			resolver *nativeTemplateResolver
 		}{}))
-		charge := memtable.COWAllocationCharge(uint64(unsafe.Sizeof(nativeTemplateResolver{}))) + 3*memtable.COWAllocationCharge(environment)
+		charge := memtable.COWAllocationCharge(uint64(unsafe.Sizeof(nativeTemplateResolver{}))) + memtable.COWAllocationCharge(environment)
 		if err := t.admitStage(g, charge); err != nil {
 			return opts, err
 		}
 		domainKey, hasDomainKey := nativeTemplateDomainCacheKey(g)
 		g.templates = &nativeTemplateResolver{
-			read: func(key []byte) ([]byte, error) {
-				namespace := g.namespace()
-				namespace.Domain = 2
-				if err := t.trackDependency(namespace, txnhistory.PointEffect, key, nil); err != nil {
-					return nil, err
-				}
-				return g.probe.templateValue(key, func(n uint64) error { return t.admitStage(g, n) })
-			},
-			admit:        func(n uint64) error { return t.admitStage(g, n) },
 			txn:          t,
 			binding:      g,
 			domainKey:    domainKey,
@@ -614,7 +781,7 @@ func (t *NativeJSONTxn) prepareTemplateDocuments(g *nativeJSONTxnBinding, docume
 		return nil, opts, err
 	}
 	if len(records) > 0 {
-		if err = admitNativeInsertArray(len(g.templateRecords)+len(records), uint64(unsafe.Sizeof(templateV1Record{})), func(n uint64) error { return t.admitStage(g, n) }); err != nil {
+		if err = admitNativeInsertArray(len(g.templateRecords)+len(records), uint64(unsafe.Sizeof(templateV1Record{})), admit); err != nil {
 			return nil, opts, err
 		}
 		all := make([]templateV1Record, len(g.templateRecords)+len(records))
@@ -623,7 +790,7 @@ func (t *NativeJSONTxn) prepareTemplateDocuments(g *nativeJSONTxnBinding, docume
 		g.templateRecords = all
 	}
 	if len(learned) > 0 {
-		if err = admitNativeInsertArray(len(g.templateLearned)+len(learned), uint64(unsafe.Sizeof(templateV1LearnedTemplate{})), func(n uint64) error { return t.admitStage(g, n) }); err != nil {
+		if err = admitNativeInsertArray(len(g.templateLearned)+len(learned), uint64(unsafe.Sizeof(templateV1LearnedTemplate{})), admit); err != nil {
 			return nil, opts, err
 		}
 		ids := make([]templateV1LearnedTemplate, len(g.templateLearned)+len(learned))
@@ -727,15 +894,107 @@ func nativeTemplateRetainedCharge(tpl *templateV1Template) uint64 {
 // cache, falling back to the captured templates domain on miss and caching the
 // parsed template under r.templateCacheLease. Caller must hold r.mu.
 func (r *NativeJSONRead) cachedTemplateV1Locked(id uint64, admit func(uint64) error) (*templateV1Template, error) {
-	if r.templateCache != nil {
-		if tpl, ok := r.templateCache[id]; ok {
-			return tpl, nil
-		}
+	tpl, _, err := r.cachedTemplateV1WithLeaseLocked(id, admit, nil)
+	return tpl, err
+}
+
+func (r *NativeJSONRead) readTemplateV1WithTempLeaseLocked(id uint64, lease *nativeResizableTempLease) (*templateV1Template, error) {
+	if err := lease.admit(memtable.COWAllocationCharge(12)); err != nil {
+		return nil, err
 	}
-	base := r.templateResolver(admit)
-	tpl, err := base.lookupTemplateV1(id)
+	var keyBuf [1 + binary.MaxVarintLen64]byte
+	keyBuf[0] = 0x02
+	n := binary.PutUvarint(keyBuf[1:], id)
+	raw, ptrLease, err := r.templateValueWithTempLease(keyBuf[:1+n], lease)
+	if ptrLease != nil {
+		defer ptrLease.Close()
+	}
+	if errors.Is(err, tree.ErrKeyNotFound) {
+		return nil, errTemplateV1TemplateNotFound
+	}
 	if err != nil {
 		return nil, err
+	}
+	amount, err := nativeTemplateRecordParseCharge(len(raw))
+	if err != nil {
+		return nil, err
+	}
+	if err = lease.admit(amount); err != nil {
+		return nil, err
+	}
+	record, err := parseTemplateV1RecordWithID(id, raw)
+	if err != nil {
+		return nil, err
+	}
+	return record.tpl, nil
+}
+
+func (r *NativeJSONRead) readTemplateV1ByHashWithTempLeaseLocked(hash [32]byte, lease *nativeResizableTempLease) (*templateV1Template, error) {
+	if err := lease.admit(memtable.COWAllocationCharge(33)); err != nil {
+		return nil, err
+	}
+	var hashKeyBuf [1 + 32]byte
+	hashKeyBuf[0] = 0x01
+	copy(hashKeyBuf[1:], hash[:])
+	raw, ptrLease, err := r.templateValueWithTempLease(hashKeyBuf[:], lease)
+	if ptrLease != nil {
+		defer ptrLease.Close()
+	}
+	if errors.Is(err, tree.ErrKeyNotFound) {
+		return nil, errTemplateV1TemplateNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	id, err := decodeTemplateV1ID(raw)
+	if err != nil {
+		return nil, err
+	}
+	tpl, err := r.readTemplateV1WithTempLeaseLocked(id, lease)
+	if err != nil {
+		return nil, err
+	}
+	if tpl.hash != hash {
+		return nil, errors.New("collections: template-v1 template hash mismatch")
+	}
+	return tpl, nil
+}
+
+func (r *NativeJSONRead) readNextTemplateV1IDWithTempLeaseLocked(lease *nativeResizableTempLease) (uint64, error) {
+	if err := lease.admit(memtable.COWAllocationCharge(2)); err != nil {
+		return 0, err
+	}
+	raw, ptrLease, err := r.templateValueWithTempLease(templateV1NextIDKey(), lease)
+	if ptrLease != nil {
+		defer ptrLease.Close()
+	}
+	if errors.Is(err, tree.ErrKeyNotFound) {
+		return 1, nil
+	}
+	if err != nil {
+		return 0, err
+	}
+	return decodeTemplateV1ID(raw)
+}
+
+func (r *NativeJSONRead) cachedTemplateV1WithLeaseLocked(id uint64, admit func(uint64) error, tempLease *nativeResizableTempLease) (*templateV1Template, bool, error) {
+	if r.templateCache != nil {
+		if tpl, ok := r.templateCache[id]; ok {
+			return tpl, true, nil
+		}
+	}
+	var (
+		tpl *templateV1Template
+		err error
+	)
+	if tempLease != nil {
+		tpl, err = r.readTemplateV1WithTempLeaseLocked(id, tempLease)
+	} else {
+		base := nativeTemplateResolver{probe: r, admit: admit}
+		tpl, err = base.lookupTemplateV1(id)
+	}
+	if err != nil {
+		return nil, false, err
 	}
 	entryCharge := nativeTemplateRetainedCharge(tpl)
 	if r.templateCache == nil {
@@ -747,8 +1006,9 @@ func (r *NativeJSONRead) cachedTemplateV1Locked(id uint64, admit func(uint64) er
 			r.templateCacheRetainedBytes = initCharge
 			r.templateCache = make(map[uint64]*templateV1Template, 8)
 			r.templateCache[id] = tpl
+			return tpl, true, nil
 		}
-		return tpl, nil
+		return tpl, false, nil
 	}
 	if entryCharge <= ^uint64(0)-r.templateCacheBytes && entryCharge <= ^uint64(0)-r.templateCacheRetainedBytes {
 		newTotal := r.templateCacheBytes + entryCharge
@@ -756,43 +1016,38 @@ func (r *NativeJSONRead) cachedTemplateV1Locked(id uint64, admit func(uint64) er
 			r.templateCacheBytes = newTotal
 			r.templateCacheRetainedBytes += entryCharge
 			r.templateCache[id] = tpl
+			return tpl, true, nil
 		}
 	}
-	return tpl, nil
+	return tpl, false, nil
 }
 
 // lookupTemplateV1 resolves an immutable template definition from this capture,
 // reusing the per-capture templateCache on repeated calls.
 func (r *NativeJSONRead) lookupTemplateV1(id uint64) (*templateV1Template, error) {
+	tpl, _, err := r.lookupTemplateV1Cached(id)
+	return tpl, err
+}
+
+func (r *NativeJSONRead) lookupTemplateV1Cached(id uint64) (*templateV1Template, bool, error) {
 	r.mu.Lock()
 	if r.capture == nil || r.closing || r.failure != nil {
 		r.mu.Unlock()
-		return nil, backenddb.ErrClosed
+		return nil, false, backenddb.ErrClosed
 	}
 	if r.templateCache != nil {
 		if tpl, ok := r.templateCache[id]; ok {
 			r.mu.Unlock()
-			return tpl, nil
+			return tpl, true, nil
 		}
 	}
 	defer r.mu.Unlock()
-	lease, err := r.capture.NativeAllocator().AdmitNativeBytes(0)
-	if err != nil {
-		return nil, err
+	var lease nativeResizableTempLease
+	if err := lease.acquire(r.capture.NativeAllocator()); err != nil {
+		return nil, false, err
 	}
-	var charge uint64
-	admit := func(n uint64) error {
-		if n > ^uint64(0)-charge {
-			return memtable.ErrCOWCapacity
-		}
-		if err := lease.Resize(charge + n); err != nil {
-			return err
-		}
-		charge += n
-		return nil
-	}
-	defer lease.Close()
-	return r.cachedTemplateV1Locked(id, admit)
+	defer lease.close()
+	return r.cachedTemplateV1WithLeaseLocked(id, nil, &lease)
 }
 
 // The materializer retains the original exact read capture and caches immutable
@@ -921,38 +1176,25 @@ func (r *NativeJSONRead) templateJSONAppend(dst, document []byte) (out []byte, r
 			}
 		}
 	}
-	lease, err := r.capture.NativeAllocator().AdmitNativeBytes(0)
-	if err != nil {
+	var lease nativeResizableTempLease
+	if err := lease.acquire(r.capture.NativeAllocator()); err != nil {
 		return nil, err
 	}
-	var charge uint64
-	admit := func(n uint64) error {
-		if n > ^uint64(0)-charge {
-			return memtable.ErrCOWCapacity
-		}
-		if err := lease.Resize(charge + n); err != nil {
-			return err
-		}
-		charge += n
-		return nil
-	}
+	defer lease.close()
 	// Every encoded value consumes a source byte. Keep the bounded admission
 	// envelope intact while streaming directly into dst.
 	amount, err := nativeTemplateMaterializationCharge(uint64(len(document)))
 	if err != nil {
-		lease.Close()
 		return nil, err
 	}
-	if err = admit(amount); err != nil {
-		lease.Close()
+	if err = lease.admit(amount); err != nil {
 		return nil, err
 	}
 	if dst == nil {
 		dst = make([]byte, 0, len(document)*2+32)
 	}
-	wrapped := &nativeCachedTemplateResolver{read: r, admit: admit}
-	defer func() { wrapped = nil; lease.Close() }()
-	return appendTemplateV1StoredDocumentJSON(dst, document, wrapped)
+	wrapped := nativeCachedTemplateResolver{read: r, admit: lease.admit}
+	return appendTemplateV1StoredDocumentJSON(dst, document, &wrapped)
 }
 
 func (r *NativeJSONRead) templateJSONProjected(document []byte, projection *documentProjection, stats *DocumentMaterializationStats) (out []byte, resultErr error) {
@@ -961,34 +1203,21 @@ func (r *NativeJSONRead) templateJSONProjected(document []byte, projection *docu
 	if r.capture == nil || r.closing || r.failure != nil {
 		return nil, backenddb.ErrClosed
 	}
-	lease, err := r.capture.NativeAllocator().AdmitNativeBytes(0)
-	if err != nil {
+	var lease nativeResizableTempLease
+	if err := lease.acquire(r.capture.NativeAllocator()); err != nil {
 		return nil, err
 	}
-	var charge uint64
-	admit := func(n uint64) error {
-		if n > ^uint64(0)-charge {
-			return memtable.ErrCOWCapacity
-		}
-		if err := lease.Resize(charge + n); err != nil {
-			return err
-		}
-		charge += n
-		return nil
-	}
+	defer lease.close()
 	amount, err := nativeTemplateMaterializationCharge(uint64(len(document)))
 	if err != nil {
-		lease.Close()
 		return nil, err
 	}
-	if err = admit(amount); err != nil {
-		lease.Close()
+	if err = lease.admit(amount); err != nil {
 		return nil, err
 	}
 	dst := make([]byte, 0, len(document)*2+32)
-	wrapped := &nativeCachedTemplateResolver{read: r, admit: admit}
-	defer func() { wrapped = nil; lease.Close() }()
-	return appendTemplateV1StoredDocumentJSONProjected(dst, document, wrapped, projection, stats)
+	wrapped := nativeCachedTemplateResolver{read: r, admit: lease.admit}
+	return appendTemplateV1StoredDocumentJSONProjected(dst, document, &wrapped, projection, stats)
 }
 
 // External deterministic TD1D references contain a canonical 32-byte hash,

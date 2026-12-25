@@ -367,6 +367,15 @@ func (l *columnPublishPlanLease) releaseActiveBuildLocked() {
 	}
 }
 
+func (l *columnPublishPlanLease) releaseActiveBuildOnExit() {
+	if l == nil {
+		return
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.releaseActiveBuildLocked()
+}
+
 func (l *columnPublishPlanLease) closeProtectionLeasesLocked() error {
 	l.releaseActiveBuildLocked()
 	var errs []error

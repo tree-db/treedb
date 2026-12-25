@@ -316,6 +316,7 @@ type typedStorageManifestSummary struct {
 	liveParts              int
 	liveRows               int
 	partCompactionNeeded   bool
+	assetNamespace         string
 }
 
 func (c *Collection) inspectTypedStorageManifestSummary(ctx context.Context) (typedStorageManifestSummary, error) {
@@ -412,6 +413,7 @@ func (c *Collection) inspectTypedStorageManifestSummary(ctx context.Context) (ty
 		liveParts:              liveParts,
 		liveRows:               manifest.RowCount,
 		partCompactionNeeded:   partCompactionNeeded,
+		assetNamespace:         cfg.AssetManager.Namespace,
 	}, nil
 }
 
@@ -439,15 +441,20 @@ func (c *Collection) planTypedStorageCompaction(ctx context.Context) (TypedStora
 		gcHasPinned bool
 	)
 	rootDir := c.db.ColumnAssetRootDir()
-	assetNamespace := c.columnAssetNamespace()
+	assetNamespace := summary.assetNamespace
+	if assetNamespace == "" {
+		assetNamespace = c.columnAssetNamespace()
+	}
 	const maxStaleDryPlanRetries = 2
 	for attempt := 0; attempt <= maxStaleDryPlanRetries; attempt++ {
+		seqBefore := columnAssetActiveBuildsSeq.Load()
 		activeBefore := activeColumnAssetBuildCount(rootDir, assetNamespace)
 		gcDry, err = c.ColumnAssetGC(ctx, ColumnAssetGCOptions{DryRun: true})
 		if err != nil {
 			return stats, err
 		}
 		activeAfter := activeColumnAssetBuildCount(rootDir, assetNamespace)
+		seqAfter := columnAssetActiveBuildsSeq.Load()
 		if gcDry.SegmentsEligible == 0 && gcDry.BytesEligible == 0 {
 			gcDryStale = false
 			gcHasPinned = false
@@ -473,6 +480,13 @@ func (c *Collection) planTypedStorageCompaction(ctx context.Context) (TypedStora
 			gcDryStale = false
 			gcHasPinned = pinned
 			break
+		}
+		if seqBefore != seqAfter {
+			// A column-asset build started and exited (e.g. aborted and cleaned
+			// up) inside the dry-run scan window without advancing CommitSeq.
+			// Re-plan instead of reporting a phantom transient candidate.
+			gcDryStale = true
+			continue
 		}
 		gcDryStale = false
 		gcHasPinned = false
@@ -528,6 +542,7 @@ type columnAssetActiveBuildKey struct {
 
 var (
 	columnAssetActiveBuildsTotal atomic.Int64
+	columnAssetActiveBuildsSeq   atomic.Uint64
 	columnAssetActiveBuildsMu    sync.Mutex
 	columnAssetActiveBuilds      = make(map[columnAssetActiveBuildKey]int)
 )
@@ -540,6 +555,7 @@ func enterActiveColumnAssetBuild(rootDir, namespace string) func() {
 	columnAssetActiveBuildsMu.Lock()
 	columnAssetActiveBuilds[key]++
 	columnAssetActiveBuildsTotal.Add(1)
+	columnAssetActiveBuildsSeq.Add(1)
 	columnAssetActiveBuildsMu.Unlock()
 	var once sync.Once
 	return func() {

@@ -293,6 +293,9 @@ func (c *Collection) publishRootDeltaGroupMaybeColumn(ordered []backenddb.Ordere
 	}
 	var plan ColumnPublishPlan
 	var planLease *columnPublishPlanLease
+	defer func() {
+		planLease.releaseActiveBuildOnExit()
+	}()
 	var updatedMeta CollectionMeta
 	var newSystemRoot uint64
 	var rootIDs []uint64
@@ -591,6 +594,9 @@ func (c *Collection) publishRootDeltaBatchGroupMaybeColumn(ordered []backenddb.O
 	}
 	var plan ColumnPublishPlan
 	var planLease *columnPublishPlanLease
+	defer func() {
+		planLease.releaseActiveBuildOnExit()
+	}()
 	var updatedMeta CollectionMeta
 	var cleanupColumnDelta func()
 	buildColumnDelta := func(ctx backenddb.CommandWALPublishContext) ([]backenddb.OrderedRootDeltaBatchPublishInput, error) {
@@ -1426,12 +1432,12 @@ func (c *Collection) prepareColumnPublishPlanLease(input columnWritePublishInput
 		return nil, err
 	}
 	lease.releaseActiveBuild = releaseActiveBuild
-	releaseBuildOnErr = false
 	if input.catalog != nil {
 		if err := c.bindTypedGraphBasePlanClosure(lease, input.catalog.typedGraphBase); err != nil {
 			return nil, errors.Join(err, lease.Abandon())
 		}
 	}
+	releaseBuildOnErr = false
 	return lease, nil
 }
 

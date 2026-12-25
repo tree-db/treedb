@@ -26,10 +26,29 @@ func TestActiveColumnAssetBuildTrackerIsolationAndIdempotentRelease(t *testing.T
 		t.Fatalf("expected nil release for empty namespace")
 	}
 
+	seqStart := columnAssetActiveBuildsSeq.Load()
 	rel1 := enterActiveColumnAssetBuild(rootA+string(os.PathSeparator), "ns-1")
 	rel2 := enterActiveColumnAssetBuild(filepath.Join(rootA, "."), "ns-1")
 	relOtherNS := enterActiveColumnAssetBuild(rootA, "ns-2")
 	relOtherRoot := enterActiveColumnAssetBuild(rootB, "ns-1")
+	if got := columnAssetActiveBuildsSeq.Load(); got < seqStart+4 {
+		t.Fatalf("active build seq=%d want >= %d", got, seqStart+4)
+	}
+
+	// Verify panic-safe lease exit helper releases active build exactly once.
+	var nilLease *columnPublishPlanLease
+	nilLease.releaseActiveBuildOnExit()
+	lease := &columnPublishPlanLease{
+		releaseActiveBuild: enterActiveColumnAssetBuild(rootA, "ns-lease"),
+	}
+	if got := activeColumnAssetBuildCount(rootA, "ns-lease"); got != 1 {
+		t.Fatalf("rootA/ns-lease count=%d want 1", got)
+	}
+	lease.releaseActiveBuildOnExit()
+	lease.releaseActiveBuildOnExit()
+	if got := activeColumnAssetBuildCount(rootA, "ns-lease"); got != 0 {
+		t.Fatalf("rootA/ns-lease count after exit=%d want 0", got)
+	}
 
 	if got := activeColumnAssetBuildCount(rootA, "ns-1"); got != 2 {
 		t.Fatalf("rootA/ns-1 count=%d want 2", got)

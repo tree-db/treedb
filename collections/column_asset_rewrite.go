@@ -275,6 +275,11 @@ func (c *Collection) columnAssetRewrite(ctx context.Context, opts columnAssetRew
 		stats.Plan = columnAssetRewritePlanForDetail(stats.Plan, opts.Detailed)
 		return stats, err
 	}
+	if state.cfg.AssetManager != nil && c.db != nil {
+		if releaseBuild := enterActiveColumnAssetBuild(c.db.ColumnAssetRootDir(), state.cfg.AssetManager.Namespace); releaseBuild != nil {
+			defer releaseBuild()
+		}
+	}
 	remap, err := c.copyColumnAssetRewriteRefs(ctx, state.cfg, refs)
 	if err != nil {
 		stats.Plan = columnAssetRewritePlanForDetail(stats.Plan, opts.Detailed)

@@ -42,6 +42,9 @@ func (c *Collection) nativeColumnStoreCompact(ctx context.Context, options Colum
 		options.AutoCodecProfile = canonicalProfile
 	}
 	defer c.beginBackgroundIndexVacuumDeferral()()
+	if releaseBuild := c.enterActiveColumnAssetBuild(); releaseBuild != nil {
+		defer releaseBuild()
+	}
 	operation := &nativeColumnCompaction{collection: c, ctx: ctx, options: options}
 	err := c.nativeJSON.db.CompactNativeColumnStore(ctx, operation)
 	if err != nil {

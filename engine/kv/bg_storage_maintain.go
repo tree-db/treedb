@@ -34,11 +34,13 @@ const (
 	defaultBgCompactMaxBacklogDeferAge                      = 2 * time.Minute
 	defaultBgCompactBacklogRetryInterval                    = 30 * time.Second
 	defaultBgCompactWriteKickBytes                          = 32 << 20
+	defaultBgCompactWriteKickMaxBytes                       = 256 << 20
 	defaultBgCompactWriteQuietWindow                        = 5 * time.Second
 	defaultBgCompactWriteKickMaxWait                        = 30 * time.Second
 	defaultBgCompactBackoffBase                             = 10 * time.Minute
 	defaultBgCompactBackoffMax                              = 4 * time.Hour
 	defaultBgCompactBackoffResetWriteBytes                  = 64 << 20
+	defaultBgCompactBackoffResetMaxWriteBytes               = 512 << 20
 	defaultBgCompactMinProgressFloorBytes                   = 64 << 10
 	defaultBgCompactMinProgressBytes                        = 2 << 20
 	defaultBgCompactAutonomousLeafPackMaxPasses             = 4
@@ -216,7 +218,38 @@ type bgStorageMaintainWorker struct {
 	backoffUntilUnix       atomic.Int64
 	lastBloatRatioMilli    atomic.Uint64
 	lastReclaimableBytes   atomic.Int64
+	lastTotalBytes         atomic.Int64
 	staleAuditStreak       atomic.Uint64
+}
+
+func (w *bgStorageMaintainWorker) effectiveWriteKickBytes() uint64 {
+	thresh := uint64(defaultBgCompactWriteKickBytes)
+	if w != nil {
+		if total := w.lastTotalBytes.Load(); total > 0 {
+			if scaled := uint64(total) / 64; scaled > thresh {
+				thresh = scaled
+			}
+		}
+	}
+	if thresh > defaultBgCompactWriteKickMaxBytes {
+		thresh = defaultBgCompactWriteKickMaxBytes
+	}
+	return thresh
+}
+
+func (w *bgStorageMaintainWorker) effectiveBackoffResetWriteBytes() uint64 {
+	thresh := uint64(defaultBgCompactBackoffResetWriteBytes)
+	if w != nil {
+		if total := w.lastTotalBytes.Load(); total > 0 {
+			if scaled := uint64(total) / 32; scaled > thresh {
+				thresh = scaled
+			}
+		}
+	}
+	if thresh > defaultBgCompactBackoffResetMaxWriteBytes {
+		thresh = defaultBgCompactBackoffResetMaxWriteBytes
+	}
+	return thresh
 }
 
 func saturatingAddInt64(a, b int64) int64 {
@@ -558,7 +591,7 @@ func (w *bgStorageMaintainWorker) noteWriteActivity(deltaBytes int64, alwaysFore
 		needRearm = true
 	}
 	if !w.backoffUntil.IsZero() && now.Before(w.backoffUntil) {
-		if curFgBytes >= w.backoffStartFgBytes && curFgBytes-w.backoffStartFgBytes >= defaultBgCompactBackoffResetWriteBytes {
+		if curFgBytes >= w.backoffStartFgBytes && curFgBytes-w.backoffStartFgBytes >= w.effectiveBackoffResetWriteBytes() {
 			w.noProgressStreak = 0
 			w.backoffUntil = time.Time{}
 			w.noProgressStreakAtomic.Store(0)
@@ -570,7 +603,7 @@ func (w *bgStorageMaintainWorker) noteWriteActivity(deltaBytes int64, alwaysFore
 	}
 	thresh := w.writeKickThresholdBytes
 	if thresh == 0 {
-		thresh = defaultBgCompactWriteKickBytes
+		thresh = w.effectiveWriteKickBytes()
 	}
 	if curFgBytes >= w.lastWriteKickFgBytes && curFgBytes-w.lastWriteKickFgBytes >= thresh {
 		if backend != nil && backend.BulkIngestActive() {
@@ -731,9 +764,9 @@ func (w *bgStorageMaintainWorker) recordAutonomousBackoffLocked(now time.Time, b
 	w.collectionPlanRetried = false
 	w.coreDebtSupersessionRetried = false
 	w.leafRetryArmed = false
-	// If >= 64 MiB of foreground writes arrived concurrently during this pass,
+	// If enough foreground writes arrived concurrently during this pass,
 	// preserve beforeFgBytes as the baseline so the burst is not swallowed.
-	if afterFgBytes >= beforeFgBytes && afterFgBytes-beforeFgBytes >= defaultBgCompactBackoffResetWriteBytes {
+	if afterFgBytes >= beforeFgBytes && afterFgBytes-beforeFgBytes >= w.effectiveBackoffResetWriteBytes() {
 		w.lastWriteKickFgBytes = beforeFgBytes
 		w.noProgressStreak = 0
 		w.backoffUntil = time.Time{}
@@ -1011,7 +1044,7 @@ func (w *bgStorageMaintainWorker) precheckAutonomousAdmission(runCtx context.Con
 
 	w.stateMu.Lock()
 	if !w.backoffUntil.IsZero() && now.Before(w.backoffUntil) {
-		if beforeFgBytes >= w.backoffStartFgBytes && beforeFgBytes-w.backoffStartFgBytes >= defaultBgCompactBackoffResetWriteBytes {
+		if beforeFgBytes >= w.backoffStartFgBytes && beforeFgBytes-w.backoffStartFgBytes >= w.effectiveBackoffResetWriteBytes() {
 			w.noProgressStreak = 0
 			w.backoffUntil = time.Time{}
 			w.noProgressStreakAtomic.Store(0)
@@ -1137,7 +1170,7 @@ func (w *bgStorageMaintainWorker) runOnceUnderLocks(runCtx context.Context, db *
 	if autonomous {
 		w.stateMu.Lock()
 		if !w.backoffUntil.IsZero() && now.Before(w.backoffUntil) {
-			if beforeFgBytes >= w.backoffStartFgBytes && beforeFgBytes-w.backoffStartFgBytes >= defaultBgCompactBackoffResetWriteBytes {
+			if beforeFgBytes >= w.backoffStartFgBytes && beforeFgBytes-w.backoffStartFgBytes >= w.effectiveBackoffResetWriteBytes() {
 				w.noProgressStreak = 0
 				w.backoffUntil = time.Time{}
 				w.noProgressStreakAtomic.Store(0)
@@ -1327,6 +1360,9 @@ func (w *bgStorageMaintainWorker) runOnceUnderLocks(runCtx context.Context, db *
 	}
 
 	assessment := assessBgStorageDebt(corePlan, hookPlan)
+	if assessment.totalBytes > 0 {
+		w.lastTotalBytes.Store(assessment.totalBytes)
+	}
 	w.lastBand.Store(int32(assessment.band))
 	w.lastBloatRatioMilli.Store(uint64(math.Round(assessment.bloatRatio * 1000)))
 	w.lastReclaimableBytes.Store(assessment.reclaimableBytes)
@@ -1700,7 +1736,15 @@ func (w *bgStorageMaintainWorker) runOnceUnderLocks(runCtx context.Context, db *
 				// pass's net debt reduction below minProgress. Credit it as progress
 				// so continuous writers do not stall in 10m backoff mid-convergence,
 				// while quiescent or zero-work irreducible debt still backs off.
-				activeWriteDilution := coreDidWork && afterFgBytes > beforeFgBytes
+				// However, if a planned value-log rewrite aborted for segment-count
+				// reduction with zero copied records and did not shrink rewrite
+				// segments, do not let an unrelated tiny pack/GC + concurrent write
+				// reset backoff forever for the stuck rewrite.
+				stuckRewriteAborted := coreStats.ValueLogRewrite.SegmentCountReductionAborted &&
+					coreStats.ValueLogRewrite.RecordsCopied == 0 &&
+					beforeRewriteSegs > 0 &&
+					afterRewriteSegs >= beforeRewriteSegs
+				activeWriteDilution := coreDidWork && afterFgBytes > beforeFgBytes && !stuckRewriteAborted
 				// Concurrent debt supersession: if core execution legitimately
 				// skipped (coreDidWork=false) because every planned actionable
 				// debt category cleared completely (== 0) while foreground writes
@@ -2170,21 +2214,32 @@ func assessBgStorageDebt(corePlan CompactStorageStats, hookPlan treedbdb.Collect
 			corePlan.RemainingDebt.LeafGCGenerations > 0 ||
 			corePlan.RemainingDebt.LeafGCBytes > 0)
 
+	band1MinBytes := int64(defaultBgCompactBand1MinBytes)
+	band2MinBytes := int64(defaultBgCompactBand2MinBytes)
+	if totalBytes > 0 {
+		if scaled := totalBytes / 32; scaled > band1MinBytes {
+			band1MinBytes = scaled
+		}
+		if scaled := totalBytes / 16; scaled > band2MinBytes {
+			band2MinBytes = scaled
+		}
+	}
+
 	collectionActionable := hookPlan.HasPendingOverlays || hookPlan.StructuralDebt ||
 		(!hookPlan.IncompleteScan && hookReclaimable > 0) ||
-		(hookPlan.IncompleteScan && hookReclaimable >= defaultBgCompactBand1MinBytes)
+		(hookPlan.IncompleteScan && hookReclaimable >= band1MinBytes)
 
 	band := bgStorageBandConverged
 	switch {
 	case (!hookPlan.IncompleteScan && bloatRatio >= defaultBgCompactBand2Ratio) ||
 		(hookPlan.IncompleteScan && coreOnlyRatio >= defaultBgCompactBand2Ratio) ||
-		reclaimable >= defaultBgCompactBand2MinBytes ||
+		reclaimable >= band2MinBytes ||
 		actionableLeafGens >= defaultBgCompactBand2LeafGenCount ||
 		indexVacuumActionable:
 		band = bgStorageBandBloated
 	case (!hookPlan.IncompleteScan && bloatRatio >= defaultBgCompactBand1Ratio && reclaimable >= defaultBgCompactBand1RatioMinBytes) ||
 		(hookPlan.IncompleteScan && coreOnlyRatio >= defaultBgCompactBand1Ratio && coreReclaimable >= defaultBgCompactBand1RatioMinBytes) ||
-		reclaimable >= defaultBgCompactBand1MinBytes ||
+		reclaimable >= band1MinBytes ||
 		actionableLeafGens >= defaultBgCompactBand1LeafGenCount ||
 		hookPlan.StructuralDebt ||
 		hookPlan.HasPendingOverlays:

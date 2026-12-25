@@ -169,7 +169,7 @@ func TestCachedLeafPageReader_BatchIntegrityVerifyAndCacheMix(t *testing.T) {
 			t.Fatalf("expected reverse offsets, got %d <= %d", reqPtrs[0].Offset, reqPtrs[1].Offset)
 		}
 		dst := [][]byte{make([]byte, 0, page.PageSize), make([]byte, 0, page.PageSize)}
-		got, hits, err := reader.ReadLeafPagesBatchTo(reqPtrs, dst)
+		got, hits, err := reader.ReadLeafPagesBatchTo(reqPtrs, dst, nil)
 		if err != nil {
 			t.Fatalf("ReadLeafPagesBatchTo: %v", err)
 		}
@@ -214,13 +214,19 @@ func TestCachedLeafPageReader_BatchIntegrityVerifyAndCacheMix(t *testing.T) {
 
 		// Cold read #1: all 32 miss -> 2 grouped frames decoded ONCE each.
 		beforeHits, _, _, _, beforeFallbacks := mgr.MmapReadStats()
-		got, cacheHits, err := reader.ReadLeafPagesBatchTo(reqPtrs, allocDst(32))
+		var hitFlags [32]bool
+		got, cacheHits, err := reader.ReadLeafPagesBatchTo(reqPtrs, allocDst(32), hitFlags[:])
 		if err != nil {
 			t.Fatalf("cold batch read #1: %v", err)
 		}
 		afterHits, _, _, _, afterFallbacks := mgr.MmapReadStats()
 		if cacheHits != 0 {
 			t.Fatalf("cold batch #1 cacheHits=%d want 0", cacheHits)
+		}
+		for i, hit := range hitFlags {
+			if hit {
+				t.Fatalf("cold batch #1 hitFlags[%d]=true want false", i)
+			}
 		}
 		frameReads := (afterHits - beforeHits) + (afterFallbacks - beforeFallbacks)
 		if frameReads != 2 {
@@ -232,13 +238,12 @@ func TestCachedLeafPageReader_BatchIntegrityVerifyAndCacheMix(t *testing.T) {
 			}
 		}
 
-		// Warm the first 8 pointers via ReadLeafPagesBatchTo so each gets a
-		// deterministic second-touch storeReadMiss admission with
-		// RecordChecksumVerified=true and PageChecksumVerified=true regardless of
-		// bucket probation collisions during the 32-leaf cold scan.
-		for i := 0; i < 8; i++ {
+		// Warm odd indices [1, 3, 5, 7, 9, 11, 13, 15] via ReadLeafPagesBatchTo
+		// so each gets a deterministic second-touch storeReadMiss admission and
+		// the subsequent 32-leaf read exercises interleaved [miss, hit, miss, hit].
+		for i := 1; i < 16; i += 2 {
 			for touch := 0; touch < 2; touch++ {
-				if _, _, err := reader.ReadLeafPagesBatchTo(reqPtrs[i:i+1], allocDst(1)); err != nil {
+				if _, _, err := reader.ReadLeafPagesBatchTo(reqPtrs[i:i+1], allocDst(1), nil); err != nil {
 					t.Fatalf("warm touch (i=%d, touch=%d): %v", i, touch, err)
 				}
 			}
@@ -246,13 +251,19 @@ func TestCachedLeafPageReader_BatchIntegrityVerifyAndCacheMix(t *testing.T) {
 		if marks := cache.stats().PageChecksumVerifiedMarks; marks < 8 {
 			t.Fatalf("expected >= 8 PageChecksumVerifiedMarks after verified read-miss admissions, got %d", marks)
 		}
-		// Mixed batch read across all 32 must return 8 cache hits + 24 misses.
-		got, cacheHits, err = reader.ReadLeafPagesBatchTo(reqPtrs, allocDst(32))
+		// Mixed batch read across all 32 must return 8 cache hits at exact odd positions [1,3..15].
+		got, cacheHits, err = reader.ReadLeafPagesBatchTo(reqPtrs, allocDst(32), hitFlags[:])
 		if err != nil {
 			t.Fatalf("mixed batch read: %v", err)
 		}
 		if cacheHits != 8 {
 			t.Fatalf("mixed batch cacheHits=%d want 8", cacheHits)
+		}
+		for i := 0; i < 32; i++ {
+			wantHit := i < 16 && i%2 == 1
+			if hitFlags[i] != wantHit {
+				t.Fatalf("mixed batch hitFlags[%d]=%v want %v", i, hitFlags[i], wantHit)
+			}
 		}
 		for i, idx := range shuffledIdx {
 			if !bytes.Equal(got[i], physPages[idx]) {
@@ -262,13 +273,18 @@ func TestCachedLeafPageReader_BatchIntegrityVerifyAndCacheMix(t *testing.T) {
 
 		// Verify cache.disabled.Load() == true bypasses cache cleanly.
 		cache.disabled.Store(true)
-		got, cacheHits, err = reader.ReadLeafPagesBatchTo(reqPtrs[:8], allocDst(8))
+		got, cacheHits, err = reader.ReadLeafPagesBatchTo(reqPtrs[:8], allocDst(8), hitFlags[:8])
 		cache.disabled.Store(false)
 		if err != nil {
 			t.Fatalf("disabled-cache batch read: %v", err)
 		}
 		if cacheHits != 0 {
 			t.Fatalf("disabled cache reported cacheHits=%d want 0", cacheHits)
+		}
+		for i := 0; i < 8; i++ {
+			if hitFlags[i] {
+				t.Fatalf("disabled cache hitFlags[%d]=true want false", i)
+			}
 		}
 		for i := 0; i < 8; i++ {
 			if !bytes.Equal(got[i], physPages[shuffledIdx[i]]) {
@@ -302,7 +318,7 @@ func TestCachedLeafPageReader_BatchIntegrityVerifyAndCacheMix(t *testing.T) {
 		reader := newCachedLeafPageReader(cache, rec)
 
 		dst := [][]byte{make([]byte, 0, page.PageSize), make([]byte, 0, page.PageSize)}
-		got, hits, err := reader.ReadLeafPagesBatchTo([]page.LeafLogPtr{physPtrs[0], physPtrs[1]}, dst)
+		got, hits, err := reader.ReadLeafPagesBatchTo([]page.LeafLogPtr{physPtrs[0], physPtrs[1]}, dst, nil)
 		if err != nil {
 			t.Fatalf("ReadLeafPagesBatchTo: %v", err)
 		}
@@ -317,7 +333,7 @@ func TestCachedLeafPageReader_BatchIntegrityVerifyAndCacheMix(t *testing.T) {
 		}
 		// ptr 1 matched disk bytes and was upgraded to RecordChecksumVerified=true;
 		// ptr 0 did not match tampered cache bytes so it stays unverified.
-		got2, hits2, err := reader.ReadLeafPagesBatchTo([]page.LeafLogPtr{physPtrs[1]}, [][]byte{make([]byte, 0, page.PageSize)})
+		got2, hits2, err := reader.ReadLeafPagesBatchTo([]page.LeafLogPtr{physPtrs[1]}, [][]byte{make([]byte, 0, page.PageSize)}, nil)
 		if err != nil {
 			t.Fatalf("post-upgrade read: %v", err)
 		}
@@ -328,7 +344,7 @@ func TestCachedLeafPageReader_BatchIntegrityVerifyAndCacheMix(t *testing.T) {
 		// With ReadChecksumEnabled() == false, unverified cache entry IS served.
 		recUnchecked := &recordingLeafBatchFallback{inner: set, checksumEnabled: false}
 		readerUnchecked := newCachedLeafPageReader(cache, recUnchecked)
-		got3, hits3, err := readerUnchecked.ReadLeafPagesBatchTo([]page.LeafLogPtr{physPtrs[0]}, [][]byte{make([]byte, 0, page.PageSize)})
+		got3, hits3, err := readerUnchecked.ReadLeafPagesBatchTo([]page.LeafLogPtr{physPtrs[0]}, [][]byte{make([]byte, 0, page.PageSize)}, nil)
 		if err != nil {
 			t.Fatalf("unchecked read: %v", err)
 		}
@@ -352,7 +368,7 @@ func TestCachedLeafPageReader_BatchIntegrityVerifyAndCacheMix(t *testing.T) {
 		for i := range dst {
 			dst[i] = make([]byte, 0, page.PageSize)
 		}
-		got, hits, err := vr.ReadLeafPagesBatchTo(req, dst)
+		got, hits, err := vr.ReadLeafPagesBatchTo(req, dst, nil)
 		if err != nil {
 			t.Fatalf("valueReader.ReadLeafPagesBatchTo: %v", err)
 		}
@@ -390,7 +406,7 @@ func TestCachedLeafPageReader_BatchIntegrityVerifyAndCacheMix(t *testing.T) {
 		reader := newCachedLeafPageReader(cache, rec)
 
 		dst := [][]byte{make([]byte, 0, page.PageSize), make([]byte, 0, page.PageSize)}
-		_, _, err := reader.ReadLeafPagesBatchTo([]page.LeafLogPtr{physPtrs[4], physPtrs[5]}, dst)
+		_, _, err := reader.ReadLeafPagesBatchTo([]page.LeafLogPtr{physPtrs[4], physPtrs[5]}, dst, nil)
 		if err == nil || (!errors.Is(err, valuelog.ErrCorrupt) && !strings.Contains(err.Error(), "checksum mismatch")) {
 			t.Fatalf("expected checksum mismatch / ErrCorrupt error, got %v", err)
 		}
@@ -403,7 +419,7 @@ func TestCachedLeafPageReader_BatchIntegrityVerifyAndCacheMix(t *testing.T) {
 		binary.LittleEndian.PutUint16(nonLeaf[12:14], uint16(page.PageTypeInternal))
 		page.UpdateChecksum(nonLeaf)
 		rec.overridePage[physPtrs[5].ValuePtr()] = nonLeaf
-		_, _, err = reader.ReadLeafPagesBatchTo([]page.LeafLogPtr{physPtrs[5]}, [][]byte{make([]byte, 0, page.PageSize)})
+		_, _, err = reader.ReadLeafPagesBatchTo([]page.LeafLogPtr{physPtrs[5]}, [][]byte{make([]byte, 0, page.PageSize)}, nil)
 		if err == nil || !strings.Contains(err.Error(), "invalid type") {
 			t.Fatalf("expected invalid page type error, got %v", err)
 		}
@@ -425,7 +441,7 @@ func TestCachedLeafPageReader_BatchIntegrityVerifyAndCacheMix(t *testing.T) {
 		}
 		reader := newCachedLeafPageReader(cache, stub)
 		req := []page.LeafLogPtr{physPtrs[1], physPtrs[0]}
-		got, hits, err := reader.ReadLeafPagesBatchTo(req, nil)
+		got, hits, err := reader.ReadLeafPagesBatchTo(req, nil, nil)
 		if err != nil {
 			t.Fatalf("stub ReadLeafPagesBatchTo: %v", err)
 		}
@@ -466,10 +482,68 @@ func TestCachedLeafPageReader_BatchIntegrityVerifyAndCacheMix(t *testing.T) {
 		cmgr2.SetDisableReadChecksum(false)
 
 		reader := newCachedLeafPageReader(newLeafPageReadCache(32), cmgr2)
-		_, _, err = reader.ReadLeafPagesBatchTo([]page.LeafLogPtr{cptrs[0], cptrs[20]}, nil)
+		_, _, err = reader.ReadLeafPagesBatchTo([]page.LeafLogPtr{cptrs[0], cptrs[20]}, nil, nil)
 		if err == nil || !errors.Is(err, valuelog.ErrCorrupt) {
 			t.Fatalf("expected valuelog.ErrCorrupt on 1-byte record corruption, got %v", err)
 		}
+	})
+
+	// 8. Preload batch view fast path (ReadLeafPageUnsafeViewForBatch) MUST NOT
+	// serve unverified (RecordChecksumVerified == false) adaptive-cache entries
+	// when IntegrityVerify is enabled, MUST verify page CRC on first verified view
+	// hit, and MUST fail closed (releasing its lease) on corrupt verified bytes.
+	t.Run("BatchViewReaderGatesUnverifiedEntriesUnderIntegrityVerify", func(t *testing.T) {
+		cache := newLeafPageReadCache(32)
+		cache.writeAdmissionPolicy = LeafPageReadCacheWriteAdmissionAdaptive
+
+		// Store ptr 0 unverified (write-origin) with tampered bytes, ptr 1 verified
+		// with intact bytes, and ptr 2 verified with 1-byte page CRC corruption.
+		tampered := append([]byte(nil), physPages[0]...)
+		tampered[page.PageSize-1] ^= 0xff
+		page.UpdateChecksum(tampered)
+		cache.store(physPtrs[0], tampered)
+		cache.storeWithRecordChecksumState(physPtrs[1], physPages[1], true)
+		corruptVerified := append([]byte(nil), physPages[2]...)
+		corruptVerified[page.PageSize/2] ^= 0x01
+		cache.storeWithRecordChecksumState(physPtrs[2], corruptVerified, true)
+
+		reader := newCachedLeafPageReader(cache, mgr)
+
+		// Unverified write-origin entry must miss view fast path under IntegrityVerify
+		// and release its slot lock so batch verification reads intact bytes from disk.
+		if data, lease, hit, err := reader.ReadLeafPageUnsafeViewForBatch(physPtrs[0]); err != nil || hit || lease != nil || data != nil {
+			if lease != nil {
+				lease.ReleaseLeafLogPageView()
+			}
+			t.Fatalf("unverified cache entry must miss batch view under IntegrityVerify: hit=%v err=%v", hit, err)
+		}
+		got, hits, err := reader.ReadLeafPagesBatchTo([]page.LeafLogPtr{physPtrs[0]}, [][]byte{make([]byte, 0, page.PageSize)}, nil)
+		if err != nil || hits != 0 || !bytes.Equal(got[0], physPages[0]) {
+			t.Fatalf("fallthrough ReadLeafPagesBatchTo failed: hits=%d err=%v", hits, err)
+		}
+
+		// Verified intact entry must hit view fast path and mark page CRC verified.
+		data, lease, hit, err := reader.ReadLeafPageUnsafeViewForBatch(physPtrs[1])
+		if err != nil || !hit || lease == nil || !bytes.Equal(data, physPages[1]) {
+			if lease != nil {
+				lease.ReleaseLeafLogPageView()
+			}
+			t.Fatalf("verified entry expected view hit: hit=%v err=%v", hit, err)
+		}
+		lease.ReleaseLeafLogPageView()
+		if marks := cache.stats().PageChecksumVerifiedMarks; marks == 0 {
+			t.Fatalf("expected verified view hit to mark page checksum verified")
+		}
+
+		// Corrupt verified entry must fail closed and release its slot lock.
+		if _, lease, hit, err := reader.ReadLeafPageUnsafeViewForBatch(physPtrs[2]); err == nil || hit || lease != nil {
+			if lease != nil {
+				lease.ReleaseLeafLogPageView()
+			}
+			t.Fatalf("corrupt verified entry must fail closed: hit=%v err=%v", hit, err)
+		}
+		// Prove slot lock was released by acquiring a write-lock mutation on the cache.
+		cache.clearAndReleaseBacking()
 	})
 }
 

@@ -14,9 +14,10 @@ import (
 const leafBatchReaderWindowMax = 32
 
 var (
-	_ zipper.LeafPageBatchReader = (*cachedLeafPageReader)(nil)
-	_ zipper.LeafPageBatchReader = valueReader{}
-	_ zipper.LeafPageBatchReader = (*valueReader)(nil)
+	_ zipper.LeafPageBatchReader     = (*cachedLeafPageReader)(nil)
+	_ zipper.LeafPageBatchViewReader = (*cachedLeafPageReader)(nil)
+	_ zipper.LeafPageBatchReader     = valueReader{}
+	_ zipper.LeafPageBatchReader     = (*valueReader)(nil)
 )
 
 var leafBatchReadAheadWindowPool = sync.Pool{
@@ -39,11 +40,53 @@ func releaseLeafBatchReadAheadWindow(win *valuelog.ReadAheadWindow) {
 	leafBatchReadAheadWindowPool.Put(win)
 }
 
+// ReadLeafPageUnsafeViewForBatch borrows a zero-copy cached outer-leaf view for
+// Zipper's bounded batch preloader only when ReadUnsafeView is eligible AND the
+// cached entry satisfies the reader's IntegrityVerify checksum policy.
+// Unverified cache entries return hit=false so the preloader falls through to
+// ReadLeafPagesBatchTo record + page checksum verification.
+func (r *cachedLeafPageReader) ReadLeafPageUnsafeViewForBatch(ptr page.LeafLogPtr) ([]byte, zipper.LeafPageViewLease, bool, error) {
+	if r == nil || r.cache == nil || r.cache.disabled.Load() {
+		return nil, nil, false, nil
+	}
+	data, lease, ok, err := r.ReadUnsafeView(ptr.ValuePtr())
+	if err != nil || !ok {
+		if lease != nil {
+			lease.ReleaseLeafLogPageView()
+		}
+		return nil, nil, false, err
+	}
+	verifyChecksum := true
+	if cap, ok := r.fallback.(readChecksumCapability); ok {
+		verifyChecksum = cap.ReadChecksumEnabled()
+	}
+	slot, isSlot := lease.(*leafPageReadCacheSlot)
+	if verifyChecksum {
+		if !isSlot || !slot.recordChecksumVerified {
+			lease.ReleaseLeafLogPageView()
+			return nil, nil, false, nil
+		}
+		if !slot.pageChecksumVerified.Load() {
+			if err := verifyLeafLogPageChecksum(ptr, data, true); err != nil {
+				lease.ReleaseLeafLogPageView()
+				return nil, nil, false, err
+			}
+			slot.MarkLeafLogPageViewChecksumVerified()
+		}
+	} else {
+		if err := verifyLeafLogPageChecksum(ptr, data, false); err != nil {
+			lease.ReleaseLeafLogPageView()
+			return nil, nil, false, err
+		}
+	}
+	return data, lease, true, nil
+}
+
 // ReadLeafPagesBatchTo resolves outer-leaf pointers in caller order while
 // preserving leafPageReadCache hits (checksum-aware under IntegrityVerify) and
 // pre-sorting read misses by physical (FileID, Offset, RecordLength, SubIndex)
 // before delegating to the underlying batch value-log reader.
-func (r *cachedLeafPageReader) ReadLeafPagesBatchTo(ptrs []page.LeafLogPtr, dst [][]byte) ([][]byte, int, error) {
+func (r *cachedLeafPageReader) ReadLeafPagesBatchTo(ptrs []page.LeafLogPtr, dst [][]byte, cacheHitsOut []bool) ([][]byte, int, error) {
 	if r == nil || r.fallback == nil {
 		return nil, 0, errors.New("treedb: missing value-log reader")
 	}
@@ -53,18 +96,18 @@ func (r *cachedLeafPageReader) ReadLeafPagesBatchTo(ptrs []page.LeafLogPtr, dst 
 		verifyChecksum = cap.ReadChecksumEnabled()
 		recordVerifiedOnMiss = verifyChecksum
 	}
-	return readLeafPagesBatchWithCache(r.cache, r.fallback, verifyChecksum, recordVerifiedOnMiss, ptrs, dst)
+	return readLeafPagesBatchWithCache(r.cache, r.fallback, verifyChecksum, recordVerifiedOnMiss, ptrs, dst, cacheHitsOut)
 }
 
 // ReadLeafPagesBatchTo resolves outer-leaf pointers in caller order with full
 // IntegrityVerify record + leaf-page checksum enforcement and physical-order
 // miss coalescing.
-func (r valueReader) ReadLeafPagesBatchTo(ptrs []page.LeafLogPtr, dst [][]byte) ([][]byte, int, error) {
+func (r valueReader) ReadLeafPagesBatchTo(ptrs []page.LeafLogPtr, dst [][]byte, cacheHitsOut []bool) ([][]byte, int, error) {
 	if r.vlogs == nil {
 		return nil, 0, errors.New("treedb: missing value-log reader")
 	}
 	verifyChecksum := r.ReadChecksumEnabled()
-	return readLeafPagesBatchWithCache(r.leafPageCache, r.vlogs, verifyChecksum, verifyChecksum, ptrs, dst)
+	return readLeafPagesBatchWithCache(r.leafPageCache, r.vlogs, verifyChecksum, verifyChecksum, ptrs, dst, cacheHitsOut)
 }
 
 func readLeafPagesBatchWithCache(
@@ -74,6 +117,7 @@ func readLeafPagesBatchWithCache(
 	recordVerifiedOnMiss bool,
 	ptrs []page.LeafLogPtr,
 	dst [][]byte,
+	cacheHitsOut []bool,
 ) ([][]byte, int, error) {
 	n := len(ptrs)
 	if n == 0 {
@@ -84,6 +128,13 @@ func readLeafPagesBatchWithCache(
 	} else {
 		dst = dst[:n]
 	}
+	if len(cacheHitsOut) > 0 {
+		clearLen := n
+		if clearLen > len(cacheHitsOut) {
+			clearLen = len(cacheHitsOut)
+		}
+		clear(cacheHitsOut[:clearLen])
+	}
 
 	totalCacheHits := 0
 	for base := 0; base < n; base += leafBatchReaderWindowMax {
@@ -91,7 +142,15 @@ func readLeafPagesBatchWithCache(
 		if end > n {
 			end = n
 		}
-		hits, err := readLeafPagesBatchChunk(cache, fallback, verifyChecksum, recordVerifiedOnMiss, ptrs[base:end], dst[base:end])
+		var chunkHitsOut []bool
+		if base < len(cacheHitsOut) {
+			hitEnd := end
+			if hitEnd > len(cacheHitsOut) {
+				hitEnd = len(cacheHitsOut)
+			}
+			chunkHitsOut = cacheHitsOut[base:hitEnd]
+		}
+		hits, err := readLeafPagesBatchChunk(cache, fallback, verifyChecksum, recordVerifiedOnMiss, ptrs[base:end], dst[base:end], chunkHitsOut)
 		if err != nil {
 			return nil, 0, err
 		}
@@ -107,6 +166,7 @@ func readLeafPagesBatchChunk(
 	recordVerifiedOnMiss bool,
 	ptrs []page.LeafLogPtr,
 	dst [][]byte,
+	cacheHitsOut []bool,
 ) (int, error) {
 	m := len(ptrs)
 	cacheHits := 0
@@ -134,6 +194,9 @@ func readLeafPagesBatchChunk(
 						}
 					}
 					dst[i] = val
+					if i < len(cacheHitsOut) {
+						cacheHitsOut[i] = true
+					}
 					cacheHits++
 					continue
 				}

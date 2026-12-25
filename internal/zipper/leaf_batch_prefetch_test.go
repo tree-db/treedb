@@ -100,7 +100,7 @@ func (r *countingPrefetchLeafReader) ReadUnsafeView(ptr page.ValuePtr) ([]byte, 
 	return p, &trackedLeafViewLease{active: &r.activeLeases}, true, nil
 }
 
-func (r *countingPrefetchLeafReader) ReadLeafPagesBatchTo(ptrs []page.LeafLogPtr, dst [][]byte) ([][]byte, int, error) {
+func (r *countingPrefetchLeafReader) ReadLeafPagesBatchTo(ptrs []page.LeafLogPtr, dst [][]byte, cacheHitsOut []bool) ([][]byte, int, error) {
 	if len(ptrs) == 0 {
 		return dst[:0], 0, nil
 	}
@@ -108,6 +108,13 @@ func (r *countingPrefetchLeafReader) ReadLeafPagesBatchTo(ptrs []page.LeafLogPtr
 		dst = make([][]byte, len(ptrs))
 	} else {
 		dst = dst[:len(ptrs)]
+	}
+	if len(cacheHitsOut) > 0 {
+		clearLen := len(ptrs)
+		if clearLen > len(cacheHitsOut) {
+			clearLen = len(cacheHitsOut)
+		}
+		clear(cacheHitsOut[:clearLen])
 	}
 
 	// Pre-sort by (FileID, Offset, RecordLength, SubIndex) mirroring engine/db.
@@ -176,6 +183,9 @@ func (r *countingPrefetchLeafReader) ReadLeafPagesBatchTo(ptrs []page.LeafLogPtr
 	for i, slot := range order {
 		dst[slot] = sortedVals[i]
 		if r.simulatedCacheHitPtrs != nil && r.simulatedCacheHitPtrs[ptrs[slot]] {
+			if slot < len(cacheHitsOut) {
+				cacheHitsOut[slot] = true
+			}
 			cacheHits++
 		}
 	}
@@ -948,6 +958,161 @@ func TestZipperBatchPrefetch_GroupedFrameDedupAndOrder(t *testing.T) {
 		}
 		if gotLeases := readerDiskCorrupt.activeLeases.Load(); gotLeases != 0 {
 			t.Fatalf("leaked %d LeafPageViewLease(s) after disk corruption error", gotLeases)
+		}
+	})
+
+	// 7. Per-position cache-hit attribution ([miss, hit, miss, hit]) and
+	// duplicate-LeafLogPtr view-lease dedup within one preload window.
+	t.Run("PerPositionCacheHitAttributionAndDuplicateViewDedup", func(t *testing.T) {
+		fix := newShuffledOuterLeafFixture(t, 1, 16, false)
+		defer fix.close()
+
+		// 7a. Mixed [miss, hit, miss, hit] order must attribute exact per-slot sources.
+		reader := &countingPrefetchLeafReader{
+			mgr: fix.mgr,
+			simulatedCacheHitPtrs: map[page.LeafLogPtr]bool{
+				fix.logicalPtrs[1]: true,
+				fix.logicalPtrs[3]: true,
+			},
+		}
+		z := New(fix.pager, &prefetchTestAllocator{p: fix.pager})
+		z.SetOuterLeavesInValueLog(true)
+		z.SetLeafPageReader(reader)
+
+		w := acquireLeafPrefetchWindow()
+		defer func() {
+			w.ReleaseRemaining()
+			releaseLeafPrefetchWindow(w)
+		}()
+		ptrs := []page.LeafLogPtr{fix.logicalPtrs[0], fix.logicalPtrs[1], fix.logicalPtrs[2], fix.logicalPtrs[3]}
+		indices := []int{0, 1, 2, 3}
+		if err := w.preload(z, ptrs, indices, nil); err != nil {
+			t.Fatalf("preload mixed: %v", err)
+		}
+		wantSources := []zipperNodeLoadSource{
+			zipperNodeLoadLeafLogScratch,
+			zipperNodeLoadLeafLogCache,
+			zipperNodeLoadLeafLogScratch,
+			zipperNodeLoadLeafLogCache,
+		}
+		for i, want := range wantSources {
+			entry, ok := w.take(i)
+			if !ok {
+				t.Fatalf("take(%d) returned ok=false", i)
+			}
+			if entry.source != want {
+				t.Fatalf("slot %d source=%v want %v", i, entry.source, want)
+			}
+			if entry.viewLease != nil {
+				entry.viewLease.ReleaseLeafLogPageView()
+			}
+			if entry.scratchRef && entry.scratch != nil {
+				releaseLeafPageScratch(nil, entry.scratch)
+			}
+		}
+
+		// 7b. Duplicate LeafLogPtr within one window must acquire at most ONE
+		// view lease and route the duplicate to the scratch-copy batch path.
+		dupReader := &countingPrefetchLeafReader{
+			mgr: fix.mgr,
+			viewPages: map[page.ValuePtr][]byte{
+				fix.logicalPtrs[0].ValuePtr(): fix.logicalPages[0],
+			},
+		}
+		z.SetLeafPageReader(dupReader)
+		if err := w.preload(z, []page.LeafLogPtr{fix.logicalPtrs[0], fix.logicalPtrs[0]}, []int{0, 1}, nil); err != nil {
+			t.Fatalf("preload duplicate ptr: %v", err)
+		}
+		if dupReader.viewHits != 1 {
+			t.Fatalf("duplicate ptr acquired %d view leases, want 1", dupReader.viewHits)
+		}
+		if dupReader.batchCalls != 1 {
+			t.Fatalf("duplicate ptr expected 1 batch fallback call, got %d", dupReader.batchCalls)
+		}
+		if active := dupReader.activeLeases.Load(); active != 1 {
+			t.Fatalf("activeLeases=%d want 1 before ReleaseRemaining", active)
+		}
+		w.ReleaseRemaining()
+		if active := dupReader.activeLeases.Load(); active != 0 {
+			t.Fatalf("activeLeases=%d want 0 after ReleaseRemaining", active)
+		}
+	})
+
+	// 8. Parallel mergeInternal worker-count consistency: 2-3 active children
+	// still run in parallel when ParallelApplyConcurrency > 1, and recorded
+	// ZipperInternalParallelWorkers matches actual parallel worker ranges.
+	t.Run("ParallelMergeWorkerCountConsistency", func(t *testing.T) {
+		fix := newShuffledOuterLeafFixture(t, 1, 16, false)
+		defer fix.close()
+
+		// 2 active children (4 ops each = 8 ops) with ParallelApplyConcurrency=4.
+		var ops2 []batch.Entry
+		for _, leafIdx := range []int{2, 9} {
+			for k := 0; k < 4; k++ {
+				ops2 = append(ops2, batch.Entry{
+					Type:  batch.OpPut,
+					Key:   []byte(fmt.Sprintf("key-%04d-%03d", leafIdx, k)),
+					Value: []byte(fmt.Sprintf("two-par-%04d-%03d", leafIdx, k)),
+				})
+			}
+		}
+		delta2 := newPrefetchTestBatch(t, ops2)
+		defer func() { _ = delta2.Close() }()
+
+		reader2 := &countingPrefetchLeafReader{mgr: fix.mgr}
+		z2 := New(fix.pager, &prefetchTestAllocator{p: fix.pager})
+		z2.SetOuterLeavesInValueLog(true)
+		z2.SetLeafPageLog(newPrefetchTestLeafLog())
+		z2.SetLeafPageReader(reader2)
+		res2, err := z2.ApplyWithOptions(fix.rootID, delta2, ApplyOptions{
+			ParallelApplyConcurrency:  4,
+			ParallelApplyMinSpans:     2,
+			ParallelApplyMinSpanOps:   1,
+			ParallelApplyMinSpanBytes: 1,
+		})
+		if err != nil {
+			t.Fatalf("2-child parallel ApplyWithOptions: %v", err)
+		}
+		if res2.Metrics.ZipperInternalParallelMerges != 1 || res2.Metrics.ZipperInternalParallelWorkers != 2 {
+			t.Fatalf("2-child parallel metrics merges=%d workers=%d want 1/2",
+				res2.Metrics.ZipperInternalParallelMerges, res2.Metrics.ZipperInternalParallelWorkers)
+		}
+
+		// 4 active children (4 ops each = 16 ops) with ParallelApplyConcurrency=4:
+		// splits into 2 parallel ranges of 2 leaves -> actualWorkers == 2.
+		var ops4 []batch.Entry
+		for _, leafIdx := range []int{1, 4, 8, 12} {
+			for k := 0; k < 4; k++ {
+				ops4 = append(ops4, batch.Entry{
+					Type:  batch.OpPut,
+					Key:   []byte(fmt.Sprintf("key-%04d-%03d", leafIdx, k)),
+					Value: []byte(fmt.Sprintf("four-par-%04d-%03d", leafIdx, k)),
+				})
+			}
+		}
+		delta4 := newPrefetchTestBatch(t, ops4)
+		defer func() { _ = delta4.Close() }()
+
+		reader4 := &countingPrefetchLeafReader{mgr: fix.mgr}
+		z4 := New(fix.pager, &prefetchTestAllocator{p: fix.pager})
+		z4.SetOuterLeavesInValueLog(true)
+		z4.SetLeafPageLog(newPrefetchTestLeafLog())
+		z4.SetLeafPageReader(reader4)
+		res4, err := z4.ApplyWithOptions(fix.rootID, delta4, ApplyOptions{
+			ParallelApplyConcurrency:  4,
+			ParallelApplyMinSpans:     2,
+			ParallelApplyMinSpanOps:   1,
+			ParallelApplyMinSpanBytes: 1,
+		})
+		if err != nil {
+			t.Fatalf("4-child parallel ApplyWithOptions: %v", err)
+		}
+		if res4.Metrics.ZipperInternalParallelMerges != 1 || res4.Metrics.ZipperInternalParallelWorkers != 2 {
+			t.Fatalf("4-child parallel metrics merges=%d workers=%d want 1/2",
+				res4.Metrics.ZipperInternalParallelMerges, res4.Metrics.ZipperInternalParallelWorkers)
+		}
+		if reader4.batchCalls < 2 {
+			t.Fatalf("4-child parallel range batch expected >= 2 batch calls, got %d", reader4.batchCalls)
 		}
 	})
 }

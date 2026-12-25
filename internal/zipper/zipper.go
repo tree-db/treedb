@@ -3976,7 +3976,6 @@ func (z *Zipper) mergeInternal(oldNode *node.Node, builder *node.Builder, ops []
 		if maxParallel < 1 {
 			maxParallel = 1
 		}
-		recordZipperInternalParallelMerge(metrics, activeChildren, maxParallel, len(ops))
 		for i := range children {
 			if len(children[i].ops) == 0 {
 				children[i].newChild = children[i].child
@@ -4021,9 +4020,20 @@ func (z *Zipper) mergeInternal(oldNode *node.Node, builder *node.Builder, ops []
 				activeLeafLog++
 			}
 		}
-		if z.canBatchPrefetchLeafLog() && activeLeafLog >= 2 {
+		// Only partition into range-batched worker slices when there are enough
+		// dirty ChildRefLeafLog children for at least 2 parallel ranges of >=2
+		// leaves (activeLeafLog >= 4) or when maxParallel <= 1, so 2-3 active
+		// children still run in parallel when maxParallel > 1.
+		if z.canBatchPrefetchLeafLog() && (activeLeafLog >= 4 || (activeLeafLog >= 2 && maxParallel <= 1)) {
 			var rangesStack [64]childWorkRange
 			ranges := buildParallelChildWorkRanges(children, activeLeafLog, maxParallel, rangesStack[:0])
+			actualWorkers := maxParallel
+			if actualWorkers > len(ranges) {
+				actualWorkers = len(ranges)
+			}
+			if actualWorkers > 1 {
+				recordZipperInternalParallelMerge(metrics, activeChildren, actualWorkers, len(ops))
+			}
 			var errOccurred atomic.Bool
 			runRange := func(rangeIdx int) {
 				r := ranges[rangeIdx]
@@ -4102,21 +4112,17 @@ func (z *Zipper) mergeInternal(oldNode *node.Node, builder *node.Builder, ops []
 					children[i].childStat = childMetrics
 				}
 			}
-			if cfg.workerPool != nil {
-				if err := cfg.workerPool.Run(maxParallel, len(ranges), func(_ int, rIdx int) { runRange(rIdx) }); err != nil {
+			if cfg.workerPool != nil && actualWorkers > 1 {
+				if err := cfg.workerPool.Run(actualWorkers, len(ranges), func(_ int, rIdx int) { runRange(rIdx) }); err != nil {
 					return page.ChildRef{}, nil, err
 				}
-			} else if len(ranges) <= 1 {
+			} else if len(ranges) <= 1 || actualWorkers <= 1 {
 				for rIdx := range ranges {
 					runRange(rIdx)
 				}
 			} else {
 				var nextJob int64 = -1
 				var wg sync.WaitGroup
-				workers := maxParallel
-				if workers > len(ranges) {
-					workers = len(ranges)
-				}
 				worker := func() {
 					defer wg.Done()
 					for {
@@ -4127,13 +4133,14 @@ func (z *Zipper) mergeInternal(oldNode *node.Node, builder *node.Builder, ops []
 						runRange(rIdx)
 					}
 				}
-				for i := 0; i < workers; i++ {
+				for i := 0; i < actualWorkers; i++ {
 					wg.Add(1)
 					go worker()
 				}
 				wg.Wait()
 			}
 		} else {
+			recordZipperInternalParallelMerge(metrics, activeChildren, maxParallel, len(ops))
 			runChild := func(i int) {
 				if len(children[i].ops) == 0 {
 					return

@@ -18,10 +18,20 @@ const zipperLeafPrefetchWindow = 32
 //
 // Each dst[i] may be a caller-provided 4 KiB scratch buffer (len 0,
 // cap >= page.PageSize). Implementations populate pages[i] with the resolved
-// 4 KiB leaf page for ptrs[i] (reusing dst[i] when possible) and return the
-// count of entries satisfied from the reader's internal leaf-page cache.
+// 4 KiB leaf page for ptrs[i] (reusing dst[i] when possible), set
+// cacheHitsOut[i] = true for each caller position satisfied from the reader's
+// internal leaf-page cache when len(cacheHitsOut) >= len(ptrs), and return the
+// total cacheHits count.
 type LeafPageBatchReader interface {
-	ReadLeafPagesBatchTo(ptrs []page.LeafLogPtr, dst [][]byte) (pages [][]byte, cacheHits int, err error)
+	ReadLeafPagesBatchTo(ptrs []page.LeafLogPtr, dst [][]byte, cacheHitsOut []bool) (pages [][]byte, cacheHits int, err error)
+}
+
+// LeafPageBatchViewReader is an optional checksum-policy-aware zero-copy view
+// fast path for bounded-window batch prefetching. Implementations must return
+// hit=false for unverified cache entries whenever record checksum verification
+// is enabled so preloaded views never bypass IntegrityVerify.
+type LeafPageBatchViewReader interface {
+	ReadLeafPageUnsafeViewForBatch(ptr page.LeafLogPtr) (data []byte, lease LeafPageViewLease, hit bool, err error)
 }
 
 type preloadedLeafEntry struct {
@@ -40,9 +50,10 @@ type leafPrefetchWindow struct {
 	nextCursor int
 	scratchCtx *mergeScratch
 
-	missSlots [zipperLeafPrefetchWindow]int
-	missPtrs  [zipperLeafPrefetchWindow]page.LeafLogPtr
-	missDst   [zipperLeafPrefetchWindow][]byte
+	missSlots     [zipperLeafPrefetchWindow]int
+	missPtrs      [zipperLeafPrefetchWindow]page.LeafLogPtr
+	missDst       [zipperLeafPrefetchWindow][]byte
+	missCacheHits [zipperLeafPrefetchWindow]bool
 }
 
 var leafPrefetchWindowPool = sync.Pool{
@@ -124,40 +135,72 @@ func (w *leafPrefetchWindow) preload(z *Zipper, ptrs []page.LeafLogPtr, indices 
 	if !ok {
 		return fmt.Errorf("zipper: leaf page reader does not implement LeafPageBatchReader")
 	}
-	viewReader, hasViewReader := z.leafPageReader.(LeafPageUnsafeViewReader)
+	batchViewReader, hasBatchViewReader := z.leafPageReader.(LeafPageBatchViewReader)
+	var viewReader LeafPageUnsafeViewReader
+	hasViewReader := false
+	if !hasBatchViewReader {
+		viewReader, hasViewReader = z.leafPageReader.(LeafPageUnsafeViewReader)
+	}
 
 	w.scratchCtx = scratchCtx
 	w.count = len(ptrs)
 	w.nextCursor = 0
 
+	var leasedViewPtrs [zipperLeafPrefetchWindow]page.LeafLogPtr
+	leasedViewCount := 0
 	missCount := 0
 	for i, ptr := range ptrs {
 		w.indices[i] = indices[i]
-		if hasViewReader {
-			data, lease, hit, err := viewReader.ReadUnsafeView(ptr.ValuePtr())
-			if err != nil {
-				if lease != nil {
-					lease.ReleaseLeafLogPageView()
+		if hasBatchViewReader || hasViewReader {
+			// Guard against acquiring a second RLock lease on the same LeafLogPtr
+			// within one window (defensive corrupt-DAG hardening): fall through
+			// to the scratch-copy batch path for duplicate pointers.
+			dupView := false
+			for k := 0; k < leasedViewCount; k++ {
+				prev := leasedViewPtrs[k]
+				if prev.FileID == ptr.FileID && prev.Offset == ptr.Offset && prev.SubIndex == ptr.SubIndex {
+					dupView = true
+					break
 				}
-				w.ReleaseRemaining()
-				return err
 			}
-			if hit {
-				n, err := validateLoadedLeafLogNodeFrom("leaf-page reader cache", data)
+			if !dupView {
+				var (
+					data  []byte
+					lease LeafPageViewLease
+					hit   bool
+					err   error
+				)
+				if hasBatchViewReader {
+					data, lease, hit, err = batchViewReader.ReadLeafPageUnsafeViewForBatch(ptr)
+				} else {
+					data, lease, hit, err = viewReader.ReadUnsafeView(ptr.ValuePtr())
+				}
 				if err != nil {
 					if lease != nil {
 						lease.ReleaseLeafLogPageView()
 					}
 					w.ReleaseRemaining()
-					return fmt.Errorf("%w ptr=(file=%d off=%d len=0x%08x sub=%d)", err, ptr.FileID, ptr.Offset, ptr.RecordLengthHint, ptr.SubIndex)
+					return err
 				}
-				w.entries[i] = preloadedLeafEntry{
-					node:      n,
-					viewLease: lease,
-					source:    zipperNodeLoadLeafLogCache,
-					valid:     true,
+				if hit {
+					n, err := validateLoadedLeafLogNodeFrom("leaf-page reader cache", data)
+					if err != nil {
+						if lease != nil {
+							lease.ReleaseLeafLogPageView()
+						}
+						w.ReleaseRemaining()
+						return fmt.Errorf("%w ptr=(file=%d off=%d len=0x%08x sub=%d)", err, ptr.FileID, ptr.Offset, ptr.RecordLengthHint, ptr.SubIndex)
+					}
+					w.entries[i] = preloadedLeafEntry{
+						node:      n,
+						viewLease: lease,
+						source:    zipperNodeLoadLeafLogCache,
+						valid:     true,
+					}
+					leasedViewPtrs[leasedViewCount] = ptr
+					leasedViewCount++
+					continue
 				}
-				continue
 			}
 		}
 
@@ -179,7 +222,8 @@ func (w *leafPrefetchWindow) preload(z *Zipper, ptrs []page.LeafLogPtr, indices 
 		return nil
 	}
 
-	pages, cacheHits, err := batchReader.ReadLeafPagesBatchTo(w.missPtrs[:missCount], w.missDst[:missCount])
+	clear(w.missCacheHits[:missCount])
+	pages, cacheHits, err := batchReader.ReadLeafPagesBatchTo(w.missPtrs[:missCount], w.missDst[:missCount], w.missCacheHits[:missCount])
 	if err != nil {
 		w.ReleaseRemaining()
 		return err
@@ -188,12 +232,19 @@ func (w *leafPrefetchWindow) preload(z *Zipper, ptrs []page.LeafLogPtr, indices 
 		w.ReleaseRemaining()
 		return fmt.Errorf("zipper: leaf batch reader returned %d pages for %d pointers", len(pages), missCount)
 	}
-	if cacheHits < 0 {
-		cacheHits = 0
-	} else if cacheHits > missCount {
-		cacheHits = missCount
+	markedHits := 0
+	for j := 0; j < missCount; j++ {
+		if w.missCacheHits[j] {
+			markedHits++
+		}
 	}
-	remainingCacheHits := cacheHits
+	fallbackRemainingCacheHits := 0
+	if markedHits == 0 && cacheHits > 0 {
+		fallbackRemainingCacheHits = cacheHits
+		if fallbackRemainingCacheHits > missCount {
+			fallbackRemainingCacheHits = missCount
+		}
+	}
 	for j := 0; j < missCount; j++ {
 		slot := w.missSlots[j]
 		ptr := w.missPtrs[j]
@@ -201,12 +252,16 @@ func (w *leafPrefetchWindow) preload(z *Zipper, ptrs []page.LeafLogPtr, indices 
 		entry := &w.entries[slot]
 		buf := entry.scratch
 		usedScratch := len(data) > 0 && cap(buf) == page.PageSize && &data[0] == &buf[:1][0]
+		isCacheHit := w.missCacheHits[j]
+		if !isCacheHit && fallbackRemainingCacheHits > 0 {
+			isCacheHit = true
+			fallbackRemainingCacheHits--
+		}
 		source := zipperNodeLoadLeafLogScratch
 		sourceLabel := "leaf-page reader scratch"
-		if remainingCacheHits > 0 {
+		if isCacheHit {
 			source = zipperNodeLoadLeafLogCache
 			sourceLabel = "leaf-page reader cache"
-			remainingCacheHits--
 		} else if !usedScratch {
 			source = zipperNodeLoadLeafLogView
 			sourceLabel = "leaf-page reader view"
@@ -225,6 +280,7 @@ func (w *leafPrefetchWindow) preload(z *Zipper, ptrs []page.LeafLogPtr, indices 
 		entry.source = source
 	}
 	clear(w.missDst[:missCount])
+	clear(w.missCacheHits[:missCount])
 	return nil
 }
 

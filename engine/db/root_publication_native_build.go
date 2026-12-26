@@ -15,6 +15,8 @@ import (
 	"treedb.dev/internal/node"
 	"treedb.dev/internal/rootpublication"
 	"treedb.dev/internal/tree"
+	"treedb.dev/internal/valuelog"
+	"treedb.dev/internal/zipper"
 )
 
 const nativeOrderedRootMaxLeafLanes = 16
@@ -26,6 +28,73 @@ func nativeOrderedRootLeafLaneLimit() int {
 type nativeLeafLaneSlotPool struct {
 	mu    sync.Mutex
 	inUse []int
+}
+
+// pinnedValueLogLeafReader serves outer-leaf reads during a RootPublicationBuildGroup
+// directly from a group-pinned *valuelog.Set, avoiding per-batch Manager.CurrentSetNoRefresh
+// map allocations and Manager.Release exclusive RWMutex write-lock storms across
+// concurrent domain workers. Pointers referencing a newly rotated segment absent
+// from the pinned set fall back to Manager.
+type pinnedValueLogLeafReader struct {
+	set *valuelog.Set
+	mgr *valuelog.Manager
+}
+
+func (r *pinnedValueLogLeafReader) ReadChecksumEnabled() bool {
+	if r != nil && r.set != nil {
+		return r.set.ReadChecksumEnabled()
+	}
+	if r != nil && r.mgr != nil {
+		return r.mgr.ReadChecksumEnabled()
+	}
+	return true
+}
+
+func (r *pinnedValueLogLeafReader) ReadUnsafe(ptr page.ValuePtr) ([]byte, error) {
+	if r.set != nil {
+		if _, ok := r.set.Files[ptr.FileID]; ok {
+			return r.set.ReadUnsafe(ptr)
+		}
+	}
+	return r.mgr.ReadUnsafe(ptr)
+}
+
+func (r *pinnedValueLogLeafReader) ReadUnsafeTo(ptr page.ValuePtr, dst []byte) ([]byte, bool, error) {
+	if r.set != nil {
+		if _, ok := r.set.Files[ptr.FileID]; ok {
+			return r.set.ReadUnsafeTo(ptr, dst)
+		}
+	}
+	return r.mgr.ReadUnsafeTo(ptr, dst)
+}
+
+func (r *pinnedValueLogLeafReader) ReadUnsafeAppend(ptr page.ValuePtr, dst []byte) ([]byte, error) {
+	if r.set != nil {
+		if _, ok := r.set.Files[ptr.FileID]; ok {
+			return r.set.ReadUnsafeAppend(ptr, dst)
+		}
+	}
+	return r.mgr.ReadUnsafeAppend(ptr, dst)
+}
+
+func (r *pinnedValueLogLeafReader) ReadUnsafeAppendBatchWithWindow(ptrs []page.ValuePtr, dst [][]byte, win *valuelog.ReadAheadWindow) ([][]byte, error) {
+	if r.set != nil {
+		allInSet := true
+		var lastFileID uint32
+		for i, ptr := range ptrs {
+			if i == 0 || ptr.FileID != lastFileID {
+				if _, ok := r.set.Files[ptr.FileID]; !ok {
+					allInSet = false
+					break
+				}
+				lastFileID = ptr.FileID
+			}
+		}
+		if allInSet {
+			return r.set.ReadUnsafeAppendBatchWithWindow(ptrs, dst, win)
+		}
+	}
+	return r.mgr.ReadUnsafeAppendBatch(ptrs, dst)
 }
 
 var nativeOrderedRootLeafLaneSlots nativeLeafLaneSlotPool
@@ -219,9 +288,29 @@ func (group *RootPublicationBuildGroup) BuildNativeOrderedRoot(input OrderedRoot
 	tracker := group.tracker
 	baseSeq := group.baseSeq
 	collectRefDelta := db.shouldCollectValueLogRefDelta(baseSeq)
+	var pinnedLeafSet *valuelog.Set
+	if opts.outerLeavesInValueLog && db.valueLogManager != nil {
+		if group.leafReadSet == nil {
+			if set := db.valueLogManager.CurrentSetNoRefresh(); set != nil {
+				group.leafReadSet = set
+				group.leafReadReader = db.leafPageReader(&pinnedValueLogLeafReader{
+					set: set,
+					mgr: db.valueLogManager,
+				})
+			}
+		}
+		if group.leafReadSet != nil {
+			group.leafReadSet.RefCount.Add(1)
+			pinnedLeafSet = group.leafReadSet
+			opts.leafPageReader = group.leafReadReader
+		}
+	}
 	active := group.activeConcurrentNativeBuilds.Add(1)
 	group.mu.Unlock()
 	defer group.activeConcurrentNativeBuilds.Add(-1)
+	if pinnedLeafSet != nil {
+		defer func() { _ = db.valueLogManager.Release(pinnedLeafSet) }()
+	}
 
 	if !input.Delta.IsEmpty() {
 		if err := promoteOversizedNativeDeltaEntriesWithAppender(db, input.Delta, input.CheckInlineThreshold, group.appendNativeValueLogValuesConcurrent); err != nil {
@@ -239,10 +328,30 @@ func (group *RootPublicationBuildGroup) BuildNativeOrderedRoot(input OrderedRoot
 	}
 	// Native roots use the existing ordered-root DATA builder. PRIMARY private
 	// construction belongs only to the group's raw user-root path.
-	root, retired, metrics, result, err := db.publishOrderedRootDeltaBatchWithAllocatorResult(idx, input.BaseRoot, input.Delta, opts, tracker, tracker, input.IncludeDeletedOnColdBuild, collectRefDelta)
-	if err != nil {
-		group.markFailed()
-		return 0, err
+	// In COW freelist mode, over-allocating a per-domain batch and freeing the
+	// unused tail retires those pages into post-commit COW retirement where
+	// they cannot be reused within the same commit. Only use batchAllocTracker
+	// on non-COW freelists where FreeMany returns unused IDs immediately.
+	var (
+		root    uint64
+		retired []uint64
+		metrics adaptive.Metrics
+		result  zipper.ApplyResult
+	)
+	if tracker.alloc != nil && !tracker.alloc.COWEnabled() {
+		workerAlloc := batchAllocTracker{tracker: tracker}
+		root, retired, metrics, result, err = db.publishOrderedRootDeltaBatchWithAllocatorResult(idx, input.BaseRoot, input.Delta, opts, &workerAlloc, &workerAlloc, input.IncludeDeletedOnColdBuild, collectRefDelta)
+		releaseErr := workerAlloc.ReleaseUnused()
+		if err != nil || releaseErr != nil {
+			group.markFailed()
+			return 0, errors.Join(err, releaseErr)
+		}
+	} else {
+		root, retired, metrics, result, err = db.publishOrderedRootDeltaBatchWithAllocatorResult(idx, input.BaseRoot, input.Delta, opts, tracker, tracker, input.IncludeDeletedOnColdBuild, collectRefDelta)
+		if err != nil {
+			group.markFailed()
+			return 0, err
+		}
 	}
 	delta, err := db.buildAppliedOrderedRootDeltaBatchValueLogRefDeltaWithOuterLeaves(idx, baseSeq, input, orderedRootDeltaBatchGroupApplyResult{rootID: root, retired: retired, metrics: metrics, applyResult: result}, opts.outerLeavesInValueLog, false)
 	if err != nil {

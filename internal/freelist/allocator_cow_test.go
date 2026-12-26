@@ -820,3 +820,50 @@ func TestAllocatorCOWCandidateEncodesSealedReuseCapability(t *testing.T) {
 		t.Fatalf("candidate retired=%d allocatable(4)=%v, want capability-pruned durable state", generation.RetiredCount(), generation.Allocatable(4))
 	}
 }
+
+func TestAllocatorCOWAppendAndAllocManyPreserveInternalRouteEpoch(t *testing.T) {
+	p, err := pager.Open(filepath.Join(t.TempDir(), "index.db"), 64*1024)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	if _, err := p.Alloc(4); err != nil {
+		t.Fatal(err)
+	}
+	allocator := New(p, 0)
+	if allocator.COWEnabled() {
+		t.Fatal("expected COWEnabled=false before EnableCOWV1")
+	}
+	if err := allocator.EnableCOWV1(MustNewFreelistGenerationV1(1, 4, nil, nil), NewReservationLedger()); err != nil {
+		t.Fatal(err)
+	}
+	if !allocator.COWEnabled() {
+		t.Fatal("expected COWEnabled=true after EnableCOWV1")
+	}
+
+	epochBefore := p.RouteEpoch()
+	id1, err := allocator.Alloc(0)
+	if err != nil {
+		t.Fatalf("Alloc: %v", err)
+	}
+	id2, err := allocator.AllocAppend()
+	if err != nil {
+		t.Fatalf("AllocAppend: %v", err)
+	}
+	ids, err := allocator.AllocMany(8, id2)
+	if err != nil {
+		t.Fatalf("AllocMany(8): %v", err)
+	}
+	if len(ids) != 8 {
+		t.Fatalf("AllocMany len=%d want 8", len(ids))
+	}
+	if id1 != 4 || id2 != 5 || ids[0] != 6 || ids[7] != 13 {
+		t.Fatalf("unexpected allocated IDs: id1=%d id2=%d ids=%v", id1, id2, ids)
+	}
+	if got := p.PageCount(); got != 14 {
+		t.Fatalf("pager PageCount=%d want 14", got)
+	}
+	if epochAfter := p.RouteEpoch(); epochAfter != epochBefore {
+		t.Fatalf("COW append growth wiped internal route cache: RouteEpoch %d -> %d", epochBefore, epochAfter)
+	}
+}

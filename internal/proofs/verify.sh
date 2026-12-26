@@ -3,8 +3,26 @@ set -euo pipefail
 
 PROOFS_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
-if [ -d "$HOME/.elan/bin" ]; then
-  export PATH="$HOME/.elan/bin:$PATH"
+if [ -n "${HOME:-}" ] && [ -d "$HOME/.elan/bin" ]; then
+  export PATH="$HOME/.elan/bin${PATH:+:$PATH}"
+fi
+
+if ! command -v lean >/dev/null 2>&1 || ! command -v lake >/dev/null 2>&1; then
+  if [ -n "${HOME:-}" ] && [ -f "$PROOFS_DIR/lean-toolchain" ]; then
+    RAW_TOOLCHAIN="$(<"$PROOFS_DIR/lean-toolchain")"
+    RAW_TOOLCHAIN="${RAW_TOOLCHAIN#"${RAW_TOOLCHAIN%%[![:space:]]*}"}"
+    RAW_TOOLCHAIN="${RAW_TOOLCHAIN%"${RAW_TOOLCHAIN##*[![:space:]]}"}"
+    if [ -n "$RAW_TOOLCHAIN" ] && [[ "$RAW_TOOLCHAIN" != *..* ]] && [[ "$RAW_TOOLCHAIN" != *\\* ]] && [[ "$RAW_TOOLCHAIN" != *[[:space:]]* ]]; then
+      ENCODED_TOOLCHAIN="${RAW_TOOLCHAIN//\//--}"
+      ENCODED_TOOLCHAIN="${ENCODED_TOOLCHAIN//:/---}"
+      if [ -n "$ENCODED_TOOLCHAIN" ] && [ "$ENCODED_TOOLCHAIN" != "." ] && [ "$ENCODED_TOOLCHAIN" != ".." ] && [[ "$ENCODED_TOOLCHAIN" != */* ]]; then
+        CAND_BIN="$HOME/.elan/toolchains/$ENCODED_TOOLCHAIN/bin"
+        if [ -f "$CAND_BIN/lean" ] && [ -x "$CAND_BIN/lean" ] && [ -f "$CAND_BIN/lake" ] && [ -x "$CAND_BIN/lake" ]; then
+          export PATH="$CAND_BIN${PATH:+:$PATH}"
+        fi
+      fi
+    fi
+  fi
 fi
 
 if ! command -v lean >/dev/null 2>&1 || ! command -v lake >/dev/null 2>&1; then

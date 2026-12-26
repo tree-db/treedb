@@ -758,7 +758,25 @@ func (r *NativeJSONRead) getIntoWithFormat(id, dst []byte) ([]byte, DocumentForm
 	if r.domain.domain == nil {
 		return dst[:0], format, false, nil
 	}
-	entry, _, err := r.lookupEntry(id, true)
+	reconstruct := nativeColumnNeedsReconstruct(&r.meta)
+	var (
+		entry       node.LeafEntry
+		owned       bool
+		copiedToDst bool
+		err         error
+	)
+	entry, resolved, memErr := r.domain.memoryEntry(id)
+	if resolved {
+		err = memErr
+	} else if r.domain.domain.baseRoot == 0 {
+		return dst[:0], format, false, nil
+	} else if physicalInto, ok := r.capture.(nativePhysicalEntryIntoReader); ok && dst != nil && !reconstruct {
+		entry, err = physicalInto.NativeEntryAtRootInto(r.domain.domain.baseRoot, id, dst[:0])
+		owned = true
+		copiedToDst = true
+	} else {
+		entry, owned, err = r.lookupEntry(id, true)
+	}
 	if err != nil {
 		if errors.Is(err, tree.ErrKeyNotFound) {
 			return dst[:0], format, false, nil
@@ -770,9 +788,7 @@ func (r *NativeJSONRead) getIntoWithFormat(id, dst []byte) ([]byte, DocumentForm
 	}
 	var out []byte
 	if entry.Flags&node.FlagPointer != 0 {
-		if physical, ok := r.capture.(interface {
-			NativeValueAtPointerInto(page.ValuePtr, []byte, func(uint64) error) ([]byte, error)
-		}); ok {
+		if physical, ok := r.capture.(nativePhysicalValueIntoReader); ok {
 			out, err = physical.NativeValueAtPointerInto(entry.ValuePtr, dst[:0], nil)
 		} else {
 			var val []byte
@@ -784,10 +800,17 @@ func (r *NativeJSONRead) getIntoWithFormat(id, dst []byte) ([]byte, DocumentForm
 		if err != nil {
 			return dst[:0], format, false, err
 		}
+	} else if copiedToDst {
+		out = entry.Value
+		if out == nil {
+			out = dst[:0]
+		}
+	} else if owned && dst == nil && !reconstruct {
+		out = entry.Value
 	} else {
 		out = append(dst[:0], entry.Value...)
 	}
-	if nativeColumnNeedsReconstruct(&r.meta) {
+	if reconstruct {
 		reconstructed, rerr := r.reconstructColumnDocument(id, out)
 		if rerr != nil {
 			return dst[:0], format, false, rerr

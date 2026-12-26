@@ -421,6 +421,90 @@ type directBufferedInsertPlan struct {
 	pointerizedPtrs      []page.ValuePtr
 }
 
+const (
+	directBufferedInsertPlanPoolMaxEntries = 64
+	directBufferedInsertPlanPoolMaxRoots   = 16
+)
+
+var directBufferedInsertPlanPool = sync.Pool{
+	New: func() any {
+		return &directBufferedInsertPlan{}
+	},
+}
+
+func getDirectBufferedInsertPlan() *directBufferedInsertPlan {
+	return directBufferedInsertPlanPool.Get().(*directBufferedInsertPlan)
+}
+
+// reset clears all slice backing arrays and resets scalar fields so zero user
+// document/key bytes or pointers are retained or aliased across pooled reuses.
+func (p *directBufferedInsertPlan) reset() {
+	if p == nil {
+		return
+	}
+	clear(p.templateEntries[:cap(p.templateEntries)])
+	if cap(p.templateEntries) <= directBufferedInsertPlanPoolMaxEntries {
+		p.templateEntries = p.templateEntries[:0]
+	} else {
+		p.templateEntries = nil
+	}
+	clear(p.primaryEntries[:cap(p.primaryEntries)])
+	if cap(p.primaryEntries) <= directBufferedInsertPlanPoolMaxEntries {
+		p.primaryEntries = p.primaryEntries[:0]
+	} else {
+		p.primaryEntries = nil
+	}
+	clear(p.indexStateEntries[:cap(p.indexStateEntries)])
+	if cap(p.indexStateEntries) <= directBufferedInsertPlanPoolMaxEntries {
+		p.indexStateEntries = p.indexStateEntries[:0]
+	} else {
+		p.indexStateEntries = nil
+	}
+	clear(p.secondaryRootPlans[:cap(p.secondaryRootPlans)])
+	if cap(p.secondaryRootPlans) <= directBufferedInsertPlanPoolMaxRoots {
+		p.secondaryRootPlans = p.secondaryRootPlans[:0]
+	} else {
+		p.secondaryRootPlans = nil
+	}
+	clear(p.uniqueValueRootPlans[:cap(p.uniqueValueRootPlans)])
+	if cap(p.uniqueValueRootPlans) <= directBufferedInsertPlanPoolMaxRoots {
+		p.uniqueValueRootPlans = p.uniqueValueRootPlans[:0]
+	} else {
+		p.uniqueValueRootPlans = nil
+	}
+	clear(p.rootNames[:cap(p.rootNames)])
+	if cap(p.rootNames) <= directBufferedInsertPlanPoolMaxRoots {
+		p.rootNames = p.rootNames[:0]
+	} else {
+		p.rootNames = nil
+	}
+	clear(p.policies[:cap(p.policies)])
+	if cap(p.policies) <= directBufferedInsertPlanPoolMaxRoots {
+		p.policies = p.policies[:0]
+	} else {
+		p.policies = nil
+	}
+	clear(p.pointerizedPtrs[:cap(p.pointerizedPtrs)])
+	if cap(p.pointerizedPtrs) <= directBufferedInsertPlanPoolMaxEntries {
+		p.pointerizedPtrs = p.pointerizedPtrs[:0]
+	} else {
+		p.pointerizedPtrs = nil
+	}
+	p.templateRootName = ""
+	p.primaryRootName = ""
+	p.indexStateRootName = ""
+	p.stagedBytes = 0
+	p.pointerizePrimary = false
+}
+
+func putDirectBufferedInsertPlan(p *directBufferedInsertPlan) {
+	if p == nil {
+		return
+	}
+	p.reset()
+	directBufferedInsertPlanPool.Put(p)
+}
+
 type directBufferedUniqueValueRootPlan struct {
 	indexName string
 	valueType IndexValueType

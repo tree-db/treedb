@@ -2130,6 +2130,29 @@ func cloneTxnDocumentBytes(doc []byte) []byte {
 }
 
 const (
+	txnDocCloneSlabInlineBytes    = 512
+	txnDocCloneSlabMaxItem        = 4 << 10
+	txnDocCloneSlabMaxChunk       = 64 << 10
+	txnRowLockKeyInlineBytes      = 128
+	txnRowLockKeySlabMaxItem      = 256
+	txnRowLockKeySlabMaxChunk     = 4096
+	txnRowLocksMapPoolMaxLen      = 256
+	txnRowLockCountsMapPoolMaxLen = 32
+)
+
+var txnRowLocksMapPool = sync.Pool{
+	New: func() any {
+		return make(map[txnKeyID]RowLockMode, 4)
+	},
+}
+
+var txnRowLockCountsMapPool = sync.Pool{
+	New: func() any {
+		return make(map[string]int, 4)
+	},
+}
+
+const (
 	txnLockedReadCacheMaxEntries      = 8192
 	txnLockedReadCacheMaxBytes        = 16 << 20
 	txnLockedReadKeySlabChunkBytes    = 4096
@@ -2682,6 +2705,20 @@ type Transaction struct {
 	rowLocks                map[txnKeyID]RowLockMode
 	rowLockCounts           map[string]int
 	hasRowLocks             bool
+	rowLocksOversized       bool
+	borrowedMatMu           sync.Mutex // leaf lock (lock order: tx.mu -> borrowedMatMu -> mat.mu -> nativeRead.mu)
+	borrowedMatCapture      backenddb.NativeSemanticCapture
+	borrowedMatClosed       bool
+	borrowedMatInline       StoredDocumentJSONMaterializer
+	borrowedMatInlineUsed   bool
+	borrowedMatInlineBuf    [2]*StoredDocumentJSONMaterializer
+	borrowedMaterializers   []*StoredDocumentJSONMaterializer
+	docCloneInline          [txnDocCloneSlabInlineBytes]byte
+	docCloneSlab            []byte
+	docCloneSlabOff         int
+	rowLockKeyInline        [txnRowLockKeyInlineBytes]byte
+	rowLockKeySlab          []byte
+	rowLockKeyOff           int
 	elrDepTicket            uint64
 	rebaseSetSeq            uint64
 	forceFullRefresh        bool
@@ -2706,6 +2743,181 @@ func (tx *Transaction) getRowLockTable() *txnRowLockTable {
 	tbl := getRowLockTable(tx.manager)
 	tx.rowLockTable = tbl
 	return tbl
+}
+
+func (tx *Transaction) cloneDocBytesLocked(doc []byte) []byte {
+	n := len(doc)
+	if n == 0 {
+		return []byte{}
+	}
+	if tx == nil || n > txnDocCloneSlabMaxItem {
+		return cloneTxnDocumentBytes(doc)
+	}
+	if tx.docCloneSlab == nil && n <= len(tx.docCloneInline) {
+		tx.docCloneSlab = tx.docCloneInline[:]
+		tx.docCloneSlabOff = 0
+	}
+	if len(tx.docCloneSlab)-tx.docCloneSlabOff < n {
+		nextCap := len(tx.docCloneSlab) * 2
+		if nextCap < 1024 {
+			nextCap = 1024
+		}
+		if nextCap > txnDocCloneSlabMaxChunk {
+			nextCap = txnDocCloneSlabMaxChunk
+		}
+		if nextCap < n {
+			nextCap = n
+		}
+		tx.docCloneSlab = make([]byte, nextCap)
+		tx.docCloneSlabOff = 0
+	}
+	off := tx.docCloneSlabOff
+	end := off + n
+	out := tx.docCloneSlab[off:end:end]
+	copy(out, doc)
+	tx.docCloneSlabOff = end
+	return out
+}
+
+func (tx *Transaction) internRowLockKeyLocked(id []byte) string {
+	n := len(id)
+	if n == 0 {
+		return ""
+	}
+	if tx == nil || n > txnRowLockKeySlabMaxItem {
+		return string(id)
+	}
+	if tx.rowLockKeySlab == nil && n <= len(tx.rowLockKeyInline) {
+		tx.rowLockKeySlab = tx.rowLockKeyInline[:]
+		tx.rowLockKeyOff = 0
+	}
+	if len(tx.rowLockKeySlab)-tx.rowLockKeyOff < n {
+		nextCap := len(tx.rowLockKeySlab) * 2
+		if nextCap < 256 {
+			nextCap = 256
+		}
+		if nextCap > txnRowLockKeySlabMaxChunk {
+			nextCap = txnRowLockKeySlabMaxChunk
+		}
+		if nextCap < n {
+			nextCap = n
+		}
+		tx.rowLockKeySlab = make([]byte, nextCap)
+		tx.rowLockKeyOff = 0
+	}
+	start := tx.rowLockKeyOff
+	end := start + n
+	copy(tx.rowLockKeySlab[start:end], id)
+	tx.rowLockKeyOff = end
+	return unsafeStringFromBytes(tx.rowLockKeySlab[start:end])
+}
+
+func (tx *Transaction) ensureRowLocksMapLocked(hint int) {
+	if hint > txnRowLocksMapPoolMaxLen {
+		tx.rowLocksOversized = true
+	}
+	if tx.rowLocks != nil {
+		return
+	}
+	if hint <= txnRowLocksMapPoolMaxLen {
+		tx.rowLocks = txnRowLocksMapPool.Get().(map[txnKeyID]RowLockMode)
+		return
+	}
+	tx.rowLocks = make(map[txnKeyID]RowLockMode, hint)
+}
+
+func (tx *Transaction) registerBorrowedMaterializerLocked(mat *StoredDocumentJSONMaterializer) {
+	if mat == nil {
+		return
+	}
+	if tx.borrowedMaterializers == nil {
+		tx.borrowedMaterializers = tx.borrowedMatInlineBuf[:0]
+	}
+	tx.borrowedMaterializers = append(tx.borrowedMaterializers, mat)
+}
+
+func (tx *Transaction) closeBorrowedMaterializersAndDetachLocked(markClosed bool) error {
+	tx.borrowedMatMu.Lock()
+	tx.borrowedMatCapture = nil
+	if markClosed {
+		tx.borrowedMatClosed = true
+	}
+	var closeErr error
+	for i, mat := range tx.borrowedMaterializers {
+		tx.borrowedMaterializers[i] = nil
+		if mat != nil {
+			closeErr = errors.Join(closeErr, mat.Close())
+		}
+	}
+	tx.borrowedMaterializers = tx.borrowedMaterializers[:0]
+	tx.borrowedMatMu.Unlock()
+	return closeErr
+}
+
+func (tx *Transaction) setBorrowedMaterializerCaptureLocked(capture backenddb.NativeSemanticCapture) {
+	tx.borrowedMatMu.Lock()
+	if !tx.borrowedMatClosed {
+		tx.borrowedMatCapture = capture
+	}
+	tx.borrowedMatMu.Unlock()
+}
+
+// NewStoredDocumentJSONMaterializer prepares a reusable materializer for col
+// that borrows tx's pinned NativeSemanticCapture whenever available, avoiding a
+// redundant backend capture and pooling the derived NativeJSONRead.
+//
+// Borrowed materializers are automatically closed before tx.nativeCapture is
+// released on Read Committed snapshot refresh or transaction close; callers may
+// still invoke Close() safely because StoredDocumentJSONMaterializer.Close is
+// idempotent. It is safe to call even from inside tx.Update / rebase callbacks
+// (which already hold tx.mu) because borrowed materializer registration uses a
+// dedicated leaf mutex (tx.mu -> borrowedMatMu). When col.nativeJSON == nil,
+// tx == nil, or tx has no active native capture, this falls back to
+// col.NewStoredDocumentJSONMaterializer().
+func (tx *Transaction) NewStoredDocumentJSONMaterializer(col *Collection) (*StoredDocumentJSONMaterializer, error) {
+	if col == nil {
+		return nil, errCollectionNil
+	}
+	if tx == nil || col.nativeJSON == nil {
+		return col.NewStoredDocumentJSONMaterializer()
+	}
+	tx.borrowedMatMu.Lock()
+	capture := tx.borrowedMatCapture
+	if tx.borrowedMatClosed || capture == nil {
+		tx.borrowedMatMu.Unlock()
+		return col.NewStoredDocumentJSONMaterializer()
+	}
+	read, err := col.nativeJSON.captureFromSharedCapturePooled(capture, col.name)
+	if err != nil {
+		tx.borrowedMatMu.Unlock()
+		return nil, err
+	}
+	format := normalizedDocumentFormat(read.meta.Options.DocumentFormat)
+	if format == DocumentFormatTemplateV1 {
+		var mat *StoredDocumentJSONMaterializer
+		if !tx.borrowedMatInlineUsed {
+			tx.borrowedMatInlineUsed = true
+			mat = &tx.borrowedMatInline
+		} else {
+			mat = &StoredDocumentJSONMaterializer{}
+		}
+		mat.documentFormat = format
+		mat.nativeRead = read
+		mat.ownsNativeRead = true
+		mat.nativeReadPooled = true
+		tx.registerBorrowedMaterializerLocked(mat)
+		tx.borrowedMatMu.Unlock()
+		return mat, nil
+	}
+	relErr := read.releasePooled()
+	tx.borrowedMatMu.Unlock()
+	if relErr != nil {
+		return nil, relErr
+	}
+	if format != DocumentFormatJSON && format != DocumentFormatBSON {
+		return nil, backenddb.ErrNativeSemanticUnsupported
+	}
+	return &StoredDocumentJSONMaterializer{documentFormat: format}, nil
 }
 
 func (tx *Transaction) getCommitState() *txnCommitShardTable {
@@ -2902,6 +3114,7 @@ func (m *CollectionManager) BeginTransaction(opts ...TransactionOptions) (*Trans
 	}
 	tx.snap = snap
 	tx.nativeCapture = nativeCapture
+	tx.borrowedMatCapture = nativeCapture
 	tx.elrDepTicket = m.currentELRTicket()
 	m.txnCommitMu.RUnlock()
 
@@ -3147,6 +3360,7 @@ func (tx *Transaction) refreshSnapshotLocked() error {
 			delete(st.snapBaseline, docKey)
 		}
 	}
+	closeErr = errors.Join(closeErr, tx.closeBorrowedMaterializersAndDetachLocked(false))
 	if tx.nativeCapture != nil {
 		closeErr = errors.Join(closeErr, tx.nativeCapture.Close())
 	}
@@ -3154,6 +3368,7 @@ func (tx *Transaction) refreshSnapshotLocked() error {
 		closeErr = errors.Join(closeErr, tx.snap.Close())
 	}
 	tx.nativeCapture = newNativeCapture
+	tx.setBorrowedMaterializerCaptureLocked(newNativeCapture)
 	tx.snap = newSnap
 	tx.startSeq = newSeq
 	tx.forceFullRefresh = false
@@ -3187,7 +3402,7 @@ func (tx *Transaction) recomputeActiveTxnSeqLocked() {
 
 func (tx *Transaction) incRowLockCountLocked(colName string) {
 	if tx.rowLockCounts == nil {
-		tx.rowLockCounts = make(map[string]int, 4)
+		tx.rowLockCounts = txnRowLockCountsMapPool.Get().(map[string]int)
 	}
 	tx.rowLockCounts[colName]++
 }
@@ -3430,8 +3645,8 @@ func (tx *Transaction) Insert(collectionName string, id, document []byte) ([]byt
 	if err := tx.captureSnapshotBaselineLocked(st, id); err != nil {
 		return nil, err
 	}
-	ownedID := append([]byte(nil), id...)
-	ownedDoc := cloneTxnDocumentBytes(document)
+	ownedID := tx.cloneDocBytesLocked(id)
+	ownedDoc := tx.cloneDocBytesLocked(document)
 	tx.stageWriteLocked(st, txnStagedWrite{
 		op:       txnOpPut,
 		changeOp: txnChangeOpInsert,
@@ -3622,7 +3837,7 @@ func (tx *Transaction) InsertBatch(collectionName string, ids, documents [][]byt
 			docOff = docEnd
 			remainingDocBytes -= len(srcDoc)
 		} else {
-			ownedDoc = cloneTxnDocumentBytes(srcDoc)
+			ownedDoc = tx.cloneDocBytesLocked(srcDoc)
 		}
 
 		if trackReads {
@@ -3686,8 +3901,8 @@ func (tx *Transaction) Replace(collectionName string, id, document []byte) (bool
 	tx.stageWriteLocked(st, txnStagedWrite{
 		op:       txnOpPut,
 		changeOp: txnChangeOpReplace,
-		docID:    append([]byte(nil), id...),
-		document: cloneTxnDocumentBytes(document),
+		docID:    tx.cloneDocBytesLocked(id),
+		document: tx.cloneDocBytesLocked(document),
 	})
 	return true, nil
 }
@@ -3786,7 +4001,7 @@ func (tx *Transaction) ReplaceBatch(collectionName string, ids, documents [][]by
 			baselineOff = end
 			return owned
 		}
-		return cloneTxnDocumentBytes(src)
+		return tx.cloneDocBytesLocked(src)
 	}
 
 	// Pre-validate every row and resolve view existence/baselines before
@@ -4000,7 +4215,7 @@ func (tx *Transaction) ReplaceBatch(collectionName string, ids, documents [][]by
 			docOff = docEnd
 			remainingDocBytes -= len(srcDoc)
 		} else {
-			ownedDoc = cloneTxnDocumentBytes(srcDoc)
+			ownedDoc = tx.cloneDocBytesLocked(srcDoc)
 		}
 
 		tx.stageWriteWithKeyLocked(st, key, txnStagedWrite{
@@ -4055,7 +4270,7 @@ func (tx *Transaction) Update(collectionName string, id []byte, update func(curr
 			if w.op == txnOpDelete {
 				return false, false, nil
 			}
-			current = cloneTxnDocumentBytes(w.document)
+			current = tx.cloneDocBytesLocked(w.document)
 			found = true
 			foundInWrites = true
 		}
@@ -4069,7 +4284,7 @@ func (tx *Transaction) Update(collectionName string, id []byte, update func(curr
 			return false, false, nil
 		}
 	}
-	priorDoc := cloneTxnDocumentBytes(current)
+	priorDoc := tx.cloneDocBytesLocked(current)
 	replacement, changed, err := update(current)
 	if err != nil {
 		return true, false, err
@@ -4088,7 +4303,7 @@ func (tx *Transaction) Update(collectionName string, id []byte, update func(curr
 		op:            txnOpPut,
 		changeOp:      txnChangeOpUpdate,
 		docID:         ownedID,
-		document:      cloneTxnDocumentBytes(replacement),
+		document:      tx.cloneDocBytesLocked(replacement),
 		priorDocument: priorDoc,
 	})
 	return true, true, nil
@@ -4176,7 +4391,7 @@ func (tx *Transaction) stageReadCommittedRebase(
 			if readOnlyCallback {
 				cbInput = priorDoc
 			} else {
-				cbInput = cloneTxnDocumentBytes(priorDoc)
+				cbInput = tx.cloneDocBytesLocked(priorDoc)
 			}
 			if !ordinary {
 				if prevWrite.rebaseBatch != nil {
@@ -4205,7 +4420,7 @@ func (tx *Transaction) stageReadCommittedRebase(
 		if readOnlyCallback {
 			cbInput = priorDoc
 		} else {
-			cbInput = cloneTxnDocumentBytes(priorDoc)
+			cbInput = tx.cloneDocBytesLocked(priorDoc)
 		}
 	}
 	newDoc, chg, cbErr := rebase(cbInput)
@@ -4214,13 +4429,13 @@ func (tx *Transaction) stageReadCommittedRebase(
 	}
 	stageNewDoc := func() []byte {
 		if !readOnlyCallback {
-			return cloneTxnDocumentBytes(newDoc)
+			return tx.cloneDocBytesLocked(newDoc)
 		}
 		if len(newDoc) == 0 {
 			return []byte{}
 		}
 		if byteSlicesAlias(newDoc, priorDoc) || (hasPrev && byteSlicesAlias(newDoc, prevWrite.rebaseInput)) {
-			return cloneTxnDocumentBytes(newDoc)
+			return tx.cloneDocBytesLocked(newDoc)
 		}
 		return newDoc
 	}
@@ -4445,7 +4660,7 @@ func (tx *Transaction) StageReadCommittedRebaseBatchReadOnly(
 			inputOff = end
 			return owned
 		}
-		return cloneTxnDocumentBytes(src)
+		return tx.cloneDocBytesLocked(src)
 	}
 
 	for i, id := range ids {
@@ -4515,7 +4730,7 @@ func (tx *Transaction) StageReadCommittedRebaseBatchReadOnly(
 				return []byte{}
 			}
 			if byteSlicesAlias(newDoc, current) || (hasPrev && byteSlicesAlias(newDoc, prevWrite.rebaseInput)) {
-				return cloneTxnDocumentBytes(newDoc)
+				return tx.cloneDocBytesLocked(newDoc)
 			}
 			return newDoc
 		}
@@ -4793,7 +5008,7 @@ func (tx *Transaction) StageReadCommittedRebaseBatchIndexed(
 			inputOff = end
 			return owned
 		}
-		return cloneTxnDocumentBytes(src)
+		return tx.cloneDocBytesLocked(src)
 	}
 
 	for i, id := range ids {
@@ -4863,7 +5078,7 @@ func (tx *Transaction) StageReadCommittedRebaseBatchIndexed(
 				return []byte{}
 			}
 			if byteSlicesAlias(newDoc, current) || (hasPrev && byteSlicesAlias(newDoc, prevWrite.rebaseInput)) {
-				return cloneTxnDocumentBytes(newDoc)
+				return tx.cloneDocBytesLocked(newDoc)
 			}
 			return newDoc
 		}
@@ -5067,8 +5282,11 @@ func (tx *Transaction) LockKey(ctx context.Context, collectionName string, id []
 		ctx = context.Background()
 	}
 
-	key := txnKeyID{collection: collectionName, docID: string(id)}
-	var waitTbl *txnRowLockTable
+	var (
+		key         txnKeyID
+		keyInterned bool
+		waitTbl     *txnRowLockTable
+	)
 
 	for {
 		if err := ctx.Err(); err != nil {
@@ -5091,6 +5309,10 @@ func (tx *Transaction) LockKey(ctx context.Context, collectionName string, id []
 				waitTbl.clearWait(tx)
 			}
 			return false, ErrTxnReadOnly
+		}
+		if !keyInterned {
+			key = txnKeyID{collection: collectionName, docID: tx.internRowLockKeyLocked(id)}
+			keyInterned = true
 		}
 		st, err := tx.ensureCollectionLocked(collectionName)
 		if err != nil {
@@ -5161,9 +5383,7 @@ func (tx *Transaction) LockKey(ctx context.Context, collectionName string, id []
 				tx.mu.Unlock()
 				return false, ErrTxnConflict
 			}
-			if tx.rowLocks == nil {
-				tx.rowLocks = make(map[txnKeyID]RowLockMode, 4)
-			}
+			tx.ensureRowLocksMapLocked(4)
 			if prev, ok := tx.rowLocks[key]; !ok || (mode.isExclusive() && !prev.isExclusive()) {
 				if !ok {
 					tx.incRowLockCountLocked(collectionName)
@@ -5228,8 +5448,11 @@ func (tx *Transaction) LockKeyForReadCommittedRefresh(
 		ctx = context.Background()
 	}
 
-	key := txnKeyID{collection: collectionName, docID: string(id)}
-	var waitTbl *txnRowLockTable
+	var (
+		key         txnKeyID
+		keyInterned bool
+		waitTbl     *txnRowLockTable
+	)
 
 	for {
 		if err := ctx.Err(); err != nil {
@@ -5252,6 +5475,10 @@ func (tx *Transaction) LockKeyForReadCommittedRefresh(
 				waitTbl.clearWait(tx)
 			}
 			return false, nil, false, false, ErrTxnReadOnly
+		}
+		if !keyInterned {
+			key = txnKeyID{collection: collectionName, docID: tx.internRowLockKeyLocked(id)}
+			keyInterned = true
 		}
 		st, err := tx.ensureCollectionLocked(collectionName)
 		if err != nil {
@@ -5353,7 +5580,7 @@ func (tx *Transaction) LockKeyForReadCommittedRefresh(
 				st.ensureSnapBaselineMap(4)
 				var cachedDoc []byte
 				if found {
-					cachedDoc = cloneTxnDocumentBytes(doc)
+					cachedDoc = tx.cloneDocBytesLocked(doc)
 				}
 				st.snapBaseline[key.docID] = txnSnapBaseline{
 					existed: found,
@@ -5372,9 +5599,7 @@ func (tx *Transaction) LockKeyForReadCommittedRefresh(
 					tx.mu.Unlock()
 					return false, nil, false, true, nil
 				}
-				if tx.rowLocks == nil {
-					tx.rowLocks = make(map[txnKeyID]RowLockMode, 4)
-				}
+				tx.ensureRowLocksMapLocked(4)
 				if prev, ok := tx.rowLocks[key]; !ok || (mode.isExclusive() && !prev.isExclusive()) {
 					if !ok {
 						tx.incRowLockCountLocked(collectionName)
@@ -5390,9 +5615,7 @@ func (tx *Transaction) LockKeyForReadCommittedRefresh(
 				tx.mu.Unlock()
 				return true, ownedDoc, true, true, nil
 			}
-			if tx.rowLocks == nil {
-				tx.rowLocks = make(map[txnKeyID]RowLockMode, 4)
-			}
+			tx.ensureRowLocksMapLocked(4)
 			if prev, ok := tx.rowLocks[key]; !ok || (mode.isExclusive() && !prev.isExclusive()) {
 				if !ok {
 					tx.incRowLockCountLocked(collectionName)
@@ -5806,9 +6029,7 @@ func (tx *Transaction) LockKeysForReadCommittedRefreshBatch(
 						})
 						break
 					}
-					if tx.rowLocks == nil {
-						tx.rowLocks = make(map[txnKeyID]RowLockMode, remaining)
-					}
+					tx.ensureRowLocksMapLocked(remaining)
 					if !hadLock || (mode.isExclusive() && !prevMode.isExclusive()) {
 						if !hadLock {
 							tx.incRowLockCountLocked(collectionName)
@@ -5829,9 +6050,7 @@ func (tx *Transaction) LockKeysForReadCommittedRefreshBatch(
 					})
 					break
 				}
-				if tx.rowLocks == nil {
-					tx.rowLocks = make(map[txnKeyID]RowLockMode, remaining)
-				}
+				tx.ensureRowLocksMapLocked(remaining)
 				if !hadLock || (mode.isExclusive() && !prevMode.isExclusive()) {
 					if !hadLock {
 						tx.incRowLockCountLocked(collectionName)
@@ -6109,8 +6328,8 @@ func (tx *Transaction) putForReplay(collectionName string, id, document []byte) 
 	}
 	tx.stageWriteLocked(st, txnStagedWrite{
 		op:       txnOpPut,
-		docID:    append([]byte(nil), id...),
-		document: cloneTxnDocumentBytes(document),
+		docID:    tx.cloneDocBytesLocked(id),
+		document: tx.cloneDocBytesLocked(document),
 	})
 	return nil
 }
@@ -6332,7 +6551,7 @@ func (tx *Transaction) resolveRebaseWriteAtCommitLocked(st *txnCollectionState, 
 		out.doc = w.document
 		out.changed = !w.noopRebase
 		if keepOldDoc && (out.changed || !w.readOnlyCallback) {
-			out.oldDoc = cloneTxnDocumentBytes(liveDoc)
+			out.oldDoc = tx.cloneDocBytesLocked(liveDoc)
 		}
 		return out, true, nil
 	}
@@ -6361,17 +6580,17 @@ func (tx *Transaction) resolveRebaseWriteAtCommitLocked(st *txnCollectionState, 
 			if len(newDoc) == 0 {
 				out.doc = []byte{}
 			} else if byteSlicesAlias(newDoc, liveDoc) {
-				out.doc = cloneTxnDocumentBytes(newDoc)
+				out.doc = tx.cloneDocBytesLocked(newDoc)
 			} else {
 				out.doc = newDoc
 			}
 		}
 		if keepOldDoc {
-			out.oldDoc = cloneTxnDocumentBytes(liveDoc)
+			out.oldDoc = tx.cloneDocBytesLocked(liveDoc)
 		}
 		return out, false, nil
 	}
-	newDoc, chg, cbErr := rebaseFn(cloneTxnDocumentBytes(liveDoc))
+	newDoc, chg, cbErr := rebaseFn(tx.cloneDocBytesLocked(liveDoc))
 	if cbErr != nil {
 		if !validateOnly {
 			tx.addRebaseRejected()
@@ -6380,10 +6599,10 @@ func (tx *Transaction) resolveRebaseWriteAtCommitLocked(st *txnCollectionState, 
 	}
 	out.changed = chg
 	if chg {
-		out.doc = cloneTxnDocumentBytes(newDoc)
+		out.doc = tx.cloneDocBytesLocked(newDoc)
 	}
 	if keepOldDoc {
-		out.oldDoc = cloneTxnDocumentBytes(liveDoc)
+		out.oldDoc = tx.cloneDocBytesLocked(liveDoc)
 	}
 	return out, false, nil
 }
@@ -7243,6 +7462,11 @@ func (tx *Transaction) closeLockedWithCleanups(commitMuHeld bool, cleanups []fun
 	tx.collections = nil
 	tx.stagedWriteHints = nil
 	tx.savepoints = nil
+	tx.docCloneSlab = nil
+	tx.docCloneSlabOff = 0
+	tx.rowLockKeySlab = nil
+	tx.rowLockKeyOff = 0
+	closeErr = errors.Join(closeErr, tx.closeBorrowedMaterializersAndDetachLocked(true))
 	if tx.nativeCapture != nil {
 		closeErr = errors.Join(closeErr, tx.nativeCapture.Close())
 		tx.nativeCapture = nil
@@ -7284,8 +7508,23 @@ func (tx *Transaction) releaseRowLocksLocked() {
 		tx.clearLockedReadCacheLocked(st)
 	}
 	if tx.manager == nil {
-		tx.rowLocks = nil
-		tx.rowLockCounts = nil
+		if tx.rowLocks != nil {
+			m := tx.rowLocks
+			tx.rowLocks = nil
+			if !tx.rowLocksOversized && len(m) <= txnRowLocksMapPoolMaxLen {
+				clear(m)
+				txnRowLocksMapPool.Put(m)
+			}
+		}
+		tx.rowLocksOversized = false
+		if tx.rowLockCounts != nil {
+			m := tx.rowLockCounts
+			tx.rowLockCounts = nil
+			if len(m) <= txnRowLockCountsMapPoolMaxLen {
+				clear(m)
+				txnRowLockCountsMapPool.Put(m)
+			}
+		}
 		tx.hasRowLocks = false
 		return
 	}
@@ -7298,7 +7537,6 @@ func (tx *Transaction) releaseRowLocksLocked() {
 			tbl.clearWait(tx)
 			tbl.releaseAll(tx, tx.rowLocks)
 		}
-		tx.rowLocks = nil
 	} else {
 		tbl := tx.rowLockTable
 		if tbl == nil {
@@ -7308,7 +7546,23 @@ func (tx *Transaction) releaseRowLocksLocked() {
 			tbl.clearWait(tx)
 		}
 	}
-	tx.rowLockCounts = nil
+	if tx.rowLocks != nil {
+		m := tx.rowLocks
+		tx.rowLocks = nil
+		if !tx.rowLocksOversized && len(m) <= txnRowLocksMapPoolMaxLen {
+			clear(m)
+			txnRowLocksMapPool.Put(m)
+		}
+	}
+	tx.rowLocksOversized = false
+	if tx.rowLockCounts != nil {
+		m := tx.rowLockCounts
+		tx.rowLockCounts = nil
+		if len(m) <= txnRowLockCountsMapPoolMaxLen {
+			clear(m)
+			txnRowLockCountsMapPool.Put(m)
+		}
+	}
 	tx.hasRowLocks = false
 }
 
@@ -9357,8 +9611,14 @@ func (tx *Transaction) commitLegacyInnerLocked(ctx context.Context, replayIntent
 		allRootNames   []string
 		commits        []txnLegacyCollectionCommit
 		batchesToClose []*batch.Batch
+		planReleases   []func()
 		txnBatches     []commitlog.CollectionTxnBatch
 	)
+	defer func() {
+		for _, fn := range planReleases {
+			fn()
+		}
+	}()
 	defer func() {
 		for _, b := range batchesToClose {
 			_ = b.Close()
@@ -9435,7 +9695,7 @@ func (tx *Transaction) commitLegacyInnerLocked(ctx context.Context, replayIntent
 				if !snapExists {
 					docCountDelta++
 				}
-				doc := cloneTxnDocumentBytes(targetDoc)
+				doc := tx.cloneDocBytesLocked(targetDoc)
 				item.document = doc
 				item.primaryDocument = doc
 				item.hasPrimaryDocument = true
@@ -9501,10 +9761,11 @@ func (tx *Transaction) commitLegacyInnerLocked(ctx context.Context, replayIntent
 			continue
 		}
 
-		plan, err := buildNativeCRUDFinalPlan(colName, planner.options, runtimes, changed, len(changed), 2+len(runtimes))
+		plan, releasePlan, err := buildNativeCRUDFinalPlanPooled(colName, planner.options, runtimes, changed, len(changed), 2+len(runtimes))
 		if err != nil {
 			return err
 		}
+		planReleases = append(planReleases, releasePlan)
 
 		startIdx := len(allOrdered)
 
@@ -10208,8 +10469,8 @@ func (tx *Transaction) StageReplaceAllDocuments(collectionName string, docs []Do
 		tx.stageWriteLocked(st, txnStagedWrite{
 			op:       txnOpPut,
 			changeOp: txnChangeOpReplace,
-			docID:    append([]byte(nil), rec.ID...),
-			document: cloneTxnDocumentBytes(rec.Document),
+			docID:    tx.cloneDocBytesLocked(rec.ID),
+			document: tx.cloneDocBytesLocked(rec.Document),
 		})
 	}
 	return nil

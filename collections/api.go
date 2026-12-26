@@ -923,7 +923,10 @@ func (r *materializerNativeTemplateResolver) nextTemplateV1ID() (uint64, error) 
 // stored collection documents as JSON.
 type StoredDocumentJSONMaterializer struct {
 	mu                  sync.Mutex
+	closed              atomic.Bool
 	nativeRead          *NativeJSONRead
+	ownsNativeRead      bool
+	nativeReadPooled    bool
 	documentFormat      DocumentFormat
 	columnReconstructed bool
 	templateResolver    templateV1Resolver
@@ -943,16 +946,29 @@ type StoredDocumentJSONMaterializer struct {
 	beginForegroundRead func() func()
 }
 
-// Close releases resources held by the materializer.
+// IsClosed reports whether Close has already been invoked on this materializer.
+func (m *StoredDocumentJSONMaterializer) IsClosed() bool {
+	if m == nil {
+		return true
+	}
+	return m.closed.Load()
+}
+
+// Close releases resources held by the materializer. Close is idempotent.
 func (m *StoredDocumentJSONMaterializer) Close() error {
 	if m == nil {
 		return nil
 	}
 	if (m.documentFormat == DocumentFormatJSON || m.documentFormat == DocumentFormatBSON) && !m.columnReconstructed {
+		m.closed.Store(true)
 		return nil
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.closed.Load() {
+		return nil
+	}
+	m.closed.Store(true)
 	if m.retainLease != nil {
 		m.retainLease.Close()
 		m.retainLease = nil
@@ -961,7 +977,12 @@ func (m *StoredDocumentJSONMaterializer) Close() error {
 	m.retainLeaseBytes = 0
 	m.recRetainedBytes = 0
 	closeFn := m.closeFn
+	nativeRead := m.nativeRead
+	ownsNativeRead := m.ownsNativeRead
+	nativeReadPooled := m.nativeReadPooled
 	m.closeFn = nil
+	m.ownsNativeRead = false
+	m.nativeReadPooled = false
 	m.beginForegroundRead = nil
 	m.nativeRead = nil
 	m.templateResolver = nil
@@ -973,10 +994,16 @@ func (m *StoredDocumentJSONMaterializer) Close() error {
 	m.lastTplRec = templateV1Record{}
 	m.recByID = nil
 	m.recResolver = recordingTemplateV1Resolver{}
-	if closeFn == nil {
-		return nil
+	if closeFn != nil {
+		return closeFn()
 	}
-	return closeFn()
+	if nativeRead != nil && ownsNativeRead {
+		if nativeReadPooled {
+			return nativeRead.releasePooled()
+		}
+		return nativeRead.Close()
+	}
+	return nil
 }
 
 func (m *StoredDocumentJSONMaterializer) computeRetainedScratchBytesLocked() uint64 {
@@ -23023,10 +23050,19 @@ func buildDirectBufferedTemplateRootEntries(records []templateV1Record) []direct
 }
 
 func buildDirectBufferedPrimaryRootEntries(changed []preparedBatchUpdate, scratch *updateBatchPlanScratch) []directBufferedRootEntry {
+	return buildDirectBufferedPrimaryRootEntriesInto(nil, nil, changed, scratch)
+}
+
+func buildDirectBufferedPrimaryRootEntriesInto(dst []directBufferedRootEntry, keyBuf []byte, changed []preparedBatchUpdate, scratch *updateBatchPlanScratch) []directBufferedRootEntry {
 	if len(changed) == 0 {
 		return nil
 	}
-	entries := make([]directBufferedRootEntry, len(changed))
+	var entries []directBufferedRootEntry
+	if cap(dst) >= len(changed) {
+		entries = dst[:len(changed)]
+	} else {
+		entries = make([]directBufferedRootEntry, len(changed))
+	}
 	if scratch == nil {
 		totalKeyBytes := 0
 		for i := range changed {
@@ -23034,7 +23070,11 @@ func buildDirectBufferedPrimaryRootEntries(changed []preparedBatchUpdate, scratc
 		}
 		var keyArena []byte
 		if totalKeyBytes > 0 {
-			keyArena = make([]byte, totalKeyBytes)
+			if cap(keyBuf) >= totalKeyBytes {
+				keyArena = keyBuf[:totalKeyBytes]
+			} else {
+				keyArena = make([]byte, totalKeyBytes)
+			}
 		}
 		off := 0
 		for i := range changed {
@@ -28736,7 +28776,7 @@ func (c *Collection) NewStoredDocumentJSONMaterializer() (*StoredDocumentJSONMat
 		}
 		format := normalizedDocumentFormat(read.meta.Options.DocumentFormat)
 		if format == DocumentFormatTemplateV1 {
-			return &StoredDocumentJSONMaterializer{documentFormat: format, nativeRead: read, closeFn: read.Close}, nil
+			return &StoredDocumentJSONMaterializer{documentFormat: format, nativeRead: read, ownsNativeRead: true}, nil
 		}
 		err = read.Close()
 		if err != nil {

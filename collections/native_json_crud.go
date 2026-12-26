@@ -1014,6 +1014,23 @@ func (c *Collection) nativeDeleteBatchIfOnce(ids [][]byte, predicate func([]byte
 	return count, nil
 }
 
+type nativeCRUDInlinePlanNoIndex struct {
+	plan           directBufferedInsertPlan
+	primaryEntries [4]directBufferedRootEntry
+	rootNames      [2]string
+	policies       [2]backenddb.OrderedRootStoragePolicy
+	keyArena       [128]byte
+}
+
+type nativeCRUDInlinePlanIndexed struct {
+	plan              directBufferedInsertPlan
+	primaryEntries    [4]directBufferedRootEntry
+	indexStateEntries [4]directBufferedRootEntry
+	rootNames         [8]string
+	policies          [8]backenddb.OrderedRootStoragePolicy
+	keyArena          [128]byte
+}
+
 // The existing immutable primary/secondary builders are reused here. Index-state
 // uses exactly the same per-item encoder as the physical planner. Tombstones
 // represent the empty final document; no second mutable collection engine runs.
@@ -1021,8 +1038,61 @@ func buildNativeCRUDFinalPlan(name string, opts collectionOptions, runtimes []in
 	return buildNativeCRUDFinalPlanWithRootNames(name, "", "", opts, runtimes, changed, stateEntries, roots)
 }
 
+// buildNativeCRUDFinalPlanPooled builds a CRUD final plan using pooled plan and
+// scratch allocations for callers that own the plan lifecycle and invoke the
+// returned release function after consuming the plan.
+func buildNativeCRUDFinalPlanPooled(name string, opts collectionOptions, runtimes []indexRuntime, changed []preparedBatchUpdate, stateEntries, roots int) (*directBufferedInsertPlan, func(), error) {
+	plan := getDirectBufferedInsertPlan()
+	scratch := getUpdateBatchPlanScratch(len(changed), len(runtimes))
+	built, err := buildNativeCRUDFinalPlanCore(plan, scratch, nil, name, "", "", opts, runtimes, changed, stateEntries, roots)
+	if err != nil {
+		putDirectBufferedInsertPlan(plan)
+		putUpdateBatchPlanScratch(scratch)
+		return nil, nil, err
+	}
+	return built, func() {
+		putDirectBufferedInsertPlan(plan)
+		putUpdateBatchPlanScratch(scratch)
+	}, nil
+}
+
 func buildNativeCRUDFinalPlanWithRootNames(name, primaryRootName, indexStateRootName string, opts collectionOptions, runtimes []indexRuntime, changed []preparedBatchUpdate, stateEntries, roots int) (*directBufferedInsertPlan, error) {
-	primary := buildDirectBufferedPrimaryRootEntries(changed, nil)
+	persistIndexState := len(runtimes) > 0 && persistIndexStateForOptions(opts)
+	totalKeyBytes := 0
+	for i := range changed {
+		totalKeyBytes += len(changed[i].documentID)
+	}
+	var (
+		plan   *directBufferedInsertPlan
+		keyBuf []byte
+	)
+	if !persistIndexState && len(changed) <= 4 && totalKeyBytes <= 128 && roots <= 2 {
+		wrap := new(nativeCRUDInlinePlanNoIndex)
+		plan = &wrap.plan
+		plan.primaryEntries = wrap.primaryEntries[:0]
+		plan.rootNames = wrap.rootNames[:0]
+		plan.policies = wrap.policies[:0]
+		keyBuf = wrap.keyArena[:0]
+	} else if len(changed) <= 4 && totalKeyBytes <= 128 && roots <= 8 && (!persistIndexState || stateEntries <= 4) {
+		wrap := new(nativeCRUDInlinePlanIndexed)
+		plan = &wrap.plan
+		plan.primaryEntries = wrap.primaryEntries[:0]
+		if persistIndexState {
+			plan.indexStateEntries = wrap.indexStateEntries[:0]
+		}
+		plan.rootNames = wrap.rootNames[:0]
+		plan.policies = wrap.policies[:0]
+		keyBuf = wrap.keyArena[:0]
+	}
+	return buildNativeCRUDFinalPlanCore(plan, nil, keyBuf, name, primaryRootName, indexStateRootName, opts, runtimes, changed, stateEntries, roots)
+}
+
+func buildNativeCRUDFinalPlanCore(plan *directBufferedInsertPlan, scratch *updateBatchPlanScratch, keyBuf []byte, name, primaryRootName, indexStateRootName string, opts collectionOptions, runtimes []indexRuntime, changed []preparedBatchUpdate, stateEntries, roots int) (*directBufferedInsertPlan, error) {
+	var primaryDst []directBufferedRootEntry
+	if plan != nil {
+		primaryDst = plan.primaryEntries[:0]
+	}
+	primary := buildDirectBufferedPrimaryRootEntriesInto(primaryDst, keyBuf, changed, scratch)
 	for i := range primary {
 		if changed[i].document == nil {
 			primary[i].value = nil
@@ -1039,15 +1109,49 @@ func buildNativeCRUDFinalPlanWithRootNames(name, primaryRootName, indexStateRoot
 	if indexStateRootName == "" {
 		indexStateRootName = collectionIndexStateRootName(name)
 	}
-	plan := &directBufferedInsertPlan{
-		primaryRootName: primaryRootName, indexStateRootName: indexStateRootName,
-		primaryEntries: primary, secondaryRootPlans: secondary,
-		indexStateEntries: make([]directBufferedRootEntry, 0, stateEntries),
-		rootNames:         make([]string, 0, roots), policies: make([]backenddb.OrderedRootStoragePolicy, 0, roots),
+	persistIndexState := len(runtimes) > 0 && persistIndexStateForOptions(opts)
+	if plan == nil {
+		var indexState []directBufferedRootEntry
+		if persistIndexState && stateEntries > 0 {
+			indexState = make([]directBufferedRootEntry, 0, stateEntries)
+		}
+		plan = &directBufferedInsertPlan{
+			primaryRootName:    primaryRootName,
+			indexStateRootName: indexStateRootName,
+			primaryEntries:     primary,
+			secondaryRootPlans: secondary,
+			indexStateEntries:  indexState,
+			rootNames:          make([]string, 0, roots),
+			policies:           make([]backenddb.OrderedRootStoragePolicy, 0, roots),
+		}
+	} else {
+		plan.primaryRootName = primaryRootName
+		plan.indexStateRootName = indexStateRootName
+		plan.primaryEntries = primary
+		plan.secondaryRootPlans = secondary
+		if persistIndexState {
+			if cap(plan.indexStateEntries) < stateEntries {
+				plan.indexStateEntries = make([]directBufferedRootEntry, 0, stateEntries)
+			} else {
+				plan.indexStateEntries = plan.indexStateEntries[:0]
+			}
+		} else {
+			plan.indexStateEntries = plan.indexStateEntries[:0]
+		}
+		if cap(plan.rootNames) < roots {
+			plan.rootNames = make([]string, 0, roots)
+		} else {
+			plan.rootNames = plan.rootNames[:0]
+		}
+		if cap(plan.policies) < roots {
+			plan.policies = make([]backenddb.OrderedRootStoragePolicy, 0, roots)
+		} else {
+			plan.policies = plan.policies[:0]
+		}
 	}
 	plan.rootNames = append(plan.rootNames, plan.primaryRootName)
 	plan.policies = append(plan.policies, opts.dataStoragePolicy)
-	if len(runtimes) > 0 && persistIndexStateForOptions(opts) {
+	if persistIndexState {
 		for _, item := range changed {
 			if !item.indexStateChanged {
 				continue

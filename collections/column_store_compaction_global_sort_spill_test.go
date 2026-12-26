@@ -1511,3 +1511,349 @@ func TestGlobalSortSpillPreflightExactNullableFixedWidthAccounting(t *testing.T)
 		}
 	})
 }
+
+func TestGlobalSortSpillPreflightExactVarintCodeWidths(t *testing.T) {
+	cols := []ColumnStoreColumn{
+		{Name: "ID", ValueType: ColumnStoreValueInt64},
+		{Name: "Tag", ValueType: ColumnStoreValueString, Dictionary: true},
+	}
+
+	cases := []struct {
+		name           string
+		distinctValues int
+		repeatedLow    int
+	}{
+		{name: "above_128_with_repeated_low_codes", distinctValues: 200, repeatedLow: 50},
+		{name: "above_16384_with_repeated_low_codes", distinctValues: 16500, repeatedLow: 400},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			totalRows := tc.distinctValues + tc.repeatedLow
+			dict := make([]string, tc.distinctValues)
+			for i := 0; i < tc.distinctValues; i++ {
+				dict[i] = fmt.Sprintf("v-%05d", i)
+			}
+			cids := make([]int64, totalRows)
+			codes := make([]int64, totalRows)
+			refs := make([]spillRowRef, totalRows)
+			order := make([]uint32, totalRows)
+			for i := 0; i < totalRows; i++ {
+				cids[i] = int64(i)
+				if i < tc.distinctValues {
+					codes[i] = int64(i)
+				} else {
+					// Repeated low codes (0..9) stay 1-byte varints even after
+					// higher 2-byte/3-byte codes have been assigned.
+					codes[i] = int64(i % 10)
+				}
+				refs[i] = spillRowRef{physRow: uint32(i), partRow: uint32(i)}
+				order[i] = uint32(i)
+			}
+
+			t.Run("scatter_typed_dict", func(t *testing.T) {
+				colRoutes := []insertOnlyColumnRoute{{isTyped: true, srcIdx: 0}, {isTyped: true, srcIdx: 1}}
+				partIDs := &globalSortPartIDs{isDenseRange: true, baseID: 1}
+				partBuf := &globalSortTypedPartBuffer{
+					rows: totalRows,
+					columns: []globalSortTypedPartCol{
+						{colName: "ID", kind: gsPartColInt64, i64: cids},
+						{colName: "Tag", kind: gsPartColString, i64: codes, dictByCode: dict},
+					},
+				}
+				plan := buildScatterSpillPreflightPlan(cols, colRoutes, partIDs, partBuf)
+				var scratch globalSortSpillEncodeScratch
+				end, preflightBytes, err := selectNextGlobalSortScatterSpillSpan(&plan, partIDs, nil, partBuf, refs, 0, 64<<20, &scratch)
+				if err != nil {
+					t.Fatalf("selectNextGlobalSortScatterSpillSpan: %v", err)
+				}
+				if end != totalRows {
+					t.Fatalf("end=%d want %d", end, totalRows)
+				}
+				encoded, err := encodeGlobalSortSpillChunkAt(nil, 4, cols, colRoutes, partIDs, nil, partBuf, refs, &scratch)
+				if err != nil {
+					t.Fatalf("encodeGlobalSortSpillChunkAt: %v", err)
+				}
+				actualBytes := int64(len(encoded) - 4)
+				if preflightBytes != actualBytes {
+					t.Fatalf("scatter typed dict preflightBytes=%d != actualBytes=%d", preflightBytes, actualBytes)
+				}
+			})
+
+			t.Run("scatter_fallback_string", func(t *testing.T) {
+				colRoutes := []insertOnlyColumnRoute{{isTyped: true, srcIdx: 0}, {isTyped: true, srcIdx: 1}}
+				partIDs := &globalSortPartIDs{isDenseRange: true, baseID: 1}
+				fbVals := make([]columnDeclaredValue, totalRows)
+				for i := 0; i < totalRows; i++ {
+					fbVals[i] = columnDeclaredValue{Type: ColumnStoreValueString, Present: true, String: dict[codes[i]]}
+				}
+				partBuf := &globalSortTypedPartBuffer{
+					rows: totalRows,
+					columns: []globalSortTypedPartCol{
+						{colName: "ID", kind: gsPartColInt64, i64: cids},
+						{colName: "Tag", kind: gsPartColFallback, fallbackVals: fbVals},
+					},
+				}
+				plan := buildScatterSpillPreflightPlan(cols, colRoutes, partIDs, partBuf)
+				var scratch globalSortSpillEncodeScratch
+				end, preflightBytes, err := selectNextGlobalSortScatterSpillSpan(&plan, partIDs, nil, partBuf, refs, 0, 64<<20, &scratch)
+				if err != nil {
+					t.Fatalf("selectNextGlobalSortScatterSpillSpan: %v", err)
+				}
+				if end != totalRows {
+					t.Fatalf("end=%d want %d", end, totalRows)
+				}
+				encoded, err := encodeGlobalSortSpillChunkAt(nil, 4, cols, colRoutes, partIDs, nil, partBuf, refs, &scratch)
+				if err != nil {
+					t.Fatalf("encodeGlobalSortSpillChunkAt: %v", err)
+				}
+				actualBytes := int64(len(encoded) - 4)
+				if preflightBytes != actualBytes {
+					t.Fatalf("scatter fallback string preflightBytes=%d != actualBytes=%d", preflightBytes, actualBytes)
+				}
+			})
+
+			t.Run("compact_bucket", func(t *testing.T) {
+				b := newCompactSortBucket(cols, totalRows)
+				for i := 0; i < totalRows; i++ {
+					id := fmt.Sprintf("k-%06d", i)
+					b.idArena = append(b.idArena, id...)
+					b.idOffsets = append(b.idOffsets, uint32(len(b.idArena)))
+					b.cols[0].i64 = append(b.cols[0].i64, cids[i])
+					code, _, err := b.cols[1].strDict.intern([]byte(dict[codes[i]]))
+					if err != nil {
+						t.Fatalf("intern %d: %v", i, err)
+					}
+					b.cols[1].codes = append(b.cols[1].codes, code)
+					b.rows++
+				}
+				b.sealDictionaries()
+				plan := buildCompactBucketPreflightPlan(b)
+				var scratch globalSortSpillEncodeScratch
+				end, preflightBytes, err := selectNextCompactBucketSpillSpan(&plan, b, order, 0, 64<<20, &scratch)
+				if err != nil {
+					t.Fatalf("selectNextCompactBucketSpillSpan: %v", err)
+				}
+				if end != totalRows {
+					t.Fatalf("end=%d want %d", end, totalRows)
+				}
+				encoded := encodeCompactBucketSpillChunk(nil, b, order, &scratch)
+				if preflightBytes != int64(len(encoded)) {
+					t.Fatalf("compact bucket preflightBytes=%d != actualBytes=%d", preflightBytes, len(encoded))
+				}
+			})
+		})
+	}
+}
+
+func TestGlobalSortSpillScratchReleasesFallbackStrings(t *testing.T) {
+	cols := []ColumnStoreColumn{
+		{Name: "Tag", ValueType: ColumnStoreValueString},
+		{Name: "Flag", ValueType: ColumnStoreValueBool},
+	}
+	colRoutes := []insertOnlyColumnRoute{{isTyped: true, srcIdx: 0}, {isTyped: true, srcIdx: 1}}
+	partIDs := &globalSortPartIDs{isDenseRange: true, baseID: 1}
+	refs := []spillRowRef{{physRow: 0, partRow: 0}, {physRow: 1, partRow: 1}}
+
+	assertScratchClean := func(t *testing.T, scratch *globalSortSpillEncodeScratch) {
+		t.Helper()
+		for i, m := range scratch.preflightStrMaps {
+			if len(m) != 0 {
+				t.Fatalf("preflightStrMaps[%d] retained %d entries after return", i, len(m))
+			}
+		}
+		if len(scratch.localDict) != 0 {
+			t.Fatalf("localDict len=%d want 0", len(scratch.localDict))
+		}
+		backing := scratch.localDict[:cap(scratch.localDict)]
+		for i, s := range backing {
+			if s != "" {
+				t.Fatalf("localDict backing slot %d retained non-empty string %q", i, s)
+			}
+		}
+		if len(scratch.localDictMap) != 0 {
+			t.Fatalf("localDictMap retained %d entries after return", len(scratch.localDictMap))
+		}
+	}
+
+	// Normal success path: preflight map + encoder localDict/localDictMap are cleared
+	// while keeping their backing storage reusable.
+	partBuf := &globalSortTypedPartBuffer{
+		rows: 2,
+		columns: []globalSortTypedPartCol{
+			{
+				colName: "Tag",
+				kind:    gsPartColString,
+				i64:     []int64{10, 20},
+				revDict: map[int64]string{10: "ephemeral-alpha", 20: "ephemeral-beta"},
+			},
+			{
+				colName: "Flag",
+				kind:    gsPartColBool,
+				i64:     []int64{0, 1},
+			},
+		},
+	}
+	plan := buildScatterSpillPreflightPlan(cols, colRoutes, partIDs, partBuf)
+	var scratch globalSortSpillEncodeScratch
+	if _, _, err := selectNextGlobalSortScatterSpillSpan(&plan, partIDs, nil, partBuf, refs, 0, 64<<20, &scratch); err != nil {
+		t.Fatalf("selectNextGlobalSortScatterSpillSpan: %v", err)
+	}
+	if len(scratch.preflightStrMaps) != 1 || scratch.preflightStrMaps[0] == nil {
+		t.Fatalf("expected reusable preflightStrMaps[0]")
+	}
+	assertScratchClean(t, &scratch)
+
+	if _, err := encodeGlobalSortSpillChunkAt(nil, 4, cols, colRoutes, partIDs, nil, partBuf, refs, &scratch); err != nil {
+		t.Fatalf("encodeGlobalSortSpillChunkAt: %v", err)
+	}
+	if cap(scratch.localDict) == 0 || scratch.localDictMap == nil {
+		t.Fatalf("expected reusable localDict/localDictMap storage")
+	}
+	assertScratchClean(t, &scratch)
+
+	// Error path: missing revDict code on row 1 after row 0 populated both preflight
+	// and encoder scratch maps/slices must still clear all string references.
+	errPartBuf := &globalSortTypedPartBuffer{
+		rows: 2,
+		columns: []globalSortTypedPartCol{
+			{
+				colName: "Tag",
+				kind:    gsPartColString,
+				i64:     []int64{10, 999}, // 999 missing from revDict
+				revDict: map[int64]string{10: "ephemeral-error-row0"},
+			},
+			{
+				colName: "Flag",
+				kind:    gsPartColBool,
+				i64:     []int64{0, 1},
+			},
+		},
+	}
+	errPlan := buildScatterSpillPreflightPlan(cols, colRoutes, partIDs, errPartBuf)
+	if _, _, err := selectNextGlobalSortScatterSpillSpan(&errPlan, partIDs, nil, errPartBuf, refs, 0, 64<<20, &scratch); err == nil {
+		t.Fatalf("expected error from missing revDict code during preflight")
+	}
+	assertScratchClean(t, &scratch)
+
+	if _, err := encodeGlobalSortSpillChunkAt(nil, 4, cols, colRoutes, partIDs, nil, errPartBuf, refs, &scratch); err == nil {
+		t.Fatalf("expected error from missing revDict code during encode")
+	}
+	assertScratchClean(t, &scratch)
+}
+
+func TestGlobalSortSpillPreflightZeroCopyFallbackSizing(t *testing.T) {
+	cols := []ColumnStoreColumn{
+		{Name: "RawBytes", ValueType: ColumnStoreValueBytes},
+		{Name: "Vec", ValueType: ColumnStoreValueFloat32Vector},
+		{Name: "U32List", ValueType: ColumnStoreValueUint32List},
+		{Name: "Adj", ValueType: ColumnStoreValueAdjacencyList},
+		{Name: "StrList", ValueType: ColumnStoreValueStringList},
+		{Name: "StrFromBytes", ValueType: ColumnStoreValueString},
+	}
+	colRoutes := make([]insertOnlyColumnRoute, len(cols))
+	for i := range cols {
+		colRoutes[i] = insertOnlyColumnRoute{isTyped: true, srcIdx: i}
+	}
+
+	wideBytes := bytes.Repeat([]byte{0x5a}, 64<<10)
+	wideVec := make([]float32, 4096)
+	wideU32 := make([]uint32, 4096)
+	wideAdj := make([]uint32, 4096)
+	strList := []string{"first", strings.Repeat("s", 1024)}
+	strBytes := []byte("normalized-from-string-bytes-" + strings.Repeat("b", 512))
+
+	partBuf := &globalSortTypedPartBuffer{
+		rows: 2,
+		columns: []globalSortTypedPartCol{
+			{
+				colName: "RawBytes",
+				kind:    gsPartColFallback,
+				fallbackVals: []columnDeclaredValue{
+					{Type: ColumnStoreValueBytes, Present: true, Bytes: wideBytes},
+					{Type: ColumnStoreValueBytes, Present: true, Null: true},
+				},
+			},
+			{
+				colName: "Vec",
+				kind:    gsPartColFallback,
+				fallbackVals: []columnDeclaredValue{
+					{Type: ColumnStoreValueFloat32Vector, Present: true, Float32Vector: wideVec},
+					{Type: ColumnStoreValueFloat32Vector, Present: true, Float32Vector: wideVec[:64]},
+				},
+			},
+			{
+				colName: "U32List",
+				kind:    gsPartColFallback,
+				fallbackVals: []columnDeclaredValue{
+					{Type: ColumnStoreValueUint32List, Present: true, Uint32List: wideU32},
+					{Type: ColumnStoreValueUint32List, Present: false},
+				},
+			},
+			{
+				colName: "Adj",
+				kind:    gsPartColFallback,
+				fallbackVals: []columnDeclaredValue{
+					{Type: ColumnStoreValueAdjacencyList, Present: true, AdjacencyList: wideAdj},
+					{Type: ColumnStoreValueAdjacencyList, Present: true, AdjacencyList: wideAdj[:16]},
+				},
+			},
+			{
+				colName: "StrList",
+				kind:    gsPartColFallback,
+				fallbackVals: []columnDeclaredValue{
+					{Type: ColumnStoreValueStringList, Present: true, StringList: strList},
+					{Type: ColumnStoreValueStringList, Present: true, StringList: nil},
+				},
+			},
+			{
+				colName: "StrFromBytes",
+				kind:    gsPartColFallback,
+				fallbackVals: []columnDeclaredValue{
+					// Exercises cloneColumnDeclaredValueInto StringBytes -> String normalization.
+					{Type: ColumnStoreValueString, Present: true, StringBytes: strBytes},
+					{Type: ColumnStoreValueString, Present: true, StringBytes: strBytes},
+				},
+			},
+		},
+	}
+
+	partIDs := &globalSortPartIDs{isDenseRange: true, baseID: 1}
+	refs := []spillRowRef{{physRow: 0, partRow: 0}, {physRow: 1, partRow: 1}}
+	plan := buildScatterSpillPreflightPlan(cols, colRoutes, partIDs, partBuf)
+	var scratch globalSortSpillEncodeScratch
+
+	end, preflightBytes, err := selectNextGlobalSortScatterSpillSpan(&plan, partIDs, nil, partBuf, refs, 0, 64<<20, &scratch)
+	if err != nil {
+		t.Fatalf("selectNextGlobalSortScatterSpillSpan: %v", err)
+	}
+	if end != len(refs) {
+		t.Fatalf("end=%d want %d", end, len(refs))
+	}
+	encoded, err := encodeGlobalSortSpillChunkAt(nil, 4, cols, colRoutes, partIDs, nil, partBuf, refs, &scratch)
+	if err != nil {
+		t.Fatalf("encodeGlobalSortSpillChunkAt: %v", err)
+	}
+	actualBytes := int64(len(encoded) - 4)
+	if preflightBytes != actualBytes {
+		t.Fatalf("fallback preflightBytes=%d != actualBytes=%d", preflightBytes, actualBytes)
+	}
+
+	// Verify sizing non-string fallback columns (Bytes, Float32Vector, Uint32List,
+	// AdjacencyList, StringList) does zero payload-cloning heap allocations.
+	nonStrCols := cols[:5]
+	nonStrRoutes := colRoutes[:5]
+	nonStrPlan := buildScatterSpillPreflightPlan(nonStrCols, nonStrRoutes, partIDs, partBuf)
+	// Warm scratch once.
+	if _, _, err := selectNextGlobalSortScatterSpillSpan(&nonStrPlan, partIDs, nil, partBuf, refs, 0, 64<<20, &scratch); err != nil {
+		t.Fatalf("warm selectNextGlobalSortScatterSpillSpan: %v", err)
+	}
+	allocs := testing.AllocsPerRun(50, func() {
+		if _, _, err := selectNextGlobalSortScatterSpillSpan(&nonStrPlan, partIDs, nil, partBuf, refs, 0, 64<<20, &scratch); err != nil {
+			t.Fatalf("selectNextGlobalSortScatterSpillSpan: %v", err)
+		}
+	})
+	if allocs != 0 {
+		t.Fatalf("expected 0 allocations during fallback preflight sizing, got %.1f", allocs)
+	}
+}

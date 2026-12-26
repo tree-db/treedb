@@ -1413,6 +1413,9 @@ func encodedDeclaredValueBinarySize(v columnDeclaredValue) int64 {
 		return 1 + 1
 	case ColumnStoreValueString:
 		n := int64(len(v.String))
+		if v.StringBytes != nil {
+			n = int64(len(v.StringBytes))
+		}
 		return 1 + uvarintEncodedLen(uint64(n)) + n
 	case ColumnStoreValueBytes:
 		n := int64(len(v.Bytes))
@@ -2306,9 +2309,10 @@ type globalSortSpillEncodeScratch struct {
 	codeRemap        []uint32
 	codeRemapGen     []uint32
 	remapEpoch       uint32
+	preflightCode    []uint32
 	preflightGen     []uint32
 	preflightEpoch   uint32
-	preflightStrMaps []map[string]struct{}
+	preflightStrMaps []map[string]uint32
 }
 
 func (s *globalSortSpillEncodeScratch) nextPreflightEpoch(totalDictCodes int) uint32 {
@@ -2316,10 +2320,12 @@ func (s *globalSortSpillEncodeScratch) nextPreflightEpoch(totalDictCodes int) ui
 		return 0
 	}
 	if cap(s.preflightGen) < totalDictCodes {
+		s.preflightCode = make([]uint32, totalDictCodes)
 		s.preflightGen = make([]uint32, totalDictCodes)
 		s.preflightEpoch = 1
 		return 1
 	}
+	s.preflightCode = s.preflightCode[:totalDictCodes]
 	s.preflightGen = s.preflightGen[:totalDictCodes]
 	s.preflightEpoch++
 	if s.preflightEpoch == 0 {
@@ -2329,12 +2335,12 @@ func (s *globalSortSpillEncodeScratch) nextPreflightEpoch(totalDictCodes int) ui
 	return s.preflightEpoch
 }
 
-func (s *globalSortSpillEncodeScratch) preparePreflightStrMaps(count int) []map[string]struct{} {
+func (s *globalSortSpillEncodeScratch) preparePreflightStrMaps(count int) []map[string]uint32 {
 	if count <= 0 {
 		return nil
 	}
 	if cap(s.preflightStrMaps) < count {
-		next := make([]map[string]struct{}, count)
+		next := make([]map[string]uint32, count)
 		copy(next, s.preflightStrMaps)
 		s.preflightStrMaps = next
 	} else {
@@ -2342,12 +2348,18 @@ func (s *globalSortSpillEncodeScratch) preparePreflightStrMaps(count int) []map[
 	}
 	for i := 0; i < count; i++ {
 		if s.preflightStrMaps[i] == nil {
-			s.preflightStrMaps[i] = make(map[string]struct{})
+			s.preflightStrMaps[i] = make(map[string]uint32)
 		} else {
 			clear(s.preflightStrMaps[i])
 		}
 	}
 	return s.preflightStrMaps
+}
+
+func (s *globalSortSpillEncodeScratch) clearPreflightStrMaps() {
+	for i := range s.preflightStrMaps {
+		clear(s.preflightStrMaps[i])
+	}
 }
 
 func (s *globalSortSpillEncodeScratch) prepareCodes(n int) []uint32 {
@@ -2390,7 +2402,16 @@ func (s *globalSortSpillEncodeScratch) nextRemapEpoch(dictLen int) uint32 {
 	return s.remapEpoch
 }
 
+func (s *globalSortSpillEncodeScratch) clearLocalDictScratch() {
+	clear(s.localDict)
+	s.localDict = s.localDict[:0]
+	if s.localDictMap != nil {
+		clear(s.localDictMap)
+	}
+}
+
 func (s *globalSortSpillEncodeScratch) resetLocalDictMap() {
+	clear(s.localDict)
 	s.localDict = s.localDict[:0]
 	if s.localDictMap == nil {
 		s.localDictMap = make(map[string]uint32)
@@ -2543,6 +2564,11 @@ func encodeGlobalSortSpillChunkAt(
 	if scratch == nil {
 		scratch = &globalSortSpillEncodeScratch{}
 	}
+	defer func() {
+		if len(scratch.localDict) > 0 || len(scratch.localDictMap) > 0 {
+			scratch.clearLocalDictScratch()
+		}
+	}()
 	n := len(refs)
 	if estCap := headReserve + estimateGlobalSortSpillChunkBytes(cols, partIDs, n); cap(dst) < estCap {
 		newCap := cap(dst) * 2
@@ -2801,6 +2827,7 @@ func encodeGlobalSortSpillChunkAt(
 				for i, ref := range refs {
 					if route.isTyped {
 						if err := partBuf.writeValueAt(route.srcIdx, int(ref.partRow), &dv); err != nil {
+							scratch.localDict = localDict
 							return nil, err
 						}
 					} else {
@@ -2864,6 +2891,7 @@ func encodeGlobalSortSpillChunkAt(
 						}
 					}
 				}
+				scratch.clearLocalDictScratch()
 			}
 			continue
 		}
@@ -4776,9 +4804,7 @@ type compactBucketPreflightCol struct {
 	hasFlags      bool
 	fixedWidth    int64
 	hasNonPresent bool
-	presentCount  int
-	uniqueCount   int
-	codeWidth     int64
+	uniqueCount   uint32
 }
 
 type compactBucketPreflightPlan struct {
@@ -4885,11 +4911,10 @@ func selectNextCompactBucketSpillSpan(
 ) (int, int64, error) {
 	epoch := encodeScratch.nextPreflightEpoch(plan.totalDictCodes)
 	preflightGen := encodeScratch.preflightGen
+	preflightCode := encodeScratch.preflightCode
 	for di := range plan.dynCols {
 		plan.dynCols[di].hasNonPresent = false
-		plan.dynCols[di].presentCount = 0
 		plan.dynCols[di].uniqueCount = 0
-		plan.dynCols[di].codeWidth = 1
 	}
 
 	spanBytes := plan.baseHeaderBytes
@@ -4932,24 +4957,21 @@ func selectNextCompactBucketSpillSpan(
 					rowDelta++
 				}
 				sc := int(col.codes[r])
+				var localCode uint32
 				if sc >= 0 && sc < dc.dictLen {
 					slot := dc.genBase + sc
 					if preflightGen[slot] != epoch {
 						preflightGen[slot] = epoch
+						localCode = dc.uniqueCount
+						preflightCode[slot] = localCode
+						dc.uniqueCount++
 						sLen := int64(len(col.strDict.bytesAt(uint32(sc))))
 						rowDelta += uvarintEncodedLen(uint64(sLen)) + sLen
-						dc.uniqueCount++
-						if dc.uniqueCount == 0x81 {
-							dc.codeWidth = 2
-							rowDelta += int64(dc.presentCount)
-						} else if dc.uniqueCount == 0x4001 {
-							dc.codeWidth = 5
-							rowDelta += int64(dc.presentCount) * 3
-						}
+					} else {
+						localCode = preflightCode[slot]
 					}
 				}
-				dc.presentCount++
-				rowDelta += dc.codeWidth
+				rowDelta += uvarintEncodedLen(uint64(localCode))
 			case compactPreflightColFallback:
 				rowDelta += encodedDeclaredValueBinarySize(col.valueAt(int(r)))
 			}
@@ -8932,9 +8954,22 @@ type scatterSpillPreflightCol struct {
 	fixedWidth    int64
 	strMapIdx     int
 	hasNonPresent bool
-	presentCount  int
-	uniqueCount   int
-	codeWidth     int64
+	uniqueCount   uint32
+}
+
+// borrowGlobalSortTypedPartValue returns a read-only columnDeclaredValue for
+// (colIdx, partRow) without cloning variable-width slices from gsPartColFallback.
+// Callers must not mutate any returned slice. If a fallback value stores its
+// string in StringBytes, borrowGlobalSortTypedPartValue leaves StringBytes intact
+// so preflight sizing preserves cloneColumnDeclaredValueInto normalization without
+// copying payload bytes.
+func borrowGlobalSortTypedPartValue(partBuf *globalSortTypedPartBuffer, colIdx, partRow int, dst *columnDeclaredValue) error {
+	c := &partBuf.columns[colIdx]
+	if c.kind == gsPartColFallback {
+		*dst = c.fallbackVals[partRow]
+		return nil
+	}
+	return partBuf.writeValueAt(colIdx, partRow, dst)
 }
 
 type scatterSpillPreflightPlan struct {
@@ -9068,12 +9103,14 @@ func selectNextGlobalSortScatterSpillSpan(
 ) (int, int64, error) {
 	epoch := encodeScratch.nextPreflightEpoch(plan.totalDictCodes)
 	preflightGen := encodeScratch.preflightGen
+	preflightCode := encodeScratch.preflightCode
 	strMaps := encodeScratch.preparePreflightStrMaps(plan.strMapCount)
+	if plan.strMapCount > 0 {
+		defer encodeScratch.clearPreflightStrMaps()
+	}
 	for di := range plan.dynCols {
 		plan.dynCols[di].hasNonPresent = false
-		plan.dynCols[di].presentCount = 0
 		plan.dynCols[di].uniqueCount = 0
-		plan.dynCols[di].codeWidth = 1
 	}
 
 	var idOffsets []uint32
@@ -9128,27 +9165,24 @@ func selectNextGlobalSortScatterSpillSpan(
 					rowDelta++
 				}
 				sc := tc.i64[pr]
+				var localCode uint32
 				if uint64(sc) < uint64(dc.dictLen) {
 					slot := dc.genBase + int(sc)
 					if preflightGen[slot] != epoch {
 						preflightGen[slot] = epoch
+						localCode = dc.uniqueCount
+						preflightCode[slot] = localCode
+						dc.uniqueCount++
 						sLen := int64(len(tc.dictByCode[sc]))
 						rowDelta += uvarintEncodedLen(uint64(sLen)) + sLen
-						dc.uniqueCount++
-						if dc.uniqueCount == 0x81 {
-							dc.codeWidth = 2
-							rowDelta += int64(dc.presentCount)
-						} else if dc.uniqueCount == 0x4001 {
-							dc.codeWidth = 5
-							rowDelta += int64(dc.presentCount) * 3
-						}
+					} else {
+						localCode = preflightCode[slot]
 					}
 				}
-				dc.presentCount++
-				rowDelta += dc.codeWidth
+				rowDelta += uvarintEncodedLen(uint64(localCode))
 			case scatterPreflightColFallbackStr:
 				if dc.route.isTyped && partBuf != nil && dc.route.srcIdx < len(partBuf.columns) {
-					if err := partBuf.writeValueAt(dc.route.srcIdx, int(ref.partRow), &dv); err != nil {
+					if err := borrowGlobalSortTypedPartValue(partBuf, dc.route.srcIdx, int(ref.partRow), &dv); err != nil {
 						return 0, 0, err
 					}
 				} else if !dc.route.isTyped && len(rowAssetVals) > 0 {
@@ -9169,24 +9203,31 @@ func selectNextGlobalSortScatterSpillSpan(
 					rowDelta++
 				}
 				seen := strMaps[dc.strMapIdx]
-				if _, ok := seen[dv.String]; !ok {
-					seen[dv.String] = struct{}{}
-					sLen := int64(len(dv.String))
-					rowDelta += uvarintEncodedLen(uint64(sLen)) + sLen
-					dc.uniqueCount++
-					if dc.uniqueCount == 0x81 {
-						dc.codeWidth = 2
-						rowDelta += int64(dc.presentCount)
-					} else if dc.uniqueCount == 0x4001 {
-						dc.codeWidth = 5
-						rowDelta += int64(dc.presentCount) * 3
+				var localCode uint32
+				var ok bool
+				if dv.StringBytes != nil {
+					localCode, ok = seen[string(dv.StringBytes)]
+					if !ok {
+						localCode = dc.uniqueCount
+						seen[string(dv.StringBytes)] = localCode
+						dc.uniqueCount++
+						sLen := int64(len(dv.StringBytes))
+						rowDelta += uvarintEncodedLen(uint64(sLen)) + sLen
+					}
+				} else {
+					localCode, ok = seen[dv.String]
+					if !ok {
+						localCode = dc.uniqueCount
+						seen[dv.String] = localCode
+						dc.uniqueCount++
+						sLen := int64(len(dv.String))
+						rowDelta += uvarintEncodedLen(uint64(sLen)) + sLen
 					}
 				}
-				dc.presentCount++
-				rowDelta += dc.codeWidth
+				rowDelta += uvarintEncodedLen(uint64(localCode))
 			case scatterPreflightColDeclaredVal:
 				if dc.route.isTyped && partBuf != nil && dc.route.srcIdx < len(partBuf.columns) {
-					if err := partBuf.writeValueAt(dc.route.srcIdx, int(ref.partRow), &dv); err != nil {
+					if err := borrowGlobalSortTypedPartValue(partBuf, dc.route.srcIdx, int(ref.partRow), &dv); err != nil {
 						return 0, 0, err
 					}
 				} else if !dc.route.isTyped && len(rowAssetVals) > 0 {

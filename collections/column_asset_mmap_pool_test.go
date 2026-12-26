@@ -1219,3 +1219,116 @@ func TestColumnAssetMmapPool_PurgeRootNonBlockingSkipsActiveRefsAndContendedLock
 		t.Fatal("expected rootC empty after uncontended PurgeRootNonBlocking(rootC)")
 	}
 }
+
+func TestColumnAssetMmapPool_MissWindowUnlinkAndTruncateDoNotCacheStaleMapping(t *testing.T) {
+	if !i2MmapPoolPlatformSupportsMmap() {
+		t.Skip("mmap pooling requires unix platform")
+	}
+
+	root := backenddb.ColumnAssetRootDirPath(t.TempDir())
+	const namespace = "w16_miss_window_race_ns"
+
+	headerCache := newColumnPartHeaderCache(32)
+	pool := newColumnAssetMmapSegmentPoolWithHeaderCache(16, 64<<20, headerCache)
+	defer func() {
+		if err := pool.Close(); err != nil {
+			t.Fatalf("pool.Close: %v", err)
+		}
+		st := pool.stats()
+		if st.LiveMappings != 0 || st.ActiveRefs != 0 || st.Mmaps != st.Munmaps || st.OSOpens != st.OSCloses {
+			t.Fatalf("resource leak after Close: %+v", st)
+		}
+	}()
+
+	// 1. Unlink + InvalidateSegment overlapping the acquire miss window:
+	// reader already opened & mapped the valid inode before unlink, so its
+	// one-shot lease succeeds without spurious ENOENT, is NOT inserted into
+	// p.entries, and munmaps immediately upon lease.Release().
+	payload1 := bytes.Repeat([]byte("miss-window-unlinked-"), 256)
+	ref1, path1 := i2MmapPoolCreateSegment(t, root, namespace, 1, payload1)
+	var unlinkHookRan atomic.Bool
+	pool.testAfterOpenHook = func(cleanPath string) {
+		if cleanPath == filepath.Clean(path1) && unlinkHookRan.CompareAndSwap(false, true) {
+			if err := os.Remove(cleanPath); err != nil {
+				t.Errorf("os.Remove in miss window: %v", err)
+			}
+			if err := pool.InvalidateSegment(cleanPath); err != nil {
+				t.Errorf("InvalidateSegment in miss window: %v", err)
+			}
+		}
+	}
+
+	lease1, err := pool.acquire(root, namespace, ref1.FileID, path1)
+	if err != nil {
+		t.Fatalf("acquire during overlapping unlink+InvalidateSegment failed: %v", err)
+	}
+	if !unlinkHookRan.Load() {
+		t.Fatal("expected testAfterOpenHook to execute during cache miss")
+	}
+	if !bytes.Equal(lease1.bytes(), payload1) {
+		t.Fatal("in-flight lease1 payload mismatch")
+	}
+	stDuring1 := pool.stats()
+	if stDuring1.ActiveEntries != 0 || stDuring1.MappedBytes != 0 || stDuring1.LiveMappings != 1 || stDuring1.ActiveRefs != 1 {
+		t.Fatalf("expected one-shot retired lease omitted from p.entries while held, got %+v", stDuring1)
+	}
+	if err := lease1.Release(); err != nil {
+		t.Fatalf("lease1.Release: %v", err)
+	}
+	stAfter1 := pool.stats()
+	if stAfter1.ActiveEntries != 0 || stAfter1.LiveMappings != 0 || stAfter1.MappedBytes != 0 || stAfter1.ActiveRefs != 0 || stAfter1.Munmaps != 1 {
+		t.Fatalf("expected unlinked segment unmapped with 0 cached entries after Release(), got %+v", stAfter1)
+	}
+
+	// 2. Truncate + InvalidateSegment overlapping the acquire miss window:
+	// pre-truncate 6144B mapping must NOT be cached in p.entries; after Release()
+	// it unmaps immediately, and a subsequent acquire caches the 4096B file.
+	payload2 := bytes.Repeat([]byte("Z"), 6144)
+	ref2, path2 := i2MmapPoolCreateSegment(t, root, namespace, 2, payload2)
+	var truncHookRan atomic.Bool
+	pool.testAfterOpenHook = func(cleanPath string) {
+		if cleanPath == filepath.Clean(path2) && truncHookRan.CompareAndSwap(false, true) {
+			if err := os.Truncate(cleanPath, 4096); err != nil {
+				t.Errorf("os.Truncate in miss window: %v", err)
+			}
+			if err := pool.InvalidateSegment(cleanPath); err != nil {
+				t.Errorf("InvalidateSegment in miss window: %v", err)
+			}
+		}
+	}
+
+	lease2, err := pool.acquire(root, namespace, ref2.FileID, path2)
+	if err != nil {
+		t.Fatalf("acquire during overlapping truncate+InvalidateSegment failed: %v", err)
+	}
+	if !truncHookRan.Load() {
+		t.Fatal("expected truncate testAfterOpenHook to execute")
+	}
+	if len(lease2.bytes()) != 6144 {
+		t.Fatalf("in-flight pre-truncate lease2 len=%d want 6144", len(lease2.bytes()))
+	}
+	if st := pool.stats(); st.ActiveEntries != 0 || st.LiveMappings != 1 {
+		t.Fatalf("expected pre-truncate mapping omitted from p.entries, got %+v", st)
+	}
+	if err := lease2.Release(); err != nil {
+		t.Fatalf("lease2.Release: %v", err)
+	}
+	if st := pool.stats(); st.ActiveEntries != 0 || st.LiveMappings != 0 || st.Munmaps != 2 {
+		t.Fatalf("expected pre-truncate mapping unmapped on Release(), got %+v", st)
+	}
+
+	pool.testAfterOpenHook = nil
+	lease2Fresh, err := pool.acquire(root, namespace, ref2.FileID, path2)
+	if err != nil {
+		t.Fatalf("re-acquire truncated segment: %v", err)
+	}
+	if len(lease2Fresh.bytes()) != 4096 {
+		t.Fatalf("fresh post-truncate lease len=%d want 4096", len(lease2Fresh.bytes()))
+	}
+	if err := lease2Fresh.Release(); err != nil {
+		t.Fatalf("lease2Fresh.Release: %v", err)
+	}
+	if st := pool.stats(); st.ActiveEntries != 1 || st.LiveMappings != 1 || st.MappedBytes != 4096 {
+		t.Fatalf("expected fresh 4096B mapping cached cleanly, got %+v", st)
+	}
+}

@@ -452,6 +452,10 @@ func TestCollectionManagerPurgeReadCaches_ReclaimsTCAMmapAndPartHeaderCache(t *t
 	if !mgrA.HasRetainedReadCaches() {
 		t.Fatal("expected mgrA.HasRetainedReadCaches() == true after re-warming .tca reads")
 	}
+	mmapsARewarm, hdrsARewarm := colPurgeGlobalPoolCountForRootForTest(rootA)
+	if mmapsARewarm == 0 || hdrsARewarm == 0 {
+		t.Fatalf("expected warm mmap + part-header entries for rootA after re-warm query, got (%d,%d)", mmapsARewarm, hdrsARewarm)
+	}
 }
 
 func TestCollectionManagerClose_InvalidatesTCAMmapRoot(t *testing.T) {

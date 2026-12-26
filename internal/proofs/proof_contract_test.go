@@ -424,14 +424,18 @@ func isRunnableGoTestFunc(fn *ast.FuncDecl, testingAlias string) bool {
 var reLeanAxiomLine = regexp.MustCompile(`^'(.+)' (?:depends on axioms: \[[^\]]*\]|does not depend on any axioms)$`)
 
 func elanToolchainDirName(spec string) (string, bool) {
-	trimmed := strings.TrimSpace(spec)
+	const asciiSpace = " \t\r\n\v\f"
+	trimmed := strings.Trim(spec, asciiSpace)
 	if trimmed == "" {
 		return "", false
 	}
-	if strings.IndexFunc(trimmed, unicode.IsSpace) >= 0 {
-		return "", false
+	for i := 0; i < len(trimmed); i++ {
+		b := trimmed[i]
+		if b <= 0x20 || b >= 0x7f || b == '\\' {
+			return "", false
+		}
 	}
-	if strings.Contains(trimmed, `\`) || strings.Contains(trimmed, "..") || strings.ContainsRune(trimmed, 0) {
+	if strings.Contains(trimmed, "..") {
 		return "", false
 	}
 	encoded := strings.ReplaceAll(trimmed, "/", "--")

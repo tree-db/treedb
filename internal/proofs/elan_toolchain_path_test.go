@@ -26,7 +26,7 @@ func TestElanToolchainDirName(t *testing.T) {
 		},
 		{
 			name:   "trimmed_ascii_whitespace",
-			spec:   "  \tleanprover/lean4:v4.22.0-rc2 \r\n",
+			spec:   "  \t\v\fleanprover/lean4:v4.22.0-rc2 \r\n\v\f",
 			want:   "leanprover--lean4---v4.22.0-rc2",
 			wantOK: true,
 		},
@@ -84,6 +84,26 @@ func TestElanToolchainDirName(t *testing.T) {
 		{
 			name:   "nul_byte",
 			spec:   "leanprover/lean4:v4.22.0\x00rc2",
+			wantOK: false,
+		},
+		{
+			name:   "trailing_nbsp",
+			spec:   "leanprover/lean4:v4.22.0-rc2\u00a0",
+			wantOK: false,
+		},
+		{
+			name:   "leading_nbsp",
+			spec:   "\u00a0leanprover/lean4:v4.22.0-rc2",
+			wantOK: false,
+		},
+		{
+			name:   "non_ascii_utf8",
+			spec:   "leanprover/lean4:v4.22.0-é",
+			wantOK: false,
+		},
+		{
+			name:   "ascii_control_char",
+			spec:   "leanprover/lean4:v4.22.0\x07",
 			wantOK: false,
 		},
 	}
@@ -252,6 +272,16 @@ func TestFindLakeBinary_ElanCachedToolchainFallback(t *testing.T) {
 		writeFile(t, filepath.Join(cachedBin2, leanExe), 0o755)
 		if got := findLakeBinary(badProofsDir); got != "" {
 			t.Fatalf("expected empty when lean-toolchain invalid, got %q", got)
+		}
+
+		fakeHome3, nbspProofsDir, cachedBin3 := setupHomeAndProofs(t, "leanprover/lean4:v4.22.0-rc2\u00a0\n")
+		writeFile(t, filepath.Join(cachedBin3, lakeExe), 0o755)
+		writeFile(t, filepath.Join(cachedBin3, leanExe), 0o755)
+		nbspBin := filepath.Join(fakeHome3, ".elan", "toolchains", "leanprover--lean4---v4.22.0-rc2\u00a0", "bin")
+		writeFile(t, filepath.Join(nbspBin, lakeExe), 0o755)
+		writeFile(t, filepath.Join(nbspBin, leanExe), 0o755)
+		if got := findLakeBinary(nbspProofsDir); got != "" {
+			t.Fatalf("expected empty when lean-toolchain contains U+00A0, got %q", got)
 		}
 	})
 }
@@ -508,28 +538,121 @@ func TestVerifyShResolvesCachedElanToolchainWithoutElanBin(t *testing.T) {
 		}
 	})
 
-	t.Run("rejects_invalid_toolchain_specs", func(t *testing.T) {
-		for _, badSpec := range []string{
-			"../escape\n",
-			"leanprover/lean4 :v4.22.0-rc2\n",
-			"leanprover\\lean4:v4.22.0-rc2\n",
-			".\n",
-			"   \n",
+	t.Run("invalid_toolchain_spec_fails_closed", func(t *testing.T) {
+		for _, tc := range []struct {
+			name        string
+			spec        string
+			plantedDirs []string // relative to $HOME/.elan
+		}{
+			{
+				name: "dotdot_escape",
+				spec: "../escape\n",
+				plantedDirs: []string{
+					filepath.Join("toolchains", "..--escape", "bin"),
+					filepath.Join("escape", "bin"),
+				},
+			},
+			{
+				name: "internal_space",
+				spec: "leanprover/lean4 :v4.22.0-rc2\n",
+				plantedDirs: []string{
+					filepath.Join("toolchains", "leanprover--lean4 ---v4.22.0-rc2", "bin"),
+					filepath.Join("toolchains", "leanprover--lean4---v4.22.0-rc2", "bin"),
+				},
+			},
+			{
+				name: "backslash",
+				spec: "leanprover\\lean4:v4.22.0-rc2\n",
+				plantedDirs: []string{
+					filepath.Join("toolchains", "leanprover\\lean4---v4.22.0-rc2", "bin"),
+				},
+			},
+			{
+				name: "dot_only",
+				spec: ".\n",
+				plantedDirs: []string{
+					filepath.Join("toolchains", "bin"),
+				},
+			},
+			{
+				name: "whitespace_only",
+				spec: "   \n",
+				plantedDirs: []string{
+					filepath.Join("toolchains", "bin"),
+					filepath.Join("toolchains", "   ", "bin"),
+				},
+			},
+			{
+				name: "trailing_nbsp",
+				spec: "leanprover/lean4:v4.22.0-rc2\u00a0\n",
+				plantedDirs: []string{
+					filepath.Join("toolchains", "leanprover--lean4---v4.22.0-rc2", "bin"),
+					filepath.Join("toolchains", "leanprover--lean4---v4.22.0-rc2\u00a0", "bin"),
+				},
+			},
+			{
+				name: "trailing_nbsp_no_newline",
+				spec: "leanprover/lean4:v4.22.0-rc2\u00a0",
+				plantedDirs: []string{
+					filepath.Join("toolchains", "leanprover--lean4---v4.22.0-rc2", "bin"),
+					filepath.Join("toolchains", "leanprover--lean4---v4.22.0-rc2\u00a0", "bin"),
+				},
+			},
 		} {
-			verifyPath := setupVerifyDir(t, badSpec)
-			fakeHome := t.TempDir()
-			cmd := exec.Command(bashPath, verifyPath)
-			cmd.Env = []string{
-				"HOME=" + fakeHome,
-				"PATH=" + sysBin,
-			}
-			out, err := cmd.CombinedOutput()
-			if err == nil {
-				t.Fatalf("expected verify.sh to fail for invalid toolchain spec %q", badSpec)
-			}
-			if !strings.Contains(string(out), "ERROR: lean/lake not found on PATH") {
-				t.Fatalf("expected fail-closed lean/lake error for %q, got:\n%s", badSpec, string(out))
-			}
+			t.Run(tc.name, func(t *testing.T) {
+				verifyPath := setupVerifyDir(t, tc.spec)
+				fakeHome := t.TempDir()
+				markerPath := filepath.Join(t.TempDir(), "ran_marker")
+				for _, relDir := range tc.plantedDirs {
+					binDir := filepath.Join(fakeHome, ".elan", relDir)
+					writeFakeBin(t, filepath.Join(binDir, "lean"), "#!/bin/sh\necho lean > \""+markerPath+"\"\necho 'Lean (version 4.22.0-rc2, planted)'\n", 0o755)
+					writeFakeBin(t, filepath.Join(binDir, "lake"), "#!/bin/sh\necho lake > \""+markerPath+"\"\nexit 42\n", 0o755)
+				}
+
+				cmd := exec.Command(bashPath, verifyPath)
+				cmd.Env = []string{
+					"HOME=" + fakeHome,
+					"PATH=" + sysBin,
+				}
+				out, err := cmd.CombinedOutput()
+				var exitErr *exec.ExitError
+				if !errors.As(err, &exitErr) || exitErr.ExitCode() != 1 {
+					t.Fatalf("expected verify.sh exit code 1 for invalid toolchain spec %q, got err=%v\noutput:\n%s", tc.spec, err, string(out))
+				}
+				if !strings.Contains(string(out), "ERROR: lean/lake not found on PATH") {
+					t.Fatalf("expected fail-closed lean/lake error for %q, got:\n%s", tc.spec, string(out))
+				}
+				if _, statErr := os.Stat(markerPath); !os.IsNotExist(statErr) {
+					t.Fatalf("planted toolchain executable must not run for invalid spec %q (marker stat err=%v)\noutput:\n%s", tc.spec, statErr, string(out))
+				}
+			})
+		}
+	})
+
+	t.Run("non_ascii_nbsp_toolchain_pin_rejected_even_when_elan_bin_present", func(t *testing.T) {
+		verifyPath := setupVerifyDir(t, "leanprover/lean4:v4.22.0-rc2\u00a0\n")
+		fakeHome := t.TempDir()
+		markerPath := filepath.Join(t.TempDir(), "elan_ran_marker")
+		elanBin := filepath.Join(fakeHome, ".elan", "bin")
+
+		writeFakeBin(t, filepath.Join(elanBin, "lean"), "#!/bin/sh\necho lean > \""+markerPath+"\"\necho 'Lean (version 4.22.0-rc2, elan-bin)'\n", 0o755)
+		writeFakeBin(t, filepath.Join(elanBin, "lake"), "#!/bin/sh\necho lake > \""+markerPath+"\"\nexit 43\n", 0o755)
+
+		cmd := exec.Command(bashPath, verifyPath)
+		cmd.Env = []string{
+			"HOME=" + fakeHome,
+			"PATH=" + sysBin,
+		}
+		out, err := cmd.CombinedOutput()
+		var exitErr *exec.ExitError
+		if !errors.As(err, &exitErr) || exitErr.ExitCode() != 1 {
+			t.Fatalf("expected verify.sh exit code 1 for U+00A0 pin, got err=%v\noutput:\n%s", err, string(out))
+		}
+		if !strings.Contains(string(out), "contains invalid toolchain spec") {
+			t.Fatalf("expected invalid toolchain spec error for U+00A0 pin, got:\n%s", string(out))
+		}
+		if _, statErr := os.Stat(markerPath); !os.IsNotExist(statErr) {
+			t.Fatalf("lean/lake must not run when lean-toolchain contains U+00A0 (marker stat err=%v)\noutput:\n%s", statErr, string(out))
 		}
 	})
 

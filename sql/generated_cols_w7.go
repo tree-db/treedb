@@ -845,6 +845,28 @@ func patchDocBytesWithGeneratedColsMatProjInto(
 	proj *collections.RowFieldProjector,
 	projPaths []string,
 ) ([]byte, []byte, bool, error) {
+	return patchDocBytesWithGeneratedColsMatProjIntoCore(dst, ctx, mgr, col, schema, tableName, id, format, current, stagedRawJSON, hasStagedRawJSON, ops, mat, proj, projPaths, nil, false)
+}
+
+func patchDocBytesWithGeneratedColsMatProjIntoCore(
+	dst []byte,
+	ctx context.Context,
+	mgr *collections.CollectionManager,
+	col *collections.Collection,
+	schema *collections.RowSchema,
+	tableName string,
+	id []byte,
+	format collections.DocumentFormat,
+	current []byte,
+	stagedRawJSON []byte,
+	hasStagedRawJSON bool,
+	ops []compiledUpdateOp,
+	mat *collections.StoredDocumentJSONMaterializer,
+	proj *collections.RowFieldProjector,
+	projPaths []string,
+	lazyCommitMat *sqlRCRebaseBatchState,
+	propagateMatNotFound bool,
+) ([]byte, []byte, bool, error) {
 	hasGenCols := rowSchemaHasGeneratedCols(schema)
 	var (
 		repl        []byte
@@ -863,7 +885,7 @@ func patchDocBytesWithGeneratedColsMatProjInto(
 		if hasGenCols {
 			firstDst = nil
 		}
-		repl, patchedJSON, changed, err = patchDocBytesForTxWithMatProjInto(firstDst, col, format, current, stagedRawJSON, hasStagedRawJSON, ops, mat, proj, projPaths)
+		repl, patchedJSON, changed, err = patchDocBytesForTxWithMatProjIntoCore(firstDst, col, format, current, stagedRawJSON, hasStagedRawJSON, ops, mat, proj, projPaths, lazyCommitMat, propagateMatNotFound)
 		if err != nil {
 			return nil, nil, false, err
 		}
@@ -895,7 +917,11 @@ func patchDocBytesWithGeneratedColsMatProjInto(
 	if len(genOps) == 0 {
 		return repl, patchedJSON, changed, nil
 	}
-	repl2, patchedJSON2, changed2, err := patchDocBytesForTxWithMatProjInto(dst, col, format, baseDoc, baseJSON, hasBaseJSON, genOps, mat, nil, nil)
+	pass2Mat := mat
+	if pass2Mat == nil && changed && lazyCommitMat != nil && lazyCommitMat.commitMat != nil {
+		pass2Mat = lazyCommitMat.commitMat
+	}
+	repl2, patchedJSON2, changed2, err := patchDocBytesForTxWithMatProjIntoCore(dst, col, format, baseDoc, baseJSON, hasBaseJSON, genOps, pass2Mat, nil, nil, lazyCommitMat, propagateMatNotFound)
 	if err != nil {
 		return nil, nil, false, err
 	}

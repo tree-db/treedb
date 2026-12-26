@@ -3877,21 +3877,14 @@ func (s *sqlRCRebaseBatchState) applyIntoCore(
 		chg         bool
 		pErr        error
 	)
+	var lazyState *sqlRCRebaseBatchState
+	if useLazyCommitMat {
+		lazyState = s
+	}
 	if (useLazyCommitMat || propagateMatNotFound) && !rowSchemaHasGeneratedCols(s.schema) && len(rowOps) > 0 && !hasDeferredDefaultOps(rowOps) {
-		var lazyState *sqlRCRebaseBatchState
-		if useLazyCommitMat {
-			lazyState = s
-		}
 		repl, patchedJSON, chg, pErr = patchDocBytesForTxWithMatProjIntoCore(dst, s.col, s.format, docBytes, nil, false, rowOps, activeMat, activeProj, activeProjPaths, lazyState, propagateMatNotFound)
 	} else {
-		if useLazyCommitMat && activeMat == nil && s.format == collections.DocumentFormatTemplateV1 && s.col != nil {
-			m, mErr := s.acquireCommitMat()
-			if mErr != nil {
-				return nil, false, mErr
-			}
-			activeMat = m
-		}
-		repl, patchedJSON, chg, pErr = patchDocBytesWithGeneratedColsMatProjInto(dst, s.rebaseCtx, s.mgr, s.col, s.schema, s.tableName, id, s.format, docBytes, nil, false, rowOps, activeMat, activeProj, activeProjPaths)
+		repl, patchedJSON, chg, pErr = patchDocBytesWithGeneratedColsMatProjIntoCore(dst, s.rebaseCtx, s.mgr, s.col, s.schema, s.tableName, id, s.format, docBytes, nil, false, rowOps, activeMat, activeProj, activeProjPaths, lazyState, propagateMatNotFound)
 	}
 	if pErr != nil {
 		var se *SQLStateError
@@ -4005,7 +3998,7 @@ func (s *sqlRCRebaseBatchState) applyCommitRebase(idx int, docBytes []byte) ([]b
 	return repl, chg, err
 }
 
-func (s *sqlRCRebaseBatchState) closeCommitResources() {
+func (s *sqlRCRebaseBatchState) releaseCommitReaders() {
 	if s == nil {
 		return
 	}
@@ -4019,6 +4012,13 @@ func (s *sqlRCRebaseBatchState) closeCommitResources() {
 		s.commitProj = nil
 		sqlRCCommitRebaseProjectorCloses.Add(1)
 	}
+}
+
+func (s *sqlRCRebaseBatchState) closeCommitResources() {
+	if s == nil {
+		return
+	}
+	s.releaseCommitReaders()
 	s.commitPatchSlab.reset()
 }
 
@@ -4213,7 +4213,7 @@ func execUpdateInTx(
 					stagePatchSlab:  newSQLPatchDocSlab(len(targetIDs)),
 					commitPatchSlab: newSQLPatchDocSlab(len(targetIDs)),
 				}
-				matched, sErr := tx.StageReadCommittedRebaseBatchIndexed(
+				matched, sErr := tx.StageReadCommittedRebaseBatchIndexedWithAttemptRelease(
 					stmt.Table,
 					targetIDs,
 					func(i int, docBytes []byte) ([]byte, bool, error) {
@@ -4244,6 +4244,7 @@ func execUpdateInTx(
 						return repl, chg, nil
 					},
 					batchState.applyCommitRebase,
+					batchState.releaseCommitReaders,
 					batchState.closeCommitResources,
 				)
 				batchState.stagePatchSlab.reset()

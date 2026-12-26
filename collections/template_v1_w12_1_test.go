@@ -2,9 +2,12 @@ package collections
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
+	"strconv"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"unsafe"
 
@@ -629,4 +632,629 @@ func TestW12_1_NestedPatchUnderCOWBudgetPressureNoScratchRace(t *testing.T) {
 	if parsed["val"] != float64(15) {
 		t.Fatalf("unexpected val after patch: %s", js)
 	}
+}
+
+func TestW12_1_RebaseAttemptReleaseBeforeWriteReplay(t *testing.T) {
+	ctx := context.Background()
+
+	cowStatUint64 := func(t *testing.T, owner borrowedScanFixtureDB, key string) uint64 {
+		t.Helper()
+		st, ok := owner.(interface{ Stats() map[string]string })
+		if !ok {
+			t.Fatalf("owner %T does not implement Stats()", owner)
+		}
+		raw, ok := st.Stats()[key]
+		if !ok {
+			t.Fatalf("missing stat %q", key)
+		}
+		v, err := strconv.ParseUint(raw, 10, 64)
+		if err != nil {
+			t.Fatalf("parse stat %q=%q: %v", key, raw, err)
+		}
+		return v
+	}
+
+	t.Run("PartialConflictReleasesMaterializerBeforeWriteReplayAndTightBudget", func(t *testing.T) {
+		owner, mgr, col := openBorrowedScanFixture(t, t.TempDir(), true, 64, DocumentFormatTemplateV1, true)
+		defer func() {
+			_ = mgr.Close()
+			_ = owner.Close()
+		}()
+
+		const rowCount = 8
+		ids := make([][]byte, rowCount)
+		var enc TemplateV1Encoder
+		notePad := string(bytes.Repeat([]byte("x"), 2048))
+		for i := 0; i < rowCount; i++ {
+			ids[i] = []byte(fmt.Sprintf("r-%02d", i))
+			env, err := enc.EncodeDocumentJSON([]byte(fmt.Sprintf(`{"id":%d,"val":100,"note":%q}`, i, notePad)))
+			if err != nil {
+				t.Fatalf("EncodeDocumentJSON(%d): %v", i, err)
+			}
+			if _, err := col.Insert(ids[i], env); err != nil {
+				t.Fatalf("Insert(%d): %v", i, err)
+			}
+		}
+		if err := owner.Checkpoint(); err != nil {
+			t.Fatalf("Checkpoint: %v", err)
+		}
+
+		// Stage an 8-row READ COMMITTED rebase batch in tx1.
+		tx1, err := mgr.BeginTransaction(TransactionOptions{Isolation: IsolationReadCommitted})
+		if err != nil {
+			t.Fatalf("BeginTransaction tx1: %v", err)
+		}
+		stageMat, err := col.NewStoredDocumentJSONMaterializer()
+		if err != nil {
+			_ = tx1.Abort()
+			t.Fatalf("stageMat: %v", err)
+		}
+
+		var (
+			commitMat             *StoredDocumentJSONMaterializer
+			commitMatOpens        atomic.Int32
+			commitMatCloses       atomic.Int32
+			releaseCalls          atomic.Int32
+			cleanupCalls          atomic.Int32
+			commitSlab            []byte
+			commitSlabOff         int
+			leasesBeforeRelease   atomic.Uint64
+			leasesAfterRelease    atomic.Uint64
+			extBytesBeforeRelease atomic.Uint64
+			extBytesAfterRelease  atomic.Uint64
+			releaseBeforeCmt      atomic.Int32
+			cleanupBeforeCmt      atomic.Int32
+			matNilBeforeCmt       atomic.Bool
+		)
+
+		stageFn := func(idx int, doc []byte) ([]byte, bool, error) {
+			return stageMat.PatchTemplateV1Document(doc, []TemplateV1FieldPatch{PatchIncInt64("val", 10)})
+		}
+		commitFn := func(idx int, doc []byte) ([]byte, bool, error) {
+			if commitMat == nil {
+				m, mErr := col.NewStoredDocumentJSONMaterializer()
+				if mErr != nil {
+					return nil, false, mErr
+				}
+				commitMat = m
+				commitMatOpens.Add(1)
+			}
+			if commitSlab == nil {
+				commitSlab = make([]byte, 32<<10)
+				commitSlabOff = 0
+			}
+			dst := commitSlab[commitSlabOff:commitSlabOff:len(commitSlab)]
+			out, chg, pErr := commitMat.PatchTemplateV1DocumentInto(dst, doc, []TemplateV1FieldPatch{PatchIncInt64("val", 10)})
+			if pErr != nil || !chg {
+				return nil, false, pErr
+			}
+			if len(out) > 0 && &out[0] == &commitSlab[commitSlabOff] {
+				start := commitSlabOff
+				commitSlabOff += len(out)
+				out = commitSlab[start:commitSlabOff:commitSlabOff]
+			}
+			return out, true, nil
+		}
+		releaseFn := func() {
+			releaseCalls.Add(1)
+			if commitMat != nil {
+				leasesBeforeRelease.Store(cowStatUint64(t, owner, "treedb.cache.cow.external_leases"))
+				extBytesBeforeRelease.Store(cowStatUint64(t, owner, "treedb.cache.cow.external_bytes"))
+				_ = commitMat.Close()
+				commitMat = nil
+				commitMatCloses.Add(1)
+				leasesAfterRelease.Store(cowStatUint64(t, owner, "treedb.cache.cow.external_leases"))
+				extBytesAfterRelease.Store(cowStatUint64(t, owner, "treedb.cache.cow.external_bytes"))
+			}
+		}
+		cleanupFn := func() {
+			cleanupCalls.Add(1)
+			if commitMat != nil {
+				_ = commitMat.Close()
+				commitMat = nil
+				commitMatCloses.Add(1)
+			}
+			commitSlab = nil
+			commitSlabOff = 0
+		}
+
+		if matched, err := tx1.StageReadCommittedRebaseBatchIndexedWithAttemptRelease(
+			col.Name(), ids, stageFn, commitFn, releaseFn, cleanupFn,
+		); err != nil || matched != rowCount {
+			_ = stageMat.Close()
+			_ = tx1.Abort()
+			t.Fatalf("StageReadCommittedRebaseBatchIndexedWithAttemptRelease: matched=%d err=%v", matched, err)
+		}
+		if err := stageMat.Close(); err != nil {
+			_ = tx1.Abort()
+			t.Fatalf("stageMat.Close: %v", err)
+		}
+
+		// Concurrently update ONLY HALF the rows (partial conflict: 4 of 8 rows)
+		// so a row-count heuristic could never know when the last callback ran.
+		tx2, err := mgr.BeginTransaction(TransactionOptions{Isolation: IsolationReadCommitted})
+		if err != nil {
+			_ = tx1.Abort()
+			t.Fatalf("BeginTransaction tx2: %v", err)
+		}
+		tx2Mat, err := col.NewStoredDocumentJSONMaterializer()
+		if err != nil {
+			_ = tx2.Abort()
+			_ = tx1.Abort()
+			t.Fatalf("tx2Mat: %v", err)
+		}
+		for i := 0; i < rowCount/2; i++ {
+			cur, gErr := tx2.Get(col.Name(), ids[i])
+			if gErr != nil || cur == nil {
+				_ = tx2Mat.Close()
+				_ = tx2.Abort()
+				_ = tx1.Abort()
+				t.Fatalf("tx2.Get(%d): len=%d err=%v", i, len(cur), gErr)
+			}
+			patched, chg, pErr := tx2Mat.PatchTemplateV1Document(cur, []TemplateV1FieldPatch{PatchIncInt64("val", 5)})
+			if pErr != nil || !chg {
+				_ = tx2Mat.Close()
+				_ = tx2.Abort()
+				_ = tx1.Abort()
+				t.Fatalf("tx2 patch(%d): chg=%v err=%v", i, chg, pErr)
+			}
+			if _, rErr := tx2.Replace(col.Name(), ids[i], patched); rErr != nil {
+				_ = tx2Mat.Close()
+				_ = tx2.Abort()
+				_ = tx1.Abort()
+				t.Fatalf("tx2 Replace(%d): %v", i, rErr)
+			}
+		}
+		_ = tx2Mat.Close()
+		if err := tx2.Commit(ctx); err != nil {
+			_ = tx1.Abort()
+			t.Fatalf("tx2.Commit: %v", err)
+		}
+
+		// Verify right before ntx.Commit() (after Step 4 write replay) that
+		// releaseFn ALREADY closed commitMat (dropping its COW external leases
+		// and external bytes before write replay!) while cleanupFn has not run yet.
+		tx1.beforeNativeCommit = func() {
+			releaseBeforeCmt.Store(releaseCalls.Load())
+			cleanupBeforeCmt.Store(cleanupCalls.Load())
+			matNilBeforeCmt.Store(commitMat == nil)
+		}
+
+		if err := tx1.Commit(ctx); err != nil {
+			t.Fatalf("tx1.Commit: %v", err)
+		}
+
+		if got := releaseBeforeCmt.Load(); got != 1 {
+			t.Fatalf("releaseCalls before native commit = %d, want 1", got)
+		}
+		if !matNilBeforeCmt.Load() {
+			t.Fatalf("commitMat was STILL non-nil during native write replay/commit")
+		}
+		if got := cleanupBeforeCmt.Load(); got != 0 {
+			t.Fatalf("cleanupCalls before native commit = %d, want 0", got)
+		}
+		if got := commitMatOpens.Load(); got != 1 {
+			t.Fatalf("commitMatOpens = %d, want 1", got)
+		}
+		if got := commitMatCloses.Load(); got != 1 {
+			t.Fatalf("commitMatCloses = %d, want 1", got)
+		}
+		if got := cleanupCalls.Load(); got != 1 {
+			t.Fatalf("cleanupCalls after Commit = %d, want 1", got)
+		}
+		if leasesAfterRelease.Load() >= leasesBeforeRelease.Load() {
+			t.Fatalf("expected COW external_leases to drop on pre-replay release: before=%d after=%d",
+				leasesBeforeRelease.Load(), leasesAfterRelease.Load())
+		}
+		if extBytesAfterRelease.Load() >= extBytesBeforeRelease.Load() {
+			t.Fatalf("expected COW external_bytes to drop on pre-replay release: before=%d after=%d",
+				extBytesBeforeRelease.Load(), extBytesAfterRelease.Load())
+		}
+		if got := cowStatUint64(t, owner, "treedb.cache.cow.views"); got != 0 {
+			t.Fatalf("post-commit cow.views = %d, want 0", got)
+		}
+
+		// Verify all 8 rows committed exact values (conflicted rows: 100+5+10=115,
+		// unconflicted fast-path rows: 100+10=110) proving slab doc bytes stayed
+		// valid through write replay after commitMat closed.
+		verifyMat, err := col.NewStoredDocumentJSONMaterializer()
+		if err != nil {
+			t.Fatalf("verifyMat: %v", err)
+		}
+		defer func() { _ = verifyMat.Close() }()
+		for i := 0; i < rowCount; i++ {
+			stored, err := col.Get(ids[i])
+			if err != nil {
+				t.Fatalf("Get(%d): %v", i, err)
+			}
+			js, err := verifyMat.StoredDocumentJSON(stored)
+			if err != nil {
+				t.Fatalf("StoredDocumentJSON(%d): %v", i, err)
+			}
+			var doc map[string]any
+			if err := json.Unmarshal(js, &doc); err != nil {
+				t.Fatalf("json.Unmarshal(%d): %v", i, err)
+			}
+			want := float64(110)
+			if i < rowCount/2 {
+				want = 115
+			}
+			if doc["val"] != want {
+				t.Fatalf("row %d val=%v want %v (json=%s)", i, doc["val"], want, js)
+			}
+		}
+	})
+
+	t.Run("TightCOWBudgetAdmissionSucceedsAfterCommitMatRelease", func(t *testing.T) {
+		runScenario := func(t *testing.T, withAttemptRelease bool, leaveBytes uint64) (matCharge uint64, commitErr error) {
+			t.Helper()
+			owner, mgr, col := openBorrowedScanFixture(t, t.TempDir(), true, 64, DocumentFormatTemplateV1, true)
+			defer func() {
+				_ = mgr.Close()
+				_ = owner.Close()
+			}()
+
+			// Seed 2 small rows plus 16 distinct-shape template rows so warming
+			// commitMat retains substantial template-cache + patch-scratch COW
+			// external bytes while the 2-row commit replay itself stays small.
+			var enc TemplateV1Encoder
+			ids := [][]byte{[]byte("tb-1"), []byte("tb-2")}
+			for i, id := range ids {
+				env, err := enc.EncodeDocumentJSON([]byte(fmt.Sprintf(`{"id":%d,"val":10,"note":"small"}`, i)))
+				if err != nil {
+					t.Fatalf("EncodeDocumentJSON(%d): %v", i, err)
+				}
+				if _, err := col.Insert(id, env); err != nil {
+					t.Fatalf("Insert(%d): %v", i, err)
+				}
+			}
+			// Add one wider template row (~8 KiB) to warm commitMat's retained
+			// patchScratch + template cache without inflating the 2 small rebased rows.
+			bigPad := string(bytes.Repeat([]byte("z"), 8192))
+			bigID := []byte("tb-big")
+			bigEnv, err := enc.EncodeDocumentJSON([]byte(fmt.Sprintf(`{"id":99,"val":1,"big":%q}`, bigPad)))
+			if err != nil {
+				t.Fatalf("EncodeDocumentJSON(big): %v", err)
+			}
+			if _, err := col.Insert(bigID, bigEnv); err != nil {
+				t.Fatalf("Insert(big): %v", err)
+			}
+			if err := owner.Checkpoint(); err != nil {
+				t.Fatalf("Checkpoint: %v", err)
+			}
+			bigStored, err := col.Get(bigID)
+			if err != nil {
+				t.Fatalf("Get(big): %v", err)
+			}
+
+			tx1, err := mgr.BeginTransaction(TransactionOptions{Isolation: IsolationReadCommitted})
+			if err != nil {
+				t.Fatalf("BeginTransaction tx1: %v", err)
+			}
+			stageMat, err := col.NewStoredDocumentJSONMaterializer()
+			if err != nil {
+				_ = tx1.Abort()
+				t.Fatalf("stageMat: %v", err)
+			}
+
+			var (
+				commitMat   *StoredDocumentJSONMaterializer
+				drainLeases []interface{ Close() }
+				drainedOnce bool
+			)
+			releaseDrain := func() {
+				for _, l := range drainLeases {
+					l.Close()
+				}
+				drainLeases = nil
+			}
+			defer releaseDrain()
+
+			stageFn := func(idx int, doc []byte) ([]byte, bool, error) {
+				return stageMat.PatchTemplateV1Document(doc, []TemplateV1FieldPatch{PatchIncInt64("val", 4)})
+			}
+			commitFn := func(idx int, doc []byte) ([]byte, bool, error) {
+				if commitMat == nil {
+					extBefore := cowStatUint64(t, owner, "treedb.cache.cow.external_bytes")
+					m, mErr := col.NewStoredDocumentJSONMaterializer()
+					if mErr != nil {
+						return nil, false, mErr
+					}
+					commitMat = m
+					// Warm patchScratch + template cache on the wider row first so
+					// commitMat holds a measurable COW external charge.
+					_, _, _ = commitMat.PatchTemplateV1Document(bigStored, []TemplateV1FieldPatch{PatchIncInt64("val", 1)})
+					extAfter := cowStatUint64(t, owner, "treedb.cache.cow.external_bytes")
+					if extAfter > extBefore {
+						matCharge = extAfter - extBefore
+					}
+				}
+				out, chg, pErr := commitMat.PatchTemplateV1Document(doc, []TemplateV1FieldPatch{PatchIncInt64("val", 4)})
+				if pErr != nil || !chg {
+					return nil, false, pErr
+				}
+				if !drainedOnce && leaveBytes > 0 {
+					drainedOnce = true
+					commitMat.nativeRead.mu.Lock()
+					alloc := commitMat.nativeRead.capture.NativeAllocator()
+					commitMat.nativeRead.mu.Unlock()
+					reserve, rErr := alloc.AdmitNativeBytes(leaveBytes)
+					if rErr != nil {
+						return nil, false, rErr
+					}
+					for step := uint64(64 << 20); step >= 256; step >>= 1 {
+						for {
+							l, lErr := alloc.AdmitNativeBytes(step)
+							if lErr != nil {
+								break
+							}
+							drainLeases = append(drainLeases, l)
+						}
+					}
+					reserve.Close()
+				}
+				return out, true, nil
+			}
+			releaseFn := func() {
+				if commitMat != nil {
+					_ = commitMat.Close()
+					commitMat = nil
+				}
+			}
+			cleanupFn := func() {
+				releaseFn()
+			}
+
+			var onRelease func()
+			if withAttemptRelease {
+				onRelease = releaseFn
+			}
+			if matched, err := tx1.StageReadCommittedRebaseBatchIndexedWithAttemptRelease(
+				col.Name(), ids, stageFn, commitFn, onRelease, cleanupFn,
+			); err != nil || matched != len(ids) {
+				_ = stageMat.Close()
+				_ = tx1.Abort()
+				t.Fatalf("stage: matched=%d err=%v", matched, err)
+			}
+			_ = stageMat.Close()
+
+			// Concurrently update only ids[0] (partial conflict -> 1 commitFn call).
+			tx2, err := mgr.BeginTransaction(TransactionOptions{Isolation: IsolationReadCommitted})
+			if err != nil {
+				_ = tx1.Abort()
+				t.Fatalf("BeginTransaction tx2: %v", err)
+			}
+			cur, err := tx2.Get(col.Name(), ids[0])
+			if err != nil || cur == nil {
+				_ = tx2.Abort()
+				_ = tx1.Abort()
+				t.Fatalf("tx2.Get: %v", err)
+			}
+			m2, err := col.NewStoredDocumentJSONMaterializer()
+			if err != nil {
+				_ = tx2.Abort()
+				_ = tx1.Abort()
+				t.Fatalf("m2: %v", err)
+			}
+			patched, chg, err := m2.PatchTemplateV1Document(cur, []TemplateV1FieldPatch{PatchIncInt64("val", 3)})
+			_ = m2.Close()
+			if err != nil || !chg {
+				_ = tx2.Abort()
+				_ = tx1.Abort()
+				t.Fatalf("m2 patch: chg=%v err=%v", chg, err)
+			}
+			if _, err := tx2.Replace(col.Name(), ids[0], patched); err != nil {
+				_ = tx2.Abort()
+				_ = tx1.Abort()
+				t.Fatalf("tx2 Replace: %v", err)
+			}
+			if err := tx2.Commit(ctx); err != nil {
+				_ = tx1.Abort()
+				t.Fatalf("tx2.Commit: %v", err)
+			}
+
+			commitErr = tx1.Commit(ctx)
+			releaseDrain()
+			if commitErr == nil {
+				if got := cowStatUint64(t, owner, "treedb.cache.cow.views"); got != 0 {
+					t.Fatalf("post-commit cow.views=%d want 0", got)
+				}
+			}
+			return matCharge, commitErr
+		}
+
+		// Find the tight headroom threshold where keeping commitMat live rejects
+		// the commit, and verify releasing commitMat before write replay lets the
+		// EXACT same tight budget succeed!
+		matCharge, err := runScenario(t, true, 0)
+		if err != nil {
+			t.Fatalf("unconstrained baseline failed: %v", err)
+		}
+		if matCharge == 0 {
+			t.Fatalf("expected non-zero commitMat COW external charge")
+		}
+		// Binary search the minimal headroom required WITHOUT attempt release.
+		lo, hi := uint64(1024), uint64(4<<20)
+		for lo+4096 < hi {
+			mid := (lo + hi) / 2
+			if _, cErr := runScenario(t, false, mid); cErr != nil {
+				lo = mid
+			} else {
+				hi = mid
+			}
+		}
+		tightLeave := lo
+		if _, errNoRelease := runScenario(t, false, tightLeave); errNoRelease == nil {
+			t.Fatalf("expected commit without attempt release to fail at tightLeave=%d", tightLeave)
+		}
+		if _, errWithRelease := runScenario(t, true, tightLeave); errWithRelease != nil {
+			t.Fatalf("expected commit WITH attempt release to succeed at tightLeave=%d (matCharge=%d): %v",
+				tightLeave, matCharge, errWithRelease)
+		}
+		t.Logf("tight COW budget verified: matCharge=%d tightLeave=%d (no-release rejected, with-release succeeded)", matCharge, tightLeave)
+	})
+
+	t.Run("RetryAttemptReleasesMaterializerOnEveryAttempt", func(t *testing.T) {
+		owner, mgr, col := openBorrowedScanFixture(t, t.TempDir(), true, 64, DocumentFormatTemplateV1, true)
+		defer func() {
+			_ = mgr.Close()
+			_ = owner.Close()
+		}()
+
+		var enc TemplateV1Encoder
+		id := []byte("retry-1")
+		env, err := enc.EncodeDocumentJSON([]byte(`{"id":1,"val":50,"note":"seed"}`))
+		if err != nil {
+			t.Fatalf("EncodeDocumentJSON: %v", err)
+		}
+		if _, err := col.Insert(id, env); err != nil {
+			t.Fatalf("Insert: %v", err)
+		}
+
+		tx1, err := mgr.BeginTransaction(TransactionOptions{Isolation: IsolationReadCommitted})
+		if err != nil {
+			t.Fatalf("BeginTransaction tx1: %v", err)
+		}
+		stageMat, err := col.NewStoredDocumentJSONMaterializer()
+		if err != nil {
+			_ = tx1.Abort()
+			t.Fatalf("stageMat: %v", err)
+		}
+
+		var (
+			commitMat    *StoredDocumentJSONMaterializer
+			opens        atomic.Int32
+			closes       atomic.Int32
+			releases     atomic.Int32
+			cleanups     atomic.Int32
+			attemptHooks atomic.Int32
+			watchStream  *ChangeStream
+			watchErr     error
+		)
+		stageFn := func(idx int, doc []byte) ([]byte, bool, error) {
+			return stageMat.PatchTemplateV1Document(doc, []TemplateV1FieldPatch{PatchIncInt64("val", 7)})
+		}
+		commitFn := func(idx int, doc []byte) ([]byte, bool, error) {
+			if commitMat == nil {
+				m, mErr := col.NewStoredDocumentJSONMaterializer()
+				if mErr != nil {
+					return nil, false, mErr
+				}
+				commitMat = m
+				opens.Add(1)
+			}
+			return commitMat.PatchTemplateV1Document(doc, []TemplateV1FieldPatch{PatchIncInt64("val", 7)})
+		}
+		releaseFn := func() {
+			releases.Add(1)
+			if commitMat != nil {
+				_ = commitMat.Close()
+				commitMat = nil
+				closes.Add(1)
+			}
+		}
+		cleanupFn := func() {
+			cleanups.Add(1)
+			if commitMat != nil {
+				_ = commitMat.Close()
+				commitMat = nil
+				closes.Add(1)
+			}
+		}
+
+		if _, err := tx1.StageReadCommittedRebaseBatchIndexedWithAttemptRelease(
+			col.Name(), [][]byte{id}, stageFn, commitFn, releaseFn, cleanupFn,
+		); err != nil {
+			_ = stageMat.Close()
+			_ = tx1.Abort()
+			t.Fatalf("stage tx1: %v", err)
+		}
+		_ = stageMat.Close()
+
+		// Concurrent update triggers slow-path rebase on tx1.Commit.
+		tx2, err := mgr.BeginTransaction(TransactionOptions{Isolation: IsolationReadCommitted})
+		if err != nil {
+			_ = tx1.Abort()
+			t.Fatalf("BeginTransaction tx2: %v", err)
+		}
+		cur, err := tx2.Get(col.Name(), id)
+		if err != nil || cur == nil {
+			_ = tx2.Abort()
+			_ = tx1.Abort()
+			t.Fatalf("tx2.Get: len=%d err=%v", len(cur), err)
+		}
+		m2, err := col.NewStoredDocumentJSONMaterializer()
+		if err != nil {
+			_ = tx2.Abort()
+			_ = tx1.Abort()
+			t.Fatalf("m2: %v", err)
+		}
+		patched, chg, err := m2.PatchTemplateV1Document(cur, []TemplateV1FieldPatch{PatchIncInt64("val", 3)})
+		_ = m2.Close()
+		if err != nil || !chg {
+			_ = tx2.Abort()
+			_ = tx1.Abort()
+			t.Fatalf("m2 patch: chg=%v err=%v", chg, err)
+		}
+		if _, err := tx2.Replace(col.Name(), id, patched); err != nil {
+			_ = tx2.Abort()
+			_ = tx1.Abort()
+			t.Fatalf("tx2 Replace: %v", err)
+		}
+		if err := tx2.Commit(ctx); err != nil {
+			_ = tx1.Abort()
+			t.Fatalf("tx2.Commit: %v", err)
+		}
+
+		// Register a Watch inside attempt 1's beforeNativeCommit to force
+		// retryForOldDoc (attempt 2), verifying releaseFn ran before write replay
+		// on BOTH attempts.
+		tx1.beforeNativeCommit = func() {
+			n := attemptHooks.Add(1)
+			if commitMat != nil {
+				t.Errorf("attempt %d: commitMat still open in beforeNativeCommit", n)
+			}
+			if got := releases.Load(); got != n {
+				t.Errorf("attempt %d: releases=%d want %d", n, got, n)
+			}
+			if n == 1 {
+				watchStream, watchErr = mgr.Watch(ctx, WatchOptions{
+					Collection:   col.Name(),
+					FullDocument: "updateLookup",
+				})
+			}
+		}
+
+		if err := tx1.Commit(ctx); err != nil {
+			if watchStream != nil {
+				_ = watchStream.Close()
+			}
+			t.Fatalf("tx1.Commit: %v", err)
+		}
+		if watchErr != nil {
+			t.Fatalf("Watch: %v", watchErr)
+		}
+		if watchStream != nil {
+			_ = watchStream.Close()
+		}
+
+		if got := attemptHooks.Load(); got != 2 {
+			t.Fatalf("attemptHooks=%d want 2", got)
+		}
+		if got := opens.Load(); got != 2 {
+			t.Fatalf("opens=%d want 2", got)
+		}
+		if got := closes.Load(); got != 2 {
+			t.Fatalf("closes=%d want 2", got)
+		}
+		if got := releases.Load(); got != 2 {
+			t.Fatalf("releases=%d want 2", got)
+		}
+		if got := cleanups.Load(); got != 2 {
+			t.Fatalf("cleanups=%d want 2 (1 between attempts + 1 on close)", got)
+		}
+		if got := cowStatUint64(t, owner, "treedb.cache.cow.views"); got != 0 {
+			t.Fatalf("post-commit cow.views=%d want 0", got)
+		}
+	})
 }

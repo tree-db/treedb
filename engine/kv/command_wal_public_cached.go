@@ -2010,6 +2010,35 @@ func (c *nativePublicCommandWALCompletion) RegisterNativeCommandWALWithSpare(app
 	c.registration = registration
 	return err
 }
+
+var _ db.NativeCommandWALWaveCompletion = (*nativePublicCommandWALCompletion)(nil)
+
+func (c *nativePublicCommandWALCompletion) RegisterNativeCommandWALWave(members []db.NativeCommandWALWaveMember) (int, func(), error) {
+	if c == nil || c.db == nil || !c.db.commandWALCached || c.db.backend == nil || len(members) == 0 {
+		return 0, nil, ErrClosed
+	}
+	tdb := c.db
+	var stackComps [32]*nativePublicCommandWALCompletion
+	var comps []*nativePublicCommandWALCompletion
+	if len(members) <= len(stackComps) {
+		comps = stackComps[:len(members)]
+	} else {
+		comps = make([]*nativePublicCommandWALCompletion, len(members))
+	}
+	for i := range members {
+		mc, ok := members[i].Completion.(*nativePublicCommandWALCompletion)
+		if !ok || mc == nil || mc.db != tdb || mc.registered || members[i].AppendFrame == nil {
+			return 0, nil, ErrClosed
+		}
+		for j := 0; j < i; j++ {
+			if comps[j] == mc {
+				return 0, nil, ErrClosed
+			}
+		}
+		comps[i] = mc
+	}
+	return tdb.registerPublicCommandWALNativeWave(comps, members)
+}
 func (c *nativePublicCommandWALCompletion) NativeCommandWALTicket() uint64 {
 	if c == nil {
 		return 0

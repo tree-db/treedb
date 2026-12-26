@@ -1,6 +1,7 @@
 package caching
 
 import (
+	"errors"
 	"fmt"
 	"slices"
 	"sync"
@@ -21,15 +22,18 @@ import (
 )
 
 const (
-	cowFlatCombinerMaxGroup        = 32
-	cowFlatCombinerMaxGroupEntries = 4096
+	cowFlatCombinerMaxGroup                     = 32
+	cowFlatCombinerMaxGroupEntries              = 4096
+	cowNativeFlatCombinerMaxDistinctCollections = 4
 )
 
-// cowCombinerReq represents one eligible relaxed raw-KV cow_btree batch
-// waiting on b.db.cow.writerMu flat combining. Pooled via cowCombinerReqPool
-// so contended waves incur no per-request channel or struct allocations;
-// uncontended c=1 calls bypass the pool entirely.
+// cowCombinerReq represents one eligible raw-KV or native-semantic cow_btree
+// commit waiting on b.db.cow.writerMu flat combining. Both classes share the
+// single db.cowCombiner queue so leadership hands off cleanly in FIFO order.
+// Pooled via cowCombinerReqPool so contended waves incur no per-request channel
+// or struct allocations; uncontended c=1 calls bypass the pool entirely.
 type cowCombinerReq struct {
+	isNative           bool
 	b                  *Batch
 	syncWrite          bool
 	allDeletes         bool
@@ -39,6 +43,8 @@ type cowCombinerReq struct {
 	eligibleIdxs       []int
 	preflight          *cowGenerationPreflight
 	hasCommandWAL      bool
+	nativeReq          *cowNativeCommandWALRequest
+	nativeHasBridge    bool
 	promoted           bool
 	fallbackStandalone bool
 	err                error
@@ -65,6 +71,7 @@ func acquireCOWCombinerReq(
 	preflight *cowGenerationPreflight,
 ) *cowCombinerReq {
 	r := cowCombinerReqPool.Get().(*cowCombinerReq)
+	r.isNative = false
 	r.b = b
 	r.syncWrite = syncWrite
 	r.allDeletes = allDeletes
@@ -74,6 +81,33 @@ func acquireCOWCombinerReq(
 	r.eligibleIdxs = eligibleIdxs
 	r.preflight = preflight
 	r.hasCommandWAL = b.commandWALAppend != nil
+	r.nativeReq = nil
+	r.nativeHasBridge = false
+	r.promoted = false
+	r.fallbackStandalone = false
+	r.err = nil
+	r.next = nil
+	return r
+}
+
+func acquireCOWCombinerNativeReq(
+	b *Batch,
+	nativeReq *cowNativeCommandWALRequest,
+	syncWrite bool,
+) *cowCombinerReq {
+	r := cowCombinerReqPool.Get().(*cowCombinerReq)
+	r.isNative = true
+	r.b = b
+	r.syncWrite = syncWrite
+	r.allDeletes = false
+	r.durability = 0
+	r.debugPtr = false
+	r.valueLogEnabled = false
+	r.eligibleIdxs = nil
+	r.preflight = nil
+	r.hasCommandWAL = false
+	r.nativeReq = nativeReq
+	r.nativeHasBridge = nativeReq != nil && nativeReq.bridge != nil
 	r.promoted = false
 	r.fallbackStandalone = false
 	r.err = nil
@@ -82,9 +116,12 @@ func acquireCOWCombinerReq(
 }
 
 func releaseCOWCombinerReq(r *cowCombinerReq) {
+	r.isNative = false
 	r.b = nil
 	r.eligibleIdxs = nil
 	r.preflight = nil
+	r.nativeReq = nil
+	r.nativeHasBridge = false
 	r.promoted = false
 	r.fallbackStandalone = false
 	r.err = nil
@@ -108,15 +145,17 @@ func releaseCOWCombinerReq(r *cowCombinerReq) {
 //     assigned batches [0:assignedCount] so a pre-assignment failure on a later
 //     batch can never leave an orphaned resource targeting a nil prepared shard.
 type cowCombinerActiveGroup struct {
-	cur          *Batch
-	curPrepared  bool
-	curFinalized bool
-	hasPointers  bool
-	opGateUnlock func()
-	sharedGuard  *backenddb.CommandWALStagingGuardV1
-	files        [][]uint32
-	dictionaries [][]uint64
-	resources    []*cowLiveResource
+	cur              *Batch
+	curPrepared      bool
+	curFinalized     bool
+	hasPointers      bool
+	waveMemberIdx    int
+	member0Attempted bool
+	opGateUnlock     func()
+	sharedGuard      *backenddb.CommandWALStagingGuardV1
+	files            [][]uint32
+	dictionaries     [][]uint64
+	resources        []*cowLiveResource
 }
 
 func (g *cowCombinerActiveGroup) ensurePointerSlices(shards int) {
@@ -213,12 +252,16 @@ type cowFlatCombiner struct {
 	poisoned    atomic.Bool
 	activeGroup *cowCombinerActiveGroup // guarded strictly by db.cow.writerMu
 
-	// Test-only hook invoked after Step B2 assigns LSNs and before Step C swaps c.cut.
-	onWaveAfterAssignForTest func(assignedCount int)
+	// Test-only hooks for wave failure/panic verification.
+	onWaveAfterAssignForTest     func(assignedCount int)
+	onNativeWaveMidAppendForTest func(memberIdx int) error
 
-	groups           atomic.Uint64
-	coalescedCommits atomic.Uint64
-	fallbacks        atomic.Uint64
+	groups                 atomic.Uint64
+	coalescedCommits       atomic.Uint64
+	fallbacks              atomic.Uint64
+	nativeGroups           atomic.Uint64
+	nativeCoalescedCommits atomic.Uint64
+	nativeFallbacks        atomic.Uint64
 }
 
 func (fc *cowFlatCombiner) releaseOrHandoff() {
@@ -244,7 +287,7 @@ func (fc *cowFlatCombiner) popCompatibleLocked(leaderHasCommandWAL bool, leaderE
 	totalEntries := leaderEntries
 	for len(dst) < cowFlatCombinerMaxGroup && fc.head != nil {
 		next := fc.head
-		if next.hasCommandWAL != leaderHasCommandWAL {
+		if next.isNative || next.hasCommandWAL != leaderHasCommandWAL {
 			break
 		}
 		if next.b == nil || next.b.cowState == nil || next.b.cowState.err != nil {
@@ -262,6 +305,26 @@ func (fc *cowFlatCombiner) popCompatibleLocked(leaderHasCommandWAL bool, leaderE
 		fc.queued.Add(-1)
 		dst = append(dst, next)
 		totalEntries += n
+	}
+	return dst
+}
+
+func (fc *cowFlatCombiner) popCompatibleNativeLocked(leaderHasBridge, leaderDurable bool, dst []*cowCombinerReq) []*cowCombinerReq {
+	for len(dst) < cowFlatCombinerMaxGroup && fc.head != nil {
+		next := fc.head
+		if !next.isNative || next.nativeHasBridge != leaderHasBridge || next.syncWrite != leaderDurable {
+			break
+		}
+		if next.b == nil || next.b.cowState == nil || next.b.cowState.err != nil || next.b.cowState.native == nil || next.nativeReq == nil {
+			break
+		}
+		fc.head = next.next
+		if fc.head == nil {
+			fc.tail = nil
+		}
+		next.next = nil
+		fc.queued.Add(-1)
+		dst = append(dst, next)
 	}
 	return dst
 }
@@ -1338,6 +1401,1211 @@ func (db *DB) executeCOWFlatCombinerGroup(group []*cowCombinerReq) {
 		bk.updateBatchEntryHint()
 		bk.updateBatchCopyHint()
 		bk.cowResetAfterWrite()
+	}
+	wakeFollowers()
+}
+
+type nativeWavePointKey struct {
+	ns  txnhistory.Namespace
+	key string
+}
+
+type nativeWavePrimaryKey struct {
+	incarnation uint64
+	key         string
+}
+
+type nativeWaveScratch struct {
+	writeKeys       map[nativeWavePointKey]struct{}
+	readKeys        map[nativeWavePointKey]struct{}
+	primaryKeys     map[nativeWavePrimaryKey]struct{}
+	trialPrimary    []nativeWavePrimaryKey
+	combinedEffects []txnhistory.Effect
+	plans           []backenddb.NativePrimaryBatchCombinable
+}
+
+var nativeWaveScratchPool = sync.Pool{
+	New: func() any {
+		return &nativeWaveScratch{
+			writeKeys:       make(map[nativeWavePointKey]struct{}, 64),
+			readKeys:        make(map[nativeWavePointKey]struct{}, 128),
+			primaryKeys:     make(map[nativeWavePrimaryKey]struct{}, 64),
+			trialPrimary:    make([]nativeWavePrimaryKey, 0, 16),
+			combinedEffects: make([]txnhistory.Effect, 0, 64),
+			plans:           make([]backenddb.NativePrimaryBatchCombinable, 0, cowFlatCombinerMaxGroup),
+		}
+	},
+}
+
+func acquireNativeWaveScratch() *nativeWaveScratch {
+	return nativeWaveScratchPool.Get().(*nativeWaveScratch)
+}
+
+const (
+	cowNativeFlatCombinerMaxGroupDeps    = cowFlatCombinerMaxGroupEntries
+	cowNativeFlatCombinerMaxGroupEffects = cowFlatCombinerMaxGroupEntries
+	cowNativeFlatCombinerMaxRetainCap    = 512
+	// Conservative upper bound >= unsafe.Sizeof(txnhistory.effect{}) (72B on 64-bit).
+	cowNativeFlatCombinerEffectRecBytes = 128
+)
+
+func releaseNativeWaveScratch(s *nativeWaveScratch) {
+	if s == nil {
+		return
+	}
+	if len(s.writeKeys) > cowNativeFlatCombinerMaxRetainCap ||
+		len(s.readKeys) > cowNativeFlatCombinerMaxRetainCap ||
+		len(s.primaryKeys) > cowNativeFlatCombinerMaxRetainCap ||
+		cap(s.trialPrimary) > cowNativeFlatCombinerMaxRetainCap ||
+		cap(s.combinedEffects) > cowNativeFlatCombinerMaxRetainCap ||
+		cap(s.plans) > cowNativeFlatCombinerMaxRetainCap {
+		// Discard oversized scratch rather than pinning bloated map buckets
+		// or slice backing arrays in the sync.Pool across future small waves.
+		return
+	}
+	clear(s.writeKeys)
+	clear(s.readKeys)
+	clear(s.primaryKeys)
+	clear(s.trialPrimary[:cap(s.trialPrimary)])
+	s.trialPrimary = s.trialPrimary[:0]
+	clear(s.combinedEffects[:cap(s.combinedEffects)])
+	s.combinedEffects = s.combinedEffects[:0]
+	clear(s.plans[:cap(s.plans)])
+	s.plans = s.plans[:0]
+	nativeWaveScratchPool.Put(s)
+}
+
+func nativeWaveBorrowedKey(b []byte) string {
+	if len(b) == 0 {
+		return ""
+	}
+	return unsafe.String(unsafe.SliceData(b), len(b))
+}
+
+func (b *Batch) eligibleForCOWFlatCombinerNative(syncWrite bool) (*cowNativeCommandWALRequest, bool) {
+	if b == nil || b.db == nil || b.db.cow == nil || b.cowState == nil || b.cowState.err != nil {
+		return nil, false
+	}
+	if !b.db.externalCommandWAL || len(b.entries) != 0 || durabilitycut.Enabled() {
+		return nil, false
+	}
+	if b.rawTxnPairAdmission() != nil || b.hasViewOps || len(b.stableViewValueLeaseChunks) > 0 || b.hasDeleteRanges {
+		return nil, false
+	}
+	if tx := b.cowState.txn; tx != nil {
+		if len(tx.reads) != 0 || (tx.cow != nil && len(tx.cow.ranges) != 0) {
+			return nil, false
+		}
+	}
+	if b.db.closing.Load() || b.db.cow.readClosed.Load() || b.db.cowCombiner.poisoned.Load() {
+		return nil, false
+	}
+	owner := b.cowState.native
+	if owner == nil || owner.plan == nil || owner.commandWALReq == nil || owner.sealTarget != nil || owner.sealReceipt != nil {
+		return nil, false
+	}
+	r := owner.commandWALReq
+	native := owner.plan
+	intent := r.intent
+	if intent == nil || intent.RequestsExactSeal() || intent.AssignedLSN() != 0 {
+		return nil, false
+	}
+	if native.Finalizer != nil || native.Resources != nil || native.ObserveAssigned != nil ||
+		native.RequireInlineCompositeRaw || native.RequestJournalCompletion ||
+		native.PrebuiltEffects != nil || len(native.Projections) != 0 ||
+		native.AdmittedBytes != 0 || native.CleanupBytes != 0 {
+		return nil, false
+	}
+	if native.State != nil || native.Reprepare == nil {
+		return nil, false
+	}
+	combinable, ok := native.Reprepare.(backenddb.NativePrimaryBatchCombinable)
+	if !ok || !combinable.CanCombineNativePrimaryBatch() {
+		return nil, false
+	}
+	if native.BeforeLogicalInstall != nil || native.AfterLogicalInstall != nil || native.LogicalInstallFenceKey != 0 {
+		if native.LogicalInstallFenceKey == 0 ||
+			native.AcquireLogicalInstallFence == nil ||
+			native.BumpLogicalInstallSeq == nil ||
+			native.ReleaseLogicalInstallFence == nil {
+			return nil, false
+		}
+	}
+	if r.bridge == nil {
+		if r.durable || syncWrite {
+			return nil, false
+		}
+	} else {
+		if r.completion == nil {
+			return nil, false
+		}
+		if _, ok := r.completion.(backenddb.NativeCommandWALWaveCompletion); !ok {
+			return nil, false
+		}
+	}
+	return r, true
+}
+
+func (b *Batch) tryCOWFlatCombinerNative(
+	nativeReq *cowNativeCommandWALRequest,
+	syncWrite bool,
+	unlockWriteMu func(),
+) (handled bool, soloLeader bool, writerMuHeld bool, err error) {
+	fc := &b.db.cowCombiner
+	fc.mu.Lock()
+	if !fc.active {
+		fc.active = true
+		fc.mu.Unlock()
+		return b.runCOWFlatCombinerNativeLeader(nativeReq, syncWrite, unlockWriteMu)
+	}
+
+	req := acquireCOWCombinerNativeReq(b, nativeReq, syncWrite)
+	if fc.tail == nil {
+		fc.head = req
+		fc.tail = req
+	} else {
+		fc.tail.next = req
+		fc.tail = req
+	}
+	fc.queued.Add(1)
+	fc.mu.Unlock()
+
+	<-req.done
+	if req.promoted {
+		releaseCOWCombinerReq(req)
+		return b.runCOWFlatCombinerNativeLeader(nativeReq, syncWrite, unlockWriteMu)
+	}
+	fallback := req.fallbackStandalone
+	resErr := req.err
+	releaseCOWCombinerReq(req)
+	if fallback {
+		return false, false, false, nil
+	}
+	unlockWriteMu()
+	return true, false, false, resErr
+}
+
+func (b *Batch) runCOWFlatCombinerNativeLeader(
+	nativeReq *cowNativeCommandWALRequest,
+	syncWrite bool,
+	unlockWriteMu func(),
+) (handled bool, soloLeader bool, writerMuHeld bool, err error) {
+	fc := &b.db.cowCombiner
+	b.db.cow.writerMu.Lock()
+	// Uncontended c=1 fast path: zero pool gets, zero channel ops, zero heap allocs.
+	if fc.queued.Load() == 0 {
+		return false, true, true, nil
+	}
+
+	var stackGroup [cowFlatCombinerMaxGroup]*cowCombinerReq
+	leaderReq := cowCombinerReq{
+		isNative:        true,
+		b:               b,
+		syncWrite:       syncWrite,
+		nativeReq:       nativeReq,
+		nativeHasBridge: nativeReq.bridge != nil,
+	}
+	group := append(stackGroup[:0], &leaderReq)
+	fc.mu.Lock()
+	group = fc.popCompatibleNativeLocked(leaderReq.nativeHasBridge, leaderReq.syncWrite, group)
+	fc.mu.Unlock()
+	if len(group) == 1 {
+		return false, true, true, nil
+	}
+
+	leaderCompleted := false
+	defer func() {
+		if !leaderCompleted {
+			unlockWriteMu()
+		}
+	}()
+	b.db.executeNativeCOWFlatCombinerGroup(group)
+	leaderCompleted = true
+	if leaderReq.fallbackStandalone {
+		return false, false, false, nil
+	}
+	unlockWriteMu()
+	return true, false, false, leaderReq.err
+}
+
+func (c *cowCache) prepareNativeWaveOnlyInto(state backenddb.NativeSemanticState, dst *cowPreparedCut) (*cowPreparedCut, error) {
+	c.prepareCalls.Add(1)
+	if state == nil {
+		return nil, fmt.Errorf("empty COW native wave state")
+	}
+	old := c.cut
+	shards := len(c.writers)
+	bytes := cowWriteCutCharge(shards) + memtable.COWAllocationCharge(uint64(unsafe.Sizeof(cowPreparedCut{})))
+	leaseVal, err := c.budget.AcquireExternalValue(bytes)
+	if err != nil {
+		return nil, err
+	}
+	p := dst
+	if p == nil {
+		p = &cowPreparedCut{}
+	} else {
+		*p = cowPreparedCut{}
+	}
+	p.cache = c
+	old.refs.Add(1)
+	p.opening = old
+	next := c.takeRecycledCut()
+	if next == nil {
+		next = &cowReadCut{}
+	}
+	next.visibleCommandLSN = old.visibleCommandLSN
+	next.logicalSeq = old.logicalSeq
+	next.frozenLogicalSeq = old.frozenLogicalSeq
+	next.frozenCommandLSN = old.frozenCommandLSN
+	next.frozenSemanticRootSet = old.frozenSemanticRootSet
+	next.semanticRootSet = old.semanticRootSet
+	next.basis = old.basis
+	next.leaseStorage = leaseVal
+	next.lease = &next.leaseStorage
+	next.cache = c
+	p.lease = next.lease
+	next.initShards(shards)
+	next.basis.retain()
+	retainCOWSemanticState(next)
+	if old.frozenSet != nil {
+		next.frozenSet = old.frozenSet
+		next.frozenSet.retain()
+		next.frozen = old.frozen
+	} else if len(old.frozen) > 0 {
+		next.frozen = make([]cowTable, len(old.frozen))
+		copy(next.frozen, old.frozen)
+		for i := range next.frozen {
+			if !next.frozen[i].root.RetainOwned() {
+				panic("lost owned COW frozen root")
+			}
+		}
+	}
+	for i := 0; i < shards; i++ {
+		next.shards[i] = old.shards[i]
+		if !next.shards[i].root.RetainOwned() {
+			panic("lost owned COW root")
+		}
+	}
+	if next.semanticRootSet != nil {
+		if record := next.semanticRootSet.Release(); record != nil {
+			panic("lost opening semantic edge")
+		}
+	}
+	next.semanticRootSet = state
+	p.next = next
+	return p, nil
+}
+
+// publishAcceptedNativeWave atomically installs a multi-member native wave cut
+// and all m accepted tickets under strict accepted.mu -> c.cutMu lock order.
+// onBeforeCutSwap runs infallibly after BeginInstallWave succeeds and before
+// c.cutMu.Lock() swaps the live cut.
+func (p *cowPreparedCut) publishAcceptedNativeWave(
+	tickets []rootpublication.AcceptedTicket,
+	descriptors []rootpublication.AcceptedDescriptor,
+	owners []*cowNativeOwner,
+	onBeforeCutSwap func(),
+) (*cowReadCut, error) {
+	if p.consumed {
+		panic("consumed COW cut")
+	}
+	c := p.cache
+	hasTickets := false
+	for _, tk := range tickets {
+		if tk.Valid() {
+			hasTickets = true
+			break
+		}
+	}
+	var waveInstall rootpublication.AcceptedWaveInstall
+	waveCommitted := false
+	if hasTickets {
+		if c.prefix == nil {
+			return nil, rootpublication.ErrAcceptedReceipt
+		}
+		var err error
+		waveInstall, err = c.prefix.BeginInstallWave(tickets, descriptors)
+		if err != nil {
+			return nil, err
+		}
+		defer func() {
+			if !waveCommitted {
+				waveInstall.Abort()
+			}
+		}()
+	}
+	if onBeforeCutSwap != nil {
+		onBeforeCutSwap()
+	}
+	c.publications.Add(1)
+	c.cutMu.Lock()
+	old := c.cut
+	if p.opening != old {
+		c.cutMu.Unlock()
+		panic("COW opening cut changed")
+	}
+	c.cut = p.next
+	for _, owner := range owners {
+		if owner != nil {
+			owner.plan = nil
+			owner.commandWALReq = nil
+		}
+	}
+	if hasTickets {
+		waveInstall.Commit()
+		waveCommitted = true
+	}
+	c.activeCuts.Add(1)
+	p.next.refs.Store(1)
+	c.liveCut.Store(p.next)
+	p.opening = nil
+	last := old.refs.Add(-2) == 0
+	c.cutMu.Unlock()
+	p.consumed = true
+	if last {
+		return old, nil
+	}
+	return nil, nil
+}
+
+func (db *DB) executeNativeCOWFlatCombinerGroup(group []*cowCombinerReq) {
+	c := db.cow
+	fc := &db.cowCombiner
+	writerUnlocked := false
+	leaderReleased := false
+	followersWoken := false
+	waveCompleted := false
+
+	var holdBegan time.Time
+	if valuelog.HotPathStatsCompiledIn {
+		holdBegan = time.Now()
+	}
+	unlockWriter := func() {
+		if !writerUnlocked {
+			writerUnlocked = true
+			if valuelog.HotPathStatsCompiledIn {
+				c.commitHoldNs.Add(uint64(time.Since(holdBegan)))
+			}
+			c.writerMu.Unlock()
+		}
+	}
+	releaseLeader := func() {
+		if !leaderReleased {
+			leaderReleased = true
+			fc.releaseOrHandoff()
+		}
+	}
+	wakeFollowers := func() {
+		if followersWoken {
+			return
+		}
+		followersWoken = true
+		for _, r := range group[1:] {
+			r.done <- struct{}{}
+		}
+	}
+
+	var (
+		activeGroup          cowCombinerActiveGroup
+		wavePublicUnlock     func()
+		seqFenceUnlocks      [cowFlatCombinerMaxGroup]func()
+		seqFenceLockedCount  int
+		mutation             txnMutationOwner
+		combinedCut          *cowPreparedCut
+		combinedCutStorage   cowPreparedCut
+		pendingState         backenddb.NativeSemanticState
+		oldCut               *cowReadCut
+		detachedOpenings     [cowFlatCombinerMaxGroup]*cowReadCut
+		detachedOpeningCount int
+		accepted             [cowFlatCombinerMaxGroup]*cowCombinerReq
+		acceptedCount        int
+		assignedCount        int
+		walAppendInFlight    bool
+		waveMembers          [cowFlatCombinerMaxGroup]backenddb.NativeCommandWALWaveMember
+		waveMembersActive    int
+		scratch              *nativeWaveScratch
+	)
+
+	unlockSeqFences := func() {
+		for i := seqFenceLockedCount - 1; i >= 0; i-- {
+			if fn := seqFenceUnlocks[i]; fn != nil {
+				seqFenceUnlocks[i] = nil
+				fn()
+			}
+		}
+		seqFenceLockedCount = 0
+	}
+	releaseWaveGates := func() {
+		if activeGroup.sharedGuard != nil {
+			activeGroup.sharedGuard.Release()
+			activeGroup.sharedGuard = nil
+		}
+		if wavePublicUnlock != nil {
+			fn := wavePublicUnlock
+			wavePublicUnlock = nil
+			fn()
+		}
+	}
+
+	defer func() {
+		if !waveCompleted {
+			anyAssigned := walAppendInFlight || assignedCount > 0
+			if !anyAssigned {
+				for _, r := range group {
+					if r.b.cowState.receipt.Assigned ||
+						(r.nativeReq != nil && r.nativeReq.intent != nil && r.nativeReq.intent.AssignedLSN() != 0) {
+						anyAssigned = true
+						break
+					}
+				}
+			}
+			if anyAssigned {
+				fc.poisoned.Store(true)
+				db.markCOWRecoveryRequired()
+				if c.prefix != nil {
+					c.prefix.PoisonAccepted(backenddb.ErrRecoveryRequired)
+				}
+				for _, r := range group {
+					var intentLSN uint64
+					if r.nativeReq != nil && r.nativeReq.intent != nil {
+						intentLSN = r.nativeReq.intent.AssignedLSN()
+					}
+					if r.b.cowState.receipt.Assigned || intentLSN != 0 {
+						if intentLSN != 0 && r.b.cowState.receipt.AssignedLSN == 0 {
+							r.b.cowState.receipt.AssignedLSN = intentLSN
+						}
+						r.b.cowState.receipt.Assigned = true
+						r.b.cowState.receipt.Uncertain = true
+						r.b.cowState.accepted = rootpublication.AcceptedTicket{}
+					} else if r.b.cowState.accepted.Valid() {
+						_ = r.b.cowState.accepted.CancelAccepted()
+						r.b.cowState.accepted = rootpublication.AcceptedTicket{}
+					}
+				}
+			}
+			// Cancel any unconsumed wave barrier spares on panic unwind.
+			for i := 0; i < waveMembersActive; i++ {
+				if waveMembers[i].Spare.Valid() {
+					s := waveMembers[i].Spare
+					waveMembers[i].Spare = rootpublication.AcceptedTicket{}
+					_ = s.CancelAccepted()
+				}
+			}
+			// Never false-ACK an uncommitted follower on panic unwind.
+			for _, r := range group {
+				if !r.fallbackStandalone && r.err == nil {
+					r.err = backenddb.ErrRecoveryRequired
+				}
+			}
+		}
+		unlockSeqFences()
+		if !writerUnlocked {
+			fc.activeGroup = nil
+		}
+		if mutation.Valid() {
+			mutation.Cancel()
+			mutation = txnMutationOwner{}
+			c.updateTxnStats()
+		}
+		if combinedCut != nil && !combinedCut.consumed {
+			combinedCut.cancel()
+		}
+		if !leaderReleased {
+			for _, r := range group {
+				if r.b.cowState.guard != nil {
+					r.b.cowState.guard.Release()
+					r.b.cowState.guard = nil
+				}
+				r.b.cowState.inPublication = false
+			}
+			releaseWaveGates()
+		}
+		unlockWriter()
+		releaseLeader()
+		if pendingState != nil {
+			record := pendingState.Release()
+			pendingState = nil
+			c.semanticMu.Lock()
+			c.enqueueSemanticLocked(record)
+			c.semanticMu.Unlock()
+			c.wakeSemanticCleanup()
+		}
+		if combinedCut != nil {
+			if cleanupErr := combinedCut.drainCancelled(); cleanupErr != nil {
+				db.reportError(cleanupErr)
+			}
+			combinedCut = nil
+		}
+		for i := 0; i < detachedOpeningCount; i++ {
+			if opening := detachedOpenings[i]; opening != nil {
+				detachedOpenings[i] = nil
+				if cleanupErr := c.releaseCut(opening); cleanupErr != nil {
+					db.reportError(cleanupErr)
+				}
+			}
+		}
+		if oldCut != nil {
+			if cleanupErr := oldCut.drain(); cleanupErr != nil {
+				db.reportError(cleanupErr)
+			}
+			oldCut = nil
+		}
+		releaseNativeWaveScratch(scratch)
+		scratch = nil
+		wakeFollowers()
+	}()
+
+	// Step A: Dependency, non-point filter, incarnation validation, and
+	// pairwise-disjointness filter — strictly BEFORE any WAL LSN!
+	if db.closing.Load() || c.readClosed.Load() || fc.poisoned.Load() ||
+		c.cut == nil || c.cut.semanticRootSet == nil || c.cut.basis == nil || c.cut.basis.snapshot == nil ||
+		c.cut.logicalSeq > ^uint64(0)-uint64(len(group)) {
+		fc.nativeFallbacks.Add(uint64(len(group)))
+		for _, r := range group {
+			r.fallbackStandalone = true
+		}
+		waveCompleted = true
+		return
+	}
+	if err := c.ensureTxnJournal(); err != nil {
+		fc.nativeFallbacks.Add(uint64(len(group)))
+		for _, r := range group {
+			r.fallbackStandalone = true
+		}
+		waveCompleted = true
+		return
+	}
+
+	latest := c.cut.semanticRootSet
+	exact := c.cut.basis.snapshot
+	curVisibleSeq := c.cut.logicalSeq
+
+	scratch = acquireNativeWaveScratch()
+	var distinctIncs [cowNativeFlatCombinerMaxDistinctCollections]uint64
+	numIncs := 0
+	totalMutations := 0
+	totalDeps := 0
+	totalEffects := 0
+	var totalEffectKeyBytes uint64
+	maxWaveEffects := cowNativeFlatCombinerMaxGroupEffects
+	var (
+		journalCap      int
+		journalMaxBytes uint64
+	)
+	if c.journal != nil {
+		journalCap = c.txnJournalCapacity()
+		journalMaxBytes = c.budget.Limits().MaxInFlightBytes / 8
+		if journalCap < maxWaveEffects {
+			maxWaveEffects = journalCap
+		}
+	}
+
+	for _, r := range group {
+		b := r.b
+		if b.cowState.err != nil || b.cowState.native == nil || b.cowState.native.plan == nil {
+			r.fallbackStandalone = true
+			continue
+		}
+		plan := b.cowState.native.plan
+		combinable, ok := plan.Reprepare.(backenddb.NativePrimaryBatchCombinable)
+		if !ok || !combinable.CanCombineNativePrimaryBatch() || plan.ValidateWriteEffects != nil ||
+			plan.PrebuiltEffects != nil || len(plan.Projections) != 0 ||
+			plan.AdmittedBytes != 0 || plan.CleanupBytes != 0 {
+			r.fallbackStandalone = true
+			continue
+		}
+		// Cap cumulative point dependencies and effects strictly within wave
+		// and journal limits so combining never bloats scratch or forces a
+		// CapacityBarrierEffect collapse in txnhistory.
+		if len(plan.Dependencies) > cowNativeFlatCombinerMaxGroupDeps-totalDeps ||
+			len(plan.Effects) > maxWaveEffects-totalEffects {
+			r.fallbackStandalone = true
+			continue
+		}
+		// Reject any non-point / collection-wide / scan dependency or effect.
+		pointOnly := true
+		for i := range plan.Dependencies {
+			if plan.Dependencies[i].Kind != txnhistory.PointEffect {
+				pointOnly = false
+				break
+			}
+		}
+		var memberEffectKeyBytes uint64
+		if pointOnly {
+			for i := range plan.Effects {
+				if plan.Effects[i].Kind != txnhistory.PointEffect {
+					pointOnly = false
+					break
+				}
+				kl := uint64(len(plan.Effects[i].Key))
+				if kl > ^uint64(0)-memberEffectKeyBytes {
+					pointOnly = false
+					break
+				}
+				memberEffectKeyBytes += kl
+			}
+		}
+		if !pointOnly {
+			r.fallbackStandalone = true
+			continue
+		}
+		if c.journal != nil {
+			if memberEffectKeyBytes > ^uint64(0)-totalEffectKeyBytes {
+				r.fallbackStandalone = true
+				continue
+			}
+			nextKeyBytes := totalEffectKeyBytes + memberEffectKeyBytes
+			nextEffects := totalEffects + len(plan.Effects)
+			estRecBytes := uint64(nextEffects) * cowNativeFlatCombinerEffectRecBytes
+			if nextKeyBytes > journalMaxBytes/2 ||
+				estRecBytes > journalMaxBytes ||
+				nextKeyBytes > journalMaxBytes-estRecBytes ||
+				uint64(256) > journalMaxBytes-estRecBytes-nextKeyBytes {
+				r.fallbackStandalone = true
+				continue
+			}
+		}
+		// Validate member's own txnhistory dependencies & write effects against curVisibleSeq.
+		if c.journal != nil {
+			if b.cowState.txn != nil {
+				if err := b.cowState.txn.validateCOWJournal(); err != nil {
+					r.fallbackStandalone = true
+					continue
+				}
+			}
+			var changed bool
+			var valErr error
+			if plan.StartSequence == curVisibleSeq {
+				valErr = c.journal.ValidateCurrentDependencies(plan.StartSequence, plan.Dependencies)
+				if valErr == nil {
+					valErr = c.journal.ValidateCurrentDependencies(plan.StartSequence, plan.Effects)
+				}
+			} else {
+				changed, valErr = c.journal.DependenciesChanged(plan.StartSequence, plan.Dependencies)
+				if valErr == nil && !changed {
+					changed, valErr = c.journal.DependenciesChanged(plan.StartSequence, plan.Effects)
+				}
+			}
+			if valErr != nil || changed {
+				r.fallbackStandalone = true
+				continue
+			}
+		}
+		// Check cross-member txnhistory read-vs-write and write-vs-write disjointness.
+		conflict := false
+		for i := range plan.Dependencies {
+			k := nativeWavePointKey{ns: plan.Dependencies[i].Namespace, key: nativeWaveBorrowedKey(plan.Dependencies[i].Key)}
+			if _, exists := scratch.writeKeys[k]; exists {
+				conflict = true
+				break
+			}
+		}
+		if !conflict {
+			for i := range plan.Effects {
+				k := nativeWavePointKey{ns: plan.Effects[i].Namespace, key: nativeWaveBorrowedKey(plan.Effects[i].Key)}
+				if _, exists := scratch.writeKeys[k]; exists {
+					conflict = true
+					break
+				}
+				if _, exists := scratch.readKeys[k]; exists {
+					conflict = true
+					break
+				}
+			}
+		}
+		if conflict {
+			r.fallbackStandalone = true
+			continue
+		}
+		// Inspect collection incarnations & primary keys against latest and earlier accepted members.
+		trialIncs := distinctIncs
+		trialNumIncs := numIncs
+		memberMuts := 0
+		scratch.trialPrimary = scratch.trialPrimary[:0]
+		okInspect := combinable.InspectNativePrimaryBatch(latest, func(incarnation uint64, key []byte) bool {
+			foundInc := false
+			for j := 0; j < trialNumIncs; j++ {
+				if trialIncs[j] == incarnation {
+					foundInc = true
+					break
+				}
+			}
+			if !foundInc {
+				if trialNumIncs >= cowNativeFlatCombinerMaxDistinctCollections {
+					return false
+				}
+				trialIncs[trialNumIncs] = incarnation
+				trialNumIncs++
+			}
+			memberMuts++
+			if totalMutations+memberMuts > cowFlatCombinerMaxGroupEntries {
+				return false
+			}
+			pk := nativeWavePrimaryKey{incarnation: incarnation, key: nativeWaveBorrowedKey(key)}
+			if _, exists := scratch.primaryKeys[pk]; exists {
+				return false
+			}
+			scratch.trialPrimary = append(scratch.trialPrimary, pk)
+			return true
+		})
+		if !okInspect || memberMuts == 0 {
+			r.fallbackStandalone = true
+			continue
+		}
+		// Commit this member into the accepted wave set.
+		for i := range plan.Dependencies {
+			k := nativeWavePointKey{ns: plan.Dependencies[i].Namespace, key: nativeWaveBorrowedKey(plan.Dependencies[i].Key)}
+			scratch.readKeys[k] = struct{}{}
+		}
+		for i := range plan.Effects {
+			k := nativeWavePointKey{ns: plan.Effects[i].Namespace, key: nativeWaveBorrowedKey(plan.Effects[i].Key)}
+			scratch.writeKeys[k] = struct{}{}
+		}
+		for _, pk := range scratch.trialPrimary {
+			scratch.primaryKeys[pk] = struct{}{}
+		}
+		distinctIncs = trialIncs
+		numIncs = trialNumIncs
+		totalMutations += memberMuts
+		totalDeps += len(plan.Dependencies)
+		totalEffects += len(plan.Effects)
+		totalEffectKeyBytes += memberEffectKeyBytes
+		accepted[acceptedCount] = r
+		acceptedCount++
+		scratch.plans = append(scratch.plans, combinable)
+	}
+
+	if acceptedCount < 2 {
+		fc.nativeFallbacks.Add(uint64(len(group)))
+		for _, r := range group {
+			r.fallbackStandalone = true
+		}
+		waveCompleted = true
+		return
+	}
+	if skipped := len(group) - acceptedCount; skipped > 0 {
+		fc.nativeFallbacks.Add(uint64(skipped))
+	}
+
+	m := acceptedCount
+	failPreLSNFallback := func() {
+		fc.nativeFallbacks.Add(uint64(m))
+		for i := 0; i < m; i++ {
+			accepted[i].fallbackStandalone = true
+		}
+		waveCompleted = true
+	}
+
+	// Step B: ONE combined PrepareCombinedNativePrimaryBatch + combined
+	// txnhistory.PrepareEffects + prepareNativeWaveOnlyInto — BEFORE ANY LSN!
+	var newlyReservedMask uint64
+	if c.prefix != nil {
+		for i := 0; i < m; i++ {
+			bi := accepted[i].b
+			if !bi.cowState.accepted.Valid() {
+				tk, resErr := c.prefix.ReserveAccepted(false)
+				if resErr != nil {
+					for j := 0; j < i; j++ {
+						if newlyReservedMask&(uint64(1)<<uint(j)) != 0 {
+							_ = accepted[j].b.cowState.accepted.CancelAccepted()
+							accepted[j].b.cowState.accepted = rootpublication.AcceptedTicket{}
+						}
+					}
+					failPreLSNFallback()
+					return
+				}
+				bi.cowState.accepted = tk
+				newlyReservedMask |= uint64(1) << uint(i)
+			}
+		}
+	}
+	cancelNewlyReserved := func() {
+		if newlyReservedMask == 0 {
+			return
+		}
+		for i := 0; i < m; i++ {
+			if newlyReservedMask&(uint64(1)<<uint(i)) != 0 && accepted[i].b.cowState.accepted.Valid() && !accepted[i].b.cowState.receipt.Assigned {
+				_ = accepted[i].b.cowState.accepted.CancelAccepted()
+				accepted[i].b.cowState.accepted = rootpublication.AcceptedTicket{}
+			}
+		}
+		newlyReservedMask = 0
+	}
+
+	combinedPub, prepErr := scratch.plans[0].PrepareCombinedNativePrimaryBatch(latest, exact, scratch.plans)
+	pendingState = combinedPub.State
+	if prepErr != nil || pendingState == nil || len(combinedPub.Projections) != 0 {
+		cancelNewlyReserved()
+		failPreLSNFallback()
+		return
+	}
+
+	if c.journal != nil {
+		scratch.combinedEffects = scratch.combinedEffects[:0]
+		for i := 0; i < m; i++ {
+			scratch.combinedEffects = append(scratch.combinedEffects, accepted[i].b.cowState.native.plan.Effects...)
+		}
+		// Defense-in-depth: never let a combined wave collapse into a
+		// CapacityBarrierEffect in txnhistory; fall back standalone pre-LSN.
+		if len(scratch.combinedEffects) > 0 && totalEffectKeyBytes > 0 {
+			if txnhistory.PreparationAllocationSizes(journalCap, journalMaxBytes, nil, nil, false, scratch.combinedEffects) == ([5]uint64{}) {
+				cancelNewlyReserved()
+				failPreLSNFallback()
+				return
+			}
+		}
+		var err error
+		mutation, err = c.journal.PrepareEffects(nil, nil, false, scratch.combinedEffects)
+		if err != nil {
+			cancelNewlyReserved()
+			failPreLSNFallback()
+			return
+		}
+	}
+
+	var cutErr error
+	combinedCut, cutErr = c.prepareNativeWaveOnlyInto(pendingState, &combinedCutStorage)
+	if cutErr != nil {
+		cancelNewlyReserved()
+		failPreLSNFallback()
+		return
+	}
+	pendingState = nil // combinedCut.next owns semanticRootSet now
+
+	poisonWave := func(count int, err error) {
+		fc.poisoned.Store(true)
+		db.markCOWRecoveryRequired()
+		if c.prefix != nil {
+			c.prefix.PoisonAccepted(err)
+		}
+		for k := 0; k < count; k++ {
+			bk := accepted[k].b
+			if bk.cowState.receipt.Assigned {
+				bk.cowState.receipt.Uncertain = true
+				bk.cowState.accepted = rootpublication.AcceptedTicket{}
+			} else if bk.cowState.accepted.Valid() {
+				_ = bk.cowState.accepted.CancelAccepted()
+				bk.cowState.accepted = rootpublication.AcceptedTicket{}
+			}
+			accepted[k].err = err
+			if bk.cowState.guard != nil {
+				bk.cowState.guard.Release()
+				bk.cowState.guard = nil
+			}
+			bk.cowState.inPublication = false
+		}
+		for k := count; k < m; k++ {
+			bk := accepted[k].b
+			if bk.cowState.accepted.Valid() && !bk.cowState.receipt.Assigned {
+				_ = bk.cowState.accepted.CancelAccepted()
+				bk.cowState.accepted = rootpublication.AcceptedTicket{}
+			}
+			if bk.cowState.guard != nil {
+				bk.cowState.guard.Release()
+				bk.cowState.guard = nil
+			}
+			bk.cowState.inPublication = false
+			accepted[k].fallbackStandalone = true
+		}
+		waveCompleted = true
+	}
+
+	// Step C: Single-lock wave CommandWAL registration + deduplicated
+	// nativeSeqFence + atomic publishAcceptedNativeWave.
+	fc.activeGroup = &activeGroup
+	for i := 0; i < m; i++ {
+		accepted[i].b.cowState.inPublication = true
+	}
+
+	if accepted[0].nativeHasBridge {
+		waveMembersActive = m
+		for i := 0; i < m; i++ {
+			ri := accepted[i]
+			nr := ri.nativeReq
+			if ri.b.cowState.native != nil {
+				ri.b.cowState.native.barrierSpareSlot = nil
+			}
+			spare := nr.barrierSpare
+			nr.barrierSpare = rootpublication.AcceptedTicket{}
+			waveMembers[i] = backenddb.NativeCommandWALWaveMember{
+				Completion:  nr.completion,
+				AppendFrame: nr.waveAppendFn,
+				Spare:       spare,
+			}
+		}
+		waveComp := accepted[0].nativeReq.completion.(backenddb.NativeCommandWALWaveCompletion)
+		walAppendInFlight = true
+		regAssigned, pubUnlock, regErr := waveComp.RegisterNativeCommandWALWave(waveMembers[:m])
+		walAppendInFlight = false
+		wavePublicUnlock = pubUnlock
+		assignedCount = regAssigned
+		if regErr != nil {
+			if assignedCount > 0 {
+				waveMembersActive = 0
+				poisonWave(assignedCount, regErr)
+				return
+			}
+			// assignedCount == 0: restore every unconsumed barrierSpare back
+			// onto its owning request so fallback members retain their
+			// pre-reserved barrier spare (and any errored member cancels its
+			// own spare cleanly in writeNativePublication).
+			for i := 0; i < m; i++ {
+				ri := accepted[i]
+				nr := ri.nativeReq
+				if waveMembers[i].Spare.Valid() {
+					nr.barrierSpare = waveMembers[i].Spare
+					waveMembers[i].Spare = rootpublication.AcceptedTicket{}
+				}
+				if ri.b.cowState.native != nil && nr.durable {
+					if _, ok := nr.completion.(backenddb.NativeCommandWALSpareCompletion); ok {
+						ri.b.cowState.native.barrierSpareSlot = &nr.barrierSpare
+					}
+				}
+				ri.b.cowState.inPublication = false
+			}
+			waveMembersActive = 0
+			cancelNewlyReserved()
+			if !activeGroup.member0Attempted && errors.Is(regErr, memtable.ErrCOWCapacity) {
+				failPreLSNFallback()
+				return
+			}
+			accepted[0].err = regErr
+			if m > 1 {
+				fc.nativeFallbacks.Add(uint64(m - 1))
+			}
+			for k := 1; k < m; k++ {
+				accepted[k].fallbackStandalone = true
+			}
+			waveCompleted = true
+			return
+		}
+		waveMembersActive = 0
+	} else {
+		for i := 0; i < m; i++ {
+			walAppendInFlight = true
+			lsn, appendErr := accepted[i].nativeReq.appendWave(false)
+			walAppendInFlight = false
+			if appendErr != nil || lsn == 0 {
+				if appendErr == nil {
+					appendErr = backenddb.ErrCommandWALRejected
+				}
+				if lsn != 0 || accepted[i].b.cowState.receipt.Assigned {
+					assignedCount = i + 1
+				}
+				if assignedCount > 0 {
+					poisonWave(assignedCount, appendErr)
+					return
+				}
+				for k := 0; k < m; k++ {
+					accepted[k].b.cowState.inPublication = false
+				}
+				cancelNewlyReserved()
+				accepted[0].err = appendErr
+				if m > 1 {
+					fc.nativeFallbacks.Add(uint64(m - 1))
+				}
+				for k := 1; k < m; k++ {
+					accepted[k].fallbackStandalone = true
+				}
+				waveCompleted = true
+				return
+			}
+			assignedCount = i + 1
+		}
+	}
+
+	if hook := fc.onWaveAfterAssignForTest; hook != nil {
+		hook(assignedCount)
+	}
+
+	// Collect, deduplicate, and sort unique logical-install fences by uintptr
+	// address, then acquire each ONCE in deterministic order.
+	type nativeFenceEntry struct {
+		key     uintptr
+		acquire func()
+		release func()
+	}
+	var fences [cowFlatCombinerMaxGroup]nativeFenceEntry
+	var bumpSeqFns [cowFlatCombinerMaxGroup]func(bool)
+	fenceCount := 0
+	for i := 0; i < m; i++ {
+		plan := accepted[i].b.cowState.native.plan
+		bumpSeqFns[i] = plan.BumpLogicalInstallSeq
+		if plan.LogicalInstallFenceKey == 0 {
+			continue
+		}
+		seen := false
+		for j := 0; j < fenceCount; j++ {
+			if fences[j].key == plan.LogicalInstallFenceKey {
+				seen = true
+				break
+			}
+		}
+		if !seen {
+			fences[fenceCount] = nativeFenceEntry{
+				key:     plan.LogicalInstallFenceKey,
+				acquire: plan.AcquireLogicalInstallFence,
+				release: plan.ReleaseLogicalInstallFence,
+			}
+			fenceCount++
+		}
+	}
+	for i := 1; i < fenceCount; i++ {
+		cur := fences[i]
+		j := i - 1
+		for j >= 0 && fences[j].key > cur.key {
+			fences[j+1] = fences[j]
+			j--
+		}
+		fences[j+1] = cur
+	}
+	for i := 0; i < fenceCount; i++ {
+		fences[i].acquire()
+		seqFenceUnlocks[seqFenceLockedCount] = fences[i].release
+		seqFenceLockedCount++
+	}
+
+	nextSeq := curVisibleSeq + uint64(m)
+	combinedCut.next.logicalSeq = nextSeq
+	if mutation.Valid() {
+		c.journal.Install(mutation, nextSeq)
+		mutation = txnMutationOwner{}
+	}
+	combinedCut.next.visibleCommandLSN = accepted[m-1].b.cowState.receipt.AssignedLSN
+
+	var (
+		stackTickets [cowFlatCombinerMaxGroup]rootpublication.AcceptedTicket
+		stackDescs   [cowFlatCombinerMaxGroup]rootpublication.AcceptedDescriptor
+		stackOwners  [cowFlatCombinerMaxGroup]*cowNativeOwner
+	)
+	for i := 0; i < m; i++ {
+		bi := accepted[i].b
+		owner := bi.cowState.native
+		plan := owner.plan
+		plan.BeforeLogicalInstall = nil
+		plan.AfterLogicalInstall = nil
+		plan.LogicalInstallFenceKey = 0
+		plan.AcquireLogicalInstallFence = nil
+		plan.BumpLogicalInstallSeq = nil
+		plan.ReleaseLogicalInstallFence = nil
+		stackTickets[i] = bi.cowState.accepted
+		stackOwners[i] = owner
+		// Primary-only native waves carry zero external projections, seal
+		// targets, or finalizer resources: the installed cut's semanticRootSet
+		// already owns every mutated collection, so leaving Custody nil lets
+		// BeginInstallWave / coalesceCoveredTailLocked collapse all m tickets
+		// into 1 accepted-prefix FIFO slot while each owner's sparse custody
+		// returns immediately via the semanticMu bridge below.
+		stackDescs[i] = rootpublication.AcceptedDescriptor{
+			Sequence:    curVisibleSeq + uint64(i+1),
+			RootNeutral: false,
+		}
+		if owner.opening != nil {
+			detachedOpenings[detachedOpeningCount] = owner.opening
+			detachedOpeningCount++
+			owner.opening = nil
+		}
+	}
+
+	var publishErr error
+	oldCut, publishErr = combinedCut.publishAcceptedNativeWave(
+		stackTickets[:m],
+		stackDescs[:m],
+		stackOwners[:m],
+		nil,
+	)
+	if publishErr != nil {
+		for i := 0; i < m; i++ {
+			if bumpSeqFns[i] != nil {
+				bumpSeqFns[i](false)
+			}
+		}
+		unlockSeqFences()
+		poisonWave(m, publishErr)
+		return
+	}
+	combinedCut = nil
+
+	// Still holding deduplicated cs.nativeSeqFence.Lock(): bump every member's
+	// logical transaction sequence atomically BEFORE any BeginTransaction can
+	// observe the newly installed cut!
+	for i := 0; i < m; i++ {
+		if bumpSeqFns[i] != nil {
+			bumpSeqFns[i](true)
+		}
+		bi := accepted[i].b
+		bi.cowState.accepted = rootpublication.AcceptedTicket{}
+		bi.cowState.native = nil // returned immediately via semanticMu bridge below
+		bi.cowState.receipt.LogicalInstalled = true
+		bi.cowState.receipt.LogicalSeq = nextSeq
+		bi.cowState.inPublication = false
+	}
+
+	fc.nativeGroups.Add(1)
+	fc.nativeCoalescedCommits.Add(uint64(m))
+	waveCompleted = true
+
+	// Strictly LIFO release BEFORE waking followers, bridging writerMu ->
+	// c.semanticMu (matching cowNativeOwner.returnAcceptedAfterUnlock) so
+	// Close cannot pass its writer fence before every returned sparse custody
+	// record has reached the semantic cleanup worker FIFO.
+	unlockSeqFences()
+	fc.activeGroup = nil
+	releaseWaveGates()
+
+	var waveCompletions [cowFlatCombinerMaxGroup]rootpublication.AcceptedCleanupCompletion
+	enqueuedCleanup := false
+	func() {
+		c.semanticMu.Lock()
+		defer c.semanticMu.Unlock()
+		unlockWriter()
+		for i := 0; i < m; i++ {
+			owner := stackOwners[i]
+			if owner == nil {
+				continue
+			}
+			_, record, comp, detachErr := owner.detachAcceptedCleanup()
+			if detachErr != nil {
+				panic(detachErr)
+			}
+			waveCompletions[i] = comp
+			if record != nil {
+				c.enqueueSemanticLocked(record)
+				enqueuedCleanup = true
+			}
+		}
+	}()
+	if enqueuedCleanup {
+		c.wakeSemanticCleanup()
+	}
+	releaseLeader()
+
+	// Off-gate cleanup before waking followers (followers then run Step D:
+	// BeforeDurableWait + CompleteNativeCommandWAL shared group-commit fdatasync).
+	for i := 0; i < m; i++ {
+		waveCompletions[i].Complete()
+	}
+	for i := 0; i < detachedOpeningCount; i++ {
+		if opening := detachedOpenings[i]; opening != nil {
+			detachedOpenings[i] = nil
+			if cleanupErr := c.releaseCut(opening); cleanupErr != nil {
+				db.reportError(cleanupErr)
+			}
+		}
+	}
+	detachedOpeningCount = 0
+	if oldCut != nil {
+		if cleanupErr := oldCut.drain(); cleanupErr != nil {
+			db.reportError(cleanupErr)
+		}
+		oldCut = nil
+	}
+	releaseNativeWaveScratch(scratch)
+	scratch = nil
+	for i := 0; i < m; i++ {
+		bi := accepted[i].b
+		bi.db.noteWrite()
+		bi.cowResetAfterWrite()
 	}
 	wakeFollowers()
 }

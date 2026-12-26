@@ -1,9 +1,11 @@
 package collections
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -288,6 +290,7 @@ type nativeJSONPrimaryChange struct {
 	additional        []nativeJSONDomainChange
 	typed             *nativeTypedDelta
 	knownBrandNewKeys bool
+	generationDelta   uint64
 }
 
 // nativeNamedDomainChange keeps replacement-only metadata off the ordinary
@@ -328,6 +331,10 @@ func prepareNativeJSONPrimaries(base *nativeEngineVersion, changes []nativeJSONP
 // avoids deferred builder sealing, skips redundant base.collections lookups
 // when verifiedInBase is true, and returns the replacement directly.
 func prepareNativeSinglePrimaryUpdate(base *nativeEngineVersion, c *nativeCollectionState, entries []memtable.COWMutation, primaryPolicy backenddb.OrderedRootStoragePolicy, verifiedInBase, reportProjection, knownBrandNewKeys bool, prebuiltBulk *memtable.COWPrebuiltBulk) (*nativeEngineVersion, *nativeCollectionState, error) {
+	return prepareNativeSinglePrimaryUpdateWithDelta(base, c, entries, primaryPolicy, verifiedInBase, reportProjection, knownBrandNewKeys, prebuiltBulk, 1)
+}
+
+func prepareNativeSinglePrimaryUpdateWithDelta(base *nativeEngineVersion, c *nativeCollectionState, entries []memtable.COWMutation, primaryPolicy backenddb.OrderedRootStoragePolicy, verifiedInBase, reportProjection, knownBrandNewKeys bool, prebuiltBulk *memtable.COWPrebuiltBulk, genDelta uint64) (*nativeEngineVersion, *nativeCollectionState, error) {
 	if base == nil || base.inventory != nil {
 		return nil, nil, backenddb.ErrNativeSemanticUnsupported
 	}
@@ -361,10 +368,14 @@ func prepareNativeSinglePrimaryUpdate(base *nativeEngineVersion, c *nativeCollec
 	}
 	generation := c.documentGeneration
 	if len(entries) != 0 {
-		if generation == ^uint64(0) {
+		delta := genDelta
+		if delta == 0 {
+			delta = 1
+		}
+		if generation > ^uint64(0)-delta {
 			return next, nil, memtable.ErrCOWCapacity
 		}
-		generation++
+		generation += delta
 	}
 	old, ok := c.domains.Get("primary")
 	shareDomains := c.pending == c.domains || (c.domains.Len() == 0 && c.pending.Len() == 0)
@@ -847,10 +858,14 @@ func prepareNativeMultiPrimaryUpdates(base *nativeEngineVersion, changes []nativ
 		}
 		gen := c.documentGeneration
 		if len(changes[i].entries) != 0 {
-			if gen == ^uint64(0) {
+			delta := changes[i].generationDelta
+			if delta == 0 {
+				delta = 1
+			}
+			if gen > ^uint64(0)-delta {
 				return nil, memtable.ErrCOWCapacity
 			}
-			gen++
+			gen += delta
 		}
 		incs[i] = c.incarnation
 		names[i] = c.schema.meta.Name
@@ -1350,6 +1365,157 @@ func prepareNativeMultiPrimaryUpdates(base *nativeEngineVersion, changes []nativ
 	return next, nil
 }
 
+// prepareCombinedNativePrimaryUpdates coalesces 2..K pairwise-disjoint
+// primary-only nativeJSONLogicalGroup plans touching 1..nativeMultiPrimaryFastMax
+// collections into ONE combined nativeEngineVersion without mutating any member
+// plan's sparse custody (so any pre-install failure can fall back standalone
+// cleanly with 100% COWBudget/refcount refund).
+func prepareCombinedNativePrimaryUpdates(
+	latest backenddb.NativeSemanticState,
+	exact *backenddb.Snapshot,
+	plans []backenddb.NativePrimaryBatchCombinable,
+) (backenddb.NativeFinalizedPublication, error) {
+	if exact == nil || len(plans) < 2 {
+		return backenddb.NativeFinalizedPublication{}, backenddb.ErrNativeSemanticUnsupported
+	}
+	base, ok := latest.(*nativeEngineVersion)
+	if !ok || base == nil || base.inventory != nil {
+		return backenddb.NativeFinalizedPublication{}, backenddb.ErrNativeSemanticUnsupported
+	}
+	var (
+		changes          [nativeMultiPrimaryFastMax]nativeJSONPrimaryChange
+		bucketCounts     [nativeMultiPrimaryFastMax]int
+		numCols          int
+		totalMuts        int
+		reportProjection bool
+	)
+	for i := range plans {
+		gPlan, ok := plans[i].(*nativeJSONLogicalGroup)
+		if !ok || !gPlan.CanCombineNativePrimaryBatch() {
+			return backenddb.NativeFinalizedPublication{}, backenddb.ErrNativeSemanticUnsupported
+		}
+		if gPlan.reportProjectedGeneration {
+			reportProjection = true
+		}
+		var memberTouched uint8
+		for bi := 0; bi < gPlan.count; bi++ {
+			b := &gPlan.bindings[bi]
+			c, cok := base.collections.Get(b.incarnation)
+			named, nok := base.names.Get(b.name)
+			if !cok || !nok || named.incarnation != b.incarnation || c == nil {
+				return backenddb.NativeFinalizedPublication{}, backenddb.ErrConcurrentModification
+			}
+			idx := -1
+			for k := 0; k < numCols; k++ {
+				if changes[k].collection.incarnation == c.incarnation {
+					idx = k
+					break
+				}
+			}
+			if idx < 0 {
+				if numCols >= nativeMultiPrimaryFastMax {
+					return backenddb.NativeFinalizedPublication{}, backenddb.ErrNativeSemanticUnsupported
+				}
+				idx = numCols
+				numCols++
+				changes[idx] = nativeJSONPrimaryChange{
+					collection:        c,
+					primaryPolicy:     b.plan.primaryPolicy,
+					knownBrandNewKeys: b.plan.knownBrandNewKeys,
+				}
+			} else {
+				if old, _ := c.domains.Get("primary"); old == nil && changes[idx].primaryPolicy != b.plan.primaryPolicy {
+					return backenddb.NativeFinalizedPublication{}, backenddb.ErrNativeSemanticUnsupported
+				}
+				changes[idx].knownBrandNewKeys = changes[idx].knownBrandNewKeys && b.plan.knownBrandNewKeys
+			}
+			if len(b.plan.mutations) > 0 && memberTouched&(uint8(1)<<uint(idx)) == 0 {
+				memberTouched |= uint8(1) << uint(idx)
+				changes[idx].generationDelta++
+			}
+			bucketCounts[idx] += len(b.plan.mutations)
+			totalMuts += len(b.plan.mutations)
+		}
+	}
+	if numCols == 0 || totalMuts == 0 {
+		return backenddb.NativeFinalizedPublication{}, backenddb.ErrNativeSemanticUnsupported
+	}
+	for k := 0; k < numCols; k++ {
+		delta := changes[k].generationDelta
+		if delta == 0 {
+			delta = 1
+		}
+		if changes[k].collection.documentGeneration > ^uint64(0)-delta {
+			return backenddb.NativeFinalizedPublication{}, memtable.ErrCOWCapacity
+		}
+	}
+
+	var stackMuts [64]memtable.COWMutation
+	var allMuts []memtable.COWMutation
+	if totalMuts <= len(stackMuts) {
+		allMuts = stackMuts[:totalMuts]
+	} else {
+		allMuts = make([]memtable.COWMutation, totalMuts)
+	}
+	off := 0
+	for k := 0; k < numCols; k++ {
+		changes[k].entries = allMuts[off : off : off+bucketCounts[k]]
+		off += bucketCounts[k]
+	}
+	for i := range plans {
+		gPlan := plans[i].(*nativeJSONLogicalGroup)
+		for bi := 0; bi < gPlan.count; bi++ {
+			b := &gPlan.bindings[bi]
+			for k := 0; k < numCols; k++ {
+				if changes[k].collection.incarnation == b.incarnation {
+					changes[k].entries = append(changes[k].entries, b.plan.mutations...)
+					break
+				}
+			}
+		}
+	}
+	for k := 0; k < numCols; k++ {
+		entries := changes[k].entries
+		slices.SortFunc(entries, func(a, b memtable.COWMutation) int {
+			return bytes.Compare(a.Key, b.Key)
+		})
+		for j := 1; j < len(entries); j++ {
+			if bytes.Equal(entries[j-1].Key, entries[j].Key) {
+				return backenddb.NativeFinalizedPublication{}, backenddb.ErrConcurrentModification
+			}
+		}
+	}
+
+	var (
+		next *nativeEngineVersion
+		err  error
+	)
+	if numCols == 1 {
+		next, _, err = prepareNativeSinglePrimaryUpdateWithDelta(
+			base,
+			changes[0].collection,
+			changes[0].entries,
+			changes[0].primaryPolicy,
+			true,
+			reportProjection,
+			changes[0].knownBrandNewKeys,
+			nil,
+			changes[0].generationDelta,
+		)
+	} else {
+		next, err = prepareNativeMultiPrimaryUpdates(base, changes[:numCols], reportProjection)
+	}
+	if err != nil {
+		return backenddb.NativeFinalizedPublication{State: next}, err
+	}
+	if !next.noPendingTyped {
+		if err = nativeTypedEnsureConstructible(next, exact); err != nil {
+			return backenddb.NativeFinalizedPublication{State: next}, err
+		}
+	}
+	return backenddb.NativeFinalizedPublication{State: next}, nil
+}
+
 func prepareNativeCollectionChanges(base *nativeEngineVersion, changes []nativeJSONPrimaryChange, named []nativeNamedCollectionChange, reportProjection bool) (*nativeEngineVersion, error) {
 	count := len(changes) + len(named)
 	if base == nil || base.inventory != nil || count == 0 || (len(changes) != 0 && len(named) != 0) {
@@ -1483,10 +1649,14 @@ func prepareNativeCollectionChanges(base *nativeEngineVersion, changes []nativeJ
 		}
 		generation := c.documentGeneration
 		if primary && (len(entries) != 0 || change.typed != nil) {
-			if generation == ^uint64(0) {
+			delta := change.generationDelta
+			if delta == 0 {
+				delta = 1
+			}
+			if generation > ^uint64(0)-delta {
 				return next, memtable.ErrCOWCapacity
 			}
-			generation++
+			generation += delta
 		}
 		domainCount := 1 + len(change.additional)
 		if !primary {

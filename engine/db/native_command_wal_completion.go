@@ -24,6 +24,25 @@ type NativeCommandWALSpareCompletion interface {
 	RegisterNativeCommandWALWithSpare(func(bool) (uint64, error), rootpublication.AcceptedTicket) error
 }
 
+// NativeCommandWALWaveMember describes one wave member's CommandWAL append
+// callback and optional pre-reserved barrier spare ticket for
+// NativeCommandWALWaveCompletion.RegisterNativeCommandWALWave.
+type NativeCommandWALWaveMember struct {
+	Completion  NativeCommandWALCompletion
+	AppendFrame func(bool) (uint64, error)
+	Spare       rootpublication.AcceptedTicket
+}
+
+// NativeCommandWALWaveCompletion is an optional extension implemented by the
+// public CommandWAL completion adapter to register a multi-member native wave
+// under ONE operation-gate RLock -> ONE publish-mu Lock hold, deduplicating
+// barrierSpare (passing at most one spare to pendingBarrier and cleanly
+// cancelling surplus spares) and returning an unlock closure that releases
+// publish-mu then operation-gate in strict LIFO order after atomic cut install.
+type NativeCommandWALWaveCompletion interface {
+	RegisterNativeCommandWALWave(members []NativeCommandWALWaveMember) (assignedCount int, unlock func(), err error)
+}
+
 // NativeCommandWALTicketProvider optionally exposes the monotonic command-WAL
 // group-commit ticket assigned to a registered native publication.
 type NativeCommandWALTicketProvider interface {
@@ -414,6 +433,49 @@ func (guard *CommandWALStagingGuardV1) AppendNativeDurablePrefixParticipant(inte
 	}
 	if err == nil && lsn != 0 {
 		intent.inner.staged = true
+	}
+	return CommandWALLSNRange{First: lsn, Last: lsn}, err
+}
+
+// AppendNativeWaveParticipant appends one native flat-combiner wave member's
+// CommandWAL intent under the shared staging guard held across the wave. Unlike
+// AppendNativeDurablePrefixParticipant / AppendWithAssignedRange, it permits
+// sequential non-finalizer intents on the same private COW guard while
+// preserving identical validation, privateCOWOwner binding, and deferred/relaxed
+// durability semantics.
+func (guard *CommandWALStagingGuardV1) AppendNativeWaveParticipant(intent *CommandWALIntent, hasBridge, syncOrCapturedDurable bool) (CommandWALLSNRange, error) {
+	if guard == nil || guard.ownership == nil {
+		return CommandWALLSNRange{}, ErrClosed
+	}
+	held := guard.ownership
+	held.mu.Lock()
+	defer held.mu.Unlock()
+	if !held.active || held.db == nil || held.privateOwner == nil || held.privateOwner != held.db.privateCOWOwner || intent == nil || intent.AssignedLSN() != 0 || intent.staged() || intent.inner.fromReplay || len(intent.inner.durablePrefixGroup) != 0 {
+		return CommandWALLSNRange{}, ErrCommandWALRejected
+	}
+	if err := held.db.ValidateNativeCommandIntent(held.privateOwner, intent); err != nil {
+		return CommandWALLSNRange{}, err
+	}
+	intent.inner.privateCOWOwner = held.privateOwner
+	defer func() {
+		intent.inner.privateCOWOwner = nil
+		intent.inner.deferredDurableParticipant = false
+	}()
+	if hasBridge {
+		intent.inner.capturedDurable = syncOrCapturedDurable
+		intent.inner.deferredDurableParticipant = !syncOrCapturedDurable
+		lsn, err := held.db.appendCommandWALIntent(&intent.inner, false)
+		if assigned := intent.AssignedLSN(); assigned != 0 {
+			lsn = assigned
+		}
+		if err == nil && lsn != 0 {
+			intent.inner.staged = true
+		}
+		return CommandWALLSNRange{First: lsn, Last: lsn}, err
+	}
+	lsn, err := held.db.AppendStagedCommandWALIntent(intent, syncOrCapturedDurable)
+	if actual := intent.AssignedLSN(); actual != 0 {
+		lsn = actual
 	}
 	return CommandWALLSNRange{First: lsn, Last: lsn}, err
 }

@@ -1416,17 +1416,57 @@ type nativeWavePrimaryKey struct {
 }
 
 type nativeWaveScratch struct {
-	writeKeys       map[nativeWavePointKey]struct{}
-	readKeys        map[nativeWavePointKey]struct{}
-	primaryKeys     map[nativeWavePrimaryKey]struct{}
-	trialPrimary    []nativeWavePrimaryKey
-	combinedEffects []txnhistory.Effect
-	plans           []backenddb.NativePrimaryBatchCombinable
+	writeKeys          map[nativeWavePointKey]struct{}
+	readKeys           map[nativeWavePointKey]struct{}
+	primaryKeys        map[nativeWavePrimaryKey]struct{}
+	trialPrimary       []nativeWavePrimaryKey
+	combinedEffects    []txnhistory.Effect
+	plans              []backenddb.NativePrimaryBatchCombinable
+	activeGroup        cowCombinerActiveGroup
+	seqFenceUnlocks    [cowFlatCombinerMaxGroup]func()
+	detachedOpenings   [cowFlatCombinerMaxGroup]*cowReadCut
+	accepted           [cowFlatCombinerMaxGroup]*cowCombinerReq
+	waveMembers        [cowFlatCombinerMaxGroup]backenddb.NativeCommandWALWaveMember
+	combinedCutStorage cowPreparedCut
+	tickets            [cowFlatCombinerMaxGroup]rootpublication.AcceptedTicket
+	descs              [cowFlatCombinerMaxGroup]rootpublication.AcceptedDescriptor
+	inspectFn          func(uint64, []byte) bool
+	trialIncs          [cowNativeFlatCombinerMaxDistinctCollections]uint64
+	trialNumIncs       int
+	memberMuts         int
+	totalMutations     int
+}
+
+func (s *nativeWaveScratch) inspectPrimaryKey(incarnation uint64, key []byte) bool {
+	foundInc := false
+	for j := 0; j < s.trialNumIncs; j++ {
+		if s.trialIncs[j] == incarnation {
+			foundInc = true
+			break
+		}
+	}
+	if !foundInc {
+		if s.trialNumIncs >= cowNativeFlatCombinerMaxDistinctCollections {
+			return false
+		}
+		s.trialIncs[s.trialNumIncs] = incarnation
+		s.trialNumIncs++
+	}
+	s.memberMuts++
+	if s.totalMutations+s.memberMuts > cowFlatCombinerMaxGroupEntries {
+		return false
+	}
+	pk := nativeWavePrimaryKey{incarnation: incarnation, key: nativeWaveBorrowedKey(key)}
+	if _, exists := s.primaryKeys[pk]; exists {
+		return false
+	}
+	s.trialPrimary = append(s.trialPrimary, pk)
+	return true
 }
 
 var nativeWaveScratchPool = sync.Pool{
 	New: func() any {
-		return &nativeWaveScratch{
+		s := &nativeWaveScratch{
 			writeKeys:       make(map[nativeWavePointKey]struct{}, 64),
 			readKeys:        make(map[nativeWavePointKey]struct{}, 128),
 			primaryKeys:     make(map[nativeWavePrimaryKey]struct{}, 64),
@@ -1434,6 +1474,8 @@ var nativeWaveScratchPool = sync.Pool{
 			combinedEffects: make([]txnhistory.Effect, 0, 64),
 			plans:           make([]backenddb.NativePrimaryBatchCombinable, 0, cowFlatCombinerMaxGroup),
 		}
+		s.inspectFn = s.inspectPrimaryKey
+		return s
 	},
 }
 
@@ -1453,6 +1495,20 @@ func releaseNativeWaveScratch(s *nativeWaveScratch) {
 	if s == nil {
 		return
 	}
+	// Clear every hosted per-wave array and storage slot unconditionally on
+	// every exit path (normal, fallback, poison, and panic unwind).
+	s.activeGroup = cowCombinerActiveGroup{}
+	clear(s.seqFenceUnlocks[:])
+	clear(s.detachedOpenings[:])
+	clear(s.accepted[:])
+	clear(s.waveMembers[:])
+	s.combinedCutStorage = cowPreparedCut{}
+	clear(s.tickets[:])
+	clear(s.descs[:])
+	clear(s.trialIncs[:])
+	s.trialNumIncs = 0
+	s.memberMuts = 0
+	s.totalMutations = 0
 	if len(s.writeKeys) > cowNativeFlatCombinerMaxRetainCap ||
 		len(s.readKeys) > cowNativeFlatCombinerMaxRetainCap ||
 		len(s.primaryKeys) > cowNativeFlatCombinerMaxRetainCap ||
@@ -1461,6 +1517,7 @@ func releaseNativeWaveScratch(s *nativeWaveScratch) {
 		cap(s.plans) > cowNativeFlatCombinerMaxRetainCap {
 		// Discard oversized scratch rather than pinning bloated map buckets
 		// or slice backing arrays in the sync.Pool across future small waves.
+		s.inspectFn = nil
 		return
 	}
 	clear(s.writeKeys)
@@ -1806,39 +1863,37 @@ func (db *DB) executeNativeCOWFlatCombinerGroup(group []*cowCombinerReq) {
 	}
 
 	var (
-		activeGroup          cowCombinerActiveGroup
 		wavePublicUnlock     func()
-		seqFenceUnlocks      [cowFlatCombinerMaxGroup]func()
 		seqFenceLockedCount  int
 		mutation             txnMutationOwner
 		combinedCut          *cowPreparedCut
-		combinedCutStorage   cowPreparedCut
 		pendingState         backenddb.NativeSemanticState
 		oldCut               *cowReadCut
-		detachedOpenings     [cowFlatCombinerMaxGroup]*cowReadCut
 		detachedOpeningCount int
-		accepted             [cowFlatCombinerMaxGroup]*cowCombinerReq
 		acceptedCount        int
 		assignedCount        int
 		walAppendInFlight    bool
-		waveMembers          [cowFlatCombinerMaxGroup]backenddb.NativeCommandWALWaveMember
 		waveMembersActive    int
 		scratch              *nativeWaveScratch
 	)
 
 	unlockSeqFences := func() {
+		if scratch == nil {
+			seqFenceLockedCount = 0
+			return
+		}
 		for i := seqFenceLockedCount - 1; i >= 0; i-- {
-			if fn := seqFenceUnlocks[i]; fn != nil {
-				seqFenceUnlocks[i] = nil
+			if fn := scratch.seqFenceUnlocks[i]; fn != nil {
+				scratch.seqFenceUnlocks[i] = nil
 				fn()
 			}
 		}
 		seqFenceLockedCount = 0
 	}
 	releaseWaveGates := func() {
-		if activeGroup.sharedGuard != nil {
-			activeGroup.sharedGuard.Release()
-			activeGroup.sharedGuard = nil
+		if scratch != nil && scratch.activeGroup.sharedGuard != nil {
+			scratch.activeGroup.sharedGuard.Release()
+			scratch.activeGroup.sharedGuard = nil
 		}
 		if wavePublicUnlock != nil {
 			fn := wavePublicUnlock
@@ -1884,11 +1939,13 @@ func (db *DB) executeNativeCOWFlatCombinerGroup(group []*cowCombinerReq) {
 				}
 			}
 			// Cancel any unconsumed wave barrier spares on panic unwind.
-			for i := 0; i < waveMembersActive; i++ {
-				if waveMembers[i].Spare.Valid() {
-					s := waveMembers[i].Spare
-					waveMembers[i].Spare = rootpublication.AcceptedTicket{}
-					_ = s.CancelAccepted()
+			if scratch != nil {
+				for i := 0; i < waveMembersActive; i++ {
+					if scratch.waveMembers[i].Spare.Valid() {
+						s := scratch.waveMembers[i].Spare
+						scratch.waveMembers[i].Spare = rootpublication.AcceptedTicket{}
+						_ = s.CancelAccepted()
+					}
 				}
 			}
 			// Never false-ACK an uncommitted follower on panic unwind.
@@ -1936,11 +1993,13 @@ func (db *DB) executeNativeCOWFlatCombinerGroup(group []*cowCombinerReq) {
 			}
 			combinedCut = nil
 		}
-		for i := 0; i < detachedOpeningCount; i++ {
-			if opening := detachedOpenings[i]; opening != nil {
-				detachedOpenings[i] = nil
-				if cleanupErr := c.releaseCut(opening); cleanupErr != nil {
-					db.reportError(cleanupErr)
+		if scratch != nil {
+			for i := 0; i < detachedOpeningCount; i++ {
+				if opening := scratch.detachedOpenings[i]; opening != nil {
+					scratch.detachedOpenings[i] = nil
+					if cleanupErr := c.releaseCut(opening); cleanupErr != nil {
+						db.reportError(cleanupErr)
+					}
 				}
 			}
 		}
@@ -1983,7 +2042,6 @@ func (db *DB) executeNativeCOWFlatCombinerGroup(group []*cowCombinerReq) {
 	scratch = acquireNativeWaveScratch()
 	var distinctIncs [cowNativeFlatCombinerMaxDistinctCollections]uint64
 	numIncs := 0
-	totalMutations := 0
 	totalDeps := 0
 	totalEffects := 0
 	var totalEffectKeyBytes uint64
@@ -2118,37 +2176,12 @@ func (db *DB) executeNativeCOWFlatCombinerGroup(group []*cowCombinerReq) {
 			continue
 		}
 		// Inspect collection incarnations & primary keys against latest and earlier accepted members.
-		trialIncs := distinctIncs
-		trialNumIncs := numIncs
-		memberMuts := 0
+		scratch.trialIncs = distinctIncs
+		scratch.trialNumIncs = numIncs
+		scratch.memberMuts = 0
 		scratch.trialPrimary = scratch.trialPrimary[:0]
-		okInspect := combinable.InspectNativePrimaryBatch(latest, func(incarnation uint64, key []byte) bool {
-			foundInc := false
-			for j := 0; j < trialNumIncs; j++ {
-				if trialIncs[j] == incarnation {
-					foundInc = true
-					break
-				}
-			}
-			if !foundInc {
-				if trialNumIncs >= cowNativeFlatCombinerMaxDistinctCollections {
-					return false
-				}
-				trialIncs[trialNumIncs] = incarnation
-				trialNumIncs++
-			}
-			memberMuts++
-			if totalMutations+memberMuts > cowFlatCombinerMaxGroupEntries {
-				return false
-			}
-			pk := nativeWavePrimaryKey{incarnation: incarnation, key: nativeWaveBorrowedKey(key)}
-			if _, exists := scratch.primaryKeys[pk]; exists {
-				return false
-			}
-			scratch.trialPrimary = append(scratch.trialPrimary, pk)
-			return true
-		})
-		if !okInspect || memberMuts == 0 {
+		okInspect := combinable.InspectNativePrimaryBatch(latest, scratch.inspectFn)
+		if !okInspect || scratch.memberMuts == 0 {
 			r.fallbackStandalone = true
 			continue
 		}
@@ -2164,13 +2197,13 @@ func (db *DB) executeNativeCOWFlatCombinerGroup(group []*cowCombinerReq) {
 		for _, pk := range scratch.trialPrimary {
 			scratch.primaryKeys[pk] = struct{}{}
 		}
-		distinctIncs = trialIncs
-		numIncs = trialNumIncs
-		totalMutations += memberMuts
+		distinctIncs = scratch.trialIncs
+		numIncs = scratch.trialNumIncs
+		scratch.totalMutations += scratch.memberMuts
 		totalDeps += len(plan.Dependencies)
 		totalEffects += len(plan.Effects)
 		totalEffectKeyBytes += memberEffectKeyBytes
-		accepted[acceptedCount] = r
+		scratch.accepted[acceptedCount] = r
 		acceptedCount++
 		scratch.plans = append(scratch.plans, combinable)
 	}
@@ -2191,7 +2224,7 @@ func (db *DB) executeNativeCOWFlatCombinerGroup(group []*cowCombinerReq) {
 	failPreLSNFallback := func() {
 		fc.nativeFallbacks.Add(uint64(m))
 		for i := 0; i < m; i++ {
-			accepted[i].fallbackStandalone = true
+			scratch.accepted[i].fallbackStandalone = true
 		}
 		waveCompleted = true
 	}
@@ -2201,14 +2234,14 @@ func (db *DB) executeNativeCOWFlatCombinerGroup(group []*cowCombinerReq) {
 	var newlyReservedMask uint64
 	if c.prefix != nil {
 		for i := 0; i < m; i++ {
-			bi := accepted[i].b
+			bi := scratch.accepted[i].b
 			if !bi.cowState.accepted.Valid() {
 				tk, resErr := c.prefix.ReserveAccepted(false)
 				if resErr != nil {
 					for j := 0; j < i; j++ {
 						if newlyReservedMask&(uint64(1)<<uint(j)) != 0 {
-							_ = accepted[j].b.cowState.accepted.CancelAccepted()
-							accepted[j].b.cowState.accepted = rootpublication.AcceptedTicket{}
+							_ = scratch.accepted[j].b.cowState.accepted.CancelAccepted()
+							scratch.accepted[j].b.cowState.accepted = rootpublication.AcceptedTicket{}
 						}
 					}
 					failPreLSNFallback()
@@ -2224,9 +2257,9 @@ func (db *DB) executeNativeCOWFlatCombinerGroup(group []*cowCombinerReq) {
 			return
 		}
 		for i := 0; i < m; i++ {
-			if newlyReservedMask&(uint64(1)<<uint(i)) != 0 && accepted[i].b.cowState.accepted.Valid() && !accepted[i].b.cowState.receipt.Assigned {
-				_ = accepted[i].b.cowState.accepted.CancelAccepted()
-				accepted[i].b.cowState.accepted = rootpublication.AcceptedTicket{}
+			if newlyReservedMask&(uint64(1)<<uint(i)) != 0 && scratch.accepted[i].b.cowState.accepted.Valid() && !scratch.accepted[i].b.cowState.receipt.Assigned {
+				_ = scratch.accepted[i].b.cowState.accepted.CancelAccepted()
+				scratch.accepted[i].b.cowState.accepted = rootpublication.AcceptedTicket{}
 			}
 		}
 		newlyReservedMask = 0
@@ -2243,7 +2276,7 @@ func (db *DB) executeNativeCOWFlatCombinerGroup(group []*cowCombinerReq) {
 	if c.journal != nil {
 		scratch.combinedEffects = scratch.combinedEffects[:0]
 		for i := 0; i < m; i++ {
-			scratch.combinedEffects = append(scratch.combinedEffects, accepted[i].b.cowState.native.plan.Effects...)
+			scratch.combinedEffects = append(scratch.combinedEffects, scratch.accepted[i].b.cowState.native.plan.Effects...)
 		}
 		// Defense-in-depth: never let a combined wave collapse into a
 		// CapacityBarrierEffect in txnhistory; fall back standalone pre-LSN.
@@ -2264,7 +2297,7 @@ func (db *DB) executeNativeCOWFlatCombinerGroup(group []*cowCombinerReq) {
 	}
 
 	var cutErr error
-	combinedCut, cutErr = c.prepareNativeWaveOnlyInto(pendingState, &combinedCutStorage)
+	combinedCut, cutErr = c.prepareNativeWaveOnlyInto(pendingState, &scratch.combinedCutStorage)
 	if cutErr != nil {
 		cancelNewlyReserved()
 		failPreLSNFallback()
@@ -2279,7 +2312,7 @@ func (db *DB) executeNativeCOWFlatCombinerGroup(group []*cowCombinerReq) {
 			c.prefix.PoisonAccepted(err)
 		}
 		for k := 0; k < count; k++ {
-			bk := accepted[k].b
+			bk := scratch.accepted[k].b
 			if bk.cowState.receipt.Assigned {
 				bk.cowState.receipt.Uncertain = true
 				bk.cowState.accepted = rootpublication.AcceptedTicket{}
@@ -2287,7 +2320,7 @@ func (db *DB) executeNativeCOWFlatCombinerGroup(group []*cowCombinerReq) {
 				_ = bk.cowState.accepted.CancelAccepted()
 				bk.cowState.accepted = rootpublication.AcceptedTicket{}
 			}
-			accepted[k].err = err
+			scratch.accepted[k].err = err
 			if bk.cowState.guard != nil {
 				bk.cowState.guard.Release()
 				bk.cowState.guard = nil
@@ -2295,7 +2328,7 @@ func (db *DB) executeNativeCOWFlatCombinerGroup(group []*cowCombinerReq) {
 			bk.cowState.inPublication = false
 		}
 		for k := count; k < m; k++ {
-			bk := accepted[k].b
+			bk := scratch.accepted[k].b
 			if bk.cowState.accepted.Valid() && !bk.cowState.receipt.Assigned {
 				_ = bk.cowState.accepted.CancelAccepted()
 				bk.cowState.accepted = rootpublication.AcceptedTicket{}
@@ -2305,37 +2338,37 @@ func (db *DB) executeNativeCOWFlatCombinerGroup(group []*cowCombinerReq) {
 				bk.cowState.guard = nil
 			}
 			bk.cowState.inPublication = false
-			accepted[k].fallbackStandalone = true
+			scratch.accepted[k].fallbackStandalone = true
 		}
 		waveCompleted = true
 	}
 
 	// Step C: Single-lock wave CommandWAL registration + deduplicated
 	// nativeSeqFence + atomic publishAcceptedNativeWave.
-	fc.activeGroup = &activeGroup
+	fc.activeGroup = &scratch.activeGroup
 	for i := 0; i < m; i++ {
-		accepted[i].b.cowState.inPublication = true
+		scratch.accepted[i].b.cowState.inPublication = true
 	}
 
-	if accepted[0].nativeHasBridge {
+	if scratch.accepted[0].nativeHasBridge {
 		waveMembersActive = m
 		for i := 0; i < m; i++ {
-			ri := accepted[i]
+			ri := scratch.accepted[i]
 			nr := ri.nativeReq
 			if ri.b.cowState.native != nil {
 				ri.b.cowState.native.barrierSpareSlot = nil
 			}
 			spare := nr.barrierSpare
 			nr.barrierSpare = rootpublication.AcceptedTicket{}
-			waveMembers[i] = backenddb.NativeCommandWALWaveMember{
+			scratch.waveMembers[i] = backenddb.NativeCommandWALWaveMember{
 				Completion:  nr.completion,
 				AppendFrame: nr.waveAppendFn,
 				Spare:       spare,
 			}
 		}
-		waveComp := accepted[0].nativeReq.completion.(backenddb.NativeCommandWALWaveCompletion)
+		waveComp := scratch.accepted[0].nativeReq.completion.(backenddb.NativeCommandWALWaveCompletion)
 		walAppendInFlight = true
-		regAssigned, pubUnlock, regErr := waveComp.RegisterNativeCommandWALWave(waveMembers[:m])
+		regAssigned, pubUnlock, regErr := waveComp.RegisterNativeCommandWALWave(scratch.waveMembers[:m])
 		walAppendInFlight = false
 		wavePublicUnlock = pubUnlock
 		assignedCount = regAssigned
@@ -2350,11 +2383,11 @@ func (db *DB) executeNativeCOWFlatCombinerGroup(group []*cowCombinerReq) {
 			// pre-reserved barrier spare (and any errored member cancels its
 			// own spare cleanly in writeNativePublication).
 			for i := 0; i < m; i++ {
-				ri := accepted[i]
+				ri := scratch.accepted[i]
 				nr := ri.nativeReq
-				if waveMembers[i].Spare.Valid() {
-					nr.barrierSpare = waveMembers[i].Spare
-					waveMembers[i].Spare = rootpublication.AcceptedTicket{}
+				if scratch.waveMembers[i].Spare.Valid() {
+					nr.barrierSpare = scratch.waveMembers[i].Spare
+					scratch.waveMembers[i].Spare = rootpublication.AcceptedTicket{}
 				}
 				if ri.b.cowState.native != nil && nr.durable {
 					if _, ok := nr.completion.(backenddb.NativeCommandWALSpareCompletion); ok {
@@ -2365,16 +2398,16 @@ func (db *DB) executeNativeCOWFlatCombinerGroup(group []*cowCombinerReq) {
 			}
 			waveMembersActive = 0
 			cancelNewlyReserved()
-			if !activeGroup.member0Attempted && errors.Is(regErr, memtable.ErrCOWCapacity) {
+			if !scratch.activeGroup.member0Attempted && errors.Is(regErr, memtable.ErrCOWCapacity) {
 				failPreLSNFallback()
 				return
 			}
-			accepted[0].err = regErr
+			scratch.accepted[0].err = regErr
 			if m > 1 {
 				fc.nativeFallbacks.Add(uint64(m - 1))
 			}
 			for k := 1; k < m; k++ {
-				accepted[k].fallbackStandalone = true
+				scratch.accepted[k].fallbackStandalone = true
 			}
 			waveCompleted = true
 			return
@@ -2383,13 +2416,13 @@ func (db *DB) executeNativeCOWFlatCombinerGroup(group []*cowCombinerReq) {
 	} else {
 		for i := 0; i < m; i++ {
 			walAppendInFlight = true
-			lsn, appendErr := accepted[i].nativeReq.appendWave(false)
+			lsn, appendErr := scratch.accepted[i].nativeReq.appendWave(false)
 			walAppendInFlight = false
 			if appendErr != nil || lsn == 0 {
 				if appendErr == nil {
 					appendErr = backenddb.ErrCommandWALRejected
 				}
-				if lsn != 0 || accepted[i].b.cowState.receipt.Assigned {
+				if lsn != 0 || scratch.accepted[i].b.cowState.receipt.Assigned {
 					assignedCount = i + 1
 				}
 				if assignedCount > 0 {
@@ -2397,15 +2430,15 @@ func (db *DB) executeNativeCOWFlatCombinerGroup(group []*cowCombinerReq) {
 					return
 				}
 				for k := 0; k < m; k++ {
-					accepted[k].b.cowState.inPublication = false
+					scratch.accepted[k].b.cowState.inPublication = false
 				}
 				cancelNewlyReserved()
-				accepted[0].err = appendErr
+				scratch.accepted[0].err = appendErr
 				if m > 1 {
 					fc.nativeFallbacks.Add(uint64(m - 1))
 				}
 				for k := 1; k < m; k++ {
-					accepted[k].fallbackStandalone = true
+					scratch.accepted[k].fallbackStandalone = true
 				}
 				waveCompleted = true
 				return
@@ -2429,7 +2462,7 @@ func (db *DB) executeNativeCOWFlatCombinerGroup(group []*cowCombinerReq) {
 	var bumpSeqFns [cowFlatCombinerMaxGroup]func(bool)
 	fenceCount := 0
 	for i := 0; i < m; i++ {
-		plan := accepted[i].b.cowState.native.plan
+		plan := scratch.accepted[i].b.cowState.native.plan
 		bumpSeqFns[i] = plan.BumpLogicalInstallSeq
 		if plan.LogicalInstallFenceKey == 0 {
 			continue
@@ -2461,7 +2494,7 @@ func (db *DB) executeNativeCOWFlatCombinerGroup(group []*cowCombinerReq) {
 	}
 	for i := 0; i < fenceCount; i++ {
 		fences[i].acquire()
-		seqFenceUnlocks[seqFenceLockedCount] = fences[i].release
+		scratch.seqFenceUnlocks[seqFenceLockedCount] = fences[i].release
 		seqFenceLockedCount++
 	}
 
@@ -2471,15 +2504,11 @@ func (db *DB) executeNativeCOWFlatCombinerGroup(group []*cowCombinerReq) {
 		c.journal.Install(mutation, nextSeq)
 		mutation = txnMutationOwner{}
 	}
-	combinedCut.next.visibleCommandLSN = accepted[m-1].b.cowState.receipt.AssignedLSN
+	combinedCut.next.visibleCommandLSN = scratch.accepted[m-1].b.cowState.receipt.AssignedLSN
 
-	var (
-		stackTickets [cowFlatCombinerMaxGroup]rootpublication.AcceptedTicket
-		stackDescs   [cowFlatCombinerMaxGroup]rootpublication.AcceptedDescriptor
-		stackOwners  [cowFlatCombinerMaxGroup]*cowNativeOwner
-	)
+	var stackOwners [cowFlatCombinerMaxGroup]*cowNativeOwner
 	for i := 0; i < m; i++ {
-		bi := accepted[i].b
+		bi := scratch.accepted[i].b
 		owner := bi.cowState.native
 		plan := owner.plan
 		plan.BeforeLogicalInstall = nil
@@ -2488,7 +2517,7 @@ func (db *DB) executeNativeCOWFlatCombinerGroup(group []*cowCombinerReq) {
 		plan.AcquireLogicalInstallFence = nil
 		plan.BumpLogicalInstallSeq = nil
 		plan.ReleaseLogicalInstallFence = nil
-		stackTickets[i] = bi.cowState.accepted
+		scratch.tickets[i] = bi.cowState.accepted
 		stackOwners[i] = owner
 		// Primary-only native waves carry zero external projections, seal
 		// targets, or finalizer resources: the installed cut's semanticRootSet
@@ -2496,12 +2525,12 @@ func (db *DB) executeNativeCOWFlatCombinerGroup(group []*cowCombinerReq) {
 		// BeginInstallWave / coalesceCoveredTailLocked collapse all m tickets
 		// into 1 accepted-prefix FIFO slot while each owner's sparse custody
 		// returns immediately via the semanticMu bridge below.
-		stackDescs[i] = rootpublication.AcceptedDescriptor{
+		scratch.descs[i] = rootpublication.AcceptedDescriptor{
 			Sequence:    curVisibleSeq + uint64(i+1),
 			RootNeutral: false,
 		}
 		if owner.opening != nil {
-			detachedOpenings[detachedOpeningCount] = owner.opening
+			scratch.detachedOpenings[detachedOpeningCount] = owner.opening
 			detachedOpeningCount++
 			owner.opening = nil
 		}
@@ -2509,8 +2538,8 @@ func (db *DB) executeNativeCOWFlatCombinerGroup(group []*cowCombinerReq) {
 
 	var publishErr error
 	oldCut, publishErr = combinedCut.publishAcceptedNativeWave(
-		stackTickets[:m],
-		stackDescs[:m],
+		scratch.tickets[:m],
+		scratch.descs[:m],
 		stackOwners[:m],
 		nil,
 	)
@@ -2533,7 +2562,7 @@ func (db *DB) executeNativeCOWFlatCombinerGroup(group []*cowCombinerReq) {
 		if bumpSeqFns[i] != nil {
 			bumpSeqFns[i](true)
 		}
-		bi := accepted[i].b
+		bi := scratch.accepted[i].b
 		bi.cowState.accepted = rootpublication.AcceptedTicket{}
 		bi.cowState.native = nil // returned immediately via semanticMu bridge below
 		bi.cowState.receipt.LogicalInstalled = true
@@ -2586,8 +2615,8 @@ func (db *DB) executeNativeCOWFlatCombinerGroup(group []*cowCombinerReq) {
 		waveCompletions[i].Complete()
 	}
 	for i := 0; i < detachedOpeningCount; i++ {
-		if opening := detachedOpenings[i]; opening != nil {
-			detachedOpenings[i] = nil
+		if opening := scratch.detachedOpenings[i]; opening != nil {
+			scratch.detachedOpenings[i] = nil
 			if cleanupErr := c.releaseCut(opening); cleanupErr != nil {
 				db.reportError(cleanupErr)
 			}
@@ -2600,12 +2629,12 @@ func (db *DB) executeNativeCOWFlatCombinerGroup(group []*cowCombinerReq) {
 		}
 		oldCut = nil
 	}
-	releaseNativeWaveScratch(scratch)
-	scratch = nil
 	for i := 0; i < m; i++ {
-		bi := accepted[i].b
+		bi := scratch.accepted[i].b
 		bi.db.noteWrite()
 		bi.cowResetAfterWrite()
 	}
+	releaseNativeWaveScratch(scratch)
+	scratch = nil
 	wakeFollowers()
 }

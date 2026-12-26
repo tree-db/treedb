@@ -588,16 +588,19 @@ type nativeDualPrimaryVersionHolder struct {
 }
 
 // nativeDualPrimaryBatchLease is the compact 2-collection specialization of
-// nativeMultiPrimaryBatchLease with co-allocated engine version/preparation
-// storage, embedded resizable COWExternalLease, [2] inline descriptor/refund
-// arrays, and exact unsafe.Sizeof COW admission accounting.
+// nativeMultiPrimaryBatchLease with co-allocated engine version/preparation,
+// domain/collection descriptors, embedded resizable COWExternalLease, [2]
+// inline descriptor/refund arrays, and exact unsafe.Sizeof COW admission
+// accounting.
 type nativeDualPrimaryBatchLease struct {
 	holder nativeDualPrimaryVersionHolder
 	nativePrimaryBatchCore
 	engineRefund  nativeEngineRefund
 	engineSlice   nativeDualPrimaryLeaseSlice
+	domains       [nativeMultiPrimaryFastMin]nativeDomainState
 	domainRefunds [nativeMultiPrimaryFastMin]cowbtree.OwnedMapRefund
 	domainSlices  [nativeMultiPrimaryFastMin]nativeDualPrimaryLeaseSlice
+	cols          [nativeMultiPrimaryFastMin]nativeCollectionState
 	colRefunds    [nativeMultiPrimaryFastMin]cowbtree.OwnedMapRefund
 	colSlices     [nativeMultiPrimaryFastMin]nativeDualPrimaryLeaseSlice
 	mapSlices     [nativeDualPrimaryMaxMapSlices]nativeDualPrimaryLeaseSlice
@@ -662,12 +665,46 @@ type nativeMultiPrimaryBatchLease struct {
 	nativePrimaryBatchCore
 	engineRefund  nativeEngineRefund
 	engineSlice   nativeMultiPrimaryLeaseSlice
+	domains       [nativeMultiPrimaryFastMax]nativeDomainState
 	domainRefunds [nativeMultiPrimaryFastMax]cowbtree.OwnedMapRefund
 	domainSlices  [nativeMultiPrimaryFastMax]nativeMultiPrimaryLeaseSlice
+	cols          [nativeMultiPrimaryFastMax]nativeCollectionState
 	colRefunds    [nativeMultiPrimaryFastMax]cowbtree.OwnedMapRefund
 	colSlices     [nativeMultiPrimaryFastMax]nativeMultiPrimaryLeaseSlice
 	mapSlices     [nativeMultiPrimaryMaxMapSlices]nativeMultiPrimaryLeaseSlice
 	mapSliceCount int
+}
+
+// initNativeDomainStateFromPreparedRoot initializes a co-allocated
+// nativeDomainState in place with identical semantics to
+// newNativeDomainStateFromPreparedRoot.
+func initNativeDomainStateFromPreparedRoot(domain, base *nativeDomainState, name string, baseRoot, interpretation uint64, policy backenddb.OrderedRootStoragePolicy, root *memtable.COWRoot, refund *cowbtree.OwnedMapRefund) {
+	ownedName := "primary"
+	if name != "primary" {
+		ownedName = strings.Clone(name)
+	}
+	*domain = nativeDomainState{
+		name:           ownedName,
+		baseRoot:       baseRoot,
+		catalogRoot:    baseRoot,
+		interpretation: interpretation,
+		storagePolicy:  policy,
+		pending:        root,
+		refund:         refund,
+	}
+	domain.refs.Store(1)
+	if base != nil {
+		domain.catalogRoot = base.catalogRoot
+		domain.sourceGeneration = base.sourceGeneration
+		if base.typed != nil {
+			base.typed.retain()
+			domain.typed = base.typed
+		}
+		if base.captured != nil {
+			base.captured.retain()
+			domain.captured = base.captured
+		}
+	}
 }
 
 func (b *nativeMultiPrimaryBatchLease) assignStructSlice(s *nativeMultiPrimaryLeaseSlice, charge uint64) {
@@ -1035,8 +1072,6 @@ func prepareNativeMultiPrimaryUpdates(base *nativeEngineVersion, changes []nativ
 	var (
 		dualBatch  *nativeDualPrimaryBatchLease
 		multiBatch *nativeMultiPrimaryBatchLease
-		domCharge  uint64
-		colCharge  uint64
 		next       *nativeEngineVersion
 		err        error
 	)
@@ -1052,23 +1087,6 @@ func prepareNativeMultiPrimaryUpdates(base *nativeEngineVersion, changes []nativ
 			batchCharge = memtable.COWAllocationCharge(uint64(unsafe.Sizeof(nativeDualPrimaryBatchLease{})))
 		} else {
 			batchCharge = memtable.COWAllocationCharge(uint64(unsafe.Sizeof(nativeMultiPrimaryBatchLease{})))
-		}
-		domCharge = nativeDomainStateCharge("primary")
-		colCharge = nativeCollectionStateCharge()
-		if uint64(count) > ^uint64(0)/domCharge || uint64(count) > ^uint64(0)/colCharge {
-			unwindNativeMultiPrimaryStaging(warmStagingBuf, nextWarmSlot, &coldRoots, count, hasStagingVal, &stagingLeaseVal, stagingLeasePtr)
-			return nil, memtable.ErrCOWCapacity
-		}
-		domTotal := uint64(count) * domCharge
-		colTotal := uint64(count) * colCharge
-		if colTotal > ^uint64(0)-domTotal {
-			unwindNativeMultiPrimaryStaging(warmStagingBuf, nextWarmSlot, &coldRoots, count, hasStagingVal, &stagingLeaseVal, stagingLeasePtr)
-			return nil, memtable.ErrCOWCapacity
-		}
-		structTotal := domTotal + colTotal
-		if structTotal > ^uint64(0)-batchCharge {
-			unwindNativeMultiPrimaryStaging(warmStagingBuf, nextWarmSlot, &coldRoots, count, hasStagingVal, &stagingLeaseVal, stagingLeasePtr)
-			return nil, memtable.ErrCOWCapacity
 		}
 		var mapReserve uint64
 		addMap := func(n uint64) bool {
@@ -1116,11 +1134,11 @@ func prepareNativeMultiPrimaryUpdates(base *nativeEngineVersion, changes []nativ
 				return nil, memtable.ErrCOWCapacity
 			}
 		}
-		if mapReserve > ^uint64(0)-batchCharge-structTotal {
+		if mapReserve > ^uint64(0)-batchCharge {
 			unwindNativeMultiPrimaryStaging(warmStagingBuf, nextWarmSlot, &coldRoots, count, hasStagingVal, &stagingLeaseVal, stagingLeasePtr)
 			return nil, memtable.ErrCOWCapacity
 		}
-		totalCharge := batchCharge + structTotal + mapReserve
+		totalCharge := batchCharge + mapReserve
 		var (
 			batchLeaseVal memtable.COWExternalLease
 			batchLeasePtr *memtable.COWExternalLease
@@ -1142,12 +1160,11 @@ func prepareNativeMultiPrimaryUpdates(base *nativeEngineVersion, changes []nativ
 		} else if count == nativeMultiPrimaryFastMin {
 			dualBatch = &nativeDualPrimaryBatchLease{
 				nativePrimaryBatchCore: nativePrimaryBatchCore{
-					refs:            1, // preparation frame; released and trimmed by defer dualBatch.finishPrepare()
-					liveBytes:       totalCharge,
-					admittedBytes:   totalCharge,
-					structRemaining: structTotal,
-					mapRemaining:    mapReserve,
-					preparing:       true,
+					refs:          1, // preparation frame; released and trimmed by defer dualBatch.finishPrepare()
+					liveBytes:     totalCharge,
+					admittedBytes: totalCharge,
+					mapRemaining:  mapReserve,
+					preparing:     true,
 				},
 			}
 			if hasValResize {
@@ -1176,12 +1193,11 @@ func prepareNativeMultiPrimaryUpdates(base *nativeEngineVersion, changes []nativ
 		} else {
 			multiBatch = &nativeMultiPrimaryBatchLease{
 				nativePrimaryBatchCore: nativePrimaryBatchCore{
-					refs:            1, // preparation frame; released and trimmed by defer multiBatch.finishPrepare()
-					liveBytes:       totalCharge,
-					admittedBytes:   totalCharge,
-					structRemaining: structTotal,
-					mapRemaining:    mapReserve,
-					preparing:       true,
+					refs:          1, // preparation frame; released and trimmed by defer multiBatch.finishPrepare()
+					liveBytes:     totalCharge,
+					admittedBytes: totalCharge,
+					mapRemaining:  mapReserve,
+					preparing:     true,
 				},
 			}
 			if hasValResize {
@@ -1248,15 +1264,17 @@ func prepareNativeMultiPrimaryUpdates(base *nativeEngineVersion, changes []nativ
 		interpretation := interpretations[i]
 		var domain *nativeDomainState
 		if dualBatch != nil {
-			dualBatch.assignStructSlice(&dualBatch.domainSlices[i], domCharge)
+			dualBatch.assignStructSlice(&dualBatch.domainSlices[i], 0)
 			refund := &dualBatch.domainRefunds[i]
 			refund.Init(&dualBatch.domainSlices[i])
-			domain = newNativeDomainStateFromPreparedRoot(old, "primary", rootID, interpretation, policy, nil, refund)
+			domain = &dualBatch.domains[i]
+			initNativeDomainStateFromPreparedRoot(domain, old, "primary", rootID, interpretation, policy, nil, refund)
 		} else if multiBatch != nil {
-			multiBatch.assignStructSlice(&multiBatch.domainSlices[i], domCharge)
+			multiBatch.assignStructSlice(&multiBatch.domainSlices[i], 0)
 			refund := &multiBatch.domainRefunds[i]
 			refund.Init(&multiBatch.domainSlices[i])
-			domain = newNativeDomainStateFromPreparedRoot(old, "primary", rootID, interpretation, policy, nil, refund)
+			domain = &multiBatch.domains[i]
+			initNativeDomainStateFromPreparedRoot(domain, old, "primary", rootID, interpretation, policy, nil, refund)
 		} else {
 			valAlloc, _ := allocator.(nativeExternalValueAllocator)
 			var refund *cowbtree.OwnedMapRefund
@@ -1288,10 +1306,11 @@ func prepareNativeMultiPrimaryUpdates(base *nativeEngineVersion, changes []nativ
 		p.schema = c.schema
 		var replacement *nativeCollectionState
 		if dualBatch != nil {
-			dualBatch.assignStructSlice(&dualBatch.colSlices[i], colCharge)
+			dualBatch.assignStructSlice(&dualBatch.colSlices[i], 0)
 			refund := &dualBatch.colRefunds[i]
 			refund.Init(&dualBatch.colSlices[i])
-			replacement = &nativeCollectionState{
+			replacement = &dualBatch.cols[i]
+			*replacement = nativeCollectionState{
 				incarnation:        c.incarnation,
 				documentGeneration: generations[i],
 				schema:             p.schema,
@@ -1301,10 +1320,11 @@ func prepareNativeMultiPrimaryUpdates(base *nativeEngineVersion, changes []nativ
 			}
 			replacement.refs.Store(1)
 		} else if multiBatch != nil {
-			multiBatch.assignStructSlice(&multiBatch.colSlices[i], colCharge)
+			multiBatch.assignStructSlice(&multiBatch.colSlices[i], 0)
 			refund := &multiBatch.colRefunds[i]
 			refund.Init(&multiBatch.colSlices[i])
-			replacement = &nativeCollectionState{
+			replacement = &multiBatch.cols[i]
+			*replacement = nativeCollectionState{
 				incarnation:        c.incarnation,
 				documentGeneration: generations[i],
 				schema:             p.schema,
@@ -1363,6 +1383,51 @@ func prepareNativeMultiPrimaryUpdates(base *nativeEngineVersion, changes []nativ
 		stagingLeasePtr.Close()
 	}
 	return next, nil
+}
+
+const combinedNativeMutsPoolMaxCap = 256
+
+type combinedNativeMutsBuf struct {
+	muts []memtable.COWMutation
+}
+
+var combinedNativeMutsPool = sync.Pool{
+	New: func() any {
+		return &combinedNativeMutsBuf{
+			muts: make([]memtable.COWMutation, 0, 64),
+		}
+	},
+}
+
+func acquireCombinedNativeMuts(n int) (*combinedNativeMutsBuf, []memtable.COWMutation) {
+	if n <= combinedNativeMutsPoolMaxCap {
+		buf := combinedNativeMutsPool.Get().(*combinedNativeMutsBuf)
+		if cap(buf.muts) < n {
+			capSize := n
+			if capSize < 64 {
+				capSize = 64
+			}
+			if capSize > combinedNativeMutsPoolMaxCap {
+				capSize = combinedNativeMutsPoolMaxCap
+			}
+			buf.muts = make([]memtable.COWMutation, n, capSize)
+		} else {
+			buf.muts = buf.muts[:n]
+		}
+		return buf, buf.muts
+	}
+	return nil, make([]memtable.COWMutation, n)
+}
+
+func releaseCombinedNativeMuts(buf *combinedNativeMutsBuf, allMuts []memtable.COWMutation) {
+	if buf == nil {
+		return
+	}
+	clear(allMuts)
+	if cap(buf.muts) <= combinedNativeMutsPoolMaxCap {
+		buf.muts = buf.muts[:0]
+		combinedNativeMutsPool.Put(buf)
+	}
 }
 
 // prepareCombinedNativePrimaryUpdates coalesces 2..K pairwise-disjoint
@@ -1450,13 +1515,11 @@ func prepareCombinedNativePrimaryUpdates(
 		}
 	}
 
-	var stackMuts [64]memtable.COWMutation
-	var allMuts []memtable.COWMutation
-	if totalMuts <= len(stackMuts) {
-		allMuts = stackMuts[:totalMuts]
-	} else {
-		allMuts = make([]memtable.COWMutation, totalMuts)
-	}
+	// Neither prepareNativeSinglePrimaryUpdateWithDelta nor
+	// prepareNativeMultiPrimaryUpdates retains any subslice of changes[k].entries
+	// after returning; pool and clear the transient mutation buffer up to 256 entries.
+	mutsBuf, allMuts := acquireCombinedNativeMuts(totalMuts)
+	defer releaseCombinedNativeMuts(mutsBuf, allMuts)
 	off := 0
 	for k := 0; k < numCols; k++ {
 		changes[k].entries = allMuts[off : off : off+bucketCounts[k]]

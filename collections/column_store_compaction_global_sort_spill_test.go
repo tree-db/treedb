@@ -1,0 +1,1263 @@
+package collections
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/binary"
+	"encoding/json"
+	"fmt"
+	"math"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"sync/atomic"
+	"testing"
+
+	backenddb "treedb.dev/engine/db"
+)
+
+func TestGlobalSortSpillFrameHeader31BitValidation(t *testing.T) {
+	t.Run("encode_boundaries", func(t *testing.T) {
+		validCases := []struct {
+			name       string
+			payloadLen int64
+			compressed bool
+			wantHdr    uint32
+		}{
+			{
+				name:       "zero_uncompressed",
+				payloadLen: 0,
+				compressed: false,
+				wantHdr:    0,
+			},
+			{
+				name:       "zero_compressed",
+				payloadLen: 0,
+				compressed: true,
+				wantHdr:    globalSortSpillChunkCompressedFlag,
+			},
+			{
+				name:       "one_uncompressed",
+				payloadLen: 1,
+				compressed: false,
+				wantHdr:    1,
+			},
+			{
+				name:       "max_31bit_uncompressed",
+				payloadLen: 0x7fffffff,
+				compressed: false,
+				wantHdr:    0x7fffffff,
+			},
+			{
+				name:       "max_31bit_compressed",
+				payloadLen: 0x7fffffff,
+				compressed: true,
+				wantHdr:    0xffffffff,
+			},
+		}
+		for _, tc := range validCases {
+			t.Run(tc.name, func(t *testing.T) {
+				got, err := encodeGlobalSortSpillFrameHeader(tc.payloadLen, tc.compressed)
+				if err != nil {
+					t.Fatalf("encodeGlobalSortSpillFrameHeader(%d, %v): unexpected error: %v", tc.payloadLen, tc.compressed, err)
+				}
+				if got != tc.wantHdr {
+					t.Fatalf("encodeGlobalSortSpillFrameHeader(%d, %v) = 0x%08x want 0x%08x", tc.payloadLen, tc.compressed, got, tc.wantHdr)
+				}
+				gotCompressed := (got & globalSortSpillChunkCompressedFlag) != 0
+				if gotCompressed != tc.compressed {
+					t.Fatalf("compressed bit mismatch: got %v want %v (hdr=0x%08x)", gotCompressed, tc.compressed, got)
+				}
+				gotLen := int64(got &^ globalSortSpillChunkCompressedFlag)
+				if gotLen != tc.payloadLen {
+					t.Fatalf("decoded length=%d want %d (hdr=0x%08x)", gotLen, tc.payloadLen, got)
+				}
+			})
+		}
+
+		invalidCases := []struct {
+			name       string
+			payloadLen int64
+			compressed bool
+		}{
+			{name: "negative", payloadLen: -1, compressed: false},
+			{name: "bit31_boundary_uncompressed", payloadLen: 0x80000000, compressed: false},
+			{name: "bit31_boundary_compressed", payloadLen: 0x80000000, compressed: true},
+			{name: "max_uint32_uncompressed", payloadLen: math.MaxUint32, compressed: false},
+			{name: "above_uint32_zero_wrap", payloadLen: int64(math.MaxUint32) + 1, compressed: false},
+			{name: "above_uint32_nonzero_wrap", payloadLen: int64(math.MaxUint32) + 12345, compressed: false},
+			{name: "above_uint32_compressed", payloadLen: int64(math.MaxUint32) + 1, compressed: true},
+		}
+		for _, tc := range invalidCases {
+			t.Run(tc.name, func(t *testing.T) {
+				got, err := encodeGlobalSortSpillFrameHeader(tc.payloadLen, tc.compressed)
+				if err == nil {
+					t.Fatalf("encodeGlobalSortSpillFrameHeader(%d, %v) succeeded with 0x%08x; want error", tc.payloadLen, tc.compressed, got)
+				}
+			})
+		}
+	})
+
+	t.Run("validate_framed_header_boundaries", func(t *testing.T) {
+		if err := validateGlobalSortSpillFramedChunkHeader(4, 0); err != nil {
+			t.Fatalf("valid empty frame rejected: %v", err)
+		}
+		if err := validateGlobalSortSpillFramedChunkHeader(4+0x7fffffff, 0x7fffffff); err != nil {
+			t.Fatalf("valid max 31-bit frame rejected: %v", err)
+		}
+
+		rejectCases := []struct {
+			name      string
+			framedLen int64
+			rawHdr    uint32
+		}{
+			{name: "empty_buf", framedLen: 0, rawHdr: 0},
+			{name: "short_header", framedLen: 3, rawHdr: 0},
+			{name: "bit31_overflow_aliasing_flag", framedLen: 4 + 0x80000000, rawHdr: 0x80000000},
+			{name: "bit31_overflow_zero_hdr", framedLen: 4 + 0x80000000, rawHdr: 0},
+			{name: "uint32_wrap_overflow", framedLen: 4 + int64(math.MaxUint32) + 1, rawHdr: 0},
+			{name: "compressed_bit_set_small", framedLen: 4 + 16, rawHdr: 16 | globalSortSpillChunkCompressedFlag},
+			{name: "header_shorter_than_payload", framedLen: 4 + 16, rawHdr: 15},
+			{name: "header_longer_than_payload", framedLen: 4 + 16, rawHdr: 17},
+		}
+		for _, tc := range rejectCases {
+			t.Run(tc.name, func(t *testing.T) {
+				if err := validateGlobalSortSpillFramedChunkHeader(tc.framedLen, tc.rawHdr); err == nil {
+					t.Fatalf("validateGlobalSortSpillFramedChunkHeader(len=%d, hdr=0x%08x) succeeded; want error", tc.framedLen, tc.rawHdr)
+				}
+			})
+		}
+	})
+
+	t.Run("appendFramedChunk_fail_closed_preserves_writer", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "guard.spill")
+		fh, err := os.Create(path)
+		if err != nil {
+			t.Fatalf("create spill file: %v", err)
+		}
+		w := &globalSortSpillBucketWriter{
+			path: path,
+			file: fh,
+			bw:   bufio.NewWriterSize(fh, 4096),
+		}
+
+		// Too short (< 4 bytes).
+		if err := w.appendFramedChunk([]byte{1, 2, 3}, 1); err == nil {
+			t.Fatalf("expected error for 3-byte framed chunk")
+		}
+		// Compressed flag set in header.
+		badCompressed := make([]byte, 4+8)
+		binary.LittleEndian.PutUint32(badCompressed[:4], 8|globalSortSpillChunkCompressedFlag)
+		if err := w.appendFramedChunk(badCompressed, 2); err == nil {
+			t.Fatalf("expected error for compressed-flag framed chunk")
+		}
+		// Header length mismatch.
+		badLen := make([]byte, 4+8)
+		binary.LittleEndian.PutUint32(badLen[:4], 7)
+		if err := w.appendFramedChunk(badLen, 3); err == nil {
+			t.Fatalf("expected error for mismatched-length framed chunk")
+		}
+		if w.rows != 0 {
+			t.Fatalf("expected rows=0 after rejected frames, got %d", w.rows)
+		}
+
+		// Valid frame still succeeds and round-trips cleanly.
+		want := []byte("valid-spill-payload")
+		valid := make([]byte, 4+len(want))
+		hdr, err := encodeGlobalSortSpillFrameHeader(int64(len(want)), false)
+		if err != nil {
+			t.Fatalf("encode header: %v", err)
+		}
+		binary.LittleEndian.PutUint32(valid[:4], hdr)
+		copy(valid[4:], want)
+		if err := w.appendFramedChunk(valid, 5); err != nil {
+			t.Fatalf("appendFramedChunk valid: %v", err)
+		}
+		if err := w.close(); err != nil {
+			t.Fatalf("close writer: %v", err)
+		}
+		if w.rows != 5 {
+			t.Fatalf("rows=%d want 5", w.rows)
+		}
+
+		stream, err := openGlobalSortSpillStream(path)
+		if err != nil {
+			t.Fatalf("openGlobalSortSpillStream: %v", err)
+		}
+		defer func() { _ = stream.close() }()
+		got, ok, err := stream.nextChunk()
+		if err != nil || !ok || !bytes.Equal(got, want) {
+			t.Fatalf("round-trip mismatch: ok=%v err=%v got=%q want=%q", ok, err, got, want)
+		}
+		if _, ok, err := stream.nextChunk(); err != nil || ok {
+			t.Fatalf("expected EOF after single valid frame: ok=%v err=%v", ok, err)
+		}
+	})
+
+	t.Run("resolve_limit_clamping_and_batch_sizing", func(t *testing.T) {
+		prev := globalSortSpillMaxFramePayloadBytesOverride
+		defer func() { globalSortSpillMaxFramePayloadBytesOverride = prev }()
+
+		globalSortSpillMaxFramePayloadBytesOverride = 0
+		if got := resolveGlobalSortSpillMaxFramePayloadBytes(); got != defaultGlobalSortSpillMaxFramePayloadBytes {
+			t.Fatalf("default limit=%d want %d", got, defaultGlobalSortSpillMaxFramePayloadBytes)
+		}
+		globalSortSpillMaxFramePayloadBytesOverride = 4 << 10
+		if got := resolveGlobalSortSpillMaxFramePayloadBytes(); got != 4<<10 {
+			t.Fatalf("override limit=%d want %d", got, 4<<10)
+		}
+		globalSortSpillMaxFramePayloadBytesOverride = globalSortSpillMaxFramePayloadBytes + 1024
+		if got := resolveGlobalSortSpillMaxFramePayloadBytes(); got != globalSortSpillMaxFramePayloadBytes {
+			t.Fatalf("clamped limit=%d want %d", got, globalSortSpillMaxFramePayloadBytes)
+		}
+
+		// Shrink must strictly decrease any curCount > 1 and stay >= 1.
+		for _, cur := range []int{2, 3, 10, 1000} {
+			next := shrinkGlobalSortSpillBatchCount(cur, 10000, 4096)
+			if next < 1 || next >= cur {
+				t.Fatalf("shrink(%d) = %d; want in [1, %d)", cur, next, cur)
+			}
+		}
+		if next := shrinkGlobalSortSpillBatchCount(1, 10000, 4096); next != 1 {
+			t.Fatalf("shrink(1) = %d; want 1", next)
+		}
+
+		// Oversized reusable spill buffers are released while normal buffers are retained.
+		smallBuf := make([]byte, 0, 4<<20)
+		if got := maybeReleaseOversizedSpillBuf(smallBuf, 4<<10); got == nil {
+			t.Fatalf("expected 4 MiB buffer to be retained under 8 MiB floor")
+		}
+		hugeBuf := make([]byte, 0, 9<<20)
+		if got := maybeReleaseOversizedSpillBuf(hugeBuf, 4<<10); got != nil {
+			t.Fatalf("expected 9 MiB buffer to be released under 8 MiB retention cap")
+		}
+
+		// encodedDeclaredValueBinarySize must match encodeDeclaredValueBinary byte-for-byte.
+		vals := []columnDeclaredValue{
+			{Present: false, Type: ColumnStoreValueBytes},
+			{Present: true, Null: true, Type: ColumnStoreValueBytes},
+			{Present: true, Type: ColumnStoreValueInt64, Int64: 42},
+			{Present: true, Type: ColumnStoreValueString, String: strings.Repeat("s", 300)},
+			{Present: true, Type: ColumnStoreValueBytes, Bytes: bytes.Repeat([]byte{0xab}, 200)},
+			{Present: true, Type: ColumnStoreValueFloat32Vector, Float32Vector: []float32{1, 2, 3}},
+			{Present: true, Type: ColumnStoreValueUint32List, Uint32List: []uint32{7, 8}},
+			{Present: true, Type: ColumnStoreValueStringList, StringList: []string{"a", strings.Repeat("b", 150)}},
+			{Present: true, Type: ColumnStoreValueAdjacencyList, AdjacencyList: []uint32{1, 2, 3, 4}},
+		}
+		for i, dv := range vals {
+			encoded := encodeDeclaredValueBinary(nil, dv)
+			if got := encodedDeclaredValueBinarySize(dv); got != int64(len(encoded)) {
+				t.Fatalf("val[%d] encodedDeclaredValueBinarySize=%d want %d", i, got, len(encoded))
+			}
+		}
+	})
+}
+
+func TestGlobalSortSpillScatterSubChunkSplitEndToEnd(t *testing.T) {
+	type expectedRow struct {
+		counterID int64
+		eventDate string
+		userID    int64
+		url       string
+		noteNull  bool
+		note      string
+	}
+
+	buildDataset := func(t *testing.T, col *Collection, numParts, rowsPerPart int) []expectedRow {
+		t.Helper()
+		expected := make([]expectedRow, 0, numParts*rowsPerPart)
+		rowID := 0
+		for p := 0; p < numParts; p++ {
+			ids := make([][]byte, rowsPerPart)
+			docs := make([][]byte, rowsPerPart)
+			for r := 0; r < rowsPerPart; r++ {
+				cid := int64((r*7 + p*3) % 48)
+				if r%19 == 0 {
+					cid = 17
+				}
+				dt := fmt.Sprintf("2025-03-%02d", (rowID%28)+1)
+				uid := int64(100000 + rowID*13)
+				// Mix medium unique strings and occasional wide ~1.6 KiB strings so
+				// variable-width payloads exceed the 4 KiB frame threshold within a
+				// single input part's bucket scatter.
+				var url string
+				if rowID%23 == 0 {
+					url = fmt.Sprintf("https://example.com/wide/%06d/%s", rowID, strings.Repeat("w", 1600))
+				} else {
+					url = fmt.Sprintf("https://example.com/p%02d/r%04d/%s", p, r, strings.Repeat("u", 180))
+				}
+				noteNull := rowID%5 == 0
+				note := ""
+				if !noteNull {
+					note = fmt.Sprintf("note-%05d-%s", rowID, strings.Repeat("n", 96))
+				}
+				expected = append(expected, expectedRow{
+					counterID: cid,
+					eventDate: dt,
+					userID:    uid,
+					url:       url,
+					noteNull:  noteNull,
+					note:      note,
+				})
+				ids[r] = []byte(fmt.Sprintf("doc-%06d", rowID))
+				docObj := map[string]any{
+					"CounterID": cid,
+					"EventDate": dt,
+					"UserID":    uid,
+					"URL":       url,
+					"Note":      note,
+				}
+				if noteNull {
+					docObj["Note"] = nil
+				}
+				raw, err := json.Marshal(docObj)
+				if err != nil {
+					t.Fatalf("marshal row %d: %v", rowID, err)
+				}
+				docs[r] = raw
+				rowID++
+			}
+			if _, err := col.InsertBatch(ids, docs); err != nil {
+				t.Fatalf("InsertBatch part %d: %v", p, err)
+			}
+		}
+		sort.Slice(expected, func(i, j int) bool {
+			if expected[i].counterID != expected[j].counterID {
+				return expected[i].counterID < expected[j].counterID
+			}
+			if expected[i].eventDate != expected[j].eventDate {
+				return expected[i].eventDate < expected[j].eventDate
+			}
+			return expected[i].userID < expected[j].userID
+		})
+		return expected
+	}
+
+	scanAllRows := func(t *testing.T, ctx context.Context, col *Collection) []expectedRow {
+		t.Helper()
+		var got []expectedRow
+		readStr := func(col ProjectedColumnSlice, r int) string {
+			if len(col.Dict) > 0 && len(col.DictCodes) > r {
+				return col.Dict[col.DictCodes[r]]
+			}
+			return col.Strings[r]
+		}
+		_, err := col.ScanProjectedColumnsParallel(ctx, []string{"CounterID", "EventDate", "UserID", "URL", "Note"}, ColumnarBatchScanOptions{
+			Workers: 1,
+		}, func(_ int, batch *ProjectedColumnBatch) error {
+			cids := batch.Columns[0]
+			dates := batch.Columns[1]
+			uids := batch.Columns[2]
+			urls := batch.Columns[3]
+			notes := batch.Columns[4]
+			for i := 0; i < batch.Rows; i++ {
+				noteNull := notes.Valid != nil && !notes.Valid[i]
+				note := ""
+				if !noteNull {
+					note = readStr(notes, i)
+				}
+				got = append(got, expectedRow{
+					counterID: cids.Int64s[i],
+					eventDate: readStr(dates, i),
+					userID:    uids.Int64s[i],
+					url:       readStr(urls, i),
+					noteNull:  noteNull,
+					note:      note,
+				})
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("ScanProjectedColumnsParallel: %v", err)
+		}
+		return got
+	}
+
+	const (
+		numParts    = 6
+		rowsPerPart = 120
+		totalRows   = numParts * rowsPerPart
+		targetRows  = 240
+		// Tiny budget forces Phase 1 spill path (never in-mem fast path).
+		forceSpillBudget = 1
+	)
+
+	// Baseline compaction with default 64 MiB spill frame limit (1 frame per non-empty part/bucket).
+	ctx := context.Background()
+	prevOverride := globalSortSpillMaxFramePayloadBytesOverride
+	defer func() { globalSortSpillMaxFramePayloadBytesOverride = prevOverride }()
+
+	globalSortSpillMaxFramePayloadBytesOverride = 0
+	refDir := t.TempDir()
+	refDB := openGlobalSortCompactTestDB(t, refDir)
+	defer func() { _ = refDB.Close() }()
+	refMgr := NewCollectionManager(refDB)
+	defer func() { _ = refMgr.Close() }()
+	refCol := createGlobalSortHitsSchemaCollection(t, refMgr, "spill_split_ref", false)
+	wantRows := buildDataset(t, refCol, numParts, rowsPerPart)
+
+	refSpillBefore := globalSortMergePhase1ScatterSpillChunks.Load()
+	refInMemBefore := globalSortMergePhase1ScatterInMemCompactions.Load()
+	compacted, partsBefore, refPartsAfter, rowsCompacted, _, err := runGlobalSortMergeCompact(ctx, refCol, targetRows, forceSpillBudget)
+	if err != nil {
+		t.Fatalf("baseline compact: %v", err)
+	}
+	if !compacted || partsBefore != numParts || rowsCompacted != totalRows {
+		t.Fatalf("baseline compact: compacted=%v partsBefore=%d rowsCompacted=%d want true/%d/%d",
+			compacted, partsBefore, rowsCompacted, numParts, totalRows)
+	}
+	refSpillChunks := globalSortMergePhase1ScatterSpillChunks.Load() - refSpillBefore
+	if gotInMem := globalSortMergePhase1ScatterInMemCompactions.Load() - refInMemBefore; gotInMem != 0 {
+		t.Fatalf("baseline expected 0 in-mem compactions with forceSpillBudget, got %d", gotInMem)
+	}
+	if refSpillChunks == 0 {
+		t.Fatalf("baseline expected >0 spill chunks")
+	}
+	refGot := scanAllRows(t, ctx, refCol)
+	if len(refGot) != len(wantRows) {
+		t.Fatalf("baseline scan rows=%d want %d", len(refGot), len(wantRows))
+	}
+
+	subtests := []struct {
+		name              string
+		framePayloadLimit int64
+	}{
+		{name: "4KiB_multi_row_subchunks", framePayloadLimit: 4 << 10},
+		{name: "64B_single_row_above_target_budget", framePayloadLimit: 64},
+	}
+
+	for _, tc := range subtests {
+		t.Run(tc.name, func(t *testing.T) {
+			globalSortSpillMaxFramePayloadBytesOverride = tc.framePayloadLimit
+			defer func() { globalSortSpillMaxFramePayloadBytesOverride = 0 }()
+
+			dir := t.TempDir()
+			d := openGlobalSortCompactTestDB(t, dir)
+			mgr := NewCollectionManager(d)
+			col := createGlobalSortHitsSchemaCollection(t, mgr, "spill_split_case", false)
+			buildDataset(t, col, numParts, rowsPerPart)
+
+			spillBefore := globalSortMergePhase1ScatterSpillChunks.Load()
+			inMemBefore := globalSortMergePhase1ScatterInMemCompactions.Load()
+			compacted, partsBefore, partsAfter, rowsCompacted, _, err := runGlobalSortMergeCompact(ctx, col, targetRows, forceSpillBudget)
+			if err != nil {
+				_ = mgr.Close()
+				_ = d.Close()
+				t.Fatalf("compact(limit=%d): %v", tc.framePayloadLimit, err)
+			}
+			if !compacted || partsBefore != numParts || rowsCompacted != totalRows {
+				_ = mgr.Close()
+				_ = d.Close()
+				t.Fatalf("compact(limit=%d): compacted=%v partsBefore=%d rowsCompacted=%d want true/%d/%d",
+					tc.framePayloadLimit, compacted, partsBefore, rowsCompacted, numParts, totalRows)
+			}
+			if partsAfter != refPartsAfter {
+				_ = mgr.Close()
+				_ = d.Close()
+				t.Fatalf("partsAfter=%d want %d (baseline)", partsAfter, refPartsAfter)
+			}
+			inMemCount := globalSortMergePhase1ScatterInMemCompactions.Load() - inMemBefore
+			spillChunks := globalSortMergePhase1ScatterSpillChunks.Load() - spillBefore
+			if inMemCount != 0 {
+				_ = mgr.Close()
+				_ = d.Close()
+				t.Fatalf("expected 0 in-mem compactions, got %d", inMemCount)
+			}
+			// Splitting must produce strictly more scatter spill frames than the
+			// unsplit baseline (proving a single input part emitted multiple frames
+			// per bucket).
+			if spillChunks <= refSpillChunks*2 {
+				_ = mgr.Close()
+				_ = d.Close()
+				t.Fatalf("expected multi-frame scatter splitting: got spillChunks=%d baseline=%d", spillChunks, refSpillChunks)
+			}
+
+			// Reopen to verify durability and exact parity with baseline.
+			if err := mgr.Close(); err != nil {
+				_ = d.Close()
+				t.Fatalf("mgr.Close: %v", err)
+			}
+			if err := d.Close(); err != nil {
+				t.Fatalf("d.Close: %v", err)
+			}
+			d2, err := backenddb.Open(backenddb.Options{Dir: dir, DisableBackgroundPrune: true})
+			if err != nil {
+				t.Fatalf("reopen db: %v", err)
+			}
+			defer func() { _ = d2.Close() }()
+			mgr2 := NewCollectionManager(d2)
+			defer func() { _ = mgr2.Close() }()
+			col2, err := mgr2.OpenCollection("spill_split_case")
+			if err != nil {
+				t.Fatalf("reopen collection: %v", err)
+			}
+
+			gotRows := scanAllRows(t, ctx, col2)
+			if len(gotRows) != len(wantRows) {
+				t.Fatalf("reopened scan rows=%d want %d", len(gotRows), len(wantRows))
+			}
+			// Sort both slices and compare exact row multiset, AND verify exact
+			// match against the baseline's emitted row order.
+			if len(gotRows) != len(refGot) {
+				t.Fatalf("gotRows=%d refGot=%d", len(gotRows), len(refGot))
+			}
+			for i := range gotRows {
+				if gotRows[i] != refGot[i] {
+					t.Fatalf("row %d mismatch vs baseline:\n got=%+v\nwant=%+v", i, gotRows[i], refGot[i])
+				}
+			}
+			gotSorted := append([]expectedRow(nil), gotRows...)
+			sort.Slice(gotSorted, func(i, j int) bool {
+				if gotSorted[i].counterID != gotSorted[j].counterID {
+					return gotSorted[i].counterID < gotSorted[j].counterID
+				}
+				if gotSorted[i].eventDate != gotSorted[j].eventDate {
+					return gotSorted[i].eventDate < gotSorted[j].eventDate
+				}
+				return gotSorted[i].userID < gotSorted[j].userID
+			})
+			for i := range wantRows {
+				if gotSorted[i] != wantRows[i] {
+					t.Fatalf("sorted row %d mismatch:\n got=%+v\nwant=%+v", i, gotSorted[i], wantRows[i])
+				}
+			}
+
+			// Selective query on CounterID=17 must return exact count and prune parts.
+			preds := []ColumnZonePredicate{{Column: "CounterID", Op: ColumnZoneOpEq, IntVal: 17}}
+			var matched atomic.Int64
+			stats, err := col2.ScanProjectedColumnsParallel(ctx, []string{"CounterID"}, ColumnarBatchScanOptions{
+				Workers:        2,
+				ZonePredicates: preds,
+			}, func(_ int, batch *ProjectedColumnBatch) error {
+				cids := batch.Columns[0]
+				var local int64
+				for i := 0; i < batch.Rows; i++ {
+					if cids.Int64s[i] == 17 {
+						local++
+					}
+				}
+				matched.Add(local)
+				return nil
+			})
+			if err != nil {
+				t.Fatalf("selective scan: %v", err)
+			}
+			wantMatched := 0
+			for _, r := range wantRows {
+				if r.counterID == 17 {
+					wantMatched++
+				}
+			}
+			if got := int(matched.Load()); got != wantMatched {
+				t.Fatalf("selective matched=%d want %d", got, wantMatched)
+			}
+			if partsAfter > 1 && stats.PartsPruned == 0 {
+				t.Fatalf("expected PartsPruned > 0 for CounterID=17 across %d parts, got scanned=%d pruned=%d",
+					partsAfter, stats.PartsScanned, stats.PartsPruned)
+			}
+		})
+	}
+}
+
+func TestGlobalSortExternalRunSpillFrameSplitRoundTrip(t *testing.T) {
+	prevOverride := globalSortSpillMaxFramePayloadBytesOverride
+	globalSortSpillMaxFramePayloadBytesOverride = 2 << 10 // 2 KiB
+	defer func() { globalSortSpillMaxFramePayloadBytesOverride = prevOverride }()
+
+	cols := []ColumnStoreColumn{
+		{Name: "CounterID", ValueType: ColumnStoreValueInt64},
+		{Name: "Payload", ValueType: ColumnStoreValueString},
+	}
+
+	buildSortedBucket := func(startID, count, step int) (*compactSortBucket, []uint32) {
+		b := newCompactSortBucket(cols, count)
+		order := make([]uint32, count)
+		for i := 0; i < count; i++ {
+			cid := int64(startID + i*step)
+			id := fmt.Sprintf("run-id-%06d", cid)
+			b.idArena = append(b.idArena, id...)
+			b.idOffsets = append(b.idOffsets, uint32(len(b.idArena)))
+			b.cols[0].i64 = append(b.cols[0].i64, cid)
+			var payload string
+			if i%17 == 0 {
+				// Wider than the 2 KiB target frame threshold to exercise single-row fallback.
+				payload = fmt.Sprintf("wide-%06d-%s", cid, strings.Repeat("x", 2600))
+			} else {
+				payload = fmt.Sprintf("norm-%06d-%s", cid, strings.Repeat("y", 220))
+			}
+			code, _, err := b.cols[1].strDict.intern([]byte(payload))
+			if err != nil {
+				t.Fatalf("intern: %v", err)
+			}
+			b.cols[1].codes = append(b.cols[1].codes, code)
+			b.rows++
+			order[i] = uint32(i)
+		}
+		b.sealDictionaries()
+		b.recomputeEstimatedBytes()
+		return b, order
+	}
+
+	inspectFrames := func(t *testing.T, path string, maxMultiRowPayload int) (frameCount int, decoded *compactSortBucket) {
+		t.Helper()
+		rawBytes, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatalf("read spill file %s: %v", path, err)
+		}
+		decoded = newCompactSortBucket(cols, 0)
+		var scratch globalSortSpillDecodeScratch
+		off := 0
+		for off < len(rawBytes) {
+			if len(rawBytes)-off < 4 {
+				t.Fatalf("truncated frame header at offset %d", off)
+			}
+			hdr := binary.LittleEndian.Uint32(rawBytes[off : off+4])
+			if (hdr & globalSortSpillChunkCompressedFlag) != 0 {
+				t.Fatalf("frame %d has unexpected compressed bit set: 0x%08x", frameCount, hdr)
+			}
+			payloadLen := int(hdr)
+			off += 4
+			if payloadLen > len(rawBytes)-off {
+				t.Fatalf("frame %d truncated payload: need %d have %d", frameCount, payloadLen, len(rawBytes)-off)
+			}
+			payload := rawBytes[off : off+payloadLen]
+			off += payloadLen
+			rowsBefore := decoded.rows
+			if err := decodeGlobalSortSpillChunkIntoBucket(payload, decoded, &scratch); err != nil {
+				t.Fatalf("decode frame %d: %v", frameCount, err)
+			}
+			frameRows := decoded.rows - rowsBefore
+			if frameRows > 1 && payloadLen > maxMultiRowPayload {
+				t.Fatalf("multi-row frame %d exceeded budget: rows=%d payloadLen=%d max=%d",
+					frameCount, frameRows, payloadLen, maxMultiRowPayload)
+			}
+			frameCount++
+		}
+		if off != len(rawBytes) {
+			t.Fatalf("trailing bytes: off=%d len=%d", off, len(rawBytes))
+		}
+		// Verify globalSortSpillStream reads the exact same number of frames cleanly.
+		stream, err := openGlobalSortSpillStream(path)
+		if err != nil {
+			t.Fatalf("openGlobalSortSpillStream: %v", err)
+		}
+		defer func() { _ = stream.close() }()
+		streamFrames := 0
+		for {
+			_, ok, err := stream.nextChunk()
+			if err != nil {
+				t.Fatalf("stream.nextChunk(%d): %v", streamFrames, err)
+			}
+			if !ok {
+				break
+			}
+			streamFrames++
+		}
+		if streamFrames != frameCount {
+			t.Fatalf("streamFrames=%d want %d", streamFrames, frameCount)
+		}
+		return frameCount, decoded
+	}
+
+	tmpDir := t.TempDir()
+	runPaths := make([]string, 3)
+	for r := 0; r < 3; r++ {
+		b, order := buildSortedBucket(r, 60, 3)
+		p := filepath.Join(tmpDir, fmt.Sprintf("run_%d.spill", r))
+		var scratch globalSortSpillEncodeScratch
+		// Single chunkRows=1000 batch must still split into many <=2 KiB frames.
+		if err := writeSortedExternalRunFile(p, b, order, 1000, &scratch); err != nil {
+			t.Fatalf("writeSortedExternalRunFile(%d): %v", r, err)
+		}
+		frames, decoded := inspectFrames(t, p, 2<<10)
+		if frames <= 4 {
+			t.Fatalf("run %d expected >4 split frames from 1 chunkRows batch, got %d", r, frames)
+		}
+		if decoded.rows != b.rows {
+			t.Fatalf("run %d decoded rows=%d want %d", r, decoded.rows, b.rows)
+		}
+		for i := 0; i < b.rows; i++ {
+			gotC0, wantC0 := decoded.cols[0].valueAt(i), b.cols[0].valueAt(i)
+			gotC1, wantC1 := decoded.cols[1].valueAt(i), b.cols[1].valueAt(i)
+			if !bytes.Equal(decoded.idAt(i), b.idAt(i)) ||
+				gotC0.Present != wantC0.Present || gotC0.Int64 != wantC0.Int64 ||
+				gotC1.Present != wantC1.Present || gotC1.String != wantC1.String {
+				t.Fatalf("run %d row %d mismatch", r, i)
+			}
+		}
+		runPaths[r] = p
+	}
+
+	// Merge the 3 run files via mergeExternalRunBatchToRunFile and verify it also
+	// emits split frames and preserves exact global sort order.
+	mergedPath := filepath.Join(tmpDir, "merged.spill")
+	err := mergeExternalRunBatchToRunFile(
+		context.Background(),
+		runPaths,
+		mergedPath,
+		cols,
+		[]int{0},
+		[]ColumnSortDirection{ColumnSortAscending},
+		1000,
+		1<<20,
+	)
+	if err != nil {
+		t.Fatalf("mergeExternalRunBatchToRunFile: %v", err)
+	}
+	mergedFrames, mergedDecoded := inspectFrames(t, mergedPath, 2<<10)
+	if mergedFrames <= 10 {
+		t.Fatalf("expected >10 split frames from merged run, got %d", mergedFrames)
+	}
+	if mergedDecoded.rows != 180 {
+		t.Fatalf("merged rows=%d want 180", mergedDecoded.rows)
+	}
+	for i := 0; i < 180; i++ {
+		gotID := string(mergedDecoded.idAt(i))
+		wantID := fmt.Sprintf("run-id-%06d", i)
+		if gotID != wantID {
+			t.Fatalf("merged row %d id=%q want %q", i, gotID, wantID)
+		}
+		gotCID := mergedDecoded.cols[0].valueAt(i).Int64
+		if gotCID != int64(i) {
+			t.Fatalf("merged row %d CounterID=%d want %d", i, gotCID, i)
+		}
+	}
+}
+
+func TestGlobalSortSpillSharedDictionaryAvoidsSingleRowExplosion(t *testing.T) {
+	t.Run("scatter_writer_shared_dict_single_frame_and_outlier_recovery", func(t *testing.T) {
+		cols := []ColumnStoreColumn{
+			{Name: "CounterID", ValueType: ColumnStoreValueInt64},
+			{Name: "Payload", ValueType: ColumnStoreValueString, Dictionary: true},
+		}
+		colRoutes := []insertOnlyColumnRoute{
+			{isTyped: true, srcIdx: 0},
+			{isTyped: true, srcIdx: 1},
+		}
+
+		runCase := func(t *testing.T, withLeadingOutlier bool, maxFramePayload int64, maxAllowedFrames int) {
+			t.Helper()
+			const normalRows = 1024
+			totalRows := normalRows
+			if withLeadingOutlier {
+				totalRows++
+			}
+
+			// 3 shared dictionary strings totaling ~27 KiB (>50% and <100% of a
+			// 48 KiB frame budget), repeated across 1,024 rows.
+			sharedDict := []string{
+				"dict-a-" + strings.Repeat("A", 9<<10),
+				"dict-b-" + strings.Repeat("B", 9<<10),
+				"dict-c-" + strings.Repeat("C", 9<<10),
+			}
+			dict := append([]string(nil), sharedDict...)
+			outlierCode := int64(-1)
+			if withLeadingOutlier {
+				outlierCode = int64(len(dict))
+				// Exceeds maxFramePayload so row 0 forces shrinking to subCount=1.
+				dict = append(dict, "outlier-"+strings.Repeat("Z", int(maxFramePayload)+4096))
+			}
+
+			cids := make([]int64, totalRows)
+			codes := make([]int64, totalRows)
+			refs := make([]spillRowRef, totalRows)
+			for i := 0; i < totalRows; i++ {
+				cids[i] = int64(i)
+				if withLeadingOutlier && i == 0 {
+					codes[i] = outlierCode
+				} else {
+					codes[i] = int64(i % len(sharedDict))
+				}
+				refs[i] = spillRowRef{physRow: uint32(i), partRow: uint32(i)}
+			}
+
+			partIDs := &globalSortPartIDs{
+				isDenseRange: true,
+				baseID:       1000,
+			}
+			partBuf := &globalSortTypedPartBuffer{
+				rows: totalRows,
+				columns: []globalSortTypedPartCol{
+					{colName: "CounterID", kind: gsPartColInt64, i64: cids},
+					{colName: "Payload", kind: gsPartColString, i64: codes, dictByCode: dict},
+				},
+			}
+			// Simulate a large input part (> maxFramePayload) so the estimator path runs.
+			partEstBytes := estimateGlobalSortTypedPartBufferBytes(partBuf) + maxFramePayload*2
+
+			path := filepath.Join(t.TempDir(), "shared_dict.spill")
+			fh, err := os.Create(path)
+			if err != nil {
+				t.Fatalf("create spill file: %v", err)
+			}
+			w := &globalSortSpillBucketWriter{
+				path: path,
+				file: fh,
+				bw:   bufio.NewWriterSize(fh, 4096),
+			}
+			var chunkRaw []byte
+			var encodeScratch globalSortSpillEncodeScratch
+			_, chunksWritten, err := writeGlobalSortScatterBucketSpillChunks(
+				w,
+				chunkRaw,
+				maxFramePayload,
+				partEstBytes,
+				cols,
+				colRoutes,
+				partIDs,
+				nil,
+				partBuf,
+				refs,
+				&encodeScratch,
+			)
+			if err != nil {
+				_ = w.close()
+				t.Fatalf("writeGlobalSortScatterBucketSpillChunks: %v", err)
+			}
+			if err := w.close(); err != nil {
+				t.Fatalf("close writer: %v", err)
+			}
+			if w.rows != totalRows {
+				t.Fatalf("writer rows=%d want %d", w.rows, totalRows)
+			}
+			if chunksWritten < 1 || chunksWritten > maxAllowedFrames {
+				t.Fatalf("chunksWritten=%d want in [1, %d] (single-row frame explosion regression)", chunksWritten, maxAllowedFrames)
+			}
+
+			// Verify every row round-trips identically through globalSortSpillStream.
+			stream, err := openGlobalSortSpillStream(path)
+			if err != nil {
+				t.Fatalf("openGlobalSortSpillStream: %v", err)
+			}
+			defer func() { _ = stream.close() }()
+			decoded := newCompactSortBucket(cols, totalRows)
+			var decScratch globalSortSpillDecodeScratch
+			streamFrames := 0
+			for {
+				raw, ok, err := stream.nextChunk()
+				if err != nil {
+					t.Fatalf("nextChunk(%d): %v", streamFrames, err)
+				}
+				if !ok {
+					break
+				}
+				if err := decodeGlobalSortSpillChunkIntoBucket(raw, decoded, &decScratch); err != nil {
+					t.Fatalf("decode frame %d: %v", streamFrames, err)
+				}
+				streamFrames++
+			}
+			if streamFrames != chunksWritten {
+				t.Fatalf("streamFrames=%d want %d", streamFrames, chunksWritten)
+			}
+			if decoded.rows != totalRows {
+				t.Fatalf("decoded rows=%d want %d", decoded.rows, totalRows)
+			}
+			for i := 0; i < totalRows; i++ {
+				gotCID := decoded.cols[0].valueAt(i).Int64
+				if gotCID != cids[i] {
+					t.Fatalf("row %d CounterID=%d want %d", i, gotCID, cids[i])
+				}
+				gotStr := decoded.cols[1].valueAt(i).String
+				wantStr := dict[codes[i]]
+				if gotStr != wantStr {
+					t.Fatalf("row %d Payload mismatch: len=%d want len=%d", i, len(gotStr), len(wantStr))
+				}
+			}
+		}
+
+		// 1,024 rows sharing ~27 KiB dictionary + ~18 KiB per-row IDs/scalars fits in
+		// ONE <=48 KiB frame (previously over-estimated at ~28 MiB -> 1,024 frames).
+		t.Run("pure_shared_dict_single_frame", func(t *testing.T) {
+			runCase(t, false, 48<<10, 2)
+		})
+
+		// Leading outlier row >48 KiB forces subCount=1 on row 0; remaining 1,024 rows
+		// sharing a ~27 KiB (>50% budget) dictionary must still recover quickly instead
+		// of emitting 1,024 single-row frames.
+		t.Run("leading_outlier_then_shared_dict_recovers", func(t *testing.T) {
+			runCase(t, true, 48<<10, 8)
+		})
+	})
+
+	t.Run("end_to_end_compaction_shared_dict_no_explosion", func(t *testing.T) {
+		ctx := context.Background()
+		prevOverride := globalSortSpillMaxFramePayloadBytesOverride
+		// 48 KiB frame budget; each part has 512 rows sharing a ~30 KiB dictionary
+		// (>50% and <100% of frame budget).
+		globalSortSpillMaxFramePayloadBytesOverride = 48 << 10
+		defer func() { globalSortSpillMaxFramePayloadBytesOverride = prevOverride }()
+
+		dir := t.TempDir()
+		d := openGlobalSortCompactTestDB(t, dir)
+		defer func() { _ = d.Close() }()
+		mgr := NewCollectionManager(d)
+		defer func() { _ = mgr.Close() }()
+
+		col := createGlobalSortPayloadSchemaCollection(t, mgr, "shared_dict_compact", false)
+		sharedPayloads := []string{
+			"shared-0-" + strings.Repeat("p", 10<<10),
+			"shared-1-" + strings.Repeat("q", 10<<10),
+			"shared-2-" + strings.Repeat("r", 10<<10),
+		}
+		const (
+			numParts    = 2
+			rowsPerPart = 512
+			totalRows   = numParts * rowsPerPart
+		)
+		for p := 0; p < numParts; p++ {
+			ids := make([][]byte, rowsPerPart)
+			docs := make([][]byte, rowsPerPart)
+			for r := 0; r < rowsPerPart; r++ {
+				globalIdx := p*rowsPerPart + r
+				cid := int64((r*5 + p) % 16)
+				dt := fmt.Sprintf("2025-04-%02d", (r%28)+1)
+				uid := int64(globalIdx)
+				payload := sharedPayloads[globalIdx%len(sharedPayloads)]
+				ids[r] = []byte(fmt.Sprintf("sd-%06d", globalIdx))
+				raw, err := json.Marshal(map[string]any{
+					"CounterID": cid,
+					"EventDate": dt,
+					"UserID":    uid,
+					"Payload":   payload,
+				})
+				if err != nil {
+					t.Fatalf("marshal %d: %v", globalIdx, err)
+				}
+				docs[r] = raw
+			}
+			if _, err := col.InsertBatch(ids, docs); err != nil {
+				t.Fatalf("InsertBatch part %d: %v", p, err)
+			}
+		}
+
+		spillBefore := globalSortMergePhase1ScatterSpillChunks.Load()
+		inMemBefore := globalSortMergePhase1ScatterInMemCompactions.Load()
+		// Force Phase 1 spill path (budget=1) with targetRows=totalRows so all rows
+		// route to 1 bucket per part (2 scatter frames expected instead of 1,024!).
+		compacted, partsBefore, _, rowsCompacted, _, err := runGlobalSortMergeCompact(ctx, col, totalRows, 1)
+		if err != nil {
+			t.Fatalf("compact: %v", err)
+		}
+		if !compacted || partsBefore != numParts || rowsCompacted != totalRows {
+			t.Fatalf("compact: compacted=%v partsBefore=%d rowsCompacted=%d want true/%d/%d",
+				compacted, partsBefore, rowsCompacted, numParts, totalRows)
+		}
+		if gotInMem := globalSortMergePhase1ScatterInMemCompactions.Load() - inMemBefore; gotInMem != 0 {
+			t.Fatalf("expected 0 in-mem compactions, got %d", gotInMem)
+		}
+		spillChunks := globalSortMergePhase1ScatterSpillChunks.Load() - spillBefore
+		// 2 input parts x 1 bucket (~30 KiB shared dict + ~14 KiB scalars/IDs <= 48 KiB)
+		// must emit at most 4 frames total (expected 2), NOT ~1,024 single-row frames.
+		if spillChunks < 2 || spillChunks > 4 {
+			t.Fatalf("spillChunks=%d want in [2, 4] (expected compact shared-dict frames, not per-row explosion)", spillChunks)
+		}
+
+		// Verify all 1,024 rows read back with intact shared payloads.
+		var scanned int
+		_, err = col.ScanProjectedColumnsParallel(ctx, []string{"CounterID", "UserID", "Payload"}, ColumnarBatchScanOptions{
+			Workers: 1,
+		}, func(_ int, batch *ProjectedColumnBatch) error {
+			uids := batch.Columns[1]
+			payloads := batch.Columns[2]
+			for i := 0; i < batch.Rows; i++ {
+				uid := int(uids.Int64s[i])
+				var gotPayload string
+				if len(payloads.Dict) > 0 && len(payloads.DictCodes) > i {
+					gotPayload = payloads.Dict[payloads.DictCodes[i]]
+				} else {
+					gotPayload = payloads.Strings[i]
+				}
+				wantPayload := sharedPayloads[uid%len(sharedPayloads)]
+				if gotPayload != wantPayload {
+					return fmt.Errorf("row uid=%d payload mismatch: got len=%d want len=%d", uid, len(gotPayload), len(wantPayload))
+				}
+				scanned++
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("post-compact scan: %v", err)
+		}
+		if scanned != totalRows {
+			t.Fatalf("scanned=%d want %d", scanned, totalRows)
+		}
+	})
+
+	t.Run("under_budget_wide_row0_then_shared_dict_no_explosion", func(t *testing.T) {
+		// Regression for Codex Round-2 finding: Row 0 has a unique 38 KiB string
+		// (< 48 KiB budget) and Rows 1..1024 share a different 30 KiB string.
+		// Any batch [0..k] (k>=1) exceeds 48 KiB (~68 KiB), so Row 0 must emit
+		// alone as [0:1], and Rows 1..1024 must then pack into 1-2 frames (<=3
+		// frames total, never 1,025 single-row frames).
+		const (
+			maxFramePayload = int64(48 << 10)
+			sharedRows      = 1024
+			totalRows       = 1 + sharedRows
+		)
+		row0Str := "row0-wide-" + strings.Repeat("W", 38<<10)
+		sharedStr := "shared-dict-" + strings.Repeat("S", 30<<10)
+		cols := []ColumnStoreColumn{
+			{Name: "CounterID", ValueType: ColumnStoreValueInt64},
+			{Name: "Payload", ValueType: ColumnStoreValueString, Dictionary: true},
+		}
+
+		t.Run("phase1_scatter", func(t *testing.T) {
+			colRoutes := []insertOnlyColumnRoute{
+				{isTyped: true, srcIdx: 0},
+				{isTyped: true, srcIdx: 1},
+			}
+			cids := make([]int64, totalRows)
+			codes := make([]int64, totalRows)
+			refs := make([]spillRowRef, totalRows)
+			for i := 0; i < totalRows; i++ {
+				cids[i] = int64(i)
+				if i == 0 {
+					codes[i] = 0
+				} else {
+					codes[i] = 1
+				}
+				refs[i] = spillRowRef{physRow: uint32(i), partRow: uint32(i)}
+			}
+			dict := []string{row0Str, sharedStr}
+			partIDs := &globalSortPartIDs{isDenseRange: true, baseID: 1}
+			partBuf := &globalSortTypedPartBuffer{
+				rows: totalRows,
+				columns: []globalSortTypedPartCol{
+					{colName: "CounterID", kind: gsPartColInt64, i64: cids},
+					{colName: "Payload", kind: gsPartColString, i64: codes, dictByCode: dict},
+				},
+			}
+			partEstBytes := estimateGlobalSortTypedPartBufferBytes(partBuf) + maxFramePayload*2
+
+			path := filepath.Join(t.TempDir(), "under_budget_row0_scatter.spill")
+			fh, err := os.Create(path)
+			if err != nil {
+				t.Fatalf("create spill file: %v", err)
+			}
+			w := &globalSortSpillBucketWriter{
+				path: path,
+				file: fh,
+				bw:   bufio.NewWriterSize(fh, 4096),
+			}
+			var chunkRaw []byte
+			var encodeScratch globalSortSpillEncodeScratch
+			_, chunksWritten, err := writeGlobalSortScatterBucketSpillChunks(
+				w, chunkRaw, maxFramePayload, partEstBytes,
+				cols, colRoutes, partIDs, nil, partBuf, refs, &encodeScratch,
+			)
+			if err != nil {
+				_ = w.close()
+				t.Fatalf("writeGlobalSortScatterBucketSpillChunks: %v", err)
+			}
+			if err := w.close(); err != nil {
+				t.Fatalf("close writer: %v", err)
+			}
+			if chunksWritten < 2 || chunksWritten > 3 {
+				t.Fatalf("scatter chunksWritten=%d want in [2, 3] (row0 frame + 1-2 shared-dict frames)", chunksWritten)
+			}
+
+			stream, err := openGlobalSortSpillStream(path)
+			if err != nil {
+				t.Fatalf("openGlobalSortSpillStream: %v", err)
+			}
+			defer func() { _ = stream.close() }()
+			decoded := newCompactSortBucket(cols, totalRows)
+			var decScratch globalSortSpillDecodeScratch
+			for {
+				raw, ok, err := stream.nextChunk()
+				if err != nil {
+					t.Fatalf("nextChunk: %v", err)
+				}
+				if !ok {
+					break
+				}
+				if err := decodeGlobalSortSpillChunkIntoBucket(raw, decoded, &decScratch); err != nil {
+					t.Fatalf("decode: %v", err)
+				}
+			}
+			if decoded.rows != totalRows {
+				t.Fatalf("decoded rows=%d want %d", decoded.rows, totalRows)
+			}
+			for i := 0; i < totalRows; i++ {
+				if decoded.cols[0].valueAt(i).Int64 != int64(i) {
+					t.Fatalf("row %d cid mismatch", i)
+				}
+				want := sharedStr
+				if i == 0 {
+					want = row0Str
+				}
+				if decoded.cols[1].valueAt(i).String != want {
+					t.Fatalf("row %d payload mismatch", i)
+				}
+			}
+		})
+
+		t.Run("external_run", func(t *testing.T) {
+			prev := globalSortSpillMaxFramePayloadBytesOverride
+			globalSortSpillMaxFramePayloadBytesOverride = maxFramePayload
+			defer func() { globalSortSpillMaxFramePayloadBytesOverride = prev }()
+
+			b := newCompactSortBucket(cols, totalRows)
+			order := make([]uint32, totalRows)
+			code0, _, err := b.cols[1].strDict.intern([]byte(row0Str))
+			if err != nil {
+				t.Fatalf("intern row0: %v", err)
+			}
+			code1, _, err := b.cols[1].strDict.intern([]byte(sharedStr))
+			if err != nil {
+				t.Fatalf("intern shared: %v", err)
+			}
+			for i := 0; i < totalRows; i++ {
+				id := fmt.Sprintf("r-%06d", i)
+				b.idArena = append(b.idArena, id...)
+				b.idOffsets = append(b.idOffsets, uint32(len(b.idArena)))
+				b.cols[0].i64 = append(b.cols[0].i64, int64(i))
+				if i == 0 {
+					b.cols[1].codes = append(b.cols[1].codes, code0)
+				} else {
+					b.cols[1].codes = append(b.cols[1].codes, code1)
+				}
+				b.rows++
+				order[i] = uint32(i)
+			}
+			b.sealDictionaries()
+			b.recomputeEstimatedBytes()
+
+			path := filepath.Join(t.TempDir(), "under_budget_row0_run.spill")
+			var encScratch globalSortSpillEncodeScratch
+			if err := writeSortedExternalRunFile(path, b, order, totalRows, &encScratch); err != nil {
+				t.Fatalf("writeSortedExternalRunFile: %v", err)
+			}
+			stream, err := openGlobalSortSpillStream(path)
+			if err != nil {
+				t.Fatalf("openGlobalSortSpillStream: %v", err)
+			}
+			defer func() { _ = stream.close() }()
+			decoded := newCompactSortBucket(cols, totalRows)
+			var decScratch globalSortSpillDecodeScratch
+			frames := 0
+			for {
+				raw, ok, err := stream.nextChunk()
+				if err != nil {
+					t.Fatalf("nextChunk: %v", err)
+				}
+				if !ok {
+					break
+				}
+				if int64(len(raw)) > maxFramePayload {
+					t.Fatalf("frame %d payloadLen=%d exceeds maxFramePayload=%d", frames, len(raw), maxFramePayload)
+				}
+				if err := decodeGlobalSortSpillChunkIntoBucket(raw, decoded, &decScratch); err != nil {
+					t.Fatalf("decode: %v", err)
+				}
+				frames++
+			}
+			if frames < 2 || frames > 3 {
+				t.Fatalf("external run frames=%d want in [2, 3]", frames)
+			}
+			if decoded.rows != totalRows {
+				t.Fatalf("decoded rows=%d want %d", decoded.rows, totalRows)
+			}
+			for i := 0; i < totalRows; i++ {
+				want := sharedStr
+				if i == 0 {
+					want = row0Str
+				}
+				if decoded.cols[0].valueAt(i).Int64 != int64(i) || decoded.cols[1].valueAt(i).String != want {
+					t.Fatalf("row %d mismatch", i)
+				}
+			}
+		})
+	})
+}
+
+func TestGlobalSortExternalRunTailClusteredWideStrings(t *testing.T) {
+	const (
+		maxFramePayload = int64(4 << 10)
+		smallRows       = 200
+		wideTailRows    = 20
+		totalRows       = smallRows + wideTailRows
+	)
+	prev := globalSortSpillMaxFramePayloadBytesOverride
+	globalSortSpillMaxFramePayloadBytesOverride = maxFramePayload
+	defer func() { globalSortSpillMaxFramePayloadBytesOverride = prev }()
+
+	cols := []ColumnStoreColumn{
+		{Name: "CounterID", ValueType: ColumnStoreValueInt64},
+		{Name: "Payload", ValueType: ColumnStoreValueString},
+	}
+	b := newCompactSortBucket(cols, totalRows)
+	order := make([]uint32, totalRows)
+	wantPayloads := make([]string, totalRows)
+	for i := 0; i < totalRows; i++ {
+		id := fmt.Sprintf("tail-%06d", i)
+		b.idArena = append(b.idArena, id...)
+		b.idOffsets = append(b.idOffsets, uint32(len(b.idArena)))
+		b.cols[0].i64 = append(b.cols[0].i64, int64(i))
+		var p string
+		if i < smallRows {
+			p = fmt.Sprintf("tiny-%03d", i%16)
+		} else {
+			// Distinct ~3 KiB strings concentrated strictly at the tail of the run.
+			p = fmt.Sprintf("tail-wide-%03d-%s", i, strings.Repeat("T", 3<<10))
+		}
+		wantPayloads[i] = p
+		code, _, err := b.cols[1].strDict.intern([]byte(p))
+		if err != nil {
+			t.Fatalf("intern %d: %v", i, err)
+		}
+		b.cols[1].codes = append(b.cols[1].codes, code)
+		b.rows++
+		order[i] = uint32(i)
+	}
+	b.sealDictionaries()
+	b.recomputeEstimatedBytes()
+
+	path := filepath.Join(t.TempDir(), "tail_clustered.spill")
+	var encScratch globalSortSpillEncodeScratch
+	if err := writeSortedExternalRunFile(path, b, order, totalRows, &encScratch); err != nil {
+		t.Fatalf("writeSortedExternalRunFile: %v", err)
+	}
+
+	stream, err := openGlobalSortSpillStream(path)
+	if err != nil {
+		t.Fatalf("openGlobalSortSpillStream: %v", err)
+	}
+	defer func() { _ = stream.close() }()
+	decoded := newCompactSortBucket(cols, totalRows)
+	var decScratch globalSortSpillDecodeScratch
+	frames := 0
+	for {
+		raw, ok, err := stream.nextChunk()
+		if err != nil {
+			t.Fatalf("nextChunk(%d): %v", frames, err)
+		}
+		if !ok {
+			break
+		}
+		rowsBefore := decoded.rows
+		if err := decodeGlobalSortSpillChunkIntoBucket(raw, decoded, &decScratch); err != nil {
+			t.Fatalf("decode(%d): %v", frames, err)
+		}
+		frameRows := decoded.rows - rowsBefore
+		if frameRows > 1 && int64(len(raw)) > maxFramePayload {
+			t.Fatalf("multi-row frame %d exceeded budget: rows=%d len=%d max=%d", frames, frameRows, len(raw), maxFramePayload)
+		}
+		frames++
+	}
+	// The 200 tiny rows pack into 1-2 frames; the 20 distinct 3 KiB tail rows must
+	// each fit cleanly within the 4 KiB budget (20 tail frames -> >=21 total frames).
+	if frames < wideTailRows+1 {
+		t.Fatalf("expected >=%d frames for tail-clustered wide strings, got %d", wideTailRows+1, frames)
+	}
+	if decoded.rows != totalRows {
+		t.Fatalf("decoded rows=%d want %d", decoded.rows, totalRows)
+	}
+	for i := 0; i < totalRows; i++ {
+		if decoded.cols[0].valueAt(i).Int64 != int64(i) || decoded.cols[1].valueAt(i).String != wantPayloads[i] {
+			t.Fatalf("row %d mismatch", i)
+		}
+	}
+}

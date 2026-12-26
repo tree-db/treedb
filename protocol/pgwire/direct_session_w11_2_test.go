@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"fmt"
+	"strings"
 	"testing"
 
 	"treedb.dev"
@@ -345,6 +346,179 @@ func TestW11_2_LookupSchemaOIDZeroAllocs(t *testing.T) {
 	})
 	if allocsWide != 0 {
 		t.Fatalf("lookupSchemaOID(wide) allocs = %.1f, want 0", allocsWide)
+	}
+}
+
+func TestW11_2_PGWireMultiStmtCopyStdinOverwritesReadBuf(t *testing.T) {
+	env := startTestServer(t, Config{})
+	c := dialPG(t, "tcp", env.addr, false)
+	defer c.close()
+
+	if r := c.simpleQuery(`CREATE TABLE w11_2_copy_multi (id BIGINT PRIMARY KEY, label TEXT) ENGINE=row`); r.err != nil {
+		t.Fatalf("CREATE TABLE: %v", r.err)
+	}
+
+	// Send a multi-statement Simple Query where COPY FROM STDIN reads large
+	// CopyData frames (reusing and overwriting the server wire read buffer)
+	// before the trailing SELECT statement executes.
+	multiSQL := `COPY w11_2_copy_multi (id, label) FROM STDIN; SELECT id, label FROM w11_2_copy_multi ORDER BY id`
+	if err := c.writeMsg(msgQuery, append([]byte(multiSQL), 0)); err != nil {
+		t.Fatalf("write Query: %v", err)
+	}
+	if err := c.w.Flush(); err != nil {
+		t.Fatalf("flush Query: %v", err)
+	}
+
+	// Expect CopyInResponse.
+	msgType, _, err := c.readMsg()
+	if err != nil {
+		t.Fatalf("read CopyInResponse: %v", err)
+	}
+	if msgType != respCopyInResponse {
+		t.Fatalf("expected CopyInResponse ('G'), got %q", msgType)
+	}
+
+	// Send large CopyData payload to thoroughly overwrite wc.readBuf.
+	bigPad := strings.Repeat("Z", 4096)
+	copyPayload := fmt.Sprintf("1\trow1-%s\n2\trow2-%s\n3\trow3-%s\n", bigPad, bigPad, bigPad)
+	if err := c.writeMsg(msgCopyData, []byte(copyPayload)); err != nil {
+		t.Fatalf("write CopyData: %v", err)
+	}
+	if err := c.writeMsg(msgCopyDone, nil); err != nil {
+		t.Fatalf("write CopyDone: %v", err)
+	}
+	if err := c.w.Flush(); err != nil {
+		t.Fatalf("flush CopyDone: %v", err)
+	}
+
+	var tags []string
+	var rows [][][]byte
+	for {
+		mt, payload, err := c.readMsg()
+		if err != nil {
+			t.Fatalf("readMsg: %v", err)
+		}
+		switch mt {
+		case respCommandComplete:
+			tag, _, _ := readCString(payload, 0)
+			tags = append(tags, tag)
+		case respRowDescription:
+		case respDataRow:
+			rows = append(rows, parseDataRow(payload))
+		case respError:
+			t.Fatalf("unexpected PG error after multi-stmt COPY: %v", parseErrorPayload(payload))
+		case respReadyForQuery:
+			goto done
+		}
+	}
+done:
+	if len(tags) != 2 || tags[0] != "COPY 3" || tags[1] != "SELECT 3" {
+		t.Fatalf("tags = %v, want [COPY 3, SELECT 3]", tags)
+	}
+	if len(rows) != 3 || string(rows[0][0]) != "1" || string(rows[1][0]) != "2" || string(rows[2][0]) != "3" {
+		t.Fatalf("rows count=%d, want 3 uncorrupted rows", len(rows))
+	}
+	if !strings.HasPrefix(string(rows[0][1]), "row1-ZZZ") {
+		t.Fatalf("row 0 label corrupted: prefix=%q", string(rows[0][1])[:min(16, len(rows[0][1]))])
+	}
+}
+
+func TestW11_2_PGWireSuspendedPortalCancelMidStream(t *testing.T) {
+	env := startNativeTestServer(t, Config{})
+	c := dialPG(t, "tcp", env.addr, false)
+	defer c.close()
+
+	if r := c.simpleQuery(`CREATE TABLE w11_2_cancel (id BIGINT PRIMARY KEY, val BIGINT) ENGINE=row`); r.err != nil {
+		t.Fatalf("CREATE TABLE: %v", r.err)
+	}
+	if r := c.simpleQuery(`INSERT INTO w11_2_cancel (id, val) VALUES (1,10),(2,20),(3,30),(4,40),(5,50)`); r.err != nil {
+		t.Fatalf("INSERT: %v", r.err)
+	}
+
+	c.parseStmt(t, "s_cancel", `SELECT id, val FROM w11_2_cancel ORDER BY id`, nil)
+	if r := c.simpleQuery(`BEGIN`); r.err != nil || r.state != 'T' {
+		t.Fatalf("BEGIN: err=%v state=%q", r.err, r.state)
+	}
+
+	// Open portal and suspend after 1 row.
+	if err := c.writeMsg(msgBind, buildBindPayload("p_cancel", "s_cancel", nil, nil, nil)); err != nil {
+		t.Fatalf("Bind: %v", err)
+	}
+	if err := c.writeMsg(msgExecute, buildExecutePayload("p_cancel", 1)); err != nil {
+		t.Fatalf("Execute(1): %v", err)
+	}
+	if err := c.writeMsg(msgFlush, nil); err != nil {
+		t.Fatalf("Flush: %v", err)
+	}
+	if err := c.w.Flush(); err != nil {
+		t.Fatalf("w.Flush: %v", err)
+	}
+	suspended := false
+	for !suspended {
+		mt, payload, err := c.readMsg()
+		if err != nil {
+			t.Fatalf("readMsg suspend: %v", err)
+		}
+		switch mt {
+		case respBindComplete, respDataRow:
+		case respPortalSuspended:
+			suspended = true
+		case respError:
+			t.Fatalf("unexpected error before cancel: %v", parseErrorPayload(payload))
+		}
+	}
+
+	// Cancel the suspended portal's row context (as triggered by query
+	// cancellation during streaming), then resume Execute + Sync.
+	env.srv.mu.Lock()
+	var rowCancel func()
+	for _, h := range env.srv.backends {
+		if p := h.portals["p_cancel"]; p != nil {
+			rowCancel = p.rowCancel
+			break
+		}
+	}
+	env.srv.mu.Unlock()
+	if rowCancel == nil {
+		t.Fatalf("expected active suspended portal p_cancel with rowCancel")
+	}
+	rowCancel()
+	if err := c.writeMsg(msgExecute, buildExecutePayload("p_cancel", 0)); err != nil {
+		t.Fatalf("Execute(0): %v", err)
+	}
+	if err := c.writeMsg(msgSync, nil); err != nil {
+		t.Fatalf("Sync: %v", err)
+	}
+	if err := c.w.Flush(); err != nil {
+		t.Fatalf("w.Flush cancel: %v", err)
+	}
+
+	var gotErr *PGError
+	for {
+		mt, payload, err := c.readMsg()
+		if err != nil {
+			t.Fatalf("readMsg after cancel: %v", err)
+		}
+		switch mt {
+		case respDataRow:
+			t.Fatalf("unexpected DataRow after portal cancellation")
+		case respError:
+			gotErr = parseErrorPayload(payload)
+		case respReadyForQuery:
+			goto afterCancel
+		}
+	}
+afterCancel:
+	if gotErr == nil || gotErr.Code != SQLStateQueryCanceled {
+		t.Fatalf("post-cancel error = %v, want SQLSTATE %s", gotErr, SQLStateQueryCanceled)
+	}
+
+	// ROLLBACK recovers cleanly and subsequent queries succeed.
+	if r := c.simpleQuery(`ROLLBACK`); r.err != nil || r.state != 'I' {
+		t.Fatalf("ROLLBACK: err=%v state=%q", r.err, r.state)
+	}
+	if r := c.simpleQuery(`SELECT COUNT(*) FROM w11_2_cancel`); r.err != nil || len(r.rows) != 1 || string(r.rows[0][0]) != "5" {
+		t.Fatalf("post-rollback SELECT: err=%v rows=%v", r.err, r.rows)
 	}
 }
 

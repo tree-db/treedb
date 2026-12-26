@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"database/sql/driver"
+	"errors"
 	"strings"
 	"testing"
 	"unsafe"
@@ -430,5 +431,61 @@ func TestDirectSessionTxSavepointAndOpenDirectRows(t *testing.T) {
 	}
 	if len(docs) != 2 || !strings.HasPrefix(docs[0], "d1:{") {
 		t.Fatalf("unexpected doc rows: %v", docs)
+	}
+}
+
+func TestW11_2_DirectSessionMidStreamCancellation(t *testing.T) {
+	_, conn := w11_2_openTestConnector(t)
+	sess, err := conn.OpenDirectSession()
+	if err != nil {
+		t.Fatalf("OpenDirectSession: %v", err)
+	}
+	defer sess.Close()
+
+	bg := context.Background()
+	if _, err := sess.ExecDirect(bg, `CREATE TABLE ds_cancel (id BIGINT PRIMARY KEY, label TEXT) ENGINE=row`, nil, nil); err != nil {
+		t.Fatalf("CREATE TABLE: %v", err)
+	}
+	if _, err := sess.ExecDirect(bg, `INSERT INTO ds_cancel (id, label) VALUES (1,'a'),(2,'b'),(3,'c'),(4,'d'),(5,'e')`, nil, nil); err != nil {
+		t.Fatalf("INSERT: %v", err)
+	}
+
+	// 1. Cancel ctx mid-stream inside QueryDirect.
+	qCtx, qCancel := context.WithCancel(bg)
+	defer qCancel()
+	seen := 0
+	n, err := sess.QueryDirect(qCtx, `SELECT id, label FROM ds_cancel ORDER BY id`, nil, nil, nil, func(vals []query.Value) error {
+		seen++
+		if seen == 2 {
+			qCancel()
+		}
+		return nil
+	})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("QueryDirect mid-stream cancel err = %v, want context.Canceled", err)
+	}
+	if seen != 2 || n != 2 {
+		t.Fatalf("QueryDirect mid-stream cancel saw=%d n=%d, want 2", seen, n)
+	}
+
+	// 2. Cancel ctx mid-stream while iterating DirectRows.NextValues.
+	rCtx, rCancel := context.WithCancel(bg)
+	defer rCancel()
+	dr, err := sess.OpenDirectRows(rCtx, `SELECT id, label FROM ds_cancel ORDER BY id`, nil, nil)
+	if err != nil {
+		t.Fatalf("OpenDirectRows: %v", err)
+	}
+	defer dr.Close()
+
+	var rowBuf []query.Value
+	vals, ok, err := dr.NextValues(rowBuf)
+	if err != nil || !ok || vals[0].I64 != 1 {
+		t.Fatalf("first NextValues = (%+v, %v, %v), want id=1", vals, ok, err)
+	}
+	rowBuf = vals
+	rCancel()
+	_, ok, err = dr.NextValues(rowBuf)
+	if !errors.Is(err, context.Canceled) || ok {
+		t.Fatalf("canceled NextValues = (ok=%v, err=%v), want (false, context.Canceled)", ok, err)
 	}
 }

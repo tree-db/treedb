@@ -297,13 +297,15 @@ func (s *DirectSession) QueryDirect(
 	args []driver.NamedValue,
 	onCols func(cols []string) error,
 	onRow func(vals []query.Value) error,
-) (int64, error) {
+) (count int64, retErr error) {
 	rows, err := s.openDriverRows(ctx, queryStr, preParsed, args)
 	if err != nil {
 		return 0, err
 	}
 	defer func() {
-		_ = rows.Close()
+		if cerr := rows.Close(); cerr != nil && retErr == nil {
+			retErr = cerr
+		}
 		clear(s.rowScratch)
 		if cap(s.rowScratch) > 64 {
 			s.rowScratch = nil
@@ -333,10 +335,12 @@ func (s *DirectSession) QueryDirect(
 		s.rowScratch = s.rowScratch[:nCols]
 	}
 
-	var count int64
 	switch r := rows.(type) {
 	case *streamedRows:
 		for {
+			if err := ctx.Err(); err != nil {
+				return count, err
+			}
 			ok, err := nextStreamedRowValues(r, s.rowScratch)
 			if err != nil {
 				return count, err
@@ -353,6 +357,9 @@ func (s *DirectSession) QueryDirect(
 		}
 	case *memTableRows:
 		for {
+			if err := ctx.Err(); err != nil {
+				return count, err
+			}
 			ok, err := nextMemTableRowValues(r, s.rowScratch)
 			if err != nil {
 				return count, err
@@ -369,6 +376,9 @@ func (s *DirectSession) QueryDirect(
 		}
 	case *queryRows:
 		for {
+			if err := ctx.Err(); err != nil {
+				return count, err
+			}
 			ok, err := nextQueryRowValues(r, s.rowScratch)
 			if err != nil {
 				return count, err
@@ -390,6 +400,9 @@ func (s *DirectSession) QueryDirect(
 			s.dvScratch = s.dvScratch[:nCols]
 		}
 		for {
+			if err := ctx.Err(); err != nil {
+				return count, err
+			}
 			ok, err := nextFallbackDriverRowValues(rows, s.dvScratch, s.rowScratch)
 			if err != nil {
 				return count, err
@@ -412,6 +425,7 @@ func (s *DirectSession) QueryDirect(
 // Extended Query portal suspension with maxRows > 0) without driver.Value
 // boxing on hot row types.
 type DirectRows struct {
+	ctx       context.Context
 	rows      driver.Rows
 	cols      []string
 	dvScratch []driver.Value
@@ -426,6 +440,7 @@ func (s *DirectSession) OpenDirectRows(ctx context.Context, queryStr string, pre
 		return nil, err
 	}
 	return &DirectRows{
+		ctx:  ctx,
 		rows: rows,
 		cols: rows.Columns(),
 	}, nil
@@ -446,6 +461,11 @@ func (r *DirectRows) Columns() []string {
 func (r *DirectRows) NextValues(dst []query.Value) ([]query.Value, bool, error) {
 	if r == nil || r.closed || r.rows == nil {
 		return nil, false, nil
+	}
+	if r.ctx != nil {
+		if err := r.ctx.Err(); err != nil {
+			return nil, false, err
+		}
 	}
 	nCols := len(r.cols)
 	if cap(dst) < nCols {

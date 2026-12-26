@@ -323,7 +323,6 @@ func (c *connHandler) ensureDirectQueryCallbacks() {
 				break
 			}
 		}
-		c.directQueryNeedInfer = needInfer
 		if !needInfer {
 			if err := c.wc.writeRowDescription(cols); err != nil {
 				c.directQueryWireErr = err
@@ -373,7 +372,6 @@ func (c *connHandler) execSimpleDirectQuery(ctx context.Context, execSQL string,
 	c.directQueryAST = classifyAST
 	c.directQueryCols = nil
 	c.directQueryHeaderSent = false
-	c.directQueryNeedInfer = false
 	c.directQueryWireErr = nil
 
 	n, err := c.directSess.QueryDirect(ctx, execSQL, parsed, nil, c.directOnColsFn, c.directOnRowFn)
@@ -384,7 +382,6 @@ func (c *connHandler) execSimpleDirectQuery(ctx context.Context, execSQL string,
 	c.directQueryAST = nil
 	c.directQueryCols = nil
 	c.directQueryHeaderSent = false
-	c.directQueryNeedInfer = false
 	c.directQueryWireErr = nil
 
 	if wireErr != nil {
@@ -508,6 +505,7 @@ func (c *connHandler) saveDirectRowBuf(buf []query.Value) {
 // resolveSimpleDirectCols fills c.simpleColsBuf in-place with zero heap
 // allocations on steady-state Simple Query SELECT and DML ... RETURNING paths.
 func (c *connHandler) resolveSimpleDirectCols(names []string, ast tdbsql.Stmt) []colDesc {
+	prevLen := len(c.simpleColsBuf)
 	var astCols []colDesc
 	if ast != nil {
 		astCols = c.describeSelectASTInto(c.simpleColsBuf[:0], ast, nil, false, nil, nil, nil)
@@ -519,8 +517,12 @@ func (c *connHandler) resolveSimpleDirectCols(names []string, ast tdbsql.Stmt) [
 			astCols[i].Name = name
 			astCols[i].Format = FormatText
 		}
+		if prevLen > n && prevLen <= cap(c.simpleColsBuf) {
+			clear(c.simpleColsBuf[n:prevLen])
+		}
 		return astCols
 	}
+	oldLen := max(prevLen, len(c.simpleColsBuf))
 	if cap(c.simpleColsBuf) < n {
 		c.simpleColsBuf = make([]colDesc, n)
 	} else {
@@ -532,6 +534,9 @@ func (c *connHandler) resolveSimpleDirectCols(names []string, ast tdbsql.Stmt) [
 			oid = astCols[i].OID
 		}
 		c.simpleColsBuf[i] = colDesc{Name: name, OID: oid, Format: FormatText}
+	}
+	if oldLen > n && oldLen <= cap(c.simpleColsBuf) {
+		clear(c.simpleColsBuf[n:oldLen])
 	}
 	return c.simpleColsBuf
 }

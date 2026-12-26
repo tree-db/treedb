@@ -735,7 +735,6 @@ type connHandler struct {
 	directQueryAST        tdbsql.Stmt
 	directQueryCols       []colDesc
 	directQueryHeaderSent bool
-	directQueryNeedInfer  bool
 	directQueryWireErr    error
 	directOnColsFn        func(cols []string) error
 	directOnRowFn         func(vals []query.Value) error
@@ -1321,6 +1320,15 @@ func (c *connHandler) handleSimpleQuery(payload []byte) error {
 	if err != nil {
 		return c.failSimple(err)
 	}
+	// Multi-statement Simple Queries can include COPY ... FROM STDIN, which
+	// calls wc.readMessage and overwrites the wire read buffer before later
+	// statements execute. Clone trailing statements whenever len(rest) > 0
+	// (zero overhead on the single-statement fast path).
+	if c.directSess != nil && len(rest) > 0 {
+		for i := range rest {
+			rest[i] = strings.Clone(rest[i])
+		}
+	}
 	// A simple Query can finish a pending extended cycle. Keep its
 	// settings and implicit writes provisional until this message succeeds.
 	if !c.hasExplicitTx() && (c.hasImplicitTx() || len(c.isolation.changes) != 0) {
@@ -1669,6 +1677,8 @@ func (c *connHandler) handleParse(payload []byte) error {
 			ps.rewrittenSQL = execSQL
 			if reparsed, err := tdbsql.Parse(execSQL); err == nil {
 				ps.ast = reparsed
+			} else if c.directSess != nil {
+				return c.failExtended(err)
 			} else {
 				disableStreamSelect = true
 			}

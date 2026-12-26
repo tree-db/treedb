@@ -738,12 +738,13 @@ func (t *NativeJSONTxn) templateOptions(g *nativeJSONTxnBinding, opts collection
 			return opts, err
 		}
 		domainKey, hasDomainKey := nativeTemplateDomainCacheKey(g)
-		g.templates = &nativeTemplateResolver{
+		g.templateResolverStorage = nativeTemplateResolver{
 			txn:          t,
 			binding:      g,
 			domainKey:    domainKey,
 			hasDomainKey: hasDomainKey,
 		}
+		g.templates = &g.templateResolverStorage
 	}
 	opts.templateResolver = g.templates
 	opts.allowTemplateV1Stored = g.allowStored

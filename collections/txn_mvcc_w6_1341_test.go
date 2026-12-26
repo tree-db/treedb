@@ -444,7 +444,7 @@ func TestTxnInsertBatchAndReserveStagedWritesW6C4(t *testing.T) {
 
 	// Verify 3-index cap clamping on staged slices so appending to one never corrupts neighbors.
 	tx.mu.Lock()
-	st := tx.collections["items"]
+	st := tx.collectionState("items")
 	for i := 0; i < nRows; i++ {
 		k := fmt.Sprintf("row-%04d", i)
 		w, ok := st.writes[k]
@@ -1012,7 +1012,7 @@ func TestTxnReserveStagedWritesUntouchedCollectionDropRecreateW6C4(t *testing.T)
 		tx.ReserveStagedWrites("col_a", 1024)
 
 		tx.mu.Lock()
-		_, colATouched := tx.collections["col_a"]
+		colATouched := tx.collectionState("col_a") != nil
 		tx.mu.Unlock()
 		if colATouched {
 			_ = tx.Abort()
@@ -1682,7 +1682,7 @@ func TestTxnKeyVerInsertBatchDoesNotPinIDSlabW6C4(t *testing.T) {
 	// Capture the contiguous [slabStart, slabEnd) address span of InsertBatch's idSlab.
 	var slabStart, slabEnd uintptr
 	writer.mu.Lock()
-	st := writer.collections["slab_pin"]
+	st := writer.collectionState("slab_pin")
 	for _, w := range st.writes {
 		ptr := uintptr(unsafe.Pointer(unsafe.SliceData(w.docID)))
 		end := ptr + uintptr(len(w.docID))
@@ -1752,7 +1752,7 @@ func TestTxnKeyVerInsertBatchDoesNotPinIDSlabW6C4(t *testing.T) {
 	}
 	var slab2Start, slab2End uintptr
 	writer2.mu.Lock()
-	st2 := writer2.collections["slab_pin"]
+	st2 := writer2.collectionState("slab_pin")
 	for _, w := range st2.writes {
 		ptr := uintptr(unsafe.Pointer(unsafe.SliceData(w.docID)))
 		end := ptr + uintptr(len(w.docID))
@@ -2451,7 +2451,7 @@ func TestTxnInsertBatchDocChunksBounded64KiBW6C4(t *testing.T) {
 	}
 	spans := make([]span, 0, nRows)
 	tx.mu.Lock()
-	st := tx.collections["chunked_docs"]
+	st := tx.collectionState("chunked_docs")
 	for i := 0; i < nRows; i++ {
 		k := string(ids[i])
 		w, ok := st.writes[k]
@@ -2566,10 +2566,10 @@ func TestTxnNativeCutAlignedWithMVCCSeqW6C4(t *testing.T) {
 
 	installed := make(chan struct{})
 	release := make(chan struct{})
-	writer.testBeforeNativeSeqBump = func() {
+	writer.setTestBeforeNativeSeqBump(func() {
 		close(installed)
 		<-release
-	}
+	})
 
 	writerDone := make(chan error, 1)
 	go func() { writerDone <- writer.Commit(ctx) }()
@@ -2812,16 +2812,16 @@ func TestTxnNativeCommitFallbackLogicalInstalledFenceAndAmbiguousErrorW6C4(t *te
 	atFallback := make(chan struct{})
 	releaseFallback := make(chan struct{})
 	injectedCause := fmt.Errorf("wal completion after logical install: %w", backenddb.ErrConcurrentModification)
-	writer.testWrapNativeCore = func(inner backenddb.NativeConditionalTxn) backenddb.NativeConditionalTxn {
+	writer.setTestWrapNativeCore(func(inner backenddb.NativeConditionalTxn) backenddb.NativeConditionalTxn {
 		return &w6c4SkipBeforeDurableWaitCore{
 			NativeConditionalTxn: inner,
 			injectErr:            injectedCause,
 		}
-	}
-	writer.testBeforeNativeSeqBump = func() {
+	})
+	writer.setTestBeforeNativeSeqBump(func() {
 		close(atFallback)
 		<-releaseFallback
-	}
+	})
 
 	writerDone := make(chan error, 1)
 	go func() {
@@ -3293,10 +3293,10 @@ func TestTxnMixedDDLWatchConcurrentDMLNoDeadlockW6C4(t *testing.T) {
 
 	atBeforeDurableWait := make(chan struct{})
 	releaseBeforeDurableWait := make(chan struct{})
-	txDML.testBeforeNativeSeqBump = func() {
+	txDML.setTestBeforeNativeSeqBump(func() {
 		close(atBeforeDurableWait)
 		<-releaseBeforeDurableWait
-	}
+	})
 
 	dmlDone := make(chan error, 1)
 	go func() {
@@ -3552,7 +3552,7 @@ func TestTxnReserveStagedWritesLazyAfterReadW6C4(t *testing.T) {
 	tx.ReserveStagedWrites("lazy_col", 8192) // larger hint updates max
 
 	tx.mu.Lock()
-	st := tx.collections["lazy_col"]
+	st := tx.collectionState("lazy_col")
 	hint := tx.stagedWriteHints["lazy_col"]
 	writesNil := st != nil && st.writes == nil
 	rebasesNil := st != nil && st.rebases == nil
@@ -3815,7 +3815,7 @@ func TestTxnReserveStagedWritesTrackedReadDoesNotSpendHintW6C4(t *testing.T) {
 	}
 
 	tx.mu.Lock()
-	st := tx.collections["read_hint"]
+	st := tx.collectionState("read_hint")
 	writesNil := st != nil && st.writes == nil
 	baselineOK := st != nil && st.snapBaseline != nil && st.snapBaseline["k1"].existed
 	tx.mu.Unlock()

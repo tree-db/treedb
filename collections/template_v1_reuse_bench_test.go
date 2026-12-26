@@ -243,18 +243,18 @@ func TestTxnLockedReadCacheInvalidationRules(t *testing.T) {
 		t.Fatalf("GetInto k1 after RecordLockedReadDoc: found=%v got=%q err=%v", found, got, err)
 	}
 	tx.mu.Lock()
-	if _, ok := tx.collections["items"].lockedReadCache["k1"]; !ok {
+	if _, ok := tx.collectionState("items").lockedReadCache["k1"]; !ok {
 		tx.mu.Unlock()
 		t.Fatalf("expected k1 in lockedReadCache")
 	}
-	bytesBeforeRelock := tx.collections["items"].lockedReadCacheBytes
+	bytesBeforeRelock := tx.collectionState("items").lockedReadCacheBytes
 	tx.mu.Unlock()
 
 	// Identical re-lock recording must short-circuit without consuming extra arena bytes.
 	tx.RecordLockedReadDoc("items", []byte("k1"), doc1)
 	tx.RecordLockedReadDoc("items", []byte("k1"), doc1)
 	tx.mu.Lock()
-	if got := tx.collections["items"].lockedReadCacheBytes; got != bytesBeforeRelock {
+	if got := tx.collectionState("items").lockedReadCacheBytes; got != bytesBeforeRelock {
 		tx.mu.Unlock()
 		t.Fatalf("identical RecordLockedReadDoc grew lockedReadCacheBytes from %d to %d", bytesBeforeRelock, got)
 	}
@@ -263,7 +263,7 @@ func TestTxnLockedReadCacheInvalidationRules(t *testing.T) {
 	// 2. RestoreRowLock downgrade from Update -> Share MUST invalidate lockedReadCache!
 	tx.RestoreRowLock("items", []byte("k1"), RowLockModeShare, true)
 	tx.mu.Lock()
-	if _, ok := tx.collections["items"].lockedReadCache["k1"]; ok {
+	if _, ok := tx.collectionState("items").lockedReadCache["k1"]; ok {
 		tx.mu.Unlock()
 		t.Fatalf("expected k1 evicted from lockedReadCache after RestoreRowLock downgrade to Share")
 	}
@@ -272,7 +272,7 @@ func TestTxnLockedReadCacheInvalidationRules(t *testing.T) {
 	// RecordLockedReadDoc while holding only Share must be ignored.
 	tx.RecordLockedReadDoc("items", []byte("k1"), doc1)
 	tx.mu.Lock()
-	if _, ok := tx.collections["items"].lockedReadCache["k1"]; ok {
+	if _, ok := tx.collectionState("items").lockedReadCache["k1"]; ok {
 		tx.mu.Unlock()
 		t.Fatalf("RecordLockedReadDoc must not cache under RowLockModeShare")
 	}
@@ -300,11 +300,11 @@ func TestTxnLockedReadCacheInvalidationRules(t *testing.T) {
 		t.Fatalf("StageReadCommittedRebase: matched=%v changed=%v err=%v", matched, changed, err)
 	}
 	tx.mu.Lock()
-	if _, ok := tx.collections["items"].lockedReadCache["k1"]; ok {
+	if _, ok := tx.collectionState("items").lockedReadCache["k1"]; ok {
 		tx.mu.Unlock()
 		t.Fatalf("expected k1 evicted from lockedReadCache after StageReadCommittedRebase")
 	}
-	if _, ok := tx.collections["items"].lockedReadCache["k2"]; !ok {
+	if _, ok := tx.collectionState("items").lockedReadCache["k2"]; !ok {
 		tx.mu.Unlock()
 		t.Fatalf("expected k2 still in lockedReadCache before rollback")
 	}
@@ -315,7 +315,7 @@ func TestTxnLockedReadCacheInvalidationRules(t *testing.T) {
 		t.Fatalf("RollbackToSavepoint: %v", err)
 	}
 	tx.mu.Lock()
-	if len(tx.collections["items"].lockedReadCache) != 0 {
+	if len(tx.collectionState("items").lockedReadCache) != 0 {
 		tx.mu.Unlock()
 		t.Fatalf("expected lockedReadCache cleared on RollbackToSavepoint")
 	}
@@ -331,7 +331,7 @@ func TestTxnLockedReadCacheInvalidationRules(t *testing.T) {
 		t.Fatalf("StageAlterMeta: %v", err)
 	}
 	tx.mu.Lock()
-	if len(tx.collections["items"].lockedReadCache) != 0 {
+	if len(tx.collectionState("items").lockedReadCache) != 0 {
 		tx.mu.Unlock()
 		t.Fatalf("expected lockedReadCache cleared on StageAlterMeta")
 	}
@@ -390,7 +390,7 @@ func TestTxnLockedReadCacheInvalidationRules(t *testing.T) {
 		t.Fatalf("txDirect RefreshSnapshot after other-only commit: %v", err)
 	}
 	txDirect.mu.Lock()
-	if _, ok := txDirect.collections["items"].lockedReadCache["k2"]; !ok {
+	if _, ok := txDirect.collectionState("items").lockedReadCache["k2"]; !ok {
 		txDirect.mu.Unlock()
 		t.Fatalf("expected items/k2 to remain in lockedReadCache when only unrelated collection changed")
 	}

@@ -175,10 +175,10 @@ func TestTxnMVCCConcurrentDisjointAndConflictingCommits(t *testing.T) {
 			}
 			entered := make(chan struct{})
 			release := make(chan struct{})
-			pausedWriter.beforeNativeCommit = func() {
+			pausedWriter.setBeforeNativeCommit(func() {
 				close(entered)
 				<-release
-			}
+			})
 			pausedDone := make(chan error, 1)
 			go func() {
 				pausedDone <- pausedWriter.Commit(ctx)
@@ -294,10 +294,10 @@ func TestTxnMVCCReadCommittedRefreshWaitsForInFlightAfterPriorConflict(t *testin
 			}
 			entered := make(chan struct{})
 			release := make(chan struct{})
-			w2.beforeNativeCommit = func() {
+			w2.setBeforeNativeCommit(func() {
 				close(entered)
 				<-release
-			}
+			})
 			w2Done := make(chan error, 1)
 			go func() {
 				w2Done <- w2.Commit(ctx)
@@ -382,10 +382,10 @@ func TestTxnMVCCReadSetABABetweenUnlockAndNativeBegin(t *testing.T) {
 
 			entered := make(chan struct{})
 			release := make(chan struct{})
-			txA.beforeNativeBegin = func() {
+			txA.setBeforeNativeBegin(func() {
 				close(entered)
 				<-release
-			}
+			})
 			aDone := make(chan error, 1)
 			go func() {
 				aDone <- txA.Commit(ctx)
@@ -511,10 +511,10 @@ func TestTxnMVCCLockKeyNoWaitAndSkipLockedOnInFlightWrite(t *testing.T) {
 			}
 			entered := make(chan struct{})
 			release := make(chan struct{})
-			writer.beforeNativeCommit = func() {
+			writer.setBeforeNativeCommit(func() {
 				close(entered)
 				<-release
-			}
+			})
 			wDone := make(chan error, 1)
 			go func() {
 				wDone <- writer.Commit(ctx)

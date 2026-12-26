@@ -1833,16 +1833,16 @@ func (t *txnRowLockTable) restoreMode(tx *Transaction, key txnKeyID, prev RowLoc
 	}
 }
 
-func (t *txnRowLockTable) releaseOne(tx *Transaction, key txnKeyID) {
+func (t *txnRowLockTable) releaseOne(tx *Transaction, key txnKeyID) (retained bool) {
 	s := &t.shards[txnRowLockShardIndex(key)]
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.locks == nil {
-		return
+		return false
 	}
 	entry := s.locks[key]
 	if entry == nil {
-		return
+		return false
 	}
 	if entry.holders == nil {
 		if entry.owner == tx {
@@ -1850,13 +1850,14 @@ func (t *txnRowLockTable) releaseOne(tx *Transaction, key txnKeyID) {
 			if entry.waitHead == nil {
 				delete(s.locks, key)
 				putTxnRowLockEntry(entry)
-				return
+				return false
 			}
 			entry.owner = nil
 			entry.ownerMode = RowLockModeNone
 			entry.wakeWaitHeadLocked()
+			return true
 		}
-		return
+		return true
 	}
 	if _, ok := entry.holders[tx]; ok {
 		delete(entry.holders, tx)
@@ -1866,13 +1867,16 @@ func (t *txnRowLockTable) releaseOne(tx *Transaction, key txnKeyID) {
 		t.pruneWaiterHolderLocked(tx, key, RowLockModeNone)
 		if entry.waitHead != nil {
 			entry.wakeWaitHeadLocked()
-			return
+			return true
 		}
 		if entry.holders == nil {
 			delete(s.locks, key)
 			putTxnRowLockEntry(entry)
+			return false
 		}
+		return true
 	}
+	return true
 }
 
 func (t *txnRowLockTable) resetIdleOversized() {
@@ -1934,10 +1938,13 @@ func (t *txnRowLockTable) wakeAllAndClear() {
 	t.waitMu.Unlock()
 }
 
-func (t *txnRowLockTable) releaseAll(tx *Transaction, keys map[txnKeyID]RowLockMode) {
+func (t *txnRowLockTable) releaseAll(tx *Transaction, keys map[txnKeyID]RowLockMode) (retained bool) {
 	for key := range keys {
-		t.releaseOne(tx, key)
+		if t.releaseOne(tx, key) {
+			retained = true
+		}
 	}
+	return retained
 }
 
 func (t *txnRowLockTable) totalLocks() int {
@@ -2695,52 +2702,309 @@ type txnSavepoint struct {
 	collections map[string]txnSavepointCollection
 }
 
-// Transaction is a single-node COW MVCC multi-document, multi-collection ACID
-// transaction with snapshot isolation, read-your-own-writes, optimistic
-// write-conflict detection, and atomic all-or-nothing commit.
-type Transaction struct {
-	mu                      sync.Mutex
-	manager                 *CollectionManager
-	opts                    TransactionOptions
-	startSeq                uint64
-	snap                    *backenddb.Snapshot             // shared DB snapshot for legacy mode
-	nativeCapture           backenddb.NativeSemanticCapture // shared complete-cut capture for nativeJSON mode
-	collections             map[string]*txnCollectionState
-	stagedWriteHints        map[string]int
+// nativeCutInPlaceRefresher is an optional interface implemented by
+// NativeSemanticCapture implementations that support revertible 3-step
+// in-place cut refreshes for READ COMMITTED RefreshSnapshot without allocating
+// a new capture object.
+type nativeCutInPlaceRefresher interface {
+	BeginRefreshNativeCut() error
+	CommitRefreshNativeCut()
+	AbortRefreshNativeCut()
+}
+
+// txnColdState holds rare and test-only Transaction fields allocated lazily
+// under tx.mu so common short-lived transactions avoid paying their struct size.
+type txnColdState struct {
 	savepoints              []txnSavepoint
-	rowLocks                map[txnKeyID]RowLockMode
-	rowLockCounts           map[string]int
-	hasRowLocks             bool
-	rowLocksOversized       bool
-	rowLockCountsOversized  bool
-	borrowedMatMu           sync.Mutex // leaf lock (lock order: tx.mu -> borrowedMatMu -> mat.mu -> nativeRead.mu)
-	borrowedMatCapture      backenddb.NativeSemanticCapture
-	borrowedMatClosed       bool
-	borrowedMatInline       StoredDocumentJSONMaterializer
-	borrowedMatInlineUsed   bool
-	borrowedMatInlineBuf    [2]*StoredDocumentJSONMaterializer
-	borrowedMaterializers   []*StoredDocumentJSONMaterializer
-	docCloneInline          [txnDocCloneSlabInlineBytes]byte
-	docCloneSlab            []byte
-	docCloneSlabOff         int
-	rowLockKeyInline        [txnRowLockKeyInlineBytes]byte
-	rowLockKeySlab          []byte
-	rowLockKeyOff           int
-	elrDepTicket            uint64
-	rebaseSetSeq            uint64
-	forceFullRefresh        bool
-	closed                  bool
-	closeCh                 chan struct{}
 	noopRebaseKeys          map[txnKeyID]struct{}
+	closeCh                 chan struct{}
 	beforeNativeBegin       func()
 	beforeNativeCommit      func()
 	testBeforeNativeSeqBump func()
 	testWrapNativeCore      func(backenddb.NativeConditionalTxn) backenddb.NativeConditionalTxn
 	testCommitWriteErr      error
 	testBeforeELRWait       func()
-	rowLockTable            *txnRowLockTable
-	commitState             *txnCommitShardTable
-	inFlightSlot            txnInFlightSlot
+}
+
+// txnHotScratch holds tx.mu-guarded scratch buffers pooled across transactions.
+// It is lazily acquired on first use and safely zeroed and returned at the end
+// of closeLockedWithCleanups strictly after all collection state maps, slabs,
+// and row-lock references have been drained (and never returned if any external
+// row-lock table entry retained a key backed by rowLockKeyInline/docCloneInline).
+type txnHotScratch struct {
+	docCloneInline   [txnDocCloneSlabInlineBytes]byte
+	rowLockKeyInline [txnRowLockKeyInlineBytes]byte
+	readBuf          [512]byte
+	docIDBuf         [64]byte
+}
+
+var txnHotScratchPool = sync.Pool{
+	New: func() any { return new(txnHotScratch) },
+}
+
+// Transaction is a single-node COW MVCC multi-document, multi-collection ACID
+// transaction with snapshot isolation, read-your-own-writes, optimistic
+// write-conflict detection, and atomic all-or-nothing commit.
+type Transaction struct {
+	mu                     sync.Mutex
+	borrowedMatMu          sync.Mutex // leaf lock (lock order: tx.mu -> borrowedMatMu -> mat.mu -> nativeRead.mu)
+	manager                *CollectionManager
+	startSeq               uint64
+	elrDepTicket           uint64
+	rebaseSetSeq           uint64
+	snap                   *backenddb.Snapshot             // shared DB snapshot for legacy mode
+	nativeCapture          backenddb.NativeSemanticCapture // shared complete-cut capture for nativeJSON mode
+	borrowedMatCapture     backenddb.NativeSemanticCapture
+	colInline              [2]*txnCollectionState
+	collections            map[string]*txnCollectionState
+	stagedWriteHints       map[string]int
+	rowLocks               map[txnKeyID]RowLockMode
+	rowLockCounts          map[string]int
+	borrowedMatInlineBuf   [2]*StoredDocumentJSONMaterializer
+	borrowedMaterializers  []*StoredDocumentJSONMaterializer
+	hotScratch             *txnHotScratch
+	docCloneSlab           []byte
+	docCloneSlabOff        int
+	rowLockKeySlab         []byte
+	rowLockKeyOff          int
+	cold                   *txnColdState
+	rowLockTable           *txnRowLockTable
+	commitState            *txnCommitShardTable
+	inFlightSlot           txnInFlightSlot
+	opts                   TransactionOptions
+	colInlineCount         uint8
+	hasRowLocks            bool
+	rowLocksOversized      bool
+	rowLockCountsOversized bool
+	borrowedMatClosed      bool
+	forceFullRefresh       bool
+	closed                 bool
+	hotScratchRetained     bool
+}
+
+func (tx *Transaction) ensureColdLocked() *txnColdState {
+	if tx.cold == nil {
+		tx.cold = &txnColdState{}
+	}
+	return tx.cold
+}
+
+func (tx *Transaction) ensureHotScratchLocked() *txnHotScratch {
+	if tx.hotScratch == nil {
+		tx.hotScratch = txnHotScratchPool.Get().(*txnHotScratch)
+	}
+	return tx.hotScratch
+}
+
+func (tx *Transaction) releaseOneRowLockLocked(tbl *txnRowLockTable, key txnKeyID) {
+	if tbl.releaseOne(tx, key) {
+		tx.hotScratchRetained = true
+	}
+}
+
+func (tx *Transaction) colCountLocked() int {
+	if tx.collections != nil {
+		return len(tx.collections)
+	}
+	return int(tx.colInlineCount)
+}
+
+func (tx *Transaction) lookupColLocked(name string) *txnCollectionState {
+	if tx.collections != nil {
+		return tx.collections[name]
+	}
+	for i := uint8(0); i < tx.colInlineCount; i++ {
+		if st := tx.colInline[i]; st != nil && st.name == name {
+			return st
+		}
+	}
+	return nil
+}
+
+func (tx *Transaction) setColLocked(name string, st *txnCollectionState) {
+	if tx.collections != nil {
+		tx.collections[name] = st
+		return
+	}
+	for i := uint8(0); i < tx.colInlineCount; i++ {
+		if tx.colInline[i] != nil && tx.colInline[i].name == name {
+			tx.colInline[i] = st
+			return
+		}
+	}
+	if int(tx.colInlineCount) < len(tx.colInline) {
+		tx.colInline[tx.colInlineCount] = st
+		tx.colInlineCount++
+		return
+	}
+	m := make(map[string]*txnCollectionState, 4)
+	for i := uint8(0); i < tx.colInlineCount; i++ {
+		if existing := tx.colInline[i]; existing != nil {
+			m[existing.name] = existing
+			tx.colInline[i] = nil
+		}
+	}
+	tx.colInlineCount = 0
+	m[name] = st
+	tx.collections = m
+}
+
+func (tx *Transaction) deleteColLocked(name string) {
+	if tx.collections != nil {
+		delete(tx.collections, name)
+		return
+	}
+	for i := uint8(0); i < tx.colInlineCount; i++ {
+		if tx.colInline[i] != nil && tx.colInline[i].name == name {
+			last := tx.colInlineCount - 1
+			if i != last {
+				tx.colInline[i] = tx.colInline[last]
+			}
+			tx.colInline[last] = nil
+			tx.colInlineCount = last
+			return
+		}
+	}
+}
+
+func (tx *Transaction) forEachColLocked(fn func(name string, st *txnCollectionState) bool) {
+	if tx.collections != nil {
+		for name, st := range tx.collections {
+			if !fn(name, st) {
+				return
+			}
+		}
+		return
+	}
+	for i := uint8(0); i < tx.colInlineCount; i++ {
+		if st := tx.colInline[i]; st != nil {
+			if !fn(st.name, st) {
+				return
+			}
+		}
+	}
+}
+
+func (tx *Transaction) retainColsLocked(keep func(name string, st *txnCollectionState) bool) {
+	if tx.collections != nil {
+		for name, st := range tx.collections {
+			if !keep(name, st) {
+				delete(tx.collections, name)
+			}
+		}
+		return
+	}
+	writeIdx := uint8(0)
+	for i := uint8(0); i < tx.colInlineCount; i++ {
+		st := tx.colInline[i]
+		tx.colInline[i] = nil
+		if st != nil && keep(st.name, st) {
+			tx.colInline[writeIdx] = st
+			writeIdx++
+		}
+	}
+	tx.colInlineCount = writeIdx
+}
+
+func (tx *Transaction) clearColsAndDrainLocked(cleanups *[]func(), closeErr *error) {
+	if tx.collections != nil {
+		for name, st := range tx.collections {
+			*cleanups = st.drainAndClearRebaseBatchesLocked(*cleanups)
+			if st.view != nil {
+				*closeErr = errors.Join(*closeErr, st.view.releasePooled())
+				st.view = nil
+			}
+			delete(tx.collections, name)
+			putTxnCollectionState(st)
+		}
+		tx.collections = nil
+		return
+	}
+	for i := uint8(0); i < tx.colInlineCount; i++ {
+		st := tx.colInline[i]
+		tx.colInline[i] = nil
+		if st == nil {
+			continue
+		}
+		*cleanups = st.drainAndClearRebaseBatchesLocked(*cleanups)
+		if st.view != nil {
+			*closeErr = errors.Join(*closeErr, st.view.releasePooled())
+			st.view = nil
+		}
+		putTxnCollectionState(st)
+	}
+	tx.colInlineCount = 0
+}
+
+// Internal test helpers for inspecting collection state and installing commit hooks.
+func (tx *Transaction) collectionState(name string) *txnCollectionState {
+	return tx.lookupColLocked(name)
+}
+
+func (tx *Transaction) setBeforeNativeBegin(fn func()) {
+	tx.mu.Lock()
+	tx.ensureColdLocked().beforeNativeBegin = fn
+	tx.mu.Unlock()
+}
+
+func (tx *Transaction) setBeforeNativeCommit(fn func()) {
+	tx.mu.Lock()
+	tx.ensureColdLocked().beforeNativeCommit = fn
+	tx.mu.Unlock()
+}
+
+func (tx *Transaction) setTestBeforeNativeSeqBump(fn func()) {
+	tx.mu.Lock()
+	tx.ensureColdLocked().testBeforeNativeSeqBump = fn
+	tx.mu.Unlock()
+}
+
+func (tx *Transaction) setTestWrapNativeCore(fn func(backenddb.NativeConditionalTxn) backenddb.NativeConditionalTxn) {
+	tx.mu.Lock()
+	tx.ensureColdLocked().testWrapNativeCore = fn
+	tx.mu.Unlock()
+}
+
+func (tx *Transaction) setTestCommitWriteErr(err error) {
+	tx.mu.Lock()
+	tx.ensureColdLocked().testCommitWriteErr = err
+	tx.mu.Unlock()
+}
+
+func (tx *Transaction) setTestBeforeELRWait(fn func()) {
+	tx.mu.Lock()
+	tx.ensureColdLocked().testBeforeELRWait = fn
+	tx.mu.Unlock()
+}
+
+func (tx *Transaction) isNoopRebaseKeyLocked(k txnKeyID) bool {
+	if tx.cold == nil || len(tx.cold.noopRebaseKeys) == 0 {
+		return false
+	}
+	_, skip := tx.cold.noopRebaseKeys[k]
+	return skip
+}
+
+func (tx *Transaction) clearNoopRebaseKeysLocked() {
+	if tx.cold != nil {
+		tx.cold.noopRebaseKeys = nil
+	}
+}
+
+func (tx *Transaction) markNoopRebaseKeyLocked(k txnKeyID) {
+	cold := tx.ensureColdLocked()
+	if cold.noopRebaseKeys == nil {
+		cold.noopRebaseKeys = make(map[txnKeyID]struct{}, 4)
+	}
+	cold.noopRebaseKeys[k] = struct{}{}
+}
+
+func (tx *Transaction) ensureCloseChLocked() <-chan struct{} {
+	cold := tx.ensureColdLocked()
+	if cold.closeCh == nil {
+		cold.closeCh = make(chan struct{})
+	}
+	return cold.closeCh
 }
 
 func (tx *Transaction) getRowLockTable() *txnRowLockTable {
@@ -2760,8 +3024,8 @@ func (tx *Transaction) cloneDocBytesLocked(doc []byte) []byte {
 	if tx == nil || n > txnDocCloneSlabMaxItem {
 		return cloneTxnDocumentBytes(doc)
 	}
-	if tx.docCloneSlab == nil && n <= len(tx.docCloneInline) {
-		tx.docCloneSlab = tx.docCloneInline[:]
+	if tx.docCloneSlab == nil && n <= txnDocCloneSlabInlineBytes {
+		tx.docCloneSlab = tx.ensureHotScratchLocked().docCloneInline[:]
 		tx.docCloneSlabOff = 0
 	}
 	if len(tx.docCloneSlab)-tx.docCloneSlabOff < n {
@@ -2794,8 +3058,8 @@ func (tx *Transaction) internRowLockKeyLocked(id []byte) string {
 	if tx == nil || n > txnRowLockKeySlabMaxItem {
 		return string(id)
 	}
-	if tx.rowLockKeySlab == nil && n <= len(tx.rowLockKeyInline) {
-		tx.rowLockKeySlab = tx.rowLockKeyInline[:]
+	if tx.rowLockKeySlab == nil && n <= txnRowLockKeyInlineBytes {
+		tx.rowLockKeySlab = tx.ensureHotScratchLocked().rowLockKeyInline[:]
 		tx.rowLockKeyOff = 0
 	}
 	if len(tx.rowLockKeySlab)-tx.rowLockKeyOff < n {
@@ -2947,18 +3211,13 @@ func (tx *Transaction) NewStoredDocumentJSONMaterializer(col *Collection) (*Stor
 	}
 	format := normalizedDocumentFormat(read.meta.Options.DocumentFormat)
 	if format == DocumentFormatTemplateV1 {
-		var mat *StoredDocumentJSONMaterializer
-		if !tx.borrowedMatInlineUsed {
-			tx.borrowedMatInlineUsed = true
-			mat = &tx.borrowedMatInline
-		} else {
-			mat = &StoredDocumentJSONMaterializer{}
+		mat := &StoredDocumentJSONMaterializer{
+			documentFormat:   format,
+			nativeRead:       read,
+			ownsNativeRead:   true,
+			nativeReadPooled: true,
+			borrowedTx:       tx,
 		}
-		mat.documentFormat = format
-		mat.nativeRead = read
-		mat.ownsNativeRead = true
-		mat.nativeReadPooled = true
-		mat.borrowedTx = tx
 		tx.registerBorrowedMaterializerLocked(mat)
 		tx.borrowedMatMu.Unlock()
 		return mat, nil
@@ -3256,6 +3515,8 @@ func (tx *Transaction) refreshSnapshotLocked() error {
 	var (
 		newSnap          *backenddb.Snapshot
 		newNativeCapture backenddb.NativeSemanticCapture
+		inPlaceRefresher nativeCutInPlaceRefresher
+		inPlaceRefreshed bool
 	)
 	if m.nativeJSON != nil {
 		if m.nativeJSON.db == nil {
@@ -3263,12 +3524,37 @@ func (tx *Transaction) refreshSnapshotLocked() error {
 			m.txnCommitMu.RUnlock()
 			return backenddb.ErrClosed
 		}
-		var err error
-		newNativeCapture, err = m.nativeJSON.db.CaptureNativeSemanticState()
-		cs.nativeSeqFence.RUnlock()
-		if err != nil {
-			m.txnCommitMu.RUnlock()
-			return err
+		if tx.nativeCapture != nil {
+			if r, ok := tx.nativeCapture.(nativeCutInPlaceRefresher); ok {
+				tx.borrowedMatMu.Lock()
+				if len(tx.borrowedMaterializers) == 0 {
+					// Detach borrowedMatCapture while mutating tx.nativeCapture
+					// in place so no concurrent NewStoredDocumentJSONMaterializer
+					// call can observe a half-refreshed capture.
+					tx.borrowedMatCapture = nil
+					inPlaceRefresher = r
+				}
+				tx.borrowedMatMu.Unlock()
+			}
+		}
+		if inPlaceRefresher != nil {
+			if err := inPlaceRefresher.BeginRefreshNativeCut(); err != nil {
+				cs.nativeSeqFence.RUnlock()
+				m.txnCommitMu.RUnlock()
+				tx.setBorrowedMaterializerCaptureLocked(tx.nativeCapture)
+				return err
+			}
+			newNativeCapture = tx.nativeCapture
+			inPlaceRefreshed = true
+			cs.nativeSeqFence.RUnlock()
+		} else {
+			var err error
+			newNativeCapture, err = m.nativeJSON.db.CaptureNativeSemanticState()
+			cs.nativeSeqFence.RUnlock()
+			if err != nil {
+				m.txnCommitMu.RUnlock()
+				return err
+			}
 		}
 	} else if m.db != nil {
 		newSnap = m.db.AcquireSnapshot()
@@ -3290,7 +3576,7 @@ func (tx *Transaction) refreshSnapshotLocked() error {
 	}
 	var rebuiltBuf [4]refreshedView
 	var rebuilt []refreshedView
-	if n := len(tx.collections); n <= len(rebuiltBuf) {
+	if n := tx.colCountLocked(); n <= len(rebuiltBuf) {
 		rebuilt = rebuiltBuf[:0]
 	} else {
 		rebuilt = make([]refreshedView, 0, n)
@@ -3302,7 +3588,10 @@ func (tx *Transaction) refreshSnapshotLocked() error {
 				rebuilt[i].view = nil
 			}
 		}
-		if newNativeCapture != nil {
+		if inPlaceRefreshed {
+			inPlaceRefresher.AbortRefreshNativeCut()
+			tx.setBorrowedMaterializerCaptureLocked(tx.nativeCapture)
+		} else if newNativeCapture != nil {
 			_ = newNativeCapture.Close()
 		}
 		if newSnap != nil {
@@ -3310,11 +3599,12 @@ func (tx *Transaction) refreshSnapshotLocked() error {
 		}
 	}
 
-	for name, st := range tx.collections {
+	var rebuildErr error
+	tx.forEachColLocked(func(name string, st *txnCollectionState) bool {
 		// An uncommitted CREATE has no backing collection or snapshot view.
 		// Its schema and data live entirely in the transaction overlay.
 		if !st.existedInSnap && st.col == nil {
-			continue
+			return true
 		}
 		var (
 			view        *CollectionReadView
@@ -3326,8 +3616,8 @@ func (tx *Transaction) refreshSnapshotLocked() error {
 		if m.nativeJSON != nil {
 			view, err = st.col.openNativeReadViewFromCapturePooled(newNativeCapture)
 			if err != nil && !errors.Is(err, tree.ErrKeyNotFound) {
-				cleanupRebuilt()
-				return err
+				rebuildErr = err
+				return false
 			}
 			if errors.Is(err, tree.ErrKeyNotFound) {
 				view = nil
@@ -3342,8 +3632,8 @@ func (tx *Transaction) refreshSnapshotLocked() error {
 		} else {
 			catalog, catErr := st.col.catalogForSnapshot(newSnap)
 			if catErr != nil {
-				cleanupRebuilt()
-				return catErr
+				rebuildErr = catErr
+				return false
 			}
 			if catalog != nil {
 				view = newCollectionReadViewAtSnapshot(st.col, newSnap, catalog, false, mappedresource.ScopeCollectionReadView)
@@ -3354,8 +3644,8 @@ func (tx *Transaction) refreshSnapshotLocked() error {
 			if view != nil {
 				_ = view.releasePooled()
 			}
-			cleanupRebuilt()
-			return err
+			rebuildErr = err
+			return false
 		}
 		rebuilt = append(rebuilt, refreshedView{
 			name:        name,
@@ -3365,6 +3655,11 @@ func (tx *Transaction) refreshSnapshotLocked() error {
 			incarnation: incarnation,
 			docGen:      docGen,
 		})
+		return true
+	})
+	if rebuildErr != nil {
+		cleanupRebuilt()
+		return rebuildErr
 	}
 
 	var closeErr error
@@ -3414,15 +3709,20 @@ func (tx *Transaction) refreshSnapshotLocked() error {
 			delete(st.snapBaseline, docKey)
 		}
 	}
-	closeErr = errors.Join(closeErr, tx.closeBorrowedMaterializersAndDetachLocked(false))
-	if tx.nativeCapture != nil {
-		closeErr = errors.Join(closeErr, tx.nativeCapture.Close())
+	if inPlaceRefreshed {
+		inPlaceRefresher.CommitRefreshNativeCut()
+		tx.setBorrowedMaterializerCaptureLocked(tx.nativeCapture)
+	} else {
+		closeErr = errors.Join(closeErr, tx.closeBorrowedMaterializersAndDetachLocked(false))
+		if tx.nativeCapture != nil {
+			closeErr = errors.Join(closeErr, tx.nativeCapture.Close())
+		}
+		tx.nativeCapture = newNativeCapture
+		tx.setBorrowedMaterializerCaptureLocked(newNativeCapture)
 	}
 	if tx.snap != nil {
 		closeErr = errors.Join(closeErr, tx.snap.Close())
 	}
-	tx.nativeCapture = newNativeCapture
-	tx.setBorrowedMaterializerCaptureLocked(newNativeCapture)
 	tx.snap = newSnap
 	tx.startSeq = newSeq
 	tx.forceFullRefresh = false
@@ -3435,18 +3735,21 @@ func (tx *Transaction) refreshSnapshotLocked() error {
 
 func (tx *Transaction) recomputeActiveTxnSeqLocked() {
 	minTrackedSeq := tx.startSeq
-	for _, st := range tx.collections {
+	tx.forEachColLocked(func(_ string, st *txnCollectionState) bool {
 		for _, b := range st.snapBaseline {
 			if b.baseSeq < minTrackedSeq {
 				minTrackedSeq = b.baseSeq
 			}
 		}
-	}
-	for i := range tx.savepoints {
-		for _, sc := range tx.savepoints[i].collections {
-			for _, b := range sc.snapBaseline {
-				if b.baseSeq < minTrackedSeq {
-					minTrackedSeq = b.baseSeq
+		return true
+	})
+	if tx.cold != nil {
+		for i := range tx.cold.savepoints {
+			for _, sc := range tx.cold.savepoints[i].collections {
+				for _, b := range sc.snapBaseline {
+					if b.baseSeq < minTrackedSeq {
+						minTrackedSeq = b.baseSeq
+					}
 				}
 			}
 		}
@@ -3775,18 +4078,29 @@ func (tx *Transaction) InsertBatch(collectionName string, ids, documents [][]byt
 	if len(ids) == 0 {
 		return nil
 	}
-	seen := make(map[string]struct{}, len(ids))
+	var seen map[string]struct{}
+	if len(ids) > 4 {
+		seen = make(map[string]struct{}, len(ids))
+	}
 	remainingIDBytes := 0
 	remainingDocBytes := 0
 	for i, id := range ids {
 		if len(id) == 0 {
 			return errors.New("collections: document id cannot be empty")
 		}
-		key := unsafeStringFromBytes(id)
-		if _, dup := seen[key]; dup {
-			return ErrDocumentExists
+		if seen != nil {
+			key := unsafeStringFromBytes(id)
+			if _, dup := seen[key]; dup {
+				return ErrDocumentExists
+			}
+			seen[key] = struct{}{}
+		} else if i > 0 {
+			for j := 0; j < i; j++ {
+				if bytes.Equal(ids[j], id) {
+					return ErrDocumentExists
+				}
+			}
 		}
-		seen[key] = struct{}{}
 		if len(id) <= txnInsertBatchDocSlabMaxDocSize {
 			remainingIDBytes += len(id)
 		}
@@ -3800,6 +4114,7 @@ func (tx *Transaction) InsertBatch(collectionName string, ids, documents [][]byt
 		return err
 	}
 	trackReads := tx.shouldTrackReadsLocked()
+	readDst := tx.ensureHotScratchLocked().readBuf[:0]
 	// Pre-validate every key before mutating st.writes so a duplicate or
 	// existing-key failure leaves zero partial writes staged.
 	for _, id := range ids {
@@ -3817,7 +4132,7 @@ func (tx *Transaction) InsertBatch(collectionName string, ids, documents [][]byt
 				continue
 			}
 		}
-		_, found, err := tx.readFromViewLocked(st, id, nil)
+		_, found, err := tx.readFromViewLocked(st, id, readDst)
 		if err != nil {
 			return err
 		}
@@ -3839,7 +4154,9 @@ func (tx *Transaction) InsertBatch(collectionName string, ids, documents [][]byt
 	}
 	// Pack owned IDs and non-empty documents into bounded 64 KiB 3-index
 	// cap-clamped chunks so small batches use 1 chunk each while large batches
-	// bound retained memory per surviving row to <= 64 KiB.
+	// bound retained memory per surviving row to <= 64 KiB. For single-row
+	// inserts, reuse tx's pooled docCloneSlab directly for zero chunk allocs.
+	useCloneSlab := len(ids) == 1
 	var (
 		idChunk  []byte
 		docChunk []byte
@@ -3848,7 +4165,9 @@ func (tx *Transaction) InsertBatch(collectionName string, ids, documents [][]byt
 	)
 	for i, id := range ids {
 		var ownedID []byte
-		if len(id) <= txnInsertBatchDocSlabMaxDocSize {
+		if useCloneSlab {
+			ownedID = tx.cloneDocBytesLocked(id)
+		} else if len(id) <= txnInsertBatchDocSlabMaxDocSize {
 			if len(idChunk)-idOff < len(id) {
 				chunkSize := remainingIDBytes
 				if chunkSize > txnInsertBatchDocChunkBytes {
@@ -3876,6 +4195,8 @@ func (tx *Transaction) InsertBatch(collectionName string, ids, documents [][]byt
 		srcDoc := documents[i]
 		if len(srcDoc) == 0 {
 			ownedDoc = []byte{}
+		} else if useCloneSlab {
+			ownedDoc = tx.cloneDocBytesLocked(srcDoc)
 		} else if len(srcDoc) <= txnInsertBatchDocSlabMaxDocSize {
 			if len(docChunk)-docOff < len(srcDoc) {
 				chunkSize := remainingDocBytes
@@ -4311,19 +4632,20 @@ func (tx *Transaction) Update(collectionName string, id []byte, update func(curr
 	if update == nil {
 		return false, false, errors.New("collections: update callback is nil")
 	}
-	ownedID := append([]byte(nil), id...)
+	ownedID := tx.cloneDocBytesLocked(id)
+	ownedKey := unsafeStringFromBytes(ownedID)
 	st, err := tx.ensureCollectionLocked(collectionName)
 	if err != nil {
 		return false, false, err
 	}
 	if tx.shouldTrackReadsLocked() {
-		tx.recordReadLocked(st, ownedID)
+		tx.recordReadWithKeyLocked(st, ownedID, ownedKey)
 	}
 	var current []byte
 	var found bool
 	var foundInWrites bool
 	if st.writes != nil {
-		if w, ok := st.writes[string(ownedID)]; ok {
+		if w, ok := st.writes[ownedKey]; ok {
 			if w.op == txnOpDelete {
 				return false, false, nil
 			}
@@ -4333,13 +4655,15 @@ func (tx *Transaction) Update(collectionName string, id []byte, update func(curr
 		}
 	}
 	if !found {
-		current, found, err = tx.readFromViewLocked(st, ownedID, nil)
+		raw, ok, err := tx.readFromViewLocked(st, ownedID, tx.ensureHotScratchLocked().readBuf[:0])
 		if err != nil {
 			return false, false, err
 		}
-		if !found {
+		if !ok {
 			return false, false, nil
 		}
+		found = true
+		current = tx.cloneDocBytesLocked(raw)
 	}
 	priorDoc := tx.cloneDocBytesLocked(current)
 	replacement, changed, err := update(current)
@@ -4350,13 +4674,13 @@ func (tx *Transaction) Update(collectionName string, id []byte, update func(curr
 		return true, false, nil
 	}
 	if foundInWrites {
-		if err := tx.captureSnapshotBaselineLocked(st, ownedID); err != nil {
+		if err := tx.captureSnapshotBaselineWithKeyCapLocked(st, ownedID, ownedKey, tx.stagedWriteHintLocked(st.name, 8)); err != nil {
 			return true, false, err
 		}
 	} else {
-		tx.captureSnapshotBaselineWithDocLocked(st, string(ownedID), true, priorDoc)
+		tx.captureSnapshotBaselineWithDocLocked(st, ownedKey, true, priorDoc)
 	}
-	tx.stageWriteLocked(st, txnStagedWrite{
+	tx.stageWriteWithKeyLocked(st, ownedKey, txnStagedWrite{
 		op:            txnOpPut,
 		changeOp:      txnChangeOpUpdate,
 		docID:         ownedID,
@@ -4500,9 +4824,9 @@ func (tx *Transaction) stageReadCommittedRebase(
 	if hasPrev && len(prevWrite.docID) > 0 {
 		ownedID = prevWrite.docID
 	} else {
-		ownedID = append([]byte(nil), id...)
+		ownedID = tx.cloneDocBytesLocked(id)
 	}
-	docKey := string(ownedID)
+	docKey := unsafeStringFromBytes(ownedID)
 	if ordinary {
 		if !chg {
 			return true, false, nil
@@ -5339,7 +5663,7 @@ func (tx *Transaction) Delete(collectionName string, id []byte) (bool, error) {
 	}
 	tx.stageWriteLocked(st, txnStagedWrite{
 		op:    txnOpDelete,
-		docID: append([]byte(nil), id...),
+		docID: tx.cloneDocBytesLocked(id),
 	})
 	return true, nil
 }
@@ -5442,7 +5766,7 @@ func (tx *Transaction) LockKey(ctx context.Context, collectionName string, id []
 			conflict, waitCh := tx.checkKeyVersionConflictOrWaitFast(collectionName, key.docID, st)
 			if waitCh != nil {
 				if prev, existed := tx.rowLocks[key]; !existed {
-					tbl.releaseOne(tx, key)
+					tx.releaseOneRowLockLocked(tbl, key)
 				} else {
 					tbl.restoreMode(tx, key, prev)
 				}
@@ -5462,7 +5786,7 @@ func (tx *Transaction) LockKey(ctx context.Context, collectionName string, id []
 			}
 			if conflict {
 				if prev, existed := tx.rowLocks[key]; !existed {
-					tbl.releaseOne(tx, key)
+					tx.releaseOneRowLockLocked(tbl, key)
 				} else {
 					tbl.restoreMode(tx, key, prev)
 				}
@@ -5480,6 +5804,9 @@ func (tx *Transaction) LockKey(ctx context.Context, collectionName string, id []
 			tx.recordReadWithKeyLocked(st, id, key.docID)
 			tx.mu.Unlock()
 			return true, nil
+		}
+		if waitCh != nil {
+			tx.hotScratchRetained = true
 		}
 		tx.mu.Unlock()
 
@@ -5608,7 +5935,7 @@ func (tx *Transaction) LockKeyForReadCommittedRefresh(
 			conflict, waitCh := tx.checkKeyVersionConflictOrWaitFast(collectionName, key.docID, st)
 			if waitCh != nil {
 				if prev, existed := tx.rowLocks[key]; !existed {
-					tbl.releaseOne(tx, key)
+					tx.releaseOneRowLockLocked(tbl, key)
 				} else {
 					tbl.restoreMode(tx, key, prev)
 				}
@@ -5630,7 +5957,7 @@ func (tx *Transaction) LockKeyForReadCommittedRefresh(
 				_, hasStagedWrite := st.writes[key.docID]
 				if tx.opts.Isolation != IsolationReadCommitted || hasStagedWrite || st.stagedCreated || st.stagedDropped {
 					if prev, existed := tx.rowLocks[key]; !existed {
-						tbl.releaseOne(tx, key)
+						tx.releaseOneRowLockLocked(tbl, key)
 					} else {
 						tbl.restoreMode(tx, key, prev)
 					}
@@ -5644,7 +5971,7 @@ func (tx *Transaction) LockKeyForReadCommittedRefresh(
 				// intact in refreshSnapshotLocked.
 				if err := tx.refreshSnapshotLocked(); err != nil {
 					if prev, existed := tx.rowLocks[key]; !existed {
-						tbl.releaseOne(tx, key)
+						tx.releaseOneRowLockLocked(tbl, key)
 					} else {
 						tbl.restoreMode(tx, key, prev)
 					}
@@ -5654,7 +5981,7 @@ func (tx *Transaction) LockKeyForReadCommittedRefresh(
 				doc, found, readErr := tx.readFromViewUncachedLocked(st, id, nil)
 				if readErr != nil {
 					if prev, existed := tx.rowLocks[key]; !existed {
-						tbl.releaseOne(tx, key)
+						tx.releaseOneRowLockLocked(tbl, key)
 					} else {
 						tbl.restoreMode(tx, key, prev)
 					}
@@ -5678,7 +6005,7 @@ func (tx *Transaction) LockKeyForReadCommittedRefresh(
 					// Row was deleted before we acquired the lock; release any
 					// newly acquired lock (preserving any prior lock held by tx).
 					if prev, existed := tx.rowLocks[key]; !existed {
-						tbl.releaseOne(tx, key)
+						tx.releaseOneRowLockLocked(tbl, key)
 					} else {
 						tbl.restoreMode(tx, key, prev)
 					}
@@ -5713,6 +6040,9 @@ func (tx *Transaction) LockKeyForReadCommittedRefresh(
 			tx.mu.Unlock()
 			return true, nil, false, false, nil
 		}
+		if waitCh != nil {
+			tx.hotScratchRetained = true
+		}
 		tx.mu.Unlock()
 
 		if noWait {
@@ -5744,10 +6074,10 @@ func (tx *Transaction) RecordLockedReadDoc(collectionName string, id []byte, raw
 	}
 	tx.mu.Lock()
 	defer tx.mu.Unlock()
-	if tx.closed || tx.collections == nil || tx.rowLocks == nil {
+	if tx.closed || tx.rowLocks == nil {
 		return
 	}
-	st := tx.collections[collectionName]
+	st := tx.lookupColLocked(collectionName)
 	if st == nil || st.stagedCreated || st.stagedDropped || st.schemaAltered {
 		return
 	}
@@ -6023,7 +6353,7 @@ func (tx *Transaction) LockKeysForReadCommittedRefreshBatch(
 				conflict, conflictWaitCh := tx.checkKeyVersionConflictOrWaitFast(collectionName, docKey, st)
 				if conflictWaitCh != nil {
 					if !hadLock {
-						tbl.releaseOne(tx, key)
+						tx.releaseOneRowLockLocked(tbl, key)
 					} else {
 						tbl.restoreMode(tx, key, prevMode)
 					}
@@ -6057,7 +6387,7 @@ func (tx *Transaction) LockKeysForReadCommittedRefreshBatch(
 					_, hasStagedWrite := st.writes[docKey]
 					if tx.opts.Isolation != IsolationReadCommitted || hasStagedWrite || st.stagedCreated || st.stagedDropped {
 						if !hadLock {
-							tbl.releaseOne(tx, key)
+							tx.releaseOneRowLockLocked(tbl, key)
 						} else {
 							tbl.restoreMode(tx, key, prevMode)
 						}
@@ -6067,7 +6397,7 @@ func (tx *Transaction) LockKeysForReadCommittedRefreshBatch(
 					}
 					if rErr := tx.refreshSnapshotLocked(); rErr != nil {
 						if !hadLock {
-							tbl.releaseOne(tx, key)
+							tx.releaseOneRowLockLocked(tbl, key)
 						} else {
 							tbl.restoreMode(tx, key, prevMode)
 						}
@@ -6079,7 +6409,7 @@ func (tx *Transaction) LockKeysForReadCommittedRefreshBatch(
 					doc, found, readErr := tx.readFromViewUncachedLocked(st, id, readScratch)
 					if readErr != nil {
 						if !hadLock {
-							tbl.releaseOne(tx, key)
+							tx.releaseOneRowLockLocked(tbl, key)
 						} else {
 							tbl.restoreMode(tx, key, prevMode)
 						}
@@ -6103,7 +6433,7 @@ func (tx *Transaction) LockKeysForReadCommittedRefreshBatch(
 					if !found {
 						tx.deleteLockedReadCacheLocked(st, docKey)
 						if !hadLock {
-							tbl.releaseOne(tx, key)
+							tx.releaseOneRowLockLocked(tbl, key)
 						} else {
 							tbl.restoreMode(tx, key, prevMode)
 						}
@@ -6191,6 +6521,9 @@ func (tx *Transaction) LockKeysForReadCommittedRefreshBatch(
 				})
 				break
 			}
+			if waitCh != nil {
+				tx.hotScratchRetained = true
+			}
 			tx.mu.Unlock()
 			locked = false
 			waitTbl = tbl
@@ -6245,7 +6578,7 @@ func (tx *Transaction) restoreRowLockBatchLocked(collectionName string, entries 
 		return
 	}
 	tbl := tx.getRowLockTable()
-	st := tx.collections[collectionName]
+	st := tx.lookupColLocked(collectionName)
 	if st != nil {
 		if len(st.reads) > txnCollectionStatePoolMaxMapLen {
 			st.oversizedMaps |= txnStateOversizedReads
@@ -6268,7 +6601,7 @@ func (tx *Transaction) restoreRowLockBatchLocked(collectionName string, entries 
 		lookupKey := txnKeyID{collection: collectionName, docID: lookupDocID}
 		if !e.HadLock {
 			_, wasLocked := tx.rowLocks[lookupKey]
-			tbl.releaseOne(tx, lookupKey)
+			tx.releaseOneRowLockLocked(tbl, lookupKey)
 			delete(tx.rowLocks, lookupKey)
 			if st != nil {
 				tx.deleteLockedReadCacheLocked(st, lookupDocID)
@@ -6320,17 +6653,17 @@ func (tx *Transaction) RestoreRowLock(collectionName string, id []byte, prevMode
 	tbl := tx.getRowLockTable()
 	if !existed {
 		_, wasLocked := tx.rowLocks[key]
-		tbl.releaseOne(tx, key)
+		tx.releaseOneRowLockLocked(tbl, key)
 		delete(tx.rowLocks, key)
 		tx.hasRowLocks = len(tx.rowLocks) > 0
-		if st := tx.collections[collectionName]; st != nil {
+		if st := tx.lookupColLocked(collectionName); st != nil {
 			tx.deleteLockedReadCacheLocked(st, key.docID)
 		}
 		if wasLocked && tx.decRowLockCountLocked(collectionName) {
 			tx.forceFullRefresh = true
 		}
 		if !tx.shouldTrackReadsLocked() {
-			if st := tx.collections[collectionName]; st != nil {
+			if st := tx.lookupColLocked(collectionName); st != nil {
 				_, hasStagedWrite := st.writes[key.docID]
 				if !hasStagedWrite {
 					if len(st.reads) > txnCollectionStatePoolMaxMapLen {
@@ -6362,7 +6695,7 @@ func (tx *Transaction) RestoreRowLock(collectionName string, id []byte, prevMode
 	tx.setRowLockLocked(key, prevMode)
 	tx.hasRowLocks = true
 	if prevMode != RowLockModeUpdate {
-		if st := tx.collections[collectionName]; st != nil {
+		if st := tx.lookupColLocked(collectionName); st != nil {
 			tx.deleteLockedReadCacheLocked(st, key.docID)
 		}
 	}
@@ -6493,15 +6826,16 @@ func (tx *Transaction) Validate(ctx context.Context) error {
 	}
 
 	hasAnyWrites := false
-	for _, st := range tx.collections {
+	tx.forEachColLocked(func(_ string, st *txnCollectionState) bool {
 		if st.stagedCreated || st.stagedDropped || st.schemaAltered {
-			continue
+			return true
 		}
 		if st.hasWrites && len(st.writes) > 0 {
 			hasAnyWrites = true
-			break
+			return false
 		}
-	}
+		return true
+	})
 	if !hasAnyWrites {
 		if tx.shouldValidateReadOnlyCommitLocked() && tx.hasAnyReadsLocked() {
 			m := tx.manager
@@ -6576,14 +6910,15 @@ func cloneTxnRebaseBatches(src []*txnRebaseBatchHandle) []*txnRebaseBatchHandle 
 }
 
 func (tx *Transaction) drainPendingRebaseBatchCleanupsLocked(dst []func()) []func() {
-	for _, st := range tx.collections {
+	tx.forEachColLocked(func(_ string, st *txnCollectionState) bool {
 		dst = st.drainRebaseBatchCleanupsLocked(dst)
-	}
+		return true
+	})
 	return dst
 }
 
 func (tx *Transaction) runRebaseAttemptReleasesLocked() {
-	for _, st := range tx.collections {
+	tx.forEachColLocked(func(_ string, st *txnCollectionState) bool {
 		for _, h := range st.rebaseBatches {
 			if h != nil && h.needsRelease {
 				h.needsRelease = false
@@ -6592,16 +6927,20 @@ func (tx *Transaction) runRebaseAttemptReleasesLocked() {
 				}
 			}
 		}
-	}
+		return true
+	})
 }
 
 func (tx *Transaction) hasRebasesLocked() bool {
-	for _, st := range tx.collections {
+	found := false
+	tx.forEachColLocked(func(_ string, st *txnCollectionState) bool {
 		if !st.stagedCreated && !st.stagedDropped && !st.schemaAltered && st.hasAnyRebases() {
-			return true
+			found = true
+			return false
 		}
-	}
-	return false
+		return true
+	})
+	return found
 }
 
 func (tx *Transaction) addRebaseCommitStats(fastPath, rebased uint64) {
@@ -6738,9 +7077,9 @@ func (tx *Transaction) acquireRebaseLocksForCommitLocked(ctx context.Context) er
 	for {
 		startRebaseSetSeq := tx.rebaseSetSeq
 		var keys []txnKeyID
-		for colName, st := range tx.collections {
+		tx.forEachColLocked(func(colName string, st *txnCollectionState) bool {
 			if st.stagedCreated || st.stagedDropped || st.schemaAltered || !st.hasAnyRebases() {
-				continue
+				return true
 			}
 			for docKey := range st.rebases {
 				k := txnKeyID{collection: colName, docID: docKey}
@@ -6761,7 +7100,8 @@ func (tx *Transaction) acquireRebaseLocksForCommitLocked(ctx context.Context) er
 					keys = append(keys, k)
 				}
 			}
-		}
+			return true
+		})
 		if len(keys) == 0 {
 			return nil
 		}
@@ -6776,17 +7116,17 @@ func (tx *Transaction) acquireRebaseLocksForCommitLocked(ctx context.Context) er
 			for i := len(acquired) - 1; i >= 0; i-- {
 				u := acquired[i]
 				if !u.existed {
-					tbl.releaseOne(tx, u.key)
+					tx.releaseOneRowLockLocked(tbl, u.key)
 					delete(tx.rowLocks, u.key)
 					tx.decRowLockCountLocked(u.key.collection)
-					if st := tx.collections[u.key.collection]; st != nil {
+					if st := tx.lookupColLocked(u.key.collection); st != nil {
 						tx.deleteLockedReadCacheLocked(st, u.key.docID)
 					}
 				} else {
 					tbl.restoreMode(tx, u.key, u.prev)
 					tx.rowLocks[u.key] = u.prev
 					if u.prev != RowLockModeUpdate {
-						if st := tx.collections[u.key.collection]; st != nil {
+						if st := tx.lookupColLocked(u.key.collection); st != nil {
 							tx.deleteLockedReadCacheLocked(st, u.key.docID)
 						}
 					}
@@ -6838,10 +7178,8 @@ func (tx *Transaction) acquireRebaseLocksForCommitLocked(ctx context.Context) er
 					break
 				}
 				waited = true
-				if tx.closeCh == nil {
-					tx.closeCh = make(chan struct{})
-				}
-				closeCh := tx.closeCh
+				tx.hotScratchRetained = true
+				closeCh := tx.ensureCloseChLocked()
 				tx.mu.Unlock()
 				var ctxErr error
 				var aborted bool
@@ -6903,12 +7241,12 @@ func (tx *Transaction) Savepoint(name string) error {
 	}
 
 	var spCols map[string]txnSavepointCollection
-	for colName, st := range tx.collections {
+	tx.forEachColLocked(func(colName string, st *txnCollectionState) bool {
 		if !st.hasWrites && len(st.writes) == 0 && !st.hasAnyRebases() && len(st.rebaseBatches) == 0 && !st.stagedCreated && !st.stagedDropped && !st.schemaAltered && !st.indexAltered {
-			continue
+			return true
 		}
 		if spCols == nil {
-			spCols = make(map[string]txnSavepointCollection, len(tx.collections))
+			spCols = make(map[string]txnSavepointCollection, tx.colCountLocked())
 		}
 		var spSnapBaseline map[string]txnSnapBaseline
 		if len(st.writes) > 0 && st.snapBaseline != nil {
@@ -6937,8 +7275,10 @@ func (tx *Transaction) Savepoint(name string) error {
 			indexAltered:       st.indexAltered,
 			existedInSnap:      st.existedInSnap,
 		}
-	}
-	tx.savepoints = append(tx.savepoints, txnSavepoint{
+		return true
+	})
+	cold := tx.ensureColdLocked()
+	cold.savepoints = append(cold.savepoints, txnSavepoint{
 		name:        name,
 		collections: spCols,
 	})
@@ -6967,9 +7307,13 @@ func (tx *Transaction) RollbackToSavepoint(name string) error {
 		return ErrTxnClosed
 	}
 
+	if tx.cold == nil {
+		return fmt.Errorf("%w: %q", ErrSavepointNotFound, name)
+	}
+	savepoints := tx.cold.savepoints
 	idx := -1
-	for i := len(tx.savepoints) - 1; i >= 0; i-- {
-		if tx.savepoints[i].name == name {
+	for i := len(savepoints) - 1; i >= 0; i-- {
+		if savepoints[i].name == name {
 			idx = i
 			break
 		}
@@ -6978,8 +7322,8 @@ func (tx *Transaction) RollbackToSavepoint(name string) error {
 		return fmt.Errorf("%w: %q", ErrSavepointNotFound, name)
 	}
 
-	sp := tx.savepoints[idx]
-	for colName, st := range tx.collections {
+	sp := savepoints[idx]
+	tx.retainColsLocked(func(colName string, st *txnCollectionState) bool {
 		tx.clearLockedReadCacheLocked(st)
 		if saved, ok := sp.collections[colName]; ok {
 			if len(st.rebaseBatches) > 0 {
@@ -7052,20 +7396,20 @@ func (tx *Transaction) RollbackToSavepoint(name string) error {
 			st.schemaAltered = saved.schemaAltered
 			st.indexAltered = saved.indexAltered
 			st.existedInSnap = saved.existedInSnap
+			return true
 		} else if !st.existedInSnap {
 			cleanups = st.drainAndClearRebaseBatchesLocked(cleanups)
 			if st.view != nil {
 				_ = st.view.releasePooled()
 				st.view = nil
 			}
-			delete(tx.collections, colName)
 			putTxnCollectionState(st)
+			return false
 		} else {
 			cleanups = st.drainAndClearRebaseBatchesLocked(cleanups)
 			if st.view == nil && st.nativeIncarnation == 0 && st.legacyDomain == nil {
-				delete(tx.collections, colName)
 				putTxnCollectionState(st)
-				continue
+				return false
 			}
 			st.writes = nil
 			st.rebases = nil
@@ -7076,10 +7420,11 @@ func (tx *Transaction) RollbackToSavepoint(name string) error {
 			st.schemaAltered = false
 			st.indexAltered = false
 			st.meta = st.origMeta
+			return true
 		}
-	}
+	})
 	// Discard nested savepoints created after the target, keeping target active.
-	tx.savepoints = tx.savepoints[:idx+1]
+	tx.cold.savepoints = savepoints[:idx+1]
 	// Force the next READ COMMITTED RefreshSnapshot to run a full refresh so
 	// stale write baselines are pruned and st.meta is reconciled with the view.
 	tx.forceFullRefresh = true
@@ -7104,9 +7449,13 @@ func (tx *Transaction) ReleaseSavepoint(name string) error {
 		return ErrTxnClosed
 	}
 
+	if tx.cold == nil {
+		return fmt.Errorf("%w: %q", ErrSavepointNotFound, name)
+	}
+	savepoints := tx.cold.savepoints
 	idx := -1
-	for i := len(tx.savepoints) - 1; i >= 0; i-- {
-		if tx.savepoints[i].name == name {
+	for i := len(savepoints) - 1; i >= 0; i-- {
+		if savepoints[i].name == name {
 			idx = i
 			break
 		}
@@ -7115,7 +7464,7 @@ func (tx *Transaction) ReleaseSavepoint(name string) error {
 		return fmt.Errorf("%w: %q", ErrSavepointNotFound, name)
 	}
 
-	tx.savepoints = tx.savepoints[:idx]
+	tx.cold.savepoints = savepoints[:idx]
 	tx.recomputeActiveTxnSeqLocked()
 	return nil
 }
@@ -7150,24 +7499,31 @@ func (tx *Transaction) commitWithCommandWALIntent(ctx context.Context, replayInt
 		return ErrTxnClosed
 	}
 	if replayIntent == nil && tx.manager != nil {
-		for name := range tx.collections {
+		rlsMissing := false
+		tx.forEachColLocked(func(name string, _ *txnCollectionState) bool {
 			if tx.manager.CollectionRLSPolicy(name).Enabled {
-				pendingCleanups, _ = tx.closeLockedWithCleanups(false, pendingCleanups)
-				return ErrRLSMissingPrincipal
+				rlsMissing = true
+				return false
 			}
+			return true
+		})
+		if rlsMissing {
+			pendingCleanups, _ = tx.closeLockedWithCleanups(false, pendingCleanups)
+			return ErrRLSMissingPrincipal
 		}
 	}
 
 	hasAnyWrites := false
-	for _, st := range tx.collections {
+	tx.forEachColLocked(func(_ string, st *txnCollectionState) bool {
 		if st.stagedCreated || st.stagedDropped || st.schemaAltered {
-			continue
+			return true
 		}
 		if st.hasWrites && len(st.writes) > 0 {
 			hasAnyWrites = true
-			break
+			return false
 		}
-	}
+		return true
+	})
 
 	// Read-only or no-write transaction: check read-set if TrackReadSet, then
 	// close and wait for any observed ELR commit-dependency ticket outside all
@@ -7311,8 +7667,12 @@ func (tx *Transaction) commitWithCommandWALIntent(ctx context.Context, replayInt
 	forceKeepOldDoc := false
 	var err error
 	for attempt := 0; ; attempt++ {
+		var testCommitWriteErr error
+		if tx.cold != nil {
+			testCommitWriteErr = tx.cold.testCommitWriteErr
+		}
 		concurrentNative := false
-		if tx.testCommitWriteErr == nil && m.nativeJSON != nil && m.nativeJSON.db != nil && replayIntent == nil && !forceKeepOldDoc && !m.changeStreamEnabled() {
+		if testCommitWriteErr == nil && m.nativeJSON != nil && m.nativeJSON.db != nil && replayIntent == nil && !forceKeepOldDoc && !m.changeStreamEnabled() {
 			if nativePrep == nil {
 				nativePrep = tx.prepareNativeCommitLocked()
 			}
@@ -7342,8 +7702,8 @@ func (tx *Transaction) commitWithCommandWALIntent(ctx context.Context, replayInt
 		var refusal *nativeInsertProjectedRefusal
 		var rebaseWaitCh <-chan struct{}
 		var retryForOldDoc bool
-		if tx.testCommitWriteErr != nil {
-			published, err = false, tx.testCommitWriteErr
+		if testCommitWriteErr != nil {
+			published, err = false, testCommitWriteErr
 		} else if m.nativeJSON != nil {
 			if replayIntent != nil {
 				err = backenddb.ErrNativeSemanticUnsupported
@@ -7384,10 +7744,7 @@ func (tx *Transaction) commitWithCommandWALIntent(ctx context.Context, replayInt
 		if rebaseWaitCh != nil {
 			var attemptCleanupBuf [4]func()
 			attemptCleanups := tx.drainPendingRebaseBatchCleanupsLocked(attemptCleanupBuf[:0])
-			if tx.closeCh == nil {
-				tx.closeCh = make(chan struct{})
-			}
-			closeCh := tx.closeCh
+			closeCh := tx.ensureCloseChLocked()
 			unlockCommitMu()
 			unlockTxMu()
 			runAndClearCleanups(&attemptCleanups)
@@ -7462,13 +7819,17 @@ func (tx *Transaction) commitWithCommandWALIntent(ctx context.Context, replayInt
 				tx.elrDepTicket = depTicket
 			}
 		}
+		var beforeELRWait func()
+		if tx.cold != nil {
+			beforeELRWait = tx.cold.testBeforeELRWait
+		}
 		unlockCommitMu()
 		pendingCleanups, _ = tx.closeLockedWithCleanups(false, pendingCleanups)
 		unlockTxMu()
 		runAndClearCleanups(&pendingCleanups)
 		if depTicket != 0 {
-			if tx.testBeforeELRWait != nil {
-				tx.testBeforeELRWait()
+			if beforeELRWait != nil {
+				beforeELRWait()
 			}
 			if depErr, canceled := m.awaitELRTicketContext(ctx, depTicket); depErr != nil {
 				return resolveELRWaitError(err, depErr, canceled)
@@ -7539,27 +7900,20 @@ func (tx *Transaction) closeLockedWithCleanups(commitMuHeld bool, cleanups []fun
 		return cleanups, nil
 	}
 	tx.closed = true
-	if tx.closeCh != nil {
-		close(tx.closeCh)
-		tx.closeCh = nil
+	if tx.cold != nil && tx.cold.closeCh != nil {
+		close(tx.cold.closeCh)
+		tx.cold.closeCh = nil
 	}
 	var closeErr error
-	for name, st := range tx.collections {
-		cleanups = st.drainAndClearRebaseBatchesLocked(cleanups)
-		if st.view != nil {
-			closeErr = errors.Join(closeErr, st.view.releasePooled())
-			st.view = nil
-		}
-		delete(tx.collections, name)
-		putTxnCollectionState(st)
-	}
-	tx.collections = nil
+	// Drain and clear ALL collection states (inline + map), savepoints,
+	// borrowed materializers, and row locks BEFORE zeroing and returning
+	// tx.hotScratch to txnHotScratchPool.
+	tx.clearColsAndDrainLocked(&cleanups, &closeErr)
 	tx.stagedWriteHints = nil
-	tx.savepoints = nil
-	tx.docCloneSlab = nil
-	tx.docCloneSlabOff = 0
-	tx.rowLockKeySlab = nil
-	tx.rowLockKeyOff = 0
+	if tx.cold != nil {
+		tx.cold.savepoints = nil
+		tx.cold.noopRebaseKeys = nil
+	}
 	closeErr = errors.Join(closeErr, tx.closeBorrowedMaterializersAndDetachLocked(true))
 	if tx.nativeCapture != nil {
 		closeErr = errors.Join(closeErr, tx.nativeCapture.Close())
@@ -7591,16 +7945,31 @@ func (tx *Transaction) closeLockedWithCleanups(commitMuHeld bool, cleanups []fun
 				cs.pruneStaleIncremental(0, newMin)
 			}
 		}
+	} else {
+		tx.releaseRowLocksLocked()
 	}
 	tx.rowLockTable = nil
 	tx.commitState = nil
+	tx.docCloneSlab = nil
+	tx.docCloneSlabOff = 0
+	tx.rowLockKeySlab = nil
+	tx.rowLockKeyOff = 0
+	if hs := tx.hotScratch; hs != nil {
+		tx.hotScratch = nil
+		if !tx.hotScratchRetained {
+			*hs = txnHotScratch{}
+			txnHotScratchPool.Put(hs)
+		}
+	}
+	tx.hotScratchRetained = false
 	return cleanups, closeErr
 }
 
 func (tx *Transaction) releaseRowLocksLocked() {
-	for _, st := range tx.collections {
+	tx.forEachColLocked(func(_ string, st *txnCollectionState) bool {
 		tx.clearLockedReadCacheLocked(st)
-	}
+		return true
+	})
 	if tx.manager == nil {
 		if tx.rowLocks != nil {
 			m := tx.rowLocks
@@ -7630,7 +7999,9 @@ func (tx *Transaction) releaseRowLocksLocked() {
 		}
 		if tbl != nil {
 			tbl.clearWait(tx)
-			tbl.releaseAll(tx, tx.rowLocks)
+			if tbl.releaseAll(tx, tx.rowLocks) {
+				tx.hotScratchRetained = true
+			}
 		}
 	} else {
 		tbl := tx.rowLockTable
@@ -7666,13 +8037,11 @@ func (tx *Transaction) ensureCollectionLocked(name string) (*txnCollectionState,
 	if tx.manager != nil && tx.manager.CollectionRLSPolicy(name).Enabled {
 		return nil, ErrRLSMissingPrincipal
 	}
-	if tx.collections != nil {
-		if st, ok := tx.collections[name]; ok {
-			if st.stagedDropped {
-				return nil, ErrCollectionNotFound
-			}
-			return st, nil
+	if st := tx.lookupColLocked(name); st != nil {
+		if st.stagedDropped {
+			return nil, ErrCollectionNotFound
 		}
+		return st, nil
 	}
 	col, err := tx.manager.OpenCollectionShared(name)
 	if err != nil {
@@ -7773,10 +8142,7 @@ func (tx *Transaction) ensureCollectionLocked(name string) (*txnCollectionState,
 	st.nativeDocGen = nativeDocGen
 	st.legacyDomain = legacyDomain
 	st.existedInSnap = true
-	if tx.collections == nil {
-		tx.collections = make(map[string]*txnCollectionState, 4)
-	}
-	tx.collections[name] = st
+	tx.setColLocked(name, st)
 	return st, nil
 }
 
@@ -7865,11 +8231,11 @@ func (tx *Transaction) scanViewLocked(st *txnCollectionState, visit func(Documen
 
 func (tx *Transaction) keyExistsLocked(st *txnCollectionState, id []byte) (bool, error) {
 	if st.writes != nil {
-		if w, ok := st.writes[string(id)]; ok {
+		if w, ok := st.writes[unsafeStringFromBytes(id)]; ok {
 			return w.op == txnOpPut, nil
 		}
 	}
-	_, found, err := tx.readFromViewLocked(st, id, nil)
+	_, found, err := tx.readFromViewLocked(st, id, tx.ensureHotScratchLocked().readBuf[:0])
 	return found, err
 }
 
@@ -7911,9 +8277,13 @@ func (tx *Transaction) captureSnapshotBaselineWithKeyCapLocked(st *txnCollection
 			return nil
 		}
 	}
-	doc, found, err := tx.readFromViewLocked(st, id, nil)
+	raw, found, err := tx.readFromViewLocked(st, id, tx.ensureHotScratchLocked().readBuf[:0])
 	if err != nil {
 		return err
+	}
+	var doc []byte
+	if found {
+		doc = tx.cloneDocBytesLocked(raw)
 	}
 	tx.captureSnapshotBaselineWithDocCapLocked(st, key, found, doc, initCap)
 	return nil
@@ -7948,7 +8318,7 @@ func (tx *Transaction) recordReadLocked(st *txnCollectionState, id []byte) {
 }
 
 func (tx *Transaction) stageWriteLocked(st *txnCollectionState, w txnStagedWrite) {
-	tx.stageWriteWithKeyLocked(st, string(w.docID), w)
+	tx.stageWriteWithKeyLocked(st, unsafeStringFromBytes(w.docID), w)
 }
 
 func (tx *Transaction) stageWriteWithKeyLocked(st *txnCollectionState, key string, w txnStagedWrite) {
@@ -7988,30 +8358,39 @@ func (tx *Transaction) hasSerializableScanLocked() bool {
 	if tx.opts.Isolation != IsolationSerializable {
 		return false
 	}
-	for _, st := range tx.collections {
+	found := false
+	tx.forEachColLocked(func(_ string, st *txnCollectionState) bool {
 		if !st.stagedCreated && !st.stagedDropped && !st.schemaAltered && st.scanned {
-			return true
+			found = true
+			return false
 		}
-	}
-	return false
+		return true
+	})
+	return found
 }
 
 func (tx *Transaction) hasStagedDDLLocked() bool {
-	for _, st := range tx.collections {
+	found := false
+	tx.forEachColLocked(func(_ string, st *txnCollectionState) bool {
 		if st.stagedCreated || st.stagedDropped || st.schemaAltered || st.indexAltered {
-			return true
+			found = true
+			return false
 		}
-	}
-	return false
+		return true
+	})
+	return found
 }
 
 func (tx *Transaction) hasAnyReadsLocked() bool {
-	for _, st := range tx.collections {
+	found := false
+	tx.forEachColLocked(func(_ string, st *txnCollectionState) bool {
 		if len(st.reads) > 0 || (tx.opts.Isolation == IsolationSerializable && st.scanned) {
-			return true
+			found = true
+			return false
 		}
-	}
-	return false
+		return true
+	})
+	return found
 }
 
 func (tx *Transaction) checkCollectionVersionConflictLocked(colName string) bool {
@@ -8078,7 +8457,7 @@ func (tx *Transaction) checkKeyVersionConflictShardLocked(s *txnKeyVerShard, col
 
 func (tx *Transaction) checkKeyVersionConflictLocked(colName, docKey string) bool {
 	cs := tx.getCommitState()
-	baseSeq := tx.keyBaseSeqLocked(tx.collections[colName], docKey)
+	baseSeq := tx.keyBaseSeqLocked(tx.lookupColLocked(colName), docKey)
 	s := &cs.shards[txnKeyShardIndex(colName, docKey)]
 	s.mu.Lock()
 	conflict := tx.checkKeyVersionConflictShardLocked(s, colName, docKey, baseSeq)
@@ -8142,19 +8521,17 @@ func (tx *Transaction) recordCommittedKeysIntoLockedShards(cs *txnCommitShardTab
 	// so multi-key commits at a live-pinned global cap scan each shard at most
 	// once rather than O(keys * shards).
 	var crossScannedMask uint64
-	for colName, st := range tx.collections {
+	tx.forEachColLocked(func(colName string, st *txnCollectionState) bool {
 		if st.stagedCreated || st.stagedDropped || st.schemaAltered {
-			continue
+			return true
 		}
 		if !st.hasWrites || len(st.writes) == 0 {
-			continue
+			return true
 		}
 		for docKey := range st.writes {
 			k := txnKeyID{collection: colName, docID: docKey}
-			if len(tx.noopRebaseKeys) > 0 {
-				if _, skip := tx.noopRebaseKeys[k]; skip {
-					continue
-				}
+			if tx.isNoopRebaseKeyLocked(k) {
+				continue
 			}
 			shardIdx := txnKeyShardIndex(colName, docKey)
 			s := &cs.shards[shardIdx]
@@ -8245,7 +8622,8 @@ func (tx *Transaction) recordCommittedKeysIntoLockedShards(cs *txnCommitShardTab
 				s.peakEntries = n
 			}
 		}
-	}
+		return true
+	})
 }
 
 func (tx *Transaction) recordCommittedCollectionsLocked(cs *txnCommitShardTable, newSeq uint64) {
@@ -8269,21 +8647,19 @@ func (tx *Transaction) recordCommittedCollectionsLocked(cs *txnCommitShardTable,
 		}
 	}
 	wroteCol := false
-	for colName, st := range tx.collections {
+	tx.forEachColLocked(func(colName string, st *txnCollectionState) bool {
 		if st.stagedCreated || st.stagedDropped || st.schemaAltered {
 			if newSeq > cs.collectionVer[colName] {
 				cs.collectionVer[colName] = newSeq
 			}
 			wroteCol = true
-			continue
+			return true
 		}
 		if st.hasWrites && len(st.writes) > 0 {
 			wroteAny := false
 			for docKey := range st.writes {
-				if len(tx.noopRebaseKeys) > 0 {
-					if _, skip := tx.noopRebaseKeys[txnKeyID{collection: colName, docID: docKey}]; skip {
-						continue
-					}
+				if tx.isNoopRebaseKeyLocked(txnKeyID{collection: colName, docID: docKey}) {
+					continue
 				}
 				wroteAny = true
 				break
@@ -8295,7 +8671,8 @@ func (tx *Transaction) recordCommittedCollectionsLocked(cs *txnCommitShardTable,
 				wroteCol = true
 			}
 		}
-	}
+		return true
+	})
 	if wroteCol {
 		cs.colVerDirty.Store(true)
 	}
@@ -8310,22 +8687,21 @@ func (tx *Transaction) recordCommittedKeysLocked(newSeq uint64) {
 	}
 	cs := tx.getCommitState()
 	var writeShardMask uint64
-	for colName, st := range tx.collections {
+	tx.forEachColLocked(func(colName string, st *txnCollectionState) bool {
 		if st.stagedCreated || st.stagedDropped || st.schemaAltered {
-			continue
+			return true
 		}
 		if !st.hasWrites || len(st.writes) == 0 {
-			continue
+			return true
 		}
 		for docKey := range st.writes {
-			if len(tx.noopRebaseKeys) > 0 {
-				if _, skip := tx.noopRebaseKeys[txnKeyID{collection: colName, docID: docKey}]; skip {
-					continue
-				}
+			if tx.isNoopRebaseKeyLocked(txnKeyID{collection: colName, docID: docKey}) {
+				continue
 			}
 			writeShardMask |= uint64(1) << uint(txnKeyShardIndex(colName, docKey))
 		}
-	}
+		return true
+	})
 	if writeShardMask != 0 {
 		cs.lockShardMask(writeShardMask)
 		tx.recordCommittedKeysIntoLockedShards(cs, writeShardMask, newSeq)
@@ -8344,21 +8720,28 @@ func (tx *Transaction) validateReadOnlyConflictsLocked() error {
 	if m.isClosing() {
 		return backenddb.ErrClosed
 	}
-	colNames := make([]string, 0, len(tx.collections))
-	for colName, st := range tx.collections {
+	colNames := make([]string, 0, tx.colCountLocked())
+	var conflictErr error
+	tx.forEachColLocked(func(colName string, st *txnCollectionState) bool {
 		checkScan := tx.opts.Isolation == IsolationSerializable && st.scanned
 		if len(st.reads) == 0 && !checkScan {
-			continue
+			return true
 		}
 		colNames = append(colNames, colName)
 		if checkScan && tx.checkCollectionVersionConflictLocked(colName) {
-			return ErrTxnConflict
+			conflictErr = ErrTxnConflict
+			return false
 		}
 		for docKey := range st.reads {
 			if tx.checkKeyVersionConflictLocked(colName, docKey) {
-				return ErrTxnConflict
+				conflictErr = ErrTxnConflict
+				return false
 			}
 		}
+		return true
+	})
+	if conflictErr != nil {
+		return conflictErr
 	}
 	if len(colNames) == 0 {
 		return nil
@@ -8377,7 +8760,7 @@ func (tx *Transaction) validateReadOnlyConflictsLocked() error {
 
 		for i := range ntx.bindings {
 			b := &ntx.bindings[i]
-			st := tx.collections[b.name]
+			st := tx.lookupColLocked(b.name)
 			if st == nil || st.nativeIncarnation == 0 || b.incarnation != st.nativeIncarnation {
 				return ErrTxnConflict
 			}
@@ -8387,12 +8770,11 @@ func (tx *Transaction) validateReadOnlyConflictsLocked() error {
 				}
 			}
 		}
-		var (
-			liveDocBuf []byte
-			docIDBuf   []byte
-		)
+		hs := tx.ensureHotScratchLocked()
+		liveDocBuf := hs.readBuf[:0]
+		docIDBuf := hs.docIDBuf[:0]
 		for _, colName := range colNames {
-			st := tx.collections[colName]
+			st := tx.lookupColLocked(colName)
 			for docKey := range st.reads {
 				docIDBuf = append(docIDBuf[:0], docKey...)
 				liveDoc, err := ntx.GetFromInto(colName, docIDBuf, liveDocBuf[:0])
@@ -8415,7 +8797,7 @@ func (tx *Transaction) validateReadOnlyConflictsLocked() error {
 	}
 
 	for _, colName := range colNames {
-		st := tx.collections[colName]
+		st := tx.lookupColLocked(colName)
 		domain := st.legacyDomain
 		if domain == nil || domain.dropped.Load() || m.existingWriteDomainForCollection(colName) != domain {
 			return ErrTxnConflict
@@ -8434,7 +8816,7 @@ func (tx *Transaction) validateReadOnlyConflictsLocked() error {
 	defer func() { _ = liveSnap.Close() }()
 
 	for _, colName := range colNames {
-		st := tx.collections[colName]
+		st := tx.lookupColLocked(colName)
 		domain := st.legacyDomain
 		if domain == nil || domain.dropped.Load() || m.existingWriteDomainForCollection(colName) != domain {
 			return ErrTxnConflict
@@ -8650,8 +9032,8 @@ func (p *txnNativeCommitPrep) beforeLogicalInstallHook() {
 func (p *txnNativeCommitPrep) afterLogicalInstallHook(installed bool) {
 	if installed {
 		p.hookLogicalInstalled = true
-		if p.hookTx.testBeforeNativeSeqBump != nil {
-			p.hookTx.testBeforeNativeSeqBump()
+		if p.hookTx.cold != nil && p.hookTx.cold.testBeforeNativeSeqBump != nil {
+			p.hookTx.cold.testBeforeNativeSeqBump()
 		}
 		if p.hookAssignedSeq == 0 {
 			p.hookAssignedSeq = p.hookManager.txnSeq.Add(1)
@@ -8678,8 +9060,8 @@ func (p *txnNativeCommitPrep) afterCommitNativeFallbackHook(installed bool) {
 				p.hookCS.nativeSeqFence.Lock()
 				p.hookSeqFenceLocked = true
 			}
-			if p.hookTx.testBeforeNativeSeqBump != nil {
-				p.hookTx.testBeforeNativeSeqBump()
+			if p.hookTx.cold != nil && p.hookTx.cold.testBeforeNativeSeqBump != nil {
+				p.hookTx.cold.testBeforeNativeSeqBump()
 			}
 			p.hookAssignedSeq = p.hookManager.txnSeq.Add(1)
 		}
@@ -8694,8 +9076,8 @@ func (p *txnNativeCommitPrep) beforeDurableWaitHook(installed bool) {
 	if p.hookConcurrentNative {
 		p.hookLogicalInstalled = true
 		if p.hookAssignedSeq == 0 {
-			if p.hookTx.testBeforeNativeSeqBump != nil {
-				p.hookTx.testBeforeNativeSeqBump()
+			if p.hookTx.cold != nil && p.hookTx.cold.testBeforeNativeSeqBump != nil {
+				p.hookTx.cold.testBeforeNativeSeqBump()
 			}
 			p.hookAssignedSeq = p.hookManager.txnSeq.Add(1)
 		}
@@ -8826,7 +9208,7 @@ func releaseNativeCommitPrep(prep *txnNativeCommitPrep) {
 
 func (tx *Transaction) prepareNativeCommitLocked() *txnNativeCommitPrep {
 	prep := getNativeCommitPrep()
-	nCols := len(tx.collections)
+	nCols := tx.colCountLocked()
 	if cap(prep.writeColNames) < nCols {
 		prep.writeColNames = make([]string, 0, nCols)
 	} else {
@@ -8840,9 +9222,9 @@ func (tx *Transaction) prepareNativeCommitLocked() *txnNativeCommitPrep {
 	prep.boundCols = nil
 
 	validateReads := tx.shouldValidateReadsLocked()
-	for name, st := range tx.collections {
+	tx.forEachColLocked(func(name string, st *txnCollectionState) bool {
 		if st.stagedCreated || st.stagedDropped || st.schemaAltered {
-			continue
+			return true
 		}
 		hasWrites := st.hasWrites && len(st.writes) > 0
 		if hasWrites {
@@ -8851,7 +9233,8 @@ func (tx *Transaction) prepareNativeCommitLocked() *txnNativeCommitPrep {
 		if hasWrites || (validateReads && (len(st.reads) > 0 || (tx.opts.Isolation == IsolationSerializable && st.scanned))) {
 			prep.boundColNames = append(prep.boundColNames, name)
 		}
-	}
+		return true
+	})
 	if len(prep.writeColNames) > 1 {
 		slices.Sort(prep.writeColNames)
 	}
@@ -8879,7 +9262,7 @@ func (tx *Transaction) prepareNativeCommitLocked() *txnNativeCommitPrep {
 	}
 
 	for _, colName := range prep.writeColNames {
-		st := tx.collections[colName]
+		st := tx.lookupColLocked(colName)
 		nWrites := len(st.writes)
 		clear(prep.sortedKeys)
 		if cap(prep.sortedKeys) < nWrites {
@@ -9026,9 +9409,9 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 	validateReads := tx.shouldValidateReadsLocked()
 
 	var shardMask uint64
-	for colName, st := range tx.collections {
+	tx.forEachColLocked(func(colName string, st *txnCollectionState) bool {
 		if st.stagedCreated || st.stagedDropped || st.schemaAltered {
-			continue
+			return true
 		}
 		for docKey := range st.writes {
 			shardMask |= uint64(1) << uint(txnKeyShardIndex(colName, docKey))
@@ -9038,13 +9421,18 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 				shardMask |= uint64(1) << uint(txnKeyShardIndex(colName, docKey))
 			}
 		}
-	}
+		return true
+	})
 
 	if shardMask != 0 {
 		cs.lockShardMask(shardMask)
-		for colName, st := range tx.collections {
+		var (
+			waitFlag    bool
+			conflictErr error
+		)
+		tx.forEachColLocked(func(colName string, st *txnCollectionState) bool {
 			if st.stagedCreated || st.stagedDropped || st.schemaAltered {
-				continue
+				return true
 			}
 			for docKey, w := range st.writes {
 				isRebase := w.rebaseBatch != nil
@@ -9054,8 +9442,9 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 				s := &cs.shards[txnKeyShardIndex(colName, docKey)]
 				baseSeq := tx.keyBaseSeqLocked(st, docKey)
 				if wait, err := tx.checkKeyConflictOrRebaseWaitShardLocked(s, colName, docKey, baseSeq, isRebase, rebaseWaitCh); wait || err != nil {
-					cs.unlockShardMask(shardMask)
-					return false, err
+					waitFlag = wait
+					conflictErr = err
+					return false
 				}
 			}
 			if validateReads {
@@ -9064,11 +9453,17 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 					s := &cs.shards[txnKeyShardIndex(colName, docKey)]
 					baseSeq := tx.keyBaseSeqLocked(st, docKey)
 					if wait, err := tx.checkKeyConflictOrRebaseWaitShardLocked(s, colName, docKey, baseSeq, isRebase, rebaseWaitCh); wait || err != nil {
-						cs.unlockShardMask(shardMask)
-						return false, err
+						waitFlag = wait
+						conflictErr = err
+						return false
 					}
 				}
 			}
+			return true
+		})
+		if waitFlag || conflictErr != nil {
+			cs.unlockShardMask(shardMask)
+			return false, conflictErr
 		}
 		if concurrentNative {
 			tx.inFlightSlot = txnInFlightSlot{}
@@ -9077,7 +9472,7 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 			reservedCols := prep.hookReservedColsBuf[:0]
 			var writeShardMask uint64
 			for _, colName := range prep.writeColNames {
-				st := tx.collections[colName]
+				st := tx.lookupColLocked(colName)
 				if st == nil || !st.hasWrites || len(st.writes) == 0 {
 					continue
 				}
@@ -9122,19 +9517,26 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 		defer prep.finishInFlight(false, 0)
 		unlockCommitMu()
 	} else if tx.opts.Isolation == IsolationSerializable {
-		for colName, st := range tx.collections {
+		var scanConflict error
+		tx.forEachColLocked(func(colName string, st *txnCollectionState) bool {
 			if st.stagedCreated || st.stagedDropped || st.schemaAltered || !st.scanned {
-				continue
+				return true
 			}
 			if tx.checkCollectionVersionConflictLocked(colName) {
-				return false, ErrTxnConflict
+				scanConflict = ErrTxnConflict
+				return false
 			}
 			cs.colVerMu.Lock()
 			busy := cs.inFlightCols != nil && cs.inFlightCols[colName] > 0
 			cs.colVerMu.Unlock()
 			if busy {
-				return false, ErrTxnConflict
+				scanConflict = ErrTxnConflict
+				return false
 			}
+			return true
+		})
+		if scanConflict != nil {
+			return false, scanConflict
 		}
 	}
 
@@ -9144,8 +9546,8 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 	if len(boundColNames) == 0 {
 		return false, nil
 	}
-	if tx.beforeNativeBegin != nil {
-		tx.beforeNativeBegin()
+	if tx.cold != nil && tx.cold.beforeNativeBegin != nil {
+		tx.cold.beforeNativeBegin()
 	}
 	ntx, err := tx.manager.nativeJSON.beginPooled(boundColNames[0], boundColNames[1:]...)
 	if err != nil {
@@ -9154,8 +9556,8 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 		}
 		return false, err
 	}
-	if tx.testWrapNativeCore != nil {
-		ntx.core = tx.testWrapNativeCore(ntx.core)
+	if tx.cold != nil && tx.cold.testWrapNativeCore != nil {
+		ntx.core = tx.cold.testWrapNativeCore(ntx.core)
 	}
 	defer ntx.releasePooled()
 
@@ -9165,9 +9567,9 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 	// revalidation once the native dependency basis has been captured.
 	if concurrentNative && validateReads {
 		var recheckMask uint64
-		for colName, st := range tx.collections {
+		tx.forEachColLocked(func(colName string, st *txnCollectionState) bool {
 			if st.stagedCreated || st.stagedDropped || st.schemaAltered {
-				continue
+				return true
 			}
 			for docKey := range st.reads {
 				if _, alsoWritten := st.writes[docKey]; alsoWritten {
@@ -9178,14 +9580,15 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 				}
 				recheckMask |= uint64(1) << uint(txnKeyShardIndex(colName, docKey))
 			}
-		}
+			return true
+		})
 		if recheckMask != 0 {
 			m.txnCommitMu.RLock()
 			cs.lockShardMask(recheckMask)
 			var recheckErr error
-			for colName, st := range tx.collections {
+			tx.forEachColLocked(func(colName string, st *txnCollectionState) bool {
 				if st.stagedCreated || st.stagedDropped || st.schemaAltered {
-					continue
+					return true
 				}
 				for docKey := range st.reads {
 					if _, alsoWritten := st.writes[docKey]; alsoWritten {
@@ -9198,19 +9601,17 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 					baseSeq := tx.keyBaseSeqLocked(st, docKey)
 					if tx.checkKeyVersionConflictShardLocked(s, colName, docKey, baseSeq) {
 						recheckErr = ErrTxnConflict
-						break
+						return false
 					}
 					if s.inFlight != nil {
 						if _, busy := s.inFlight[txnKeyID{collection: colName, docID: docKey}]; busy {
 							recheckErr = ErrTxnConflict
-							break
+							return false
 						}
 					}
 				}
-				if recheckErr != nil {
-					break
-				}
-			}
+				return true
+			})
 			cs.unlockShardMask(recheckMask)
 			m.txnCommitMu.RUnlock()
 			if recheckErr != nil {
@@ -9221,7 +9622,7 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 
 	for i := range ntx.bindings {
 		b := &ntx.bindings[i]
-		st := tx.collections[b.name]
+		st := tx.lookupColLocked(b.name)
 		if st == nil || st.nativeIncarnation == 0 || b.incarnation != st.nativeIncarnation {
 			return false, ErrTxnConflict
 		}
@@ -9236,18 +9637,20 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 	// and drop/recreate of read-only touched collections). Read-only tracked collections
 	// are bound in ntx and read via ntx.GetFrom so their read keys and catalog incarnations
 	// become dependencies validated atomically by ntx.Commit().
+	hs := tx.ensureHotScratchLocked()
 	var (
 		attemptRebaseUpdates          map[txnKeyID]txnRebaseOutcome
 		fastPathCount                 uint64
 		rebasedCount                  uint64
 		anyChangedRebaseWithoutOldDoc bool
-		liveDocBuf                    []byte
-		docIDBuf                      []byte
+		liveDocBuf                    = hs.readBuf[:0]
+		docIDBuf                      = hs.docIDBuf[:0]
 	)
-	tx.noopRebaseKeys = nil
-	for colName, st := range tx.collections {
+	tx.clearNoopRebaseKeysLocked()
+	var liveCheckErr error
+	tx.forEachColLocked(func(colName string, st *txnCollectionState) bool {
 		if st.stagedCreated || st.stagedDropped || st.schemaAltered {
-			continue
+			return true
 		}
 		bound := prep.hasBoundCol(colName)
 		var roLiveRead *NativeJSONRead
@@ -9255,15 +9658,18 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 			liveRead, capErr := tx.manager.nativeJSON.Capture(colName)
 			if capErr != nil {
 				if errors.Is(capErr, ErrCollectionNotFound) || errors.Is(capErr, tree.ErrKeyNotFound) {
-					return false, ErrTxnConflict
+					liveCheckErr = ErrTxnConflict
+				} else {
+					liveCheckErr = capErr
 				}
-				return false, capErr
+				return false
 			}
 			if liveRead == nil || liveRead.collection == nil || st.nativeIncarnation == 0 || liveRead.collection.incarnation != st.nativeIncarnation {
 				if liveRead != nil {
 					_ = liveRead.Close()
 				}
-				return false, ErrTxnConflict
+				liveCheckErr = ErrTxnConflict
+				return false
 			}
 			roLiveRead = liveRead
 		}
@@ -9326,10 +9732,7 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 					rk := txnKeyID{collection: colName, docID: docKey}
 					attemptRebaseUpdates[rk] = out
 					if !out.changed && !validateOnly {
-						if tx.noopRebaseKeys == nil {
-							tx.noopRebaseKeys = make(map[txnKeyID]struct{}, 4)
-						}
-						tx.noopRebaseKeys[rk] = struct{}{}
+						tx.markNoopRebaseKeyLocked(rk)
 					}
 					return nil
 				}
@@ -9362,8 +9765,13 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 			_ = roLiveRead.Close()
 		}
 		if checkErr != nil {
-			return false, checkErr
+			liveCheckErr = checkErr
+			return false
 		}
+		return true
+	})
+	if liveCheckErr != nil {
+		return false, liveCheckErr
 	}
 	if rebasedCount > 0 {
 		tx.runRebaseAttemptReleasesLocked()
@@ -9383,7 +9791,7 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 		replaceIDs := b.replaceIDs
 		replaceDocs := b.replaceDocs
 		if len(b.rebaseKeys) > 0 {
-			st := tx.collections[b.colName]
+			st := tx.lookupColLocked(b.colName)
 			changedRebases := 0
 			for _, rk := range b.rebaseKeys {
 				if attemptRebaseUpdates[txnKeyID{collection: b.colName, docID: rk}].changed {
@@ -9452,8 +9860,8 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 		}
 		return false, nil
 	}
-	if tx.beforeNativeCommit != nil {
-		tx.beforeNativeCommit()
+	if tx.cold != nil && tx.cold.beforeNativeCommit != nil {
+		tx.cold.beforeNativeCommit()
 	}
 	csCaptured, csExclusive := tx.manager.enterChangeStreamCommit()
 	prep.hookCSActive = true
@@ -9549,7 +9957,7 @@ type txnLegacyCollectionCommit struct {
 }
 
 func (tx *Transaction) commitLegacyLocked(ctx context.Context, replayIntent *backenddb.CommandWALIntent, validateOnly bool) (bool, error) {
-	tx.noopRebaseKeys = nil
+	tx.clearNoopRebaseKeysLocked()
 	var published bool
 	err := tx.commitLegacyInnerLocked(ctx, replayIntent, validateOnly, &published)
 	return published, err
@@ -9558,13 +9966,14 @@ func (tx *Transaction) commitLegacyLocked(ctx context.Context, replayIntent *bac
 func (tx *Transaction) commitLegacyInnerLocked(ctx context.Context, replayIntent *backenddb.CommandWALIntent, validateOnly bool, legacyPublished *bool) error {
 	m := tx.manager
 	// Collect touched collections in deterministic sorted order.
-	allNames := make([]string, 0, len(tx.collections))
-	for name, st := range tx.collections {
+	allNames := make([]string, 0, tx.colCountLocked())
+	tx.forEachColLocked(func(name string, st *txnCollectionState) bool {
 		if st.stagedCreated || st.stagedDropped || st.schemaAltered {
-			continue
+			return true
 		}
 		allNames = append(allNames, name)
-	}
+		return true
+	})
 	sort.Strings(allNames)
 
 	// Acquire per-collection schema read locks and mutation locks in
@@ -9578,7 +9987,7 @@ func (tx *Transaction) commitLegacyInnerLocked(ctx context.Context, replayIntent
 		}
 	}()
 	for _, name := range allNames {
-		st := tx.collections[name]
+		st := tx.lookupColLocked(name)
 		domain := st.legacyDomain
 		if domain == nil || domain.dropped.Load() || m.existingWriteDomainForCollection(name) != domain {
 			return ErrTxnConflict
@@ -9593,7 +10002,7 @@ func (tx *Transaction) commitLegacyInnerLocked(ctx context.Context, replayIntent
 		}
 	}()
 	for _, name := range allNames {
-		st := tx.collections[name]
+		st := tx.lookupColLocked(name)
 		domain := st.legacyDomain
 		if domain == nil || domain.dropped.Load() || m.existingWriteDomainForCollection(name) != domain {
 			return ErrTxnConflict
@@ -9604,7 +10013,7 @@ func (tx *Transaction) commitLegacyInnerLocked(ctx context.Context, replayIntent
 	// Verify every touched collection still has the same write-domain identity
 	// (not dropped or replaced) before pre-flushing.
 	for _, name := range allNames {
-		st := tx.collections[name]
+		st := tx.lookupColLocked(name)
 		domain := st.legacyDomain
 		if domain == nil || domain.dropped.Load() || m.existingWriteDomainForCollection(name) != domain {
 			return ErrTxnConflict
@@ -9632,7 +10041,7 @@ func (tx *Transaction) commitLegacyInnerLocked(ctx context.Context, replayIntent
 	for {
 		var asyncCol *Collection
 		for _, name := range allNames {
-			st := tx.collections[name]
+			st := tx.lookupColLocked(name)
 			domain := st.legacyDomain
 			if domain == nil || domain.dropped.Load() || m.existingWriteDomainForCollection(name) != domain {
 				return ErrTxnConflict
@@ -9659,7 +10068,7 @@ func (tx *Transaction) commitLegacyInnerLocked(ctx context.Context, replayIntent
 
 	// Re-flush any non-transactional writes that arrived before domain.mu.Lock().
 	for _, name := range allNames {
-		col := tx.collections[name].col
+		col := tx.lookupColLocked(name).col
 		if domain := col.writeDomain; domain != nil {
 			if err := retryOrderedRootPublishConflict(func() error {
 				return col.flushBufferedWritesLocked(domain)
@@ -9683,7 +10092,7 @@ func (tx *Transaction) commitLegacyInnerLocked(ctx context.Context, replayIntent
 	)
 	liveCatalogs := make(map[string]*collectionCatalog, len(allNames))
 	for _, colName := range allNames {
-		st := tx.collections[colName]
+		st := tx.lookupColLocked(colName)
 		cat, err := st.col.catalogForSnapshotWithWriteDomainLocked(liveSnap)
 		if err != nil {
 			return err
@@ -9743,10 +10152,7 @@ func (tx *Transaction) commitLegacyInnerLocked(ctx context.Context, replayIntent
 					rk := txnKeyID{collection: colName, docID: docKey}
 					legacyRebaseOutcomes[rk] = out
 					if !out.changed && !validateOnly {
-						if tx.noopRebaseKeys == nil {
-							tx.noopRebaseKeys = make(map[txnKeyID]struct{}, 4)
-						}
-						tx.noopRebaseKeys[rk] = struct{}{}
+						tx.markNoopRebaseKeyLocked(rk)
 					}
 					return nil
 				}
@@ -9809,7 +10215,7 @@ func (tx *Transaction) commitLegacyInnerLocked(ctx context.Context, replayIntent
 	}()
 
 	for _, colName := range allNames {
-		st := tx.collections[colName]
+		st := tx.lookupColLocked(colName)
 		if !st.hasWrites || len(st.writes) == 0 {
 			continue
 		}
@@ -10299,22 +10705,23 @@ func retryOrderedRootPublishConflict(fn func() error) error {
 }
 
 func (tx *Transaction) emitChangeStreamEventsLocked(rebaseOutcomes map[txnKeyID]txnRebaseOutcome) {
-	if tx == nil || tx.manager == nil || !tx.manager.changeStreamEnabled() || len(tx.collections) == 0 {
+	if tx == nil || tx.manager == nil || !tx.manager.changeStreamEnabled() || tx.colCountLocked() == 0 {
 		return
 	}
-	colNames := make([]string, 0, len(tx.collections))
-	for name, st := range tx.collections {
+	colNames := make([]string, 0, tx.colCountLocked())
+	tx.forEachColLocked(func(name string, st *txnCollectionState) bool {
 		if st != nil && st.hasWrites && len(st.writes) > 0 {
 			colNames = append(colNames, name)
 		}
-	}
+		return true
+	})
 	if len(colNames) == 0 {
 		return
 	}
 	sort.Strings(colNames)
 	var drafts []changeEventDraft
 	for _, colName := range colNames {
-		st := tx.collections[colName]
+		st := tx.lookupColLocked(colName)
 		keys := make([]string, 0, len(st.writes))
 		for k := range st.writes {
 			keys = append(keys, k)
@@ -10384,10 +10791,8 @@ func (tx *Transaction) CollectionExistsInTx(collectionName string) (bool, error)
 	if tx.closed {
 		return false, ErrTxnClosed
 	}
-	if tx.collections != nil {
-		if st, ok := tx.collections[collectionName]; ok {
-			return !st.stagedDropped, nil
-		}
+	if st := tx.lookupColLocked(collectionName); st != nil {
+		return !st.stagedDropped, nil
 	}
 	if _, err := tx.manager.OpenCollection(collectionName); err == nil {
 		return true, nil
@@ -10430,35 +10835,30 @@ func (tx *Transaction) StageCreateCollection(meta CollectionMeta) error {
 		return fmt.Errorf("%w: collection %q uses buffered indexed overlay roots not yet supported in multi-document transactions", ErrTxnUnsupportedSchema, meta.Name)
 	}
 
-	if tx.collections != nil {
-		if st, ok := tx.collections[meta.Name]; ok {
-			if !st.stagedDropped {
-				return fmt.Errorf("%w: collections: collection %q already exists", ErrCollectionAlreadyExists, meta.Name)
-			}
-			st.stagedDropped = false
-			st.stagedCreated = true
-			st.schemaAltered = false
-			st.indexAltered = false
-			st.meta = *meta.copy()
-			st.writes = nil
-			if st.hasAnyRebases() {
-				tx.rebaseSetSeq++
-			}
-			st.rebases = nil
-			cleanups = st.drainAndClearRebaseBatchesLocked(cleanups)
-			st.oversizedMaps &^= txnStateOversizedWrites | txnStateOversizedRebases
-			st.hasWrites = false
-			tx.clearLockedReadCacheLocked(st)
-			return nil
+	if st := tx.lookupColLocked(meta.Name); st != nil {
+		if !st.stagedDropped {
+			return fmt.Errorf("%w: collections: collection %q already exists", ErrCollectionAlreadyExists, meta.Name)
 		}
+		st.stagedDropped = false
+		st.stagedCreated = true
+		st.schemaAltered = false
+		st.indexAltered = false
+		st.meta = *meta.copy()
+		st.writes = nil
+		if st.hasAnyRebases() {
+			tx.rebaseSetSeq++
+		}
+		st.rebases = nil
+		cleanups = st.drainAndClearRebaseBatchesLocked(cleanups)
+		st.oversizedMaps &^= txnStateOversizedWrites | txnStateOversizedRebases
+		st.hasWrites = false
+		tx.clearLockedReadCacheLocked(st)
+		return nil
 	}
 	if _, err := tx.manager.OpenCollection(meta.Name); err == nil {
 		return fmt.Errorf("%w: collections: collection %q already exists", ErrCollectionAlreadyExists, meta.Name)
 	} else if !errors.Is(err, ErrCollectionNotFound) {
 		return err
-	}
-	if tx.collections == nil {
-		tx.collections = make(map[string]*txnCollectionState, 4)
 	}
 	copiedMeta := *meta.copy()
 	st := getTxnCollectionState()
@@ -10467,7 +10867,7 @@ func (tx *Transaction) StageCreateCollection(meta CollectionMeta) error {
 	st.origMeta = copiedMeta
 	st.stagedCreated = true
 	st.existedInSnap = false
-	tx.collections[meta.Name] = st
+	tx.setColLocked(meta.Name, st)
 	return nil
 }
 
@@ -10487,26 +10887,24 @@ func (tx *Transaction) StageDropCollection(name string) error {
 	if tx.opts.ReadOnly {
 		return ErrTxnReadOnly
 	}
-	if tx.collections != nil {
-		if st, ok := tx.collections[name]; ok {
-			if st.stagedDropped {
-				return ErrCollectionNotFound
-			}
-			st.stagedDropped = true
-			st.stagedCreated = false
-			st.schemaAltered = false
-			st.indexAltered = false
-			st.writes = nil
-			if st.hasAnyRebases() {
-				tx.rebaseSetSeq++
-			}
-			st.rebases = nil
-			cleanups = st.drainAndClearRebaseBatchesLocked(cleanups)
-			st.oversizedMaps &^= txnStateOversizedWrites | txnStateOversizedRebases
-			st.hasWrites = false
-			tx.clearLockedReadCacheLocked(st)
-			return nil
+	if st := tx.lookupColLocked(name); st != nil {
+		if st.stagedDropped {
+			return ErrCollectionNotFound
 		}
+		st.stagedDropped = true
+		st.stagedCreated = false
+		st.schemaAltered = false
+		st.indexAltered = false
+		st.writes = nil
+		if st.hasAnyRebases() {
+			tx.rebaseSetSeq++
+		}
+		st.rebases = nil
+		cleanups = st.drainAndClearRebaseBatchesLocked(cleanups)
+		st.oversizedMaps &^= txnStateOversizedWrites | txnStateOversizedRebases
+		st.hasWrites = false
+		tx.clearLockedReadCacheLocked(st)
+		return nil
 	}
 	st, err := tx.ensureCollectionLocked(name)
 	if err != nil {
@@ -10516,9 +10914,6 @@ func (tx *Transaction) StageDropCollection(name string) error {
 				return oErr
 			}
 			meta := col.Meta()
-			if tx.collections == nil {
-				tx.collections = make(map[string]*txnCollectionState, 4)
-			}
 			st := getTxnCollectionState()
 			st.name = name
 			st.col = col
@@ -10526,7 +10921,7 @@ func (tx *Transaction) StageDropCollection(name string) error {
 			st.origMeta = meta
 			st.existedInSnap = true
 			st.stagedDropped = true
-			tx.collections[name] = st
+			tx.setColLocked(name, st)
 			return nil
 		}
 		return err
@@ -10667,12 +11062,7 @@ func (tx *Transaction) HasStagedDDL() bool {
 	}
 	tx.mu.Lock()
 	defer tx.mu.Unlock()
-	for _, st := range tx.collections {
-		if st.stagedCreated || st.stagedDropped || st.schemaAltered || st.indexAltered {
-			return true
-		}
-	}
-	return false
+	return tx.hasStagedDDLLocked()
 }
 
 // IsStagedCreated reports whether name was created (or dropped and recreated)
@@ -10683,11 +11073,11 @@ func (tx *Transaction) IsStagedCreated(name string) bool {
 	}
 	tx.mu.Lock()
 	defer tx.mu.Unlock()
-	if tx.closed || tx.collections == nil {
+	if tx.closed {
 		return false
 	}
-	st, ok := tx.collections[name]
-	return ok && st.stagedCreated
+	st := tx.lookupColLocked(name)
+	return st != nil && st.stagedCreated
 }
 
 // StagedDDLCollections returns a deterministic sorted snapshot of all
@@ -10699,9 +11089,9 @@ func (tx *Transaction) StagedDDLCollections() []TxnStagedDDLState {
 	tx.mu.Lock()
 	defer tx.mu.Unlock()
 	var out []TxnStagedDDLState
-	for _, st := range tx.collections {
+	tx.forEachColLocked(func(_ string, st *txnCollectionState) bool {
 		if !st.hasStagedDDL() {
-			continue
+			return true
 		}
 		out = append(out, TxnStagedDDLState{
 			Name:          st.name,
@@ -10714,7 +11104,8 @@ func (tx *Transaction) StagedDDLCollections() []TxnStagedDDLState {
 			ExistedInSnap: st.existedInSnap,
 			HasWrites:     st.hasWrites && len(st.writes) > 0,
 		})
-	}
+		return true
+	})
 	sort.Slice(out, func(i, j int) bool {
 		return out[i].Name < out[j].Name
 	})
@@ -10730,8 +11121,8 @@ func (tx *Transaction) BindCreatedCollection(name string) error {
 	if tx.closed {
 		return ErrTxnClosed
 	}
-	st, ok := tx.collections[name]
-	if !ok {
+	st := tx.lookupColLocked(name)
+	if st == nil {
 		return ErrCollectionNotFound
 	}
 	col, err := tx.manager.OpenCollection(name)
@@ -10796,7 +11187,7 @@ func (tx *Transaction) ClearCollectionForCommit(name string) {
 	}()
 	tx.mu.Lock()
 	defer tx.mu.Unlock()
-	if st, ok := tx.collections[name]; ok {
+	if st := tx.lookupColLocked(name); st != nil {
 		if st.view != nil {
 			_ = st.view.releasePooled()
 			st.view = nil
@@ -10805,7 +11196,7 @@ func (tx *Transaction) ClearCollectionForCommit(name string) {
 			tx.rebaseSetSeq++
 		}
 		cleanups = st.drainAndClearRebaseBatchesLocked(cleanups)
-		delete(tx.collections, name)
+		tx.deleteColLocked(name)
 		putTxnCollectionState(st)
 	}
 }
@@ -10818,8 +11209,8 @@ func (tx *Transaction) CheckCollectionUnchanged(name string) error {
 	if tx.closed {
 		return ErrTxnClosed
 	}
-	st, ok := tx.collections[name]
-	if !ok || !st.existedInSnap {
+	st := tx.lookupColLocked(name)
+	if st == nil || !st.existedInSnap {
 		return nil
 	}
 	if tx.manager.nativeJSON != nil {

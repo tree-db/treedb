@@ -353,8 +353,8 @@ func (s *DirectSession) openDriverRowsCore(ctx context.Context, queryStr string,
 				undoActive, prevInStmt, undoStart := c.beginAutocommitSessionUndo(ctx)
 				prevPool := c.sessionSettingsCache.poolQueryRows
 				c.sessionSettingsCache.poolQueryRows = true
+				defer c.restorePoolQueryRows(prevPool)
 				rows, err := c.execQueryASTParams(ctx, autoStmt, autoParams)
-				c.sessionSettingsCache.poolQueryRows = prevPool
 				c.finishAutocommitSessionUndo(undoActive, prevInStmt, undoStart, err)
 				s.releaseAutoParamScratch(tplBuf, autoParams)
 				return rows, err
@@ -577,7 +577,8 @@ func (s *DirectSession) OpenDirectRows(ctx context.Context, queryStr string, pre
 	}, nil
 }
 
-// Columns returns the result column names.
+// Columns returns the result column names. The returned slice is valid until
+// Close is called.
 func (r *DirectRows) Columns() []string {
 	if r == nil {
 		return nil
@@ -648,6 +649,7 @@ func (r *DirectRows) Close() error {
 		err = r.rows.Close()
 		r.rows = nil
 	}
+	r.cols = nil
 	clear(r.dvScratch)
 	r.dvScratch = nil
 	return err

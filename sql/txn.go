@@ -6222,14 +6222,15 @@ func (c *sqlConn) execQueryASTInTxCore(ctx context.Context, stmt Stmt, params []
 		}
 		return newExplainRows(cs.Collection, plan), nil
 	}
-	cs, res, releaseValues, err := executeSelectInTxWithPool(ctx, col, c.connector.mgr, c.activeTx, c.stagedTemplateJSON, sel, params, c.effectiveQueryOptsWithCtx(ctx), true)
+	poolQueryRows := c.sessionSettingsCache.poolQueryRows
+	cs, res, releaseValues, err := executeSelectInTxWithPoolEx(ctx, col, c.connector.mgr, c.activeTx, c.stagedTemplateJSON, sel, params, c.effectiveQueryOptsWithCtx(ctx), true, poolQueryRows)
 	if err != nil {
 		if releaseValues != nil {
 			releaseValues()
 		}
 		return nil, err
 	}
-	return newQueryRowsWithSelectPooledEx(cs, sel, res, releaseValues, c.sessionSettingsCache.poolQueryRows), nil
+	return newQueryRowsWithSelectPooledEx(cs, sel, res, releaseValues, poolQueryRows), nil
 }
 
 // execExtendedSelectInTx executes extended SELECTs (JOINs, CTEs, subqueries,
@@ -7040,6 +7041,25 @@ func executeSelectInTxWithPool(
 	opts query.QueryOptions,
 	poolValues bool,
 ) (*CompiledSelect, *query.QueryResult, func(), error) {
+	return executeSelectInTxWithPoolEx(ctx, col, mgr, tx, stagedTemplateJSON, sel, params, opts, poolValues, false)
+}
+
+// executeSelectInTxWithPoolEx is like executeSelectInTxWithPool, and when
+// poolOutCols is also true (strictly for verified single-owner callers like
+// DirectSession that never expose Columns() past Close()), backs
+// CompiledSelect.Columns / QueryResult.Columns with pooled inline storage.
+func executeSelectInTxWithPoolEx(
+	ctx context.Context,
+	col *collections.Collection,
+	mgr *collections.CollectionManager,
+	tx *collections.Transaction,
+	stagedTemplateJSON map[string]map[string][]byte,
+	sel *SelectStmt,
+	params []ParamValue,
+	opts query.QueryOptions,
+	poolValues bool,
+	poolOutCols bool,
+) (*CompiledSelect, *query.QueryResult, func(), error) {
 	if err := ctx.Err(); err != nil {
 		return nil, nil, nil, err
 	}
@@ -7047,7 +7067,7 @@ func executeSelectInTxWithPool(
 	if err != nil {
 		return nil, nil, nil, err
 	}
-	if cs, res, releaseFn, handled, derr := tryExecuteDirectPKPointSelectInTx(ctx, col, mgr, tx, txMeta, stagedTemplateJSON, sel, params, opts, poolValues); handled {
+	if cs, res, releaseFn, handled, derr := tryExecuteDirectPKPointSelectInTx(ctx, col, mgr, tx, txMeta, stagedTemplateJSON, sel, params, opts, poolValues, poolOutCols); handled {
 		if derr != nil || res == nil || len(res.Rows) == 0 {
 			if releaseFn != nil {
 				releaseFn()
@@ -7155,6 +7175,7 @@ func tryExecuteDirectPKPointSelectInTx(
 	params []ParamValue,
 	opts query.QueryOptions,
 	poolValues bool,
+	poolOutCols bool,
 ) (*CompiledSelect, *query.QueryResult, func(), bool, error) {
 	if sel == nil || sel.Explain || sel.HasExtended || sel.Distinct ||
 		len(sel.With) > 0 || len(sel.Values) > 0 ||
@@ -7543,8 +7564,12 @@ func tryExecuteDirectPKPointSelectInTx(
 		pr = getTxPointSelectResult()
 		idSlice = pr.idBuf[:len(pointID)]
 		copy(idSlice, pointID)
-		outCols = pr.outColsBuf[:nSel]
-		copy(outCols, outColsSrc)
+		if poolOutCols {
+			outCols = pr.outColsBuf[:nSel]
+			copy(outCols, outColsSrc)
+		} else {
+			outCols = cloneDirectPKOutCols(outColsSrc, outColsOwned)
+		}
 		rowVals = pr.vals[:nSel]
 		cs = &pr.cs
 		res = &pr.res
@@ -7707,7 +7732,7 @@ func executeSelectInTxCore(
 		return nil, nil, err
 	}
 	usePool := valChunker != nil && valChunker.usePool
-	if cs, res, releaseFn, handled, derr := tryExecuteDirectPKPointSelectInTx(ctx, col, mgr, tx, txMeta, stagedTemplateJSON, sel, params, opts, usePool); handled {
+	if cs, res, releaseFn, handled, derr := tryExecuteDirectPKPointSelectInTx(ctx, col, mgr, tx, txMeta, stagedTemplateJSON, sel, params, opts, usePool, false); handled {
 		if releaseFn != nil && valChunker != nil {
 			valChunker.pointReleaseFn = releaseFn
 		}

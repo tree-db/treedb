@@ -518,6 +518,169 @@ func TestW13_1_EncodePKIDIntoParityAndZeroAllocs(t *testing.T) {
 	}
 }
 
+type w13_1_panicOnValueCtx struct {
+	context.Context
+}
+
+func (c w13_1_panicOnValueCtx) Value(key any) any {
+	panic("w13_1 injected panic inside execQueryASTParams")
+}
+
+func TestW13_1_AutoParamOpenDriverRowsPanicRestoresPoolQueryRows(t *testing.T) {
+	ctx := context.Background()
+	sqlDB, mgr, cleanup := w13_1_openDB(t)
+	defer cleanup()
+
+	if _, err := sqlDB.ExecContext(ctx, `CREATE TABLE w13_1_panic_tbl (id BIGINT PRIMARY KEY, balance BIGINT NOT NULL) ENGINE = row`); err != nil {
+		t.Fatalf("CREATE TABLE: %v", err)
+	}
+	if _, err := sqlDB.ExecContext(ctx, `INSERT INTO w13_1_panic_tbl (id, balance) VALUES (1, 100)`); err != nil {
+		t.Fatalf("INSERT: %v", err)
+	}
+
+	connector := NewConnector(mgr)
+	sess, err := connector.OpenDirectSession()
+	if err != nil {
+		t.Fatalf("OpenDirectSession: %v", err)
+	}
+	defer func() { _ = sess.Close() }()
+
+	if err := sess.BeginTx(ctx, driver.TxOptions{Isolation: driver.IsolationLevel(stdsql.LevelReadCommitted)}); err != nil {
+		t.Fatalf("BeginTx: %v", err)
+	}
+	defer func() { _ = sess.Rollback() }()
+
+	// Auto-parameterized branch (preParsed == nil, params == nil, literal SQL).
+	// Panic inside execQueryASTParams must still restore poolQueryRows=false via defer.
+	var recovered any
+	func() {
+		defer func() {
+			recovered = recover()
+		}()
+		_, _ = sess.QueryDirectParams(w13_1_panicOnValueCtx{Context: ctx}, `SELECT balance FROM w13_1_panic_tbl WHERE id = 1`, nil, nil, nil, nil)
+	}()
+	if recovered == nil {
+		t.Fatalf("expected injected panic inside auto-parameterized openDriverRowsCore")
+	}
+	if sess.conn.sessionSettingsCache.poolQueryRows {
+		t.Fatalf("poolQueryRows leaked true after recovered panic on auto-parameterized branch")
+	}
+}
+
+func TestW13_1_DatabaseSQLColumnsPreservedAfterCloseAndPoolReuse(t *testing.T) {
+	ctx := context.Background()
+	sqlDB, mgr, cleanup := w13_1_openDB(t)
+	defer cleanup()
+
+	if _, err := sqlDB.ExecContext(ctx, `CREATE TABLE w13_1_cols_a (id BIGINT PRIMARY KEY, balance BIGINT NOT NULL) ENGINE = row`); err != nil {
+		t.Fatalf("CREATE TABLE a: %v", err)
+	}
+	if _, err := sqlDB.ExecContext(ctx, `CREATE TABLE w13_1_cols_b (id BIGINT PRIMARY KEY, other_col BIGINT NOT NULL) ENGINE = row`); err != nil {
+		t.Fatalf("CREATE TABLE b: %v", err)
+	}
+	if _, err := sqlDB.ExecContext(ctx, `INSERT INTO w13_1_cols_a (id, balance) VALUES (1, 111)`); err != nil {
+		t.Fatalf("INSERT a: %v", err)
+	}
+	if _, err := sqlDB.ExecContext(ctx, `INSERT INTO w13_1_cols_b (id, other_col) VALUES (1, 222)`); err != nil {
+		t.Fatalf("INSERT b: %v", err)
+	}
+
+	tx, err := sqlDB.BeginTx(ctx, &stdsql.TxOptions{Isolation: stdsql.LevelReadCommitted})
+	if err != nil {
+		t.Fatalf("BeginTx: %v", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	rows1, err := tx.QueryContext(ctx, `SELECT balance FROM w13_1_cols_a WHERE id = $1`, int64(1))
+	if err != nil {
+		t.Fatalf("QueryContext #1: %v", err)
+	}
+	retainedCols, err := rows1.Columns()
+	if err != nil || len(retainedCols) != 1 || retainedCols[0] != "balance" {
+		_ = rows1.Close()
+		t.Fatalf("rows1.Columns() = (%v, %v), want [balance]", retainedCols, err)
+	}
+	if !rows1.Next() {
+		_ = rows1.Close()
+		t.Fatalf("rows1.Next() = false")
+	}
+	var v1 int64
+	if err := rows1.Scan(&v1); err != nil || v1 != 111 {
+		_ = rows1.Close()
+		t.Fatalf("rows1.Scan = (%d, %v), want 111", v1, err)
+	}
+	if err := rows1.Close(); err != nil {
+		t.Fatalf("rows1.Close: %v", err)
+	}
+
+	// Execute additional queries on a different column (including DirectSession
+	// which uses pooled outColsBuf) so txPointSelectResultPool recycles entries.
+	connector := NewConnector(mgr)
+	sess, err := connector.OpenDirectSession()
+	if err != nil {
+		t.Fatalf("OpenDirectSession: %v", err)
+	}
+	defer func() { _ = sess.Close() }()
+	if err := sess.BeginTx(ctx, driver.TxOptions{Isolation: driver.IsolationLevel(stdsql.LevelReadCommitted)}); err != nil {
+		t.Fatalf("sess.BeginTx: %v", err)
+	}
+	defer func() { _ = sess.Rollback() }()
+	parsedB, err := Parse(`SELECT other_col FROM w13_1_cols_b WHERE id = $1`)
+	if err != nil {
+		t.Fatalf("Parse b: %v", err)
+	}
+	for i := 0; i < 8; i++ {
+		dr, err := sess.OpenDirectRows(ctx, "", parsedB, []driver.NamedValue{{Ordinal: 1, Value: int64(1)}})
+		if err != nil {
+			t.Fatalf("OpenDirectRows #%d: %v", i, err)
+		}
+		if cols := dr.Columns(); len(cols) != 1 || cols[0] != "other_col" {
+			_ = dr.Close()
+			t.Fatalf("DirectRows.Columns() = %v, want [other_col]", cols)
+		}
+		if err := dr.Close(); err != nil {
+			t.Fatalf("DirectRows.Close #%d: %v", i, err)
+		}
+		if colsAfter := dr.Columns(); colsAfter != nil {
+			t.Fatalf("DirectRows.Columns() after Close = %v, want nil", colsAfter)
+		}
+	}
+
+	// database/sql caller's retained column slice MUST still be intact after Close() + pool reuse.
+	if len(retainedCols) != 1 || retainedCols[0] != "balance" {
+		t.Fatalf("retained database/sql Columns() corrupted after Close()/reuse: got %q, want [balance]", retainedCols)
+	}
+
+	// Direct pooled outCols path in executeSelectInTxWithPoolEx still isolates caller mutations.
+	colA, err := mgr.OpenCollectionShared("w13_1_cols_a")
+	if err != nil {
+		t.Fatalf("OpenCollectionShared a: %v", err)
+	}
+	parsedA, err := Parse(`SELECT balance FROM w13_1_cols_a WHERE id = $1`)
+	if err != nil {
+		t.Fatalf("Parse a: %v", err)
+	}
+	selA := parsedA.(*SelectStmt)
+	csA, _, relA, err := executeSelectInTxWithPoolEx(ctx, colA, mgr, sess.conn.activeTx, sess.conn.stagedTemplateJSON, selA, []ParamValue{{Val: query.Int64Value(1)}}, query.QueryOptions{}, true, true)
+	if err != nil {
+		t.Fatalf("executeSelectInTxWithPoolEx: %v", err)
+	}
+	if len(csA.Columns) != 1 || csA.Columns[0] != "balance" {
+		if relA != nil {
+			relA()
+		}
+		t.Fatalf("csA.Columns = %v, want [balance]", csA.Columns)
+	}
+	csA.Columns[0] = "MUTATED_DIRECT"
+	if relA != nil {
+		relA()
+	}
+	// Verify cached shape.outCols was not mutated.
+	if shape := selA.getPKFastShape(); shape == nil || len(shape.outCols) != 1 || shape.outCols[0] != "balance" {
+		t.Fatalf("shape.outCols corrupted: %+v", shape)
+	}
+}
+
 func BenchmarkW13_1_DirectSessionTxPointSelectNarrow2Col(b *testing.B) {
 	ctx := context.Background()
 	sqlDB, mgr, cleanup := w13_1_openDB(b)

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"math"
 	"slices"
+	"sync"
 
 	"treedb.dev/engine/page"
 	"treedb.dev/internal/crc"
@@ -14,14 +15,53 @@ import (
 )
 
 const (
-	valuePtrSummaryVersion    = byte(1)
-	valuePtrSummaryAADTag     = "vptr-summary-v1"
-	valuePtrSummaryHeaderSize = 4 // version(1) + entryCount(1) + distinctFileCount(2)
-	valuePtrSummaryCRCSize    = 4
-	valuePtrSummaryLenSize    = 4
-	valuePtrSummaryEntryHdr   = 3  // subIndex(1) + ptrCount(2)
-	valuePtrSummaryPtrSize    = 14 // fileIdx(2) + offset(8) + length(4)
+	valuePtrSummaryVersion           = byte(1)
+	valuePtrSummaryAADTag            = "vptr-summary-v1"
+	valuePtrSummaryHeaderSize        = 4 // version(1) + entryCount(1) + distinctFileCount(2)
+	valuePtrSummaryCRCSize           = 4
+	valuePtrSummaryLenSize           = 4
+	valuePtrSummaryEntryHdr          = 3  // subIndex(1) + ptrCount(2)
+	valuePtrSummaryPtrSize           = 14 // fileIdx(2) + offset(8) + length(4)
+	vptrSummaryStackTrailerBytes     = 4096
+	vptrSummaryMaxPooledTrailerBytes = 65536
 )
+
+var vptrSummaryTrailerPool = sync.Pool{
+	New: func() any {
+		buf := make([]byte, 0, vptrSummaryMaxPooledTrailerBytes)
+		return &buf
+	},
+}
+
+func acquireVPtrSummaryTrailerBuf(size int) (*[]byte, []byte) {
+	bufPtr := vptrSummaryTrailerPool.Get().(*[]byte)
+	buf := *bufPtr
+	if cap(buf) < size {
+		allocCap := vptrSummaryMaxPooledTrailerBytes
+		if size > allocCap {
+			allocCap = size
+		}
+		buf = make([]byte, size, allocCap)
+		*bufPtr = buf
+		return bufPtr, buf
+	}
+	buf = buf[:size]
+	*bufPtr = buf
+	return bufPtr, buf
+}
+
+func releaseVPtrSummaryTrailerBuf(bufPtr *[]byte) {
+	if bufPtr == nil {
+		return
+	}
+	buf := *bufPtr
+	if cap(buf) == 0 || cap(buf) > vptrSummaryMaxPooledTrailerBytes {
+		*bufPtr = nil
+		return
+	}
+	*bufPtr = buf[:0]
+	vptrSummaryTrailerPool.Put(bufPtr)
+}
 
 // LeafFrameValuePtrEntry stores all value-log ValuePtrs referenced by one
 // live sub-record (subIndex in 0..K-1) of an outer-leaf grouped frame.
@@ -42,6 +82,7 @@ type LeafFrameValuePtrSummary struct {
 	DistinctFileIDs []uint32
 	Entries         []LeafFrameValuePtrEntry
 	ptrArena        []page.ValuePtr
+	trailerScratch  []byte
 }
 
 func (s *LeafFrameValuePtrSummary) Reset() {
@@ -52,6 +93,9 @@ func (s *LeafFrameValuePtrSummary) Reset() {
 	s.DistinctFileIDs = s.DistinctFileIDs[:0]
 	s.Entries = s.Entries[:0]
 	s.ptrArena = s.ptrArena[:0]
+	if s.trailerScratch != nil {
+		s.trailerScratch = s.trailerScratch[:0]
+	}
 }
 
 // MayReferenceAny reports whether the frame summary lists any FileID matching
@@ -440,7 +484,8 @@ func (s *Set) ReadLeafFrameValuePtrSummary(ptr page.ValuePtr, verifyCRC bool, ds
 // when encrypted) is verified, not the outer record CRC32C, frame prefix, or
 // payload bytes.
 func (f *File) ReadLeafFrameValuePtrSummary(ptr page.ValuePtr, verifyCRC bool, dst *LeafFrameValuePtrSummary) (bool, error) {
-	if f == nil || f.readerAt() == nil {
+	hasRemote := f != nil && f.remote != nil && f.remote.reader != nil
+	if f == nil || (!hasRemote && f.File == nil) {
 		return false, errors.New("valuelog: nil file")
 	}
 	if !page.ValuePtrIsGrouped(ptr) || ptr.Offset < valueLogRecordCRCPrefixBytes {
@@ -452,10 +497,9 @@ func (f *File) ReadLeafFrameValuePtrSummary(ptr page.ValuePtr, verifyCRC bool, d
 	start := int64(ptr.Offset - valueLogRecordCRCPrefixBytes)
 
 	var (
-		frameFlags  byte
-		k           uint8
-		summaryEnv  []byte
-		trailerHeap []byte
+		frameFlags byte
+		k          uint8
+		summaryEnv []byte
 	)
 
 	if data, _ := f.mmapData.Load().([]byte); data != nil {
@@ -515,9 +559,11 @@ func (f *File) ReadLeafFrameValuePtrSummary(ptr page.ValuePtr, verifyCRC bool, d
 
 readAtPath:
 	{
+		if hasRemote {
+			return f.readLeafFrameValuePtrSummaryRemoteAt(ptr, start, verifyCRC, dst)
+		}
 		var hdrAndFrame [HeaderSize + FrameHeaderSize]byte
-		ra := f.readerAt()
-		if _, err := ra.ReadAt(hdrAndFrame[:], start); err != nil {
+		if _, err := f.File.ReadAt(hdrAndFrame[:], start); err != nil {
 			return false, err
 		}
 		if hdrAndFrame[4] != Version {
@@ -555,18 +601,42 @@ readAtPath:
 		}
 		recordEnd := start + HeaderSize + int64(valueLen)
 		var lenBuf [valuePtrSummaryLenSize]byte
-		if _, err := ra.ReadAt(lenBuf[:], recordEnd-valuePtrSummaryLenSize); err != nil {
+		if _, err := f.File.ReadAt(lenBuf[:], recordEnd-valuePtrSummaryLenSize); err != nil {
 			return false, err
 		}
 		trailerLen := binary.LittleEndian.Uint32(lenBuf[:])
 		if trailerLen == 0 || uint64(trailerLen)+valuePtrSummaryLenSize > uint64(valueLen-uint32(prefixLen)) {
 			return false, ErrCorrupt
 		}
-		trailerHeap = make([]byte, trailerLen)
-		if _, err := ra.ReadAt(trailerHeap, recordEnd-valuePtrSummaryLenSize-int64(trailerLen)); err != nil {
-			return false, err
+		trailerOff := recordEnd - valuePtrSummaryLenSize - int64(trailerLen)
+		if dst != nil && trailerLen <= vptrSummaryStackTrailerBytes {
+			// Reuse bounded <=4 KiB scratch on dst instead of a function-local
+			// [4096]byte array: decodeLeafValuePtrSummary verifies CRC32C via
+			// hash/crc32 (indirect arch function pointer), which marks plain as
+			// escaping and would move a local [4096]byte array to the heap.
+			if cap(dst.trailerScratch) < int(trailerLen) {
+				dst.trailerScratch = make([]byte, trailerLen, vptrSummaryStackTrailerBytes)
+			} else {
+				dst.trailerScratch = dst.trailerScratch[:trailerLen]
+			}
+			if _, err := f.File.ReadAt(dst.trailerScratch, trailerOff); err != nil {
+				return false, err
+			}
+			summaryEnv = dst.trailerScratch
+		} else if trailerLen <= vptrSummaryMaxPooledTrailerBytes {
+			pooledPtr, buf := acquireVPtrSummaryTrailerBuf(int(trailerLen))
+			defer releaseVPtrSummaryTrailerBuf(pooledPtr)
+			if _, err := f.File.ReadAt(buf, trailerOff); err != nil {
+				return false, err
+			}
+			summaryEnv = buf
+		} else {
+			buf := make([]byte, trailerLen)
+			if _, err := f.File.ReadAt(buf, trailerOff); err != nil {
+				return false, err
+			}
+			summaryEnv = buf
 		}
-		summaryEnv = trailerHeap
 	}
 
 decodeSummary:
@@ -574,6 +644,99 @@ decodeSummary:
 	// payload bytes, so integrity relies on the AEAD tag (when encrypted) plus
 	// the trailer CRC32C verified in decodeLeafValuePtrSummary.
 	_ = verifyCRC
+	plain := summaryEnv
+	if frameFlags&FrameFlagEncrypted != 0 {
+		if f.cipher == nil {
+			return false, crypto.ErrMissingKeyRing
+		}
+		var aadBuf [31]byte
+		aad := appendValueLogSummaryAAD(aadBuf[:0], f.ID, uint64(start))
+		decBuf := f.cipher.GetScratch(len(summaryEnv))
+		var openErr error
+		plain, openErr = f.cipher.OpenFrame(decBuf[:0], summaryEnv, aad)
+		if openErr != nil {
+			f.cipher.PutScratch(decBuf)
+			return false, openErr
+		}
+		defer f.cipher.PutScratch(plain)
+	}
+	if err := decodeLeafValuePtrSummary(k, plain, dst); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// readLeafFrameValuePtrSummaryRemoteAt handles remote io.ReaderAt segments out
+// of line so interface calls on f.remote never cause local *os.File stack
+// buffers in ReadLeafFrameValuePtrSummary to escape to the heap.
+func (f *File) readLeafFrameValuePtrSummaryRemoteAt(ptr page.ValuePtr, start int64, verifyCRC bool, dst *LeafFrameValuePtrSummary) (bool, error) {
+	_ = verifyCRC
+	ra := f.remote
+	if ra == nil || ra.reader == nil {
+		return false, errors.New("valuelog: nil file")
+	}
+	var hdrAndFrame [HeaderSize + FrameHeaderSize]byte
+	if _, err := ra.ReadAt(hdrAndFrame[:], start); err != nil {
+		return false, err
+	}
+	if hdrAndFrame[4] != Version {
+		return false, ErrCorrupt
+	}
+	if hdrAndFrame[5]&recordFlagGrouped == 0 {
+		return false, nil
+	}
+	valueLen := binary.LittleEndian.Uint32(hdrAndFrame[16:20])
+	if recordSizeExceedsMax(valueLen) {
+		return false, ErrRecordTooLarge
+	}
+	expectedLen := uint32(headerWithoutCRC) + valueLen
+	if !page.ValuePtrRecordLengthHintMatches(ptr, expectedLen) {
+		return false, ErrCorrupt
+	}
+	if valueLen < FrameHeaderSize {
+		return false, ErrCorrupt
+	}
+	fh := hdrAndFrame[HeaderSize:]
+	if fh[0] != FrameVersion {
+		return false, ErrCorrupt
+	}
+	k := fh[2]
+	if k == 0 || int(k) > MaxFrameK {
+		return false, ErrCorrupt
+	}
+	frameFlags := fh[1]
+	if frameFlags&FrameFlagHasValuePtrSummary == 0 {
+		return false, nil
+	}
+	prefixLen := FrameHeaderSize + int(k)*8 + (int(k)+1)*4
+	if uint64(prefixLen)+valuePtrSummaryLenSize > uint64(valueLen) {
+		return false, ErrCorrupt
+	}
+	recordEnd := start + HeaderSize + int64(valueLen)
+	var lenBuf [valuePtrSummaryLenSize]byte
+	if _, err := ra.ReadAt(lenBuf[:], recordEnd-valuePtrSummaryLenSize); err != nil {
+		return false, err
+	}
+	trailerLen := binary.LittleEndian.Uint32(lenBuf[:])
+	if trailerLen == 0 || uint64(trailerLen)+valuePtrSummaryLenSize > uint64(valueLen-uint32(prefixLen)) {
+		return false, ErrCorrupt
+	}
+	trailerOff := recordEnd - valuePtrSummaryLenSize - int64(trailerLen)
+	var summaryEnv []byte
+	if trailerLen <= vptrSummaryMaxPooledTrailerBytes {
+		pooledPtr, buf := acquireVPtrSummaryTrailerBuf(int(trailerLen))
+		defer releaseVPtrSummaryTrailerBuf(pooledPtr)
+		if _, err := ra.ReadAt(buf, trailerOff); err != nil {
+			return false, err
+		}
+		summaryEnv = buf
+	} else {
+		buf := make([]byte, trailerLen)
+		if _, err := ra.ReadAt(buf, trailerOff); err != nil {
+			return false, err
+		}
+		summaryEnv = buf
+	}
 	plain := summaryEnv
 	if frameFlags&FrameFlagEncrypted != 0 {
 		if f.cipher == nil {

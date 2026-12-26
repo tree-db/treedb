@@ -57,7 +57,8 @@ func parseEphemeralWithCache(cache *ParseCache, ephemeral string) (Stmt, error) 
 // locks). A DirectSession is not safe for concurrent use by multiple goroutines.
 type DirectSession struct {
 	conn                *sqlConn
-	tx                  driver.Tx
+	inlineTx            sqlTx
+	hasTx               bool
 	closed              bool
 	rowScratch          []query.Value
 	dvScratch           []driver.Value
@@ -81,14 +82,14 @@ func (s *DirectSession) BeginTx(ctx context.Context, opts driver.TxOptions) erro
 	if s == nil || s.closed || s.conn == nil {
 		return driver.ErrBadConn
 	}
-	if s.tx != nil {
+	if s.hasTx {
 		return fmt.Errorf("%w: nested transactions are not supported", ErrTransactionsUnsupported)
 	}
-	tx, err := s.conn.BeginTx(ctx, opts)
-	if err != nil {
+	if err := s.conn.beginMVCCInto(ctx, opts, &s.inlineTx); err != nil {
+		s.inlineTx = sqlTx{}
 		return err
 	}
-	s.tx = tx
+	s.hasTx = true
 	return nil
 }
 
@@ -97,12 +98,15 @@ func (s *DirectSession) Commit() error {
 	if s == nil || s.closed || s.conn == nil {
 		return driver.ErrBadConn
 	}
-	if s.tx == nil {
+	if !s.hasTx {
 		return fmt.Errorf("treedb/sql: transaction already closed")
 	}
-	tx := s.tx
-	s.tx = nil
-	return tx.Commit()
+	s.hasTx = false
+	defer func() {
+		s.hasTx = false
+		s.inlineTx = sqlTx{}
+	}()
+	return s.inlineTx.Commit()
 }
 
 // Rollback aborts the active transaction started via BeginTx.
@@ -110,17 +114,20 @@ func (s *DirectSession) Rollback() error {
 	if s == nil || s.closed || s.conn == nil {
 		return driver.ErrBadConn
 	}
-	if s.tx == nil {
+	if !s.hasTx {
 		return fmt.Errorf("treedb/sql: transaction already closed")
 	}
-	tx := s.tx
-	s.tx = nil
-	return tx.Rollback()
+	s.hasTx = false
+	defer func() {
+		s.hasTx = false
+		s.inlineTx = sqlTx{}
+	}()
+	return s.inlineTx.Rollback()
 }
 
 // InTx reports whether an active transaction exists on this session.
 func (s *DirectSession) InTx() bool {
-	return s != nil && !s.closed && s.conn != nil && (s.tx != nil || s.conn.activeTx != nil)
+	return s != nil && !s.closed && s.conn != nil && (s.hasTx || s.conn.activeTx != nil)
 }
 
 // Close rolls back any active transaction and closes the underlying *sqlConn
@@ -131,9 +138,10 @@ func (s *DirectSession) Close() error {
 	}
 	s.closed = true
 	var firstErr error
-	if s.tx != nil {
-		_ = s.tx.Rollback()
-		s.tx = nil
+	if s.hasTx {
+		s.hasTx = false
+		_ = s.inlineTx.Rollback()
+		s.inlineTx = sqlTx{}
 	}
 	if s.conn != nil {
 		firstErr = s.conn.Close()

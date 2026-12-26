@@ -652,14 +652,37 @@ func tryResetOrDeferAbortedTableSequence(mgr *collections.CollectionManager, tab
 	sqlTableLockMu.Unlock()
 }
 
-func acquireTableLock(ctx context.Context, mgr *collections.CollectionManager, table string, exclusive bool) (func(), error) {
+type tableLockGuard struct {
+	key       tableLockKey
+	entry     *tableLockEntry
+	mgr       *collections.CollectionManager
+	table     string
+	exclusive bool
+}
+
+func (g *tableLockGuard) Release() {
+	if g == nil || g.entry == nil {
+		return
+	}
+	key := g.key
+	entry := g.entry
+	mgr := g.mgr
+	table := g.table
+	exclusive := g.exclusive
+	*g = tableLockGuard{}
+	releaseTableLockEntry(key, entry, exclusive, mgr, table)
+}
+
+var noopTableUnlock = func() {}
+
+func acquireTableLockGuard(ctx context.Context, mgr *collections.CollectionManager, table string, exclusive bool) (tableLockGuard, error) {
 	if ctx != nil {
 		if err := ctx.Err(); err != nil {
-			return nil, err
+			return tableLockGuard{}, err
 		}
 	}
 	if mgr == nil || table == "" {
-		return func() {}, nil
+		return tableLockGuard{}, nil
 	}
 	key := makeTableLockKey(mgr, table)
 	sqlTableLockMu.Lock()
@@ -684,11 +707,34 @@ func acquireTableLock(ctx context.Context, mgr *collections.CollectionManager, t
 			delete(sqlTableLocks, key)
 		}
 		sqlTableLockMu.Unlock()
-		return nil, lockErr
+		return tableLockGuard{}, lockErr
 	}
-	return func() {
-		releaseTableLockEntry(key, entry, exclusive, mgr, table)
+	return tableLockGuard{
+		key:       key,
+		entry:     entry,
+		mgr:       mgr,
+		table:     table,
+		exclusive: exclusive,
 	}, nil
+}
+
+func acquireTableReadLockGuard(ctx context.Context, mgr *collections.CollectionManager, table string) (tableLockGuard, error) {
+	return acquireTableLockGuard(ctx, mgr, table, false)
+}
+
+func acquireTableWriteLockGuard(ctx context.Context, mgr *collections.CollectionManager, table string) (tableLockGuard, error) {
+	return acquireTableLockGuard(ctx, mgr, table, true)
+}
+
+func acquireTableLock(ctx context.Context, mgr *collections.CollectionManager, table string, exclusive bool) (func(), error) {
+	guard, err := acquireTableLockGuard(ctx, mgr, table, exclusive)
+	if err != nil {
+		return nil, err
+	}
+	if guard.entry == nil {
+		return noopTableUnlock, nil
+	}
+	return guard.Release, nil
 }
 
 func acquireTableReadLock(ctx context.Context, mgr *collections.CollectionManager, table string) (func(), error) {

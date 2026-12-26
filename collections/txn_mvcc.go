@@ -4675,6 +4675,7 @@ func (tx *Transaction) Update(collectionName string, id []byte, update func(curr
 		tx.recordReadWithKeyLocked(st, ownedID, ownedKey)
 	}
 	var current []byte
+	var priorDoc []byte
 	var found bool
 	var foundInWrites bool
 	if st.writes != nil {
@@ -4682,7 +4683,11 @@ func (tx *Transaction) Update(collectionName string, id []byte, update func(curr
 			if w.op == txnOpDelete {
 				return false, false, nil
 			}
-			current = tx.cloneDocBytesLocked(w.document)
+			if len(w.document) == 0 {
+				current = []byte{}
+			} else {
+				current = slices.Clone(w.document)
+			}
 			found = true
 			foundInWrites = true
 		}
@@ -4696,9 +4701,14 @@ func (tx *Transaction) Update(collectionName string, id []byte, update func(curr
 			return false, false, nil
 		}
 		found = true
-		current = tx.cloneDocBytesLocked(raw)
+		priorDoc = tx.cloneDocBytesLocked(raw)
+		// Keep public Update callback input off recyclable hotScratch.
+		if len(raw) == 0 {
+			current = []byte{}
+		} else {
+			current = slices.Clone(raw)
+		}
 	}
-	priorDoc := tx.cloneDocBytesLocked(current)
 	replacement, changed, err := update(current)
 	if err != nil {
 		return true, false, err

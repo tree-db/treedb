@@ -18,7 +18,7 @@ const (
 	DefaultParseCacheCap = 256
 
 	parseCacheShards      = 64
-	parseCacheMinShardCap = 4
+	parseCacheMinShardCap = 8
 )
 
 type parseCacheEntry struct {
@@ -173,16 +173,20 @@ func (c *ParseCache) Parse(sqlStr string) (Stmt, error) {
 	return stmt, nil
 }
 
-// Clear resets the cache.
+// Clear atomically resets every shard in the cache.
 func (c *ParseCache) Clear() {
 	for i := range c.shards {
+		c.shards[i].mu.Lock()
+	}
+	for i := range c.shards {
 		s := &c.shards[i]
-		s.mu.Lock()
 		clear(s.index)
 		clear(s.entries)
 		s.count = 0
 		s.hand = 0
-		s.mu.Unlock()
+	}
+	for i := len(c.shards) - 1; i >= 0; i-- {
+		c.shards[i].mu.Unlock()
 	}
 }
 

@@ -776,14 +776,42 @@ func TestW11_3_ParseCacheShardedConcurrentGetZeroAllocs(t *testing.T) {
 		if totalCap != wantCap {
 			t.Fatalf("NewParseCache(%d) totalCap = %d (shards=%d), want exact %d", wantCap, totalCap, len(c.shards), wantCap)
 		}
-		if wantCap >= DefaultParseCacheCap && len(c.shards) != parseCacheShards {
+		if wantCap >= parseCacheShards*parseCacheMinShardCap && len(c.shards) != parseCacheShards {
 			t.Fatalf("NewParseCache(%d) shards = %d, want %d", wantCap, len(c.shards), parseCacheShards)
 		}
 	}
 
-	cache := NewParseCache(DefaultParseCacheCap)
+	// Verify 5 distinct keys hashing to the SAME shard in NewParseCache(256)
+	// (32 shards x 8 slots = 256 exact) all remain resident with zero thrashing.
+	defaultCache := NewParseCache(DefaultParseCacheCap)
+	if len(defaultCache.shards) != DefaultParseCacheCap/parseCacheMinShardCap {
+		t.Fatalf("NewParseCache(%d) shards = %d, want %d", DefaultParseCacheCap, len(defaultCache.shards), DefaultParseCacheCap/parseCacheMinShardCap)
+	}
+	var sameShardKeys []string
+	var sameShardStmts []Stmt
+	for k := 0; len(sameShardKeys) < 5; k++ {
+		q := fmt.Sprintf("SELECT id FROM collide_%04d WHERE id = $1", k)
+		if int(hashSQLString(q)&defaultCache.shardMask) != 0 {
+			continue
+		}
+		stmt, err := defaultCache.Parse(q)
+		if err != nil {
+			t.Fatalf("defaultCache.Parse(%q): %v", q, err)
+		}
+		sameShardKeys = append(sameShardKeys, q)
+		sameShardStmts = append(sameShardStmts, stmt)
+	}
+	for i, q := range sameShardKeys {
+		got, ok := defaultCache.Get(q)
+		if !ok || got != sameShardStmts[i] {
+			t.Fatalf("same-shard key %d (%q) evicted prematurely from NewParseCache(256): ok=%v", i, q, ok)
+		}
+	}
+
+	// Use 512 capacity (64 shards x 8 slots) to exercise full 64-shard distribution.
+	cache := NewParseCache(512)
 	if len(cache.shards) != parseCacheShards {
-		t.Fatalf("default ParseCache shards = %d, want %d", len(cache.shards), parseCacheShards)
+		t.Fatalf("NewParseCache(512) shards = %d, want %d", len(cache.shards), parseCacheShards)
 	}
 
 	// Build 64 distinct queries covering all 64 shards (1 query per shard) so every

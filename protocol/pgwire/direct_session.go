@@ -128,7 +128,11 @@ func (c *connHandler) beginActiveExplicitTx(opts *stdsql.TxOptions) error {
 		c.directTx = true
 		return nil
 	}
-	tx, err := c.beginPGTx(opts)
+	var pgOpts stdsql.TxOptions
+	if opts != nil {
+		pgOpts = *opts
+	}
+	tx, err := c.beginPGTx(&pgOpts)
 	if err != nil {
 		return err
 	}
@@ -171,20 +175,29 @@ func (c *connHandler) execSavepointControlActive(ctx context.Context, sqlStr str
 	return err
 }
 
-func (c *connHandler) chainOptionsActive() *stdsql.TxOptions {
+func (c *connHandler) chainOptionsActiveValue() stdsql.TxOptions {
 	if c.txOpts != nil {
-		return cloneTxOptions(c.txOpts)
+		return *c.txOpts
 	}
 	level := c.defaultIsolation()
 	if c.hasImplicitTx() {
 		level = c.implicitIsolation
 	}
-	return &stdsql.TxOptions{Isolation: level}
+	return stdsql.TxOptions{Isolation: level}
+}
+
+func (c *connHandler) chainOptionsActive() *stdsql.TxOptions {
+	opts := c.chainOptionsActiveValue()
+	return &opts
 }
 
 func (c *connHandler) setCurrentOptionsActive(opts *stdsql.TxOptions, tag string) error {
 	if c.directSess == nil {
-		return c.setCurrentOptions(opts, tag)
+		if opts == nil {
+			return c.setCurrentOptions(nil, tag)
+		}
+		cp := *opts
+		return c.setCurrentOptions(&cp, tag)
 	}
 	if c.hasImplicitTx() {
 		return &PGError{Code: SQLStateActiveSQLTransaction, Message: "SET TRANSACTION must be called before any query"}
@@ -202,7 +215,11 @@ func (c *connHandler) setCurrentOptionsActive(opts *stdsql.TxOptions, tag string
 		c.finishIsolation(false)
 		return err
 	}
-	c.txOpts = opts
+	if opts != nil {
+		c.setTxOpts(*opts)
+	} else {
+		c.txOpts = nil
+	}
 	return c.wc.writeCommandComplete(tag)
 }
 
@@ -253,7 +270,7 @@ func (c *connHandler) handleIsolationActive(sql string) (bool, error) {
 		if len(toks) < 8 || len(toks) > 9 {
 			return true, syntax
 		}
-		opts, err := parseBeginTxOptions(toks[5:])
+		opts, err := parseBeginTxOptionsValue(toks[5:])
 		if err != nil {
 			return true, err
 		}
@@ -277,9 +294,9 @@ func (c *connHandler) handleIsolationActive(sql string) (bool, error) {
 		return false, nil
 	}
 	if key == "transaction_isolation" {
-		opts := c.chainOptionsActive()
+		opts := c.chainOptionsActiveValue()
 		opts.Isolation = level
-		return true, c.setCurrentOptionsActive(opts, tag)
+		return true, c.setCurrentOptionsActive(&opts, tag)
 	}
 	c.stageIsolationDefault(level, local)
 	return true, c.wc.writeCommandComplete(tag)

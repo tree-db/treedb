@@ -540,8 +540,11 @@ func (tdb *DB) unlockPublicCommandWALNativeWaveGates() {
 // wave under ONE commandWALPublicOperationGate.RLock() -> ONE
 // commandWALPublicPublishMu.Lock() hold, deduplicating barrierSpare (passing at
 // most one spare to group.pendingBarrier and cleanly cancelling all surplus
-// spares) and returning unlock to release both gates strictly in LIFO order
-// after sharedGuard releases and atomic cut installation completes.
+// spares only after assignment succeeds) and returning unlock to release both
+// gates strictly in LIFO order after sharedGuard releases and atomic cut
+// installation completes. When returning err != nil with assignedCount == 0,
+// caller-supplied members[i].Spare tickets are left untouched so callers can
+// preserve them across standalone fallback or cancel them on exit.
 func (tdb *DB) registerPublicCommandWALNativeWave(
 	comps []*nativePublicCommandWALCompletion,
 	members []backenddb.NativeCommandWALWaveMember,
@@ -558,7 +561,7 @@ func (tdb *DB) registerPublicCommandWALNativeWave(
 		return cerr
 	}
 	if tdb == nil || !tdb.commandWALCached || tdb.backend == nil || len(members) == 0 || len(comps) != len(members) {
-		return 0, nil, errors.Join(ErrClosed, cancelRemainingSpares())
+		return 0, nil, ErrClosed
 	}
 
 	tdb.commandWALPublicOperationGate.RLock()
@@ -586,55 +589,81 @@ func (tdb *DB) registerPublicCommandWALNativeWave(
 	terminalErr := group.terminalErr
 	group.mu.Unlock()
 
-	if anyDurable && terminalErr != nil {
-		err = errors.Join(terminalErr, cancelRemainingSpares())
+	if terminalErr != nil {
 		returned = true
-		return 0, unlockFn, err
+		return 0, unlockFn, terminalErr
 	}
 
-	var barrier rootpublication.AcceptedTicket
+	poisonGroup := func(cause error) {
+		if tdb.backend != nil {
+			tdb.backend.MarkCommandWALRecoveryRequired()
+		}
+		group.mu.Lock()
+		if group.terminalErr == nil {
+			group.errors.Add(1)
+			group.setTerminalErrLocked(cause)
+		}
+		pendingBarrier := group.pendingBarrier
+		group.pendingBarrier = rootpublication.AcceptedTicket{}
+		group.pendingSingleton = 0
+		group.pendingFirstTicket = 0
+		group.pendingCount = 0
+		group.pendingDeadline = time.Time{}
+		group.pendingLastJoin = time.Time{}
+		group.pendingQueuedBehindLeader = false
+		group.pendingBulkCohort = false
+		group.pendingSealed = false
+		group.pendingCommits = 0
+		group.pendingBytes = 0
+		group.pendingForceTickets = group.pendingForceTickets[:0]
+		group.pendingTriggered = false
+		group.setCompletedTicketLocked(group.nextTicket)
+		group.cond.Broadcast()
+		group.mu.Unlock()
+		if pendingBarrier.Valid() {
+			_ = pendingBarrier.CancelAccepted()
+		}
+	}
+
+	// Select at most one barrier ticket. Caller-supplied spares stay in
+	// members[i].Spare until adopted by group.registerCollected or cancelled
+	// after wave assignment succeeds, so assignedCount == 0 returns preserve
+	// every member's pre-reserved spare intact for standalone fallback.
+	barrierMemberIdx := -1
+	var reservedBarrier rootpublication.AcceptedTicket
 	if needsBarrier {
 		for i, mc := range comps {
 			if mc.durable && members[i].Spare.Valid() {
-				barrier = members[i].Spare
-				members[i].Spare = rootpublication.AcceptedTicket{}
+				barrierMemberIdx = i
 				break
 			}
 		}
-		if !barrier.Valid() {
+		if barrierMemberIdx < 0 {
 			var prefix *rootpublication.Coordinator
 			var reserveErr error
 			prefix, _, reserveErr = tdb.backend.PrivateCOWAcceptedPrefix(tdb.txnOwner)
 			if reserveErr == nil {
-				barrier, reserveErr = prefix.ReserveAccepted(false)
+				reservedBarrier, reserveErr = prefix.ReserveAccepted(false)
 			}
 			if reserveErr != nil {
 				if reserveErr == rootpublication.ErrAcceptedCapacity {
 					reserveErr = memtable.ErrCOWCapacity
 				}
-				err = errors.Join(reserveErr, cancelRemainingSpares())
 				returned = true
-				return 0, unlockFn, err
+				return 0, unlockFn, reserveErr
 			}
 		}
-	}
-	if cancelErr := cancelRemainingSpares(); cancelErr != nil {
-		if barrier.Valid() {
-			cancelErr = errors.Join(cancelErr, barrier.CancelAccepted())
-			barrier = rootpublication.AcceptedTicket{}
-		}
-		returned = true
-		return 0, unlockFn, cancelErr
 	}
 	defer func() {
-		if barrier.Valid() {
-			if cancelErr := barrier.CancelAccepted(); cancelErr != nil {
+		if reservedBarrier.Valid() {
+			if cancelErr := reservedBarrier.CancelAccepted(); cancelErr != nil {
 				err = errors.Join(err, cancelErr)
 			}
-			barrier = rootpublication.AcceptedTicket{}
+			reservedBarrier = rootpublication.AcceptedTicket{}
 		}
 	}()
 
+	barrierConsumed := false
 	for i := range members {
 		mc := comps[i]
 		mc.registered = true
@@ -648,28 +677,48 @@ func (tdb *DB) registerPublicCommandWALNativeWave(
 			if lsn != 0 {
 				assignedCount = i + 1
 			}
+			if assignedCount > 0 {
+				poisonGroup(appendErr)
+				appendErr = errors.Join(appendErr, cancelRemainingSpares())
+			}
 			returned = true
 			return assignedCount, unlockFn, appendErr
 		}
 		if lsn == 0 {
 			mc.withdrawIntent()
+			failErr := backenddb.ErrCommandWALRejected
+			if assignedCount > 0 {
+				poisonGroup(failErr)
+				failErr = errors.Join(failErr, cancelRemainingSpares())
+			}
 			returned = true
-			return assignedCount, unlockFn, backenddb.ErrCommandWALRejected
+			return assignedCount, unlockFn, failErr
 		}
 		var memberBarrier rootpublication.AcceptedTicket
-		if mc.durable && barrier.Valid() {
-			memberBarrier = barrier
+		if mc.durable && needsBarrier && !barrierConsumed {
+			if barrierMemberIdx >= 0 {
+				memberBarrier = members[barrierMemberIdx].Spare
+			} else if reservedBarrier.Valid() {
+				memberBarrier = reservedBarrier
+			}
 		}
 		ticket, leader, regErr := group.registerCollected(mc.bytes, mc.durable, false, false, true, memberBarrier)
 		if regErr != nil {
 			mc.registration.assignedLSN = lsn
 			mc.withdrawIntent()
 			assignedCount = i + 1
+			poisonGroup(regErr)
+			regErr = errors.Join(regErr, cancelRemainingSpares())
 			returned = true
 			return assignedCount, unlockFn, regErr
 		}
 		if memberBarrier.Valid() {
-			barrier = rootpublication.AcceptedTicket{}
+			barrierConsumed = true
+			if barrierMemberIdx >= 0 {
+				members[barrierMemberIdx].Spare = rootpublication.AcceptedTicket{}
+			} else {
+				reservedBarrier = rootpublication.AcceptedTicket{}
+			}
 		}
 		mc.registration = publicCommandWALRegistration{
 			publicCommandWALPublication: publicCommandWALPublication{ticket: ticket},
@@ -682,6 +731,11 @@ func (tdb *DB) registerPublicCommandWALNativeWave(
 		}
 		mc.withdrawIntent()
 		assignedCount = i + 1
+	}
+	if cancelErr := cancelRemainingSpares(); cancelErr != nil {
+		poisonGroup(cancelErr)
+		returned = true
+		return assignedCount, unlockFn, cancelErr
 	}
 	returned = true
 	return assignedCount, unlockFn, nil

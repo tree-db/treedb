@@ -1235,10 +1235,6 @@ func (p *nativeJSONLogicalGroup) PrepareCombinedNativePrimaryBatch(latest backen
 	return prepareCombinedNativePrimaryUpdates(latest, exact, plans)
 }
 
-func (p *nativeJSONLogicalGroup) AdoptCombinedNativePrimaryBatch(state backenddb.NativeSemanticState, plans []backenddb.NativePrimaryBatchCombinable) {
-	adoptCombinedNativePrimaryUpdates(state, plans)
-}
-
 func (p *nativeJSONLogicalGroup) PrepareNativePublication(latest backenddb.NativeSemanticState, exact *backenddb.Snapshot) (backenddb.NativeFinalizedPublication, error) {
 	custody := p.custody
 	if p.returnCustodyOnInstall {

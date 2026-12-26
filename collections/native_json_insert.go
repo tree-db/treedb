@@ -1488,59 +1488,6 @@ func prepareCombinedNativePrimaryUpdates(
 	return backenddb.NativeFinalizedPublication{State: next}, nil
 }
 
-// adoptCombinedNativePrimaryUpdates infallibly attaches each replacement
-// collection produced by prepareCombinedNativePrimaryUpdates to the first
-// participating plan's pre-sized sparse custody right before atomic cut swap.
-func adoptCombinedNativePrimaryUpdates(state backenddb.NativeSemanticState, plans []backenddb.NativePrimaryBatchCombinable) {
-	next, ok := state.(*nativeEngineVersion)
-	if !ok || next == nil {
-		panic("collections: invalid combined native state for custody adoption")
-	}
-	var (
-		incs       [nativeMultiPrimaryFastMax]uint64
-		firstOwner [nativeMultiPrimaryFastMax]*nativeJSONLogicalGroup
-		numCols    int
-	)
-	for i := range plans {
-		gPlan := plans[i].(*nativeJSONLogicalGroup)
-		for bi := 0; bi < gPlan.count; bi++ {
-			inc := gPlan.bindings[bi].incarnation
-			seen := false
-			for k := 0; k < numCols; k++ {
-				if incs[k] == inc {
-					seen = true
-					break
-				}
-			}
-			if !seen {
-				incs[numCols] = inc
-				firstOwner[numCols] = gPlan
-				numCols++
-			}
-		}
-	}
-	for k := 0; k < numCols; k++ {
-		var replacement *nativeCollectionState
-		if next.preparation != nil && k < len(next.preparation.ownedCollections) && next.preparation.ownedCollections[k].incarnation == incs[k] {
-			replacement = next.preparation.ownedCollections[k]
-		} else {
-			replacement, _ = next.collections.Get(incs[k])
-		}
-		if replacement == nil {
-			panic("collections: missing combined replacement collection")
-		}
-		(nativeCollectionLifetime{}).Retain(replacement)
-		firstOwner[k].custody.adoptCollection(replacement)
-	}
-	for i := range plans {
-		gPlan := plans[i].(*nativeJSONLogicalGroup)
-		if gPlan.returnCustodyOnInstall {
-			gPlan.custody = nil
-		}
-		gPlan.prepared = next
-	}
-}
-
 func prepareNativeCollectionChanges(base *nativeEngineVersion, changes []nativeJSONPrimaryChange, named []nativeNamedCollectionChange, reportProjection bool) (*nativeEngineVersion, error) {
 	count := len(changes) + len(named)
 	if base == nil || base.inventory != nil || count == 0 || (len(changes) != 0 && len(named) != 0) {

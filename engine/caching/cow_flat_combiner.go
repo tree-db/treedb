@@ -1448,11 +1448,11 @@ func releaseNativeWaveScratch(s *nativeWaveScratch) {
 	clear(s.writeKeys)
 	clear(s.readKeys)
 	clear(s.primaryKeys)
-	clear(s.trialPrimary)
+	clear(s.trialPrimary[:cap(s.trialPrimary)])
 	s.trialPrimary = s.trialPrimary[:0]
-	clear(s.combinedEffects)
+	clear(s.combinedEffects[:cap(s.combinedEffects)])
 	s.combinedEffects = s.combinedEffects[:0]
-	clear(s.plans)
+	clear(s.plans[:cap(s.plans)])
 	s.plans = s.plans[:0]
 	nativeWaveScratchPool.Put(s)
 }
@@ -1493,7 +1493,9 @@ func (b *Batch) eligibleForCOWFlatCombinerNative(syncWrite bool) (*cowNativeComm
 		return nil, false
 	}
 	if native.Finalizer != nil || native.Resources != nil || native.ObserveAssigned != nil ||
-		native.RequireInlineCompositeRaw || native.RequestJournalCompletion {
+		native.RequireInlineCompositeRaw || native.RequestJournalCompletion ||
+		native.PrebuiltEffects != nil || len(native.Projections) != 0 ||
+		native.AdmittedBytes != 0 || native.CleanupBytes != 0 {
 		return nil, false
 	}
 	if native.State != nil || native.Reprepare == nil {
@@ -1503,7 +1505,7 @@ func (b *Batch) eligibleForCOWFlatCombinerNative(syncWrite bool) (*cowNativeComm
 	if !ok || !combinable.CanCombineNativePrimaryBatch() {
 		return nil, false
 	}
-	if native.BeforeLogicalInstall != nil || native.AfterLogicalInstall != nil {
+	if native.BeforeLogicalInstall != nil || native.AfterLogicalInstall != nil || native.LogicalInstallFenceKey != 0 {
 		if native.LogicalInstallFenceKey == 0 ||
 			native.AcquireLogicalInstallFence == nil ||
 			native.BumpLogicalInstallSeq == nil ||
@@ -1800,6 +1802,9 @@ func (db *DB) executeNativeCOWFlatCombinerGroup(group []*cowCombinerReq) {
 		accepted             [cowFlatCombinerMaxGroup]*cowCombinerReq
 		acceptedCount        int
 		assignedCount        int
+		walAppendInFlight    bool
+		waveMembers          [cowFlatCombinerMaxGroup]backenddb.NativeCommandWALWaveMember
+		waveMembersActive    int
 		scratch              *nativeWaveScratch
 	)
 
@@ -1826,10 +1831,11 @@ func (db *DB) executeNativeCOWFlatCombinerGroup(group []*cowCombinerReq) {
 
 	defer func() {
 		if !waveCompleted {
-			anyAssigned := assignedCount > 0
+			anyAssigned := walAppendInFlight || assignedCount > 0
 			if !anyAssigned {
 				for _, r := range group {
-					if r.b.cowState.receipt.Assigned {
+					if r.b.cowState.receipt.Assigned ||
+						(r.nativeReq != nil && r.nativeReq.intent != nil && r.nativeReq.intent.AssignedLSN() != 0) {
 						anyAssigned = true
 						break
 					}
@@ -1842,13 +1848,29 @@ func (db *DB) executeNativeCOWFlatCombinerGroup(group []*cowCombinerReq) {
 					c.prefix.PoisonAccepted(backenddb.ErrRecoveryRequired)
 				}
 				for _, r := range group {
-					if r.b.cowState.receipt.Assigned {
+					var intentLSN uint64
+					if r.nativeReq != nil && r.nativeReq.intent != nil {
+						intentLSN = r.nativeReq.intent.AssignedLSN()
+					}
+					if r.b.cowState.receipt.Assigned || intentLSN != 0 {
+						if intentLSN != 0 && r.b.cowState.receipt.AssignedLSN == 0 {
+							r.b.cowState.receipt.AssignedLSN = intentLSN
+						}
+						r.b.cowState.receipt.Assigned = true
 						r.b.cowState.receipt.Uncertain = true
 						r.b.cowState.accepted = rootpublication.AcceptedTicket{}
 					} else if r.b.cowState.accepted.Valid() {
 						_ = r.b.cowState.accepted.CancelAccepted()
 						r.b.cowState.accepted = rootpublication.AcceptedTicket{}
 					}
+				}
+			}
+			// Cancel any unconsumed wave barrier spares on panic unwind.
+			for i := 0; i < waveMembersActive; i++ {
+				if waveMembers[i].Spare.Valid() {
+					s := waveMembers[i].Spare
+					waveMembers[i].Spare = rootpublication.AcceptedTicket{}
+					_ = s.CancelAccepted()
 				}
 			}
 			// Never false-ACK an uncommitted follower on panic unwind.
@@ -1953,7 +1975,9 @@ func (db *DB) executeNativeCOWFlatCombinerGroup(group []*cowCombinerReq) {
 		}
 		plan := b.cowState.native.plan
 		combinable, ok := plan.Reprepare.(backenddb.NativePrimaryBatchCombinable)
-		if !ok || !combinable.CanCombineNativePrimaryBatch() || plan.ValidateWriteEffects != nil {
+		if !ok || !combinable.CanCombineNativePrimaryBatch() || plan.ValidateWriteEffects != nil ||
+			plan.PrebuiltEffects != nil || len(plan.Projections) != 0 ||
+			plan.AdmittedBytes != 0 || plan.CleanupBytes != 0 {
 			r.fallbackStandalone = true
 			continue
 		}
@@ -2143,7 +2167,7 @@ func (db *DB) executeNativeCOWFlatCombinerGroup(group []*cowCombinerReq) {
 
 	combinedPub, prepErr := scratch.plans[0].PrepareCombinedNativePrimaryBatch(latest, exact, scratch.plans)
 	pendingState = combinedPub.State
-	if prepErr != nil || pendingState == nil {
+	if prepErr != nil || pendingState == nil || len(combinedPub.Projections) != 0 {
 		cancelNewlyReserved()
 		failPreLSNFallback()
 		return
@@ -2217,8 +2241,8 @@ func (db *DB) executeNativeCOWFlatCombinerGroup(group []*cowCombinerReq) {
 		accepted[i].b.cowState.inPublication = true
 	}
 
-	if group[0].nativeHasBridge {
-		var waveMembers [cowFlatCombinerMaxGroup]backenddb.NativeCommandWALWaveMember
+	if accepted[0].nativeHasBridge {
+		waveMembersActive = m
 		for i := 0; i < m; i++ {
 			ri := accepted[i]
 			nr := ri.nativeReq
@@ -2234,17 +2258,36 @@ func (db *DB) executeNativeCOWFlatCombinerGroup(group []*cowCombinerReq) {
 			}
 		}
 		waveComp := accepted[0].nativeReq.completion.(backenddb.NativeCommandWALWaveCompletion)
+		walAppendInFlight = true
 		regAssigned, pubUnlock, regErr := waveComp.RegisterNativeCommandWALWave(waveMembers[:m])
+		walAppendInFlight = false
 		wavePublicUnlock = pubUnlock
 		assignedCount = regAssigned
 		if regErr != nil {
 			if assignedCount > 0 {
+				waveMembersActive = 0
 				poisonWave(assignedCount, regErr)
 				return
 			}
+			// assignedCount == 0: restore every unconsumed barrierSpare back
+			// onto its owning request so fallback members retain their
+			// pre-reserved barrier spare (and any errored member cancels its
+			// own spare cleanly in writeNativePublication).
 			for i := 0; i < m; i++ {
-				accepted[i].b.cowState.inPublication = false
+				ri := accepted[i]
+				nr := ri.nativeReq
+				if waveMembers[i].Spare.Valid() {
+					nr.barrierSpare = waveMembers[i].Spare
+					waveMembers[i].Spare = rootpublication.AcceptedTicket{}
+				}
+				if ri.b.cowState.native != nil && nr.durable {
+					if _, ok := nr.completion.(backenddb.NativeCommandWALSpareCompletion); ok {
+						ri.b.cowState.native.barrierSpareSlot = &nr.barrierSpare
+					}
+				}
+				ri.b.cowState.inPublication = false
 			}
+			waveMembersActive = 0
 			cancelNewlyReserved()
 			if !activeGroup.member0Attempted && errors.Is(regErr, memtable.ErrCOWCapacity) {
 				failPreLSNFallback()
@@ -2260,9 +2303,12 @@ func (db *DB) executeNativeCOWFlatCombinerGroup(group []*cowCombinerReq) {
 			waveCompleted = true
 			return
 		}
+		waveMembersActive = 0
 	} else {
 		for i := 0; i < m; i++ {
+			walAppendInFlight = true
 			lsn, appendErr := accepted[i].nativeReq.appendWave(false)
+			walAppendInFlight = false
 			if appendErr != nil || lsn == 0 {
 				if appendErr == nil {
 					appendErr = backenddb.ErrCommandWALRejected
@@ -2433,25 +2479,26 @@ func (db *DB) executeNativeCOWFlatCombinerGroup(group []*cowCombinerReq) {
 
 	var waveCompletions [cowFlatCombinerMaxGroup]rootpublication.AcceptedCleanupCompletion
 	enqueuedCleanup := false
-	c.semanticMu.Lock()
-	unlockWriter()
-	for i := 0; i < m; i++ {
-		owner := stackOwners[i]
-		if owner == nil {
-			continue
+	func() {
+		c.semanticMu.Lock()
+		defer c.semanticMu.Unlock()
+		unlockWriter()
+		for i := 0; i < m; i++ {
+			owner := stackOwners[i]
+			if owner == nil {
+				continue
+			}
+			_, record, comp, detachErr := owner.detachAcceptedCleanup()
+			if detachErr != nil {
+				panic(detachErr)
+			}
+			waveCompletions[i] = comp
+			if record != nil {
+				c.enqueueSemanticLocked(record)
+				enqueuedCleanup = true
+			}
 		}
-		_, record, comp, detachErr := owner.detachAcceptedCleanup()
-		if detachErr != nil {
-			c.semanticMu.Unlock()
-			panic(detachErr)
-		}
-		waveCompletions[i] = comp
-		if record != nil {
-			c.enqueueSemanticLocked(record)
-			enqueuedCleanup = true
-		}
-	}
-	c.semanticMu.Unlock()
+	}()
 	if enqueuedCleanup {
 		c.wakeSemanticCleanup()
 	}

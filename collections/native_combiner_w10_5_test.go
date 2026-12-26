@@ -1,7 +1,9 @@
 package collections
 
 import (
+	"bytes"
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -15,7 +17,103 @@ import (
 	"time"
 
 	treedb "treedb.dev"
+	"treedb.dev/internal/commitlog"
 )
+
+func w10_5_FindActiveCommandWALSegment(t *testing.T, dir string) string {
+	t.Helper()
+	var bestName, bestPath string
+	err := filepath.Walk(dir, func(path string, info os.FileInfo, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if info.IsDir() || info.Size() == 0 {
+			return nil
+		}
+		name := info.Name()
+		if !commitlog.IsCommandSegmentName(name) {
+			return nil
+		}
+		if bestPath == "" || name > bestName {
+			bestName = name
+			bestPath = path
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("walk %s for CommandWAL segment: %v", dir, err)
+	}
+	if bestPath == "" {
+		t.Fatalf("could not locate any non-empty CommandWAL segment in %s", dir)
+	}
+	return bestPath
+}
+
+func w10_5_TearLastFrame(t *testing.T, segPath string) {
+	t.Helper()
+	image, err := os.ReadFile(segPath)
+	if err != nil {
+		t.Fatalf("ReadFile(%s): %v", segPath, err)
+	}
+	if bytes.HasPrefix(image, []byte("TDBWAL")) {
+		extMagic := []byte{'T', 'D', 'B', 'E', 'X', 'T', 3, 0}
+		pos := bytes.LastIndex(image, extMagic)
+		if pos < 4096 || pos+96 > len(image) {
+			t.Fatalf("fixed WAL %s missing extent start witness", filepath.Base(segPath))
+		}
+		end := int64(binary.LittleEndian.Uint64(image[pos+48 : pos+56]))
+		if end <= int64(pos)+96+8+56 || end > int64(len(image)) {
+			t.Fatalf("fixed WAL %s invalid extent end=%d for start=%d len=%d", filepath.Base(segPath), end, pos, len(image))
+		}
+		clear(image[int64(pos)+96+8+56 : end])
+		if err := os.WriteFile(segPath, image, 0o600); err != nil {
+			t.Fatalf("WriteFile(%s): %v", segPath, err)
+		}
+		return
+	}
+	if len(image) <= 4 {
+		t.Fatalf("stream WAL %s too small (%d bytes)", filepath.Base(segPath), len(image))
+	}
+	if err := os.Truncate(segPath, int64(len(image)-4)); err != nil {
+		t.Fatalf("Truncate(%s): %v", segPath, err)
+	}
+}
+
+func w10_5_AppendTornTail(t *testing.T, segPath string, nextLSN uint64, class commitlog.CommandDurabilityClass) {
+	t.Helper()
+	payload, err := commitlog.EncodeRawKVBatchPayload([]commitlog.RawKVOperation{{
+		Op:    commitlog.RawKVOpSet,
+		Key:   []byte("w10_5_uncommitted_torn_tail"),
+		Value: []byte("torn-trailing-frame-payload-bytes"),
+	}})
+	if err != nil {
+		t.Fatalf("EncodeRawKVBatchPayload: %v", err)
+	}
+	w, err := commitlog.NewWriterWithOptions(segPath, commitlog.Options{})
+	if err != nil {
+		t.Fatalf("NewWriterWithOptions(%s): %v", segPath, err)
+	}
+	if err := w.AppendCommandV2(commitlog.CommandEnvelope{
+		Version:         commitlog.CommandFrameVersionV2,
+		LSN:             nextLSN,
+		Kind:            commitlog.CommandKindRawKVBatch,
+		Scope:           commitlog.CommandScopeRawKV,
+		DurabilityClass: class,
+		PayloadFormat:   commitlog.PayloadFormatRawKVBatchV1,
+		Payload:         payload,
+	}); err != nil {
+		_ = w.Close()
+		t.Fatalf("AppendCommandV2(torn tail): %v", err)
+	}
+	if err := w.Flush(); err != nil {
+		_ = w.Close()
+		t.Fatalf("Flush(torn tail): %v", err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatalf("Close(torn tail): %v", err)
+	}
+	w10_5_TearLastFrame(t, segPath)
+}
 
 func w10_5_StatU64(stats map[string]string, key string) uint64 {
 	v, _ := strconv.ParseUint(stats[key], 10, 64)
@@ -211,10 +309,33 @@ func TestW10_5_NativeFlatCombinerDurableAndRelaxedCorrectnessAndWALReplay(t *tes
 			verifyDocs("live", mgr)
 
 			// Simulate sudden crash BEFORE Close() (unflushed COW cut + on-disk CommandWAL).
-			var crashDir string
+			var (
+				crashDir           string
+				tornDurableDir     string
+				truncRelaxedDir    string
+				appliedBeforeCrash uint64
+				liveMaxBeforeCrash uint64
+			)
 			if tc.crashCopy {
+				appliedBeforeCrash = w10_5_StatU64(stats, "treedb.command_wal.applied_lsn")
+				liveMaxBeforeCrash = w10_5_StatU64(stats, "treedb.command_wal.live_max_lsn")
+				if liveMaxBeforeCrash <= appliedBeforeCrash {
+					t.Fatalf("expected unflushed CommandWAL frames before crash copy: live_max_lsn=%d applied_lsn=%d",
+						liveMaxBeforeCrash, appliedBeforeCrash)
+				}
 				crashDir = filepath.Join(t.TempDir(), "crash_replay")
 				w10_5_CopyDirForCrash(t, dir, crashDir)
+
+				// Case A: torn trailing durable frame must fail closed with ErrCorrupt.
+				tornDurableDir = filepath.Join(t.TempDir(), "crash_torn_durable")
+				w10_5_CopyDirForCrash(t, crashDir, tornDurableDir)
+				w10_5_AppendTornTail(t, w10_5_FindActiveCommandWALSegment(t, tornDurableDir), liveMaxBeforeCrash+1, commitlog.CommandDurabilityDurable)
+
+				// Case B: torn trailing partial relaxed frame strictly after durable
+				// prefix must truncate cleanly on reopen and recover 100% of docs.
+				truncRelaxedDir = filepath.Join(t.TempDir(), "crash_trailing_partial_frame")
+				w10_5_CopyDirForCrash(t, crashDir, truncRelaxedDir)
+				w10_5_AppendTornTail(t, w10_5_FindActiveCommandWALSegment(t, truncRelaxedDir), liveMaxBeforeCrash+1, commitlog.CommandDurabilityRelaxed)
 			}
 
 			if err := mgr.Close(); err != nil {
@@ -237,12 +358,46 @@ func TestW10_5_NativeFlatCombinerDurableAndRelaxedCorrectnessAndWALReplay(t *tes
 			// Crash-recovery CommandWAL replay check (durable profile).
 			if tc.crashCopy {
 				dbCrash, mgrCrash := w10_5_OpenProfileManager(t, crashDir, tc.profile)
+				crashStats := dbCrash.Stats()
+				appliedAfterReplay := w10_5_StatU64(crashStats, "treedb.command_wal.applied_lsn")
+				if appliedAfterReplay <= appliedBeforeCrash || appliedAfterReplay < liveMaxBeforeCrash {
+					t.Fatalf("expected CommandWAL replay to advance applied_lsn past %d (live_max=%d), got %d",
+						appliedBeforeCrash, liveMaxBeforeCrash, appliedAfterReplay)
+				}
 				verifyDocs("crash_wal_replay", mgrCrash)
 				if err := mgrCrash.Close(); err != nil {
 					t.Fatalf("mgrCrash.Close: %v", err)
 				}
 				if err := dbCrash.Close(); err != nil {
 					t.Fatalf("dbCrash.Close: %v", err)
+				}
+
+				// Torn final durable frame must fail closed with commitlog.ErrCorrupt.
+				tornOpts := treedb.OptionsForSemantic(tc.profile, tornDurableDir)
+				tornOpts.MemtableMode = "cow_btree"
+				tornOpts.FlushThreshold = 64 << 20
+				tornOpts.ValueLog.PointerThreshold = 1 << 30
+				if dbTorn, openErr := treedb.Open(tornOpts); openErr == nil {
+					_ = dbTorn.Close()
+					t.Fatal("expected torn trailing durable CommandWAL frame to fail closed on Open")
+				} else if !errors.Is(openErr, commitlog.ErrCorrupt) {
+					t.Fatalf("expected commitlog.ErrCorrupt for torn durable tail, got: %v", openErr)
+				}
+
+				// Torn trailing-partial-relaxed-frame truncation + reopen check.
+				dbTrunc, mgrTrunc := w10_5_OpenProfileManager(t, truncRelaxedDir, tc.profile)
+				truncStats := dbTrunc.Stats()
+				appliedAfterTrunc := w10_5_StatU64(truncStats, "treedb.command_wal.applied_lsn")
+				if appliedAfterTrunc <= appliedBeforeCrash || appliedAfterTrunc < liveMaxBeforeCrash {
+					t.Fatalf("expected torn-tail CommandWAL replay to advance applied_lsn past %d (live_max=%d), got %d",
+						appliedBeforeCrash, liveMaxBeforeCrash, appliedAfterTrunc)
+				}
+				verifyDocs("crash_wal_trailing_partial_frame", mgrTrunc)
+				if err := mgrTrunc.Close(); err != nil {
+					t.Fatalf("mgrTrunc.Close: %v", err)
+				}
+				if err := dbTrunc.Close(); err != nil {
+					t.Fatalf("dbTrunc.Close: %v", err)
 				}
 			}
 		})
@@ -484,6 +639,118 @@ func TestW10_5_NativeFlatCombinerDisjointnessNonPointAndMVCCFenceRace(t *testing
 		groups, coalesced, stats["treedb.cache.cow.native_combiner_fallbacks"])
 	if groups == 0 || coalesced < 2 {
 		t.Fatalf("expected native combiner activation under stress, got groups=%d coalesced=%d", groups, coalesced)
+	}
+}
+
+func TestW10_5_NativeFlatCombinerDualCollectionManagerFenceOrderDeadlockFreedom(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	db, mgrA := w10_5_OpenProfileManager(t, dir, treedb.ProfileCommandWALDurable)
+	backend, err := db.NativeSemanticBackend()
+	if err != nil {
+		_ = mgrA.Close()
+		_ = db.Close()
+		t.Fatalf("NativeSemanticBackend: %v", err)
+	}
+	mgrB := NewCollectionManager(backend)
+	defer func() {
+		_ = mgrB.Close()
+		_ = mgrA.Close()
+		_ = db.Close()
+	}()
+
+	if _, err := mgrA.CreateCollection(&CollectionMeta{Name: "w10_5_dual_a"}); err != nil {
+		t.Fatalf("CreateCollection A: %v", err)
+	}
+	if _, err := mgrA.CreateCollection(&CollectionMeta{Name: "w10_5_dual_b"}); err != nil {
+		t.Fatalf("CreateCollection B: %v", err)
+	}
+	w10_5_SeedDoc(t, mgrA, "w10_5_dual_a", "seed", []byte(`{"v":0}`))
+	w10_5_SeedDoc(t, mgrB, "w10_5_dual_b", "seed", []byte(`{"v":0}`))
+
+	const (
+		workers = 16
+		iters   = 15
+	)
+	var (
+		wg      sync.WaitGroup
+		auxWG   sync.WaitGroup
+		stopAux atomic.Bool
+		errCh   = make(chan error, workers+4)
+		doneCh  = make(chan struct{})
+	)
+
+	// Concurrent BeginTransaction readers on both CollectionManagers exercising
+	// both distinct nativeSeqFence RWMutexes while waves acquire them sorted by uintptr.
+	for _, m := range []*CollectionManager{mgrA, mgrB} {
+		auxWG.Add(1)
+		go func(mgr *CollectionManager) {
+			defer auxWG.Done()
+			for !stopAux.Load() {
+				tx, err := mgr.BeginTransaction(TransactionOptions{ReadOnly: true})
+				if err != nil {
+					errCh <- err
+					return
+				}
+				_, _ = tx.Get("w10_5_dual_a", []byte("seed"))
+				_ = tx.Abort()
+			}
+		}(m)
+	}
+
+	// Half submit through mgrA (fence A) and half through mgrB (fence B) concurrently.
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for iter := 0; iter < iters; iter++ {
+				useA := (id+iter)%2 == 0
+				mgr := mgrA
+				col := "w10_5_dual_a"
+				if !useA {
+					mgr = mgrB
+					col = "w10_5_dual_b"
+				}
+				tx, err := mgr.BeginTransaction()
+				if err != nil {
+					errCh <- err
+					return
+				}
+				docID := []byte(fmt.Sprintf("dual-%02d-%04d", id, iter))
+				if _, err := tx.Insert(col, docID, []byte(fmt.Sprintf(`{"w":%d,"i":%d}`, id, iter))); err != nil {
+					_ = tx.Abort()
+					errCh <- err
+					return
+				}
+				if err := tx.Commit(ctx); err != nil {
+					errCh <- err
+					return
+				}
+			}
+		}(w)
+	}
+
+	go func() {
+		wg.Wait()
+		stopAux.Store(true)
+		auxWG.Wait()
+		close(doneCh)
+	}()
+
+	select {
+	case <-doneCh:
+	case <-time.After(30 * time.Second):
+		t.Fatal("deadlock detected in dual CollectionManager (A+B vs B+A fence) concurrent wave test")
+	}
+	close(errCh)
+	for err := range errCh {
+		t.Fatal(err)
+	}
+
+	stats := db.Stats()
+	groups := w10_5_StatU64(stats, "treedb.cache.cow.native_combiner_groups")
+	if groups == 0 {
+		t.Fatalf("expected dual-fence commits to coalesce into waves, got groups=%d", groups)
 	}
 }
 

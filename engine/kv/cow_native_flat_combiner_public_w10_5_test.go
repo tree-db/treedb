@@ -89,8 +89,6 @@ func (p *w10_5_PublicCombinablePlan) PrepareCombinedNativePrimaryBatch(_ backend
 	}
 	return backenddb.NativeFinalizedPublication{State: st}, nil
 }
-func (p *w10_5_PublicCombinablePlan) AdoptCombinedNativePrimaryBatch(_ backenddb.NativeSemanticState, _ []backenddb.NativePrimaryBatchCombinable) {
-}
 
 var w10_5_RegisterNoopOnce sync.Once
 
@@ -179,12 +177,18 @@ func TestW10_5_PublicNativeCommandWALWaveBarrierSpareDedupAndMixedRawKV(t *testi
 		nativeIters   = 20
 		rawWorkers    = 4
 	)
+	type rawKVRecord struct {
+		k []byte
+		v []byte
+	}
 	var (
-		wg       sync.WaitGroup
-		auxWG    sync.WaitGroup
-		stopAux  atomic.Bool
-		errCh    = make(chan error, nativeWorkers+rawWorkers+4)
-		doneChan = make(chan struct{})
+		wg           sync.WaitGroup
+		auxWG        sync.WaitGroup
+		stopAux      atomic.Bool
+		rawMu        sync.Mutex
+		rawCommitted []rawKVRecord
+		errCh        = make(chan error, nativeWorkers+rawWorkers+4)
+		doneChan     = make(chan struct{})
 	)
 
 	// Concurrent raw-KV Batch.WriteSync sharing the SAME db.cowCombiner queue.
@@ -211,6 +215,9 @@ func TestW10_5_PublicNativeCommandWALWaveBarrierSpareDedupAndMixedRawKV(t *testi
 					errCh <- err
 					return
 				}
+				rawMu.Lock()
+				rawCommitted = append(rawCommitted, rawKVRecord{k: k, v: v})
+				rawMu.Unlock()
 			}
 		}(r)
 	}
@@ -247,11 +254,16 @@ func TestW10_5_PublicNativeCommandWALWaveBarrierSpareDedupAndMixedRawKV(t *testi
 					key:         []byte(key),
 				}
 				pub := &backenddb.NativePreparedPublication{
-					Basis:                      tx.State(),
-					StartSequence:              tx.LogicalSequence(),
-					Reprepare:                  plan,
-					BeforeLogicalInstall:       fenceMu.Lock,
-					AfterLogicalInstall:        func(bool) { fenceMu.Unlock() },
+					Basis:                tx.State(),
+					StartSequence:        tx.LogicalSequence(),
+					Reprepare:            plan,
+					BeforeLogicalInstall: fenceMu.Lock,
+					AfterLogicalInstall: func(installed bool) {
+						if installed {
+							seqBumps.Add(1)
+						}
+						fenceMu.Unlock()
+					},
 					LogicalInstallFenceKey:     uintptr(unsafe.Pointer(&fenceMu)),
 					AcquireLogicalInstallFence: fenceMu.Lock,
 					BumpLogicalInstallSeq: func(installed bool) {
@@ -279,6 +291,10 @@ func TestW10_5_PublicNativeCommandWALWaveBarrierSpareDedupAndMixedRawKV(t *testi
 					errCh <- fmt.Errorf("worker %d iter %d incomplete receipt: %+v", id, iter, res)
 					return
 				}
+				if gotBumps := seqBumps.Load(); gotBumps != 1 {
+					errCh <- fmt.Errorf("worker %d iter %d seqBumps=%d, want 1", id, iter, gotBumps)
+					return
+				}
 			}
 		}(w)
 	}
@@ -303,15 +319,68 @@ func TestW10_5_PublicNativeCommandWALWaveBarrierSpareDedupAndMixedRawKV(t *testi
 	stats := database.Stats()
 	groups := kvStatU64(stats, "treedb.cache.cow.native_combiner_groups")
 	coalesced := kvStatU64(stats, "treedb.cache.cow.native_combiner_coalesced_commits")
-	t.Logf("public durable native wave stats: groups=%d coalesced=%d fallbacks=%s",
-		groups, coalesced, stats["treedb.cache.cow.native_combiner_fallbacks"])
+	t.Logf("public durable native wave stats: groups=%d coalesced=%d fallbacks=%s rawCommitted=%d",
+		groups, coalesced, stats["treedb.cache.cow.native_combiner_fallbacks"], len(rawCommitted))
 	if groups == 0 || coalesced < 2 {
 		t.Fatalf("expected native flat combiner activation: groups=%d coalesced=%d", groups, coalesced)
 	}
 
-	// Verify raw writes survived alongside native waves.
-	got, err := database.Get([]byte("raw:0:00000"))
-	if err != nil || !bytes.Equal(got, []byte("rv:0:00000")) {
-		t.Fatalf("raw:0:00000 got=%q err=%v", got, err)
+	// Verify EVERY succeeded raw write survived alongside native waves.
+	if len(rawCommitted) == 0 {
+		t.Fatal("expected at least 1 concurrent raw-KV WriteSync commit")
+	}
+	for _, rec := range rawCommitted {
+		got, err := database.Get(rec.k)
+		if err != nil || !bytes.Equal(got, rec.v) {
+			t.Fatalf("%s got=%q err=%v want=%q", rec.k, got, err, rec.v)
+		}
+	}
+}
+
+func TestW10_5_RegisterNativeCommandWALWaveDuplicateAndTerminalErr(t *testing.T) {
+	opts := OptionsFor(ProfileCommandWALDurable, t.TempDir())
+	opts.MemtableMode = "cow_btree"
+	database, err := Open(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = database.Close() }()
+
+	// 1) Duplicate *nativePublicCommandWALCompletion pointer must be rejected.
+	c1, err := database.PrepareNativeCommandWAL(64, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c1.ReleaseNativeCommandWAL()
+	waveComp := c1.(backenddb.NativeCommandWALWaveCompletion)
+	appendCalled := false
+	members := []backenddb.NativeCommandWALWaveMember{
+		{Completion: c1, AppendFrame: func(bool) (uint64, error) { appendCalled = true; return 1, nil }},
+		{Completion: c1, AppendFrame: func(bool) (uint64, error) { appendCalled = true; return 2, nil }},
+	}
+	if assigned, unlock, err := waveComp.RegisterNativeCommandWALWave(members); err == nil || assigned != 0 || unlock != nil || appendCalled {
+		t.Fatalf("duplicate completion expected error without append: assigned=%d unlock=%v err=%v appendCalled=%v", assigned, unlock != nil, err, appendCalled)
+	}
+
+	// 2) All-relaxed wave must fail closed BEFORE AppendFrame when group.terminalErr != nil.
+	c2, err := database.PrepareNativeCommandWAL(64, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c2.ReleaseNativeCommandWAL()
+	wantTerm := ErrRecoveryRequired
+	database.commandWALGroupCommit.mu.Lock()
+	database.commandWALGroupCommit.setTerminalErrLocked(wantTerm)
+	database.commandWALGroupCommit.mu.Unlock()
+	members2 := []backenddb.NativeCommandWALWaveMember{
+		{Completion: c1, AppendFrame: func(bool) (uint64, error) { appendCalled = true; return 1, nil }},
+		{Completion: c2, AppendFrame: func(bool) (uint64, error) { appendCalled = true; return 2, nil }},
+	}
+	assigned, unlock, err := waveComp.RegisterNativeCommandWALWave(members2)
+	if unlock != nil {
+		unlock()
+	}
+	if err != wantTerm || assigned != 0 || appendCalled {
+		t.Fatalf("all-relaxed wave with terminalErr: assigned=%d err=%v appendCalled=%v want=%v", assigned, err, appendCalled, wantTerm)
 	}
 }

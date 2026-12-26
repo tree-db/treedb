@@ -302,11 +302,6 @@ type NativePrimaryBatchCombinable interface {
 	// cleanly fall back standalone. Any non-nil State on error is ONE owned
 	// private edge whose Release refunds 100% of COWBudget bytes and refcounts.
 	PrepareCombinedNativePrimaryBatch(latest NativeSemanticState, exact *Snapshot, plans []NativePrimaryBatchCombinable) (NativeFinalizedPublication, error)
-	// AdoptCombinedNativePrimaryBatch infallibly attaches each replacement
-	// collection from state onto the first participating plan's sparse custody
-	// immediately before atomic cut installation. It performs no allocations
-	// and acquires no locks.
-	AdoptCombinedNativePrimaryBatch(state NativeSemanticState, plans []NativePrimaryBatchCombinable)
 }
 
 // NativeConditionalTxn borrows the opening cut of the existing P1 transaction.

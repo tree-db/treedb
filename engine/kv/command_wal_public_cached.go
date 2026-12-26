@@ -2014,19 +2014,8 @@ func (c *nativePublicCommandWALCompletion) RegisterNativeCommandWALWithSpare(app
 var _ db.NativeCommandWALWaveCompletion = (*nativePublicCommandWALCompletion)(nil)
 
 func (c *nativePublicCommandWALCompletion) RegisterNativeCommandWALWave(members []db.NativeCommandWALWaveMember) (int, func(), error) {
-	cancelSpares := func() error {
-		var cerr error
-		for i := range members {
-			if members[i].Spare.Valid() {
-				s := members[i].Spare
-				members[i].Spare = rootpublication.AcceptedTicket{}
-				cerr = errors.Join(cerr, s.CancelAccepted())
-			}
-		}
-		return cerr
-	}
 	if c == nil || c.db == nil || !c.db.commandWALCached || c.db.backend == nil || len(members) == 0 {
-		return 0, nil, errors.Join(ErrClosed, cancelSpares())
+		return 0, nil, ErrClosed
 	}
 	tdb := c.db
 	var stackComps [32]*nativePublicCommandWALCompletion
@@ -2039,7 +2028,12 @@ func (c *nativePublicCommandWALCompletion) RegisterNativeCommandWALWave(members 
 	for i := range members {
 		mc, ok := members[i].Completion.(*nativePublicCommandWALCompletion)
 		if !ok || mc == nil || mc.db != tdb || mc.registered || members[i].AppendFrame == nil {
-			return 0, nil, errors.Join(ErrClosed, cancelSpares())
+			return 0, nil, ErrClosed
+		}
+		for j := 0; j < i; j++ {
+			if comps[j] == mc {
+				return 0, nil, ErrClosed
+			}
 		}
 		comps[i] = mc
 	}

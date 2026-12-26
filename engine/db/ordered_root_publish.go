@@ -128,6 +128,7 @@ type orderedRootPublishOptions struct {
 	outerLeavesInValueLog     bool
 	isSystemRoot              bool
 	leafPageLog               bulk.LeafPageAppender
+	leafPageReader            zipper.LeafPageReader
 	spanNativeRoute           OrderedRootSpanNativeRoute
 	spanNativeContext         string
 	spanNativeFallback        string
@@ -595,10 +596,16 @@ func (db *DB) orderedRootZipperForOptionsWithAllocator(idx *indexGen, opts order
 		z.SetLeafPageLog(opts.leafPageLog)
 	}
 	if opts.rejectDictionaryReads && db != nil && db.valueLogManager != nil {
+		fallback := opts.leafPageReader
+		if fallback == nil {
+			fallback = db.leafPageReader(db.valueLogManager)
+		}
 		z.SetLeafPageReader(&preparedNoDictionaryLeafPageReader{
 			inspect:  db.valueLogManager,
-			fallback: db.leafPageReader(db.valueLogManager),
+			fallback: fallback,
 		})
+	} else if opts.leafPageReader != nil {
+		z.SetLeafPageReader(opts.leafPageReader)
 	}
 	return z, nil
 }
@@ -644,6 +651,9 @@ func (db *DB) orderedRootOptionsUseDefaultZipper(opts orderedRootPublishOptions)
 		return false
 	}
 	if opts.outerLeavesInValueLog && opts.leafPageLog != db.leafPageLog {
+		return false
+	}
+	if opts.leafPageReader != nil {
 		return false
 	}
 	return true

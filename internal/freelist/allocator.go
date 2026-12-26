@@ -254,16 +254,7 @@ func (a *Allocator) AllocMany(count int, hint uint64) ([]uint64, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if a.cow != nil {
-		ids := make([]uint64, 0, count)
-		for len(ids) < count {
-			id, err := a.allocCOWLocked(hint)
-			if err != nil {
-				return ids, err
-			}
-			ids = append(ids, id)
-			hint = id
-		}
-		return ids, nil
+		return a.allocManyCOWLocked(count, hint)
 	}
 
 	if a.regionPages > 0 && a.regionRadius > 0 {

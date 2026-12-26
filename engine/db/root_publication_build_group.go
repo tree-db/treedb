@@ -15,6 +15,7 @@ import (
 	"treedb.dev/internal/memtable"
 	"treedb.dev/internal/primaryarena"
 	"treedb.dev/internal/rootpublication"
+	"treedb.dev/internal/valuelog"
 	"treedb.dev/internal/zipper"
 )
 
@@ -83,6 +84,8 @@ type RootPublicationBuildGroup struct {
 	negativeCoverage             *negativeRootCoverage
 	mu                           sync.Mutex
 	activeConcurrentNativeBuilds atomic.Int32
+	leafReadSet                  *valuelog.Set
+	leafReadReader               zipper.LeafPageReader
 
 	db                  *DB
 	coordinator         *rootpublication.Coordinator
@@ -602,6 +605,9 @@ func (group *RootPublicationBuildGroup) finalizeLocked(b *Batch, syncWrite bool)
 			}
 		}
 	}
+	if err := group.releaseLeafReadSetLocked(); err != nil {
+		return err
+	}
 	group.releaseWriteLocked()
 	// durablePublishMu is already held for the build group; use nested read
 	// admission so a waiting GC writer cannot deadlock with an optimistic reader
@@ -878,6 +884,7 @@ func (group *RootPublicationBuildGroup) cleanupLocked(abandon bool) error {
 	if group.closed {
 		return group.cleanupErr
 	}
+	leafReadSetErr := group.releaseLeafReadSetLocked()
 	group.finishLeafSegmentObservationLocked()
 	var primaryErr error
 	if group.primaryCurrentAbortErr != nil {
@@ -927,7 +934,7 @@ func (group *RootPublicationBuildGroup) cleanupLocked(abandon bool) error {
 		group.capturedBasis = nil
 	}
 	group.closed = true
-	var cleanupErr error
+	cleanupErr := leafReadSetErr
 	if abandon && group.tracker != nil {
 		cleanupErr = errors.Join(cleanupErr, group.tracker.FreeAll())
 	}
@@ -949,6 +956,19 @@ func (group *RootPublicationBuildGroup) cleanupLocked(abandon bool) error {
 	}
 	group.releaseBuildLocksLocked()
 	return cleanupErr
+}
+
+func (group *RootPublicationBuildGroup) releaseLeafReadSetLocked() error {
+	if group == nil {
+		return nil
+	}
+	set := group.leafReadSet
+	group.leafReadSet = nil
+	group.leafReadReader = nil
+	if set == nil || group.db == nil || group.db.valueLogManager == nil {
+		return nil
+	}
+	return group.db.valueLogManager.Release(set)
 }
 
 func (group *RootPublicationBuildGroup) releaseBuildLocksLocked() {

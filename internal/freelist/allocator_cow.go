@@ -431,7 +431,7 @@ func (a *Allocator) allocCOWLocked(hint uint64) (uint64, error) {
 		a.cow.postPin.RecordAlloc(id, a.currentPostPinAllocSeqLocked())
 	}
 	if id >= a.pager.PageCount() {
-		if err := a.pager.Truncate(id + 1); err != nil {
+		if err := a.pager.GrowTo(id + 1); err != nil {
 			return 0, err
 		}
 	}
@@ -446,6 +446,90 @@ func (a *Allocator) allocCOWLocked(hint uint64) (uint64, error) {
 	a.stats.AllocPages++
 	a.lastAlloc = id
 	return id, nil
+}
+
+// COWEnabled reports whether this allocator is currently backed by a COW V1
+// freelist generation.
+func (a *Allocator) COWEnabled() bool {
+	if a == nil {
+		return false
+	}
+	a.mu.Lock()
+	enabled := a.cow != nil
+	a.mu.Unlock()
+	return enabled
+}
+
+func (a *Allocator) allocManyCOWLocked(count int, hint uint64) ([]uint64, error) {
+	if err := a.waitCOWReadyLocked(); err != nil {
+		return nil, err
+	}
+	if a.cow == nil || a.cow.txn == nil {
+		return nil, ErrGenerationFormat
+	}
+	ids := make([]uint64, 0, count)
+	var reusedIDs []uint64
+	var maxID uint64
+	postPinEnabled := a.cow.postPin != nil && a.cow.postPin.Enabled()
+	var postPinSeq uint64
+	if postPinEnabled {
+		postPinSeq = a.currentPostPinAllocSeqLocked()
+	}
+	for len(ids) < count {
+		prevReuse := a.cow.txn.stats.ReuseAllocations
+		var (
+			id  uint64
+			err error
+		)
+		if a.preferAppend {
+			id, err = a.cow.txn.AllocateAppend()
+		} else {
+			id, err = a.cow.txn.Allocate(hint)
+		}
+		if err != nil {
+			if len(ids) > 0 {
+				if maxID >= a.pager.PageCount() {
+					if growErr := a.pager.GrowTo(maxID + 1); growErr != nil {
+						return ids, errors.Join(err, growErr)
+					}
+				}
+				for _, rid := range reusedIDs {
+					a.onReusePage(rid)
+				}
+				a.lastAlloc = ids[len(ids)-1]
+			}
+			return ids, err
+		}
+		if postPinEnabled {
+			a.cow.postPin.RecordAlloc(id, postPinSeq)
+		}
+		if id > maxID {
+			maxID = id
+		}
+		ids = append(ids, id)
+		hint = id
+		if a.cow.txn.stats.ReuseAllocations > prevReuse {
+			a.stats.ReuseAllocPages++
+			if a.onReusePage != nil {
+				reusedIDs = append(reusedIDs, id)
+			}
+		} else {
+			a.stats.AppendAllocPages++
+		}
+		a.stats.AllocPages++
+	}
+	if len(ids) > 0 {
+		if maxID >= a.pager.PageCount() {
+			if err := a.pager.GrowTo(maxID + 1); err != nil {
+				return ids, err
+			}
+		}
+		for _, rid := range reusedIDs {
+			a.onReusePage(rid)
+		}
+		a.lastAlloc = ids[len(ids)-1]
+	}
+	return ids, nil
 }
 
 // AllocAppend allocates one page above the current logical high-water without
@@ -483,7 +567,7 @@ func (a *Allocator) AllocAppend() (uint64, error) {
 		a.cow.postPin.RecordAlloc(id, a.currentPostPinAllocSeqLocked())
 	}
 	if id >= a.pager.PageCount() {
-		if err := a.pager.Truncate(id + 1); err != nil {
+		if err := a.pager.GrowTo(id + 1); err != nil {
 			return 0, err
 		}
 	}

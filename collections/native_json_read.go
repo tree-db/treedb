@@ -1240,8 +1240,9 @@ func (r *NativeJSONRead) Close() error {
 	r.capture = nil
 	lease := r.lease
 	r.lease = nil
+	clearScratchVal := scratchLease == &r.scratchLeaseVal
+	clearLeaseVal := lease == &r.leaseVal
 	r.mu.Unlock()
-	r = nil
 	if scratchLease != nil {
 		scratchLease.Close()
 	}
@@ -1252,6 +1253,13 @@ func (r *NativeJSONRead) Close() error {
 		metadataLease.Close()
 	}
 	lease.Close()
+	if clearScratchVal {
+		r.scratchLeaseVal = memtable.COWExternalLease{}
+	}
+	if clearLeaseVal {
+		r.leaseVal = memtable.COWExternalLease{}
+	}
+	r = nil
 	return err
 }
 

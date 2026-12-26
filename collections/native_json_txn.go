@@ -1967,16 +1967,23 @@ func (t *NativeJSONTxn) Close() error {
 	t.mu.Lock()
 	err, stages, lease := t.closeLocked()
 	t.mu.Unlock()
-	t = nil
 	for i := range stages {
 		if stages[i] != nil {
-			stages[i].Close()
+			st := stages[i]
 			stages[i] = nil
+			st.Close()
 		}
 	}
 	if lease != nil {
 		lease.Close()
 	}
+	if lease == &t.txnLeaseVal {
+		t.txnLeaseVal = memtable.COWExternalLease{}
+	}
+	if len(stages) > 0 {
+		clear(t.stageLeaseVals[:])
+	}
+	t = nil
 	return err
 }
 
@@ -2195,6 +2202,9 @@ func (t *NativeJSONTxn) releaseStageBuffersBeforeDurableWait() {
 			lease := t.stageLeases[i]
 			t.stageLeases[i] = nil
 			lease.Close()
+			if i < len(t.stageLeaseVals) && lease == &t.stageLeaseVals[i] {
+				t.stageLeaseVals[i] = memtable.COWExternalLease{}
+			}
 		}
 	}
 }

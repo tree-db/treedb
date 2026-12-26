@@ -3,6 +3,7 @@ package collections
 import (
 	"errors"
 	"fmt"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"unsafe"
@@ -359,20 +360,39 @@ func TestW10_1_NativeHotSitesValueLeaseAndFallback(t *testing.T) {
 				boundEmbedded, valAlloc.valResizeCalls.Load(), valAlloc.admitCalls.Load())
 		}
 		// Explicitly verify syncNativeRetainLeaseLocked acquires via AcquireExternalResizableValue
-		// with 0 AdmitNativeBytes calls when starting from want=0 -> want=2048.
+		// with 0 AdmitNativeBytes calls when starting from want=0 -> want=2048, and includes
+		// the embedded receipt overhead (matching pointer fallback coverage) on both acquire and resize.
+		leaseOverhead := memtable.COWAllocationCharge(uint64(unsafe.Sizeof(memtable.COWExternalLease{})))
 		mat.mu.Lock()
 		mat.syncNativeRetainLeaseLocked(0)
+		extBefore := isoBudget.Stats().ExternalBytes
 		valBefore := valAlloc.valResizeCalls.Load()
 		admitBefore := valAlloc.admitCalls.Load()
 		if !mat.syncNativeRetainLeaseLocked(2048) {
 			mat.mu.Unlock()
 			t.Fatalf("syncNativeRetainLeaseLocked(2048) returned false")
 		}
+		extAfterAcquire := isoBudget.Stats().ExternalBytes
+		if !mat.syncNativeRetainLeaseLocked(4096) {
+			mat.mu.Unlock()
+			t.Fatalf("syncNativeRetainLeaseLocked(4096) resize returned false")
+		}
+		extAfterResize := isoBudget.Stats().ExternalBytes
+		if mat.syncNativeRetainLeaseLocked(^uint64(0)) {
+			mat.mu.Unlock()
+			t.Fatalf("syncNativeRetainLeaseLocked(maxUint64) unexpectedly succeeded")
+		}
 		boundAfter := mat.retainLease == &mat.retainLeaseVal
 		mat.mu.Unlock()
 		if !boundAfter || valAlloc.valResizeCalls.Load()-valBefore != 1 || valAlloc.admitCalls.Load()-admitBefore != 0 {
 			t.Fatalf("syncNativeRetainLeaseLocked expected +1 AcquireExternalResizableValue +0 AdmitNativeBytes: bound=%v dResize=%d dAdmit=%d",
 				boundAfter, valAlloc.valResizeCalls.Load()-valBefore, valAlloc.admitCalls.Load()-admitBefore)
+		}
+		if got := extAfterAcquire - extBefore; got != 2048+leaseOverhead {
+			t.Fatalf("materializer acquire ExternalBytes delta=%d, want %d (2048 + %d overhead)", got, 2048+leaseOverhead, leaseOverhead)
+		}
+		if got := extAfterResize - extBefore; got != 4096+leaseOverhead {
+			t.Fatalf("materializer resize ExternalBytes delta=%d, want %d (4096 + %d overhead)", got, 4096+leaseOverhead, leaseOverhead)
 		}
 		// ErrCOWCapacity on retain lease growth degrades gracefully without leak.
 		mat.mu.Lock()
@@ -457,6 +477,86 @@ func TestW10_1_NativeHotSitesValueLeaseAndFallback(t *testing.T) {
 		afterReal := realBudget.Stats()
 		if afterReal.ExternalLeases != beforeReal.ExternalLeases || afterReal.ExternalBytes != beforeReal.ExternalBytes {
 			t.Fatalf("realBudget leak after captureCatalog/Capture: before=%+v after=%+v", beforeReal, afterReal)
+		}
+	})
+
+	// Verify closed non-pooled handles zero their embedded COWExternalLease values
+	// (so retaining a closed handle does not pin *COWBudget for GC) and stay race-free
+	// across concurrent double-Close().
+	t.Run("NonPooledCloseClearsEmbeddedLeasesAndDoubleCloseRaceFree", func(t *testing.T) {
+		var zeroLease memtable.COWExternalLease
+
+		// 1. NativeJSONRead (with physicalScratch) + concurrent Close race
+		read, err := mgr.nativeJSON.Capture(cols[0].name)
+		if err != nil {
+			t.Fatalf("Capture: %v", err)
+		}
+		if _, err := read.physicalScratch(); err != nil {
+			_ = read.Close()
+			t.Fatalf("physicalScratch: %v", err)
+		}
+		var wg sync.WaitGroup
+		for i := 0; i < 4; i++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				_ = read.Close()
+			}()
+		}
+		wg.Wait()
+		if read.leaseVal != zeroLease || read.scratchLeaseVal != zeroLease || read.lease != nil || read.scratchLease != nil {
+			t.Fatalf("closed NativeJSONRead retained embedded lease state: leaseVal=%+v scratchLeaseVal=%+v", read.leaseVal, read.scratchLeaseVal)
+		}
+
+		// 2. CollectionReadView (non-pooled) + double Close
+		view, err := cols[0].openNativeReadView()
+		if err != nil {
+			t.Fatalf("openNativeReadView: %v", err)
+		}
+		if err := view.Close(); err != nil {
+			t.Fatalf("view.Close: %v", err)
+		}
+		if err := view.Close(); err != nil {
+			t.Fatalf("view second Close: %v", err)
+		}
+		if view.nativeLeaseVal != zeroLease || view.nativeLease != nil {
+			t.Fatalf("closed CollectionReadView retained embedded lease state: %+v", view.nativeLeaseVal)
+		}
+
+		// 3. NativeJSONTxn (non-pooled, with admitted stage) + concurrent Close race
+		tx, err := mgr.nativeJSON.Begin(cols[0].name)
+		if err != nil {
+			t.Fatalf("Begin: %v", err)
+		}
+		if err := tx.admitStage(&tx.bindings[0], 512); err != nil {
+			_ = tx.Close()
+			t.Fatalf("admitStage: %v", err)
+		}
+		for i := 0; i < 4; i++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				_ = tx.Close()
+			}()
+		}
+		wg.Wait()
+		if tx.txnLeaseVal != zeroLease || tx.stageLeaseVals[0] != zeroLease || tx.lease != nil {
+			t.Fatalf("closed NativeJSONTxn retained embedded lease state: txn=%+v stage0=%+v", tx.txnLeaseVal, tx.stageLeaseVals[0])
+		}
+
+		// 4. nativeCatalogScope + double Close
+		scope, err := mgr.nativeJSON.captureCatalog(cols[0].name)
+		if err != nil {
+			t.Fatalf("captureCatalog: %v", err)
+		}
+		if err := scope.Close(); err != nil {
+			t.Fatalf("scope.Close: %v", err)
+		}
+		if err := scope.Close(); err != nil {
+			t.Fatalf("scope second Close: %v", err)
+		}
+		if scope.leaseVal != zeroLease || scope.lease != nil {
+			t.Fatalf("closed nativeCatalogScope retained embedded lease state: %+v", scope.leaseVal)
 		}
 	})
 }

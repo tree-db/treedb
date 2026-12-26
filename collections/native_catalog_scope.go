@@ -160,5 +160,8 @@ func (s *nativeCatalogScope) Close() error {
 	s.capture, s.engine, s.privateEngine, s.collection, s.lease = nil, nil, nil, nil, nil
 	s.failure = closeNativeCatalog(capture, privateEngine)
 	lease.Close()
+	if lease == &s.leaseVal {
+		s.leaseVal = memtable.COWExternalLease{}
+	}
 	return s.failure
 }

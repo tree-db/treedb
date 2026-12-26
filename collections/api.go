@@ -1080,7 +1080,15 @@ func (m *StoredDocumentJSONMaterializer) syncNativeRetainLeaseLocked(want uint64
 		return true
 	}
 	if m.retainLease != nil {
-		if err := m.retainLease.Resize(want); err != nil {
+		target := want
+		if m.retainLease == &m.retainLeaseVal {
+			overhead := memtable.COWAllocationCharge(uint64(unsafe.Sizeof(memtable.COWExternalLease{})))
+			if want > ^uint64(0)-overhead {
+				return false
+			}
+			target = want + overhead
+		}
+		if err := m.retainLease.Resize(target); err != nil {
 			return false
 		}
 		m.retainLeaseBytes = want
@@ -1098,7 +1106,11 @@ func (m *StoredDocumentJSONMaterializer) syncNativeRetainLeaseLocked(want uint64
 		return true
 	}
 	if resAlloc, ok := alloc.(nativeExternalResizableValueAllocator); ok {
-		v, err := resAlloc.AcquireExternalResizableValue(want)
+		overhead := memtable.COWAllocationCharge(uint64(unsafe.Sizeof(memtable.COWExternalLease{})))
+		if want > ^uint64(0)-overhead {
+			return false
+		}
+		v, err := resAlloc.AcquireExternalResizableValue(want + overhead)
 		if err != nil {
 			return false
 		}

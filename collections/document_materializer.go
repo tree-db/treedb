@@ -628,8 +628,11 @@ func (v *CollectionReadView) Close() error {
 		v.nativeRead, v.nativeLease, v.collection = nil, nil, nil
 		err := read.releasePooled()
 		read = nil
-		v = nil
 		lease.Close()
+		if lease == &v.nativeLeaseVal {
+			v.nativeLeaseVal = memtable.COWExternalLease{}
+		}
+		v = nil
 		return err
 	}
 	cacheErr := v.closeAssetReadCaches()

@@ -776,10 +776,25 @@ func (b *COWBudget) drainFastShardsLocked() bool {
 	return reclaimed
 }
 
+func (b *COWBudget) debitTotalBytesLocked(delta uint64) {
+	if delta == 0 {
+		return
+	}
+	b.updatePeakWithFastUsageLocked()
+	b.stats.TotalBytes -= delta
+}
+
+func (b *COWBudget) debitExternalBytesLocked(delta uint64) {
+	if delta == 0 {
+		return
+	}
+	b.debitTotalBytesLocked(delta)
+	b.stats.ReservedBytes -= delta
+	b.stats.ExternalBytes -= delta
+}
+
 func (b *COWBudget) refundFrozenFastLeaseLocked(slotIdx uint8, charge uint64) {
-	b.stats.TotalBytes -= charge
-	b.stats.ReservedBytes -= charge
-	b.stats.ExternalBytes -= charge
+	b.debitExternalBytesLocked(charge)
 	b.stats.ExternalLeases--
 	if b.fastExt != nil {
 		b.fastExt.slots[slotIdx].orphans--
@@ -1269,9 +1284,7 @@ func (l *COWExternalLease) Resize(bytes uint64) error {
 		b.stats.ExternalBytes += delta
 	} else {
 		delta := l.charge - target
-		b.stats.TotalBytes -= delta
-		b.stats.ReservedBytes -= delta
-		b.stats.ExternalBytes -= delta
+		b.debitExternalBytesLocked(delta)
 		if delta != 0 && b.maintenanceChild {
 			b.maintenanceRefunds++
 		}
@@ -1497,7 +1510,7 @@ func (g *cowGeneration) drain() {
 	// generation charge. The original budget serializes the terminal claim.
 	g.owners, g.ids, g.history = nil, nil, 0
 	g = nil
-	b.stats.TotalBytes -= history
+	b.debitTotalBytesLocked(history)
 	b.stats.HistoryBytes -= history
 	b.stats.Generations--
 	if frozen {

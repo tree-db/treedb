@@ -1,7 +1,6 @@
 package memtable
 
 import (
-	"errors"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -406,7 +405,7 @@ func TestW10_1_COWBudgetConcurrentDrainRecarveOrphanResizeCloseRace(t *testing.T
 	drainerWG.Wait()
 	close(errCh)
 	for err := range errCh {
-		if !errors.Is(err, nil) {
+		if err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -418,6 +417,242 @@ func TestW10_1_COWBudgetConcurrentDrainRecarveOrphanResizeCloseRace(t *testing.T
 	}
 	if after.PeakBytes <= base.ControlBytes || after.PeakBytes > b.Limits().MaxTotalBytes {
 		t.Fatalf("invalid PeakBytes=%d (base=%d limit=%d)", after.PeakBytes, base.ControlBytes, b.Limits().MaxTotalBytes)
+	}
+}
+
+func TestW10_1_COWBudgetPartialDrainOrphanClosePreservesRemainingShardPeak(t *testing.T) {
+	b, err := NewCOWBudget(DefaultCOWLimits())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		b.Close()
+		if got := b.Stats(); got.TotalBytes != 0 || got.ControlBytes != 0 || got.ExternalBytes != 0 || got.ExternalLeases != 0 {
+			t.Fatalf("leaked budget stats after Close: %+v", got)
+		}
+	}()
+
+	control := b.Stats().ControlBytes
+	// Carve 2 active buckets (0 and 1) with live leases.
+	b.mu.Lock()
+	slot0, ok := b.carveNewFastShardLocked(0, 4096)
+	if !ok {
+		b.mu.Unlock()
+		t.Fatal("carve bucket 0 failed")
+	}
+	slot1, ok := b.carveNewFastShardLocked(1, 1024)
+	if !ok {
+		b.mu.Unlock()
+		t.Fatal("carve bucket 1 failed")
+	}
+	chunk := b.fastExt.fastChunk
+	// Partial drain with need == chunk - 4096 freezes ONLY slot0 (making its
+	// 4096B lease an orphan folded into b.stats.TotalBytes), leaving slot1 active.
+	if !b.drainFastShardsForNeedLocked(chunk - 4096) {
+		b.mu.Unlock()
+		t.Fatal("partial drainFastShardsForNeedLocked returned false")
+	}
+	if b.fastExt.slots[slot0-1].carved != 0 || b.fastExt.slots[slot0-1].orphans != 1 {
+		b.mu.Unlock()
+		t.Fatalf("expected slot0 frozen with 1 orphan, got carved=%d orphans=%d",
+			b.fastExt.slots[slot0-1].carved, b.fastExt.slots[slot0-1].orphans)
+	}
+	if b.fastExt.slots[slot1-1].carved == 0 {
+		b.mu.Unlock()
+		t.Fatal("expected slot1 to remain active after partial drain")
+	}
+	b.mu.Unlock()
+
+	orphan0 := &COWExternalLease{budget: b, charge: 4096, fastSlot: slot0, embedded: true}
+	active1 := &COWExternalLease{budget: b, charge: 1024, fastSlot: slot1, embedded: true}
+
+	// Raise slot1 to a new unsampled high-water mark (+16 KiB) while orphan0 is
+	// still live in b.stats.TotalBytes, then release the temporary 16 KiB lease
+	// WITHOUT calling Stats().
+	if !b.tryFastAcquire(slot1-1, 16<<10) {
+		t.Fatal("tryFastAcquire on remaining active slot1 failed")
+	}
+	if !b.tryFastRelease(slot1-1, 16<<10) {
+		t.Fatal("tryFastRelease on remaining active slot1 failed")
+	}
+
+	// Closing orphan0 via refundFrozenFastLeaseLocked BEFORE Stats() MUST record
+	// the overlap peak: control + 4096 (orphan0) + 1024 (active1) + 16384 (spike).
+	orphan0.Close()
+	active1.Close()
+
+	wantPeak := control + 4096 + 1024 + (16 << 10)
+	if got := b.Stats().PeakBytes; got < wantPeak {
+		t.Fatalf("PeakBytes=%d, want >= %d (lost %d bytes of partial-drain orphan/active overlap)", got, wantPeak, wantPeak-got)
+	}
+}
+
+func TestW10_1_COWBudgetSlowLeaseShrinkPreservesUnsampledFastPeak(t *testing.T) {
+	cases := []struct {
+		name   string
+		shrink func(t *testing.T, slow *COWExternalLease)
+	}{
+		{
+			name: "ResizeShrink",
+			shrink: func(t *testing.T, slow *COWExternalLease) {
+				if err := slow.Resize(1024); err != nil {
+					t.Fatalf("Resize shrink: %v", err)
+				}
+			},
+		},
+		{
+			name: "ShrinkNativeBytes",
+			shrink: func(t *testing.T, slow *COWExternalLease) {
+				if err := slow.ShrinkNativeBytes(32<<10, 32<<10); err != nil {
+					t.Fatalf("ShrinkNativeBytes: %v", err)
+				}
+			},
+		},
+		{
+			name: "ShrinkToNativeFloor",
+			shrink: func(t *testing.T, slow *COWExternalLease) {
+				if err := slow.ShrinkToNativeFloor(1024); err != nil {
+					t.Fatalf("ShrinkToNativeFloor: %v", err)
+				}
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			b, err := NewCOWBudget(DefaultCOWLimits())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() {
+				b.Close()
+				if got := b.Stats(); got.TotalBytes != 0 || got.ControlBytes != 0 || got.ExternalBytes != 0 || got.ExternalLeases != 0 {
+					t.Fatalf("leaked budget stats after Close: %+v", got)
+				}
+			}()
+
+			// Pre-carve a fast shard so the upcoming 16 KiB acquisition takes the
+			// lock-free path without entering b.mu / carveNewFastShardLocked.
+			warm, err := b.AcquireExternalValue(64)
+			if err != nil {
+				t.Fatal(err)
+			}
+			warm.Close()
+
+			control := b.Stats().ControlBytes
+			// Acquire a slow lease (> cowFastExtMaxLease) so it sits directly in b.stats.TotalBytes.
+			slow, err := b.AcquireExternal(64 << 10)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if slow.fastSlot != 0 {
+				slow.Close()
+				t.Fatal("expected slow lease to use fastSlot==0")
+			}
+			slowCharge := slow.charge
+
+			// Acquire and release an unsampled lock-free fast lease while slow is at full size.
+			fl, err := b.AcquireExternalValue(16 << 10)
+			if err != nil {
+				slow.Close()
+				t.Fatal(err)
+			}
+			if fl.fastSlot == 0 {
+				fl.Close()
+				slow.Close()
+				t.Fatal("expected fast-path lease")
+			}
+			fl.Close()
+
+			// Confirm the 16 KiB spike is still unsampled in b.stats.PeakBytes before shrinking.
+			b.mu.Lock()
+			peakBeforeShrink := b.stats.PeakBytes
+			b.mu.Unlock()
+			if peakBeforeShrink >= control+slowCharge+(16<<10) {
+				slow.Close()
+				t.Fatalf("test setup error: 16 KiB fast spike was already sampled (peak=%d)", peakBeforeShrink)
+			}
+
+			// Shrink slow lease BEFORE calling Stats() — PeakBytes MUST include
+			// control + slowCharge + 16 KiB overlap!
+			tc.shrink(t, slow)
+			wantPeak := control + slowCharge + (16 << 10)
+			if got := b.Stats().PeakBytes; got < wantPeak {
+				slow.Close()
+				t.Fatalf("PeakBytes=%d, want >= %d (lost %d bytes of slow-shrink/fast overlap)", got, wantPeak, wantPeak-got)
+			}
+			slow.Close()
+		})
+	}
+}
+
+func TestW10_1_COWBudgetIdleBatchDrainPreservesUnsampledFastPeak(t *testing.T) {
+	b, err := NewCOWBudget(DefaultCOWLimits())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		b.Close()
+		if got := b.Stats(); got.TotalBytes != 0 || got.ControlBytes != 0 || got.ExternalBytes != 0 || got.ExternalLeases != 0 {
+			t.Fatalf("leaked budget stats after Close: %+v", got)
+		}
+	}()
+
+	// Pre-carve a fast shard so the upcoming 16 KiB acquisition takes the
+	// lock-free path without entering b.mu / carveNewFastShardLocked.
+	warm, err := b.AcquireExternalValue(64)
+	if err != nil {
+		t.Fatal(err)
+	}
+	warm.Close()
+
+	control := b.Stats().ControlBytes
+	// Acquire a slow batch lease (64 KiB payload) and park it into idle batch scratch.
+	const payload = 64 << 10
+	l, err := b.AcquireExternal(payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !b.PutIdleBatchScratch(struct{}{}, l, payload) {
+		l.Close()
+		t.Fatal("PutIdleBatchScratch failed")
+	}
+	// Reset PeakBytes to current TotalBytes (control + payload) so only the
+	// upcoming unsampled fast acquisition + idle batch drain overlap can raise it.
+	b.mu.Lock()
+	b.stats.PeakBytes = b.stats.TotalBytes
+	baseTotal := b.stats.TotalBytes
+	b.mu.Unlock()
+	if baseTotal != control+payload {
+		t.Fatalf("baseTotal=%d, want %d", baseTotal, control+payload)
+	}
+
+	// Unsampled lock-free fast acquisition overlapping the parked 64 KiB idle batch scratch.
+	fl, err := b.AcquireExternalValue(16 << 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fl.fastSlot == 0 {
+		fl.Close()
+		t.Fatal("expected fast-path lease")
+	}
+	fl.Close()
+
+	// Confirm the 16 KiB spike is still unsampled in b.stats.PeakBytes before draining.
+	b.mu.Lock()
+	peakBeforeDrain := b.stats.PeakBytes
+	b.mu.Unlock()
+	if peakBeforeDrain >= control+payload+(16<<10) {
+		t.Fatalf("test setup error: 16 KiB fast spike was already sampled (peak=%d)", peakBeforeDrain)
+	}
+
+	// DrainIdleBatchScratch lowers b.stats.TotalBytes BEFORE Stats() is called;
+	// PeakBytes MUST preserve control + payload + 16 KiB!
+	b.DrainIdleBatchScratch()
+
+	wantPeak := control + payload + (16 << 10)
+	if got := b.Stats().PeakBytes; got < wantPeak {
+		t.Fatalf("PeakBytes=%d, want >= %d (lost %d bytes of idle-batch-drain/fast overlap)", got, wantPeak, wantPeak-got)
 	}
 }
 

@@ -30,9 +30,7 @@ func (l *COWExternalLease) ShrinkNativeBytes(bytes, retainedBytes uint64) error 
 		return ErrCOWCapacity
 	}
 	l.charge -= bytes
-	b.stats.TotalBytes -= bytes
-	b.stats.ReservedBytes -= bytes
-	b.stats.ExternalBytes -= bytes
+	b.debitExternalBytesLocked(bytes)
 	if bytes != 0 && b.maintenanceChild {
 		b.maintenanceRefunds++
 	}
@@ -70,9 +68,7 @@ func (l *COWExternalLease) ShrinkToNativeFloor(retainedBytes uint64) error {
 		return nil
 	}
 	l.charge = floor
-	b.stats.TotalBytes -= delta
-	b.stats.ReservedBytes -= delta
-	b.stats.ExternalBytes -= delta
+	b.debitExternalBytesLocked(delta)
 	if b.maintenanceChild {
 		b.maintenanceRefunds++
 	}

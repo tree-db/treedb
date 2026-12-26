@@ -56,6 +56,13 @@ func isASCIIIdentChar(c byte) bool {
 	return isASCIIAlpha(c) || isASCIIDigit(c) || c == '_'
 }
 
+func nextNonWSIsLParen(s string, pos int) bool {
+	for pos < len(s) && isASCIIWhitespace(s[pos]) {
+		pos++
+	}
+	return pos < len(s) && s[pos] == '('
+}
+
 // eqUpperASCII reports whether s equals upper (which must be uppercase ASCII)
 // under ASCII case-folding without allocating.
 func eqUpperASCII(s, upper string) bool {
@@ -329,6 +336,12 @@ func normalizeSimpleSQLTemplate(sqlStr string, tplBuf []byte, paramsBuf []ParamV
 			if j >= n {
 				goto bail
 			}
+			// Bail out on quoted function calls inside parameterized value clauses
+			// (e.g., `"ov"(1)`) so overload resolution and literal-only function
+			// arguments always see the exact original AST.
+			if inParamZone && nextNonWSIsLParen(sqlStr, j+1) {
+				goto bail
+			}
 			prevTok = autoParamPrevValue
 			i = j + 1
 			continue
@@ -397,7 +410,15 @@ func normalizeSimpleSQLTemplate(sqlStr string, tplBuf []byte, paramsBuf []ParamV
 				}
 			}
 
-			if isAutoParamAllowLiteralKeyword(word) {
+			isAllowLitKw := prevTok != autoParamPrevDot && isAutoParamAllowLiteralKeyword(word)
+			// Bail out on any function call inside parameterized value clauses
+			// (e.g., `ov(1)`, `public.ov(1)`) while keeping SQL keywords that
+			// legitimately precede '(' (`IN (1, 2)`, `AND (...)`, `VALUES (1, 2)`,
+			// `SET (...)`, `WHERE (...)`, `NOT (...)`).
+			if inParamZone && !isAllowLitKw && nextNonWSIsLParen(sqlStr, i) {
+				goto bail
+			}
+			if isAllowLitKw {
 				prevTok = autoParamPrevAllowLiteral
 			} else {
 				prevTok = autoParamPrevValue

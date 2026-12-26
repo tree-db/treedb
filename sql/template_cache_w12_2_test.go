@@ -151,6 +151,40 @@ func TestW12_2_AutoParamEquivalence(t *testing.T) {
 				wantTpl:    "SELECT val FROM items WHERE val # $1 = $2",
 				wantParams: []query.Value{query.Int64Value(-1), query.Int64Value(-101)},
 			},
+			{
+				name:       "where_in_list_still_normalizes",
+				sql:        "SELECT val FROM items WHERE id IN (1, 2)",
+				wantOK:     true,
+				wantTpl:    "SELECT val FROM items WHERE id IN ($1, $2)",
+				wantParams: []query.Value{query.Int64Value(1), query.Int64Value(2)},
+			},
+			{
+				name:       "where_nested_parens_still_normalizes",
+				sql:        "SELECT val FROM items WHERE (id = 1 AND (val = 2))",
+				wantOK:     true,
+				wantTpl:    "SELECT val FROM items WHERE (id = $1 AND (val = $2))",
+				wantParams: []query.Value{query.Int64Value(1), query.Int64Value(2)},
+			},
+			{
+				name:       "insert_cols_without_space_still_normalizes",
+				sql:        "INSERT INTO items(id, val) VALUES (1, 2)",
+				wantOK:     true,
+				wantTpl:    "INSERT INTO items(id, val) VALUES ($1, $2)",
+				wantParams: []query.Value{query.Int64Value(1), query.Int64Value(2)},
+			},
+			{
+				name:       "select_list_func_call_with_where_literal",
+				sql:        "SELECT ov(1) FROM items WHERE id = 2",
+				wantOK:     true,
+				wantTpl:    "SELECT ov(1) FROM items WHERE id = $1",
+				wantParams: []query.Value{query.Int64Value(2)},
+			},
+			{name: "bail_func_call_in_where", sql: "SELECT id FROM items WHERE ov(1) = 2", wantOK: false},
+			{name: "bail_func_call_in_where_spaced", sql: "SELECT id FROM items WHERE ov (1) = 2", wantOK: false},
+			{name: "bail_func_call_in_where_quoted", sql: `SELECT id FROM items WHERE "ov"(1) = 2`, wantOK: false},
+			{name: "bail_func_call_in_where_qualified", sql: "SELECT id FROM items WHERE public.ov(1) = 2", wantOK: false},
+			{name: "bail_func_call_in_set", sql: "UPDATE items SET val = ov(1) WHERE id = 2", wantOK: false},
+			{name: "bail_func_call_in_values", sql: "INSERT INTO items (id, val) VALUES (1, ov(2))", wantOK: false},
 			{name: "bail_hash_minus_operator", sql: "SELECT val FROM items WHERE val#-1 = -101", wantOK: false},
 			{name: "bail_select_1", sql: "SELECT 1", wantOK: false},
 			{name: "bail_order_by", sql: "SELECT val FROM items WHERE id = 42 ORDER BY 1", wantOK: false},
@@ -511,6 +545,66 @@ func TestW12_2_AutoParamEquivalence(t *testing.T) {
 		}
 	})
 
+	t.Run("OverloadedSQLFunctionsParity", func(t *testing.T) {
+		_, conn := w11_2_openTestConnector(t)
+		sess, err := conn.OpenDirectSession()
+		if err != nil {
+			t.Fatalf("OpenDirectSession: %v", err)
+		}
+		defer sess.Close()
+		ctx := context.Background()
+
+		if _, err := sess.ExecDirect(ctx, `CREATE TABLE w12_ov_items (id BIGINT PRIMARY KEY, val BIGINT NOT NULL)`, nil, nil); err != nil {
+			t.Fatalf("CREATE TABLE: %v", err)
+		}
+		if _, err := sess.ExecDirect(ctx, `INSERT INTO w12_ov_items (id, val) VALUES (1, 10), (2, 20)`, nil, nil); err != nil {
+			t.Fatalf("INSERT: %v", err)
+		}
+		if _, err := sess.ExecDirect(ctx, `CREATE FUNCTION w12_ov(x INT) RETURNS INT LANGUAGE SQL AS 'SELECT x + 1'`, nil, nil); err != nil {
+			t.Fatalf("CREATE FUNCTION w12_ov(INT): %v", err)
+		}
+		if _, err := sess.ExecDirect(ctx, `CREATE FUNCTION w12_ov(x TEXT) RETURNS INT LANGUAGE SQL AS 'SELECT 2'`, nil, nil); err != nil {
+			t.Fatalf("CREATE FUNCTION w12_ov(TEXT): %v", err)
+		}
+
+		queryVals := func(sqlStr string, useUncached bool) []int64 {
+			t.Helper()
+			var pre Stmt
+			if useUncached {
+				var err error
+				pre, err = ParseUncached(sqlStr)
+				if err != nil {
+					t.Fatalf("ParseUncached(%q): %v", sqlStr, err)
+				}
+			}
+			var out []int64
+			_, err := sess.QueryDirect(ctx, sqlStr, pre, nil, nil, func(vals []query.Value) error {
+				out = append(out, vals[0].I64)
+				return nil
+			})
+			if err != nil {
+				t.Fatalf("QueryDirect(%q, uncached=%v): %v", sqlStr, useUncached, err)
+			}
+			return out
+		}
+
+		cases := []struct {
+			sql  string
+			want []int64
+		}{
+			{sql: `SELECT id FROM w12_ov_items WHERE w12_ov(1) = 2 AND id = 1`, want: []int64{1}},
+			{sql: `SELECT id FROM w12_ov_items WHERE w12_ov('a') = 2 AND id = 2`, want: []int64{2}},
+			{sql: `SELECT w12_ov(1) FROM w12_ov_items WHERE id = 2`, want: []int64{2}},
+		}
+		for _, tc := range cases {
+			gotAuto := queryVals(tc.sql, false)
+			gotUncached := queryVals(tc.sql, true)
+			if !reflect.DeepEqual(gotAuto, gotUncached) || !reflect.DeepEqual(gotAuto, tc.want) {
+				t.Fatalf("overload parity mismatch for %q: auto=%v uncached=%v want=%v", tc.sql, gotAuto, gotUncached, tc.want)
+			}
+		}
+	})
+
 	t.Run("SearchAndArrayToStringBailoutParity", func(t *testing.T) {
 		backend, err := backenddb.Open(backenddb.Options{Dir: t.TempDir()})
 		if err != nil {
@@ -653,10 +747,12 @@ func TestW12_2_AutoParamEquivalence(t *testing.T) {
 		queries := []string{
 			"SELECT val FROM items WHERE id = 100 FOR UPDATE",
 			"SELECT val FROM items WHERE id = 200 FOR UPDATE",
+			"SELECT val FROM items WHERE id IN (100, 200)",
+			"SELECT val FROM items WHERE (id = 100 AND (val = 200))",
 			"UPDATE items SET val = val - 17 WHERE id = 100",
 			"UPDATE items SET val = val - 29 WHERE id = 200",
-			"INSERT INTO events (src, dst, amt) VALUES (100, 200, 17)",
-			"INSERT INTO events (src, dst, amt) VALUES (200, 300, 29)",
+			"INSERT INTO events(src, dst, amt) VALUES (100, 200, 17)",
+			"INSERT INTO events(src, dst, amt) VALUES (200, 300, 29)",
 		}
 		var paramsBuf [maxAutoParamLiterals]ParamValue
 		// Warm up templates in ParseCache.

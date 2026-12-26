@@ -69,6 +69,23 @@ func TestW12_2_PGWireSimpleQueryAutoParamParity(t *testing.T) {
 	if r := c.simpleQuery(`SELECT FROM WHERE id = 42`); r.err == nil || !strings.Contains(r.err.Error(), "syntax") {
 		t.Fatalf("expected syntax error, got: %v", r.err)
 	}
+
+	// Verify overloaded SQL functions work identically over PGWire Simple Query.
+	if r := c.simpleQuery(`CREATE FUNCTION w12_pg_ov(x INT) RETURNS INT LANGUAGE SQL AS 'SELECT x + 1'`); r.err != nil {
+		t.Fatalf("CREATE FUNCTION w12_pg_ov(INT): %v", r.err)
+	}
+	if r := c.simpleQuery(`CREATE FUNCTION w12_pg_ov(x TEXT) RETURNS INT LANGUAGE SQL AS 'SELECT 2'`); r.err != nil {
+		t.Fatalf("CREATE FUNCTION w12_pg_ov(TEXT): %v", r.err)
+	}
+	if r := c.simpleQuery(`SELECT id FROM w12_pg_items WHERE w12_pg_ov(1) = 2 AND id = 1`); r.err != nil || len(r.rows) != 1 || string(r.rows[0][0]) != "1" {
+		t.Fatalf("PGWire overload INT in WHERE: err=%v rows=%v", r.err, r.rows)
+	}
+	if r := c.simpleQuery(`SELECT id FROM w12_pg_items WHERE w12_pg_ov('a') = 2 AND id = 2`); r.err != nil || len(r.rows) != 1 || string(r.rows[0][0]) != "2" {
+		t.Fatalf("PGWire overload TEXT in WHERE: err=%v rows=%v", r.err, r.rows)
+	}
+	if r := c.simpleQuery(`SELECT w12_pg_ov(1) FROM w12_pg_items WHERE id = 2`); r.err != nil || len(r.rows) != 1 || string(r.rows[0][0]) != "2" {
+		t.Fatalf("PGWire overload INT in SELECT list + WHERE literal: err=%v rows=%v", r.err, r.rows)
+	}
 }
 
 func BenchmarkW12_2_PGWireSimpleTxVaryingLiterals(b *testing.B) {

@@ -323,6 +323,16 @@ func runOuterLeafLifecycleArm(t *testing.T, name string, numInitial int, batchSi
 
 	// Phase 4: CompactStorage (LeafGenerationPack + LeafGenerationGC + VacuumIndexOnline).
 	verifyRefusal := packRefusalWitness(t, db)
+	if verifyRefusal != nil {
+		// CompactStorage drains dirty height-1 twig deltas before attempting
+		// leaf-generation-pack promotion. On platforms without pack promotion,
+		// drain those deltas first and re-snapshot afterPruneReinsert so the
+		// pre/post assertion isolates refused promotion (rather than twig drain).
+		if err := db.DrainAllTwigDeltas(context.Background()); err != nil {
+			t.Fatalf("%s: DrainAllTwigDeltas before refused CompactStorage: %v", name, err)
+		}
+		afterPruneReinsert = collectOuterLeafTreeCensus(t, db)
+	}
 	compactStart := time.Now()
 	stats, err := db.CompactStorage(context.Background(), CompactStorageOptions{
 		Mode: CompactStorageExhaustive,

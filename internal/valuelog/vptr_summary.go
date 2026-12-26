@@ -83,6 +83,7 @@ type LeafFrameValuePtrSummary struct {
 	Entries         []LeafFrameValuePtrEntry
 	ptrArena        []page.ValuePtr
 	trailerScratch  []byte
+	hdrScratch      [HeaderSize + FrameHeaderSize]byte
 }
 
 func (s *LeafFrameValuePtrSummary) Reset() {
@@ -562,8 +563,13 @@ readAtPath:
 		if hasRemote {
 			return f.readLeafFrameValuePtrSummaryRemoteAt(ptr, start, verifyCRC, dst)
 		}
-		var hdrAndFrame [HeaderSize + FrameHeaderSize]byte
-		if _, err := f.File.ReadAt(hdrAndFrame[:], start); err != nil {
+		var hdrAndFrame []byte
+		if dst != nil {
+			hdrAndFrame = dst.hdrScratch[:]
+		} else {
+			hdrAndFrame = make([]byte, HeaderSize+FrameHeaderSize)
+		}
+		if _, err := f.File.ReadAt(hdrAndFrame, start); err != nil {
 			return false, err
 		}
 		if hdrAndFrame[4] != Version {
@@ -600,11 +606,11 @@ readAtPath:
 			return false, ErrCorrupt
 		}
 		recordEnd := start + HeaderSize + int64(valueLen)
-		var lenBuf [valuePtrSummaryLenSize]byte
-		if _, err := f.File.ReadAt(lenBuf[:], recordEnd-valuePtrSummaryLenSize); err != nil {
+		lenBuf := hdrAndFrame[:valuePtrSummaryLenSize]
+		if _, err := f.File.ReadAt(lenBuf, recordEnd-valuePtrSummaryLenSize); err != nil {
 			return false, err
 		}
-		trailerLen := binary.LittleEndian.Uint32(lenBuf[:])
+		trailerLen := binary.LittleEndian.Uint32(lenBuf)
 		if trailerLen == 0 || uint64(trailerLen)+valuePtrSummaryLenSize > uint64(valueLen-uint32(prefixLen)) {
 			return false, ErrCorrupt
 		}

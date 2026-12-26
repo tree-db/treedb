@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"sync/atomic"
 	"testing"
@@ -41,6 +42,9 @@ func TestTwigLog_DBIntegrationSnapshotReopenCompactAndForceDrain(t *testing.T) {
 		if leafLog != nil {
 			d.SetLeafPageLog(nil)
 			_ = leafLog.Close()
+		}
+		if d != nil {
+			_ = d.Close()
 		}
 	}()
 
@@ -224,6 +228,13 @@ func TestTwigLog_DBIntegrationSnapshotReopenCompactAndForceDrain(t *testing.T) {
 		t.Fatalf("leafLog.Close before compact: %v", err)
 	}
 	leafLog = nil
+	if noPackPromotion() {
+		verifyRefusal := packRefusalWitness(t, d)
+		_, err := d.CompactStorage(context.Background(), CompactStorageOptions{Mode: CompactStorageExhaustive})
+		requirePackRefusal(t, err)
+		verifyRefusal(d)
+		return
+	}
 	if _, err := d.CompactStorage(context.Background(), CompactStorageOptions{Mode: CompactStorageExhaustive}); err != nil {
 		t.Fatalf("CompactStorage: %v", err)
 	}
@@ -272,6 +283,7 @@ func TestTwigLog_DBIntegrationSnapshotReopenCompactAndForceDrain(t *testing.T) {
 	if err := d.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
 	}
+	d = nil
 
 	// Reopen with DisableTwigLog: true to verify reads on existing dirty twigs work AND writes force-drain!
 	opts2 := opts
@@ -419,6 +431,9 @@ func TestTwigLogOwnedSeekAndVacuumPreservesDirtyRetainedOlderRoot(t *testing.T) 
 		t.Fatalf("WithOneShotRead on dirtyRoot: %v", err)
 	}
 
+	if runtime.GOOS == "windows" {
+		t.Skip("online vacuum unsupported on windows")
+	}
 	// 3. Pin a snapshot holding the dirty root, then run VacuumIndexOnline.
 	//    VacuumIndexOnline drains the active root (creating a newer clean durable
 	//    slot while pushing the previous dirty durable slot into olderRecord) and
@@ -768,6 +783,22 @@ func TestTwigLogLeafGenerationPackFromPlanAndFencedRebasePreservesDirtyTwigs(t *
 	})
 	defer unhook()
 
+	if noPackPromotion() {
+		verifyRefusal := packRefusalWitness(t, d)
+		packStats, err := d.LeafGenerationPackFromPlan(context.Background(), LeafGenerationPackFromPlanOptions{
+			Force:          true,
+			Sync:           true,
+			MaxGenerations: 1,
+		})
+		if hookErr != nil {
+			t.Fatalf("fencedRebase foreground write hook failed: %v", hookErr)
+		}
+		verifyDirectPackRefusal(t, d, verifyRefusal, packStats, err)
+		if hookFired.Load() {
+			t.Fatal("copy began despite unsupported promotion")
+		}
+		return
+	}
 	packStats, err := d.LeafGenerationPackFromPlan(context.Background(), LeafGenerationPackFromPlanOptions{
 		Force:          true,
 		Sync:           true,
@@ -956,6 +987,16 @@ func TestTwigLogLeafGenerationPackHeight2DefaultCoalescePreservesDirtyTwigs(t *t
 
 	// 3. Run direct LeafGenerationPackFromPlan with default coalescing enabled
 	//    and NO concurrent write hook (exercises prepackCoalesceRootsStream).
+	if noPackPromotion() {
+		verifyRefusal := packRefusalWitness(t, d)
+		packStats, err := d.LeafGenerationPackFromPlan(context.Background(), LeafGenerationPackFromPlanOptions{
+			Force:          true,
+			Sync:           true,
+			MaxGenerations: 1,
+		})
+		verifyDirectPackRefusal(t, d, verifyRefusal, packStats, err)
+		return
+	}
 	packStats, err := d.LeafGenerationPackFromPlan(context.Background(), LeafGenerationPackFromPlanOptions{
 		Force:          true,
 		Sync:           true,

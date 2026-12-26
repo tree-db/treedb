@@ -333,4 +333,90 @@ func TestReadCacheTracking_SynchronizesPausedMarkAndClearWithRetirement(t *testi
 				retainedAfter, m.HasRetainedReadCaches(), m.dirtyReadCacheFiles.Load())
 		}
 	})
+
+	t.Run("non_blocking_purge_skips_busy_grouped_frame_cache_slot_and_preserves_tracking", func(t *testing.T) {
+		dir := t.TempDir()
+		id1 := page.ValueLogFileID(1)
+		w, err := NewWriter(SegmentPath(dir, id1), id1)
+		if err != nil {
+			t.Fatalf("NewWriter: %v", err)
+		}
+		w.SetBlockCompression(BlockCodecSnappy, true)
+		ptrs, _, err := w.AppendFrameWithStats(0, nil, []Record{
+			{RID: 101, Value: bytes.Repeat([]byte("grouped-cache-slot-lock-"), 32)},
+			{RID: 102, Value: bytes.Repeat([]byte("grouped-cache-slot-lock-"), 32)},
+		})
+		if err != nil {
+			_ = w.Close()
+			t.Fatalf("AppendFrameWithStats: %v", err)
+		}
+		if err := w.Close(); err != nil {
+			t.Fatalf("Writer.Close: %v", err)
+		}
+
+		registry := rootpublication.NewIdentityPinRegistry()
+		m, err := NewManagerWithStableResourcePinRegistry(dir, registry)
+		if err != nil {
+			t.Fatalf("NewManager: %v", err)
+		}
+		defer func() { _ = m.Close() }()
+		m.SetGroupedFrameCacheEntries(16)
+		m.SetGroupedFrameCacheMaxBytes(4 << 20)
+
+		if _, err := m.ReadAppend(ptrs[0], nil); err != nil {
+			t.Fatalf("ReadAppend: %v", err)
+		}
+		f1 := m.files[id1]
+		gfc := f1.groupedFrameCache.Load()
+		if gfc == nil || !gfc.hasRetainedData() {
+			t.Fatalf("expected populated groupedFrameCache, got %v", gfc)
+		}
+
+		// Find the populated slot and hold its RLock (simulating an active reader
+		// copying from slot.raw) while calling PurgeReadCachesNonBlocking.
+		var lockedSlot *groupedFrameCacheSlot
+		for i := range gfc.shards {
+			s := &gfc.shards[i]
+			s.mu.Lock()
+			for j := range s.slots {
+				if s.slots[j].valid {
+					lockedSlot = &s.slots[j]
+					lockedSlot.mu.RLock()
+					break
+				}
+			}
+			s.mu.Unlock()
+			if lockedSlot != nil {
+				break
+			}
+		}
+		if lockedSlot == nil {
+			t.Fatal("failed to locate valid groupedFrameCache slot")
+		}
+
+		purgeDone := make(chan struct{})
+		go func() {
+			defer close(purgeDone)
+			m.PurgeReadCachesNonBlocking()
+		}()
+		select {
+		case <-purgeDone:
+		case <-time.After(2 * time.Second):
+			lockedSlot.mu.RUnlock()
+			t.Fatal("PurgeReadCachesNonBlocking blocked on busy groupedFrameCache slot.mu")
+		}
+
+		if f1.groupedFrameCache.Load() == nil || !m.HasRetainedReadCaches() || m.dirtyReadCacheFiles.Load() != 1 {
+			lockedSlot.mu.RUnlock()
+			t.Fatalf("busy groupedFrameCache tracking lost: gfc=%v hasRetained=%v dirtyFiles=%d",
+				f1.groupedFrameCache.Load(), m.HasRetainedReadCaches(), m.dirtyReadCacheFiles.Load())
+		}
+		lockedSlot.mu.RUnlock()
+
+		m.PurgeReadCachesNonBlocking()
+		if f1.groupedFrameCache.Load() != nil || m.HasRetainedReadCaches() || m.dirtyReadCacheFiles.Load() != 0 {
+			t.Fatalf("after releasing slot lock + purge: gfc=%v hasRetained=%v dirtyFiles=%d",
+				f1.groupedFrameCache.Load(), m.HasRetainedReadCaches(), m.dirtyReadCacheFiles.Load())
+		}
+	})
 }

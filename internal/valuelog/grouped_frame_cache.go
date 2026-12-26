@@ -2448,6 +2448,46 @@ func (c *groupedFrameCache) evictWindowSlotLocked(idx int) bool {
 	return true
 }
 
+func (c *groupedFrameCache) tryEvictWindowSlotLocked(idx int) (evicted bool, busy bool) {
+	if idx < 0 || idx >= c.windowCap {
+		return false, false
+	}
+	slot := &c.windowSlots[idx]
+	if !slot.valid {
+		return false, false
+	}
+	if !slot.mu.TryLock() {
+		return false, true
+	}
+	c.windowFPs[idx].Store(0)
+	slot.fp.Store(0)
+	slot.ref.Store(false)
+	buf := slot.buf
+	slot.valid = false
+	newWin := c.windowLive.Add(-1)
+	c.windowHasEntries.Store(newWin > 0)
+	slot.start = 0
+	slot.verifyCRC = false
+	slot.expectedRecordLen = 0
+	slot.k = 0
+	slot.rawLen = 0
+	slot.offsets = [MaxFrameK + 1]uint32{}
+	slot.raw = nil
+	slot.rawPooled = false
+	slot.buf = nil
+	slot.used = 0
+	slot.cowVerified = false
+	slot.cowRecordBytes = 0
+	slot.cowDictID = 0
+	slot.cowCodec = 0
+	slot.cowFrame = FrameHeader{}
+	slot.cowLimits = COWReadLimits{}
+	slot.mu.Unlock()
+	c.releaseRawBuf(buf, false)
+	c.evictions.Add(1)
+	return true, false
+}
+
 func (c *groupedFrameCache) evictFromScanWindowIfPresent(start int64, verifyCRC bool, wantFP uint64) {
 	if c == nil || c.windowCap <= 0 || !c.windowHasEntries.Load() {
 		return
@@ -2830,6 +2870,124 @@ func (s *groupedFrameCacheShard) evictSlotLocked(c *groupedFrameCache, idx int) 
 	c.releaseRawBuf(buf, false)
 	c.evictions.Add(1)
 	return true
+}
+
+func (s *groupedFrameCacheShard) tryEvictSlotLocked(c *groupedFrameCache, idx int) (evicted bool, busy bool) {
+	if idx < 0 || idx >= len(s.slots) {
+		return false, false
+	}
+	slot := &s.slots[idx]
+	if !slot.valid {
+		return false, false
+	}
+	if !slot.mu.TryLock() {
+		return false, true
+	}
+	slot.fp.Store(0)
+	slot.ref.Store(false)
+	buf := slot.buf
+	slot.valid = false
+	s.liveCount.Add(-1)
+	c.liveStripes[s.stripe].count.Add(-1)
+	s.admitFloor.Store(0)
+	s.rejectStreak.Store(0)
+	slot.start = 0
+	slot.verifyCRC = false
+	slot.expectedRecordLen = 0
+	slot.k = 0
+	slot.rawLen = 0
+	slot.offsets = [MaxFrameK + 1]uint32{}
+	slot.raw = nil
+	slot.rawPooled = false
+	slot.buf = nil
+	slot.used = 0
+	slot.cowVerified = false
+	slot.cowRecordBytes = 0
+	slot.cowDictID = 0
+	slot.cowCodec = 0
+	slot.cowFrame = FrameHeader{}
+	slot.cowLimits = COWReadLimits{}
+	slot.mu.Unlock()
+	c.releaseRawBuf(buf, false)
+	c.evictions.Add(1)
+	return true, false
+}
+
+func (c *groupedFrameCache) hasRetainedData() bool {
+	if c == nil {
+		return false
+	}
+	if c.retainedBytes.Load() > 0 || c.windowHasEntries.Load() || c.sketch.Load() != nil {
+		return true
+	}
+	for i := range c.liveStripes {
+		if c.liveStripes[i].count.Load() > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func (c *groupedFrameCache) clearNonBlocking() bool {
+	if c == nil {
+		return true
+	}
+	allCleared := true
+	for i := range c.shards {
+		s := &c.shards[i]
+		if !s.mu.TryLock() {
+			allCleared = false
+			continue
+		}
+		shardBusy := false
+		for j := range s.slots {
+			if _, busy := s.tryEvictSlotLocked(c, j); busy {
+				shardBusy = true
+				allCleared = false
+			}
+		}
+		if !shardBusy {
+			s.clock = 0
+			s.clockHand = 0
+			s.admitFloor.Store(0)
+			s.rejectStreak.Store(0)
+		}
+		s.mu.Unlock()
+	}
+	if c.windowCap > 0 {
+		if !c.windowMu.TryLock() {
+			allCleared = false
+		} else {
+			winBusy := false
+			for i := 0; i < c.windowCap; i++ {
+				if _, busy := c.tryEvictWindowSlotLocked(i); busy {
+					winBusy = true
+					allCleared = false
+				}
+			}
+			if !winBusy {
+				c.windowHand = 0
+				c.windowLastIdx.Store(0)
+				c.windowHasEntries.Store(false)
+			}
+			c.windowMu.Unlock()
+		}
+	}
+	c.scanModeBudget.Store(0)
+	c.windowHitStreak.Store(0)
+	c.lastRejectedFP.Store(0)
+	if c.sketch.Load() != nil {
+		if c.sketchMu.TryLock() {
+			c.sketch.Store(nil)
+			c.sketchMu.Unlock()
+		} else {
+			allCleared = false
+		}
+	}
+	if c.hasRetainedData() {
+		allCleared = false
+	}
+	return allCleared
 }
 
 func (c *groupedFrameCache) clear() {

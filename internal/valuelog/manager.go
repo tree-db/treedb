@@ -1619,15 +1619,23 @@ func (f *File) dropReadCachesNonBlocking() {
 	if f == nil {
 		return
 	}
-	groupedCleared := false
-	var cache *groupedFrameCache
-	if f.groupedMu.TryLock() {
-		cache = f.groupedFrameCache.Swap(nil)
-		f.groupedMu.Unlock()
-		groupedCleared = true
+	groupedCleared := true
+	if cache := f.groupedFrameCache.Load(); cache != nil {
+		if !cache.clearNonBlocking() {
+			groupedCleared = false
+		} else if f.groupedMu.TryLock() {
+			if !cache.hasRetainedData() {
+				f.groupedFrameCache.CompareAndSwap(cache, nil)
+			} else {
+				groupedCleared = false
+			}
+			f.groupedMu.Unlock()
+		} else {
+			groupedCleared = false
+		}
 	}
-	if cache != nil {
-		cache.clear()
+	if f.groupedFrameCache.Load() != nil {
+		groupedCleared = false
 	}
 	if !f.cacheMu.TryLock() {
 		_ = f.tryDropDecodeScratch()
@@ -1639,7 +1647,7 @@ func (f *File) dropReadCachesNonBlocking() {
 	f.cacheStart.Store(0)
 	if f.scratchMu.TryLock() {
 		f.dropDecodeScratchLocked()
-		if groupedCleared {
+		if groupedCleared && f.groupedFrameCache.Load() == nil {
 			f.reconcileReadCacheDirtyLocked()
 		}
 		f.scratchMu.Unlock()

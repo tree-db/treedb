@@ -361,6 +361,13 @@ type CommandWALIntent struct {
 	replayDB      *DB // Exact startup callback owner; never persisted.
 	inner         commandWALBatchIntent
 	publishTiming *CommandWALPublishTiming
+	pooled        bool // true only for opt-in intents from NewPooledCommandWALIntent
+}
+
+var commandWALIntentPool = sync.Pool{
+	New: func() any {
+		return &CommandWALIntent{}
+	},
 }
 
 // CommandWALPublishTiming captures exclusive phases of one command-WAL
@@ -1812,18 +1819,26 @@ func (db *DB) rejectUnloggedCommandWALRootPublish() error {
 	return nil
 }
 
-func (db *DB) NewCommandWALIntent(kind commitlog.CommandKind, scope commitlog.CommandScope, payloadFormat commitlog.PayloadFormat, payload []byte) (*CommandWALIntent, error) {
+func (db *DB) validateCommandWALIntent(kind commitlog.CommandKind, scope commitlog.CommandScope, payloadFormat commitlog.PayloadFormat, payload []byte) (maxEntryRevision page.EntryRevision, syncOnPublish bool, ok bool, err error) {
 	if db == nil || !db.commandWAL {
-		return nil, nil
+		return 0, false, false, nil
 	}
 	if db.readOnly {
-		return nil, ErrReadOnly
+		return 0, false, false, ErrReadOnly
 	}
 	if db.durability == DurabilityWALOffRelaxed {
-		return nil, fmt.Errorf("%w: WAL-off durability is incompatible with command WAL", ErrCommandWALUnsupported)
+		return 0, false, false, fmt.Errorf("%w: WAL-off durability is incompatible with command WAL", ErrCommandWALUnsupported)
 	}
-	maxEntryRevision, err := maxEntryRevisionFromCommandWALPayload(kind, scope, payloadFormat, payload)
+	maxEntryRevision, err = maxEntryRevisionFromCommandWALPayload(kind, scope, payloadFormat, payload)
 	if err != nil {
+		return 0, false, false, err
+	}
+	return maxEntryRevision, db.resolvedProfile == ProfileCommandWALDurable, true, nil
+}
+
+func (db *DB) NewCommandWALIntent(kind commitlog.CommandKind, scope commitlog.CommandScope, payloadFormat commitlog.PayloadFormat, payload []byte) (*CommandWALIntent, error) {
+	maxEntryRevision, syncOnPublish, ok, err := db.validateCommandWALIntent(kind, scope, payloadFormat, payload)
+	if err != nil || !ok {
 		return nil, err
 	}
 	return &CommandWALIntent{inner: commandWALBatchIntent{
@@ -1832,8 +1847,46 @@ func (db *DB) NewCommandWALIntent(kind commitlog.CommandKind, scope commitlog.Co
 		payloadFormat:    payloadFormat,
 		payload:          payload,
 		maxEntryRevision: maxEntryRevision,
-		syncOnPublish:    db.resolvedProfile == ProfileCommandWALDurable,
+		syncOnPublish:    syncOnPublish,
 	}}, nil
+}
+
+// NewPooledCommandWALIntent behaves like NewCommandWALIntent except the
+// returned *CommandWALIntent is drawn from an opt-in sync.Pool. Callers MUST
+// call intent.Release() once synchronous use has completed and MUST NOT retain
+// or access intent after Release returns. Existing NewCommandWALIntent remains
+// heap-allocated and safe for callers that do not release.
+func (db *DB) NewPooledCommandWALIntent(kind commitlog.CommandKind, scope commitlog.CommandScope, payloadFormat commitlog.PayloadFormat, payload []byte) (*CommandWALIntent, error) {
+	maxEntryRevision, syncOnPublish, ok, err := db.validateCommandWALIntent(kind, scope, payloadFormat, payload)
+	if err != nil || !ok {
+		return nil, err
+	}
+	intent := commandWALIntentPool.Get().(*CommandWALIntent)
+	*intent = CommandWALIntent{
+		pooled: true,
+		inner: commandWALBatchIntent{
+			kind:             kind,
+			scope:            scope,
+			payloadFormat:    payloadFormat,
+			payload:          payload,
+			maxEntryRevision: maxEntryRevision,
+			syncOnPublish:    syncOnPublish,
+		},
+	}
+	return intent, nil
+}
+
+// Release releases any unassigned resources, clears payload and all reference
+// fields on an opt-in pooled *CommandWALIntent, and returns it to the pool. It
+// is a safe no-op for nil, non-pooled intents from NewCommandWALIntent, and
+// sequential double Release calls with no intervening reuse.
+func (intent *CommandWALIntent) Release() {
+	if intent == nil || !intent.pooled {
+		return
+	}
+	releaseUnassignedCommandWALIntent(&intent.inner)
+	*intent = CommandWALIntent{}
+	commandWALIntentPool.Put(intent)
 }
 
 // NewTrustedCommandWALIntent creates a command-WAL intent for payload bytes

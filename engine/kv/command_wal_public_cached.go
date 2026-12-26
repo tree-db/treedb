@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"strconv"
+	"sync"
 	"time"
 	"unsafe"
 
@@ -1938,6 +1939,21 @@ type nativePublicCommandWALCompletion struct {
 	announced     bool
 	announcedBulk bool
 	registered    bool
+	pooled        bool
+}
+
+var nativePublicCommandWALCompletionPool = sync.Pool{
+	New: func() any {
+		return &nativePublicCommandWALCompletion{}
+	},
+}
+
+func (c *nativePublicCommandWALCompletion) recycle() {
+	if c == nil || !c.pooled {
+		return
+	}
+	*c = nativePublicCommandWALCompletion{}
+	nativePublicCommandWALCompletionPool.Put(c)
 }
 
 // NativeCommandWALCompletionBytes reports transient adapter storage for the
@@ -1958,7 +1974,15 @@ func (tdb *DB) PrepareNativeCommandWAL(bytes int, durable bool) (db.NativeComman
 	// announcements separately so compressed bulk cohorts (< 64 KiB) activate
 	// bulk peer limits without leaking bulk delays onto 4-63 KiB point writes.
 	bulkWaiter := durable && bytes == 0
-	completion := &nativePublicCommandWALCompletion{db: tdb, bytes: bytes, durable: durable, announced: durable, announcedBulk: bulkWaiter}
+	completion := nativePublicCommandWALCompletionPool.Get().(*nativePublicCommandWALCompletion)
+	*completion = nativePublicCommandWALCompletion{
+		db:            tdb,
+		bytes:         bytes,
+		durable:       durable,
+		announced:     durable,
+		announcedBulk: bulkWaiter,
+		pooled:        true,
+	}
 	if durable {
 		// Announce before native producer serialization, without holding a public
 		// gate. The existing coordinator can now distinguish queued producers
@@ -1981,11 +2005,20 @@ func (c *nativePublicCommandWALCompletion) withdrawIntent() {
 	}
 }
 func (c *nativePublicCommandWALCompletion) ReleaseNativeCommandWAL() {
-	c.withdrawIntent()
-	if c.registration.awaiting {
-		c.registration = publicCommandWALRegistration{}
-		c.db.commandWALGroupCommit.failPanickedCompletion(c.db)
+	if c == nil {
+		return
 	}
+	tdb := c.db
+	if tdb == nil {
+		return
+	}
+	c.withdrawIntent()
+	awaiting := c.registration.awaiting
+	c.db, c.registration = nil, publicCommandWALRegistration{}
+	if awaiting {
+		tdb.commandWALGroupCommit.failPanickedCompletion(tdb)
+	}
+	c.recycle()
 }
 func (c *nativePublicCommandWALCompletion) RegisterNativeCommandWAL(appendFrame func(bool) (uint64, error)) error {
 	if c.db == nil || c.registered {
@@ -2064,6 +2097,9 @@ func (tdb *DB) AwaitCommandWALTicketDurableContext(ctx context.Context, ticket u
 	return tdb.commandWALGroupCommit.awaitTicketDurableContext(ctx, ticket)
 }
 func (c *nativePublicCommandWALCompletion) CompleteNativeCommandWAL(installErr error) (result db.NativeCommandWALCompletionResult, err error) {
+	if c == nil {
+		return result, ErrClosed
+	}
 	c.withdrawIntent()
 	tdb, registration := c.db, c.registration
 	c.db, c.registration = nil, publicCommandWALRegistration{}
@@ -2091,6 +2127,7 @@ func (c *nativePublicCommandWALCompletion) CompleteNativeCommandWAL(installErr e
 	}
 	tdb.finishPublicCommandWALGroupPublication(publication, err)
 	returned = true
+	c.recycle()
 	// The original COW receipt poisons assigned failures, including failures
 	// before registration. A preassignment refusal leaves the handle usable.
 	return result, err

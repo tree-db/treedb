@@ -2054,13 +2054,19 @@ const (
 )
 
 type txnRebaseBatchHandle struct {
-	commitFn        TxnReadCommittedRebaseBatchFunc
-	onCommitCleanup func()
-	needsCleanup    bool
+	commitFn         TxnReadCommittedRebaseBatchFunc
+	onRebaseResolved func()
+	onCommitCleanup  func()
+	needsCleanup     bool
+	needsRelease     bool
 }
 
 func (h *txnRebaseBatchHandle) takeCleanup() func() {
-	if h == nil || h.onCommitCleanup == nil || !h.needsCleanup {
+	if h == nil {
+		return nil
+	}
+	h.needsRelease = false
+	if h.onCommitCleanup == nil || !h.needsCleanup {
 		return nil
 	}
 	h.needsCleanup = false
@@ -4744,7 +4750,8 @@ func (tx *Transaction) StageReadCommittedRebaseBatchReadOnly(
 						prevBatch := prevWrite.rebaseBatch
 						prevIdx := int(prevWrite.rebaseBatchIdx)
 						prevRebase = func(live []byte) ([]byte, bool, error) {
-							prevBatch.needsCleanup = true
+							prevBatch.needsCleanup = prevBatch.onCommitCleanup != nil
+							prevBatch.needsRelease = prevBatch.onRebaseResolved != nil
 							return prevBatch.commitFn(prevIdx, live)
 						}
 						chainRebase = true
@@ -4933,6 +4940,31 @@ func (tx *Transaction) StageReadCommittedRebaseBatchIndexed(
 	applyFn, commitFn TxnReadCommittedRebaseBatchFunc,
 	onCommitCleanup func(),
 ) (matched int, err error) {
+	return tx.stageReadCommittedRebaseBatchIndexed(collectionName, ids, applyFn, commitFn, nil, onCommitCleanup)
+}
+
+// StageReadCommittedRebaseBatchIndexedWithAttemptRelease behaves like
+// StageReadCommittedRebaseBatchIndexed and additionally invokes
+// onRebaseResolved (when non-nil and at least one commitFn ran in the attempt)
+// right after all commit-attempt rebase callbacks finish and before write
+// replay and admission. Callers MUST guarantee that onRebaseResolved only
+// releases read-side resources (keeping returned document bytes valid through
+// write replay) and never re-enters tx or acquires manager/commit locks.
+func (tx *Transaction) StageReadCommittedRebaseBatchIndexedWithAttemptRelease(
+	collectionName string,
+	ids [][]byte,
+	applyFn, commitFn TxnReadCommittedRebaseBatchFunc,
+	onRebaseResolved, onCommitCleanup func(),
+) (matched int, err error) {
+	return tx.stageReadCommittedRebaseBatchIndexed(collectionName, ids, applyFn, commitFn, onRebaseResolved, onCommitCleanup)
+}
+
+func (tx *Transaction) stageReadCommittedRebaseBatchIndexed(
+	collectionName string,
+	ids [][]byte,
+	applyFn, commitFn TxnReadCommittedRebaseBatchFunc,
+	onRebaseResolved, onCommitCleanup func(),
+) (matched int, err error) {
 	handleRegistered := false
 	if onCommitCleanup != nil {
 		defer func() {
@@ -5001,7 +5033,7 @@ func (tx *Transaction) StageReadCommittedRebaseBatchIndexed(
 			st.oversizedMaps |= txnStateOversizedSnapBaseline
 		}
 		if stagedRebase > 0 {
-			if batchHandle != nil && onCommitCleanup != nil {
+			if batchHandle != nil && (onCommitCleanup != nil || onRebaseResolved != nil) {
 				st.rebaseBatches = append(st.rebaseBatches, batchHandle)
 				handleRegistered = true
 			}
@@ -5092,7 +5124,8 @@ func (tx *Transaction) StageReadCommittedRebaseBatchIndexed(
 						prevBatch := prevWrite.rebaseBatch
 						prevIdx := int(prevWrite.rebaseBatchIdx)
 						prevRebase = func(live []byte) ([]byte, bool, error) {
-							prevBatch.needsCleanup = true
+							prevBatch.needsCleanup = prevBatch.onCommitCleanup != nil
+							prevBatch.needsRelease = prevBatch.onRebaseResolved != nil
 							return prevBatch.commitFn(prevIdx, live)
 						}
 						chainRebase = true
@@ -5175,9 +5208,10 @@ func (tx *Transaction) StageReadCommittedRebaseBatchIndexed(
 
 		if batchHandle == nil {
 			batchHandle = &txnRebaseBatchHandle{
-				commitFn:        commitFn,
-				onCommitCleanup: onCommitCleanup,
-				needsCleanup:    onCommitCleanup != nil,
+				commitFn:         commitFn,
+				onRebaseResolved: onRebaseResolved,
+				onCommitCleanup:  onCommitCleanup,
+				needsCleanup:     onCommitCleanup != nil,
 			}
 		}
 		if !mapsEnsured {
@@ -5239,6 +5273,7 @@ func (tx *Transaction) StageReadCommittedRebaseBatchIndexed(
 					base = mid
 				}
 				curHandle.needsCleanup = curHandle.onCommitCleanup != nil
+				curHandle.needsRelease = curHandle.onRebaseResolved != nil
 				final, chg2, err2 := curHandle.commitFn(curIdx, base)
 				if err2 != nil {
 					return nil, false, err2
@@ -6547,6 +6582,19 @@ func (tx *Transaction) drainPendingRebaseBatchCleanupsLocked(dst []func()) []fun
 	return dst
 }
 
+func (tx *Transaction) runRebaseAttemptReleasesLocked() {
+	for _, st := range tx.collections {
+		for _, h := range st.rebaseBatches {
+			if h != nil && h.needsRelease {
+				h.needsRelease = false
+				if h.onRebaseResolved != nil {
+					h.onRebaseResolved()
+				}
+			}
+		}
+	}
+}
+
 func (tx *Transaction) hasRebasesLocked() bool {
 	for _, st := range tx.collections {
 		if !st.stagedCreated && !st.stagedDropped && !st.schemaAltered && st.hasAnyRebases() {
@@ -6612,6 +6660,7 @@ func (tx *Transaction) resolveRebaseWriteAtCommitLocked(st *txnCollectionState, 
 			newDoc, chg, cbErr = rebaseFn(liveDoc)
 		} else if w.rebaseBatch != nil {
 			w.rebaseBatch.needsCleanup = w.rebaseBatch.onCommitCleanup != nil
+			w.rebaseBatch.needsRelease = w.rebaseBatch.onRebaseResolved != nil
 			newDoc, chg, cbErr = w.rebaseBatch.commitFn(int(w.rebaseBatchIdx), liveDoc)
 		} else {
 			cbErr = errors.New("collections: update callback is nil")
@@ -9316,6 +9365,9 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 			return false, checkErr
 		}
 	}
+	if rebasedCount > 0 {
+		tx.runRebaseAttemptReleasesLocked()
+	}
 
 	// 4. Replay pre-sorted net staged writes into NativeJSONTxn without mutating
 	// prep.batches or st.writes across projectedRefusal retries.
@@ -9731,6 +9783,9 @@ func (tx *Transaction) commitLegacyInnerLocked(ctx context.Context, replayIntent
 				}
 			}
 		}
+	}
+	if rebasedCount > 0 {
+		tx.runRebaseAttemptReleasesLocked()
 	}
 
 	// 2. Build sorted root deltas for each written collection.

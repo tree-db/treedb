@@ -773,10 +773,8 @@ func (r *materializerNativeTemplateResolver) lookupTemplateV1NoCache(id uint64) 
 	if nr.capture == nil || nr.closing || nr.failure != nil {
 		return nil, backenddb.ErrClosed
 	}
-	if nr.templateCache != nil {
-		if tpl, ok := nr.templateCache[id]; ok {
-			return tpl, nil
-		}
+	if tpl, ok := nr.lookupCachedTemplateLocked(id); ok {
+		return tpl, nil
 	}
 	var lease nativeResizableTempLease
 	if err := lease.acquire(nr.capture.NativeAllocator()); err != nil {
@@ -927,6 +925,7 @@ type StoredDocumentJSONMaterializer struct {
 	nativeRead          *NativeJSONRead
 	ownsNativeRead      bool
 	nativeReadPooled    bool
+	patchScratchInUse   bool
 	documentFormat      DocumentFormat
 	columnReconstructed bool
 	templateResolver    templateV1Resolver
@@ -935,7 +934,7 @@ type StoredDocumentJSONMaterializer struct {
 	retainLease         *memtable.COWExternalLease
 	retainLeaseBytes    uint64
 	recRetainedBytes    uint64
-	patchScratch        TemplateV1PatchScratch
+	patchScratch        *TemplateV1PatchScratch
 	patchDocBuf         []byte
 	hashDocBuf          []byte
 	lastTplID           uint64
@@ -982,6 +981,7 @@ func (m *StoredDocumentJSONMaterializer) Close() error {
 	ownsNativeRead := m.ownsNativeRead
 	nativeReadPooled := m.nativeReadPooled
 	borrowedTx := m.borrowedTx
+	patchScratch := m.patchScratch
 	m.closeFn = nil
 	m.ownsNativeRead = false
 	m.nativeReadPooled = false
@@ -990,7 +990,7 @@ func (m *StoredDocumentJSONMaterializer) Close() error {
 	m.nativeRead = nil
 	m.templateResolver = nil
 	m.nativeResolver.reset()
-	m.patchScratch = TemplateV1PatchScratch{}
+	m.patchScratch = nil
 	m.patchDocBuf = nil
 	m.hashDocBuf = nil
 	m.lastTplID = 0
@@ -1008,11 +1008,19 @@ func (m *StoredDocumentJSONMaterializer) Close() error {
 		}
 	}
 	m.mu.Unlock()
+	if patchScratch != nil && patchScratch != &emptyTemplateV1PatchScratch {
+		releaseTemplateV1PatchScratch(patchScratch)
+	}
 	if borrowedTx != nil {
 		borrowedTx.unregisterBorrowedMaterializer(m)
 	}
 	return err
 }
+
+// emptyTemplateV1PatchScratch is a read-only zero-value sentinel used when
+// retained scratch is dropped under COWBudget pressure so internal readers of
+// mat.patchScratch.<slice> never dereference nil while holding zero capacity.
+var emptyTemplateV1PatchScratch TemplateV1PatchScratch
 
 func (m *StoredDocumentJSONMaterializer) computeRetainedScratchBytesLocked() uint64 {
 	var total uint64
@@ -1025,39 +1033,49 @@ func (m *StoredDocumentJSONMaterializer) computeRetainedScratchBytesLocked() uin
 	if cap(m.recResolver.records) > 0 {
 		total += memtable.COWAllocationCharge(uint64(cap(m.recResolver.records)) * uint64(unsafe.Sizeof(templateV1Record{})))
 	}
-	s := &m.patchScratch
-	if cap(s.parsed) > 0 {
-		total += memtable.COWAllocationCharge(uint64(cap(s.parsed)) * uint64(unsafe.Sizeof(templateV1ParsedPatch{})))
-	}
-	if cap(s.additions) > 0 {
-		total += memtable.COWAllocationCharge(uint64(cap(s.additions)) * uint64(unsafe.Sizeof(templateV1SlotAddition{})))
-	}
-	if cap(s.replacements) > 0 {
-		total += memtable.COWAllocationCharge(uint64(cap(s.replacements)) * uint64(unsafe.Sizeof(templateV1SlotReplacement{})))
-	}
-	if cap(s.nestedRepls) > 0 {
-		total += memtable.COWAllocationCharge(uint64(cap(s.nestedRepls)) * uint64(unsafe.Sizeof(templateV1SlotReplacement{})))
-	}
-	if cap(s.offsets) > 0 {
-		total += memtable.COWAllocationCharge(uint64(cap(s.offsets)) * uint64(unsafe.Sizeof(int(0))))
-	}
-	if cap(s.nestedOffsets) > 0 {
-		total += memtable.COWAllocationCharge(uint64(cap(s.nestedOffsets)) * uint64(unsafe.Sizeof(int(0))))
-	}
-	if cap(s.encBuf) > 0 {
-		total += memtable.COWAllocationCharge(uint64(cap(s.encBuf)))
-	}
-	if cap(s.nestedEncBuf) > 0 {
-		total += memtable.COWAllocationCharge(uint64(cap(s.nestedEncBuf)))
-	}
-	if cap(s.tplRawBuf) > 0 {
-		total += memtable.COWAllocationCharge(uint64(cap(s.tplRawBuf)))
+	if s := m.patchScratch; s != nil && s != &emptyTemplateV1PatchScratch {
+		total += memtable.COWAllocationCharge(uint64(unsafe.Sizeof(TemplateV1PatchScratch{})))
+		if cap(s.parsed) > 0 {
+			total += memtable.COWAllocationCharge(uint64(cap(s.parsed)) * uint64(unsafe.Sizeof(templateV1ParsedPatch{})))
+		}
+		if cap(s.additions) > 0 {
+			total += memtable.COWAllocationCharge(uint64(cap(s.additions)) * uint64(unsafe.Sizeof(templateV1SlotAddition{})))
+		}
+		if cap(s.replacements) > 0 {
+			total += memtable.COWAllocationCharge(uint64(cap(s.replacements)) * uint64(unsafe.Sizeof(templateV1SlotReplacement{})))
+		}
+		if cap(s.nestedRepls) > 0 {
+			total += memtable.COWAllocationCharge(uint64(cap(s.nestedRepls)) * uint64(unsafe.Sizeof(templateV1SlotReplacement{})))
+		}
+		if cap(s.offsets) > 0 {
+			total += memtable.COWAllocationCharge(uint64(cap(s.offsets)) * uint64(unsafe.Sizeof(int(0))))
+		}
+		if cap(s.nestedOffsets) > 0 {
+			total += memtable.COWAllocationCharge(uint64(cap(s.nestedOffsets)) * uint64(unsafe.Sizeof(int(0))))
+		}
+		if cap(s.encBuf) > 0 {
+			total += memtable.COWAllocationCharge(uint64(cap(s.encBuf)))
+		}
+		if cap(s.nestedEncBuf) > 0 {
+			total += memtable.COWAllocationCharge(uint64(cap(s.nestedEncBuf)))
+		}
+		if cap(s.tplRawBuf) > 0 {
+			total += memtable.COWAllocationCharge(uint64(cap(s.tplRawBuf)))
+		}
+		if cap(s.patchDocBuf) > 0 {
+			total += memtable.COWAllocationCharge(uint64(cap(s.patchDocBuf)))
+		}
 	}
 	return total
 }
 
 func (m *StoredDocumentJSONMaterializer) dropRetainedScratchLocked() {
-	m.patchScratch = TemplateV1PatchScratch{}
+	if s := m.patchScratch; s != nil && s != &emptyTemplateV1PatchScratch {
+		m.patchScratch = &emptyTemplateV1PatchScratch
+		if !m.patchScratchInUse {
+			releaseTemplateV1PatchScratch(s)
+		}
+	}
 	m.patchDocBuf = nil
 	m.hashDocBuf = nil
 	m.recResolver.records = nil
@@ -1425,54 +1443,11 @@ func (m *StoredDocumentJSONMaterializer) storedTemplateV1ToIngestEnvelopeInto(ds
 }
 
 func (m *StoredDocumentJSONMaterializer) releasePatchScratch() {
-	s := &m.patchScratch
-	if cap(s.parsed) > materializerPatchScratchMaxRetainSliceCap {
-		s.parsed = nil
-	} else {
-		clear(s.parsed[:cap(s.parsed)])
-		s.parsed = s.parsed[:0]
+	s := m.patchScratch
+	if s == nil || s == &emptyTemplateV1PatchScratch {
+		return
 	}
-	if cap(s.additions) > materializerPatchScratchMaxRetainSliceCap {
-		s.additions = nil
-	} else {
-		clear(s.additions[:cap(s.additions)])
-		s.additions = s.additions[:0]
-	}
-	if cap(s.replacements) > materializerPatchScratchMaxRetainSliceCap {
-		s.replacements = nil
-	} else {
-		s.replacements = s.replacements[:0]
-	}
-	if cap(s.nestedRepls) > materializerPatchScratchMaxRetainSliceCap {
-		s.nestedRepls = nil
-	} else {
-		s.nestedRepls = s.nestedRepls[:0]
-	}
-	if cap(s.offsets) > materializerPatchScratchMaxRetainSliceCap {
-		s.offsets = nil
-	} else {
-		s.offsets = s.offsets[:0]
-	}
-	if cap(s.nestedOffsets) > materializerPatchScratchMaxRetainSliceCap {
-		s.nestedOffsets = nil
-	} else {
-		s.nestedOffsets = s.nestedOffsets[:0]
-	}
-	if cap(s.encBuf) > templateV1PatchScratchMaxRetainBytes {
-		s.encBuf = nil
-	} else {
-		s.encBuf = s.encBuf[:0]
-	}
-	if cap(s.nestedEncBuf) > templateV1PatchScratchMaxRetainBytes {
-		s.nestedEncBuf = nil
-	} else {
-		s.nestedEncBuf = s.nestedEncBuf[:0]
-	}
-	if cap(s.tplRawBuf) > templateV1PatchScratchMaxRetainBytes {
-		s.tplRawBuf = nil
-	} else {
-		s.tplRawBuf = s.tplRawBuf[:0]
-	}
+	trimTemplateV1PatchScratch(s, materializerPatchScratchMaxRetainSliceCap)
 }
 
 // PatchTemplateV1Document applies native TemplateV1FieldPatch operations to a
@@ -1543,35 +1518,63 @@ func (m *StoredDocumentJSONMaterializer) patchTemplateV1DocumentLocked(dst, docu
 		resolver = nextResolver
 		allowIDCache = false
 	}
+	scratch := m.patchScratch
+	if scratch == nil || scratch == &emptyTemplateV1PatchScratch {
+		scratch = acquireTemplateV1PatchScratch()
+		m.patchScratch = scratch
+	}
+	m.patchScratchInUse = true
+	if dst != nil && byteSlicesAlias(dst, scratch.patchDocBuf) {
+		dst = nil
+	}
 	var patched []byte
 	defer func() {
 		m.nativeResolver.skipOptionalCache = false
+		m.patchScratchInUse = false
 		if skipOptionalCache {
+			if m.patchScratch == scratch {
+				m.patchScratch = &emptyTemplateV1PatchScratch
+			}
+			releaseTemplateV1PatchScratch(scratch)
 			m.dropRetainedScratchLocked()
 			m.syncRetainedScratchBudgetLocked()
 			return
 		}
-		m.releasePatchScratch()
-		if len(patched) > 0 && !byteSlicesAlias(patched, storedDoc) {
-			if cap(patched) <= templateV1PatchScratchMaxRetainBytes {
-				m.patchDocBuf = patched[:0]
-			} else {
+		if m.patchScratch != scratch {
+			// Retained scratch was already dropped under COWBudget pressure
+			// during this call (e.g., inside storedTemplateV1ToIngestEnvelopeInto);
+			// return our detached scratch to the pool now after all uses ended.
+			releaseTemplateV1PatchScratch(scratch)
+			if cap(m.patchDocBuf) > templateV1PatchScratchMaxRetainBytes {
 				m.patchDocBuf = nil
 			}
-		} else if cap(m.patchDocBuf) > templateV1PatchScratchMaxRetainBytes {
+			m.syncRetainedScratchBudgetLocked()
+			return
+		}
+		if len(patched) > 0 && !byteSlicesAlias(patched, storedDoc) {
+			if cap(patched) <= templateV1PatchScratchMaxRetainBytes {
+				scratch.patchDocBuf = patched[:0]
+			} else {
+				scratch.patchDocBuf = nil
+			}
+		} else if cap(scratch.patchDocBuf) > templateV1PatchScratchMaxRetainBytes {
+			scratch.patchDocBuf = nil
+		}
+		if cap(m.patchDocBuf) > templateV1PatchScratchMaxRetainBytes {
 			m.patchDocBuf = nil
 		}
+		m.releasePatchScratch()
 		m.syncRetainedScratchBudgetLocked()
 	}()
-	patchDst := m.patchDocBuf[:0]
-	if skipOptionalCache || byteSlicesAlias(patchDst, storedDoc) {
+	patchDst := scratch.patchDocBuf[:0]
+	if skipOptionalCache || byteSlicesAlias(patchDst, storedDoc) || (dst != nil && byteSlicesAlias(patchDst, dst)) {
 		patchDst = nil
 	}
 	var (
 		changed bool
 		err     error
 	)
-	patched, changed, _, err = PatchTemplateV1StoredDocumentInto(patchDst, storedDoc, patches, resolver, &m.patchScratch)
+	patched, changed, _, err = PatchTemplateV1StoredDocumentInto(patchDst, storedDoc, patches, resolver, scratch)
 	if err != nil || !changed {
 		return nil, false, err
 	}

@@ -34,6 +34,8 @@ type NativeJSONRead struct {
 	scratch                    *nativeDomainReadScratch
 	scratchLeaseVal            memtable.COWExternalLease
 	scratchLease               *memtable.COWExternalLease
+	inlineTplID                uint64
+	inlineTpl                  *templateV1Template
 	templateCache              map[uint64]*templateV1Template
 	templateCacheLease         *memtable.COWExternalLease
 	templateCacheBytes         uint64
@@ -41,6 +43,7 @@ type NativeJSONRead struct {
 	leaseVal                   memtable.COWExternalLease
 	lease                      *memtable.COWExternalLease
 	failure                    error
+	inlineTplSet               bool
 	oneShot                    bool
 	scratchPooled              bool
 	pooled                     bool
@@ -717,10 +720,24 @@ func (r *NativeJSONRead) detachScratch() *memtable.COWExternalLease {
 	return lease
 }
 
+func (r *NativeJSONRead) lookupCachedTemplateLocked(id uint64) (*templateV1Template, bool) {
+	if r.inlineTplSet && r.inlineTplID == id {
+		return r.inlineTpl, true
+	}
+	if r.templateCache != nil {
+		tpl, ok := r.templateCache[id]
+		return tpl, ok
+	}
+	return nil, false
+}
+
 func (r *NativeJSONRead) detachTemplateCache() *memtable.COWExternalLease {
 	lease := r.templateCacheLease
 	r.templateCacheLease = nil
 	r.templateCache = nil
+	r.inlineTplID = 0
+	r.inlineTpl = nil
+	r.inlineTplSet = false
 	r.templateCacheBytes = 0
 	r.templateCacheRetainedBytes = 0
 	return lease

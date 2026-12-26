@@ -289,6 +289,7 @@ type TemplateV1PatchScratch struct {
 	encBuf        []byte
 	nestedEncBuf  []byte
 	tplRawBuf     []byte
+	patchDocBuf   []byte
 	offsets       []int
 	nestedOffsets []int
 	numBuf        [32]byte
@@ -302,11 +303,102 @@ func (s *TemplateV1PatchScratch) reset() {
 	s.encBuf = s.encBuf[:0]
 	s.nestedEncBuf = s.nestedEncBuf[:0]
 	s.tplRawBuf = s.tplRawBuf[:0]
+	s.patchDocBuf = s.patchDocBuf[:0]
 	s.offsets = s.offsets[:0]
 	s.nestedOffsets = s.nestedOffsets[:0]
 }
 
-const templateV1PatchScratchMaxRetainBytes = 64 << 10
+const (
+	templateV1PatchScratchMaxRetainBytes      = 64 << 10
+	templateV1PatchScratchMaxPoolSliceCap     = 64
+	templateV1PatchScratchInitParsedCap       = 4
+	templateV1PatchScratchInitReplacementsCap = 4
+	templateV1PatchScratchInitOffsetsCap      = 16
+	templateV1PatchScratchInitEncBufCap       = 128
+	templateV1PatchScratchInitPatchDocBufCap  = 256
+)
+
+var templateV1PatchScratchPool = sync.Pool{
+	New: func() any {
+		return &TemplateV1PatchScratch{
+			parsed:       make([]templateV1ParsedPatch, 0, templateV1PatchScratchInitParsedCap),
+			replacements: make([]templateV1SlotReplacement, 0, templateV1PatchScratchInitReplacementsCap),
+			offsets:      make([]int, 0, templateV1PatchScratchInitOffsetsCap),
+			encBuf:       make([]byte, 0, templateV1PatchScratchInitEncBufCap),
+			patchDocBuf:  make([]byte, 0, templateV1PatchScratchInitPatchDocBufCap),
+		}
+	},
+}
+
+func acquireTemplateV1PatchScratch() *TemplateV1PatchScratch {
+	return templateV1PatchScratchPool.Get().(*TemplateV1PatchScratch)
+}
+
+func trimTemplateV1PatchScratch(s *TemplateV1PatchScratch, maxSliceCap int) {
+	if s == nil {
+		return
+	}
+	if cap(s.parsed) > maxSliceCap {
+		s.parsed = nil
+	} else {
+		clear(s.parsed[:cap(s.parsed)])
+		s.parsed = s.parsed[:0]
+	}
+	if cap(s.additions) > maxSliceCap {
+		s.additions = nil
+	} else {
+		clear(s.additions[:cap(s.additions)])
+		s.additions = s.additions[:0]
+	}
+	if cap(s.replacements) > maxSliceCap {
+		s.replacements = nil
+	} else {
+		s.replacements = s.replacements[:0]
+	}
+	if cap(s.nestedRepls) > maxSliceCap {
+		s.nestedRepls = nil
+	} else {
+		s.nestedRepls = s.nestedRepls[:0]
+	}
+	if cap(s.offsets) > maxSliceCap {
+		s.offsets = nil
+	} else {
+		s.offsets = s.offsets[:0]
+	}
+	if cap(s.nestedOffsets) > maxSliceCap {
+		s.nestedOffsets = nil
+	} else {
+		s.nestedOffsets = s.nestedOffsets[:0]
+	}
+	if cap(s.encBuf) > templateV1PatchScratchMaxRetainBytes {
+		s.encBuf = nil
+	} else {
+		s.encBuf = s.encBuf[:0]
+	}
+	if cap(s.nestedEncBuf) > templateV1PatchScratchMaxRetainBytes {
+		s.nestedEncBuf = nil
+	} else {
+		s.nestedEncBuf = s.nestedEncBuf[:0]
+	}
+	if cap(s.tplRawBuf) > templateV1PatchScratchMaxRetainBytes {
+		s.tplRawBuf = nil
+	} else {
+		s.tplRawBuf = s.tplRawBuf[:0]
+	}
+	if cap(s.patchDocBuf) > templateV1PatchScratchMaxRetainBytes {
+		s.patchDocBuf = nil
+	} else {
+		s.patchDocBuf = s.patchDocBuf[:0]
+	}
+}
+
+func releaseTemplateV1PatchScratch(s *TemplateV1PatchScratch) {
+	if s == nil {
+		return
+	}
+	trimTemplateV1PatchScratch(s, templateV1PatchScratchMaxPoolSliceCap)
+	templateV1PatchScratchPool.Put(s)
+}
 
 type templateV1PatchWorkBuf struct {
 	scratch  TemplateV1PatchScratch
@@ -336,6 +428,9 @@ func releaseTemplateV1PatchWorkBuf(w *templateV1PatchWorkBuf) {
 	}
 	if cap(w.scratch.tplRawBuf) > templateV1PatchScratchMaxRetainBytes {
 		w.scratch.tplRawBuf = nil
+	}
+	if cap(w.scratch.patchDocBuf) > templateV1PatchScratchMaxRetainBytes {
+		w.scratch.patchDocBuf = nil
 	}
 	if cap(w.patchDst) > templateV1PatchScratchMaxRetainBytes {
 		w.patchDst = nil

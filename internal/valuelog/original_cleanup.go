@@ -126,6 +126,7 @@ func (m *Manager) finishTerminalFile(f *File) error {
 		// f.Close() cleared f.mmapData even though f stays in m.files.
 		m.untrackSealedMmapResidentLocked(f)
 	} else if m.files[f.ID] == f {
+		f.detachReadCacheTracking()
 		delete(m.files, f.ID)
 		m.noteSealedMmapDetachedWithHintLocked(f, hadSealedMmap)
 		f.producerDetached.Store(true)
@@ -201,6 +202,7 @@ func (f *File) detachProducerMetadata() (*retainedalloc.Owner, uint64) {
 	defer f.deleteMu.Unlock()
 	owner, charge := f.producerMetadata, f.producerCharge
 	f.producerMetadata, f.producerCharge = nil, 0
+	f.detachReadCacheTracking()
 	manager := f.manager
 	f.File, f.sharedFile, f.manager = nil, nil, nil
 	if manager != nil && manager.fileAliases.Add(-1) < 0 {

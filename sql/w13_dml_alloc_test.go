@@ -451,6 +451,82 @@ func TestW13_2_FilterTemplateV1IncOpsForRawDocWithProj_FastProjParityAndZeroAllo
 	if err != nil || len(gotJSONNullOps) != 0 {
 		t.Fatalf("filterTemplateV1IncOpsForRawDocWithProj raw JSON null: len=%d err=%v", len(gotJSONNullOps), err)
 	}
+
+	// Regression (PR #1543 review): paths containing backslashes must bypass fast
+	// projection so backslash escape decoding matches RowFieldProjector/TemplateV1.
+	// Collection has BOTH single-backslash (`a\b`) and double-backslash (`a\\b`) columns
+	// with opposite NULL/non-NULL values across rows.
+	bsSchema := &collections.RowSchema{
+		OrderedPrimaryKeyIDs: true,
+		Columns: []collections.RowColumnDef{
+			{Name: "id", Type: collections.RowColInt64, PrimaryKey: true},
+			{Name: `a\b`, Type: collections.RowColInt64, Nullable: true},
+			{Name: `a\\b`, Type: collections.RowColInt64, Nullable: true},
+		},
+	}
+	if _, err := conn.mgr.CreateCollection(&collections.CollectionMeta{
+		Name: "w13_2_inc_bs",
+		Options: collections.CollectionOptions{
+			Engine:         collections.EngineRow,
+			DocumentFormat: collections.DocumentFormatTemplateV1,
+			RowSchema:      bsSchema,
+		},
+	}); err != nil {
+		t.Fatalf("CreateCollection w13_2_inc_bs: %v", err)
+	}
+	colBS, err := conn.mgr.OpenCollection("w13_2_inc_bs")
+	if err != nil {
+		t.Fatalf("OpenCollection w13_2_inc_bs: %v", err)
+	}
+	if _, err := colBS.InsertRowBatch(
+		[][]byte{encodeInt64PKID(1), encodeInt64PKID(2)},
+		[][]collections.RowValue{
+			{collections.RowInt64(1), collections.RowNull(), collections.RowInt64(100)},
+			{collections.RowInt64(2), collections.RowInt64(50), collections.RowNull()},
+		},
+	); err != nil {
+		t.Fatalf("InsertRowBatch w13_2_inc_bs: %v", err)
+	}
+	schemaBS := colBS.MetaView().Options.RowSchema
+	colBS2 := &schemaBS.Columns[rowSchemaColumnIndexByName(schemaBS, `a\\b`)]
+	rawBS1, found, err := colBS.GetInto(encodeInt64PKID(1), nil)
+	if err != nil || !found {
+		t.Fatalf("GetInto bs row 1: found=%v err=%v", found, err)
+	}
+	rawBS2, found, err := colBS.GetInto(encodeInt64PKID(2), nil)
+	if err != nil || !found {
+		t.Fatalf("GetInto bs row 2: found=%v err=%v", found, err)
+	}
+	// Path `a\\b` decodes via RowFieldProjector backslash escaping to column `a\b`.
+	bsPaths := []string{`a\\b`}
+	bsProj, err := colBS.NewRowFieldProjector(bsPaths, collections.RowFieldProjectorOptions{})
+	if err != nil {
+		t.Fatalf("NewRowFieldProjector bs: %v", err)
+	}
+	defer func() { _ = bsProj.Close() }()
+	opsBS := []compiledUpdateOp{
+		{Path: `a\\b`, Kind: updateOpInc, DeltaI64: 10, RowCol: colBS2},
+	}
+	for _, tc := range []struct {
+		name    string
+		raw     []byte
+		wantLen int
+	}{
+		{"bs_row1_single_null_double_100", rawBS1, 0},
+		{"bs_row2_single_50_double_null", rawBS2, 1},
+	} {
+		want, errWant := filterTemplateV1IncOpsForRawDocWithProj(colBS, tc.raw, opsBS, bsProj, bsPaths)
+		got, errGot := filterTemplateV1IncOpsForRawDocWithProj(colBS, tc.raw, opsBS, nil, nil)
+		if (errWant != nil) != (errGot != nil) {
+			t.Fatalf("%s error mismatch: want=%v got=%v", tc.name, errWant, errGot)
+		}
+		if errWant != nil {
+			t.Fatalf("%s unexpected error: %v", tc.name, errWant)
+		}
+		if len(want) != tc.wantLen || len(got) != tc.wantLen {
+			t.Fatalf("%s len mismatch: want=%d got=%d expected=%d", tc.name, len(want), len(got), tc.wantLen)
+		}
+	}
 }
 
 func TestW13_2_PrepareInsertRowSchemaCore_Pooled1RowAndBoundaries(t *testing.T) {

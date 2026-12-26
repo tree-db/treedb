@@ -2614,12 +2614,17 @@ func filterTemplateV1IncOpsForRawDocWithProj(
 	if !useSharedProj {
 		var incPathsBuf [8]string
 		incPaths := incPathsBuf[:0]
+		hasEscapedPath := false
 		for k, oi := range incOpIdx {
-			incPaths = append(incPaths, ops[oi].Path)
+			p := ops[oi].Path
+			if strings.IndexByte(p, '\\') >= 0 {
+				hasEscapedPath = true
+			}
+			incPaths = append(incPaths, p)
 			incProjSlot[k] = k
 		}
 		extracted := false
-		if col != nil && len(incPaths) <= len(valsBuf) &&
+		if !hasEscapedPath && col != nil && len(incPaths) <= len(valsBuf) &&
 			len(raw) >= 4 && raw[0] == 'T' && raw[1] == 'D' && raw[2] == '1' && raw[3] == 'D' {
 			var fastSlotBuf [8]int
 			if fp, _, ok := col.BuildRowSchemaFastProjectionWithPK(incPaths, fastSlotBuf[:0]); ok {

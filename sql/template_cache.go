@@ -154,13 +154,11 @@ func isAutoParamAllowLiteralKeyword(word string) bool {
 	case 2:
 		return eqUpperASCII(word, "OR") || eqUpperASCII(word, "IS") || eqUpperASCII(word, "IN")
 	case 3:
-		return eqUpperASCII(word, "AND") || eqUpperASCII(word, "NOT") || eqUpperASCII(word, "SET")
+		return eqUpperASCII(word, "AND") || eqUpperASCII(word, "NOT")
 	case 4:
 		return eqUpperASCII(word, "THEN") || eqUpperASCII(word, "ELSE") || eqUpperASCII(word, "WHEN")
 	case 5:
 		return eqUpperASCII(word, "WHERE")
-	case 6:
-		return eqUpperASCII(word, "VALUES")
 	case 7:
 		return eqUpperASCII(word, "BETWEEN")
 	default:
@@ -260,6 +258,8 @@ func normalizeSimpleSQLTemplate(sqlStr string, tplBuf []byte, paramsBuf []ParamV
 	copyFrom := 0
 	parenDepth := 0
 	seenFrom := false
+	seenSet := false
+	seenValues := false
 	inParamZone := false
 	prevTok := autoParamPrevOther
 
@@ -360,6 +360,7 @@ func normalizeSimpleSQLTemplate(sqlStr string, tplBuf []byte, paramsBuf []ParamV
 				goto bail
 			}
 
+			enteredParamZone := false
 			if parenDepth == 0 && prevTok != autoParamPrevDot {
 				switch stmtKind {
 				case autoParamStmtSelect:
@@ -375,13 +376,16 @@ func normalizeSimpleSQLTemplate(sqlStr string, tplBuf []byte, paramsBuf []ParamV
 					case 5:
 						if seenFrom && eqUpperASCII(word, "WHERE") {
 							inParamZone = true
+							enteredParamZone = true
 						}
 					}
 				case autoParamStmtUpdate:
 					switch len(word) {
 					case 3:
-						if eqUpperASCII(word, "SET") {
+						if !seenSet && eqUpperASCII(word, "SET") {
+							seenSet = true
 							inParamZone = true
+							enteredParamZone = true
 						}
 					case 4:
 						if eqUpperASCII(word, "FROM") {
@@ -390,6 +394,7 @@ func normalizeSimpleSQLTemplate(sqlStr string, tplBuf []byte, paramsBuf []ParamV
 					case 5:
 						if eqUpperASCII(word, "WHERE") {
 							inParamZone = true
+							enteredParamZone = true
 						}
 					}
 				case autoParamStmtInsert:
@@ -399,22 +404,27 @@ func normalizeSimpleSQLTemplate(sqlStr string, tplBuf []byte, paramsBuf []ParamV
 							inParamZone = false
 						}
 					case 6:
-						if eqUpperASCII(word, "VALUES") {
+						if !seenValues && eqUpperASCII(word, "VALUES") {
+							seenValues = true
 							inParamZone = true
+							enteredParamZone = true
 						}
 					}
 				case autoParamStmtDelete:
 					if len(word) == 5 && eqUpperASCII(word, "WHERE") {
 						inParamZone = true
+						enteredParamZone = true
 					}
 				}
 			}
 
-			isAllowLitKw := prevTok != autoParamPrevDot && isAutoParamAllowLiteralKeyword(word)
+			isAllowLitKw := enteredParamZone || (prevTok != autoParamPrevDot && isAutoParamAllowLiteralKeyword(word))
 			// Bail out on any function call inside parameterized value clauses
-			// (e.g., `ov(1)`, `public.ov(1)`) while keeping SQL keywords that
-			// legitimately precede '(' (`IN (1, 2)`, `AND (...)`, `VALUES (1, 2)`,
-			// `SET (...)`, `WHERE (...)`, `NOT (...)`).
+			// (e.g., `ov(1)`, `public.ov(1)`, or unreserved-keyword functions
+			// like `set(1)` / `values(1)` outside their clause-entry position)
+			// while keeping reserved SQL keywords and clause-entry keywords
+			// that legitimately precede '(' (`IN (1, 2)`, `AND (...)`,
+			// `VALUES (1, 2)`, `SET (...)`, `WHERE (...)`, `NOT (...)`).
 			if inParamZone && !isAllowLitKw && nextNonWSIsLParen(sqlStr, i) {
 				goto bail
 			}

@@ -179,12 +179,22 @@ func TestW12_2_AutoParamEquivalence(t *testing.T) {
 				wantTpl:    "SELECT ov(1) FROM items WHERE id = $1",
 				wantParams: []query.Value{query.Int64Value(2)},
 			},
+			{
+				name:       "update_set_tuple_still_normalizes",
+				sql:        "UPDATE items SET (val, tag) = (1, 'a') WHERE id = 2",
+				wantOK:     true,
+				wantTpl:    "UPDATE items SET (val, tag) = ($1, $2) WHERE id = $3",
+				wantParams: []query.Value{query.Int64Value(1), query.StringValue("a"), query.Int64Value(2)},
+			},
 			{name: "bail_func_call_in_where", sql: "SELECT id FROM items WHERE ov(1) = 2", wantOK: false},
 			{name: "bail_func_call_in_where_spaced", sql: "SELECT id FROM items WHERE ov (1) = 2", wantOK: false},
 			{name: "bail_func_call_in_where_quoted", sql: `SELECT id FROM items WHERE "ov"(1) = 2`, wantOK: false},
 			{name: "bail_func_call_in_where_qualified", sql: "SELECT id FROM items WHERE public.ov(1) = 2", wantOK: false},
 			{name: "bail_func_call_in_set", sql: "UPDATE items SET val = ov(1) WHERE id = 2", wantOK: false},
 			{name: "bail_func_call_in_values", sql: "INSERT INTO items (id, val) VALUES (1, ov(2))", wantOK: false},
+			{name: "bail_unreserved_func_set_in_where", sql: "SELECT id FROM items WHERE set(1) = 2", wantOK: false},
+			{name: "bail_unreserved_func_set_in_set", sql: "UPDATE items SET val = set(1) WHERE id = 2", wantOK: false},
+			{name: "bail_unreserved_func_values_in_values", sql: "INSERT INTO items (id, val) VALUES (1, values(2))", wantOK: false},
 			{name: "bail_hash_minus_operator", sql: "SELECT val FROM items WHERE val#-1 = -101", wantOK: false},
 			{name: "bail_select_1", sql: "SELECT 1", wantOK: false},
 			{name: "bail_order_by", sql: "SELECT val FROM items WHERE id = 42 ORDER BY 1", wantOK: false},
@@ -566,6 +576,13 @@ func TestW12_2_AutoParamEquivalence(t *testing.T) {
 		if _, err := sess.ExecDirect(ctx, `CREATE FUNCTION w12_ov(x TEXT) RETURNS INT LANGUAGE SQL AS 'SELECT 2'`, nil, nil); err != nil {
 			t.Fatalf("CREATE FUNCTION w12_ov(TEXT): %v", err)
 		}
+		// Unreserved keyword function name ("set") with same-arity overloads.
+		if _, err := sess.ExecDirect(ctx, `CREATE FUNCTION set(x INT) RETURNS INT LANGUAGE SQL AS 'SELECT x + 1'`, nil, nil); err != nil {
+			t.Fatalf("CREATE FUNCTION set(INT): %v", err)
+		}
+		if _, err := sess.ExecDirect(ctx, `CREATE FUNCTION set(x TEXT) RETURNS INT LANGUAGE SQL AS 'SELECT 2'`, nil, nil); err != nil {
+			t.Fatalf("CREATE FUNCTION set(TEXT): %v", err)
+		}
 
 		queryVals := func(sqlStr string, useUncached bool) []int64 {
 			t.Helper()
@@ -595,6 +612,8 @@ func TestW12_2_AutoParamEquivalence(t *testing.T) {
 			{sql: `SELECT id FROM w12_ov_items WHERE w12_ov(1) = 2 AND id = 1`, want: []int64{1}},
 			{sql: `SELECT id FROM w12_ov_items WHERE w12_ov('a') = 2 AND id = 2`, want: []int64{2}},
 			{sql: `SELECT w12_ov(1) FROM w12_ov_items WHERE id = 2`, want: []int64{2}},
+			{sql: `SELECT id FROM w12_ov_items WHERE set(1) = 2 AND id = 1`, want: []int64{1}},
+			{sql: `SELECT id FROM w12_ov_items WHERE set('a') = 2 AND id = 2`, want: []int64{2}},
 		}
 		for _, tc := range cases {
 			gotAuto := queryVals(tc.sql, false)
@@ -602,6 +621,58 @@ func TestW12_2_AutoParamEquivalence(t *testing.T) {
 			if !reflect.DeepEqual(gotAuto, gotUncached) || !reflect.DeepEqual(gotAuto, tc.want) {
 				t.Fatalf("overload parity mismatch for %q: auto=%v uncached=%v want=%v", tc.sql, gotAuto, gotUncached, tc.want)
 			}
+		}
+	})
+
+	t.Run("NontrivialSQLFallbackTypedParams", func(t *testing.T) {
+		_, conn := w11_2_openTestConnector(t)
+		sess, err := conn.OpenDirectSession()
+		if err != nil {
+			t.Fatalf("OpenDirectSession: %v", err)
+		}
+		defer sess.Close()
+		ctx := context.Background()
+
+		if _, err := sess.ExecDirect(ctx, `CREATE TABLE w12_fb_items (id BIGINT PRIMARY KEY, val BIGINT NOT NULL, tags TEXT[])`, nil, nil); err != nil {
+			t.Fatalf("CREATE TABLE: %v", err)
+		}
+
+		arrParam1 := ParamValue{Val: query.ArrayValue([]query.Value{query.StringValue("x"), query.StringValue("y")})}
+		arrParam2 := ParamValue{Val: query.ArrayValue([]query.Value{query.StringValue("m"), query.StringValue("n")})}
+		hugeU64Param := ParamValue{Val: query.Uint64Value(uint64(math.MaxInt64) + 42)}
+
+		// Single statement with trailing '; -- comment' triggers !isTriviallySingleStatement fallback.
+		if n, err := sess.ExecDirectParams(ctx, `INSERT INTO w12_fb_items (id, val, tags) VALUES (1, 10, $1); -- trailing comment`, nil, []ParamValue{arrParam1}); err != nil || n != 1 {
+			t.Fatalf("INSERT array with trailing comment: n=%d err=%v", n, err)
+		}
+		if n, err := sess.ExecDirectParams(ctx, `UPDATE w12_fb_items SET val = val + 5 WHERE val < $1 AND id = 1; -- trailing comment`, nil, []ParamValue{hugeU64Param}); err != nil || n != 1 {
+			t.Fatalf("UPDATE uint64 > MaxInt64 with trailing comment: n=%d err=%v", n, err)
+		}
+
+		// Multi-statement batch carrying BOTH array ParamValue and uint64 > MaxInt64 ParamValue.
+		batchSQL := `INSERT INTO w12_fb_items (id, val, tags) VALUES (2, 20, $1); UPDATE w12_fb_items SET val = val + 7 WHERE val < $1 AND id = 2`
+		if n, err := sess.ExecDirectParams(ctx, batchSQL, nil, []ParamValue{arrParam2, hugeU64Param}); err != nil || n != 1 {
+			t.Fatalf("multi-statement batch typed params: n=%d err=%v", n, err)
+		}
+
+		type rowRes struct {
+			id   int64
+			val  int64
+			tags string
+		}
+		var rows []rowRes
+		if _, err := sess.QueryDirect(ctx, `SELECT id, val, ARRAY_TO_STRING(tags, ',') FROM w12_fb_items ORDER BY id`, nil, nil, nil, func(vals []query.Value) error {
+			rows = append(rows, rowRes{id: vals[0].I64, val: vals[1].I64, tags: vals[2].AsString()})
+			return nil
+		}); err != nil {
+			t.Fatalf("SELECT verify: %v", err)
+		}
+		want := []rowRes{
+			{id: 1, val: 15, tags: "x,y"},
+			{id: 2, val: 27, tags: "m,n"},
+		}
+		if !reflect.DeepEqual(rows, want) {
+			t.Fatalf("fallback typed params rows = %+v, want %+v", rows, want)
 		}
 	})
 

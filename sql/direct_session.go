@@ -217,14 +217,22 @@ func (s *DirectSession) execDirectCore(ctx context.Context, queryStr string, pre
 		return directResultRowsAffected(res, err)
 	}
 
+	if !isTriviallySingleStatement(queryStr) {
+		var (
+			res driver.Result
+			err error
+		)
+		if useParams {
+			res, err = c.execContextParams(ctx, strings.Clone(queryStr), params)
+		} else {
+			res, err = c.ExecContext(ctx, strings.Clone(queryStr), args)
+		}
+		return directResultRowsAffected(res, err)
+	}
+
 	rawArgs := args
 	if useParams && len(params) > 0 {
 		rawArgs = paramValuesToNamedValues(params)
-	}
-
-	if !isTriviallySingleStatement(queryStr) {
-		res, err := c.ExecContext(ctx, strings.Clone(queryStr), rawArgs)
-		return directResultRowsAffected(res, err)
 	}
 
 	if c.txAbortedByDeadlock {

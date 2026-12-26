@@ -1386,6 +1386,14 @@ func (c *sqlConn) finishAutocommitSessionUndo(active, prevInStmt bool, undoStart
 }
 
 func (c *sqlConn) ExecContext(ctx context.Context, queryStr string, args []driver.NamedValue) (driver.Result, error) {
+	return c.execContextCore(ctx, queryStr, nil, false, args)
+}
+
+func (c *sqlConn) execContextParams(ctx context.Context, queryStr string, params []ParamValue) (driver.Result, error) {
+	return c.execContextCore(ctx, queryStr, params, true, nil)
+}
+
+func (c *sqlConn) execContextCore(ctx context.Context, queryStr string, params []ParamValue, useParams bool, args []driver.NamedValue) (driver.Result, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -1393,16 +1401,28 @@ func (c *sqlConn) ExecContext(ctx context.Context, queryStr string, args []drive
 	if err != nil {
 		return nil, err
 	}
+	argCount := len(args)
+	if useParams {
+		argCount = len(params)
+	}
 	if c.txAbortedByDeadlock {
 		if len(parts) <= 1 {
 			if kind, ok := matchSQLTxnControl(queryStr); ok {
-				return c.execSQLTxnControl(ctx, kind, args)
+				rawArgs := args
+				if useParams && len(params) > 0 {
+					rawArgs = paramValuesToNamedValues(params)
+				}
+				return c.execSQLTxnControl(ctx, kind, rawArgs)
 			}
 			if kind, spName, matched, err := matchSQLSavepointControl(queryStr); matched {
 				if err != nil {
 					return nil, err
 				}
-				return c.execSQLSavepointControl(ctx, kind, spName, args)
+				rawArgs := args
+				if useParams && len(params) > 0 {
+					rawArgs = paramValuesToNamedValues(params)
+				}
+				return c.execSQLSavepointControl(ctx, kind, spName, rawArgs)
 			}
 		}
 		return nil, schemaErr("25P02", "current transaction is aborted due to deadlock, commands ignored until end of transaction block")
@@ -1421,7 +1441,7 @@ func (c *sqlConn) ExecContext(ctx context.Context, queryStr string, args []drive
 			nParams    int
 		}
 		parsed := make([]parsedBatchPart, len(parts))
-		remainingParams := len(args)
+		remainingParams := argCount
 		tooManyParams := false
 		hasParseErr := false
 		for i, part := range parts {
@@ -1456,10 +1476,10 @@ func (c *sqlConn) ExecContext(ctx context.Context, queryStr string, args []drive
 		}
 		if !hasParseErr && (tooManyParams || remainingParams != 0) {
 			if tooManyParams {
-				return nil, fmt.Errorf("%w: statement batch requires more than %d arguments", ErrSyntax, len(args))
+				return nil, fmt.Errorf("%w: statement batch requires more than %d arguments", ErrSyntax, argCount)
 			}
-			expected := len(args) - remainingParams
-			return nil, fmt.Errorf("%w: expected %d statement arguments, got %d", ErrSyntax, expected, len(args))
+			expected := argCount - remainingParams
+			return nil, fmt.Errorf("%w: expected %d statement arguments, got %d", ErrSyntax, expected, argCount)
 		}
 		// Any transaction opened during this batch must be rolled back if a
 		// subsequent statement in the batch fails, so a failed batch never
@@ -1498,17 +1518,36 @@ func (c *sqlConn) ExecContext(ctx context.Context, queryStr string, args []drive
 				rollbackBatchTx()
 				return nil, p.parseErr
 			}
-			var stmtArgs []driver.NamedValue
-			if p.nParams > 0 {
-				if p.nParams > len(args)-argOff {
-					rollbackBatchTx()
-					return nil, fmt.Errorf("%w: statement requires %d arguments, only %d remaining", ErrSyntax, p.nParams, len(args)-argOff)
-				}
-				stmtArgs = args[argOff : argOff+p.nParams]
-				argOff += p.nParams
-			}
 			undoActive, prevInStmt, undoStart := c.beginAutocommitSessionUndo(ctx)
-			res, err := c.execDMLAST(ctx, p.stmt, stmtArgs)
+			var (
+				res driver.Result
+				err error
+			)
+			if useParams {
+				var stmtParams []ParamValue
+				if p.nParams > 0 {
+					if p.nParams > len(params)-argOff {
+						c.finishAutocommitSessionUndo(undoActive, prevInStmt, undoStart, ErrSyntax)
+						rollbackBatchTx()
+						return nil, fmt.Errorf("%w: statement requires %d arguments, only %d remaining", ErrSyntax, p.nParams, len(params)-argOff)
+					}
+					stmtParams = params[argOff : argOff+p.nParams]
+					argOff += p.nParams
+				}
+				res, err = c.execDMLASTParams(ctx, p.stmt, stmtParams)
+			} else {
+				var stmtArgs []driver.NamedValue
+				if p.nParams > 0 {
+					if p.nParams > len(args)-argOff {
+						c.finishAutocommitSessionUndo(undoActive, prevInStmt, undoStart, ErrSyntax)
+						rollbackBatchTx()
+						return nil, fmt.Errorf("%w: statement requires %d arguments, only %d remaining", ErrSyntax, p.nParams, len(args)-argOff)
+					}
+					stmtArgs = args[argOff : argOff+p.nParams]
+					argOff += p.nParams
+				}
+				res, err = c.execDMLAST(ctx, p.stmt, stmtArgs)
+			}
 			c.finishAutocommitSessionUndo(undoActive, prevInStmt, undoStart, err)
 			if err != nil {
 				rollbackBatchTx()
@@ -1516,36 +1555,57 @@ func (c *sqlConn) ExecContext(ctx context.Context, queryStr string, args []drive
 			}
 			lastRes = res
 		}
-		if argOff != len(args) {
+		if argOff != argCount {
 			rollbackBatchTx()
-			return nil, fmt.Errorf("%w: expected %d statement arguments, got %d", ErrSyntax, argOff, len(args))
+			return nil, fmt.Errorf("%w: expected %d statement arguments, got %d", ErrSyntax, argOff, argCount)
 		}
 		return lastRes, nil
 	}
 	if kind, ok := matchSQLTxnControl(queryStr); ok {
-		return c.execSQLTxnControl(ctx, kind, args)
+		rawArgs := args
+		if useParams && len(params) > 0 {
+			rawArgs = paramValuesToNamedValues(params)
+		}
+		return c.execSQLTxnControl(ctx, kind, rawArgs)
 	}
 	if kind, spName, matched, err := matchSQLSavepointControl(queryStr); matched {
 		if err != nil {
 			return nil, err
 		}
-		return c.execSQLSavepointControl(ctx, kind, spName, args)
+		rawArgs := args
+		if useParams && len(params) > 0 {
+			rawArgs = paramValuesToNamedValues(params)
+		}
+		return c.execSQLSavepointControl(ctx, kind, spName, rawArgs)
 	}
 	if sessCmd, matched, err := matchSQLSessionSet(queryStr); matched {
 		if err != nil {
 			return nil, err
 		}
-		return c.execSessionSetting(sessCmd, args)
+		rawArgs := args
+		if useParams && len(params) > 0 {
+			rawArgs = paramValuesToNamedValues(params)
+		}
+		return c.execSessionSetting(sessCmd, rawArgs)
 	}
 	if IsCopyFromFileStatement(queryStr) {
-		return c.execCopyFromFile(ctx, queryStr, args)
+		rawArgs := args
+		if useParams && len(params) > 0 {
+			rawArgs = paramValuesToNamedValues(params)
+		}
+		return c.execCopyFromFile(ctx, queryStr, rawArgs)
 	}
 	stmt, err := c.connector.cfg.parseCache.Parse(queryStr)
 	if err != nil {
 		return nil, err
 	}
 	undoActive, prevInStmt, undoStart := c.beginAutocommitSessionUndo(ctx)
-	res, err := c.execDMLAST(ctx, stmt, args)
+	var res driver.Result
+	if useParams {
+		res, err = c.execDMLASTParams(ctx, stmt, params)
+	} else {
+		res, err = c.execDMLAST(ctx, stmt, args)
+	}
 	c.finishAutocommitSessionUndo(undoActive, prevInStmt, undoStart, err)
 	return res, err
 }

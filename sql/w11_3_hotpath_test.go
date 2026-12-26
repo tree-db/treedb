@@ -4,12 +4,15 @@ import (
 	"context"
 	"database/sql/driver"
 	"fmt"
+	"os"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+	"unsafe"
 
 	"treedb.dev/collections"
 )
@@ -296,6 +299,231 @@ func TestW11_3_SerialAsyncPrefetchHidesPersistLatencyAndPreemptionSafe(t *testin
 	})
 }
 
+func TestW11_3_SerialAsyncPrefetchSerializesWithMergeAndCopyReconcile(t *testing.T) {
+	t.Run("merge_staged_serial_values_no_disk_regression", func(t *testing.T) {
+		mgr, cleanup := openSerialSeqTestManager(t)
+		defer cleanup()
+
+		ctx := context.Background()
+		const tbl = "w11_3_seq_merge_race"
+		if _, _, err := mgr.CreateCollectionWithStatus(collections.CollectionMeta{
+			Name: tbl,
+			Options: collections.CollectionOptions{
+				DocumentFormat: collections.DocumentFormatJSON,
+			},
+		}); err != nil {
+			t.Fatalf("create collection: %v", err)
+		}
+		col, err := mgr.OpenCollection(tbl)
+		if err != nil {
+			t.Fatalf("OpenCollection: %v", err)
+		}
+		key := serialSeqKey{dbID: mgr.BackendIdentity(), table: tbl, column: "id"}
+
+		origPersist := persistSerialValueFn
+		defer func() { persistSerialValueFn = origPersist }()
+		defer evictSerialSeqEntry(key)
+
+		prefetchEntered := make(chan struct{})
+		releasePrefetch := make(chan struct{})
+		var persistCalls atomic.Int64
+		var persistOrderMu sync.Mutex
+		var persistedVals []int64
+
+		persistSerialValueFn = func(m *collections.CollectionManager, table, colName string, val int64) error {
+			if table == tbl && colName == "id" {
+				callNum := persistCalls.Add(1)
+				if callNum == 2 {
+					close(prefetchEntered)
+					<-releasePrefetch
+				}
+				err := origPersist(m, table, colName, val)
+				persistOrderMu.Lock()
+				persistedVals = append(persistedVals, val)
+				persistOrderMu.Unlock()
+				return err
+			}
+			return origPersist(m, table, colName, val)
+		}
+
+		// Trigger async prefetch (4096 -> 8192) at 3072.
+		triggerVal := serialReserveBlockSize - serialReserveBlockSize/4
+		for i := int64(1); i <= triggerVal; i++ {
+			if got, err := nextSerialValue(ctx, mgr, col, tbl, "id"); err != nil || got != i {
+				t.Fatalf("alloc %d = (%d, %v)", i, got, err)
+			}
+		}
+		select {
+		case <-prefetchEntered:
+		case <-time.After(3 * time.Second):
+			t.Fatalf("timed out waiting for async prefetch")
+		}
+
+		// Launch mergeStagedSerialValues(20000) while async prefetch (8192) is in-flight.
+		// Strict prefetchMu serialization MUST block merge until 8192 completes so 8192
+		// can NEVER overwrite 20000 on disk.
+		mergeDone := make(chan error, 1)
+		go func() {
+			mergeDone <- mergeStagedSerialValues(mgr, tbl, map[string]int64{"id": 20000})
+		}()
+
+		select {
+		case err := <-mergeDone:
+			t.Fatalf("mergeStagedSerialValues completed while async prefetch held prefetchMu (err=%v)", err)
+		case <-time.After(40 * time.Millisecond):
+		}
+
+		close(releasePrefetch)
+		select {
+		case err := <-mergeDone:
+			if err != nil {
+				t.Fatalf("mergeStagedSerialValues: %v", err)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatalf("mergeStagedSerialValues timed out")
+		}
+
+		// Also merge a smaller value (5000 < 20000) and verify disk stays 20000.
+		if err := mergeStagedSerialValues(mgr, tbl, map[string]int64{"id": 5000}); err != nil {
+			t.Fatalf("mergeStagedSerialValues(5000): %v", err)
+		}
+
+		persistedOnDisk, hasPersisted, err := loadPersistedSerialValue(mgr, tbl, "id")
+		if err != nil || !hasPersisted {
+			t.Fatalf("loadPersistedSerialValue = (%d, %v, %v)", persistedOnDisk, hasPersisted, err)
+		}
+		if persistedOnDisk != 20000 {
+			t.Fatalf("disk high-water = %d, want 20000 (must not regress to 8192 or 5000)", persistedOnDisk)
+		}
+		persistOrderMu.Lock()
+		gotOrder := append([]int64(nil), persistedVals...)
+		persistOrderMu.Unlock()
+		if len(gotOrder) != 3 || gotOrder[0] != serialReserveBlockSize || gotOrder[1] != 2*serialReserveBlockSize || gotOrder[2] != 20000 {
+			t.Fatalf("persist order = %v, want [%d %d 20000]", gotOrder, serialReserveBlockSize, 2*serialReserveBlockSize)
+		}
+
+		// Next serial value must advance strictly above 20000.
+		next, err := nextSerialValue(ctx, mgr, col, tbl, "id")
+		if err != nil || next != 20001 {
+			t.Fatalf("nextSerialValue after merge = (%d, %v), want (20001, nil)", next, err)
+		}
+	})
+
+	t.Run("copy_reconcile_serial_highwater_no_disk_regression", func(t *testing.T) {
+		mgr, cleanup := openSerialSeqTestManager(t)
+		defer cleanup()
+
+		db := OpenDB(mgr)
+		defer func() { _ = db.Close() }()
+
+		ctx := context.Background()
+		const tbl = "w11_3_seq_copy_reconcile"
+		if _, err := db.ExecContext(ctx, `CREATE TABLE `+tbl+` (id BIGSERIAL PRIMARY KEY, name TEXT)`); err != nil {
+			t.Fatalf("CREATE TABLE: %v", err)
+		}
+		col, err := mgr.OpenCollection(tbl)
+		if err != nil {
+			t.Fatalf("OpenCollection: %v", err)
+		}
+		schema := col.Meta().Options.RowSchema
+		if schema == nil {
+			t.Fatalf("expected RowSchema on %s", tbl)
+		}
+		key := serialSeqKey{dbID: mgr.BackendIdentity(), table: tbl, column: "id"}
+
+		origPersist := persistSerialValueFn
+		defer func() { persistSerialValueFn = origPersist }()
+		defer evictSerialSeqEntry(key)
+
+		prefetchEntered := make(chan struct{})
+		releasePrefetch := make(chan struct{})
+		var persistCalls atomic.Int64
+
+		persistSerialValueFn = func(m *collections.CollectionManager, table, colName string, val int64) error {
+			if table == tbl && colName == "id" {
+				callNum := persistCalls.Add(1)
+				if callNum == 2 {
+					close(prefetchEntered)
+					<-releasePrefetch
+				}
+			}
+			return origPersist(m, table, colName, val)
+		}
+
+		// Trigger async prefetch (4096 -> 8192) at 3072.
+		triggerVal := serialReserveBlockSize - serialReserveBlockSize/4
+		for i := int64(1); i <= triggerVal; i++ {
+			if got, err := nextSerialValue(ctx, mgr, col, tbl, "id"); err != nil || got != i {
+				t.Fatalf("alloc %d = (%d, %v)", i, got, err)
+			}
+		}
+		select {
+		case <-prefetchEntered:
+		case <-time.After(3 * time.Second):
+			t.Fatalf("timed out waiting for async prefetch")
+		}
+
+		// Ingest a row with explicit id=25000 via COPY FROM's IngestFiles path (bypassing
+		// nextSerialValue), then reconcile concurrently with in-flight async prefetch.
+		ndjsonPath := filepath.Join(t.TempDir(), "row_25000.ndjson")
+		if err := os.WriteFile(ndjsonPath, []byte(`{"id":25000,"name":"copied"}`+"\n"), 0o644); err != nil {
+			t.Fatalf("WriteFile: %v", err)
+		}
+		if _, err := col.IngestFiles(ctx, []string{ndjsonPath}, collections.IngestFilesOptions{
+			Format:  collections.IngestFilesFormatNDJSON,
+			Workers: 1,
+		}); err != nil {
+			t.Fatalf("IngestFiles row_25000: %v", err)
+		}
+
+		reconcileDone := make(chan struct{})
+		go func() {
+			defer close(reconcileDone)
+			reconcileCopySerialHighwater(ctx, mgr, col, tbl, schema)
+		}()
+
+		select {
+		case <-reconcileDone:
+			t.Fatalf("reconcileCopySerialHighwater returned while async prefetch held prefetchMu")
+		case <-time.After(40 * time.Millisecond):
+		}
+
+		close(releasePrefetch)
+		select {
+		case <-reconcileDone:
+		case <-time.After(3 * time.Second):
+			t.Fatalf("reconcileCopySerialHighwater timed out")
+		}
+
+		persistedOnDisk, hasPersisted, err := loadPersistedSerialValue(mgr, tbl, "id")
+		if err != nil || !hasPersisted {
+			t.Fatalf("loadPersistedSerialValue = (%d, %v, %v)", persistedOnDisk, hasPersisted, err)
+		}
+		if persistedOnDisk < 25000 {
+			t.Fatalf("disk high-water = %d, want >= 25000", persistedOnDisk)
+		}
+
+		serialSeqMu.RLock()
+		e := serialSeqMap[key]
+		serialSeqMu.RUnlock()
+		e.mu.Lock()
+		memHW := e.persistedHighWater
+		memCur := e.cur
+		e.mu.Unlock()
+		if persistedOnDisk < memHW {
+			t.Fatalf("disk high-water %d regressed below memory high-water %d", persistedOnDisk, memHW)
+		}
+		if memCur < 25000 {
+			t.Fatalf("memory cur = %d, want >= 25000", memCur)
+		}
+
+		next, err := nextSerialValue(ctx, mgr, col, tbl, "id")
+		if err != nil || next != 25001 {
+			t.Fatalf("nextSerialValue after copy reconcile = (%d, %v), want (25001, nil)", next, err)
+		}
+	})
+}
+
 // ============================================================================
 // Task 2: Authoritative zero-alloc readViewRecord tests
 // ============================================================================
@@ -397,6 +625,48 @@ func TestW11_3_ReadViewRecordZeroAllocsAndDirectMgrVisibility(t *testing.T) {
 		t.Fatalf("tx readViewRecord after rollback allocs/op = %.1f, want 0", afterRBAllocs)
 	}
 
+	// 2b. SAVEPOINT + CREATE VIEW + ROLLBACK TO SAVEPOINT: uncommitted view must
+	// become visible inside the savepoint and disappear with 0 allocs on rollback.
+	drvTxSP, err := c1.BeginTx(ctx, driver.TxOptions{})
+	if err != nil {
+		t.Fatalf("BeginTx savepoint: %v", err)
+	}
+	if _, err := c1.ExecContext(ctx, `SAVEPOINT sp_view`, nil); err != nil {
+		_ = drvTxSP.Rollback()
+		t.Fatalf("SAVEPOINT sp_view: %v", err)
+	}
+	spViewStmt, err := Parse(`CREATE VIEW w11_3_sp_v AS SELECT id FROM w11_3_view_base`)
+	if err != nil {
+		_ = drvTxSP.Rollback()
+		t.Fatalf("Parse savepoint CREATE VIEW: %v", err)
+	}
+	if _, err := c1.writeViewInTx(tx1Ctx, spViewStmt.(*CreateViewStmt), nil); err != nil {
+		_ = drvTxSP.Rollback()
+		t.Fatalf("writeViewInTx in savepoint: %v", err)
+	}
+	if spRec, err := readViewRecord(tx1Ctx, mgr, "w11_3_sp_v"); err != nil || len(spRec) == 0 {
+		_ = drvTxSP.Rollback()
+		t.Fatalf("savepoint view not visible before rollback: rec=%q err=%v", spRec, err)
+	}
+	if _, err := c1.ExecContext(ctx, `ROLLBACK TO SAVEPOINT sp_view`, nil); err != nil {
+		_ = drvTxSP.Rollback()
+		t.Fatalf("ROLLBACK TO SAVEPOINT sp_view: %v", err)
+	}
+	if spRec, err := readViewRecord(tx1Ctx, mgr, "w11_3_sp_v"); err != nil || spRec != nil {
+		_ = drvTxSP.Rollback()
+		t.Fatalf("savepoint view still visible after ROLLBACK TO SAVEPOINT: rec=%q err=%v", spRec, err)
+	}
+	afterSPRBAllocs := testing.AllocsPerRun(200, func() {
+		rec, err := readViewRecord(tx1Ctx, mgr, "w11_3_sp_v")
+		if err != nil || rec != nil {
+			t.Fatalf("readViewRecord after savepoint rollback failed: rec=%q err=%v", rec, err)
+		}
+	})
+	_ = drvTxSP.Rollback()
+	if afterSPRBAllocs != 0 {
+		t.Fatalf("tx readViewRecord after savepoint rollback allocs/op = %.1f, want 0", afterSPRBAllocs)
+	}
+
 	// 3. Direct mgr.CreateCollectionWithStatus(reservedViewsCollection) MUST be
 	// immediately visible to readViewRecord (both tx and non-tx, short & >64-byte names).
 	if _, _, err := mgr.CreateCollectionWithStatus(collections.CollectionMeta{
@@ -448,22 +718,47 @@ func TestW11_3_ReadViewRecordZeroAllocsAndDirectMgrVisibility(t *testing.T) {
 // ============================================================================
 
 func TestW11_3_ParseCacheShardedConcurrentGetZeroAllocs(t *testing.T) {
+	// Verify exact total capacity preservation across small, mid, default, and large sizes.
+	for _, wantCap := range []int{1, 4, 16, 128, 255, 256, 300, 512, 1024} {
+		c := NewParseCache(wantCap)
+		var totalCap int
+		for i := range c.shards {
+			totalCap += int(c.shards[i].cap)
+		}
+		if totalCap != wantCap {
+			t.Fatalf("NewParseCache(%d) totalCap = %d (shards=%d), want exact %d", wantCap, totalCap, len(c.shards), wantCap)
+		}
+		if wantCap >= DefaultParseCacheCap && len(c.shards) != parseCacheShards {
+			t.Fatalf("NewParseCache(%d) shards = %d, want %d", wantCap, len(c.shards), parseCacheShards)
+		}
+	}
+
 	cache := NewParseCache(DefaultParseCacheCap)
 	if len(cache.shards) != parseCacheShards {
 		t.Fatalf("default ParseCache shards = %d, want %d", len(cache.shards), parseCacheShards)
 	}
 
-	// Build 64 distinct queries across shards.
+	// Build 64 distinct queries covering all 64 shards (1 query per shard) so every
+	// shard is exercised under concurrent traffic without birthday-paradox eviction.
 	const numQueries = 64
 	queries := make([]string, numQueries)
 	wantStmts := make([]Stmt, numQueries)
-	for i := 0; i < numQueries; i++ {
-		queries[i] = fmt.Sprintf("SELECT id, val FROM tbl_%02d WHERE id = $1", i)
-		stmt, err := cache.Parse(queries[i])
-		if err != nil {
-			t.Fatalf("Parse query %d: %v", i, err)
+	filled := make([]bool, parseCacheShards)
+	remainingShards := parseCacheShards
+	for k := 0; remainingShards > 0; k++ {
+		q := fmt.Sprintf("SELECT id, val FROM tbl_%04d WHERE id = $1", k)
+		shardIdx := int(hashSQLString(q) & cache.shardMask)
+		if filled[shardIdx] {
+			continue
 		}
-		wantStmts[i] = stmt
+		filled[shardIdx] = true
+		stmt, err := cache.Parse(q)
+		if err != nil {
+			t.Fatalf("Parse query %q: %v", q, err)
+		}
+		queries[shardIdx] = q
+		wantStmts[shardIdx] = stmt
+		remainingShards--
 	}
 
 	// Verify 0 allocs/op on Get hit.
@@ -500,19 +795,25 @@ func TestW11_3_ParseCacheShardedConcurrentGetZeroAllocs(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Verify Put clones sqlStr so mutating/discarding a caller buffer does not alias.
-	buf := []byte("SELECT id FROM cloned_key_tbl WHERE id = 1")
-	sCloned, err := ParseUncached(string(buf))
+	// Verify Put clones sqlStr so mutating the caller's underlying []byte backing an
+	// unsafe.String key after Put cannot corrupt or alias the cached key.
+	const origSQL = "SELECT id FROM cloned_key_tbl WHERE id = 1"
+	buf := []byte(origSQL)
+	sCloned, err := ParseUncached(origSQL)
 	if err != nil {
 		t.Fatalf("ParseUncached: %v", err)
 	}
-	// Create a string view backed by a larger string slice and put it.
-	big := strings.Repeat(" ", 4096) + string(buf)
-	sub := big[4096:]
-	cache.Put(sub, sCloned)
-	gotCloned, ok := cache.Get(string(buf))
+	aliasedKey := unsafe.String(&buf[0], len(buf))
+	cache.Put(aliasedKey, sCloned)
+	for i := range buf {
+		buf[i] = 'Z'
+	}
+	gotCloned, ok := cache.Get(origSQL)
 	if !ok || gotCloned != sCloned {
-		t.Fatalf("cloned key lookup failed: ok=%v", ok)
+		t.Fatalf("cloned key lookup failed after caller buffer mutation: ok=%v", ok)
+	}
+	if _, leaked := cache.Get(string(buf)); leaked {
+		t.Fatalf("mutated caller buffer erroneously matched cached entry")
 	}
 
 	// Verify clock second-chance eviction preserves recently accessed entry in a small cache.
@@ -689,7 +990,7 @@ func BenchmarkW11_3_NextSerialValueParallel64(b *testing.B) {
 }
 
 func BenchmarkW11_3_ParseCacheGetParallel64(b *testing.B) {
-	cache := NewParseCache(DefaultParseCacheCap)
+	cache := NewParseCache(512)
 	const numQueries = 64
 	queries := make([]string, numQueries)
 	for i := 0; i < numQueries; i++ {

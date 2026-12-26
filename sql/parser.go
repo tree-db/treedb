@@ -14,11 +14,11 @@ import (
 )
 
 const (
-	// DefaultParseCacheCap is the default capacity of the parsed-AST cache.
+	// DefaultParseCacheCap is the default capacity of the sharded parsed-AST cache.
 	DefaultParseCacheCap = 256
 
 	parseCacheShards      = 64
-	parseCacheMinShardCap = 8
+	parseCacheMinShardCap = 4
 )
 
 type parseCacheEntry struct {
@@ -54,21 +54,12 @@ func NewParseCache(capacity int) *ParseCache {
 	if capacity <= 0 {
 		capacity = DefaultParseCacheCap
 	}
-	var numShards int
-	if capacity >= DefaultParseCacheCap {
-		numShards = parseCacheShards
-	} else {
-		numShards = 1
-		for numShards < parseCacheShards && capacity >= (numShards*2)*parseCacheMinShardCap {
-			numShards *= 2
-		}
+	numShards := 1
+	for numShards < parseCacheShards && capacity >= (numShards*2)*parseCacheMinShardCap {
+		numShards *= 2
 	}
 	baseCap := capacity / numShards
 	rem := capacity % numShards
-	if numShards > 1 && baseCap < parseCacheMinShardCap {
-		baseCap = parseCacheMinShardCap
-		rem = 0
-	}
 	shards := make([]parseCacheShard, numShards)
 	for i := range shards {
 		sc := baseCap
@@ -197,7 +188,8 @@ func (c *ParseCache) Clear() {
 
 var defaultParseCache = NewParseCache(DefaultParseCacheCap)
 
-// Parse parses sqlStr using the package-level 256-entry LRU parsed-AST cache.
+// Parse parses sqlStr using the package-level sharded parsed-AST cache
+// (DefaultParseCacheCap entries).
 func Parse(sqlStr string) (Stmt, error) {
 	return defaultParseCache.Parse(sqlStr)
 }

@@ -813,20 +813,22 @@ func reconcileCopySerialHighwater(
 		if !sc.AutoIncrement {
 			continue
 		}
-		persisted, _, pErr := loadPersistedSerialValue(mgr, tableName, sc.Name)
-		if pErr != nil {
-			continue
-		}
 		maxVal, maxErr := seedSerialColumnMax(repairCtx, mgr, col, tableName, sc.Name)
 		if maxErr != nil {
+			continue
+		}
+		key := serialSeqKey{dbID: dbID, table: tableName, column: sc.Name}
+		entry := lockSerialSeqEntryForPersist(key)
+		persisted, _, pErr := loadPersistedSerialValue(mgr, tableName, sc.Name)
+		if pErr != nil {
+			entry.armFastPathLocked()
+			unlockSerialSeqEntryForPersist(entry)
 			continue
 		}
 		highwater := maxVal
 		if persisted > highwater {
 			highwater = persisted
 		}
-		key := serialSeqKey{dbID: dbID, table: tableName, column: sc.Name}
-		entry := lockSerialSeqEntry(key)
 		if entry.initialized {
 			if entry.cur > highwater {
 				highwater = entry.cur
@@ -837,7 +839,8 @@ func reconcileCopySerialHighwater(
 		}
 		if highwater > persisted {
 			if err := persistSerialValueFn(mgr, tableName, sc.Name, highwater); err != nil {
-				entry.mu.Unlock()
+				entry.armFastPathLocked()
+				unlockSerialSeqEntryForPersist(entry)
 				continue
 			}
 		}
@@ -850,7 +853,8 @@ func reconcileCopySerialHighwater(
 		} else if maxVal > entry.cur {
 			entry.cur = maxVal
 		}
-		entry.mu.Unlock()
+		entry.armFastPathLocked()
+		unlockSerialSeqEntryForPersist(entry)
 	}
 }
 

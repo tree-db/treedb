@@ -3275,6 +3275,30 @@ func lockSerialSeqEntry(key serialSeqKey) *serialSeqEntry {
 	}
 }
 
+// lockSerialSeqEntryForPersist locks key for a high-water mutation that may
+// call persistSerialValueFn, preserving the strict lock order where
+// e.prefetchMu is ALWAYS acquired outside e.mu. Callers MUST unlock with
+// unlockSerialSeqEntryForPersist.
+func lockSerialSeqEntryForPersist(key serialSeqKey) *serialSeqEntry {
+	for {
+		e := lockSerialSeqEntry(key)
+		e.mu.Unlock()
+		e.prefetchMu.Lock()
+		e.mu.Lock()
+		if !e.evicted {
+			e.disarmFastPathLocked()
+			return e
+		}
+		e.mu.Unlock()
+		e.prefetchMu.Unlock()
+	}
+}
+
+func unlockSerialSeqEntryForPersist(e *serialSeqEntry) {
+	e.mu.Unlock()
+	e.prefetchMu.Unlock()
+}
+
 func evictSerialSeqEntry(key serialSeqKey) {
 	serialSeqMu.Lock()
 	e, ok := serialSeqMap[key]
@@ -3466,26 +3490,14 @@ func initColumnSerialSequence(mgr *collections.CollectionManager, table, colName
 	}
 	key := serialSeqKey{dbID: mgr.BackendIdentity(), table: table, column: colName}
 	if initialVal > 0 {
-		for {
-			entry := lockSerialSeqEntry(key)
-			entry.mu.Unlock()
-			entry.prefetchMu.Lock()
-			entry.mu.Lock()
-			if entry.evicted {
-				entry.mu.Unlock()
-				entry.prefetchMu.Unlock()
-				continue
-			}
-			entry.disarmFastPathLocked()
-			entry.initialized = true
-			entry.cur = initialVal
-			entry.persistedHighWater = initialVal
-			_ = persistSerialValueFn(mgr, table, colName, initialVal)
-			entry.armFastPathLocked()
-			entry.mu.Unlock()
-			entry.prefetchMu.Unlock()
-			return
-		}
+		entry := lockSerialSeqEntryForPersist(key)
+		entry.initialized = true
+		entry.cur = initialVal
+		entry.persistedHighWater = initialVal
+		_ = persistSerialValueFn(mgr, table, colName, initialVal)
+		entry.armFastPathLocked()
+		unlockSerialSeqEntryForPersist(entry)
+		return
 	}
 	evictSerialSeqEntry(key)
 	if col, err := mgr.OpenCollection(reservedSequencesCollection); err == nil {

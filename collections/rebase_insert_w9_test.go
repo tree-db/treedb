@@ -675,18 +675,19 @@ func TestW9_1435_ResolveRebaseAtCommitLocked_LiveDocBufAndZeroClone(t *testing.T
 	tx.mu.Unlock()
 	_ = tx.Abort()
 
-	// Assert NONE of out.doc or out.oldDoc aliased liveDocBuf (which is now all '!')!
+	// Assert NONE of out.doc or out.oldDoc aliased liveDocBuf (which is now all '!'),
+	// and keepOldDoc=false (i=1, i=3) skips cloning oldDoc!
 	if !outcomes[0].changed || decodeRebaseBalance(t, outcomes[0].doc) != 5010 || !bytes.Equal(outcomes[0].oldDoc, wantLive[0]) {
 		t.Fatalf("outcome[0] corrupted: changed=%v doc=%q oldDoc=%q", outcomes[0].changed, outcomes[0].doc, outcomes[0].oldDoc)
 	}
-	if !outcomes[1].changed || !bytes.Equal(outcomes[1].doc, wantLive[1]) || !bytes.Equal(outcomes[1].oldDoc, wantLive[1]) {
-		t.Fatalf("outcome[1] aliasing callback corrupted by liveDocBuf clobber: doc=%q oldDoc=%q want=%q", outcomes[1].doc, outcomes[1].oldDoc, wantLive[1])
+	if !outcomes[1].changed || !bytes.Equal(outcomes[1].doc, wantLive[1]) || outcomes[1].oldDoc != nil {
+		t.Fatalf("outcome[1] (keepOldDoc=false) corrupted or cloned oldDoc: doc=%q oldDoc=%q want=%q", outcomes[1].doc, outcomes[1].oldDoc, wantLive[1])
 	}
 	if outcomes[2].changed || outcomes[2].doc != nil || !bytes.Equal(outcomes[2].oldDoc, wantLive[2]) {
 		t.Fatalf("outcome[2] (keepOldDoc=true, noop): changed=%v doc=%q oldDoc=%q", outcomes[2].changed, outcomes[2].doc, outcomes[2].oldDoc)
 	}
-	if !outcomes[3].changed || outcomes[3].doc == nil || len(outcomes[3].doc) != 0 || !bytes.Equal(outcomes[3].oldDoc, wantLive[3]) {
-		t.Fatalf("outcome[3] (empty changed doc): changed=%v doc=%#v oldDoc=%q", outcomes[3].changed, outcomes[3].doc, outcomes[3].oldDoc)
+	if !outcomes[3].changed || outcomes[3].doc == nil || len(outcomes[3].doc) != 0 || outcomes[3].oldDoc != nil {
+		t.Fatalf("outcome[3] (keepOldDoc=false, empty changed doc): changed=%v doc=%#v oldDoc=%q", outcomes[3].changed, outcomes[3].doc, outcomes[3].oldDoc)
 	}
 
 	// 2. End-to-end concurrent commit conflict resolution with GetFromInto + liveDocBuf reuse

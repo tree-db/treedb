@@ -60,6 +60,8 @@ func TestTxnReadCommittedRefreshFastPath_ObservesConcurrentCommit(t *testing.T) 
 	defer func() { _ = rc.Abort() }()
 
 	origCap := rc.nativeCapture
+	origState := origCap.State()
+	origLogicalSeq := origCap.LogicalSequence()
 	raw, err := rc.Get("rc_commit", []byte("k1"))
 	if err != nil {
 		t.Fatalf("initial get: %v", err)
@@ -86,11 +88,13 @@ func TestTxnReadCommittedRefreshFastPath_ObservesConcurrentCommit(t *testing.T) 
 	}
 
 	// RefreshSnapshot must NOT take the fast-path skip and must observe 250.
+	// With in-place cut refresh (#1544/#1545), rc.nativeCapture may be refreshed
+	// in place, so verify the underlying captured state/logical sequence advanced.
 	if err := rc.RefreshSnapshot(); err != nil {
 		t.Fatalf("RefreshSnapshot after commit: %v", err)
 	}
-	if rc.nativeCapture == origCap {
-		t.Fatalf("expected RefreshSnapshot to advance nativeCapture after concurrent commit")
+	if rc.nativeCapture.State() == origState && rc.nativeCapture.LogicalSequence() == origLogicalSeq {
+		t.Fatalf("expected RefreshSnapshot to advance nativeCapture cut after concurrent commit")
 	}
 	raw, err = rc.Get("rc_commit", []byte("k1"))
 	if err != nil {
@@ -105,10 +109,12 @@ func TestTxnReadCommittedRefreshFastPath_ObservesConcurrentCommit(t *testing.T) 
 
 	// Subsequent refresh with no further commits takes the fast-path again.
 	afterCap := rc.nativeCapture
+	afterState := afterCap.State()
+	afterLogicalSeq := afterCap.LogicalSequence()
 	if err := rc.RefreshSnapshot(); err != nil {
 		t.Fatalf("third RefreshSnapshot: %v", err)
 	}
-	if rc.nativeCapture != afterCap {
+	if rc.nativeCapture != afterCap || rc.nativeCapture.State() != afterState || rc.nativeCapture.LogicalSequence() != afterLogicalSeq {
 		t.Fatalf("expected RefreshSnapshot fast-path after settling")
 	}
 }
@@ -124,6 +130,8 @@ func TestTxnReadCommittedRefreshFastPath_ObservesDirectWrite(t *testing.T) {
 	defer func() { _ = rc.Abort() }()
 
 	origCap := rc.nativeCapture
+	origState := origCap.State()
+	origLogicalSeq := origCap.LogicalSequence()
 	seqBefore := mgr.txnSeq.Load()
 	if _, err := rc.Get("rc_direct", []byte("k1")); err != nil {
 		t.Fatalf("initial get: %v", err)
@@ -139,12 +147,13 @@ func TestTxnReadCommittedRefreshFastPath_ObservesDirectWrite(t *testing.T) {
 		t.Fatalf("expected direct Update not to bump txnSeq (got %d vs %d)", mgr.txnSeq.Load(), seqBefore)
 	}
 
-	// RefreshSnapshot must detect the new semantic root set pointer and refresh.
+	// RefreshSnapshot must detect the new semantic root set pointer and refresh
+	// (either in-place via BeginRefreshNativeCut or via a fresh capture).
 	if err := rc.RefreshSnapshot(); err != nil {
 		t.Fatalf("RefreshSnapshot after direct write: %v", err)
 	}
-	if rc.nativeCapture == origCap {
-		t.Fatalf("expected RefreshSnapshot to advance nativeCapture after direct non-tx write")
+	if rc.nativeCapture.State() == origState && rc.nativeCapture.LogicalSequence() == origLogicalSeq {
+		t.Fatalf("expected RefreshSnapshot to advance nativeCapture cut after direct non-tx write")
 	}
 	raw, err := rc.Get("rc_direct", []byte("k1"))
 	if err != nil {

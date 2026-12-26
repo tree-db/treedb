@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -261,6 +262,64 @@ func TestMetaCacheDir_PathOverlapFailsClosed(t *testing.T) {
 	}
 	if err := h.Close(); err != nil {
 		t.Fatalf("close sibling handle: %v", err)
+	}
+
+	// On case-insensitive filesystems (e.g. default macOS APFS / Windows NTFS),
+	// mixed-case aliases such as Mount vs mount/cache must also be rejected.
+	caseRoot := filepath.Join(root, "CaseProbe")
+	if err := os.MkdirAll(caseRoot, 0o700); err != nil {
+		t.Fatalf("MkdirAll CaseProbe: %v", err)
+	}
+	infoUpper, err := os.Stat(caseRoot)
+	if err != nil {
+		t.Fatalf("Stat CaseProbe: %v", err)
+	}
+	infoLower, lowerErr := os.Stat(filepath.Join(root, "caseprobe"))
+	if lowerErr == nil && os.SameFile(infoUpper, infoLower) {
+		// Existing mount dir + mixed-case nested cache dir.
+		mountUpper := filepath.Join(caseRoot, "Mount")
+		if err := os.MkdirAll(mountUpper, 0o700); err != nil {
+			t.Fatalf("MkdirAll Mount: %v", err)
+		}
+		if _, err := objstore.OpenRemoteSnapshot(ctx, mountUpper, counting, prefix, objstore.OpenOptions{
+			MetaCacheDir: filepath.Join(caseRoot, "mount", "cache"),
+		}); err == nil {
+			t.Fatal("expected case-insensitive overlap (Mount vs mount/cache) to fail closed")
+		}
+		// Uncreated mount dir + mixed-case nested cache dir.
+		if _, err := objstore.OpenRemoteSnapshot(ctx, filepath.Join(caseRoot, "FutureMount"), counting, prefix, objstore.OpenOptions{
+			MetaCacheDir: filepath.Join(caseRoot, "futuremount", "cache"),
+		}); err == nil {
+			t.Fatal("expected case-insensitive overlap (FutureMount vs futuremount/cache) to fail closed")
+		}
+	}
+}
+
+func TestMetaCacheDir_RejectsUnsupportedArchiveMetaBytes(t *testing.T) {
+	ctx := context.Background()
+	rawBackend, prefix, manifest, _, _ := publishColdMountFixture(t, false)
+	counting := newCountingLatencyBackend(rawBackend, 0)
+	metaKey := prefix + "/" + manifest.MetaFile
+
+	hugeManifest := *manifest
+	hugeManifest.MetaBytes = math.MaxInt64
+	hugeRaw, err := json.Marshal(&hugeManifest)
+	if err != nil {
+		t.Fatalf("marshal huge manifest: %v", err)
+	}
+	const hugeKey = "huge-manifest.json"
+	if err := rawBackend.Put(ctx, prefix+"/"+hugeKey, hugeRaw, "application/json"); err != nil {
+		t.Fatalf("Put huge manifest: %v", err)
+	}
+
+	if _, err := objstore.OpenRemoteSnapshot(ctx, filepath.Join(t.TempDir(), "idx"), counting, prefix, objstore.OpenOptions{
+		ManifestKey:  hugeKey,
+		MetaCacheDir: filepath.Join(t.TempDir(), "cache"),
+	}); err == nil {
+		t.Fatal("expected huge MetaBytes manifest to fail closed before fetching meta archive")
+	}
+	if got := counting.GetCount(metaKey); got != 0 {
+		t.Fatalf("expected 0 meta archive GETs for unsupported MetaBytes, got %d", got)
 	}
 }
 

@@ -15,6 +15,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"sync"
@@ -1654,6 +1655,130 @@ func resolveExistingSymlinksDepth(absPath string, depth int) string {
 	}
 }
 
+func splitExistingPrefix(absPath string) (string, os.FileInfo, []string) {
+	cur := filepath.Clean(absPath)
+	var rev []string
+	for {
+		if info, err := os.Stat(cur); err == nil {
+			rem := make([]string, len(rev))
+			for i := range rev {
+				rem[i] = rev[len(rev)-1-i]
+			}
+			return cur, info, rem
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return cur, nil, nil
+		}
+		rev = append(rev, filepath.Base(cur))
+		cur = parent
+	}
+}
+
+func toggleASCIICase(s string) (string, bool) {
+	b := []byte(s)
+	changed := false
+	for i, c := range b {
+		switch {
+		case c >= 'a' && c <= 'z':
+			b[i] = c - ('a' - 'A')
+			changed = true
+		case c >= 'A' && c <= 'Z':
+			b[i] = c + ('a' - 'A')
+			changed = true
+		}
+	}
+	return string(b), changed
+}
+
+func isDirCaseInsensitive(dir string, info os.FileInfo) bool {
+	if runtime.GOOS == "windows" {
+		return true
+	}
+	cleanDir := filepath.Clean(dir)
+	cur := cleanDir
+	for {
+		base := filepath.Base(cur)
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			break
+		}
+		if toggled, ok := toggleASCIICase(base); ok {
+			curInfo := info
+			if cur != cleanDir || curInfo == nil {
+				var err error
+				curInfo, err = os.Stat(cur)
+				if err != nil {
+					cur = parent
+					continue
+				}
+			}
+			toggledInfo, err := os.Stat(filepath.Join(parent, toggled))
+			if err == nil && os.SameFile(curInfo, toggledInfo) {
+				return true
+			}
+			return false
+		}
+		cur = parent
+	}
+	return runtime.GOOS == "darwin"
+}
+
+func hasSameFileAncestor(path string, targetInfo os.FileInfo) bool {
+	if targetInfo == nil {
+		return false
+	}
+	cur := filepath.Clean(path)
+	for {
+		if info, err := os.Stat(cur); err == nil && os.SameFile(info, targetInfo) {
+			return true
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return false
+		}
+		cur = parent
+	}
+}
+
+func pathComponentsPrefixOverlap(a, b []string, caseInsensitive bool) bool {
+	n := len(a)
+	if len(b) < n {
+		n = len(b)
+	}
+	for i := 0; i < n; i++ {
+		if caseInsensitive {
+			if !strings.EqualFold(a[i], b[i]) {
+				return false
+			}
+		} else if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func pathsOverlapOnFS(a, b string) bool {
+	if pathsOverlap(a, b) {
+		return true
+	}
+	ancA, infoA, remA := splitExistingPrefix(a)
+	ancB, infoB, remB := splitExistingPrefix(b)
+	if infoA == nil || infoB == nil {
+		return false
+	}
+	if len(remA) == 0 && hasSameFileAncestor(ancB, infoA) {
+		return true
+	}
+	if len(remB) == 0 && hasSameFileAncestor(ancA, infoB) {
+		return true
+	}
+	if os.SameFile(infoA, infoB) {
+		return pathComponentsPrefixOverlap(remA, remB, isDirCaseInsensitive(ancA, infoA))
+	}
+	return false
+}
+
 func validateMetaCacheDirNonOverlap(cleanLocalDir, cleanMetaCacheDir string) error {
 	absLocal, err := filepath.Abs(cleanLocalDir)
 	if err != nil {
@@ -1667,13 +1792,28 @@ func validateMetaCacheDirNonOverlap(cleanLocalDir, cleanMetaCacheDir string) err
 	resolvedLocal := resolveExistingSymlinks(absLocal)
 	resolvedMeta := resolveExistingSymlinks(absMeta)
 	resolvedArchives := resolveExistingSymlinks(absArchives)
-	if pathsOverlap(absLocal, absMeta) ||
-		pathsOverlap(resolvedLocal, resolvedMeta) ||
-		pathsOverlap(absLocal, absArchives) ||
-		pathsOverlap(resolvedLocal, resolvedArchives) {
+	if pathsOverlapOnFS(absLocal, absMeta) ||
+		pathsOverlapOnFS(resolvedLocal, resolvedMeta) ||
+		pathsOverlapOnFS(absLocal, absArchives) ||
+		pathsOverlapOnFS(resolvedLocal, resolvedArchives) {
 		return fmt.Errorf("objstore: MetaCacheDir %q must not overlap localIndexDir %q", cleanMetaCacheDir, cleanLocalDir)
 	}
 	return nil
+}
+
+func maxMetaCacheArchiveBytesForMaxInt(maxInt int64) int64 {
+	if maxInt <= 1 {
+		return 0
+	}
+	limit := defaultMaxUnpackedMetaBytes
+	if nativeLimit := maxInt - 1; nativeLimit < limit {
+		limit = nativeLimit
+	}
+	return limit
+}
+
+func maxMetaCacheArchiveBytes() int64 {
+	return maxMetaCacheArchiveBytesForMaxInt(int64(math.MaxInt))
 }
 
 func parseSHA256Hex(s string) ([32]byte, bool) {
@@ -1689,7 +1829,7 @@ func parseSHA256Hex(s string) ([32]byte, bool) {
 }
 
 func readVerifiedMetaCacheEntry(cachePath string, wantSHA [32]byte, wantBytes int64) ([]byte, bool) {
-	if wantBytes < 0 || wantBytes > defaultMaxUnpackedMetaBytes {
+	if wantBytes < 0 || wantBytes > maxMetaCacheArchiveBytes() {
 		return nil, false
 	}
 	f, info, err := openRegularNoBlock(cachePath)
@@ -1704,7 +1844,7 @@ func readVerifiedMetaCacheEntry(cachePath string, wantSHA [32]byte, wantBytes in
 
 	// Read at most wantBytes+1 bytes so concurrent growth past wantBytes is
 	// rejected without unbounded memory allocation.
-	buf := make([]byte, wantBytes+1)
+	buf := make([]byte, int(wantBytes)+1)
 	n, err := io.ReadFull(io.LimitReader(f, wantBytes+1), buf)
 	if err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) {
 		return nil, false
@@ -1720,6 +1860,10 @@ func readVerifiedMetaCacheEntry(cachePath string, wantSHA [32]byte, wantBytes in
 }
 
 func loadOrFetchMetaArchive(ctx context.Context, backend Backend, metaFullKey string, wantMetaBytes int64, wantMetaSHA, cleanMetaCacheDir string) ([]byte, error) {
+	maxArchiveBytes := maxMetaCacheArchiveBytes()
+	if wantMetaBytes <= 0 || wantMetaBytes > maxArchiveBytes {
+		return nil, fmt.Errorf("objstore: metadata archive size %d exceeds supported limit %d", wantMetaBytes, maxArchiveBytes)
+	}
 	var (
 		archivesDir string
 		cachePath   string

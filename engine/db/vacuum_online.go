@@ -426,6 +426,16 @@ func (db *DB) VacuumIndexOnline(ctx context.Context) error {
 	return db.vacuumIndexOnline(ctx, true)
 }
 
+// VacuumIndexOnlinePreserveTwigs rebuilds the index into a new file and swaps
+// it in with a short writer pause while preserving dirty height-1 Twig-Log
+// [TwigMeta, TwigBloom] sidecars verbatim (without pre-draining dirty twigs to
+// canonical leaves). Intended for checkpoint auto-vacuum where reclaiming
+// index.db freelist bloat should not trigger full twig drain I/O.
+func (db *DB) VacuumIndexOnlinePreserveTwigs(ctx context.Context) error {
+	var stats VacuumOnlineStats
+	return db.vacuumIndexOnlineProductionV1WithHookAndOptions(ctx, true, false, false, true, nil, &stats)
+}
+
 func (db *DB) vacuumIndexOnline(ctx context.Context, lockMaintenance bool) error {
 	_, err := db.vacuumIndexOnlineWithStats(ctx, lockMaintenance)
 	return err
@@ -462,7 +472,7 @@ func (db *DB) VacuumIndexOnlineWithStatsAndPostMaintenanceHook(ctx context.Conte
 // must use VacuumIndexOnline or VacuumIndexOnlineWithStats.
 func (db *DB) VacuumIndexOnlineIfNeeded(ctx context.Context) (VacuumOnlineStats, error) {
 	var stats VacuumOnlineStats
-	err := db.vacuumIndexOnlineProductionV1WithHookAndOptions(ctx, true, false, true, nil, &stats)
+	err := db.vacuumIndexOnlineProductionV1WithHookAndOptions(ctx, true, false, true, false, nil, &stats)
 	return stats, err
 }
 
@@ -471,7 +481,7 @@ func (db *DB) VacuumIndexOnlineIfNeeded(ctx context.Context) (VacuumOnlineStats,
 // admission lock order shared with CompactStorage.
 func (db *DB) VacuumIndexOnlineIfNeededWithPostMaintenanceHook(ctx context.Context, afterMaintenanceLock func() (func(), error)) (VacuumOnlineStats, error) {
 	var stats VacuumOnlineStats
-	err := db.vacuumIndexOnlineProductionV1WithHookAndOptions(ctx, true, false, true, afterMaintenanceLock, &stats)
+	err := db.vacuumIndexOnlineProductionV1WithHookAndOptions(ctx, true, false, true, false, afterMaintenanceLock, &stats)
 	return stats, err
 }
 
@@ -517,6 +527,7 @@ type vacuumRootStamp struct {
 	commitSeq        uint64
 	rootPageID       uint64
 	systemRootPageID uint64
+	preservedTwigs   bool
 }
 
 func vacuumRootStampForState(state *DBState) (vacuumRootStamp, bool) {
@@ -530,7 +541,7 @@ func vacuumRootStampForState(state *DBState) (vacuumRootStamp, bool) {
 	}, true
 }
 
-func (db *DB) recordVacuumedRootStamp(state *DBState) {
+func (db *DB) recordVacuumedRootStamp(state *DBState, preservedTwigs bool) {
 	if db == nil {
 		return
 	}
@@ -538,15 +549,29 @@ func (db *DB) recordVacuumedRootStamp(state *DBState) {
 	if !ok {
 		return
 	}
+	stamp.preservedTwigs = preservedTwigs
 	copied := stamp
 	db.lastVacuumedRoot.Store(&copied)
 }
 
-func (db *DB) matchesLastVacuumedRootStamp(state *DBState) bool {
+func (db *DB) matchesLastVacuumedRootStamp(state *DBState, allowPreservedTwigs bool) bool {
 	if db == nil {
 		return false
 	}
-	return matchesVacuumRootStamp(&db.lastVacuumedRoot, state)
+	last := db.lastVacuumedRoot.Load()
+	if last == nil {
+		return false
+	}
+	if last.preservedTwigs && !allowPreservedTwigs {
+		return false
+	}
+	cur, ok := vacuumRootStampForState(state)
+	if !ok {
+		return false
+	}
+	return last.commitSeq == cur.commitSeq &&
+		last.rootPageID == cur.rootPageID &&
+		last.systemRootPageID == cur.systemRootPageID
 }
 
 func (db *DB) recordBelowThresholdVacuumedRootStamp(state *DBState) {
@@ -613,10 +638,10 @@ func drainVacuumPublicationOutsideWriteMu(ctx context.Context, coordinator *root
 }
 
 func (db *DB) vacuumIndexOnlineProductionV1WithHookAndForce(ctx context.Context, lockMaintenance bool, force bool, afterMaintenanceLock func() (func(), error), result *VacuumOnlineStats) (retErr error) {
-	return db.vacuumIndexOnlineProductionV1WithHookAndOptions(ctx, lockMaintenance, force, false, afterMaintenanceLock, result)
+	return db.vacuumIndexOnlineProductionV1WithHookAndOptions(ctx, lockMaintenance, force, false, false, afterMaintenanceLock, result)
 }
 
-func (db *DB) vacuumIndexOnlineProductionV1WithHookAndOptions(ctx context.Context, lockMaintenance bool, force bool, skipBelowThreshold bool, afterMaintenanceLock func() (func(), error), result *VacuumOnlineStats) (retErr error) {
+func (db *DB) vacuumIndexOnlineProductionV1WithHookAndOptions(ctx context.Context, lockMaintenance bool, force bool, skipBelowThreshold bool, skipTwigDrain bool, afterMaintenanceLock func() (func(), error), result *VacuumOnlineStats) (retErr error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -627,7 +652,7 @@ func (db *DB) vacuumIndexOnlineProductionV1WithHookAndOptions(ctx context.Contex
 		return ErrVacuumUnsupported
 	}
 	curState := db.state.Load()
-	if !force && (db.matchesLastVacuumedRootStamp(curState) || (skipBelowThreshold && db.matchesLastBelowThresholdVacuumedRootStamp(curState))) {
+	if !force && (db.matchesLastVacuumedRootStamp(curState, skipTwigDrain) || (skipBelowThreshold && db.matchesLastBelowThresholdVacuumedRootStamp(curState))) {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -716,7 +741,7 @@ func (db *DB) vacuumIndexOnlineProductionV1WithHookAndOptions(ctx context.Contex
 			return skipErr
 		}
 	}
-	if db.indexOuterLeavesInValueLog {
+	if !skipTwigDrain && db.indexOuterLeavesInValueLog {
 		hasDirty, dirtyErr := db.hasAnyDirtyTwigFast()
 		if dirtyErr != nil {
 			_ = roots.ReleaseWithError()
@@ -899,10 +924,11 @@ func (db *DB) vacuumIndexOnlineRebuildV1(ctx context.Context, lockMaintenance bo
 		runStats.AttemptID = db.vacuumOnlineAttemptID.Add(1)
 	}
 	publicationCompleted := false
+	publishedHasDirtyTwig := false
 	var publishedNewState *DBState
 	defer func() {
 		if publicationCompleted && retErr == nil && publishedNewState != nil {
-			db.recordVacuumedRootStamp(publishedNewState)
+			db.recordVacuumedRootStamp(publishedNewState, publishedHasDirtyTwig)
 		}
 		runStats.TotalDuration = time.Since(runStarted)
 		runStats.Canceled = errors.Is(retErr, context.Canceled)
@@ -1113,6 +1139,12 @@ func (db *DB) vacuumIndexOnlineRebuildV1(ctx context.Context, lockMaintenance bo
 	newZ.SetLeafPageReader(db.leafPageReader(db.valueLogManager))
 	newZ.SetLeafPageLog(db.leafPageLog)
 	newZ.SetOuterLeavesInValueLog(db.indexOuterLeavesInValueLog)
+	twigEnabled := db.indexOuterLeavesInValueLog && !db.disableTwigLog
+	newZ.SetTwigLogEnabled(twigEnabled)
+	if twigEnabled {
+		replacementGen.twigMetaCache = node.NewTwigMetaCache(node.DefaultTwigMetaCacheMaxEntries)
+		newZ.SetTwigMetaCache(replacementGen.twigMetaCache)
+	}
 	db.idxMu.Lock()
 	parallelMergePressureSource := db.zipperParallelMergeSource
 	db.idxMu.Unlock()
@@ -2581,7 +2613,9 @@ func (db *DB) vacuumIndexOnlineRebuildV1(ctx context.Context, lockMaintenance bo
 		twigEnabled := db.indexOuterLeavesInValueLog && !db.disableTwigLog
 		newZ.SetTwigLogEnabled(twigEnabled)
 		if twigEnabled {
-			replacementGen.twigMetaCache = node.NewTwigMetaCache(node.DefaultTwigMetaCacheMaxEntries)
+			if replacementGen.twigMetaCache == nil {
+				replacementGen.twigMetaCache = node.NewTwigMetaCache(node.DefaultTwigMetaCacheMaxEntries)
+			}
 			newZ.SetTwigMetaCache(replacementGen.twigMetaCache)
 		}
 		if replacementGen.primary != nil {
@@ -2593,6 +2627,17 @@ func (db *DB) vacuumIndexOnlineRebuildV1(ctx context.Context, lockMaintenance bo
 
 		// Publish the new index generation (old readers keep oldGen pinned).
 		newGen := replacementGen
+		publishedHasDirtyTwig = false
+		if db.indexOuterLeavesInValueLog && newGen != nil && newGen.pager != nil && nextMeta.UserRootPageID != 0 {
+			if rootData, rErr := newGen.pager.Get(nextMeta.UserRootPageID); rErr != nil {
+				publishedHasDirtyTwig = true
+			} else {
+				rootNode := node.NewNodeView(rootData)
+				if rootNode.Type() == page.PageTypeInternal && rootNode.HasTwigSubtreeDirty() {
+					publishedHasDirtyTwig = true
+				}
+			}
+		}
 		nextRefIncarnation, incarnationErr := captureValueLogRefIncarnation(newGen)
 		if incarnationErr != nil {
 			unlockCutover(false)

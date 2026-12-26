@@ -3234,6 +3234,7 @@ func (a *columnPhysicalAssetSegmentAppender) rollbackStableAppend() (bool, error
 			return false, errors.Join(err, ErrRecoveryRequired)
 		}
 		a.stableRollbackTruncated = true
+		_ = globalColumnAssetMmapPool.InvalidateSegment(a.assetPath)
 	}
 	if !a.stableRollbackContentSync {
 		if err := syncStableColumnAssetForRollback(a.file); err != nil {
@@ -3256,6 +3257,7 @@ func (a *columnPhysicalAssetSegmentAppender) rollbackStableAppend() (bool, error
 		}
 		a.stableRollbackUnlinked = true
 		clearColumnAssetSegmentDirSyncKnown(a.assetPath)
+		_ = globalColumnAssetMmapPool.InvalidateSegment(a.assetPath)
 	}
 	if !a.stableRollbackParentSync {
 		if err := syncStableColumnAssetParentRollback(a.stableParent); err != nil {
@@ -4740,13 +4742,14 @@ func (l *columnAssetMmapPoolLease) Release() error {
 // closed immediately after mmap succeeds on Unix platforms (0 retained FDs),
 // and platforms without mmap support transparently fall back to ReadAt.
 type columnAssetMmapSegmentPool struct {
-	mu          sync.Mutex
-	maxEntries  int
-	maxBytes    int64
-	entries     map[string]*columnAssetMmapPoolEntry
-	lru         *list.List
-	mappedBytes int64
-	closed      bool
+	mu              sync.Mutex
+	maxEntries      int
+	maxBytes        int64
+	entries         map[string]*columnAssetMmapPoolEntry
+	lru             *list.List
+	mappedBytes     int64
+	invalidationSeq uint64
+	closed          bool
 
 	hits          uint64
 	misses        uint64
@@ -4762,6 +4765,10 @@ type columnAssetMmapSegmentPool struct {
 	// Optional linked part-header cache invalidated whenever segments are
 	// invalidated or the pool is closed.
 	partHeaderCache *columnPartHeaderCache
+
+	// Optional deterministic test hook invoked on the miss path after os.Open +
+	// mmap + file.Close and before re-acquiring mu to install the mapping.
+	testAfterOpenHook func(cleanPath string)
 }
 
 var globalColumnAssetMmapPool = newColumnAssetMmapSegmentPoolWithHeaderCache(
@@ -4835,6 +4842,7 @@ func (p *columnAssetMmapSegmentPool) acquire(rootDir, namespace string, fileID u
 		p.mu.Lock()
 		if entry := p.entries[cleanPath]; entry != nil {
 			invalidatedEntry = entry
+			p.invalidationSeq++
 			p.invalidations++
 			toUnmap = p.detachLocked(entry)
 		}
@@ -4867,9 +4875,11 @@ func (p *columnAssetMmapSegmentPool) acquire(rootDir, namespace string, fileID u
 			return &columnAssetMmapPoolLease{pool: p, entry: entry}, nil
 		}
 		staleEntry = entry
+		p.invalidationSeq++
 		p.invalidations++
 		staleUnmap = p.detachLocked(entry)
 	}
+	seqBeforeOpen := p.invalidationSeq
 	p.misses++
 	p.mu.Unlock()
 
@@ -4896,6 +4906,9 @@ func (p *columnAssetMmapSegmentPool) acquire(rootDir, namespace string, fileID u
 	identity := columnAssetVerifiedChecksumFileIdentityFromFile(file)
 	mapped, mmapErr := mmapColumnPhysicalAssetFile(file)
 	closeErr := file.Close()
+	if p.testAfterOpenHook != nil && mmapErr == nil && closeErr == nil {
+		p.testAfterOpenHook(cleanPath)
+	}
 
 	p.mu.Lock()
 	p.osOpens++
@@ -4917,6 +4930,55 @@ func (p *columnAssetMmapSegmentPool) acquire(rootDir, namespace string, fileID u
 		return nil, errColumnAssetMmapPoolClosed
 	}
 
+	// If any invalidation occurred while we were opening/mapping outside p.mu,
+	// re-stat cleanPath so an unlinked, truncated, or replaced segment is never
+	// inserted into p.entries after its Invalidate* call has already completed.
+	for p.invalidationSeq != seqBeforeOpen {
+		seqAtRecheck := p.invalidationSeq
+		p.mu.Unlock()
+		postInfo, postStatErr := os.Stat(cleanPath)
+		p.mu.Lock()
+		if p.closed {
+			p.munmaps++
+			p.mu.Unlock()
+			_ = munmapColumnPhysicalAssetFile(mapped)
+			return nil, errColumnAssetMmapPoolClosed
+		}
+		if postStatErr != nil || !columnAssetFileInfoMatches(openedInfo, postInfo) {
+			var staleOverlappedUnmap []byte
+			var invalidatedExisting *columnAssetMmapPoolEntry
+			if existing := p.entries[cleanPath]; existing != nil && (postStatErr != nil || !columnAssetFileInfoMatches(existing.fileInfo, postInfo)) {
+				invalidatedExisting = existing
+				p.invalidationSeq++
+				p.invalidations++
+				staleOverlappedUnmap = p.detachLocked(existing)
+			}
+			retiredEntry := &columnAssetMmapPoolEntry{
+				key:        cleanPath,
+				rootDir:    cleanRoot,
+				namespace:  namespace,
+				fileID:     fileID,
+				mmap:       mapped,
+				mappedSize: int64(len(mapped)),
+				fileInfo:   openedInfo,
+				identity:   identity,
+				refs:       1,
+				retired:    true,
+			}
+			p.liveMappings++
+			p.activeRefs++
+			p.mu.Unlock()
+			if staleOverlappedUnmap != nil {
+				_ = munmapColumnPhysicalAssetFile(staleOverlappedUnmap)
+			}
+			if invalidatedExisting != nil && p.partHeaderCache != nil {
+				p.partHeaderCache.invalidateSegment(invalidatedExisting.rootDir, invalidatedExisting.namespace, invalidatedExisting.fileID)
+			}
+			return &columnAssetMmapPoolLease{pool: p, entry: retiredEntry}, nil
+		}
+		seqBeforeOpen = seqAtRecheck
+	}
+
 	// Re-check for concurrent fill of the same segment while we were opening.
 	var toUnmap [][]byte
 	if existing := p.entries[cleanPath]; existing != nil {
@@ -4931,6 +4993,7 @@ func (p *columnAssetMmapSegmentPool) acquire(rootDir, namespace string, fileID u
 			_ = munmapColumnPhysicalAssetFile(mapped)
 			return &columnAssetMmapPoolLease{pool: p, entry: existing}, nil
 		}
+		p.invalidationSeq++
 		p.invalidations++
 		if m := p.detachLocked(existing); m != nil {
 			toUnmap = append(toUnmap, m)
@@ -5037,6 +5100,7 @@ func (p *columnAssetMmapSegmentPool) InvalidateSegment(segmentPath string) error
 	var toUnmap []byte
 	var invalidated *columnAssetMmapPoolEntry
 	p.mu.Lock()
+	p.invalidationSeq++
 	if entry := p.entries[cleanPath]; entry != nil {
 		invalidated = entry
 		p.invalidations++
@@ -5053,12 +5117,13 @@ func (p *columnAssetMmapSegmentPool) InvalidateSegment(segmentPath string) error
 }
 
 func (p *columnAssetMmapSegmentPool) InvalidateNamespace(rootDir, namespace string) error {
-	if p == nil {
+	if p == nil || rootDir == "" {
 		return nil
 	}
 	cleanRoot := filepath.Clean(rootDir)
 	var toUnmap [][]byte
 	p.mu.Lock()
+	p.invalidationSeq++
 	for _, entry := range p.entries {
 		if entry.rootDir == cleanRoot && entry.namespace == namespace {
 			p.invalidations++
@@ -5079,12 +5144,13 @@ func (p *columnAssetMmapSegmentPool) InvalidateNamespace(rootDir, namespace stri
 }
 
 func (p *columnAssetMmapSegmentPool) InvalidateRoot(rootDir string) error {
-	if p == nil {
+	if p == nil || rootDir == "" {
 		return nil
 	}
 	cleanRoot := filepath.Clean(rootDir)
 	var toUnmap [][]byte
 	p.mu.Lock()
+	p.invalidationSeq++
 	for _, entry := range p.entries {
 		if entry.rootDir == cleanRoot {
 			p.invalidations++
@@ -5102,6 +5168,51 @@ func (p *columnAssetMmapSegmentPool) InvalidateRoot(rootDir string) error {
 		err = errors.Join(err, munmapColumnPhysicalAssetFile(m))
 	}
 	return err
+}
+
+func (p *columnAssetMmapSegmentPool) HasRetainedRootNonBlocking(rootDir string) bool {
+	if p == nil || rootDir == "" {
+		return false
+	}
+	cleanRoot := filepath.Clean(rootDir)
+	if !p.mu.TryLock() {
+		return true
+	}
+	found := false
+	for _, entry := range p.entries {
+		if entry.rootDir == cleanRoot && entry.refs == 0 {
+			found = true
+			break
+		}
+	}
+	p.mu.Unlock()
+	return found || (p.partHeaderCache != nil && p.partHeaderCache.hasRootNonBlocking(cleanRoot))
+}
+
+func (p *columnAssetMmapSegmentPool) PurgeRootNonBlocking(rootDir string) {
+	if p == nil || rootDir == "" {
+		return
+	}
+	cleanRoot := filepath.Clean(rootDir)
+	var toUnmap [][]byte
+	if p.mu.TryLock() {
+		p.invalidationSeq++
+		for _, entry := range p.entries {
+			if entry.rootDir == cleanRoot && entry.refs == 0 {
+				p.invalidations++
+				if m := p.detachLocked(entry); m != nil {
+					toUnmap = append(toUnmap, m)
+				}
+			}
+		}
+		p.mu.Unlock()
+	}
+	for _, m := range toUnmap {
+		_ = munmapColumnPhysicalAssetFile(m)
+	}
+	if p.partHeaderCache != nil {
+		p.partHeaderCache.invalidateRootNonBlocking(cleanRoot)
+	}
 }
 
 func (p *columnAssetMmapSegmentPool) Close() error {

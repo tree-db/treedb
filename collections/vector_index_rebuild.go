@@ -3329,6 +3329,7 @@ func deleteUnpublishedRebuildOwnedSegment(registry *rootpublication.IdentityPinR
 		return err
 	}
 	clearColumnAssetSegmentDirSyncKnown(target.assetPath)
+	_ = globalColumnAssetMmapPool.InvalidateSegment(target.assetPath)
 	forgetErr := registry.ForgetStableNamespaceLink(parent, resource, target.fileName)
 	syncErr := parent.Sync()
 	abort = false

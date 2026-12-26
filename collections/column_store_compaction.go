@@ -1201,10 +1201,13 @@ func cleanupColumnPreparedAssets(rootDir string, assets []ColumnPreparedAsset) e
 				continue
 			}
 			clearColumnAssetSegmentDirSyncKnown(target.path)
+			_ = globalColumnAssetMmapPool.InvalidateSegment(target.path)
 		} else if err := os.Truncate(target.path, target.truncateTo); err != nil && !os.IsNotExist(err) {
 			cleanupErrs = append(cleanupErrs, err)
 			lock.Unlock()
 			continue
+		} else {
+			_ = globalColumnAssetMmapPool.InvalidateSegment(target.path)
 		}
 		lock.Unlock()
 		if err := syncColumnAssetDir(filepath.Dir(target.path)); err != nil {

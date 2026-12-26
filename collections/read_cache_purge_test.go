@@ -2,12 +2,16 @@ package collections
 
 import (
 	"bytes"
+	"context"
+	"encoding/json"
 	"fmt"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
 
 	treedb "treedb.dev"
+	backenddb "treedb.dev/engine/db"
 )
 
 const (
@@ -248,4 +252,307 @@ func verifyCollectionManagerPurgeLifecycle(
 	if !mgr.HasRetainedReadCaches() {
 		t.Fatal("expected mgr.HasRetainedReadCaches() == true after re-warming collection reads")
 	}
+}
+
+func colPurgeOpenShreddedTCACollection(t *testing.T, mgr *CollectionManager, name string) (*Collection, []ColumnMetadataAggSpec) {
+	t.Helper()
+	var colOpts CollectionOptions
+	if err := json.Unmarshal([]byte(`{
+		"document_format": "json",
+		"primary_layout": "column_shredded",
+		"column_`+`store": {
+			"enabled": true,
+			"retained_payload": "non-column",
+			"profile_support": "benchmark-relaxed",
+			"typed_column_section_compression": "zstd",
+			"columns": [
+				{"name": "Metric", "path": "Metric", "value_type": "int64", "owner": "typed_column_part"},
+				{"name": "EventDate", "path": "EventDate", "value_type": "string", "dictionary": true, "owner": "typed_column_part"}
+			]
+		}
+	}`), &colOpts); err != nil {
+		t.Fatalf("unmarshal colOpts: %v", err)
+	}
+	if _, err := mgr.CreateCollection(&CollectionMeta{Name: name, Options: colOpts}); err != nil {
+		t.Fatalf("CreateCollection(%s): %v", name, err)
+	}
+	col, err := mgr.OpenCollection(name)
+	if err != nil {
+		t.Fatalf("OpenCollection(%s): %v", name, err)
+	}
+	const numParts = 3
+	const rowsPerPart = 32
+	for p := 0; p < numParts; p++ {
+		ids := make([][]byte, rowsPerPart)
+		docs := make([][]byte, rowsPerPart)
+		for i := 0; i < rowsPerPart; i++ {
+			ids[i] = []byte(fmt.Sprintf("p%02d-r%04d", p, i))
+			val := p*100 + i
+			dt := fmt.Sprintf("2025-01-%02d", 1+((p*7+i)%28))
+			docs[i] = []byte(fmt.Sprintf(`{"Metric":%d,"EventDate":%q}`, val, dt))
+		}
+		if _, err := col.InsertBatch(ids, docs); err != nil {
+			t.Fatalf("InsertBatch(%s, part %d): %v", name, p, err)
+		}
+	}
+	specs := []ColumnMetadataAggSpec{
+		{Op: ColumnMetadataAggCountStar},
+		{Op: ColumnMetadataAggSum, Column: "Metric"},
+		{Op: ColumnMetadataAggMin, Column: "EventDate"},
+		{Op: ColumnMetadataAggMax, Column: "EventDate"},
+	}
+	return col, specs
+}
+
+func colPurgeGlobalPoolCountForRootForTest(rootDir string) (mmapEntries int, hdrEntries int) {
+	if rootDir == "" {
+		return 0, 0
+	}
+	cleanRoot := filepath.Clean(rootDir)
+	globalColumnAssetMmapPool.mu.Lock()
+	for _, entry := range globalColumnAssetMmapPool.entries {
+		if entry.rootDir == cleanRoot {
+			mmapEntries++
+		}
+	}
+	globalColumnAssetMmapPool.mu.Unlock()
+
+	globalColumnPartHeaderCache.mu.Lock()
+	for k := range globalColumnPartHeaderCache.entries {
+		if k.rootDir == cleanRoot {
+			hdrEntries++
+		}
+	}
+	globalColumnPartHeaderCache.mu.Unlock()
+	return mmapEntries, hdrEntries
+}
+
+func TestCollectionManagerPurgeReadCaches_ReclaimsTCAMmapAndPartHeaderCache(t *testing.T) {
+	if !i2MmapPoolPlatformSupportsMmap() {
+		t.Skip("mmap pooling requires unix platform")
+	}
+	ctx := context.Background()
+
+	// Empty in-memory / zero-Dir backend DB is a safe no-op.
+	emptyMgr := &CollectionManager{db: &backenddb.DB{}}
+	if emptyMgr.HasRetainedReadCaches() {
+		t.Fatal("expected unbacked zero-Dir CollectionManager HasRetainedReadCaches() == false")
+	}
+	emptyMgr.PurgeReadCaches()
+
+	backendA, cleanupA, err := treedb.OpenBackendWithCachedLeafLog(treedb.Options{Dir: t.TempDir()})
+	if err != nil {
+		t.Fatalf("OpenBackendWithCachedLeafLog(A): %v", err)
+	}
+	rootA := backendA.ColumnAssetRootDir()
+	mgrA := NewCollectionManager(backendA)
+	defer func() {
+		_ = globalColumnAssetMmapPool.InvalidateRoot(rootA)
+		_ = mgrA.Close()
+		_ = backendA.Close()
+		_ = cleanupA()
+	}()
+
+	backendB, cleanupB, err := treedb.OpenBackendWithCachedLeafLog(treedb.Options{Dir: t.TempDir()})
+	if err != nil {
+		t.Fatalf("OpenBackendWithCachedLeafLog(B): %v", err)
+	}
+	rootB := backendB.ColumnAssetRootDir()
+	mgrB := NewCollectionManager(backendB)
+	defer func() {
+		_ = globalColumnAssetMmapPool.InvalidateRoot(rootB)
+		_ = mgrB.Close()
+		_ = backendB.Close()
+		_ = cleanupB()
+	}()
+
+	colA, specsA := colPurgeOpenShreddedTCACollection(t, mgrA, "tca_purge_a")
+	colB, specsB := colPurgeOpenShreddedTCACollection(t, mgrB, "tca_purge_b")
+
+	resA1, err := colA.QueryColumnMetadataAggregates(ctx, specsA)
+	if err != nil {
+		t.Fatalf("QueryColumnMetadataAggregates(A): %v", err)
+	}
+	if _, err := colB.QueryColumnMetadataAggregates(ctx, specsB); err != nil {
+		t.Fatalf("QueryColumnMetadataAggregates(B): %v", err)
+	}
+
+	mmapsA, hdrsA := colPurgeGlobalPoolCountForRootForTest(rootA)
+	mmapsB, hdrsB := colPurgeGlobalPoolCountForRootForTest(rootB)
+	if mmapsA == 0 || hdrsA == 0 || mmapsB == 0 || hdrsB == 0 {
+		t.Fatalf("expected warm mmap + part-header entries for both roots: A=(%d,%d) B=(%d,%d)", mmapsA, hdrsA, mmapsB, hdrsB)
+	}
+
+	// Purge ONLY the backend leaf/vlog caches on A so ONLY .tca mmap + part-header
+	// caches remain retained for mgrA. HasRetainedReadCaches() must still report true!
+	backendA.PurgeReadCaches()
+	if backendA.HasRetainedReadCaches() {
+		t.Fatal("expected backendA.HasRetainedReadCaches() == false after backendA.PurgeReadCaches()")
+	}
+	if !mgrA.HasRetainedReadCaches() {
+		t.Fatal("expected mgrA.HasRetainedReadCaches() == true while .tca mmap/part-header entries are retained")
+	}
+
+	poolBefore := globalColumnAssetMmapPool.stats()
+	hdrBefore := globalColumnPartHeaderCache.stats()
+
+	mgrA.PurgeReadCaches()
+
+	poolAfter := globalColumnAssetMmapPool.stats()
+	hdrAfter := globalColumnPartHeaderCache.stats()
+	t.Logf("PurgeReadCaches globalColumnAssetMmapPool.stats(): before=%+v after=%+v (partHeaderCache before=%+v after=%+v)", poolBefore, poolAfter, hdrBefore, hdrAfter)
+
+	if mgrA.HasRetainedReadCaches() {
+		t.Fatal("expected mgrA.HasRetainedReadCaches() == false after mgrA.PurgeReadCaches()")
+	}
+	mmapsAAfter, hdrsAAfter := colPurgeGlobalPoolCountForRootForTest(rootA)
+	if mmapsAAfter != 0 || hdrsAAfter != 0 {
+		t.Fatalf("expected 0 retained mmap/part-header entries for rootA after PurgeReadCaches, got (%d,%d)", mmapsAAfter, hdrsAAfter)
+	}
+	if poolAfter.Munmaps < poolBefore.Munmaps+uint64(mmapsA) || poolAfter.Invalidations < poolBefore.Invalidations+uint64(mmapsA) {
+		t.Fatalf("expected >= %d munmaps/invalidations on PurgeReadCaches: before=%+v after=%+v", mmapsA, poolBefore, poolAfter)
+	}
+	if poolAfter.LiveMappings > poolBefore.LiveMappings-int64(mmapsA) || poolAfter.MappedBytes >= poolBefore.MappedBytes {
+		t.Fatalf("expected LiveMappings and MappedBytes to drop after PurgeReadCaches: before=%+v after=%+v", poolBefore, poolAfter)
+	}
+	if hdrAfter.Invalidations < hdrBefore.Invalidations+uint64(hdrsA) {
+		t.Fatalf("expected >= %d part-header invalidations on PurgeReadCaches: before=%+v after=%+v", hdrsA, hdrBefore, hdrAfter)
+	}
+
+	// Sibling rootB must remain completely untouched!
+	mmapsBAfter, hdrsBAfter := colPurgeGlobalPoolCountForRootForTest(rootB)
+	if mmapsBAfter != mmapsB || hdrsBAfter != hdrsB || !mgrB.HasRetainedReadCaches() {
+		t.Fatalf("PurgeReadCaches on mgrA disturbed sibling mgrB: before=(%d,%d) after=(%d,%d) hasRetained=%v",
+			mmapsB, hdrsB, mmapsBAfter, hdrsBAfter, mgrB.HasRetainedReadCaches())
+	}
+
+	// Empty HasRetainedReadCaches + PurgeReadCaches must remain 0 allocs/op.
+	if allocs := testing.AllocsPerRun(50, func() {
+		if mgrA.HasRetainedReadCaches() {
+			t.Fatal("expected mgrA.HasRetainedReadCaches() == false when empty")
+		}
+		mgrA.PurgeReadCaches()
+	}); allocs != 0 {
+		t.Fatalf("expected 0 allocs/op on empty CollectionManager HasRetainedReadCaches/PurgeReadCaches, got %v", allocs)
+	}
+
+	// Subsequent queries must transparently re-warm .tca mmap + part-header caches.
+	resA2, err := colA.QueryColumnMetadataAggregates(ctx, specsA)
+	if err != nil {
+		t.Fatalf("re-warm QueryColumnMetadataAggregates(A): %v", err)
+	}
+	if len(resA2.Values) != len(resA1.Values) {
+		t.Fatalf("re-warm values len=%d want %d", len(resA2.Values), len(resA1.Values))
+	}
+	for i := range resA1.Values {
+		if resA2.Values[i] != resA1.Values[i] {
+			t.Fatalf("re-warm value[%d]=%+v want %+v", i, resA2.Values[i], resA1.Values[i])
+		}
+	}
+	if !mgrA.HasRetainedReadCaches() {
+		t.Fatal("expected mgrA.HasRetainedReadCaches() == true after re-warming .tca reads")
+	}
+	mmapsARewarm, hdrsARewarm := colPurgeGlobalPoolCountForRootForTest(rootA)
+	if mmapsARewarm == 0 || hdrsARewarm == 0 {
+		t.Fatalf("expected warm mmap + part-header entries for rootA after re-warm query, got (%d,%d)", mmapsARewarm, hdrsARewarm)
+	}
+}
+
+func TestCollectionManagerClose_InvalidatesTCAMmapRoot(t *testing.T) {
+	if !i2MmapPoolPlatformSupportsMmap() {
+		t.Skip("mmap pooling requires unix platform")
+	}
+	ctx := context.Background()
+
+	t.Run("LegacyDB", func(t *testing.T) {
+		backend, cleanup, err := treedb.OpenBackendWithCachedLeafLog(treedb.Options{Dir: t.TempDir()})
+		if err != nil {
+			t.Fatalf("OpenBackendWithCachedLeafLog: %v", err)
+		}
+		rootDir := backend.ColumnAssetRootDir()
+		defer func() {
+			_ = globalColumnAssetMmapPool.InvalidateRoot(rootDir)
+			_ = backend.Close()
+			_ = cleanup()
+		}()
+
+		mgr := NewCollectionManager(backend)
+		col, specs := colPurgeOpenShreddedTCACollection(t, mgr, "tca_close_legacy")
+		if _, err := col.QueryColumnMetadataAggregates(ctx, specs); err != nil {
+			t.Fatalf("QueryColumnMetadataAggregates: %v", err)
+		}
+		mmapsBefore, hdrsBefore := colPurgeGlobalPoolCountForRootForTest(rootDir)
+		if mmapsBefore == 0 || hdrsBefore == 0 {
+			t.Fatalf("expected warm mmap + part-header entries before Close, got (%d,%d)", mmapsBefore, hdrsBefore)
+		}
+		poolBefore := globalColumnAssetMmapPool.stats()
+		if err := mgr.Close(); err != nil {
+			t.Fatalf("mgr.Close: %v", err)
+		}
+		poolAfter := globalColumnAssetMmapPool.stats()
+		mmapsAfter, hdrsAfter := colPurgeGlobalPoolCountForRootForTest(rootDir)
+		if mmapsAfter != 0 || hdrsAfter != 0 {
+			t.Fatalf("expected 0 retained mmap/part-header entries after mgr.Close(), got (%d,%d)", mmapsAfter, hdrsAfter)
+		}
+		if poolAfter.Munmaps < poolBefore.Munmaps+uint64(mmapsBefore) || poolAfter.Invalidations < poolBefore.Invalidations+uint64(mmapsBefore) {
+			t.Fatalf("expected Close() to invalidate+munmap root mappings: before=%+v after=%+v", poolBefore, poolAfter)
+		}
+	})
+
+	t.Run("NativeSemanticBackend", func(t *testing.T) {
+		dir := t.TempDir()
+		opts := colPurgeTestOptions(dir)
+		opts.MemtableMode = "cow_btree"
+		owner, err := treedb.Open(opts)
+		if err != nil {
+			t.Fatalf("treedb.Open: %v", err)
+		}
+		backend, err := owner.NativeSemanticBackend()
+		if err != nil {
+			_ = owner.Close()
+			t.Fatalf("NativeSemanticBackend: %v", err)
+		}
+		rootDir := backend.ColumnAssetRootDir()
+		defer func() {
+			_ = globalColumnAssetMmapPool.InvalidateRoot(rootDir)
+			_ = owner.Close()
+		}()
+
+		mgr := NewCollectionManager(backend)
+		img := i2MmapPoolBuildPartImage(t, 1, 500, "native_close")
+		ref, segPath := i2MmapPoolCreateSegment(t, rootDir, "native_close_ns", 1, img.Bytes)
+		lease, err := globalColumnAssetMmapPool.acquire(rootDir, ref.Namespace, ref.FileID, segPath)
+		if err != nil {
+			t.Fatalf("acquire native root segment: %v", err)
+		}
+		if err := lease.Release(); err != nil {
+			t.Fatalf("release native root segment: %v", err)
+		}
+		if _, _, err := lookupOrParseColumnPartMetadataSummaryInCache(globalColumnPartHeaderCache, rootDir, ref, img.Bytes, true); err != nil {
+			t.Fatalf("populate part-header cache for native root: %v", err)
+		}
+
+		// Verify native semantic manager sees retained .tca caches even when backend leaf/vlog caches are empty.
+		owner.PurgeReadCaches()
+		if !mgr.HasRetainedReadCaches() {
+			t.Fatal("expected native semantic CollectionManager HasRetainedReadCaches() == true while .tca caches are warm")
+		}
+
+		mmapsBefore, hdrsBefore := colPurgeGlobalPoolCountForRootForTest(rootDir)
+		if mmapsBefore == 0 || hdrsBefore == 0 {
+			t.Fatalf("expected warm mmap + part-header entries before Close, got (%d,%d)", mmapsBefore, hdrsBefore)
+		}
+		poolBefore := globalColumnAssetMmapPool.stats()
+		if err := mgr.Close(); err != nil {
+			t.Fatalf("mgr.Close: %v", err)
+		}
+		poolAfter := globalColumnAssetMmapPool.stats()
+		mmapsAfter, hdrsAfter := colPurgeGlobalPoolCountForRootForTest(rootDir)
+		if mmapsAfter != 0 || hdrsAfter != 0 {
+			t.Fatalf("expected 0 retained mmap/part-header entries after native mgr.Close(), got (%d,%d)", mmapsAfter, hdrsAfter)
+		}
+		if poolAfter.Munmaps < poolBefore.Munmaps+uint64(mmapsBefore) || poolAfter.Invalidations < poolBefore.Invalidations+uint64(mmapsBefore) {
+			t.Fatalf("expected native Close() to invalidate+munmap root mappings: before=%+v after=%+v", poolBefore, poolAfter)
+		}
+	})
 }

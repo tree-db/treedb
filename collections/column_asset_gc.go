@@ -207,6 +207,9 @@ func (deleter *columnAssetStableSegmentDeleter) delete(planned columnAssetGCPlan
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return false, err
 	}
+	segmentPath := filepath.Clean(filepath.Join(deleter.segmentDir, name))
+	clearColumnAssetSegmentDirSyncKnown(segmentPath)
+	_ = globalColumnAssetMmapPool.InvalidateSegment(segmentPath)
 	// After unlink, closing the last handle lets a new manifest reuse the
 	// inode while the registry still sees an admitted deletion. Transfer
 	// both owners to the batch, including on a namespace bookkeeping error.
@@ -929,6 +932,7 @@ func truncateOneUnpublishedColumnAssetTail(
 	if err := child.Truncate(entry.tailTruncateEnd); err != nil {
 		return err
 	}
+	_ = globalColumnAssetMmapPool.InvalidateSegment(filepath.Clean(filepath.Join(segmentDir, name)))
 	if err := rootpublication.SyncStableFile(child); err != nil {
 		return err
 	}

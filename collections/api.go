@@ -3195,6 +3195,9 @@ func (m *CollectionManager) closeManagerOwned() error {
 	queryReadyErr := m.closeCollectionQueryReadyGenerationCaches()
 	cacheErr := m.closeCollectionVectorIndexPreparedSearchCaches()
 	flushErr := m.FlushAll()
+	if backend := m.rawBackendDB(); backend != nil {
+		_ = globalColumnAssetMmapPool.InvalidateRoot(collectionBackendColumnAssetRootDir(backend))
+	}
 	return errors.Join(columnarFlushErr, nativeFlushErr, queryReadyErr, cacheErr, flushErr)
 }
 

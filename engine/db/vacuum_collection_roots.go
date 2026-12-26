@@ -2562,6 +2562,7 @@ func vacuumInspectCollectionRootWithObserver(p *pager.Pager, rootID uint64, visi
 		leafRefs            int
 		pagerLeaves         int
 		hasPrimaryDirectory bool
+		hasDirtyTwig        bool
 		entryRevisions      bool
 		visited             = newFragmentationPageSet(p.PageCount())
 	)
@@ -2580,6 +2581,46 @@ func vacuumInspectCollectionRootWithObserver(p *pager.Pager, rootID uint64, visi
 		n := node.NewNode(data)
 		switch n.Type() {
 		case page.PageTypeInternal:
+			if n.IsTwigMetaPage() {
+				hasDirtyTwig = true
+				return nil
+			}
+			if n.HasInternalTwigMeta() {
+				hasDirtyTwig = true
+				metaID := n.InternalTwigMetaPageID()
+				if metaID == 0 {
+					return node.ErrCorruptedNode
+				}
+				if visited.add(metaID) {
+					if visitSourcePage != nil {
+						visitSourcePage(metaID)
+					}
+					metaData, mErr := p.Get(metaID)
+					if mErr != nil {
+						return mErr
+					}
+					mv, pErr := node.ParseTwigMetaView(metaData)
+					if pErr != nil {
+						return pErr
+					}
+					bloomID := mv.BloomPageID()
+					if bloomID == 0 {
+						return node.ErrCorruptedNode
+					}
+					if visited.add(bloomID) {
+						if visitSourcePage != nil {
+							visitSourcePage(bloomID)
+						}
+						bloomData, bErr := p.Get(bloomID)
+						if bErr != nil {
+							return bErr
+						}
+						if kind, kErr := node.TwigMetaPageKind(bloomData); kErr != nil || kind != node.TwigMetaKindBloom {
+							return node.ErrCorruptedNode
+						}
+					}
+				}
+			}
 			count := n.Count()
 			for i := uint16(0); i < count; i++ {
 				_, childRef, err := n.GetInternalEntryRefView(i)
@@ -2617,7 +2658,7 @@ func vacuumInspectCollectionRootWithObserver(p *pager.Pager, rootID uint64, visi
 	if err := walk(rootID); err != nil {
 		return vacuumCollectionRootInspection{}, err
 	}
-	if hasPrimaryDirectory {
+	if hasPrimaryDirectory || hasDirtyTwig {
 		return vacuumCollectionRootInspection{kind: vacuumCollectionRootCloneFallback}, nil
 	}
 	if leafRefs > 0 && pagerLeaves == 0 {
@@ -2779,6 +2820,9 @@ func vacuumCollectLeafRefChildrenIfComplete(p *pager.Pager, rootID uint64) ([]va
 		n := node.NewNode(data)
 		switch n.Type() {
 		case page.PageTypeInternal:
+			if n.IsTwigMetaPage() || n.HasInternalTwigMeta() {
+				return false, nil
+			}
 			count := n.Count()
 			for i := uint16(0); i < count; i++ {
 				keyView, childRef, err := n.GetInternalEntryRefView(i)

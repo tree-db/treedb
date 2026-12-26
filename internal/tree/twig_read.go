@@ -1120,6 +1120,10 @@ func (t *Tree) countDirtyTwigInRange(
 			if err != nil {
 				return node.Node{}, err
 			}
+			if len(data) == page.PageSize && &data[0] != &dst[:page.PageSize][0] {
+				copy(dst[:page.PageSize], data)
+				data = dst[:page.PageSize]
+			}
 			return validateLeafLogNode(data, ptr, t.shouldVerifyLeafRefChecksum(), true)
 		}
 		var n node.Node

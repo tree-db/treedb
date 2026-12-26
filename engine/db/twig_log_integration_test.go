@@ -8,6 +8,7 @@ import (
 
 	"treedb.dev/engine/page"
 	"treedb.dev/internal/node"
+	"treedb.dev/internal/tree"
 	"treedb.dev/internal/valuelog"
 )
 
@@ -304,4 +305,203 @@ func TestTwigLog_DBIntegrationSnapshotReopenCompactAndForceDrain(t *testing.T) {
 		t.Fatalf("DrainAllTwigDeltas: %v", err)
 	}
 	verifyDBModel(d2, model)
+}
+
+func TestTwigLogOwnedSeekAndVacuumPreservesDirtyRetainedOlderRoot(t *testing.T) {
+	dir := t.TempDir()
+	opts := Options{
+		Dir:                            dir,
+		IndexOuterLeavesInValueLog:     true,
+		IndexInternalPrefixCompression: true,
+		IndexInternalCompactChildRefs:  true,
+		LeafPrefixCompression:          true,
+		IndexColumnarLeaves:            true,
+	}
+	d, err := Open(opts)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	leafLog := newRewriteWriter(ValueLogDirPath(dir), 0, 0, 64<<20)
+	leafLog.ConfigureLeafLog(LeafLogDirPath(dir), rewriteLeafLogLaneID, 1)
+	leafLog.cipher = d.frameCipher
+	leafLog.blockCompression = true
+	d.SetLeafPageLog(leafLog)
+	defer func() {
+		d.SetLeafPageLog(nil)
+		_ = leafLog.Close()
+		_ = d.Close()
+	}()
+
+	// 1. Bulk-load enough inline keys to create multi-leaf height-1 twigs.
+	const baseN = 2000
+	valPad := bytes.Repeat([]byte("Q"), 112)
+	b0 := d.NewBatch()
+	for i := 0; i < baseN; i++ {
+		k := fmt.Sprintf("user:%08d", i*2)
+		v := append([]byte(fmt.Sprintf("init:%08d:", i)), valPad...)
+		if err := b0.Set([]byte(k), v); err != nil {
+			t.Fatalf("b0.Set: %v", err)
+		}
+	}
+	if err := b0.WriteSync(); err != nil {
+		t.Fatalf("b0.WriteSync: %v", err)
+	}
+	_ = b0.Close()
+
+	// 2. Apply sparse dirty-twig batch with overwrites, tombstones, and new inserts
+	//    spread across distinct leaves so the clean-twig lambda gate activates
+	//    Twig-Log (len(ops) < 2*touchedChildren), with WriteSync so this dirty
+	//    root is durably published in the active durable slot.
+	b1 := d.NewBatch()
+	insertedNew := "user:00000001"    // brand new key between 00000000 and 00000002
+	tombstonedKey := "user:00000002"  // tombstone masks base key 00000002
+	overwrittenKey := "user:00000004" // overwrite base key 00000004
+	if err := b1.Set([]byte(insertedNew), append([]byte("new1:00000001:"), valPad...)); err != nil {
+		t.Fatal(err)
+	}
+	if err := b1.Delete([]byte(tombstonedKey)); err != nil {
+		t.Fatal(err)
+	}
+	if err := b1.Set([]byte(overwrittenKey), append([]byte("ow04:00000004:"), valPad...)); err != nil {
+		t.Fatal(err)
+	}
+	for j := 1; j <= 20; j++ {
+		idx := (j * 71) % baseN
+		k := fmt.Sprintf("user:%08d", idx*2)
+		if err := b1.Set([]byte(k), append([]byte(fmt.Sprintf("sp%02d:%08d:", j, idx)), valPad...)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := b1.WriteSync(); err != nil {
+		t.Fatalf("b1.WriteSync: %v", err)
+	}
+	_ = b1.Close()
+
+	d.mu.RLock()
+	dirtyRoot := d.meta.UserRootPageID
+	d.mu.RUnlock()
+	if dirty, err := d.idx.Load().zipper.HasAnyDirtyTwig(dirtyRoot); err != nil || !dirty {
+		t.Fatalf("expected dirty twig on active root %d: dirty=%v err=%v", dirtyRoot, dirty, err)
+	}
+
+	// Verify DB.SeekGEOwnedAtRoot and OneShotReadView.SeekFirstLiveKeyAtRoot on the dirty root!
+	if entry, found, err := d.SeekGEOwnedAtRoot(dirtyRoot, []byte(insertedNew), nil); err != nil || !found || string(entry.Key) != insertedNew || !bytes.HasPrefix(entry.Value, []byte("new1:00000001:")) {
+		t.Fatalf("SeekGEOwnedAtRoot(insertedNew): entry=%+v found=%v err=%v", entry, found, err)
+	}
+	if entry, found, err := d.SeekGEOwnedAtRoot(dirtyRoot, []byte(tombstonedKey), nil); err != nil || !found || string(entry.Key) != tombstonedKey || entry.Flags&node.FlagTombstone == 0 {
+		t.Fatalf("SeekGEOwnedAtRoot(tombstonedKey): entry=%+v found=%v err=%v want tombstone", entry, found, err)
+	}
+	if err := d.WithOneShotRead(func(view OneShotReadView) error {
+		// Starting at tombstonedKey MUST skip the tombstone and return overwrittenKey!
+		gotKey, ok, err := view.SeekFirstLiveKeyAtRoot(dirtyRoot, []byte(tombstonedKey), nil, nil)
+		if err != nil {
+			return err
+		}
+		if !ok || string(gotKey) != overwrittenKey {
+			t.Fatalf("SeekFirstLiveKeyAtRoot(%q) = %q (ok=%v), want %q", tombstonedKey, gotKey, ok, overwrittenKey)
+		}
+		// Starting at insertedNew MUST return insertedNew (delta-only insert)!
+		gotKey, ok, err = view.SeekFirstLiveKeyAtRoot(dirtyRoot, []byte(insertedNew), nil, nil)
+		if err != nil {
+			return err
+		}
+		if !ok || string(gotKey) != insertedNew {
+			t.Fatalf("SeekFirstLiveKeyAtRoot(%q) = %q (ok=%v), want %q", insertedNew, gotKey, ok, insertedNew)
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("WithOneShotRead on dirtyRoot: %v", err)
+	}
+
+	// 3. Pin a snapshot holding the dirty root, then run VacuumIndexOnline.
+	//    VacuumIndexOnline drains the active root (creating a newer clean durable
+	//    slot while pushing the previous dirty durable slot into olderRecord) and
+	//    rebuilds BOTH durable slots into the replacement index.db!
+	pinnedDirtySnap := d.AcquireSnapshot()
+	defer func() { _ = pinnedDirtySnap.Close() }()
+
+	if err := d.VacuumIndexOnline(context.Background()); err != nil {
+		t.Fatalf("VacuumIndexOnline with dirty retained older root: %v", err)
+	}
+
+	// Verify pinned snapshot STILL sees 100% of dirty-twig state after online vacuum.
+	if val, err := pinnedDirtySnap.Get([]byte(insertedNew)); err != nil || !bytes.HasPrefix(val, []byte("new1:00000001:")) {
+		t.Fatalf("pinnedDirtySnap.Get(%q): val=%q err=%v", insertedNew, val, err)
+	}
+	if _, err := pinnedDirtySnap.Get([]byte(tombstonedKey)); err != tree.ErrKeyNotFound {
+		t.Fatalf("pinnedDirtySnap.Get(%q): got err=%v want ErrKeyNotFound", tombstonedKey, err)
+	}
+	if val, err := pinnedDirtySnap.Get([]byte(overwrittenKey)); err != nil || !bytes.HasPrefix(val, []byte("ow04:00000004:")) {
+		t.Fatalf("pinnedDirtySnap.Get(%q): val=%q err=%v", overwrittenKey, val, err)
+	}
+
+	// 4. Inspect the REBUILT older durable slot in the replacement index.db!
+	d.mu.RLock()
+	olderSlot := d.durableRoot.slot ^ 1
+	olderRecord := d.durableRoot.slotRecord[olderSlot]
+	d.mu.RUnlock()
+	if olderRecord.UserRootPageID == 0 {
+		t.Fatalf("expected non-zero rebuilt older durable slot UserRootPageID")
+	}
+
+	idxAfter := d.idx.Load()
+	olderDirty, err := idxAfter.zipper.HasAnyDirtyTwig(olderRecord.UserRootPageID)
+	if err != nil {
+		t.Fatalf("HasAnyDirtyTwig(rebuilt older root %d): %v", olderRecord.UserRootPageID, err)
+	}
+	if !olderDirty {
+		t.Fatalf("rebuilt older durable root %d lost dirty twig metadata during VacuumIndexOnline", olderRecord.UserRootPageID)
+	}
+
+	// Verify WalkPages on the rebuilt older durable root visits both TwigMetaKindDesc and TwigMetaKindBloom pages!
+	rebuiltSnap := d.AcquireSnapshot()
+	defer func() { _ = rebuiltSnap.Close() }()
+	olderTree := tree.New(idxAfter.pager, &rebuiltSnap.reader, olderRecord.UserRootPageID)
+	var descPages, bloomPages int
+	if err := olderTree.WalkPages(func(_ uint64, n node.Node) error {
+		if n.IsTwigMetaPage() {
+			kind, kErr := node.TwigMetaPageKind(n.Data())
+			if kErr != nil {
+				return kErr
+			}
+			switch kind {
+			case node.TwigMetaKindDesc:
+				descPages++
+			case node.TwigMetaKindBloom:
+				bloomPages++
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("WalkPages on rebuilt older root: %v", err)
+	}
+	if descPages == 0 || descPages != bloomPages {
+		t.Fatalf("rebuilt older root TwigMeta pages=%d TwigBloom pages=%d, want >0 and equal", descPages, bloomPages)
+	}
+
+	// Verify point reads, tombstone masking, SeekGEOwnedAtRoot, and OneShotReadView on the rebuilt older root!
+	if val, err := olderTree.Get([]byte(insertedNew)); err != nil || !bytes.HasPrefix(val, []byte("new1:00000001:")) {
+		t.Fatalf("olderTree.Get(%q): val=%q err=%v", insertedNew, val, err)
+	}
+	if _, err := olderTree.Get([]byte(tombstonedKey)); err != tree.ErrKeyNotFound {
+		t.Fatalf("olderTree.Get(%q): got err=%v want ErrKeyNotFound", tombstonedKey, err)
+	}
+	if val, err := olderTree.Get([]byte(overwrittenKey)); err != nil || !bytes.HasPrefix(val, []byte("ow04:00000004:")) {
+		t.Fatalf("olderTree.Get(%q): val=%q err=%v", overwrittenKey, val, err)
+	}
+	if entry, found, err := d.SeekGEOwnedAtRoot(olderRecord.UserRootPageID, []byte(insertedNew), nil); err != nil || !found || string(entry.Key) != insertedNew {
+		t.Fatalf("SeekGEOwnedAtRoot(olderRoot, insertedNew): entry=%+v found=%v err=%v", entry, found, err)
+	}
+	if err := d.WithOneShotRead(func(view OneShotReadView) error {
+		gotKey, ok, err := view.SeekFirstLiveKeyAtRoot(olderRecord.UserRootPageID, []byte(tombstonedKey), nil, nil)
+		if err != nil {
+			return err
+		}
+		if !ok || string(gotKey) != overwrittenKey {
+			t.Fatalf("rebuilt olderRoot SeekFirstLiveKeyAtRoot(%q) = %q (ok=%v), want %q", tombstonedKey, gotKey, ok, overwrittenKey)
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("WithOneShotRead on rebuilt olderRoot: %v", err)
+	}
 }

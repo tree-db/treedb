@@ -272,3 +272,304 @@ func TestOwnedSuccessorUnsupportedRootType(t *testing.T) {
 		t.Fatalf("unsupported root: got %v want %v", err, page.ErrInvalidPageType)
 	}
 }
+
+type dirtyTwigLeafSpec struct {
+	key string
+	val string
+	del bool
+	rev page.EntryRevision
+}
+
+// buildDirtyTwigFixture constructs a height-1 (if singleTwig) or height-2
+// (two sibling dirty twigs under a height-2 root) leaf-log tree with
+// multi-run delta overlays (overwrites, tombstones, inserts before/between/after
+// base keys) and returns the Tree, a caller-admitted readLeaf callback, and
+// a trackedValueReader that must never be invoked via ReadUnsafe.
+func buildDirtyTwigFixture(t *testing.T, height2 bool) (*Tree, func(page.LeafLogPtr, []byte) ([]byte, error), *trackedValueReader, func()) {
+	t.Helper()
+	p, err := pager.Open(filepath.Join(t.TempDir(), "index.db"), 65536)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := p.Alloc(2); err != nil {
+		_ = p.Close()
+		t.Fatal(err)
+	}
+	reader := &trackedValueReader{mapValueReader: newMapValueReader()}
+	nextOff := uint64(4096)
+	putLeaf := func(entries []dirtyTwigLeafSpec) page.LeafLogPtr {
+		buf := make([]byte, page.PageSize)
+		b := node.NewBuilderWithOptions(buf, page.PageTypeLeaf, node.BuilderOptions{
+			LeafPrefixCompression: true,
+			LeafColumnar:          true,
+		})
+		for _, e := range entries {
+			flags := byte(node.FlagInline)
+			var val []byte
+			if e.del {
+				flags = node.FlagTombstone
+			} else {
+				val = []byte(e.val)
+			}
+			if err := b.AddLeafEntryWithRevision([]byte(e.key), val, flags, page.ValuePtr{}, e.rev); err != nil {
+				t.Fatalf("AddLeafEntryWithRevision(%q): %v", e.key, err)
+			}
+		}
+		b.FinishNoNode()
+		ptr := page.LeafLogPtr{
+			FileID:           3,
+			Offset:           nextOff,
+			RecordLengthHint: page.PageSize,
+		}.WithKnownNoValuePtrs(true)
+		nextOff += page.PageSize
+		reader.values[ptr.ValuePtr()] = buf
+		return ptr
+	}
+
+	buildDirtyTwig := func(baseLeaves [][]dirtyTwigLeafSpec, runSpecs [node.TwigMetaRunCount][]struct {
+		entries    []dirtyTwigLeafSpec
+		firstChild uint16
+		lastChild  uint16
+	}) uint64 {
+		twigID, err := p.Alloc(1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		metaID, err := p.Alloc(1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		bloomID, err := p.Alloc(1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cleanBuf := make([]byte, page.PageSize)
+		b := node.NewBuilderWithOptions(cleanBuf, page.PageTypeInternal, node.BuilderOptions{
+			InternalPrefixCompression: true,
+			InternalCompactChildRefs:  true,
+		})
+		b.SetPageID(twigID)
+		for _, entries := range baseLeaves {
+			ptr := putLeaf(entries)
+			if err := b.AddInternalChildRef([]byte(entries[0].key), page.LeafLogChildRef(ptr)); err != nil {
+				t.Fatalf("AddInternalChildRef: %v", err)
+			}
+		}
+		cleanNode := b.Finish()
+
+		var meta node.TwigMetaData
+		for r := 0; r < node.TwigMetaRunCount; r++ {
+			for _, rs := range runSpecs[r] {
+				ptr := putLeaf(rs.entries)
+				if err := meta.AddRunDesc(r, node.TwigDeltaPageDesc{
+					Ptr:        ptr,
+					FirstChild: rs.firstChild,
+					LastChild:  rs.lastChild,
+				}); err != nil {
+					t.Fatalf("AddRunDesc(%d): %v", r, err)
+				}
+				for _, e := range rs.entries {
+					meta.AddBloomHash(r, node.TwigBloomHash([]byte(e.key)))
+				}
+			}
+		}
+		metaImg, err := p.GetForWrite(metaID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		bloomImg, err := p.GetForWrite(bloomID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := meta.EncodeInto(metaImg, metaID, bloomImg, bloomID); err != nil {
+			t.Fatalf("EncodeInto: %v", err)
+		}
+		twigImg, err := p.GetForWrite(twigID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ok, err := node.CopyInternalWithTwigMeta(twigImg, cleanNode, twigID, metaID)
+		if err != nil || !ok {
+			t.Fatalf("CopyInternalWithTwigMeta ok=%v err=%v", ok, err)
+		}
+		return twigID
+	}
+
+	// Twig 0: base keys b02, b05 | b10, b15
+	//   run[0]: b00 (insert before base), b05 (overwrite v1), b10 (overwrite v1), b18 (insert after base)
+	//   run[2]: b05 (tombstone masks run[0] & base!), b07 (insert between leaves)
+	//   run[3]: b10 (overwrite v3 wins over run[0] & base!)
+	twig0 := buildDirtyTwig(
+		[][]dirtyTwigLeafSpec{
+			{{key: "b02", val: "base-02", rev: 1}, {key: "b05", val: "base-05", rev: 1}},
+			{{key: "b10", val: "base-10", rev: 1}, {key: "b15", val: "base-15", rev: 1}},
+		},
+		[node.TwigMetaRunCount][]struct {
+			entries    []dirtyTwigLeafSpec
+			firstChild uint16
+			lastChild  uint16
+		}{
+			0: {
+				{entries: []dirtyTwigLeafSpec{{key: "b00", val: "r0-00", rev: 2}, {key: "b05", val: "r0-05", rev: 2}}, firstChild: 0, lastChild: 0},
+				{entries: []dirtyTwigLeafSpec{{key: "b10", val: "r0-10", rev: 2}, {key: "b18", val: "r0-18", rev: 2}}, firstChild: 1, lastChild: 1},
+			},
+			2: {
+				{entries: []dirtyTwigLeafSpec{{key: "b05", del: true, rev: 3}, {key: "b07", val: "r2-07", rev: 3}}, firstChild: 0, lastChild: 0},
+			},
+			3: {
+				{entries: []dirtyTwigLeafSpec{{key: "b10", val: "r3-10", rev: 4}}, firstChild: 1, lastChild: 1},
+			},
+		},
+	)
+
+	rootID := twig0
+	if height2 {
+		// Twig 1: base keys c05, c10
+		//   run[1]: c02 (insert before base), c05 (tombstone), c12 (insert after base)
+		twig1 := buildDirtyTwig(
+			[][]dirtyTwigLeafSpec{
+				{{key: "c05", val: "base-c05", rev: 1}, {key: "c10", val: "base-c10", rev: 1}},
+			},
+			[node.TwigMetaRunCount][]struct {
+				entries    []dirtyTwigLeafSpec
+				firstChild uint16
+				lastChild  uint16
+			}{
+				1: {
+					{entries: []dirtyTwigLeafSpec{{key: "c02", val: "r1-c02", rev: 2}, {key: "c05", del: true, rev: 2}, {key: "c12", val: "r1-c12", rev: 2}}, firstChild: 0, lastChild: 0},
+				},
+			},
+		)
+		rootID, err = p.Alloc(1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rootImg, err := p.GetForWrite(rootID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rb := node.NewBuilderWithOptions(rootImg, page.PageTypeInternal, node.BuilderOptions{
+			InternalPrefixCompression: true,
+			InternalCompactChildRefs:  true,
+		})
+		rb.SetPageID(rootID)
+		if err := rb.AddInternalChild([]byte("b00"), twig0); err != nil {
+			t.Fatal(err)
+		}
+		if err := rb.AddInternalChild([]byte("c00"), twig1); err != nil {
+			t.Fatal(err)
+		}
+		rb.FinishNoNode()
+		node.SetTwigSubtreeDirtyFlag(rootImg)
+	}
+
+	tr := New(p, reader, rootID)
+	readLeaf := func(ptr page.LeafLogPtr, dst []byte) ([]byte, error) {
+		raw, ok := reader.values[ptr.ValuePtr()]
+		if !ok {
+			return nil, ErrKeyNotFound
+		}
+		copy(dst[:page.PageSize], raw)
+		return dst[:page.PageSize], nil
+	}
+	return tr, readLeaf, reader, func() { _ = p.Close() }
+}
+
+func TestOwnedSuccessorDirtyTwigHeight1AndHeight2(t *testing.T) {
+	for _, height2 := range []bool{false, true} {
+		name := "height1"
+		if height2 {
+			name = "height2"
+		}
+		t.Run(name, func(t *testing.T) {
+			tr, readLeaf, reader, cleanup := buildDirtyTwigFixture(t, height2)
+			defer cleanup()
+
+			var keyBuf, leafBuf [page.PageSize]byte
+			var scratch OwnedSuccessorScratch
+			scratch.BeginLeafBatch()
+			defer scratch.EndLeafBatch()
+
+			// Unowned buffer and nil reader MUST fail closed with ErrOwnedIteratorLeafReader
+			// (covering both delta runs and base leaves).
+			unowned := make([]byte, page.PageSize)
+			for _, badRead := range []func(page.LeafLogPtr, []byte) ([]byte, error){
+				nil,
+				func(ptr page.LeafLogPtr, _ []byte) ([]byte, error) {
+					copy(unowned, reader.values[ptr.ValuePtr()])
+					return unowned, nil
+				},
+			} {
+				if _, _, err := tr.SeekGEWithFixedScratch([]byte("b00"), nil, keyBuf[:], leafBuf[:], &scratch, badRead); err != ErrOwnedIteratorLeafReader {
+					t.Fatalf("unowned read accepted: got %v want ErrOwnedIteratorLeafReader", err)
+				}
+			}
+
+			type wantEntry struct {
+				key string
+				val string
+				del bool
+			}
+			expected := []wantEntry{
+				{key: "b00", val: "r0-00"},
+				{key: "b02", val: "base-02"},
+				{key: "b05", del: true},
+				{key: "b07", val: "r2-07"},
+				{key: "b10", val: "r3-10"},
+				{key: "b15", val: "base-15"},
+				{key: "b18", val: "r0-18"},
+			}
+			if height2 {
+				expected = append(expected,
+					wantEntry{key: "c02", val: "r1-c02"},
+					wantEntry{key: "c05", del: true},
+					wantEntry{key: "c10", val: "base-c10"},
+					wantEntry{key: "c12", val: "r1-c12"},
+				)
+			}
+
+			// Walk full domain using repeated SeekGEWithFixedScratch (with BeginLeafBatch active).
+			var cur []byte
+			for i, want := range expected {
+				got, ok, err := tr.SeekGEWithFixedScratch(cur, nil, keyBuf[:], leafBuf[:], &scratch, readLeaf)
+				if err != nil || !ok {
+					t.Fatalf("step %d start=%q: found=%v err=%v", i, cur, ok, err)
+				}
+				if scratch.batchLeaf != nil {
+					t.Fatalf("step %d: dirty twig cached unmerged batchLeaf", i)
+				}
+				if string(got.Key) != want.key {
+					t.Fatalf("step %d start=%q: key=%q want %q", i, cur, got.Key, want.key)
+				}
+				isDel := got.Flags&node.FlagTombstone != 0
+				if isDel != want.del {
+					t.Fatalf("step %d key=%q: del=%v want %v", i, got.Key, isDel, want.del)
+				}
+				if !want.del && string(got.Value) != want.val {
+					t.Fatalf("step %d key=%q: val=%q want %q", i, got.Key, got.Value, want.val)
+				}
+				cur = append(append([]byte(nil), got.Key...), 0x00)
+			}
+			if got, ok, err := tr.SeekGEWithFixedScratch(cur, nil, keyBuf[:], leafBuf[:], &scratch, readLeaf); err != nil || ok {
+				t.Fatalf("past end start=%q: got=%+v ok=%v err=%v", cur, got, ok, err)
+			}
+
+			// Exclusive upper bound tests.
+			if got, ok, err := tr.SeekGEWithFixedScratch([]byte("b06"), []byte("b07"), keyBuf[:], leafBuf[:], &scratch, readLeaf); err != nil || ok {
+				t.Fatalf("[b06,b07): got=%+v ok=%v err=%v", got, ok, err)
+			}
+			if got, ok, err := tr.SeekGEWithFixedScratch([]byte("b05"), []byte("b06"), keyBuf[:], leafBuf[:], &scratch, readLeaf); err != nil || !ok || string(got.Key) != "b05" || got.Flags&node.FlagTombstone == 0 {
+				t.Fatalf("[b05,b06): got=%+v ok=%v err=%v want tombstone b05", got, ok, err)
+			}
+			if height2 {
+				// Past end of twig0, lands on twig1's delta-only key c02!
+				if got, ok, err := tr.SeekGEWithFixedScratch([]byte("b99"), []byte("c03"), keyBuf[:], leafBuf[:], &scratch, readLeaf); err != nil || !ok || string(got.Key) != "c02" || string(got.Value) != "r1-c02" {
+					t.Fatalf("[b99,c03): got=%+v ok=%v err=%v want c02/r1-c02", got, ok, err)
+				}
+			}
+			if reader.readUnsafeCalls != 0 {
+				t.Fatalf("global valueReader.ReadUnsafe called %d times, want 0", reader.readUnsafeCalls)
+			}
+		})
+	}
+}

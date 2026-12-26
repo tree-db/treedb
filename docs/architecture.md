@@ -301,5 +301,5 @@ In Go, configure `treedb.Options.ValueLog.BalanceProfile`, `collections.EnginePr
 TreeDB's core storage, recovery, checksum, and cache-publication protocols are backed by a continuous Lean 4 formal verification and modeled power-loss testing pipeline (never a Go build or runtime dependency):
 
 - [`verification.md`](verification.md) — Overview of the 4-layer continuous verification pipeline, verified protocol domains, genuine bugs caught, claim & trust boundary, and local reproduction commands.
-- [`../internal/proofs/README.md`](../internal/proofs/README.md) — Pinned zero-dependency Lean 4 Lake package (`61` exported user theorems, `0 sorry`), reverse-complete AST proof contracts, live NDJSON differential suites, and the 13-mutant adversarial gate.
+- [`../internal/proofs/README.md`](../internal/proofs/README.md) — Pinned zero-dependency Lean 4 Lake package (`74` exported user theorems, `0 sorry`), reverse-complete AST proof contracts, live NDJSON differential suites, and the 15-mutant adversarial gate.
 - [`../internal/powerlossoracle/README.md`](../internal/powerlossoracle/README.md) — Stable namespace and `SyncFile`/`SyncDir` persistence-barrier model underlying the 29 continuous modeled power-loss crash witnesses.

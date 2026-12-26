@@ -483,6 +483,21 @@ func (m *TwigMetaData) EncodeInto(metaDst []byte, metaPageID uint64, bloomDst []
 	return nil
 }
 
+// RewriteTwigMetaPageIDs updates the page ID and paired TwigBloom page ID on a
+// 4096 B TwigMeta descriptor page buffer and recomputes its checksum.
+func RewriteTwigMetaPageIDs(metaBuf []byte, newMetaPageID, newBloomPageID uint64) error {
+	if newMetaPageID == 0 || newBloomPageID == 0 {
+		return ErrCorruptedNode
+	}
+	if _, err := ParseTwigMetaView(metaBuf); err != nil {
+		return err
+	}
+	putUint64At(metaBuf, 0, newMetaPageID)
+	putUint64At(metaBuf, twigMetaBloomIDOff, newBloomPageID)
+	page.UpdateChecksum(metaBuf)
+	return nil
+}
+
 // CopyInternalWithTwigMeta performs a fast COW copy of height-1 leaf-log twig
 // src into dst with newPageID and twigMetaPageID without re-encoding prefix
 // entries. Returns ok=false if src lacks 8 bytes of slack (clean->dirty

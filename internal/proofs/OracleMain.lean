@@ -1,8 +1,8 @@
 /-
   TreeDB Lean 4 Persistent NDJSON Oracle Server (`treedb-lean-oracle`)
   ====================================================================
-  Reads NDJSON request lines from stdin, dispatches to the 6 domain handlers
-  (or built-in `"ping"`), flushes one JSON response line per request to stdout,
+  Reads NDJSON request lines from stdin, dispatches to the 8 domain handlers
+  (plus built-in `"ping"`), flushes one JSON response line per request to stdout,
   and exits 0 on clean EOF.
 -/
 

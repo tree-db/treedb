@@ -2,6 +2,7 @@ package db
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 
@@ -164,7 +165,7 @@ func warmTwigMetaCacheOnOpen(gen *indexGen, rootID uint64) {
 //
 // Callers must hold db.maintenanceMu (or otherwise serialize maintenance).
 // When no dirty twigs exist, it returns nil immediately with zero writes.
-func (db *DB) drainAllTwigDeltasLocked(ctx context.Context) error {
+func (db *DB) drainAllTwigDeltasLocked(ctx context.Context) (retErr error) {
 	if db == nil || db.readOnly || !db.indexOuterLeavesInValueLog {
 		return nil
 	}
@@ -206,7 +207,7 @@ func (db *DB) drainAllTwigDeltasLocked(ctx context.Context) error {
 		transientLeafHandoff = handoff
 		defer func() {
 			if transientLeafHandoff != nil {
-				_ = transientLeafHandoff.cleanup()
+				retErr = errors.Join(retErr, transientLeafHandoff.cleanup())
 			}
 		}()
 	}

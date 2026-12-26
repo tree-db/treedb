@@ -362,3 +362,61 @@ func TestCopyInternalWithTwigMetaAndWalk(t *testing.T) {
 		t.Fatalf("emitted %d base ptrs, want %d", len(ptrs), nChildren)
 	}
 }
+
+func TestRewriteTwigMetaPageIDs(t *testing.T) {
+	var data TwigMetaData
+	desc := TwigDeltaPageDesc{
+		Ptr: page.LeafLogPtr{
+			FileID:           17,
+			Offset:           8192,
+			RecordLengthHint: 1024,
+		}.WithKnownNoValuePtrs(true),
+		FirstChild: 1,
+		LastChild:  4,
+	}
+	if err := data.AddRunDesc(0, desc); err != nil {
+		t.Fatalf("AddRunDesc: %v", err)
+	}
+	data.AddBloomHash(0, TwigBloomHash([]byte("alpha")))
+
+	metaBuf := make([]byte, page.PageSize)
+	bloomBuf := make([]byte, page.PageSize)
+	if err := data.EncodeInto(metaBuf, 40, bloomBuf, 41); err != nil {
+		t.Fatalf("EncodeInto: %v", err)
+	}
+
+	if err := RewriteTwigMetaPageIDs(metaBuf, 90, 91); err != nil {
+		t.Fatalf("RewriteTwigMetaPageIDs: %v", err)
+	}
+	n := NewNodeView(metaBuf)
+	if n.PageID() != 90 {
+		t.Fatalf("rewritten pageID=%d want 90", n.PageID())
+	}
+	if !n.VerifyChecksum() {
+		t.Fatalf("rewritten TwigMeta checksum invalid")
+	}
+	v, err := ParseTwigMetaView(metaBuf)
+	if err != nil {
+		t.Fatalf("ParseTwigMetaView: %v", err)
+	}
+	if v.BloomPageID() != 91 {
+		t.Fatalf("rewritten bloomPageID=%d want 91", v.BloomPageID())
+	}
+	if got := v.Desc(0, 0); got != desc {
+		t.Fatalf("desc mutated: got %+v want %+v", got, desc)
+	}
+
+	// Reject zero IDs, bloom pages, and short buffers.
+	if err := RewriteTwigMetaPageIDs(metaBuf, 0, 91); err == nil {
+		t.Fatal("expected error for zero metaPageID")
+	}
+	if err := RewriteTwigMetaPageIDs(metaBuf, 90, 0); err == nil {
+		t.Fatal("expected error for zero bloomPageID")
+	}
+	if err := RewriteTwigMetaPageIDs(bloomBuf, 90, 91); err == nil {
+		t.Fatal("expected error for TwigBloom page")
+	}
+	if err := RewriteTwigMetaPageIDs(metaBuf[:16], 90, 91); err == nil {
+		t.Fatal("expected error for truncated buffer")
+	}
+}

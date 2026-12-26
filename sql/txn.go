@@ -3390,18 +3390,39 @@ var (
 )
 
 const (
-	sqlPatchDocSlabChunkBytes     = 64 << 10 // 64 KiB staging chunks
+	sqlPatchDocSlabMinBytes       = 4 << 10  // 4 KiB initial multi-row slab chunk
+	sqlPatchDocSlabChunkBytes     = 64 << 10 // 64 KiB max staging chunk
 	sqlPatchDocSlabDirectMinBytes = 8 << 10  // docs > 8 KiB allocate directly
 	sqlUpdateCurBufMaxRetainBytes = 1 << 20  // 1 MiB max retained GetInto scratch
 )
 
 // sqlPatchDocSlab packs patched or original document bytes across multi-row
-// DML statements into 64 KiB chunks with 3-index slicing (chunk[start:end:end])
-// so downstream appends can never overwrite adjacent rows. Documents larger
-// than 8 KiB allocate directly without disturbing the active chunk.
+// DML statements into progressive 4 KiB..64 KiB chunks with 3-index slicing
+// (chunk[start:end:end]) so downstream appends can never overwrite adjacent
+// rows. Batches of <= 2 rows and documents larger than 8 KiB allocate directly
+// without creating or disturbing slab chunks.
 type sqlPatchDocSlab struct {
-	chunk []byte
-	off   int
+	singleOnly bool
+	chunkCap   int
+	chunk      []byte
+	off        int
+}
+
+func newSQLPatchDocSlab(expectedRows int) sqlPatchDocSlab {
+	if expectedRows > 0 && expectedRows <= 2 {
+		return sqlPatchDocSlab{singleOnly: true}
+	}
+	if expectedRows <= 0 {
+		return sqlPatchDocSlab{}
+	}
+	capBytes := expectedRows * 256
+	if capBytes < sqlPatchDocSlabMinBytes {
+		capBytes = sqlPatchDocSlabMinBytes
+	}
+	if capBytes > sqlPatchDocSlabChunkBytes {
+		capBytes = sqlPatchDocSlabChunkBytes
+	}
+	return sqlPatchDocSlab{chunkCap: capBytes}
 }
 
 func (s *sqlPatchDocSlab) reset() {
@@ -3412,8 +3433,28 @@ func (s *sqlPatchDocSlab) reset() {
 	s.off = 0
 }
 
+func (s *sqlPatchDocSlab) nextChunkCap(minNeed int) int {
+	nextCap := s.chunkCap
+	if nextCap <= 0 {
+		nextCap = sqlPatchDocSlabMinBytes
+	} else if s.chunk != nil {
+		nextCap *= 2
+	}
+	if nextCap < sqlPatchDocSlabMinBytes {
+		nextCap = sqlPatchDocSlabMinBytes
+	}
+	for nextCap < minNeed && nextCap < sqlPatchDocSlabChunkBytes {
+		nextCap *= 2
+	}
+	if nextCap > sqlPatchDocSlabChunkBytes {
+		nextCap = sqlPatchDocSlabChunkBytes
+	}
+	s.chunkCap = nextCap
+	return nextCap
+}
+
 func (s *sqlPatchDocSlab) reserveDst(currentLen int) []byte {
-	if s == nil || currentLen > sqlPatchDocSlabDirectMinBytes {
+	if s == nil || s.singleOnly || currentLen > sqlPatchDocSlabDirectMinBytes {
 		return nil
 	}
 	minNeed := currentLen
@@ -3421,7 +3462,7 @@ func (s *sqlPatchDocSlab) reserveDst(currentLen int) []byte {
 		minNeed = 1
 	}
 	if s.chunk == nil || len(s.chunk)-s.off < minNeed {
-		s.chunk = make([]byte, sqlPatchDocSlabChunkBytes)
+		s.chunk = make([]byte, s.nextChunkCap(minNeed))
 		s.off = 0
 	}
 	return s.chunk[s.off:s.off:len(s.chunk)]
@@ -3440,11 +3481,20 @@ func (s *sqlPatchDocSlab) finish(dst, reencoded []byte) []byte {
 		s.off = end
 		return s.chunk[start:end:end]
 	}
-	// Roll to a fresh 64 KiB chunk only on true chunk-tail overflow for
-	// slab-sized documents; keep the active chunk intact when an independent
-	// non-slab allocation (e.g., generated-column Pass 1 when Pass 2 is a
-	// no-op) or an oversized (> 8 KiB) patched document returns an owned slice.
+	// Roll to a fresh chunk (doubling chunkCap up to 64 KiB) only on true
+	// chunk-tail overflow for slab-sized documents; keep the active chunk
+	// intact when an independent non-slab allocation (e.g., generated-column
+	// Pass 1 when Pass 2 is a no-op) or an oversized (> 8 KiB) patched
+	// document returns an owned slice.
 	if s.chunk != nil && len(reencoded) <= sqlPatchDocSlabDirectMinBytes && len(reencoded) > len(s.chunk)-s.off {
+		nextCap := s.chunkCap * 2
+		if nextCap < sqlPatchDocSlabMinBytes {
+			nextCap = sqlPatchDocSlabMinBytes
+		}
+		if nextCap > sqlPatchDocSlabChunkBytes {
+			nextCap = sqlPatchDocSlabChunkBytes
+		}
+		s.chunkCap = nextCap
 		s.chunk = nil
 		s.off = 0
 	}
@@ -3458,13 +3508,13 @@ func (s *sqlPatchDocSlab) copy(src []byte) []byte {
 		}
 		return []byte{}
 	}
-	if s == nil || len(src) > sqlPatchDocSlabDirectMinBytes {
+	if s == nil || s.singleOnly || len(src) > sqlPatchDocSlabDirectMinBytes {
 		cp := make([]byte, len(src))
 		copy(cp, src)
 		return cp
 	}
 	if s.chunk == nil || len(s.chunk)-s.off < len(src) {
-		s.chunk = make([]byte, sqlPatchDocSlabChunkBytes)
+		s.chunk = make([]byte, s.nextChunkCap(len(src)))
 		s.off = 0
 	}
 	start := s.off
@@ -3816,6 +3866,8 @@ func execUpdateInTx(
 					hasNarrowIntInc: hasNarrowIntInc,
 					hasChecks:       hasChecks,
 					incPaths:        incPaths,
+					stagePatchSlab:  newSQLPatchDocSlab(len(targetIDs)),
+					commitPatchSlab: newSQLPatchDocSlab(len(targetIDs)),
 				}
 				matched, sErr := tx.StageReadCommittedRebaseBatchIndexed(
 					stmt.Table,
@@ -4214,11 +4266,11 @@ func execUpdateInTx(
 	}
 	pending := make([]pendingTxUpdate, 0, len(ids))
 	needOriginal := hasConstraints || touchesPK || len(ids) > 1
-	usePatchSlab := format == collections.DocumentFormatTemplateV1 && col != nil && len(ids) > 1
+	usePatchSlab := format == collections.DocumentFormatTemplateV1 && col != nil && len(ids) > 2
+	origSlab := newSQLPatchDocSlab(len(ids))
+	patchSlab := newSQLPatchDocSlab(len(ids))
 	var (
 		curBuf         []byte
-		origSlab       sqlPatchDocSlab
-		patchSlab      sqlPatchDocSlab
 		mat            *collections.StoredDocumentJSONMaterializer
 		ownMat         bool
 		seenMatReplace uint64
@@ -4344,11 +4396,7 @@ func execUpdateInTx(
 		}
 		var original []byte
 		if needOriginal && (changed || hasConstraints) {
-			if len(ids) > 1 {
-				original = origSlab.copy(cur)
-			} else {
-				original = append([]byte(nil), cur...)
-			}
+			original = origSlab.copy(cur)
 		}
 		pending = append(pending, pendingTxUpdate{
 			id:          id,

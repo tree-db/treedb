@@ -137,7 +137,7 @@ func TestW10_4_PatchSlabIsolationOverflowAndRollbackCorrectness(t *testing.T) {
 		}
 		defer func() { _ = mat.Close() }()
 
-		var slab sqlPatchDocSlab
+		slab := newSQLPatchDocSlab(1024)
 		balCol, _ := rowSchemaColumnByName(schema, "balance")
 		noteCol, _ := rowSchemaColumnByName(schema, "note")
 
@@ -270,7 +270,7 @@ func TestW10_4_PatchSlabIsolationOverflowAndRollbackCorrectness(t *testing.T) {
 	})
 
 	t.Run("FinishRetainsChunkOnNonOverflowAndHardensZeroLen", func(t *testing.T) {
-		var slab sqlPatchDocSlab
+		slab := newSQLPatchDocSlab(1024)
 		dst := slab.reserveDst(128)
 		if dst == nil || slab.chunk == nil {
 			t.Fatal("expected active 64 KiB chunk")
@@ -426,6 +426,129 @@ func TestW10_4_PatchSlabIsolationOverflowAndRollbackCorrectness(t *testing.T) {
 			wantNote := fmt.Sprintf("updated-%d", i)
 			if gotBal != wantBal || gotDoubled != wantBal*2 || gotNote != wantNote {
 				t.Fatalf("gen_noop id=%d got=(%d,%d,%q) want=(%d,%d,%q)", i, gotBal, gotDoubled, gotNote, wantBal, wantBal*2, wantNote)
+			}
+		}
+	})
+
+	t.Run("ProgressiveSizingAndSmallBatchBypass", func(t *testing.T) {
+		// 1. Batches of <= 2 rows bypass slab completely (singleOnly) and allocate
+		//    exact-sized copies without pinning 64 KiB chunks.
+		for _, n := range []int{1, 2} {
+			s := newSQLPatchDocSlab(n)
+			if !s.singleOnly {
+				t.Fatalf("newSQLPatchDocSlab(%d).singleOnly = false, want true", n)
+			}
+			if dst := s.reserveDst(128); dst != nil {
+				t.Fatalf("newSQLPatchDocSlab(%d).reserveDst = non-nil (cap=%d), want nil", n, cap(dst))
+			}
+			cp := s.copy([]byte("exact-small"))
+			if string(cp) != "exact-small" || len(cp) != len("exact-small") || cap(cp) != len("exact-small") {
+				t.Fatalf("newSQLPatchDocSlab(%d).copy got len=%d cap=%d val=%q", n, len(cp), cap(cp), string(cp))
+			}
+			if s.chunk != nil {
+				t.Fatalf("newSQLPatchDocSlab(%d) unexpectedly allocated slab chunk", n)
+			}
+			// reset() preserves singleOnly.
+			s.reset()
+			if !s.singleOnly || s.reserveDst(128) != nil {
+				t.Fatalf("newSQLPatchDocSlab(%d) lost singleOnly after reset()", n)
+			}
+		}
+
+		// 2. Small multi-row batch (expectedRows=8) starts at 4 KiB (not 64 KiB)
+		//    and doubles up to 64 KiB cap across chunk rollovers.
+		s8 := newSQLPatchDocSlab(8)
+		if s8.singleOnly {
+			t.Fatal("newSQLPatchDocSlab(8) should not be singleOnly")
+		}
+		wantCaps := []int{4 << 10, 8 << 10, 16 << 10, 32 << 10, 64 << 10, 64 << 10}
+		for step, wantCap := range wantCaps {
+			dst := s8.reserveDst(128)
+			if dst == nil || cap(dst) != wantCap || len(s8.chunk) != wantCap {
+				t.Fatalf("step %d: got chunk cap=%d, want %d", step, cap(dst), wantCap)
+			}
+			// Fill chunk so next reserveDst forces a rollover.
+			s8.off = len(s8.chunk)
+		}
+
+		// 3. Zero-value slab starts at 4 KiB and bumps chunk to fit a 6 KiB doc (<= 8 KiB).
+		var zeroSlab sqlPatchDocSlab
+		if dst := zeroSlab.reserveDst(128); dst == nil || cap(dst) != sqlPatchDocSlabMinBytes {
+			t.Fatalf("zero-value slab initial cap=%d want %d", cap(dst), sqlPatchDocSlabMinBytes)
+		}
+		zeroSlab.off = len(zeroSlab.chunk) - 64
+		if dst := zeroSlab.reserveDst(6 << 10); dst == nil || cap(dst) != 8<<10 {
+			t.Fatalf("zero-value slab bump for 6 KiB doc cap=%d want %d", cap(dst), 8<<10)
+		}
+
+		// 4. Large batch (expectedRows=1024) starts immediately at 64 KiB and
+		//    reset() drops chunk/off while preserving chunkCap hint.
+		s1024 := newSQLPatchDocSlab(1024)
+		if dst := s1024.reserveDst(128); dst == nil || cap(dst) != sqlPatchDocSlabChunkBytes {
+			t.Fatalf("newSQLPatchDocSlab(1024) initial cap=%d want %d", cap(dst), sqlPatchDocSlabChunkBytes)
+		}
+		s1024.reset()
+		if s1024.chunk != nil || s1024.off != 0 || s1024.chunkCap != sqlPatchDocSlabChunkBytes {
+			t.Fatalf("s1024.reset() chunkNil=%v off=%d chunkCap=%d", s1024.chunk == nil, s1024.off, s1024.chunkCap)
+		}
+
+		// 5. End-to-end 2-row REPEATABLE READ UPDATE and 2-row RC delta rebase
+		//    with commit-time conflict both work cleanly with zero slab pinning.
+		if _, err := db.ExecContext(ctx, `CREATE TABLE w10_4_small2 (id BIGINT PRIMARY KEY, balance BIGINT NOT NULL, note TEXT)`); err != nil {
+			t.Fatalf("CREATE TABLE w10_4_small2: %v", err)
+		}
+		if _, err := db.ExecContext(ctx, `INSERT INTO w10_4_small2 (id, balance, note) VALUES (1, 100, 'a'), (2, 200, 'b')`); err != nil {
+			t.Fatalf("INSERT w10_4_small2: %v", err)
+		}
+		txRR, err := db.BeginTx(ctx, &stdsql.TxOptions{Isolation: stdsql.LevelRepeatableRead})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := txRR.ExecContext(ctx, w10_4_buildUpdateFromValuesSQL("w10_4_small2", []int{1, 2}, []int64{10, 20})); err != nil {
+			_ = txRR.Rollback()
+			t.Fatalf("2-row RR UPDATE: %v", err)
+		}
+		if err := txRR.Commit(); err != nil {
+			t.Fatalf("2-row RR Commit: %v", err)
+		}
+
+		q2 := w10_4_buildUpdateFromValuesSQL("w10_4_small2", []int{1, 2}, []int64{5, 7})
+		txRC1, err := db.BeginTx(ctx, &stdsql.TxOptions{Isolation: stdsql.LevelReadCommitted})
+		if err != nil {
+			t.Fatal(err)
+		}
+		txRC2, err := db.BeginTx(ctx, &stdsql.TxOptions{Isolation: stdsql.LevelReadCommitted})
+		if err != nil {
+			_ = txRC1.Rollback()
+			t.Fatal(err)
+		}
+		if _, err := txRC1.ExecContext(ctx, q2); err != nil {
+			_ = txRC1.Rollback()
+			_ = txRC2.Rollback()
+			t.Fatalf("2-row RC1 UPDATE: %v", err)
+		}
+		if _, err := txRC2.ExecContext(ctx, q2); err != nil {
+			_ = txRC1.Rollback()
+			_ = txRC2.Rollback()
+			t.Fatalf("2-row RC2 UPDATE: %v", err)
+		}
+		if err := txRC1.Commit(); err != nil {
+			_ = txRC2.Rollback()
+			t.Fatalf("2-row RC1 Commit: %v", err)
+		}
+		if err := txRC2.Commit(); err != nil {
+			t.Fatalf("2-row RC2 Commit: %v", err)
+		}
+		for _, tc := range []struct {
+			id   int
+			want int64
+		}{{1, 120}, {2, 234}} {
+			var got int64
+			if err := db.QueryRowContext(ctx, `SELECT balance FROM w10_4_small2 WHERE id = $1`, tc.id).Scan(&got); err != nil {
+				t.Fatalf("SELECT w10_4_small2 id=%d: %v", tc.id, err)
+			}
+			if got != tc.want {
+				t.Fatalf("w10_4_small2 id=%d balance=%d want %d", tc.id, got, tc.want)
 			}
 		}
 	})

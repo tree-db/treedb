@@ -1468,60 +1468,69 @@ func (f *File) groupedFrameCacheAllowsRaw(rawLen int) bool {
 const (
 	fileReadCacheDirtyBit    uint32 = 1 << 0
 	fileReadCacheDetachedBit uint32 = 1 << 1
+	fileReadCacheLockBit     uint32 = 1 << 2
 )
 
+var (
+	readCacheMarkHookForTest  atomic.Pointer[func()]
+	readCacheClearHookForTest atomic.Pointer[func()]
+)
+
+func (f *File) lockReadCacheState() uint32 {
+	for spins := 0; ; spins++ {
+		cur := f.readCacheState.Load()
+		if cur&fileReadCacheLockBit == 0 {
+			if f.readCacheState.CompareAndSwap(cur, cur|fileReadCacheLockBit) {
+				return cur
+			}
+		}
+		if spins&7 == 7 {
+			runtime.Gosched()
+		}
+	}
+}
+
 func (f *File) markReadCacheDirty() {
-	if f == nil {
+	if f == nil || f.readCacheState.Load()&(fileReadCacheDirtyBit|fileReadCacheDetachedBit) != 0 {
 		return
 	}
-	for {
-		cur := f.readCacheState.Load()
-		if cur&(fileReadCacheDirtyBit|fileReadCacheDetachedBit) != 0 {
-			return
-		}
-		if f.readCacheState.CompareAndSwap(cur, cur|fileReadCacheDirtyBit) {
-			if f.manager != nil {
-				f.manager.dirtyReadCacheFiles.Add(1)
-			}
-			return
-		}
+	cur := f.lockReadCacheState()
+	next := cur
+	if hook := readCacheMarkHookForTest.Load(); hook != nil && *hook != nil {
+		(*hook)()
 	}
+	if cur&(fileReadCacheDirtyBit|fileReadCacheDetachedBit) == 0 && f.manager != nil {
+		f.manager.dirtyReadCacheFiles.Add(1)
+		next = cur | fileReadCacheDirtyBit
+	}
+	f.readCacheState.Store(next)
 }
 
 func (f *File) clearReadCacheDirty() {
-	if f == nil {
+	if f == nil || f.readCacheState.Load()&(fileReadCacheDirtyBit|fileReadCacheLockBit) == 0 {
 		return
 	}
-	for {
-		cur := f.readCacheState.Load()
-		if cur&fileReadCacheDirtyBit == 0 {
-			return
-		}
-		if f.readCacheState.CompareAndSwap(cur, cur&^fileReadCacheDirtyBit) {
-			if cur&fileReadCacheDetachedBit == 0 && f.manager != nil {
-				f.manager.dirtyReadCacheFiles.Add(-1)
-			}
-			return
-		}
+	cur := f.lockReadCacheState()
+	next := cur &^ fileReadCacheDirtyBit
+	if hook := readCacheClearHookForTest.Load(); hook != nil && *hook != nil {
+		(*hook)()
 	}
+	if cur&fileReadCacheDirtyBit != 0 && cur&fileReadCacheDetachedBit == 0 && f.manager != nil {
+		f.manager.dirtyReadCacheFiles.Add(-1)
+	}
+	f.readCacheState.Store(next)
 }
 
 func (f *File) detachReadCacheTracking() {
-	if f == nil {
+	if f == nil || f.readCacheState.Load()&fileReadCacheDetachedBit != 0 {
 		return
 	}
-	for {
-		cur := f.readCacheState.Load()
-		if cur&fileReadCacheDetachedBit != 0 {
-			return
-		}
-		if f.readCacheState.CompareAndSwap(cur, (cur&^fileReadCacheDirtyBit)|fileReadCacheDetachedBit) {
-			if cur&fileReadCacheDirtyBit != 0 && f.manager != nil {
-				f.manager.dirtyReadCacheFiles.Add(-1)
-			}
-			return
-		}
+	cur := f.lockReadCacheState()
+	next := (cur &^ fileReadCacheDirtyBit) | fileReadCacheDetachedBit
+	if cur&fileReadCacheDirtyBit != 0 && cur&fileReadCacheDetachedBit == 0 && f.manager != nil {
+		f.manager.dirtyReadCacheFiles.Add(-1)
 	}
+	f.readCacheState.Store(next)
 }
 
 func (f *File) hasRetainedReadCaches() bool {

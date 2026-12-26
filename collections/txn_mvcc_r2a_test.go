@@ -313,10 +313,10 @@ func TestTxnLockKeyFastPath_SynchronizesWithInFlightCommit(t *testing.T) {
 
 			entered := make(chan struct{})
 			release := make(chan struct{})
-			writer.beforeNativeCommit = func() {
+			writer.setBeforeNativeCommit(func() {
 				close(entered)
 				<-release
-			}
+			})
 
 			writerDone := make(chan error, 1)
 			go func() {

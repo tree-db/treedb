@@ -463,7 +463,7 @@ func TestW8_TxnPooledReadViewLifecycleAndRace(t *testing.T) {
 			t.Fatalf("tx.Get c2: %v", err)
 		}
 		tx.mu.Lock()
-		if !tx.collections["c1"].view.pooled || !tx.collections["c2"].view.pooled {
+		if !tx.collectionState("c1").view.pooled || !tx.collectionState("c2").view.pooled {
 			tx.mu.Unlock()
 			t.Fatalf("expected pooled CollectionReadView in native transaction")
 		}
@@ -535,7 +535,7 @@ func TestW8_TxnPooledReadViewLifecycleAndRace(t *testing.T) {
 			t.Fatalf("RefreshSnapshot new cut: %v", err)
 		}
 		txCommit.mu.Lock()
-		if !txCommit.collections["c1"].view.pooled {
+		if !txCommit.collectionState("c1").view.pooled {
 			txCommit.mu.Unlock()
 			t.Fatalf("expected pooled CollectionReadView after RefreshSnapshot")
 		}
@@ -580,7 +580,7 @@ func TestW8_TxnPooledReadViewLifecycleAndRace(t *testing.T) {
 			t.Fatalf("legacy tx.Get: %v", err)
 		}
 		tx.mu.Lock()
-		if tx.collections["legacy_items"].view.pooled {
+		if tx.collectionState("legacy_items").view.pooled {
 			tx.mu.Unlock()
 			t.Fatalf("expected legacy view.pooled == false")
 		}
@@ -778,8 +778,8 @@ func TestW8_TxnReplaceBatchParityAndRollback(t *testing.T) {
 		// Compare reads, writes, and snapBaseline maps identically!
 		txB.mu.Lock()
 		txL.mu.Lock()
-		stB := txB.collections["items"]
-		stL := txL.collections["items"]
+		stB := txB.collectionState("items")
+		stL := txL.collectionState("items")
 		if len(stB.reads) != len(stL.reads) {
 			t.Fatalf("reads len mismatch: batch=%d loop=%d", len(stB.reads), len(stL.reads))
 		}
@@ -855,7 +855,7 @@ func TestW8_TxnReplaceBatchParityAndRollback(t *testing.T) {
 			t.Fatalf("LockKeysForReadCommittedRefreshBatch: len=%d anyRefreshed=%v err=%v", len(entries), anyRefreshed, err)
 		}
 		tx.mu.Lock()
-		st := tx.collections["items"]
+		st := tx.collectionState("items")
 		if len(st.lockedReadCache) < 1 {
 			tx.mu.Unlock()
 			t.Fatalf("expected at least 1 lockedReadCache entry from RC refresh, got %d", len(st.lockedReadCache))
@@ -1015,7 +1015,7 @@ func TestW8_TxnReplaceBatchParityAndRollback(t *testing.T) {
 			t.Fatalf("expected ErrCollectionNotFound, got n=%d err=%v", n, err)
 		}
 		tx.mu.Lock()
-		if st := tx.collections["items"]; st != nil && (len(st.writes) != 0 || len(st.reads) != 0 || len(st.snapBaseline) != 0) {
+		if st := tx.collectionState("items"); st != nil && (len(st.writes) != 0 || len(st.reads) != 0 || len(st.snapBaseline) != 0) {
 			tx.mu.Unlock()
 			t.Fatalf("validation failure mutated state: writes=%d reads=%d base=%d", len(st.writes), len(st.reads), len(st.snapBaseline))
 		}

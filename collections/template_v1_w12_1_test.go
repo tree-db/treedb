@@ -814,11 +814,11 @@ func TestW12_1_RebaseAttemptReleaseBeforeWriteReplay(t *testing.T) {
 		// Verify right before ntx.Commit() (after Step 4 write replay) that
 		// releaseFn ALREADY closed commitMat (dropping its COW external leases
 		// and external bytes before write replay!) while cleanupFn has not run yet.
-		tx1.beforeNativeCommit = func() {
+		tx1.setBeforeNativeCommit(func() {
 			releaseBeforeCmt.Store(releaseCalls.Load())
 			cleanupBeforeCmt.Store(cleanupCalls.Load())
 			matNilBeforeCmt.Store(commitMat == nil)
-		}
+		})
 
 		if err := tx1.Commit(ctx); err != nil {
 			t.Fatalf("tx1.Commit: %v", err)
@@ -1209,7 +1209,7 @@ func TestW12_1_RebaseAttemptReleaseBeforeWriteReplay(t *testing.T) {
 		// Register a Watch inside attempt 1's beforeNativeCommit to force
 		// retryForOldDoc (attempt 2), verifying releaseFn ran before write replay
 		// on BOTH attempts.
-		tx1.beforeNativeCommit = func() {
+		tx1.setBeforeNativeCommit(func() {
 			n := attemptHooks.Add(1)
 			if commitMat != nil {
 				t.Errorf("attempt %d: commitMat still open in beforeNativeCommit", n)
@@ -1223,7 +1223,7 @@ func TestW12_1_RebaseAttemptReleaseBeforeWriteReplay(t *testing.T) {
 					FullDocument: "updateLookup",
 				})
 			}
-		}
+		})
 
 		if err := tx1.Commit(ctx); err != nil {
 			if watchStream != nil {

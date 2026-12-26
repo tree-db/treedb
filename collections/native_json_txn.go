@@ -129,6 +129,7 @@ type nativeJSONTxnBinding struct {
 	validationCharge        uint64
 	resolvedFinal           nativeJSONResolvedFinalRows
 	templates               templateV1Resolver
+	templateResolverStorage nativeTemplateResolver
 	templateRecords         []templateV1Record
 	templateLearned         []templateV1LearnedTemplate
 	allowSourceImport       bool

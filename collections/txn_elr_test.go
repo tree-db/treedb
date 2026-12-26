@@ -1239,11 +1239,11 @@ func TestTxnELR_PreservesAmbiguousAndAcceptedCommitErrorsOnCancel(t *testing.T) 
 				_ = tx2.closeWithoutELRWait()
 				t.Fatalf("tx2 replace: %v", err)
 			}
-			tx2.testCommitWriteErr = tc.commitErr
+			tx2.setTestCommitWriteErr(tc.commitErr)
 			waitEntered := make(chan struct{})
-			tx2.testBeforeELRWait = func() {
+			tx2.setTestBeforeELRWait(func() {
 				close(waitEntered)
-			}
+			})
 
 			cctx, cancel := context.WithCancel(ctx)
 			defer cancel()

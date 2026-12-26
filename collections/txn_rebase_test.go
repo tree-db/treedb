@@ -594,7 +594,7 @@ func TestTxnStageReadCommittedRebaseSavepointAndDelete(t *testing.T) {
 		}
 
 		elrWaitEntered := make(chan struct{})
-		tx2.testBeforeELRWait = func() { close(elrWaitEntered) }
+		tx2.setTestBeforeELRWait(func() { close(elrWaitEntered) })
 
 		tx2Done := make(chan error, 1)
 		go func() { tx2Done <- tx2.Commit(ctx) }()

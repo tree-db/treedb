@@ -144,8 +144,8 @@ func TestW7_1383_LockKeysForReadCommittedRefreshBatch_ParityAndAllocs(t *testing
 		t.Fatalf("expected txSingle.HasRowLocks() == true")
 	}
 	txSingle.mu.Lock()
-	singleReadsLen := len(txSingle.collections["items"].reads)
-	singleBaseLen := len(txSingle.collections["items"].snapBaseline)
+	singleReadsLen := len(txSingle.collectionState("items").reads)
+	singleBaseLen := len(txSingle.collectionState("items").snapBaseline)
 	txSingle.mu.Unlock()
 	if err := txSingle.Abort(); err != nil {
 		t.Fatalf("txSingle.Abort: %v", err)
@@ -175,8 +175,8 @@ func TestW7_1383_LockKeysForReadCommittedRefreshBatch_ParityAndAllocs(t *testing
 		}
 	}
 	txBatch.mu.Lock()
-	batchReadsLen := len(txBatch.collections["items"].reads)
-	batchBaseLen := len(txBatch.collections["items"].snapBaseline)
+	batchReadsLen := len(txBatch.collectionState("items").reads)
+	batchBaseLen := len(txBatch.collectionState("items").snapBaseline)
 	txBatch.mu.Unlock()
 	if batchReadsLen != singleReadsLen || batchBaseLen != singleBaseLen {
 		t.Fatalf("reads/baseline parity mismatch: batch=(%d,%d) single=(%d,%d)", batchReadsLen, batchBaseLen, singleReadsLen, singleBaseLen)
@@ -436,7 +436,7 @@ func TestW7_1383_LockKeysForReadCommittedRefreshBatch_ContentionNoWaitSkipLocked
 		t.Fatalf("expected ids[2] released by RestoreRowLockBatch")
 	}
 	readerDel.mu.Lock()
-	delBase, delBaseOK := readerDel.collections["items"].snapBaseline[string(ids[3])]
+	delBase, delBaseOK := readerDel.collectionState("items").snapBaseline[string(ids[3])]
 	readerDel.mu.Unlock()
 	if !delBaseOK || delBase.existed {
 		t.Fatalf("expected refreshed non-existence snapBaseline for deleted ids[3] to remain intact after RestoreRowLockBatch, got ok=%v base=%+v", delBaseOK, delBase)
@@ -545,7 +545,7 @@ func TestW7_1383_TxnCollectionStatePool_IsolationAndOversizedDrop(t *testing.T) 
 		t.Fatalf("txShared.GetInto: %v", err)
 	}
 	txShared.mu.Lock()
-	gotCol := txShared.collections["accounts"].col
+	gotCol := txShared.collectionState("accounts").col
 	txShared.mu.Unlock()
 	if gotCol != sharedCol {
 		t.Fatalf("expected ensureCollectionLocked to use OpenCollectionShared handle (%p), got %p", sharedCol, gotCol)
@@ -667,7 +667,7 @@ func TestW7_1383_TxnCollectionStatePool_IsolationAndOversizedDrop(t *testing.T) 
 		t.Fatalf("txBigHint.Insert: %v", err)
 	}
 	txBigHint.mu.Lock()
-	stBigHint := txBigHint.collections["accounts"]
+	stBigHint := txBigHint.collectionState("accounts")
 	if stBigHint.oversizedMaps&txnStateOversizedWrites == 0 {
 		txBigHint.mu.Unlock()
 		t.Fatalf("expected ReserveStagedWrites > %d to mark txnStateOversizedWrites", txnCollectionStatePoolMaxMapLen)
@@ -716,7 +716,7 @@ func TestW7_1383_TxnCollectionStatePool_IsolationAndOversizedDrop(t *testing.T) 
 		}
 		txRC.RecordLockedReadDoc("accounts", targetID, raw)
 		txRC.mu.Lock()
-		stRC := txRC.collections["accounts"]
+		stRC := txRC.collectionState("accounts")
 		if stRC.scanned || stRC.stagedCreated || stRC.stagedDropped || stRC.schemaAltered || stRC.indexAltered || !stRC.existedInSnap {
 			txRC.mu.Unlock()
 			t.Fatalf("iter %d cross-tx flag bleed on pooled state: %+v", iter, stRC)

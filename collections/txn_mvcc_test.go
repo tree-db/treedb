@@ -1819,9 +1819,9 @@ func TestCollectionTxn_NativeTrackReadSetReadOnlyCollectionAtomicValidation(t *t
 		}
 
 		var hookErr error
-		tx.beforeNativeCommit = func() {
+		tx.setBeforeNativeCommit(func() {
 			_, hookErr = colA.Replace([]byte("a1"), []byte(`{"v":2}`))
-		}
+		})
 
 		err = tx.Commit(context.Background())
 		if hookErr != nil {
@@ -1856,9 +1856,9 @@ func TestCollectionTxn_NativeTrackReadSetReadOnlyCollectionAtomicValidation(t *t
 		}
 
 		var hookErr error
-		tx.beforeNativeCommit = func() {
+		tx.setBeforeNativeCommit(func() {
 			_, hookErr = colA.Insert([]byte("a_missing"), []byte(`{"v":99}`))
-		}
+		})
 
 		err = tx.Commit(context.Background())
 		if hookErr != nil {

@@ -162,7 +162,7 @@ func TestW10_3_KeyVerUint64SlabNoPinAndConcurrentConflictRace(t *testing.T) {
 	}
 	var slabStart, slabEnd uintptr
 	writer.mu.Lock()
-	for _, w := range writer.collections["slab_w10_3"].writes {
+	for _, w := range writer.collectionState("slab_w10_3").writes {
 		ptr := uintptr(unsafe.Pointer(unsafe.SliceData(w.docID)))
 		end := ptr + uintptr(len(w.docID))
 		if slabStart == 0 || ptr < slabStart {
@@ -352,7 +352,7 @@ func TestW10_3_RecordLockedReadDocZeroAllocAndIsolation(t *testing.T) {
 
 	// Verify every cached key & doc is intact (including across chunk rollover & long key).
 	tx.mu.Lock()
-	st := tx.collections["lrc_w10_3"]
+	st := tx.collectionState("lrc_w10_3")
 	if len(st.lockedReadCache) != len(ids) {
 		tx.mu.Unlock()
 		t.Fatalf("lockedReadCache len = %d, want %d", len(st.lockedReadCache), len(ids))
@@ -461,7 +461,7 @@ func TestW10_3_StageReadCommittedRebaseBatchIndexedSemantics(t *testing.T) {
 		}
 		// Verify zero entries in st.rebases map (all stored inline on txnStagedWrite).
 		tx1.mu.Lock()
-		st1 := tx1.collections["rb_w10_3"]
+		st1 := tx1.collectionState("rb_w10_3")
 		if len(st1.rebases) != 0 || st1.indexedRebaseCount != nRows {
 			tx1.mu.Unlock()
 			_ = tx1.Abort()
@@ -557,7 +557,7 @@ func TestW10_3_StageReadCommittedRebaseBatchIndexedSemantics(t *testing.T) {
 			t.Fatalf("Delete overwrite: %v", err)
 		}
 		tx.mu.Lock()
-		if got := tx.collections["rb_w10_3"].indexedRebaseCount; got != 2 {
+		if got := tx.collectionState("rb_w10_3").indexedRebaseCount; got != 2 {
 			tx.mu.Unlock()
 			_ = tx.Abort()
 			t.Fatalf("indexedRebaseCount after overwrite = %d, want 2", got)
@@ -1164,16 +1164,14 @@ func TestW10_3_RebaseWatchStartedBeforeChangeStreamLockPreservesLivePreImage(t *
 		watchErr    error
 		hookCalls   atomic.Int32
 	)
-	tx1.mu.Lock()
-	tx1.beforeNativeCommit = func() {
+	tx1.setBeforeNativeCommit(func() {
 		if hookCalls.Add(1) == 1 {
 			watchStream, watchErr = mgr.Watch(ctx, WatchOptions{
 				Collection:   "cs_race_w10_3",
 				FullDocument: "updateLookup",
 			})
 		}
-	}
-	tx1.mu.Unlock()
+	})
 
 	if err := tx1.Commit(ctx); err != nil {
 		if watchStream != nil {
@@ -1257,16 +1255,14 @@ func TestW10_3_RebaseWatchStartedBeforeChangeStreamLockPreservesLivePreImage(t *
 		watchErr2    error
 		hookCalls2   atomic.Int32
 	)
-	tx3.mu.Lock()
-	tx3.beforeNativeCommit = func() {
+	tx3.setBeforeNativeCommit(func() {
 		if hookCalls2.Add(1) == 1 {
 			watchStream2, watchErr2 = mgr.Watch(ctx, WatchOptions{
 				Collection:   "cs_race_w10_3",
 				FullDocument: "updateLookup",
 			})
 		}
-	}
-	tx3.mu.Unlock()
+	})
 
 	if err := tx3.Commit(ctx); err != nil {
 		if watchStream2 != nil {

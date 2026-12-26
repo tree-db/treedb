@@ -284,7 +284,7 @@ func TestW9_1435_StageReadCommittedRebaseBatchReadOnly_Parity(t *testing.T) {
 			// Verify acct-002 chained with non-readOnly retained readOnlyCallback == false,
 			// while acct-004 chained with readOnly has readOnlyCallback == true.
 			tx.mu.Lock()
-			st := tx.collections["accounts"]
+			st := tx.collectionState("accounts")
 			if st.writes["acct-002"].readOnlyCallback {
 				tx.mu.Unlock()
 				t.Fatal("acct-002 chained with non-readOnly must have readOnlyCallback == false")
@@ -543,7 +543,7 @@ func TestW9_1435_StageReadCommittedRebaseBatchReadOnly_NonAliasingSlabs(t *testi
 	// Verify EVERY row's rebaseInput, priorDocument, snapBaseline.doc, and document
 	// were NEVER corrupted by subsequent rows overwriting readScratch!
 	tx.mu.Lock()
-	st := tx.collections["accounts"]
+	st := tx.collectionState("accounts")
 	for i, id := range ids {
 		k := string(id)
 		w, ok := st.writes[k]
@@ -646,7 +646,7 @@ func TestW9_1435_ResolveRebaseAtCommitLocked_LiveDocBufAndZeroClone(t *testing.T
 	}
 
 	tx.mu.Lock()
-	st := tx.collections["accounts"]
+	st := tx.collectionState("accounts")
 	liveDocBuf := make([]byte, 0, 256)
 	outcomes := make([]txnRebaseOutcome, 4)
 	wantLive := make([][]byte, 4)
@@ -1037,7 +1037,7 @@ func BenchmarkW9_5_ResolveRebaseAtCommitReadOnly(b *testing.B) {
 		}
 		tx.mu.Lock()
 		defer tx.mu.Unlock()
-		st := tx.collections["accounts"]
+		st := tx.collectionState("accounts")
 		k := string(id)
 		fn := st.rebases[k]
 
@@ -1065,7 +1065,7 @@ func BenchmarkW9_5_ResolveRebaseAtCommitReadOnly(b *testing.B) {
 		}
 		tx.mu.Lock()
 		defer tx.mu.Unlock()
-		st := tx.collections["accounts"]
+		st := tx.collectionState("accounts")
 		k := string(id)
 		fn := st.rebases[k]
 

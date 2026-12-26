@@ -431,7 +431,7 @@ func TestTxnGroupCommit_ConcurrentDisjointDurable64(t *testing.T) {
 				errCh <- fmt.Errorf("begin g=%d: %w", g, err)
 				return
 			}
-			tx.beforeNativeBegin = func() {
+			tx.setBeforeNativeBegin(func() {
 				cur := inFlightNative.Add(1)
 				for {
 					prev := maxOverlap.Load()
@@ -441,10 +441,10 @@ func TestTxnGroupCommit_ConcurrentDisjointDurable64(t *testing.T) {
 				}
 				// Brief yield so concurrent disjoint native commits overlap.
 				runtime.Gosched()
-			}
-			tx.beforeNativeCommit = func() {
+			})
+			tx.setBeforeNativeCommit(func() {
 				inFlightNative.Add(-1)
-			}
+			})
 			if _, err := tx.Insert("gc_conc64_rows", id, doc); err != nil {
 				_ = tx.Abort()
 				errCh <- fmt.Errorf("insert g=%d: %w", g, err)

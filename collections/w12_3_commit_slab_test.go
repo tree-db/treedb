@@ -261,9 +261,9 @@ func TestW12_3_CommitNativeHooksAndMultiReplaceNoAliasing(t *testing.T) {
 		_ = panicTx.Abort()
 		t.Fatalf("panicTx Replace: ok=%v err=%v", ok, err)
 	}
-	panicTx.testWrapNativeCore = func(inner backenddb.NativeConditionalTxn) backenddb.NativeConditionalTxn {
+	panicTx.setTestWrapNativeCore(func(inner backenddb.NativeConditionalTxn) backenddb.NativeConditionalTxn {
 		return &w12_3_panicCommitCore{NativeConditionalTxn: inner, panicAfterBeforeLogical: true}
-	}
+	})
 	var recovered any
 	func() {
 		defer func() {

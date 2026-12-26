@@ -1454,6 +1454,25 @@ func (f *File) groupedFrameCacheAllowsRaw(rawLen int) bool {
 	return maxBytes <= 0 || int64(rawLen) <= maxBytes
 }
 
+func (f *File) hasRetainedReadCaches() bool {
+	if f == nil {
+		return false
+	}
+	if f.groupedFrameCache.Load() != nil || f.cacheStart.Load() > 0 {
+		return true
+	}
+	f.cacheMu.Lock()
+	hasPrefix := f.cacheRaw != nil || (f.cacheStart.Load() >= 0 && f.cacheK > 0)
+	f.cacheMu.Unlock()
+	if hasPrefix {
+		return true
+	}
+	f.scratchMu.Lock()
+	has := f.decodeScratch != nil || len(f.decodeScratchSpare) > 0
+	f.scratchMu.Unlock()
+	return has
+}
+
 func (f *File) dropReadCaches() {
 	if f == nil {
 		return
@@ -3307,17 +3326,42 @@ func (m *Manager) detachSharedGroupedFrameBudget() {
 	owner.groupedFramePeersMu.Unlock()
 }
 
+// HasRetainedReadCaches reports whether any segment tracked by m retains
+// decoded grouped-frame cache entries, single-frame prefix cache state, or
+// per-file decode scratch buffers.
+func (m *Manager) HasRetainedReadCaches() bool {
+	if m == nil || m.closingAtomic.Load() {
+		return false
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if m.closing {
+		return false
+	}
+	for _, f := range m.files {
+		if f.hasRetainedReadCaches() {
+			return true
+		}
+	}
+	return false
+}
+
 // ClearGroupedFrameCache drops all decoded grouped-frame cache entries and
 // per-file decode scratch buffers across every segment tracked by m.
 func (m *Manager) ClearGroupedFrameCache() {
-	if m == nil {
+	if m == nil || m.closingAtomic.Load() {
 		return
 	}
+	var files []*File
 	m.mu.RLock()
-	files := make([]*File, 0, len(m.files))
-	for _, f := range m.files {
-		if f != nil {
-			files = append(files, f)
+	if !m.closing {
+		for _, f := range m.files {
+			if f.hasRetainedReadCaches() {
+				if files == nil {
+					files = make([]*File, 0, len(m.files))
+				}
+				files = append(files, f)
+			}
 		}
 	}
 	m.mu.RUnlock()

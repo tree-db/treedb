@@ -208,6 +208,10 @@ type DB struct {
 	postValueLogGCHookMu sync.Mutex
 	postValueLogGCHook   func() error
 
+	readCacheHooksMu         sync.RWMutex
+	readCachePurgeHook       func()
+	readCacheHasRetainedHook func() bool
+
 	// idx is the current index generation (pager + MVCC lifecycle state).
 	idx atomic.Pointer[indexGen]
 
@@ -4620,6 +4624,7 @@ func (db *DB) closeAfterHooks() (outcome, cleanup error) {
 	// admission gate: stable root publication must never run while it is held.
 	db.maintenanceMu.Lock()
 	db.closing.Store(true)
+	db.SetReadCacheHooks(nil, nil)
 	db.drainOneShotReadCache()
 	db.mvccAdmission.Close()
 	db.maintenanceMu.Unlock()
@@ -7010,6 +7015,31 @@ func (db *DB) SetValueLogSegmentRetiredHook(fn func(fileID uint32)) {
 		return
 	}
 	vm.SetOnSegmentRetired(fn)
+}
+
+// SetReadCacheHooks registers optional callbacks invoked by PurgeReadCaches
+// and HasRetainedReadCaches when an upper cached layer owns an attached
+// value-log reader for this backend. Callbacks run outside backend db mutexes
+// and must be cleared before tearing down the attached layer.
+func (db *DB) SetReadCacheHooks(purge func(), hasRetained func() bool) {
+	if db == nil {
+		return
+	}
+	db.readCacheHooksMu.Lock()
+	db.readCachePurgeHook = purge
+	db.readCacheHasRetainedHook = hasRetained
+	db.readCacheHooksMu.Unlock()
+}
+
+func (db *DB) readCacheHooksSnapshot() (purge func(), hasRetained func() bool) {
+	if db == nil {
+		return nil, nil
+	}
+	db.readCacheHooksMu.RLock()
+	purge = db.readCachePurgeHook
+	hasRetained = db.readCacheHasRetainedHook
+	db.readCacheHooksMu.RUnlock()
+	return purge, hasRetained
 }
 
 // SetZipperParallelMergePressureSource installs an optional pressure signal for

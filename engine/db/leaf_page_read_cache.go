@@ -2392,8 +2392,12 @@ func (c *leafPageReadCache) retireLeafPtrs(ptrs []page.LeafLogPtr) uint64 {
 	return evicted
 }
 
+func (c *leafPageReadCache) hasRetainedBacking() bool {
+	return c != nil && (c.entries.Load() != 0 || c.backingBytes.Load() != 0 || c.slabAllocatedBytes.Load() != 0)
+}
+
 func (c *leafPageReadCache) clearAndReleaseBacking() uint64 {
-	if c == nil || c.capacity <= 0 || c.bucketCount <= 0 {
+	if c == nil || c.capacity <= 0 || c.bucketCount <= 0 || !c.hasRetainedBacking() {
 		return 0
 	}
 	tbl := c.table.Load()
@@ -2402,6 +2406,9 @@ func (c *leafPageReadCache) clearAndReleaseBacking() uint64 {
 	}
 	c.clearMu.Lock()
 	defer c.clearMu.Unlock()
+	if !c.hasRetainedBacking() {
+		return 0
+	}
 
 	var evicted uint64
 	for s := 0; s < leafPageReadCacheSlabShards; s++ {
@@ -2512,6 +2519,50 @@ func (db *DB) clearLeafPageReadCacheBacking() {
 		return
 	}
 	db.leafPageReadCache.clearAndReleaseBacking()
+}
+
+// HasRetainedReadCaches reports whether this database or any attached cached
+// value-log reader currently retains outer-leaf page read-cache backing slabs
+// or decoded value-log grouped-frame / scratch buffers.
+func (db *DB) HasRetainedReadCaches() bool {
+	if db == nil || db.closing.Load() {
+		return false
+	}
+	if db.leafPageReadCache.hasRetainedBacking() {
+		return true
+	}
+	db.mu.RLock()
+	vm := db.valueLogManager
+	db.mu.RUnlock()
+	if vm != nil && vm.HasRetainedReadCaches() {
+		return true
+	}
+	_, hasHook := db.readCacheHooksSnapshot()
+	if hasHook != nil && hasHook() {
+		return true
+	}
+	return false
+}
+
+// PurgeReadCaches releases all unpinned outer-leaf page read-cache backing
+// slabs and decoded value-log grouped-frame / scratch caches across this
+// database and any attached cached value-log reader while keeping the database
+// open for serving.
+func (db *DB) PurgeReadCaches() {
+	if db == nil || db.closing.Load() {
+		return
+	}
+	db.clearLeafPageReadCacheBacking()
+	db.mu.RLock()
+	vm := db.valueLogManager
+	db.mu.RUnlock()
+	if vm != nil {
+		vm.ClearGroupedFrameCache()
+	}
+	purgeHook, _ := db.readCacheHooksSnapshot()
+	if purgeHook != nil {
+		purgeHook()
+	}
 }
 
 func (r *cachedLeafPageReader) ReadUnsafe(ptr page.ValuePtr) ([]byte, error) {

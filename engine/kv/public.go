@@ -1244,6 +1244,7 @@ func openValidatedWithCacheRole(opts Options, backendOnly bool) (*DB, error) {
 	backend.SetValueLogSegmentRetiredHook(func(fileID uint32) {
 		cached.NotifyRetiredValueLogSegment(fileID)
 	})
+	backend.SetReadCacheHooks(cached.PurgeReadCaches, cached.HasRetainedReadCaches)
 	if cached.COWMode() {
 		// Bind the original public writer once. Each transaction still owns
 		// its own batch and goes through the same publish/acknowledgement path.
@@ -2132,6 +2133,7 @@ func (db *DB) Close() error {
 		db.backend.SetBulkIngestEndObserver(nil)
 		db.backend.SetPostValueLogGCHook(nil)
 		db.backend.SetValueLogSegmentRetiredHook(nil)
+		db.backend.SetReadCacheHooks(nil, nil)
 	}
 
 	// Close cached layer first if present. Keep the system-root mutation fence

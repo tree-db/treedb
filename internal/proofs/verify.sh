@@ -8,17 +8,19 @@ if [ -n "${HOME:-}" ] && [ -d "$HOME/.elan/bin" ]; then
 fi
 
 if ! command -v lean >/dev/null 2>&1 || ! command -v lake >/dev/null 2>&1; then
-  if [ -n "${HOME:-}" ] && [ -f "$PROOFS_DIR/lean-toolchain" ]; then
-    RAW_TOOLCHAIN="$(<"$PROOFS_DIR/lean-toolchain")"
-    RAW_TOOLCHAIN="${RAW_TOOLCHAIN#"${RAW_TOOLCHAIN%%[![:space:]]*}"}"
-    RAW_TOOLCHAIN="${RAW_TOOLCHAIN%"${RAW_TOOLCHAIN##*[![:space:]]}"}"
-    if [ -n "$RAW_TOOLCHAIN" ] && [[ "$RAW_TOOLCHAIN" != *..* ]] && [[ "$RAW_TOOLCHAIN" != *\\* ]] && [[ "$RAW_TOOLCHAIN" != *[[:space:]]* ]]; then
-      ENCODED_TOOLCHAIN="${RAW_TOOLCHAIN//\//--}"
-      ENCODED_TOOLCHAIN="${ENCODED_TOOLCHAIN//:/---}"
-      if [ -n "$ENCODED_TOOLCHAIN" ] && [ "$ENCODED_TOOLCHAIN" != "." ] && [ "$ENCODED_TOOLCHAIN" != ".." ] && [[ "$ENCODED_TOOLCHAIN" != */* ]]; then
-        CAND_BIN="$HOME/.elan/toolchains/$ENCODED_TOOLCHAIN/bin"
-        if [ -f "$CAND_BIN/lean" ] && [ -x "$CAND_BIN/lean" ] && [ -f "$CAND_BIN/lake" ] && [ -x "$CAND_BIN/lake" ]; then
-          export PATH="$CAND_BIN${PATH:+:$PATH}"
+  if [ -n "${HOME:-}" ] && [ -f "$PROOFS_DIR/lean-toolchain" ] && [ -r "$PROOFS_DIR/lean-toolchain" ]; then
+    RAW_TOOLCHAIN=""
+    if ! IFS= read -r -d '' RAW_TOOLCHAIN < "$PROOFS_DIR/lean-toolchain"; then
+      RAW_TOOLCHAIN="${RAW_TOOLCHAIN#"${RAW_TOOLCHAIN%%[![:space:]]*}"}"
+      RAW_TOOLCHAIN="${RAW_TOOLCHAIN%"${RAW_TOOLCHAIN##*[![:space:]]}"}"
+      if [ -n "$RAW_TOOLCHAIN" ] && [[ "$RAW_TOOLCHAIN" != *..* ]] && [[ "$RAW_TOOLCHAIN" != *\\* ]] && [[ "$RAW_TOOLCHAIN" != *[[:space:]]* ]]; then
+        ENCODED_TOOLCHAIN="${RAW_TOOLCHAIN//\//--}"
+        ENCODED_TOOLCHAIN="${ENCODED_TOOLCHAIN//:/---}"
+        if [ -n "$ENCODED_TOOLCHAIN" ] && [ "$ENCODED_TOOLCHAIN" != "." ] && [ "$ENCODED_TOOLCHAIN" != ".." ] && [[ "$ENCODED_TOOLCHAIN" != */* ]]; then
+          CAND_BIN="$HOME/.elan/toolchains/$ENCODED_TOOLCHAIN/bin"
+          if [ -f "$CAND_BIN/lean" ] && [ -x "$CAND_BIN/lean" ] && [ -f "$CAND_BIN/lake" ] && [ -x "$CAND_BIN/lake" ]; then
+            export PATH="$CAND_BIN${PATH:+:$PATH}"
+          fi
         fi
       fi
     fi
@@ -35,7 +37,20 @@ if ! command -v python3 >/dev/null 2>&1; then
   exit 1
 fi
 
-TOOLCHAIN_SPEC="$(tr -d '[:space:]' < "$PROOFS_DIR/lean-toolchain")"
+if [ ! -f "$PROOFS_DIR/lean-toolchain" ] || [ ! -r "$PROOFS_DIR/lean-toolchain" ]; then
+  echo "ERROR: missing or unreadable $PROOFS_DIR/lean-toolchain" >&2
+  exit 1
+fi
+RAW_PINNED_TOOLCHAIN=""
+if IFS= read -r -d '' RAW_PINNED_TOOLCHAIN < "$PROOFS_DIR/lean-toolchain"; then
+  echo "ERROR: $PROOFS_DIR/lean-toolchain contains invalid NUL byte" >&2
+  exit 1
+fi
+TOOLCHAIN_SPEC="$(printf '%s' "$RAW_PINNED_TOOLCHAIN" | tr -d '[:space:]')"
+if [ -z "$TOOLCHAIN_SPEC" ]; then
+  echo "ERROR: $PROOFS_DIR/lean-toolchain is empty" >&2
+  exit 1
+fi
 EXPECTED_VERSION="${TOOLCHAIN_SPEC##*:}"
 EXPECTED_VERSION="${EXPECTED_VERSION#v}"
 

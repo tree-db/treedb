@@ -532,4 +532,79 @@ func TestVerifyShResolvesCachedElanToolchainWithoutElanBin(t *testing.T) {
 			}
 		}
 	})
+
+	t.Run("nul_byte_in_toolchain_pin_never_executes_cached_binaries", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			spec string
+		}{
+			{name: "embedded_nul", spec: "leanprover/\x00lean4:v4.22.0-rc2\n"},
+			{name: "trailing_nul", spec: "leanprover/lean4:v4.22.0-rc2\x00"},
+			{name: "leading_nul", spec: "\x00leanprover/lean4:v4.22.0-rc2\n"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				verifyPath := setupVerifyDir(t, tc.spec)
+				fakeHome := t.TempDir()
+				markerPath := filepath.Join(t.TempDir(), "ran_marker")
+				cachedBin := filepath.Join(fakeHome, ".elan", "toolchains", "leanprover--lean4---v4.22.0-rc2", "bin")
+
+				writeFakeBin(t, filepath.Join(cachedBin, "lean"), "#!/bin/sh\necho lean > \""+markerPath+"\"\necho 'Lean (version 4.22.0-rc2, cached)'\n", 0o755)
+				writeFakeBin(t, filepath.Join(cachedBin, "lake"), "#!/bin/sh\necho lake > \""+markerPath+"\"\nexit 42\n", 0o755)
+
+				cmd := exec.Command(bashPath, verifyPath)
+				cmd.Env = []string{
+					"HOME=" + fakeHome,
+					"PATH=" + sysBin,
+				}
+				out, err := cmd.CombinedOutput()
+				var exitErr *exec.ExitError
+				if !errors.As(err, &exitErr) || exitErr.ExitCode() != 1 {
+					t.Fatalf("expected verify.sh exit code 1 for %q, got err=%v\noutput:\n%s", tc.spec, err, string(out))
+				}
+				if !strings.Contains(string(out), "ERROR: lean/lake not found on PATH") {
+					t.Fatalf("expected fail-closed lean/lake error for %q, got:\n%s", tc.spec, string(out))
+				}
+				if _, statErr := os.Stat(markerPath); !errors.Is(statErr, os.ErrNotExist) {
+					t.Fatalf("cached toolchain executable must not run for NUL-containing pin %q (marker stat err=%v)\noutput:\n%s", tc.spec, statErr, string(out))
+				}
+			})
+		}
+	})
+
+	t.Run("nul_byte_in_toolchain_pin_rejected_even_when_elan_bin_present", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			spec string
+		}{
+			{name: "embedded_nul", spec: "leanprover/\x00lean4:v4.22.0-rc2\n"},
+			{name: "trailing_nul", spec: "leanprover/lean4:v4.22.0-rc2\x00"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				verifyPath := setupVerifyDir(t, tc.spec)
+				fakeHome := t.TempDir()
+				markerPath := filepath.Join(t.TempDir(), "elan_ran_marker")
+				elanBin := filepath.Join(fakeHome, ".elan", "bin")
+
+				writeFakeBin(t, filepath.Join(elanBin, "lean"), "#!/bin/sh\necho lean > \""+markerPath+"\"\necho 'Lean (version 4.22.0-rc2, elan-bin)'\n", 0o755)
+				writeFakeBin(t, filepath.Join(elanBin, "lake"), "#!/bin/sh\necho lake > \""+markerPath+"\"\nexit 43\n", 0o755)
+
+				cmd := exec.Command(bashPath, verifyPath)
+				cmd.Env = []string{
+					"HOME=" + fakeHome,
+					"PATH=" + sysBin,
+				}
+				out, err := cmd.CombinedOutput()
+				var exitErr *exec.ExitError
+				if !errors.As(err, &exitErr) || exitErr.ExitCode() != 1 {
+					t.Fatalf("expected verify.sh exit code 1 for %q, got err=%v\noutput:\n%s", tc.spec, err, string(out))
+				}
+				if !strings.Contains(string(out), "contains invalid NUL byte") {
+					t.Fatalf("expected invalid NUL byte error for %q, got:\n%s", tc.spec, string(out))
+				}
+				if _, statErr := os.Stat(markerPath); !errors.Is(statErr, os.ErrNotExist) {
+					t.Fatalf("lean/lake must not run when lean-toolchain contains NUL byte %q (marker stat err=%v)\noutput:\n%s", tc.spec, statErr, string(out))
+				}
+			})
+		}
+	})
 }

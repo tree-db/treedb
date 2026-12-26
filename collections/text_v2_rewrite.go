@@ -355,10 +355,18 @@ type textV2RewriteBlockCache struct {
 	sketchOps  uint32
 
 	normReaderInit   bool
-	normReader       *backenddb.SnapshotRootReader
 	docMapReaderInit bool
+	blockKeyScratch  [10]byte
+	normReader       *backenddb.SnapshotRootReader
 	docMapReader     *backenddb.SnapshotRootReader
 	rawScratch       []byte
+}
+
+func (cache *textV2RewriteBlockCache) encodeBlockKey(blockStart uint64) []byte {
+	cache.blockKeyScratch[0] = textV2KeyVersion
+	cache.blockKeyScratch[1] = textV2KeyKindBlock
+	binary.BigEndian.PutUint64(cache.blockKeyScratch[2:], blockStart)
+	return cache.blockKeyScratch[:]
 }
 
 func (cache *textV2RewriteBlockCache) sketchIndices(key textV2RewriteBlockKey) (uint32, uint32) {
@@ -1245,47 +1253,84 @@ func (cache *textV2RewriteBlockCache) getLegacyBlockRaw(snap *backenddb.Snapshot
 	return raw, found, err
 }
 
+func textV2RewriteValidityEntrySliceBytes(entryCount uint64) (int, bool) {
+	const elemBytes = uint64(unsafe.Sizeof(textV2RewriteValidityEntry{}))
+	const maxInt = uint64(int(^uint(0) >> 1))
+	if entryCount > maxInt/elemBytes {
+		return 0, false
+	}
+	return int(entryCount * elemBytes), true
+}
+
+func (cache *textV2RewriteBlockCache) shouldAdmitEntryCount(entryCount uint64, candFreq uint8) (admit bool, oversized bool, maxBytes int) {
+	maxBytes = cache.effectiveMaxBytes()
+	minIndex := textV2RewriteBlockCacheMinIndexBytes()
+	scratch := cache.scratchBytes()
+	entryBytes, ok := textV2RewriteValidityEntrySliceBytes(entryCount)
+	if !ok || maxBytes < minIndex || scratch > maxBytes-minIndex || entryBytes > maxBytes-minIndex-scratch {
+		return false, true, maxBytes
+	}
+	return cache.shouldAdmit(entryBytes, candFreq, maxBytes), false, maxBytes
+}
+
+func (cache *textV2RewriteBlockCache) finishOversizedUnadmitted(maxBytes int) {
+	for cache.tail != 0 && cache.retainedBytes > maxBytes {
+		cache.evictTail()
+	}
+	if cache.count == 0 && cache.retainedBytes > maxBytes {
+		cache.dropIndex()
+	}
+}
+
+func parseTextV2RewriteNormBlockHeader(raw []byte) (cur textCursor, blockStart uint64, blockSize, fieldCount uint32, entryCount uint64, err error) {
+	cur, err = textV2ValueCursor(raw, textV2NormBlockValueVersion, "norm block")
+	if err != nil {
+		return textCursor{}, 0, 0, 0, 0, err
+	}
+	blockStart, err = cur.readUvarint()
+	if err != nil {
+		return textCursor{}, 0, 0, 0, 0, errMalformedTextStorage("text-v2 norm block start: %v", err)
+	}
+	blockSizeRaw, err := cur.readUvarint()
+	if err != nil {
+		return textCursor{}, 0, 0, 0, 0, errMalformedTextStorage("text-v2 norm block size: %v", err)
+	}
+	fieldCountRaw, err := cur.readUvarint()
+	if err != nil {
+		return textCursor{}, 0, 0, 0, 0, errMalformedTextStorage("text-v2 norm field count: %v", err)
+	}
+	entryCount, err = cur.readUvarint()
+	if err != nil {
+		return textCursor{}, 0, 0, 0, 0, errMalformedTextStorage("text-v2 norm entry count: %v", err)
+	}
+	if entryCount > uint64(cur.remaining()+1) {
+		return textCursor{}, 0, 0, 0, 0, errMalformedTextStorage("text-v2 norm entry count too large")
+	}
+	blockSize = checkedTextUint32(blockSizeRaw)
+	fieldCount = checkedTextUint32(fieldCountRaw)
+	if err := validateTextV2BlockHeader(blockStart, blockSizeRaw, blockSize, "norm"); err != nil {
+		return textCursor{}, 0, 0, 0, 0, err
+	}
+	if uint64(fieldCount) != fieldCountRaw || fieldCount == 0 {
+		return textCursor{}, 0, 0, 0, 0, errMalformedTextStorage("text-v2 norm field count invalid")
+	}
+	if entryCount > 0 && fieldCountRaw > 0 && entryCount > uint64(cur.remaining())/fieldCountRaw {
+		return textCursor{}, 0, 0, 0, 0, errMalformedTextStorage("text-v2 norm field count exceeds remaining payload")
+	}
+	if entryCount > uint64(int(^uint(0)>>1)) || entryCount*fieldCountRaw > uint64(int(^uint(0)>>1)) {
+		return textCursor{}, 0, 0, 0, 0, errMalformedTextStorage("text-v2 norm block too large")
+	}
+	return cur, blockStart, blockSize, fieldCount, entryCount, nil
+}
+
 func decodeTextV2RewriteNormBlock(raw []byte) (textV2RewriteDecodedBlock, error) {
 	return decodeTextV2RewriteNormBlockWithAdmit(raw, nil, nil)
 }
 
 func decodeTextV2RewriteNormBlockWithAdmit(raw []byte, reserve func(int) (uint64, error), release func(uint64)) (_ textV2RewriteDecodedBlock, retErr error) {
-	cur, err := textV2ValueCursor(raw, textV2NormBlockValueVersion, "norm block")
+	cur, blockStart, blockSize, fieldCount, entryCount, err := parseTextV2RewriteNormBlockHeader(raw)
 	if err != nil {
 		return textV2RewriteDecodedBlock{}, err
-	}
-	blockStart, err := cur.readUvarint()
-	if err != nil {
-		return textV2RewriteDecodedBlock{}, errMalformedTextStorage("text-v2 norm block start: %v", err)
-	}
-	blockSizeRaw, err := cur.readUvarint()
-	if err != nil {
-		return textV2RewriteDecodedBlock{}, errMalformedTextStorage("text-v2 norm block size: %v", err)
-	}
-	fieldCountRaw, err := cur.readUvarint()
-	if err != nil {
-		return textV2RewriteDecodedBlock{}, errMalformedTextStorage("text-v2 norm field count: %v", err)
-	}
-	entryCount, err := cur.readUvarint()
-	if err != nil {
-		return textV2RewriteDecodedBlock{}, errMalformedTextStorage("text-v2 norm entry count: %v", err)
-	}
-	if entryCount > uint64(cur.remaining()+1) {
-		return textV2RewriteDecodedBlock{}, errMalformedTextStorage("text-v2 norm entry count too large")
-	}
-	blockSize := checkedTextUint32(blockSizeRaw)
-	fieldCount := checkedTextUint32(fieldCountRaw)
-	if err := validateTextV2BlockHeader(blockStart, blockSizeRaw, blockSize, "norm"); err != nil {
-		return textV2RewriteDecodedBlock{}, err
-	}
-	if uint64(fieldCount) != fieldCountRaw || fieldCount == 0 {
-		return textV2RewriteDecodedBlock{}, errMalformedTextStorage("text-v2 norm field count invalid")
-	}
-	if entryCount > 0 && fieldCountRaw > 0 && entryCount > uint64(cur.remaining())/fieldCountRaw {
-		return textV2RewriteDecodedBlock{}, errMalformedTextStorage("text-v2 norm field count exceeds remaining payload")
-	}
-	if entryCount > uint64(int(^uint(0)>>1)) || entryCount*fieldCountRaw > uint64(int(^uint(0)>>1)) {
-		return textV2RewriteDecodedBlock{}, errMalformedTextStorage("text-v2 norm block too large")
 	}
 	var cowBytes uint64
 	if reserve != nil {
@@ -1342,36 +1387,90 @@ func decodeTextV2RewriteNormBlockWithAdmit(raw []byte, reserve func(int) (uint64
 	}, nil
 }
 
+func scanTextV2RewriteNormEntryUnadmitted(raw []byte, targetOrdinal uint64) (blockStart uint64, blockSize, fieldCount uint32, entry textV2RewriteValidityEntry, found bool, err error) {
+	cur, blockStart, blockSize, fieldCount, entryCount, err := parseTextV2RewriteNormBlockHeader(raw)
+	if err != nil {
+		return 0, 0, 0, textV2RewriteValidityEntry{}, false, err
+	}
+	var matchedEntry textV2RewriteValidityEntry
+	var matched bool
+	var prev uint64
+	for i := uint64(0); i < entryCount; i++ {
+		ordinal, err := cur.readUvarint()
+		if err != nil {
+			return 0, 0, 0, textV2RewriteValidityEntry{}, false, errMalformedTextStorage("text-v2 norm entry[%d] ordinal: %v", i, err)
+		}
+		generation, err := cur.readUvarint()
+		if err != nil {
+			return 0, 0, 0, textV2RewriteValidityEntry{}, false, errMalformedTextStorage("text-v2 norm entry[%d] generation: %v", i, err)
+		}
+		if cur.remaining() == 0 {
+			return 0, 0, 0, textV2RewriteValidityEntry{}, false, errMalformedTextStorage("text-v2 norm entry[%d] missing flags", i)
+		}
+		flags := cur.buf[cur.pos]
+		cur.pos++
+		if err := validateTextV2BlockEntry(blockStart, blockSize, ordinal, generation, flags, prev, i, "norm"); err != nil {
+			return 0, 0, 0, textV2RewriteValidityEntry{}, false, err
+		}
+		for j := uint32(0); j < fieldCount; j++ {
+			length, err := cur.readUvarint()
+			if err != nil {
+				return 0, 0, 0, textV2RewriteValidityEntry{}, false, errMalformedTextStorage("text-v2 norm entry[%d] field[%d] length: %v", i, j, err)
+			}
+			if uint64(checkedTextUint32(length)) != length {
+				return 0, 0, 0, textV2RewriteValidityEntry{}, false, errMalformedTextStorage("text-v2 norm entry[%d] field[%d] length overflows uint32", i, j)
+			}
+		}
+		if ordinal == targetOrdinal {
+			matchedEntry = textV2RewriteValidityEntry{Ordinal: ordinal, Generation: generation, Flags: flags}
+			matched = true
+		}
+		prev = ordinal
+	}
+	if cur.remaining() != 0 {
+		return 0, 0, 0, textV2RewriteValidityEntry{}, false, errMalformedTextStorage("text-v2 norm trailing bytes")
+	}
+	return blockStart, blockSize, fieldCount, matchedEntry, matched, nil
+}
+
+func parseTextV2RewriteDocMapBlockHeader(raw []byte) (cur textCursor, blockStart uint64, blockSize uint32, entryCount uint64, err error) {
+	cur, err = textV2ValueCursor(raw, textV2DocMapValueVersion, "docmap block")
+	if err != nil {
+		return textCursor{}, 0, 0, 0, err
+	}
+	blockStart, err = cur.readUvarint()
+	if err != nil {
+		return textCursor{}, 0, 0, 0, errMalformedTextStorage("text-v2 docmap block start: %v", err)
+	}
+	blockSizeRaw, err := cur.readUvarint()
+	if err != nil {
+		return textCursor{}, 0, 0, 0, errMalformedTextStorage("text-v2 docmap block size: %v", err)
+	}
+	entryCount, err = cur.readUvarint()
+	if err != nil {
+		return textCursor{}, 0, 0, 0, errMalformedTextStorage("text-v2 docmap entry count: %v", err)
+	}
+	if entryCount > uint64(cur.remaining()+1) {
+		return textCursor{}, 0, 0, 0, errMalformedTextStorage("text-v2 docmap entry count too large")
+	}
+	blockSize = checkedTextUint32(blockSizeRaw)
+	if err := validateTextV2BlockHeader(blockStart, blockSizeRaw, blockSize, "docmap"); err != nil {
+		return textCursor{}, 0, 0, 0, err
+	}
+	if entryCount > uint64(int(^uint(0)>>1)) {
+		return textCursor{}, 0, 0, 0, errMalformedTextStorage("text-v2 docmap block too large")
+	}
+	return cur, blockStart, blockSize, entryCount, nil
+}
+
 func decodeTextV2RewriteDocMapBlock(raw []byte) (textV2RewriteDecodedBlock, error) {
 	return decodeTextV2RewriteDocMapBlockWithAdmit(raw, nil, nil)
 }
 
 func decodeTextV2RewriteDocMapBlockWithAdmit(raw []byte, reserve func(int) (uint64, error), release func(uint64)) (_ textV2RewriteDecodedBlock, retErr error) {
-	cur, err := textV2ValueCursor(raw, textV2DocMapValueVersion, "docmap block")
+	cur, blockStart, blockSize, entryCount, err := parseTextV2RewriteDocMapBlockHeader(raw)
 	if err != nil {
 		return textV2RewriteDecodedBlock{}, err
-	}
-	blockStart, err := cur.readUvarint()
-	if err != nil {
-		return textV2RewriteDecodedBlock{}, errMalformedTextStorage("text-v2 docmap block start: %v", err)
-	}
-	blockSizeRaw, err := cur.readUvarint()
-	if err != nil {
-		return textV2RewriteDecodedBlock{}, errMalformedTextStorage("text-v2 docmap block size: %v", err)
-	}
-	entryCount, err := cur.readUvarint()
-	if err != nil {
-		return textV2RewriteDecodedBlock{}, errMalformedTextStorage("text-v2 docmap entry count: %v", err)
-	}
-	if entryCount > uint64(cur.remaining()+1) {
-		return textV2RewriteDecodedBlock{}, errMalformedTextStorage("text-v2 docmap entry count too large")
-	}
-	blockSize := checkedTextUint32(blockSizeRaw)
-	if err := validateTextV2BlockHeader(blockStart, blockSizeRaw, blockSize, "docmap"); err != nil {
-		return textV2RewriteDecodedBlock{}, err
-	}
-	if entryCount > uint64(int(^uint(0)>>1)) {
-		return textV2RewriteDecodedBlock{}, errMalformedTextStorage("text-v2 docmap block too large")
 	}
 	var cowBytes uint64
 	if reserve != nil {
@@ -1425,6 +1524,125 @@ func decodeTextV2RewriteDocMapBlockWithAdmit(raw []byte, reserve func(int) (uint
 	}, nil
 }
 
+func scanTextV2RewriteDocMapEntryUnadmitted(raw []byte, targetOrdinal uint64) (blockStart uint64, blockSize uint32, entry textV2RewriteValidityEntry, found bool, err error) {
+	cur, blockStart, blockSize, entryCount, err := parseTextV2RewriteDocMapBlockHeader(raw)
+	if err != nil {
+		return 0, 0, textV2RewriteValidityEntry{}, false, err
+	}
+	var matchedEntry textV2RewriteValidityEntry
+	var matched bool
+	var prev uint64
+	for i := uint64(0); i < entryCount; i++ {
+		ordinal, err := cur.readUvarint()
+		if err != nil {
+			return 0, 0, textV2RewriteValidityEntry{}, false, errMalformedTextStorage("text-v2 docmap entry[%d] ordinal: %v", i, err)
+		}
+		generation, err := cur.readUvarint()
+		if err != nil {
+			return 0, 0, textV2RewriteValidityEntry{}, false, errMalformedTextStorage("text-v2 docmap entry[%d] generation: %v", i, err)
+		}
+		if cur.remaining() == 0 {
+			return 0, 0, textV2RewriteValidityEntry{}, false, errMalformedTextStorage("text-v2 docmap entry[%d] missing flags", i)
+		}
+		flags := cur.buf[cur.pos]
+		cur.pos++
+		documentID, err := cur.readBytes()
+		if err != nil {
+			return 0, 0, textV2RewriteValidityEntry{}, false, errMalformedTextStorage("text-v2 docmap entry[%d] document id: %v", i, err)
+		}
+		if err := validateTextV2BlockEntry(blockStart, blockSize, ordinal, generation, flags, prev, i, "docmap"); err != nil {
+			return 0, 0, textV2RewriteValidityEntry{}, false, err
+		}
+		if len(documentID) == 0 {
+			return 0, 0, textV2RewriteValidityEntry{}, false, errMalformedTextStorage("text-v2 docmap entry[%d] missing document id", i)
+		}
+		if ordinal == targetOrdinal {
+			matchedEntry = textV2RewriteValidityEntry{Ordinal: ordinal, Generation: generation, Flags: flags}
+			matched = true
+		}
+		prev = ordinal
+	}
+	if cur.remaining() != 0 {
+		return 0, 0, textV2RewriteValidityEntry{}, false, errMalformedTextStorage("text-v2 docmap trailing bytes")
+	}
+	return blockStart, blockSize, matchedEntry, matched, nil
+}
+
+type textV2RewriteMissResult struct {
+	decoded    textV2RewriteDecodedBlock
+	blockStart uint64
+	blockSize  uint32
+	fieldCount uint32
+	entry      textV2RewriteValidityEntry
+	entryFound bool
+	admit      bool
+	oversized  bool
+	maxBytes   int
+}
+
+func (cache *textV2RewriteBlockCache) normEntryNativeMiss(
+	catalog *collectionCatalog,
+	rootName string,
+	blockKey []byte,
+	ordinal uint64,
+	candFreq uint8,
+) (res textV2RewriteMissResult, found bool, err error) {
+	defer cache.releaseSource()
+	found, err = catalog.nativeText.withRecordAdmitted(rootName, blockKey, cache.reserveSource, func(raw []byte) error {
+		_, _, _, _, entryCount, hdrErr := parseTextV2RewriteNormBlockHeader(raw)
+		if hdrErr != nil {
+			return hdrErr
+		}
+		res.admit, res.oversized, res.maxBytes = cache.shouldAdmitEntryCount(entryCount, candFreq)
+		if !res.admit {
+			var scanErr error
+			res.blockStart, res.blockSize, res.fieldCount, res.entry, res.entryFound, scanErr = scanTextV2RewriteNormEntryUnadmitted(raw, ordinal)
+			return scanErr
+		}
+		var decodeErr error
+		res.decoded, decodeErr = decodeTextV2RewriteNormBlockWithAdmit(raw, cache.reserveDecoded, cache.releaseDecoded)
+		if decodeErr != nil {
+			return decodeErr
+		}
+		res.blockStart = res.decoded.blockStart
+		res.blockSize = res.decoded.blockSize
+		res.fieldCount = res.decoded.fieldCount
+		return nil
+	})
+	return res, found, err
+}
+
+func (cache *textV2RewriteBlockCache) docMapEntryNativeMiss(
+	catalog *collectionCatalog,
+	rootName string,
+	blockKey []byte,
+	ordinal uint64,
+	candFreq uint8,
+) (res textV2RewriteMissResult, found bool, err error) {
+	defer cache.releaseSource()
+	found, err = catalog.nativeText.withRecordAdmitted(rootName, blockKey, cache.reserveSource, func(raw []byte) error {
+		_, _, _, entryCount, hdrErr := parseTextV2RewriteDocMapBlockHeader(raw)
+		if hdrErr != nil {
+			return hdrErr
+		}
+		res.admit, res.oversized, res.maxBytes = cache.shouldAdmitEntryCount(entryCount, candFreq)
+		if !res.admit {
+			var scanErr error
+			res.blockStart, res.blockSize, res.entry, res.entryFound, scanErr = scanTextV2RewriteDocMapEntryUnadmitted(raw, ordinal)
+			return scanErr
+		}
+		var decodeErr error
+		res.decoded, decodeErr = decodeTextV2RewriteDocMapBlockWithAdmit(raw, cache.reserveDecoded, cache.releaseDecoded)
+		if decodeErr != nil {
+			return decodeErr
+		}
+		res.blockStart = res.decoded.blockStart
+		res.blockSize = res.decoded.blockSize
+		return nil
+	})
+	return res, found, err
+}
+
 func (cache *textV2RewriteBlockCache) normBlockAt(snap *backenddb.Snapshot, catalog *collectionCatalog, ctx *textV2SearchContext, blockStart uint64) ([]textV2RewriteValidityEntry, uint64, bool, error) {
 	if blockStart == 0 {
 		return nil, 0, false, errMalformedTextStorage("text-v2 invalid norm block start")
@@ -1437,15 +1655,12 @@ func (cache *textV2RewriteBlockCache) normBlockAt(snap *backenddb.Snapshot, cata
 		return cache.nodes[h-1].entries, 0, true, nil
 	}
 	cache.misses++
-	var blockKeyBuf [10]byte
-	blockKeyBuf[0] = textV2KeyVersion
-	blockKeyBuf[1] = textV2KeyKindBlock
-	binary.BigEndian.PutUint64(blockKeyBuf[2:], blockStart)
+	blockKey := cache.encodeBlockKey(blockStart)
 	var decoded textV2RewriteDecodedBlock
 	if catalog != nil && catalog.nativeText != nil {
 		found, err := func() (bool, error) {
 			defer cache.releaseSource()
-			return catalog.nativeText.withRecordAdmitted(ctx.normBlocksRootName, blockKeyBuf[:], cache.reserveSource, func(raw []byte) error {
+			return catalog.nativeText.withRecordAdmitted(ctx.normBlocksRootName, blockKey, cache.reserveSource, func(raw []byte) error {
 				var decodeErr error
 				decoded, decodeErr = decodeTextV2RewriteNormBlockWithAdmit(raw, cache.reserveDecoded, cache.releaseDecoded)
 				return decodeErr
@@ -1458,7 +1673,7 @@ func (cache *textV2RewriteBlockCache) normBlockAt(snap *backenddb.Snapshot, cata
 			return nil, 0, false, errMalformedTextStorage("missing text-v2 norm block %d", blockStart)
 		}
 	} else {
-		raw, found, err := cache.getLegacyBlockRaw(snap, catalog, textV2RewriteBlockKindNorm, ctx.normBlocksRootName, blockKeyBuf[:])
+		raw, found, err := cache.getLegacyBlockRaw(snap, catalog, textV2RewriteBlockKindNorm, ctx.normBlocksRootName, blockKey)
 		if err != nil {
 			return nil, 0, false, err
 		}
@@ -1487,14 +1702,88 @@ func (cache *textV2RewriteBlockCache) normEntry(snap *backenddb.Snapshot, catalo
 	if blockStart == 0 {
 		return textV2RewriteValidityEntry{}, false, errMalformedTextStorage("text-v2 invalid norm ordinal %d", ordinal)
 	}
-	entries, cowBytes, cached, err := cache.normBlockAt(snap, catalog, ctx, blockStart)
-	if err != nil {
-		return textV2RewriteValidityEntry{}, false, err
+	key := textV2RewriteBlockKey{kind: textV2RewriteBlockKindNorm, blockStart: blockStart}
+	candFreq := cache.noteAccess(key)
+	if _, h, ok := cache.lookup(key); ok {
+		cache.hits++
+		cache.moveToFrontHandle(h)
+		entry, found := findTextV2RewriteValidityEntry(cache.nodes[h-1].entries, ordinal)
+		if !found {
+			return textV2RewriteValidityEntry{}, false, errMalformedTextStorage("missing text-v2 norm entry for ordinal %d", ordinal)
+		}
+		if entry.Ordinal >= ctx.status.NextOrdinal || entry.Generation > ctx.status.NormGeneration {
+			return textV2RewriteValidityEntry{}, false, errMalformedTextStorage("text-v2 norm entry outside status snapshot")
+		}
+		return entry, true, nil
 	}
-	if !cached {
-		defer cache.releaseDecoded(cowBytes)
+	cache.misses++
+	blockKey := cache.encodeBlockKey(blockStart)
+
+	var res textV2RewriteMissResult
+	if catalog != nil && catalog.nativeText != nil {
+		var blockFound bool
+		var err error
+		res, blockFound, err = cache.normEntryNativeMiss(catalog, ctx.normBlocksRootName, blockKey, ordinal, candFreq)
+		if err != nil {
+			return textV2RewriteValidityEntry{}, false, err
+		}
+		if !blockFound {
+			return textV2RewriteValidityEntry{}, false, errMalformedTextStorage("missing text-v2 norm block %d", blockStart)
+		}
+	} else {
+		raw, blockFound, err := cache.getLegacyBlockRaw(snap, catalog, textV2RewriteBlockKindNorm, ctx.normBlocksRootName, blockKey)
+		if err != nil {
+			return textV2RewriteValidityEntry{}, false, err
+		}
+		if !blockFound {
+			return textV2RewriteValidityEntry{}, false, errMalformedTextStorage("missing text-v2 norm block %d", blockStart)
+		}
+		_, _, _, _, entryCount, err := parseTextV2RewriteNormBlockHeader(raw)
+		if err != nil {
+			return textV2RewriteValidityEntry{}, false, err
+		}
+		res.admit, res.oversized, res.maxBytes = cache.shouldAdmitEntryCount(entryCount, candFreq)
+		if !res.admit {
+			res.blockStart, res.blockSize, res.fieldCount, res.entry, res.entryFound, err = scanTextV2RewriteNormEntryUnadmitted(raw, ordinal)
+			if err != nil {
+				return textV2RewriteValidityEntry{}, false, err
+			}
+		} else {
+			res.decoded, err = decodeTextV2RewriteNormBlockWithAdmit(raw, cache.reserveDecoded, cache.releaseDecoded)
+			if err != nil {
+				return textV2RewriteValidityEntry{}, false, err
+			}
+			res.blockStart = res.decoded.blockStart
+			res.blockSize = res.decoded.blockSize
+			res.fieldCount = res.decoded.fieldCount
+		}
 	}
-	entry, found := findTextV2RewriteValidityEntry(entries, ordinal)
+	if res.blockStart != blockStart || res.blockSize != textV2DefaultNormBlockSize || res.fieldCount != uint32(len(ctx.fieldNames)) {
+		if res.admit {
+			cache.releaseDecoded(res.decoded.cowBytes)
+		}
+		return textV2RewriteValidityEntry{}, false, errMalformedTextStorage("text-v2 norm block key/value mismatch")
+	}
+	var entry textV2RewriteValidityEntry
+	var found bool
+	if !res.admit {
+		if res.oversized {
+			cache.finishOversizedUnadmitted(res.maxBytes)
+		} else {
+			cache.bypasses++
+		}
+		entry, found = res.entry, res.entryFound
+	} else {
+		cached, err := cache.putWithFreq(key, res.decoded, candFreq)
+		if err != nil {
+			cache.releaseDecoded(res.decoded.cowBytes)
+			return textV2RewriteValidityEntry{}, false, err
+		}
+		entry, found = findTextV2RewriteValidityEntry(res.decoded.entries, ordinal)
+		if !cached {
+			cache.releaseDecoded(res.decoded.cowBytes)
+		}
+	}
 	if !found {
 		return textV2RewriteValidityEntry{}, false, errMalformedTextStorage("missing text-v2 norm entry for ordinal %d", ordinal)
 	}
@@ -1516,15 +1805,12 @@ func (cache *textV2RewriteBlockCache) docMapBlockAt(snap *backenddb.Snapshot, ca
 		return cache.nodes[h-1].entries, 0, true, nil
 	}
 	cache.misses++
-	var blockKeyBuf [10]byte
-	blockKeyBuf[0] = textV2KeyVersion
-	blockKeyBuf[1] = textV2KeyKindBlock
-	binary.BigEndian.PutUint64(blockKeyBuf[2:], blockStart)
+	blockKey := cache.encodeBlockKey(blockStart)
 	var decoded textV2RewriteDecodedBlock
 	if catalog != nil && catalog.nativeText != nil {
 		found, err := func() (bool, error) {
 			defer cache.releaseSource()
-			return catalog.nativeText.withRecordAdmitted(ctx.docMapRootName, blockKeyBuf[:], cache.reserveSource, func(raw []byte) error {
+			return catalog.nativeText.withRecordAdmitted(ctx.docMapRootName, blockKey, cache.reserveSource, func(raw []byte) error {
 				var decodeErr error
 				decoded, decodeErr = decodeTextV2RewriteDocMapBlockWithAdmit(raw, cache.reserveDecoded, cache.releaseDecoded)
 				return decodeErr
@@ -1537,7 +1823,7 @@ func (cache *textV2RewriteBlockCache) docMapBlockAt(snap *backenddb.Snapshot, ca
 			return nil, 0, false, errMalformedTextStorage("missing text-v2 docmap block %d", blockStart)
 		}
 	} else {
-		raw, found, err := cache.getLegacyBlockRaw(snap, catalog, textV2RewriteBlockKindDocMap, ctx.docMapRootName, blockKeyBuf[:])
+		raw, found, err := cache.getLegacyBlockRaw(snap, catalog, textV2RewriteBlockKindDocMap, ctx.docMapRootName, blockKey)
 		if err != nil {
 			return nil, 0, false, err
 		}
@@ -1566,14 +1852,87 @@ func (cache *textV2RewriteBlockCache) docMapEntry(snap *backenddb.Snapshot, cata
 	if blockStart == 0 {
 		return textV2RewriteValidityEntry{}, false, errMalformedTextStorage("text-v2 invalid docmap ordinal %d", ordinal)
 	}
-	entries, cowBytes, cached, err := cache.docMapBlockAt(snap, catalog, ctx, blockStart)
-	if err != nil {
-		return textV2RewriteValidityEntry{}, false, err
+	key := textV2RewriteBlockKey{kind: textV2RewriteBlockKindDocMap, blockStart: blockStart}
+	candFreq := cache.noteAccess(key)
+	if _, h, ok := cache.lookup(key); ok {
+		cache.hits++
+		cache.moveToFrontHandle(h)
+		entry, found := findTextV2RewriteValidityEntry(cache.nodes[h-1].entries, ordinal)
+		if !found {
+			return textV2RewriteValidityEntry{}, false, errMalformedTextStorage("missing text-v2 docmap entry for ordinal %d", ordinal)
+		}
+		if entry.Ordinal >= ctx.status.NextOrdinal || entry.Generation > ctx.status.DocMapGeneration {
+			return textV2RewriteValidityEntry{}, false, errMalformedTextStorage("text-v2 docmap entry outside status snapshot")
+		}
+		return entry, true, nil
 	}
-	if !cached {
-		defer cache.releaseDecoded(cowBytes)
+	cache.misses++
+	blockKey := cache.encodeBlockKey(blockStart)
+
+	var res textV2RewriteMissResult
+	if catalog != nil && catalog.nativeText != nil {
+		var blockFound bool
+		var err error
+		res, blockFound, err = cache.docMapEntryNativeMiss(catalog, ctx.docMapRootName, blockKey, ordinal, candFreq)
+		if err != nil {
+			return textV2RewriteValidityEntry{}, false, err
+		}
+		if !blockFound {
+			return textV2RewriteValidityEntry{}, false, errMalformedTextStorage("missing text-v2 docmap block %d", blockStart)
+		}
+	} else {
+		raw, blockFound, err := cache.getLegacyBlockRaw(snap, catalog, textV2RewriteBlockKindDocMap, ctx.docMapRootName, blockKey)
+		if err != nil {
+			return textV2RewriteValidityEntry{}, false, err
+		}
+		if !blockFound {
+			return textV2RewriteValidityEntry{}, false, errMalformedTextStorage("missing text-v2 docmap block %d", blockStart)
+		}
+		_, _, _, entryCount, err := parseTextV2RewriteDocMapBlockHeader(raw)
+		if err != nil {
+			return textV2RewriteValidityEntry{}, false, err
+		}
+		res.admit, res.oversized, res.maxBytes = cache.shouldAdmitEntryCount(entryCount, candFreq)
+		if !res.admit {
+			res.blockStart, res.blockSize, res.entry, res.entryFound, err = scanTextV2RewriteDocMapEntryUnadmitted(raw, ordinal)
+			if err != nil {
+				return textV2RewriteValidityEntry{}, false, err
+			}
+		} else {
+			res.decoded, err = decodeTextV2RewriteDocMapBlockWithAdmit(raw, cache.reserveDecoded, cache.releaseDecoded)
+			if err != nil {
+				return textV2RewriteValidityEntry{}, false, err
+			}
+			res.blockStart = res.decoded.blockStart
+			res.blockSize = res.decoded.blockSize
+		}
 	}
-	entry, found := findTextV2RewriteValidityEntry(entries, ordinal)
+	if res.blockStart != blockStart || res.blockSize != textV2DefaultDocMapBlockSize {
+		if res.admit {
+			cache.releaseDecoded(res.decoded.cowBytes)
+		}
+		return textV2RewriteValidityEntry{}, false, errMalformedTextStorage("text-v2 docmap block key/value mismatch")
+	}
+	var entry textV2RewriteValidityEntry
+	var found bool
+	if !res.admit {
+		if res.oversized {
+			cache.finishOversizedUnadmitted(res.maxBytes)
+		} else {
+			cache.bypasses++
+		}
+		entry, found = res.entry, res.entryFound
+	} else {
+		cached, err := cache.putWithFreq(key, res.decoded, candFreq)
+		if err != nil {
+			cache.releaseDecoded(res.decoded.cowBytes)
+			return textV2RewriteValidityEntry{}, false, err
+		}
+		entry, found = findTextV2RewriteValidityEntry(res.decoded.entries, ordinal)
+		if !cached {
+			cache.releaseDecoded(res.decoded.cowBytes)
+		}
+	}
 	if !found {
 		return textV2RewriteValidityEntry{}, false, errMalformedTextStorage("missing text-v2 docmap entry for ordinal %d", ordinal)
 	}

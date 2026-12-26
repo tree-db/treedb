@@ -2463,6 +2463,17 @@ func TestTextV2RewriteBlockCacheMalformedValidationParity(t *testing.T) {
 		if _, err := decodeTextV2RewriteNormBlock(validNorm); err != nil {
 			t.Fatalf("valid norm failed: %v", err)
 		}
+		if bs, bsz, fc, e, found, err := scanTextV2RewriteNormEntryUnadmitted(validNorm, 1); err != nil || !found ||
+			bs != 1 || bsz != textV2DefaultNormBlockSize || fc != 2 || e != (textV2RewriteValidityEntry{Ordinal: 1, Generation: 1}) {
+			t.Fatalf("valid norm scan(1): bs=%d bsz=%d fc=%d e=%+v found=%v err=%v", bs, bsz, fc, e, found, err)
+		}
+		if _, _, _, e, found, err := scanTextV2RewriteNormEntryUnadmitted(validNorm, 2); err != nil || !found ||
+			e != (textV2RewriteValidityEntry{Ordinal: 2, Generation: 2, Flags: textV2DocFlagTombstone}) {
+			t.Fatalf("valid norm scan(2): e=%+v found=%v err=%v", e, found, err)
+		}
+		if _, _, _, _, found, err := scanTextV2RewriteNormEntryUnadmitted(validNorm, 3); err != nil || found {
+			t.Fatalf("valid norm scan(3): found=%v err=%v want false/nil", found, err)
+		}
 
 		buildNormHeader := func(version byte, blockStart, blockSize, fieldCount, entryCount uint64) []byte {
 			b := []byte{version}
@@ -2503,6 +2514,109 @@ func TestTextV2RewriteBlockCacheMalformedValidationParity(t *testing.T) {
 		// Entry count too large for remaining payload.
 		hugeCount := buildNormHeader(textV2NormBlockValueVersion, 1, uint64(textV2DefaultNormBlockSize), 2, 10)
 		hugeCount = append(hugeCount, 1, 1, 0, 1)
+		// Field count * entry count exceeds remaining payload.
+		fieldExceedsPayload := buildNormHeader(textV2NormBlockValueVersion, 1, uint64(textV2DefaultNormBlockSize), 4, 2)
+		fieldExceedsPayload = append(fieldExceedsPayload, 1, 1, 0, 1, 1)
+
+		// Corruption in entry[1] AFTER targetOrdinal=1 matched valid entry[0]:
+		corruptFlagsAfterMatch := buildNormHeader(textV2NormBlockValueVersion, 1, uint64(textV2DefaultNormBlockSize), 2, 2)
+		corruptFlagsAfterMatch = appendTextUvarint(corruptFlagsAfterMatch, 1)
+		corruptFlagsAfterMatch = appendTextUvarint(corruptFlagsAfterMatch, 1)
+		corruptFlagsAfterMatch = append(corruptFlagsAfterMatch, 0)
+		corruptFlagsAfterMatch = appendTextUvarint(corruptFlagsAfterMatch, 3)
+		corruptFlagsAfterMatch = appendTextUvarint(corruptFlagsAfterMatch, 5)
+		corruptFlagsAfterMatch = appendTextUvarint(corruptFlagsAfterMatch, 2)
+		corruptFlagsAfterMatch = appendTextUvarint(corruptFlagsAfterMatch, 1)
+		corruptFlagsAfterMatch = append(corruptFlagsAfterMatch, 0x80) // unsupported flags in entry[1]
+		corruptFlagsAfterMatch = appendTextUvarint(corruptFlagsAfterMatch, 1)
+		corruptFlagsAfterMatch = appendTextUvarint(corruptFlagsAfterMatch, 1)
+
+		overflowFieldAfterMatch := buildNormHeader(textV2NormBlockValueVersion, 1, uint64(textV2DefaultNormBlockSize), 2, 2)
+		overflowFieldAfterMatch = appendTextUvarint(overflowFieldAfterMatch, 1)
+		overflowFieldAfterMatch = appendTextUvarint(overflowFieldAfterMatch, 1)
+		overflowFieldAfterMatch = append(overflowFieldAfterMatch, 0)
+		overflowFieldAfterMatch = appendTextUvarint(overflowFieldAfterMatch, 3)
+		overflowFieldAfterMatch = appendTextUvarint(overflowFieldAfterMatch, 5)
+		overflowFieldAfterMatch = appendTextUvarint(overflowFieldAfterMatch, 2)
+		overflowFieldAfterMatch = appendTextUvarint(overflowFieldAfterMatch, 1)
+		overflowFieldAfterMatch = append(overflowFieldAfterMatch, 0)
+		overflowFieldAfterMatch = appendTextUvarint(overflowFieldAfterMatch, 1)
+		overflowFieldAfterMatch = appendTextUvarint(overflowFieldAfterMatch, uint64(math.MaxUint32)+1)
+
+		outOfRangeAfterMatch := buildNormHeader(textV2NormBlockValueVersion, 1, uint64(textV2DefaultNormBlockSize), 2, 2)
+		outOfRangeAfterMatch = appendTextUvarint(outOfRangeAfterMatch, 1)
+		outOfRangeAfterMatch = appendTextUvarint(outOfRangeAfterMatch, 1)
+		outOfRangeAfterMatch = append(outOfRangeAfterMatch, 0)
+		outOfRangeAfterMatch = appendTextUvarint(outOfRangeAfterMatch, 3)
+		outOfRangeAfterMatch = appendTextUvarint(outOfRangeAfterMatch, 5)
+		outOfRangeAfterMatch = appendTextUvarint(outOfRangeAfterMatch, uint64(textV2DefaultNormBlockSize)+1) // outside [1, 129)
+		outOfRangeAfterMatch = appendTextUvarint(outOfRangeAfterMatch, 1)
+		outOfRangeAfterMatch = append(outOfRangeAfterMatch, 0)
+		outOfRangeAfterMatch = appendTextUvarint(outOfRangeAfterMatch, 1)
+		outOfRangeAfterMatch = appendTextUvarint(outOfRangeAfterMatch, 1)
+
+		// Set up a live DB fixture (2 indexed fields) to exercise unadmitted normEntry
+		// both via oversized empty cache and via TinyLFU rejection.
+		d := openTextV2TestDB(t, t.TempDir(), false)
+		defer func() { _ = d.Close() }()
+		mgr := NewCollectionManager(d)
+		if _, err := mgr.CreateCollection(&CollectionMeta{Name: "docs"}); err != nil {
+			t.Fatalf("CreateCollection: %v", err)
+		}
+		col, err := mgr.OpenCollection("docs")
+		if err != nil {
+			t.Fatalf("OpenCollection: %v", err)
+		}
+		if _, err := col.InsertBatch([][]byte{[]byte("d1"), []byte("d2")}, [][]byte{
+			[]byte(`{"title":"a","body":"b"}`),
+			[]byte(`{"title":"c","body":"d"}`),
+		}); err != nil {
+			t.Fatalf("InsertBatch: %v", err)
+		}
+		def := TextIndexDefinition{
+			Name:    "lexical",
+			Version: TextIndexVersionV2,
+			Fields:  []TextIndexField{{Field: "title"}, {Field: "body"}},
+		}
+		if _, _, err := col.CreateTextIndex(def); err != nil {
+			t.Fatalf("CreateTextIndex: %v", err)
+		}
+		normRoot := collectionTextV2NormBlocksRootName("docs", "lexical")
+
+		newTinyLFUFullCache := func(t *testing.T) *textV2RewriteBlockCache {
+			t.Helper()
+			// Seed 6 hot blocks (exact 75% load of the 8-slot minIndex tier) plus a
+			// 256 B rawScratch buffer. Any 7th block requires doubling slots (8 -> 16),
+			// pushing prospective retention over maxBytes even for entryCount == 0 and
+			// forcing TinyLFU rejection against the freq=4 resident blocks.
+			const hotEntries = 64
+			const scratchCap = 256
+			hotBlockBytes := hotEntries * int(unsafe.Sizeof(textV2RewriteValidityEntry{}))
+			exactCap := textV2RewriteBlockCacheMinIndexBytes() + 6*hotBlockBytes + scratchCap
+			c := &textV2RewriteBlockCache{
+				maxBytes:   exactCap,
+				rawScratch: make([]byte, 0, scratchCap),
+			}
+			c.syncRetainedBytes()
+			for i := 0; i < 6; i++ {
+				bs := uint64((100+i)*128 + 1)
+				k := textV2RewriteBlockKey{kind: textV2RewriteBlockKindNorm, blockStart: bs}
+				var freq uint8
+				for n := 0; n < 4; n++ {
+					freq = c.noteAccess(k)
+				}
+				cached, putErr := c.putWithFreq(k, textV2RewriteDecodedBlock{
+					blockStart: bs,
+					blockSize:  textV2DefaultNormBlockSize,
+					fieldCount: 2,
+					entries:    make([]textV2RewriteValidityEntry, hotEntries),
+				}, freq)
+				if putErr != nil || !cached {
+					t.Fatalf("seed hot block %d cached=%v err=%v", bs, cached, putErr)
+				}
+			}
+			return c
+		}
 
 		cases := []struct {
 			name       string
@@ -2519,6 +2633,10 @@ func TestTextV2RewriteBlockCacheMalformedValidationParity(t *testing.T) {
 			{name: "unsupported_flags", raw: badFlags, wantSubstr: "unsupported flags"},
 			{name: "non_increasing_ordinal", raw: nonIncreasing, wantSubstr: "not strictly increasing"},
 			{name: "entry_count_exceeds_payload", raw: hugeCount, wantSubstr: "entry count too large"},
+			{name: "field_count_exceeds_payload", raw: fieldExceedsPayload, wantSubstr: "field count exceeds remaining payload"},
+			{name: "corrupt_flags_after_target_ordinal", raw: corruptFlagsAfterMatch, wantSubstr: "unsupported flags"},
+			{name: "field_length_overflow_after_target_ordinal", raw: overflowFieldAfterMatch, wantSubstr: "overflows uint32"},
+			{name: "ordinal_out_of_range_after_target_ordinal", raw: outOfRangeAfterMatch, wantSubstr: "outside block"},
 		}
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
@@ -2536,8 +2654,82 @@ func TestTextV2RewriteBlockCacheMalformedValidationParity(t *testing.T) {
 				if !strings.Contains(rewriteErr.Error(), tc.wantSubstr) {
 					t.Fatalf("norm error for %s = %q, want substring %q", tc.name, rewriteErr.Error(), tc.wantSubstr)
 				}
+				for _, targetOrd := range []uint64{1, 2} {
+					_, _, _, _, _, scanErr := scanTextV2RewriteNormEntryUnadmitted(tc.raw, targetOrd)
+					if scanErr == nil {
+						t.Fatalf("expected scanTextV2RewriteNormEntryUnadmitted(ord=%d) error for %s", targetOrd, tc.name)
+					}
+					if scanErr.Error() != rewriteErr.Error() {
+						t.Fatalf("unadmitted norm scan(ord=%d) error mismatch for %s:\n   scan=%q\nrewrite=%q",
+							targetOrd, tc.name, scanErr.Error(), rewriteErr.Error())
+					}
+				}
+
+				storedRaw := tc.raw
+				if storedRaw == nil {
+					storedRaw = []byte{}
+				}
+				corruptTextRootValue(t, d, "docs", normRoot, encodeTextV2BlockKey(1), storedRaw)
+				withTextCatalog(t, d, "docs", func(snap *backenddb.Snapshot, catalog *collectionCatalog) {
+					idxDef, _ := findTextIndex(catalog.meta.TextIndexes, "lexical")
+					searchCtx, ctxErr := newTextV2SearchContext(snap, catalog, idxDef, nil)
+					if ctxErr != nil {
+						t.Fatalf("newTextV2SearchContext: %v", ctxErr)
+					}
+
+					// Unadmitted via oversized empty cache.
+					oversizedCache := &textV2RewriteBlockCache{maxBytes: 64}
+					defer oversizedCache.close()
+					if _, _, entryErr := oversizedCache.normEntry(snap, catalog, searchCtx, 1); entryErr == nil || entryErr.Error() != rewriteErr.Error() {
+						t.Fatalf("oversized normEntry error for %s = %v, want %q", tc.name, entryErr, rewriteErr.Error())
+					}
+					if oversizedCache.bypasses != 0 {
+						t.Fatalf("oversized malformed normEntry incremented bypasses=%d", oversizedCache.bypasses)
+					}
+
+					// Unadmitted via TinyLFU rejection.
+					lfuCache := newTinyLFUFullCache(t)
+					defer lfuCache.close()
+					if _, _, entryErr := lfuCache.normEntry(snap, catalog, searchCtx, 1); entryErr == nil || entryErr.Error() != rewriteErr.Error() {
+						t.Fatalf("TinyLFU-rejected normEntry error for %s = %v, want %q", tc.name, entryErr, rewriteErr.Error())
+					}
+					if lfuCache.bypasses != 0 || lfuCache.evictions != 0 {
+						t.Fatalf("TinyLFU-rejected malformed normEntry mutated cache: bypasses=%d evictions=%d", lfuCache.bypasses, lfuCache.evictions)
+					}
+				})
 			})
 		}
+
+		// Also verify key/header mismatch (valid 1-field norm block in a 2-field index)
+		// fails closed identically when unadmitted without incrementing bypasses.
+		wrongFieldCountNorm := encodeTextV2NormBlockValue(textV2NormBlockValue{
+			BlockStart: 1,
+			BlockSize:  textV2DefaultNormBlockSize,
+			FieldCount: 1,
+			Entries:    []textV2NormBlockEntry{{Ordinal: 1, Generation: 1, FieldLengths: []uint32{3}}},
+		})
+		corruptTextRootValue(t, d, "docs", normRoot, encodeTextV2BlockKey(1), wrongFieldCountNorm)
+		withTextCatalog(t, d, "docs", func(snap *backenddb.Snapshot, catalog *collectionCatalog) {
+			idxDef, _ := findTextIndex(catalog.meta.TextIndexes, "lexical")
+			searchCtx, err := newTextV2SearchContext(snap, catalog, idxDef, nil)
+			if err != nil {
+				t.Fatalf("newTextV2SearchContext: %v", err)
+			}
+			admittedCache := newTextV2RewriteBlockCache()
+			_, _, wantErr := admittedCache.normEntry(snap, catalog, searchCtx, 1)
+			if wantErr == nil || !strings.Contains(wantErr.Error(), "key/value mismatch") {
+				t.Fatalf("admitted normEntry mismatch err=%v", wantErr)
+			}
+			lfuCache := newTinyLFUFullCache(t)
+			defer lfuCache.close()
+			_, _, gotErr := lfuCache.normEntry(snap, catalog, searchCtx, 1)
+			if gotErr == nil || gotErr.Error() != wantErr.Error() {
+				t.Fatalf("TinyLFU-rejected normEntry mismatch err=%v want %q", gotErr, wantErr.Error())
+			}
+			if lfuCache.bypasses != 0 || lfuCache.evictions != 0 {
+				t.Fatalf("mismatch mutated cache: bypasses=%d evictions=%d", lfuCache.bypasses, lfuCache.evictions)
+			}
+		})
 	})
 
 	t.Run("docmap_decode_parity", func(t *testing.T) {
@@ -2551,6 +2743,17 @@ func TestTextV2RewriteBlockCacheMalformedValidationParity(t *testing.T) {
 		})
 		if _, err := decodeTextV2RewriteDocMapBlock(validDocMap); err != nil {
 			t.Fatalf("valid docmap failed: %v", err)
+		}
+		if bs, bsz, e, found, err := scanTextV2RewriteDocMapEntryUnadmitted(validDocMap, 1); err != nil || !found ||
+			bs != 1 || bsz != textV2DefaultDocMapBlockSize || e != (textV2RewriteValidityEntry{Ordinal: 1, Generation: 1}) {
+			t.Fatalf("valid docmap scan(1): bs=%d bsz=%d e=%+v found=%v err=%v", bs, bsz, e, found, err)
+		}
+		if _, _, e, found, err := scanTextV2RewriteDocMapEntryUnadmitted(validDocMap, 2); err != nil || !found ||
+			e != (textV2RewriteValidityEntry{Ordinal: 2, Generation: 2, Flags: textV2DocFlagTombstone}) {
+			t.Fatalf("valid docmap scan(2): e=%+v found=%v err=%v", e, found, err)
+		}
+		if _, _, _, found, err := scanTextV2RewriteDocMapEntryUnadmitted(validDocMap, 3); err != nil || found {
+			t.Fatalf("valid docmap scan(3): found=%v err=%v want false/nil", found, err)
 		}
 
 		buildDocMapHeader := func(version byte, blockStart, blockSize, entryCount uint64) []byte {
@@ -2586,6 +2789,92 @@ func TestTextV2RewriteBlockCacheMalformedValidationParity(t *testing.T) {
 		nonIncreasing = append(nonIncreasing, 0)
 		nonIncreasing = appendTextBytes(nonIncreasing, []byte("b"))
 
+		hugeCount := buildDocMapHeader(textV2DocMapValueVersion, 1, uint64(textV2DefaultDocMapBlockSize), 10)
+		hugeCount = append(hugeCount, 1, 1)
+
+		// Corruption in entry[1] AFTER targetOrdinal=1 matched valid entry[0]:
+		corruptFlagsAfterMatch := buildDocMapHeader(textV2DocMapValueVersion, 1, uint64(textV2DefaultDocMapBlockSize), 2)
+		corruptFlagsAfterMatch = appendTextUvarint(corruptFlagsAfterMatch, 1)
+		corruptFlagsAfterMatch = appendTextUvarint(corruptFlagsAfterMatch, 1)
+		corruptFlagsAfterMatch = append(corruptFlagsAfterMatch, 0)
+		corruptFlagsAfterMatch = appendTextBytes(corruptFlagsAfterMatch, []byte("d1"))
+		corruptFlagsAfterMatch = appendTextUvarint(corruptFlagsAfterMatch, 2)
+		corruptFlagsAfterMatch = appendTextUvarint(corruptFlagsAfterMatch, 1)
+		corruptFlagsAfterMatch = append(corruptFlagsAfterMatch, 0x40) // unsupported flags in entry[1]
+		corruptFlagsAfterMatch = appendTextBytes(corruptFlagsAfterMatch, []byte("d2"))
+
+		emptyDocIDAfterMatch := buildDocMapHeader(textV2DocMapValueVersion, 1, uint64(textV2DefaultDocMapBlockSize), 2)
+		emptyDocIDAfterMatch = appendTextUvarint(emptyDocIDAfterMatch, 1)
+		emptyDocIDAfterMatch = appendTextUvarint(emptyDocIDAfterMatch, 1)
+		emptyDocIDAfterMatch = append(emptyDocIDAfterMatch, 0)
+		emptyDocIDAfterMatch = appendTextBytes(emptyDocIDAfterMatch, []byte("d1"))
+		emptyDocIDAfterMatch = appendTextUvarint(emptyDocIDAfterMatch, 2)
+		emptyDocIDAfterMatch = appendTextUvarint(emptyDocIDAfterMatch, 1)
+		emptyDocIDAfterMatch = append(emptyDocIDAfterMatch, 0)
+		emptyDocIDAfterMatch = appendTextUvarint(emptyDocIDAfterMatch, 0) // empty docID in entry[1]
+
+		outOfRangeAfterMatch := buildDocMapHeader(textV2DocMapValueVersion, 1, uint64(textV2DefaultDocMapBlockSize), 2)
+		outOfRangeAfterMatch = appendTextUvarint(outOfRangeAfterMatch, 1)
+		outOfRangeAfterMatch = appendTextUvarint(outOfRangeAfterMatch, 1)
+		outOfRangeAfterMatch = append(outOfRangeAfterMatch, 0)
+		outOfRangeAfterMatch = appendTextBytes(outOfRangeAfterMatch, []byte("d1"))
+		outOfRangeAfterMatch = appendTextUvarint(outOfRangeAfterMatch, uint64(textV2DefaultDocMapBlockSize)+1)
+		outOfRangeAfterMatch = appendTextUvarint(outOfRangeAfterMatch, 1)
+		outOfRangeAfterMatch = append(outOfRangeAfterMatch, 0)
+		outOfRangeAfterMatch = appendTextBytes(outOfRangeAfterMatch, []byte("d2"))
+
+		d := openTextV2TestDB(t, t.TempDir(), false)
+		defer func() { _ = d.Close() }()
+		mgr := NewCollectionManager(d)
+		if _, err := mgr.CreateCollection(&CollectionMeta{Name: "docs"}); err != nil {
+			t.Fatalf("CreateCollection: %v", err)
+		}
+		col, err := mgr.OpenCollection("docs")
+		if err != nil {
+			t.Fatalf("OpenCollection: %v", err)
+		}
+		if _, err := col.InsertBatch([][]byte{[]byte("d1"), []byte("d2")}, [][]byte{
+			[]byte(`{"body":"a"}`),
+			[]byte(`{"body":"b"}`),
+		}); err != nil {
+			t.Fatalf("InsertBatch: %v", err)
+		}
+		def := TextIndexDefinition{Name: "lexical", Version: TextIndexVersionV2, Fields: []TextIndexField{{Field: "body"}}}
+		if _, _, err := col.CreateTextIndex(def); err != nil {
+			t.Fatalf("CreateTextIndex: %v", err)
+		}
+		docMapRoot := collectionTextV2DocMapRootName("docs", "lexical")
+
+		newTinyLFUFullCache := func(t *testing.T) *textV2RewriteBlockCache {
+			t.Helper()
+			const hotEntries = 64
+			const scratchCap = 256
+			hotBlockBytes := hotEntries * int(unsafe.Sizeof(textV2RewriteValidityEntry{}))
+			exactCap := textV2RewriteBlockCacheMinIndexBytes() + 6*hotBlockBytes + scratchCap
+			c := &textV2RewriteBlockCache{
+				maxBytes:   exactCap,
+				rawScratch: make([]byte, 0, scratchCap),
+			}
+			c.syncRetainedBytes()
+			for i := 0; i < 6; i++ {
+				bs := uint64((100+i)*128 + 1)
+				k := textV2RewriteBlockKey{kind: textV2RewriteBlockKindDocMap, blockStart: bs}
+				var freq uint8
+				for n := 0; n < 4; n++ {
+					freq = c.noteAccess(k)
+				}
+				cached, putErr := c.putWithFreq(k, textV2RewriteDecodedBlock{
+					blockStart: bs,
+					blockSize:  textV2DefaultDocMapBlockSize,
+					entries:    make([]textV2RewriteValidityEntry, hotEntries),
+				}, freq)
+				if putErr != nil || !cached {
+					t.Fatalf("seed hot docmap block %d cached=%v err=%v", bs, cached, putErr)
+				}
+			}
+			return c
+		}
+
 		cases := []struct {
 			name       string
 			raw        []byte
@@ -2599,6 +2888,10 @@ func TestTextV2RewriteBlockCacheMalformedValidationParity(t *testing.T) {
 			{name: "zero_block_start", raw: zeroStart, wantSubstr: "block start cannot be zero"},
 			{name: "unsupported_flags", raw: badFlags, wantSubstr: "unsupported flags"},
 			{name: "non_increasing_ordinal", raw: nonIncreasing, wantSubstr: "not strictly increasing"},
+			{name: "entry_count_exceeds_payload", raw: hugeCount, wantSubstr: "entry count too large"},
+			{name: "corrupt_flags_after_target_ordinal", raw: corruptFlagsAfterMatch, wantSubstr: "unsupported flags"},
+			{name: "empty_document_id_after_target_ordinal", raw: emptyDocIDAfterMatch, wantSubstr: "missing document id"},
+			{name: "ordinal_out_of_range_after_target_ordinal", raw: outOfRangeAfterMatch, wantSubstr: "outside block"},
 		}
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
@@ -2616,8 +2909,79 @@ func TestTextV2RewriteBlockCacheMalformedValidationParity(t *testing.T) {
 				if !strings.Contains(rewriteErr.Error(), tc.wantSubstr) {
 					t.Fatalf("docmap error for %s = %q, want substring %q", tc.name, rewriteErr.Error(), tc.wantSubstr)
 				}
+				for _, targetOrd := range []uint64{1, 2} {
+					_, _, _, _, scanErr := scanTextV2RewriteDocMapEntryUnadmitted(tc.raw, targetOrd)
+					if scanErr == nil {
+						t.Fatalf("expected scanTextV2RewriteDocMapEntryUnadmitted(ord=%d) error for %s", targetOrd, tc.name)
+					}
+					if scanErr.Error() != rewriteErr.Error() {
+						t.Fatalf("unadmitted docmap scan(ord=%d) error mismatch for %s:\n   scan=%q\nrewrite=%q",
+							targetOrd, tc.name, scanErr.Error(), rewriteErr.Error())
+					}
+				}
+
+				storedRaw := tc.raw
+				if storedRaw == nil {
+					storedRaw = []byte{}
+				}
+				corruptTextRootValue(t, d, "docs", docMapRoot, encodeTextV2BlockKey(1), storedRaw)
+				withTextCatalog(t, d, "docs", func(snap *backenddb.Snapshot, catalog *collectionCatalog) {
+					idxDef, _ := findTextIndex(catalog.meta.TextIndexes, "lexical")
+					searchCtx, ctxErr := newTextV2SearchContext(snap, catalog, idxDef, nil)
+					if ctxErr != nil {
+						t.Fatalf("newTextV2SearchContext: %v", ctxErr)
+					}
+
+					oversizedCache := &textV2RewriteBlockCache{maxBytes: 64}
+					defer oversizedCache.close()
+					if _, _, entryErr := oversizedCache.docMapEntry(snap, catalog, searchCtx, 1); entryErr == nil || entryErr.Error() != rewriteErr.Error() {
+						t.Fatalf("oversized docMapEntry error for %s = %v, want %q", tc.name, entryErr, rewriteErr.Error())
+					}
+					if oversizedCache.bypasses != 0 {
+						t.Fatalf("oversized malformed docMapEntry incremented bypasses=%d", oversizedCache.bypasses)
+					}
+
+					lfuCache := newTinyLFUFullCache(t)
+					defer lfuCache.close()
+					if _, _, entryErr := lfuCache.docMapEntry(snap, catalog, searchCtx, 1); entryErr == nil || entryErr.Error() != rewriteErr.Error() {
+						t.Fatalf("TinyLFU-rejected docMapEntry error for %s = %v, want %q", tc.name, entryErr, rewriteErr.Error())
+					}
+					if lfuCache.bypasses != 0 || lfuCache.evictions != 0 {
+						t.Fatalf("TinyLFU-rejected malformed docMapEntry mutated cache: bypasses=%d evictions=%d", lfuCache.bypasses, lfuCache.evictions)
+					}
+				})
 			})
 		}
+
+		// Also verify key/header mismatch (valid docmap block for blockStart=129 stored at key 1)
+		// fails closed identically when unadmitted without incrementing bypasses.
+		wrongStartDocMap := encodeTextV2DocMapBlockValue(textV2DocMapBlockValue{
+			BlockStart: 129,
+			BlockSize:  textV2DefaultDocMapBlockSize,
+			Entries:    []textV2DocMapEntry{{Ordinal: 129, Generation: 1, DocumentID: []byte("d129")}},
+		})
+		corruptTextRootValue(t, d, "docs", docMapRoot, encodeTextV2BlockKey(1), wrongStartDocMap)
+		withTextCatalog(t, d, "docs", func(snap *backenddb.Snapshot, catalog *collectionCatalog) {
+			idxDef, _ := findTextIndex(catalog.meta.TextIndexes, "lexical")
+			searchCtx, err := newTextV2SearchContext(snap, catalog, idxDef, nil)
+			if err != nil {
+				t.Fatalf("newTextV2SearchContext: %v", err)
+			}
+			admittedCache := newTextV2RewriteBlockCache()
+			_, _, wantErr := admittedCache.docMapEntry(snap, catalog, searchCtx, 1)
+			if wantErr == nil || !strings.Contains(wantErr.Error(), "key/value mismatch") {
+				t.Fatalf("admitted docMapEntry mismatch err=%v", wantErr)
+			}
+			lfuCache := newTinyLFUFullCache(t)
+			defer lfuCache.close()
+			_, _, gotErr := lfuCache.docMapEntry(snap, catalog, searchCtx, 1)
+			if gotErr == nil || gotErr.Error() != wantErr.Error() {
+				t.Fatalf("TinyLFU-rejected docMapEntry mismatch err=%v want %q", gotErr, wantErr.Error())
+			}
+			if lfuCache.bypasses != 0 || lfuCache.evictions != 0 {
+				t.Fatalf("mismatch mutated cache: bypasses=%d evictions=%d", lfuCache.bypasses, lfuCache.evictions)
+			}
+		})
 	})
 
 	t.Run("lazy_docmap_lookup_preserved_for_stale_entries", func(t *testing.T) {
@@ -3000,4 +3364,572 @@ func BenchmarkTextV2RewritePlan_SteadyStateSealedCorpus(b *testing.B) {
 	b.ReportMetric(float64(last.TermsScanned), "terms_scanned/op")
 	b.ReportMetric(float64(last.TermsRewritten), "terms_rewritten/op")
 	b.ReportMetric(float64(last.PostingBlocksRead), "posting_blocks_read/op")
+}
+
+func textV2RewriteTestCacheCapForBlocks(blocks, entriesPerBlock, scratchCap int) int {
+	blockBytes, ok := textV2RewriteValidityEntrySliceBytes(uint64(entriesPerBlock))
+	if !ok {
+		panic("entriesPerBlock overflow")
+	}
+	return blocks*blockBytes + textV2RewriteBlockCacheMinIndexBytes() + scratchCap + blockBytes/2
+}
+
+func TestTextV2RewriteBlockCacheUnadmittedColdScanZeroAllocAndParity(t *testing.T) {
+	const (
+		hotBlockGroups  = 2  // 2 norm + 2 docmap = 4 hot blocks (ordinals 1, 129)
+		coldBlockGroups = 16 // 16 norm + 16 docmap = 32 cold blocks
+		docsPerBlock    = 128
+		docsN           = (hotBlockGroups + coldBlockGroups) * docsPerBlock
+	)
+
+	t.Run("legacy_inline_zero_alloc_and_bypass_counters", func(t *testing.T) {
+		d := openTextV2TestDB(t, t.TempDir(), false)
+		defer func() { _ = d.Close() }()
+
+		mgr := NewCollectionManager(d)
+		if _, err := mgr.CreateCollection(&CollectionMeta{Name: "docs"}); err != nil {
+			t.Fatalf("CreateCollection: %v", err)
+		}
+		col, err := mgr.OpenCollection("docs")
+		if err != nil {
+			t.Fatalf("OpenCollection: %v", err)
+		}
+		ids := make([][]byte, docsN)
+		docs := make([][]byte, docsN)
+		for i := 0; i < docsN; i++ {
+			ids[i] = []byte(fmt.Sprintf("d%04d", i))
+			docs[i] = []byte(`{"title":"t","body":"b"}`)
+		}
+		if _, err := col.InsertBatch(ids, docs); err != nil {
+			t.Fatalf("InsertBatch: %v", err)
+		}
+		def := TextIndexDefinition{
+			Name:    "lexical",
+			Version: TextIndexVersionV2,
+			Fields:  []TextIndexField{{Field: "title"}, {Field: "body"}},
+		}
+		if _, _, err := col.CreateTextIndex(def); err != nil {
+			t.Fatalf("CreateTextIndex: %v", err)
+		}
+
+		withTextCatalog(t, d, "docs", func(snap *backenddb.Snapshot, catalog *collectionCatalog) {
+			idxDef, ok := findTextIndex(catalog.meta.TextIndexes, "lexical")
+			if !ok {
+				t.Fatal("missing lexical index")
+			}
+			searchCtx, err := newTextV2SearchContext(snap, catalog, idxDef, nil)
+			if err != nil {
+				t.Fatalf("newTextV2SearchContext: %v", err)
+			}
+
+			// Derive maxBytes from target struct sizes so 4 hot blocks + minIndex +
+			// rawScratch fit comfortably while a 5th block is strictly rejected on
+			// both 64-bit and 32-bit (GOARCH=386) targets, and cap(rawScratch) <= maxBytes/4.
+			const scratchCap = 2048
+			cap4HotBlocks := textV2RewriteTestCacheCapForBlocks(4, docsPerBlock, scratchCap)
+			cache := &textV2RewriteBlockCache{
+				maxBytes:   cap4HotBlocks,
+				rawScratch: make([]byte, 0, scratchCap),
+			}
+			cache.syncRetainedBytes()
+			defer cache.close()
+
+			hotOrdinals := [2]uint64{1, 129}
+			for pass := 0; pass < 8; pass++ {
+				for _, ord := range hotOrdinals {
+					if e, ok, err := cache.normEntry(snap, catalog, searchCtx, ord); err != nil || !ok || e.Ordinal != ord {
+						t.Fatalf("warm normEntry(%d) entry=%+v ok=%v err=%v", ord, e, ok, err)
+					}
+					if e, ok, err := cache.docMapEntry(snap, catalog, searchCtx, ord); err != nil || !ok || e.Ordinal != ord {
+						t.Fatalf("warm docMapEntry(%d) entry=%+v ok=%v err=%v", ord, e, ok, err)
+					}
+				}
+			}
+			if cache.count != 4 || cache.bypasses != 0 || cache.evictions != 0 {
+				t.Fatalf("after hot warmup: count=%d bypasses=%d evictions=%d want 4/0/0", cache.count, cache.bypasses, cache.evictions)
+			}
+			if cache.scratchBytes() != 2048 {
+				t.Fatalf("expected pre-warmed rawScratch cap=2048 to be retained, got %d", cache.scratchBytes())
+			}
+
+			hitsBefore := cache.hits
+			missesBefore := cache.misses
+			var step uint64
+			allocs := testing.AllocsPerRun(100, func() {
+				for _, hotOrd := range hotOrdinals {
+					if e, ok, err := cache.normEntry(snap, catalog, searchCtx, hotOrd); err != nil || !ok || e.Ordinal != hotOrd {
+						t.Fatalf("hot normEntry(%d) ok=%v err=%v", hotOrd, ok, err)
+					}
+					if e, ok, err := cache.docMapEntry(snap, catalog, searchCtx, hotOrd); err != nil || !ok || e.Ordinal != hotOrd {
+						t.Fatalf("hot docMapEntry(%d) ok=%v err=%v", hotOrd, ok, err)
+					}
+				}
+				coldGroup := uint64(hotBlockGroups) + (step & uint64(coldBlockGroups-1))
+				// Vary target ordinal across start/middle/end of each 128-doc block.
+				coldOrd := coldGroup*docsPerBlock + 1 + ((step * 37) % docsPerBlock)
+				step++
+				normE, ok, err := cache.normEntry(snap, catalog, searchCtx, coldOrd)
+				if err != nil || !ok || normE.Ordinal != coldOrd || normE.Generation != 1 {
+					t.Fatalf("cold normEntry(%d) entry=%+v ok=%v err=%v", coldOrd, normE, ok, err)
+				}
+				docE, ok, err := cache.docMapEntry(snap, catalog, searchCtx, coldOrd)
+				if err != nil || !ok || docE.Ordinal != coldOrd || docE.Generation != 1 {
+					t.Fatalf("cold docMapEntry(%d) entry=%+v ok=%v err=%v", coldOrd, docE, ok, err)
+				}
+			})
+			if allocs != 0 {
+				t.Fatalf("TinyLFU-rejected cold normEntry+docMapEntry allocs=%v want 0", allocs)
+			}
+			if cache.evictions != 0 || cache.count != 4 {
+				t.Fatalf("hot working set disturbed: count=%d evictions=%d want 4/0", cache.count, cache.evictions)
+			}
+			if gotHits := cache.hits - hitsBefore; gotHits != 4*step {
+				t.Fatalf("hot hits=%d want %d", gotHits, 4*step)
+			}
+			if gotMisses := cache.misses - missesBefore; gotMisses != 2*step {
+				t.Fatalf("cold misses=%d want %d", gotMisses, 2*step)
+			}
+			if cache.bypasses != 2*step {
+				t.Fatalf("TinyLFU bypasses=%d want %d", cache.bypasses, 2*step)
+			}
+			if cache.retainedBytes > cap4HotBlocks || cache.peakBytes > cap4HotBlocks {
+				t.Fatalf("cap exceeded: retained=%d peak=%d max=%d", cache.retainedBytes, cache.peakBytes, cap4HotBlocks)
+			}
+
+			// Empty cache with oversized block derived from target struct sizes:
+			// 1 block + scratch + minIndex == oversizedMaxBytes + 1 (> maxBytes), while
+			// oversizedScratchCap <= oversizedMaxBytes/4 on both 64-bit and GOARCH=386
+			// so rawScratch is retained: 0 allocs AND bypasses == 0.
+			const oversizedScratchCap = 768
+			fullBlockBytes, ok := textV2RewriteValidityEntrySliceBytes(docsPerBlock)
+			if !ok {
+				t.Fatal("docsPerBlock byte size overflow")
+			}
+			oversizedMaxBytes := fullBlockBytes + textV2RewriteBlockCacheMinIndexBytes() + oversizedScratchCap - 1
+			if oversizedScratchCap > oversizedMaxBytes/4 {
+				t.Fatalf("oversizedScratchCap=%d exceeds oversizedMaxBytes/4=%d", oversizedScratchCap, oversizedMaxBytes/4)
+			}
+			oversizedCache := &textV2RewriteBlockCache{
+				maxBytes:   oversizedMaxBytes,
+				rawScratch: make([]byte, 0, oversizedScratchCap),
+			}
+			oversizedCache.syncRetainedBytes()
+			defer oversizedCache.close()
+			// Prime normReader once before counting steady-state oversized misses.
+			if e, ok, err := oversizedCache.normEntry(snap, catalog, searchCtx, 1); err != nil || !ok || e.Ordinal != 1 {
+				t.Fatalf("prime oversized normEntry: entry=%+v ok=%v err=%v", e, ok, err)
+			}
+			if oversizedCache.bypasses != 0 || oversizedCache.count != 0 {
+				t.Fatalf("after prime oversized normEntry: count=%d bypasses=%d want 0/0", oversizedCache.count, oversizedCache.bypasses)
+			}
+			oversizedAllocs := testing.AllocsPerRun(100, func() {
+				if e, ok, err := oversizedCache.normEntry(snap, catalog, searchCtx, 64); err != nil || !ok || e.Ordinal != 64 {
+					t.Fatalf("oversized normEntry(64): entry=%+v ok=%v err=%v", e, ok, err)
+				}
+			})
+			if oversizedAllocs != 0 {
+				t.Fatalf("oversized empty-cache normEntry allocs=%v want 0", oversizedAllocs)
+			}
+			if oversizedCache.bypasses != 0 || oversizedCache.count != 0 || oversizedCache.evictions != 0 {
+				t.Fatalf("oversized empty-cache counters: count=%d bypasses=%d evictions=%d want 0/0/0",
+					oversizedCache.count, oversizedCache.bypasses, oversizedCache.evictions)
+			}
+
+			// Ultra-tiny cap smaller than minIndex (both norm and docmap oversized on empty cache): bypasses must stay 0.
+			tinyMaxBytes := textV2RewriteBlockCacheMinIndexBytes() / 8
+			tinyCache := &textV2RewriteBlockCache{maxBytes: tinyMaxBytes}
+			defer tinyCache.close()
+			for _, ord := range []uint64{1, 128, 257, 512} {
+				if e, ok, err := tinyCache.normEntry(snap, catalog, searchCtx, ord); err != nil || !ok || e.Ordinal != ord {
+					t.Fatalf("tiny normEntry(%d) ok=%v err=%v", ord, ok, err)
+				}
+				if e, ok, err := tinyCache.docMapEntry(snap, catalog, searchCtx, ord); err != nil || !ok || e.Ordinal != ord {
+					t.Fatalf("tiny docMapEntry(%d) ok=%v err=%v", ord, ok, err)
+				}
+			}
+			if tinyCache.bypasses != 0 || tinyCache.count != 0 || tinyCache.retainedBytes != 0 || tinyCache.peakBytes != 0 {
+				t.Fatalf("tiny 64B cache state: count=%d bypasses=%d retained=%d peak=%d want all 0",
+					tinyCache.count, tinyCache.bypasses, tinyCache.retainedBytes, tinyCache.peakBytes)
+			}
+		})
+	})
+
+	t.Run("native_cow_budget_no_decoded_charge_on_unadmitted", func(t *testing.T) {
+		dir := t.TempDir()
+		opts := treedb.OptionsFor(treedb.ProfileNoWALFast, dir)
+		opts.MemtableMode = "cow_btree"
+		opts.DisableBackgroundPrune = true
+		opts.BackgroundCheckpointInterval = -1
+		opts.BackgroundCheckpointIdleDuration = -1
+
+		d, err := treedb.Open(opts)
+		if err != nil {
+			t.Fatalf("treedb.Open: %v", err)
+		}
+		b, err := d.NativeSemanticBackend()
+		if err != nil {
+			_ = d.Close()
+			t.Fatalf("NativeSemanticBackend: %v", err)
+		}
+		manager := NewCollectionManager(b)
+		cut, err := b.CaptureNativeSemanticState()
+		if err != nil {
+			_ = manager.Close()
+			_ = d.Close()
+			t.Fatalf("CaptureNativeSemanticState: %v", err)
+		}
+		budget := cut.NativeAllocator().(nativeHNSWAdmissionBudget)
+		if err := cut.Close(); err != nil {
+			_ = manager.Close()
+			_ = d.Close()
+			t.Fatalf("cut.Close: %v", err)
+		}
+		t.Cleanup(func() {
+			if err := manager.Close(); err != nil {
+				t.Errorf("manager.Close: %v", err)
+			}
+			if err := d.Close(); err != nil {
+				t.Errorf("d.Close: %v", err)
+			}
+			if s := budget.Stats(); s.TotalBytes != 0 || s.ExternalLeases != 0 {
+				t.Errorf("native budget leaked on close: %+v", s)
+			}
+		})
+
+		if _, err := manager.CreateCollection(&CollectionMeta{Name: "docs"}); err != nil {
+			t.Fatalf("CreateCollection: %v", err)
+		}
+		col, err := manager.OpenCollection("docs")
+		if err != nil {
+			t.Fatalf("OpenCollection: %v", err)
+		}
+		ids := make([][]byte, docsN)
+		docs := make([][]byte, docsN)
+		for i := 0; i < docsN; i++ {
+			ids[i] = []byte(fmt.Sprintf("d%04d", i))
+			docs[i] = []byte(`{"title":"t","body":"b"}`)
+		}
+		if _, err := col.InsertBatch(ids, docs); err != nil {
+			t.Fatalf("InsertBatch: %v", err)
+		}
+		def := TextIndexDefinition{
+			Name:    "lexical",
+			Version: TextIndexVersionV2,
+			Fields:  []TextIndexField{{Field: "title"}, {Field: "body"}},
+		}
+		if _, _, err := col.CreateTextIndex(def); err != nil {
+			t.Fatalf("CreateTextIndex: %v", err)
+		}
+
+		read, err := col.nativeJSON.Capture("docs")
+		if err != nil {
+			t.Fatalf("Capture: %v", err)
+		}
+		defer func() {
+			if err := read.Close(); err != nil {
+				t.Errorf("read.Close: %v", err)
+			}
+		}()
+		wsLease, err := read.engine.allocator.AdmitNativeBytes(0)
+		if err != nil {
+			t.Fatalf("AdmitNativeBytes: %v", err)
+		}
+		defer wsLease.Close()
+		var wsCharge uint64
+		admit := func(n uint64) error {
+			n = memtable.COWAllocationCharge(n)
+			if err := wsLease.Resize(wsCharge + n); err != nil {
+				return err
+			}
+			wsCharge += n
+			return nil
+		}
+		catalog, err := newNativeTextCatalog(read, admit)
+		if err != nil {
+			t.Fatalf("newNativeTextCatalog: %v", err)
+		}
+		idxDef, _ := findTextIndex(read.meta.TextIndexes, "lexical")
+		snap := read.capture.Snapshot()
+		searchCtx, err := newTextV2SearchContext(snap, catalog, idxDef, nil)
+		if err != nil {
+			t.Fatalf("newTextV2SearchContext: %v", err)
+		}
+
+		// Measure exact maximum temporary source record COW charge across all cold blocks.
+		var maxColdSrcCharge uint64
+		for g := hotBlockGroups; g < hotBlockGroups+coldBlockGroups; g++ {
+			blockStart := uint64(g*docsPerBlock + 1)
+			key := encodeTextV2BlockKey(blockStart)
+			for _, root := range []string{searchCtx.normBlocksRootName, searchCtx.docMapRootName} {
+				found, err := catalog.nativeText.withRecordAdmitted(root, key, nil, func(raw []byte) error {
+					if c := memtable.COWAllocationCharge(uint64(len(raw))); c > maxColdSrcCharge {
+						maxColdSrcCharge = c
+					}
+					return nil
+				})
+				if err != nil || !found {
+					t.Fatalf("probe raw block %d in %s found=%v err=%v", blockStart, root, found, err)
+				}
+			}
+		}
+
+		// 1. Oversized empty cache on nativeText: zero bypasses, zero decoded COW charge.
+		restoreTiny := setTextV2RewriteBlockCacheTestHook(textV2RewriteBlockCacheMinIndexBytes()/8, nil)
+		tinyCache, err := newTextV2RewriteBlockCacheForCatalog(catalog)
+		restoreTiny()
+		if err != nil {
+			t.Fatalf("newTextV2RewriteBlockCacheForCatalog(tiny): %v", err)
+		}
+		defer tinyCache.close()
+		for g := hotBlockGroups; g < hotBlockGroups+4; g++ {
+			ord := uint64(g*docsPerBlock + 17)
+			if e, ok, err := tinyCache.normEntry(snap, catalog, searchCtx, ord); err != nil || !ok || e.Ordinal != ord {
+				t.Fatalf("native tiny normEntry(%d) ok=%v err=%v", ord, ok, err)
+			}
+			if e, ok, err := tinyCache.docMapEntry(snap, catalog, searchCtx, ord); err != nil || !ok || e.Ordinal != ord {
+				t.Fatalf("native tiny docMapEntry(%d) ok=%v err=%v", ord, ok, err)
+			}
+		}
+		if tinyCache.bypasses != 0 || tinyCache.liveCharge != 0 || tinyCache.srcCharge != 0 {
+			t.Fatalf("native tiny cache state: bypasses=%d liveCharge=%d srcCharge=%d want all 0",
+				tinyCache.bypasses, tinyCache.liveCharge, tinyCache.srcCharge)
+		}
+		if wantMax := tinyCache.baseCharge + maxColdSrcCharge; tinyCache.peakCowBytes > wantMax {
+			t.Fatalf("native tiny peakCowBytes=%d exceeded base+src=%d (unadmitted scan charged decoded slice COW budget)",
+				tinyCache.peakCowBytes, wantMax)
+		}
+		tinyCache.close()
+
+		// 2. TinyLFU-rejected cold scan on nativeText: 4 hot blocks resident, 32 cold misses
+		// increment bypasses without ever charging reserveDecoded on COWBudget.
+		cap4BlocksNative := textV2RewriteTestCacheCapForBlocks(4, docsPerBlock, 0)
+		restoreCap := setTextV2RewriteBlockCacheTestHook(cap4BlocksNative, nil)
+		cache, err := newTextV2RewriteBlockCacheForCatalog(catalog)
+		restoreCap()
+		if err != nil {
+			t.Fatalf("newTextV2RewriteBlockCacheForCatalog: %v", err)
+		}
+		defer cache.close()
+
+		for pass := 0; pass < 6; pass++ {
+			for _, ord := range []uint64{1, 129} {
+				if _, ok, err := cache.normEntry(snap, catalog, searchCtx, ord); err != nil || !ok {
+					t.Fatalf("native warm normEntry(%d) ok=%v err=%v", ord, ok, err)
+				}
+				if _, ok, err := cache.docMapEntry(snap, catalog, searchCtx, ord); err != nil || !ok {
+					t.Fatalf("native warm docMapEntry(%d) ok=%v err=%v", ord, ok, err)
+				}
+			}
+		}
+		if cache.count != 4 || cache.bypasses != 0 {
+			t.Fatalf("native warmup count=%d bypasses=%d want 4/0", cache.count, cache.bypasses)
+		}
+		steadyLive := cache.liveCharge
+		steadyTotal := cache.baseCharge + cache.slotCharge + cache.nodeCharge + cache.liveCharge
+		cache.peakCowBytes = steadyTotal
+
+		for g := hotBlockGroups; g < hotBlockGroups+coldBlockGroups; g++ {
+			ord := uint64(g*docsPerBlock + 42)
+			if e, ok, err := cache.normEntry(snap, catalog, searchCtx, ord); err != nil || !ok || e.Ordinal != ord {
+				t.Fatalf("native cold normEntry(%d) ok=%v err=%v", ord, ok, err)
+			}
+			if e, ok, err := cache.docMapEntry(snap, catalog, searchCtx, ord); err != nil || !ok || e.Ordinal != ord {
+				t.Fatalf("native cold docMapEntry(%d) ok=%v err=%v", ord, ok, err)
+			}
+		}
+		if cache.bypasses != uint64(2*coldBlockGroups) || cache.evictions != 0 || cache.count != 4 {
+			t.Fatalf("native cold scan bypasses=%d evictions=%d count=%d want %d/0/4",
+				cache.bypasses, cache.evictions, cache.count, 2*coldBlockGroups)
+		}
+		if cache.liveCharge != steadyLive || cache.srcCharge != 0 {
+			t.Fatalf("native cold scan liveCharge=%d (want %d) srcCharge=%d (want 0)", cache.liveCharge, steadyLive, cache.srcCharge)
+		}
+		if wantMax := steadyTotal + maxColdSrcCharge; cache.peakCowBytes > wantMax {
+			t.Fatalf("native cold scan peakCowBytes=%d exceeded steady+src=%d (unadmitted scan charged decoded slice COW budget)",
+				cache.peakCowBytes, wantMax)
+		}
+	})
+}
+
+func BenchmarkTextV2RewriteBlockCache_ColdScanWorkingSet(b *testing.B) {
+	const (
+		hotBlockGroups  = 2  // 4 hot validity blocks (2 norm + 2 docmap)
+		coldBlockGroups = 32 // 64 cold validity blocks (32 norm + 32 docmap)
+		docsPerBlock    = 128
+		docsN           = (hotBlockGroups + coldBlockGroups) * docsPerBlock
+		scratchCap      = 2048
+	)
+
+	populate := func(tb testing.TB, col *Collection) TextIndexDefinition {
+		tb.Helper()
+		ids := make([][]byte, docsN)
+		docs := make([][]byte, docsN)
+		for i := 0; i < docsN; i++ {
+			ids[i] = []byte(fmt.Sprintf("d%04d", i))
+			docs[i] = []byte(`{"title":"t","body":"b"}`)
+		}
+		if _, err := col.InsertBatch(ids, docs); err != nil {
+			tb.Fatalf("InsertBatch: %v", err)
+		}
+		def := TextIndexDefinition{
+			Name:    "lexical",
+			Version: TextIndexVersionV2,
+			Fields:  []TextIndexField{{Field: "title"}, {Field: "body"}},
+		}
+		if _, _, err := col.CreateTextIndex(def); err != nil {
+			tb.Fatalf("CreateTextIndex: %v", err)
+		}
+		return def
+	}
+
+	runBench := func(b *testing.B, snap *backenddb.Snapshot, catalog *collectionCatalog, def TextIndexDefinition, prewarmScratch bool) {
+		searchCtx, err := newTextV2SearchContext(snap, catalog, def, nil)
+		if err != nil {
+			b.Fatalf("newTextV2SearchContext: %v", err)
+		}
+		cacheCap := textV2RewriteTestCacheCapForBlocks(4, docsPerBlock, 0)
+		if prewarmScratch {
+			cacheCap = textV2RewriteTestCacheCapForBlocks(4, docsPerBlock, scratchCap)
+		}
+		restore := setTextV2RewriteBlockCacheTestHook(cacheCap, nil)
+		cache, err := newTextV2RewriteBlockCacheForCatalog(catalog)
+		restore()
+		if err != nil {
+			b.Fatalf("newTextV2RewriteBlockCacheForCatalog: %v", err)
+		}
+		defer cache.close()
+		if prewarmScratch {
+			cache.rawScratch = make([]byte, 0, scratchCap)
+			cache.syncRetainedBytes()
+		}
+
+		hotOrdinals := [2]uint64{1, 129}
+		for pass := 0; pass < 8; pass++ {
+			for _, ord := range hotOrdinals {
+				if _, ok, err := cache.normEntry(snap, catalog, searchCtx, ord); err != nil || !ok {
+					b.Fatalf("warm normEntry(%d) ok=%v err=%v", ord, ok, err)
+				}
+				if _, ok, err := cache.docMapEntry(snap, catalog, searchCtx, ord); err != nil || !ok {
+					b.Fatalf("warm docMapEntry(%d) ok=%v err=%v", ord, ok, err)
+				}
+			}
+		}
+		if cache.count != 4 {
+			b.Fatalf("warmup cache.count=%d want 4", cache.count)
+		}
+
+		hitsBefore := cache.hits
+		missesBefore := cache.misses
+		bypassesBefore := cache.bypasses
+		evictionsBefore := cache.evictions
+
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			// 2 hot lookups (1 norm + 1 docmap) + 2 TinyLFU-rejected cold lookups (1 norm + 1 docmap).
+			hotOrd := hotOrdinals[i&1]
+			if _, ok, err := cache.normEntry(snap, catalog, searchCtx, hotOrd); err != nil || !ok {
+				b.Fatalf("hot normEntry: %v", err)
+			}
+			if _, ok, err := cache.docMapEntry(snap, catalog, searchCtx, hotOrd); err != nil || !ok {
+				b.Fatalf("hot docMapEntry: %v", err)
+			}
+			coldGroup := uint64(hotBlockGroups + (i & (coldBlockGroups - 1)))
+			coldOrd := coldGroup*docsPerBlock + 1 + uint64(i&127)
+			if _, ok, err := cache.normEntry(snap, catalog, searchCtx, coldOrd); err != nil || !ok {
+				b.Fatalf("cold normEntry: %v", err)
+			}
+			if _, ok, err := cache.docMapEntry(snap, catalog, searchCtx, coldOrd); err != nil || !ok {
+				b.Fatalf("cold docMapEntry: %v", err)
+			}
+		}
+		b.StopTimer()
+
+		hitsDelta := cache.hits - hitsBefore
+		missesDelta := cache.misses - missesBefore
+		bypassesDelta := cache.bypasses - bypassesBefore
+		evictionsDelta := cache.evictions - evictionsBefore
+		if hitsDelta != uint64(2*b.N) || missesDelta != uint64(2*b.N) || bypassesDelta != uint64(2*b.N) || evictionsDelta != 0 {
+			b.Fatalf("unexpected cache telemetry: hits=%d misses=%d bypasses=%d evictions=%d want %d/%d/%d/0",
+				hitsDelta, missesDelta, bypassesDelta, evictionsDelta, 2*b.N, 2*b.N, 2*b.N)
+		}
+		b.ReportMetric(float64(missesDelta)/float64(b.N), "cold_misses/op")
+		b.ReportMetric(float64(bypassesDelta)/float64(b.N), "bypasses/op")
+		b.ReportMetric(100*float64(hitsDelta)/float64(2*b.N), "hot_hit_%")
+	}
+
+	b.Run("legacy_inline", func(b *testing.B) {
+		d := openTextV2TestDB(b, b.TempDir(), false)
+		defer func() { _ = d.Close() }()
+		mgr := NewCollectionManager(d)
+		if _, err := mgr.CreateCollection(&CollectionMeta{Name: "docs"}); err != nil {
+			b.Fatalf("CreateCollection: %v", err)
+		}
+		col, err := mgr.OpenCollection("docs")
+		if err != nil {
+			b.Fatalf("OpenCollection: %v", err)
+		}
+		def := populate(b, col)
+		snap := d.AcquireSnapshot()
+		if snap == nil {
+			b.Fatal("snapshot nil")
+		}
+		defer func() { _ = snap.Close() }()
+		catalog, err := loadCollectionCatalog(snap, "docs")
+		if err != nil || catalog == nil {
+			b.Fatalf("loadCollectionCatalog: %v", err)
+		}
+		runBench(b, snap, catalog, def, true)
+	})
+
+	b.Run("native", func(b *testing.B) {
+		opts := treedb.OptionsFor(treedb.ProfileNoWALFast, b.TempDir())
+		opts.MemtableMode = "cow_btree"
+		opts.DisableBackgroundPrune = true
+		opts.BackgroundCheckpointInterval = -1
+		opts.BackgroundCheckpointIdleDuration = -1
+		d, err := treedb.Open(opts)
+		if err != nil {
+			b.Fatalf("treedb.Open: %v", err)
+		}
+		defer func() { _ = d.Close() }()
+		nb, err := d.NativeSemanticBackend()
+		if err != nil {
+			b.Fatalf("NativeSemanticBackend: %v", err)
+		}
+		mgr := NewCollectionManager(nb)
+		defer func() { _ = mgr.Close() }()
+		if _, err := mgr.CreateCollection(&CollectionMeta{Name: "docs"}); err != nil {
+			b.Fatalf("CreateCollection: %v", err)
+		}
+		col, err := mgr.OpenCollection("docs")
+		if err != nil {
+			b.Fatalf("OpenCollection: %v", err)
+		}
+		def := populate(b, col)
+		read, err := col.nativeJSON.Capture("docs")
+		if err != nil {
+			b.Fatalf("Capture: %v", err)
+		}
+		defer func() { _ = read.Close() }()
+		wsLease, err := read.engine.allocator.AdmitNativeBytes(0)
+		if err != nil {
+			b.Fatalf("AdmitNativeBytes: %v", err)
+		}
+		defer wsLease.Close()
+		var wsCharge uint64
+		admit := func(n uint64) error {
+			n = memtable.COWAllocationCharge(n)
+			if err := wsLease.Resize(wsCharge + n); err != nil {
+				return err
+			}
+			wsCharge += n
+			return nil
+		}
+		catalog, err := newNativeTextCatalog(read, admit)
+		if err != nil {
+			b.Fatalf("newNativeTextCatalog: %v", err)
+		}
+		runBench(b, read.capture.Snapshot(), catalog, def, false)
+	})
 }

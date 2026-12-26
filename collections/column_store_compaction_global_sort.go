@@ -1389,6 +1389,62 @@ func appendUvarint(dst []byte, v uint64) []byte {
 	return append(dst, tmp[:n]...)
 }
 
+func uvarintEncodedLen(v uint64) int64 {
+	n := int64(1)
+	for v >= 0x80 {
+		v >>= 7
+		n++
+	}
+	return n
+}
+
+func encodedDeclaredValueBinarySize(v columnDeclaredValue) int64 {
+	if !v.Present || v.Null {
+		return 1
+	}
+	switch v.Type {
+	case ColumnStoreValueInt64, ColumnStoreValueUint64, ColumnStoreValueDouble:
+		return 1 + 8
+	case ColumnStoreValueInt32, ColumnStoreValueUint32, ColumnStoreValueFloat32:
+		return 1 + 4
+	case ColumnStoreValueInt16, ColumnStoreValueUint16, ColumnStoreValueFloat16, ColumnStoreValueBFloat16:
+		return 1 + 2
+	case ColumnStoreValueInt8, ColumnStoreValueUint8, ColumnStoreValueBool:
+		return 1 + 1
+	case ColumnStoreValueString:
+		n := int64(len(v.String))
+		return 1 + uvarintEncodedLen(uint64(n)) + n
+	case ColumnStoreValueBytes:
+		n := int64(len(v.Bytes))
+		return 1 + uvarintEncodedLen(uint64(n)) + n
+	case ColumnStoreValueFloat32Vector:
+		n := int64(len(v.Float32Vector))
+		return 1 + uvarintEncodedLen(uint64(n)) + n*4
+	case ColumnStoreValueUint32List:
+		n := int64(len(v.Uint32List))
+		return 1 + uvarintEncodedLen(uint64(n)) + n*4
+	case ColumnStoreValueStringList:
+		total := 1 + uvarintEncodedLen(uint64(len(v.StringList)))
+		for _, s := range v.StringList {
+			n := int64(len(s))
+			total += uvarintEncodedLen(uint64(n)) + n
+		}
+		return total
+	case ColumnStoreValueAdjacencyList:
+		n := int64(len(v.AdjacencyList))
+		return 1 + uvarintEncodedLen(uint64(n)) + n*4
+	default:
+		dn := int64(len(v.DenseNumericVector))
+		bn := int64(len(v.Bytes))
+		return 1 +
+			uvarintEncodedLen(uint64(dn)) + dn +
+			uvarintEncodedLen(uint64(bn)) + bn +
+			uvarintEncodedLen(uint64(v.ElementsPerRow)) +
+			uvarintEncodedLen(uint64(v.BitsPerElement)) +
+			uvarintEncodedLen(uint64(v.BytesPerRow))
+	}
+}
+
 func encodeDeclaredValueBinary(dst []byte, v columnDeclaredValue) []byte {
 	var flag uint8 = compactFlagPresent
 	if !v.Present {
@@ -2242,14 +2298,56 @@ func (p *globalSortSplitterPlan) compareRemainingCols(
 }
 
 type globalSortSpillEncodeScratch struct {
-	flags        []uint8
-	codes        []uint32
-	localDictIdx []uint32 // pointer-free indices into source dict (zero []string copy on fast path)
-	localDict    []string // used only on fallback string path
-	localDictMap map[string]uint32
-	codeRemap    []uint32
-	codeRemapGen []uint32
-	remapEpoch   uint32
+	flags            []uint8
+	codes            []uint32
+	localDictIdx     []uint32 // pointer-free indices into source dict (zero []string copy on fast path)
+	localDict        []string // used only on fallback string path
+	localDictMap     map[string]uint32
+	codeRemap        []uint32
+	codeRemapGen     []uint32
+	remapEpoch       uint32
+	preflightGen     []uint32
+	preflightEpoch   uint32
+	preflightStrMaps []map[string]struct{}
+}
+
+func (s *globalSortSpillEncodeScratch) nextPreflightEpoch(totalDictCodes int) uint32 {
+	if totalDictCodes <= 0 {
+		return 0
+	}
+	if cap(s.preflightGen) < totalDictCodes {
+		s.preflightGen = make([]uint32, totalDictCodes)
+		s.preflightEpoch = 1
+		return 1
+	}
+	s.preflightGen = s.preflightGen[:totalDictCodes]
+	s.preflightEpoch++
+	if s.preflightEpoch == 0 {
+		clear(s.preflightGen)
+		s.preflightEpoch = 1
+	}
+	return s.preflightEpoch
+}
+
+func (s *globalSortSpillEncodeScratch) preparePreflightStrMaps(count int) []map[string]struct{} {
+	if count <= 0 {
+		return nil
+	}
+	if cap(s.preflightStrMaps) < count {
+		next := make([]map[string]struct{}, count)
+		copy(next, s.preflightStrMaps)
+		s.preflightStrMaps = next
+	} else {
+		s.preflightStrMaps = s.preflightStrMaps[:count]
+	}
+	for i := 0; i < count; i++ {
+		if s.preflightStrMaps[i] == nil {
+			s.preflightStrMaps[i] = make(map[string]struct{})
+		} else {
+			clear(s.preflightStrMaps[i])
+		}
+	}
+	return s.preflightStrMaps
 }
 
 func (s *globalSortSpillEncodeScratch) prepareCodes(n int) []uint32 {
@@ -3707,132 +3805,18 @@ func shrinkGlobalSortSpillBatchCount(curCount int, payloadLen, maxFramePayload i
 	return next
 }
 
-func initialGlobalSortSpillBatchCount(totalRows int, fixedDictBytes, rowBytes, maxFramePayload int64) int {
-	if totalRows <= 1 {
-		return totalRows
+// maybeReleaseOversizedSpillBuf drops a reusable spill encoding buffer if an
+// outlier frame caused its capacity to grow well beyond the frame target, so
+// oversized allocations are not retained across subsequent frames.
+func maybeReleaseOversizedSpillBuf(buf []byte, maxFramePayload int64) []byte {
+	retainCap := maxFramePayload * 2
+	if retainCap < 8<<20 {
+		retainCap = 8 << 20
 	}
-	if maxFramePayload <= 0 {
-		return totalRows
+	if int64(cap(buf)) > retainCap {
+		return nil
 	}
-	totalEst := fixedDictBytes + rowBytes
-	if totalEst <= maxFramePayload {
-		return totalRows
-	}
-	if fixedDictBytes > 0 && fixedDictBytes < maxFramePayload && rowBytes > 0 {
-		return shrinkGlobalSortSpillBatchCount(totalRows, rowBytes, maxFramePayload-fixedDictBytes)
-	}
-	return shrinkGlobalSortSpillBatchCount(totalRows, totalEst, maxFramePayload)
-}
-
-type globalSortSpillBatchSizer struct {
-	batchRows         int
-	lastOverflowCount int
-	prevCount         int
-	prevPayload       int64
-}
-
-func (s *globalSortSpillBatchSizer) onOverflow(curCount int, payloadLen, maxFramePayload int64) int {
-	if s.lastOverflowCount == 0 || curCount < s.lastOverflowCount {
-		s.lastOverflowCount = curCount
-	}
-	return shrinkGlobalSortSpillBatchCount(curCount, payloadLen, maxFramePayload)
-}
-
-func (s *globalSortSpillBatchSizer) onEmit(emittedCount, remaining int, payloadLen, maxFramePayload int64, didShrink bool) {
-	if remaining <= 0 {
-		s.batchRows = 0
-		return
-	}
-	// A single row exceeding maxFramePayload is an outlier whose size does not
-	// characterize subsequent rows: clear the ceiling/history and probe again.
-	if emittedCount == 1 && payloadLen > maxFramePayload {
-		s.lastOverflowCount = 0
-		s.prevCount = 0
-		s.prevPayload = 0
-		nextBatch := 2
-		if nextBatch > remaining {
-			nextBatch = remaining
-		}
-		s.batchRows = nextBatch
-		return
-	}
-
-	nextBatch := s.batchRows
-	if emittedCount < nextBatch {
-		nextBatch = emittedCount
-	}
-
-	if payloadLen <= 0 {
-		s.lastOverflowCount = 0
-		nextBatch = remaining
-	} else if payloadLen < maxFramePayload/2 {
-		// Plenty of headroom: clear stale overflow ceiling and grow.
-		s.lastOverflowCount = 0
-		grown := emittedCount * 2
-		if grown < emittedCount+1 {
-			grown = emittedCount + 1
-		}
-		if int64(emittedCount) <= math.MaxInt64/maxFramePayload {
-			est := int((int64(emittedCount) * maxFramePayload) / payloadLen)
-			if est > grown {
-				if maxJump := emittedCount * 4; est > maxJump {
-					est = maxJump
-				}
-				grown = est
-			}
-		}
-		if grown > nextBatch {
-			nextBatch = grown
-		}
-	} else if !didShrink && payloadLen < maxFramePayload && emittedCount < remaining && s.lastOverflowCount == 0 {
-		// Payload is in [maxFramePayload/2, maxFramePayload) without an observed
-		// overflow ceiling (e.g. a shared dictionary dominates a small initial
-		// batch while marginal per-row bytes are tiny). Grow geometrically and,
-		// once two points are observed, jump using the marginal bytes/row slope.
-		grown := emittedCount * 2
-		if grown < emittedCount+1 {
-			grown = emittedCount + 1
-		}
-		if s.prevCount > 0 && emittedCount > s.prevCount {
-			deltaRows := int64(emittedCount - s.prevCount)
-			deltaBytes := payloadLen - s.prevPayload
-			headroom := maxFramePayload - payloadLen
-			if deltaBytes <= 0 {
-				grown = remaining
-			} else if headroom > 0 {
-				var extra int
-				if deltaRows <= math.MaxInt64/headroom {
-					extra = int((headroom * deltaRows) / deltaBytes)
-				} else {
-					extra = int(float64(headroom) * (float64(deltaRows) / float64(deltaBytes)))
-				}
-				// Target 80% of remaining headroom to converge quickly without
-				// overshooting on the very next frame.
-				extra = (extra * 4) / 5
-				if cand := emittedCount + extra; cand > grown {
-					grown = cand
-				}
-			}
-		}
-		if grown > nextBatch {
-			nextBatch = grown
-		}
-	}
-
-	if didShrink && s.lastOverflowCount > 1 && nextBatch >= s.lastOverflowCount {
-		nextBatch = s.lastOverflowCount - 1
-	}
-
-	s.prevCount = emittedCount
-	s.prevPayload = payloadLen
-
-	if nextBatch < 1 {
-		nextBatch = 1
-	}
-	if nextBatch > remaining {
-		nextBatch = remaining
-	}
-	s.batchRows = nextBatch
+	return buf
 }
 
 func writeGlobalSortSpillFrame(bw *bufio.Writer, raw []byte, _ *[]byte) error {
@@ -4778,94 +4762,169 @@ func encodeCompactBucketSpillChunk(dst []byte, bucket *compactSortBucket, order 
 	return dst
 }
 
-func estimateCompactBucketSpillBytes(
-	bucket *compactSortBucket,
-	order []uint32,
-	encodeScratch *globalSortSpillEncodeScratch,
-) (fixedDictBytes, rowBytes int64) {
-	n := int64(len(order))
-	if n == 0 || bucket == nil {
-		return 0, 4
+type compactBucketPreflightCol struct {
+	colIdx      int
+	isString    bool
+	genBase     int
+	dictLen     int
+	hasFlags    bool
+	uniqueCount int
+	codeWidth   int64
+}
+
+type compactBucketPreflightPlan struct {
+	baseHeaderBytes   int64
+	fixedPerRowBytes  int64
+	nullableFlagSlack int64
+	totalDictCodes    int
+	dynCols           []compactBucketPreflightCol
+}
+
+func buildCompactBucketPreflightPlan(bucket *compactSortBucket) compactBucketPreflightPlan {
+	plan := compactBucketPreflightPlan{
+		baseHeaderBytes: 4, // uint32 row count
 	}
-	if encodeScratch == nil {
-		encodeScratch = &globalSortSpillEncodeScratch{}
-	}
-	rowBytes = 4
-	for _, r := range order {
-		idLen := int64(len(bucket.idAt(int(r))))
-		if idLen < 0x80 {
-			rowBytes += 1 + idLen
-		} else {
-			rowBytes += binary.MaxVarintLen64 + idLen
-		}
+	if bucket == nil {
+		return plan
 	}
 	for ci := range bucket.cols {
 		col := &bucket.cols[ci]
+		hasFlags := col.flags != nil
 		switch col.spec.ValueType {
 		case ColumnStoreValueInt64, ColumnStoreValueUint64, ColumnStoreValueDouble:
-			rowBytes += 1 + n*8
-			if col.flags != nil {
-				rowBytes += n
+			plan.baseHeaderBytes++
+			plan.fixedPerRowBytes += 8
+			if hasFlags {
+				plan.fixedPerRowBytes++
+				plan.nullableFlagSlack++
 			}
 		case ColumnStoreValueInt32, ColumnStoreValueUint32, ColumnStoreValueFloat32:
-			rowBytes += 1 + n*4
-			if col.flags != nil {
-				rowBytes += n
+			plan.baseHeaderBytes++
+			plan.fixedPerRowBytes += 4
+			if hasFlags {
+				plan.fixedPerRowBytes++
+				plan.nullableFlagSlack++
 			}
 		case ColumnStoreValueInt16, ColumnStoreValueUint16:
-			rowBytes += 1 + n*2
-			if col.flags != nil {
-				rowBytes += n
+			plan.baseHeaderBytes++
+			plan.fixedPerRowBytes += 2
+			if hasFlags {
+				plan.fixedPerRowBytes++
+				plan.nullableFlagSlack++
 			}
 		case ColumnStoreValueInt8, ColumnStoreValueUint8, ColumnStoreValueBool:
-			rowBytes += 1 + n
-			if col.flags != nil {
-				rowBytes += n
+			plan.baseHeaderBytes++
+			plan.fixedPerRowBytes++
+			if hasFlags {
+				plan.fixedPerRowBytes++
+				plan.nullableFlagSlack++
 			}
 		case ColumnStoreValueString:
+			plan.baseHeaderBytes += 5 // allPresent byte + uint32 dict count
 			dictLen := col.strDict.count()
-			epoch := encodeScratch.nextRemapEpoch(dictLen)
-			codeRemapGen := encodeScratch.codeRemapGen
-			srcCodes := col.codes
-			srcFlags := col.flags
-			uniqueCount := 0
-			for _, r := range order {
-				if srcFlags != nil && srcFlags[r] != compactFlagPresent {
-					continue
-				}
-				sc := srcCodes[r]
-				if int(sc) < dictLen && codeRemapGen[sc] != epoch {
-					codeRemapGen[sc] = epoch
-					uniqueCount++
-					sLen := int64(len(col.strDict.bytesAt(sc)))
-					if sLen < 0x80 {
-						fixedDictBytes += 1 + sLen
-					} else {
-						fixedDictBytes += binary.MaxVarintLen64 + sLen
-					}
-				}
+			plan.dynCols = append(plan.dynCols, compactBucketPreflightCol{
+				colIdx:   ci,
+				isString: true,
+				genBase:  plan.totalDictCodes,
+				dictLen:  dictLen,
+				hasFlags: hasFlags,
+			})
+			plan.totalDictCodes += dictLen
+			if hasFlags {
+				plan.nullableFlagSlack++
 			}
-			codeWidth := int64(1)
-			if uniqueCount > 0x4000 {
-				codeWidth = 5
-			} else if uniqueCount > 0x80 {
-				codeWidth = 2
-			}
-			if srcFlags != nil {
-				codeWidth++
-			}
-			rowBytes += 5 + n*codeWidth
 		default:
-			if len(col.fallback) > 0 {
-				for _, r := range order {
-					rowBytes += estimateColumnDeclaredValueBytes(col.fallback[r])
-				}
-			} else {
-				rowBytes += 1 + n*16
-			}
+			plan.dynCols = append(plan.dynCols, compactBucketPreflightCol{
+				colIdx: ci,
+			})
 		}
 	}
-	return fixedDictBytes, rowBytes
+	return plan
+}
+
+// selectNextCompactBucketSpillSpan scans order[start:] incrementally and
+// returns the largest non-empty span [start:end] whose preflight encoded size
+// fits within maxFramePayload (charging each distinct dictionary entry once per
+// span). It fails closed before allocation if row start alone exceeds the
+// 31-bit wire limit (0x7fffffff).
+func selectNextCompactBucketSpillSpan(
+	plan *compactBucketPreflightPlan,
+	bucket *compactSortBucket,
+	order []uint32,
+	start int,
+	maxFramePayload int64,
+	encodeScratch *globalSortSpillEncodeScratch,
+) (int, error) {
+	epoch := encodeScratch.nextPreflightEpoch(plan.totalDictCodes)
+	preflightGen := encodeScratch.preflightGen
+	for di := range plan.dynCols {
+		plan.dynCols[di].uniqueCount = 0
+		plan.dynCols[di].codeWidth = 1
+	}
+
+	spanBytes := plan.baseHeaderBytes
+	end := start
+	for i := start; i < len(order); i++ {
+		r := order[i]
+		rowsInSpan := i - start + 1
+		idLen := int64(len(bucket.idAt(int(r))))
+		rowDelta := plan.fixedPerRowBytes + uvarintEncodedLen(uint64(idLen)) + idLen
+
+		for di := range plan.dynCols {
+			dc := &plan.dynCols[di]
+			col := &bucket.cols[dc.colIdx]
+			if dc.isString {
+				if dc.hasFlags {
+					rowDelta++
+					if col.flags[r] != compactFlagPresent {
+						continue
+					}
+				}
+				sc := int(col.codes[r])
+				if sc >= 0 && sc < dc.dictLen {
+					slot := dc.genBase + sc
+					if preflightGen[slot] != epoch {
+						preflightGen[slot] = epoch
+						sLen := int64(len(col.strDict.bytesAt(uint32(sc))))
+						rowDelta += uvarintEncodedLen(uint64(sLen)) + sLen
+						dc.uniqueCount++
+						if dc.uniqueCount == 0x81 {
+							dc.codeWidth = 2
+							rowDelta += int64(rowsInSpan - 1)
+						} else if dc.uniqueCount == 0x4001 {
+							dc.codeWidth = 5
+							rowDelta += int64(rowsInSpan-1) * 3
+						}
+					}
+				}
+				rowDelta += dc.codeWidth
+			} else if len(col.fallback) > 0 {
+				rowDelta += encodedDeclaredValueBinarySize(col.fallback[r])
+			} else {
+				rowDelta++
+			}
+		}
+
+		nextBytes := spanBytes + rowDelta
+		if rowsInSpan == 1 {
+			minFirstRowBytes := nextBytes - plan.nullableFlagSlack
+			if _, err := encodeGlobalSortSpillFrameHeader(minFirstRowBytes, false); err != nil {
+				return 0, err
+			}
+			spanBytes = nextBytes
+			end = i + 1
+			if spanBytes >= maxFramePayload {
+				break
+			}
+			continue
+		}
+		if nextBytes > maxFramePayload {
+			break
+		}
+		spanBytes = nextBytes
+		end = i + 1
+	}
+	return end, nil
 }
 
 func writeCompactBucketSpillFrames(
@@ -4886,39 +4945,37 @@ func writeCompactBucketSpillFrames(
 	if encodeScratch == nil {
 		encodeScratch = &globalSortSpillEncodeScratch{}
 	}
-	sizer := globalSortSpillBatchSizer{batchRows: len(order)}
-	if bucket != nil && bucket.rows > 0 && len(order) > 1 {
-		if bucketEst := bucket.estimatedBytes(); bucketEst > maxFramePayload {
-			fixedDictBytes, rowBytes := estimateCompactBucketSpillBytes(bucket, order, encodeScratch)
-			sizer.batchRows = initialGlobalSortSpillBatchCount(len(order), fixedDictBytes, rowBytes, maxFramePayload)
-		}
+
+	// Fast path: whole bucket fits comfortably within maxFramePayload.
+	needPreflight := bucket != nil && bucket.rows > 0 && bucket.estimatedBytes() > maxFramePayload
+	var plan compactBucketPreflightPlan
+	if needPreflight {
+		plan = buildCompactBucketPreflightPlan(bucket)
 	}
 
 	framesWritten := 0
 	for start := 0; start < len(order); {
-		remaining := len(order) - start
-		subCount := sizer.batchRows
-		if subCount > remaining {
-			subCount = remaining
+		end := len(order)
+		if needPreflight {
+			var err error
+			end, err = selectNextCompactBucketSpillSpan(&plan, bucket, order, start, maxFramePayload, encodeScratch)
+			if err != nil {
+				return rawBuf, framesWritten, err
+			}
 		}
-		if subCount < 1 {
-			subCount = 1
-		}
-		didShrink := false
 		for {
-			rawBuf = encodeCompactBucketSpillChunk(rawBuf, bucket, order[start:start+subCount], encodeScratch)
+			rawBuf = encodeCompactBucketSpillChunk(rawBuf, bucket, order[start:end], encodeScratch)
 			payloadLen := int64(len(rawBuf))
-			if payloadLen > maxFramePayload && subCount > 1 {
-				didShrink = true
-				subCount = sizer.onOverflow(subCount, payloadLen, maxFramePayload)
+			if payloadLen > maxFramePayload && end-start > 1 {
+				end = start + shrinkGlobalSortSpillBatchCount(end-start, payloadLen, maxFramePayload)
 				continue
 			}
 			if err := writeGlobalSortSpillFrame(bw, rawBuf, compBuf); err != nil {
 				return rawBuf, framesWritten, err
 			}
+			rawBuf = maybeReleaseOversizedSpillBuf(rawBuf, maxFramePayload)
 			framesWritten++
-			start += subCount
-			sizer.onEmit(subCount, len(order)-start, payloadLen, maxFramePayload, didShrink)
+			start = end
 			break
 		}
 	}
@@ -8810,191 +8867,259 @@ func (c *Collection) partitionInsertOnlyPartsToSpill(
 	return totalBytes.Load(), ctx.Err()
 }
 
-func estimateGlobalSortScatterBucketSpillBytes(
+const (
+	scatterPreflightColTypedDictStr uint8 = iota + 1
+	scatterPreflightColFallbackStr
+	scatterPreflightColDeclaredVal
+)
+
+type scatterSpillPreflightCol struct {
+	kind        uint8
+	route       insertOnlyColumnRoute
+	genBase     int
+	dictLen     int
+	nullable    bool
+	strMapIdx   int
+	uniqueCount int
+	codeWidth   int64
+}
+
+type scatterSpillPreflightPlan struct {
+	baseHeaderBytes   int64
+	fixedPerRowBytes  int64
+	nullableFlagSlack int64
+	varIDs            bool
+	totalDictCodes    int
+	strMapCount       int
+	dynCols           []scatterSpillPreflightCol
+}
+
+func buildScatterSpillPreflightPlan(
 	cols []ColumnStoreColumn,
 	colRoutes []insertOnlyColumnRoute,
+	partIDs *globalSortPartIDs,
+	partBuf *globalSortTypedPartBuffer,
+) scatterSpillPreflightPlan {
+	plan := scatterSpillPreflightPlan{
+		baseHeaderBytes: 4, // uint32 row count
+	}
+	if partIDs != nil {
+		if partIDs.isDenseRange {
+			plan.fixedPerRowBytes += 9
+		} else if partIDs.fixedWidth > 0 {
+			w := int64(partIDs.fixedWidth)
+			plan.fixedPerRowBytes += uvarintEncodedLen(uint64(w)) + w
+		} else {
+			plan.varIDs = true
+		}
+	}
+
+	for ci := range cols {
+		vt := cols[ci].ValueType
+		route := colRoutes[ci]
+		var tc *globalSortTypedPartCol
+		if route.isTyped && partBuf != nil && route.srcIdx < len(partBuf.columns) {
+			tc = &partBuf.columns[route.srcIdx]
+		}
+		mayHaveFlags := cols[ci].Nullable || !route.isTyped || tc == nil || tc.kind == gsPartColNullableScalar || tc.kind == gsPartColFallback
+		switch vt {
+		case ColumnStoreValueInt64, ColumnStoreValueUint64, ColumnStoreValueDouble:
+			plan.baseHeaderBytes++
+			plan.fixedPerRowBytes += 8
+			if mayHaveFlags {
+				plan.fixedPerRowBytes++
+				plan.nullableFlagSlack++
+			}
+		case ColumnStoreValueInt32, ColumnStoreValueUint32, ColumnStoreValueFloat32:
+			plan.baseHeaderBytes++
+			plan.fixedPerRowBytes += 4
+			if mayHaveFlags {
+				plan.fixedPerRowBytes++
+				plan.nullableFlagSlack++
+			}
+		case ColumnStoreValueInt16, ColumnStoreValueUint16:
+			plan.baseHeaderBytes++
+			plan.fixedPerRowBytes += 2
+			if mayHaveFlags {
+				plan.fixedPerRowBytes++
+				plan.nullableFlagSlack++
+			}
+		case ColumnStoreValueInt8, ColumnStoreValueUint8, ColumnStoreValueBool:
+			plan.baseHeaderBytes++
+			plan.fixedPerRowBytes++
+			if mayHaveFlags {
+				plan.fixedPerRowBytes++
+				plan.nullableFlagSlack++
+			}
+		case ColumnStoreValueString:
+			plan.baseHeaderBytes += 5 // allPresent byte + uint32 dict count
+			if tc != nil && len(tc.dictByCode) > 0 && (tc.kind == gsPartColString || (tc.kind == gsPartColNullableScalar && tc.scalarType == typedColumnCompactScalarString)) {
+				nullable := tc.kind == gsPartColNullableScalar
+				dictLen := len(tc.dictByCode)
+				plan.dynCols = append(plan.dynCols, scatterSpillPreflightCol{
+					kind:     scatterPreflightColTypedDictStr,
+					route:    route,
+					genBase:  plan.totalDictCodes,
+					dictLen:  dictLen,
+					nullable: nullable,
+				})
+				plan.totalDictCodes += dictLen
+				if nullable {
+					plan.nullableFlagSlack++
+				}
+			} else {
+				plan.dynCols = append(plan.dynCols, scatterSpillPreflightCol{
+					kind:      scatterPreflightColFallbackStr,
+					route:     route,
+					strMapIdx: plan.strMapCount,
+					nullable:  true,
+				})
+				plan.strMapCount++
+				plan.nullableFlagSlack++
+			}
+		default:
+			plan.dynCols = append(plan.dynCols, scatterSpillPreflightCol{
+				kind:  scatterPreflightColDeclaredVal,
+				route: route,
+			})
+		}
+	}
+	return plan
+}
+
+// selectNextGlobalSortScatterSpillSpan scans refs[start:] incrementally and
+// returns the largest non-empty span [start:end] whose preflight encoded size
+// fits within maxFramePayload (charging each distinct dictionary entry once per
+// span). It fails closed before allocation if row start alone exceeds the
+// 31-bit wire limit (0x7fffffff).
+func selectNextGlobalSortScatterSpillSpan(
+	plan *scatterSpillPreflightPlan,
 	partIDs *globalSortPartIDs,
 	rowAssetVals [][]columnDeclaredValue,
 	partBuf *globalSortTypedPartBuffer,
 	refs []spillRowRef,
-	partEstBytes int64,
+	start int,
 	maxFramePayload int64,
 	encodeScratch *globalSortSpillEncodeScratch,
-) (fixedDictBytes, rowBytes int64) {
-	est := int64(estimateGlobalSortSpillChunkBytes(cols, partIDs, len(refs)))
-	if est < 0 {
-		return 0, maxFramePayload + 1
-	}
-	if est > maxFramePayload || partEstBytes <= maxFramePayload {
-		return 0, est
-	}
-	if encodeScratch == nil {
-		encodeScratch = &globalSortSpillEncodeScratch{}
+) (int, error) {
+	epoch := encodeScratch.nextPreflightEpoch(plan.totalDictCodes)
+	preflightGen := encodeScratch.preflightGen
+	strMaps := encodeScratch.preparePreflightStrMaps(plan.strMapCount)
+	for di := range plan.dynCols {
+		plan.dynCols[di].uniqueCount = 0
+		plan.dynCols[di].codeWidth = 1
 	}
 
-	n := int64(len(refs))
-	rowBytes = 4
-	if partIDs != nil {
-		if partIDs.isDenseRange {
-			rowBytes += n * 9
-		} else if partIDs.fixedWidth > 0 {
-			w := int64(partIDs.fixedWidth)
-			if w < 0x80 {
-				rowBytes += n * (1 + w)
-			} else {
-				rowBytes += n * (binary.MaxVarintLen64 + w)
-			}
-		} else {
-			offsets := partIDs.offsets
-			for _, ref := range refs {
-				idLen := int64(offsets[ref.physRow+1] - offsets[ref.physRow])
-				if idLen < 0x80 {
-					rowBytes += 1 + idLen
-				} else {
-					rowBytes += binary.MaxVarintLen64 + idLen
-				}
-			}
-		}
+	var idOffsets []uint32
+	if plan.varIDs && partIDs != nil {
+		idOffsets = partIDs.offsets
 	}
-
 	var dv columnDeclaredValue
-	for ci := range cols {
-		vt := cols[ci].ValueType
-		route := colRoutes[ci]
-		switch vt {
-		case ColumnStoreValueInt64, ColumnStoreValueUint64, ColumnStoreValueDouble:
-			rowBytes += 1 + n*8
-			if cols[ci].Nullable {
-				rowBytes += n
-			}
-		case ColumnStoreValueInt32, ColumnStoreValueUint32, ColumnStoreValueFloat32:
-			rowBytes += 1 + n*4
-			if cols[ci].Nullable {
-				rowBytes += n
-			}
-		case ColumnStoreValueInt16, ColumnStoreValueUint16:
-			rowBytes += 1 + n*2
-			if cols[ci].Nullable {
-				rowBytes += n
-			}
-		case ColumnStoreValueInt8, ColumnStoreValueUint8, ColumnStoreValueBool:
-			rowBytes += 1 + n
-			if cols[ci].Nullable {
-				rowBytes += n
-			}
-		case ColumnStoreValueString:
-			// Match encodeGlobalSortSpillChunkAt: each unique dictionary string is
-			// written once per spill frame, plus a compact per-row code (+ optional
-			// null/missing flag byte).
-			fastDictCounted := false
-			if route.isTyped && partBuf != nil && route.srcIdx < len(partBuf.columns) {
-				tc := &partBuf.columns[route.srcIdx]
-				if len(tc.dictByCode) > 0 && (tc.kind == gsPartColString || (tc.kind == gsPartColNullableScalar && tc.scalarType == typedColumnCompactScalarString)) {
-					fastDictCounted = true
-					dictLen := len(tc.dictByCode)
-					epoch := encodeScratch.nextRemapEpoch(dictLen)
-					codeRemapGen := encodeScratch.codeRemapGen
-					srcDict := tc.dictByCode
-					srcVals := tc.i64
-					srcNulls := tc.nulls
-					srcDefaults := tc.defaults
-					nullable := tc.kind == gsPartColNullableScalar
-					uniqueCount := 0
-					for _, ref := range refs {
-						pr := ref.partRow
-						if nullable && (srcNulls[pr] || srcDefaults[pr]) {
-							continue
-						}
-						if sc := srcVals[pr]; uint64(sc) < uint64(dictLen) {
-							if codeRemapGen[sc] != epoch {
-								codeRemapGen[sc] = epoch
-								uniqueCount++
-								sLen := int64(len(srcDict[sc]))
-								if sLen < 0x80 {
-									fixedDictBytes += 1 + sLen
-								} else {
-									fixedDictBytes += binary.MaxVarintLen64 + sLen
-								}
-							}
-						}
-					}
-					codeWidth := int64(1)
-					if uniqueCount > 0x4000 {
-						codeWidth = 5
-					} else if uniqueCount > 0x80 {
-						codeWidth = 2
-					}
-					if nullable {
-						codeWidth++
-					}
-					rowBytes += 5 + n*codeWidth
-				}
-			}
-			if !fastDictCounted {
-				encodeScratch.resetLocalDictMap()
-				localDictMap := encodeScratch.localDictMap
-				allPresent := true
-				uniqueCount := 0
-				for _, ref := range refs {
-					if route.isTyped && partBuf != nil && route.srcIdx < len(partBuf.columns) {
-						if err := partBuf.writeValueAt(route.srcIdx, int(ref.partRow), &dv); err != nil {
-							continue
-						}
-					} else if !route.isTyped && len(rowAssetVals) > 0 {
-						dv = rowAssetVals[ref.physRow][route.srcIdx]
-					} else {
-						dv = columnDeclaredValue{}
-					}
-					if !dv.Present || dv.Null {
-						allPresent = false
+
+	spanBytes := plan.baseHeaderBytes
+	end := start
+	for i := start; i < len(refs); i++ {
+		ref := refs[i]
+		rowsInSpan := i - start + 1
+		rowDelta := plan.fixedPerRowBytes
+		if plan.varIDs && int(ref.physRow)+1 < len(idOffsets) {
+			idLen := int64(idOffsets[ref.physRow+1] - idOffsets[ref.physRow])
+			rowDelta += uvarintEncodedLen(uint64(idLen)) + idLen
+		}
+
+		for di := range plan.dynCols {
+			dc := &plan.dynCols[di]
+			switch dc.kind {
+			case scatterPreflightColTypedDictStr:
+				tc := &partBuf.columns[dc.route.srcIdx]
+				pr := ref.partRow
+				if dc.nullable {
+					rowDelta++
+					if tc.nulls[pr] || tc.defaults[pr] {
 						continue
 					}
-					if _, ok := localDictMap[dv.String]; !ok {
-						localDictMap[dv.String] = uint32(uniqueCount)
-						uniqueCount++
-						sLen := int64(len(dv.String))
-						if sLen < 0x80 {
-							fixedDictBytes += 1 + sLen
-						} else {
-							fixedDictBytes += binary.MaxVarintLen64 + sLen
+				}
+				sc := tc.i64[pr]
+				if uint64(sc) < uint64(dc.dictLen) {
+					slot := dc.genBase + int(sc)
+					if preflightGen[slot] != epoch {
+						preflightGen[slot] = epoch
+						sLen := int64(len(tc.dictByCode[sc]))
+						rowDelta += uvarintEncodedLen(uint64(sLen)) + sLen
+						dc.uniqueCount++
+						if dc.uniqueCount == 0x81 {
+							dc.codeWidth = 2
+							rowDelta += int64(rowsInSpan - 1)
+						} else if dc.uniqueCount == 0x4001 {
+							dc.codeWidth = 5
+							rowDelta += int64(rowsInSpan-1) * 3
 						}
 					}
 				}
-				codeWidth := int64(1)
-				if uniqueCount > 0x4000 {
-					codeWidth = 5
-				} else if uniqueCount > 0x80 {
-					codeWidth = 2
-				}
-				if !allPresent {
-					codeWidth++
-				}
-				rowBytes += 5 + n*codeWidth
-			}
-		default:
-			if !route.isTyped && len(rowAssetVals) > 0 {
-				for _, ref := range refs {
-					rowBytes += estimateColumnDeclaredValueBytes(rowAssetVals[ref.physRow][route.srcIdx])
-				}
-			} else if route.isTyped && partBuf != nil && route.srcIdx < len(partBuf.columns) {
-				tc := &partBuf.columns[route.srcIdx]
-				if len(tc.fallbackVals) > 0 {
-					for _, ref := range refs {
-						if int(ref.partRow) < len(tc.fallbackVals) {
-							rowBytes += estimateColumnDeclaredValueBytes(tc.fallbackVals[ref.partRow])
-						} else {
-							rowBytes += 16
-						}
+				rowDelta += dc.codeWidth
+			case scatterPreflightColFallbackStr:
+				rowDelta++ // conservative flag byte when !allPresent
+				if dc.route.isTyped && partBuf != nil && dc.route.srcIdx < len(partBuf.columns) {
+					if err := partBuf.writeValueAt(dc.route.srcIdx, int(ref.partRow), &dv); err != nil {
+						return 0, err
 					}
+				} else if !dc.route.isTyped && len(rowAssetVals) > 0 {
+					dv = rowAssetVals[ref.physRow][dc.route.srcIdx]
 				} else {
-					rowBytes += 1 + n*16
+					dv = columnDeclaredValue{}
 				}
-			} else {
-				rowBytes += 1 + n*16
+				if !dv.Present || dv.Null {
+					continue
+				}
+				seen := strMaps[dc.strMapIdx]
+				if _, ok := seen[dv.String]; !ok {
+					seen[dv.String] = struct{}{}
+					sLen := int64(len(dv.String))
+					rowDelta += uvarintEncodedLen(uint64(sLen)) + sLen
+					dc.uniqueCount++
+					if dc.uniqueCount == 0x81 {
+						dc.codeWidth = 2
+						rowDelta += int64(rowsInSpan - 1)
+					} else if dc.uniqueCount == 0x4001 {
+						dc.codeWidth = 5
+						rowDelta += int64(rowsInSpan-1) * 3
+					}
+				}
+				rowDelta += dc.codeWidth
+			case scatterPreflightColDeclaredVal:
+				if dc.route.isTyped && partBuf != nil && dc.route.srcIdx < len(partBuf.columns) {
+					if err := partBuf.writeValueAt(dc.route.srcIdx, int(ref.partRow), &dv); err != nil {
+						return 0, err
+					}
+				} else if !dc.route.isTyped && len(rowAssetVals) > 0 {
+					dv = rowAssetVals[ref.physRow][dc.route.srcIdx]
+				} else {
+					dv = columnDeclaredValue{}
+				}
+				rowDelta += encodedDeclaredValueBinarySize(dv)
 			}
 		}
+
+		nextBytes := spanBytes + rowDelta
+		if rowsInSpan == 1 {
+			minFirstRowBytes := nextBytes - plan.nullableFlagSlack
+			if _, err := encodeGlobalSortSpillFrameHeader(minFirstRowBytes, false); err != nil {
+				return 0, err
+			}
+			spanBytes = nextBytes
+			end = i + 1
+			if spanBytes >= maxFramePayload {
+				break
+			}
+			continue
+		}
+		if nextBytes > maxFramePayload {
+			break
+		}
+		spanBytes = nextBytes
+		end = i + 1
 	}
-	return fixedDictBytes, rowBytes
+	return end, nil
 }
 
 func writeGlobalSortScatterBucketSpillChunks(
@@ -9019,25 +9144,26 @@ func writeGlobalSortScatterBucketSpillChunks(
 	if encodeScratch == nil {
 		encodeScratch = &globalSortSpillEncodeScratch{}
 	}
-	sizer := globalSortSpillBatchSizer{batchRows: len(refs)}
-	if len(refs) > 1 {
-		fixedDictBytes, rowBytes := estimateGlobalSortScatterBucketSpillBytes(cols, colRoutes, partIDs, rowAssetVals, partBuf, refs, partEstBytes, maxFramePayload, encodeScratch)
-		sizer.batchRows = initialGlobalSortSpillBatchCount(len(refs), fixedDictBytes, rowBytes, maxFramePayload)
+
+	baseEst := int64(estimateGlobalSortSpillChunkBytes(cols, partIDs, len(refs)))
+	needPreflight := baseEst < 0 || baseEst > maxFramePayload || partEstBytes > maxFramePayload
+	var plan scatterSpillPreflightPlan
+	if needPreflight {
+		plan = buildScatterSpillPreflightPlan(cols, colRoutes, partIDs, partBuf)
 	}
 
 	chunksWritten := 0
 	for start := 0; start < len(refs); {
-		remaining := len(refs) - start
-		subCount := sizer.batchRows
-		if subCount > remaining {
-			subCount = remaining
+		end := len(refs)
+		if needPreflight {
+			var err error
+			end, err = selectNextGlobalSortScatterSpillSpan(&plan, partIDs, rowAssetVals, partBuf, refs, start, maxFramePayload, encodeScratch)
+			if err != nil {
+				return chunkRaw, chunksWritten, err
+			}
 		}
-		if subCount < 1 {
-			subCount = 1
-		}
-		didShrink := false
 		for {
-			subRefs := refs[start : start+subCount]
+			subRefs := refs[start:end]
 			var err error
 			chunkRaw, err = encodeGlobalSortSpillChunkAt(chunkRaw, 4, cols, colRoutes, partIDs, rowAssetVals, partBuf, subRefs, encodeScratch)
 			if err != nil {
@@ -9045,9 +9171,8 @@ func writeGlobalSortScatterBucketSpillChunks(
 			}
 			rawPayload := chunkRaw[4:]
 			payloadLen := int64(len(rawPayload))
-			if payloadLen > maxFramePayload && subCount > 1 {
-				didShrink = true
-				subCount = sizer.onOverflow(subCount, payloadLen, maxFramePayload)
+			if payloadLen > maxFramePayload && end-start > 1 {
+				end = start + shrinkGlobalSortSpillBatchCount(end-start, payloadLen, maxFramePayload)
 				continue
 			}
 			hdrVal, err := encodeGlobalSortSpillFrameHeader(payloadLen, false)
@@ -9059,9 +9184,9 @@ func writeGlobalSortScatterBucketSpillChunks(
 			if err := writer.appendFramedChunk(framed, len(subRefs)); err != nil {
 				return chunkRaw, chunksWritten, err
 			}
+			chunkRaw = maybeReleaseOversizedSpillBuf(chunkRaw, maxFramePayload)
 			chunksWritten++
-			start += subCount
-			sizer.onEmit(subCount, len(refs)-start, payloadLen, maxFramePayload, didShrink)
+			start = end
 			break
 		}
 	}

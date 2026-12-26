@@ -223,51 +223,34 @@ func TestGlobalSortSpillFrameHeader31BitValidation(t *testing.T) {
 		if next := shrinkGlobalSortSpillBatchCount(1, 10000, 4096); next != 1 {
 			t.Fatalf("shrink(1) = %d; want 1", next)
 		}
-		// Initial sizing respects shared dictionary bytes vs per-row bytes.
-		if got := initialGlobalSortSpillBatchCount(1000, 30<<10, 12<<10, 48<<10); got != 1000 {
-			t.Fatalf("initialGlobalSortSpillBatchCount(fits) = %d want 1000", got)
+
+		// Oversized reusable spill buffers are released while normal buffers are retained.
+		smallBuf := make([]byte, 0, 4<<20)
+		if got := maybeReleaseOversizedSpillBuf(smallBuf, 4<<10); got == nil {
+			t.Fatalf("expected 4 MiB buffer to be retained under 8 MiB floor")
 		}
-		if got := initialGlobalSortSpillBatchCount(1000, 3<<10, 18<<10, 4<<10); got < 50 || got > 70 {
-			t.Fatalf("initialGlobalSortSpillBatchCount(shared_dict_split) = %d want in [50, 70]", got)
+		hugeBuf := make([]byte, 0, 9<<20)
+		if got := maybeReleaseOversizedSpillBuf(hugeBuf, 4<<10); got != nil {
+			t.Fatalf("expected 9 MiB buffer to be released under 8 MiB retention cap")
 		}
 
-		// Recovery grows batch size smoothly after a small payload.
-		smallSizer := globalSortSpillBatchSizer{batchRows: 1}
-		smallSizer.onEmit(1, 500, 100, 4096, false)
-		if smallSizer.batchRows <= 1 || smallSizer.batchRows > 4 {
-			t.Fatalf("expected bounded recovery growth in (1, 4], got %d", smallSizer.batchRows)
+		// encodedDeclaredValueBinarySize must match encodeDeclaredValueBinary byte-for-byte.
+		vals := []columnDeclaredValue{
+			{Present: false, Type: ColumnStoreValueBytes},
+			{Present: true, Null: true, Type: ColumnStoreValueBytes},
+			{Present: true, Type: ColumnStoreValueInt64, Int64: 42},
+			{Present: true, Type: ColumnStoreValueString, String: strings.Repeat("s", 300)},
+			{Present: true, Type: ColumnStoreValueBytes, Bytes: bytes.Repeat([]byte{0xab}, 200)},
+			{Present: true, Type: ColumnStoreValueFloat32Vector, Float32Vector: []float32{1, 2, 3}},
+			{Present: true, Type: ColumnStoreValueUint32List, Uint32List: []uint32{7, 8}},
+			{Present: true, Type: ColumnStoreValueStringList, StringList: []string{"a", strings.Repeat("b", 150)}},
+			{Present: true, Type: ColumnStoreValueAdjacencyList, AdjacencyList: []uint32{1, 2, 3, 4}},
 		}
-
-		// Batch sizer must NOT stay trapped at 1 when a shared dictionary uses >50%
-		// of the frame budget while marginal per-row bytes are tiny.
-		dictSizer := globalSortSpillBatchSizer{batchRows: 1}
-		dictSizer.onEmit(1, 1000, 3020, 4096, false)
-		if dictSizer.batchRows <= 1 {
-			t.Fatalf("expected growth above 1 with >50%% shared dictionary, got %d", dictSizer.batchRows)
-		}
-		dictSizer.onEmit(2, 998, 3040, 4096, false)
-		if dictSizer.batchRows < 40 {
-			t.Fatalf("expected marginal-slope growth to >=40 rows, got %d", dictSizer.batchRows)
-		}
-
-		// Single over-budget outlier row resets ceiling so subsequent normal rows recover.
-		outlierSizer := globalSortSpillBatchSizer{batchRows: 1, lastOverflowCount: 2}
-		outlierSizer.onEmit(1, 500, 6000, 4096, true)
-		if outlierSizer.batchRows < 2 || outlierSizer.lastOverflowCount != 0 {
-			t.Fatalf("expected outlier reset (batchRows>=2, ceiling=0), got batchRows=%d ceiling=%d",
-				outlierSizer.batchRows, outlierSizer.lastOverflowCount)
-		}
-
-		// Steady-state after shrink does not oscillate when payload is in [50%, 100%).
-		steadySizer := globalSortSpillBatchSizer{batchRows: 4}
-		steadySizer.onOverflow(4, 4200, 4096)
-		steadySizer.onEmit(3, 100, 3200, 4096, true)
-		if steadySizer.batchRows != 3 {
-			t.Fatalf("expected steady batchRows=3 after shrink, got %d", steadySizer.batchRows)
-		}
-		steadySizer.onEmit(3, 97, 3200, 4096, false)
-		if steadySizer.batchRows != 3 {
-			t.Fatalf("expected no oscillation at steady batchRows=3, got %d", steadySizer.batchRows)
+		for i, dv := range vals {
+			encoded := encodeDeclaredValueBinary(nil, dv)
+			if got := encodedDeclaredValueBinarySize(dv); got != int64(len(encoded)) {
+				t.Fatalf("val[%d] encodedDeclaredValueBinarySize=%d want %d", i, got, len(encoded))
+			}
 		}
 	})
 }
@@ -1001,4 +984,280 @@ func TestGlobalSortSpillSharedDictionaryAvoidsSingleRowExplosion(t *testing.T) {
 			t.Fatalf("scanned=%d want %d", scanned, totalRows)
 		}
 	})
+
+	t.Run("under_budget_wide_row0_then_shared_dict_no_explosion", func(t *testing.T) {
+		// Regression for Codex Round-2 finding: Row 0 has a unique 38 KiB string
+		// (< 48 KiB budget) and Rows 1..1024 share a different 30 KiB string.
+		// Any batch [0..k] (k>=1) exceeds 48 KiB (~68 KiB), so Row 0 must emit
+		// alone as [0:1], and Rows 1..1024 must then pack into 1-2 frames (<=3
+		// frames total, never 1,025 single-row frames).
+		const (
+			maxFramePayload = int64(48 << 10)
+			sharedRows      = 1024
+			totalRows       = 1 + sharedRows
+		)
+		row0Str := "row0-wide-" + strings.Repeat("W", 38<<10)
+		sharedStr := "shared-dict-" + strings.Repeat("S", 30<<10)
+		cols := []ColumnStoreColumn{
+			{Name: "CounterID", ValueType: ColumnStoreValueInt64},
+			{Name: "Payload", ValueType: ColumnStoreValueString, Dictionary: true},
+		}
+
+		t.Run("phase1_scatter", func(t *testing.T) {
+			colRoutes := []insertOnlyColumnRoute{
+				{isTyped: true, srcIdx: 0},
+				{isTyped: true, srcIdx: 1},
+			}
+			cids := make([]int64, totalRows)
+			codes := make([]int64, totalRows)
+			refs := make([]spillRowRef, totalRows)
+			for i := 0; i < totalRows; i++ {
+				cids[i] = int64(i)
+				if i == 0 {
+					codes[i] = 0
+				} else {
+					codes[i] = 1
+				}
+				refs[i] = spillRowRef{physRow: uint32(i), partRow: uint32(i)}
+			}
+			dict := []string{row0Str, sharedStr}
+			partIDs := &globalSortPartIDs{isDenseRange: true, baseID: 1}
+			partBuf := &globalSortTypedPartBuffer{
+				rows: totalRows,
+				columns: []globalSortTypedPartCol{
+					{colName: "CounterID", kind: gsPartColInt64, i64: cids},
+					{colName: "Payload", kind: gsPartColString, i64: codes, dictByCode: dict},
+				},
+			}
+			partEstBytes := estimateGlobalSortTypedPartBufferBytes(partBuf) + maxFramePayload*2
+
+			path := filepath.Join(t.TempDir(), "under_budget_row0_scatter.spill")
+			fh, err := os.Create(path)
+			if err != nil {
+				t.Fatalf("create spill file: %v", err)
+			}
+			w := &globalSortSpillBucketWriter{
+				path: path,
+				file: fh,
+				bw:   bufio.NewWriterSize(fh, 4096),
+			}
+			var chunkRaw []byte
+			var encodeScratch globalSortSpillEncodeScratch
+			_, chunksWritten, err := writeGlobalSortScatterBucketSpillChunks(
+				w, chunkRaw, maxFramePayload, partEstBytes,
+				cols, colRoutes, partIDs, nil, partBuf, refs, &encodeScratch,
+			)
+			if err != nil {
+				_ = w.close()
+				t.Fatalf("writeGlobalSortScatterBucketSpillChunks: %v", err)
+			}
+			if err := w.close(); err != nil {
+				t.Fatalf("close writer: %v", err)
+			}
+			if chunksWritten < 2 || chunksWritten > 3 {
+				t.Fatalf("scatter chunksWritten=%d want in [2, 3] (row0 frame + 1-2 shared-dict frames)", chunksWritten)
+			}
+
+			stream, err := openGlobalSortSpillStream(path)
+			if err != nil {
+				t.Fatalf("openGlobalSortSpillStream: %v", err)
+			}
+			defer func() { _ = stream.close() }()
+			decoded := newCompactSortBucket(cols, totalRows)
+			var decScratch globalSortSpillDecodeScratch
+			for {
+				raw, ok, err := stream.nextChunk()
+				if err != nil {
+					t.Fatalf("nextChunk: %v", err)
+				}
+				if !ok {
+					break
+				}
+				if err := decodeGlobalSortSpillChunkIntoBucket(raw, decoded, &decScratch); err != nil {
+					t.Fatalf("decode: %v", err)
+				}
+			}
+			if decoded.rows != totalRows {
+				t.Fatalf("decoded rows=%d want %d", decoded.rows, totalRows)
+			}
+			for i := 0; i < totalRows; i++ {
+				if decoded.cols[0].valueAt(i).Int64 != int64(i) {
+					t.Fatalf("row %d cid mismatch", i)
+				}
+				want := sharedStr
+				if i == 0 {
+					want = row0Str
+				}
+				if decoded.cols[1].valueAt(i).String != want {
+					t.Fatalf("row %d payload mismatch", i)
+				}
+			}
+		})
+
+		t.Run("external_run", func(t *testing.T) {
+			prev := globalSortSpillMaxFramePayloadBytesOverride
+			globalSortSpillMaxFramePayloadBytesOverride = maxFramePayload
+			defer func() { globalSortSpillMaxFramePayloadBytesOverride = prev }()
+
+			b := newCompactSortBucket(cols, totalRows)
+			order := make([]uint32, totalRows)
+			code0, _, err := b.cols[1].strDict.intern([]byte(row0Str))
+			if err != nil {
+				t.Fatalf("intern row0: %v", err)
+			}
+			code1, _, err := b.cols[1].strDict.intern([]byte(sharedStr))
+			if err != nil {
+				t.Fatalf("intern shared: %v", err)
+			}
+			for i := 0; i < totalRows; i++ {
+				id := fmt.Sprintf("r-%06d", i)
+				b.idArena = append(b.idArena, id...)
+				b.idOffsets = append(b.idOffsets, uint32(len(b.idArena)))
+				b.cols[0].i64 = append(b.cols[0].i64, int64(i))
+				if i == 0 {
+					b.cols[1].codes = append(b.cols[1].codes, code0)
+				} else {
+					b.cols[1].codes = append(b.cols[1].codes, code1)
+				}
+				b.rows++
+				order[i] = uint32(i)
+			}
+			b.sealDictionaries()
+			b.recomputeEstimatedBytes()
+
+			path := filepath.Join(t.TempDir(), "under_budget_row0_run.spill")
+			var encScratch globalSortSpillEncodeScratch
+			if err := writeSortedExternalRunFile(path, b, order, totalRows, &encScratch); err != nil {
+				t.Fatalf("writeSortedExternalRunFile: %v", err)
+			}
+			stream, err := openGlobalSortSpillStream(path)
+			if err != nil {
+				t.Fatalf("openGlobalSortSpillStream: %v", err)
+			}
+			defer func() { _ = stream.close() }()
+			decoded := newCompactSortBucket(cols, totalRows)
+			var decScratch globalSortSpillDecodeScratch
+			frames := 0
+			for {
+				raw, ok, err := stream.nextChunk()
+				if err != nil {
+					t.Fatalf("nextChunk: %v", err)
+				}
+				if !ok {
+					break
+				}
+				if int64(len(raw)) > maxFramePayload {
+					t.Fatalf("frame %d payloadLen=%d exceeds maxFramePayload=%d", frames, len(raw), maxFramePayload)
+				}
+				if err := decodeGlobalSortSpillChunkIntoBucket(raw, decoded, &decScratch); err != nil {
+					t.Fatalf("decode: %v", err)
+				}
+				frames++
+			}
+			if frames < 2 || frames > 3 {
+				t.Fatalf("external run frames=%d want in [2, 3]", frames)
+			}
+			if decoded.rows != totalRows {
+				t.Fatalf("decoded rows=%d want %d", decoded.rows, totalRows)
+			}
+			for i := 0; i < totalRows; i++ {
+				want := sharedStr
+				if i == 0 {
+					want = row0Str
+				}
+				if decoded.cols[0].valueAt(i).Int64 != int64(i) || decoded.cols[1].valueAt(i).String != want {
+					t.Fatalf("row %d mismatch", i)
+				}
+			}
+		})
+	})
+}
+
+func TestGlobalSortExternalRunTailClusteredWideStrings(t *testing.T) {
+	const (
+		maxFramePayload = int64(4 << 10)
+		smallRows       = 200
+		wideTailRows    = 20
+		totalRows       = smallRows + wideTailRows
+	)
+	prev := globalSortSpillMaxFramePayloadBytesOverride
+	globalSortSpillMaxFramePayloadBytesOverride = maxFramePayload
+	defer func() { globalSortSpillMaxFramePayloadBytesOverride = prev }()
+
+	cols := []ColumnStoreColumn{
+		{Name: "CounterID", ValueType: ColumnStoreValueInt64},
+		{Name: "Payload", ValueType: ColumnStoreValueString},
+	}
+	b := newCompactSortBucket(cols, totalRows)
+	order := make([]uint32, totalRows)
+	wantPayloads := make([]string, totalRows)
+	for i := 0; i < totalRows; i++ {
+		id := fmt.Sprintf("tail-%06d", i)
+		b.idArena = append(b.idArena, id...)
+		b.idOffsets = append(b.idOffsets, uint32(len(b.idArena)))
+		b.cols[0].i64 = append(b.cols[0].i64, int64(i))
+		var p string
+		if i < smallRows {
+			p = fmt.Sprintf("tiny-%03d", i%16)
+		} else {
+			// Distinct ~3 KiB strings concentrated strictly at the tail of the run.
+			p = fmt.Sprintf("tail-wide-%03d-%s", i, strings.Repeat("T", 3<<10))
+		}
+		wantPayloads[i] = p
+		code, _, err := b.cols[1].strDict.intern([]byte(p))
+		if err != nil {
+			t.Fatalf("intern %d: %v", i, err)
+		}
+		b.cols[1].codes = append(b.cols[1].codes, code)
+		b.rows++
+		order[i] = uint32(i)
+	}
+	b.sealDictionaries()
+	b.recomputeEstimatedBytes()
+
+	path := filepath.Join(t.TempDir(), "tail_clustered.spill")
+	var encScratch globalSortSpillEncodeScratch
+	if err := writeSortedExternalRunFile(path, b, order, totalRows, &encScratch); err != nil {
+		t.Fatalf("writeSortedExternalRunFile: %v", err)
+	}
+
+	stream, err := openGlobalSortSpillStream(path)
+	if err != nil {
+		t.Fatalf("openGlobalSortSpillStream: %v", err)
+	}
+	defer func() { _ = stream.close() }()
+	decoded := newCompactSortBucket(cols, totalRows)
+	var decScratch globalSortSpillDecodeScratch
+	frames := 0
+	for {
+		raw, ok, err := stream.nextChunk()
+		if err != nil {
+			t.Fatalf("nextChunk(%d): %v", frames, err)
+		}
+		if !ok {
+			break
+		}
+		rowsBefore := decoded.rows
+		if err := decodeGlobalSortSpillChunkIntoBucket(raw, decoded, &decScratch); err != nil {
+			t.Fatalf("decode(%d): %v", frames, err)
+		}
+		frameRows := decoded.rows - rowsBefore
+		if frameRows > 1 && int64(len(raw)) > maxFramePayload {
+			t.Fatalf("multi-row frame %d exceeded budget: rows=%d len=%d max=%d", frames, frameRows, len(raw), maxFramePayload)
+		}
+		frames++
+	}
+	// The 200 tiny rows pack into 1-2 frames; the 20 distinct 3 KiB tail rows must
+	// each fit cleanly within the 4 KiB budget (20 tail frames -> >=21 total frames).
+	if frames < wideTailRows+1 {
+		t.Fatalf("expected >=%d frames for tail-clustered wide strings, got %d", wideTailRows+1, frames)
+	}
+	if decoded.rows != totalRows {
+		t.Fatalf("decoded rows=%d want %d", decoded.rows, totalRows)
+	}
+	for i := 0; i < totalRows; i++ {
+		if decoded.cols[0].valueAt(i).Int64 != int64(i) || decoded.cols[1].valueAt(i).String != wantPayloads[i] {
+			t.Fatalf("row %d mismatch", i)
+		}
+	}
 }

@@ -929,6 +929,53 @@ func TestW10_3_PrepareNativeCommitPrepPoolZeroLeak(t *testing.T) {
 		}
 	}
 
+	// 3b. Multi-collection descending write counts (col1=64 keys, col2=4 keys):
+	//     verify prep.sortedKeys[:cap] retains zero stale docKey string headers
+	//     after prepareNativeCommitLocked and after releaseNativeCommitPrep.
+	{
+		largeWrites := make(map[string]txnStagedWrite, 64)
+		largeBase := make(map[string]txnSnapBaseline, 64)
+		for i := 0; i < 64; i++ {
+			k := fmt.Sprintf("large-key-%03d", i)
+			largeWrites[k] = txnStagedWrite{op: txnOpPut, docID: []byte(k), document: []byte(`{"n":1}`)}
+			largeBase[k] = txnSnapBaseline{existed: false}
+		}
+		smallWrites := make(map[string]txnStagedWrite, 4)
+		smallBase := make(map[string]txnSnapBaseline, 4)
+		for i := 0; i < 4; i++ {
+			k := fmt.Sprintf("small-key-%03d", i)
+			smallWrites[k] = txnStagedWrite{op: txnOpPut, docID: []byte(k), document: []byte(`{"n":2}`)}
+			smallBase[k] = txnSnapBaseline{existed: false}
+		}
+		txDesc := &Transaction{
+			collections: map[string]*txnCollectionState{
+				"a_large": {name: "a_large", hasWrites: true, writes: largeWrites, snapBaseline: largeBase},
+				"b_small": {name: "b_small", hasWrites: true, writes: smallWrites, snapBaseline: smallBase},
+			},
+		}
+		prepDesc := txDesc.prepareNativeCommitLocked()
+		if len(prepDesc.batches) != 2 || len(prepDesc.batches[0].insertIDs) != 64 || len(prepDesc.batches[1].insertIDs) != 4 {
+			releaseNativeCommitPrep(prepDesc)
+			t.Fatalf("unexpected descending batches: %+v", prepDesc.batches)
+		}
+		if cap(prepDesc.sortedKeys) < 64 {
+			releaseNativeCommitPrep(prepDesc)
+			t.Fatalf("expected sortedKeys cap >= 64, got %d", cap(prepDesc.sortedKeys))
+		}
+		for i, s := range prepDesc.sortedKeys[:cap(prepDesc.sortedKeys)] {
+			if s != "" {
+				releaseNativeCommitPrep(prepDesc)
+				t.Fatalf("stale docKey retained in sortedKeys[%d] after prepareNativeCommitLocked: %q", i, s)
+			}
+		}
+		releaseNativeCommitPrep(prepDesc)
+		for i, s := range prepDesc.sortedKeys[:cap(prepDesc.sortedKeys)] {
+			if s != "" {
+				t.Fatalf("stale docKey retained in sortedKeys[%d] after releaseNativeCommitPrep: %q", i, s)
+			}
+		}
+	}
+
 	// 4. Warm pooled prepareNativeCommitLocked + releaseNativeCommitPrep is 0 allocs/op
 	//    (skip strict AllocsPerRun gate under -race because sync.Pool drops ~25% of items).
 	if !collectionsRaceEnabled {

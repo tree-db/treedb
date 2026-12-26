@@ -2194,8 +2194,11 @@ func (st *txnCollectionState) internLockedReadKeyLocked(id []byte) string {
 	}
 	if len(st.lockedReadKeySlab)-st.lockedReadKeyOff < n {
 		chunkCap := txnLockedReadKeySlabChunkBytes
-		if len(st.lockedReadKeySlab) > 0 && len(st.lockedReadKeySlab)*2 <= txnLockedReadKeySlabPoolMaxCap {
-			chunkCap = len(st.lockedReadKeySlab) * 2
+		if cur := len(st.lockedReadKeySlab); cur > 0 {
+			chunkCap = cur * 2
+			if chunkCap > txnLockedReadKeySlabPoolMaxCap {
+				chunkCap = txnLockedReadKeySlabPoolMaxCap
+			}
 		}
 		if chunkCap < n {
 			chunkCap = n
@@ -8012,7 +8015,14 @@ func releaseNativeCommitPrep(prep *txnNativeCommitPrep) {
 	}
 	prep.writeColNames = resetPooledStrings(prep.writeColNames, txnNativeCommitPrepPoolMaxCols)
 	prep.boundColNames = resetPooledStrings(prep.boundColNames, txnNativeCommitPrepPoolMaxCols)
-	prep.sortedKeys = resetPooledStrings(prep.sortedKeys, txnNativeCommitPrepPoolMaxCap)
+	if prep.sortedKeys != nil {
+		if cap(prep.sortedKeys) > txnNativeCommitPrepPoolMaxCap {
+			prep.sortedKeys = nil
+		} else {
+			clear(prep.sortedKeys[:cap(prep.sortedKeys)])
+			prep.sortedKeys = prep.sortedKeys[:0]
+		}
+	}
 	if prep.boundCols != nil {
 		if len(prep.boundCols) <= txnNativeCommitPrepPoolMaxCols {
 			clear(prep.boundCols)
@@ -8097,6 +8107,7 @@ func (tx *Transaction) prepareNativeCommitLocked() *txnNativeCommitPrep {
 	for _, colName := range prep.writeColNames {
 		st := tx.collections[colName]
 		nWrites := len(st.writes)
+		clear(prep.sortedKeys)
 		if cap(prep.sortedKeys) < nWrites {
 			prep.sortedKeys = make([]string, 0, nWrites)
 		} else {

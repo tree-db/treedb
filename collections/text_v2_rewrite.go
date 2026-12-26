@@ -3,12 +3,14 @@ package collections
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"math"
 	"sort"
 	"sync"
 	"time"
+	"unsafe"
 
 	backenddb "treedb.dev/engine/db"
 	"treedb.dev/internal/iterator"
@@ -147,26 +149,34 @@ type TextIndexRewriteStats struct {
 }
 
 type textV2PostingRewriteTerm struct {
-	term            string
-	oldKeys         [][]byte
-	entries         []textV2PostingBlockEntry
-	freqSlab        []uint32
-	liveByOrd       map[uint64]textV2PostingBlockEntry
-	postings        uint64
-	stale           uint64
-	oldBlocks       uint64
-	oldSealedBlocks uint64
-	oldMicroBlocks  uint64
-	oldDeltaBlocks  uint64
-	nonSealed       bool
+	term                  string
+	oldKeys               [][]byte
+	keySlab               []byte
+	entries               []textV2PostingBlockEntry
+	live                  []textV2PostingBlockEntry
+	freqSlab              []uint32
+	liveByOrd             map[uint64]textV2PostingBlockEntry
+	postings              uint64
+	stale                 uint64
+	oldBlocks             uint64
+	oldSealedBlocks       uint64
+	oldMicroBlocks        uint64
+	oldDeltaBlocks        uint64
+	nonSealed             bool
+	firstBlockRawBytes    int
+	firstBlockHasChecksum bool
 }
 
 func (t *textV2PostingRewriteTerm) reset(term string) {
 	t.term = term
 	t.oldKeys = t.oldKeys[:0]
+	t.keySlab = t.keySlab[:0]
 	t.entries = t.entries[:0]
+	t.live = t.live[:0]
 	t.freqSlab = t.freqSlab[:0]
-	clear(t.liveByOrd)
+	if len(t.liveByOrd) > 0 {
+		clear(t.liveByOrd)
+	}
 	t.postings = 0
 	t.stale = 0
 	t.oldBlocks = 0
@@ -174,6 +184,537 @@ func (t *textV2PostingRewriteTerm) reset(term string) {
 	t.oldMicroBlocks = 0
 	t.oldDeltaBlocks = 0
 	t.nonSealed = false
+	t.firstBlockRawBytes = 0
+	t.firstBlockHasChecksum = false
+}
+
+const textV2RewriteBlockCacheDefaultMaxBytes = 8 << 20
+
+var textV2RewriteBlockCacheTestHook struct {
+	sync.Mutex
+	maxBytes int
+	onNew    func(*textV2RewriteBlockCache)
+}
+
+func setTextV2RewriteBlockCacheTestHook(maxBytes int, onNew func(*textV2RewriteBlockCache)) func() {
+	textV2RewriteBlockCacheTestHook.Lock()
+	prevMax := textV2RewriteBlockCacheTestHook.maxBytes
+	prevOnNew := textV2RewriteBlockCacheTestHook.onNew
+	textV2RewriteBlockCacheTestHook.maxBytes = maxBytes
+	textV2RewriteBlockCacheTestHook.onNew = onNew
+	textV2RewriteBlockCacheTestHook.Unlock()
+	return func() {
+		textV2RewriteBlockCacheTestHook.Lock()
+		textV2RewriteBlockCacheTestHook.maxBytes = prevMax
+		textV2RewriteBlockCacheTestHook.onNew = prevOnNew
+		textV2RewriteBlockCacheTestHook.Unlock()
+	}
+}
+
+type textV2RewriteValidityEntry struct {
+	Ordinal    uint64
+	Generation uint64
+	Flags      byte
+}
+
+func (e textV2RewriteValidityEntry) tombstoned() bool {
+	return e.Flags&textV2DocFlagTombstone != 0
+}
+
+type textV2RewriteBlockKind uint8
+
+const (
+	textV2RewriteBlockKindNorm textV2RewriteBlockKind = iota + 1
+	textV2RewriteBlockKindDocMap
+)
+
+type textV2RewriteBlockKey struct {
+	kind       textV2RewriteBlockKind
+	blockStart uint64
+}
+
+type textV2RewriteCachedBlock struct {
+	key        textV2RewriteBlockKey
+	blockStart uint64
+	blockSize  uint32
+	fieldCount uint32
+	entries    []textV2RewriteValidityEntry
+	bytes      int
+	prev       *textV2RewriteCachedBlock
+	next       *textV2RewriteCachedBlock
+}
+
+func (b *textV2RewriteCachedBlock) find(ordinal uint64) (textV2RewriteValidityEntry, bool) {
+	i := sort.Search(len(b.entries), func(i int) bool { return b.entries[i].Ordinal >= ordinal })
+	if i < len(b.entries) && b.entries[i].Ordinal == ordinal {
+		return b.entries[i], true
+	}
+	return textV2RewriteValidityEntry{}, false
+}
+
+func textV2RewriteCachedBlockBytes(entries []textV2RewriteValidityEntry) int {
+	return int(unsafe.Sizeof(textV2RewriteCachedBlock{})) + cap(entries)*int(unsafe.Sizeof(textV2RewriteValidityEntry{}))
+}
+
+type textV2RewriteBlockCache struct {
+	maxBytes      int
+	retainedBytes int
+	peakBytes     int
+	evictions     uint64
+	hits          uint64
+	misses        uint64
+
+	blocks map[textV2RewriteBlockKey]*textV2RewriteCachedBlock
+	head   *textV2RewriteCachedBlock
+	tail   *textV2RewriteCachedBlock
+
+	normReaderInit   bool
+	normReader       *backenddb.SnapshotRootReader
+	docMapReaderInit bool
+	docMapReader     *backenddb.SnapshotRootReader
+	rawScratch       []byte
+}
+
+func newTextV2RewriteBlockCache() *textV2RewriteBlockCache {
+	maxBytes := textV2RewriteBlockCacheDefaultMaxBytes
+	textV2RewriteBlockCacheTestHook.Lock()
+	if textV2RewriteBlockCacheTestHook.maxBytes > 0 {
+		maxBytes = textV2RewriteBlockCacheTestHook.maxBytes
+	}
+	onNew := textV2RewriteBlockCacheTestHook.onNew
+	textV2RewriteBlockCacheTestHook.Unlock()
+	cache := &textV2RewriteBlockCache{
+		maxBytes: maxBytes,
+		blocks:   make(map[textV2RewriteBlockKey]*textV2RewriteCachedBlock),
+	}
+	if onNew != nil {
+		onNew(cache)
+	}
+	return cache
+}
+
+func (cache *textV2RewriteBlockCache) effectiveMaxBytes() int {
+	if cache.maxBytes > 0 {
+		return cache.maxBytes
+	}
+	return textV2RewriteBlockCacheDefaultMaxBytes
+}
+
+func (cache *textV2RewriteBlockCache) moveToFront(node *textV2RewriteCachedBlock) {
+	if cache.head == node {
+		return
+	}
+	if node.prev != nil {
+		node.prev.next = node.next
+	}
+	if node.next != nil {
+		node.next.prev = node.prev
+	}
+	if cache.tail == node {
+		cache.tail = node.prev
+	}
+	node.prev = nil
+	node.next = cache.head
+	if cache.head != nil {
+		cache.head.prev = node
+	} else {
+		cache.tail = node
+	}
+	cache.head = node
+}
+
+func (cache *textV2RewriteBlockCache) pushFront(node *textV2RewriteCachedBlock) {
+	node.prev = nil
+	node.next = cache.head
+	if cache.head != nil {
+		cache.head.prev = node
+	} else {
+		cache.tail = node
+	}
+	cache.head = node
+}
+
+func (cache *textV2RewriteBlockCache) removeNode(node *textV2RewriteCachedBlock) {
+	if node.prev != nil {
+		node.prev.next = node.next
+	} else if cache.head == node {
+		cache.head = node.next
+	}
+	if node.next != nil {
+		node.next.prev = node.prev
+	} else if cache.tail == node {
+		cache.tail = node.prev
+	}
+	node.prev = nil
+	node.next = nil
+}
+
+func (cache *textV2RewriteBlockCache) evictTail() {
+	victim := cache.tail
+	if victim == nil {
+		return
+	}
+	cache.removeNode(victim)
+	delete(cache.blocks, victim.key)
+	cache.retainedBytes -= victim.bytes
+	cache.evictions++
+}
+
+func (cache *textV2RewriteBlockCache) put(node *textV2RewriteCachedBlock) {
+	maxBytes := cache.effectiveMaxBytes()
+	if cache.blocks == nil {
+		cache.blocks = make(map[textV2RewriteBlockKey]*textV2RewriteCachedBlock)
+	}
+	if existing, ok := cache.blocks[node.key]; ok {
+		cache.removeNode(existing)
+		delete(cache.blocks, node.key)
+		cache.retainedBytes -= existing.bytes
+	}
+	if node.bytes > maxBytes {
+		for cache.tail != nil && cache.retainedBytes > maxBytes {
+			cache.evictTail()
+		}
+		return
+	}
+	for cache.tail != nil && cache.retainedBytes+node.bytes > maxBytes {
+		cache.evictTail()
+	}
+	cache.blocks[node.key] = node
+	cache.pushFront(node)
+	cache.retainedBytes += node.bytes
+	if cache.retainedBytes > cache.peakBytes {
+		cache.peakBytes = cache.retainedBytes
+	}
+}
+
+func (cache *textV2RewriteBlockCache) readerForRoot(snap *backenddb.Snapshot, catalog *collectionCatalog, kind textV2RewriteBlockKind, rootName string) *backenddb.SnapshotRootReader {
+	var initFlag *bool
+	var readerPtr **backenddb.SnapshotRootReader
+	if kind == textV2RewriteBlockKindNorm {
+		initFlag = &cache.normReaderInit
+		readerPtr = &cache.normReader
+	} else {
+		initFlag = &cache.docMapReaderInit
+		readerPtr = &cache.docMapReader
+	}
+	if !*initFlag {
+		*initFlag = true
+		if snap != nil && catalog != nil && len(catalog.overlayRootIDs(rootName)) == 0 {
+			if rootID := catalog.rootID(rootName); rootID != 0 {
+				if r, rErr := snap.NativeReaderAtRoot(rootID); rErr == nil {
+					*readerPtr = &r
+				}
+			}
+		}
+	}
+	return *readerPtr
+}
+
+func (cache *textV2RewriteBlockCache) getLegacyBlockRaw(snap *backenddb.Snapshot, catalog *collectionCatalog, kind textV2RewriteBlockKind, rootName string, key []byte) ([]byte, bool, error) {
+	reader := cache.readerForRoot(snap, catalog, kind, rootName)
+	var raw []byte
+	var found bool
+	var err error
+	if reader != nil {
+		raw, err = reader.GetAppend(key, cache.rawScratch[:0])
+		if errors.Is(err, tree.ErrKeyNotFound) {
+			err = nil
+			found = false
+			raw = cache.rawScratch[:0]
+		} else if err == nil {
+			found = true
+		}
+	} else {
+		raw, found, err = collectionGetAppendAtCatalogRoot(snap, catalog, rootName, key, cache.rawScratch[:0])
+	}
+	if raw != nil {
+		cache.rawScratch = raw
+	}
+	return raw, found, err
+}
+
+func decodeTextV2RewriteNormBlock(raw []byte) (*textV2RewriteCachedBlock, error) {
+	cur, err := textV2ValueCursor(raw, textV2NormBlockValueVersion, "norm block")
+	if err != nil {
+		return nil, err
+	}
+	blockStart, err := cur.readUvarint()
+	if err != nil {
+		return nil, errMalformedTextStorage("text-v2 norm block start: %v", err)
+	}
+	blockSizeRaw, err := cur.readUvarint()
+	if err != nil {
+		return nil, errMalformedTextStorage("text-v2 norm block size: %v", err)
+	}
+	fieldCountRaw, err := cur.readUvarint()
+	if err != nil {
+		return nil, errMalformedTextStorage("text-v2 norm field count: %v", err)
+	}
+	entryCount, err := cur.readUvarint()
+	if err != nil {
+		return nil, errMalformedTextStorage("text-v2 norm entry count: %v", err)
+	}
+	if entryCount > uint64(cur.remaining()+1) {
+		return nil, errMalformedTextStorage("text-v2 norm entry count too large")
+	}
+	blockSize := checkedTextUint32(blockSizeRaw)
+	fieldCount := checkedTextUint32(fieldCountRaw)
+	if err := validateTextV2BlockHeader(blockStart, blockSizeRaw, blockSize, "norm"); err != nil {
+		return nil, err
+	}
+	if uint64(fieldCount) != fieldCountRaw || fieldCount == 0 {
+		return nil, errMalformedTextStorage("text-v2 norm field count invalid")
+	}
+	if entryCount > 0 && fieldCountRaw > 0 && entryCount > uint64(cur.remaining())/fieldCountRaw {
+		return nil, errMalformedTextStorage("text-v2 norm field count exceeds remaining payload")
+	}
+	if entryCount > uint64(int(^uint(0)>>1)) || entryCount*fieldCountRaw > uint64(int(^uint(0)>>1)) {
+		return nil, errMalformedTextStorage("text-v2 norm block too large")
+	}
+	entries := make([]textV2RewriteValidityEntry, 0, int(entryCount))
+	var prev uint64
+	for i := uint64(0); i < entryCount; i++ {
+		ordinal, err := cur.readUvarint()
+		if err != nil {
+			return nil, errMalformedTextStorage("text-v2 norm entry[%d] ordinal: %v", i, err)
+		}
+		generation, err := cur.readUvarint()
+		if err != nil {
+			return nil, errMalformedTextStorage("text-v2 norm entry[%d] generation: %v", i, err)
+		}
+		if cur.remaining() == 0 {
+			return nil, errMalformedTextStorage("text-v2 norm entry[%d] missing flags", i)
+		}
+		flags := cur.buf[cur.pos]
+		cur.pos++
+		if err := validateTextV2BlockEntry(blockStart, blockSize, ordinal, generation, flags, prev, i, "norm"); err != nil {
+			return nil, err
+		}
+		for j := uint32(0); j < fieldCount; j++ {
+			length, err := cur.readUvarint()
+			if err != nil {
+				return nil, errMalformedTextStorage("text-v2 norm entry[%d] field[%d] length: %v", i, j, err)
+			}
+			if uint64(checkedTextUint32(length)) != length {
+				return nil, errMalformedTextStorage("text-v2 norm entry[%d] field[%d] length overflows uint32", i, j)
+			}
+		}
+		entries = append(entries, textV2RewriteValidityEntry{Ordinal: ordinal, Generation: generation, Flags: flags})
+		prev = ordinal
+	}
+	if cur.remaining() != 0 {
+		return nil, errMalformedTextStorage("text-v2 norm trailing bytes")
+	}
+	return &textV2RewriteCachedBlock{
+		blockStart: blockStart,
+		blockSize:  blockSize,
+		fieldCount: fieldCount,
+		entries:    entries,
+		bytes:      textV2RewriteCachedBlockBytes(entries),
+	}, nil
+}
+
+func decodeTextV2RewriteDocMapBlock(raw []byte) (*textV2RewriteCachedBlock, error) {
+	cur, err := textV2ValueCursor(raw, textV2DocMapValueVersion, "docmap block")
+	if err != nil {
+		return nil, err
+	}
+	blockStart, err := cur.readUvarint()
+	if err != nil {
+		return nil, errMalformedTextStorage("text-v2 docmap block start: %v", err)
+	}
+	blockSizeRaw, err := cur.readUvarint()
+	if err != nil {
+		return nil, errMalformedTextStorage("text-v2 docmap block size: %v", err)
+	}
+	entryCount, err := cur.readUvarint()
+	if err != nil {
+		return nil, errMalformedTextStorage("text-v2 docmap entry count: %v", err)
+	}
+	if entryCount > uint64(cur.remaining()+1) {
+		return nil, errMalformedTextStorage("text-v2 docmap entry count too large")
+	}
+	blockSize := checkedTextUint32(blockSizeRaw)
+	if err := validateTextV2BlockHeader(blockStart, blockSizeRaw, blockSize, "docmap"); err != nil {
+		return nil, err
+	}
+	if entryCount > uint64(int(^uint(0)>>1)) {
+		return nil, errMalformedTextStorage("text-v2 docmap block too large")
+	}
+	entries := make([]textV2RewriteValidityEntry, 0, int(entryCount))
+	var prev uint64
+	for i := uint64(0); i < entryCount; i++ {
+		ordinal, err := cur.readUvarint()
+		if err != nil {
+			return nil, errMalformedTextStorage("text-v2 docmap entry[%d] ordinal: %v", i, err)
+		}
+		generation, err := cur.readUvarint()
+		if err != nil {
+			return nil, errMalformedTextStorage("text-v2 docmap entry[%d] generation: %v", i, err)
+		}
+		if cur.remaining() == 0 {
+			return nil, errMalformedTextStorage("text-v2 docmap entry[%d] missing flags", i)
+		}
+		flags := cur.buf[cur.pos]
+		cur.pos++
+		documentID, err := cur.readBytes()
+		if err != nil {
+			return nil, errMalformedTextStorage("text-v2 docmap entry[%d] document id: %v", i, err)
+		}
+		if err := validateTextV2BlockEntry(blockStart, blockSize, ordinal, generation, flags, prev, i, "docmap"); err != nil {
+			return nil, err
+		}
+		if len(documentID) == 0 {
+			return nil, errMalformedTextStorage("text-v2 docmap entry[%d] missing document id", i)
+		}
+		entries = append(entries, textV2RewriteValidityEntry{Ordinal: ordinal, Generation: generation, Flags: flags})
+		prev = ordinal
+	}
+	if cur.remaining() != 0 {
+		return nil, errMalformedTextStorage("text-v2 docmap trailing bytes")
+	}
+	return &textV2RewriteCachedBlock{
+		blockStart: blockStart,
+		blockSize:  blockSize,
+		entries:    entries,
+		bytes:      textV2RewriteCachedBlockBytes(entries),
+	}, nil
+}
+
+func (cache *textV2RewriteBlockCache) normBlockAt(snap *backenddb.Snapshot, catalog *collectionCatalog, ctx *textV2SearchContext, blockStart uint64) (*textV2RewriteCachedBlock, error) {
+	if blockStart == 0 {
+		return nil, errMalformedTextStorage("text-v2 invalid norm block start")
+	}
+	key := textV2RewriteBlockKey{kind: textV2RewriteBlockKindNorm, blockStart: blockStart}
+	if block, ok := cache.blocks[key]; ok {
+		cache.hits++
+		cache.moveToFront(block)
+		return block, nil
+	}
+	cache.misses++
+	var blockKeyBuf [10]byte
+	blockKeyBuf[0] = textV2KeyVersion
+	blockKeyBuf[1] = textV2KeyKindBlock
+	binary.BigEndian.PutUint64(blockKeyBuf[2:], blockStart)
+	var decoded *textV2RewriteCachedBlock
+	if catalog != nil && catalog.nativeText != nil {
+		found, err := catalog.nativeText.withRecord(ctx.normBlocksRootName, blockKeyBuf[:], func(raw []byte) error {
+			var decodeErr error
+			decoded, decodeErr = decodeTextV2RewriteNormBlock(raw)
+			return decodeErr
+		})
+		if err != nil {
+			return nil, err
+		}
+		if !found {
+			return nil, errMalformedTextStorage("missing text-v2 norm block %d", blockStart)
+		}
+	} else {
+		raw, found, err := cache.getLegacyBlockRaw(snap, catalog, textV2RewriteBlockKindNorm, ctx.normBlocksRootName, blockKeyBuf[:])
+		if err != nil {
+			return nil, err
+		}
+		if !found {
+			return nil, errMalformedTextStorage("missing text-v2 norm block %d", blockStart)
+		}
+		decoded, err = decodeTextV2RewriteNormBlock(raw)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if decoded.blockStart != blockStart || decoded.blockSize != textV2DefaultNormBlockSize || decoded.fieldCount != uint32(len(ctx.fieldNames)) {
+		return nil, errMalformedTextStorage("text-v2 norm block key/value mismatch")
+	}
+	decoded.key = key
+	cache.put(decoded)
+	return decoded, nil
+}
+
+func (cache *textV2RewriteBlockCache) normEntry(snap *backenddb.Snapshot, catalog *collectionCatalog, ctx *textV2SearchContext, ordinal uint64) (textV2RewriteValidityEntry, bool, error) {
+	blockStart := textV2OrdinalBlockStart(ordinal, textV2DefaultNormBlockSize)
+	if blockStart == 0 {
+		return textV2RewriteValidityEntry{}, false, errMalformedTextStorage("text-v2 invalid norm ordinal %d", ordinal)
+	}
+	block, err := cache.normBlockAt(snap, catalog, ctx, blockStart)
+	if err != nil {
+		return textV2RewriteValidityEntry{}, false, err
+	}
+	entry, found := block.find(ordinal)
+	if !found {
+		return textV2RewriteValidityEntry{}, false, errMalformedTextStorage("missing text-v2 norm entry for ordinal %d", ordinal)
+	}
+	if entry.Ordinal >= ctx.status.NextOrdinal || entry.Generation > ctx.status.NormGeneration {
+		return textV2RewriteValidityEntry{}, false, errMalformedTextStorage("text-v2 norm entry outside status snapshot")
+	}
+	return entry, true, nil
+}
+
+func (cache *textV2RewriteBlockCache) docMapBlockAt(snap *backenddb.Snapshot, catalog *collectionCatalog, ctx *textV2SearchContext, blockStart uint64) (*textV2RewriteCachedBlock, error) {
+	if blockStart == 0 {
+		return nil, errMalformedTextStorage("text-v2 invalid docmap block start")
+	}
+	key := textV2RewriteBlockKey{kind: textV2RewriteBlockKindDocMap, blockStart: blockStart}
+	if block, ok := cache.blocks[key]; ok {
+		cache.hits++
+		cache.moveToFront(block)
+		return block, nil
+	}
+	cache.misses++
+	var blockKeyBuf [10]byte
+	blockKeyBuf[0] = textV2KeyVersion
+	blockKeyBuf[1] = textV2KeyKindBlock
+	binary.BigEndian.PutUint64(blockKeyBuf[2:], blockStart)
+	var decoded *textV2RewriteCachedBlock
+	if catalog != nil && catalog.nativeText != nil {
+		found, err := catalog.nativeText.withRecord(ctx.docMapRootName, blockKeyBuf[:], func(raw []byte) error {
+			var decodeErr error
+			decoded, decodeErr = decodeTextV2RewriteDocMapBlock(raw)
+			return decodeErr
+		})
+		if err != nil {
+			return nil, err
+		}
+		if !found {
+			return nil, errMalformedTextStorage("missing text-v2 docmap block %d", blockStart)
+		}
+	} else {
+		raw, found, err := cache.getLegacyBlockRaw(snap, catalog, textV2RewriteBlockKindDocMap, ctx.docMapRootName, blockKeyBuf[:])
+		if err != nil {
+			return nil, err
+		}
+		if !found {
+			return nil, errMalformedTextStorage("missing text-v2 docmap block %d", blockStart)
+		}
+		decoded, err = decodeTextV2RewriteDocMapBlock(raw)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if decoded.blockStart != blockStart || decoded.blockSize != textV2DefaultDocMapBlockSize {
+		return nil, errMalformedTextStorage("text-v2 docmap block key/value mismatch")
+	}
+	decoded.key = key
+	cache.put(decoded)
+	return decoded, nil
+}
+
+func (cache *textV2RewriteBlockCache) docMapEntry(snap *backenddb.Snapshot, catalog *collectionCatalog, ctx *textV2SearchContext, ordinal uint64) (textV2RewriteValidityEntry, bool, error) {
+	blockStart := textV2OrdinalBlockStart(ordinal, textV2DefaultDocMapBlockSize)
+	if blockStart == 0 {
+		return textV2RewriteValidityEntry{}, false, errMalformedTextStorage("text-v2 invalid docmap ordinal %d", ordinal)
+	}
+	block, err := cache.docMapBlockAt(snap, catalog, ctx, blockStart)
+	if err != nil {
+		return textV2RewriteValidityEntry{}, false, err
+	}
+	entry, found := block.find(ordinal)
+	if !found {
+		return textV2RewriteValidityEntry{}, false, errMalformedTextStorage("missing text-v2 docmap entry for ordinal %d", ordinal)
+	}
+	if entry.Ordinal >= ctx.status.NextOrdinal || entry.Generation > ctx.status.DocMapGeneration {
+		return textV2RewriteValidityEntry{}, false, errMalformedTextStorage("text-v2 docmap entry outside status snapshot")
+	}
+	return entry, true, nil
 }
 
 type textV2RewritePlan struct {
@@ -797,19 +1338,19 @@ func buildTextV2RewritePlan(ctx context.Context, snap *backenddb.Snapshot, catal
 		return nil, err
 	}
 
-	processedTerms := make(map[string]struct{}, len(termStats))
 	postingRootName := collectionTextV2PostingBlocksRootName(catalog.meta.Name, def.Name)
 	searchCtx, err := newTextV2SearchContext(snap, catalog, def, nil)
 	if err != nil {
 		resetTextV2RewritePlanTables(plan)
 		return nil, err
 	}
-	cache := textV2SearchBlockCache{}
+	cache := newTextV2RewriteBlockCache()
 	scanErr := scanTextV2PostingRewriteTerms(snap, catalog, postingRootName, budget, func(term *textV2PostingRewriteTerm) error {
-		processedTerms[term.term] = struct{}{}
-		if err := plan.processRewriteTerm(snap, catalog, def, searchCtx, status, &cache, term, termStats[term.term], target, opts.Force, budget.check); err != nil {
+		statsForTerm := termStats[term.term]
+		if err := plan.processRewriteTerm(snap, catalog, def, searchCtx, status, cache, term, statsForTerm, target, opts.Force, budget.check); err != nil {
 			return err
 		}
+		delete(termStats, term.term)
 		return budget.check()
 	})
 	if scanErr != nil {
@@ -831,34 +1372,34 @@ func buildTextV2RewritePlan(ctx context.Context, snap *backenddb.Snapshot, catal
 		)
 	}
 
-	terms := make([]string, 0, len(termStats))
-	for term := range termStats {
-		if _, ok := processedTerms[term]; !ok {
+	if len(termStats) > 0 {
+		terms := make([]string, 0, len(termStats))
+		for term := range termStats {
 			terms = append(terms, term)
 		}
-	}
-	sort.Strings(terms)
-	for _, term := range terms {
-		if err := budget.check(); err != nil {
-			if errors.Is(err, errTextV2RewriteBudgetExhausted) {
-				return markBudgetExhausted()
-			}
-			resetTextV2RewritePlanTables(plan)
-			return nil, err
-		}
-		stats := termStats[term]
-		plan.stats.TermsScanned++
-		if stats.DocumentFrequency != 0 || stats.TotalTermFrequency != 0 {
-			return nil, errMalformedTextStorage("text-v2 term %q has live stats but no posting blocks", term)
-		}
-		if stats.PostingBlockCount != 0 {
-			if err := plan.workspace.admitMutation(); err != nil {
+		sort.Strings(terms)
+		for _, term := range terms {
+			if err := budget.check(); err != nil {
+				if errors.Is(err, errTextV2RewriteBudgetExhausted) {
+					return markBudgetExhausted()
+				}
 				resetTextV2RewritePlanTables(plan)
 				return nil, err
 			}
-			plan.termsTable.DeleteSteal(encodeTextV2TermStatsKey(term))
-			plan.termsChanged = true
-			plan.stats.TermsPurged++
+			stats := termStats[term]
+			plan.stats.TermsScanned++
+			if stats.DocumentFrequency != 0 || stats.TotalTermFrequency != 0 {
+				return nil, errMalformedTextStorage("text-v2 term %q has live stats but no posting blocks", term)
+			}
+			if stats.PostingBlockCount != 0 {
+				if err := plan.workspace.admitMutation(); err != nil {
+					resetTextV2RewritePlanTables(plan)
+					return nil, err
+				}
+				plan.termsTable.DeleteSteal(encodeTextV2TermStatsKey(term))
+				plan.termsChanged = true
+				plan.stats.TermsPurged++
+			}
 		}
 	}
 
@@ -916,7 +1457,7 @@ func (p *textV2RewritePlan) processRewriteTerm(
 	def TextIndexDefinition,
 	ctx *textV2SearchContext,
 	status textV2IndexStatusValue,
-	cache *textV2SearchBlockCache,
+	cache *textV2RewriteBlockCache,
 	term *textV2PostingRewriteTerm,
 	termStats textV2TermStatsValue,
 	target uint32,
@@ -943,16 +1484,22 @@ func (p *textV2RewritePlan) processRewriteTerm(
 		return err
 	}
 	p.stats.StalePostingsPurged += term.stale
-	live := make([]textV2PostingBlockEntry, 0, len(term.liveByOrd))
-	for _, entry := range term.liveByOrd {
-		if checkBudget != nil {
-			if err := checkBudget(); err != nil {
-				return err
+	var live []textV2PostingBlockEntry
+	if term.oldBlocks == 1 {
+		live = term.live
+	} else {
+		live = term.live[:0]
+		for _, entry := range term.liveByOrd {
+			if checkBudget != nil {
+				if err := checkBudget(); err != nil {
+					return err
+				}
 			}
+			live = append(live, entry)
 		}
-		live = append(live, entry)
+		sort.Slice(live, func(i, j int) bool { return live[i].Ordinal < live[j].Ordinal })
+		term.live = live
 	}
-	sort.Slice(live, func(i, j int) bool { return live[i].Ordinal < live[j].Ordinal })
 	p.stats.LivePostingsRetained += uint64(len(live))
 
 	var liveTF uint64
@@ -1002,6 +1549,22 @@ func (p *textV2RewritePlan) processRewriteTerm(
 		if err := checkBudget(); err != nil {
 			return err
 		}
+	}
+	if !force && term.stale == 0 && !term.nonSealed && term.oldBlocks == 1 &&
+		termStats.PostingBlockCount == 1 && uint64(len(live)) <= uint64(target) &&
+		term.firstBlockHasChecksum && term.firstBlockRawBytes <= textV2PostingBlockInlineTargetBytes {
+		fieldCount := uint32(len(def.Fields))
+		if fieldCount == 0 || fieldCount > textV2PostingBlockMaxFieldCount {
+			return errMalformedTextStorage("text-v2 posting block builder invalid field count %d", fieldCount)
+		}
+		if err := validateTextV2PostingBlockBuilderEntries(live, fieldCount); err != nil {
+			return err
+		}
+		p.stats.PostingBlocksAfter += term.oldBlocks
+		p.sealedBlocksAfter += term.oldSealedBlocks
+		p.microBlocksAfter += term.oldMicroBlocks
+		p.deltaBlocksAfter += term.oldDeltaBlocks
+		return nil
 	}
 	var codecAdmit func(uint64) error
 	if p.workspace != nil {
@@ -1071,14 +1634,16 @@ func (p *textV2RewritePlan) processRewriteTerm(
 	return nil
 }
 
-func (term *textV2PostingRewriteTerm) filterCurrentEntries(snap *backenddb.Snapshot, catalog *collectionCatalog, ctx *textV2SearchContext, cache *textV2SearchBlockCache, checkBudget func() error) error {
+func (term *textV2PostingRewriteTerm) filterCurrentEntries(snap *backenddb.Snapshot, catalog *collectionCatalog, ctx *textV2SearchContext, cache *textV2RewriteBlockCache, checkBudget func() error) error {
 	if term == nil {
 		return nil
 	}
-	if term.liveByOrd == nil {
+	singleBlock := term.oldBlocks == 1
+	if singleBlock {
+		term.live = term.live[:0]
+	} else if term.liveByOrd == nil {
 		term.liveByOrd = make(map[uint64]textV2PostingBlockEntry)
 	}
-	var lookupStats TextSearchStats
 	for _, entry := range term.entries {
 		if checkBudget != nil {
 			if err := checkBudget(); err != nil {
@@ -1088,7 +1653,7 @@ func (term *textV2PostingRewriteTerm) filterCurrentEntries(snap *backenddb.Snaps
 		if entry.Ordinal >= ctx.status.NextOrdinal || entry.Generation > ctx.status.RootGeneration {
 			return errMalformedTextStorage("text-v2 posting entry outside status snapshot")
 		}
-		norm, ok, err := cache.normEntry(snap, catalog, ctx, entry.Ordinal, &lookupStats)
+		norm, ok, err := cache.normEntry(snap, catalog, ctx, entry.Ordinal)
 		if err != nil {
 			return err
 		}
@@ -1102,6 +1667,10 @@ func (term *textV2PostingRewriteTerm) filterCurrentEntries(snap *backenddb.Snaps
 		}
 		if !current {
 			term.stale++
+			continue
+		}
+		if singleBlock {
+			term.live = append(term.live, entry)
 			continue
 		}
 		if prev, exists := term.liveByOrd[entry.Ordinal]; exists && prev.Generation == entry.Generation {
@@ -1132,6 +1701,8 @@ func scanTextV2PostingRewriteTerms(snap *backenddb.Snapshot, catalog *collection
 		}
 		return fn(reusable)
 	}
+	formatKey := encodeTextV2FormatKey()
+	var scannerBuf textV2PostingBlockEntryScanner
 	var scratch []uint32
 	for it.Valid() {
 		if budget != nil {
@@ -1144,13 +1715,16 @@ func scanTextV2PostingRewriteTerms(snap *backenddb.Snapshot, catalog *collection
 			continue
 		}
 		keyBytes := it.UnsafeKey()
-		if bytes.Equal(keyBytes, encodeTextV2FormatKey()) {
+		if bytes.Equal(keyBytes, formatKey) {
 			it.Next()
 			continue
 		}
 		key, err := decodeTextV2PostingBlockKey(keyBytes)
 		if err != nil {
 			return err
+		}
+		if len(keyBytes) != 2+textUvarintLen(uint64(len(key.Term)))+len(key.Term)+16 {
+			return errMalformedTextStorage("non-canonical text-v2 posting block key")
 		}
 		if !hasCurrent || reusable.term != key.Term {
 			if err := flush(); err != nil {
@@ -1170,7 +1744,7 @@ func scanTextV2PostingRewriteTerms(snap *backenddb.Snapshot, catalog *collection
 			}
 		}
 		raw := it.UnsafeValue()
-		scanner, err := newTextV2PostingBlockEntryScanner(raw, scratch)
+		scanner, err := initTextV2PostingBlockEntryScanner(&scannerBuf, raw, scratch)
 		if err != nil {
 			return err
 		}
@@ -1182,7 +1756,13 @@ func scanTextV2PostingRewriteTerms(snap *backenddb.Snapshot, catalog *collection
 				return err
 			}
 		}
-		reusable.oldKeys = append(reusable.oldKeys, append([]byte(nil), keyBytes...))
+		keyOff := len(reusable.keySlab)
+		reusable.keySlab = append(reusable.keySlab, keyBytes...)
+		reusable.oldKeys = append(reusable.oldKeys, reusable.keySlab[keyOff:len(reusable.keySlab):len(reusable.keySlab)])
+		if reusable.oldBlocks == 0 {
+			reusable.firstBlockRawBytes = len(raw)
+			reusable.firstBlockHasChecksum = scanner.ChecksumVerified()
+		}
 		reusable.oldBlocks++
 		switch scanner.block.Kind {
 		case textV2PostingBlockKindSealed:
@@ -1522,6 +2102,8 @@ func readTextV2RewriteTermStats(snap *backenddb.Snapshot, catalog *collectionCat
 	defer func() { _ = it.Close() }()
 	out := make(map[string]textV2TermStatsValue)
 	var termStatsScanned uint64
+	formatKey := encodeTextV2FormatKey()
+	var valBuf []byte
 	for it.Valid() {
 		if budget != nil {
 			if err := budget.check(); err != nil {
@@ -1533,7 +2115,7 @@ func readTextV2RewriteTermStats(snap *backenddb.Snapshot, catalog *collectionCat
 			continue
 		}
 		key := it.UnsafeKey()
-		if bytes.Equal(key, encodeTextV2FormatKey()) {
+		if bytes.Equal(key, formatKey) {
 			it.Next()
 			continue
 		}
@@ -1551,7 +2133,8 @@ func readTextV2RewriteTermStats(snap *backenddb.Snapshot, catalog *collectionCat
 				return nil, err
 			}
 		}
-		stats, err := decodeTextV2TermStatsValue(it.ValueCopy(nil))
+		valBuf = it.ValueCopy(valBuf[:0])
+		stats, err := decodeTextV2TermStatsValue(valBuf)
 		if err != nil {
 			return nil, err
 		}

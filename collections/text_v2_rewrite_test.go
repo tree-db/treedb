@@ -3,12 +3,20 @@ package collections
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
+	"errors"
 	"fmt"
+	"math"
+	"reflect"
 	"runtime"
+	"strings"
 	"sync"
 	"testing"
 
+	treedb "treedb.dev"
 	backenddb "treedb.dev/engine/db"
+	"treedb.dev/internal/iterator"
+	"treedb.dev/internal/memtable"
 )
 
 func TestTextV2RewriteMergePurgesStaleTombstonesPositionsAndReopens2630(t *testing.T) {
@@ -541,4 +549,816 @@ func textSearchResultIDs2630(response TextSearchResponse) []string {
 		ids = append(ids, string(result.DocumentID))
 	}
 	return ids
+}
+
+func mutateTextRootKeysForRewriteTest(t *testing.T, d *backenddb.DB, collection, rootName string, set map[string][]byte, del [][]byte) {
+	t.Helper()
+	snap := d.AcquireSnapshot()
+	if snap == nil {
+		t.Fatal("snapshot nil")
+	}
+	catalog, err := loadCollectionCatalog(snap, collection)
+	if err != nil {
+		_ = snap.Close()
+		t.Fatalf("load catalog: %v", err)
+	}
+	baseRoot := catalog.rootID(rootName)
+	policy, err := collectionRootStoragePolicyForDB(d, catalog.meta, rootName)
+	if err != nil {
+		_ = snap.Close()
+		t.Fatalf("root policy: %v", err)
+	}
+	_ = snap.Close()
+	table := newCollectionRunTable(len(set) + len(del))
+	for k, v := range set {
+		table.SetSteal([]byte(k), bytes.Clone(v))
+	}
+	for _, k := range del {
+		table.DeleteSteal(bytes.Clone(k))
+	}
+	table.Freeze()
+	defer resetCollectionTables([]memtable.Table{table})
+	publishTables, cleanupPointerized, err := pointerizeCollectionRootDeltaTables(d, catalog.meta, []string{rootName}, []memtable.Table{table})
+	if err != nil {
+		t.Fatalf("pointerize root mutation: %v", err)
+	}
+	defer cleanupPointerized()
+	iter := publishTables[0].NewIterator(nil, nil)
+	defer func() { _ = iter.Close() }()
+	ordered := []backenddb.OrderedRootDeltaPublishInput{{BaseRoot: baseRoot, Iter: iter, StoragePolicy: policy}}
+	_, rootIDs, err := d.PublishOrderedRootDeltaGroupWithSystemBuilder(ordered, func(rootIDs []uint64) (iterator.UnsafeIterator, error) {
+		if len(rootIDs) != 1 {
+			return nil, fmt.Errorf("unexpected root ids %d", len(rootIDs))
+		}
+		current := d.AcquireSnapshot()
+		if current == nil {
+			return nil, backenddb.ErrClosed
+		}
+		defer func() { _ = current.Close() }()
+		return buildSystemTargetIterator(current, map[string][]byte{systemCollectionRootKey(rootName): encodeRootID(rootIDs[0])})
+	})
+	if err != nil {
+		t.Fatalf("publish root mutation: %v", err)
+	}
+	if len(rootIDs) != 1 {
+		t.Fatalf("rootIDs=%d want 1", len(rootIDs))
+	}
+}
+
+func TestTextV2RewriteRejectsNonCanonicalPostingBlockKey(t *testing.T) {
+	opts := treedb.OptionsFor(treedb.ProfileNoWALFast, t.TempDir())
+	opts.DisableBackgroundPrune = true
+	opts.BackgroundCheckpointInterval = -1
+	opts.BackgroundCheckpointIdleDuration = -1
+	d, cleanup, err := treedb.OpenBackendWithCachedLeafLog(opts)
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	defer func() { _ = cleanup() }()
+	mgr := NewCollectionManager(d)
+	if _, err := mgr.CreateCollection(&CollectionMeta{Name: "docs"}); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection("docs")
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+	if _, err := col.Insert([]byte("d1"), []byte(`{"body":"alpha"}`)); err != nil {
+		t.Fatalf("Insert: %v", err)
+	}
+	def := TextIndexDefinition{Name: "lexical", Version: TextIndexVersionV2, Fields: []TextIndexField{{Field: "body"}}}
+	if _, _, err := col.CreateTextIndex(def); err != nil {
+		t.Fatalf("CreateTextIndex: %v", err)
+	}
+
+	rootName := collectionTextV2PostingBlocksRootName("docs", "lexical")
+	canonicalKey := encodeTextV2PostingBlockKey("alpha", 1, 1)
+	var rawBlock []byte
+	withTextCatalog(t, d, "docs", func(snap *backenddb.Snapshot, catalog *collectionCatalog) {
+		var ok bool
+		var err error
+		rawBlock, ok, err = collectionGetAppendAtCatalogRoot(snap, catalog, rootName, canonicalKey, nil)
+		if err != nil || !ok {
+			t.Fatalf("get canonical posting block ok=%v err=%v", ok, err)
+		}
+	})
+
+	// Encode len("alpha")=5 using a non-canonical 2-byte uvarint (0x85, 0x00).
+	nonCanonicalKey := make([]byte, 0, 2+2+len("alpha")+16)
+	nonCanonicalKey = append(nonCanonicalKey, textV2KeyVersion, textV2KeyKindPostingBlock, 0x85, 0x00)
+	nonCanonicalKey = append(nonCanonicalKey, "alpha"...)
+	var suffix [16]byte
+	binary.BigEndian.PutUint64(suffix[0:8], 1)
+	binary.BigEndian.PutUint64(suffix[8:16], 1)
+	nonCanonicalKey = append(nonCanonicalKey, suffix[:]...)
+
+	mutateTextRootKeysForRewriteTest(t, d, "docs", rootName, map[string][]byte{string(nonCanonicalKey): rawBlock}, [][]byte{canonicalKey})
+
+	_, err = col.RewriteTextIndex("lexical", TextIndexRewriteOptions{})
+	if !errors.Is(err, ErrTextIndexStorageCorrupt) || !strings.Contains(err.Error(), "non-canonical text-v2 posting block key") {
+		t.Fatalf("RewriteTextIndex err=%v want ErrTextIndexStorageCorrupt with non-canonical posting block key", err)
+	}
+}
+
+func TestTextV2RewriteBlockCacheBoundedLRUParityLegacyAndNative(t *testing.T) {
+	const docsN = 300 // spans 3 norm/docmap blocks (128 docs/block)
+	// 8 KiB holds 2 decoded validity blocks (~3.1 KiB each: 1 norm + 1 docMap)
+	// while forcing LRU evictions across the 6 total blocks (~18.8 KiB).
+	const smallCapBytes = 8192
+
+	runMode := func(t *testing.T, native bool, cacheCap int) (TextIndexRewriteStats, TextIndexStorageStats, []string, *textV2RewriteBlockCache) {
+		t.Helper()
+		dir := t.TempDir()
+		var manager *CollectionManager
+		var closeOwner func() error
+		var budget nativeHNSWAdmissionBudget
+		t.Cleanup(func() {
+			if manager != nil {
+				if err := manager.Close(); err != nil {
+					t.Errorf("manager.Close: %v", err)
+				}
+			}
+			if closeOwner != nil {
+				if err := closeOwner(); err != nil {
+					t.Errorf("closeOwner: %v", err)
+				}
+			}
+			if budget != nil {
+				if s := budget.Stats(); s.TotalBytes != 0 || s.ExternalLeases != 0 {
+					t.Errorf("native budget leaked on close: %+v", s)
+				}
+			}
+		})
+
+		opts := treedb.OptionsFor(treedb.ProfileNoWALFast, dir)
+		opts.MemtableMode = "cow_btree"
+		limits := treedb.DefaultCOWMemtableLimits()
+		limits.MaxInFlightBytes = 256 << 20
+		limits.MaxGenerationBytes = 256 << 20
+		limits.MaxTotalBytes = 512 << 20
+		limits.MaxRetiredBytes = 512 << 20
+		opts.COWMemtableLimits = limits
+		opts.DisableBackgroundPrune = true
+		opts.BackgroundCheckpointInterval = -1
+		opts.BackgroundCheckpointIdleDuration = -1
+		if native {
+			d, err := treedb.Open(opts)
+			if err != nil {
+				t.Fatalf("treedb.Open: %v", err)
+			}
+			closeOwner = d.Close
+			b, err := d.NativeSemanticBackend()
+			if err != nil {
+				t.Fatalf("NativeSemanticBackend: %v", err)
+			}
+			manager = NewCollectionManager(b)
+			cut, err := b.CaptureNativeSemanticState()
+			if err != nil {
+				t.Fatalf("CaptureNativeSemanticState: %v", err)
+			}
+			budget = cut.NativeAllocator().(nativeHNSWAdmissionBudget)
+			if err := cut.Close(); err != nil {
+				t.Fatalf("cut.Close: %v", err)
+			}
+		} else {
+			d, cleanup, err := treedb.OpenBackendWithCachedLeafLog(opts)
+			if err != nil {
+				t.Fatalf("OpenBackendWithCachedLeafLog: %v", err)
+			}
+			manager = NewCollectionManager(d)
+			closeOwner = cleanup
+		}
+
+		if _, err := manager.CreateCollection(&CollectionMeta{Name: "docs"}); err != nil {
+			t.Fatalf("CreateCollection: %v", err)
+		}
+		col, err := manager.OpenCollection("docs")
+		if err != nil {
+			t.Fatalf("OpenCollection: %v", err)
+		}
+		ids := make([][]byte, docsN)
+		docs := make([][]byte, docsN)
+		for i := 0; i < docsN; i++ {
+			ids[i] = []byte(fmt.Sprintf("d-%04d", i))
+			docs[i] = []byte(fmt.Sprintf(`{"title":"mod%d","body":"shared refund bucket%d"}`, i%2, i%3))
+		}
+		if _, err := col.InsertBatch(ids, docs); err != nil {
+			t.Fatalf("InsertBatch: %v", err)
+		}
+		def := TextIndexDefinition{
+			Name:    "lexical",
+			Version: TextIndexVersionV2,
+			Fields:  []TextIndexField{{Field: "title"}, {Field: "body"}},
+		}
+		if _, _, err := col.CreateTextIndex(def); err != nil {
+			t.Fatalf("CreateTextIndex: %v", err)
+		}
+		// Update docs across multiple blocks and delete a few so rewrite processes
+		// both unchanged sealed terms and stale/micro/tombstoned terms.
+		for _, idx := range []int{0, 130, 260} {
+			if _, _, err := col.Update(ids[idx], func([]byte) ([]byte, bool, error) {
+				return []byte(`{"title":"revised","body":"shared updated"}`), true, nil
+			}); err != nil {
+				t.Fatalf("Update[%d]: %v", idx, err)
+			}
+		}
+		if deleted, err := col.DeleteBatch([][]byte{ids[1], ids[131], ids[261]}); err != nil || deleted != 3 {
+			t.Fatalf("DeleteBatch deleted=%d err=%v", deleted, err)
+		}
+		if _, err := col.Insert([]byte("d-new"), []byte(`{"title":"added","body":"shared refund fresh"}`)); err != nil {
+			t.Fatalf("Insert new: %v", err)
+		}
+
+		var captured *textV2RewriteBlockCache
+		restore := setTextV2RewriteBlockCacheTestHook(cacheCap, func(c *textV2RewriteBlockCache) {
+			captured = c
+		})
+		defer restore()
+
+		rwStats, err := col.RewriteTextIndex("lexical", TextIndexRewriteOptions{})
+		if err != nil {
+			t.Fatalf("RewriteTextIndex(cap=%d): %v", cacheCap, err)
+		}
+		afterStorage, err := col.TextIndexStorageStats("lexical")
+		if err != nil {
+			t.Fatalf("TextIndexStorageStats: %v", err)
+		}
+		resp, err := col.SearchText(TextSearchOptions{
+			IndexName:  "lexical",
+			Query:      "refund",
+			TopK:       docsN + 10,
+			ResultMode: TextSearchResultModeScoreOnly,
+		})
+		if err != nil {
+			t.Fatalf("SearchText: %v", err)
+		}
+		return rwStats, afterStorage, textSearchResultIDs2630(resp), captured
+	}
+
+	for _, native := range []bool{false, true} {
+		modeName := "legacy"
+		if native {
+			modeName = "native"
+		}
+		t.Run(modeName, func(t *testing.T) {
+			uncappedRW, uncappedStorage, uncappedIDs, uncappedCache := runMode(t, native, 0)
+			if uncappedCache == nil {
+				t.Fatal("expected rewrite block cache to be instantiated")
+			}
+			if uncappedCache.peakBytes > textV2RewriteBlockCacheDefaultMaxBytes || uncappedCache.retainedBytes > textV2RewriteBlockCacheDefaultMaxBytes {
+				t.Fatalf("default cache exceeded 8 MiB: peak=%d retained=%d", uncappedCache.peakBytes, uncappedCache.retainedBytes)
+			}
+
+			cappedRW, cappedStorage, cappedIDs, cappedCache := runMode(t, native, smallCapBytes)
+			if cappedCache == nil {
+				t.Fatal("expected capped rewrite block cache to be instantiated")
+			}
+			if cappedCache.peakBytes > smallCapBytes || cappedCache.retainedBytes > smallCapBytes {
+				t.Fatalf("capped cache exceeded %d bytes: peak=%d retained=%d", smallCapBytes, cappedCache.peakBytes, cappedCache.retainedBytes)
+			}
+			if cappedCache.evictions == 0 {
+				t.Fatalf("expected LRU evictions under %d-byte cap, got evictions=0 (peak=%d misses=%d)", smallCapBytes, cappedCache.peakBytes, cappedCache.misses)
+			}
+			if cappedCache.hits == 0 {
+				t.Fatalf("expected cache hits under %d-byte cap, got hits=0", smallCapBytes)
+			}
+			if cappedRW != uncappedRW {
+				t.Fatalf("rewrite stats mismatch capped=%+v uncapped=%+v", cappedRW, uncappedRW)
+			}
+			if cappedStorage != uncappedStorage {
+				t.Fatalf("storage stats mismatch capped=%+v uncapped=%+v", cappedStorage, uncappedStorage)
+			}
+			if !reflect.DeepEqual(cappedIDs, uncappedIDs) {
+				t.Fatalf("search result IDs mismatch capped=%d uncapped=%d", len(cappedIDs), len(uncappedIDs))
+			}
+
+			if !native {
+				// Ultra-small cap smaller than a single block must retain 0 bytes yet
+				// still produce identical rewrite outcomes.
+				tinyRW, tinyStorage, tinyIDs, tinyCache := runMode(t, false, 64)
+				if tinyCache == nil {
+					t.Fatal("expected tiny rewrite block cache to be instantiated")
+				}
+				if tinyCache.peakBytes != 0 || tinyCache.retainedBytes != 0 {
+					t.Fatalf("tiny cap (64B) retained bytes: peak=%d retained=%d want 0", tinyCache.peakBytes, tinyCache.retainedBytes)
+				}
+				if tinyRW != uncappedRW || tinyStorage != uncappedStorage || !reflect.DeepEqual(tinyIDs, uncappedIDs) {
+					t.Fatalf("tiny cap mismatch rw=%+v storage=%+v ids=%d", tinyRW, tinyStorage, len(tinyIDs))
+				}
+			}
+		})
+	}
+}
+
+func TestTextV2RewriteBlockCacheMalformedValidationParity(t *testing.T) {
+	t.Run("norm_decode_parity", func(t *testing.T) {
+		validNorm := encodeTextV2NormBlockValue(textV2NormBlockValue{
+			BlockStart: 1,
+			BlockSize:  textV2DefaultNormBlockSize,
+			FieldCount: 2,
+			Entries: []textV2NormBlockEntry{
+				{Ordinal: 1, Generation: 1, FieldLengths: []uint32{3, 5}},
+				{Ordinal: 2, Generation: 2, Flags: textV2DocFlagTombstone, FieldLengths: []uint32{1, 0}},
+			},
+		})
+		if _, err := decodeTextV2RewriteNormBlock(validNorm); err != nil {
+			t.Fatalf("valid norm failed: %v", err)
+		}
+
+		// Build a norm block with field length overflowing uint32 (MaxUint32+1).
+		overflowField := make([]byte, 0, 32)
+		overflowField = append(overflowField, textV2NormBlockValueVersion)
+		overflowField = appendTextUvarint(overflowField, 1) // blockStart
+		overflowField = appendTextUvarint(overflowField, uint64(textV2DefaultNormBlockSize))
+		overflowField = appendTextUvarint(overflowField, 1) // fieldCount
+		overflowField = appendTextUvarint(overflowField, 1) // entryCount
+		overflowField = appendTextUvarint(overflowField, 1) // ordinal
+		overflowField = appendTextUvarint(overflowField, 1) // generation
+		overflowField = append(overflowField, 0)            // flags
+		overflowField = appendTextUvarint(overflowField, uint64(math.MaxUint32)+1)
+
+		// Zero fieldCount.
+		zeroFields := []byte{textV2NormBlockValueVersion, 1, byte(textV2DefaultNormBlockSize), 0, 0}
+		// Zero blockStart.
+		zeroStart := []byte{textV2NormBlockValueVersion, 0, byte(textV2DefaultNormBlockSize), 1, 0}
+		// Unsupported flags.
+		badFlags := []byte{textV2NormBlockValueVersion, 1, byte(textV2DefaultNormBlockSize), 1, 1, 1, 1, 0x80, 1}
+		// Non-increasing ordinals.
+		nonIncreasing := make([]byte, 0, 32)
+		nonIncreasing = append(nonIncreasing, textV2NormBlockValueVersion, 1, byte(textV2DefaultNormBlockSize), 1, 2)
+		nonIncreasing = append(nonIncreasing, 2, 1, 0, 1)
+		nonIncreasing = append(nonIncreasing, 2, 1, 0, 1)
+		// Entry count too large for remaining payload.
+		hugeCount := []byte{textV2NormBlockValueVersion, 1, byte(textV2DefaultNormBlockSize), 2, 10, 1, 1, 0, 1}
+
+		cases := []struct {
+			name string
+			raw  []byte
+		}{
+			{name: "empty", raw: nil},
+			{name: "bad_version", raw: []byte{99, 1, 128, 1, 0}},
+			{name: "truncated", raw: validNorm[:len(validNorm)-2]},
+			{name: "trailing_bytes", raw: append(bytes.Clone(validNorm), 0x00)},
+			{name: "field_length_overflow_uint32", raw: overflowField},
+			{name: "zero_field_count", raw: zeroFields},
+			{name: "zero_block_start", raw: zeroStart},
+			{name: "unsupported_flags", raw: badFlags},
+			{name: "non_increasing_ordinal", raw: nonIncreasing},
+			{name: "entry_count_exceeds_payload", raw: hugeCount},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				_, searchErr := decodeTextV2SearchNormBlock(tc.raw)
+				_, rewriteErr := decodeTextV2RewriteNormBlock(tc.raw)
+				if searchErr == nil {
+					t.Fatalf("expected search norm decoder error for %s", tc.name)
+				}
+				if rewriteErr == nil {
+					t.Fatalf("expected rewrite norm decoder error for %s (searchErr=%v)", tc.name, searchErr)
+				}
+				if rewriteErr.Error() != searchErr.Error() {
+					t.Fatalf("error mismatch for %s:\n rewrite=%q\n  search=%q", tc.name, rewriteErr.Error(), searchErr.Error())
+				}
+			})
+		}
+	})
+
+	t.Run("docmap_decode_parity", func(t *testing.T) {
+		validDocMap := encodeTextV2DocMapBlockValue(textV2DocMapBlockValue{
+			BlockStart: 1,
+			BlockSize:  textV2DefaultDocMapBlockSize,
+			Entries: []textV2DocMapEntry{
+				{Ordinal: 1, Generation: 1, DocumentID: []byte("d1")},
+				{Ordinal: 2, Generation: 2, Flags: textV2DocFlagTombstone, DocumentID: []byte("d2")},
+			},
+		})
+		if _, err := decodeTextV2RewriteDocMapBlock(validDocMap); err != nil {
+			t.Fatalf("valid docmap failed: %v", err)
+		}
+
+		// Empty documentID (len == 0).
+		emptyDocID := make([]byte, 0, 16)
+		emptyDocID = append(emptyDocID, textV2DocMapValueVersion)
+		emptyDocID = appendTextUvarint(emptyDocID, 1) // blockStart
+		emptyDocID = appendTextUvarint(emptyDocID, uint64(textV2DefaultDocMapBlockSize))
+		emptyDocID = appendTextUvarint(emptyDocID, 1) // entryCount
+		emptyDocID = appendTextUvarint(emptyDocID, 1) // ordinal
+		emptyDocID = appendTextUvarint(emptyDocID, 1) // generation
+		emptyDocID = append(emptyDocID, 0)            // flags
+		emptyDocID = appendTextUvarint(emptyDocID, 0) // len(docID) == 0
+
+		zeroStart := []byte{textV2DocMapValueVersion, 0, byte(textV2DefaultDocMapBlockSize), 0}
+		badFlags := []byte{textV2DocMapValueVersion, 1, byte(textV2DefaultDocMapBlockSize), 1, 1, 1, 0x40, 1, 'a'}
+		nonIncreasing := []byte{textV2DocMapValueVersion, 1, byte(textV2DefaultDocMapBlockSize), 2, 2, 1, 0, 1, 'a', 1, 1, 0, 1, 'b'}
+
+		cases := []struct {
+			name string
+			raw  []byte
+		}{
+			{name: "empty", raw: nil},
+			{name: "bad_version", raw: []byte{99, 1, 128, 0}},
+			{name: "truncated", raw: validDocMap[:len(validDocMap)-1]},
+			{name: "trailing_bytes", raw: append(bytes.Clone(validDocMap), 0x01)},
+			{name: "empty_document_id", raw: emptyDocID},
+			{name: "zero_block_start", raw: zeroStart},
+			{name: "unsupported_flags", raw: badFlags},
+			{name: "non_increasing_ordinal", raw: nonIncreasing},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				_, searchErr := decodeTextV2SearchDocMapBlock(tc.raw)
+				_, rewriteErr := decodeTextV2RewriteDocMapBlock(tc.raw)
+				if searchErr == nil {
+					t.Fatalf("expected search docmap decoder error for %s", tc.name)
+				}
+				if rewriteErr == nil {
+					t.Fatalf("expected rewrite docmap decoder error for %s (searchErr=%v)", tc.name, searchErr)
+				}
+				if rewriteErr.Error() != searchErr.Error() {
+					t.Fatalf("error mismatch for %s:\n rewrite=%q\n  search=%q", tc.name, rewriteErr.Error(), searchErr.Error())
+				}
+			})
+		}
+	})
+
+	t.Run("lazy_docmap_lookup_preserved_for_stale_entries", func(t *testing.T) {
+		d := openTextV2TestDB(t, t.TempDir(), false)
+		defer func() { _ = d.Close() }()
+		mgr := NewCollectionManager(d)
+		if _, err := mgr.CreateCollection(&CollectionMeta{Name: "docs"}); err != nil {
+			t.Fatalf("CreateCollection: %v", err)
+		}
+		col, err := mgr.OpenCollection("docs")
+		if err != nil {
+			t.Fatalf("OpenCollection: %v", err)
+		}
+		if _, err := col.Insert([]byte("d1"), []byte(`{"body":"staleonly"}`)); err != nil {
+			t.Fatalf("Insert: %v", err)
+		}
+		def := TextIndexDefinition{Name: "lexical", Version: TextIndexVersionV2, Fields: []TextIndexField{{Field: "body"}}}
+		if _, _, err := col.CreateTextIndex(def); err != nil {
+			t.Fatalf("CreateTextIndex: %v", err)
+		}
+		if err := col.Delete([]byte("d1")); err != nil {
+			t.Fatalf("Delete: %v", err)
+		}
+		// Corrupt the docmap block: because d1 is tombstoned in the norm block,
+		// lazy docmap lookup must skip fetching docmap during filterCurrentEntries.
+		docMapRoot := collectionTextV2DocMapRootName("docs", "lexical")
+		corruptTextRootValue(t, d, "docs", docMapRoot, encodeTextV2BlockKey(1), []byte{0xff})
+
+		withTextCatalog(t, d, "docs", func(snap *backenddb.Snapshot, catalog *collectionCatalog) {
+			idxDef, ok := findTextIndex(catalog.meta.TextIndexes, "lexical")
+			if !ok {
+				t.Fatal("missing lexical index")
+			}
+			searchCtx, err := newTextV2SearchContext(snap, catalog, idxDef, nil)
+			if err != nil {
+				t.Fatalf("newTextV2SearchContext: %v", err)
+			}
+			cache := newTextV2RewriteBlockCache()
+			term := &textV2PostingRewriteTerm{
+				term:      "staleonly",
+				oldBlocks: 1,
+				entries: []textV2PostingBlockEntry{
+					{Ordinal: 1, Generation: 1, TermFrequency: 1, FieldFrequencies: []uint32{1}},
+				},
+			}
+			if err := term.filterCurrentEntries(snap, catalog, searchCtx, cache, nil); err != nil {
+				t.Fatalf("filterCurrentEntries failed (docmap lookup was not lazy): %v", err)
+			}
+			if term.stale != 1 || len(term.live) != 0 {
+				t.Fatalf("stale=%d live=%d want stale=1 live=0", term.stale, len(term.live))
+			}
+		})
+	})
+
+	t.Run("bounds_and_missing_entry_errors", func(t *testing.T) {
+		d := openTextV2TestDB(t, t.TempDir(), false)
+		defer func() { _ = d.Close() }()
+		mgr := NewCollectionManager(d)
+		if _, err := mgr.CreateCollection(&CollectionMeta{Name: "docs"}); err != nil {
+			t.Fatalf("CreateCollection: %v", err)
+		}
+		col, err := mgr.OpenCollection("docs")
+		if err != nil {
+			t.Fatalf("OpenCollection: %v", err)
+		}
+		if _, err := col.Insert([]byte("d1"), []byte(`{"body":"alpha"}`)); err != nil {
+			t.Fatalf("Insert: %v", err)
+		}
+		def := TextIndexDefinition{Name: "lexical", Version: TextIndexVersionV2, Fields: []TextIndexField{{Field: "body"}}}
+		if _, _, err := col.CreateTextIndex(def); err != nil {
+			t.Fatalf("CreateTextIndex: %v", err)
+		}
+		withTextCatalog(t, d, "docs", func(snap *backenddb.Snapshot, catalog *collectionCatalog) {
+			idxDef, _ := findTextIndex(catalog.meta.TextIndexes, "lexical")
+			searchCtx, err := newTextV2SearchContext(snap, catalog, idxDef, nil)
+			if err != nil {
+				t.Fatalf("newTextV2SearchContext: %v", err)
+			}
+			cache := newTextV2RewriteBlockCache()
+			// Missing entry inside existing block 1.
+			if _, _, err := cache.normEntry(snap, catalog, searchCtx, 2); !errors.Is(err, ErrTextIndexStorageCorrupt) {
+				t.Fatalf("missing norm entry err=%v want ErrTextIndexStorageCorrupt", err)
+			}
+			if _, _, err := cache.docMapEntry(snap, catalog, searchCtx, 2); !errors.Is(err, ErrTextIndexStorageCorrupt) {
+				t.Fatalf("missing docmap entry err=%v want ErrTextIndexStorageCorrupt", err)
+			}
+			// Missing block 129.
+			if _, _, err := cache.normEntry(snap, catalog, searchCtx, 129); !errors.Is(err, ErrTextIndexStorageCorrupt) {
+				t.Fatalf("missing norm block err=%v want ErrTextIndexStorageCorrupt", err)
+			}
+			if _, _, err := cache.docMapEntry(snap, catalog, searchCtx, 129); !errors.Is(err, ErrTextIndexStorageCorrupt) {
+				t.Fatalf("missing docmap block err=%v want ErrTextIndexStorageCorrupt", err)
+			}
+			// Generation exceeding NormGeneration / DocMapGeneration.
+			lowGenCtx := *searchCtx
+			lowGenCtx.status.NormGeneration = 0
+			if _, _, err := cache.normEntry(snap, catalog, &lowGenCtx, 1); !errors.Is(err, ErrTextIndexStorageCorrupt) {
+				t.Fatalf("norm generation overflow err=%v want ErrTextIndexStorageCorrupt", err)
+			}
+			lowGenCtx = *searchCtx
+			lowGenCtx.status.DocMapGeneration = 0
+			if _, _, err := cache.docMapEntry(snap, catalog, &lowGenCtx, 1); !errors.Is(err, ErrTextIndexStorageCorrupt) {
+				t.Fatalf("docmap generation overflow err=%v want ErrTextIndexStorageCorrupt", err)
+			}
+		})
+	})
+}
+
+func TestTextV2RewriteV1BlockNearInlineTargetDoesNotSkipRewrite(t *testing.T) {
+	// Build a collection with 128 fields and 124 docs so a single sealed posting
+	// block for "bigterm" has <= 128 postings and a v1 encoded size inside
+	// [16381, 16384]. Re-encoding to v2 adds 4 checksum bytes, pushing it past
+	// textV2PostingBlockInlineTargetBytes (16384) and forcing a 2-block split.
+	const numFields = 128
+	fields := make([]TextIndexField, numFields)
+	for i := 0; i < numFields; i++ {
+		fields[i] = TextIndexField{Field: fmt.Sprintf("f%03d", i)}
+	}
+	def := TextIndexDefinition{
+		Name:    "lexical",
+		Version: TextIndexVersionV2,
+		Fields:  fields,
+	}
+
+	// Find an entry count <= 128 where a single v1 sealed block has raw length in
+	// [textV2PostingBlockInlineTargetBytes-3, textV2PostingBlockInlineTargetBytes].
+	var docsN int
+	var extraFreq int
+	for n := 118; n <= 128 && docsN == 0; n++ {
+		entries := make([]textV2PostingBlockEntry, n)
+		for i := 0; i < n; i++ {
+			freqs := make([]uint32, numFields)
+			freqs[0] = 1
+			entries[i] = textV2PostingBlockEntry{
+				Ordinal:          uint64(i + 1),
+				Generation:       1,
+				TermFrequency:    1,
+				FieldFrequencies: freqs,
+			}
+		}
+		block, err := newTextV2PostingBlockValueFromSorted(textV2PostingBlockKindSealed, entries, numFields, 1)
+		if err != nil {
+			t.Fatalf("newTextV2PostingBlockValueFromSorted: %v", err)
+		}
+		v1Len := len(encodeTextV2PostingBlockValueFromSorted(block, block.Entries)) - textV2PostingBlockChecksumBytes
+		if v1Len >= textV2PostingBlockInlineTargetBytes-3 && v1Len <= textV2PostingBlockInlineTargetBytes {
+			docsN = n
+			break
+		}
+		if v1Len < textV2PostingBlockInlineTargetBytes-3 && textV2PostingBlockInlineTargetBytes-v1Len <= 140 {
+			// Increasing field0 frequency on k docs from 1 (1B uvarint) to 128 (2B uvarint)
+			// adds +2 bytes per doc (TermFrequency + FieldFrequencies[0]) plus +2 for summary max.
+			for _, targetLen := range []int{textV2PostingBlockInlineTargetBytes, textV2PostingBlockInlineTargetBytes - 1} {
+				gap := targetLen - v1Len
+				if gap >= 4 && gap%2 == 0 && (gap-2)/2 <= n {
+					docsN = n
+					extraFreq = (gap - 2) / 2
+					break
+				}
+			}
+		}
+	}
+	if docsN == 0 {
+		t.Fatal("failed to find entry count landing v1 block length in [16381, 16384]")
+	}
+
+	opts := treedb.OptionsFor(treedb.ProfileNoWALFast, t.TempDir())
+	opts.DisableBackgroundPrune = true
+	opts.BackgroundCheckpointInterval = -1
+	opts.BackgroundCheckpointIdleDuration = -1
+	d, cleanup, err := treedb.OpenBackendWithCachedLeafLog(opts)
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	defer func() { _ = cleanup() }()
+	mgr := NewCollectionManager(d)
+	if _, err := mgr.CreateCollection(&CollectionMeta{Name: "docs"}); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection("docs")
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+
+	ids := make([][]byte, docsN)
+	docs := make([][]byte, docsN)
+	big128 := strings.Repeat("bigterm ", 128)
+	for i := 0; i < docsN; i++ {
+		ids[i] = []byte(fmt.Sprintf("doc-%03d", i))
+		if i < extraFreq {
+			docs[i] = []byte(fmt.Sprintf(`{"f000":%q}`, strings.TrimSpace(big128)))
+		} else {
+			docs[i] = []byte(`{"f000":"bigterm"}`)
+		}
+	}
+	if _, err := col.InsertBatch(ids, docs); err != nil {
+		t.Fatalf("InsertBatch: %v", err)
+	}
+	if _, _, err := col.CreateTextIndex(def); err != nil {
+		t.Fatalf("CreateTextIndex: %v", err)
+	}
+
+	// Build the exact v1 sealed posting block (version=1, no 4-byte checksum)
+	// directly from the live entries so its length is in [16381, 16384].
+	entries := make([]textV2PostingBlockEntry, docsN)
+	for i := 0; i < docsN; i++ {
+		freqs := make([]uint32, numFields)
+		tf := uint32(1)
+		if i < extraFreq {
+			tf = 128
+		}
+		freqs[0] = tf
+		entries[i] = textV2PostingBlockEntry{
+			Ordinal:          uint64(i + 1),
+			Generation:       1,
+			TermFrequency:    tf,
+			FieldFrequencies: freqs,
+		}
+	}
+	block, err := newTextV2PostingBlockValueFromSorted(textV2PostingBlockKindSealed, entries, numFields, 1)
+	if err != nil {
+		t.Fatalf("newTextV2PostingBlockValueFromSorted: %v", err)
+	}
+	v2Raw := encodeTextV2PostingBlockValueFromSorted(block, block.Entries)
+	v1Raw := append([]byte(nil), v2Raw[:len(v2Raw)-textV2PostingBlockChecksumBytes]...)
+	v1Raw[0] = textV2PostingBlockValueVersionV1
+	if len(v1Raw) < textV2PostingBlockInlineTargetBytes-3 || len(v1Raw) > textV2PostingBlockInlineTargetBytes {
+		t.Fatalf("v1Raw len=%d want in [%d, %d]", len(v1Raw), textV2PostingBlockInlineTargetBytes-3, textV2PostingBlockInlineTargetBytes)
+	}
+	if len(v2Raw) <= textV2PostingBlockInlineTargetBytes {
+		t.Fatalf("v2Raw len=%d want > %d", len(v2Raw), textV2PostingBlockInlineTargetBytes)
+	}
+
+	// Replace whatever CreateTextIndex wrote for "bigterm" with the single v1
+	// sealed block, and update term stats + status counters to match 1 sealed block.
+	pbRoot := collectionTextV2PostingBlocksRootName("docs", "lexical")
+	termsRoot := collectionTextV2TermsRootName("docs", "lexical")
+	genRoot := collectionTextV2GenerationsRootName("docs", "lexical")
+
+	var oldPBKeys [][]byte
+	var totalTF uint64
+	for _, e := range entries {
+		totalTF += uint64(e.TermFrequency)
+	}
+	withTextCatalog(t, d, "docs", func(snap *backenddb.Snapshot, catalog *collectionCatalog) {
+		it, err := collectionIteratorAtCatalogRoot(snap, catalog, pbRoot, nil, nil, false)
+		if err != nil {
+			t.Fatalf("iter pb: %v", err)
+		}
+		defer func() { _ = it.Close() }()
+		for it.Valid() {
+			if !it.IsDeleted() && !bytes.Equal(it.UnsafeKey(), encodeTextV2FormatKey()) {
+				oldPBKeys = append(oldPBKeys, bytes.Clone(it.UnsafeKey()))
+			}
+			it.Next()
+		}
+	})
+	singleKey := encodeTextV2PostingBlockKey("bigterm", 1, 1)
+	var delKeys [][]byte
+	for _, k := range oldPBKeys {
+		if !bytes.Equal(k, singleKey) {
+			delKeys = append(delKeys, k)
+		}
+	}
+	mutateTextRootKeysForRewriteTest(t, d, "docs", pbRoot, map[string][]byte{string(singleKey): v1Raw}, delKeys)
+	corruptTextRootValue(t, d, "docs", termsRoot, encodeTextV2TermStatsKey("bigterm"), encodeTextV2TermStatsValue(textV2TermStatsValue{
+		StatsGeneration:    1,
+		DocumentFrequency:  uint64(docsN),
+		TotalTermFrequency: totalTF,
+		PostingBlockCount:  1,
+	}))
+	withTextCatalog(t, d, "docs", func(snap *backenddb.Snapshot, catalog *collectionCatalog) {
+		st, ok, err := readTextV2StatusAtRoot(snap, catalog, genRoot)
+		if err != nil || !ok {
+			t.Fatalf("read status ok=%v err=%v", ok, err)
+		}
+		st.SealedPostingBlocks = 1
+		st.MicroPostingBlocks = 0
+		st.DeltaPostingBlocks = 0
+		st.StalePostings = 0
+		corruptTextRootValue(t, d, "docs", genRoot, encodeTextV2StatusKey(), encodeTextV2IndexStatusValue(st))
+	})
+
+	// Run buildTextV2RewritePlan with Force=false: v1 block has !firstBlockHasChecksum,
+	// so it MUST NOT take the unchanged single-block v2 fast path and MUST split into 2 v2 blocks.
+	withTextCatalog(t, d, "docs", func(snap *backenddb.Snapshot, catalog *collectionCatalog) {
+		idxDef, ok := findTextIndex(catalog.meta.TextIndexes, "lexical")
+		if !ok {
+			t.Fatal("missing lexical index")
+		}
+		plan, err := buildTextV2RewritePlan(context.Background(), snap, catalog, idxDef, TextIndexRewriteOptions{Force: false}, nil)
+		if err != nil {
+			t.Fatalf("buildTextV2RewritePlan: %v", err)
+		}
+		defer resetTextV2RewritePlanTables(plan)
+		if !plan.postingChanged || plan.stats.TermsRewritten != 1 || plan.stats.PostingBlocksWritten != 2 {
+			t.Fatalf("v1 near-inline-target block falsely skipped rewrite: postingChanged=%v stats=%+v", plan.postingChanged, plan.stats)
+		}
+	})
+}
+
+func BenchmarkTextV2RewritePlan_SteadyStateSealedCorpus(b *testing.B) {
+	const docsN = 3072
+	opts := treedb.OptionsFor(treedb.ProfileNoWALFast, b.TempDir())
+	opts.DisableBackgroundPrune = true
+	opts.BackgroundCheckpointInterval = -1
+	opts.BackgroundCheckpointIdleDuration = -1
+	d, cleanup, err := treedb.OpenBackendWithCachedLeafLog(opts)
+	if err != nil {
+		b.Fatalf("open db: %v", err)
+	}
+	defer func() { _ = cleanup() }()
+	mgr := NewCollectionManager(d)
+	if _, err := mgr.CreateCollection(&CollectionMeta{Name: "docs"}); err != nil {
+		b.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection("docs")
+	if err != nil {
+		b.Fatalf("OpenCollection: %v", err)
+	}
+
+	ids := make([][]byte, docsN)
+	docs := make([][]byte, docsN)
+	for j := 0; j < docsN; j++ {
+		ids[j] = []byte(fmt.Sprintf("repo/src/pkg%02d/module%03d/file_%05d.go", j%16, j%128, j))
+		docs[j] = []byte(fmt.Sprintf(
+			`{"title":"pkg%02d handler%04d","body":"common%02d bucket%03d symbol%04d unique%05d alpha%03d beta%03d"}`,
+			j%32, j%1024, j%64, j%256, j%1536, j, j%512, (j*7)%512,
+		))
+	}
+	if _, err := col.InsertBatch(ids, docs); err != nil {
+		b.Fatalf("InsertBatch: %v", err)
+	}
+	def := TextIndexDefinition{
+		Name:    "lexical",
+		Version: TextIndexVersionV2,
+		Fields:  []TextIndexField{{Field: "title"}, {Field: "body"}},
+	}
+	if _, _, err := col.CreateTextIndex(def); err != nil {
+		b.Fatalf("CreateTextIndex: %v", err)
+	}
+	// Introduce 1 small update so AllowZeroDebtFastSkip is bypassed while >99% of
+	// terms remain unchanged single-block sealed terms.
+	if _, _, err := col.Update(ids[0], func([]byte) ([]byte, bool, error) {
+		return []byte(`{"title":"pkg00 revised","body":"updated0001"}`), true, nil
+	}); err != nil {
+		b.Fatalf("Update: %v", err)
+	}
+
+	snap := d.AcquireSnapshot()
+	if snap == nil {
+		b.Fatal("snapshot nil")
+	}
+	defer func() { _ = snap.Close() }()
+	catalog, err := loadCollectionCatalog(snap, "docs")
+	if err != nil || catalog == nil {
+		b.Fatalf("loadCollectionCatalog: cat=%v err=%v", catalog, err)
+	}
+	idxDef, ok := findTextIndex(catalog.meta.TextIndexes, "lexical")
+	if !ok {
+		b.Fatal("missing lexical index")
+	}
+
+	var last TextIndexRewriteStats
+	ctx := context.Background()
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		plan, err := buildTextV2RewritePlan(ctx, snap, catalog, idxDef, TextIndexRewriteOptions{}, nil)
+		if err != nil {
+			b.Fatalf("buildTextV2RewritePlan: %v", err)
+		}
+		last = plan.stats
+		resetTextV2RewritePlanTables(plan)
+	}
+	b.StopTimer()
+	if last.TermsScanned < 4000 || last.TermsRewritten == 0 || last.TermsRewritten >= last.TermsScanned/10 {
+		b.Fatalf("unexpected steady-state rewrite shape: scanned=%d rewritten=%d", last.TermsScanned, last.TermsRewritten)
+	}
+	b.ReportMetric(float64(last.TermsScanned), "terms_scanned/op")
+	b.ReportMetric(float64(last.TermsRewritten), "terms_rewritten/op")
+	b.ReportMetric(float64(last.PostingBlocksRead), "posting_blocks_read/op")
 }

@@ -114,6 +114,11 @@ func (b *privateCOWPackHeldBackend) LeafGenerationGC(ctx context.Context, opts b
 
 func privateCOWPackFixture(t *testing.T) (*DB, *privateCOWPackHeldBackend) {
 	t.Helper()
+	return privateCOWPackFixtureWithOptions(t, false)
+}
+
+func privateCOWPackFixtureWithOptions(t *testing.T, disableTwigLog bool) (*DB, *privateCOWPackHeldBackend) {
+	t.Helper()
 	// No background work in the fixture; the actual periodic entrypoint below
 	// is enabled only after all fixture setup has finished.
 	t.Setenv(envDisableVlogGenerationLoop, "1")
@@ -129,6 +134,7 @@ func privateCOWPackFixture(t *testing.T) (*DB, *privateCOWPackHeldBackend) {
 	native, err := backenddb.Open(backenddb.Options{
 		Dir: filepath.Join(dir, "backend"), CommandWAL: true, Durability: backenddb.DurabilityWALOnRelaxed,
 		DisableBackgroundPrune: true, IndexOuterLeavesInValueLog: true, FlushApplyConcurrency: 2,
+		DisableTwigLog: disableTwigLog,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -471,7 +477,11 @@ func TestPrivateCOWLeafPackConvergesBeforeGCAndUnlinksAfterReaderRelease(t *test
 
 func testPrivateCOWLeafPackSourceRetirement(t *testing.T, closed bool) {
 	requireLeafGenerationPackPromotionSupport(t)
-	cache, backend := privateCOWPackFixture(t)
+	// For closed=false, disable Twig-Log so round 1's dense overwrite flushes
+	// enter applySpanNativeWithPrepared (rather than hitting twig_log bypass)
+	// and deterministically fan out across per-worker leaf-log lanes inside the
+	// same writable generation as lane 0 before lane 0 rotates.
+	cache, backend := privateCOWPackFixtureWithOptions(t, !closed)
 	preparePrivateCOWPack(t, cache, backend.DB)
 	// With same-epoch multi-lane co-grouping, rounds 2..4 share one writable
 	// generation across all active lanes. For the active-source retirement
@@ -479,10 +489,11 @@ func testPrivateCOWLeafPackSourceRetirement(t *testing.T, closed bool) {
 	// generation seals while the unrotated lanes remain open active writers
 	// and lane 0 sits on a separate unrelated writable generation.
 	if !closed {
-		// Write enough spans/bytes (>=32 spans, >=4 MiB) across two passes
-		// BEFORE rotating lane 0 so worker lanes open inside the same writable
-		// generation as lane 0; rotating lane 0 then seals that generation
-		// while the unrotated lanes stay open as active writers on it.
+		// Write enough spans/bytes (>=32 spans, >=4 MiB in a flush) across two
+		// passes BEFORE rotating lane 0 so per-worker leaf-log lanes exceed
+		// spanNativeMinOpBytesForPerWorkerLeafLogLane and open inside the same
+		// writable generation as lane 0; rotating lane 0 then seals that
+		// generation while the unrotated lanes stay open as active writers on it.
 		f := &cowPressureRolloverFixture{db: cache, backend: backend.DB}
 		for round := 0; round < 2; round++ {
 			for start := 0; start < 24576; start += 4096 {

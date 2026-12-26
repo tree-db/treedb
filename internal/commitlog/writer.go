@@ -3240,3 +3240,73 @@ func (w *Writer) Close() (retErr error) {
 	}
 	return err
 }
+
+func (w *Writer) isFlushedAndIdle() bool {
+	if w == nil || w.pendingBatchRecs != 0 || len(w.pendingBatch) != 0 || len(w.commandBuf) != 0 {
+		return false
+	}
+	if w.bw != nil && w.bw.Buffered() != 0 {
+		return false
+	}
+	if w.fixed != nil && (len(w.fixed.pending) != 0 || w.fixed.pendingLogical != 0 || w.fixed.pendingPhysical != 0 || w.fixed.mmapDirty) {
+		return false
+	}
+	return true
+}
+
+func (w *Writer) hasOversizedStreamBufio() bool {
+	if w.fixed != nil || w.bw == nil || w.bwPooledSize <= 0 || w.bwConfiguredSize <= 0 {
+		return false
+	}
+	return w.bw.Size() > initialStreamBufioSizeFor(w.bwConfiguredSize)
+}
+
+// HasRetainedIdleBuffers reports whether this writer is fully flushed and
+// currently retains idle pending, reader, scratch, or oversized stream bufio
+// buffers. Unflushed writers return false.
+func (w *Writer) HasRetainedIdleBuffers() bool {
+	if !w.isFlushedAndIdle() {
+		return false
+	}
+	if w.fixed != nil && (cap(w.fixed.pending) > 0 || cap(w.fixed.extents) > 0 || cap(w.fixed.validatedFrames) > 0) {
+		return true
+	}
+	return cap(w.scratch) > 0 ||
+		cap(w.encScratch) > 0 ||
+		cap(w.commandBuf) > 0 ||
+		cap(w.pendingBatch) > 0 ||
+		cap(w.cipherPlainScratch) > 0 ||
+		cap(w.cipherOutScratch) > 0 ||
+		w.hasOversizedStreamBufio()
+}
+
+// PurgeIdleBuffers releases idle pending, pooled reader, scratch, and oversized
+// stream bufio buffers when the writer is fully flushed and idle. Unflushed
+// data, active file/mmap state, and compression encoders are never touched;
+// stream writers retain a non-nil bufio.Writer sized to
+// initialStreamBufioSizeFor(w.bwConfiguredSize).
+func (w *Writer) PurgeIdleBuffers() {
+	if !w.isFlushedAndIdle() {
+		return
+	}
+	if w.fixed != nil {
+		if cap(w.fixed.pending) > 0 {
+			releaseFixedWALPendingBuf(w.fixed.pending)
+			w.fixed.pending = nil
+		}
+		if cap(w.fixed.extents) > 0 || cap(w.fixed.validatedFrames) > 0 {
+			w.fixed.releaseReaderSlices()
+		}
+	}
+	w.scratch = nil
+	w.encScratch = nil
+	w.commandBuf = nil
+	w.pendingBatch = nil
+	w.cipherPlainScratch = nil
+	w.cipherOutScratch = nil
+	if w.hasOversizedStreamBufio() {
+		releaseWriterBufio(w.bw, w.bwPooledSize)
+		w.streamWrittenBytes = 0
+		w.bw, w.bwPooledSize = acquireWriterBufio(&w.fileSink, initialStreamBufioSizeFor(w.bwConfiguredSize))
+	}
+}

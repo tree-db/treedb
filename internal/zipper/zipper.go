@@ -1536,6 +1536,53 @@ func (z *Zipper) releaseApplyScratch(s *mergeScratch) {
 	s.releaseTransientBuildBuffers()
 }
 
+// HasRetainedIdleScratch reports whether this zipper clone family's apply
+// scratch cache currently retains idle *mergeScratch instances. It uses
+// non-blocking lock admission (returning true on contention) and checks only
+// per-Zipper state so sibling DB activity never dirties an idle DB.
+func (z *Zipper) HasRetainedIdleScratch() bool {
+	if z == nil {
+		return false
+	}
+	cache := z.sharedApplyScratchCache()
+	if !cache.mu.TryLock() {
+		return true
+	}
+	retained := cache.single != nil || len(cache.free) > 0
+	cache.mu.Unlock()
+	return retained
+}
+
+// PurgeIdleScratchNonBlocking detaches and releases idle *mergeScratch
+// instances held by this zipper clone family and clears overflow pages in
+// globalLeafRefCachePages without blocking behind active borrowers or mergers.
+func (z *Zipper) PurgeIdleScratchNonBlocking() {
+	if z == nil {
+		return
+	}
+	cache := z.sharedApplyScratchCache()
+	if cache.mu.TryLock() {
+		single := cache.single
+		free := cache.free
+		cache.single = nil
+		cache.free = nil
+		cache.mu.Unlock()
+		if single != nil {
+			single.releaseTransientBuildBuffers()
+		}
+		for _, s := range free {
+			if s != nil {
+				s.releaseTransientBuildBuffers()
+			}
+		}
+	}
+	if globalLeafRefCachePages.mu.TryLock() {
+		clear(globalLeafRefCachePages.pages)
+		globalLeafRefCachePages.pages = nil
+		globalLeafRefCachePages.mu.Unlock()
+	}
+}
+
 // CloneWithAllocator returns a zipper that shares config/pager with z but uses
 // the provided allocator.
 func (z *Zipper) CloneWithAllocator(a PageAllocator) *Zipper {

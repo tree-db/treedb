@@ -2933,6 +2933,36 @@ func (j *CommandJournal) Flush() error {
 	return j.writer.Flush()
 }
 
+// HasRetainedIdleBuffers reports whether the journal writer retains idle
+// pending, reader, scratch, or oversized stream bufio buffers without blocking
+// behind active appends or syncs. Contended journals conservatively return true.
+func (j *CommandJournal) HasRetainedIdleBuffers() bool {
+	if j == nil {
+		return false
+	}
+	if !j.mu.TryLock() {
+		return true
+	}
+	retained := !j.closing && !j.closed && j.syncPins == 0 && j.writer != nil && j.writer.HasRetainedIdleBuffers()
+	j.mu.Unlock()
+	return retained
+}
+
+// PurgeIdleBuffersNonBlocking releases idle buffers held by the journal writer
+// without blocking behind active appends, syncs, or close.
+func (j *CommandJournal) PurgeIdleBuffersNonBlocking() {
+	if j == nil {
+		return
+	}
+	if !j.mu.TryLock() {
+		return
+	}
+	if !j.closing && !j.closed && j.syncPins == 0 && j.writer != nil {
+		j.writer.PurgeIdleBuffers()
+	}
+	j.mu.Unlock()
+}
+
 func (j *CommandJournal) Sync() error {
 	if j == nil {
 		return nil

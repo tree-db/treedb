@@ -1330,3 +1330,107 @@ func TestPurgeReadCaches_ReclaimsIdleValueLeafAndSystemWriterBuffers(t *testing.
 		}
 	})
 }
+
+func TestPurgeReadCaches_ReclaimsCachedLaneWALIdleBuffers(t *testing.T) {
+	dir := t.TempDir()
+	openCached := func() (*backenddb.DB, *caching.DB) {
+		t.Helper()
+		backend, err := backenddb.Open(backenddb.Options{
+			Dir:                      dir,
+			Durability:               backenddb.DurabilityWALOffRelaxed,
+			LeafPageReadCacheEntries: -1,
+		})
+		if err != nil {
+			t.Fatalf("backenddb.Open: %v", err)
+		}
+		cached, err := caching.Open(dir, backend, caching.Options{
+			DisableWAL:     false,
+			RelaxedSync:    true,
+			AllowUnsafe:    true,
+			FlushThreshold: 64 << 20,
+		})
+		if err != nil {
+			_ = backend.Close()
+			t.Fatalf("caching.Open: %v", err)
+		}
+		backend.SetReadCacheHooks(cached.PurgeReadCaches, cached.HasRetainedReadCaches)
+		return backend, cached
+	}
+
+	backend, cached := openCached()
+	closed := false
+	defer func() {
+		if !closed {
+			_ = cached.Close()
+			_ = backend.Close()
+		}
+	}()
+
+	// Write small inline values (well under value-log pointer threshold) so only
+	// l.wal retains idle stream buffers/scratch.
+	smallVal := bytes.Repeat([]byte("w18-e2-cached-wal-inline-"), 4) // 100 B
+	b := cached.NewBatch()
+	for i := 0; i < 64; i++ {
+		if err := b.Set([]byte(fmt.Sprintf("wal-purge/%06d", i)), smallVal); err != nil {
+			_ = b.Close()
+			t.Fatalf("Batch.Set(%d): %v", i, err)
+		}
+	}
+	if err := b.WriteSync(); err != nil {
+		_ = b.Close()
+		t.Fatalf("Batch.WriteSync: %v", err)
+	}
+	_ = b.Close()
+
+	if !cached.HasRetainedReadCaches() || !backend.HasRetainedReadCaches() {
+		t.Fatal("expected cached lane WAL to report retained idle buffers after WriteSync")
+	}
+
+	backend.PurgeReadCaches()
+	if cached.HasRetainedReadCaches() || backend.HasRetainedReadCaches() {
+		t.Fatal("expected PurgeReadCaches() to reclaim cached lane WAL idle buffers")
+	}
+
+	// Steady-state empty probe/purge must allocate 0 objects.
+	if allocs := testing.AllocsPerRun(50, func() {
+		if backend.HasRetainedReadCaches() {
+			t.Fatal("unexpected retained caches")
+		}
+		backend.PurgeReadCaches()
+	}); allocs != 0 {
+		t.Fatalf("expected 0 allocs/op on idle cached lane WAL HasRetainedReadCaches/PurgeReadCaches, got %v", allocs)
+	}
+
+	// Post-purge write + checkpoint + close + reopen parity.
+	for i := 64; i < 80; i++ {
+		if err := cached.SetSync([]byte(fmt.Sprintf("wal-purge/%06d", i)), smallVal); err != nil {
+			t.Fatalf("post-purge SetSync(%d): %v", i, err)
+		}
+	}
+	if err := cached.Checkpoint(); err != nil {
+		t.Fatalf("Checkpoint: %v", err)
+	}
+	if err := cached.Close(); err != nil {
+		t.Fatalf("cached.Close: %v", err)
+	}
+	if err := backend.Close(); err != nil {
+		t.Fatalf("backend.Close: %v", err)
+	}
+	closed = true
+
+	reBackend, reCached := openCached()
+	defer func() {
+		_ = reCached.Close()
+		_ = reBackend.Close()
+	}()
+	for i := 0; i < 80; i++ {
+		k := []byte(fmt.Sprintf("wal-purge/%06d", i))
+		got, err := reCached.Get(k)
+		if err != nil {
+			t.Fatalf("reopen Get(%q): %v", k, err)
+		}
+		if !bytes.Equal(got, smallVal) {
+			t.Fatalf("reopen Get(%q) mismatch", k)
+		}
+	}
+}

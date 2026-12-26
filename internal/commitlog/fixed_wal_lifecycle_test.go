@@ -9,6 +9,7 @@ import (
 	"runtime"
 	"syscall"
 	"testing"
+	"time"
 
 	"treedb.dev/internal/rootpublication"
 )
@@ -595,4 +596,286 @@ func TestFixedWALRejectsAnonymousPhysicalEOFTail(t *testing.T) {
 	if !errors.Is(err, ErrCorrupt) {
 		t.Fatalf("anonymous bytes after initialized capacity are corruption: %v", err)
 	}
+}
+
+func TestCommandJournalPurgeIdleBuffers_PreservesUnflushedAndReclaimsFlushed(t *testing.T) {
+	// Nil receiver guards.
+	var nilWriter *Writer
+	if nilWriter.HasRetainedIdleBuffers() {
+		t.Fatal("nil *Writer reported HasRetainedIdleBuffers() == true")
+	}
+	nilWriter.PurgeIdleBuffers()
+
+	var nilJournal *CommandJournal
+	if nilJournal.HasRetainedIdleBuffers() {
+		t.Fatal("nil *CommandJournal reported HasRetainedIdleBuffers() == true")
+	}
+	nilJournal.PurgeIdleBuffersNonBlocking()
+
+	var nilPool *CommandJournalPool
+	if nilPool.HasRetainedIdleBuffers() {
+		t.Fatal("nil *CommandJournalPool reported HasRetainedIdleBuffers() == true")
+	}
+	nilPool.PurgeIdleBuffersNonBlocking()
+
+	// 1. Stream-mode Writer: oversized bufio shrinks back to initialStreamBufioSizeFor
+	// and stays non-nil with streamWrittenBytes reset to 0 so the next small write
+	// does not immediately re-grow 4x.
+	t.Run("StreamWriterShrinksBufioAndKeepsNonNil", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "stream.wal")
+		w, err := NewWriterWithOptions(path, Options{
+			BufferSize: defaultBufferSize,
+		})
+		if err != nil {
+			t.Fatalf("NewWriterWithOptions: %v", err)
+		}
+		defer func() { _ = w.Close() }()
+
+		minSize := initialStreamBufioSizeFor(w.bwConfiguredSize)
+		if w.fixed != nil {
+			t.Fatal("expected stream-mode writer (fixed == nil)")
+		}
+		if w.bw == nil || w.bw.Size() != minSize {
+			t.Fatalf("initial stream bw size = %v, want %d", w.bw, minSize)
+		}
+
+		// Write enough payloads (> 4*minSize) to trigger dynamic bufio growth.
+		payload := bytes.Repeat([]byte("s"), 40<<10)
+		for i := 0; i < 8; i++ {
+			if err := w.Append(Record{
+				Op:    OpSetInline,
+				Key:   []byte("k"),
+				Value: payload,
+				Seq:   uint64(i + 1),
+			}); err != nil {
+				t.Fatalf("Append(%d): %v", i, err)
+			}
+		}
+		// While buffered data is present, HasRetainedIdleBuffers must be false
+		// and PurgeIdleBuffers must preserve unflushed bytes.
+		if w.bw.Buffered() > 0 {
+			bufferedBefore := w.bw.Buffered()
+			if w.HasRetainedIdleBuffers() {
+				t.Fatal("stream writer reported retained idle buffers while bw.Buffered() > 0")
+			}
+			w.PurgeIdleBuffers()
+			if w.bw.Buffered() != bufferedBefore {
+				t.Fatalf("PurgeIdleBuffers changed bw.Buffered(): got %d want %d", w.bw.Buffered(), bufferedBefore)
+			}
+		}
+		if err := w.Flush(); err != nil {
+			t.Fatalf("Flush: %v", err)
+		}
+		if w.bw.Size() <= minSize {
+			t.Fatalf("expected stream bw to grow above %d, got %d", minSize, w.bw.Size())
+		}
+		if !w.HasRetainedIdleBuffers() {
+			t.Fatal("expected flushed stream writer with oversized bw/scratch to report retained idle buffers")
+		}
+
+		w.PurgeIdleBuffers()
+		if w.bw == nil {
+			t.Fatal("PurgeIdleBuffers left stream w.bw == nil")
+		}
+		if w.bw.Size() != minSize {
+			t.Fatalf("after PurgeIdleBuffers w.bw.Size() = %d, want %d", w.bw.Size(), minSize)
+		}
+		if w.streamWrittenBytes != 0 {
+			t.Fatalf("after PurgeIdleBuffers w.streamWrittenBytes = %d, want 0", w.streamWrittenBytes)
+		}
+		if cap(w.scratch) != 0 || cap(w.encScratch) != 0 || cap(w.commandBuf) != 0 ||
+			cap(w.pendingBatch) != 0 || cap(w.cipherPlainScratch) != 0 || cap(w.cipherOutScratch) != 0 {
+			t.Fatal("expected PurgeIdleBuffers to release writer scratch slices")
+		}
+		if w.HasRetainedIdleBuffers() {
+			t.Fatal("expected HasRetainedIdleBuffers() == false after PurgeIdleBuffers")
+		}
+
+		// A small post-purge write must NOT immediately re-grow 4x.
+		if err := w.Append(Record{
+			Op:    OpSetInline,
+			Key:   []byte("small"),
+			Value: []byte("ok"),
+			Seq:   9,
+		}); err != nil {
+			t.Fatalf("post-purge Append: %v", err)
+		}
+		if w.bw.Size() != minSize {
+			t.Fatalf("small post-purge write re-grew bw.Size() to %d, want %d", w.bw.Size(), minSize)
+		}
+		if err := w.Flush(); err != nil {
+			t.Fatalf("post-purge Flush: %v", err)
+		}
+	})
+
+	// 2. Fixed-WAL CommandJournal: preserves unflushed state, releases pending
+	// and pooled reader slices when flushed and idle, and stays non-blocking on
+	// lock contention.
+	if FixedWALCreationSupported() {
+		t.Run("FixedWALCommandJournalPreservesUnflushedAndReclaimsFlushed", func(t *testing.T) {
+			dir := t.TempDir()
+			j, err := openFixedTestCommandJournal(dir, CommandJournalOptions{SegmentTargetBytes: 1 << 20})
+			if err != nil {
+				t.Fatalf("openFixedTestCommandJournal: %v", err)
+			}
+			closed := false
+			defer func() {
+				if !closed {
+					_ = j.Close()
+				}
+			}()
+
+			// Append a frame and flush bw into w.fixed.pending without flushing fixed.
+			if _, err := j.AppendCommand(fixedWALLifecycleFrame(t, 4096)); err != nil {
+				t.Fatalf("AppendCommand(1): %v", err)
+			}
+			if err := j.writer.bw.Flush(); err != nil {
+				t.Fatalf("bw.Flush: %v", err)
+			}
+			pendingLen := len(j.writer.fixed.pending)
+			if pendingLen == 0 {
+				t.Fatal("expected non-empty w.fixed.pending before Flush/Sync")
+			}
+			if j.HasRetainedIdleBuffers() {
+				t.Fatal("expected HasRetainedIdleBuffers() == false while w.fixed.pending has unflushed bytes")
+			}
+			j.PurgeIdleBuffersNonBlocking()
+			if len(j.writer.fixed.pending) != pendingLen {
+				t.Fatalf("PurgeIdleBuffersNonBlocking altered unflushed pending len: got %d want %d", len(j.writer.fixed.pending), pendingLen)
+			}
+
+			// Sync and also populate pooled reader slices to verify releaseReaderSlices() runs.
+			if err := j.Sync(); err != nil {
+				t.Fatalf("Sync: %v", err)
+			}
+			j.writer.fixed.acquireReaderSlices(8)
+			if cap(j.writer.fixed.extents) == 0 || cap(j.writer.fixed.validatedFrames) == 0 {
+				t.Fatal("expected acquireReaderSlices to populate reader slice capacities")
+			}
+			j.writer.scratch = make([]byte, 0, 1024)
+			j.writer.encScratch = make([]byte, 0, 1024)
+			j.writer.cipherPlainScratch = make([]byte, 0, 512)
+			j.writer.cipherOutScratch = make([]byte, 0, 512)
+
+			if !j.HasRetainedIdleBuffers() {
+				t.Fatal("expected HasRetainedIdleBuffers() == true after Sync with retained fixed pending/reader/scratch buffers")
+			}
+
+			// Non-blocking check while j.mu is held.
+			j.mu.Lock()
+			done := make(chan bool, 1)
+			go func() {
+				has := j.HasRetainedIdleBuffers()
+				j.PurgeIdleBuffersNonBlocking()
+				done <- has
+			}()
+			select {
+			case has := <-done:
+				if !has {
+					j.mu.Unlock()
+					t.Fatal("expected HasRetainedIdleBuffers() == true under j.mu contention")
+				}
+			case <-time.After(2 * time.Second):
+				j.mu.Unlock()
+				t.Fatal("HasRetainedIdleBuffers/PurgeIdleBuffersNonBlocking blocked on j.mu")
+			}
+			j.mu.Unlock()
+
+			// Uncontended purge reclaims everything including pooled reader handles.
+			j.PurgeIdleBuffersNonBlocking()
+			if cap(j.writer.fixed.pending) != 0 || j.writer.fixed.pending != nil {
+				t.Fatalf("expected fixed.pending released, got len=%d cap=%d", len(j.writer.fixed.pending), cap(j.writer.fixed.pending))
+			}
+			if cap(j.writer.fixed.extents) != 0 || j.writer.fixed.extentsPoolPtr != nil {
+				t.Fatalf("expected fixed.extents and pool handle released, got cap=%d ptr=%v", cap(j.writer.fixed.extents), j.writer.fixed.extentsPoolPtr)
+			}
+			if cap(j.writer.fixed.validatedFrames) != 0 || j.writer.fixed.validatedFramesPoolPtr != nil {
+				t.Fatalf("expected fixed.validatedFrames and pool handle released, got cap=%d ptr=%v", cap(j.writer.fixed.validatedFrames), j.writer.fixed.validatedFramesPoolPtr)
+			}
+			if cap(j.writer.scratch) != 0 || cap(j.writer.encScratch) != 0 ||
+				cap(j.writer.cipherPlainScratch) != 0 || cap(j.writer.cipherOutScratch) != 0 {
+				t.Fatal("expected writer scratch slices cleared")
+			}
+			if j.HasRetainedIdleBuffers() {
+				t.Fatal("expected HasRetainedIdleBuffers() == false after PurgeIdleBuffersNonBlocking")
+			}
+
+			// Subsequent append + sync + reopen recovers both frames cleanly.
+			if _, err := j.AppendCommand(fixedWALLifecycleFrame(t, 2048)); err != nil {
+				t.Fatalf("post-purge AppendCommand(2): %v", err)
+			}
+			if err := j.Sync(); err != nil {
+				t.Fatalf("post-purge Sync: %v", err)
+			}
+			if err := j.Close(); err != nil {
+				t.Fatalf("Close: %v", err)
+			}
+			closed = true
+
+			reopened, err := openFixedTestCommandJournal(dir, CommandJournalOptions{SegmentTargetBytes: 1 << 20})
+			if err != nil {
+				t.Fatalf("reopen: %v", err)
+			}
+			defer func() { _ = reopened.Close() }()
+			if reopened.NextLSN() != 3 {
+				t.Fatalf("reopened NextLSN() = %d, want 3", reopened.NextLSN())
+			}
+		})
+	}
+
+	// 3. CommandJournalPool: non-blocking across lanes and appendRW contention.
+	t.Run("CommandJournalPoolPurgeAndContention", func(t *testing.T) {
+		dir := t.TempDir()
+		pool, err := openCommandJournalPool(dir, CommandJournalPoolOptions{
+			CommandJournalOptions: CommandJournalOptions{SegmentTargetBytes: 1 << 20},
+			Lanes:                 2,
+		}, false)
+		if err != nil {
+			t.Fatalf("openCommandJournalPool: %v", err)
+		}
+		defer func() { _ = pool.Close() }()
+
+		if _, _, err := pool.AppendCommandOnLane(0, fixedWALLifecycleFrame(t, 4096), CommandAppendOptions{}, false, nil, nil); err != nil {
+			t.Fatalf("pool.AppendCommandOnLane: %v", err)
+		}
+		if err := pool.SyncDirtyLanesThroughCurrent(); err != nil {
+			t.Fatalf("pool.SyncDirtyLanesThroughCurrent: %v", err)
+		}
+		if !pool.HasRetainedIdleBuffers() {
+			t.Fatal("expected pool.HasRetainedIdleBuffers() == true after AppendCommand+Sync")
+		}
+
+		// Contended appendRW returns conservative true / no-op without blocking.
+		pool.appendRW.Lock()
+		done := make(chan bool, 1)
+		go func() {
+			has := pool.HasRetainedIdleBuffers()
+			pool.PurgeIdleBuffersNonBlocking()
+			done <- has
+		}()
+		select {
+		case has := <-done:
+			if !has {
+				pool.appendRW.Unlock()
+				t.Fatal("expected pool.HasRetainedIdleBuffers() == true under appendRW contention")
+			}
+		case <-time.After(2 * time.Second):
+			pool.appendRW.Unlock()
+			t.Fatal("pool HasRetainedIdleBuffers/PurgeIdleBuffersNonBlocking blocked on appendRW")
+		}
+		pool.appendRW.Unlock()
+
+		pool.PurgeIdleBuffersNonBlocking()
+		if pool.HasRetainedIdleBuffers() {
+			t.Fatal("expected pool.HasRetainedIdleBuffers() == false after PurgeIdleBuffersNonBlocking")
+		}
+
+		// Post-purge append + sync succeeds.
+		if _, _, err := pool.AppendCommandOnLane(0, fixedWALLifecycleFrame(t, 2048), CommandAppendOptions{}, false, nil, nil); err != nil {
+			t.Fatalf("post-purge pool.AppendCommandOnLane: %v", err)
+		}
+		if err := pool.SyncDirtyLanesThroughCurrent(); err != nil {
+			t.Fatalf("post-purge pool.SyncDirtyLanesThroughCurrent: %v", err)
+		}
+	})
 }

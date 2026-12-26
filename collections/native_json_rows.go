@@ -3943,7 +3943,7 @@ func (t *NativeJSONTxn) finalizeNativeRowsWithStats(graphSingleton bool, stats *
 		if err != nil {
 			return err
 		}
-		g.plan.additional, g.effects, err = extractNativeInsertEffectsAndTextPtr(g.name, g.incarnation, direct, g.plan.mutations, admit, text, &g.probe.meta)
+		g.plan.additional, g.effects, err = extractNativeInsertEffectsAndTextPtrWithTxn(g.name, g.incarnation, direct, g.plan.mutations, admit, text, &g.probe.meta, t)
 		if err != nil {
 			return err
 		}

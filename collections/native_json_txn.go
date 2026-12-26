@@ -178,6 +178,7 @@ type NativeJSONTxn struct {
 	depKeySlab                        []byte
 	depKeyChunks                      nativePooledByteChunks
 	updatePayloadBuf                  []byte
+	compositeWALPayloadBuf            []byte
 	batchMutations                    []memtable.COWMutation
 	batchMutationsUsed                int
 	batchMutationsOverflow            [][]memtable.COWMutation
@@ -230,13 +231,14 @@ type NativeJSONTxn struct {
 
 const (
 	nativeJSONMultiPoolMaxCount         = 4
-	nativeJSONTxnPoolMaxBufferBytes     = 2 << 20 // 2 MiB hard ceiling per pooled backing slice
-	nativeJSONTxnDepsPoolMaxCap         = 16384   // 16384 * 88 B = 1.375 MiB <= 2 MiB
-	nativeJSONTxnBatchRowsPoolMaxCap    = 16384   // 16384 * 104 B = 1.625 MiB <= 2 MiB
-	nativeJSONTxnBatchChangedPoolMaxCap = 8192    // 8192 * 184 B = 1.4375 MiB <= 2 MiB
-	nativeJSONTxnBatchMutPoolMaxCap     = 8192    // 8192 * 88 B = 0.6875 MiB <= 2 MiB
-	nativeJSONTxnBatchEffPoolMaxCap     = 16384   // 16384 * 88 B = 1.375 MiB <= 2 MiB
-	nativeJSONTxnSmallDocSlabMaxCap     = 64 << 10
+	nativeJSONTxnPoolMaxBufferBytes     = 2 << 20   // 2 MiB hard ceiling per pooled backing slice
+	nativeJSONTxnDepsPoolMaxCap         = 16384     // 16384 * 88 B = 1.375 MiB <= 2 MiB
+	nativeJSONTxnBatchRowsPoolMaxCap    = 16384     // 16384 * 104 B = 1.625 MiB <= 2 MiB
+	nativeJSONTxnBatchChangedPoolMaxCap = 8192      // 8192 * 184 B = 1.4375 MiB <= 2 MiB
+	nativeJSONTxnBatchMutPoolMaxCap     = 8192      // 8192 * 88 B = 0.6875 MiB <= 2 MiB
+	nativeJSONTxnBatchEffPoolMaxCap     = 16384     // 16384 * 88 B = 1.375 MiB <= 2 MiB
+	nativeJSONTxnSmallDocSlabMaxCap     = 512 << 10 // 512 KiB (+448 KiB max retained RSS per pooled NativeJSONTxn; <= 2 MiB ceiling)
+	nativeJSONTxnCompositeWALMaxCap     = 256 << 10 // 256 KiB (matches updatePayloadBuf cap; <= 2 MiB ceiling)
 	nativeJSONTxnTemplateArenaMaxCap    = 64 << 10
 	nativeJSONTxnTemplateScratchMaxCap  = 4096
 	nativeJSONTxnDepKeyChunkSlabMaxCap  = 128 << 10
@@ -249,6 +251,8 @@ const (
 	_ uint = nativeJSONTxnPoolMaxBufferBytes - nativeJSONTxnBatchChangedPoolMaxCap*uint(unsafe.Sizeof(preparedBatchUpdate{}))
 	_ uint = nativeJSONTxnPoolMaxBufferBytes - nativeJSONTxnBatchMutPoolMaxCap*uint(unsafe.Sizeof(memtable.COWMutation{}))
 	_ uint = nativeJSONTxnPoolMaxBufferBytes - nativeJSONTxnBatchEffPoolMaxCap*uint(unsafe.Sizeof(txnhistory.Effect{}))
+	_ uint = nativeJSONTxnPoolMaxBufferBytes - nativeJSONTxnSmallDocSlabMaxCap
+	_ uint = nativeJSONTxnPoolMaxBufferBytes - nativeJSONTxnCompositeWALMaxCap
 )
 
 type nativeJSONMultiBacking struct {
@@ -1915,6 +1919,7 @@ func (t *NativeJSONTxn) commitNativePlanWithJournalLocked(st *nativeCommitJourna
 	for i := 0; i < t.count; i++ {
 		typedMember = typedMember || nativeTypedMeta(t.bindings[i].probe.meta)
 	}
+	var pooledCompositeWALBuf []byte
 	// The fixed zero-row graph recipe carries its original singleton103 frame;
 	// it has no fabricated CRUD member or composite transport representation.
 	if !typedGroup && (memberCount > 1 || typedMember) && !graphSingleton {
@@ -1931,9 +1936,29 @@ func (t *NativeJSONTxn) commitNativePlanWithJournalLocked(st *nativeCommitJourna
 		if err = t.admitCommit(uint64(capacity)); err != nil {
 			return err
 		}
-		payload, err = commitlog.EncodeCompositeMutationPayloadTo(make([]byte, 0, capacity), members[:memberCount])
-		if err != nil {
-			return err
+		if t.pooled && !sealed && !t.rawStaged && apply == nil && !typedMember && capacity <= nativeJSONTxnCompositeWALMaxCap {
+			buf := t.compositeWALPayloadBuf
+			// Detach while in flight; re-attach only after a verified clean
+			// CommitNative completion so error, ambiguous, or panic paths can
+			// never alias a retained intent payload across pool reuse.
+			t.compositeWALPayloadBuf = nil
+			if cap(buf) < capacity {
+				buf = make([]byte, 0, capacity)
+			} else {
+				buf = buf[:0]
+			}
+			payload, err = commitlog.EncodeCompositeMutationPayloadTo(buf, members[:memberCount])
+			if err != nil {
+				return err
+			}
+			if cap(payload) <= nativeJSONTxnCompositeWALMaxCap {
+				pooledCompositeWALBuf = payload
+			}
+		} else {
+			payload, err = commitlog.EncodeCompositeMutationPayloadTo(make([]byte, 0, capacity), members[:memberCount])
+			if err != nil {
+				return err
+			}
 		}
 	}
 	t.logicalGroup = nativeJSONLogicalGroup{bindings: t.bindings, count: t.count, bootstrap: t.imported, opening: t.core, custody: t.custody, raw: t.rawStaged, returnCustodyOnInstall: returnCustodyOnInstall, reportProjectedGeneration: projected != nil}
@@ -2175,6 +2200,9 @@ func (t *NativeJSONTxn) commitNativePlanWithJournalLocked(st *nativeCommitJourna
 		}
 		err = joinErrors(err, cleanupErr)
 	}
+	if pooledCompositeWALBuf != nil && err == nil && !result.Uncertain {
+		t.compositeWALPayloadBuf = pooledCompositeWALBuf[:0]
+	}
 	native, intent, plan, payload, effects = nil, nil, nil, nil, nil
 	return err
 }
@@ -2278,6 +2306,12 @@ func (t *NativeJSONTxn) releasePooled() error {
 	admitCommit := t.admitCommitFn
 	beforeDurableWait := t.beforeDurableWaitFn
 	buf := t.updatePayloadBuf
+	compositeBuf := t.compositeWALPayloadBuf
+	if cap(compositeBuf) > nativeJSONTxnCompositeWALMaxCap {
+		compositeBuf = nil
+	} else if compositeBuf != nil {
+		compositeBuf = compositeBuf[:0]
+	}
 	smallDocChunks := t.smallDocChunks
 	if smallDocChunks.totalBytes > nativeJSONTxnSmallDocSlabMaxCap || len(smallDocChunks.chunks) > nativePooledByteChunksMaxCount {
 		smallDocChunks = nativePooledByteChunks{}
@@ -2335,20 +2369,21 @@ func (t *NativeJSONTxn) releasePooled() error {
 		}
 	}
 	*t = NativeJSONTxn{
-		admitStage0:         admit0,
-		prepareValidation0:  prepVal0,
-		admitCommitFn:       admitCommit,
-		beforeDurableWaitFn: beforeDurableWait,
-		updatePayloadBuf:    buf,
-		smallDocChunks:      smallDocChunks,
-		templateScratch:     templateScratch,
-		templateArenas:      templateArenas,
-		depKeyChunks:        depKeyChunks,
-		pooledDeps:          deps,
-		batchMutations:      muts,
-		batchEffects:        effs,
-		batchRows:           rows,
-		batchChanged:        changed,
+		admitStage0:            admit0,
+		prepareValidation0:     prepVal0,
+		admitCommitFn:          admitCommit,
+		beforeDurableWaitFn:    beforeDurableWait,
+		updatePayloadBuf:       buf,
+		compositeWALPayloadBuf: compositeBuf,
+		smallDocChunks:         smallDocChunks,
+		templateScratch:        templateScratch,
+		templateArenas:         templateArenas,
+		depKeyChunks:           depKeyChunks,
+		pooledDeps:             deps,
+		batchMutations:         muts,
+		batchEffects:           effs,
+		batchRows:              rows,
+		batchChanged:           changed,
 	}
 	nativeJSONTxnPool.Put(t)
 	return err
@@ -2365,7 +2400,7 @@ func (t *NativeJSONTxn) allocDepKeyChunk(n int) []byte {
 }
 
 // allocSmallDocChunk returns a byte slice of exact length and capacity n from
-// the transaction's bounded smallDocChunks pool (total retained <= 64 KiB).
+// the transaction's bounded smallDocChunks pool (total retained <= 512 KiB).
 // Chunks never alias across statements or chunks within one transaction and
 // match the caller's admitted COWAllocationCharge(n) 1:1.
 func (t *NativeJSONTxn) allocSmallDocChunk(n int) []byte {
@@ -2644,6 +2679,11 @@ func (t *NativeJSONTxn) closeLocked() (error, []*memtable.COWExternalLease, *mem
 		t.updatePayloadBuf = nil
 	} else if t.updatePayloadBuf != nil {
 		t.updatePayloadBuf = t.updatePayloadBuf[:0]
+	}
+	if cap(t.compositeWALPayloadBuf) > nativeJSONTxnCompositeWALMaxCap {
+		t.compositeWALPayloadBuf = nil
+	} else if t.compositeWALPayloadBuf != nil {
+		t.compositeWALPayloadBuf = t.compositeWALPayloadBuf[:0]
 	}
 
 	if t.custody != nil {

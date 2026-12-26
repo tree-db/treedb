@@ -825,6 +825,27 @@ func patchDocBytesWithGeneratedColsMatProj(
 	proj *collections.RowFieldProjector,
 	projPaths []string,
 ) ([]byte, []byte, bool, error) {
+	return patchDocBytesWithGeneratedColsMatProjInto(nil, ctx, mgr, col, schema, tableName, id, format, current, stagedRawJSON, hasStagedRawJSON, ops, mat, proj, projPaths)
+}
+
+func patchDocBytesWithGeneratedColsMatProjInto(
+	dst []byte,
+	ctx context.Context,
+	mgr *collections.CollectionManager,
+	col *collections.Collection,
+	schema *collections.RowSchema,
+	tableName string,
+	id []byte,
+	format collections.DocumentFormat,
+	current []byte,
+	stagedRawJSON []byte,
+	hasStagedRawJSON bool,
+	ops []compiledUpdateOp,
+	mat *collections.StoredDocumentJSONMaterializer,
+	proj *collections.RowFieldProjector,
+	projPaths []string,
+) ([]byte, []byte, bool, error) {
+	hasGenCols := rowSchemaHasGeneratedCols(schema)
 	var (
 		repl        []byte
 		patchedJSON []byte
@@ -838,12 +859,16 @@ func patchDocBytesWithGeneratedColsMatProj(
 				return nil, nil, false, err
 			}
 		}
-		repl, patchedJSON, changed, err = patchDocBytesForTxWithMatProj(col, format, current, stagedRawJSON, hasStagedRawJSON, ops, mat, proj, projPaths)
+		firstDst := dst
+		if hasGenCols {
+			firstDst = nil
+		}
+		repl, patchedJSON, changed, err = patchDocBytesForTxWithMatProjInto(firstDst, col, format, current, stagedRawJSON, hasStagedRawJSON, ops, mat, proj, projPaths)
 		if err != nil {
 			return nil, nil, false, err
 		}
 	}
-	if !rowSchemaHasGeneratedCols(schema) {
+	if !hasGenCols {
 		return repl, patchedJSON, changed, nil
 	}
 	baseDoc := current
@@ -870,7 +895,7 @@ func patchDocBytesWithGeneratedColsMatProj(
 	if len(genOps) == 0 {
 		return repl, patchedJSON, changed, nil
 	}
-	repl2, patchedJSON2, changed2, err := patchDocBytesForTxWithMat(col, format, baseDoc, baseJSON, hasBaseJSON, genOps, mat)
+	repl2, patchedJSON2, changed2, err := patchDocBytesForTxWithMatProjInto(dst, col, format, baseDoc, baseJSON, hasBaseJSON, genOps, mat, nil, nil)
 	if err != nil {
 		return nil, nil, false, err
 	}

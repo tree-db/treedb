@@ -3,6 +3,7 @@ package memtable
 import (
 	"bytes"
 	"fmt"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"unsafe"
@@ -151,21 +152,22 @@ func forkCOWWriter(root *COWRoot, staged bool) (*COWWriter, uint64, error) {
 	// their full original charge conservatively; it contains every byte that
 	// can become generation history, plus bounded preparation scratch.
 	history := g.generationHistoryLocked()
-	if g.frozen || !cowFits(b.limits.MaxGenerationBytes, history, g.pending) ||
-		!cowFits(b.limits.MaxGenerationBytes, history+g.pending, charge) ||
+	pending := g.pendingLocked()
+	if g.frozen || !cowFits(b.limits.MaxGenerationBytes, history, pending) ||
+		!cowFits(b.limits.MaxGenerationBytes, history+pending, charge) ||
 		!b.retirementFitsLocked(charge) || !b.addLocked(charge) {
 		b.mu.Unlock()
 		return nil, 0, ErrCOWCapacity
 	}
 	if g.retired {
-		b.stats.RetiredBytes -= g.history - g.reservedCharge
+		b.stats.RetiredBytes -= g.historyLocked() - g.reservedCharge
 		g.retired = false
 	}
 	if staged {
-		g.pending += charge
+		g.addPendingLocked(charge)
 		b.stats.DeferredBytes += charge
 	} else {
-		g.history += charge
+		g.addHistoryLocked(charge)
 		b.stats.HistoryBytes += charge
 	}
 	g.refs++
@@ -274,7 +276,7 @@ func (p *COWPrepared) moveReservedToStaged() {
 	retained := total - scratch
 	b.mu.Lock()
 	if scratch != 0 {
-		g.pending -= scratch
+		g.subPendingLocked(scratch)
 		b.stats.TotalBytes -= scratch
 		p.charge.Temporary -= scratch
 		p.buildScratch = 0
@@ -292,7 +294,7 @@ func refundStagedForkCharge(g *cowGeneration, charge uint64) {
 	}
 	b := g.budget
 	b.mu.Lock()
-	g.pending -= charge
+	g.subPendingLocked(charge)
 	b.stats.DeferredBytes -= charge
 	b.stats.TotalBytes -= charge
 	b.updateFastHeadroomLocked()
@@ -305,9 +307,8 @@ func promoteStagedForkCharge(g *cowGeneration, charge uint64) {
 	}
 	b := g.budget
 	b.mu.Lock()
-	g.pending -= charge
+	g.commitPendingToHistoryLocked(charge, charge)
 	b.stats.DeferredBytes -= charge
-	g.history += charge
 	b.stats.HistoryBytes += charge
 	if g.retired {
 		b.stats.RetiredBytes += charge
@@ -1602,8 +1603,9 @@ func (r *COWRoot) NeedsProjectedGenerationRollover(refusal *COWProjectedGenerati
 // The subtraction guards ensure the intermediate sum cannot overflow.
 func cowGenerationFits(g *cowGeneration, demand uint64) bool {
 	history := g.generationHistoryLocked()
+	pending := g.pendingLocked()
 	limit := g.budget.limits.MaxGenerationBytes
-	return cowFits(limit, history, g.pending) && cowFits(limit, history+g.pending, demand)
+	return cowFits(limit, history, pending) && cowFits(limit, history+pending, demand)
 }
 
 func (w *COWWriter) Prepare(entries []COWMutation, opts COWPrepareOptions) (*COWPrepared, error) {
@@ -1744,7 +1746,7 @@ func (w *COWWriter) prepare(dst *COWPrepared, entries []COWMutation, opts COWPre
 				b.mu.Unlock()
 				return nil, ErrCOWCapacity
 			}
-			history, pending := g.generationHistoryLocked(), g.pending
+			history, pending := g.generationHistoryLocked(), g.pendingLocked()
 			freshBase := cowWriterConstructionCharge(b.limits.MaxResources)
 			sourceCharge, limit := g.nativeSource.lease.charge, b.limits.MaxGenerationBytes
 			b.mu.Unlock()
@@ -1768,7 +1770,7 @@ func (w *COWWriter) prepare(dst *COWPrepared, entries []COWMutation, opts COWPre
 			b.mu.Unlock()
 			return nil, ErrCOWCapacity
 		}
-		g.pending += total
+		g.addPendingLocked(total)
 		b.stats.ReservedBytes += total
 		b.updateFastHeadroomLocked()
 		b.mu.Unlock()
@@ -2038,7 +2040,7 @@ func (w *COWWriter) prepare(dst *COWPrepared, entries []COWMutation, opts COWPre
 		}
 		p.private, p.ordered, p.delta, p.deltaTail, p.deltaTailOldLen, p.l1, p.bulk, p.deltaAdded, p.privateMaxKey, p.hasPrivateMax, p.root, p.ids, p.owners, p.writer = nil, nil, nil, nil, 0, nil, nil, 0, "", false, nil, nil, nil, nil
 		b.mu.Lock()
-		g.pending -= total
+		g.subPendingLocked(total)
 		b.stats.ReservedBytes -= total
 		b.stats.TotalBytes -= total
 		b.updateFastHeadroomLocked()
@@ -2150,7 +2152,7 @@ func (p *COWPrepared) reconcileNodes(actual uint64) error {
 	g := p.writer.generation
 	b := g.budget
 	b.mu.Lock()
-	g.pending -= unused
+	g.subPendingLocked(unused)
 	b.stats.ReservedBytes -= unused
 	b.stats.TotalBytes -= unused
 	p.charge.Nodes = actual
@@ -2237,7 +2239,7 @@ func (p *COWPrepared) Publish() *COWRoot {
 	g := w.generation
 	b := g.budget
 	b.mu.Lock()
-	g.pending -= p.charge.Total()
+	g.commitPendingToHistoryLocked(p.charge.Total(), p.charge.History())
 	if p.staged {
 		b.stats.DeferredBytes -= p.charge.Total()
 		p.staged = false
@@ -2245,7 +2247,6 @@ func (p *COWPrepared) Publish() *COWRoot {
 		b.stats.ReservedBytes -= p.charge.Total()
 	}
 	b.stats.TotalBytes -= p.charge.Temporary
-	g.history += p.charge.History()
 	b.stats.HistoryBytes += p.charge.History()
 	if g.retired {
 		b.stats.RetiredBytes += p.charge.History()
@@ -2308,7 +2309,7 @@ func (p *COWPrepared) Cancel() COWRetirement {
 	g := w.generation
 	b := g.budget
 	b.mu.Lock()
-	g.pending -= p.charge.Total()
+	g.subPendingLocked(p.charge.Total())
 	if p.staged {
 		b.stats.DeferredBytes -= p.charge.Total()
 		p.staged = false
@@ -2399,6 +2400,7 @@ func (w *COWWriter) ReserveRawRolloverSource() error {
 	}
 	g.rawSourceReserved = true
 	b.stats.Sources++
+	b.updateFastStatsLocked()
 	return nil
 }
 
@@ -2416,6 +2418,7 @@ func (w *COWWriter) CancelRawRolloverSource() {
 	}
 	g.rawSourceReserved = false
 	b.stats.Sources--
+	b.updateFastStatsLocked()
 }
 
 // Freeze is pre-frame admission for a write-side source rollover. C2 reserves
@@ -2437,13 +2440,13 @@ func (w *COWWriter) Freeze() error {
 	if g.frozen {
 		return nil
 	}
-	if g.activeWriters != 1 || g.pending != 0 {
+	if g.activeWriters != 1 || g.pendingLocked() != 0 {
 		return ErrCOWPending
 	}
 	if b.closed {
 		return ErrCOWClosed
 	}
-	if (!g.rawSourceReserved && b.stats.Sources >= b.limits.MaxSources) || !cowFits(b.limits.MaxRetiredBytes, b.stats.RetiredBytes, g.history-g.reservedCharge) {
+	if (!g.rawSourceReserved && b.stats.Sources >= b.limits.MaxSources) || !cowFits(b.limits.MaxRetiredBytes, b.stats.RetiredBytes, g.historyLocked()-g.reservedCharge) {
 		return ErrCOWCapacity
 	}
 	g.frozen = true
@@ -2451,7 +2454,8 @@ func (w *COWWriter) Freeze() error {
 	if !g.rawSourceReserved {
 		b.stats.Sources++
 	}
-	b.stats.RetiredBytes += g.history - g.reservedCharge
+	b.stats.RetiredBytes += g.historyLocked() - g.reservedCharge
+	b.updateFastStatsLocked()
 	return nil
 }
 
@@ -2483,7 +2487,8 @@ func (w *COWWriter) Close() COWRetirement {
 	}
 	if g.activeWriters == 0 && !g.retired {
 		g.retired = true
-		b.stats.RetiredBytes += g.history - g.reservedCharge
+		b.stats.RetiredBytes += g.historyLocked() - g.reservedCharge
+		b.updateFastStatsLocked()
 	}
 	b.mu.Unlock()
 	w.generation = nil
@@ -2626,6 +2631,24 @@ func (r *COWRoot) GenerationUsage() (COWGenerationUsage, error) {
 	}()
 	g := r.generation
 	b := g.budget
+	if b.closedAtomic.Load() {
+		return COWGenerationUsage{}, ErrCOWClosed
+	}
+	for retries := 0; retries < 8; retries++ {
+		seq1 := g.usageSeq.Load()
+		if seq1&1 != 0 {
+			runtime.Gosched()
+			continue
+		}
+		history := g.historyAtomic.Load()
+		pending := g.pendingAtomic.Load()
+		if b.closedAtomic.Load() {
+			return COWGenerationUsage{}, ErrCOWClosed
+		}
+		if g.usageSeq.Load() == seq1 {
+			return COWGenerationUsage{HistoryBytes: history, PendingBytes: pending, MaxGenerationBytes: b.limits.MaxGenerationBytes}, nil
+		}
+	}
 	b.mu.Lock()
 	if b.closed {
 		b.mu.Unlock()

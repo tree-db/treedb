@@ -204,11 +204,14 @@ func (c *cowCache) nativeProducerPressureState() (state cowNativePressureState, 
 	// returning, including on scan failure, so checkpoint/cleanup cannot wait on
 	// the producer's observation. Drain and error propagation are off all gates.
 	err = joinCOWCleanupError(err, c.releaseCut(cut))
-	state.stats = c.budget.Stats()
-	state.stats.PeakBytes = 0
 	if c.maintenance != nil {
 		state.maintenanceReserved = c.maintenance.Limits().MaxInFlightBytes
 	}
+	state.stats = c.budget.PressureStats()
+	if state.underPressure(c.budget.Limits()) {
+		state.stats = c.budget.Stats()
+	}
+	state.stats.PeakBytes = 0
 	return state, err
 }
 

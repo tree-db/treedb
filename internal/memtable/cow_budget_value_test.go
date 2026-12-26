@@ -6,6 +6,7 @@ import (
 	"runtime"
 	"sync"
 	"testing"
+	"unsafe"
 
 	"treedb.dev/internal/node"
 )
@@ -291,7 +292,7 @@ func TestCOWBudgetFastExternalConcurrentLifecycleAndBoundary(t *testing.T) {
 	}
 
 	// Exact boundary admission must drain unused carved shard credit and succeed.
-	overhead := COWAllocationCharge(uint64(24))
+	overhead := COWAllocationCharge(uint64(unsafe.Sizeof(COWExternalLease{})))
 	exactMax := b.Limits().MaxInFlightBytes - overhead
 	big, err := b.AcquireExternal(exactMax)
 	if err != nil {
@@ -359,7 +360,7 @@ func TestCOWBudgetFastAndOrdinaryPeakBytesMonotonic(t *testing.T) {
 				fastLease.Close()
 				t.Fatal(err)
 			}
-			wantMinPeak := base.TotalBytes + 256 + ordinaryBytes + COWAllocationCharge(24)
+			wantMinPeak := base.TotalBytes + 256 + ordinaryBytes + COWAllocationCharge(uint64(unsafe.Sizeof(COWExternalLease{})))
 			var overlapPeak uint64
 			if sampleDuringOverlap {
 				s := b.Stats()

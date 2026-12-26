@@ -5,6 +5,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"unsafe"
 )
 
 func TestW5CowTxnCOWBudgetTightBudgets(t *testing.T) {
@@ -12,12 +13,14 @@ func TestW5CowTxnCOWBudgetTightBudgets(t *testing.T) {
 		name          string
 		inFlight      uint64
 		wantFastChunk uint64
+		wantMaxLease  uint64
 		wantMaxCarved uint64
 	}{
-		{name: "1MiB", inFlight: 1 << 20, wantFastChunk: 64 << 10, wantMaxCarved: 4 << 20},
-		{name: "2MiB", inFlight: 2 << 20, wantFastChunk: 64 << 10, wantMaxCarved: 4 << 20},
-		{name: "16MiB", inFlight: 16 << 20, wantFastChunk: 128 << 10, wantMaxCarved: 4 << 20},
-		{name: "64MiB", inFlight: 64 << 20, wantFastChunk: 128 << 10, wantMaxCarved: 16 << 20},
+		{name: "1MiB", inFlight: 1 << 20, wantFastChunk: 64 << 10, wantMaxLease: 32 << 10, wantMaxCarved: 256 << 10},
+		{name: "2MiB", inFlight: 2 << 20, wantFastChunk: 64 << 10, wantMaxLease: 32 << 10, wantMaxCarved: 512 << 10},
+		{name: "16MiB", inFlight: 16 << 20, wantFastChunk: 128 << 10, wantMaxLease: 32 << 10, wantMaxCarved: 4 << 20},
+		{name: "64MiB", inFlight: 64 << 20, wantFastChunk: 256 << 10, wantMaxLease: 64 << 10, wantMaxCarved: 16 << 20},
+		{name: "256MiB", inFlight: 256 << 20, wantFastChunk: 256 << 10, wantMaxLease: 64 << 10, wantMaxCarved: 32 << 20},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -40,6 +43,10 @@ func TestW5CowTxnCOWBudgetTightBudgets(t *testing.T) {
 				b.Close()
 				t.Fatalf("fastChunk=%d, want %d", b.fastExt.fastChunk, tc.wantFastChunk)
 			}
+			if b.fastExt.maxLease != tc.wantMaxLease {
+				b.Close()
+				t.Fatalf("maxLease=%d, want %d", b.fastExt.maxLease, tc.wantMaxLease)
+			}
 			if b.fastExt.maxCarved != tc.wantMaxCarved {
 				b.Close()
 				t.Fatalf("maxCarved=%d, want %d", b.fastExt.maxCarved, tc.wantMaxCarved)
@@ -52,14 +59,14 @@ func TestW5CowTxnCOWBudgetTightBudgets(t *testing.T) {
 				b.Close()
 				t.Fatalf("AcquireExternal(1024): %v", err)
 			}
-			if l1.fastSlot == 0 {
+			if cowLeaseEpochOf(l1.state) == 0 {
 				l1.Close()
 				b.Close()
-				t.Fatalf("expected fast-path lease on %s budget, got fastSlot=0", tc.name)
+				t.Fatalf("expected fast-path lease on %s budget, got epoch=0", tc.name)
 			}
 
 			// Verify ExternalAllocationFitsWith accuracy with a live fast lease.
-			overhead := COWAllocationCharge(uint64(24))
+			overhead := COWAllocationCharge(uint64(unsafe.Sizeof(COWExternalLease{})))
 			availForSecond := limits.MaxInFlightBytes - l1.charge - overhead
 			if !b.ExternalAllocationFitsWith(availForSecond, l1) {
 				l1.Close()
@@ -115,48 +122,46 @@ func TestW5CowTxnCOWBudgetRefillMinAvailPeakAccounting(t *testing.T) {
 
 	base := b.Stats()
 	const shard uint8 = 7
-	const charge uint64 = 32 << 10 // 32 KiB (cowFastExtMaxLease)
+	charge := b.fastExt.maxLease // 64 KiB on DefaultCOWLimits (256 KiB chunk = 4 * charge)
 
-	// Carve bucket 7 with 128 KiB and fill all 4 slots (128 KiB used).
+	// Carve bucket 7 with 1 chunk (256 KiB) and fill all 4 slots (256 KiB used).
 	b.mu.Lock()
-	slotID, ok := b.tryCarveFastShardLocked(shard, charge)
+	s, ok := b.tryCarveFastShardLocked(shard, charge)
 	if !ok {
 		b.mu.Unlock()
 		t.Fatal("initial carve failed")
 	}
 	b.mu.Unlock()
-	slotIdx := slotID - 1
 	for i := 0; i < 3; i++ {
-		if !b.tryFastAcquire(slotIdx, charge) {
+		if !b.tryFastAcquire(s, charge) {
 			t.Fatalf("tryFastAcquire(%d) failed", i)
 		}
 	}
-	// Peak so far: 4 * 32 KiB = 128 KiB (avail == 0, minAvail == 0 atomically!).
-	// Release 2 leases so current in-use drops to 64 KiB while prior peak is 128 KiB.
-	if !b.tryFastRelease(slotIdx, charge) || !b.tryFastRelease(slotIdx, charge) {
+	// Peak so far: 4 * charge (avail == 0, minAvail == 0 atomically!).
+	// Release 2 leases so current in-use drops to 2 * charge while prior peak is 4 * charge.
+	if !b.tryFastRelease(s, charge) || !b.tryFastRelease(s, charge) {
 		t.Fatal("tryFastRelease failed")
 	}
 
-	// Refill slot directly (+128 KiB -> carved=256 KiB) while acquiring one 32 KiB lease
-	// (current in-use becomes 96 KiB, still below prior peak of 128 KiB!).
+	// Refill shard directly (+chunk -> carved=2*chunk) while acquiring one charge lease
+	// (current in-use becomes 3 * charge, still below prior peak of 4 * charge!).
 	b.mu.Lock()
-	if !b.refillFastShardLocked(slotIdx, charge, true) {
+	if !b.refillFastShardLocked(s, charge, true) {
 		b.mu.Unlock()
 		t.Fatal("refillFastShardLocked failed")
 	}
 	b.mu.Unlock()
 	assertFastCarvedMaskInvariant(t, b)
 
-	// Peak MUST still be exactly base.TotalBytes + 128 KiB (NOT base + 256 KiB,
-	// and never losing the zero-avail 128 KiB peak across the rebound + refill!).
+	// Peak MUST still be exactly base.TotalBytes + 4*charge.
 	wantPeak1 := base.TotalBytes + 4*charge
 	if got := b.Stats(); got.PeakBytes != wantPeak1 {
 		t.Fatalf("PeakBytes after refill=%d, want exact %d (diff=%d)", got.PeakBytes, wantPeak1, int64(got.PeakBytes)-int64(wantPeak1))
 	}
 
-	// Now acquire 3 more 32 KiB leases on the slot -> total live = 6 * 32 KiB = 192 KiB.
+	// Now acquire 3 more leases on the shard -> total live = 6 * charge.
 	for i := 0; i < 3; i++ {
-		if !b.tryFastAcquire(slotIdx, charge) {
+		if !b.tryFastAcquire(s, charge) {
 			t.Fatalf("post-refill tryFastAcquire(%d) failed", i)
 		}
 	}
@@ -167,7 +172,7 @@ func TestW5CowTxnCOWBudgetRefillMinAvailPeakAccounting(t *testing.T) {
 
 	// Release all 6 leases and drain fast shards; PeakBytes MUST stay exact wantPeak2.
 	for i := 0; i < 6; i++ {
-		if !b.tryFastRelease(slotIdx, charge) {
+		if !b.tryFastRelease(s, charge) {
 			t.Fatalf("final tryFastRelease(%d) failed", i)
 		}
 	}
@@ -203,20 +208,25 @@ func TestW5CowTxnCOWBudgetResizeRefillsFastShardInsteadOfPromoting(t *testing.T)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if l.fastSlot == 0 {
+	if cowLeaseEpochOf(l.state) == 0 {
 		l.Close()
 		t.Fatal("expected fast-path lease")
 	}
-	slot := l.fastSlot
-	idx := slot - 1
-
-	// Consume remaining space on idx using value leases on the exact same shard.
-	var fillers []COWExternalLease
-	for b.tryFastAcquire(idx, 16<<10) {
-		fillers = append(fillers, COWExternalLease{budget: b, charge: 16 << 10, fastSlot: slot, embedded: true})
+	b.mu.Lock()
+	s := b.fastExt.carvedShards[l.fastBucket]
+	b.mu.Unlock()
+	if s == nil || s.epoch != cowLeaseEpochOf(l.state) {
+		l.Close()
+		t.Fatal("missing active shard for fast lease")
 	}
-	for b.tryFastAcquire(idx, 1024) {
-		fillers = append(fillers, COWExternalLease{budget: b, charge: 1024, fastSlot: slot, embedded: true})
+
+	// Consume remaining space on s using value leases on the exact same shard.
+	var fillers []COWExternalLease
+	for b.tryFastAcquire(s, 16<<10) {
+		fillers = append(fillers, COWExternalLease{budget: b, charge: 16 << 10, state: s.epoch, fastBucket: s.bucket, embedded: true})
+	}
+	for b.tryFastAcquire(s, 1024) {
+		fillers = append(fillers, COWExternalLease{budget: b, charge: 1024, state: s.epoch, fastBucket: s.bucket, embedded: true})
 	}
 	defer func() {
 		for i := range fillers {
@@ -225,24 +235,24 @@ func TestW5CowTxnCOWBudgetResizeRefillsFastShardInsteadOfPromoting(t *testing.T)
 	}()
 
 	b.mu.Lock()
-	carvedBefore := b.fastExt.slots[idx].carved
+	carvedBefore := s.carved
 	b.mu.Unlock()
-	// Resize l to 24 KiB (<= cowFastExtMaxLease). It MUST refill idx and stay on
-	// fastSlot == slot with state == cowLeaseStateOpen!
+	// Resize l to 24 KiB (<= maxLease). It MUST refill s and stay on
+	// the exact same shard epoch with state == cowLeaseStateOpen!
 	if err := l.Resize(24 << 10); err != nil {
 		l.Close()
 		t.Fatalf("Resize(24KiB) failed: %v", err)
 	}
-	if l.fastSlot != slot || atomic.LoadUint32(&l.state) != cowLeaseStateOpen {
+	if cur := atomic.LoadUint32(&l.state); cowLeaseEpochOf(cur) != s.epoch || cowLeaseStateOf(cur) != cowLeaseStateOpen {
 		l.Close()
-		t.Fatalf("Resize demoted fast lease instead of refilling shard: slot=%d (want %d) state=%d", l.fastSlot, slot, atomic.LoadUint32(&l.state))
+		t.Fatalf("Resize demoted fast lease instead of refilling shard: epoch=%d (want %d) state=%d", cowLeaseEpochOf(cur), s.epoch, cowLeaseStateOf(cur))
 	}
 	b.mu.Lock()
-	carvedAfter := b.fastExt.slots[idx].carved
+	carvedAfter := s.carved
 	b.mu.Unlock()
 	if carvedAfter <= carvedBefore {
 		l.Close()
-		t.Fatalf("expected shard %d carved to grow on Resize refill: before=%d after=%d", idx, carvedBefore, carvedAfter)
+		t.Fatalf("expected shard carved to grow on Resize refill: before=%d after=%d", carvedBefore, carvedAfter)
 	}
 	assertFastCarvedMaskInvariant(t, b)
 
@@ -251,9 +261,9 @@ func TestW5CowTxnCOWBudgetResizeRefillsFastShardInsteadOfPromoting(t *testing.T)
 		l.Close()
 		t.Fatalf("shrink Resize failed: %v", err)
 	}
-	if atomic.LoadUint32(&l.state) != cowLeaseStateOpen {
+	if cowLeaseStateOf(atomic.LoadUint32(&l.state)) != cowLeaseStateOpen {
 		l.Close()
-		t.Fatalf("shrink Resize unexpectedly changed state=%d", atomic.LoadUint32(&l.state))
+		t.Fatalf("shrink Resize unexpectedly changed state=%d", cowLeaseStateOf(atomic.LoadUint32(&l.state)))
 	}
 	l.Close()
 }
@@ -305,8 +315,8 @@ func TestW5CowTxnCOWBudgetParallel64AcquireResizeCloseStress(t *testing.T) {
 					return
 				}
 				if (id+i)%19 == 0 {
-					// Occasional promotion past cowFastExtMaxLease.
-					if err := held[1].Resize(cowFastExtMaxLease + 4096); err != nil {
+					// Occasional promotion past fast-shard maxLease.
+					if err := held[1].Resize(b.fastExt.maxLease + 4096); err != nil {
 						v.Close()
 						for _, l := range held {
 							l.Close()
@@ -392,21 +402,20 @@ func TestW5CowTxnCOWBudgetRefillLinearizablePeakPreservation(t *testing.T) {
 	// peak because minAvail transitions atomically in the same CAS word as avail).
 	base := b.Stats()
 	const shard uint8 = 9
-	const chunk uint64 = 128 << 10
+	chunk := b.fastExt.fastChunk
+	unit := chunk / 4 // 64 KiB on DefaultCOWLimits
 
 	b.mu.Lock()
-	slotID, ok := b.carveNewFastShardLocked(shard, 32<<10)
+	s, ok := b.carveNewFastShardLocked(shard, unit)
 	if !ok {
 		b.mu.Unlock()
 		t.Fatal("initial carve failed")
 	}
 	b.mu.Unlock()
-	slotIdx := slotID - 1
-	s := &b.fastExt.slots[slotIdx]
 
-	// Drive avail to exact 0 (128 KiB peak), then release 96 KiB so avail rebounds to 96 KiB.
+	// Drive avail to exact 0 (chunk peak), then release 3*unit so avail rebounds to 3*unit.
 	for i := 0; i < 3; i++ {
-		if !b.tryFastAcquire(slotIdx, 32<<10) {
+		if !b.tryFastAcquire(s, unit) {
 			t.Fatalf("tryFastAcquire(%d) failed", i)
 		}
 	}
@@ -415,27 +424,28 @@ func TestW5CowTxnCOWBudgetRefillLinearizablePeakPreservation(t *testing.T) {
 			st&cowFastAvailMask, (st>>cowFastMinShift)&cowFastMinMask)
 	}
 	for i := 0; i < 3; i++ {
-		if !b.tryFastRelease(slotIdx, 32<<10) {
+		if !b.tryFastRelease(s, unit) {
 			t.Fatalf("tryFastRelease(%d) failed", i)
 		}
 	}
-	// Refill slot (+128 KiB) while taking 16 KiB: newAvail = 96+128-16 = 208 KiB,
-	// newMin = min(0+128, 208) = 128 KiB -> peak = 256 - 128 = 128 KiB preserved!
+	// Refill shard (+chunk) while taking 16 KiB: newAvail = 3*unit+chunk-16KiB,
+	// newMin = min(0+chunk, newAvail) = chunk -> peak = 2*chunk - chunk = chunk preserved!
 	b.mu.Lock()
-	if !b.refillFastShardLocked(slotIdx, 16<<10, true) {
+	if !b.refillFastShardLocked(s, 16<<10, true) {
 		b.mu.Unlock()
 		t.Fatal("refillFastShardLocked failed")
 	}
 	b.mu.Unlock()
-	if st := s.state.Load(); (st&cowFastAvailMask) != (208<<10) || ((st>>cowFastMinShift)&cowFastMinMask) != chunk {
+	wantAvail := 3*unit + chunk - (16 << 10)
+	if st := s.state.Load(); (st&cowFastAvailMask) != wantAvail || ((st>>cowFastMinShift)&cowFastMinMask) != chunk {
 		t.Fatalf("unexpected post-refill state: avail=%d (want %d) minAvail=%d (want %d)",
-			st&cowFastAvailMask, 208<<10, (st>>cowFastMinShift)&cowFastMinMask, chunk)
+			st&cowFastAvailMask, wantAvail, (st>>cowFastMinShift)&cowFastMinMask, chunk)
 	}
 	if got := b.Stats().PeakBytes; got != base.TotalBytes+chunk {
 		t.Fatalf("PeakBytes after zero-avail rebound+refill=%d, want exact %d", got, base.TotalBytes+chunk)
 	}
-	// Release both live leases (32 KiB + 16 KiB) and drain.
-	if !b.tryFastRelease(slotIdx, 32<<10) || !b.tryFastRelease(slotIdx, 16<<10) {
+	// Release both live leases (unit + 16 KiB) and drain.
+	if !b.tryFastRelease(s, unit) || !b.tryFastRelease(s, 16<<10) {
 		t.Fatal("final releases failed")
 	}
 	b.mu.Lock()
@@ -446,7 +456,7 @@ func TestW5CowTxnCOWBudgetRefillLinearizablePeakPreservation(t *testing.T) {
 		t.Fatalf("PeakBytes after drain=%d, want exact %d", got, base.TotalBytes+chunk)
 	}
 
-	// Concurrent refill + acquire/release stress on a single slot under -race.
+	// Concurrent refill + acquire/release stress on a single shard under -race.
 	b2, err := NewCOWBudget(DefaultCOWLimits())
 	if err != nil {
 		t.Fatal(err)
@@ -460,14 +470,13 @@ func TestW5CowTxnCOWBudgetRefillLinearizablePeakPreservation(t *testing.T) {
 	base2 := b2.Stats()
 	const stressShard uint8 = 11
 	b2.mu.Lock()
-	stressSlotID, ok := b2.carveNewFastShardLocked(stressShard, 16<<10)
+	stressS, ok := b2.carveNewFastShardLocked(stressShard, 16<<10)
 	if !ok {
 		b2.mu.Unlock()
 		t.Fatal("stress carve failed")
 	}
 	b2.mu.Unlock()
-	stressSlotIdx := stressSlotID - 1
-	if !b2.tryFastRelease(stressSlotIdx, 16<<10) {
+	if !b2.tryFastRelease(stressS, 16<<10) {
 		t.Fatal("stress initial release failed")
 	}
 
@@ -483,11 +492,11 @@ func TestW5CowTxnCOWBudgetRefillLinearizablePeakPreservation(t *testing.T) {
 				case <-stop:
 					return
 				default:
-					if b2.tryFastAcquire(stressSlotIdx, 8<<10) {
-						if b2.tryFastAcquire(stressSlotIdx, 16<<10) {
-							b2.tryFastRelease(stressSlotIdx, 16<<10)
+					if b2.tryFastAcquire(stressS, 8<<10) {
+						if b2.tryFastAcquire(stressS, 16<<10) {
+							b2.tryFastRelease(stressS, 16<<10)
 						}
-						b2.tryFastRelease(stressSlotIdx, 8<<10)
+						b2.tryFastRelease(stressS, 8<<10)
 					}
 				}
 			}
@@ -495,7 +504,7 @@ func TestW5CowTxnCOWBudgetRefillLinearizablePeakPreservation(t *testing.T) {
 	}
 	for r := 0; r < 5; r++ {
 		b2.mu.Lock()
-		ok := b2.refillFastShardLocked(stressSlotIdx, 8<<10, true)
+		ok := b2.refillFastShardLocked(stressS, 8<<10, true)
 		b2.mu.Unlock()
 		if ok {
 			st := b2.Stats()
@@ -505,14 +514,14 @@ func TestW5CowTxnCOWBudgetRefillLinearizablePeakPreservation(t *testing.T) {
 					break
 				}
 			}
-			b2.tryFastRelease(stressSlotIdx, 8<<10)
+			b2.tryFastRelease(stressS, 8<<10)
 		}
 	}
 	close(stop)
 	wg.Wait()
 
 	b2.mu.Lock()
-	maxCarved := b2.fastExt.slots[stressSlotIdx].carved
+	maxCarved := stressS.carved
 	b2.drainFastShardsLocked()
 	b2.mu.Unlock()
 	final2 := b2.Stats()

@@ -36,32 +36,47 @@ type nativeEngineVersion struct {
 
 // This independently preborn original accounting receipt owns no engine,
 // embedded cleanup record, collection, resource or destructor backpointer.
+// When embedded inside a nativeMutationCustody, custodyPool is strictly a
+// terminal recycling handle cleared before any completion runs and returned to
+// nativeMutationCustodyPool only after all children, inventory, control, and
+// lease closes finish (never on failed/parked cleanups).
 type nativeEngineRefund struct {
 	control      cowbtree.OwnedMapLease
 	lease        cowbtree.OwnedMapLease
 	leaseStorage memtable.COWExternalLease
 	children     cowbtree.OwnedMapCompletion
 	inventory    rootpublication.SemanticCleanupCompletion
+	custodyPool  *nativeMutationCustody
 }
 
 func (r *nativeEngineRefund) Close() {
 	lease, children, inventory, control := r.lease, r.children, r.inventory, r.control
+	custodyPool := r.custodyPool
 	var embeddedLease memtable.COWExternalLease
+	hasEmbeddedLease := false
 	if lease == &r.leaseStorage {
 		embeddedLease = r.leaseStorage
 		r.leaseStorage = memtable.COWExternalLease{}
-		lease = &embeddedLease
+		lease = nil
+		hasEmbeddedLease = true
 	}
 	r.lease, r.children, r.inventory = nil, cowbtree.OwnedMapCompletion{}, rootpublication.SemanticCleanupCompletion{}
 	r.control = nil
+	r.custodyPool = nil
 	r = nil
 	children.Complete()
 	inventory.Complete()
 	if control != nil {
 		control.Close()
 	}
-	if lease != nil {
+	if hasEmbeddedLease {
+		embeddedLease.Close()
+	} else if lease != nil {
 		lease.Close()
+	}
+	if custodyPool != nil {
+		*custodyPool = nativeMutationCustody{}
+		nativeMutationCustodyPool.Put(custodyPool)
 	}
 }
 

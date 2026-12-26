@@ -1966,6 +1966,18 @@ func columnVectorGraphScalarU8AlphaGranuleRowCounts(rows, rowsPerGranule int) ([
 	return counts, nil
 }
 
+const columnVectorGraphScalarU8AlphaAbsValuesPoolMaxCap = 1 << 20 // 8 MiB of float64
+
+var columnVectorGraphScalarU8AlphaAbsValuesPool sync.Pool
+
+func putColumnVectorGraphScalarU8AlphaAbsValues(pooled *[]float64) {
+	if pooled == nil || cap(*pooled) > columnVectorGraphScalarU8AlphaAbsValuesPoolMaxCap {
+		return
+	}
+	*pooled = (*pooled)[:0]
+	columnVectorGraphScalarU8AlphaAbsValuesPool.Put(pooled)
+}
+
 func computeColumnVectorGraphScalarU8GranuleAlpha(def VectorIndexDefinition, q QuantizedVectorIndexDefinition, rows []columnVectorGraphAssetRow) (float32, error) {
 	cfg, err := normalizedScalarU8CalibrationConfigForIdentity(q)
 	if err != nil {
@@ -1982,7 +1994,20 @@ func computeColumnVectorGraphScalarU8GranuleAlpha(def VectorIndexDefinition, q Q
 		if len(rows) != 0 && def.Dimensions > math.MaxInt/len(rows) {
 			return 0, errors.New("abs_quantile coordinate count overflow")
 		}
-		absValues = make([]float64, 0, len(rows)*def.Dimensions)
+		need := len(rows) * def.Dimensions
+		if need > 0 && need <= columnVectorGraphScalarU8AlphaAbsValuesPoolMaxCap {
+			pooled, _ := columnVectorGraphScalarU8AlphaAbsValuesPool.Get().(*[]float64)
+			if pooled == nil {
+				s := make([]float64, 0, need)
+				pooled = &s
+			} else if cap(*pooled) < need {
+				*pooled = make([]float64, 0, need)
+			}
+			absValues = (*pooled)[:0]
+			defer putColumnVectorGraphScalarU8AlphaAbsValues(pooled)
+		} else if need > columnVectorGraphScalarU8AlphaAbsValuesPoolMaxCap {
+			absValues = make([]float64, 0, need)
+		}
 	}
 	maxAbs := float64(0)
 	for rowIdx, row := range rows {

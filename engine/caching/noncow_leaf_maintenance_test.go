@@ -1465,3 +1465,68 @@ func TestNonCOWLeafMaintenance_PartialSliceContinuesWithoutBackoff(t *testing.T)
 		t.Fatal("zero-progress incomplete pack must not set lastPackFastRetry=true")
 	}
 }
+
+func TestNonCOWLeafMaintenance_ByteGuardRejectedCountsAsSkipWithSoftCooldownAndGCFallthrough(t *testing.T) {
+	db, stub := openNonCOWLeafMaintTestDB(t, false)
+	t.Setenv(envDisableVlogGenerationLoop, "0")
+	if err := os.Unsetenv(envEnableLeafGenerationPackMaintenance); err != nil {
+		t.Fatal(err)
+	}
+	forceVlogMaintenanceIdle(db)
+	st := db.ensureNonCOWLeafMaintenanceState()
+	st.actionableReclaimBytes.Store(64 << 20)
+
+	stub.mu.Lock()
+	stub.packErr = nil
+	stub.packResp = backenddb.LeafGenerationPackRunOnceStats{
+		Ran: true,
+		Plan: backenddb.LeafGenerationPlan{
+			Admission:            "eligible",
+			ExpectedReclaimBytes: 32 << 20,
+		},
+		Selection: backenddb.LeafGenerationPackSelection{
+			GenerationIDs:        []uint64{2},
+			ExpectedReclaimBytes: 16 << 20,
+		},
+		Pack: backenddb.LeafGenerationPackStats{
+			ByteGuardRejected: true,
+		},
+	}
+	stub.gcErr = nil
+	stub.gcResp = backenddb.LeafGenerationGCStats{
+		GenerationsEligible: 1,
+		GenerationsDeleted:  1,
+		FilesDeleted:        1,
+		BytesDeleted:        4096,
+	}
+	stub.mu.Unlock()
+
+	runsBefore := db.vlogGenerationLeafPackRuns.Load()
+	skipsBefore := db.vlogGenerationLeafPackSkips.Load()
+	now := time.Now()
+	attempted, sliceErr := db.runNonCOWLeafPackSliceLocked(now, st)
+	if !attempted || sliceErr != nil {
+		t.Fatalf("expected attempted=true err=nil on ByteGuardRejected, got attempted=%v err=%v", attempted, sliceErr)
+	}
+	if got := db.vlogGenerationLeafPackRuns.Load(); got != runsBefore {
+		t.Fatalf("vlogGenerationLeafPackRuns incremented on ByteGuardRejected: got %d want %d", got, runsBefore)
+	}
+	if got := db.vlogGenerationLeafPackSkips.Load(); got != skipsBefore+1 {
+		t.Fatalf("vlogGenerationLeafPackSkips=%d want %d", got, skipsBefore+1)
+	}
+	if got := atomicValueString(&db.vlogGenerationLeafPackLastSkipReason); got != "byte_guard_rejected" {
+		t.Fatalf("lastSkipReason=%q want %q", got, "byte_guard_rejected")
+	}
+	if got := st.actionableReclaimBytes.Load(); got != 0 {
+		t.Fatalf("actionableReclaimBytes=%d want 0 after ByteGuardRejected", got)
+	}
+	if got := st.packBackoffUntilNS.Load(); got <= now.UnixNano() {
+		t.Fatalf("expected soft pack backoff armed (> %d), got %d", now.UnixNano(), got)
+	}
+	stub.mu.Lock()
+	gcCalls := stub.gcCalls
+	stub.mu.Unlock()
+	if gcCalls != 1 {
+		t.Fatalf("expected follow-up LeafGenerationGC fallthrough after ByteGuardRejected, gcCalls=%d", gcCalls)
+	}
+}

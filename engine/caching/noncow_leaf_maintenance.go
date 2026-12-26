@@ -853,6 +853,17 @@ func (db *DB) runNonCOWLeafPackSliceLocked(now time.Time, st *nonCOWLeafMaintena
 			st.lastPackNoCandidates.Store(false)
 			st.lastPackFastRetry.Store(false)
 			return packErr
+		} else if packStats.Ran && packStats.Pack.ByteGuardRejected {
+			// Fast-auto non-inflation byte guard aborted publication before modifying
+			// live state: clear actionable pack reclaim debt, arm soft cooldown so
+			// periodic non-COW maintenance does not repeatedly copy and abort the
+			// same non-shrinking generation, and fall through to whole-generation GC.
+			st.actionableReclaimBytes.Store(0)
+			packSoftCooldown = true
+			st.lastPackNoCandidates.Store(false)
+			st.lastPackFastRetry.Store(false)
+			db.vlogGenerationLeafPackSkips.Add(1)
+			db.storeVlogGenerationLeafPackLastSkipReason("byte_guard_rejected")
 		} else if packStats.Ran {
 			remainingReclaim := packStats.Plan.ExpectedReclaimBytes - packStats.Selection.ExpectedReclaimBytes
 			if remainingReclaim < 0 {

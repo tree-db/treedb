@@ -3189,6 +3189,90 @@ func leafPackSingleSystemOuterLeaf(p *pager.Pager, rootID uint64) (page.LeafLogP
 	return leaf, err == nil && len(children) == 0 && leaf.FileID != 0
 }
 
+func leafPackWriterUsesCompactOuterLeaves(w LeafPageLog) bool {
+	var cur any = w
+	for depth := 0; depth < 8 && cur != nil; depth++ {
+		switch v := cur.(type) {
+		case *rewriteWriter:
+			return v.leafPagesUseCompactPayload()
+		case *leafPageLogWithRecordLengthHints:
+			if v == nil {
+				return false
+			}
+			cur = v.inner
+			continue
+		case *noDictRewriteLeafPageLog:
+			if v == nil {
+				return false
+			}
+			cur = v.base
+			continue
+		case *recordingLeafPageLog:
+			if v == nil {
+				return false
+			}
+			cur = v.base
+			continue
+		case *leafPageLogLaneHandle:
+			if v == nil || v.group == nil {
+				return false
+			}
+			cur = v.group.defaultLane()
+			continue
+		case *leafPageLogLaneGroup:
+			if v == nil {
+				return false
+			}
+			cur = v.defaultLane()
+			continue
+		}
+		if cap, ok := cur.(interface{ CompactOuterLeafLog() bool }); ok {
+			return cap.CompactOuterLeafLog()
+		}
+		return false
+	}
+	return false
+}
+
+// estimateDeferredSystemLeafLatePublishUpperBound returns a conservative
+// physical byte upper bound for late publish-time appending of the system tree
+// outer leaf(s) when collection root descriptors are updated via db.leafPageLog.
+func estimateDeferredSystemLeafLatePublishUpperBound(snap *Snapshot, replacements []vacuumCollectionRootReplacement, compactWriter bool) int64 {
+	if len(replacements) == 0 {
+		return 0
+	}
+	fallbackPages := int64(max(1, len(replacements)))
+	if !compactWriter || snap == nil || snap.idx == nil || snap.idx.pager == nil || snap.state == nil {
+		return fallbackPages * leafPackLateAppendPageUpperBound
+	}
+	ptr, ok := leafPackSingleSystemOuterLeaf(snap.idx.pager, snap.state.SystemRootPageID)
+	if !ok {
+		return fallbackPages * leafPackLateAppendPageUpperBound
+	}
+	var scratch [page.PageSize]byte
+	leafBytes, _, err := snap.reader.ReadUnsafeTo(ptr.ValuePtr(), scratch[:])
+	if err != nil || len(leafBytes) != page.PageSize {
+		return leafPackLateAppendPageUpperBound
+	}
+	baseCompactLen, compacted := valuelog.MaybeCompactLeafLogPayloadLength(leafBytes)
+	if !compacted || baseCompactLen <= 0 {
+		return leafPackLateAppendPageUpperBound
+	}
+	var growth int64
+	for _, r := range replacements {
+		growth += int64(len(r.key)) + int64(len(r.value)) + 32
+	}
+	maxCompactPayload := int64(baseCompactLen) + growth
+	if maxCompactPayload >= page.PageSize-64 {
+		return 2 * leafPackLateAppendPageUpperBound
+	}
+	upper := maxCompactPayload + int64(valuelog.HeaderSize+valuelog.FrameHeaderSize+64)
+	if upper > leafPackLateAppendPageUpperBound {
+		return leafPackLateAppendPageUpperBound
+	}
+	return upper
+}
+
 func captureLeafGenerationPackCopyBasis(snap *Snapshot, sourceIDs map[uint32]struct{}, singleSourceID uint32, hasSingleSourceID bool) leafGenerationPackCopyBasis {
 	basis := leafGenerationPackCopyBasis{sourceGenerations: make(map[uint64]leafGenerationPackSourceGeneration)}
 	if snap == nil || snap.state == nil {
@@ -4092,8 +4176,10 @@ func (db *DB) rewriteLeafRefsOnline(ctx context.Context, writer *rewriteWriter, 
 	}
 
 	var (
-		byteGuardActive   bool
-		byteGuardHeadroom int64
+		byteGuardActive          bool
+		byteGuardHeadroom        int64
+		reservedLatePublishBytes int64
+		compactLateLeafWriter    = leafPackWriterUsesCompactOuterLeaves(db.leafPageLog)
 	)
 	if runStats != nil && runStats.maxPublishedPhysicalBytes > 0 {
 		if err := writer.Flush(); err != nil {
@@ -4108,7 +4194,11 @@ func (db *DB) rewriteLeafRefsOnline(ctx context.Context, writer *rewriteWriter, 
 		// Unselected cross-gen absorption is disabled when maxPublishedPhysicalBytes
 		// is active, so physicalPackedBytes and maxPublishedPhysicalBytes cover
 		// the exact same reclaimable source generation set.
-		reservedLatePublishBytes := int64(stagedSystemDescriptorPages) * leafPackLateAppendPageUpperBound
+		if deferredSystemLeaf && stagedSystemDescriptorPages == 1 && len(collectionRootReplacements) > 0 {
+			reservedLatePublishBytes = estimateDeferredSystemLeafLatePublishUpperBound(curSnap, collectionRootReplacements, compactLateLeafWriter)
+		} else {
+			reservedLatePublishBytes = int64(stagedSystemDescriptorPages) * leafPackLateAppendPageUpperBound
+		}
 		maxAllowedPhysicalBytes := runStats.maxPublishedPhysicalBytes
 		if physicalPackedBytes+reservedLatePublishBytes >= maxAllowedPhysicalBytes {
 			runStats.abortedNonReclaiming = true
@@ -4376,6 +4466,7 @@ func (db *DB) rewriteLeafRefsOnline(ctx context.Context, writer *rewriteWriter, 
 					fencedRebaseByteGuardCapped = true
 				}
 			}
+			wasDeferredSystemLeaf := deferredSystemLeaf
 			leafCtx.fencedRebase = true
 			leafCtx.fencedRebaseByteGuardCapped = fencedRebaseByteGuardCapped
 			leafCtx.fencedLeafAppender = db.leafPageLog
@@ -4404,19 +4495,21 @@ func (db *DB) rewriteLeafRefsOnline(ctx context.Context, writer *rewriteWriter, 
 			if byteGuardActive {
 				fencedRebaseLeavesUsed := fencedRebaseBudget - leafCtx.fencedRebaseLeavesRemaining
 				remainingHeadroom := byteGuardHeadroom - int64(fencedRebaseLeavesUsed)*leafPackLateAppendPageUpperBound
-				var extraDescPages int
+				var requiredLatePublishBytes int64
 				if db.systemRootUsesOuterLeaves() && len(nextReplacements) > 0 {
-					if stagedSystemDescriptorPages == 0 {
-						if deferredSystemLeaf {
-							extraDescPages = 1
-						} else {
-							extraDescPages = len(nextReplacements)
+					if deferredSystemLeaf {
+						requiredLatePublishBytes = estimateDeferredSystemLeafLatePublishUpperBound(finalSnap, nextReplacements, compactLateLeafWriter)
+					} else if wasDeferredSystemLeaf || stagedSystemDescriptorPages == 0 {
+						requiredLatePublishBytes = int64(len(nextReplacements)) * leafPackLateAppendPageUpperBound
+					} else {
+						extraDescPages := 0
+						if len(nextReplacements) > len(collectionRootReplacements) {
+							extraDescPages = len(nextReplacements) - len(collectionRootReplacements)
 						}
-					} else if !deferredSystemLeaf && len(nextReplacements) > len(collectionRootReplacements) {
-						extraDescPages = len(nextReplacements) - len(collectionRootReplacements)
+						requiredLatePublishBytes = int64(stagedSystemDescriptorPages+extraDescPages) * leafPackLateAppendPageUpperBound
 					}
 				}
-				if extraDescPages > 0 && remainingHeadroom < int64(extraDescPages)*leafPackLateAppendPageUpperBound {
+				if remainingHeadroom < 0 || requiredLatePublishBytes > reservedLatePublishBytes+remainingHeadroom {
 					if runStats != nil {
 						runStats.abortedNonReclaiming = true
 						runStats.ApplyStages.RevalidateTimeNanos += time.Since(publishStarted).Nanoseconds()

@@ -936,6 +936,13 @@ func (t *Trainer) train(samples [][]byte, dictBytes int, level zstd.EncoderLevel
 			// Log as warning instead of PANIC.
 			log.Printf("treedb: dict training skipped stream=%d err=%v\n%s", slabID, r, debug.Stack())
 		}
+		if t != nil {
+			// Release zstd dictionary build/encode history tables immediately
+			// when training exits so idle trainers do not retain megabytes per
+			// mounted repository.
+			t.buildDictWS = zstd.BuildDictWorkspace{}
+			t.dictEncodeWS = zstd.DictEncodeWorkspace{}
+		}
 		// Continue collecting if we don't have a usable profile yet (and have
 		// not hit the consecutive loss budget), or if the stream is degraded.
 		// When hitting the consecutive loss budget during bootstrap, arm a

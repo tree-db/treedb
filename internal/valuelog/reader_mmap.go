@@ -1265,18 +1265,36 @@ func (f *File) readViaMmapViewTo(ptr page.ValuePtr, verifyCRC bool, dst []byte) 
 		DictID:   binary.LittleEndian.Uint64(frameHeader[4:12]),
 	}
 	valLen := int(valEnd - valStart)
+	callerOwnsFullFrame := dst != nil && cap(dst) >= int(rawLen)
 	copyValueToDst := dst != nil && cap(dst) >= valLen && cap(dst) < int(rawLen)
 	// One-off read paths (dst=nil) should avoid grouped-cache writeback; this
 	// path is dominated by high-concurrency point reads where cache-store lock
 	// traffic can outweigh reuse.
 	cacheableRaw := copyValueToDst && f.mappedGroupedFrameCacheAllowsRaw(int(rawLen))
 
-	// When raw payload may be cached, decode into pooled scratch so the grouped
-	// cache can retain ownership and return buffers to the pool on eviction.
+	// Special-case: a single-entry grouped frame where the selected value
+	// spans the full decoded payload and caller dst cannot hold it. Decode
+	// directly into an exact-sized output slice to avoid scratch + copy.
+	if !callerOwnsFullFrame && !copyValueToDst && f.templateLookup == nil && k == 1 && valStart == 0 && valEnd == rawLen {
+		out := make([]byte, 0, decodeDstCapForFrame(frame, rawLen))
+		out, err := decodeFramePayloadWithCipherTo(frame, framePayloadTo, f.dictLookup, f.cipher, f.ID, uint64(start), rawLen, out)
+		if err != nil {
+			return nil, false, err, true
+		}
+		if uint32(len(out)) != rawLen {
+			return nil, false, ErrCorrupt, true
+		}
+		return out, false, nil, true
+	}
+
+	// For all remaining !callerOwnsFullFrame reads (copyValueToDst, dst==nil,
+	// or cap(dst)<valLen), decode into pooled scratch with fast-path slack so
+	// grouped cache can retain ownership or non-cached reads release the frame
+	// buffer after extracting valLen bytes.
 	decodeDst := dst
 	rawPooled := false
-	if copyValueToDst || cacheableRaw {
-		decodeDst = f.takeDecodeScratch(int(rawLen))
+	if !callerOwnsFullFrame {
+		decodeDst = f.takeDecodeScratch(decodeScratchCapForFrame(frame, rawLen))
 		rawPooled = true
 	}
 	raw, err := decodeFramePayloadWithCipherTo(frame, framePayloadTo, f.dictLookup, f.cipher, f.ID, uint64(start), rawLen, decodeDst)
@@ -1324,8 +1342,15 @@ func (f *File) readViaMmapViewTo(ptr page.ValuePtr, verifyCRC bool, dst []byte) 
 		}
 		return out, true, nil, true
 	}
-	// dst is used iff it was provided with enough capacity to hold rawLen.
-	return val, dst != nil && cap(dst) >= int(rawLen), nil, true
+	if callerOwnsFullFrame {
+		return val, true, nil, true
+	}
+	out := make([]byte, valLen)
+	copy(out, val)
+	if rawPooled {
+		f.releaseDecodeScratch(raw)
+	}
+	return out, false, nil, true
 }
 
 func (f *File) readViaMmapAppend(ptr page.ValuePtr, verifyCRC bool, dst []byte) ([]byte, error, bool) {

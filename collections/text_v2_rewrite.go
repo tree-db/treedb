@@ -308,7 +308,10 @@ func hashTextV2RewriteBlockKey(k textV2RewriteBlockKey) uint64 {
 	return h
 }
 
-const textV2RewriteBlockCacheMinSlots = 8
+const (
+	textV2RewriteBlockCacheMinSlots   = 8
+	textV2RewriteBlockCacheSketchSize = 512
+)
 
 func textV2RewriteBlockCacheMinIndexBytes() int {
 	return textV2RewriteBlockCacheMinSlots*int(unsafe.Sizeof(int32(0))) +
@@ -323,6 +326,7 @@ type textV2RewriteBlockCache struct {
 	evictions          uint64
 	hits               uint64
 	misses             uint64
+	bypasses           uint64
 
 	cowLease        *memtable.COWExternalLease
 	baseCharge      uint64
@@ -344,11 +348,59 @@ type textV2RewriteBlockCache struct {
 	tail     int32 // 1-based LRU node handle (0 = empty)
 	freeHead int32 // 1-based free node stack head (0 = empty)
 
+	// Inline 2-hash Count-Min TinyLFU frequency sketch (zero heap allocations)
+	// for scan-resistant cache admission when a working set slightly exceeds
+	// maxBytes. Counters halve every textV2RewriteBlockCacheSketchSize accesses.
+	freqSketch [textV2RewriteBlockCacheSketchSize]uint8
+	sketchOps  uint32
+
 	normReaderInit   bool
 	normReader       *backenddb.SnapshotRootReader
 	docMapReaderInit bool
 	docMapReader     *backenddb.SnapshotRootReader
 	rawScratch       []byte
+}
+
+func (cache *textV2RewriteBlockCache) sketchIndices(key textV2RewriteBlockKey) (uint32, uint32) {
+	h := hashTextV2RewriteBlockKey(key)
+	const mask = textV2RewriteBlockCacheSketchSize - 1
+	i1 := uint32(h) & mask
+	i2 := uint32(h>>16) & mask
+	if i2 == i1 {
+		i2 = (i2 + 1) & mask
+	}
+	return i1, i2
+}
+
+func (cache *textV2RewriteBlockCache) estimateFreq(key textV2RewriteBlockKey) uint8 {
+	i1, i2 := cache.sketchIndices(key)
+	c1, c2 := cache.freqSketch[i1], cache.freqSketch[i2]
+	if c1 < c2 {
+		return c1
+	}
+	return c2
+}
+
+func (cache *textV2RewriteBlockCache) noteAccess(key textV2RewriteBlockKey) uint8 {
+	cache.sketchOps++
+	if cache.sketchOps >= textV2RewriteBlockCacheSketchSize {
+		cache.sketchOps = 0
+		for i := range cache.freqSketch {
+			cache.freqSketch[i] >>= 1
+		}
+	}
+	i1, i2 := cache.sketchIndices(key)
+	if cache.freqSketch[i1] < math.MaxUint8 {
+		cache.freqSketch[i1]++
+	}
+	if cache.freqSketch[i2] < math.MaxUint8 {
+		cache.freqSketch[i2]++
+	}
+	c1, c2 := cache.freqSketch[i1], cache.freqSketch[i2]
+	if c1 < c2 {
+		return c1
+	}
+	return c2
 }
 
 func textV2RewriteCOWSum(vals ...uint64) (uint64, bool) {
@@ -434,6 +486,8 @@ func (cache *textV2RewriteBlockCache) close() {
 	cache.liveCharge = 0
 	cache.srcCharge = 0
 	cache.transientCharge = 0
+	clear(cache.freqSketch[:])
+	cache.sketchOps = 0
 	if cache.cowLease != nil {
 		cache.cowLease.Close()
 		cache.cowLease = nil
@@ -580,14 +634,6 @@ func (cache *textV2RewriteBlockCache) reserveDecoded(entryCount int) (uint64, er
 	}
 	entryBytes := uint64(entryCount) * uint64(unsafe.Sizeof(textV2RewriteValidityEntry{}))
 	sliceCharge := memtable.COWAllocationCharge(entryBytes)
-	maxBytes := cache.effectiveMaxBytes()
-	minIndex := textV2RewriteBlockCacheMinIndexBytes()
-	incoming := entryCount * int(unsafe.Sizeof(textV2RewriteValidityEntry{}))
-	if incoming+cache.scratchBytes()+minIndex <= maxBytes {
-		for cache.tail != 0 && cache.retainedBytes+incoming > maxBytes {
-			cache.evictTail()
-		}
-	}
 	for {
 		if sliceCharge > ^uint64(0)-cache.liveCharge {
 			return 0, memtable.ErrCOWCapacity
@@ -890,7 +936,77 @@ func (cache *textV2RewriteBlockCache) growNodes(newCap int) error {
 	return nil
 }
 
+func (cache *textV2RewriteBlockCache) shouldAdmit(entryBytes int, candFreq uint8, maxBytes int) bool {
+	if cache.tail == 0 {
+		return true
+	}
+	minIndex := textV2RewriteBlockCacheMinIndexBytes()
+	if entryBytes+cache.scratchBytes()+minIndex > maxBytes {
+		return false
+	}
+	// Admit unconditionally whenever the candidate fits without evicting any
+	// resident entry (so cold caches fill immediately).
+	slotsCap := len(cache.slots)
+	if slotsCap == 0 {
+		slotsCap = textV2RewriteBlockCacheMinSlots
+	} else if (cache.count+1)*4 > slotsCap*3 {
+		slotsCap *= 2
+	}
+	nodesCap := cap(cache.nodes)
+	if cache.freeHead == 0 && len(cache.nodes) == cap(cache.nodes) {
+		nodesCap = cap(cache.nodes) * 2
+		if nodesCap < textV2RewriteBlockCacheMinSlots {
+			nodesCap = textV2RewriteBlockCacheMinSlots
+		}
+	}
+	prospectiveIndex := slotsCap*int(unsafe.Sizeof(int32(0))) +
+		nodesCap*int(unsafe.Sizeof(textV2RewriteCachedBlock{}))
+	if cache.entryRetainedBytes+entryBytes+prospectiveIndex+cache.scratchBytes() <= maxBytes {
+		return true
+	}
+
+	// Admitting requires evicting >= 1 resident LRU entry. Walk the minimal
+	// tail victims needed to satisfy both byte cap and slot/node headroom, and
+	// admit only if candFreq strictly exceeds maxVictimFreq.
+	needIndex := cache.indexBytes()
+	if needIndex < minIndex {
+		needIndex = minIndex
+	}
+	remainingEntryBytes := cache.entryRetainedBytes
+	remainingCount := cache.count
+	freedAny := false
+	var maxVictimFreq uint8
+	for h := cache.tail; h != 0; h = cache.nodes[h-1].prev {
+		node := &cache.nodes[h-1]
+		if freq := cache.estimateFreq(node.key); freq > maxVictimFreq {
+			maxVictimFreq = freq
+		}
+		remainingEntryBytes -= node.entryBytes
+		remainingCount--
+		freedAny = true
+		idxBytes := needIndex
+		if remainingCount == 0 && idxBytes > minIndex {
+			idxBytes = minIndex
+		}
+		bytesFit := remainingEntryBytes+entryBytes+idxBytes+cache.scratchBytes() <= maxBytes
+		slotsFit := len(cache.slots) == 0 || (remainingCount+1)*4 <= len(cache.slots)*3
+		nodesFit := freedAny || cache.freeHead != 0 || len(cache.nodes) < cap(cache.nodes)
+		if bytesFit && slotsFit && nodesFit {
+			break
+		}
+	}
+	return candFreq > maxVictimFreq
+}
+
 func (cache *textV2RewriteBlockCache) put(key textV2RewriteBlockKey, decoded textV2RewriteDecodedBlock) (bool, error) {
+	return cache.putWithAdmit(key, decoded, 0, false)
+}
+
+func (cache *textV2RewriteBlockCache) putWithFreq(key textV2RewriteBlockKey, decoded textV2RewriteDecodedBlock, candFreq uint8) (bool, error) {
+	return cache.putWithAdmit(key, decoded, candFreq, true)
+}
+
+func (cache *textV2RewriteBlockCache) putWithAdmit(key textV2RewriteBlockKey, decoded textV2RewriteDecodedBlock, candFreq uint8, checkAdmit bool) (bool, error) {
 	maxBytes := cache.effectiveMaxBytes()
 	entryBytes := textV2RewriteValidityEntriesBytes(decoded.entries)
 
@@ -930,6 +1046,11 @@ func (cache *textV2RewriteBlockCache) put(key textV2RewriteBlockKey, decoded tex
 		if cache.count == 0 && cache.retainedBytes > maxBytes {
 			cache.dropIndex()
 		}
+		return false, nil
+	}
+
+	if checkAdmit && !cache.shouldAdmit(entryBytes, candFreq, maxBytes) {
+		cache.bypasses++
 		return false, nil
 	}
 
@@ -1309,6 +1430,7 @@ func (cache *textV2RewriteBlockCache) normBlockAt(snap *backenddb.Snapshot, cata
 		return nil, 0, false, errMalformedTextStorage("text-v2 invalid norm block start")
 	}
 	key := textV2RewriteBlockKey{kind: textV2RewriteBlockKindNorm, blockStart: blockStart}
+	candFreq := cache.noteAccess(key)
 	if _, h, ok := cache.lookup(key); ok {
 		cache.hits++
 		cache.moveToFrontHandle(h)
@@ -1352,7 +1474,7 @@ func (cache *textV2RewriteBlockCache) normBlockAt(snap *backenddb.Snapshot, cata
 		cache.releaseDecoded(decoded.cowBytes)
 		return nil, 0, false, errMalformedTextStorage("text-v2 norm block key/value mismatch")
 	}
-	cached, err := cache.put(key, decoded)
+	cached, err := cache.putWithFreq(key, decoded, candFreq)
 	if err != nil {
 		cache.releaseDecoded(decoded.cowBytes)
 		return nil, 0, false, err
@@ -1387,6 +1509,7 @@ func (cache *textV2RewriteBlockCache) docMapBlockAt(snap *backenddb.Snapshot, ca
 		return nil, 0, false, errMalformedTextStorage("text-v2 invalid docmap block start")
 	}
 	key := textV2RewriteBlockKey{kind: textV2RewriteBlockKindDocMap, blockStart: blockStart}
+	candFreq := cache.noteAccess(key)
 	if _, h, ok := cache.lookup(key); ok {
 		cache.hits++
 		cache.moveToFrontHandle(h)
@@ -1430,7 +1553,7 @@ func (cache *textV2RewriteBlockCache) docMapBlockAt(snap *backenddb.Snapshot, ca
 		cache.releaseDecoded(decoded.cowBytes)
 		return nil, 0, false, errMalformedTextStorage("text-v2 docmap block key/value mismatch")
 	}
-	cached, err := cache.put(key, decoded)
+	cached, err := cache.putWithFreq(key, decoded, candFreq)
 	if err != nil {
 		cache.releaseDecoded(decoded.cowBytes)
 		return nil, 0, false, err

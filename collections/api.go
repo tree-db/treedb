@@ -925,6 +925,7 @@ type StoredDocumentJSONMaterializer struct {
 	nativeRead          *NativeJSONRead
 	ownsNativeRead      bool
 	nativeReadPooled    bool
+	patchScratchInUse   bool
 	documentFormat      DocumentFormat
 	columnReconstructed bool
 	templateResolver    templateV1Resolver
@@ -1071,7 +1072,9 @@ func (m *StoredDocumentJSONMaterializer) computeRetainedScratchBytesLocked() uin
 func (m *StoredDocumentJSONMaterializer) dropRetainedScratchLocked() {
 	if s := m.patchScratch; s != nil && s != &emptyTemplateV1PatchScratch {
 		m.patchScratch = &emptyTemplateV1PatchScratch
-		releaseTemplateV1PatchScratch(s)
+		if !m.patchScratchInUse {
+			releaseTemplateV1PatchScratch(s)
+		}
 	}
 	m.patchDocBuf = nil
 	m.hashDocBuf = nil
@@ -1520,14 +1523,31 @@ func (m *StoredDocumentJSONMaterializer) patchTemplateV1DocumentLocked(dst, docu
 		scratch = acquireTemplateV1PatchScratch()
 		m.patchScratch = scratch
 	}
+	m.patchScratchInUse = true
 	if dst != nil && byteSlicesAlias(dst, scratch.patchDocBuf) {
 		dst = nil
 	}
 	var patched []byte
 	defer func() {
 		m.nativeResolver.skipOptionalCache = false
+		m.patchScratchInUse = false
 		if skipOptionalCache {
+			if m.patchScratch == scratch {
+				m.patchScratch = &emptyTemplateV1PatchScratch
+			}
+			releaseTemplateV1PatchScratch(scratch)
 			m.dropRetainedScratchLocked()
+			m.syncRetainedScratchBudgetLocked()
+			return
+		}
+		if m.patchScratch != scratch {
+			// Retained scratch was already dropped under COWBudget pressure
+			// during this call (e.g., inside storedTemplateV1ToIngestEnvelopeInto);
+			// return our detached scratch to the pool now after all uses ended.
+			releaseTemplateV1PatchScratch(scratch)
+			if cap(m.patchDocBuf) > templateV1PatchScratchMaxRetainBytes {
+				m.patchDocBuf = nil
+			}
 			m.syncRetainedScratchBudgetLocked()
 			return
 		}

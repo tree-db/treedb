@@ -3828,6 +3828,20 @@ func (s *sqlRCRebaseBatchState) apply(
 	return s.applyInto(id, rowOps, rowNarrow, docBytes, activeMat, activeProj, activeProjPaths, nil)
 }
 
+func (s *sqlRCRebaseBatchState) acquireCommitMat() (*collections.StoredDocumentJSONMaterializer, error) {
+	if s.commitMat == nil {
+		m, err := s.col.NewStoredDocumentJSONMaterializer()
+		if err != nil {
+			return nil, err
+		}
+		s.commitMat = m
+		sqlRCCommitRebaseMaterializerOpens.Add(1)
+		return m, nil
+	}
+	sqlRCCommitRebaseMaterializerReuses.Add(1)
+	return s.commitMat, nil
+}
+
 func (s *sqlRCRebaseBatchState) applyInto(
 	id []byte,
 	rowOps []compiledUpdateOp,
@@ -3838,7 +3852,7 @@ func (s *sqlRCRebaseBatchState) applyInto(
 	activeProjPaths []string,
 	patchSlab *sqlPatchDocSlab,
 ) ([]byte, bool, error) {
-	return s.applyIntoCore(id, rowOps, rowNarrow, docBytes, activeMat, activeProj, activeProjPaths, patchSlab, false)
+	return s.applyIntoCore(id, rowOps, rowNarrow, docBytes, activeMat, activeProj, activeProjPaths, patchSlab, false, false)
 }
 
 func (s *sqlRCRebaseBatchState) applyIntoCore(
@@ -3850,6 +3864,7 @@ func (s *sqlRCRebaseBatchState) applyIntoCore(
 	activeProj *collections.RowFieldProjector,
 	activeProjPaths []string,
 	patchSlab *sqlPatchDocSlab,
+	useLazyCommitMat bool,
 	propagateMatNotFound bool,
 ) ([]byte, bool, error) {
 	var dst []byte
@@ -3862,9 +3877,20 @@ func (s *sqlRCRebaseBatchState) applyIntoCore(
 		chg         bool
 		pErr        error
 	)
-	if propagateMatNotFound && !rowSchemaHasGeneratedCols(s.schema) && len(rowOps) > 0 && !hasDeferredDefaultOps(rowOps) {
-		repl, patchedJSON, chg, pErr = patchDocBytesForTxWithMatProjIntoCore(dst, s.col, s.format, docBytes, nil, false, rowOps, activeMat, activeProj, activeProjPaths, true)
+	if (useLazyCommitMat || propagateMatNotFound) && !rowSchemaHasGeneratedCols(s.schema) && len(rowOps) > 0 && !hasDeferredDefaultOps(rowOps) {
+		var lazyState *sqlRCRebaseBatchState
+		if useLazyCommitMat {
+			lazyState = s
+		}
+		repl, patchedJSON, chg, pErr = patchDocBytesForTxWithMatProjIntoCore(dst, s.col, s.format, docBytes, nil, false, rowOps, activeMat, activeProj, activeProjPaths, lazyState, propagateMatNotFound)
 	} else {
+		if useLazyCommitMat && activeMat == nil && s.format == collections.DocumentFormatTemplateV1 && s.col != nil {
+			m, mErr := s.acquireCommitMat()
+			if mErr != nil {
+				return nil, false, mErr
+			}
+			activeMat = m
+		}
 		repl, patchedJSON, chg, pErr = patchDocBytesWithGeneratedColsMatProjInto(dst, s.rebaseCtx, s.mgr, s.col, s.schema, s.tableName, id, s.format, docBytes, nil, false, rowOps, activeMat, activeProj, activeProjPaths)
 	}
 	if pErr != nil {
@@ -3905,30 +3931,14 @@ func (s *sqlRCRebaseBatchState) applyIntoCore(
 }
 
 func (s *sqlRCRebaseBatchState) applyCommitRebase(idx int, docBytes []byte) ([]byte, bool, error) {
-	var (
-		activeMat     *collections.StoredDocumentJSONMaterializer
-		usedCommitMat bool
-	)
+	var activeMat *collections.StoredDocumentJSONMaterializer
 	if !s.ownStmtMat {
 		activeMat = lookupCachedTxMaterializer(s.tx, s.col)
 		if activeMat != nil {
 			txMaterializerReuseHits.Add(1)
 		}
 	}
-	if activeMat == nil && s.format == collections.DocumentFormatTemplateV1 && s.col != nil {
-		if s.commitMat == nil {
-			m, mErr := s.col.NewStoredDocumentJSONMaterializer()
-			if mErr != nil {
-				return nil, false, mErr
-			}
-			s.commitMat = m
-			sqlRCCommitRebaseMaterializerOpens.Add(1)
-		} else {
-			sqlRCCommitRebaseMaterializerReuses.Add(1)
-		}
-		activeMat = s.commitMat
-		usedCommitMat = true
-	}
+	useLazyCommitMat := activeMat == nil && s.format == collections.DocumentFormatTemplateV1 && s.col != nil
 	id := s.targetIDs[idx]
 	rowOps := s.single
 	if s.perRow != nil {
@@ -3955,8 +3965,8 @@ func (s *sqlRCRebaseBatchState) applyCommitRebase(idx int, docBytes []byte) ([]b
 		activeProjPaths = s.incPaths
 	}
 
-	repl, chg, err := s.applyIntoCore(id, rowOps, rowNarrow, docBytes, activeMat, activeProj, activeProjPaths, &s.commitPatchSlab, usedCommitMat)
-	if err != nil && (activeProj != nil || usedCommitMat) && isTemplateV1NotFoundError(err) {
+	repl, chg, err := s.applyIntoCore(id, rowOps, rowNarrow, docBytes, activeMat, activeProj, activeProjPaths, &s.commitPatchSlab, useLazyCommitMat, useLazyCommitMat)
+	if err != nil && (activeProj != nil || (useLazyCommitMat && s.commitMat != nil)) && isTemplateV1NotFoundError(err) {
 		if activeProj != nil {
 			_ = s.commitProj.Close()
 			s.commitProj = nil
@@ -3970,7 +3980,8 @@ func (s *sqlRCRebaseBatchState) applyCommitRebase(idx int, docBytes []byte) ([]b
 			sqlRCCommitRebaseProjectorRefreshes.Add(1)
 			activeProj = s.commitProj
 		}
-		if usedCommitMat {
+		retryLazy := useLazyCommitMat
+		if useLazyCommitMat && s.commitMat != nil {
 			_ = s.commitMat.Close()
 			s.commitMat = nil
 			sqlRCCommitRebaseMaterializerCloses.Add(1)
@@ -3982,12 +3993,14 @@ func (s *sqlRCRebaseBatchState) applyCommitRebase(idx int, docBytes []byte) ([]b
 			sqlRCCommitRebaseMaterializerOpens.Add(1)
 			sqlRCCommitRebaseMaterializerRefreshes.Add(1)
 			activeMat = s.commitMat
+			retryLazy = false
 		} else if !s.ownStmtMat {
 			if refreshedMat := lookupCachedTxMaterializer(s.tx, s.col); refreshedMat != nil {
 				activeMat = refreshedMat
+				retryLazy = false
 			}
 		}
-		return s.applyIntoCore(id, rowOps, rowNarrow, docBytes, activeMat, activeProj, activeProjPaths, &s.commitPatchSlab, false)
+		return s.applyIntoCore(id, rowOps, rowNarrow, docBytes, activeMat, activeProj, activeProjPaths, &s.commitPatchSlab, retryLazy, false)
 	}
 	return repl, chg, err
 }
@@ -5009,7 +5022,7 @@ func patchDocBytesForTxWithMatProjInto(
 	proj *collections.RowFieldProjector,
 	projPaths []string,
 ) ([]byte, []byte, bool, error) {
-	return patchDocBytesForTxWithMatProjIntoCore(dst, col, format, current, stagedRawJSON, hasStagedRawJSON, ops, mat, proj, projPaths, false)
+	return patchDocBytesForTxWithMatProjIntoCore(dst, col, format, current, stagedRawJSON, hasStagedRawJSON, ops, mat, proj, projPaths, nil, false)
 }
 
 func patchDocBytesForTxWithMatProjIntoCore(
@@ -5023,6 +5036,7 @@ func patchDocBytesForTxWithMatProjIntoCore(
 	mat *collections.StoredDocumentJSONMaterializer,
 	proj *collections.RowFieldProjector,
 	projPaths []string,
+	lazyCommitMat *sqlRCRebaseBatchState,
 	propagateMatNotFound bool,
 ) ([]byte, []byte, bool, error) {
 	switch format {
@@ -5072,7 +5086,13 @@ func patchDocBytesForTxWithMatProjIntoCore(
 			}
 		}()
 		callerProvidedMat := mat != nil
-		if mat == nil {
+		if mat == nil && lazyCommitMat != nil && col != nil {
+			mat, err = lazyCommitMat.acquireCommitMat()
+			if err != nil {
+				return nil, nil, false, err
+			}
+			callerProvidedMat = true
+		} else if mat == nil {
 			mat, err = col.NewStoredDocumentJSONMaterializer()
 			if err != nil {
 				return nil, nil, false, err

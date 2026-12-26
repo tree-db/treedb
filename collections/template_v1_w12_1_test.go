@@ -452,3 +452,181 @@ func TestW12_1_PatchScratchPoolDoesNotBloatTransaction(t *testing.T) {
 		t.Fatal(e)
 	}
 }
+
+func TestW12_1_NestedPatchUnderCOWBudgetPressureNoScratchRace(t *testing.T) {
+	// Regression test for PR #1515 Codex P2: when patching a nested template-v1
+	// document under tight COW budget pressure, storedTemplateV1ToIngestEnvelopeInto
+	// invokes syncRetainedScratchBudgetLocked -> dropRetainedScratchLocked before
+	// patchTemplateV1DocumentLocked's defer finishes. The in-use scratch must stay
+	// owned by the active patch call (never returned to templateV1PatchScratchPool
+	// prematurely) while concurrent materializers acquire/release pooled scratches.
+	owner, mgr, col := openBorrowedScanFixture(t, t.TempDir(), true, 64, DocumentFormatTemplateV1, true)
+	defer func() {
+		_ = mgr.Close()
+		_ = owner.Close()
+	}()
+
+	var enc TemplateV1Encoder
+	nestedEnv, err := enc.EncodeDocumentJSON([]byte(`{"id":1,"val":10,"child_a":{"a":1,"label":"alpha"},"child_b":{"b":2,"label":"beta"}}`))
+	if err != nil {
+		t.Fatalf("EncodeDocumentJSON nested: %v", err)
+	}
+	if _, err := col.Insert([]byte("nested-1"), nestedEnv); err != nil {
+		t.Fatalf("Insert nested-1: %v", err)
+	}
+	flatEnv, err := enc.EncodeDocumentJSON([]byte(`{"id":2,"val":20,"tag":"flat"}`))
+	if err != nil {
+		t.Fatalf("EncodeDocumentJSON flat: %v", err)
+	}
+	if _, err := col.Insert([]byte("flat-1"), flatEnv); err != nil {
+		t.Fatalf("Insert flat-1: %v", err)
+	}
+	if err := owner.Checkpoint(); err != nil {
+		t.Fatalf("Checkpoint: %v", err)
+	}
+	nestedStored, err := col.Get([]byte("nested-1"))
+	if err != nil {
+		t.Fatalf("Get nested-1: %v", err)
+	}
+	flatStored, err := col.Get([]byte("flat-1"))
+	if err != nil {
+		t.Fatalf("Get flat-1: %v", err)
+	}
+
+	// 1. Direct deterministic check: warm templates on a materializer, exhaust
+	// remaining COW budget, and patch a nested document so syncRetainedScratchBudgetLocked
+	// drops scratch mid-call inside storedTemplateV1ToIngestEnvelopeInto.
+	mat, err := col.NewStoredDocumentJSONMaterializer()
+	if err != nil {
+		t.Fatalf("NewStoredDocumentJSONMaterializer: %v", err)
+	}
+	defer func() { _ = mat.Close() }()
+	if _, err := mat.StoredDocumentJSON(nestedStored); err != nil {
+		t.Fatalf("warm StoredDocumentJSON: %v", err)
+	}
+	mat.nativeRead.mu.Lock()
+	alloc := mat.nativeRead.capture.NativeAllocator()
+	mat.nativeRead.mu.Unlock()
+	var drainLeases []interface{ Close() }
+	releaseDrain := func() {
+		for _, l := range drainLeases {
+			l.Close()
+		}
+		drainLeases = nil
+	}
+	defer releaseDrain()
+	for step := uint64(64 << 20); step >= 1; step >>= 1 {
+		for {
+			l, lErr := alloc.AdmitNativeBytes(step)
+			if lErr != nil {
+				break
+			}
+			drainLeases = append(drainLeases, l)
+		}
+	}
+
+	// Open a second independent fixture sharing the same package-level
+	// templateV1PatchScratchPool without sharing owner's drained COW budget so
+	// concurrent goroutines continuously acquire, mutate, and return pooled
+	// scratches while mat patches nestedStored under exhausted COW budget.
+	owner2, mgr2, col2 := openBorrowedScanFixture(t, t.TempDir(), true, 64, DocumentFormatTemplateV1, true)
+	defer func() {
+		_ = mgr2.Close()
+		_ = owner2.Close()
+	}()
+	if _, err := col2.Insert([]byte("flat-2"), flatEnv); err != nil {
+		t.Fatalf("Insert flat-2: %v", err)
+	}
+	if err := owner2.Checkpoint(); err != nil {
+		t.Fatalf("Checkpoint owner2: %v", err)
+	}
+	flatStored2, err := col2.Get([]byte("flat-2"))
+	if err != nil {
+		t.Fatalf("Get flat-2: %v", err)
+	}
+
+	stopCh := make(chan struct{})
+	var poolWG sync.WaitGroup
+	poolErrCh := make(chan error, 4)
+	for g := 0; g < 4; g++ {
+		poolWG.Add(1)
+		go func(id int) {
+			defer poolWG.Done()
+			var dst [256]byte
+			for {
+				select {
+				case <-stopCh:
+					return
+				default:
+				}
+				m, mErr := col2.NewStoredDocumentJSONMaterializer()
+				if mErr != nil {
+					poolErrCh <- mErr
+					return
+				}
+				if _, chg, pErr := m.PatchTemplateV1DocumentInto(dst[:0], flatStored2, []TemplateV1FieldPatch{PatchIncInt64("val", int64(id+1))}); pErr != nil || !chg {
+					_ = m.Close()
+					poolErrCh <- fmt.Errorf("pool worker %d: chg=%v err=%v", id, chg, pErr)
+					return
+				}
+				if cErr := m.Close(); cErr != nil {
+					poolErrCh <- cErr
+					return
+				}
+			}
+		}(g)
+	}
+	_ = flatStored
+
+	for iter := 0; iter < 32; iter++ {
+		// Top-level $inc on a nested document stays on the slotted root fast path
+		// (using cached root/child templates with 0 temp-lease COW allocations) and
+		// enters storedTemplateV1ToIngestEnvelopeInto's nested path, where
+		// syncRetainedScratchBudgetLocked fails under the drained COW budget and
+		// calls dropRetainedScratchLocked() mid-call while patchScratchInUse is true.
+		out, chg, pErr := mat.PatchTemplateV1Document(nestedStored, []TemplateV1FieldPatch{PatchIncInt64("val", int64(iter+1))})
+		if pErr != nil || !chg || len(out) == 0 {
+			close(stopCh)
+			poolWG.Wait()
+			t.Fatalf("nested patch iter %d under tight budget: chg=%v len=%d err=%v", iter, chg, len(out), pErr)
+		}
+		mat.mu.Lock()
+		inUse := mat.patchScratchInUse
+		s := mat.patchScratch
+		mat.mu.Unlock()
+		if inUse {
+			close(stopCh)
+			poolWG.Wait()
+			t.Fatalf("iter %d left patchScratchInUse=true", iter)
+		}
+		if s != &emptyTemplateV1PatchScratch {
+			close(stopCh)
+			poolWG.Wait()
+			t.Fatalf("iter %d expected detached emptyTemplateV1PatchScratch under tight budget", iter)
+		}
+	}
+	close(stopCh)
+	poolWG.Wait()
+	close(poolErrCh)
+	for e := range poolErrCh {
+		t.Fatal(e)
+	}
+
+	releaseDrain()
+	// Verify valid JSON round-trip after pressure is lifted.
+	outAfter, chgAfter, err := mat.PatchTemplateV1Document(nestedStored, []TemplateV1FieldPatch{PatchIncInt64("val", 5)})
+	if err != nil || !chgAfter {
+		t.Fatalf("post-pressure nested patch: chg=%v err=%v", chgAfter, err)
+	}
+	js, err := mat.StoredDocumentJSON(outAfter)
+	if err != nil {
+		t.Fatalf("StoredDocumentJSON(outAfter): %v", err)
+	}
+	var parsed map[string]any
+	if err := json.Unmarshal(js, &parsed); err != nil {
+		t.Fatalf("json.Unmarshal: %v", err)
+	}
+	if parsed["val"] != float64(15) {
+		t.Fatalf("unexpected val after patch: %s", js)
+	}
+}

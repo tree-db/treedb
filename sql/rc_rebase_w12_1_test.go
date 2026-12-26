@@ -293,6 +293,99 @@ func TestW12_1_RCCommitRebaseReusesSingleMaterializer(t *testing.T) {
 		}
 	})
 
+	t.Run("CommitMatNotOpenedOnNullIncNoOp", func(t *testing.T) {
+		// Regression test for PR #1515 autoreview finding: when a concurrent
+		// update sets an incremented field to NULL before commit rebase runs,
+		// filterTemplateV1IncOpsForRawDocWithProj turns the row into a no-op
+		// without eagerly opening a budget-charged commitMat.
+		if _, err := db.ExecContext(ctx, `CREATE TABLE w12_1_null_inc (id BIGINT PRIMARY KEY, val BIGINT, note TEXT)`); err != nil {
+			t.Fatalf("CREATE TABLE w12_1_null_inc: %v", err)
+		}
+		col, err := mgr.OpenCollection("w12_1_null_inc")
+		if err != nil {
+			t.Fatalf("OpenCollection: %v", err)
+		}
+		schema := col.Meta().Options.RowSchema
+		pkCol, _, _ := rowSchemaPKColWithIndex(schema)
+		valCol, _ := rowSchemaColumnByName(schema, "val")
+		id1, err := EncodeRowPrimaryKeyID(pkCol, collections.RowValue{Int64: 1})
+		if err != nil {
+			t.Fatal(err)
+		}
+		id2, err := EncodeRowPrimaryKeyID(pkCol, collections.RowValue{Int64: 2})
+		if err != nil {
+			t.Fatal(err)
+		}
+		nullDoc, err := collections.EncodeTemplateV1Document([]string{"id", "val", "note"}, []any{int64(1), nil, "became-null"})
+		if err != nil {
+			t.Fatalf("EncodeTemplateV1Document(null): %v", err)
+		}
+		liveDoc, err := collections.EncodeTemplateV1Document([]string{"id", "val", "note"}, []any{int64(2), int64(50), "non-null"})
+		if err != nil {
+			t.Fatalf("EncodeTemplateV1Document(live): %v", err)
+		}
+		if _, err := col.Insert(id1, nullDoc); err != nil {
+			t.Fatalf("Insert id1: %v", err)
+		}
+		if _, err := col.Insert(id2, liveDoc); err != nil {
+			t.Fatalf("Insert id2: %v", err)
+		}
+		storedNull, found, err := col.GetInto(id1, nil)
+		if err != nil || !found {
+			t.Fatalf("GetInto id1: found=%v err=%v", found, err)
+		}
+		storedLive, found, err := col.GetInto(id2, nil)
+		if err != nil || !found {
+			t.Fatalf("GetInto id2: found=%v err=%v", found, err)
+		}
+
+		state := &sqlRCRebaseBatchState{
+			rebaseCtx: ctx,
+			mgr:       mgr,
+			col:       col,
+			schema:    schema,
+			tableName: "w12_1_null_inc",
+			targetIDs: [][]byte{id1, id2},
+			single: []compiledUpdateOp{{
+				Path:     "val",
+				Kind:     updateOpInc,
+				DeltaI64: 5,
+				RowCol:   &valCol,
+			}},
+			format:     collections.DocumentFormatTemplateV1,
+			ownStmtMat: true,
+			incPaths:   []string{"val"},
+		}
+		defer state.closeCommitResources()
+
+		opensBefore := sqlRCCommitRebaseMaterializerOpens.Load()
+		repl0, chg0, err := state.applyCommitRebase(0, storedNull)
+		if err != nil || chg0 || repl0 != nil {
+			t.Fatalf("applyCommitRebase(null row) = (len=%d, chg=%v, err=%v), want (0, false, nil)", len(repl0), chg0, err)
+		}
+		if state.commitMat != nil || sqlRCCommitRebaseMaterializerOpens.Load() != opensBefore {
+			t.Fatalf("expected commitMat NOT opened for NULL $inc no-op: commitMat=%v opensDelta=%d",
+				state.commitMat != nil, sqlRCCommitRebaseMaterializerOpens.Load()-opensBefore)
+		}
+
+		// Subsequent non-NULL row opens commitMat lazily once and patches cleanly.
+		repl1, chg1, err := state.applyCommitRebase(1, storedLive)
+		if err != nil || !chg1 || len(repl1) == 0 {
+			t.Fatalf("applyCommitRebase(live row): chg=%v len=%d err=%v", chg1, len(repl1), err)
+		}
+		if state.commitMat == nil || sqlRCCommitRebaseMaterializerOpens.Load()-opensBefore != 1 {
+			t.Fatalf("expected commitMat opened lazily once on non-NULL row: opensDelta=%d",
+				sqlRCCommitRebaseMaterializerOpens.Load()-opensBefore)
+		}
+		nt1, err := extractSchemaTupleFromTxDoc(col, collections.DocumentFormatTemplateV1, repl1, nil, false, id2, schema)
+		if err != nil {
+			t.Fatalf("extractSchemaTupleFromTxDoc: %v", err)
+		}
+		if nt1[1].I64 != 55 {
+			t.Fatalf("rebased id=2 val=%d want 55", nt1[1].I64)
+		}
+	})
+
 	t.Run("SingleRowUpdateDstZeroAliasing", func(t *testing.T) {
 		if _, err := db.ExecContext(ctx, `CREATE TABLE w12_1_single_alias (id BIGINT PRIMARY KEY, val BIGINT NOT NULL CHECK (val >= 0), tag TEXT)`); err != nil {
 			t.Fatalf("CREATE TABLE w12_1_single_alias: %v", err)

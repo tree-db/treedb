@@ -1,6 +1,7 @@
 package sql
 
 import (
+	"fmt"
 	"math"
 	"strings"
 
@@ -15,22 +16,28 @@ const pkLowerHexDigits = "0123456789abcdef"
 // lexicographic bytes.Compare while remaining valid UTF-8 text.
 func encodeOrderedUint64Hex(u uint64) []byte {
 	var buf [16]byte
-	for i := 15; i >= 0; i-- {
-		buf[i] = pkLowerHexDigits[u&0xf]
-		u >>= 4
-	}
-	return buf[:]
+	return encodeOrderedUint64HexInto(&buf, u)
+}
+
+func encodeInt64PKIDInto(buf *[16]byte, v int64) []byte {
+	return encodeOrderedUint64HexInto(buf, uint64(v)^(uint64(1)<<63))
 }
 
 func encodeInt64PKID(v int64) []byte {
-	return encodeOrderedUint64Hex(uint64(v) ^ (uint64(1) << 63))
+	var buf [16]byte
+	return encodeInt64PKIDInto(&buf, v)
+}
+
+func encodeUint64PKIDInto(buf *[16]byte, v uint64) []byte {
+	return encodeOrderedUint64HexInto(buf, v)
 }
 
 func encodeUint64PKID(v uint64) []byte {
-	return encodeOrderedUint64Hex(v)
+	var buf [16]byte
+	return encodeUint64PKIDInto(&buf, v)
 }
 
-func encodeFloat64PKID(f float64) []byte {
+func encodeFloat64PKIDInto(buf *[16]byte, f float64) []byte {
 	if f == 0 {
 		f = 0 // canonicalize -0.0 to +0.0 so SQL-equal zeroes map to one ID
 	}
@@ -40,7 +47,12 @@ func encodeFloat64PKID(f float64) []byte {
 	} else {
 		bits ^= uint64(1) << 63
 	}
-	return encodeOrderedUint64Hex(bits)
+	return encodeOrderedUint64HexInto(buf, bits)
+}
+
+func encodeFloat64PKID(f float64) []byte {
+	var buf [16]byte
+	return encodeFloat64PKIDInto(&buf, f)
 }
 
 // EncodeRowPrimaryKeyID encodes a non-null RowSchema primary key (or declared
@@ -180,20 +192,189 @@ func flipQueryCmpOp(op query.BinaryOp) query.BinaryOp {
 	}
 }
 
+func encodePKQueryValueForPushdownInto(col collections.RowColumnDef, v query.Value, buf *[16]byte) ([]byte, bool) {
+	if v.IsNullOrMissing() {
+		return nil, false
+	}
+	switch col.Type {
+	case collections.RowColInt64:
+		switch v.Kind {
+		case query.KindInt64:
+			return encodeInt64PKIDInto(buf, v.I64), true
+		case query.KindUint64:
+			if v.U64 <= math.MaxInt64 {
+				return encodeInt64PKIDInto(buf, int64(v.U64)), true
+			}
+		}
+		return nil, false
+	case collections.RowColUint64:
+		switch v.Kind {
+		case query.KindUint64:
+			return encodeUint64PKIDInto(buf, v.U64), true
+		case query.KindInt64:
+			if v.I64 >= 0 {
+				return encodeUint64PKIDInto(buf, uint64(v.I64)), true
+			}
+		}
+		return nil, false
+	case collections.RowColFloat64:
+		switch v.Kind {
+		case query.KindFloat64:
+			if math.IsNaN(v.F64) || math.IsInf(v.F64, 0) {
+				return nil, false
+			}
+			return encodeFloat64PKIDInto(buf, v.F64), true
+		case query.KindInt64:
+			f := float64(v.I64)
+			if int64(f) == v.I64 {
+				return encodeFloat64PKIDInto(buf, f), true
+			}
+		case query.KindUint64:
+			f := float64(v.U64)
+			if uint64(f) == v.U64 {
+				return encodeFloat64PKIDInto(buf, f), true
+			}
+		}
+		return nil, false
+	case collections.RowColString:
+		if v.Kind == query.KindString {
+			if isUUIDDeclaredType(col.DeclaredType) {
+				norm, ok := query.NormalizeUUID(v.AsString())
+				if !ok {
+					return nil, false
+				}
+				return []byte(norm), true
+			}
+			return v.Bytes, true
+		}
+		return nil, false
+	case collections.RowColBytes:
+		if v.Kind == query.KindBytes {
+			return v.Bytes, true
+		}
+		return nil, false
+	case collections.RowColBool:
+		if v.Kind == query.KindBool {
+			if v.Bool {
+				return pkBoolTrueBytes, true
+			}
+			return pkBoolFalseBytes, true
+		}
+		return nil, false
+	default:
+		return nil, false
+	}
+}
+
+// extractPointIDPredicateForSchemaInto extracts a single-key equality predicate
+// (WHERE _id = <lit|param> or WHERE <pk_col> = <lit|param>) into caller-owned
+// pkBuf when possible to avoid heap-allocating fixed-width ordered hex IDs.
+// The returned slice may alias pkBuf or params[i].Val.Bytes; callers that retain
+// the slice past pkBuf's lifetime must copy it.
+func extractPointIDPredicateForSchemaInto(
+	where Expr,
+	params []ParamValue,
+	schema *collections.RowSchema,
+	tableName string,
+	tableAlias string,
+	pkBuf *[16]byte,
+) ([]byte, bool, error) {
+	bin, ok := where.(*BinaryExpr)
+	if !ok || bin.Op != query.OpEq {
+		return nil, false, nil
+	}
+	pkCol, hasPK := rowSchemaPrimaryKeyColumn(schema)
+	var (
+		valExpr Expr
+		isPK    bool
+	)
+	if id, ok := bin.Left.(*IdentExpr); ok {
+		if identMatchesColumn(id, "_id", tableName, tableAlias) {
+			valExpr = bin.Right
+		} else if hasPK && identMatchesColumn(id, pkCol.Name, tableName, tableAlias) {
+			valExpr = bin.Right
+			isPK = true
+		} else {
+			return nil, false, nil
+		}
+	} else if id, ok := bin.Right.(*IdentExpr); ok {
+		if identMatchesColumn(id, "_id", tableName, tableAlias) {
+			valExpr = bin.Left
+		} else if hasPK && identMatchesColumn(id, pkCol.Name, tableName, tableAlias) {
+			valExpr = bin.Left
+			isPK = true
+		} else {
+			return nil, false, nil
+		}
+	} else {
+		return nil, false, nil
+	}
+	switch ve := valExpr.(type) {
+	case *LiteralExpr:
+	case *ParamExpr:
+		if ve.Index >= 0 && ve.Index < len(params) && params[ve.Index].IsVec {
+			return nil, false, nil
+		}
+	default:
+		return nil, false, nil
+	}
+	v, err := evalDMLExpr(valExpr, params)
+	if err != nil {
+		return nil, false, err
+	}
+	if isPK {
+		encoded, ok := encodePKQueryValueForPushdownInto(pkCol, v, pkBuf)
+		if !ok {
+			return nil, false, nil
+		}
+		return encoded, true, nil
+	}
+	if v.Kind != query.KindString {
+		return nil, false, nil
+	}
+	if schema != nil {
+		if idCol, ok := rowSchemaColumnByName(schema, "_id"); ok && isUUIDDeclaredType(idCol.DeclaredType) {
+			norm, ok := query.NormalizeUUID(v.AsString())
+			if !ok {
+				return nil, false, &SQLStateError{
+					Code:    sqlStateInvalidTextRepr,
+					Message: fmt.Sprintf("invalid input syntax for type uuid: %q", v.AsString()),
+				}
+			}
+			return []byte(norm), true, nil
+		}
+	}
+	return v.Bytes, true, nil
+}
+
 func matchPKConjunct(e *query.Expr, pkCol collections.RowColumnDef, params []query.Value) (query.BinaryOp, []byte, bool) {
+	var buf [16]byte
+	op, enc, ok := matchPKConjunctInto(e, pkCol, params, &buf)
+	if !ok {
+		return 0, nil, false
+	}
+	if len(enc) > 0 && &enc[0] == &buf[0] {
+		cp := make([]byte, len(enc))
+		copy(cp, enc)
+		enc = cp
+	}
+	return op, enc, true
+}
+
+func matchPKConjunctInto(e *query.Expr, pkCol collections.RowColumnDef, params []query.Value, buf *[16]byte) (query.BinaryOp, []byte, bool) {
 	if e == nil {
 		return 0, nil, false
 	}
 	if e.Kind == query.ExprBinary && isPKRangeOp(e.BinOp) {
 		if e.Left != nil && e.Left.Kind == query.ExprFieldRef && e.Left.Path == pkCol.Name {
 			if v, ok := resolveQueryLitOrParam(e.Right, params); ok {
-				if enc, ok := encodePKQueryValueForSeek(pkCol, v); ok {
+				if enc, ok := encodePKQueryValueForPushdownInto(pkCol, v, buf); ok {
 					return e.BinOp, enc, true
 				}
 			}
 		} else if e.Right != nil && e.Right.Kind == query.ExprFieldRef && e.Right.Path == pkCol.Name {
 			if v, ok := resolveQueryLitOrParam(e.Left, params); ok {
-				if enc, ok := encodePKQueryValueForSeek(pkCol, v); ok {
+				if enc, ok := encodePKQueryValueForPushdownInto(pkCol, v, buf); ok {
 					return flipQueryCmpOp(e.BinOp), enc, true
 				}
 			}
@@ -202,7 +383,7 @@ func matchPKConjunct(e *query.Expr, pkCol collections.RowColumnDef, params []que
 	}
 	// Single-element IN (v) on the PK column is equivalent to pk = v.
 	if e.Kind == query.ExprInList && !e.Negated && e.Child != nil && e.Child.Kind == query.ExprFieldRef && e.Child.Path == pkCol.Name && len(e.List) == 1 {
-		if enc, ok := encodePKQueryValueForSeek(pkCol, e.List[0]); ok {
+		if enc, ok := encodePKQueryValueForPushdownInto(pkCol, e.List[0], buf); ok {
 			return query.OpEq, enc, true
 		}
 	}
@@ -294,6 +475,7 @@ func rewritePlanPrimaryKeyPredicates(plan *query.QueryPlan, meta collections.Col
 	}
 
 	var hasPKEq, hasPKRange bool
+	var pkBuf [16]byte
 	var inspect func(e *query.Expr)
 	inspect = func(e *query.Expr) {
 		if e == nil {
@@ -304,7 +486,7 @@ func rewritePlanPrimaryKeyPredicates(plan *query.QueryPlan, meta collections.Col
 			inspect(e.Right)
 			return
 		}
-		if op, _, matched := matchPKConjunct(e, pkCol, params); matched {
+		if op, _, matched := matchPKConjunctInto(e, pkCol, params, &pkBuf); matched {
 			if op == query.OpEq {
 				hasPKEq = true
 			} else {
@@ -337,7 +519,7 @@ func rewritePlanPrimaryKeyPredicates(plan *query.QueryPlan, meta collections.Col
 			}
 			return query.And(left, right)
 		}
-		if op, enc, matched := matchPKConjunct(e, pkCol, params); matched {
+		if op, enc, matched := matchPKConjunctInto(e, pkCol, params, &pkBuf); matched {
 			return &query.Expr{
 				Kind:  query.ExprBinary,
 				BinOp: op,

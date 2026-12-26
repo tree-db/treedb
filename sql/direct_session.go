@@ -351,7 +351,10 @@ func (s *DirectSession) openDriverRowsCore(ctx context.Context, queryStr string,
 			tplBuf, paramsBuf := s.leaseAutoParamScratch(len(queryStr))
 			if autoStmt, autoParams, autoOK := parseAutoParameterizedWithCache(c.connector.cfg.parseCache, queryStr, tplBuf, paramsBuf); autoOK {
 				undoActive, prevInStmt, undoStart := c.beginAutocommitSessionUndo(ctx)
+				prevPool := c.sessionSettingsCache.poolQueryRows
+				c.sessionSettingsCache.poolQueryRows = true
 				rows, err := c.execQueryASTParams(ctx, autoStmt, autoParams)
+				c.sessionSettingsCache.poolQueryRows = prevPool
 				c.finishAutocommitSessionUndo(undoActive, prevInStmt, undoStart, err)
 				s.releaseAutoParamScratch(tplBuf, autoParams)
 				return rows, err
@@ -365,6 +368,9 @@ func (s *DirectSession) openDriverRowsCore(ctx context.Context, queryStr string,
 		}
 	}
 	undoActive, prevInStmt, undoStart := c.beginAutocommitSessionUndo(ctx)
+	prevPool := c.sessionSettingsCache.poolQueryRows
+	c.sessionSettingsCache.poolQueryRows = true
+	defer c.restorePoolQueryRows(prevPool)
 	var (
 		rows driver.Rows
 		err  error

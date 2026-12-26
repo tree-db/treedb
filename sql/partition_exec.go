@@ -2530,10 +2530,12 @@ func (c *sqlConn) txTableLoader() extendedTableLoader {
 	if c == nil || c.activeTx == nil {
 		return nil
 	}
-	opts := c.connector.cfg.queryOpts
-	return func(loadCtx context.Context, col *collections.Collection, name, alias string, budget *memBudget) (*memTable, error) {
-		return loadCollectionToMemTableInTx(loadCtx, col, c.activeTx, c.stagedTemplateJSON, name, alias, opts, budget)
+	if c.sessionSettingsCache.cachedTxTableLoader == nil {
+		c.sessionSettingsCache.cachedTxTableLoader = func(loadCtx context.Context, col *collections.Collection, name, alias string, budget *memBudget) (*memTable, error) {
+			return loadCollectionToMemTableInTx(loadCtx, col, c.activeTx, c.stagedTemplateJSON, name, alias, c.connector.cfg.queryOpts, budget)
+		}
 	}
+	return c.sessionSettingsCache.cachedTxTableLoader
 }
 
 func drainReturningMemTableRows(r driver.Rows) ([]string, [][]query.Value, error) {

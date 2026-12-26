@@ -253,18 +253,39 @@ func resolveGlobalSortMergeBucketWorkersAndBudget(explicitMemBudget int64, nonEm
 }
 
 func resolveGlobalSortMergeBucketWorkersAndBudgetForSchema(explicitMemBudget int64, nonEmptyBuckets int, cols []ColumnStoreColumn, targetRows int) (int, int64) {
-	var autoTotalBudget int64
+	var rawAutoTotalBudget int64
 	if explicitMemBudget <= 0 {
-		autoTotalBudget = resolveInsertOnlyMergeWindowMemoryBudgetBytes(0)
-		if autoTotalBudget > maxGlobalSortPhase3AutoTotalBudgetBytes {
-			autoTotalBudget = maxGlobalSortPhase3AutoTotalBudgetBytes
-		}
+		rawAutoTotalBudget = resolveInsertOnlyMergeWindowMemoryBudgetBytes(0)
 	}
-	return resolveGlobalSortMergeBucketWorkersAndBudgetWithTargetInputs(
+	return resolveGlobalSortMergeBucketWorkersAndBudgetForSchemaWithInputs(
 		explicitMemBudget,
 		nonEmptyBuckets,
 		runtime.GOMAXPROCS(0),
 		globalSortMergeBucketWorkersOverride,
+		rawAutoTotalBudget,
+		cols,
+		targetRows,
+	)
+}
+
+func resolveGlobalSortMergeBucketWorkersAndBudgetForSchemaWithInputs(
+	explicitMemBudget int64,
+	nonEmptyBuckets int,
+	maxProcs int,
+	workersOverride int,
+	rawAutoTotalBudget int64,
+	cols []ColumnStoreColumn,
+	targetRows int,
+) (int, int64) {
+	autoTotalBudget := rawAutoTotalBudget
+	if explicitMemBudget <= 0 && autoTotalBudget > maxGlobalSortPhase3AutoTotalBudgetBytes {
+		autoTotalBudget = maxGlobalSortPhase3AutoTotalBudgetBytes
+	}
+	return resolveGlobalSortMergeBucketWorkersAndBudgetWithTargetInputs(
+		explicitMemBudget,
+		nonEmptyBuckets,
+		maxProcs,
+		workersOverride,
 		autoTotalBudget,
 		estimateGlobalSortBucketWorkerPeakBytes(cols, targetRows),
 	)
@@ -5783,16 +5804,23 @@ func (s *compactBucketBatchScratch) ensureBoolSlab(n int) []bool {
 	return s.boolSlab
 }
 
-// trimOversized releases high-water string-dictionary scratch slabs that exceed
-// compactBucketStrScratchMaxRetainBytes so wide string columns (e.g. URL/Title)
-// do not stay pinned on the heap across buckets and workers.
+// trimOversized releases high-water string-dictionary scratch slabs whose
+// combined retained byte capacity exceeds compactBucketStrScratchMaxRetainBytes
+// so wide string columns and large-bucket dictionary remap tables do not stay
+// pinned on the heap across buckets and workers.
 func (s *compactBucketBatchScratch) trimOversized() {
 	if s == nil {
 		return
 	}
 	for i := range s.strColScratch {
 		sc := &s.strColScratch[i]
-		if cap(sc.packedBytes) > compactBucketStrScratchMaxRetainBytes {
+		retainedBytes := cap(sc.packedBytes) +
+			cap(sc.packedLens)*4 +
+			cap(sc.sortEntries)*16 +
+			cap(sc.usedCodes)*4 +
+			cap(sc.bucketToFinal)*8 +
+			cap(sc.used)
+		if retainedBytes > compactBucketStrScratchMaxRetainBytes {
 			sc.packedBytes = nil
 			sc.packedLens = nil
 			sc.sortEntries = nil

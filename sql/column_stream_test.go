@@ -8,7 +8,9 @@ import (
 	"fmt"
 	"math"
 	"strconv"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	treedb "treedb.dev"
 	"treedb.dev/collections"
@@ -664,12 +666,17 @@ func TestQueryColumnBatchesWithOptions_ConcurrentEmitAndParallelLimit(t *testing
 	}
 
 	// 1. Parallel LIMIT >= MaxColumnStreamBatchRows with ConcurrentEmit: true.
+	// Verify that emit callbacks genuinely overlap concurrently using a bounded
+	// rendezvous (a regression to serialized emitMu times out and fails cleanly).
 	const limitLarge = 75000
 	var (
-		gotRows  int64
-		badMatch int64
-		seenMu   = make(chan struct{}, 1)
-		seenIDs  = make(map[int64]struct{}, limitLarge)
+		gotRows      int64
+		badMatch     int64
+		seenMu       = make(chan struct{}, 1)
+		seenIDs      = make(map[int64]struct{}, limitLarge)
+		enteredCount atomic.Int32
+		overlapSeen  atomic.Bool
+		secondReady  = make(chan struct{})
 	)
 	err = QueryColumnBatchesWithOptions(
 		ctx,
@@ -678,6 +685,16 @@ func TestQueryColumnBatchesWithOptions_ConcurrentEmitAndParallelLimit(t *testing
 		nil,
 		ColumnStreamOptions{ConcurrentEmit: true, Workers: 4},
 		func(b *ColumnBatch) error {
+			n := enteredCount.Add(1)
+			if n == 1 {
+				select {
+				case <-secondReady:
+					overlapSeen.Store(true)
+				case <-time.After(2 * time.Second):
+				}
+			} else if n == 2 {
+				close(secondReady)
+			}
 			localIDs := make([]int64, b.Rows)
 			var localBad int64
 			for i := 0; i < b.Rows; i++ {
@@ -703,6 +720,9 @@ func TestQueryColumnBatchesWithOptions_ConcurrentEmitAndParallelLimit(t *testing
 	)
 	if err != nil {
 		t.Fatalf("QueryColumnBatchesWithOptions(LIMIT %d): %v", limitLarge, err)
+	}
+	if !overlapSeen.Load() {
+		t.Fatalf("expected ConcurrentEmit callbacks to overlap concurrently across workers")
 	}
 	if badMatch != 0 {
 		t.Fatalf("string fast-path value mismatches = %d, want 0", badMatch)

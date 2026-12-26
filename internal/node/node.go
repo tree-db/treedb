@@ -38,6 +38,8 @@ const (
 	internalLeafLogRefsFlag      uint16 = 0x0080
 	leafEntryRevisionFlag        uint16 = 0x0040
 	internalPrefixCompressedFlag uint16 = 0x8000 // shares bit with leafPrefixCompressedFlag (disjoint by PageType)
+	internalTwigDeltaFlag        uint16 = 0x4000 // shares bit with leafColumnarFlag (disjoint by PageType)
+	internalTwigMetaPageFlag     uint16 = 0x2000 // shares bit with leafPrefixV2Flag (disjoint by PageType)
 	internalCompactChildRefsFlag uint16 = 0x1000 // shares bit with leafPackedValuePtrFlag (disjoint by PageType)
 
 	// NOTE: TreeDB is currently pre-alpha; on-disk formats are not yet stable and
@@ -335,6 +337,96 @@ func (n *Node) InternalLeafLogRefsEnabled() bool {
 	return n.internalLeafLogRefs()
 }
 
+// IsTwigMetaPage reports whether this internal page is a 4096 B TwigMeta or
+// TwigBloom sidecar page.
+func (n *Node) IsTwigMetaPage() bool {
+	if n.ptype != page.PageTypeInternal {
+		return false
+	}
+	return n.rawFlags()&internalTwigMetaPageFlag != 0
+}
+
+// HasInternalTwigMeta reports whether this height-1 outer-leaf twig carries an
+// 8-byte twigMetaPageID footer pointing to a TwigMeta page.
+func (n *Node) HasInternalTwigMeta() bool {
+	if n.ptype != page.PageTypeInternal {
+		return false
+	}
+	flags := n.rawFlags()
+	return flags&internalTwigMetaPageFlag == 0 && flags&internalLeafLogRefsFlag != 0 && flags&internalTwigDeltaFlag != 0
+}
+
+// HasTwigSubtreeDirty reports whether this internal page is either a dirty
+// height-1 twig or a height>=2 ancestor marked as containing dirty twigs.
+func (n *Node) HasTwigSubtreeDirty() bool {
+	if n.ptype != page.PageTypeInternal {
+		return false
+	}
+	flags := n.rawFlags()
+	return flags&internalTwigMetaPageFlag == 0 && flags&internalTwigDeltaFlag != 0
+}
+
+// SetTwigSubtreeDirtyFlag marks a height>=2 internal page (one without
+// internalLeafLogRefsFlag) as containing dirty twigs and updates its checksum.
+// On height-1 twigs or non-internal pages it is a no-op.
+func SetTwigSubtreeDirtyFlag(data []byte) {
+	if len(data) != page.PageSize {
+		return
+	}
+	flags := getUint16At(data, 12)
+	if page.PageType(flags&pageTypeMask) != page.PageTypeInternal {
+		return
+	}
+	if flags&(internalTwigMetaPageFlag|internalLeafLogRefsFlag) != 0 {
+		return
+	}
+	if flags&internalTwigDeltaFlag != 0 {
+		return
+	}
+	putUint16At(data, 12, flags|internalTwigDeltaFlag)
+	page.UpdateChecksum(data)
+}
+
+// ClearTwigSubtreeDirtyFlag clears the subtree-dirty hint on a height>=2
+// internal page and updates its checksum.
+func ClearTwigSubtreeDirtyFlag(data []byte) {
+	if len(data) != page.PageSize {
+		return
+	}
+	flags := getUint16At(data, 12)
+	if page.PageType(flags&pageTypeMask) != page.PageTypeInternal {
+		return
+	}
+	if flags&(internalTwigMetaPageFlag|internalLeafLogRefsFlag) != 0 {
+		return
+	}
+	if flags&internalTwigDeltaFlag == 0 {
+		return
+	}
+	putUint16At(data, 12, flags&^internalTwigDeltaFlag)
+	page.UpdateChecksum(data)
+}
+
+// InternalTwigMetaPageID returns the 8-byte TwigMeta page ID attached to a
+// dirty height-1 internal twig, or 0 if this node does not carry a TwigMeta.
+func (n *Node) InternalTwigMetaPageID() uint64 {
+	if !n.HasInternalTwigMeta() {
+		return 0
+	}
+	if n.internalPrefixCompressed() {
+		off := len(n.data) - internalPrefixFooterTailSize - 8
+		if off < NodeHeaderSize {
+			return 0
+		}
+		return getUint64LEAt(n.data, off)
+	}
+	off := len(n.data) - 8
+	if off < NodeHeaderSize {
+		return 0
+	}
+	return getUint64LEAt(n.data, off)
+}
+
 // InternalBaseDeltaEnabled reports whether this internal node uses base-delta
 // key encoding. When true, GetInternalEntryView keys are scratch-backed and
 // callers that retain keys must copy them.
@@ -572,6 +664,9 @@ func (n *Node) liveByteBounds() (dirEnd, heapStart int, ok bool) {
 		}
 	}
 	heapStart = int(page.PageSize)
+	if n.Type() == page.PageTypeInternal && n.HasInternalTwigMeta() {
+		heapStart = len(n.data) - 8
+	}
 	if count == 0 {
 		return dirEnd, heapStart, true
 	}

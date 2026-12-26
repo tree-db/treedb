@@ -1,8 +1,8 @@
 /-
   TreeDB Lean 4 Persistent NDJSON Oracle Server (`treedb-lean-oracle`)
   ====================================================================
-  Reads NDJSON request lines from stdin, dispatches to the 6 domain handlers
-  (or built-in `"ping"`), flushes one JSON response line per request to stdout,
+  Reads NDJSON request lines from stdin, dispatches to the 8 domain handlers
+  (plus built-in `"ping"`), flushes one JSON response line per request to stdout,
   and exits 0 on clean EOF.
 -/
 
@@ -44,6 +44,7 @@ private def dispatchDomain (domain op : String) (payload : Json) : Except String
   | "cache_snapshot" => Contracts.handleOracle op payload
   | "crash_protocol" => CrashProtocol.handleOracle op payload
   | "compaction_liveness" => CompactionLiveness.handleOracle op payload
+  | "twig_frontiers" => TwigFrontiers.handleOracle op payload
   | _ => .error s!"unknown domain: {domain}"
 
 private def handleLine (line : String) : String :=

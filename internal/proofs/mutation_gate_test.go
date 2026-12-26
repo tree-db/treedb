@@ -2159,26 +2159,38 @@ func buildAll14MutationGateCases() []mutationGateCase {
 				return mgEvalCompactionTrace(in, true)
 			},
 		},
+		{
+			Name:       "twig-newer-batch-appended-below-occupied-minor-run",
+			Domain:     twigFrontiersDomain,
+			Op:         "run_trace",
+			VectorName: "trace_chronological_minor_slots_and_shadow_precedence",
+			EvalClean: func(_ testing.TB, in json.RawMessage) (json.RawMessage, error) {
+				return tfEvalTrace(in, tfMutNone)
+			},
+			EvalMutant: func(_ testing.TB, in json.RawMessage) (json.RawMessage, error) {
+				return tfEvalTrace(in, tfMutAppendBelowOccupiedMinorRun)
+			},
+		},
 	}
 }
 
-// TestMutationSuiteKillsAll13Defects is the consolidated FV-10 (#246) + #372
-// adversarial gate proving 14/14 deliberate domain regressions across all 7
-// formal proof domains are deterministically detected against both the live
-// Lean oracle (TREEDB_REQUIRE_LEAN_ORACLE=1) and committed Lean golden vectors
-// (zero-Lean). The exact test function name is preserved for nightly workflow
-// regex compatibility until nightly labels are updated.
+// TestMutationSuiteKillsAll13Defects is the consolidated FV-10 (#246) + #372 +
+// #1446 adversarial gate proving 15/15 deliberate domain regressions across all
+// 8 theorem-bearing formal proof domains are deterministically detected against
+// both the live Lean oracle (TREEDB_REQUIRE_LEAN_ORACLE=1) and committed Lean
+// golden vectors (zero-Lean). The exact test function name is preserved for
+// nightly workflow regex compatibility until nightly labels are updated.
 func TestMutationSuiteKillsAll13Defects(t *testing.T) {
 	t.Cleanup(func() { mgVerifyNoLeaks(t) })
 	client := proofs.OpenOracle(t)
 
 	cases := buildAll14MutationGateCases()
-	if len(cases) != 14 {
-		t.Fatalf("expected exactly 14 mandatory domain mutants, got %d", len(cases))
+	if len(cases) != 15 {
+		t.Fatalf("expected exactly 15 mandatory domain mutants, got %d", len(cases))
 	}
 
 	if err := runMutationGate(t, client, cases); err != nil {
-		t.Fatalf("14-mutant adversarial gate failed: %v", err)
+		t.Fatalf("15-mutant adversarial gate failed: %v", err)
 	}
 
 	// Companion sub-defect checks:
@@ -2260,6 +2272,18 @@ func TestMutationSuiteKillsAll13Defects(t *testing.T) {
 				return mgEvalCompactionDecideStaleAudit(in, true)
 			},
 		},
+		{
+			Name:       "twig-find-child-range-off-by-one",
+			Domain:     twigFrontiersDomain,
+			Op:         "find_child_range",
+			VectorName: "find_child_range_overlapping_multi_page_single_child",
+			EvalClean: func(_ testing.TB, in json.RawMessage) (json.RawMessage, error) {
+				return tfEvalFindChildRange(in, tfMutNone)
+			},
+			EvalMutant: func(_ testing.TB, in json.RawMessage) (json.RawMessage, error) {
+				return tfEvalFindChildRange(in, tfMutFindChildRangeOffByOne)
+			},
+		},
 	}
 	if err := runMutationGate(t, client, companionCases); err != nil {
 		t.Fatalf("companion sub-defect mutation gate failed: %v", err)
@@ -2287,7 +2311,7 @@ func TestMutationSuiteKillsAll13Defects(t *testing.T) {
 		t.Fatal("missing golden vector evidence_durable_ordinary_ack for CrashProtocol positive control")
 	}
 
-	t.Logf("killed 14/14 mandatory domain mutants (+ %d companion sub-defects; live_lean=%t)", len(companionCases), client != nil)
+	t.Logf("killed 15/15 mandatory domain mutants (+ %d companion sub-defects; live_lean=%t)", len(companionCases), client != nil)
 }
 
 // TestMutationGateDetectsUncaughtMutant is the RED-to-GREEN meta-control proving

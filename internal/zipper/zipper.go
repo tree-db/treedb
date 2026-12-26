@@ -276,6 +276,8 @@ type Zipper struct {
 	outputPageLimit *outputPageLimiter
 
 	outerLeavesInValueLog bool
+	twigLogEnabled        bool
+	twigMetaCache         *node.TwigMetaCache
 	leafPageLog           LeafPageLog
 	leafPageReader        LeafPageReader
 	leafRefCacheMu        sync.RWMutex
@@ -1545,15 +1547,19 @@ func (z *Zipper) CloneWithAllocator(a PageAllocator) *Zipper {
 // build an overlay tree without allocating in the live index pager.
 func (z *Zipper) CloneWithPagerAllocator(p *pager.Pager, a PageAllocator) *Zipper {
 	arena := z.primaryArena
+	twigCache := z.twigMetaCache
 	if p != z.pager {
-		// Private/replacement DATA pagers do not acquire the live arena merely
-		// by inheriting encoding preferences. Their owner attaches one explicitly.
+		// Private/replacement DATA pagers do not acquire the live arena or
+		// live TwigMetaCache merely by inheriting encoding preferences.
 		arena = nil
+		twigCache = nil
 	}
 	return &Zipper{
 		pager:                          p,
 		allocator:                      a,
 		outerLeavesInValueLog:          z.outerLeavesInValueLog,
+		twigLogEnabled:                 z.twigLogEnabled,
+		twigMetaCache:                  twigCache,
 		leafPageLog:                    z.leafPageLog,
 		leafPageReader:                 z.leafPageReader,
 		leafReserveBytes:               z.leafReserveBytes,
@@ -1632,6 +1638,43 @@ func (z *Zipper) SetOuterLeavesInValueLog(enabled bool) {
 		// incompatible with base-delta child ID encodings.
 		z.indexInternalBaseDelta = false
 	}
+}
+
+// SetTwigLogEnabled enables or disables the adaptive height-1 Twig-Log write
+// path for split leaf_vlog trees.
+func (z *Zipper) SetTwigLogEnabled(enabled bool) {
+	z.twigLogEnabled = enabled
+}
+
+// TwigLogEnabled reports whether the height-1 Twig-Log write path is enabled.
+func (z *Zipper) TwigLogEnabled() bool {
+	return z != nil && z.twigLogEnabled
+}
+
+// SetTwigMetaCache attaches the bounded pinned [TwigMeta, TwigBloom] cache for
+// this zipper's pager generation.
+func (z *Zipper) SetTwigMetaCache(c *node.TwigMetaCache) {
+	if z == nil {
+		return
+	}
+	z.twigMetaCache = c
+}
+
+// InvalidateTwigMetaCache removes metaPageID from z's pinned TwigMeta cache
+// when maintenance paths overwrite or retire a TwigMeta page directly.
+func (z *Zipper) InvalidateTwigMetaCache(metaPageID uint64) {
+	if z == nil || z.twigMetaCache == nil || metaPageID == 0 {
+		return
+	}
+	z.twigMetaCache.Delete(metaPageID)
+}
+
+// TwigMetaCache returns the attached pinned [TwigMeta, TwigBloom] cache, if any.
+func (z *Zipper) TwigMetaCache() *node.TwigMetaCache {
+	if z == nil {
+		return nil
+	}
+	return z.twigMetaCache
 }
 
 func (z *Zipper) SetLeafPageLog(log LeafPageLog) {
@@ -2085,6 +2128,7 @@ type applyRunConfig struct {
 	unchangedPrimaryBase        *unchangedPrimaryBaseEvidence
 	eagerMalformedInternalCheck bool
 	writeDepth                  uint16
+	twigDirtyCreated            *atomic.Bool
 }
 
 // Apply applies the batch to the tree rooted at rootID.
@@ -2109,14 +2153,21 @@ func (z *Zipper) applyWithConfig(rootID uint64, b *batch.Batch, cfg applyRunConf
 		return rootID, nil, metrics, nil
 	}
 	metrics.ZipperApplyOps = len(ops) + len(ranges)
+	oldRootWasTwigDirty := false
 	if !cfg.materializedBase && rootID != 0 {
 		rootImage, readErr := z.pager.Get(rootID)
 		if readErr != nil {
 			return 0, nil, metrics, readErr
 		}
-		if z.primaryDirectory || node.NewNode(rootImage).Type() == page.PageTypePrimaryDirectory {
+		rootView := node.NewNode(rootImage)
+		if z.primaryDirectory || rootView.Type() == page.PageTypePrimaryDirectory {
 			return z.applyPrimaryDirectory(rootID, ops, ranges, cfg)
 		}
+		oldRootWasTwigDirty = rootView.HasTwigSubtreeDirty()
+	}
+	var twigDirtyFlag atomic.Bool
+	if cfg.twigDirtyCreated == nil {
+		cfg.twigDirtyCreated = &twigDirtyFlag
 	}
 
 	scratch := z.acquireApplyScratch()
@@ -2205,8 +2256,13 @@ func (z *Zipper) applyWithConfig(rootID uint64, b *batch.Batch, cfg applyRunConf
 		for {
 			// If we only have 1 node left, that is our new root.
 			if len(currentLevelNodes) == 1 {
-				rootID, err := z.ensureRootPage(currentLevelNodes[0].Key, currentLevelNodes[0].Ref, &metrics)
-				return rootID, retired, metrics, err
+				newRoot, err := z.ensureRootPage(currentLevelNodes[0].Key, currentLevelNodes[0].Ref, &metrics)
+				if err == nil && newRoot != 0 && newRoot != rootID && (oldRootWasTwigDirty || cfg.twigDirtyCreated.Load()) {
+					if rootBuf, gErr := z.pager.GetForWrite(newRoot); gErr == nil {
+						node.SetTwigSubtreeDirtyFlag(rootBuf)
+					}
+				}
+				return newRoot, retired, metrics, err
 			}
 			metrics.ZipperRootSplitLevels++
 
@@ -2311,6 +2367,11 @@ func (z *Zipper) applyWithConfig(rootID uint64, b *batch.Batch, cfg applyRunConf
 	finalRootID, err := z.ensureRootPage([]byte{}, newRootRef, &metrics)
 	if err != nil {
 		return 0, nil, metrics, err
+	}
+	if finalRootID != 0 && finalRootID != rootID && (oldRootWasTwigDirty || cfg.twigDirtyCreated.Load()) {
+		if rootBuf, gErr := z.pager.GetForWrite(finalRootID); gErr == nil {
+			node.SetTwigSubtreeDirtyFlag(rootBuf)
+		}
 	}
 	return finalRootID, retired, metrics, nil
 }
@@ -2977,6 +3038,20 @@ func (z *Zipper) writeRecursiveLoaded(ref page.ChildRef, oldNode node.Node, oldF
 		newData, err := z.pager.GetForWrite(newPageID)
 		if err != nil {
 			return page.ChildRef{}, nil, err
+		}
+		if oldNode.InternalLeafLogRefsEnabled() && !oldNode.IsTwigMetaPage() && (z.twigLogEnabled || oldNode.HasInternalTwigMeta()) {
+			handled, nr, splits, twigErr := z.tryHandleHeight1Twig(&oldNode, newData, newPageID, ops, ranges, maintenance, budget, metrics, retired, low, high, scratch, cfg)
+			if twigErr != nil {
+				if errors.Is(twigErr, errMalformedEmptyInternalKeyRetry) {
+					return page.ChildRef{}, nil, twigErr
+				}
+				return page.ChildRef{}, nil, fmt.Errorf("zipper: twig internal ref=%+v new_page=%d count=%d ops=%d low_len=%d high_len=%d: %w", ref, newPageID, oldNode.Count(), len(ops), len(low), len(high), twigErr)
+			}
+			if handled {
+				metrics.IndexWriteBytes += page.PageSize
+				recordZipperInternalPageWrite(metrics)
+				return nr, splits, nil
+			}
 		}
 		builder := z.newPooledBuilderForType(newData, page.PageTypeInternal, ops)
 		defer releasePooledBuilder(builder)
@@ -5172,7 +5247,7 @@ func (z *Zipper) coalesceInternalChildren(entries []internalEntry, budget *maint
 		}
 		n := node.NewNode(data)
 		recordZipperNodeLoad(metrics, ref, *n, zipperNodeLoadPager)
-		if n.Type() != page.PageTypeInternal {
+		if n.Type() != page.PageTypeInternal || n.IsTwigMetaPage() || n.HasInternalTwigMeta() {
 			return nil, false, nil
 		}
 		return n, true, nil

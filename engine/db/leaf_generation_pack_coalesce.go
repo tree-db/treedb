@@ -795,6 +795,9 @@ var (
 // Any internal node containing ChildRefPage children returns handled=false.
 func (c *leafRefRewriteCtx) planHeight1InternalCoalescing(n *node.Node, allowRecursiveChildren bool, pendingEmits *[]coalescedLeafEmit) (*prepackedHeight1Node, bool, error) {
 	_ = allowRecursiveChildren
+	if n == nil || n.IsTwigMetaPage() || n.HasInternalTwigMeta() {
+		return nil, false, nil
+	}
 	count := n.Count()
 	if count == 0 {
 		return nil, false, nil
@@ -1554,6 +1557,9 @@ func (c *leafRefRewriteCtx) prepackCoalesceRootsStream(rootIDs []uint64) error {
 			base, _ := directory.Base()
 			return walk(base.Ref.Page)
 		case page.PageTypeInternal:
+			if n.IsTwigMetaPage() || n.HasInternalTwigMeta() {
+				return nil
+			}
 			count := n.Count()
 			if count == 0 {
 				return nil

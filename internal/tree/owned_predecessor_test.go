@@ -117,3 +117,97 @@ func TestOwnedPredecessorExternalLeafBorrowedBuffer(t *testing.T) {
 		t.Fatal("global reader used")
 	}
 }
+
+func TestOwnedPredecessorDirtyTwigHeight1AndHeight2(t *testing.T) {
+	for _, height2 := range []bool{false, true} {
+		name := "height1"
+		if height2 {
+			name = "height2"
+		}
+		t.Run(name, func(t *testing.T) {
+			tr, readLeaf, reader, cleanup := buildDirtyTwigFixture(t, height2)
+			defer cleanup()
+
+			var keyBuf, leafBuf [page.PageSize]byte
+			var scratch OwnedSuccessorScratch
+
+			// Unowned buffer and nil reader MUST fail closed with ErrOwnedIteratorLeafReader.
+			unowned := make([]byte, page.PageSize)
+			for _, badRead := range []func(page.LeafLogPtr, []byte) ([]byte, error){
+				nil,
+				func(ptr page.LeafLogPtr, _ []byte) ([]byte, error) {
+					copy(unowned, reader.values[ptr.ValuePtr()])
+					return unowned, nil
+				},
+			} {
+				if _, _, err := tr.SeekLTWithFixedScratch(nil, nil, keyBuf[:], leafBuf[:], &scratch, badRead); err != ErrOwnedIteratorLeafReader {
+					t.Fatalf("unowned read accepted: got %v want ErrOwnedIteratorLeafReader", err)
+				}
+			}
+
+			type wantEntry struct {
+				key string
+				val string
+				del bool
+			}
+			expectedAsc := []wantEntry{
+				{key: "b00", val: "r0-00"},
+				{key: "b02", val: "base-02"},
+				{key: "b05", del: true},
+				{key: "b07", val: "r2-07"},
+				{key: "b10", val: "r3-10"},
+				{key: "b15", val: "base-15"},
+				{key: "b18", val: "r0-18"},
+			}
+			if height2 {
+				expectedAsc = append(expectedAsc,
+					wantEntry{key: "c02", val: "r1-c02"},
+					wantEntry{key: "c05", del: true},
+					wantEntry{key: "c10", val: "base-c10"},
+					wantEntry{key: "c12", val: "r1-c12"},
+				)
+			}
+
+			// Walk full domain in reverse via repeated SeekLTWithFixedScratch.
+			var curEnd []byte
+			for i := len(expectedAsc) - 1; i >= 0; i-- {
+				want := expectedAsc[i]
+				got, ok, err := tr.SeekLTWithFixedScratch(nil, curEnd, keyBuf[:], leafBuf[:], &scratch, readLeaf)
+				if err != nil || !ok {
+					t.Fatalf("rev step %d end=%q: found=%v err=%v", i, curEnd, ok, err)
+				}
+				if string(got.Key) != want.key {
+					t.Fatalf("rev step %d end=%q: key=%q want %q", i, curEnd, got.Key, want.key)
+				}
+				isDel := got.Flags&node.FlagTombstone != 0
+				if isDel != want.del {
+					t.Fatalf("rev step %d key=%q: del=%v want %v", i, got.Key, isDel, want.del)
+				}
+				if !want.del && string(got.Value) != want.val {
+					t.Fatalf("rev step %d key=%q: val=%q want %q", i, got.Key, got.Value, want.val)
+				}
+				curEnd = append([]byte(nil), got.Key...)
+			}
+			if got, ok, err := tr.SeekLTWithFixedScratch(nil, curEnd, keyBuf[:], leafBuf[:], &scratch, readLeaf); err != nil || ok {
+				t.Fatalf("before first end=%q: got=%+v ok=%v err=%v", curEnd, got, ok, err)
+			}
+
+			// Inclusive lower-bound start checks + sibling climb from twig1 to twig0.
+			if got, ok, err := tr.SeekLTWithFixedScratch([]byte("b08"), []byte("b10"), keyBuf[:], leafBuf[:], &scratch, readLeaf); err != nil || ok {
+				t.Fatalf("[b08,b10): got=%+v ok=%v err=%v", got, ok, err)
+			}
+			if got, ok, err := tr.SeekLTWithFixedScratch([]byte("b05"), []byte("b06"), keyBuf[:], leafBuf[:], &scratch, readLeaf); err != nil || !ok || string(got.Key) != "b05" || got.Flags&node.FlagTombstone == 0 {
+				t.Fatalf("[b05,b06): got=%+v ok=%v err=%v want tombstone b05", got, ok, err)
+			}
+			if height2 {
+				// Before first key of twig1 (c02), climbs back to twig0's delta-only key b18!
+				if got, ok, err := tr.SeekLTWithFixedScratch([]byte("b17"), []byte("c02"), keyBuf[:], leafBuf[:], &scratch, readLeaf); err != nil || !ok || string(got.Key) != "b18" || string(got.Value) != "r0-18" {
+					t.Fatalf("[b17,c02): got=%+v ok=%v err=%v want b18/r0-18", got, ok, err)
+				}
+			}
+			if reader.readUnsafeCalls != 0 {
+				t.Fatalf("global valueReader.ReadUnsafe called %d times, want 0", reader.readUnsafeCalls)
+			}
+		})
+	}
+}

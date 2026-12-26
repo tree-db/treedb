@@ -29,15 +29,33 @@ type ownedPrimaryProjectionStorage struct {
 	deltaLeaf [page.PageSize]byte
 }
 
+// Dirty-twig roots need bounded 5-way merge buffers (4 delta runs + base leaf)
+// and fixed per-source key scratch inside the same single admitted allocation.
+type ownedTwigProjectionStorage struct {
+	ownedProjectionStorage
+	twig        twigMergeState
+	twigSeekKey [page.PageSize]byte
+	twigKeys    [twigMergeSourceCount][page.PageSize]byte
+}
+
+type ownedTwigPrimaryProjectionStorage struct {
+	ownedPrimaryProjectionStorage
+	twig        twigMergeState
+	twigSeekKey [page.PageSize]byte
+	twigKeys    [twigMergeSourceCount][page.PageSize]byte
+}
+
 // OwnedPointerProjectionWorkspace belongs to one preadmitted operation. It
 // retains only layouts actually encountered; ordinary roots keep compact backing.
 // It is not concurrency safe: the caller serializes lending and Reset, and must
 // close the previous iterator before Reset or releasing its original allowance.
 // No borrowed entry remains valid after Close/Reset.
 type OwnedPointerProjectionWorkspace struct {
-	ordinary *ownedProjectionStorage
-	primary  *ownedPrimaryProjectionStorage
-	inUse    bool
+	ordinary    *ownedProjectionStorage
+	primary     *ownedPrimaryProjectionStorage
+	twig        *ownedTwigProjectionStorage
+	twigPrimary *ownedTwigPrimaryProjectionStorage
+	inUse       bool
 }
 
 var ErrOwnedProjectionWorkspaceBusy = errors.New("tree: owned projection workspace is in use")
@@ -56,6 +74,17 @@ func (s *OwnedPointerProjectionWorkspace) Reset() {
 		s.primary.iterator = Iterator{}
 		s.primary.primary = primaryIterator{}
 		clear(s.primary.stack[:])
+	}
+	if s.twig != nil {
+		s.twig.iterator = Iterator{}
+		clear(s.twig.stack[:])
+		s.twig.twig.reset()
+	}
+	if s.twigPrimary != nil {
+		s.twigPrimary.iterator = Iterator{}
+		s.twigPrimary.primary = primaryIterator{}
+		clear(s.twigPrimary.stack[:])
+		s.twigPrimary.twig.reset()
 	}
 	s.inUse = false
 }
@@ -77,7 +106,7 @@ func (t *Tree) OwnedPointerProjectionIteratorWithWorkspace(start, end []byte, re
 // reservation and exact tree/root owner until Close. Domain bytes are borrowed.
 // Ordinary roots retain that same conservative maximum admission promise.
 func OwnedPointerProjectionAllocationSize() uint64 {
-	return uint64(unsafe.Sizeof(ownedPrimaryProjectionStorage{}))
+	return uint64(unsafe.Sizeof(ownedTwigPrimaryProjectionStorage{}))
 }
 
 // OwnedPointerProjectionIterator exposes entry metadata without value decoding,
@@ -105,7 +134,32 @@ func (t *Tree) ownedPointerProjectionIteratorStorage(start, end []byte, readLeaf
 	var root node.Node
 	rootErr := t.loadNodeViewWithLoadKindInto(&root, t.rootPageID, true, true)
 	isPrimary := rootErr == nil && root.Type() == page.PageTypePrimaryDirectory
-	if workspace != nil && ((isPrimary && workspace.primary == nil) || (!isPrimary && workspace.ordinary == nil)) {
+	hasTwig := false
+	if rootErr == nil {
+		if !isPrimary {
+			hasTwig = root.HasInternalTwigMeta() || root.HasTwigSubtreeDirty()
+		} else if dir, dErr := node.DecodePrimaryDirectory(root.Data()); dErr == nil {
+			base, _ := dir.Base()
+			var baseNode node.Node
+			if bErr := t.loadChildRefViewInto(&baseNode, base.Ref, true, true); bErr == nil {
+				hasTwig = baseNode.HasInternalTwigMeta() || baseNode.HasTwigSubtreeDirty()
+			}
+		}
+	}
+	needLayout := false
+	if workspace != nil {
+		switch {
+		case isPrimary && hasTwig:
+			needLayout = workspace.twigPrimary == nil
+		case isPrimary:
+			needLayout = workspace.primary == nil
+		case hasTwig:
+			needLayout = workspace.twig == nil
+		default:
+			needLayout = workspace.ordinary == nil
+		}
+	}
+	if needLayout {
 		if admitStorage == nil {
 			return nil, ErrOwnedProjectionWorkspaceAdmission
 		}
@@ -116,7 +170,22 @@ func (t *Tree) ownedPointerProjectionIteratorStorage(start, end []byte, readLeaf
 	var storage *ownedProjectionStorage
 	var primary *primaryIterator
 	var deltaLeaf []byte
-	if isPrimary {
+	var ownedTwig *twigMergeState
+	switch {
+	case isPrimary && hasTwig:
+		var owner *ownedTwigPrimaryProjectionStorage
+		if workspace != nil {
+			owner = workspace.twigPrimary
+		}
+		if owner == nil {
+			owner = new(ownedTwigPrimaryProjectionStorage)
+			if workspace != nil {
+				workspace.twigPrimary = owner
+			}
+		}
+		owner.twig.initFixedScratch(owner.twigSeekKey[:], &owner.twigKeys)
+		storage, primary, deltaLeaf, ownedTwig = &owner.ownedProjectionStorage, &owner.primary, owner.deltaLeaf[:], &owner.twig
+	case isPrimary:
 		var owner *ownedPrimaryProjectionStorage
 		if workspace != nil {
 			owner = workspace.primary
@@ -128,7 +197,20 @@ func (t *Tree) ownedPointerProjectionIteratorStorage(start, end []byte, readLeaf
 			}
 		}
 		storage, primary, deltaLeaf = &owner.ownedProjectionStorage, &owner.primary, owner.deltaLeaf[:]
-	} else {
+	case hasTwig:
+		var owner *ownedTwigProjectionStorage
+		if workspace != nil {
+			owner = workspace.twig
+		}
+		if owner == nil {
+			owner = new(ownedTwigProjectionStorage)
+			if workspace != nil {
+				workspace.twig = owner
+			}
+		}
+		owner.twig.initFixedScratch(owner.twigSeekKey[:], &owner.twigKeys)
+		storage, ownedTwig = &owner.ownedProjectionStorage, &owner.twig
+	default:
 		if workspace != nil {
 			storage = workspace.ordinary
 		}
@@ -143,7 +225,7 @@ func (t *Tree) ownedPointerProjectionIteratorStorage(start, end []byte, readLeaf
 		workspace.inUse = true
 	}
 	it := &storage.iterator
-	t.initOwnedProjectionIterator(it, start, end, readLeaf, reverse, storage.nodeKey[:], storage.stack[:], storage.combinedKey[:], storage.leaf[:])
+	t.initOwnedProjectionIterator(it, start, end, readLeaf, reverse, storage.nodeKey[:], storage.stack[:], storage.combinedKey[:], storage.leaf[:], ownedTwig)
 	if rootErr != nil {
 		it.err = rootErr
 		return it, nil
@@ -163,13 +245,13 @@ func (t *Tree) ownedPointerProjectionIteratorStorage(start, end []byte, readLeaf
 	return it, nil
 }
 
-func (t *Tree) initOwnedProjectionIterator(it *Iterator, start, end []byte, readLeaf func(page.LeafLogPtr, []byte) ([]byte, error), reverse bool, nodeKey []byte, stack []CursorItem, combinedKey, leaf []byte) {
+func (t *Tree) initOwnedProjectionIterator(it *Iterator, start, end []byte, readLeaf func(page.LeafLogPtr, []byte) ([]byte, error), reverse bool, nodeKey []byte, stack []CursorItem, combinedKey, leaf []byte, ownedTwig *twigMergeState) {
 	*it = Iterator{
 		tree: t, start: start, end: end, owned: true, reverse: reverse,
 		mode: IteratorModePointerProjection, includeTombstones: true,
 		emptyDomain:    start != nil && end != nil && compareTreeKey(start, end) >= 0,
 		verifyAlways:   t.pager != nil && t.pager.VerifyOnRead(),
-		nodeKeyScratch: nodeKey, ownedStack: stack,
+		nodeKeyScratch: nodeKey, ownedStack: stack, ownedTwig: ownedTwig,
 		leafRefScratch: leaf[:0], boundedLeafReader: readLeaf,
 		leafEndBound: -1,
 	}

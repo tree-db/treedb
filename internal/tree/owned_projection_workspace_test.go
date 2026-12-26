@@ -2,6 +2,7 @@ package tree
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"testing"
 
@@ -188,5 +189,204 @@ func TestOwnedProjectionWorkspaceShapeTransitionRefusal(t *testing.T) {
 	}
 	if calls != 2 || workspace.primary == nil {
 		t.Fatalf("successful backing admissions=%d, want two encountered shapes", calls)
+	}
+}
+
+func TestOwnedProjectionWorkspaceDirtyTwigAdmissionAndZeroAllocReuse(t *testing.T) {
+	for _, height2 := range []bool{false, true} {
+		name := "height1"
+		if height2 {
+			name = "height2"
+		}
+		t.Run(name, func(t *testing.T) {
+			tr, readLeaf, reader, cleanup := buildDirtyTwigFixture(t, height2)
+			defer cleanup()
+
+			type wantEntry struct {
+				key string
+				val string
+				del bool
+			}
+			expected := []wantEntry{
+				{key: "b00", val: "r0-00"},
+				{key: "b02", val: "base-02"},
+				{key: "b05", del: true},
+				{key: "b07", val: "r2-07"},
+				{key: "b10", val: "r3-10"},
+				{key: "b15", val: "base-15"},
+				{key: "b18", val: "r0-18"},
+			}
+			if height2 {
+				expected = append(expected,
+					wantEntry{key: "c02", val: "r1-c02"},
+					wantEntry{key: "c05", del: true},
+					wantEntry{key: "c10", val: "base-c10"},
+					wantEntry{key: "c12", val: "r1-c12"},
+				)
+			}
+
+			// 1. Refused admission must fail before allocating workspace.twig.
+			var refusedWS OwnedPointerProjectionWorkspace
+			sentinel := errors.New("dirty twig storage refused")
+			if it, err := tr.OwnedPointerProjectionIteratorWithWorkspace(nil, nil, readLeaf, &refusedWS, func(n uint64) error {
+				if n != OwnedPointerProjectionAllocationSize() {
+					t.Fatalf("admission charge=%d want %d", n, OwnedPointerProjectionAllocationSize())
+				}
+				return sentinel
+			}); !errors.Is(err, sentinel) || it != nil || refusedWS.InUse() || refusedWS.twig != nil {
+				t.Fatalf("refused dirty twig workspace: it=%v err=%v inUse=%v twig=%v", it, err, refusedWS.InUse(), refusedWS.twig != nil)
+			}
+
+			// 2. Admitted workspace allocates once, iterates exact merged overlay
+			//    (including tombstones), and detaches all references on Reset.
+			var ws OwnedPointerProjectionWorkspace
+			admitCalls := 0
+			admit := func(n uint64) error {
+				admitCalls++
+				if n != OwnedPointerProjectionAllocationSize() {
+					t.Fatalf("admission charge=%d want %d", n, OwnedPointerProjectionAllocationSize())
+				}
+				return nil
+			}
+			for pass := 0; pass < 3; pass++ {
+				it, err := tr.OwnedPointerProjectionIteratorWithWorkspace(nil, nil, readLeaf, &ws, admit)
+				if err != nil {
+					t.Fatalf("pass %d: %v", pass, err)
+				}
+				gotIdx := 0
+				for it.Valid() {
+					if gotIdx >= len(expected) {
+						t.Fatalf("pass %d: unexpected extra key %q", pass, it.UnsafeKey())
+					}
+					val, _, flags := it.UnsafeEntry()
+					want := expected[gotIdx]
+					if string(it.UnsafeKey()) != want.key {
+						t.Fatalf("pass %d idx=%d: key=%q want %q", pass, gotIdx, it.UnsafeKey(), want.key)
+					}
+					isDel := flags&node.FlagTombstone != 0
+					if isDel != want.del {
+						t.Fatalf("pass %d key=%q: del=%v want %v", pass, want.key, isDel, want.del)
+					}
+					if !want.del && string(val) != want.val {
+						t.Fatalf("pass %d key=%q: val=%q want %q", pass, want.key, val, want.val)
+					}
+					gotIdx++
+					it.Next()
+				}
+				if err := it.Error(); err != nil {
+					t.Fatalf("pass %d iter err: %v", pass, err)
+				}
+				if gotIdx != len(expected) {
+					t.Fatalf("pass %d yielded %d entries, want %d", pass, gotIdx, len(expected))
+				}
+				if err := it.Close(); err != nil {
+					t.Fatalf("pass %d Close: %v", pass, err)
+				}
+				ws.Reset()
+				if ws.InUse() || ws.twig == nil || ws.twig.iterator.tree != nil || ws.twig.iterator.boundedLeafReader != nil {
+					t.Fatalf("pass %d Reset retained iterator owner", pass)
+				}
+				if ws.twig.twig.twigNode.Data() != nil || ws.twig.twig.active {
+					t.Fatalf("pass %d Reset retained twigNode/active state", pass)
+				}
+				for s := range ws.twig.twig.sources {
+					if ws.twig.twig.sources[s].node.Data() != nil || ws.twig.twig.sources[s].key != nil || ws.twig.twig.sources[s].val != nil {
+						t.Fatalf("pass %d Reset retained twig source %d view", pass, s)
+					}
+				}
+			}
+			if admitCalls != 1 || ws.ordinary != nil || ws.primary != nil {
+				t.Fatalf("admitCalls=%d ordinary=%v primary=%v", admitCalls, ws.ordinary != nil, ws.primary != nil)
+			}
+
+			// 3. Unowned leaf reader buffer MUST be rejected with ErrOwnedIteratorLeafReader.
+			unowned := make([]byte, page.PageSize)
+			badRead := func(ptr page.LeafLogPtr, _ []byte) ([]byte, error) {
+				copy(unowned, reader.values[ptr.ValuePtr()])
+				return unowned, nil
+			}
+			badIt, err := tr.OwnedPointerProjectionIteratorWithWorkspace(nil, nil, badRead, &ws, admit)
+			if err != nil {
+				t.Fatalf("badRead constructor: %v", err)
+			}
+			if badIt.Valid() || !errors.Is(badIt.Error(), ErrOwnedIteratorLeafReader) {
+				t.Fatalf("unowned readLeaf accepted on dirty twig: valid=%v err=%v", badIt.Valid(), badIt.Error())
+			}
+			_ = badIt.Close()
+			ws.Reset()
+
+			// 4. Allocation discipline:
+			//    - Warm workspace reuse performs 0 allocations across full scan!
+			//    - Standalone OwnedPointerProjectionIterator performs exactly 1 allocation!
+			warmAllocs := testing.AllocsPerRun(50, func() {
+				it, err := tr.OwnedPointerProjectionIteratorWithWorkspace(nil, nil, readLeaf, &ws, admit)
+				if err != nil {
+					t.Fatal(err)
+				}
+				for it.Valid() {
+					it.Next()
+				}
+				if err := it.Error(); err != nil {
+					t.Fatal(err)
+				}
+				_ = it.Close()
+				ws.Reset()
+			})
+			if warmAllocs != 0 {
+				t.Fatalf("warm dirty-twig workspace scan allocs=%v, want 0", warmAllocs)
+			}
+			singleAllocs := testing.AllocsPerRun(50, func() {
+				it := tr.OwnedPointerProjectionIterator(nil, nil, readLeaf)
+				for it.Valid() {
+					it.Next()
+				}
+				if err := it.Error(); err != nil {
+					t.Fatal(err)
+				}
+				_ = it.Close()
+			})
+			if singleAllocs != 1 {
+				t.Fatalf("standalone OwnedPointerProjectionIterator dirty-twig allocs=%v, want 1", singleAllocs)
+			}
+			if reader.readUnsafeCalls != 0 {
+				t.Fatalf("global valueReader.ReadUnsafe called %d times, want 0", reader.readUnsafeCalls)
+			}
+		})
+	}
+}
+
+func TestCountRangeWithFixedScratchDirtyTwigFallsBackZeroAlloc(t *testing.T) {
+	for _, height2 := range []bool{false, true} {
+		name := "height1"
+		if height2 {
+			name = "height2"
+		}
+		t.Run(name, func(t *testing.T) {
+			tr, readLeaf, _, cleanup := buildDirtyTwigFixture(t, height2)
+			defer cleanup()
+
+			wantLive := int64(6) // b00, b02, b07, b10, b15, b18 (b05 tombstoned)
+			if height2 {
+				wantLive = 9 // + c02, c10, c12 (c05 tombstoned)
+			}
+
+			// CountRange (unbounded path) still counts dirty twigs directly.
+			gotCount, supported, err := tr.CountRange(context.Background(), nil, nil, 0, 0, readLeaf)
+			if err != nil || !supported || gotCount != wantLive {
+				t.Fatalf("CountRange: count=%d supported=%v err=%v, want %d,true,nil", gotCount, supported, err, wantLive)
+			}
+
+			// CountRangeWithFixedScratch MUST return supported=false, err=nil with 0 allocs!
+			var keyScratch, leafScratch [page.PageSize]byte
+			allocs := testing.AllocsPerRun(100, func() {
+				c, ok, err := tr.CountRangeWithFixedScratch(context.Background(), nil, nil, 0, 0, keyScratch[:], leafScratch[:], readLeaf)
+				if err != nil || ok || c != 0 {
+					t.Fatalf("CountRangeWithFixedScratch on dirty twig: count=%d ok=%v err=%v, want 0,false,nil", c, ok, err)
+				}
+			})
+			if allocs != 0 {
+				t.Fatalf("CountRangeWithFixedScratch dirty-twig fallback allocs=%v, want 0", allocs)
+			}
+		})
 	}
 }

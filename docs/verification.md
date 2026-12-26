@@ -9,12 +9,12 @@ TreeDB pairs a pinned, zero-dependency Lean 4 model ([`internal/proofs/`](../int
 
 ## 4-Layer Continuous Verification Pipeline
 
-1. **Lean 4 Protocol Proofs:** Pinned Lake package (`leanprover/lean4:v4.22.0-rc2`, no Mathlib) across **9** Lean files with **61 exported user theorems** (**1,308** elaborated constants, `0 sorry`, `0 admit`, `0` custom axioms, `0 unsafe/implemented_by/extern`). [`verify.sh`](../internal/proofs/verify.sh) rejects `sorry`, `admit`, `axiom`, `implemented_by`, `extern`, and `unsafe` in both source (stripping comments, strings, `Char` literals `'"'`, and raw strings `r#"..."#`) and Lean's elaborated `Environment` (`cinfo.isUnsafe`, `Compiler.getImplementedBy?`, `getExternAttrData?` across `TreedbProofs.*` + `OracleMain`, `min_theorems=61`), running **2 positive controls + 9 automated negative controls (22 negative sub-checks; 24 checks total)**.
-2. **Live NDJSON Differential Testing & Proof Contracts:** Persistent oracle `treedb-lean-oracle` checks production Go across 6 domains / 7 packages on every non-draft PR (`-race`) and nightly (`TREEDB_LEAN_DEEP=1`, `~72k+` inputs). `TestProofContracts` checks listed Go AST symbols, listed `Test*` signatures, unique domains, and reverse `TreedbProofs/*.lean` submodule coverage in all modes, plus reverse exported-theorem completeness and `#print axioms` output-presence checks whenever a discoverable `lake` toolchain and built Lean artifacts are present (set `TREEDB_REQUIRE_LEAN_ORACLE=1` to fail closed; `verify.sh` enforces the disallowed-axiom allowlist), with golden vectors for zero-Lean fallback.
-3. **13-Mutant Adversarial Gate:** `TestMutationSuiteKillsAll13Defects` injects **13** mandatory defects (+ **5** companion sub-defects) against live Lean and golden vectors, paired with **3** meta-controls (`TestMutationGateDetectsUncaughtMutant` and contract-guard controls).
+1. **Lean 4 Protocol Proofs:** Pinned Lake package (`leanprover/lean4:v4.22.0-rc2`, no Mathlib) across **11** Lean files (**9** submodules, **8** theorem-bearing) with **74 exported user theorems** (`0 sorry`, `0 admit`, `0` custom axioms, `0 unsafe/implemented_by/extern`). [`verify.sh`](../internal/proofs/verify.sh) rejects `sorry`, `admit`, `axiom`, `implemented_by`, `extern`, and `unsafe` in both source (stripping comments, strings, `Char` literals `'"'`, and raw strings `r#"..."#`) and Lean's elaborated `Environment` (`cinfo.isUnsafe`, `Compiler.getImplementedBy?`, `getExternAttrData?` across `TreedbProofs.*` + `OracleMain`, `min_theorems=61`), running **2 positive controls + 9 automated negative controls (22 negative sub-checks; 24 checks total)**.
+2. **Live NDJSON Differential Testing & Proof Contracts:** Persistent oracle `treedb-lean-oracle` checks production Go across **9** contract domains (**8** theorem-bearing + `oracle_bridge`) / 8 packages on every non-draft PR (`-race`) and nightly (`TREEDB_LEAN_DEEP=1`, `~78k+` inputs). `TestProofContracts` checks listed Go AST symbols, listed `Test*` signatures, unique domains, and reverse `TreedbProofs/*.lean` submodule coverage in all modes, plus reverse exported-theorem completeness and `#print axioms` output-presence checks whenever a discoverable `lake` toolchain and built Lean artifacts are present (set `TREEDB_REQUIRE_LEAN_ORACLE=1` to fail closed; `verify.sh` enforces the disallowed-axiom allowlist), with golden vectors for zero-Lean fallback.
+3. **15-Mutant Adversarial Gate:** `TestMutationSuiteKillsAll13Defects` injects **15** mandatory defects (+ **7** companion sub-defects) against live Lean and golden vectors, paired with **3** meta-controls (`TestMutationGateDetectsUncaughtMutant` and contract-guard controls).
 4. **29 Modeled Power-Loss Witnesses & Fuzzing:** `power_loss_certify` runs **29** continuous modeled power-loss witnesses cross-checked against Lean `CrashProtocol`, plus nightly `internal/storagefuzz` and bounded native fuzzing (`FuzzStorageKV`, `FuzzStorageCollections`).
 
-## Verified Protocol Domains (61 Theorems)
+## Verified Protocol Domains (74 Theorems)
 
 | Domain | Lean Module | Thms | Core Invariants |
 | --- | --- | ---: | --- |
@@ -24,6 +24,8 @@ TreeDB pairs a pinned, zero-dependency Lean 4 model ([`internal/proofs/`](../int
 | `crc` | [`CRC.lean`](../internal/proofs/TreedbProofs/CRC.lean) | 12 | GF(2) CRC-32 zero-gap, header cancellation, basis squaring, combine algebra |
 | `cache_snapshot` | [`Contracts.lean`](../internal/proofs/TreedbProofs/Contracts.lean) | 9 | Dependency fencing, 2-way swizzle epoch/eviction safety, snapshot retention boundary |
 | `crash_protocol` | [`CrashProtocol.lean`](../internal/proofs/TreedbProofs/CrashProtocol.lean) | 5 | Crash cuts, `Scenario.Validate` parity, power-loss witness checker |
+| `compaction_liveness` | [`CompactionLiveness.lean`](../internal/proofs/TreedbProofs/CompactionLiveness.lean) | 6 | Background compaction anti-starvation, stale-audit fallback, backlog-deferral ceiling, backoff reset |
+| `twig_frontiers` | [`TwigFrontiers.lean`](../internal/proofs/TreedbProofs/TwigFrontiers.lean) | 7 | Height-1 Twig-Log 4-run shadow precedence, tombstone annihilation, tiered folding, `FindChildRange`, drain equivalence, walker reachability |
 
 [`OracleJSON.lean`](../internal/proofs/TreedbProofs/OracleJSON.lean) provides NDJSON transport. See [`internal/proofs/README.md`](../internal/proofs/README.md) for theorem names, AST-checked Go symbols, and the mutation catalog.
 
@@ -39,8 +41,8 @@ Live Lean-to-Go verification caught 5 real defects:
 
 ## Claim & Trust Boundary
 
-- **Formally proved in Lean 4:** Invariants of the 6 protocol models (`61` theorems, `0 sorry`, `0 admit`, only Lean core axioms `propext`, `Classical.choice`, `Quot.sound`).
-- **Continuously checked against Go:** Live differential suites across 7 packages, AST/Lean proof contracts (`TestProofContracts`), 13-mutant gate, 29 modeled power-loss witnesses against `CrashProtocol`, and nightly `storagefuzz`/fuzzing.
+- **Formally proved in Lean 4:** Invariants of the 8 theorem-bearing protocol models (`74` theorems, `0 sorry`, `0 admit`, only Lean core axioms `propext`, `Classical.choice`, `Quot.sound`).
+- **Continuously checked against Go:** Live differential suites across 8 packages, AST/Lean proof contracts (`TestProofContracts`), 15-mutant gate, 29 modeled power-loss witnesses against `CrashProtocol`, and nightly `storagefuzz`/fuzzing.
 - **Outside the formal model (TCB):** Go compiler/runtime/stdlib/race detector; OS kernel, `fsync`/page-cache semantics, and SSD/NVMe hardware/firmware. Physical AC power pulls and `dm-flakey` tests are outside the automated boundary; no Level-5 Go-to-Lean compiler/refinement proof is claimed.
 
 ## Local Reproduction & CI

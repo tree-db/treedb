@@ -9,7 +9,15 @@ The runtime consists of:
 - B+Tree index in `index.db` (mmap pager, copy-on-write commits).
 - Value log (`value_vlog/value-l*.log`) for out-of-line large values.
 - Optional split leaf log (`leaf_vlog/value-l*.log`) for outer leaf
-  generations.
+  generations. In split `leaf_vlog` mode (unless `Options.DisableTwigLog` is
+  set), height-1 inline-only leaf-parent ("twig") nodes use an adaptive
+  $\lambda$-gated 1-level Twig-Log delta overlay: sparse batches append sorted
+  4 KiB delta leaf pages to `leaf_vlog` tracked by a paired 2-page
+  `[TwigMeta, TwigBloom]` sidecar in `index.db` (`run[3] > run[2] > run[1] >
+  run[0] > base`, bounded at `132 / 16 / 16 / 16` descriptors and
+  `max(1600, 8 * childCount)` keys, with a bounded pinned `TwigMetaCache`
+  preloaded on reopen), while dense batches (`lambda >= 3`) bypass directly to
+  base leaves and `CompactStorage` pre-seals and drains dirty twigs cleanly.
 - Commit log / journal (`wal/commit-l*.log`) for cached-mode replay;
   future user-command WAL frames extend this same segment family.
 - Value-log dictionaries and template definitions persisted inside
@@ -293,5 +301,5 @@ In Go, configure `treedb.Options.ValueLog.BalanceProfile`, `collections.EnginePr
 TreeDB's core storage, recovery, checksum, and cache-publication protocols are backed by a continuous Lean 4 formal verification and modeled power-loss testing pipeline (never a Go build or runtime dependency):
 
 - [`verification.md`](verification.md) — Overview of the 4-layer continuous verification pipeline, verified protocol domains, genuine bugs caught, claim & trust boundary, and local reproduction commands.
-- [`../internal/proofs/README.md`](../internal/proofs/README.md) — Pinned zero-dependency Lean 4 Lake package (`61` exported user theorems, `0 sorry`), reverse-complete AST proof contracts, live NDJSON differential suites, and the 13-mutant adversarial gate.
+- [`../internal/proofs/README.md`](../internal/proofs/README.md) — Pinned zero-dependency Lean 4 Lake package (`74` exported user theorems, `0 sorry`), reverse-complete AST proof contracts, live NDJSON differential suites, and the 15-mutant adversarial gate.
 - [`../internal/powerlossoracle/README.md`](../internal/powerlossoracle/README.md) — Stable namespace and `SyncFile`/`SyncDir` persistence-barrier model underlying the 29 continuous modeled power-loss crash witnesses.

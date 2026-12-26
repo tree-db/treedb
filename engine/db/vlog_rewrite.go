@@ -6419,6 +6419,11 @@ func (db *DB) valueLogRewriteOnlineOnceWithOwner(ctx context.Context, opts Value
 			return stats, err
 		}
 	}
+	if db.indexOuterLeavesInValueLog {
+		if err := db.drainAllTwigDeltasLocked(ctx); err != nil {
+			return stats, err
+		}
+	}
 	if opts.ReserveRIDs == nil {
 		// A live appender may have advanced the RID namespace beyond what a disk
 		// scan can observe (for example, command-WAL native-root writes). Share its

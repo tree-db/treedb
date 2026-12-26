@@ -11,6 +11,7 @@
     - `TreedbProofs.Contracts`           : Dependency fencing, snapshot retention & observed swizzle guard
     - `TreedbProofs.CrashProtocol`       : Integrated crash-recovery protocol scaffold
     - `TreedbProofs.CompactionLiveness`  : Background compaction scheduler anti-starvation & bounded-progress liveness
+    - `TreedbProofs.TwigFrontiers`       : Height-1 Twig-Log delta overlay, chronological folding, binary search & drain equivalence
     - `TreedbProofs.OracleJSON`          : Zero-dependency minimal JSON AST, parser & serializer
 -/
 
@@ -22,3 +23,4 @@ import TreedbProofs.CRC
 import TreedbProofs.Contracts
 import TreedbProofs.CrashProtocol
 import TreedbProofs.CompactionLiveness
+import TreedbProofs.TwigFrontiers

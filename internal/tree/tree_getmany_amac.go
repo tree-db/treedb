@@ -287,6 +287,11 @@ func (t *Tree) amacStepLeaf(c *amacCursor, leafGroupOnly bool, leafDepth *int) {
 			return
 		}
 		if n.InternalLeafLogRefsEnabled() {
+			if n.HasInternalTwigMeta() {
+				c.hasLeafRef = false
+				c.state = amacStateFallback
+				return
+			}
 			childRef, _, err := n.SearchInternalChildRef(c.key)
 			if err != nil {
 				c.state = amacStateFallback

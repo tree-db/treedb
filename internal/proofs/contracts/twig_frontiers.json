@@ -1,0 +1,61 @@
+{
+  "domain": "twig_frontiers",
+  "lean_module": "TreedbProofs.TwigFrontiers",
+  "theorems": [
+    "TreeDBProofs.twig_shadow_precedence_newer_run_wins",
+    "TreeDBProofs.twig_tombstone_annihilates_older_runs_and_base",
+    "TreeDBProofs.twig_drain_equivalence_point_lookup",
+    "TreeDBProofs.twig_minor_and_major_fold_preserve_overlay_semantics",
+    "TreeDBProofs.twig_find_child_range_iff_contains",
+    "TreeDBProofs.twig_bounded_capacity_forces_drain",
+    "TreeDBProofs.twig_walk_retains_meta_bloom_and_all_delta_files"
+  ],
+  "go_symbols": [
+    {
+      "file": "internal/node/twig_meta.go",
+      "symbol": "TwigMetaView.FindChildRange"
+    },
+    {
+      "file": "internal/node/twig_meta.go",
+      "symbol": "ParseTwigMetaWithBloomView"
+    },
+    {
+      "file": "internal/node/twig_meta.go",
+      "symbol": "CopyInternalWithTwigMeta"
+    },
+    {
+      "file": "internal/zipper/twig_log.go",
+      "symbol": "nextEmptyMinorRunSlot"
+    },
+    {
+      "file": "internal/zipper/twig_log.go",
+      "symbol": "Zipper.HasAnyDirtyTwig"
+    },
+    {
+      "file": "internal/zipper/twig_log.go",
+      "symbol": "Zipper.DrainAllTwigDeltas"
+    },
+    {
+      "file": "internal/tree/tree.go",
+      "symbol": "Tree.GetAppend"
+    },
+    {
+      "file": "engine/db/twig_drain.go",
+      "symbol": "DB.DrainAllTwigDeltas"
+    }
+  ],
+  "diff_tests": [
+    {
+      "package": "treedb.dev/internal/proofs",
+      "test_name": "TestTwigFrontiersGoldenVectors"
+    },
+    {
+      "package": "treedb.dev/internal/proofs",
+      "test_name": "TestTwigFrontiersLeanDifferential"
+    }
+  ],
+  "mutation_tests": [
+    "treedb.dev/internal/proofs:TestTwigFrontiersLeanMutationControls",
+    "treedb.dev/internal/proofs:TestMutationSuiteKillsAll13Defects"
+  ]
+}

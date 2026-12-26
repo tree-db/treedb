@@ -382,6 +382,9 @@ func leftmostLeafIsLeafLog(p *pager.Pager, rootID uint64) (bool, error) {
 		case page.PageTypeLeaf, page.PageTypePrimaryDirectory:
 			return false, nil
 		case page.PageTypeInternal:
+			if n.IsTwigMetaPage() || n.HasInternalTwigMeta() {
+				return false, nil
+			}
 			if n.Count() == 0 {
 				return false, nil
 			}
@@ -543,6 +546,9 @@ func diffOuterLeafTreesBounded(
 		case page.PageTypeLeaf, page.PageTypePrimaryDirectory:
 			return errVacuumSubtreeNotAllLeafRefs
 		case page.PageTypeInternal:
+			if n.IsTwigMetaPage() || n.HasInternalTwigMeta() {
+				return errVacuumSubtreeNotAllLeafRefs
+			}
 		default:
 			return fmt.Errorf("vacuum: unexpected page type %d at page %d", n.Type(), item.ref.Page)
 		}

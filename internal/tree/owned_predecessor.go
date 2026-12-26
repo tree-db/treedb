@@ -32,6 +32,19 @@ func (t *Tree) SeekLTWithFixedScratch(start, end, keyScratch, leafScratch []byte
 			if n.Count() == 0 {
 				return node.LeafEntry{}, false, node.ErrCorruptedNode
 			}
+			if n.InternalLeafLogRefsEnabled() && n.HasInternalTwigMeta() {
+				entry, found, beforeStart, err := t.seekDirtyTwigLT(&n, start, end, rightmost, keyScratch, leafScratch, readLeaf)
+				if err != nil {
+					return node.LeafEntry{}, false, err
+				}
+				if found {
+					return entry, true, nil
+				}
+				if beforeStart {
+					return node.LeafEntry{}, false, nil
+				}
+				break
+			}
 			index := n.Count() - 1
 			if !rightmost {
 				index, _ = n.SearchInternal(end)
@@ -93,4 +106,144 @@ func (t *Tree) SeekLTWithFixedScratch(start, end, keyScratch, leafScratch []byte
 			return node.LeafEntry{}, false, nil
 		}
 	}
+}
+
+// seekDirtyTwigLT resolves the greatest entry < end (or the rightmost entry
+// when rightmost) across a dirty height-1 twig's 5 sorted runs
+// {run[3], run[2], run[1], run[0], base} with equal-key precedence
+// run[3] > run[2] > run[1] > run[0] > base. Physical tombstones are returned
+// directly and all leaf_vlog reads flow through loadReadRefInto(..., bounded=true).
+func (t *Tree) seekDirtyTwigLT(
+	twig *node.Node,
+	start, end []byte,
+	rightmost bool,
+	keyScratch, leafScratch []byte,
+	readLeaf func(page.LeafLogPtr, []byte) ([]byte, error),
+) (node.LeafEntry, bool, bool, error) {
+	if twig.Count() == 0 {
+		return node.LeafEntry{}, false, false, node.ErrCorruptedNode
+	}
+	meta, err := t.loadTwigMetaView(twig.InternalTwigMetaPageID(), true, false)
+	if err != nil {
+		return node.LeafEntry{}, false, false, err
+	}
+	endChild := twig.Count() - 1
+	if !rightmost {
+		twig.SetFixedKeyScratch(keyScratch)
+		endChild, _ = twig.SearchInternal(end)
+	}
+
+	var (
+		hasBest   bool
+		bestRef   page.ChildRef
+		bestIdx   uint16
+		bestKey   []byte
+		bestStack [page.PageSize]byte
+		leaf      node.Node
+		loadedRef page.ChildRef
+		hasLoaded bool
+	)
+
+	for r := node.TwigMetaRunCount - 1; r >= 0; r-- {
+		nPages := meta.RunPages(r)
+		if nPages == 0 {
+			continue
+		}
+		pHi := nPages - 1
+		if !rightmost {
+			pHi = meta.FindLastPageAtOrBeforeChild(r, endChild)
+		}
+		for p := pHi; p >= 0; p-- {
+			candRef := page.LeafLogChildRef(meta.Desc(r, p).Ptr)
+			leaf = node.Node{}
+			if err := t.loadReadRefInto(&leaf, candRef, true, keyScratch, leafScratch, readLeaf, true); err != nil {
+				return node.LeafEntry{}, false, false, err
+			}
+			loadedRef, hasLoaded = candRef, true
+			if leaf.Count() == 0 {
+				continue
+			}
+			idx := leaf.Count()
+			if !rightmost {
+				var sErr error
+				idx, _, sErr = leaf.SearchLeaf(end)
+				if sErr != nil {
+					return node.LeafEntry{}, false, false, sErr
+				}
+			}
+			if idx > 0 {
+				k, _, _, _, _, gErr := leaf.GetLeafEntryViewWithRevision(idx - 1)
+				if gErr != nil {
+					return node.LeafEntry{}, false, false, gErr
+				}
+				if !hasBest || compareTreeKey(k, bestKey) > 0 {
+					if len(k) > len(bestStack) {
+						return node.LeafEntry{}, false, false, node.ErrCorruptedNode
+					}
+					hasBest = true
+					bestRef = candRef
+					bestIdx = idx - 1
+					bestKey = append(bestStack[:0], k...)
+				}
+				break
+			}
+		}
+	}
+
+	for c := int(endChild); c >= 0; c-- {
+		childRef, err := twig.GetInternalChildRef(uint16(c))
+		if err != nil {
+			return node.LeafEntry{}, false, false, err
+		}
+		leaf = node.Node{}
+		if err := t.loadReadRefInto(&leaf, childRef, true, keyScratch, leafScratch, readLeaf, true); err != nil {
+			return node.LeafEntry{}, false, false, err
+		}
+		loadedRef, hasLoaded = childRef, true
+		if leaf.Count() == 0 {
+			continue
+		}
+		idx := leaf.Count()
+		if !rightmost {
+			var sErr error
+			idx, _, sErr = leaf.SearchLeaf(end)
+			if sErr != nil {
+				return node.LeafEntry{}, false, false, sErr
+			}
+		}
+		if idx > 0 {
+			k, _, _, _, _, gErr := leaf.GetLeafEntryViewWithRevision(idx - 1)
+			if gErr != nil {
+				return node.LeafEntry{}, false, false, gErr
+			}
+			if !hasBest || compareTreeKey(k, bestKey) > 0 {
+				if len(k) > len(bestStack) {
+					return node.LeafEntry{}, false, false, node.ErrCorruptedNode
+				}
+				hasBest = true
+				bestRef = childRef
+				bestIdx = idx - 1
+				bestKey = append(bestStack[:0], k...)
+			}
+			break
+		}
+	}
+
+	if !hasBest {
+		return node.LeafEntry{}, false, false, nil
+	}
+	if start != nil && compareTreeKey(bestKey, start) < 0 {
+		return node.LeafEntry{}, false, true, nil
+	}
+	if !hasLoaded || loadedRef != bestRef {
+		leaf = node.Node{}
+		if err := t.loadReadRefInto(&leaf, bestRef, true, keyScratch, leafScratch, readLeaf, true); err != nil {
+			return node.LeafEntry{}, false, false, err
+		}
+	}
+	k, v, p, f, rev, err := leaf.GetLeafEntryViewWithRevision(bestIdx)
+	if err != nil {
+		return node.LeafEntry{}, false, false, err
+	}
+	return node.LeafEntry{Key: k, Value: v, ValuePtr: p, Flags: f, Revision: rev}, true, false, nil
 }

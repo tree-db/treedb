@@ -248,6 +248,7 @@ type ReadOnlyLeafSpanSummary struct {
 	ExactLeafSpans bool
 	ColdBuild      bool
 	Maintenance    bool
+	HasTwigDeltas  bool
 
 	// MinSpanOps/MaxSpanOps and MinSpanBytes/MaxSpanBytes are zero when Spans is
 	// zero.
@@ -295,14 +296,15 @@ type readOnlyNormalizedCacheKey struct {
 }
 
 type ReadOnlyPrepareResult struct {
-	RootID       uint64
-	Ops          int
-	PointOps     int
-	DeleteRanges int
-	ColdBuild    bool
-	Maintenance  bool
-	OmitKeys     bool
-	OmitOpKeys   bool
+	RootID        uint64
+	Ops           int
+	PointOps      int
+	DeleteRanges  int
+	ColdBuild     bool
+	Maintenance   bool
+	HasTwigDeltas bool
+	OmitKeys      bool
+	OmitOpKeys    bool
 	// TouchedOldLeafPages, TouchedOldLeafEntries, and
 	// TouchedOldInternalChildren count existing nodes and entries visited by
 	// the point plan. MaxTouchedDepth counts the root
@@ -405,6 +407,7 @@ func (r ReadOnlyPrepareResult) LeafSpanSummary() ReadOnlyLeafSpanSummary {
 		ExactLeafSpans: r.ExactLeafSpans,
 		ColdBuild:      r.ColdBuild,
 		Maintenance:    r.Maintenance,
+		HasTwigDeltas:  r.HasTwigDeltas,
 	}
 	for i := range r.LeafSpans {
 		span := &r.LeafSpans[i]
@@ -1039,6 +1042,9 @@ func spanNativeApplyFallbackReason(opts ApplyOptions, summary ReadOnlyLeafSpanSu
 	if summary.ColdBuild {
 		return 0, "cold_build"
 	}
+	if summary.HasTwigDeltas {
+		return 0, "twig_delta_drain_required"
+	}
 	allowMaintenancePointOps := opts.SpanNativeAllowMaintenancePointOps && summary.PointOps > 0 && summary.DeleteRanges == 0
 	if summary.Maintenance && !allowMaintenancePointOps {
 		return 0, "maintenance"
@@ -1092,12 +1098,16 @@ func (z *Zipper) ApplyWithOptions(rootID uint64, b *batch.Batch, opts ApplyOptio
 	var prepared ReadOnlyPrepareResult
 	var preparedNs uint64
 	result := ApplyResult{}
+	var rootNode node.Node
+	hasRootNode := false
 	if rootID != 0 {
 		image, err := z.pager.Get(rootID)
 		if err != nil {
 			return result, err
 		}
-		if z.primaryDirectory || node.NewNode(image).Type() == page.PageTypePrimaryDirectory {
+		rootNode = node.NewNodeView(image)
+		hasRootNode = true
+		if z.primaryDirectory || rootNode.Type() == page.PageTypePrimaryDirectory {
 			// Ordinary span rewrites operate on a materialized tree. They may not
 			// reinterpret a directory as an internal-node layout.
 			opts.SpanNativeApply = false
@@ -1106,7 +1116,11 @@ func (z *Zipper) ApplyWithOptions(rootID uint64, b *batch.Batch, opts ApplyOptio
 			}
 		}
 	}
-	prepareRequested := opts.PrepareReadOnly || opts.ParallelApplyConcurrency > 1 || opts.SpanNativeApply
+	twigBypass := hasRootNode && z.twigLogEligibleForBatch(rootID, rootNode, b, opts)
+	prepareRequested := !twigBypass && (opts.PrepareReadOnly || opts.ParallelApplyConcurrency > 1 || opts.SpanNativeApply)
+	if twigBypass && opts.SpanNativeApply {
+		result.SpanNativeFallbackReason = "twig_log"
+	}
 	if prepareRequested {
 		result.ReadOnlyPrepareRequested = true
 		var err error
@@ -1125,6 +1139,9 @@ func (z *Zipper) ApplyWithOptions(rootID uint64, b *batch.Batch, opts ApplyOptio
 		prepareStart := time.Now()
 		prepared, err = z.PrepareReadOnly(rootID, b, opts.ReadOnlyPrepare)
 		preparedNs = elapsedNsSince(prepareStart)
+		if hasRootNode && rootNode.HasTwigSubtreeDirty() {
+			prepared.HasTwigDeltas = true
+		}
 		result.ReadOnlyPrepare = prepared
 		result.ReadOnlyPrepareNs = preparedNs
 		workerTarget := readOnlyWorkerTarget(opts)
@@ -1139,32 +1156,34 @@ func (z *Zipper) ApplyWithOptions(rootID uint64, b *batch.Batch, opts ApplyOptio
 		}
 	}
 
-	if workers, reason := spanNativeApplyFallbackReason(opts, prepared.LeafSpanSummary(), nil, false); reason == "" {
-		result.SpanNativeEligible = true
-		result.SpanNativeWorkers = workers
-		var spanOps []batch.Entry
-		if b != nil && b.HasDeleteRanges() {
-			spanOps, _ = b.ApplyPlan()
-		} else if b != nil {
-			spanOps = b.SortedEntries()
-		}
-		spanResult, used, spanErr := z.applySpanNativeWithPrepared(rootID, spanOps, prepared, opts, workers, opts.ParallelApplyWorkerPool)
-		if used {
-			spanResult.ReadOnlyPrepare = prepared
-			spanResult.ReadOnlyPrepareNs = preparedNs
-			spanResult.ReadOnlyPrepareRequested = result.ReadOnlyPrepareRequested
-			spanResult.ReadOnlyPrepareWorkerSummary = result.ReadOnlyPrepareWorkerSummary
-			spanResult.SpanNativeEligible = true
-			if spanResult.SpanNativeWorkers <= 0 {
-				spanResult.SpanNativeWorkers = workers
+	if !twigBypass {
+		if workers, reason := spanNativeApplyFallbackReason(opts, prepared.LeafSpanSummary(), nil, false); reason == "" {
+			result.SpanNativeEligible = true
+			result.SpanNativeWorkers = workers
+			var spanOps []batch.Entry
+			if b != nil && b.HasDeleteRanges() {
+				spanOps, _ = b.ApplyPlan()
+			} else if b != nil {
+				spanOps = b.SortedEntries()
 			}
-			if spanErr != nil && spanResult.SpanNativeFallbackReason == "" {
-				spanResult.SpanNativeFallbackReason = spanNativeApplyExecutionFallbackReason(spanErr)
+			spanResult, used, spanErr := z.applySpanNativeWithPrepared(rootID, spanOps, prepared, opts, workers, opts.ParallelApplyWorkerPool)
+			if used {
+				spanResult.ReadOnlyPrepare = prepared
+				spanResult.ReadOnlyPrepareNs = preparedNs
+				spanResult.ReadOnlyPrepareRequested = result.ReadOnlyPrepareRequested
+				spanResult.ReadOnlyPrepareWorkerSummary = result.ReadOnlyPrepareWorkerSummary
+				spanResult.SpanNativeEligible = true
+				if spanResult.SpanNativeWorkers <= 0 {
+					spanResult.SpanNativeWorkers = workers
+				}
+				if spanErr != nil && spanResult.SpanNativeFallbackReason == "" {
+					spanResult.SpanNativeFallbackReason = spanNativeApplyExecutionFallbackReason(spanErr)
+				}
+				return spanResult, spanErr
 			}
-			return spanResult, spanErr
+		} else if opts.SpanNativeApply {
+			result.SpanNativeFallbackReason = reason
 		}
-	} else if opts.SpanNativeApply {
-		result.SpanNativeFallbackReason = reason
 	}
 
 	applyCfg := applyRunConfig{}
@@ -1183,7 +1202,23 @@ func (z *Zipper) ApplyWithOptions(rootID uint64, b *batch.Batch, opts ApplyOptio
 		applyCfg.oldEntriesRemoved = &collection.removed
 		applyCfg.unchangedPrimaryBase = &collection.unchangedBase
 	}
-	if opts.ParallelApplyConcurrency > 1 && prepared.DeleteRanges == 0 {
+	if twigBypass {
+		if opts.ParallelApplyConcurrency > 1 {
+			workers := opts.ParallelApplyConcurrency
+			if gomax := runtime.GOMAXPROCS(0); gomax > 0 && workers > gomax {
+				workers = gomax
+			}
+			if poolMax := opts.ParallelApplyWorkerPool.MaxWorkers(); poolMax > 0 && workers > poolMax {
+				workers = poolMax
+			}
+			if workers > 1 {
+				applyCfg.maxParallelWorkers = workers
+				applyCfg.workerPool = opts.ParallelApplyWorkerPool
+				result.ParallelApplyWorkers = workers
+				result.ParallelApplyUsed = true
+			}
+		}
+	} else if opts.ParallelApplyConcurrency > 1 && prepared.DeleteRanges == 0 {
 		workers := resolveParallelApplyWorkers(opts, prepared.LeafSpanSummary())
 		if workers > 1 {
 			applyCfg.maxParallelWorkers = workers
@@ -1445,6 +1480,9 @@ func (z *Zipper) prepareReadOnlyRecursive(ref page.ChildRef, ops []batch.Entry, 
 	case page.PageTypeInternal:
 		if depth > maxReadOnlyPrepareDepth {
 			return fmt.Errorf("%w: internal page cycle or excessive depth %d", ErrSpanNativeReducerValidation, depth)
+		}
+		if oldNode.HasInternalTwigMeta() || oldNode.HasTwigSubtreeDirty() {
+			result.HasTwigDeltas = true
 		}
 		count := oldNode.Count()
 		if result.countTouchedOldEntries {

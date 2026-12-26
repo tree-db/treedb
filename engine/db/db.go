@@ -309,6 +309,7 @@ type DB struct {
 	indexInternalCompactChildRefs  bool
 	indexShortestSeparators        bool
 	indexOuterLeavesInValueLog     bool
+	disableTwigLog                 bool
 	indexSystemLeavesInPager       bool
 	indexAdaptiveLeafEncoding      bool
 	piggybackCompaction            bool
@@ -1969,6 +1970,9 @@ type Options struct {
 	// When enabled, internal nodes store encoded value-log pointers for leaf
 	// children. This is pre-alpha and changes on-disk format/assumptions.
 	IndexOuterLeavesInValueLog bool
+	// DisableTwigLog disables the adaptive height-1 Twig-Log write absorption
+	// path in split leaf_vlog mode (primarily for A/B benchmarking and testing).
+	DisableTwigLog bool
 	// FreshSystemPagerLeaves keeps the system tree in index.db when a new
 	// store uses IndexOuterLeavesInValueLog. The selected policy is persisted;
 	// opens of an existing store use its original system-leaf policy.
@@ -2632,6 +2636,7 @@ func (db *DB) captureSnapshotForReadWithValueLogPublicationLockHeld(snap *Snapsh
 			snap.treeRoot == state.RootPageID
 		if !sameTree {
 			bindings := snap.reader.appendReadBindings()
+			bindings.TwigMetaCache = idx.twigMetaCache
 			snap.tree.ResetAppendReadBindings(idx.pager, &bindings, state.RootPageID)
 			snap.treePager = idx.pager
 			snap.treeRoot = state.RootPageID
@@ -2860,6 +2865,7 @@ func (db *DB) captureSnapshotViewBoundedLocked(snap *Snapshot, admit func(Snapsh
 			snap.treeRoot == state.RootPageID
 		if !sameTree {
 			bindings := snap.reader.appendReadBindings()
+			bindings.TwigMetaCache = idx.twigMetaCache
 			snap.tree.ResetAppendReadBindings(idx.pager, &bindings, state.RootPageID)
 			snap.treePager = idx.pager
 			snap.treeRoot = state.RootPageID
@@ -3787,6 +3793,7 @@ func openWithLock(opts Options, lock *lockfile.Lock, nativeSemanticOwner bool) (
 		indexInternalCompactChildRefs:  opts.IndexInternalCompactChildRefs,
 		indexShortestSeparators:        opts.IndexShortestSeparators,
 		indexOuterLeavesInValueLog:     opts.IndexOuterLeavesInValueLog,
+		disableTwigLog:                 opts.DisableTwigLog,
 		indexSystemLeavesInPager:       systemPagerLeaves,
 		indexAdaptiveLeafEncoding:      opts.IndexAdaptiveLeafEncoding,
 		piggybackCompaction:            !opts.DisablePiggybackCompaction,
@@ -3869,6 +3876,12 @@ func openWithLock(opts Options, lock *lockfile.Lock, nativeSemanticOwner bool) (
 		return nil, err
 	}
 	gen.zipper.SetOuterLeavesInValueLog(opts.IndexOuterLeavesInValueLog)
+	twigLogEnabled := opts.IndexOuterLeavesInValueLog && !opts.DisableTwigLog
+	gen.zipper.SetTwigLogEnabled(twigLogEnabled)
+	if twigLogEnabled {
+		gen.twigMetaCache = node.NewTwigMetaCache(node.DefaultTwigMetaCacheMaxEntries)
+		gen.zipper.SetTwigMetaCache(gen.twigMetaCache)
+	}
 	db.leafPageReadCache = newLeafPageReadCacheWithWriteAdmission(configuredLeafPageReadCacheEntries(opts.LeafPageReadCacheEntries), opts.LeafPageReadCacheWriteAdmission)
 	if opts.ResolvedProfile == ProfileNoWALFast && opts.ValueLog.CurrentWritableMmap && db.leafPageReadCache != nil {
 		vm.SetSkipCurrentMappedLeafFrameCache(true)
@@ -4165,6 +4178,9 @@ func openWithLock(opts Options, lock *lockfile.Lock, nativeSemanticOwner bool) (
 	}
 
 	db.bootstrapNegativeFilter(opts.NegativeLookupFilterBytes)
+	if gen.twigMetaCache != nil && db.meta.UserRootPageID != 0 {
+		warmTwigMetaCacheOnOpen(gen, db.meta.UserRootPageID)
+	}
 	db.pruner.Start(db, pruneWorkerOptions{
 		enabled:     !opts.DisableBackgroundPrune,
 		interval:    opts.PruneInterval,

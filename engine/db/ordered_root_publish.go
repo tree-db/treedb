@@ -573,7 +573,7 @@ func (db *DB) orderedRootZipperForOptionsWithAllocator(idx *indexGen, opts order
 	if alloc == nil {
 		return nil, errors.New("missing allocator")
 	}
-	if db != nil && idx.primary == nil && alloc == idx.allocator && db.orderedRootOptionsUseDefaultZipper(opts) && !opts.rejectDictionaryReads {
+	if db != nil && idx.primary == nil && alloc == idx.allocator && db.orderedRootOptionsUseDefaultZipper(opts) && !opts.rejectDictionaryReads && !idx.zipper.TwigLogEnabled() {
 		return idx.zipper, nil
 	}
 	z := idx.zipper.CloneWithAllocator(alloc)
@@ -581,6 +581,7 @@ func (db *DB) orderedRootZipperForOptionsWithAllocator(idx *indexGen, opts order
 	// directory input selects the primary route; the ordinary main user-root
 	// preference must not wrap every unrelated DATA root.
 	z.SetPrimaryDirectory(false)
+	z.SetTwigLogEnabled(false)
 	if _, bank := alloc.(*primaryDependencyAllocatorV5); bank {
 		z.SetPrimaryArena(nil)
 		z.SetPrimaryDirectory(false)

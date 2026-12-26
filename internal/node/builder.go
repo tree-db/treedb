@@ -78,6 +78,7 @@ type Builder struct {
 	internalPrefixStreamBytes int
 	internalPrefixState       internalPrefixChildDecodeState
 	internalPrefixFinalized   bool
+	twigMetaPageID            uint64
 }
 
 const (
@@ -440,6 +441,23 @@ func (b *Builder) ReleaseScratch() {
 // SetPageID sets the page ID (can be done at finish too).
 func (b *Builder) SetPageID(id uint64) {
 	b.pageID = id
+}
+
+// SetInternalTwigMetaPageID configures an 8-byte TwigMeta page ID footer for a
+// height-1 outer-leaf internal node. For non-prefix slotted builders this must
+// be called before adding entries (when Count() == 0).
+func (b *Builder) SetInternalTwigMetaPageID(id uint64) {
+	if b.pType != page.PageTypeInternal {
+		return
+	}
+	b.twigMetaPageID = id
+	if !b.internalPrefixCompression && !b.internalBaseDelta && b.count == 0 {
+		if id != 0 {
+			b.heapStart = len(b.data) - 8
+		} else {
+			b.heapStart = len(b.data)
+		}
+	}
 }
 
 // PageID returns the configured page ID.
@@ -1292,9 +1310,16 @@ func (b *Builder) finalize() {
 			}
 			if b.internalLeafLogRefs {
 				flags |= internalLeafLogRefsFlag
+				if b.twigMetaPageID != 0 {
+					flags |= internalTwigDeltaFlag
+				}
 			}
 		} else if b.internalLeafLogRefs {
 			flags |= internalLeafLogRefsFlag
+			if b.twigMetaPageID != 0 {
+				putUint64At(b.data, len(b.data)-8, b.twigMetaPageID)
+				flags |= internalTwigDeltaFlag
+			}
 		} else if internalBaseDeltaApplied {
 			flags |= internalBaseDeltaFlag
 			if b.internalBaseDeltaW == 2 {

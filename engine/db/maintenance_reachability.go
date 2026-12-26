@@ -890,7 +890,7 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 				}
 			}
 			var err error
-			if collectLeafFiles && !collectLeafTotals && !valueLogProjection && !verifyAlways && n.InternalLeafLogRefsEnabled() {
+			if collectLeafFiles && !collectLeafTotals && !valueLogProjection && !verifyAlways && n.InternalLeafLogRefsEnabled() && !n.HasInternalTwigMeta() {
 				err = n.ForEachInternalLeafLogFileID(func(fileID uint32) error {
 					if streamDirect {
 						activeRootHasLeafRef = true
@@ -2089,7 +2089,7 @@ func computeProtectedLeafMult(ctx context.Context, snap *Snapshot, protectedRoot
 			continue
 		case page.PageTypeInternal:
 			var err error
-			if !verifyAlways && n.InternalLeafLogRefsEnabled() {
+			if !verifyAlways && n.InternalLeafLogRefsEnabled() && !n.HasInternalTwigMeta() {
 				err = n.ForEachInternalLeafLogFileID(func(uint32) error {
 					hasLeafRefs = true
 					return nil

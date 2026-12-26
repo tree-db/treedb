@@ -981,6 +981,31 @@ func (db *DB) compactStorageWithOwner(ctx context.Context, opts CompactStorageOp
 			Classification: compactStorageClassifyLeafPageLogOwner(db.leafPageLog, CompactStorageLifecycleExclusiveMaintenance),
 		}
 	}
+	if db.indexOuterLeavesInValueLog {
+		hasDirtyTwig, dirtyErr := db.hasAnyDirtyTwigFast()
+		if dirtyErr != nil {
+			return stats, dirtyErr
+		}
+		if hasDirtyTwig {
+			// Seal the pre-drain writable leaf generation (which contains dead
+			// twig delta pages) before draining dirty twigs so freshly written
+			// clean base leaves land in a pristine 100%-live generation that
+			// LeafGenerationPack does not need to rewrite a second time.
+			if opts.Mode != CompactStorageQuick {
+				if err := db.runCompactStoragePhase(ctx, &stats, "seal-pre-twig-drain-leaf-generation", func() error {
+					_, _, sealErr := db.sealCompactStorageCurrentLeafGenerationWithStamp(compactLeafLog)
+					return sealErr
+				}); err != nil {
+					return stats, err
+				}
+			}
+			if err := db.runCompactStoragePhase(ctx, &stats, "twig-drain", func() error {
+				return db.drainAllTwigDeltasLocked(ctx)
+			}); err != nil {
+				return stats, err
+			}
+		}
+	}
 
 	initialStateUnchanged := func() bool {
 		if !initialAuditStateOK {

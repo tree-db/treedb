@@ -330,6 +330,14 @@ func (n *Node) WalkInternalChildrenBatch(stack *[]uint64, visitLeafBatch func([]
 	if n.Type() != page.PageTypeInternal {
 		return ErrInvalidType
 	}
+	if n.IsTwigMetaPage() {
+		return n.walkTwigMetaChildrenBatch(stack, visitLeafBatch)
+	}
+	if n.HasInternalTwigMeta() && stack != nil {
+		if metaID := n.InternalTwigMetaPageID(); metaID != 0 {
+			*stack = append(*stack, metaID)
+		}
+	}
 	if n.internalPrefixCompressed() {
 		if n.internalLeafLogRefs() {
 			return n.walkInternalPrefixLeafLogPtrsBatch(visitLeafBatch)
@@ -457,6 +465,9 @@ func (n *Node) walkInternalPlainLeafLogPtrsWithBuf(
 func (n *Node) ForEachInternalLeafLogFileID(fn func(uint32) error) error {
 	if n.Type() != page.PageTypeInternal {
 		return ErrInvalidType
+	}
+	if n.IsTwigMetaPage() {
+		return n.forEachTwigMetaLeafLogFileID(fn)
 	}
 	if !n.internalLeafLogRefs() {
 		return nil

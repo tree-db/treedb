@@ -1005,7 +1005,51 @@ func (db *DB) LeafGenerationPack(ctx context.Context, opts LeafGenerationPackOpt
 	if err := db.CheckStorageMaintenanceReady(); err != nil {
 		return stats, err
 	}
+	if err := db.admitLeafGenerationMaintenance(ctx, opts.MaintenanceLimits); err != nil {
+		return stats, err
+	}
+	db.mu.RLock()
+	manifestErr := opts.MaintenanceLimits.admitManifest(db.leafGenerationManifest)
+	db.mu.RUnlock()
+	if manifestErr != nil {
+		return stats, manifestErr
+	}
 	selectedPlan, err := db.validateLeafGenerationPackSelection(ctx, opts)
+	if err != nil {
+		stats.SourceGenerationIDs = append(stats.SourceGenerationIDs, selectedPlan.CandidateGenerationIDs...)
+		stats.SourceBytesTotal = selectedPlan.CandidateBytesTotal
+		stats.SourceBytesLive = selectedPlan.CandidateBytesLive
+		stats.SourceBytesDead = selectedPlan.CandidateBytesDead
+		stats.SourceBytesToCopy = selectedPlan.CandidateBytesToCopy
+		stats.ExpectedReclaimBytes = selectedPlan.ExpectedReclaimBytes
+		stats.ExpectedReclaimRatioPPM = selectedPlan.ExpectedReclaimRatioPPM
+		stats.ExpectedReclaimPerByteCopiedPPM = selectedPlan.ExpectedReclaimPerByteCopiedPPM
+		return stats, err
+	}
+	if len(opts.GenerationIDs) == 0 && len(selectedPlan.CandidateGenerationIDs) == 0 {
+		return stats, nil
+	}
+	hasDirty, dirtyErr := db.hasAnyDirtyTwigFast()
+	if dirtyErr != nil {
+		return stats, dirtyErr
+	}
+	if hasDirty {
+		if err := db.drainAllTwigDeltasLocked(ctx); err != nil {
+			return stats, err
+		}
+		selectedPlan, err = db.validateLeafGenerationPackSelection(ctx, opts)
+		if err != nil {
+			stats.SourceGenerationIDs = append(stats.SourceGenerationIDs, selectedPlan.CandidateGenerationIDs...)
+			stats.SourceBytesTotal = selectedPlan.CandidateBytesTotal
+			stats.SourceBytesLive = selectedPlan.CandidateBytesLive
+			stats.SourceBytesDead = selectedPlan.CandidateBytesDead
+			stats.SourceBytesToCopy = selectedPlan.CandidateBytesToCopy
+			stats.ExpectedReclaimBytes = selectedPlan.ExpectedReclaimBytes
+			stats.ExpectedReclaimRatioPPM = selectedPlan.ExpectedReclaimRatioPPM
+			stats.ExpectedReclaimPerByteCopiedPPM = selectedPlan.ExpectedReclaimPerByteCopiedPPM
+			return stats, err
+		}
+	}
 	stats.SourceGenerationIDs = append(stats.SourceGenerationIDs, selectedPlan.CandidateGenerationIDs...)
 	stats.SourceBytesTotal = selectedPlan.CandidateBytesTotal
 	stats.SourceBytesLive = selectedPlan.CandidateBytesLive
@@ -1014,9 +1058,6 @@ func (db *DB) LeafGenerationPack(ctx context.Context, opts LeafGenerationPackOpt
 	stats.ExpectedReclaimBytes = selectedPlan.ExpectedReclaimBytes
 	stats.ExpectedReclaimRatioPPM = selectedPlan.ExpectedReclaimRatioPPM
 	stats.ExpectedReclaimPerByteCopiedPPM = selectedPlan.ExpectedReclaimPerByteCopiedPPM
-	if err != nil {
-		return stats, err
-	}
 	return db.leafGenerationPackLocked(ctx, opts, selectedPlan, stats, nil)
 }
 

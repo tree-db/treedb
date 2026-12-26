@@ -1031,6 +1031,62 @@ type nativeCRUDInlinePlanIndexed struct {
 	keyArena          [128]byte
 }
 
+var nativeCRUDInlinePlanNoIndexPool = sync.Pool{
+	New: func() any {
+		return new(nativeCRUDInlinePlanNoIndex)
+	},
+}
+
+var nativeCRUDInlinePlanIndexedPool = sync.Pool{
+	New: func() any {
+		return new(nativeCRUDInlinePlanIndexed)
+	},
+}
+
+func putNativeCRUDInlinePlanNoIndex(wrap *nativeCRUDInlinePlanNoIndex) {
+	if wrap == nil {
+		return
+	}
+	clear(wrap.primaryEntries[:])
+	clear(wrap.rootNames[:])
+	clear(wrap.policies[:])
+	clear(wrap.keyArena[:])
+	wrap.plan = directBufferedInsertPlan{}
+	nativeCRUDInlinePlanNoIndexPool.Put(wrap)
+}
+
+func putNativeCRUDInlinePlanIndexed(wrap *nativeCRUDInlinePlanIndexed) {
+	if wrap == nil {
+		return
+	}
+	clear(wrap.primaryEntries[:])
+	clear(wrap.indexStateEntries[:])
+	clear(wrap.rootNames[:])
+	clear(wrap.policies[:])
+	clear(wrap.keyArena[:])
+	wrap.plan = directBufferedInsertPlan{}
+	nativeCRUDInlinePlanIndexedPool.Put(wrap)
+}
+
+// nativeCRUDPlanPoolHandle owns a pooled inline CRUD plan wrapper without
+// allocating a release closure. Callers release it once CommitNative has copied
+// all primary/index keys (releaseStageBuffersBeforeDurableWait / closeLocked).
+type nativeCRUDPlanPoolHandle struct {
+	noIndex *nativeCRUDInlinePlanNoIndex
+	indexed *nativeCRUDInlinePlanIndexed
+}
+
+func (h *nativeCRUDPlanPoolHandle) release() {
+	if h.noIndex != nil {
+		putNativeCRUDInlinePlanNoIndex(h.noIndex)
+		h.noIndex = nil
+	}
+	if h.indexed != nil {
+		putNativeCRUDInlinePlanIndexed(h.indexed)
+		h.indexed = nil
+	}
+}
+
 // The existing immutable primary/secondary builders are reused here. Index-state
 // uses exactly the same per-item encoder as the physical planner. Tombstones
 // represent the empty final document; no second mutable collection engine runs.
@@ -1123,6 +1179,49 @@ func buildNativeCRUDFinalPlanWithRootNames(name, primaryRootName, indexStateRoot
 		keyBuf = wrap.keyArena[:0]
 	}
 	return buildNativeCRUDFinalPlanCore(plan, nil, keyBuf, name, primaryRootName, indexStateRootName, opts, runtimes, changed, stateEntries, roots)
+}
+
+// buildNativeCRUDFinalPlanWithRootNamesPooled pools the small inline CRUD plan
+// wrappers (nativeCRUDInlinePlanNoIndex / nativeCRUDInlinePlanIndexed) for
+// callers that own the plan lifecycle through CommitNative and release the
+// returned nativeCRUDPlanPoolHandle after all primary keys have been copied.
+func buildNativeCRUDFinalPlanWithRootNamesPooled(name, primaryRootName, indexStateRootName string, opts collectionOptions, runtimes []indexRuntime, changed []preparedBatchUpdate, stateEntries, roots int) (*directBufferedInsertPlan, nativeCRUDPlanPoolHandle, error) {
+	persistIndexState := len(runtimes) > 0 && persistIndexStateForOptions(opts)
+	totalKeyBytes := 0
+	for i := range changed {
+		totalKeyBytes += len(changed[i].documentID)
+	}
+	var (
+		plan   *directBufferedInsertPlan
+		keyBuf []byte
+		handle nativeCRUDPlanPoolHandle
+	)
+	if !persistIndexState && len(changed) <= 4 && totalKeyBytes <= 128 && roots <= 2 {
+		wrap := nativeCRUDInlinePlanNoIndexPool.Get().(*nativeCRUDInlinePlanNoIndex)
+		handle.noIndex = wrap
+		plan = &wrap.plan
+		plan.primaryEntries = wrap.primaryEntries[:0]
+		plan.rootNames = wrap.rootNames[:0]
+		plan.policies = wrap.policies[:0]
+		keyBuf = wrap.keyArena[:0]
+	} else if len(changed) <= 4 && totalKeyBytes <= 128 && roots <= 8 && (!persistIndexState || stateEntries <= 4) {
+		wrap := nativeCRUDInlinePlanIndexedPool.Get().(*nativeCRUDInlinePlanIndexed)
+		handle.indexed = wrap
+		plan = &wrap.plan
+		plan.primaryEntries = wrap.primaryEntries[:0]
+		if persistIndexState {
+			plan.indexStateEntries = wrap.indexStateEntries[:0]
+		}
+		plan.rootNames = wrap.rootNames[:0]
+		plan.policies = wrap.policies[:0]
+		keyBuf = wrap.keyArena[:0]
+	}
+	built, err := buildNativeCRUDFinalPlanCore(plan, nil, keyBuf, name, primaryRootName, indexStateRootName, opts, runtimes, changed, stateEntries, roots)
+	if err != nil {
+		handle.release()
+		return nil, nativeCRUDPlanPoolHandle{}, err
+	}
+	return built, handle, nil
 }
 
 func buildNativeCRUDFinalPlanCore(plan *directBufferedInsertPlan, scratch *updateBatchPlanScratch, keyBuf []byte, name, primaryRootName, indexStateRootName string, opts collectionOptions, runtimes []indexRuntime, changed []preparedBatchUpdate, stateEntries, roots int) (*directBufferedInsertPlan, error) {

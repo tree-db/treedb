@@ -27,6 +27,12 @@ type nativeTypedUpdateImage struct {
 	updated []byte
 }
 
+type nativeCommitLifecycleHooks interface {
+	wantsBeforeDurableWait() bool
+	beforeDurableWaitHook(installed bool)
+	afterCommitNativeFallbackHook(installed bool)
+}
+
 type nativeJSONTxnBinding struct {
 	name                    string
 	incarnation             uint64
@@ -64,6 +70,7 @@ type nativeJSONTxnBinding struct {
 	inlineScalarBuf         [64]byte
 	inlineScalarStates      [4][][]byte
 	inlineScalarRefs        [4][]byte
+	directPlanHandle        nativeCRUDPlanPoolHandle
 }
 type NativeJSONTxn struct {
 	mu                                sync.Mutex
@@ -85,7 +92,20 @@ type NativeJSONTxn struct {
 	inlineStageIDs                    [4][]byte
 	inlineStageDocs                   [4]commitlog.CollectionDocument
 	inlineStageOrder                  [4]int
+	inlineReplaceDocs                 [8]commitlog.CollectionDocument
+	inlineReplaceInputs               [8][]byte
+	smallDocSlab                      []byte
+	smallDocSlabUsed                  int
+	smallDocSlabOverflow              [][]byte
+	templateScratch                   *insertBatchPlanScratch
+	templateArena                     []byte
+	templateArenaUsed                 int
+	templateArenaMinCap               int
+	templateArenaOverflow             [][]byte
 	depKeySlab                        []byte
+	depKeyChunkSlab                   []byte
+	depKeyChunkSlabUsed               int
+	depKeyChunkSlabOverflow           [][]byte
 	updatePayloadBuf                  []byte
 	batchMutations                    []memtable.COWMutation
 	batchMutationsUsed                int
@@ -114,9 +134,12 @@ type NativeJSONTxn struct {
 	beforeDurableWait                 func()
 	beforeDurableWaitInstalled        bool
 	admitStage0                       func(uint64) error
+	prepareValidation0                func([]byte) error
 	admitCommitFn                     func(uint64) error
 	beforeDurableWaitFn               func()
 	commitAfterCommit                 func()
+	commitHooks                       nativeCommitLifecycleHooks
+	commitAfterCommitHooks            nativeCommitLifecycleHooks
 	commitCountCoords                 []*collectionSchemaCoordinator
 	commitCountCoordBuf               [4]*collectionSchemaCoordinator
 	commitCountAppliedEarly           bool
@@ -142,6 +165,10 @@ const (
 	nativeJSONTxnBatchChangedPoolMaxCap = 8192    // 8192 * 184 B = 1.4375 MiB <= 2 MiB
 	nativeJSONTxnBatchMutPoolMaxCap     = 8192    // 8192 * 88 B = 0.6875 MiB <= 2 MiB
 	nativeJSONTxnBatchEffPoolMaxCap     = 16384   // 16384 * 88 B = 1.375 MiB <= 2 MiB
+	nativeJSONTxnSmallDocSlabMaxCap     = 64 << 10
+	nativeJSONTxnTemplateArenaMaxCap    = 64 << 10
+	nativeJSONTxnTemplateScratchMaxCap  = 4096
+	nativeJSONTxnDepKeyChunkSlabMaxCap  = 128 << 10
 )
 
 // Compile-time guard: every pooled NativeJSONTxn backing slice cap stays <= 2 MiB.
@@ -950,7 +977,7 @@ func (t *NativeJSONTxn) trackPointDependenciesBatchInto(namespace txnhistory.Nam
 	if keyLayout != depKeyLayoutFullSlab {
 		var spillSlab []byte
 		if keyLayout == depKeyLayoutSpillSlab && spillBytes > 0 {
-			spillSlab = make([]byte, spillBytes)
+			spillSlab = t.allocDepKeyChunk(int(spillBytes))
 		}
 		spillOff := 0
 		chunked := keyLayout == depKeyLayoutChunkedCoarse || keyLayout == depKeyLayoutChunkedStrict
@@ -1003,7 +1030,7 @@ func (t *NativeJSONTxn) trackPointDependenciesBatchInto(namespace txnhistory.Nam
 							}
 							chunkLen += uint64(jLen)
 						}
-						chunk = make([]byte, chunkLen)
+						chunk = t.allocDepKeyChunk(int(chunkLen))
 						chunkOff = 0
 						remSpill -= chunkLen
 					}
@@ -1040,7 +1067,7 @@ func (t *NativeJSONTxn) trackPointDependenciesBatchInto(namespace txnhistory.Nam
 			keySlab = t.depKeySlab[start:end:end]
 			t.depKeySlab = t.depKeySlab[:end]
 		} else {
-			keySlab = make([]byte, totalIDBytes)
+			keySlab = t.allocDepKeyChunk(int(totalIDBytes))
 		}
 	}
 	off := 0
@@ -1468,6 +1495,7 @@ type nativeCommitJournalState struct {
 	logicalGroupActive           bool
 	sealedIntent                 *backenddb.CommandWALIntent
 	afterCommitFallback          func(bool)
+	afterCommitHooks             nativeCommitLifecycleHooks
 }
 
 func (st *nativeCommitJournalState) runCommitFallback() {
@@ -1475,6 +1503,11 @@ func (st *nativeCommitJournalState) runCommitFallback() {
 		fn := st.afterCommitFallback
 		st.afterCommitFallback = nil
 		fn(st.commitNativeLogicalInstalled)
+	}
+	if st.afterCommitHooks != nil {
+		h := st.afterCommitHooks
+		st.afterCommitHooks = nil
+		h.afterCommitNativeFallbackHook(st.commitNativeLogicalInstalled)
 	}
 }
 
@@ -1502,6 +1535,11 @@ func (t *NativeJSONTxn) releaseAfterCommit() {
 		fn := t.commitAfterCommit
 		t.commitAfterCommit = nil
 		fn()
+	}
+	if t.commitAfterCommitHooks != nil {
+		h := t.commitAfterCommitHooks
+		t.commitAfterCommitHooks = nil
+		h.beforeDurableWaitHook(t.beforeDurableWaitInstalled)
 	}
 }
 
@@ -1661,8 +1699,15 @@ func (t *NativeJSONTxn) commitNativePlanWithJournal(sealed bool, apply *nativeCo
 }
 
 func (t *NativeJSONTxn) commitNativePlanWithJournalLocked(st *nativeCommitJournalState, sealed bool, apply *nativeCommandWALApplyCommit, typedGroup bool, stats *CollectionInsertStats, expired *bool, retry *nativeBSONSetRetry, projected **nativeInsertProjectedRefusal, journal *nativeOperationJournal) error {
+	hooks := t.commitHooks
+	t.commitHooks = nil
 	t.commitAfterCommit = t.beforeDurableWait
 	t.beforeDurableWait = nil
+	if hooks != nil && hooks.wantsBeforeDurableWait() {
+		t.commitAfterCommitHooks = hooks
+	} else {
+		t.commitAfterCommitHooks = nil
+	}
 	t.beforeDurableWaitInstalled = false
 	beforeLogical := t.beforeLogicalInstall
 	t.beforeLogicalInstall = nil
@@ -1678,6 +1723,7 @@ func (t *NativeJSONTxn) commitNativePlanWithJournalLocked(st *nativeCommitJourna
 	t.releaseLogicalInstallFence = nil
 	st.afterCommitFallback = t.afterCommitNativeFallback
 	t.afterCommitNativeFallback = nil
+	st.afterCommitHooks = hooks
 	if t.failure != nil {
 		return t.failure
 	}
@@ -1945,7 +1991,7 @@ func (t *NativeJSONTxn) commitNativePlanWithJournalLocked(st *nativeCommitJourna
 		}
 	}
 	t.commitCountAppliedEarly = false
-	if t.commitAfterCommit != nil {
+	if t.commitAfterCommit != nil || t.commitAfterCommitHooks != nil {
 		t.commitReleaseBuffersOnDurableWait = t.db != nil && t.db.NativeCommandWALGroupCommitActive()
 		if t.beforeDurableWaitFn == nil {
 			t.beforeDurableWaitFn = t.runBeforeDurableWait
@@ -1975,6 +2021,7 @@ func (t *NativeJSONTxn) commitNativePlanWithJournalLocked(st *nativeCommitJourna
 		st.runCommitFallback()
 	} else {
 		st.afterCommitFallback = nil
+		st.afterCommitHooks = nil
 	}
 	if t.commitCountAppliedEarly {
 		if err != nil {
@@ -2096,6 +2143,20 @@ func (t *NativeJSONTxn) stageAdmitFunc(g *nativeJSONTxnBinding) func(uint64) err
 	return func(bytes uint64) error { return t.admitStage(g, bytes) }
 }
 
+func (t *NativeJSONTxn) prepareValidationBinding0(doc []byte) error {
+	return t.prepareValidation(&t.bindings[0], doc)
+}
+
+func (t *NativeJSONTxn) prepareValidationFunc(g *nativeJSONTxnBinding) func([]byte) error {
+	if len(t.bindings) > 0 && g == &t.bindings[0] {
+		if t.prepareValidation0 == nil {
+			t.prepareValidation0 = t.prepareValidationBinding0
+		}
+		return t.prepareValidation0
+	}
+	return func(doc []byte) error { return t.prepareValidation(g, doc) }
+}
+
 func (t *NativeJSONTxn) Close() error {
 	if t == nil {
 		return nil
@@ -2142,9 +2203,33 @@ func (t *NativeJSONTxn) releasePooled() error {
 	multi := t.multiBacking
 	t.multiBacking = nil
 	admit0 := t.admitStage0
+	prepVal0 := t.prepareValidation0
 	admitCommit := t.admitCommitFn
 	beforeDurableWait := t.beforeDurableWaitFn
 	buf := t.updatePayloadBuf
+	smallDocSlab := t.smallDocSlab
+	if cap(smallDocSlab) > nativeJSONTxnSmallDocSlabMaxCap {
+		smallDocSlab = nil
+	} else if smallDocSlab != nil {
+		smallDocSlab = smallDocSlab[:cap(smallDocSlab)]
+	}
+	templateScratch := t.templateScratch
+	templateArena := t.templateArena
+	templateArenaMinCap := t.templateArenaMinCap
+	if cap(templateArena) > nativeJSONTxnTemplateArenaMaxCap {
+		templateArena = nil
+	} else if templateArena != nil {
+		templateArena = templateArena[:cap(templateArena)]
+	}
+	if templateArenaMinCap > nativeJSONTxnTemplateArenaMaxCap {
+		templateArenaMinCap = nativeJSONTxnTemplateArenaMaxCap
+	}
+	depKeyChunkSlab := t.depKeyChunkSlab
+	if cap(depKeyChunkSlab) > nativeJSONTxnDepKeyChunkSlabMaxCap {
+		depKeyChunkSlab = nil
+	} else if depKeyChunkSlab != nil {
+		depKeyChunkSlab = depKeyChunkSlab[:cap(depKeyChunkSlab)]
+	}
 	// t.Close() (closeLocked) has already cleared every used prefix of these
 	// pooled slices; enforce only the per-buffer retention cap here without re-clearing [:cap].
 	deps := t.pooledDeps
@@ -2190,9 +2275,15 @@ func (t *NativeJSONTxn) releasePooled() error {
 	}
 	*t = NativeJSONTxn{
 		admitStage0:         admit0,
+		prepareValidation0:  prepVal0,
 		admitCommitFn:       admitCommit,
 		beforeDurableWaitFn: beforeDurableWait,
 		updatePayloadBuf:    buf,
+		smallDocSlab:        smallDocSlab,
+		templateScratch:     templateScratch,
+		templateArena:       templateArena,
+		templateArenaMinCap: templateArenaMinCap,
+		depKeyChunkSlab:     depKeyChunkSlab,
 		pooledDeps:          deps,
 		batchMutations:      muts,
 		batchEffects:        effs,
@@ -2201,6 +2292,184 @@ func (t *NativeJSONTxn) releasePooled() error {
 	}
 	nativeJSONTxnPool.Put(t)
 	return err
+}
+
+// allocDepKeyChunk carves a bounded append-only byte span of exact length and
+// capacity n from the transaction's pooled depKeyChunkSlab for
+// trackPointDependenciesBatchInto. Spans never alias across multiple calls or
+// chunks within the same transaction and are reused only after
+// releaseStageBuffersBeforeDurableWait / closeLocked (once CommitNative has
+// copied all keys into the COW B-tree and transaction history).
+func (t *NativeJSONTxn) allocDepKeyChunk(n int) []byte {
+	if !t.pooled || n <= 0 || n > nativeJSONTxnDepKeyChunkSlabMaxCap {
+		return make([]byte, n)
+	}
+	used := t.depKeyChunkSlabUsed
+	if used == 0 {
+		if cap(t.depKeyChunkSlab) < n {
+			t.depKeyChunkSlab = make([]byte, n)
+		} else {
+			t.depKeyChunkSlab = t.depKeyChunkSlab[:cap(t.depKeyChunkSlab)]
+		}
+		t.depKeyChunkSlabUsed = n
+		return t.depKeyChunkSlab[:n:n]
+	}
+	if n <= cap(t.depKeyChunkSlab)-used {
+		end := used + n
+		t.depKeyChunkSlabUsed = end
+		return t.depKeyChunkSlab[used:end:end]
+	}
+	backingCap := n
+	total := used
+	overflowed := total > nativeJSONTxnDepKeyChunkSlabMaxCap
+	if !overflowed {
+		for _, ov := range t.depKeyChunkSlabOverflow {
+			if len(ov) > nativeJSONTxnDepKeyChunkSlabMaxCap-total {
+				overflowed = true
+				break
+			}
+			total += len(ov)
+		}
+	}
+	if !overflowed && n <= nativeJSONTxnDepKeyChunkSlabMaxCap-total {
+		backingCap = total + n
+	}
+	backing := make([]byte, n, backingCap)
+	t.depKeyChunkSlabOverflow = append(t.depKeyChunkSlabOverflow, backing)
+	return backing[:n:n]
+}
+
+func (t *NativeJSONTxn) clearAndPromoteDepKeyChunkSlabLocked() {
+	t.depKeyChunkSlabUsed = 0
+	if len(t.depKeyChunkSlabOverflow) > 0 {
+		var promoted []byte
+		bestCap := cap(t.depKeyChunkSlab)
+		for i, ov := range t.depKeyChunkSlabOverflow {
+			if t.pooled && cap(ov) > bestCap && cap(ov) <= nativeJSONTxnDepKeyChunkSlabMaxCap {
+				promoted = ov
+				bestCap = cap(ov)
+			}
+			t.depKeyChunkSlabOverflow[i] = nil
+		}
+		t.depKeyChunkSlabOverflow = nil
+		if promoted != nil {
+			t.depKeyChunkSlab = promoted[:cap(promoted)]
+		}
+	}
+	if !t.pooled {
+		t.depKeyChunkSlab = nil
+	}
+}
+
+// allocSmallDocSlab carves an append-only byte span of length and capacity n
+// from the transaction's pooled small-document slab so multiple statements in
+// one transaction never alias each other's row payloads.
+func (t *NativeJSONTxn) allocSmallDocSlab(n int) []byte {
+	if !t.pooled || n <= 0 || n > nativeJSONTxnSmallDocSlabMaxCap {
+		return make([]byte, n)
+	}
+	used := t.smallDocSlabUsed
+	if used == 0 {
+		if cap(t.smallDocSlab) < n {
+			t.smallDocSlab = make([]byte, n)
+		} else {
+			t.smallDocSlab = t.smallDocSlab[:cap(t.smallDocSlab)]
+		}
+		t.smallDocSlabUsed = n
+		return t.smallDocSlab[:n:n]
+	}
+	if n <= cap(t.smallDocSlab)-used {
+		end := used + n
+		t.smallDocSlabUsed = end
+		return t.smallDocSlab[used:end:end]
+	}
+	backingCap := n
+	total := used
+	overflowed := total > nativeJSONTxnSmallDocSlabMaxCap
+	if !overflowed {
+		for _, ov := range t.smallDocSlabOverflow {
+			if len(ov) > nativeJSONTxnSmallDocSlabMaxCap-total {
+				overflowed = true
+				break
+			}
+			total += len(ov)
+		}
+	}
+	if !overflowed && n <= nativeJSONTxnSmallDocSlabMaxCap-total {
+		backingCap = total + n
+	}
+	backing := make([]byte, n, backingCap)
+	t.smallDocSlabOverflow = append(t.smallDocSlabOverflow, backing)
+	return backing[:n:n]
+}
+
+func (t *NativeJSONTxn) clearAndPromoteSmallDocSlabLocked() {
+	t.smallDocSlabUsed = 0
+	if len(t.smallDocSlabOverflow) > 0 {
+		var promoted []byte
+		bestCap := cap(t.smallDocSlab)
+		for i, ov := range t.smallDocSlabOverflow {
+			if t.pooled && cap(ov) > bestCap && cap(ov) <= nativeJSONTxnSmallDocSlabMaxCap {
+				promoted = ov
+				bestCap = cap(ov)
+			}
+			t.smallDocSlabOverflow[i] = nil
+		}
+		t.smallDocSlabOverflow = nil
+		if promoted != nil {
+			t.smallDocSlab = promoted[:cap(promoted)]
+		}
+	}
+	if !t.pooled {
+		t.smallDocSlab = nil
+	}
+}
+
+func (t *NativeJSONTxn) clearAndPromoteTemplateScratchLocked() {
+	totalUsed := t.templateArenaUsed
+	t.templateArenaUsed = 0
+	if len(t.templateArenaOverflow) > 0 {
+		var promoted []byte
+		bestCap := cap(t.templateArena)
+		for i, ov := range t.templateArenaOverflow {
+			if len(ov) <= nativeJSONTxnTemplateArenaMaxCap-totalUsed {
+				totalUsed += len(ov)
+			} else {
+				totalUsed = nativeJSONTxnTemplateArenaMaxCap + 1
+			}
+			if t.pooled && cap(ov) > bestCap && cap(ov) <= nativeJSONTxnTemplateArenaMaxCap {
+				promoted = ov
+				bestCap = cap(ov)
+			}
+			t.templateArenaOverflow[i] = nil
+		}
+		t.templateArenaOverflow = nil
+		if promoted != nil {
+			t.templateArena = promoted[:cap(promoted)]
+		}
+		if t.pooled && totalUsed > cap(t.templateArena) && totalUsed <= nativeJSONTxnTemplateArenaMaxCap && totalUsed > t.templateArenaMinCap {
+			t.templateArenaMinCap = totalUsed
+		}
+	}
+	if sc := t.templateScratch; sc != nil {
+		clear(sc.templatePrepared)
+		if cap(sc.templatePrepared) > nativeJSONTxnTemplateScratchMaxCap {
+			sc.templatePrepared = nil
+		} else if sc.templatePrepared != nil {
+			sc.templatePrepared = sc.templatePrepared[:0]
+		}
+		if cap(sc.templateHashOffsets) > nativeJSONTxnTemplateScratchMaxCap {
+			sc.templateHashOffsets = nil
+		} else if sc.templateHashOffsets != nil {
+			sc.templateHashOffsets = sc.templateHashOffsets[:0]
+		}
+		sc.templateConversionArena = nil
+	}
+	if !t.pooled {
+		t.templateArena = nil
+		t.templateArenaMinCap = 0
+		t.templateScratch = nil
+	}
 }
 
 func allocPooledBatchSlice[T any](pooled bool, buf *[]T, used *int, overflow *[][]T, n, maxCap int, zeroReused bool) []T {
@@ -2319,9 +2588,11 @@ func (t *NativeJSONTxn) releaseStageBuffersBeforeDurableWait() {
 	// references into refunded staging buffers during durable wait, without
 	// rescanning unused capacity.
 	t.clearAndPromoteBatchBuffersLocked()
+	hasTyped := false
 	for i := range t.bindings {
 		g := &t.bindings[i]
 		if g.typed != nil {
+			hasTyped = true
 			continue
 		}
 		docCountDelta := g.docCountDelta
@@ -2331,6 +2602,7 @@ func (t *NativeJSONTxn) releaseStageBuffersBeforeDurableWait() {
 		if probeLease != nil {
 			probeLease.Close()
 		}
+		g.directPlanHandle.release()
 		*g = nativeJSONTxnBinding{
 			docCountDelta:      docCountDelta,
 			docCountInvalidate: docCountInvalidate,
@@ -2347,6 +2619,11 @@ func (t *NativeJSONTxn) releaseStageBuffersBeforeDurableWait() {
 			}
 		}
 	}
+	if !hasTyped {
+		t.clearAndPromoteSmallDocSlabLocked()
+		t.clearAndPromoteTemplateScratchLocked()
+		t.clearAndPromoteDepKeyChunkSlabLocked()
+	}
 }
 
 func (t *NativeJSONTxn) closeLocked() (error, []*memtable.COWExternalLease, *memtable.COWExternalLease) {
@@ -2358,6 +2635,7 @@ func (t *NativeJSONTxn) closeLocked() (error, []*memtable.COWExternalLease, *mem
 		if probeLease != nil {
 			probeLease.Close()
 		}
+		t.bindings[i].directPlanHandle.release()
 		// Plans and probes may borrow typed row IDs; detach the complete binding
 		// before a cancelled delta's original vector receipt can refund.
 		t.bindings[i] = nativeJSONTxnBinding{}
@@ -2375,14 +2653,21 @@ func (t *NativeJSONTxn) closeLocked() (error, []*memtable.COWExternalLease, *mem
 	t.dependencies = nil
 	clear(t.inlineDeps[:])
 	t.clearAndPromoteBatchBuffersLocked()
+	t.clearAndPromoteSmallDocSlabLocked()
+	t.clearAndPromoteTemplateScratchLocked()
+	t.clearAndPromoteDepKeyChunkSlabLocked()
 	t.inlinePrefetchIDsUsed = 0
 	clear(t.inlineStageIDs[:])
 	clear(t.inlineStageDocs[:])
+	clear(t.inlineReplaceDocs[:])
+	clear(t.inlineReplaceInputs[:])
 	t.depKeySlab = nil
 	t.preparedPub = backenddb.NativePreparedPublication{}
 	t.beforeDurableWait = nil
 	t.beforeDurableWaitInstalled = false
 	t.commitAfterCommit = nil
+	t.commitHooks = nil
+	t.commitAfterCommitHooks = nil
 	clear(t.commitCountCoords)
 	t.commitCountCoords = nil
 	clear(t.commitCountCoordBuf[:])

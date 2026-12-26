@@ -8449,6 +8449,240 @@ type txnNativeCommitPrep struct {
 	pooledBoundCols map[string]struct{}
 	batches         []txnNativeColBatch
 	sortedKeys      []string
+
+	// Transient per-attempt commitNativeLocked hook/cleanup state. Always reset
+	// on attempt entry/exit and before pool return so no references leak.
+	hookTx               *Transaction
+	hookManager          *CollectionManager
+	hookCS               *txnCommitShardTable
+	hookRecorded         *bool
+	hookUnlockCommitMu   func()
+	hookInFlightSlot     *txnInFlightSlot
+	hookReservedKeys     []txnKeyID
+	hookReservedCols     []string
+	hookReservedKeysBuf  [4]txnKeyID
+	hookReservedColsBuf  [2]string
+	hookWriteShardMask   uint64
+	hookConcurrentNative bool
+	hookInFlightActive   bool
+	hookInFlightReleased bool
+	hookCSActive         bool
+	hookCSCaptured       bool
+	hookCSExclusive      bool
+	hookCSExited         bool
+	hookSeqFenceLocked   bool
+	hookAssignedSeq      uint64
+	hookLogicalInstalled bool
+	hookELREarlyRelease  bool
+	hookWantBeforeDur    bool
+
+	// Cached bound method values (initialized once per pooled struct, never cleared).
+	beforeLogicalInstallFn func()
+	afterLogicalInstallFn  func(bool)
+}
+
+func (p *txnNativeCommitPrep) resetHookState() {
+	if p == nil {
+		return
+	}
+	clear(p.hookReservedKeys)
+	p.hookReservedKeys = nil
+	clear(p.hookReservedCols)
+	p.hookReservedCols = nil
+	clear(p.hookReservedKeysBuf[:])
+	clear(p.hookReservedColsBuf[:])
+	p.hookTx = nil
+	p.hookManager = nil
+	p.hookCS = nil
+	p.hookRecorded = nil
+	p.hookUnlockCommitMu = nil
+	p.hookInFlightSlot = nil
+	p.hookWriteShardMask = 0
+	p.hookConcurrentNative = false
+	p.hookInFlightActive = false
+	p.hookInFlightReleased = false
+	p.hookCSActive = false
+	p.hookCSCaptured = false
+	p.hookCSExclusive = false
+	p.hookCSExited = false
+	p.hookSeqFenceLocked = false
+	p.hookAssignedSeq = 0
+	p.hookLogicalInstalled = false
+	p.hookELREarlyRelease = false
+	p.hookWantBeforeDur = false
+}
+
+func (p *txnNativeCommitPrep) unlockSeqFence() {
+	if p.hookSeqFenceLocked {
+		p.hookSeqFenceLocked = false
+		p.hookCS.nativeSeqFence.Unlock()
+	}
+}
+
+func (p *txnNativeCommitPrep) exitCS() {
+	if p.hookCSActive && !p.hookCSExited {
+		p.hookCSExited = true
+		p.hookManager.exitChangeStreamCommit(p.hookCSExclusive)
+	}
+}
+
+func (p *txnNativeCommitPrep) finishInFlight(shouldRecord bool, preAssignedSeq uint64) {
+	if !p.hookInFlightActive || p.hookInFlightReleased {
+		return
+	}
+	p.hookInFlightReleased = true
+	m := p.hookManager
+	cs := p.hookCS
+	tx := p.hookTx
+	recorded := p.hookRecorded
+	writeShardMask := p.hookWriteShardMask
+	m.txnCommitMu.RLock()
+	var (
+		recordedNow bool
+		newSeq      uint64
+	)
+	if writeShardMask != 0 {
+		cs.lockShardMask(writeShardMask)
+		if shouldRecord && !*recorded {
+			*recorded = true
+			recordedNow = true
+			if preAssignedSeq != 0 {
+				newSeq = preAssignedSeq
+			} else {
+				newSeq = m.txnSeq.Add(1)
+			}
+			if m.activeTxnCount.Load() > 1 {
+				tx.recordCommittedKeysIntoLockedShards(cs, writeShardMask, newSeq)
+			}
+		}
+		for _, k := range p.hookReservedKeys {
+			s := &cs.shards[txnKeyShardIndex(k.collection, k.docID)]
+			if s.inFlight != nil {
+				delete(s.inFlight, k)
+			}
+		}
+		cs.unlockShardMask(writeShardMask)
+	} else if shouldRecord && !*recorded {
+		*recorded = true
+		recordedNow = true
+		if preAssignedSeq != 0 {
+			newSeq = preAssignedSeq
+		} else {
+			newSeq = m.txnSeq.Add(1)
+		}
+	}
+	cs.colVerMu.Lock()
+	if recordedNow && m.activeTxnCount.Load() > 1 {
+		tx.recordCommittedCollectionsLocked(cs, newSeq)
+	}
+	for _, colName := range p.hookReservedCols {
+		if n := cs.inFlightCols[colName]; n <= 1 {
+			delete(cs.inFlightCols, colName)
+		} else {
+			cs.inFlightCols[colName] = n - 1
+		}
+	}
+	cs.colVerMu.Unlock()
+	cs.inFlightCount.Add(-1)
+	if p.hookInFlightSlot != nil {
+		p.hookInFlightSlot.close()
+	}
+	m.txnCommitMu.RUnlock()
+	if recordedNow && cs.totalKeyVer.Load() >= txnKeyVerIncrementalPruneThreshold {
+		cs.pruneStaleIncremental(0, m.minActiveTxnSeq(tx))
+	}
+}
+
+func (p *txnNativeCommitPrep) beforeLogicalInstallHook() {
+	p.hookCS.nativeSeqFence.Lock()
+	p.hookSeqFenceLocked = true
+}
+
+func (p *txnNativeCommitPrep) afterLogicalInstallHook(installed bool) {
+	if installed {
+		p.hookLogicalInstalled = true
+		if p.hookTx.testBeforeNativeSeqBump != nil {
+			p.hookTx.testBeforeNativeSeqBump()
+		}
+		if p.hookAssignedSeq == 0 {
+			p.hookAssignedSeq = p.hookManager.txnSeq.Add(1)
+		}
+	}
+	p.unlockSeqFence()
+}
+
+func (p *txnNativeCommitPrep) wantsBeforeDurableWait() bool {
+	return p.hookWantBeforeDur
+}
+
+func (p *txnNativeCommitPrep) afterCommitNativeFallbackHook(installed bool) {
+	if !p.hookConcurrentNative {
+		if installed {
+			p.hookLogicalInstalled = true
+		}
+		return
+	}
+	if installed {
+		p.hookLogicalInstalled = true
+		if p.hookAssignedSeq == 0 {
+			if !p.hookSeqFenceLocked {
+				p.hookCS.nativeSeqFence.Lock()
+				p.hookSeqFenceLocked = true
+			}
+			if p.hookTx.testBeforeNativeSeqBump != nil {
+				p.hookTx.testBeforeNativeSeqBump()
+			}
+			p.hookAssignedSeq = p.hookManager.txnSeq.Add(1)
+		}
+	}
+	p.unlockSeqFence()
+}
+
+func (p *txnNativeCommitPrep) beforeDurableWaitHook(installed bool) {
+	if !installed {
+		return
+	}
+	if p.hookConcurrentNative {
+		p.hookLogicalInstalled = true
+		if p.hookAssignedSeq == 0 {
+			if p.hookTx.testBeforeNativeSeqBump != nil {
+				p.hookTx.testBeforeNativeSeqBump()
+			}
+			p.hookAssignedSeq = p.hookManager.txnSeq.Add(1)
+		}
+		p.unlockSeqFence()
+		// When change streams were inactive at commit entry (!csCaptured),
+		// logical cut installation is already visible to any future Watch
+		// baseline, so release changeStreamCommitMu.RLock() BEFORE
+		// finishInFlight reacquires m.txnCommitMu.RLock() (and before WAL
+		// durability wait). This preserves strict global lock order
+		// (txnCommitMu -> changeStreamCommitMu -> writeMu -> writerMu ->
+		// nativeSeqFence -> cutMu) and prevents a 3-way deadlock with Watch
+		// (changeStreamCommitMu.Lock) and serialized/mixed-DDL commits
+		// (txnCommitMu.Lock -> changeStreamCommitMu.RLock).
+		if !p.hookCSCaptured {
+			p.exitCS()
+		}
+		if p.hookELREarlyRelease {
+			// General MVCC Early Lock Release (ELR): once tx1's WAL frame is
+			// appended (ticket1 assigned) and its COW cut is logically installed,
+			// publish committed key versions and clear in-flight reservations
+			// under m.txnCommitMu via finishInFlight, and ONLY AFTER
+			// m.txnCommitMu is released, release tx.rowLocks so lock order never
+			// nests m.txnCommitMu and txnRowLockShard.mu.
+			p.finishInFlight(true, p.hookAssignedSeq)
+			p.hookTx.releaseRowLocksLocked()
+		}
+		return
+	}
+	p.hookLogicalInstalled = true
+	if !*p.hookRecorded {
+		*p.hookRecorded = true
+		newSeq := p.hookManager.txnSeq.Add(1)
+		p.hookTx.recordCommittedKeysLocked(newSeq)
+	}
+	p.exitCS()
+	p.hookUnlockCommitMu()
 }
 
 func (p *txnNativeCommitPrep) hasBoundCol(name string) bool {
@@ -8503,6 +8737,7 @@ func releaseNativeCommitPrep(prep *txnNativeCommitPrep) {
 	if prep == nil {
 		return
 	}
+	prep.resetHookState()
 	prep.writeColNames = resetPooledStrings(prep.writeColNames, txnNativeCommitPrepPoolMaxCols)
 	prep.boundColNames = resetPooledStrings(prep.boundColNames, txnNativeCommitPrepPoolMaxCols)
 	if prep.sortedKeys != nil {
@@ -8725,12 +8960,20 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 		prep = tx.prepareNativeCommitLocked()
 		defer releaseNativeCommitPrep(prep)
 	}
+	prep.resetHookState()
+	defer prep.resetHookState()
 	boundColNames := prep.boundColNames
 
 	// 1. Version-based conflict check (catches ABA, point-read, and serializable scan conflicts),
 	// plus in-flight key/collection conflicts against concurrent native commits.
 	m := tx.manager
 	cs := tx.getCommitState()
+	prep.hookTx = tx
+	prep.hookManager = m
+	prep.hookCS = cs
+	prep.hookRecorded = recorded
+	prep.hookUnlockCommitMu = unlockCommitMu
+	prep.hookConcurrentNative = concurrentNative
 	validateReads := tx.shouldValidateReadsLocked()
 
 	var shardMask uint64
@@ -8748,16 +8991,6 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 		}
 	}
 
-	var (
-		inFlightSlot     *txnInFlightSlot
-		reservedKeys     []txnKeyID
-		reservedCols     []string
-		reservedKeysBuf  [4]txnKeyID
-		reservedColsBuf  [2]string
-		writeShardMask   uint64
-		inFlightReleased bool
-		finishInFlight   func(shouldRecord bool, preAssignedSeq uint64)
-	)
 	if shardMask != 0 {
 		cs.lockShardMask(shardMask)
 		for colName, st := range tx.collections {
@@ -8790,9 +9023,10 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 		}
 		if concurrentNative {
 			tx.inFlightSlot = txnInFlightSlot{}
-			inFlightSlot = &tx.inFlightSlot
-			reservedKeys = reservedKeysBuf[:0]
-			reservedCols = reservedColsBuf[:0]
+			prep.hookInFlightSlot = &tx.inFlightSlot
+			reservedKeys := prep.hookReservedKeysBuf[:0]
+			reservedCols := prep.hookReservedColsBuf[:0]
+			var writeShardMask uint64
 			for _, colName := range prep.writeColNames {
 				st := tx.collections[colName]
 				if st == nil || !st.hasWrites || len(st.writes) == 0 {
@@ -8807,7 +9041,7 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 					if s.inFlight == nil {
 						s.inFlight = make(map[txnKeyID]*txnInFlightSlot, 16)
 					}
-					s.inFlight[k] = inFlightSlot
+					s.inFlight[k] = prep.hookInFlightSlot
 					if n := len(s.inFlight); n > s.inFlightPeak {
 						s.inFlightPeak = n
 					}
@@ -8815,6 +9049,9 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 					reservedKeys = append(reservedKeys, k)
 				}
 			}
+			prep.hookReservedKeys = reservedKeys
+			prep.hookReservedCols = reservedCols
+			prep.hookWriteShardMask = writeShardMask
 			cs.inFlightCount.Add(1)
 		}
 		cs.unlockShardMask(shardMask)
@@ -8827,73 +9064,13 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 		if cs.inFlightCols == nil {
 			cs.inFlightCols = make(map[string]int, 8)
 		}
-		for _, colName := range reservedCols {
+		for _, colName := range prep.hookReservedCols {
 			cs.inFlightCols[colName]++
 		}
 		cs.colVerMu.Unlock()
 
-		finishInFlight = func(shouldRecord bool, preAssignedSeq uint64) {
-			if inFlightReleased {
-				return
-			}
-			inFlightReleased = true
-			m.txnCommitMu.RLock()
-			var (
-				recordedNow bool
-				newSeq      uint64
-			)
-			if writeShardMask != 0 {
-				cs.lockShardMask(writeShardMask)
-				if shouldRecord && !*recorded {
-					*recorded = true
-					recordedNow = true
-					if preAssignedSeq != 0 {
-						newSeq = preAssignedSeq
-					} else {
-						newSeq = m.txnSeq.Add(1)
-					}
-					if m.activeTxnCount.Load() > 1 {
-						tx.recordCommittedKeysIntoLockedShards(cs, writeShardMask, newSeq)
-					}
-				}
-				for _, k := range reservedKeys {
-					s := &cs.shards[txnKeyShardIndex(k.collection, k.docID)]
-					if s.inFlight != nil {
-						delete(s.inFlight, k)
-					}
-				}
-				cs.unlockShardMask(writeShardMask)
-			} else if shouldRecord && !*recorded {
-				*recorded = true
-				recordedNow = true
-				if preAssignedSeq != 0 {
-					newSeq = preAssignedSeq
-				} else {
-					newSeq = m.txnSeq.Add(1)
-				}
-			}
-			cs.colVerMu.Lock()
-			if recordedNow && m.activeTxnCount.Load() > 1 {
-				tx.recordCommittedCollectionsLocked(cs, newSeq)
-			}
-			for _, colName := range reservedCols {
-				if n := cs.inFlightCols[colName]; n <= 1 {
-					delete(cs.inFlightCols, colName)
-				} else {
-					cs.inFlightCols[colName] = n - 1
-				}
-			}
-			cs.colVerMu.Unlock()
-			cs.inFlightCount.Add(-1)
-			if inFlightSlot != nil {
-				inFlightSlot.close()
-			}
-			m.txnCommitMu.RUnlock()
-			if recordedNow && cs.totalKeyVer.Load() >= txnKeyVerIncrementalPruneThreshold {
-				cs.pruneStaleIncremental(0, m.minActiveTxnSeq(tx))
-			}
-		}
-		defer finishInFlight(false, 0)
+		prep.hookInFlightActive = true
+		defer prep.finishInFlight(false, 0)
 		unlockCommitMu()
 	} else if tx.opts.Isolation == IsolationSerializable {
 		for colName, st := range tx.collections {
@@ -8931,7 +9108,7 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 	if tx.testWrapNativeCore != nil {
 		ntx.core = tx.testWrapNativeCore(ntx.core)
 	}
-	defer func() { _ = ntx.releasePooled() }()
+	defer ntx.releasePooled()
 
 	// Close the ABA window between releasing txnCommitMu and nativeJSON.Begin:
 	// write keys are reserved in per-shard inFlight maps and serializable scans
@@ -9191,7 +9368,7 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 		}
 		if len(replaceIDs) > 0 {
 			anyPhysicalMutation = true
-			if _, err := ntx.replaceBatchInto(b.colName, replaceIDs, replaceDocs); err != nil {
+			if err := ntx.replaceBatchIntoNoResult(b.colName, replaceIDs, replaceDocs); err != nil {
 				return false, err
 			}
 		}
@@ -9227,14 +9404,10 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 		tx.beforeNativeCommit()
 	}
 	csCaptured, csExclusive := tx.manager.enterChangeStreamCommit()
-	csExited := false
-	exitCS := func() {
-		if !csExited {
-			csExited = true
-			tx.manager.exitChangeStreamCommit(csExclusive)
-		}
-	}
-	defer exitCS()
+	prep.hookCSActive = true
+	prep.hookCSCaptured = csCaptured
+	prep.hookCSExclusive = csExclusive
+	defer prep.exitCS()
 	if csCaptured && anyChangedRebaseWithoutOldDoc && retryForOldDoc != nil {
 		// A change-stream watcher registered after rebase resolution skipped
 		// out.oldDoc and before enterChangeStreamCommit() acquired
@@ -9244,122 +9417,30 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 		*retryForOldDoc = true
 		return false, nil
 	}
-	var (
-		seqFenceLocked   bool
-		assignedSeq      uint64
-		logicalInstalled bool
-	)
-	unlockSeqFence := func() {
-		if seqFenceLocked {
-			seqFenceLocked = false
-			cs.nativeSeqFence.Unlock()
-		}
-	}
-	defer unlockSeqFence()
+	defer prep.unlockSeqFence()
 	if concurrentNative {
-		elrEarlyRelease := !validateOnly && !csCaptured && unlockCommitMu != nil && recorded != nil && ntx.db != nil && ntx.db.NativeCommandWALGroupCommitActive()
+		if prep.beforeLogicalInstallFn == nil {
+			prep.beforeLogicalInstallFn = prep.beforeLogicalInstallHook
+			prep.afterLogicalInstallFn = prep.afterLogicalInstallHook
+		}
+		prep.hookELREarlyRelease = !validateOnly && !csCaptured && unlockCommitMu != nil && recorded != nil && ntx.db != nil && ntx.db.NativeCommandWALGroupCommitActive()
+		prep.hookWantBeforeDur = true
 		// Acquire nativeSeqFence ONLY inside BeforeLogicalInstall immediately
 		// before publishing the logical COW cut (after checkpoint admission
 		// waits, rollover/pressure retries, canonical preparation, and command-
 		// WAL append complete) and release it immediately in AfterLogicalInstall
 		// after bumping m.txnSeq.Add(1), BEFORE writerMu.Unlock(), any
 		// checkpoint/WAL durability wait, or finishInFlight.
-		ntx.beforeLogicalInstall = func() {
-			cs.nativeSeqFence.Lock()
-			seqFenceLocked = true
-		}
-		ntx.afterLogicalInstall = func(installed bool) {
-			if installed {
-				logicalInstalled = true
-				if tx.testBeforeNativeSeqBump != nil {
-					tx.testBeforeNativeSeqBump()
-				}
-				if assignedSeq == 0 {
-					assignedSeq = tx.manager.txnSeq.Add(1)
-				}
-			}
-			unlockSeqFence()
-		}
+		ntx.beforeLogicalInstall = prep.beforeLogicalInstallFn
+		ntx.afterLogicalInstall = prep.afterLogicalInstallFn
 		ntx.logicalInstallFenceKey = uintptr(unsafe.Pointer(cs))
 		ntx.acquireLogicalInstallFence = cs.nativeSeqFenceLockFn
 		ntx.releaseLogicalInstallFence = cs.nativeSeqFenceUnlockFn
-		ntx.bumpLogicalInstallSeq = ntx.afterLogicalInstall
-		ntx.afterCommitNativeFallback = func(installed bool) {
-			if installed {
-				logicalInstalled = true
-				if assignedSeq == 0 {
-					if !seqFenceLocked {
-						cs.nativeSeqFence.Lock()
-						seqFenceLocked = true
-					}
-					if tx.testBeforeNativeSeqBump != nil {
-						tx.testBeforeNativeSeqBump()
-					}
-					assignedSeq = tx.manager.txnSeq.Add(1)
-				}
-			}
-			unlockSeqFence()
-		}
-		ntx.beforeDurableWait = func() {
-			if !ntx.beforeDurableWaitInstalled {
-				return
-			}
-			logicalInstalled = true
-			if assignedSeq == 0 {
-				if tx.testBeforeNativeSeqBump != nil {
-					tx.testBeforeNativeSeqBump()
-				}
-				assignedSeq = tx.manager.txnSeq.Add(1)
-			}
-			unlockSeqFence()
-			// When change streams were inactive at commit entry (!csCaptured),
-			// logical cut installation is already visible to any future Watch
-			// baseline, so release changeStreamCommitMu.RLock() BEFORE
-			// finishInFlight reacquires m.txnCommitMu.RLock() (and before WAL
-			// durability wait). This preserves strict global lock order
-			// (txnCommitMu -> changeStreamCommitMu -> writeMu -> writerMu ->
-			// nativeSeqFence -> cutMu) and prevents a 3-way deadlock with Watch
-			// (changeStreamCommitMu.Lock) and serialized/mixed-DDL commits
-			// (txnCommitMu.Lock -> changeStreamCommitMu.RLock).
-			if !csCaptured {
-				exitCS()
-			}
-			if elrEarlyRelease {
-				// General MVCC Early Lock Release (ELR): once tx1's WAL frame is
-				// appended (ticket1 assigned) and its COW cut is logically installed,
-				// publish committed key versions and clear in-flight reservations
-				// under m.txnCommitMu via finishInFlight, and ONLY AFTER
-				// m.txnCommitMu is released, release tx.rowLocks so lock order never
-				// nests m.txnCommitMu and txnRowLockShard.mu.
-				finishInFlight(true, assignedSeq)
-				tx.releaseRowLocksLocked()
-			}
-		}
+		ntx.bumpLogicalInstallSeq = prep.afterLogicalInstallFn
+		ntx.commitHooks = prep
 	} else {
-		ntx.afterCommitNativeFallback = func(installed bool) {
-			if installed {
-				logicalInstalled = true
-			}
-		}
-		if !validateOnly && !csCaptured && unlockCommitMu != nil && recorded != nil && ntx.db != nil && ntx.db.NativeCommandWALGroupCommitActive() {
-			ntx.beforeDurableWait = func() {
-				// Only run after logical install inside native.BeforeDurableWait.
-				// Skip fallback invocations from early error exits (including
-				// all-typed/columnar bindings not zeroed by
-				// releaseStageBuffersBeforeDurableWait).
-				if !ntx.beforeDurableWaitInstalled {
-					return
-				}
-				logicalInstalled = true
-				if !*recorded {
-					*recorded = true
-					newSeq := tx.manager.txnSeq.Add(1)
-					tx.recordCommittedKeysLocked(newSeq)
-				}
-				exitCS()
-				unlockCommitMu()
-			}
-		}
+		prep.hookWantBeforeDur = !validateOnly && !csCaptured && unlockCommitMu != nil && recorded != nil && ntx.db != nil && ntx.db.NativeCommandWALGroupCommitActive()
+		ntx.commitHooks = prep
 	}
 	var projectedRefusal *nativeInsertProjectedRefusal
 	var observeProjection **nativeInsertProjectedRefusal
@@ -9368,17 +9449,17 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 		observeProjection = &projectedRefusal
 	}
 	err = ntx.commitNativePlanObserved(false, nil, false, nil, nil, nil, observeProjection)
-	unlockSeqFence()
-	mustRecord := err == nil || backenddb.CommitPublicationAccepted(err) || errors.Is(err, ErrCommitAmbiguous) || logicalInstalled || assignedSeq != 0
+	prep.unlockSeqFence()
+	mustRecord := err == nil || backenddb.CommitPublicationAccepted(err) || errors.Is(err, ErrCommitAmbiguous) || prep.hookLogicalInstalled || prep.hookAssignedSeq != 0
 	if mustRecord {
 		tx.addRebaseCommitStats(fastPathCount, rebasedCount)
 		if csCaptured {
 			tx.emitChangeStreamEventsLocked(attemptRebaseUpdates)
 		}
 	}
-	exitCS()
+	prep.exitCS()
 	if concurrentNative {
-		finishInFlight(mustRecord, assignedSeq)
+		prep.finishInFlight(mustRecord, prep.hookAssignedSeq)
 	}
 	if !concurrentNative && unlockCommitMu != nil && recorded != nil {
 		if mustRecord && !*recorded {
@@ -9391,7 +9472,7 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 		}
 	}
 	if err != nil {
-		if errors.Is(err, ErrCommitAmbiguous) || backenddb.CommitPublicationAccepted(err) || logicalInstalled {
+		if errors.Is(err, ErrCommitAmbiguous) || backenddb.CommitPublicationAccepted(err) || prep.hookLogicalInstalled {
 			return false, err
 		}
 		if errors.Is(err, backenddb.ErrTxnTooOld) || errors.Is(err, backenddb.ErrConcurrentModification) || errors.Is(err, ErrConcurrentMutation) || errors.Is(err, backenddb.ErrRootPublicationBasisMismatch) || errors.Is(err, ErrCollectionNotFound) {

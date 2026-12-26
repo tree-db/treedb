@@ -210,6 +210,18 @@ func nativeJSONFinalRowsResolvedWithSchemaAndTxn(name string, schema *nativeSche
 	return plan, changed, runtimes, err
 }
 
+func nativeJSONFinalRowsResolvedWithSchemaAndTxnPooled(name string, schema *nativeSchemaState, meta CollectionMeta, rows *nativeJSONRows, admit func(uint64) error, prepareScratch func([]byte) error, mode updateBatchMode, resolver templateV1Resolver, txn *NativeJSONTxn) (*directBufferedInsertPlan, nativeCRUDPlanPoolHandle, []preparedBatchUpdate, []indexRuntime, error) {
+	opts, changed, runtimes, err := resolveNativeJSONFinalRowsWithSchemaAndTxn(name, schema, meta, rows, admit, prepareScratch, mode, resolver, txn)
+	if err != nil {
+		return nil, nativeCRUDPlanPoolHandle{}, nil, nil, err
+	}
+	if mode == updateBatchModeNoSecondaryUniqueIndexChanges {
+		return nil, nativeCRUDPlanPoolHandle{}, changed, runtimes, nil
+	}
+	plan, handle, err := finishNativeJSONFinalRowsPlanWithSchemaPooled(name, schema, opts, runtimes, changed, admit)
+	return plan, handle, changed, runtimes, err
+}
+
 func resolveNativeJSONFinalRows(name string, meta CollectionMeta, rows *nativeJSONRows, admit func(uint64) error, prepareScratch func([]byte) error, mode updateBatchMode, resolver templateV1Resolver) (collectionOptions, []preparedBatchUpdate, []indexRuntime, error) {
 	return resolveNativeJSONFinalRowsWithSchemaAndTxn(name, nil, meta, rows, admit, prepareScratch, mode, resolver, nil)
 }
@@ -431,6 +443,21 @@ func finishNativeJSONFinalRowsPlanWithSchema(name string, schema *nativeSchemaSt
 	}
 	primaryRoot, indexStateRoot := nativeSchemaRootNames(schema, name)
 	return buildNativeCRUDFinalPlanWithRootNames(name, primaryRoot, indexStateRoot, opts, runtimes, changed, stateEntries, roots)
+}
+
+func finishNativeJSONFinalRowsPlanWithSchemaPooled(name string, schema *nativeSchemaState, opts collectionOptions, runtimes []indexRuntime, changed []preparedBatchUpdate, admit func(uint64) error) (*directBufferedInsertPlan, nativeCRUDPlanPoolHandle, error) {
+	charge, stateEntries, roots, err := nativeJSONFinalPlanCharge(name, opts, runtimes, changed)
+	if err != nil {
+		return nil, nativeCRUDPlanPoolHandle{}, err
+	}
+	if err = admit(charge); err != nil {
+		return nil, nativeCRUDPlanPoolHandle{}, err
+	}
+	if err = rejectBatchUniqueConflicts(runtimes, changed); err != nil {
+		return nil, nativeCRUDPlanPoolHandle{}, err
+	}
+	primaryRoot, indexStateRoot := nativeSchemaRootNames(schema, name)
+	return buildNativeCRUDFinalPlanWithRootNamesPooled(name, primaryRoot, indexStateRoot, opts, runtimes, changed, stateEntries, roots)
 }
 
 func (t *NativeJSONTxn) admitStage(g *nativeJSONTxnBinding, n uint64) error {
@@ -827,6 +854,36 @@ func (t *NativeJSONTxn) validateDocument(g *nativeJSONTxnBinding, doc []byte, ru
 	g.validation.states = g.validation.states[:0]
 	g.validation.valueRefs = g.validation.valueRefs[:0]
 	return retained, err
+}
+
+func memberPayloadChargeForDocs(colName string, count int, totalIDBytes, totalCanonicalDocBytes uint64) (uint64, error) {
+	n := uint64(10 + len(colName))
+	if count < 0 || uint64(count) > ^uint64(0)/8 {
+		return 0, memtable.ErrCOWCapacity
+	}
+	perRow := uint64(count) * 8
+	if perRow > ^uint64(0)-n {
+		return 0, memtable.ErrCOWCapacity
+	}
+	n += perRow
+	if totalIDBytes > ^uint64(0)-n {
+		return 0, memtable.ErrCOWCapacity
+	}
+	n += totalIDBytes
+	if totalCanonicalDocBytes > ^uint64(0)-n {
+		return 0, memtable.ErrCOWCapacity
+	}
+	n += totalCanonicalDocBytes
+	docSize := uint64(unsafe.Sizeof(commitlog.CollectionDocument{}))
+	if uint64(count) > ^uint64(0)/docSize {
+		return 0, memtable.ErrCOWCapacity
+	}
+	docHeaders := memtable.COWAllocationCharge(uint64(count) * docSize)
+	charge := memtable.COWAllocationCharge(n)
+	if docHeaders > ^uint64(0)-charge {
+		return 0, memtable.ErrCOWCapacity
+	}
+	return charge + docHeaders, nil
 }
 
 func (t *NativeJSONTxn) admitMemberPayload(g *nativeJSONTxnBinding, docs []commitlog.CollectionDocument, ids [][]byte) error {
@@ -2310,7 +2367,7 @@ func (t *NativeJSONTxn) stageNativeInsert(g *nativeJSONTxnBinding, ids, document
 		}
 		totalIDBytes += len(id)
 	}
-	normalized, options, err := t.prepareTemplateDocuments(g, documents, planner.options)
+	normalized, options, err := t.prepareTemplateDocumentsWithTxnScratch(g, documents, planner.options)
 	planner.options = options
 	if err != nil {
 		return err
@@ -2341,6 +2398,7 @@ func (t *NativeJSONTxn) stageNativeInsert(g *nativeJSONTxnBinding, ids, document
 	}
 	isTemplateV1 := normalizedDocumentFormat(planner.options.documentFormat) == DocumentFormatTemplateV1
 	var totalDocBytes int
+	var totalCanonicalDocBytes uint64
 	var separateDocCharge uint64
 	separateDocOverflow := false
 	for i := range ids {
@@ -2353,6 +2411,14 @@ func (t *NativeJSONTxn) stageNativeInsert(g *nativeJSONTxnBinding, ids, document
 			return memtable.ErrCOWCapacity
 		}
 		totalDocBytes += len(doc)
+		canonicalLen := uint64(len(doc))
+		if isTemplateV1 {
+			canonicalLen = uint64(len(documents[origIdx]))
+		}
+		if canonicalLen > ^uint64(0)-totalCanonicalDocBytes {
+			return memtable.ErrCOWCapacity
+		}
+		totalCanonicalDocBytes += canonicalLen
 		if len(doc) > 0 && !separateDocOverflow {
 			c := memtable.COWAllocationCharge(uint64(len(doc)))
 			if c > ^uint64(0)-separateDocCharge {
@@ -2361,6 +2427,10 @@ func (t *NativeJSONTxn) stageNativeInsert(g *nativeJSONTxnBinding, ids, document
 				separateDocCharge += c
 			}
 		}
+	}
+	payloadCharge, err := memberPayloadChargeForDocs(g.name, len(ids), uint64(totalIDBytes), totalCanonicalDocBytes)
+	if err != nil {
+		return err
 	}
 	useInlineTrackedIDs := len(ids) <= len(t.inlineStageIDs)
 	var trackedIDs [][]byte
@@ -2384,18 +2454,44 @@ func (t *NativeJSONTxn) stageNativeInsert(g *nativeJSONTxnBinding, ids, document
 	}
 	var docSlab []byte
 	useDocSlab := false
+	var slabCharge uint64
 	if totalDocBytes > 0 {
-		docAllocCharge, slab := nativeByteSlabVsSeparateCharge(uint64(totalDocBytes), separateDocCharge, separateDocOverflow)
-		if err = t.admitStage(g, docAllocCharge); err != nil {
+		slabCharge = memtable.COWAllocationCharge(uint64(totalDocBytes))
+	}
+	if slabCharge > ^uint64(0)-payloadCharge {
+		if useInlineTrackedIDs {
+			clear(trackedIDs)
+		}
+		return memtable.ErrCOWCapacity
+	}
+	if err = t.admitStage(g, slabCharge+payloadCharge); err == nil {
+		if totalDocBytes > 0 {
+			useDocSlab = true
+			if t.pooled && totalDocBytes <= nativeJSONTxnSmallDocSlabMaxCap {
+				docSlab = t.allocSmallDocSlab(totalDocBytes)
+			} else {
+				docSlab = make([]byte, totalDocBytes)
+			}
+		}
+	} else if totalDocBytes > 0 && errors.Is(err, memtable.ErrCOWCapacity) && !separateDocOverflow && separateDocCharge < slabCharge {
+		if separateDocCharge > ^uint64(0)-payloadCharge {
+			if useInlineTrackedIDs {
+				clear(trackedIDs)
+			}
+			return memtable.ErrCOWCapacity
+		}
+		if err = t.admitStage(g, separateDocCharge+payloadCharge); err != nil {
 			if useInlineTrackedIDs {
 				clear(trackedIDs)
 			}
 			return err
 		}
-		useDocSlab = slab
-		if useDocSlab {
-			docSlab = make([]byte, totalDocBytes)
+		useDocSlab = false
+	} else {
+		if useInlineTrackedIDs {
+			clear(trackedIDs)
 		}
+		return err
 	}
 	docOff := 0
 	useInlineDocs := len(ids) <= len(t.inlineStageDocs)
@@ -2459,12 +2555,7 @@ func (t *NativeJSONTxn) stageNativeInsert(g *nativeJSONTxnBinding, ids, document
 	if useInlineTrackedIDs {
 		clear(trackedIDs)
 	}
-	if err = t.admitMemberPayload(g, docs, nil); err != nil {
-		if useInlineDocs {
-			clear(docs)
-		}
-		return err
-	}
+	// Member payload charge was already admitted together with doc storage above.
 	compressWAL := t.db != nil && t.db.CommandWALEnabled() && t.db.DurabilityMode() == backenddb.DurabilityDurable
 	reusePayloadBuf := t.pooled && t.count == 1 && !t.rawStaged && len(t.members) == 0
 	var payload []byte
@@ -2994,7 +3085,104 @@ func validateReplaceBatchInputsFast(ids, documents [][]byte) error {
 // replaceBatchInto applies pre-computed replacement documents for existing rows
 // in a single native transaction step without per-row callback closures or
 // defensive clones of row.current.
-func (t *NativeJSONTxn) replaceBatchInto(name string, ids, documents [][]byte) (result []UpdateBatchResult, resultErr error) {
+// prepareTemplateDocumentsWithTxnScratch prepares documents for a native
+// transaction, threading per-NativeJSONTxn bounded append-only scratch into
+// prepareInsertDocumentsWithScratch on pooled small/medium batches so multiple
+// statements within one transaction never alias each other's converted bytes.
+func (t *NativeJSONTxn) prepareTemplateDocumentsWithTxnScratch(g *nativeJSONTxnBinding, documents [][]byte, opts collectionOptions) ([][]byte, collectionOptions, error) {
+	var err error
+	opts, err = t.templateOptions(g, opts)
+	if err != nil {
+		return nil, opts, err
+	}
+	if normalizedDocumentFormat(opts.documentFormat) != DocumentFormatTemplateV1 {
+		prepared, _, _, _, err := prepareInsertDocuments(documents, opts)
+		return prepared, opts, err
+	}
+	admit := t.stageAdmitFunc(g)
+	if err = admitNativeInsertArray(len(documents), uint64(unsafe.Sizeof(int(0)))+uint64(unsafe.Sizeof([]byte{})), admit); err != nil {
+		return nil, opts, err
+	}
+	parseCharge, conversionCharge, chargeErr := nativeTemplateBatchParseAndConversionCharge(documents)
+	if chargeErr != nil {
+		return nil, opts, chargeErr
+	}
+	if parseCharge > ^uint64(0)-conversionCharge {
+		return nil, opts, memtable.ErrCOWCapacity
+	}
+	if totalCharge := parseCharge + conversionCharge; totalCharge > 0 {
+		if err = admit(totalCharge); err != nil {
+			return nil, opts, err
+		}
+	}
+	var (
+		sc   *insertBatchPlanScratch
+		tail []byte
+	)
+	if t.pooled && len(documents) < parallelTemplateV1PrepareMin {
+		if t.templateScratch == nil {
+			t.templateScratch = new(insertBatchPlanScratch)
+		}
+		sc = t.templateScratch
+		if t.templateArenaUsed == 0 && t.templateArenaMinCap > cap(t.templateArena) && t.templateArenaMinCap <= nativeJSONTxnTemplateArenaMaxCap {
+			t.templateArena = make([]byte, t.templateArenaMinCap)
+		}
+		if t.templateArenaUsed < cap(t.templateArena) {
+			tail = t.templateArena[t.templateArenaUsed:t.templateArenaUsed:cap(t.templateArena)]
+		}
+		sc.templateConversionArena = tail
+	}
+	prepared, records, learned, resolver, err := prepareInsertDocumentsWithScratch(documents, opts, sc)
+	if sc != nil {
+		outArena := sc.templateConversionArena
+		sc.templateConversionArena = nil
+		if len(outArena) > 0 {
+			if cap(tail) > 0 && cap(outArena) > 0 && unsafe.SliceData(outArena) == unsafe.SliceData(tail) {
+				t.templateArenaUsed += len(outArena)
+			} else if t.templateArenaUsed == 0 && cap(outArena) <= nativeJSONTxnTemplateArenaMaxCap {
+				t.templateArena = outArena[:cap(outArena)]
+				t.templateArenaUsed = len(outArena)
+			} else if cap(outArena) <= nativeJSONTxnTemplateArenaMaxCap {
+				t.templateArenaOverflow = append(t.templateArenaOverflow, outArena)
+			}
+		}
+	}
+	if err != nil {
+		return nil, opts, err
+	}
+	if len(records) > 0 {
+		if err = admitNativeInsertArray(len(g.templateRecords)+len(records), uint64(unsafe.Sizeof(templateV1Record{})), admit); err != nil {
+			return nil, opts, err
+		}
+		all := make([]templateV1Record, len(g.templateRecords)+len(records))
+		copy(all, g.templateRecords)
+		copy(all[len(g.templateRecords):], records)
+		g.templateRecords = all
+	}
+	if len(learned) > 0 {
+		if err = admitNativeInsertArray(len(g.templateLearned)+len(learned), uint64(unsafe.Sizeof(templateV1LearnedTemplate{})), admit); err != nil {
+			return nil, opts, err
+		}
+		ids := make([]templateV1LearnedTemplate, len(g.templateLearned)+len(learned))
+		copy(ids, g.templateLearned)
+		copy(ids[len(g.templateLearned):], learned)
+		g.templateLearned = ids
+	}
+	g.templates = resolver
+	opts.templateResolver = resolver
+	return prepared, opts, nil
+}
+
+func (t *NativeJSONTxn) replaceBatchInto(name string, ids, documents [][]byte) ([]UpdateBatchResult, error) {
+	return t.replaceBatchIntoCore(name, ids, documents, true)
+}
+
+func (t *NativeJSONTxn) replaceBatchIntoNoResult(name string, ids, documents [][]byte) error {
+	_, err := t.replaceBatchIntoCore(name, ids, documents, false)
+	return err
+}
+
+func (t *NativeJSONTxn) replaceBatchIntoCore(name string, ids, documents [][]byte, needResult bool) (result []UpdateBatchResult, resultErr error) {
 	if t == nil {
 		return nil, backenddb.ErrClosed
 	}
@@ -3063,11 +3251,20 @@ func (t *NativeJSONTxn) replaceBatchInto(name string, ids, documents [][]byte) (
 	if err := validateReplaceBatchInputsFast(ids, documents); err != nil {
 		return nil, err
 	}
-	result = make([]UpdateBatchResult, len(ids))
-	var singleDoc [1]commitlog.CollectionDocument
+	var matchedBuf [16]bool
+	var matched []bool
+	if needResult {
+		result = make([]UpdateBatchResult, len(ids))
+	} else if len(ids) <= len(matchedBuf) {
+		matched = matchedBuf[:len(ids)]
+	} else {
+		matched = make([]bool, len(ids))
+	}
+	useInlineDocs := len(ids) <= len(t.inlineReplaceDocs)
 	var docs []commitlog.CollectionDocument
-	if len(ids) <= len(singleDoc) {
-		docs = singleDoc[:0]
+	if useInlineDocs {
+		docs = t.inlineReplaceDocs[:0]
+		defer clear(t.inlineReplaceDocs[:])
 	} else {
 		docs = make([]commitlog.CollectionDocument, 0, len(ids))
 	}
@@ -3080,14 +3277,20 @@ func (t *NativeJSONTxn) replaceBatchInto(name string, ids, documents [][]byte) (
 		return nil, err
 	}
 	templateBatch := normalizedDocumentFormat(planner.options.documentFormat) == DocumentFormatTemplateV1
+	var inlineChangedIndices [8]int
 	var changedIndices []int
 	if templateBatch {
+		admit := t.stageAdmitFunc(g)
 		for _, size := range [2]uint64{uint64(unsafe.Sizeof(int(0))), uint64(unsafe.Sizeof([]byte{}))} {
-			if err = admitNativeInsertArray(len(ids), size, func(n uint64) error { return t.admitStage(g, n) }); err != nil {
+			if err = admitNativeInsertArray(len(ids), size, admit); err != nil {
 				return nil, err
 			}
 		}
-		changedIndices = make([]int, 0, len(ids))
+		if len(ids) <= len(inlineChangedIndices) {
+			changedIndices = inlineChangedIndices[:0]
+		} else {
+			changedIndices = make([]int, 0, len(ids))
+		}
 	}
 	var prefetched, directRowOrder bool
 	var prefetchedUnsortedIDs [][]byte
@@ -3105,9 +3308,7 @@ func (t *NativeJSONTxn) replaceBatchInto(name string, ids, documents [][]byte) (
 		} else {
 			trackedIDs = make([][]byte, len(ids))
 		}
-		if err = t.trackPointDependenciesBatchInto(g.namespace(), txnhistory.PointEffect, len(ids), func(i int) []byte {
-			return ids[i]
-		}, trackedIDs); err != nil {
+		if err = t.trackPointDependenciesSliceInto(g.namespace(), txnhistory.PointEffect, ids, trackedIDs); err != nil {
 			return nil, err
 		}
 	}
@@ -3145,7 +3346,11 @@ func (t *NativeJSONTxn) replaceBatchInto(name string, ids, documents [][]byte) (
 		if row.current == nil {
 			continue
 		}
-		result[i].Matched = true
+		if needResult {
+			result[i].Matched = true
+		} else {
+			matched[i] = true
+		}
 		matchedCount++
 		docLen := uint64(len(documents[i]))
 		if docLen > ^uint64(0)-totalDocBytes {
@@ -3180,7 +3385,11 @@ func (t *NativeJSONTxn) replaceBatchInto(name string, ids, documents [][]byte) (
 		if err = t.admitStage(g, docCharge); err != nil {
 			return nil, err
 		}
-		singleSlab = make([]byte, totalDocBytes)
+		if t.pooled && totalDocBytes <= nativeJSONTxnSmallDocSlabMaxCap {
+			singleSlab = t.allocSmallDocSlab(int(totalDocBytes))
+		} else {
+			singleSlab = make([]byte, totalDocBytes)
+		}
 	} else {
 		if matchedCount < len(ids) {
 			if matchedCount <= len(inlineMatchBuf) {
@@ -3188,8 +3397,14 @@ func (t *NativeJSONTxn) replaceBatchInto(name string, ids, documents [][]byte) (
 			} else {
 				matchedIndices = make([]int, 0, matchedCount)
 			}
-			for i := range result {
-				if result[i].Matched {
+			for i := range ids {
+				isMatched := false
+				if needResult {
+					isMatched = result[i].Matched
+				} else {
+					isMatched = matched[i]
+				}
+				if isMatched {
 					matchedIndices = append(matchedIndices, i)
 				}
 			}
@@ -3208,7 +3423,6 @@ func (t *NativeJSONTxn) replaceBatchInto(name string, ids, documents [][]byte) (
 			return nil, err
 		}
 	}
-	var singleDocInput [1][]byte
 	isJSONFormat := !templateBatch && normalizedDocumentFormat(planner.options.documentFormat) == DocumentFormatJSON
 	chunkIdx := 0
 	chunkStart := 0
@@ -3216,7 +3430,11 @@ func (t *NativeJSONTxn) replaceBatchInto(name string, ids, documents [][]byte) (
 	chunkOff := 0
 	matchedOrdinal := 0
 	for i := range ids {
-		if !result[i].Matched {
+		if needResult {
+			if !result[i].Matched {
+				continue
+			}
+		} else if !matched[i] {
 			continue
 		}
 		var row *nativeJSONRow
@@ -3281,13 +3499,15 @@ func (t *NativeJSONTxn) replaceBatchInto(name string, ids, documents [][]byte) (
 		if isJSONFormat {
 			preparedDoc = ownedDocument
 		} else {
-			singleDocInput[0] = ownedDocument
-			normalized, options, err := t.prepareTemplateDocuments(g, singleDocInput[:], planner.options)
+			t.inlineReplaceInputs[0] = ownedDocument
+			normalized, options, err := t.prepareTemplateDocumentsWithTxnScratch(g, t.inlineReplaceInputs[:1], planner.options)
 			planner.options = options
 			if err != nil {
+				t.inlineReplaceInputs[0] = nil
 				return nil, updateBatchItemError(i, err)
 			}
 			preparedDoc = normalized[0]
+			t.inlineReplaceInputs[0] = nil
 		}
 		state, err := t.validateDocument(g, preparedDoc, runtimes, planner.options, len(ids)-i)
 		if err != nil {
@@ -3296,37 +3516,59 @@ func (t *NativeJSONTxn) replaceBatchInto(name string, ids, documents [][]byte) (
 		row.current = preparedDoc
 		row.currentExclusive = false
 		row.currentState = state
-		result[i].Modified = true
+		if needResult {
+			result[i].Modified = true
+		}
 		docs = append(docs, commitlog.CollectionDocument{ID: row.id, Document: row.current})
 	}
 	if len(docs) == 0 {
 		return result, nil
 	}
 	if templateBatch {
-		inputs := make([][]byte, len(docs))
+		var inputs [][]byte
+		useInlineInputs := len(docs) <= len(t.inlineReplaceInputs)
+		if useInlineInputs {
+			inputs = t.inlineReplaceInputs[:len(docs)]
+		} else {
+			inputs = make([][]byte, len(docs))
+		}
 		for i := range docs {
 			inputs[i] = docs[i].Document
 		}
-		normalized, options, err := t.prepareTemplateDocuments(g, inputs, planner.options)
+		normalized, options, err := t.prepareTemplateDocumentsWithTxnScratch(g, inputs, planner.options)
 		if err != nil {
+			if useInlineInputs {
+				clear(inputs)
+			}
 			return nil, fmt.Errorf("collections: update batch replacement prepare: %w", err)
 		}
 		planner.options = options
 		for i, document := range normalized {
 			state, err := t.validateDocument(g, document, runtimes, planner.options, len(docs)-i)
 			if err != nil {
+				if useInlineInputs {
+					clear(inputs)
+				}
 				return nil, updateBatchItemError(changedIndices[i], err)
 			}
 			// Later touches may grow or shift the sorted row slice. Only the
 			// separately owned ID survives that movement, never a saved row pointer.
 			row := g.rows.find(docs[i].ID)
 			if row == nil {
+				if useInlineInputs {
+					clear(inputs)
+				}
 				return nil, backenddb.ErrNativeSemanticUnsupported
 			}
 			row.current = document
 			row.currentExclusive = false
 			row.currentState = state
-			result[changedIndices[i]].Modified = true
+			if needResult {
+				result[changedIndices[i]].Modified = true
+			}
+		}
+		if useInlineInputs {
+			clear(inputs)
 		}
 	}
 	if err = t.appendNativeUpdateBatchMember(g, docs); err != nil {
@@ -3576,7 +3818,7 @@ func (t *NativeJSONTxn) finalizeNativeRowsWithStats(graphSingleton bool, stats *
 			}
 			continue
 		}
-		admit := func(n uint64) error { return t.admitStage(g, n) }
+		admit := t.stageAdmitFunc(g)
 		var docCountDelta int64
 		for j := range g.rows.rows {
 			row := &g.rows.rows[j]
@@ -3600,22 +3842,26 @@ func (t *NativeJSONTxn) finalizeNativeRowsWithStats(graphSingleton bool, stats *
 			}
 		}
 		var (
-			direct   *directBufferedInsertPlan
-			changed  []preparedBatchUpdate
-			runtimes []indexRuntime
-			err      error
+			direct     *directBufferedInsertPlan
+			planHandle nativeCRUDPlanPoolHandle
+			changed    []preparedBatchUpdate
+			runtimes   []indexRuntime
+			err        error
 		)
 		if g.resolvedFinal.valid {
 			resolved := g.resolvedFinal
 			g.resolvedFinal = nativeJSONResolvedFinalRows{}
 			changed, runtimes = resolved.changed, resolved.runtimes
-			direct, err = finishNativeJSONFinalRowsPlanWithSchema(g.name, g.probe.collection.schema, resolved.options, runtimes, changed, admit)
+			direct, planHandle, err = finishNativeJSONFinalRowsPlanWithSchemaPooled(g.name, g.probe.collection.schema, resolved.options, runtimes, changed, admit)
 		} else {
-			direct, changed, runtimes, err = nativeJSONFinalRowsResolvedWithSchemaAndTxn(g.name, g.probe.collection.schema, g.probe.meta, &g.rows, admit, func(doc []byte) error { return t.prepareValidation(g, doc) }, updateBatchModeAny, g.templates, t)
+			direct, planHandle, changed, runtimes, err = nativeJSONFinalRowsResolvedWithSchemaAndTxnPooled(g.name, g.probe.collection.schema, g.probe.meta, &g.rows, admit, t.prepareValidationFunc(g), updateBatchModeAny, g.templates, t)
 		}
 		if err != nil {
+			planHandle.release()
 			return err
 		}
+		g.directPlanHandle.release()
+		g.directPlanHandle = planHandle
 		if err = nativeTemplatePlanEntries(direct, g.name, g.templateRecords, opts, admit); err != nil {
 			return err
 		}

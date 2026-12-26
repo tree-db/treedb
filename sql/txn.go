@@ -2412,14 +2412,8 @@ func (c *sqlConn) execDMLASTInTxCore(ctx context.Context, stmt Stmt, params []Pa
 				if err := c.fireRowOnlyTriggersInTx(ctx, s.Table, triggerTimingBefore, triggerEventUpdate, updCols, int64(len(capPF.matchedIDs))); err != nil {
 					return err
 				}
-			} else {
-				triggerArgs := args
-				if useParams && len(params) > 0 && tableHasTriggers(c.connector.mgr, s.Table) {
-					triggerArgs = paramValuesToNamedValues(params)
-				}
-				if err := c.fireBeforeRowOnlyMutationTriggersInTx(ctx, s.Table, s.Alias, triggerEventUpdate, updCols, s.From, s.FromJoins, s.Where, params, triggerArgs, 0); err != nil {
-					return err
-				}
+			} else if err := c.fireBeforeRowOnlyMutationTriggersInTx(ctx, s.Table, s.Alias, triggerEventUpdate, updCols, s.From, s.FromJoins, s.Where, params, 0); err != nil {
+				return err
 			}
 			if len(s.Returning) > 0 {
 				rows, err := c.execUpdateReturningInTx(stmtCtx, s, params)
@@ -2471,11 +2465,7 @@ func (c *sqlConn) execDMLASTInTxCore(ctx context.Context, stmt Stmt, params []Pa
 		}
 		var res driver.Result
 		err = c.withTriggerStmtSavepoint(s.Table, func() error {
-			triggerArgs := args
-			if useParams && len(params) > 0 && tableHasTriggers(c.connector.mgr, s.Table) {
-				triggerArgs = paramValuesToNamedValues(params)
-			}
-			if err := c.fireBeforeMutationTriggersInTx(ctx, s.Table, s.Alias, triggerEventDelete, nil, s.Using, s.UsingJoins, s.Where, params, triggerArgs, 0); err != nil {
+			if err := c.fireBeforeMutationTriggersInTx(ctx, s.Table, s.Alias, triggerEventDelete, nil, s.Using, s.UsingJoins, s.Where, params, 0); err != nil {
 				return err
 			}
 			if len(s.Returning) > 0 {
@@ -6107,14 +6097,8 @@ func (c *sqlConn) execQueryASTInTxCore(ctx context.Context, stmt Stmt, params []
 				if err := c.fireRowOnlyTriggersInTx(ctx, s.Table, triggerTimingBefore, triggerEventUpdate, updCols, int64(len(capPF.matchedIDs))); err != nil {
 					return err
 				}
-			} else {
-				triggerArgs := args
-				if useParams && len(params) > 0 && tableHasTriggers(c.connector.mgr, s.Table) {
-					triggerArgs = paramValuesToNamedValues(params)
-				}
-				if err := c.fireBeforeRowOnlyMutationTriggersInTx(ctx, s.Table, s.Alias, triggerEventUpdate, updCols, s.From, s.FromJoins, s.Where, params, triggerArgs, 0); err != nil {
-					return err
-				}
+			} else if err := c.fireBeforeRowOnlyMutationTriggersInTx(ctx, s.Table, s.Alias, triggerEventUpdate, updCols, s.From, s.FromJoins, s.Where, params, 0); err != nil {
+				return err
 			}
 			var rErr error
 			rows, rErr = c.execUpdateReturningInTx(stmtCtx, s, params)
@@ -6162,11 +6146,7 @@ func (c *sqlConn) execQueryASTInTxCore(ctx context.Context, stmt Stmt, params []
 		}
 		var rows driver.Rows
 		err = c.withTriggerStmtSavepoint(s.Table, func() error {
-			triggerArgs := args
-			if useParams && len(params) > 0 && tableHasTriggers(c.connector.mgr, s.Table) {
-				triggerArgs = paramValuesToNamedValues(params)
-			}
-			if err := c.fireBeforeMutationTriggersInTx(ctx, s.Table, s.Alias, triggerEventDelete, nil, s.Using, s.UsingJoins, s.Where, params, triggerArgs, 0); err != nil {
+			if err := c.fireBeforeMutationTriggersInTx(ctx, s.Table, s.Alias, triggerEventDelete, nil, s.Using, s.UsingJoins, s.Where, params, 0); err != nil {
 				return err
 			}
 			var rErr error

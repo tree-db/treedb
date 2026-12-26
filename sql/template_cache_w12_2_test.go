@@ -401,6 +401,116 @@ func TestW12_2_AutoParamEquivalence(t *testing.T) {
 		}
 	})
 
+	t.Run("BeforeRowTriggerTypedUint64AboveMaxInt64", func(t *testing.T) {
+		_, conn := w11_2_openTestConnector(t)
+		sess, err := conn.OpenDirectSession()
+		if err != nil {
+			t.Fatalf("OpenDirectSession: %v", err)
+		}
+		defer sess.Close()
+		ctx := context.Background()
+
+		if _, err := sess.ExecDirect(ctx, `CREATE TABLE w12_u64_items (id BIGINT PRIMARY KEY, val BIGINT NOT NULL)`, nil, nil); err != nil {
+			t.Fatalf("CREATE TABLE w12_u64_items: %v", err)
+		}
+		if _, err := sess.ExecDirect(ctx, `CREATE TABLE w12_u64_log (c BIGINT)`, nil, nil); err != nil {
+			t.Fatalf("CREATE TABLE w12_u64_log: %v", err)
+		}
+		if _, err := sess.ExecDirect(ctx, `CREATE FUNCTION w12_u64_trig_fn() RETURNS TRIGGER LANGUAGE SQL AS 'INSERT INTO w12_u64_log (c) VALUES (1)'`, nil, nil); err != nil {
+			t.Fatalf("CREATE FUNCTION: %v", err)
+		}
+		if _, err := sess.ExecDirect(ctx, `CREATE TRIGGER w12_u64_bu BEFORE UPDATE ON w12_u64_items FOR EACH ROW EXECUTE FUNCTION w12_u64_trig_fn()`, nil, nil); err != nil {
+			t.Fatalf("CREATE TRIGGER BEFORE UPDATE: %v", err)
+		}
+		if _, err := sess.ExecDirect(ctx, `CREATE TRIGGER w12_u64_bd BEFORE DELETE ON w12_u64_items FOR EACH ROW EXECUTE FUNCTION w12_u64_trig_fn()`, nil, nil); err != nil {
+			t.Fatalf("CREATE TRIGGER BEFORE DELETE: %v", err)
+		}
+		if _, err := sess.ExecDirect(ctx, `INSERT INTO w12_u64_items (id, val) VALUES (1, 10), (2, 20)`, nil, nil); err != nil {
+			t.Fatalf("INSERT seed: %v", err)
+		}
+
+		// Partitioned table with BEFORE UPDATE FOR EACH ROW trigger on child.
+		if _, err := sess.ExecDirect(ctx, `CREATE TABLE w12_u64_part (id BIGINT PRIMARY KEY, val BIGINT NOT NULL) PARTITION BY RANGE (id)`, nil, nil); err != nil {
+			t.Fatalf("CREATE TABLE w12_u64_part: %v", err)
+		}
+		if _, err := sess.ExecDirect(ctx, `CREATE TABLE w12_u64_part_p1 PARTITION OF w12_u64_part FOR VALUES FROM (0) TO (100)`, nil, nil); err != nil {
+			t.Fatalf("CREATE TABLE w12_u64_part_p1: %v", err)
+		}
+		if _, err := sess.ExecDirect(ctx, `CREATE TRIGGER w12_u64_part_bu BEFORE UPDATE ON w12_u64_part_p1 FOR EACH ROW EXECUTE FUNCTION w12_u64_trig_fn()`, nil, nil); err != nil {
+			t.Fatalf("CREATE TRIGGER partition child BEFORE UPDATE: %v", err)
+		}
+		if _, err := sess.ExecDirect(ctx, `INSERT INTO w12_u64_part (id, val) VALUES (1, 10)`, nil, nil); err != nil {
+			t.Fatalf("INSERT part seed: %v", err)
+		}
+
+		hugeU64 := uint64(math.MaxInt64) + 42
+		u64Params := []ParamValue{{Val: query.Uint64Value(hugeU64)}}
+
+		mustParse := func(q string) Stmt {
+			t.Helper()
+			st, err := ParseUncached(q)
+			if err != nil {
+				t.Fatalf("ParseUncached(%q): %v", q, err)
+			}
+			return st
+		}
+
+		if err := sess.BeginTx(ctx, driver.TxOptions{}); err != nil {
+			t.Fatalf("BeginTx: %v", err)
+		}
+
+		// 1. UPDATE without FROM + BEFORE UPDATE FOR EACH ROW trigger.
+		updStmt := mustParse(`UPDATE w12_u64_items SET val = val + 1 WHERE val < $1 AND id = 1`)
+		if n, err := sess.ExecDirectParams(ctx, "", updStmt, u64Params); err != nil || n != 1 {
+			t.Fatalf("UPDATE with uint64 > MaxInt64 + BEFORE ROW trigger: n=%d err=%v", n, err)
+		}
+
+		// 2. UPDATE ... RETURNING + BEFORE UPDATE FOR EACH ROW trigger.
+		updRetStmt := mustParse(`UPDATE w12_u64_items SET val = val + 1 WHERE val < $1 AND id = 1 RETURNING id`)
+		if n, err := sess.QueryDirectParams(ctx, "", updRetStmt, u64Params, nil, nil); err != nil || n != 1 {
+			t.Fatalf("UPDATE RETURNING with uint64 > MaxInt64 + BEFORE ROW trigger: n=%d err=%v", n, err)
+		}
+
+		// 3. DELETE without USING + BEFORE DELETE FOR EACH ROW trigger.
+		delStmt := mustParse(`DELETE FROM w12_u64_items WHERE val < $1 AND id = 1`)
+		if n, err := sess.ExecDirectParams(ctx, "", delStmt, u64Params); err != nil || n != 1 {
+			t.Fatalf("DELETE with uint64 > MaxInt64 + BEFORE ROW trigger: n=%d err=%v", n, err)
+		}
+
+		// 4. DELETE ... RETURNING + BEFORE DELETE FOR EACH ROW trigger.
+		delRetStmt := mustParse(`DELETE FROM w12_u64_items WHERE val < $1 AND id = 2 RETURNING id`)
+		if n, err := sess.QueryDirectParams(ctx, "", delRetStmt, u64Params, nil, nil); err != nil || n != 1 {
+			t.Fatalf("DELETE RETURNING with uint64 > MaxInt64 + BEFORE ROW trigger: n=%d err=%v", n, err)
+		}
+
+		// 5. Partition-child UPDATE + BEFORE UPDATE FOR EACH ROW trigger.
+		partUpdStmt := mustParse(`UPDATE w12_u64_part SET val = val + 1 WHERE val < $1 AND id = 1`)
+		if n, err := sess.ExecDirectParams(ctx, "", partUpdStmt, u64Params); err != nil || n != 1 {
+			t.Fatalf("partition UPDATE with uint64 > MaxInt64 + BEFORE ROW trigger: n=%d err=%v", n, err)
+		}
+
+		// 6. Partition-child UPDATE ... RETURNING + BEFORE UPDATE FOR EACH ROW trigger.
+		partUpdRetStmt := mustParse(`UPDATE w12_u64_part SET val = val + 1 WHERE val < $1 AND id = 1 RETURNING id`)
+		if n, err := sess.QueryDirectParams(ctx, "", partUpdRetStmt, u64Params, nil, nil); err != nil || n != 1 {
+			t.Fatalf("partition UPDATE RETURNING with uint64 > MaxInt64 + BEFORE ROW trigger: n=%d err=%v", n, err)
+		}
+
+		if err := sess.Commit(); err != nil {
+			t.Fatalf("Commit: %v", err)
+		}
+
+		var trigCount int64
+		if _, err := sess.QueryDirect(ctx, `SELECT COUNT(*) FROM w12_u64_log`, nil, nil, nil, func(vals []query.Value) error {
+			trigCount = vals[0].I64
+			return nil
+		}); err != nil {
+			t.Fatalf("SELECT COUNT(*) FROM w12_u64_log: %v", err)
+		}
+		if trigCount != 6 {
+			t.Fatalf("trigger log count = %d, want 6", trigCount)
+		}
+	})
+
 	t.Run("SearchAndArrayToStringBailoutParity", func(t *testing.T) {
 		backend, err := backenddb.Open(backenddb.Options{Dir: t.TempDir()})
 		if err != nil {

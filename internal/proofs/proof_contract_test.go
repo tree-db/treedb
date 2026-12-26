@@ -14,6 +14,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -422,20 +423,135 @@ func isRunnableGoTestFunc(fn *ast.FuncDecl, testingAlias string) bool {
 
 var reLeanAxiomLine = regexp.MustCompile(`^'(.+)' (?:depends on axioms: \[[^\]]*\]|does not depend on any axioms)$`)
 
-func findLakeBinary() string {
+func elanToolchainDirName(spec string) (string, bool) {
+	const asciiSpace = " \t\r\n\v\f"
+	trimmed := strings.Trim(spec, asciiSpace)
+	if trimmed == "" {
+		return "", false
+	}
+	for i := 0; i < len(trimmed); i++ {
+		b := trimmed[i]
+		if b <= 0x20 || b >= 0x7f || b == '\\' {
+			return "", false
+		}
+	}
+	if strings.Contains(trimmed, "..") {
+		return "", false
+	}
+	encoded := strings.ReplaceAll(trimmed, "/", "--")
+	encoded = strings.ReplaceAll(encoded, ":", "---")
+	if encoded == "" || encoded == "." || encoded == ".." || filepath.Base(encoded) != encoded {
+		return "", false
+	}
+	return encoded, true
+}
+
+func isExecutableFile(path string) bool {
+	info, err := os.Stat(path)
+	if err != nil || !info.Mode().IsRegular() {
+		return false
+	}
+	if runtime.GOOS != "windows" && info.Mode()&0o111 == 0 {
+		return false
+	}
+	return true
+}
+
+func findLakeBinary(proofsDir string) string {
 	if p, err := exec.LookPath("lake"); err == nil {
 		return p
 	}
-	candidates := []string{"/opt/homebrew/bin/lake"}
-	if home, err := os.UserHomeDir(); err == nil && home != "" {
-		candidates = append([]string{filepath.Join(home, ".elan", "bin", "lake")}, candidates...)
+	lakeExe, leanExe := "lake", "lean"
+	if runtime.GOOS == "windows" {
+		lakeExe, leanExe = "lake.exe", "lean.exe"
+	}
+	home, homeErr := os.UserHomeDir()
+	var candidates []string
+	if homeErr == nil && home != "" {
+		candidates = append(candidates, filepath.Join(home, ".elan", "bin", lakeExe))
+	}
+	if runtime.GOOS != "windows" {
+		candidates = append(candidates, "/opt/homebrew/bin/lake")
 	}
 	for _, c := range candidates {
-		if info, err := os.Stat(c); err == nil && !info.IsDir() {
+		if isExecutableFile(c) {
 			return c
 		}
 	}
+	if homeErr == nil && home != "" && proofsDir != "" {
+		if rawSpec, err := os.ReadFile(filepath.Join(proofsDir, "lean-toolchain")); err == nil {
+			if encoded, ok := elanToolchainDirName(string(rawSpec)); ok {
+				binDir := filepath.Join(home, ".elan", "toolchains", encoded, "bin")
+				lakeCand := filepath.Join(binDir, lakeExe)
+				leanCand := filepath.Join(binDir, leanExe)
+				if isExecutableFile(lakeCand) && isExecutableFile(leanCand) {
+					return lakeCand
+				}
+			}
+		}
+	}
 	return ""
+}
+
+func envWithPrependedPathDir(baseEnv []string, dir string) []string {
+	out := make([]string, 0, len(baseEnv)+1)
+	if dir == "" {
+		return append(out, baseEnv...)
+	}
+	cleanDir := filepath.Clean(dir)
+	isPathKey := func(k string) bool {
+		if runtime.GOOS == "windows" {
+			return strings.EqualFold(k, "PATH")
+		}
+		return k == "PATH"
+	}
+	sameDir := func(a, b string) bool {
+		if runtime.GOOS == "windows" {
+			return strings.EqualFold(a, b)
+		}
+		return a == b
+	}
+
+	pathKey := "PATH"
+	pathVal := ""
+	pathIdx := -1
+	for _, kv := range baseEnv {
+		k, v, ok := strings.Cut(kv, "=")
+		if ok && isPathKey(k) {
+			pathKey = k
+			pathVal = v
+			if pathIdx < 0 {
+				pathIdx = len(out)
+				out = append(out, "")
+			}
+			continue
+		}
+		out = append(out, kv)
+	}
+
+	alreadyPresent := false
+	for _, entry := range filepath.SplitList(pathVal) {
+		if entry != "" && sameDir(filepath.Clean(entry), cleanDir) {
+			alreadyPresent = true
+			break
+		}
+	}
+
+	newPath := pathVal
+	if !alreadyPresent {
+		if pathVal == "" {
+			newPath = cleanDir
+		} else {
+			newPath = cleanDir + string(os.PathListSeparator) + pathVal
+		}
+	}
+
+	if pathIdx >= 0 {
+		out[pathIdx] = pathKey + "=" + newPath
+	} else {
+		out = append(out, pathKey+"="+newPath)
+	}
+	return out
 }
 
 // collectLeanTheoremsAndAxioms queries Lean's authoritative compiler (`lake build`
@@ -467,7 +583,7 @@ func collectLeanTheoremsAndAxioms(repoRoot, modName, leanPath string) (declared 
 		return nil, nil, false, nil
 	}
 
-	lakeBin := findLakeBinary()
+	lakeBin := findLakeBinary(proofsDir)
 	if lakeBin == "" {
 		if required {
 			return nil, nil, false, fmt.Errorf("%s=1: 'lake' not found on PATH for authoritative Lean contract verification", EnvRequireLeanOracle)
@@ -484,11 +600,13 @@ func collectLeanTheoremsAndAxioms(repoRoot, modName, leanPath string) (declared 
 
 func collectLeanTheoremsAndAxiomsWithLean(lakeBin, proofsDir, modName, leanPath string) (declared map[string]bool, audited map[string]bool, err error) {
 	fullMod := "TreedbProofs." + modName
+	cmdEnv := envWithPrependedPathDir(os.Environ(), filepath.Dir(lakeBin))
 
 	// 0. Refresh compiled `.olean` for `fullMod` (incremental no-op when unchanged)
 	// so `lake env lean --stdin` importing `fullMod` never reads a stale `.olean`.
 	buildCmd := exec.Command(lakeBin, "build", fullMod)
 	buildCmd.Dir = proofsDir
+	buildCmd.Env = cmdEnv
 	if buildOut, err := buildCmd.CombinedOutput(); err != nil {
 		return nil, nil, fmt.Errorf("lake build %s failed: %w\n%s", fullMod, err, string(buildOut))
 	}
@@ -496,6 +614,7 @@ func collectLeanTheoremsAndAxiomsWithLean(lakeBin, proofsDir, modName, leanPath 
 	// 1. Run `lake env lean <leanPath>` to collect authoritative `#print axioms` output.
 	axCmd := exec.Command(lakeBin, "env", "lean", leanPath)
 	axCmd.Dir = proofsDir
+	axCmd.Env = cmdEnv
 	axOut, err := axCmd.CombinedOutput()
 	if err != nil {
 		return nil, nil, fmt.Errorf("lake env lean %s failed: %w\n%s", leanPath, err, string(axOut))
@@ -524,6 +643,7 @@ open Lean
 
 	envCmd := exec.Command(lakeBin, "env", "lean", "--stdin")
 	envCmd.Dir = proofsDir
+	envCmd.Env = cmdEnv
 	envCmd.Stdin = strings.NewReader(query)
 	envOut, err := envCmd.CombinedOutput()
 	if err != nil {

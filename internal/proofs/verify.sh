@@ -3,8 +3,42 @@ set -euo pipefail
 
 PROOFS_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
-if [ -d "$HOME/.elan/bin" ]; then
-  export PATH="$HOME/.elan/bin:$PATH"
+trim_ascii_ws() {
+  local LC_ALL=C
+  local ws=$' \t\r\n\v\f'
+  local s="$1"
+  s="${s#"${s%%[!$ws]*}"}"
+  s="${s%"${s##*[!$ws]}"}"
+  printf '%s' "$s"
+}
+
+is_valid_toolchain_spec() {
+  local LC_ALL=C
+  local s="$1"
+  [ -n "$s" ] && [ "$s" != "." ] && [ "$s" != ".." ] && [[ "$s" != *..* ]] && [[ "$s" != *\\* ]] && [[ "$s" != *[![:graph:]]* ]]
+}
+
+if [ -n "${HOME:-}" ] && [ -d "$HOME/.elan/bin" ]; then
+  export PATH="$HOME/.elan/bin${PATH:+:$PATH}"
+fi
+
+if ! command -v lean >/dev/null 2>&1 || ! command -v lake >/dev/null 2>&1; then
+  if [ -n "${HOME:-}" ] && [ -f "$PROOFS_DIR/lean-toolchain" ] && [ -r "$PROOFS_DIR/lean-toolchain" ]; then
+    RAW_TOOLCHAIN=""
+    if ! IFS= read -r -d '' RAW_TOOLCHAIN < "$PROOFS_DIR/lean-toolchain"; then
+      RAW_TOOLCHAIN="$(trim_ascii_ws "$RAW_TOOLCHAIN")"
+      if is_valid_toolchain_spec "$RAW_TOOLCHAIN"; then
+        ENCODED_TOOLCHAIN="${RAW_TOOLCHAIN//\//--}"
+        ENCODED_TOOLCHAIN="${ENCODED_TOOLCHAIN//:/---}"
+        if [ -n "$ENCODED_TOOLCHAIN" ] && [ "$ENCODED_TOOLCHAIN" != "." ] && [ "$ENCODED_TOOLCHAIN" != ".." ] && [[ "$ENCODED_TOOLCHAIN" != */* ]]; then
+          CAND_BIN="$HOME/.elan/toolchains/$ENCODED_TOOLCHAIN/bin"
+          if [ -f "$CAND_BIN/lean" ] && [ -x "$CAND_BIN/lean" ] && [ -f "$CAND_BIN/lake" ] && [ -x "$CAND_BIN/lake" ]; then
+            export PATH="$CAND_BIN${PATH:+:$PATH}"
+          fi
+        fi
+      fi
+    fi
+  fi
 fi
 
 if ! command -v lean >/dev/null 2>&1 || ! command -v lake >/dev/null 2>&1; then
@@ -17,7 +51,24 @@ if ! command -v python3 >/dev/null 2>&1; then
   exit 1
 fi
 
-TOOLCHAIN_SPEC="$(tr -d '[:space:]' < "$PROOFS_DIR/lean-toolchain")"
+if [ ! -f "$PROOFS_DIR/lean-toolchain" ] || [ ! -r "$PROOFS_DIR/lean-toolchain" ]; then
+  echo "ERROR: missing or unreadable $PROOFS_DIR/lean-toolchain" >&2
+  exit 1
+fi
+RAW_PINNED_TOOLCHAIN=""
+if IFS= read -r -d '' RAW_PINNED_TOOLCHAIN < "$PROOFS_DIR/lean-toolchain"; then
+  echo "ERROR: $PROOFS_DIR/lean-toolchain contains invalid NUL byte" >&2
+  exit 1
+fi
+TOOLCHAIN_SPEC="$(trim_ascii_ws "$RAW_PINNED_TOOLCHAIN")"
+if [ -z "$TOOLCHAIN_SPEC" ]; then
+  echo "ERROR: $PROOFS_DIR/lean-toolchain is empty" >&2
+  exit 1
+fi
+if ! is_valid_toolchain_spec "$TOOLCHAIN_SPEC"; then
+  echo "ERROR: $PROOFS_DIR/lean-toolchain contains invalid toolchain spec" >&2
+  exit 1
+fi
 EXPECTED_VERSION="${TOOLCHAIN_SPEC##*:}"
 EXPECTED_VERSION="${EXPECTED_VERSION#v}"
 

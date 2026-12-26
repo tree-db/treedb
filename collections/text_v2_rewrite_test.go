@@ -3933,3 +3933,696 @@ func BenchmarkTextV2RewriteBlockCache_ColdScanWorkingSet(b *testing.B) {
 		runBench(b, read.capture.Snapshot(), catalog, def, false)
 	})
 }
+
+type textV2TermStatsTestRecord struct {
+	key     []byte
+	value   []byte
+	deleted bool
+}
+
+// textV2TermStatsScramblingIter reuses and scrambles a single backing key/value
+// buffer across Next()/Close() to verify UnsafeKey()/UnsafeValue() lifetime
+// discipline and EOF it.Error() propagation.
+type textV2TermStatsScramblingIter struct {
+	iterator.UnsafeIterator
+	records []textV2TermStatsTestRecord
+	idx     int
+	eofErr  error
+	keyBuf  []byte
+	valBuf  []byte
+}
+
+func newTextV2TermStatsScramblingIter(records []textV2TermStatsTestRecord, eofErr error) *textV2TermStatsScramblingIter {
+	it := &textV2TermStatsScramblingIter{
+		records: records,
+		idx:     -1,
+		eofErr:  eofErr,
+	}
+	it.Next()
+	return it
+}
+
+func (it *textV2TermStatsScramblingIter) scramble() {
+	for i := range it.keyBuf {
+		it.keyBuf[i] = 0xff
+	}
+	for i := range it.valBuf {
+		it.valBuf[i] = 0xff
+	}
+}
+
+func (it *textV2TermStatsScramblingIter) Valid() bool {
+	return it.idx >= 0 && it.idx < len(it.records)
+}
+
+func (it *textV2TermStatsScramblingIter) Next() {
+	it.scramble()
+	it.idx++
+	if !it.Valid() {
+		return
+	}
+	rec := it.records[it.idx]
+	it.keyBuf = append(it.keyBuf[:0], rec.key...)
+	it.valBuf = append(it.valBuf[:0], rec.value...)
+}
+
+func (it *textV2TermStatsScramblingIter) UnsafeKey() []byte   { return it.keyBuf }
+func (it *textV2TermStatsScramblingIter) Key() []byte         { return it.keyBuf }
+func (it *textV2TermStatsScramblingIter) UnsafeValue() []byte { return it.valBuf }
+func (it *textV2TermStatsScramblingIter) Value() []byte       { return it.valBuf }
+func (it *textV2TermStatsScramblingIter) IsDeleted() bool {
+	return it.Valid() && it.records[it.idx].deleted
+}
+func (it *textV2TermStatsScramblingIter) Error() error {
+	if !it.Valid() {
+		return it.eofErr
+	}
+	return nil
+}
+func (it *textV2TermStatsScramblingIter) Close() error {
+	it.scramble()
+	it.idx = len(it.records)
+	return nil
+}
+
+func TestTextV2RewriteStreamingTermStatsParityAndOrphans(t *testing.T) {
+	t.Run("a_mixed_length_terms_zero_alloc_match_and_eof_error", func(t *testing.T) {
+		d := openTextV2TestDB(t, t.TempDir(), false)
+		defer func() { _ = d.Close() }()
+		mgr := NewCollectionManager(d)
+		if _, err := mgr.CreateCollection(&CollectionMeta{Name: "docs"}); err != nil {
+			t.Fatalf("CreateCollection: %v", err)
+		}
+		col, err := mgr.OpenCollection("docs")
+		if err != nil {
+			t.Fatalf("OpenCollection: %v", err)
+		}
+		longTerm := "longterm_" + strings.Repeat("q", 121) // 130 bytes -> 2-byte canonical uvarint
+		// Note P("z") < P("zz") < P("aaa") < P("bbbb") < P(longTerm), whereas
+		// Go string order is "aaa" < "bbbb" < longTerm < "z" < "zz".
+		if _, err := col.InsertBatch(
+			[][]byte{[]byte("d1"), []byte("d2")},
+			[][]byte{
+				[]byte(fmt.Sprintf(`{"body":"zz aaa z bbbb %s"}`, longTerm)),
+				[]byte(`{"body":"zz aaa stale_tok"}`),
+			},
+		); err != nil {
+			t.Fatalf("InsertBatch: %v", err)
+		}
+		def := TextIndexDefinition{
+			Name:    "lexical",
+			Version: TextIndexVersionV2,
+			Fields:  []TextIndexField{{Field: "body"}},
+		}
+		if _, _, err := col.CreateTextIndex(def); err != nil {
+			t.Fatalf("CreateTextIndex: %v", err)
+		}
+		if _, _, err := col.Update([]byte("d2"), func([]byte) ([]byte, bool, error) {
+			return []byte(`{"body":"zz bbbb"}`), true, nil
+		}); err != nil {
+			t.Fatalf("Update d2: %v", err)
+		}
+
+		stats, err := col.RewriteTextIndex("lexical", TextIndexRewriteOptions{Force: true})
+		if err != nil {
+			t.Fatalf("RewriteTextIndex: %v", err)
+		}
+		// 5 live terms + 1 stale_tok purged = 6 terms scanned.
+		if stats.Noop || stats.TermsScanned != 6 || stats.TermsRewritten != 5 || stats.TermsPurged != 1 {
+			t.Fatalf("unexpected rewrite stats: %+v", stats)
+		}
+		for _, query := range []string{"z", "zz", "aaa", "bbbb", longTerm} {
+			res, err := col.SearchText(TextSearchOptions{
+				IndexName:  "lexical",
+				Query:      query,
+				TopK:       10,
+				ResultMode: TextSearchResultModeScoreOnly,
+			})
+			if err != nil || len(res.Results) == 0 {
+				t.Fatalf("SearchText(%q) results=%+v err=%v", query, res.Results, err)
+			}
+		}
+
+		// Verify 0 heap allocations on matched lookupForPostingTerm and UnsafeKey scrambling safety.
+		terms := []string{"z", "zz", "aaa", "bbbb", longTerm}
+		records := make([]textV2TermStatsTestRecord, 0, len(terms)+2)
+		records = append(records,
+			textV2TermStatsTestRecord{key: encodeTextV2FormatKey(), value: []byte{1}},
+			textV2TermStatsTestRecord{key: encodeTextV2CorpusStatsKey(), value: []byte{1}},
+		)
+		prefixes := make([][]byte, len(terms))
+		for i, term := range terms {
+			k := encodeTextV2TermStatsKey(term)
+			prefixes[i] = bytes.Clone(k[2:])
+			records = append(records, textV2TermStatsTestRecord{
+				key: k,
+				value: encodeTextV2TermStatsValue(textV2TermStatsValue{
+					StatsGeneration:    1,
+					DocumentFrequency:  uint64(i + 1),
+					TotalTermFrequency: uint64(i + 2),
+					PostingBlockCount:  1,
+				}),
+			})
+		}
+		scramblingIt := newTextV2TermStatsScramblingIter(records, nil)
+		scramblingIt.keyBuf = make([]byte, 0, 256)
+		scramblingIt.valBuf = make([]byte, 0, 64)
+		var orphans []textV2RewriteOrphanTermStats
+		allocs := testing.AllocsPerRun(100, func() {
+			scramblingIt.idx = -1
+			scramblingIt.Next()
+			cur := textV2RewriteTermStatsCursor{
+				it:        scramblingIt,
+				formatKey: [2]byte{textV2KeyVersion, textV2KeyKindFormat},
+			}
+			if err := cur.fillCurrent(); err != nil {
+				t.Fatalf("fillCurrent: %v", err)
+			}
+			for i, p := range prefixes {
+				st, err := cur.lookupForPostingTerm(p, &orphans)
+				if err != nil || st.DocumentFrequency != uint64(i+1) {
+					t.Fatalf("lookup(%d) st=%+v err=%v", i, st, err)
+				}
+			}
+			if err := cur.drainRemaining(&orphans); err != nil {
+				t.Fatalf("drainRemaining: %v", err)
+			}
+		})
+		if allocs != 0 || len(orphans) != 0 {
+			t.Fatalf("matched lookupForPostingTerm allocs=%v orphans=%d want 0/0", allocs, len(orphans))
+		}
+
+		// Verify iterator EOF error is propagated (not misclassified as missing term stats)
+		// both inside lookupForPostingTerm and drainRemaining.
+		ioErr := errors.New("simulated terms B+Tree read failure")
+		errIt := newTextV2TermStatsScramblingIter(records[:3], ioErr) // format + corpus + "z"
+		cur := &textV2RewriteTermStatsCursor{
+			it:        errIt,
+			formatKey: [2]byte{textV2KeyVersion, textV2KeyKindFormat},
+		}
+		if err := cur.fillCurrent(); err != nil {
+			t.Fatalf("fillCurrent before EOF: %v", err)
+		}
+		if _, err := cur.lookupForPostingTerm(prefixes[1], &orphans); !errors.Is(err, ioErr) {
+			t.Fatalf("lookupForPostingTerm EOF err=%v want %v", err, ioErr)
+		}
+		errIt2 := newTextV2TermStatsScramblingIter(records[:3], ioErr)
+		cur2 := &textV2RewriteTermStatsCursor{
+			it:        errIt2,
+			formatKey: [2]byte{textV2KeyVersion, textV2KeyKindFormat},
+		}
+		if err := cur2.fillCurrent(); err != nil {
+			t.Fatalf("fillCurrent cur2: %v", err)
+		}
+		orphans = orphans[:0]
+		if err := cur2.drainRemaining(&orphans); !errors.Is(err, ioErr) {
+			t.Fatalf("drainRemaining EOF err=%v want %v", err, ioErr)
+		}
+		if len(orphans) != 1 || orphans[0].term != "z" {
+			t.Fatalf("orphan copy before scrambling Next() corrupted: %+v", orphans)
+		}
+	})
+
+	t.Run("b_orphan_posting_block_count_gt_zero_purge", func(t *testing.T) {
+		d := openTextV2TestDB(t, t.TempDir(), false)
+		defer func() { _ = d.Close() }()
+		mgr := NewCollectionManager(d)
+		if _, err := mgr.CreateCollection(&CollectionMeta{Name: "docs"}); err != nil {
+			t.Fatalf("CreateCollection: %v", err)
+		}
+		col, err := mgr.OpenCollection("docs")
+		if err != nil {
+			t.Fatalf("OpenCollection: %v", err)
+		}
+		if _, err := col.Insert([]byte("d1"), []byte(`{"body":"aaa mmmm"}`)); err != nil {
+			t.Fatalf("Insert: %v", err)
+		}
+		def := TextIndexDefinition{
+			Name:    "lexical",
+			Version: TextIndexVersionV2,
+			Fields:  []TextIndexField{{Field: "body"}},
+		}
+		if _, _, err := col.CreateTextIndex(def); err != nil {
+			t.Fatalf("CreateTextIndex: %v", err)
+		}
+		termsRoot := collectionTextV2TermsRootName("docs", "lexical")
+		orphanPurgeVal := encodeTextV2TermStatsValue(textV2TermStatsValue{
+			StatsGeneration:    1,
+			DocumentFrequency:  0,
+			TotalTermFrequency: 0,
+			PostingBlockCount:  2,
+		})
+		orphanZeroBlockVal := encodeTextV2TermStatsValue(textV2TermStatsValue{
+			StatsGeneration:    1,
+			DocumentFrequency:  0,
+			TotalTermFrequency: 0,
+			PostingBlockCount:  0,
+		})
+		// "zz" (len 2) sorts BEFORE "aaa" (len 3); "zzzzzz" (len 6) sorts AFTER "mmmm" (len 4).
+		mutateTextRootKeysForRewriteTest(t, d, "docs", termsRoot, map[string][]byte{
+			string(encodeTextV2TermStatsKey("zz")):     orphanPurgeVal,
+			string(encodeTextV2TermStatsKey("zzzzzz")): orphanPurgeVal,
+			string(encodeTextV2TermStatsKey("yy")):     orphanZeroBlockVal,
+		}, nil)
+
+		stats, err := col.RewriteTextIndex("lexical", TextIndexRewriteOptions{})
+		if err != nil {
+			t.Fatalf("RewriteTextIndex: %v", err)
+		}
+		if stats.Noop || stats.TermsPurged != 2 || stats.TermsScanned != 5 || stats.RootGenerationAfter != stats.RootGenerationBefore+1 {
+			t.Fatalf("unexpected orphan purge stats: %+v", stats)
+		}
+		withTextCatalog(t, d, "docs", func(snap *backenddb.Snapshot, catalog *collectionCatalog) {
+			for _, purgedTerm := range []string{"zz", "zzzzzz"} {
+				if _, ok, err := collectionGetUnsafeAtCatalogRoot(snap, catalog, termsRoot, encodeTextV2TermStatsKey(purgedTerm)); err != nil || ok {
+					t.Fatalf("expected orphan term %q purged: ok=%v err=%v", purgedTerm, ok, err)
+				}
+			}
+			for _, keptTerm := range []string{"aaa", "mmmm", "yy"} {
+				if _, ok, err := collectionGetUnsafeAtCatalogRoot(snap, catalog, termsRoot, encodeTextV2TermStatsKey(keptTerm)); err != nil || !ok {
+					t.Fatalf("expected term %q retained: ok=%v err=%v", keptTerm, ok, err)
+				}
+			}
+		})
+	})
+
+	t.Run("c_malformed_orphan_live_df_error_and_status_precedence", func(t *testing.T) {
+		d := openTextV2TestDB(t, t.TempDir(), false)
+		defer func() { _ = d.Close() }()
+		mgr := NewCollectionManager(d)
+		if _, err := mgr.CreateCollection(&CollectionMeta{Name: "docs"}); err != nil {
+			t.Fatalf("CreateCollection: %v", err)
+		}
+		col, err := mgr.OpenCollection("docs")
+		if err != nil {
+			t.Fatalf("OpenCollection: %v", err)
+		}
+		if _, err := col.Insert([]byte("d1"), []byte(`{"body":"aaa"}`)); err != nil {
+			t.Fatalf("Insert: %v", err)
+		}
+		def := TextIndexDefinition{
+			Name:    "lexical",
+			Version: TextIndexVersionV2,
+			Fields:  []TextIndexField{{Field: "body"}},
+		}
+		if _, _, err := col.CreateTextIndex(def); err != nil {
+			t.Fatalf("CreateTextIndex: %v", err)
+		}
+		termsRoot := collectionTextV2TermsRootName("docs", "lexical")
+		mutateTextRootKeysForRewriteTest(t, d, "docs", termsRoot, map[string][]byte{
+			string(encodeTextV2TermStatsKey("zzzz")): encodeTextV2TermStatsValue(textV2TermStatsValue{
+				StatsGeneration:    1,
+				DocumentFrequency:  1,
+				TotalTermFrequency: 1,
+				PostingBlockCount:  1,
+			}),
+		}, nil)
+
+		_, err = col.RewriteTextIndex("lexical", TextIndexRewriteOptions{Force: true})
+		if err == nil || !strings.Contains(err.Error(), `term "zzzz" has live stats but no posting blocks`) {
+			t.Fatalf("expected malformed orphan df>0 error, got: %v", err)
+		}
+
+		// Verify global status-counter validation takes precedence over orphanTerms loop.
+		genRoot := collectionTextV2GenerationsRootName("docs", "lexical")
+		withTextCatalog(t, d, "docs", func(snap *backenddb.Snapshot, catalog *collectionCatalog) {
+			st, ok, err := readTextV2StatusAtRoot(snap, catalog, genRoot)
+			if err != nil || !ok {
+				t.Fatalf("read status ok=%v err=%v", ok, err)
+			}
+			st.SealedPostingBlocks = 99
+			corruptTextRootValue(t, d, "docs", genRoot, encodeTextV2StatusKey(), encodeTextV2IndexStatusValue(st))
+		})
+		_, err = col.RewriteTextIndex("lexical", TextIndexRewriteOptions{Force: true})
+		if err == nil || !strings.Contains(err.Error(), "do not match scanned posting blocks") {
+			t.Fatalf("expected status counter mismatch precedence before orphan check, got: %v", err)
+		}
+	})
+
+	t.Run("d_missing_term_stats_for_live_posting_term", func(t *testing.T) {
+		d := openTextV2TestDB(t, t.TempDir(), false)
+		defer func() { _ = d.Close() }()
+		mgr := NewCollectionManager(d)
+		if _, err := mgr.CreateCollection(&CollectionMeta{Name: "docs"}); err != nil {
+			t.Fatalf("CreateCollection: %v", err)
+		}
+		col, err := mgr.OpenCollection("docs")
+		if err != nil {
+			t.Fatalf("OpenCollection: %v", err)
+		}
+		if _, err := col.Insert([]byte("d1"), []byte(`{"body":"zz aaa zzzz"}`)); err != nil {
+			t.Fatalf("Insert: %v", err)
+		}
+		def := TextIndexDefinition{
+			Name:    "lexical",
+			Version: TextIndexVersionV2,
+			Fields:  []TextIndexField{{Field: "body"}},
+		}
+		if _, _, err := col.CreateTextIndex(def); err != nil {
+			t.Fatalf("CreateTextIndex: %v", err)
+		}
+		termsRoot := collectionTextV2TermsRootName("docs", "lexical")
+		mutateTextRootKeysForRewriteTest(t, d, "docs", termsRoot, nil, [][]byte{
+			encodeTextV2TermStatsKey("aaa"),
+		})
+
+		_, err = col.RewriteTextIndex("lexical", TextIndexRewriteOptions{})
+		if err == nil || !strings.Contains(err.Error(), `term "aaa" has current postings but missing term stats`) {
+			t.Fatalf("expected missing term stats error for aaa, got: %v", err)
+		}
+	})
+
+	t.Run("e_non_canonical_overlong_uvarint_term_stats_key_rejected", func(t *testing.T) {
+		for _, sub := range []struct {
+			name   string
+			badKey []byte
+		}{
+			{
+				name: "trailing_term_stats_overlong_uvarint",
+				// Length 3 encoded as 2-byte overlong uvarint [0x83, 0x00] instead of [0x03].
+				badKey: []byte{textV2KeyVersion, textV2KeyKindTermStats, 0x83, 0x00, 'x', 'y', 'z'},
+			},
+			{
+				name: "field_stats_overlong_uvarint_before_term_stats",
+				// Length 4 encoded as 2-byte overlong uvarint [0x84, 0x00] on FieldStats (0x03 < 0x04).
+				badKey: []byte{textV2KeyVersion, textV2KeyKindFieldStats, 0x84, 0x00, 'b', 'o', 'd', 'y'},
+			},
+		} {
+			t.Run(sub.name, func(t *testing.T) {
+				d := openTextV2TestDB(t, t.TempDir(), false)
+				defer func() { _ = d.Close() }()
+				mgr := NewCollectionManager(d)
+				if _, err := mgr.CreateCollection(&CollectionMeta{Name: "docs"}); err != nil {
+					t.Fatalf("CreateCollection: %v", err)
+				}
+				col, err := mgr.OpenCollection("docs")
+				if err != nil {
+					t.Fatalf("OpenCollection: %v", err)
+				}
+				if _, err := col.Insert([]byte("d1"), []byte(`{"body":"abc"}`)); err != nil {
+					t.Fatalf("Insert: %v", err)
+				}
+				def := TextIndexDefinition{
+					Name:    "lexical",
+					Version: TextIndexVersionV2,
+					Fields:  []TextIndexField{{Field: "body"}},
+				}
+				if _, _, err := col.CreateTextIndex(def); err != nil {
+					t.Fatalf("CreateTextIndex: %v", err)
+				}
+				termsRoot := collectionTextV2TermsRootName("docs", "lexical")
+				mutateTextRootKeysForRewriteTest(t, d, "docs", termsRoot, map[string][]byte{
+					string(sub.badKey): encodeTextV2TermStatsValue(textV2TermStatsValue{
+						StatsGeneration:    1,
+						DocumentFrequency:  0,
+						TotalTermFrequency: 0,
+						PostingBlockCount:  1,
+					}),
+				}, nil)
+
+				_, err = col.RewriteTextIndex("lexical", TextIndexRewriteOptions{Force: true})
+				if err == nil || !strings.Contains(err.Error(), "non-canonical text-v2 stats key") {
+					t.Fatalf("expected non-canonical text-v2 stats key rejection, got: %v", err)
+				}
+			})
+		}
+	})
+
+	t.Run("f_native_cow_max_terms_exhaustion_during_trailing_orphan_drain", func(t *testing.T) {
+		opts := treedb.OptionsFor(treedb.ProfileNoWALFast, t.TempDir())
+		opts.MemtableMode = "cow_btree"
+		opts.DisableBackgroundPrune = true
+		opts.BackgroundCheckpointInterval = -1
+		opts.BackgroundCheckpointIdleDuration = -1
+
+		d, err := treedb.Open(opts)
+		if err != nil {
+			t.Fatalf("treedb.Open: %v", err)
+		}
+		b, err := d.NativeSemanticBackend()
+		if err != nil {
+			_ = d.Close()
+			t.Fatalf("NativeSemanticBackend: %v", err)
+		}
+		manager := NewCollectionManager(b)
+		cut, err := b.CaptureNativeSemanticState()
+		if err != nil {
+			_ = manager.Close()
+			_ = d.Close()
+			t.Fatalf("CaptureNativeSemanticState: %v", err)
+		}
+		budget := cut.NativeAllocator().(nativeHNSWAdmissionBudget)
+		if err := cut.Close(); err != nil {
+			_ = manager.Close()
+			_ = d.Close()
+			t.Fatalf("cut.Close: %v", err)
+		}
+		t.Cleanup(func() {
+			if err := manager.Close(); err != nil {
+				t.Errorf("manager.Close: %v", err)
+			}
+			if err := d.Close(); err != nil {
+				t.Errorf("d.Close: %v", err)
+			}
+			if s := budget.Stats(); s.TotalBytes != 0 || s.ExternalLeases != 0 {
+				t.Errorf("native budget leaked on close: %+v", s)
+			}
+		})
+
+		if _, err := manager.CreateCollection(&CollectionMeta{Name: "docs"}); err != nil {
+			t.Fatalf("CreateCollection: %v", err)
+		}
+		col, err := manager.OpenCollection("docs")
+		if err != nil {
+			t.Fatalf("OpenCollection: %v", err)
+		}
+		if _, err := col.Insert([]byte("d1"), []byte(`{"body":"aaa bbb"}`)); err != nil {
+			t.Fatalf("Insert: %v", err)
+		}
+		def := TextIndexDefinition{
+			Name:    "lexical",
+			Version: TextIndexVersionV2,
+			Fields:  []TextIndexField{{Field: "body"}},
+		}
+		if _, _, err := col.CreateTextIndex(def); err != nil {
+			t.Fatalf("CreateTextIndex: %v", err)
+		}
+		termsRoot := collectionTextV2TermsRootName("docs", "lexical")
+		orphanVal := encodeTextV2TermStatsValue(textV2TermStatsValue{
+			StatsGeneration:    1,
+			DocumentFrequency:  0,
+			TotalTermFrequency: 0,
+			PostingBlockCount:  1,
+		})
+		// Inject 2 trailing orphans ("cccc", "dddd") sorting after "aaa" and "bbb":
+		// |V_postings| == 2 <= MaxTerms(3) < |V_terms| == 4, so "aaa" and "bbb"
+		// stage mutations into native COW tables before drainRemaining() hits MaxTerms.
+		textV2ForwardPublishRecord(t, col, termsRoot, encodeTextV2TermStatsKey("cccc"), orphanVal)
+		textV2ForwardPublishRecord(t, col, termsRoot, encodeTextV2TermStatsKey("dddd"), orphanVal)
+
+		if err := b.JoinNativeSemanticCleanup(); err != nil {
+			t.Fatalf("JoinNativeSemanticCleanup: %v", err)
+		}
+		baselineStats := budget.Stats()
+
+		// 1. Direct buildTextV2RewritePlan under native COW catalog: verify tables are
+		// already reset and change flags cleared inside markBudgetExhausted(), and
+		// repeated runs after warming COWBudget's parked idle-read scratch slot retain
+		// zero additional ReservedBytes or ExternalLeases.
+		runDirectExhausted := func() {
+			read, err := col.nativeJSON.Capture("docs")
+			if err != nil {
+				t.Fatalf("Capture: %v", err)
+			}
+			defer func() {
+				if err := read.Close(); err != nil {
+					t.Errorf("read.Close: %v", err)
+				}
+			}()
+			wsLease, err := read.engine.allocator.AdmitNativeBytes(0)
+			if err != nil {
+				t.Fatalf("AdmitNativeBytes: %v", err)
+			}
+			defer wsLease.Close()
+			var wsCharge uint64
+			admit := func(n uint64) error {
+				n = memtable.COWAllocationCharge(n)
+				if err := wsLease.Resize(wsCharge + n); err != nil {
+					return err
+				}
+				wsCharge += n
+				return nil
+			}
+			catalog, err := newNativeTextCatalog(read, admit)
+			if err != nil {
+				t.Fatalf("newNativeTextCatalog: %v", err)
+			}
+			idxDef, ok := findTextIndex(read.meta.TextIndexes, "lexical")
+			if !ok {
+				t.Fatal("missing lexical index")
+			}
+			plan, err := buildTextV2RewritePlan(
+				context.Background(),
+				read.capture.Snapshot(),
+				catalog,
+				idxDef,
+				TextIndexRewriteOptions{Force: true, MaxTerms: 3},
+				nil,
+			)
+			if err != nil {
+				t.Fatalf("buildTextV2RewritePlan: %v", err)
+			}
+			if !plan.stats.BudgetExhausted || plan.stats.BudgetExhaustedReason != TextIndexRewriteBudgetReasonMaxTerms {
+				t.Fatalf("expected MaxTerms exhaustion in drainRemaining, got stats=%+v", plan.stats)
+			}
+			if plan.postingChanged || plan.termsChanged || plan.tombChanged || plan.statusChanged {
+				t.Fatalf("markBudgetExhausted left dirty change flags: posting=%v terms=%v tomb=%v status=%v",
+					plan.postingChanged, plan.termsChanged, plan.tombChanged, plan.statusChanged)
+			}
+			if plan.postingBlocksTable.Len() != 0 || plan.termsTable.Len() != 0 {
+				t.Fatalf("markBudgetExhausted leaked staged COW table mutations: postingLen=%d termsLen=%d",
+					plan.postingBlocksTable.Len(), plan.termsTable.Len())
+			}
+		}
+		// Pass 0 warms COWBudget's 1-slot parked idle-read scratch; pass 1 must add 0 bytes/leases.
+		runDirectExhausted()
+		if err := b.JoinNativeSemanticCleanup(); err != nil {
+			t.Fatalf("JoinNativeSemanticCleanup after warm direct plan: %v", err)
+		}
+		baselineStats = budget.Stats()
+		runDirectExhausted()
+		if err := b.JoinNativeSemanticCleanup(); err != nil {
+			t.Fatalf("JoinNativeSemanticCleanup after second direct plan: %v", err)
+		}
+		if afterDirect := budget.Stats(); afterDirect.ReservedBytes != baselineStats.ReservedBytes || afterDirect.ExternalLeases != baselineStats.ExternalLeases {
+			t.Fatalf("native COW workspace leaked after direct plan: before=%+v after=%+v", baselineStats, afterDirect)
+		}
+
+		// 2. Public RewriteTextIndex with MaxTerms=3 leaves storage & COW budget untouched.
+		beforeStorage, err := col.TextIndexStorageStats("lexical")
+		if err != nil {
+			t.Fatalf("TextIndexStorageStats before: %v", err)
+		}
+		exhaustedStats, err := col.RewriteTextIndex("lexical", TextIndexRewriteOptions{Force: true, MaxTerms: 3})
+		if err != nil {
+			t.Fatalf("public RewriteTextIndex(MaxTerms=3): %v", err)
+		}
+		if !exhaustedStats.Noop || !exhaustedStats.BudgetExhausted || exhaustedStats.BudgetExhaustedReason != TextIndexRewriteBudgetReasonMaxTerms {
+			t.Fatalf("unexpected public MaxTerms=3 stats: %+v", exhaustedStats)
+		}
+		if err := b.JoinNativeSemanticCleanup(); err != nil {
+			t.Fatalf("JoinNativeSemanticCleanup after public MaxTerms=3: %v", err)
+		}
+		if afterPublic := budget.Stats(); afterPublic.ReservedBytes != baselineStats.ReservedBytes || afterPublic.ExternalLeases != baselineStats.ExternalLeases {
+			t.Fatalf("native COW workspace leaked after public MaxTerms=3: before=%+v after=%+v", baselineStats, afterPublic)
+		}
+		midStorage, err := col.TextIndexStorageStats("lexical")
+		if err != nil || midStorage.V2RootGeneration != beforeStorage.V2RootGeneration {
+			t.Fatalf("MaxTerms=3 exhaustion mutated root generation: before=%+v mid=%+v err=%v", beforeStorage, midStorage, err)
+		}
+
+		// 3. Raising MaxTerms to 4 succeeds and purges both trailing orphans.
+		okStats, err := col.RewriteTextIndex("lexical", TextIndexRewriteOptions{Force: true, MaxTerms: 4})
+		if err != nil {
+			t.Fatalf("public RewriteTextIndex(MaxTerms=4): %v", err)
+		}
+		if okStats.Noop || okStats.BudgetExhausted || okStats.TermsScanned != 4 || okStats.TermsRewritten != 2 || okStats.TermsPurged != 2 {
+			t.Fatalf("unexpected public MaxTerms=4 stats: %+v", okStats)
+		}
+	})
+}
+
+func BenchmarkBuildTextV2RewritePlan_TermStatsStreaming(b *testing.B) {
+	const (
+		distinctTerms = 20000
+		termsPerDoc   = 20
+		docsN         = distinctTerms / termsPerDoc
+	)
+	opts := treedb.OptionsFor(treedb.ProfileNoWALFast, b.TempDir())
+	opts.DisableBackgroundPrune = true
+	opts.BackgroundCheckpointInterval = -1
+	opts.BackgroundCheckpointIdleDuration = -1
+	d, cleanup, err := treedb.OpenBackendWithCachedLeafLog(opts)
+	if err != nil {
+		b.Fatalf("open db: %v", err)
+	}
+	defer func() { _ = cleanup() }()
+
+	mgr := NewCollectionManager(d)
+	if _, err := mgr.CreateCollection(&CollectionMeta{Name: "docs"}); err != nil {
+		b.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection("docs")
+	if err != nil {
+		b.Fatalf("OpenCollection: %v", err)
+	}
+
+	prefixes := [4]string{
+		"t",
+		"term",
+		"ident_sym",
+		"qualified_package_symbol",
+	}
+	ids := make([][]byte, docsN)
+	docs := make([][]byte, docsN)
+	var bodyBuf strings.Builder
+	for docIdx := 0; docIdx < docsN; docIdx++ {
+		ids[docIdx] = []byte(fmt.Sprintf("doc-%04d", docIdx))
+		bodyBuf.Reset()
+		baseTerm := docIdx * termsPerDoc
+		for k := 0; k < termsPerDoc; k++ {
+			if k > 0 {
+				bodyBuf.WriteByte(' ')
+			}
+			tIdx := baseTerm + k
+			fmt.Fprintf(&bodyBuf, "%s%05d", prefixes[tIdx&3], tIdx)
+		}
+		docs[docIdx] = []byte(fmt.Sprintf(`{"body":%q}`, bodyBuf.String()))
+	}
+	if _, err := col.InsertBatch(ids, docs); err != nil {
+		b.Fatalf("InsertBatch: %v", err)
+	}
+	def := TextIndexDefinition{
+		Name:    "lexical",
+		Version: TextIndexVersionV2,
+		Fields:  []TextIndexField{{Field: "body"}},
+	}
+	if _, _, err := col.CreateTextIndex(def); err != nil {
+		b.Fatalf("CreateTextIndex: %v", err)
+	}
+
+	snap := d.AcquireSnapshot()
+	if snap == nil {
+		b.Fatal("snapshot nil")
+	}
+	defer func() { _ = snap.Close() }()
+	catalog, err := loadCollectionCatalog(snap, "docs")
+	if err != nil || catalog == nil {
+		b.Fatalf("loadCollectionCatalog: cat=%v err=%v", catalog, err)
+	}
+	idxDef, ok := findTextIndex(catalog.meta.TextIndexes, "lexical")
+	if !ok {
+		b.Fatal("missing lexical index")
+	}
+
+	var last TextIndexRewriteStats
+	ctx := context.Background()
+	rewriteOpts := TextIndexRewriteOptions{Force: true}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		plan, err := buildTextV2RewritePlan(ctx, snap, catalog, idxDef, rewriteOpts, nil)
+		if err != nil {
+			b.Fatalf("buildTextV2RewritePlan: %v", err)
+		}
+		last = plan.stats
+		resetTextV2RewritePlanTables(plan)
+	}
+	b.StopTimer()
+	if last.TermsScanned != distinctTerms || last.TermsRewritten != distinctTerms {
+		b.Fatalf("unexpected benchmark rewrite term counts: scanned=%d rewritten=%d want %d/%d",
+			last.TermsScanned, last.TermsRewritten, distinctTerms, distinctTerms)
+	}
+	b.ReportMetric(float64(last.TermsScanned), "terms_scanned/op")
+	b.ReportMetric(float64(last.TermsRewritten), "terms_rewritten/op")
+}

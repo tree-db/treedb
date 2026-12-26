@@ -155,6 +155,7 @@ type textV2RewriteSpan struct {
 
 type textV2PostingRewriteTerm struct {
 	term                  string
+	rawTermPrefix         []byte
 	oldKeys               [][]byte
 	keySpans              []textV2RewriteSpan
 	keySlab               []byte
@@ -176,6 +177,7 @@ type textV2PostingRewriteTerm struct {
 
 func (t *textV2PostingRewriteTerm) reset(term string) {
 	t.term = term
+	t.rawTermPrefix = nil
 	clear(t.oldKeys)
 	t.oldKeys = t.oldKeys[:0]
 	t.keySpans = t.keySpans[:0]
@@ -205,6 +207,10 @@ func (t *textV2PostingRewriteTerm) reset(term string) {
 // term have been appended, preventing superseded growth slabs from being pinned.
 func (t *textV2PostingRewriteTerm) bindSlabs() {
 	if len(t.keySpans) > 0 {
+		first := t.keySpans[0]
+		prefixStart := first.off + 2
+		prefixEnd := prefixStart + textUvarintLen(uint64(len(t.term))) + len(t.term)
+		t.rawTermPrefix = t.keySlab[prefixStart:prefixEnd:prefixEnd]
 		clear(t.oldKeys)
 		t.oldKeys = t.oldKeys[:0]
 		if cap(t.oldKeys) < len(t.keySpans) {
@@ -2542,6 +2548,8 @@ func buildTextV2RewritePlan(ctx context.Context, snap *backenddb.Snapshot, catal
 		budget = newTextV2RewriteBudget(ctx, opts)
 	}
 	markBudgetExhausted := func() (*textV2RewritePlan, error) {
+		resetTextV2RewritePlanTables(plan)
+		plan.postingChanged, plan.termsChanged, plan.tombChanged, plan.statusChanged = false, false, false, false
 		plan.stats.BudgetExhausted = true
 		plan.stats.BudgetExhaustedReason = budget.reason
 		return plan, nil
@@ -2554,7 +2562,7 @@ func buildTextV2RewritePlan(ctx context.Context, snap *backenddb.Snapshot, catal
 		return nil, err
 	}
 	termsRootName := collectionTextV2TermsRootName(catalog.meta.Name, def.Name)
-	termStats, err := readTextV2RewriteTermStats(snap, catalog, termsRootName, budget)
+	cursor, err := newTextV2RewriteTermStatsCursor(snap, catalog, termsRootName, budget)
 	if err != nil {
 		if errors.Is(err, errTextV2RewriteBudgetExhausted) {
 			return markBudgetExhausted()
@@ -2562,6 +2570,7 @@ func buildTextV2RewritePlan(ctx context.Context, snap *backenddb.Snapshot, catal
 		resetTextV2RewritePlanTables(plan)
 		return nil, err
 	}
+	defer cursor.close()
 
 	postingRootName := collectionTextV2PostingBlocksRootName(catalog.meta.Name, def.Name)
 	searchCtx, err := newTextV2SearchContext(snap, catalog, def, nil)
@@ -2578,18 +2587,30 @@ func buildTextV2RewritePlan(ctx context.Context, snap *backenddb.Snapshot, catal
 	var restoreReclaim func()
 	if catalog.nativeText != nil {
 		restoreReclaim = catalog.nativeText.withCapacityReclaim(cache.reclaimOne)
-		defer restoreReclaim()
+		defer func() {
+			if restoreReclaim != nil {
+				restoreReclaim()
+			}
+		}()
 	}
+	var orphanTerms []textV2RewriteOrphanTermStats
 	scanErr := scanTextV2PostingRewriteTerms(snap, catalog, postingRootName, budget, func(term *textV2PostingRewriteTerm) error {
-		statsForTerm := termStats[term.term]
+		statsForTerm, err := cursor.lookupForPostingTerm(term.rawTermPrefix, &orphanTerms)
+		if err != nil {
+			return err
+		}
 		if err := plan.processRewriteTerm(snap, catalog, def, searchCtx, status, cache, term, statsForTerm, target, opts.Force, budget.check); err != nil {
 			return err
 		}
-		delete(termStats, term.term)
 		return budget.check()
 	})
+	if scanErr == nil {
+		scanErr = cursor.drainRemaining(&orphanTerms)
+	}
+	cursor.close()
 	if restoreReclaim != nil {
 		restoreReclaim()
+		restoreReclaim = nil
 	}
 	cache.close()
 	if scanErr != nil {
@@ -2611,13 +2632,11 @@ func buildTextV2RewritePlan(ctx context.Context, snap *backenddb.Snapshot, catal
 		)
 	}
 
-	if len(termStats) > 0 {
-		terms := make([]string, 0, len(termStats))
-		for term := range termStats {
-			terms = append(terms, term)
-		}
-		sort.Strings(terms)
-		for _, term := range terms {
+	if len(orphanTerms) > 0 {
+		sort.Slice(orphanTerms, func(i, j int) bool {
+			return orphanTerms[i].term < orphanTerms[j].term
+		})
+		for _, orphan := range orphanTerms {
 			if err := budget.check(); err != nil {
 				if errors.Is(err, errTextV2RewriteBudgetExhausted) {
 					return markBudgetExhausted()
@@ -2625,17 +2644,18 @@ func buildTextV2RewritePlan(ctx context.Context, snap *backenddb.Snapshot, catal
 				resetTextV2RewritePlanTables(plan)
 				return nil, err
 			}
-			stats := termStats[term]
+			stats := orphan.stats
 			plan.stats.TermsScanned++
 			if stats.DocumentFrequency != 0 || stats.TotalTermFrequency != 0 {
-				return nil, errMalformedTextStorage("text-v2 term %q has live stats but no posting blocks", term)
+				resetTextV2RewritePlanTables(plan)
+				return nil, errMalformedTextStorage("text-v2 term %q has live stats but no posting blocks", orphan.term)
 			}
 			if stats.PostingBlockCount != 0 {
 				if err := plan.workspace.admitMutation(); err != nil {
 					resetTextV2RewritePlanTables(plan)
 					return nil, err
 				}
-				plan.termsTable.DeleteSteal(encodeTextV2TermStatsKey(term))
+				plan.termsTable.DeleteSteal(encodeTextV2TermStatsKey(orphan.term))
 				plan.termsChanged = true
 				plan.stats.TermsPurged++
 			}
@@ -3355,54 +3375,211 @@ func (p *textV2RewritePlan) purgeTextV2NormTombstones(snap *backenddb.Snapshot, 
 	return it.Error()
 }
 
-func readTextV2RewriteTermStats(snap *backenddb.Snapshot, catalog *collectionCatalog, rootName string, budget *textV2RewriteBudget) (map[string]textV2TermStatsValue, error) {
+type textV2RewriteOrphanTermStats struct {
+	term  string
+	stats textV2TermStatsValue
+}
+
+type textV2RewriteTermStatsCursor struct {
+	it               iterator.UnsafeIterator
+	budget           *textV2RewriteBudget
+	formatKey        [2]byte
+	termStatsScanned uint64
+	valid            bool
+	rawTermPrefix    []byte
+	rawTermBytes     []byte
+	stats            textV2TermStatsValue
+}
+
+func newTextV2RewriteTermStatsCursor(
+	snap *backenddb.Snapshot,
+	catalog *collectionCatalog,
+	rootName string,
+	budget *textV2RewriteBudget,
+) (*textV2RewriteTermStatsCursor, error) {
 	it, err := collectionIteratorAtCatalogRoot(snap, catalog, rootName, nil, nil, false)
 	if err != nil || it == nil {
+		return &textV2RewriteTermStatsCursor{}, err
+	}
+	cursor := &textV2RewriteTermStatsCursor{
+		it:        it,
+		budget:    budget,
+		formatKey: [2]byte{textV2KeyVersion, textV2KeyKindFormat},
+	}
+	if err := cursor.fillCurrent(); err != nil {
+		cursor.close()
 		return nil, err
 	}
-	defer func() { _ = it.Close() }()
-	out := make(map[string]textV2TermStatsValue)
-	var termStatsScanned uint64
-	formatKey := encodeTextV2FormatKey()
-	var valBuf []byte
-	for it.Valid() {
-		if budget != nil {
-			if err := budget.check(); err != nil {
-				return nil, err
-			}
-		}
-		if it.IsDeleted() {
-			it.Next()
-			continue
-		}
-		key := it.UnsafeKey()
-		if bytes.Equal(key, formatKey) {
-			it.Next()
-			continue
-		}
-		statsKey, err := decodeTextV2StatsKey(key)
-		if err != nil {
-			return nil, err
-		}
-		if statsKey.Kind != textV2KeyKindTermStats {
-			it.Next()
-			continue
-		}
-		termStatsScanned++
-		if budget != nil {
-			if err := budget.checkTermCount(termStatsScanned); err != nil {
-				return nil, err
-			}
-		}
-		valBuf = it.ValueCopy(valBuf[:0])
-		stats, err := decodeTextV2TermStatsValue(valBuf)
-		if err != nil {
-			return nil, err
-		}
-		out[statsKey.Value] = stats
-		it.Next()
+	return cursor, nil
+}
+
+func (c *textV2RewriteTermStatsCursor) clearCurrent() {
+	if c == nil {
+		return
 	}
-	return out, it.Error()
+	c.valid = false
+	c.rawTermPrefix = nil
+	c.rawTermBytes = nil
+	c.stats = textV2TermStatsValue{}
+}
+
+func (c *textV2RewriteTermStatsCursor) close() {
+	if c == nil {
+		return
+	}
+	c.clearCurrent()
+	if c.it != nil {
+		_ = c.it.Close()
+		c.it = nil
+	}
+}
+
+func (c *textV2RewriteTermStatsCursor) fillCurrent() error {
+	if c == nil || c.it == nil {
+		return nil
+	}
+	for c.it.Valid() {
+		if c.budget != nil {
+			if err := c.budget.check(); err != nil {
+				c.clearCurrent()
+				return err
+			}
+		}
+		if c.it.IsDeleted() {
+			c.it.Next()
+			continue
+		}
+		raw := c.it.UnsafeKey()
+		if bytes.Equal(raw, c.formatKey[:]) {
+			c.it.Next()
+			continue
+		}
+		if len(raw) < 2 {
+			c.clearCurrent()
+			return errMalformedTextStorage("short text-v2 stats key")
+		}
+		if raw[0] != textV2KeyVersion {
+			c.clearCurrent()
+			return errUnsupportedTextStorageVersion("text-v2 stats key", raw[0])
+		}
+		kind := raw[1]
+		cur := textCursor{buf: raw[2:]}
+		switch kind {
+		case textV2KeyKindCorpusStats:
+			if cur.remaining() != 0 {
+				c.clearCurrent()
+				return errMalformedTextStorage("text-v2 corpus stats key has trailing bytes")
+			}
+			c.it.Next()
+			continue
+		case textV2KeyKindFieldStats, textV2KeyKindTermStats:
+			rawBytes, err := cur.readBytes()
+			if err != nil {
+				c.clearCurrent()
+				return errMalformedTextStorage("text-v2 stats key value: %v", err)
+			}
+			if cur.remaining() != 0 {
+				c.clearCurrent()
+				return errMalformedTextStorage("text-v2 stats key has trailing bytes")
+			}
+			if len(raw)-2-len(rawBytes) != textUvarintLen(uint64(len(rawBytes))) {
+				c.clearCurrent()
+				return errMalformedTextStorage("non-canonical text-v2 stats key")
+			}
+			if kind == textV2KeyKindFieldStats {
+				c.it.Next()
+				continue
+			}
+			c.termStatsScanned++
+			if c.budget != nil {
+				if err := c.budget.checkTermCount(c.termStatsScanned); err != nil {
+					c.clearCurrent()
+					return err
+				}
+			}
+			stats, err := decodeTextV2TermStatsValue(c.it.UnsafeValue())
+			if err != nil {
+				c.clearCurrent()
+				return err
+			}
+			c.rawTermPrefix = raw[2:]
+			c.rawTermBytes = rawBytes
+			c.stats = stats
+			c.valid = true
+			return nil
+		default:
+			c.clearCurrent()
+			return errMalformedTextStorage("unsupported text-v2 stats key kind %d", kind)
+		}
+	}
+	c.clearCurrent()
+	return c.it.Error()
+}
+
+func (c *textV2RewriteTermStatsCursor) step() error {
+	if c == nil || c.it == nil {
+		return nil
+	}
+	c.clearCurrent()
+	c.it.Next()
+	return c.fillCurrent()
+}
+
+func (c *textV2RewriteTermStatsCursor) lookupForPostingTerm(
+	postingRawTermPrefix []byte,
+	orphans *[]textV2RewriteOrphanTermStats,
+) (textV2TermStatsValue, error) {
+	if c == nil {
+		return textV2TermStatsValue{}, nil
+	}
+	for c.valid {
+		cmp := bytes.Compare(c.rawTermPrefix, postingRawTermPrefix)
+		if cmp < 0 {
+			*orphans = append(*orphans, textV2RewriteOrphanTermStats{
+				term:  string(c.rawTermBytes),
+				stats: c.stats,
+			})
+			if err := c.step(); err != nil {
+				return textV2TermStatsValue{}, err
+			}
+			continue
+		}
+		if cmp == 0 {
+			stats := c.stats
+			if err := c.step(); err != nil {
+				return textV2TermStatsValue{}, err
+			}
+			return stats, nil
+		}
+		return textV2TermStatsValue{}, nil
+	}
+	if c.it != nil {
+		if err := c.it.Error(); err != nil {
+			return textV2TermStatsValue{}, err
+		}
+	}
+	return textV2TermStatsValue{}, nil
+}
+
+func (c *textV2RewriteTermStatsCursor) drainRemaining(orphans *[]textV2RewriteOrphanTermStats) error {
+	if c == nil {
+		return nil
+	}
+	for c.valid {
+		*orphans = append(*orphans, textV2RewriteOrphanTermStats{
+			term:  string(c.rawTermBytes),
+			stats: c.stats,
+		})
+		if err := c.step(); err != nil {
+			return err
+		}
+	}
+	if c.it != nil {
+		if err := c.it.Error(); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func resetTextV2RewritePlanTables(plan *textV2RewritePlan) {

@@ -2372,7 +2372,7 @@ func (c *leafPageReadCache) retireLeafPtrs(ptrs []page.LeafLogPtr) uint64 {
 			continue
 		}
 		bucketEvicted := false
-		var recycledBuf []byte
+		slabShard := &c.slabShards[bucketIndex&(leafPageReadCacheSlabShards-1)]
 		for i := start; i < end; i++ {
 			slot := &tbl.slots[i]
 			if slot.keyFP.Load() != fp {
@@ -2391,10 +2391,13 @@ func (c *leafPageReadCache) retireLeafPtrs(ptrs []page.LeafLogPtr) uint64 {
 				slot.pageChecksumVerified.Store(false)
 				slot.copiedPageChecksumVerified.Store(false)
 				slot.recent.Store(false)
-				if cap(slot.data) >= page.PageSize {
-					recycledBuf = slot.data[:page.PageSize:page.PageSize]
+				if cap(slot.data) >= page.PageSize && slabShard.mu.TryLock() {
+					recycledBuf := slot.data[:page.PageSize:page.PageSize]
 					slot.data = nil
 					c.backingBytes.Add(^uint64(page.PageSize - 1))
+					slabShard.freePages = append(slabShard.freePages, recycledBuf)
+					slabShard.wakeWaitersLocked()
+					slabShard.mu.Unlock()
 				}
 				c.entries.Add(^uint64(0))
 				c.evictions.Add(1)
@@ -2404,16 +2407,6 @@ func (c *leafPageReadCache) retireLeafPtrs(ptrs []page.LeafLogPtr) uint64 {
 				break
 			}
 			slot.mu.Unlock()
-		}
-		if recycledBuf != nil {
-			// Recycle while still holding bucket.mu (matching clearAndReleaseBacking's
-			// bucket.mu -> slabShard.mu lock order) so concurrent clearAndReleaseBacking
-			// cannot advance slabShard.gen before this page is accounted in freePages.
-			slabShard := &c.slabShards[bucketIndex&(leafPageReadCacheSlabShards-1)]
-			slabShard.mu.Lock()
-			slabShard.freePages = append(slabShard.freePages, recycledBuf)
-			slabShard.wakeWaitersLocked()
-			slabShard.mu.Unlock()
 		}
 		if bucketEvicted {
 			bucket.resetReadMissCandidateLocked()
@@ -2513,61 +2506,38 @@ func findLeafSlabAddrRange(ranges []leafSlabAddrRange, p uintptr) int {
 	return -1
 }
 
-func (s *leafPageReadCacheSlabShard) reconcileSlabsOnNonBlockingClear(clearedPages [][]byte) int64 {
-	var (
-		slabsSnap      [][]byte
-		ranges         []leafSlabAddrRange
-		clearedSlabIdx []int
-	)
-	if len(clearedPages) > 0 {
-		s.mu.Lock()
-		if len(s.slabs) > 0 {
-			slabsSnap = make([][]byte, len(s.slabs))
-			copy(slabsSnap, s.slabs)
-		}
-		s.mu.Unlock()
-		ranges = buildByteSlabAddrRanges(slabsSnap)
-		clearedSlabIdx = make([]int, len(clearedPages))
-		for i, buf := range clearedPages {
-			if cap(buf) < page.PageSize {
-				clearedSlabIdx[i] = -1
-				continue
-			}
-			clearedSlabIdx[i] = findLeafSlabAddrRange(ranges, uintptr(unsafe.Pointer(unsafe.SliceData(buf))))
+func (s *leafPageReadCacheSlabShard) tryReconcileSlabsOnNonBlockingClear(c *leafPageReadCache) {
+	if !s.mu.TryLock() {
+		return
+	}
+	defer s.mu.Unlock()
+
+	applyRefundLocked := func(refundPages int64) {
+		if refundPages > 0 {
+			s.remainingPages += refundPages
+			c.remainingSlabPages.Add(refundPages)
+			c.slabAllocatedBytes.Add(-refundPages * page.PageSize)
+			s.wakeWaitersLocked()
 		}
 	}
 
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	defer s.wakeWaitersLocked()
-
 	if len(s.slabs) == 0 {
+		unused := s.unusedPagesLocked()
 		s.slab = nil
 		s.slabPos = 0
 		s.reserve = nil
 		s.freePages = nil
-		return int64(len(clearedPages))
-	}
-	if len(s.slabs) != len(slabsSnap) {
-		ranges = buildByteSlabAddrRanges(s.slabs)
-		for i, buf := range clearedPages {
-			if clearedSlabIdx[i] < 0 && cap(buf) >= page.PageSize {
-				clearedSlabIdx[i] = findLeafSlabAddrRange(ranges, uintptr(unsafe.Pointer(unsafe.SliceData(buf))))
-			}
+		s.nextSlabPages = 0
+		if unused > 0 {
+			s.gen++
+			applyRefundLocked(unused)
 		}
-	} else if len(ranges) == 0 {
-		ranges = buildByteSlabAddrRanges(s.slabs)
+		return
 	}
 
+	ranges := buildByteSlabAddrRanges(s.slabs)
 	counts := make([]int, len(s.slabs))
 	var orphanRefund int64
-	for _, si := range clearedSlabIdx {
-		if si >= 0 && si < len(counts) {
-			counts[si]++
-		} else {
-			orphanRefund++
-		}
-	}
 
 	freePages := s.freePages
 	freeSlabIdx := make([]int, len(freePages))
@@ -2642,17 +2612,13 @@ func (s *leafPageReadCacheSlabShard) reconcileSlabsOnNonBlockingClear(clearedPag
 		s.freePages = nil
 		s.nextSlabPages = 0
 		s.gen++
-		return refunded + orphanRefund
+		applyRefundLocked(refunded + orphanRefund)
+		s.wakeWaitersLocked()
+		return
 	}
 
 	s.slabs = keptSlabs
 	keptFree := make([][]byte, 0, retainedFreeCap)
-	for i, buf := range clearedPages {
-		si := clearedSlabIdx[i]
-		if si >= 0 && !slabFreed[si] {
-			keptFree = append(keptFree, buf)
-		}
-	}
 	for i, buf := range freePages {
 		si := freeSlabIdx[i]
 		if si >= 0 && !slabFreed[si] {
@@ -2673,64 +2639,42 @@ func (s *leafPageReadCacheSlabShard) reconcileSlabsOnNonBlockingClear(clearedPag
 		}
 	}
 	s.freePages = keptFree
-	return refunded + orphanRefund
+	applyRefundLocked(refunded + orphanRefund)
+	s.wakeWaitersLocked()
 }
 
-func (s *leafPageReadCacheCOWCertShard) reconcileSlabsOnNonBlockingClear(clearedCerts []*leafPageCOWShapeCert) int64 {
-	var (
-		slabsSnap      [][]leafPageCOWShapeCert
-		ranges         []leafSlabAddrRange
-		clearedSlabIdx []int
-	)
-	if len(clearedCerts) > 0 {
-		s.mu.Lock()
-		if len(s.slabs) > 0 {
-			slabsSnap = make([][]leafPageCOWShapeCert, len(s.slabs))
-			copy(slabsSnap, s.slabs)
-		}
-		s.mu.Unlock()
-		ranges = buildCOWCertSlabAddrRanges(slabsSnap)
-		clearedSlabIdx = make([]int, len(clearedCerts))
-		for i, cert := range clearedCerts {
-			if cert == nil {
-				clearedSlabIdx[i] = -1
-				continue
-			}
-			clearedSlabIdx[i] = findLeafSlabAddrRange(ranges, uintptr(unsafe.Pointer(cert)))
+func (s *leafPageReadCacheCOWCertShard) tryReconcileSlabsOnNonBlockingClear(c *leafPageReadCache) {
+	if !s.mu.TryLock() {
+		return
+	}
+	defer s.mu.Unlock()
+
+	applyRefundLocked := func(refundCerts int64) {
+		if refundCerts > 0 {
+			s.remainingCerts += refundCerts
+			c.remainingCOWCerts.Add(refundCerts)
+			c.cowCertAllocated.Add(-refundCerts)
+			s.wakeWaitersLocked()
 		}
 	}
 
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	defer s.wakeWaitersLocked()
-
 	if len(s.slabs) == 0 {
+		unused := s.unusedCertsLocked()
 		s.slab = nil
 		s.slabPos = 0
 		s.reserve = nil
 		s.freeCerts = nil
-		return int64(len(clearedCerts))
-	}
-	if len(s.slabs) != len(slabsSnap) {
-		ranges = buildCOWCertSlabAddrRanges(s.slabs)
-		for i, cert := range clearedCerts {
-			if clearedSlabIdx[i] < 0 && cert != nil {
-				clearedSlabIdx[i] = findLeafSlabAddrRange(ranges, uintptr(unsafe.Pointer(cert)))
-			}
+		s.nextSlabLen = 0
+		if unused > 0 {
+			s.gen++
+			applyRefundLocked(unused)
 		}
-	} else if len(ranges) == 0 {
-		ranges = buildCOWCertSlabAddrRanges(s.slabs)
+		return
 	}
 
+	ranges := buildCOWCertSlabAddrRanges(s.slabs)
 	counts := make([]int, len(s.slabs))
 	var orphanRefund int64
-	for _, si := range clearedSlabIdx {
-		if si >= 0 && si < len(counts) {
-			counts[si]++
-		} else {
-			orphanRefund++
-		}
-	}
 
 	freeCerts := s.freeCerts
 	freeSlabIdx := make([]int, len(freeCerts))
@@ -2804,17 +2748,13 @@ func (s *leafPageReadCacheCOWCertShard) reconcileSlabsOnNonBlockingClear(cleared
 		s.freeCerts = nil
 		s.nextSlabLen = 0
 		s.gen++
-		return refunded + orphanRefund
+		applyRefundLocked(refunded + orphanRefund)
+		s.wakeWaitersLocked()
+		return
 	}
 
 	s.slabs = keptSlabs
 	keptFree := make([]*leafPageCOWShapeCert, 0, retainedFreeCap)
-	for i, cert := range clearedCerts {
-		si := clearedSlabIdx[i]
-		if si >= 0 && !slabFreed[si] {
-			keptFree = append(keptFree, cert)
-		}
-	}
 	for i, cert := range freeCerts {
 		si := freeSlabIdx[i]
 		if si >= 0 && !slabFreed[si] {
@@ -2835,7 +2775,8 @@ func (s *leafPageReadCacheCOWCertShard) reconcileSlabsOnNonBlockingClear(cleared
 		}
 	}
 	s.freeCerts = keptFree
-	return refunded + orphanRefund
+	applyRefundLocked(refunded + orphanRefund)
+	s.wakeWaitersLocked()
 }
 
 func (c *leafPageReadCache) clearAndReleaseBackingWithMode(skipBusy bool) uint64 {
@@ -2862,10 +2803,6 @@ func (c *leafPageReadCache) clearAndReleaseBackingWithMode(skipBusy bool) uint64
 	for s := 0; s < leafPageReadCacheSlabShards; s++ {
 		slabShard := &c.slabShards[s]
 		certShard := &c.cowCertShards[s]
-		var (
-			shardClearedPages [][]byte
-			shardClearedCerts []*leafPageCOWShapeCert
-		)
 		for bucketIndex := s; bucketIndex < len(tbl.buckets); bucketIndex += leafPageReadCacheSlabShards {
 			bucket := &tbl.buckets[bucketIndex]
 			start, end := c.bucketRange(bucketIndex)
@@ -2898,25 +2835,37 @@ func (c *leafPageReadCache) clearAndReleaseBackingWithMode(skipBusy bool) uint64
 				slot.recordChecksumVerified = false
 				slot.cowReadPolicy = valuelog.COWReadLimits{}
 				if slot.cowCert != nil {
+					*slot.cowCert = leafPageCOWShapeCert{}
 					if skipBusy {
-						*slot.cowCert = leafPageCOWShapeCert{}
-						shardClearedCerts = append(shardClearedCerts, slot.cowCert)
+						if certShard.mu.TryLock() {
+							certShard.freeCerts = append(certShard.freeCerts, slot.cowCert)
+							slot.cowCert = nil
+							certShard.wakeWaitersLocked()
+							certShard.mu.Unlock()
+						}
 					} else {
 						clearedCerts++
+						slot.cowCert = nil
 					}
-					slot.cowCert = nil
 				}
 				slot.pageChecksumVerified.Store(false)
 				slot.copiedPageChecksumVerified.Store(false)
 				slot.recent.Store(false)
 				if cap(slot.data) >= page.PageSize {
 					if skipBusy {
-						shardClearedPages = append(shardClearedPages, slot.data[:page.PageSize:page.PageSize])
+						if slabShard.mu.TryLock() {
+							recycledBuf := slot.data[:page.PageSize:page.PageSize]
+							slot.data = nil
+							c.backingBytes.Add(^uint64(page.PageSize - 1))
+							slabShard.freePages = append(slabShard.freePages, recycledBuf)
+							slabShard.wakeWaitersLocked()
+							slabShard.mu.Unlock()
+						}
 					} else {
 						clearedData++
+						slot.data = nil
+						c.backingBytes.Add(^uint64(page.PageSize - 1))
 					}
-					slot.data = nil
-					c.backingBytes.Add(^uint64(page.PageSize - 1))
 				}
 				slot.mu.Unlock()
 			}
@@ -2941,22 +2890,8 @@ func (c *leafPageReadCache) clearAndReleaseBackingWithMode(skipBusy bool) uint64
 		}
 
 		if skipBusy {
-			if refundPages := slabShard.reconcileSlabsOnNonBlockingClear(shardClearedPages); refundPages > 0 {
-				slabShard.mu.Lock()
-				slabShard.remainingPages += refundPages
-				c.remainingSlabPages.Add(refundPages)
-				c.slabAllocatedBytes.Add(-refundPages * page.PageSize)
-				slabShard.wakeWaitersLocked()
-				slabShard.mu.Unlock()
-			}
-			if refundCerts := certShard.reconcileSlabsOnNonBlockingClear(shardClearedCerts); refundCerts > 0 {
-				certShard.mu.Lock()
-				certShard.remainingCerts += refundCerts
-				c.remainingCOWCerts.Add(refundCerts)
-				c.cowCertAllocated.Add(-refundCerts)
-				certShard.wakeWaitersLocked()
-				certShard.mu.Unlock()
-			}
+			slabShard.tryReconcileSlabsOnNonBlockingClear(c)
+			certShard.tryReconcileSlabsOnNonBlockingClear(c)
 			continue
 		}
 

@@ -406,3 +406,169 @@ func TestPurgeReadCaches_CertOnlyBackingAndStaleGenerationCertReconcile(t *testi
 		t.Fatalf("remainingCOWCerts after stale-gen cert recycle + purge = %d, want %d", got, want)
 	}
 }
+
+func TestPurgeReadCaches_NonBlockingOnContendedShardsAndRefundsOrphanFreePages(t *testing.T) {
+	dir := t.TempDir()
+	d, err := Open(Options{
+		Dir:                      dir,
+		Durability:               DurabilityWALOffRelaxed,
+		LeafPageReadCacheEntries: 64,
+	})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = d.Close() }()
+
+	c := d.leafPageReadCache
+	cert := leafPageCOWShapeCert{
+		shape:    valuelog.COWRecordShape{},
+		identity: rootpublication.StableIdentity{},
+		valid:    true,
+	}
+	ptr := page.LeafLogPtr{
+		FileID: page.ValueLogFileID(21),
+		Offset: 4096,
+	}
+	buf := bytes.Repeat([]byte{0x7b}, page.PageSize)
+	c.storeReadMissWithCOWPolicyAndShape(ptr, buf, true, false, valuelog.COWReadLimits{}, cert)
+	if !c.storeReadMissWithCOWPolicyAndShape(ptr, buf, true, false, valuelog.COWReadLimits{}, cert) {
+		t.Fatal("expected ptr to be admitted")
+	}
+
+	bIdx := c.bucketIndex(newLeafPageReadCacheKey(ptr))
+	shardIdx := bIdx & (leafPageReadCacheSlabShards - 1)
+	slabShard := &c.slabShards[shardIdx]
+	certShard := &c.cowCertShards[shardIdx]
+
+	// 1. retireLeafPtrs must not wait on a contended slabShard.mu: calling it on
+	// the same goroutine while slabShard.mu is locked must invalidate the entry
+	// immediately and leave slot.data attached for reuse without deadlocking.
+	slabShard.mu.Lock()
+	if evicted := c.retireLeafPtrs([]page.LeafLogPtr{ptr}); evicted != 1 {
+		slabShard.mu.Unlock()
+		t.Fatalf("retireLeafPtrs with locked slabShard evicted = %d, want 1", evicted)
+	}
+	slabShard.mu.Unlock()
+	if got := c.entries.Load(); got != 0 {
+		t.Fatalf("entries after contended retireLeafPtrs = %d, want 0", got)
+	}
+	if got := c.backingBytes.Load(); got != page.PageSize {
+		t.Fatalf("backingBytes after contended retireLeafPtrs = %d, want %d (backing kept attached)", got, page.PageSize)
+	}
+
+	// Re-admit ptr with COW cert, then lock BOTH slabShard.mu and certShard.mu
+	// on the same goroutine and verify PurgeReadCaches() returns immediately
+	// without waiting on either shard mutex while preserving retention tracking.
+	c.storeReadMissWithCOWPolicyAndShape(ptr, buf, true, false, valuelog.COWReadLimits{}, cert)
+	if !c.storeReadMissWithCOWPolicyAndShape(ptr, buf, true, false, valuelog.COWReadLimits{}, cert) {
+		t.Fatal("expected ptr to be re-admitted")
+	}
+	slabShard.mu.Lock()
+	certShard.mu.Lock()
+	d.PurgeReadCaches()
+	certShard.mu.Unlock()
+	slabShard.mu.Unlock()
+
+	if got := c.entries.Load(); got != 0 {
+		t.Fatalf("entries after contended-shard PurgeReadCaches = %d, want 0", got)
+	}
+	if got := c.backingBytes.Load(); got != page.PageSize {
+		t.Fatalf("backingBytes after contended-shard PurgeReadCaches = %d, want %d", got, page.PageSize)
+	}
+	if got := c.cowCertAllocated.Load(); got <= 0 {
+		t.Fatalf("expected cowCertAllocated > 0 while certShard was busy, got %d", got)
+	}
+	if !d.HasRetainedReadCaches() {
+		t.Fatal("expected HasRetainedReadCaches() == true when shards were busy during purge")
+	}
+
+	// Uncontended PurgeReadCaches() must now detach and reconcile both shards cleanly.
+	d.PurgeReadCaches()
+	if got := c.backingBytes.Load(); got != 0 {
+		t.Fatalf("backingBytes after uncontended PurgeReadCaches = %d, want 0", got)
+	}
+	if got := c.slabAllocatedBytes.Load(); got != 0 {
+		t.Fatalf("slabAllocatedBytes after uncontended PurgeReadCaches = %d, want 0", got)
+	}
+	if got := c.cowCertAllocated.Load(); got != 0 {
+		t.Fatalf("cowCertAllocated after uncontended PurgeReadCaches = %d, want 0", got)
+	}
+	if d.HasRetainedReadCaches() {
+		t.Fatal("expected HasRetainedReadCaches() == false after uncontended PurgeReadCaches")
+	}
+
+	// 2. Simulate a refill that survived a blocking clear (leaving a charged page
+	// and cert on a slot after slabShard.slabs and certShard.slabs were emptied),
+	// followed by retirement into freePages / freeCerts with len(slabs) == 0.
+	// Verify the next nonblocking PurgeReadCaches() refunds unusedPagesLocked()
+	// and unusedCertsLocked() instead of dropping freePages/freeCerts without refund.
+	c.storeReadMissWithCOWPolicyAndShape(ptr, buf, true, false, valuelog.COWReadLimits{}, cert)
+	if !c.storeReadMissWithCOWPolicyAndShape(ptr, buf, true, false, valuelog.COWReadLimits{}, cert) {
+		t.Fatal("expected ptr to be admitted before blocking-clear race simulation")
+	}
+
+	// Hold bucket.mu while simulating the blocking-clear shard wipe after bucket
+	// scan (dropping tracked slabs and refunding only unusedPagesLocked(), leaving
+	// the 1 slot-resident page and 1 slot-resident cert charged).
+	slabShard.mu.Lock()
+	unusedPages := slabShard.unusedPagesLocked()
+	slabShard.slab = nil
+	slabShard.slabPos = 0
+	slabShard.reserve = nil
+	slabShard.freePages = nil
+	slabShard.slabs = nil
+	slabShard.nextSlabPages = 0
+	slabShard.gen++
+	slabShard.remainingPages += unusedPages
+	c.remainingSlabPages.Add(unusedPages)
+	c.slabAllocatedBytes.Add(-unusedPages * page.PageSize)
+	slabShard.mu.Unlock()
+
+	certShard.mu.Lock()
+	unusedCerts := certShard.unusedCertsLocked()
+	certShard.slab = nil
+	certShard.slabPos = 0
+	certShard.reserve = nil
+	certShard.freeCerts = nil
+	certShard.slabs = nil
+	certShard.nextSlabLen = 0
+	certShard.gen++
+	certShard.remainingCerts += unusedCerts
+	c.remainingCOWCerts.Add(unusedCerts)
+	c.cowCertAllocated.Add(-unusedCerts)
+	certShard.mu.Unlock()
+
+	if got := c.slabAllocatedBytes.Load(); got != page.PageSize {
+		t.Fatalf("expected 1 charged orphan page (%d bytes), got %d", page.PageSize, got)
+	}
+	if got := c.cowCertAllocated.Load(); got != 1 {
+		t.Fatalf("expected 1 charged orphan cert, got %d", got)
+	}
+
+	// Retire the slot so its page moves into freePages while len(slabShard.slabs) == 0,
+	// and move its cert into freeCerts while len(certShard.slabs) == 0.
+	c.retireLeafPtrs([]page.LeafLogPtr{ptr})
+	if got := c.backingBytes.Load(); got != 0 {
+		t.Fatalf("backingBytes after retiring orphan page = %d, want 0", got)
+	}
+	if !d.HasRetainedReadCaches() {
+		t.Fatal("expected HasRetainedReadCaches() == true while orphan freePages/cert remain charged")
+	}
+
+	d.PurgeReadCaches()
+	if got := c.slabAllocatedBytes.Load(); got != 0 {
+		t.Fatalf("slabAllocatedBytes after purging orphan freePages with no slabs = %d, want 0", got)
+	}
+	if got := c.cowCertAllocated.Load(); got != 0 {
+		t.Fatalf("cowCertAllocated after purging orphan cert with no slabs = %d, want 0", got)
+	}
+	if got, want := c.remainingSlabPages.Load(), int64(c.capacity); got != want {
+		t.Fatalf("remainingSlabPages after orphan refund = %d, want %d", got, want)
+	}
+	if got, want := c.remainingCOWCerts.Load(), int64(c.capacity); got != want {
+		t.Fatalf("remainingCOWCerts after orphan refund = %d, want %d", got, want)
+	}
+	if d.HasRetainedReadCaches() {
+		t.Fatal("expected HasRetainedReadCaches() == false after orphan refund")
+	}
+}

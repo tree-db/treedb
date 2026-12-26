@@ -267,6 +267,8 @@ type textV2RewriteBlockCache struct {
 
 	cowLease     *memtable.COWExternalLease
 	baseCharge   uint64
+	mapHighWater int
+	mapCharge    uint64
 	liveCharge   uint64
 	srcCharge    uint64
 	peakCowBytes uint64
@@ -280,6 +282,40 @@ type textV2RewriteBlockCache struct {
 	docMapReaderInit bool
 	docMapReader     *backenddb.SnapshotRootReader
 	rawScratch       []byte
+}
+
+func textV2RewriteBlockCacheMapCharge(highWater int) uint64 {
+	if highWater <= 0 {
+		return 0
+	}
+	// Go maps retain power-of-two table capacity across single-entry deletes.
+	// Charge nextPow2(highWater) slots (min 8) with key+value+control bytes
+	// plus table header overhead; refunded only when cache.blocks is set to nil.
+	slots := uint64(8)
+	need := uint64(highWater)
+	for slots < need && slots <= (^uint64(0)>>1) {
+		slots <<= 1
+	}
+	slotBytes := uint64(unsafe.Sizeof(textV2RewriteBlockKey{})) + uint64(unsafe.Sizeof((*textV2RewriteCachedBlock)(nil))) + 8
+	if slots > (^uint64(0)-64)/slotBytes {
+		return ^uint64(0)
+	}
+	return memtable.COWAllocationCharge(slots*slotBytes + 64)
+}
+
+func textV2RewriteCOWSum(a, b, c, d uint64) (uint64, bool) {
+	if b > ^uint64(0)-a {
+		return 0, false
+	}
+	ab := a + b
+	if c > ^uint64(0)-ab {
+		return 0, false
+	}
+	abc := ab + c
+	if d > ^uint64(0)-abc {
+		return 0, false
+	}
+	return abc + d, true
 }
 
 func newTextV2RewriteBlockCache() *textV2RewriteBlockCache {
@@ -297,7 +333,6 @@ func newTextV2RewriteBlockCacheForCatalog(catalog *collectionCatalog) (*textV2Re
 	textV2RewriteBlockCacheTestHook.Unlock()
 	cache := &textV2RewriteBlockCache{
 		maxBytes: maxBytes,
-		blocks:   make(map[textV2RewriteBlockKey]*textV2RewriteCachedBlock),
 	}
 	if catalog != nil && catalog.nativeText != nil && catalog.nativeText.read != nil &&
 		catalog.nativeText.read.engine != nil && catalog.nativeText.read.engine.allocator != nil {
@@ -320,10 +355,15 @@ func (cache *textV2RewriteBlockCache) close() {
 	if cache == nil {
 		return
 	}
-	clear(cache.blocks)
+	cache.blocks = nil
 	cache.head = nil
 	cache.tail = nil
+	cache.rawScratch = nil
+	cache.normReader = nil
+	cache.docMapReader = nil
 	cache.retainedBytes = 0
+	cache.mapHighWater = 0
+	cache.mapCharge = 0
 	cache.liveCharge = 0
 	cache.srcCharge = 0
 	if cache.cowLease != nil {
@@ -343,14 +383,10 @@ func (cache *textV2RewriteBlockCache) resizeCOWLease() error {
 	if cache.cowLease == nil {
 		return nil
 	}
-	if cache.liveCharge > ^uint64(0)-cache.baseCharge {
+	total, ok := textV2RewriteCOWSum(cache.baseCharge, cache.mapCharge, cache.liveCharge, cache.srcCharge)
+	if !ok {
 		return memtable.ErrCOWCapacity
 	}
-	sum := cache.baseCharge + cache.liveCharge
-	if cache.srcCharge > ^uint64(0)-sum {
-		return memtable.ErrCOWCapacity
-	}
-	total := sum + cache.srcCharge
 	if err := cache.cowLease.Resize(total); err != nil {
 		return err
 	}
@@ -358,6 +394,56 @@ func (cache *textV2RewriteBlockCache) resizeCOWLease() error {
 		cache.peakCowBytes = total
 	}
 	return nil
+}
+
+// dropMap releases cache.blocks backing storage once empty and refunds mapCharge.
+func (cache *textV2RewriteBlockCache) dropMap() {
+	if cache == nil {
+		return
+	}
+	cache.blocks = nil
+	cache.mapHighWater = 0
+	if cache.mapCharge > 0 {
+		cache.mapCharge = 0
+		_ = cache.resizeCOWLease()
+	}
+}
+
+// reclaimOne evicts one LRU cached block (and drops the map backing if it
+// becomes empty) or drops an empty allocated map to release COW budget.
+func (cache *textV2RewriteBlockCache) reclaimOne() bool {
+	if cache == nil {
+		return false
+	}
+	if cache.tail != nil {
+		cache.evictTail()
+		if len(cache.blocks) == 0 && cache.blocks != nil {
+			cache.dropMap()
+		}
+		return true
+	}
+	if cache.blocks != nil && (cache.mapCharge > 0 || cache.mapHighWater > 0) {
+		cache.dropMap()
+		return true
+	}
+	return false
+}
+
+// reclaimAll evicts all cached blocks and drops the map backing storage.
+func (cache *textV2RewriteBlockCache) reclaimAll() bool {
+	if cache == nil {
+		return false
+	}
+	reclaimed := false
+	for cache.tail != nil {
+		cache.evictTail()
+		reclaimed = true
+	}
+	if cache.blocks != nil && (cache.mapCharge > 0 || cache.mapHighWater > 0) {
+		cache.dropMap()
+		reclaimed = true
+	}
+	return reclaimed
 }
 
 func (cache *textV2RewriteBlockCache) reserveSource(n uint64) error {
@@ -370,10 +456,10 @@ func (cache *textV2RewriteBlockCache) reserveSource(n uint64) error {
 			return memtable.ErrCOWCapacity
 		}
 		nextSrc := cache.srcCharge + charge
-		if cache.liveCharge > ^uint64(0)-cache.baseCharge || nextSrc > ^uint64(0)-(cache.baseCharge+cache.liveCharge) {
+		total, ok := textV2RewriteCOWSum(cache.baseCharge, cache.mapCharge, cache.liveCharge, nextSrc)
+		if !ok {
 			return memtable.ErrCOWCapacity
 		}
-		total := cache.baseCharge + cache.liveCharge + nextSrc
 		err := cache.cowLease.Resize(total)
 		if err == nil {
 			cache.srcCharge = nextSrc
@@ -382,8 +468,7 @@ func (cache *textV2RewriteBlockCache) reserveSource(n uint64) error {
 			}
 			return nil
 		}
-		if errors.Is(err, memtable.ErrCOWCapacity) && cache.tail != nil {
-			cache.evictTail()
+		if errors.Is(err, memtable.ErrCOWCapacity) && cache.reclaimOne() {
 			continue
 		}
 		return err
@@ -403,9 +488,9 @@ func (cache *textV2RewriteBlockCache) reserveDecoded(entryCount int) (uint64, er
 		return 0, nil
 	}
 	entryBytes := uint64(entryCount) * uint64(unsafe.Sizeof(textV2RewriteValidityEntry{}))
-	// Account for cached node metadata + map bucket overhead alongside the
-	// pointer-free validity slice.
-	nodeCharge := memtable.COWAllocationCharge(uint64(unsafe.Sizeof(textV2RewriteCachedBlock{}))+64) +
+	// Map backing storage is charged separately via mapCharge (high-water until
+	// cache.blocks is dropped); liveCharge tracks only cached nodes and slices.
+	nodeCharge := memtable.COWAllocationCharge(uint64(unsafe.Sizeof(textV2RewriteCachedBlock{}))) +
 		memtable.COWAllocationCharge(entryBytes)
 	incomingRetained := int(unsafe.Sizeof(textV2RewriteCachedBlock{})) + entryCount*int(unsafe.Sizeof(textV2RewriteValidityEntry{}))
 	maxBytes := cache.effectiveMaxBytes()
@@ -419,10 +504,10 @@ func (cache *textV2RewriteBlockCache) reserveDecoded(entryCount int) (uint64, er
 			return 0, memtable.ErrCOWCapacity
 		}
 		nextLive := cache.liveCharge + nodeCharge
-		if nextLive > ^uint64(0)-cache.baseCharge || cache.srcCharge > ^uint64(0)-(cache.baseCharge+nextLive) {
+		total, ok := textV2RewriteCOWSum(cache.baseCharge, cache.mapCharge, nextLive, cache.srcCharge)
+		if !ok {
 			return 0, memtable.ErrCOWCapacity
 		}
-		total := cache.baseCharge + nextLive + cache.srcCharge
 		err := cache.cowLease.Resize(total)
 		if err == nil {
 			cache.liveCharge = nextLive
@@ -431,8 +516,7 @@ func (cache *textV2RewriteBlockCache) reserveDecoded(entryCount int) (uint64, er
 			}
 			return nodeCharge, nil
 		}
-		if errors.Is(err, memtable.ErrCOWCapacity) && cache.tail != nil {
-			cache.evictTail()
+		if errors.Is(err, memtable.ErrCOWCapacity) && cache.reclaimOne() {
 			continue
 		}
 		return 0, err
@@ -449,6 +533,47 @@ func (cache *textV2RewriteBlockCache) releaseDecoded(cowBytes uint64) {
 		cache.liveCharge -= cowBytes
 	}
 	_ = cache.resizeCOWLease()
+}
+
+func (cache *textV2RewriteBlockCache) reserveMapGrowth(nextEntries int) error {
+	if nextEntries <= cache.mapHighWater {
+		return nil
+	}
+	wantCharge := textV2RewriteBlockCacheMapCharge(nextEntries)
+	if cache.cowLease == nil {
+		cache.mapHighWater = nextEntries
+		cache.mapCharge = wantCharge
+		return nil
+	}
+	if wantCharge <= cache.mapCharge {
+		cache.mapHighWater = nextEntries
+		return nil
+	}
+	for {
+		total, ok := textV2RewriteCOWSum(cache.baseCharge, wantCharge, cache.liveCharge, cache.srcCharge)
+		if !ok {
+			return memtable.ErrCOWCapacity
+		}
+		err := cache.cowLease.Resize(total)
+		if err == nil {
+			cache.mapHighWater = nextEntries
+			cache.mapCharge = wantCharge
+			if total > cache.peakCowBytes {
+				cache.peakCowBytes = total
+			}
+			return nil
+		}
+		if errors.Is(err, memtable.ErrCOWCapacity) && cache.tail != nil {
+			cache.evictTail()
+			// Evicting one entry may reduce len(cache.blocks)+1 back within the
+			// existing mapHighWater, avoiding any map growth altogether.
+			if len(cache.blocks)+1 <= cache.mapHighWater {
+				return nil
+			}
+			continue
+		}
+		return err
+	}
 }
 
 func (cache *textV2RewriteBlockCache) moveToFront(node *textV2RewriteCachedBlock) {
@@ -514,11 +639,8 @@ func (cache *textV2RewriteBlockCache) evictTail() {
 	cache.evictions++
 }
 
-func (cache *textV2RewriteBlockCache) put(node *textV2RewriteCachedBlock) bool {
+func (cache *textV2RewriteBlockCache) put(node *textV2RewriteCachedBlock) (bool, error) {
 	maxBytes := cache.effectiveMaxBytes()
-	if cache.blocks == nil {
-		cache.blocks = make(map[textV2RewriteBlockKey]*textV2RewriteCachedBlock)
-	}
 	if existing, ok := cache.blocks[node.key]; ok {
 		cache.removeNode(existing)
 		delete(cache.blocks, node.key)
@@ -531,10 +653,20 @@ func (cache *textV2RewriteBlockCache) put(node *textV2RewriteCachedBlock) bool {
 		for cache.tail != nil && cache.retainedBytes > maxBytes {
 			cache.evictTail()
 		}
-		return false
+		return false, nil
 	}
 	for cache.tail != nil && cache.retainedBytes+node.bytes > maxBytes {
 		cache.evictTail()
+	}
+	nextLen := len(cache.blocks) + 1
+	if err := cache.reserveMapGrowth(nextLen); err != nil {
+		if errors.Is(err, memtable.ErrCOWCapacity) {
+			return false, nil
+		}
+		return false, err
+	}
+	if cache.blocks == nil {
+		cache.blocks = make(map[textV2RewriteBlockKey]*textV2RewriteCachedBlock)
 	}
 	cache.blocks[node.key] = node
 	cache.pushFront(node)
@@ -542,7 +674,7 @@ func (cache *textV2RewriteBlockCache) put(node *textV2RewriteCachedBlock) bool {
 	if cache.retainedBytes > cache.peakBytes {
 		cache.peakBytes = cache.retainedBytes
 	}
-	return true
+	return true, nil
 }
 
 func (cache *textV2RewriteBlockCache) readerForRoot(snap *backenddb.Snapshot, catalog *collectionCatalog, kind textV2RewriteBlockKind, rootName string) *backenddb.SnapshotRootReader {
@@ -822,7 +954,11 @@ func (cache *textV2RewriteBlockCache) normBlockAt(snap *backenddb.Snapshot, cata
 		return nil, false, errMalformedTextStorage("text-v2 norm block key/value mismatch")
 	}
 	decoded.key = key
-	cached := cache.put(decoded)
+	cached, err := cache.put(decoded)
+	if err != nil {
+		cache.releaseDecoded(decoded.cowBytes)
+		return nil, false, err
+	}
 	return decoded, cached, nil
 }
 
@@ -897,7 +1033,11 @@ func (cache *textV2RewriteBlockCache) docMapBlockAt(snap *backenddb.Snapshot, ca
 		return nil, false, errMalformedTextStorage("text-v2 docmap block key/value mismatch")
 	}
 	decoded.key = key
-	cached := cache.put(decoded)
+	cached, err := cache.put(decoded)
+	if err != nil {
+		cache.releaseDecoded(decoded.cowBytes)
+		return nil, false, err
+	}
 	return decoded, cached, nil
 }
 
@@ -1564,6 +1704,7 @@ func buildTextV2RewritePlan(ctx context.Context, snap *backenddb.Snapshot, catal
 		delete(termStats, term.term)
 		return budget.check()
 	})
+	cache.close()
 	if scanErr != nil {
 		if errors.Is(scanErr, errTextV2RewriteBudgetExhausted) {
 			return markBudgetExhausted()
@@ -1722,6 +1863,17 @@ func (p *textV2RewritePlan) processRewriteTerm(
 		}
 		liveTF += uint64(entry.TermFrequency)
 	}
+	admitMutation := func() error {
+		if p.workspace == nil {
+			return nil
+		}
+		for {
+			err := p.workspace.admitMutation()
+			if err == nil || !errors.Is(err, memtable.ErrCOWCapacity) || !cache.reclaimOne() {
+				return err
+			}
+		}
+	}
 	if len(live) == 0 {
 		if termStats.DocumentFrequency != 0 || termStats.TotalTermFrequency != 0 {
 			return errMalformedTextStorage("text-v2 term %q has live stats df=%d tf=%d but no current postings", term.term, termStats.DocumentFrequency, termStats.TotalTermFrequency)
@@ -1732,13 +1884,13 @@ func (p *textV2RewritePlan) processRewriteTerm(
 					return err
 				}
 			}
-			if err := p.workspace.admitMutation(); err != nil {
+			if err := admitMutation(); err != nil {
 				return err
 			}
 			p.postingBlocksTable.DeleteSteal(append([]byte(nil), oldKey...))
 		}
 		if termStats.PostingBlockCount != 0 {
-			if err := p.workspace.admitMutation(); err != nil {
+			if err := admitMutation(); err != nil {
 				return err
 			}
 			p.termsTable.DeleteSteal(encodeTextV2TermStatsKey(term.term))
@@ -1779,7 +1931,14 @@ func (p *textV2RewritePlan) processRewriteTerm(
 	}
 	var codecAdmit func(uint64) error
 	if p.workspace != nil {
-		codecAdmit = p.workspace.admitCodec
+		codecAdmit = func(n uint64) error {
+			for {
+				err := p.workspace.admitCodec(n)
+				if err == nil || !errors.Is(err, memtable.ErrCOWCapacity) || !cache.reclaimOne() {
+					return err
+				}
+			}
+		}
 	}
 	newBlocks, err := buildTextV2PostingBlockKVs(term.term, live, uint32(len(def.Fields)), textV2PostingBlockBuildOptions{Kind: textV2PostingBlockKindSealed, TargetPostings: target, BlockIDStart: 1, admit: codecAdmit})
 	if err != nil {
@@ -1803,7 +1962,7 @@ func (p *textV2RewritePlan) processRewriteTerm(
 			}
 		}
 		newKeySet[string(block.Key)] = struct{}{}
-		if err := p.workspace.admitMutation(); err != nil {
+		if err := admitMutation(); err != nil {
 			return err
 		}
 		p.postingBlocksTable.SetSteal(append([]byte(nil), block.Key...), append([]byte(nil), block.Value...))
@@ -1817,7 +1976,7 @@ func (p *textV2RewritePlan) processRewriteTerm(
 		if _, ok := newKeySet[string(oldKey)]; ok {
 			continue
 		}
-		if err := p.workspace.admitMutation(); err != nil {
+		if err := admitMutation(); err != nil {
 			return err
 		}
 		p.postingBlocksTable.DeleteSteal(append([]byte(nil), oldKey...))
@@ -1831,7 +1990,7 @@ func (p *textV2RewritePlan) processRewriteTerm(
 		if nextGeneration == 0 {
 			return errMalformedTextStorage("text-v2 root generation overflow")
 		}
-		if err := p.workspace.admitMutation(); err != nil {
+		if err := admitMutation(); err != nil {
 			return err
 		}
 		p.termsTable.SetSteal(encodeTextV2TermStatsKey(term.term), encodeTextV2TermStatsValue(textV2TermStatsValue{

@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"unsafe"
 
 	treedb "treedb.dev"
 	backenddb "treedb.dev/engine/db"
@@ -1000,16 +1001,458 @@ func TestTextV2RewriteBlockCacheNativeRepeatedReloadsUnderTightCOWBudget(t *test
 			if captured.misses < 60 {
 				t.Fatalf("expected >= 60 reloads to stress cache eviction, got misses=%d", captured.misses)
 			}
-			if captured.liveCharge != 0 || captured.srcCharge != 0 || captured.cowLease != nil {
-				t.Fatalf("cache COW lease not cleanly released on rewrite exit: live=%d src=%d lease=%v", captured.liveCharge, captured.srcCharge, captured.cowLease)
+			if captured.liveCharge != 0 || captured.srcCharge != 0 || captured.mapCharge != 0 || captured.blocks != nil || captured.cowLease != nil {
+				t.Fatalf("cache COW lease not cleanly released on rewrite exit: live=%d src=%d map=%d blocks=%v lease=%v", captured.liveCharge, captured.srcCharge, captured.mapCharge, captured.blocks != nil, captured.cowLease)
 			}
 			// Peak COW charge must stay tightly bounded by cache cap + 1 block + 1
-			// temporary source buffer, NEVER accumulating across 100+ reloads.
+			// temporary source buffer + map backing, NEVER accumulating across reloads.
 			maxExpectedCowBytes := uint64(tc.wantMaxRetained) + (64 << 10)
 			if captured.peakCowBytes == 0 || captured.peakCowBytes > maxExpectedCowBytes {
 				t.Fatalf("cache peakCowBytes=%d want in (0, %d] across %d reloads", captured.peakCowBytes, maxExpectedCowBytes, captured.misses)
 			}
 		})
+	}
+}
+
+type observeDoneContext struct {
+	context.Context
+	onDone func()
+}
+
+func (c *observeDoneContext) Done() <-chan struct{} {
+	if c.onDone != nil {
+		c.onDone()
+	}
+	return c.Context.Done()
+}
+
+func TestTextV2RewriteBlockCacheReleasedBeforePostScanCleanupAndTombstonePurge(t *testing.T) {
+	dir := t.TempDir()
+	opts := treedb.OptionsFor(treedb.ProfileNoWALFast, dir)
+	opts.MemtableMode = "cow_btree"
+	opts.DisableBackgroundPrune = true
+	opts.BackgroundCheckpointInterval = -1
+	opts.BackgroundCheckpointIdleDuration = -1
+
+	d, err := treedb.Open(opts)
+	if err != nil {
+		t.Fatalf("treedb.Open: %v", err)
+	}
+	b, err := d.NativeSemanticBackend()
+	if err != nil {
+		_ = d.Close()
+		t.Fatalf("NativeSemanticBackend: %v", err)
+	}
+	manager := NewCollectionManager(b)
+	cut, err := b.CaptureNativeSemanticState()
+	if err != nil {
+		_ = manager.Close()
+		_ = d.Close()
+		t.Fatalf("CaptureNativeSemanticState: %v", err)
+	}
+	budget := cut.NativeAllocator().(nativeHNSWAdmissionBudget)
+	if err := cut.Close(); err != nil {
+		_ = manager.Close()
+		_ = d.Close()
+		t.Fatalf("cut.Close: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := manager.Close(); err != nil {
+			t.Errorf("manager.Close: %v", err)
+		}
+		if err := d.Close(); err != nil {
+			t.Errorf("d.Close: %v", err)
+		}
+		if s := budget.Stats(); s.TotalBytes != 0 || s.ExternalLeases != 0 {
+			t.Errorf("native budget leaked on close: %+v", s)
+		}
+	})
+
+	if _, err := manager.CreateCollection(&CollectionMeta{Name: "docs"}); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := manager.OpenCollection("docs")
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+	if _, err := col.InsertBatch(
+		[][]byte{[]byte("d1"), []byte("d2"), []byte("d3")},
+		[][]byte{[]byte(`{"body":"alpha common"}`), []byte(`{"body":"beta common"}`), []byte(`{"body":"gamma common"}`)},
+	); err != nil {
+		t.Fatalf("InsertBatch: %v", err)
+	}
+	def := TextIndexDefinition{Name: "lexical", Version: TextIndexVersionV2, Fields: []TextIndexField{{Field: "body"}}}
+	if _, _, err := col.CreateTextIndex(def); err != nil {
+		t.Fatalf("CreateTextIndex: %v", err)
+	}
+	if err := col.Delete([]byte("d2")); err != nil {
+		t.Fatalf("Delete d2: %v", err)
+	}
+
+	var captured *textV2RewriteBlockCache
+	restore := setTextV2RewriteBlockCacheTestHook(0, func(c *textV2RewriteBlockCache) {
+		captured = c
+	})
+	defer restore()
+
+	baseCtx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	var sawActiveDuringScan bool
+	var sawClosedBeforeReturn int
+	obsCtx := &observeDoneContext{
+		Context: baseCtx,
+		onDone: func() {
+			if captured == nil {
+				return
+			}
+			if captured.cowLease != nil && captured.liveCharge > 0 {
+				sawActiveDuringScan = true
+			} else if sawActiveDuringScan && captured.cowLease == nil && captured.blocks == nil && captured.liveCharge == 0 && captured.mapCharge == 0 {
+				sawClosedBeforeReturn++
+			}
+		},
+	}
+
+	rwStats, _, _, err := col.nativeRewriteTextIndex(obsCtx, "lexical", textV2RewriteRunOptions{})
+	if err != nil {
+		t.Fatalf("nativeRewriteTextIndex: %v", err)
+	}
+	if rwStats.Noop || rwStats.TombstoneDocIDEntriesPurged != 1 {
+		t.Fatalf("unexpected rewrite stats: %+v", rwStats)
+	}
+	if !sawActiveDuringScan {
+		t.Fatal("expected cache lease to be active with liveCharge > 0 during posting scan")
+	}
+	if sawClosedBeforeReturn == 0 {
+		t.Fatal("expected cache.close() to release cowLease and nil cache map BEFORE post-scan tombstone purge")
+	}
+}
+
+func TestTextV2RewriteBlockCacheMapBackingRetainedAcrossSingleEvictions(t *testing.T) {
+	limits := memtable.DefaultCOWLimits()
+	budget, err := memtable.NewCOWBudget(limits)
+	if err != nil {
+		t.Fatalf("NewCOWBudget: %v", err)
+	}
+	defer budget.Close()
+
+	baseCharge := memtable.COWAllocationCharge(uint64(unsafe.Sizeof(textV2RewriteBlockCache{})))
+	lease, err := budget.AdmitNativeBytes(baseCharge)
+	if err != nil {
+		t.Fatalf("AdmitNativeBytes: %v", err)
+	}
+	cache := &textV2RewriteBlockCache{
+		maxBytes:     textV2RewriteBlockCacheDefaultMaxBytes,
+		cowLease:     lease,
+		baseCharge:   baseCharge,
+		peakCowBytes: baseCharge,
+	}
+	defer cache.close()
+
+	insertBlock := func(blockStart uint64, entriesN int) *textV2RewriteCachedBlock {
+		t.Helper()
+		cowBytes, err := cache.reserveDecoded(entriesN)
+		if err != nil {
+			t.Fatalf("reserveDecoded(%d): %v", blockStart, err)
+		}
+		entries := make([]textV2RewriteValidityEntry, entriesN)
+		node := &textV2RewriteCachedBlock{
+			key:        textV2RewriteBlockKey{kind: textV2RewriteBlockKindNorm, blockStart: blockStart},
+			blockStart: blockStart,
+			blockSize:  textV2DefaultNormBlockSize,
+			fieldCount: 1,
+			entries:    entries,
+			bytes:      textV2RewriteCachedBlockBytes(entries),
+			cowBytes:   cowBytes,
+		}
+		cached, err := cache.put(node)
+		if err != nil || !cached {
+			t.Fatalf("put(%d) cached=%v err=%v", blockStart, cached, err)
+		}
+		return node
+	}
+
+	// Insert 10 blocks so mapHighWater grows past the initial 8-slot tier.
+	var first *textV2RewriteCachedBlock
+	for i := 0; i < 10; i++ {
+		n := insertBlock(uint64(i*128+1), 64)
+		if i == 0 {
+			first = n
+		}
+	}
+	wantMapCharge := textV2RewriteBlockCacheMapCharge(10)
+	if cache.mapHighWater != 10 || cache.mapCharge != wantMapCharge || wantMapCharge == 0 {
+		t.Fatalf("after 10 inserts: mapHighWater=%d mapCharge=%d want 10 / %d", cache.mapHighWater, cache.mapCharge, wantMapCharge)
+	}
+
+	// Single-entry eviction must refund ONLY the evicted block's liveCharge and
+	// retain mapCharge (Go map delete does not shrink backing buckets).
+	reservedBefore := budget.Stats().ReservedBytes
+	liveBefore := cache.liveCharge
+	cache.evictTail()
+	reservedAfter := budget.Stats().ReservedBytes
+	if cache.mapHighWater != 10 || cache.mapCharge != wantMapCharge {
+		t.Fatalf("single eviction altered map charge: highWater=%d mapCharge=%d want 10 / %d", cache.mapHighWater, cache.mapCharge, wantMapCharge)
+	}
+	if liveBefore-cache.liveCharge != first.cowBytes {
+		t.Fatalf("liveCharge delta=%d want %d", liveBefore-cache.liveCharge, first.cowBytes)
+	}
+	if reservedBefore-reservedAfter != first.cowBytes {
+		t.Fatalf("budget ReservedBytes delta=%d want %d (mapCharge must stay charged)", reservedBefore-reservedAfter, first.cowBytes)
+	}
+
+	// Replacing an existing key must also keep mapCharge unchanged.
+	insertBlock(uint64(1*128+1), 64)
+	if cache.mapHighWater != 10 || cache.mapCharge != wantMapCharge {
+		t.Fatalf("key replacement altered map charge: highWater=%d mapCharge=%d want 10 / %d", cache.mapHighWater, cache.mapCharge, wantMapCharge)
+	}
+
+	// Draining via reclaimAll drops cache.blocks = nil and refunds mapCharge + liveCharge.
+	reservedBeforeDrain := budget.Stats().ReservedBytes
+	expectedDrainRefund := cache.liveCharge + cache.mapCharge
+	if !cache.reclaimAll() {
+		t.Fatal("expected reclaimAll() to return true")
+	}
+	if cache.blocks != nil || cache.mapHighWater != 0 || cache.mapCharge != 0 || cache.liveCharge != 0 {
+		t.Fatalf("after reclaimAll: blocks=%v highWater=%d mapCharge=%d liveCharge=%d want nil/0/0/0", cache.blocks != nil, cache.mapHighWater, cache.mapCharge, cache.liveCharge)
+	}
+	if reservedBeforeDrain-budget.Stats().ReservedBytes != expectedDrainRefund {
+		t.Fatalf("drain ReservedBytes delta=%d want %d", reservedBeforeDrain-budget.Stats().ReservedBytes, expectedDrainRefund)
+	}
+
+	cache.close()
+	if s := budget.Stats(); s.ReservedBytes != 0 || s.ExternalLeases != 0 {
+		t.Fatalf("after close: budget=%+v want 0 reserved / 0 leases", s)
+	}
+}
+
+func TestTextV2RewriteProcessTermReclaimsCacheBeforeRefusingCodecAndMutationAdmission(t *testing.T) {
+	dir := t.TempDir()
+	opts := treedb.OptionsFor(treedb.ProfileNoWALFast, dir)
+	opts.MemtableMode = "cow_btree"
+	limits := treedb.DefaultCOWMemtableLimits()
+	limits.MaxInFlightBytes = 64 << 20
+	limits.MaxGenerationBytes = 64 << 20
+	limits.MaxTotalBytes = 128 << 20
+	limits.MaxRetiredBytes = 128 << 20
+	opts.COWMemtableLimits = limits
+	opts.DisableBackgroundPrune = true
+	opts.BackgroundCheckpointInterval = -1
+	opts.BackgroundCheckpointIdleDuration = -1
+
+	d, err := treedb.Open(opts)
+	if err != nil {
+		t.Fatalf("treedb.Open: %v", err)
+	}
+	b, err := d.NativeSemanticBackend()
+	if err != nil {
+		_ = d.Close()
+		t.Fatalf("NativeSemanticBackend: %v", err)
+	}
+	manager := NewCollectionManager(b)
+	cut, err := b.CaptureNativeSemanticState()
+	if err != nil {
+		_ = manager.Close()
+		_ = d.Close()
+		t.Fatalf("CaptureNativeSemanticState: %v", err)
+	}
+	budget := cut.NativeAllocator().(nativeHNSWAdmissionBudget)
+	if err := cut.Close(); err != nil {
+		_ = manager.Close()
+		_ = d.Close()
+		t.Fatalf("cut.Close: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := manager.Close(); err != nil {
+			t.Errorf("manager.Close: %v", err)
+		}
+		if err := d.Close(); err != nil {
+			t.Errorf("d.Close: %v", err)
+		}
+		if s := budget.Stats(); s.TotalBytes != 0 || s.ExternalLeases != 0 {
+			t.Errorf("native budget leaked on close: %+v", s)
+		}
+	})
+
+	if _, err := manager.CreateCollection(&CollectionMeta{Name: "docs"}); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := manager.OpenCollection("docs")
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+	if _, err := col.Insert([]byte("d1"), []byte(`{"body":"reclaimable"}`)); err != nil {
+		t.Fatalf("Insert: %v", err)
+	}
+	def := TextIndexDefinition{Name: "lexical", Version: TextIndexVersionV2, Fields: []TextIndexField{{Field: "body"}}}
+	if _, _, err := col.CreateTextIndex(def); err != nil {
+		t.Fatalf("CreateTextIndex: %v", err)
+	}
+
+	read, err := col.nativeJSON.Capture("docs")
+	if err != nil {
+		t.Fatalf("Capture: %v", err)
+	}
+	defer func() {
+		if err := read.Close(); err != nil {
+			t.Errorf("read.Close: %v", err)
+		}
+	}()
+
+	wsLease, err := read.engine.allocator.AdmitNativeBytes(0)
+	if err != nil {
+		t.Fatalf("AdmitNativeBytes(ws): %v", err)
+	}
+	defer wsLease.Close()
+	var wsCharge uint64
+	admit := func(n uint64) error {
+		n = memtable.COWAllocationCharge(n)
+		if n > ^uint64(0)-wsCharge {
+			return memtable.ErrCOWCapacity
+		}
+		if err := wsLease.Resize(wsCharge + n); err != nil {
+			return err
+		}
+		wsCharge += n
+		return nil
+	}
+
+	catalog, err := newNativeTextCatalog(read, admit)
+	if err != nil {
+		t.Fatalf("newNativeTextCatalog: %v", err)
+	}
+	workspace, err := newNativeTextRewriteWorkspace(admit)
+	if err != nil {
+		t.Fatalf("newNativeTextRewriteWorkspace: %v", err)
+	}
+	idxDef, ok := findTextIndex(read.meta.TextIndexes, "lexical")
+	if !ok {
+		t.Fatal("missing lexical index")
+	}
+	snap := read.capture.Snapshot()
+	searchCtx, err := newTextV2SearchContext(snap, catalog, idxDef, nil)
+	if err != nil {
+		t.Fatalf("newTextV2SearchContext: %v", err)
+	}
+	cache, err := newTextV2RewriteBlockCacheForCatalog(catalog)
+	if err != nil {
+		t.Fatalf("newTextV2RewriteBlockCacheForCatalog: %v", err)
+	}
+	defer cache.close()
+
+	// Warm the real norm & docMap block for ordinal 1, then populate 32 additional
+	// reclaimable validity blocks (~100 KiB of COW-charged cache storage).
+	if _, _, err := cache.normEntry(snap, catalog, searchCtx, 1); err != nil {
+		t.Fatalf("warm normEntry: %v", err)
+	}
+	if _, _, err := cache.docMapEntry(snap, catalog, searchCtx, 1); err != nil {
+		t.Fatalf("warm docMapEntry: %v", err)
+	}
+	for i := 1; i <= 32; i++ {
+		cowBytes, err := cache.reserveDecoded(128)
+		if err != nil {
+			t.Fatalf("reserveDecoded(%d): %v", i, err)
+		}
+		entries := make([]textV2RewriteValidityEntry, 128)
+		node := &textV2RewriteCachedBlock{
+			key:        textV2RewriteBlockKey{kind: textV2RewriteBlockKindNorm, blockStart: uint64(i*128 + 1)},
+			blockStart: uint64(i*128 + 1),
+			blockSize:  textV2DefaultNormBlockSize,
+			fieldCount: 1,
+			entries:    entries,
+			bytes:      textV2RewriteCachedBlockBytes(entries),
+			cowBytes:   cowBytes,
+		}
+		if cached, err := cache.put(node); err != nil || !cached {
+			t.Fatalf("put(%d) cached=%v err=%v", i, cached, err)
+		}
+	}
+	if cache.liveCharge < 64<<10 {
+		t.Fatalf("expected >= 64 KiB reclaimable cache liveCharge, got %d", cache.liveCharge)
+	}
+
+	// Pin remaining free headroom down to 512 bytes: strictly too small for
+	// posting codec + mutation admission UNLESS processRewriteTerm reclaims cached
+	// validity blocks first!
+	if err := b.JoinNativeSemanticCleanup(); err != nil {
+		t.Fatalf("JoinNativeSemanticCleanup: %v", err)
+	}
+	blocker, err := read.engine.allocator.AdmitNativeBytes(0)
+	if err != nil {
+		t.Fatalf("AdmitNativeBytes(blocker): %v", err)
+	}
+	defer blocker.Close()
+	avail := budget.Limits().MaxInFlightBytes - budget.Stats().ReservedBytes
+	const tinyHeadroom = uint64(512)
+	var blockerBytes uint64
+	if avail > tinyHeadroom {
+		blockerBytes = avail - tinyHeadroom
+		if err := blocker.Resize(blockerBytes); err != nil {
+			t.Fatalf("blocker.Resize: %v", err)
+		}
+	}
+	// Confirm headroom alone cannot satisfy codec/mutation admission without reclaim.
+	if probe, probeErr := read.engine.allocator.AdmitNativeBytes(4 << 10); probeErr == nil {
+		probe.Close()
+		t.Fatal("expected 4 KiB probe to fail with ErrCOWCapacity before cache reclaim")
+	} else if !errors.Is(probeErr, memtable.ErrCOWCapacity) {
+		t.Fatalf("probe err=%v want ErrCOWCapacity", probeErr)
+	}
+
+	plan := &textV2RewritePlan{
+		workspace:          workspace,
+		postingBlocksTable: nativeTextTable(0),
+		termsTable:         nativeTextTable(0),
+		docIDTable:         nativeTextTable(0),
+		docMapTable:        nativeTextTable(0),
+		normTable:          nativeTextTable(0),
+		generationsTable:   nativeTextTable(1),
+		nextStatus:         searchCtx.status,
+	}
+	defer resetTextV2RewritePlanTables(plan)
+
+	term := &textV2PostingRewriteTerm{
+		term:            "reclaimable",
+		oldKeys:         [][]byte{encodeTextV2PostingBlockKey("reclaimable", 1, 1)},
+		entries:         []textV2PostingBlockEntry{{Ordinal: 1, Generation: 1, TermFrequency: 1, FieldFrequencies: []uint32{1}}},
+		postings:        1,
+		oldBlocks:       1,
+		oldSealedBlocks: 1,
+	}
+	tStats := textV2TermStatsValue{StatsGeneration: 1, DocumentFrequency: 1, TotalTermFrequency: 1, PostingBlockCount: 1}
+
+	if err := plan.processRewriteTerm(snap, catalog, idxDef, searchCtx, searchCtx.status, cache, term, tStats, textV2PostingBlockTargetPostings, true, nil); err != nil {
+		t.Fatalf("processRewriteTerm should reclaim cached blocks instead of failing: %v", err)
+	}
+	if cache.evictions == 0 {
+		t.Fatal("expected processRewriteTerm to reclaim cached validity blocks under tight COW headroom")
+	}
+	if plan.stats.TermsRewritten != 1 || plan.stats.PostingBlocksWritten != 1 {
+		t.Fatalf("unexpected plan stats after reclaim: %+v", plan.stats)
+	}
+
+	// Verify fail-closed when the cache has no reclaimable storage left.
+	cache.reclaimAll()
+	availAfter := budget.Limits().MaxInFlightBytes - budget.Stats().ReservedBytes
+	if availAfter > 64 {
+		blockerBytes += availAfter - 64
+		if err := blocker.Resize(blockerBytes); err != nil {
+			t.Fatalf("blocker.Resize(exhaust): %v", err)
+		}
+	}
+	oldKeys := make([][]byte, 64)
+	for i := range oldKeys {
+		oldKeys[i] = encodeTextV2PostingBlockKey("emptyterm", uint64(i+1), uint64(i+1))
+	}
+	purgeTerm := &textV2PostingRewriteTerm{
+		term:      "emptyterm",
+		oldKeys:   oldKeys,
+		oldBlocks: uint64(len(oldKeys)),
+	}
+	purgeStats := textV2TermStatsValue{StatsGeneration: 1, PostingBlockCount: uint64(len(oldKeys))}
+	if err := plan.processRewriteTerm(snap, catalog, idxDef, searchCtx, searchCtx.status, cache, purgeTerm, purgeStats, textV2PostingBlockTargetPostings, true, nil); !errors.Is(err, memtable.ErrCOWCapacity) {
+		t.Fatalf("exhausted processRewriteTerm err=%v want ErrCOWCapacity", err)
 	}
 }
 

@@ -92,6 +92,7 @@ type SortKeyColumn struct {
 
 type Options struct {
 	BuildCodec        *BuildCodec
+	BuildWorkers      int
 	SchemaVersion     uint32
 	SchemaMode        ColumnSchemaMode
 	Columns           []ColumnDefinition
@@ -383,43 +384,62 @@ func (b *ColumnPartBuilder) Build(partID uint64, batch Batch) (*ColumnPart, erro
 	}
 	if b.opts.BuildCodec == nil && len(b.opts.Columns) > 1 && rows >= 1024 && runtime.GOMAXPROCS(0) > 1 {
 		numCols := len(b.opts.Columns)
-		workers := min(runtime.GOMAXPROCS(0), numCols)
-		builtCols := make([]ColumnPartColumn, numCols)
-		builtDescs := make([]ColumnPartColumnDescriptor, numCols)
-		builtErrs := make([]error, numCols)
-		colCh := make(chan int, numCols)
-		for i := 0; i < numCols; i++ {
-			colCh <- i
+		workers := runtime.GOMAXPROCS(0)
+		if b.opts.BuildWorkers > 0 && b.opts.BuildWorkers < workers {
+			workers = b.opts.BuildWorkers
 		}
-		close(colCh)
-		var wg sync.WaitGroup
-		wg.Add(workers)
-		for w := 0; w < workers; w++ {
-			go func() {
-				defer wg.Done()
-				local := ColumnPartBuilder{
-					opts:                b.opts,
-					order:               b.order,
-					identityOrder:       b.identityOrder,
-					rows:                b.rows,
-					autoEncodingColumns: b.autoEncodingColumns,
-					builder:             NewGranuleBuilder(Config{}),
-				}
-				for idx := range colCh {
-					builtCols[idx], builtDescs[idx], builtErrs[idx] = local.buildColumn(batch, b.opts.Columns[idx])
-				}
-			}()
-		}
-		wg.Wait()
-		for i, def := range b.opts.Columns {
-			if builtErrs[i] != nil {
-				return nil, builtErrs[i]
+		workers = min(workers, numCols)
+		if workers > 1 {
+			builtCols := make([]ColumnPartColumn, numCols)
+			builtDescs := make([]ColumnPartColumnDescriptor, numCols)
+			builtErrs := make([]error, numCols)
+			colCh := make(chan int, numCols)
+			for i := 0; i < numCols; i++ {
+				colCh <- i
 			}
-			part.Columns[def.Name] = builtCols[i]
-			part.Descriptor.Columns = append(part.Descriptor.Columns, builtDescs[i])
-			if b.opts.Compression.AutoCodec {
-				part.Options.Columns[i].Encoding = builtCols[i].Definition.Encoding
-				part.Options.Columns[i].Compression = builtCols[i].Definition.Compression
+			close(colCh)
+			var wg sync.WaitGroup
+			wg.Add(workers)
+			for w := 0; w < workers; w++ {
+				go func() {
+					defer wg.Done()
+					local := ColumnPartBuilder{
+						opts:                b.opts,
+						order:               b.order,
+						identityOrder:       b.identityOrder,
+						rows:                b.rows,
+						autoEncodingColumns: b.autoEncodingColumns,
+						builder:             NewGranuleBuilder(Config{}),
+					}
+					for idx := range colCh {
+						builtCols[idx], builtDescs[idx], builtErrs[idx] = local.buildColumn(batch, b.opts.Columns[idx])
+					}
+				}()
+			}
+			wg.Wait()
+			for i, def := range b.opts.Columns {
+				if builtErrs[i] != nil {
+					return nil, builtErrs[i]
+				}
+				part.Columns[def.Name] = builtCols[i]
+				part.Descriptor.Columns = append(part.Descriptor.Columns, builtDescs[i])
+				if b.opts.Compression.AutoCodec {
+					part.Options.Columns[i].Encoding = builtCols[i].Definition.Encoding
+					part.Options.Columns[i].Compression = builtCols[i].Definition.Compression
+				}
+			}
+		} else {
+			for i, def := range b.opts.Columns {
+				column, descriptor, err := b.buildColumn(batch, def)
+				if err != nil {
+					return nil, err
+				}
+				part.Columns[def.Name] = column
+				part.Descriptor.Columns = append(part.Descriptor.Columns, descriptor)
+				if b.opts.Compression.AutoCodec {
+					part.Options.Columns[i].Encoding = column.Definition.Encoding
+					part.Options.Columns[i].Compression = column.Definition.Compression
+				}
 			}
 		}
 	} else {

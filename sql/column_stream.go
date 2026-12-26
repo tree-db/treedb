@@ -44,6 +44,16 @@ type ColumnVector = query.ColumnVector
 // emit(batch); consumers must copy or retain before returning from emit.
 type ColumnBatch = query.ColumnBatch
 
+// ColumnStreamOptions configures QueryColumnBatchesWithOptions.
+type ColumnStreamOptions struct {
+	// ConcurrentEmit permits invoking emit concurrently from multiple scan
+	// workers without serializing on an internal mutex. Callers must ensure
+	// emit is goroutine-safe.
+	ConcurrentEmit bool
+	// Workers overrides scan worker count when > 0.
+	Workers int
+}
+
 // QueryColumnBatches streams projected columns directly from typedcolumn parts
 // as bounded Arrow-ready batches (<= MaxColumnStreamBatchRows rows per emit).
 //
@@ -56,6 +66,19 @@ func QueryColumnBatches(
 	db *stdsql.DB,
 	queryStr string,
 	args []any,
+	emit func(*ColumnBatch) error,
+) error {
+	return QueryColumnBatchesWithOptions(ctx, db, queryStr, args, ColumnStreamOptions{}, emit)
+}
+
+// QueryColumnBatchesWithOptions is like QueryColumnBatches with explicit
+// streaming options such as ConcurrentEmit.
+func QueryColumnBatchesWithOptions(
+	ctx context.Context,
+	db *stdsql.DB,
+	queryStr string,
+	args []any,
+	opts ColumnStreamOptions,
 	emit func(*ColumnBatch) error,
 ) error {
 	if ctx == nil {
@@ -110,7 +133,7 @@ func QueryColumnBatches(
 		if !ok || sc == nil || sc.connector == nil || sc.connector.mgr == nil {
 			return fmt.Errorf("%w: connection is not a TreeDB *sqlConn", ErrColumnStreamUnsupported)
 		}
-		return queryColumnBatchesOnConn(ctx, sc, sel, args, limit, emit)
+		return queryColumnBatchesOnConn(ctx, sc, sel, args, limit, opts, emit)
 	})
 }
 
@@ -120,6 +143,7 @@ func queryColumnBatchesOnConn(
 	sel *SelectStmt,
 	args []any,
 	limit int64,
+	opts ColumnStreamOptions,
 	emit func(*ColumnBatch) error,
 ) error {
 	_ = args
@@ -176,11 +200,16 @@ func queryColumnBatchesOnConn(
 		return err
 	}
 
+	workers := qopts.Workers
+	if opts.Workers > 0 {
+		workers = opts.Workers
+	}
 	return query.StreamColumnBatches(execCtx, query.ColumnStreamRequest{
-		Collection: col,
-		Columns:    reqCols,
-		Limit:      limit,
-		Workers:    qopts.Workers,
+		Collection:     col,
+		Columns:        reqCols,
+		Limit:          limit,
+		Workers:        workers,
+		ConcurrentEmit: opts.ConcurrentEmit,
 	}, emit)
 }
 

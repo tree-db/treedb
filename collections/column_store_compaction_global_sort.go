@@ -48,6 +48,22 @@ const (
 // scatter total budget when callers do not specify GlobalSortMergeMemoryBudgetBytes.
 const maxGlobalSortInMemAutoTotalBudgetBytes int64 = 4 << 30
 
+// maxGlobalSortPhase3AutoTotalBudgetBytes caps the automatic Phase 3 bucket
+// worker live-heap target when callers do not specify an explicit budget.
+// Wide schemas (e.g. 105-column ClickBench) still saturate all CPU cores via
+// inner per-column parallelism (ColumnPartBuilder.BuildWorkers) without holding
+// 10+ full decoded buckets and scratch slabs in RAM simultaneously.
+const maxGlobalSortPhase3AutoTotalBudgetBytes int64 = 2560 << 20
+
+// globalSortSpillStreamMaxRetainRawBufBytes caps per-worker spill read buffer
+// retention across buckets so occasional wide uncompressed chunks do not stay
+// pinned on the heap during Phase 3 sorting and encoding.
+const globalSortSpillStreamMaxRetainRawBufBytes = 4 << 20
+
+// compactBucketStrScratchMaxRetainBytes caps per-column string dictionary
+// scratch retention after a bucket emission finishes.
+const compactBucketStrScratchMaxRetainBytes = 512 << 10
+
 // globalSortMergeDirectDisjointCompactions counts compactions that used the
 // zero-spill disjoint-range direct fast path (observed in unit tests).
 var globalSortMergeDirectDisjointCompactions atomic.Int64
@@ -240,6 +256,9 @@ func resolveGlobalSortMergeBucketWorkersAndBudgetForSchema(explicitMemBudget int
 	var autoTotalBudget int64
 	if explicitMemBudget <= 0 {
 		autoTotalBudget = resolveInsertOnlyMergeWindowMemoryBudgetBytes(0)
+		if autoTotalBudget > maxGlobalSortPhase3AutoTotalBudgetBytes {
+			autoTotalBudget = maxGlobalSortPhase3AutoTotalBudgetBytes
+		}
 	}
 	return resolveGlobalSortMergeBucketWorkersAndBudgetWithTargetInputs(
 		explicitMemBudget,
@@ -5155,7 +5174,13 @@ func (s *globalSortSpillStream) nextChunk() ([]byte, bool, error) {
 }
 
 func (s *globalSortSpillStream) close() error {
-	if s == nil || s.file == nil {
+	if s == nil {
+		return nil
+	}
+	if cap(s.rawBuf) > globalSortSpillStreamMaxRetainRawBufBytes {
+		s.rawBuf = nil
+	}
+	if s.file == nil {
 		return nil
 	}
 	err := s.file.Close()
@@ -5756,6 +5781,26 @@ func (s *compactBucketBatchScratch) ensureBoolSlab(n int) []bool {
 		clear(s.boolSlab)
 	}
 	return s.boolSlab
+}
+
+// trimOversized releases high-water string-dictionary scratch slabs that exceed
+// compactBucketStrScratchMaxRetainBytes so wide string columns (e.g. URL/Title)
+// do not stay pinned on the heap across buckets and workers.
+func (s *compactBucketBatchScratch) trimOversized() {
+	if s == nil {
+		return
+	}
+	for i := range s.strColScratch {
+		sc := &s.strColScratch[i]
+		if cap(sc.packedBytes) > compactBucketStrScratchMaxRetainBytes {
+			sc.packedBytes = nil
+			sc.packedLens = nil
+			sc.sortEntries = nil
+			sc.usedCodes = nil
+			sc.bucketToFinal = nil
+			sc.used = nil
+		}
+	}
 }
 
 func ensureScratchSlice[T any](cols *[][]T, idx, n int) []T {
@@ -6900,6 +6945,7 @@ func (c *Collection) prepareColumnStoreCompactionAssetsFromCompactBucketWithScra
 				return ColumnPublishPreparedAssets{}, err
 			}
 			adapterOpts.DictionaryModes = typedColumnPublicationDictionaryModes(fields)
+			adapterOpts.BuildWorkers = aggregateMetadataMaxWorkers
 			var usedFast bool
 			preparedTypedBatch, usedFast, err = prepareTypedColumnPartBatchFromCompactBucketViewWithScratch(
 				adapterOpts,
@@ -7508,16 +7554,20 @@ func (c *Collection) columnStoreCompactGlobalSortMerge(
 			prevIdentity := ColumnManifestIdentity{Generation: targetGen - 1}
 			prepCfg.ActiveManifest = &prevIdentity
 			allowCompactionZSTD := applyCompactionCompressionOverridesWithBalanceProfileExplicit(&prepCfg, opts.TypedColumnCompression, opts.AutoCodecProfile, opts.CompressionGoal, opts.BalanceProfile, opts.OverrideBalanceProfile)
-			// Dynamically scale inner column-fill workers as sibling bucket
-			// workers finish, eliminating single-core tail stragglers.
+			// Dynamically scale inner column-fill and ColumnPartBuilder workers
+			// as sibling bucket workers finish, saturating all cores without
+			// spawning bucketWorkers * GOMAXPROCS concurrent encoders.
 			colWorkers := maxProcs
 			if active := int(activeBucketWorkers.Load()); active > 1 {
-				colWorkers = maxProcs / active
+				colWorkers = (maxProcs + active - 1) / active
 				if colWorkers < 1 {
 					colWorkers = 1
 				}
 			}
 			prepared, err := c.prepareColumnStoreCompactionAssetsFromCompactBucketWithScratch(state, prepCfg, allowCompactionZSTD, colWorkers, rowView, batchScratch)
+			if batchScratch != nil {
+				batchScratch.trimOversized()
+			}
 			if err != nil {
 				return err
 			}

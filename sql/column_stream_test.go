@@ -499,7 +499,7 @@ func TestQueryColumnBatches_ParityAndLimits(t *testing.T) {
 	spRows := 0
 	var spID int64
 	if err := conn.Raw(func(dc any) error {
-		return queryColumnBatchesOnConn(ctx, dc.(*sqlConn), spSel, nil, -1, func(b *ColumnBatch) error {
+		return queryColumnBatchesOnConn(ctx, dc.(*sqlConn), spSel, nil, -1, ColumnStreamOptions{}, func(b *ColumnBatch) error {
 			spRows += b.Rows
 			if b.Rows > 0 {
 				spID = b.Columns[0].Int64s[0]
@@ -519,7 +519,7 @@ func TestQueryColumnBatches_ParityAndLimits(t *testing.T) {
 	}
 	memEmits := 0
 	err = conn.Raw(func(dc any) error {
-		return queryColumnBatchesOnConn(ctx, dc.(*sqlConn), spSel, nil, -1, func(*ColumnBatch) error {
+		return queryColumnBatchesOnConn(ctx, dc.(*sqlConn), spSel, nil, -1, ColumnStreamOptions{}, func(*ColumnBatch) error {
 			memEmits++
 			return nil
 		})
@@ -612,5 +612,136 @@ func TestQueryColumnBatches_ParityAndLimits(t *testing.T) {
 	}
 	if rlsEmits != 0 {
 		t.Fatalf("RLS emits=%d want 0", rlsEmits)
+	}
+}
+
+func TestQueryColumnBatchesWithOptions_ConcurrentEmitAndParallelLimit(t *testing.T) {
+	ctx := context.Background()
+	db, mgr, cleanup := openTestSQLDB(t)
+	defer cleanup()
+
+	cfgJSON := `{
+		"document_format": "json",
+		"primary_layout": "column_shredded",
+		"column_store": {
+			"enabled": true,
+			"retained_payload": "non-column",
+			"profile_support": "benchmark-relaxed",
+			"columns": [
+				{"name": "id", "path": "id", "value_type": "int64", "owner": "typed_column_part"},
+				{"name": "url", "path": "url", "value_type": "string", "dictionary": true, "owner": "typed_column_part"}
+			]
+		}
+	}`
+	var colOpts collections.CollectionOptions
+	if err := json.Unmarshal([]byte(cfgJSON), &colOpts); err != nil {
+		t.Fatalf("unmarshal colOpts: %v", err)
+	}
+	if _, err := mgr.CreateCollection(&collections.CollectionMeta{Name: "col_stream_par", Options: colOpts}); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection("col_stream_par")
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+
+	// Insert 4 parts of 25,000 rows each = 100,000 rows (> MaxColumnStreamBatchRows)
+	// with non-null dictionary-encoded strings to exercise both parallel LIMIT
+	// claiming and the non-null DictCodesU32 arena fast path in encodeStringChunk.
+	const numParts = 4
+	const rowsPerPart = 25000
+	for p := 0; p < numParts; p++ {
+		ids := make([][]byte, rowsPerPart)
+		docs := make([][]byte, rowsPerPart)
+		for i := 0; i < rowsPerPart; i++ {
+			id := int64(p*rowsPerPart + i)
+			ids[i] = []byte(fmt.Sprintf("p%d-%05d", p, i))
+			docs[i] = []byte(fmt.Sprintf(`{"id":%d,"url":"https://example.com/item/%d"}`, id, id%500))
+		}
+		if _, err := col.InsertBatch(ids, docs); err != nil {
+			t.Fatalf("InsertBatch part %d: %v", p, err)
+		}
+	}
+
+	// 1. Parallel LIMIT >= MaxColumnStreamBatchRows with ConcurrentEmit: true.
+	const limitLarge = 75000
+	var (
+		gotRows  int64
+		badMatch int64
+		seenMu   = make(chan struct{}, 1)
+		seenIDs  = make(map[int64]struct{}, limitLarge)
+	)
+	err = QueryColumnBatchesWithOptions(
+		ctx,
+		db,
+		fmt.Sprintf(`SELECT id, url FROM col_stream_par LIMIT %d`, limitLarge),
+		nil,
+		ColumnStreamOptions{ConcurrentEmit: true, Workers: 4},
+		func(b *ColumnBatch) error {
+			localIDs := make([]int64, b.Rows)
+			var localBad int64
+			for i := 0; i < b.Rows; i++ {
+				id := b.Columns[0].Int64s[i]
+				lo := b.Columns[1].Offsets[i]
+				hi := b.Columns[1].Offsets[i+1]
+				gotURL := string(b.Columns[1].Data[lo:hi])
+				wantURL := fmt.Sprintf("https://example.com/item/%d", id%500)
+				if gotURL != wantURL {
+					localBad++
+				}
+				localIDs[i] = id
+			}
+			seenMu <- struct{}{}
+			gotRows += int64(b.Rows)
+			badMatch += localBad
+			for _, id := range localIDs {
+				seenIDs[id] = struct{}{}
+			}
+			<-seenMu
+			return nil
+		},
+	)
+	if err != nil {
+		t.Fatalf("QueryColumnBatchesWithOptions(LIMIT %d): %v", limitLarge, err)
+	}
+	if badMatch != 0 {
+		t.Fatalf("string fast-path value mismatches = %d, want 0", badMatch)
+	}
+	if gotRows != limitLarge || len(seenIDs) != limitLarge {
+		t.Fatalf("parallel LIMIT %d: gotRows=%d uniqueIDs=%d", limitLarge, gotRows, len(seenIDs))
+	}
+
+	// 2. Small LIMIT (< MaxColumnStreamBatchRows) with default workers.
+	var smallRows int64
+	if err := QueryColumnBatchesWithOptions(
+		ctx,
+		db,
+		`SELECT id, url FROM col_stream_par LIMIT 123`,
+		nil,
+		ColumnStreamOptions{ConcurrentEmit: true},
+		func(b *ColumnBatch) error {
+			smallRows += int64(b.Rows)
+			return nil
+		},
+	); err != nil {
+		t.Fatalf("QueryColumnBatchesWithOptions(LIMIT 123): %v", err)
+	}
+	if smallRows != 123 {
+		t.Fatalf("small LIMIT: gotRows=%d want 123", smallRows)
+	}
+
+	// 3. Emit error under ConcurrentEmit propagates cleanly.
+	boom := errors.New("concurrent emit abort")
+	if err := QueryColumnBatchesWithOptions(
+		ctx,
+		db,
+		`SELECT id, url FROM col_stream_par LIMIT 80000`,
+		nil,
+		ColumnStreamOptions{ConcurrentEmit: true, Workers: 4},
+		func(*ColumnBatch) error {
+			return boom
+		},
+	); !errors.Is(err, boom) {
+		t.Fatalf("concurrent emit error = %v, want %v", err, boom)
 	}
 }

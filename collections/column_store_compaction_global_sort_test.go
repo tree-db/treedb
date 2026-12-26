@@ -2148,3 +2148,69 @@ func TestGlobalSortSpillFramedDirectWriteRoundTrip(t *testing.T) {
 		t.Fatalf("expected EOF: ok=%v err=%v", ok, err)
 	}
 }
+
+func TestGlobalSortPhase3AutoBudgetCapAndScratchTrim(t *testing.T) {
+	// 1. Wide 105-column schema (ClickBench shape) with auto memory budget (0)
+	// must cap outer Phase 3 concurrency to <= 4 bucket workers while keeping
+	// per-worker budget >= 512 MiB so buckets do not external-spill a second time.
+	wideCols := make([]ColumnStoreColumn, 105)
+	for i := range wideCols {
+		vt := ColumnStoreValueInt64
+		if i%5 == 0 {
+			vt = ColumnStoreValueString
+		}
+		wideCols[i] = ColumnStoreColumn{
+			Name:       fmt.Sprintf("c%d", i),
+			Path:       fmt.Sprintf("c%d", i),
+			ValueType:  vt,
+			Dictionary: vt == ColumnStoreValueString,
+			Owner:      TypedStorageOwnerColumnPart,
+		}
+	}
+	workers, perWorker := resolveGlobalSortMergeBucketWorkersAndBudgetForSchema(0, 80, wideCols, 131072)
+	if workers < 1 || workers > 4 {
+		t.Fatalf("wide auto Phase 3 bucketWorkers=%d, want in [1,4]", workers)
+	}
+	if perWorker < (512 << 20) {
+		t.Fatalf("wide auto Phase 3 perWorkerBudget=%d, want >= 512 MiB", perWorker)
+	}
+
+	// 2. globalSortSpillStream.close() releases oversized rawBuf (> 4 MiB)
+	// while retaining modest buffers.
+	bigStream := &globalSortSpillStream{rawBuf: make([]byte, 0, globalSortSpillStreamMaxRetainRawBufBytes+1024)}
+	if err := bigStream.close(); err != nil {
+		t.Fatalf("bigStream.close(): %v", err)
+	}
+	if bigStream.rawBuf != nil {
+		t.Fatalf("expected oversized rawBuf to be released on close, got cap=%d", cap(bigStream.rawBuf))
+	}
+	smallStream := &globalSortSpillStream{rawBuf: make([]byte, 0, 64<<10)}
+	if err := smallStream.close(); err != nil {
+		t.Fatalf("smallStream.close(): %v", err)
+	}
+	if cap(smallStream.rawBuf) != (64 << 10) {
+		t.Fatalf("expected small rawBuf to stay retained, got cap=%d", cap(smallStream.rawBuf))
+	}
+
+	// 3. compactBucketBatchScratch.trimOversized() releases oversized string
+	// scratch slabs while keeping compact ones reusable.
+	scratch := &compactBucketBatchScratch{
+		strColScratch: []compactBucketStrDictBuildScratch{
+			{
+				packedBytes: make([]byte, 0, compactBucketStrScratchMaxRetainBytes+4096),
+				packedLens:  make([]uint32, 0, 1024),
+			},
+			{
+				packedBytes: make([]byte, 0, 32<<10),
+				packedLens:  make([]uint32, 0, 64),
+			},
+		},
+	}
+	scratch.trimOversized()
+	if scratch.strColScratch[0].packedBytes != nil || scratch.strColScratch[0].packedLens != nil {
+		t.Fatalf("expected oversized strColScratch[0] to be trimmed")
+	}
+	if cap(scratch.strColScratch[1].packedBytes) != (32 << 10) {
+		t.Fatalf("expected small strColScratch[1] to stay retained, got cap=%d", cap(scratch.strColScratch[1].packedBytes))
+	}
+}

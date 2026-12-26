@@ -81,6 +81,11 @@ type ColumnStreamRequest struct {
 	Limit int64
 	// Workers controls scan concurrency when <= 0 defaults apply.
 	Workers int
+	// ConcurrentEmit permits invoking emit concurrently from multiple scan
+	// workers without serializing on an internal mutex. Callers must ensure
+	// emit is goroutine-safe; each worker passes its own reusable ColumnBatch
+	// buffer that remains valid for the duration of that worker's emit call.
+	ConcurrentEmit bool
 }
 
 var errColumnStreamLimitReached = errors.New("treedb/query: column stream limit reached")
@@ -240,7 +245,7 @@ func StreamColumnBatches(
 
 	workers := req.Workers
 	if workers <= 0 {
-		if req.Limit >= 0 {
+		if req.Limit >= 0 && req.Limit < MaxColumnStreamBatchRows {
 			workers = 1
 		} else {
 			workers = runtime.GOMAXPROCS(0)
@@ -296,22 +301,46 @@ func StreamColumnBatches(
 
 	var (
 		emitMu     sync.Mutex
-		emittedAny bool
-		remaining  = req.Limit // < 0 means unlimited
-		stopped    atomic.Bool
+		stopErrMu  sync.Mutex
+		emittedAny atomic.Bool
+		remaining  atomic.Int64
+		hasLimit   = req.Limit >= 0
+		abortErr   atomic.Bool
 		stopErr    error
 	)
+	if hasLimit {
+		remaining.Store(req.Limit)
+	}
+
+	claimLimit := func(want int) int {
+		if !hasLimit {
+			return want
+		}
+		for {
+			rem := remaining.Load()
+			if rem <= 0 {
+				return 0
+			}
+			take := int64(want)
+			if take > rem {
+				take = rem
+			}
+			if remaining.CompareAndSwap(rem, rem-take) {
+				return int(take)
+			}
+		}
+	}
 
 	setStopErr := func(err error) {
 		if err == nil {
 			return
 		}
-		emitMu.Lock()
+		stopErrMu.Lock()
 		if stopErr == nil {
 			stopErr = err
 		}
-		stopped.Store(true)
-		emitMu.Unlock()
+		abortErr.Store(true)
+		stopErrMu.Unlock()
 	}
 
 	_, err := req.Collection.ScanProjectedColumnsParallel(
@@ -319,7 +348,7 @@ func StreamColumnBatches(
 		colNames,
 		scanOpts,
 		func(workerID int, batch *collections.ProjectedColumnBatch) error {
-			if stopped.Load() {
+			if abortErr.Load() || (hasLimit && remaining.Load() <= 0) {
 				return errColumnStreamLimitReached
 			}
 			if batch == nil || batch.Rows <= 0 {
@@ -334,16 +363,13 @@ func StreamColumnBatches(
 
 			pos := 0
 			for pos < srcRows {
-				if stopped.Load() {
+				if abortErr.Load() {
 					return errColumnStreamLimitReached
 				}
 				chunkCap := MaxColumnStreamBatchRows
-				if req.Limit >= 0 {
-					emitMu.Lock()
-					rem := remaining
-					emitMu.Unlock()
+				if hasLimit {
+					rem := remaining.Load()
 					if rem <= 0 {
-						stopped.Store(true)
 						return errColumnStreamLimitReached
 					}
 					if rem < int64(chunkCap) {
@@ -355,18 +381,53 @@ func StreamColumnBatches(
 				end := start
 				outRows := 0
 				hasInvisible := false
-				for end < srcRows && outRows < chunkCap {
-					if visible == nil || visible[end] {
-						outRows++
-					} else {
-						hasInvisible = true
+				if visible == nil {
+					avail := srcRows - start
+					if avail > chunkCap {
+						avail = chunkCap
 					}
-					end++
+					outRows = avail
+					end = start + avail
+				} else {
+					for end < srcRows && outRows < chunkCap {
+						if visible[end] {
+							outRows++
+						} else {
+							hasInvisible = true
+						}
+						end++
+					}
 				}
-				pos = end
 				if outRows == 0 {
+					pos = end
 					continue
 				}
+
+				if hasLimit {
+					claimed := claimLimit(outRows)
+					if claimed == 0 {
+						return errColumnStreamLimitReached
+					}
+					if claimed < outRows {
+						if visible == nil {
+							end = start + claimed
+						} else {
+							seen := 0
+							end = start
+							hasInvisible = false
+							for end < srcRows && seen < claimed {
+								if visible[end] {
+									seen++
+								} else {
+									hasInvisible = true
+								}
+								end++
+							}
+						}
+						outRows = claimed
+					}
+				}
+				pos = end
 
 				// Encode chunk into worker-local reusable Arrow-ready vectors.
 				if err := encodeProjectedChunk(wb, batch, req.Columns, start, end, outRows, hasInvisible); err != nil {
@@ -374,48 +435,42 @@ func StreamColumnBatches(
 					return err
 				}
 
-				emitMu.Lock()
-				if stopped.Load() {
-					emitMu.Unlock()
-					return errColumnStreamLimitReached
-				}
-				if remaining == 0 {
-					stopped.Store(true)
-					emitMu.Unlock()
-					return errColumnStreamLimitReached
-				}
-				if remaining > 0 && int64(outRows) > remaining {
-					trimBatch(&wb.batch, int(remaining))
-					outRows = int(remaining)
-				}
-				emittedAny = true
-				emitErr := emit(&wb.batch)
-				if emitErr != nil {
-					if stopErr == nil {
-						stopErr = emitErr
+				if req.ConcurrentEmit {
+					if abortErr.Load() {
+						return errColumnStreamLimitReached
 					}
-					stopped.Store(true)
-					emitMu.Unlock()
-					return emitErr
-				}
-				if remaining > 0 {
-					remaining -= int64(outRows)
-					if remaining == 0 {
-						stopped.Store(true)
+					emittedAny.Store(true)
+					if emitErr := emit(&wb.batch); emitErr != nil {
+						setStopErr(emitErr)
+						return emitErr
+					}
+				} else {
+					emitMu.Lock()
+					if abortErr.Load() {
 						emitMu.Unlock()
 						return errColumnStreamLimitReached
 					}
+					emittedAny.Store(true)
+					emitErr := emit(&wb.batch)
+					if emitErr != nil {
+						setStopErr(emitErr)
+						emitMu.Unlock()
+						return emitErr
+					}
+					emitMu.Unlock()
 				}
-				emitMu.Unlock()
+				if hasLimit && remaining.Load() <= 0 {
+					return errColumnStreamLimitReached
+				}
 			}
 			return nil
 		},
 	)
 
-	emitMu.Lock()
-	hadEmit := emittedAny
+	hadEmit := emittedAny.Load()
+	stopErrMu.Lock()
 	recordedStopErr := stopErr
-	emitMu.Unlock()
+	stopErrMu.Unlock()
 
 	if err != nil {
 		finalErr := err
@@ -449,46 +504,6 @@ func StreamColumnBatches(
 		return finalErr
 	}
 	return nil
-}
-
-func trimBatch(b *ColumnBatch, nRows int) {
-	b.Rows = nRows
-	bitmapBytes := (nRows + 7) >> 3
-	for i := range b.Columns {
-		v := &b.Columns[i]
-		if v.HasNulls && len(v.Validity) > bitmapBytes {
-			v.Validity = v.Validity[:bitmapBytes]
-			if rem := nRows & 7; rem != 0 && bitmapBytes > 0 {
-				v.Validity[bitmapBytes-1] &= (1 << uint(rem)) - 1
-			}
-		}
-		switch v.Kind {
-		case ColumnBatchInt64:
-			if len(v.Int64s) > nRows {
-				v.Int64s = v.Int64s[:nRows]
-			}
-		case ColumnBatchUint64:
-			if len(v.Uint64s) > nRows {
-				v.Uint64s = v.Uint64s[:nRows]
-			}
-		case ColumnBatchFloat64:
-			if len(v.Float64s) > nRows {
-				v.Float64s = v.Float64s[:nRows]
-			}
-		case ColumnBatchBool:
-			if len(v.Bools) > bitmapBytes {
-				v.Bools = v.Bools[:bitmapBytes]
-				if rem := nRows & 7; rem != 0 && bitmapBytes > 0 {
-					v.Bools[bitmapBytes-1] &= (1 << uint(rem)) - 1
-				}
-			}
-		case ColumnBatchUTF8, ColumnBatchBytes:
-			if len(v.Offsets) > nRows+1 {
-				v.Offsets = v.Offsets[:nRows+1]
-				v.Data = v.Data[:v.Offsets[nRows]]
-			}
-		}
-	}
 }
 
 func encodeProjectedChunk(
@@ -729,6 +744,48 @@ func encodeStringChunk(
 	hasCodesI64 := len(src.DictCodes) > 0
 	hasDictBytes := len(src.DictBytes) > 0
 	hasDict := len(src.Dict) > 0
+
+	// Fast path: non-null, all-visible dictionary-arena u32 codes.
+	// Pre-sums exact UTF-8 byte length so buf.data allocates once with zero
+	// append/growslice overhead and branch-free copies.
+	if visible == nil && valid == nil && missing == nil && hasArena && hasCodesU32 && end <= len(src.DictCodesU32) {
+		codes := src.DictCodesU32[start:end]
+		dictOffsets := src.DictOffsets
+		dictArena := src.DictArena
+		dictLimit := uint64(len(dictOffsets))
+		var totalBytes int64
+		for i, c := range codes {
+			code := uint64(c)
+			if code+1 < dictLimit {
+				totalBytes += int64(dictOffsets[code+1] - dictOffsets[code])
+			}
+			if totalBytes > math.MaxInt32 {
+				return fmt.Errorf("%w: UTF8 batch byte size exceeds int32 Arrow offset limit for column %q", ErrColumnStreamUnsupported, dst.Name)
+			}
+			offsets[i+1] = int32(totalBytes)
+		}
+		needBytes := int(totalBytes)
+		if cap(buf.data) < needBytes {
+			buf.data = make([]byte, needBytes)
+		} else {
+			buf.data = buf.data[:needBytes]
+		}
+		dstData := buf.data
+		writePos := 0
+		for _, c := range codes {
+			code := uint64(c)
+			if code+1 < dictLimit {
+				lo := dictOffsets[code]
+				hi := dictOffsets[code+1]
+				if hi > lo {
+					writePos += copy(dstData[writePos:], dictArena[lo:hi])
+				}
+			}
+		}
+		dst.Offsets = offsets
+		dst.Data = dstData
+		return nil
+	}
 
 	outIdx := 0
 	hasNull := false

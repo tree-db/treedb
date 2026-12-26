@@ -357,7 +357,8 @@ func execUpdateCore(
 	}
 
 	// Compile assignments into structured patch ops.
-	ops, err := compileUpdateOpsWithMgr(ctx, stmt.Assignments, params, schema, mgr, stmt.Table)
+	var opsBuf [4]compiledUpdateOp
+	ops, err := compileUpdateOpsWithMgrInto(opsBuf[:0], ctx, stmt.Assignments, params, schema, mgr, stmt.Table)
 	if err != nil {
 		return 0, stats, err
 	}
@@ -593,7 +594,16 @@ func compileUpdateOps(assignments []Assignment, params []ParamValue, schema *col
 }
 
 func compileUpdateOpsWithMgr(ctx context.Context, assignments []Assignment, params []ParamValue, schema *collections.RowSchema, mgr *collections.CollectionManager, table string) ([]compiledUpdateOp, error) {
-	ops := make([]compiledUpdateOp, 0, len(assignments))
+	return compileUpdateOpsWithMgrInto(nil, ctx, assignments, params, schema, mgr, table)
+}
+
+func compileUpdateOpsWithMgrInto(dst []compiledUpdateOp, ctx context.Context, assignments []Assignment, params []ParamValue, schema *collections.RowSchema, mgr *collections.CollectionManager, table string) ([]compiledUpdateOp, error) {
+	var ops []compiledUpdateOp
+	if dst != nil && cap(dst) >= len(assignments) {
+		ops = dst[:0]
+	} else {
+		ops = make([]compiledUpdateOp, 0, len(assignments))
+	}
 	defaultCtx := ctx
 	defaultStmtTimeInit := false
 	var enumCols map[string]*persistedUserType
@@ -606,10 +616,11 @@ func compileUpdateOpsWithMgr(ctx context.Context, assignments []Assignment, para
 		if schema != nil {
 			if dot := strings.IndexByte(a.Column, '.'); dot >= 0 {
 				top := a.Column[:dot]
-				sc, ok := rowSchemaColumnByName(schema, top)
-				if !ok {
+				idx := rowSchemaColumnIndexByName(schema, top)
+				if idx < 0 {
 					return nil, fmt.Errorf("treedb/sql: unknown column %q for row_schema table", top)
 				}
+				sc := &schema.Columns[idx]
 				if sc.PrimaryKey {
 					return nil, fmt.Errorf("%w: updating PRIMARY KEY column %q is not supported", ErrUnsupportedSQL, top)
 				}
@@ -620,18 +631,18 @@ func compileUpdateOpsWithMgr(ctx context.Context, assignments []Assignment, para
 					return nil, fmt.Errorf("treedb/sql: nested path %q only allowed on json columns", a.Column)
 				}
 			} else {
-				sc, ok := rowSchemaColumnByName(schema, a.Column)
-				if !ok {
+				idx := rowSchemaColumnIndexByName(schema, a.Column)
+				if idx < 0 {
 					return nil, fmt.Errorf("treedb/sql: unknown column %q for row_schema table", a.Column)
 				}
+				sc := &schema.Columns[idx]
 				if sc.GeneratedExpr != "" {
 					if isDefaultKeywordExpr(a.Value) {
 						continue
 					}
 					return nil, errGeneratedUpdateWrite(sc.Name)
 				}
-				scCopy := sc
-				rowCol = &scCopy
+				rowCol = sc
 			}
 		}
 		// Check for increment pattern: col = col + delta or col = col - delta.
@@ -812,6 +823,11 @@ func compileUpdateOpsWithMgr(ctx context.Context, assignments []Assignment, para
 	}
 	for _, op := range ops {
 		if op.Kind == updateOpSet && op.RowCol != nil && op.DefaultCol == nil {
+			if !op.IsVec && !op.Val.IsNullOrMissing() &&
+				((op.RowCol.Type == collections.RowColString && op.Val.Kind == query.KindString) ||
+					(op.RowCol.Type == collections.RowColBytes && op.Val.Kind == query.KindBytes)) {
+				continue
+			}
 			if _, err := buildTemplateV1PatchForRowColumn(op); err != nil {
 				return nil, err
 			}
@@ -2593,8 +2609,8 @@ func filterTemplateV1IncOpsForRawDocWithProj(
 		}
 	}
 
-	activeProj := proj
-	numExtract := len(projPaths)
+	var valsBuf [8]collections.ProjectedScalar
+	var vals []collections.ProjectedScalar
 	if !useSharedProj {
 		var incPathsBuf [8]string
 		incPaths := incPathsBuf[:0]
@@ -2602,24 +2618,48 @@ func filterTemplateV1IncOpsForRawDocWithProj(
 			incPaths = append(incPaths, ops[oi].Path)
 			incProjSlot[k] = k
 		}
-		localProj, err := col.NewRowFieldProjector(incPaths, collections.RowFieldProjectorOptions{})
-		if err != nil {
+		extracted := false
+		if col != nil && len(incPaths) <= len(valsBuf) {
+			var fastSlotBuf [8]int
+			if fp, _, ok := col.BuildRowSchemaFastProjectionWithPK(incPaths, fastSlotBuf[:0]); ok {
+				vals = valsBuf[:len(incPaths)]
+				matched, err := fp.Extract(raw, vals)
+				if err != nil {
+					return nil, err
+				}
+				if matched {
+					extracted = true
+				} else {
+					clear(vals)
+				}
+			}
+		}
+		if !extracted {
+			localProj, err := col.NewRowFieldProjector(incPaths, collections.RowFieldProjectorOptions{})
+			if err != nil {
+				return nil, err
+			}
+			if len(incPaths) <= len(valsBuf) {
+				vals = valsBuf[:len(incPaths)]
+			} else {
+				vals = make([]collections.ProjectedScalar, len(incPaths))
+			}
+			_, extractErr := localProj.Extract(raw, vals)
+			_ = localProj.Close()
+			if extractErr != nil {
+				return nil, extractErr
+			}
+		}
+	} else {
+		numExtract := len(projPaths)
+		if numExtract <= len(valsBuf) {
+			vals = valsBuf[:numExtract]
+		} else {
+			vals = make([]collections.ProjectedScalar, numExtract)
+		}
+		if _, err := proj.Extract(raw, vals); err != nil {
 			return nil, err
 		}
-		defer localProj.Close()
-		activeProj = localProj
-		numExtract = len(incPaths)
-	}
-
-	var valsBuf [8]collections.ProjectedScalar
-	var vals []collections.ProjectedScalar
-	if numExtract <= len(valsBuf) {
-		vals = valsBuf[:numExtract]
-	} else {
-		vals = make([]collections.ProjectedScalar, numExtract)
-	}
-	if _, err := activeProj.Extract(raw, vals); err != nil {
-		return nil, err
 	}
 
 	var skipBuf [8]bool
@@ -2695,16 +2735,24 @@ func filterTemplateV1IncOpsForRawDocWithProj(
 	return out, nil
 }
 
-func rowSchemaColumnByName(schema *collections.RowSchema, name string) (collections.RowColumnDef, bool) {
+func rowSchemaColumnIndexByName(schema *collections.RowSchema, name string) int {
 	if schema == nil {
-		return collections.RowColumnDef{}, false
+		return -1
 	}
-	for _, c := range schema.Columns {
-		if c.Name == name {
-			return c, true
+	for i := range schema.Columns {
+		if schema.Columns[i].Name == name {
+			return i
 		}
 	}
-	return collections.RowColumnDef{}, false
+	return -1
+}
+
+func rowSchemaColumnByName(schema *collections.RowSchema, name string) (collections.RowColumnDef, bool) {
+	idx := rowSchemaColumnIndexByName(schema, name)
+	if idx < 0 {
+		return collections.RowColumnDef{}, false
+	}
+	return schema.Columns[idx], true
 }
 
 func rowSchemaHasColumn(schema *collections.RowSchema, name string) bool {
@@ -3820,7 +3868,24 @@ func putPooledRowValuesSlab(h *pooledRowValuesSlab) {
 	rowValuesSlabPools[idx].Put(h)
 }
 
+const insertSingleRowInlineCols = 16
+
+type insertSingleRowLease struct {
+	ids       [1][]byte
+	rowValues [1][]collections.RowValue
+	idBytes   [16]byte
+	cells     [insertSingleRowInlineCols]collections.RowValue
+	usedCells int
+}
+
+var insertSingleRowLeasePool = sync.Pool{
+	New: func() any {
+		return &insertSingleRowLease{}
+	},
+}
+
 type insertRowValuesLease struct {
+	single *insertSingleRowLease
 	inline [8]*pooledRowValuesSlab
 	n      int
 	extra  []*pooledRowValuesSlab
@@ -3839,6 +3904,20 @@ func (l *insertRowValuesLease) add(h *pooledRowValuesSlab) {
 }
 
 func (l *insertRowValuesLease) release() {
+	if s := l.single; s != nil {
+		l.single = nil
+		s.ids[0] = nil
+		s.rowValues[0] = nil
+		s.idBytes = [16]byte{}
+		if n := s.usedCells; n > 0 {
+			if n > len(s.cells) {
+				n = len(s.cells)
+			}
+			clear(s.cells[:n])
+			s.usedCells = 0
+		}
+		insertSingleRowLeasePool.Put(s)
+	}
 	for i := 0; i < l.n; i++ {
 		putPooledRowValuesSlab(l.inline[i])
 		l.inline[i] = nil
@@ -3935,26 +4014,43 @@ func prepareInsertRowSchemaCore(
 		}
 	}()
 	numSchemaCols := len(schema.Columns)
-	schemaColByName := make(map[string]int, numSchemaCols)
 	pkSchemaIdx := -1
-	for i, sc := range schema.Columns {
-		schemaColByName[sc.Name] = i
-		if sc.PrimaryKey {
-			pkSchemaIdx = i
-		}
-	}
 	idSchemaIdx := -1
-	if idx, ok := schemaColByName["_id"]; ok {
-		idSchemaIdx = idx
+	var schemaColByName map[string]int
+	if numSchemaCols > insertSingleRowInlineCols {
+		schemaColByName = make(map[string]int, numSchemaCols)
+		for i, sc := range schema.Columns {
+			schemaColByName[sc.Name] = i
+			if sc.PrimaryKey {
+				pkSchemaIdx = i
+			}
+			if sc.Name == "_id" {
+				idSchemaIdx = i
+			}
+		}
+	} else {
+		for i, sc := range schema.Columns {
+			if sc.PrimaryKey {
+				pkSchemaIdx = i
+			}
+			if sc.Name == "_id" {
+				idSchemaIdx = i
+			}
+		}
 	}
 	hasDeclaredIDCol := idSchemaIdx >= 0
 
+	var colsBuf [insertSingleRowInlineCols]string
 	cols := stmt.Columns
 	if len(cols) == 0 {
 		if numSchemaCols == 0 {
 			return nil, nil, lease, fmt.Errorf("treedb/sql: positional INSERT INTO %q requires declared schema columns; specify an explicit column list", stmt.Table)
 		}
-		cols = make([]string, numSchemaCols)
+		if numSchemaCols <= len(colsBuf) {
+			cols = colsBuf[:numSchemaCols]
+		} else {
+			cols = make([]string, numSchemaCols)
+		}
 		for i, sc := range schema.Columns {
 			cols[i] = sc.Name
 		}
@@ -3962,8 +4058,20 @@ func prepareInsertRowSchemaCore(
 	}
 
 	// Map each INSERT column to its schema index; reject unknown columns fail-closed.
-	insertToSchema := make([]int, len(cols))
-	provided := make([]bool, numSchemaCols)
+	var insertToSchemaBuf [insertSingleRowInlineCols]int
+	var insertToSchema []int
+	if len(cols) <= len(insertToSchemaBuf) {
+		insertToSchema = insertToSchemaBuf[:len(cols)]
+	} else {
+		insertToSchema = make([]int, len(cols))
+	}
+	var providedBuf [insertSingleRowInlineCols]bool
+	var provided []bool
+	if numSchemaCols <= len(providedBuf) {
+		provided = providedBuf[:numSchemaCols]
+	} else {
+		provided = make([]bool, numSchemaCols)
+	}
 	for ci, colName := range cols {
 		if ci == idColIdx {
 			if hasDeclaredIDCol {
@@ -3974,7 +4082,14 @@ func prepareInsertRowSchemaCore(
 			}
 			continue
 		}
-		si, ok := schemaColByName[colName]
+		var si int
+		var ok bool
+		if schemaColByName != nil {
+			si, ok = schemaColByName[colName]
+		} else {
+			si = rowSchemaColumnIndexByName(schema, colName)
+			ok = si >= 0
+		}
 		if !ok {
 			return nil, nil, lease, fmt.Errorf("treedb/sql: unknown column %q for row_schema table %q", colName, stmt.Table)
 		}
@@ -3992,16 +4107,34 @@ func prepareInsertRowSchemaCore(
 	}
 
 	numRows := len(stmt.Rows)
-	ids := make([][]byte, numRows)
-	rowValues := make([][]collections.RowValue, numRows)
+	var (
+		ids       [][]byte
+		rowValues [][]collections.RowValue
+		single    *insertSingleRowLease
+	)
+	if usePool && numRows == 1 {
+		single = insertSingleRowLeasePool.Get().(*insertSingleRowLease)
+		lease.single = single
+		ids = single.ids[:]
+		rowValues = single.rowValues[:]
+	} else {
+		ids = make([][]byte, numRows)
+		rowValues = make([][]collections.RowValue, numRows)
+	}
 
-	stmtCtx := ensureColumnDefaultStatementCtx(ctx)
+	var stmtCtx context.Context
+	getStmtCtx := func() context.Context {
+		if stmtCtx == nil {
+			stmtCtx = ensureColumnDefaultStatementCtx(ctx)
+		}
+		return stmtCtx
+	}
 	evalInsertDefault := func(sc collections.RowColumnDef) (collections.RowValue, error) {
 		evalCol := sc
 		if ut, isEnum := enumCols[sc.Name]; isEnum {
 			evalCol = resolveColumnDefaultDomainType(evalCol, ut)
 		}
-		rv, err := evalColumnDefaultRowValue(stmtCtx, evalCol, mgr)
+		rv, err := evalColumnDefaultRowValue(getStmtCtx(), evalCol, mgr)
 		if err != nil {
 			return collections.RowValue{}, err
 		}
@@ -4022,6 +4155,7 @@ func prepareInsertRowSchemaCore(
 	}
 
 	var (
+		assignedBuf       [insertSingleRowInlineCols]bool
 		assigned          []bool
 		cellSlab          []collections.RowValue
 		cellSlabPos       int
@@ -4031,8 +4165,15 @@ func prepareInsertRowSchemaCore(
 		nextIDChunkRows   = insertCellChunkMinRows
 		hasGeneratedCols  = rowSchemaHasGeneratedCols(schema)
 	)
+	if single != nil {
+		idSlab = single.idBytes[:]
+	}
 	if numRows > 0 && numSchemaCols > 0 {
-		assigned = make([]bool, numSchemaCols)
+		if numSchemaCols <= len(assignedBuf) {
+			assigned = assignedBuf[:numSchemaCols]
+		} else {
+			assigned = make([]bool, numSchemaCols)
+		}
 	}
 	allocFixedHexPKID := func(ri int, col collections.RowColumnDef, v collections.RowValue) ([]byte, error) {
 		if v.IsNull || (col.Type != collections.RowColInt64 && col.Type != collections.RowColUint64 && col.Type != collections.RowColFloat64) {
@@ -4078,8 +4219,13 @@ func prepareInsertRowSchemaCore(
 		var cells []collections.RowValue
 		if numSchemaCols > 0 {
 			if numRows == 1 {
-				// Exact single allocation for 1-row INSERTs so they never over-allocate.
-				cells = make([]collections.RowValue, numSchemaCols)
+				if single != nil && numSchemaCols <= len(single.cells) {
+					single.usedCells = numSchemaCols
+					cells = single.cells[:numSchemaCols:numSchemaCols]
+				} else {
+					// Exact single allocation for unpooled or wide (>16 col) 1-row INSERTs.
+					cells = make([]collections.RowValue, numSchemaCols)
+				}
 			} else {
 				if cellSlabPos+numSchemaCols > len(cellSlab) {
 					rem := numRows - ri
@@ -4166,14 +4312,20 @@ func prepareInsertRowSchemaCore(
 			var rv collections.RowValue
 			if sc.DeclaredType == "TIMESTAMP" && sc.Type == collections.RowColString && isInsertCurrentTimestamp(expr) {
 				if statementTimestamp == "" {
-					statementTimestamp, err = formatInsertCurrentTimestamp(stmtCtx)
+					statementTimestamp, err = formatInsertCurrentTimestamp(getStmtCtx())
 					if err != nil {
 						return nil, nil, lease, err
 					}
 				}
 				rv = collections.RowString(statementTimestamp)
 			} else {
-				rv, err = evalExprToRowValueContext(stmtCtx, expr, params, sc, mgr)
+				evalCtx := ctx
+				switch expr.(type) {
+				case *LiteralExpr, *ParamExpr:
+				default:
+					evalCtx = getStmtCtx()
+				}
+				rv, err = evalExprToRowValueContext(evalCtx, expr, params, sc, mgr)
 				if err != nil {
 					return nil, nil, lease, err
 				}

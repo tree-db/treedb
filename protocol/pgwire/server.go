@@ -6617,7 +6617,78 @@ func splitSQLStatements(s string) (first string, rest []string, err error) {
 	return first, rest, err
 }
 
+var sqlSplitFastSpecial = [256]bool{
+	'\'': true,
+	'"':  true,
+	'`':  true,
+	'$':  true,
+	'\\': true,
+	'-':  true,
+	'/':  true,
+	';':  true,
+}
+
+func isSQLSplitSpaceByte(b byte) bool {
+	return b == ' ' || (b >= '\t' && b <= '\r')
+}
+
+// trySplitSinglePlainSQLStatement handles the common single-statement plain SQL
+// fast path (no quotes including backticks, dollar-quotes, backslashes, line or
+// block comments, or internal semicolons) while allowing standalone arithmetic
+// '-' and '/' to remain on the fast path.
+func trySplitSinglePlainSQLStatement(s string) (string, bool) {
+	n := len(s)
+	start := 0
+	for start < n && isSQLSplitSpaceByte(s[start]) {
+		start++
+	}
+	if start == n {
+		return "", true
+	}
+	fastEnd := n
+	for i := start; i < n; i++ {
+		if !sqlSplitFastSpecial[s[i]] {
+			continue
+		}
+		switch s[i] {
+		case '-':
+			if i+1 < n && s[i+1] == '-' {
+				return "", false
+			}
+		case '/':
+			if i+1 < n && s[i+1] == '*' {
+				return "", false
+			}
+		case ';':
+			for j := i + 1; j < n; j++ {
+				if !isSQLSplitSpaceByte(s[j]) {
+					return "", false
+				}
+			}
+			fastEnd = i
+			goto done
+		default:
+			return "", false
+		}
+	}
+done:
+	for fastEnd > start && isSQLSplitSpaceByte(s[fastEnd-1]) {
+		fastEnd--
+	}
+	if fastEnd <= start {
+		return "", true
+	}
+	return s[start:fastEnd], true
+}
+
 func splitSQLStatementsLimit(s string, stopAfterTwo bool) (first string, rest []string, hasMore bool, err error) {
+	if stmt, ok := trySplitSinglePlainSQLStatement(s); ok {
+		return stmt, nil, false, nil
+	}
+	return splitSQLStatementsLimitSlow(s, stopAfterTwo)
+}
+
+func splitSQLStatementsLimitSlow(s string, stopAfterTwo bool) (first string, rest []string, hasMore bool, err error) {
 	n := len(s)
 	i := 0
 	codeStart := -1

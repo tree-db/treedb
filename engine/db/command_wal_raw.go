@@ -1837,7 +1837,7 @@ func (db *DB) validateCommandWALIntent(kind commitlog.CommandKind, scope commitl
 }
 
 func (db *DB) NewCommandWALIntent(kind commitlog.CommandKind, scope commitlog.CommandScope, payloadFormat commitlog.PayloadFormat, payload []byte) (*CommandWALIntent, error) {
-	maxEntryRevision, syncOnPublish, ok, err := db.validateCommandWALIntent(kind, scope, payloadFormat, payload)
+	maxEntryRevision, _, ok, err := db.validateCommandWALIntent(kind, scope, payloadFormat, payload)
 	if err != nil || !ok {
 		return nil, err
 	}
@@ -1847,7 +1847,7 @@ func (db *DB) NewCommandWALIntent(kind commitlog.CommandKind, scope commitlog.Co
 		payloadFormat:    payloadFormat,
 		payload:          payload,
 		maxEntryRevision: maxEntryRevision,
-		syncOnPublish:    syncOnPublish,
+		syncOnPublish:    db.resolvedProfile == ProfileCommandWALDurable,
 	}}, nil
 }
 

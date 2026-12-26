@@ -1256,10 +1256,8 @@ func TestTxnKeyVerUpdateExistingAtHardCapDoesNotEvictW6C4(t *testing.T) {
 	cs := getTxnCommitState(mgr)
 	s := &cs.shards[targetShard]
 	s.mu.Lock()
-	s.keyVer = map[txnKeyID]*txnKeyVerEntry{
-		{collection: "cap", docID: k0}: {ver: 2},
-		{collection: "cap", docID: k1}: {ver: 2},
-	}
+	s.setKeyVerLocked(txnKeyID{collection: "cap", docID: k0}, 2)
+	s.setKeyVerLocked(txnKeyID{collection: "cap", docID: k1}, 2)
 	s.pruneAt = 2 // shard is at prune threshold
 	cs.markShardDirty(targetShard)
 	s.mu.Unlock()
@@ -1289,16 +1287,16 @@ func TestTxnKeyVerUpdateExistingAtHardCapDoesNotEvictW6C4(t *testing.T) {
 	mgr.activeTxnCount.Add(-1)
 
 	s.mu.Lock()
-	eK0 := s.keyVer[txnKeyID{collection: "cap", docID: k0}]
-	eK1, hasK1 := s.keyVer[txnKeyID{collection: "cap", docID: k1}]
+	vK0, hasK0 := s.getKeyVerLocked(txnKeyID{collection: "cap", docID: k0})
+	vK1, hasK1 := s.getKeyVerLocked(txnKeyID{collection: "cap", docID: k1})
 	evictedAfterUpdate := s.evictedSeq
 	s.mu.Unlock()
 
-	if eK0 == nil || eK0.ver != seq3 {
-		t.Fatalf("updated key k0 entry = %+v, want ver=%d", eK0, seq3)
+	if !hasK0 || vK0 != seq3 {
+		t.Fatalf("updated key k0 entry = (%d, %v), want ver=%d", vK0, hasK0, seq3)
 	}
-	if !hasK1 || eK1 == nil || eK1.ver != 2 {
-		t.Fatalf("existing sibling key k1 was evicted on in-place update: hasK1=%v entry=%+v", hasK1, eK1)
+	if !hasK1 || vK1 != 2 {
+		t.Fatalf("existing sibling key k1 was evicted on in-place update: hasK1=%v ver=%d", hasK1, vK1)
 	}
 	if evictedAfterUpdate != 0 || cs.evictedSeqMax.Load() != 0 {
 		t.Fatalf("updating existing key at hard cap advanced evictedSeq: shard=%d global=%d", evictedAfterUpdate, cs.evictedSeqMax.Load())
@@ -1331,13 +1329,13 @@ func TestTxnKeyVerUpdateExistingAtHardCapDoesNotEvictW6C4(t *testing.T) {
 
 	s.mu.Lock()
 	evictedAfterNew := s.evictedSeq
-	eKNew := s.keyVer[txnKeyID{collection: "cap", docID: kNew}]
+	vKNew, hasKNew := s.getKeyVerLocked(txnKeyID{collection: "cap", docID: kNew})
 	s.mu.Unlock()
 	if evictedAfterNew != seq4 || cs.evictedSeqMax.Load() != seq4 {
 		t.Fatalf("new key at hard cap did not advance evictedSeq to %d: shard=%d global=%d", seq4, evictedAfterNew, cs.evictedSeqMax.Load())
 	}
-	if eKNew == nil || eKNew.ver != seq4 {
-		t.Fatalf("kNew entry = %+v, want ver=%d", eKNew, seq4)
+	if !hasKNew || vKNew != seq4 {
+		t.Fatalf("kNew entry = (%d, %v), want ver=%d", vKNew, hasKNew, seq4)
 	}
 
 	mgr.unregisterActiveTxn(oldTx)
@@ -1438,10 +1436,8 @@ func TestTxnKeyVerBelowThresholdShardAtGlobalCapW6C4(t *testing.T) {
 		cs := getTxnCommitState(mgr)
 		s := &cs.shards[targetShard]
 		s.mu.Lock()
-		s.keyVer = map[txnKeyID]*txnKeyVerEntry{
-			{collection: "col", docID: k0}: {ver: 2},
-			{collection: "col", docID: k1}: {ver: 2},
-		}
+		s.setKeyVerLocked(txnKeyID{collection: "col", docID: k0}, 2)
+		s.setKeyVerLocked(txnKeyID{collection: "col", docID: k1}, 2)
 		s.pruneAt = txnKeyVerShardMaxEntries // 1024 >> len(s.keyVer)=2 (below threshold!)
 		s.peakEntries = 2
 		cs.markShardDirty(targetShard)
@@ -1476,13 +1472,13 @@ func TestTxnKeyVerBelowThresholdShardAtGlobalCapW6C4(t *testing.T) {
 		s.mu.Lock()
 		shardLen := len(s.keyVer)
 		shardEvicted := s.evictedSeq
-		eK2 := s.keyVer[txnKeyID{collection: "col", docID: k2}]
+		vK2, hasK2 := s.getKeyVerLocked(txnKeyID{collection: "col", docID: k2})
 		s.mu.Unlock()
 		if shardEvicted != seq3 || cs.evictedSeqMax.Load() != seq3 {
 			t.Fatalf("expected hard eviction on below-threshold shard at global cap: shard=%d global=%d want=%d", shardEvicted, cs.evictedSeqMax.Load(), seq3)
 		}
-		if shardLen != 1 || eK2 == nil || eK2.ver != seq3 {
-			t.Fatalf("expected fresh shard with k2@%d: len=%d eK2=%+v", seq3, shardLen, eK2)
+		if shardLen != 1 || !hasK2 || vK2 != seq3 {
+			t.Fatalf("expected fresh shard with k2@%d: len=%d k2=(%d,%v)", seq3, shardLen, vK2, hasK2)
 		}
 
 		mgr.unregisterActiveTxn(oldTx)
@@ -1607,7 +1603,7 @@ func TestTxnKeyVerPeakEntriesResetAndCloseClearsRefsW6C4(t *testing.T) {
 	// 1. Verify cs.reset() discards oversized map backing based on peakEntries even when current len <= threshold.
 	cs := &txnCommitShardTable{}
 	s := &cs.shards[0]
-	s.keyVer = map[txnKeyID]*txnKeyVerEntry{{collection: "c", docID: "only-one"}: {ver: 5}}
+	s.setKeyVerLocked(txnKeyID{collection: "c", docID: "only-one"}, 5)
 	s.peakEntries = txnKeyVerShardMaxEntries + 500
 	cs.markShardDirty(0)
 	cs.totalKeyVer.Store(1)
@@ -1934,18 +1930,14 @@ func TestTxnKeyVerCrossShardStaleReclaimAtGlobalCapW6C4(t *testing.T) {
 	cs := getTxnCommitState(mgr)
 	// Destination shard holds ONLY a live entry (ver 11 > 10) — cannot reclaim locally.
 	cs.shards[dstShard].mu.Lock()
-	cs.shards[dstShard].keyVer = map[txnKeyID]*txnKeyVerEntry{
-		{collection: "col", docID: liveKeyOnDst}: {ver: 11},
-	}
+	cs.shards[dstShard].setKeyVerLocked(txnKeyID{collection: "col", docID: liveKeyOnDst}, 11)
 	cs.shards[dstShard].pruneAt = txnKeyVerShardMaxEntries
 	cs.markShardDirty(dstShard)
 	cs.shards[dstShard].mu.Unlock()
 
 	// Other shard holds stale entries (ver 5 <= 10) — reclaimable via cross-shard TryLock pass.
 	cs.shards[staleShard].mu.Lock()
-	cs.shards[staleShard].keyVer = map[txnKeyID]*txnKeyVerEntry{
-		{collection: "col", docID: staleKeyOnOther}: {ver: 5},
-	}
+	cs.shards[staleShard].setKeyVerLocked(txnKeyID{collection: "col", docID: staleKeyOnOther}, 5)
 	cs.shards[staleShard].pruneAt = txnKeyVerShardMaxEntries
 	cs.markShardDirty(staleShard)
 	cs.shards[staleShard].mu.Unlock()
@@ -1980,17 +1972,17 @@ func TestTxnKeyVerCrossShardStaleReclaimAtGlobalCapW6C4(t *testing.T) {
 	}
 	cs.shards[dstShard].mu.Lock()
 	dstEvicted := cs.shards[dstShard].evictedSeq
-	eDst := cs.shards[dstShard].keyVer[txnKeyID{collection: "col", docID: dstKey}]
-	eLive := cs.shards[dstShard].keyVer[txnKeyID{collection: "col", docID: liveKeyOnDst}]
+	vDst, hasDst := cs.shards[dstShard].getKeyVerLocked(txnKeyID{collection: "col", docID: dstKey})
+	vLive, hasLive := cs.shards[dstShard].getKeyVerLocked(txnKeyID{collection: "col", docID: liveKeyOnDst})
 	cs.shards[dstShard].mu.Unlock()
 	if dstEvicted != 0 {
 		t.Fatalf("premature destination shard eviction: dstEvicted=%d", dstEvicted)
 	}
-	if eDst == nil || eDst.ver != seq12 {
-		t.Fatalf("dstKey not recorded after cross-shard reclaim: %+v", eDst)
+	if !hasDst || vDst != seq12 {
+		t.Fatalf("dstKey not recorded after cross-shard reclaim: (%d, %v)", vDst, hasDst)
 	}
-	if eLive == nil || eLive.ver != 11 {
-		t.Fatalf("live entry on destination shard was unexpectedly evicted: %+v", eLive)
+	if !hasLive || vLive != 11 {
+		t.Fatalf("live entry on destination shard was unexpectedly evicted: (%d, %v)", vLive, hasLive)
 	}
 
 	cs.shards[staleShard].mu.Lock()
@@ -2047,7 +2039,7 @@ func TestTxnIdleResetSkipsCleanShardsW6C4(t *testing.T) {
 	}
 	// Dirty commit shard 3 with keyVer + evictedSeq + oversized empty inFlight.
 	cs.shards[3].mu.Lock()
-	cs.shards[3].keyVer = map[txnKeyID]*txnKeyVerEntry{{collection: "idle_dirty", docID: "d1"}: {ver: 9}}
+	cs.shards[3].setKeyVerLocked(txnKeyID{collection: "idle_dirty", docID: "d1"}, 9)
 	cs.shards[3].peakEntries = txnKeyVerShardMaxEntries + 10
 	cs.shards[3].evictedSeq = 9
 	cs.shards[3].inFlight = make(map[txnKeyID]*txnInFlightSlot, 16)
@@ -2160,10 +2152,10 @@ func TestTxnCollectionVerMonotonicOutOfOrderRLockW6C4(t *testing.T) {
 	txHigh.recordCommittedKeysLocked(9)
 	idx := txnKeyShardIndex("orders", "k2")
 	cs.shards[idx].mu.Lock()
-	e := cs.shards[idx].keyVer[txnKeyID{collection: "orders", docID: "k2"}]
+	ver, hasK2 := cs.shards[idx].getKeyVerLocked(txnKeyID{collection: "orders", docID: "k2"})
 	cs.shards[idx].mu.Unlock()
-	if e == nil || e.ver != 11 {
-		t.Fatalf("keyVer[orders/k2] regressed on out-of-order lower seq: %+v want ver=11", e)
+	if !hasK2 || ver != 11 {
+		t.Fatalf("keyVer[orders/k2] regressed on out-of-order lower seq: (%d, %v) want ver=11", ver, hasK2)
 	}
 
 	mgr.activeTxnCount.Add(-1)
@@ -2193,9 +2185,7 @@ func TestTxnKeyVerBoundedCrossShardReclaimLivePinnedW6C4(t *testing.T) {
 		idx := txnKeyShardIndex("pin", k)
 		cs.shards[idx].mu.Lock()
 		if len(cs.shards[idx].keyVer) == 0 {
-			cs.shards[idx].keyVer = map[txnKeyID]*txnKeyVerEntry{
-				{collection: "pin", docID: k}: {ver: 2},
-			}
+			cs.shards[idx].setKeyVerLocked(txnKeyID{collection: "pin", docID: k}, 2)
 			cs.shards[idx].pruneAt = txnKeyVerShardMaxEntries
 			cs.markShardDirty(idx)
 			seeded++
@@ -2364,9 +2354,7 @@ func TestTxnKeyVerEmptyDstShardRecoversFromPopulatedShardAtCapW6C4(t *testing.T)
 	cs := getTxnCommitState(mgr)
 	// All capacity pinned on shard A (live ver=2 > oldTx.startSeq=1); shard B is empty.
 	cs.shards[shardA].mu.Lock()
-	cs.shards[shardA].keyVer = map[txnKeyID]*txnKeyVerEntry{
-		{collection: "rec", docID: kA}: {ver: 2},
-	}
+	cs.shards[shardA].setKeyVerLocked(txnKeyID{collection: "rec", docID: kA}, 2)
 	cs.shards[shardA].pruneAt = txnKeyVerShardMaxEntries
 	cs.markShardDirty(shardA)
 	cs.shards[shardA].mu.Unlock()
@@ -2405,13 +2393,13 @@ func TestTxnKeyVerEmptyDstShardRecoversFromPopulatedShardAtCapW6C4(t *testing.T)
 
 	cs.shards[shardB].mu.Lock()
 	bEvicted := cs.shards[shardB].evictedSeq
-	eB := cs.shards[shardB].keyVer[txnKeyID{collection: "rec", docID: kB}]
+	vB, hasB := cs.shards[shardB].getKeyVerLocked(txnKeyID{collection: "rec", docID: kB})
 	cs.shards[shardB].mu.Unlock()
 	if bEvicted != 0 {
 		t.Fatalf("empty shard B unexpectedly bumped its eviction watermark: got %d want 0", bEvicted)
 	}
-	if eB == nil || eB.ver != seq3 {
-		t.Fatalf("shard B failed to record exact key version for kB: %+v want ver=%d", eB, seq3)
+	if !hasB || vB != seq3 {
+		t.Fatalf("shard B failed to record exact key version for kB: (%d, %v) want ver=%d", vB, hasB, seq3)
 	}
 	if oldTx.checkKeyVersionConflictLocked("rec", kBUnrelated) {
 		t.Fatalf("false conflict on unrelated key %q in shard B", kBUnrelated)
@@ -3458,7 +3446,7 @@ func TestTxnKeyVerHardEvictDirectSlotTransferSingleAttemptW6C4(t *testing.T) {
 	// Populate 1 live entry on shardA and fill global budget to hard cap.
 	sA := &cs.shards[shardA]
 	sA.mu.Lock()
-	sA.keyVer = map[txnKeyID]*txnKeyVerEntry{{collection: "evict", docID: keyA}: {ver: 2}}
+	sA.setKeyVerLocked(txnKeyID{collection: "evict", docID: keyA}, 2)
 	sA.setMinVerLocked(2)
 	sA.mu.Unlock()
 	cs.markShardDirty(shardA)
@@ -3491,11 +3479,11 @@ func TestTxnKeyVerHardEvictDirectSlotTransferSingleAttemptW6C4(t *testing.T) {
 	}
 	sB := &cs.shards[shardB]
 	sB.mu.Lock()
-	eB := sB.keyVer[txnKeyID{collection: "evict", docID: keyB}]
+	vB, hasB := sB.getKeyVerLocked(txnKeyID{collection: "evict", docID: keyB})
 	evB := sB.evictedSeq
 	sB.mu.Unlock()
-	if eB == nil || eB.ver != seq3 {
-		t.Fatalf("expected shardB to record keyB@%d via direct slot transfer, got %+v", seq3, eB)
+	if !hasB || vB != seq3 {
+		t.Fatalf("expected shardB to record keyB@%d via direct slot transfer, got (%d, %v)", seq3, vB, hasB)
 	}
 	if evB != 0 {
 		t.Fatalf("expected shardB.evictedSeq=0 after direct slot transfer from shardA, got %d", evB)

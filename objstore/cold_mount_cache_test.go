@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -169,11 +170,18 @@ func TestMetaCacheDir_PathOverlapFailsClosed(t *testing.T) {
 	nestedCache := filepath.Join(localDir, "sub", "cache")
 	ancestorCache := filepath.Join(root, "mount")
 	symlinkCache := filepath.Join(root, "symlink-to-local")
+	archivesSymlinkCache := filepath.Join(root, "archives-symlink-cache")
 	if err := os.MkdirAll(nestedCache, 0o755); err != nil {
 		t.Fatalf("MkdirAll nestedCache: %v", err)
 	}
+	if err := os.MkdirAll(archivesSymlinkCache, 0o700); err != nil {
+		t.Fatalf("MkdirAll archivesSymlinkCache: %v", err)
+	}
 	if err := os.Symlink(localDir, symlinkCache); err != nil {
 		t.Fatalf("Symlink: %v", err)
+	}
+	if err := os.Symlink(localDir, filepath.Join(archivesSymlinkCache, "archives")); err != nil {
+		t.Fatalf("Symlink archives -> localDir: %v", err)
 	}
 
 	localSentinel := filepath.Join(localDir, "local.sentinel")
@@ -193,6 +201,7 @@ func TestMetaCacheDir_PathOverlapFailsClosed(t *testing.T) {
 		{name: "ancestor", metaCacheDir: ancestorCache},
 		{name: "nested_child", metaCacheDir: nestedCache},
 		{name: "symlink_alias", metaCacheDir: symlinkCache},
+		{name: "archives_symlink_into_local", metaCacheDir: archivesSymlinkCache},
 	}
 
 	for _, tc := range cases {
@@ -213,6 +222,21 @@ func TestMetaCacheDir_PathOverlapFailsClosed(t *testing.T) {
 				t.Fatalf("OpenRemoteBackend(%s): expected overlap error, got nil", tc.name)
 			}
 		})
+	}
+
+	// Also reject dangling <MetaCacheDir>/archives symlink pointing to an uncreated localIndexDir.
+	uncreatedLocal := filepath.Join(root, "future-mount")
+	danglingArchivesCache := filepath.Join(root, "dangling-archives-cache")
+	if err := os.MkdirAll(danglingArchivesCache, 0o700); err != nil {
+		t.Fatalf("MkdirAll danglingArchivesCache: %v", err)
+	}
+	if err := os.Symlink(uncreatedLocal, filepath.Join(danglingArchivesCache, "archives")); err != nil {
+		t.Fatalf("Symlink dangling archives -> uncreatedLocal: %v", err)
+	}
+	if _, err := objstore.OpenRemoteSnapshot(ctx, uncreatedLocal, counting, prefix, objstore.OpenOptions{
+		MetaCacheDir: danglingArchivesCache,
+	}); err == nil {
+		t.Fatal("OpenRemoteSnapshot(dangling archives symlink): expected overlap error, got nil")
 	}
 
 	// Must fail closed before touching disk or hitting backend.
@@ -247,7 +271,7 @@ func TestMetaCacheDir_MissHitAndModesIsolation(t *testing.T) {
 	metaKey := prefix + "/" + manifest.MetaFile
 	cacheDir := filepath.Join(t.TempDir(), "meta-cache")
 
-	// 1. Cold miss via OpenRemoteSnapshot populates <MetaCacheDir>/archives/<sha>.tar.zst (0o644).
+	// 1. Cold miss via OpenRemoteSnapshot populates <MetaCacheDir>/archives/<sha>.tar.zst (private 0o700/0o600).
 	roDir1 := filepath.Join(t.TempDir(), "ro-1")
 	h1, err := objstore.OpenRemoteSnapshot(ctx, roDir1, counting, prefix, objstore.OpenOptions{
 		MetaCacheDir: cacheDir,
@@ -259,15 +283,32 @@ func TestMetaCacheDir_MissHitAndModesIsolation(t *testing.T) {
 		_ = h1.Close()
 		t.Fatalf("expected GetCount(%s) == 1 on cold miss, got %d", metaKey, got)
 	}
-	cacheFile := filepath.Join(cacheDir, "archives", strings.ToLower(manifest.MetaSHA256)+".tar.zst")
+	archivesDir := filepath.Join(cacheDir, "archives")
+	cacheFile := filepath.Join(archivesDir, strings.ToLower(manifest.MetaSHA256)+".tar.zst")
 	info, err := os.Stat(cacheFile)
 	if err != nil {
 		_ = h1.Close()
 		t.Fatalf("expected cached archive at %s: %v", cacheFile, err)
 	}
-	if info.Mode().Perm() != 0o644 {
-		_ = h1.Close()
-		t.Fatalf("expected cached archive mode 0644, got %04o", info.Mode().Perm())
+	if runtime.GOOS != "windows" {
+		if cacheDirInfo, statErr := os.Stat(cacheDir); statErr != nil {
+			_ = h1.Close()
+			t.Fatalf("stat cacheDir: %v", statErr)
+		} else if cacheDirInfo.Mode().Perm() != 0o700 {
+			_ = h1.Close()
+			t.Fatalf("expected cacheDir mode 0700, got %04o", cacheDirInfo.Mode().Perm())
+		}
+		if archivesInfo, statErr := os.Stat(archivesDir); statErr != nil {
+			_ = h1.Close()
+			t.Fatalf("stat archivesDir: %v", statErr)
+		} else if archivesInfo.Mode().Perm() != 0o700 {
+			_ = h1.Close()
+			t.Fatalf("expected archivesDir mode 0700, got %04o", archivesInfo.Mode().Perm())
+		}
+		if info.Mode().Perm() != 0o600 {
+			_ = h1.Close()
+			t.Fatalf("expected cached archive mode 0600, got %04o", info.Mode().Perm())
+		}
 	}
 	if info.Size() != manifest.MetaBytes {
 		_ = h1.Close()
@@ -444,7 +485,7 @@ func TestMetaCacheDir_CorruptCacheSelfHeals(t *testing.T) {
 	}
 	flipped := append([]byte(nil), origBytes...)
 	flipped[len(flipped)/2] ^= 0xFF
-	if err := os.WriteFile(cacheFile, flipped, 0o644); err != nil {
+	if err := os.WriteFile(cacheFile, flipped, 0o600); err != nil {
 		t.Fatalf("corrupt cacheFile: %v", err)
 	}
 
@@ -473,7 +514,7 @@ func TestMetaCacheDir_CorruptCacheSelfHeals(t *testing.T) {
 	}
 
 	// Case 2: Truncated file (MetaBytes mismatch).
-	if err := os.WriteFile(cacheFile, origBytes[:len(origBytes)/2], 0o644); err != nil {
+	if err := os.WriteFile(cacheFile, origBytes[:len(origBytes)/2], 0o600); err != nil {
 		t.Fatalf("truncate cacheFile: %v", err)
 	}
 	h3, err := objstore.OpenRemoteSnapshot(ctx, filepath.Join(t.TempDir(), "m3"), counting, prefix, objstore.OpenOptions{
@@ -487,16 +528,59 @@ func TestMetaCacheDir_CorruptCacheSelfHeals(t *testing.T) {
 		t.Fatalf("expected GetCount == 3 after truncation self-heal, got %d", got)
 	}
 
-	// Subsequent mount must hit the repaired cache cleanly.
+	// Case 3: Oversized corrupt file (rejected via f.Stat() before unbounded read, atomically replaced).
+	oversized := make([]byte, len(origBytes)+(1<<20))
+	copy(oversized, origBytes)
+	if err := os.WriteFile(cacheFile, oversized, 0o600); err != nil {
+		t.Fatalf("write oversized cacheFile: %v", err)
+	}
 	h4, err := objstore.OpenRemoteSnapshot(ctx, filepath.Join(t.TempDir(), "m4"), counting, prefix, objstore.OpenOptions{
+		MetaCacheDir: cacheDir,
+	})
+	if err != nil {
+		t.Fatalf("mount after oversized corruption: %v", err)
+	}
+	_ = h4.Close()
+	if got := counting.GetCount(metaKey); got != 4 {
+		t.Fatalf("expected GetCount == 4 after oversized self-heal, got %d", got)
+	}
+	repairedAfterOversized, err := os.ReadFile(cacheFile)
+	if err != nil || !bytes.Equal(repairedAfterOversized, origBytes) {
+		t.Fatalf("expected oversized cacheFile to be atomically repaired: err=%v len=%d", err, len(repairedAfterOversized))
+	}
+
+	// Case 4: A bogus manifest with mismatched MetaBytes must NOT delete the valid cached file.
+	bogusManifest := *manifest
+	bogusManifest.MetaBytes = manifest.MetaBytes + 123
+	bogusRaw, err := json.Marshal(&bogusManifest)
+	if err != nil {
+		t.Fatalf("marshal bogus manifest: %v", err)
+	}
+	const bogusManifestKey = "bogus-manifest.json"
+	if err := rawBackend.Put(ctx, prefix+"/"+bogusManifestKey, bogusRaw, "application/json"); err != nil {
+		t.Fatalf("Put bogus manifest: %v", err)
+	}
+	if _, err := objstore.OpenRemoteSnapshot(ctx, filepath.Join(t.TempDir(), "m-bogus"), counting, prefix, objstore.OpenOptions{
+		ManifestKey:  bogusManifestKey,
+		MetaCacheDir: cacheDir,
+	}); err == nil {
+		t.Fatal("expected bogus manifest with wrong MetaBytes to fail")
+	}
+	if stillValid, err := os.ReadFile(cacheFile); err != nil || !bytes.Equal(stillValid, origBytes) {
+		t.Fatalf("valid cacheFile must not be unlinked on failed bogus-manifest mount: err=%v", err)
+	}
+
+	// Subsequent valid mount must hit the preserved cache cleanly without refetching.
+	getsBeforeHit := counting.GetCount(metaKey)
+	h5, err := objstore.OpenRemoteSnapshot(ctx, filepath.Join(t.TempDir(), "m5"), counting, prefix, objstore.OpenOptions{
 		MetaCacheDir: cacheDir,
 	})
 	if err != nil {
 		t.Fatalf("mount after repair: %v", err)
 	}
-	_ = h4.Close()
-	if got := counting.GetCount(metaKey); got != 3 {
-		t.Fatalf("expected GetCount to remain 3 after repair hit, got %d", got)
+	_ = h5.Close()
+	if got := counting.GetCount(metaKey); got != getsBeforeHit {
+		t.Fatalf("expected GetCount to remain %d after repair hit, got %d", getsBeforeHit, got)
 	}
 }
 

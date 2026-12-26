@@ -87,6 +87,16 @@ with treedb.open(
   (`manylinux_2_28`), and `darwin-arm64` (`macos-14`). Windows, musl Linux, and
   `darwin-x86_64` are deferred.
 
+## Benchmarks
+
+Reproducible ClickBench (`cb-1m` / `cb-10m`), Arrow export, mixed OLTP, and `4 GiB` cgroup memory-cap benchmarks for `treedb-embedded` (`treedb.dev v0.1.25`) live in [`tree-db/treedb-bench/benchmarks/python_embedded`](https://github.com/tree-db/treedb-bench/tree/main/benchmarks/python_embedded) with full per-engine scorecards and durability labels at [treedb.dev/benchmarks#python-embedded](https://treedb.dev/benchmarks#python-embedded).
+
+Operational guidance from the embedded Python suite:
+
+- **Durability vs. zero-ETL trade-off:** TreeDB ingests and compacts into a crash-durable (`command_wal_durable`, `sizing="columnar"`) local directory for repeated SQL queries and durable mixed OLTP; one-off queries over existing Parquet files avoid load/compaction overhead in ephemeral scanners.
+- **Read-only analytical reopen:** Open compacted databases with `read_only=True` for analytical queries and zero-copy `execute_arrow()` streaming.
+- **Bounded container memory caps:** Under tight Linux cgroup v2 memory limits (`MemorySwapMax=0`), set `GOMEMLIMIT` below the cgroup ceiling (for example `GOMEMLIMIT=2800MiB` in a `4 GiB` container) because Go's runtime does not read cgroup limits automatically.
+
 ## Building From Source
 
 See [`tree-db/treedb-integrations`](https://github.com/tree-db/treedb-integrations)

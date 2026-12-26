@@ -89,13 +89,13 @@ with treedb.open(
 
 ## Benchmarks
 
-Frozen-SHA ClickBench and mixed OLTP benchmarks (`treedb.dev v0.1.25` via `treedb-embedded`, `strict_durable` `command_wal_durable` with `sizing="columnar"`) were run on a 10-core Intel Core Ultra 5 225F Linux NVMe host (30.4 GiB RAM, Python 3.14.4) against DuckDB `2.0.1` (`strict_durable` persistent and `ephemeral` Parquet view), Polars `2.2.0` (`ephemeral` Parquet scan), and SQLite `3.46.1` (`strict_durable`, `WAL/FULL`) with 100% canonical digest parity across all 43 ClickBench queries:
+Reproducible ClickBench (`cb-1m` / `cb-10m`), Arrow export, mixed OLTP, and `4 GiB` cgroup memory-cap benchmarks for `treedb-embedded` (`treedb.dev v0.1.25`) live in [`tree-db/treedb-bench/benchmarks/python_embedded`](https://github.com/tree-db/treedb-bench/tree/main/benchmarks/python_embedded) with full per-engine scorecards and durability labels at [treedb.dev/benchmarks#python-embedded](https://treedb.dev/benchmarks#python-embedded).
 
-- **10M rows (`cb-10m`):** Compacted TreeDB uses **918.4 MiB** WAL-excluded (`922.4 MiB` total, **46% smaller** than persistent DuckDB's `1.7 GiB`), ingests at **3.4 GiB** peak RSS (`2.5×` less RAM than DuckDB's `8.5 GiB`; load time `13.83s` vs. `9.91s`), executes all 43 warm queries in **0.563s** (**2.93×** faster than persistent DuckDB `1.649s`, **4.52×** faster than Polars `2.546s`; `Q22` `0.026s` vs. `0.060s`), and runs mixed OLTP (`1,000` lookups / `1,000` durable inserts) in **0.021s / 0.188s** (**12.2× / 4.79×** faster than DuckDB `0.260s / 0.900s`).
-- **1M rows (`cb-1m`):** TreeDB loads Parquet in **1.57s** (**1.90×** faster than persistent DuckDB `2.97s`, **8.21×** faster than SQLite `12.86s`), compacts to **74.5 MiB** WAL-excluded (`78.5 MiB` total vs. DuckDB `138.3 MiB` and SQLite `615.6 MiB`), and runs all 43 warm queries in **0.158s** (`0.249s` DuckDB, `0.320s` Polars).
-- **Trade-offs:** Zero-ETL Parquet engines (Polars, DuckDB `parquet_view`) incur no load/compaction step for one-off file scans, and DuckDB (`0.019s`/`0.073s`) and Polars (`0.018s`/`0.026s`) lead on bulk unaggregated 1M-row Arrow export (`0.084s`/`0.223s` on TreeDB). Under a hard `4 GiB` cgroup v2 cap (`MemorySwapMax=0`), 1M rows pass with default settings (`0.144s`, `1.0 GiB` RSS), while 10M rows require `GOMEMLIMIT=2800MiB` (`0.530s`, `3.5 GiB` RSS) because Go's runtime does not read cgroup memory limits automatically.
+Operational guidance from the embedded Python suite:
 
-See the full scorecard at [treedb.dev/benchmarks#python-embedded](https://treedb.dev/benchmarks#python-embedded) and the reproducible harness and raw artifacts in [`tree-db/treedb-bench/benchmarks/python_embedded`](https://github.com/tree-db/treedb-bench/tree/main/benchmarks/python_embedded).
+- **Durability vs. zero-ETL trade-off:** TreeDB ingests and compacts into a crash-durable (`command_wal_durable`, `sizing="columnar"`) local directory for repeated SQL queries and durable mixed OLTP; one-off queries over existing Parquet files avoid load/compaction overhead in ephemeral scanners.
+- **Read-only analytical reopen:** Open compacted databases with `read_only=True` for analytical queries and zero-copy `execute_arrow()` streaming.
+- **Bounded container memory caps:** Under tight Linux cgroup v2 memory limits (`MemorySwapMax=0`), set `GOMEMLIMIT` below the cgroup ceiling (for example `GOMEMLIMIT=2800MiB` in a `4 GiB` container) because Go's runtime does not read cgroup limits automatically.
 
 ## Building From Source
 

@@ -41597,11 +41597,21 @@ func (db *DB) Stats() map[string]string {
 		payloadSplitSnap   vlogPayloadSplitSnapshot
 		outerLeafCodecSnap vlogOuterLeafCodecSnapshot
 	)
+	addOuterLeafCodecLane := func(l *lane) {
+		if l == nil {
+			return
+		}
+		outerCodecSnap := snapshotLaneVlogOuterLeafCodec(l)
+		for kind := 0; kind < vlogOuterLeafCodecKindCount; kind++ {
+			outerLeafCodecSnap.RawBytes[kind] += outerCodecSnap.RawBytes[kind]
+			outerLeafCodecSnap.StoredBytes[kind] += outerCodecSnap.StoredBytes[kind]
+			outerLeafCodecSnap.Frames[kind] += outerCodecSnap.Frames[kind]
+		}
+	}
 	for i := range db.lanes {
 		laneSnap := snapshotLaneVlogWriteMode(&db.lanes[i])
 		kindSnap := snapshotLaneVlogPayloadKind(&db.lanes[i])
 		splitSnap := snapshotLaneVlogPayloadSplit(&db.lanes[i])
-		outerCodecSnap := snapshotLaneVlogOuterLeafCodec(&db.lanes[i])
 		for mode := 0; mode < vlogCompressionWriteModeCount; mode++ {
 			writeSnap.RawBytes[mode] += laneSnap.RawBytes[mode]
 			writeSnap.StoredBytes[mode] += laneSnap.StoredBytes[mode]
@@ -41622,10 +41632,42 @@ func (db *DB) Stats() map[string]string {
 			payloadSplitSnap.StoredBytes[kind] += splitSnap.StoredBytes[kind]
 			payloadSplitSnap.Records[kind] += splitSnap.Records[kind]
 		}
-		for kind := 0; kind < vlogOuterLeafCodecKindCount; kind++ {
-			outerLeafCodecSnap.RawBytes[kind] += outerCodecSnap.RawBytes[kind]
-			outerLeafCodecSnap.StoredBytes[kind] += outerCodecSnap.StoredBytes[kind]
-			outerLeafCodecSnap.Frames[kind] += outerCodecSnap.Frames[kind]
+		addOuterLeafCodecLane(&db.lanes[i])
+	}
+	if db.indexOuterLeavesInValueLog {
+		leafLanes := db.leafLogAppendLanesSnapshot()
+		var seenLeafLanes map[*lane]struct{}
+		if len(leafLanes) > 1 {
+			seenLeafLanes = make(map[*lane]struct{}, len(leafLanes)+1)
+		}
+		seenPrimaryLeafLog := false
+		for _, l := range leafLanes {
+			if l == nil {
+				continue
+			}
+			dup := false
+			for i := range db.lanes {
+				if l == &db.lanes[i] {
+					dup = true
+					break
+				}
+			}
+			if dup {
+				continue
+			}
+			if seenLeafLanes != nil {
+				if _, ok := seenLeafLanes[l]; ok {
+					continue
+				}
+				seenLeafLanes[l] = struct{}{}
+			}
+			if l == &db.leafLog {
+				seenPrimaryLeafLog = true
+			}
+			addOuterLeafCodecLane(l)
+		}
+		if !seenPrimaryLeafLog {
+			addOuterLeafCodecLane(&db.leafLog)
 		}
 	}
 	var payloadBucketSuffixes [vlogPayloadBucketCount]string

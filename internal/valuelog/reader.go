@@ -54,21 +54,49 @@ func decodeScratchCapForRawLen(rawLen uint32) int {
 	return need
 }
 
+func frameUsesZSTD(frame FrameHeader) bool {
+	if frame.Flags&FrameFlagCompressed == 0 {
+		return false
+	}
+	if frame.DictID != 0 {
+		return frame.Reserved == 0
+	}
+	if frame.Reserved == 0 {
+		return true
+	}
+	codec := BlockCodec(frame.Reserved)
+	return codec == BlockCodecZSTD || codec == BlockCodecZSTDByteSplit4
+}
+
+func decodeDstCapForFrame(frame FrameHeader, rawLen uint32) int {
+	if frameUsesZSTD(frame) {
+		return zstdDecodeDstCap(rawLen)
+	}
+	return int(rawLen)
+}
+
+func decodeScratchCapForFrame(frame FrameHeader, rawLen uint32) int {
+	if frameUsesZSTD(frame) {
+		return decodeScratchCapForRawLen(rawLen)
+	}
+	return int(rawLen)
+}
+
 const (
 	smallDecodeScratchPoolEntries = 32
 	largeDecodeScratchPoolEntries = 4
 
-	smallDecodeScratchClassCount = 6 // 8KiB, 16KiB, 32KiB, 64KiB, 128KiB, 256KiB
+	smallDecodeScratchClassCount = 6 // 8KiB+32B, 16KiB+32B, 32KiB+32B, 64KiB+32B, 128KiB, 256KiB
 	largeDecodeScratchClassCount = 4 // 512KiB, 1MiB, 2MiB, 4MiB
 )
 
 const discardScratchSize = 32 << 10 // 32KiB
 
 var smallDecodeScratchClassCaps = [smallDecodeScratchClassCount]int{
-	8 << 10,
-	16 << 10,
-	32 << 10,
-	64 << 10,
+	(8 << 10) + zstdDecodeFastSlack,
+	(16 << 10) + zstdDecodeFastSlack,
+	(32 << 10) + zstdDecodeFastSlack,
+	(64 << 10) + zstdDecodeFastSlack,
 	128 << 10,
 	256 << 10,
 }
@@ -102,14 +130,12 @@ func init() {
 }
 
 func smallDecodeScratchClassForGet(minCap int) (cls int, classCap int) {
-	if minCap <= decodeScratchDefaultCap {
-		return 0, smallDecodeScratchClassCaps[0]
+	for i, c := range smallDecodeScratchClassCaps {
+		if minCap <= c {
+			return i, c
+		}
 	}
-	cls = bits.Len(uint(minCap-1)) - 13
-	if cls >= smallDecodeScratchClassCount {
-		cls = smallDecodeScratchClassCount - 1
-	}
-	return cls, smallDecodeScratchClassCaps[cls]
+	return smallDecodeScratchClassCount - 1, smallDecodeScratchClassCaps[smallDecodeScratchClassCount-1]
 }
 
 func largeDecodeScratchClassForGet(minCap int) (cls int, classCap int) {
@@ -124,14 +150,12 @@ func largeDecodeScratchClassForGet(minCap int) (cls int, classCap int) {
 }
 
 func smallDecodeScratchClassForPut(capacity int) int {
-	if capacity < smallDecodeScratchClassCaps[0] {
-		return -1
+	for i := smallDecodeScratchClassCount - 1; i >= 0; i-- {
+		if capacity >= smallDecodeScratchClassCaps[i] {
+			return i
+		}
 	}
-	cls := bits.Len(uint(capacity)) - 14
-	if cls >= smallDecodeScratchClassCount {
-		cls = smallDecodeScratchClassCount - 1
-	}
-	return cls
+	return -1
 }
 
 func largeDecodeScratchClassForPut(capacity int) int {
@@ -1097,10 +1121,7 @@ func decodeFramePayloadTo(header FrameHeader, payload []byte, dictLookup DictLoo
 	}
 
 	if header.DictID == 0 && header.Flags&FrameFlagCompressed != 0 && header.Reserved != 0 {
-		needCap := int(rawLen)
-		if BlockCodec(header.Reserved) == BlockCodecZSTD {
-			needCap = zstdDecodeDstCap(rawLen)
-		}
+		needCap := decodeDstCapForFrame(header, rawLen)
 		if dst == nil || cap(dst) < int(rawLen) {
 			dst = make([]byte, 0, needCap)
 		} else if cap(dst) >= needCap {
@@ -1759,7 +1780,7 @@ func decodeRecordWithCipher(header []byte, payload []byte, ptr page.ValuePtr, ve
 		if end < start || end > rawLen {
 			return nil, ErrCorrupt
 		}
-		scratch := getDecodeScratch(decodeScratchCapForRawLen(rawLen))
+		scratch := getDecodeScratch(decodeScratchCapForFrame(frameHeader, rawLen))
 		raw, err := decodeFramePayloadWithCipherTo(frameHeader, framePayload, dictLookup, fc, ptr.FileID, ptr.Offset-4, rawLen, scratch)
 		if err != nil {
 			putDecodeScratch(scratch)
@@ -1918,7 +1939,7 @@ func decodeRecordWithCipherToScratch(header *[HeaderSize]byte, payload []byte, p
 				}
 				copy(val, reuse.raw[start:end])
 			} else {
-				scratch := getScratch(int(rawLen))
+				scratch := getScratch(decodeScratchCapForFrame(frameHeader, rawLen))
 				raw, err := decodeFramePayloadWithCipherTo(frameHeader, framePayload, dictLookup, fc, ptr.FileID, ptr.Offset-4, rawLen, scratch)
 				if err != nil {
 					putScratch(scratch)
@@ -1947,7 +1968,7 @@ func decodeRecordWithCipherToScratch(header *[HeaderSize]byte, payload []byte, p
 
 		// Fallback: keep existing behavior (decode into pooled scratch, then copy
 		// into a fresh allocation so we don't retain the full frame).
-		scratch := getScratch(int(rawLen))
+		scratch := getScratch(decodeScratchCapForFrame(frameHeader, rawLen))
 		raw, err := decodeFramePayloadWithCipherTo(frameHeader, framePayload, dictLookup, fc, ptr.FileID, ptr.Offset-4, rawLen, scratch)
 		if err != nil {
 			putScratch(scratch)

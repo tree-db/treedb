@@ -435,9 +435,16 @@ func TestDecodeScratchPool_RoundUpCapAndTotalEntryBound(t *testing.T) {
 
 	cases := [][2]int{
 		{0, 0},
-		{1, 8 << 10},
-		{8 << 10, 8 << 10},
-		{(8 << 10) + 1, 16 << 10},
+		{1, (8 << 10) + zstdDecodeFastSlack},
+		{8 << 10, (8 << 10) + zstdDecodeFastSlack},
+		{(8 << 10) + zstdDecodeFastSlack, (8 << 10) + zstdDecodeFastSlack},
+		{(8 << 10) + zstdDecodeFastSlack + 1, (16 << 10) + zstdDecodeFastSlack},
+		{32 << 10, (32 << 10) + zstdDecodeFastSlack},
+		{(32 << 10) + zstdDecodeFastSlack, (32 << 10) + zstdDecodeFastSlack},
+		{(32 << 10) + zstdDecodeFastSlack + 1, (64 << 10) + zstdDecodeFastSlack},
+		{64 << 10, (64 << 10) + zstdDecodeFastSlack},
+		{(64 << 10) + zstdDecodeFastSlack, (64 << 10) + zstdDecodeFastSlack},
+		{(64 << 10) + zstdDecodeFastSlack + 1, 128 << 10},
 		{180 << 10, 256 << 10},
 		{256 << 10, 256 << 10},
 		{(256 << 10) + 1, 512 << 10},
@@ -572,5 +579,76 @@ func TestDecodeScratchPool_ReclaimsOtherClassWhenSaturated(t *testing.T) {
 	})
 	if allocs != 0 {
 		t.Fatalf("large pool saturated by 512KiB buffers: expected 0 allocs for 2MiB, got %f", allocs)
+	}
+}
+
+func TestDecodeScratchPool_PowerOfTwoZSTDAndCodecAwareCaps(t *testing.T) {
+	drainDecodeScratchPoolsForTest()
+	t.Cleanup(drainDecodeScratchPoolsForTest)
+
+	const raw32K = 32 << 10
+	zstdBlockFrame := FrameHeader{Flags: FrameFlagCompressed, Reserved: byte(BlockCodecZSTD)}
+	zstdSplitFrame := FrameHeader{Flags: FrameFlagCompressed, Reserved: byte(BlockCodecZSTDByteSplit4)}
+	zstdDictFrame := FrameHeader{Flags: FrameFlagCompressed, DictID: 42}
+	zstdNoDictFrame := FrameHeader{Flags: FrameFlagCompressed}
+	lz4DictFrame := FrameHeader{Flags: FrameFlagCompressed, DictID: 42, Reserved: byte(BlockCodecLZ4)}
+	minlzFrame := FrameHeader{Flags: FrameFlagCompressed, Reserved: byte(BlockCodecMinLZ)}
+	lz4Frame := FrameHeader{Flags: FrameFlagCompressed, Reserved: byte(BlockCodecLZ4)}
+	snappyFrame := FrameHeader{Flags: FrameFlagCompressed, Reserved: byte(BlockCodecSnappy)}
+	rawFrame := FrameHeader{Flags: 0}
+	encRawFrame := FrameHeader{Flags: FrameFlagEncrypted}
+
+	for _, f := range []FrameHeader{zstdBlockFrame, zstdSplitFrame, zstdDictFrame, zstdNoDictFrame} {
+		if got := decodeDstCapForFrame(f, raw32K); got != raw32K+zstdDecodeFastSlack {
+			t.Fatalf("ZSTD frame %+v decodeDstCapForFrame=%d want %d", f, got, raw32K+zstdDecodeFastSlack)
+		}
+		if got := decodeScratchCapForFrame(f, raw32K); got != raw32K+zstdDecodeFastSlack {
+			t.Fatalf("ZSTD frame %+v decodeScratchCapForFrame=%d want %d", f, got, raw32K+zstdDecodeFastSlack)
+		}
+	}
+	for _, f := range []FrameHeader{lz4DictFrame, minlzFrame, lz4Frame, snappyFrame, rawFrame, encRawFrame} {
+		if got := decodeDstCapForFrame(f, raw32K); got != raw32K {
+			t.Fatalf("non-ZSTD frame %+v decodeDstCapForFrame=%d want %d", f, got, raw32K)
+		}
+		if got := decodeScratchCapForFrame(f, raw32K); got != raw32K {
+			t.Fatalf("non-ZSTD frame %+v decodeScratchCapForFrame=%d want %d", f, got, raw32K)
+		}
+	}
+
+	// Exact power-of-two ZSTD frames (8 KiB, 16 KiB, 32 KiB = K=32*1024B, 64 KiB)
+	// must stay in their matching class instead of doubling into the next class.
+	for cls, base := range []int{8 << 10, 16 << 10, 32 << 10, 64 << 10} {
+		need := decodeScratchCapForFrame(zstdBlockFrame, uint32(base))
+		gotCls, gotCap := smallDecodeScratchClassForGet(need)
+		wantCap := base + zstdDecodeFastSlack
+		if gotCls != cls || gotCap != wantCap {
+			t.Fatalf("base=%d need=%d got=(cls=%d cap=%d) want=(cls=%d cap=%d)", base, need, gotCls, gotCap, cls, wantCap)
+		}
+		buf := getDecodeScratch(need)
+		if cap(buf) != wantCap {
+			t.Fatalf("getDecodeScratch(%d) cap=%d want %d", need, cap(buf), wantCap)
+		}
+		putDecodeScratch(buf)
+	}
+
+	// Returning exact power-of-two buffers (without +32B slack) must NEVER cause
+	// SmallPoolTooSmallTotal misses on subsequent +32B ZSTD gets.
+	before := DecodeScratchStatsSnapshot()
+	for _, c := range []int{8 << 10, 16 << 10, 32 << 10, 64 << 10} {
+		putDecodeScratch(make([]byte, 0, c))
+	}
+	for _, base := range []int{8 << 10, 16 << 10, 32 << 10, 64 << 10} {
+		need := base + zstdDecodeFastSlack
+		b := getDecodeScratch(need)
+		if cap(b) < need {
+			t.Fatalf("getDecodeScratch(%d) cap=%d < need", need, cap(b))
+		}
+		putDecodeScratch(b)
+	}
+	after := DecodeScratchStatsSnapshot()
+	if HotPathStatsCompiledIn {
+		if delta := after.SmallPoolTooSmallTotal - before.SmallPoolTooSmallTotal; delta != 0 {
+			t.Fatalf("SmallPoolTooSmallTotal delta=%d want 0", delta)
+		}
 	}
 }

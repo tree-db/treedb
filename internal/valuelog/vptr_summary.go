@@ -172,14 +172,20 @@ func encodeLeafValuePtrSummaryTo(dst []byte, records []Record) ([]byte, bool) {
 	}
 	type rawEntry struct {
 		subIndex uint8
-		ptrs     []page.ValuePtr
+		start    uint32
+		count    uint32
 	}
 	var (
-		entries       []rawEntry
-		distinctFiles []uint32
-		totalPtrs     int
-		expanded      [page.PageSize]byte
+		ptrBuf     [256]page.ValuePtr
+		entryBuf   [MaxFrameK]rawEntry
+		fileBuf    [64]uint32
+		expanded   [page.PageSize]byte
+		lastFileID uint32
 	)
+	allPtrs := ptrBuf[:0]
+	entries := entryBuf[:0]
+	distinctFiles := fileBuf[:0]
+
 	for i := range records {
 		val := records[i].Value
 		if templ.IsEncodedPayload(val) {
@@ -201,27 +207,46 @@ func encodeLeafValuePtrSummaryTo(dst []byte, records []Record) ([]byte, bool) {
 		if n.Type() != page.PageTypeLeaf {
 			return nil, false
 		}
-		var leafPtrs []page.ValuePtr
+		start := len(allPtrs)
 		err := n.ForEachLeafValuePtr(func(ptr page.ValuePtr) error {
 			if !page.IsValueLogFileID(ptr.FileID) {
 				return nil
 			}
-			leafPtrs = append(leafPtrs, ptr)
-			distinctFiles = append(distinctFiles, ptr.FileID)
+			allPtrs = append(allPtrs, ptr)
+			if ptr.FileID != lastFileID {
+				lastFileID = ptr.FileID
+				found := false
+				if len(distinctFiles) <= len(fileBuf) {
+					for _, id := range distinctFiles {
+						if id == ptr.FileID {
+							found = true
+							break
+						}
+					}
+				}
+				if !found {
+					distinctFiles = append(distinctFiles, ptr.FileID)
+				}
+			}
 			return nil
 		})
 		if err != nil {
 			return nil, false
 		}
-		if len(leafPtrs) == 0 {
+		leafCount := len(allPtrs) - start
+		if leafCount == 0 {
 			continue
 		}
-		if len(leafPtrs) > math.MaxUint16 {
+		if leafCount > math.MaxUint16 {
 			return nil, false
 		}
-		entries = append(entries, rawEntry{subIndex: uint8(i), ptrs: leafPtrs})
-		totalPtrs += len(leafPtrs)
+		entries = append(entries, rawEntry{
+			subIndex: uint8(i),
+			start:    uint32(start),
+			count:    uint32(leafCount),
+		})
 	}
+	totalPtrs := len(allPtrs)
 	if totalPtrs == 0 || len(entries) == 0 {
 		return nil, false
 	}
@@ -252,9 +277,9 @@ func encodeLeafValuePtrSummaryTo(dst []byte, records []Record) ([]byte, bool) {
 	}
 	for _, e := range entries {
 		dst[off] = e.subIndex
-		binary.LittleEndian.PutUint16(dst[off+1:off+3], uint16(len(e.ptrs)))
+		binary.LittleEndian.PutUint16(dst[off+1:off+3], uint16(e.count))
 		off += valuePtrSummaryEntryHdr
-		for _, ptr := range e.ptrs {
+		for _, ptr := range allPtrs[e.start : e.start+e.count] {
 			fileIdx, ok := slices.BinarySearch(distinctFiles, ptr.FileID)
 			if !ok || fileIdx > math.MaxUint16 {
 				return nil, false

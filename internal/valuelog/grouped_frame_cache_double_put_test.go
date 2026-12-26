@@ -5,7 +5,7 @@ import "testing"
 func TestGroupedFrameCacheStoreEntry_TinyLFURejectWindowNoDoublePut(t *testing.T) {
 	// Drain the target 64 KiB small decode-scratch pool class so we can count
 	// exactly how many times the oversized pooled buffer is returned.
-	const targetCap = 64 << 10
+	const targetCap = (64 << 10) + zstdDecodeFastSlack
 	cls, classCap := smallDecodeScratchClassForGet(targetCap)
 	if classCap != targetCap {
 		t.Fatalf("unexpected classCap=%d want=%d", classCap, targetCap)

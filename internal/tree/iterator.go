@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"math/bits"
 	"sync"
 	"unsafe"
 
@@ -31,10 +32,18 @@ const (
 	// Drop unusually large iterator scratch/state buffers instead of returning
 	// them to the pool. This keeps long-tail scans from inflating steady-state
 	// pool footprint.
-	iteratorPoolMaxStackCap     = 128
-	iteratorPoolMaxPrefetchCap  = 32
-	iteratorPoolMaxScratchBytes = 256 << 10 // 256 KiB
+	iteratorPoolMaxStackCap           = 128
+	iteratorPoolMaxPrefetchCap        = 32
+	iteratorPoolMaxScratchBytes       = 256 << 10 // 256 KiB
+	iteratorDefaultPrefetchValSlotCap = 1024
 )
+
+func roundUpPow2Int(n int) int {
+	if n <= 0 {
+		return 0
+	}
+	return 1 << bits.Len(uint(n-1))
+}
 
 type iteratorReusableBuffers struct {
 	stack              []CursorItem
@@ -42,6 +51,8 @@ type iteratorReusableBuffers struct {
 	prefetchKeys       [][]byte
 	prefetchKeysArena  []byte
 	prefetchVals       [][]byte
+	prefetchValsArena  []byte
+	prefetchValSlotCap int
 	prefetchKeyScratch []byte
 	ptrScratch         []byte
 	leafRefScratch     []byte
@@ -462,6 +473,8 @@ type Iterator struct {
 	prefetchKeys                   [][]byte
 	prefetchKeysArena              []byte
 	prefetchVals                   [][]byte
+	prefetchValsArena              []byte
+	prefetchValSlotCap             int
 	prefetchKeyScratch             []byte
 	prefetchArmed                  bool
 	leafEndBound                   int
@@ -529,6 +542,10 @@ func (it *Iterator) trimReusableBuffers() iteratorReusableBuffers {
 	buf.prefetchKeys = retainSliceCap(it.prefetchKeys, iteratorPoolMaxPrefetchCap)
 	buf.prefetchKeysArena = retainSliceCap(it.prefetchKeysArena, iteratorPoolMaxScratchBytes)
 	buf.prefetchVals = retainSliceCap(it.prefetchVals, iteratorPoolMaxPrefetchCap)
+	buf.prefetchValsArena = retainSliceCap(it.prefetchValsArena, iteratorPoolMaxScratchBytes)
+	if cap(buf.prefetchValsArena) > 0 {
+		buf.prefetchValSlotCap = it.prefetchValSlotCap
+	}
 	buf.prefetchKeyScratch = retainSliceCap(it.prefetchKeyScratch, iteratorPoolMaxScratchBytes)
 	buf.ptrScratch = retainSliceCap(it.ptrScratch, iteratorPoolMaxScratchBytes)
 	buf.leafRefScratch = retainSliceCap(it.leafRefScratch, page.PageSize)
@@ -547,6 +564,8 @@ func (it *Iterator) installReusableBuffers(buf iteratorReusableBuffers) {
 	it.prefetchKeys = buf.prefetchKeys[:0]
 	it.prefetchKeysArena = buf.prefetchKeysArena[:0]
 	it.prefetchVals = buf.prefetchVals[:0]
+	it.prefetchValsArena = buf.prefetchValsArena[:0]
+	it.prefetchValSlotCap = buf.prefetchValSlotCap
 	it.prefetchKeyScratch = buf.prefetchKeyScratch[:0]
 	it.ptrScratch = buf.ptrScratch[:0]
 	it.leafRefScratch = buf.leafRefScratch[:0]
@@ -1460,6 +1479,7 @@ func (it *Iterator) Close() error {
 	it.prefetchStart = 0
 	it.prefetchLen = 0
 	it.prefetchStep = 0
+	it.prefetchValSlotCap = 0
 	it.prefetchArmed = false
 	it.leafEndBound = -1
 	it.leafSamePageSteps = 0
@@ -1815,6 +1835,7 @@ func (it *Iterator) resetPointerPrefetch() {
 	it.prefetchPtrs = it.prefetchPtrs[:0]
 	it.prefetchKeys = it.prefetchKeys[:0]
 	it.prefetchKeysArena = it.prefetchKeysArena[:0]
+	clear(it.prefetchVals)
 	it.prefetchVals = it.prefetchVals[:0]
 }
 
@@ -1960,8 +1981,30 @@ func (it *Iterator) prefetchPointerRun() bool {
 	} else {
 		it.prefetchVals = it.prefetchVals[:prefetchLen]
 	}
-	for i := range it.prefetchVals {
-		it.prefetchVals[i] = it.prefetchVals[i][:0]
+
+	maxSlotCap := iteratorPoolMaxScratchBytes / prefetchLen
+	slotCap := it.prefetchValSlotCap
+	if slotCap < iteratorDefaultPrefetchValSlotCap {
+		slotCap = iteratorDefaultPrefetchValSlotCap
+	}
+	if slotCap > maxSlotCap {
+		slotCap = maxSlotCap
+	}
+	needArena := prefetchLen * slotCap
+	if !it.owned && slotCap > 0 && needArena <= iteratorPoolMaxScratchBytes {
+		if cap(it.prefetchValsArena) < needArena {
+			it.prefetchValsArena = make([]byte, needArena)
+		} else {
+			it.prefetchValsArena = it.prefetchValsArena[:needArena]
+		}
+		for i := range it.prefetchVals {
+			off := i * slotCap
+			it.prefetchVals[i] = it.prefetchValsArena[off : off : off+slotCap]
+		}
+	} else {
+		for i := range it.prefetchVals {
+			it.prefetchVals[i] = nil
+		}
 	}
 
 	var err error
@@ -2007,6 +2050,23 @@ func (it *Iterator) prefetchPointerRun() bool {
 		it.valid = false
 		it.resetPointerPrefetch()
 		return false
+	}
+	maxObserved := 0
+	for i := range it.prefetchVals {
+		if n := len(it.prefetchVals[i]); n > maxObserved {
+			maxObserved = n
+		}
+	}
+	if maxObserved > it.prefetchValSlotCap {
+		if maxObserved >= iteratorPoolMaxScratchBytes {
+			it.prefetchValSlotCap = iteratorPoolMaxScratchBytes
+		} else {
+			nextSlotCap := roundUpPow2Int(maxObserved)
+			if nextSlotCap > iteratorPoolMaxScratchBytes {
+				nextSlotCap = iteratorPoolMaxScratchBytes
+			}
+			it.prefetchValSlotCap = nextSlotCap
+		}
 	}
 	it.prefetchLen = prefetchLen
 	return true

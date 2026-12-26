@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -578,4 +579,106 @@ func TestLeafFrameValuePtrSummary_EncryptedLZ4DictAndAppendEncodedFrameOne(t *te
 			t.Fatal("expected poisoned encrypted AppendEncodedFrameOne payload read to fail")
 		}
 	})
+}
+
+func TestLeafFrameValuePtrSummary_SpillsCleanlyOver256PtrsAnd64Files(t *testing.T) {
+	const (
+		k          = 16
+		ptrsPerKey = 24 // 16 * 24 = 384 > 256 stack ptrBuf
+		numFiles   = 70 // > 64 stack fileBuf
+	)
+	fileIDs := make([]uint32, numFiles)
+	for i := range fileIDs {
+		id, err := EncodeFileID(0, uint32(100+i))
+		if err != nil {
+			t.Fatalf("EncodeFileID(%d): %v", i, err)
+		}
+		fileIDs[i] = id
+	}
+	records := make([]Record, k)
+	wantPerSub := make([][]page.ValuePtr, k)
+	for i := 0; i < k; i++ {
+		ptrs := make([]page.ValuePtr, ptrsPerKey)
+		for j := range ptrs {
+			ptrs[j] = page.ValuePtr{
+				FileID: fileIDs[(i*ptrsPerKey+j)%numFiles],
+				Offset: uint64(4096 + (i*ptrsPerKey+j)*512),
+				Length: page.ValuePtrMarkGrouped(512, uint8(j%16)),
+			}
+		}
+		wantPerSub[i] = ptrs
+		records[i] = Record{RID: uint64(i + 1), Value: buildTestOuterLeafPage(t, false, ptrs)}
+	}
+	encoded, ok := encodeLeafValuePtrSummaryTo(nil, records)
+	if !ok || len(encoded) == 0 {
+		t.Fatalf("encodeLeafValuePtrSummaryTo failed: ok=%v len=%d", ok, len(encoded))
+	}
+	var decoded LeafFrameValuePtrSummary
+	if err := decodeLeafValuePtrSummary(k, encoded, &decoded); err != nil {
+		t.Fatalf("decodeLeafValuePtrSummary: %v", err)
+	}
+	if len(decoded.DistinctFileIDs) != numFiles {
+		t.Fatalf("DistinctFileIDs len=%d want %d", len(decoded.DistinctFileIDs), numFiles)
+	}
+	for i, gotID := range decoded.DistinctFileIDs {
+		if gotID != fileIDs[i] {
+			t.Fatalf("DistinctFileIDs[%d]=%d want %d", i, gotID, fileIDs[i])
+		}
+	}
+	for i := 0; i < k; i++ {
+		got := decoded.SubIndexPtrs(uint8(i))
+		if len(got) != len(wantPerSub[i]) {
+			t.Fatalf("sub %d len=%d want %d", i, len(got), len(wantPerSub[i]))
+		}
+		for j := range got {
+			if got[j] != wantPerSub[i][j] {
+				t.Fatalf("sub %d ptr[%d]=%v want %v", i, j, got[j], wantPerSub[i][j])
+			}
+		}
+	}
+}
+
+func BenchmarkEncodeLeafValuePtrSummaryTo(b *testing.B) {
+	fileIDs := make([]uint32, 4)
+	for i := range fileIDs {
+		id, err := EncodeFileID(0, uint32(10+i))
+		if err != nil {
+			b.Fatalf("EncodeFileID: %v", err)
+		}
+		fileIDs[i] = id
+	}
+	for _, k := range []int{8, 32} {
+		b.Run(fmt.Sprintf("K=%d", k), func(b *testing.B) {
+			records := make([]Record, k)
+			for i := 0; i < k; i++ {
+				ptrs := make([]page.ValuePtr, 8)
+				for j := range ptrs {
+					ptrs[j] = page.ValuePtr{
+						FileID: fileIDs[(i+j)%len(fileIDs)],
+						Offset: uint64(4096 + (i*8+j)*1024),
+						Length: page.ValuePtrMarkGrouped(1024, uint8(j%8)),
+					}
+				}
+				leaf := buildTestOuterLeafPage(b, false, ptrs)
+				records[i] = Record{RID: uint64(i + 1), Value: leaf}
+			}
+			dst := make([]byte, 0, 8<<10)
+			// Warm dst once to isolate internal allocations.
+			out, ok := encodeLeafValuePtrSummaryTo(dst[:0], records)
+			if !ok || len(out) == 0 {
+				b.Fatalf("warmup encodeLeafValuePtrSummaryTo failed: ok=%v len=%d", ok, len(out))
+			}
+			dst = out[:0]
+
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				out, ok = encodeLeafValuePtrSummaryTo(dst[:0], records)
+				if !ok || len(out) == 0 {
+					b.Fatalf("encodeLeafValuePtrSummaryTo failed: ok=%v len=%d", ok, len(out))
+				}
+				dst = out[:0]
+			}
+		})
+	}
 }

@@ -1,6 +1,7 @@
 package tree
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"path/filepath"
 	"testing"
@@ -571,5 +572,164 @@ func TestOwnedSuccessorDirtyTwigHeight1AndHeight2(t *testing.T) {
 				t.Fatalf("global valueReader.ReadUnsafe called %d times, want 0", reader.readUnsafeCalls)
 			}
 		})
+	}
+}
+
+func TestSeekGEAndSeekLTWithFixedScratchDirtyTwigLongKeysZeroAlloc(t *testing.T) {
+	p, err := pager.Open(filepath.Join(t.TempDir(), "index.db"), 65536)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = p.Close() }()
+	if _, err := p.Alloc(2); err != nil {
+		t.Fatal(err)
+	}
+	reader := &trackedValueReader{mapValueReader: newMapValueReader()}
+	nextOff := uint64(4096)
+	putLeaf := func(entries []dirtyTwigLeafSpec) page.LeafLogPtr {
+		buf := make([]byte, page.PageSize)
+		b := node.NewBuilderWithOptions(buf, page.PageTypeLeaf, node.BuilderOptions{
+			LeafPrefixCompression: true,
+			LeafColumnar:          true,
+			EntryRevisions:        true,
+		})
+		for _, e := range entries {
+			flags := byte(node.FlagInline)
+			var val []byte
+			if e.del {
+				flags = node.FlagTombstone
+			} else {
+				val = []byte(e.val)
+			}
+			if err := b.AddLeafEntryWithRevision([]byte(e.key), val, flags, page.ValuePtr{}, e.rev); err != nil {
+				t.Fatalf("AddLeafEntryWithRevision: %v", err)
+			}
+		}
+		b.FinishNoNode()
+		ptr := page.LeafLogPtr{
+			FileID:           5,
+			Offset:           nextOff,
+			RecordLengthHint: page.PageSize,
+		}.WithKnownNoValuePtrs(true)
+		nextOff += page.PageSize
+		reader.values[ptr.ValuePtr()] = buf
+		return ptr
+	}
+
+	pad := string(bytes.Repeat([]byte("L"), 580))
+	k0 := "long-00-" + pad
+	k1 := "long-01-" + pad
+	k2 := "long-02-" + pad
+	k3 := "long-03-" + pad
+
+	twigID, err := p.Alloc(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	metaID, err := p.Alloc(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bloomID, err := p.Alloc(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cleanBuf := make([]byte, page.PageSize)
+	ib := node.NewBuilderWithOptions(cleanBuf, page.PageTypeInternal, node.BuilderOptions{
+		InternalPrefixCompression: true,
+		InternalCompactChildRefs:  true,
+	})
+	ib.SetPageID(twigID)
+	basePtr := putLeaf([]dirtyTwigLeafSpec{
+		{key: k1, val: "base-1", rev: 1},
+		{key: k3, val: "base-3", rev: 1},
+	})
+	if err := ib.AddInternalChildRef([]byte(k1), page.LeafLogChildRef(basePtr)); err != nil {
+		t.Fatal(err)
+	}
+	cleanNode := ib.Finish()
+
+	deltaPtr := putLeaf([]dirtyTwigLeafSpec{
+		{key: k0, val: "delta-0", rev: 2},
+		{key: k1, del: true, rev: 2},
+		{key: k2, val: "delta-2", rev: 2},
+	})
+	var meta node.TwigMetaData
+	meta.RunKeys[0] = 3
+	if err := meta.AddRunDesc(0, node.TwigDeltaPageDesc{Ptr: deltaPtr, FirstChild: 0, LastChild: 0}); err != nil {
+		t.Fatal(err)
+	}
+	for _, k := range []string{k0, k1, k2} {
+		meta.AddBloomHash(0, node.TwigBloomHash([]byte(k)))
+	}
+	metaImg, err := p.GetForWrite(metaID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bloomImg, err := p.GetForWrite(bloomID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := meta.EncodeInto(metaImg, metaID, bloomImg, bloomID); err != nil {
+		t.Fatal(err)
+	}
+	twigImg, err := p.GetForWrite(twigID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := node.CopyInternalWithTwigMeta(twigImg, cleanNode, twigID, metaID); err != nil || !ok {
+		t.Fatalf("CopyInternalWithTwigMeta ok=%v err=%v", ok, err)
+	}
+
+	tr := New(p, reader, twigID)
+	readLeaf := func(ptr page.LeafLogPtr, dst []byte) ([]byte, error) {
+		raw, ok := reader.values[ptr.ValuePtr()]
+		if !ok {
+			return nil, ErrKeyNotFound
+		}
+		copy(dst[:page.PageSize], raw)
+		return dst[:page.PageSize], nil
+	}
+
+	var keyBuf, leafBuf [page.PageSize]byte
+	var scratch OwnedSuccessorScratch
+	k0b, k1b, k2b, k3b := []byte(k0), []byte(k1), []byte(k2), []byte(k3)
+
+	// Verify exact parity for 600-byte keys (GE & LT).
+	if got, ok, err := tr.SeekGEWithFixedScratch(k0b, nil, keyBuf[:], leafBuf[:], &scratch, readLeaf); err != nil || !ok || !bytes.Equal(got.Key, k0b) || string(got.Value) != "delta-0" {
+		t.Fatalf("SeekGE(k0): got=%q/%q ok=%v err=%v", got.Key, got.Value, ok, err)
+	}
+	if got, ok, err := tr.SeekGEWithFixedScratch(k1b, nil, keyBuf[:], leafBuf[:], &scratch, readLeaf); err != nil || !ok || !bytes.Equal(got.Key, k1b) || got.Flags&node.FlagTombstone == 0 {
+		t.Fatalf("SeekGE(k1): got=%q flags=%d ok=%v err=%v want tombstone", got.Key, got.Flags, ok, err)
+	}
+	if got, ok, err := tr.SeekLTWithFixedScratch(nil, k3b, keyBuf[:], leafBuf[:], &scratch, readLeaf); err != nil || !ok || !bytes.Equal(got.Key, k2b) || string(got.Value) != "delta-2" {
+		t.Fatalf("SeekLT(k3): got=%q/%q ok=%v err=%v", got.Key, got.Value, ok, err)
+	}
+	if got, ok, err := tr.SeekLTWithFixedScratch(nil, k2b, keyBuf[:], leafBuf[:], &scratch, readLeaf); err != nil || !ok || !bytes.Equal(got.Key, k1b) || got.Flags&node.FlagTombstone == 0 {
+		t.Fatalf("SeekLT(k2): got=%q flags=%d ok=%v err=%v want tombstone", got.Key, got.Flags, ok, err)
+	}
+
+	// Verify 0 heap allocations on >512 B keys for BOTH SeekGEWithFixedScratch and SeekLTWithFixedScratch!
+	geAllocs := testing.AllocsPerRun(50, func() {
+		got, ok, err := tr.SeekGEWithFixedScratch(k0b, nil, keyBuf[:], leafBuf[:], &scratch, readLeaf)
+		if err != nil || !ok || !bytes.Equal(got.Key, k0b) {
+			t.Fatalf("SeekGE zero-alloc check failed: ok=%v err=%v", ok, err)
+		}
+	})
+	if geAllocs != 0 {
+		t.Fatalf("SeekGEWithFixedScratch dirty-twig long key allocs=%v, want 0", geAllocs)
+	}
+	ltAllocs := testing.AllocsPerRun(50, func() {
+		got, ok, err := tr.SeekLTWithFixedScratch(nil, k3b, keyBuf[:], leafBuf[:], &scratch, readLeaf)
+		if err != nil || !ok || !bytes.Equal(got.Key, k2b) {
+			t.Fatalf("SeekLT zero-alloc check failed: ok=%v err=%v", ok, err)
+		}
+	})
+	if ltAllocs != 0 {
+		t.Fatalf("SeekLTWithFixedScratch dirty-twig long key allocs=%v, want 0", ltAllocs)
+	}
+	if reader.readUnsafeCalls != 0 {
+		t.Fatalf("global valueReader.ReadUnsafe called %d times, want 0", reader.readUnsafeCalls)
 	}
 }

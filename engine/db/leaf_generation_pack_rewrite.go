@@ -3414,9 +3414,17 @@ func (c *leafRefRewriteCtx) splitRewrittenDirtyTwig(
 	reusableID uint64,
 	reusableBuf []byte,
 ) ([]internalRewriteEntry, error) {
+	var allocIDs []uint64
+	if reusableID != 0 {
+		allocIDs = append(allocIDs, reusableID)
+	}
+	rollback := func(opErr error) ([]internalRewriteEntry, error) {
+		return nil, errors.Join(opErr, freeOptionalAllocatedPages(c.alloc, allocIDs))
+	}
+
 	count := int(n.Count())
 	if count == 0 || len(childRefs) != count {
-		return nil, node.ErrCorruptedNode
+		return rollback(node.ErrCorruptedNode)
 	}
 
 	// Copy base separator keys so SearchInternal / GetInternalEntryRefView
@@ -3425,7 +3433,7 @@ func (c *leafRefRewriteCtx) splitRewrittenDirtyTwig(
 	for i := 0; i < count; i++ {
 		kv, _, err := n.GetInternalEntryRefView(uint16(i))
 		if err != nil {
-			return nil, err
+			return rollback(err)
 		}
 		keys[i] = append([]byte(nil), kv...)
 	}
@@ -3450,7 +3458,7 @@ func (c *leafRefRewriteCtx) splitRewrittenDirtyTwig(
 					break
 				}
 				pb.ReleaseScratch()
-				return nil, err
+				return rollback(err)
 			}
 			end++
 		}
@@ -3487,16 +3495,28 @@ func (c *leafRefRewriteCtx) splitRewrittenDirtyTwig(
 		}
 		runPtrs := make([]page.LeafLogPtr, rPages)
 		for i := 0; i < rPages; i++ {
-			runPtrs[i] = oldMetaView.Desc(r, i).Ptr
+			ptr := oldMetaView.Desc(r, i).Ptr
+			runPtrs[i] = ptr
+			if !c.fencedRebase {
+				shouldRewrite, rErr := c.shouldRewriteLeafRef(ptr)
+				if rErr != nil {
+					return rollback(rErr)
+				}
+				if shouldRewrite {
+					if mErr := c.noteSourceLeafMoved(ptr); mErr != nil {
+						return rollback(mErr)
+					}
+				}
+			}
 		}
 		rawPages, err := c.readLeafPagesBatch(runPtrs)
 		if err != nil {
-			return nil, err
+			return rollback(err)
 		}
 		for _, raw := range rawPages {
 			ln := node.NewNodeView(raw)
 			if ln.Type() != page.PageTypeLeaf {
-				return nil, node.ErrCorruptedNode
+				return rollback(node.ErrCorruptedNode)
 			}
 			lcnt := ln.Count()
 			if ln.LeafEntryRevisionsEnabled() {
@@ -3505,7 +3525,7 @@ func (c *leafRefRewriteCtx) splitRewrittenDirtyTwig(
 			for i := uint16(0); i < lcnt; i++ {
 				k, v, vp, fl, rev, gErr := ln.GetLeafEntryViewWithRevision(i)
 				if gErr != nil {
-					return nil, gErr
+					return rollback(gErr)
 				}
 				origChild, _ := n.SearchInternal(k)
 				pi, localChild := findPart(int(origChild))
@@ -3523,13 +3543,6 @@ func (c *leafRefRewriteCtx) splitRewrittenDirtyTwig(
 
 	// 3. Emit each split height-1 twig page plus its paired [TwigMeta, TwigBloom]
 	//    (if any delta entries landed in that partition).
-	var allocIDs []uint64
-	if reusableID != 0 {
-		allocIDs = append(allocIDs, reusableID)
-	}
-	rollback := func(opErr error) ([]internalRewriteEntry, error) {
-		return nil, errors.Join(opErr, freeOptionalAllocatedPages(c.alloc, allocIDs))
-	}
 	usedReusable := false
 	leafBuf := make([]byte, page.PageSize)
 	out := make([]internalRewriteEntry, 0, len(parts))
@@ -3550,6 +3563,7 @@ func (c *leafRefRewriteCtx) splitRewrittenDirtyTwig(
 				lb := node.NewBuilderWithOptions(leafBuf, page.PageTypeLeaf, node.BuilderOptions{
 					LeafPrefixCompression: true,
 					LeafColumnar:          true,
+					EntryRevisions:        runHasRev[r],
 				})
 				firstChild := entries[i].localChild
 				lastChild := firstChild

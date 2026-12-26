@@ -138,23 +138,11 @@ func (t *Tree) seekDirtyTwigLT(
 		bestRef   page.ChildRef
 		bestIdx   uint16
 		bestKey   []byte
-		bestStack [256]byte
+		bestStack [page.PageSize]byte
 		leaf      node.Node
 		loadedRef page.ChildRef
 		hasLoaded bool
 	)
-	consider := func(candRef page.ChildRef, candIdx uint16, candKey []byte) {
-		if !hasBest || compareTreeKey(candKey, bestKey) > 0 {
-			hasBest = true
-			bestRef = candRef
-			bestIdx = candIdx
-			if len(candKey) <= len(bestStack) {
-				bestKey = append(bestStack[:0], candKey...)
-			} else {
-				bestKey = append(make([]byte, 0, len(candKey)), candKey...)
-			}
-		}
-	}
 
 	for r := node.TwigMetaRunCount - 1; r >= 0; r-- {
 		nPages := meta.RunPages(r)
@@ -188,7 +176,15 @@ func (t *Tree) seekDirtyTwigLT(
 				if gErr != nil {
 					return node.LeafEntry{}, false, false, gErr
 				}
-				consider(candRef, idx-1, k)
+				if !hasBest || compareTreeKey(k, bestKey) > 0 {
+					if len(k) > len(bestStack) {
+						return node.LeafEntry{}, false, false, node.ErrCorruptedNode
+					}
+					hasBest = true
+					bestRef = candRef
+					bestIdx = idx - 1
+					bestKey = append(bestStack[:0], k...)
+				}
 				break
 			}
 		}
@@ -220,7 +216,15 @@ func (t *Tree) seekDirtyTwigLT(
 			if gErr != nil {
 				return node.LeafEntry{}, false, false, gErr
 			}
-			consider(childRef, idx-1, k)
+			if !hasBest || compareTreeKey(k, bestKey) > 0 {
+				if len(k) > len(bestStack) {
+					return node.LeafEntry{}, false, false, node.ErrCorruptedNode
+				}
+				hasBest = true
+				bestRef = childRef
+				bestIdx = idx - 1
+				bestKey = append(bestStack[:0], k...)
+			}
 			break
 		}
 	}

@@ -593,13 +593,23 @@ func TestW10_1_COWBudgetSlowLeaseShrinkPreservesUnsampledFastPeak(t *testing.T) 
 				}
 			}()
 
-			// Pre-carve a fast shard so the upcoming 16 KiB acquisition takes the
-			// lock-free path without entering b.mu / carveNewFastShardLocked.
-			warm, err := b.AcquireExternalValue(64)
-			if err != nil {
-				t.Fatal(err)
+			// Pre-carve one fast shard in every 4-bucket probe window so the
+			// upcoming 16 KiB acquisition is guaranteed to take the lock-free
+			// path without entering b.mu / carveNewFastShardLocked regardless
+			// of which bucket cowFastShardIndex() selects.
+			b.mu.Lock()
+			for bucket := uint8(0); bucket < cowFastExtShards; bucket += 4 {
+				s, ok := b.carveNewFastShardLocked(bucket, 64)
+				if !ok {
+					b.mu.Unlock()
+					t.Fatalf("carveNewFastShardLocked(bucket=%d) failed", bucket)
+				}
+				b.mu.Unlock()
+				warm := COWExternalLease{budget: b, charge: 64, state: s.epoch, fastBucket: s.bucket, embedded: true}
+				warm.Close()
+				b.mu.Lock()
 			}
-			warm.Close()
+			b.mu.Unlock()
 
 			control := b.Stats().ControlBytes
 			// Acquire a slow lease (> fastExt.maxLease) so it sits directly in b.stats.TotalBytes.
@@ -660,17 +670,27 @@ func TestW10_1_COWBudgetIdleBatchDrainPreservesUnsampledFastPeak(t *testing.T) {
 		}
 	}()
 
-	// Pre-carve a fast shard so the upcoming 16 KiB acquisition takes the
-	// lock-free path without entering b.mu / carveNewFastShardLocked.
-	warm, err := b.AcquireExternalValue(64)
-	if err != nil {
-		t.Fatal(err)
+	// Pre-carve one fast shard in every 4-bucket probe window so the upcoming
+	// 16 KiB acquisition is guaranteed to take the lock-free path without
+	// entering b.mu / carveNewFastShardLocked regardless of which bucket
+	// cowFastShardIndex() selects.
+	b.mu.Lock()
+	for bucket := uint8(0); bucket < cowFastExtShards; bucket += 4 {
+		s, ok := b.carveNewFastShardLocked(bucket, 64)
+		if !ok {
+			b.mu.Unlock()
+			t.Fatalf("carveNewFastShardLocked(bucket=%d) failed", bucket)
+		}
+		b.mu.Unlock()
+		warm := COWExternalLease{budget: b, charge: 64, state: s.epoch, fastBucket: s.bucket, embedded: true}
+		warm.Close()
+		b.mu.Lock()
 	}
-	warm.Close()
+	b.mu.Unlock()
 
 	control := b.Stats().ControlBytes
-	// Acquire a slow batch lease (64 KiB payload) and park it into idle batch scratch.
-	const payload = 64 << 10
+	// Acquire a slow batch lease (> fastExt.maxLease) and park it into idle batch scratch.
+	payload := b.fastExt.maxLease + 4096
 	l, err := b.AcquireExternal(payload)
 	if err != nil {
 		t.Fatal(err)

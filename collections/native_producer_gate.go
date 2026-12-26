@@ -46,7 +46,7 @@ func (c *Collection) prepareNativeProducerMutationLock() (nativeProducerLock, bo
 			lock.unlock()
 			return nativeProducerLock{}, false, backenddb.ErrClosed
 		}
-		fresh, err := c.nativeJSON.db.ObserveNativeProducer()
+		fresh, err := c.nativeJSON.db.ObserveNativeProducerPressure()
 		if err != nil {
 			lock.unlock()
 			return nativeProducerLock{}, false, err

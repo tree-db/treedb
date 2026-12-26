@@ -94,9 +94,44 @@ func selectOutputTypesCacheSlot(sel *SelectStmt, metaPtr *collections.Collection
 	return int(h & (selectOutputTypesCacheSize - 1))
 }
 
+func sqlLowerEqual(a, b string) bool {
+	if len(a) == len(b) {
+		for i := 0; i < len(a); i++ {
+			ca, cb := a[i], b[i]
+			if (ca | cb) >= 0x80 {
+				return strings.ToLower(a) == strings.ToLower(b)
+			}
+			if ca == cb {
+				continue
+			}
+			if ca >= 'A' && ca <= 'Z' {
+				ca += 'a' - 'A'
+			}
+			if cb >= 'A' && cb <= 'Z' {
+				cb += 'a' - 'A'
+			}
+			if ca != cb {
+				return false
+			}
+		}
+		return true
+	}
+	for i := 0; i < len(a); i++ {
+		if a[i] >= 0x80 {
+			return strings.ToLower(a) == strings.ToLower(b)
+		}
+	}
+	for i := 0; i < len(b); i++ {
+		if b[i] >= 0x80 {
+			return strings.ToLower(a) == strings.ToLower(b)
+		}
+	}
+	return false
+}
+
 func lookupSmallRowSchemaSQLType(cols []collections.RowColumnDef, name string) string {
 	for i := len(cols) - 1; i >= 0; i-- {
-		if strings.EqualFold(cols[i].Name, name) {
+		if sqlLowerEqual(cols[i].Name, name) {
 			return canonicalRowColumnSQLType(cols[i])
 		}
 	}
@@ -243,7 +278,7 @@ func inferSelectOutputSQLTypes(col *collections.Collection, sel *SelectStmt, out
 					}
 				case 2:
 					qual := id.Parts[0]
-					if strings.EqualFold(qual, sel.From.Name) || strings.EqualFold(qual, primaryShort) || (sel.From.Alias != "" && strings.EqualFold(qual, sel.From.Alias)) {
+					if sqlLowerEqual(qual, sel.From.Name) || sqlLowerEqual(qual, primaryShort) || (sel.From.Alias != "" && sqlLowerEqual(qual, sel.From.Alias)) {
 						if st := lookupSmallRowSchemaSQLType(rowCols, id.Parts[1]); st != "" {
 							out[outIdx] = st
 							anySet = true

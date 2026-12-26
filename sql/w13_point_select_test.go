@@ -654,15 +654,16 @@ func TestW13_1_DatabaseSQLColumnsPreservedAfterCloseAndPoolReuse(t *testing.T) {
 		if err != nil {
 			t.Fatalf("OpenDirectRows #%d: %v", i, err)
 		}
-		if cols := dr.Columns(); len(cols) != 1 || cols[0] != "other_col" {
+		drCols := dr.Columns()
+		if len(drCols) != 1 || drCols[0] != "other_col" {
 			_ = dr.Close()
-			t.Fatalf("DirectRows.Columns() = %v, want [other_col]", cols)
+			t.Fatalf("DirectRows.Columns() = %v, want [other_col]", drCols)
 		}
 		if err := dr.Close(); err != nil {
 			t.Fatalf("DirectRows.Close #%d: %v", i, err)
 		}
-		if colsAfter := dr.Columns(); colsAfter != nil {
-			t.Fatalf("DirectRows.Columns() after Close = %v, want nil", colsAfter)
+		if len(drCols) != 1 || drCols[0] != "other_col" {
+			t.Fatalf("DirectRows.Columns() corrupted after Close: %q", drCols)
 		}
 	}
 
@@ -671,40 +672,44 @@ func TestW13_1_DatabaseSQLColumnsPreservedAfterCloseAndPoolReuse(t *testing.T) {
 		t.Fatalf("retained database/sql Columns() corrupted after Close()/reuse: got %q, want [balance]", retainedCols)
 	}
 
-	// Direct pooled outCols path in executeSelectInTxWithPoolEx still isolates caller mutations.
-	colA, err := mgr.OpenCollectionShared("w13_1_cols_a")
-	if err != nil {
-		t.Fatalf("OpenCollectionShared a: %v", err)
-	}
+	// DirectSession QueryDirectParams onCols saved across return and a second
+	// query on a different table/column must remain valid and uncorrupted.
 	parsedA, err := Parse(`SELECT balance FROM w13_1_cols_a WHERE id = $1`)
 	if err != nil {
 		t.Fatalf("Parse a: %v", err)
 	}
-	selA := parsedA.(*SelectStmt)
-	csA, _, relA, err := executeSelectInTxWithPoolEx(ctx, colA, mgr, sess.conn.activeTx, sess.conn.stagedTemplateJSON, selA, []ParamValue{{Val: query.Int64Value(1)}}, query.QueryOptions{}, true, true)
-	if err != nil {
-		t.Fatalf("executeSelectInTxWithPoolEx: %v", err)
+	var savedOnCols []string
+	if _, err := sess.QueryDirectParams(ctx, "", parsedA, []ParamValue{{Val: query.Int64Value(1)}}, func(cols []string) error {
+		savedOnCols = cols
+		return nil
+	}, nil); err != nil {
+		t.Fatalf("QueryDirectParams a: %v", err)
 	}
-	if len(csA.Columns) != 1 || csA.Columns[0] != "balance" {
-		if relA != nil {
-			relA()
-		}
-		t.Fatalf("csA.Columns = %v, want [balance]", csA.Columns)
+	var savedOnColsB []string
+	if _, err := sess.QueryDirectParams(ctx, "", parsedB, []ParamValue{{Val: query.Int64Value(1)}}, func(cols []string) error {
+		savedOnColsB = cols
+		return nil
+	}, nil); err != nil {
+		t.Fatalf("QueryDirectParams b: %v", err)
 	}
-	csA.Columns[0] = "MUTATED_DIRECT"
-	if relA != nil {
-		relA()
+	if len(savedOnCols) != 1 || savedOnCols[0] != "balance" {
+		t.Fatalf("saved onCols from QueryDirectParams corrupted after return + 2nd query: %q, want [balance]", savedOnCols)
 	}
-	// Verify cached shape.outCols was not mutated.
-	if shape := selA.getPKFastShape(); shape == nil || len(shape.outCols) != 1 || shape.outCols[0] != "balance" {
-		t.Fatalf("shape.outCols corrupted: %+v", shape)
+	if len(savedOnColsB) != 1 || savedOnColsB[0] != "other_col" {
+		t.Fatalf("saved onColsB = %q, want [other_col]", savedOnColsB)
 	}
 
-	// Direct non-pooled-outCols path (poolValues=true, poolOutCols=false):
-	// cs.Columns must remain independently owned and intact after rel() + pool reuse.
+	// Direct non-read-only-outCols path (poolValues=true, readOnlyOutCols=false):
+	// cs.Columns must remain independently owned and intact after rel() + pool reuse
+	// and mutating it must not corrupt cached shape.outCols.
+	colA, err := mgr.OpenCollectionShared("w13_1_cols_a")
+	if err != nil {
+		t.Fatalf("OpenCollectionShared a: %v", err)
+	}
+	selA := parsedA.(*SelectStmt)
 	csUnpooledCols, _, relUnpooledCols, err := executeSelectInTxWithPoolEx(ctx, colA, mgr, sess.conn.activeTx, sess.conn.stagedTemplateJSON, selA, []ParamValue{{Val: query.Int64Value(1)}}, query.QueryOptions{}, true, false)
 	if err != nil {
-		t.Fatalf("executeSelectInTxWithPoolEx(poolOutCols=false): %v", err)
+		t.Fatalf("executeSelectInTxWithPoolEx(readOnlyOutCols=false): %v", err)
 	}
 	savedUnpooledCols := csUnpooledCols.Columns
 	if relUnpooledCols != nil {
@@ -723,7 +728,43 @@ func TestW13_1_DatabaseSQLColumnsPreservedAfterCloseAndPoolReuse(t *testing.T) {
 		relReuse()
 	}
 	if len(savedUnpooledCols) != 1 || savedUnpooledCols[0] != "balance" {
-		t.Fatalf("executeSelectInTxWithPoolEx(poolOutCols=false) Columns corrupted after rel()+reuse: %q", savedUnpooledCols)
+		t.Fatalf("executeSelectInTxWithPoolEx(readOnlyOutCols=false) Columns corrupted after rel()+reuse: %q", savedUnpooledCols)
+	}
+	savedUnpooledCols[0] = "MUTATED_UNPOOLED"
+	if shape := selA.getPKFastShape(); shape == nil || len(shape.outCols) != 1 || shape.outCols[0] != "balance" {
+		t.Fatalf("shape.outCols corrupted: %+v", shape)
+	}
+}
+
+func TestW13_1_InferSelectOutputSQLTypes_SmallSchemaUnicodeToLowerParity(t *testing.T) {
+	ctx := context.Background()
+	sqlDB, mgr, cleanup := w13_1_openDB(t)
+	defer cleanup()
+
+	// "s" (ASCII) and "ſ" (U+017F, Latin small letter long s) compare equal under
+	// strings.EqualFold but distinct under strings.ToLower. Small RowSchema linear
+	// scan must match strings.ToLower semantics identically to the map path.
+	if _, err := sqlDB.ExecContext(ctx, `CREATE TABLE w13_1_unicode_cols (id BIGINT PRIMARY KEY, "s" BIGINT, "ſ" TEXT) ENGINE = row`); err != nil {
+		t.Fatalf("CREATE TABLE: %v", err)
+	}
+	col, err := mgr.OpenCollectionShared("w13_1_unicode_cols")
+	if err != nil {
+		t.Fatalf("OpenCollectionShared: %v", err)
+	}
+
+	parsed, err := Parse(`SELECT "s", "ſ" FROM w13_1_unicode_cols WHERE id = $1`)
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	sel := parsed.(*SelectStmt)
+	got := inferSelectOutputSQLTypes(col, sel, []string{"s", "ſ"})
+	if len(got) != 2 || got[0] != "BIGINT" || got[1] != "TEXT" {
+		t.Fatalf("inferSelectOutputSQLTypes([s, ſ]) = %v, want [BIGINT TEXT]", got)
+	}
+
+	gotCol := inferCollectionOutputSQLTypes(col, []string{"s", "ſ", "S"})
+	if len(gotCol) != 3 || gotCol[0] != "BIGINT" || gotCol[1] != "TEXT" || gotCol[2] != "BIGINT" {
+		t.Fatalf("inferCollectionOutputSQLTypes([s, ſ, S]) = %v, want [BIGINT TEXT BIGINT]", gotCol)
 	}
 }
 

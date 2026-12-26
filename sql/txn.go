@@ -6706,14 +6706,13 @@ func (p *pooledStmtRowLockTracker) commit() {
 }
 
 type txPointSelectResult struct {
-	cs         CompiledSelect
-	res        query.QueryResult
-	row        [1]query.Row
-	vals       [txPointSelectMaxPooledCols]query.Value
-	outColsBuf [txPointSelectMaxPooledCols]string
-	idBuf      [txPointSelectMaxPooledIDLen]byte
-	released   atomic.Bool
-	releaseFn  func()
+	cs        CompiledSelect
+	res       query.QueryResult
+	row       [1]query.Row
+	vals      [txPointSelectMaxPooledCols]query.Value
+	idBuf     [txPointSelectMaxPooledIDLen]byte
+	released  atomic.Bool
+	releaseFn func()
 }
 
 var txPointSelectResultPool sync.Pool
@@ -6737,7 +6736,6 @@ func (r *txPointSelectResult) release() {
 	r.res = query.QueryResult{}
 	r.row[0] = query.Row{}
 	clear(r.vals[:])
-	clear(r.outColsBuf[:])
 	txPointSelectResultPool.Put(r)
 }
 
@@ -7045,9 +7043,10 @@ func executeSelectInTxWithPool(
 }
 
 // executeSelectInTxWithPoolEx is like executeSelectInTxWithPool, and when
-// poolOutCols is also true (strictly for verified single-owner callers like
-// DirectSession that never expose Columns() past Close()), backs
-// CompiledSelect.Columns / QueryResult.Columns with pooled inline storage.
+// readOnlyOutCols is also true (strictly for verified read-only callers like
+// DirectSession that never mutate Columns() in place), returns immutable cached
+// shape.outCols directly without cloning (so saved column slices remain valid
+// even after Close() and pool reuse).
 func executeSelectInTxWithPoolEx(
 	ctx context.Context,
 	col *collections.Collection,
@@ -7058,7 +7057,7 @@ func executeSelectInTxWithPoolEx(
 	params []ParamValue,
 	opts query.QueryOptions,
 	poolValues bool,
-	poolOutCols bool,
+	readOnlyOutCols bool,
 ) (*CompiledSelect, *query.QueryResult, func(), error) {
 	if err := ctx.Err(); err != nil {
 		return nil, nil, nil, err
@@ -7067,7 +7066,7 @@ func executeSelectInTxWithPoolEx(
 	if err != nil {
 		return nil, nil, nil, err
 	}
-	if cs, res, releaseFn, handled, derr := tryExecuteDirectPKPointSelectInTx(ctx, col, mgr, tx, txMeta, stagedTemplateJSON, sel, params, opts, poolValues, poolOutCols); handled {
+	if cs, res, releaseFn, handled, derr := tryExecuteDirectPKPointSelectInTx(ctx, col, mgr, tx, txMeta, stagedTemplateJSON, sel, params, opts, poolValues, readOnlyOutCols); handled {
 		if derr != nil || res == nil || len(res.Rows) == 0 {
 			if releaseFn != nil {
 				releaseFn()
@@ -7175,7 +7174,7 @@ func tryExecuteDirectPKPointSelectInTx(
 	params []ParamValue,
 	opts query.QueryOptions,
 	poolValues bool,
-	poolOutCols bool,
+	readOnlyOutCols bool,
 ) (*CompiledSelect, *query.QueryResult, func(), bool, error) {
 	if sel == nil || sel.Explain || sel.HasExtended || sel.Distinct ||
 		len(sel.With) > 0 || len(sel.Values) > 0 ||
@@ -7258,6 +7257,7 @@ func tryExecuteDirectPKPointSelectInTx(
 		pointID        []byte
 		outColsSrc     []string
 		outColsOwned   bool
+		outColsHeapRO  bool
 		outColsStack   [txPointSelectMaxPooledCols]string
 		nonIDCols      []string
 		nonIDColsStack [8]string
@@ -7315,6 +7315,7 @@ func tryExecuteDirectPKPointSelectInTx(
 		}
 		pointID = enc
 		outColsSrc = shape.outCols
+		outColsHeapRO = true
 		nonIDCols = shape.colNames
 	} else {
 		// Secondary direct branch: handles _id projections and/or WHERE _id = <lit|param>.
@@ -7564,9 +7565,8 @@ func tryExecuteDirectPKPointSelectInTx(
 		pr = getTxPointSelectResult()
 		idSlice = pr.idBuf[:len(pointID)]
 		copy(idSlice, pointID)
-		if poolOutCols {
-			outCols = pr.outColsBuf[:nSel]
-			copy(outCols, outColsSrc)
+		if readOnlyOutCols && outColsHeapRO {
+			outCols = outColsSrc
 		} else {
 			outCols = cloneDirectPKOutCols(outColsSrc, outColsOwned)
 		}
@@ -7577,7 +7577,11 @@ func tryExecuteDirectPKPointSelectInTx(
 	} else {
 		idSlice = make([]byte, len(pointID))
 		copy(idSlice, pointID)
-		outCols = cloneDirectPKOutCols(outColsSrc, outColsOwned)
+		if readOnlyOutCols && outColsHeapRO {
+			outCols = outColsSrc
+		} else {
+			outCols = cloneDirectPKOutCols(outColsSrc, outColsOwned)
+		}
 		rowVals = make([]query.Value, nSel)
 		cs = &CompiledSelect{}
 		res = &query.QueryResult{}

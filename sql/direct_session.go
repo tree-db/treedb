@@ -387,6 +387,8 @@ func (s *DirectSession) openDriverRowsCore(ctx context.Context, queryStr string,
 // QueryDirect executes a row-returning SQL statement and streams each row as
 // typed []query.Value directly into onRow without database/sql driver.Value
 // boxing on hot row implementations (*queryRows, *memTableRows, *streamedRows).
+// The cols slice passed to onCols is read-only and must not be mutated in place
+// (it remains valid to read after QueryDirect returns).
 // The slice passed to onRow (and any borrowed Bytes inside its values) is valid
 // only for the duration of the callback and must not be mutated.
 // The underlying driver.Rows is always closed before QueryDirect returns.
@@ -408,7 +410,9 @@ func (s *DirectSession) QueryDirect(
 // QueryDirectParams executes a row-returning SQL statement using pre-typed
 // []ParamValue parameters without driver.NamedValue boxing and streams rows
 // into onRow. When preParsed is nil and params is empty, general literal
-// auto-parameterization is attempted.
+// auto-parameterization is attempted. The cols slice passed to onCols is
+// read-only and must not be mutated in place (it remains valid to read after
+// QueryDirectParams returns).
 func (s *DirectSession) QueryDirectParams(
 	ctx context.Context,
 	queryStr string,
@@ -577,8 +581,8 @@ func (s *DirectSession) OpenDirectRows(ctx context.Context, queryStr string, pre
 	}, nil
 }
 
-// Columns returns the result column names. The returned slice is valid until
-// Close is called.
+// Columns returns the result column names. The returned slice is read-only and
+// must not be mutated in place.
 func (r *DirectRows) Columns() []string {
 	if r == nil {
 		return nil
@@ -649,7 +653,6 @@ func (r *DirectRows) Close() error {
 		err = r.rows.Close()
 		r.rows = nil
 	}
-	r.cols = nil
 	clear(r.dvScratch)
 	r.dvScratch = nil
 	return err

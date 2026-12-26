@@ -663,6 +663,11 @@ func cloneTxOptions(opts *stdsql.TxOptions) *stdsql.TxOptions {
 	return &cp
 }
 
+func (c *connHandler) setTxOpts(opts stdsql.TxOptions) {
+	c.txOptsStorage = opts
+	c.txOpts = &c.txOptsStorage
+}
+
 type reusableCancelSlot struct {
 	parent   context.Context
 	ctx      context.Context
@@ -682,6 +687,7 @@ type connHandler struct {
 	directImplicit    bool
 	tx                *stdsql.Tx
 	txOpts            *stdsql.TxOptions
+	txOptsStorage     stdsql.TxOptions
 	implicitTx        *stdsql.Tx
 	implicitIsolation stdsql.IsolationLevel
 	implicitAdvExit   func()
@@ -2769,24 +2775,39 @@ func parseBeginTxOptions(toks []tdbsql.Token) (*stdsql.TxOptions, error) {
 	return parseTxOptionsInto(nil, toks)
 }
 
+func parseBeginTxOptionsValue(toks []tdbsql.Token) (stdsql.TxOptions, error) {
+	return parseTxOptionsValue(nil, toks)
+}
+
 func parseTxOptionsInto(base *stdsql.TxOptions, toks []tdbsql.Token) (*stdsql.TxOptions, error) {
-	opts := cloneTxOptions(base)
+	opts, err := parseTxOptionsValue(base, toks)
+	if err != nil {
+		return nil, err
+	}
+	return &opts, nil
+}
+
+func parseTxOptionsValue(base *stdsql.TxOptions, toks []tdbsql.Token) (stdsql.TxOptions, error) {
+	var opts stdsql.TxOptions
+	if base != nil {
+		opts = *base
+	}
 	i := 0
 	for i < len(toks) {
 		if i > 0 && toks[i].Kind == tdbsql.TokComma {
 			i++
 			if i >= len(toks) || toks[i].Kind == tdbsql.TokComma {
-				return nil, &PGError{Code: SQLStateSyntaxError, Message: "syntax error in transaction options"}
+				return stdsql.TxOptions{}, &PGError{Code: SQLStateSyntaxError, Message: "syntax error in transaction options"}
 			}
 		} else if i == 0 && toks[i].Kind == tdbsql.TokComma {
-			return nil, &PGError{Code: SQLStateSyntaxError, Message: "syntax error in transaction options"}
+			return stdsql.TxOptions{}, &PGError{Code: SQLStateSyntaxError, Message: "syntax error in transaction options"}
 		}
 
 		kw := strings.ToUpper(toks[i].Raw)
 		switch kw {
 		case "READ":
 			if i+1 >= len(toks) {
-				return nil, &PGError{Code: SQLStateSyntaxError, Message: "incomplete READ transaction mode"}
+				return stdsql.TxOptions{}, &PGError{Code: SQLStateSyntaxError, Message: "incomplete READ transaction mode"}
 			}
 			next := strings.ToUpper(toks[i+1].Raw)
 			switch next {
@@ -2795,13 +2816,13 @@ func parseTxOptionsInto(base *stdsql.TxOptions, toks []tdbsql.Token) (*stdsql.Tx
 			case "WRITE":
 				opts.ReadOnly = false
 			default:
-				return nil, &PGError{Code: SQLStateSyntaxError, Message: fmt.Sprintf("invalid READ transaction mode %q", toks[i+1].Raw)}
+				return stdsql.TxOptions{}, &PGError{Code: SQLStateSyntaxError, Message: fmt.Sprintf("invalid READ transaction mode %q", toks[i+1].Raw)}
 			}
 			i += 2
 
 		case "ISOLATION":
 			if i+2 >= len(toks) || !strings.EqualFold(toks[i+1].Raw, "LEVEL") {
-				return nil, &PGError{Code: SQLStateSyntaxError, Message: "expected ISOLATION LEVEL <level>"}
+				return stdsql.TxOptions{}, &PGError{Code: SQLStateSyntaxError, Message: "expected ISOLATION LEVEL <level>"}
 			}
 			lvl1 := strings.ToUpper(toks[i+2].Raw)
 			switch lvl1 {
@@ -2810,13 +2831,13 @@ func parseTxOptionsInto(base *stdsql.TxOptions, toks []tdbsql.Token) (*stdsql.Tx
 				i += 3
 			case "REPEATABLE":
 				if i+3 >= len(toks) || !strings.EqualFold(toks[i+3].Raw, "READ") {
-					return nil, &PGError{Code: SQLStateSyntaxError, Message: "expected REPEATABLE READ"}
+					return stdsql.TxOptions{}, &PGError{Code: SQLStateSyntaxError, Message: "expected REPEATABLE READ"}
 				}
 				opts.Isolation = stdsql.LevelSnapshot
 				i += 4
 			case "READ":
 				if i+3 >= len(toks) {
-					return nil, &PGError{Code: SQLStateSyntaxError, Message: "incomplete READ isolation level"}
+					return stdsql.TxOptions{}, &PGError{Code: SQLStateSyntaxError, Message: "incomplete READ isolation level"}
 				}
 				lvl2 := strings.ToUpper(toks[i+3].Raw)
 				switch lvl2 {
@@ -2825,24 +2846,24 @@ func parseTxOptionsInto(base *stdsql.TxOptions, toks []tdbsql.Token) (*stdsql.Tx
 				case "UNCOMMITTED":
 					opts.Isolation = stdsql.LevelReadUncommitted
 				default:
-					return nil, &PGError{Code: SQLStateSyntaxError, Message: fmt.Sprintf("invalid isolation level READ %q", toks[i+3].Raw)}
+					return stdsql.TxOptions{}, &PGError{Code: SQLStateSyntaxError, Message: fmt.Sprintf("invalid isolation level READ %q", toks[i+3].Raw)}
 				}
 				i += 4
 			default:
-				return nil, fmt.Errorf("%w: unsupported isolation level %q", tdbsql.ErrTransactionsUnsupported, toks[i+2].Raw)
+				return stdsql.TxOptions{}, fmt.Errorf("%w: unsupported isolation level %q", tdbsql.ErrTransactionsUnsupported, toks[i+2].Raw)
 			}
 
 		case "DEFERRABLE":
-			return nil, fmt.Errorf("%w: DEFERRABLE transaction mode is not supported", tdbsql.ErrTransactionsUnsupported)
+			return stdsql.TxOptions{}, fmt.Errorf("%w: DEFERRABLE transaction mode is not supported", tdbsql.ErrTransactionsUnsupported)
 
 		case "NOT":
 			if i+1 < len(toks) && strings.EqualFold(toks[i+1].Raw, "DEFERRABLE") {
-				return nil, fmt.Errorf("%w: NOT DEFERRABLE transaction mode is not supported", tdbsql.ErrTransactionsUnsupported)
+				return stdsql.TxOptions{}, fmt.Errorf("%w: NOT DEFERRABLE transaction mode is not supported", tdbsql.ErrTransactionsUnsupported)
 			}
-			return nil, fmt.Errorf("%w: unsupported transaction mode %q", tdbsql.ErrTransactionsUnsupported, toks[i].Raw)
+			return stdsql.TxOptions{}, fmt.Errorf("%w: unsupported transaction mode %q", tdbsql.ErrTransactionsUnsupported, toks[i].Raw)
 
 		default:
-			return nil, fmt.Errorf("%w: unsupported transaction mode %q", tdbsql.ErrTransactionsUnsupported, toks[i].Raw)
+			return stdsql.TxOptions{}, fmt.Errorf("%w: unsupported transaction mode %q", tdbsql.ErrTransactionsUnsupported, toks[i].Raw)
 		}
 	}
 	return opts, nil
@@ -2900,6 +2921,213 @@ func parseRollbackToSavepoint(toks []tdbsql.Token) (name string, isRollbackTo bo
 	return name, true, nil
 }
 
+// matchPlainTxnControlKeyword reports whether rest (the slice starting at the
+// first SQL keyword from firstKeywordUpperAndRest) is a plain single-keyword
+// ASCII transaction control statement (BEGIN, COMMIT, END, ROLLBACK, or ABORT)
+// followed only by optional SQL lexer whitespace and at most one trailing
+// semicolon. Any extra token, option clause, comment (-- or /*), second
+// semicolon, or non-lexer whitespace returns ("", false) so the caller falls
+// through to tokenizeSQL.
+func matchPlainTxnControlKeyword(rest string) (string, bool) {
+	n := len(rest)
+	i := 0
+	for i < n && isSQLIdentContinue(rest[i]) {
+		i++
+	}
+	var cmd string
+	switch i {
+	case 3:
+		if equalFoldASCII(rest[:3], "END") {
+			cmd = "END"
+		}
+	case 5:
+		if equalFoldASCII(rest[:5], "BEGIN") {
+			cmd = "BEGIN"
+		} else if equalFoldASCII(rest[:5], "ABORT") {
+			cmd = "ABORT"
+		}
+	case 6:
+		if equalFoldASCII(rest[:6], "COMMIT") {
+			cmd = "COMMIT"
+		}
+	case 8:
+		if equalFoldASCII(rest[:8], "ROLLBACK") {
+			cmd = "ROLLBACK"
+		}
+	}
+	if cmd == "" {
+		return "", false
+	}
+	seenSemi := false
+	for ; i < n; i++ {
+		c := rest[i]
+		if c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' {
+			continue
+		}
+		if c == ';' && !seenSemi {
+			seenSemi = true
+			continue
+		}
+		return "", false
+	}
+	return cmd, true
+}
+
+func (c *connHandler) handleBeginTxn(txOpts stdsql.TxOptions) (bool, error) {
+	if c.txState == 'E' {
+		return true, ErrInFailedTxn
+	}
+	if c.txState == 'T' {
+		// PG allows nested BEGIN as a no-op warning.
+		return true, c.wc.writeCommandComplete("BEGIN")
+	}
+	if c.hasImplicitTx() {
+		// Per PG extended-query pipeline semantics, BEGIN after a pipelined
+		// statement before Sync promotes the existing implicit transaction into
+		// an explicit transaction rather than committing it early.
+		if txOpts.ReadOnly || (txOpts.Isolation != stdsql.LevelDefault && txOpts.Isolation != c.implicitIsolation) {
+			return true, &PGError{
+				Code:    SQLStateFeatureNotSupported,
+				Message: "cannot promote active pipelined transaction with incompatible BEGIN options",
+			}
+		}
+		txOpts.Isolation = c.implicitIsolation
+		if c.directImplicit {
+			c.directTx = true
+			c.directImplicit = false
+		} else {
+			c.tx = c.implicitTx
+			c.implicitTx = nil
+		}
+		c.releaseImplicitAdvScope()
+		c.setTxOpts(txOpts)
+		c.txHasExecutedQuery = true
+		c.txState = 'T'
+		return true, c.wc.writeCommandComplete("BEGIN")
+	}
+	if !c.hasSQLConn() {
+		return true, &PGError{Code: SQLStateInternalError, Message: "no SQL connection"}
+	}
+	// Pass the server/connection-lifetime context to BeginTx (not the per-query ctx,
+	// because database/sql cancels the entire transaction if BeginTx's ctx is canceled).
+	if txOpts.Isolation == stdsql.LevelDefault {
+		txOpts.Isolation = c.defaultIsolation()
+	}
+	if err := c.beginActiveExplicitTx(&txOpts); err != nil {
+		return true, err
+	}
+	hadXactAdv := c.hasXactAdvisoryLocks()
+	c.releaseImplicitAdvScope()
+	c.setTxOpts(txOpts)
+	c.txHasExecutedQuery = hadXactAdv
+	c.txState = 'T'
+	return true, c.wc.writeCommandComplete("BEGIN")
+}
+
+func (c *connHandler) handleCommitTxn(chain bool) (bool, error) {
+	if chain && c.txState == 'I' {
+		return true, &PGError{
+			Code:    SQLStateNoActiveSQLTransaction,
+			Message: "COMMIT AND CHAIN can only be used in transaction blocks",
+		}
+	}
+	var chainOpts stdsql.TxOptions
+	if chain {
+		chainOpts = c.chainOptionsActiveValue()
+	}
+	c.closeAllPortals()
+	c.savepointNames = nil
+	c.txOpts = nil
+	c.txHasExecutedQuery = false
+	if c.txState == 'E' {
+		c.txAbortedByDeadlock = false
+		// Per PG spec, COMMIT in a failed transaction rolls back and returns ROLLBACK tag.
+		_ = c.rollbackActiveExplicitTx()
+		c.rollbackImplicitTx()
+		c.finishIsolation(false)
+		if chain {
+			if !c.hasSQLConn() {
+				c.txState = 'I'
+				return true, &PGError{Code: SQLStateInternalError, Message: "no SQL connection"}
+			}
+			if beginErr := c.beginActiveExplicitTx(&chainOpts); beginErr != nil {
+				c.txState = 'I'
+				return true, beginErr
+			}
+			c.setTxOpts(chainOpts)
+			c.txState = 'T'
+			return true, c.wc.writeCommandComplete("ROLLBACK")
+		}
+		c.txState = 'I'
+		return true, c.wc.writeCommandComplete("ROLLBACK")
+	}
+	if c.txState == 'I' || !c.hasExplicitTx() {
+		if err := c.commitImplicitTx(); err != nil {
+			return true, err
+		}
+		return true, c.wc.writeCommandComplete("COMMIT")
+	}
+	commitErr := c.commitActiveExplicitTx()
+	c.finishIsolation(commitErr == nil)
+	if commitErr != nil {
+		c.restoreLocalSessionAll()
+		c.txState = 'I'
+		return true, commitErr
+	}
+	c.restoreLocalSessionOnCommit()
+	if chain {
+		if !c.hasSQLConn() {
+			c.txState = 'I'
+			return true, &PGError{Code: SQLStateInternalError, Message: "no SQL connection"}
+		}
+		if beginErr := c.beginActiveExplicitTx(&chainOpts); beginErr != nil {
+			c.txState = 'I'
+			return true, beginErr
+		}
+		c.setTxOpts(chainOpts)
+		c.txState = 'T'
+		return true, c.wc.writeCommandComplete("COMMIT")
+	}
+	c.txState = 'I'
+	return true, c.wc.writeCommandComplete("COMMIT")
+}
+
+func (c *connHandler) handleRollbackTxn(chain bool) (bool, error) {
+	if chain && c.txState == 'I' {
+		return true, &PGError{
+			Code:    SQLStateNoActiveSQLTransaction,
+			Message: "ROLLBACK AND CHAIN can only be used in transaction blocks",
+		}
+	}
+	var chainOpts stdsql.TxOptions
+	if chain {
+		chainOpts = c.chainOptionsActiveValue()
+	}
+	c.closeAllPortals()
+	c.savepointNames = nil
+	c.txOpts = nil
+	c.txHasExecutedQuery = false
+	c.txAbortedByDeadlock = false
+	_ = c.rollbackActiveExplicitTx()
+	c.rollbackImplicitTx()
+	c.finishIsolation(false)
+	if chain {
+		if !c.hasSQLConn() {
+			c.txState = 'I'
+			return true, &PGError{Code: SQLStateInternalError, Message: "no SQL connection"}
+		}
+		if beginErr := c.beginActiveExplicitTx(&chainOpts); beginErr != nil {
+			c.txState = 'I'
+			return true, beginErr
+		}
+		c.setTxOpts(chainOpts)
+		c.txState = 'T'
+		return true, c.wc.writeCommandComplete("ROLLBACK")
+	}
+	c.txState = 'I'
+	return true, c.wc.writeCommandComplete("ROLLBACK")
+}
+
 func (c *connHandler) tryHandleTxnControl(ctx context.Context, s string) (bool, error) {
 	if hasMultipleStatements(s) {
 		return true, errMultiStatement
@@ -2907,6 +3135,16 @@ func (c *connHandler) tryHandleTxnControl(ctx context.Context, s string) (bool, 
 	kw, rest := firstKeywordUpperAndRest(s)
 	if !isTxnControlKeyword(kw, rest) {
 		return false, nil
+	}
+	if cmd, ok := matchPlainTxnControlKeyword(rest); ok {
+		switch cmd {
+		case "BEGIN":
+			return c.handleBeginTxn(stdsql.TxOptions{})
+		case "COMMIT", "END":
+			return c.handleCommitTxn(false)
+		case "ROLLBACK", "ABORT":
+			return c.handleRollbackTxn(false)
+		}
 	}
 	toks, err := tokenizeSQL(rest)
 	if err != nil {
@@ -2930,126 +3168,18 @@ func (c *connHandler) tryHandleTxnControl(ctx context.Context, s string) (bool, 
 		if c.txState == 'E' {
 			return true, ErrInFailedTxn
 		}
-		txOpts, err := parseBeginTxOptions(toks[optStart:])
+		txOpts, err := parseBeginTxOptionsValue(toks[optStart:])
 		if err != nil {
 			return true, err
 		}
-		if c.txState == 'T' {
-			// PG allows nested BEGIN as a no-op warning.
-			return true, c.wc.writeCommandComplete("BEGIN")
-		}
-		if c.hasImplicitTx() {
-			// Per PG extended-query pipeline semantics, BEGIN after a pipelined
-			// statement before Sync promotes the existing implicit transaction into
-			// an explicit transaction rather than committing it early.
-			if txOpts.ReadOnly || (txOpts.Isolation != stdsql.LevelDefault && txOpts.Isolation != c.implicitIsolation) {
-				return true, &PGError{
-					Code:    SQLStateFeatureNotSupported,
-					Message: "cannot promote active pipelined transaction with incompatible BEGIN options",
-				}
-			}
-			txOpts.Isolation = c.implicitIsolation
-			if c.directImplicit {
-				c.directTx = true
-				c.directImplicit = false
-			} else {
-				c.tx = c.implicitTx
-				c.implicitTx = nil
-			}
-			c.releaseImplicitAdvScope()
-			c.txOpts = cloneTxOptions(txOpts)
-			c.txHasExecutedQuery = true
-			c.txState = 'T'
-			return true, c.wc.writeCommandComplete("BEGIN")
-		}
-		if !c.hasSQLConn() {
-			return true, &PGError{Code: SQLStateInternalError, Message: "no SQL connection"}
-		}
-		// Pass the server/connection-lifetime context to BeginTx (not the per-query ctx,
-		// because database/sql cancels the entire transaction if BeginTx's ctx is canceled).
-		if txOpts.Isolation == stdsql.LevelDefault {
-			txOpts.Isolation = c.defaultIsolation()
-		}
-		if err := c.beginActiveExplicitTx(txOpts); err != nil {
-			return true, err
-		}
-		hadXactAdv := c.hasXactAdvisoryLocks()
-		c.releaseImplicitAdvScope()
-		c.txOpts = cloneTxOptions(txOpts)
-		c.txHasExecutedQuery = hadXactAdv
-		c.txState = 'T'
-		return true, c.wc.writeCommandComplete("BEGIN")
+		return c.handleBeginTxn(txOpts)
 
 	case "COMMIT", "END":
 		chain, err := parseEndTxOptions(toks[1:])
 		if err != nil {
 			return true, err
 		}
-		if chain && c.txState == 'I' {
-			return true, &PGError{
-				Code:    SQLStateNoActiveSQLTransaction,
-				Message: "COMMIT AND CHAIN can only be used in transaction blocks",
-			}
-		}
-		var chainOpts *stdsql.TxOptions
-		if chain {
-			chainOpts = c.chainOptionsActive()
-		}
-		c.closeAllPortals()
-		c.savepointNames = nil
-		c.txOpts = nil
-		c.txHasExecutedQuery = false
-		if c.txState == 'E' {
-			c.txAbortedByDeadlock = false
-			// Per PG spec, COMMIT in a failed transaction rolls back and returns ROLLBACK tag.
-			_ = c.rollbackActiveExplicitTx()
-			c.rollbackImplicitTx()
-			c.finishIsolation(false)
-			if chain {
-				if !c.hasSQLConn() {
-					c.txState = 'I'
-					return true, &PGError{Code: SQLStateInternalError, Message: "no SQL connection"}
-				}
-				if beginErr := c.beginActiveExplicitTx(chainOpts); beginErr != nil {
-					c.txState = 'I'
-					return true, beginErr
-				}
-				c.txOpts = cloneTxOptions(chainOpts)
-				c.txState = 'T'
-				return true, c.wc.writeCommandComplete("ROLLBACK")
-			}
-			c.txState = 'I'
-			return true, c.wc.writeCommandComplete("ROLLBACK")
-		}
-		if c.txState == 'I' || !c.hasExplicitTx() {
-			if err := c.commitImplicitTx(); err != nil {
-				return true, err
-			}
-			return true, c.wc.writeCommandComplete("COMMIT")
-		}
-		commitErr := c.commitActiveExplicitTx()
-		c.finishIsolation(commitErr == nil)
-		if commitErr != nil {
-			c.restoreLocalSessionAll()
-			c.txState = 'I'
-			return true, commitErr
-		}
-		c.restoreLocalSessionOnCommit()
-		if chain {
-			if !c.hasSQLConn() {
-				c.txState = 'I'
-				return true, &PGError{Code: SQLStateInternalError, Message: "no SQL connection"}
-			}
-			if beginErr := c.beginActiveExplicitTx(chainOpts); beginErr != nil {
-				c.txState = 'I'
-				return true, beginErr
-			}
-			c.txOpts = cloneTxOptions(chainOpts)
-			c.txState = 'T'
-			return true, c.wc.writeCommandComplete("COMMIT")
-		}
-		c.txState = 'I'
-		return true, c.wc.writeCommandComplete("COMMIT")
+		return c.handleCommitTxn(chain)
 
 	case "ROLLBACK", "ABORT":
 		if cmd == "ROLLBACK" {
@@ -3093,39 +3223,7 @@ func (c *connHandler) tryHandleTxnControl(ctx context.Context, s string) (bool, 
 		if err != nil {
 			return true, err
 		}
-		if chain && c.txState == 'I' {
-			return true, &PGError{
-				Code:    SQLStateNoActiveSQLTransaction,
-				Message: "ROLLBACK AND CHAIN can only be used in transaction blocks",
-			}
-		}
-		var chainOpts *stdsql.TxOptions
-		if chain {
-			chainOpts = c.chainOptionsActive()
-		}
-		c.closeAllPortals()
-		c.savepointNames = nil
-		c.txOpts = nil
-		c.txHasExecutedQuery = false
-		c.txAbortedByDeadlock = false
-		_ = c.rollbackActiveExplicitTx()
-		c.rollbackImplicitTx()
-		c.finishIsolation(false)
-		if chain {
-			if !c.hasSQLConn() {
-				c.txState = 'I'
-				return true, &PGError{Code: SQLStateInternalError, Message: "no SQL connection"}
-			}
-			if beginErr := c.beginActiveExplicitTx(chainOpts); beginErr != nil {
-				c.txState = 'I'
-				return true, beginErr
-			}
-			c.txOpts = cloneTxOptions(chainOpts)
-			c.txState = 'T'
-			return true, c.wc.writeCommandComplete("ROLLBACK")
-		}
-		c.txState = 'I'
-		return true, c.wc.writeCommandComplete("ROLLBACK")
+		return c.handleRollbackTxn(chain)
 
 	case "SET":
 		if len(toks) < 2 || toks[1].Kind == tdbsql.TokQuotedIdent || !strings.EqualFold(toks[1].Raw, "TRANSACTION") {
@@ -3137,11 +3235,11 @@ func (c *connHandler) tryHandleTxnControl(ctx context.Context, s string) (bool, 
 		if len(toks) == 2 {
 			return true, &PGError{Code: SQLStateSyntaxError, Message: "syntax error at end of SET TRANSACTION"}
 		}
-		mergedOpts, err := parseTxOptionsInto(c.txOpts, toks[2:])
+		mergedOpts, err := parseTxOptionsValue(c.txOpts, toks[2:])
 		if err != nil {
 			return true, err
 		}
-		return true, c.setCurrentOptionsActive(mergedOpts, "SET")
+		return true, c.setCurrentOptionsActive(&mergedOpts, "SET")
 
 	case "SAVEPOINT":
 		if c.txState == 'E' {
@@ -3667,7 +3765,7 @@ func (c *connHandler) lookupSessionParam(param string) (string, bool) {
 		return isolationName(c.defaultIsolation()), true
 	}
 	if strings.EqualFold(param, "transaction_isolation") {
-		return isolationName(c.chainOptionsActive().Isolation), true
+		return isolationName(c.chainOptionsActiveValue().Isolation), true
 	}
 	if strings.EqualFold(param, "transaction_read_only") {
 		if c.hasExplicitTx() && c.txOpts != nil && c.txOpts.ReadOnly {

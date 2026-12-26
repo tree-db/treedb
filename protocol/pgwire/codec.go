@@ -912,10 +912,21 @@ func (wc *wireConn) writeBackendKeyData(pid, secret int32) error {
 	return wc.writeMsg(respBackendKeyData, body[:])
 }
 
+var readyForQueryStateBytes = [3]byte{'I', 'T', 'E'}
+
 func (wc *wireConn) writeReadyForQuery(state byte) error {
-	var body [1]byte
-	body[0] = state
-	return wc.writeMsg(respReadyForQuery, body[:])
+	switch state {
+	case 'I':
+		return wc.writeMsg(respReadyForQuery, readyForQueryStateBytes[0:1])
+	case 'T':
+		return wc.writeMsg(respReadyForQuery, readyForQueryStateBytes[1:2])
+	case 'E':
+		return wc.writeMsg(respReadyForQuery, readyForQueryStateBytes[2:3])
+	default:
+		b := append(wc.writeBuf[:0], state)
+		wc.writeBuf = b
+		return wc.writeMsg(respReadyForQuery, b)
+	}
 }
 
 func (wc *wireConn) writeErrorResponse(code, msg string) error {

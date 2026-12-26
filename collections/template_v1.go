@@ -436,7 +436,11 @@ func prepareTemplateV1InsertDocumentsWithOptions(documents [][]byte, fallback te
 	} else if scratch == nil && len(documents) <= len(inlineHashDocumentOffsets) {
 		hashDocumentOffsets = inlineHashDocumentOffsets[:len(documents)]
 	} else {
-		heapHashDocumentOffsets = make([]int, len(documents))
+		offsetCap := len(documents)
+		if scratch != nil && offsetCap < 4 {
+			offsetCap = 4
+		}
+		heapHashDocumentOffsets = make([]int, len(documents), offsetCap)
 		if scratch != nil {
 			scratch.templateHashOffsets = heapHashDocumentOffsets
 		}
@@ -470,8 +474,15 @@ func prepareTemplateV1InsertDocumentsWithOptions(documents [][]byte, fallback te
 	var prepared [][]byte
 	if scratch != nil && cap(scratch.templatePrepared) >= len(documents) {
 		prepared = scratch.templatePrepared[:len(documents)]
+		if len(prepared) > len(scratch.templatePrepared) {
+			scratch.templatePrepared = prepared
+		}
 	} else {
-		prepared = make([][]byte, len(documents))
+		preparedCap := len(documents)
+		if scratch != nil && preparedCap < 4 {
+			preparedCap = 4
+		}
+		prepared = make([][]byte, len(documents), preparedCap)
 		if scratch != nil {
 			scratch.templatePrepared = prepared
 		}

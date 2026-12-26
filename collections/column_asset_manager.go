@@ -3234,6 +3234,7 @@ func (a *columnPhysicalAssetSegmentAppender) rollbackStableAppend() (bool, error
 			return false, errors.Join(err, ErrRecoveryRequired)
 		}
 		a.stableRollbackTruncated = true
+		_ = globalColumnAssetMmapPool.InvalidateSegment(a.assetPath)
 	}
 	if !a.stableRollbackContentSync {
 		if err := syncStableColumnAssetForRollback(a.file); err != nil {
@@ -3256,6 +3257,7 @@ func (a *columnPhysicalAssetSegmentAppender) rollbackStableAppend() (bool, error
 		}
 		a.stableRollbackUnlinked = true
 		clearColumnAssetSegmentDirSyncKnown(a.assetPath)
+		_ = globalColumnAssetMmapPool.InvalidateSegment(a.assetPath)
 	}
 	if !a.stableRollbackParentSync {
 		if err := syncStableColumnAssetParentRollback(a.stableParent); err != nil {
@@ -5053,7 +5055,7 @@ func (p *columnAssetMmapSegmentPool) InvalidateSegment(segmentPath string) error
 }
 
 func (p *columnAssetMmapSegmentPool) InvalidateNamespace(rootDir, namespace string) error {
-	if p == nil {
+	if p == nil || rootDir == "" {
 		return nil
 	}
 	cleanRoot := filepath.Clean(rootDir)
@@ -5079,7 +5081,7 @@ func (p *columnAssetMmapSegmentPool) InvalidateNamespace(rootDir, namespace stri
 }
 
 func (p *columnAssetMmapSegmentPool) InvalidateRoot(rootDir string) error {
-	if p == nil {
+	if p == nil || rootDir == "" {
 		return nil
 	}
 	cleanRoot := filepath.Clean(rootDir)
@@ -5102,6 +5104,50 @@ func (p *columnAssetMmapSegmentPool) InvalidateRoot(rootDir string) error {
 		err = errors.Join(err, munmapColumnPhysicalAssetFile(m))
 	}
 	return err
+}
+
+func (p *columnAssetMmapSegmentPool) HasRetainedRootNonBlocking(rootDir string) bool {
+	if p == nil || rootDir == "" {
+		return false
+	}
+	cleanRoot := filepath.Clean(rootDir)
+	if !p.mu.TryLock() {
+		return true
+	}
+	found := false
+	for _, entry := range p.entries {
+		if entry.rootDir == cleanRoot && entry.refs == 0 {
+			found = true
+			break
+		}
+	}
+	p.mu.Unlock()
+	return found || (p.partHeaderCache != nil && p.partHeaderCache.hasRootNonBlocking(cleanRoot))
+}
+
+func (p *columnAssetMmapSegmentPool) PurgeRootNonBlocking(rootDir string) {
+	if p == nil || rootDir == "" {
+		return
+	}
+	cleanRoot := filepath.Clean(rootDir)
+	var toUnmap [][]byte
+	if p.mu.TryLock() {
+		for _, entry := range p.entries {
+			if entry.rootDir == cleanRoot && entry.refs == 0 {
+				p.invalidations++
+				if m := p.detachLocked(entry); m != nil {
+					toUnmap = append(toUnmap, m)
+				}
+			}
+		}
+		p.mu.Unlock()
+	}
+	for _, m := range toUnmap {
+		_ = munmapColumnPhysicalAssetFile(m)
+	}
+	if p.partHeaderCache != nil {
+		p.partHeaderCache.invalidateRootNonBlocking(cleanRoot)
+	}
 }
 
 func (p *columnAssetMmapSegmentPool) Close() error {

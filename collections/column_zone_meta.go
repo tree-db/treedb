@@ -3604,7 +3604,7 @@ func (c *columnPartHeaderCache) evictLocked() {
 }
 
 func (c *columnPartHeaderCache) invalidateSegment(rootDir, namespace string, fileID uint32) {
-	if c == nil {
+	if c == nil || rootDir == "" {
 		return
 	}
 	cleanRoot := filepath.Clean(rootDir)
@@ -3624,7 +3624,7 @@ func (c *columnPartHeaderCache) invalidateSegment(rootDir, namespace string, fil
 }
 
 func (c *columnPartHeaderCache) invalidateNamespace(rootDir, namespace string) {
-	if c == nil {
+	if c == nil || rootDir == "" {
 		return
 	}
 	cleanRoot := filepath.Clean(rootDir)
@@ -3644,11 +3644,50 @@ func (c *columnPartHeaderCache) invalidateNamespace(rootDir, namespace string) {
 }
 
 func (c *columnPartHeaderCache) invalidateRoot(rootDir string) {
-	if c == nil {
+	if c == nil || rootDir == "" {
 		return
 	}
 	cleanRoot := filepath.Clean(rootDir)
 	c.mu.Lock()
+	for k, entry := range c.entries {
+		if k.rootDir == cleanRoot {
+			c.detachEntryPartMetaLocked(entry)
+			if entry.lruElem != nil {
+				c.lru.Remove(entry.lruElem)
+				entry.lruElem = nil
+			}
+			delete(c.entries, k)
+			c.invalidations++
+		}
+	}
+	c.mu.Unlock()
+}
+
+func (c *columnPartHeaderCache) hasRootNonBlocking(cleanRoot string) bool {
+	if c == nil || cleanRoot == "" {
+		return false
+	}
+	if !c.mu.TryLock() {
+		return true
+	}
+	found := false
+	for k := range c.entries {
+		if k.rootDir == cleanRoot {
+			found = true
+			break
+		}
+	}
+	c.mu.Unlock()
+	return found
+}
+
+func (c *columnPartHeaderCache) invalidateRootNonBlocking(cleanRoot string) {
+	if c == nil || cleanRoot == "" {
+		return
+	}
+	if !c.mu.TryLock() {
+		return
+	}
 	for k, entry := range c.entries {
 		if k.rootDir == cleanRoot {
 			c.detachEntryPartMetaLocked(entry)

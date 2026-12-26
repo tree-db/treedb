@@ -17,6 +17,7 @@ import (
 
 	backenddb "treedb.dev/engine/db"
 	"treedb.dev/engine/page"
+	"treedb.dev/internal/rootpublication"
 	"treedb.dev/internal/typedcolumn"
 )
 
@@ -668,5 +669,553 @@ func TestColumnAssetMmapPoolCachedVerifyRefreshesIdentityOnSameReader(t *testing
 	// Second read on the SAME non-prepared readCache must refresh identity and fail closed!
 	if _, err := rc.read(ref, nil); err == nil || !strings.Contains(err.Error(), "checksum") {
 		t.Fatalf("same-reader pooled cached-verify read after corruption err=%v want checksum failure", err)
+	}
+}
+
+func TestColumnAssetGCUnmapsCachedTCASegmentAndDefersActiveLease(t *testing.T) {
+	if !i2MmapPoolPlatformSupportsMmap() {
+		t.Skip("mmap pooling requires unix platform")
+	}
+	requireColumnAssetExactDestructiveGCTest(t)
+
+	dir := prepareColumnAssetReachabilityCommandWALDirM15A(t)
+	d := openCollectionCommandWALDB(t, dir)
+	rootDir := d.ColumnAssetRootDir()
+	defer func() {
+		_ = globalColumnAssetMmapPool.InvalidateRoot(rootDir)
+		_ = d.Close()
+	}()
+	col := openColumnStoreCollectionM10B(t, d)
+
+	if _, err := col.InsertBatch([][]byte{[]byte("e1"), []byte("e2")}, [][]byte{
+		[]byte(`{"time_us":1,"kind":"like","did":"d1"}`),
+		[]byte(`{"time_us":2,"kind":"post","did":"d2"}`),
+	}); err != nil {
+		t.Fatalf("InsertBatch: %v", err)
+	}
+	liveRefs := columnManifestAssetRefsForCollectionM12A(t, d, col)
+	if len(liveRefs) == 0 {
+		t.Fatal("manifest refs empty, test requires live physical assets")
+	}
+	livePath, err := columnAssetSegmentPath(rootDir, liveRefs[0])
+	if err != nil {
+		t.Fatalf("live columnAssetSegmentPath: %v", err)
+	}
+
+	idleImg := i2MmapPoolBuildPartImage(t, 188, 1000, "gc_idle")
+	activePayload := bytes.Repeat([]byte("active-gc-lease-payload-"), 256)
+	candIdle := writeColumnAssetGCCandidateSegmentM15B(t, rootDir, col, 188, idleImg.Bytes)
+	candActive := writeColumnAssetGCCandidateSegmentM15B(t, rootDir, col, 189, activePayload)
+	candIdlePath, err := columnAssetSegmentPath(rootDir, candIdle)
+	if err != nil {
+		t.Fatalf("candIdle path: %v", err)
+	}
+	candActivePath, err := columnAssetSegmentPath(rootDir, candActive)
+	if err != nil {
+		t.Fatalf("candActive path: %v", err)
+	}
+
+	// Warm live segment (refs == 0), idle candidate segment (refs == 0 + part header cache),
+	// and hold an active lease on candActive (refs == 1) across ColumnAssetGC.
+	liveLease, err := globalColumnAssetMmapPool.acquire(rootDir, liveRefs[0].Namespace, liveRefs[0].FileID, livePath)
+	if err != nil {
+		t.Fatalf("acquire live segment: %v", err)
+	}
+	if err := liveLease.Release(); err != nil {
+		t.Fatalf("release live segment: %v", err)
+	}
+
+	idleLease, err := globalColumnAssetMmapPool.acquire(rootDir, candIdle.Namespace, candIdle.FileID, candIdlePath)
+	if err != nil {
+		t.Fatalf("acquire candIdle: %v", err)
+	}
+	if err := idleLease.Release(); err != nil {
+		t.Fatalf("release candIdle: %v", err)
+	}
+	candIdleTyped := candIdle
+	candIdleTyped.Kind = ColumnAssetKindTCS1TypedColumnPart
+	if _, _, err := lookupOrParseColumnPartMetadataSummaryInCache(globalColumnPartHeaderCache, rootDir, candIdleTyped, idleImg.Bytes, true); err != nil {
+		t.Fatalf("populate part header cache for candIdle: %v", err)
+	}
+	idleHdrKey, ok := columnPartHeaderCacheKeyForRef(rootDir, candIdleTyped)
+	if !ok {
+		t.Fatal("expected valid part header cache key for candIdle")
+	}
+	if _, ok := globalColumnPartHeaderCache.get(idleHdrKey); !ok {
+		t.Fatal("expected candIdle in globalColumnPartHeaderCache before GC")
+	}
+
+	activeLease, err := globalColumnAssetMmapPool.acquire(rootDir, candActive.Namespace, candActive.FileID, candActivePath)
+	if err != nil {
+		t.Fatalf("acquire candActive: %v", err)
+	}
+	defer func() { _ = activeLease.Release() }()
+
+	beforeGC := globalColumnAssetMmapPool.stats()
+	gcStats, err := col.ColumnAssetGC(context.Background(), ColumnAssetGCOptions{
+		CandidateRefs: []ColumnAssetRef{candIdle, candActive},
+	})
+	if err != nil {
+		t.Fatalf("ColumnAssetGC: %v", err)
+	}
+	if gcStats.SegmentsDeleted != 2 {
+		t.Fatalf("gcStats.SegmentsDeleted=%d want 2 (%+v)", gcStats.SegmentsDeleted, gcStats)
+	}
+
+	afterGC := globalColumnAssetMmapPool.stats()
+	if afterGC.Invalidations < beforeGC.Invalidations+2 {
+		t.Fatalf("expected >= 2 mmap pool invalidations on ColumnAssetGC: before=%+v after=%+v", beforeGC, afterGC)
+	}
+	if afterGC.Munmaps != beforeGC.Munmaps+1 {
+		t.Fatalf("expected candIdle unmapped immediately and candActive deferred: before=%+v after=%+v", beforeGC, afterGC)
+	}
+	if afterGC.LiveMappings != beforeGC.LiveMappings-1 {
+		t.Fatalf("LiveMappings after GC=%d want %d (before=%+v after=%+v)", afterGC.LiveMappings, beforeGC.LiveMappings-1, beforeGC, afterGC)
+	}
+	if afterGC.MappedBytes >= beforeGC.MappedBytes {
+		t.Fatalf("expected MappedBytes to drop on ColumnAssetGC: before=%+v after=%+v", beforeGC, afterGC)
+	}
+	if _, ok := globalColumnPartHeaderCache.get(idleHdrKey); ok {
+		t.Fatal("expected candIdle evicted from globalColumnPartHeaderCache on ColumnAssetGC")
+	}
+
+	// Active lease bytes must remain readable until Release()!
+	if !bytes.Equal(activeLease.bytes(), activePayload) {
+		t.Fatal("active reader lease corrupted after ColumnAssetGC unlink+invalidation")
+	}
+	if err := activeLease.Release(); err != nil {
+		t.Fatalf("release activeLease: %v", err)
+	}
+	afterRelease := globalColumnAssetMmapPool.stats()
+	t.Logf("ColumnAssetGC globalColumnAssetMmapPool.stats(): before=%+v afterGC=%+v afterActiveRelease=%+v", beforeGC, afterGC, afterRelease)
+	if afterRelease.Munmaps != afterGC.Munmaps+1 || afterRelease.LiveMappings != afterGC.LiveMappings-1 {
+		t.Fatalf("expected candActive unmapped upon final Release(): afterGC=%+v afterRelease=%+v", afterGC, afterRelease)
+	}
+
+	// Live segment must remain warm in globalColumnAssetMmapPool.
+	beforeLiveHit := globalColumnAssetMmapPool.stats()
+	liveAgain, err := globalColumnAssetMmapPool.acquire(rootDir, liveRefs[0].Namespace, liveRefs[0].FileID, livePath)
+	if err != nil {
+		t.Fatalf("re-acquire live segment: %v", err)
+	}
+	_ = liveAgain.Release()
+	afterLiveHit := globalColumnAssetMmapPool.stats()
+	if afterLiveHit.Hits != beforeLiveHit.Hits+1 || afterLiveHit.Mmaps != beforeLiveHit.Mmaps {
+		t.Fatalf("expected warm hit on untouched live segment: before=%+v after=%+v", beforeLiveHit, afterLiveHit)
+	}
+}
+
+func TestColumnAssetMmapPool_RollbackAndCleanupInvalidateCachedSegments(t *testing.T) {
+	if !i2MmapPoolPlatformSupportsMmap() {
+		t.Skip("mmap pooling requires unix platform")
+	}
+
+	t.Run("rollbackStableAppend_truncate_and_remove", func(t *testing.T) {
+		requireStandaloneColumnProductionAuthorityTest(t)
+		root := backenddb.ColumnAssetRootDirPath(t.TempDir())
+		defer func() { _ = globalColumnAssetMmapPool.InvalidateRoot(root) }()
+		const namespace = "w16_rollback_ns"
+
+		registry := rootpublication.NewIdentityPinRegistry()
+		defer registry.Close()
+
+		// 1. Truncate rollback (!a.created): existing 4096B segment extended to 6144B,
+		// cached at 6144B in globalColumnAssetMmapPool, then rolled back to 4096B.
+		fullPayload := bytes.Repeat([]byte("T"), 6144)
+		refTrunc, pathTrunc := i2MmapPoolCreateSegment(t, root, namespace, 1, fullPayload)
+		leaseTrunc, err := globalColumnAssetMmapPool.acquire(root, namespace, refTrunc.FileID, pathTrunc)
+		if err != nil {
+			t.Fatalf("acquire pathTrunc: %v", err)
+		}
+		if err := leaseTrunc.Release(); err != nil {
+			t.Fatalf("release pathTrunc: %v", err)
+		}
+
+		parent1, err := rootpublication.OpenStableParent(filepath.Dir(pathTrunc))
+		if err != nil {
+			t.Fatalf("OpenStableParent: %v", err)
+		}
+		defer func() { _ = parent1.Close() }()
+		child1, err := rootpublication.OpenStableChildFile(parent1, filepath.Base(pathTrunc), os.O_RDWR, 0)
+		if err != nil {
+			t.Fatalf("OpenStableChildFile: %v", err)
+		}
+		defer func() { _ = child1.Close() }()
+
+		beforeTrunc := globalColumnAssetMmapPool.stats()
+		appTrunc := &columnPhysicalAssetSegmentAppender{
+			assetPath:       pathTrunc,
+			file:            child1,
+			stableParent:    parent1,
+			stableRegistry:  registry,
+			stableChildName: filepath.Base(pathTrunc),
+			appendStart:     4096,
+			offset:          6144,
+			created:         false,
+		}
+		complete, err := appTrunc.rollbackStableAppend()
+		if err != nil || !complete {
+			t.Fatalf("rollbackStableAppend(truncate): complete=%v err=%v", complete, err)
+		}
+		info, err := os.Stat(pathTrunc)
+		if err != nil || info.Size() != 4096 {
+			t.Fatalf("stat after rollback truncate: info=%v err=%v", info, err)
+		}
+		afterTrunc := globalColumnAssetMmapPool.stats()
+		if afterTrunc.Invalidations != beforeTrunc.Invalidations+1 || afterTrunc.Munmaps != beforeTrunc.Munmaps+1 {
+			t.Fatalf("expected rollbackStableAppend(truncate) to invalidate+munmap stale 6144B mapping: before=%+v after=%+v", beforeTrunc, afterTrunc)
+		}
+
+		// 2. Remove rollback (a.created): newly created 4096B segment cached, then rolled back & unlinked.
+		refRem, pathRem := i2MmapPoolCreateSegment(t, root, namespace, 2, bytes.Repeat([]byte("R"), 4096))
+		leaseRem, err := globalColumnAssetMmapPool.acquire(root, namespace, refRem.FileID, pathRem)
+		if err != nil {
+			t.Fatalf("acquire pathRem: %v", err)
+		}
+		if err := leaseRem.Release(); err != nil {
+			t.Fatalf("release pathRem: %v", err)
+		}
+
+		parent2, err := rootpublication.OpenStableParent(filepath.Dir(pathRem))
+		if err != nil {
+			t.Fatalf("OpenStableParent 2: %v", err)
+		}
+		defer func() { _ = parent2.Close() }()
+		child2, err := rootpublication.OpenStableChildFile(parent2, filepath.Base(pathRem), os.O_RDWR, 0)
+		if err != nil {
+			t.Fatalf("OpenStableChildFile 2: %v", err)
+		}
+		defer func() { _ = child2.Close() }()
+
+		beforeRem := globalColumnAssetMmapPool.stats()
+		appRem := &columnPhysicalAssetSegmentAppender{
+			assetPath:       pathRem,
+			file:            child2,
+			stableParent:    parent2,
+			stableRegistry:  registry,
+			stableChildName: filepath.Base(pathRem),
+			appendStart:     0,
+			offset:          4096,
+			created:         true,
+		}
+		complete, err = appRem.rollbackStableAppend()
+		if err != nil || !complete {
+			t.Fatalf("rollbackStableAppend(remove): complete=%v err=%v", complete, err)
+		}
+		if _, err := os.Stat(pathRem); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("expected pathRem unlinked, stat err=%v", err)
+		}
+		afterRem := globalColumnAssetMmapPool.stats()
+		if afterRem.Invalidations != beforeRem.Invalidations+1 || afterRem.Munmaps != beforeRem.Munmaps+1 {
+			t.Fatalf("expected rollbackStableAppend(remove) to invalidate+munmap segment: before=%+v after=%+v", beforeRem, afterRem)
+		}
+	})
+
+	t.Run("cleanupColumnPreparedAssets_truncate_and_remove", func(t *testing.T) {
+		root := backenddb.ColumnAssetRootDirPath(t.TempDir())
+		defer func() { _ = globalColumnAssetMmapPool.InvalidateRoot(root) }()
+		const namespace = "w16_compaction_cleanup_ns"
+
+		// 1. Truncate branch (Offset > 0).
+		refTrunc, pathTrunc := i2MmapPoolCreateSegment(t, root, namespace, 1, bytes.Repeat([]byte("C"), 6144))
+		leaseTrunc, err := globalColumnAssetMmapPool.acquire(root, namespace, refTrunc.FileID, pathTrunc)
+		if err != nil {
+			t.Fatalf("acquire pathTrunc: %v", err)
+		}
+		_ = leaseTrunc.Release()
+
+		beforeTrunc := globalColumnAssetMmapPool.stats()
+		if err := cleanupColumnPreparedAssets(root, []ColumnPreparedAsset{{
+			Ref: ColumnAssetRef{Namespace: namespace, FileID: 1, Offset: 4096, Length: 2048},
+		}}); err != nil {
+			t.Fatalf("cleanupColumnPreparedAssets(truncate): %v", err)
+		}
+		if info, err := os.Stat(pathTrunc); err != nil || info.Size() != 4096 {
+			t.Fatalf("expected truncated 4096B file, got info=%v err=%v", info, err)
+		}
+		afterTrunc := globalColumnAssetMmapPool.stats()
+		if afterTrunc.Invalidations != beforeTrunc.Invalidations+1 || afterTrunc.Munmaps != beforeTrunc.Munmaps+1 {
+			t.Fatalf("expected cleanupColumnPreparedAssets(truncate) to invalidate+munmap: before=%+v after=%+v", beforeTrunc, afterTrunc)
+		}
+
+		// 2. Remove branch (Offset == 0).
+		refRem, pathRem := i2MmapPoolCreateSegment(t, root, namespace, 2, bytes.Repeat([]byte("D"), 4096))
+		leaseRem, err := globalColumnAssetMmapPool.acquire(root, namespace, refRem.FileID, pathRem)
+		if err != nil {
+			t.Fatalf("acquire pathRem: %v", err)
+		}
+		_ = leaseRem.Release()
+
+		beforeRem := globalColumnAssetMmapPool.stats()
+		if err := cleanupColumnPreparedAssets(root, []ColumnPreparedAsset{{
+			Ref: ColumnAssetRef{Namespace: namespace, FileID: 2, Offset: 0, Length: 4096},
+		}}); err != nil {
+			t.Fatalf("cleanupColumnPreparedAssets(remove): %v", err)
+		}
+		if _, err := os.Stat(pathRem); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("expected removed file, stat err=%v", err)
+		}
+		afterRem := globalColumnAssetMmapPool.stats()
+		if afterRem.Invalidations != beforeRem.Invalidations+1 || afterRem.Munmaps != beforeRem.Munmaps+1 {
+			t.Fatalf("expected cleanupColumnPreparedAssets(remove) to invalidate+munmap: before=%+v after=%+v", beforeRem, afterRem)
+		}
+	})
+
+	t.Run("deleteUnpublishedRebuildOwnedSegment_unlink", func(t *testing.T) {
+		requireStandaloneColumnProductionAuthorityTest(t)
+		root := backenddb.ColumnAssetRootDirPath(t.TempDir())
+		defer func() { _ = globalColumnAssetMmapPool.InvalidateRoot(root) }()
+		const namespace = "w16_rebuild_cleanup_ns"
+
+		registry := rootpublication.NewIdentityPinRegistry()
+		defer registry.Close()
+
+		ref, segPath := i2MmapPoolCreateSegment(t, root, namespace, 1, bytes.Repeat([]byte("V"), 4096))
+		lease, err := globalColumnAssetMmapPool.acquire(root, namespace, ref.FileID, segPath)
+		if err != nil {
+			t.Fatalf("acquire segPath: %v", err)
+		}
+		_ = lease.Release()
+
+		parent, err := os.Open(filepath.Dir(segPath))
+		if err != nil {
+			t.Fatalf("open parent: %v", err)
+		}
+		parentID, err := rootpublication.StableIdentityFromFile(parent)
+		_ = parent.Close()
+		if err != nil {
+			t.Fatalf("parent StableIdentityFromFile: %v", err)
+		}
+		child, err := os.Open(segPath)
+		if err != nil {
+			t.Fatalf("open child: %v", err)
+		}
+		childID, err := rootpublication.StableIdentityFromFile(child)
+		_ = child.Close()
+		if err != nil {
+			t.Fatalf("child StableIdentityFromFile: %v", err)
+		}
+
+		before := globalColumnAssetMmapPool.stats()
+		err = deleteUnpublishedRebuildOwnedSegment(registry, unpublishedRebuildOwnedSegmentTarget{
+			assetPath:      segPath,
+			segmentDir:     filepath.Dir(segPath),
+			fileName:       filepath.Base(segPath),
+			parentIdentity: parentID,
+			childIdentity:  childID,
+			expectedSize:   4096,
+		})
+		if err != nil {
+			t.Fatalf("deleteUnpublishedRebuildOwnedSegment: %v", err)
+		}
+		if _, err := os.Stat(segPath); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("expected segPath unlinked, stat err=%v", err)
+		}
+		after := globalColumnAssetMmapPool.stats()
+		if after.Invalidations != before.Invalidations+1 || after.Munmaps != before.Munmaps+1 {
+			t.Fatalf("expected deleteUnpublishedRebuildOwnedSegment to invalidate+munmap: before=%+v after=%+v", before, after)
+		}
+	})
+}
+
+func TestColumnAssetMmapPool_PurgeRootNonBlockingSkipsActiveRefsAndContendedLock(t *testing.T) {
+	if !i2MmapPoolPlatformSupportsMmap() {
+		t.Skip("mmap pooling requires unix platform")
+	}
+
+	headerCache := newColumnPartHeaderCache(64)
+	pool := newColumnAssetMmapSegmentPoolWithHeaderCache(32, 64<<20, headerCache)
+	defer func() {
+		if err := pool.Close(); err != nil {
+			t.Fatalf("pool.Close: %v", err)
+		}
+		st := pool.stats()
+		if st.LiveMappings != 0 || st.ActiveRefs != 0 || st.Mmaps != st.Munmaps || st.OSOpens != st.OSCloses {
+			t.Fatalf("resource leak after Close: %+v", st)
+		}
+	}()
+
+	rootA := backenddb.ColumnAssetRootDirPath(t.TempDir())
+	rootB := backenddb.ColumnAssetRootDirPath(t.TempDir())
+	rootC := backenddb.ColumnAssetRootDirPath(t.TempDir())
+	const namespace = "w16_nonblocking_purge_ns"
+
+	imgAIdle := i2MmapPoolBuildPartImage(t, 1, 100, "a_idle")
+	payloadAActive := bytes.Repeat([]byte("active-rootA-lease-"), 256)
+	imgBIdle := i2MmapPoolBuildPartImage(t, 2, 200, "b_idle")
+	imgCOnlyHdr := i2MmapPoolBuildPartImage(t, 3, 300, "c_hdr")
+
+	refAIdle, pathAIdle := i2MmapPoolCreateSegment(t, rootA, namespace, 1, imgAIdle.Bytes)
+	refAActive, pathAActive := i2MmapPoolCreateSegment(t, rootA, namespace, 2, payloadAActive)
+	refBIdle, pathBIdle := i2MmapPoolCreateSegment(t, rootB, namespace, 1, imgBIdle.Bytes)
+	refCOnlyHdr := ColumnAssetRef{
+		Kind:       ColumnAssetKindTCS1TypedColumnPart,
+		Namespace:  namespace,
+		Generation: 1,
+		PartID:     1,
+		FileID:     1,
+		Offset:     0,
+		Length:     int64(len(imgCOnlyHdr.Bytes)),
+		Checksum:   page.Checksum(imgCOnlyHdr.Bytes),
+	}
+
+	// Warm segAIdle (refs == 0), hold segAActive (refs == 1), warm segBIdle (refs == 0).
+	leaseAIdle, err := pool.acquire(rootA, namespace, refAIdle.FileID, pathAIdle)
+	if err != nil {
+		t.Fatalf("acquire segAIdle: %v", err)
+	}
+	if err := leaseAIdle.Release(); err != nil {
+		t.Fatalf("release segAIdle: %v", err)
+	}
+	leaseAActive, err := pool.acquire(rootA, namespace, refAActive.FileID, pathAActive)
+	if err != nil {
+		t.Fatalf("acquire segAActive: %v", err)
+	}
+	defer func() { _ = leaseAActive.Release() }()
+
+	leaseBIdle, err := pool.acquire(rootB, namespace, refBIdle.FileID, pathBIdle)
+	if err != nil {
+		t.Fatalf("acquire segBIdle: %v", err)
+	}
+	if err := leaseBIdle.Release(); err != nil {
+		t.Fatalf("release segBIdle: %v", err)
+	}
+
+	if _, _, err := lookupOrParseColumnPartMetadataSummaryInCache(headerCache, rootA, refAIdle, imgAIdle.Bytes, true); err != nil {
+		t.Fatalf("warm headerCache rootA: %v", err)
+	}
+	if _, _, err := lookupOrParseColumnPartMetadataSummaryInCache(headerCache, rootB, refBIdle, imgBIdle.Bytes, true); err != nil {
+		t.Fatalf("warm headerCache rootB: %v", err)
+	}
+
+	// 1. Empty-rootDir guards must be strict no-ops and never clean "" -> ".".
+	pool.mu.Lock()
+	pool.entries["dot-sentinel"] = &columnAssetMmapPoolEntry{key: "dot-sentinel", rootDir: ".", namespace: namespace, refs: 0}
+	pool.mu.Unlock()
+	if pool.HasRetainedRootNonBlocking("") {
+		t.Fatal("HasRetainedRootNonBlocking(\"\") returned true")
+	}
+	if headerCache.hasRootNonBlocking("") {
+		t.Fatal("hasRootNonBlocking(\"\") returned true")
+	}
+	pool.PurgeRootNonBlocking("")
+	headerCache.invalidateRoot("")
+	headerCache.invalidateRootNonBlocking("")
+	if err := pool.InvalidateRoot(""); err != nil {
+		t.Fatalf("InvalidateRoot(\"\"): %v", err)
+	}
+	if err := pool.InvalidateNamespace("", namespace); err != nil {
+		t.Fatalf("InvalidateNamespace(\"\", ns): %v", err)
+	}
+	pool.mu.Lock()
+	_, dotSurvived := pool.entries["dot-sentinel"]
+	delete(pool.entries, "dot-sentinel")
+	pool.mu.Unlock()
+	if !dotSurvived {
+		t.Fatal("empty rootDir cleaned to \".\" and evicted sentinel entry")
+	}
+
+	// 2. PurgeRootNonBlocking(rootA) detaches & munmaps ONLY refs == 0 entries for rootA
+	// and invalidates rootA part headers while leaving refs > 0 unretired and rootB untouched.
+	if !pool.HasRetainedRootNonBlocking(rootA) || !pool.HasRetainedRootNonBlocking(rootB) {
+		t.Fatal("expected HasRetainedRootNonBlocking == true for both rootA and rootB")
+	}
+	pool.PurgeRootNonBlocking(rootA)
+
+	stAfterA := pool.stats()
+	if stAfterA.Munmaps != 1 || stAfterA.Invalidations != 1 || stAfterA.ActiveEntries != 2 || stAfterA.LiveMappings != 2 {
+		t.Fatalf("unexpected stats after PurgeRootNonBlocking(rootA): %+v", stAfterA)
+	}
+	if headerCache.hasRootNonBlocking(filepath.Clean(rootA)) {
+		t.Fatal("expected rootA part-header cache entries purged")
+	}
+	if !headerCache.hasRootNonBlocking(filepath.Clean(rootB)) || !pool.HasRetainedRootNonBlocking(rootB) {
+		t.Fatal("expected rootB untouched by PurgeRootNonBlocking(rootA)")
+	}
+	// Because the only remaining rootA entry has refs == 1 (active reader),
+	// HasRetainedRootNonBlocking(rootA) reports false and leaseAActive is NOT retired.
+	if pool.HasRetainedRootNonBlocking(rootA) {
+		t.Fatal("expected HasRetainedRootNonBlocking(rootA) == false while only active refs > 0 remain")
+	}
+	if !bytes.Equal(leaseAActive.bytes(), payloadAActive) {
+		t.Fatal("active leaseAActive bytes corrupted after PurgeRootNonBlocking(rootA)")
+	}
+	if err := leaseAActive.Release(); err != nil {
+		t.Fatalf("release leaseAActive: %v", err)
+	}
+	// Since background PurgeRootNonBlocking did NOT retire leaseAActive, releasing
+	// it keeps it warm at refs == 0 until a subsequent idle purge reclaims it.
+	if st := pool.stats(); st.Munmaps != 1 || st.LiveMappings != 2 {
+		t.Fatalf("expected active lease kept warm upon Release(), got %+v", st)
+	}
+	if !pool.HasRetainedRootNonBlocking(rootA) {
+		t.Fatal("expected HasRetainedRootNonBlocking(rootA) == true once released lease became idle (refs == 0)")
+	}
+	pool.PurgeRootNonBlocking(rootA)
+	if pool.HasRetainedRootNonBlocking(rootA) {
+		t.Fatal("expected HasRetainedRootNonBlocking(rootA) == false after second idle PurgeRootNonBlocking(rootA)")
+	}
+	if st := pool.stats(); st.Munmaps != 2 || st.LiveMappings != 1 {
+		t.Fatalf("expected released rootA entry unmapped on second purge, got %+v", st)
+	}
+
+	// 3. Contended pool.mu: HasRetainedRootNonBlocking returns true conservatively and
+	// PurgeRootNonBlocking returns immediately without blocking on pool.mu.
+	pool.mu.Lock()
+	donePoolLock := make(chan bool, 1)
+	go func() {
+		has := pool.HasRetainedRootNonBlocking(rootB)
+		pool.PurgeRootNonBlocking(rootB)
+		donePoolLock <- has
+	}()
+	select {
+	case has := <-donePoolLock:
+		if !has {
+			pool.mu.Unlock()
+			t.Fatal("expected conservative true from HasRetainedRootNonBlocking under contended pool.mu")
+		}
+	case <-time.After(2 * time.Second):
+		pool.mu.Unlock()
+		t.Fatal("HasRetainedRootNonBlocking / PurgeRootNonBlocking blocked on contended pool.mu")
+	}
+	_, segBStillCached := pool.entries[filepath.Clean(pathBIdle)]
+	pool.mu.Unlock()
+	if !segBStillCached {
+		t.Fatal("expected segBIdle untouched while pool.mu was contended")
+	}
+	pool.PurgeRootNonBlocking(rootB)
+	if pool.HasRetainedRootNonBlocking(rootB) {
+		t.Fatal("expected rootB empty after uncontended PurgeRootNonBlocking(rootB)")
+	}
+
+	// 4. Contended headerCache.mu: when pool has 0 entries for rootC, HasRetainedRootNonBlocking
+	// returns true conservatively and PurgeRootNonBlocking returns immediately without blocking.
+	if _, _, err := lookupOrParseColumnPartMetadataSummaryInCache(headerCache, rootC, refCOnlyHdr, imgCOnlyHdr.Bytes, true); err != nil {
+		t.Fatalf("warm headerCache rootC: %v", err)
+	}
+	headerCache.mu.Lock()
+	doneHdrLock := make(chan bool, 1)
+	go func() {
+		has := pool.HasRetainedRootNonBlocking(rootC)
+		pool.PurgeRootNonBlocking(rootC)
+		doneHdrLock <- has
+	}()
+	select {
+	case has := <-doneHdrLock:
+		if !has {
+			headerCache.mu.Unlock()
+			t.Fatal("expected conservative true from HasRetainedRootNonBlocking under contended headerCache.mu")
+		}
+	case <-time.After(2 * time.Second):
+		headerCache.mu.Unlock()
+		t.Fatal("HasRetainedRootNonBlocking / PurgeRootNonBlocking blocked on contended headerCache.mu")
+	}
+	headerCache.mu.Unlock()
+	if !pool.HasRetainedRootNonBlocking(rootC) {
+		t.Fatal("expected rootC part-header entry still retained after contended purge skip")
+	}
+	pool.PurgeRootNonBlocking(rootC)
+	if pool.HasRetainedRootNonBlocking(rootC) {
+		t.Fatal("expected rootC empty after uncontended PurgeRootNonBlocking(rootC)")
 	}
 }

@@ -3428,7 +3428,10 @@ func (s *sqlPatchDocSlab) reserveDst(currentLen int) []byte {
 }
 
 func (s *sqlPatchDocSlab) finish(dst, reencoded []byte) []byte {
-	if s == nil || dst == nil || len(reencoded) == 0 {
+	if len(reencoded) == 0 {
+		return []byte{}
+	}
+	if s == nil || dst == nil {
 		return reencoded
 	}
 	if s.chunk != nil && s.off < len(s.chunk) && len(reencoded) <= len(s.chunk)-s.off && &reencoded[0] == &s.chunk[s.off] {
@@ -3437,11 +3440,14 @@ func (s *sqlPatchDocSlab) finish(dst, reencoded []byte) []byte {
 		s.off = end
 		return s.chunk[start:end:end]
 	}
-	// PatchTemplateV1DocumentInto overflowed the remaining chunk capacity and
-	// allocated a fresh backing slice: return that owned slice directly and
-	// advance to a fresh 64 KiB chunk on the next row.
-	s.chunk = nil
-	s.off = 0
+	// Roll to a fresh 64 KiB chunk only on true chunk-tail overflow for
+	// slab-sized documents; keep the active chunk intact when an independent
+	// non-slab allocation (e.g., generated-column Pass 1 when Pass 2 is a
+	// no-op) or an oversized (> 8 KiB) patched document returns an owned slice.
+	if s.chunk != nil && len(reencoded) <= sqlPatchDocSlabDirectMinBytes && len(reencoded) > len(s.chunk)-s.off {
+		s.chunk = nil
+		s.off = 0
+	}
 	return reencoded
 }
 

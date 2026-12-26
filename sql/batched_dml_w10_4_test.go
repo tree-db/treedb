@@ -269,6 +269,167 @@ func TestW10_4_PatchSlabIsolationOverflowAndRollbackCorrectness(t *testing.T) {
 		}
 	})
 
+	t.Run("FinishRetainsChunkOnNonOverflowAndHardensZeroLen", func(t *testing.T) {
+		var slab sqlPatchDocSlab
+		dst := slab.reserveDst(128)
+		if dst == nil || slab.chunk == nil {
+			t.Fatal("expected active 64 KiB chunk")
+		}
+		origChunk := slab.chunk
+
+		// 1. Zero-len slice pointing into slab chunk (dst[:0]) must return []byte{}
+		//    with cap == 0 (never aliasing slab.chunk) without advancing or rolling slab.
+		emptyRes := slab.finish(dst, dst[:0])
+		if emptyRes == nil || len(emptyRes) != 0 || cap(emptyRes) != 0 {
+			t.Fatalf("finish(dst, dst[:0]) = len=%d cap=%d nil=%v, want non-nil len=0 cap=0", len(emptyRes), cap(emptyRes), emptyRes == nil)
+		}
+		if slab.chunk == nil || &slab.chunk[0] != &origChunk[0] || slab.off != 0 {
+			t.Fatalf("zero-len finish disturbed active slab chunk")
+		}
+		// Nil empty slice also returns len=0, cap=0 safely.
+		nilRes := slab.finish(dst, nil)
+		if nilRes == nil || len(nilRes) != 0 || cap(nilRes) != 0 {
+			t.Fatalf("finish(dst, nil) = len=%d cap=%d nil=%v, want non-nil len=0 cap=0", len(nilRes), cap(nilRes), nilRes == nil)
+		}
+
+		// 2. Independent non-slab allocation while chunk has room (e.g. generated
+		//    column Pass 1 when Pass 2 is a no-op) must keep the active chunk intact.
+		ownedSmall := []byte("independent-non-slab-owned-doc")
+		gotOwned := slab.finish(dst, ownedSmall)
+		if !bytes.Equal(gotOwned, ownedSmall) || &gotOwned[0] != &ownedSmall[0] {
+			t.Fatalf("expected owned slice to be returned as-is")
+		}
+		if slab.chunk == nil || &slab.chunk[0] != &origChunk[0] || slab.off != 0 {
+			t.Fatalf("non-overflow independent alloc wrongly discarded active 64 KiB chunk")
+		}
+
+		// 3. Oversized (> 8 KiB) patched result must NOT discard the active chunk
+		//    even when len(reencoded) > remaining.
+		slab.off = len(slab.chunk) - 4096
+		tailDst := slab.reserveDst(128)
+		oversized := bytes.Repeat([]byte("O"), sqlPatchDocSlabDirectMinBytes+256)
+		gotOversized := slab.finish(tailDst, oversized)
+		if len(gotOversized) != len(oversized) || &gotOversized[0] != &oversized[0] {
+			t.Fatalf("expected oversized slice returned directly")
+		}
+		if slab.chunk == nil || &slab.chunk[0] != &origChunk[0] || slab.off != len(origChunk)-4096 {
+			t.Fatalf("oversized (> 8 KiB) patched slice wrongly discarded active 64 KiB chunk")
+		}
+
+		// 4. True chunk-tail overflow (len <= 8 KiB && len > remaining) MUST roll
+		//    slab.chunk = nil; slab.off = 0 so next row allocates a fresh chunk.
+		slab.off = len(slab.chunk) - 256
+		overflowDst := slab.reserveDst(128)
+		overflowOwned := bytes.Repeat([]byte("V"), 512)
+		gotOverflow := slab.finish(overflowDst, overflowOwned)
+		if !bytes.Equal(gotOverflow, overflowOwned) || &gotOverflow[0] != &overflowOwned[0] {
+			t.Fatalf("expected overflow owned slice returned directly")
+		}
+		if slab.chunk != nil || slab.off != 0 {
+			t.Fatalf("true tail overflow failed to roll chunk: chunkNil=%v off=%d", slab.chunk == nil, slab.off)
+		}
+
+		// 5. Generated-column table where unrelated column changes (Pass 2 is a no-op):
+		//    verify directly via sqlPatchDocSlab + patchDocBytesWithGeneratedColsMatProjInto
+		//    across consecutive rows that the active 64 KiB chunk is NOT discarded per row,
+		//    and verify end-to-end multi-row SQL UPDATE results.
+		if _, err := db.ExecContext(ctx, `CREATE TABLE w10_4_gen_noop (
+			id BIGINT PRIMARY KEY,
+			balance BIGINT NOT NULL,
+			doubled BIGINT GENERATED ALWAYS AS (balance * 2) STORED,
+			note TEXT
+		)`); err != nil {
+			t.Fatalf("CREATE TABLE w10_4_gen_noop: %v", err)
+		}
+		const nGenRows = 8
+		for i := 1; i <= nGenRows; i++ {
+			if _, err := db.ExecContext(ctx, `INSERT INTO w10_4_gen_noop (id, balance, note) VALUES ($1, $2, $3)`, i, i*10, fmt.Sprintf("init-%d", i)); err != nil {
+				t.Fatalf("INSERT gen_noop %d: %v", i, err)
+			}
+		}
+		col, err := mgr.OpenCollection("w10_4_gen_noop")
+		if err != nil {
+			t.Fatalf("OpenCollection w10_4_gen_noop: %v", err)
+		}
+		schema := col.Meta().Options.RowSchema
+		pkCol, _, _ := rowSchemaPKColWithIndex(schema)
+		noteCol, _ := rowSchemaColumnByName(schema, "note")
+		mat, err := col.NewStoredDocumentJSONMaterializer()
+		if err != nil {
+			t.Fatalf("NewStoredDocumentJSONMaterializer: %v", err)
+		}
+		defer func() { _ = mat.Close() }()
+
+		var genSlab sqlPatchDocSlab
+		var firstChunkPtr *byte
+		for i := 1; i <= nGenRows; i++ {
+			idBytes, err := EncodeRowPrimaryKeyID(pkCol, collections.RowValue{Int64: int64(i)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			cur, found, err := col.GetInto(idBytes, nil)
+			if err != nil || !found {
+				t.Fatalf("GetInto id=%d: found=%v err=%v", i, found, err)
+			}
+			pDst := genSlab.reserveDst(len(cur))
+			if firstChunkPtr == nil {
+				firstChunkPtr = &genSlab.chunk[0]
+			}
+			repl, _, chg, err := patchDocBytesWithGeneratedColsMatProjInto(pDst, ctx, mgr, col, schema, "w10_4_gen_noop", idBytes, collections.DocumentFormatTemplateV1, cur, nil, false, []compiledUpdateOp{{
+				Path:   "note",
+				Kind:   updateOpSet,
+				Val:    query.StringValue(fmt.Sprintf("patched-%d", i)),
+				RowCol: &noteCol,
+			}}, mat, nil, nil)
+			if err != nil || !chg || len(repl) == 0 {
+				t.Fatalf("gen_noop patch row %d: chg=%v len=%d err=%v", i, chg, len(repl), err)
+			}
+			_ = genSlab.finish(pDst, repl)
+			if genSlab.chunk == nil || &genSlab.chunk[0] != firstChunkPtr {
+				t.Fatalf("row %d: active 64 KiB chunk was unexpectedly discarded on generated-col no-op pass", i)
+			}
+		}
+
+		// End-to-end multi-row SQL UPDATE changing only the unrelated note column.
+		var sqlB strings.Builder
+		sqlB.WriteString(`UPDATE w10_4_gen_noop SET note = v.new_note FROM (VALUES `)
+		for i := 1; i <= nGenRows; i++ {
+			if i > 1 {
+				sqlB.WriteByte(',')
+			}
+			fmt.Fprintf(&sqlB, "(%d, 'updated-%d')", i, i)
+		}
+		sqlB.WriteString(`) AS v(id, new_note) WHERE w10_4_gen_noop.id = v.id`)
+		txGen, err := db.BeginTx(ctx, &stdsql.TxOptions{Isolation: stdsql.LevelRepeatableRead})
+		if err != nil {
+			t.Fatal(err)
+		}
+		res, err := txGen.ExecContext(ctx, sqlB.String())
+		if err != nil {
+			_ = txGen.Rollback()
+			t.Fatalf("multi-row gen_noop UPDATE: %v", err)
+		}
+		if aff, _ := res.RowsAffected(); aff != nGenRows {
+			_ = txGen.Rollback()
+			t.Fatalf("affected=%d want %d", aff, nGenRows)
+		}
+		if err := txGen.Commit(); err != nil {
+			t.Fatalf("txGen Commit: %v", err)
+		}
+		for i := 1; i <= nGenRows; i++ {
+			var gotBal, gotDoubled int64
+			var gotNote string
+			if err := db.QueryRowContext(ctx, `SELECT balance, doubled, note FROM w10_4_gen_noop WHERE id = $1`, i).Scan(&gotBal, &gotDoubled, &gotNote); err != nil {
+				t.Fatalf("SELECT gen_noop id=%d: %v", i, err)
+			}
+			wantBal := int64(i * 10)
+			wantNote := fmt.Sprintf("updated-%d", i)
+			if gotBal != wantBal || gotDoubled != wantBal*2 || gotNote != wantNote {
+				t.Fatalf("gen_noop id=%d got=(%d,%d,%q) want=(%d,%d,%q)", i, gotBal, gotDoubled, gotNote, wantBal, wantBal*2, wantNote)
+			}
+		}
+	})
+
 	t.Run("TemplateNotFoundRefreshRetryWithSlab", func(t *testing.T) {
 		if _, err := db.ExecContext(ctx, `CREATE TABLE w10_4_tpl (id BIGINT PRIMARY KEY, balance BIGINT NOT NULL, meta JSONB)`); err != nil {
 			t.Fatalf("CREATE TABLE: %v", err)

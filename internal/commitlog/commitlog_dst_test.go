@@ -1172,7 +1172,14 @@ func TestCommitLog_DST_CompressedEncryptedRoundTrip(t *testing.T) {
 		})
 
 		h.Go(func(w *dst.World) {
-			w.Sleep(20 * time.Millisecond)
+			deadline := w.Now().Add(5 * time.Second)
+			for !host.Dead() && w.Now().Before(deadline) {
+				w.Sleep(5 * time.Millisecond)
+			}
+			if !host.Dead() {
+				return
+			}
+			w.Sleep(5 * time.Millisecond)
 			host.PowerOn()
 		})
 

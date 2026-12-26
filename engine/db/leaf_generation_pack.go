@@ -142,6 +142,15 @@ func baseLeafPackEncodingProfile(packIntent compresspolicy.Intent, packDec compr
 		}
 	}
 	forbidZSTD := leafPackIntentForbidsZSTD(packIntent)
+	if isLeafPackFastAutoIntent(packIntent) && packDec.Codec == valuelog.BlockCodecMinLZ {
+		return leafPackEncodingProfile{
+			blockCompression: true,
+			codec:            valuelog.BlockCodecMinLZ,
+			zstdLevel:        compresspolicy.ZSTDLevelFastest,
+			allowDict:        false,
+			forbidZSTD:       forbidZSTD,
+		}
+	}
 	// Match allowRewriteDictForIntent (vlog_rewrite.go): reuse pre-admitted
 	// outer_leaf dictionaries whenever AllowsDict permits them (excluding
 	// GoalOff/GoalReadLatency/GoalWriteSpeed/ModeOff and non-opt-in hot leaves
@@ -272,6 +281,7 @@ func resolveLeafPackEncodingProfileForIntent(packIntent compresspolicy.Intent, b
 		skipReason = promo.SkipReason.String()
 	}
 	if prof.blockCompression &&
+		!(isLeafPackFastAutoIntent(packIntent) && base.blockCompression && base.codec == valuelog.BlockCodecMinLZ && prof.codec == valuelog.BlockCodecMinLZ) &&
 		compresspolicy.IsCandidateLegalForStream(
 			packIntent,
 			compresspolicy.StreamLeafVLog,
@@ -440,8 +450,8 @@ func isLeafPackFastAutoIntent(packIntent compresspolicy.Intent) bool {
 }
 
 type leafPackFastAutoSourceHint struct {
-	hasMinLZ   bool
-	maxSourceK int
+	hasMinLZ        bool
+	maxMinLZSourceK int
 }
 
 // inspectLeafPackFastAutoSourceHint runs a bounded header-only scan of the
@@ -453,8 +463,8 @@ func (db *DB) inspectLeafPackFastAutoSourceHint(ctx context.Context, set *valuel
 	}
 	if db.hotLeafBlockCodecMinLZ {
 		return leafPackFastAutoSourceHint{
-			hasMinLZ:   true,
-			maxSourceK: leafPackFastAutoMaxFrameK,
+			hasMinLZ:        true,
+			maxMinLZSourceK: leafPackFastAutoMaxFrameK,
 		}
 	}
 	if len(rawSourceIDs) == 0 {
@@ -474,10 +484,15 @@ func (db *DB) inspectLeafPackFastAutoSourceHint(ctx context.Context, set *valuel
 			closeF *os.File
 		)
 		if set != nil {
-			if f := set.Files[page.ValueLogFileID(rawFileID)]; f != nil && f.File != nil && !f.IsRemote() {
-				if info, err := f.File.Stat(); err == nil {
-					r = f.File
-					size = info.Size()
+			if f := set.Files[page.ValueLogFileID(rawFileID)]; f != nil {
+				if f.IsRemote() {
+					continue
+				}
+				if f.File != nil {
+					if info, err := f.File.Stat(); err == nil {
+						r = f.File
+						size = info.Size()
+					}
 				}
 			}
 		}
@@ -503,7 +518,7 @@ func (db *DB) inspectLeafPackFastAutoSourceHint(ctx context.Context, set *valuel
 		if closeF != nil {
 			_ = closeF.Close()
 		}
-		if hint.hasMinLZ && hint.maxSourceK >= leafPackFastAutoMaxFrameK {
+		if hint.hasMinLZ && hint.maxMinLZSourceK >= leafPackFastAutoMaxFrameK {
 			break
 		}
 	}
@@ -539,16 +554,16 @@ func scanLeafSegmentFastAutoFrameHeaders(ctx context.Context, r io.ReaderAt, siz
 			if fh[0] == valuelog.FrameVersion && fh[2] > 0 {
 				flags := fh[1]
 				if flags&valuelog.FrameFlagCompressed != 0 {
-					k := int(fh[2])
-					if k > hint.maxSourceK {
-						hint.maxSourceK = k
-					}
 					dictID := binary.LittleEndian.Uint64(fh[4:12])
 					if dictID == 0 && valuelog.BlockCodec(fh[3]) == valuelog.BlockCodecMinLZ {
 						hint.hasMinLZ = true
-					}
-					if hint.hasMinLZ && hint.maxSourceK >= leafPackFastAutoMaxFrameK {
-						return
+						k := int(fh[2])
+						if k > hint.maxMinLZSourceK {
+							hint.maxMinLZSourceK = k
+						}
+						if hint.maxMinLZSourceK >= leafPackFastAutoMaxFrameK {
+							return
+						}
 					}
 				}
 			}
@@ -568,21 +583,24 @@ func applyLeafPackFastAutoDecision(packIntent compresspolicy.Intent, packDec com
 		return packDec, false
 	}
 	useMinLZ := hotLeafMinLZ || hint.hasMinLZ
+	if !useMinLZ || !packDec.Enabled {
+		// Keep the K=4 / 16 KiB fast-auto read-amplification cap whenever the
+		// resolved output codec remains LZ4 (or compression is disabled).
+		return packDec, false
+	}
+	packDec.Codec = valuelog.BlockCodecMinLZ
 	targetMaxK := packDec.MaxFrameK
 	if hotLeafMinLZ && targetMaxK < leafPackFastAutoMaxFrameK {
 		targetMaxK = leafPackFastAutoMaxFrameK
 	}
-	if hint.maxSourceK > 0 {
-		sourceCap := hint.maxSourceK
+	if hint.maxMinLZSourceK > 0 {
+		sourceCap := hint.maxMinLZSourceK
 		if sourceCap > leafPackFastAutoMaxFrameK {
 			sourceCap = leafPackFastAutoMaxFrameK
 		}
 		if sourceCap > targetMaxK {
 			targetMaxK = sourceCap
 		}
-	}
-	if useMinLZ && packDec.Enabled {
-		packDec.Codec = valuelog.BlockCodecMinLZ
 	}
 	if targetMaxK > packDec.MaxFrameK {
 		packDec.MaxFrameK = targetMaxK
@@ -591,7 +609,7 @@ func applyLeafPackFastAutoDecision(packIntent compresspolicy.Intent, packDec com
 			packDec.TargetFrameBytes = targetBytes
 		}
 	}
-	return packDec, useMinLZ
+	return packDec, true
 }
 
 func applyFastAutoMinLZToLeafProfiles(
@@ -932,6 +950,7 @@ type LeafGenerationPackStats struct {
 	InternalPagesVisited            int
 	SubtreesPruned                  int
 	CreatedFileIDs                  []uint32
+	ByteGuardRejected               bool
 	CopyAttempts                    int
 	CopyAborts                      int
 	RetryCopyTimeNanos              int64
@@ -1085,7 +1104,9 @@ func (db *DB) leafGenerationPackSelectedWithCarry(ctx context.Context, opts Leaf
 		resStats.RetryCopyTimeNanos = totalRetryCopyNanos
 		resStats.PrivatePagesDiscarded = totalPrivatePagesDiscarded
 		resStats.RetryApplyStages = totalRetryApplyStages
-		if packErr == nil || !compactStorageOnlyLeafPackPublishConflict(packErr) || len(curIDs) <= 1 {
+		if (packErr == nil && !resStats.ByteGuardRejected) ||
+			(packErr != nil && !compactStorageOnlyLeafPackPublishConflict(packErr)) ||
+			len(curIDs) <= 1 {
 			return resStats, packErr
 		}
 		if ctxErr := ctx.Err(); ctxErr != nil {
@@ -1301,19 +1322,7 @@ func (db *DB) leafGenerationPackLocked(ctx context.Context, opts LeafGenerationP
 			autoRawSinglePage:       opts.LeafFrameK <= 0,
 		}
 		if !opts.Force && isLeafPackFastAutoIntent(packIntent) && stats.SourceBytesTotal > 0 {
-			maxPhysical := stats.SourceBytesTotal
-			if leafPackHasConsolidation(selectedPlan) && len(selectedPlan.CandidateGenerationIDs) > 1 {
-				// Multi-generation small-file consolidation intentionally merges
-				// mostly-live generations to reduce file/generation debt where
-				// equal-codec/raw output can match SourceBytesTotal; allow a
-				// small frame-rounding slack while still blocking codec bloat.
-				slack := stats.SourceBytesTotal / 20
-				if slack < int64(page.PageSize) {
-					slack = int64(page.PageSize)
-				}
-				maxPhysical += slack
-			}
-			rewriteStats.maxPublishedPhysicalBytes = maxPhysical
+			rewriteStats.maxPublishedPhysicalBytes = leafPackFastAutoMaxPublishedPhysicalBytes(selectedPlan, stats.SourceBytesTotal)
 		}
 		leafFrameK := chooseLeafPackFrameK(packIntent, packDec, opts.LeafFrameK, defaultLeafProfile, leafPackSourceLivePages(selectedPlan), stats.SourceBytesLive)
 		stats.LeafFrameKChosen = leafFrameK
@@ -1328,7 +1337,7 @@ func (db *DB) leafGenerationPackLocked(ctx context.Context, opts LeafGenerationP
 			if removeErr == nil && (rewriteErr != nil || rewriteStats.abortedNonReclaiming) {
 				db.forgetRecycledLeafIfAbsent(layout.leafVLogDir, writer.createdSegments)
 			}
-		} else if rewriteStats.abortedNonReclaiming {
+		} else if rewriteStats.abortedNonReclaiming && !errors.Is(rewriteErr, ErrRecoveryRequired) {
 			db.forgetRecycledLeafIfAbsent(layout.leafVLogDir, writer.createdSegments)
 		}
 		rewriteStats.ApplyStages.CleanupTimeNanos += time.Since(cleanupStarted).Nanoseconds()
@@ -1373,6 +1382,7 @@ func (db *DB) leafGenerationPackLocked(ctx context.Context, opts LeafGenerationP
 			if cleanupErr := errors.Join(closeErr, removeErr); cleanupErr != nil {
 				return stats, fmt.Errorf("leaf generation pack: cleanup aborted non-reclaiming pack: %w", cleanupErr)
 			}
+			stats.ByteGuardRejected = true
 			stats.InternalPagesVisited = rewriteStats.InternalPagesVisited
 			stats.SubtreesPruned = rewriteStats.SubtreesPruned
 			return stats, nil
@@ -1486,21 +1496,36 @@ func (db *DB) leafGenerationPackAllocators(leafStartSeq uint32, nextRID uint64, 
 	return seqAlloc, ridAlloc, nil
 }
 
-func leafPackHasConsolidation(plan LeafGenerationPlan) bool {
-	if plan.ConsolidationCandidates > 0 {
-		return true
-	}
+func leafPackConsolidationBytes(plan LeafGenerationPlan) int64 {
+	var total int64
 	for _, g := range plan.Candidates {
-		if g.ConsolidationEligible {
-			return true
+		if g.ConsolidationEligible && g.BytesTotal > 0 {
+			total += g.BytesTotal
 		}
 	}
-	for _, g := range plan.Generations {
-		if g.ConsolidationEligible {
-			return true
+	return total
+}
+
+func leafPackFastAutoMaxPublishedPhysicalBytes(selectedPlan LeafGenerationPlan, sourceBytesTotal int64) int64 {
+	if sourceBytesTotal <= 0 {
+		return 0
+	}
+	maxPhysical := sourceBytesTotal
+	if len(selectedPlan.CandidateGenerationIDs) > 1 {
+		if consolidationBytes := leafPackConsolidationBytes(selectedPlan); consolidationBytes > 0 {
+			// Multi-generation small-file consolidation intentionally merges
+			// mostly-live generations to reduce file/generation debt where
+			// equal-codec/raw output can match SourceBytesTotal; allow a
+			// small frame-rounding slack scoped strictly to consolidation-only
+			// bytes while still blocking codec bloat on reclaim candidates.
+			slack := consolidationBytes / 20
+			if slack < int64(page.PageSize) {
+				slack = int64(page.PageSize)
+			}
+			maxPhysical += slack
 		}
 	}
-	return false
+	return maxPhysical
 }
 
 func selectedLeafGenerationPackPlan(selection LeafGenerationPackSelection) LeafGenerationPlan {

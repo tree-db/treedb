@@ -518,6 +518,20 @@ func TestW11_1_GenerationUsageAndPressureStatsParity(t *testing.T) {
 	assertGenUsageParity("after_publish", r1)
 	assertPressureBounds("after_publish")
 
+	// Verify PressureStats().Views stays in sync immediately after COWRoot.Acquire.
+	v, err := r1.Acquire(0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ps, auth := b.PressureStats(), b.Stats(); ps.Views != auth.Views || ps.Views != 1 {
+		v.Close()
+		t.Fatalf("after Acquire: PressureStats.Views=%d Stats.Views=%d, want 1", ps.Views, auth.Views)
+	}
+	v.Close()
+	if ps, auth := b.PressureStats(), b.Stats(); ps.Views != auth.Views || ps.Views != 0 {
+		t.Fatalf("after View.Close: PressureStats.Views=%d Stats.Views=%d, want 0", ps.Views, auth.Views)
+	}
+
 	// Fast lease carved -> PressureStats includes carved upper bound; after drain, exact parity.
 	fl, err := b.AcquireExternalValue(4096)
 	if err != nil {

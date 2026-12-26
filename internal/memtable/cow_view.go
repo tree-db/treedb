@@ -42,6 +42,7 @@ func (r *COWRoot) Acquire(extraBytes uint64) (*COWView, error) {
 		return nil, ErrCOWCapacity
 	}
 	b.stats.Views++
+	b.updateFastStatsLocked()
 	// Admission and the generation pin are complete. Allocate the admitted
 	// wrapper outside the budget lock; the retained reference from RetainOwned
 	// keeps the root alive even if its previous owners or the budget close

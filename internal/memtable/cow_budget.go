@@ -334,9 +334,13 @@ func (b *COWBudget) updateFastHeadroomLocked() {
 // suitable for producer pressure pre-checks without acquiring b.mu.
 // TotalBytes, ReservedBytes, and ExternalBytes include currently carved
 // fast-shard capacity (an exact upper bound on active fast-shard usage);
-// HistoryBytes, DeferredBytes, Generations, and Sources are exact at the
-// linearized update point. Callers that observe pressure should confirm with
-// authoritative Stats() if fast-shard slack could cause a false positive.
+// HistoryBytes, DeferredBytes, Views, Generations, and Sources are exact at the
+// linearized update point. ExternalLeases reflects locked/folded leases only
+// (lock-free fast-shard acquires intentionally do not maintain a global atomic
+// lease counter to avoid reintroducing a single contended cache line); pressure
+// evaluators such as nativeProducerPressureState do not read ExternalLeases.
+// Callers that observe pressure should confirm with authoritative Stats() if
+// fast-shard slack could cause a false positive.
 func (b *COWBudget) PressureStats() COWStats {
 	if b == nil {
 		return COWStats{}
@@ -616,9 +620,12 @@ func (b *COWBudget) carveNewFastShardLocked(bucket uint8, charge uint64) (*cowFa
 	s.state.Store((uint64(1) << cowFastLeasesShift) | (avail << cowFastMinShift) | avail)
 	b.fastExt.carved += chunk
 	b.fastExt.setCarvedBucketLocked(bucket, s)
-	b.fastExt.active[bucket].Store(s)
 	b.updatePeakWithFastUsageLocked()
+	// Publish the increased carved upper bound to fastHeadroom/PressureStats
+	// BEFORE exposing s in active[bucket] so lock-free readers cannot observe
+	// fast-shard leases ahead of their carved bytes in PressureStats.
 	b.updateFastHeadroomLocked()
+	b.fastExt.active[bucket].Store(s)
 	return s, true
 }
 
@@ -643,22 +650,32 @@ func (b *COWBudget) refillFastShardLocked(s *cowFastExtShard, needBytes uint64, 
 	if addLease && b.stats.ExternalLeases > int(^uint(0)>>1)-int(cowFastLeasesMask) {
 		return false
 	}
+	// Publish the carved delta to fastHeadroom/PressureStats BEFORE the CAS
+	// exposes the additional credit to concurrent lock-free acquires. Roll back
+	// if the CAS loop cannot complete.
+	b.fastExt.carved += delta
+	b.updateFastHeadroomLocked()
+	rollback := func() bool {
+		b.fastExt.carved -= delta
+		b.updateFastHeadroomLocked()
+		return false
+	}
 	// Atomically shift avail and minAvail by +delta (minus needBytes on avail)
 	// in a single CAS so peak accounting is strictly linearizable with every
 	// concurrent lock-free acquire, resize, and release.
 	for {
 		cur := s.state.Load()
 		if cur&cowFastShardFrozen != 0 {
-			return false
+			return rollback()
 		}
 		curAvail := cur & cowFastAvailMask
 		curMin := (cur >> cowFastMinShift) & cowFastMinMask
 		leases := (cur >> cowFastLeasesShift) & cowFastLeasesMask
 		if addLease && leases >= cowFastLeasesMask {
-			return false
+			return rollback()
 		}
 		if curAvail+delta < needBytes || curAvail+delta-needBytes > cowFastAvailMask {
-			return false
+			return rollback()
 		}
 		newAvail := curAvail + delta - needBytes
 		newMin := curMin + delta
@@ -666,7 +683,7 @@ func (b *COWBudget) refillFastShardLocked(s *cowFastExtShard, needBytes uint64, 
 			newMin = newAvail
 		}
 		if newMin > cowFastMinMask {
-			return false
+			return rollback()
 		}
 		nextLeases := leases
 		if addLease {
@@ -678,7 +695,6 @@ func (b *COWBudget) refillFastShardLocked(s *cowFastExtShard, needBytes uint64, 
 		}
 	}
 	s.carved += delta
-	b.fastExt.carved += delta
 	b.updatePeakWithFastUsageLocked()
 	b.updateFastHeadroomLocked()
 	return true
@@ -1782,6 +1798,7 @@ type cowGeneration struct {
 	reservedCharge    uint64
 	constructionLease *COWExternalLease
 	nativeSource      *COWNativeSourceReservation // opt-in original native cohort
+	usageSeq          atomic.Uint32               // seqlock guarding lock-free (historyAtomic, pendingAtomic) snapshot
 	frozen, retired   bool
 	rawSourceReserved bool // cache first-dirty admission; independent of native source cells
 	drainClaimed      bool
@@ -1798,7 +1815,10 @@ func (g *cowGeneration) historyLocked() uint64 {
 }
 
 func (g *cowGeneration) addHistoryLocked(delta uint64) {
+	seq := g.usageSeq.Load()
+	g.usageSeq.Store(seq + 1)
 	g.historyAtomic.Store(g.historyAtomic.Load() + delta)
+	g.usageSeq.Store(seq + 2)
 }
 
 func (g *cowGeneration) pendingLocked() uint64 {
@@ -1806,13 +1826,28 @@ func (g *cowGeneration) pendingLocked() uint64 {
 }
 
 func (g *cowGeneration) addPendingLocked(delta uint64) {
+	seq := g.usageSeq.Load()
+	g.usageSeq.Store(seq + 1)
 	g.pending += delta
 	g.pendingAtomic.Store(g.pending)
+	g.usageSeq.Store(seq + 2)
 }
 
 func (g *cowGeneration) subPendingLocked(delta uint64) {
+	seq := g.usageSeq.Load()
+	g.usageSeq.Store(seq + 1)
 	g.pending -= delta
 	g.pendingAtomic.Store(g.pending)
+	g.usageSeq.Store(seq + 2)
+}
+
+func (g *cowGeneration) commitPendingToHistoryLocked(pendingSub, historyAdd uint64) {
+	seq := g.usageSeq.Load()
+	g.usageSeq.Store(seq + 1)
+	g.historyAtomic.Store(g.historyAtomic.Load() + historyAdd)
+	g.pending -= pendingSub
+	g.pendingAtomic.Store(g.pending)
+	g.usageSeq.Store(seq + 2)
 }
 
 // All generation fields are guarded by budget.mu. Fixed-capacity identity and

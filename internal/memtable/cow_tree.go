@@ -3,6 +3,7 @@ package memtable
 import (
 	"bytes"
 	"fmt"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"unsafe"
@@ -306,8 +307,7 @@ func promoteStagedForkCharge(g *cowGeneration, charge uint64) {
 	}
 	b := g.budget
 	b.mu.Lock()
-	g.addHistoryLocked(charge)
-	g.subPendingLocked(charge)
+	g.commitPendingToHistoryLocked(charge, charge)
 	b.stats.DeferredBytes -= charge
 	b.stats.HistoryBytes += charge
 	if g.retired {
@@ -2239,8 +2239,7 @@ func (p *COWPrepared) Publish() *COWRoot {
 	g := w.generation
 	b := g.budget
 	b.mu.Lock()
-	g.addHistoryLocked(p.charge.History())
-	g.subPendingLocked(p.charge.Total())
+	g.commitPendingToHistoryLocked(p.charge.Total(), p.charge.History())
 	if p.staged {
 		b.stats.DeferredBytes -= p.charge.Total()
 		p.staged = false
@@ -2635,14 +2634,29 @@ func (r *COWRoot) GenerationUsage() (COWGenerationUsage, error) {
 	if b.closedAtomic.Load() {
 		return COWGenerationUsage{}, ErrCOWClosed
 	}
-	// Load pending before history (matching Publish's history-before-pending
-	// store order) so a concurrent Publish cannot underreport History+Pending.
-	pending := g.pendingAtomic.Load()
-	history := g.historyAtomic.Load()
-	if b.closedAtomic.Load() {
+	for retries := 0; retries < 8; retries++ {
+		seq1 := g.usageSeq.Load()
+		if seq1&1 != 0 {
+			runtime.Gosched()
+			continue
+		}
+		history := g.historyAtomic.Load()
+		pending := g.pendingAtomic.Load()
+		if b.closedAtomic.Load() {
+			return COWGenerationUsage{}, ErrCOWClosed
+		}
+		if g.usageSeq.Load() == seq1 {
+			return COWGenerationUsage{HistoryBytes: history, PendingBytes: pending, MaxGenerationBytes: b.limits.MaxGenerationBytes}, nil
+		}
+	}
+	b.mu.Lock()
+	if b.closed {
+		b.mu.Unlock()
 		return COWGenerationUsage{}, ErrCOWClosed
 	}
-	return COWGenerationUsage{HistoryBytes: history, PendingBytes: pending, MaxGenerationBytes: b.limits.MaxGenerationBytes}, nil
+	usage := COWGenerationUsage{HistoryBytes: g.generationHistoryLocked(), PendingBytes: g.pending, MaxGenerationBytes: b.limits.MaxGenerationBytes}
+	b.mu.Unlock()
+	return usage, nil
 }
 
 func (r *COWRoot) Release() COWRetirement {

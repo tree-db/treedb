@@ -263,6 +263,7 @@ type leafRefRewriteCtx struct {
 	coalescedOutputLeaves int
 
 	internalMap                map[uint64]uint64 // old internal page id -> new page id
+	retiredCommittedAuxPages   map[uint64]struct{}
 	internalSplitRemap         map[uint64]internalSplitRewriteResult
 	internalRemapInline        [leafRefRewriteInlineRemapCap]leafRefRewriteRemap
 	internalRemapInlineLen     int
@@ -975,6 +976,26 @@ func findUnreferencedOuterLeafFileIDs(p *pager.Pager, rootIDs []uint64, candidat
 				}
 			}
 		case page.PageTypeInternal:
+			if n.IsTwigMetaPage() {
+				kind, kErr := node.TwigMetaPageKind(data)
+				if kErr != nil {
+					return kErr
+				}
+				if kind == node.TwigMetaKindBloom {
+					return nil
+				}
+				v, vErr := node.ParseTwigMetaView(data)
+				if vErr != nil {
+					return vErr
+				}
+				for r := 0; r < node.TwigMetaRunCount && len(remaining) > 0; r++ {
+					rPages := v.RunPages(r)
+					for i := 0; i < rPages && len(remaining) > 0; i++ {
+						delete(remaining, v.Desc(r, i).Ptr.ValueLogFileID())
+					}
+				}
+				return nil
+			}
 			count := n.Count()
 			for i := uint16(0); i < count && len(remaining) > 0 && !budgetExceeded; i++ {
 				_, childRef, err := n.GetInternalEntryRefView(i)
@@ -986,6 +1007,11 @@ func findUnreferencedOuterLeafFileIDs(p *pager.Pager, rootIDs []uint64, candidat
 					continue
 				}
 				if err := walk(childRef.Page); err != nil {
+					return err
+				}
+			}
+			if n.HasInternalTwigMeta() && len(remaining) > 0 && !budgetExceeded {
+				if err := walk(n.InternalTwigMetaPageID()); err != nil {
 					return err
 				}
 			}
@@ -3019,12 +3045,28 @@ func (c *leafRefRewriteCtx) rewriteNodeSplit(id uint64) ([]internalRewriteEntry,
 			return nil, node.BuilderOptions{}, false, err
 		}
 
-		targetMetaID := uint64(0)
-		oldMetaID := uint64(0)
-		oldBloomID := uint64(0)
-		metaChanged := false
-		hasDirtySubtree := n.HasTwigSubtreeDirty()
-		if n.HasInternalTwigMeta() {
+		type metaPendingPtr struct {
+			run  int
+			idx  int
+			desc node.TwigDeltaPageDesc
+		}
+		type metaMappedPtr struct {
+			run    int
+			idx    int
+			newPtr page.LeafLogPtr
+		}
+		var (
+			hasTwigMeta      = n.HasInternalTwigMeta()
+			oldMetaID        uint64
+			oldBloomID       uint64
+			oldMetaView      node.TwigMetaView
+			metaNeedsRewrite bool
+			metaMapped       []metaMappedPtr
+			metaPend         []metaPendingPtr
+			metaNeedList     []page.LeafLogPtr
+			hasDirtySubtree  = n.HasTwigSubtreeDirty()
+		)
+		if hasTwigMeta {
 			oldMetaID = n.InternalTwigMetaPageID()
 			if oldMetaID == 0 {
 				return nil, node.BuilderOptions{}, false, node.ErrCorruptedNode
@@ -3033,7 +3075,8 @@ func (c *leafRefRewriteCtx) rewriteNodeSplit(id uint64) ([]internalRewriteEntry,
 			if mErr != nil {
 				return nil, node.BuilderOptions{}, false, mErr
 			}
-			oldMetaView, vErr := node.ParseTwigMetaView(oldMetaData)
+			var vErr error
+			oldMetaView, vErr = node.ParseTwigMetaView(oldMetaData)
 			if vErr != nil {
 				return nil, node.BuilderOptions{}, false, vErr
 			}
@@ -3049,38 +3092,21 @@ func (c *leafRefRewriteCtx) rewriteNodeSplit(id uint64) ([]internalRewriteEntry,
 				return nil, node.BuilderOptions{}, false, aErr
 			}
 
-			type metaPendingPtr struct {
-				run  int
-				idx  int
-				desc node.TwigDeltaPageDesc
-			}
-			var (
-				metaNext     node.TwigMetaData
-				metaLoaded   bool
-				metaPend     []metaPendingPtr
-				metaNeedList []page.LeafLogPtr
-			)
-			ensureMetaLoaded := func() error {
-				if metaLoaded {
-					return nil
-				}
-				if lErr := metaNext.LoadFromView(oldMetaView); lErr != nil {
-					return lErr
-				}
-				metaLoaded = true
-				return nil
-			}
+			// Inspect delta-run pointers without calling rewriteLeafRefBatch yet:
+			// if the rebuilt height-1 twig overflows 4096 B, splitRewrittenDirtyTwig
+			// must read from the original committed oldMetaView rather than unflushed
+			// newly appended pointers.
 			for r := 0; r < node.TwigMetaRunCount; r++ {
 				rPages := oldMetaView.RunPages(r)
 				for i := 0; i < rPages; i++ {
 					desc := oldMetaView.Desc(r, i)
 					if mapped, ok := c.lookupLeafPtrRemap(desc.Ptr); ok {
-						if lErr := ensureMetaLoaded(); lErr != nil {
-							return nil, node.BuilderOptions{}, false, lErr
-						}
-						slot := metaNext.RunDescSlice(r)
-						slot[i].Ptr = mapped.Log.WithKnownNoValuePtrs(desc.Ptr.HasKnownNoValuePtrs())
-						metaChanged = true
+						metaMapped = append(metaMapped, metaMappedPtr{
+							run:    r,
+							idx:    i,
+							newPtr: mapped.Log.WithKnownNoValuePtrs(desc.Ptr.HasKnownNoValuePtrs()),
+						})
+						metaNeedsRewrite = true
 						continue
 					}
 					shouldRewrite, rErr := c.shouldRewriteLeafRef(desc.Ptr)
@@ -3090,74 +3116,12 @@ func (c *leafRefRewriteCtx) rewriteNodeSplit(id uint64) ([]internalRewriteEntry,
 					if shouldRewrite {
 						metaPend = append(metaPend, metaPendingPtr{run: r, idx: i, desc: desc})
 						metaNeedList = append(metaNeedList, desc.Ptr)
+						metaNeedsRewrite = true
 					}
 				}
 			}
-			if len(metaNeedList) > 0 {
-				refs, rErr := c.rewriteLeafRefBatch(metaNeedList)
-				if rErr != nil {
-					return nil, node.BuilderOptions{}, false, rErr
-				}
-				if lErr := ensureMetaLoaded(); lErr != nil {
-					return nil, node.BuilderOptions{}, false, lErr
-				}
-				for i, mp := range metaPend {
-					slot := metaNext.RunDescSlice(mp.run)
-					slot[mp.idx].Ptr = refs[i].Log.WithKnownNoValuePtrs(mp.desc.Ptr.HasKnownNoValuePtrs())
-				}
-				metaChanged = true
-			}
-			if metaChanged {
-				if c.alloc == nil {
-					return nil, node.BuilderOptions{}, false, errors.New("vlog-rewrite: missing allocator")
-				}
-				newMetaID, aErr := c.alloc.Alloc(oldMetaID)
-				if aErr != nil {
-					return nil, node.BuilderOptions{}, false, aErr
-				}
-				newBloomID, aErr := c.alloc.Alloc(newMetaID)
-				if aErr != nil {
-					return nil, node.BuilderOptions{}, false, errors.Join(aErr, freeOptionalAllocatedPages(c.alloc, []uint64{newMetaID}))
-				}
-				metaBuf, gErr := c.pager.GetForWrite(newMetaID)
-				if gErr != nil {
-					return nil, node.BuilderOptions{}, false, errors.Join(gErr, freeOptionalAllocatedPages(c.alloc, []uint64{newMetaID, newBloomID}))
-				}
-				bloomBuf, gErr := c.pager.GetForWrite(newBloomID)
-				if gErr != nil {
-					return nil, node.BuilderOptions{}, false, errors.Join(gErr, freeOptionalAllocatedPages(c.alloc, []uint64{newMetaID, newBloomID}))
-				}
-				if eErr := metaNext.EncodeInto(metaBuf, newMetaID, bloomBuf, newBloomID); eErr != nil {
-					return nil, node.BuilderOptions{}, false, errors.Join(eErr, freeOptionalAllocatedPages(c.alloc, []uint64{newMetaID, newBloomID}))
-				}
-				if c.db != nil {
-					if curIdx := c.db.idx.Load(); curIdx != nil && curIdx.twigMetaCache != nil {
-						if oldMetaID < leafGenerationPackPrivatePageIDBase {
-							curIdx.twigMetaCache.Delete(oldMetaID)
-						}
-						if newMetaID < leafGenerationPackPrivatePageIDBase {
-							curIdx.twigMetaCache.Put(newMetaID, newBloomID, metaBuf, bloomBuf)
-						}
-					}
-				}
-				if oldMetaID != 0 {
-					c.retired = append(c.retired, oldMetaID)
-					if oldMetaID < leafGenerationPackPrivatePageIDBase {
-						rewrittenChildIDs = append(rewrittenChildIDs, oldMetaID)
-						c.storeInternalRemap(oldMetaID, newMetaID)
-					}
-				}
-				if oldBloomID != 0 {
-					c.retired = append(c.retired, oldBloomID)
-					if oldBloomID < leafGenerationPackPrivatePageIDBase {
-						rewrittenChildIDs = append(rewrittenChildIDs, oldBloomID)
-						c.storeInternalRemap(oldBloomID, newBloomID)
-					}
-				}
-				targetMetaID = newMetaID
+			if metaNeedsRewrite {
 				changed = true
-			} else {
-				targetMetaID = oldMetaID
 			}
 		}
 
@@ -3183,17 +3147,21 @@ func (c *leafRefRewriteCtx) rewriteNodeSplit(id uint64) ([]internalRewriteEntry,
 			}
 			buf, err := c.pager.GetForWrite(newID)
 			if err != nil {
-				return nil, node.BuilderOptions{}, false, err
+				return nil, node.BuilderOptions{}, false, errors.Join(err, freeOptionalAllocatedPages(c.alloc, []uint64{newID}))
 			}
 			// Staging mixes virtual private IDs and ordinary source IDs. Prefix-compressed
 			// internal pages use 64-bit zigzag uvarint deltas (no uint32 span limit).
 			b := node.NewBuilderWithOptions(buf, page.PageTypeInternal, builderOpts)
 			b.SetPageID(newID)
-			if targetMetaID != 0 {
-				b.SetInternalTwigMetaPageID(targetMetaID)
+			if hasTwigMeta {
+				// Reserve the exact 8-byte TwigMeta footer slack with oldMetaID; if
+				// metaNeedsRewrite is true and the page fits, we swap in newMetaID
+				// before FinishNoNode.
+				b.SetInternalTwigMetaPageID(oldMetaID)
 			}
 			if low, high, ok, err := n.InternalFenceBounds(); err != nil {
-				return nil, node.BuilderOptions{}, false, err
+				b.ReleaseScratch()
+				return nil, node.BuilderOptions{}, false, errors.Join(err, freeOptionalAllocatedPages(c.alloc, []uint64{newID}))
 			} else if ok {
 				b.SetInternalFenceBounds(low, high)
 			}
@@ -3201,21 +3169,90 @@ func (c *leafRefRewriteCtx) rewriteNodeSplit(id uint64) ([]internalRewriteEntry,
 			for i := uint16(0); i < count; i++ {
 				keyView, _, err := n.GetInternalEntryRefView(i)
 				if err != nil {
-					return nil, node.BuilderOptions{}, false, err
+					b.ReleaseScratch()
+					return nil, node.BuilderOptions{}, false, errors.Join(err, freeOptionalAllocatedPages(c.alloc, []uint64{newID}))
 				}
 				if err := b.AddInternalChildRef(keyView, childRefs[int(i)]); err != nil {
 					if errors.Is(err, node.ErrNodeFull) {
 						overflowed = true
 						reusableID = newID
 						reusableBuf = buf
+						b.ReleaseScratch()
 						break
 					}
-					return nil, node.BuilderOptions{}, false, err
+					b.ReleaseScratch()
+					return nil, node.BuilderOptions{}, false, errors.Join(err, freeOptionalAllocatedPages(c.alloc, []uint64{newID}))
 				}
 			}
 			if !overflowed {
+				if hasTwigMeta && metaNeedsRewrite {
+					var metaNext node.TwigMetaData
+					if lErr := metaNext.LoadFromView(oldMetaView); lErr != nil {
+						b.ReleaseScratch()
+						return nil, node.BuilderOptions{}, false, errors.Join(lErr, freeOptionalAllocatedPages(c.alloc, []uint64{newID}))
+					}
+					for _, mm := range metaMapped {
+						slot := metaNext.RunDescSlice(mm.run)
+						slot[mm.idx].Ptr = mm.newPtr
+					}
+					if len(metaNeedList) > 0 {
+						refs, rErr := c.rewriteLeafRefBatch(metaNeedList)
+						if rErr != nil {
+							b.ReleaseScratch()
+							return nil, node.BuilderOptions{}, false, errors.Join(rErr, freeOptionalAllocatedPages(c.alloc, []uint64{newID}))
+						}
+						for i, mp := range metaPend {
+							slot := metaNext.RunDescSlice(mp.run)
+							slot[mp.idx].Ptr = refs[i].Log.WithKnownNoValuePtrs(mp.desc.Ptr.HasKnownNoValuePtrs())
+						}
+					}
+					newMetaID, aErr := c.alloc.Alloc(oldMetaID)
+					if aErr != nil {
+						b.ReleaseScratch()
+						return nil, node.BuilderOptions{}, false, errors.Join(aErr, freeOptionalAllocatedPages(c.alloc, []uint64{newID}))
+					}
+					newBloomID, aErr := c.alloc.Alloc(newMetaID)
+					if aErr != nil {
+						b.ReleaseScratch()
+						return nil, node.BuilderOptions{}, false, errors.Join(aErr, freeOptionalAllocatedPages(c.alloc, []uint64{newID, newMetaID}))
+					}
+					metaBuf, gErr := c.pager.GetForWrite(newMetaID)
+					if gErr != nil {
+						b.ReleaseScratch()
+						return nil, node.BuilderOptions{}, false, errors.Join(gErr, freeOptionalAllocatedPages(c.alloc, []uint64{newID, newMetaID, newBloomID}))
+					}
+					bloomBuf, gErr := c.pager.GetForWrite(newBloomID)
+					if gErr != nil {
+						b.ReleaseScratch()
+						return nil, node.BuilderOptions{}, false, errors.Join(gErr, freeOptionalAllocatedPages(c.alloc, []uint64{newID, newMetaID, newBloomID}))
+					}
+					if eErr := metaNext.EncodeInto(metaBuf, newMetaID, bloomBuf, newBloomID); eErr != nil {
+						b.ReleaseScratch()
+						return nil, node.BuilderOptions{}, false, errors.Join(eErr, freeOptionalAllocatedPages(c.alloc, []uint64{newID, newMetaID, newBloomID}))
+					}
+					if c.fencedRebase && c.db != nil && newMetaID < leafGenerationPackPrivatePageIDBase {
+						if curIdx := c.db.idx.Load(); curIdx != nil && curIdx.twigMetaCache != nil {
+							curIdx.twigMetaCache.Put(newMetaID, newBloomID, metaBuf, bloomBuf)
+						}
+					}
+					if oldMetaID != 0 {
+						c.retired = append(c.retired, oldMetaID)
+						if oldMetaID < leafGenerationPackPrivatePageIDBase {
+							rewrittenChildIDs = append(rewrittenChildIDs, oldMetaID)
+							c.markRetiredCommittedAuxPage(oldMetaID)
+						}
+					}
+					if oldBloomID != 0 {
+						c.retired = append(c.retired, oldBloomID)
+						if oldBloomID < leafGenerationPackPrivatePageIDBase {
+							rewrittenChildIDs = append(rewrittenChildIDs, oldBloomID)
+							c.markRetiredCommittedAuxPage(oldBloomID)
+						}
+					}
+					b.SetInternalTwigMetaPageID(newMetaID)
+				}
 				b.FinishNoNode()
-				if targetMetaID == 0 && hasDirtySubtree {
+				if !hasTwigMeta && hasDirtySubtree {
 					node.SetTwigSubtreeDirtyFlag(buf)
 				}
 				if id != 0 {
@@ -3227,8 +3264,8 @@ func (c *leafRefRewriteCtx) rewriteNodeSplit(id uint64) ([]internalRewriteEntry,
 			}
 		}
 
-		if targetMetaID != 0 {
-			outPages, sErr := c.splitRewrittenDirtyTwig(&n, id, childRefs, builderOpts, targetMetaID, metaChanged, oldMetaID, oldBloomID, &rewrittenChildIDs, reusableID, reusableBuf)
+		if hasTwigMeta {
+			outPages, sErr := c.splitRewrittenDirtyTwig(&n, id, childRefs, builderOpts, oldMetaID, oldBloomID, oldMetaView, &rewrittenChildIDs, reusableID, reusableBuf)
 			if sErr != nil {
 				return nil, node.BuilderOptions{}, false, sErr
 			}
@@ -3330,6 +3367,13 @@ func (c *leafRefRewriteCtx) appendSplitDirtyTwigLeafPage(leafPage []byte, hasVal
 		if err != nil {
 			return page.LeafLogPtr{}, err
 		}
+		// Guard against an unrotated leaf page log appending back into one of
+		// the packed source generations.
+		if shouldRewrite, checkErr := c.shouldRewriteLeafRef(newPtr); checkErr != nil {
+			return page.LeafLogPtr{}, checkErr
+		} else if shouldRewrite {
+			return page.LeafLogPtr{}, errLeafGenerationPackPublishConflict
+		}
 		c.copied++
 		c.copiedBytes += int64(len(leafPage))
 		c.fencedRebaseLeavesRemaining--
@@ -3354,36 +3398,24 @@ func (c *leafRefRewriteCtx) appendSplitDirtyTwigLeafPage(leafPage []byte, hasVal
 // splitRewrittenDirtyTwig handles the rare case where rewriting leaf pointers
 // on a dirty height-1 twig expands the internal page past 4096 B. It splits the
 // base child refs across 2+ height-1 twigs (each reserving 8 B TwigMeta footer
-// slack), partitions each delta run's entries across the resulting child spans
-// with rebased [FirstChild, LastChild] indices, writes fresh [TwigMeta,
-// TwigBloom] pairs for non-empty halves, and retires the old metadata pair.
+// slack), reads delta entries directly from the committed readable oldMetaView,
+// partitions each delta run's entries across the resulting child spans with
+// rebased [FirstChild, LastChild] indices, writes fresh [TwigMeta, TwigBloom]
+// pairs for non-empty halves, and retires [oldMetaID, oldBloomID].
 func (c *leafRefRewriteCtx) splitRewrittenDirtyTwig(
 	n *node.Node,
 	origID uint64,
 	childRefs []page.ChildRef,
 	builderOpts node.BuilderOptions,
-	curMetaID uint64,
-	metaAlreadyRewritten bool,
 	oldMetaID uint64,
 	oldBloomID uint64,
+	oldMetaView node.TwigMetaView,
 	rewrittenChildIDs *[]uint64,
 	reusableID uint64,
 	reusableBuf []byte,
 ) ([]internalRewriteEntry, error) {
 	count := int(n.Count())
 	if count == 0 || len(childRefs) != count {
-		return nil, node.ErrCorruptedNode
-	}
-	curMetaData, err := c.pager.Get(curMetaID)
-	if err != nil {
-		return nil, err
-	}
-	curMetaView, err := node.ParseTwigMetaView(curMetaData)
-	if err != nil {
-		return nil, err
-	}
-	curBloomID := curMetaView.BloomPageID()
-	if curBloomID == 0 {
 		return nil, node.ErrCorruptedNode
 	}
 
@@ -3417,25 +3449,28 @@ func (c *leafRefRewriteCtx) splitRewrittenDirtyTwig(
 				if errors.Is(err, node.ErrNodeFull) && end > start {
 					break
 				}
+				pb.ReleaseScratch()
 				return nil, err
 			}
 			end++
 		}
+		pb.ReleaseScratch()
 		parts = append(parts, childPartition{start: start, end: end})
 		start = end
 	}
 
-	// 2. Partition all delta entries from curMetaView across (partIdx, run).
+	// 2. Partition all delta entries from the original readable oldMetaView
+	//    across (partIdx, run).
 	type partDeltaEntry struct {
 		key        []byte
 		val        []byte
 		valPtr     page.ValuePtr
 		flags      byte
 		rev        page.EntryRevision
-		hasRev     bool
 		localChild uint16
 	}
 	partRuns := make([][node.TwigMetaRunCount][]partDeltaEntry, len(parts))
+	var runHasRev [node.TwigMetaRunCount]bool
 	findPart := func(origChild int) (int, uint16) {
 		for pi, p := range parts {
 			if origChild >= p.start && origChild < p.end {
@@ -3446,13 +3481,13 @@ func (c *leafRefRewriteCtx) splitRewrittenDirtyTwig(
 		return last, uint16(parts[last].end - parts[last].start - 1)
 	}
 	for r := 0; r < node.TwigMetaRunCount; r++ {
-		rPages := curMetaView.RunPages(r)
+		rPages := oldMetaView.RunPages(r)
 		if rPages == 0 {
 			continue
 		}
 		runPtrs := make([]page.LeafLogPtr, rPages)
 		for i := 0; i < rPages; i++ {
-			runPtrs[i] = curMetaView.Desc(r, i).Ptr
+			runPtrs[i] = oldMetaView.Desc(r, i).Ptr
 		}
 		rawPages, err := c.readLeafPagesBatch(runPtrs)
 		if err != nil {
@@ -3464,7 +3499,9 @@ func (c *leafRefRewriteCtx) splitRewrittenDirtyTwig(
 				return nil, node.ErrCorruptedNode
 			}
 			lcnt := ln.Count()
-			hasRev := ln.LeafEntryRevisionsEnabled()
+			if ln.LeafEntryRevisionsEnabled() {
+				runHasRev[r] = true
+			}
 			for i := uint16(0); i < lcnt; i++ {
 				k, v, vp, fl, rev, gErr := ln.GetLeafEntryViewWithRevision(i)
 				if gErr != nil {
@@ -3478,7 +3515,6 @@ func (c *leafRefRewriteCtx) splitRewrittenDirtyTwig(
 					valPtr:     vp,
 					flags:      fl,
 					rev:        rev,
-					hasRev:     hasRev,
 					localChild: localChild,
 				})
 			}
@@ -3488,6 +3524,9 @@ func (c *leafRefRewriteCtx) splitRewrittenDirtyTwig(
 	// 3. Emit each split height-1 twig page plus its paired [TwigMeta, TwigBloom]
 	//    (if any delta entries landed in that partition).
 	var allocIDs []uint64
+	if reusableID != 0 {
+		allocIDs = append(allocIDs, reusableID)
+	}
 	rollback := func(opErr error) ([]internalRewriteEntry, error) {
 		return nil, errors.Join(opErr, freeOptionalAllocatedPages(c.alloc, allocIDs))
 	}
@@ -3519,7 +3558,7 @@ func (c *leafRefRewriteCtx) splitRewrittenDirtyTwig(
 				for i < len(entries) {
 					e := entries[i]
 					var addErr error
-					if e.hasRev {
+					if runHasRev[r] {
 						addErr = lb.AddLeafEntryWithRevision(e.key, e.val, e.flags, e.valPtr, e.rev)
 					} else {
 						addErr = lb.AddLeafEntry(e.key, e.val, e.flags, e.valPtr)
@@ -3528,6 +3567,7 @@ func (c *leafRefRewriteCtx) splitRewrittenDirtyTwig(
 						if errors.Is(addErr, node.ErrNodeFull) && added > 0 {
 							break
 						}
+						lb.ReleaseScratch()
 						return rollback(addErr)
 					}
 					if e.flags&node.FlagPointer != 0 {
@@ -3581,7 +3621,7 @@ func (c *leafRefRewriteCtx) splitRewrittenDirtyTwig(
 			if eErr := subMeta.EncodeInto(mBuf, mid, bBuf, bid); eErr != nil {
 				return rollback(eErr)
 			}
-			if c.db != nil && mid < leafGenerationPackPrivatePageIDBase {
+			if c.fencedRebase && c.db != nil && mid < leafGenerationPackPrivatePageIDBase {
 				if curIdx := c.db.idx.Load(); curIdx != nil && curIdx.twigMetaCache != nil {
 					curIdx.twigMetaCache.Put(mid, bid, mBuf, bBuf)
 				}
@@ -3615,6 +3655,7 @@ func (c *leafRefRewriteCtx) splitRewrittenDirtyTwig(
 		}
 		for ci := part.start; ci < part.end; ci++ {
 			if err := tb.AddInternalChildRef(keys[ci], childRefs[ci]); err != nil {
+				tb.ReleaseScratch()
 				return rollback(err)
 			}
 		}
@@ -3625,26 +3666,21 @@ func (c *leafRefRewriteCtx) splitRewrittenDirtyTwig(
 		})
 	}
 
-	// 4. Retire/free superseded metadata pair.
-	if metaAlreadyRewritten {
-		_ = freeOptionalAllocatedPages(c.alloc, []uint64{curMetaID, curBloomID})
-	} else {
-		if oldMetaID != 0 {
-			c.retired = append(c.retired, oldMetaID)
-			if oldMetaID < leafGenerationPackPrivatePageIDBase {
-				*rewrittenChildIDs = append(*rewrittenChildIDs, oldMetaID)
-				if c.db != nil {
-					if curIdx := c.db.idx.Load(); curIdx != nil && curIdx.twigMetaCache != nil {
-						curIdx.twigMetaCache.Delete(oldMetaID)
-					}
-				}
-			}
+	// 4. Retire superseded metadata pair via both c.retired and
+	//    retiredCommittedAuxPages so collectRewrittenCommittedRetired always
+	//    retires them on live publication.
+	if oldMetaID != 0 {
+		c.retired = append(c.retired, oldMetaID)
+		if oldMetaID < leafGenerationPackPrivatePageIDBase {
+			*rewrittenChildIDs = append(*rewrittenChildIDs, oldMetaID)
+			c.markRetiredCommittedAuxPage(oldMetaID)
 		}
-		if oldBloomID != 0 {
-			c.retired = append(c.retired, oldBloomID)
-			if oldBloomID < leafGenerationPackPrivatePageIDBase {
-				*rewrittenChildIDs = append(*rewrittenChildIDs, oldBloomID)
-			}
+	}
+	if oldBloomID != 0 {
+		c.retired = append(c.retired, oldBloomID)
+		if oldBloomID < leafGenerationPackPrivatePageIDBase {
+			*rewrittenChildIDs = append(*rewrittenChildIDs, oldBloomID)
+			c.markRetiredCommittedAuxPage(oldBloomID)
 		}
 	}
 	return out, nil
@@ -3980,6 +4016,16 @@ func (c *leafRefRewriteCtx) hasInternalRewrite(id uint64) bool {
 	return false
 }
 
+func (c *leafRefRewriteCtx) markRetiredCommittedAuxPage(id uint64) {
+	if c == nil || id == 0 || id >= leafGenerationPackPrivatePageIDBase {
+		return
+	}
+	if c.retiredCommittedAuxPages == nil {
+		c.retiredCommittedAuxPages = make(map[uint64]struct{}, 8)
+	}
+	c.retiredCommittedAuxPages[id] = struct{}{}
+}
+
 func (c *leafRefRewriteCtx) collectRewrittenCommittedRetired(rootIDs []uint64) []uint64 {
 	if c == nil || len(rootIDs) == 0 {
 		return nil
@@ -3994,7 +4040,8 @@ func (c *leafRefRewriteCtx) collectRewrittenCommittedRetired(rootIDs []uint64) [
 		if _, seen := visited[id]; seen {
 			return
 		}
-		if !c.hasInternalRewrite(id) {
+		_, isAux := c.retiredCommittedAuxPages[id]
+		if !c.hasInternalRewrite(id) && !isAux {
 			return
 		}
 		visited[id] = struct{}{}

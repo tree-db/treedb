@@ -5,11 +5,15 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"path/filepath"
+	"slices"
 	"sync/atomic"
 	"testing"
 
 	"treedb.dev/engine/page"
+	"treedb.dev/internal/freelist"
 	"treedb.dev/internal/node"
+	"treedb.dev/internal/pager"
 	"treedb.dev/internal/tree"
 	"treedb.dev/internal/valuelog"
 )
@@ -824,4 +828,470 @@ func TestTwigLogLeafGenerationPackFromPlanAndFencedRebasePreservesDirtyTwigs(t *
 		t.Fatalf("VacuumIndexOnline after pack+reopen+drain: %v", err)
 	}
 	verifyModel(d2)
+}
+
+func TestTwigLogLeafGenerationPackHeight2DefaultCoalescePreservesDirtyTwigs(t *testing.T) {
+	if leafGenerationPackCoalesceDisabled.Load() {
+		t.Fatal("expected default height-1 leaf-pack coalescing to be enabled")
+	}
+	dir := t.TempDir()
+	opts := Options{
+		Dir:                            dir,
+		IndexOuterLeavesInValueLog:     true,
+		IndexInternalPrefixCompression: true,
+		IndexInternalCompactChildRefs:  true,
+		LeafPrefixCompression:          true,
+		IndexColumnarLeaves:            true,
+	}
+	d, err := Open(opts)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	leafLog := newRewriteWriter(ValueLogDirPath(dir), 0, 0, 64<<20)
+	leafLog.ConfigureLeafLog(LeafLogDirPath(dir), rewriteLeafLogLaneID, 1)
+	leafLog.cipher = d.frameCipher
+	leafLog.blockCompression = true
+	d.SetLeafPageLog(leafLog)
+	defer func() {
+		if leafLog != nil {
+			d.SetLeafPageLog(nil)
+			_ = leafLog.Close()
+		}
+		if d != nil {
+			_ = d.Close()
+		}
+	}()
+
+	// 1. Bulk-load enough keys (V=128B) to guarantee a height-2 tree with
+	//    multiple height-1 twigs under a height-2 root.
+	const baseN = 18000
+	valPad := bytes.Repeat([]byte("H"), 112)
+	b0 := d.NewBatch()
+	for i := 0; i < baseN; i++ {
+		k := fmt.Sprintf("user:%08d", i*2)
+		v := append([]byte(fmt.Sprintf("h2:%08d:", i)), valPad...)
+		if err := b0.Set([]byte(k), v); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := b0.WriteSync(); err != nil {
+		t.Fatal(err)
+	}
+	_ = b0.Close()
+
+	// Confirm height >= 2 root (non-leaf-log internal page with >=2 twigs).
+	d.mu.RLock()
+	rootID := d.meta.UserRootPageID
+	d.mu.RUnlock()
+	rootImg, err := d.idx.Load().pager.Get(rootID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rn := node.NewNodeView(rootImg)
+	if rn.Type() != page.PageTypeInternal || rn.InternalLeafLogRefsEnabled() || rn.Count() < 2 {
+		t.Fatalf("expected height>=2 root with >=2 twigs, got type=%d leafLog=%v count=%d", rn.Type(), rn.InternalLeafLogRefsEnabled(), rn.Count())
+	}
+
+	// 2. Dirty ONLY the leftmost twig (keys near 0..4000) in gen 1 while leaving
+	//    the rightmost twig clean (so default prepackCoalesceRootsStream actively
+	//    visits both dirty and clean sibling twigs!).
+	overwritten := make(map[string][]byte, 64)
+	deleted := make(map[string]struct{}, 16)
+	b1 := d.NewBatch()
+	for j := 0; j < 20; j++ {
+		idx := j * 131
+		k := fmt.Sprintf("user:%08d", idx*2)
+		if j%5 == 0 {
+			if err := b1.Delete([]byte(k)); err != nil {
+				t.Fatal(err)
+			}
+			deleted[k] = struct{}{}
+		} else {
+			v := append([]byte(fmt.Sprintf("d1:%08d:", idx)), valPad...)
+			if err := b1.Set([]byte(k), v); err != nil {
+				t.Fatal(err)
+			}
+			overwritten[k] = append([]byte(nil), v...)
+		}
+	}
+	if err := b1.WriteSync(); err != nil {
+		t.Fatal(err)
+	}
+	_ = b1.Close()
+	if err := leafLog.Flush(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Rotate leaf_vlog so gen 1 is sealed on the next write; write sparse
+	// deletes to the clean rightmost twig to create dead bytes for coalescing,
+	// plus odd-key inserts into the dirty leftmost twig (delta pages in gen 2).
+	if err := leafLog.rotateLeaf(); err != nil {
+		t.Fatal(err)
+	}
+	b2 := d.NewBatch()
+	for j := 0; j < 15; j++ {
+		idx := j*137 + 3
+		k := fmt.Sprintf("user:%08d", idx*2+1)
+		v := append([]byte(fmt.Sprintf("d2:%08d:", idx)), valPad...)
+		if err := b2.Set([]byte(k), v); err != nil {
+			t.Fatal(err)
+		}
+		overwritten[k] = append([]byte(nil), v...)
+	}
+	// Dense deletes in the clean rightmost twig (bypassing Twig-Log -> clean coalescing candidate).
+	for i := baseN - 600; i < baseN-200; i++ {
+		k := fmt.Sprintf("user:%08d", i*2)
+		if err := b2.Delete([]byte(k)); err != nil {
+			t.Fatal(err)
+		}
+		deleted[k] = struct{}{}
+	}
+	if err := b2.WriteSync(); err != nil {
+		t.Fatal(err)
+	}
+	_ = b2.Close()
+	if err := leafLog.Flush(); err != nil {
+		t.Fatal(err)
+	}
+
+	// 3. Run direct LeafGenerationPackFromPlan with default coalescing enabled
+	//    and NO concurrent write hook (exercises prepackCoalesceRootsStream).
+	packStats, err := d.LeafGenerationPackFromPlan(context.Background(), LeafGenerationPackFromPlanOptions{
+		Force:          true,
+		Sync:           true,
+		MaxGenerations: 1,
+	})
+	if err != nil {
+		t.Fatalf("LeafGenerationPackFromPlan height-2 default coalesce: %v", err)
+	}
+	if packStats.GenerationsMatched == 0 {
+		t.Fatalf("expected >=1 packed generation, got %+v", packStats)
+	}
+
+	verifySpotChecks := func(dbInst *DB) {
+		t.Helper()
+		for k, wantV := range overwritten {
+			gotV, gErr := dbInst.Get([]byte(k))
+			if gErr != nil || !bytes.Equal(gotV, wantV) {
+				t.Fatalf("Get(%q): got_len=%d err=%v want_len=%d", k, len(gotV), gErr, len(wantV))
+			}
+		}
+		for k := range deleted {
+			gotV, gErr := dbInst.Get([]byte(k))
+			if gErr != nil || gotV != nil {
+				t.Fatalf("deleted key %q resurrected: got_len=%d err=%v", k, len(gotV), gErr)
+			}
+		}
+		// Spot-check untouched base keys across both leftmost and rightmost twigs.
+		for _, idx := range []int{1, 100, 2500, 9000, baseN - 1} {
+			k := fmt.Sprintf("user:%08d", idx*2)
+			if _, isOver := overwritten[k]; isOver {
+				continue
+			}
+			if _, isDel := deleted[k]; isDel {
+				continue
+			}
+			wantV := append([]byte(fmt.Sprintf("h2:%08d:", idx)), valPad...)
+			gotV, gErr := dbInst.Get([]byte(k))
+			if gErr != nil || !bytes.Equal(gotV, wantV) {
+				t.Fatalf("untouched Get(%q): got_len=%d err=%v", k, len(gotV), gErr)
+			}
+		}
+	}
+
+	verifySpotChecks(d)
+	if dirty, err := d.hasAnyDirtyTwigFast(); err != nil || !dirty {
+		t.Fatalf("expected dirty twigs preserved across height-2 coalescing pack, got dirty=%v err=%v", dirty, err)
+	}
+
+	// Reopen, verify, drain, and vacuum cleanly.
+	d.SetLeafPageLog(nil)
+	if err := leafLog.Close(); err != nil {
+		t.Fatal(err)
+	}
+	leafLog = nil
+	if err := d.Close(); err != nil {
+		t.Fatal(err)
+	}
+	d = nil
+
+	d2, err := Open(opts)
+	if err != nil {
+		t.Fatalf("Reopen: %v", err)
+	}
+	leafLog2 := newRewriteWriter(ValueLogDirPath(dir), 0, 0, 64<<20)
+	leafLog2.ConfigureLeafLog(LeafLogDirPath(dir), rewriteLeafLogLaneID, 80)
+	leafLog2.cipher = d2.frameCipher
+	leafLog2.blockCompression = true
+	d2.SetLeafPageLog(leafLog2)
+	defer func() {
+		d2.SetLeafPageLog(nil)
+		_ = leafLog2.Close()
+		_ = d2.Close()
+	}()
+	verifySpotChecks(d2)
+	if err := d2.DrainAllTwigDeltas(context.Background()); err != nil {
+		t.Fatalf("DrainAllTwigDeltas: %v", err)
+	}
+	verifySpotChecks(d2)
+}
+
+type splitTwigMemLeafStore struct {
+	pages      map[page.ValuePtr][]byte
+	nextOffset uint64
+	destFileID uint32
+}
+
+func (s *splitTwigMemLeafStore) Read(ptr page.ValuePtr) ([]byte, error) {
+	raw, err := s.ReadUnsafe(ptr)
+	if err != nil {
+		return nil, err
+	}
+	return append([]byte(nil), raw...), nil
+}
+
+func (s *splitTwigMemLeafStore) ReadUnsafe(ptr page.ValuePtr) ([]byte, error) {
+	raw, ok := s.pages[ptr]
+	if !ok {
+		return nil, fmt.Errorf("missing leaf ptr %+v", ptr)
+	}
+	return raw, nil
+}
+
+func (s *splitTwigMemLeafStore) Flush() error { return nil }
+func (s *splitTwigMemLeafStore) Sync() error  { return nil }
+
+func (s *splitTwigMemLeafStore) AppendLeafPage(leafPage []byte) (page.LeafLogPtr, error) {
+	s.nextOffset += page.PageSize
+	ptr := page.LeafLogPtr{
+		FileID:           s.destFileID,
+		Offset:           s.nextOffset,
+		RecordLengthHint: page.PageSize,
+	}.WithKnownNoValuePtrs(true)
+	cp := make([]byte, page.PageSize)
+	copy(cp, leafPage)
+	s.pages[ptr.ValuePtr()] = cp
+	return ptr, nil
+}
+
+func TestTwigLogSplitRewrittenDirtyTwigDirectAndAuxRetirement(t *testing.T) {
+	for _, metaNeedsRewrite := range []bool{false, true} {
+		name := "meta_unchanged"
+		if metaNeedsRewrite {
+			name = "meta_rewritten"
+		}
+		t.Run(name, func(t *testing.T) {
+			p, err := pager.Open(filepath.Join(t.TempDir(), "index.db"), 64*1024)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = p.Close() }()
+			if _, err := p.Alloc(2); err != nil {
+				t.Fatal(err)
+			}
+			alloc := freelist.New(p, 0)
+
+			mustLeafFileID := func(seq uint32) uint32 {
+				fid, fErr := valuelog.EncodeFileID(valuelog.ReservedLeafLogLaneID, seq)
+				if fErr != nil {
+					t.Fatal(fErr)
+				}
+				return fid
+			}
+			srcFileID := mustLeafFileID(1)
+			keepFileID := mustLeafFileID(2)
+			destFileID := mustLeafFileID(99)
+
+			store := &splitTwigMemLeafStore{
+				pages:      make(map[page.ValuePtr][]byte),
+				nextOffset: 4096,
+				destFileID: destFileID,
+			}
+			putLeaf := func(fileID uint32, kvs [][2]string, tombstones map[string]bool) page.LeafLogPtr {
+				buf := make([]byte, page.PageSize)
+				lb := node.NewBuilderWithOptions(buf, page.PageTypeLeaf, node.BuilderOptions{
+					LeafPrefixCompression: true,
+					LeafColumnar:          true,
+				})
+				for _, kv := range kvs {
+					if tombstones[kv[0]] {
+						if err := lb.AddLeafEntry([]byte(kv[0]), nil, node.FlagTombstone, page.ValuePtr{}); err != nil {
+							t.Fatal(err)
+						}
+					} else {
+						if err := lb.AddLeafEntry([]byte(kv[0]), []byte(kv[1]), node.FlagInline, page.ValuePtr{}); err != nil {
+							t.Fatal(err)
+						}
+					}
+				}
+				lb.FinishNoNode()
+				store.nextOffset += page.PageSize
+				ptr := page.LeafLogPtr{
+					FileID:           fileID,
+					Offset:           store.nextOffset,
+					RecordLengthHint: page.PageSize,
+				}.WithKnownNoValuePtrs(true)
+				store.pages[ptr.ValuePtr()] = buf
+				return ptr
+			}
+
+			// Pack a height-1 prefix-compressed twig close to 4096 B with all base
+			// leaves in srcFileID (1 entry in internalPrefixFiles). Then remap each
+			// base leaf to a distinct new FileID so the rebuilt page's
+			// internalPrefixFiles table overflows 4096 B and triggers
+			// splitRewrittenDirtyTwig!
+			twigID, err := alloc.Alloc(0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			metaID, err := alloc.Alloc(0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			bloomID, err := alloc.Alloc(0)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			builderOpts := node.BuilderOptions{
+				InternalPrefixCompression: true,
+				InternalCompactChildRefs:  true,
+			}
+			twigBuf, err := p.GetForWrite(twigID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			tb := node.NewBuilderWithOptions(twigBuf, page.PageTypeInternal, builderOpts)
+			tb.SetPageID(twigID)
+			tb.SetInternalTwigMetaPageID(metaID)
+
+			model := make(map[string]string)
+			var basePtrs []page.LeafLogPtr
+			for i := 0; i < 400; i++ {
+				k := fmt.Sprintf("split-twig-key-%06d-pad-%08x", i*10, i*2654435761)
+				v := fmt.Sprintf("base-val-%06d", i)
+				ptr := putLeaf(srcFileID, [][2]string{{k, v}}, nil)
+				if err := tb.AddInternalChildRef([]byte(k), page.LeafLogChildRef(ptr)); err != nil {
+					if errors.Is(err, node.ErrNodeFull) {
+						break
+					}
+					t.Fatal(err)
+				}
+				basePtrs = append(basePtrs, ptr)
+				model[k] = v
+			}
+			if len(basePtrs) < 20 {
+				t.Fatalf("expected >=20 base leaves in twig, got %d", len(basePtrs))
+			}
+			tb.FinishNoNode()
+
+			// Attach delta run[0] and run[1] spanning low, middle, and high base
+			// children (including overwrites, a tombstone, and a brand-new insert).
+			deltaFileID := keepFileID
+			if metaNeedsRewrite {
+				deltaFileID = srcFileID
+			}
+			firstIdx := 0
+			midIdx := len(basePtrs) / 2
+			lastIdx := len(basePtrs) - 1
+			kFirst := fmt.Sprintf("split-twig-key-%06d-pad-%08x", firstIdx*10, firstIdx*2654435761)
+			kMid := fmt.Sprintf("split-twig-key-%06d-pad-%08x", midIdx*10, midIdx*2654435761)
+			kLast := fmt.Sprintf("split-twig-key-%06d-pad-%08x", lastIdx*10, lastIdx*2654435761)
+			kNew := fmt.Sprintf("split-twig-key-%06d-new", midIdx*10+5)
+
+			delta0Ptr := putLeaf(deltaFileID, [][2]string{
+				{kFirst, "r0-first"},
+				{kMid, "r0-mid"},
+				{kNew, "r0-new"},
+				{kLast, "r0-last"},
+			}, nil)
+			delta1Ptr := putLeaf(deltaFileID, [][2]string{
+				{kMid, ""},
+				{kLast, "r1-last-wins"},
+			}, map[string]bool{kMid: true})
+			model[kFirst] = "r0-first"
+			delete(model, kMid)
+			model[kNew] = "r0-new"
+			model[kLast] = "r1-last-wins"
+
+			var meta node.TwigMetaData
+			meta.RunKeys[0] = 4
+			meta.RunKeys[1] = 2
+			if err := meta.AddRunDesc(0, node.TwigDeltaPageDesc{Ptr: delta0Ptr, FirstChild: uint16(firstIdx), LastChild: uint16(lastIdx)}); err != nil {
+				t.Fatal(err)
+			}
+			if err := meta.AddRunDesc(1, node.TwigDeltaPageDesc{Ptr: delta1Ptr, FirstChild: uint16(midIdx), LastChild: uint16(lastIdx)}); err != nil {
+				t.Fatal(err)
+			}
+			for _, k := range []string{kFirst, kMid, kNew, kLast} {
+				meta.AddBloomHash(0, node.TwigBloomHash([]byte(k)))
+			}
+			for _, k := range []string{kMid, kLast} {
+				meta.AddBloomHash(1, node.TwigBloomHash([]byte(k)))
+			}
+			metaBuf, err := p.GetForWrite(metaID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			bloomBuf, err := p.GetForWrite(bloomID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := meta.EncodeInto(metaBuf, metaID, bloomBuf, bloomID); err != nil {
+				t.Fatal(err)
+			}
+
+			// Build a leafRefRewriteCtx in fencedRebase mode with pre-populated
+			// leafPtrRemaps giving every base leaf a distinct FileID so the rebuilt
+			// height-1 twig overflows 4096 B and executes splitRewrittenDirtyTwig!
+			ctxRewrite := &leafRefRewriteCtx{
+				ctx:                         context.Background(),
+				pager:                       p,
+				leafReader:                  store,
+				alloc:                       alloc,
+				sourceIDs:                   map[uint32]struct{}{srcFileID: {}},
+				fencedRebase:                true,
+				fencedLeafAppender:          store,
+				fencedRebaseLeavesRemaining: 64,
+			}
+			for i, bp := range basePtrs {
+				distinctFID := mustLeafFileID(uint32(200 + i))
+				remappedPtr := page.LeafLogPtr{
+					FileID:           distinctFID,
+					Offset:           bp.Offset,
+					RecordLengthHint: bp.RecordLengthHint,
+				}.WithKnownNoValuePtrs(true)
+				store.pages[remappedPtr.ValuePtr()] = store.pages[bp.ValuePtr()]
+				ctxRewrite.storeLeafPtrRemap(bp, page.LeafLogChildRef(remappedPtr))
+			}
+
+			newRootID, changed, err := ctxRewrite.rewriteNode(twigID)
+			if err != nil || !changed {
+				t.Fatalf("rewriteNode(overflowing dirty twig): changed=%v err=%v", changed, err)
+			}
+			if _, wasSplit := ctxRewrite.internalSplitRemap[twigID]; !wasSplit {
+				t.Fatalf("expected overflowing dirty twig %d to split via splitRewrittenDirtyTwig", twigID)
+			}
+
+			// Verify collectRewrittenCommittedRetired retires orig twig + oldMetaID + oldBloomID!
+			retired := ctxRewrite.collectRewrittenCommittedRetired([]uint64{twigID})
+			for _, wantID := range []uint64{twigID, metaID, bloomID} {
+				if !slices.Contains(retired, wantID) {
+					t.Fatalf("collectRewrittenCommittedRetired=%v missing required retired page %d", retired, wantID)
+				}
+			}
+
+			// Verify 100% of base, overwritten, inserted, and tombstoned keys read back accurately!
+			tr := tree.New(p, store, newRootID)
+			for k, wantV := range model {
+				gotV, gErr := tr.Get([]byte(k))
+				if gErr != nil || string(gotV) != wantV {
+					t.Fatalf("post-split Get(%q): got=%q err=%v want=%q", k, gotV, gErr, wantV)
+				}
+			}
+			if _, gErr := tr.Get([]byte(kMid)); !errors.Is(gErr, tree.ErrKeyNotFound) {
+				t.Fatalf("post-split tombstoned key %q resurrected: err=%v", kMid, gErr)
+			}
+		})
+	}
 }

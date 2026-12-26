@@ -45,9 +45,9 @@ func (db *DB) ordinaryRawRootEligibleWithReader(idx *indexGen, user, system uint
 	case page.PageTypeInternal:
 		// Under IndexOuterLeavesInValueLog with FreshSystemPagerLeaves=false,
 		// a single-leaf SystemRootPageID is a 1-child internal root pointing
-		// to one outer leaf in leaf_vlog. Reject multi-leaf or multi-level
-		// internal system roots fail-closed.
-		if n.Count() != 1 {
+		// to one outer leaf in leaf_vlog. Reject multi-leaf, multi-level, or
+		// twig-delta internal system roots fail-closed.
+		if n.Count() != 1 || n.IsTwigMetaPage() || n.HasInternalTwigMeta() {
 			return false, page.LeafLogPtr{}, false
 		}
 		var children []uint64
@@ -101,7 +101,7 @@ func (db *DB) ordinaryRawRootEligibleWithReader(idx *indexGen, user, system uint
 	}
 	rootNode := node.NewNodeView(image)
 	kind := rootNode.Type()
-	if kind != page.PageTypeLeaf && kind != page.PageTypeInternal {
+	if (kind != page.PageTypeLeaf && kind != page.PageTypeInternal) || rootNode.IsTwigMetaPage() {
 		return false, page.LeafLogPtr{}, false
 	}
 	return true, sysLeafPtr, hasSysLeafPtr
@@ -336,6 +336,28 @@ func diffOuterLeafFileIDCounts(p *pager.Pager, oldRoot, newRoot uint64, allocate
 		if n.Type() != page.PageTypeInternal {
 			return nil
 		}
+		if n.IsTwigMetaPage() {
+			kind, kErr := node.TwigMetaPageKind(data)
+			if kErr != nil {
+				return kErr
+			}
+			if kind == node.TwigMetaKindBloom {
+				return nil
+			}
+			v, vErr := node.ParseTwigMetaView(data)
+			if vErr != nil {
+				return vErr
+			}
+			for r := 0; r < node.TwigMetaRunCount; r++ {
+				rPages := v.RunPages(r)
+				for i := 0; i < rPages; i++ {
+					if err := raw.addRawChangeChecked(v.Desc(r, i).Ptr.ValueLogFileID(), 1); err != nil {
+						return err
+					}
+				}
+			}
+			return nil
+		}
 		count := n.Count()
 		for i := uint16(0); i < count; i++ {
 			_, childRef, err := n.GetInternalEntryRefView(i)
@@ -349,6 +371,11 @@ func diffOuterLeafFileIDCounts(p *pager.Pager, oldRoot, newRoot uint64, allocate
 				continue
 			}
 			if err := walkNew(childRef.Page); err != nil {
+				return err
+			}
+		}
+		if n.HasInternalTwigMeta() {
+			if err := walkNew(n.InternalTwigMetaPageID()); err != nil {
 				return err
 			}
 		}
@@ -388,6 +415,28 @@ func diffOuterLeafFileIDCounts(p *pager.Pager, oldRoot, newRoot uint64, allocate
 		if n.Type() != page.PageTypeInternal {
 			return nil
 		}
+		if n.IsTwigMetaPage() {
+			kind, kErr := node.TwigMetaPageKind(data)
+			if kErr != nil {
+				return kErr
+			}
+			if kind == node.TwigMetaKindBloom {
+				return nil
+			}
+			v, vErr := node.ParseTwigMetaView(data)
+			if vErr != nil {
+				return vErr
+			}
+			for r := 0; r < node.TwigMetaRunCount; r++ {
+				rPages := v.RunPages(r)
+				for i := 0; i < rPages; i++ {
+					if err := raw.addRawChangeChecked(v.Desc(r, i).Ptr.ValueLogFileID(), -1); err != nil {
+						return err
+					}
+				}
+			}
+			return nil
+		}
 		count := n.Count()
 		for i := uint16(0); i < count; i++ {
 			_, childRef, err := n.GetInternalEntryRefView(i)
@@ -401,6 +450,11 @@ func diffOuterLeafFileIDCounts(p *pager.Pager, oldRoot, newRoot uint64, allocate
 				continue
 			}
 			if err := walkOld(childRef.Page); err != nil {
+				return err
+			}
+		}
+		if n.HasInternalTwigMeta() {
+			if err := walkOld(n.InternalTwigMetaPageID()); err != nil {
 				return err
 			}
 		}

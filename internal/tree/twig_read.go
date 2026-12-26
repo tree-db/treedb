@@ -383,7 +383,7 @@ type twigMergeSource struct {
 	rev          page.EntryRevision
 }
 
-func (s *twigMergeSource) reset() {
+func (s *twigMergeSource) reset(keepFixedScratch bool) {
 	s.valid = false
 	s.pending = false
 	s.needSeek = false
@@ -396,7 +396,9 @@ func (s *twigMergeSource) reset() {
 	s.ptr = page.ValuePtr{}
 	s.flags = 0
 	s.rev = page.LegacyEntryRevision
-	if cap(s.keyScratch) > 4096 {
+	if keepFixedScratch {
+		s.keyScratch = s.keyScratch[:0]
+	} else if cap(s.keyScratch) > 4096 {
 		s.keyScratch = nil
 	} else {
 		s.keyScratch = s.keyScratch[:0]
@@ -407,6 +409,7 @@ type twigMergeState struct {
 	active       bool
 	reverse      bool
 	strictLess   bool
+	fixedScratch bool
 	twigStackIdx int
 	twigPageID   uint64
 	twigNode     node.Node
@@ -418,6 +421,15 @@ type twigMergeState struct {
 	winner   int
 	tiedMask uint8
 	currRev  page.EntryRevision
+}
+
+func (st *twigMergeState) initFixedScratch(seekBuf []byte, keyBufs *[twigMergeSourceCount][page.PageSize]byte) {
+	st.fixedScratch = true
+	st.seekKeyBuf = seekBuf[:0]
+	for i := range st.sources {
+		st.sources[i].keyScratch = keyBufs[i][:0]
+	}
+	st.reset()
 }
 
 var twigMergePool = sync.Pool{
@@ -449,13 +461,15 @@ func (st *twigMergeState) reset() {
 	st.twigNode = node.Node{}
 	st.meta = node.TwigMetaView{}
 	st.hasSeekKey = false
-	if cap(st.seekKeyBuf) > 4096 {
+	if st.fixedScratch {
+		st.seekKeyBuf = st.seekKeyBuf[:0]
+	} else if cap(st.seekKeyBuf) > 4096 {
 		st.seekKeyBuf = nil
 	} else {
 		st.seekKeyBuf = st.seekKeyBuf[:0]
 	}
 	for i := range st.sources {
-		st.sources[i].reset()
+		st.sources[i].reset(st.fixedScratch)
 	}
 	st.winner = -1
 	st.tiedMask = 0
@@ -464,7 +478,11 @@ func (st *twigMergeState) reset() {
 
 func (it *Iterator) releaseTwigMerge() {
 	if it != nil && it.twig != nil {
-		releaseTwigMergeState(it.twig)
+		if it.owned || it.twig == it.ownedTwig {
+			it.twig.reset()
+		} else {
+			releaseTwigMergeState(it.twig)
+		}
 		it.twig = nil
 	}
 }
@@ -480,7 +498,7 @@ func (it *Iterator) readTwigLeafPage(ptr page.LeafLogPtr, dst []byte) (node.Node
 		if err != nil {
 			return node.Node{}, err
 		}
-		if len(data) != page.PageSize {
+		if !aliasesFixedLeafLogScratch(data, dst) {
 			return node.Node{}, ErrOwnedIteratorLeafReader
 		}
 		return validateLeafLogNode(data, ptr, it.tree.shouldVerifyLeafRefChecksum(), true)
@@ -538,6 +556,10 @@ func (it *Iterator) readTwigLeafPage(ptr page.LeafLogPtr, dst []byte) (node.Node
 }
 
 func (st *twigMergeState) attachSourceScratch(s *twigMergeSource) {
+	if st.fixedScratch {
+		s.node.SetFixedKeyScratch(s.keyScratch)
+		return
+	}
 	if cap(s.keyScratch) == 0 {
 		s.keyScratch = make([]byte, 0, 256)
 	}
@@ -740,6 +762,9 @@ func (st *twigMergeState) initForward(
 	st.twigNode = twigNode
 	st.meta = meta
 	if seekKey != nil {
+		if st.fixedScratch && len(seekKey) > cap(st.seekKeyBuf) {
+			return node.ErrCorruptedNode
+		}
 		st.seekKeyBuf = append(st.seekKeyBuf[:0], seekKey...)
 		st.hasSeekKey = true
 	}
@@ -786,6 +811,9 @@ func (st *twigMergeState) initReverse(
 	st.twigNode = twigNode
 	st.meta = meta
 	if targetKey != nil {
+		if st.fixedScratch && len(targetKey) > cap(st.seekKeyBuf) {
+			return node.ErrCorruptedNode
+		}
 		st.seekKeyBuf = append(st.seekKeyBuf[:0], targetKey...)
 		st.hasSeekKey = true
 	}
@@ -997,7 +1025,17 @@ func (it *Iterator) enterDirtyTwigForward(seekKey []byte, startChild int) {
 		it.valid = false
 		return
 	}
-	st := acquireTwigMergeState()
+	var st *twigMergeState
+	if it.owned {
+		if it.ownedTwig == nil {
+			it.err = node.ErrCorruptedNode
+			it.valid = false
+			return
+		}
+		st = it.ownedTwig
+	} else {
+		st = acquireTwigMergeState()
+	}
 	it.twig = st
 	if err := st.initForward(top.Node, top.PageID, twigStackIdx, meta, seekKey, startChild, it.readTwigLeafPage); err != nil {
 		it.releaseTwigMerge()
@@ -1017,7 +1055,17 @@ func (it *Iterator) enterDirtyTwigReverse(targetKey []byte, strictLess bool) {
 		it.valid = false
 		return
 	}
-	st := acquireTwigMergeState()
+	var st *twigMergeState
+	if it.owned {
+		if it.ownedTwig == nil {
+			it.err = node.ErrCorruptedNode
+			it.valid = false
+			return
+		}
+		st = it.ownedTwig
+	} else {
+		st = acquireTwigMergeState()
+	}
 	it.twig = st
 	if err := st.initReverse(top.Node, top.PageID, twigStackIdx, meta, targetKey, strictLess, it.readTwigLeafPage); err != nil {
 		it.releaseTwigMerge()

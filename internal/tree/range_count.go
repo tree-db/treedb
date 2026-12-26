@@ -53,7 +53,7 @@ func (t *Tree) CountRange(
 ) (int64, bool, error) {
 	sc := rangeCountScratchPool.Get().(*rangeCountScratch)
 	defer rangeCountScratchPool.Put(sc)
-	return t.countRange(ctx, start, end, limit, maxScan, sc.key[:], sc.leaf[:], readLeaf, readLeaf != nil)
+	return t.countRange(ctx, start, end, limit, maxScan, sc.key[:], sc.leaf[:], readLeaf, readLeaf != nil, false)
 }
 
 // CountRangeWithFixedScratch is the caller-admitted fixed-scratch variant of
@@ -69,7 +69,7 @@ func (t *Tree) CountRangeWithFixedScratch(
 	if cap(keyScratch) < page.PageSize || cap(leafScratch) < page.PageSize {
 		return 0, false, node.ErrCorruptedNode
 	}
-	return t.countRange(ctx, start, end, limit, maxScan, keyScratch, leafScratch, readLeaf, true)
+	return t.countRange(ctx, start, end, limit, maxScan, keyScratch, leafScratch, readLeaf, true, true)
 }
 
 func (t *Tree) countRange(
@@ -79,6 +79,7 @@ func (t *Tree) countRange(
 	keyScratch, leafScratch []byte,
 	readLeaf func(page.LeafLogPtr, []byte) ([]byte, error),
 	bounded bool,
+	fixedScratchOnly bool,
 ) (int64, bool, error) {
 	if ctx != nil {
 		if err := ctx.Err(); err != nil {
@@ -117,6 +118,11 @@ func (t *Tree) countRange(
 		count, _, err := addRangeCount(0, n, limit, maxScan)
 		return count, true, err
 	case page.PageTypeInternal:
+		if fixedScratchOnly && (root.HasInternalTwigMeta() || root.HasTwigSubtreeDirty()) {
+			// Dirty twigs require 5-way merge buffers outside caller-admitted
+			// fixed scratch; let bounded callers fall back to an admitted iterator.
+			return 0, false, nil
+		}
 		if root.InternalLeafLogRefsEnabled() && root.HasInternalTwigMeta() {
 			count, _, err := t.countDirtyTwigInRange(ctx, &root, start, end, start != nil, end != nil, verify, readLeaf, bounded, limit, maxScan, 0)
 			return count, true, err
@@ -203,6 +209,9 @@ func (t *Tree) countRange(
 			}
 		case page.PageTypeInternal:
 			if child.InternalLeafLogRefsEnabled() && child.HasInternalTwigMeta() {
+				if fixedScratchOnly {
+					return 0, false, nil
+				}
 				var done bool
 				count, done, err = t.countDirtyTwigInRange(ctx, &child, start, end, childLeftBounded, childRightBounded, verify, readLeaf, bounded, limit, maxScan, count)
 				if err != nil || done {

@@ -452,6 +452,7 @@ type Iterator struct {
 	leafState           combinedLeafKeyState
 	internalChildCursor node.InternalChildCursor
 	twig                *twigMergeState
+	ownedTwig           *twigMergeState
 	start               []byte
 	end                 []byte
 	valid               bool

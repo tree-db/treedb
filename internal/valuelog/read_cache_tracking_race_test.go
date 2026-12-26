@@ -286,4 +286,51 @@ func TestReadCacheTracking_SynchronizesPausedMarkAndClearWithRetirement(t *testi
 			t.Fatal("expected HasRetainedReadCaches() == false after final PurgeReadCachesNonBlocking")
 		}
 	})
+
+	t.Run("concurrent_scratch_stash_never_clears_dirty_bit_while_scratch_retained", func(t *testing.T) {
+		dir := t.TempDir()
+		id1 := writeGroupedSeg(dir, 1)
+
+		registry := rootpublication.NewIdentityPinRegistry()
+		m, err := NewManagerWithStableResourcePinRegistry(dir, registry)
+		if err != nil {
+			t.Fatalf("NewManager: %v", err)
+		}
+		defer func() { _ = m.Close() }()
+
+		f1 := m.files[id1]
+		var stop atomic.Bool
+		stasherDone := make(chan struct{})
+		go func() {
+			defer close(stasherDone)
+			for !stop.Load() {
+				buf := getDecodeScratch(2048)
+				f1.stashDecodeScratch(buf)
+			}
+		}()
+
+		for i := 0; i < 400; i++ {
+			m.PurgeReadCachesNonBlocking()
+		}
+		stop.Store(true)
+		<-stasherDone
+
+		// If the final stash happened after the last purge, HasRetainedReadCaches()
+		// MUST still report true (dirty bit synchronized under cacheMu+scratchMu),
+		// and a final uncontended PurgeReadCachesNonBlocking() must reclaim it to 0.
+		f1.scratchMu.Lock()
+		retainedBufs, _ := f1.decodeScratchRetainedLocked()
+		f1.scratchMu.Unlock()
+		if retainedBufs > 0 && !m.HasRetainedReadCaches() {
+			t.Fatalf("file retained %d scratch buffers while HasRetainedReadCaches() returned false", retainedBufs)
+		}
+		m.PurgeReadCachesNonBlocking()
+		f1.scratchMu.Lock()
+		retainedAfter, _ := f1.decodeScratchRetainedLocked()
+		f1.scratchMu.Unlock()
+		if retainedAfter != 0 || m.HasRetainedReadCaches() || m.dirtyReadCacheFiles.Load() != 0 {
+			t.Fatalf("after final purge: retainedBufs=%d hasRetained=%v dirtyFiles=%d",
+				retainedAfter, m.HasRetainedReadCaches(), m.dirtyReadCacheFiles.Load())
+		}
+	})
 }

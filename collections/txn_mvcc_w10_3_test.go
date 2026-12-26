@@ -823,6 +823,298 @@ func TestW10_3_StageReadCommittedRebaseBatchIndexedSemantics(t *testing.T) {
 	})
 }
 
+func TestW10_3_OnCommitCleanupRunsOutsideLocksNoDeadlock(t *testing.T) {
+	ctx := context.Background()
+	mgr, cols := w10_3_openNativeManager(t, "cleanup_main", "cleanup_side")
+	mainCol := cols[0]
+
+	ids := [][]byte{[]byte("row-0"), []byte("row-1"), []byte("row-2"), []byte("row-3")}
+	docs := [][]byte{
+		w10_3_makeBalanceDoc(100, "r0"),
+		w10_3_makeBalanceDoc(100, "r1"),
+		w10_3_makeBalanceDoc(100, "r2"),
+		w10_3_makeBalanceDoc(100, "r3"),
+	}
+	if _, err := mainCol.InsertBatch(ids, docs); err != nil {
+		t.Fatalf("seed mainCol: %v", err)
+	}
+
+	var markerSeq atomic.Int64
+	runNestedTx := func(tag string) {
+		n := markerSeq.Add(1)
+		sideTx, err := mgr.BeginTransaction()
+		if err != nil {
+			t.Errorf("nested BeginTransaction(%s): %v", tag, err)
+			return
+		}
+		markerID := []byte(fmt.Sprintf("%s-%d", tag, n))
+		if _, err := sideTx.Insert("cleanup_side", markerID, w10_3_makeBalanceDoc(n, tag)); err != nil {
+			_ = sideTx.Abort()
+			t.Errorf("nested Insert(%s): %v", tag, err)
+			return
+		}
+		// Validate acquires m.txnCommitMu exclusively; Commit also acquires m.txnCommitMu.
+		if err := sideTx.Validate(ctx); err != nil {
+			_ = sideTx.Abort()
+			t.Errorf("nested Validate(%s): %v", tag, err)
+			return
+		}
+		if err := sideTx.Commit(ctx); err != nil {
+			t.Errorf("nested Commit(%s): %v", tag, err)
+		}
+	}
+
+	// 1. Normal commit
+	{
+		tx, err := mgr.BeginTransaction(TransactionOptions{Isolation: IsolationReadCommitted})
+		if err != nil {
+			t.Fatalf("begin normal: %v", err)
+		}
+		fn := func(idx int, doc []byte) ([]byte, bool, error) { return w10_3_addBalance(doc, 1) }
+		if _, err := tx.StageReadCommittedRebaseBatchIndexed("cleanup_main", ids[:1], fn, fn, func() {
+			runNestedTx("normal-commit")
+		}); err != nil {
+			_ = tx.Abort()
+			t.Fatalf("stage normal: %v", err)
+		}
+		if err := tx.Commit(ctx); err != nil {
+			t.Fatalf("commit normal: %v", err)
+		}
+	}
+
+	// 2. No-mutation commit (noop rebase -> !published path)
+	{
+		tx, err := mgr.BeginTransaction(TransactionOptions{Isolation: IsolationReadCommitted})
+		if err != nil {
+			t.Fatalf("begin noop: %v", err)
+		}
+		fn := func(idx int, doc []byte) ([]byte, bool, error) { return nil, false, nil }
+		if _, err := tx.StageReadCommittedRebaseBatchIndexed("cleanup_main", ids[1:2], fn, fn, func() {
+			runNestedTx("noop-commit")
+		}); err != nil {
+			_ = tx.Abort()
+			t.Fatalf("stage noop: %v", err)
+		}
+		if err := tx.Commit(ctx); err != nil {
+			t.Fatalf("commit noop: %v", err)
+		}
+	}
+
+	// 3. Commit error path (slow-path commitFn returns error)
+	{
+		tx, err := mgr.BeginTransaction(TransactionOptions{Isolation: IsolationReadCommitted})
+		if err != nil {
+			t.Fatalf("begin err: %v", err)
+		}
+		sentinelErr := errors.New("w10_3_cleanup_commit_err")
+		applyFn := func(idx int, doc []byte) ([]byte, bool, error) { return w10_3_addBalance(doc, 2) }
+		commitFn := func(idx int, doc []byte) ([]byte, bool, error) { return nil, false, sentinelErr }
+		if _, err := tx.StageReadCommittedRebaseBatchIndexed("cleanup_main", ids[2:3], applyFn, commitFn, func() {
+			runNestedTx("err-commit")
+		}); err != nil {
+			_ = tx.Abort()
+			t.Fatalf("stage err: %v", err)
+		}
+		// Trigger slow path via concurrent update on ids[2].
+		tx2, err := mgr.BeginTransaction()
+		if err != nil {
+			_ = tx.Abort()
+			t.Fatalf("begin tx2: %v", err)
+		}
+		if _, err := tx2.Replace("cleanup_main", ids[2], w10_3_makeBalanceDoc(200, "r2-conc")); err != nil {
+			_ = tx2.Abort()
+			_ = tx.Abort()
+			t.Fatalf("replace tx2: %v", err)
+		}
+		if err := tx2.Commit(ctx); err != nil {
+			_ = tx.Abort()
+			t.Fatalf("commit tx2: %v", err)
+		}
+		if err := tx.Commit(ctx); !errors.Is(err, sentinelErr) {
+			t.Fatalf("commit err = %v, want %v", err, sentinelErr)
+		}
+	}
+
+	// 4. Validate() path (holds m.txnCommitMu exclusively during validation)
+	{
+		tx, err := mgr.BeginTransaction(TransactionOptions{Isolation: IsolationReadCommitted})
+		if err != nil {
+			t.Fatalf("begin validate: %v", err)
+		}
+		fn := func(idx int, doc []byte) ([]byte, bool, error) { return w10_3_addBalance(doc, 3) }
+		if _, err := tx.StageReadCommittedRebaseBatchIndexed("cleanup_main", ids[3:4], fn, fn, func() {
+			runNestedTx("validate")
+		}); err != nil {
+			_ = tx.Abort()
+			t.Fatalf("stage validate: %v", err)
+		}
+		if err := tx.Validate(ctx); err != nil {
+			_ = tx.Abort()
+			t.Fatalf("Validate: %v", err)
+		}
+		if err := tx.Abort(); err != nil {
+			t.Fatalf("Abort after Validate: %v", err)
+		}
+	}
+
+	// 5. RollbackToSavepoint with > 4 saved & > 4 evicted batches (O(N+M) map path) + Abort
+	{
+		tx, err := mgr.BeginTransaction(TransactionOptions{Isolation: IsolationReadCommitted})
+		if err != nil {
+			t.Fatalf("begin sp: %v", err)
+		}
+		fn := func(idx int, doc []byte) ([]byte, bool, error) { return w10_3_addBalance(doc, 1) }
+		var evictedOrder []int
+		var savedCleaned atomic.Int32
+		for i := 0; i < 6; i++ {
+			if _, err := tx.StageReadCommittedRebaseBatchIndexed("cleanup_main", ids[:1], fn, fn, func() {
+				savedCleaned.Add(1)
+				runNestedTx("sp-saved-abort")
+			}); err != nil {
+				_ = tx.Abort()
+				t.Fatalf("stage saved %d: %v", i, err)
+			}
+		}
+		if err := tx.Savepoint("sp_many"); err != nil {
+			_ = tx.Abort()
+			t.Fatalf("Savepoint: %v", err)
+		}
+		for i := 0; i < 6; i++ {
+			evIdx := i
+			if _, err := tx.StageReadCommittedRebaseBatchIndexed("cleanup_main", ids[1:2], fn, fn, func() {
+				evictedOrder = append(evictedOrder, evIdx)
+				runNestedTx("sp-evicted")
+			}); err != nil {
+				_ = tx.Abort()
+				t.Fatalf("stage evicted %d: %v", i, err)
+			}
+		}
+		if err := tx.RollbackToSavepoint("sp_many"); err != nil {
+			_ = tx.Abort()
+			t.Fatalf("RollbackToSavepoint: %v", err)
+		}
+		if savedCleaned.Load() != 0 {
+			_ = tx.Abort()
+			t.Fatalf("saved batches cleaned prematurely on savepoint rollback: %d", savedCleaned.Load())
+		}
+		if len(evictedOrder) != 6 {
+			_ = tx.Abort()
+			t.Fatalf("evicted count = %d, want 6", len(evictedOrder))
+		}
+		for i, got := range evictedOrder {
+			if got != i {
+				_ = tx.Abort()
+				t.Fatalf("eviction order[%d] = %d, want %d (full=%v)", i, got, i, evictedOrder)
+			}
+		}
+		if err := tx.Abort(); err != nil {
+			t.Fatalf("Abort sp tx: %v", err)
+		}
+		if savedCleaned.Load() != 6 {
+			t.Fatalf("saved batches cleaned on Abort = %d, want 6", savedCleaned.Load())
+		}
+	}
+
+	// Verify all nested side-commits succeeded (4 + 6 + 6 = 16 markers).
+	if got := markerSeq.Load(); got != 16 {
+		t.Fatalf("nested side commits = %d, want 16", got)
+	}
+}
+
+func TestW10_3_RebaseWatchStartedBeforeChangeStreamLockPreservesLivePreImage(t *testing.T) {
+	ctx := context.Background()
+	mgr, cols := w10_3_openNativeManager(t, "cs_race_w10_3")
+	col := cols[0]
+
+	id := []byte("acct-race")
+	if _, err := col.InsertBatch([][]byte{id}, [][]byte{w10_3_makeBalanceDoc(100, "orig")}); err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+
+	tx1, err := mgr.BeginTransaction(TransactionOptions{Isolation: IsolationReadCommitted})
+	if err != nil {
+		t.Fatalf("begin tx1: %v", err)
+	}
+	fn := func(idx int, doc []byte) ([]byte, bool, error) {
+		return w10_3_addBalance(doc, 5)
+	}
+	var cleanups atomic.Int32
+	if _, err := tx1.StageReadCommittedRebaseBatchIndexed("cs_race_w10_3", [][]byte{id}, fn, fn, func() {
+		cleanups.Add(1)
+	}); err != nil {
+		_ = tx1.Abort()
+		t.Fatalf("stage tx1: %v", err)
+	}
+
+	// Concurrent tx2 modifies the key so tx1 must rebase at commit time against liveDoc={250, "concurrent"}.
+	tx2, err := mgr.BeginTransaction(TransactionOptions{Isolation: IsolationReadCommitted})
+	if err != nil {
+		_ = tx1.Abort()
+		t.Fatalf("begin tx2: %v", err)
+	}
+	livePreImage := w10_3_makeBalanceDoc(250, "concurrent")
+	if _, err := tx2.Replace("cs_race_w10_3", id, livePreImage); err != nil {
+		_ = tx2.Abort()
+		_ = tx1.Abort()
+		t.Fatalf("tx2 replace: %v", err)
+	}
+	if err := tx2.Commit(ctx); err != nil {
+		_ = tx1.Abort()
+		t.Fatalf("tx2 commit: %v", err)
+	}
+
+	// Register a Watch() INSIDE beforeNativeCommit (strictly after rebase resolution
+	// skipped out.oldDoc because !changeStreamEnabled, and before enterChangeStreamCommit).
+	var (
+		watchStream *ChangeStream
+		watchErr    error
+		hookCalls   atomic.Int32
+	)
+	tx1.mu.Lock()
+	tx1.beforeNativeCommit = func() {
+		if hookCalls.Add(1) == 1 {
+			watchStream, watchErr = mgr.Watch(ctx, WatchOptions{
+				Collection:   "cs_race_w10_3",
+				FullDocument: "updateLookup",
+			})
+		}
+	}
+	tx1.mu.Unlock()
+
+	if err := tx1.Commit(ctx); err != nil {
+		if watchStream != nil {
+			_ = watchStream.Close()
+		}
+		t.Fatalf("tx1 commit: %v", err)
+	}
+	if watchErr != nil || watchStream == nil {
+		t.Fatalf("Watch inside beforeNativeCommit failed: stream=%v err=%v", watchStream, watchErr)
+	}
+	defer func() { _ = watchStream.Close() }()
+
+	if got := hookCalls.Load(); got != 2 {
+		t.Fatalf("expected 2 commit attempts (retry to capture live pre-image), got %d", got)
+	}
+	if got := cleanups.Load(); got != 2 {
+		t.Fatalf("expected 2 onCommitCleanup calls across retry+commit, got %d", got)
+	}
+
+	ev, err := watchStream.Next(ctx)
+	if err != nil {
+		t.Fatalf("watchStream.Next: %v", err)
+	}
+	if ev.OperationType != ChangeOpUpdate {
+		t.Fatalf("event op = %q, want %q", ev.OperationType, ChangeOpUpdate)
+	}
+	if !bytes.Equal(ev.PriorDocument, livePreImage) {
+		t.Fatalf("change event PriorDocument = %q, want live rebased pre-image %q (stale baseline leaked!)", ev.PriorDocument, livePreImage)
+	}
+	wantFull := w10_3_makeBalanceDoc(255, "concurrent")
+	if !bytes.Equal(ev.FullDocument, wantFull) {
+		t.Fatalf("change event FullDocument = %q, want %q", ev.FullDocument, wantFull)
+	}
+}
+
 func TestW10_3_PrepareNativeCommitPrepPoolZeroLeak(t *testing.T) {
 	// 1. Multi-col linear bound scan (<= 8 cols), zero stale slice bleed across
 	//    pooled cycles, and oversized slice (> 4096) drop.

@@ -2049,12 +2049,20 @@ type txnRebaseBatchHandle struct {
 	needsCleanup    bool
 }
 
-func (h *txnRebaseBatchHandle) runCleanup() {
+func (h *txnRebaseBatchHandle) takeCleanup() func() {
 	if h == nil || h.onCommitCleanup == nil || !h.needsCleanup {
-		return
+		return nil
 	}
 	h.needsCleanup = false
-	h.onCommitCleanup()
+	return h.onCommitCleanup
+}
+
+func runRebaseBatchCleanups(cleanups []func()) {
+	for _, fn := range cleanups {
+		if fn != nil {
+			fn()
+		}
+	}
 }
 
 type txnStagedChangeOp uint8
@@ -2170,13 +2178,25 @@ func (st *txnCollectionState) isRebaseKey(docKey string) bool {
 	return false
 }
 
-func (st *txnCollectionState) cleanupAndClearRebaseBatchesLocked() {
+func (st *txnCollectionState) drainRebaseBatchCleanupsLocked(dst []func()) []func() {
+	for _, h := range st.rebaseBatches {
+		if fn := h.takeCleanup(); fn != nil {
+			dst = append(dst, fn)
+		}
+	}
+	return dst
+}
+
+func (st *txnCollectionState) drainAndClearRebaseBatchesLocked(dst []func()) []func() {
 	for i, h := range st.rebaseBatches {
-		h.runCleanup()
+		if fn := h.takeCleanup(); fn != nil {
+			dst = append(dst, fn)
+		}
 		st.rebaseBatches[i] = nil
 	}
 	st.rebaseBatches = nil
 	st.indexedRebaseCount = 0
+	return dst
 }
 
 func (st *txnCollectionState) internLockedReadKeyLocked(id []byte) string {
@@ -6066,18 +6086,27 @@ func (tx *Transaction) putForReplay(collectionName string, id, document []byte) 
 }
 
 func (tx *Transaction) closeWithoutELRWait() error {
+	var cleanupBuf [4]func()
+	cleanups := cleanupBuf[:0]
+	defer func() {
+		runRebaseBatchCleanups(cleanups)
+	}()
 	tx.mu.Lock()
 	defer tx.mu.Unlock()
 	if tx.closed {
 		return nil
 	}
-	return tx.closeLocked(false)
+	var closeErr error
+	cleanups, closeErr = tx.closeLockedWithCleanups(false, cleanups)
+	return closeErr
 }
 
 func (tx *Transaction) Abort() error {
 	if tx == nil {
 		return nil
 	}
+	var cleanupBuf [4]func()
+	cleanups := cleanupBuf[:0]
 	tx.mu.Lock()
 	if tx.closed {
 		tx.mu.Unlock()
@@ -6085,8 +6114,10 @@ func (tx *Transaction) Abort() error {
 	}
 	depTicket := tx.elrDepTicket
 	m := tx.manager
-	closeErr := tx.closeLocked(false)
+	var closeErr error
+	cleanups, closeErr = tx.closeLockedWithCleanups(false, cleanups)
 	tx.mu.Unlock()
+	runRebaseBatchCleanups(cleanups)
 	// Wait outside tx.mu, m.txnCommitMu, and row-lock shards so a rejected
 	// reader (e.g. insufficient_funds) that observed an ELR-released write
 	// never returns before that write's WAL frame is durably synced.
@@ -6117,6 +6148,12 @@ func (tx *Transaction) Validate(ctx context.Context) error {
 			return err
 		}
 	}
+
+	var cleanupBuf [4]func()
+	cleanups := cleanupBuf[:0]
+	defer func() {
+		runRebaseBatchCleanups(cleanups)
+	}()
 
 	tx.mu.Lock()
 	defer tx.mu.Unlock()
@@ -6151,16 +6188,19 @@ func (tx *Transaction) Validate(ctx context.Context) error {
 	}
 
 	m.txnCommitMu.Lock()
-	defer m.txnCommitMu.Unlock()
 	if m.isClosing() {
+		m.txnCommitMu.Unlock()
 		return backenddb.ErrClosed
 	}
 
+	var err error
 	if m.nativeJSON != nil {
-		_, err := tx.commitNativeLocked(ctx, true, false, nil, nil, nil, nil, nil)
-		return err
+		_, err = tx.commitNativeLocked(ctx, true, false, nil, nil, nil, nil, nil, false, nil)
+	} else {
+		_, err = tx.commitLegacyLocked(ctx, nil, true)
 	}
-	_, err := tx.commitLegacyLocked(ctx, nil, true)
+	cleanups = tx.drainPendingRebaseBatchCleanupsLocked(cleanups)
+	m.txnCommitMu.Unlock()
 	return err
 }
 
@@ -6195,12 +6235,11 @@ func cloneTxnRebaseBatches(src []*txnRebaseBatchHandle) []*txnRebaseBatchHandle 
 	return dst
 }
 
-func (tx *Transaction) runPendingRebaseBatchCleanupsLocked() {
+func (tx *Transaction) drainPendingRebaseBatchCleanupsLocked(dst []func()) []func() {
 	for _, st := range tx.collections {
-		for _, h := range st.rebaseBatches {
-			h.runCleanup()
-		}
+		dst = st.drainRebaseBatchCleanupsLocked(dst)
 	}
+	return dst
 }
 
 func (tx *Transaction) hasRebasesLocked() bool {
@@ -6565,6 +6604,11 @@ func (tx *Transaction) RollbackToSavepoint(name string) error {
 	if name == "" {
 		return fmt.Errorf("%w: empty savepoint name", ErrSavepointNotFound)
 	}
+	var cleanupBuf [4]func()
+	cleanups := cleanupBuf[:0]
+	defer func() {
+		runRebaseBatchCleanups(cleanups)
+	}()
 	tx.mu.Lock()
 	defer tx.mu.Unlock()
 	if tx.closed {
@@ -6586,16 +6630,40 @@ func (tx *Transaction) RollbackToSavepoint(name string) error {
 	for colName, st := range tx.collections {
 		tx.clearLockedReadCacheLocked(st)
 		if saved, ok := sp.collections[colName]; ok {
-			for _, h := range st.rebaseBatches {
-				kept := false
-				for _, sh := range saved.rebaseBatches {
-					if h == sh {
-						kept = true
-						break
+			if len(st.rebaseBatches) > 0 {
+				if len(saved.rebaseBatches) == 0 {
+					for _, h := range st.rebaseBatches {
+						if fn := h.takeCleanup(); fn != nil {
+							cleanups = append(cleanups, fn)
+						}
 					}
-				}
-				if !kept {
-					h.runCleanup()
+				} else if len(saved.rebaseBatches) <= 4 && len(st.rebaseBatches) <= 4 {
+					for _, h := range st.rebaseBatches {
+						kept := false
+						for _, sh := range saved.rebaseBatches {
+							if h == sh {
+								kept = true
+								break
+							}
+						}
+						if !kept {
+							if fn := h.takeCleanup(); fn != nil {
+								cleanups = append(cleanups, fn)
+							}
+						}
+					}
+				} else {
+					savedSet := make(map[*txnRebaseBatchHandle]struct{}, len(saved.rebaseBatches))
+					for _, sh := range saved.rebaseBatches {
+						savedSet[sh] = struct{}{}
+					}
+					for _, h := range st.rebaseBatches {
+						if _, kept := savedSet[h]; !kept {
+							if fn := h.takeCleanup(); fn != nil {
+								cleanups = append(cleanups, fn)
+							}
+						}
+					}
 				}
 			}
 			st.writes = cloneTxnWritesMap(saved.writes)
@@ -6633,7 +6701,7 @@ func (tx *Transaction) RollbackToSavepoint(name string) error {
 			st.indexAltered = saved.indexAltered
 			st.existedInSnap = saved.existedInSnap
 		} else if !st.existedInSnap {
-			st.cleanupAndClearRebaseBatchesLocked()
+			cleanups = st.drainAndClearRebaseBatchesLocked(cleanups)
 			if st.view != nil {
 				_ = st.view.releasePooled()
 				st.view = nil
@@ -6641,7 +6709,7 @@ func (tx *Transaction) RollbackToSavepoint(name string) error {
 			delete(tx.collections, colName)
 			putTxnCollectionState(st)
 		} else {
-			st.cleanupAndClearRebaseBatchesLocked()
+			cleanups = st.drainAndClearRebaseBatchesLocked(cleanups)
 			if st.view == nil && st.nativeIncarnation == 0 && st.legacyDomain == nil {
 				delete(tx.collections, colName)
 				putTxnCollectionState(st)
@@ -6711,6 +6779,12 @@ func (tx *Transaction) commitWithCommandWALIntent(ctx context.Context, replayInt
 		}
 	}
 
+	var pendingCleanupBuf [4]func()
+	pendingCleanups := pendingCleanupBuf[:0]
+	defer func() {
+		runRebaseBatchCleanups(pendingCleanups)
+	}()
+
 	tx.mu.Lock()
 	txMuLocked := true
 	unlockTxMu := func() {
@@ -6726,7 +6800,7 @@ func (tx *Transaction) commitWithCommandWALIntent(ctx context.Context, replayInt
 	if replayIntent == nil && tx.manager != nil {
 		for name := range tx.collections {
 			if tx.manager.CollectionRLSPolicy(name).Enabled {
-				_ = tx.closeLocked(false)
+				pendingCleanups, _ = tx.closeLockedWithCleanups(false, pendingCleanups)
 				return ErrRLSMissingPrincipal
 			}
 		}
@@ -6751,10 +6825,12 @@ func (tx *Transaction) commitWithCommandWALIntent(ctx context.Context, replayInt
 			if err := tx.manager.withCommandWALPublishCoordinatorForIntent(replayIntent, func() error {
 				return tx.manager.db.PublishStagedCommandWALNoop(replayIntent, false)
 			}); err != nil {
-				_ = tx.closeLocked(false)
+				pendingCleanups, _ = tx.closeLockedWithCleanups(false, pendingCleanups)
 				return err
 			}
-			return tx.closeLocked(false)
+			var closeErr error
+			pendingCleanups, closeErr = tx.closeLockedWithCleanups(false, pendingCleanups)
+			return closeErr
 		}
 		var err error
 		depTicket := tx.elrDepTicket
@@ -6770,8 +6846,13 @@ func (tx *Transaction) commitWithCommandWALIntent(ctx context.Context, replayInt
 			m.txnCommitMu.Unlock()
 		}
 		m := tx.manager
-		closeErr := tx.closeLocked(false)
+		var closeErr error
+		pendingCleanups, closeErr = tx.closeLockedWithCleanups(false, pendingCleanups)
 		unlockTxMu()
+		if len(pendingCleanups) > 0 {
+			runRebaseBatchCleanups(pendingCleanups)
+			pendingCleanups = pendingCleanups[:0]
+		}
 		if depTicket != 0 && m != nil {
 			if depErr, canceled := m.awaitELRTicketContext(ctx, depTicket); depErr != nil {
 				if canceled {
@@ -6788,7 +6869,7 @@ func (tx *Transaction) commitWithCommandWALIntent(ctx context.Context, replayInt
 
 	m := tx.manager
 	if m.isClosing() {
-		_ = tx.closeLocked(false)
+		pendingCleanups, _ = tx.closeLockedWithCleanups(false, pendingCleanups)
 		return backenddb.ErrClosed
 	}
 
@@ -6796,9 +6877,13 @@ func (tx *Transaction) commitWithCommandWALIntent(ctx context.Context, replayInt
 	if hasRebases {
 		if err := tx.acquireRebaseLocksForCommitLocked(ctx); err != nil {
 			depTicket := tx.elrDepTicket
-			_ = tx.closeLocked(false)
+			pendingCleanups, _ = tx.closeLockedWithCleanups(false, pendingCleanups)
 			if errors.Is(err, ErrTxnConflict) && depTicket != 0 {
 				unlockTxMu()
+				if len(pendingCleanups) > 0 {
+					runRebaseBatchCleanups(pendingCleanups)
+					pendingCleanups = pendingCleanups[:0]
+				}
 				if depErr, canceled := m.awaitELRTicketContext(ctx, depTicket); depErr != nil {
 					return resolveELRWaitError(err, depErr, canceled)
 				}
@@ -6806,7 +6891,7 @@ func (tx *Transaction) commitWithCommandWALIntent(ctx context.Context, replayInt
 			return err
 		}
 		if m.isClosing() {
-			_ = tx.closeLocked(false)
+			pendingCleanups, _ = tx.closeLockedWithCleanups(false, pendingCleanups)
 			return backenddb.ErrClosed
 		}
 	}
@@ -6846,10 +6931,11 @@ func (tx *Transaction) commitWithCommandWALIntent(ctx context.Context, replayInt
 	}
 	recorded := false
 	published := true
+	forceKeepOldDoc := false
 	var err error
 	for attempt := 0; ; attempt++ {
 		concurrentNative := false
-		if tx.testCommitWriteErr == nil && m.nativeJSON != nil && m.nativeJSON.db != nil && replayIntent == nil && !m.changeStreamEnabled() {
+		if tx.testCommitWriteErr == nil && m.nativeJSON != nil && m.nativeJSON.db != nil && replayIntent == nil && !forceKeepOldDoc && !m.changeStreamEnabled() {
 			if nativePrep == nil {
 				nativePrep = tx.prepareNativeCommitLocked()
 			}
@@ -6870,7 +6956,7 @@ func (tx *Transaction) commitWithCommandWALIntent(ctx context.Context, replayInt
 
 		if m.isClosing() {
 			unlockCommitMu()
-			_ = tx.closeLocked(false)
+			pendingCleanups, _ = tx.closeLockedWithCleanups(false, pendingCleanups)
 			return backenddb.ErrClosed
 		}
 
@@ -6878,24 +6964,54 @@ func (tx *Transaction) commitWithCommandWALIntent(ctx context.Context, replayInt
 		published = true
 		var refusal *nativeInsertProjectedRefusal
 		var rebaseWaitCh <-chan struct{}
+		var retryForOldDoc bool
 		if tx.testCommitWriteErr != nil {
 			published, err = false, tx.testCommitWriteErr
 		} else if m.nativeJSON != nil {
 			if replayIntent != nil {
 				err = backenddb.ErrNativeSemanticUnsupported
 			} else {
-				published, err = tx.commitNativeLocked(ctx, false, concurrentNative, nativePrep, unlockCommitMu, &recorded, &refusal, &rebaseWaitCh)
+				published, err = tx.commitNativeLocked(ctx, false, concurrentNative, nativePrep, unlockCommitMu, &recorded, &refusal, &rebaseWaitCh, forceKeepOldDoc, &retryForOldDoc)
 			}
 		} else {
 			published, err = tx.commitLegacyLocked(ctx, replayIntent, false)
 		}
+		if retryForOldDoc {
+			var attemptCleanupBuf [4]func()
+			attemptCleanups := tx.drainPendingRebaseBatchCleanupsLocked(attemptCleanupBuf[:0])
+			unlockCommitMu()
+			if len(attemptCleanups) > 0 {
+				unlockTxMu()
+				runRebaseBatchCleanups(attemptCleanups)
+				tx.mu.Lock()
+				txMuLocked = true
+				if tx.closed {
+					return ErrTxnClosed
+				}
+				if tx.rebaseSetSeq != prepRebaseSetSeq {
+					releaseNativeCommitPrep(nativePrep)
+					nativePrep = nil
+					prepRebaseSetSeq = tx.rebaseSetSeq
+				}
+			}
+			if m.isClosing() {
+				pendingCleanups, _ = tx.closeLockedWithCleanups(false, pendingCleanups)
+				return backenddb.ErrClosed
+			}
+			forceKeepOldDoc = true
+			attempt--
+			continue
+		}
 		if rebaseWaitCh != nil {
+			var attemptCleanupBuf [4]func()
+			attemptCleanups := tx.drainPendingRebaseBatchCleanupsLocked(attemptCleanupBuf[:0])
 			if tx.closeCh == nil {
 				tx.closeCh = make(chan struct{})
 			}
 			closeCh := tx.closeCh
 			unlockCommitMu()
 			unlockTxMu()
+			runRebaseBatchCleanups(attemptCleanups)
 			var (
 				aborted bool
 				ctxErr  error
@@ -6913,11 +7029,11 @@ func (tx *Transaction) commitWithCommandWALIntent(ctx context.Context, replayInt
 				return ErrTxnClosed
 			}
 			if ctxErr != nil {
-				_ = tx.closeLocked(false)
+				pendingCleanups, _ = tx.closeLockedWithCleanups(false, pendingCleanups)
 				return ctxErr
 			}
 			if m.isClosing() {
-				_ = tx.closeLocked(false)
+				pendingCleanups, _ = tx.closeLockedWithCleanups(false, pendingCleanups)
 				return backenddb.ErrClosed
 			}
 			// tx.mu was released across the wait, so staged writes/savepoints
@@ -6930,9 +7046,13 @@ func (tx *Transaction) commitWithCommandWALIntent(ctx context.Context, replayInt
 				if hasRebases {
 					if err := tx.acquireRebaseLocksForCommitLocked(ctx); err != nil {
 						depTicket := tx.elrDepTicket
-						_ = tx.closeLocked(false)
+						pendingCleanups, _ = tx.closeLockedWithCleanups(false, pendingCleanups)
 						if errors.Is(err, ErrTxnConflict) && depTicket != 0 {
 							unlockTxMu()
+							if len(pendingCleanups) > 0 {
+								runRebaseBatchCleanups(pendingCleanups)
+								pendingCleanups = pendingCleanups[:0]
+							}
 							if depErr, canceled := m.awaitELRTicketContext(ctx, depTicket); depErr != nil {
 								return resolveELRWaitError(err, depErr, canceled)
 							}
@@ -6940,7 +7060,7 @@ func (tx *Transaction) commitWithCommandWALIntent(ctx context.Context, replayInt
 						return err
 					}
 					if m.isClosing() {
-						_ = tx.closeLocked(false)
+						pendingCleanups, _ = tx.closeLockedWithCleanups(false, pendingCleanups)
 						return backenddb.ErrClosed
 					}
 				}
@@ -6950,13 +7070,29 @@ func (tx *Transaction) commitWithCommandWALIntent(ctx context.Context, replayInt
 			continue
 		}
 		if refusal != nil && attempt+1 < nativeInsertAttempts && !backenddb.CommitPublicationAccepted(err) && !errors.Is(err, ErrCommitAmbiguous) {
+			var attemptCleanupBuf [4]func()
+			attemptCleanups := tx.drainPendingRebaseBatchCleanupsLocked(attemptCleanupBuf[:0])
 			unlockCommitMu()
+			if len(attemptCleanups) > 0 {
+				unlockTxMu()
+				runRebaseBatchCleanups(attemptCleanups)
+				tx.mu.Lock()
+				txMuLocked = true
+				if tx.closed {
+					return ErrTxnClosed
+				}
+				if tx.rebaseSetSeq != prepRebaseSetSeq {
+					releaseNativeCommitPrep(nativePrep)
+					nativePrep = nil
+					prepRebaseSetSeq = tx.rebaseSetSeq
+				}
+			}
 			if m.isClosing() {
-				_ = tx.closeLocked(false)
+				pendingCleanups, _ = tx.closeLockedWithCleanups(false, pendingCleanups)
 				return backenddb.ErrClosed
 			}
 			if reliefErr := m.nativeJSON.db.PrepareNativeProjectedGeneration(refusal.pressure); reliefErr != nil {
-				_ = tx.closeLocked(false)
+				pendingCleanups, _ = tx.closeLockedWithCleanups(false, pendingCleanups)
 				return joinErrors(err, reliefErr)
 			}
 			continue
@@ -6973,8 +7109,12 @@ func (tx *Transaction) commitWithCommandWALIntent(ctx context.Context, replayInt
 			}
 		}
 		unlockCommitMu()
-		_ = tx.closeLocked(false)
+		pendingCleanups, _ = tx.closeLockedWithCleanups(false, pendingCleanups)
 		unlockTxMu()
+		if len(pendingCleanups) > 0 {
+			runRebaseBatchCleanups(pendingCleanups)
+			pendingCleanups = pendingCleanups[:0]
+		}
 		if depTicket != 0 {
 			if tx.testBeforeELRWait != nil {
 				tx.testBeforeELRWait()
@@ -6995,8 +7135,13 @@ func (tx *Transaction) commitWithCommandWALIntent(ctx context.Context, replayInt
 			}
 		}
 		unlockCommitMu()
-		closeErr := tx.closeLocked(false)
+		var closeErr error
+		pendingCleanups, closeErr = tx.closeLockedWithCleanups(false, pendingCleanups)
 		unlockTxMu()
+		if len(pendingCleanups) > 0 {
+			runRebaseBatchCleanups(pendingCleanups)
+			pendingCleanups = pendingCleanups[:0]
+		}
 		if depTicket != 0 {
 			if depErr, _ := m.awaitELRTicketContext(ctx, depTicket); depErr != nil {
 				return depErr
@@ -7010,7 +7155,10 @@ func (tx *Transaction) commitWithCommandWALIntent(ctx context.Context, replayInt
 		tx.recordCommittedKeysLocked(newSeq)
 	}
 	unlockCommitMu()
-	if closeErr := tx.closeLocked(false); closeErr != nil {
+	var closeErr error
+	pendingCleanups, closeErr = tx.closeLockedWithCleanups(false, pendingCleanups)
+	unlockTxMu()
+	if closeErr != nil {
 		return &txnCommittedCleanupError{err: closeErr}
 	}
 	return nil
@@ -7033,8 +7181,14 @@ func (e *txnCommittedCleanupError) CommitPublicationAccepted() bool {
 }
 
 func (tx *Transaction) closeLocked(commitMuHeld bool) error {
+	cleanups, err := tx.closeLockedWithCleanups(commitMuHeld, nil)
+	runRebaseBatchCleanups(cleanups)
+	return err
+}
+
+func (tx *Transaction) closeLockedWithCleanups(commitMuHeld bool, cleanups []func()) ([]func(), error) {
 	if tx.closed {
-		return nil
+		return cleanups, nil
 	}
 	tx.closed = true
 	if tx.closeCh != nil {
@@ -7043,7 +7197,7 @@ func (tx *Transaction) closeLocked(commitMuHeld bool) error {
 	}
 	var closeErr error
 	for name, st := range tx.collections {
-		st.cleanupAndClearRebaseBatchesLocked()
+		cleanups = st.drainAndClearRebaseBatchesLocked(cleanups)
 		if st.view != nil {
 			closeErr = errors.Join(closeErr, st.view.releasePooled())
 			st.view = nil
@@ -7087,7 +7241,7 @@ func (tx *Transaction) closeLocked(commitMuHeld bool) error {
 	}
 	tx.rowLockTable = nil
 	tx.commitState = nil
-	return closeErr
+	return cleanups, closeErr
 }
 
 func (tx *Transaction) releaseRowLocksLocked() {
@@ -8230,8 +8384,7 @@ func (tx *Transaction) prepareNativeCommitLocked() *txnNativeCommitPrep {
 	return prep
 }
 
-func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool, concurrentNative bool, prep *txnNativeCommitPrep, unlockCommitMu func(), recorded *bool, projected **nativeInsertProjectedRefusal, rebaseWaitCh *<-chan struct{}) (bool, error) {
-	defer tx.runPendingRebaseBatchCleanupsLocked()
+func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool, concurrentNative bool, prep *txnNativeCommitPrep, unlockCommitMu func(), recorded *bool, projected **nativeInsertProjectedRefusal, rebaseWaitCh *<-chan struct{}, forceKeepOldDoc bool, retryForOldDoc *bool) (bool, error) {
 	if prep == nil {
 		prep = tx.prepareNativeCommitLocked()
 		defer releaseNativeCommitPrep(prep)
@@ -8522,11 +8675,12 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 	// are bound in ntx and read via ntx.GetFrom so their read keys and catalog incarnations
 	// become dependencies validated atomically by ntx.Commit().
 	var (
-		attemptRebaseUpdates map[txnKeyID]txnRebaseOutcome
-		fastPathCount        uint64
-		rebasedCount         uint64
-		liveDocBuf           []byte
-		docIDBuf             []byte
+		attemptRebaseUpdates          map[txnKeyID]txnRebaseOutcome
+		fastPathCount                 uint64
+		rebasedCount                  uint64
+		anyChangedRebaseWithoutOldDoc bool
+		liveDocBuf                    []byte
+		docIDBuf                      []byte
 	)
 	tx.noopRebaseKeys = nil
 	for colName, st := range tx.collections {
@@ -8591,9 +8745,13 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 					rebaseFn, isRebase = st.rebases[docKey]
 				}
 				if isRebase {
-					out, fast, rbErr := tx.resolveRebaseWriteAtCommitLocked(st, &w, liveDoc, liveDoc != nil, rebaseFn, m.changeStreamEnabled(), validateOnly)
+					keepOldDoc := forceKeepOldDoc || m.changeStreamEnabled()
+					out, fast, rbErr := tx.resolveRebaseWriteAtCommitLocked(st, &w, liveDoc, liveDoc != nil, rebaseFn, keepOldDoc, validateOnly)
 					if rbErr != nil {
 						return rbErr
+					}
+					if out.changed && !keepOldDoc {
+						anyChangedRebaseWithoutOldDoc = true
 					}
 					if fast {
 						fastPathCount++
@@ -8741,6 +8899,15 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 		}
 	}
 	defer exitCS()
+	if csCaptured && anyChangedRebaseWithoutOldDoc && retryForOldDoc != nil {
+		// A change-stream watcher registered after rebase resolution skipped
+		// out.oldDoc and before enterChangeStreamCommit() acquired
+		// changeStreamCommitMu. Abort this attempt cleanly before any WAL
+		// append or COW mutation and retry with forceKeepOldDoc=true so
+		// emitChangeStreamEventsLocked receives the exact live pre-image.
+		*retryForOldDoc = true
+		return false, nil
+	}
 	var (
 		seqFenceLocked   bool
 		assignedSeq      uint64
@@ -8909,7 +9076,6 @@ type txnLegacyCollectionCommit struct {
 }
 
 func (tx *Transaction) commitLegacyLocked(ctx context.Context, replayIntent *backenddb.CommandWALIntent, validateOnly bool) (bool, error) {
-	defer tx.runPendingRebaseBatchCleanupsLocked()
 	tx.noopRebaseKeys = nil
 	var published bool
 	err := tx.commitLegacyInnerLocked(ctx, replayIntent, validateOnly, &published)
@@ -9752,6 +9918,11 @@ func (tx *Transaction) CollectionExistsInTx(collectionName string) (bool, error)
 // StageCreateCollection stages a new collection in the transaction's overlay
 // catalog without mutating CollectionManager until commit.
 func (tx *Transaction) StageCreateCollection(meta CollectionMeta) error {
+	var cleanupBuf [4]func()
+	cleanups := cleanupBuf[:0]
+	defer func() {
+		runRebaseBatchCleanups(cleanups)
+	}()
 	tx.mu.Lock()
 	defer tx.mu.Unlock()
 	if tx.closed {
@@ -9791,7 +9962,7 @@ func (tx *Transaction) StageCreateCollection(meta CollectionMeta) error {
 				tx.rebaseSetSeq++
 			}
 			st.rebases = nil
-			st.cleanupAndClearRebaseBatchesLocked()
+			cleanups = st.drainAndClearRebaseBatchesLocked(cleanups)
 			st.oversizedMaps &^= txnStateOversizedWrites | txnStateOversizedRebases
 			st.hasWrites = false
 			tx.clearLockedReadCacheLocked(st)
@@ -9820,6 +9991,11 @@ func (tx *Transaction) StageCreateCollection(meta CollectionMeta) error {
 // StageDropCollection stages a collection drop in the transaction's overlay
 // catalog without mutating CollectionManager until commit.
 func (tx *Transaction) StageDropCollection(name string) error {
+	var cleanupBuf [4]func()
+	cleanups := cleanupBuf[:0]
+	defer func() {
+		runRebaseBatchCleanups(cleanups)
+	}()
 	tx.mu.Lock()
 	defer tx.mu.Unlock()
 	if tx.closed {
@@ -9842,7 +10018,7 @@ func (tx *Transaction) StageDropCollection(name string) error {
 				tx.rebaseSetSeq++
 			}
 			st.rebases = nil
-			st.cleanupAndClearRebaseBatchesLocked()
+			cleanups = st.drainAndClearRebaseBatchesLocked(cleanups)
 			st.oversizedMaps &^= txnStateOversizedWrites | txnStateOversizedRebases
 			st.hasWrites = false
 			tx.clearLockedReadCacheLocked(st)
@@ -9881,7 +10057,7 @@ func (tx *Transaction) StageDropCollection(name string) error {
 		tx.rebaseSetSeq++
 	}
 	st.rebases = nil
-	st.cleanupAndClearRebaseBatchesLocked()
+	cleanups = st.drainAndClearRebaseBatchesLocked(cleanups)
 	st.oversizedMaps &^= txnStateOversizedWrites | txnStateOversizedRebases
 	st.hasWrites = false
 	tx.clearLockedReadCacheLocked(st)
@@ -9935,6 +10111,11 @@ func (tx *Transaction) StageAlterMeta(collectionName string, newMeta CollectionM
 // StageReplaceAllDocuments replaces the transaction's visible document set for
 // collectionName with docs (used when ALTER TABLE rewrites existing rows).
 func (tx *Transaction) StageReplaceAllDocuments(collectionName string, docs []DocumentRecord) error {
+	var cleanupBuf [4]func()
+	cleanups := cleanupBuf[:0]
+	defer func() {
+		runRebaseBatchCleanups(cleanups)
+	}()
 	tx.mu.Lock()
 	defer tx.mu.Unlock()
 	if tx.closed {
@@ -9967,7 +10148,7 @@ func (tx *Transaction) StageReplaceAllDocuments(collectionName string, docs []Do
 		tx.rebaseSetSeq++
 	}
 	st.rebases = nil
-	st.cleanupAndClearRebaseBatchesLocked()
+	cleanups = st.drainAndClearRebaseBatchesLocked(cleanups)
 	st.oversizedMaps &^= txnStateOversizedRebases
 	st.hasWrites = false
 	tx.forceFullRefresh = true
@@ -10125,6 +10306,11 @@ func (tx *Transaction) BindCreatedCollection(name string) error {
 // ClearCollectionForCommit removes collectionName from the transaction's commit
 // set after its staged DDL/DML publication has already been applied atomically.
 func (tx *Transaction) ClearCollectionForCommit(name string) {
+	var cleanupBuf [4]func()
+	cleanups := cleanupBuf[:0]
+	defer func() {
+		runRebaseBatchCleanups(cleanups)
+	}()
 	tx.mu.Lock()
 	defer tx.mu.Unlock()
 	if st, ok := tx.collections[name]; ok {
@@ -10135,7 +10321,7 @@ func (tx *Transaction) ClearCollectionForCommit(name string) {
 		if st.hasAnyRebases() {
 			tx.rebaseSetSeq++
 		}
-		st.cleanupAndClearRebaseBatchesLocked()
+		cleanups = st.drainAndClearRebaseBatchesLocked(cleanups)
 		delete(tx.collections, name)
 		putTxnCollectionState(st)
 	}

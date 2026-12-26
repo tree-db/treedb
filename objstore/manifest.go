@@ -130,6 +130,11 @@ type OpenOptions struct {
 	RAMCacheBytes int64
 	// DiskCache is an optional persistent CRC32C disk block cache.
 	DiskCache *DiskRangeBlockCache
+	// MetaCacheDir is an optional local directory used as a content-addressed
+	// cache for verified snapshot metadata archives (<MetaCacheDir>/archives/<sha256>.tar.zst).
+	// When empty, no persistent metadata archive cache files are written outside
+	// localIndexDir. Must not equal, contain, or be nested inside localIndexDir.
+	MetaCacheDir string
 	// DisableDataCache disables both RAMCache and DiskCache (and suppresses
 	// allocating a default SharedRangeBlockCache), enabling direct contiguous
 	// Range GET pass-through on remote segments and column assets while keeping
@@ -1582,7 +1587,146 @@ func writeValidityMarker(dir string, marker localValidityMarker) error {
 }
 
 func unpackMetaTarZst(metaArchive []byte, dstDir string) error {
-	return snapshotmeta.Unpack(context.Background(), metaArchive, dstDir, false, defaultMaxUnpackedMetaBytes, validateSafeRelPath)
+	return unpackMetaTarZstContext(context.Background(), metaArchive, dstDir)
+}
+
+func unpackMetaTarZstContext(ctx context.Context, metaArchive []byte, dstDir string) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return snapshotmeta.Unpack(ctx, metaArchive, dstDir, false, defaultMaxUnpackedMetaBytes, validateSafeRelPath)
+}
+
+func pathsOverlap(a, b string) bool {
+	a = filepath.Clean(a)
+	b = filepath.Clean(b)
+	if a == b {
+		return true
+	}
+	if rel, err := filepath.Rel(a, b); err == nil {
+		if rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))) {
+			return true
+		}
+	}
+	if rel, err := filepath.Rel(b, a); err == nil {
+		if rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))) {
+			return true
+		}
+	}
+	return false
+}
+
+func resolveExistingSymlinks(absPath string) string {
+	cur := filepath.Clean(absPath)
+	var suffix []string
+	for {
+		if resolved, err := filepath.EvalSymlinks(cur); err == nil {
+			for i := len(suffix) - 1; i >= 0; i-- {
+				resolved = filepath.Join(resolved, suffix[i])
+			}
+			return filepath.Clean(resolved)
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return filepath.Clean(absPath)
+		}
+		suffix = append(suffix, filepath.Base(cur))
+		cur = parent
+	}
+}
+
+func validateMetaCacheDirNonOverlap(cleanLocalDir, cleanMetaCacheDir string) error {
+	absLocal, err := filepath.Abs(cleanLocalDir)
+	if err != nil {
+		return fmt.Errorf("objstore: resolve localIndexDir %q: %w", cleanLocalDir, err)
+	}
+	absMeta, err := filepath.Abs(cleanMetaCacheDir)
+	if err != nil {
+		return fmt.Errorf("objstore: resolve MetaCacheDir %q: %w", cleanMetaCacheDir, err)
+	}
+	if pathsOverlap(absLocal, absMeta) || pathsOverlap(resolveExistingSymlinks(absLocal), resolveExistingSymlinks(absMeta)) {
+		return fmt.Errorf("objstore: MetaCacheDir %q must not overlap localIndexDir %q", cleanMetaCacheDir, cleanLocalDir)
+	}
+	return nil
+}
+
+func loadOrFetchMetaArchive(ctx context.Context, backend Backend, metaFullKey string, wantMetaBytes int64, wantMetaSHA, cleanMetaCacheDir string) ([]byte, error) {
+	var (
+		archivesDir string
+		cachePath   string
+	)
+	if cleanMetaCacheDir != "" {
+		if !isValidSHA256Hex(wantMetaSHA) {
+			return nil, fmt.Errorf("objstore: invalid metadata archive sha256 %q", wantMetaSHA)
+		}
+		archivesDir = filepath.Join(cleanMetaCacheDir, "archives")
+		cachePath = filepath.Join(archivesDir, wantMetaSHA+".tar.zst")
+
+		if raw, err := os.ReadFile(cachePath); err == nil {
+			if int64(len(raw)) == wantMetaBytes && sha256HexBytes(raw) == wantMetaSHA {
+				return raw, nil
+			}
+			_ = os.Remove(cachePath)
+		} else if !errors.Is(err, os.ErrNotExist) {
+			_ = os.Remove(cachePath)
+		}
+	}
+
+	metaRaw, err := backend.Get(ctx, metaFullKey)
+	if err != nil {
+		return nil, fmt.Errorf("objstore: fetch metadata archive %q: %w", metaFullKey, err)
+	}
+	if int64(len(metaRaw)) != wantMetaBytes {
+		return nil, fmt.Errorf("objstore: metadata archive size mismatch: got %d want %d", len(metaRaw), wantMetaBytes)
+	}
+	gotMetaSHA := sha256HexBytes(metaRaw)
+	if gotMetaSHA != wantMetaSHA {
+		return nil, fmt.Errorf("objstore: metadata archive sha256 mismatch: got %s want %s", gotMetaSHA, wantMetaSHA)
+	}
+
+	if cachePath != "" {
+		if err := storeVerifiedMetaArchive(archivesDir, cachePath, metaRaw, wantMetaBytes, wantMetaSHA); err != nil {
+			return nil, err
+		}
+	}
+	return metaRaw, nil
+}
+
+func storeVerifiedMetaArchive(archivesDir, cachePath string, metaRaw []byte, wantMetaBytes int64, wantMetaSHA string) error {
+	if err := os.MkdirAll(archivesDir, 0o755); err != nil {
+		return fmt.Errorf("objstore: ensure meta cache archives dir %q: %w", archivesDir, err)
+	}
+	tmp, err := os.CreateTemp(archivesDir, ".meta-stage-*")
+	if err != nil {
+		return fmt.Errorf("objstore: create meta cache temp file in %q: %w", archivesDir, err)
+	}
+	tmpPath := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	if _, err := tmp.Write(metaRaw); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("objstore: write meta cache temp file %q: %w", tmpPath, err)
+	}
+	if err := tmp.Chmod(0o644); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("objstore: chmod meta cache temp file %q: %w", tmpPath, err)
+	}
+	if err := tmp.Close(); err != nil {
+		return fmt.Errorf("objstore: close meta cache temp file %q: %w", tmpPath, err)
+	}
+	if err := os.Rename(tmpPath, cachePath); err != nil {
+		if existing, readErr := os.ReadFile(cachePath); readErr == nil &&
+			int64(len(existing)) == wantMetaBytes && sha256HexBytes(existing) == wantMetaSHA {
+			return nil
+		}
+		return fmt.Errorf("objstore: install meta cache file %q: %w", cachePath, err)
+	}
+	cleanup = false
+	return nil
 }
 
 type preparedRemoteOpen struct {
@@ -1623,6 +1767,13 @@ func prepareRemoteSnapshot(ctx context.Context, localIndexDir string, backend Ba
 	}
 
 	cleanLocalDir := filepath.Clean(localIndexDir)
+	cleanMetaCacheDir := ""
+	if strings.TrimSpace(opts.MetaCacheDir) != "" {
+		cleanMetaCacheDir = filepath.Clean(opts.MetaCacheDir)
+		if err := validateMetaCacheDirNonOverlap(cleanLocalDir, cleanMetaCacheDir); err != nil {
+			return nil, err
+		}
+	}
 	manifestRelKey := strings.TrimSpace(opts.ManifestKey)
 	if manifestRelKey == "" {
 		manifestRelKey = DefaultManifestFileName
@@ -1713,16 +1864,9 @@ func prepareRemoteSnapshot(ctx context.Context, localIndexDir string, backend Ba
 		_ = os.Remove(filepath.Join(cleanLocalDir, validityMarkerFileName))
 
 		metaFullKey := joinPrefixKey(prefix, manifest.MetaFile)
-		metaRaw, err := backend.Get(ctx, metaFullKey)
+		metaRaw, err := loadOrFetchMetaArchive(ctx, backend, metaFullKey, manifest.MetaBytes, wantMetaSHA, cleanMetaCacheDir)
 		if err != nil {
-			return nil, fmt.Errorf("objstore: fetch metadata archive %q: %w", metaFullKey, err)
-		}
-		if int64(len(metaRaw)) != manifest.MetaBytes {
-			return nil, fmt.Errorf("objstore: metadata archive size mismatch: got %d want %d", len(metaRaw), manifest.MetaBytes)
-		}
-		gotMetaSHA := sha256HexBytes(metaRaw)
-		if gotMetaSHA != wantMetaSHA {
-			return nil, fmt.Errorf("objstore: metadata archive sha256 mismatch: got %s want %s", gotMetaSHA, wantMetaSHA)
+			return nil, err
 		}
 
 		parentDir := filepath.Dir(cleanLocalDir)
@@ -1740,7 +1884,7 @@ func prepareRemoteSnapshot(ctx context.Context, localIndexDir string, backend Ba
 			}
 		}()
 
-		if err := unpackMetaTarZst(metaRaw, stageDir); err != nil {
+		if err := unpackMetaTarZstContext(ctx, metaRaw, stageDir); err != nil {
 			return nil, err
 		}
 

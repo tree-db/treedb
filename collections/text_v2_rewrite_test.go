@@ -3366,6 +3366,14 @@ func BenchmarkTextV2RewritePlan_SteadyStateSealedCorpus(b *testing.B) {
 	b.ReportMetric(float64(last.PostingBlocksRead), "posting_blocks_read/op")
 }
 
+func textV2RewriteTestCacheCapForBlocks(blocks, entriesPerBlock, scratchCap int) int {
+	blockBytes, ok := textV2RewriteValidityEntrySliceBytes(uint64(entriesPerBlock))
+	if !ok {
+		panic("entriesPerBlock overflow")
+	}
+	return blocks*blockBytes + textV2RewriteBlockCacheMinIndexBytes() + scratchCap + blockBytes/2
+}
+
 func TestTextV2RewriteBlockCacheUnadmittedColdScanZeroAllocAndParity(t *testing.T) {
 	const (
 		hotBlockGroups  = 2  // 2 norm + 2 docmap = 4 hot blocks (ordinals 1, 129)
@@ -3414,13 +3422,14 @@ func TestTextV2RewriteBlockCacheUnadmittedColdScanZeroAllocAndParity(t *testing.
 				t.Fatalf("newTextV2SearchContext: %v", err)
 			}
 
-			// 16000 B fits 4 hot blocks (4 * 3072 = 12288 B) + minIndex (608 B)
-			// + 2048 B pre-warmed rawScratch (= 14944 B), while rejecting a 5th
-			// block (18016 B > 16000 B) and keeping cap(rawScratch) <= maxBytes/4.
-			const cap4HotBlocks = 16000
+			// Derive maxBytes from target struct sizes so 4 hot blocks + minIndex +
+			// rawScratch fit comfortably while a 5th block is strictly rejected on
+			// both 64-bit and 32-bit (GOARCH=386) targets, and cap(rawScratch) <= maxBytes/4.
+			const scratchCap = 2048
+			cap4HotBlocks := textV2RewriteTestCacheCapForBlocks(4, docsPerBlock, scratchCap)
 			cache := &textV2RewriteBlockCache{
 				maxBytes:   cap4HotBlocks,
-				rawScratch: make([]byte, 0, 2048),
+				rawScratch: make([]byte, 0, scratchCap),
 			}
 			cache.syncRetainedBytes()
 			defer cache.close()
@@ -3487,11 +3496,22 @@ func TestTextV2RewriteBlockCacheUnadmittedColdScanZeroAllocAndParity(t *testing.
 				t.Fatalf("cap exceeded: retained=%d peak=%d max=%d", cache.retainedBytes, cache.peakBytes, cap4HotBlocks)
 			}
 
-			// Empty cache with oversized block (entryBytes 3072 + scratch 900 + minIndex 608 > 3600,
-			// while scratch 900 <= 3600/4 so rawScratch is retained): 0 allocs AND bypasses == 0.
+			// Empty cache with oversized block derived from target struct sizes:
+			// 1 block + scratch + minIndex == oversizedMaxBytes + 1 (> maxBytes), while
+			// oversizedScratchCap <= oversizedMaxBytes/4 on both 64-bit and GOARCH=386
+			// so rawScratch is retained: 0 allocs AND bypasses == 0.
+			const oversizedScratchCap = 768
+			fullBlockBytes, ok := textV2RewriteValidityEntrySliceBytes(docsPerBlock)
+			if !ok {
+				t.Fatal("docsPerBlock byte size overflow")
+			}
+			oversizedMaxBytes := fullBlockBytes + textV2RewriteBlockCacheMinIndexBytes() + oversizedScratchCap - 1
+			if oversizedScratchCap > oversizedMaxBytes/4 {
+				t.Fatalf("oversizedScratchCap=%d exceeds oversizedMaxBytes/4=%d", oversizedScratchCap, oversizedMaxBytes/4)
+			}
 			oversizedCache := &textV2RewriteBlockCache{
-				maxBytes:   3600,
-				rawScratch: make([]byte, 0, 900),
+				maxBytes:   oversizedMaxBytes,
+				rawScratch: make([]byte, 0, oversizedScratchCap),
 			}
 			oversizedCache.syncRetainedBytes()
 			defer oversizedCache.close()
@@ -3515,8 +3535,9 @@ func TestTextV2RewriteBlockCacheUnadmittedColdScanZeroAllocAndParity(t *testing.
 					oversizedCache.count, oversizedCache.bypasses, oversizedCache.evictions)
 			}
 
-			// Ultra-tiny 64 B cap (both norm and docmap oversized on empty cache): bypasses must stay 0.
-			tinyCache := &textV2RewriteBlockCache{maxBytes: 64}
+			// Ultra-tiny cap smaller than minIndex (both norm and docmap oversized on empty cache): bypasses must stay 0.
+			tinyMaxBytes := textV2RewriteBlockCacheMinIndexBytes() / 8
+			tinyCache := &textV2RewriteBlockCache{maxBytes: tinyMaxBytes}
 			defer tinyCache.close()
 			for _, ord := range []uint64{1, 128, 257, 512} {
 				if e, ok, err := tinyCache.normEntry(snap, catalog, searchCtx, ord); err != nil || !ok || e.Ordinal != ord {
@@ -3653,7 +3674,7 @@ func TestTextV2RewriteBlockCacheUnadmittedColdScanZeroAllocAndParity(t *testing.
 		}
 
 		// 1. Oversized empty cache on nativeText: zero bypasses, zero decoded COW charge.
-		restoreTiny := setTextV2RewriteBlockCacheTestHook(64, nil)
+		restoreTiny := setTextV2RewriteBlockCacheTestHook(textV2RewriteBlockCacheMinIndexBytes()/8, nil)
 		tinyCache, err := newTextV2RewriteBlockCacheForCatalog(catalog)
 		restoreTiny()
 		if err != nil {
@@ -3681,7 +3702,7 @@ func TestTextV2RewriteBlockCacheUnadmittedColdScanZeroAllocAndParity(t *testing.
 
 		// 2. TinyLFU-rejected cold scan on nativeText: 4 hot blocks resident, 32 cold misses
 		// increment bypasses without ever charging reserveDecoded on COWBudget.
-		const cap4BlocksNative = 15000
+		cap4BlocksNative := textV2RewriteTestCacheCapForBlocks(4, docsPerBlock, 0)
 		restoreCap := setTextV2RewriteBlockCacheTestHook(cap4BlocksNative, nil)
 		cache, err := newTextV2RewriteBlockCacheForCatalog(catalog)
 		restoreCap()
@@ -3736,7 +3757,7 @@ func BenchmarkTextV2RewriteBlockCache_ColdScanWorkingSet(b *testing.B) {
 		coldBlockGroups = 32 // 64 cold validity blocks (32 norm + 32 docmap)
 		docsPerBlock    = 128
 		docsN           = (hotBlockGroups + coldBlockGroups) * docsPerBlock
-		cap4HotBlocks   = 16000
+		scratchCap      = 2048
 	)
 
 	populate := func(tb testing.TB, col *Collection) TextIndexDefinition {
@@ -3766,9 +3787,9 @@ func BenchmarkTextV2RewriteBlockCache_ColdScanWorkingSet(b *testing.B) {
 		if err != nil {
 			b.Fatalf("newTextV2SearchContext: %v", err)
 		}
-		cacheCap := 15000 // fits 4 blocks (12288 B) + minIndex (608 B), rejects 5th block (15968 B)
+		cacheCap := textV2RewriteTestCacheCapForBlocks(4, docsPerBlock, 0)
 		if prewarmScratch {
-			cacheCap = cap4HotBlocks // + 2048 B rawScratch (14944 B <= 16000 B < 18016 B)
+			cacheCap = textV2RewriteTestCacheCapForBlocks(4, docsPerBlock, scratchCap)
 		}
 		restore := setTextV2RewriteBlockCacheTestHook(cacheCap, nil)
 		cache, err := newTextV2RewriteBlockCacheForCatalog(catalog)
@@ -3778,7 +3799,7 @@ func BenchmarkTextV2RewriteBlockCache_ColdScanWorkingSet(b *testing.B) {
 		}
 		defer cache.close()
 		if prewarmScratch {
-			cache.rawScratch = make([]byte, 0, 2048)
+			cache.rawScratch = make([]byte, 0, scratchCap)
 			cache.syncRetainedBytes()
 		}
 

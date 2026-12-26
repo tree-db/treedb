@@ -337,8 +337,20 @@ func (c *leafRefRewriteCtx) buildEmitFrameRanges(emits []coalescedLeafEmit, k in
 	if len(emits) == 0 {
 		return nil
 	}
+	return c.buildEmitFrameRangesInto(make([]leafPackFrameRange, 0, (len(emits)+k-1)/k), emits, k)
+}
+
+func (c *leafRefRewriteCtx) buildEmitFrameRangesInto(dst []leafPackFrameRange, emits []coalescedLeafEmit, k int) []leafPackFrameRange {
+	if len(emits) == 0 {
+		return dst[:0]
+	}
+	need := (len(emits) + k - 1) / k
+	if cap(dst) < need {
+		dst = make([]leafPackFrameRange, 0, need)
+	} else {
+		dst = dst[:0]
+	}
 	hasPerSource := c.hasPerSourceLeafProfiles()
-	ranges := make([]leafPackFrameRange, 0, (len(emits)+k-1)/k)
 	for start := 0; start < len(emits); {
 		end := start + k
 		if end > len(emits) {
@@ -360,14 +372,84 @@ func (c *leafRefRewriteCtx) buildEmitFrameRanges(emits []coalescedLeafEmit, k in
 		} else if c.autoRawSinglePage && !prof.blockCompression {
 			end = start + 1
 		}
-		ranges = append(ranges, leafPackFrameRange{
+		dst = append(dst, leafPackFrameRange{
 			start:   start,
 			end:     end,
 			profile: prof,
 		})
 		start = end
 	}
-	return ranges
+	return dst
+}
+
+const (
+	coalesceInitPooledFrameBodyCap = rewriteLeafLogBatchMaxK*page.PageSize + 4096
+	coalesceMaxPooledFrameBodyCap  = 256 << 10
+)
+
+type coalesceFrameBodyPoolHookFuncs struct {
+	onAcquire func(bufPtr *[]byte)
+	onRelease func(bufPtr *[]byte)
+}
+
+var coalesceFrameBodyPoolTestHook atomic.Pointer[coalesceFrameBodyPoolHookFuncs]
+
+func registerCoalesceFrameBodyPoolTestHook(onAcquire, onRelease func(bufPtr *[]byte)) func() {
+	prev := coalesceFrameBodyPoolTestHook.Swap(&coalesceFrameBodyPoolHookFuncs{
+		onAcquire: onAcquire,
+		onRelease: onRelease,
+	})
+	return func() {
+		coalesceFrameBodyPoolTestHook.Store(prev)
+	}
+}
+
+var coalesceEncodedFrameBodyPool = sync.Pool{
+	New: func() any {
+		buf := make([]byte, 0, coalesceInitPooledFrameBodyCap)
+		return &buf
+	},
+}
+
+func acquireCoalesceEncodedFrameBody() (*[]byte, []byte) {
+	bufPtr := coalesceEncodedFrameBodyPool.Get().(*[]byte)
+	buf := *bufPtr
+	if h := coalesceFrameBodyPoolTestHook.Load(); h != nil && h.onAcquire != nil {
+		h.onAcquire(bufPtr)
+	}
+	return bufPtr, buf[:0]
+}
+
+func releaseCoalesceEncodedFrameBody(bufPtr *[]byte) {
+	if bufPtr == nil {
+		return
+	}
+	if h := coalesceFrameBodyPoolTestHook.Load(); h != nil && h.onRelease != nil {
+		h.onRelease(bufPtr)
+	}
+	buf := *bufPtr
+	if cap(buf) == 0 || cap(buf) > coalesceMaxPooledFrameBodyCap {
+		*bufPtr = nil
+		return
+	}
+	*bufPtr = buf[:0]
+	coalesceEncodedFrameBodyPool.Put(bufPtr)
+}
+
+type coalesceEncodedSubFrame struct {
+	body   []byte
+	bufPtr *[]byte
+	start  int
+	count  int
+}
+
+type coalesceEncodedFrame struct {
+	body      []byte
+	bufPtr    *[]byte
+	start     int
+	count     int
+	subFrames []coalesceEncodedSubFrame
+	err       error
 }
 
 // appendCoalescedLeafEmits writes emitted leaf pages to leaf_vlog in full
@@ -378,7 +460,8 @@ func (c *leafRefRewriteCtx) appendCoalescedLeafEmits(emits []coalescedLeafEmit) 
 		return nil, nil
 	}
 	k := c.effectiveLeafFrameK()
-	frameRanges := c.buildEmitFrameRanges(emits, k)
+	c.coalesceFrameRanges = c.buildEmitFrameRangesInto(c.coalesceFrameRanges, emits, k)
+	frameRanges := c.coalesceFrameRanges
 	numFrames := len(frameRanges)
 
 	workers := runtime.GOMAXPROCS(0)
@@ -414,16 +497,24 @@ func (c *leafRefRewriteCtx) appendCoalescedLeafEmits(emits []coalescedLeafEmit) 
 		baseUseDict := c.writer.effectiveLeafBlockCompression() && c.writer.leafDictID != 0 && len(c.writer.leafDict) > 0
 		leafDictID := c.writer.leafDictID
 		leafDict := c.writer.leafDict
-		preparers := c.ensureLeafFramePreparers(workers)
+		preparers, scratches := c.ensureLeafCoalesceWorkers(workers, k, useCompact)
 
-		type encodedFrame struct {
-			body      []byte
-			start     int
-			count     int
-			subFrames []prepackEncodedLeafSubFrame
-			err       error
+		if cap(c.coalesceFrames) < numFrames {
+			c.coalesceFrames = make([]coalesceEncodedFrame, numFrames)
+		} else {
+			c.coalesceFrames = c.coalesceFrames[:numFrames]
 		}
-		frames := make([]encodedFrame, numFrames)
+		frames := c.coalesceFrames
+		for fi := range frames {
+			fr := &frames[fi]
+			fr.body = nil
+			fr.bufPtr = nil
+			fr.start = 0
+			fr.count = 0
+			fr.err = nil
+			fr.subFrames = fr.subFrames[:0]
+		}
+
 		var wg sync.WaitGroup
 		for wi := 0; wi < workers; wi++ {
 			fStart := numFrames * wi / workers
@@ -435,8 +526,12 @@ func (c *leafRefRewriteCtx) appendCoalescedLeafEmits(emits []coalescedLeafEmit) 
 			go func(workerIdx, fromFrame, toFrame int) {
 				defer wg.Done()
 				fp := preparers[workerIdx]
-				records := make([]valuelog.Record, k)
-				var compactArena []byte
+				records := scratches[workerIdx].records[:k]
+				compactArena := scratches[workerIdx].compactArena[:0]
+				defer func() {
+					clear(records)
+					scratches[workerIdx].compactArena = compactArena[:0]
+				}()
 				for fi := fromFrame; fi < toFrame; fi++ {
 					if c.ctx != nil {
 						if err := c.ctx.Err(); err != nil {
@@ -490,39 +585,81 @@ func (c *leafRefRewriteCtx) appendCoalescedLeafEmits(emits []coalescedLeafEmit) 
 					if rawCap > 0 && frameLen > 1 {
 						firstEnd, _ := nextLeafSubBatchEnd(records[:frameLen], 0, k, rawCap)
 						if firstEnd < frameLen {
-							var subFrames []prepackEncodedLeafSubFrame
+							subFrames := frames[fi].subFrames[:0]
 							for subStart := 0; subStart < frameLen; {
 								subEnd, _ := nextLeafSubBatchEnd(records[:frameLen], subStart, k, rawCap)
-								body, _, encErr := fp.PrepareFrameInto(nil, dictID, dict, records[subStart:subEnd])
+								bufPtr, dst := acquireCoalesceEncodedFrameBody()
+								body, _, encErr := fp.PrepareFrameInto(dst, dictID, dict, records[subStart:subEnd])
 								if encErr != nil {
+									releaseCoalesceEncodedFrameBody(bufPtr)
+									frames[fi].subFrames = subFrames
 									frames[fi].err = encErr
 									return
 								}
-								subFrames = append(subFrames, prepackEncodedLeafSubFrame{
-									body:  body,
-									start: pStart + subStart,
-									count: subEnd - subStart,
+								if cap(body) <= coalesceMaxPooledFrameBodyCap {
+									*bufPtr = body
+								} else {
+									releaseCoalesceEncodedFrameBody(bufPtr)
+									bufPtr = nil
+								}
+								subFrames = append(subFrames, coalesceEncodedSubFrame{
+									body:   body,
+									bufPtr: bufPtr,
+									start:  pStart + subStart,
+									count:  subEnd - subStart,
 								})
 								subStart = subEnd
 							}
-							frames[fi] = encodedFrame{subFrames: subFrames}
+							frames[fi].subFrames = subFrames
 							continue
 						}
 					}
-					body, _, encErr := fp.PrepareFrameInto(nil, dictID, dict, records[:frameLen])
+					bufPtr, dst := acquireCoalesceEncodedFrameBody()
+					body, _, encErr := fp.PrepareFrameInto(dst, dictID, dict, records[:frameLen])
 					if encErr != nil {
+						releaseCoalesceEncodedFrameBody(bufPtr)
 						frames[fi].err = encErr
 						return
 					}
-					frames[fi] = encodedFrame{
-						body:  body,
-						start: pStart,
-						count: frameLen,
+					if cap(body) <= coalesceMaxPooledFrameBodyCap {
+						*bufPtr = body
+					} else {
+						releaseCoalesceEncodedFrameBody(bufPtr)
+						bufPtr = nil
 					}
+					fr := &frames[fi]
+					fr.body = body
+					fr.bufPtr = bufPtr
+					fr.start = pStart
+					fr.count = frameLen
 				}
 			}(wi, fStart, fEnd)
 		}
 		wg.Wait()
+		defer func() {
+			for fi := range frames {
+				fr := &frames[fi]
+				if fr.bufPtr != nil {
+					releaseCoalesceEncodedFrameBody(fr.bufPtr)
+					fr.bufPtr = nil
+				}
+				fr.body = nil
+				fr.start = 0
+				fr.count = 0
+				fr.err = nil
+				for si := range fr.subFrames {
+					sub := &fr.subFrames[si]
+					if sub.bufPtr != nil {
+						releaseCoalesceEncodedFrameBody(sub.bufPtr)
+						sub.bufPtr = nil
+					}
+					sub.body = nil
+					sub.start = 0
+					sub.count = 0
+				}
+				fr.subFrames = fr.subFrames[:0]
+			}
+		}()
 		if c.ctx != nil {
 			if err := c.ctx.Err(); err != nil {
 				return nil, err
@@ -566,14 +703,28 @@ func (c *leafRefRewriteCtx) appendCoalescedLeafEmits(emits []coalescedLeafEmit) 
 		for fi := range frames {
 			fr := &frames[fi]
 			if len(fr.subFrames) > 0 {
-				for _, sub := range fr.subFrames {
-					if err := writeSub(sub.body, sub.start, sub.count); err != nil {
+				for si := range fr.subFrames {
+					sub := &fr.subFrames[si]
+					err := writeSub(sub.body, sub.start, sub.count)
+					if sub.bufPtr != nil {
+						releaseCoalesceEncodedFrameBody(sub.bufPtr)
+						sub.bufPtr = nil
+					}
+					sub.body = nil
+					if err != nil {
 						return nil, err
 					}
 				}
+				fr.subFrames = fr.subFrames[:0]
 				continue
 			}
-			if err := writeSub(fr.body, fr.start, fr.count); err != nil {
+			err := writeSub(fr.body, fr.start, fr.count)
+			if fr.bufPtr != nil {
+				releaseCoalesceEncodedFrameBody(fr.bufPtr)
+				fr.bufPtr = nil
+			}
+			fr.body = nil
+			if err != nil {
 				return nil, err
 			}
 		}
@@ -585,13 +736,21 @@ func (c *leafRefRewriteCtx) appendCoalescedLeafEmits(emits []coalescedLeafEmit) 
 		defer c.writer.setRuntimeLeafEncodingProfile(c.defaultLeafProfile)
 	}
 	out := make([]page.ChildRef, len(emits))
-	pagesBuf := make([][]byte, 0, k)
+	if cap(c.coalescePagesBuf) < k {
+		c.coalescePagesBuf = make([][]byte, 0, k)
+	}
+	pagesBuf := c.coalescePagesBuf[:0]
+	defer func() {
+		clear(pagesBuf)
+		c.coalescePagesBuf = pagesBuf[:0]
+	}()
 	for _, frRange := range frameRanges {
 		if c.ctx != nil {
 			if err := c.ctx.Err(); err != nil {
 				return nil, err
 			}
 		}
+		clear(pagesBuf)
 		pagesBuf = pagesBuf[:0]
 		for i := frRange.start; i < frRange.end; i++ {
 			pagesBuf = append(pagesBuf, emits[i].rawPage)

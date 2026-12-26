@@ -3534,3 +3534,477 @@ func TestOuterLeafCoalesce_W13E1_PoolLifecycleAndMidFlushErrorCleanup(t *testing
 		}
 	})
 }
+
+func w15e1BuildCompactibleLeafEmits(tb testing.TB, count int) []coalescedLeafEmit {
+	tb.Helper()
+	leafOpts := node.BuilderOptions{
+		LeafPrefixCompression: true,
+		LeafColumnar:          true,
+		PackedValuePtr:        true,
+	}
+	val := makeCoalesceTestValue('C', 320)
+	emits := make([]coalescedLeafEmit, count)
+	for i := 0; i < count; i++ {
+		raw := make([]byte, page.PageSize)
+		lb := node.NewBuilderWithOptions(raw, page.PageTypeLeaf, leafOpts)
+		lb.SetPageID(0)
+		// 7 entries * ~340B = ~2.4 KiB used (~1.6 KiB zero gap), so
+		// MaybeAppendCompactLeafLogPayloadTo compacts every page (~2.5 KiB < 4 KiB).
+		for e := 0; e < 7; e++ {
+			k := []byte(fmt.Sprintf("w15e1/leaf/%06d/%02d", i, e))
+			if err := lb.TryAddLeafEntryWithRevisionReserve(k, val, node.FlagInline, page.ValuePtr{}, 0, 0); err != nil {
+				tb.Fatalf("TryAddLeafEntry(%d,%d): %v", i, e, err)
+			}
+		}
+		lb.FinishNoNode()
+		if _, _, compacted, err := valuelog.MaybeAppendCompactLeafLogPayloadTo(nil, raw); err != nil || !compacted {
+			tb.Fatalf("expected compactible leaf %d: compacted=%v err=%v", i, compacted, err)
+		}
+		emits[i] = coalescedLeafEmit{rawPage: raw}
+	}
+	return emits
+}
+
+func w15e1NewCoalesceEmitWriter(tb testing.TB, dir string) *rewriteWriter {
+	tb.Helper()
+	if err := os.MkdirAll(LeafLogDirPath(dir), 0o700); err != nil {
+		tb.Fatalf("MkdirAll: %v", err)
+	}
+	w := newRewriteWriter(ValueLogDirPath(dir), 0, 0, 256<<20)
+	w.ConfigureLeafLog(LeafLogDirPath(dir), rewriteLeafLogLaneID, 1)
+	w.setLeafBlockCompression(true)
+	w.leafBlockCodec = valuelog.BlockCodecZSTD
+	return w
+}
+
+func TestAppendCoalescedLeafEmits_W15E1_RepeatedCallsAllocationBudget(t *testing.T) {
+	if dbTestRaceEnabled {
+		t.Skip("sync.Pool intentionally drops pooled buffers under -race")
+	}
+	if runtime.GOMAXPROCS(0) < 2 {
+		t.Skip("parallel appendCoalescedLeafEmits path requires GOMAXPROCS >= 2")
+	}
+	const (
+		k          = 32
+		framesCall = 4
+		emitsCall  = k * framesCall // 128 pages/call (512 KiB raw leaf bytes/call)
+		calls      = 32
+	)
+	emits := w15e1BuildCompactibleLeafEmits(t, emitsCall)
+	outDir := filepath.Join(t.TempDir(), "out")
+	outLog := w15e1NewCoalesceEmitWriter(t, outDir)
+	defer func() { _ = outLog.Close() }()
+
+	rc := &leafRefRewriteCtx{
+		ctx:        context.Background(),
+		writer:     outLog,
+		ridAlloc:   newRewriteRIDAllocator(1, nil),
+		leafFrameK: k,
+	}
+	// Warm once so one-time FramePreparer / worker scratch initialization is excluded.
+	if refs, err := rc.appendCoalescedLeafEmits(emits); err != nil || len(refs) != emitsCall {
+		t.Fatalf("warmup appendCoalescedLeafEmits: len=%d err=%v", len(refs), err)
+	}
+
+	runtime.GC()
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	for i := 0; i < calls; i++ {
+		refs, err := rc.appendCoalescedLeafEmits(emits)
+		if err != nil {
+			t.Fatalf("appendCoalescedLeafEmits(%d): %v", i, err)
+		}
+		if len(refs) != emitsCall {
+			t.Fatalf("refs len=%d want %d", len(refs), emitsCall)
+		}
+	}
+	runtime.ReadMemStats(&after)
+	bytesPerCall := float64(after.TotalAlloc-before.TotalAlloc) / float64(calls)
+	// Before #1505, geometric compactArena growth + unpooled PrepareFrameInto bodies
+	// allocated >500 KiB per 4x32-page call; with reused worker scratch + pooled
+	// frame bodies, steady-state allocations are <32 KiB/call (primarily out []ChildRef
+	// + per-frame []LeafLogPtr return slices).
+	const maxSteadyBytesPerCall = 48 << 10
+	if bytesPerCall > maxSteadyBytesPerCall {
+		t.Fatalf("steady-state appendCoalescedLeafEmits allocated %.1f B/call, want <= %d B/call", bytesPerCall, maxSteadyBytesPerCall)
+	}
+}
+
+func TestAppendCoalescedLeafEmits_W15E1_ParallelParityRawCapAndErrorCleanup(t *testing.T) {
+	var (
+		poolMu      sync.Mutex
+		acquired    int
+		released    int
+		inFlight    = make(map[*[]byte]struct{})
+		uniqueWraps = make(map[*[]byte]struct{})
+		onRelExtra  func(relCount int)
+	)
+	resetPoolStats := func(extra func(relCount int)) {
+		poolMu.Lock()
+		acquired = 0
+		released = 0
+		clear(inFlight)
+		clear(uniqueWraps)
+		onRelExtra = extra
+		poolMu.Unlock()
+	}
+	restoreHook := registerCoalesceFrameBodyPoolTestHook(
+		func(bufPtr *[]byte) {
+			poolMu.Lock()
+			defer poolMu.Unlock()
+			if _, dup := inFlight[bufPtr]; dup {
+				t.Errorf("frame body pool handed out already in-flight wrapper %p (double-put bug)", bufPtr)
+			}
+			inFlight[bufPtr] = struct{}{}
+			uniqueWraps[bufPtr] = struct{}{}
+			acquired++
+		},
+		func(bufPtr *[]byte) {
+			poolMu.Lock()
+			if _, ok := inFlight[bufPtr]; !ok {
+				poolMu.Unlock()
+				t.Errorf("released frame body wrapper %p that was not in-flight (double-release bug)", bufPtr)
+				return
+			}
+			delete(inFlight, bufPtr)
+			released++
+			relNow := released
+			cb := onRelExtra
+			poolMu.Unlock()
+			if cb != nil {
+				cb(relNow)
+			}
+		},
+	)
+	defer restoreHook()
+
+	assertCleanRewriteScratch := func(t *testing.T, rc *leafRefRewriteCtx) {
+		t.Helper()
+		for wi := range rc.leafCoalesceScratches {
+			sc := &rc.leafCoalesceScratches[wi]
+			if len(sc.compactArena) != 0 {
+				t.Fatalf("worker %d compactArena len=%d want 0", wi, len(sc.compactArena))
+			}
+			fullRecs := sc.records[:cap(sc.records)]
+			for ri, rec := range fullRecs {
+				if rec.RID != 0 || rec.Value != nil {
+					t.Fatalf("worker %d retained record[%d]: RID=%d ValueLen=%d", wi, ri, rec.RID, len(rec.Value))
+				}
+			}
+		}
+		fullFrames := rc.coalesceFrames[:cap(rc.coalesceFrames)]
+		for fi := range fullFrames {
+			fr := &fullFrames[fi]
+			if fr.body != nil || fr.bufPtr != nil || fr.err != nil || len(fr.subFrames) != 0 {
+				t.Fatalf("frame[%d] retained state: bodyLen=%d bufPtr=%p err=%v subFrames=%d",
+					fi, len(fr.body), fr.bufPtr, fr.err, len(fr.subFrames))
+			}
+			fullSubs := fr.subFrames[:cap(fr.subFrames)]
+			for si := range fullSubs {
+				if fullSubs[si].body != nil || fullSubs[si].bufPtr != nil {
+					t.Fatalf("frame[%d].subFrames[%d] retained body/bufPtr", fi, si)
+				}
+			}
+		}
+	}
+
+	t.Run("ParallelRoundTripAndScratchZeroRetention", func(t *testing.T) {
+		if runtime.GOMAXPROCS(0) < 2 {
+			t.Skip("requires GOMAXPROCS >= 2")
+		}
+		const (
+			k             = 32
+			framesPerCall = 4
+			emitsPerCall  = k * framesPerCall
+			calls         = 12
+		)
+		emits := w15e1BuildCompactibleLeafEmits(t, emitsPerCall)
+		outDir := filepath.Join(t.TempDir(), "out_parallel")
+		outLog := w15e1NewCoalesceEmitWriter(t, outDir)
+		defer func() { _ = outLog.Close() }()
+
+		rc := &leafRefRewriteCtx{
+			ctx:        context.Background(),
+			writer:     outLog,
+			ridAlloc:   newRewriteRIDAllocator(1, nil),
+			leafFrameK: k,
+		}
+		resetPoolStats(nil)
+
+		var allRefs [][]page.ChildRef
+		for cIdx := 0; cIdx < calls; cIdx++ {
+			refs, err := rc.appendCoalescedLeafEmits(emits)
+			if err != nil {
+				t.Fatalf("appendCoalescedLeafEmits(%d): %v", cIdx, err)
+			}
+			if len(refs) != emitsPerCall {
+				t.Fatalf("refs len=%d want %d", len(refs), emitsPerCall)
+			}
+			allRefs = append(allRefs, refs)
+			assertCleanRewriteScratch(t, rc)
+		}
+
+		poolMu.Lock()
+		gotAcq, gotRel, gotInFlight, gotUnique := acquired, released, len(inFlight), len(uniqueWraps)
+		poolMu.Unlock()
+		wantFrames := calls * framesPerCall
+		if gotAcq != wantFrames || gotRel != wantFrames || gotInFlight != 0 {
+			t.Fatalf("frame body pool balance mismatch: acq=%d rel=%d want=%d inFlight=%d", gotAcq, gotRel, wantFrames, gotInFlight)
+		}
+		if !dbTestRaceEnabled && gotUnique > framesPerCall*2 {
+			t.Fatalf("expected pooled frame body reuse across %d frames, saw %d unique wrappers", wantFrames, gotUnique)
+		}
+		for wi, sc := range rc.leafCoalesceScratches {
+			if cap(sc.compactArena) < k*page.PageSize {
+				t.Fatalf("worker %d compactArena cap=%d want >= %d", wi, cap(sc.compactArena), k*page.PageSize)
+			}
+		}
+
+		if err := outLog.Flush(); err != nil {
+			t.Fatalf("outLog.Flush: %v", err)
+		}
+		mgr, err := valuelog.NewManager(LeafLogDirPath(outDir))
+		if err != nil {
+			t.Fatalf("NewManager: %v", err)
+		}
+		defer func() { _ = mgr.Close() }()
+		for cIdx, refs := range allRefs {
+			for i, ref := range refs {
+				got, err := mgr.Read(ref.Log.ValuePtr())
+				if err != nil {
+					t.Fatalf("call %d leaf %d Read: %v", cIdx, i, err)
+				}
+				if !bytes.Equal(got, emits[i].rawPage) {
+					t.Fatalf("call %d leaf %d decoded page mismatch", cIdx, i)
+				}
+			}
+		}
+	})
+
+	t.Run("RawCapSubFrameSplitParity", func(t *testing.T) {
+		if runtime.GOMAXPROCS(0) < 2 {
+			t.Skip("requires GOMAXPROCS >= 2")
+		}
+		const (
+			k             = 16
+			framesPerCall = 4
+			emitsPerCall  = k * framesPerCall
+			calls         = 6
+		)
+		emits := w15e1BuildCompactibleLeafEmits(t, emitsPerCall)
+		outDir := filepath.Join(t.TempDir(), "out_rawcap")
+		outLog := w15e1NewCoalesceEmitWriter(t, outDir)
+		// Each compactible leaf is ~2.4 KiB; rawCap=8 KiB splits each 16-page frame into ~5-6 sub-frames.
+		outLog.blockBatchMaxRawCap = 8 << 10
+		defer func() { _ = outLog.Close() }()
+
+		rc := &leafRefRewriteCtx{
+			ctx:        context.Background(),
+			writer:     outLog,
+			ridAlloc:   newRewriteRIDAllocator(1, nil),
+			leafFrameK: k,
+		}
+		resetPoolStats(nil)
+
+		var lastRefs []page.ChildRef
+		for cIdx := 0; cIdx < calls; cIdx++ {
+			refs, err := rc.appendCoalescedLeafEmits(emits)
+			if err != nil {
+				t.Fatalf("appendCoalescedLeafEmits(%d): %v", cIdx, err)
+			}
+			lastRefs = refs
+			assertCleanRewriteScratch(t, rc)
+		}
+		if rc.leafFrames <= calls*framesPerCall {
+			t.Fatalf("expected rawCap sub-frame splitting to emit > %d frames, got %d", calls*framesPerCall, rc.leafFrames)
+		}
+		poolMu.Lock()
+		gotAcq, gotRel, gotInFlight := acquired, released, len(inFlight)
+		poolMu.Unlock()
+		if gotAcq != rc.leafFrames || gotRel != rc.leafFrames || gotInFlight != 0 {
+			t.Fatalf("rawCap sub-frame pool balance mismatch: acq=%d rel=%d leafFrames=%d inFlight=%d",
+				gotAcq, gotRel, rc.leafFrames, gotInFlight)
+		}
+
+		if err := outLog.Flush(); err != nil {
+			t.Fatalf("outLog.Flush: %v", err)
+		}
+		mgr, err := valuelog.NewManager(LeafLogDirPath(outDir))
+		if err != nil {
+			t.Fatalf("NewManager: %v", err)
+		}
+		defer func() { _ = mgr.Close() }()
+		for i, ref := range lastRefs {
+			got, err := mgr.Read(ref.Log.ValuePtr())
+			if err != nil {
+				t.Fatalf("leaf %d Read: %v", i, err)
+			}
+			if !bytes.Equal(got, emits[i].rawPage) {
+				t.Fatalf("leaf %d decoded page mismatch", i)
+			}
+		}
+	})
+
+	t.Run("MidWorkerAndMidWriteErrorCleanupNoLeakOrDoublePut", func(t *testing.T) {
+		if runtime.GOMAXPROCS(0) < 2 {
+			t.Skip("requires GOMAXPROCS >= 2")
+		}
+		const (
+			k             = 16
+			framesPerCall = 4
+			emitsPerCall  = k * framesPerCall
+		)
+		baseEmits := w15e1BuildCompactibleLeafEmits(t, emitsPerCall)
+		outDir := filepath.Join(t.TempDir(), "out_err")
+		outLog := w15e1NewCoalesceEmitWriter(t, outDir)
+		defer func() { _ = outLog.Close() }()
+
+		// 1) Invalid leaf page size in the final frame while earlier worker frames succeed.
+		badEmits := append([]coalescedLeafEmit(nil), baseEmits...)
+		badEmits[len(badEmits)-1].rawPage = badEmits[len(badEmits)-1].rawPage[:100]
+		rc := &leafRefRewriteCtx{
+			ctx:        context.Background(),
+			writer:     outLog,
+			ridAlloc:   newRewriteRIDAllocator(1, nil),
+			leafFrameK: k,
+		}
+		resetPoolStats(nil)
+		if _, err := rc.appendCoalescedLeafEmits(badEmits); err == nil {
+			t.Fatal("expected invalid leaf size error")
+		}
+		poolMu.Lock()
+		if acquired != released || len(inFlight) != 0 {
+			poolMu.Unlock()
+			t.Fatalf("mid-worker error leaked/double-freed frame bodies: acq=%d rel=%d inFlight=%d", acquired, released, len(inFlight))
+		}
+		poolMu.Unlock()
+		assertCleanRewriteScratch(t, rc)
+
+		// 2) Mid-writeSub cancellation after frame 0 is written & released (both single-frame and rawCap sub-frame modes).
+		for _, rawCap := range []int{0, 8 << 10} {
+			outLog.blockBatchMaxRawCap = rawCap
+			cancelCtx, cancel := context.WithCancel(context.Background())
+			rc.ctx = cancelCtx
+			resetPoolStats(func(relCount int) {
+				if relCount == 1 {
+					cancel()
+				}
+			})
+			_, err := rc.appendCoalescedLeafEmits(baseEmits)
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("rawCap=%d expected context.Canceled, got %v", rawCap, err)
+			}
+			poolMu.Lock()
+			gotAcq, gotRel, gotInFlight := acquired, released, len(inFlight)
+			poolMu.Unlock()
+			if gotAcq < 2 || gotAcq != gotRel || gotInFlight != 0 {
+				t.Fatalf("rawCap=%d mid-writeSub cancel pool mismatch: acq=%d rel=%d inFlight=%d",
+					rawCap, gotAcq, gotRel, gotInFlight)
+			}
+			assertCleanRewriteScratch(t, rc)
+		}
+	})
+
+	t.Run("SerialFallbackReusesAndClearsPagesBuf", func(t *testing.T) {
+		const k = 8
+		// 1 frame -> workers = min(GOMAXPROCS, 1) = 1 -> exercises !canParallel fallback.
+		emits := w15e1BuildCompactibleLeafEmits(t, k)
+		outDir := filepath.Join(t.TempDir(), "out_serial")
+		outLog := w15e1NewCoalesceEmitWriter(t, outDir)
+		defer func() { _ = outLog.Close() }()
+
+		rc := &leafRefRewriteCtx{
+			ctx:        context.Background(),
+			writer:     outLog,
+			ridAlloc:   newRewriteRIDAllocator(1, nil),
+			leafFrameK: k,
+		}
+		var refs []page.ChildRef
+		var err error
+		for i := 0; i < 4; i++ {
+			refs, err = rc.appendCoalescedLeafEmits(emits)
+			if err != nil || len(refs) != k {
+				t.Fatalf("serial appendCoalescedLeafEmits(%d): len=%d err=%v", i, len(refs), err)
+			}
+			if cap(rc.coalescePagesBuf) < k || len(rc.coalescePagesBuf) != 0 {
+				t.Fatalf("unexpected coalescePagesBuf len=%d cap=%d", len(rc.coalescePagesBuf), cap(rc.coalescePagesBuf))
+			}
+			for si, pg := range rc.coalescePagesBuf[:cap(rc.coalescePagesBuf)] {
+				if pg != nil {
+					t.Fatalf("coalescePagesBuf[%d] retained non-nil page slice", si)
+				}
+			}
+		}
+		if err := outLog.Flush(); err != nil {
+			t.Fatalf("outLog.Flush: %v", err)
+		}
+		mgr, err := valuelog.NewManager(LeafLogDirPath(outDir))
+		if err != nil {
+			t.Fatalf("NewManager: %v", err)
+		}
+		defer func() { _ = mgr.Close() }()
+		for i, ref := range refs {
+			got, err := mgr.Read(ref.Log.ValuePtr())
+			if err != nil {
+				t.Fatalf("serial leaf %d Read: %v", i, err)
+			}
+			if !bytes.Equal(got, emits[i].rawPage) {
+				t.Fatalf("serial leaf %d decoded page mismatch", i)
+			}
+		}
+	})
+}
+
+func BenchmarkAppendCoalescedLeafEmits_RepeatedSubtrees(b *testing.B) {
+	const (
+		k             = 32
+		framesPerCall = 4
+		emitsPerCall  = k * framesPerCall // 128 compactible leaf pages
+		callsPerOp    = 64                // 64 repeated subtree calls on same leafRefRewriteCtx
+	)
+	emits := w15e1BuildCompactibleLeafEmits(b, emitsPerCall)
+	baseDir := b.TempDir()
+	genIdx := 0
+	newWriter := func() (*rewriteWriter, string) {
+		genIdx++
+		d := filepath.Join(baseDir, fmt.Sprintf("run_%d", genIdx))
+		return w15e1NewCoalesceEmitWriter(b, d), d
+	}
+
+	outLog, curDir := newWriter()
+	defer func() {
+		if outLog != nil {
+			_ = outLog.Close()
+		}
+	}()
+	rc := &leafRefRewriteCtx{
+		ctx:        context.Background(),
+		writer:     outLog,
+		ridAlloc:   newRewriteRIDAllocator(1, nil),
+		leafFrameK: k,
+	}
+	if _, err := rc.appendCoalescedLeafEmits(emits); err != nil {
+		b.Fatalf("warmup appendCoalescedLeafEmits: %v", err)
+	}
+
+	b.ReportAllocs()
+	b.SetBytes(int64(callsPerOp * emitsPerCall * page.PageSize))
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if i > 0 && i%4 == 0 {
+			b.StopTimer()
+			_ = outLog.Close()
+			_ = os.RemoveAll(curDir)
+			outLog, curDir = newWriter()
+			rc.writer = outLog
+			clear(rc.emittedMaxPtrByFile)
+			b.StartTimer()
+		}
+		for cIdx := 0; cIdx < callsPerOp; cIdx++ {
+			refs, err := rc.appendCoalescedLeafEmits(emits)
+			if err != nil || len(refs) != emitsPerCall {
+				b.Fatalf("appendCoalescedLeafEmits: len=%d err=%v", len(refs), err)
+			}
+		}
+	}
+}

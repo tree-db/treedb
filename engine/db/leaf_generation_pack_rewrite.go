@@ -217,20 +217,29 @@ func (db *DB) cleanupRewriteCreatedSegments(createdSegments []rewriteCreatedSegm
 	return errors.Join(errs...)
 }
 
+type leafCoalesceWorkerScratch struct {
+	records      []valuelog.Record
+	compactArena []byte
+}
+
 type leafRefRewriteCtx struct {
 	ctx context.Context
 	db  *DB
 
-	pager              *pager.Pager
-	leafReader         tree.ValueLogReader
-	leafToer           unsafeToReader
-	privateLeafReader  *valuelog.Manager
-	leafScratch        []byte
-	leafBatchValuePtrs []page.ValuePtr
-	leafBatchArena     []byte
-	leafBatchPages     [][]byte
-	leafFramePreparers []*valuelog.FramePreparer
-	alloc              interface {
+	pager                 *pager.Pager
+	leafReader            tree.ValueLogReader
+	leafToer              unsafeToReader
+	privateLeafReader     *valuelog.Manager
+	leafScratch           []byte
+	leafBatchValuePtrs    []page.ValuePtr
+	leafBatchArena        []byte
+	leafBatchPages        [][]byte
+	leafFramePreparers    []*valuelog.FramePreparer
+	leafCoalesceScratches []leafCoalesceWorkerScratch
+	coalesceFrames        []coalesceEncodedFrame
+	coalesceFrameRanges   []leafPackFrameRange
+	coalescePagesBuf      [][]byte
+	alloc                 interface {
 		Alloc(hint uint64) (uint64, error)
 	}
 
@@ -1306,6 +1315,32 @@ func (c *leafRefRewriteCtx) ensureLeafFramePreparers(n int) []*valuelog.FramePre
 		c.leafFramePreparers = append(c.leafFramePreparers, c.writer.newLeafFramePreparer())
 	}
 	return c.leafFramePreparers[:n]
+}
+
+func (c *leafRefRewriteCtx) ensureLeafCoalesceWorkers(workers, k int, useCompact bool) ([]*valuelog.FramePreparer, []leafCoalesceWorkerScratch) {
+	preparers := c.ensureLeafFramePreparers(workers)
+	if cap(c.leafCoalesceScratches) < workers {
+		grown := make([]leafCoalesceWorkerScratch, workers)
+		copy(grown, c.leafCoalesceScratches)
+		c.leafCoalesceScratches = grown
+	} else if len(c.leafCoalesceScratches) < workers {
+		c.leafCoalesceScratches = c.leafCoalesceScratches[:workers]
+	}
+	arenaCap := k * page.PageSize
+	scratches := c.leafCoalesceScratches[:workers]
+	for i := range scratches {
+		if cap(scratches[i].records) < k {
+			scratches[i].records = make([]valuelog.Record, k)
+		} else {
+			scratches[i].records = scratches[i].records[:k]
+		}
+		if useCompact && cap(scratches[i].compactArena) < arenaCap {
+			scratches[i].compactArena = make([]byte, 0, arenaCap)
+		} else if scratches[i].compactArena != nil {
+			scratches[i].compactArena = scratches[i].compactArena[:0]
+		}
+	}
+	return preparers, scratches
 }
 
 // collectLeafRefsToRewrite walks the B+Tree rooted at id and collects all unique

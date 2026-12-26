@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log"
 	"math"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -405,5 +406,59 @@ func TestTrainerTrain_ZeroLiteralsGuardPreservesValidDictTraining(t *testing.T) 
 	}
 	if st.ProfileRejectReason == "dict_build_no_literals" {
 		t.Fatalf("did not expect zero-literals rejection for varied compressible samples")
+	}
+}
+
+func TestTrainerReleasesWorkspacesAfterTrain(t *testing.T) {
+	tr := NewTrainer(TrainConfig{
+		TrainBytes:     32 << 10,
+		DictBytes:      16 << 10,
+		MinRecords:     8,
+		MaxRecordBytes: 4 << 10,
+		SampleStride:   1,
+	}, Config{Kind: KindZSTD, Level: zstd.SpeedFastest}, false, false)
+	if tr == nil {
+		t.Fatalf("expected non-nil trainer")
+	}
+	defer tr.Close()
+
+	makeSamples := func() [][]byte {
+		out := make([][]byte, 32)
+		for i := range out {
+			out[i] = []byte(fmt.Sprintf(
+				`{"tenant":"acme-%02d","region":"us-west-2","status":"confirmed","kind":"order.created","id":"ord_%06d","payload":"%s"}`,
+				i%7, i, strings.Repeat("structured-field-value-", 40),
+			))
+		}
+		return out
+	}
+
+	tr.train(makeSamples(), 16<<10, zstd.SpeedFastest, 1)
+
+	st := tr.Stats()
+	if st.TrainCount != 1 || st.LastTrainDict == 0 {
+		t.Fatalf("expected valid dictionary training run, got trainCount=%d lastTrainDict=%d", st.TrainCount, st.LastTrainDict)
+	}
+	if !reflect.ValueOf(&tr.buildDictWS).Elem().IsZero() {
+		t.Fatalf("expected buildDictWS to be zeroed after train() returns")
+	}
+	if !reflect.ValueOf(&tr.dictEncodeWS).Elem().IsZero() {
+		t.Fatalf("expected dictEncodeWS to be zeroed after train() returns")
+	}
+
+	// Verify a subsequent training pass cleanly reinitializes workspaces and
+	// releases them again.
+	tr.forceNextTrain.Store(true)
+	tr.train(makeSamples(), 16<<10, zstd.SpeedFastest, 2)
+
+	st2 := tr.Stats()
+	if st2.TrainCount != 2 || st2.LastTrainDict == 0 {
+		t.Fatalf("expected second valid dictionary training run, got trainCount=%d lastTrainDict=%d", st2.TrainCount, st2.LastTrainDict)
+	}
+	if !reflect.ValueOf(&tr.buildDictWS).Elem().IsZero() {
+		t.Fatalf("expected buildDictWS to be zeroed after second train() returns")
+	}
+	if !reflect.ValueOf(&tr.dictEncodeWS).Elem().IsZero() {
+		t.Fatalf("expected dictEncodeWS to be zeroed after second train() returns")
 	}
 }

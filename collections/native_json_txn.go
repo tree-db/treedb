@@ -27,6 +27,82 @@ type nativeTypedUpdateImage struct {
 	updated []byte
 }
 
+type nativePooledByteChunks struct {
+	chunks     [][]byte // bounded pool of byte chunks; sum(cap) <= maxTotalBytes
+	used       int      // chunks[:used] are live in the current tx (never aliased)
+	totalBytes int      // sum of cap(chunks[i])
+}
+
+type nativeTemplateArenaPromo struct {
+	slot  int
+	arena []byte
+}
+
+const nativePooledByteChunksMaxCount = 256
+
+func (c *nativePooledByteChunks) alloc(pooled bool, n, maxTotalBytes int) []byte {
+	if !pooled || n <= 0 || n > maxTotalBytes {
+		return make([]byte, n)
+	}
+	bestIdx := -1
+	bestCap := 0
+	for i := c.used; i < len(c.chunks); i++ {
+		chCap := cap(c.chunks[i])
+		if chCap >= n && (bestIdx < 0 || chCap < bestCap) {
+			bestIdx = i
+			bestCap = chCap
+			if chCap == n {
+				break
+			}
+		}
+	}
+	if bestIdx >= 0 {
+		if bestIdx != c.used {
+			c.chunks[c.used], c.chunks[bestIdx] = c.chunks[bestIdx], c.chunks[c.used]
+		}
+		ch := c.chunks[c.used][:n:n]
+		c.used++
+		return ch
+	}
+	// Allocate exact n bytes so backing matches caller's COWAllocationCharge(n) 1:1.
+	ch := make([]byte, n)
+	if c.used < len(c.chunks) {
+		oldCap := cap(c.chunks[c.used])
+		if c.totalBytes-oldCap+cap(ch) <= maxTotalBytes {
+			c.totalBytes = c.totalBytes - oldCap + cap(ch)
+			c.chunks[c.used] = ch
+			c.used++
+			return ch[:n:n]
+		}
+		return ch[:n:n]
+	}
+	if len(c.chunks) < nativePooledByteChunksMaxCount && c.totalBytes+cap(ch) <= maxTotalBytes {
+		c.chunks = append(c.chunks, ch)
+		c.totalBytes += cap(ch)
+		c.used = len(c.chunks)
+	}
+	return ch[:n:n]
+}
+
+func (c *nativePooledByteChunks) retainAllocated(buf []byte, maxTotalBytes int) {
+	if cap(buf) == 0 || cap(buf) > maxTotalBytes {
+		return
+	}
+	if len(c.chunks) >= nativePooledByteChunksMaxCount || c.totalBytes+cap(buf) > maxTotalBytes {
+		return
+	}
+	c.chunks = append(c.chunks, buf[:cap(buf)])
+	c.totalBytes += cap(buf)
+	c.used = len(c.chunks)
+}
+
+func (c *nativePooledByteChunks) reset(pooled bool) {
+	c.used = 0
+	if !pooled {
+		*c = nativePooledByteChunks{}
+	}
+}
+
 type nativeCommitLifecycleHooks interface {
 	wantsBeforeDurableWait() bool
 	beforeDurableWaitHook(installed bool)
@@ -94,18 +170,12 @@ type NativeJSONTxn struct {
 	inlineStageOrder                  [4]int
 	inlineReplaceDocs                 [8]commitlog.CollectionDocument
 	inlineReplaceInputs               [8][]byte
-	smallDocSlab                      []byte
-	smallDocSlabUsed                  int
-	smallDocSlabOverflow              [][]byte
+	smallDocChunks                    nativePooledByteChunks
 	templateScratch                   *insertBatchPlanScratch
-	templateArena                     []byte
-	templateArenaUsed                 int
-	templateArenaMinCap               int
-	templateArenaOverflow             [][]byte
+	templateArenas                    nativePooledByteChunks
+	templateArenaPromos               []nativeTemplateArenaPromo
 	depKeySlab                        []byte
-	depKeyChunkSlab                   []byte
-	depKeyChunkSlabUsed               int
-	depKeyChunkSlabOverflow           [][]byte
+	depKeyChunks                      nativePooledByteChunks
 	updatePayloadBuf                  []byte
 	batchMutations                    []memtable.COWMutation
 	batchMutationsUsed                int
@@ -2207,28 +2277,18 @@ func (t *NativeJSONTxn) releasePooled() error {
 	admitCommit := t.admitCommitFn
 	beforeDurableWait := t.beforeDurableWaitFn
 	buf := t.updatePayloadBuf
-	smallDocSlab := t.smallDocSlab
-	if cap(smallDocSlab) > nativeJSONTxnSmallDocSlabMaxCap {
-		smallDocSlab = nil
-	} else if smallDocSlab != nil {
-		smallDocSlab = smallDocSlab[:cap(smallDocSlab)]
+	smallDocChunks := t.smallDocChunks
+	if smallDocChunks.totalBytes > nativeJSONTxnSmallDocSlabMaxCap || len(smallDocChunks.chunks) > nativePooledByteChunksMaxCount {
+		smallDocChunks = nativePooledByteChunks{}
 	}
 	templateScratch := t.templateScratch
-	templateArena := t.templateArena
-	templateArenaMinCap := t.templateArenaMinCap
-	if cap(templateArena) > nativeJSONTxnTemplateArenaMaxCap {
-		templateArena = nil
-	} else if templateArena != nil {
-		templateArena = templateArena[:cap(templateArena)]
+	templateArenas := t.templateArenas
+	if templateArenas.totalBytes > nativeJSONTxnTemplateArenaMaxCap || len(templateArenas.chunks) > nativePooledByteChunksMaxCount {
+		templateArenas = nativePooledByteChunks{}
 	}
-	if templateArenaMinCap > nativeJSONTxnTemplateArenaMaxCap {
-		templateArenaMinCap = nativeJSONTxnTemplateArenaMaxCap
-	}
-	depKeyChunkSlab := t.depKeyChunkSlab
-	if cap(depKeyChunkSlab) > nativeJSONTxnDepKeyChunkSlabMaxCap {
-		depKeyChunkSlab = nil
-	} else if depKeyChunkSlab != nil {
-		depKeyChunkSlab = depKeyChunkSlab[:cap(depKeyChunkSlab)]
+	depKeyChunks := t.depKeyChunks
+	if depKeyChunks.totalBytes > nativeJSONTxnDepKeyChunkSlabMaxCap || len(depKeyChunks.chunks) > nativePooledByteChunksMaxCount {
+		depKeyChunks = nativePooledByteChunks{}
 	}
 	// t.Close() (closeLocked) has already cleared every used prefix of these
 	// pooled slices; enforce only the per-buffer retention cap here without re-clearing [:cap].
@@ -2279,11 +2339,10 @@ func (t *NativeJSONTxn) releasePooled() error {
 		admitCommitFn:       admitCommit,
 		beforeDurableWaitFn: beforeDurableWait,
 		updatePayloadBuf:    buf,
-		smallDocSlab:        smallDocSlab,
+		smallDocChunks:      smallDocChunks,
 		templateScratch:     templateScratch,
-		templateArena:       templateArena,
-		templateArenaMinCap: templateArenaMinCap,
-		depKeyChunkSlab:     depKeyChunkSlab,
+		templateArenas:      templateArenas,
+		depKeyChunks:        depKeyChunks,
 		pooledDeps:          deps,
 		batchMutations:      muts,
 		batchEffects:        effs,
@@ -2294,163 +2353,61 @@ func (t *NativeJSONTxn) releasePooled() error {
 	return err
 }
 
-// allocDepKeyChunk carves a bounded append-only byte span of exact length and
-// capacity n from the transaction's pooled depKeyChunkSlab for
-// trackPointDependenciesBatchInto. Spans never alias across multiple calls or
-// chunks within the same transaction and are reused only after
+// allocDepKeyChunk returns a byte slice of exact length and capacity n from
+// the transaction's bounded depKeyChunks pool (total retained <= 128 KiB).
+// Chunks never alias across calls within the same transaction, never allocate
+// speculative uncharged overflow capacity, and are reused only after
 // releaseStageBuffersBeforeDurableWait / closeLocked (once CommitNative has
 // copied all keys into the COW B-tree and transaction history).
 func (t *NativeJSONTxn) allocDepKeyChunk(n int) []byte {
-	if !t.pooled || n <= 0 || n > nativeJSONTxnDepKeyChunkSlabMaxCap {
-		return make([]byte, n)
-	}
-	used := t.depKeyChunkSlabUsed
-	if used == 0 {
-		if cap(t.depKeyChunkSlab) < n {
-			t.depKeyChunkSlab = make([]byte, n)
-		} else {
-			t.depKeyChunkSlab = t.depKeyChunkSlab[:cap(t.depKeyChunkSlab)]
-		}
-		t.depKeyChunkSlabUsed = n
-		return t.depKeyChunkSlab[:n:n]
-	}
-	if n <= cap(t.depKeyChunkSlab)-used {
-		end := used + n
-		t.depKeyChunkSlabUsed = end
-		return t.depKeyChunkSlab[used:end:end]
-	}
-	backingCap := n
-	total := used
-	overflowed := total > nativeJSONTxnDepKeyChunkSlabMaxCap
-	if !overflowed {
-		for _, ov := range t.depKeyChunkSlabOverflow {
-			if len(ov) > nativeJSONTxnDepKeyChunkSlabMaxCap-total {
-				overflowed = true
-				break
-			}
-			total += len(ov)
-		}
-	}
-	if !overflowed && n <= nativeJSONTxnDepKeyChunkSlabMaxCap-total {
-		backingCap = total + n
-	}
-	backing := make([]byte, n, backingCap)
-	t.depKeyChunkSlabOverflow = append(t.depKeyChunkSlabOverflow, backing)
-	return backing[:n:n]
+	return t.depKeyChunks.alloc(t.pooled, n, nativeJSONTxnDepKeyChunkSlabMaxCap)
+}
+
+// allocSmallDocChunk returns a byte slice of exact length and capacity n from
+// the transaction's bounded smallDocChunks pool (total retained <= 64 KiB).
+// Chunks never alias across statements or chunks within one transaction and
+// match the caller's admitted COWAllocationCharge(n) 1:1.
+func (t *NativeJSONTxn) allocSmallDocChunk(n int) []byte {
+	return t.smallDocChunks.alloc(t.pooled, n, nativeJSONTxnSmallDocSlabMaxCap)
 }
 
 func (t *NativeJSONTxn) clearAndPromoteDepKeyChunkSlabLocked() {
-	t.depKeyChunkSlabUsed = 0
-	if len(t.depKeyChunkSlabOverflow) > 0 {
-		var promoted []byte
-		bestCap := cap(t.depKeyChunkSlab)
-		for i, ov := range t.depKeyChunkSlabOverflow {
-			if t.pooled && cap(ov) > bestCap && cap(ov) <= nativeJSONTxnDepKeyChunkSlabMaxCap {
-				promoted = ov
-				bestCap = cap(ov)
-			}
-			t.depKeyChunkSlabOverflow[i] = nil
-		}
-		t.depKeyChunkSlabOverflow = nil
-		if promoted != nil {
-			t.depKeyChunkSlab = promoted[:cap(promoted)]
-		}
-	}
-	if !t.pooled {
-		t.depKeyChunkSlab = nil
-	}
-}
-
-// allocSmallDocSlab carves an append-only byte span of length and capacity n
-// from the transaction's pooled small-document slab so multiple statements in
-// one transaction never alias each other's row payloads.
-func (t *NativeJSONTxn) allocSmallDocSlab(n int) []byte {
-	if !t.pooled || n <= 0 || n > nativeJSONTxnSmallDocSlabMaxCap {
-		return make([]byte, n)
-	}
-	used := t.smallDocSlabUsed
-	if used == 0 {
-		if cap(t.smallDocSlab) < n {
-			t.smallDocSlab = make([]byte, n)
-		} else {
-			t.smallDocSlab = t.smallDocSlab[:cap(t.smallDocSlab)]
-		}
-		t.smallDocSlabUsed = n
-		return t.smallDocSlab[:n:n]
-	}
-	if n <= cap(t.smallDocSlab)-used {
-		end := used + n
-		t.smallDocSlabUsed = end
-		return t.smallDocSlab[used:end:end]
-	}
-	backingCap := n
-	total := used
-	overflowed := total > nativeJSONTxnSmallDocSlabMaxCap
-	if !overflowed {
-		for _, ov := range t.smallDocSlabOverflow {
-			if len(ov) > nativeJSONTxnSmallDocSlabMaxCap-total {
-				overflowed = true
-				break
-			}
-			total += len(ov)
-		}
-	}
-	if !overflowed && n <= nativeJSONTxnSmallDocSlabMaxCap-total {
-		backingCap = total + n
-	}
-	backing := make([]byte, n, backingCap)
-	t.smallDocSlabOverflow = append(t.smallDocSlabOverflow, backing)
-	return backing[:n:n]
+	t.depKeyChunks.reset(t.pooled)
 }
 
 func (t *NativeJSONTxn) clearAndPromoteSmallDocSlabLocked() {
-	t.smallDocSlabUsed = 0
-	if len(t.smallDocSlabOverflow) > 0 {
-		var promoted []byte
-		bestCap := cap(t.smallDocSlab)
-		for i, ov := range t.smallDocSlabOverflow {
-			if t.pooled && cap(ov) > bestCap && cap(ov) <= nativeJSONTxnSmallDocSlabMaxCap {
-				promoted = ov
-				bestCap = cap(ov)
-			}
-			t.smallDocSlabOverflow[i] = nil
-		}
-		t.smallDocSlabOverflow = nil
-		if promoted != nil {
-			t.smallDocSlab = promoted[:cap(promoted)]
-		}
+	t.smallDocChunks.reset(t.pooled)
+}
+
+func (t *NativeJSONTxn) recordTemplateArenaPromotion(slot int, arena []byte) {
+	if !t.pooled || slot < 0 || cap(arena) == 0 || cap(arena) > nativeJSONTxnTemplateArenaMaxCap {
+		return
 	}
-	if !t.pooled {
-		t.smallDocSlab = nil
-	}
+	t.templateArenaPromos = append(t.templateArenaPromos, nativeTemplateArenaPromo{
+		slot:  slot,
+		arena: arena[:cap(arena)],
+	})
 }
 
 func (t *NativeJSONTxn) clearAndPromoteTemplateScratchLocked() {
-	totalUsed := t.templateArenaUsed
-	t.templateArenaUsed = 0
-	if len(t.templateArenaOverflow) > 0 {
-		var promoted []byte
-		bestCap := cap(t.templateArena)
-		for i, ov := range t.templateArenaOverflow {
-			if len(ov) <= nativeJSONTxnTemplateArenaMaxCap-totalUsed {
-				totalUsed += len(ov)
-			} else {
-				totalUsed = nativeJSONTxnTemplateArenaMaxCap + 1
+	if t.pooled && len(t.templateArenaPromos) > 0 {
+		for i, promo := range t.templateArenaPromos {
+			if promo.slot >= 0 && promo.slot < len(t.templateArenas.chunks) {
+				oldCap := cap(t.templateArenas.chunks[promo.slot])
+				newCap := cap(promo.arena)
+				if newCap > oldCap && t.templateArenas.totalBytes-oldCap+newCap <= nativeJSONTxnTemplateArenaMaxCap {
+					t.templateArenas.chunks[promo.slot] = promo.arena
+					t.templateArenas.totalBytes = t.templateArenas.totalBytes - oldCap + newCap
+				}
 			}
-			if t.pooled && cap(ov) > bestCap && cap(ov) <= nativeJSONTxnTemplateArenaMaxCap {
-				promoted = ov
-				bestCap = cap(ov)
-			}
-			t.templateArenaOverflow[i] = nil
+			t.templateArenaPromos[i] = nativeTemplateArenaPromo{}
 		}
-		t.templateArenaOverflow = nil
-		if promoted != nil {
-			t.templateArena = promoted[:cap(promoted)]
-		}
-		if t.pooled && totalUsed > cap(t.templateArena) && totalUsed <= nativeJSONTxnTemplateArenaMaxCap && totalUsed > t.templateArenaMinCap {
-			t.templateArenaMinCap = totalUsed
-		}
+		t.templateArenaPromos = t.templateArenaPromos[:0]
+	} else if len(t.templateArenaPromos) > 0 {
+		clear(t.templateArenaPromos)
+		t.templateArenaPromos = nil
 	}
+	t.templateArenas.reset(t.pooled)
 	if sc := t.templateScratch; sc != nil {
 		if sc.templatePrepared != nil {
 			clear(sc.templatePrepared[:cap(sc.templatePrepared)])
@@ -2468,8 +2425,6 @@ func (t *NativeJSONTxn) clearAndPromoteTemplateScratchLocked() {
 		sc.templateConversionArena = nil
 	}
 	if !t.pooled {
-		t.templateArena = nil
-		t.templateArenaMinCap = 0
 		t.templateScratch = nil
 	}
 }

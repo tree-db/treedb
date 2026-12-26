@@ -856,36 +856,6 @@ func (t *NativeJSONTxn) validateDocument(g *nativeJSONTxnBinding, doc []byte, ru
 	return retained, err
 }
 
-func memberPayloadChargeForDocs(colName string, count int, totalIDBytes, totalCanonicalDocBytes uint64) (uint64, error) {
-	n := uint64(10 + len(colName))
-	if count < 0 || uint64(count) > ^uint64(0)/8 {
-		return 0, memtable.ErrCOWCapacity
-	}
-	perRow := uint64(count) * 8
-	if perRow > ^uint64(0)-n {
-		return 0, memtable.ErrCOWCapacity
-	}
-	n += perRow
-	if totalIDBytes > ^uint64(0)-n {
-		return 0, memtable.ErrCOWCapacity
-	}
-	n += totalIDBytes
-	if totalCanonicalDocBytes > ^uint64(0)-n {
-		return 0, memtable.ErrCOWCapacity
-	}
-	n += totalCanonicalDocBytes
-	docSize := uint64(unsafe.Sizeof(commitlog.CollectionDocument{}))
-	if uint64(count) > ^uint64(0)/docSize {
-		return 0, memtable.ErrCOWCapacity
-	}
-	docHeaders := memtable.COWAllocationCharge(uint64(count) * docSize)
-	charge := memtable.COWAllocationCharge(n)
-	if docHeaders > ^uint64(0)-charge {
-		return 0, memtable.ErrCOWCapacity
-	}
-	return charge + docHeaders, nil
-}
-
 func (t *NativeJSONTxn) admitMemberPayload(g *nativeJSONTxnBinding, docs []commitlog.CollectionDocument, ids [][]byte) error {
 	// v1 header=10+name; canonical encoders copy one header array before sort.
 	n := uint64(10 + len(g.name))
@@ -2398,7 +2368,6 @@ func (t *NativeJSONTxn) stageNativeInsert(g *nativeJSONTxnBinding, ids, document
 	}
 	isTemplateV1 := normalizedDocumentFormat(planner.options.documentFormat) == DocumentFormatTemplateV1
 	var totalDocBytes int
-	var totalCanonicalDocBytes uint64
 	var separateDocCharge uint64
 	separateDocOverflow := false
 	for i := range ids {
@@ -2411,14 +2380,6 @@ func (t *NativeJSONTxn) stageNativeInsert(g *nativeJSONTxnBinding, ids, document
 			return memtable.ErrCOWCapacity
 		}
 		totalDocBytes += len(doc)
-		canonicalLen := uint64(len(doc))
-		if isTemplateV1 {
-			canonicalLen = uint64(len(documents[origIdx]))
-		}
-		if canonicalLen > ^uint64(0)-totalCanonicalDocBytes {
-			return memtable.ErrCOWCapacity
-		}
-		totalCanonicalDocBytes += canonicalLen
 		if len(doc) > 0 && !separateDocOverflow {
 			c := memtable.COWAllocationCharge(uint64(len(doc)))
 			if c > ^uint64(0)-separateDocCharge {
@@ -2427,10 +2388,6 @@ func (t *NativeJSONTxn) stageNativeInsert(g *nativeJSONTxnBinding, ids, document
 				separateDocCharge += c
 			}
 		}
-	}
-	payloadCharge, err := memberPayloadChargeForDocs(g.name, len(ids), uint64(totalIDBytes), totalCanonicalDocBytes)
-	if err != nil {
-		return err
 	}
 	useInlineTrackedIDs := len(ids) <= len(t.inlineStageIDs)
 	var trackedIDs [][]byte
@@ -2452,48 +2409,51 @@ func (t *NativeJSONTxn) stageNativeInsert(g *nativeJSONTxnBinding, ids, document
 		}
 		return err
 	}
-	var docSlab []byte
-	useDocSlab := false
-	var slabCharge uint64
+	var (
+		docSlab         []byte
+		useSingleSlab   bool
+		inlineChunksBuf [32]nativeByteSlabChunk
+		docChunks       []nativeByteSlabChunk
+	)
 	if totalDocBytes > 0 {
-		slabCharge = memtable.COWAllocationCharge(uint64(totalDocBytes))
-	}
-	if slabCharge > ^uint64(0)-payloadCharge {
-		if useInlineTrackedIDs {
-			clear(trackedIDs)
-		}
-		return memtable.ErrCOWCapacity
-	}
-	if err = t.admitStage(g, slabCharge+payloadCharge); err == nil {
-		if totalDocBytes > 0 {
-			useDocSlab = true
-			if t.pooled && totalDocBytes <= nativeJSONTxnSmallDocSlabMaxCap {
-				docSlab = t.allocSmallDocSlab(totalDocBytes)
-			} else {
-				docSlab = make([]byte, totalDocBytes)
+		var docAllocCharge uint64
+		docAllocCharge, useSingleSlab = nativeByteSlabVsSeparateCharge(uint64(totalDocBytes), separateDocCharge, separateDocOverflow)
+		if useSingleSlab {
+			if err = t.admitStage(g, docAllocCharge); err != nil {
+				if useInlineTrackedIDs {
+					clear(trackedIDs)
+				}
+				return err
+			}
+			docSlab = t.allocSmallDocChunk(totalDocBytes)
+		} else {
+			// A single contiguous slab would cost strictly more COW bytes than
+			// separate copies under allocator size-class rounding. Partition into
+			// bounded slab chunks whose total COW charge is guaranteed <= separateDocCharge
+			// so later mandatory reservations are never starved while avoiding O(N)
+			// per-document bytes.Clone allocations.
+			var ok bool
+			docChunks, docAllocCharge, ok = planNativeByteSlabChunks(len(ids), func(k int) int {
+				return len(normalized[orderedItemIndex(order, k)])
+			}, inlineChunksBuf[:0])
+			if !ok {
+				if useInlineTrackedIDs {
+					clear(trackedIDs)
+				}
+				return memtable.ErrCOWCapacity
+			}
+			if err = t.admitStage(g, docAllocCharge); err != nil {
+				if useInlineTrackedIDs {
+					clear(trackedIDs)
+				}
+				return err
 			}
 		}
-	} else if totalDocBytes > 0 && errors.Is(err, memtable.ErrCOWCapacity) && !separateDocOverflow && separateDocCharge < slabCharge {
-		if separateDocCharge > ^uint64(0)-payloadCharge {
-			if useInlineTrackedIDs {
-				clear(trackedIDs)
-			}
-			return memtable.ErrCOWCapacity
-		}
-		if err = t.admitStage(g, separateDocCharge+payloadCharge); err != nil {
-			if useInlineTrackedIDs {
-				clear(trackedIDs)
-			}
-			return err
-		}
-		useDocSlab = false
-	} else {
-		if useInlineTrackedIDs {
-			clear(trackedIDs)
-		}
-		return err
 	}
 	docOff := 0
+	chunkIdx := 0
+	var chunkSlab []byte
+	chunkOff := 0
 	useInlineDocs := len(ids) <= len(t.inlineStageDocs)
 	var docs []commitlog.CollectionDocument
 	if useInlineDocs {
@@ -2534,16 +2494,28 @@ func (t *NativeJSONTxn) stageNativeInsert(g *nativeJSONTxnBinding, ids, document
 			return ErrDocumentExists
 		}
 		if len(doc) > 0 {
-			if useDocSlab {
+			if useSingleSlab {
 				copied := docSlab[docOff : docOff+len(doc) : docOff+len(doc)]
 				copy(copied, doc)
 				docOff += len(doc)
 				row.current = copied
 			} else {
-				row.current = bytes.Clone(doc)
+				ch := docChunks[chunkIdx]
+				if chunkSlab == nil {
+					chunkSlab = t.allocSmallDocChunk(ch.bytes)
+					chunkOff = 0
+				}
+				copied := chunkSlab[chunkOff : chunkOff+len(doc) : chunkOff+len(doc)]
+				copy(copied, doc)
+				chunkOff += len(doc)
+				row.current = copied
 			}
 		} else {
 			row.current = nonNilEmptyOpeningSentinel
+		}
+		if !useSingleSlab && totalDocBytes > 0 && i+1 == docChunks[chunkIdx].end {
+			chunkIdx++
+			chunkSlab = nil
 		}
 		row.currentState = state
 		canonical := row.current
@@ -2555,7 +2527,12 @@ func (t *NativeJSONTxn) stageNativeInsert(g *nativeJSONTxnBinding, ids, document
 	if useInlineTrackedIDs {
 		clear(trackedIDs)
 	}
-	// Member payload charge was already admitted together with doc storage above.
+	if err = t.admitMemberPayload(g, docs, nil); err != nil {
+		if useInlineDocs {
+			clear(docs)
+		}
+		return err
+	}
 	compressWAL := t.db != nil && t.db.CommandWALEnabled() && t.db.DurabilityMode() == backenddb.DurabilityDurable
 	reusePayloadBuf := t.pooled && t.count == 1 && !t.rawStaged && len(t.members) == 0
 	var payload []byte
@@ -3116,35 +3093,43 @@ func (t *NativeJSONTxn) prepareTemplateDocumentsWithTxnScratch(g *nativeJSONTxnB
 		}
 	}
 	var (
-		sc   *insertBatchPlanScratch
-		tail []byte
+		sc           *insertBatchPlanScratch
+		borrowedSlot = -1
+		borrowedCap  int
 	)
 	if t.pooled && len(documents) < parallelTemplateV1PrepareMin {
 		if t.templateScratch == nil {
 			t.templateScratch = new(insertBatchPlanScratch)
 		}
 		sc = t.templateScratch
-		if t.templateArenaUsed == 0 && t.templateArenaMinCap > cap(t.templateArena) && t.templateArenaMinCap <= nativeJSONTxnTemplateArenaMaxCap {
-			t.templateArena = make([]byte, t.templateArenaMinCap)
+		if t.templateArenas.used < len(t.templateArenas.chunks) {
+			borrowedSlot = t.templateArenas.used
+			borrowed := t.templateArenas.chunks[borrowedSlot]
+			borrowedCap = cap(borrowed)
+			sc.templateConversionArena = borrowed[:0]
+		} else {
+			sc.templateConversionArena = nil
 		}
-		if t.templateArenaUsed < cap(t.templateArena) {
-			tail = t.templateArena[t.templateArenaUsed:t.templateArenaUsed:cap(t.templateArena)]
-		}
-		sc.templateConversionArena = tail
 	}
 	prepared, records, learned, resolver, err := prepareInsertDocumentsWithScratch(documents, opts, sc)
 	if sc != nil {
 		outArena := sc.templateConversionArena
 		sc.templateConversionArena = nil
 		if len(outArena) > 0 {
-			if cap(tail) > 0 && cap(outArena) > 0 && unsafe.SliceData(outArena) == unsafe.SliceData(tail) {
-				t.templateArenaUsed += len(outArena)
-			} else if t.templateArenaUsed == 0 && cap(outArena) <= nativeJSONTxnTemplateArenaMaxCap {
-				t.templateArena = outArena[:cap(outArena)]
-				t.templateArenaUsed = len(outArena)
+			if borrowedSlot >= 0 {
+				// Always reserve the borrowed slot for the rest of this transaction
+				// even if conversion grew off it mid-batch (early prepared[i] slices
+				// may still reference the borrowed slot's bytes).
+				t.templateArenas.used = borrowedSlot + 1
+				if unsafe.SliceData(outArena) != unsafe.SliceData(t.templateArenas.chunks[borrowedSlot]) &&
+					cap(outArena) > borrowedCap && cap(outArena) <= nativeJSONTxnTemplateArenaMaxCap {
+					t.recordTemplateArenaPromotion(borrowedSlot, outArena)
+				}
 			} else if cap(outArena) <= nativeJSONTxnTemplateArenaMaxCap {
-				t.templateArenaOverflow = append(t.templateArenaOverflow, outArena)
+				t.templateArenas.retainAllocated(outArena, nativeJSONTxnTemplateArenaMaxCap)
 			}
+		} else if err != nil && borrowedSlot >= 0 {
+			t.templateArenas.used = borrowedSlot + 1
 		}
 	}
 	if err != nil {
@@ -3385,11 +3370,7 @@ func (t *NativeJSONTxn) replaceBatchIntoCore(name string, ids, documents [][]byt
 		if err = t.admitStage(g, docCharge); err != nil {
 			return nil, err
 		}
-		if t.pooled && totalDocBytes <= nativeJSONTxnSmallDocSlabMaxCap {
-			singleSlab = t.allocSmallDocSlab(int(totalDocBytes))
-		} else {
-			singleSlab = make([]byte, totalDocBytes)
-		}
+		singleSlab = t.allocSmallDocChunk(int(totalDocBytes))
 	} else {
 		if matchedCount < len(ids) {
 			if matchedCount <= len(inlineMatchBuf) {
@@ -3469,20 +3450,13 @@ func (t *NativeJSONTxn) replaceBatchIntoCore(name string, ids, documents [][]byt
 		} else {
 			ch := docChunks[chunkIdx]
 			if matchedOrdinal == chunkStart {
-				if ch.end-chunkStart == 1 {
-					ownedDocument = bytes.Clone(document)
-					chunkSlab = nil
-				} else {
-					chunkSlab = make([]byte, ch.bytes)
-					chunkOff = 0
-				}
+				chunkSlab = t.allocSmallDocChunk(ch.bytes)
+				chunkOff = 0
 			}
-			if chunkSlab != nil {
-				n := len(document)
-				ownedDocument = chunkSlab[chunkOff : chunkOff+n : chunkOff+n]
-				copy(ownedDocument, document)
-				chunkOff += n
-			}
+			n := len(document)
+			ownedDocument = chunkSlab[chunkOff : chunkOff+n : chunkOff+n]
+			copy(ownedDocument, document)
+			chunkOff += n
 			matchedOrdinal++
 			if matchedOrdinal == ch.end {
 				chunkStart = ch.end

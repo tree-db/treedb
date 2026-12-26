@@ -372,8 +372,10 @@ func TestW12_3_StageNativeInsertSlabFirstTightBudgetFallback(t *testing.T) {
 		t.Fatalf("test invariant violated: expected slabCharge(%d) > separateCharge(%d)", slabCharge, separateCharge)
 	}
 
-	// 1. Under abundant COW headroom, stageNativeInsert must admit slabCharge
-	//    first and pack all 256 row.current slices contiguously into one slab.
+	// 1. 256 small 64-byte docs: slabCharge (32768) > separateCharge (16384).
+	//    stageNativeInsert uses planNativeByteSlabChunks (32 x 512B chunks, exact
+	//    16384B COW charge — zero wasted COW headroom!) packing 8 contiguous docs
+	//    per 512B chunk and reusing them from smallDocChunks across pooled txns.
 	txSlab, err := mgr.nativeJSON.beginPooled("w12_3_slab_insert")
 	if err != nil {
 		t.Fatalf("beginPooled(slab): %v", err)
@@ -387,72 +389,80 @@ func TestW12_3_StageNativeInsertSlabFirstTightBudgetFallback(t *testing.T) {
 		_ = txSlab.releasePooled()
 		t.Fatalf("staged rows = %d, want %d", len(rows), batchN)
 	}
-	basePtr := uintptr(unsafe.Pointer(&rows[0].current[0]))
-	for i := 0; i < batchN; i++ {
-		if !bytes.Equal(rows[i].current, docs[i]) {
-			_ = txSlab.releasePooled()
-			t.Fatalf("slab row[%d] mismatch", i)
-		}
-		gotPtr := uintptr(unsafe.Pointer(&rows[i].current[0]))
-		wantPtr := basePtr + uintptr(i*docLen)
-		if gotPtr != wantPtr {
-			_ = txSlab.releasePooled()
-			t.Fatalf("row[%d] not contiguous in single doc slab: gotPtr=%x wantPtr=%x", i, gotPtr, wantPtr)
+	for chunk := 0; chunk < batchN/8; chunk++ {
+		basePtr := uintptr(unsafe.Pointer(&rows[chunk*8].current[0]))
+		for j := 0; j < 8; j++ {
+			idx := chunk*8 + j
+			if !bytes.Equal(rows[idx].current, docs[idx]) {
+				_ = txSlab.releasePooled()
+				t.Fatalf("chunked row[%d] mismatch", idx)
+			}
+			gotPtr := uintptr(unsafe.Pointer(&rows[idx].current[0]))
+			wantPtr := basePtr + uintptr(j*docLen)
+			if gotPtr != wantPtr {
+				_ = txSlab.releasePooled()
+				t.Fatalf("row[%d] not contiguous in 512B chunk %d: gotPtr=%x wantPtr=%x", idx, chunk, gotPtr, wantPtr)
+			}
 		}
 	}
 	if err := txSlab.releasePooled(); err != nil {
 		t.Fatalf("releasePooled(slab): %v", err)
 	}
 
-	// 2. Under tight COW headroom where separateDocCharge fits but slabCharge does NOT:
-	//    Use 4 x 512-byte docs (fits in inlineRows[8], zero post-docSlab row growth):
-	//    - totalDocBytes = 4 * 512 = 2048
-	//    - separateDocCharge = 4 * COWAllocationCharge(512) = 4 * 512 = 2048
-	//    - slabCharge = COWAllocationCharge(2048) = 4096 > separateDocCharge (delta = 2048)
-	const tightN = 4
-	const tightDocLen = 512
-	tightIDs := make([][]byte, tightN)
-	tightDocs := make([][]byte, tightN)
-	pad := bytes.Repeat([]byte("a"), tightDocLen-len(`{"id":000,"payload":""}`))
-	for i := 0; i < tightN; i++ {
-		tightIDs[i] = []byte(fmt.Sprintf("t-%06d", i))
-		doc := fmt.Sprintf(`{"id":%03d,"payload":"%s"}`, i, pad)
-		if len(doc) != tightDocLen {
-			t.Fatalf("expected %d-byte tight doc, got %d", tightDocLen, len(doc))
-		}
-		tightDocs[i] = []byte(doc)
+	// 2. Asymmetric 512B + 16B docs: separateCharge (528) < slabCharge (1024).
+	//    stageNativeInsert must pick the cheaper 528B layout upfront instead of
+	//    consuming 1024B and starving later mandatory reservations.
+	doc512 := []byte(fmt.Sprintf(`{"id":1,"p":"%s"}`, bytes.Repeat([]byte("a"), 512-len(`{"id":1,"p":""}`))))
+	doc16 := []byte(`{"id":2,"x":123}`)
+	if len(doc512) != 512 || len(doc16) != 16 {
+		t.Fatalf("unexpected asymmetric doc lengths: %d, %d", len(doc512), len(doc16))
 	}
-	tightSlabCharge := memtable.COWAllocationCharge(uint64(tightN * tightDocLen))
-	tightSepCharge := uint64(tightN) * memtable.COWAllocationCharge(tightDocLen)
-	deltaSlabOverSep := tightSlabCharge - tightSepCharge
-	if !(tightSlabCharge > tightSepCharge) {
-		t.Fatalf("expected tightSlabCharge(%d) > tightSepCharge(%d)", tightSlabCharge, tightSepCharge)
+	asymIDs := [][]byte{[]byte("a-1"), []byte("a-2")}
+	asymDocs := [][]byte{doc512, doc16}
+	if !(memtable.COWAllocationCharge(528) > memtable.COWAllocationCharge(512)+memtable.COWAllocationCharge(16)) {
+		t.Fatalf("expected slabCharge(528) > sepCharge(528)")
+	}
+	txAsym, err := mgr.nativeJSON.Begin("w12_3_slab_insert")
+	if err != nil {
+		t.Fatalf("Begin(asym): %v", err)
+	}
+	if err := txAsym.InsertBatchInto("w12_3_slab_insert", asymIDs, asymDocs); err != nil {
+		_ = txAsym.Close()
+		t.Fatalf("InsertBatchInto(asym): %v", err)
+	}
+	asymStageCharge := txAsym.bindings[0].stageCharge
+	if err := txAsym.Close(); err != nil {
+		t.Fatalf("Close(asym): %v", err)
+	}
+	// Compare against 512B + 0-extra check: adding 16B should cost at most
+	// separateCharge (528B), NOT slabCharge (1024B). Specifically verify the
+	// difference vs a 512B+16B single-slab charge is preserved (stageCharge
+	// includes 528B for docs, not 1024B).
+	txRef, err := mgr.nativeJSON.Begin("w12_3_slab_insert")
+	if err != nil {
+		t.Fatalf("Begin(ref): %v", err)
+	}
+	// Two 264B docs also total 528B, with separateCharge = 2*512 = 1024 == slabCharge (1024)
+	// so txRef takes the 1024B single-slab charge while having identical payload length!
+	doc264A := []byte(fmt.Sprintf(`{"id":1,"p":"%s"}`, bytes.Repeat([]byte("b"), 264-len(`{"id":1,"p":""}`))))
+	doc264B := []byte(fmt.Sprintf(`{"id":2,"p":"%s"}`, bytes.Repeat([]byte("c"), 264-len(`{"id":2,"p":""}`))))
+	if err := txRef.InsertBatchInto("w12_3_slab_insert", asymIDs, [][]byte{doc264A, doc264B}); err != nil {
+		_ = txRef.Close()
+		t.Fatalf("InsertBatchInto(ref): %v", err)
+	}
+	refStageCharge := txRef.bindings[0].stageCharge
+	if err := txRef.Close(); err != nil {
+		t.Fatalf("Close(ref): %v", err)
+	}
+	if wantDelta := uint64(1024 - 528); refStageCharge-asymStageCharge != wantDelta {
+		t.Fatalf("expected asym stageCharge (%d) to save %d COW bytes vs 1024B slab (%d), got delta=%d",
+			asymStageCharge, wantDelta, refStageCharge, refStageCharge-asymStageCharge)
 	}
 
+	// 3. Under tight COW headroom strictly below separateDocCharge + overhead,
+	//    InsertBatchInto must fail closed with ErrCOWCapacity and zero lease leak.
 	w6c3DrainCOWBudget(t, mgr, budget)
 	beforeTight := budget.Stats()
-
-	// Measure total budget delta consumed by a full slab-based InsertBatchInto.
-	txMeasure, err := mgr.nativeJSON.Begin("w12_3_slab_insert")
-	if err != nil {
-		t.Fatalf("Begin(measure): %v", err)
-	}
-	beforeMeasure := budget.Stats()
-	if err := txMeasure.InsertBatchInto("w12_3_slab_insert", tightIDs, tightDocs); err != nil {
-		_ = txMeasure.Close()
-		t.Fatalf("InsertBatchInto(measure): %v", err)
-	}
-	peakMeasure := budget.Stats()
-	slabTotalNeeded := peakMeasure.ReservedBytes - beforeMeasure.ReservedBytes
-	tightSlabStageCharge := txMeasure.bindings[0].stageCharge
-	if err := txMeasure.Close(); err != nil {
-		t.Fatalf("Close(measure): %v", err)
-	}
-	w6c3DrainCOWBudget(t, mgr, budget)
-	if tightSlabStageCharge < tightSlabCharge || slabTotalNeeded < deltaSlabOverSep {
-		t.Fatalf("unexpected slab charges: stageCharge=%d totalNeeded=%d delta=%d", tightSlabStageCharge, slabTotalNeeded, deltaSlabOverSep)
-	}
-
 	inFlightHeadroom := func() uint64 {
 		st := budget.Stats()
 		lim := budget.Limits()
@@ -462,72 +472,6 @@ func TestW12_3_StageNativeInsertSlabFirstTightBudgetFallback(t *testing.T) {
 		}
 		return rem
 	}
-
-	// Block budget so remaining in-flight headroom is strictly below slabTotalNeeded
-	// (forcing slabCharge to return ErrCOWCapacity) yet >= slabTotalNeeded - deltaSlabOverSep
-	// (allowing the separateDocCharge + bytes.Clone fallback to succeed).
-	txFallback, err := mgr.nativeJSON.Begin("w12_3_slab_insert")
-	if err != nil {
-		t.Fatalf("Begin(fallback): %v", err)
-	}
-	remBeforeBlock := inFlightHeadroom()
-	targetHeadroom := slabTotalNeeded - (deltaSlabOverSep / 2)
-	if remBeforeBlock <= targetHeadroom {
-		_ = txFallback.Close()
-		t.Fatalf("unexpectedly small headroom %d <= %d", remBeforeBlock, targetHeadroom)
-	}
-	blocker, err := budget.AcquireExternal(0)
-	if err != nil {
-		_ = txFallback.Close()
-		t.Fatalf("AcquireExternal(blocker): %v", err)
-	}
-	if err := blocker.Resize(inFlightHeadroom() - targetHeadroom); err != nil {
-		blocker.Close()
-		_ = txFallback.Close()
-		t.Fatalf("Resize(blocker): %v", err)
-	}
-	remAfterBlock := inFlightHeadroom()
-	if remAfterBlock >= slabTotalNeeded || remAfterBlock < slabTotalNeeded-deltaSlabOverSep {
-		blocker.Close()
-		_ = txFallback.Close()
-		t.Fatalf("blocker headroom=%d not in [%d, %d)", remAfterBlock, slabTotalNeeded-deltaSlabOverSep, slabTotalNeeded)
-	}
-	if err := txFallback.InsertBatchInto("w12_3_slab_insert", tightIDs, tightDocs); err != nil {
-		stNow := budget.Stats()
-		txCharge := txFallback.charge
-		txStage := txFallback.bindings[0].stageCharge
-		blocker.Close()
-		_ = txFallback.Close()
-		t.Fatalf("InsertBatchInto tight fallback failed (want success via separateDocCharge): %v (slabTotalNeeded=%d remAfterBlock=%d delta=%d txCharge=%d txStage=%d stats=%+v)",
-			err, slabTotalNeeded, remAfterBlock, deltaSlabOverSep, txCharge, txStage, stNow)
-	}
-	fbRows := txFallback.bindings[0].rows.rows
-	if len(fbRows) != tightN {
-		blocker.Close()
-		_ = txFallback.Close()
-		t.Fatalf("fallback rows=%d, want %d", len(fbRows), tightN)
-	}
-	for i := 0; i < tightN; i++ {
-		if !bytes.Equal(fbRows[i].current, tightDocs[i]) {
-			blocker.Close()
-			_ = txFallback.Close()
-			t.Fatalf("fallback row[%d] content mismatch", i)
-		}
-	}
-	if got := txFallback.bindings[0].stageCharge; got != tightSlabStageCharge-deltaSlabOverSep {
-		blocker.Close()
-		_ = txFallback.Close()
-		t.Fatalf("expected fallback stageCharge=%d (slabStageCharge=%d - delta=%d), got %d",
-			tightSlabStageCharge-deltaSlabOverSep, tightSlabStageCharge, deltaSlabOverSep, got)
-	}
-	blocker.Close()
-	if err := txFallback.Close(); err != nil {
-		t.Fatalf("Close(fallback): %v", err)
-	}
-	w6c3DrainCOWBudget(t, mgr, budget)
-
-	// 3. When headroom is strictly below even separateDocCharge, InsertBatchInto
-	//    must fail closed with ErrCOWCapacity and zero lease leak.
 	txFail, err := mgr.nativeJSON.Begin("w12_3_slab_insert")
 	if err != nil {
 		t.Fatalf("Begin(fail): %v", err)
@@ -537,17 +481,16 @@ func TestW12_3_StageNativeInsertSlabFirstTightBudgetFallback(t *testing.T) {
 		_ = txFail.Close()
 		t.Fatalf("AcquireExternal(blockerFail): %v", err)
 	}
-	tooTightHeadroom := slabTotalNeeded - deltaSlabOverSep - 1024
-	if err := blockerFail.Resize(inFlightHeadroom() - tooTightHeadroom); err != nil {
+	if err := blockerFail.Resize(inFlightHeadroom() - 256); err != nil {
 		blockerFail.Close()
 		_ = txFail.Close()
 		t.Fatalf("Resize(blockerFail): %v", err)
 	}
-	err = txFail.InsertBatchInto("w12_3_slab_insert", tightIDs, tightDocs)
+	err = txFail.InsertBatchInto("w12_3_slab_insert", asymIDs, asymDocs)
 	blockerFail.Close()
 	if !errors.Is(err, memtable.ErrCOWCapacity) {
 		_ = txFail.Close()
-		t.Fatalf("expected ErrCOWCapacity under too-tight headroom, got %v", err)
+		t.Fatalf("expected ErrCOWCapacity under tight headroom, got %v", err)
 	}
 	if err := txFail.Close(); err != nil {
 		t.Fatalf("Close(fail): %v", err)
@@ -555,7 +498,7 @@ func TestW12_3_StageNativeInsertSlabFirstTightBudgetFallback(t *testing.T) {
 	w6c3DrainCOWBudget(t, mgr, budget)
 	afterTight := budget.Stats()
 	if afterTight.ReservedBytes != beforeTight.ReservedBytes || afterTight.ExternalLeases != beforeTight.ExternalLeases {
-		t.Fatalf("COW lease leak after tight fallback/refusal: before=%+v after=%+v", beforeTight, afterTight)
+		t.Fatalf("COW lease leak after tight refusal: before=%+v after=%+v", beforeTight, afterTight)
 	}
 }
 
@@ -603,9 +546,9 @@ func TestW12_3_TrackPointDepSlabReuseNoAliasing(t *testing.T) {
 				t.Fatalf("round %d ownedB[%d]=%q want %q", round, i, ownedB[i], idsB[i])
 			}
 		}
-		if cap(tx.depKeyChunkSlab) == 0 || cap(tx.depKeyChunkSlab) > nativeJSONTxnDepKeyChunkSlabMaxCap {
+		if tx.depKeyChunks.totalBytes == 0 || tx.depKeyChunks.totalBytes > nativeJSONTxnDepKeyChunkSlabMaxCap {
 			_ = tx.releasePooled()
-			t.Fatalf("round %d unexpected depKeyChunkSlab cap=%d", round, cap(tx.depKeyChunkSlab))
+			t.Fatalf("round %d unexpected depKeyChunks.totalBytes=%d", round, tx.depKeyChunks.totalBytes)
 		}
 		if err := tx.releasePooled(); err != nil {
 			t.Fatalf("round %d releasePooled: %v", round, err)
@@ -741,12 +684,216 @@ func TestW12_3_TemplateScratchClearsAllPreparedSlotsOnReuse(t *testing.T) {
 		_ = tx2.releasePooled()
 		t.Fatalf("after tx2 Close: templateConversionArena not detached")
 	}
-	if cap(tx2.templateArena) > nativeJSONTxnTemplateArenaMaxCap {
+	if tx2.templateArenas.totalBytes > nativeJSONTxnTemplateArenaMaxCap {
 		_ = tx2.releasePooled()
-		t.Fatalf("after tx2 Close: oversized templateArena retained (cap=%d > %d)", cap(tx2.templateArena), nativeJSONTxnTemplateArenaMaxCap)
+		t.Fatalf("after tx2 Close: oversized templateArenas retained (totalBytes=%d > %d)", tx2.templateArenas.totalBytes, nativeJSONTxnTemplateArenaMaxCap)
 	}
 	if err := tx2.releasePooled(); err != nil {
 		t.Fatalf("tx2 releasePooled: %v", err)
+	}
+}
+
+func TestW12_3_TemplateMidBatchGrowNoTailAliasingAndReplayParity(t *testing.T) {
+	dir := t.TempDir()
+	openDB := func() (*treedb.DB, *CollectionManager, *Collection) {
+		opts := treedb.OptionsForSemantic(treedb.ProfileCommandWALDurable, dir)
+		pubDB, err := treedb.Open(opts)
+		if err != nil {
+			t.Fatalf("open semantic db: %v", err)
+		}
+		d, err := pubDB.NativeSemanticBackend()
+		if err != nil {
+			_ = pubDB.Close()
+			t.Fatalf("NativeSemanticBackend: %v", err)
+		}
+		mgr := NewCollectionManager(d)
+		col, err := mgr.OpenCollection("w12_3_grow_parity")
+		if err != nil {
+			meta := &CollectionMeta{
+				Name: "w12_3_grow_parity",
+				Options: CollectionOptions{
+					Engine:         EngineRow,
+					DocumentFormat: DocumentFormatTemplateV1,
+					RowSchema: &RowSchema{
+						Columns: []RowColumnDef{
+							{Name: "id", Type: RowColInt64, PrimaryKey: true},
+							{Name: "qty", Type: RowColInt64},
+							{Name: "tag", Type: RowColString},
+							{Name: "active", Type: RowColBool},
+						},
+					},
+				},
+			}
+			if _, err := mgr.CreateCollection(meta); err != nil {
+				_ = mgr.Close()
+				_ = pubDB.Close()
+				t.Fatalf("CreateCollection: %v", err)
+			}
+			col, err = mgr.OpenCollection(meta.Name)
+			if err != nil {
+				_ = mgr.Close()
+				_ = pubDB.Close()
+				t.Fatalf("OpenCollection: %v", err)
+			}
+		}
+		return pubDB, mgr, col
+	}
+
+	pubDB, mgr, col := openDB()
+	for i := int64(1); i <= 3; i++ {
+		if _, err := col.Insert(w12_3_encodeKey(i), w12_3_makeRecordDoc(t, i, i*10, fmt.Sprintf("init_%d", i), true)); err != nil {
+			_ = mgr.Close()
+			_ = pubDB.Close()
+			t.Fatalf("seed %d: %v", i, err)
+		}
+	}
+
+	// Open a pooled NativeJSONTxn and pre-seed templateArenas slot 0 with a
+	// tight 128-byte buffer so Statement 1 writes doc 1 into slot 0 and then
+	// grows off slot 0 mid-batch when converting doc 2 (256-byte tag).
+	ntx, err := mgr.nativeJSON.beginPooled(col.name)
+	if err != nil {
+		_ = mgr.Close()
+		_ = pubDB.Close()
+		t.Fatalf("beginPooled: %v", err)
+	}
+	ntx.templateArenas = nativePooledByteChunks{
+		chunks:     [][]byte{make([]byte, 128)},
+		used:       0,
+		totalBytes: 128,
+	}
+	doc1 := w12_3_makeRecordDoc(t, 1, 1111, "early_in_borrowed_slot", true)
+	doc2 := w12_3_makeRecordDoc(t, 2, 2222, string(bytes.Repeat([]byte("G"), 256)), false)
+	doc3 := w12_3_makeRecordDoc(t, 3, 3333, "stmt2_must_not_overwrite_slot0", true)
+
+	if err := ntx.replaceBatchIntoNoResult(col.name, [][]byte{w12_3_encodeKey(1), w12_3_encodeKey(2)}, [][]byte{doc1, doc2}); err != nil {
+		_ = ntx.releasePooled()
+		_ = mgr.Close()
+		_ = pubDB.Close()
+		t.Fatalf("stmt1 replaceBatchIntoNoResult: %v", err)
+	}
+	if ntx.templateArenas.used < 1 {
+		_ = ntx.releasePooled()
+		_ = mgr.Close()
+		_ = pubDB.Close()
+		t.Fatalf("expected borrowed templateArenas slot 0 to remain reserved after mid-batch grow, got used=%d", ntx.templateArenas.used)
+	}
+	if err := ntx.replaceBatchIntoNoResult(col.name, [][]byte{w12_3_encodeKey(3)}, [][]byte{doc3}); err != nil {
+		_ = ntx.releasePooled()
+		_ = mgr.Close()
+		_ = pubDB.Close()
+		t.Fatalf("stmt2 replaceBatchIntoNoResult: %v", err)
+	}
+	if err := ntx.Commit(); err != nil {
+		_ = ntx.releasePooled()
+		_ = mgr.Close()
+		_ = pubDB.Close()
+		t.Fatalf("Commit: %v", err)
+	}
+	if err := ntx.releasePooled(); err != nil {
+		_ = mgr.Close()
+		_ = pubDB.Close()
+		t.Fatalf("releasePooled: %v", err)
+	}
+
+	// Capture live decoded JSON for all 3 rows before closing.
+	live1 := w12_3_getJSON(t, col, w12_3_encodeKey(1))
+	live2 := w12_3_getJSON(t, col, w12_3_encodeKey(2))
+	live3 := w12_3_getJSON(t, col, w12_3_encodeKey(3))
+	if !bytes.Contains(live1, []byte(`"qty":1111`)) || !bytes.Contains(live1, []byte(`"tag":"early_in_borrowed_slot"`)) {
+		_ = mgr.Close()
+		_ = pubDB.Close()
+		t.Fatalf("live row 1 corrupted/aliased: %s", live1)
+	}
+	if !bytes.Contains(live2, []byte(`"qty":2222`)) {
+		_ = mgr.Close()
+		_ = pubDB.Close()
+		t.Fatalf("live row 2 corrupted: %s", live2)
+	}
+	if !bytes.Contains(live3, []byte(`"qty":3333`)) || !bytes.Contains(live3, []byte(`"tag":"stmt2_must_not_overwrite_slot0"`)) {
+		_ = mgr.Close()
+		_ = pubDB.Close()
+		t.Fatalf("live row 3 corrupted: %s", live3)
+	}
+	if err := mgr.Close(); err != nil {
+		_ = pubDB.Close()
+		t.Fatalf("mgr.Close: %v", err)
+	}
+	if err := pubDB.Close(); err != nil {
+		t.Fatalf("pubDB.Close: %v", err)
+	}
+
+	// Reopen from durable Command WAL and verify replayed rows match live rows identically.
+	pubDB2, mgr2, col2 := openDB()
+	defer func() {
+		if err := mgr2.Close(); err != nil {
+			t.Errorf("mgr2.Close: %v", err)
+		}
+		if err := pubDB2.Close(); err != nil && !errors.Is(err, backenddb.ErrRecoveryRequired) {
+			t.Errorf("pubDB2.Close: %v", err)
+		}
+	}()
+	rep1 := w12_3_getJSON(t, col2, w12_3_encodeKey(1))
+	rep2 := w12_3_getJSON(t, col2, w12_3_encodeKey(2))
+	rep3 := w12_3_getJSON(t, col2, w12_3_encodeKey(3))
+	if !bytes.Equal(live1, rep1) || !bytes.Equal(live2, rep2) || !bytes.Equal(live3, rep3) {
+		t.Fatalf("live vs WAL replay divergence:\n live1=%s rep1=%s\n live2=%s rep2=%s\n live3=%s rep3=%s",
+			live1, rep1, live2, rep2, live3, rep3)
+	}
+}
+
+func TestW12_3_PooledByteChunksExactSpillSizingAndStoredOnlyNoArenaAlloc(t *testing.T) {
+	// 1. Verify allocSmallDocChunk and allocDepKeyChunk allocate exact requested
+	//    span capacity (zero O(N^2) cumulative overflow) and strictly bound retained bytes.
+	var tx NativeJSONTxn
+	tx.pooled = true
+	for i := 0; i < 65; i++ {
+		s := tx.allocSmallDocChunk(1024)
+		if len(s) != 1024 || cap(s) != 1024 {
+			t.Fatalf("smallDocChunk[%d]: len=%d cap=%d, want 1024/1024", i, len(s), cap(s))
+		}
+	}
+	if tx.smallDocChunks.totalBytes > nativeJSONTxnSmallDocSlabMaxCap {
+		t.Fatalf("smallDocChunks.totalBytes=%d > max %d", tx.smallDocChunks.totalBytes, nativeJSONTxnSmallDocSlabMaxCap)
+	}
+	for i := 0; i < 130; i++ {
+		s := tx.allocDepKeyChunk(1024)
+		if len(s) != 1024 || cap(s) != 1024 {
+			t.Fatalf("depKeyChunk[%d]: len=%d cap=%d, want 1024/1024", i, len(s), cap(s))
+		}
+	}
+	if tx.depKeyChunks.totalBytes > nativeJSONTxnDepKeyChunkSlabMaxCap {
+		t.Fatalf("depKeyChunks.totalBytes=%d > max %d", tx.depKeyChunks.totalBytes, nativeJSONTxnDepKeyChunkSlabMaxCap)
+	}
+
+	// 2. Verify a stored-only TD1D batch never speculatively allocates or consumes
+	//    a template conversion arena.
+	_, mgr, recCol, _ := w12_3_openTemplateFixture(t, false)
+	id1 := w12_3_encodeKey(1)
+	if _, err := recCol.Insert(id1, w12_3_makeRecordDoc(t, 1, 100, "stored_seed", true)); err != nil {
+		t.Fatalf("seed stored_seed: %v", err)
+	}
+	storedTD1D, err := recCol.Get(id1)
+	if err != nil || len(storedTD1D) < 4 || string(storedTD1D[:4]) != "TD1D" {
+		t.Fatalf("expected stored TD1D doc, got len=%d err=%v", len(storedTD1D), err)
+	}
+	ntx, err := mgr.nativeJSON.beginPooled(recCol.name)
+	if err != nil {
+		t.Fatalf("beginPooled(stored): %v", err)
+	}
+	ntx.bindings[0].allowStored = true
+	ntx.templateArenas = nativePooledByteChunks{}
+	if err := ntx.InsertBatchInto(recCol.name, [][]byte{w12_3_encodeKey(2)}, [][]byte{storedTD1D}); err != nil {
+		_ = ntx.releasePooled()
+		t.Fatalf("InsertBatchInto(stored TD1D): %v", err)
+	}
+	if ntx.templateArenas.totalBytes != 0 || len(ntx.templateArenas.chunks) != 0 {
+		_ = ntx.releasePooled()
+		t.Fatalf("stored-only TD1D batch unexpectedly allocated templateArenas: totalBytes=%d chunks=%d",
+			ntx.templateArenas.totalBytes, len(ntx.templateArenas.chunks))
+	}
+	if err := ntx.releasePooled(); err != nil {
+		t.Fatalf("releasePooled(stored): %v", err)
 	}
 }
 

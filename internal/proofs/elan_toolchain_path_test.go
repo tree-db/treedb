@@ -331,14 +331,18 @@ func TestEnvWithPrependedPathDir(t *testing.T) {
 func createHermeticSysBin(t *testing.T) string {
 	t.Helper()
 	sysBin := t.TempDir()
-	for _, tool := range []string{"dirname", "tr", "python3"} {
+	for _, tool := range []string{"dirname", "tr"} {
 		p, err := exec.LookPath(tool)
 		if err != nil {
-			t.Fatalf("locate required Unix tool %q: %v", tool, err)
+			t.Skipf("required POSIX utility %q not available: %v", tool, err)
 		}
 		if err := os.Symlink(p, filepath.Join(sysBin, tool)); err != nil {
 			t.Fatalf("symlink %q into hermetic sysbin: %v", tool, err)
 		}
+	}
+	pythonStub := "#!/bin/sh\necho \"unexpected python3 invocation in resolver test\" >&2\nexit 99\n"
+	if err := os.WriteFile(filepath.Join(sysBin, "python3"), []byte(pythonStub), 0o755); err != nil {
+		t.Fatalf("write hermetic python3 stub: %v", err)
 	}
 	return sysBin
 }

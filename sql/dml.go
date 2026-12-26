@@ -2619,7 +2619,8 @@ func filterTemplateV1IncOpsForRawDocWithProj(
 			incProjSlot[k] = k
 		}
 		extracted := false
-		if col != nil && len(incPaths) <= len(valsBuf) {
+		if col != nil && len(incPaths) <= len(valsBuf) &&
+			len(raw) >= 4 && raw[0] == 'T' && raw[1] == 'D' && raw[2] == '1' && raw[3] == 'D' {
 			var fastSlotBuf [8]int
 			if fp, _, ok := col.BuildRowSchemaFastProjectionWithPK(incPaths, fastSlotBuf[:0]); ok {
 				vals = valsBuf[:len(incPaths)]

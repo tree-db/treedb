@@ -372,6 +372,85 @@ func TestW13_2_FilterTemplateV1IncOpsForRawDocWithProj_FastProjParityAndZeroAllo
 	if gotBal != 60 || gotLater != 12 {
 		t.Fatalf("row 3 after UPDATE: balance=%d later_col=%d, want 60, 12", gotBal, gotLater)
 	}
+
+	// Regression: same-tx RYOW (staged TD1I/TD1H insert followed by UPDATE col = col + delta
+	// in the same transaction) and direct non-TD1D (TD1I/raw JSON) inputs must fall back
+	// cleanly to RowFieldProjector without returning malformed template-v1 stored document.
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatalf("BeginTx RYOW: %v", err)
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO w13_2_inc (id, balance, bonus, score, extra, later_col) VALUES (50, 200, 10, 1.0, '{"cnt": 1}', 4), (51, NULL, 10, 1.0, '{"cnt": 1}', NULL)`); err != nil {
+		_ = tx.Rollback()
+		t.Fatalf("RYOW INSERT: %v", err)
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE w13_2_inc SET balance = balance + 25, later_col = later_col + 6 WHERE id = 50`); err != nil {
+		_ = tx.Rollback()
+		t.Fatalf("RYOW UPDATE row 50: %v", err)
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE w13_2_inc SET balance = balance + 25 WHERE id = 51`); err != nil {
+		_ = tx.Rollback()
+		t.Fatalf("RYOW UPDATE row 51 NULL: %v", err)
+	}
+	var ryowBal, ryowLater int64
+	if err := tx.QueryRowContext(ctx, `SELECT balance, later_col FROM w13_2_inc WHERE id = 50`).Scan(&ryowBal, &ryowLater); err != nil {
+		_ = tx.Rollback()
+		t.Fatalf("RYOW SELECT row 50: %v", err)
+	}
+	if ryowBal != 225 || ryowLater != 10 {
+		_ = tx.Rollback()
+		t.Fatalf("RYOW row 50 = (%d, %d), want (225, 10)", ryowBal, ryowLater)
+	}
+	var ryowNull sql.NullInt64
+	if err := tx.QueryRowContext(ctx, `SELECT balance FROM w13_2_inc WHERE id = 51`).Scan(&ryowNull); err != nil {
+		_ = tx.Rollback()
+		t.Fatalf("RYOW SELECT row 51: %v", err)
+	}
+	if ryowNull.Valid {
+		_ = tx.Rollback()
+		t.Fatalf("RYOW row 51 NULL balance unexpectedly became %d", ryowNull.Int64)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatalf("RYOW Commit: %v", err)
+	}
+
+	// Direct TD1I staged bytes (non-TD1D) on warm row collection must match sharedProj.
+	td1iDocs, _, err := encodeRowSchemaValuesForTx(schema, [][]collections.RowValue{{
+		collections.RowInt64(60),
+		collections.RowInt64(77),
+		collections.RowInt64(3),
+		collections.RowFloat64(1.0),
+		collections.RowJSON([]byte(`{"cnt":1}`)),
+		collections.RowNull(),
+	}}, collections.DocumentFormatTemplateV1)
+	if err != nil || len(td1iDocs) != 1 {
+		t.Fatalf("encodeRowSchemaValuesForTx TD1I: len=%d err=%v", len(td1iDocs), err)
+	}
+	checkParity("staged_td1i_non_td1d", td1iDocs[0], opsTwo, 1)
+
+	// Direct raw JSON bytes on JSON-format collection must fall back cleanly to RowFieldProjector.
+	if _, err := conn.mgr.CreateCollection(&collections.CollectionMeta{
+		Name: "w13_2_inc_json",
+		Options: collections.CollectionOptions{
+			DocumentFormat: collections.DocumentFormatJSON,
+		},
+	}); err != nil {
+		t.Fatalf("CreateCollection w13_2_inc_json: %v", err)
+	}
+	colJSON, err := conn.mgr.OpenCollection("w13_2_inc_json")
+	if err != nil {
+		t.Fatalf("OpenCollection w13_2_inc_json: %v", err)
+	}
+	rawJSON := []byte(`{"id":1,"balance":100}`)
+	gotJSONOps, err := filterTemplateV1IncOpsForRawDocWithProj(colJSON, rawJSON, opsTwo[:1], nil, nil)
+	if err != nil || len(gotJSONOps) != 1 {
+		t.Fatalf("filterTemplateV1IncOpsForRawDocWithProj raw JSON: len=%d err=%v", len(gotJSONOps), err)
+	}
+	rawJSONNull := []byte(`{"id":1,"balance":null}`)
+	gotJSONNullOps, err := filterTemplateV1IncOpsForRawDocWithProj(colJSON, rawJSONNull, opsTwo[:1], nil, nil)
+	if err != nil || len(gotJSONNullOps) != 0 {
+		t.Fatalf("filterTemplateV1IncOpsForRawDocWithProj raw JSON null: len=%d err=%v", len(gotJSONNullOps), err)
+	}
 }
 
 func TestW13_2_PrepareInsertRowSchemaCore_Pooled1RowAndBoundaries(t *testing.T) {

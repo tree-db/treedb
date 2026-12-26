@@ -31581,7 +31581,15 @@ func (db *DB) runCheckpointVacuum(vacuumer backendIndexVacuumer) error {
 	if db.cow != nil {
 		db.cow.refreshRequired.Store(true)
 	}
-	if err := vacuumer.VacuumIndexOnline(ctx); err != nil {
+	var err error
+	if preserveVacuumer, ok := vacuumer.(interface {
+		VacuumIndexOnlinePreserveTwigs(context.Context) error
+	}); ok {
+		err = preserveVacuumer.VacuumIndexOnlinePreserveTwigs(ctx)
+	} else {
+		err = vacuumer.VacuumIndexOnline(ctx)
+	}
+	if err != nil {
 		if errors.Is(err, backenddb.ErrVacuumUnsupported) {
 			return nil
 		}

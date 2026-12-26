@@ -1019,6 +1019,100 @@ func TestW10_3_OnCommitCleanupRunsOutsideLocksNoDeadlock(t *testing.T) {
 	if got := markerSeq.Load(); got != 16 {
 		t.Fatalf("nested side commits = %d, want 16", got)
 	}
+
+	// 6. Panic inside Validate() rebase callback must unlock m.txnCommitMu and tx.mu
+	//    and run onCommitCleanup outside locks so subsequent transactions never deadlock.
+	{
+		tx, err := mgr.BeginTransaction(TransactionOptions{Isolation: IsolationReadCommitted})
+		if err != nil {
+			t.Fatalf("begin panic-validate: %v", err)
+		}
+		applyFn := func(idx int, doc []byte) ([]byte, bool, error) { return w10_3_addBalance(doc, 1) }
+		panicCommitFn := func(idx int, doc []byte) ([]byte, bool, error) {
+			panic("w10_3_validate_rebase_panic")
+		}
+		var panicCleanupRan atomic.Int32
+		if _, err := tx.StageReadCommittedRebaseBatchIndexed("cleanup_main", ids[:1], applyFn, panicCommitFn, func() {
+			panicCleanupRan.Add(1)
+			runNestedTx("validate-panic-cleanup")
+		}); err != nil {
+			_ = tx.Abort()
+			t.Fatalf("stage panic-validate: %v", err)
+		}
+		// Trigger slow path on ids[0].
+		txConc, err := mgr.BeginTransaction()
+		if err != nil {
+			_ = tx.Abort()
+			t.Fatalf("begin txConc: %v", err)
+		}
+		if _, err := txConc.Replace("cleanup_main", ids[0], w10_3_makeBalanceDoc(333, "r0-panic")); err != nil {
+			_ = txConc.Abort()
+			_ = tx.Abort()
+			t.Fatalf("replace txConc: %v", err)
+		}
+		if err := txConc.Commit(ctx); err != nil {
+			_ = tx.Abort()
+			t.Fatalf("commit txConc: %v", err)
+		}
+
+		var caught any
+		func() {
+			defer func() {
+				caught = recover()
+			}()
+			_ = tx.Validate(ctx)
+		}()
+		if caught != "w10_3_validate_rebase_panic" {
+			_ = tx.Abort()
+			t.Fatalf("expected panic from Validate, got %v", caught)
+		}
+		if panicCleanupRan.Load() != 1 {
+			_ = tx.Abort()
+			t.Fatalf("expected onCommitCleanup to run once after Validate panic, got %d", panicCleanupRan.Load())
+		}
+		if err := tx.Abort(); err != nil {
+			t.Fatalf("Abort after Validate panic: %v", err)
+		}
+		// Prove m.txnCommitMu is completely unlocked by committing a follow-up tx.
+		runNestedTx("post-validate-panic")
+	}
+
+	// 7. Panicking cleanup callback must NOT cause an enclosing defer to re-execute
+	//    earlier callbacks that already ran.
+	{
+		tx, err := mgr.BeginTransaction(TransactionOptions{Isolation: IsolationReadCommitted})
+		if err != nil {
+			t.Fatalf("begin panic-cleanup: %v", err)
+		}
+		fn := func(idx int, doc []byte) ([]byte, bool, error) { return nil, false, nil }
+		var firstRuns, secondRuns atomic.Int32
+		if _, err := tx.StageReadCommittedRebaseBatchIndexed("cleanup_main", ids[:1], fn, fn, func() {
+			firstRuns.Add(1)
+		}); err != nil {
+			_ = tx.Abort()
+			t.Fatalf("stage first: %v", err)
+		}
+		if _, err := tx.StageReadCommittedRebaseBatchIndexed("cleanup_main", ids[1:2], fn, fn, func() {
+			secondRuns.Add(1)
+			panic("w10_3_cleanup_panic")
+		}); err != nil {
+			_ = tx.Abort()
+			t.Fatalf("stage second: %v", err)
+		}
+		var caught any
+		func() {
+			defer func() {
+				caught = recover()
+			}()
+			_ = tx.Commit(ctx)
+		}()
+		if caught != "w10_3_cleanup_panic" {
+			t.Fatalf("expected cleanup panic, got %v", caught)
+		}
+		if firstRuns.Load() != 1 || secondRuns.Load() != 1 {
+			t.Fatalf("panicking cleanup re-ran callbacks: first=%d second=%d want (1, 1)", firstRuns.Load(), secondRuns.Load())
+		}
+	}
 }
 
 func TestW10_3_RebaseWatchStartedBeforeChangeStreamLockPreservesLivePreImage(t *testing.T) {
@@ -1112,6 +1206,94 @@ func TestW10_3_RebaseWatchStartedBeforeChangeStreamLockPreservesLivePreImage(t *
 	wantFull := w10_3_makeBalanceDoc(255, "concurrent")
 	if !bytes.Equal(ev.FullDocument, wantFull) {
 		t.Fatalf("change event FullDocument = %q, want %q", ev.FullDocument, wantFull)
+	}
+
+	// 2. Verify an ordinary Replace staged while tx.mu is unlocked during retryForOldDoc
+	//    cleanup is NOT dropped by a stale cached nativePrep.
+	extraID := []byte("acct-extra")
+	if _, err := col.InsertBatch([][]byte{extraID}, [][]byte{w10_3_makeBalanceDoc(10, "extra-orig")}); err != nil {
+		t.Fatalf("seed extra: %v", err)
+	}
+	// Stop the first watcher so attempt 1 of tx3 runs with !changeStreamEnabled.
+	if err := watchStream.Close(); err != nil {
+		t.Fatalf("close watchStream: %v", err)
+	}
+
+	tx3, err := mgr.BeginTransaction(TransactionOptions{Isolation: IsolationReadCommitted})
+	if err != nil {
+		t.Fatalf("begin tx3: %v", err)
+	}
+	extraUpdated := w10_3_makeBalanceDoc(777, "extra-updated-during-cleanup")
+	var tx3Cleanups atomic.Int32
+	if _, err := tx3.StageReadCommittedRebaseBatchIndexed("cs_race_w10_3", [][]byte{id}, fn, fn, func() {
+		if tx3Cleanups.Add(1) == 1 {
+			// tx.mu is unlocked during retryForOldDoc cleanup; stage an ordinary Replace on tx3!
+			if ok, rErr := tx3.Replace("cs_race_w10_3", extraID, extraUpdated); rErr != nil || !ok {
+				t.Errorf("tx3.Replace during unlocked cleanup failed: ok=%v err=%v", ok, rErr)
+			}
+		}
+	}); err != nil {
+		_ = tx3.Abort()
+		t.Fatalf("stage tx3: %v", err)
+	}
+	// Concurrent tx4 modifies id so tx3 takes slow path and retries on Watch().
+	tx4, err := mgr.BeginTransaction(TransactionOptions{Isolation: IsolationReadCommitted})
+	if err != nil {
+		_ = tx3.Abort()
+		t.Fatalf("begin tx4: %v", err)
+	}
+	if _, err := tx4.Replace("cs_race_w10_3", id, w10_3_makeBalanceDoc(300, "tx4")); err != nil {
+		_ = tx4.Abort()
+		_ = tx3.Abort()
+		t.Fatalf("tx4 replace: %v", err)
+	}
+	if err := tx4.Commit(ctx); err != nil {
+		_ = tx3.Abort()
+		t.Fatalf("tx4 commit: %v", err)
+	}
+
+	var (
+		watchStream2 *ChangeStream
+		watchErr2    error
+		hookCalls2   atomic.Int32
+	)
+	tx3.mu.Lock()
+	tx3.beforeNativeCommit = func() {
+		if hookCalls2.Add(1) == 1 {
+			watchStream2, watchErr2 = mgr.Watch(ctx, WatchOptions{
+				Collection:   "cs_race_w10_3",
+				FullDocument: "updateLookup",
+			})
+		}
+	}
+	tx3.mu.Unlock()
+
+	if err := tx3.Commit(ctx); err != nil {
+		if watchStream2 != nil {
+			_ = watchStream2.Close()
+		}
+		t.Fatalf("tx3 commit: %v", err)
+	}
+	if watchErr2 != nil || watchStream2 == nil {
+		t.Fatalf("Watch2 failed: stream=%v err=%v", watchStream2, watchErr2)
+	}
+	defer func() { _ = watchStream2.Close() }()
+
+	if hookCalls2.Load() != 2 {
+		t.Fatalf("tx3 expected 2 commit attempts, got %d", hookCalls2.Load())
+	}
+	rtx, err := mgr.BeginTransaction(TransactionOptions{ReadOnly: true})
+	if err != nil {
+		t.Fatalf("begin verify tx3: %v", err)
+	}
+	defer func() { _ = rtx.Abort() }()
+	gotRace, gErr := rtx.Get("cs_race_w10_3", id)
+	if gErr != nil || w10_3_decodeBalance(t, gotRace) != 305 {
+		t.Fatalf("tx3 rebased doc = %q (err=%v), want balance 305", gotRace, gErr)
+	}
+	gotExtra, gErr := rtx.Get("cs_race_w10_3", extraID)
+	if gErr != nil || !bytes.Equal(gotExtra, extraUpdated) {
+		t.Fatalf("ordinary Replace staged during unlocked cleanup was lost: got %q (err=%v) want %q", gotExtra, gErr, extraUpdated)
 	}
 }
 

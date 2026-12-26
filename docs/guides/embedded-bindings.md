@@ -89,12 +89,16 @@ with treedb.open(
 
 ## Benchmarks
 
-Reproducible ClickBench (`cb-1m` / `cb-10m`), Arrow export, mixed OLTP, and `4 GiB` cgroup memory-cap benchmarks for `treedb-embedded` (`treedb.dev v0.1.25`) live in [`tree-db/treedb-bench/benchmarks/python_embedded`](https://github.com/tree-db/treedb-bench/tree/main/benchmarks/python_embedded) with full per-engine scorecards and durability labels at [treedb.dev/benchmarks#python-embedded](https://treedb.dev/benchmarks#python-embedded).
+Reproducible benchmarks for `treedb-embedded` live in [`tree-db/treedb-bench/benchmarks/python_embedded`](https://github.com/tree-db/treedb-bench/tree/main/benchmarks/python_embedded) with full per-engine scorecards, methodology, and trade-offs at [treedb.dev/benchmarks#python-embedded](https://treedb.dev/benchmarks#python-embedded):
+
+- **Semi-structured JSON (`main`):** 1M and 10M Bluesky Firehose NDJSON events (`458.5 MiB` and `4.52 GiB`) testing lossless raw JSON storage with five declared typed paths, five analytical queries, warm 1M-row Arrow export, and 1,000-op mixed JSON OLTP against persistent DuckDB, Polars, DuckDB JSON View, and SQLite (`WAL/FULL` at 1M).
+- **Analytical SQL & mixed OLTP (`v0.1.25` baseline + `main` updates):** 1M and 10M ClickBench Parquet rows testing 43 analytical SQL queries, mixed point lookups and durable inserts, fresh-process 1M-row Arrow export, and `4 GiB` Linux cgroup v2 memory caps (`MemorySwapMax=0`) against persistent DuckDB, Polars, DuckDB Parquet View, and SQLite (at 1M), plus post-`v0.1.25` `main` updates for parallel Arrow export (`4.98×` / `1.84×` faster fresh-process) and bounded wide-schema compaction memory (`-48.6%` peak RSS, `8.45 GiB` to `4.34 GiB`).
 
 Operational guidance from the embedded Python suite:
 
-- **Durability vs. zero-ETL trade-off:** TreeDB ingests and compacts into a crash-durable (`command_wal_durable`, `sizing="columnar"`) local directory for repeated SQL queries and durable mixed OLTP; one-off queries over existing Parquet files avoid load/compaction overhead in ephemeral scanners.
-- **Read-only analytical reopen:** Open compacted databases with `read_only=True` for analytical queries and zero-copy `execute_arrow()` streaming.
+- **Durability vs. zero-ETL trade-off:** TreeDB ingests and compacts into a crash-durable (`command_wal_durable`, `sizing="columnar"`) local directory for repeated SQL/JSON analytics and durable mixed OLTP; one-off queries over existing Parquet or NDJSON files avoid ingest and compaction overhead in ephemeral scanners.
+- **Lossless JSON with declared typed columns:** Store raw JSON documents losslessly (`document_format="json"`, `retained_payload="non-column"`) while declaring frequently filtered or grouped paths as typed columns so analytical queries scan compressed columns directly; ad-hoc queries on undeclared paths reconstruct retained JSON.
+- **Read-only analytical reopen:** Open compacted databases with `read_only=True` for analytical queries and zero-copy `execute_arrow()` streaming, avoiding the `512 MiB` column-block cache cap used in writable mode.
 - **Bounded container memory caps:** Under tight Linux cgroup v2 memory limits (`MemorySwapMax=0`), set `GOMEMLIMIT` below the cgroup ceiling (for example `GOMEMLIMIT=2800MiB` in a `4 GiB` container) because Go's runtime does not read cgroup limits automatically.
 
 ## Building From Source

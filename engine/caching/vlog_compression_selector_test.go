@@ -1,6 +1,10 @@
 package caching
 
 import (
+	"bytes"
+	"fmt"
+	"strconv"
+	"strings"
 	"sync"
 	"testing"
 
@@ -1450,6 +1454,108 @@ func TestStats_ExposeVlogWriteModeBreakdown(t *testing.T) {
 	}
 	if got := stats["treedb.cache.vlog_outer_leaf_codec.stored_ratio.none"]; got != "1.000000" {
 		t.Fatalf("outer-leaf codec none stored ratio stat=%q", got)
+	}
+}
+
+func sumOuterLeafCodecFramesFromStats(t *testing.T, stats map[string]string) uint64 {
+	t.Helper()
+	var total uint64
+	for k, v := range stats {
+		if !strings.HasPrefix(k, "treedb.cache.vlog_outer_leaf_codec.frames.") {
+			continue
+		}
+		n, err := strconv.ParseUint(v, 10, 64)
+		if err != nil {
+			t.Fatalf("parse %s=%q: %v", k, v, err)
+		}
+		total += n
+	}
+	return total
+}
+
+func TestStats_VlogOuterLeafCodecIncludesSplitLeafLogLanes(t *testing.T) {
+	dir := t.TempDir()
+	backend, err := backenddb.Open(backenddb.Options{
+		Dir:                        dir,
+		IndexOuterLeavesInValueLog: true,
+		Durability:                 backenddb.DurabilityWALOffRelaxed,
+	})
+	if err != nil {
+		t.Fatalf("open backend: %v", err)
+	}
+	db, err := Open(dir, backend, Options{
+		IndexOuterLeavesInValueLog: true,
+		DisableWAL:                 true,
+		AllowUnsafe:                true,
+		FlushThreshold:             64 << 10,
+	})
+	if err != nil {
+		_ = backend.Close()
+		t.Fatalf("open caching db: %v", err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+
+	val := bytes.Repeat([]byte("outer-leaf-split-stats-"), 12)
+	for i := 0; i < 600; i++ {
+		key := []byte(fmt.Sprintf("k/%06d", i))
+		if err := db.Set(key, val); err != nil {
+			t.Fatalf("Set(%d): %v", i, err)
+		}
+	}
+	if err := db.Checkpoint(); err != nil {
+		t.Fatalf("Checkpoint: %v", err)
+	}
+
+	stats := db.Stats()
+	framesTotal := sumOuterLeafCodecFramesFromStats(t, stats)
+	if framesTotal == 0 {
+		t.Fatalf("expected treedb.cache.vlog_outer_leaf_codec.frames.* sum > 0 after split leaf_vlog flush, got 0")
+	}
+
+	// Verify nil-lane skipping and *lane pointer deduplication across db.lanes,
+	// db.leafLogAppendLanesSnapshot(), and &db.leafLog.
+	auxLane := &lane{id: leafLogLaneID}
+	recordLaneVlogOuterLeafCodecObservation(&db.leafLog, vlogOuterLeafCodecLZ4, 16<<10, 4<<10)
+	recordLaneVlogOuterLeafCodecObservation(auxLane, vlogOuterLeafCodecLZ4, 8<<10, 2<<10)
+	recordLaneVlogOuterLeafCodecObservation(&db.lanes[0], vlogOuterLeafCodecLZ4, 4<<10, 1<<10)
+
+	db.leafLogAppendMu.Lock()
+	prevAppendLanes := db.leafLogAppendLanes
+	db.leafLogAppendLanes = []*lane{&db.leafLog, nil, &db.leafLog, auxLane, nil, auxLane}
+	db.publishLeafLogAppendLanesLocked()
+	db.leafLogAppendMu.Unlock()
+	t.Cleanup(func() {
+		db.leafLogAppendMu.Lock()
+		db.leafLogAppendLanes = prevAppendLanes
+		db.publishLeafLogAppendLanesLocked()
+		db.leafLogAppendMu.Unlock()
+	})
+
+	after := db.Stats()
+	wantRaw := snapshotLaneVlogOuterLeafCodec(&db.leafLog).RawBytes[vlogOuterLeafCodecLZ4] +
+		snapshotLaneVlogOuterLeafCodec(auxLane).RawBytes[vlogOuterLeafCodecLZ4]
+	for i := range db.lanes {
+		wantRaw += snapshotLaneVlogOuterLeafCodec(&db.lanes[i]).RawBytes[vlogOuterLeafCodecLZ4]
+	}
+	wantStored := snapshotLaneVlogOuterLeafCodec(&db.leafLog).StoredBytes[vlogOuterLeafCodecLZ4] +
+		snapshotLaneVlogOuterLeafCodec(auxLane).StoredBytes[vlogOuterLeafCodecLZ4]
+	for i := range db.lanes {
+		wantStored += snapshotLaneVlogOuterLeafCodec(&db.lanes[i]).StoredBytes[vlogOuterLeafCodecLZ4]
+	}
+	wantFrames := snapshotLaneVlogOuterLeafCodec(&db.leafLog).Frames[vlogOuterLeafCodecLZ4] +
+		snapshotLaneVlogOuterLeafCodec(auxLane).Frames[vlogOuterLeafCodecLZ4]
+	for i := range db.lanes {
+		wantFrames += snapshotLaneVlogOuterLeafCodec(&db.lanes[i]).Frames[vlogOuterLeafCodecLZ4]
+	}
+
+	if got := after["treedb.cache.vlog_outer_leaf_codec.raw_bytes.lz4"]; got != strconv.FormatUint(wantRaw, 10) {
+		t.Fatalf("deduped lz4 raw_bytes=%q want %d", got, wantRaw)
+	}
+	if got := after["treedb.cache.vlog_outer_leaf_codec.stored_bytes.lz4"]; got != strconv.FormatUint(wantStored, 10) {
+		t.Fatalf("deduped lz4 stored_bytes=%q want %d", got, wantStored)
+	}
+	if got := after["treedb.cache.vlog_outer_leaf_codec.frames.lz4"]; got != strconv.FormatUint(wantFrames, 10) {
+		t.Fatalf("deduped lz4 frames=%q want %d", got, wantFrames)
 	}
 }
 

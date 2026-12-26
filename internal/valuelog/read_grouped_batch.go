@@ -479,7 +479,7 @@ func (f *File) appendGroupedRecordBatchFromRecord(header []byte, payload []byte,
 	raw := framePayload
 	pooledRaw := false
 	if encoded {
-		decodeDst := f.takeDecodeScratch(decodeScratchCapForRawLen(rawLen))
+		decodeDst := f.takeDecodeScratch(decodeScratchCapForFrame(frame, rawLen))
 		pooledRaw = true
 		raw, err = decodeFramePayloadWithCipherTo(frame, framePayload, f.dictLookup, f.cipher, first.FileID, first.Offset-4, rawLen, decodeDst)
 		if err != nil {

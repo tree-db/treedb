@@ -137,7 +137,8 @@ func w10_5_CopyDirForCrash(t *testing.T, src, dst string) {
 		if info.IsDir() {
 			return os.MkdirAll(target, info.Mode())
 		}
-		if info.Name() == "LOCK" {
+		switch info.Name() {
+		case "LOCK", "INIT.LOCK", "command-wal-journal-owner.lock":
 			return nil
 		}
 		in, err := os.Open(path)
@@ -208,6 +209,16 @@ func TestW10_5_NativeFlatCombinerDurableAndRelaxedCorrectnessAndWALReplay(t *tes
 			ctx := context.Background()
 			dir := t.TempDir()
 			db, mgr := w10_5_OpenProfileManager(t, dir, tc.profile)
+			dbOpen := true
+			mgrOpen := true
+			t.Cleanup(func() {
+				if mgrOpen {
+					_ = mgr.Close()
+				}
+				if dbOpen {
+					_ = db.Close()
+				}
+			})
 
 			if _, err := mgr.CreateCollection(&CollectionMeta{Name: "w10_5_orders"}); err != nil {
 				t.Fatalf("CreateCollection 1: %v", err)
@@ -344,23 +355,47 @@ func TestW10_5_NativeFlatCombinerDurableAndRelaxedCorrectnessAndWALReplay(t *tes
 			if err := mgr.Close(); err != nil {
 				t.Fatalf("mgr.Close: %v", err)
 			}
+			mgrOpen = false
 			if err := db.Close(); err != nil {
 				t.Fatalf("db.Close: %v", err)
 			}
+			dbOpen = false
 
 			// Clean reopen check.
 			db2, mgr2 := w10_5_OpenProfileManager(t, dir, tc.profile)
+			db2Open := true
+			mgr2Open := true
+			t.Cleanup(func() {
+				if mgr2Open {
+					_ = mgr2.Close()
+				}
+				if db2Open {
+					_ = db2.Close()
+				}
+			})
 			verifyDocs("clean_reopen", mgr2)
 			if err := mgr2.Close(); err != nil {
 				t.Fatalf("mgr2.Close: %v", err)
 			}
+			mgr2Open = false
 			if err := db2.Close(); err != nil {
 				t.Fatalf("db2.Close: %v", err)
 			}
+			db2Open = false
 
 			// Crash-recovery CommandWAL replay check (durable profile).
 			if tc.crashCopy {
 				dbCrash, mgrCrash := w10_5_OpenProfileManager(t, crashDir, tc.profile)
+				dbCrashOpen := true
+				mgrCrashOpen := true
+				t.Cleanup(func() {
+					if mgrCrashOpen {
+						_ = mgrCrash.Close()
+					}
+					if dbCrashOpen {
+						_ = dbCrash.Close()
+					}
+				})
 				crashStats := dbCrash.Stats()
 				appliedAfterReplay := w10_5_StatU64(crashStats, "treedb.command_wal.applied_lsn")
 				if appliedAfterReplay <= appliedBeforeCrash || appliedAfterReplay < liveMaxBeforeCrash {
@@ -371,9 +406,11 @@ func TestW10_5_NativeFlatCombinerDurableAndRelaxedCorrectnessAndWALReplay(t *tes
 				if err := mgrCrash.Close(); err != nil {
 					t.Fatalf("mgrCrash.Close: %v", err)
 				}
+				mgrCrashOpen = false
 				if err := dbCrash.Close(); err != nil {
 					t.Fatalf("dbCrash.Close: %v", err)
 				}
+				dbCrashOpen = false
 
 				// Torn final durable frame must fail closed with commitlog.ErrCorrupt.
 				tornOpts := treedb.OptionsForSemantic(tc.profile, tornDurableDir)
@@ -389,6 +426,16 @@ func TestW10_5_NativeFlatCombinerDurableAndRelaxedCorrectnessAndWALReplay(t *tes
 
 				// Torn trailing-partial-relaxed-frame truncation + reopen check.
 				dbTrunc, mgrTrunc := w10_5_OpenProfileManager(t, truncRelaxedDir, tc.profile)
+				dbTruncOpen := true
+				mgrTruncOpen := true
+				t.Cleanup(func() {
+					if mgrTruncOpen {
+						_ = mgrTrunc.Close()
+					}
+					if dbTruncOpen {
+						_ = dbTrunc.Close()
+					}
+				})
 				truncStats := dbTrunc.Stats()
 				appliedAfterTrunc := w10_5_StatU64(truncStats, "treedb.command_wal.applied_lsn")
 				if appliedAfterTrunc <= appliedBeforeCrash || appliedAfterTrunc < liveMaxBeforeCrash {
@@ -399,9 +446,11 @@ func TestW10_5_NativeFlatCombinerDurableAndRelaxedCorrectnessAndWALReplay(t *tes
 				if err := mgrTrunc.Close(); err != nil {
 					t.Fatalf("mgrTrunc.Close: %v", err)
 				}
+				mgrTruncOpen = false
 				if err := dbTrunc.Close(); err != nil {
 					t.Fatalf("dbTrunc.Close: %v", err)
 				}
+				dbTruncOpen = false
 			}
 		})
 	}

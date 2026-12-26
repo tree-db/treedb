@@ -1543,7 +1543,7 @@ func (m *StoredDocumentJSONMaterializer) patchTemplateV1DocumentLocked(dst, docu
 		if m.patchScratch != scratch {
 			// Retained scratch was already dropped under COWBudget pressure
 			// during this call (e.g., inside storedTemplateV1ToIngestEnvelopeInto);
-			// return our detached scratch to the pool now after all uses ended.
+			// return our unretained scratch to the pool now after all uses ended.
 			releaseTemplateV1PatchScratch(scratch)
 			if cap(m.patchDocBuf) > templateV1PatchScratchMaxRetainBytes {
 				m.patchDocBuf = nil

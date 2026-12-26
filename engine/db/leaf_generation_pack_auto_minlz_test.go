@@ -490,6 +490,9 @@ func TestLeafPackFastAuto_NonReclaimingAbortCleansUpDirectAndStaging(t *testing.
 	for _, tc := range modes {
 		t.Run(tc.name, func(t *testing.T) {
 			origCrossParent := leafGenerationPackCrossParentMoveSupported
+			if tc.crossParentMove && !origCrossParent() {
+				t.Skip("mode_a_staging requires cross-parent no-replace move support on this platform")
+			}
 			leafGenerationPackCrossParentMoveSupported = func() bool { return tc.crossParentMove }
 			t.Cleanup(func() {
 				leafGenerationPackCrossParentMoveSupported = origCrossParent

@@ -2929,6 +2929,9 @@ func (tx *Transaction) NewStoredDocumentJSONMaterializer(col *Collection) (*Stor
 	read, err := col.nativeJSON.captureFromSharedCapturePooled(capture, col.name)
 	if err != nil {
 		tx.borrowedMatMu.Unlock()
+		if errors.Is(err, ErrCollectionNotFound) || errors.Is(err, tree.ErrKeyNotFound) {
+			return col.NewStoredDocumentJSONMaterializer()
+		}
 		return nil, err
 	}
 	if col.nativeIncarnation != 0 && (read.collection == nil || read.collection.incarnation != col.nativeIncarnation) {

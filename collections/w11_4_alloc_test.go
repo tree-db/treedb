@@ -647,6 +647,67 @@ func TestW11_4_TxBorrowedMaterializerRefreshRetiredAndCloseSafety(t *testing.T) 
 		t.Fatalf("incTx.Abort: %v", err)
 	}
 
+	// Part 4d: Collection created AFTER BeginTransaction is absent from
+	// tx.nativeCapture; NewStoredDocumentJSONMaterializer falls back cleanly
+	// to standalone col.NewStoredDocumentJSONMaterializer().
+	lateTx, err := mgr.BeginTransaction(TransactionOptions{Isolation: IsolationReadCommitted})
+	if err != nil {
+		t.Fatalf("BeginTransaction lateTx: %v", err)
+	}
+	if _, err := mgr.CreateCollection(&CollectionMeta{
+		Name: "late_w11_4",
+		Options: CollectionOptions{
+			Engine:         EngineRow,
+			DocumentFormat: DocumentFormatTemplateV1,
+			RowSchema: &RowSchema{
+				Columns: []RowColumnDef{
+					{Name: "id", Type: RowColInt64, PrimaryKey: true},
+					{Name: "balance", Type: RowColInt64},
+				},
+			},
+		},
+	}); err != nil {
+		_ = lateTx.Abort()
+		t.Fatalf("CreateCollection late_w11_4: %v", err)
+	}
+	lateCol, err := mgr.OpenCollection("late_w11_4")
+	if err != nil {
+		_ = lateTx.Abort()
+		t.Fatalf("OpenCollection late_w11_4: %v", err)
+	}
+	if _, err := lateCol.Insert(id1, w11_4_encodeJSON(t, []byte(`{"id":1,"balance":888}`))); err != nil {
+		_ = lateTx.Abort()
+		t.Fatalf("lateCol.Insert: %v", err)
+	}
+	lateStored, err := lateCol.Get(id1)
+	if err != nil {
+		_ = lateTx.Abort()
+		t.Fatalf("lateCol.Get: %v", err)
+	}
+	lateMat, err := lateTx.NewStoredDocumentJSONMaterializer(lateCol)
+	if err != nil {
+		_ = lateTx.Abort()
+		t.Fatalf("lateTx.NewStoredDocumentJSONMaterializer(lateCol): %v", err)
+	}
+	if lateMat.nativeRead != nil && lateMat.nativeRead.borrowedCapture {
+		_ = lateMat.Close()
+		_ = lateTx.Abort()
+		t.Fatalf("late-created collection should fall back to standalone materializer")
+	}
+	lateJSON, err := lateMat.StoredDocumentJSON(lateStored)
+	if err != nil || !bytes.Contains(lateJSON, []byte(`"balance":888`)) {
+		_ = lateMat.Close()
+		_ = lateTx.Abort()
+		t.Fatalf("lateMat.StoredDocumentJSON: %s err=%v", lateJSON, err)
+	}
+	if err := lateMat.Close(); err != nil {
+		_ = lateTx.Abort()
+		t.Fatalf("lateMat.Close: %v", err)
+	}
+	if err := lateTx.Abort(); err != nil {
+		t.Fatalf("lateTx.Abort: %v", err)
+	}
+
 	// Verify zero COW view / capture leaks after all transactions completed.
 	if views := w11_4_cowStatUint64(t, db, "treedb.cache.cow.views"); views != 0 {
 		t.Fatalf("leaked cow views after test: %d", views)

@@ -489,3 +489,55 @@ func TestW11_2_DirectSessionMidStreamCancellation(t *testing.T) {
 		t.Fatalf("canceled NextValues = (ok=%v, err=%v), want (false, context.Canceled)", ok, err)
 	}
 }
+
+func TestW11_2_DirectSessionNestedQueryDirectIsolated(t *testing.T) {
+	_, conn := w11_2_openTestConnector(t)
+	sess, err := conn.OpenDirectSession()
+	if err != nil {
+		t.Fatalf("OpenDirectSession: %v", err)
+	}
+	defer sess.Close()
+
+	ctx := context.Background()
+	if _, err := sess.ExecDirect(ctx, `CREATE TABLE ds_outer (id BIGINT PRIMARY KEY, name TEXT) ENGINE=row`, nil, nil); err != nil {
+		t.Fatalf("CREATE TABLE ds_outer: %v", err)
+	}
+	if _, err := sess.ExecDirect(ctx, `CREATE TABLE ds_inner (k BIGINT PRIMARY KEY, v TEXT) ENGINE=row`, nil, nil); err != nil {
+		t.Fatalf("CREATE TABLE ds_inner: %v", err)
+	}
+	if _, err := sess.ExecDirect(ctx, `INSERT INTO ds_outer (id, name) VALUES (1,'one'),(2,'two'),(3,'three')`, nil, nil); err != nil {
+		t.Fatalf("INSERT ds_outer: %v", err)
+	}
+	if _, err := sess.ExecDirect(ctx, `INSERT INTO ds_inner (k, v) VALUES (10,'ten'),(20,'twenty')`, nil, nil); err != nil {
+		t.Fatalf("INSERT ds_inner: %v", err)
+	}
+
+	var got []string
+	n, err := sess.QueryDirect(ctx, `SELECT id, name FROM ds_outer ORDER BY id`, nil, nil, nil, func(outer []query.Value) error {
+		idBefore := outer[0].I64
+		nameBefore := outer[1].AsString()
+		var innerSum int64
+		if _, ierr := sess.QueryDirect(ctx, `SELECT k, v FROM ds_inner ORDER BY k`, nil, nil, nil, func(inner []query.Value) error {
+			innerSum += inner[0].I64
+			return nil
+		}); ierr != nil {
+			return ierr
+		}
+		// Outer row slice must remain completely intact after nested QueryDirect returns.
+		if outer[0].I64 != idBefore || outer[1].AsString() != nameBefore {
+			t.Fatalf("outer row clobbered by nested QueryDirect: before=(%d,%q) after=(%d,%q)",
+				idBefore, nameBefore, outer[0].I64, outer[1].AsString())
+		}
+		got = append(got, outer[1].AsString())
+		if innerSum != 30 {
+			t.Fatalf("innerSum = %d, want 30", innerSum)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("outer QueryDirect: %v", err)
+	}
+	if n != 3 || strings.Join(got, ",") != "one,two,three" {
+		t.Fatalf("outer rows = %v (n=%d), want [one two three]", got, n)
+	}
+}

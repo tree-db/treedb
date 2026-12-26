@@ -26,14 +26,16 @@ type cachedSchemaOIDs struct {
 }
 
 var (
-	schemaOIDCacheMu sync.RWMutex
-	schemaOIDCache   = make(map[*collections.RowSchema]*cachedSchemaOIDs)
+	schemaOIDCacheMu   sync.RWMutex
+	schemaOIDCache     = make(map[*collections.RowSchema]*cachedSchemaOIDs, schemaOIDCacheMaxEntries)
+	schemaOIDCacheRing [schemaOIDCacheMaxEntries]*collections.RowSchema
+	schemaOIDCacheNext int
 )
 
 // lookupSchemaOID resolves the PostgreSQL OID for colName in schema without
 // allocating a per-query map. Small schemas (<= 16 columns, the common case)
-// use a zero-alloc linear scan; wider schemas use a bounded cache keyed by the
-// immutable *collections.RowSchema pointer.
+// use a zero-alloc linear scan; wider schemas use a bounded FIFO cache keyed by
+// the immutable *collections.RowSchema pointer.
 func lookupSchemaOID(schema *collections.RowSchema, colName string, param bool) (uint32, bool) {
 	if schema == nil || len(schema.Columns) == 0 {
 		return 0, false
@@ -74,14 +76,16 @@ func getOrBuildSchemaOIDCache(schema *collections.RowSchema) *cachedSchemaOIDs {
 	}
 	built := &cachedSchemaOIDs{oids: oids, paramOIDs: paramOIDs}
 	schemaOIDCacheMu.Lock()
-	if len(schemaOIDCache) >= schemaOIDCacheMaxEntries {
-		clear(schemaOIDCache)
-	}
 	if existing := schemaOIDCache[schema]; existing != nil {
-		built = existing
-	} else {
-		schemaOIDCache[schema] = built
+		schemaOIDCacheMu.Unlock()
+		return existing
 	}
+	if evict := schemaOIDCacheRing[schemaOIDCacheNext]; evict != nil {
+		delete(schemaOIDCache, evict)
+	}
+	schemaOIDCacheRing[schemaOIDCacheNext] = schema
+	schemaOIDCacheNext = (schemaOIDCacheNext + 1) % schemaOIDCacheMaxEntries
+	schemaOIDCache[schema] = built
 	schemaOIDCacheMu.Unlock()
 	return built
 }

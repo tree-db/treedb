@@ -302,22 +302,25 @@ func (s *DirectSession) QueryDirect(
 	if err != nil {
 		return 0, err
 	}
+	// Lease scratch slices into locals so a re-entrant QueryDirect invoked
+	// inside onCols/onRow gets isolated scratch without clobbering the outer
+	// iteration.
+	rowScratch := s.rowScratch
+	s.rowScratch = nil
+	dvScratch := s.dvScratch
+	s.dvScratch = nil
 	defer func() {
 		if cerr := rows.Close(); cerr != nil && retErr == nil {
 			retErr = cerr
 		}
-		clear(s.rowScratch)
-		if cap(s.rowScratch) > 64 {
-			s.rowScratch = nil
-		} else {
-			s.rowScratch = s.rowScratch[:0]
+		clear(rowScratch)
+		if cap(rowScratch) <= 64 {
+			s.rowScratch = rowScratch[:0]
 		}
-		if len(s.dvScratch) > 0 {
-			clear(s.dvScratch)
-			if cap(s.dvScratch) > 64 {
-				s.dvScratch = nil
-			} else {
-				s.dvScratch = s.dvScratch[:0]
+		if cap(dvScratch) > 0 {
+			clear(dvScratch)
+			if cap(dvScratch) <= 64 {
+				s.dvScratch = dvScratch[:0]
 			}
 		}
 	}()
@@ -329,10 +332,10 @@ func (s *DirectSession) QueryDirect(
 		}
 	}
 	nCols := len(cols)
-	if cap(s.rowScratch) < nCols {
-		s.rowScratch = make([]query.Value, nCols)
+	if cap(rowScratch) < nCols {
+		rowScratch = make([]query.Value, nCols)
 	} else {
-		s.rowScratch = s.rowScratch[:nCols]
+		rowScratch = rowScratch[:nCols]
 	}
 
 	switch r := rows.(type) {
@@ -341,7 +344,7 @@ func (s *DirectSession) QueryDirect(
 			if err := ctx.Err(); err != nil {
 				return count, err
 			}
-			ok, err := nextStreamedRowValues(r, s.rowScratch)
+			ok, err := nextStreamedRowValues(r, rowScratch)
 			if err != nil {
 				return count, err
 			}
@@ -349,7 +352,7 @@ func (s *DirectSession) QueryDirect(
 				return count, nil
 			}
 			if onRow != nil {
-				if err := onRow(s.rowScratch); err != nil {
+				if err := onRow(rowScratch); err != nil {
 					return count, err
 				}
 			}
@@ -360,7 +363,7 @@ func (s *DirectSession) QueryDirect(
 			if err := ctx.Err(); err != nil {
 				return count, err
 			}
-			ok, err := nextMemTableRowValues(r, s.rowScratch)
+			ok, err := nextMemTableRowValues(r, rowScratch)
 			if err != nil {
 				return count, err
 			}
@@ -368,7 +371,7 @@ func (s *DirectSession) QueryDirect(
 				return count, nil
 			}
 			if onRow != nil {
-				if err := onRow(s.rowScratch); err != nil {
+				if err := onRow(rowScratch); err != nil {
 					return count, err
 				}
 			}
@@ -379,7 +382,7 @@ func (s *DirectSession) QueryDirect(
 			if err := ctx.Err(); err != nil {
 				return count, err
 			}
-			ok, err := nextQueryRowValues(r, s.rowScratch)
+			ok, err := nextQueryRowValues(r, rowScratch)
 			if err != nil {
 				return count, err
 			}
@@ -387,23 +390,23 @@ func (s *DirectSession) QueryDirect(
 				return count, nil
 			}
 			if onRow != nil {
-				if err := onRow(s.rowScratch); err != nil {
+				if err := onRow(rowScratch); err != nil {
 					return count, err
 				}
 			}
 			count++
 		}
 	default:
-		if cap(s.dvScratch) < nCols {
-			s.dvScratch = make([]driver.Value, nCols)
+		if cap(dvScratch) < nCols {
+			dvScratch = make([]driver.Value, nCols)
 		} else {
-			s.dvScratch = s.dvScratch[:nCols]
+			dvScratch = dvScratch[:nCols]
 		}
 		for {
 			if err := ctx.Err(); err != nil {
 				return count, err
 			}
-			ok, err := nextFallbackDriverRowValues(rows, s.dvScratch, s.rowScratch)
+			ok, err := nextFallbackDriverRowValues(rows, dvScratch, rowScratch)
 			if err != nil {
 				return count, err
 			}
@@ -411,7 +414,7 @@ func (s *DirectSession) QueryDirect(
 				return count, nil
 			}
 			if onRow != nil {
-				if err := onRow(s.rowScratch); err != nil {
+				if err := onRow(rowScratch); err != nil {
 					return count, err
 				}
 			}

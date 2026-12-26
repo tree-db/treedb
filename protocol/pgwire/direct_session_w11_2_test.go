@@ -425,100 +425,142 @@ done:
 
 func TestW11_2_PGWireSuspendedPortalCancelMidStream(t *testing.T) {
 	env := startNativeTestServer(t, Config{})
-	c := dialPG(t, "tcp", env.addr, false)
-	defer c.close()
-
-	if r := c.simpleQuery(`CREATE TABLE w11_2_cancel (id BIGINT PRIMARY KEY, val BIGINT) ENGINE=row`); r.err != nil {
-		t.Fatalf("CREATE TABLE: %v", r.err)
-	}
-	if r := c.simpleQuery(`INSERT INTO w11_2_cancel (id, val) VALUES (1,10),(2,20),(3,30),(4,40),(5,50)`); r.err != nil {
-		t.Fatalf("INSERT: %v", r.err)
+	directSess, err := env.srv.connector.OpenDirectSession()
+	if err != nil {
+		t.Fatalf("OpenDirectSession: %v", err)
 	}
 
-	c.parseStmt(t, "s_cancel", `SELECT id, val FROM w11_2_cancel ORDER BY id`, nil)
-	if r := c.simpleQuery(`BEGIN`); r.err != nil || r.state != 'T' {
-		t.Fatalf("BEGIN: err=%v state=%q", r.err, r.state)
+	var out bytes.Buffer
+	h := &connHandler{
+		srv:        env.srv,
+		wc:         &wireConn{w: bufio.NewWriterSize(&out, 4096)},
+		directSess: directSess,
+		txState:    'I',
+		params:     map[string]string{"database": "treedb"},
+		session:    map[string]string{},
+		stmts:      make(map[string]*preparedStmt),
+		portals:    make(map[string]*portal),
 	}
+	defer h.cleanup()
 
-	// Open portal and suspend after 1 row.
-	if err := c.writeMsg(msgBind, buildBindPayload("p_cancel", "s_cancel", nil, nil, nil)); err != nil {
-		t.Fatalf("Bind: %v", err)
-	}
-	if err := c.writeMsg(msgExecute, buildExecutePayload("p_cancel", 1)); err != nil {
-		t.Fatalf("Execute(1): %v", err)
-	}
-	if err := c.writeMsg(msgFlush, nil); err != nil {
-		t.Fatalf("Flush: %v", err)
-	}
-	if err := c.w.Flush(); err != nil {
-		t.Fatalf("w.Flush: %v", err)
-	}
-	suspended := false
-	for !suspended {
-		mt, payload, err := c.readMsg()
-		if err != nil {
-			t.Fatalf("readMsg suspend: %v", err)
+	readFrames := func() (msgs []struct {
+		typ     byte
+		payload []byte
+	}) {
+		t.Helper()
+		if err := h.wc.flush(); err != nil {
+			t.Fatalf("flush: %v", err)
 		}
-		switch mt {
-		case respBindComplete, respDataRow:
+		raw := out.Bytes()
+		off := 0
+		for off < len(raw) {
+			if off+5 > len(raw) {
+				t.Fatalf("truncated wire frame at %d/%d", off, len(raw))
+			}
+			typ := raw[off]
+			l := int(binary.BigEndian.Uint32(raw[off+1 : off+5]))
+			if off+1+l > len(raw) {
+				t.Fatalf("truncated wire payload at %d (len=%d, total=%d)", off, l, len(raw))
+			}
+			p := append([]byte(nil), raw[off+5:off+1+l]...)
+			msgs = append(msgs, struct {
+				typ     byte
+				payload []byte
+			}{typ: typ, payload: p})
+			off += 1 + l
+		}
+		out.Reset()
+		return msgs
+	}
+
+	mustSimple := func(sqlStr string) {
+		t.Helper()
+		if err := h.handleSimpleQuery(append([]byte(sqlStr), 0)); err != nil {
+			t.Fatalf("handleSimpleQuery(%q): %v", sqlStr, err)
+		}
+		for _, m := range readFrames() {
+			if m.typ == respError {
+				t.Fatalf("unexpected error for %q: %v", sqlStr, parseErrorPayload(m.payload))
+			}
+		}
+	}
+
+	mustSimple(`CREATE TABLE w11_2_cancel (id BIGINT PRIMARY KEY, val BIGINT) ENGINE=row`)
+	mustSimple(`INSERT INTO w11_2_cancel (id, val) VALUES (1,10),(2,20),(3,30),(4,40),(5,50)`)
+	mustSimple(`BEGIN`)
+
+	// Parse, Bind, and Execute with maxRows=1 to suspend the portal cleanly on
+	// the handler goroutine (zero race on h.portals / p.rowCancel).
+	if err := h.handleParse(buildParsePayload("s_cancel", `SELECT id, val FROM w11_2_cancel ORDER BY id`, nil)); err != nil {
+		t.Fatalf("handleParse: %v", err)
+	}
+	if err := h.handleBind(buildBindPayload("p_cancel", "s_cancel", nil, nil, nil)); err != nil {
+		t.Fatalf("handleBind: %v", err)
+	}
+	if err := h.handleExecute(buildExecutePayload("p_cancel", 1)); err != nil {
+		t.Fatalf("handleExecute(1): %v", err)
+	}
+	var gotSuspended bool
+	var batch1Rows int
+	for _, m := range readFrames() {
+		switch m.typ {
+		case respDataRow:
+			batch1Rows++
 		case respPortalSuspended:
-			suspended = true
+			gotSuspended = true
 		case respError:
-			t.Fatalf("unexpected error before cancel: %v", parseErrorPayload(payload))
+			t.Fatalf("unexpected error before cancel: %v", parseErrorPayload(m.payload))
 		}
+	}
+	if !gotSuspended || batch1Rows != 1 {
+		t.Fatalf("expected PortalSuspended after 1 row, got suspended=%v rows=%d", gotSuspended, batch1Rows)
 	}
 
-	// Cancel the suspended portal's row context (as triggered by query
-	// cancellation during streaming), then resume Execute + Sync.
-	env.srv.mu.Lock()
-	var rowCancel func()
-	for _, h := range env.srv.backends {
-		if p := h.portals["p_cancel"]; p != nil {
-			rowCancel = p.rowCancel
-			break
-		}
-	}
-	env.srv.mu.Unlock()
-	if rowCancel == nil {
+	// Cancel the suspended portal's row context on the same goroutine, then
+	// resume Execute(0) and verify immediate SQLStateQueryCanceled (57014)
+	// with zero additional DataRows.
+	p := h.portals["p_cancel"]
+	if p == nil || p.rowCancel == nil {
 		t.Fatalf("expected active suspended portal p_cancel with rowCancel")
 	}
-	rowCancel()
-	if err := c.writeMsg(msgExecute, buildExecutePayload("p_cancel", 0)); err != nil {
-		t.Fatalf("Execute(0): %v", err)
-	}
-	if err := c.writeMsg(msgSync, nil); err != nil {
-		t.Fatalf("Sync: %v", err)
-	}
-	if err := c.w.Flush(); err != nil {
-		t.Fatalf("w.Flush cancel: %v", err)
-	}
+	p.rowCancel()
 
+	if err := h.handleExecute(buildExecutePayload("p_cancel", 0)); err != nil {
+		t.Fatalf("handleExecute(0) after cancel: %v", err)
+	}
 	var gotErr *PGError
-	for {
-		mt, payload, err := c.readMsg()
-		if err != nil {
-			t.Fatalf("readMsg after cancel: %v", err)
-		}
-		switch mt {
+	for _, m := range readFrames() {
+		switch m.typ {
 		case respDataRow:
 			t.Fatalf("unexpected DataRow after portal cancellation")
 		case respError:
-			gotErr = parseErrorPayload(payload)
-		case respReadyForQuery:
-			goto afterCancel
+			gotErr = parseErrorPayload(m.payload)
 		}
 	}
-afterCancel:
 	if gotErr == nil || gotErr.Code != SQLStateQueryCanceled {
 		t.Fatalf("post-cancel error = %v, want SQLSTATE %s", gotErr, SQLStateQueryCanceled)
 	}
+	h.skipUntilSync = false
 
 	// ROLLBACK recovers cleanly and subsequent queries succeed.
-	if r := c.simpleQuery(`ROLLBACK`); r.err != nil || r.state != 'I' {
-		t.Fatalf("ROLLBACK: err=%v state=%q", r.err, r.state)
+	mustSimple(`ROLLBACK`)
+	if err := h.handleSimpleQuery(append([]byte(`SELECT COUNT(*) FROM w11_2_cancel`), 0)); err != nil {
+		t.Fatalf("post-rollback SELECT: %v", err)
 	}
-	if r := c.simpleQuery(`SELECT COUNT(*) FROM w11_2_cancel`); r.err != nil || len(r.rows) != 1 || string(r.rows[0][0]) != "5" {
-		t.Fatalf("post-rollback SELECT: err=%v rows=%v", r.err, r.rows)
+	var countVal string
+	for _, m := range readFrames() {
+		if m.typ == respError {
+			t.Fatalf("post-rollback SELECT error: %v", parseErrorPayload(m.payload))
+		}
+		if m.typ == respDataRow {
+			row := parseDataRow(m.payload)
+			if len(row) == 1 {
+				countVal = string(row[0])
+			}
+		}
+	}
+	if countVal != "5" {
+		t.Fatalf("post-rollback COUNT(*) = %q, want 5", countVal)
 	}
 }
 

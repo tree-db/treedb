@@ -1010,3 +1010,33 @@ func TestParseIndexedDictionaryTable_FSSTMinRaw(t *testing.T) {
 		}
 	})
 }
+
+func TestPerColDictParallelEncodeWorkersByteIdentical(t *testing.T) {
+	part, dicts := i4PerColDictBuildWidePart(t, 8, 256, 128, 32)
+	dicts["extra_sparse"] = map[string]int64{"alpha": 10, "beta": 42, "gamma": 999}
+	dicts["extra_empty"] = map[string]int64{}
+
+	baseOpts := ColumnPartImageOptions{
+		Dictionaries:              dicts,
+		SectionAutoCodec:          true,
+		SectionAutoCodecOptions:   AutoCodecOptions{Profile: AutoCodecBalanced},
+		PerColumnDictionaryBlocks: true,
+		AllowFSSTDictionaries:     true,
+		EncodeWorkers:             1,
+	}
+	seqImg, err := BuildColumnPartImage(part, baseOpts)
+	if err != nil {
+		t.Fatalf("BuildColumnPartImage(seq): %v", err)
+	}
+
+	parOpts := baseOpts
+	parOpts.EncodeWorkers = 4
+	parImg, err := BuildColumnPartImage(part, parOpts)
+	if err != nil {
+		t.Fatalf("BuildColumnPartImage(par): %v", err)
+	}
+
+	if !bytes.Equal(seqImg.Bytes, parImg.Bytes) {
+		t.Fatalf("parallel EncodeWorkers=4 image bytes (%d) differ from sequential (%d)", len(parImg.Bytes), len(seqImg.Bytes))
+	}
+}

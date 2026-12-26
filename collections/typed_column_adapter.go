@@ -206,6 +206,7 @@ type typedColumnAdapterDictionaryMode struct {
 
 type typedColumnAdapterOptions struct {
 	BuildCodec                      *typedcolumn.BuildCodec
+	BuildWorkers                    int
 	Collection                      string
 	Namespace                       string
 	SchemaVersion                   uint32
@@ -1785,6 +1786,7 @@ func typedColumnAdapterPartOptions(opts typedColumnAdapterOptions, columns []typ
 	}
 	return typedcolumn.Options{
 		BuildCodec:    opts.BuildCodec,
+		BuildWorkers:  opts.BuildWorkers,
 		SchemaVersion: opts.SchemaVersion,
 		SchemaMode:    typedcolumn.ColumnSchemaFixed,
 		Columns:       defs,
@@ -2332,6 +2334,7 @@ func (p *typedColumnAdapterPart) imageOptions() typedcolumn.ColumnPartImageOptio
 		BuildCodec:            p.Options.BuildCodec,
 		AllowFSSTDictionaries: allowFSST,
 		PolicyStamp:           p.Options.PolicyStamp,
+		EncodeWorkers:         p.Options.BuildWorkers,
 	}
 	if p.Options.SectionAutoCodec {
 		imageOpts.SectionAutoCodec = true

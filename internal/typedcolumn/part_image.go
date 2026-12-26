@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math"
 	"reflect"
+	"runtime"
 	"sort"
 	"sync"
 	"time"
@@ -360,6 +361,9 @@ type ColumnPartImageOptions struct {
 	AllowFSSTDictionaries                bool
 	PruningMetadataSectionCompression    Compression
 	PruningMetadataSectionCompressionSet bool
+	// EncodeWorkers bounds intra-part parallel dictionary/section encoding
+	// when BuildCodec == nil. Values <= 1 run sequentially.
+	EncodeWorkers int
 }
 
 type ColumnPartImage struct {
@@ -2279,203 +2283,325 @@ func shouldUseFrontCodedDictionaryBlock(
 	return selectDictionaryCandidate(denseRawLen, cands[:], useAuto, autoOpts) == 1
 }
 
+type indexedDictColScratch struct {
+	rawScratch      []byte
+	frontScratch    []byte
+	fsstScratch     []byte
+	encScratch      []byte
+	frontEncScratch []byte
+	fsstEncScratch  []byte
+}
+
+type encodedIndexedDictResult struct {
+	entryCount uint32
+	flags      uint16
+	codec      Compression
+	rawLen     uint64
+	payload    []byte
+}
+
+func (b *columnPartImageBuilder) encodeOneIndexedDictionaryColumn(
+	sectionName string,
+	col preparedDictionaryColumn,
+	compression Compression,
+	useAuto bool,
+	copyPayload bool,
+	scratch *indexedDictColScratch,
+) (encodedIndexedDictResult, error) {
+	var (
+		flags         uint16
+		entryCount    int
+		denseRawSize  int
+		totalStrBytes uint64
+	)
+	if col.entries == nil {
+		flags = dictionaryIndexedFlagDense
+		entryCount = len(col.denseValues)
+		for _, value := range col.denseValues {
+			denseRawSize += 4 + len(value)
+			totalStrBytes += uint64(len(value))
+		}
+	} else {
+		entryCount = len(col.entries)
+		for _, entry := range col.entries {
+			denseRawSize += 8 + 4 + len(entry.Value)
+		}
+	}
+	if uint64(entryCount) > uint64(^uint32(0)) {
+		return encodedIndexedDictResult{}, fmt.Errorf("typedcolumn: dictionary %s entry count=%d exceeds uint32", col.name, entryCount)
+	}
+	storedCodec := CompressionNone
+	storedRawLen := uint64(denseRawSize)
+	var outPayload []byte
+	if denseRawSize > 0 {
+		blockSection := ColumnPartImageSection{
+			Kind:     ColumnPartImageSectionDictionaries,
+			Category: ColumnPartImageCategoryDictionaries,
+			Name:     sectionName,
+			Column:   col.name,
+		}
+		hasFrontCandidate := false
+		if col.entries == nil && entryCount >= dictionaryFrontCodedMinEntries && totalStrBytes <= uint64(maxDictionaryDecodedBytes) {
+			maxFrontSize := denseRawSize * 7 / 8
+			if maxFrontSize > dictionaryFrontCodedHeaderBytes {
+				if cap(scratch.frontScratch) < maxFrontSize {
+					scratch.frontScratch = make([]byte, 0, maxFrontSize)
+				}
+				var ok bool
+				scratch.frontScratch, ok = encodeFrontCodedDictionaryBlock(scratch.frontScratch, col.denseValues, totalStrBytes, maxFrontSize)
+				if ok && len(scratch.frontScratch) < maxFrontSize && totalStrBytes <= frontCodedDictExpandedBound(uint64(len(scratch.frontScratch)), uint64(maxDictionaryDecodedBytes)) {
+					hasFrontCandidate = true
+				}
+			}
+		}
+		hasFSSTCandidate := false
+		if b.opts.AllowFSSTDictionaries &&
+			b.opts.SectionAutoCodecOptions.Tier != compresspolicy.TierGen0ColumnL0 &&
+			b.opts.SectionAutoCodecOptions.Goal != compresspolicy.GoalWriteSpeed &&
+			b.opts.SectionAutoCodecOptions.BalanceProfile != compresspolicy.BalanceFastestPreferSpeed &&
+			col.entries == nil && entryCount >= dictionaryFSSTMinEntries && totalStrBytes <= uint64(maxDictionaryDecodedBytes) {
+			maxFSSTSize := denseRawSize * 7 / 8
+			if maxFSSTSize > dictionaryFSSTHeaderBytes {
+				if cap(scratch.fsstScratch) < maxFSSTSize {
+					scratch.fsstScratch = make([]byte, 0, maxFSSTSize)
+				}
+				var ok bool
+				scratch.fsstScratch, ok = encodeFSSTDictionaryBlock(scratch.fsstScratch, col.denseValues, totalStrBytes, maxFSSTSize)
+				if ok && len(scratch.fsstScratch) < maxFSSTSize && totalStrBytes <= FSSTDictExpandedBound(uint64(len(scratch.fsstScratch)), uint64(maxDictionaryDecodedBytes)) {
+					hasFSSTCandidate = true
+				}
+			}
+		}
+
+		// Uncompressed fast path: front-coding already passed < 7/8 raw
+		// dense size, so emit it directly without building dense bytes.
+		if hasFrontCandidate &&
+			!hasFSSTCandidate &&
+			!canCompressImageSectionWithAuto(blockSection, denseRawSize, compression, useAuto) &&
+			!canCompressImageSectionWithAuto(blockSection, len(scratch.frontScratch), compression, useAuto) {
+			flags = dictionaryIndexedFlagFrontCoded
+			storedCodec = CompressionNone
+			storedRawLen = uint64(len(scratch.frontScratch))
+			outPayload = scratch.frontScratch
+		} else {
+			if cap(scratch.rawScratch) < denseRawSize {
+				scratch.rawScratch = make([]byte, 0, denseRawSize)
+			} else {
+				scratch.rawScratch = scratch.rawScratch[:0]
+			}
+			rawEnc := columnPartImageEncoder{buf: scratch.rawScratch}
+			if col.entries == nil {
+				for _, value := range col.denseValues {
+					rawEnc.str(value)
+				}
+			} else {
+				for _, entry := range col.entries {
+					rawEnc.i64(entry.Code)
+					rawEnc.str(entry.Value)
+				}
+			}
+			rawBlock := rawEnc.bytes()
+			scratch.rawScratch = rawBlock
+
+			denseSelected, nextEncScratch, denseZSTDLevel, err := b.selectSectionPayloadLevelIntoWithLogicalSize(scratch.encScratch[:0], blockSection, rawBlock, denseRawSize, compression, useAuto)
+			if err != nil {
+				return encodedIndexedDictResult{}, err
+			}
+			if cap(nextEncScratch) <= autoCodecMaxPooledScratchBytes {
+				scratch.encScratch = nextEncScratch
+			}
+
+			var repCandBuf [3]dictCandidateSpec
+			var repSelBuf [3]columnPartImageSectionData
+			var repRawLenBuf [3]uint64
+			var repFlagsBuf [3]uint16
+			repCands := repCandBuf[:0]
+			repSels := repSelBuf[:0]
+			repRawLens := repRawLenBuf[:0]
+			repFlags := repFlagsBuf[:0]
+			repCands = append(repCands, dictCandidateSpec{
+				rep:       dictRepDense,
+				codec:     denseSelected.section.Compression,
+				zstdLevel: effectiveDictZSTDLevel(useAuto, denseSelected.section.Compression, denseZSTDLevel, denseRawSize, b.opts),
+				storedLen: len(denseSelected.data),
+			})
+			repSels = append(repSels, denseSelected)
+			repRawLens = append(repRawLens, uint64(denseRawSize))
+			repFlags = append(repFlags, flags)
+			if hasFrontCandidate {
+				frontSelected, nextFrontEncScratch, frontZSTDLevel, err := b.selectSectionPayloadLevelIntoWithLogicalSize(scratch.frontEncScratch[:0], blockSection, scratch.frontScratch, denseRawSize, compression, useAuto)
+				if err != nil {
+					return encodedIndexedDictResult{}, err
+				}
+				if cap(nextFrontEncScratch) <= autoCodecMaxPooledScratchBytes {
+					scratch.frontEncScratch = nextFrontEncScratch
+				}
+				repCands = append(repCands, dictCandidateSpec{
+					rep:       dictRepFrontCoded,
+					codec:     frontSelected.section.Compression,
+					zstdLevel: effectiveDictZSTDLevel(useAuto, frontSelected.section.Compression, frontZSTDLevel, denseRawSize, b.opts),
+					storedLen: len(frontSelected.data),
+				})
+				repSels = append(repSels, frontSelected)
+				repRawLens = append(repRawLens, uint64(len(scratch.frontScratch)))
+				repFlags = append(repFlags, dictionaryIndexedFlagFrontCoded)
+			}
+			if hasFSSTCandidate {
+				fsstSelected, nextFSSTEncScratch, fsstZSTDLevel, err := b.selectSectionPayloadLevelIntoWithLogicalSize(scratch.fsstEncScratch[:0], blockSection, scratch.fsstScratch, denseRawSize, compression, useAuto)
+				if err != nil {
+					return encodedIndexedDictResult{}, err
+				}
+				if cap(nextFSSTEncScratch) <= autoCodecMaxPooledScratchBytes {
+					scratch.fsstEncScratch = nextFSSTEncScratch
+				}
+				repCands = append(repCands, dictCandidateSpec{
+					rep:       dictRepFSST,
+					codec:     fsstSelected.section.Compression,
+					zstdLevel: effectiveDictZSTDLevel(useAuto, fsstSelected.section.Compression, fsstZSTDLevel, denseRawSize, b.opts),
+					storedLen: len(fsstSelected.data),
+				})
+				repSels = append(repSels, fsstSelected)
+				repRawLens = append(repRawLens, uint64(len(scratch.fsstScratch)))
+				repFlags = append(repFlags, dictionaryIndexedFlagFSST)
+			}
+			winIdx := selectDictionaryCandidate(denseRawSize, repCands, useAuto, b.opts.SectionAutoCodecOptions)
+			flags = repFlags[winIdx]
+			storedRawLen = repRawLens[winIdx]
+			chosen := repSels[winIdx]
+			storedCodec = chosen.section.Compression
+			outPayload = chosen.data
+		}
+	}
+	if copyPayload && len(outPayload) > 0 {
+		owned := make([]byte, len(outPayload))
+		copy(owned, outPayload)
+		outPayload = owned
+	}
+	if cap(scratch.rawScratch) > autoCodecMaxPooledScratchBytes {
+		scratch.rawScratch = nil
+	}
+	if cap(scratch.frontScratch) > autoCodecMaxPooledScratchBytes {
+		scratch.frontScratch = nil
+	}
+	if cap(scratch.fsstScratch) > autoCodecMaxPooledScratchBytes {
+		scratch.fsstScratch = nil
+	}
+	return encodedIndexedDictResult{
+		entryCount: uint32(entryCount),
+		flags:      flags,
+		codec:      storedCodec,
+		rawLen:     storedRawLen,
+		payload:    outPayload,
+	}, nil
+}
+
 func (b *columnPartImageBuilder) encodePreparedDictionaryIndexed(section ColumnPartImageSection, prepared preparedDictionarySection, compression Compression, useAuto bool) (columnPartImageSectionData, error) {
-	blocks := make([]encodedIndexedDictionaryColumn, len(prepared.columns))
+	numCols := len(prepared.columns)
+	blocks := make([]encodedIndexedDictionaryColumn, numCols)
 	indexBytes := dictionaryIndexedHeaderBytes
+	for _, col := range prepared.columns {
+		indexBytes += dictionaryIndexedMinEntryBytes + len(col.name)
+	}
 	payloadCapHint := min(prepared.compactSize, prepared.rawSize) / 16
 	if payloadCapHint > 64<<10 {
 		payloadCapHint = 64 << 10
 	}
 	payloadBuf := make([]byte, 0, payloadCapHint)
-	var rawScratch []byte
-	var frontScratch []byte
-	var fsstScratch []byte
-	var encScratch []byte
-	var frontEncScratch []byte
-	var fsstEncScratch []byte
-	for i, col := range prepared.columns {
-		indexBytes += dictionaryIndexedMinEntryBytes + len(col.name)
-		var (
-			flags         uint16
-			entryCount    int
-			denseRawSize  int
-			totalStrBytes uint64
-		)
-		if col.entries == nil {
-			flags = dictionaryIndexedFlagDense
-			entryCount = len(col.denseValues)
-			for _, value := range col.denseValues {
-				denseRawSize += 4 + len(value)
-				totalStrBytes += uint64(len(value))
-			}
-		} else {
-			entryCount = len(col.entries)
-			for _, entry := range col.entries {
-				denseRawSize += 8 + 4 + len(entry.Value)
-			}
-		}
-		if uint64(entryCount) > uint64(^uint32(0)) {
-			return columnPartImageSectionData{}, fmt.Errorf("typedcolumn: dictionary %s entry count=%d exceeds uint32", col.name, entryCount)
-		}
-		payloadOffset := len(payloadBuf)
-		storedCodec := CompressionNone
-		storedRawLen := uint64(denseRawSize)
-		if denseRawSize > 0 {
-			blockSection := ColumnPartImageSection{
-				Kind:     ColumnPartImageSectionDictionaries,
-				Category: ColumnPartImageCategoryDictionaries,
-				Name:     section.Name,
-				Column:   col.name,
-			}
-			hasFrontCandidate := false
-			if col.entries == nil && entryCount >= dictionaryFrontCodedMinEntries && totalStrBytes <= uint64(maxDictionaryDecodedBytes) {
-				maxFrontSize := denseRawSize * 7 / 8
-				if maxFrontSize > dictionaryFrontCodedHeaderBytes {
-					if cap(frontScratch) < maxFrontSize {
-						frontScratch = make([]byte, 0, maxFrontSize)
-					}
-					var ok bool
-					frontScratch, ok = encodeFrontCodedDictionaryBlock(frontScratch, col.denseValues, totalStrBytes, maxFrontSize)
-					if ok && len(frontScratch) < maxFrontSize && totalStrBytes <= frontCodedDictExpandedBound(uint64(len(frontScratch)), uint64(maxDictionaryDecodedBytes)) {
-						hasFrontCandidate = true
-					}
-				}
-			}
-			hasFSSTCandidate := false
-			if b.opts.AllowFSSTDictionaries &&
-				b.opts.SectionAutoCodecOptions.Tier != compresspolicy.TierGen0ColumnL0 &&
-				b.opts.SectionAutoCodecOptions.Goal != compresspolicy.GoalWriteSpeed &&
-				b.opts.SectionAutoCodecOptions.BalanceProfile != compresspolicy.BalanceFastestPreferSpeed &&
-				col.entries == nil && entryCount >= dictionaryFSSTMinEntries && totalStrBytes <= uint64(maxDictionaryDecodedBytes) {
-				maxFSSTSize := denseRawSize * 7 / 8
-				if maxFSSTSize > dictionaryFSSTHeaderBytes {
-					if cap(fsstScratch) < maxFSSTSize {
-						fsstScratch = make([]byte, 0, maxFSSTSize)
-					}
-					var ok bool
-					fsstScratch, ok = encodeFSSTDictionaryBlock(fsstScratch, col.denseValues, totalStrBytes, maxFSSTSize)
-					if ok && len(fsstScratch) < maxFSSTSize && totalStrBytes <= FSSTDictExpandedBound(uint64(len(fsstScratch)), uint64(maxDictionaryDecodedBytes)) {
-						hasFSSTCandidate = true
-					}
-				}
-			}
 
-			// Uncompressed fast path: front-coding already passed < 7/8 raw
-			// dense size, so emit it directly without building dense bytes.
-			if hasFrontCandidate &&
-				!hasFSSTCandidate &&
-				!canCompressImageSectionWithAuto(blockSection, denseRawSize, compression, useAuto) &&
-				!canCompressImageSectionWithAuto(blockSection, len(frontScratch), compression, useAuto) {
-				flags = dictionaryIndexedFlagFrontCoded
-				storedCodec = CompressionNone
-				storedRawLen = uint64(len(frontScratch))
-				payloadBuf = append(payloadBuf, frontScratch...)
+	workers := b.opts.EncodeWorkers
+	if workers > runtime.GOMAXPROCS(0) {
+		workers = runtime.GOMAXPROCS(0)
+	}
+	// Cap intra-part dictionary encoding concurrency at 4 so tail buckets with
+	// scaled-up BuildWorkers do not allocate 8-10 simultaneous FSST+ZSTD scratch
+	// sets on wide string schemas.
+	if workers > 4 {
+		workers = 4
+	}
+	if workers > numCols {
+		workers = numCols
+	}
+	if b.opts.BuildCodec == nil && workers > 1 && numCols > 1 {
+		// Dispatch largest dictionaries first so heavy columns (e.g. URL/Title
+		// with FSST + ZSTD) do not become tail stragglers; assemble payloadBuf
+		// in deterministic column order 0..numCols-1.
+		order := make([]int, numCols)
+		sizes := make([]int, numCols)
+		for i, col := range prepared.columns {
+			order[i] = i
+			if col.entries == nil {
+				sizes[i] = len(col.denseValues)
 			} else {
-				if cap(rawScratch) < denseRawSize {
-					rawScratch = make([]byte, 0, denseRawSize)
-				} else {
-					rawScratch = rawScratch[:0]
-				}
-				rawEnc := columnPartImageEncoder{buf: rawScratch}
-				if col.entries == nil {
-					for _, value := range col.denseValues {
-						rawEnc.str(value)
-					}
-				} else {
-					for _, entry := range col.entries {
-						rawEnc.i64(entry.Code)
-						rawEnc.str(entry.Value)
-					}
-				}
-				rawBlock := rawEnc.bytes()
-				rawScratch = rawBlock
-
-				denseSelected, nextEncScratch, denseZSTDLevel, err := b.selectSectionPayloadLevelIntoWithLogicalSize(encScratch[:0], blockSection, rawBlock, denseRawSize, compression, useAuto)
-				if err != nil {
-					return columnPartImageSectionData{}, err
-				}
-				if cap(nextEncScratch) <= autoCodecMaxPooledScratchBytes {
-					encScratch = nextEncScratch
-				}
-
-				var repCandBuf [3]dictCandidateSpec
-				var repSelBuf [3]columnPartImageSectionData
-				var repRawLenBuf [3]uint64
-				var repFlagsBuf [3]uint16
-				repCands := repCandBuf[:0]
-				repSels := repSelBuf[:0]
-				repRawLens := repRawLenBuf[:0]
-				repFlags := repFlagsBuf[:0]
-				repCands = append(repCands, dictCandidateSpec{
-					rep:       dictRepDense,
-					codec:     denseSelected.section.Compression,
-					zstdLevel: effectiveDictZSTDLevel(useAuto, denseSelected.section.Compression, denseZSTDLevel, denseRawSize, b.opts),
-					storedLen: len(denseSelected.data),
-				})
-				repSels = append(repSels, denseSelected)
-				repRawLens = append(repRawLens, uint64(denseRawSize))
-				repFlags = append(repFlags, flags)
-				if hasFrontCandidate {
-					frontSelected, nextFrontEncScratch, frontZSTDLevel, err := b.selectSectionPayloadLevelIntoWithLogicalSize(frontEncScratch[:0], blockSection, frontScratch, denseRawSize, compression, useAuto)
-					if err != nil {
-						return columnPartImageSectionData{}, err
-					}
-					if cap(nextFrontEncScratch) <= autoCodecMaxPooledScratchBytes {
-						frontEncScratch = nextFrontEncScratch
-					}
-					repCands = append(repCands, dictCandidateSpec{
-						rep:       dictRepFrontCoded,
-						codec:     frontSelected.section.Compression,
-						zstdLevel: effectiveDictZSTDLevel(useAuto, frontSelected.section.Compression, frontZSTDLevel, denseRawSize, b.opts),
-						storedLen: len(frontSelected.data),
-					})
-					repSels = append(repSels, frontSelected)
-					repRawLens = append(repRawLens, uint64(len(frontScratch)))
-					repFlags = append(repFlags, dictionaryIndexedFlagFrontCoded)
-				}
-				if hasFSSTCandidate {
-					fsstSelected, nextFSSTEncScratch, fsstZSTDLevel, err := b.selectSectionPayloadLevelIntoWithLogicalSize(fsstEncScratch[:0], blockSection, fsstScratch, denseRawSize, compression, useAuto)
-					if err != nil {
-						return columnPartImageSectionData{}, err
-					}
-					if cap(nextFSSTEncScratch) <= autoCodecMaxPooledScratchBytes {
-						fsstEncScratch = nextFSSTEncScratch
-					}
-					repCands = append(repCands, dictCandidateSpec{
-						rep:       dictRepFSST,
-						codec:     fsstSelected.section.Compression,
-						zstdLevel: effectiveDictZSTDLevel(useAuto, fsstSelected.section.Compression, fsstZSTDLevel, denseRawSize, b.opts),
-						storedLen: len(fsstSelected.data),
-					})
-					repSels = append(repSels, fsstSelected)
-					repRawLens = append(repRawLens, uint64(len(fsstScratch)))
-					repFlags = append(repFlags, dictionaryIndexedFlagFSST)
-				}
-				winIdx := selectDictionaryCandidate(denseRawSize, repCands, useAuto, b.opts.SectionAutoCodecOptions)
-				flags = repFlags[winIdx]
-				storedRawLen = repRawLens[winIdx]
-				chosen := repSels[winIdx]
-				storedCodec = chosen.section.Compression
-				payloadBuf = append(payloadBuf, chosen.data...)
+				sizes[i] = len(col.entries)
 			}
 		}
-		if cap(rawScratch) > autoCodecMaxPooledScratchBytes {
-			rawScratch = nil
+		sort.Slice(order, func(a, c int) bool {
+			if sizes[order[a]] != sizes[order[c]] {
+				return sizes[order[a]] > sizes[order[c]]
+			}
+			return order[a] < order[c]
+		})
+		results := make([]encodedIndexedDictResult, numCols)
+		errs := make([]error, numCols)
+		colCh := make(chan int, numCols)
+		for _, idx := range order {
+			colCh <- idx
 		}
-		if cap(frontScratch) > autoCodecMaxPooledScratchBytes {
-			frontScratch = nil
+		close(colCh)
+		var wg sync.WaitGroup
+		wg.Add(workers)
+		for w := 0; w < workers; w++ {
+			go func() {
+				defer wg.Done()
+				var scratch indexedDictColScratch
+				for idx := range colCh {
+					results[idx], errs[idx] = b.encodeOneIndexedDictionaryColumn(section.Name, prepared.columns[idx], compression, useAuto, true, &scratch)
+				}
+			}()
 		}
-		if cap(fsstScratch) > autoCodecMaxPooledScratchBytes {
-			fsstScratch = nil
+		wg.Wait()
+		totalPayload := 0
+		for i := 0; i < numCols; i++ {
+			if errs[i] != nil {
+				return columnPartImageSectionData{}, errs[i]
+			}
+			totalPayload += len(results[i].payload)
 		}
-		blocks[i] = encodedIndexedDictionaryColumn{
-			name:          col.name,
-			entryCount:    uint32(entryCount),
-			flags:         flags,
-			codec:         storedCodec,
-			rawLen:        storedRawLen,
-			payloadOffset: payloadOffset,
-			payloadLen:    len(payloadBuf) - payloadOffset,
+		if cap(payloadBuf) < totalPayload {
+			payloadBuf = make([]byte, 0, totalPayload)
+		}
+		for i, col := range prepared.columns {
+			res := results[i]
+			payloadOffset := len(payloadBuf)
+			payloadBuf = append(payloadBuf, res.payload...)
+			blocks[i] = encodedIndexedDictionaryColumn{
+				name:          col.name,
+				entryCount:    res.entryCount,
+				flags:         res.flags,
+				codec:         res.codec,
+				rawLen:        res.rawLen,
+				payloadOffset: payloadOffset,
+				payloadLen:    len(res.payload),
+			}
+		}
+	} else {
+		var scratch indexedDictColScratch
+		for i, col := range prepared.columns {
+			res, err := b.encodeOneIndexedDictionaryColumn(section.Name, col, compression, useAuto, false, &scratch)
+			if err != nil {
+				return columnPartImageSectionData{}, err
+			}
+			payloadOffset := len(payloadBuf)
+			payloadBuf = append(payloadBuf, res.payload...)
+			blocks[i] = encodedIndexedDictionaryColumn{
+				name:          col.name,
+				entryCount:    res.entryCount,
+				flags:         res.flags,
+				codec:         res.codec,
+				rawLen:        res.rawLen,
+				payloadOffset: payloadOffset,
+				payloadLen:    len(res.payload),
+			}
 		}
 	}
 

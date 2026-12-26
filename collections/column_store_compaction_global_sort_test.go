@@ -2148,3 +2148,91 @@ func TestGlobalSortSpillFramedDirectWriteRoundTrip(t *testing.T) {
 		t.Fatalf("expected EOF: ok=%v err=%v", ok, err)
 	}
 }
+
+func TestGlobalSortPhase3AutoBudgetCapAndScratchTrim(t *testing.T) {
+	// 1. Wide 105-column schema (ClickBench shape) with deterministic high-RAM
+	// and constrained-RAM inputs (host-independent of GOMEMLIMIT/GOMAXPROCS).
+	wideCols := make([]ColumnStoreColumn, 105)
+	for i := range wideCols {
+		vt := ColumnStoreValueInt64
+		if i%5 == 0 {
+			vt = ColumnStoreValueString
+		}
+		wideCols[i] = ColumnStoreColumn{
+			Name:       fmt.Sprintf("c%d", i),
+			Path:       fmt.Sprintf("c%d", i),
+			ValueType:  vt,
+			Dictionary: vt == ColumnStoreValueString,
+			Owner:      TypedStorageOwnerColumnPart,
+		}
+	}
+	// High-memory host (16 cores, 8 GiB raw auto budget) must clamp to
+	// maxGlobalSortPhase3AutoTotalBudgetBytes (2.5 GiB) -> 4 workers, >= 512 MiB each.
+	workers, perWorker := resolveGlobalSortMergeBucketWorkersAndBudgetForSchemaWithInputs(
+		0, 80, 16, 0, 8<<30, wideCols, 131072,
+	)
+	if workers < 1 || workers > 4 {
+		t.Fatalf("high-RAM wide auto Phase 3 bucketWorkers=%d, want in [1,4]", workers)
+	}
+	if perWorker < (512 << 20) {
+		t.Fatalf("high-RAM wide auto Phase 3 perWorkerBudget=%d, want >= 512 MiB", perWorker)
+	}
+	// Constrained host (e.g. GOMEMLIMIT=1GiB -> ~341 MiB raw auto budget) must
+	// drop to 1 worker and stay within the constrained budget.
+	lowWorkers, lowPerWorker := resolveGlobalSortMergeBucketWorkersAndBudgetForSchemaWithInputs(
+		0, 80, 16, 0, 341<<20, wideCols, 131072,
+	)
+	if lowWorkers != 1 || lowPerWorker != (341<<20) {
+		t.Fatalf("constrained auto Phase 3 got workers=%d perWorker=%d, want 1 / %d",
+			lowWorkers, lowPerWorker, 341<<20)
+	}
+
+	// 2. globalSortSpillStream.close() releases oversized rawBuf (> 4 MiB)
+	// while retaining modest buffers.
+	bigStream := &globalSortSpillStream{rawBuf: make([]byte, 0, globalSortSpillStreamMaxRetainRawBufBytes+1024)}
+	if err := bigStream.close(); err != nil {
+		t.Fatalf("bigStream.close(): %v", err)
+	}
+	if bigStream.rawBuf != nil {
+		t.Fatalf("expected oversized rawBuf to be released on close, got cap=%d", cap(bigStream.rawBuf))
+	}
+	smallStream := &globalSortSpillStream{rawBuf: make([]byte, 0, 64<<10)}
+	if err := smallStream.close(); err != nil {
+		t.Fatalf("smallStream.close(): %v", err)
+	}
+	if cap(smallStream.rawBuf) != (64 << 10) {
+		t.Fatalf("expected small rawBuf to stay retained, got cap=%d", cap(smallStream.rawBuf))
+	}
+
+	// 3. compactBucketBatchScratch.trimOversized() releases oversized string
+	// scratch slabs whether bloated by packedBytes OR by remap/code tables
+	// (e.g. bucketToFinal/usedCodes with small packedBytes), while keeping
+	// compact slabs reusable.
+	scratch := &compactBucketBatchScratch{
+		strColScratch: []compactBucketStrDictBuildScratch{
+			{
+				packedBytes: make([]byte, 0, compactBucketStrScratchMaxRetainBytes+4096),
+				packedLens:  make([]uint32, 0, 1024),
+			},
+			{
+				packedBytes:   make([]byte, 0, 16<<10),
+				bucketToFinal: make([]int64, 0, (compactBucketStrScratchMaxRetainBytes/8)+1024),
+				usedCodes:     make([]uint32, 0, 1024),
+			},
+			{
+				packedBytes: make([]byte, 0, 32<<10),
+				packedLens:  make([]uint32, 0, 64),
+			},
+		},
+	}
+	scratch.trimOversized()
+	if scratch.strColScratch[0].packedBytes != nil || scratch.strColScratch[0].packedLens != nil {
+		t.Fatalf("expected packedBytes-oversized strColScratch[0] to be trimmed")
+	}
+	if scratch.strColScratch[1].bucketToFinal != nil || scratch.strColScratch[1].usedCodes != nil || scratch.strColScratch[1].packedBytes != nil {
+		t.Fatalf("expected bucketToFinal-oversized strColScratch[1] to be trimmed")
+	}
+	if cap(scratch.strColScratch[2].packedBytes) != (32 << 10) {
+		t.Fatalf("expected small strColScratch[2] to stay retained, got cap=%d", cap(scratch.strColScratch[2].packedBytes))
+	}
+}

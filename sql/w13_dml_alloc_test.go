@@ -276,14 +276,14 @@ func TestW13_2_FilterTemplateV1IncOpsForRawDocWithProj_FastProjParityAndZeroAllo
 	}
 	defer func() { _ = sharedProj.Close() }()
 
-	checkParity := func(label string, raw []byte, ops []compiledUpdateOp, wantLen int) {
+	checkParity := func(label string, raw []byte, ops []compiledUpdateOp, wantLen int, wantErr bool) {
 		t.Helper()
 		want, errWant := filterTemplateV1IncOpsForRawDocWithProj(col, raw, ops, sharedProj, projPaths)
 		gotNil, errNil := filterTemplateV1IncOpsForRawDocWithProj(col, raw, ops, nil, nil)
-		if (errWant != nil) != (errNil != nil) {
-			t.Fatalf("%s error mismatch: shared=%v nil=%v", label, errWant, errNil)
+		if (errWant != nil) != wantErr || (errNil != nil) != wantErr {
+			t.Fatalf("%s error mismatch: wantErr=%v shared=%v nil=%v", label, wantErr, errWant, errNil)
 		}
-		if errWant != nil {
+		if wantErr {
 			return
 		}
 		if len(want) != wantLen || len(gotNil) != wantLen {
@@ -307,39 +307,39 @@ func TestW13_2_FilterTemplateV1IncOpsForRawDocWithProj_FastProjParityAndZeroAllo
 		{Path: "later_col", Kind: updateOpInc, DeltaI64: 3, RowCol: laterCol},
 	}
 	// Pre-ALTER row 1: balance=100 (kept), later_col missing (skipped) -> 1 op.
-	checkParity("pre_alter_row1", raw1, opsTwo, 1)
+	checkParity("pre_alter_row1", raw1, opsTwo, 1, false)
 	// Pre-ALTER row 2: balance=NULL (skipped), later_col missing (skipped) -> 0 ops.
-	checkParity("pre_alter_row2_null", raw2, opsTwo, 0)
+	checkParity("pre_alter_row2_null", raw2, opsTwo, 0, false)
 	// Post-ALTER canonical row 3: balance=50 (kept), later_col=7 (kept) -> 2 ops.
-	checkParity("canonical_row3", raw3, opsTwo, 2)
+	checkParity("canonical_row3", raw3, opsTwo, 2, false)
 	// Post-ALTER canonical row 4: both NULL -> 0 ops.
-	checkParity("canonical_row4_null", raw4, opsTwo, 0)
+	checkParity("canonical_row4_null", raw4, opsTwo, 0, false)
 
 	// Nested JSON path must fall back cleanly to NewRowFieldProjector.
 	opsJSON := []compiledUpdateOp{
 		{Path: "extra.cnt", Kind: updateOpInc, DeltaI64: 2},
 		{Path: "balance", Kind: updateOpInc, DeltaI64: 1, RowCol: balCol},
 	}
-	checkParity("json_fallback_row3", raw3, opsJSON, 2)
+	checkParity("json_fallback_row3", raw3, opsJSON, 2, false)
 
 	// Uint64 increment rewrite parity on fast path.
 	opsUint := []compiledUpdateOp{
 		{Path: "balance", Kind: updateOpInc, DeltaU64: 15, IsUint: true, RowCol: balCol},
 	}
-	checkParity("uint_rewrite_row3", raw3, opsUint, 1)
+	checkParity("uint_rewrite_row3", raw3, opsUint, 1, false)
 
 	// >8 inc ops must fall back cleanly past stack [8] limit.
 	opsNine := make([]compiledUpdateOp, 9)
 	for i := range opsNine {
 		opsNine[i] = compiledUpdateOp{Path: "balance", Kind: updateOpInc, DeltaI64: 1, RowCol: balCol}
 	}
-	checkParity("nine_ops_fallback", raw3, opsNine, 9)
+	checkParity("nine_ops_fallback", raw3, opsNine, 9, false)
 
 	// Overflow error parity on canonical fast path.
 	opsOverflow := []compiledUpdateOp{
 		{Path: "balance", Kind: updateOpInc, DeltaI64: math.MaxInt64, RowCol: balCol},
 	}
-	checkParity("overflow_row3", raw3, opsOverflow, 0)
+	checkParity("overflow_row3", raw3, opsOverflow, 0, true)
 
 	// Malformed raw bytes must return error cleanly.
 	if _, err := filterTemplateV1IncOpsForRawDocWithProj(col, []byte("not-a-valid-td1"), opsTwo[:1], nil, nil); err == nil {
@@ -426,7 +426,7 @@ func TestW13_2_FilterTemplateV1IncOpsForRawDocWithProj_FastProjParityAndZeroAllo
 	if err != nil || len(td1iDocs) != 1 {
 		t.Fatalf("encodeRowSchemaValuesForTx TD1I: len=%d err=%v", len(td1iDocs), err)
 	}
-	checkParity("staged_td1i_non_td1d", td1iDocs[0], opsTwo, 1)
+	checkParity("staged_td1i_non_td1d", td1iDocs[0], opsTwo, 1, false)
 
 	// Direct raw JSON bytes on JSON-format collection must fall back cleanly to RowFieldProjector.
 	if _, err := conn.mgr.CreateCollection(&collections.CollectionMeta{

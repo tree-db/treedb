@@ -27,19 +27,21 @@ import (
 )
 
 const (
-	globalSortMaxSpillBuckets                        = 256
-	globalSortMaxSamplesTotal                        = 262144
-	globalSortSpillBufBytes                          = 512 << 10
-	globalSortSpillReadBufBytes                      = 1 << 20
-	globalSortSpillChunkCompressedFlag        uint32 = 1 << 31
-	globalSortMaxWorkers                             = 16
-	globalSortMergeMaxBucketWorkers                  = 16
-	defaultGlobalSortMergeMemoryBudgetBytes          = 512 << 20
-	globalSortMergeAutoPerWorkerTargetBytes          = 256 << 20
-	globalSortScatterAutoPerWorkerTargetBytes        = 256 << 20
-	globalSortMergeMinPerWorkerBudgetBytes           = 64 << 20
-	globalSortExternalRunChunkRows                   = 2048
-	globalSortMergeMaxFanIn                          = 64
+	globalSortMaxSpillBuckets                         = 256
+	globalSortMaxSamplesTotal                         = 262144
+	globalSortSpillBufBytes                           = 512 << 10
+	globalSortSpillReadBufBytes                       = 1 << 20
+	globalSortSpillChunkCompressedFlag         uint32 = 1 << 31
+	globalSortSpillMaxFramePayloadBytes        int64  = math.MaxInt32 // 0x7fffffff (31-bit payload length limit; bit 31 is compressed flag)
+	defaultGlobalSortSpillMaxFramePayloadBytes int64  = 64 << 20      // 64 MiB default target spill frame payload budget
+	globalSortMaxWorkers                              = 16
+	globalSortMergeMaxBucketWorkers                   = 16
+	defaultGlobalSortMergeMemoryBudgetBytes           = 512 << 20
+	globalSortMergeAutoPerWorkerTargetBytes           = 256 << 20
+	globalSortScatterAutoPerWorkerTargetBytes         = 256 << 20
+	globalSortMergeMinPerWorkerBudgetBytes            = 64 << 20
+	globalSortExternalRunChunkRows                    = 2048
+	globalSortMergeMaxFanIn                           = 64
 )
 
 // maxGlobalSortInMemAutoTotalBudgetBytes caps the automatic Phase 1 in-memory
@@ -76,6 +78,22 @@ var globalSortScatterWorkersOverride int
 // globalSortMergeBucketWorkersOverride allows tests to force a specific
 // Phase 3 bucket worker count (still capped by the non-empty bucket count).
 var globalSortMergeBucketWorkersOverride int
+
+// globalSortSpillMaxFramePayloadBytesOverride allows tests to lower the target
+// per-frame spill payload limit (clamped to globalSortSpillMaxFramePayloadBytes)
+// to verify multi-frame spill splitting without multi-GiB fixtures.
+var globalSortSpillMaxFramePayloadBytesOverride int64
+
+func resolveGlobalSortSpillMaxFramePayloadBytes() int64 {
+	limit := defaultGlobalSortSpillMaxFramePayloadBytes
+	if v := globalSortSpillMaxFramePayloadBytesOverride; v > 0 {
+		limit = v
+	}
+	if limit > globalSortSpillMaxFramePayloadBytes {
+		limit = globalSortSpillMaxFramePayloadBytes
+	}
+	return limit
+}
 
 var (
 	globalSortMergeBucketEmitTestHookMu sync.Mutex
@@ -3632,17 +3650,121 @@ type globalSortSpillBucketWriter struct {
 	rows int
 }
 
+// encodeGlobalSortSpillFrameHeader encodes a 32-bit little-endian spill frame
+// header where bit 31 is globalSortSpillChunkCompressedFlag and bits 0..30 hold
+// payloadLen. It fails closed whenever payloadLen is negative or exceeds the
+// 31-bit limit (0x7fffffff) so lengths can never alias bit 31 or truncate.
+func encodeGlobalSortSpillFrameHeader(payloadLen int64, compressed bool) (uint32, error) {
+	if payloadLen < 0 || payloadLen > globalSortSpillMaxFramePayloadBytes {
+		return 0, fmt.Errorf("collections: global sort-merge spill frame payload length %d exceeds 31-bit limit %d", payloadLen, globalSortSpillMaxFramePayloadBytes)
+	}
+	hdrVal := uint32(payloadLen)
+	if compressed {
+		hdrVal |= globalSortSpillChunkCompressedFlag
+	}
+	return hdrVal, nil
+}
+
+// validateGlobalSortSpillFramedChunkHeader verifies that a pre-framed
+// uncompressed spill chunk buffer has a 4-byte header matching its payload
+// length and fitting strictly within the 31-bit length limit without bit 31 set.
+func validateGlobalSortSpillFramedChunkHeader(framedLen int64, rawHdr uint32) error {
+	if framedLen < 4 {
+		return fmt.Errorf("collections: global sort-merge framed spill chunk too short (%d bytes)", framedLen)
+	}
+	payloadLen := framedLen - 4
+	wantHdr, err := encodeGlobalSortSpillFrameHeader(payloadLen, false)
+	if err != nil {
+		return err
+	}
+	if rawHdr != wantHdr {
+		return fmt.Errorf("collections: global sort-merge framed spill chunk header 0x%08x does not match payload length %d (want 0x%08x)", rawHdr, payloadLen, wantHdr)
+	}
+	return nil
+}
+
+func shrinkGlobalSortSpillBatchCount(curCount int, payloadLen, maxFramePayload int64) int {
+	if curCount <= 1 {
+		return 1
+	}
+	var next int
+	if payloadLen > 0 && maxFramePayload > 0 {
+		if int64(curCount) <= math.MaxInt64/maxFramePayload {
+			next = int((int64(curCount) * maxFramePayload) / payloadLen)
+		} else {
+			next = int(float64(curCount) * (float64(maxFramePayload) / float64(payloadLen)))
+		}
+	}
+	if next < 1 {
+		next = 1
+	}
+	if next >= curCount {
+		next = curCount / 2
+	}
+	if next < 1 {
+		next = 1
+	}
+	return next
+}
+
+func nextGlobalSortSpillBatchCount(prevBatch, emittedCount, remaining int, payloadLen, maxFramePayload int64) int {
+	if remaining <= 0 {
+		return 0
+	}
+	nextBatch := prevBatch
+	if emittedCount < nextBatch {
+		nextBatch = emittedCount
+	}
+	if payloadLen <= 0 {
+		nextBatch = remaining
+	} else if payloadLen < maxFramePayload/2 && emittedCount < remaining {
+		grown := emittedCount * 2
+		if grown < emittedCount+1 {
+			grown = emittedCount + 1
+		}
+		if int64(emittedCount) <= math.MaxInt64/maxFramePayload {
+			est := int((int64(emittedCount) * maxFramePayload) / payloadLen)
+			if est > grown {
+				if maxJump := emittedCount * 4; est > maxJump {
+					est = maxJump
+				}
+				grown = est
+			}
+		}
+		if grown > nextBatch {
+			nextBatch = grown
+		}
+	}
+	if nextBatch < 1 {
+		nextBatch = 1
+	}
+	if nextBatch > remaining {
+		nextBatch = remaining
+	}
+	return nextBatch
+}
+
 func writeGlobalSortSpillFrame(bw *bufio.Writer, raw []byte, _ *[]byte) error {
+	hdrVal, err := encodeGlobalSortSpillFrameHeader(int64(len(raw)), false)
+	if err != nil {
+		return err
+	}
 	var hdr [4]byte
-	binary.LittleEndian.PutUint32(hdr[:], uint32(len(raw)))
+	binary.LittleEndian.PutUint32(hdr[:], hdrVal)
 	if _, err := bw.Write(hdr[:]); err != nil {
 		return err
 	}
-	_, err := bw.Write(raw)
+	_, err = bw.Write(raw)
 	return err
 }
 
 func (w *globalSortSpillBucketWriter) appendFramedChunk(framed []byte, rowCount int) error {
+	if len(framed) < 4 {
+		return validateGlobalSortSpillFramedChunkHeader(int64(len(framed)), 0)
+	}
+	if err := validateGlobalSortSpillFramedChunkHeader(int64(len(framed)), binary.LittleEndian.Uint32(framed[:4])); err != nil {
+		return err
+	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if len(framed) >= w.bw.Size() {
@@ -3665,11 +3787,11 @@ func (w *globalSortSpillBucketWriter) appendFramedChunk(framed []byte, rowCount 
 }
 
 func (w *globalSortSpillBucketWriter) appendChunk(payload []byte, compressed bool, rowCount int) error {
-	var hdr [4]byte
-	hdrVal := uint32(len(payload))
-	if compressed {
-		hdrVal |= globalSortSpillChunkCompressedFlag
+	hdrVal, err := encodeGlobalSortSpillFrameHeader(int64(len(payload)), compressed)
+	if err != nil {
+		return err
 	}
+	var hdr [4]byte
 	binary.LittleEndian.PutUint32(hdr[:], hdrVal)
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -4565,6 +4687,67 @@ func encodeCompactBucketSpillChunk(dst []byte, bucket *compactSortBucket, order 
 	return dst
 }
 
+func writeCompactBucketSpillFrames(
+	bw *bufio.Writer,
+	rawBuf []byte,
+	compBuf *[]byte,
+	maxFramePayload int64,
+	bucket *compactSortBucket,
+	order []uint32,
+	encodeScratch *globalSortSpillEncodeScratch,
+) ([]byte, int, error) {
+	if len(order) == 0 {
+		return rawBuf, 0, nil
+	}
+	if maxFramePayload <= 0 || maxFramePayload > globalSortSpillMaxFramePayloadBytes {
+		maxFramePayload = globalSortSpillMaxFramePayloadBytes
+	}
+	batchRows := len(order)
+	if bucket != nil && bucket.rows > 0 && len(order) > 1 {
+		if bucketEst := bucket.estimatedBytes(); bucketEst > maxFramePayload {
+			subEst := bucketEst
+			if len(order) < bucket.rows {
+				if bucketEst <= math.MaxInt64/int64(len(order)) {
+					subEst = (bucketEst * int64(len(order))) / int64(bucket.rows)
+				} else {
+					subEst = int64(float64(bucketEst) * (float64(len(order)) / float64(bucket.rows)))
+				}
+			}
+			if subEst > maxFramePayload {
+				batchRows = shrinkGlobalSortSpillBatchCount(len(order), subEst, maxFramePayload)
+			}
+		}
+	}
+
+	framesWritten := 0
+	for start := 0; start < len(order); {
+		remaining := len(order) - start
+		subCount := batchRows
+		if subCount > remaining {
+			subCount = remaining
+		}
+		if subCount < 1 {
+			subCount = 1
+		}
+		for {
+			rawBuf = encodeCompactBucketSpillChunk(rawBuf, bucket, order[start:start+subCount], encodeScratch)
+			payloadLen := int64(len(rawBuf))
+			if payloadLen > maxFramePayload && subCount > 1 {
+				subCount = shrinkGlobalSortSpillBatchCount(subCount, payloadLen, maxFramePayload)
+				continue
+			}
+			if err := writeGlobalSortSpillFrame(bw, rawBuf, compBuf); err != nil {
+				return rawBuf, framesWritten, err
+			}
+			framesWritten++
+			start += subCount
+			batchRows = nextGlobalSortSpillBatchCount(batchRows, subCount, len(order)-start, payloadLen, maxFramePayload)
+			break
+		}
+	}
+	return rawBuf, framesWritten, nil
+}
+
 func writeSortedExternalRunFile(
 	path string,
 	bucket *compactSortBucket,
@@ -4575,6 +4758,7 @@ func writeSortedExternalRunFile(
 	if chunkRows <= 0 {
 		chunkRows = globalSortExternalRunChunkRows
 	}
+	maxFramePayload := resolveGlobalSortSpillMaxFramePayloadBytes()
 	fh, err := os.Create(path)
 	if err != nil {
 		return err
@@ -4590,8 +4774,8 @@ func writeSortedExternalRunFile(
 		if end > len(order) {
 			end = len(order)
 		}
-		rawBuf = encodeCompactBucketSpillChunk(rawBuf, bucket, order[start:end], encodeScratch)
-		if err := writeGlobalSortSpillFrame(bw, rawBuf, &compBuf); err != nil {
+		rawBuf, _, err = writeCompactBucketSpillFrames(bw, rawBuf, &compBuf, maxFramePayload, bucket, order[start:end], encodeScratch)
+		if err != nil {
 			_ = fh.Close()
 			return err
 		}
@@ -4813,6 +4997,7 @@ func mergeExternalRunBatchToRunFile(
 		}
 	}()
 	bw := bufio.NewWriterSize(fh, globalSortSpillBufBytes)
+	maxFramePayload := resolveGlobalSortSpillMaxFramePayloadBytes()
 	var rawBuf []byte
 	var compBuf []byte
 	var orderBuf []uint32
@@ -4831,9 +5016,10 @@ func mergeExternalRunBatchToRunFile(
 		for i := range orderBuf {
 			orderBuf[i] = uint32(i)
 		}
-		rawBuf = encodeCompactBucketSpillChunk(rawBuf, chunkBucket, orderBuf, &encodeScratch)
-		if err := writeGlobalSortSpillFrame(bw, rawBuf, &compBuf); err != nil {
-			return err
+		var flushErr error
+		rawBuf, _, flushErr = writeCompactBucketSpillFrames(bw, rawBuf, &compBuf, maxFramePayload, chunkBucket, orderBuf, &encodeScratch)
+		if flushErr != nil {
+			return flushErr
 		}
 		chunkBucket.reset(memBudget)
 		return nil
@@ -8174,6 +8360,7 @@ func (c *Collection) partitionInsertOnlyPartsToSpill(
 	splitterPlan := newGlobalSortSplitterPlan(splitters, sortDirs)
 
 	workers := resolveGlobalSortScatterWorkers(explicitMemBudget, numParts)
+	maxFramePayload := resolveGlobalSortSpillMaxFramePayloadBytes()
 
 	var nextIdx atomic.Int64
 	var totalBytes atomic.Int64
@@ -8409,26 +8596,31 @@ func (c *Collection) partitionInsertOnlyPartsToSpill(
 					}
 				}
 
+				partEstBytes := estimateGlobalSortTypedPartBufferBytes(&partBuf) + estimateGlobalSortRowAssetValsBytes(rowAssetVals) + int64(len(partIDs.arena))
 				for b, refs := range perBucketRefs {
 					if len(refs) == 0 {
 						continue
 					}
-					chunkRaw, err = encodeGlobalSortSpillChunkAt(chunkRaw, 4, state.cfg.Columns, colRoutes, &partIDs, rowAssetVals, &partBuf, refs, &encodeScratch)
+					var chunksWritten int
+					chunkRaw, chunksWritten, err = writeGlobalSortScatterBucketSpillChunks(
+						writers[b],
+						chunkRaw,
+						maxFramePayload,
+						partEstBytes,
+						state.cfg.Columns,
+						colRoutes,
+						&partIDs,
+						rowAssetVals,
+						&partBuf,
+						refs,
+						&encodeScratch,
+					)
 					if err != nil {
 						partBuf.resetRefs()
 						setErr(err)
 						return
 					}
-					rawPayload := chunkRaw[4:]
-					framed := chunkRaw
-					hdrVal := uint32(len(rawPayload))
-					binary.LittleEndian.PutUint32(framed[:4], hdrVal)
-					if err := writers[b].appendFramedChunk(framed, len(refs)); err != nil {
-						partBuf.resetRefs()
-						setErr(err)
-						return
-					}
-					globalSortMergePhase1ScatterSpillChunks.Add(1)
+					globalSortMergePhase1ScatterSpillChunks.Add(int64(chunksWritten))
 				}
 				partBuf.resetRefs()
 			}
@@ -8439,6 +8631,97 @@ func (c *Collection) partitionInsertOnlyPartsToSpill(
 		return totalBytes.Load(), firstErr
 	}
 	return totalBytes.Load(), ctx.Err()
+}
+
+func estimateGlobalSortScatterBucketSpillBytes(
+	cols []ColumnStoreColumn,
+	colRoutes []insertOnlyColumnRoute,
+	partIDs *globalSortPartIDs,
+	rowAssetVals [][]columnDeclaredValue,
+	partBuf *globalSortTypedPartBuffer,
+	refs []spillRowRef,
+	partEstBytes int64,
+	maxFramePayload int64,
+) int64 {
+	est := int64(estimateGlobalSortSpillChunkBytes(cols, partIDs, len(refs)))
+	if est < 0 {
+		return maxFramePayload + 1
+	}
+	if est > maxFramePayload || partEstBytes <= maxFramePayload {
+		return est
+	}
+	if refsEst := estimateGlobalSortRefsReserveBytes(cols, partIDs, rowAssetVals, colRoutes, partBuf, refs); refsEst > est {
+		est = refsEst
+	}
+	return est
+}
+
+func writeGlobalSortScatterBucketSpillChunks(
+	writer *globalSortSpillBucketWriter,
+	chunkRaw []byte,
+	maxFramePayload int64,
+	partEstBytes int64,
+	cols []ColumnStoreColumn,
+	colRoutes []insertOnlyColumnRoute,
+	partIDs *globalSortPartIDs,
+	rowAssetVals [][]columnDeclaredValue,
+	partBuf *globalSortTypedPartBuffer,
+	refs []spillRowRef,
+	encodeScratch *globalSortSpillEncodeScratch,
+) ([]byte, int, error) {
+	if len(refs) == 0 {
+		return chunkRaw, 0, nil
+	}
+	if maxFramePayload <= 0 || maxFramePayload > globalSortSpillMaxFramePayloadBytes {
+		maxFramePayload = globalSortSpillMaxFramePayloadBytes
+	}
+	batchRows := len(refs)
+	if len(refs) > 1 {
+		estBytes := estimateGlobalSortScatterBucketSpillBytes(cols, colRoutes, partIDs, rowAssetVals, partBuf, refs, partEstBytes, maxFramePayload)
+		if estBytes > maxFramePayload {
+			batchRows = shrinkGlobalSortSpillBatchCount(len(refs), estBytes, maxFramePayload)
+		}
+	}
+
+	chunksWritten := 0
+	for start := 0; start < len(refs); {
+		remaining := len(refs) - start
+		subCount := batchRows
+		if subCount > remaining {
+			subCount = remaining
+		}
+		if subCount < 1 {
+			subCount = 1
+		}
+		for {
+			subRefs := refs[start : start+subCount]
+			var err error
+			chunkRaw, err = encodeGlobalSortSpillChunkAt(chunkRaw, 4, cols, colRoutes, partIDs, rowAssetVals, partBuf, subRefs, encodeScratch)
+			if err != nil {
+				return chunkRaw, chunksWritten, err
+			}
+			rawPayload := chunkRaw[4:]
+			payloadLen := int64(len(rawPayload))
+			if payloadLen > maxFramePayload && subCount > 1 {
+				subCount = shrinkGlobalSortSpillBatchCount(subCount, payloadLen, maxFramePayload)
+				continue
+			}
+			hdrVal, err := encodeGlobalSortSpillFrameHeader(payloadLen, false)
+			if err != nil {
+				return chunkRaw, chunksWritten, err
+			}
+			framed := chunkRaw
+			binary.LittleEndian.PutUint32(framed[:4], hdrVal)
+			if err := writer.appendFramedChunk(framed, len(subRefs)); err != nil {
+				return chunkRaw, chunksWritten, err
+			}
+			chunksWritten++
+			start += subCount
+			batchRows = nextGlobalSortSpillBatchCount(batchRows, subCount, len(refs)-start, payloadLen, maxFramePayload)
+			break
+		}
+	}
+	return chunkRaw, chunksWritten, nil
 }
 
 func estimateGlobalSortTotalInputBytes(

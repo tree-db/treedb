@@ -1107,13 +1107,16 @@ func loadCollectionRowsByIDsWithOptions(
 		if !hasID {
 			colOffset = 1
 		}
+		needLen := colOffset + len(schema.Columns)
 		for i, column := range schema.Columns {
 			typ := sqlTypeToMemScalarString(TypeFromRowColumn(column))
 			if typ == "" {
 				continue
 			}
-			if tbl.scalarTypes == nil {
-				tbl.scalarTypes = make([]string, colOffset+len(schema.Columns))
+			if len(tbl.scalarTypes) < needLen {
+				grown := make([]string, needLen)
+				copy(grown, tbl.scalarTypes)
+				tbl.scalarTypes = grown
 			}
 			tbl.scalarTypes[colOffset+i] = typ
 		}

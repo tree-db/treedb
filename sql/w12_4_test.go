@@ -330,6 +330,69 @@ func TestW12_4_MultiDMLJoinAliasAndScopeParity(t *testing.T) {
 			}
 		}
 	})
+	// 6. Regression: tables with UUID or JSONB[]/array columns preceding later scalar
+	// columns (markMemTablePGArrayCols partially populates tbl.scalarTypes before the
+	// RowSchema scalarTypes loop in loadCollectionRowsByIDsWithOptions).
+	t.Run("UUIDAndJSONBArrayBeforeScalarPKFastPath", func(t *testing.T) {
+		if _, err := db.ExecContext(ctx, `CREATE TABLE uuid_acct_w12_4 (id BIGINT PRIMARY KEY, u UUID NOT NULL, balance BIGINT NOT NULL) ENGINE = row`); err != nil {
+			t.Fatalf("CREATE TABLE uuid_acct: %v", err)
+		}
+		const (
+			u1 = "11111111-1111-1111-1111-111111111111"
+			u2 = "22222222-2222-2222-2222-222222222222"
+		)
+		if _, err := db.ExecContext(ctx, fmt.Sprintf(`INSERT INTO uuid_acct_w12_4 (id, u, balance) VALUES (1, '%s', 100), (2, '%s', 200)`, u1, u2)); err != nil {
+			t.Fatalf("INSERT uuid_acct: %v", err)
+		}
+		hitsBefore := multiDMLPointFastPathHits.Load()
+		if _, err := db.ExecContext(ctx, `UPDATE uuid_acct_w12_4 AS t SET balance = t.balance + v.delta FROM (VALUES (1, 25), (2, 75)) AS v(id, delta) WHERE t.id = v.id`); err != nil {
+			t.Fatalf("UPDATE uuid_acct: %v", err)
+		}
+		if got := multiDMLPointFastPathHits.Load() - hitsBefore; got != 1 {
+			t.Fatalf("expected PK fast-path hit on uuid_acct, delta=%d", got)
+		}
+		var gotU string
+		var gotBal int64
+		if err := db.QueryRowContext(ctx, `SELECT u, balance FROM uuid_acct_w12_4 WHERE id = 1`).Scan(&gotU, &gotBal); err != nil {
+			t.Fatalf("SELECT uuid_acct 1: %v", err)
+		}
+		if gotU != u1 || gotBal != 125 {
+			t.Fatalf("uuid_acct 1 = (%q, %d), want (%q, 125)", gotU, gotBal, u1)
+		}
+		if err := db.QueryRowContext(ctx, `SELECT u, balance FROM uuid_acct_w12_4 WHERE id = 2`).Scan(&gotU, &gotBal); err != nil {
+			t.Fatalf("SELECT uuid_acct 2: %v", err)
+		}
+		if gotU != u2 || gotBal != 275 {
+			t.Fatalf("uuid_acct 2 = (%q, %d), want (%q, 275)", gotU, gotBal, u2)
+		}
+
+		// JSONB[] array column before a later scalar column.
+		if _, err := db.ExecContext(ctx, `CREATE TABLE jsonb_arr_w12_4 (id BIGINT PRIMARY KEY, docs JSONB[], balance BIGINT NOT NULL) ENGINE = row`); err != nil {
+			t.Fatalf("CREATE TABLE jsonb_arr: %v", err)
+		}
+		if _, err := db.ExecContext(ctx, `INSERT INTO jsonb_arr_w12_4 (id, docs, balance) VALUES (1, ARRAY['{"a":1}'::jsonb], 50), (2, ARRAY['{"b":2}'::jsonb], 80)`); err != nil {
+			t.Fatalf("INSERT jsonb_arr: %v", err)
+		}
+		hitsBefore = multiDMLPointFastPathHits.Load()
+		if _, err := db.ExecContext(ctx, `UPDATE jsonb_arr_w12_4 AS t SET balance = t.balance + v.delta FROM (VALUES (1, 15), (2, 20)) AS v(id, delta) WHERE t.id = v.id`); err != nil {
+			t.Fatalf("UPDATE jsonb_arr: %v", err)
+		}
+		if got := multiDMLPointFastPathHits.Load() - hitsBefore; got != 1 {
+			t.Fatalf("expected PK fast-path hit on jsonb_arr, delta=%d", got)
+		}
+		if err := db.QueryRowContext(ctx, `SELECT balance FROM jsonb_arr_w12_4 WHERE id = 1`).Scan(&gotBal); err != nil {
+			t.Fatalf("SELECT jsonb_arr 1: %v", err)
+		}
+		if gotBal != 65 {
+			t.Fatalf("jsonb_arr 1 balance=%d want 65", gotBal)
+		}
+		if err := db.QueryRowContext(ctx, `SELECT balance FROM jsonb_arr_w12_4 WHERE id = 2`).Scan(&gotBal); err != nil {
+			t.Fatalf("SELECT jsonb_arr 2: %v", err)
+		}
+		if gotBal != 100 {
+			t.Fatalf("jsonb_arr 2 balance=%d want 100", gotBal)
+		}
+	})
 }
 
 func BenchmarkW12_4_LoadCollectionRowsByIDsAliased256(b *testing.B) {

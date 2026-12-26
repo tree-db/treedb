@@ -28,9 +28,11 @@ type nativeTypedUpdateImage struct {
 }
 
 type nativePooledByteChunks struct {
-	chunks     [][]byte // bounded pool of byte chunks; sum(cap) <= maxTotalBytes
-	used       int      // chunks[:used] are live in the current tx (never aliased)
-	totalBytes int      // sum of cap(chunks[i])
+	chunks         [][]byte // bounded pool of byte chunks; sum(cap) <= maxTotalBytes
+	used           int      // chunks[:used] are live in the current tx (never aliased)
+	totalBytes     int      // sum of cap(chunks[i])
+	splitSlotPlus1 int      // 1-based index of live chunk with unallocated tail in [splitOff:cap]
+	splitOff       int      // next unallocated byte offset within chunks[splitSlotPlus1-1]
 }
 
 type nativeTemplateArenaPromo struct {
@@ -56,7 +58,7 @@ func (c *nativePooledByteChunks) alloc(pooled bool, n, maxTotalBytes int) []byte
 			}
 		}
 	}
-	if bestIdx >= 0 {
+	if bestIdx >= 0 && bestCap == n {
 		if bestIdx != c.used {
 			c.chunks[c.used], c.chunks[bestIdx] = c.chunks[bestIdx], c.chunks[c.used]
 		}
@@ -64,22 +66,74 @@ func (c *nativePooledByteChunks) alloc(pooled bool, n, maxTotalBytes int) []byte
 		c.used++
 		return ch
 	}
-	// Allocate exact n bytes so backing matches caller's COWAllocationCharge(n) 1:1.
-	ch := make([]byte, n)
-	if c.used < len(c.chunks) {
-		oldCap := cap(c.chunks[c.used])
-		if c.totalBytes-oldCap+cap(ch) <= maxTotalBytes {
-			c.totalBytes = c.totalBytes - oldCap + cap(ch)
-			c.chunks[c.used] = ch
-			c.used++
-			return ch[:n:n]
+	if c.splitSlotPlus1 > 0 && c.splitSlotPlus1 <= c.used {
+		cur := c.chunks[c.splitSlotPlus1-1]
+		curRem := cap(cur) - c.splitOff
+		if n <= curRem && (bestIdx < 0 || curRem <= bestCap) {
+			start := c.splitOff
+			end := start + n
+			c.splitOff = end
+			if end == cap(cur) {
+				c.splitSlotPlus1 = 0
+				c.splitOff = 0
+			}
+			return cur[start:end:end]
+		}
+	}
+	if bestIdx >= 0 {
+		if bestIdx != c.used {
+			c.chunks[c.used], c.chunks[bestIdx] = c.chunks[bestIdx], c.chunks[c.used]
+		}
+		ch := c.chunks[c.used]
+		c.used++
+		if rem := cap(ch) - n; rem > 0 {
+			if c.splitSlotPlus1 == 0 || c.splitSlotPlus1 > c.used || rem > cap(c.chunks[c.splitSlotPlus1-1])-c.splitOff {
+				c.splitSlotPlus1 = c.used
+				c.splitOff = n
+			}
 		}
 		return ch[:n:n]
 	}
+	// Allocate exact n bytes so backing matches caller's COWAllocationCharge(n) 1:1.
+	ch := make([]byte, n)
 	if len(c.chunks) < nativePooledByteChunksMaxCount && c.totalBytes+cap(ch) <= maxTotalBytes {
 		c.chunks = append(c.chunks, ch)
 		c.totalBytes += cap(ch)
-		c.used = len(c.chunks)
+		if last := len(c.chunks) - 1; c.used < last {
+			c.chunks[c.used], c.chunks[last] = c.chunks[last], c.chunks[c.used]
+		}
+		c.used++
+		return ch[:n:n]
+	}
+	if c.used < len(c.chunks) && c.used < nativePooledByteChunksMaxCount {
+		freeBytes := 0
+		for i := c.used; i < len(c.chunks); i++ {
+			freeBytes += cap(c.chunks[i])
+		}
+		if c.totalBytes-freeBytes+cap(ch) <= maxTotalBytes {
+			for len(c.chunks) >= nativePooledByteChunksMaxCount || c.totalBytes+cap(ch) > maxTotalBytes {
+				smallIdx := c.used
+				smallCap := cap(c.chunks[smallIdx])
+				for i := c.used + 1; i < len(c.chunks); i++ {
+					if cc := cap(c.chunks[i]); cc < smallCap {
+						smallIdx = i
+						smallCap = cc
+					}
+				}
+				last := len(c.chunks) - 1
+				c.chunks[smallIdx] = c.chunks[last]
+				c.chunks[last] = nil
+				c.chunks = c.chunks[:last]
+				c.totalBytes -= smallCap
+			}
+			c.chunks = append(c.chunks, ch)
+			c.totalBytes += cap(ch)
+			if last := len(c.chunks) - 1; c.used < last {
+				c.chunks[c.used], c.chunks[last] = c.chunks[last], c.chunks[c.used]
+			}
+			c.used++
+			return ch[:n:n]
+		}
 	}
 	return ch[:n:n]
 }
@@ -98,6 +152,8 @@ func (c *nativePooledByteChunks) retainAllocated(buf []byte, maxTotalBytes int) 
 
 func (c *nativePooledByteChunks) reset(pooled bool) {
 	c.used = 0
+	c.splitSlotPlus1 = 0
+	c.splitOff = 0
 	if !pooled {
 		*c = nativePooledByteChunks{}
 	}

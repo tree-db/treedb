@@ -44,6 +44,7 @@ private def dispatchDomain (domain op : String) (payload : Json) : Except String
   | "cache_snapshot" => Contracts.handleOracle op payload
   | "crash_protocol" => CrashProtocol.handleOracle op payload
   | "compaction_liveness" => CompactionLiveness.handleOracle op payload
+  | "twig_frontiers" => TwigFrontiers.handleOracle op payload
   | _ => .error s!"unknown domain: {domain}"
 
 private def handleLine (line : String) : String :=

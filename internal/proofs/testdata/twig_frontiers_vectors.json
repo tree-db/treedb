@@ -1,0 +1,842 @@
+{
+  "domain": "twig_frontiers",
+  "vectors": [
+    {
+      "name": "trace_chronological_minor_slots_and_shadow_precedence",
+      "op": "run_trace",
+      "input": {
+        "child_count": 328,
+        "initial_base": [
+          {
+            "key": 1,
+            "val": 100
+          },
+          {
+            "key": 2,
+            "val": 200
+          },
+          {
+            "key": 3,
+            "val": 300
+          }
+        ],
+        "max_keys_per_page": 24,
+        "steps": [
+          {
+            "entries": [
+              {
+                "key": 1,
+                "val": 101
+              },
+              {
+                "key": 4,
+                "val": 401
+              }
+            ],
+            "op": "apply_batch",
+            "touched_children": 2
+          },
+          {
+            "entries": [
+              {
+                "key": 1,
+                "val": 102
+              },
+              {
+                "del": true,
+                "key": 2
+              }
+            ],
+            "op": "apply_batch",
+            "touched_children": 2
+          },
+          {
+            "entries": [
+              {
+                "key": 5,
+                "val": 503
+              }
+            ],
+            "op": "apply_batch",
+            "touched_children": 1
+          },
+          {
+            "key": 1,
+            "op": "lookup"
+          },
+          {
+            "key": 2,
+            "op": "lookup"
+          },
+          {
+            "key": 3,
+            "op": "lookup"
+          },
+          {
+            "key": 4,
+            "op": "lookup"
+          },
+          {
+            "key": 5,
+            "op": "lookup"
+          },
+          {
+            "op": "drain"
+          },
+          {
+            "key": 1,
+            "op": "lookup"
+          },
+          {
+            "key": 2,
+            "op": "lookup"
+          },
+          {
+            "key": 3,
+            "op": "lookup"
+          }
+        ]
+      },
+      "expected": {
+        "final_dirty": false,
+        "final_run0_keys": 0,
+        "final_run1_keys": 0,
+        "final_run2_keys": 0,
+        "final_run3_keys": 0,
+        "steps": [
+          {
+            "action": "minor_append_1",
+            "dirty": true,
+            "op": "apply_batch",
+            "run0_keys": 0,
+            "run1_keys": 2,
+            "run2_keys": 0,
+            "run3_keys": 0,
+            "total_keys": 2
+          },
+          {
+            "action": "minor_append_2",
+            "dirty": true,
+            "op": "apply_batch",
+            "run0_keys": 0,
+            "run1_keys": 2,
+            "run2_keys": 2,
+            "run3_keys": 0,
+            "total_keys": 4
+          },
+          {
+            "action": "minor_append_3",
+            "dirty": true,
+            "op": "apply_batch",
+            "run0_keys": 0,
+            "run1_keys": 2,
+            "run2_keys": 2,
+            "run3_keys": 1,
+            "total_keys": 5
+          },
+          {
+            "found": true,
+            "key": 1,
+            "op": "lookup",
+            "val": 102
+          },
+          {
+            "found": false,
+            "key": 2,
+            "op": "lookup",
+            "val": 0
+          },
+          {
+            "found": true,
+            "key": 3,
+            "op": "lookup",
+            "val": 300
+          },
+          {
+            "found": true,
+            "key": 4,
+            "op": "lookup",
+            "val": 401
+          },
+          {
+            "found": true,
+            "key": 5,
+            "op": "lookup",
+            "val": 503
+          },
+          {
+            "action": "drained",
+            "dirty": false,
+            "op": "drain",
+            "run0_keys": 0,
+            "run1_keys": 0,
+            "run2_keys": 0,
+            "run3_keys": 0,
+            "total_keys": 0
+          },
+          {
+            "found": true,
+            "key": 1,
+            "op": "lookup",
+            "val": 102
+          },
+          {
+            "found": false,
+            "key": 2,
+            "op": "lookup",
+            "val": 0
+          },
+          {
+            "found": true,
+            "key": 3,
+            "op": "lookup",
+            "val": 300
+          }
+        ]
+      }
+    },
+    {
+      "name": "trace_minor_suffix_fold_2_and_1_then_major_fold_run0",
+      "op": "run_trace",
+      "input": {
+        "child_count": 328,
+        "initial_base": [
+          {
+            "key": 10,
+            "val": 1000
+          }
+        ],
+        "max_keys_per_page": 2,
+        "steps": [
+          {
+            "entries": [
+              {
+                "key": 1,
+                "val": 10
+              },
+              {
+                "key": 2,
+                "val": 20
+              }
+            ],
+            "op": "apply_batch",
+            "touched_children": 2
+          },
+          {
+            "entries": [
+              {
+                "key": 3,
+                "val": 30
+              },
+              {
+                "key": 4,
+                "val": 40
+              }
+            ],
+            "op": "apply_batch",
+            "touched_children": 2
+          },
+          {
+            "entries": [
+              {
+                "key": 5,
+                "val": 50
+              },
+              {
+                "key": 6,
+                "val": 60
+              }
+            ],
+            "op": "apply_batch",
+            "touched_children": 2
+          },
+          {
+            "entries": [
+              {
+                "key": 3,
+                "val": 31
+              },
+              {
+                "key": 7,
+                "val": 70
+              }
+            ],
+            "op": "apply_batch",
+            "touched_children": 2
+          },
+          {
+            "key": 3,
+            "op": "lookup"
+          },
+          {
+            "key": 5,
+            "op": "lookup"
+          },
+          {
+            "key": 7,
+            "op": "lookup"
+          },
+          {
+            "entries": [
+              {
+                "del": true,
+                "key": 1
+              },
+              {
+                "key": 8,
+                "val": 80
+              }
+            ],
+            "op": "apply_batch",
+            "touched_children": 2
+          },
+          {
+            "key": 1,
+            "op": "lookup"
+          },
+          {
+            "key": 8,
+            "op": "lookup"
+          },
+          {
+            "op": "drain"
+          },
+          {
+            "key": 1,
+            "op": "lookup"
+          },
+          {
+            "key": 3,
+            "op": "lookup"
+          },
+          {
+            "key": 10,
+            "op": "lookup"
+          }
+        ]
+      },
+      "expected": {
+        "final_dirty": false,
+        "final_run0_keys": 0,
+        "final_run1_keys": 0,
+        "final_run2_keys": 0,
+        "final_run3_keys": 0,
+        "steps": [
+          {
+            "action": "minor_append_1",
+            "dirty": true,
+            "op": "apply_batch",
+            "run0_keys": 0,
+            "run1_keys": 2,
+            "run2_keys": 0,
+            "run3_keys": 0,
+            "total_keys": 2
+          },
+          {
+            "action": "minor_append_2",
+            "dirty": true,
+            "op": "apply_batch",
+            "run0_keys": 0,
+            "run1_keys": 2,
+            "run2_keys": 2,
+            "run3_keys": 0,
+            "total_keys": 4
+          },
+          {
+            "action": "minor_append_3",
+            "dirty": true,
+            "op": "apply_batch",
+            "run0_keys": 0,
+            "run1_keys": 2,
+            "run2_keys": 2,
+            "run3_keys": 2,
+            "total_keys": 6
+          },
+          {
+            "action": "minor_fold_2",
+            "dirty": true,
+            "op": "apply_batch",
+            "run0_keys": 0,
+            "run1_keys": 2,
+            "run2_keys": 5,
+            "run3_keys": 0,
+            "total_keys": 7
+          },
+          {
+            "found": true,
+            "key": 3,
+            "op": "lookup",
+            "val": 31
+          },
+          {
+            "found": true,
+            "key": 5,
+            "op": "lookup",
+            "val": 50
+          },
+          {
+            "found": true,
+            "key": 7,
+            "op": "lookup",
+            "val": 70
+          },
+          {
+            "action": "minor_append_3",
+            "dirty": true,
+            "op": "apply_batch",
+            "run0_keys": 0,
+            "run1_keys": 2,
+            "run2_keys": 5,
+            "run3_keys": 2,
+            "total_keys": 9
+          },
+          {
+            "found": false,
+            "key": 1,
+            "op": "lookup",
+            "val": 0
+          },
+          {
+            "found": true,
+            "key": 8,
+            "op": "lookup",
+            "val": 80
+          },
+          {
+            "action": "drained",
+            "dirty": false,
+            "op": "drain",
+            "run0_keys": 0,
+            "run1_keys": 0,
+            "run2_keys": 0,
+            "run3_keys": 0,
+            "total_keys": 0
+          },
+          {
+            "found": false,
+            "key": 1,
+            "op": "lookup",
+            "val": 0
+          },
+          {
+            "found": true,
+            "key": 3,
+            "op": "lookup",
+            "val": 31
+          },
+          {
+            "found": true,
+            "key": 10,
+            "op": "lookup",
+            "val": 1000
+          }
+        ]
+      }
+    },
+    {
+      "name": "trace_clean_direct_bypass_high_density",
+      "op": "run_trace",
+      "input": {
+        "child_count": 328,
+        "initial_base": [
+          {
+            "key": 1,
+            "val": 1
+          }
+        ],
+        "max_keys_per_page": 24,
+        "steps": [
+          {
+            "entries": [
+              {
+                "key": 1,
+                "val": 11
+              },
+              {
+                "key": 2,
+                "val": 22
+              },
+              {
+                "key": 3,
+                "val": 33
+              }
+            ],
+            "op": "apply_batch",
+            "touched_children": 1
+          },
+          {
+            "key": 1,
+            "op": "lookup"
+          },
+          {
+            "key": 3,
+            "op": "lookup"
+          }
+        ]
+      },
+      "expected": {
+        "final_dirty": false,
+        "final_run0_keys": 0,
+        "final_run1_keys": 0,
+        "final_run2_keys": 0,
+        "final_run3_keys": 0,
+        "steps": [
+          {
+            "action": "clean_bypass",
+            "dirty": false,
+            "op": "apply_batch",
+            "run0_keys": 0,
+            "run1_keys": 0,
+            "run2_keys": 0,
+            "run3_keys": 0,
+            "total_keys": 0
+          },
+          {
+            "found": true,
+            "key": 1,
+            "op": "lookup",
+            "val": 11
+          },
+          {
+            "found": true,
+            "key": 3,
+            "op": "lookup",
+            "val": 33
+          }
+        ]
+      }
+    },
+    {
+      "name": "trace_ineligible_batch_forces_synchronous_drain",
+      "op": "run_trace",
+      "input": {
+        "child_count": 328,
+        "initial_base": [
+          {
+            "key": 1,
+            "val": 10
+          },
+          {
+            "key": 2,
+            "val": 20
+          }
+        ],
+        "max_keys_per_page": 24,
+        "steps": [
+          {
+            "entries": [
+              {
+                "key": 1,
+                "val": 11
+              }
+            ],
+            "op": "apply_batch",
+            "touched_children": 1
+          },
+          {
+            "eligible": false,
+            "entries": [
+              {
+                "del": true,
+                "key": 2
+              },
+              {
+                "key": 3,
+                "val": 33
+              }
+            ],
+            "op": "apply_batch",
+            "touched_children": 2
+          },
+          {
+            "key": 1,
+            "op": "lookup"
+          },
+          {
+            "key": 2,
+            "op": "lookup"
+          },
+          {
+            "key": 3,
+            "op": "lookup"
+          }
+        ]
+      },
+      "expected": {
+        "final_dirty": false,
+        "final_run0_keys": 0,
+        "final_run1_keys": 0,
+        "final_run2_keys": 0,
+        "final_run3_keys": 0,
+        "steps": [
+          {
+            "action": "minor_append_1",
+            "dirty": true,
+            "op": "apply_batch",
+            "run0_keys": 0,
+            "run1_keys": 1,
+            "run2_keys": 0,
+            "run3_keys": 0,
+            "total_keys": 1
+          },
+          {
+            "action": "drained",
+            "dirty": false,
+            "op": "apply_batch",
+            "run0_keys": 0,
+            "run1_keys": 0,
+            "run2_keys": 0,
+            "run3_keys": 0,
+            "total_keys": 0
+          },
+          {
+            "found": true,
+            "key": 1,
+            "op": "lookup",
+            "val": 11
+          },
+          {
+            "found": false,
+            "key": 2,
+            "op": "lookup",
+            "val": 0
+          },
+          {
+            "found": true,
+            "key": 3,
+            "op": "lookup",
+            "val": 33
+          }
+        ]
+      }
+    },
+    {
+      "name": "trace_tombstone_resurrection_across_runs",
+      "op": "run_trace",
+      "input": {
+        "child_count": 328,
+        "initial_base": [
+          {
+            "key": 7,
+            "val": 700
+          }
+        ],
+        "max_keys_per_page": 24,
+        "steps": [
+          {
+            "entries": [
+              {
+                "del": true,
+                "key": 7
+              }
+            ],
+            "op": "apply_batch",
+            "touched_children": 1
+          },
+          {
+            "key": 7,
+            "op": "lookup"
+          },
+          {
+            "entries": [
+              {
+                "key": 7,
+                "val": 777
+              }
+            ],
+            "op": "apply_batch",
+            "touched_children": 1
+          },
+          {
+            "key": 7,
+            "op": "lookup"
+          },
+          {
+            "op": "drain"
+          },
+          {
+            "key": 7,
+            "op": "lookup"
+          }
+        ]
+      },
+      "expected": {
+        "final_dirty": false,
+        "final_run0_keys": 0,
+        "final_run1_keys": 0,
+        "final_run2_keys": 0,
+        "final_run3_keys": 0,
+        "steps": [
+          {
+            "action": "minor_append_1",
+            "dirty": true,
+            "op": "apply_batch",
+            "run0_keys": 0,
+            "run1_keys": 1,
+            "run2_keys": 0,
+            "run3_keys": 0,
+            "total_keys": 1
+          },
+          {
+            "found": false,
+            "key": 7,
+            "op": "lookup",
+            "val": 0
+          },
+          {
+            "action": "minor_append_2",
+            "dirty": true,
+            "op": "apply_batch",
+            "run0_keys": 0,
+            "run1_keys": 1,
+            "run2_keys": 1,
+            "run3_keys": 0,
+            "total_keys": 2
+          },
+          {
+            "found": true,
+            "key": 7,
+            "op": "lookup",
+            "val": 777
+          },
+          {
+            "action": "drained",
+            "dirty": false,
+            "op": "drain",
+            "run0_keys": 0,
+            "run1_keys": 0,
+            "run2_keys": 0,
+            "run3_keys": 0,
+            "total_keys": 0
+          },
+          {
+            "found": true,
+            "key": 7,
+            "op": "lookup",
+            "val": 777
+          }
+        ]
+      }
+    },
+    {
+      "name": "find_child_range_overlapping_multi_page_single_child",
+      "op": "find_child_range",
+      "input": {
+        "child_idx": 3,
+        "descs": [
+          {
+            "first_child": 0,
+            "last_child": 3
+          },
+          {
+            "first_child": 3,
+            "last_child": 3
+          },
+          {
+            "first_child": 3,
+            "last_child": 7
+          },
+          {
+            "first_child": 8,
+            "last_child": 12
+          }
+        ]
+      },
+      "expected": {
+        "hi": 3,
+        "lo": 0,
+        "monotonic": true
+      }
+    },
+    {
+      "name": "find_child_range_gap_returns_empty",
+      "op": "find_child_range",
+      "input": {
+        "child_idx": 4,
+        "descs": [
+          {
+            "first_child": 0,
+            "last_child": 2
+          },
+          {
+            "first_child": 5,
+            "last_child": 9
+          }
+        ]
+      },
+      "expected": {
+        "hi": 1,
+        "lo": 1,
+        "monotonic": true
+      }
+    },
+    {
+      "name": "find_child_range_empty_run",
+      "op": "find_child_range",
+      "input": {
+        "child_idx": 0,
+        "descs": []
+      },
+      "expected": {
+        "hi": 0,
+        "lo": 0,
+        "monotonic": true
+      }
+    },
+    {
+      "name": "reachability_meta_bloom_and_all_four_runs",
+      "op": "check_reachability",
+      "input": {
+        "base_file_ids": [
+          1,
+          1,
+          2
+        ],
+        "bloom_page_id": 501,
+        "meta_page_id": 500,
+        "run0_descs": [
+          {
+            "file_id": 10,
+            "first_child": 0,
+            "last_child": 1
+          }
+        ],
+        "run1_descs": [
+          {
+            "file_id": 11,
+            "first_child": 0,
+            "last_child": 0
+          }
+        ],
+        "run2_descs": [
+          {
+            "file_id": 12,
+            "first_child": 1,
+            "last_child": 2
+          }
+        ],
+        "run3_descs": [
+          {
+            "file_id": 13,
+            "first_child": 2,
+            "last_child": 2
+          }
+        ]
+      },
+      "expected": {
+        "file_ids": [
+          1,
+          2,
+          10,
+          11,
+          12,
+          13
+        ],
+        "index_pages": [
+          500,
+          501
+        ]
+      }
+    }
+  ]
+}

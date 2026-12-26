@@ -9,7 +9,15 @@ The runtime consists of:
 - B+Tree index in `index.db` (mmap pager, copy-on-write commits).
 - Value log (`value_vlog/value-l*.log`) for out-of-line large values.
 - Optional split leaf log (`leaf_vlog/value-l*.log`) for outer leaf
-  generations.
+  generations. In split `leaf_vlog` mode (unless `Options.DisableTwigLog` is
+  set), height-1 inline-only leaf-parent ("twig") nodes use an adaptive
+  $\lambda$-gated 1-level Twig-Log delta overlay: sparse batches append sorted
+  4 KiB delta leaf pages to `leaf_vlog` tracked by a paired 2-page
+  `[TwigMeta, TwigBloom]` sidecar in `index.db` (`run[3] > run[2] > run[1] >
+  run[0] > base`, bounded at `132 / 16 / 16 / 16` descriptors and
+  `max(1600, 8 * childCount)` keys, with a bounded pinned `TwigMetaCache`
+  preloaded on reopen), while dense batches (`lambda >= 3`) bypass directly to
+  base leaves and `CompactStorage` pre-seals and drains dirty twigs cleanly.
 - Commit log / journal (`wal/commit-l*.log`) for cached-mode replay;
   future user-command WAL frames extend this same segment family.
 - Value-log dictionaries and template definitions persisted inside

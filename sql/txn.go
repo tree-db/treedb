@@ -3377,8 +3377,96 @@ func encodeRowSchemaValuesForTxPooled(schema *collections.RowSchema, rows [][]co
 }
 
 // sqlReadCommittedDeltaRebaseBatchHits counts multi-row READ COMMITTED UPDATE
-// statements staged via Transaction.StageReadCommittedRebaseBatchReadOnly.
+// statements staged via Transaction.StageReadCommittedRebaseBatchIndexed.
 var sqlReadCommittedDeltaRebaseBatchHits atomic.Int64
+
+// Test/diagnostic counters for commit-time RowFieldProjector reuse/refresh/cleanup
+// in sqlRCRebaseBatchState.
+var (
+	sqlRCCommitRebaseProjectorOpens     atomic.Int64
+	sqlRCCommitRebaseProjectorReuses    atomic.Int64
+	sqlRCCommitRebaseProjectorRefreshes atomic.Int64
+	sqlRCCommitRebaseProjectorCloses    atomic.Int64
+)
+
+const (
+	sqlPatchDocSlabChunkBytes     = 64 << 10 // 64 KiB staging chunks
+	sqlPatchDocSlabDirectMinBytes = 8 << 10  // docs > 8 KiB allocate directly
+	sqlUpdateCurBufMaxRetainBytes = 1 << 20  // 1 MiB max retained GetInto scratch
+)
+
+// sqlPatchDocSlab packs patched or original document bytes across multi-row
+// DML statements into 64 KiB chunks with 3-index slicing (chunk[start:end:end])
+// so downstream appends can never overwrite adjacent rows. Documents larger
+// than 8 KiB allocate directly without disturbing the active chunk.
+type sqlPatchDocSlab struct {
+	chunk []byte
+	off   int
+}
+
+func (s *sqlPatchDocSlab) reset() {
+	if s == nil {
+		return
+	}
+	s.chunk = nil
+	s.off = 0
+}
+
+func (s *sqlPatchDocSlab) reserveDst(currentLen int) []byte {
+	if s == nil || currentLen > sqlPatchDocSlabDirectMinBytes {
+		return nil
+	}
+	minNeed := currentLen
+	if minNeed < 1 {
+		minNeed = 1
+	}
+	if s.chunk == nil || len(s.chunk)-s.off < minNeed {
+		s.chunk = make([]byte, sqlPatchDocSlabChunkBytes)
+		s.off = 0
+	}
+	return s.chunk[s.off:s.off:len(s.chunk)]
+}
+
+func (s *sqlPatchDocSlab) finish(dst, reencoded []byte) []byte {
+	if s == nil || dst == nil || len(reencoded) == 0 {
+		return reencoded
+	}
+	if s.chunk != nil && s.off < len(s.chunk) && len(reencoded) <= len(s.chunk)-s.off && &reencoded[0] == &s.chunk[s.off] {
+		start := s.off
+		end := start + len(reencoded)
+		s.off = end
+		return s.chunk[start:end:end]
+	}
+	// PatchTemplateV1DocumentInto overflowed the remaining chunk capacity and
+	// allocated a fresh backing slice: return that owned slice directly and
+	// advance to a fresh 64 KiB chunk on the next row.
+	s.chunk = nil
+	s.off = 0
+	return reencoded
+}
+
+func (s *sqlPatchDocSlab) copy(src []byte) []byte {
+	if len(src) == 0 {
+		if src == nil {
+			return nil
+		}
+		return []byte{}
+	}
+	if s == nil || len(src) > sqlPatchDocSlabDirectMinBytes {
+		cp := make([]byte, len(src))
+		copy(cp, src)
+		return cp
+	}
+	if s.chunk == nil || len(s.chunk)-s.off < len(src) {
+		s.chunk = make([]byte, sqlPatchDocSlabChunkBytes)
+		s.off = 0
+	}
+	start := s.off
+	end := start + len(src)
+	s.off = end
+	copy(s.chunk[start:end], src)
+	return s.chunk[start:end:end]
+}
 
 type sqlRCRebaseBatchState struct {
 	rebaseCtx       context.Context
@@ -3395,6 +3483,11 @@ type sqlRCRebaseBatchState struct {
 	hasDomainInc    bool
 	hasNarrowIntInc bool
 	hasChecks       bool
+	incPaths        []string
+
+	stagePatchSlab  sqlPatchDocSlab
+	commitProj      *collections.RowFieldProjector
+	commitPatchSlab sqlPatchDocSlab
 }
 
 func (s *sqlRCRebaseBatchState) apply(
@@ -3406,7 +3499,24 @@ func (s *sqlRCRebaseBatchState) apply(
 	activeProj *collections.RowFieldProjector,
 	activeProjPaths []string,
 ) ([]byte, bool, error) {
-	repl, patchedJSON, chg, pErr := patchDocBytesWithGeneratedColsMatProj(s.rebaseCtx, s.mgr, s.col, s.schema, s.tableName, id, s.format, docBytes, nil, false, rowOps, activeMat, activeProj, activeProjPaths)
+	return s.applyInto(id, rowOps, rowNarrow, docBytes, activeMat, activeProj, activeProjPaths, nil)
+}
+
+func (s *sqlRCRebaseBatchState) applyInto(
+	id []byte,
+	rowOps []compiledUpdateOp,
+	rowNarrow bool,
+	docBytes []byte,
+	activeMat *collections.StoredDocumentJSONMaterializer,
+	activeProj *collections.RowFieldProjector,
+	activeProjPaths []string,
+	patchSlab *sqlPatchDocSlab,
+) ([]byte, bool, error) {
+	var dst []byte
+	if patchSlab != nil && s.format == collections.DocumentFormatTemplateV1 && s.col != nil {
+		dst = patchSlab.reserveDst(len(docBytes))
+	}
+	repl, patchedJSON, chg, pErr := patchDocBytesWithGeneratedColsMatProjInto(dst, s.rebaseCtx, s.mgr, s.col, s.schema, s.tableName, id, s.format, docBytes, nil, false, rowOps, activeMat, activeProj, activeProjPaths)
 	if pErr != nil {
 		var se *SQLStateError
 		if !errors.As(pErr, &se) && (errors.Is(pErr, collections.ErrBSONIncOverflow) || strings.Contains(strings.ToLower(pErr.Error()), "overflow")) {
@@ -3416,6 +3526,9 @@ func (s *sqlRCRebaseBatchState) apply(
 	}
 	if !chg {
 		return nil, false, nil
+	}
+	if dst != nil {
+		repl = patchSlab.finish(dst, repl)
 	}
 	if s.hasDomainInc {
 		if dErr := validateDomainIncOpsOnTxDoc(s.rebaseCtx, s.mgr, s.col, s.schema, s.tableName, id, s.format, repl, patchedJSON, rowOps); dErr != nil {
@@ -3455,7 +3568,58 @@ func (s *sqlRCRebaseBatchState) applyCommitRebase(idx int, docBytes []byte) ([]b
 		rowOps = s.perRow[idx]
 	}
 	rowNarrow := s.hasNarrowIntInc && (s.single != nil || opsHaveNarrowSignedIntInc(rowOps))
-	return s.apply(id, rowOps, rowNarrow, docBytes, activeMat, nil, nil)
+
+	var (
+		activeProj      *collections.RowFieldProjector
+		activeProjPaths []string
+	)
+	if s.format == collections.DocumentFormatTemplateV1 && s.col != nil && len(s.incPaths) > 0 && hasIncOp(rowOps) {
+		if s.commitProj == nil {
+			p, pErr := s.col.NewRowFieldProjector(s.incPaths, collections.RowFieldProjectorOptions{})
+			if pErr != nil {
+				return nil, false, pErr
+			}
+			s.commitProj = p
+			sqlRCCommitRebaseProjectorOpens.Add(1)
+		} else {
+			sqlRCCommitRebaseProjectorReuses.Add(1)
+		}
+		activeProj = s.commitProj
+		activeProjPaths = s.incPaths
+	}
+
+	repl, chg, err := s.applyInto(id, rowOps, rowNarrow, docBytes, activeMat, activeProj, activeProjPaths, &s.commitPatchSlab)
+	if err != nil && activeProj != nil && isTemplateV1NotFoundError(err) {
+		_ = s.commitProj.Close()
+		s.commitProj = nil
+		sqlRCCommitRebaseProjectorCloses.Add(1)
+		p, pErr := s.col.NewRowFieldProjector(s.incPaths, collections.RowFieldProjectorOptions{})
+		if pErr != nil {
+			return nil, false, pErr
+		}
+		s.commitProj = p
+		sqlRCCommitRebaseProjectorOpens.Add(1)
+		sqlRCCommitRebaseProjectorRefreshes.Add(1)
+		if !s.ownStmtMat {
+			if refreshedMat := lookupCachedTxMaterializer(s.tx, s.col); refreshedMat != nil {
+				activeMat = refreshedMat
+			}
+		}
+		return s.applyInto(id, rowOps, rowNarrow, docBytes, activeMat, s.commitProj, s.incPaths, &s.commitPatchSlab)
+	}
+	return repl, chg, err
+}
+
+func (s *sqlRCRebaseBatchState) closeCommitResources() {
+	if s == nil {
+		return
+	}
+	if s.commitProj != nil {
+		_ = s.commitProj.Close()
+		s.commitProj = nil
+		sqlRCCommitRebaseProjectorCloses.Add(1)
+	}
+	s.commitPatchSlab.reset()
 }
 
 func execUpdateInTx(
@@ -3645,12 +3809,9 @@ func execUpdateInTx(
 					hasDomainInc:    hasDomainInc,
 					hasNarrowIntInc: hasNarrowIntInc,
 					hasChecks:       hasChecks,
+					incPaths:        incPaths,
 				}
-				var stagedTbl map[string][]byte
-				if format == collections.DocumentFormatTemplateV1 && *stagedTemplateJSON != nil {
-					stagedTbl = (*stagedTemplateJSON)[stmt.Table]
-				}
-				matched, sErr := tx.StageReadCommittedRebaseBatchReadOnly(
+				matched, sErr := tx.StageReadCommittedRebaseBatchIndexed(
 					stmt.Table,
 					targetIDs,
 					func(i int, docBytes []byte) ([]byte, bool, error) {
@@ -3671,22 +3832,19 @@ func execUpdateInTx(
 							rowOps = perRow[i]
 						}
 						rowNarrow := hasNarrowIntInc && (single != nil || opsHaveNarrowSignedIntInc(rowOps))
-						repl, chg, err := batchState.apply(id, rowOps, rowNarrow, docBytes, stmtMat, stmtProj, incPaths)
+						repl, chg, err := batchState.applyInto(id, rowOps, rowNarrow, docBytes, stmtMat, stmtProj, incPaths, &batchState.stagePatchSlab)
 						if err != nil {
 							return nil, false, err
 						}
-						if chg && stagedTbl != nil {
-							delete(stagedTbl, string(id))
+						if chg && format == collections.DocumentFormatTemplateV1 && *stagedTemplateJSON != nil {
+							deleteStagedTemplateJSON(*stagedTemplateJSON, stmt.Table, id)
 						}
 						return repl, chg, nil
 					},
-					func(i int) collections.TxnReadCommittedRebaseFunc {
-						idx := i
-						return func(docBytes []byte) ([]byte, bool, error) {
-							return batchState.applyCommitRebase(idx, docBytes)
-						}
-					},
+					batchState.applyCommitRebase,
+					batchState.closeCommitResources,
 				)
+				batchState.stagePatchSlab.reset()
 				if sErr != nil {
 					return sErr
 				}
@@ -4049,7 +4207,12 @@ func execUpdateInTx(
 		changed     bool
 	}
 	pending := make([]pendingTxUpdate, 0, len(ids))
+	needOriginal := hasConstraints || touchesPK || len(ids) > 1
+	usePatchSlab := format == collections.DocumentFormatTemplateV1 && col != nil && len(ids) > 1
 	var (
+		curBuf         []byte
+		origSlab       sqlPatchDocSlab
+		patchSlab      sqlPatchDocSlab
 		mat            *collections.StoredDocumentJSONMaterializer
 		ownMat         bool
 		seenMatReplace uint64
@@ -4101,9 +4264,14 @@ func execUpdateInTx(
 		if err := ctx.Err(); err != nil {
 			return 0, err
 		}
-		cur, found, err := tx.GetInto(stmt.Table, id, nil)
+		cur, found, err := tx.GetInto(stmt.Table, id, curBuf[:0])
 		if err != nil {
 			return 0, err
+		}
+		if cap(cur) <= sqlUpdateCurBufMaxRetainBytes {
+			curBuf = cur[:0]
+		} else {
+			curBuf = nil
 		}
 		if !found {
 			continue
@@ -4129,9 +4297,16 @@ func execUpdateInTx(
 			}
 		}
 		stagedRaw, hasStagedRaw := lookupStagedTemplateJSON(*stagedTemplateJSON, stmt.Table, id)
-		repl, patchedJSON, changed, err := patchDocBytesWithGeneratedColsMatProj(ctx, mgr, col, meta.Options.RowSchema, stmt.Table, id, format, cur, stagedRaw, hasStagedRaw, rowOps, mat, stmtProj, stmtIncPaths)
+		var patchDst []byte
+		if usePatchSlab {
+			patchDst = patchSlab.reserveDst(len(cur))
+		}
+		repl, patchedJSON, changed, err := patchDocBytesWithGeneratedColsMatProjInto(patchDst, ctx, mgr, col, meta.Options.RowSchema, stmt.Table, id, format, cur, stagedRaw, hasStagedRaw, rowOps, mat, stmtProj, stmtIncPaths)
 		if err != nil {
 			return 0, err
+		}
+		if changed && patchDst != nil {
+			repl = patchSlab.finish(patchDst, repl)
 		}
 		if changed {
 			if err := validateDomainIncOpsOnTxDoc(ctx, mgr, col, meta.Options.RowSchema, stmt.Table, id, format, repl, patchedJSON, rowOps); err != nil {
@@ -4161,10 +4336,18 @@ func execUpdateInTx(
 				return 0, err
 			}
 		}
+		var original []byte
+		if needOriginal && (changed || hasConstraints) {
+			if len(ids) > 1 {
+				original = origSlab.copy(cur)
+			} else {
+				original = append([]byte(nil), cur...)
+			}
+		}
 		pending = append(pending, pendingTxUpdate{
 			id:          id,
 			newID:       newID,
-			original:    cur,
+			original:    original,
 			replacement: repl,
 			prevRawJSON: stagedRaw,
 			hadPrevRaw:  hasStagedRaw,
@@ -4410,6 +4593,21 @@ func patchDocBytesForTxWithMatProj(
 	proj *collections.RowFieldProjector,
 	projPaths []string,
 ) ([]byte, []byte, bool, error) {
+	return patchDocBytesForTxWithMatProjInto(nil, col, format, current, stagedRawJSON, hasStagedRawJSON, ops, mat, proj, projPaths)
+}
+
+func patchDocBytesForTxWithMatProjInto(
+	dst []byte,
+	col *collections.Collection,
+	format collections.DocumentFormat,
+	current []byte,
+	stagedRawJSON []byte,
+	hasStagedRawJSON bool,
+	ops []compiledUpdateOp,
+	mat *collections.StoredDocumentJSONMaterializer,
+	proj *collections.RowFieldProjector,
+	projPaths []string,
+) ([]byte, []byte, bool, error) {
 	switch format {
 	case collections.DocumentFormatBSON:
 		b, chg, err := patchBSONDocument(current, ops)
@@ -4464,7 +4662,7 @@ func patchDocBytesForTxWithMatProj(
 			}
 			defer func() { _ = mat.Close() }()
 		}
-		reencoded, changed, err := mat.PatchTemplateV1Document(current, patches)
+		reencoded, changed, err := mat.PatchTemplateV1DocumentInto(dst, current, patches)
 		if err != nil && callerProvidedMat && col != nil && isTemplateV1NotFoundError(err) {
 			// A newly learned template ID (e.g. inserted or refreshed after the
 			// cached tx materializer capture) is not visible in the older
@@ -4478,7 +4676,7 @@ func patchDocBytesForTxWithMatProj(
 			if !cached {
 				defer func() { _ = retryMat.Close() }()
 			}
-			reencoded, changed, err = retryMat.PatchTemplateV1Document(current, patches)
+			reencoded, changed, err = retryMat.PatchTemplateV1DocumentInto(dst, current, patches)
 			if err != nil && cached && isTemplateV1NotFoundError(err) {
 				freshMat, freshCached, fErr2 := replaceOrReuseRegisteredTxMaterializer(col, retryMat)
 				if fErr2 != nil {
@@ -4487,7 +4685,7 @@ func patchDocBytesForTxWithMatProj(
 				if !freshCached {
 					defer func() { _ = freshMat.Close() }()
 				}
-				reencoded, changed, err = freshMat.PatchTemplateV1Document(current, patches)
+				reencoded, changed, err = freshMat.PatchTemplateV1DocumentInto(dst, current, patches)
 			}
 		}
 		if err != nil || !changed {

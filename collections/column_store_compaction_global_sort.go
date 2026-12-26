@@ -3707,17 +3707,67 @@ func shrinkGlobalSortSpillBatchCount(curCount int, payloadLen, maxFramePayload i
 	return next
 }
 
-func nextGlobalSortSpillBatchCount(prevBatch, emittedCount, remaining int, payloadLen, maxFramePayload int64) int {
-	if remaining <= 0 {
-		return 0
+func initialGlobalSortSpillBatchCount(totalRows int, fixedDictBytes, rowBytes, maxFramePayload int64) int {
+	if totalRows <= 1 {
+		return totalRows
 	}
-	nextBatch := prevBatch
+	if maxFramePayload <= 0 {
+		return totalRows
+	}
+	totalEst := fixedDictBytes + rowBytes
+	if totalEst <= maxFramePayload {
+		return totalRows
+	}
+	if fixedDictBytes > 0 && fixedDictBytes < maxFramePayload && rowBytes > 0 {
+		return shrinkGlobalSortSpillBatchCount(totalRows, rowBytes, maxFramePayload-fixedDictBytes)
+	}
+	return shrinkGlobalSortSpillBatchCount(totalRows, totalEst, maxFramePayload)
+}
+
+type globalSortSpillBatchSizer struct {
+	batchRows         int
+	lastOverflowCount int
+	prevCount         int
+	prevPayload       int64
+}
+
+func (s *globalSortSpillBatchSizer) onOverflow(curCount int, payloadLen, maxFramePayload int64) int {
+	if s.lastOverflowCount == 0 || curCount < s.lastOverflowCount {
+		s.lastOverflowCount = curCount
+	}
+	return shrinkGlobalSortSpillBatchCount(curCount, payloadLen, maxFramePayload)
+}
+
+func (s *globalSortSpillBatchSizer) onEmit(emittedCount, remaining int, payloadLen, maxFramePayload int64, didShrink bool) {
+	if remaining <= 0 {
+		s.batchRows = 0
+		return
+	}
+	// A single row exceeding maxFramePayload is an outlier whose size does not
+	// characterize subsequent rows: clear the ceiling/history and probe again.
+	if emittedCount == 1 && payloadLen > maxFramePayload {
+		s.lastOverflowCount = 0
+		s.prevCount = 0
+		s.prevPayload = 0
+		nextBatch := 2
+		if nextBatch > remaining {
+			nextBatch = remaining
+		}
+		s.batchRows = nextBatch
+		return
+	}
+
+	nextBatch := s.batchRows
 	if emittedCount < nextBatch {
 		nextBatch = emittedCount
 	}
+
 	if payloadLen <= 0 {
+		s.lastOverflowCount = 0
 		nextBatch = remaining
-	} else if payloadLen < maxFramePayload/2 && emittedCount < remaining {
+	} else if payloadLen < maxFramePayload/2 {
+		// Plenty of headroom: clear stale overflow ceiling and grow.
+		s.lastOverflowCount = 0
 		grown := emittedCount * 2
 		if grown < emittedCount+1 {
 			grown = emittedCount + 1
@@ -3734,14 +3784,55 @@ func nextGlobalSortSpillBatchCount(prevBatch, emittedCount, remaining int, paylo
 		if grown > nextBatch {
 			nextBatch = grown
 		}
+	} else if !didShrink && payloadLen < maxFramePayload && emittedCount < remaining && s.lastOverflowCount == 0 {
+		// Payload is in [maxFramePayload/2, maxFramePayload) without an observed
+		// overflow ceiling (e.g. a shared dictionary dominates a small initial
+		// batch while marginal per-row bytes are tiny). Grow geometrically and,
+		// once two points are observed, jump using the marginal bytes/row slope.
+		grown := emittedCount * 2
+		if grown < emittedCount+1 {
+			grown = emittedCount + 1
+		}
+		if s.prevCount > 0 && emittedCount > s.prevCount {
+			deltaRows := int64(emittedCount - s.prevCount)
+			deltaBytes := payloadLen - s.prevPayload
+			headroom := maxFramePayload - payloadLen
+			if deltaBytes <= 0 {
+				grown = remaining
+			} else if headroom > 0 {
+				var extra int
+				if deltaRows <= math.MaxInt64/headroom {
+					extra = int((headroom * deltaRows) / deltaBytes)
+				} else {
+					extra = int(float64(headroom) * (float64(deltaRows) / float64(deltaBytes)))
+				}
+				// Target 80% of remaining headroom to converge quickly without
+				// overshooting on the very next frame.
+				extra = (extra * 4) / 5
+				if cand := emittedCount + extra; cand > grown {
+					grown = cand
+				}
+			}
+		}
+		if grown > nextBatch {
+			nextBatch = grown
+		}
 	}
+
+	if didShrink && s.lastOverflowCount > 1 && nextBatch >= s.lastOverflowCount {
+		nextBatch = s.lastOverflowCount - 1
+	}
+
+	s.prevCount = emittedCount
+	s.prevPayload = payloadLen
+
 	if nextBatch < 1 {
 		nextBatch = 1
 	}
 	if nextBatch > remaining {
 		nextBatch = remaining
 	}
-	return nextBatch
+	s.batchRows = nextBatch
 }
 
 func writeGlobalSortSpillFrame(bw *bufio.Writer, raw []byte, _ *[]byte) error {
@@ -4687,6 +4778,96 @@ func encodeCompactBucketSpillChunk(dst []byte, bucket *compactSortBucket, order 
 	return dst
 }
 
+func estimateCompactBucketSpillBytes(
+	bucket *compactSortBucket,
+	order []uint32,
+	encodeScratch *globalSortSpillEncodeScratch,
+) (fixedDictBytes, rowBytes int64) {
+	n := int64(len(order))
+	if n == 0 || bucket == nil {
+		return 0, 4
+	}
+	if encodeScratch == nil {
+		encodeScratch = &globalSortSpillEncodeScratch{}
+	}
+	rowBytes = 4
+	for _, r := range order {
+		idLen := int64(len(bucket.idAt(int(r))))
+		if idLen < 0x80 {
+			rowBytes += 1 + idLen
+		} else {
+			rowBytes += binary.MaxVarintLen64 + idLen
+		}
+	}
+	for ci := range bucket.cols {
+		col := &bucket.cols[ci]
+		switch col.spec.ValueType {
+		case ColumnStoreValueInt64, ColumnStoreValueUint64, ColumnStoreValueDouble:
+			rowBytes += 1 + n*8
+			if col.flags != nil {
+				rowBytes += n
+			}
+		case ColumnStoreValueInt32, ColumnStoreValueUint32, ColumnStoreValueFloat32:
+			rowBytes += 1 + n*4
+			if col.flags != nil {
+				rowBytes += n
+			}
+		case ColumnStoreValueInt16, ColumnStoreValueUint16:
+			rowBytes += 1 + n*2
+			if col.flags != nil {
+				rowBytes += n
+			}
+		case ColumnStoreValueInt8, ColumnStoreValueUint8, ColumnStoreValueBool:
+			rowBytes += 1 + n
+			if col.flags != nil {
+				rowBytes += n
+			}
+		case ColumnStoreValueString:
+			dictLen := col.strDict.count()
+			epoch := encodeScratch.nextRemapEpoch(dictLen)
+			codeRemapGen := encodeScratch.codeRemapGen
+			srcCodes := col.codes
+			srcFlags := col.flags
+			uniqueCount := 0
+			for _, r := range order {
+				if srcFlags != nil && srcFlags[r] != compactFlagPresent {
+					continue
+				}
+				sc := srcCodes[r]
+				if int(sc) < dictLen && codeRemapGen[sc] != epoch {
+					codeRemapGen[sc] = epoch
+					uniqueCount++
+					sLen := int64(len(col.strDict.bytesAt(sc)))
+					if sLen < 0x80 {
+						fixedDictBytes += 1 + sLen
+					} else {
+						fixedDictBytes += binary.MaxVarintLen64 + sLen
+					}
+				}
+			}
+			codeWidth := int64(1)
+			if uniqueCount > 0x4000 {
+				codeWidth = 5
+			} else if uniqueCount > 0x80 {
+				codeWidth = 2
+			}
+			if srcFlags != nil {
+				codeWidth++
+			}
+			rowBytes += 5 + n*codeWidth
+		default:
+			if len(col.fallback) > 0 {
+				for _, r := range order {
+					rowBytes += estimateColumnDeclaredValueBytes(col.fallback[r])
+				}
+			} else {
+				rowBytes += 1 + n*16
+			}
+		}
+	}
+	return fixedDictBytes, rowBytes
+}
+
 func writeCompactBucketSpillFrames(
 	bw *bufio.Writer,
 	rawBuf []byte,
@@ -4702,38 +4883,34 @@ func writeCompactBucketSpillFrames(
 	if maxFramePayload <= 0 || maxFramePayload > globalSortSpillMaxFramePayloadBytes {
 		maxFramePayload = globalSortSpillMaxFramePayloadBytes
 	}
-	batchRows := len(order)
+	if encodeScratch == nil {
+		encodeScratch = &globalSortSpillEncodeScratch{}
+	}
+	sizer := globalSortSpillBatchSizer{batchRows: len(order)}
 	if bucket != nil && bucket.rows > 0 && len(order) > 1 {
 		if bucketEst := bucket.estimatedBytes(); bucketEst > maxFramePayload {
-			subEst := bucketEst
-			if len(order) < bucket.rows {
-				if bucketEst <= math.MaxInt64/int64(len(order)) {
-					subEst = (bucketEst * int64(len(order))) / int64(bucket.rows)
-				} else {
-					subEst = int64(float64(bucketEst) * (float64(len(order)) / float64(bucket.rows)))
-				}
-			}
-			if subEst > maxFramePayload {
-				batchRows = shrinkGlobalSortSpillBatchCount(len(order), subEst, maxFramePayload)
-			}
+			fixedDictBytes, rowBytes := estimateCompactBucketSpillBytes(bucket, order, encodeScratch)
+			sizer.batchRows = initialGlobalSortSpillBatchCount(len(order), fixedDictBytes, rowBytes, maxFramePayload)
 		}
 	}
 
 	framesWritten := 0
 	for start := 0; start < len(order); {
 		remaining := len(order) - start
-		subCount := batchRows
+		subCount := sizer.batchRows
 		if subCount > remaining {
 			subCount = remaining
 		}
 		if subCount < 1 {
 			subCount = 1
 		}
+		didShrink := false
 		for {
 			rawBuf = encodeCompactBucketSpillChunk(rawBuf, bucket, order[start:start+subCount], encodeScratch)
 			payloadLen := int64(len(rawBuf))
 			if payloadLen > maxFramePayload && subCount > 1 {
-				subCount = shrinkGlobalSortSpillBatchCount(subCount, payloadLen, maxFramePayload)
+				didShrink = true
+				subCount = sizer.onOverflow(subCount, payloadLen, maxFramePayload)
 				continue
 			}
 			if err := writeGlobalSortSpillFrame(bw, rawBuf, compBuf); err != nil {
@@ -4741,7 +4918,7 @@ func writeCompactBucketSpillFrames(
 			}
 			framesWritten++
 			start += subCount
-			batchRows = nextGlobalSortSpillBatchCount(batchRows, subCount, len(order)-start, payloadLen, maxFramePayload)
+			sizer.onEmit(subCount, len(order)-start, payloadLen, maxFramePayload, didShrink)
 			break
 		}
 	}
@@ -8642,18 +8819,182 @@ func estimateGlobalSortScatterBucketSpillBytes(
 	refs []spillRowRef,
 	partEstBytes int64,
 	maxFramePayload int64,
-) int64 {
+	encodeScratch *globalSortSpillEncodeScratch,
+) (fixedDictBytes, rowBytes int64) {
 	est := int64(estimateGlobalSortSpillChunkBytes(cols, partIDs, len(refs)))
 	if est < 0 {
-		return maxFramePayload + 1
+		return 0, maxFramePayload + 1
 	}
 	if est > maxFramePayload || partEstBytes <= maxFramePayload {
-		return est
+		return 0, est
 	}
-	if refsEst := estimateGlobalSortRefsReserveBytes(cols, partIDs, rowAssetVals, colRoutes, partBuf, refs); refsEst > est {
-		est = refsEst
+	if encodeScratch == nil {
+		encodeScratch = &globalSortSpillEncodeScratch{}
 	}
-	return est
+
+	n := int64(len(refs))
+	rowBytes = 4
+	if partIDs != nil {
+		if partIDs.isDenseRange {
+			rowBytes += n * 9
+		} else if partIDs.fixedWidth > 0 {
+			w := int64(partIDs.fixedWidth)
+			if w < 0x80 {
+				rowBytes += n * (1 + w)
+			} else {
+				rowBytes += n * (binary.MaxVarintLen64 + w)
+			}
+		} else {
+			offsets := partIDs.offsets
+			for _, ref := range refs {
+				idLen := int64(offsets[ref.physRow+1] - offsets[ref.physRow])
+				if idLen < 0x80 {
+					rowBytes += 1 + idLen
+				} else {
+					rowBytes += binary.MaxVarintLen64 + idLen
+				}
+			}
+		}
+	}
+
+	var dv columnDeclaredValue
+	for ci := range cols {
+		vt := cols[ci].ValueType
+		route := colRoutes[ci]
+		switch vt {
+		case ColumnStoreValueInt64, ColumnStoreValueUint64, ColumnStoreValueDouble:
+			rowBytes += 1 + n*8
+			if cols[ci].Nullable {
+				rowBytes += n
+			}
+		case ColumnStoreValueInt32, ColumnStoreValueUint32, ColumnStoreValueFloat32:
+			rowBytes += 1 + n*4
+			if cols[ci].Nullable {
+				rowBytes += n
+			}
+		case ColumnStoreValueInt16, ColumnStoreValueUint16:
+			rowBytes += 1 + n*2
+			if cols[ci].Nullable {
+				rowBytes += n
+			}
+		case ColumnStoreValueInt8, ColumnStoreValueUint8, ColumnStoreValueBool:
+			rowBytes += 1 + n
+			if cols[ci].Nullable {
+				rowBytes += n
+			}
+		case ColumnStoreValueString:
+			// Match encodeGlobalSortSpillChunkAt: each unique dictionary string is
+			// written once per spill frame, plus a compact per-row code (+ optional
+			// null/missing flag byte).
+			fastDictCounted := false
+			if route.isTyped && partBuf != nil && route.srcIdx < len(partBuf.columns) {
+				tc := &partBuf.columns[route.srcIdx]
+				if len(tc.dictByCode) > 0 && (tc.kind == gsPartColString || (tc.kind == gsPartColNullableScalar && tc.scalarType == typedColumnCompactScalarString)) {
+					fastDictCounted = true
+					dictLen := len(tc.dictByCode)
+					epoch := encodeScratch.nextRemapEpoch(dictLen)
+					codeRemapGen := encodeScratch.codeRemapGen
+					srcDict := tc.dictByCode
+					srcVals := tc.i64
+					srcNulls := tc.nulls
+					srcDefaults := tc.defaults
+					nullable := tc.kind == gsPartColNullableScalar
+					uniqueCount := 0
+					for _, ref := range refs {
+						pr := ref.partRow
+						if nullable && (srcNulls[pr] || srcDefaults[pr]) {
+							continue
+						}
+						if sc := srcVals[pr]; uint64(sc) < uint64(dictLen) {
+							if codeRemapGen[sc] != epoch {
+								codeRemapGen[sc] = epoch
+								uniqueCount++
+								sLen := int64(len(srcDict[sc]))
+								if sLen < 0x80 {
+									fixedDictBytes += 1 + sLen
+								} else {
+									fixedDictBytes += binary.MaxVarintLen64 + sLen
+								}
+							}
+						}
+					}
+					codeWidth := int64(1)
+					if uniqueCount > 0x4000 {
+						codeWidth = 5
+					} else if uniqueCount > 0x80 {
+						codeWidth = 2
+					}
+					if nullable {
+						codeWidth++
+					}
+					rowBytes += 5 + n*codeWidth
+				}
+			}
+			if !fastDictCounted {
+				encodeScratch.resetLocalDictMap()
+				localDictMap := encodeScratch.localDictMap
+				allPresent := true
+				uniqueCount := 0
+				for _, ref := range refs {
+					if route.isTyped && partBuf != nil && route.srcIdx < len(partBuf.columns) {
+						if err := partBuf.writeValueAt(route.srcIdx, int(ref.partRow), &dv); err != nil {
+							continue
+						}
+					} else if !route.isTyped && len(rowAssetVals) > 0 {
+						dv = rowAssetVals[ref.physRow][route.srcIdx]
+					} else {
+						dv = columnDeclaredValue{}
+					}
+					if !dv.Present || dv.Null {
+						allPresent = false
+						continue
+					}
+					if _, ok := localDictMap[dv.String]; !ok {
+						localDictMap[dv.String] = uint32(uniqueCount)
+						uniqueCount++
+						sLen := int64(len(dv.String))
+						if sLen < 0x80 {
+							fixedDictBytes += 1 + sLen
+						} else {
+							fixedDictBytes += binary.MaxVarintLen64 + sLen
+						}
+					}
+				}
+				codeWidth := int64(1)
+				if uniqueCount > 0x4000 {
+					codeWidth = 5
+				} else if uniqueCount > 0x80 {
+					codeWidth = 2
+				}
+				if !allPresent {
+					codeWidth++
+				}
+				rowBytes += 5 + n*codeWidth
+			}
+		default:
+			if !route.isTyped && len(rowAssetVals) > 0 {
+				for _, ref := range refs {
+					rowBytes += estimateColumnDeclaredValueBytes(rowAssetVals[ref.physRow][route.srcIdx])
+				}
+			} else if route.isTyped && partBuf != nil && route.srcIdx < len(partBuf.columns) {
+				tc := &partBuf.columns[route.srcIdx]
+				if len(tc.fallbackVals) > 0 {
+					for _, ref := range refs {
+						if int(ref.partRow) < len(tc.fallbackVals) {
+							rowBytes += estimateColumnDeclaredValueBytes(tc.fallbackVals[ref.partRow])
+						} else {
+							rowBytes += 16
+						}
+					}
+				} else {
+					rowBytes += 1 + n*16
+				}
+			} else {
+				rowBytes += 1 + n*16
+			}
+		}
+	}
+	return fixedDictBytes, rowBytes
 }
 
 func writeGlobalSortScatterBucketSpillChunks(
@@ -8675,24 +9016,26 @@ func writeGlobalSortScatterBucketSpillChunks(
 	if maxFramePayload <= 0 || maxFramePayload > globalSortSpillMaxFramePayloadBytes {
 		maxFramePayload = globalSortSpillMaxFramePayloadBytes
 	}
-	batchRows := len(refs)
+	if encodeScratch == nil {
+		encodeScratch = &globalSortSpillEncodeScratch{}
+	}
+	sizer := globalSortSpillBatchSizer{batchRows: len(refs)}
 	if len(refs) > 1 {
-		estBytes := estimateGlobalSortScatterBucketSpillBytes(cols, colRoutes, partIDs, rowAssetVals, partBuf, refs, partEstBytes, maxFramePayload)
-		if estBytes > maxFramePayload {
-			batchRows = shrinkGlobalSortSpillBatchCount(len(refs), estBytes, maxFramePayload)
-		}
+		fixedDictBytes, rowBytes := estimateGlobalSortScatterBucketSpillBytes(cols, colRoutes, partIDs, rowAssetVals, partBuf, refs, partEstBytes, maxFramePayload, encodeScratch)
+		sizer.batchRows = initialGlobalSortSpillBatchCount(len(refs), fixedDictBytes, rowBytes, maxFramePayload)
 	}
 
 	chunksWritten := 0
 	for start := 0; start < len(refs); {
 		remaining := len(refs) - start
-		subCount := batchRows
+		subCount := sizer.batchRows
 		if subCount > remaining {
 			subCount = remaining
 		}
 		if subCount < 1 {
 			subCount = 1
 		}
+		didShrink := false
 		for {
 			subRefs := refs[start : start+subCount]
 			var err error
@@ -8703,7 +9046,8 @@ func writeGlobalSortScatterBucketSpillChunks(
 			rawPayload := chunkRaw[4:]
 			payloadLen := int64(len(rawPayload))
 			if payloadLen > maxFramePayload && subCount > 1 {
-				subCount = shrinkGlobalSortSpillBatchCount(subCount, payloadLen, maxFramePayload)
+				didShrink = true
+				subCount = sizer.onOverflow(subCount, payloadLen, maxFramePayload)
 				continue
 			}
 			hdrVal, err := encodeGlobalSortSpillFrameHeader(payloadLen, false)
@@ -8717,7 +9061,7 @@ func writeGlobalSortScatterBucketSpillChunks(
 			}
 			chunksWritten++
 			start += subCount
-			batchRows = nextGlobalSortSpillBatchCount(batchRows, subCount, len(refs)-start, payloadLen, maxFramePayload)
+			sizer.onEmit(subCount, len(refs)-start, payloadLen, maxFramePayload, didShrink)
 			break
 		}
 	}

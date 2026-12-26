@@ -531,6 +531,162 @@ func (tdb *DB) registerPublicCommandWALCollectedWithSpareGateMode(bytes int, pre
 	return publication, nil
 }
 
+func (tdb *DB) unlockPublicCommandWALNativeWaveGates() {
+	tdb.commandWALPublicPublishMu.Unlock()
+	tdb.commandWALPublicOperationGate.RUnlock()
+}
+
+// registerPublicCommandWALNativeWave registers a multi-member native flat-combining
+// wave under ONE commandWALPublicOperationGate.RLock() -> ONE
+// commandWALPublicPublishMu.Lock() hold, deduplicating barrierSpare (passing at
+// most one spare to group.pendingBarrier and cleanly cancelling all surplus
+// spares) and returning unlock to release both gates strictly in LIFO order
+// after sharedGuard releases and atomic cut installation completes.
+func (tdb *DB) registerPublicCommandWALNativeWave(
+	comps []*nativePublicCommandWALCompletion,
+	members []backenddb.NativeCommandWALWaveMember,
+) (assignedCount int, unlock func(), err error) {
+	cancelRemainingSpares := func() error {
+		var cerr error
+		for i := range members {
+			if members[i].Spare.Valid() {
+				s := members[i].Spare
+				members[i].Spare = rootpublication.AcceptedTicket{}
+				cerr = errors.Join(cerr, s.CancelAccepted())
+			}
+		}
+		return cerr
+	}
+	if tdb == nil || !tdb.commandWALCached || tdb.backend == nil || len(members) == 0 || len(comps) != len(members) {
+		return 0, nil, errors.Join(ErrClosed, cancelRemainingSpares())
+	}
+
+	tdb.commandWALPublicOperationGate.RLock()
+	tdb.commandWALPublicPublishMu.Lock()
+	returned := false
+	defer func() {
+		if !returned {
+			tdb.commandWALPublicPublishMu.Unlock()
+			tdb.commandWALPublicOperationGate.RUnlock()
+		}
+	}()
+	unlockFn := tdb.unlockPublicCommandWALNativeWaveGates
+
+	anyDurable := false
+	for _, mc := range comps {
+		if mc.durable {
+			anyDurable = true
+			break
+		}
+	}
+
+	group := &tdb.commandWALGroupCommit
+	group.mu.Lock()
+	needsBarrier := anyDurable && !group.pendingBarrier.Valid() && tdb.cached != nil && tdb.cached.COWMode()
+	terminalErr := group.terminalErr
+	group.mu.Unlock()
+
+	if anyDurable && terminalErr != nil {
+		err = errors.Join(terminalErr, cancelRemainingSpares())
+		returned = true
+		return 0, unlockFn, err
+	}
+
+	var barrier rootpublication.AcceptedTicket
+	if needsBarrier {
+		for i, mc := range comps {
+			if mc.durable && members[i].Spare.Valid() {
+				barrier = members[i].Spare
+				members[i].Spare = rootpublication.AcceptedTicket{}
+				break
+			}
+		}
+		if !barrier.Valid() {
+			var prefix *rootpublication.Coordinator
+			var reserveErr error
+			prefix, _, reserveErr = tdb.backend.PrivateCOWAcceptedPrefix(tdb.txnOwner)
+			if reserveErr == nil {
+				barrier, reserveErr = prefix.ReserveAccepted(false)
+			}
+			if reserveErr != nil {
+				if reserveErr == rootpublication.ErrAcceptedCapacity {
+					reserveErr = memtable.ErrCOWCapacity
+				}
+				err = errors.Join(reserveErr, cancelRemainingSpares())
+				returned = true
+				return 0, unlockFn, err
+			}
+		}
+	}
+	if cancelErr := cancelRemainingSpares(); cancelErr != nil {
+		if barrier.Valid() {
+			cancelErr = errors.Join(cancelErr, barrier.CancelAccepted())
+			barrier = rootpublication.AcceptedTicket{}
+		}
+		returned = true
+		return 0, unlockFn, cancelErr
+	}
+	defer func() {
+		if barrier.Valid() {
+			if cancelErr := barrier.CancelAccepted(); cancelErr != nil {
+				err = errors.Join(err, cancelErr)
+			}
+			barrier = rootpublication.AcceptedTicket{}
+		}
+	}()
+
+	for i := range members {
+		mc := comps[i]
+		mc.registered = true
+		lsn, appendErr := members[i].AppendFrame(false)
+		if lsn != 0 {
+			tdb.recordPublicCommandWALPendingLSN(lsn)
+		}
+		if appendErr != nil {
+			mc.registration.assignedLSN = lsn
+			mc.withdrawIntent()
+			if lsn != 0 {
+				assignedCount = i + 1
+			}
+			returned = true
+			return assignedCount, unlockFn, appendErr
+		}
+		if lsn == 0 {
+			mc.withdrawIntent()
+			returned = true
+			return assignedCount, unlockFn, backenddb.ErrCommandWALRejected
+		}
+		var memberBarrier rootpublication.AcceptedTicket
+		if mc.durable && barrier.Valid() {
+			memberBarrier = barrier
+		}
+		ticket, leader, regErr := group.registerCollected(mc.bytes, mc.durable, false, false, true, memberBarrier)
+		if regErr != nil {
+			mc.registration.assignedLSN = lsn
+			mc.withdrawIntent()
+			assignedCount = i + 1
+			returned = true
+			return assignedCount, unlockFn, regErr
+		}
+		if memberBarrier.Valid() {
+			barrier = rootpublication.AcceptedTicket{}
+		}
+		mc.registration = publicCommandWALRegistration{
+			publicCommandWALPublication: publicCommandWALPublication{ticket: ticket},
+			assignedLSN:                 lsn,
+			leader:                      leader,
+			awaiting:                    true,
+			observeWait:                 true,
+			durable:                     mc.durable,
+			alreadyInstalled:            true,
+		}
+		mc.withdrawIntent()
+		assignedCount = i + 1
+	}
+	returned = true
+	return assignedCount, unlockFn, nil
+}
+
 func (tdb *DB) awaitPublicCommandWAL(publication publicCommandWALRegistration, groupCommitWait *time.Duration, groupWaitObserved *bool) (publicCommandWALPublication, error) {
 	if !publication.awaiting {
 		return publication.publicCommandWALPublication, nil

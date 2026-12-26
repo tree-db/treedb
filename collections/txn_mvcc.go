@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"unsafe"
 
 	"treedb.dev/engine/batch"
 	backenddb "treedb.dev/engine/db"
@@ -336,6 +337,8 @@ type txnCommitShardTable struct {
 	shards                  [txnKeyVerShards]txnKeyVerShard
 	dirtyMask               atomic.Uint64
 	nativeSeqFence          sync.RWMutex
+	nativeSeqFenceLockFn    func()
+	nativeSeqFenceUnlockFn  func()
 	colVerMu                sync.Mutex
 	colVerDirty             atomic.Bool
 	inFlightCols            map[string]int
@@ -757,14 +760,21 @@ func (m *CollectionManager) closeTxnRowLocks() {
 	}
 }
 
+func newTxnCommitShardTable() *txnCommitShardTable {
+	cs := &txnCommitShardTable{}
+	cs.nativeSeqFenceLockFn = cs.nativeSeqFence.Lock
+	cs.nativeSeqFenceUnlockFn = cs.nativeSeqFence.Unlock
+	return cs
+}
+
 func getTxnCommitState(m *CollectionManager) *txnCommitShardTable {
 	if m == nil {
-		return &txnCommitShardTable{}
+		return newTxnCommitShardTable()
 	}
 	if cs := m.txnCommitShards.Load(); cs != nil {
 		return cs
 	}
-	cs := &txnCommitShardTable{}
+	cs := newTxnCommitShardTable()
 	if m.txnCommitShards.CompareAndSwap(nil, cs) {
 		return cs
 	}
@@ -8969,6 +8979,10 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 			}
 			unlockSeqFence()
 		}
+		ntx.logicalInstallFenceKey = uintptr(unsafe.Pointer(cs))
+		ntx.acquireLogicalInstallFence = cs.nativeSeqFenceLockFn
+		ntx.releaseLogicalInstallFence = cs.nativeSeqFenceUnlockFn
+		ntx.bumpLogicalInstallSeq = ntx.afterLogicalInstall
 		ntx.afterCommitNativeFallback = func(installed bool) {
 			if installed {
 				logicalInstalled = true

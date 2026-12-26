@@ -120,6 +120,10 @@ type NativeJSONTxn struct {
 	failure                    error
 	beforeLogicalInstall       func()
 	afterLogicalInstall        func(installed bool)
+	logicalInstallFenceKey     uintptr
+	acquireLogicalInstallFence func()
+	bumpLogicalInstallSeq      func(installed bool)
+	releaseLogicalInstallFence func()
 	afterCommitNativeFallback  func(logicalInstalled bool)
 }
 
@@ -1188,6 +1192,53 @@ type nativeJSONLogicalGroup struct {
 	participants              []*backenddb.CommandWALIntent
 }
 
+var _ backenddb.NativePrimaryBatchCombinable = (*nativeJSONLogicalGroup)(nil)
+
+func (p *nativeJSONLogicalGroup) CanCombineNativePrimaryBatch() bool {
+	if p == nil || p.raw || p.count <= 0 || p.count > nativeMultiPrimaryFastMax || p.custody == nil || p.reimported != nil || len(p.participants) != 0 {
+		return false
+	}
+	for i := 0; i < p.count; i++ {
+		g := &p.bindings[i]
+		if g.plan == nil || len(g.plan.additional) != 0 || g.plan.typed != nil || g.plan.prebuiltPrimary != nil || len(g.plan.mutations) == 0 {
+			return false
+		}
+	}
+	return true
+}
+
+func (p *nativeJSONLogicalGroup) InspectNativePrimaryBatch(latest backenddb.NativeSemanticState, visit func(incarnation uint64, key []byte) bool) bool {
+	if !p.CanCombineNativePrimaryBatch() {
+		return false
+	}
+	base, ok := latest.(*nativeEngineVersion)
+	if !ok || base == nil || base.inventory != nil {
+		return false
+	}
+	for i := 0; i < p.count; i++ {
+		g := &p.bindings[i]
+		c, cok := base.collections.Get(g.incarnation)
+		named, nok := base.names.Get(g.name)
+		if !cok || !nok || named.incarnation != g.incarnation || c == nil {
+			return false
+		}
+		for j := range g.plan.mutations {
+			if !visit(g.incarnation, g.plan.mutations[j].Key) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func (p *nativeJSONLogicalGroup) PrepareCombinedNativePrimaryBatch(latest backenddb.NativeSemanticState, exact *backenddb.Snapshot, plans []backenddb.NativePrimaryBatchCombinable) (backenddb.NativeFinalizedPublication, error) {
+	return prepareCombinedNativePrimaryUpdates(latest, exact, plans)
+}
+
+func (p *nativeJSONLogicalGroup) AdoptCombinedNativePrimaryBatch(state backenddb.NativeSemanticState, plans []backenddb.NativePrimaryBatchCombinable) {
+	adoptCombinedNativePrimaryUpdates(state, plans)
+}
+
 func (p *nativeJSONLogicalGroup) PrepareNativePublication(latest backenddb.NativeSemanticState, exact *backenddb.Snapshot) (backenddb.NativeFinalizedPublication, error) {
 	custody := p.custody
 	if p.returnCustodyOnInstall {
@@ -1466,6 +1517,14 @@ func (t *NativeJSONTxn) commitNativePlanWithJournal(sealed bool, apply *nativeCo
 	t.beforeLogicalInstall = nil
 	afterLogical := t.afterLogicalInstall
 	t.afterLogicalInstall = nil
+	fenceKey := t.logicalInstallFenceKey
+	t.logicalInstallFenceKey = 0
+	acquireFence := t.acquireLogicalInstallFence
+	t.acquireLogicalInstallFence = nil
+	bumpSeq := t.bumpLogicalInstallSeq
+	t.bumpLogicalInstallSeq = nil
+	releaseFence := t.releaseLogicalInstallFence
+	t.releaseLogicalInstallFence = nil
 	afterCommitFallback := t.afterCommitNativeFallback
 	t.afterCommitNativeFallback = nil
 	releaseAfterCommit := func() {
@@ -1819,6 +1878,12 @@ func (t *NativeJSONTxn) commitNativePlanWithJournal(sealed bool, apply *nativeCo
 	}
 	if afterLogical != nil {
 		native.AfterLogicalInstall = afterLogical
+	}
+	if fenceKey != 0 {
+		native.LogicalInstallFenceKey = fenceKey
+		native.AcquireLogicalInstallFence = acquireFence
+		native.BumpLogicalInstallSeq = bumpSeq
+		native.ReleaseLogicalInstallFence = releaseFence
 	}
 	t.custody = nil
 	committing = native
@@ -2244,6 +2309,10 @@ func (t *NativeJSONTxn) closeLocked() (error, []*memtable.COWExternalLease, *mem
 	t.beforeDurableWaitInstalled = false
 	t.beforeLogicalInstall = nil
 	t.afterLogicalInstall = nil
+	t.logicalInstallFenceKey = 0
+	t.acquireLogicalInstallFence = nil
+	t.bumpLogicalInstallSeq = nil
+	t.releaseLogicalInstallFence = nil
 	t.afterCommitNativeFallback = nil
 	t.precomputedPayloadCRC = 0
 	t.hasPrecomputedPayloadCRC = false

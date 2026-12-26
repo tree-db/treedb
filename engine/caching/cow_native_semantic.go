@@ -191,6 +191,7 @@ type cowNativeOwner struct {
 	sealTarget       rootpublication.PhysicalSealTarget
 	sealReceipt      *backenddb.NativeSealReceipt
 	barrierSpareSlot *rootpublication.AcceptedTicket
+	commandWALReq    *cowNativeCommandWALRequest
 }
 
 // The generic callback cannot carry containing-owner refunds safely. The
@@ -236,7 +237,7 @@ func (o *cowNativeOwner) detachAcceptedCleanup() (*cowCache, *rootpublication.Se
 		panic("native custody transferred before private aliases detached")
 	}
 	cache, custody, seal := o.cache, o.custody, o.sealReceipt
-	o.cache, o.custody, o.sealReceipt, o.sealTarget, o.barrierSpareSlot = nil, nil, nil, nil, nil
+	o.cache, o.custody, o.sealReceipt, o.sealTarget, o.barrierSpareSlot, o.commandWALReq = nil, nil, nil, nil, nil, nil
 	var record *rootpublication.SemanticCleanup
 	if custody != nil {
 		record = custody.ReleaseNativeCustody()
@@ -297,10 +298,14 @@ func (b *Batch) releaseNativePublication() error {
 	}
 	b.cowState.native = nil
 	cache, opening, native := owner.cache, owner.opening, owner.plan
-	owner.opening, owner.plan = nil, nil
+	owner.opening, owner.plan, owner.commandWALReq = nil, nil, nil
 	if native != nil {
 		native.BeforeLogicalInstall = nil
 		native.AfterLogicalInstall = nil
+		native.LogicalInstallFenceKey = 0
+		native.AcquireLogicalInstallFence = nil
+		native.BumpLogicalInstallSeq = nil
+		native.ReleaseLogicalInstallFence = nil
 		native.BeforeDurableWait = nil
 	}
 	if native != nil && native.State != nil {
@@ -359,7 +364,7 @@ func (b *Batch) parkAssignedNative(p *cowBatchPreparation, err error) (*cowNativ
 		b.db.cow.wakeSemanticCleanup()
 	}
 	opening := owner.opening
-	owner.opening, owner.plan = nil, nil
+	owner.opening, owner.plan, owner.commandWALReq = nil, nil, nil
 	if p != nil {
 		if p.mutation.Valid() {
 			p.mutation.Cancel()
@@ -592,7 +597,7 @@ func (db *DB) writeNativePublication(b *Batch, native *backenddb.NativePreparedP
 	native.ReturnCustodyOnInstall = returnCustodyOnInstall && bridge == nil && !effectiveDurable && intent.IsNewNativeBSONUpdate() &&
 		native.Reprepare != nil && native.Finalizer == nil && native.Resources == nil && native.ObserveAssigned == nil &&
 		!native.RequireInlineCompositeRaw && len(b.entries) == 0
-	charge := memtable.COWAllocationCharge(uint64(unsafe.Sizeof(cowNativeCommandWALRequest{}))) + 3*memtable.COWAllocationCharge(uint64(unsafe.Sizeof([2]uintptr{})))
+	charge := memtable.COWAllocationCharge(uint64(unsafe.Sizeof(cowNativeCommandWALRequest{}))) + 4*memtable.COWAllocationCharge(uint64(unsafe.Sizeof([2]uintptr{})))
 	if bridge != nil {
 		charge += memtable.COWAllocationCharge(bridge.NativeCommandWALCompletionBytes())
 	}
@@ -622,12 +627,15 @@ func (db *DB) writeNativePublication(b *Batch, native *backenddb.NativePreparedP
 		}
 	}
 	defer func() {
+		if b.cowState != nil && b.cowState.native != nil {
+			b.cowState.native.commandWALReq = nil
+		}
 		cancelUnconsumedSpare()
 		if r.completion != nil {
 			r.completion.ReleaseNativeCommandWAL()
 		}
-		regFn, appFn := r.registerFn, r.appendFn
-		*r = cowNativeCommandWALRequest{registerFn: regFn, appendFn: appFn}
+		regFn, appFn, waveAppFn := r.registerFn, r.appendFn, r.waveAppendFn
+		*r = cowNativeCommandWALRequest{registerFn: regFn, appendFn: appFn, waveAppendFn: waveAppFn}
 		cowNativeCommandWALRequestPool.Put(r)
 		r = nil
 		completionLease.Close()
@@ -643,8 +651,12 @@ func (db *DB) writeNativePublication(b *Batch, native *backenddb.NativePreparedP
 			}
 		}
 	}
+	b.cowState.native.commandWALReq = r
 	intent.PrecomputePayloadCRC()
 	err = b.WriteAfterCommandWALAppendWithPreparedRevision(effectiveDurable, r.registerFn)
+	if b.cowState != nil && b.cowState.native != nil {
+		b.cowState.native.commandWALReq = nil
+	}
 	cancelUnconsumedSpare()
 	if err == nil && native.BeforeDurableWait != nil {
 		if tk, ok := r.completion.(backenddb.NativeCommandWALTicketProvider); ok {
@@ -693,6 +705,7 @@ type cowNativeCommandWALRequest struct {
 	durable      bool
 	registerFn   func() error
 	appendFn     func(bool) (uint64, error)
+	waveAppendFn func(bool) (uint64, error)
 }
 
 var cowNativeCommandWALRequestPool = sync.Pool{
@@ -700,6 +713,7 @@ var cowNativeCommandWALRequestPool = sync.Pool{
 		r := new(cowNativeCommandWALRequest)
 		r.registerFn = r.register
 		r.appendFn = r.append
+		r.waveAppendFn = r.appendWave
 		return r
 	},
 }
@@ -818,6 +832,47 @@ func (r *cowNativeCommandWALRequest) append(sync bool) (uint64, error) {
 		}
 		cut.next.semanticRootSet = finalized.State
 		native.Projections = finalized.Projections
+	}
+	return lsn, nil
+}
+
+// appendWave appends one primary-only native wave member's canonical CommandWAL
+// frame under the wave's shared staging guard (acquired once on member 0 and
+// reused by members 1..m-1) and binds preassigned custody on its accepted
+// ticket without fsyncing inside writerMu.
+func (r *cowNativeCommandWALRequest) appendWave(capturedDurable bool) (uint64, error) {
+	b, intent, owner := r.batch, r.intent, r.owner
+	g := b.db.cowCombiner.activeGroup
+	if g == nil {
+		return intent.AssignedLSN(), ErrCOWUnsupported
+	}
+	idx := g.waveMemberIdx
+	g.waveMemberIdx++
+	if idx == 0 {
+		g.member0Attempted = true
+	}
+	g.cur = b
+	defer func() { g.cur = nil }()
+	if hook := b.db.cowCombiner.onNativeWaveMidAppendForTest; hook != nil {
+		if err := hook(idx); err != nil {
+			return intent.AssignedLSN(), err
+		}
+	}
+	if err := b.AcquireCOWAppendGuard(owner); err != nil {
+		return intent.AssignedLSN(), err
+	}
+	guard := b.COWAppendGuard()
+	assigned, appendErr := guard.AppendNativeWaveParticipant(intent, r.bridge != nil, capturedDurable)
+	lsn := assigned.Last
+	receiptErr := b.recordCOWAppendRange(owner, assigned, appendErr, false)
+	if appendErr != nil {
+		return lsn, appendErr
+	}
+	if receiptErr != nil {
+		return lsn, receiptErr
+	}
+	if lsn == 0 {
+		return 0, backenddb.ErrCommandWALRejected
 	}
 	return lsn, nil
 }

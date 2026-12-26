@@ -249,6 +249,15 @@ type NativePreparedPublication struct {
 	// any checkpoint or WAL durability wait. The publisher detaches it before
 	// calling and on every exit.
 	AfterLogicalInstall func(installed bool)
+	// LogicalInstallFenceKey, AcquireLogicalInstallFence, BumpLogicalInstallSeq,
+	// and ReleaseLogicalInstallFence provide deduplicated logical-install fencing
+	// for multi-commit native flat-combining waves. When BeforeLogicalInstall or
+	// AfterLogicalInstall is non-nil, all four fields must be populated for a
+	// commit to join a combined wave; otherwise it fails closed to standalone.
+	LogicalInstallFenceKey     uintptr
+	AcquireLogicalInstallFence func()
+	BumpLogicalInstallSeq      func(installed bool)
+	ReleaseLogicalInstallFence func()
 	// BeforeDurableWait runs once synchronously on the publisher goroutine after
 	// logical COW installation and durable WAL registration have succeeded and
 	// writer/publication gates have been released, immediately before awaiting
@@ -273,6 +282,31 @@ type NativePreparedPublication struct {
 // Entries, Effects, Dependencies and original sequence remain unchanged.
 type NativeLogicalPlan interface {
 	PrepareNativePublication(latest NativeSemanticState, exact *Snapshot) (NativeFinalizedPublication, error)
+}
+
+// NativePrimaryBatchCombinable is an optional internal capability implemented
+// ONLY by primary-only native collection mutation plans that can coalesce
+// multiple pairwise-disjoint concurrent commits into a single combined
+// COWRoot/OwnedMap preparation under db.cow.writerMu.
+type NativePrimaryBatchCombinable interface {
+	// CanCombineNativePrimaryBatch performs a fast lock-free eligibility check
+	// before a commit enters the writerMu flat combiner.
+	CanCombineNativePrimaryBatch() bool
+	// InspectNativePrimaryBatch validates bindings against latest and visits
+	// each touched (incarnation, primaryKey) for Step A disjointness/limit
+	// filtering without mutating any plan or custody state.
+	InspectNativePrimaryBatch(latest NativeSemanticState, visit func(incarnation uint64, key []byte) bool) bool
+	// PrepareCombinedNativePrimaryBatch merges plans[0..m-1] (including receiver
+	// as plans[0]) against latest/exact into ONE combined NativeSemanticState
+	// without mutating any member plan's custody so any pre-install failure can
+	// cleanly fall back standalone. Any non-nil State on error is ONE owned
+	// private edge whose Release refunds 100% of COWBudget bytes and refcounts.
+	PrepareCombinedNativePrimaryBatch(latest NativeSemanticState, exact *Snapshot, plans []NativePrimaryBatchCombinable) (NativeFinalizedPublication, error)
+	// AdoptCombinedNativePrimaryBatch infallibly attaches each replacement
+	// collection from state onto the first participating plan's sparse custody
+	// immediately before atomic cut installation. It performs no allocations
+	// and acquires no locks.
+	AdoptCombinedNativePrimaryBatch(state NativeSemanticState, plans []NativePrimaryBatchCombinable)
 }
 
 // NativeConditionalTxn borrows the opening cut of the existing P1 transaction.

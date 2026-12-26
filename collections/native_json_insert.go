@@ -1,9 +1,11 @@
 package collections
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1348,6 +1350,195 @@ func prepareNativeMultiPrimaryUpdates(base *nativeEngineVersion, changes []nativ
 		stagingLeasePtr.Close()
 	}
 	return next, nil
+}
+
+// prepareCombinedNativePrimaryUpdates coalesces 2..K pairwise-disjoint
+// primary-only nativeJSONLogicalGroup plans touching 1..nativeMultiPrimaryFastMax
+// collections into ONE combined nativeEngineVersion without mutating any member
+// plan's sparse custody (so any pre-install failure can fall back standalone
+// cleanly with 100% COWBudget/refcount refund).
+func prepareCombinedNativePrimaryUpdates(
+	latest backenddb.NativeSemanticState,
+	exact *backenddb.Snapshot,
+	plans []backenddb.NativePrimaryBatchCombinable,
+) (backenddb.NativeFinalizedPublication, error) {
+	if exact == nil || len(plans) < 2 {
+		return backenddb.NativeFinalizedPublication{}, backenddb.ErrNativeSemanticUnsupported
+	}
+	base, ok := latest.(*nativeEngineVersion)
+	if !ok || base == nil || base.inventory != nil {
+		return backenddb.NativeFinalizedPublication{}, backenddb.ErrNativeSemanticUnsupported
+	}
+	var (
+		changes          [nativeMultiPrimaryFastMax]nativeJSONPrimaryChange
+		bucketCounts     [nativeMultiPrimaryFastMax]int
+		numCols          int
+		totalMuts        int
+		reportProjection bool
+	)
+	for i := range plans {
+		gPlan, ok := plans[i].(*nativeJSONLogicalGroup)
+		if !ok || !gPlan.CanCombineNativePrimaryBatch() {
+			return backenddb.NativeFinalizedPublication{}, backenddb.ErrNativeSemanticUnsupported
+		}
+		if gPlan.reportProjectedGeneration {
+			reportProjection = true
+		}
+		for bi := 0; bi < gPlan.count; bi++ {
+			b := &gPlan.bindings[bi]
+			c, cok := base.collections.Get(b.incarnation)
+			named, nok := base.names.Get(b.name)
+			if !cok || !nok || named.incarnation != b.incarnation || c == nil {
+				return backenddb.NativeFinalizedPublication{}, backenddb.ErrConcurrentModification
+			}
+			idx := -1
+			for k := 0; k < numCols; k++ {
+				if changes[k].collection.incarnation == c.incarnation {
+					idx = k
+					break
+				}
+			}
+			if idx < 0 {
+				if numCols >= nativeMultiPrimaryFastMax {
+					return backenddb.NativeFinalizedPublication{}, backenddb.ErrNativeSemanticUnsupported
+				}
+				idx = numCols
+				numCols++
+				changes[idx] = nativeJSONPrimaryChange{
+					collection:        c,
+					primaryPolicy:     b.plan.primaryPolicy,
+					knownBrandNewKeys: b.plan.knownBrandNewKeys,
+				}
+			} else {
+				if old, _ := c.domains.Get("primary"); old == nil && changes[idx].primaryPolicy != b.plan.primaryPolicy {
+					return backenddb.NativeFinalizedPublication{}, backenddb.ErrNativeSemanticUnsupported
+				}
+				changes[idx].knownBrandNewKeys = changes[idx].knownBrandNewKeys && b.plan.knownBrandNewKeys
+			}
+			bucketCounts[idx] += len(b.plan.mutations)
+			totalMuts += len(b.plan.mutations)
+		}
+	}
+	if numCols == 0 || totalMuts == 0 {
+		return backenddb.NativeFinalizedPublication{}, backenddb.ErrNativeSemanticUnsupported
+	}
+
+	var stackMuts [64]memtable.COWMutation
+	var allMuts []memtable.COWMutation
+	if totalMuts <= len(stackMuts) {
+		allMuts = stackMuts[:totalMuts]
+	} else {
+		allMuts = make([]memtable.COWMutation, totalMuts)
+	}
+	off := 0
+	for k := 0; k < numCols; k++ {
+		changes[k].entries = allMuts[off : off : off+bucketCounts[k]]
+		off += bucketCounts[k]
+	}
+	for i := range plans {
+		gPlan := plans[i].(*nativeJSONLogicalGroup)
+		for bi := 0; bi < gPlan.count; bi++ {
+			b := &gPlan.bindings[bi]
+			for k := 0; k < numCols; k++ {
+				if changes[k].collection.incarnation == b.incarnation {
+					changes[k].entries = append(changes[k].entries, b.plan.mutations...)
+					break
+				}
+			}
+		}
+	}
+	for k := 0; k < numCols; k++ {
+		entries := changes[k].entries
+		slices.SortFunc(entries, func(a, b memtable.COWMutation) int {
+			return bytes.Compare(a.Key, b.Key)
+		})
+		for j := 1; j < len(entries); j++ {
+			if bytes.Equal(entries[j-1].Key, entries[j].Key) {
+				return backenddb.NativeFinalizedPublication{}, backenddb.ErrConcurrentModification
+			}
+		}
+	}
+
+	var (
+		next *nativeEngineVersion
+		err  error
+	)
+	if numCols == 1 {
+		next, _, err = prepareNativeSinglePrimaryUpdate(
+			base,
+			changes[0].collection,
+			changes[0].entries,
+			changes[0].primaryPolicy,
+			true,
+			reportProjection,
+			changes[0].knownBrandNewKeys,
+			nil,
+		)
+	} else {
+		next, err = prepareNativeMultiPrimaryUpdates(base, changes[:numCols], reportProjection)
+	}
+	if err != nil {
+		return backenddb.NativeFinalizedPublication{State: next}, err
+	}
+	if !next.noPendingTyped {
+		if err = nativeTypedEnsureConstructible(next, exact); err != nil {
+			return backenddb.NativeFinalizedPublication{State: next}, err
+		}
+	}
+	return backenddb.NativeFinalizedPublication{State: next}, nil
+}
+
+// adoptCombinedNativePrimaryUpdates infallibly attaches each replacement
+// collection produced by prepareCombinedNativePrimaryUpdates to the first
+// participating plan's pre-sized sparse custody right before atomic cut swap.
+func adoptCombinedNativePrimaryUpdates(state backenddb.NativeSemanticState, plans []backenddb.NativePrimaryBatchCombinable) {
+	next, ok := state.(*nativeEngineVersion)
+	if !ok || next == nil {
+		panic("collections: invalid combined native state for custody adoption")
+	}
+	var (
+		incs       [nativeMultiPrimaryFastMax]uint64
+		firstOwner [nativeMultiPrimaryFastMax]*nativeJSONLogicalGroup
+		numCols    int
+	)
+	for i := range plans {
+		gPlan := plans[i].(*nativeJSONLogicalGroup)
+		for bi := 0; bi < gPlan.count; bi++ {
+			inc := gPlan.bindings[bi].incarnation
+			seen := false
+			for k := 0; k < numCols; k++ {
+				if incs[k] == inc {
+					seen = true
+					break
+				}
+			}
+			if !seen {
+				incs[numCols] = inc
+				firstOwner[numCols] = gPlan
+				numCols++
+			}
+		}
+	}
+	for k := 0; k < numCols; k++ {
+		var replacement *nativeCollectionState
+		if next.preparation != nil && k < len(next.preparation.ownedCollections) && next.preparation.ownedCollections[k].incarnation == incs[k] {
+			replacement = next.preparation.ownedCollections[k]
+		} else {
+			replacement, _ = next.collections.Get(incs[k])
+		}
+		if replacement == nil {
+			panic("collections: missing combined replacement collection")
+		}
+		(nativeCollectionLifetime{}).Retain(replacement)
+		firstOwner[k].custody.adoptCollection(replacement)
+	}
+	for i := range plans {
+		gPlan := plans[i].(*nativeJSONLogicalGroup)
+		if gPlan.returnCustodyOnInstall {
+			gPlan.custody = nil
+		}
+		gPlan.prepared = next
+	}
 }
 
 func prepareNativeCollectionChanges(base *nativeEngineVersion, changes []nativeJSONPrimaryChange, named []nativeNamedCollectionChange, reportProjection bool) (*nativeEngineVersion, error) {

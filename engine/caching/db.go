@@ -39146,6 +39146,9 @@ func (db *DB) Stats() map[string]string {
 		stats["treedb.cache.cow.combiner_groups"] = strconv.FormatUint(db.cowCombiner.groups.Load(), 10)
 		stats["treedb.cache.cow.combiner_coalesced_commits"] = strconv.FormatUint(db.cowCombiner.coalescedCommits.Load(), 10)
 		stats["treedb.cache.cow.combiner_fallbacks"] = strconv.FormatUint(db.cowCombiner.fallbacks.Load(), 10)
+		stats["treedb.cache.cow.native_combiner_groups"] = strconv.FormatUint(db.cowCombiner.nativeGroups.Load(), 10)
+		stats["treedb.cache.cow.native_combiner_coalesced_commits"] = strconv.FormatUint(db.cowCombiner.nativeCoalescedCommits.Load(), 10)
+		stats["treedb.cache.cow.native_combiner_fallbacks"] = strconv.FormatUint(db.cowCombiner.nativeFallbacks.Load(), 10)
 	}
 	backendVlogMmap := backendVlogMmapStatsSnapshot(stats)
 	stats["treedb.process.identity.wal_dir"] = db.dir
@@ -46164,6 +46167,17 @@ func (b *Batch) writeRegularLocked(syncWrite bool, unlockWriteMu func(), release
 				cowValueLogEnabled,
 				cowEligibleIdxs,
 				&cowPreflight,
+				unlockWriteMu,
+			)
+			if handled {
+				return err
+			}
+			soloCombinerLeader = soloLeader
+			writerMuHeld = held
+		} else if nativeReq, ok := b.eligibleForCOWFlatCombinerNative(syncWrite); ok {
+			handled, soloLeader, held, err := b.tryCOWFlatCombinerNative(
+				nativeReq,
+				syncWrite,
 				unlockWriteMu,
 			)
 			if handled {

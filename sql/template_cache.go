@@ -524,8 +524,8 @@ func normalizeSimpleSQLTemplate(sqlStr string, tplBuf []byte, paramsBuf []ParamV
 			prevTok = autoParamPrevAllowLiteral
 			i++
 		case '#':
-			if i+1 < n && sqlStr[i+1] == '>' {
-				// JSON path operator `#>` / `#>>`.
+			if i+1 < n && (sqlStr[i+1] == '>' || sqlStr[i+1] == '-') {
+				// JSON path / delete-path operators `#>`, `#>>`, `#-`.
 				goto bail
 			}
 			prevTok = autoParamPrevAllowLiteral

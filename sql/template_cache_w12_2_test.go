@@ -144,6 +144,14 @@ func TestW12_2_AutoParamEquivalence(t *testing.T) {
 					query.Int64Value(13), query.Int64Value(14), query.Int64Value(15), query.Int64Value(16),
 				},
 			},
+			{
+				name:       "xor_spaced_negative_literal",
+				sql:        "SELECT val FROM items WHERE val # -1 = -101",
+				wantOK:     true,
+				wantTpl:    "SELECT val FROM items WHERE val # $1 = $2",
+				wantParams: []query.Value{query.Int64Value(-1), query.Int64Value(-101)},
+			},
+			{name: "bail_hash_minus_operator", sql: "SELECT val FROM items WHERE val#-1 = -101", wantOK: false},
 			{name: "bail_select_1", sql: "SELECT 1", wantOK: false},
 			{name: "bail_order_by", sql: "SELECT val FROM items WHERE id = 42 ORDER BY 1", wantOK: false},
 			{name: "bail_group_by", sql: "SELECT val FROM items WHERE id = 42 GROUP BY 1", wantOK: false},
@@ -298,6 +306,7 @@ func TestW12_2_AutoParamEquivalence(t *testing.T) {
 			`SELECT id, val FROM w12_items WHERE id = CAST('2' AS INT)`,
 			`SELECT id, val FROM w12_items WHERE id = '2'::int`,
 			`SELECT id, val FROM w12_items WHERE id > 0 ORDER BY 1 LIMIT 2`,
+			`SELECT id, val FROM w12_items WHERE val # -1 = -101`,
 		}
 		for _, q := range parityQueries {
 			c1, r1 := queryOne(q, false)
@@ -305,6 +314,19 @@ func TestW12_2_AutoParamEquivalence(t *testing.T) {
 			if !reflect.DeepEqual(c1, c2) || !reflect.DeepEqual(r1, r2) {
 				t.Fatalf("parity mismatch for %q:\n  auto:     cols=%v rows=%v\n  uncached: cols=%v rows=%v", q, c1, r1, c2, r2)
 			}
+		}
+		// Verify contiguous '#-' is not split into '#' + '-1' (must match ParseUncached error/result verbatim).
+		qHashMinus := `SELECT id, val FROM w12_items WHERE val#-1 = -101`
+		preHM, errHMParse := ParseUncached(qHashMinus)
+		_, errHMAuto := sess.QueryDirect(ctx, qHashMinus, nil, nil, nil, nil)
+		var errHMUncached error
+		if errHMParse != nil {
+			errHMUncached = errHMParse
+		} else {
+			_, errHMUncached = sess.QueryDirect(ctx, qHashMinus, preHM, nil, nil, nil)
+		}
+		if errHMAuto == nil || errHMUncached == nil || errHMAuto.Error() != errHMUncached.Error() {
+			t.Fatalf("hash-minus parity mismatch for %q:\n  auto:     %v\n  uncached: %v", qHashMinus, errHMAuto, errHMUncached)
 		}
 
 		// Transactional SELECT ... FOR UPDATE + UPDATE (binary minus & unary minus) + INSERT + DELETE.

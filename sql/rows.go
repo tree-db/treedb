@@ -5,8 +5,12 @@ import (
 	"encoding/json"
 	"io"
 	"math"
+	"slices"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
+	"unsafe"
 
 	"treedb.dev/collections"
 	"treedb.dev/query"
@@ -68,6 +72,72 @@ func canonicalRowColumnSQLType(col collections.RowColumnDef) string {
 	return ""
 }
 
+const (
+	smallRowSchemaLinearScanLimit = 16
+	selectOutputTypesCacheSize    = 1024 // must be power of 2
+)
+
+type selectOutputTypesCacheEntry struct {
+	sel       *SelectStmt
+	metaPtr   *collections.CollectionMeta
+	fromName  string
+	fromAlias string
+	outCols   []string
+	colTypes  []string
+}
+
+var selectOutputTypesCacheTable [selectOutputTypesCacheSize]atomic.Pointer[selectOutputTypesCacheEntry]
+
+func selectOutputTypesCacheSlot(sel *SelectStmt, metaPtr *collections.CollectionMeta) int {
+	h := uint64(uintptr(unsafe.Pointer(sel))) ^ (uint64(uintptr(unsafe.Pointer(metaPtr))) * 0x9e3779b97f4a7c15)
+	h ^= h >> 16
+	return int(h & (selectOutputTypesCacheSize - 1))
+}
+
+func sqlLowerEqual(a, b string) bool {
+	if len(a) == len(b) {
+		for i := 0; i < len(a); i++ {
+			ca, cb := a[i], b[i]
+			if (ca | cb) >= 0x80 {
+				return strings.ToLower(a) == strings.ToLower(b)
+			}
+			if ca == cb {
+				continue
+			}
+			if ca >= 'A' && ca <= 'Z' {
+				ca += 'a' - 'A'
+			}
+			if cb >= 'A' && cb <= 'Z' {
+				cb += 'a' - 'A'
+			}
+			if ca != cb {
+				return false
+			}
+		}
+		return true
+	}
+	for i := 0; i < len(a); i++ {
+		if a[i] >= 0x80 {
+			return strings.ToLower(a) == strings.ToLower(b)
+		}
+	}
+	for i := 0; i < len(b); i++ {
+		if b[i] >= 0x80 {
+			return strings.ToLower(a) == strings.ToLower(b)
+		}
+	}
+	return false
+}
+
+func lookupSmallRowSchemaSQLType(cols []collections.RowColumnDef, name string) string {
+	for i := len(cols) - 1; i >= 0; i-- {
+		if sqlLowerEqual(cols[i].Name, name) {
+			return canonicalRowColumnSQLType(cols[i])
+		}
+	}
+	return ""
+}
+
 func inferCollectionOutputSQLTypes(col *collections.Collection, cols []string) []string {
 	if col == nil || len(cols) == 0 {
 		return nil
@@ -80,6 +150,21 @@ func inferCollectionOutputSQLTypes(col *collections.Collection, cols []string) [
 	hasCol := meta.Options.ColumnStore != nil && meta.Options.ColumnStore.Enabled && len(meta.Options.ColumnStore.Columns) > 0
 	if !hasRow && !hasCol {
 		return nil
+	}
+	if hasRow && !hasCol && len(meta.Options.RowSchema.Columns) <= smallRowSchemaLinearScanLimit {
+		rowCols := meta.Options.RowSchema.Columns
+		out := make([]string, len(cols))
+		anySet := false
+		for i, name := range cols {
+			if st := lookupSmallRowSchemaSQLType(rowCols, name); st != "" {
+				out[i] = st
+				anySet = true
+			}
+		}
+		if !anySet {
+			return nil
+		}
+		return out
 	}
 	lookup := make(map[string]string, len(cols))
 	if hasRow {
@@ -129,61 +214,54 @@ func inferSelectOutputSQLTypes(col *collections.Collection, sel *SelectStmt, out
 	if metaPtr == nil {
 		return nil
 	}
+	slot := selectOutputTypesCacheSlot(sel, metaPtr)
+	if cached := selectOutputTypesCacheTable[slot].Load(); cached != nil &&
+		cached.sel == sel &&
+		cached.metaPtr == metaPtr &&
+		cached.fromName == sel.From.Name &&
+		cached.fromAlias == sel.From.Alias &&
+		slices.Equal(cached.outCols, outCols) {
+		return cached.colTypes
+	}
+
 	meta := *metaPtr
 	hasRow := meta.Options.RowSchema != nil && len(meta.Options.RowSchema.Columns) > 0
 	hasCol := meta.Options.ColumnStore != nil && meta.Options.ColumnStore.Enabled && len(meta.Options.ColumnStore.Columns) > 0
 	if !hasRow && !hasCol {
+		selectOutputTypesCacheTable[slot].Store(&selectOutputTypesCacheEntry{
+			sel:       sel,
+			metaPtr:   metaPtr,
+			fromName:  sel.From.Name,
+			fromAlias: sel.From.Alias,
+			outCols:   slices.Clone(outCols),
+			colTypes:  nil,
+		})
 		return nil
 	}
-	lookup := make(map[string]string, len(outCols))
-	if hasRow {
-		for _, rc := range meta.Options.RowSchema.Columns {
-			if st := canonicalRowColumnSQLType(rc); st != "" {
-				lookup[strings.ToLower(rc.Name)] = st
-			}
-		}
-	}
-	if hasCol {
-		for _, cs := range meta.Options.ColumnStore.Columns {
-			name := cs.Name
-			if name == "" {
-				name = cs.Path
-			}
-			key := strings.ToLower(name)
-			if lookup[key] != "" {
-				continue
-			}
-			if st, err := typedFieldValueTypeToSQLType(string(cs.ValueType)); err == nil {
-				lookup[key] = st
-			}
-		}
-	}
 
-	primaryLower := strings.ToLower(sel.From.Name)
-	primaryShort := primaryLower
-	if dot := strings.LastIndexByte(primaryShort, '.'); dot >= 0 {
-		primaryShort = primaryShort[dot+1:]
-	}
-	aliasLower := strings.ToLower(sel.From.Alias)
-
-	out := make([]string, len(outCols))
+	var out []string
 	anySet := false
-	outIdx := 0
-	hasTypedStar := hasCol && (meta.Options.Engine == collections.EngineColumn || meta.Options.ColumnStore.OmitPrimaryKeyIndex)
-	for _, item := range sel.Select {
-		if outIdx >= len(outCols) {
-			break
+	if hasRow && !hasCol && len(meta.Options.RowSchema.Columns) <= smallRowSchemaLinearScanLimit {
+		rowCols := meta.Options.RowSchema.Columns
+		primaryShort := sel.From.Name
+		if dot := strings.LastIndexByte(primaryShort, '.'); dot >= 0 {
+			primaryShort = primaryShort[dot+1:]
 		}
-		if item.Star {
-			if isExplicitZeroColumnTable(meta) {
-				continue
+		out = make([]string, len(outCols))
+		outIdx := 0
+		for _, item := range sel.Select {
+			if outIdx >= len(outCols) {
+				break
 			}
-			if hasRow {
-				for _, rc := range meta.Options.RowSchema.Columns {
+			if item.Star {
+				if isExplicitZeroColumnTable(meta) {
+					continue
+				}
+				for _, rc := range rowCols {
 					if outIdx >= len(outCols) {
 						break
 					}
-					if st := lookup[strings.ToLower(rc.Name)]; st != "" {
+					if st := canonicalRowColumnSQLType(rc); st != "" {
 						out[outIdx] = st
 						anySet = true
 					}
@@ -191,67 +269,151 @@ func inferSelectOutputSQLTypes(col *collections.Collection, sel *SelectStmt, out
 				}
 				continue
 			}
-			if hasTypedStar {
-				if meta.Options.DeclaredColumns != nil && len(*meta.Options.DeclaredColumns) > 0 {
-					for _, colName := range *meta.Options.DeclaredColumns {
-						if outIdx >= len(outCols) {
-							break
-						}
-						if st := lookup[strings.ToLower(colName)]; st != "" {
-							out[outIdx] = st
-							anySet = true
-						}
-						outIdx++
-					}
-				} else {
-					for _, cs := range meta.Options.ColumnStore.Columns {
-						if outIdx >= len(outCols) {
-							break
-						}
-						name := cs.Name
-						if name == "" {
-							name = cs.Path
-						}
-						if st := lookup[strings.ToLower(name)]; st != "" {
-							out[outIdx] = st
-							anySet = true
-						}
-						outIdx++
-					}
-				}
-				continue
-			}
-			// Document/hybrid table without RowSchema: compiler expands SELECT * to (_id, _doc).
-			outIdx++ // _id: leave unset so value-kind fallback infers actual type
-			if outIdx < len(outCols) {
-				out[outIdx] = "TEXT" // _doc
-				anySet = true
-				outIdx++
-			}
-			continue
-		}
-		if id, ok := item.Expr.(*IdentExpr); ok && id != nil && len(id.Parts) > 0 {
-			switch len(id.Parts) {
-			case 1:
-				if st := lookup[strings.ToLower(id.Parts[0])]; st != "" {
-					out[outIdx] = st
-					anySet = true
-				}
-			case 2:
-				qual := strings.ToLower(id.Parts[0])
-				if qual == primaryLower || qual == primaryShort || (aliasLower != "" && qual == aliasLower) {
-					if st := lookup[strings.ToLower(id.Parts[1])]; st != "" {
+			if id, ok := item.Expr.(*IdentExpr); ok && id != nil && len(id.Parts) > 0 {
+				switch len(id.Parts) {
+				case 1:
+					if st := lookupSmallRowSchemaSQLType(rowCols, id.Parts[0]); st != "" {
 						out[outIdx] = st
 						anySet = true
 					}
+				case 2:
+					qual := id.Parts[0]
+					if sqlLowerEqual(qual, sel.From.Name) || sqlLowerEqual(qual, primaryShort) || (sel.From.Alias != "" && sqlLowerEqual(qual, sel.From.Alias)) {
+						if st := lookupSmallRowSchemaSQLType(rowCols, id.Parts[1]); st != "" {
+							out[outIdx] = st
+							anySet = true
+						}
+					}
+				}
+			}
+			outIdx++
+		}
+	} else {
+		lookup := make(map[string]string, len(outCols))
+		if hasRow {
+			for _, rc := range meta.Options.RowSchema.Columns {
+				if st := canonicalRowColumnSQLType(rc); st != "" {
+					lookup[strings.ToLower(rc.Name)] = st
 				}
 			}
 		}
-		outIdx++
+		if hasCol {
+			for _, cs := range meta.Options.ColumnStore.Columns {
+				name := cs.Name
+				if name == "" {
+					name = cs.Path
+				}
+				key := strings.ToLower(name)
+				if lookup[key] != "" {
+					continue
+				}
+				if st, err := typedFieldValueTypeToSQLType(string(cs.ValueType)); err == nil {
+					lookup[key] = st
+				}
+			}
+		}
+
+		primaryLower := strings.ToLower(sel.From.Name)
+		primaryShort := primaryLower
+		if dot := strings.LastIndexByte(primaryShort, '.'); dot >= 0 {
+			primaryShort = primaryShort[dot+1:]
+		}
+		aliasLower := strings.ToLower(sel.From.Alias)
+
+		out = make([]string, len(outCols))
+		outIdx := 0
+		hasTypedStar := hasCol && (meta.Options.Engine == collections.EngineColumn || meta.Options.ColumnStore.OmitPrimaryKeyIndex)
+		for _, item := range sel.Select {
+			if outIdx >= len(outCols) {
+				break
+			}
+			if item.Star {
+				if isExplicitZeroColumnTable(meta) {
+					continue
+				}
+				if hasRow {
+					for _, rc := range meta.Options.RowSchema.Columns {
+						if outIdx >= len(outCols) {
+							break
+						}
+						if st := lookup[strings.ToLower(rc.Name)]; st != "" {
+							out[outIdx] = st
+							anySet = true
+						}
+						outIdx++
+					}
+					continue
+				}
+				if hasTypedStar {
+					if meta.Options.DeclaredColumns != nil && len(*meta.Options.DeclaredColumns) > 0 {
+						for _, colName := range *meta.Options.DeclaredColumns {
+							if outIdx >= len(outCols) {
+								break
+							}
+							if st := lookup[strings.ToLower(colName)]; st != "" {
+								out[outIdx] = st
+								anySet = true
+							}
+							outIdx++
+						}
+					} else {
+						for _, cs := range meta.Options.ColumnStore.Columns {
+							if outIdx >= len(outCols) {
+								break
+							}
+							name := cs.Name
+							if name == "" {
+								name = cs.Path
+							}
+							if st := lookup[strings.ToLower(name)]; st != "" {
+								out[outIdx] = st
+								anySet = true
+							}
+							outIdx++
+						}
+					}
+					continue
+				}
+				// Document/hybrid table without RowSchema: compiler expands SELECT * to (_id, _doc).
+				outIdx++ // _id: leave unset so value-kind fallback infers actual type
+				if outIdx < len(outCols) {
+					out[outIdx] = "TEXT" // _doc
+					anySet = true
+					outIdx++
+				}
+				continue
+			}
+			if id, ok := item.Expr.(*IdentExpr); ok && id != nil && len(id.Parts) > 0 {
+				switch len(id.Parts) {
+				case 1:
+					if st := lookup[strings.ToLower(id.Parts[0])]; st != "" {
+						out[outIdx] = st
+						anySet = true
+					}
+				case 2:
+					qual := strings.ToLower(id.Parts[0])
+					if qual == primaryLower || qual == primaryShort || (aliasLower != "" && qual == aliasLower) {
+						if st := lookup[strings.ToLower(id.Parts[1])]; st != "" {
+							out[outIdx] = st
+							anySet = true
+						}
+					}
+				}
+			}
+			outIdx++
+		}
 	}
 	if !anySet {
-		return nil
+		out = nil
 	}
+	selectOutputTypesCacheTable[slot].Store(&selectOutputTypesCacheEntry{
+		sel:       sel,
+		metaPtr:   metaPtr,
+		fromName:  sel.From.Name,
+		fromAlias: sel.From.Alias,
+		outCols:   slices.Clone(outCols),
+		colTypes:  out,
+	})
 	return out
 }
 
@@ -367,21 +529,33 @@ type queryRows struct {
 	mat           *collections.StoredDocumentJSONMaterializer
 	matBuf        []byte
 	releaseValues func()
+	pooled        bool
 }
 
+var queryRowsPool sync.Pool
+
 func newQueryRows(cs *CompiledSelect, res *query.QueryResult) *queryRows {
-	return newQueryRowsWithSelectPooled(cs, nil, res, nil)
+	return newQueryRowsWithSelectPooledEx(cs, nil, res, nil, false)
 }
 
 func newQueryRowsPooled(cs *CompiledSelect, res *query.QueryResult, releaseValues func()) *queryRows {
-	return newQueryRowsWithSelectPooled(cs, nil, res, releaseValues)
+	return newQueryRowsWithSelectPooledEx(cs, nil, res, releaseValues, false)
 }
 
 func newQueryRowsWithSelect(cs *CompiledSelect, sel *SelectStmt, res *query.QueryResult) *queryRows {
-	return newQueryRowsWithSelectPooled(cs, sel, res, nil)
+	return newQueryRowsWithSelectPooledEx(cs, sel, res, nil, false)
 }
 
 func newQueryRowsWithSelectPooled(cs *CompiledSelect, sel *SelectStmt, res *query.QueryResult, releaseValues func()) *queryRows {
+	return newQueryRowsWithSelectPooledEx(cs, sel, res, releaseValues, false)
+}
+
+// newQueryRowsWithSelectPooledEx constructs a *queryRows. poolStruct MUST ONLY
+// be true when the caller owns the returned *queryRows exclusively and
+// guarantees Close() is invoked at most once (e.g., DirectSession / DirectRows).
+// Arbitrary driver.Rows returned to external database/sql callers must keep
+// poolStruct=false so double-Close() can never race with pool reuse.
+func newQueryRowsWithSelectPooledEx(cs *CompiledSelect, sel *SelectStmt, res *query.QueryResult, releaseValues func(), poolStruct bool) *queryRows {
 	cols := cs.Columns
 	if len(cols) == 0 && res != nil {
 		cols = res.Columns
@@ -394,7 +568,16 @@ func newQueryRowsWithSelectPooled(cs *CompiledSelect, sel *SelectStmt, res *quer
 	if cs.PostDistinct {
 		seen = make(map[string]struct{}, len(rows))
 	}
-	return &queryRows{
+	var qr *queryRows
+	if poolStruct {
+		if v := queryRowsPool.Get(); v != nil {
+			qr = v.(*queryRows)
+		}
+	}
+	if qr == nil {
+		qr = &queryRows{}
+	}
+	*qr = queryRows{
 		cols:          cols,
 		colTypes:      inferSelectOutputSQLTypes(cs.Collection, sel, cols),
 		rows:          rows,
@@ -409,7 +592,9 @@ func newQueryRowsWithSelectPooled(cs *CompiledSelect, sel *SelectStmt, res *quer
 		docFormat:     cs.DocFormat,
 		col:           cs.Collection,
 		releaseValues: releaseValues,
+		pooled:        poolStruct,
 	}
+	return qr
 }
 
 func (r *queryRows) Columns() []string {
@@ -465,6 +650,10 @@ func (r *queryRows) Close() error {
 		release := r.releaseValues
 		r.releaseValues = nil
 		release()
+	}
+	if r.pooled {
+		*r = queryRows{}
+		queryRowsPool.Put(r)
 	}
 	return err
 }

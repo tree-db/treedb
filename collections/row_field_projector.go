@@ -2375,12 +2375,74 @@ func parseTemplateV1ExtendedNumericField(field string, raw []byte) (ProjectedSca
 }
 
 // RowSchemaFastProjection is a stateless, goroutine-safe projection over a
-// warm ENGINE = row collection's canonical slotted TD1S records.
+// warm ENGINE = row collection's canonical TD1D (unslotted) and TD1S (slotted)
+// records.
 type RowSchemaFastProjection struct {
 	RowTemplateID uint64
 	FieldCount    int
 	SlotIndices   []int
 	Schema        *RowSchema
+}
+
+// MatchesSchema reports whether p was compiled against a RowSchema matching
+// schema, checking fast pointer equality before falling back to structural
+// equality when a caller holds a separate copy of the same schema.
+func (p *RowSchemaFastProjection) MatchesSchema(schema *RowSchema) bool {
+	if p == nil || p.Schema == nil || schema == nil {
+		return false
+	}
+	return p.Schema == schema || rowSchemaEqual(p.Schema, schema)
+}
+
+func (c *Collection) buildRowSchemaFastProjectionWithSchema(rowTplID uint64, schema *RowSchema, colNames []string, slotBuf []int) (RowSchemaFastProjection, bool) {
+	compiled, err := c.compiledRowSchema()
+	if err != nil || compiled == nil {
+		return RowSchemaFastProjection{}, false
+	}
+	var slots []int
+	if cap(slotBuf) >= len(colNames) {
+		slots = slotBuf[:len(colNames)]
+	} else {
+		slots = make([]int, len(colNames))
+	}
+	for i, name := range colNames {
+		colIdx, ok := compiled.colByName[name]
+		if !ok {
+			return RowSchemaFastProjection{}, false
+		}
+		switch schema.Columns[colIdx].Type {
+		case RowColInt64, RowColUint64, RowColFloat64, RowColBool, RowColString, RowColBytes:
+		default:
+			return RowSchemaFastProjection{}, false
+		}
+		slots[i] = compiled.colToSorted[colIdx]
+	}
+	return RowSchemaFastProjection{
+		RowTemplateID: rowTplID,
+		FieldCount:    len(compiled.sortedFields),
+		SlotIndices:   slots,
+		Schema:        schema,
+	}, true
+}
+
+// BuildRowSchemaFastProjection compiles a zero-allocation stateless fast
+// projection for top-level non-JSON RowSchema columns when the collection's
+// canonical rowTemplateID is warm (without requiring OrderedPrimaryKeyIDs).
+// slotBuf is used as backing storage for SlotIndices when cap(slotBuf) >= len(colNames).
+func (c *Collection) BuildRowSchemaFastProjection(colNames []string, slotBuf []int) (RowSchemaFastProjection, bool) {
+	if c == nil || len(colNames) == 0 {
+		return RowSchemaFastProjection{}, false
+	}
+	rowTplID := c.rowTemplateID.Load()
+	if rowTplID == 0 {
+		return RowSchemaFastProjection{}, false
+	}
+	meta := c.currentMeta()
+	schema := meta.Options.RowSchema
+	if schema == nil || normalizedDocumentFormat(meta.Options.DocumentFormat) != DocumentFormatTemplateV1 {
+		return RowSchemaFastProjection{}, false
+	}
+	return c.buildRowSchemaFastProjectionWithSchema(rowTplID, schema, colNames, slotBuf)
 }
 
 // BuildRowSchemaFastProjectionWithPK compiles a zero-allocation stateless fast
@@ -2400,10 +2462,6 @@ func (c *Collection) BuildRowSchemaFastProjectionWithPK(colNames []string, slotB
 	if schema == nil || !schema.OrderedPrimaryKeyIDs || normalizedDocumentFormat(meta.Options.DocumentFormat) != DocumentFormatTemplateV1 {
 		return RowSchemaFastProjection{}, RowColumnDef{}, false
 	}
-	compiled, err := c.compiledRowSchema()
-	if err != nil || compiled == nil {
-		return RowSchemaFastProjection{}, RowColumnDef{}, false
-	}
 	var pkCol RowColumnDef
 	hasPK := false
 	for i := range schema.Columns {
@@ -2417,34 +2475,15 @@ func (c *Collection) BuildRowSchemaFastProjectionWithPK(colNames []string, slotB
 	if !hasPK {
 		return RowSchemaFastProjection{}, RowColumnDef{}, false
 	}
-	var slots []int
-	if cap(slotBuf) >= len(colNames) {
-		slots = slotBuf[:len(colNames)]
-	} else {
-		slots = make([]int, len(colNames))
+	fp, ok := c.buildRowSchemaFastProjectionWithSchema(rowTplID, schema, colNames, slotBuf)
+	if !ok {
+		return RowSchemaFastProjection{}, RowColumnDef{}, false
 	}
-	for i, name := range colNames {
-		colIdx, ok := compiled.colByName[name]
-		if !ok {
-			return RowSchemaFastProjection{}, RowColumnDef{}, false
-		}
-		switch schema.Columns[colIdx].Type {
-		case RowColInt64, RowColUint64, RowColFloat64, RowColBool, RowColString, RowColBytes:
-		default:
-			return RowSchemaFastProjection{}, RowColumnDef{}, false
-		}
-		slots[i] = compiled.colToSorted[colIdx]
-	}
-	return RowSchemaFastProjection{
-		RowTemplateID: rowTplID,
-		FieldCount:    len(compiled.sortedFields),
-		SlotIndices:   slots,
-		Schema:        schema,
-	}, pkCol, true
+	return fp, pkCol, true
 }
 
-// Extract decodes the projected TD1S slots from doc directly into
-// out[:len(p.SlotIndices)] without clearing out or mutating p.
+// Extract decodes the projected TD1D (unslotted) or TD1S (slotted) slots from
+// doc directly into out[:len(p.SlotIndices)] without clearing out or mutating p.
 // Returns (true, nil) on canonical template hit, (false, nil) when doc uses a
 // different template or non-scalar value (caller should fall back to
 // RowFieldProjector), or (false, err) on malformed record.
@@ -2452,12 +2491,18 @@ func (p *RowSchemaFastProjection) Extract(doc []byte, out []ProjectedScalar) (bo
 	if len(out) < len(p.SlotIndices) {
 		return false, fmt.Errorf("collections: fast projection output slice length %d < %d", len(out), len(p.SlotIndices))
 	}
+	if hasTemplateV1Magic(doc, templateV1InputMagic) || hasTemplateV1Magic(doc, templateV1InsertDocumentMagic) {
+		return false, nil
+	}
 	rootRef, err := parseTemplateV1StoredDocument(doc)
 	if err != nil {
 		return false, err
 	}
-	if !rootRef.slotted || rootRef.templateID != p.RowTemplateID {
+	if rootRef.templateID != p.RowTemplateID {
 		return false, nil
+	}
+	if !rootRef.slotted {
+		return p.extractUnslotted(rootRef.values, out)
 	}
 	nFields := p.FieldCount
 	table, fieldValues, err := td1sSplitSlottedBody(rootRef.values, rootRef.wide, nFields)
@@ -2505,6 +2550,175 @@ func (p *RowSchemaFastProjection) Extract(doc []byte, out []ProjectedScalar) (bo
 		}
 	}
 	return true, nil
+}
+
+func (p *RowSchemaFastProjection) extractUnslotted(values []byte, out []ProjectedScalar) (bool, error) {
+	nFields := p.FieldCount
+	if nFields < 0 {
+		return false, errors.New("collections: malformed template-v1 field count")
+	}
+	var wantMask uint64
+	useMask := nFields <= 64
+	for _, slot := range p.SlotIndices {
+		if slot < 0 || slot >= nFields {
+			return false, errors.New("collections: malformed template-v1 slot index")
+		}
+		if useMask {
+			wantMask |= uint64(1) << uint(slot)
+		}
+	}
+	pos := 0
+	for slot := 0; slot < nFields; slot++ {
+		wanted := false
+		if useMask {
+			wanted = (wantMask & (uint64(1) << uint(slot))) != 0
+		} else {
+			for _, s := range p.SlotIndices {
+				if s == slot {
+					wanted = true
+					break
+				}
+			}
+		}
+		if wanted {
+			var sc ProjectedScalar
+			ok, derr := decodeTD1DScalarAt(values, &pos, &sc)
+			if derr != nil {
+				return false, derr
+			}
+			if !ok {
+				return false, nil
+			}
+			for i, s := range p.SlotIndices {
+				if s == slot {
+					out[i] = sc
+				}
+			}
+		} else {
+			if serr := skipTemplateV1Value(values, &pos, nil); serr != nil {
+				if strings.Contains(serr.Error(), "cannot skip template-v1 object without resolver") {
+					return false, nil
+				}
+				return false, serr
+			}
+		}
+	}
+	if pos != len(values) {
+		return false, errors.New("collections: malformed template-v1 trailing bytes")
+	}
+	return true, nil
+}
+
+func decodeTD1DScalarAt(raw []byte, pos *int, dst *ProjectedScalar) (bool, error) {
+	if *pos >= len(raw) {
+		return false, errors.New("collections: malformed template-v1 value")
+	}
+	kind := raw[*pos]
+	*pos++
+	switch kind {
+	case templateV1KindNull:
+		*dst = ProjectedScalar{Kind: ProjectedScalarNull}
+		return true, nil
+	case templateV1KindFalse:
+		*dst = ProjectedScalar{Kind: ProjectedScalarBool, Bool: false}
+		return true, nil
+	case templateV1KindTrue:
+		*dst = ProjectedScalar{Kind: ProjectedScalarBool, Bool: true}
+		return true, nil
+	case templateV1KindInt64:
+		if len(raw)-*pos < 8 {
+			return false, errors.New("collections: malformed template-v1 int64")
+		}
+		v := int64(binary.LittleEndian.Uint64(raw[*pos : *pos+8]))
+		*pos += 8
+		*dst = ProjectedScalar{Kind: ProjectedScalarInt64, Int64: v}
+		return true, nil
+	case templateV1KindUint64:
+		if len(raw)-*pos < 8 {
+			return false, errors.New("collections: malformed template-v1 uint64")
+		}
+		u := binary.LittleEndian.Uint64(raw[*pos : *pos+8])
+		*pos += 8
+		if u <= math.MaxInt64 {
+			*dst = ProjectedScalar{Kind: ProjectedScalarInt64, Int64: int64(u)}
+		} else {
+			*dst = ProjectedScalar{Kind: ProjectedScalarUint64, Uint64: u}
+		}
+		return true, nil
+	case templateV1KindFloat64:
+		if len(raw)-*pos < 8 {
+			return false, errors.New("collections: malformed template-v1 number")
+		}
+		f := math.Float64frombits(binary.BigEndian.Uint64(raw[*pos : *pos+8]))
+		*pos += 8
+		*dst = ProjectedScalar{Kind: ProjectedScalarFloat64, Float64: f}
+		return true, nil
+	case templateV1KindString:
+		var n uint64
+		if *pos < len(raw) && raw[*pos] < 0x80 {
+			n = uint64(raw[*pos])
+			*pos++
+		} else {
+			var err error
+			n, err = readTemplateV1Uvarint(raw, pos)
+			if err != nil {
+				return false, err
+			}
+		}
+		if n > uint64(len(raw)-*pos) {
+			return false, errors.New("collections: malformed template-v1 string")
+		}
+		start := *pos
+		*pos += int(n)
+		*dst = ProjectedScalar{Kind: ProjectedScalarString, Bytes: raw[start:*pos]}
+		return true, nil
+	case templateV1KindBytes:
+		var n uint64
+		if *pos < len(raw) && raw[*pos] < 0x80 {
+			n = uint64(raw[*pos])
+			*pos++
+		} else {
+			var err error
+			n, err = readTemplateV1Uvarint(raw, pos)
+			if err != nil {
+				return false, err
+			}
+		}
+		if n > uint64(len(raw)-*pos) {
+			return false, errors.New("collections: malformed template-v1 bytes")
+		}
+		start := *pos
+		*pos += int(n)
+		*dst = ProjectedScalar{Kind: ProjectedScalarBytes, Bytes: raw[start:*pos]}
+		return true, nil
+	case templateV1KindJSONNumber:
+		var n uint64
+		if *pos < len(raw) && raw[*pos] < 0x80 {
+			n = uint64(raw[*pos])
+			*pos++
+		} else {
+			var err error
+			n, err = readTemplateV1Uvarint(raw, pos)
+			if err != nil {
+				return false, err
+			}
+		}
+		if n > uint64(len(raw)-*pos) {
+			return false, errors.New("collections: malformed template-v1 JSON number")
+		}
+		start := *pos
+		*pos += int(n)
+		sc, err := parseProjectedNumberBytes(raw[start:*pos])
+		if err != nil {
+			return false, err
+		}
+		*dst = sc
+		return true, nil
+	case templateV1KindArray, templateV1KindObject, templateV1KindSlottedObject:
+		return false, nil
+	default:
+		return false, fmt.Errorf("collections: unknown template-v1 value kind %d", kind)
+	}
 }
 
 func decodeTD1SScalarLeaf(raw []byte, dst *ProjectedScalar) (bool, error) {

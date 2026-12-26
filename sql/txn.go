@@ -2867,15 +2867,10 @@ func (c *sqlConn) execUpdateReturningInTx(
 	budget := newMemBudget(qOpts)
 
 	rcLock := shouldRCLockDML(ctx, c.activeTx, stmt.Table)
-	var lockTracker stmtRowLockTracker
-	commitLocks := false
+	var lockTracker *pooledStmtRowLockTracker
 	if rcLock {
-		lockTracker.init(c.activeTx, stmt.Table)
-		defer func() {
-			if !commitLocks {
-				lockTracker.restoreAll()
-			}
-		}()
+		lockTracker = acquirePooledStmtRowLockTracker(c.activeTx, stmt.Table)
+		defer releasePooledStmtRowLockTracker(lockTracker)
 	}
 
 	var (
@@ -2900,7 +2895,7 @@ func (c *sqlConn) execUpdateReturningInTx(
 			// and recompute SET ops and RETURNING FROM-row alignment from the
 			// refreshed rows.
 			var err error
-			joinRes, budget, _, err = evalMultiDMLJoinWithRCLock(ctx, c.connector.mgr, c.activeTx, c.stagedTemplateJSON, stmt.Table, stmt.Alias, stmt.From, stmt.FromJoins, stmt.Where, params, qOpts, rcLock, &lockTracker)
+			joinRes, budget, _, err = evalMultiDMLJoinWithRCLock(ctx, c.connector.mgr, c.activeTx, c.stagedTemplateJSON, stmt.Table, stmt.Alias, stmt.From, stmt.FromJoins, stmt.Where, params, qOpts, rcLock, lockTracker.raw())
 			if err != nil {
 				return nil, err
 			}
@@ -2925,7 +2920,7 @@ func (c *sqlConn) execUpdateReturningInTx(
 			ids = pf.matchedIDs
 			if rcLock && len(ids) > 0 {
 				var keepIdx []int
-				ids, keepIdx, err = lockAndReevalIDsInTx(ctx, col, c.activeTx, meta, c.stagedTemplateJSON, stmt.Table, stmt.Alias, stmt.Where, params, qOpts, false, ids, &lockTracker)
+				ids, keepIdx, err = lockAndReevalIDsInTx(ctx, col, c.activeTx, meta, c.stagedTemplateJSON, stmt.Table, stmt.Alias, stmt.Where, params, qOpts, false, ids, lockTracker.raw())
 				if err != nil {
 					return nil, err
 				}
@@ -2938,7 +2933,7 @@ func (c *sqlConn) execUpdateReturningInTx(
 			if err != nil {
 				return nil, err
 			}
-			ids, err = resolveAndLockDMLIDsInTx(ctx, col, c.connector.mgr, c.activeTx, meta, c.stagedTemplateJSON, stmt.Table, stmt.Alias, stmt.Where, params, qOpts, rcLock, &lockTracker)
+			ids, err = resolveAndLockDMLIDsInTx(ctx, col, c.connector.mgr, c.activeTx, meta, c.stagedTemplateJSON, stmt.Table, stmt.Alias, stmt.Where, params, qOpts, rcLock, lockTracker.raw())
 			if err != nil {
 				return nil, err
 			}
@@ -3209,7 +3204,7 @@ func (c *sqlConn) execUpdateReturningInTx(
 	} else if err := runUpdate(); err != nil {
 		return nil, err
 	}
-	commitLocks = true
+	lockTracker.commit()
 	return rows, nil
 }
 
@@ -3248,15 +3243,10 @@ func (c *sqlConn) execDeleteReturningInTx(
 	budget := newMemBudget(qOpts)
 
 	rcLock := shouldRCLockDML(ctx, c.activeTx, stmt.Table)
-	var lockTracker stmtRowLockTracker
-	commitLocks := false
+	var lockTracker *pooledStmtRowLockTracker
 	if rcLock {
-		lockTracker.init(c.activeTx, stmt.Table)
-		defer func() {
-			if !commitLocks {
-				lockTracker.restoreAll()
-			}
-		}()
+		lockTracker = acquirePooledStmtRowLockTracker(c.activeTx, stmt.Table)
+		defer releasePooledStmtRowLockTracker(lockTracker)
 	}
 
 	var (
@@ -3266,7 +3256,7 @@ func (c *sqlConn) execDeleteReturningInTx(
 	)
 	if stmt.Using != nil {
 		var err error
-		joinRes, budget, _, err = evalMultiDMLJoinWithRCLock(ctx, c.connector.mgr, c.activeTx, c.stagedTemplateJSON, stmt.Table, stmt.Alias, stmt.Using, stmt.UsingJoins, stmt.Where, params, qOpts, rcLock, &lockTracker)
+		joinRes, budget, _, err = evalMultiDMLJoinWithRCLock(ctx, c.connector.mgr, c.activeTx, c.stagedTemplateJSON, stmt.Table, stmt.Alias, stmt.Using, stmt.UsingJoins, stmt.Where, params, qOpts, rcLock, lockTracker.raw())
 		if err != nil {
 			return nil, err
 		}
@@ -3275,7 +3265,7 @@ func (c *sqlConn) execDeleteReturningInTx(
 		if err := prevalidateReturningProjectionWithAlias(meta, stmt.Table, stmt.Alias, DatabaseNameFromContext(ctx), stmt.Returning, params); err != nil {
 			return nil, err
 		}
-		ids, err = resolveAndLockDMLIDsInTx(ctx, col, c.connector.mgr, c.activeTx, meta, c.stagedTemplateJSON, stmt.Table, stmt.Alias, stmt.Where, params, qOpts, rcLock, &lockTracker)
+		ids, err = resolveAndLockDMLIDsInTx(ctx, col, c.connector.mgr, c.activeTx, meta, c.stagedTemplateJSON, stmt.Table, stmt.Alias, stmt.Where, params, qOpts, rcLock, lockTracker.raw())
 		if err != nil {
 			return nil, err
 		}
@@ -3398,7 +3388,7 @@ func (c *sqlConn) execDeleteReturningInTx(
 	} else if err := runDelete(); err != nil {
 		return nil, err
 	}
-	commitLocks = true
+	lockTracker.commit()
 	return rows, nil
 }
 
@@ -4087,16 +4077,7 @@ func execUpdateInTx(
 		!hasFKs
 
 	rcLock := shouldRCLockDML(ctx, tx, stmt.Table)
-	var lockTracker stmtRowLockTracker
-	commitLocks := false
-	if rcLock {
-		lockTracker.init(tx, stmt.Table)
-		defer func() {
-			if !commitLocks {
-				lockTracker.restoreAll()
-			}
-		}()
-	}
+	var lockTracker *pooledStmtRowLockTracker
 
 	stageDeltaRebases := func(targetIDs [][]byte, single []compiledUpdateOp, perRow [][]compiledUpdateOp) (int64, error) {
 		schema := meta.Options.RowSchema
@@ -4392,8 +4373,10 @@ func execUpdateInTx(
 		perRowOps = pf.perRowOps
 		ids = pf.matchedIDs
 		if rcLock && len(ids) > 0 {
+			lockTracker = acquirePooledStmtRowLockTracker(tx, stmt.Table)
+			defer releasePooledStmtRowLockTracker(lockTracker)
 			var keepIdx []int
-			ids, keepIdx, err = lockAndReevalIDsInTx(ctx, col, tx, meta, *stagedTemplateJSON, stmt.Table, stmt.Alias, stmt.Where, params, qOpts, false, ids, &lockTracker)
+			ids, keepIdx, err = lockAndReevalIDsInTx(ctx, col, tx, meta, *stagedTemplateJSON, stmt.Table, stmt.Alias, stmt.Where, params, qOpts, false, ids, lockTracker.raw())
 			if err != nil {
 				return 0, err
 			}
@@ -4417,7 +4400,7 @@ func execUpdateInTx(
 				schemaColNames := collectionDeclaredColumnNames(meta)
 				if isMultiUpdateIntDeltaASTEligible(stmt.Assignments, stmt.Table, stmt.Alias, meta.Options.RowSchema, meta) &&
 					isPureTargetPKJoinWhere(stmt.Where, stmt.Table, stmt.Alias, pkCol.Name, schemaColNames, nil) {
-					joinRes, _, usedPKFast, jErr := evalMultiDMLJoinWithRCLock(withMultiDMLSkipRCLock(joinCtx), mgr, tx, *stagedTemplateJSON, stmt.Table, stmt.Alias, stmt.From, stmt.FromJoins, stmt.Where, params, qOpts, false, &lockTracker)
+					joinRes, _, usedPKFast, jErr := evalMultiDMLJoinWithRCLock(withMultiDMLSkipRCLock(joinCtx), mgr, tx, *stagedTemplateJSON, stmt.Table, stmt.Alias, stmt.From, stmt.FromJoins, stmt.Where, params, qOpts, false, nil)
 					if jErr != nil {
 						return 0, jErr
 					}
@@ -4469,7 +4452,7 @@ func execUpdateInTx(
 									}
 									affected, err := stageDeltaRebases(joinRes.matchedIDs, nil, deltaOps)
 									if err == nil {
-										commitLocks = true
+										lockTracker.commit()
 										return affected, nil
 									}
 									if !isCheckViolation(err) {
@@ -4491,7 +4474,11 @@ func execUpdateInTx(
 				}
 			}
 		}
-		joinRes, _, _, err := evalMultiDMLJoinWithRCLock(joinCtx, mgr, tx, *stagedTemplateJSON, stmt.Table, stmt.Alias, stmt.From, stmt.FromJoins, stmt.Where, params, qOpts, rcLock, &lockTracker)
+		if rcLock {
+			lockTracker = acquirePooledStmtRowLockTracker(tx, stmt.Table)
+			defer releasePooledStmtRowLockTracker(lockTracker)
+		}
+		joinRes, _, _, err := evalMultiDMLJoinWithRCLock(joinCtx, mgr, tx, *stagedTemplateJSON, stmt.Table, stmt.Alias, stmt.From, stmt.FromJoins, stmt.Where, params, qOpts, rcLock, lockTracker.raw())
 		if err != nil {
 			return 0, err
 		}
@@ -4515,7 +4502,8 @@ func execUpdateInTx(
 
 		// Fast path: WHERE _id = ? or WHERE <pk_col> = ?
 		if (!hasConstraints || deltaRebaseBaseEligible) && !touchesPK {
-			if pointID, ok, err := extractPointIDPredicateForSchema(stmt.Where, params, meta.Options.RowSchema, stmt.Table, dmlTargetAlias(stmt.Table, stmt.Alias)); err != nil {
+			var pointPKBuf [16]byte
+			if pointID, ok, err := extractPointIDPredicateForSchemaInto(stmt.Where, params, meta.Options.RowSchema, stmt.Table, dmlTargetAlias(stmt.Table, stmt.Alias), &pointPKBuf); err != nil {
 				return 0, err
 			} else if ok {
 				if len(pointID) == 0 {
@@ -4523,9 +4511,11 @@ func execUpdateInTx(
 				}
 				prevMode, hadLock := tx.RowLockInfo(stmt.Table, pointID)
 				if deltaRebaseBaseEligible && (!hadLock || (prevMode != collections.RowLockModeUpdate && prevMode != collections.RowLockModeNoKeyUpdate)) && isCommutativeSignedIntDeltaOps(singleOps, len(stmt.Assignments), meta) {
-					affected, err := stageDeltaRebases([][]byte{pointID}, singleOps, nil)
+					var singleIDBuf [1][]byte
+					singleIDBuf[0] = slices.Clone(pointID)
+					affected, err := stageDeltaRebases(singleIDBuf[:], singleOps, nil)
 					if err == nil {
-						commitLocks = true
+						lockTracker.commit()
 						return affected, nil
 					}
 					if !isCheckViolation(err) {
@@ -4537,6 +4527,8 @@ func execUpdateInTx(
 				}
 				if !hasConstraints {
 					if rcLock {
+						lockTracker = acquirePooledStmtRowLockTracker(tx, stmt.Table)
+						defer releasePooledStmtRowLockTracker(lockTracker)
 						prevMode, hadLock := tx.RowLockInfo(stmt.Table, pointID)
 						acquired, _, _, refreshed, lErr := tx.LockKeyForReadCommittedRefresh(ctx, stmt.Table, pointID, collections.RowLockModeUpdate, false, false)
 						if lErr != nil {
@@ -4548,7 +4540,7 @@ func execUpdateInTx(
 						if refreshed && format == collections.DocumentFormatTemplateV1 && col != nil {
 							conn.invalidateTxMaterializer(tx, col)
 						}
-						lockTracker.record(pointID, prevMode, hadLock)
+						lockTracker.tracker.record(slices.Clone(pointID), prevMode, hadLock)
 					}
 					var newRawJSON []byte
 					stagedRaw, hasStagedRaw := lookupStagedTemplateJSON(*stagedTemplateJSON, stmt.Table, pointID)
@@ -4607,7 +4599,7 @@ func execUpdateInTx(
 						}
 					}
 					if matched {
-						commitLocks = true
+						lockTracker.commit()
 						return 1, nil
 					}
 					return 0, nil
@@ -4616,7 +4608,11 @@ func execUpdateInTx(
 		}
 
 		// General WHERE: resolve matching _ids from the transaction's RYOW view.
-		ids, err = resolveAndLockDMLIDsInTx(ctx, col, mgr, tx, meta, *stagedTemplateJSON, stmt.Table, stmt.Alias, stmt.Where, params, qOpts, rcLock, &lockTracker)
+		if rcLock {
+			lockTracker = acquirePooledStmtRowLockTracker(tx, stmt.Table)
+			defer releasePooledStmtRowLockTracker(lockTracker)
+		}
+		ids, err = resolveAndLockDMLIDsInTx(ctx, col, mgr, tx, meta, *stagedTemplateJSON, stmt.Table, stmt.Alias, stmt.Where, params, qOpts, rcLock, lockTracker.raw())
 		if err != nil {
 			return 0, err
 		}
@@ -4978,7 +4974,7 @@ func execUpdateInTx(
 	} else if err := runUpdate(); err != nil {
 		return 0, err
 	}
-	commitLocks = true
+	lockTracker.commit()
 	return affected, nil
 }
 
@@ -5182,20 +5178,15 @@ func execDeleteInTx(
 	hasConstraints := conn != nil && conn.tableHasConstraintsInTx(tx, stmt.Table, true)
 
 	rcLock := shouldRCLockDML(ctx, tx, stmt.Table)
-	var lockTracker stmtRowLockTracker
-	commitLocks := false
+	var lockTracker *pooledStmtRowLockTracker
 	if rcLock {
-		lockTracker.init(tx, stmt.Table)
-		defer func() {
-			if !commitLocks {
-				lockTracker.restoreAll()
-			}
-		}()
+		lockTracker = acquirePooledStmtRowLockTracker(tx, stmt.Table)
+		defer releasePooledStmtRowLockTracker(lockTracker)
 	}
 
 	var ids [][]byte
 	if stmt.Using != nil {
-		joinRes, _, _, err := evalMultiDMLJoinWithRCLock(ctx, mgr, tx, *stagedTemplateJSON, stmt.Table, stmt.Alias, stmt.Using, stmt.UsingJoins, stmt.Where, params, qOpts, rcLock, &lockTracker)
+		joinRes, _, _, err := evalMultiDMLJoinWithRCLock(ctx, mgr, tx, *stagedTemplateJSON, stmt.Table, stmt.Alias, stmt.Using, stmt.UsingJoins, stmt.Where, params, qOpts, rcLock, lockTracker.raw())
 		if err != nil {
 			return 0, err
 		}
@@ -5204,7 +5195,8 @@ func execDeleteInTx(
 	} else {
 		// Fast path: WHERE _id = ? or WHERE <pk_col> = ?
 		if !hasConstraints {
-			if pointID, ok, err := extractPointIDPredicateForSchema(stmt.Where, params, meta.Options.RowSchema, stmt.Table, dmlTargetAlias(stmt.Table, stmt.Alias)); err != nil {
+			var pointPKBuf [16]byte
+			if pointID, ok, err := extractPointIDPredicateForSchemaInto(stmt.Where, params, meta.Options.RowSchema, stmt.Table, dmlTargetAlias(stmt.Table, stmt.Alias), &pointPKBuf); err != nil {
 				return 0, err
 			} else if ok {
 				if len(pointID) == 0 {
@@ -5219,7 +5211,7 @@ func execDeleteInTx(
 					if !acquired {
 						return 0, nil
 					}
-					lockTracker.record(pointID, prevMode, hadLock)
+					lockTracker.tracker.record(slices.Clone(pointID), prevMode, hadLock)
 				}
 				deleted, err := tx.Delete(stmt.Table, pointID)
 				if err != nil {
@@ -5227,14 +5219,14 @@ func execDeleteInTx(
 				}
 				if deleted {
 					deleteStagedTemplateJSON(*stagedTemplateJSON, stmt.Table, pointID)
-					commitLocks = true
+					lockTracker.commit()
 					return 1, nil
 				}
 				return 0, nil
 			}
 		}
 
-		ids, err = resolveAndLockDMLIDsInTx(ctx, col, mgr, tx, meta, *stagedTemplateJSON, stmt.Table, stmt.Alias, stmt.Where, params, qOpts, rcLock, &lockTracker)
+		ids, err = resolveAndLockDMLIDsInTx(ctx, col, mgr, tx, meta, *stagedTemplateJSON, stmt.Table, stmt.Alias, stmt.Where, params, qOpts, rcLock, lockTracker.raw())
 		if err != nil {
 			return 0, err
 		}
@@ -5329,7 +5321,7 @@ func execDeleteInTx(
 	} else if err := runDelete(); err != nil {
 		return 0, err
 	}
-	commitLocks = true
+	lockTracker.commit()
 	return deletedCount, nil
 }
 
@@ -6230,14 +6222,15 @@ func (c *sqlConn) execQueryASTInTxCore(ctx context.Context, stmt Stmt, params []
 		}
 		return newExplainRows(cs.Collection, plan), nil
 	}
-	cs, res, releaseValues, err := executeSelectInTxWithPool(ctx, col, c.connector.mgr, c.activeTx, c.stagedTemplateJSON, sel, params, c.effectiveQueryOptsWithCtx(ctx), true)
+	poolQueryRows := c.sessionSettingsCache.poolQueryRows
+	cs, res, releaseValues, err := executeSelectInTxWithPoolEx(ctx, col, c.connector.mgr, c.activeTx, c.stagedTemplateJSON, sel, params, c.effectiveQueryOptsWithCtx(ctx), true, poolQueryRows)
 	if err != nil {
 		if releaseValues != nil {
 			releaseValues()
 		}
 		return nil, err
 	}
-	return newQueryRowsWithSelectPooled(cs, sel, res, releaseValues), nil
+	return newQueryRowsWithSelectPooledEx(cs, sel, res, releaseValues, poolQueryRows), nil
 }
 
 // execExtendedSelectInTx executes extended SELECTs (JOINs, CTEs, subqueries,
@@ -6670,6 +6663,48 @@ const (
 	txPointSelectMaxPooledIDLen = 64
 )
 
+type pooledStmtRowLockTracker struct {
+	tracker     stmtRowLockTracker
+	commitLocks bool
+}
+
+var stmtRowLockTrackerPool = sync.Pool{
+	New: func() any {
+		return &pooledStmtRowLockTracker{}
+	},
+}
+
+func acquirePooledStmtRowLockTracker(tx *collections.Transaction, table string) *pooledStmtRowLockTracker {
+	p := stmtRowLockTrackerPool.Get().(*pooledStmtRowLockTracker)
+	p.commitLocks = false
+	p.tracker.init(tx, table)
+	return p
+}
+
+func releasePooledStmtRowLockTracker(p *pooledStmtRowLockTracker) {
+	if p == nil {
+		return
+	}
+	if !p.commitLocks {
+		p.tracker.restoreAll()
+	}
+	*p = pooledStmtRowLockTracker{}
+	stmtRowLockTrackerPool.Put(p)
+}
+
+func (p *pooledStmtRowLockTracker) raw() *stmtRowLockTracker {
+	if p == nil {
+		return nil
+	}
+	return &p.tracker
+}
+
+func (p *pooledStmtRowLockTracker) commit() {
+	if p != nil {
+		p.commitLocks = true
+	}
+}
+
 type txPointSelectResult struct {
 	cs        CompiledSelect
 	res       query.QueryResult
@@ -6705,18 +6740,18 @@ func (r *txPointSelectResult) release() {
 }
 
 type txSelectValueChunker struct {
-	cols        int
-	exactOnly   bool
-	usePool     bool
-	emitted     int
-	chunkRows   int
-	buf         []query.Value
-	off         int
-	slackBytes  int64  // unconsumed chunk bytes + permanent rounded pool-class slack owned by this chunker
-	sharedSlack *int64 // optional shared slack accumulator across valChunker + orderChunker
-	inline      [4]*pooledValuesSlab
-	handles     []*pooledValuesSlab
-	pointRes    *txPointSelectResult
+	cols           int
+	exactOnly      bool
+	usePool        bool
+	emitted        int
+	chunkRows      int
+	buf            []query.Value
+	off            int
+	slackBytes     int64  // unconsumed chunk bytes + permanent rounded pool-class slack owned by this chunker
+	sharedSlack    *int64 // optional shared slack accumulator across valChunker + orderChunker
+	inline         [4]*pooledValuesSlab
+	handles        []*pooledValuesSlab
+	pointReleaseFn func()
 }
 
 func (c *txSelectValueChunker) addSlack(delta int64) {
@@ -6799,10 +6834,10 @@ func (c *txSelectValueChunker) release() {
 	c.inline = [4]*pooledValuesSlab{}
 	c.buf = nil
 	c.off = 0
-	if c.pointRes != nil {
-		pr := c.pointRes
-		c.pointRes = nil
-		pr.releaseFn()
+	if c.pointReleaseFn != nil {
+		fn := c.pointReleaseFn
+		c.pointReleaseFn = nil
+		fn()
 	}
 }
 
@@ -6817,10 +6852,10 @@ func (c *txSelectValueChunker) detachRelease() func() {
 	if len(c.handles) == 0 {
 		c.buf = nil
 		c.off = 0
-		if c.pointRes != nil {
-			pr := c.pointRes
-			c.pointRes = nil
-			return pr.releaseFn
+		if c.pointReleaseFn != nil {
+			fn := c.pointReleaseFn
+			c.pointReleaseFn = nil
+			return fn
 		}
 		return nil
 	}
@@ -6830,8 +6865,8 @@ func (c *txSelectValueChunker) detachRelease() func() {
 	c.inline = [4]*pooledValuesSlab{}
 	c.buf = nil
 	c.off = 0
-	pr := c.pointRes
-	c.pointRes = nil
+	pointRelease := c.pointReleaseFn
+	c.pointReleaseFn = nil
 	return func() {
 		for i, h := range owned {
 			if h != nil {
@@ -6840,9 +6875,9 @@ func (c *txSelectValueChunker) detachRelease() func() {
 			}
 		}
 		owned = nil
-		if pr != nil {
-			pr.releaseFn()
-			pr = nil
+		if pointRelease != nil {
+			pointRelease()
+			pointRelease = nil
 		}
 	}
 }
@@ -7004,8 +7039,44 @@ func executeSelectInTxWithPool(
 	opts query.QueryOptions,
 	poolValues bool,
 ) (*CompiledSelect, *query.QueryResult, func(), error) {
+	return executeSelectInTxWithPoolEx(ctx, col, mgr, tx, stagedTemplateJSON, sel, params, opts, poolValues, false)
+}
+
+// executeSelectInTxWithPoolEx is like executeSelectInTxWithPool, and when
+// readOnlyOutCols is also true (strictly for verified read-only callers like
+// DirectSession that never mutate Columns() in place), returns immutable cached
+// shape.outCols directly without cloning (so saved column slices remain valid
+// even after Close() and pool reuse).
+func executeSelectInTxWithPoolEx(
+	ctx context.Context,
+	col *collections.Collection,
+	mgr *collections.CollectionManager,
+	tx *collections.Transaction,
+	stagedTemplateJSON map[string]map[string][]byte,
+	sel *SelectStmt,
+	params []ParamValue,
+	opts query.QueryOptions,
+	poolValues bool,
+	readOnlyOutCols bool,
+) (*CompiledSelect, *query.QueryResult, func(), error) {
+	if err := ctx.Err(); err != nil {
+		return nil, nil, nil, err
+	}
+	txMeta, err := tx.MetaView(sel.From.Name)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	if cs, res, releaseFn, handled, derr := tryExecuteDirectPKPointSelectInTx(ctx, col, mgr, tx, txMeta, stagedTemplateJSON, sel, params, opts, poolValues, readOnlyOutCols); handled {
+		if derr != nil || res == nil || len(res.Rows) == 0 {
+			if releaseFn != nil {
+				releaseFn()
+			}
+			return cs, res, nil, derr
+		}
+		return cs, res, releaseFn, nil
+	}
 	valChunker := txSelectValueChunker{usePool: poolValues}
-	cs, res, err := executeSelectInTxCore(ctx, col, mgr, tx, stagedTemplateJSON, sel, params, opts, &valChunker)
+	cs, res, err := executeSelectInTxCoreWithMeta(ctx, col, mgr, tx, txMeta, stagedTemplateJSON, sel, params, opts, &valChunker)
 	if err != nil || res == nil || len(res.Rows) == 0 {
 		valChunker.release()
 		return cs, res, nil, err
@@ -7064,6 +7135,30 @@ func evalDirectPKIntClause(expr Expr, params []ParamValue) (int64, bool) {
 	return lit.I64, true
 }
 
+func releaseDirectPKPointSelectOnErr(
+	pr *txPointSelectResult,
+	refreshed bool,
+	tx *collections.Transaction,
+	table string,
+	pointID []byte,
+	prevMode collections.RowLockMode,
+	hadLock bool,
+) {
+	if pr != nil {
+		pr.releaseFn()
+	}
+	if refreshed {
+		tx.RestoreRowLock(table, pointID, prevMode, hadLock)
+	}
+}
+
+func cloneDirectPKOutCols(src []string, owned bool) []string {
+	if owned {
+		return src
+	}
+	return slices.Clone(src)
+}
+
 // tryExecuteDirectPKPointSelectInTx handles simple single-table, single-PK
 // (or _id) equality point lookups directly via tx.GetInto + RowSchemaFastProjection
 // without running selectCompiler.buildPlan() or query.CompileExpr().
@@ -7078,26 +7173,27 @@ func tryExecuteDirectPKPointSelectInTx(
 	sel *SelectStmt,
 	params []ParamValue,
 	opts query.QueryOptions,
-	valChunker *txSelectValueChunker,
-) (*CompiledSelect, *query.QueryResult, bool, error) {
+	poolValues bool,
+	readOnlyOutCols bool,
+) (*CompiledSelect, *query.QueryResult, func(), bool, error) {
 	if sel == nil || sel.Explain || sel.HasExtended || sel.Distinct ||
 		len(sel.With) > 0 || len(sel.Values) > 0 ||
 		sel.From.Name == "" || sel.From.Subquery != nil || sel.From.TableFunc != nil ||
 		sel.Unnest != nil || sel.Join != nil || len(sel.ExtraJoins) > 0 ||
 		len(sel.GroupBy) > 0 || sel.Having != nil || len(sel.OrderBy) > 1 ||
 		len(sel.Select) == 0 || sel.Where == nil {
-		return nil, nil, false, nil
+		return nil, nil, nil, false, nil
 	}
 	schema := txMeta.Options.RowSchema
 	if col == nil || schema == nil {
-		return nil, nil, false, nil
+		return nil, nil, nil, false, nil
 	}
 	docFmt := docFormatForTx(col, txMeta)
 	if docFmt != collections.DocumentFormatTemplateV1 {
-		return nil, nil, false, nil
+		return nil, nil, nil, false, nil
 	}
 	if col.RLSEnabled() || (mgr != nil && mgr.CollectionRLSPolicy(sel.From.Name).Enabled) {
-		return nil, nil, false, nil
+		return nil, nil, nil, false, nil
 	}
 
 	lockMode := collections.RowLockModeNone
@@ -7107,7 +7203,7 @@ func tryExecuteDirectPKPointSelectInTx(
 		if len(sel.Locking.Tables) > 0 {
 			for _, tbl := range sel.Locking.Tables {
 				if !strings.EqualFold(tbl, sel.From.Name) && (sel.From.Alias == "" || !strings.EqualFold(tbl, sel.From.Alias)) {
-					return nil, nil, true, fmt.Errorf("%w: relation %q in FOR UPDATE/SHARE clause not found in FROM clause", ErrSyntax, tbl)
+					return nil, nil, nil, true, fmt.Errorf("%w: relation %q in FOR UPDATE/SHARE clause not found in FROM clause", ErrSyntax, tbl)
 				}
 			}
 		}
@@ -7124,7 +7220,7 @@ func tryExecuteDirectPKPointSelectInTx(
 	if sel.Limit != nil {
 		v, ok := evalDirectPKIntClause(sel.Limit, params)
 		if !ok {
-			return nil, nil, false, nil
+			return nil, nil, nil, false, nil
 		}
 		hasLimit = true
 		limitVal = v
@@ -7132,7 +7228,7 @@ func tryExecuteDirectPKPointSelectInTx(
 	if sel.Offset != nil {
 		v, ok := evalDirectPKIntClause(sel.Offset, params)
 		if !ok {
-			return nil, nil, false, nil
+			return nil, nil, nil, false, nil
 		}
 		offsetVal = v
 	}
@@ -7146,7 +7242,7 @@ func tryExecuteDirectPKPointSelectInTx(
 				if item.Alias != "" && strings.EqualFold(item.Alias, obID.Parts[0]) {
 					aliasHits++
 					if aliasHits > 1 {
-						return nil, nil, false, nil
+						return nil, nil, nil, false, nil
 					}
 				}
 			}
@@ -7159,7 +7255,10 @@ func tryExecuteDirectPKPointSelectInTx(
 		slotStack      [16]int
 		pkStackBuf     [16]byte
 		pointID        []byte
-		outCols        []string
+		outColsSrc     []string
+		outColsOwned   bool
+		outColsHeapRO  bool
+		outColsStack   [txPointSelectMaxPooledCols]string
 		nonIDCols      []string
 		nonIDColsStack [8]string
 		outIsIDStack   [8]bool
@@ -7182,29 +7281,29 @@ func tryExecuteDirectPKPointSelectInTx(
 	}
 	if shape != nil && shape.eligible && !shapeHasQualifiedUnaliased && len(shape.preds) == 1 && shape.preds[0].op == query.OpEq {
 		fp, pkCol, ok := col.BuildRowSchemaFastProjectionWithPK(shape.colNames, slotStack[:0])
-		if ok && fp.Schema == schema && shape.whereColName == pkCol.Name && pkCol.Type != collections.RowColFloat64 {
+		if ok && fp.MatchesSchema(schema) && shape.whereColName == pkCol.Name && pkCol.Type != collections.RowColFloat64 {
 			hasFastProj = true
 			fastProj = fp
 		} else {
 			if !schema.OrderedPrimaryKeyIDs {
-				return nil, nil, false, nil
+				return nil, nil, nil, false, nil
 			}
 			var hasPK bool
 			pkCol, hasPK = rowSchemaPrimaryKeyColumn(schema)
 			if !hasPK || shape.whereColName != pkCol.Name || pkCol.Type == collections.RowColFloat64 {
-				return nil, nil, false, nil
+				return nil, nil, nil, false, nil
 			}
 		}
 		for _, cn := range shape.colNames {
 			if !isDirectPKPointScalarCol(schema, cn) {
-				return nil, nil, false, nil
+				return nil, nil, nil, false, nil
 			}
 		}
 		p := &shape.preds[0]
 		var pv query.Value
 		if p.isParam {
 			if p.paramIdx < 0 || p.paramIdx >= len(params) || params[p.paramIdx].IsVec {
-				return nil, nil, false, nil
+				return nil, nil, nil, false, nil
 			}
 			pv = params[p.paramIdx].Val
 		} else {
@@ -7212,16 +7311,17 @@ func tryExecuteDirectPKPointSelectInTx(
 		}
 		enc, ok := encodePKQueryValueForSeekInto(pkCol, pv, &pkStackBuf)
 		if !ok {
-			return nil, nil, false, nil
+			return nil, nil, nil, false, nil
 		}
 		pointID = enc
-		outCols = slices.Clone(shape.outCols)
+		outColsSrc = shape.outCols
+		outColsHeapRO = true
 		nonIDCols = shape.colNames
 	} else {
 		// Secondary direct branch: handles _id projections and/or WHERE _id = <lit|param>.
 		bin, ok := sel.Where.(*BinaryExpr)
 		if !ok || bin.Op != query.OpEq {
-			return nil, nil, false, nil
+			return nil, nil, nil, false, nil
 		}
 		pkCol, hasPK := rowSchemaPrimaryKeyColumn(schema)
 		var (
@@ -7238,7 +7338,7 @@ func tryExecuteDirectPKPointSelectInTx(
 				whereIsPK = true
 				whereColName = pkCol.Name
 			} else {
-				return nil, nil, false, nil
+				return nil, nil, nil, false, nil
 			}
 		} else if id, ok := bin.Right.(*IdentExpr); ok {
 			if identMatchesColumn(id, "_id", sel.From.Name, sel.From.Alias) {
@@ -7249,46 +7349,46 @@ func tryExecuteDirectPKPointSelectInTx(
 				whereIsPK = true
 				whereColName = pkCol.Name
 			} else {
-				return nil, nil, false, nil
+				return nil, nil, nil, false, nil
 			}
 		} else {
-			return nil, nil, false, nil
+			return nil, nil, nil, false, nil
 		}
 		if len(sel.OrderBy) == 1 {
 			ob := sel.OrderBy[0]
 			if ob.HasNullsOrder {
-				return nil, nil, false, nil
+				return nil, nil, nil, false, nil
 			}
 			obID, ok := ob.Expr.(*IdentExpr)
 			if !ok || !identMatchesColumn(obID, whereColName, sel.From.Name, sel.From.Alias) {
-				return nil, nil, false, nil
+				return nil, nil, nil, false, nil
 			}
 		}
 		isParam, paramIdx, pv, ok := extractLitOrParamExpr(valExpr)
 		if !ok {
-			return nil, nil, false, nil
+			return nil, nil, nil, false, nil
 		}
 		if isParam {
 			if paramIdx < 0 || paramIdx >= len(params) || params[paramIdx].IsVec {
-				return nil, nil, false, nil
+				return nil, nil, nil, false, nil
 			}
 			pv = params[paramIdx].Val
 		}
 		if whereIsPK {
 			enc, ok := encodePKQueryValueForSeekInto(pkCol, pv, &pkStackBuf)
 			if !ok {
-				return nil, nil, false, nil
+				return nil, nil, nil, false, nil
 			}
 			pointID = enc
 		} else {
 			if pv.Kind != query.KindString {
-				return nil, nil, false, nil
+				return nil, nil, nil, false, nil
 			}
 			if idCol, ok := rowSchemaColumnByName(schema, "_id"); ok && isUUIDDeclaredType(idCol.DeclaredType) {
 				norm, ok := query.NormalizeUUID(pv.AsString())
 				if !ok {
 					// Fail closed so compiler/extractPointIDPredicate produces exact UUID error.
-					return nil, nil, false, nil
+					return nil, nil, nil, false, nil
 				}
 				pointID = []byte(norm)
 			} else {
@@ -7303,14 +7403,19 @@ func tryExecuteDirectPKPointSelectInTx(
 			nonIDCols = make([]string, 0, nSel)
 			outIsID = make([]bool, nSel)
 		}
-		outCols = make([]string, nSel)
+		if nSel <= len(outColsStack) {
+			outColsSrc = outColsStack[:nSel]
+		} else {
+			outColsSrc = make([]string, nSel)
+			outColsOwned = true
+		}
 		for i, item := range sel.Select {
 			if item.Star {
-				return nil, nil, false, nil
+				return nil, nil, nil, false, nil
 			}
 			idExpr, ok := item.Expr.(*IdentExpr)
 			if !ok || idExpr == nil {
-				return nil, nil, false, nil
+				return nil, nil, nil, false, nil
 			}
 			var colName string
 			switch len(idExpr.Parts) {
@@ -7319,33 +7424,33 @@ func tryExecuteDirectPKPointSelectInTx(
 			case 2:
 				qual := idExpr.Parts[0]
 				if qual != sel.From.Name && (sel.From.Alias == "" || qual != sel.From.Alias) {
-					return nil, nil, false, nil
+					return nil, nil, nil, false, nil
 				}
 				colName = idExpr.Parts[1]
 			default:
-				return nil, nil, false, nil
+				return nil, nil, nil, false, nil
 			}
 			if colName == "" || colName == "_doc" {
-				return nil, nil, false, nil
+				return nil, nil, nil, false, nil
 			}
 			if colName == "_id" {
 				outIsID[i] = true
 				hasIDCol = true
 			} else {
 				if !isDirectPKPointScalarCol(schema, colName) {
-					return nil, nil, false, nil
+					return nil, nil, nil, false, nil
 				}
 				nonIDCols = append(nonIDCols, colName)
 			}
 			if item.Alias != "" {
-				outCols[i] = item.Alias
+				outColsSrc[i] = item.Alias
 			} else {
-				outCols[i] = idExpr.Path()
+				outColsSrc[i] = idExpr.Path()
 			}
 		}
 		if len(nonIDCols) > 0 {
-			fp, _, ok := col.BuildRowSchemaFastProjectionWithPK(nonIDCols, slotStack[:0])
-			if ok && fp.Schema == schema {
+			fp, ok := col.BuildRowSchemaFastProjection(nonIDCols, slotStack[:0])
+			if ok && fp.MatchesSchema(schema) {
 				fastProj = fp
 				hasFastProj = true
 			}
@@ -7353,13 +7458,14 @@ func tryExecuteDirectPKPointSelectInTx(
 	}
 
 	if hasLimit && limitVal == 0 {
+		outCols := cloneDirectPKOutCols(outColsSrc, outColsOwned)
 		return &CompiledSelect{
 			LimitZero:  true,
 			Columns:    outCols,
 			DocColIdx:  -1,
 			DocFormat:  docFmt,
 			Collection: col,
-		}, &query.QueryResult{Columns: outCols}, true, nil
+		}, &query.QueryResult{Columns: outCols}, nil, true, nil
 	}
 
 	txPKFilterElidedHits.Add(1)
@@ -7377,15 +7483,16 @@ func tryExecuteDirectPKPointSelectInTx(
 	}
 	defer pkPointDocPool.Put(bufPtr)
 	if err != nil {
-		return nil, nil, true, err
+		return nil, nil, nil, true, err
 	}
 	if !found || offsetVal >= 1 {
+		outCols := cloneDirectPKOutCols(outColsSrc, outColsOwned)
 		return &CompiledSelect{
 			Columns:    outCols,
 			DocColIdx:  -1,
 			DocFormat:  docFmt,
 			Collection: col,
-		}, &query.QueryResult{Columns: outCols}, true, nil
+		}, &query.QueryResult{Columns: outCols}, nil, true, nil
 	}
 
 	docToExtract := rawDoc
@@ -7400,26 +7507,28 @@ func tryExecuteDirectPKPointSelectInTx(
 			prevMode, hadLock = tx.RowLockInfo(sel.From.Name, pointID)
 			acquired, refreshedDoc, refreshedExists, wasRefreshed, lerr := tx.LockKeyForReadCommittedRefresh(ctx, sel.From.Name, pointID, lockMode, lockNoWait, lockSkipLocked)
 			if lerr != nil {
-				return nil, nil, true, lerr
+				return nil, nil, nil, true, lerr
 			}
 			if !acquired {
+				outCols := cloneDirectPKOutCols(outColsSrc, outColsOwned)
 				return &CompiledSelect{
 					Columns:    outCols,
 					DocColIdx:  -1,
 					DocFormat:  docFmt,
 					Collection: col,
-				}, &query.QueryResult{Columns: outCols}, true, nil
+				}, &query.QueryResult{Columns: outCols}, nil, true, nil
 			}
 			refreshed = wasRefreshed
 			if refreshed {
 				if !refreshedExists {
 					tx.RestoreRowLock(sel.From.Name, pointID, prevMode, hadLock)
+					outCols := cloneDirectPKOutCols(outColsSrc, outColsOwned)
 					return &CompiledSelect{
 						Columns:    outCols,
 						DocColIdx:  -1,
 						DocFormat:  docFmt,
 						Collection: col,
-					}, &query.QueryResult{Columns: outCols}, true, nil
+					}, &query.QueryResult{Columns: outCols}, nil, true, nil
 				}
 				docToExtract = refreshedDoc
 			} else if lockMode == collections.RowLockModeUpdate {
@@ -7428,15 +7537,16 @@ func tryExecuteDirectPKPointSelectInTx(
 		} else {
 			acquired, lerr := tx.LockKey(ctx, sel.From.Name, pointID, lockMode, lockNoWait, lockSkipLocked)
 			if lerr != nil {
-				return nil, nil, true, lerr
+				return nil, nil, nil, true, lerr
 			}
 			if !acquired {
+				outCols := cloneDirectPKOutCols(outColsSrc, outColsOwned)
 				return &CompiledSelect{
 					Columns:    outCols,
 					DocColIdx:  -1,
 					DocFormat:  docFmt,
 					Collection: col,
-				}, &query.QueryResult{Columns: outCols}, true, nil
+				}, &query.QueryResult{Columns: outCols}, nil, true, nil
 			}
 		}
 	}
@@ -7446,14 +7556,20 @@ func tryExecuteDirectPKPointSelectInTx(
 		cs      *CompiledSelect
 		res     *query.QueryResult
 		outRows []query.Row
+		outCols []string
 		rowVals []query.Value
 		idSlice []byte
 	)
-	usePooledResult := valChunker != nil && valChunker.usePool && nSel <= txPointSelectMaxPooledCols && len(pointID) <= txPointSelectMaxPooledIDLen
+	usePooledResult := poolValues && nSel <= txPointSelectMaxPooledCols && len(pointID) <= txPointSelectMaxPooledIDLen
 	if usePooledResult {
 		pr = getTxPointSelectResult()
 		idSlice = pr.idBuf[:len(pointID)]
 		copy(idSlice, pointID)
+		if readOnlyOutCols && outColsHeapRO {
+			outCols = outColsSrc
+		} else {
+			outCols = cloneDirectPKOutCols(outColsSrc, outColsOwned)
+		}
 		rowVals = pr.vals[:nSel]
 		cs = &pr.cs
 		res = &pr.res
@@ -7461,19 +7577,15 @@ func tryExecuteDirectPKPointSelectInTx(
 	} else {
 		idSlice = make([]byte, len(pointID))
 		copy(idSlice, pointID)
+		if readOnlyOutCols && outColsHeapRO {
+			outCols = outColsSrc
+		} else {
+			outCols = cloneDirectPKOutCols(outColsSrc, outColsOwned)
+		}
 		rowVals = make([]query.Value, nSel)
 		cs = &CompiledSelect{}
 		res = &query.QueryResult{}
 		outRows = make([]query.Row, 1)
-	}
-	releasePooledOnErr := func() {
-		if pr != nil {
-			pr.releaseFn()
-			pr = nil
-		}
-		if refreshed {
-			tx.RestoreRowLock(sel.From.Name, pointID, prevMode, hadLock)
-		}
 	}
 
 	var ownedIDValBytes []byte
@@ -7504,8 +7616,8 @@ func tryExecuteDirectPKPointSelectInTx(
 		}
 		if hasStaged {
 			if err := extractJSONFieldsForTx(stagedRaw, nonIDCols, schema, nonIDVals); err != nil {
-				releasePooledOnErr()
-				return nil, nil, true, err
+				releaseDirectPKPointSelectOnErr(pr, refreshed, tx, sel.From.Name, pointID, prevMode, hadLock)
+				return nil, nil, nil, true, err
 			}
 		} else {
 			var scalarsStack [8]collections.ProjectedScalar
@@ -7520,8 +7632,8 @@ func tryExecuteDirectPKPointSelectInTx(
 				var eerr error
 				matched, eerr = fastProj.Extract(docToExtract, scalars)
 				if eerr != nil {
-					releasePooledOnErr()
-					return nil, nil, true, eerr
+					releaseDirectPKPointSelectOnErr(pr, refreshed, tx, sel.From.Name, pointID, prevMode, hadLock)
+					return nil, nil, nil, true, eerr
 				}
 			}
 			if matched {
@@ -7531,18 +7643,18 @@ func tryExecuteDirectPKPointSelectInTx(
 			} else {
 				proj, perr := col.NewRowFieldProjector(nonIDCols, collections.RowFieldProjectorOptions{})
 				if perr != nil {
-					releasePooledOnErr()
-					return nil, nil, true, perr
+					releaseDirectPKPointSelectOnErr(pr, refreshed, tx, sel.From.Name, pointID, prevMode, hadLock)
+					return nil, nil, nil, true, perr
 				}
 				_, xerr := proj.Extract(docToExtract, scalars)
 				_ = proj.Close()
 				if xerr != nil {
-					releasePooledOnErr()
-					return nil, nil, true, xerr
+					releaseDirectPKPointSelectOnErr(pr, refreshed, tx, sel.From.Name, pointID, prevMode, hadLock)
+					return nil, nil, nil, true, xerr
 				}
 				if ferr := fillTupleFromScalarsForTx(col, docFmt, docToExtract, nonIDCols, scalars, nonIDVals); ferr != nil {
-					releasePooledOnErr()
-					return nil, nil, true, ferr
+					releaseDirectPKPointSelectOnErr(pr, refreshed, tx, sel.From.Name, pointID, prevMode, hadLock)
+					return nil, nil, nil, true, ferr
 				}
 			}
 		}
@@ -7573,16 +7685,16 @@ func tryExecuteDirectPKPointSelectInTx(
 		rowBytes += query.ValueApproxBytes(v)
 	}
 	if maxMem > 0 && rowBytes > maxMem {
-		releasePooledOnErr()
-		return nil, nil, true, query.ErrMemoryLimitExceeded
+		releaseDirectPKPointSelectOnErr(pr, refreshed, tx, sel.From.Name, pointID, prevMode, hadLock)
+		return nil, nil, nil, true, query.ErrMemoryLimitExceeded
 	}
 	outRows[0] = query.Row{
 		ID:     idSlice,
 		Values: rowVals,
 	}
 	if err := checkTxResultSize(outRows, opts.MaxResultBytes); err != nil {
-		releasePooledOnErr()
-		return nil, nil, true, err
+		releaseDirectPKPointSelectOnErr(pr, refreshed, tx, sel.From.Name, pointID, prevMode, hadLock)
+		return nil, nil, nil, true, err
 	}
 	if recordPointLockedDoc && (maxMem <= 0 || int64(len(rawDoc)) <= maxMem-rowBytes) {
 		tx.RecordLockedReadDoc(sel.From.Name, idSlice, rawDoc)
@@ -7598,10 +7710,11 @@ func tryExecuteDirectPKPointSelectInTx(
 		Columns: outCols,
 		Rows:    outRows,
 	}
+	var releaseFn func()
 	if pr != nil {
-		valChunker.pointRes = pr
+		releaseFn = pr.releaseFn
 	}
-	return cs, res, true, nil
+	return cs, res, releaseFn, true, nil
 }
 
 func executeSelectInTxCore(
@@ -7622,10 +7735,28 @@ func executeSelectInTxCore(
 	if err != nil {
 		return nil, nil, err
 	}
-
-	if cs, res, handled, derr := tryExecuteDirectPKPointSelectInTx(ctx, col, mgr, tx, txMeta, stagedTemplateJSON, sel, params, opts, valChunker); handled {
+	usePool := valChunker != nil && valChunker.usePool
+	if cs, res, releaseFn, handled, derr := tryExecuteDirectPKPointSelectInTx(ctx, col, mgr, tx, txMeta, stagedTemplateJSON, sel, params, opts, usePool, false); handled {
+		if releaseFn != nil && valChunker != nil {
+			valChunker.pointReleaseFn = releaseFn
+		}
 		return cs, res, derr
 	}
+	return executeSelectInTxCoreWithMeta(ctx, col, mgr, tx, txMeta, stagedTemplateJSON, sel, params, opts, valChunker)
+}
+
+func executeSelectInTxCoreWithMeta(
+	ctx context.Context,
+	col *collections.Collection,
+	mgr *collections.CollectionManager,
+	tx *collections.Transaction,
+	txMeta collections.CollectionMeta,
+	stagedTemplateJSON map[string]map[string][]byte,
+	sel *SelectStmt,
+	params []ParamValue,
+	opts query.QueryOptions,
+	valChunker *txSelectValueChunker,
+) (*CompiledSelect, *query.QueryResult, error) {
 
 	var qParamsBuf [8]query.Value
 	var qParams []query.Value
@@ -7798,13 +7929,14 @@ func executeSelectInTxCore(
 	// plan.Filter so exact PK predicates can skip filter compilation, PK slot
 	// projection (when unprojected), and per-row filter evaluation.
 	var (
+		pointPKBuf  [16]byte
 		pointID     []byte
 		hasPointID  bool
 		pointIDs    [][]byte
 		hasPointIDs bool
 	)
 	if sel.Join == nil && sel.Unnest == nil && plan.Lookup == nil && plan.Unnest == nil {
-		pointID, hasPointID, err = extractPointIDPredicateForSchema(sel.Where, params, txMeta.Options.RowSchema, sel.From.Name, sel.From.Alias)
+		pointID, hasPointID, err = extractPointIDPredicateForSchemaInto(sel.Where, params, txMeta.Options.RowSchema, sel.From.Name, sel.From.Alias, &pointPKBuf)
 		if err != nil {
 			return nil, nil, err
 		}

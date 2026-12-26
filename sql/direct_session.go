@@ -351,6 +351,9 @@ func (s *DirectSession) openDriverRowsCore(ctx context.Context, queryStr string,
 			tplBuf, paramsBuf := s.leaseAutoParamScratch(len(queryStr))
 			if autoStmt, autoParams, autoOK := parseAutoParameterizedWithCache(c.connector.cfg.parseCache, queryStr, tplBuf, paramsBuf); autoOK {
 				undoActive, prevInStmt, undoStart := c.beginAutocommitSessionUndo(ctx)
+				prevPool := c.sessionSettingsCache.poolQueryRows
+				c.sessionSettingsCache.poolQueryRows = true
+				defer c.restorePoolQueryRows(prevPool)
 				rows, err := c.execQueryASTParams(ctx, autoStmt, autoParams)
 				c.finishAutocommitSessionUndo(undoActive, prevInStmt, undoStart, err)
 				s.releaseAutoParamScratch(tplBuf, autoParams)
@@ -365,6 +368,9 @@ func (s *DirectSession) openDriverRowsCore(ctx context.Context, queryStr string,
 		}
 	}
 	undoActive, prevInStmt, undoStart := c.beginAutocommitSessionUndo(ctx)
+	prevPool := c.sessionSettingsCache.poolQueryRows
+	c.sessionSettingsCache.poolQueryRows = true
+	defer c.restorePoolQueryRows(prevPool)
 	var (
 		rows driver.Rows
 		err  error
@@ -381,6 +387,8 @@ func (s *DirectSession) openDriverRowsCore(ctx context.Context, queryStr string,
 // QueryDirect executes a row-returning SQL statement and streams each row as
 // typed []query.Value directly into onRow without database/sql driver.Value
 // boxing on hot row implementations (*queryRows, *memTableRows, *streamedRows).
+// The cols slice passed to onCols is read-only and must not be mutated in place
+// (it remains valid to read after QueryDirect returns).
 // The slice passed to onRow (and any borrowed Bytes inside its values) is valid
 // only for the duration of the callback and must not be mutated.
 // The underlying driver.Rows is always closed before QueryDirect returns.
@@ -402,7 +410,9 @@ func (s *DirectSession) QueryDirect(
 // QueryDirectParams executes a row-returning SQL statement using pre-typed
 // []ParamValue parameters without driver.NamedValue boxing and streams rows
 // into onRow. When preParsed is nil and params is empty, general literal
-// auto-parameterization is attempted.
+// auto-parameterization is attempted. The cols slice passed to onCols is
+// read-only and must not be mutated in place (it remains valid to read after
+// QueryDirectParams returns).
 func (s *DirectSession) QueryDirectParams(
 	ctx context.Context,
 	queryStr string,
@@ -571,7 +581,8 @@ func (s *DirectSession) OpenDirectRows(ctx context.Context, queryStr string, pre
 	}, nil
 }
 
-// Columns returns the result column names.
+// Columns returns the result column names. The returned slice is read-only and
+// must not be mutated in place.
 func (r *DirectRows) Columns() []string {
 	if r == nil {
 		return nil

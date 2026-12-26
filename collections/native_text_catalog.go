@@ -27,6 +27,9 @@ type nativeTextCatalog struct {
 	projectionAdmit func(uint64) error
 	// Optional rewrite-only key-derived map/string/slice cohorts.
 	admitKey func(uint64) error
+	// Optional rewrite-only callback invoked to evict cached validity blocks
+	// before failing closed with ErrCOWCapacity on read-side admissions.
+	reclaimOnCapacity func() bool
 	// Set when the maintained query analyzer selects a V2 serving path.
 	// Other serving shapes, inspection and rewrite keep admitRecord; only the
 	// exact mutation codecs selected below replace their own record envelope.
@@ -179,6 +182,50 @@ func (n *nativeTextCatalog) withRecord(root string, key []byte, consume func([]b
 	return true, consume(value)
 }
 
+// withCapacityReclaim installs a scoped rewrite-only reclaim callback so
+// read-side COW admissions (iterator movement, key/value buffers, and pointer
+// decoder leases) evict cached validity blocks before failing closed with
+// ErrCOWCapacity. The returned restore function is idempotent.
+func (n *nativeTextCatalog) withCapacityReclaim(reclaim func() bool) func() {
+	if n == nil || reclaim == nil {
+		return func() {}
+	}
+	prevAdmit := n.admit
+	prevAdmitKey := n.admitKey
+	prevReclaim := n.reclaimOnCapacity
+	n.reclaimOnCapacity = reclaim
+	if prevAdmit != nil {
+		n.admit = func(bytes uint64) error {
+			for {
+				err := prevAdmit(bytes)
+				if err == nil || !errors.Is(err, memtable.ErrCOWCapacity) || !reclaim() {
+					return err
+				}
+			}
+		}
+	}
+	if prevAdmitKey != nil {
+		n.admitKey = func(bytes uint64) error {
+			for {
+				err := prevAdmitKey(bytes)
+				if err == nil || !errors.Is(err, memtable.ErrCOWCapacity) || !reclaim() {
+					return err
+				}
+			}
+		}
+	}
+	restored := false
+	return func() {
+		if restored {
+			return
+		}
+		restored = true
+		n.admit = prevAdmit
+		n.admitKey = prevAdmitKey
+		n.reclaimOnCapacity = prevReclaim
+	}
+}
+
 // withRecordAdmitted confines a borrowed inline record (or pointer-backed value
 // admitted via sourceAdmit) to one synchronous private codec call under the
 // original read exclusion. Unlike withRecord, temporary source buffer admission
@@ -196,11 +243,21 @@ func (n *nativeTextCatalog) withRecordAdmitted(root string, key []byte, sourceAd
 	if err != nil {
 		return false, err
 	}
-	scratch, err := r.physicalScratch()
+	var scratch *nativeDomainReadScratch
+	for {
+		scratch, err = r.physicalScratch()
+		if err == nil || !errors.Is(err, memtable.ErrCOWCapacity) || n.reclaimOnCapacity == nil || !n.reclaimOnCapacity() {
+			break
+		}
+	}
 	if err != nil {
 		return false, err
 	}
-	entry, err := domain.getEntry(key, scratch, r.readLeaf)
+	readLeaf := r.readLeaf
+	if n.reclaimOnCapacity != nil {
+		readLeaf = n.readLeafWithReclaim
+	}
+	entry, err := domain.getEntry(key, scratch, readLeaf)
 	if errors.Is(err, tree.ErrKeyNotFound) {
 		return false, nil
 	}
@@ -212,7 +269,12 @@ func (n *nativeTextCatalog) withRecordAdmitted(root string, key []byte, sourceAd
 	}
 	var value []byte
 	if entry.Flags&node.FlagPointer != 0 {
-		value, err = r.readValue(entry.ValuePtr, sourceAdmit)
+		for {
+			value, err = r.readValue(entry.ValuePtr, sourceAdmit)
+			if err == nil || !errors.Is(err, memtable.ErrCOWCapacity) || n.reclaimOnCapacity == nil || !n.reclaimOnCapacity() {
+				break
+			}
+		}
 		if err != nil {
 			return false, err
 		}
@@ -282,6 +344,15 @@ func (n *nativeTextCatalog) iteratorValue(entry node.LeafEntry, root string, key
 	return entry.Value, nil
 }
 
+func (n *nativeTextCatalog) readLeafWithReclaim(ptr page.LeafLogPtr, dst []byte) ([]byte, error) {
+	for {
+		out, err := n.read.readLeaf(ptr, dst)
+		if err == nil || !errors.Is(err, memtable.ErrCOWCapacity) || n.reclaimOnCapacity == nil || !n.reclaimOnCapacity() {
+			return out, err
+		}
+	}
+}
+
 func (n *nativeTextCatalog) iterator(root string, start, end []byte, deleted bool, max int, onInspect func(int), inspectionError func() error) (iterator.UnsafeIterator, error) {
 	if err := n.admit(memtable.COWAllocationCharge(uint64(unsafe.Sizeof(nativeTextIterator{}))) + memtable.COWAllocationCharge(uint64(len(start)+len(end))) + memtable.COWAllocationCharge(2*uint64(unsafe.Sizeof(uintptr(0))))); err != nil {
 		return nil, err
@@ -303,7 +374,11 @@ func (n *nativeTextCatalog) iterator(root string, start, end []byte, deleted boo
 	}
 	// The physical cursor retains this bound method. Construct it once on the
 	// admitted wrapper, rather than allocating another escaping closure per row.
-	it.readLeaf = n.read.readLeaf
+	if n.reclaimOnCapacity != nil {
+		it.readLeaf = n.readLeafWithReclaim
+	} else {
+		it.readLeaf = n.read.readLeaf
+	}
 	it.cursor.start, it.cursor.end = it.start, it.end
 	it.cursor.projectionOwner = n
 	it.Seek(start)
@@ -375,7 +450,14 @@ func (it *nativeTextIterator) seek(start []byte, forward bool) {
 		}
 		it.cursor.read = domain
 	}
-	scratch, err := r.physicalScratch()
+	var scratch *nativeDomainReadScratch
+	var err error
+	for {
+		scratch, err = r.physicalScratch()
+		if err == nil || !errors.Is(err, memtable.ErrCOWCapacity) || it.scope.reclaimOnCapacity == nil || !it.scope.reclaimOnCapacity() {
+			break
+		}
+	}
 	if err != nil {
 		it.err = err
 		return
@@ -420,10 +502,15 @@ func (it *nativeTextIterator) seek(start []byte, forward bool) {
 		}
 		var value []byte
 		if entry.Flags&node.FlagTombstone == 0 {
-			if it.heldVisit {
-				value, err = it.scope.iteratorValue(entry, it.root, entry.Key)
-			} else {
-				value, err = it.scope.value(entry, it.root, entry.Key)
+			for {
+				if it.heldVisit {
+					value, err = it.scope.iteratorValue(entry, it.root, entry.Key)
+				} else {
+					value, err = it.scope.value(entry, it.root, entry.Key)
+				}
+				if err == nil || !errors.Is(err, memtable.ErrCOWCapacity) || it.scope.reclaimOnCapacity == nil || !it.scope.reclaimOnCapacity() {
+					break
+				}
 			}
 			if err != nil {
 				it.err = err

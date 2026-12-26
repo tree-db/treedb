@@ -154,10 +154,11 @@ func mergeStagedSerialValues(mgr *collections.CollectionManager, table string, c
 			continue
 		}
 		key := serialSeqKey{dbID: dbID, table: table, column: colName}
-		entry := lockSerialSeqEntry(key)
+		entry := lockSerialSeqEntryForPersist(key)
 		if !entry.initialized || val > entry.persistedHighWater {
 			if err := persistSerialValueFn(mgr, table, colName, val); err != nil {
-				entry.mu.Unlock()
+				entry.armFastPathLocked()
+				unlockSerialSeqEntryForPersist(entry)
 				return err
 			}
 			entry.persistedHighWater = val
@@ -166,7 +167,8 @@ func mergeStagedSerialValues(mgr *collections.CollectionManager, table string, c
 			entry.cur = val
 			entry.initialized = true
 		}
-		entry.mu.Unlock()
+		entry.armFastPathLocked()
+		unlockSerialSeqEntryForPersist(entry)
 	}
 	return nil
 }

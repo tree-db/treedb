@@ -6,6 +6,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"unicode/utf16"
 	"unicode/utf8"
 
@@ -13,30 +14,39 @@ import (
 )
 
 const (
-	// DefaultParseCacheCap is the default capacity of the LRU parsed-AST cache.
+	// DefaultParseCacheCap is the default capacity of the sharded parsed-AST cache.
 	DefaultParseCacheCap = 256
+
+	parseCacheShards      = 64
+	parseCacheMinShardCap = 8
 )
 
-type lruEntry struct {
-	key  string
-	stmt Stmt
-	prev int32
-	next int32
-	used bool
+type parseCacheEntry struct {
+	key        string
+	stmt       Stmt
+	referenced atomic.Bool
 }
 
-// ParseCache is a thread-safe fixed-capacity LRU cache of schema-independent
-// parsed SQL ASTs. Cache hits perform zero heap allocations by returning a
-// shared read-only Stmt; callers must treat cached ASTs as immutable and use
-// ParseUncached if they need a mutable copy.
-type ParseCache struct {
-	mu      sync.Mutex
+type parseCacheShard struct {
+	mu      sync.RWMutex
 	cap     int32
-	head    int32
-	tail    int32
 	count   int32
-	entries []lruEntry
+	hand    int32
+	_       int32
+	entries []parseCacheEntry
 	index   map[string]int32
+	// Pad to 128 bytes (2x 64-byte cache lines) to eliminate false sharing
+	// between adjacent shards under concurrent RLock/RUnlock traffic.
+	_ [56]byte
+}
+
+// ParseCache is a thread-safe fixed-capacity sharded cache of schema-independent
+// parsed SQL ASTs. Cache hits take only a per-shard RLock and perform zero heap
+// allocations by returning a shared read-only Stmt; callers must treat cached
+// ASTs as immutable and use ParseUncached if they need a mutable copy.
+type ParseCache struct {
+	shards    []parseCacheShard
+	shardMask uint64
 }
 
 // NewParseCache creates a ParseCache with the given capacity (defaults to 256 if <= 0).
@@ -44,58 +54,109 @@ func NewParseCache(capacity int) *ParseCache {
 	if capacity <= 0 {
 		capacity = DefaultParseCacheCap
 	}
-	return &ParseCache{
-		cap:     int32(capacity),
-		head:    -1,
-		tail:    -1,
-		entries: make([]lruEntry, capacity),
-		index:   make(map[string]int32, capacity),
+	numShards := 1
+	for numShards < parseCacheShards && capacity >= (numShards*2)*parseCacheMinShardCap {
+		numShards *= 2
 	}
+	baseCap := capacity / numShards
+	rem := capacity % numShards
+	shards := make([]parseCacheShard, numShards)
+	for i := range shards {
+		sc := baseCap
+		if i < rem {
+			sc++
+		}
+		s := &shards[i]
+		s.cap = int32(sc)
+		s.entries = make([]parseCacheEntry, sc)
+		s.index = make(map[string]int32, sc)
+	}
+	return &ParseCache{
+		shards:    shards,
+		shardMask: uint64(numShards - 1),
+	}
+}
+
+func hashSQLString(s string) uint64 {
+	const (
+		offset64 = 14695981039346656037
+		prime64  = 1099511628211
+	)
+	h := uint64(offset64)
+	for i := 0; i < len(s); i++ {
+		h ^= uint64(s[i])
+		h *= prime64
+	}
+	return h ^ (h >> 32)
+}
+
+func (c *ParseCache) shardFor(sqlStr string) *parseCacheShard {
+	if c.shardMask == 0 {
+		return &c.shards[0]
+	}
+	return &c.shards[hashSQLString(sqlStr)&c.shardMask]
 }
 
 // Get retrieves a cached Stmt by SQL string with zero heap allocations on hit.
 func (c *ParseCache) Get(sqlStr string) (Stmt, bool) {
-	c.mu.Lock()
-	idx, ok := c.index[sqlStr]
+	s := c.shardFor(sqlStr)
+	s.mu.RLock()
+	idx, ok := s.index[sqlStr]
 	if !ok {
-		c.mu.Unlock()
+		s.mu.RUnlock()
 		return nil, false
 	}
-	c.moveToFrontLocked(idx)
-	stmt := c.entries[idx].stmt
-	c.mu.Unlock()
+	e := &s.entries[idx]
+	stmt := e.stmt
+	if !e.referenced.Load() {
+		e.referenced.Store(true)
+	}
+	s.mu.RUnlock()
 	return stmt, true
 }
 
-// Put inserts or updates a parsed Stmt in the LRU cache.
+// Put inserts or updates a parsed Stmt in the sharded cache using clock
+// (second-chance) eviction.
 func (c *ParseCache) Put(sqlStr string, stmt Stmt) {
-	c.mu.Lock()
-	if idx, ok := c.index[sqlStr]; ok {
-		c.entries[idx].stmt = stmt
-		c.moveToFrontLocked(idx)
-		c.mu.Unlock()
+	s := c.shardFor(sqlStr)
+	s.mu.Lock()
+	if idx, ok := s.index[sqlStr]; ok {
+		e := &s.entries[idx]
+		e.stmt = stmt
+		if !e.referenced.Load() {
+			e.referenced.Store(true)
+		}
+		s.mu.Unlock()
 		return
 	}
 	var idx int32
-	if c.count < c.cap {
-		idx = c.count
-		c.count++
+	if s.count < s.cap {
+		idx = s.count
+		s.count++
 	} else {
-		// Evict tail.
-		idx = c.tail
-		delete(c.index, c.entries[idx].key)
-		c.unlinkLocked(idx)
+		for {
+			cand := s.hand
+			s.hand++
+			if s.hand >= s.cap {
+				s.hand = 0
+			}
+			e := &s.entries[cand]
+			if e.referenced.Load() {
+				e.referenced.Store(false)
+				continue
+			}
+			idx = cand
+			delete(s.index, e.key)
+			break
+		}
 	}
-	c.entries[idx] = lruEntry{
-		key:  sqlStr,
-		stmt: stmt,
-		prev: -1,
-		next: -1,
-		used: true,
-	}
-	c.index[sqlStr] = idx
-	c.pushFrontLocked(idx)
-	c.mu.Unlock()
+	key := strings.Clone(sqlStr)
+	e := &s.entries[idx]
+	e.key = key
+	e.stmt = stmt
+	e.referenced.Store(false)
+	s.index[key] = idx
+	s.mu.Unlock()
 }
 
 // Parse returns the parsed AST for sqlStr, using the cache when available.
@@ -112,56 +173,27 @@ func (c *ParseCache) Parse(sqlStr string) (Stmt, error) {
 	return stmt, nil
 }
 
-// Clear resets the cache.
+// Clear atomically resets every shard in the cache.
 func (c *ParseCache) Clear() {
-	c.mu.Lock()
-	clear(c.index)
-	clear(c.entries)
-	c.head = -1
-	c.tail = -1
-	c.count = 0
-	c.mu.Unlock()
-}
-
-func (c *ParseCache) unlinkLocked(idx int32) {
-	e := &c.entries[idx]
-	if e.prev != -1 {
-		c.entries[e.prev].next = e.next
-	} else {
-		c.head = e.next
+	for i := range c.shards {
+		c.shards[i].mu.Lock()
 	}
-	if e.next != -1 {
-		c.entries[e.next].prev = e.prev
-	} else {
-		c.tail = e.prev
+	for i := range c.shards {
+		s := &c.shards[i]
+		clear(s.index)
+		clear(s.entries)
+		s.count = 0
+		s.hand = 0
 	}
-	e.prev = -1
-	e.next = -1
-}
-
-func (c *ParseCache) pushFrontLocked(idx int32) {
-	e := &c.entries[idx]
-	e.prev = -1
-	e.next = c.head
-	if c.head != -1 {
-		c.entries[c.head].prev = idx
-	} else {
-		c.tail = idx
+	for i := len(c.shards) - 1; i >= 0; i-- {
+		c.shards[i].mu.Unlock()
 	}
-	c.head = idx
-}
-
-func (c *ParseCache) moveToFrontLocked(idx int32) {
-	if c.head == idx {
-		return
-	}
-	c.unlinkLocked(idx)
-	c.pushFrontLocked(idx)
 }
 
 var defaultParseCache = NewParseCache(DefaultParseCacheCap)
 
-// Parse parses sqlStr using the package-level 256-entry LRU parsed-AST cache.
+// Parse parses sqlStr using the package-level sharded parsed-AST cache
+// (DefaultParseCacheCap entries).
 func Parse(sqlStr string) (Stmt, error) {
 	return defaultParseCache.Parse(sqlStr)
 }

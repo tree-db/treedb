@@ -50,6 +50,16 @@ func viewTx(ctx context.Context, mgr *collections.CollectionManager) *collection
 
 func readViewRecord(ctx context.Context, mgr *collections.CollectionManager, name string) ([]byte, error) {
 	if tx := viewTx(ctx, mgr); tx != nil {
+		// Check catalog existence before allocating []byte(name): tx.Get's
+		// documentID parameter escapes to the heap, so short-circuiting here
+		// keeps the common no-views path strictly zero-allocation.
+		exists, err := tx.CollectionExistsInTx(reservedViewsCollection)
+		if err != nil {
+			return nil, err
+		}
+		if !exists {
+			return nil, nil
+		}
 		b, err := tx.Get(reservedViewsCollection, []byte(name))
 		if errors.Is(err, collections.ErrCollectionNotFound) {
 			return nil, nil

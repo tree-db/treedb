@@ -41,7 +41,7 @@ func (b *COWBudget) NewNativeCOWWriter(sourceOwnerBytes uint64) (*COWWriter, err
 	b.mu.Lock()
 	// This private generation has no other writer/root yet. Include the entire
 	// independently held cohort in its finite generation capacity, too.
-	if !cowFits(b.limits.MaxGenerationBytes, w.generation.history, lease.charge) {
+	if !cowFits(b.limits.MaxGenerationBytes, w.generation.historyLocked(), lease.charge) {
 		b.mu.Unlock()
 		retirement := w.Close()
 		w = nil
@@ -52,6 +52,7 @@ func (b *COWBudget) NewNativeCOWWriter(sourceOwnerBytes uint64) (*COWWriter, err
 		return nil, ErrCOWCapacity
 	}
 	w.generation.nativeSource = cell
+	w.generation.addHistoryLocked(lease.charge)
 	b.mu.Unlock()
 	return w, nil
 }
@@ -59,11 +60,7 @@ func (b *COWBudget) NewNativeCOWWriter(sourceOwnerBytes uint64) (*COWWriter, err
 // generationHistoryLocked includes native metadata in the same original
 // generation limit without duplicating its independently held byte accounting.
 func (g *cowGeneration) generationHistoryLocked() uint64 {
-	history := g.history
-	if g.nativeSource != nil {
-		history += g.nativeSource.lease.charge // constructor proved the finite sum
-	}
-	return history
+	return g.historyAtomic.Load()
 }
 
 // claimLocked acquires one original captured-source accounting edge. The caller
@@ -104,6 +101,7 @@ func (c *COWNativeSourceReservation) takeFinalLeaseLocked() *COWExternalLease {
 	}
 	lease := c.lease
 	c.budget.stats.Sources--
+	c.budget.updateFastStatsLocked()
 	c.lease = nil
 	c.budget = nil
 	c.capacity = 0

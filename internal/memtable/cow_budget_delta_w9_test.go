@@ -15,7 +15,7 @@ import (
 
 func TestW9_2_AcquireExternalResizableValueGuardsZeroAllocAndAccounting(t *testing.T) {
 	if got := unsafe.Sizeof(COWExternalLease{}); got != 24 {
-		t.Fatalf("unsafe.Sizeof(COWExternalLease{})=%d, want 24 (must fit in existing struct padding)", got)
+		t.Fatalf("unsafe.Sizeof(COWExternalLease{})=%d, want 24", got)
 	}
 	if got := unsafe.Sizeof(COWRoot{}); got != 88 {
 		t.Fatalf("unsafe.Sizeof(COWRoot{})=%d, want 88 (must not grow COWRoot)", got)
@@ -80,8 +80,8 @@ func TestW9_2_AcquireExternalResizableValueGuardsZeroAllocAndAccounting(t *testi
 		t.Fatal("TakeIdleBatchScratchIntoLease accepted embedded resizable lease")
 	}
 
-	// Grow past cowFastExtMaxLease (promotes to b.mu slow path) and shrink back.
-	const largeBytes = cowFastExtMaxLease + 8192
+	// Grow past fast-shard maxLease (promotes to b.mu slow path) and shrink back.
+	largeBytes := b.fastExt.maxLease + 8192
 	if err := lease.Resize(largeBytes); err != nil {
 		t.Fatalf("promoted Resize grow: %v", err)
 	}
@@ -154,7 +154,7 @@ func TestW9_2_AcquireExternalResizableValueGuardsZeroAllocAndAccounting(t *testi
 					return
 				}
 				if (id+i)%19 == 0 {
-					if err := l.Resize(cowFastExtMaxLease + 4096); err != nil {
+					if err := l.Resize(b.fastExt.maxLease + 4096); err != nil {
 						l.Close()
 						errCh <- err
 						return

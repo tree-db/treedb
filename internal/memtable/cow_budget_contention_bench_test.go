@@ -18,26 +18,26 @@ func TestCOWBudgetFastResizeConcurrencyAndInvariants(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if l.fastSlot == 0 {
-		t.Fatalf("expected fast-path lease, got fastSlot=0")
+	if cowLeaseEpochOf(atomic.LoadUint32(&l.state)) == 0 {
+		t.Fatalf("expected fast-path lease, got epoch=0")
 	}
-	initSlot := l.fastSlot
+	initEpoch := cowLeaseEpochOf(atomic.LoadUint32(&l.state))
 	initCharge := l.charge
 
 	// No-op Resize keeps lease on its fast shard.
 	if err := l.Resize(128); err != nil {
 		t.Fatalf("noop Resize: %v", err)
 	}
-	if l.fastSlot != initSlot || l.charge != initCharge || atomic.LoadUint32(&l.state) != cowLeaseStateOpen {
-		t.Fatalf("noop Resize promoted or altered fast lease: slot=%d state=%d charge=%d", l.fastSlot, l.state, l.charge)
+	if cur := atomic.LoadUint32(&l.state); cowLeaseEpochOf(cur) != initEpoch || l.charge != initCharge || cowLeaseStateOf(cur) != cowLeaseStateOpen {
+		t.Fatalf("noop Resize promoted or altered fast lease: epoch=%d state=%d charge=%d", cowLeaseEpochOf(cur), cowLeaseStateOf(cur), l.charge)
 	}
 
 	// Small grow stays on fast shard and updates stats & PeakBytes.
 	if err := l.Resize(2048); err != nil {
 		t.Fatalf("small grow Resize: %v", err)
 	}
-	if atomic.LoadUint32(&l.state) != cowLeaseStateOpen {
-		t.Fatalf("small grow Resize promoted fast lease: state=%d", l.state)
+	if cowLeaseStateOf(atomic.LoadUint32(&l.state)) != cowLeaseStateOpen {
+		t.Fatalf("small grow Resize promoted fast lease: state=%d", cowLeaseStateOf(atomic.LoadUint32(&l.state)))
 	}
 	afterGrow := b.Stats()
 	if afterGrow.ExternalBytes-base.ExternalBytes != l.charge || afterGrow.PeakBytes < afterGrow.TotalBytes {
@@ -48,20 +48,20 @@ func TestCOWBudgetFastResizeConcurrencyAndInvariants(t *testing.T) {
 	if err := l.Resize(256); err != nil {
 		t.Fatalf("small shrink Resize: %v", err)
 	}
-	if atomic.LoadUint32(&l.state) != cowLeaseStateOpen {
-		t.Fatalf("small shrink Resize promoted fast lease: state=%d", l.state)
+	if cowLeaseStateOf(atomic.LoadUint32(&l.state)) != cowLeaseStateOpen {
+		t.Fatalf("small shrink Resize promoted fast lease: state=%d", cowLeaseStateOf(atomic.LoadUint32(&l.state)))
 	}
 	afterShrink := b.Stats()
 	if afterShrink.ExternalBytes-base.ExternalBytes != l.charge || afterShrink.PeakBytes < afterGrow.PeakBytes {
 		t.Fatalf("unexpected stats after shrink: grow=%+v shrink=%+v charge=%d", afterGrow, afterShrink, l.charge)
 	}
 
-	// Grow past cowFastExtMaxLease falls back to b.mu and promotes cleanly.
-	if err := l.Resize(cowFastExtMaxLease + 4096); err != nil {
+	// Grow past fast-shard maxLease falls back to b.mu and promotes cleanly.
+	if err := l.Resize(b.fastExt.maxLease + 4096); err != nil {
 		t.Fatalf("large grow Resize: %v", err)
 	}
-	if atomic.LoadUint32(&l.state) != cowLeaseStateLocked {
-		t.Fatalf("large grow Resize did not promote lease: state=%d", l.state)
+	if cowLeaseStateOf(atomic.LoadUint32(&l.state)) != cowLeaseStateLocked {
+		t.Fatalf("large grow Resize did not promote lease: state=%d", cowLeaseStateOf(atomic.LoadUint32(&l.state)))
 	}
 	l.Close()
 

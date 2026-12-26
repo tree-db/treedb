@@ -50,7 +50,21 @@ func viewTx(ctx context.Context, mgr *collections.CollectionManager) *collection
 
 func readViewRecord(ctx context.Context, mgr *collections.CollectionManager, name string) ([]byte, error) {
 	if tx := viewTx(ctx, mgr); tx != nil {
-		b, err := tx.Get(reservedViewsCollection, []byte(name))
+		exists, err := tx.CollectionExistsInTx(reservedViewsCollection)
+		if err != nil {
+			return nil, err
+		}
+		if !exists {
+			return nil, nil
+		}
+		var idBuf [64]byte
+		var id []byte
+		if len(name) <= len(idBuf) {
+			id = append(idBuf[:0], name...)
+		} else {
+			id = []byte(name)
+		}
+		b, err := tx.Get(reservedViewsCollection, id)
 		if errors.Is(err, collections.ErrCollectionNotFound) {
 			return nil, nil
 		}
@@ -63,7 +77,14 @@ func readViewRecord(ctx context.Context, mgr *collections.CollectionManager, nam
 	if err != nil {
 		return nil, err
 	}
-	return col.Get([]byte(name))
+	var idBuf [64]byte
+	var id []byte
+	if len(name) <= len(idBuf) {
+		id = append(idBuf[:0], name...)
+	} else {
+		id = []byte(name)
+	}
+	return col.Get(id)
 }
 
 // View definitions are regular JSON records. Use the same transaction for

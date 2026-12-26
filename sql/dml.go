@@ -3138,6 +3138,74 @@ type serialSeqEntry struct {
 	// prevents a preempted reader from ever succeeding CAS(0, 1) on eviction).
 	curAtomic       atomic.Int64
 	highWaterAtomic atomic.Int64
+	// Double-buffered async high-water prefetch state.
+	// Strict lock order: prefetchMu is ALWAYS acquired outside e.mu, and
+	// prefetchWG.Wait() is NEVER called while holding e.mu or prefetchMu.
+	prefetchActive atomic.Bool
+	prefetchMu     sync.Mutex
+	prefetchWG     sync.WaitGroup
+}
+
+func (e *serialSeqEntry) startPrefetch(mgr *collections.CollectionManager, table, colName string, hw int64) {
+	e.mu.Lock()
+	if e.evicted || !e.initialized || e.persistedHighWater != hw || serialTableResetActive.Load() != 0 || e.persistedHighWater == math.MaxInt64 {
+		e.mu.Unlock()
+		e.prefetchActive.Store(false)
+		return
+	}
+	persistFn := persistSerialValueFn
+	e.prefetchWG.Add(1)
+	e.mu.Unlock()
+
+	go func() {
+		defer e.prefetchWG.Done()
+		e.runPrefetch(mgr, table, colName, hw, persistFn)
+	}()
+}
+
+func (e *serialSeqEntry) runPrefetch(
+	mgr *collections.CollectionManager,
+	table, colName string,
+	hw int64,
+	persistFn func(*collections.CollectionManager, string, string, int64) error,
+) {
+	cleared := false
+	defer func() {
+		if !cleared {
+			e.prefetchActive.Store(false)
+		}
+	}()
+
+	e.prefetchMu.Lock()
+	defer e.prefetchMu.Unlock()
+
+	e.mu.Lock()
+	if e.evicted || !e.initialized || e.persistedHighWater != hw || serialTableResetActive.Load() != 0 || e.persistedHighWater == math.MaxInt64 {
+		e.mu.Unlock()
+		return
+	}
+	remaining := math.MaxInt64 - e.persistedHighWater
+	step := serialReserveBlockSize
+	if remaining < step {
+		step = remaining
+	}
+	targetHW := e.persistedHighWater + step
+	e.mu.Unlock()
+
+	if err := persistFn(mgr, table, colName, targetHW); err != nil {
+		return
+	}
+
+	e.mu.Lock()
+	if !e.evicted && e.initialized && targetHW > e.persistedHighWater {
+		e.persistedHighWater = targetHW
+		e.prefetchActive.Store(false)
+		cleared = true
+		if e.curAtomic.Load() >= 0 {
+			e.highWaterAtomic.Store(targetHW)
+		}
+	}
+	e.mu.Unlock()
 }
 
 func (e *serialSeqEntry) disarmFastPathLocked() {
@@ -3219,11 +3287,11 @@ func evictSerialSeqEntry(key serialSeqKey) {
 		e.mu.Lock()
 		e.evicted = true
 		e.initialized = false
-		e.highWaterAtomic.Store(0)
-		e.curAtomic.Store(-1)
+		e.disarmFastPathLocked()
 		e.cur = 0
 		e.persistedHighWater = 0
 		e.mu.Unlock()
+		e.prefetchWG.Wait()
 	}
 }
 
@@ -3377,11 +3445,13 @@ func deletePersistedTableSerialSequences(mgr *collections.CollectionManager, tab
 		e.mu.Lock()
 		e.evicted = true
 		e.initialized = false
-		e.highWaterAtomic.Store(0)
-		e.curAtomic.Store(-1)
+		e.disarmFastPathLocked()
 		e.cur = 0
 		e.persistedHighWater = 0
 		e.mu.Unlock()
+	}
+	for _, e := range evicted {
+		e.prefetchWG.Wait()
 	}
 	deletePersistedTableSerialDocsFn(mgr, table)
 }
@@ -3396,14 +3466,26 @@ func initColumnSerialSequence(mgr *collections.CollectionManager, table, colName
 	}
 	key := serialSeqKey{dbID: mgr.BackendIdentity(), table: table, column: colName}
 	if initialVal > 0 {
-		entry := lockSerialSeqEntry(key)
-		defer entry.mu.Unlock()
-		entry.initialized = true
-		entry.cur = initialVal
-		entry.persistedHighWater = initialVal
-		_ = persistSerialValueFn(mgr, table, colName, initialVal)
-		entry.armFastPathLocked()
-		return
+		for {
+			entry := lockSerialSeqEntry(key)
+			entry.mu.Unlock()
+			entry.prefetchMu.Lock()
+			entry.mu.Lock()
+			if entry.evicted {
+				entry.mu.Unlock()
+				entry.prefetchMu.Unlock()
+				continue
+			}
+			entry.disarmFastPathLocked()
+			entry.initialized = true
+			entry.cur = initialVal
+			entry.persistedHighWater = initialVal
+			_ = persistSerialValueFn(mgr, table, colName, initialVal)
+			entry.armFastPathLocked()
+			entry.mu.Unlock()
+			entry.prefetchMu.Unlock()
+			return
+		}
 	}
 	evictSerialSeqEntry(key)
 	if col, err := mgr.OpenCollection(reservedSequencesCollection); err == nil {
@@ -3486,49 +3568,87 @@ func nextSerialValue(
 				if c < 0 || c >= hw || c == math.MaxInt64 {
 					break
 				}
-				if e.curAtomic.CompareAndSwap(c, c+1) {
-					return c + 1, nil
+				nextVal := c + 1
+				if e.curAtomic.CompareAndSwap(c, nextVal) {
+					if hw < math.MaxInt64 &&
+						nextVal == hw-serialReserveBlockSize/4 &&
+						serialTableResetActive.Load() == 0 &&
+						e.prefetchActive.CompareAndSwap(false, true) {
+						e.startPrefetch(mgr, table, colName, hw)
+					}
+					return nextVal, nil
 				}
 			}
 		}
 	}
-	entry := lockSerialSeqEntry(key)
-	defer entry.mu.Unlock()
-	if !entry.initialized {
-		persisted, _, err := loadPersistedSerialValue(mgr, table, colName)
-		if err != nil {
-			return 0, err
+	for {
+		entry := lockSerialSeqEntry(key)
+		if !entry.initialized {
+			persisted, _, err := loadPersistedSerialValue(mgr, table, colName)
+			if err != nil {
+				entry.mu.Unlock()
+				return 0, err
+			}
+			maxVal, err := seedSerialColumnMax(ctx, mgr, col, table, colName)
+			if err != nil {
+				entry.mu.Unlock()
+				return 0, err
+			}
+			if persisted > maxVal {
+				maxVal = persisted
+			}
+			entry.cur = maxVal
+			entry.persistedHighWater = persisted
+			entry.initialized = true
 		}
-		maxVal, err := seedSerialColumnMax(ctx, mgr, col, table, colName)
-		if err != nil {
-			return 0, err
+		if entry.cur == math.MaxInt64 {
+			entry.mu.Unlock()
+			return 0, fmt.Errorf("treedb/sql: SERIAL sequence overflow on column %q", colName)
 		}
-		if persisted > maxVal {
-			maxVal = persisted
+		if entry.cur >= entry.persistedHighWater {
+			// Strict lock order: acquire prefetchMu outside e.mu to serialize
+			// against any in-flight async high-water prefetch without deadlock.
+			entry.mu.Unlock()
+			entry.prefetchMu.Lock()
+			entry.mu.Lock()
+			if entry.evicted {
+				entry.mu.Unlock()
+				entry.prefetchMu.Unlock()
+				continue
+			}
+			entry.disarmFastPathLocked()
+			if entry.cur == math.MaxInt64 {
+				entry.mu.Unlock()
+				entry.prefetchMu.Unlock()
+				return 0, fmt.Errorf("treedb/sql: SERIAL sequence overflow on column %q", colName)
+			}
+			if entry.cur >= entry.persistedHighWater {
+				remaining := math.MaxInt64 - entry.cur
+				step := serialReserveBlockSize
+				if remaining < step {
+					step = remaining
+				}
+				newHighWater := entry.cur + step
+				if err := persistSerialValueFn(mgr, table, colName, newHighWater); err != nil {
+					entry.mu.Unlock()
+					entry.prefetchMu.Unlock()
+					return 0, err
+				}
+				entry.persistedHighWater = newHighWater
+			}
+			next := entry.cur + 1
+			entry.cur = next
+			entry.armFastPathLocked()
+			entry.mu.Unlock()
+			entry.prefetchMu.Unlock()
+			return next, nil
 		}
-		entry.cur = maxVal
-		entry.persistedHighWater = persisted
-		entry.initialized = true
+		next := entry.cur + 1
+		entry.cur = next
+		entry.armFastPathLocked()
+		entry.mu.Unlock()
+		return next, nil
 	}
-	if entry.cur == math.MaxInt64 {
-		return 0, fmt.Errorf("treedb/sql: SERIAL sequence overflow on column %q", colName)
-	}
-	if entry.cur >= entry.persistedHighWater {
-		remaining := math.MaxInt64 - entry.cur
-		step := serialReserveBlockSize
-		if remaining < step {
-			step = remaining
-		}
-		newHighWater := entry.cur + step
-		if err := persistSerialValueFn(mgr, table, colName, newHighWater); err != nil {
-			return 0, err
-		}
-		entry.persistedHighWater = newHighWater
-	}
-	next := entry.cur + 1
-	entry.cur = next
-	entry.armFastPathLocked()
-	return next, nil
 }
 
 func observeSerialValue(
@@ -3548,39 +3668,67 @@ func observeSerialValue(
 		dbID = mgr.BackendIdentity()
 	}
 	key := serialSeqKey{dbID: dbID, table: table, column: colName}
-	entry := lockSerialSeqEntry(key)
-	defer entry.mu.Unlock()
-	if !entry.initialized {
-		persisted, _, err := loadPersistedSerialValue(mgr, table, colName)
-		if err != nil {
-			return err
+	for {
+		entry := lockSerialSeqEntry(key)
+		if !entry.initialized {
+			persisted, _, err := loadPersistedSerialValue(mgr, table, colName)
+			if err != nil {
+				entry.mu.Unlock()
+				return err
+			}
+			maxVal, err := seedSerialColumnMax(ctx, mgr, col, table, colName)
+			if err != nil {
+				entry.mu.Unlock()
+				return err
+			}
+			if persisted > maxVal {
+				maxVal = persisted
+			}
+			entry.cur = maxVal
+			entry.persistedHighWater = persisted
+			entry.initialized = true
 		}
-		maxVal, err := seedSerialColumnMax(ctx, mgr, col, table, colName)
-		if err != nil {
-			return err
+		target := val
+		if entry.cur > target {
+			target = entry.cur
 		}
-		if persisted > maxVal {
-			maxVal = persisted
+		if target > entry.persistedHighWater {
+			entry.mu.Unlock()
+			entry.prefetchMu.Lock()
+			entry.mu.Lock()
+			if entry.evicted {
+				entry.mu.Unlock()
+				entry.prefetchMu.Unlock()
+				continue
+			}
+			entry.disarmFastPathLocked()
+			target = val
+			if entry.cur > target {
+				target = entry.cur
+			}
+			if target > entry.persistedHighWater {
+				if err := persistSerialValueFn(mgr, table, colName, target); err != nil {
+					entry.mu.Unlock()
+					entry.prefetchMu.Unlock()
+					return err
+				}
+				entry.persistedHighWater = target
+			}
+			if target > entry.cur {
+				entry.cur = target
+			}
+			entry.armFastPathLocked()
+			entry.mu.Unlock()
+			entry.prefetchMu.Unlock()
+			return nil
 		}
-		entry.cur = maxVal
-		entry.persistedHighWater = persisted
-		entry.initialized = true
-	}
-	target := val
-	if entry.cur > target {
-		target = entry.cur
-	}
-	if target > entry.persistedHighWater {
-		if err := persistSerialValueFn(mgr, table, colName, target); err != nil {
-			return err
+		if target > entry.cur {
+			entry.cur = target
 		}
-		entry.persistedHighWater = target
+		entry.armFastPathLocked()
+		entry.mu.Unlock()
+		return nil
 	}
-	if target > entry.cur {
-		entry.cur = target
-	}
-	entry.armFastPathLocked()
-	return nil
 }
 
 func isDefaultKeywordExpr(expr Expr) bool {

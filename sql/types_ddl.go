@@ -277,19 +277,17 @@ func putTypesDoc(col *collections.Collection, id, payload []byte) error {
 	}
 	if len(existing) > 0 {
 		matched, err := col.Replace(id, payload)
+		invalidateTypesCatalogCache()
 		if err != nil {
 			return err
 		}
 		if matched {
-			invalidateTypesCatalogCache()
 			return nil
 		}
 	}
-	if _, err := col.InsertBatch([][]byte{id}, [][]byte{payload}); err != nil {
-		return err
-	}
+	_, err = col.InsertBatch([][]byte{id}, [][]byte{payload})
 	invalidateTypesCatalogCache()
-	return nil
+	return err
 }
 
 func scanAllTypesDocs(col *collections.Collection) ([]collections.DocumentRecord, error) {
@@ -1390,7 +1388,13 @@ func loadTableEnumColumnsCacheMiss(
 	if typesCatalogGlobalEpoch.Load()+1 == readEpoch {
 		var nextTbls map[string]map[string]*persistedUserType
 		if entry.epoch.Load() == readEpoch {
-			if prev := entry.tables.Load(); prev != nil && len(*prev) < typesCacheMaxTables {
+			if prev := entry.tables.Load(); prev != nil {
+				if _, exists := (*prev)[tableName]; !exists && len(*prev) >= typesCacheMaxTables {
+					// Preserve the warm 512-table snapshot instead of discarding
+					// all cached entries on an overflow miss in the same epoch.
+					entry.mu.Unlock()
+					return out, nil
+				}
 				nextTbls = make(map[string]map[string]*persistedUserType, len(*prev)+1)
 				for k, v := range *prev {
 					nextTbls[k] = v

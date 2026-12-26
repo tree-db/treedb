@@ -93,10 +93,11 @@ func (c *NativeSemanticCapture) Release() error {
 	if c == nil {
 		return nil
 	}
-	err := c.Close()
-	if c.pooled.CompareAndSwap(true, false) {
-		nativeSemanticCapturePool.Put(c)
+	if !c.pooled.CompareAndSwap(true, false) {
+		return c.Close()
 	}
+	err := c.Close()
+	nativeSemanticCapturePool.Put(c)
 	return err
 }
 

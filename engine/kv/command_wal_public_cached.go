@@ -1975,14 +1975,7 @@ func (tdb *DB) PrepareNativeCommandWAL(bytes int, durable bool) (db.NativeComman
 	// bulk peer limits without leaking bulk delays onto 4-63 KiB point writes.
 	bulkWaiter := durable && bytes == 0
 	completion := nativePublicCommandWALCompletionPool.Get().(*nativePublicCommandWALCompletion)
-	*completion = nativePublicCommandWALCompletion{
-		db:            tdb,
-		bytes:         bytes,
-		durable:       durable,
-		announced:     durable,
-		announcedBulk: bulkWaiter,
-		pooled:        true,
-	}
+	*completion = nativePublicCommandWALCompletion{db: tdb, bytes: bytes, durable: durable, announced: durable, announcedBulk: bulkWaiter, pooled: true}
 	if durable {
 		// Announce before native producer serialization, without holding a public
 		// gate. The existing coordinator can now distinguish queued producers

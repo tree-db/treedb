@@ -387,7 +387,7 @@ func TestVacuumIndexOnlineBindsDescriptorlessOlderRootClosure(t *testing.T) {
 				test.mutate(roots, key)
 			}
 			var stats VacuumOnlineStats
-			err = database.vacuumIndexOnlineRebuildV1(context.Background(), false, nil, roots, nil, time.Now(), &stats)
+			err = database.vacuumIndexOnlineRebuildV1(context.Background(), false, nil, roots, nil, time.Now(), &stats, false)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -491,7 +491,7 @@ func TestVacuumIndexOnlineBindsDescriptorlessCurrentRootClosure(t *testing.T) {
 				test.mutate(roots, key)
 			}
 			var stats VacuumOnlineStats
-			err = database.vacuumIndexOnlineRebuildV1(context.Background(), false, nil, roots, nil, time.Now(), &stats)
+			err = database.vacuumIndexOnlineRebuildV1(context.Background(), false, nil, roots, nil, time.Now(), &stats, false)
 			if err != nil {
 				t.Fatal(err)
 			}

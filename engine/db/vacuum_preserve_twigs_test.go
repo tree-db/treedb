@@ -730,3 +730,79 @@ func TestVacuumPreserveTwigs_ExplicitVacuumIndexOnlineStillDrainsDirtyTwigs(t *t
 		vacuumPreserveTwigsVerifyModel(t, d, model)
 	})
 }
+
+func TestVacuumPreserveTwigs_ExplicitVacuumReplayDoesNotReDirtyTwigs(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("online vacuum unsupported on windows")
+	}
+
+	_, _, d, leafLog, model := openBloatedDirtyTwigDB(t, false)
+	defer func() {
+		if leafLog != nil {
+			d.SetLeafPageLog(nil)
+			_ = leafLog.Close()
+		}
+		_ = d.Close()
+	}()
+
+	// Inject an eligible sparse inline overwrite batch AFTER pre-vacuum twig
+	// drain and base rebuild, immediately before late catch-up / tail replay.
+	// Explicit VacuumIndexOnline (skipTwigDrain=false) must keep Twig-Log
+	// disabled on newZ during replay so the replayed batch lands directly in
+	// canonical leaves instead of re-dirtying twigs before cutover.
+	var injected atomic.Bool
+	valPad := bytes.Repeat([]byte("R"), 112)
+	d.vacuumPreflushHook = func() error {
+		if !injected.CompareAndSwap(false, true) {
+			return nil
+		}
+		b := d.NewBatch()
+		for j := 0; j < 12; j++ {
+			idx := (j*83 + 17) % 2400
+			k := fmt.Sprintf("user:%08d", idx*2)
+			v := append([]byte(fmt.Sprintf("rpl:%08d:", idx)), valPad...)
+			if err := b.Set([]byte(k), v); err != nil {
+				_ = b.Close()
+				return err
+			}
+			model[k] = append([]byte(nil), v...)
+		}
+		err := b.Write()
+		_ = b.Close()
+		return err
+	}
+	defer func() { d.vacuumPreflushHook = nil }()
+
+	if err := d.VacuumIndexOnline(context.Background()); err != nil {
+		t.Fatalf("VacuumIndexOnline: %v", err)
+	}
+	if !injected.Load() {
+		t.Fatalf("expected vacuumPreflushHook to inject replay batch")
+	}
+	if dirty, err := d.hasAnyDirtyTwigFast(); err != nil || dirty {
+		t.Fatalf("expected explicit VacuumIndexOnline cutover root to remain clean after replaying sparse inline writes, got dirty=%v err=%v", dirty, err)
+	}
+	vacuumPreserveTwigsVerifyModel(t, d, model)
+
+	// Confirm Twig-Log IS re-enabled on the cutover generation for subsequent
+	// post-vacuum live sparse writes.
+	bPost := d.NewBatch()
+	for j := 0; j < 12; j++ {
+		idx := (j*89 + 23) % 2400
+		k := fmt.Sprintf("user:%08d", idx*2)
+		v := append([]byte(fmt.Sprintf("pst:%08d:", idx)), valPad...)
+		if err := bPost.Set([]byte(k), v); err != nil {
+			t.Fatalf("post Set: %v", err)
+		}
+		model[k] = append([]byte(nil), v...)
+	}
+	if err := bPost.Write(); err != nil {
+		t.Fatalf("post Write: %v", err)
+	}
+	_ = bPost.Close()
+
+	if dirty, err := d.hasAnyDirtyTwigFast(); err != nil || !dirty {
+		t.Fatalf("expected Twig-Log re-enabled after cutover for post-vacuum sparse writes, got dirty=%v err=%v", dirty, err)
+	}
+	vacuumPreserveTwigsVerifyModel(t, d, model)
+}

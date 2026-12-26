@@ -224,7 +224,7 @@ func TestVacuumAdmissionReturnsOriginalRecoverableCleanupFailure(t *testing.T) {
 	prior := errors.New("prior vacuum background failure")
 	database.retainOriginalCleanupError(prior)
 	database.vacuumInProgress.Store(true)
-	err = database.vacuumIndexOnlineRebuildV1(context.Background(), false, nil, roots, nil, time.Time{}, nil)
+	err = database.vacuumIndexOnlineRebuildV1(context.Background(), false, nil, roots, nil, time.Time{}, nil, false)
 	database.vacuumInProgress.Store(false)
 	admission := ErrVacuumInProgress
 	if runtime.GOOS == "windows" {

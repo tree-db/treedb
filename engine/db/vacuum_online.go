@@ -766,7 +766,7 @@ func (db *DB) vacuumIndexOnlineProductionV1WithHookAndOptions(ctx context.Contex
 	rebuildStarted = true
 	db.vacuumOnlinePhase.Store("rebuild")
 	seed.Phase = "rebuild"
-	return db.vacuumIndexOnlineRebuildV1(ctx, false, nil, roots, &seed, attemptStarted, result)
+	return db.vacuumIndexOnlineRebuildV1(ctx, false, nil, roots, &seed, attemptStarted, result, skipTwigDrain)
 }
 
 // shouldSkipUnforcedVacuum reports whether an unforced online vacuum can skip
@@ -896,10 +896,10 @@ func (db *DB) vacuumIndexOnlineLegacyV1(ctx context.Context, lockMaintenance boo
 	if capability == nil {
 		return errors.Join(ErrVacuumUnsupported, ErrVacuumRecoverableRootSetRequired)
 	}
-	return db.vacuumIndexOnlineRebuildV1(ctx, lockMaintenance, capability, nil, nil, time.Time{}, nil)
+	return db.vacuumIndexOnlineRebuildV1(ctx, lockMaintenance, capability, nil, nil, time.Time{}, nil, false)
 }
 
-func (db *DB) vacuumIndexOnlineRebuildV1(ctx context.Context, lockMaintenance bool, capability legacyOnlineVacuumCapabilityV1, recoverableRoots *RecoverableRootSet, seed *VacuumOnlineStats, attemptStarted time.Time, result *VacuumOnlineStats) (retErr error) {
+func (db *DB) vacuumIndexOnlineRebuildV1(ctx context.Context, lockMaintenance bool, capability legacyOnlineVacuumCapabilityV1, recoverableRoots *RecoverableRootSet, seed *VacuumOnlineStats, attemptStarted time.Time, result *VacuumOnlineStats, skipTwigDrain bool) (retErr error) {
 	if capability == nil && (recoverableRoots == nil || recoverableRoots.db != db || recoverableRoots.released.Load()) {
 		return errors.Join(ErrVacuumUnsupported, ErrVacuumRecoverableRootSetRequired)
 	}
@@ -1139,12 +1139,6 @@ func (db *DB) vacuumIndexOnlineRebuildV1(ctx context.Context, lockMaintenance bo
 	newZ.SetLeafPageReader(db.leafPageReader(db.valueLogManager))
 	newZ.SetLeafPageLog(db.leafPageLog)
 	newZ.SetOuterLeavesInValueLog(db.indexOuterLeavesInValueLog)
-	twigEnabled := db.indexOuterLeavesInValueLog && !db.disableTwigLog
-	newZ.SetTwigLogEnabled(twigEnabled)
-	if twigEnabled {
-		replacementGen.twigMetaCache = node.NewTwigMetaCache(node.DefaultTwigMetaCacheMaxEntries)
-		newZ.SetTwigMetaCache(replacementGen.twigMetaCache)
-	}
 	db.idxMu.Lock()
 	parallelMergePressureSource := db.zipperParallelMergeSource
 	db.idxMu.Unlock()
@@ -1187,6 +1181,13 @@ func (db *DB) vacuumIndexOnlineRebuildV1(ctx context.Context, lockMaintenance bo
 		// Catch-up and collection reconstruction materialize genuine DATA trees.
 		// Complete immutable bank directories are sealed only after the final cut.
 		newZ.SetPrimaryDirectory(false)
+	}
+	twigEnabled := db.indexOuterLeavesInValueLog && !db.disableTwigLog
+	replayTwigEnabled := skipTwigDrain && twigEnabled && replacementGen.primary == nil
+	newZ.SetTwigLogEnabled(replayTwigEnabled)
+	if replayTwigEnabled {
+		replacementGen.twigMetaCache = node.NewTwigMetaCache(node.DefaultTwigMetaCacheMaxEntries)
+		newZ.SetTwigMetaCache(replacementGen.twigMetaCache)
 	}
 
 	var sharedBase *vacuumSharedBase

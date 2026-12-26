@@ -48,15 +48,11 @@ func viewTx(ctx context.Context, mgr *collections.CollectionManager) *collection
 	return nil
 }
 
-func viewRecordID(buf *[64]byte, name string) []byte {
-	if len(name) <= len(buf) {
-		return append(buf[:0], name...)
-	}
-	return []byte(name)
-}
-
 func readViewRecord(ctx context.Context, mgr *collections.CollectionManager, name string) ([]byte, error) {
 	if tx := viewTx(ctx, mgr); tx != nil {
+		// Check catalog existence before allocating []byte(name): tx.Get's
+		// documentID parameter escapes to the heap, so short-circuiting here
+		// keeps the common no-views path strictly zero-allocation.
 		exists, err := tx.CollectionExistsInTx(reservedViewsCollection)
 		if err != nil {
 			return nil, err
@@ -64,8 +60,7 @@ func readViewRecord(ctx context.Context, mgr *collections.CollectionManager, nam
 		if !exists {
 			return nil, nil
 		}
-		var idBuf [64]byte
-		b, err := tx.Get(reservedViewsCollection, viewRecordID(&idBuf, name))
+		b, err := tx.Get(reservedViewsCollection, []byte(name))
 		if errors.Is(err, collections.ErrCollectionNotFound) {
 			return nil, nil
 		}
@@ -78,8 +73,7 @@ func readViewRecord(ctx context.Context, mgr *collections.CollectionManager, nam
 	if err != nil {
 		return nil, err
 	}
-	var idBuf [64]byte
-	return col.Get(viewRecordID(&idBuf, name))
+	return col.Get([]byte(name))
 }
 
 // View definitions are regular JSON records. Use the same transaction for

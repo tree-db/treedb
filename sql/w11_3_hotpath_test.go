@@ -47,47 +47,78 @@ func TestW11_3_SerialAsyncPrefetchHidesPersistLatencyAndPreemptionSafe(t *testin
 		defer evictSerialSeqEntry(key)
 
 		var persistCalls atomic.Int64
-		var prefetchRanWithoutEntryMu atomic.Bool
-		var idsAllocatedDuringPrefetch atomic.Int64
-		var allocatedCount atomic.Int64
+		prefetchEntered := make(chan struct{})
+		releasePrefetch := make(chan struct{})
+		var releaseOnce sync.Once
+		release := func() { releaseOnce.Do(func() { close(releasePrefetch) }) }
+		defer release()
 
 		persistSerialValueFn = func(m *collections.CollectionManager, table, colName string, val int64) error {
 			if table == tbl && colName == "id" {
 				callNum := persistCalls.Add(1)
 				if callNum == 2 {
-					// On the 2nd reserve (4096 -> 8192), async prefetch must NOT hold entry.mu,
-					// allowing concurrent workers to keep allocating from the remaining 1024 IDs
-					// during the 20ms simulated durable commit delay.
-					serialSeqMu.RLock()
-					e := serialSeqMap[key]
-					serialSeqMu.RUnlock()
-					if e != nil && e.mu.TryLock() {
-						prefetchRanWithoutEntryMu.Store(true)
-						e.mu.Unlock()
-					}
-					before := allocatedCount.Load()
-					time.Sleep(20 * time.Millisecond)
-					after := allocatedCount.Load()
-					if after > before {
-						idsAllocatedDuringPrefetch.Store(after - before)
-					}
+					close(prefetchEntered)
+					<-releasePrefetch
 				}
 			}
 			return origPersist(m, table, colName, val)
 		}
 
-		// Prime first block [1..4096] so workers start on the lock-free fast path.
-		first, err := nextSerialValue(ctx, mgr, col, tbl, "id")
-		if err != nil || first != 1 {
-			t.Fatalf("first nextSerialValue = (%d, %v), want (1, nil)", first, err)
+		// Phase 1 (deterministic overlap check): allocate 1..triggerVal (3072) on
+		// a single goroutine, wait until the background prefetch goroutine is
+		// blocked inside persistSerialValueFn(8192), and verify subsequent
+		// nextSerialValue calls immediately allocate from the remaining 1024-ID
+		// lock-free runway while the 2nd persist is still blocked.
+		const total = 6000
+		seen := make([]atomic.Bool, total+1)
+		triggerVal := serialReserveBlockSize - serialReserveBlockSize/4
+		for i := int64(1); i <= triggerVal; i++ {
+			id, err := nextSerialValue(ctx, mgr, col, tbl, "id")
+			if err != nil || id != i {
+				t.Fatalf("alloc %d = (%d, %v), want (%d, nil)", i, id, err, i)
+			}
+			seen[id].Store(true)
 		}
-		allocatedCount.Store(1)
+
+		select {
+		case <-prefetchEntered:
+		case <-time.After(3 * time.Second):
+			t.Fatalf("timed out waiting for async prefetch at %d", triggerVal)
+		}
+
+		const overlapProbeCount = 8
+		for i := int64(1); i <= overlapProbeCount; i++ {
+			wantID := triggerVal + i
+			gotCh := make(chan int64, 1)
+			errCh := make(chan error, 1)
+			go func() {
+				id, err := nextSerialValue(ctx, mgr, col, tbl, "id")
+				if err != nil {
+					errCh <- err
+					return
+				}
+				gotCh <- id
+			}()
+			select {
+			case err := <-errCh:
+				t.Fatalf("overlap nextSerialValue #%d failed: %v", i, err)
+			case id := <-gotCh:
+				if id != wantID {
+					t.Fatalf("overlap nextSerialValue #%d = %d, want %d", i, id, wantID)
+				}
+				seen[id].Store(true)
+			case <-time.After(1 * time.Second):
+				t.Fatalf("nextSerialValue #%d blocked while async prefetch held persistSerialValueFn", i)
+			}
+		}
+
+		// Release the 2nd persist and concurrently allocate the rest of 1..6000
+		// across 16 workers to verify zero duplicates and exact persist count.
+		release()
 
 		const workers = 16
-		const total = 6000
-		const remaining = total - 1
-		seen := make([]atomic.Bool, total+1)
-		seen[1].Store(true)
+		alreadyAllocated := triggerVal + overlapProbeCount
+		remaining := int64(total) - alreadyAllocated
 
 		var wg sync.WaitGroup
 		errCh := make(chan error, workers)
@@ -107,7 +138,6 @@ func TestW11_3_SerialAsyncPrefetchHidesPersistLatencyAndPreemptionSafe(t *testin
 						errCh <- err
 						return
 					}
-					allocatedCount.Add(1)
 					if id < 1 || id > total {
 						errCh <- fmt.Errorf("id out of range: %d (want 1..%d)", id, total)
 						return
@@ -115,11 +145,6 @@ func TestW11_3_SerialAsyncPrefetchHidesPersistLatencyAndPreemptionSafe(t *testin
 					if !seen[id].CompareAndSwap(false, true) {
 						errCh <- fmt.Errorf("duplicate serial id: %d", id)
 						return
-					}
-					// Light pacing (~20k-40k ops/s aggregate) so workers visibly overlap
-					// with the 20ms background prefetch across the 1024-ID runway.
-					if idx%8 == 0 {
-						time.Sleep(300 * time.Microsecond)
 					}
 				}
 			}()
@@ -139,12 +164,6 @@ func TestW11_3_SerialAsyncPrefetchHidesPersistLatencyAndPreemptionSafe(t *testin
 		wantPersists := (int64(total) + serialReserveBlockSize - 1) / serialReserveBlockSize
 		if got := persistCalls.Load(); got != wantPersists {
 			t.Fatalf("persistCalls = %d, want %d", got, wantPersists)
-		}
-		if !prefetchRanWithoutEntryMu.Load() {
-			t.Fatalf("expected 2nd persist (4096->8192) to run via async prefetch without holding entry.mu")
-		}
-		if got := idsAllocatedDuringPrefetch.Load(); got == 0 {
-			t.Fatalf("expected concurrent workers to allocate IDs lock-free while async prefetch slept 20ms, got 0")
 		}
 
 		// Crash/reopen monotonicity check after eviction drain.
@@ -188,6 +207,17 @@ func TestW11_3_SerialAsyncPrefetchHidesPersistLatencyAndPreemptionSafe(t *testin
 		var persistCalls atomic.Int64
 		prefetchEntered := make(chan struct{})
 		releasePrefetch := make(chan struct{})
+		var releaseOnce sync.Once
+		release := func() { releaseOnce.Do(func() { close(releasePrefetch) }) }
+		var resetDone chan struct{}
+		// LIFO cleanup order: unblock prefetch -> join started reset goroutine ->
+		// final resetTableSerialSequences -> restore hooks -> close mgr.
+		defer func() {
+			release()
+			if resetDone != nil {
+				<-resetDone
+			}
+		}()
 		var prefetchFinished atomic.Bool
 		var deleteSawUnfinishedPrefetch atomic.Bool
 
@@ -229,7 +259,7 @@ func TestW11_3_SerialAsyncPrefetchHidesPersistLatencyAndPreemptionSafe(t *testin
 
 		// Start resetTableSerialSequences while prefetch is in-flight: reset MUST wait
 		// for prefetchWG.Wait() BEFORE calling deletePersistedTableSerialDocsFn!
-		resetDone := make(chan struct{})
+		resetDone = make(chan struct{})
 		go func() {
 			defer close(resetDone)
 			resetTableSerialSequences(mgr, tbl)
@@ -242,7 +272,7 @@ func TestW11_3_SerialAsyncPrefetchHidesPersistLatencyAndPreemptionSafe(t *testin
 		}
 
 		// Release prefetch -> reset must drain it, delete persisted docs, and finish cleanly.
-		close(releasePrefetch)
+		release()
 		select {
 		case <-resetDone:
 		case <-time.After(3 * time.Second):
@@ -326,6 +356,13 @@ func TestW11_3_SerialAsyncPrefetchSerializesWithMergeAndCopyReconcile(t *testing
 
 		prefetchEntered := make(chan struct{})
 		releasePrefetch := make(chan struct{})
+		var releaseOnce sync.Once
+		release := func() { releaseOnce.Do(func() { close(releasePrefetch) }) }
+		var mergeWG sync.WaitGroup
+		defer func() {
+			release()
+			mergeWG.Wait()
+		}()
 		var persistCalls atomic.Int64
 		var persistOrderMu sync.Mutex
 		var persistedVals []int64
@@ -363,7 +400,9 @@ func TestW11_3_SerialAsyncPrefetchSerializesWithMergeAndCopyReconcile(t *testing
 		// Strict prefetchMu serialization MUST block merge until 8192 completes so 8192
 		// can NEVER overwrite 20000 on disk.
 		mergeDone := make(chan error, 1)
+		mergeWG.Add(1)
 		go func() {
+			defer mergeWG.Done()
 			mergeDone <- mergeStagedSerialValues(mgr, tbl, map[string]int64{"id": 20000})
 		}()
 
@@ -373,7 +412,7 @@ func TestW11_3_SerialAsyncPrefetchSerializesWithMergeAndCopyReconcile(t *testing
 		case <-time.After(40 * time.Millisecond):
 		}
 
-		close(releasePrefetch)
+		release()
 		select {
 		case err := <-mergeDone:
 			if err != nil {
@@ -437,6 +476,15 @@ func TestW11_3_SerialAsyncPrefetchSerializesWithMergeAndCopyReconcile(t *testing
 
 		prefetchEntered := make(chan struct{})
 		releasePrefetch := make(chan struct{})
+		var releaseOnce sync.Once
+		release := func() { releaseOnce.Do(func() { close(releasePrefetch) }) }
+		var reconcileDone chan struct{}
+		defer func() {
+			release()
+			if reconcileDone != nil {
+				<-reconcileDone
+			}
+		}()
 		var persistCalls atomic.Int64
 
 		persistSerialValueFn = func(m *collections.CollectionManager, table, colName string, val int64) error {
@@ -476,7 +524,7 @@ func TestW11_3_SerialAsyncPrefetchSerializesWithMergeAndCopyReconcile(t *testing
 			t.Fatalf("IngestFiles row_25000: %v", err)
 		}
 
-		reconcileDone := make(chan struct{})
+		reconcileDone = make(chan struct{})
 		go func() {
 			defer close(reconcileDone)
 			reconcileCopySerialHighwater(ctx, mgr, col, tbl, schema)
@@ -488,7 +536,7 @@ func TestW11_3_SerialAsyncPrefetchSerializesWithMergeAndCopyReconcile(t *testing
 		case <-time.After(40 * time.Millisecond):
 		}
 
-		close(releasePrefetch)
+		release()
 		select {
 		case <-reconcileDone:
 		case <-time.After(3 * time.Second):

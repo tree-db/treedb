@@ -63,9 +63,79 @@ type coalescedLeafEmit struct {
 	rawPage     []byte
 	profile     leafPackEncodingProfile
 	passthrough bool
+	pooledPage  bool
 	oldPtr      page.LeafLogPtr
 	targetNode  *prepackedHeight1Node
 	targetSlot  int
+}
+
+type coalesceEmitPoolHookFuncs struct {
+	onAcquire func(buf *[page.PageSize]byte)
+	onRelease func(buf *[page.PageSize]byte)
+}
+
+var coalesceEmitPoolTestHook atomic.Pointer[coalesceEmitPoolHookFuncs]
+
+func registerCoalesceEmitPoolTestHook(onAcquire, onRelease func(buf *[page.PageSize]byte)) func() {
+	prev := coalesceEmitPoolTestHook.Swap(&coalesceEmitPoolHookFuncs{
+		onAcquire: onAcquire,
+		onRelease: onRelease,
+	})
+	return func() {
+		coalesceEmitPoolTestHook.Store(prev)
+	}
+}
+
+var coalesceEmitPagePool = sync.Pool{
+	New: func() any {
+		return new([page.PageSize]byte)
+	},
+}
+
+func acquireCoalesceEmitPage(size int) ([]byte, bool) {
+	if size > 0 && size <= page.PageSize {
+		buf := coalesceEmitPagePool.Get().(*[page.PageSize]byte)
+		if h := coalesceEmitPoolTestHook.Load(); h != nil && h.onAcquire != nil {
+			h.onAcquire(buf)
+		}
+		return buf[:size:page.PageSize], true
+	}
+	return make([]byte, size), false
+}
+
+func releaseCoalescePageBuf(raw []byte, pooled bool) {
+	if pooled && cap(raw) == page.PageSize {
+		buf := (*[page.PageSize]byte)(raw[:page.PageSize])
+		if h := coalesceEmitPoolTestHook.Load(); h != nil && h.onRelease != nil {
+			h.onRelease(buf)
+		}
+		coalesceEmitPagePool.Put(buf)
+	}
+}
+
+func releaseCoalescePageBufs(pages [][]byte, pooled []bool) {
+	for i := range pages {
+		isPooled := i < len(pooled) && pooled[i]
+		releaseCoalescePageBuf(pages[i], isPooled)
+		pages[i] = nil
+	}
+}
+
+func releaseCoalesceEmit(em *coalescedLeafEmit) {
+	if em == nil {
+		return
+	}
+	raw := em.rawPage
+	pooled := em.pooledPage
+	em.rawPage = nil
+	em.pooledPage = false
+	releaseCoalescePageBuf(raw, pooled)
+}
+
+func releaseCoalesceEmitSlice(emits []coalescedLeafEmit) {
+	for i := range emits {
+		releaseCoalesceEmit(&emits[i])
+	}
 }
 
 type prepackedHeight1Node struct {
@@ -89,17 +159,22 @@ func leafPageUsedBytes(freeSpace int) int {
 // packed 4 KiB page buffers and per-page separator keys (index 0 is nil so the
 // caller supplies the group's original left separator).
 func (c *leafRefRewriteCtx) packSparseLeafGroup(rawPages [][]byte) ([][]byte, [][]byte, error) {
+	pages, _, seps, err := c.packSparseLeafGroupPages(rawPages, false)
+	return pages, seps, err
+}
+
+func (c *leafRefRewriteCtx) packSparseLeafGroupPages(rawPages [][]byte, usePool bool) ([][]byte, []bool, [][]byte, error) {
 	if len(rawPages) == 0 {
-		return nil, nil, nil
+		return nil, nil, nil, nil
 	}
 	entryRevisions := false
 	for _, raw := range rawPages {
 		if len(raw) != page.PageSize {
-			return nil, nil, fmt.Errorf("leaf coalesce: invalid leaf page size %d", len(raw))
+			return nil, nil, nil, fmt.Errorf("leaf coalesce: invalid leaf page size %d", len(raw))
 		}
 		src := node.NewNodeView(raw)
 		if src.Type() != page.PageTypeLeaf {
-			return nil, nil, fmt.Errorf("leaf coalesce: unexpected page type %d", src.Type())
+			return nil, nil, nil, fmt.Errorf("leaf coalesce: unexpected page type %d", src.Type())
 		}
 		if src.LeafEntryRevisionsEnabled() {
 			entryRevisions = true
@@ -116,26 +191,52 @@ func (c *leafRefRewriteCtx) packSparseLeafGroup(rawPages [][]byte) ([][]byte, []
 
 	var (
 		outPages    [][]byte
+		outPooled   []bool
 		outSeps     [][]byte
 		curBuf      []byte
+		curPooled   bool
 		curBuilder  *node.Builder
 		prevLastKey []byte
 	)
 
+	cleanupOnErr := func() {
+		if curBuf != nil {
+			releaseCoalescePageBuf(curBuf, curPooled)
+			curBuf = nil
+			curPooled = false
+		}
+		releaseCoalescePageBufs(outPages, outPooled)
+	}
 	startPage := func(sep []byte) {
-		curBuf = make([]byte, page.PageSize)
+		if usePool {
+			curBuf, curPooled = acquireCoalesceEmitPage(page.PageSize)
+			if curPooled {
+				clear(curBuf)
+			}
+		} else {
+			curBuf = make([]byte, page.PageSize)
+			curPooled = false
+		}
 		curBuilder = node.NewBuilderWithOptions(curBuf, page.PageTypeLeaf, opts)
 		curBuilder.SetPageID(0)
 		outSeps = append(outSeps, sep)
 	}
 	finishPage := func() {
 		if curBuilder == nil || curBuilder.Count() == 0 {
+			if curBuf != nil {
+				releaseCoalescePageBuf(curBuf, curPooled)
+				curBuf = nil
+				curPooled = false
+			}
+			curBuilder = nil
 			return
 		}
 		curBuilder.FinishNoNode()
 		outPages = append(outPages, curBuf)
+		outPooled = append(outPooled, curPooled)
 		curBuilder = nil
 		curBuf = nil
+		curPooled = false
 	}
 
 	for _, raw := range rawPages {
@@ -144,7 +245,8 @@ func (c *leafRefRewriteCtx) packSparseLeafGroup(rawPages [][]byte) ([][]byte, []
 		for ei := uint16(0); ei < nEntries; ei++ {
 			k, v, ptr, flags, rev, err := src.GetLeafEntryViewWithRevision(ei)
 			if err != nil {
-				return nil, nil, err
+				cleanupOnErr()
+				return nil, nil, nil, err
 			}
 			if flags&node.FlagPointer != 0 {
 				v = nil
@@ -155,7 +257,8 @@ func (c *leafRefRewriteCtx) packSparseLeafGroup(rawPages [][]byte) ([][]byte, []
 			err = curBuilder.TryAddLeafEntryWithRevisionReserve(k, v, flags, ptr, rev, 0)
 			if errors.Is(err, node.ErrNodeFull) {
 				if curBuilder.Count() == 0 {
-					return nil, nil, fmt.Errorf("leaf coalesce: single entry exceeds empty leaf page (key_len=%d val_len=%d flags=%d)", len(k), len(v), flags)
+					cleanupOnErr()
+					return nil, nil, nil, fmt.Errorf("leaf coalesce: single entry exceeds empty leaf page (key_len=%d val_len=%d flags=%d)", len(k), len(v), flags)
 				}
 				finishPage()
 				var sep []byte
@@ -166,10 +269,12 @@ func (c *leafRefRewriteCtx) packSparseLeafGroup(rawPages [][]byte) ([][]byte, []
 				}
 				startPage(sep)
 				if err := curBuilder.TryAddLeafEntryWithRevisionReserve(k, v, flags, ptr, rev, 0); err != nil {
-					return nil, nil, fmt.Errorf("leaf coalesce: retry add on fresh leaf failed: %w", err)
+					cleanupOnErr()
+					return nil, nil, nil, fmt.Errorf("leaf coalesce: retry add on fresh leaf failed: %w", err)
 				}
 			} else if err != nil {
-				return nil, nil, err
+				cleanupOnErr()
+				return nil, nil, nil, err
 			}
 			prevLastKey = append(prevLastKey[:0], k...)
 		}
@@ -178,7 +283,7 @@ func (c *leafRefRewriteCtx) packSparseLeafGroup(rawPages [][]byte) ([][]byte, []
 	if len(outPages) == 0 {
 		outSeps = nil
 	}
-	return outPages, outSeps, nil
+	return outPages, outPooled, outSeps, nil
 }
 
 // buildEmptyCoalescedLeafPage builds a valid empty checksummed 4 KiB leaf page.
@@ -193,6 +298,22 @@ func (c *leafRefRewriteCtx) buildEmptyCoalescedLeafPage() []byte {
 	b.SetPageID(0)
 	b.FinishNoNode()
 	return buf
+}
+
+func (c *leafRefRewriteCtx) buildEmptyCoalescedLeafEmitPage() ([]byte, bool) {
+	opts := node.BuilderOptions{
+		LeafPrefixCompression: c.db != nil && c.db.leafPrefixCompression,
+		LeafColumnar:          c.db != nil && c.db.indexColumnarLeaves,
+		PackedValuePtr:        c.db != nil && c.db.indexPackedValuePtr,
+	}
+	buf, pooled := acquireCoalesceEmitPage(page.PageSize)
+	if pooled {
+		clear(buf)
+	}
+	b := node.NewBuilderWithOptions(buf, page.PageTypeLeaf, opts)
+	b.SetPageID(0)
+	b.FinishNoNode()
+	return buf, pooled
 }
 
 // effectiveLeafFrameK returns the clamped frame grouping factor k for c.
@@ -503,13 +624,18 @@ func (c *leafRefRewriteCtx) appendCoalescedLeafEmits(emits []coalescedLeafEmit) 
 	return out, nil
 }
 
-var errHeight1NeedsRewrite = errors.New("height1 needs rewrite")
+var (
+	errHeight1NeedsRewrite = errors.New("height1 needs rewrite")
+	errHeight1HasPageChild = errors.New("height1 has page child")
+)
 
-// planHeight1InternalCoalescing inspects a height-1 internal node n, coalesces
-// any contiguous sparse outer-leaf runs (<67% full) into dense 4 KiB pages,
-// and appends all emitted leaf pages to pendingEmits (binding each emit to its
-// output slot on the returned prepackedHeight1Node).
+// planHeight1InternalCoalescing inspects a pure ChildRefLeafLog height-1
+// internal node n, coalesces any contiguous sparse outer-leaf runs (<67% full)
+// into dense 4 KiB pages, and appends all emitted leaf pages to pendingEmits
+// (binding each emit to its output slot on the returned prepackedHeight1Node).
+// Any internal node containing ChildRefPage children returns handled=false.
 func (c *leafRefRewriteCtx) planHeight1InternalCoalescing(n *node.Node, allowRecursiveChildren bool, pendingEmits *[]coalescedLeafEmit) (*prepackedHeight1Node, bool, error) {
+	_ = allowRecursiveChildren
 	count := n.Count()
 	if count == 0 {
 		return nil, false, nil
@@ -517,50 +643,71 @@ func (c *leafRefRewriteCtx) planHeight1InternalCoalescing(n *node.Node, allowRec
 	if !n.InternalLeafLogRefsEnabled() {
 		return nil, false, nil
 	}
+	if !n.InternalPrefixCompressedEnabled() && n.InternalBaseDeltaEnabled() {
+		return nil, false, nil
+	}
 
-	// Fast zero-alloc pre-scan: in height-1 internal nodes whose children are
-	// all LeafLog refs, if no child is remapped or selected as a primary rewrite
-	// source, the node is guaranteed untouched — skip copying all separator keys
-	// and allocating origEntries completely.
+	// Fast zero-alloc pre-scan: in pure ChildRefLeafLog height-1 internal nodes,
+	// pass nil stack to WalkInternalChildrenBatch (passing a local *[512]uint64
+	// slice escapes 4 KiB to the heap due to cross-package *stack mutation
+	// summaries). Any non-leaf-log internal encoding returns ErrInvalidType and
+	// short-circuits with handled=false.
 	budgetExhausted := func() bool {
 		return c.maxCopiedBytes > 0 && c.copiedBytes >= c.maxCopiedBytes && c.copied > 0
 	}
-	needsRewrite := false
 	budgetDone := budgetExhausted()
-	var dummyStack []uint64
-	err := n.WalkInternalChildren(&dummyStack, func(ptr page.LeafLogPtr) error {
-		if _, ok := c.lookupLeafPtrRemap(ptr); ok {
-			needsRewrite = true
-			return errHeight1NeedsRewrite
-		}
-		if budgetDone {
-			return nil
-		}
-		shouldRewrite, err := c.shouldRewriteLeafRef(ptr)
-		if err != nil {
-			return err
-		}
-		if shouldRewrite {
-			needsRewrite = true
-			return errHeight1NeedsRewrite
+	err := n.WalkInternalChildrenBatch(nil, func(ptrs []page.LeafLogPtr) error {
+		for i := range ptrs {
+			ptr := ptrs[i]
+			if _, ok := c.lookupLeafPtrRemap(ptr); ok {
+				return errHeight1NeedsRewrite
+			}
+			if budgetDone {
+				continue
+			}
+			shouldRewrite, err := c.shouldRewriteLeafRef(ptr)
+			if err != nil {
+				return err
+			}
+			if shouldRewrite {
+				return errHeight1NeedsRewrite
+			}
 		}
 		return nil
 	})
-	if err != nil && !errors.Is(err, errHeight1NeedsRewrite) {
+	if errors.Is(err, errHeight1HasPageChild) || errors.Is(err, node.ErrInvalidType) {
+		return nil, false, nil
+	}
+	needsRewrite := errors.Is(err, errHeight1NeedsRewrite)
+	if err != nil && !needsRewrite {
 		return nil, false, err
 	}
-	if !needsRewrite && (!allowRecursiveChildren || len(dummyStack) == 0) {
+	if !needsRewrite {
 		return &prepackedHeight1Node{changed: false}, true, nil
 	}
 
+	keySlab := make([]byte, 0, int(count)*24)
 	origEntries := make([]internalRewriteEntry, 0, int(count))
 	if err := n.ForEachInternalEntryRef(func(keyView []byte, childRef page.ChildRef) error {
+		if childRef.Kind != page.ChildRefLeafLog {
+			return errHeight1HasPageChild
+		}
+		var copiedKey []byte
+		if len(keyView) > 0 {
+			start := len(keySlab)
+			keySlab = append(keySlab, keyView...)
+			end := len(keySlab)
+			copiedKey = keySlab[start:end:end]
+		}
 		origEntries = append(origEntries, internalRewriteEntry{
-			key: append([]byte(nil), keyView...),
+			key: copiedKey,
 			ref: childRef,
 		})
 		return nil
 	}); err != nil {
+		if errors.Is(err, errHeight1HasPageChild) {
+			return nil, false, nil
+		}
 		return nil, true, err
 	}
 
@@ -604,29 +751,7 @@ func (c *leafRefRewriteCtx) planHeight1InternalCoalescing(n *node.Node, allowRec
 	for i := 0; i < len(origEntries); {
 		ent := origEntries[i]
 		if ent.ref.Kind != page.ChildRefLeafLog {
-			if !allowRecursiveChildren {
-				appendOutEntry(ent)
-				i++
-				continue
-			}
-			subPages, _, childChanged, err := c.rewriteNodeSplit(ent.ref.Page)
-			if err != nil {
-				return nil, true, err
-			}
-			if childChanged {
-				h1.changed = true
-				for j, sp := range subPages {
-					k := ent.key
-					if j > 0 {
-						k = sp.key
-					}
-					appendOutEntry(internalRewriteEntry{key: k, ref: sp.ref})
-				}
-			} else {
-				appendOutEntry(ent)
-			}
-			i++
-			continue
+			return nil, false, nil
 		}
 
 		if mapped, ok := c.lookupLeafPtrRemap(ent.ref.Log); ok {
@@ -1007,7 +1132,7 @@ func (c *leafRefRewriteCtx) planHeight1InternalCoalescing(n *node.Node, allowRec
 				// Already-loaded cross-gen-only pairs between primary leaves
 				// also proceed to packSparseLeafGroup so they can evacuate a
 				// sibling when page count strictly drops without extra reads.
-				packedPages, packedSeps, err := c.packSparseLeafGroup(rawPages[j:gEnd])
+				packedPages, packedPooled, packedSeps, err := c.packSparseLeafGroupPages(rawPages[j:gEnd], true)
 				if err != nil {
 					return nil, true, err
 				}
@@ -1016,7 +1141,9 @@ func (c *leafRefRewriteCtx) planHeight1InternalCoalescing(n *node.Node, allowRec
 					// Preserve at least one emitted leaf page in leaf_vlog so
 					// packed promotion authority always has >=1 created segment
 					// and pointer when rewriting roots.
-					packedPages = [][]byte{c.buildEmptyCoalescedLeafPage()}
+					emptyPage, emptyPooled := c.buildEmptyCoalescedLeafEmitPage()
+					packedPages = [][]byte{emptyPage}
+					packedPooled = []bool{emptyPooled}
 					packedSeps = [][]byte{nil}
 				}
 				if len(packedPages) < gEnd-j {
@@ -1037,6 +1164,7 @@ func (c *leafRefRewriteCtx) planHeight1InternalCoalescing(n *node.Node, allowRec
 					}
 					for g := j; g < gEnd; g++ {
 						if err := c.noteSourceLeafMoved(runPtrs[g]); err != nil {
+							releaseCoalescePageBufs(packedPages, packedPooled)
 							return nil, true, err
 						}
 						if isCrossGenAt(g) {
@@ -1060,6 +1188,7 @@ func (c *leafRefRewriteCtx) planHeight1InternalCoalescing(n *node.Node, allowRec
 							appendPendingEmit(coalescedLeafEmit{
 								rawPage:    packedPages[r],
 								profile:    prof,
+								pooledPage: r < len(packedPooled) && packedPooled[r],
 								targetSlot: idx,
 							})
 						}
@@ -1067,6 +1196,7 @@ func (c *leafRefRewriteCtx) planHeight1InternalCoalescing(n *node.Node, allowRec
 					j = gEnd
 					continue
 				}
+				releaseCoalescePageBufs(packedPages, packedPooled)
 				for g := j; g < gEnd; g++ {
 					if isCrossGenAt(g) {
 						appendOutEntry(origEntries[runStart+g])
@@ -1074,12 +1204,13 @@ func (c *leafRefRewriteCtx) planHeight1InternalCoalescing(n *node.Node, allowRec
 					}
 					prof := c.leafProfileForFile(runPtrs[g].ValueLogFileID())
 					idx := appendOutEntry(internalRewriteEntry{key: origEntries[runStart+g].key})
-					rawCopy := make([]byte, len(rawPages[g]))
+					rawCopy, pooled := acquireCoalesceEmitPage(len(rawPages[g]))
 					copy(rawCopy, rawPages[g])
 					appendPendingEmit(coalescedLeafEmit{
 						rawPage:     rawCopy,
 						profile:     prof,
 						passthrough: true,
+						pooledPage:  pooled,
 						oldPtr:      runPtrs[g],
 						targetSlot:  idx,
 					})
@@ -1113,12 +1244,13 @@ func (c *leafRefRewriteCtx) planHeight1InternalCoalescing(n *node.Node, allowRec
 			}
 			prof := c.leafProfileForFile(runPtrs[j].ValueLogFileID())
 			idx := appendOutEntry(internalRewriteEntry{key: origEntries[runStart+j].key})
-			rawCopy := make([]byte, len(rawPages[j]))
+			rawCopy, pooled := acquireCoalesceEmitPage(len(rawPages[j]))
 			copy(rawCopy, rawPages[j])
 			appendPendingEmit(coalescedLeafEmit{
 				rawPage:     rawCopy,
 				profile:     prof,
 				passthrough: true,
+				pooledPage:  pooled,
 				oldPtr:      runPtrs[j],
 				targetSlot:  idx,
 			})
@@ -1133,9 +1265,11 @@ func (c *leafRefRewriteCtx) planHeight1InternalCoalescing(n *node.Node, allowRec
 			sep = carriedLeftSep
 		}
 		idx := appendOutEntry(internalRewriteEntry{key: sep})
+		emptyPage, pooled := c.buildEmptyCoalescedLeafEmitPage()
 		appendPendingEmit(coalescedLeafEmit{
-			rawPage:    c.buildEmptyCoalescedLeafPage(),
+			rawPage:    emptyPage,
 			profile:    c.defaultLeafProfile,
+			pooledPage: pooled,
 			targetSlot: idx,
 		})
 	}
@@ -1183,6 +1317,9 @@ func (c *leafRefRewriteCtx) prepackCoalesceRootsStream(rootIDs []uint64) error {
 	}
 
 	pending := make([]coalescedLeafEmit, 0, flushThreshold+k)
+	defer func() {
+		releaseCoalesceEmitSlice(pending)
+	}()
 	flush := func(all bool) error {
 		n := len(pending)
 		if !all {
@@ -1195,11 +1332,11 @@ func (c *leafRefRewriteCtx) prepackCoalesceRootsStream(rootIDs []uint64) error {
 		if err != nil {
 			return err
 		}
+		releaseCoalesceEmitSlice(pending[:n])
 		for i := 0; i < n; i++ {
 			em := &pending[i]
 			h1 := em.targetNode
 			h1.entries[em.targetSlot].ref = refs[i]
-			em.rawPage = nil
 			em.targetNode = nil
 			h1.pendingCount--
 			if h1.planned && h1.pendingCount == 0 {
@@ -1280,8 +1417,14 @@ func (c *leafRefRewriteCtx) prepackCoalesceRootsStream(rootIDs []uint64) error {
 							return err
 						}
 					}
+					return nil
 				}
-				return nil
+				return n.ForEachInternalEntryRef(func(_ []byte, ref page.ChildRef) error {
+					if ref.Kind == page.ChildRefPage {
+						return walk(ref.Page)
+					}
+					return nil
+				})
 			}
 			return n.ForEachInternalChildID(walk)
 		default:
@@ -1384,6 +1527,9 @@ func (c *leafRefRewriteCtx) buildRewrittenHeight1Node(n *node.Node, id uint64, o
 // or budget-capped rewrites).
 func (c *leafRefRewriteCtx) rewriteHeight1InternalCoalescing(n *node.Node, id uint64) (pages []internalRewriteEntry, opts node.BuilderOptions, changed bool, handled bool, err error) {
 	var pending []coalescedLeafEmit
+	defer func() {
+		releaseCoalesceEmitSlice(pending)
+	}()
 	h1, handled, err := c.planHeight1InternalCoalescing(n, true, &pending)
 	if err != nil || !handled {
 		return nil, node.BuilderOptions{}, false, handled, err
@@ -1399,6 +1545,7 @@ func (c *leafRefRewriteCtx) rewriteHeight1InternalCoalescing(n *node.Node, id ui
 		if err != nil {
 			return nil, node.BuilderOptions{}, false, true, err
 		}
+		releaseCoalesceEmitSlice(pending)
 		for i, ref := range newRefs {
 			pending[i].targetNode.entries[pending[i].targetSlot].ref = ref
 		}

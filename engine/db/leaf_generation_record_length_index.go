@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"treedb.dev/engine/page"
 	"treedb.dev/internal/atomicfile"
@@ -64,6 +65,7 @@ type leafGenerationRecordLengthIndex struct {
 	fileIdentityHash     uint64
 	firstRecordCRC       uint32
 	lastRecordCRC        uint32
+	sharedSlices         atomic.Bool
 	firstRecordCRCKnown  bool
 	lastRecordCRCKnown   bool
 	fileIdentityKnown    bool
@@ -126,8 +128,6 @@ func (idx *leafGenerationRecordLengthIndex) clone() *leafGenerationRecordLengthI
 		return nil
 	}
 	cp := &leafGenerationRecordLengthIndex{
-		offsets:              append([]uint32(nil), idx.offsets...),
-		lengths:              append([]uint32(nil), idx.lengths...),
 		hasFastBlockCodec:    idx.hasFastBlockCodec,
 		codecObserved:        idx.codecObserved,
 		hasUnknownCodecFrame: idx.hasUnknownCodecFrame,
@@ -140,11 +140,28 @@ func (idx *leafGenerationRecordLengthIndex) clone() *leafGenerationRecordLengthI
 		lastRecordCRCKnown:   idx.lastRecordCRCKnown,
 		fileIdentityKnown:    idx.fileIdentityKnown,
 	}
-	if len(idx.k8s) > 0 {
-		cp.k8s = append([]uint8(nil), idx.k8s...)
+	anyShared := false
+	if n := len(idx.offsets); n > 0 {
+		cp.offsets = idx.offsets[:n:n]
+		anyShared = true
 	}
-	if len(idx.highOffsets) > 0 {
-		cp.highOffsets = append([]uint32(nil), idx.highOffsets...)
+	if n := len(idx.lengths); n > 0 {
+		cp.lengths = idx.lengths[:n:n]
+		anyShared = true
+	}
+	if n := len(idx.k8s); n > 0 {
+		cp.k8s = idx.k8s[:n:n]
+		anyShared = true
+	}
+	if n := len(idx.highOffsets); n > 0 {
+		cp.highOffsets = idx.highOffsets[:n:n]
+		anyShared = true
+	}
+	if anyShared {
+		if !idx.sharedSlices.Load() {
+			idx.sharedSlices.Store(true)
+		}
+		cp.sharedSlices.Store(true)
 	}
 	if len(idx.unknownCodecOffsets) > 0 {
 		cp.unknownCodecOffsets = make(map[uint64]struct{}, len(idx.unknownCodecOffsets))
@@ -159,6 +176,41 @@ func (idx *leafGenerationRecordLengthIndex) clone() *leafGenerationRecordLengthI
 		}
 	}
 	return cp
+}
+
+func (idx *leafGenerationRecordLengthIndex) unshareSlicesForWrite() {
+	if idx == nil || !idx.sharedSlices.Load() {
+		return
+	}
+	if n := len(idx.offsets); n > 0 {
+		cp := make([]uint32, n)
+		copy(cp, idx.offsets)
+		idx.offsets = cp
+	} else {
+		idx.offsets = nil
+	}
+	if n := len(idx.lengths); n > 0 {
+		cp := make([]uint32, n)
+		copy(cp, idx.lengths)
+		idx.lengths = cp
+	} else {
+		idx.lengths = nil
+	}
+	if n := len(idx.k8s); n > 0 {
+		cp := make([]uint8, n)
+		copy(cp, idx.k8s)
+		idx.k8s = cp
+	} else {
+		idx.k8s = nil
+	}
+	if n := len(idx.highOffsets); n > 0 {
+		cp := make([]uint32, n)
+		copy(cp, idx.highOffsets)
+		idx.highOffsets = cp
+	} else {
+		idx.highOffsets = nil
+	}
+	idx.sharedSlices.Store(false)
 }
 
 func (idx *leafGenerationRecordLengthIndex) allKKnown() bool {
@@ -194,6 +246,10 @@ func (idx *leafGenerationRecordLengthIndex) fullOffsetAt(i int) uint64 {
 }
 
 func (idx *leafGenerationRecordLengthIndex) ensureK8Slice() {
+	if idx == nil {
+		return
+	}
+	idx.unshareSlicesForWrite()
 	if len(idx.k8s) < len(idx.offsets) {
 		grown := make([]uint8, len(idx.offsets))
 		copy(grown, idx.k8s)
@@ -202,6 +258,10 @@ func (idx *leafGenerationRecordLengthIndex) ensureK8Slice() {
 }
 
 func (idx *leafGenerationRecordLengthIndex) ensureHighOffsetsSlice() {
+	if idx == nil {
+		return
+	}
+	idx.unshareSlicesForWrite()
 	if len(idx.highOffsets) < len(idx.offsets) {
 		grown := make([]uint32, len(idx.offsets))
 		copy(grown, idx.highOffsets)
@@ -234,6 +294,7 @@ func (idx *leafGenerationRecordLengthIndex) addFrame(offset uint64, length uint3
 	high32 := uint32(offset >> 32)
 	n := len(idx.offsets)
 	if n == 0 || idx.fullOffsetAt(n-1) < offset {
+		idx.unshareSlicesForWrite()
 		if len(idx.k8s) > 0 || storedK8 != 0 {
 			idx.ensureK8Slice()
 			idx.k8s = append(idx.k8s, storedK8)
@@ -294,6 +355,7 @@ func (idx *leafGenerationRecordLengthIndex) addFrame(offset uint64, length uint3
 		if idx.lengths[i] == length && curK8 == nextK8 {
 			return upgraded
 		}
+		idx.unshareSlicesForWrite()
 		idx.lengths[i] = length
 		if len(idx.k8s) > 0 || nextK8 != 0 {
 			idx.ensureK8Slice()
@@ -305,6 +367,7 @@ func (idx *leafGenerationRecordLengthIndex) addFrame(offset uint64, length uint3
 		return true
 	}
 
+	idx.unshareSlicesForWrite()
 	if len(idx.k8s) > 0 || storedK8 != 0 {
 		idx.ensureK8Slice()
 		idx.k8s = append(idx.k8s, 0)

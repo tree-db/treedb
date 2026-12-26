@@ -11,6 +11,7 @@ import (
 	"runtime"
 	"sort"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 
@@ -1781,4 +1782,496 @@ func TestE2UnparseableGroupedRawRecord_FailsClosedWithoutFabricatingUngroupedMet
 	if meta, ok := fidx.Lookup(ptr.Offset, expectedLen); ok {
 		t.Fatalf("Lookup on unparseable grouped raw record fabricated metadata (%+v, true); want (_, false)", meta)
 	}
+}
+
+var (
+	w13e2CloneBenchSink       *leafGenerationRecordLengthIndex
+	w13e2CloneBenchSinkAtomic atomic.Pointer[leafGenerationRecordLengthIndex]
+)
+
+type w13e2FrameSnapshot struct {
+	fullOffset uint64
+	off32      uint32
+	high32     uint32
+	length     uint32
+	k8         uint8
+}
+
+type w13e2IndexSnapshot struct {
+	entries              []w13e2FrameSnapshot
+	hasK8Slice           bool
+	hasHighOffsetsSlice  bool
+	unknownCodecCount    int
+	unknownKCount        int
+	hasFastBlockCodec    bool
+	codecObserved        bool
+	hasUnknownCodecFrame bool
+	sealedFileBytes      uint64
+	verifiedFileBytes    uint64
+	fileIdentityHash     uint64
+	firstRecordCRC       uint32
+	lastRecordCRC        uint32
+	firstRecordCRCKnown  bool
+	lastRecordCRCKnown   bool
+	fileIdentityKnown    bool
+}
+
+func w13e2CaptureIndexSnapshot(idx *leafGenerationRecordLengthIndex) w13e2IndexSnapshot {
+	snap := w13e2IndexSnapshot{
+		entries:              make([]w13e2FrameSnapshot, len(idx.offsets)),
+		hasK8Slice:           idx.k8s != nil,
+		hasHighOffsetsSlice:  idx.highOffsets != nil,
+		unknownCodecCount:    len(idx.unknownCodecOffsets),
+		unknownKCount:        len(idx.unknownKOffsets),
+		hasFastBlockCodec:    idx.hasFastBlockCodec,
+		codecObserved:        idx.codecObserved,
+		hasUnknownCodecFrame: idx.hasUnknownCodecFrame,
+		sealedFileBytes:      idx.sealedFileBytes,
+		verifiedFileBytes:    idx.verifiedFileBytes,
+		fileIdentityHash:     idx.fileIdentityHash,
+		firstRecordCRC:       idx.firstRecordCRC,
+		lastRecordCRC:        idx.lastRecordCRC,
+		firstRecordCRCKnown:  idx.firstRecordCRCKnown,
+		lastRecordCRCKnown:   idx.lastRecordCRCKnown,
+		fileIdentityKnown:    idx.fileIdentityKnown,
+	}
+	for i := range idx.offsets {
+		var length uint32
+		if i < len(idx.lengths) {
+			length = idx.lengths[i]
+		}
+		snap.entries[i] = w13e2FrameSnapshot{
+			fullOffset: idx.fullOffsetAt(i),
+			off32:      idx.offsets[i],
+			high32:     idx.highOffsetAt(i),
+			length:     length,
+			k8:         idx.k8At(i),
+		}
+	}
+	return snap
+}
+
+func w13e2AssertIndexMatchesSnapshot(t *testing.T, label string, idx *leafGenerationRecordLengthIndex, want w13e2IndexSnapshot) {
+	t.Helper()
+	got := w13e2CaptureIndexSnapshot(idx)
+	if len(got.entries) != len(want.entries) {
+		t.Fatalf("%s: len(entries)=%d, want %d", label, len(got.entries), len(want.entries))
+	}
+	for i := range want.entries {
+		if got.entries[i] != want.entries[i] {
+			t.Fatalf("%s: entry[%d]=%+v, want %+v", label, i, got.entries[i], want.entries[i])
+		}
+	}
+	if got.hasK8Slice != want.hasK8Slice {
+		t.Fatalf("%s: hasK8Slice=%v, want %v", label, got.hasK8Slice, want.hasK8Slice)
+	}
+	if got.hasHighOffsetsSlice != want.hasHighOffsetsSlice {
+		t.Fatalf("%s: hasHighOffsetsSlice=%v, want %v", label, got.hasHighOffsetsSlice, want.hasHighOffsetsSlice)
+	}
+	if got.unknownCodecCount != want.unknownCodecCount || got.unknownKCount != want.unknownKCount {
+		t.Fatalf("%s: unknown counts=(%d,%d), want (%d,%d)",
+			label, got.unknownCodecCount, got.unknownKCount, want.unknownCodecCount, want.unknownKCount)
+	}
+	if got.hasFastBlockCodec != want.hasFastBlockCodec ||
+		got.codecObserved != want.codecObserved ||
+		got.hasUnknownCodecFrame != want.hasUnknownCodecFrame ||
+		got.sealedFileBytes != want.sealedFileBytes ||
+		got.verifiedFileBytes != want.verifiedFileBytes ||
+		got.fileIdentityHash != want.fileIdentityHash ||
+		got.firstRecordCRC != want.firstRecordCRC ||
+		got.lastRecordCRC != want.lastRecordCRC ||
+		got.firstRecordCRCKnown != want.firstRecordCRCKnown ||
+		got.lastRecordCRCKnown != want.lastRecordCRCKnown ||
+		got.fileIdentityKnown != want.fileIdentityKnown {
+		t.Fatalf("%s: scalar metadata mismatch: got=%+v want=%+v", label, got, want)
+	}
+}
+
+func w13e2BuildSealedRecordLengthIndex(frameCount int, extraCap int, includeHighOffsets bool) *leafGenerationRecordLengthIndex {
+	capLen := frameCount + extraCap
+	idx := &leafGenerationRecordLengthIndex{
+		offsets:             make([]uint32, 0, capLen),
+		lengths:             make([]uint32, 0, capLen),
+		k8s:                 make([]uint8, 0, capLen),
+		hasFastBlockCodec:   true,
+		codecObserved:       true,
+		fileIdentityHash:    0x9e3779b97f4a7c15,
+		firstRecordCRC:      0x11223344,
+		lastRecordCRC:       0x55667788,
+		firstRecordCRCKnown: true,
+		lastRecordCRCKnown:  true,
+		fileIdentityKnown:   true,
+	}
+	if includeHighOffsets {
+		idx.highOffsets = make([]uint32, 0, capLen)
+	}
+	off := uint64(4)
+	if includeHighOffsets {
+		off = (uint64(1) << 32) | 4
+	}
+	for i := 0; i < frameCount; i++ {
+		expLen := uint32(1024 + (i%17)*64)
+		idx.offsets = append(idx.offsets, uint32(off))
+		idx.lengths = append(idx.lengths, expLen)
+		idx.k8s = append(idx.k8s, uint8(1+(i%16)))
+		if includeHighOffsets {
+			idx.highOffsets = append(idx.highOffsets, uint32(off>>32))
+		}
+		off += uint64(expLen) + 4
+	}
+	if frameCount > 0 {
+		idx.sealedFileBytes = off - 4
+		idx.verifiedFileBytes = idx.sealedFileBytes
+	}
+	return idx
+}
+
+func TestLeafGenerationRecordLengthIndex_CloneCOWIsolationAndConcurrentRace(t *testing.T) {
+	t.Run("sealed_clone_zero_slice_allocs_and_capacity_fence", func(t *testing.T) {
+		sealed := w13e2BuildSealedRecordLengthIndex(4096, 4096, true)
+		origCap := cap(sealed.offsets)
+		if origCap != 8192 {
+			t.Fatalf("precondition cap(sealed.offsets)=%d, want 8192", origCap)
+		}
+
+		allocs := testing.AllocsPerRun(100, func() {
+			w13e2CloneBenchSink = sealed.clone()
+		})
+		if allocs > 1 {
+			t.Fatalf("sealed.clone() allocs=%v, want <= 1 (struct header only, 0 slice copies)", allocs)
+		}
+
+		cp := sealed.clone()
+		if cap(sealed.offsets) != origCap || cap(sealed.lengths) != origCap || cap(sealed.k8s) != origCap || cap(sealed.highOffsets) != origCap {
+			t.Fatalf("clone() mutated receiver slice capacities: got (%d,%d,%d,%d), want all %d",
+				cap(sealed.offsets), cap(sealed.lengths), cap(sealed.k8s), cap(sealed.highOffsets), origCap)
+		}
+		if cap(cp.offsets) != len(cp.offsets) || cap(cp.lengths) != len(cp.lengths) || cap(cp.k8s) != len(cp.k8s) || cap(cp.highOffsets) != len(cp.highOffsets) {
+			t.Fatalf("clone() slices not capacity-fenced: len=(%d,%d,%d,%d) cap=(%d,%d,%d,%d)",
+				len(cp.offsets), len(cp.lengths), len(cp.k8s), len(cp.highOffsets),
+				cap(cp.offsets), cap(cp.lengths), cap(cp.k8s), cap(cp.highOffsets))
+		}
+		if &cp.offsets[0] != &sealed.offsets[0] ||
+			&cp.lengths[0] != &sealed.lengths[0] ||
+			&cp.k8s[0] != &sealed.k8s[0] ||
+			&cp.highOffsets[0] != &sealed.highOffsets[0] {
+			t.Fatal("expected clone() to share capacity-fenced backing arrays with sealed receiver")
+		}
+
+		// Empty pre-allocated slices must stay nil on the clone so spare capacity is never pinned.
+		emptyPrealloc := &leafGenerationRecordLengthIndex{
+			offsets:     make([]uint32, 0, 64),
+			lengths:     make([]uint32, 0, 64),
+			k8s:         make([]uint8, 0, 64),
+			highOffsets: make([]uint32, 0, 64),
+		}
+		emptyClone := emptyPrealloc.clone()
+		if emptyClone.offsets != nil || emptyClone.lengths != nil || emptyClone.k8s != nil || emptyClone.highOffsets != nil {
+			t.Fatalf("expected nil slices on empty pre-allocated clone, got non-nil (%v,%v,%v,%v)",
+				emptyClone.offsets != nil, emptyClone.lengths != nil, emptyClone.k8s != nil, emptyClone.highOffsets != nil)
+		}
+	})
+
+	t.Run("asymmetric_offsets_lengths_error_fixtures", func(t *testing.T) {
+		// Error-injection tests (leaf_generation_pack_test.go:190 and compact_storage_test.go:3608)
+		// construct tables with len(offsets)==1 && lengths==nil (or vice versa).
+		asymA := &leafGenerationRecordLengthIndex{
+			offsets: []uint32{4},
+			lengths: nil,
+		}
+		cpA := asymA.clone()
+		if len(cpA.offsets) != 1 || cpA.offsets[0] != 4 || cap(cpA.offsets) != 1 || cpA.lengths != nil {
+			t.Fatalf("asymmetric clone A mismatch: offsets=%v (cap=%d) lengths=%v", cpA.offsets, cap(cpA.offsets), cpA.lengths)
+		}
+		db := &DB{}
+		db.storeLeafGenerationRecordLengthIndex(77, asymA)
+		loadedA, ok := db.loadLeafGenerationRecordLengthIndex(77)
+		if !ok || loadedA == nil || len(loadedA.offsets) != 1 || loadedA.lengths != nil {
+			t.Fatalf("loaded asymmetric A mismatch: ok=%v loaded=%+v", ok, loadedA)
+		}
+		if err := saveLeafGenerationRecordLengthIndexFile(filepath.Join(t.TempDir(), "asym.lenidx"), 77, loadedA); err == nil {
+			t.Fatal("expected offset/length mismatch error from saveLeafGenerationRecordLengthIndexFile")
+		}
+
+		asymB := &leafGenerationRecordLengthIndex{
+			offsets: nil,
+			lengths: []uint32{32},
+		}
+		cpB := asymB.clone()
+		if cpB.offsets != nil || len(cpB.lengths) != 1 || cpB.lengths[0] != 32 || cap(cpB.lengths) != 1 {
+			t.Fatalf("asymmetric clone B mismatch: offsets=%v lengths=%v (cap=%d)", cpB.offsets, cpB.lengths, cap(cpB.lengths))
+		}
+	})
+
+	t.Run("idempotent_noop_and_map_only_upgrade_preserve_shared_slices_zero_allocs", func(t *testing.T) {
+		orig := w13e2BuildSealedRecordLengthIndex(32, 32, false)
+		snap := orig.clone()
+		snapExpected := w13e2CaptureIndexSnapshot(snap)
+		firstOff := orig.fullOffsetAt(0)
+		firstLen := orig.lengths[0]
+		firstK8 := orig.k8At(0)
+
+		noopAllocs := testing.AllocsPerRun(50, func() {
+			if changed := orig.addFrame(firstOff, firstLen, firstK8, true, true, true); changed {
+				t.Fatal("expected idempotent addFrame to return false")
+			}
+		})
+		if noopAllocs != 0 {
+			t.Fatalf("idempotent no-op addFrame allocs=%v, want 0", noopAllocs)
+		}
+		if &orig.offsets[0] != &snap.offsets[0] || &orig.lengths[0] != &snap.lengths[0] || &orig.k8s[0] != &snap.k8s[0] {
+			t.Fatal("idempotent no-op addFrame unnecessarily unshared backing slices")
+		}
+		w13e2AssertIndexMatchesSnapshot(t, "snap after idempotent no-op", snap, snapExpected)
+
+		// Map-only authority upgrade (return upgraded == true when lengths[i] == length && curK8 == nextK8)
+		// must isolate maps across clones while keeping shared backing slices uncopied.
+		hintIdx := &leafGenerationRecordLengthIndex{}
+		if !hintIdx.addFrame(4, 96, 0, false, false, false) {
+			t.Fatal("expected initial unknown-codec/unknown-K addFrame to return true")
+		}
+		hintSnap := hintIdx.clone()
+		hintSnapExpected := w13e2CaptureIndexSnapshot(hintSnap)
+		if &hintIdx.offsets[0] != &hintSnap.offsets[0] || &hintIdx.lengths[0] != &hintSnap.lengths[0] {
+			t.Fatal("expected hintIdx and hintSnap to share offsets/lengths before upgrade")
+		}
+		if upgraded := hintIdx.addFrame(4, 96, 0, false, true, true); !upgraded {
+			t.Fatal("expected metadata authority upgrade to return true")
+		}
+		if len(hintIdx.unknownCodecOffsets) != 0 || len(hintIdx.unknownKOffsets) != 0 {
+			t.Fatalf("expected upgraded maps empty on hintIdx, got (%d,%d)", len(hintIdx.unknownCodecOffsets), len(hintIdx.unknownKOffsets))
+		}
+		if &hintIdx.offsets[0] != &hintSnap.offsets[0] || &hintIdx.lengths[0] != &hintSnap.lengths[0] {
+			t.Fatal("map-only authority upgrade unnecessarily unshared offsets/lengths slices")
+		}
+		w13e2AssertIndexMatchesSnapshot(t, "hintSnap after sibling map-only upgrade", hintSnap, hintSnapExpected)
+	})
+
+	t.Run("cow_snapshot_isolation_across_append_insert_inplace_and_lazy_growth", func(t *testing.T) {
+		// Start with spare capacity on orig (cap=64, len=4) to verify mutating either
+		// orig (which kept cap > len) or a capacity-fenced clone never leaks across clones.
+		orig := &leafGenerationRecordLengthIndex{
+			offsets: make([]uint32, 0, 64),
+			lengths: make([]uint32, 0, 64),
+		}
+		for _, rec := range [][2]uint64{{16, 80}, {128, 96}, {256, 112}, {512, 128}} {
+			if !orig.add(rec[0], uint32(rec[1])) {
+				t.Fatalf("seed add(%d,%d) failed", rec[0], rec[1])
+			}
+		}
+		snap0 := orig.clone()
+		wantSnap0 := w13e2CaptureIndexSnapshot(snap0)
+
+		// 1. Tail append on orig (with spare capacity) + tail append directly on a clone.
+		cloneTail := orig.clone()
+		if !orig.add(1024, 144) {
+			t.Fatal("expected tail append on orig to succeed")
+		}
+		if !cloneTail.add(2048, 160) {
+			t.Fatal("expected tail append on cloneTail to succeed")
+		}
+		w13e2AssertIndexMatchesSnapshot(t, "snap0 after tail appends", snap0, wantSnap0)
+		if got, ok := orig.lookup(1024); !ok || got != 144 {
+			t.Fatalf("orig lookup(1024)=(%d,%v), want (144,true)", got, ok)
+		}
+		if _, ok := orig.lookup(2048); ok {
+			t.Fatal("orig observed cloneTail append")
+		}
+		if _, ok := cloneTail.lookup(1024); ok {
+			t.Fatal("cloneTail observed orig append")
+		}
+
+		// 2. Out-of-order mid-slice insert AND head (index 0) insert.
+		snap1 := orig.clone()
+		wantSnap1 := w13e2CaptureIndexSnapshot(snap1)
+		cloneInsert := orig.clone()
+		if !orig.addFrame(64, 40, 3, true, true, true) {
+			t.Fatal("expected mid-slice insert on orig to succeed")
+		}
+		if !orig.addFrame(4, 10, 2, true, true, true) {
+			t.Fatal("expected head insert at offset 4 on orig to succeed")
+		}
+		if !cloneInsert.addFrame(384, 72, 5, false, true, true) {
+			t.Fatal("expected mid-slice insert on cloneInsert to succeed")
+		}
+		w13e2AssertIndexMatchesSnapshot(t, "snap0 after mid/head inserts", snap0, wantSnap0)
+		w13e2AssertIndexMatchesSnapshot(t, "snap1 after mid/head inserts", snap1, wantSnap1)
+		if got, ok := orig.lookup(4); !ok || got != 10 || orig.k8At(0) != 2 {
+			t.Fatalf("orig head entry=(%d,%v,k8=%d), want (10,true,2)", got, ok, orig.k8At(0))
+		}
+		if _, ok := cloneInsert.lookup(4); ok {
+			t.Fatal("cloneInsert observed orig head insert")
+		}
+
+		// 3. In-place lengths[i] and k8s[i] upgrade on existing offset.
+		snap2 := orig.clone()
+		wantSnap2 := w13e2CaptureIndexSnapshot(snap2)
+		if !orig.addFrame(128, 222, 11, true, true, true) {
+			t.Fatal("expected in-place length/k8 update on orig to succeed")
+		}
+		w13e2AssertIndexMatchesSnapshot(t, "snap2 after in-place length/k8 update", snap2, wantSnap2)
+		if got, ok := orig.lookup(128); !ok || got != 222 {
+			t.Fatalf("orig updated lookup(128)=(%d,%v), want (222,true)", got, ok)
+		}
+
+		// 4. Lazy k8s growth (ensureK8Slice) and lazy highOffsets growth (ensureHighOffsetsSlice),
+		// both through addFrame and direct helper calls on clones whose k8s/highOffsets start nil.
+		snapNoK8NoHigh := snap0.clone()
+		cloneLazyK8 := snap0.clone()
+		if !cloneLazyK8.addFrame(128, 96, 9, true, true, true) {
+			t.Fatal("expected lazy k8s upgrade on cloneLazyK8 to succeed")
+		}
+		cloneDirectK8 := snap0.clone()
+		cloneDirectK8.ensureK8Slice()
+		cloneDirectK8.k8s[0] = 13
+		// Also test direct ensureK8Slice when k8s is already populated on a shared index.
+		snap2DirectK8 := snap2.clone()
+		snap2DirectK8.ensureK8Slice()
+		snap2DirectK8.k8s[0] = 99
+
+		cloneLazyHigh := snap0.clone()
+		highOff := (uint64(3) << 32) | 64
+		if !cloneLazyHigh.addFrame(highOff, 300, 4, true, true, true) {
+			t.Fatal("expected >4GiB frame append on cloneLazyHigh to succeed")
+		}
+		cloneMidHigh := cloneLazyHigh.clone()
+		wantLazyHigh := w13e2CaptureIndexSnapshot(cloneLazyHigh)
+		if !cloneMidHigh.addFrame((uint64(2)<<32)|32, 260, 6, true, true, true) {
+			t.Fatal("expected >4GiB mid-slice insert on cloneMidHigh to succeed")
+		}
+		cloneDirectHigh := cloneLazyHigh.clone()
+		cloneDirectHigh.ensureHighOffsetsSlice()
+		cloneDirectHigh.highOffsets[0] = 77
+
+		w13e2AssertIndexMatchesSnapshot(t, "snap0 after lazy k8/highOffsets mutations", snap0, wantSnap0)
+		w13e2AssertIndexMatchesSnapshot(t, "snapNoK8NoHigh after lazy k8/highOffsets mutations", snapNoK8NoHigh, wantSnap0)
+		w13e2AssertIndexMatchesSnapshot(t, "snap2 after direct ensureK8Slice write", snap2, wantSnap2)
+		w13e2AssertIndexMatchesSnapshot(t, "cloneLazyHigh after >4GiB mid-slice insert & direct ensureHighOffsetsSlice", cloneLazyHigh, wantLazyHigh)
+	})
+
+	t.Run("concurrent_16_goroutine_load_store_merge_note_race_stress", func(t *testing.T) {
+		db := &DB{}
+		const numFiles = 4
+		for rawID := uint32(1); rawID <= numFiles; rawID++ {
+			seed := w13e2BuildSealedRecordLengthIndex(64, 32, rawID%2 == 0)
+			db.storeLeafGenerationRecordLengthIndex(rawID, seed)
+		}
+
+		const (
+			workers = 16
+			iters   = 250
+		)
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		errCh := make(chan error, workers)
+
+		for g := 0; g < workers; g++ {
+			g := g
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-start
+				for it := 0; it < iters; it++ {
+					rawID := uint32(1 + ((g + it) % numFiles))
+					switch (g + it) % 5 {
+					case 0, 1:
+						// Concurrent RLock load + repeated clone + post-yield immutability check.
+						loaded, ok := db.loadLeafGenerationRecordLengthIndex(rawID)
+						if !ok || loaded == nil {
+							errCh <- fmt.Errorf("g=%d it=%d: missing index for rawID=%d", g, it, rawID)
+							return
+						}
+						before := w13e2CaptureIndexSnapshot(loaded)
+						subClone := loaded.clone()
+						for j := 1; j < len(before.entries); j++ {
+							if before.entries[j].fullOffset <= before.entries[j-1].fullOffset {
+								errCh <- fmt.Errorf("g=%d it=%d: non-increasing offsets %d <= %d",
+									g, it, before.entries[j].fullOffset, before.entries[j-1].fullOffset)
+								return
+							}
+						}
+						_ = loaded.toLeafFrameIndex(false)
+						runtime.Gosched()
+						after := w13e2CaptureIndexSnapshot(loaded)
+						subSnap := w13e2CaptureIndexSnapshot(subClone)
+						if len(after.entries) != len(before.entries) || len(subSnap.entries) != len(before.entries) {
+							errCh <- fmt.Errorf("g=%d it=%d: loaded snapshot length mutated concurrently", g, it)
+							return
+						}
+						for j := range before.entries {
+							if after.entries[j] != before.entries[j] || subSnap.entries[j] != before.entries[j] {
+								errCh <- fmt.Errorf("g=%d it=%d: entry[%d] mutated after load: before=%+v after=%+v sub=%+v",
+									g, it, j, before.entries[j], after.entries[j], subSnap.entries[j])
+								return
+							}
+						}
+					case 2:
+						// Concurrent Lock frame appends, out-of-order mid-slice inserts, idempotent repeats, and >4GiB offsets.
+						off := uint64(4 + ((it*37+g*13)%512)*128)
+						if it%7 == 0 {
+							off |= uint64(1+(it%3)) << 32
+						}
+						expLen := uint32(96 + ((it+g)%9)*32)
+						k8 := uint8((it + g) % 12)
+						db.noteLeafGenerationFrameRawWithKnown(rawID, off, expLen, k8, it%2 == 0, it%3 != 0, it%4 != 0)
+						// Follow immediately with an idempotent repeat.
+						db.noteLeafGenerationFrameRawWithKnown(rawID, off, expLen, k8, it%2 == 0, true, true)
+					case 3:
+						// Concurrent mergeLeafGenerationRecordLengthIndex + post-merge mutation of caller's src.
+						src := &leafGenerationRecordLengthIndex{
+							offsets: make([]uint32, 0, 8),
+							lengths: make([]uint32, 0, 8),
+						}
+						baseOff := uint64(8 + ((it*19+g*7)%256)*256)
+						src.addFrame(baseOff, 128, uint8(1+(it%8)), true, true, true)
+						src.addFrame(baseOff+160, 144, 0, false, false, false)
+						db.mergeLeafGenerationRecordLengthIndex(rawID, src)
+						src.addFrame(baseOff, 999, 15, true, true, true)
+					case 4:
+						// Concurrent storeLeafGenerationRecordLengthIndex + post-store mutation of caller's idx.
+						fresh := w13e2BuildSealedRecordLengthIndex(16+(it%16), 16, it%3 == 0)
+						db.storeLeafGenerationRecordLengthIndex(rawID, fresh)
+						// Mutate caller-owned fresh immediately after store (append, mid-insert, in-place update).
+						fresh.addFrame(2, 48, 2, true, true, true)
+						fresh.addFrame(fresh.fullOffsetAt(len(fresh.offsets)-1)+512, 256, 7, true, true, true)
+						fresh.addFrame(fresh.fullOffsetAt(1), 777, 14, true, true, true)
+					}
+				}
+			}()
+		}
+
+		close(start)
+		wg.Wait()
+		close(errCh)
+		for err := range errCh {
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+	})
+}
+
+func BenchmarkLeafGenerationRecordLengthIndexClone(b *testing.B) {
+	sealed := w13e2BuildSealedRecordLengthIndex(4096, 0, false)
+	w13e2CloneBenchSink = sealed.clone()
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		w13e2CloneBenchSink = sealed.clone()
+	}
+}
+
+func BenchmarkLeafGenerationRecordLengthIndexCloneParallelLoad(b *testing.B) {
+	d := &DB{}
+	sealed := w13e2BuildSealedRecordLengthIndex(4096, 0, false)
+	d.storeLeafGenerationRecordLengthIndex(1, sealed)
+	b.ReportAllocs()
+	b.ResetTimer()
+	b.RunParallel(func(pb *testing.PB) {
+		var local *leafGenerationRecordLengthIndex
+		for pb.Next() {
+			local, _ = d.loadLeafGenerationRecordLengthIndex(1)
+		}
+		w13e2CloneBenchSinkAtomic.Store(local)
+	})
 }

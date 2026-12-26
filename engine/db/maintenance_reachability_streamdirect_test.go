@@ -158,69 +158,70 @@ func TestMaintenanceReachabilityScan_StreamDirectMultiRootWithProtectedRootsMatc
 	if err != nil {
 		t.Fatalf("orderedRootPublishOptionsForPolicy(overlap): %v", err)
 	}
-	d.mu.RLock()
+	d.physicalRootRewritesMu.RLock()
 	col0RetiredBefore := d.physicalRootRetiredSeq[colRootIDs[0]]
-	d.mu.RUnlock()
-	d.teardownMu.RLock()
-	d.publishPrepareMu.WaitWhileWriterWaiting()
-	d.writeMu.Lock()
-	d.mu.RLock()
-	overlapUserRoot := d.meta.UserRootPageID
-	overlapBaseSysRoot := d.meta.SystemRootPageID
-	overlapBaseSeq := d.meta.CommitSeq
-	d.mu.RUnlock()
-	overlapColRootID, _, overlapMetrics, overlapTouched, err := d.publishOrderedRootDeltaIterator(colRootIDs[0], mtOverlap.NewIterator(nil, nil), overlapOpts)
-	if err != nil {
-		d.writeMu.Unlock()
-		d.teardownMu.RUnlock()
-		t.Fatalf("publishOrderedRootDeltaIterator(overlap): %v", err)
-	}
-	sysRaw, err := memtable.NewWithCapacityMode(0, memtable.ModeHashSorted)
-	if err != nil {
-		d.writeMu.Unlock()
-		d.teardownMu.RUnlock()
-		t.Fatalf("new memtable system overlap: %v", err)
-	}
-	for c, rid := range colRootIDs {
-		sysRaw.Set([]byte(fmt.Sprintf("collections/root/c%02d/primary", c)), encodeMaintenanceRootID(rid))
-	}
-	sysRaw.Set([]byte("collections/root/c03/primary"), encodeMaintenanceRootID(overlapColRootID))
-	sysRaw.Freeze()
-	overlapSysRoot, overlapSysRetired, overlapSysMetrics, _, _, err := d.publishOrderedRootIterator(overlapBaseSysRoot, sysRaw.NewIterator(nil, nil), systemRootOrderedPublishOptions(d), true)
-	if err != nil {
-		d.writeMu.Unlock()
-		d.teardownMu.RUnlock()
-		t.Fatalf("publishOrderedRootIterator(system overlap): %v", err)
-	}
-	mergeOrderedRootPublishMetrics(&overlapMetrics, overlapSysMetrics)
-	// Deliberately omit the delta root's retired pages because c00
-	// (colRootIDs[0]) remains live in the system root alongside c03.
-	overlapWriteLocked := true
-	overlapPost, err := d.finalizeCommitReleasingRootSerialization(
-		overlapUserRoot, overlapSysRoot, overlapSysRetired, false, overlapMetrics, overlapTouched, true, nil, nil, nil,
-		finalizeCommitOptions{closeTeardownPinned: true}, overlapBaseSeq,
-		func() {
+	d.physicalRootRewritesMu.RUnlock()
+	overlapColRootID, overlapPost, err := func() (uint64, finalizeCommitPost, error) {
+		d.teardownMu.RLock()
+		defer d.teardownMu.RUnlock()
+		d.publishPrepareMu.WaitWhileWriterWaiting()
+		d.writeMu.Lock()
+		overlapWriteLocked := true
+		releaseOverlapWrite := func() {
 			if overlapWriteLocked {
 				d.writeMu.Unlock()
 				overlapWriteLocked = false
 			}
-		},
-		nil,
-	)
-	if overlapWriteLocked {
-		d.writeMu.Unlock()
-	}
-	d.teardownMu.RUnlock()
+		}
+		defer releaseOverlapWrite()
+
+		d.mu.RLock()
+		overlapUserRoot := d.meta.UserRootPageID
+		overlapBaseSysRoot := d.meta.SystemRootPageID
+		overlapBaseSeq := d.meta.CommitSeq
+		d.mu.RUnlock()
+		colRootID, _, overlapMetrics, overlapTouched, err := d.publishOrderedRootDeltaIterator(colRootIDs[0], mtOverlap.NewIterator(nil, nil), overlapOpts)
+		if err != nil {
+			return 0, finalizeCommitPost{}, fmt.Errorf("publishOrderedRootDeltaIterator(overlap): %w", err)
+		}
+		sysRaw, err := memtable.NewWithCapacityMode(0, memtable.ModeHashSorted)
+		if err != nil {
+			return 0, finalizeCommitPost{}, fmt.Errorf("new memtable system overlap: %w", err)
+		}
+		for c, rid := range colRootIDs {
+			sysRaw.Set([]byte(fmt.Sprintf("collections/root/c%02d/primary", c)), encodeMaintenanceRootID(rid))
+		}
+		sysRaw.Set([]byte("collections/root/c03/primary"), encodeMaintenanceRootID(colRootID))
+		sysRaw.Freeze()
+		overlapSysRoot, overlapSysRetired, overlapSysMetrics, _, _, err := d.publishOrderedRootIterator(overlapBaseSysRoot, sysRaw.NewIterator(nil, nil), systemRootOrderedPublishOptions(d), true)
+		if err != nil {
+			return 0, finalizeCommitPost{}, fmt.Errorf("publishOrderedRootIterator(system overlap): %w", err)
+		}
+		mergeOrderedRootPublishMetrics(&overlapMetrics, overlapSysMetrics)
+		// Deliberately omit the delta root's retired pages because c00
+		// (colRootIDs[0]) remains live in the system root alongside c03.
+		// Seal synchronously (sync=true) so the durable meta slots deterministically
+		// advance to [overlapSeq, b2Seq] before b3 allocates pages — exercising the
+		// exact #1266 reclamation window where prematurely retiring colRootIDs[0]
+		// causes b3 to recycle colRootIDs[0] as snap.state.RootPageID (RootSets=7).
+		post, err := d.finalizeCommitReleasingRootSerialization(
+			overlapUserRoot, overlapSysRoot, overlapSysRetired, true, overlapMetrics, overlapTouched, true, nil, nil, nil,
+			finalizeCommitOptions{closeTeardownPinned: true}, overlapBaseSeq,
+			releaseOverlapWrite,
+			nil,
+		)
+		return colRootID, post, err
+	}()
 	if overlapPost.accepted {
 		d.observeLogicalOrderedRootPublication()
 	}
 	if err != nil {
-		t.Fatalf("finalizeCommit(overlap): %v", err)
+		t.Fatalf("overlap commit: %v", err)
 	}
 	d.finalizeCommitPostWork(overlapPost)
-	d.mu.RLock()
+	d.physicalRootRewritesMu.RLock()
 	col0RetiredAfter := d.physicalRootRetiredSeq[colRootIDs[0]]
-	d.mu.RUnlock()
+	d.physicalRootRewritesMu.RUnlock()
 	if col0RetiredAfter != col0RetiredBefore {
 		t.Fatalf("branching c03 retired live colRootIDs[0] (%d): retiredSeq %d -> %d",
 			colRootIDs[0], col0RetiredBefore, col0RetiredAfter)
@@ -286,14 +287,30 @@ func TestMaintenanceReachabilityScan_StreamDirectMultiRootWithProtectedRootsMatc
 		t.Fatal("AcquireSnapshot(current) returned nil")
 	}
 	defer closeNoErr(t, snap)
-	if snap.state.RootPageID == 0 || snap.state.SystemRootPageID == 0 ||
-		colRootIDs[0] == 0 || colRootIDs[1] == 0 || colRootIDs[2] == 0 ||
-		overlapColRootID == 0 || protRoot1 == 0 || protRoot2 == 0 {
-		t.Fatalf("expected all 8 roots non-zero: user=%d system=%d colRootIDs=%v overlapColRootID=%d protRoot1=%d protRoot2=%d",
-			snap.state.RootPageID, snap.state.SystemRootPageID, colRootIDs, overlapColRootID, protRoot1, protRoot2)
+	expectedRoots := []struct {
+		name string
+		id   uint64
+	}{
+		{"user", snap.state.RootPageID},
+		{"system", snap.state.SystemRootPageID},
+		{"c00", colRootIDs[0]},
+		{"c01", colRootIDs[1]},
+		{"c02", colRootIDs[2]},
+		{"c03", overlapColRootID},
+		{"protRoot1", protRoot1},
+		{"protRoot2", protRoot2},
 	}
-	if protRoot1 == snap.state.RootPageID || protRoot2 == snap.state.RootPageID || protRoot1 == protRoot2 {
-		t.Fatalf("expected distinct roots: current=%d prot1=%d prot2=%d", snap.state.RootPageID, protRoot1, protRoot2)
+	seenRootIDs := make(map[uint64]string, len(expectedRoots))
+	for _, r := range expectedRoots {
+		if r.id == 0 {
+			t.Fatalf("expected all 8 roots non-zero (%s=0): user=%d system=%d colRootIDs=%v overlapColRootID=%d protRoot1=%d protRoot2=%d",
+				r.name, snap.state.RootPageID, snap.state.SystemRootPageID, colRootIDs, overlapColRootID, protRoot1, protRoot2)
+		}
+		if prev, dup := seenRootIDs[r.id]; dup {
+			t.Fatalf("expected 8 distinct roots, but %s and %s share page %d: user=%d system=%d colRootIDs=%v overlapColRootID=%d protRoot1=%d protRoot2=%d",
+				prev, r.name, r.id, snap.state.RootPageID, snap.state.SystemRootPageID, colRootIDs, overlapColRootID, protRoot1, protRoot2)
+		}
+		seenRootIDs[r.id] = r.name
 	}
 
 	// Pass protRoot1, protRoot2, plus a collection root duplicate to verify dedupe too.

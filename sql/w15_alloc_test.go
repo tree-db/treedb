@@ -578,6 +578,28 @@ func TestW15_SelectInTx_StagedRowReuseAndParity(t *testing.T) {
 	if res2.Rows[0].Values[0].I64 != 3 || res2.Rows[1].Values[0].I64 != 5 {
 		t.Fatalf("res2 unexpected: got %d, %d", res2.Rows[0].Values[0].I64, res2.Rows[1].Values[0].I64)
 	}
+
+	// 7. Regression: domain casts in LIMIT and OFFSET inside a transaction must still receive sessionLookup.
+	if _, err := sqlDB.ExecContext(ctx, `CREATE DOMAIN w15_page_int AS BIGINT`); err != nil {
+		t.Fatalf("CREATE DOMAIN: %v", err)
+	}
+	if err := sess.BeginTx(ctx, opts); err != nil {
+		t.Fatal(err)
+	}
+	var domIDs []int64
+	if _, err := sess.QueryDirect(ctx, `SELECT id FROM w15_sel ORDER BY id ASC LIMIT ('2'::w15_page_int) OFFSET ('1'::w15_page_int)`, nil, nil, nil, func(vals []query.Value) error {
+		domIDs = append(domIDs, vals[0].I64)
+		return nil
+	}); err != nil {
+		_ = sess.Rollback()
+		t.Fatalf("SELECT LIMIT/OFFSET domain cast failed: %v", err)
+	}
+	if err := sess.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	if fmt.Sprint(domIDs) != "[2 3]" {
+		t.Fatalf("LIMIT/OFFSET domain cast ids = %v, want [2 3]", domIDs)
+	}
 }
 
 func w15MustParseSelect(q string) *SelectStmt {

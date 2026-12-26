@@ -7525,7 +7525,8 @@ func selectMayUseSessionLookup(sel *SelectStmt) bool {
 			return true
 		}
 	}
-	if exprMayUseSessionLookup(sel.Where) || exprMayUseSessionLookup(sel.Having) {
+	if exprMayUseSessionLookup(sel.Where) || exprMayUseSessionLookup(sel.Having) ||
+		exprMayUseSessionLookup(sel.Limit) || exprMayUseSessionLookup(sel.Offset) {
 		return true
 	}
 	for _, g := range sel.GroupBy {

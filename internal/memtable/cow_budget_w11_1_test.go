@@ -314,40 +314,59 @@ func TestW11_1_COWBudgetControlBytesZeroLeakAcrossRotations(t *testing.T) {
 func TestW11_1_COWBudgetFrozenOrphanRegistryZeroAllocAtMaxTotalBytes(t *testing.T) {
 	// 1) Verify freezing > 300 orphan shards into intrusive frozenByBucket and
 	//    unlinking them on Close performs ZERO dynamic registry allocations.
+	//    testing.AllocsPerRun(runs, fn) executes fn once for warm-up and then
+	//    runs times for measurement, so we pre-carve 64 distinct shards per round
+	//    and advance an index on every call so every measured iteration executes
+	//    a real freeze/Close transition.
 	b, err := NewCOWBudget(DefaultCOWLimits())
 	if err != nil {
 		t.Fatal(err)
 	}
 	base := b.Stats()
-	const n = 320
-	orphans := make([]COWExternalLease, n)
-	for i := 0; i < n; i++ {
-		bucket := uint8(i & cowFastExtShardMask)
+	const rounds = 5
+	const n = rounds * cowFastExtShards // 320 shards (5 per bucket <= 16)
+	orphans := make([]COWExternalLease, 0, n)
+	roundShards := make([]*cowFastExtShard, cowFastExtShards)
+	for round := 0; round < rounds; round++ {
 		b.mu.Lock()
-		s, ok := b.carveNewFastShardLocked(bucket, 256)
-		if !ok || s == nil {
-			b.mu.Unlock()
-			t.Fatalf("carve #%d failed", i)
+		for bucket := 0; bucket < cowFastExtShards; bucket++ {
+			s, ok := b.carveNewFastShardLocked(uint8(bucket), 256)
+			if !ok || s == nil {
+				b.mu.Unlock()
+				t.Fatalf("round %d carve bucket %d failed", round, bucket)
+			}
+			roundShards[bucket] = s
+			orphans = append(orphans, COWExternalLease{budget: b, charge: 256, state: s.epoch, fastBucket: s.bucket, embedded: true})
 		}
-		orphans[i] = COWExternalLease{budget: b, charge: 256, state: s.epoch, fastBucket: s.bucket, embedded: true}
 		b.mu.Unlock()
-		allocs := testing.AllocsPerRun(1, func() {
+
+		freezeIdx := 0
+		allocs := testing.AllocsPerRun(cowFastExtShards-1, func() {
+			s := roundShards[freezeIdx]
+			freezeIdx++
 			b.mu.Lock()
 			b.freezeAndFoldShardLocked(s)
 			b.mu.Unlock()
 		})
+		if freezeIdx != cowFastExtShards {
+			t.Fatalf("round %d freezeIdx=%d, want %d", round, freezeIdx, cowFastExtShards)
+		}
 		if allocs != 0 {
-			t.Fatalf("freezeAndFoldShardLocked #%d allocated %.0f objects, want 0", i, allocs)
+			t.Fatalf("round %d freezeAndFoldShardLocked allocated %.2f objects/run, want 0", round, allocs)
 		}
 	}
 	assertFastCarvedMaskInvariant(t, b)
-	for i := range orphans {
-		allocs := testing.AllocsPerRun(1, func() {
-			orphans[i].Close()
-		})
-		if allocs != 0 {
-			t.Fatalf("frozen orphan Close #%d allocated %.0f objects, want 0", i, allocs)
-		}
+	closeIdx := 0
+	closeAllocs := testing.AllocsPerRun(len(orphans)-1, func() {
+		l := &orphans[closeIdx]
+		closeIdx++
+		l.Close()
+	})
+	if closeIdx != len(orphans) {
+		t.Fatalf("closeIdx=%d, want %d", closeIdx, len(orphans))
+	}
+	if closeAllocs != 0 {
+		t.Fatalf("frozen orphan Close allocated %.2f objects/run, want 0", closeAllocs)
 	}
 	assertFastCarvedMaskInvariant(t, b)
 	if got := b.Stats(); got.ControlBytes != base.ControlBytes || got.TotalBytes != base.ControlBytes || got.ExternalLeases != 0 {

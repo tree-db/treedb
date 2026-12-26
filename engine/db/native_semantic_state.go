@@ -538,11 +538,26 @@ func (db *DB) JoinNativeSemanticCleanup() error {
 }
 
 // ObserveNativeProducer borrows and releases the original cut to inspect its
-// current inventory. It never takes the producer maintenance mutex, checkpoints
-// or joins cleanup, and can be called under a consumer mutation gate.
+// current inventory with exact live budget counters. It never takes the
+// producer maintenance mutex, checkpoints or joins cleanup.
 func (db *DB) ObserveNativeProducer() (NativeProducerObservation, error) {
 	if !db.HasNativeSemanticBridge() {
 		return NativeProducerObservation{}, ErrNativeSemanticUnsupported
+	}
+	return db.nativeSemanticBridge.ObserveNativeProducer()
+}
+
+// ObserveNativeProducerPressure borrows and releases the original cut using the
+// lock-free pressure-sampling path matching PrepareNativeProducerObservation so
+// mutation-gate rechecks avoid contending on the shared COW budget mutex.
+func (db *DB) ObserveNativeProducerPressure() (NativeProducerObservation, error) {
+	if !db.HasNativeSemanticBridge() {
+		return NativeProducerObservation{}, ErrNativeSemanticUnsupported
+	}
+	if fast, ok := db.nativeSemanticBridge.(interface {
+		ObserveNativeProducerPressure() (NativeProducerObservation, error)
+	}); ok {
+		return fast.ObserveNativeProducerPressure()
 	}
 	return db.nativeSemanticBridge.ObserveNativeProducer()
 }

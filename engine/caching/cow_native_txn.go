@@ -182,6 +182,10 @@ func (s cowNativePressureState) underPressure(limits memtable.COWLimits) bool {
 }
 
 func (c *cowCache) nativeProducerPressureState() (state cowNativePressureState, err error) {
+	return c.nativeProducerPressureStateMode(false)
+}
+
+func (c *cowCache) nativeProducerPressureStateMode(exactStats bool) (state cowNativePressureState, err error) {
 	// Retain the existing cut, including its exact basis and semantic state, by
 	// incrementing its original edge under cutMu. No capture wrapper, receipt,
 	// new Snapshot, iterator, or participant callback is created under the latch.
@@ -207,9 +211,13 @@ func (c *cowCache) nativeProducerPressureState() (state cowNativePressureState, 
 	if c.maintenance != nil {
 		state.maintenanceReserved = c.maintenance.Limits().MaxInFlightBytes
 	}
-	state.stats = c.budget.PressureStats()
-	if state.underPressure(c.budget.Limits()) {
+	if exactStats {
 		state.stats = c.budget.Stats()
+	} else {
+		state.stats = c.budget.PressureStats()
+		if state.underPressure(c.budget.Limits()) {
+			state.stats = c.budget.Stats()
+		}
 	}
 	state.stats.PeakBytes = 0
 	return state, err
@@ -226,21 +234,33 @@ func (s cowNativePressureState) observation(limits memtable.COWLimits) backenddb
 }
 
 // ObserveNativeProducer releases its borrowed cut before returning this scalar
-// identity. In particular it does not wait for nativePressureMu, checkpoint or
-// semantic cleanup while its caller holds a consumer mutation gate.
+// identity with exact live budget counters (no idle carved fast-shard slack).
+// In particular it does not wait for nativePressureMu, checkpoint or semantic
+// cleanup.
 func (db *DB) ObserveNativeProducer() (backenddb.NativeProducerObservation, error) {
 	if db == nil || db.cow == nil {
 		return backenddb.NativeProducerObservation{}, ErrCOWUnsupported
 	}
-	state, err := db.cow.nativeProducerPressureState()
+	state, err := db.cow.nativeProducerPressureStateMode(true)
 	if err != nil {
 		return backenddb.NativeProducerObservation{}, err
 	}
-	// ObserveNativeProducer returns exact scalar budget counters (TotalBytes,
-	// ReservedBytes) to diagnostic/test/pressure-gate callers without idle
-	// carved fast-shard slack from PressureStats().
-	state.stats = db.cow.budget.Stats()
-	state.stats.PeakBytes = 0
+	return state.observation(db.cow.budget.Limits()), nil
+}
+
+// ObserveNativeProducerPressure releases its borrowed cut and samples budget
+// pressure using the same lock-free PressureStats fast path as
+// PrepareNativeProducerObservation (confirming with Stats() only when
+// conservative headroom crosses a pressure threshold), keeping mutation-gate
+// rechecks off the shared budget mutex.
+func (db *DB) ObserveNativeProducerPressure() (backenddb.NativeProducerObservation, error) {
+	if db == nil || db.cow == nil {
+		return backenddb.NativeProducerObservation{}, ErrCOWUnsupported
+	}
+	state, err := db.cow.nativeProducerPressureStateMode(false)
+	if err != nil {
+		return backenddb.NativeProducerObservation{}, err
+	}
 	return state.observation(db.cow.budget.Limits()), nil
 }
 

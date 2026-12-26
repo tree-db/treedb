@@ -978,10 +978,8 @@ func (r *NativeJSONRead) readNextTemplateV1IDWithTempLeaseLocked(lease *nativeRe
 }
 
 func (r *NativeJSONRead) cachedTemplateV1WithLeaseLocked(id uint64, admit func(uint64) error, tempLease *nativeResizableTempLease) (*templateV1Template, bool, error) {
-	if r.templateCache != nil {
-		if tpl, ok := r.templateCache[id]; ok {
-			return tpl, true, nil
-		}
+	if tpl, ok := r.lookupCachedTemplateLocked(id); ok {
+		return tpl, true, nil
 	}
 	var (
 		tpl *templateV1Template
@@ -998,15 +996,33 @@ func (r *NativeJSONRead) cachedTemplateV1WithLeaseLocked(id uint64, admit func(u
 	}
 	entryCharge := nativeTemplateRetainedCharge(tpl)
 	if r.templateCache == nil {
-		initCharge := memtable.COWAllocationCharge(128) + entryCharge
-		lease, leaseErr := r.capture.NativeAllocator().AdmitNativeBytes(initCharge)
-		if leaseErr == nil {
-			r.templateCacheLease = lease
-			r.templateCacheBytes = initCharge
-			r.templateCacheRetainedBytes = initCharge
-			r.templateCache = make(map[uint64]*templateV1Template, 8)
-			r.templateCache[id] = tpl
-			return tpl, true, nil
+		if !r.inlineTplSet {
+			lease, leaseErr := r.capture.NativeAllocator().AdmitNativeBytes(entryCharge)
+			if leaseErr == nil {
+				r.templateCacheLease = lease
+				r.templateCacheBytes = entryCharge
+				r.templateCacheRetainedBytes = entryCharge
+				r.inlineTplID = id
+				r.inlineTpl = tpl
+				r.inlineTplSet = true
+				return tpl, true, nil
+			}
+			return tpl, false, nil
+		}
+		mapOverhead := memtable.COWAllocationCharge(128)
+		if entryCharge <= ^uint64(0)-mapOverhead {
+			addCharge := mapOverhead + entryCharge
+			if r.templateCacheLease != nil && addCharge <= ^uint64(0)-r.templateCacheBytes && addCharge <= ^uint64(0)-r.templateCacheRetainedBytes {
+				newTotal := r.templateCacheBytes + addCharge
+				if resizeErr := r.templateCacheLease.Resize(newTotal); resizeErr == nil {
+					r.templateCacheBytes = newTotal
+					r.templateCacheRetainedBytes += addCharge
+					r.templateCache = make(map[uint64]*templateV1Template, 8)
+					r.templateCache[r.inlineTplID] = r.inlineTpl
+					r.templateCache[id] = tpl
+					return tpl, true, nil
+				}
+			}
 		}
 		return tpl, false, nil
 	}
@@ -1035,11 +1051,9 @@ func (r *NativeJSONRead) lookupTemplateV1Cached(id uint64) (*templateV1Template,
 		r.mu.Unlock()
 		return nil, false, backenddb.ErrClosed
 	}
-	if r.templateCache != nil {
-		if tpl, ok := r.templateCache[id]; ok {
-			r.mu.Unlock()
-			return tpl, true, nil
-		}
+	if tpl, ok := r.lookupCachedTemplateLocked(id); ok {
+		r.mu.Unlock()
+		return tpl, true, nil
 	}
 	defer r.mu.Unlock()
 	var lease nativeResizableTempLease
@@ -1063,12 +1077,23 @@ var errNativeTemplateFastFallback = errors.New("collections: template-v1 fast ma
 const nativeTemplateFastWorkMaxBytes = 2 << 20
 
 type nativeFastCachedTemplateResolver struct {
+	inlineID  uint64
+	inlineTpl *templateV1Template
+	inlineSet bool
 	cache     map[uint64]*templateV1Template
 	remaining uint64
 }
 
 func (c *nativeFastCachedTemplateResolver) lookupTemplateV1(id uint64) (*templateV1Template, error) {
-	tpl, ok := c.cache[id]
+	var (
+		tpl *templateV1Template
+		ok  bool
+	)
+	if c.inlineSet && c.inlineID == id {
+		tpl, ok = c.inlineTpl, true
+	} else if c.cache != nil {
+		tpl, ok = c.cache[id]
+	}
 	if !ok {
 		return nil, errNativeTemplateFastFallback
 	}
@@ -1112,9 +1137,9 @@ func (r *NativeJSONRead) templateJSONAppend(dst, document []byte) (out []byte, r
 	// COWBudget.mu acquisitions and zero per-call heap allocations for both flat
 	// and nested documents. Cache misses or oversized/tight-budget calls fall
 	// back cleanly to the per-call admission path below.
-	if r.templateCache != nil && r.templateCacheLease != nil {
+	if (r.inlineTplSet || r.templateCache != nil) && r.templateCacheLease != nil {
 		if root, parseErr := parseTemplateV1StoredDocument(document); parseErr == nil {
-			if tpl, cached := r.templateCache[root.templateID]; cached {
+			if tpl, cached := r.lookupCachedTemplateLocked(root.templateID); cached {
 				docCharge, chargeErr := nativeTemplateMaterializationCharge(uint64(len(document)))
 				if chargeErr == nil {
 					nameBytes := tpl.jsonNameBytes
@@ -1154,9 +1179,15 @@ func (r *NativeJSONRead) templateJSONAppend(dst, document []byte) (out []byte, r
 									workDst = make([]byte, 0, len(document)*2+32)
 								}
 								fastRes := nativeFastCachedTemplateResolverPool.Get().(*nativeFastCachedTemplateResolver)
+								fastRes.inlineID = r.inlineTplID
+								fastRes.inlineTpl = r.inlineTpl
+								fastRes.inlineSet = r.inlineTplSet
 								fastRes.cache = r.templateCache
 								fastRes.remaining = avail - rootCharge
 								rendered, renderErr := appendTemplateV1RootWithTemplateJSON(workDst, root, tpl, fastRes)
+								fastRes.inlineID = 0
+								fastRes.inlineTpl = nil
+								fastRes.inlineSet = false
 								fastRes.cache = nil
 								fastRes.remaining = 0
 								nativeFastCachedTemplateResolverPool.Put(fastRes)

@@ -2954,8 +2954,9 @@ func (db *DB) clearLeafPageReadCacheBacking() {
 }
 
 // HasRetainedReadCaches reports whether this database or any attached cached
-// value-log reader currently retains outer-leaf page read-cache backing slabs
-// or decoded value-log grouped-frame / scratch buffers.
+// value-log reader currently retains outer-leaf page read-cache backing slabs,
+// decoded value-log grouped-frame / scratch buffers, idle zipper apply scratch,
+// or idle command WAL writer buffers.
 func (db *DB) HasRetainedReadCaches() bool {
 	if db == nil || db.closing.Load() {
 		return false
@@ -2963,12 +2964,24 @@ func (db *DB) HasRetainedReadCaches() bool {
 	if db.leafPageReadCache.hasRetainedBacking() {
 		return true
 	}
+	if gen := db.idx.Load(); gen != nil && gen.zipper != nil && gen.zipper.HasRetainedIdleScratch() {
+		return true
+	}
 	if !db.mu.TryRLock() {
 		return true
 	}
 	vm := db.valueLogManager
+	pool := db.commandJournalPool
+	journal := db.commandJournal
 	db.mu.RUnlock()
 	if vm != nil && vm.HasRetainedReadCaches() {
+		return true
+	}
+	if pool != nil {
+		if pool.HasRetainedIdleBuffers() {
+			return true
+		}
+	} else if journal != nil && journal.HasRetainedIdleBuffers() {
 		return true
 	}
 	if !db.systemVLogMu.TryLock() {
@@ -2987,9 +3000,9 @@ func (db *DB) HasRetainedReadCaches() bool {
 }
 
 // PurgeReadCaches releases all unpinned outer-leaf page read-cache backing
-// slabs and decoded value-log grouped-frame / scratch caches across this
-// database and any attached cached value-log reader while keeping the database
-// open for serving.
+// slabs, decoded value-log grouped-frame / scratch caches, idle zipper apply
+// scratch, and idle command WAL writer buffers across this database and any
+// attached cached value-log reader while keeping the database open for serving.
 func (db *DB) PurgeReadCaches() {
 	if db == nil || db.closing.Load() {
 		return
@@ -2997,11 +3010,21 @@ func (db *DB) PurgeReadCaches() {
 	if db.leafPageReadCache != nil {
 		db.leafPageReadCache.clearAndReleaseBackingNonBlocking()
 	}
+	if gen := db.idx.Load(); gen != nil && gen.zipper != nil {
+		gen.zipper.PurgeIdleScratchNonBlocking()
+	}
 	if db.mu.TryRLock() {
 		vm := db.valueLogManager
+		pool := db.commandJournalPool
+		journal := db.commandJournal
 		db.mu.RUnlock()
 		if vm != nil {
 			vm.PurgeReadCachesNonBlocking()
+		}
+		if pool != nil {
+			pool.PurgeIdleBuffersNonBlocking()
+		} else if journal != nil {
+			journal.PurgeIdleBuffersNonBlocking()
 		}
 	}
 	if db.systemVLogMu.TryLock() {

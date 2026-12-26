@@ -2,6 +2,7 @@ package db
 
 import (
 	"bytes"
+	"fmt"
 	"testing"
 	"time"
 
@@ -571,4 +572,137 @@ func TestPurgeReadCaches_NonBlockingOnContendedShardsAndRefundsOrphanFreePages(t
 	if d.HasRetainedReadCaches() {
 		t.Fatal("expected HasRetainedReadCaches() == false after orphan refund")
 	}
+}
+
+func TestPurgeReadCaches_ReclaimsCommandWALAndZipperIdleScratch(t *testing.T) {
+	openBackend := func(dir string, lanes int) *DB {
+		t.Helper()
+		d, err := Open(Options{
+			Dir:                      dir,
+			CommandWAL:               true,
+			JournalLanes:             lanes,
+			DisableBackgroundPrune:   true,
+			LeafPageReadCacheEntries: -1,
+		})
+		if err != nil {
+			t.Fatalf("Open(lanes=%d): %v", lanes, err)
+		}
+		return d
+	}
+
+	val := bytes.Repeat([]byte("w18-e2-"), 16) // 112 B inline payload
+	writeBatch := func(t *testing.T, d *DB, prefix string, start, count int) {
+		t.Helper()
+		b := d.NewBatch()
+		defer func() { _ = b.Close() }()
+		for i := start; i < start+count; i++ {
+			k := []byte(fmt.Sprintf("%s/%06d", prefix, i))
+			if err := b.Set(k, val); err != nil {
+				t.Fatalf("Batch.Set(%d): %v", i, err)
+			}
+		}
+		if err := b.WriteSync(); err != nil {
+			t.Fatalf("Batch.WriteSync: %v", err)
+		}
+	}
+
+	t.Run("SingleAndSiblingIsolation", func(t *testing.T) {
+		dir1 := t.TempDir()
+		dir2 := t.TempDir()
+		d1 := openBackend(dir1, 1)
+		d1Closed := false
+		defer func() {
+			if !d1Closed {
+				_ = d1.Close()
+			}
+		}()
+		d2 := openBackend(dir2, 1)
+		defer func() { _ = d2.Close() }()
+
+		writeBatch(t, d1, "k1", 0, 64)
+		gen1 := d1.idx.Load()
+		if gen1 == nil || gen1.zipper == nil {
+			t.Fatal("expected non-nil gen1.zipper")
+		}
+		if !gen1.zipper.HasRetainedIdleScratch() {
+			t.Fatal("expected gen1.zipper.HasRetainedIdleScratch() == true after batch commit")
+		}
+		if d1.commandJournal == nil || !d1.commandJournal.HasRetainedIdleBuffers() {
+			t.Fatal("expected d1.commandJournal.HasRetainedIdleBuffers() == true after WriteSync")
+		}
+		if !d1.HasRetainedReadCaches() {
+			t.Fatal("expected d1.HasRetainedReadCaches() == true when zipper scratch and command WAL hold idle buffers")
+		}
+
+		// Purge d1 and verify both domains drop to false.
+		d1.PurgeReadCaches()
+		if gen1.zipper.HasRetainedIdleScratch() {
+			t.Fatal("expected gen1.zipper.HasRetainedIdleScratch() == false after PurgeReadCaches")
+		}
+		if d1.commandJournal.HasRetainedIdleBuffers() {
+			t.Fatal("expected d1.commandJournal.HasRetainedIdleBuffers() == false after PurgeReadCaches")
+		}
+		if d1.HasRetainedReadCaches() {
+			t.Fatal("expected d1.HasRetainedReadCaches() == false after PurgeReadCaches")
+		}
+
+		// Activity on sibling DB d2 must NOT flip idle d1 back to true.
+		writeBatch(t, d2, "k2", 0, 64)
+		if !d2.HasRetainedReadCaches() {
+			t.Fatal("expected sibling d2.HasRetainedReadCaches() == true after batch commit")
+		}
+		if gen1.zipper.HasRetainedIdleScratch() {
+			t.Fatal("sibling d2 activity dirtied idle d1 gen1.zipper.HasRetainedIdleScratch()")
+		}
+		if d1.HasRetainedReadCaches() {
+			t.Fatal("sibling d2 activity dirtied idle d1.HasRetainedReadCaches()")
+		}
+
+		// Post-purge write + checkpoint + close + reopen parity.
+		writeBatch(t, d1, "k1", 64, 32)
+		if err := d1.Checkpoint(); err != nil {
+			t.Fatalf("d1.Checkpoint: %v", err)
+		}
+		if err := d1.Close(); err != nil {
+			t.Fatalf("d1.Close: %v", err)
+		}
+		d1Closed = true
+
+		reopened := openBackend(dir1, 1)
+		defer func() { _ = reopened.Close() }()
+		for i := 0; i < 96; i++ {
+			k := []byte(fmt.Sprintf("k1/%06d", i))
+			got, err := reopened.Get(k)
+			if err != nil {
+				t.Fatalf("reopened.Get(%q): %v", k, err)
+			}
+			if !bytes.Equal(got, val) {
+				t.Fatalf("reopened.Get(%q) mismatch", k)
+			}
+		}
+	})
+
+	t.Run("MultiLaneCommandJournalPool", func(t *testing.T) {
+		dir := t.TempDir()
+		d := openBackend(dir, 2)
+		defer func() { _ = d.Close() }()
+
+		writeBatch(t, d, "pool", 0, 64)
+		if d.commandJournalPool == nil {
+			t.Fatal("expected non-nil commandJournalPool for JournalLanes=2")
+		}
+		if !d.commandJournalPool.HasRetainedIdleBuffers() {
+			t.Fatal("expected commandJournalPool.HasRetainedIdleBuffers() == true after WriteSync")
+		}
+		if !d.HasRetainedReadCaches() {
+			t.Fatal("expected d.HasRetainedReadCaches() == true")
+		}
+		d.PurgeReadCaches()
+		if d.commandJournalPool.HasRetainedIdleBuffers() {
+			t.Fatal("expected commandJournalPool.HasRetainedIdleBuffers() == false after PurgeReadCaches")
+		}
+		if d.HasRetainedReadCaches() {
+			t.Fatal("expected d.HasRetainedReadCaches() == false after PurgeReadCaches")
+		}
+	})
 }

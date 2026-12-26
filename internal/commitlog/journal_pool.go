@@ -2817,6 +2817,44 @@ func (p *CommandJournalPool) AppendRawKVPointCommandV2ObservedAndFlush(
 }
 
 // Close closes every lane writer, any retained recovered-segment handles, the
+// HasRetainedIdleBuffers reports whether any lane journal in the pool retains
+// idle pending, reader, scratch, or oversized stream bufio buffers without
+// blocking behind barrier sealing or active appends. Contention conservatively
+// returns true.
+func (p *CommandJournalPool) HasRetainedIdleBuffers() bool {
+	if p == nil || p.poisoned.Load() {
+		return false
+	}
+	if !p.appendRW.TryRLock() {
+		return true
+	}
+	defer p.appendRW.RUnlock()
+	for _, lane := range p.lanes {
+		if lane != nil && lane.HasRetainedIdleBuffers() {
+			return true
+		}
+	}
+	return false
+}
+
+// PurgeIdleBuffersNonBlocking releases idle buffers across every uncontended
+// lane journal in the pool without blocking behind barrier sealing or active
+// appends.
+func (p *CommandJournalPool) PurgeIdleBuffersNonBlocking() {
+	if p == nil || p.poisoned.Load() {
+		return
+	}
+	if !p.appendRW.TryRLock() {
+		return
+	}
+	defer p.appendRW.RUnlock()
+	for _, lane := range p.lanes {
+		if lane != nil {
+			lane.PurgeIdleBuffersNonBlocking()
+		}
+	}
+}
+
 // stable parent handle, and finally releases the shared JournalOwner lockfile
 // once. Concurrent callers wait for completion and receive the same closeErr.
 func (p *CommandJournalPool) Close() error {

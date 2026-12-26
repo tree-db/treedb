@@ -443,7 +443,20 @@ func (t *NativeJSONTxn) admitStage(g *nativeJSONTxnBinding, n uint64) error {
 	}
 	next := g.stageCharge + n
 	if t.stageLeases[index] == nil {
-		lease, err := t.core.NativeAllocator().AdmitNativeBytes(next)
+		alloc := t.core.NativeAllocator()
+		if index < len(t.stageLeaseVals) {
+			if resAlloc, ok := alloc.(nativeExternalResizableValueAllocator); ok {
+				v, err := resAlloc.AcquireExternalResizableValue(next)
+				if err != nil {
+					return err
+				}
+				t.stageLeaseVals[index] = v
+				t.stageLeases[index] = &t.stageLeaseVals[index]
+				g.stageCharge = next
+				return nil
+			}
+		}
+		lease, err := alloc.AdmitNativeBytes(next)
 		if err != nil {
 			return err
 		}

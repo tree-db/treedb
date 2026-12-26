@@ -928,6 +928,7 @@ type StoredDocumentJSONMaterializer struct {
 	columnReconstructed bool
 	templateResolver    templateV1Resolver
 	nativeResolver      materializerNativeTemplateResolver
+	retainLeaseVal      memtable.COWExternalLease
 	retainLease         *memtable.COWExternalLease
 	retainLeaseBytes    uint64
 	recRetainedBytes    uint64
@@ -955,6 +956,7 @@ func (m *StoredDocumentJSONMaterializer) Close() error {
 	if m.retainLease != nil {
 		m.retainLease.Close()
 		m.retainLease = nil
+		m.retainLeaseVal = memtable.COWExternalLease{}
 	}
 	m.retainLeaseBytes = 0
 	m.recRetainedBytes = 0
@@ -1031,6 +1033,7 @@ func (m *StoredDocumentJSONMaterializer) releaseRetainedMemoryLocked() bool {
 	if m.retainLease != nil {
 		m.retainLease.Close()
 		m.retainLease = nil
+		m.retainLeaseVal = memtable.COWExternalLease{}
 	}
 	m.retainLeaseBytes = 0
 	m.recRetainedBytes = 0
@@ -1071,12 +1074,21 @@ func (m *StoredDocumentJSONMaterializer) syncNativeRetainLeaseLocked(want uint64
 		if m.retainLease != nil {
 			m.retainLease.Close()
 			m.retainLease = nil
+			m.retainLeaseVal = memtable.COWExternalLease{}
 		}
 		m.retainLeaseBytes = 0
 		return true
 	}
 	if m.retainLease != nil {
-		if err := m.retainLease.Resize(want); err != nil {
+		target := want
+		if m.retainLease == &m.retainLeaseVal {
+			overhead := memtable.COWAllocationCharge(uint64(unsafe.Sizeof(memtable.COWExternalLease{})))
+			if want > ^uint64(0)-overhead {
+				return false
+			}
+			target = want + overhead
+		}
+		if err := m.retainLease.Resize(target); err != nil {
 			return false
 		}
 		m.retainLeaseBytes = want
@@ -1091,6 +1103,20 @@ func (m *StoredDocumentJSONMaterializer) syncNativeRetainLeaseLocked(want uint64
 	alloc := nr.capture.NativeAllocator()
 	nr.mu.Unlock()
 	if alloc == nil {
+		return true
+	}
+	if resAlloc, ok := alloc.(nativeExternalResizableValueAllocator); ok {
+		overhead := memtable.COWAllocationCharge(uint64(unsafe.Sizeof(memtable.COWExternalLease{})))
+		if want > ^uint64(0)-overhead {
+			return false
+		}
+		v, err := resAlloc.AcquireExternalResizableValue(want + overhead)
+		if err != nil {
+			return false
+		}
+		m.retainLeaseVal = v
+		m.retainLease = &m.retainLeaseVal
+		m.retainLeaseBytes = want
 		return true
 	}
 	lease, err := alloc.AdmitNativeBytes(want)

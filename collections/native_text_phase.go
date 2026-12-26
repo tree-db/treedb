@@ -101,7 +101,7 @@ func (t *NativeJSONTxn) completeNativeTextPhase(g *nativeJSONTxnBinding, phase n
 	if index == len(t.bindings) || index >= len(t.stageLeases) || t.stageLeases[index] == nil {
 		return memtable.ErrCOWClosed
 	}
-	if err := t.stageLeases[index].ShrinkNativeBytes(credit, remaining); err != nil {
+	if err := t.stageLeases[index].Resize(remaining); err != nil {
 		return err
 	}
 	g.stageCharge = remaining

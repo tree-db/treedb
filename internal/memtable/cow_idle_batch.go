@@ -56,9 +56,7 @@ func (b *COWBudget) ParkIdleBatchScratchFromLease(value any, lease *COWExternalL
 	}
 	excess := lease.charge - neededCharge
 	lease.charge = newLeaseCharge
-	b.stats.TotalBytes -= excess
-	b.stats.ReservedBytes -= excess
-	b.stats.ExternalBytes -= excess
+	b.debitExternalBytesLocked(excess)
 	if excess != 0 && b.maintenanceChild {
 		b.maintenanceRefunds++
 	}
@@ -100,9 +98,7 @@ func (b *COWBudget) PutIdleBatchScratch(value any, lease *COWExternalLease, reta
 	}
 	lease.closed = true
 	refund := lease.charge - retainedPayload
-	b.stats.TotalBytes -= refund
-	b.stats.ReservedBytes -= refund
-	b.stats.ExternalBytes -= refund
+	b.debitExternalBytesLocked(refund)
 	b.stats.ExternalLeases--
 	if b.maintenanceChild {
 		b.maintenanceRefunds++
@@ -177,9 +173,7 @@ func (b *COWBudget) TakeIdleBatchScratchIntoLease(lease *COWExternalLease) (any,
 }
 
 func (b *COWBudget) refundIdleBatchLocked(e cowIdleBatchScratch) {
-	b.stats.TotalBytes -= e.charge
-	b.stats.ReservedBytes -= e.charge
-	b.stats.ExternalBytes -= e.charge
+	b.debitExternalBytesLocked(e.charge)
 	if e.charge != 0 && b.maintenanceChild {
 		b.maintenanceRefunds++
 	}

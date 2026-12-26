@@ -13,12 +13,21 @@ func assertFastCarvedMaskInvariant(t *testing.T, b *COWBudget) {
 	if b.fastExt == nil {
 		return
 	}
-	var wantMask uint64
+	var wantMask [4]uint64
 	var wantCarved uint64
-	for i := range b.fastExt.shards {
-		if b.fastExt.shards[i].carved != 0 {
-			wantMask |= uint64(1) << i
-			wantCarved += b.fastExt.shards[i].carved
+	var wantActive [cowFastExtShards]uint8
+	for i := range b.fastExt.slots {
+		s := &b.fastExt.slots[i]
+		if s.carved != 0 {
+			wantMask[i>>6] |= uint64(1) << (uint(i) & 63)
+			wantCarved += s.carved
+			if s.bucket >= cowFastExtShards {
+				t.Fatalf("slot %d carved with invalid bucket %d", i, s.bucket)
+			}
+			if wantActive[s.bucket] != 0 {
+				t.Fatalf("bucket %d mapped to multiple carved slots: %d and %d", s.bucket, wantActive[s.bucket], i+1)
+			}
+			wantActive[s.bucket] = uint8(i + 1)
 		}
 	}
 	if b.fastExt.carvedMask != wantMask {
@@ -26,6 +35,11 @@ func assertFastCarvedMaskInvariant(t *testing.T, b *COWBudget) {
 	}
 	if b.fastExt.carved != wantCarved {
 		t.Fatalf("carved=%d, want %d", b.fastExt.carved, wantCarved)
+	}
+	for bucket := range b.fastExt.active {
+		if got := uint8(b.fastExt.active[bucket].Load()); got != wantActive[bucket] {
+			t.Fatalf("active[%d]=%d, want %d", bucket, got, wantActive[bucket])
+		}
 	}
 	inUseFast := b.fastInUseLocked()
 	inUseFull, _, _ := b.fastUsageLocked()
@@ -44,22 +58,24 @@ func TestCOWBudgetFastCarvedMaskAndPeakInvariants(t *testing.T) {
 	// Empty pool.
 	assertFastCarvedMaskInvariant(t, b)
 
-	// Carve a single shard, then verify mask and fastInUseLocked parity.
+	// Carve two buckets, then verify mask and fastInUseLocked parity.
 	b.mu.Lock()
-	if !b.tryCarveFastShardLocked(5, 1024) {
+	slot5, ok := b.tryCarveFastShardLocked(5, 1024)
+	if !ok {
 		b.mu.Unlock()
 		t.Fatal("tryCarveFastShardLocked(5) failed")
 	}
-	if !b.tryCarveFastShardLocked(63, 2048) {
+	slot63, ok := b.tryCarveFastShardLocked(63, 2048)
+	if !ok {
 		b.mu.Unlock()
 		t.Fatal("tryCarveFastShardLocked(63) failed")
 	}
 	b.mu.Unlock()
 	assertFastCarvedMaskInvariant(t, b)
 
-	// Promote leases on shard 5 and confirm mask stays set while carved > 0.
+	// Promote lease on bucket 5's slot and confirm mask stays set while carved > 0.
 	b.mu.Lock()
-	l := &COWExternalLease{budget: b, charge: 1024, fastSlot: 5 + 1}
+	l := &COWExternalLease{budget: b, charge: 1024, fastSlot: slot5}
 	if !b.promoteFastLeaseLocked(l) {
 		b.mu.Unlock()
 		t.Fatal("promoteFastLeaseLocked failed")
@@ -68,31 +84,33 @@ func TestCOWBudgetFastCarvedMaskAndPeakInvariants(t *testing.T) {
 	assertFastCarvedMaskInvariant(t, b)
 	l.Close()
 
-	// Drain all shards and verify mask & carved reset to 0.
+	// Drain all slots and verify mask & carved reset to 0.
 	b.mu.Lock()
 	b.drainFastShardsLocked()
 	b.mu.Unlock()
 	assertFastCarvedMaskInvariant(t, b)
 
-	// Re-carve multiple shards including 0 and 31 after drain (shard 63 still has an orphan lease).
+	// Re-carve multiple buckets including bucket 63 (which still has an active orphan on slot63):
+	// bucket 63 MUST re-carve cleanly onto a brand-new ABA-free slot != slot63!
 	b.mu.Lock()
-	if !b.tryCarveFastShardLocked(0, 512) {
+	if _, ok := b.tryCarveFastShardLocked(0, 512); !ok {
 		b.mu.Unlock()
-		t.Fatal("re-carve shard 0 failed")
+		t.Fatal("re-carve bucket 0 failed")
 	}
-	if !b.tryCarveFastShardLocked(31, 512) {
+	if _, ok := b.tryCarveFastShardLocked(31, 512); !ok {
 		b.mu.Unlock()
-		t.Fatal("re-carve shard 31 failed")
+		t.Fatal("re-carve bucket 31 failed")
 	}
-	if !b.tryCarveFastShardLocked(62, 512) {
+	if _, ok := b.tryCarveFastShardLocked(62, 512); !ok {
 		b.mu.Unlock()
-		t.Fatal("re-carve shard 62 failed")
+		t.Fatal("re-carve bucket 62 failed")
 	}
-	if b.tryCarveFastShardLocked(63, 512) {
+	recarved63, ok := b.tryCarveFastShardLocked(63, 512)
+	if !ok || recarved63 == 0 || recarved63 == slot63 {
 		b.mu.Unlock()
-		t.Fatal("re-carve shard 63 with active orphan succeeded unexpectedly")
+		t.Fatalf("re-carve bucket 63 with active orphan got slot=%d ok=%v, want distinct slot != %d", recarved63, ok, slot63)
 	}
-	b.refundFrozenFastLeaseLocked(63, 2048)
+	b.refundFrozenFastLeaseLocked(slot63-1, 2048)
 	b.mu.Unlock()
 	assertFastCarvedMaskInvariant(t, b)
 
@@ -110,10 +128,10 @@ func TestCOWBudgetFastCarvedMaskAndPeakInvariants(t *testing.T) {
 		b.mu.Unlock()
 		t.Fatalf("PeakBytes changed under upper-bound skip: got %d, want %d", b.stats.PeakBytes, highPeak)
 	}
-	// Force PeakBytes == TotalBytes so upper-bound check must scan and raise PeakBytes by inUse (1536).
+	// Force PeakBytes == TotalBytes so upper-bound check must scan and raise PeakBytes by inUse (2048 = 4 * 512).
 	b.stats.PeakBytes = origTotal
 	b.updatePeakWithFastLocked()
-	if want := origTotal + 1536; b.stats.PeakBytes != want {
+	if want := origTotal + 2048; b.stats.PeakBytes != want {
 		b.mu.Unlock()
 		t.Fatalf("PeakBytes=%d, want %d", b.stats.PeakBytes, want)
 	}
@@ -261,7 +279,7 @@ func setupBudgetWithCarvedShards(b *testing.B, n int) *COWBudget {
 	}
 	budget.mu.Lock()
 	for i := 0; i < n; i++ {
-		if !budget.tryCarveFastShardLocked(uint8(i), 256) {
+		if _, ok := budget.tryCarveFastShardLocked(uint8(i), 256); !ok {
 			budget.mu.Unlock()
 			b.Fatalf("tryCarveFastShardLocked(%d) failed", i)
 		}

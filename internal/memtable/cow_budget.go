@@ -60,6 +60,7 @@ const (
 
 	cowFastExtShards          = 64
 	cowFastExtShardMask       = cowFastExtShards - 1
+	cowFastExtMaxSlots        = 255       // physical fast-shard slots (slotID 1..255; 0 = uncarved)
 	cowFastExtMinBudget       = 1 << 20   // 1 MiB minimum budget to enable sharded fast external leases
 	cowFastExtLargeBudget     = 16 << 20  // 16 MiB threshold to scale shard chunk and carved cap
 	cowFastExtMaxLease        = 32 << 10  // 32 KiB max single fast-path lease charge
@@ -85,19 +86,39 @@ const (
 
 type cowFastExtShard struct {
 	state   atomic.Uint64 // [63: frozen][62..43: active leases][42..22: minAvail][21..0: available bytes]
-	carved  uint64        // guarded by b.mu: total bytes carved into this shard
+	carved  uint64        // guarded by b.mu: total bytes carved into this slot
 	orphans int           // guarded by b.mu: active leases folded into b.stats on freeze
-	_       [64 - 2*8 - unsafe.Sizeof(int(0))]byte
+	bucket  uint8         // guarded by b.mu: owning hash bucket 0..63 while carved != 0
+	_       [64 - 2*8 - unsafe.Sizeof(int(0)) - 1]byte
 }
 
 type cowFastExtPool struct {
-	carved         uint64 // guarded by b.mu: sum of carved bytes across shards
-	carvedMask     uint64 // guarded by b.mu: bit i set iff shards[i].carved != 0
-	fastChunk      uint64 // immutable after newCOWBudget
-	maxCarved      uint64 // immutable after newCOWBudget
-	maxShardCarved uint64 // immutable after newCOWBudget
-	_              [24]byte
-	shards         [cowFastExtShards]cowFastExtShard
+	// Line 0: b.mu-guarded accounting fields.
+	carved       uint64    // guarded by b.mu: sum of carved bytes across carved slots
+	carvedMask   [4]uint64 // guarded by b.mu: bit i set iff slots[i].carved != 0 (i in 0..254)
+	freeSlotHint uint8     // guarded by b.mu: next candidate slot index in 0..254
+	_            [23]byte
+	// Line 1: immutable after newCOWBudget.
+	fastChunk      uint64
+	maxCarved      uint64
+	maxShardCarved uint64
+	_              [40]byte
+	// Lines 2..5: lock-free active bucket -> slotID (1..255, 0 = uncarved).
+	active [cowFastExtShards]atomic.Uint32
+	// Lines 6..260: 255 ABA-free physical fast-shard slots (indexed by slotID-1).
+	slots [cowFastExtMaxSlots]cowFastExtShard
+}
+
+func (p *cowFastExtPool) hasCarvedLocked() bool {
+	return (p.carvedMask[0] | p.carvedMask[1] | p.carvedMask[2] | p.carvedMask[3]) != 0
+}
+
+func (p *cowFastExtPool) setCarvedSlotLocked(slotIdx uint8) {
+	p.carvedMask[slotIdx>>6] |= uint64(1) << (slotIdx & 63)
+}
+
+func (p *cowFastExtPool) clearCarvedSlotLocked(slotIdx uint8) {
+	p.carvedMask[slotIdx>>6] &^= uint64(1) << (slotIdx & 63)
 }
 
 func cowFastShardIndex() uint8 {
@@ -237,21 +258,13 @@ func (b *COWBudget) updateFastHeadroomLocked() {
 }
 
 func (b *COWBudget) fastUsageLocked() (inUse, sumPeak uint64, leases int) {
-	if b.fastExt == nil {
+	if b.fastExt == nil || !b.fastExt.hasCarvedLocked() {
 		return 0, 0, 0
 	}
-	mask := b.fastExt.carvedMask
-	if mask == 0 {
-		return 0, 0, 0
-	}
-	if bits.OnesCount64(mask) >= 24 {
-		// Dense pool: sequential scan avoids the TrailingZeros/mask-clear
-		// loop-carried dependency so the CPU pipelines shard loads.
-		for i := range b.fastExt.shards {
-			s := &b.fastExt.shards[i]
-			if s.carved == 0 {
-				continue
-			}
+	for w := 0; w < 4; w++ {
+		for mask := b.fastExt.carvedMask[w]; mask != 0; mask &= mask - 1 {
+			i := (w << 6) + bits.TrailingZeros64(mask)
+			s := &b.fastExt.slots[i]
 			st := s.state.Load()
 			avail := st & cowFastAvailMask
 			minAvail := (st >> cowFastMinShift) & cowFastMinMask
@@ -262,47 +275,21 @@ func (b *COWBudget) fastUsageLocked() (inUse, sumPeak uint64, leases int) {
 			}
 			sumPeak += s.carved - minAvail
 		}
-		return inUse, sumPeak, leases
-	}
-	for ; mask != 0; mask &= mask - 1 {
-		i := bits.TrailingZeros64(mask)
-		s := &b.fastExt.shards[i]
-		st := s.state.Load()
-		avail := st & cowFastAvailMask
-		minAvail := (st >> cowFastMinShift) & cowFastMinMask
-		leases += int((st >> cowFastLeasesShift) & cowFastLeasesMask)
-		inUse += s.carved - avail
-		if minAvail > avail {
-			minAvail = avail
-		}
-		sumPeak += s.carved - minAvail
 	}
 	return inUse, sumPeak, leases
 }
 
 func (b *COWBudget) fastInUseLocked() uint64 {
-	if b.fastExt == nil {
-		return 0
-	}
-	mask := b.fastExt.carvedMask
-	if mask == 0 {
+	if b.fastExt == nil || !b.fastExt.hasCarvedLocked() {
 		return 0
 	}
 	var inUse uint64
-	if bits.OnesCount64(mask) >= 24 {
-		for i := range b.fastExt.shards {
-			s := &b.fastExt.shards[i]
-			if s.carved == 0 {
-				continue
-			}
+	for w := 0; w < 4; w++ {
+		for mask := b.fastExt.carvedMask[w]; mask != 0; mask &= mask - 1 {
+			i := (w << 6) + bits.TrailingZeros64(mask)
+			s := &b.fastExt.slots[i]
 			inUse += s.carved - (s.state.Load() & cowFastAvailMask)
 		}
-		return inUse
-	}
-	for ; mask != 0; mask &= mask - 1 {
-		i := bits.TrailingZeros64(mask)
-		s := &b.fastExt.shards[i]
-		inUse += s.carved - (s.state.Load() & cowFastAvailMask)
 	}
 	return inUse
 }
@@ -312,11 +299,11 @@ func (b *COWBudget) updatePeakWithFastLocked() {
 	if total > b.stats.PeakBytes {
 		b.stats.PeakBytes = total
 	}
-	if b.fastExt == nil || b.fastExt.carvedMask == 0 {
+	if b.fastExt == nil || !b.fastExt.hasCarvedLocked() {
 		return
 	}
-	// inUse is bounded above by b.fastExt.carved; skip scanning shards when
-	// even full utilization of all carved shards cannot exceed PeakBytes.
+	// inUse is bounded above by b.fastExt.carved; skip scanning slots when
+	// even full utilization of all carved slots cannot exceed PeakBytes.
 	if b.fastExt.carved <= b.stats.PeakBytes-total {
 		return
 	}
@@ -330,11 +317,11 @@ func (b *COWBudget) updatePeakWithFastUsageLocked() {
 	if total > b.stats.PeakBytes {
 		b.stats.PeakBytes = total
 	}
-	if b.fastExt == nil || b.fastExt.carvedMask == 0 {
+	if b.fastExt == nil || !b.fastExt.hasCarvedLocked() {
 		return
 	}
-	// sumPeak is bounded above by b.fastExt.carved; skip scanning shards when
-	// even full utilization of all carved shards cannot exceed PeakBytes.
+	// sumPeak is bounded above by b.fastExt.carved; skip scanning slots when
+	// even full utilization of all carved slots cannot exceed PeakBytes.
 	if b.fastExt.carved <= b.stats.PeakBytes-total {
 		return
 	}
@@ -369,8 +356,19 @@ func (b *COWBudget) statsSnapshotLocked() COWStats {
 	return out
 }
 
-func (b *COWBudget) tryFastAcquire(idx uint8, charge uint64) bool {
-	s := &b.fastExt.shards[idx]
+func (b *COWBudget) tryFastAcquireBucket(bucket uint8, charge uint64) (uint8, bool) {
+	slotID := uint8(b.fastExt.active[bucket].Load())
+	if slotID == 0 {
+		return 0, false
+	}
+	if b.tryFastAcquire(slotID-1, charge) {
+		return slotID, true
+	}
+	return 0, false
+}
+
+func (b *COWBudget) tryFastAcquire(slotIdx uint8, charge uint64) bool {
+	s := &b.fastExt.slots[slotIdx]
 	for {
 		cur := s.state.Load()
 		if cur&cowFastShardFrozen != 0 {
@@ -393,8 +391,8 @@ func (b *COWBudget) tryFastAcquire(idx uint8, charge uint64) bool {
 	}
 }
 
-func (b *COWBudget) tryFastRelease(idx uint8, charge uint64) bool {
-	s := &b.fastExt.shards[idx]
+func (b *COWBudget) tryFastRelease(slotIdx uint8, charge uint64) bool {
+	s := &b.fastExt.slots[slotIdx]
 	for {
 		cur := s.state.Load()
 		if cur&cowFastShardFrozen != 0 {
@@ -410,8 +408,8 @@ func (b *COWBudget) tryFastRelease(idx uint8, charge uint64) bool {
 	}
 }
 
-func (b *COWBudget) tryFastResize(idx uint8, oldCharge, target uint64) bool {
-	s := &b.fastExt.shards[idx]
+func (b *COWBudget) tryFastResize(slotIdx uint8, oldCharge, target uint64) bool {
+	s := &b.fastExt.slots[slotIdx]
 	for {
 		cur := s.state.Load()
 		if cur&cowFastShardFrozen != 0 {
@@ -439,39 +437,66 @@ func (b *COWBudget) tryFastResize(idx uint8, oldCharge, target uint64) bool {
 	}
 }
 
-func (b *COWBudget) carveNewFastShardLocked(idx uint8, charge uint64) bool {
-	s := &b.fastExt.shards[idx]
-	if s.carved != 0 || s.orphans != 0 {
-		return false
+func (b *COWBudget) allocFreeFastSlotLocked() (uint8, bool) {
+	hint := int(b.fastExt.freeSlotHint)
+	for off := 0; off < cowFastExtMaxSlots; off++ {
+		i := hint + off
+		if i >= cowFastExtMaxSlots {
+			i -= cowFastExtMaxSlots
+		}
+		s := &b.fastExt.slots[i]
+		if s.carved == 0 && s.orphans == 0 {
+			if cur := s.state.Load(); cur&cowFastShardFrozen == 0 && ((cur>>cowFastLeasesShift)&cowFastLeasesMask) != 0 {
+				continue
+			}
+			next := i + 1
+			if next >= cowFastExtMaxSlots {
+				next = 0
+			}
+			b.fastExt.freeSlotHint = uint8(next)
+			return uint8(i), true
+		}
 	}
-	if cur := s.state.Load(); cur&cowFastShardFrozen == 0 && ((cur>>cowFastLeasesShift)&cowFastLeasesMask) != 0 {
-		return false
+	return 0, false
+}
+
+func (b *COWBudget) carveNewFastShardLocked(bucket uint8, charge uint64) (uint8, bool) {
+	if b.fastExt.active[bucket].Load() != 0 {
+		return 0, false
 	}
 	chunk := b.fastExt.fastChunk
 	if chunk < charge || chunk > cowFastMinMask || b.fastExt.carved+chunk > b.fastExt.maxCarved {
-		return false
+		return 0, false
 	}
 	if b.unallocatedHeadroomLocked() < 4*chunk {
-		return false
+		return 0, false
 	}
 	if b.stats.ExternalLeases > int(^uint(0)>>1)-int(cowFastLeasesMask) {
-		return false
+		return 0, false
 	}
+	slotIdx, ok := b.allocFreeFastSlotLocked()
+	if !ok {
+		return 0, false
+	}
+	s := &b.fastExt.slots[slotIdx]
 	avail := chunk - charge
 	s.carved = chunk
+	s.bucket = bucket
 	b.fastExt.carved += chunk
-	b.fastExt.carvedMask |= uint64(1) << idx
+	b.fastExt.setCarvedSlotLocked(slotIdx)
 	s.state.Store((uint64(1) << cowFastLeasesShift) | (avail << cowFastMinShift) | avail)
+	slotID := slotIdx + 1
+	b.fastExt.active[bucket].Store(uint32(slotID))
 	b.updatePeakWithFastUsageLocked()
 	b.updateFastHeadroomLocked()
-	return true
+	return slotID, true
 }
 
-func (b *COWBudget) refillFastShardLocked(idx uint8, needBytes uint64, addLease bool) bool {
+func (b *COWBudget) refillFastShardLocked(slotIdx uint8, needBytes uint64, addLease bool) bool {
 	if b.fastExt == nil || b.maintenanceChild || b.closed {
 		return false
 	}
-	s := &b.fastExt.shards[idx]
+	s := &b.fastExt.slots[slotIdx]
 	if s.carved == 0 || s.carved >= b.fastExt.maxShardCarved || b.fastExt.carved >= b.fastExt.maxCarved {
 		return false
 	}
@@ -530,97 +555,217 @@ func (b *COWBudget) refillFastShardLocked(idx uint8, needBytes uint64, addLease 
 	return true
 }
 
-func (b *COWBudget) tryCarveFastShardLocked(idx uint8, charge uint64) bool {
+func (b *COWBudget) tryCarveFastShardLocked(bucket uint8, charge uint64) (uint8, bool) {
 	if b.fastExt == nil || b.maintenanceChild || b.closed || charge > cowFastExtMaxLease {
-		return false
+		return 0, false
 	}
-	s := &b.fastExt.shards[idx]
-	if s.carved != 0 {
-		if b.tryFastAcquire(idx, charge) {
-			return true
+	if slotID := uint8(b.fastExt.active[bucket].Load()); slotID != 0 {
+		slotIdx := slotID - 1
+		if b.tryFastAcquire(slotIdx, charge) {
+			return slotID, true
 		}
-		return b.refillFastShardLocked(idx, charge, true)
+		if b.refillFastShardLocked(slotIdx, charge, true) {
+			return slotID, true
+		}
+		return 0, false
 	}
-	return b.carveNewFastShardLocked(idx, charge)
+	return b.carveNewFastShardLocked(bucket, charge)
 }
 
-func (b *COWBudget) tryCarveOrRefillFastShardLocked(idx uint8, charge uint64) (uint8, bool) {
+func (b *COWBudget) tryCarveOrRefillFastShardLocked(bucket uint8, charge uint64) (uint8, bool) {
 	if b.fastExt == nil || b.maintenanceChild || b.closed || charge > cowFastExtMaxLease {
 		return 0, false
 	}
 	// Pass 1: re-check already-carved candidates in case concurrent releases freed room.
 	for off := uint8(0); off < 4; off++ {
-		cand := (idx + off) & cowFastExtShardMask
-		if b.fastExt.shards[cand].carved != 0 && b.tryFastAcquire(cand, charge) {
-			return cand, true
+		cand := (bucket + off) & cowFastExtShardMask
+		if slotID, ok := b.tryFastAcquireBucket(cand, charge); ok {
+			return slotID, true
 		}
 	}
-	// Pass 2: carve an uncarved shard across idx..idx+3 to spread contention.
+	// Pass 2: carve an uncarved bucket across bucket..bucket+3 to spread contention.
 	for off := uint8(0); off < 4; off++ {
-		cand := (idx + off) & cowFastExtShardMask
-		if b.fastExt.shards[cand].carved == 0 && b.carveNewFastShardLocked(cand, charge) {
-			return cand, true
+		cand := (bucket + off) & cowFastExtShardMask
+		if b.fastExt.active[cand].Load() == 0 {
+			if slotID, ok := b.carveNewFastShardLocked(cand, charge); ok {
+				return slotID, true
+			}
 		}
 	}
-	// Pass 3: refill the least-carved active shard across idx..idx+3.
-	bestIdx := uint8(0)
+	// Pass 3: refill the least-carved active slot across bucket..bucket+3.
+	bestSlotID := uint8(0)
 	bestCarved := ^uint64(0)
-	found := false
 	for off := uint8(0); off < 4; off++ {
-		cand := (idx + off) & cowFastExtShardMask
-		c := b.fastExt.shards[cand].carved
+		cand := (bucket + off) & cowFastExtShardMask
+		slotID := uint8(b.fastExt.active[cand].Load())
+		if slotID == 0 {
+			continue
+		}
+		c := b.fastExt.slots[slotID-1].carved
 		if c != 0 && c < b.fastExt.maxShardCarved && c < bestCarved {
 			bestCarved = c
-			bestIdx = cand
-			found = true
+			bestSlotID = slotID
 		}
 	}
-	if found && b.refillFastShardLocked(bestIdx, charge, true) {
-		return bestIdx, true
+	if bestSlotID != 0 && b.refillFastShardLocked(bestSlotID-1, charge, true) {
+		return bestSlotID, true
 	}
 	return 0, false
 }
 
+func (b *COWBudget) freezeCarvedSlotLocked(slotIdx uint8) (avail, inUse, peak uint64, activeLeases int) {
+	s := &b.fastExt.slots[slotIdx]
+	var finalState uint64
+	for {
+		cur := s.state.Load()
+		if cur&cowFastShardFrozen != 0 {
+			finalState = cur
+			break
+		}
+		if s.state.CompareAndSwap(cur, cur|cowFastShardFrozen) {
+			finalState = cur
+			break
+		}
+	}
+	avail = finalState & cowFastAvailMask
+	minAvail := (finalState >> cowFastMinShift) & cowFastMinMask
+	activeLeases = int((finalState >> cowFastLeasesShift) & cowFastLeasesMask)
+	inUse = s.carved - avail
+	if minAvail > avail {
+		minAvail = avail
+	}
+	peak = s.carved - minAvail
+	s.orphans += activeLeases
+	b.fastExt.carved -= s.carved
+	s.carved = 0
+	s.state.Store(cowFastShardFrozen)
+	b.fastExt.clearCarvedSlotLocked(slotIdx)
+	if b.fastExt.active[s.bucket].Load() == uint32(slotIdx+1) {
+		b.fastExt.active[s.bucket].Store(0)
+	}
+	return avail, inUse, peak, activeLeases
+}
+
+func cowDrainNeed(limit, used uint64, usedOK bool, n uint64) uint64 {
+	if !usedOK {
+		return math.MaxUint64
+	}
+	if used <= limit {
+		rem := limit - used
+		if n <= rem {
+			return 0
+		}
+		return n - rem
+	}
+	over := used - limit
+	need, ok := cowAdd(over, n)
+	if !ok {
+		return math.MaxUint64
+	}
+	return need
+}
+
+// drainFastShardsForNeedLocked reclaims unused fast-shard credit in two passes:
+// Pass 1 freezes only idle slots (leases == 0 -> orphans == 0, immediately reusable);
+// Pass 2 freezes active slots one by one only if Pass 1 did not satisfy need.
+func (b *COWBudget) drainFastShardsForNeedLocked(need uint64) bool {
+	if b.fastExt == nil || need == 0 || !b.fastExt.hasCarvedLocked() {
+		return false
+	}
+	// Preserve combined pre-drain overlap peak across all carved slots before
+	// removing any subset from carvedMask.
+	b.updatePeakWithFastUsageLocked()
+	var reclaimedBytes, totalInUse, sumPeak uint64
+	var totalLeases int
+	drainedAny := false
+
+	// Pass 1: idle-only (leases == 0 -> orphans == 0).
+	for w := 0; w < 4 && reclaimedBytes < need; w++ {
+		for mask := b.fastExt.carvedMask[w]; mask != 0 && reclaimedBytes < need; mask &= mask - 1 {
+			slotIdx := uint8((w << 6) + bits.TrailingZeros64(mask))
+			s := &b.fastExt.slots[slotIdx]
+			cur := s.state.Load()
+			if cur&cowFastShardFrozen != 0 || ((cur>>cowFastLeasesShift)&cowFastLeasesMask) != 0 {
+				continue
+			}
+			// Atomic idle->frozen transition: if a concurrent acquire races in
+			// and raises leases > 0, CAS fails and Pass 1 leaves the active slot intact.
+			if !s.state.CompareAndSwap(cur, cowFastShardFrozen) {
+				continue
+			}
+			avail := cur & cowFastAvailMask
+			minAvail := (cur >> cowFastMinShift) & cowFastMinMask
+			if minAvail > avail {
+				minAvail = avail
+			}
+			sumPeak += s.carved - minAvail
+			totalInUse += s.carved - avail
+			b.fastExt.carved -= s.carved
+			s.carved = 0
+			b.fastExt.clearCarvedSlotLocked(slotIdx)
+			if b.fastExt.active[s.bucket].Load() == uint32(slotIdx+1) {
+				b.fastExt.active[s.bucket].Store(0)
+			}
+			reclaimedBytes += avail
+			drainedAny = true
+		}
+	}
+
+	// Pass 2: freeze active slots one by one until need is satisfied.
+	if reclaimedBytes < need {
+		for w := 0; w < 4 && reclaimedBytes < need; w++ {
+			for mask := b.fastExt.carvedMask[w]; mask != 0 && reclaimedBytes < need; mask &= mask - 1 {
+				slotIdx := uint8((w << 6) + bits.TrailingZeros64(mask))
+				avail, inUse, peak, activeLeases := b.freezeCarvedSlotLocked(slotIdx)
+				totalInUse += inUse
+				sumPeak += peak
+				totalLeases += activeLeases
+				reclaimedBytes += avail
+				drainedAny = true
+			}
+		}
+	}
+
+	if !drainedAny {
+		return false
+	}
+	var remPeak uint64
+	if b.fastExt.carved != 0 {
+		_, remPeak, _ = b.fastUsageLocked()
+	}
+	if peakTotal := b.stats.TotalBytes + sumPeak + remPeak; peakTotal > b.stats.PeakBytes {
+		b.stats.PeakBytes = peakTotal
+	}
+	b.stats.TotalBytes += totalInUse
+	b.stats.ReservedBytes += totalInUse
+	b.stats.ExternalBytes += totalInUse
+	b.stats.ExternalLeases += totalLeases
+	if b.stats.TotalBytes > b.stats.PeakBytes {
+		b.stats.PeakBytes = b.stats.TotalBytes
+	}
+	b.updateFastHeadroomLocked()
+	return reclaimedBytes > 0
+}
+
 func (b *COWBudget) drainFastShardsLocked() bool {
-	if b.fastExt == nil || b.fastExt.carvedMask == 0 {
+	if b.fastExt == nil || !b.fastExt.hasCarvedLocked() {
 		return false
 	}
 	reclaimed := false
 	var totalInUse, sumPeak uint64
 	var totalLeases int
-	for mask := b.fastExt.carvedMask; mask != 0; mask &= mask - 1 {
-		i := bits.TrailingZeros64(mask)
-		s := &b.fastExt.shards[i]
-		var finalState uint64
-		for {
-			cur := s.state.Load()
-			if cur&cowFastShardFrozen != 0 {
-				finalState = cur
-				break
+	for w := 0; w < 4; w++ {
+		for mask := b.fastExt.carvedMask[w]; mask != 0; mask &= mask - 1 {
+			slotIdx := uint8((w << 6) + bits.TrailingZeros64(mask))
+			avail, inUse, peak, activeLeases := b.freezeCarvedSlotLocked(slotIdx)
+			totalInUse += inUse
+			sumPeak += peak
+			totalLeases += activeLeases
+			if avail > 0 {
+				reclaimed = true
 			}
-			if s.state.CompareAndSwap(cur, cur|cowFastShardFrozen) {
-				finalState = cur
-				break
-			}
-		}
-		avail := finalState & cowFastAvailMask
-		minAvail := (finalState >> cowFastMinShift) & cowFastMinMask
-		activeLeases := int((finalState >> cowFastLeasesShift) & cowFastLeasesMask)
-		totalInUse += s.carved - avail
-		if minAvail > avail {
-			minAvail = avail
-		}
-		sumPeak += s.carved - minAvail
-		totalLeases += activeLeases
-		s.orphans += activeLeases
-		b.fastExt.carved -= s.carved
-		s.carved = 0
-		s.state.Store(cowFastShardFrozen)
-		if avail > 0 {
-			reclaimed = true
 		}
 	}
-	b.fastExt.carvedMask = 0
 	if peakTotal := b.stats.TotalBytes + sumPeak; peakTotal > b.stats.PeakBytes {
 		b.stats.PeakBytes = peakTotal
 	}
@@ -635,13 +780,28 @@ func (b *COWBudget) drainFastShardsLocked() bool {
 	return reclaimed
 }
 
-func (b *COWBudget) refundFrozenFastLeaseLocked(idx uint8, charge uint64) {
-	b.stats.TotalBytes -= charge
-	b.stats.ReservedBytes -= charge
-	b.stats.ExternalBytes -= charge
+func (b *COWBudget) debitTotalBytesLocked(delta uint64) {
+	if delta == 0 {
+		return
+	}
+	b.updatePeakWithFastUsageLocked()
+	b.stats.TotalBytes -= delta
+}
+
+func (b *COWBudget) debitExternalBytesLocked(delta uint64) {
+	if delta == 0 {
+		return
+	}
+	b.debitTotalBytesLocked(delta)
+	b.stats.ReservedBytes -= delta
+	b.stats.ExternalBytes -= delta
+}
+
+func (b *COWBudget) refundFrozenFastLeaseLocked(slotIdx uint8, charge uint64) {
+	b.debitExternalBytesLocked(charge)
 	b.stats.ExternalLeases--
 	if b.fastExt != nil {
-		b.fastExt.shards[idx].orphans--
+		b.fastExt.slots[slotIdx].orphans--
 	}
 	b.updateFastHeadroomLocked()
 }
@@ -666,14 +826,14 @@ func (b *COWBudget) promoteFastLeaseLocked(l *COWExternalLease) bool {
 			continue
 		}
 		if atomic.CompareAndSwapUint32(&l.state, cowLeaseStateOpen, cowLeaseStateLocked) {
-			idx := l.fastSlot - 1
-			s := &b.fastExt.shards[idx]
+			slotIdx := l.fastSlot - 1
+			s := &b.fastExt.slots[slotIdx]
 			if s.carved == 0 {
-				// Shard was already frozen and folded into b.stats; consume one orphan slot.
+				// Slot was already frozen and folded into b.stats; consume one orphan slot.
 				s.orphans--
 				return true
 			}
-			// Shard is active and we hold b.mu (so it cannot be frozen concurrently).
+			// Slot is active and we hold b.mu (so it cannot be frozen concurrently).
 			// Decrement active lease count without returning l.charge to avail, and
 			// transfer l.charge directly from s.carved into b.stats.
 			for {
@@ -689,7 +849,10 @@ func (b *COWBudget) promoteFastLeaseLocked(l *COWExternalLease) bool {
 			s.carved -= l.charge
 			b.fastExt.carved -= l.charge
 			if s.carved == 0 {
-				b.fastExt.carvedMask &^= uint64(1) << idx
+				// Slot has zero remaining carved credit; freeze and detach it cleanly
+				// so any remaining 0-byte leases are folded into orphans and b.stats.
+				_, _, _, remLeases := b.freezeCarvedSlotLocked(slotIdx)
+				b.stats.ExternalLeases += remLeases
 			}
 			b.stats.TotalBytes += l.charge
 			b.stats.ReservedBytes += l.charge
@@ -819,8 +982,8 @@ func COWAllocationCharge(n uint64) uint64 { return cowAllocation(n) }
 type COWExternalLease struct {
 	budget         *COWBudget
 	charge         uint64
-	state          uint32 // atomic when fastSlot != 0: cowLeaseStateOpen/Closed/Locked
-	fastSlot       uint8  // 0 = b.mu-guarded; 1..cowFastExtShards = fast shard index + 1
+	state          uint32 // atomic when fastSlot != 0: cowLeaseStateOpen/Closed/Locked/Resizing
+	fastSlot       uint8  // 0 = b.mu-guarded; 1..cowFastExtMaxSlots = fast slot index + 1
 	closed         bool   // guarded by budget.mu (for fastSlot == 0 or promoted Locked leases)
 	embedded       bool   // true when stored inside an already-charged caller wrapper
 	embeddedResize bool   // true when embedded lease permits Resize (without COWExternalLease header)
@@ -842,17 +1005,17 @@ func (b *COWBudget) AcquireExternalValue(bytes uint64) (COWExternalLease, error)
 	fastEligible := b.fastExt != nil && bytes <= cowFastExtMaxLease
 	if fastEligible {
 		idx = cowFastShardIndex()
-		if b.tryFastAcquire(idx, bytes) {
-			return COWExternalLease{budget: b, charge: bytes, fastSlot: idx + 1, embedded: true}, nil
+		if slotID, ok := b.tryFastAcquireBucket(idx, bytes); ok {
+			return COWExternalLease{budget: b, charge: bytes, fastSlot: slotID, embedded: true}, nil
 		}
-		if idx2 := (idx + 1) & cowFastExtShardMask; b.tryFastAcquire(idx2, bytes) {
-			return COWExternalLease{budget: b, charge: bytes, fastSlot: idx2 + 1, embedded: true}, nil
+		if slotID, ok := b.tryFastAcquireBucket((idx+1)&cowFastExtShardMask, bytes); ok {
+			return COWExternalLease{budget: b, charge: bytes, fastSlot: slotID, embedded: true}, nil
 		}
-		if idx3 := (idx + 2) & cowFastExtShardMask; b.tryFastAcquire(idx3, bytes) {
-			return COWExternalLease{budget: b, charge: bytes, fastSlot: idx3 + 1, embedded: true}, nil
+		if slotID, ok := b.tryFastAcquireBucket((idx+2)&cowFastExtShardMask, bytes); ok {
+			return COWExternalLease{budget: b, charge: bytes, fastSlot: slotID, embedded: true}, nil
 		}
-		if idx4 := (idx + 3) & cowFastExtShardMask; b.tryFastAcquire(idx4, bytes) {
-			return COWExternalLease{budget: b, charge: bytes, fastSlot: idx4 + 1, embedded: true}, nil
+		if slotID, ok := b.tryFastAcquireBucket((idx+3)&cowFastExtShardMask, bytes); ok {
+			return COWExternalLease{budget: b, charge: bytes, fastSlot: slotID, embedded: true}, nil
 		}
 	}
 	return b.acquireExternalValueSlow(idx, bytes, fastEligible, false)
@@ -873,17 +1036,17 @@ func (b *COWBudget) AcquireExternalResizableValue(bytes uint64) (COWExternalLeas
 	fastEligible := b.fastExt != nil && bytes <= cowFastExtMaxLease
 	if fastEligible {
 		idx = cowFastShardIndex()
-		if b.tryFastAcquire(idx, bytes) {
-			return COWExternalLease{budget: b, charge: bytes, fastSlot: idx + 1, embedded: true, embeddedResize: true}, nil
+		if slotID, ok := b.tryFastAcquireBucket(idx, bytes); ok {
+			return COWExternalLease{budget: b, charge: bytes, fastSlot: slotID, embedded: true, embeddedResize: true}, nil
 		}
-		if idx2 := (idx + 1) & cowFastExtShardMask; b.tryFastAcquire(idx2, bytes) {
-			return COWExternalLease{budget: b, charge: bytes, fastSlot: idx2 + 1, embedded: true, embeddedResize: true}, nil
+		if slotID, ok := b.tryFastAcquireBucket((idx+1)&cowFastExtShardMask, bytes); ok {
+			return COWExternalLease{budget: b, charge: bytes, fastSlot: slotID, embedded: true, embeddedResize: true}, nil
 		}
-		if idx3 := (idx + 2) & cowFastExtShardMask; b.tryFastAcquire(idx3, bytes) {
-			return COWExternalLease{budget: b, charge: bytes, fastSlot: idx3 + 1, embedded: true, embeddedResize: true}, nil
+		if slotID, ok := b.tryFastAcquireBucket((idx+2)&cowFastExtShardMask, bytes); ok {
+			return COWExternalLease{budget: b, charge: bytes, fastSlot: slotID, embedded: true, embeddedResize: true}, nil
 		}
-		if idx4 := (idx + 3) & cowFastExtShardMask; b.tryFastAcquire(idx4, bytes) {
-			return COWExternalLease{budget: b, charge: bytes, fastSlot: idx4 + 1, embedded: true, embeddedResize: true}, nil
+		if slotID, ok := b.tryFastAcquireBucket((idx+3)&cowFastExtShardMask, bytes); ok {
+			return COWExternalLease{budget: b, charge: bytes, fastSlot: slotID, embedded: true, embeddedResize: true}, nil
 		}
 	}
 	return b.acquireExternalValueSlow(idx, bytes, fastEligible, true)
@@ -896,8 +1059,8 @@ func (b *COWBudget) acquireExternalValueSlow(idx uint8, bytes uint64, fastEligib
 		return COWExternalLease{}, ErrCOWClosed
 	}
 	if fastEligible {
-		if chosenIdx, ok := b.tryCarveOrRefillFastShardLocked(idx, bytes); ok {
-			return COWExternalLease{budget: b, charge: bytes, fastSlot: chosenIdx + 1, embedded: true, embeddedResize: resizable}, nil
+		if slotID, ok := b.tryCarveOrRefillFastShardLocked(idx, bytes); ok {
+			return COWExternalLease{budget: b, charge: bytes, fastSlot: slotID, embedded: true, embeddedResize: resizable}, nil
 		}
 	}
 	if b.stats.ExternalLeases == int(^uint(0)>>1) || !b.inFlightFitsLocked(bytes) ||
@@ -980,17 +1143,17 @@ func (b *COWBudget) acquireExternal(bytes uint64, nativeSource bool) (*COWExtern
 	fastEligible := !nativeSource && !b.maintenanceChild && b.fastExt != nil && charge <= cowFastExtMaxLease
 	if fastEligible {
 		idx = cowFastShardIndex()
-		if b.tryFastAcquire(idx, charge) {
-			return &COWExternalLease{budget: b, charge: charge, fastSlot: idx + 1}, nil
+		if slotID, ok := b.tryFastAcquireBucket(idx, charge); ok {
+			return &COWExternalLease{budget: b, charge: charge, fastSlot: slotID}, nil
 		}
-		if idx2 := (idx + 1) & cowFastExtShardMask; b.tryFastAcquire(idx2, charge) {
-			return &COWExternalLease{budget: b, charge: charge, fastSlot: idx2 + 1}, nil
+		if slotID, ok := b.tryFastAcquireBucket((idx+1)&cowFastExtShardMask, charge); ok {
+			return &COWExternalLease{budget: b, charge: charge, fastSlot: slotID}, nil
 		}
-		if idx3 := (idx + 2) & cowFastExtShardMask; b.tryFastAcquire(idx3, charge) {
-			return &COWExternalLease{budget: b, charge: charge, fastSlot: idx3 + 1}, nil
+		if slotID, ok := b.tryFastAcquireBucket((idx+2)&cowFastExtShardMask, charge); ok {
+			return &COWExternalLease{budget: b, charge: charge, fastSlot: slotID}, nil
 		}
-		if idx4 := (idx + 3) & cowFastExtShardMask; b.tryFastAcquire(idx4, charge) {
-			return &COWExternalLease{budget: b, charge: charge, fastSlot: idx4 + 1}, nil
+		if slotID, ok := b.tryFastAcquireBucket((idx+3)&cowFastExtShardMask, charge); ok {
+			return &COWExternalLease{budget: b, charge: charge, fastSlot: slotID}, nil
 		}
 	}
 	b.mu.Lock()
@@ -999,8 +1162,8 @@ func (b *COWBudget) acquireExternal(bytes uint64, nativeSource bool) (*COWExtern
 		return nil, ErrCOWClosed
 	}
 	if fastEligible {
-		if chosenIdx, ok := b.tryCarveOrRefillFastShardLocked(idx, charge); ok {
-			return &COWExternalLease{budget: b, charge: charge, fastSlot: chosenIdx + 1}, nil
+		if slotID, ok := b.tryCarveOrRefillFastShardLocked(idx, charge); ok {
+			return &COWExternalLease{budget: b, charge: charge, fastSlot: slotID}, nil
 		}
 	}
 	if (nativeSource && b.stats.Sources >= b.limits.MaxSources) || b.stats.ExternalLeases == int(^uint(0)>>1) || !b.inFlightFitsLocked(charge) ||
@@ -1096,7 +1259,7 @@ func (l *COWExternalLease) Resize(bytes uint64) error {
 					atomic.StoreUint32(&l.state, cowLeaseStateOpen)
 					return nil
 				}
-				if b.fastExt != nil && b.fastExt.shards[slot-1].carved != 0 {
+				if b.fastExt != nil && b.fastExt.slots[slot-1].carved != 0 {
 					if b.tryFastResize(slot-1, oldCharge, target) ||
 						(target > oldCharge && !b.closed && b.refillFastShardLocked(slot-1, target-oldCharge, false)) {
 						l.charge = target
@@ -1125,9 +1288,7 @@ func (l *COWExternalLease) Resize(bytes uint64) error {
 		b.stats.ExternalBytes += delta
 	} else {
 		delta := l.charge - target
-		b.stats.TotalBytes -= delta
-		b.stats.ReservedBytes -= delta
-		b.stats.ExternalBytes -= delta
+		b.debitExternalBytesLocked(delta)
 		if delta != 0 && b.maintenanceChild {
 			b.maintenanceRefunds++
 		}
@@ -1191,7 +1352,7 @@ func (b *COWBudget) retirementFitsLocked(n uint64) bool {
 		if ok && cowFits(b.limits.MaxRetiredBytes, used, n) {
 			return true
 		}
-		if b.drainFastShardsLocked() {
+		if b.drainFastShardsForNeedLocked(cowDrainNeed(b.limits.MaxRetiredBytes, used, ok, n)) {
 			continue
 		}
 		if !b.reclaimIdleScratchLocked() {
@@ -1206,7 +1367,7 @@ func (b *COWBudget) totalFitsLocked(n uint64) bool {
 		if ok && cowFits(b.limits.MaxTotalBytes, used, n) {
 			return true
 		}
-		if !b.drainFastShardsLocked() {
+		if !b.drainFastShardsForNeedLocked(cowDrainNeed(b.limits.MaxTotalBytes, used, ok, n)) {
 			return false
 		}
 	}
@@ -1236,7 +1397,7 @@ func (b *COWBudget) addLocked(n uint64) bool {
 				return true
 			}
 		}
-		if b.drainFastShardsLocked() {
+		if b.drainFastShardsForNeedLocked(cowDrainNeed(b.limits.MaxTotalBytes, used, ok, n)) {
 			continue
 		}
 		if !b.reclaimIdleScratchLocked() {
@@ -1353,7 +1514,7 @@ func (g *cowGeneration) drain() {
 	// generation charge. The original budget serializes the terminal claim.
 	g.owners, g.ids, g.history = nil, nil, 0
 	g = nil
-	b.stats.TotalBytes -= history
+	b.debitTotalBytesLocked(history)
 	b.stats.HistoryBytes -= history
 	b.stats.Generations--
 	if frozen {

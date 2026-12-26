@@ -63,9 +63,7 @@ func (b *COWBudget) putIdleReadScratch3Locked(value any, leases [3]*COWExternalL
 			l.closed = true
 		}
 	}
-	b.stats.TotalBytes -= receipts * header
-	b.stats.ReservedBytes -= receipts * header
-	b.stats.ExternalBytes -= receipts * header
+	b.debitExternalBytesLocked(receipts * header)
 	b.stats.ExternalLeases -= int(receipts)
 	b.updateFastHeadroomLocked()
 	b.idleRead[b.idleReadCount] = cowIdleReadScratch{
@@ -172,10 +170,7 @@ func (l *COWExternalLease) closeLocked() {
 	}
 	l.closed = true
 	b := l.budget
-	b.updatePeakWithFastUsageLocked()
-	b.stats.TotalBytes -= l.charge
-	b.stats.ReservedBytes -= l.charge
-	b.stats.ExternalBytes -= l.charge
+	b.debitExternalBytesLocked(l.charge)
 	b.stats.ExternalLeases--
 	if b.maintenanceChild {
 		b.maintenanceRefunds++
@@ -184,9 +179,7 @@ func (l *COWExternalLease) closeLocked() {
 }
 func (b *COWBudget) refundIdleReadLocked(e cowIdleReadScratch) {
 	charge := uint64(e.charges[0]) + uint64(e.charges[1]) + uint64(e.charges[2])
-	b.stats.TotalBytes -= charge
-	b.stats.ReservedBytes -= charge
-	b.stats.ExternalBytes -= charge
+	b.debitExternalBytesLocked(charge)
 	b.updateFastHeadroomLocked()
 }
 func (b *COWBudget) reclaimReadScratchLocked() bool {
@@ -206,7 +199,7 @@ func (b *COWBudget) inFlightFitsLocked(n uint64) bool {
 		if ok && cowFits(b.limits.MaxInFlightBytes, used, n) {
 			return true
 		}
-		if b.drainFastShardsLocked() {
+		if b.drainFastShardsForNeedLocked(cowDrainNeed(b.limits.MaxInFlightBytes, used, ok, n)) {
 			continue
 		}
 		if !b.reclaimIdleScratchLocked() {

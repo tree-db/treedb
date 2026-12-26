@@ -176,6 +176,13 @@ type rowFieldProjectorCold struct {
 	lastRootPlan       *templateV1NodePlan
 }
 
+// rowFieldProjectorWithCold co-allocates RowFieldProjector and its cold state
+// in a single heap object for JSON and non-fast-plan TemplateV1 projectors.
+type rowFieldProjectorWithCold struct {
+	proj RowFieldProjector
+	cold rowFieldProjectorCold
+}
+
 // RowFieldProjector is single-goroutine owned; concurrent workers should each
 // create their own projector or call Clone on a shared parent projector. Close
 // must be called on the parent and each clone when finished to release any
@@ -579,24 +586,46 @@ func (c *Collection) newRowFieldProjectorWithBounds(paths []string, opts RowFiel
 		}
 	}
 
-	proj := &RowFieldProjector{
-		format:                       format,
-		numPaths:                     len(paths),
-		root:                         root,
-		normalizeExtendedJSONNumbers: opts.NormalizeExtendedJSONNumbers,
-		fullJSONObjectScan:           fullJSONObjectScan,
+	var (
+		rowFastID   uint64
+		rowFastPlan *templateV1NodePlan
+		hasFastPlan bool
+	)
+	if format == DocumentFormatTemplateV1 {
+		rowFastID, rowFastPlan, hasFastPlan = c.tryBuildRowSchemaFastPlanForRead(root, rootCacheable, opts, externalNativeRead)
 	}
-	if len(needles) > 0 || len(anyNeedles) > 0 {
-		proj.cold = &rowFieldProjectorCold{
-			requiredNeedles:    needles,
-			requiredAnyNeedles: anyNeedles,
+
+	var proj *RowFieldProjector
+	if format == DocumentFormatJSON || (format == DocumentFormatTemplateV1 && !hasFastPlan) {
+		w := &rowFieldProjectorWithCold{
+			proj: RowFieldProjector{
+				format:                       format,
+				numPaths:                     len(paths),
+				root:                         root,
+				normalizeExtendedJSONNumbers: opts.NormalizeExtendedJSONNumbers,
+				fullJSONObjectScan:           fullJSONObjectScan,
+			},
+			cold: rowFieldProjectorCold{
+				requiredNeedles:    needles,
+				requiredAnyNeedles: anyNeedles,
+			},
+		}
+		w.proj.cold = &w.cold
+		proj = &w.proj
+	} else {
+		proj = &RowFieldProjector{
+			format:                       format,
+			numPaths:                     len(paths),
+			root:                         root,
+			normalizeExtendedJSONNumbers: opts.NormalizeExtendedJSONNumbers,
+			fullJSONObjectScan:           fullJSONObjectScan,
 		}
 	}
 	if format == DocumentFormatTemplateV1 {
 		proj.shared = shared
 		proj.lazyCol = c
 		proj.externalNativeRead = externalNativeRead
-		if rowFastID, rowFastPlan, ok := c.tryBuildRowSchemaFastPlanForRead(root, rootCacheable, opts, externalNativeRead); ok {
+		if hasFastPlan {
 			proj.rowSchemaFastID = rowFastID
 			proj.rowSchemaFastPlan = rowFastPlan
 		}
@@ -782,39 +811,64 @@ func (p *RowFieldProjector) Clone() (*RowFieldProjector, error) {
 	if p.closed {
 		return nil, backenddb.ErrClosed
 	}
-	var cold *rowFieldProjectorCold
-	if p.cold != nil && (len(p.cold.requiredNeedles) > 0 || len(p.cold.requiredAnyNeedles) > 0) {
-		cold = &rowFieldProjectorCold{
-			requiredNeedles:    p.cold.requiredNeedles,
-			requiredAnyNeedles: p.cold.requiredAnyNeedles,
-		}
+	if p.shared != nil && !p.shared.retain() {
+		return nil, backenddb.ErrClosed
 	}
-	clone := &RowFieldProjector{
-		format:                       p.format,
-		numPaths:                     p.numPaths,
-		root:                         p.root,
-		normalizeExtendedJSONNumbers: p.normalizeExtendedJSONNumbers,
-		fullJSONObjectScan:           p.fullJSONObjectScan,
-		lazyCol:                      p.lazyCol,
-		externalNativeRead:           p.externalNativeRead,
-		rowSchemaFastID:              p.rowSchemaFastID,
-		rowSchemaFastPlan:            p.rowSchemaFastPlan,
-		cold:                         cold,
-	}
+	var localTpls map[uint64]*templateV1Template
 	if p.shared != nil {
-		if !p.shared.retain() {
-			return nil, backenddb.ErrClosed
-		}
-		clone.shared = p.shared
 		p.shared.mu.RLock()
 		if len(p.shared.templates) > 0 {
-			localTpls := make(map[uint64]*templateV1Template, len(p.shared.templates))
+			localTpls = make(map[uint64]*templateV1Template, len(p.shared.templates))
 			for id, tpl := range p.shared.templates {
 				localTpls[id] = tpl
 			}
-			clone.ensureCold().templateByID = localTpls
 		}
 		p.shared.mu.RUnlock()
+	}
+	var needles, anyNeedles []projNeedle
+	if p.cold != nil {
+		needles = p.cold.requiredNeedles
+		anyNeedles = p.cold.requiredAnyNeedles
+	}
+	coallocCold := p.format == DocumentFormatJSON ||
+		(p.format == DocumentFormatTemplateV1 && p.rowSchemaFastPlan == nil) ||
+		len(needles) > 0 || len(anyNeedles) > 0 || len(localTpls) > 0
+	var clone *RowFieldProjector
+	if coallocCold {
+		w := &rowFieldProjectorWithCold{
+			proj: RowFieldProjector{
+				format:                       p.format,
+				numPaths:                     p.numPaths,
+				root:                         p.root,
+				shared:                       p.shared,
+				lazyCol:                      p.lazyCol,
+				externalNativeRead:           p.externalNativeRead,
+				rowSchemaFastID:              p.rowSchemaFastID,
+				rowSchemaFastPlan:            p.rowSchemaFastPlan,
+				normalizeExtendedJSONNumbers: p.normalizeExtendedJSONNumbers,
+				fullJSONObjectScan:           p.fullJSONObjectScan,
+			},
+			cold: rowFieldProjectorCold{
+				requiredNeedles:    needles,
+				requiredAnyNeedles: anyNeedles,
+				templateByID:       localTpls,
+			},
+		}
+		w.proj.cold = &w.cold
+		clone = &w.proj
+	} else {
+		clone = &RowFieldProjector{
+			format:                       p.format,
+			numPaths:                     p.numPaths,
+			root:                         p.root,
+			shared:                       p.shared,
+			lazyCol:                      p.lazyCol,
+			externalNativeRead:           p.externalNativeRead,
+			rowSchemaFastID:              p.rowSchemaFastID,
+			rowSchemaFastPlan:            p.rowSchemaFastPlan,
+			normalizeExtendedJSONNumbers: p.normalizeExtendedJSONNumbers,
+			fullJSONObjectScan:           p.fullJSONObjectScan,
+		}
 	}
 	return clone, nil
 }
@@ -826,7 +880,10 @@ func (p *RowFieldProjector) Close() error {
 		return nil
 	}
 	p.closed = true
-	p.cold = nil
+	if p.cold != nil {
+		*p.cold = rowFieldProjectorCold{}
+		p.cold = nil
+	}
 	p.lazyCol = nil
 	p.externalNativeRead = nil
 	p.rowSchemaFastID = 0
@@ -1721,21 +1778,24 @@ func (p *RowFieldProjector) extractTemplateV1(doc []byte, out []ProjectedScalar)
 		if err != nil {
 			return false, err
 		}
-		tmp := &RowFieldProjector{
-			format:                       p.format,
-			numPaths:                     p.numPaths,
-			root:                         p.root,
-			normalizeExtendedJSONNumbers: p.normalizeExtendedJSONNumbers,
-			shared: &sharedProjectorTemplateState{
-				templates:        make(map[uint64]*templateV1Template, 4),
-				templateResolver: nextResolver,
+		w := &rowFieldProjectorWithCold{
+			proj: RowFieldProjector{
+				format:                       p.format,
+				numPaths:                     p.numPaths,
+				root:                         p.root,
+				normalizeExtendedJSONNumbers: p.normalizeExtendedJSONNumbers,
+				shared: &sharedProjectorTemplateState{
+					templates:        make(map[uint64]*templateV1Template, 4),
+					templateResolver: nextResolver,
+				},
 			},
-			cold: &rowFieldProjectorCold{
+			cold: rowFieldProjectorCold{
 				templateByID:  make(map[uint64]*templateV1Template, 4),
 				templatePlans: make(map[templateV1PlanKey]*templateV1NodePlan, 4),
 			},
 		}
-		return tmp.extractTemplateV1(prepared[0], out)
+		w.proj.cold = &w.cold
+		return w.proj.extractTemplateV1(prepared[0], out)
 	}
 	rootRef, err := parseTemplateV1StoredDocument(doc)
 	if err != nil {

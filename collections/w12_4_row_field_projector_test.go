@@ -301,6 +301,152 @@ func TestW12_4_RowFieldProjectorWarmSizeAndParity(t *testing.T) {
 	})
 }
 
+func TestW12_4_RowFieldProjectorFallbackCoallocAndCloseClear(t *testing.T) {
+	// 1. JSON without prefilters: cold state must be co-allocated at construction
+	// so the first escaped key / string value does not allocate a separate cold
+	// object, and Close must clear co-allocated buffer references.
+	t.Run("JSONWithoutPrefilterCoallocAndCloseClear", func(t *testing.T) {
+		_, _, col := w12_4_openCollectionFixture(t, "json_coalloc_w12_4", CollectionOptions{
+			DocumentFormat: DocumentFormatJSON,
+		})
+		paths := []string{"kind", "msg"}
+		docEscaped := []byte(`{"ki\u006ed":"commit","msg":"hello\n\"world\""}`)
+
+		proj, err := col.NewRowFieldProjector(paths, RowFieldProjectorOptions{})
+		if err != nil {
+			t.Fatalf("NewRowFieldProjector JSON: %v", err)
+		}
+		if proj.cold == nil {
+			t.Fatalf("expected JSON projector without prefilters to co-allocate cold state at construction")
+		}
+		coldPtr := proj.cold
+		var out [2]ProjectedScalar
+		ok, err := proj.Extract(docEscaped, out[:])
+		if err != nil || !ok {
+			t.Fatalf("Extract escaped JSON: ok=%v err=%v", ok, err)
+		}
+		if string(out[0].Bytes) != "commit" || string(out[1].Bytes) != "hello\n\"world\"" {
+			t.Fatalf("unexpected JSON output: %+v", out)
+		}
+		if proj.cold != coldPtr {
+			t.Fatalf("expected Extract to reuse co-allocated cold state pointer, got %p != %p", proj.cold, coldPtr)
+		}
+		if len(coldPtr.keyBuf) == 0 || len(coldPtr.unescapeBuf) == 0 {
+			t.Fatalf("expected escaped key/value buffers populated, keyBuf=%d unescapeBuf=%d", len(coldPtr.keyBuf), len(coldPtr.unescapeBuf))
+		}
+
+		// Clone must also co-allocate its own independent cold state and clear on Close.
+		cl, err := proj.Clone()
+		if err != nil {
+			t.Fatalf("Clone JSON: %v", err)
+		}
+		if cl.cold == nil || cl.cold == coldPtr {
+			t.Fatalf("expected Clone to co-allocate independent cold state, got %p (parent %p)", cl.cold, coldPtr)
+		}
+		clColdPtr := cl.cold
+		if ok, err := cl.Extract(docEscaped, out[:]); err != nil || !ok {
+			t.Fatalf("clone Extract escaped JSON: ok=%v err=%v", ok, err)
+		}
+		if err := cl.Close(); err != nil {
+			t.Fatalf("cl.Close: %v", err)
+		}
+		if cl.cold != nil || clColdPtr.keyBuf != nil || clColdPtr.unescapeBuf != nil {
+			t.Fatalf("cl.Close must clear co-allocated cold buffers: cold=%v keyBuf=%v unescapeBuf=%v", cl.cold, clColdPtr.keyBuf, clColdPtr.unescapeBuf)
+		}
+
+		if err := proj.Close(); err != nil {
+			t.Fatalf("proj.Close: %v", err)
+		}
+		if proj.cold != nil || coldPtr.keyBuf != nil || coldPtr.unescapeBuf != nil || coldPtr.requiredNeedles != nil || coldPtr.requiredAnyNeedles != nil {
+			t.Fatalf("proj.Close must clear co-allocated cold fields: cold=%v buf=%+v", proj.cold, *coldPtr)
+		}
+
+		// Allocation check: constructing a JSON projector without prefilters (with warm trie cache)
+		// must take 1 allocation total (co-allocated projector + cold state, not 2).
+		allocs := testing.AllocsPerRun(50, func() {
+			p, perr := col.NewRowFieldProjector(paths, RowFieldProjectorOptions{})
+			if perr != nil {
+				t.Fatalf("NewRowFieldProjector: %v", perr)
+			}
+			if cerr := p.Close(); cerr != nil {
+				t.Fatalf("Close: %v", cerr)
+			}
+		})
+		if allocs > 1 {
+			t.Fatalf("JSON NewRowFieldProjector+Close allocs/run = %.2f, want <= 1 (co-allocated cold state)", allocs)
+		}
+	})
+
+	// 2. TemplateV1 without RowSchema fast plan: cold state must be co-allocated at
+	// construction so first projection does not allocate a separate cold struct,
+	// and Close must clear template/plan caches inside the co-allocated cold block.
+	t.Run("TemplateV1NonFastCoallocAndCloseClear", func(t *testing.T) {
+		_, _, col := w12_4_openCollectionFixture(t, "tpl_coalloc_w12_4", w12_4_rowSchemaOptions())
+		id1 := w12_4_encodeRowKey(1)
+		if _, err := col.Insert(id1, w12_4_encodeTemplateJSON(t, []byte(`{"id":1,"balance":420,"tag":"t1","active":true,"meta":{"k":"v"}}`))); err != nil {
+			t.Fatalf("Insert: %v", err)
+		}
+		stored, err := col.Get(id1)
+		if err != nil {
+			t.Fatalf("Get: %v", err)
+		}
+
+		// Including RowColJSON ("meta") disables rowSchemaFastPlan, exercising the
+		// non-fast TemplateV1 fallback path.
+		paths := []string{"balance", "tag", "meta"}
+		proj, err := col.NewRowFieldProjector(paths, RowFieldProjectorOptions{})
+		if err != nil {
+			t.Fatalf("NewRowFieldProjector non-fast TemplateV1: %v", err)
+		}
+		if proj.rowSchemaFastPlan != nil {
+			t.Fatalf("expected non-fast TemplateV1 path when projecting RowColJSON column")
+		}
+		if proj.cold == nil {
+			t.Fatalf("expected non-fast TemplateV1 projector to co-allocate cold state at construction")
+		}
+		coldPtr := proj.cold
+		var out [3]ProjectedScalar
+		ok, err := proj.Extract(stored, out[:])
+		if err != nil || !ok {
+			t.Fatalf("Extract non-fast TemplateV1: ok=%v err=%v", ok, err)
+		}
+		if out[0].Int64 != 420 || string(out[1].Bytes) != "t1" || out[2].Kind != ProjectedScalarOther {
+			t.Fatalf("unexpected non-fast TemplateV1 output: %+v", out)
+		}
+		if proj.cold != coldPtr {
+			t.Fatalf("expected Extract to reuse co-allocated cold state pointer, got %p != %p", proj.cold, coldPtr)
+		}
+		if len(coldPtr.templateByID) == 0 || len(coldPtr.templatePlans) == 0 || coldPtr.lastRootPlan == nil {
+			t.Fatalf("expected template/plan caches populated in co-allocated cold block: %+v", *coldPtr)
+		}
+
+		cl, err := proj.Clone()
+		if err != nil {
+			t.Fatalf("Clone non-fast TemplateV1: %v", err)
+		}
+		if cl.cold == nil || cl.cold == coldPtr {
+			t.Fatalf("expected Clone to co-allocate independent cold state, got %p (parent %p)", cl.cold, coldPtr)
+		}
+		clColdPtr := cl.cold
+		if ok, err := cl.Extract(stored, out[:]); err != nil || !ok || out[0].Int64 != 420 {
+			t.Fatalf("clone Extract non-fast TemplateV1: ok=%v err=%v out=%+v", ok, err, out)
+		}
+		if err := cl.Close(); err != nil {
+			t.Fatalf("cl.Close: %v", err)
+		}
+		if cl.cold != nil || clColdPtr.templateByID != nil || clColdPtr.templatePlans != nil || clColdPtr.lastRootPlan != nil || clColdPtr.lastRootID != 0 {
+			t.Fatalf("cl.Close must clear co-allocated cold caches: cold=%v caches=%+v", cl.cold, *clColdPtr)
+		}
+
+		if err := proj.Close(); err != nil {
+			t.Fatalf("proj.Close: %v", err)
+		}
+		if proj.cold != nil || coldPtr.templateByID != nil || coldPtr.templatePlans != nil || coldPtr.lastRootPlan != nil || coldPtr.lastRootID != 0 {
+			t.Fatalf("proj.Close must clear co-allocated cold caches: cold=%v caches=%+v", proj.cold, *coldPtr)
+		}
+	})
+}
+
 func BenchmarkW12_4_NewRowFieldProjectorWarmRowSchema(b *testing.B) {
 	_, _, col := w12_4_openCollectionFixture(b, "bench_proj_w12_4", w12_4_rowSchemaOptions())
 	id1 := w12_4_encodeRowKey(1)

@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"sync"
+	"syscall"
 	"testing"
 
 	"github.com/prince776/go-dst-kit/dst"
@@ -185,8 +186,8 @@ func TestExternalRecovery_DST_CrashAndPowerLossDurability(t *testing.T) {
 				// Recovery phase: verify CURRENT + certificate + root.json + metadata byte-for-byte.
 				cert, ok, err := o.readCurrent()
 				if err != nil {
-					// Transient disk.errors.read during recovery is not a durability loss.
-					if !errors.Is(err, ErrExternalRecovery) && h.FaultOn("disk.errors.read") {
+					// Transient disk.errors.read EIO during recovery is not a durability loss.
+					if !errors.Is(err, ErrExternalRecovery) && errors.Is(err, syscall.EIO) && h.FaultOn("disk.errors.read") {
 						h.Mark("recovery transient read error")
 						return
 					}
@@ -204,6 +205,13 @@ func TestExternalRecovery_DST_CrashAndPowerLossDurability(t *testing.T) {
 						return
 					}
 					if err := o.validateUncertifiedGenesis(); err != nil {
+						// Transient disk.errors.read (certificate.json) or disk.errors.meta
+						// (ReadDir on checkpoints) EIO during recovery is not a durability loss.
+						if !errors.Is(err, ErrExternalRecovery) && errors.Is(err, syscall.EIO) &&
+							(h.FaultOn("disk.errors.read") || h.FaultOn("disk.errors.meta")) {
+							h.Mark("recovery transient read error")
+							return
+						}
 						// Under torn writes / unordered dir ops before gen-1 CURRENT is synced,
 						// validateUncertifiedGenesis must fail closed with ErrExternalRecovery
 						// rather than silently resetting past an invalid state.
@@ -220,7 +228,7 @@ func TestExternalRecovery_DST_CrashAndPowerLossDurability(t *testing.T) {
 						return
 					}
 					if err := o.verifyImage(cert); err != nil {
-						if !errors.Is(err, ErrExternalRecovery) && h.FaultOn("disk.errors.read") {
+						if !errors.Is(err, ErrExternalRecovery) && errors.Is(err, syscall.EIO) && h.FaultOn("disk.errors.read") {
 							h.Mark("recovery transient read error")
 							return
 						}
@@ -229,7 +237,7 @@ func TestExternalRecovery_DST_CrashAndPowerLossDurability(t *testing.T) {
 					}
 					root, err := o.readRetainedRoot(cert)
 					if err != nil {
-						if !errors.Is(err, ErrExternalRecovery) && h.FaultOn("disk.errors.read") {
+						if !errors.Is(err, ErrExternalRecovery) && errors.Is(err, syscall.EIO) && h.FaultOn("disk.errors.read") {
 							h.Mark("recovery transient read error")
 							return
 						}
@@ -262,7 +270,7 @@ func TestExternalRecovery_DST_CrashAndPowerLossDurability(t *testing.T) {
 					if cert.PreviousGeneration != 0 {
 						prior, err := o.readCertificate(cert.PreviousGeneration, cert.PreviousDigest)
 						if err != nil {
-							if !errors.Is(err, ErrExternalRecovery) && h.FaultOn("disk.errors.read") {
+							if !errors.Is(err, ErrExternalRecovery) && errors.Is(err, syscall.EIO) && h.FaultOn("disk.errors.read") {
 								h.Mark("recovery transient read error")
 								return
 							}
@@ -270,7 +278,7 @@ func TestExternalRecovery_DST_CrashAndPowerLossDurability(t *testing.T) {
 							return
 						}
 						if err := o.verifyImage(prior); err != nil {
-							if !errors.Is(err, ErrExternalRecovery) && h.FaultOn("disk.errors.read") {
+							if !errors.Is(err, ErrExternalRecovery) && errors.Is(err, syscall.EIO) && h.FaultOn("disk.errors.read") {
 								h.Mark("recovery transient read error")
 								return
 							}

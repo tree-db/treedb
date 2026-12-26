@@ -695,6 +695,28 @@ func valueToOID(v any) uint32 {
 	}
 }
 
+func queryValueToOID(v query.Value) uint32 {
+	switch v.Kind {
+	case query.KindInt64:
+		return OIDInt8
+	case query.KindUint64:
+		if v.U64 <= math.MaxInt64 {
+			return OIDInt8
+		}
+		return OIDText
+	case query.KindFloat64:
+		return OIDFloat8
+	case query.KindBool:
+		return OIDBool
+	case query.KindBytes:
+		return OIDBytea
+	case query.KindString:
+		return OIDText
+	default:
+		return OIDText
+	}
+}
+
 const (
 	wireBufSize       = 32 * 1024
 	maxRetainedBufCap = 1 << 20 // 1 MiB
@@ -1156,19 +1178,39 @@ func appendEncodedQueryValueText(dst []byte, v query.Value, oid uint32) ([]byte,
 	case query.KindUint64:
 		return strconv.AppendUint(dst, v.U64, 10), nil
 	case query.KindFloat64:
-		return appendEncodedText(dst, v.F64, oid)
+		if oid == OIDFloat4 {
+			f32 := float32(v.F64)
+			if !math.IsInf(v.F64, 0) && math.IsInf(float64(f32), 0) {
+				return dst, &PGError{
+					Code:    "22003",
+					Message: fmt.Sprintf("value %g is out of range for type real", v.F64),
+				}
+			}
+			return strconv.AppendFloat(dst, float64(f32), 'g', -1, 32), nil
+		}
+		return strconv.AppendFloat(dst, v.F64, 'g', -1, 64), nil
 	case query.KindString:
+		if isPGArrayOID(oid) {
+			if elems, ok := decodeJSONArrayBytes(v.Bytes); ok {
+				return appendPGAnyArrayText(dst, elems, oid)
+			}
+		}
 		return appendEncodedTextCoerced(dst, v.Bytes, oid, true)
 	case query.KindBytes:
-		if oid == OIDBytea {
+		if isPGArrayOID(oid) {
+			if elems, ok := decodeJSONArrayBytes(v.Bytes); ok {
+				return appendPGAnyArrayText(dst, elems, oid)
+			}
+		}
+		if oid == OIDBytea || oid == 0 {
 			return appendHexBytea(dst, v.Bytes), nil
 		}
-		return append(dst, v.Bytes...), nil
+		return appendEncodedTextCoerced(dst, v.Bytes, oid, false)
 	case query.KindArray:
 		if isPGArrayOID(oid) {
 			return appendPGQueryValueArrayText(dst, v.Elems, oid)
 		}
-		raw, err := json.Marshal(queryValueToAnyForJSON(v))
+		raw, err := json.Marshal(queryValueToAnyForJSONArray(v))
 		if err != nil {
 			return dst, err
 		}
@@ -1418,6 +1460,9 @@ func appendEncodedQueryValueBinary(dst []byte, v query.Value, oid uint32) ([]byt
 		return appendEncodedBinary(dst, v.Bool, oid)
 	case query.KindBytes:
 		if oid == OIDNameArray {
+			if elems, ok := decodeNullableStringArrayValue(v.Bytes); ok {
+				return appendPGNullableNameArrayBinary(dst, elems), nil
+			}
 			return dst, &PGError{
 				Code:    SQLStateFeatureNotSupported,
 				Message: fmt.Sprintf("binary result format is not supported for array type OID %d", oid),
@@ -1426,6 +1471,9 @@ func appendEncodedQueryValueBinary(dst []byte, v query.Value, oid uint32) ([]byt
 		return appendEncodedBinaryTextCoerced(dst, v.Bytes, oid, false)
 	case query.KindString:
 		if oid == OIDNameArray {
+			if elems, ok := decodeNullableStringArrayValue(v.Bytes); ok {
+				return appendPGNullableNameArrayBinary(dst, elems), nil
+			}
 			return dst, &PGError{
 				Code:    SQLStateFeatureNotSupported,
 				Message: fmt.Sprintf("binary result format is not supported for array type OID %d", oid),
@@ -1450,7 +1498,7 @@ func appendEncodedQueryValueBinary(dst []byte, v query.Value, oid uint32) ([]byt
 			}
 			return appendPGNullableNameArrayBinary(dst, elems), nil
 		}
-		raw, err := json.Marshal(queryValueToAnyForJSON(v))
+		raw, err := json.Marshal(queryValueToAnyForJSONArray(v))
 		if err != nil {
 			return dst, err
 		}
@@ -1463,6 +1511,43 @@ func appendEncodedQueryValueBinary(dst []byte, v query.Value, oid uint32) ([]byt
 		return append(dst, raw...), nil
 	default:
 		return dst, nil
+	}
+}
+
+func queryValueArrayHasBytesLeaf(v query.Value) bool {
+	if v.Kind == query.KindBytes {
+		return true
+	}
+	if v.Kind != query.KindArray {
+		return false
+	}
+	for _, e := range v.Elems {
+		if queryValueArrayHasBytesLeaf(e) {
+			return true
+		}
+	}
+	return false
+}
+
+func queryValueToAnyForJSONArray(v query.Value) any {
+	if queryValueArrayHasBytesLeaf(v) {
+		return queryValueToAnyForJSONByteaHex(v)
+	}
+	return queryValueToAnyForJSON(v)
+}
+
+func queryValueToAnyForJSONByteaHex(v query.Value) any {
+	switch v.Kind {
+	case query.KindArray:
+		out := make([]any, len(v.Elems))
+		for i, e := range v.Elems {
+			out[i] = queryValueToAnyForJSONByteaHex(e)
+		}
+		return out
+	case query.KindBytes:
+		return `\x` + hex.EncodeToString(v.Bytes)
+	default:
+		return queryValueToAnyForJSON(v)
 	}
 }
 
@@ -2102,23 +2187,24 @@ func validatePGQueryValueArrayRect(elems []query.Value) ([]int, error) {
 	return validatePGArrayDims(len(elems), firstDims)
 }
 
-func decodeAnyArrayValue(v any) ([]any, bool) {
-	decodeJSON := func(b []byte) ([]any, bool) {
-		trimmed := bytes.TrimSpace(b)
-		if len(trimmed) == 0 || trimmed[0] != '[' {
-			return nil, false
-		}
-		dec := json.NewDecoder(bytes.NewReader(trimmed))
-		dec.UseNumber()
-		var elems []any
-		if err := dec.Decode(&elems); err != nil {
-			return nil, false
-		}
-		if _, err := dec.Token(); err != io.EOF {
-			return nil, false
-		}
-		return elems, true
+func decodeJSONArrayBytes(b []byte) ([]any, bool) {
+	trimmed := bytes.TrimSpace(b)
+	if len(trimmed) == 0 || trimmed[0] != '[' {
+		return nil, false
 	}
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	dec.UseNumber()
+	var elems []any
+	if err := dec.Decode(&elems); err != nil {
+		return nil, false
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return nil, false
+	}
+	return elems, true
+}
+
+func decodeAnyArrayValue(v any) ([]any, bool) {
 	switch x := v.(type) {
 	case []any:
 		return x, true
@@ -2137,9 +2223,9 @@ func decodeAnyArrayValue(v any) ([]any, bool) {
 		}
 		return out, true
 	case []byte:
-		return decodeJSON(x)
+		return decodeJSONArrayBytes(x)
 	case string:
-		return decodeJSON([]byte(x))
+		return decodeJSONArrayBytes([]byte(x))
 	}
 	return nil, false
 }

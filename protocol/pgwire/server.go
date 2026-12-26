@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	stdsql "database/sql"
+	"database/sql/driver"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -19,6 +20,7 @@ import (
 	"sync/atomic"
 	"syscall"
 	"time"
+	"unsafe"
 
 	"treedb.dev"
 	"treedb.dev/collections"
@@ -372,8 +374,20 @@ func (s *Server) serveConn(nc net.Conn) {
 	secret := randomSecret()
 	key := backendKey{pid: pid, secret: secret}
 
-	var sqlConn *stdsql.Conn
-	if s.db != nil {
+	var (
+		sqlConn    *stdsql.Conn
+		directSess *tdbsql.DirectSession
+	)
+	if s.connector != nil {
+		var err error
+		directSess, err = s.connector.OpenDirectSession()
+		if err != nil {
+			pgErr := MapError(err)
+			_ = wc.writeErrorResponse(pgErr.Code, pgErr.Message)
+			_ = wc.flush()
+			return
+		}
+	} else if s.db != nil {
 		var err error
 		sqlConn, err = s.db.Conn(s.baseCtx)
 		if err != nil {
@@ -385,14 +399,15 @@ func (s *Server) serveConn(nc net.Conn) {
 	}
 
 	h := &connHandler{
-		srv:     s,
-		nc:      nc,
-		wc:      wc,
-		sqlConn: sqlConn,
-		pid:     pid,
-		secret:  secret,
-		txState: 'I',
-		params:  startup.params,
+		srv:        s,
+		nc:         nc,
+		wc:         wc,
+		sqlConn:    sqlConn,
+		directSess: directSess,
+		pid:        pid,
+		secret:     secret,
+		txState:    'I',
+		params:     startup.params,
 		session: map[string]string{
 			"server_version":              "17.0 (TreeDB)",
 			"client_encoding":             "UTF8",
@@ -553,6 +568,7 @@ type portal struct {
 	argsMaterialized bool
 	cols             []colDesc
 	rows             *stdsql.Rows
+	directRows       *tdbsql.DirectRows
 	rowsSent         int64
 	completed        bool
 	rowCancel        context.CancelFunc
@@ -612,6 +628,10 @@ func (p *portal) drop() {
 }
 
 func (p *portal) closeRows() {
+	if p.directRows != nil {
+		_ = p.directRows.Close()
+		p.directRows = nil
+	}
 	if p.rows != nil {
 		_ = p.rows.Close()
 		p.rows = nil
@@ -657,6 +677,9 @@ type connHandler struct {
 	nc                net.Conn
 	wc                *wireConn
 	sqlConn           *stdsql.Conn
+	directSess        *tdbsql.DirectSession
+	directTx          bool
+	directImplicit    bool
 	tx                *stdsql.Tx
 	txOpts            *stdsql.TxOptions
 	implicitTx        *stdsql.Tx
@@ -704,6 +727,18 @@ type connHandler struct {
 	// Reusable per-connection row scanning buffers to avoid per-row allocs.
 	scanVals []any
 	scanPtrs []any
+
+	// Reusable DirectSession scratch buffers and QueryDirect callback state.
+	namedArgsBuf          []driver.NamedValue
+	directRowBuf          []query.Value
+	simpleColsBuf         []colDesc
+	directQueryAST        tdbsql.Stmt
+	directQueryCols       []colDesc
+	directQueryHeaderSent bool
+	directQueryNeedInfer  bool
+	directQueryWireErr    error
+	directOnColsFn        func(cols []string) error
+	directOnRowFn         func(vals []query.Value) error
 
 	// Reusable StreamSelect callback state to avoid per-Execute closure allocs.
 	streamPortal     *portal
@@ -969,6 +1004,9 @@ type xactAdvisoryLockReleaser interface {
 }
 
 func (c *connHandler) hasXactAdvisoryLocks() bool {
+	if c.directSess != nil {
+		return c.directSess.HasXactAdvisoryLocks()
+	}
 	if c.sqlConn == nil {
 		return false
 	}
@@ -983,10 +1021,18 @@ func (c *connHandler) hasXactAdvisoryLocks() bool {
 }
 
 func (c *connHandler) releaseXactLocksOnError(isDeadlock bool) {
+	hasSavepoint := len(c.savepointNames) > 0 && !isDeadlock
+	if c.directSess != nil {
+		if hasSavepoint {
+			c.directSess.RollbackXactAdvisoryLocksToTopSavepoint()
+		} else {
+			c.directSess.ReleaseXactAdvisoryLocks()
+		}
+		return
+	}
 	if c.sqlConn == nil {
 		return
 	}
-	hasSavepoint := len(c.savepointNames) > 0 && !isDeadlock
 	_ = c.sqlConn.Raw(func(driverConn any) error {
 		if r, ok := driverConn.(xactAdvisoryLockReleaser); ok {
 			if hasSavepoint {
@@ -1004,7 +1050,11 @@ type implicitXactScoper interface {
 }
 
 func (c *connHandler) ensureImplicitAdvScope() {
-	if c.tx != nil || c.implicitAdvExit != nil || c.sqlConn == nil {
+	if c.hasExplicitTx() || c.implicitAdvExit != nil || !c.hasSQLConn() {
+		return
+	}
+	if c.directSess != nil {
+		c.implicitAdvExit = c.directSess.EnterImplicitXact()
 		return
 	}
 	var exit func()
@@ -1027,6 +1077,10 @@ func (c *connHandler) releaseImplicitAdvScope() {
 }
 
 func (c *connHandler) releaseSessionAdvisoryLocks() {
+	if c.directSess != nil {
+		c.directSess.ReleaseSessionAdvisoryLocks()
+		return
+	}
 	if c.sqlConn == nil {
 		return
 	}
@@ -1045,16 +1099,18 @@ func (c *connHandler) cleanup() {
 	for _, ps := range c.stmts {
 		ps.release()
 	}
-	if c.tx != nil {
-		_ = c.tx.Rollback()
-		c.tx = nil
-	}
+	_ = c.rollbackActiveExplicitTx()
 	c.txOpts = nil
 	c.txHasExecutedQuery = false
 	c.txAbortedByDeadlock = false
 	c.localSessionUndo = nil
 	c.rollbackImplicitTx()
 	c.releaseImplicitAdvScope()
+	if c.directSess != nil {
+		c.releaseSessionAdvisoryLocks()
+		_ = c.directSess.Close()
+		c.directSess = nil
+	}
 	if c.sqlConn != nil {
 		c.releaseSessionAdvisoryLocks()
 		_ = c.sqlConn.Close()
@@ -1114,7 +1170,7 @@ func (c *connHandler) runLoop() {
 				}
 			case msgSync:
 				c.skipUntilSync = false
-				if c.tx == nil {
+				if !c.hasExplicitTx() {
 					c.closeAllPortals()
 				}
 				if err := c.wc.writeReadyForQuery(c.txState); err != nil {
@@ -1171,7 +1227,7 @@ func (c *connHandler) runLoop() {
 				return
 			}
 		case msgSync:
-			if c.tx == nil {
+			if !c.hasExplicitTx() {
 				c.closeAllPortals()
 			}
 			if err := c.commitImplicitTx(); err != nil {
@@ -1189,7 +1245,7 @@ func (c *connHandler) runLoop() {
 			}
 		default:
 			err := &PGError{Code: SQLStateProtocolViolation, Message: fmt.Sprintf("unsupported message type %q", msgType)}
-			if c.implicitTx != nil {
+			if c.hasImplicitTx() {
 				if werr := c.failExtended(err); werr != nil {
 					return
 				}
@@ -1203,7 +1259,7 @@ func (c *connHandler) runLoop() {
 }
 
 func (c *connHandler) failExtended(err error) error {
-	if c.tx == nil {
+	if !c.hasExplicitTx() {
 		c.closeAllPortals()
 	}
 	c.rollbackImplicitTx()
@@ -1224,7 +1280,7 @@ func (c *connHandler) failExtended(err error) error {
 }
 
 func (c *connHandler) failSimple(err error) error {
-	if c.tx == nil && (c.implicitTx != nil || c.implicitAdvExit != nil || len(c.isolation.changes) != 0 || len(c.localSessionUndo) != 0) {
+	if !c.hasExplicitTx() && (c.hasImplicitTx() || c.implicitAdvExit != nil || len(c.isolation.changes) != 0 || len(c.localSessionUndo) != 0) {
 		c.closeAllPortals()
 		c.rollbackImplicitTx()
 	}
@@ -1246,9 +1302,20 @@ func (c *connHandler) failSimple(err error) error {
 }
 
 func (c *connHandler) handleSimpleQuery(payload []byte) error {
-	queryStr, _, err := readCString(payload, 0)
+	queryBytes, _, err := readCStringBytes(payload, 0)
 	if err != nil {
 		return c.failSimple(err)
+	}
+	var queryStr string
+	if len(queryBytes) > 0 {
+		if c.directSess != nil {
+			// Ephemeral zero-copy view valid strictly within handleSimpleQuery;
+			// every retention path (ParseEphemeral miss, SET, SAVEPOINT, COPY)
+			// clones before retaining.
+			queryStr = unsafe.String(unsafe.SliceData(queryBytes), len(queryBytes))
+		} else {
+			queryStr = string(queryBytes)
+		}
 	}
 	first, rest, err := splitSQLStatements(queryStr)
 	if err != nil {
@@ -1256,7 +1323,7 @@ func (c *connHandler) handleSimpleQuery(payload []byte) error {
 	}
 	// A simple Query can finish a pending extended cycle. Keep its
 	// settings and implicit writes provisional until this message succeeds.
-	if c.tx == nil && (c.implicitTx != nil || len(c.isolation.changes) != 0) {
+	if !c.hasExplicitTx() && (c.hasImplicitTx() || len(c.isolation.changes) != 0) {
 		c.closeAllPortals()
 	}
 	if first == "" {
@@ -1272,7 +1339,7 @@ func (c *connHandler) handleSimpleQuery(payload []byte) error {
 		return c.wc.flush()
 	}
 	prevBatch := c.inImplicitBatch
-	if c.tx == nil {
+	if !c.hasExplicitTx() {
 		c.inImplicitBatch = true
 	}
 	defer func() { c.inImplicitBatch = prevBatch }()
@@ -1285,7 +1352,7 @@ func (c *connHandler) handleSimpleQuery(payload []byte) error {
 		return c.failSimple(sqlErr)
 	}
 	for _, stmt := range rest {
-		c.inImplicitBatch = c.tx == nil
+		c.inImplicitBatch = !c.hasExplicitTx()
 		if sqlErr, wireErr := c.execSimpleStatement(ctx, stmt); wireErr != nil {
 			return wireErr
 		} else if sqlErr != nil {
@@ -1317,17 +1384,18 @@ func (c *connHandler) execSimpleStatement(ctx context.Context, stmt string) (sql
 
 	// COPY ... FROM STDIN / COPY ... FROM '<path_or_glob>'
 	if isCopyStatement(stmt) {
-		if c.tx != nil {
+		if c.hasExplicitTx() {
 			c.txHasExecutedQuery = true
 		}
+		stmtOwned := strings.Clone(stmt)
 		var (
 			n   int64
 			err error
 		)
-		if isCopyFromFileQuery(stmt) {
-			n, err = c.handleCopyFromFile(ctx, stmt)
+		if isCopyFromFileQuery(stmtOwned) {
+			n, err = c.handleCopyFromFileActive(ctx, stmtOwned)
 		} else {
-			n, err = c.handleCopy(ctx, stmt, false)
+			n, err = c.handleCopyActive(ctx, stmtOwned, false)
 		}
 		if err != nil {
 			return err, nil
@@ -1346,19 +1414,25 @@ func (c *connHandler) execSimpleStatement(ctx context.Context, stmt string) (sql
 	// Regular SQL via TreeDB/sql.
 	execSQL := c.rewriteCreateTableDefaultEngine(stmt)
 	var (
+		parsed      tdbsql.Stmt
 		classifyAST tdbsql.Stmt
 		isQuery     bool
 		tag         string
 		hasCount    bool
 	)
-	if c.srv.mgr != nil && c.sqlConn != nil {
+	if c.srv.mgr != nil && c.hasSQLConn() {
 		if fastTag, ok := classifyNonReturningDML(execSQL); ok {
 			tag = fastTag
 			hasCount = true
 		}
 	}
 	if tag == "" {
-		parsed, parseErr := tdbsql.Parse(execSQL)
+		var parseErr error
+		if c.directSess != nil {
+			parsed, parseErr = c.srv.connector.ParseEphemeral(execSQL)
+		} else {
+			parsed, parseErr = tdbsql.Parse(execSQL)
+		}
 		if parseErr != nil {
 			// If a custom DB is wired (mock driver in tests), fall through on unknown SQL only if mgr == nil.
 			if c.srv.mgr != nil {
@@ -1370,6 +1444,26 @@ func (c *connHandler) execSimpleStatement(ctx context.Context, stmt string) (sql
 		isQuery, tag, hasCount = classifyStmt(classifyAST, execSQL)
 	}
 	if isQuery {
+		if c.directSess != nil {
+			n, qErr, wErr := c.execSimpleDirectQuery(ctx, execSQL, parsed, classifyAST)
+			if wErr != nil {
+				return nil, wErr
+			}
+			if qErr != nil {
+				return qErr, nil
+			}
+			if hasCount {
+				if err := c.wc.writeCommandCompleteCount(tag, n); err != nil {
+					return nil, err
+				}
+			} else {
+				if err := c.wc.writeCommandComplete(tag); err != nil {
+					return nil, err
+				}
+			}
+			return nil, nil
+		}
+
 		rows, err := c.queryDB(ctx, execSQL)
 		if err != nil {
 			return err, nil
@@ -1381,6 +1475,23 @@ func (c *connHandler) execSimpleStatement(ctx context.Context, stmt string) (sql
 			return err, nil
 		}
 		n, err := c.streamRowsSimple(rows, cols)
+		if err != nil {
+			return err, nil
+		}
+		if hasCount {
+			if err := c.wc.writeCommandCompleteCount(tag, n); err != nil {
+				return nil, err
+			}
+		} else {
+			if err := c.wc.writeCommandComplete(tag); err != nil {
+				return nil, err
+			}
+		}
+		return nil, nil
+	}
+
+	if c.directSess != nil {
+		n, err := c.execSimpleDirectExec(ctx, execSQL, parsed)
 		if err != nil {
 			return err, nil
 		}
@@ -1573,7 +1684,7 @@ func (c *connHandler) handleParse(payload []byte) error {
 		}
 
 		// Pre-prepare against sqlConn for fast repeated Bind+Execute.
-		if c.sqlConn != nil {
+		if c.directSess == nil && c.sqlConn != nil {
 			ctx, cancel := c.beginActiveCtx()
 			st, err := c.sqlConn.PrepareContext(ctx, execSQL)
 			c.endActiveCtx(cancel)
@@ -1848,7 +1959,7 @@ func (c *connHandler) handleExecute(payload []byte) error {
 		return c.failExtended(&PGError{Code: SQLStateInvalidCursorName, Message: fmt.Sprintf("portal %q does not exist", string(portalNameBytes))})
 	}
 	ps := p.ps
-	if c.tx == nil {
+	if !c.hasExplicitTx() {
 		c.inImplicitBatch = true
 	}
 
@@ -1876,7 +1987,7 @@ func (c *connHandler) handleExecute(payload []byte) error {
 			}
 			return c.wc.flush()
 		}
-		if c.tx != nil {
+		if c.hasExplicitTx() {
 			c.txHasExecutedQuery = true
 		}
 		var (
@@ -1884,9 +1995,9 @@ func (c *connHandler) handleExecute(payload []byte) error {
 			err error
 		)
 		if isCopyFromFileQuery(ps.rawSQL) {
-			n, err = c.handleCopyFromFile(ctx, ps.rawSQL)
+			n, err = c.handleCopyFromFileActive(ctx, ps.rawSQL)
 		} else {
-			n, err = c.handleCopy(ctx, ps.rawSQL, true)
+			n, err = c.handleCopyActive(ctx, ps.rawSQL, true)
 		}
 		if err != nil {
 			return c.failExtended(err)
@@ -1925,7 +2036,7 @@ func (c *connHandler) handleExecute(payload []byte) error {
 		// Direct streaming fast path for autocommit, non-suspended simple SELECTs:
 		// bypasses database/sql.Stmt/Rows wrapper mutexes, context.WithCancel
 		// goroutine registration, and driver.Value/Rows.Scan boxing.
-		if p.rows == nil && c.tx == nil && c.implicitTx == nil && !c.hasCustomSearchPath && maxRows == 0 && c.srv.connector != nil && ps.streamSel != nil && len(p.cols) > 0 {
+		if p.rows == nil && p.directRows == nil && !c.hasAnyTx() && !c.hasCustomSearchPath && maxRows == 0 && c.srv.connector != nil && ps.streamSel != nil && len(p.cols) > 0 {
 			c.ensureStreamCallbacks()
 			c.streamPortal = p
 			c.streamRows = 0
@@ -1954,6 +2065,81 @@ func (c *connHandler) handleExecute(payload []byte) error {
 				}
 				return c.wc.writeCommandComplete(ps.tag)
 			}
+		}
+		if c.directSess != nil {
+			if p.directRows == nil {
+				var startedImplicit bool
+				if ast := c.sqlPreparedTarget(ps.ast); tdbsql.HasInsertCurrentTimestamp(ast) || c.hasStatementClockDefault(ast) {
+					var err error
+					startedImplicit, err = c.ensureImplicitDMLTx(ast)
+					if err != nil {
+						return c.failExtended(err)
+					}
+				}
+				p.materializeArgs()
+				// Use a portal-scoped context (not the per-Execute ctx) so rows remain
+				// open across PortalSuspended -> Execute resume cycles.
+				rowBase := c.baseDatabaseCtx()
+				rowImplicit := c.inImplicitBatch
+				if rowImplicit {
+					rowBase = c.dbBatchCtx
+				}
+				rowCtx, rowCancel := context.WithCancel(rowBase)
+				c.activeMu.Lock()
+				c.activeCancel = rowCancel
+				c.activeMu.Unlock()
+				c.activeCtx = rowCtx
+				c.activeCtxDB = c.dbCtxName
+				c.activeCtxImplicit = rowImplicit
+				drows, err := c.openDirectPortalRows(rowCtx, ps, p.args)
+				if startedImplicit && implicitStorageUnsupported(err) {
+					c.rollbackStorageAttempt()
+					drows, err = c.openDirectPortalRows(rowCtx, ps, p.args)
+				}
+				if err != nil {
+					rowCancel()
+					return c.failExtended(err)
+				}
+				p.directRows = drows
+				p.rowCancel = rowCancel
+				liveCols := c.resolveColsFromNames(drows.Columns(), c.sqlPreparedTarget(ps.ast), nil, ps.paramOIDs, ps.checkColumnNames)
+				if len(p.cols) == 0 {
+					p.cols = liveCols
+				} else if !colsMatchSignature(p.cols, liveCols) || (ps.checkColumnNames && !colsMatchNames(p.cols, liveCols)) {
+					p.closeRows()
+					return c.failExtended(&PGError{
+						Code:    SQLStateFeatureNotSupported,
+						Message: "cached plan must not change result type",
+					})
+				}
+			} else {
+				c.activeMu.Lock()
+				c.activeCancel = p.rowCancel
+				c.activeMu.Unlock()
+			}
+			fetched, suspended, sqlErr, wireErr := c.streamDirectPortalRows(p, maxRows)
+			if wireErr != nil {
+				p.closeRows()
+				return wireErr
+			}
+			if sqlErr != nil {
+				p.closeRows()
+				return c.failExtended(sqlErr)
+			}
+			if suspended {
+				return c.wc.writePortalSuspended()
+			}
+			closeErr := p.directRows.Close()
+			p.directRows = nil
+			p.closeRows()
+			p.completed = true
+			if closeErr != nil {
+				return c.failExtended(closeErr)
+			}
+			if ps.tagHasCount {
+				return c.wc.writeCommandCompleteCount(ps.tag, int64(fetched))
+			}
+			return c.wc.writeCommandComplete(ps.tag)
 		}
 		if p.rows == nil {
 			// Timestamp-producing INSERT RETURNING participates in the same
@@ -2059,12 +2245,25 @@ func (c *connHandler) handleExecute(payload []byte) error {
 		if err != nil {
 			return c.failExtended(err)
 		}
-		res, err := c.execPrepared(ctx, ps, p.args)
-		if startedImplicit && implicitStorageUnsupported(err) {
-			// Only the storage attempt failed. The same protocol cycle
-			// continues through the fallback and retains its SET changes.
-			c.rollbackStorageAttempt()
+		var rowsAffected int64
+		if c.directSess != nil {
+			rowsAffected, err = c.execDirectPrepared(ctx, ps, p.args)
+			if startedImplicit && implicitStorageUnsupported(err) {
+				c.rollbackStorageAttempt()
+				rowsAffected, err = c.execDirectPrepared(ctx, ps, p.args)
+			}
+		} else {
+			var res stdsql.Result
 			res, err = c.execPrepared(ctx, ps, p.args)
+			if startedImplicit && implicitStorageUnsupported(err) {
+				// Only the storage attempt failed. The same protocol cycle
+				// continues through the fallback and retains its SET changes.
+				c.rollbackStorageAttempt()
+				res, err = c.execPrepared(ctx, ps, p.args)
+			}
+			if err == nil && res != nil {
+				rowsAffected, _ = res.RowsAffected()
+			}
 		}
 		if err != nil {
 			return c.failExtended(err)
@@ -2074,8 +2273,7 @@ func (c *connHandler) handleExecute(payload []byte) error {
 		}
 		p.completed = true
 		if ps.tagHasCount {
-			n, _ := res.RowsAffected()
-			return c.wc.writeCommandCompleteCount(ps.tag, n)
+			return c.wc.writeCommandCompleteCount(ps.tag, rowsAffected)
 		}
 		return c.wc.writeCommandComplete(ps.tag)
 
@@ -2231,7 +2429,7 @@ func (c *connHandler) hasStatementClockDefault(ast tdbsql.Stmt) bool {
 }
 
 func (c *connHandler) ensureImplicitDMLTx(ast tdbsql.Stmt) (bool, error) {
-	if c.tx != nil || c.implicitTx != nil || !isDMLAST(ast) || (c.wc.nextMsgIsSync() && c.isSingleRowAtomicDML(ast)) {
+	if c.hasAnyTx() || !isDMLAST(ast) || (c.wc.nextMsgIsSync() && c.isSingleRowAtomicDML(ast)) {
 		return false, nil
 	}
 	if err := c.ensureImplicitTx(); err != nil {
@@ -2240,7 +2438,7 @@ func (c *connHandler) ensureImplicitDMLTx(ast tdbsql.Stmt) (bool, error) {
 		}
 		return false, err
 	}
-	return c.implicitTx != nil, nil
+	return c.hasImplicitTx(), nil
 }
 
 func implicitStorageUnsupported(err error) bool {
@@ -2248,10 +2446,18 @@ func implicitStorageUnsupported(err error) bool {
 }
 
 func (c *connHandler) ensureImplicitTx() error {
-	if c.tx != nil || c.implicitTx != nil || c.sqlConn == nil {
+	if c.hasAnyTx() || !c.hasSQLConn() {
 		return nil
 	}
 	level := c.defaultIsolation()
+	if c.directSess != nil {
+		if err := c.beginDirectTx(&stdsql.TxOptions{Isolation: level}); err != nil {
+			return err
+		}
+		c.directImplicit = true
+		c.implicitIsolation = level
+		return nil
+	}
 	tx, err := c.beginPGTx(&stdsql.TxOptions{Isolation: level})
 	if err != nil {
 		return err
@@ -2263,8 +2469,8 @@ func (c *connHandler) ensureImplicitTx() error {
 
 func (c *connHandler) commitImplicitTx() error {
 	defer c.releaseImplicitAdvScope()
-	if c.implicitTx == nil {
-		if c.tx == nil {
+	if !c.hasImplicitTx() {
+		if !c.hasExplicitTx() {
 			if len(c.isolation.changes) > 0 {
 				c.finishIsolation(true)
 			}
@@ -2274,9 +2480,15 @@ func (c *connHandler) commitImplicitTx() error {
 		}
 		return nil
 	}
-	tx := c.implicitTx
-	c.implicitTx = nil
-	err := tx.Commit()
+	var err error
+	if c.directImplicit {
+		c.directImplicit = false
+		err = c.directSess.Commit()
+	} else {
+		tx := c.implicitTx
+		c.implicitTx = nil
+		err = tx.Commit()
+	}
 	c.finishIsolation(err == nil)
 	if err != nil {
 		c.restoreLocalSessionAll()
@@ -2289,13 +2501,18 @@ func (c *connHandler) commitImplicitTx() error {
 func (c *connHandler) rollbackImplicitTx() {
 	defer c.releaseImplicitAdvScope()
 	c.rollbackStorageAttempt()
-	if c.tx == nil {
+	if !c.hasExplicitTx() {
 		c.finishIsolation(false)
 		c.restoreLocalSessionAll()
 	}
 }
 
 func (c *connHandler) rollbackStorageAttempt() {
+	if c.directImplicit {
+		c.directImplicit = false
+		_ = c.directSess.Rollback()
+		return
+	}
 	if tx := c.implicitTx; tx != nil {
 		c.implicitTx = nil
 		_ = tx.Rollback()
@@ -2689,7 +2906,7 @@ func (c *connHandler) tryHandleTxnControl(ctx context.Context, s string) (bool, 
 			// PG allows nested BEGIN as a no-op warning.
 			return true, c.wc.writeCommandComplete("BEGIN")
 		}
-		if c.implicitTx != nil {
+		if c.hasImplicitTx() {
 			// Per PG extended-query pipeline semantics, BEGIN after a pipelined
 			// statement before Sync promotes the existing implicit transaction into
 			// an explicit transaction rather than committing it early.
@@ -2700,15 +2917,20 @@ func (c *connHandler) tryHandleTxnControl(ctx context.Context, s string) (bool, 
 				}
 			}
 			txOpts.Isolation = c.implicitIsolation
-			c.tx = c.implicitTx
-			c.implicitTx = nil
+			if c.directImplicit {
+				c.directTx = true
+				c.directImplicit = false
+			} else {
+				c.tx = c.implicitTx
+				c.implicitTx = nil
+			}
 			c.releaseImplicitAdvScope()
 			c.txOpts = cloneTxOptions(txOpts)
 			c.txHasExecutedQuery = true
 			c.txState = 'T'
 			return true, c.wc.writeCommandComplete("BEGIN")
 		}
-		if c.sqlConn == nil {
+		if !c.hasSQLConn() {
 			return true, &PGError{Code: SQLStateInternalError, Message: "no SQL connection"}
 		}
 		// Pass the server/connection-lifetime context to BeginTx (not the per-query ctx,
@@ -2716,12 +2938,10 @@ func (c *connHandler) tryHandleTxnControl(ctx context.Context, s string) (bool, 
 		if txOpts.Isolation == stdsql.LevelDefault {
 			txOpts.Isolation = c.defaultIsolation()
 		}
-		tx, err := c.beginPGTx(txOpts)
-		if err != nil {
+		if err := c.beginActiveExplicitTx(txOpts); err != nil {
 			return true, err
 		}
 		hadXactAdv := c.hasXactAdvisoryLocks()
-		c.tx = tx
 		c.releaseImplicitAdvScope()
 		c.txOpts = cloneTxOptions(txOpts)
 		c.txHasExecutedQuery = hadXactAdv
@@ -2741,7 +2961,7 @@ func (c *connHandler) tryHandleTxnControl(ctx context.Context, s string) (bool, 
 		}
 		var chainOpts *stdsql.TxOptions
 		if chain {
-			chainOpts = c.chainOptions()
+			chainOpts = c.chainOptionsActive()
 		}
 		c.closeAllPortals()
 		c.savepointNames = nil
@@ -2750,23 +2970,18 @@ func (c *connHandler) tryHandleTxnControl(ctx context.Context, s string) (bool, 
 		if c.txState == 'E' {
 			c.txAbortedByDeadlock = false
 			// Per PG spec, COMMIT in a failed transaction rolls back and returns ROLLBACK tag.
-			if c.tx != nil {
-				_ = c.tx.Rollback()
-				c.tx = nil
-			}
+			_ = c.rollbackActiveExplicitTx()
 			c.rollbackImplicitTx()
 			c.finishIsolation(false)
 			if chain {
-				if c.sqlConn == nil {
+				if !c.hasSQLConn() {
 					c.txState = 'I'
 					return true, &PGError{Code: SQLStateInternalError, Message: "no SQL connection"}
 				}
-				newTx, beginErr := c.beginPGTx(chainOpts)
-				if beginErr != nil {
+				if beginErr := c.beginActiveExplicitTx(chainOpts); beginErr != nil {
 					c.txState = 'I'
 					return true, beginErr
 				}
-				c.tx = newTx
 				c.txOpts = cloneTxOptions(chainOpts)
 				c.txState = 'T'
 				return true, c.wc.writeCommandComplete("ROLLBACK")
@@ -2774,15 +2989,14 @@ func (c *connHandler) tryHandleTxnControl(ctx context.Context, s string) (bool, 
 			c.txState = 'I'
 			return true, c.wc.writeCommandComplete("ROLLBACK")
 		}
-		if c.txState == 'I' || c.tx == nil {
+		if c.txState == 'I' || !c.hasExplicitTx() {
 			if err := c.commitImplicitTx(); err != nil {
 				return true, err
 			}
 			return true, c.wc.writeCommandComplete("COMMIT")
 		}
-		commitErr := c.tx.Commit()
+		commitErr := c.commitActiveExplicitTx()
 		c.finishIsolation(commitErr == nil)
-		c.tx = nil
 		if commitErr != nil {
 			c.restoreLocalSessionAll()
 			c.txState = 'I'
@@ -2790,16 +3004,14 @@ func (c *connHandler) tryHandleTxnControl(ctx context.Context, s string) (bool, 
 		}
 		c.restoreLocalSessionOnCommit()
 		if chain {
-			if c.sqlConn == nil {
+			if !c.hasSQLConn() {
 				c.txState = 'I'
 				return true, &PGError{Code: SQLStateInternalError, Message: "no SQL connection"}
 			}
-			newTx, beginErr := c.beginPGTx(chainOpts)
-			if beginErr != nil {
+			if beginErr := c.beginActiveExplicitTx(chainOpts); beginErr != nil {
 				c.txState = 'I'
 				return true, beginErr
 			}
-			c.tx = newTx
 			c.txOpts = cloneTxOptions(chainOpts)
 			c.txState = 'T'
 			return true, c.wc.writeCommandComplete("COMMIT")
@@ -2813,7 +3025,7 @@ func (c *connHandler) tryHandleTxnControl(ctx context.Context, s string) (bool, 
 				if spErr != nil {
 					return true, spErr
 				}
-				if c.tx == nil {
+				if !c.hasExplicitTx() {
 					return true, &PGError{
 						Code:    SQLStateNoActiveSQLTransaction,
 						Message: "ROLLBACK TO SAVEPOINT can only be used in transaction blocks",
@@ -2825,7 +3037,7 @@ func (c *connHandler) tryHandleTxnControl(ctx context.Context, s string) (bool, 
 						Message: "current transaction is aborted due to deadlock, commands ignored until end of transaction block",
 					}
 				}
-				if _, err := c.tx.ExecContext(ctx, s); err != nil {
+				if err := c.execSavepointControlActive(ctx, s); err != nil {
 					return true, err
 				}
 				// Close only portals created after the target savepoint; preserve
@@ -2857,30 +3069,25 @@ func (c *connHandler) tryHandleTxnControl(ctx context.Context, s string) (bool, 
 		}
 		var chainOpts *stdsql.TxOptions
 		if chain {
-			chainOpts = c.chainOptions()
+			chainOpts = c.chainOptionsActive()
 		}
 		c.closeAllPortals()
 		c.savepointNames = nil
 		c.txOpts = nil
 		c.txHasExecutedQuery = false
 		c.txAbortedByDeadlock = false
-		if c.tx != nil {
-			_ = c.tx.Rollback()
-			c.tx = nil
-		}
+		_ = c.rollbackActiveExplicitTx()
 		c.rollbackImplicitTx()
 		c.finishIsolation(false)
 		if chain {
-			if c.sqlConn == nil {
+			if !c.hasSQLConn() {
 				c.txState = 'I'
 				return true, &PGError{Code: SQLStateInternalError, Message: "no SQL connection"}
 			}
-			newTx, beginErr := c.beginPGTx(chainOpts)
-			if beginErr != nil {
+			if beginErr := c.beginActiveExplicitTx(chainOpts); beginErr != nil {
 				c.txState = 'I'
 				return true, beginErr
 			}
-			c.tx = newTx
 			c.txOpts = cloneTxOptions(chainOpts)
 			c.txState = 'T'
 			return true, c.wc.writeCommandComplete("ROLLBACK")
@@ -2902,7 +3109,7 @@ func (c *connHandler) tryHandleTxnControl(ctx context.Context, s string) (bool, 
 		if err != nil {
 			return true, err
 		}
-		return true, c.setCurrentOptions(mergedOpts, "SET")
+		return true, c.setCurrentOptionsActive(mergedOpts, "SET")
 
 	case "SAVEPOINT":
 		if c.txState == 'E' {
@@ -2915,17 +3122,17 @@ func (c *connHandler) tryHandleTxnControl(ctx context.Context, s string) (bool, 
 		if err != nil {
 			return true, err
 		}
-		if c.tx == nil {
+		if !c.hasExplicitTx() {
 			return true, &PGError{
 				Code:    SQLStateNoActiveSQLTransaction,
 				Message: "SAVEPOINT can only be used in transaction blocks",
 			}
 		}
-		if _, err := c.tx.ExecContext(ctx, s); err != nil {
+		if err := c.execSavepointControlActive(ctx, s); err != nil {
 			return true, err
 		}
 		c.txHasExecutedQuery = true
-		c.savepointNames = append(c.savepointNames, spName)
+		c.savepointNames = append(c.savepointNames, strings.Clone(spName))
 		return true, c.wc.writeCommandComplete("SAVEPOINT")
 
 	case "RELEASE":
@@ -2943,13 +3150,13 @@ func (c *connHandler) tryHandleTxnControl(ctx context.Context, s string) (bool, 
 		if err != nil {
 			return true, err
 		}
-		if c.tx == nil {
+		if !c.hasExplicitTx() {
 			return true, &PGError{
 				Code:    SQLStateNoActiveSQLTransaction,
 				Message: "RELEASE SAVEPOINT can only be used in transaction blocks",
 			}
 		}
-		if _, err := c.tx.ExecContext(ctx, s); err != nil {
+		if err := c.execSavepointControlActive(ctx, s); err != nil {
 			return true, err
 		}
 		for i := len(c.savepointNames) - 1; i >= 0; i-- {
@@ -3100,7 +3307,7 @@ func (c *connHandler) tryHandleSession(s string, simpleQuery bool, format int16)
 		if len(fields) >= 2 && strings.EqualFold(fields[1], "CONSTRAINTS") {
 			return false, nil // Forward SET CONSTRAINTS to TreeDB/sql.
 		}
-		if handled, err := c.handleIsolation(rest); handled {
+		if handled, err := c.handleIsolationActive(rest); handled {
 			return true, err
 		}
 		if mode, unsupported := isUnsupportedSetTxnMode(rest); unsupported {
@@ -3108,12 +3315,13 @@ func (c *connHandler) tryHandleSession(s string, simpleQuery bool, format int16)
 		}
 		// Record simple SET [SESSION|LOCAL] key = val / SET key TO val.
 		if key, val, isLocal, ok := parseSetSessionCmd(rest); ok {
-			if key == "search_path" && c.srv.mgr != nil && c.sqlConn != nil {
+			if key == "search_path" && c.srv.mgr != nil && c.hasSQLConn() {
 				c.recordSearchPathSetting(rest, val, isLocal)
 				return false, nil // Forward SET search_path to TreeDB/sql.
 			}
-			key = canonicalPGSessionParamKey(key)
-			inTx := c.tx != nil || c.implicitTx != nil || c.inImplicitBatch
+			key = strings.Clone(canonicalPGSessionParamKey(key))
+			val = strings.Clone(val)
+			inTx := c.hasAnyTx() || c.inImplicitBatch
 			if isLocal {
 				if inTx {
 					c.recordSessionParam(key, val, true)
@@ -3136,7 +3344,7 @@ func (c *connHandler) tryHandleSession(s string, simpleQuery bool, format int16)
 		if len(fields) >= 2 && strings.EqualFold(fields[1], "TABLES") {
 			return false, nil // Forward SHOW TABLES to TreeDB/sql.
 		}
-		if len(fields) >= 2 && strings.EqualFold(normalizeShowParam(fields), "search_path") && c.srv.mgr != nil && c.sqlConn != nil {
+		if len(fields) >= 2 && strings.EqualFold(normalizeShowParam(fields), "search_path") && c.srv.mgr != nil && c.hasSQLConn() {
 			return false, nil // Forward SHOW search_path to TreeDB/sql.
 		}
 		if len(fields) < 2 {
@@ -3162,7 +3370,7 @@ func (c *connHandler) tryHandleSession(s string, simpleQuery bool, format int16)
 		if !hasKeywordBoundary(rest, len(kw)) {
 			return false, nil
 		}
-		if handled, err := c.handleIsolation(rest); handled {
+		if handled, err := c.handleIsolationActive(rest); handled {
 			return true, err
 		}
 		return true, c.wc.writeCommandComplete("RESET")
@@ -3173,7 +3381,7 @@ func (c *connHandler) tryHandleSession(s string, simpleQuery bool, format int16)
 		}
 		fields := strings.Fields(rest)
 		all := len(fields) > 1 && strings.EqualFold(fields[1], "ALL")
-		if all && (c.tx != nil || c.implicitTx != nil) {
+		if all && c.hasAnyTx() {
 			return true, &PGError{Code: SQLStateActiveSQLTransaction, Message: "DISCARD ALL cannot run inside a transaction block"}
 		}
 		for name, ps := range c.stmts {
@@ -3181,7 +3389,7 @@ func (c *connHandler) tryHandleSession(s string, simpleQuery bool, format int16)
 			delete(c.stmts, name)
 		}
 		c.closeAllPortals()
-		if c.srv.mgr != nil && c.sqlConn != nil {
+		if c.srv.mgr != nil && c.hasSQLConn() {
 			if err := c.execSessionSQL("DEALLOCATE ALL"); err != nil {
 				return true, err
 			}
@@ -3202,7 +3410,7 @@ func (c *connHandler) tryHandleSession(s string, simpleQuery bool, format int16)
 				ps.release()
 				delete(c.stmts, name)
 			}
-			if c.srv.mgr != nil && c.sqlConn != nil {
+			if c.srv.mgr != nil && c.hasSQLConn() {
 				if err := c.execSessionSQL("DEALLOCATE ALL"); err != nil {
 					return true, err
 				}
@@ -3214,7 +3422,7 @@ func (c *connHandler) tryHandleSession(s string, simpleQuery bool, format int16)
 			if ps, ok := c.stmts[target]; ok {
 				ps.release()
 				delete(c.stmts, target)
-			} else if c.srv.mgr != nil && c.sqlConn != nil {
+			} else if c.srv.mgr != nil && c.hasSQLConn() {
 				// Not a protocol statement: target the SQL-level PREPARE registry.
 				if err := c.execSessionSQL(rest); err != nil {
 					return true, err
@@ -3226,7 +3434,7 @@ func (c *connHandler) tryHandleSession(s string, simpleQuery bool, format int16)
 	case "SELECT":
 		switch matchSessionSelect(rest) {
 		case "selectpg_backend_pid()":
-			if c.tx != nil {
+			if c.hasExplicitTx() {
 				c.txHasExecutedQuery = true
 			}
 			cols := []colDesc{{Name: "pg_backend_pid", OID: OIDInt4, Format: format}}
@@ -3241,7 +3449,7 @@ func (c *connHandler) tryHandleSession(s string, simpleQuery bool, format int16)
 			return true, c.wc.writeCommandComplete("SELECT 1")
 
 		case "selectversion()":
-			if c.tx != nil {
+			if c.hasExplicitTx() {
 				c.txHasExecutedQuery = true
 			}
 			cols := []colDesc{{Name: "version", OID: OIDText, Format: format}}
@@ -3256,7 +3464,7 @@ func (c *connHandler) tryHandleSession(s string, simpleQuery bool, format int16)
 			return true, c.wc.writeCommandComplete("SELECT 1")
 
 		case "selectcurrent_database()":
-			if c.tx != nil {
+			if c.hasExplicitTx() {
 				c.txHasExecutedQuery = true
 			}
 			dbName := c.params["database"]
@@ -3275,7 +3483,7 @@ func (c *connHandler) tryHandleSession(s string, simpleQuery bool, format int16)
 			return true, c.wc.writeCommandComplete("SELECT 1")
 
 		case "select1":
-			if c.tx != nil {
+			if c.hasExplicitTx() {
 				c.txHasExecutedQuery = true
 			}
 			cols := []colDesc{{Name: "?column?", OID: OIDInt4, Format: format}}
@@ -3295,6 +3503,10 @@ func (c *connHandler) tryHandleSession(s string, simpleQuery bool, format int16)
 
 // execSessionSQL forwards a session command (SQL-level DEALLOCATE) to TreeDB/sql.
 func (c *connHandler) execSessionSQL(s string) error {
+	if c.directSess != nil {
+		_, err := c.execSimpleDirectExec(c.baseDatabaseCtx(), s, nil)
+		return err
+	}
 	_, err := c.execDB(c.baseDatabaseCtx(), s)
 	return err
 }
@@ -3388,7 +3600,7 @@ func (c *connHandler) setSessionParam(name, value string, isLocal, reset bool) (
 		c.hasCustomSearchPath = !reset && !strings.EqualFold(strings.TrimSpace(value), "default") && !strings.EqualFold(strings.TrimSpace(value), "public")
 	}
 	actualKey, prevVal, hadPrev := c.findSessionKey(lower)
-	inTx := c.tx != nil || c.implicitTx != nil || c.inImplicitBatch
+	inTx := c.hasAnyTx() || c.inImplicitBatch
 	if isLocal && !inTx {
 		return value, nil
 	}
@@ -3423,10 +3635,10 @@ func (c *connHandler) lookupSessionParam(param string) (string, bool) {
 		return isolationName(c.defaultIsolation()), true
 	}
 	if strings.EqualFold(param, "transaction_isolation") {
-		return isolationName(c.chainOptions().Isolation), true
+		return isolationName(c.chainOptionsActive().Isolation), true
 	}
 	if strings.EqualFold(param, "transaction_read_only") {
-		if c.tx != nil && c.txOpts != nil && c.txOpts.ReadOnly {
+		if c.hasExplicitTx() && c.txOpts != nil && c.txOpts.ReadOnly {
 			return "on", true
 		}
 		return "off", true
@@ -3460,9 +3672,10 @@ func (c *connHandler) recordSearchPathSetting(rawSQL, val string, isLocal bool) 
 	if rawRHS, ok := rawSetSearchPathRHS(rawSQL); ok {
 		spVal = rawRHS
 	}
+	spVal = strings.Clone(spVal)
 	trimmed := strings.TrimSpace(spVal)
 	isDefault := strings.EqualFold(trimmed, "default")
-	inTx := c.tx != nil || c.implicitTx != nil || c.inImplicitBatch
+	inTx := c.hasAnyTx() || c.inImplicitBatch
 	if isLocal {
 		if inTx {
 			c.recordSessionParam("search_path", spVal, true)
@@ -3552,7 +3765,7 @@ func (c *connHandler) restoreLocalSessionOnCommit() {
 	}
 	c.localSessionUndo = nil
 	c.syncHasCustomSearchPath()
-	if restoreSearchPath && c.tx == nil && c.sqlConn != nil && c.srv.mgr != nil {
+	if restoreSearchPath && !c.hasExplicitTx() && c.hasSQLConn() && c.srv.mgr != nil {
 		target := "DEFAULT"
 		if restoreSearchPathHadPrev {
 			if strings.TrimSpace(restoreSearchPathVal) == "" {
@@ -3561,7 +3774,7 @@ func (c *connHandler) restoreLocalSessionOnCommit() {
 				target = restoreSearchPathVal
 			}
 		}
-		_, _ = c.execDB(c.baseDatabaseCtx(), "SET search_path TO "+target)
+		_ = c.execSessionSQL("SET search_path TO " + target)
 	}
 }
 
@@ -3584,7 +3797,7 @@ func (c *connHandler) restoreLocalSessionAll() {
 	}
 	c.localSessionUndo = nil
 	c.syncHasCustomSearchPath()
-	if restoreSearchPath && c.tx == nil && c.sqlConn != nil && c.srv.mgr != nil {
+	if restoreSearchPath && !c.hasExplicitTx() && c.hasSQLConn() && c.srv.mgr != nil {
 		target := "DEFAULT"
 		if restoreSearchPathHadPrev {
 			if strings.TrimSpace(restoreSearchPathVal) == "" {
@@ -3593,7 +3806,7 @@ func (c *connHandler) restoreLocalSessionAll() {
 				target = restoreSearchPathVal
 			}
 		}
-		_, _ = c.execDB(c.baseDatabaseCtx(), "SET search_path TO "+target)
+		_ = c.execSessionSQL("SET search_path TO " + target)
 	}
 }
 
@@ -3886,7 +4099,16 @@ func classifyStmt(ast tdbsql.Stmt, rawSQL string) (isQuery bool, tag string, has
 // Any other statement (or an unknown name) is returned unchanged.
 func (c *connHandler) sqlPreparedTarget(ast tdbsql.Stmt) tdbsql.Stmt {
 	ex, ok := ast.(*tdbsql.ExecuteStmt)
-	if !ok || c.sqlConn == nil {
+	if !ok {
+		return ast
+	}
+	if c.directSess != nil {
+		if inner, found := c.directSess.PreparedStatementQuery(ex.Name); found {
+			return inner
+		}
+		return ast
+	}
+	if c.sqlConn == nil {
 		return ast
 	}
 	if inner, found := tdbsql.PreparedStatementQuery(c.sqlConn, ex.Name); found {
@@ -3955,6 +4177,8 @@ func schemaOIDMapWith(schema *collections.RowSchema, mapCol func(collections.Row
 type joinScopeEntry struct {
 	table    string
 	alias    string
+	schema   *collections.RowSchema
+	param    bool
 	oids     map[string]uint32
 	populate map[string]bool
 }
@@ -3962,11 +4186,15 @@ type joinScopeEntry struct {
 type selectSchemaScope struct {
 	primaryTable    string
 	primaryAlias    string
+	primarySchema   *collections.RowSchema
+	primaryParam    bool
 	primaryOIDs     map[string]uint32
 	primaryPopulate map[string]bool
 
 	joinTable    string
 	joinAlias    string
+	joinSchema   *collections.RowSchema
+	joinParam    bool
 	joinOIDs     map[string]uint32
 	joinPopulate map[string]bool
 
@@ -3998,7 +4226,13 @@ func (c *connHandler) describeTableFuncCols(tf *tdbsql.TableFunc, alias string, 
 	if tf == nil {
 		return nil
 	}
-	if defs := tdbsql.DescribePGPopulateRecord(c.srv.mgr, c.sqlConn, tf, colAliases); defs != nil {
+	var defs []tdbsql.VirtualCatalogColumn
+	if c.directSess != nil {
+		defs = c.directSess.DescribePGPopulateRecord(tf, colAliases)
+	} else {
+		defs = tdbsql.DescribePGPopulateRecord(c.srv.mgr, c.sqlConn, tf, colAliases)
+	}
+	if defs != nil {
 		cols := make([]colDesc, len(defs))
 		for i, def := range defs {
 			cols[i] = colDesc{Name: def.Name, OID: def.OID, populate: true}
@@ -4054,7 +4288,9 @@ func applyColumnAliases(cols []colDesc, colAliases []string) []colDesc {
 }
 
 func (c *connHandler) buildSelectSchemaScope(s *tdbsql.SelectStmt) *selectSchemaScope {
-	return c.buildSelectSchemaScopeWith(s, schemaOIDMap, nil, nil, nil, nil, false)
+	var scope selectSchemaScope
+	c.populateSelectSchemaScope(&scope, s, false, nil, nil, nil, nil, false)
+	return &scope
 }
 
 func (c *connHandler) buildSelectParamSchemaScope(s *tdbsql.SelectStmt, inheritedCTEs map[string][]colDesc, clientOIDs []uint32) (*selectSchemaScope, map[string][]colDesc) {
@@ -4081,38 +4317,44 @@ func (c *connHandler) buildSelectParamSchemaScope(s *tdbsql.SelectStmt, inherite
 		}
 		ctes = merged
 	}
-	return c.buildSelectSchemaScopeWith(s, schemaParamOIDMap, clientOIDs, ctes, nil, nil, false), ctes
+	var scope selectSchemaScope
+	c.populateSelectSchemaScope(&scope, s, true, clientOIDs, ctes, nil, nil, false)
+	return &scope, ctes
 }
 
-func (c *connHandler) buildSelectSchemaScopeWith(s *tdbsql.SelectStmt, mapSchema func(*collections.RowSchema) map[string]uint32, paramOIDs []uint32, ctes map[string][]colDesc, seenViews map[string]bool, views *populateViewDescription, describeViewFields bool) *selectSchemaScope {
-	lookupOIDs := func(name string, explicitSchema bool) (map[string]uint32, map[string]bool) {
+func (c *connHandler) lookupScopeSource(name string, explicitSchema bool, param bool, ctes map[string][]colDesc, seenViews map[string]bool, views *populateViewDescription, describeViewFields bool) (*collections.RowSchema, map[string]uint32, map[string]bool) {
+	if len(ctes) > 0 {
 		if cols, ok := ctes[name]; ok {
-			return colDescOIDMap(cols)
+			oids, pop := colDescOIDMap(cols)
+			return nil, oids, pop
 		}
-		name = c.resolveDescriptionRelation(name, explicitSchema, seenViews)
-		if m := mapSchema(c.lookupRowSchema(name)); len(m) > 0 {
-			return m, nil
-		}
-		if describeViewFields {
-			if cols, hasPopulate, ok := c.describeViewCols(name, seenViews, views); ok &&
-				(hasPopulate || (views != nil && views.recheck)) {
-				return colDescOIDMap(cols)
-			}
-		}
-		if vcols, ok := tdbsql.VirtualCatalogColumns(context.Background(), c.srv.mgr, name); ok {
-			m := make(map[string]uint32, len(vcols))
-			for _, vc := range vcols {
-				m[vc.Name] = vc.OID
-			}
-			return m, nil
-		}
-		return nil, nil
 	}
-	scope := &selectSchemaScope{
-		primaryTable: s.From.Name,
-		primaryAlias: s.From.Alias,
-		paramOIDs:    paramOIDs,
+	name = c.resolveDescriptionRelation(name, explicitSchema, seenViews)
+	if schema := c.lookupRowSchema(name); schema != nil && len(schema.Columns) > 0 {
+		return schema, nil, nil
 	}
+	if describeViewFields {
+		if cols, hasPopulate, ok := c.describeViewCols(name, seenViews, views); ok &&
+			(hasPopulate || (views != nil && views.recheck)) {
+			oids, pop := colDescOIDMap(cols)
+			return nil, oids, pop
+		}
+	}
+	if vcols, ok := tdbsql.VirtualCatalogColumns(context.Background(), c.srv.mgr, name); ok {
+		m := make(map[string]uint32, len(vcols))
+		for _, vc := range vcols {
+			m[vc.Name] = vc.OID
+		}
+		return nil, m, nil
+	}
+	return nil, nil, nil
+}
+
+func (c *connHandler) populateSelectSchemaScope(scope *selectSchemaScope, s *tdbsql.SelectStmt, param bool, paramOIDs []uint32, ctes map[string][]colDesc, seenViews map[string]bool, views *populateViewDescription, describeViewFields bool) {
+	scope.primaryTable = s.From.Name
+	scope.primaryAlias = s.From.Alias
+	scope.primaryParam = param
+	scope.paramOIDs = paramOIDs
 	if s.From.TableFunc != nil {
 		if scope.primaryTable == "" && scope.primaryAlias == "" {
 			scope.primaryTable = strings.ToLower(s.From.TableFunc.Name)
@@ -4122,7 +4364,7 @@ func (c *connHandler) buildSelectSchemaScopeWith(s *tdbsql.SelectStmt, mapSchema
 		subCols := applyColumnAliases(c.describeSelectASTWithContext(s.From.Subquery, paramOIDs, true, ctes, seenViews, views), s.From.ColumnAliases)
 		scope.primaryOIDs, scope.primaryPopulate = colDescOIDMap(subCols)
 	} else {
-		scope.primaryOIDs, scope.primaryPopulate = lookupOIDs(s.From.Name, s.From.HasExplicitSchema())
+		scope.primarySchema, scope.primaryOIDs, scope.primaryPopulate = c.lookupScopeSource(s.From.Name, s.From.HasExplicitSchema(), param, ctes, seenViews, views, describeViewFields)
 	}
 	if s.Unnest != nil {
 		scope.unnestAlias = s.Unnest.Alias
@@ -4130,6 +4372,7 @@ func (c *connHandler) buildSelectSchemaScopeWith(s *tdbsql.SelectStmt, mapSchema
 	if s.Join != nil {
 		scope.joinTable = s.Join.Table
 		scope.joinAlias = s.Join.Alias
+		scope.joinParam = param
 		if s.Join.TableFunc != nil {
 			if scope.joinTable == "" && scope.joinAlias == "" {
 				scope.joinTable = strings.ToLower(s.Join.TableFunc.Name)
@@ -4139,7 +4382,7 @@ func (c *connHandler) buildSelectSchemaScopeWith(s *tdbsql.SelectStmt, mapSchema
 			subCols := applyColumnAliases(c.describeSelectASTWithContext(s.Join.Subquery, paramOIDs, true, ctes, seenViews, views), s.Join.ColumnAliases)
 			scope.joinOIDs, scope.joinPopulate = colDescOIDMap(subCols)
 		} else {
-			scope.joinOIDs, scope.joinPopulate = lookupOIDs(s.Join.Table, false)
+			scope.joinSchema, scope.joinOIDs, scope.joinPopulate = c.lookupScopeSource(s.Join.Table, false, param, ctes, seenViews, views, describeViewFields)
 		}
 	}
 	for _, ej := range s.ExtraJoins {
@@ -4149,6 +4392,7 @@ func (c *connHandler) buildSelectSchemaScopeWith(s *tdbsql.SelectStmt, mapSchema
 		entry := joinScopeEntry{
 			table: ej.Table,
 			alias: ej.Alias,
+			param: param,
 		}
 		if ej.TableFunc != nil {
 			if entry.table == "" && entry.alias == "" {
@@ -4159,13 +4403,12 @@ func (c *connHandler) buildSelectSchemaScopeWith(s *tdbsql.SelectStmt, mapSchema
 			subCols := applyColumnAliases(c.describeSelectASTWithContext(ej.Subquery, paramOIDs, true, ctes, seenViews, views), ej.ColumnAliases)
 			entry.oids, entry.populate = colDescOIDMap(subCols)
 		} else {
-			entry.oids, entry.populate = lookupOIDs(ej.Table, false)
+			entry.schema, entry.oids, entry.populate = c.lookupScopeSource(ej.Table, false, param, ctes, seenViews, views, describeViewFields)
 		}
-		if len(entry.oids) > 0 {
+		if entry.schema != nil || len(entry.oids) > 0 {
 			scope.extraJoins = append(scope.extraJoins, entry)
 		}
 	}
-	return scope
 }
 
 func (s *selectSchemaScope) isForeignPrefix(name string) bool {
@@ -4186,6 +4429,31 @@ func (s *selectSchemaScope) lookupIdentOID(id *tdbsql.IdentExpr) uint32 {
 	return oid
 }
 
+func lookupIdentInSource(id *tdbsql.IdentExpr, schema *collections.RowSchema, param bool, oids map[string]uint32, first int, populated map[string]bool) (uint32, string) {
+	var raw string
+	if len(id.Parts) == first+1 {
+		raw = id.Parts[first]
+	} else {
+		raw = strings.Join(id.Parts[first:], ".")
+	}
+	if schema != nil {
+		if oid, ok := lookupSchemaOID(schema, raw, param); ok {
+			return oid, ""
+		}
+		return 0, ""
+	}
+	if len(populated) == 0 || (oids[raw] != 0 && !populated[raw]) {
+		return oids[raw], ""
+	}
+	if len(id.Parts) == first+1 {
+		name := id.PostgresPart(first)
+		if populated[name] {
+			return oids[name], name
+		}
+	}
+	return 0, ""
+}
+
 // lookupIdent returns the declared output name for populate-record fields.
 func (s *selectSchemaScope) lookupIdent(id *tdbsql.IdentExpr) (uint32, string) {
 	if s == nil || id == nil || len(id.Parts) == 0 {
@@ -4193,37 +4461,27 @@ func (s *selectSchemaScope) lookupIdent(id *tdbsql.IdentExpr) (uint32, string) {
 	}
 	// Match memTable.resolveIdent. An ordinary field keeps its exact spelling
 	// even when another output column came from a populated record.
-	lookup := func(oids map[string]uint32, first int, populated map[string]bool) (uint32, string) {
-		raw := strings.Join(id.Parts[first:], ".")
-		if len(populated) == 0 || (oids[raw] != 0 && !populated[raw]) {
-			return oids[raw], ""
-		}
-		if len(id.Parts) == first+1 {
-			name := id.PostgresPart(first)
-			if populated[name] {
-				return oids[name], name
-			}
-		}
-		return 0, ""
-	}
 	if len(id.Parts) == 1 {
 		col := id.Parts[0]
 		if s.unnestAlias != "" && col == s.unnestAlias {
 			return 0, ""
 		}
 		if s.joinAlias != "" && (col == s.joinAlias || (s.joinPopulate[id.PostgresPart(0)] && id.PostgresPart(0) == s.joinAlias)) {
-			if oid, name := lookup(s.joinOIDs, 0, s.joinPopulate); oid != 0 {
+			if oid, name := lookupIdentInSource(id, s.joinSchema, s.joinParam, s.joinOIDs, 0, s.joinPopulate); oid != 0 {
 				return oid, name
 			}
 		}
-		if oid, name := lookup(s.primaryOIDs, 0, s.primaryPopulate); oid != 0 {
+		if oid, name := lookupIdentInSource(id, s.primarySchema, s.primaryParam, s.primaryOIDs, 0, s.primaryPopulate); oid != 0 {
 			return oid, name
 		}
-		if oid, name := lookup(s.joinOIDs, 0, s.joinPopulate); oid != 0 {
-			return oid, name
+		if s.joinSchema != nil || len(s.joinOIDs) > 0 {
+			if oid, name := lookupIdentInSource(id, s.joinSchema, s.joinParam, s.joinOIDs, 0, s.joinPopulate); oid != 0 {
+				return oid, name
+			}
 		}
-		for _, ej := range s.extraJoins {
-			if oid, name := lookup(ej.oids, 0, ej.populate); oid != 0 {
+		for i := range s.extraJoins {
+			ej := &s.extraJoins[i]
+			if oid, name := lookupIdentInSource(id, ej.schema, ej.param, ej.oids, 0, ej.populate); oid != 0 {
 				return oid, name
 			}
 		}
@@ -4238,21 +4496,29 @@ func (s *selectSchemaScope) lookupIdent(id *tdbsql.IdentExpr) (uint32, string) {
 	}
 	if (len(s.joinPopulate) > 0 && matchesPrefix(s.joinTable, s.joinAlias, s.joinPopulate)) ||
 		(len(s.joinPopulate) == 0 && s.isForeignPrefix(id.Parts[0])) {
-		return lookup(s.joinOIDs, 1, s.joinPopulate)
+		return lookupIdentInSource(id, s.joinSchema, s.joinParam, s.joinOIDs, 1, s.joinPopulate)
 	}
-	for _, ej := range s.extraJoins {
+	for i := range s.extraJoins {
+		ej := &s.extraJoins[i]
 		if matchesPrefix(ej.table, ej.alias, ej.populate) {
-			return lookup(ej.oids, 1, ej.populate)
+			return lookupIdentInSource(id, ej.schema, ej.param, ej.oids, 1, ej.populate)
 		}
 	}
 	if s.unnestAlias != "" && id.Parts[0] == s.unnestAlias {
 		return 0, ""
 	}
 	if matchesPrefix(s.primaryTable, s.primaryAlias, s.primaryPopulate) {
-		return lookup(s.primaryOIDs, 1, s.primaryPopulate)
+		return lookupIdentInSource(id, s.primarySchema, s.primaryParam, s.primaryOIDs, 1, s.primaryPopulate)
 	}
-	if !s.primaryPopulate[id.Path()] {
-		return s.primaryOIDs[id.Path()], ""
+	path := id.Path()
+	if s.primarySchema != nil {
+		if oid, ok := lookupSchemaOID(s.primarySchema, path, s.primaryParam); ok {
+			return oid, ""
+		}
+		return 0, ""
+	}
+	if !s.primaryPopulate[path] {
+		return s.primaryOIDs[path], ""
 	}
 	return 0, ""
 }
@@ -4328,7 +4594,15 @@ func (c *connHandler) resolveDescriptionRelation(name string, explicitSchema boo
 	if !c.searchPathTouched || explicitSchema || len(seenViews) != 0 {
 		return name
 	}
-	resolved, found := tdbsql.ResolveSessionRelation(context.Background(), c.srv.mgr, c.sqlConn, name)
+	var (
+		resolved string
+		found    bool
+	)
+	if c.directSess != nil {
+		resolved, found = c.directSess.ResolveSessionRelation(context.Background(), name)
+	} else {
+		resolved, found = tdbsql.ResolveSessionRelation(context.Background(), c.srv.mgr, c.sqlConn, name)
+	}
 	if !found {
 		return ""
 	}
@@ -4339,7 +4613,16 @@ func (c *connHandler) describeViewCols(name string, seenViews map[string]bool, v
 	if name == "" || c.srv.mgr == nil || seenViews[name] {
 		return nil, false, false
 	}
-	viewSel, ok, err := tdbsql.LookupSessionViewSelect(context.Background(), c.srv.mgr, c.sqlConn, name)
+	var (
+		viewSel *tdbsql.SelectStmt
+		ok      bool
+		err     error
+	)
+	if c.directSess != nil {
+		viewSel, ok, err = c.directSess.LookupSessionViewSelect(context.Background(), name)
+	} else {
+		viewSel, ok, err = tdbsql.LookupSessionViewSelect(context.Background(), c.srv.mgr, c.sqlConn, name)
+	}
 	if err != nil || !ok || viewSel == nil {
 		return nil, false, false
 	}
@@ -4431,27 +4714,31 @@ func (c *connHandler) appendExtendedJoinAndUnnestStarCols(cols []colDesc, s *tdb
 }
 
 func (c *connHandler) describeSelectASTWithContext(ast tdbsql.Stmt, paramOIDs []uint32, inExtended bool, ctes map[string][]colDesc, seenViews map[string]bool, views *populateViewDescription) []colDesc {
+	return c.describeSelectASTInto(nil, ast, paramOIDs, inExtended, ctes, seenViews, views)
+}
+
+func (c *connHandler) describeSelectASTInto(dst []colDesc, ast tdbsql.Stmt, paramOIDs []uint32, inExtended bool, ctes map[string][]colDesc, seenViews map[string]bool, views *populateViewDescription) []colDesc {
 	switch s := ast.(type) {
 	case *tdbsql.ExplainDMLStmt:
-		return []colDesc{{Name: "QUERY PLAN", OID: OIDText}}
+		return append(dst, colDesc{Name: "QUERY PLAN", OID: OIDText})
 	case *tdbsql.ShowTablesStmt:
-		return []colDesc{
-			{Name: "name", OID: OIDText},
-			{Name: "engine", OID: OIDText},
-			{Name: "primary_layout", OID: OIDText},
-			{Name: "document_format", OID: OIDText},
-			{Name: "has_column_sidecars", OID: OIDBool},
-			{Name: "index_count", OID: OIDInt8},
-		}
+		return append(dst,
+			colDesc{Name: "name", OID: OIDText},
+			colDesc{Name: "engine", OID: OIDText},
+			colDesc{Name: "primary_layout", OID: OIDText},
+			colDesc{Name: "document_format", OID: OIDText},
+			colDesc{Name: "has_column_sidecars", OID: OIDBool},
+			colDesc{Name: "index_count", OID: OIDInt8},
+		)
 	case *tdbsql.SelectStmt:
 		if s.Explain {
-			return []colDesc{
-				{Name: "engine", OID: OIDText},
-				{Name: "route", OID: OIDText},
-				{Name: "selected_indexes", OID: OIDText},
-				{Name: "pushed_predicates", OID: OIDText},
-				{Name: "notes", OID: OIDText},
-			}
+			return append(dst,
+				colDesc{Name: "engine", OID: OIDText},
+				colDesc{Name: "route", OID: OIDText},
+				colDesc{Name: "selected_indexes", OID: OIDText},
+				colDesc{Name: "pushed_predicates", OID: OIDText},
+				colDesc{Name: "notes", OID: OIDText},
+			)
 		}
 		if len(s.With) > 0 {
 			nextCTEs := make(map[string][]colDesc, len(ctes)+len(s.With))
@@ -4482,19 +4769,24 @@ func (c *connHandler) describeSelectASTWithContext(ast tdbsql.Stmt, paramOIDs []
 				break
 			}
 		}
-		scope := c.buildSelectSchemaScopeWith(s, schemaOIDMap, paramOIDs, ctes, seenViews, views, describeViewFields)
-		scope.paramOIDs = paramOIDs
+		var scope selectSchemaScope
+		c.populateSelectSchemaScope(&scope, s, false, paramOIDs, ctes, seenViews, views, describeViewFields)
 		extended := inExtended || s.HasExtended || len(s.With) > 0 || s.From.Subquery != nil || s.From.TableFunc != nil || (s.Join != nil && (s.Join.Subquery != nil || s.Join.TableFunc != nil))
-		if !extended {
+		if !extended && scope.primarySchema == nil {
 			if _, ok := tdbsql.VirtualCatalogColumns(context.Background(), c.srv.mgr, s.From.Name); ok {
 				extended = true
-			} else if s.Join != nil {
+			} else if s.Join != nil && scope.joinSchema == nil {
 				if _, ok := tdbsql.VirtualCatalogColumns(context.Background(), c.srv.mgr, s.Join.Table); ok {
 					extended = true
 				}
 			}
 		}
-		cols := make([]colDesc, 0, len(s.Select))
+		var cols []colDesc
+		if cap(dst) >= len(s.Select) {
+			cols = dst[:0]
+		} else {
+			cols = make([]colDesc, 0, len(s.Select))
+		}
 		for i, item := range s.Select {
 			if item.Star {
 				id, _ := item.Expr.(*tdbsql.IdentExpr)
@@ -4605,7 +4897,7 @@ func (c *connHandler) describeSelectASTWithContext(ast tdbsql.Stmt, paramOIDs []
 					name = declaredName
 				}
 			} else {
-				oid = inferExprOID(item.Expr, scope)
+				oid = inferExprOID(item.Expr, &scope)
 			}
 			if name == "" {
 				name = inferExprName(item.Expr, i)
@@ -4617,11 +4909,11 @@ func (c *connHandler) describeSelectASTWithContext(ast tdbsql.Stmt, paramOIDs []
 		}
 		return cols
 	case *tdbsql.InsertStmt:
-		return c.describeReturningAST(s.Table, s.Returning, paramOIDs)
+		return c.describeReturningASTInto(dst, s.Table, s.Returning, paramOIDs)
 	case *tdbsql.UpdateStmt:
-		return c.describeReturningAST(s.Table, s.Returning, paramOIDs)
+		return c.describeReturningASTInto(dst, s.Table, s.Returning, paramOIDs)
 	case *tdbsql.DeleteStmt:
-		return c.describeReturningAST(s.Table, s.Returning, paramOIDs)
+		return c.describeReturningASTInto(dst, s.Table, s.Returning, paramOIDs)
 	default:
 		return nil
 	}
@@ -4658,14 +4950,19 @@ func (c *connHandler) lookupTypedStorageLayout(table string) (collections.TypedS
 }
 
 func (c *connHandler) describeReturningAST(table string, items []tdbsql.SelectItem, paramOIDs []uint32) []colDesc {
+	return c.describeReturningASTInto(nil, table, items, paramOIDs)
+}
+
+func (c *connHandler) describeReturningASTInto(dst []colDesc, table string, items []tdbsql.SelectItem, paramOIDs []uint32) []colDesc {
 	if len(items) == 0 {
 		return nil
 	}
 	schema := c.lookupRowSchema(table)
-	primaryOIDs := schemaOIDMap(schema)
+	var primaryOIDs map[string]uint32
 	var typedLayout collections.TypedStorageLayout
 	hasTypedLayout := false
 	if schema == nil || len(schema.Columns) == 0 {
+		schema = nil
 		if layout, ok := c.lookupTypedStorageLayout(table); ok {
 			typedLayout = layout
 			hasTypedLayout = true
@@ -4675,17 +4972,23 @@ func (c *connHandler) describeReturningAST(table string, items []tdbsql.SelectIt
 			}
 		}
 	}
-	scope := &selectSchemaScope{
-		primaryTable: table,
-		primaryOIDs:  primaryOIDs,
-		paramOIDs:    paramOIDs,
+	scope := selectSchemaScope{
+		primaryTable:  table,
+		primarySchema: schema,
+		primaryOIDs:   primaryOIDs,
+		paramOIDs:     paramOIDs,
 	}
-	cols := make([]colDesc, 0, len(items))
+	var cols []colDesc
+	if cap(dst) >= len(items) {
+		cols = dst[:0]
+	} else {
+		cols = make([]colDesc, 0, len(items))
+	}
 	for i, item := range items {
 		if item.Star {
-			if schema != nil && len(schema.Columns) > 0 {
+			if schema != nil {
 				for _, sc := range schema.Columns {
-					oid := scope.primaryOIDs[sc.Name]
+					oid := rowColDefToOID(sc)
 					if oid == 0 {
 						oid = OIDText
 					}
@@ -4708,7 +5011,12 @@ func (c *connHandler) describeReturningAST(table string, items []tdbsql.SelectIt
 			continue
 		}
 		name := item.Alias
-		oid := inferExprOID(item.Expr, scope)
+		var oid uint32
+		if id, ok := item.Expr.(*tdbsql.IdentExpr); ok {
+			oid = scope.lookupIdentOID(id)
+		} else {
+			oid = inferExprOID(item.Expr, &scope)
+		}
 		if name == "" {
 			name = inferExprName(item.Expr, i)
 		}
@@ -5097,16 +5405,33 @@ func (c *connHandler) inferParamOIDsWithClient(ast tdbsql.Stmt, clientOIDs []uin
 	case *tdbsql.SelectStmt:
 		c.collectSelectParamOIDsWithCTEs(s, oids, nil, clientOIDs)
 	case *tdbsql.DeleteStmt:
-		schemaOIDs := c.lookupTableParamOIDMap(s.Table)
-		scope := &selectSchemaScope{primaryTable: s.Table, primaryOIDs: schemaOIDs, paramOIDs: clientOIDs}
+		schema := c.lookupRowSchema(s.Table)
+		var schemaOIDs map[string]uint32
+		if schema == nil || len(schema.Columns) == 0 {
+			schema = nil
+			schemaOIDs = c.lookupTableParamOIDMap(s.Table)
+		}
+		scope := &selectSchemaScope{primaryTable: s.Table, primarySchema: schema, primaryParam: true, primaryOIDs: schemaOIDs, paramOIDs: clientOIDs}
 		collectExprParamOIDs(s.Where, scope, oids)
 		collectReturningParamOIDs(s.Returning, scope, oids)
 	case *tdbsql.UpdateStmt:
-		schemaOIDs := c.lookupTableParamOIDMap(s.Table)
-		scope := &selectSchemaScope{primaryTable: s.Table, primaryOIDs: schemaOIDs, paramOIDs: clientOIDs}
+		schema := c.lookupRowSchema(s.Table)
+		var schemaOIDs map[string]uint32
+		if schema == nil || len(schema.Columns) == 0 {
+			schema = nil
+			schemaOIDs = c.lookupTableParamOIDMap(s.Table)
+		}
+		scope := &selectSchemaScope{primaryTable: s.Table, primarySchema: schema, primaryParam: true, primaryOIDs: schemaOIDs, paramOIDs: clientOIDs}
 		for _, a := range s.Assignments {
 			if pe, ok := a.Value.(*tdbsql.ParamExpr); ok && pe.Index >= 0 && pe.Index < len(oids) {
-				if oid, found := schemaOIDs[a.Column]; found && !isClientParamOID(scope, pe.Index) {
+				var oid uint32
+				var found bool
+				if schema != nil {
+					oid, found = lookupSchemaOID(schema, a.Column, true)
+				} else {
+					oid, found = schemaOIDs[a.Column]
+				}
+				if found && !isClientParamOID(scope, pe.Index) {
 					oids[pe.Index] = oid
 				}
 			} else {
@@ -5119,19 +5444,20 @@ func (c *connHandler) inferParamOIDsWithClient(ast tdbsql.Stmt, clientOIDs []uin
 		if s.Select != nil {
 			c.collectSelectParamOIDsWithCTEs(s.Select, oids, nil, clientOIDs)
 		}
-		scope := &selectSchemaScope{primaryTable: s.Table, paramOIDs: clientOIDs}
+		scope := &selectSchemaScope{primaryTable: s.Table, primaryParam: true, paramOIDs: clientOIDs}
+		var schema *collections.RowSchema
 		var schemaOIDs map[string]uint32
 		if s.Table != "" {
-			if col, err := c.srv.mgr.OpenCollection(s.Table); err == nil {
-				meta := col.Meta()
-				schemaOIDs = schemaParamOIDMap(meta.Options.RowSchema)
-				if schemaOIDs == nil {
+			if meta, ok := c.lookupCollectionMeta(s.Table); ok {
+				if meta.Options.RowSchema != nil && len(meta.Options.RowSchema.Columns) > 0 {
+					schema = meta.Options.RowSchema
+				} else {
 					schemaOIDs = c.lookupTableParamOIDMap(s.Table)
 				}
-				if schemaOIDs != nil {
+				if schema != nil || schemaOIDs != nil {
 					cols := s.Columns
 					if len(cols) == 0 {
-						cols = tdbsql.DeclaredSchemaColumns(meta)
+						cols = tdbsql.DeclaredSchemaColumns(*meta)
 					}
 					for _, row := range s.Rows {
 						for ci, expr := range row {
@@ -5139,7 +5465,14 @@ func (c *connHandler) inferParamOIDsWithClient(ast tdbsql.Stmt, clientOIDs []uin
 								break
 							}
 							if pe, ok := expr.(*tdbsql.ParamExpr); ok && pe.Index >= 0 && pe.Index < len(oids) {
-								if oid, found := schemaOIDs[cols[ci]]; found && !isClientParamOID(scope, pe.Index) {
+								var oid uint32
+								var found bool
+								if schema != nil {
+									oid, found = lookupSchemaOID(schema, cols[ci], true)
+								} else {
+									oid, found = schemaOIDs[cols[ci]]
+								}
+								if found && !isClientParamOID(scope, pe.Index) {
 									oids[pe.Index] = oid
 								}
 							}
@@ -5148,6 +5481,7 @@ func (c *connHandler) inferParamOIDsWithClient(ast tdbsql.Stmt, clientOIDs []uin
 				}
 			}
 		}
+		scope.primarySchema = schema
 		scope.primaryOIDs = schemaOIDs
 		for _, row := range s.Rows {
 			for _, expr := range row {

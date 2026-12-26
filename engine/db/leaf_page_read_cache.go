@@ -2397,6 +2397,14 @@ func (c *leafPageReadCache) hasRetainedBacking() bool {
 }
 
 func (c *leafPageReadCache) clearAndReleaseBacking() uint64 {
+	return c.clearAndReleaseBackingWithMode(false)
+}
+
+func (c *leafPageReadCache) clearAndReleaseBackingNonBlocking() uint64 {
+	return c.clearAndReleaseBackingWithMode(true)
+}
+
+func (c *leafPageReadCache) clearAndReleaseBackingWithMode(skipBusy bool) uint64 {
 	if c == nil || c.capacity <= 0 || c.bucketCount <= 0 || !c.hasRetainedBacking() {
 		return 0
 	}
@@ -2422,7 +2430,13 @@ func (c *leafPageReadCache) clearAndReleaseBacking() uint64 {
 			bucket.mu.Lock()
 			for i := start; i < end; i++ {
 				slot := &tbl.slots[i]
-				slot.mu.Lock()
+				if skipBusy {
+					if !slot.mu.TryLock() {
+						continue
+					}
+				} else {
+					slot.mu.Lock()
+				}
 				slot.keyFP.Store(0)
 				if slot.valid {
 					slot.valid = false
@@ -2552,7 +2566,9 @@ func (db *DB) PurgeReadCaches() {
 	if db == nil || db.closing.Load() {
 		return
 	}
-	db.clearLeafPageReadCacheBacking()
+	if db.leafPageReadCache != nil {
+		db.leafPageReadCache.clearAndReleaseBackingNonBlocking()
+	}
 	db.mu.RLock()
 	vm := db.valueLogManager
 	db.mu.RUnlock()

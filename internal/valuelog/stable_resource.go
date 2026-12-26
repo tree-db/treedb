@@ -1112,6 +1112,7 @@ func (m *Manager) detachSegmentLocked(file *File) {
 	if file.IsZombie.Load() {
 		m.retiredCount--
 	}
+	file.detachReadCacheTracking()
 	delete(m.files, file.ID)
 	m.noteSealedMmapDetachedLocked(file)
 	file.producerDetached.Store(true)

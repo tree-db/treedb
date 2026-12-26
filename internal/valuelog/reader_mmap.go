@@ -1019,6 +1019,9 @@ func (f *File) readViaMmapView(ptr page.ValuePtr, verifyCRC bool) ([]byte, error
 				f.setCacheRawLocked(owned, false)
 			}
 			f.cacheStart.Store(start)
+			if k > 0 {
+				f.markReadCacheDirty()
+			}
 			f.cacheMu.Unlock()
 			prefixStored = true
 		}
@@ -1056,6 +1059,9 @@ func (f *File) readViaMmapView(ptr page.ValuePtr, verifyCRC bool) ([]byte, error
 		f.cacheOffs = offsets
 		f.setCacheRawLocked(nil, false)
 		f.cacheStart.Store(start)
+		if k > 0 {
+			f.markReadCacheDirty()
+		}
 		f.cacheMu.Unlock()
 	}
 
@@ -1486,6 +1492,9 @@ func (f *File) readViaMmapAppend(ptr page.ValuePtr, verifyCRC bool, dst []byte) 
 		f.cacheOffs = offsets
 		f.setCacheRawLocked(nil, false)
 		f.cacheStart.Store(start)
+		if k > 0 {
+			f.markReadCacheDirty()
+		}
 		f.cacheMu.Unlock()
 
 		var err error
@@ -1588,6 +1597,9 @@ func (f *File) readViaMmapAppend(ptr page.ValuePtr, verifyCRC bool, dst []byte) 
 		f.cacheOffs = offsets
 		f.setCacheRawLocked(nil, false)
 		f.cacheStart.Store(start)
+		if k > 0 {
+			f.markReadCacheDirty()
+		}
 		f.cacheMu.Unlock()
 		dst, err = f.appendMaybeDecodeLeafLogPayload(dst[:oldLen], dst[oldLen:oldLen+int(rawLen)])
 		if err != nil {
@@ -1626,6 +1638,9 @@ func (f *File) readViaMmapAppend(ptr page.ValuePtr, verifyCRC bool, dst []byte) 
 	f.cacheOffs = offsets
 	f.setCacheRawLocked(nil, false)
 	f.cacheStart.Store(start)
+	if k > 0 {
+		f.markReadCacheDirty()
+	}
 	f.cacheMu.Unlock()
 
 	dst, err = appendDecodedTemplatePayload(dst, raw[valStart:valEnd], f.templateLookup, f.templateDefCache, f.templateDecodeOpts)

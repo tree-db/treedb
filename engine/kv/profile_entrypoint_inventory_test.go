@@ -26,11 +26,11 @@ func TestDurabilityProfilePublicEntrypointInventory(t *testing.T) {
 		"CompactStorageLeafPageLogOwnerClassification", "CompactStoragePlan", "CurrentCommandWALTicket", "DeferredVectorBuildMaintenance", "Delete",
 		"DeleteRange", "DeleteSync", "Dir", "DurabilityMode", "EndNativeJournalCompletion", "EstimateMVCCWriteWork", "FragmentationReport", "Get",
 		"GetAppend", "GetMany", "GetManyParallelPlan", "GetManyView", "GetUnsafe",
-		"GetVersioned", "GetVersionedAppend", "Has", "HasMany", "HasPrefixes",
+		"GetVersioned", "GetVersionedAppend", "Has", "HasMany", "HasPrefixes", "HasRetainedReadCaches",
 		"InitConditionalTxn", "InitConditionalTxnWithSnapshot", "Iterator", "KickBackgroundStorageCompaction", "LeafGenerationGC",
 		"LeafGenerationPack", "LeafGenerationPackFromPlan", "LeafGenerationPackRunOnce",
 		"LeafGenerationPlan", "MVCCWriteWorkLimit", "MaintenancePhase", "NewBatch", "NewBatchWithSize",
-		"NativeCommandWALCompletionBytes", "NativeSemanticBackend", "NewConditionalTxn", "NewConditionalTxnWithSnapshot", "NewMVCCAdmission", "NewMVCCWriteWorkEstimator", "PreflightMVCCPrune", "PrepareMVCCPrune", "PrepareNativeCommandWAL", "Print", "ResolvedProfile",
+		"NativeCommandWALCompletionBytes", "NativeSemanticBackend", "NewConditionalTxn", "NewConditionalTxnWithSnapshot", "NewMVCCAdmission", "NewMVCCWriteWorkEstimator", "PreflightMVCCPrune", "PrepareMVCCPrune", "PrepareNativeCommandWAL", "Print", "PurgeReadCaches", "ResolvedProfile",
 		"ReverseIterator", "RunBackgroundStorageCompactionOnce", "SeekGE", "SeekGEVersionRange", "Set", "SetMaintenancePhase", "SetPointWithMVCCInput", "SetNativeSemanticPublication", "SetSync", "Stats", "SubmitLogicalMVCC", "SupportsLogicalMVCC", "SupportsLogicalMVCCStaging", "SupportsMVCCReadCut", "SyncNativeCommandWALPrefix", "SystemMetadataAudit", "SystemMetadataGC",
 		"TryBeginNativeJournalCompletion", "Update", "UpdateSync", "VacuumIndexOnline", "VacuumIndexOnlineIfNeeded", "VacuumOnlineStats", "ValueLogGC", "ValueLogRewriteOnline",
 	}
@@ -94,6 +94,11 @@ func TestDurabilityProfilePublicEntrypointInventory(t *testing.T) {
 		profileInventoryRequireBody(t, nativeBodies, "(*DB)."+name, "cached.COWMode()")
 	}
 	readCutBodies := profileInventoryFunctionBodies(t, filepath.Join(treeDBDir, "mvcc_read_cut.go"))
+	readCachePurgeBodies := profileInventoryFunctionBodies(t, filepath.Join(treeDBDir, "read_cache_purge.go"))
+	for _, name := range []string{"HasRetainedReadCaches", "PurgeReadCaches"} {
+		profileInventoryRequireBody(t, readCachePurgeBodies, "(*DB)."+name, "!db.lifecycleMu.TryRLock()")
+		profileInventoryRequireBody(t, readCachePurgeBodies, "(*DB)."+name, "defer db.lifecycleMu.RUnlock()")
+	}
 	for _, name := range []string{"SupportsMVCCReadCut", "AcquireMVCCReadCut", "PreflightMVCCPrune"} {
 		profileInventoryRequireBody(t, readCutBodies, "(*DB)."+name, "db.captureReadOwners()")
 		if name != "PreflightMVCCPrune" {

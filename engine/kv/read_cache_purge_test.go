@@ -902,6 +902,21 @@ func TestPurgeReadCaches_ValueLogOffsetZeroPrefixAndDecodeScratch(t *testing.T) 
 	}); allocs != 0 {
 		t.Fatalf("expected 0 allocs on empty valuelog ClearGroupedFrameCache/HasRetainedReadCaches, got %v", allocs)
 	}
+
+	// Verify dirty-file bookkeeping drops back to O(1) empty when a dirty segment
+	// is removed without an explicit ClearGroupedFrameCache call.
+	if _, err := mgr.ReadAppend(compPtrs[0], nil); err != nil {
+		t.Fatalf("ReadAppend(compressed re-warm): %v", err)
+	}
+	if !mgr.HasRetainedReadCaches() {
+		t.Fatal("expected HasRetainedReadCaches() == true after re-warming segment 2")
+	}
+	if err := mgr.RemoveSegment(fileID2); err != nil {
+		t.Fatalf("RemoveSegment(2): %v", err)
+	}
+	if mgr.HasRetainedReadCaches() {
+		t.Fatal("expected HasRetainedReadCaches() == false after removing only dirty segment")
+	}
 }
 
 func TestPurgeReadCaches_BackendReadCacheHooksLifecycle(t *testing.T) {

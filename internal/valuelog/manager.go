@@ -276,6 +276,9 @@ type File struct {
 	// legacyMappingV6 packs into the 7-byte alignment hole after deleteCompleted
 	// so sealedRewriteDecision (8B, 8B-aligned) adds 0 bytes to File (3128B).
 	legacyMappingV6 bool
+	// readCacheState packs into the remaining 4B-aligned slot of the same
+	// alignment hole so File keeps its exact 3128B layout.
+	readCacheState atomic.Uint32
 
 	// mmapData holds the current read-only mapping. Readers load it without locks.
 	mmapData         atomic.Value // stores []byte (may be nil slice)
@@ -922,6 +925,9 @@ func (f *File) setCacheRawLocked(raw []byte, pooled bool) {
 	}
 	f.cacheRaw = raw
 	f.cacheRawPooled = pooled
+	if raw != nil {
+		f.markReadCacheDirty()
+	}
 }
 
 const (
@@ -1064,6 +1070,9 @@ func (f *File) stashDecodeScratchLocked(buf []byte) {
 	if delta < 0 {
 		releaseFileDecodeScratchGlobal(-delta)
 	}
+	if f.decodeScratch != nil || len(f.decodeScratchSpare) > 0 {
+		f.markReadCacheDirty()
+	}
 	for i := 0; i < evictedCount; i++ {
 		putDecodeScratch(evicted[i])
 	}
@@ -1201,6 +1210,7 @@ func (f *File) resetGroupedFrameCacheLocked() {
 		return
 	}
 	f.groupedFrameCache.Store(newGroupedFrameCache(f, f.groupedFrameCacheEntries, f.groupedFrameCacheMaxRaw, f.groupedFrameCacheMaxBytes, f.groupedFrameCacheBudget))
+	f.markReadCacheDirty()
 }
 
 func (f *File) resetGroupedFrameCacheIfPresentLocked() {
@@ -1275,6 +1285,7 @@ func (f *File) ensureGroupedFrameCache() *groupedFrameCache {
 	if cache == nil && !f.closed.Load() {
 		cache = newGroupedFrameCache(f, f.groupedFrameCacheEntries, f.groupedFrameCacheMaxRaw, f.groupedFrameCacheMaxBytes, f.groupedFrameCacheBudget)
 		f.groupedFrameCache.Store(cache)
+		f.markReadCacheDirty()
 	}
 	f.groupedMu.Unlock()
 	return cache
@@ -1454,8 +1465,67 @@ func (f *File) groupedFrameCacheAllowsRaw(rawLen int) bool {
 	return maxBytes <= 0 || int64(rawLen) <= maxBytes
 }
 
-func (f *File) hasRetainedReadCaches() bool {
+const (
+	fileReadCacheDirtyBit    uint32 = 1 << 0
+	fileReadCacheDetachedBit uint32 = 1 << 1
+)
+
+func (f *File) markReadCacheDirty() {
 	if f == nil {
+		return
+	}
+	for {
+		cur := f.readCacheState.Load()
+		if cur&(fileReadCacheDirtyBit|fileReadCacheDetachedBit) != 0 {
+			return
+		}
+		if f.readCacheState.CompareAndSwap(cur, cur|fileReadCacheDirtyBit) {
+			if f.manager != nil {
+				f.manager.dirtyReadCacheFiles.Add(1)
+			}
+			return
+		}
+	}
+}
+
+func (f *File) clearReadCacheDirty() {
+	if f == nil {
+		return
+	}
+	for {
+		cur := f.readCacheState.Load()
+		if cur&fileReadCacheDirtyBit == 0 {
+			return
+		}
+		if f.readCacheState.CompareAndSwap(cur, cur&^fileReadCacheDirtyBit) {
+			if cur&fileReadCacheDetachedBit == 0 && f.manager != nil {
+				f.manager.dirtyReadCacheFiles.Add(-1)
+			}
+			return
+		}
+	}
+}
+
+func (f *File) detachReadCacheTracking() {
+	if f == nil {
+		return
+	}
+	for {
+		cur := f.readCacheState.Load()
+		if cur&fileReadCacheDetachedBit != 0 {
+			return
+		}
+		if f.readCacheState.CompareAndSwap(cur, (cur&^fileReadCacheDirtyBit)|fileReadCacheDetachedBit) {
+			if cur&fileReadCacheDirtyBit != 0 && f.manager != nil {
+				f.manager.dirtyReadCacheFiles.Add(-1)
+			}
+			return
+		}
+	}
+}
+
+func (f *File) hasRetainedReadCaches() bool {
+	if f == nil || f.readCacheState.Load()&fileReadCacheDirtyBit == 0 {
 		return false
 	}
 	if f.groupedFrameCache.Load() != nil || f.cacheStart.Load() > 0 {
@@ -1463,20 +1533,29 @@ func (f *File) hasRetainedReadCaches() bool {
 	}
 	f.cacheMu.Lock()
 	hasPrefix := f.cacheRaw != nil || (f.cacheStart.Load() >= 0 && f.cacheK > 0)
-	f.cacheMu.Unlock()
 	if hasPrefix {
+		f.cacheMu.Unlock()
 		return true
 	}
 	f.scratchMu.Lock()
-	has := f.decodeScratch != nil || len(f.decodeScratchSpare) > 0
+	hasScratch := f.decodeScratch != nil || len(f.decodeScratchSpare) > 0
+	if !hasScratch && f.groupedFrameCache.Load() == nil {
+		f.clearReadCacheDirty()
+		if f.groupedFrameCache.Load() != nil {
+			f.markReadCacheDirty()
+			hasScratch = true
+		}
+	}
 	f.scratchMu.Unlock()
-	return has
+	f.cacheMu.Unlock()
+	return hasScratch || f.groupedFrameCache.Load() != nil
 }
 
 func (f *File) dropReadCaches() {
 	if f == nil {
 		return
 	}
+	f.clearReadCacheDirty()
 	f.cacheMu.Lock()
 	raw, pooled := f.cacheRaw, f.cacheRawPooled
 	f.cacheRaw, f.cacheRawPooled = nil, false
@@ -2204,6 +2283,9 @@ func (f *File) ReadAppend(ptr page.ValuePtr, verifyCRC bool, dst []byte) ([]byte
 		f.cacheLen = prefixLen
 		f.cacheOffs = offsets
 		f.cacheStart.Store(start)
+		if k > 0 {
+			f.markReadCacheDirty()
+		}
 		f.cacheMu.Unlock()
 
 		return f.appendPayloadFromFile(dst, frameOff+int64(prefixLen)+int64(valStart), int(valEnd-valStart))
@@ -2769,6 +2851,7 @@ type Manager struct {
 	sealedMmapMadviseCalls         atomic.Uint64
 	sealedMmapCooldownSkips        atomic.Uint64
 	sealedMmapRateLimited          atomic.Uint64
+	dirtyReadCacheFiles            atomic.Int64
 }
 
 // PreparedReadProfile reports the configuration that bounds value-log reads
@@ -3330,12 +3413,12 @@ func (m *Manager) detachSharedGroupedFrameBudget() {
 // decoded grouped-frame cache entries, single-frame prefix cache state, or
 // per-file decode scratch buffers.
 func (m *Manager) HasRetainedReadCaches() bool {
-	if m == nil || m.closingAtomic.Load() {
+	if m == nil || m.closingAtomic.Load() || m.dirtyReadCacheFiles.Load() <= 0 {
 		return false
 	}
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	if m.closing {
+	if m.closing || m.dirtyReadCacheFiles.Load() <= 0 {
 		return false
 	}
 	for _, f := range m.files {
@@ -3349,12 +3432,12 @@ func (m *Manager) HasRetainedReadCaches() bool {
 // ClearGroupedFrameCache drops all decoded grouped-frame cache entries and
 // per-file decode scratch buffers across every segment tracked by m.
 func (m *Manager) ClearGroupedFrameCache() {
-	if m == nil || m.closingAtomic.Load() {
+	if m == nil || m.closingAtomic.Load() || m.dirtyReadCacheFiles.Load() <= 0 {
 		return
 	}
 	var files []*File
 	m.mu.RLock()
-	if !m.closing {
+	if !m.closing && m.dirtyReadCacheFiles.Load() > 0 {
 		for _, f := range m.files {
 			if f.hasRetainedReadCaches() {
 				if files == nil {

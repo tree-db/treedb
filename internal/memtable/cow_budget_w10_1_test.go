@@ -487,6 +487,70 @@ func TestW10_1_COWBudgetPartialDrainOrphanClosePreservesRemainingShardPeak(t *te
 	}
 }
 
+func TestW10_1_COWBudgetPartialDrainFoldsRemainingSlotPeak(t *testing.T) {
+	b, err := NewCOWBudget(DefaultCOWLimits())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		b.Close()
+		if got := b.Stats(); got.TotalBytes != 0 || got.ControlBytes != 0 || got.ExternalBytes != 0 || got.ExternalLeases != 0 {
+			t.Fatalf("leaked budget stats after Close: %+v", got)
+		}
+	}()
+
+	control := b.Stats().ControlBytes
+	b.mu.Lock()
+	slot0, ok := b.carveNewFastShardLocked(0, 4096)
+	if !ok {
+		b.mu.Unlock()
+		t.Fatal("carve bucket 0 failed")
+	}
+	slot1, ok := b.carveNewFastShardLocked(1, 1024)
+	if !ok {
+		b.mu.Unlock()
+		t.Fatal("carve bucket 1 failed")
+	}
+	chunk := b.fastExt.fastChunk
+	b.mu.Unlock()
+
+	// Raise unsampled peaks on both slots (slot0 peak = 4096+8192 = 12288,
+	// slot1 peak = 1024+16384 = 17408), then drop back to base live charges.
+	if !b.tryFastAcquire(slot0-1, 8<<10) || !b.tryFastRelease(slot0-1, 8<<10) {
+		t.Fatal("slot0 spike failed")
+	}
+	if !b.tryFastAcquire(slot1-1, 16<<10) || !b.tryFastRelease(slot1-1, 16<<10) {
+		t.Fatal("slot1 spike failed")
+	}
+
+	b.mu.Lock()
+	// Reset PeakBytes to baseline so drainFastShardsForNeedLocked must fold
+	// BOTH drained slot0's sumPeak AND remaining slot1's remPeak into PeakBytes.
+	b.stats.PeakBytes = b.stats.TotalBytes
+	if !b.drainFastShardsForNeedLocked(chunk - 4096) {
+		b.mu.Unlock()
+		t.Fatal("partial drainFastShardsForNeedLocked returned false")
+	}
+	if b.fastExt.slots[slot0-1].carved != 0 || b.fastExt.slots[slot1-1].carved == 0 {
+		b.mu.Unlock()
+		t.Fatalf("expected slot0 drained and slot1 still carved: slot0=%d slot1=%d",
+			b.fastExt.slots[slot0-1].carved, b.fastExt.slots[slot1-1].carved)
+	}
+	gotPeakImmediately := b.stats.PeakBytes
+	b.mu.Unlock()
+
+	wantPeak := control + (4096 + (8 << 10)) + (1024 + (16 << 10))
+	if gotPeakImmediately < wantPeak {
+		t.Fatalf("PeakBytes immediately after partial drain = %d, want >= %d (missing %d bytes of remaining-slot peak)",
+			gotPeakImmediately, wantPeak, wantPeak-gotPeakImmediately)
+	}
+
+	orphan0 := &COWExternalLease{budget: b, charge: 4096, fastSlot: slot0, embedded: true}
+	active1 := &COWExternalLease{budget: b, charge: 1024, fastSlot: slot1, embedded: true}
+	orphan0.Close()
+	active1.Close()
+}
+
 func TestW10_1_COWBudgetSlowLeaseShrinkPreservesUnsampledFastPeak(t *testing.T) {
 	cases := []struct {
 		name   string

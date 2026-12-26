@@ -729,7 +729,11 @@ func (b *COWBudget) drainFastShardsForNeedLocked(need uint64) bool {
 	if !drainedAny {
 		return false
 	}
-	if peakTotal := b.stats.TotalBytes + sumPeak; peakTotal > b.stats.PeakBytes {
+	var remPeak uint64
+	if b.fastExt.carved != 0 {
+		_, remPeak, _ = b.fastUsageLocked()
+	}
+	if peakTotal := b.stats.TotalBytes + sumPeak + remPeak; peakTotal > b.stats.PeakBytes {
 		b.stats.PeakBytes = peakTotal
 	}
 	b.stats.TotalBytes += totalInUse

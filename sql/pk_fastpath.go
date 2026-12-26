@@ -36,6 +36,26 @@ type pkSelectFastShape struct {
 	offsetLit      int64
 }
 
+// pkSelectFastShapeSmall holds inline backing arrays for the most common OLTP
+// PK point/range SELECTs (<=2 unaliased columns, 1 predicate) in a single
+// compact allocation without inflating ParseUncached byte budgets.
+type pkSelectFastShapeSmall struct {
+	pkSelectFastShape
+	colNamesBuf [2]string
+	predsBuf    [1]pkShapePred
+}
+
+// pkSelectFastShapeMedium holds inline backing arrays for <=4 projected columns
+// (including aliases) and <=2 predicates in a single heap allocation.
+type pkSelectFastShapeMedium struct {
+	pkSelectFastShape
+	colNamesBuf [4]string
+	outColsBuf  [4]string
+	predsBuf    [2]pkShapePred
+}
+
+var ineligiblePKFastShape pkSelectFastShape
+
 func (sel *SelectStmt) getPKFastShape() *pkSelectFastShape {
 	if sel == nil {
 		return nil
@@ -107,7 +127,28 @@ func flipComparisonOp(op query.BinaryOp) (query.BinaryOp, bool) {
 	}
 }
 
-func flattenPKFastWhere(e Expr, tableName, tableAlias string, whereCol *string, out *[]pkShapePred) bool {
+type pkWhereCollector struct {
+	whereCol string
+	buf      [2]pkShapePred
+	n        int
+	overflow []pkShapePred
+}
+
+func (c *pkWhereCollector) add(p pkShapePred) {
+	if c.n < len(c.buf) {
+		c.buf[c.n] = p
+		c.n++
+		return
+	}
+	if c.overflow == nil {
+		c.overflow = make([]pkShapePred, 0, 4)
+		c.overflow = append(c.overflow, c.buf[:]...)
+	}
+	c.overflow = append(c.overflow, p)
+	c.n++
+}
+
+func flattenPKFastWhere(e Expr, tableName, tableAlias string, c *pkWhereCollector) bool {
 	if e == nil {
 		return false
 	}
@@ -117,8 +158,8 @@ func flattenPKFastWhere(e Expr, tableName, tableAlias string, whereCol *string, 
 			return false
 		}
 		if x.Op == query.OpAnd {
-			return flattenPKFastWhere(x.Left, tableName, tableAlias, whereCol, out) &&
-				flattenPKFastWhere(x.Right, tableName, tableAlias, whereCol, out)
+			return flattenPKFastWhere(x.Left, tableName, tableAlias, c) &&
+				flattenPKFastWhere(x.Right, tableName, tableAlias, c)
 		}
 		switch x.Op {
 		case query.OpEq, query.OpGte, query.OpGt, query.OpLte, query.OpLt:
@@ -127,12 +168,12 @@ func flattenPKFastWhere(e Expr, tableName, tableAlias string, whereCol *string, 
 				if !ok {
 					return false
 				}
-				if *whereCol == "" {
-					*whereCol = col
-				} else if *whereCol != col {
+				if c.whereCol == "" {
+					c.whereCol = col
+				} else if c.whereCol != col {
 					return false
 				}
-				*out = append(*out, pkShapePred{op: x.Op, isParam: isParam, paramIdx: paramIdx, lit: lit})
+				c.add(pkShapePred{op: x.Op, isParam: isParam, paramIdx: paramIdx, lit: lit})
 				return true
 			}
 			if col, ok := extractSimpleColRef(x.Right, tableName, tableAlias); ok {
@@ -144,12 +185,12 @@ func flattenPKFastWhere(e Expr, tableName, tableAlias string, whereCol *string, 
 				if !ok {
 					return false
 				}
-				if *whereCol == "" {
-					*whereCol = col
-				} else if *whereCol != col {
+				if c.whereCol == "" {
+					c.whereCol = col
+				} else if c.whereCol != col {
 					return false
 				}
-				*out = append(*out, pkShapePred{op: flipped, isParam: isParam, paramIdx: paramIdx, lit: lit})
+				c.add(pkShapePred{op: flipped, isParam: isParam, paramIdx: paramIdx, lit: lit})
 				return true
 			}
 			return false
@@ -172,15 +213,13 @@ func flattenPKFastWhere(e Expr, tableName, tableAlias string, whereCol *string, 
 		if !ok {
 			return false
 		}
-		if *whereCol == "" {
-			*whereCol = col
-		} else if *whereCol != col {
+		if c.whereCol == "" {
+			c.whereCol = col
+		} else if c.whereCol != col {
 			return false
 		}
-		*out = append(*out,
-			pkShapePred{op: query.OpGte, isParam: lowIsParam, paramIdx: lowParamIdx, lit: lowLit},
-			pkShapePred{op: query.OpLte, isParam: highIsParam, paramIdx: highParamIdx, lit: highLit},
-		)
+		c.add(pkShapePred{op: query.OpGte, isParam: lowIsParam, paramIdx: lowParamIdx, lit: lowLit})
+		c.add(pkShapePred{op: query.OpLte, isParam: highIsParam, paramIdx: highParamIdx, lit: highLit})
 		return true
 	default:
 		return false
@@ -188,103 +227,178 @@ func flattenPKFastWhere(e Expr, tableName, tableAlias string, whereCol *string, 
 }
 
 func analyzePKFastShape(sel *SelectStmt) *pkSelectFastShape {
-	ineligible := &pkSelectFastShape{}
 	if sel == nil || sel.Explain || sel.HasExtended || sel.Distinct ||
 		len(sel.With) > 0 || len(sel.Values) > 0 ||
 		sel.From.Name == "" || sel.From.Subquery != nil || sel.From.TableFunc != nil ||
 		sel.Unnest != nil || sel.Join != nil || len(sel.ExtraJoins) > 0 ||
 		len(sel.GroupBy) > 0 || sel.Having != nil ||
 		len(sel.Select) == 0 || sel.Where == nil {
-		return ineligible
+		return &ineligiblePKFastShape
 	}
 	if len(sel.OrderBy) > 1 {
-		return ineligible
+		return &ineligiblePKFastShape
 	}
 
 	tableName := sel.From.Name
 	tableAlias := sel.From.Alias
 
-	colNames := make([]string, len(sel.Select))
-	outCols := make([]string, len(sel.Select))
+	nSel := len(sel.Select)
+	var colNamesStack [4]string
+	var outColsStack [4]string
+	var colNamesHeap []string
+	var outColsHeap []string
+	var colNames []string
+	var outCols []string
+	if nSel <= len(colNamesStack) {
+		colNames = colNamesStack[:nSel]
+		outCols = outColsStack[:nSel]
+	} else {
+		colNamesHeap = make([]string, nSel)
+		outColsHeap = make([]string, nSel)
+		colNames = colNamesHeap
+		outCols = outColsHeap
+	}
+	hasAlias := false
 	for i, item := range sel.Select {
 		if item.Star {
-			return ineligible
+			return &ineligiblePKFastShape
 		}
 		col, ok := extractSimpleColRef(item.Expr, tableName, tableAlias)
 		if !ok {
-			return ineligible
+			return &ineligiblePKFastShape
 		}
 		colNames[i] = col
-		if item.Alias != "" {
+		if item.Alias != "" && item.Alias != col {
 			outCols[i] = item.Alias
+			hasAlias = true
 		} else {
 			outCols[i] = col
 		}
 	}
 
-	var whereCol string
-	var preds []pkShapePred
-	if !flattenPKFastWhere(sel.Where, tableName, tableAlias, &whereCol, &preds) || whereCol == "" || len(preds) == 0 {
-		return ineligible
+	var wc pkWhereCollector
+	if !flattenPKFastWhere(sel.Where, tableName, tableAlias, &wc) || wc.whereCol == "" || wc.n == 0 {
+		return &ineligiblePKFastShape
 	}
+	whereCol := wc.whereCol
 
 	hasOrderBy := false
 	reverse := false
 	if len(sel.OrderBy) == 1 {
 		ob := sel.OrderBy[0]
 		if ob.HasNullsOrder {
-			return ineligible
+			return &ineligiblePKFastShape
 		}
 		orderCol, ok := extractSimpleColRef(ob.Expr, tableName, tableAlias)
 		if !ok || orderCol != whereCol {
-			return ineligible
+			return &ineligiblePKFastShape
 		}
 		hasOrderBy = true
 		reverse = ob.Desc
 	}
 
-	shape := &pkSelectFastShape{
-		eligible:     true,
-		tableName:    tableName,
-		colNames:     colNames,
-		outCols:      outCols,
-		whereColName: whereCol,
-		preds:        preds,
-		hasOrderBy:   hasOrderBy,
-		reverse:      reverse,
-	}
-
+	var (
+		hasLimit       bool
+		limitIsParam   bool
+		limitParamIdx  int
+		limitLit       int64
+		hasOffset      bool
+		offsetIsParam  bool
+		offsetParamIdx int
+		offsetLit      int64
+	)
 	if sel.Limit != nil {
 		isParam, paramIdx, lit, ok := extractLitOrParamExpr(sel.Limit)
 		if !ok {
-			return ineligible
+			return &ineligiblePKFastShape
 		}
-		shape.hasLimit = true
+		hasLimit = true
 		if isParam {
-			shape.limitIsParam = true
-			shape.limitParamIdx = paramIdx
+			limitIsParam = true
+			limitParamIdx = paramIdx
 		} else {
 			if lit.Kind != query.KindInt64 || lit.I64 < 0 {
-				return ineligible
+				return &ineligiblePKFastShape
 			}
-			shape.limitLit = lit.I64
+			limitLit = lit.I64
 		}
 	}
 	if sel.Offset != nil {
 		isParam, paramIdx, lit, ok := extractLitOrParamExpr(sel.Offset)
 		if !ok {
-			return ineligible
+			return &ineligiblePKFastShape
 		}
-		shape.hasOffset = true
+		hasOffset = true
 		if isParam {
-			shape.offsetIsParam = true
-			shape.offsetParamIdx = paramIdx
+			offsetIsParam = true
+			offsetParamIdx = paramIdx
 		} else {
 			if lit.Kind != query.KindInt64 || lit.I64 < 0 {
-				return ineligible
+				return &ineligiblePKFastShape
 			}
-			shape.offsetLit = lit.I64
+			offsetLit = lit.I64
 		}
+	}
+
+	base := pkSelectFastShape{
+		eligible:       true,
+		tableName:      tableName,
+		whereColName:   whereCol,
+		hasOrderBy:     hasOrderBy,
+		reverse:        reverse,
+		hasLimit:       hasLimit,
+		limitIsParam:   limitIsParam,
+		limitParamIdx:  limitParamIdx,
+		limitLit:       limitLit,
+		hasOffset:      hasOffset,
+		offsetIsParam:  offsetIsParam,
+		offsetParamIdx: offsetParamIdx,
+		offsetLit:      offsetLit,
+	}
+	if !hasAlias && nSel <= 2 && wc.n == 1 {
+		small := &pkSelectFastShapeSmall{pkSelectFastShape: base}
+		copy(small.colNamesBuf[:nSel], colNamesStack[:nSel])
+		small.predsBuf[0] = wc.buf[0]
+		small.colNames = small.colNamesBuf[:nSel]
+		small.outCols = small.colNames
+		small.preds = small.predsBuf[:1]
+		return &small.pkSelectFastShape
+	}
+	if nSel <= 4 && wc.n <= 2 {
+		med := &pkSelectFastShapeMedium{pkSelectFastShape: base}
+		copy(med.colNamesBuf[:nSel], colNamesStack[:nSel])
+		med.colNames = med.colNamesBuf[:nSel]
+		if hasAlias {
+			copy(med.outColsBuf[:nSel], outColsStack[:nSel])
+			med.outCols = med.outColsBuf[:nSel]
+		} else {
+			med.outCols = med.colNames
+		}
+		copy(med.predsBuf[:wc.n], wc.buf[:wc.n])
+		med.preds = med.predsBuf[:wc.n]
+		return &med.pkSelectFastShape
+	}
+	shape := &pkSelectFastShape{}
+	*shape = base
+	if nSel <= len(colNamesStack) {
+		shape.colNames = append([]string(nil), colNamesStack[:nSel]...)
+		if hasAlias {
+			shape.outCols = append([]string(nil), outColsStack[:nSel]...)
+		} else {
+			shape.outCols = shape.colNames
+		}
+	} else {
+		shape.colNames = colNamesHeap
+		if hasAlias {
+			shape.outCols = outColsHeap
+		} else {
+			shape.outCols = shape.colNames
+		}
+	}
+	if wc.overflow != nil {
+		shape.preds = wc.overflow
+	} else {
+		shape.preds = append([]pkShapePred(nil), wc.buf[:wc.n]...)
 	}
 	return shape
 }

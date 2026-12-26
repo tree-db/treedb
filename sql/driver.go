@@ -864,6 +864,8 @@ type sqlConn struct {
 	txManagedByDriver         bool
 	inAutocommitConstraintTx  bool
 	stagedTemplateJSON        map[string]map[string][]byte
+	stagedTemplateJSONReuse   map[string]map[string][]byte
+	stagedTemplateJSONSlab    []byte
 	savepoints                []sqlSavepoint
 	txDDLOps                  []txDDLOp
 	txTempTables              map[string]bool
@@ -1250,6 +1252,8 @@ func (c *sqlConn) Close() error {
 	c.advAutoXactDepth = 0
 	c.txAbortedByDeadlock = false
 	abortErr := c.abortActiveTx()
+	c.stagedTemplateJSONReuse = nil
+	c.stagedTemplateJSONSlab = nil
 	c.txManagedByDriver = false
 	c.releaseAllAdvisoryLocks(true)
 	if err := c.dropTempTables(context.Background()); err != nil && abortErr == nil {

@@ -5,10 +5,15 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"runtime"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
+	"weak"
 
 	"treedb.dev/collections"
+	backenddb "treedb.dev/engine/db"
 	"treedb.dev/query"
 )
 
@@ -261,6 +266,7 @@ func openOrCreateTypesCollection(mgr *collections.CollectionManager) (*collectio
 	if _, _, err = mgr.CreateCollectionWithStatus(meta); err != nil {
 		return nil, err
 	}
+	invalidateTypesCatalogCache()
 	return mgr.OpenCollection(reservedTypesCollection)
 }
 
@@ -270,12 +276,20 @@ func putTypesDoc(col *collections.Collection, id, payload []byte) error {
 		return err
 	}
 	if len(existing) > 0 {
-		if matched, err := col.Replace(id, payload); err != nil || matched {
+		matched, err := col.Replace(id, payload)
+		if err != nil {
 			return err
 		}
+		if matched {
+			invalidateTypesCatalogCache()
+			return nil
+		}
 	}
-	_, err = col.InsertBatch([][]byte{id}, [][]byte{payload})
-	return err
+	if _, err := col.InsertBatch([][]byte{id}, [][]byte{payload}); err != nil {
+		return err
+	}
+	invalidateTypesCatalogCache()
+	return nil
 }
 
 func scanAllTypesDocs(col *collections.Collection) ([]collections.DocumentRecord, error) {
@@ -655,17 +669,26 @@ func execDropUserTypes(ctx context.Context, mgr *collections.CollectionManager, 
 		}
 	}
 
+	mutated := false
+	defer func() {
+		if mutated {
+			invalidateTypesCatalogCache()
+		}
+	}()
 	for _, tbl := range deleteBindingTables {
+		mutated = true
 		if err := col.Delete([]byte("col:" + tbl)); err != nil {
 			return err
 		}
 	}
 	for _, tbl := range deleteDefaultDepTables {
+		mutated = true
 		if err := col.Delete([]byte(typeDefaultDepsPrefix + tbl)); err != nil {
 			return err
 		}
 	}
 	for _, name := range toDrop {
+		mutated = true
 		if err := col.Delete([]byte("type:" + name)); err != nil {
 			return err
 		}
@@ -880,6 +903,7 @@ func deleteTableColumnUserTypes(ctx context.Context, mgr *collections.Collection
 		return err
 	}
 	defer unlock()
+	defer invalidateTypesCatalogCache()
 	if err := col.Delete([]byte("col:" + tableName)); err != nil {
 		return err
 	}
@@ -970,7 +994,9 @@ func recordTableDefaultUserTypes(ctx context.Context, mgr *collections.Collectio
 			return err
 		}
 		defer unlock()
-		return col.Delete([]byte(typeDefaultDepsPrefix + tableName))
+		err = col.Delete([]byte(typeDefaultDepsPrefix + tableName))
+		invalidateTypesCatalogCache()
+		return err
 	}
 	unlock, err := acquireTableWriteLock(ctx, mgr, reservedTypesCollection)
 	if err != nil {
@@ -1106,7 +1132,9 @@ func updateTableColumnUserTypesAfterAlter(ctx context.Context, mgr *collections.
 		}
 	}
 	if len(b.Columns) == 0 {
-		return col.Delete(id)
+		err := col.Delete(id)
+		invalidateTypesCatalogCache()
+		return err
 	}
 	payload, err := json.Marshal(b)
 	if err != nil {
@@ -1115,22 +1143,174 @@ func updateTableColumnUserTypesAfterAlter(ctx context.Context, mgr *collections.
 	return putTypesDoc(col, id, payload)
 }
 
+const (
+	typesCacheMaxManagers = 1024
+	typesCacheMaxTables   = 512
+	typeTxColKeyMaxCached = 512
+)
+
+type typesCacheKey struct {
+	dbWeak weak.Pointer[backenddb.DB]
+	cmWeak weak.Pointer[collections.CollectionManager]
+}
+
+type typesManagerCacheEntry struct {
+	mu                sync.Mutex
+	epoch             atomic.Uint64
+	noTypesCollection atomic.Bool
+	tables            atomic.Pointer[map[string]map[string]*persistedUserType]
+}
+
+var (
+	// typesCatalogGlobalEpoch increments after every committed mutation to
+	// reservedTypesCollection so per-manager caches refresh cleanly.
+	typesCatalogGlobalEpoch atomic.Uint64
+
+	typesCacheMu   sync.Mutex
+	typesCacheMap  = make(map[typesCacheKey]*typesManagerCacheEntry)
+	typesCacheSnap atomic.Pointer[map[typesCacheKey]*typesManagerCacheEntry]
+
+	typeTxColKeyMu   sync.Mutex
+	typeTxColKeyMap  = make(map[string]string)
+	typeTxColKeySnap atomic.Pointer[map[string]string]
+)
+
+func invalidateTypesCatalogCache() {
+	typesCatalogGlobalEpoch.Add(1)
+}
+
+func typeTxColLookupKey(tableName string) string {
+	if snap := typeTxColKeySnap.Load(); snap != nil {
+		if k, ok := (*snap)[tableName]; ok {
+			return k
+		}
+	}
+	k := typeTxColLookupPrefix + tableName
+	typeTxColKeyMu.Lock()
+	if existing, ok := typeTxColKeyMap[tableName]; ok {
+		typeTxColKeyMu.Unlock()
+		return existing
+	}
+	if len(typeTxColKeyMap) < typeTxColKeyMaxCached {
+		typeTxColKeyMap[tableName] = k
+		cp := make(map[string]string, len(typeTxColKeyMap))
+		for tn, val := range typeTxColKeyMap {
+			cp[tn] = val
+		}
+		typeTxColKeySnap.Store(&cp)
+	}
+	typeTxColKeyMu.Unlock()
+	return k
+}
+
+func makeTypesCacheKey(mgr *collections.CollectionManager) (typesCacheKey, *backenddb.DB, *collections.CollectionManager, bool) {
+	if mgr == nil {
+		return typesCacheKey{}, nil, nil, false
+	}
+	switch v := mgr.BackendIdentity().(type) {
+	case *backenddb.DB:
+		if v == nil {
+			return typesCacheKey{}, nil, nil, false
+		}
+		return typesCacheKey{dbWeak: weak.Make(v)}, v, nil, true
+	case *collections.CollectionManager:
+		if v == nil {
+			return typesCacheKey{}, nil, nil, false
+		}
+		return typesCacheKey{cmWeak: weak.Make(v)}, nil, v, true
+	default:
+		return typesCacheKey{}, nil, nil, false
+	}
+}
+
+func publishTypesCacheSnapLocked() {
+	if len(typesCacheMap) == 0 {
+		typesCacheSnap.Store(nil)
+		return
+	}
+	cp := make(map[typesCacheKey]*typesManagerCacheEntry, len(typesCacheMap))
+	for k, v := range typesCacheMap {
+		cp[k] = v
+	}
+	typesCacheSnap.Store(&cp)
+}
+
+func cleanupTypesCacheKey(key typesCacheKey) {
+	typesCacheMu.Lock()
+	if _, exists := typesCacheMap[key]; exists {
+		delete(typesCacheMap, key)
+		publishTypesCacheSnapLocked()
+	}
+	typesCacheMu.Unlock()
+}
+
+func getOrCreateTypesManagerCacheEntry(key typesCacheKey, db *backenddb.DB, cm *collections.CollectionManager) *typesManagerCacheEntry {
+	if snap := typesCacheSnap.Load(); snap != nil {
+		if entry := (*snap)[key]; entry != nil {
+			return entry
+		}
+	}
+	typesCacheMu.Lock()
+	if entry := typesCacheMap[key]; entry != nil {
+		typesCacheMu.Unlock()
+		return entry
+	}
+	if len(typesCacheMap) >= typesCacheMaxManagers {
+		for k := range typesCacheMap {
+			if (k.dbWeak != weak.Pointer[backenddb.DB]{} && k.dbWeak.Value() == nil) ||
+				(k.cmWeak != weak.Pointer[collections.CollectionManager]{} && k.cmWeak.Value() == nil) {
+				delete(typesCacheMap, k)
+			}
+		}
+		if len(typesCacheMap) >= typesCacheMaxManagers {
+			clear(typesCacheMap)
+		}
+	}
+	entry := &typesManagerCacheEntry{}
+	typesCacheMap[key] = entry
+	publishTypesCacheSnapLocked()
+	typesCacheMu.Unlock()
+	if db != nil {
+		runtime.AddCleanup(db, cleanupTypesCacheKey, key)
+	} else if cm != nil {
+		runtime.AddCleanup(cm, cleanupTypesCacheKey, key)
+	}
+	return entry
+}
+
 func loadTableEnumColumns(mgr *collections.CollectionManager, tableName string) (map[string]*persistedUserType, error) {
 	return loadTableEnumColumnsCtx(context.Background(), mgr, tableName)
 }
 
+// loadTableEnumColumnsCtx returns the ENUM/DOMAIN user types bound to columns
+// of tableName. The returned map and its *persistedUserType values are
+// read-only and may be shared across concurrent callers; callers must not
+// mutate them.
 func loadTableEnumColumnsCtx(ctx context.Context, mgr *collections.CollectionManager, tableName string) (map[string]*persistedUserType, error) {
 	if mgr == nil || tableName == "" {
 		return nil, nil
 	}
-	var colMap map[string]string
 	if lookup := SessionParamLookupFromContext(ctx); lookup != nil {
-		if raw, ok := lookup(typeTxColLookupPrefix + tableName); ok {
-			if raw == "" {
-				return nil, nil
-			}
-			_ = json.Unmarshal([]byte(raw), &colMap)
+		if raw, ok := lookup(typeTxColLookupKey(tableName)); ok {
+			return loadTableEnumColumnsTxOverride(mgr, tableName, raw)
 		}
+	}
+	key, db, cm, keyOK := makeTypesCacheKey(mgr)
+	if keyOK {
+		curEpoch := typesCatalogGlobalEpoch.Load() + 1
+		if snap := typesCacheSnap.Load(); snap != nil {
+			if entry := (*snap)[key]; entry != nil && entry.epoch.Load() == curEpoch {
+				if entry.noTypesCollection.Load() {
+					return nil, nil
+				}
+				if tblSnap := entry.tables.Load(); tblSnap != nil {
+					if cached, ok := (*tblSnap)[tableName]; ok {
+						return cached, nil
+					}
+				}
+			}
+		}
+		return loadTableEnumColumnsCacheMiss(mgr, tableName, key, db, cm)
 	}
 	col, err := mgr.OpenCollection(reservedTypesCollection)
 	if err != nil {
@@ -1139,6 +1319,76 @@ func loadTableEnumColumnsCtx(ctx context.Context, mgr *collections.CollectionMan
 		}
 		return nil, err
 	}
+	return loadTableEnumColumnsFromCollection(col, tableName, nil)
+}
+
+func loadTableEnumColumnsTxOverride(mgr *collections.CollectionManager, tableName, raw string) (map[string]*persistedUserType, error) {
+	if raw == "" {
+		return nil, nil
+	}
+	var colMap map[string]string
+	_ = json.Unmarshal([]byte(raw), &colMap)
+	col, err := mgr.OpenCollection(reservedTypesCollection)
+	if err != nil {
+		if errors.Is(err, collections.ErrCollectionNotFound) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	return loadTableEnumColumnsFromCollection(col, tableName, colMap)
+}
+
+func loadTableEnumColumnsCacheMiss(
+	mgr *collections.CollectionManager,
+	tableName string,
+	key typesCacheKey,
+	db *backenddb.DB,
+	cm *collections.CollectionManager,
+) (map[string]*persistedUserType, error) {
+	entry := getOrCreateTypesManagerCacheEntry(key, db, cm)
+	readEpoch := typesCatalogGlobalEpoch.Load() + 1
+	col, err := mgr.OpenCollection(reservedTypesCollection)
+	if err != nil {
+		if errors.Is(err, collections.ErrCollectionNotFound) {
+			entry.mu.Lock()
+			if typesCatalogGlobalEpoch.Load()+1 == readEpoch {
+				entry.tables.Store(nil)
+				entry.noTypesCollection.Store(true)
+				entry.epoch.Store(readEpoch)
+			}
+			entry.mu.Unlock()
+			return nil, nil
+		}
+		return nil, err
+	}
+	out, err := loadTableEnumColumnsFromCollection(col, tableName, nil)
+	if err != nil {
+		return nil, err
+	}
+	entry.mu.Lock()
+	if typesCatalogGlobalEpoch.Load()+1 == readEpoch {
+		var nextTbls map[string]map[string]*persistedUserType
+		if entry.epoch.Load() == readEpoch {
+			if prev := entry.tables.Load(); prev != nil && len(*prev) < typesCacheMaxTables {
+				nextTbls = make(map[string]map[string]*persistedUserType, len(*prev)+1)
+				for k, v := range *prev {
+					nextTbls[k] = v
+				}
+			}
+		}
+		if nextTbls == nil {
+			nextTbls = make(map[string]map[string]*persistedUserType, 4)
+		}
+		nextTbls[tableName] = out
+		entry.tables.Store(&nextTbls)
+		entry.noTypesCollection.Store(false)
+		entry.epoch.Store(readEpoch)
+	}
+	entry.mu.Unlock()
+	return out, nil
+}
+
+func loadTableEnumColumnsFromCollection(col *collections.Collection, tableName string, colMap map[string]string) (map[string]*persistedUserType, error) {
 	if colMap == nil {
 		raw, err := col.Get([]byte("col:" + tableName))
 		if err != nil || len(raw) == 0 {

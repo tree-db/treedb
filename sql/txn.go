@@ -42,6 +42,10 @@ var (
 	// single-PK or PK-IN WHERE filter was elided because the point lookup
 	// fast path already satisfies the predicate with exact schema equivalence.
 	txPKFilterElidedHits atomic.Int64
+
+	// txDirectPKPointFastPathHits counts transactional single-PK point SELECT
+	// statements handled directly without selectCompiler.buildPlan or query.CompileExpr.
+	txDirectPKPointFastPathHits atomic.Int64
 )
 
 type sqlTxnControlKind uint8
@@ -984,7 +988,14 @@ func (c *sqlConn) clearActiveTxState(tx *collections.Transaction) {
 		c.inReadOnlyTx = false
 		c.txManagedByDriver = false
 		c.inAutocommitConstraintTx = false
-		c.stagedTemplateJSON = nil
+		if (tx != nil && tx.HasStagedDDL()) || len(c.txDDLOps) > 0 {
+			// commitActiveTxWithDDL detaches c.stagedTemplateJSON before calling
+			// clearActiveTx(tx), so detach without clearing maps or reusing the slab.
+			c.stagedTemplateJSON = nil
+			c.stagedTemplateJSONSlab = nil
+		} else {
+			c.resetStagedTemplateJSON()
+		}
 		c.savepoints = nil
 		c.txDDLOps = nil
 		c.txTempTables = nil
@@ -1037,7 +1048,13 @@ func cloneStagedTemplateJSON(src map[string]map[string][]byte) map[string]map[st
 		}
 		clonedDocs := make(map[string][]byte, len(docs))
 		for k, v := range docs {
-			clonedDocs[k] = v
+			kCopy := strings.Clone(k)
+			var vCopy []byte
+			if len(v) > 0 {
+				vCopy = make([]byte, len(v))
+				copy(vCopy, v)
+			}
+			clonedDocs[kCopy] = vCopy
 		}
 		dst[tbl] = clonedDocs
 	}
@@ -1405,6 +1422,131 @@ func (s *stagedTemplateJSONSlab) set(m *map[string]map[string][]byte, table stri
 		(*m)[table] = tbl
 	}
 	tbl[string(id)] = s.copyBytes(rawJSON)
+}
+
+const (
+	connStagedJSONMaxRetainedTables   = 8
+	connStagedJSONMaxRetainedTableLen = 64
+	connStagedJSONInitSlabCap         = 2 << 10  // 2 KiB initial conn-reusable slab
+	connStagedJSONMaxSlabCap          = 16 << 10 // 16 KiB max retained conn slab
+	connStagedJSONDirectMinBytes      = 4 << 10  // >4 KiB entries get direct exact copy
+)
+
+// resetStagedTemplateJSON clears active transaction staged JSON state and
+// retains the outer map, bounded inner maps (len <= 64), and small byte slab
+// (cap <= 16 KiB) on sqlConn for zero-alloc reuse across subsequent transactions.
+func (c *sqlConn) resetStagedTemplateJSON() {
+	if c == nil {
+		return
+	}
+	m := c.stagedTemplateJSON
+	c.stagedTemplateJSON = nil
+	if cap(c.stagedTemplateJSONSlab) > connStagedJSONMaxSlabCap {
+		c.stagedTemplateJSONSlab = nil
+	} else if len(c.stagedTemplateJSONSlab) > 0 {
+		c.stagedTemplateJSONSlab = c.stagedTemplateJSONSlab[:0]
+	}
+	if m == nil {
+		return
+	}
+	if len(m) > connStagedJSONMaxRetainedTables {
+		return
+	}
+	for tbl, inner := range m {
+		if inner == nil || len(inner) > connStagedJSONMaxRetainedTableLen {
+			delete(m, tbl)
+			continue
+		}
+		clear(inner)
+	}
+	c.stagedTemplateJSONReuse = m
+}
+
+func (c *sqlConn) allocStagedTemplateJSONBytes(n int) []byte {
+	if n <= 0 {
+		return nil
+	}
+	if n > connStagedJSONDirectMinBytes {
+		return make([]byte, n)
+	}
+	if len(c.stagedTemplateJSONSlab)+n <= cap(c.stagedTemplateJSONSlab) {
+		start := len(c.stagedTemplateJSONSlab)
+		end := start + n
+		c.stagedTemplateJSONSlab = c.stagedTemplateJSONSlab[:end]
+		return c.stagedTemplateJSONSlab[start:end:end]
+	}
+	newCap := cap(c.stagedTemplateJSONSlab) * 2
+	if newCap < connStagedJSONInitSlabCap {
+		newCap = connStagedJSONInitSlabCap
+	}
+	if newCap < n {
+		newCap = n
+	}
+	if newCap > connStagedJSONMaxSlabCap {
+		newCap = connStagedJSONMaxSlabCap
+	}
+	c.stagedTemplateJSONSlab = make([]byte, n, newCap)
+	return c.stagedTemplateJSONSlab[0:n:n]
+}
+
+func (c *sqlConn) setStagedTemplateJSON(table string, id, rawJSON []byte) {
+	if c == nil {
+		return
+	}
+	if c.stagedTemplateJSON == nil {
+		if c.stagedTemplateJSONReuse != nil {
+			c.stagedTemplateJSON = c.stagedTemplateJSONReuse
+			c.stagedTemplateJSONReuse = nil
+		} else {
+			c.stagedTemplateJSON = make(map[string]map[string][]byte, 2)
+		}
+	}
+	tbl := c.stagedTemplateJSON[table]
+	if tbl == nil {
+		tbl = make(map[string][]byte, 4)
+		c.stagedTemplateJSON[table] = tbl
+	}
+	var key string
+	if len(id) > 0 {
+		if len(id) > connStagedJSONDirectMinBytes {
+			key = string(id)
+		} else {
+			kbuf := c.allocStagedTemplateJSONBytes(len(id))
+			copy(kbuf, id)
+			key = unsafe.String(&kbuf[0], len(kbuf))
+		}
+	}
+	if len(rawJSON) == 0 {
+		tbl[key] = nil
+		return
+	}
+	vbuf := c.allocStagedTemplateJSONBytes(len(rawJSON))
+	copy(vbuf, rawJSON)
+	tbl[key] = vbuf
+}
+
+func (c *sqlConn) setStagedTemplateJSONBatch(table string, ids, rawJSONs [][]byte) {
+	n := len(ids)
+	if len(rawJSONs) < n {
+		n = len(rawJSONs)
+	}
+	if n == 0 {
+		return
+	}
+	if c == nil {
+		return
+	}
+	if n == 1 {
+		c.setStagedTemplateJSON(table, ids[0], rawJSONs[0])
+		return
+	}
+	if n <= connStagedJSONMaxRetainedTableLen {
+		for i := 0; i < n; i++ {
+			c.setStagedTemplateJSON(table, ids[i], rawJSONs[i])
+		}
+		return
+	}
+	setStagedTemplateJSONBatch(&c.stagedTemplateJSON, table, ids, rawJSONs)
 }
 
 func setStagedTemplateJSON(m *map[string]map[string][]byte, table string, id, rawJSON []byte) {
@@ -2470,6 +2612,22 @@ func (c *sqlConn) execInsertReturningInTx(
 			}
 			var stagedSlab stagedTemplateJSONSlab
 			if format == collections.DocumentFormatTemplateV1 && len(rawJSONs) > 0 {
+				if len(ids) == 1 {
+					if err := ctx.Err(); err != nil {
+						return err
+					}
+					if _, err := c.activeTx.Insert(effectiveStmt.Table, ids[0], docs[0]); err != nil {
+						return err
+					}
+					c.setStagedTemplateJSON(effectiveStmt.Table, ids[0], rawJSONs[0])
+					if len(meta.Options.RowSchema.ForeignKeys) > 0 {
+						tuple := rowValuesToQueryTuple(meta.Options.RowSchema, rowValues[0])
+						if err := c.validateChildFKsOnTupleInTx(ctx, c.activeTx, effectiveStmt.Table, meta.Options.RowSchema, tuple); err != nil {
+							return err
+						}
+					}
+					return nil
+				}
 				stagedBytes := 0
 				for i := 0; i < len(ids) && i < len(rawJSONs); i++ {
 					if sz := len(rawJSONs[i]); sz > 0 && sz <= stagedTemplateJSONDirectMinBytes && stagedBytes <= stagedTemplateJSONChunkMaxBytes {
@@ -3234,6 +3392,10 @@ func execInsertInTx(
 			if format != collections.DocumentFormatTemplateV1 || len(rawJSONs) == 0 {
 				return
 			}
+			if conn != nil && stagedTemplateJSON == &conn.stagedTemplateJSON {
+				conn.setStagedTemplateJSONBatch(stmt.Table, ids, rawJSONs)
+				return
+			}
 			setStagedTemplateJSONBatch(stagedTemplateJSON, stmt.Table, ids, rawJSONs)
 		}
 		if !hasChecks && !hasFKs {
@@ -3334,7 +3496,11 @@ func execInsertInTx(
 		return 0, err
 	}
 	if format == collections.DocumentFormatTemplateV1 && len(rawJSONs) > 0 {
-		setStagedTemplateJSONBatch(stagedTemplateJSON, stmt.Table, ids, rawJSONs)
+		if conn != nil && stagedTemplateJSON == &conn.stagedTemplateJSON {
+			conn.setStagedTemplateJSONBatch(stmt.Table, ids, rawJSONs)
+		} else {
+			setStagedTemplateJSONBatch(stagedTemplateJSON, stmt.Table, ids, rawJSONs)
+		}
 	}
 	return int64(len(ids)), nil
 }
@@ -5990,6 +6156,45 @@ const (
 	txSelectIDDirectMinBytes  = 2048 // IDs > 2 KiB get an exact single copy
 )
 
+const (
+	txPointSelectMaxPooledCols  = 8
+	txPointSelectMaxPooledIDLen = 64
+)
+
+type txPointSelectResult struct {
+	cs        CompiledSelect
+	res       query.QueryResult
+	row       [1]query.Row
+	vals      [txPointSelectMaxPooledCols]query.Value
+	idBuf     [txPointSelectMaxPooledIDLen]byte
+	released  atomic.Bool
+	releaseFn func()
+}
+
+var txPointSelectResultPool sync.Pool
+
+func getTxPointSelectResult() *txPointSelectResult {
+	if v := txPointSelectResultPool.Get(); v != nil {
+		r := v.(*txPointSelectResult)
+		r.released.Store(false)
+		return r
+	}
+	r := &txPointSelectResult{}
+	r.releaseFn = r.release
+	return r
+}
+
+func (r *txPointSelectResult) release() {
+	if r.released.Swap(true) {
+		return
+	}
+	r.cs = CompiledSelect{}
+	r.res = query.QueryResult{}
+	r.row[0] = query.Row{}
+	clear(r.vals[:])
+	txPointSelectResultPool.Put(r)
+}
+
 type txSelectValueChunker struct {
 	cols        int
 	exactOnly   bool
@@ -6002,6 +6207,7 @@ type txSelectValueChunker struct {
 	sharedSlack *int64 // optional shared slack accumulator across valChunker + orderChunker
 	inline      [4]*pooledValuesSlab
 	handles     []*pooledValuesSlab
+	pointRes    *txPointSelectResult
 }
 
 func (c *txSelectValueChunker) addSlack(delta int64) {
@@ -6084,6 +6290,11 @@ func (c *txSelectValueChunker) release() {
 	c.inline = [4]*pooledValuesSlab{}
 	c.buf = nil
 	c.off = 0
+	if c.pointRes != nil {
+		pr := c.pointRes
+		c.pointRes = nil
+		pr.releaseFn()
+	}
 }
 
 // detachRelease transfers ownership of all borrowed pooled slabs into an
@@ -6097,6 +6308,11 @@ func (c *txSelectValueChunker) detachRelease() func() {
 	if len(c.handles) == 0 {
 		c.buf = nil
 		c.off = 0
+		if c.pointRes != nil {
+			pr := c.pointRes
+			c.pointRes = nil
+			return pr.releaseFn
+		}
 		return nil
 	}
 	owned := make([]*pooledValuesSlab, len(c.handles))
@@ -6105,6 +6321,8 @@ func (c *txSelectValueChunker) detachRelease() func() {
 	c.inline = [4]*pooledValuesSlab{}
 	c.buf = nil
 	c.off = 0
+	pr := c.pointRes
+	c.pointRes = nil
 	return func() {
 		for i, h := range owned {
 			if h != nil {
@@ -6113,6 +6331,10 @@ func (c *txSelectValueChunker) detachRelease() func() {
 			}
 		}
 		owned = nil
+		if pr != nil {
+			pr.releaseFn()
+			pr = nil
+		}
 	}
 }
 
@@ -6296,6 +6518,557 @@ func releaseTxSelectCompiler(sc *selectCompiler) {
 	txSelectCompilerPool.Put(sc)
 }
 
+func isDirectPKPointScalarCol(schema *collections.RowSchema, colName string) bool {
+	sc, ok := rowSchemaColumnByName(schema, colName)
+	if !ok {
+		return false
+	}
+	if sc.ArrayElementType != "" || sc.GeneratedExpr != "" {
+		return false
+	}
+	if strings.EqualFold(sc.DeclaredType, "JSON") || strings.EqualFold(sc.DeclaredType, "JSONB") {
+		return false
+	}
+	switch sc.Type {
+	case collections.RowColInt64, collections.RowColUint64, collections.RowColFloat64,
+		collections.RowColBool, collections.RowColString, collections.RowColBytes:
+		return true
+	default:
+		return false
+	}
+}
+
+func evalDirectPKIntClause(expr Expr, params []ParamValue) (int64, bool) {
+	isParam, paramIdx, lit, ok := extractLitOrParamExpr(expr)
+	if !ok {
+		return 0, false
+	}
+	if isParam {
+		if paramIdx < 0 || paramIdx >= len(params) || params[paramIdx].IsVec {
+			return 0, false
+		}
+		lit = params[paramIdx].Val
+	}
+	if lit.Kind != query.KindInt64 || lit.I64 < 0 {
+		return 0, false
+	}
+	return lit.I64, true
+}
+
+// tryExecuteDirectPKPointSelectInTx handles simple single-table, single-PK
+// (or _id) equality point lookups directly via tx.GetInto + RowSchemaFastProjection
+// without running selectCompiler.buildPlan() or query.CompileExpr().
+// Fails closed (handled=false, err=nil) for any unsupported/complex query shape.
+func tryExecuteDirectPKPointSelectInTx(
+	ctx context.Context,
+	col *collections.Collection,
+	mgr *collections.CollectionManager,
+	tx *collections.Transaction,
+	txMeta collections.CollectionMeta,
+	stagedTemplateJSON map[string]map[string][]byte,
+	sel *SelectStmt,
+	params []ParamValue,
+	opts query.QueryOptions,
+	valChunker *txSelectValueChunker,
+) (*CompiledSelect, *query.QueryResult, bool, error) {
+	if sel == nil || sel.Explain || sel.HasExtended || sel.Distinct ||
+		len(sel.With) > 0 || len(sel.Values) > 0 ||
+		sel.From.Name == "" || sel.From.Subquery != nil || sel.From.TableFunc != nil ||
+		sel.Unnest != nil || sel.Join != nil || len(sel.ExtraJoins) > 0 ||
+		len(sel.GroupBy) > 0 || sel.Having != nil || len(sel.OrderBy) > 1 ||
+		len(sel.Select) == 0 || sel.Where == nil {
+		return nil, nil, false, nil
+	}
+	schema := txMeta.Options.RowSchema
+	if col == nil || schema == nil {
+		return nil, nil, false, nil
+	}
+	docFmt := docFormatForTx(col, txMeta)
+	if docFmt != collections.DocumentFormatTemplateV1 {
+		return nil, nil, false, nil
+	}
+	if col.RLSEnabled() || (mgr != nil && mgr.CollectionRLSPolicy(sel.From.Name).Enabled) {
+		return nil, nil, false, nil
+	}
+
+	lockMode := collections.RowLockModeNone
+	lockNoWait := false
+	lockSkipLocked := false
+	if sel.Locking != nil && sel.Locking.Mode != RowLockNone {
+		if len(sel.Locking.Tables) > 0 {
+			for _, tbl := range sel.Locking.Tables {
+				if !strings.EqualFold(tbl, sel.From.Name) && (sel.From.Alias == "" || !strings.EqualFold(tbl, sel.From.Alias)) {
+					return nil, nil, true, fmt.Errorf("%w: relation %q in FOR UPDATE/SHARE clause not found in FROM clause", ErrSyntax, tbl)
+				}
+			}
+		}
+		lockMode = sqlToCollectionsRowLockMode(sel.Locking.Mode)
+		lockNoWait = sel.Locking.Wait == RowLockNoWait
+		lockSkipLocked = sel.Locking.Wait == RowLockSkipLocked
+	}
+
+	var (
+		hasLimit  bool
+		limitVal  int64
+		offsetVal int64
+	)
+	if sel.Limit != nil {
+		v, ok := evalDirectPKIntClause(sel.Limit, params)
+		if !ok {
+			return nil, nil, false, nil
+		}
+		hasLimit = true
+		limitVal = v
+	}
+	if sel.Offset != nil {
+		v, ok := evalDirectPKIntClause(sel.Offset, params)
+		if !ok {
+			return nil, nil, false, nil
+		}
+		offsetVal = v
+	}
+
+	var (
+		fastProj       collections.RowSchemaFastProjection
+		hasFastProj    bool
+		slotStack      [16]int
+		pkStackBuf     [16]byte
+		pointID        []byte
+		outCols        []string
+		nonIDCols      []string
+		nonIDColsStack [8]string
+		outIsIDStack   [8]bool
+		outIsID        []bool
+		hasIDCol       bool
+	)
+
+	nSel := len(sel.Select)
+	shape := sel.getPKFastShape()
+	shapeHasQualifiedUnaliased := false
+	if shape != nil && shape.eligible {
+		for _, item := range sel.Select {
+			if item.Alias == "" {
+				if id, ok := item.Expr.(*IdentExpr); ok && len(id.Parts) > 1 {
+					shapeHasQualifiedUnaliased = true
+					break
+				}
+			}
+		}
+	}
+	if shape != nil && shape.eligible && !shapeHasQualifiedUnaliased && len(shape.preds) == 1 && shape.preds[0].op == query.OpEq {
+		fp, pkCol, ok := col.BuildRowSchemaFastProjectionWithPK(shape.colNames, slotStack[:0])
+		if ok && fp.Schema == schema && shape.whereColName == pkCol.Name && pkCol.Type != collections.RowColFloat64 {
+			hasFastProj = true
+			fastProj = fp
+		} else {
+			if !schema.OrderedPrimaryKeyIDs {
+				return nil, nil, false, nil
+			}
+			var hasPK bool
+			pkCol, hasPK = rowSchemaPrimaryKeyColumn(schema)
+			if !hasPK || shape.whereColName != pkCol.Name || pkCol.Type == collections.RowColFloat64 {
+				return nil, nil, false, nil
+			}
+		}
+		for _, cn := range shape.colNames {
+			if !isDirectPKPointScalarCol(schema, cn) {
+				return nil, nil, false, nil
+			}
+		}
+		p := &shape.preds[0]
+		var pv query.Value
+		if p.isParam {
+			if p.paramIdx < 0 || p.paramIdx >= len(params) || params[p.paramIdx].IsVec {
+				return nil, nil, false, nil
+			}
+			pv = params[p.paramIdx].Val
+		} else {
+			pv = p.lit
+		}
+		enc, ok := encodePKQueryValueForSeekInto(pkCol, pv, &pkStackBuf)
+		if !ok {
+			return nil, nil, false, nil
+		}
+		pointID = enc
+		outCols = shape.outCols
+		nonIDCols = shape.colNames
+	} else {
+		// Secondary direct branch: handles _id projections and/or WHERE _id = <lit|param>.
+		bin, ok := sel.Where.(*BinaryExpr)
+		if !ok || bin.Op != query.OpEq {
+			return nil, nil, false, nil
+		}
+		pkCol, hasPK := rowSchemaPrimaryKeyColumn(schema)
+		var (
+			valExpr      Expr
+			whereIsPK    bool
+			whereColName string
+		)
+		if id, ok := bin.Left.(*IdentExpr); ok {
+			if identMatchesColumn(id, "_id", sel.From.Name, sel.From.Alias) {
+				valExpr = bin.Right
+				whereColName = "_id"
+			} else if hasPK && pkCol.Type != collections.RowColFloat64 && identMatchesColumn(id, pkCol.Name, sel.From.Name, sel.From.Alias) {
+				valExpr = bin.Right
+				whereIsPK = true
+				whereColName = pkCol.Name
+			} else {
+				return nil, nil, false, nil
+			}
+		} else if id, ok := bin.Right.(*IdentExpr); ok {
+			if identMatchesColumn(id, "_id", sel.From.Name, sel.From.Alias) {
+				valExpr = bin.Left
+				whereColName = "_id"
+			} else if hasPK && pkCol.Type != collections.RowColFloat64 && identMatchesColumn(id, pkCol.Name, sel.From.Name, sel.From.Alias) {
+				valExpr = bin.Left
+				whereIsPK = true
+				whereColName = pkCol.Name
+			} else {
+				return nil, nil, false, nil
+			}
+		} else {
+			return nil, nil, false, nil
+		}
+		if len(sel.OrderBy) == 1 {
+			ob := sel.OrderBy[0]
+			if ob.HasNullsOrder {
+				return nil, nil, false, nil
+			}
+			obID, ok := ob.Expr.(*IdentExpr)
+			if !ok || !identMatchesColumn(obID, whereColName, sel.From.Name, sel.From.Alias) {
+				return nil, nil, false, nil
+			}
+		}
+		isParam, paramIdx, pv, ok := extractLitOrParamExpr(valExpr)
+		if !ok {
+			return nil, nil, false, nil
+		}
+		if isParam {
+			if paramIdx < 0 || paramIdx >= len(params) || params[paramIdx].IsVec {
+				return nil, nil, false, nil
+			}
+			pv = params[paramIdx].Val
+		}
+		if whereIsPK {
+			enc, ok := encodePKQueryValueForSeekInto(pkCol, pv, &pkStackBuf)
+			if !ok {
+				return nil, nil, false, nil
+			}
+			pointID = enc
+		} else {
+			if pv.Kind != query.KindString {
+				return nil, nil, false, nil
+			}
+			if idCol, ok := rowSchemaColumnByName(schema, "_id"); ok && isUUIDDeclaredType(idCol.DeclaredType) {
+				norm, ok := query.NormalizeUUID(pv.AsString())
+				if !ok {
+					// Fail closed so compiler/extractPointIDPredicate produces exact UUID error.
+					return nil, nil, false, nil
+				}
+				pointID = []byte(norm)
+			} else {
+				pointID = pv.Bytes
+			}
+		}
+
+		if nSel <= len(nonIDColsStack) {
+			nonIDCols = nonIDColsStack[:0]
+			outIsID = outIsIDStack[:nSel]
+		} else {
+			nonIDCols = make([]string, 0, nSel)
+			outIsID = make([]bool, nSel)
+		}
+		outCols = make([]string, nSel)
+		for i, item := range sel.Select {
+			if item.Star {
+				return nil, nil, false, nil
+			}
+			idExpr, ok := item.Expr.(*IdentExpr)
+			if !ok || idExpr == nil {
+				return nil, nil, false, nil
+			}
+			var colName string
+			switch len(idExpr.Parts) {
+			case 1:
+				colName = idExpr.Parts[0]
+			case 2:
+				qual := idExpr.Parts[0]
+				if qual != sel.From.Name && (sel.From.Alias == "" || qual != sel.From.Alias) {
+					return nil, nil, false, nil
+				}
+				colName = idExpr.Parts[1]
+			default:
+				return nil, nil, false, nil
+			}
+			if colName == "" || colName == "_doc" {
+				return nil, nil, false, nil
+			}
+			if colName == "_id" {
+				outIsID[i] = true
+				hasIDCol = true
+			} else {
+				if !isDirectPKPointScalarCol(schema, colName) {
+					return nil, nil, false, nil
+				}
+				nonIDCols = append(nonIDCols, colName)
+			}
+			if item.Alias != "" {
+				outCols[i] = item.Alias
+			} else {
+				outCols[i] = idExpr.Path()
+			}
+		}
+		if len(nonIDCols) > 0 {
+			fp, _, ok := col.BuildRowSchemaFastProjectionWithPK(nonIDCols, slotStack[:0])
+			if ok && fp.Schema == schema {
+				fastProj = fp
+				hasFastProj = true
+			}
+		}
+	}
+
+	if hasLimit && limitVal == 0 {
+		return &CompiledSelect{
+			LimitZero:  true,
+			Columns:    outCols,
+			DocColIdx:  -1,
+			DocFormat:  docFmt,
+			Collection: col,
+		}, &query.QueryResult{Columns: outCols}, true, nil
+	}
+
+	txPKFilterElidedHits.Add(1)
+	txDirectPKPointFastPathHits.Add(1)
+
+	maxMem := opts.MaxMemoryBytes
+	if maxMem <= 0 {
+		maxMem = query.DefaultMaxMemoryBytes
+	}
+
+	bufPtr := pkPointDocPool.Get().(*[]byte)
+	rawDoc, found, err := tx.GetInto(sel.From.Name, pointID, (*bufPtr)[:0])
+	if cap(rawDoc) <= 1<<20 {
+		*bufPtr = rawDoc[:0]
+	}
+	defer pkPointDocPool.Put(bufPtr)
+	if err != nil {
+		return nil, nil, true, err
+	}
+	if !found || offsetVal >= 1 {
+		return &CompiledSelect{
+			Columns:    outCols,
+			DocColIdx:  -1,
+			DocFormat:  docFmt,
+			Collection: col,
+		}, &query.QueryResult{Columns: outCols}, true, nil
+	}
+
+	docToExtract := rawDoc
+	recordPointLockedDoc := false
+	var (
+		prevMode  collections.RowLockMode
+		hadLock   bool
+		refreshed bool
+	)
+	if lockMode != collections.RowLockModeNone {
+		if tx.Isolation() == collections.IsolationReadCommitted {
+			prevMode, hadLock = tx.RowLockInfo(sel.From.Name, pointID)
+			acquired, refreshedDoc, refreshedExists, wasRefreshed, lerr := tx.LockKeyForReadCommittedRefresh(ctx, sel.From.Name, pointID, lockMode, lockNoWait, lockSkipLocked)
+			if lerr != nil {
+				return nil, nil, true, lerr
+			}
+			if !acquired {
+				return &CompiledSelect{
+					Columns:    outCols,
+					DocColIdx:  -1,
+					DocFormat:  docFmt,
+					Collection: col,
+				}, &query.QueryResult{Columns: outCols}, true, nil
+			}
+			refreshed = wasRefreshed
+			if refreshed {
+				if !refreshedExists {
+					tx.RestoreRowLock(sel.From.Name, pointID, prevMode, hadLock)
+					return &CompiledSelect{
+						Columns:    outCols,
+						DocColIdx:  -1,
+						DocFormat:  docFmt,
+						Collection: col,
+					}, &query.QueryResult{Columns: outCols}, true, nil
+				}
+				docToExtract = refreshedDoc
+			} else if lockMode == collections.RowLockModeUpdate {
+				recordPointLockedDoc = true
+			}
+		} else {
+			acquired, lerr := tx.LockKey(ctx, sel.From.Name, pointID, lockMode, lockNoWait, lockSkipLocked)
+			if lerr != nil {
+				return nil, nil, true, lerr
+			}
+			if !acquired {
+				return &CompiledSelect{
+					Columns:    outCols,
+					DocColIdx:  -1,
+					DocFormat:  docFmt,
+					Collection: col,
+				}, &query.QueryResult{Columns: outCols}, true, nil
+			}
+		}
+	}
+
+	var (
+		pr      *txPointSelectResult
+		cs      *CompiledSelect
+		res     *query.QueryResult
+		outRows []query.Row
+		rowVals []query.Value
+		idSlice []byte
+	)
+	usePooledResult := valChunker != nil && valChunker.usePool && nSel <= txPointSelectMaxPooledCols && len(pointID) <= txPointSelectMaxPooledIDLen
+	if usePooledResult {
+		pr = getTxPointSelectResult()
+		idSlice = pr.idBuf[:len(pointID)]
+		copy(idSlice, pointID)
+		rowVals = pr.vals[:nSel]
+		cs = &pr.cs
+		res = &pr.res
+		outRows = pr.row[:1]
+	} else {
+		idSlice = make([]byte, len(pointID))
+		copy(idSlice, pointID)
+		rowVals = make([]query.Value, nSel)
+		cs = &CompiledSelect{}
+		res = &query.QueryResult{}
+		outRows = make([]query.Row, 1)
+	}
+	releasePooledOnErr := func() {
+		if pr != nil {
+			pr.releaseFn()
+			pr = nil
+		}
+		if refreshed {
+			tx.RestoreRowLock(sel.From.Name, pointID, prevMode, hadLock)
+		}
+	}
+
+	if len(nonIDCols) > 0 {
+		var nonIDValsStack [8]query.Value
+		var nonIDVals []query.Value
+		if !hasIDCol {
+			nonIDVals = rowVals
+		} else if len(nonIDCols) <= len(nonIDValsStack) {
+			nonIDVals = nonIDValsStack[:len(nonIDCols)]
+		} else {
+			nonIDVals = make([]query.Value, len(nonIDCols))
+		}
+
+		var stagedRaw []byte
+		var hasStaged bool
+		if !refreshed {
+			stagedRaw, hasStaged = lookupStagedTemplateJSON(stagedTemplateJSON, sel.From.Name, pointID)
+		}
+		if hasStaged {
+			if err := extractJSONFieldsForTx(stagedRaw, nonIDCols, schema, nonIDVals); err != nil {
+				releasePooledOnErr()
+				return nil, nil, true, err
+			}
+		} else {
+			var scalarsStack [8]collections.ProjectedScalar
+			var scalars []collections.ProjectedScalar
+			if len(nonIDCols) <= len(scalarsStack) {
+				scalars = scalarsStack[:len(nonIDCols)]
+			} else {
+				scalars = make([]collections.ProjectedScalar, len(nonIDCols))
+			}
+			matched := false
+			if hasFastProj {
+				var eerr error
+				matched, eerr = fastProj.Extract(docToExtract, scalars)
+				if eerr != nil {
+					releasePooledOnErr()
+					return nil, nil, true, eerr
+				}
+			}
+			if matched {
+				for j := range scalars {
+					nonIDVals[j] = query.ValueFromProjectedScalar(scalars[j])
+				}
+			} else {
+				proj, perr := col.NewRowFieldProjector(nonIDCols, collections.RowFieldProjectorOptions{})
+				if perr != nil {
+					releasePooledOnErr()
+					return nil, nil, true, perr
+				}
+				_, xerr := proj.Extract(docToExtract, scalars)
+				_ = proj.Close()
+				if xerr != nil {
+					releasePooledOnErr()
+					return nil, nil, true, xerr
+				}
+				if ferr := fillTupleFromScalarsForTx(col, docFmt, docToExtract, nonIDCols, scalars, nonIDVals); ferr != nil {
+					releasePooledOnErr()
+					return nil, nil, true, ferr
+				}
+			}
+		}
+
+		if !hasIDCol {
+			for i := range rowVals {
+				rowVals[i] = cloneTxSelectValueOwned(rowVals[i])
+			}
+		} else {
+			nonIDIdx := 0
+			for i := 0; i < nSel; i++ {
+				if outIsID[i] {
+					rowVals[i] = query.Value{Kind: query.KindString, Bytes: idSlice}
+				} else {
+					rowVals[i] = cloneTxSelectValueOwned(nonIDVals[nonIDIdx])
+					nonIDIdx++
+				}
+			}
+		}
+	} else {
+		for i := 0; i < nSel; i++ {
+			rowVals[i] = query.Value{Kind: query.KindString, Bytes: idSlice}
+		}
+	}
+
+	rowBytes := int64(len(idSlice)) + 64
+	for _, v := range rowVals {
+		rowBytes += query.ValueApproxBytes(v)
+	}
+	if maxMem > 0 && rowBytes > maxMem {
+		releasePooledOnErr()
+		return nil, nil, true, query.ErrMemoryLimitExceeded
+	}
+	outRows[0] = query.Row{
+		ID:     idSlice,
+		Values: rowVals,
+	}
+	if err := checkTxResultSize(outRows, opts.MaxResultBytes); err != nil {
+		releasePooledOnErr()
+		return nil, nil, true, err
+	}
+	if recordPointLockedDoc && (maxMem <= 0 || int64(len(rawDoc)) <= maxMem-rowBytes) {
+		tx.RecordLockedReadDoc(sel.From.Name, idSlice, rawDoc)
+	}
+
+	*cs = CompiledSelect{
+		Columns:    outCols,
+		DocColIdx:  -1,
+		DocFormat:  docFmt,
+		Collection: col,
+	}
+	*res = query.QueryResult{
+		Columns: outCols,
+		Rows:    outRows,
+	}
+	if pr != nil {
+		valChunker.pointRes = pr
+	}
+	return cs, res, true, nil
+}
+
 func executeSelectInTxCore(
 	ctx context.Context,
 	col *collections.Collection,
@@ -6313,6 +7086,10 @@ func executeSelectInTxCore(
 	txMeta, err := tx.MetaView(sel.From.Name)
 	if err != nil {
 		return nil, nil, err
+	}
+
+	if cs, res, handled, derr := tryExecuteDirectPKPointSelectInTx(ctx, col, mgr, tx, txMeta, stagedTemplateJSON, sel, params, opts, valChunker); handled {
+		return cs, res, derr
 	}
 
 	var qParamsBuf [8]query.Value

@@ -1515,6 +1515,255 @@ func TestTextV2RewriteBlockCacheLegacyScratchAndIndexWithinMaxBytes(t *testing.T
 	})
 }
 
+func TestTextV2RewriteBlockCacheRawScratchMultiEvictionPeakStaysWithinMaxBytes(t *testing.T) {
+	opts := treedb.OptionsFor(treedb.ProfileNoWALFast, t.TempDir())
+	opts.DisableBackgroundPrune = true
+	opts.BackgroundCheckpointInterval = -1
+	opts.BackgroundCheckpointIdleDuration = -1
+	d, cleanup, err := treedb.OpenBackendWithCachedLeafLog(opts)
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	defer func() { _ = cleanup() }()
+
+	mgr := NewCollectionManager(d)
+	if _, err := mgr.CreateCollection(&CollectionMeta{Name: "docs"}); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection("docs")
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+	// Create a docMap block ~2 KiB raw so cap(raw) <= maxBytes/4 (maxBytes = 10 KiB)
+	// while requiring >= 2 LRU evictions of 512 B blocks to fit.
+	const docsN = 32
+	ids := make([][]byte, docsN)
+	docs := make([][]byte, docsN)
+	for i := 0; i < docsN; i++ {
+		ids[i] = []byte(fmt.Sprintf("%s-%04d", strings.Repeat("p/", 26), i))
+		docs[i] = []byte(`{"body":"multievict"}`)
+	}
+	if _, err := col.InsertBatch(ids, docs); err != nil {
+		t.Fatalf("InsertBatch: %v", err)
+	}
+	def := TextIndexDefinition{Name: "lexical", Version: TextIndexVersionV2, Fields: []TextIndexField{{Field: "body"}}}
+	if _, _, err := col.CreateTextIndex(def); err != nil {
+		t.Fatalf("CreateTextIndex: %v", err)
+	}
+
+	const maxBytes = 10 << 10 // maxBytes/4 = 2560 B
+	withTextCatalog(t, d, "docs", func(snap *backenddb.Snapshot, catalog *collectionCatalog) {
+		idxDef, ok := findTextIndex(catalog.meta.TextIndexes, "lexical")
+		if !ok {
+			t.Fatal("missing lexical index")
+		}
+		searchCtx, err := newTextV2SearchContext(snap, catalog, idxDef, nil)
+		if err != nil {
+			t.Fatalf("newTextV2SearchContext: %v", err)
+		}
+		cache := &textV2RewriteBlockCache{maxBytes: maxBytes}
+		defer cache.close()
+
+		// Fill cache near maxBytes with small cached norm blocks (20 entries = 480 B each).
+		const smallEntries = 20
+		for i := 0; i < 16; i++ {
+			key := textV2RewriteBlockKey{kind: textV2RewriteBlockKindNorm, blockStart: uint64(i*128 + 1)}
+			cached, err := cache.put(key, textV2RewriteDecodedBlock{
+				entries: make([]textV2RewriteValidityEntry, smallEntries),
+			})
+			if err != nil || !cached {
+				t.Fatalf("seed put(%d) cached=%v err=%v", i, cached, err)
+			}
+		}
+		if cache.retainedBytes > maxBytes || cache.peakBytes > maxBytes {
+			t.Fatalf("seed exceeded maxBytes: retained=%d peak=%d max=%d", cache.retainedBytes, cache.peakBytes, maxBytes)
+		}
+		if cache.retainedBytes < maxBytes-1536 {
+			t.Fatalf("expected seeded cache near maxBytes=%d, got retained=%d", maxBytes, cache.retainedBytes)
+		}
+		evictionsBefore := cache.evictions
+
+		var keyBuf [10]byte
+		keyBuf[0] = textV2KeyVersion
+		keyBuf[1] = textV2KeyKindBlock
+		binary.BigEndian.PutUint64(keyBuf[2:], 1)
+		raw, found, err := cache.getLegacyBlockRaw(snap, catalog, textV2RewriteBlockKindDocMap, searchCtx.docMapRootName, keyBuf[:])
+		if err != nil || !found {
+			t.Fatalf("getLegacyBlockRaw found=%v err=%v", found, err)
+		}
+		if cap(raw) > maxBytes/4 {
+			t.Fatalf("fixture raw cap=%d exceeded maxBytes/4=%d", cap(raw), maxBytes/4)
+		}
+		evictionsDelta := cache.evictions - evictionsBefore
+		if evictionsDelta < 2 {
+			t.Fatalf("expected >= 2 LRU evictions to retain rawScratch (cap=%d), got %d", cap(raw), evictionsDelta)
+		}
+		if cache.scratchBytes() != cap(raw) {
+			t.Fatalf("expected rawScratch retained with cap=%d, got %d", cap(raw), cache.scratchBytes())
+		}
+		if cache.retainedBytes > maxBytes || cache.peakBytes > maxBytes {
+			t.Fatalf("rawScratch multi-eviction inflated peakBytes past cap: retained=%d peak=%d max=%d", cache.retainedBytes, cache.peakBytes, maxBytes)
+		}
+	})
+}
+
+func TestTextV2RewriteTermSlabBindingAndResetClearNoPinning(t *testing.T) {
+	opts := treedb.OptionsFor(treedb.ProfileNoWALFast, t.TempDir())
+	opts.DisableBackgroundPrune = true
+	opts.BackgroundCheckpointInterval = -1
+	opts.BackgroundCheckpointIdleDuration = -1
+	d, cleanup, err := treedb.OpenBackendWithCachedLeafLog(opts)
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	defer func() { _ = cleanup() }()
+
+	mgr := NewCollectionManager(d)
+	if _, err := mgr.CreateCollection(&CollectionMeta{Name: "docs"}); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection("docs")
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+
+	// Create 300 docs with 4 fields sharing "aaa_multiblock" across >= 3 sealed
+	// blocks plus multiple micro blocks (via updates) so scanTextV2PostingRewriteTerms
+	// grows both keySlab and freqSlab multiple times mid-term, followed by a
+	// smaller single-block term "zzz_small".
+	const docsN = 300
+	ids := make([][]byte, docsN)
+	docs := make([][]byte, docsN)
+	for i := 0; i < docsN; i++ {
+		ids[i] = []byte(fmt.Sprintf("doc-%04d", i))
+		docs[i] = []byte(`{"f0":"aaa_multiblock","f1":"aaa_multiblock","f2":"aaa_multiblock","f3":"aaa_multiblock"}`)
+	}
+	if _, err := col.InsertBatch(ids, docs); err != nil {
+		t.Fatalf("InsertBatch: %v", err)
+	}
+	def := TextIndexDefinition{
+		Name:    "lexical",
+		Version: TextIndexVersionV2,
+		Fields: []TextIndexField{
+			{Field: "f0"}, {Field: "f1"}, {Field: "f2"}, {Field: "f3"},
+		},
+	}
+	if _, _, err := col.CreateTextIndex(def); err != nil {
+		t.Fatalf("CreateTextIndex: %v", err)
+	}
+	// Add 12 individual inserts so "aaa_multiblock" emits 12 distinct micro
+	// posting blocks (15 total blocks, forcing multiple keySlab reallocations)
+	// and "zzz_small" has 1 small block.
+	for i := 0; i < 12; i++ {
+		if _, err := col.Insert(
+			[]byte(fmt.Sprintf("doc-extra-%02d", i)),
+			[]byte(`{"f0":"aaa_multiblock","f1":"aaa_multiblock","f2":"aaa_multiblock","f3":"aaa_multiblock"}`),
+		); err != nil {
+			t.Fatalf("Insert extra(%d): %v", i, err)
+		}
+	}
+	if _, err := col.Insert([]byte("doc-small"), []byte(`{"f0":"zzz_small"}`)); err != nil {
+		t.Fatalf("Insert small: %v", err)
+	}
+
+	ptrInByteSlab := func(slice, slab []byte) bool {
+		if len(slice) == 0 || len(slab) == 0 {
+			return false
+		}
+		base := uintptr(unsafe.Pointer(&slab[0]))
+		end := base + uintptr(cap(slab))
+		p := uintptr(unsafe.Pointer(&slice[0]))
+		return p >= base && p < end
+	}
+	ptrInUint32Slab := func(slice, slab []uint32) bool {
+		if len(slice) == 0 || len(slab) == 0 {
+			return false
+		}
+		base := uintptr(unsafe.Pointer(&slab[0]))
+		end := base + uintptr(cap(slab))*unsafe.Sizeof(uint32(0))
+		p := uintptr(unsafe.Pointer(&slice[0]))
+		return p >= base && p < end
+	}
+
+	pbRoot := collectionTextV2PostingBlocksRootName("docs", "lexical")
+	var sawMulti, sawSmall bool
+	var capturedReusable *textV2PostingRewriteTerm
+	withTextCatalog(t, d, "docs", func(snap *backenddb.Snapshot, catalog *collectionCatalog) {
+		err := scanTextV2PostingRewriteTerms(snap, catalog, pbRoot, nil, func(term *textV2PostingRewriteTerm) error {
+			capturedReusable = term
+			switch term.term {
+			case "aaa_multiblock":
+				sawMulti = true
+				if len(term.oldKeys) < 10 || len(term.entries) < 300 {
+					t.Fatalf("unexpected multi-block term shape: keys=%d entries=%d", len(term.oldKeys), len(term.entries))
+				}
+				for i, k := range term.oldKeys {
+					if !ptrInByteSlab(k, term.keySlab) {
+						t.Fatalf("oldKeys[%d] points outside final keySlab (pins superseded slab)", i)
+					}
+				}
+				for i, e := range term.entries {
+					if !ptrInUint32Slab(e.FieldFrequencies, term.freqSlab) {
+						t.Fatalf("entries[%d].FieldFrequencies points outside final freqSlab (pins superseded slab)", i)
+					}
+				}
+				// Populate term.live as processRewriteTerm would so we verify reset clears it too.
+				term.live = append(term.live[:0], term.entries...)
+			case "zzz_small":
+				sawSmall = true
+				if len(term.oldKeys) != 1 || len(term.entries) != 1 {
+					t.Fatalf("unexpected small term shape: keys=%d entries=%d", len(term.oldKeys), len(term.entries))
+				}
+				if !ptrInByteSlab(term.oldKeys[0], term.keySlab) {
+					t.Fatal("small term oldKeys[0] points outside final keySlab")
+				}
+				if !ptrInUint32Slab(term.entries[0].FieldFrequencies, term.freqSlab) {
+					t.Fatal("small term entries[0].FieldFrequencies points outside final freqSlab")
+				}
+				// Verify tail slots past len were cleared by reset() after the large term.
+				fullKeys := term.oldKeys[:cap(term.oldKeys)]
+				for i := len(term.oldKeys); i < len(fullKeys); i++ {
+					if fullKeys[i] != nil {
+						t.Fatalf("oldKeys tail slot[%d] not cleared after reset", i)
+					}
+				}
+				fullEntries := term.entries[:cap(term.entries)]
+				for i := len(term.entries); i < len(fullEntries); i++ {
+					if fullEntries[i].FieldFrequencies != nil {
+						t.Fatalf("entries tail slot[%d].FieldFrequencies not cleared after reset", i)
+					}
+				}
+				fullLive := term.live[:cap(term.live)]
+				for i := len(term.live); i < len(fullLive); i++ {
+					if fullLive[i].FieldFrequencies != nil {
+						t.Fatalf("live tail slot[%d].FieldFrequencies not cleared after reset", i)
+					}
+				}
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("scanTextV2PostingRewriteTerms: %v", err)
+		}
+	})
+	if !sawMulti || !sawSmall {
+		t.Fatalf("missing expected terms: sawMulti=%v sawSmall=%v", sawMulti, sawSmall)
+	}
+	// After scanTextV2PostingRewriteTerms returns, deferred reset("") clears all slots.
+	if capturedReusable != nil {
+		for i, k := range capturedReusable.oldKeys[:cap(capturedReusable.oldKeys)] {
+			if k != nil {
+				t.Fatalf("post-scan oldKeys[%d] not cleared", i)
+			}
+		}
+		for i, e := range capturedReusable.entries[:cap(capturedReusable.entries)] {
+			if e.FieldFrequencies != nil {
+				t.Fatalf("post-scan entries[%d].FieldFrequencies not cleared", i)
+			}
+		}
+	}
+}
+
 func TestTextV2RewriteScanReclaimsCacheOnReadSideCOWPressure(t *testing.T) {
 	dir := t.TempDir()
 	opts := treedb.OptionsFor(treedb.ProfileNoWALFast, dir)

@@ -148,11 +148,18 @@ type TextIndexRewriteStats struct {
 	BudgetExhaustedReason string `json:"budget_exhausted_reason,omitempty"`
 }
 
+type textV2RewriteSpan struct {
+	off    int
+	length int
+}
+
 type textV2PostingRewriteTerm struct {
 	term                  string
 	oldKeys               [][]byte
+	keySpans              []textV2RewriteSpan
 	keySlab               []byte
 	entries               []textV2PostingBlockEntry
+	freqSpans             []textV2RewriteSpan
 	live                  []textV2PostingBlockEntry
 	freqSlab              []uint32
 	liveByOrd             map[uint64]textV2PostingBlockEntry
@@ -169,9 +176,14 @@ type textV2PostingRewriteTerm struct {
 
 func (t *textV2PostingRewriteTerm) reset(term string) {
 	t.term = term
+	clear(t.oldKeys)
 	t.oldKeys = t.oldKeys[:0]
+	t.keySpans = t.keySpans[:0]
 	t.keySlab = t.keySlab[:0]
+	clear(t.entries)
 	t.entries = t.entries[:0]
+	t.freqSpans = t.freqSpans[:0]
+	clear(t.live)
 	t.live = t.live[:0]
 	t.freqSlab = t.freqSlab[:0]
 	if len(t.liveByOrd) > 0 {
@@ -186,6 +198,29 @@ func (t *textV2PostingRewriteTerm) reset(term string) {
 	t.nonSealed = false
 	t.firstBlockRawBytes = 0
 	t.firstBlockHasChecksum = false
+}
+
+// bindSlabs materializes oldKeys and entries[i].FieldFrequencies against the
+// final keySlab and freqSlab backing arrays once all posting blocks for the
+// term have been appended, preventing superseded growth slabs from being pinned.
+func (t *textV2PostingRewriteTerm) bindSlabs() {
+	if len(t.keySpans) > 0 {
+		clear(t.oldKeys)
+		t.oldKeys = t.oldKeys[:0]
+		if cap(t.oldKeys) < len(t.keySpans) {
+			t.oldKeys = make([][]byte, 0, len(t.keySpans))
+		}
+		for _, span := range t.keySpans {
+			end := span.off + span.length
+			t.oldKeys = append(t.oldKeys, t.keySlab[span.off:end:end])
+		}
+	}
+	for i, span := range t.freqSpans {
+		if span.length > 0 {
+			end := span.off + span.length
+			t.entries[i].FieldFrequencies = t.freqSlab[span.off:end:end]
+		}
+	}
 }
 
 const textV2RewriteBlockCacheDefaultMaxBytes = 8 << 20
@@ -1065,18 +1100,20 @@ func (cache *textV2RewriteBlockCache) getLegacyBlockRaw(snap *backenddb.Snapshot
 	}
 	maxBytes := cache.effectiveMaxBytes()
 	// Retain rawScratch only when it fits comfortably within the cache byte cap
-	// (<= maxBytes/4 so cached validity blocks retain >= 75% of the budget, and
-	// totalRetainedBytes never exceeds maxBytes). Oversized scratch buffers are
-	// dropped immediately after synchronous decode.
+	// (<= maxBytes/4 so cached validity blocks retain >= 75% of the budget).
+	// Evict BEFORE assigning cache.rawScratch so intermediate evictHandle ->
+	// syncRetainedBytes() calls never observe an over-cap total and inflate peakBytes.
 	if raw != nil && cap(raw) <= maxBytes/4 {
-		cache.rawScratch = raw
-		for cache.tail != 0 && cache.entryRetainedBytes+cache.indexBytes()+cache.scratchBytes() > maxBytes {
+		newScratchBytes := cap(raw)
+		for cache.tail != 0 && cache.entryRetainedBytes+cache.indexBytes()+newScratchBytes > maxBytes {
 			cache.evictTail()
 		}
-		if cache.count == 0 && cache.entryRetainedBytes+cache.indexBytes()+cache.scratchBytes() > maxBytes {
+		if cache.count == 0 && cache.entryRetainedBytes+cache.indexBytes()+newScratchBytes > maxBytes {
 			cache.dropIndex()
 		}
-		if cache.entryRetainedBytes+cache.indexBytes()+cache.scratchBytes() > maxBytes {
+		if cache.entryRetainedBytes+cache.indexBytes()+newScratchBytes <= maxBytes {
+			cache.rawScratch = raw[:0]
+		} else {
 			cache.rawScratch = nil
 		}
 		cache.syncRetainedBytes()
@@ -2208,6 +2245,7 @@ func (p *textV2RewritePlan) processRewriteTerm(
 	if term.oldBlocks == 1 {
 		live = term.live
 	} else {
+		clear(term.live)
 		live = term.live[:0]
 		for _, entry := range term.liveByOrd {
 			if checkBudget != nil {
@@ -2378,6 +2416,7 @@ func (term *textV2PostingRewriteTerm) filterCurrentEntries(snap *backenddb.Snaps
 	}
 	singleBlock := term.oldBlocks == 1
 	if singleBlock {
+		clear(term.live)
 		term.live = term.live[:0]
 	} else if term.liveByOrd == nil {
 		term.liveByOrd = make(map[uint64]textV2PostingBlockEntry)
@@ -2432,11 +2471,13 @@ func scanTextV2PostingRewriteTerms(snap *backenddb.Snapshot, catalog *collection
 	}
 	defer func() { _ = it.Close() }()
 	reusable := &textV2PostingRewriteTerm{liveByOrd: make(map[uint64]textV2PostingBlockEntry)}
+	defer reusable.reset("")
 	hasCurrent := false
 	flush := func() error {
 		if !hasCurrent {
 			return nil
 		}
+		reusable.bindSlabs()
 		return fn(reusable)
 	}
 	formatKey := encodeTextV2FormatKey()
@@ -2496,7 +2537,7 @@ func scanTextV2PostingRewriteTerms(snap *backenddb.Snapshot, catalog *collection
 		}
 		keyOff := len(reusable.keySlab)
 		reusable.keySlab = append(reusable.keySlab, keyBytes...)
-		reusable.oldKeys = append(reusable.oldKeys, reusable.keySlab[keyOff:len(reusable.keySlab):len(reusable.keySlab)])
+		reusable.keySpans = append(reusable.keySpans, textV2RewriteSpan{off: keyOff, length: len(keyBytes)})
 		if reusable.oldBlocks == 0 {
 			reusable.firstBlockRawBytes = len(raw)
 			reusable.firstBlockHasChecksum = scanner.ChecksumVerified()
@@ -2517,18 +2558,18 @@ func scanTextV2PostingRewriteTerms(snap *backenddb.Snapshot, catalog *collection
 		var entry textV2PostingBlockEntry
 		for scanner.Next(&entry) {
 			reusable.postings++
-			var freqs []uint32
+			var freqSpan textV2RewriteSpan
 			if len(entry.FieldFrequencies) > 0 {
 				off := len(reusable.freqSlab)
 				reusable.freqSlab = append(reusable.freqSlab, entry.FieldFrequencies...)
-				freqs = reusable.freqSlab[off : off+len(entry.FieldFrequencies) : off+len(entry.FieldFrequencies)]
+				freqSpan = textV2RewriteSpan{off: off, length: len(entry.FieldFrequencies)}
 			}
+			reusable.freqSpans = append(reusable.freqSpans, freqSpan)
 			reusable.entries = append(reusable.entries, textV2PostingBlockEntry{
-				Ordinal:          entry.Ordinal,
-				Generation:       entry.Generation,
-				TermFrequency:    entry.TermFrequency,
-				FieldFrequencies: freqs,
-				Flags:            entry.Flags,
+				Ordinal:       entry.Ordinal,
+				Generation:    entry.Generation,
+				TermFrequency: entry.TermFrequency,
+				Flags:         entry.Flags,
 			})
 		}
 		if err := scanner.Err(); err != nil {

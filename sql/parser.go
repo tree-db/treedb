@@ -118,6 +118,16 @@ func (c *ParseCache) Get(sqlStr string) (Stmt, bool) {
 // Put inserts or updates a parsed Stmt in the sharded cache using clock
 // (second-chance) eviction.
 func (c *ParseCache) Put(sqlStr string, stmt Stmt) {
+	c.put(sqlStr, stmt, true)
+}
+
+// putOwned inserts or updates a parsed Stmt in the sharded cache using an
+// already-owned SQL string key without cloning it a second time.
+func (c *ParseCache) putOwned(ownedSQL string, stmt Stmt) {
+	c.put(ownedSQL, stmt, false)
+}
+
+func (c *ParseCache) put(sqlStr string, stmt Stmt, cloneKey bool) {
 	s := c.shardFor(sqlStr)
 	s.mu.Lock()
 	if idx, ok := s.index[sqlStr]; ok {
@@ -150,7 +160,10 @@ func (c *ParseCache) Put(sqlStr string, stmt Stmt) {
 			break
 		}
 	}
-	key := strings.Clone(sqlStr)
+	key := sqlStr
+	if cloneKey {
+		key = strings.Clone(sqlStr)
+	}
 	e := &s.entries[idx]
 	e.key = key
 	e.stmt = stmt

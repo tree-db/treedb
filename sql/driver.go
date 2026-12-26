@@ -1386,6 +1386,14 @@ func (c *sqlConn) finishAutocommitSessionUndo(active, prevInStmt bool, undoStart
 }
 
 func (c *sqlConn) ExecContext(ctx context.Context, queryStr string, args []driver.NamedValue) (driver.Result, error) {
+	return c.execContextCore(ctx, queryStr, nil, false, args)
+}
+
+func (c *sqlConn) execContextParams(ctx context.Context, queryStr string, params []ParamValue) (driver.Result, error) {
+	return c.execContextCore(ctx, queryStr, params, true, nil)
+}
+
+func (c *sqlConn) execContextCore(ctx context.Context, queryStr string, params []ParamValue, useParams bool, args []driver.NamedValue) (driver.Result, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -1393,16 +1401,28 @@ func (c *sqlConn) ExecContext(ctx context.Context, queryStr string, args []drive
 	if err != nil {
 		return nil, err
 	}
+	argCount := len(args)
+	if useParams {
+		argCount = len(params)
+	}
 	if c.txAbortedByDeadlock {
 		if len(parts) <= 1 {
 			if kind, ok := matchSQLTxnControl(queryStr); ok {
-				return c.execSQLTxnControl(ctx, kind, args)
+				rawArgs := args
+				if useParams && len(params) > 0 {
+					rawArgs = paramValuesToNamedValues(params)
+				}
+				return c.execSQLTxnControl(ctx, kind, rawArgs)
 			}
 			if kind, spName, matched, err := matchSQLSavepointControl(queryStr); matched {
 				if err != nil {
 					return nil, err
 				}
-				return c.execSQLSavepointControl(ctx, kind, spName, args)
+				rawArgs := args
+				if useParams && len(params) > 0 {
+					rawArgs = paramValuesToNamedValues(params)
+				}
+				return c.execSQLSavepointControl(ctx, kind, spName, rawArgs)
 			}
 		}
 		return nil, schemaErr("25P02", "current transaction is aborted due to deadlock, commands ignored until end of transaction block")
@@ -1421,7 +1441,7 @@ func (c *sqlConn) ExecContext(ctx context.Context, queryStr string, args []drive
 			nParams    int
 		}
 		parsed := make([]parsedBatchPart, len(parts))
-		remainingParams := len(args)
+		remainingParams := argCount
 		tooManyParams := false
 		hasParseErr := false
 		for i, part := range parts {
@@ -1456,10 +1476,10 @@ func (c *sqlConn) ExecContext(ctx context.Context, queryStr string, args []drive
 		}
 		if !hasParseErr && (tooManyParams || remainingParams != 0) {
 			if tooManyParams {
-				return nil, fmt.Errorf("%w: statement batch requires more than %d arguments", ErrSyntax, len(args))
+				return nil, fmt.Errorf("%w: statement batch requires more than %d arguments", ErrSyntax, argCount)
 			}
-			expected := len(args) - remainingParams
-			return nil, fmt.Errorf("%w: expected %d statement arguments, got %d", ErrSyntax, expected, len(args))
+			expected := argCount - remainingParams
+			return nil, fmt.Errorf("%w: expected %d statement arguments, got %d", ErrSyntax, expected, argCount)
 		}
 		// Any transaction opened during this batch must be rolled back if a
 		// subsequent statement in the batch fails, so a failed batch never
@@ -1498,17 +1518,36 @@ func (c *sqlConn) ExecContext(ctx context.Context, queryStr string, args []drive
 				rollbackBatchTx()
 				return nil, p.parseErr
 			}
-			var stmtArgs []driver.NamedValue
-			if p.nParams > 0 {
-				if p.nParams > len(args)-argOff {
-					rollbackBatchTx()
-					return nil, fmt.Errorf("%w: statement requires %d arguments, only %d remaining", ErrSyntax, p.nParams, len(args)-argOff)
-				}
-				stmtArgs = args[argOff : argOff+p.nParams]
-				argOff += p.nParams
-			}
 			undoActive, prevInStmt, undoStart := c.beginAutocommitSessionUndo(ctx)
-			res, err := c.execDMLAST(ctx, p.stmt, stmtArgs)
+			var (
+				res driver.Result
+				err error
+			)
+			if useParams {
+				var stmtParams []ParamValue
+				if p.nParams > 0 {
+					if p.nParams > len(params)-argOff {
+						c.finishAutocommitSessionUndo(undoActive, prevInStmt, undoStart, ErrSyntax)
+						rollbackBatchTx()
+						return nil, fmt.Errorf("%w: statement requires %d arguments, only %d remaining", ErrSyntax, p.nParams, len(params)-argOff)
+					}
+					stmtParams = params[argOff : argOff+p.nParams]
+					argOff += p.nParams
+				}
+				res, err = c.execDMLASTParams(ctx, p.stmt, stmtParams)
+			} else {
+				var stmtArgs []driver.NamedValue
+				if p.nParams > 0 {
+					if p.nParams > len(args)-argOff {
+						c.finishAutocommitSessionUndo(undoActive, prevInStmt, undoStart, ErrSyntax)
+						rollbackBatchTx()
+						return nil, fmt.Errorf("%w: statement requires %d arguments, only %d remaining", ErrSyntax, p.nParams, len(args)-argOff)
+					}
+					stmtArgs = args[argOff : argOff+p.nParams]
+					argOff += p.nParams
+				}
+				res, err = c.execDMLAST(ctx, p.stmt, stmtArgs)
+			}
 			c.finishAutocommitSessionUndo(undoActive, prevInStmt, undoStart, err)
 			if err != nil {
 				rollbackBatchTx()
@@ -1516,41 +1555,70 @@ func (c *sqlConn) ExecContext(ctx context.Context, queryStr string, args []drive
 			}
 			lastRes = res
 		}
-		if argOff != len(args) {
+		if argOff != argCount {
 			rollbackBatchTx()
-			return nil, fmt.Errorf("%w: expected %d statement arguments, got %d", ErrSyntax, argOff, len(args))
+			return nil, fmt.Errorf("%w: expected %d statement arguments, got %d", ErrSyntax, argOff, argCount)
 		}
 		return lastRes, nil
 	}
 	if kind, ok := matchSQLTxnControl(queryStr); ok {
-		return c.execSQLTxnControl(ctx, kind, args)
+		rawArgs := args
+		if useParams && len(params) > 0 {
+			rawArgs = paramValuesToNamedValues(params)
+		}
+		return c.execSQLTxnControl(ctx, kind, rawArgs)
 	}
 	if kind, spName, matched, err := matchSQLSavepointControl(queryStr); matched {
 		if err != nil {
 			return nil, err
 		}
-		return c.execSQLSavepointControl(ctx, kind, spName, args)
+		rawArgs := args
+		if useParams && len(params) > 0 {
+			rawArgs = paramValuesToNamedValues(params)
+		}
+		return c.execSQLSavepointControl(ctx, kind, spName, rawArgs)
 	}
 	if sessCmd, matched, err := matchSQLSessionSet(queryStr); matched {
 		if err != nil {
 			return nil, err
 		}
-		return c.execSessionSetting(sessCmd, args)
+		rawArgs := args
+		if useParams && len(params) > 0 {
+			rawArgs = paramValuesToNamedValues(params)
+		}
+		return c.execSessionSetting(sessCmd, rawArgs)
 	}
 	if IsCopyFromFileStatement(queryStr) {
-		return c.execCopyFromFile(ctx, queryStr, args)
+		rawArgs := args
+		if useParams && len(params) > 0 {
+			rawArgs = paramValuesToNamedValues(params)
+		}
+		return c.execCopyFromFile(ctx, queryStr, rawArgs)
 	}
 	stmt, err := c.connector.cfg.parseCache.Parse(queryStr)
 	if err != nil {
 		return nil, err
 	}
 	undoActive, prevInStmt, undoStart := c.beginAutocommitSessionUndo(ctx)
-	res, err := c.execDMLAST(ctx, stmt, args)
+	var res driver.Result
+	if useParams {
+		res, err = c.execDMLASTParams(ctx, stmt, params)
+	} else {
+		res, err = c.execDMLAST(ctx, stmt, args)
+	}
 	c.finishAutocommitSessionUndo(undoActive, prevInStmt, undoStart, err)
 	return res, err
 }
 
 func (c *sqlConn) execQueryAST(ctx context.Context, stmt Stmt, args []driver.NamedValue) (driver.Rows, error) {
+	return c.execQueryASTCore(ctx, stmt, nil, false, args)
+}
+
+func (c *sqlConn) execQueryASTParams(ctx context.Context, stmt Stmt, params []ParamValue) (driver.Rows, error) {
+	return c.execQueryASTCore(ctx, stmt, params, true, nil)
+}
+
+func (c *sqlConn) execQueryASTCore(ctx context.Context, stmt Stmt, params []ParamValue, useParams bool, args []driver.NamedValue) (driver.Rows, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -1566,12 +1634,20 @@ func (c *sqlConn) execQueryAST(ctx context.Context, stmt Stmt, args []driver.Nam
 			}
 		}()
 	}
+	argCount := len(args)
+	if useParams {
+		argCount = len(params)
+	}
 	if isPreparedCommandStmt(stmt) {
-		return c.queryPreparedCommand(ctx, stmt, args)
+		rawArgs := args
+		if useParams {
+			rawArgs = paramValuesToNamedValues(params)
+		}
+		return c.queryPreparedCommand(ctx, stmt, rawArgs)
 	}
 	if _, ok := stmt.(*ShowSearchPathStmt); ok {
-		if len(args) != 0 {
-			return nil, fmt.Errorf("%w: SHOW search_path takes no arguments, got %d", ErrSyntax, len(args))
+		if argCount != 0 {
+			return nil, fmt.Errorf("%w: SHOW search_path takes no arguments, got %d", ErrSyntax, argCount)
 		}
 		return &showSearchPathRows{val: c.formatSearchPath()}, nil
 	}
@@ -1582,7 +1658,11 @@ func (c *sqlConn) execQueryAST(ctx context.Context, stmt Stmt, args []driver.Nam
 		stmt = resolved
 	}
 	if expDML, ok := stmt.(*ExplainDMLStmt); ok {
-		return c.execExplainDML(ctx, expDML, args)
+		rawArgs := args
+		if useParams {
+			rawArgs = paramValuesToNamedValues(params)
+		}
+		return c.execExplainDML(ctx, expDML, rawArgs)
 	}
 	if expanded, err := expandUserFunctionsInStmt(ctx, c.connector.mgr, stmt); err != nil {
 		return nil, err
@@ -1598,17 +1678,20 @@ func (c *sqlConn) execQueryAST(ctx context.Context, stmt Stmt, args []driver.Nam
 		}
 	}
 	if c.activeTx != nil {
+		if useParams {
+			return c.execQueryASTInTxParams(ctx, stmt, params)
+		}
 		return c.execQueryASTInTx(ctx, stmt, args)
 	}
 	if s, ok := stmt.(*ShowCreateTableStmt); ok {
-		if len(args) != 0 {
-			return nil, fmt.Errorf("%w: SHOW CREATE TABLE takes no arguments, got %d", ErrSyntax, len(args))
+		if argCount != 0 {
+			return nil, fmt.Errorf("%w: SHOW CREATE TABLE takes no arguments, got %d", ErrSyntax, argCount)
 		}
 		return execShowCreateTableWithDefault(ctx, c.connector.mgr, s.Table, c.connector.cfg.defaultCompressionProfile)
 	}
 	if _, ok := stmt.(*ShowTablesStmt); ok {
-		if len(args) != 0 {
-			return nil, fmt.Errorf("%w: SHOW TABLES takes no arguments, got %d", ErrSyntax, len(args))
+		if argCount != 0 {
+			return nil, fmt.Errorf("%w: SHOW TABLES takes no arguments, got %d", ErrSyntax, argCount)
 		}
 		tables, err := ListTables(ctx, c.connector.mgr)
 		if err != nil {
@@ -1624,8 +1707,8 @@ func (c *sqlConn) execQueryAST(ctx context.Context, stmt Stmt, args []driver.Nam
 		if c.inReadOnlyTx {
 			return nil, fmt.Errorf("%w: write statements are not permitted in read-only transactions", ErrTransactionsUnsupported)
 		}
-		if len(args) != s.NumParam {
-			return nil, fmt.Errorf("%w: expected %d query arguments, got %d", ErrSyntax, s.NumParam, len(args))
+		if argCount != s.NumParam {
+			return nil, fmt.Errorf("%w: expected %d query arguments, got %d", ErrSyntax, s.NumParam, argCount)
 		}
 		var err error
 		s, err = rewriteInsertForView(ctx, c.connector.mgr, s)
@@ -1637,12 +1720,17 @@ func (c *sqlConn) execQueryAST(ctx context.Context, stmt Stmt, args []driver.Nam
 			return nil, pErr
 		} else if isPart || c.tableInvolvesConstraints(s.Table, s.OnConflict != nil) || tableHasTriggers(c.connector.mgr, s.Table) {
 			return c.execAutocommitQueryInConstraintTx(ctx, func() (driver.Rows, error) {
+				if useParams {
+					return c.execQueryASTInTxParams(ctx, stmt, params)
+				}
 				return c.execQueryASTInTx(ctx, stmt, args)
 			})
 		}
-		params, err := convertNamedValues(args)
-		if err != nil {
-			return nil, err
+		if !useParams {
+			params, err = convertNamedValues(args)
+			if err != nil {
+				return nil, err
+			}
 		}
 		return execInsertReturning(ctx, c.connector.mgr, s, params, c.connector.cfg.defaultFormat, c.effectiveQueryOptsWithCtx(ctx))
 	case *UpdateStmt:
@@ -1652,8 +1740,8 @@ func (c *sqlConn) execQueryAST(ctx context.Context, stmt Stmt, args []driver.Nam
 		if c.inReadOnlyTx {
 			return nil, fmt.Errorf("%w: write statements are not permitted in read-only transactions", ErrTransactionsUnsupported)
 		}
-		if len(args) != s.NumParam {
-			return nil, fmt.Errorf("%w: expected %d query arguments, got %d", ErrSyntax, s.NumParam, len(args))
+		if argCount != s.NumParam {
+			return nil, fmt.Errorf("%w: expected %d query arguments, got %d", ErrSyntax, s.NumParam, argCount)
 		}
 		var err error
 		s, err = rewriteUpdateForView(ctx, c.connector.mgr, s)
@@ -1665,12 +1753,17 @@ func (c *sqlConn) execQueryAST(ctx context.Context, stmt Stmt, args []driver.Nam
 			return nil, pErr
 		} else if isPart || c.tableInvolvesConstraints(s.Table, true) || c.updateTouchesTablePrimaryKey(s.Table, s.Assignments) || tableHasTriggers(c.connector.mgr, s.Table) {
 			return c.execAutocommitQueryInConstraintTx(ctx, func() (driver.Rows, error) {
+				if useParams {
+					return c.execQueryASTInTxParams(ctx, stmt, params)
+				}
 				return c.execQueryASTInTx(ctx, stmt, args)
 			})
 		}
-		params, err := convertNamedValues(args)
-		if err != nil {
-			return nil, err
+		if !useParams {
+			params, err = convertNamedValues(args)
+			if err != nil {
+				return nil, err
+			}
 		}
 		rows, st, err := execUpdateReturning(ctx, c.connector.mgr, s, params, c.effectiveQueryOptsWithCtx(ctx), c.connector.cfg.dmlChunkSize)
 		c.connector.recordUpdateStats(st)
@@ -1682,8 +1775,8 @@ func (c *sqlConn) execQueryAST(ctx context.Context, stmt Stmt, args []driver.Nam
 		if c.inReadOnlyTx {
 			return nil, fmt.Errorf("%w: write statements are not permitted in read-only transactions", ErrTransactionsUnsupported)
 		}
-		if len(args) != s.NumParam {
-			return nil, fmt.Errorf("%w: expected %d query arguments, got %d", ErrSyntax, s.NumParam, len(args))
+		if argCount != s.NumParam {
+			return nil, fmt.Errorf("%w: expected %d query arguments, got %d", ErrSyntax, s.NumParam, argCount)
 		}
 		var err error
 		s, err = rewriteDeleteForView(ctx, c.connector.mgr, s)
@@ -1695,12 +1788,17 @@ func (c *sqlConn) execQueryAST(ctx context.Context, stmt Stmt, args []driver.Nam
 			return nil, pErr
 		} else if isPart || c.tableInvolvesConstraints(s.Table, true) || tableHasTriggers(c.connector.mgr, s.Table) {
 			return c.execAutocommitQueryInConstraintTx(ctx, func() (driver.Rows, error) {
+				if useParams {
+					return c.execQueryASTInTxParams(ctx, stmt, params)
+				}
 				return c.execQueryASTInTx(ctx, stmt, args)
 			})
 		}
-		params, err := convertNamedValues(args)
-		if err != nil {
-			return nil, err
+		if !useParams {
+			params, err = convertNamedValues(args)
+			if err != nil {
+				return nil, err
+			}
 		}
 		return execDeleteReturning(ctx, c.connector.mgr, s, params, c.effectiveQueryOptsWithCtx(ctx), c.connector.cfg.dmlChunkSize)
 	}
@@ -1708,14 +1806,17 @@ func (c *sqlConn) execQueryAST(ctx context.Context, stmt Stmt, args []driver.Nam
 	if !ok {
 		return nil, fmt.Errorf("%w: Query requires a SELECT, EXPLAIN SELECT, SHOW TABLES, or DML RETURNING statement", ErrSyntax)
 	}
-	if len(args) != sel.NumParam {
-		return nil, fmt.Errorf("%w: expected %d query arguments, got %d", ErrSyntax, sel.NumParam, len(args))
+	if argCount != sel.NumParam {
+		return nil, fmt.Errorf("%w: expected %d query arguments, got %d", ErrSyntax, sel.NumParam, argCount)
 	}
-	params, err := c.convertNamedValuesReuse(args)
-	if err != nil {
-		return nil, err
+	if !useParams {
+		var err error
+		params, err = c.convertNamedValuesReuse(args)
+		if err != nil {
+			return nil, err
+		}
+		defer c.releaseParamBuf()
 	}
-	defer c.releaseParamBuf()
 	selIsPart, pErr := selectInvolvesPartitionedParent(c.connector.mgr, sel)
 	if pErr != nil {
 		return nil, pErr
@@ -1872,6 +1973,14 @@ func (c *sqlConn) applyDefaultCompressionProfile(stmt Stmt) Stmt {
 }
 
 func (c *sqlConn) execDMLAST(ctx context.Context, stmt Stmt, args []driver.NamedValue) (driver.Result, error) {
+	return c.execDMLASTCore(ctx, stmt, nil, false, args)
+}
+
+func (c *sqlConn) execDMLASTParams(ctx context.Context, stmt Stmt, params []ParamValue) (driver.Result, error) {
+	return c.execDMLASTCore(ctx, stmt, params, true, nil)
+}
+
+func (c *sqlConn) execDMLASTCore(ctx context.Context, stmt Stmt, params []ParamValue, useParams bool, args []driver.NamedValue) (driver.Result, error) {
 	if c.txAbortedByDeadlock {
 		return nil, schemaErr("25P02", "current transaction is aborted due to deadlock, commands ignored until end of transaction block")
 	}
@@ -1884,27 +1993,47 @@ func (c *sqlConn) execDMLAST(ctx context.Context, stmt Stmt, args []driver.Named
 			}
 		}()
 	}
+	argCount := len(args)
+	if useParams {
+		argCount = len(params)
+	}
 	if isPreparedCommandStmt(stmt) {
-		return c.execPreparedCommandResult(ctx, stmt, args)
+		rawArgs := args
+		if useParams {
+			rawArgs = paramValuesToNamedValues(params)
+		}
+		return c.execPreparedCommandResult(ctx, stmt, rawArgs)
 	}
 	if sp, ok := stmt.(*SetSearchPathStmt); ok {
-		if len(args) != 0 {
-			return nil, fmt.Errorf("%w: SET search_path takes no arguments, got %d", ErrSyntax, len(args))
+		if argCount != 0 {
+			return nil, fmt.Errorf("%w: SET search_path takes no arguments, got %d", ErrSyntax, argCount)
 		}
 		return c.execSetSearchPath(ctx, sp)
 	}
 	ctx = c.withConnStatementContext(ctx, stmt)
 	if m, ok := stmt.(*MaintenanceStmt); ok {
-		return c.execMaintenance(ctx, m, args)
+		rawArgs := args
+		if useParams {
+			rawArgs = paramValuesToNamedValues(params)
+		}
+		return c.execMaintenance(ctx, m, rawArgs)
 	}
 	if c.inReadOnlyTx {
 		return nil, ErrReadOnlyTransaction
 	}
 	if rs, ok := stmt.(*RoleStmt); ok {
-		return c.execRoleStmt(ctx, rs, args)
+		rawArgs := args
+		if useParams {
+			rawArgs = paramValuesToNamedValues(params)
+		}
+		return c.execRoleStmt(ctx, rs, rawArgs)
 	}
 	if g, ok := stmt.(*GrantStmt); ok {
-		return c.execGrant(ctx, g, args) // validated no-op, also inside transactions
+		rawArgs := args
+		if useParams {
+			rawArgs = paramValuesToNamedValues(params)
+		}
+		return c.execGrant(ctx, g, rawArgs) // validated no-op, also inside transactions
 	}
 	if resolved, err := c.resolveStmtSearchPath(ctx, stmt); err != nil {
 		return nil, err
@@ -1921,16 +2050,22 @@ func (c *sqlConn) execDMLAST(ctx context.Context, stmt Stmt, args []driver.Named
 	}
 	if c.activeTx != nil {
 		stmt = c.applyDefaultCompressionProfile(stmt)
+		if useParams {
+			return c.execDMLASTInTxParams(ctx, stmt, params)
+		}
 		return c.execDMLASTInTx(ctx, stmt, args)
 	}
-	if expected := stmtNumParams(stmt); expected >= 0 && len(args) != expected {
-		return nil, fmt.Errorf("%w: expected %d statement arguments, got %d", ErrSyntax, expected, len(args))
+	if expected := stmtNumParams(stmt); expected >= 0 && argCount != expected {
+		return nil, fmt.Errorf("%w: expected %d statement arguments, got %d", ErrSyntax, expected, argCount)
 	}
-	params, err := c.convertNamedValuesReuse(args)
-	if err != nil {
-		return nil, err
+	var err error
+	if !useParams {
+		params, err = c.convertNamedValuesReuse(args)
+		if err != nil {
+			return nil, err
+		}
+		defer c.releaseParamBuf()
 	}
-	defer c.releaseParamBuf()
 	switch s := stmt.(type) {
 	case *SetConstraintsStmt:
 		return c.execSetConstraints(ctx, s)
@@ -1945,6 +2080,9 @@ func (c *sqlConn) execDMLAST(ctx context.Context, stmt Stmt, args []driver.Named
 			return nil, pErr
 		} else if isPart || c.tableInvolvesConstraints(s.Table, s.OnConflict != nil) || tableHasTriggers(c.connector.mgr, s.Table) {
 			return c.execAutocommitInConstraintTx(ctx, func() (driver.Result, error) {
+				if useParams {
+					return c.execDMLASTInTxParams(ctx, stmt, params)
+				}
 				return c.execDMLASTInTx(ctx, stmt, args)
 			})
 		}
@@ -1975,6 +2113,9 @@ func (c *sqlConn) execDMLAST(ctx context.Context, stmt Stmt, args []driver.Named
 			return nil, pErr
 		} else if isPart || c.tableInvolvesConstraints(s.Table, true) || c.updateTouchesTablePrimaryKey(s.Table, s.Assignments) || tableHasTriggers(c.connector.mgr, s.Table) {
 			return c.execAutocommitInConstraintTx(ctx, func() (driver.Result, error) {
+				if useParams {
+					return c.execDMLASTInTxParams(ctx, stmt, params)
+				}
 				return c.execDMLASTInTx(ctx, stmt, args)
 			})
 		}
@@ -2007,6 +2148,9 @@ func (c *sqlConn) execDMLAST(ctx context.Context, stmt Stmt, args []driver.Named
 			return nil, pErr
 		} else if isPart || c.tableInvolvesConstraints(s.Table, true) || tableHasTriggers(c.connector.mgr, s.Table) {
 			return c.execAutocommitInConstraintTx(ctx, func() (driver.Result, error) {
+				if useParams {
+					return c.execDMLASTInTxParams(ctx, stmt, params)
+				}
 				return c.execDMLASTInTx(ctx, stmt, args)
 			})
 		}

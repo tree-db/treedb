@@ -830,10 +830,9 @@ func (c *sqlConn) fireBeforeMutationTriggersInTx(
 	fromJoins []*JoinClause,
 	where Expr,
 	params []ParamValue,
-	args []driver.NamedValue,
 	insertRows int64,
 ) error {
-	return c.fireBeforeMutationTriggersInTxFiltered(ctx, table, alias, event, updateCols, fromRef, fromJoins, where, params, args, insertRows, false)
+	return c.fireBeforeMutationTriggersInTxFiltered(ctx, table, alias, event, updateCols, fromRef, fromJoins, where, params, insertRows, false)
 }
 
 func (c *sqlConn) fireBeforeRowOnlyMutationTriggersInTx(
@@ -844,10 +843,9 @@ func (c *sqlConn) fireBeforeRowOnlyMutationTriggersInTx(
 	fromJoins []*JoinClause,
 	where Expr,
 	params []ParamValue,
-	args []driver.NamedValue,
 	insertRows int64,
 ) error {
-	return c.fireBeforeMutationTriggersInTxFiltered(ctx, table, alias, event, updateCols, fromRef, fromJoins, where, params, args, insertRows, true)
+	return c.fireBeforeMutationTriggersInTxFiltered(ctx, table, alias, event, updateCols, fromRef, fromJoins, where, params, insertRows, true)
 }
 
 func (c *sqlConn) fireBeforeMutationTriggersInTxFiltered(
@@ -858,7 +856,6 @@ func (c *sqlConn) fireBeforeMutationTriggersInTxFiltered(
 	fromJoins []*JoinClause,
 	where Expr,
 	params []ParamValue,
-	args []driver.NamedValue,
 	insertRows int64,
 	rowOnly bool,
 ) error {
@@ -893,9 +890,9 @@ func (c *sqlConn) fireBeforeMutationTriggersInTxFiltered(
 					Select:   []SelectItem{{Expr: &FuncExpr{Name: "COUNT", Star: true}}},
 					From:     TableRef{Name: table, Alias: alias},
 					Where:    where,
-					NumParam: len(args),
+					NumParam: len(params),
 				}
-				rows, qerr := c.execQueryASTInTx(ctx, sel, args)
+				rows, qerr := c.execQueryASTInTxParams(ctx, sel, params)
 				if qerr != nil {
 					return qerr
 				}

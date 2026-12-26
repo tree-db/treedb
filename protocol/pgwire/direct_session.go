@@ -367,7 +367,7 @@ func (c *connHandler) ensureDirectQueryCallbacks() {
 	}
 }
 
-func (c *connHandler) execSimpleDirectQuery(ctx context.Context, execSQL string, parsed tdbsql.Stmt, classifyAST tdbsql.Stmt) (count int64, sqlErr error, wireErr error) {
+func (c *connHandler) execSimpleDirectQuery(ctx context.Context, execSQL string, parsed tdbsql.Stmt, params []tdbsql.ParamValue, classifyAST tdbsql.Stmt) (count int64, sqlErr error, wireErr error) {
 	ctx = c.queryContext(ctx)
 	if c.directTx {
 		c.txHasExecutedQuery = true
@@ -378,7 +378,7 @@ func (c *connHandler) execSimpleDirectQuery(ctx context.Context, execSQL string,
 	c.directQueryHeaderSent = false
 	c.directQueryWireErr = nil
 
-	n, err := c.directSess.QueryDirect(ctx, execSQL, parsed, nil, c.directOnColsFn, c.directOnRowFn)
+	n, err := c.directSess.QueryDirectParams(ctx, execSQL, parsed, params, c.directOnColsFn, c.directOnRowFn)
 	wireErr = c.directQueryWireErr
 	headerSent := c.directQueryHeaderSent
 	cols := c.directQueryCols
@@ -418,12 +418,12 @@ func (c *connHandler) execSimpleDirectQuery(ctx context.Context, execSQL string,
 	return n, nil, nil
 }
 
-func (c *connHandler) execSimpleDirectExec(ctx context.Context, execSQL string, preParsed tdbsql.Stmt) (int64, error) {
+func (c *connHandler) execSimpleDirectExec(ctx context.Context, execSQL string, preParsed tdbsql.Stmt, params []tdbsql.ParamValue) (int64, error) {
 	ctx = c.queryContext(ctx)
 	if c.directTx {
 		c.txHasExecutedQuery = true
 	}
-	return c.directSess.ExecDirect(ctx, execSQL, preParsed, nil)
+	return c.directSess.ExecDirectParams(ctx, execSQL, preParsed, params)
 }
 
 func (c *connHandler) openDirectPortalRows(ctx context.Context, ps *preparedStmt, args []any) (*tdbsql.DirectRows, error) {
@@ -609,7 +609,7 @@ func (c *connHandler) handleCopyFromFileActive(ctx context.Context, sqlStr strin
 		return 0, MapError(tdbsql.ErrCopyFromFileDisabled)
 	}
 
-	rowsInserted, err := c.execSimpleDirectExec(ctx, sqlStr, nil)
+	rowsInserted, err := c.execSimpleDirectExec(ctx, sqlStr, nil, nil)
 	if err != nil {
 		return 0, MapError(err)
 	}
@@ -667,7 +667,7 @@ func (c *connHandler) handleCopyActive(ctx context.Context, sqlStr string, exten
 
 func (c *connHandler) preflightCopyDirectTx(ctx context.Context, table, probeCol string) error {
 	probeSQL := fmt.Sprintf("INSERT INTO %s (%s) SELECT NULL WHERE FALSE", quotePGIdent(table), quotePGIdent(probeCol))
-	if _, err := c.execSimpleDirectExec(ctx, probeSQL, nil); err != nil {
+	if _, err := c.execSimpleDirectExec(ctx, probeSQL, nil, nil); err != nil {
 		return MapError(err)
 	}
 	return nil

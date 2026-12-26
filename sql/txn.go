@@ -2268,6 +2268,14 @@ func (c *sqlConn) refreshReadCommittedSnapshot() error {
 // --- Transactional DML ---
 
 func (c *sqlConn) execDMLASTInTx(ctx context.Context, stmt Stmt, args []driver.NamedValue) (driver.Result, error) {
+	return c.execDMLASTInTxCore(ctx, stmt, nil, false, args)
+}
+
+func (c *sqlConn) execDMLASTInTxParams(ctx context.Context, stmt Stmt, params []ParamValue) (driver.Result, error) {
+	return c.execDMLASTInTxCore(ctx, stmt, params, true, nil)
+}
+
+func (c *sqlConn) execDMLASTInTxCore(ctx context.Context, stmt Stmt, params []ParamValue, useParams bool, args []driver.NamedValue) (driver.Result, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -2278,12 +2286,19 @@ func (c *sqlConn) execDMLASTInTx(ctx context.Context, stmt Stmt, args []driver.N
 	case *TruncateTableStmt, *CreateMaterializedViewStmt, *RefreshMaterializedViewStmt, *DropMaterializedViewStmt, *CommentStmt, *CreateFunctionStmt, *DropFunctionStmt, *CreateTriggerStmt, *DropTriggerStmt, *CreateTypeStmt, *DropTypeStmt, *CreateDomainStmt, *DropDomainStmt, *AlterTypeAddValueStmt, *CreateSchemaStmt, *DropSchemaStmt:
 		return nil, fmt.Errorf("%w: DDL statements are not permitted inside a transaction", ErrTransactionsUnsupported)
 	}
-	if expected := stmtNumParams(stmt); expected >= 0 && len(args) != expected {
-		return nil, fmt.Errorf("%w: expected %d statement arguments, got %d", ErrSyntax, expected, len(args))
+	argCount := len(args)
+	if useParams {
+		argCount = len(params)
 	}
-	params, err := convertNamedValues(args)
-	if err != nil {
-		return nil, err
+	if expected := stmtNumParams(stmt); expected >= 0 && argCount != expected {
+		return nil, fmt.Errorf("%w: expected %d statement arguments, got %d", ErrSyntax, expected, argCount)
+	}
+	var err error
+	if !useParams {
+		params, err = convertNamedValues(args)
+		if err != nil {
+			return nil, err
+		}
 	}
 	if err := c.refreshReadCommittedSnapshot(); err != nil {
 		return nil, err
@@ -2397,7 +2412,7 @@ func (c *sqlConn) execDMLASTInTx(ctx context.Context, stmt Stmt, args []driver.N
 				if err := c.fireRowOnlyTriggersInTx(ctx, s.Table, triggerTimingBefore, triggerEventUpdate, updCols, int64(len(capPF.matchedIDs))); err != nil {
 					return err
 				}
-			} else if err := c.fireBeforeRowOnlyMutationTriggersInTx(ctx, s.Table, s.Alias, triggerEventUpdate, updCols, s.From, s.FromJoins, s.Where, params, args, 0); err != nil {
+			} else if err := c.fireBeforeRowOnlyMutationTriggersInTx(ctx, s.Table, s.Alias, triggerEventUpdate, updCols, s.From, s.FromJoins, s.Where, params, 0); err != nil {
 				return err
 			}
 			if len(s.Returning) > 0 {
@@ -2450,7 +2465,7 @@ func (c *sqlConn) execDMLASTInTx(ctx context.Context, stmt Stmt, args []driver.N
 		}
 		var res driver.Result
 		err = c.withTriggerStmtSavepoint(s.Table, func() error {
-			if err := c.fireBeforeMutationTriggersInTx(ctx, s.Table, s.Alias, triggerEventDelete, nil, s.Using, s.UsingJoins, s.Where, params, args, 0); err != nil {
+			if err := c.fireBeforeMutationTriggersInTx(ctx, s.Table, s.Alias, triggerEventDelete, nil, s.Using, s.UsingJoins, s.Where, params, 0); err != nil {
 				return err
 			}
 			if len(s.Returning) > 0 {
@@ -5939,18 +5954,30 @@ func resolveMatchingIDsInTx(
 // --- Transactional SELECT (RYOW Point-Get & Scan) ---
 
 func (c *sqlConn) execQueryASTInTx(ctx context.Context, stmt Stmt, args []driver.NamedValue) (driver.Rows, error) {
+	return c.execQueryASTInTxCore(ctx, stmt, nil, false, args)
+}
+
+func (c *sqlConn) execQueryASTInTxParams(ctx context.Context, stmt Stmt, params []ParamValue) (driver.Rows, error) {
+	return c.execQueryASTInTxCore(ctx, stmt, params, true, nil)
+}
+
+func (c *sqlConn) execQueryASTInTxCore(ctx context.Context, stmt Stmt, params []ParamValue, useParams bool, args []driver.NamedValue) (driver.Rows, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	argCount := len(args)
+	if useParams {
+		argCount = len(params)
+	}
 	if s, ok := stmt.(*ShowCreateTableStmt); ok {
-		if len(args) != 0 {
-			return nil, fmt.Errorf("%w: SHOW CREATE TABLE takes no arguments, got %d", ErrSyntax, len(args))
+		if argCount != 0 {
+			return nil, fmt.Errorf("%w: SHOW CREATE TABLE takes no arguments, got %d", ErrSyntax, argCount)
 		}
 		return execShowCreateTableInTxWithDefault(ctx, c.connector.mgr, c.activeTx, s.Table, c.connector.cfg.defaultCompressionProfile)
 	}
 	if _, ok := stmt.(*ShowTablesStmt); ok {
-		if len(args) != 0 {
-			return nil, fmt.Errorf("%w: SHOW TABLES takes no arguments, got %d", ErrSyntax, len(args))
+		if argCount != 0 {
+			return nil, fmt.Errorf("%w: SHOW TABLES takes no arguments, got %d", ErrSyntax, argCount)
 		}
 		tables, err := listTablesInTx(ctx, c.connector.mgr, c.activeTx)
 		if err != nil {
@@ -5966,12 +5993,15 @@ func (c *sqlConn) execQueryASTInTx(ctx context.Context, stmt Stmt, args []driver
 		if c.inReadOnlyTx {
 			return nil, ErrReadOnlyTransaction
 		}
-		if len(args) != s.NumParam {
-			return nil, fmt.Errorf("%w: expected %d query arguments, got %d", ErrSyntax, s.NumParam, len(args))
+		if argCount != s.NumParam {
+			return nil, fmt.Errorf("%w: expected %d query arguments, got %d", ErrSyntax, s.NumParam, argCount)
 		}
-		params, err := convertNamedValues(args)
-		if err != nil {
-			return nil, err
+		var err error
+		if !useParams {
+			params, err = convertNamedValues(args)
+			if err != nil {
+				return nil, err
+			}
 		}
 		if err := c.refreshReadCommittedSnapshot(); err != nil {
 			return nil, err
@@ -6013,12 +6043,15 @@ func (c *sqlConn) execQueryASTInTx(ctx context.Context, stmt Stmt, args []driver
 		if c.inReadOnlyTx {
 			return nil, ErrReadOnlyTransaction
 		}
-		if len(args) != s.NumParam {
-			return nil, fmt.Errorf("%w: expected %d query arguments, got %d", ErrSyntax, s.NumParam, len(args))
+		if argCount != s.NumParam {
+			return nil, fmt.Errorf("%w: expected %d query arguments, got %d", ErrSyntax, s.NumParam, argCount)
 		}
-		params, err := convertNamedValues(args)
-		if err != nil {
-			return nil, err
+		var err error
+		if !useParams {
+			params, err = convertNamedValues(args)
+			if err != nil {
+				return nil, err
+			}
 		}
 		if err := c.refreshReadCommittedSnapshot(); err != nil {
 			return nil, err
@@ -6064,7 +6097,7 @@ func (c *sqlConn) execQueryASTInTx(ctx context.Context, stmt Stmt, args []driver
 				if err := c.fireRowOnlyTriggersInTx(ctx, s.Table, triggerTimingBefore, triggerEventUpdate, updCols, int64(len(capPF.matchedIDs))); err != nil {
 					return err
 				}
-			} else if err := c.fireBeforeRowOnlyMutationTriggersInTx(ctx, s.Table, s.Alias, triggerEventUpdate, updCols, s.From, s.FromJoins, s.Where, params, args, 0); err != nil {
+			} else if err := c.fireBeforeRowOnlyMutationTriggersInTx(ctx, s.Table, s.Alias, triggerEventUpdate, updCols, s.From, s.FromJoins, s.Where, params, 0); err != nil {
 				return err
 			}
 			var rErr error
@@ -6094,12 +6127,15 @@ func (c *sqlConn) execQueryASTInTx(ctx context.Context, stmt Stmt, args []driver
 		if c.inReadOnlyTx {
 			return nil, ErrReadOnlyTransaction
 		}
-		if len(args) != s.NumParam {
-			return nil, fmt.Errorf("%w: expected %d query arguments, got %d", ErrSyntax, s.NumParam, len(args))
+		if argCount != s.NumParam {
+			return nil, fmt.Errorf("%w: expected %d query arguments, got %d", ErrSyntax, s.NumParam, argCount)
 		}
-		params, err := convertNamedValues(args)
-		if err != nil {
-			return nil, err
+		var err error
+		if !useParams {
+			params, err = convertNamedValues(args)
+			if err != nil {
+				return nil, err
+			}
 		}
 		if err := c.refreshReadCommittedSnapshot(); err != nil {
 			return nil, err
@@ -6110,7 +6146,7 @@ func (c *sqlConn) execQueryASTInTx(ctx context.Context, stmt Stmt, args []driver
 		}
 		var rows driver.Rows
 		err = c.withTriggerStmtSavepoint(s.Table, func() error {
-			if err := c.fireBeforeMutationTriggersInTx(ctx, s.Table, s.Alias, triggerEventDelete, nil, s.Using, s.UsingJoins, s.Where, params, args, 0); err != nil {
+			if err := c.fireBeforeMutationTriggersInTx(ctx, s.Table, s.Alias, triggerEventDelete, nil, s.Using, s.UsingJoins, s.Where, params, 0); err != nil {
 				return err
 			}
 			var rErr error
@@ -6134,12 +6170,15 @@ func (c *sqlConn) execQueryASTInTx(ctx context.Context, stmt Stmt, args []driver
 	if sel.Locking != nil && sel.Locking.Mode != RowLockNone && c.inReadOnlyTx {
 		return nil, ErrReadOnlyTransaction
 	}
-	if len(args) != sel.NumParam {
-		return nil, fmt.Errorf("%w: expected %d query arguments, got %d", ErrSyntax, sel.NumParam, len(args))
+	if argCount != sel.NumParam {
+		return nil, fmt.Errorf("%w: expected %d query arguments, got %d", ErrSyntax, sel.NumParam, argCount)
 	}
-	params, err := convertNamedValues(args)
-	if err != nil {
-		return nil, err
+	if !useParams {
+		var err error
+		params, err = convertNamedValues(args)
+		if err != nil {
+			return nil, err
+		}
 	}
 	if err := c.refreshReadCommittedSnapshot(); err != nil {
 		return nil, err

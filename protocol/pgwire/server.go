@@ -732,6 +732,8 @@ type connHandler struct {
 	namedArgsBuf          []driver.NamedValue
 	directRowBuf          []query.Value
 	simpleColsBuf         []colDesc
+	simpleAutoParams      []tdbsql.ParamValue
+	simpleAutoTplBuf      []byte
 	directQueryAST        tdbsql.Stmt
 	directQueryCols       []colDesc
 	directQueryHeaderSent bool
@@ -1423,6 +1425,7 @@ func (c *connHandler) execSimpleStatement(ctx context.Context, stmt string) (sql
 	execSQL := c.rewriteCreateTableDefaultEngine(stmt)
 	var (
 		parsed      tdbsql.Stmt
+		autoParams  []tdbsql.ParamValue
 		classifyAST tdbsql.Stmt
 		isQuery     bool
 		tag         string
@@ -1437,11 +1440,24 @@ func (c *connHandler) execSimpleStatement(ctx context.Context, stmt string) (sql
 	if tag == "" {
 		var parseErr error
 		if c.directSess != nil {
-			parsed, parseErr = c.srv.connector.ParseEphemeral(execSQL)
+			if cap(c.simpleAutoParams) < 16 {
+				c.simpleAutoParams = make([]tdbsql.ParamValue, 0, 16)
+			}
+			var tplBuf []byte
+			if len(execSQL)+32 > 512 && len(execSQL) <= 4096 {
+				if cap(c.simpleAutoTplBuf) < len(execSQL)+32 {
+					c.simpleAutoTplBuf = make([]byte, 0, len(execSQL)+32)
+				}
+				tplBuf = c.simpleAutoTplBuf[:0]
+			}
+			parsed, autoParams, parseErr = c.srv.connector.ParseEphemeralAutoParam(execSQL, tplBuf, c.simpleAutoParams[:0])
 		} else {
 			parsed, parseErr = tdbsql.Parse(execSQL)
 		}
 		if parseErr != nil {
+			if len(autoParams) > 0 {
+				clear(autoParams)
+			}
 			// If a custom DB is wired (mock driver in tests), fall through on unknown SQL only if mgr == nil.
 			if c.srv.mgr != nil {
 				return parseErr, nil
@@ -1453,7 +1469,10 @@ func (c *connHandler) execSimpleStatement(ctx context.Context, stmt string) (sql
 	}
 	if isQuery {
 		if c.directSess != nil {
-			n, qErr, wErr := c.execSimpleDirectQuery(ctx, execSQL, parsed, classifyAST)
+			n, qErr, wErr := c.execSimpleDirectQuery(ctx, execSQL, parsed, autoParams, classifyAST)
+			if len(autoParams) > 0 {
+				clear(autoParams)
+			}
 			if wErr != nil {
 				return nil, wErr
 			}
@@ -1499,7 +1518,10 @@ func (c *connHandler) execSimpleStatement(ctx context.Context, stmt string) (sql
 	}
 
 	if c.directSess != nil {
-		n, err := c.execSimpleDirectExec(ctx, execSQL, parsed)
+		n, err := c.execSimpleDirectExec(ctx, execSQL, parsed, autoParams)
+		if len(autoParams) > 0 {
+			clear(autoParams)
+		}
 		if err != nil {
 			return err, nil
 		}
@@ -3514,7 +3536,7 @@ func (c *connHandler) tryHandleSession(s string, simpleQuery bool, format int16)
 // execSessionSQL forwards a session command (SQL-level DEALLOCATE) to TreeDB/sql.
 func (c *connHandler) execSessionSQL(s string) error {
 	if c.directSess != nil {
-		_, err := c.execSimpleDirectExec(c.baseDatabaseCtx(), s, nil)
+		_, err := c.execSimpleDirectExec(c.baseDatabaseCtx(), s, nil, nil)
 		return err
 	}
 	_, err := c.execDB(c.baseDatabaseCtx(), s)

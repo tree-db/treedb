@@ -1044,10 +1044,17 @@ func TestCommitLog_DST_RotateTo(t *testing.T) {
 		})
 
 		h.Go(func(w *dst.World) {
-			w.Sleep(20 * time.Millisecond)
-			host.PowerOn()
-			w.Sleep(20 * time.Millisecond)
-			host.PowerOn()
+			for reboot := 0; reboot < 2; reboot++ {
+				deadline := w.Now().Add(5 * time.Second)
+				for !host.Dead() && w.Now().Before(deadline) {
+					w.Sleep(5 * time.Millisecond)
+				}
+				if !host.Dead() {
+					return
+				}
+				w.Sleep(5 * time.Millisecond)
+				host.PowerOn()
+			}
 		})
 
 		h.Final("rotate-final-verified", func(w *dst.World) error {

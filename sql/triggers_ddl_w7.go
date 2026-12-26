@@ -385,11 +385,19 @@ func loadTriggerCatalog(mgr *collections.CollectionManager) (*triggerCatalogSnap
 }
 
 func tableHasTriggers(mgr *collections.CollectionManager, table string) bool {
+	has, err := tableHasTriggersErr(mgr, table)
+	return err == nil && has
+}
+
+func tableHasTriggersErr(mgr *collections.CollectionManager, table string) (bool, error) {
 	if mgr == nil || table == "" || isReservedInternalCollection(table) {
-		return false
+		return false, nil
 	}
 	snap, err := loadTriggerCatalog(mgr)
-	return err == nil && snap != nil && len(snap.byTable[strings.ToLower(table)]) > 0
+	if err != nil {
+		return false, err
+	}
+	return snap != nil && len(snap.byTable[strings.ToLower(table)]) > 0, nil
 }
 
 func lookupTriggerFunction(mgr *collections.CollectionManager, schema, name string) (*cachedFuncEntry, error) {
@@ -714,7 +722,11 @@ func (c *sqlConn) materializeInsertSelectForTriggersInTx(ctx context.Context, s 
 }
 
 func (c *sqlConn) fireInsertBeforeTriggersInTx(ctx context.Context, s *InsertStmt, candidateRows int64) error {
-	if !tableHasTriggers(c.connector.mgr, s.Table) {
+	hasTrigs, err := tableHasTriggersErr(c.connector.mgr, s.Table)
+	if err != nil {
+		return err
+	}
+	if !hasTrigs {
 		return nil
 	}
 	if err := c.fireTriggersInTx(ctx, s.Table, triggerTimingBefore, triggerEventInsert, nil, candidateRows); err != nil {
@@ -731,7 +743,11 @@ func (c *sqlConn) fireInsertBeforeTriggersInTx(ctx context.Context, s *InsertStm
 }
 
 func (c *sqlConn) fireInsertAfterTriggersInTx(ctx context.Context, s *InsertStmt, totalAffected, insertedCount, updatedCount int64) error {
-	if !tableHasTriggers(c.connector.mgr, s.Table) {
+	hasTrigs, err := tableHasTriggersErr(c.connector.mgr, s.Table)
+	if err != nil {
+		return err
+	}
+	if !hasTrigs {
 		return nil
 	}
 	if s.OnConflict != nil {

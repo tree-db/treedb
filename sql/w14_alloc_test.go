@@ -514,6 +514,81 @@ func TestW14_2_TriggerGatedUpdateColsAndTriggersFireCorrectly(t *testing.T) {
 	}
 }
 
+func TestW14_2_TriggerCatalogErrorPropagated(t *testing.T) {
+	ctx := context.Background()
+	sqlDB, mgr, cleanup := w14_2_openDB(t)
+	defer cleanup()
+
+	if _, err := sqlDB.ExecContext(ctx, `CREATE TABLE w14_trg_err_t (id BIGINT PRIMARY KEY, val BIGINT) ENGINE = row`); err != nil {
+		t.Fatalf("CREATE TABLE: %v", err)
+	}
+	if _, err := sqlDB.ExecContext(ctx, `INSERT INTO w14_trg_err_t (id, val) VALUES (1, 10)`); err != nil {
+		t.Fatalf("seed INSERT: %v", err)
+	}
+
+	trigCol, err := openOrCreateTriggersCollection(mgr)
+	if err != nil {
+		t.Fatalf("openOrCreateTriggersCollection: %v", err)
+	}
+	if _, err := trigCol.InsertBatch([][]byte{[]byte("w14_trg_err_t.corrupt")}, [][]byte{[]byte("{not-json")}); err != nil {
+		t.Fatalf("insert corrupt trigger metadata: %v", err)
+	}
+	triggerCatalogCache.Delete(trigCol)
+
+	queries := []struct {
+		name string
+		sql  string
+	}{
+		{"INSERT", `INSERT INTO w14_trg_err_t (id, val) VALUES (2, 20)`},
+		{"INSERT_ON_CONFLICT", `INSERT INTO w14_trg_err_t (id, val) VALUES (1, 99) ON CONFLICT (id) DO UPDATE SET val = EXCLUDED.val`},
+		{"UPDATE", `UPDATE w14_trg_err_t SET val = 30 WHERE id = 1`},
+		{"UPDATE_RETURNING", `UPDATE w14_trg_err_t SET val = 40 WHERE id = 1 RETURNING id, val`},
+	}
+	for _, tc := range queries {
+		tx, err := sqlDB.BeginTx(ctx, nil)
+		if err != nil {
+			t.Fatalf("%s BeginTx: %v", tc.name, err)
+		}
+		if tc.name == "UPDATE_RETURNING" {
+			var rows *stdsql.Rows
+			rows, err = tx.QueryContext(ctx, tc.sql)
+			if rows != nil {
+				_ = rows.Close()
+			}
+		} else {
+			_, err = tx.ExecContext(ctx, tc.sql)
+		}
+		_ = tx.Rollback()
+		if err == nil || !strings.Contains(err.Error(), "corrupt trigger metadata") {
+			t.Fatalf("%s: got err=%v, want error containing %q", tc.name, err, "corrupt trigger metadata")
+		}
+	}
+
+	// Explicitly exercise fireInsertAfterTriggersInTx directly (INSERT returns early on BEFORE hook).
+	connector := NewConnector(mgr)
+	sess, err := connector.OpenDirectSession()
+	if err != nil {
+		t.Fatalf("OpenDirectSession: %v", err)
+	}
+	defer func() { _ = sess.Close() }()
+	insStmt := &InsertStmt{Table: "w14_trg_err_t"}
+	if err := sess.conn.fireInsertAfterTriggersInTx(ctx, insStmt, 1, 1, 0); err == nil || !strings.Contains(err.Error(), "corrupt trigger metadata") {
+		t.Fatalf("fireInsertAfterTriggersInTx: got err=%v, want error containing %q", err, "corrupt trigger metadata")
+	}
+
+	// Verify table data was untouched across all failed statements.
+	var count, val int64
+	if err := sqlDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM w14_trg_err_t`).Scan(&count); err != nil {
+		t.Fatalf("count rows: %v", err)
+	}
+	if err := sqlDB.QueryRowContext(ctx, `SELECT val FROM w14_trg_err_t WHERE id = 1`).Scan(&val); err != nil {
+		t.Fatalf("select id=1: %v", err)
+	}
+	if count != 1 || val != 10 {
+		t.Fatalf("table mutated despite trigger catalog error: count=%d val=%d, want count=1 val=10", count, val)
+	}
+}
+
 func TestW14_2_DirectPKPointSelectParityAndScratchReuse(t *testing.T) {
 	ctx := context.Background()
 	sqlDB, mgr, cleanup := w14_2_openDB(t)

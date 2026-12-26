@@ -2399,7 +2399,11 @@ func (c *sqlConn) execDMLASTInTxCore(ctx context.Context, stmt Stmt, params []Pa
 			return nil, err
 		}
 		var updCols []string
-		if tableHasTriggers(c.connector.mgr, s.Table) {
+		hasTrigs, trigErr := tableHasTriggersErr(c.connector.mgr, s.Table)
+		if trigErr != nil {
+			return nil, trigErr
+		}
+		if hasTrigs {
 			updCols = updateAssignmentColumns(s.Assignments)
 		}
 		var res driver.Result
@@ -6212,7 +6216,11 @@ func (c *sqlConn) execQueryASTInTxCore(ctx context.Context, stmt Stmt, params []
 			return nil, err
 		}
 		var updCols []string
-		if tableHasTriggers(c.connector.mgr, s.Table) {
+		hasTrigs, trigErr := tableHasTriggersErr(c.connector.mgr, s.Table)
+		if trigErr != nil {
+			return nil, trigErr
+		}
+		if hasTrigs {
 			updCols = updateAssignmentColumns(s.Assignments)
 		}
 		var rows driver.Rows

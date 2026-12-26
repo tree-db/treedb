@@ -10,6 +10,7 @@ import (
 	"io"
 	"math"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -515,7 +516,7 @@ func (c *Connector) StreamSelectParams(
 	if preparePKFastExec(col, sel, params, validateCols, &pkFast) {
 		handled, rerr := runPKFastExec(ctx, col, &pkFast, c.cfg.queryOpts.MaxScanDocs, emit)
 		if handled {
-			return pkFast.shape.outCols, true, rerr
+			return slices.Clone(pkFast.shape.outCols), true, rerr
 		}
 	}
 	qopts := c.cfg.queryOpts
@@ -856,50 +857,53 @@ type sqlSavepoint struct {
 }
 
 type sqlConn struct {
-	connector                 *Connector
-	closeConnectorOnConnClose bool
-	activeTx                  *collections.Transaction
-	txStartMicros             int64
-	inReadOnlyTx              bool
-	txManagedByDriver         bool
-	inAutocommitConstraintTx  bool
-	stagedTemplateJSON        map[string]map[string][]byte
-	savepoints                []sqlSavepoint
-	txDDLOps                  []txDDLOp
-	txTempTables              map[string]bool
-	txStagedCreateRefs        map[string]struct{}
-	txStagedSerial            map[string]map[string]int64
-	txTypeBindings            map[string]map[string]string
-	txCompressionProfilesTx   *collections.Transaction
-	txCompressionProfiles     map[string]collections.CompressionBalanceProfile
-	txConstraintMode          map[string]bool
-	txConstraintAllDeferred   *bool
-	txDeferredFKChecks        []deferredFKCheck
-	txDDLUnlock               func()
-	tempMu                    sync.Mutex
-	tempTables                map[string]uint64
-	advisoryMu                sync.Mutex
-	advClosed                 bool
-	advTable                  *advisoryLockTable
-	advTableShared            bool
-	advAutoXactDepth          int
-	txAbortedByDeadlock       bool
-	sessAdvLocks              map[advisoryHoldKey]int
-	xactAdvLocks              map[advisoryHoldKey]int
-	beforeCommitTestHook      func()
-	seqSess                   *seqSession
-	prepared                  map[string]*PrepareStmt // SQL-level PREPARE registry (prepare_stmt.go)
-	searchPath                []string                // session search_path (schema_ddl_w7.go)
-	searchPathSet             bool
-	sessionParams             map[string]string
-	txLocalSessionUndo        []sqlLocalSessionUndo
-	inStmtSessionUndo         bool
-	lastOnConflictInserted    int64
-	lastOnConflictUpdated     int64
-	aggMetaMode               aggregateMetadataMode
-	aggMetaModeSet            bool
-	sessionMaxMemBytes        int64
-	sessionSettingsCache      connSessionSettingsCache
+	connector                   *Connector
+	closeConnectorOnConnClose   bool
+	activeTx                    *collections.Transaction
+	txStartMicros               int64
+	inReadOnlyTx                bool
+	txManagedByDriver           bool
+	inAutocommitConstraintTx    bool
+	stagedTemplateJSON          map[string]map[string][]byte
+	stagedTemplateJSONReuse     map[string]map[string][]byte
+	stagedTemplateJSONSlab      []byte
+	stagedTemplateJSONOversized bool
+	savepoints                  []sqlSavepoint
+	txDDLOps                    []txDDLOp
+	txTempTables                map[string]bool
+	txStagedCreateRefs          map[string]struct{}
+	txStagedSerial              map[string]map[string]int64
+	txTypeBindings              map[string]map[string]string
+	txCompressionProfilesTx     *collections.Transaction
+	txCompressionProfiles       map[string]collections.CompressionBalanceProfile
+	txConstraintMode            map[string]bool
+	txConstraintAllDeferred     *bool
+	txDeferredFKChecks          []deferredFKCheck
+	txDDLUnlock                 func()
+	tempMu                      sync.Mutex
+	tempTables                  map[string]uint64
+	advisoryMu                  sync.Mutex
+	advClosed                   bool
+	advTable                    *advisoryLockTable
+	advTableShared              bool
+	advAutoXactDepth            int
+	txAbortedByDeadlock         bool
+	sessAdvLocks                map[advisoryHoldKey]int
+	xactAdvLocks                map[advisoryHoldKey]int
+	beforeCommitTestHook        func()
+	seqSess                     *seqSession
+	prepared                    map[string]*PrepareStmt // SQL-level PREPARE registry (prepare_stmt.go)
+	searchPath                  []string                // session search_path (schema_ddl_w7.go)
+	searchPathSet               bool
+	sessionParams               map[string]string
+	txLocalSessionUndo          []sqlLocalSessionUndo
+	inStmtSessionUndo           bool
+	lastOnConflictInserted      int64
+	lastOnConflictUpdated       int64
+	aggMetaMode                 aggregateMetadataMode
+	aggMetaModeSet              bool
+	sessionMaxMemBytes          int64
+	sessionSettingsCache        connSessionSettingsCache
 
 	paramBuf        []ParamValue
 	streamRows      streamedRows
@@ -1250,6 +1254,9 @@ func (c *sqlConn) Close() error {
 	c.advAutoXactDepth = 0
 	c.txAbortedByDeadlock = false
 	abortErr := c.abortActiveTx()
+	c.stagedTemplateJSONReuse = nil
+	c.stagedTemplateJSONSlab = nil
+	c.stagedTemplateJSONOversized = false
 	c.txManagedByDriver = false
 	c.releaseAllAdvisoryLocks(true)
 	if err := c.dropTempTables(context.Background()); err != nil && abortErr == nil {
@@ -1750,8 +1757,9 @@ func (c *sqlConn) execQueryAST(ctx context.Context, stmt Stmt, args []driver.Nam
 	if !sel.Explain && sel.Join == nil {
 		var pkFast preparedPKFastExec
 		if preparePKFastExec(col, sel, params, nil, &pkFast) {
-			sr := c.acquireStreamedRows(pkFast.shape.outCols, qopts.MaxMemoryBytes)
-			sr.setColTypes(inferSelectOutputSQLTypes(col, sel, pkFast.shape.outCols))
+			outCols := slices.Clone(pkFast.shape.outCols)
+			sr := c.acquireStreamedRows(outCols, qopts.MaxMemoryBytes)
+			sr.setColTypes(inferSelectOutputSQLTypes(col, sel, outCols))
 			handled, rerr := runPKFastExec(ctx, col, &pkFast, qopts.MaxScanDocs, sr.appendFn)
 			if handled {
 				if rerr != nil {

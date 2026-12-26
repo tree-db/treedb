@@ -3132,12 +3132,37 @@ type serialSeqEntry struct {
 	initialized        bool
 	cur                int64
 	persistedHighWater int64
+	// Lock-free fast-path state.
+	// curAtomic >= 0 iff fast path is armed and authoritative for current value;
+	// -1 is the disarmed/evicted sentinel (forces slow path under e.mu and
+	// prevents a preempted reader from ever succeeding CAS(0, 1) on eviction).
+	curAtomic       atomic.Int64
+	highWaterAtomic atomic.Int64
+}
+
+func (e *serialSeqEntry) disarmFastPathLocked() {
+	e.highWaterAtomic.Store(0)
+	if prev := e.curAtomic.Swap(-1); prev >= 0 {
+		e.cur = prev
+	}
+}
+
+func (e *serialSeqEntry) armFastPathLocked() {
+	if !e.evicted && e.initialized && e.cur >= 0 && e.cur < e.persistedHighWater {
+		e.highWaterAtomic.Store(e.persistedHighWater)
+		e.curAtomic.Store(e.cur)
+		return
+	}
+	e.highWaterAtomic.Store(0)
+	e.curAtomic.Store(-1)
 }
 
 var (
-	serialSeqMu       sync.RWMutex
-	serialSeqMap      = make(map[serialSeqKey]*serialSeqEntry)
-	serialTableResets = make(map[serialTableKey]chan struct{})
+	serialSeqMu            sync.RWMutex
+	serialSeqMap           = make(map[serialSeqKey]*serialSeqEntry)
+	serialSeqFastMap       sync.Map // map[serialSeqKey]*serialSeqEntry for O(1) lock-free lookup & O(1) registration
+	serialTableResets      = make(map[serialTableKey]chan struct{})
+	serialTableResetActive atomic.Int64
 
 	// persistSerialValueFn and deletePersistedTableSerialDocsFn are indirections
 	// used by unit tests to observe concurrent persistence and reset behavior
@@ -3167,12 +3192,15 @@ func lockSerialSeqEntry(key serialSeqKey) *serialSeqEntry {
 			e, ok = serialSeqMap[key]
 			if !ok {
 				e = &serialSeqEntry{}
+				e.curAtomic.Store(-1)
 				serialSeqMap[key] = e
+				serialSeqFastMap.Store(key, e)
 			}
 			serialSeqMu.Unlock()
 		}
 		e.mu.Lock()
 		if !e.evicted {
+			e.disarmFastPathLocked()
 			return e
 		}
 		e.mu.Unlock()
@@ -3184,12 +3212,15 @@ func evictSerialSeqEntry(key serialSeqKey) {
 	e, ok := serialSeqMap[key]
 	if ok {
 		delete(serialSeqMap, key)
+		serialSeqFastMap.Delete(key)
 	}
 	serialSeqMu.Unlock()
 	if ok {
 		e.mu.Lock()
 		e.evicted = true
 		e.initialized = false
+		e.highWaterAtomic.Store(0)
+		e.curAtomic.Store(-1)
 		e.cur = 0
 		e.persistedHighWater = 0
 		e.mu.Unlock()
@@ -3322,11 +3353,13 @@ func deletePersistedTableSerialSequences(mgr *collections.CollectionManager, tab
 			<-waitCh
 			continue
 		}
+		serialTableResetActive.Add(1)
 		done = make(chan struct{})
 		serialTableResets[tkey] = done
 		for k, e := range serialSeqMap {
 			if k.dbID == dbID && k.table == table {
 				delete(serialSeqMap, k)
+				serialSeqFastMap.Delete(k)
 				evicted = append(evicted, e)
 			}
 		}
@@ -3338,11 +3371,14 @@ func deletePersistedTableSerialSequences(mgr *collections.CollectionManager, tab
 		delete(serialTableResets, tkey)
 		serialSeqMu.Unlock()
 		close(done)
+		serialTableResetActive.Add(-1)
 	}()
 	for _, e := range evicted {
 		e.mu.Lock()
 		e.evicted = true
 		e.initialized = false
+		e.highWaterAtomic.Store(0)
+		e.curAtomic.Store(-1)
 		e.cur = 0
 		e.persistedHighWater = 0
 		e.mu.Unlock()
@@ -3366,6 +3402,7 @@ func initColumnSerialSequence(mgr *collections.CollectionManager, table, colName
 		entry.cur = initialVal
 		entry.persistedHighWater = initialVal
 		_ = persistSerialValueFn(mgr, table, colName, initialVal)
+		entry.armFastPathLocked()
 		return
 	}
 	evictSerialSeqEntry(key)
@@ -3440,6 +3477,21 @@ func nextSerialValue(
 		dbID = mgr.BackendIdentity()
 	}
 	key := serialSeqKey{dbID: dbID, table: table, column: colName}
+	if serialTableResetActive.Load() == 0 {
+		if v, ok := serialSeqFastMap.Load(key); ok {
+			e := v.(*serialSeqEntry)
+			for {
+				c := e.curAtomic.Load()
+				hw := e.highWaterAtomic.Load()
+				if c < 0 || c >= hw || c == math.MaxInt64 {
+					break
+				}
+				if e.curAtomic.CompareAndSwap(c, c+1) {
+					return c + 1, nil
+				}
+			}
+		}
+	}
 	entry := lockSerialSeqEntry(key)
 	defer entry.mu.Unlock()
 	if !entry.initialized {
@@ -3475,6 +3527,7 @@ func nextSerialValue(
 	}
 	next := entry.cur + 1
 	entry.cur = next
+	entry.armFastPathLocked()
 	return next, nil
 }
 
@@ -3526,6 +3579,7 @@ func observeSerialValue(
 	if target > entry.cur {
 		entry.cur = target
 	}
+	entry.armFastPathLocked()
 	return nil
 }
 
@@ -4540,7 +4594,7 @@ func materializeNativeQueryColValue(r *queryRows, colIdx int, v query.Value) (qu
 	if v.Kind == query.KindMissing {
 		return query.NullValue(), nil
 	}
-	return v, nil
+	return cloneTxSelectValueOwned(v), nil
 }
 
 func dmlImplicitAlias(table string) string {

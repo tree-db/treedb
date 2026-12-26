@@ -4,12 +4,15 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"math/rand"
 	"os"
 	"path/filepath"
 	"runtime"
+	"runtime/debug"
 	"strconv"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -17,6 +20,7 @@ import (
 	"treedb.dev/engine/page"
 	"treedb.dev/internal/adaptive"
 	"treedb.dev/internal/node"
+	"treedb.dev/internal/valuelog"
 	"treedb.dev/internal/zipper"
 )
 
@@ -2589,4 +2593,944 @@ func TestOuterLeafCoalesce_PrimaryFirstResumesSparseTailWhenDensePrimaryBridgedF
 			t.Fatalf("Get(%q) mismatch: err=%v", k, err)
 		}
 	}
+}
+
+type w13e1RingOrFailAllocator struct {
+	ring      []uint64
+	calls     int
+	failAt    int // 1-indexed call number to fail on (0 = never fail)
+	injectErr error
+}
+
+func (a *w13e1RingOrFailAllocator) Alloc(_ uint64) (uint64, error) {
+	a.calls++
+	if a.failAt > 0 && a.calls == a.failAt {
+		if a.injectErr != nil {
+			return 0, a.injectErr
+		}
+		return 0, errors.New("w13e1 injected alloc error")
+	}
+	return a.ring[(a.calls-1)%len(a.ring)], nil
+}
+
+func w13e1RaceEnabled() bool {
+	info, ok := debug.ReadBuildInfo()
+	if !ok {
+		return false
+	}
+	for _, s := range info.Settings {
+		if s.Key == "-race" && s.Value == "true" {
+			return true
+		}
+	}
+	return false
+}
+
+func w13e1BuildUpperInternalPageNodes(tb testing.TB, count int) (prefixUpper, plainUpper, baseDeltaFlagged node.Node) {
+	tb.Helper()
+	buildWithOpts := func(opts node.BuilderOptions, addLeafLogHeaderBit bool) node.Node {
+		buf := make([]byte, page.PageSize)
+		b := node.NewBuilderWithOptions(buf, page.PageTypeInternal, opts)
+		b.SetPageID(42)
+		for i := 0; i < count; i++ {
+			var key []byte
+			if i > 0 {
+				key = []byte(fmt.Sprintf("k/%06d", i))
+			}
+			if err := b.AddInternalChildRef(key, page.PageChildRef(uint64(10_000+i))); err != nil {
+				tb.Fatalf("AddInternalChildRef(%d): %v", i, err)
+			}
+		}
+		b.FinishNoNode()
+		if addLeafLogHeaderBit {
+			const rawInternalLeafLogRefsFlag uint16 = 0x0080
+			flags := binary.LittleEndian.Uint16(buf[12:14]) | rawInternalLeafLogRefsFlag
+			binary.LittleEndian.PutUint16(buf[12:14], flags)
+			page.UpdateChecksum(buf)
+		}
+		return node.NewNodeView(buf)
+	}
+
+	prefixUpper = buildWithOpts(node.BuilderOptions{
+		InternalPrefixCompression: true,
+		InternalCompactChildRefs:  true,
+	}, false)
+	plainUpper = buildWithOpts(node.BuilderOptions{}, false)
+	baseDeltaFlagged = buildWithOpts(node.BuilderOptions{
+		InternalBaseDelta: true,
+	}, true)
+	if !baseDeltaFlagged.InternalLeafLogRefsEnabled() || !baseDeltaFlagged.InternalBaseDeltaEnabled() {
+		tb.Fatalf("expected baseDeltaFlagged to have both InternalLeafLogRefsEnabled and InternalBaseDeltaEnabled")
+	}
+	return prefixUpper, plainUpper, baseDeltaFlagged
+}
+
+type w13e1PassthroughStreamFixture struct {
+	db             *DB
+	snap           *Snapshot
+	inLog          *rewriteWriter
+	outLog         *rewriteWriter
+	sourceFileID   uint32
+	rootID         uint64
+	h1IDs          []uint64
+	scratchPageIDs []uint64
+	untouchedH1    node.Node
+	firstH1        node.Node
+}
+
+func w13e1NewPassthroughStreamFixture(tb testing.TB, numH1Nodes, leavesPerH1 int) *w13e1PassthroughStreamFixture {
+	tb.Helper()
+	dir := tb.TempDir()
+	opts := Options{
+		Dir:                            dir,
+		Durability:                     DurabilityWALOffRelaxed,
+		DisableBackgroundPrune:         true,
+		IndexOuterLeavesInValueLog:     true,
+		IndexColumnarLeaves:            true,
+		IndexPackedValuePtr:            true,
+		LeafPrefixCompression:          true,
+		IndexInternalPrefixCompression: true,
+		IndexInternalCompactChildRefs:  true,
+		IndexShortestSeparators:        true,
+	}
+	db, err := Open(opts)
+	if err != nil {
+		tb.Fatalf("Open: %v", err)
+	}
+	inLog := newRewriteWriter(ValueLogDirPath(dir), 0, 0, 128<<20)
+	inLog.ConfigureLeafLog(LeafLogDirPath(dir), rewriteLeafLogLaneID, 0)
+	inLog.setLeafBlockCompression(false)
+	inLog.leafBlockCodec = valuelog.BlockCodecNone
+	db.SetLeafPageLog(inLog)
+
+	leafOpts := node.BuilderOptions{
+		LeafPrefixCompression: opts.LeafPrefixCompression,
+		LeafColumnar:          opts.IndexColumnarLeaves,
+		PackedValuePtr:        opts.IndexPackedValuePtr,
+	}
+	val := makeCoalesceTestValue('D', 380)
+	totalLeaves := numH1Nodes * leavesPerH1
+	ptrs := make([]page.LeafLogPtr, totalLeaves)
+	seps := make([][]byte, totalLeaves)
+	for i := 0; i < totalLeaves; i++ {
+		raw := make([]byte, page.PageSize)
+		lb := node.NewBuilderWithOptions(raw, page.PageTypeLeaf, leafOpts)
+		lb.SetPageID(0)
+		for e := 0; e < 9; e++ {
+			k := []byte(fmt.Sprintf("stream/k/%06d/%02d", i, e))
+			if e == 0 {
+				seps[i] = k
+			}
+			if err := lb.TryAddLeafEntryWithRevisionReserve(k, val, node.FlagInline, page.ValuePtr{}, 0, 0); err != nil {
+				tb.Fatalf("TryAddLeafEntry(%d,%d): %v", i, e, err)
+			}
+		}
+		lb.FinishNoNode()
+		ln := node.NewNodeView(raw)
+		if ln.FreeSpace() > outerLeafCoalesceSparseFreeSpaceThreshold {
+			tb.Fatalf("fixture leaf %d unexpectedly sparse: free=%d", i, ln.FreeSpace())
+		}
+		ptr, err := inLog.AppendLeafPage(raw)
+		if err != nil {
+			tb.Fatalf("AppendLeafPage(%d): %v", i, err)
+		}
+		ptrs[i] = ptr
+	}
+	if err := inLog.Flush(); err != nil {
+		tb.Fatalf("inLog.Flush: %v", err)
+	}
+	_, fid, ok := inLog.CurrentValueLogSegment()
+	if !ok || fid == 0 {
+		tb.Fatalf("CurrentValueLogSegment ok=%v fid=%d", ok, fid)
+	}
+	if err := db.RefreshValueLogSet(); err != nil {
+		tb.Fatalf("RefreshValueLogSet: %v", err)
+	}
+
+	idx := db.idx.Load()
+	ibOpts := node.BuilderOptions{
+		InternalPrefixCompression: true,
+		InternalCompactChildRefs:  true,
+	}
+	h1IDs := make([]uint64, numH1Nodes)
+	var firstH1Buf []byte
+	for h := 0; h < numH1Nodes; h++ {
+		pid, err := idx.allocator.AllocAppend()
+		if err != nil {
+			tb.Fatalf("AllocAppend h1(%d): %v", h, err)
+		}
+		pbuf, err := idx.pager.GetForWrite(pid)
+		if err != nil {
+			tb.Fatalf("GetForWrite h1(%d): %v", h, err)
+		}
+		ib := node.NewBuilderWithOptions(pbuf, page.PageTypeInternal, ibOpts)
+		ib.SetPageID(pid)
+		base := h * leavesPerH1
+		for j := 0; j < leavesPerH1; j++ {
+			var k []byte
+			if j > 0 {
+				k = seps[base+j]
+			}
+			if err := ib.AddInternalChildRef(k, page.LeafLogChildRef(ptrs[base+j])); err != nil {
+				tb.Fatalf("AddInternalChildRef h1(%d,%d): %v", h, j, err)
+			}
+		}
+		ib.FinishNoNode()
+		h1IDs[h] = pid
+		if h == 0 {
+			firstH1Buf = append([]byte(nil), pbuf...)
+		}
+	}
+
+	rootID, err := idx.allocator.AllocAppend()
+	if err != nil {
+		tb.Fatalf("AllocAppend root: %v", err)
+	}
+	rbuf, err := idx.pager.GetForWrite(rootID)
+	if err != nil {
+		tb.Fatalf("GetForWrite root: %v", err)
+	}
+	rb := node.NewBuilderWithOptions(rbuf, page.PageTypeInternal, ibOpts)
+	rb.SetPageID(rootID)
+	for h := 0; h < numH1Nodes; h++ {
+		var k []byte
+		if h > 0 {
+			k = seps[h*leavesPerH1]
+		}
+		if err := rb.AddInternalChildRef(k, page.PageChildRef(h1IDs[h])); err != nil {
+			tb.Fatalf("AddInternalChildRef root(%d): %v", h, err)
+		}
+	}
+	rb.FinishNoNode()
+
+	scratchIDs := make([]uint64, numH1Nodes*2+8)
+	for s := range scratchIDs {
+		pid, err := idx.allocator.AllocAppend()
+		if err != nil {
+			tb.Fatalf("AllocAppend scratch(%d): %v", s, err)
+		}
+		if _, err := idx.pager.GetForWrite(pid); err != nil {
+			tb.Fatalf("GetForWrite scratch(%d): %v", s, err)
+		}
+		scratchIDs[s] = pid
+	}
+
+	// Build a 128-leaf pure height-1 untouched node for pre-scan benchmarks.
+	untouchedBuf := make([]byte, page.PageSize)
+	ub := node.NewBuilderWithOptions(untouchedBuf, page.PageTypeInternal, ibOpts)
+	ub.SetPageID(999)
+	limit := 128
+	if limit > totalLeaves {
+		limit = totalLeaves
+	}
+	for j := 0; j < limit; j++ {
+		var k []byte
+		if j > 0 {
+			k = []byte(fmt.Sprintf("u/%06d", j))
+		}
+		if err := ub.AddInternalChildRef(k, page.LeafLogChildRef(ptrs[j])); err != nil {
+			tb.Fatalf("AddInternalChildRef untouched(%d): %v", j, err)
+		}
+	}
+	ub.FinishNoNode()
+
+	outDir := filepath.Join(dir, "out_pack")
+	if err := os.MkdirAll(LeafLogDirPath(outDir), 0o700); err != nil {
+		tb.Fatalf("MkdirAll outDir: %v", err)
+	}
+	outLog := newRewriteWriter(ValueLogDirPath(outDir), 0, 0, 256<<20)
+	outLog.ConfigureLeafLog(LeafLogDirPath(outDir), rewriteLeafLogLaneID, 1)
+	outLog.setLeafBlockCompression(false)
+	outLog.leafBlockCodec = valuelog.BlockCodecNone
+
+	snap := db.AcquireSnapshot()
+	if snap == nil {
+		tb.Fatal("AcquireSnapshot returned nil")
+	}
+
+	return &w13e1PassthroughStreamFixture{
+		db:             db,
+		snap:           snap,
+		inLog:          inLog,
+		outLog:         outLog,
+		sourceFileID:   page.ValueLogFileID(fid),
+		rootID:         rootID,
+		h1IDs:          h1IDs,
+		scratchPageIDs: scratchIDs,
+		untouchedH1:    node.NewNodeView(untouchedBuf),
+		firstH1:        node.NewNodeView(firstH1Buf),
+	}
+}
+
+func (f *w13e1PassthroughStreamFixture) close() {
+	if f.snap != nil {
+		_ = f.snap.Close()
+	}
+	if f.outLog != nil {
+		_ = f.outLog.Close()
+	}
+	if f.inLog != nil {
+		_ = f.inLog.Close()
+	}
+	if f.db != nil {
+		_ = f.db.Close()
+	}
+}
+
+func (f *w13e1PassthroughStreamFixture) newRewriteCtx(leafFrameK int, alloc *w13e1RingOrFailAllocator) *leafRefRewriteCtx {
+	return &leafRefRewriteCtx{
+		ctx:                       context.Background(),
+		db:                        f.db,
+		pager:                     f.snap.idx.pager,
+		leafReader:                f.snap.reader,
+		alloc:                     alloc,
+		writer:                    f.outLog,
+		ridAlloc:                  newRewriteRIDAllocator(1, nil),
+		hasSingleID:               true,
+		singleSourceID:            f.sourceFileID,
+		leafFrameK:                leafFrameK,
+		snapshotBackedLeafReader:  true,
+		enableLeafReadAheadWindow: true,
+	}
+}
+
+func TestPlanHeight1InternalCoalescing_W13E1_PageChildShortCircuitZeroAlloc(t *testing.T) {
+	prefixUpper, plainUpper, baseDeltaFlagged := w13e1BuildUpperInternalPageNodes(t, 160)
+	ctx := &leafRefRewriteCtx{
+		hasSingleID:    true,
+		singleSourceID: page.ValueLogFileID(7),
+	}
+	var pending []coalescedLeafEmit
+
+	cases := []struct {
+		name string
+		n    node.Node
+	}{
+		{name: "PrefixCompressed160PageChildren", n: prefixUpper},
+		{name: "Plain160PageChildren", n: plainUpper},
+		{name: "BaseDeltaWithLeafLogBit160PageChildren", n: baseDeltaFlagged},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, allowRec := range []bool{false, true} {
+				nView := tc.n
+				h1, handled, err := ctx.planHeight1InternalCoalescing(&nView, allowRec, &pending)
+				if err != nil {
+					t.Fatalf("allowRecursive=%v returned unexpected error: %v", allowRec, err)
+				}
+				if handled || h1 != nil {
+					t.Fatalf("allowRecursive=%v expected handled=false, h1=nil for ChildRefPage internal node; got handled=%v h1=%+v", allowRec, handled, h1)
+				}
+				if len(pending) != 0 {
+					t.Fatalf("allowRecursive=%v mutated pendingEmits (len=%d)", allowRec, len(pending))
+				}
+				allocs := testing.AllocsPerRun(100, func() {
+					nv := tc.n
+					_, h, e := ctx.planHeight1InternalCoalescing(&nv, allowRec, &pending)
+					if e != nil || h {
+						t.Fatalf("unexpected result inside AllocsPerRun: handled=%v err=%v", h, e)
+					}
+				})
+				if allocs != 0 {
+					t.Fatalf("allowRecursive=%v expected 0 allocs/op on 160-child ChildRefPage short-circuit, got %.2f", allowRec, allocs)
+				}
+			}
+		})
+	}
+}
+
+func TestPlanHeight1InternalCoalescing_W13E1_KeySlabCapacityFenceAndEmptyNilParity(t *testing.T) {
+	fix := w13e1NewPassthroughStreamFixture(t, 1, 64)
+	defer fix.close()
+
+	ringAlloc := &w13e1RingOrFailAllocator{ring: fix.scratchPageIDs}
+	ctx := fix.newRewriteCtx(4, ringAlloc)
+	var pending []coalescedLeafEmit
+
+	nView := fix.firstH1
+	h1, handled, err := ctx.planHeight1InternalCoalescing(&nView, false, &pending)
+	if err != nil || !handled || h1 == nil {
+		t.Fatalf("planHeight1InternalCoalescing failed: handled=%v h1=%v err=%v", handled, h1, err)
+	}
+	if len(h1.entries) != 64 {
+		t.Fatalf("expected 64 entries, got %d", len(h1.entries))
+	}
+	if h1.entries[0].key != nil {
+		t.Fatalf("expected entry 0 empty key to remain nil, got non-nil len=%d cap=%d", len(h1.entries[0].key), cap(h1.entries[0].key))
+	}
+	for i := 1; i < len(h1.entries); i++ {
+		k := h1.entries[i].key
+		if len(k) == 0 {
+			t.Fatalf("expected non-empty separator key at entry %d", i)
+		}
+		if cap(k) != len(k) {
+			t.Fatalf("entry %d separator key is not capacity-fenced: len=%d cap=%d", i, len(k), cap(k))
+		}
+	}
+
+	// Appending to entry 1's key MUST allocate a fresh slice and NEVER overwrite entry 2's key.
+	wantKey2 := append([]byte(nil), h1.entries[2].key...)
+	mutated1 := append(h1.entries[1].key, []byte("OVERWRITE_NEIGHBOR")...)
+	if len(mutated1) <= len(h1.entries[1].key) {
+		t.Fatalf("expected append on entry 1 key to grow slice")
+	}
+	if !bytes.Equal(h1.entries[2].key, wantKey2) {
+		t.Fatalf("append on entry 1 key corrupted adjacent entry 2 key: got=%q want=%q", string(h1.entries[2].key), string(wantKey2))
+	}
+
+	// Flush and verify steady-state planning a 64-leaf height-1 node on a warm
+	// leafRefRewriteCtx avoids per-key (63) and per-4KiB-page (64) heap allocations.
+	if _, err := ctx.appendCoalescedLeafEmits(pending); err != nil {
+		t.Fatalf("appendCoalescedLeafEmits warmup: %v", err)
+	}
+	releaseCoalesceEmitSlice(pending)
+	pending = pending[:0]
+
+	allocs := testing.AllocsPerRun(50, func() {
+		nv := fix.firstH1
+		planned, ok, planErr := ctx.planHeight1InternalCoalescing(&nv, false, &pending)
+		if planErr != nil || !ok || planned == nil {
+			t.Fatalf("planHeight1InternalCoalescing: ok=%v err=%v", ok, planErr)
+		}
+		releaseCoalesceEmitSlice(pending)
+		pending = pending[:0]
+	})
+	maxAllocs := 20.0
+	if w13e1RaceEnabled() {
+		// Go's sync.Pool randomly drops 25% of Put calls under -race (~16 of 64 pages).
+		maxAllocs = 45.0
+	}
+	if allocs > maxAllocs {
+		t.Fatalf("expected pooled pages + keySlab to keep 64-leaf planHeight1InternalCoalescing <= %.0f allocs/op, got %.2f", maxAllocs, allocs)
+	}
+}
+
+func TestOuterLeafCoalesce_W13E1_MultiChunkStreamPoolReuseAndReopen(t *testing.T) {
+	// Part A: Multi-chunk (> 32*k = 128 leaves at k=4) stream allocation check
+	// verifying flush(false) recycles 4 KiB passthrough page buffers across chunks.
+	const (
+		numH1       = 5
+		leavesPerH1 = 64
+		totalLeaves = numH1 * leavesPerH1 // 320 leaves > 128 flushThreshold (k=4)
+	)
+	fix := w13e1NewPassthroughStreamFixture(t, numH1, leavesPerH1)
+	defer fix.close()
+
+	ringAlloc := &w13e1RingOrFailAllocator{ring: fix.scratchPageIDs}
+	// Reuse one leafRefRewriteCtx's leafBatchArena across multi-chunk (> 32*k = 128)
+	// planHeight1InternalCoalescing + chunked flush releases to isolate
+	// planHeight1InternalCoalescing + coalesceEmitPagePool from parallel frame encoding.
+	planCtx := fix.newRewriteCtx(4, ringAlloc)
+	const flushChunk = 128
+	streamPlanOnce := func() {
+		pending := make([]coalescedLeafEmit, 0, flushChunk+64)
+		defer func() {
+			releaseCoalesceEmitSlice(pending)
+		}()
+		for _, h1ID := range fix.h1IDs {
+			raw, err := planCtx.pager.Get(h1ID)
+			if err != nil {
+				t.Fatalf("pager.Get(%d): %v", h1ID, err)
+			}
+			nv := node.NewNodeView(raw)
+			if _, handled, err := planCtx.planHeight1InternalCoalescing(&nv, false, &pending); err != nil || !handled {
+				t.Fatalf("planHeight1InternalCoalescing(%d): handled=%v err=%v", h1ID, handled, err)
+			}
+			if len(pending) >= flushChunk {
+				n := (len(pending) / 4) * 4
+				releaseCoalesceEmitSlice(pending[:n])
+				rem := len(pending) - n
+				if rem > 0 {
+					copy(pending[:rem], pending[n:])
+				}
+				clear(pending[rem:])
+				pending = pending[:rem]
+			}
+		}
+		releaseCoalesceEmitSlice(pending)
+	}
+	streamPlanOnce() // warm up pool and leafBatchArena
+
+	runtime.GC()
+	var beforeMS, afterMS runtime.MemStats
+	runtime.ReadMemStats(&beforeMS)
+	const runs = 8
+	for r := 0; r < runs; r++ {
+		clear(planCtx.movedSourceByFile)
+		streamPlanOnce()
+	}
+	runtime.ReadMemStats(&afterMS)
+	bytesPerLeaf := float64(afterMS.TotalAlloc-beforeMS.TotalAlloc) / float64(runs*totalLeaves)
+	t.Logf("W13-E1 multi-chunk planHeight1InternalCoalescing (%d leaves/run, k=4): %.1f B/leaf total alloc", totalLeaves, bytesPerLeaf)
+	maxBytesPerLeaf := 512.0
+	if w13e1RaceEnabled() {
+		// Go's sync.Pool randomly drops 25% of Put calls under -race (~1024 B/leaf).
+		maxBytesPerLeaf = 2048.0
+	}
+	if bytesPerLeaf >= maxBytesPerLeaf {
+		t.Fatalf("expected pooled 4 KiB emit pages + keySlab to keep planHeight1InternalCoalescing < %.0f B/leaf across multi-chunk flushes, got %.1f B/leaf", maxBytesPerLeaf, bytesPerLeaf)
+	}
+
+	// Part B: End-to-end DB LeafGenerationPack across > 128 outer leaves (with
+	// LeafFrameK=4 so flush(false) fires multiple times across mixed sparse +
+	// dense passthrough leaves) + close + reopen exact key-value parity check.
+	requireLeafGenerationPackPromotionSupport(t)
+	restore04A := zipper.SetBalancedInteriorSplitDisabledForTest(true)
+	defer restore04A()
+	restore499 := SetLeafGenerationPackCoalesceDisabledForTest(false)
+	defer restore499()
+
+	dir := t.TempDir()
+	opts := Options{
+		Dir:                            dir,
+		Durability:                     DurabilityWALOffRelaxed,
+		DisableBackgroundPrune:         true,
+		IndexOuterLeavesInValueLog:     true,
+		IndexColumnarLeaves:            true,
+		IndexPackedValuePtr:            true,
+		LeafPrefixCompression:          true,
+		IndexInternalPrefixCompression: true,
+		IndexInternalCompactChildRefs:  true,
+		IndexShortestSeparators:        true,
+	}
+	db, err := Open(opts)
+	if err != nil {
+		t.Fatalf("Open e2e: %v", err)
+	}
+	leafLog := newRewriteWriter(ValueLogDirPath(dir), 0, 0, 64<<20)
+	leafLog.ConfigureLeafLog(LeafLogDirPath(dir), rewriteLeafLogLaneID, 0)
+	db.SetLeafPageLog(leafLog)
+
+	expected := make(map[string][]byte, 2400)
+	val := makeCoalesceTestValue('M', 380)
+	const totalKeys = 2200 // ~240+ outer leaves > 128 flushThreshold at LeafFrameK=4
+	b := db.NewBatch()
+	for i := 0; i < totalKeys; i++ {
+		k := fmt.Sprintf("mc/key/%06d", i)
+		v := append([]byte(nil), val...)
+		binary.LittleEndian.PutUint64(v[:8], uint64(i))
+		if err := b.Set([]byte(k), v); err != nil {
+			t.Fatalf("Set(%d): %v", i, err)
+		}
+		expected[k] = v
+	}
+	if err := b.Write(); err != nil {
+		t.Fatalf("Write ingest: %v", err)
+	}
+	_ = b.Close()
+
+	// Delete sparse clusters every 4th leaf-range while leaving dense runs passthrough.
+	b = db.NewBatch()
+	for i := 0; i < totalKeys; i++ {
+		if (i/9)%4 == 1 && i%9 != 0 {
+			k := fmt.Sprintf("mc/key/%06d", i)
+			if err := b.Delete([]byte(k)); err != nil {
+				t.Fatalf("Delete(%d): %v", i, err)
+			}
+			delete(expected, k)
+		}
+	}
+	if err := b.Write(); err != nil {
+		t.Fatalf("Write deletes: %v", err)
+	}
+	_ = b.Close()
+
+	// Rotate to seal gen 1 and write 1 anchor key to writable gen 2.
+	if err := leafLog.rotateLeaf(); err != nil {
+		t.Fatalf("rotateLeaf: %v", err)
+	}
+	b = db.NewBatch()
+	anchorVal := []byte("anchor-value")
+	if err := b.Set([]byte("zz/anchor"), anchorVal); err != nil {
+		t.Fatalf("Set anchor: %v", err)
+	}
+	expected["zz/anchor"] = anchorVal
+	if err := b.Write(); err != nil {
+		t.Fatalf("Write anchor: %v", err)
+	}
+	_ = b.Close()
+	if err := leafLog.Sync(); err != nil {
+		t.Fatalf("leafLog.Sync: %v", err)
+	}
+	if err := leafLog.Close(); err != nil {
+		t.Fatalf("leafLog.Close: %v", err)
+	}
+	db.SetLeafPageLog(nil)
+	if err := db.RefreshValueLogSet(); err != nil {
+		t.Fatalf("RefreshValueLogSet: %v", err)
+	}
+
+	plan, err := db.LeafGenerationPlan(context.Background(), LeafGenerationPlanOptions{Force: true})
+	if err != nil {
+		_ = db.Close()
+		t.Fatalf("LeafGenerationPlan: %v", err)
+	}
+	var sealedIDs []uint64
+	for _, g := range plan.Generations {
+		if g.State == leafGenerationStateSealed && g.LivePages > 0 {
+			sealedIDs = append(sealedIDs, g.GenerationID)
+		}
+	}
+	if len(sealedIDs) == 0 {
+		_ = db.Close()
+		t.Fatalf("expected >=1 sealed generation with live pages, plan=%+v", plan.Generations)
+	}
+	if _, err := db.LeafGenerationPack(context.Background(), LeafGenerationPackOptions{
+		GenerationIDs: sealedIDs,
+		Force:         true,
+		Sync:          true,
+		LeafFrameK:    4,
+	}); err != nil {
+		_ = db.Close()
+		t.Fatalf("LeafGenerationPack(LeafFrameK=4): %v", err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatalf("db.Close: %v", err)
+	}
+
+	reopened, err := Open(opts)
+	if err != nil {
+		t.Fatalf("Reopen: %v", err)
+	}
+	defer func() { _ = reopened.Close() }()
+
+	it, err := reopened.Iterator(nil, nil)
+	if err != nil {
+		t.Fatalf("Iterator: %v", err)
+	}
+	defer func() { _ = it.Close() }()
+	got := 0
+	for ; it.Valid(); it.Next() {
+		k := string(it.Key())
+		want, ok := expected[k]
+		if !ok {
+			t.Fatalf("unexpected key %q after reopen", k)
+		}
+		if !bytes.Equal(it.Value(), want) {
+			t.Fatalf("value mismatch for key %q after reopen", k)
+		}
+		got++
+	}
+	if err := it.Error(); err != nil {
+		t.Fatalf("Iterator.Error: %v", err)
+	}
+	if got != len(expected) {
+		t.Fatalf("key count mismatch after reopen: got=%d want=%d", got, len(expected))
+	}
+}
+
+func BenchmarkPlanHeight1InternalCoalescing_PassthroughAndUpperInternal(b *testing.B) {
+	prefixUpper, _, baseDeltaFlagged := w13e1BuildUpperInternalPageNodes(b, 160)
+	fix := w13e1NewPassthroughStreamFixture(b, 5, 64)
+	defer fix.close()
+
+	b.Run("UpperInternal160PageChildren", func(b *testing.B) {
+		ctx := &leafRefRewriteCtx{
+			hasSingleID:    true,
+			singleSourceID: page.ValueLogFileID(7),
+		}
+		var pending []coalescedLeafEmit
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			nv1 := prefixUpper
+			if _, handled, err := ctx.planHeight1InternalCoalescing(&nv1, true, &pending); err != nil || handled {
+				b.Fatalf("prefixUpper: handled=%v err=%v", handled, err)
+			}
+			nv2 := baseDeltaFlagged
+			if _, _, err := ctx.planHeight1InternalCoalescing(&nv2, false, &pending); err != nil {
+				b.Fatalf("baseDeltaFlagged: err=%v", err)
+			}
+		}
+	})
+
+	b.Run("PureHeight1Untouched128Leaves", func(b *testing.B) {
+		ctx := &leafRefRewriteCtx{
+			hasSingleID:    true,
+			singleSourceID: page.ValueLogFileID(999_999),
+		}
+		var pending []coalescedLeafEmit
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			nv := fix.untouchedH1
+			h1, handled, err := ctx.planHeight1InternalCoalescing(&nv, false, &pending)
+			if err != nil || !handled || h1 == nil || h1.changed {
+				b.Fatalf("untouchedH1: handled=%v h1=%+v err=%v", handled, h1, err)
+			}
+		}
+	})
+
+	b.Run("PlanSingleHeight1Passthrough64Leaves", func(b *testing.B) {
+		ringAlloc := &w13e1RingOrFailAllocator{ring: fix.scratchPageIDs}
+		planCtx := fix.newRewriteCtx(4, ringAlloc)
+		pending := make([]coalescedLeafEmit, 0, 64)
+		nv := fix.firstH1
+		if _, handled, err := planCtx.planHeight1InternalCoalescing(&nv, false, &pending); err != nil || !handled {
+			b.Fatalf("warmup: handled=%v err=%v", handled, err)
+		}
+		releaseCoalesceEmitSlice(pending)
+		pending = pending[:0]
+		b.ReportAllocs()
+		b.SetBytes(64 * page.PageSize)
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			nv := fix.firstH1
+			if _, handled, err := planCtx.planHeight1InternalCoalescing(&nv, false, &pending); err != nil || !handled {
+				b.Fatalf("planHeight1InternalCoalescing: handled=%v err=%v", handled, err)
+			}
+			releaseCoalesceEmitSlice(pending)
+			pending = pending[:0]
+		}
+	})
+
+	b.Run("MultiChunkPassthrough320Leaves", func(b *testing.B) {
+		ringAlloc := &w13e1RingOrFailAllocator{ring: fix.scratchPageIDs}
+		streamCtx := fix.newRewriteCtx(4, ringAlloc)
+		if err := streamCtx.prepackCoalesceRootsStream([]uint64{fix.rootID}); err != nil {
+			b.Fatalf("warmup: %v", err)
+		}
+		b.ReportAllocs()
+		b.SetBytes(5 * 64 * page.PageSize)
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			if i > 0 && i%128 == 0 {
+				_ = fix.outLog.rotateLeaf()
+			}
+			streamCtx.internalRemapInlineLen = 0
+			clear(streamCtx.internalMap)
+			clear(streamCtx.movedSourceByFile)
+			if err := streamCtx.prepackCoalesceRootsStream([]uint64{fix.rootID}); err != nil {
+				b.Fatalf("prepackCoalesceRootsStream: %v", err)
+			}
+		}
+	})
+}
+
+func TestOuterLeafCoalesce_W13E1_PoolLifecycleAndMidFlushErrorCleanup(t *testing.T) {
+	// 1. Direct helper idempotence & oversize fallback check.
+	oversize, pooled := acquireCoalesceEmitPage(page.PageSize + 64)
+	if pooled || len(oversize) != page.PageSize+64 {
+		t.Fatalf("expected oversize page to bypass pool: pooled=%v len=%d", pooled, len(oversize))
+	}
+	raw, pooled := acquireCoalesceEmitPage(page.PageSize)
+	if !pooled || len(raw) != page.PageSize || cap(raw) != page.PageSize {
+		t.Fatalf("unexpected pooled page shape: pooled=%v len=%d cap=%d", pooled, len(raw), cap(raw))
+	}
+	em := coalescedLeafEmit{rawPage: raw, pooledPage: pooled}
+	releaseCoalesceEmit(&em)
+	if em.rawPage != nil || em.pooledPage {
+		t.Fatalf("expected releaseCoalesceEmit to clear rawPage and pooledPage: %+v", em)
+	}
+	// Second release MUST be a no-op (never double-putting the buffer into sync.Pool).
+	releaseCoalesceEmit(&em)
+	b1, p1 := acquireCoalesceEmitPage(page.PageSize)
+	b2, p2 := acquireCoalesceEmitPage(page.PageSize)
+	if p1 && p2 && &b1[0] == &b2[0] {
+		t.Fatalf("double releaseCoalesceEmit corrupted pool with duplicate live buffer %p", &b1[0])
+	}
+	releaseCoalescePageBuf(b1, p1)
+	releaseCoalescePageBuf(b2, p2)
+
+	// 2. Track exact pool acquire/release balance, zero double-free, and buffer
+	// address reuse across multi-chunk flush(false) and mid-flush errors.
+	var (
+		mu          sync.Mutex
+		acquired    int
+		released    int
+		inFlight    = make(map[*[page.PageSize]byte]struct{})
+		uniqueAddrs = make(map[*[page.PageSize]byte]struct{})
+	)
+	resetStats := func() {
+		mu.Lock()
+		acquired = 0
+		released = 0
+		clear(inFlight)
+		clear(uniqueAddrs)
+		mu.Unlock()
+	}
+	restoreHook := registerCoalesceEmitPoolTestHook(
+		func(buf *[page.PageSize]byte) {
+			mu.Lock()
+			defer mu.Unlock()
+			if _, dup := inFlight[buf]; dup {
+				t.Errorf("pool handed out already in-flight buffer %p (double-put bug)", buf)
+			}
+			inFlight[buf] = struct{}{}
+			uniqueAddrs[buf] = struct{}{}
+			acquired++
+		},
+		func(buf *[page.PageSize]byte) {
+			mu.Lock()
+			defer mu.Unlock()
+			if _, ok := inFlight[buf]; !ok {
+				t.Errorf("released buffer %p that was not in-flight (double-release bug)", buf)
+			}
+			delete(inFlight, buf)
+			released++
+		},
+	)
+	defer restoreHook()
+
+	t.Run("MultiChunkFlushReusesPooledPages", func(t *testing.T) {
+		fix := w13e1NewPassthroughStreamFixture(t, 5, 64) // 320 leaves > 128 flushThreshold (k=4)
+		defer fix.close()
+		resetStats()
+
+		ringAlloc := &w13e1RingOrFailAllocator{ring: fix.scratchPageIDs}
+		if err := fix.newRewriteCtx(4, ringAlloc).prepackCoalesceRootsStream([]uint64{fix.rootID}); err != nil {
+			t.Fatalf("prepackCoalesceRootsStream: %v", err)
+		}
+		mu.Lock()
+		gotAcq, gotRel, gotInFlight, gotUnique := acquired, released, len(inFlight), len(uniqueAddrs)
+		mu.Unlock()
+		if gotAcq != 320 || gotRel != 320 || gotInFlight != 0 {
+			t.Fatalf("pool balance mismatch after 320-leaf stream: acquired=%d released=%d inFlight=%d", gotAcq, gotRel, gotInFlight)
+		}
+		// flushThreshold at k=4 is 128 (max buffered before flush(false) <= 192);
+		// without flush(false) pool return (e.g. if em.rawPage=nil bypassed release),
+		// uniqueAddrs would equal 320.
+		if gotUnique > 200 {
+			t.Fatalf("expected multi-chunk flush(false) to reuse pooled 4 KiB pages (<=200 unique buffers for 320 leaves), got %d", gotUnique)
+		}
+	})
+
+	t.Run("MidFlushFinalizeHeight1ErrorReleasesFlushedAndTailPages", func(t *testing.T) {
+		// 3 height-1 nodes * 50 leaves = 150 leaves; at k=4, flushThreshold=128,
+		// so flush(false) flushes n=148 leaves and leaves rem=2 tail leaves in pending[148:150].
+		// Failing Alloc on the 2nd finalizeHeight1 inside flush(false) tests early return
+		// BEFORE copy(pending[:rem], pending[n:]).
+		fix := w13e1NewPassthroughStreamFixture(t, 3, 50)
+		defer fix.close()
+		resetStats()
+
+		injected := errors.New("w13e1 mid-flush finalizeHeight1 alloc failure")
+		failAlloc := &w13e1RingOrFailAllocator{
+			ring:      fix.scratchPageIDs,
+			failAt:    2,
+			injectErr: injected,
+		}
+		err := fix.newRewriteCtx(4, failAlloc).prepackCoalesceRootsStream([]uint64{fix.rootID})
+		if !errors.Is(err, injected) {
+			t.Fatalf("expected injected error %v, got %v", injected, err)
+		}
+		mu.Lock()
+		gotAcq, gotRel, gotInFlight := acquired, released, len(inFlight)
+		mu.Unlock()
+		if gotAcq != 150 || gotRel != 150 || gotInFlight != 0 {
+			t.Fatalf("mid-flush error leaked or double-freed pooled pages: acquired=%d released=%d inFlight=%d", gotAcq, gotRel, gotInFlight)
+		}
+	})
+
+	t.Run("AppendEmitsContextCancelReleasesAllPendingPages", func(t *testing.T) {
+		fix := w13e1NewPassthroughStreamFixture(t, 1, 64)
+		defer fix.close()
+		resetStats()
+
+		cancelCtx, cancel := context.WithCancel(context.Background())
+		ringAlloc := &w13e1RingOrFailAllocator{ring: fix.scratchPageIDs}
+		rc := fix.newRewriteCtx(4, ringAlloc)
+		rc.ctx = cancelCtx
+		// Cancel inside read hook after the 64 leaf pages are read so planHeight1InternalCoalescing
+		// queues 64 pooled pages into pending and flush(true) fails in appendCoalescedLeafEmits.
+		unhookRead := registerLeafGenerationCoalesceReadBatchHook(func(_ []page.LeafLogPtr) {
+			cancel()
+		})
+		defer unhookRead()
+
+		err := rc.prepackCoalesceRootsStream([]uint64{fix.h1IDs[0]})
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled, got %v", err)
+		}
+		mu.Lock()
+		gotAcq, gotRel, gotInFlight := acquired, released, len(inFlight)
+		mu.Unlock()
+		if gotAcq != 64 || gotRel != 64 || gotInFlight != 0 {
+			t.Fatalf("appendCoalescedLeafEmits error leaked pooled pages: acquired=%d released=%d inFlight=%d", gotAcq, gotRel, gotInFlight)
+		}
+	})
+
+	t.Run("RewriteHeight1InlineNormalAndAllocErrorReleasePages", func(t *testing.T) {
+		fix := w13e1NewPassthroughStreamFixture(t, 1, 32)
+		defer fix.close()
+
+		resetStats()
+		okAlloc := &w13e1RingOrFailAllocator{ring: fix.scratchPageIDs}
+		nv := fix.firstH1
+		_, _, changed, handled, err := fix.newRewriteCtx(4, okAlloc).rewriteHeight1InternalCoalescing(&nv, fix.h1IDs[0])
+		if err != nil || !handled || !changed {
+			t.Fatalf("rewriteHeight1InternalCoalescing normal failed: changed=%v handled=%v err=%v", changed, handled, err)
+		}
+		mu.Lock()
+		if acquired != 32 || released != 32 || len(inFlight) != 0 {
+			mu.Unlock()
+			t.Fatalf("inline normal pool mismatch: acquired=%d released=%d inFlight=%d", acquired, released, len(inFlight))
+		}
+		mu.Unlock()
+
+		resetStats()
+		injected := errors.New("w13e1 inline alloc failure")
+		failAlloc := &w13e1RingOrFailAllocator{ring: fix.scratchPageIDs, failAt: 1, injectErr: injected}
+		nv2 := fix.firstH1
+		_, _, _, _, err = fix.newRewriteCtx(4, failAlloc).rewriteHeight1InternalCoalescing(&nv2, fix.h1IDs[0])
+		if !errors.Is(err, injected) {
+			t.Fatalf("expected injected error %v, got %v", injected, err)
+		}
+		mu.Lock()
+		gotAcq, gotRel, gotInFlight := acquired, released, len(inFlight)
+		mu.Unlock()
+		if gotAcq != 32 || gotRel != 32 || gotInFlight != 0 {
+			t.Fatalf("inline error pool mismatch: acquired=%d released=%d inFlight=%d", gotAcq, gotRel, gotInFlight)
+		}
+	})
+
+	t.Run("PrepackStreamWalksPageChildrenWhenLeafLogFlaggedRootUnhandled", func(t *testing.T) {
+		fix := w13e1NewPassthroughStreamFixture(t, 2, 16)
+		defer fix.close()
+		resetStats()
+
+		// Rebuild rootID as an InternalBaseDelta ChildRefPage internal page and
+		// stamp rawInternalLeafLogRefsFlag onto its header so
+		// InternalLeafLogRefsEnabled()==true while planHeight1InternalCoalescing
+		// returns handled==false; prepackCoalesceRootsStream must walk ChildRefPage
+		// entries via ForEachInternalEntryRef instead of failing in ForEachInternalChildID.
+		idx := fix.db.idx.Load()
+		rbuf, err := idx.pager.GetForWrite(fix.rootID)
+		if err != nil {
+			t.Fatalf("GetForWrite(rootID): %v", err)
+		}
+		clear(rbuf)
+		rb := node.NewBuilderWithOptions(rbuf, page.PageTypeInternal, node.BuilderOptions{
+			InternalBaseDelta: true,
+		})
+		rb.SetPageID(fix.rootID)
+		if err := rb.AddInternalChildRef(nil, page.PageChildRef(fix.h1IDs[0])); err != nil {
+			t.Fatalf("AddInternalChildRef(0): %v", err)
+		}
+		if err := rb.AddInternalChildRef([]byte("stream/k/000016/00"), page.PageChildRef(fix.h1IDs[1])); err != nil {
+			t.Fatalf("AddInternalChildRef(1): %v", err)
+		}
+		rb.FinishNoNode()
+		const rawInternalLeafLogRefsFlag uint16 = 0x0080
+		binary.LittleEndian.PutUint16(rbuf[12:14], binary.LittleEndian.Uint16(rbuf[12:14])|rawInternalLeafLogRefsFlag)
+		page.UpdateChecksum(rbuf)
+
+		ringAlloc := &w13e1RingOrFailAllocator{ring: fix.scratchPageIDs}
+		rc := fix.newRewriteCtx(4, ringAlloc)
+		if err := rc.prepackCoalesceRootsStream([]uint64{fix.rootID}); err != nil {
+			t.Fatalf("prepackCoalesceRootsStream on unhandled flagged root failed: %v", err)
+		}
+		for _, h1ID := range fix.h1IDs {
+			if _, ok := rc.lookupInternalRemap(h1ID); !ok {
+				t.Fatalf("expected child height-1 page %d to be walked and remapped via !handled fallthrough", h1ID)
+			}
+		}
+		mu.Lock()
+		gotAcq, gotRel, gotInFlight := acquired, released, len(inFlight)
+		mu.Unlock()
+		if gotAcq != 32 || gotRel != 32 || gotInFlight != 0 {
+			t.Fatalf("unexpected pool balance after !handled fallthrough: acquired=%d released=%d inFlight=%d", gotAcq, gotRel, gotInFlight)
+		}
+	})
 }

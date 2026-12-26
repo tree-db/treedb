@@ -17,11 +17,13 @@ import (
 // backend capture. State and Snapshot are borrowed until Close. This internal
 // capability is admitted before allocation and belongs to this public owner.
 type NativeSemanticCapture struct {
-	projectionMu sync.Mutex // derived initialization versus this capture's Close
+	projectionMu sync.Mutex // derived initialization versus this capture's Close and cut refresh
 	cache        *cowCache
 	cut          *cowReadCut
+	prevCut      *cowReadCut // non-nil only between BeginRefreshNativeCut and Commit/AbortRefreshNativeCut
 	leaseStorage memtable.COWExternalLease
 	dictionary   cowDictionaryReadProvider // immutable provider capability; shared decoders own copied definitions
+	prevDict     cowDictionaryReadProvider
 }
 
 func (db *DB) CaptureNativeSemanticState(owner *transactionowner.Owner) (*NativeSemanticCapture, error) {
@@ -102,6 +104,98 @@ func (c *NativeSemanticCapture) IsCurrentNativeCut() bool {
 	return c.cache.liveCut.Load() == c.cut
 }
 
+// BeginRefreshNativeCut advances c in place to the current live COW cut without
+// allocating a new NativeSemanticCapture or acquiring a new COWBudget external
+// lease. The refresh is revertible until CommitRefreshNativeCut or
+// AbortRefreshNativeCut is called:
+//   - If c already retains the current live cut, BeginRefreshNativeCut returns
+//     nil immediately with zero allocations and c.prevCut left nil.
+//   - If a newer cut is installed, c retains it, swaps c.cut and c.dictionary
+//     in place, and stashes the prior cut/dictionary until Commit or Abort.
+//   - Calling BeginRefreshNativeCut while a previous refresh is still pending
+//     fails closed with ErrCOWUnsupported; calling it on a closed capture or
+//     database returns backenddb.ErrClosed with c.cut unchanged.
+//
+// Concurrency contract: State(), Snapshot(), and LogicalSequence() read c.cut
+// lock-free, so callers MUST externally serialize BeginRefreshNativeCut,
+// CommitRefreshNativeCut, and AbortRefreshNativeCut against concurrent reads
+// and open NativeJSONReads on this capture (which collections.Transaction
+// guarantees under tx.mu).
+func (c *NativeSemanticCapture) BeginRefreshNativeCut() error {
+	if c == nil {
+		return backenddb.ErrClosed
+	}
+	c.projectionMu.Lock()
+	defer c.projectionMu.Unlock()
+	if c.cache == nil || c.cut == nil || c.cache.readClosed.Load() {
+		return backenddb.ErrClosed
+	}
+	if c.prevCut != nil {
+		return ErrCOWUnsupported
+	}
+	if c.cache.liveCut.Load() == c.cut {
+		return nil
+	}
+	newCut := c.cache.retainCut()
+	if newCut == nil {
+		return backenddb.ErrClosed
+	}
+	var provider cowDictionaryReadProvider
+	if c.cache.ownerDB != nil {
+		provider, _ = c.cache.ownerDB.loadDictStore().(cowDictionaryReadProvider)
+	}
+	c.prevCut = c.cut
+	c.prevDict = c.dictionary
+	c.cut = newCut
+	c.dictionary = provider
+	return nil
+}
+
+// CommitRefreshNativeCut completes a pending BeginRefreshNativeCut by releasing
+// the previously retained cut strictly outside c.projectionMu (matching Close).
+// Calling CommitRefreshNativeCut when no refresh is pending is a safe no-op.
+func (c *NativeSemanticCapture) CommitRefreshNativeCut() {
+	if c == nil {
+		return
+	}
+	c.projectionMu.Lock()
+	old, cache := c.prevCut, c.cache
+	c.prevCut, c.prevDict = nil, nil
+	c.projectionMu.Unlock()
+	if old != nil && cache != nil {
+		if err := cache.releaseCut(old); err != nil && cache.ownerDB != nil {
+			cache.ownerDB.reportError(err)
+		}
+	}
+}
+
+// AbortRefreshNativeCut rolls back a pending BeginRefreshNativeCut, restoring
+// the previous cut and dictionary and releasing the newly retained cut strictly
+// outside c.projectionMu. Calling AbortRefreshNativeCut when no refresh is
+// pending is a safe no-op.
+func (c *NativeSemanticCapture) AbortRefreshNativeCut() {
+	if c == nil {
+		return
+	}
+	c.projectionMu.Lock()
+	var bad *cowReadCut
+	var cache *cowCache
+	if c.prevCut != nil {
+		bad = c.cut
+		cache = c.cache
+		c.cut = c.prevCut
+		c.dictionary = c.prevDict
+		c.prevCut = nil
+		c.prevDict = nil
+	}
+	c.projectionMu.Unlock()
+	if bad != nil && cache != nil {
+		if err := cache.releaseCut(bad); err != nil && cache.ownerDB != nil {
+			cache.ownerDB.reportError(err)
+		}
+	}
+}
+
 var _ interface {
 	backenddb.NativeSemanticAllocator
 	AcquireExternalValue(uint64) (memtable.COWExternalLease, error)
@@ -157,11 +251,14 @@ func (c *NativeSemanticCapture) Close() error {
 		c.projectionMu.Unlock()
 		return nil
 	}
-	cut, cache, lease := c.cut, c.cache, c.leaseStorage
-	c.cut, c.cache, c.leaseStorage, c.dictionary = nil, nil, memtable.COWExternalLease{}, nil
+	cut, prevCut, cache, lease := c.cut, c.prevCut, c.cache, c.leaseStorage
+	c.cut, c.prevCut, c.cache, c.leaseStorage, c.dictionary, c.prevDict = nil, nil, nil, memtable.COWExternalLease{}, nil, nil
 	c.projectionMu.Unlock()
 	// Release and any last-cut cleanup run outside both projection locks.
 	err := cache.releaseCut(cut)
+	if prevCut != nil {
+		err = joinCOWCleanupError(err, cache.releaseCut(prevCut))
+	}
 	lease.Close() // final containing-owner access follows alias scrubbing
 	return err
 }

@@ -14,8 +14,10 @@ import (
 
 	backenddb "treedb.dev/engine/db"
 	"treedb.dev/internal/memtable"
+	"treedb.dev/internal/rootpublication"
 	"treedb.dev/internal/transactionowner"
 	"treedb.dev/internal/tree"
+	"treedb.dev/internal/txnhistory"
 )
 
 func openCOWCombinerFixture(t testing.TB, dir string, wal bool, durability backenddb.DurabilityMode, shards int, ptrThreshold int) (*DB, *backenddb.DB, *transactionowner.Owner) {
@@ -975,5 +977,69 @@ func BenchmarkCOWFlatCombiner_Concurrent64(b *testing.B) {
 			b.ReportMetric(float64(statU64(stats, "treedb.cache.cow.combiner_coalesced_commits")), "coalesced")
 			b.ReportMetric(float64(statU64(stats, "treedb.cache.cow.txn.commit_wait_ns"))/float64(max(1, b.N)), "wait_ns/op")
 		})
+	}
+}
+
+func TestW13_4_NativeWaveScratchClearedOnRelease(t *testing.T) {
+	s := acquireNativeWaveScratch()
+	s.activeGroup = cowCombinerActiveGroup{member0Attempted: true}
+	s.seqFenceUnlocks[0] = func() {}
+	s.detachedOpenings[0] = &cowReadCut{}
+	s.accepted[0] = &cowCombinerReq{}
+	s.waveMembers[0] = backenddb.NativeCommandWALWaveMember{AppendFrame: func(bool) (uint64, error) { return 1, nil }}
+	s.combinedCutStorage = cowPreparedCut{consumed: true}
+	s.descs[0] = rootpublication.AcceptedDescriptor{Sequence: 42}
+	s.trialIncs[0] = 7
+	s.trialNumIncs = 1
+	s.memberMuts = 3
+	s.totalMutations = 9
+	s.writeKeys[nativeWavePointKey{key: "w"}] = struct{}{}
+	s.readKeys[nativeWavePointKey{key: "r"}] = struct{}{}
+	s.primaryKeys[nativeWavePrimaryKey{incarnation: 1, key: "p"}] = struct{}{}
+	s.trialPrimary = append(s.trialPrimary, nativeWavePrimaryKey{incarnation: 1, key: "p"})
+	s.plans = append(s.plans, nil)
+
+	releaseNativeWaveScratch(s)
+	if s.activeGroup.member0Attempted ||
+		s.seqFenceUnlocks[0] != nil ||
+		s.detachedOpenings[0] != nil ||
+		s.accepted[0] != nil ||
+		s.waveMembers[0].AppendFrame != nil ||
+		s.combinedCutStorage.consumed ||
+		s.descs[0].Sequence != 0 ||
+		s.trialIncs[0] != 0 ||
+		s.trialNumIncs != 0 ||
+		s.memberMuts != 0 ||
+		s.totalMutations != 0 ||
+		len(s.writeKeys) != 0 ||
+		len(s.readKeys) != 0 ||
+		len(s.primaryKeys) != 0 ||
+		len(s.trialPrimary) != 0 ||
+		len(s.plans) != 0 ||
+		s.inspectFn == nil {
+		t.Fatalf("releaseNativeWaveScratch did not clear all hosted fields cleanly")
+	}
+
+	// Oversized discard path must also clear every hosted field plus inspectFn.
+	oversized := &nativeWaveScratch{
+		writeKeys:       make(map[nativeWavePointKey]struct{}, 1),
+		readKeys:        make(map[nativeWavePointKey]struct{}, 1),
+		primaryKeys:     make(map[nativeWavePrimaryKey]struct{}, 1),
+		trialPrimary:    make([]nativeWavePrimaryKey, 0, cowNativeFlatCombinerMaxRetainCap+1),
+		combinedEffects: make([]txnhistory.Effect, 0, 1),
+		plans:           make([]backenddb.NativePrimaryBatchCombinable, 0, 1),
+	}
+	oversized.inspectFn = oversized.inspectPrimaryKey
+	oversized.seqFenceUnlocks[0] = func() {}
+	oversized.detachedOpenings[0] = &cowReadCut{}
+	oversized.accepted[0] = &cowCombinerReq{}
+	oversized.combinedCutStorage = cowPreparedCut{consumed: true}
+	releaseNativeWaveScratch(oversized)
+	if oversized.seqFenceUnlocks[0] != nil ||
+		oversized.detachedOpenings[0] != nil ||
+		oversized.accepted[0] != nil ||
+		oversized.combinedCutStorage.consumed ||
+		oversized.inspectFn != nil {
+		t.Fatalf("oversized releaseNativeWaveScratch did not clear hosted fields")
 	}
 }

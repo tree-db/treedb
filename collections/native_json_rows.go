@@ -2119,20 +2119,17 @@ func (t *NativeJSONTxn) updatePrimaryOnlyBSONSetBatchIntoDstWithOptions(name str
 		if err = t.admitMemberPayload(g, docs, nil); err != nil {
 			return nil, err
 		}
-		if t.pooled && t.count == 1 && !t.rawStaged && len(t.members) == 0 {
-			payload, err = commitlog.EncodeCollectionUpdateBatchByIDPayloadTo(t.updatePayloadBuf[:0], g.name, docs)
-			if err != nil {
-				return nil, err
-			}
+		rawLen, _ := collectionBatchRawPayloadLen(g.name, docs)
+		dst, usesUpdateBuf := t.acquireNativeMemberPayloadDst(rawLen)
+		payload, err = commitlog.EncodeCollectionUpdateBatchByIDPayloadTo(dst, g.name, docs)
+		if err != nil {
+			return nil, err
+		}
+		if usesUpdateBuf {
 			t.updatePayloadBuf = payload
 			if len(payload) >= 4096 {
 				t.precomputedPayloadCRC = commitlog.ChecksumCommandPayload(payload)
 				t.hasPrecomputedPayloadCRC = true
-			}
-		} else {
-			payload, err = commitlog.EncodeCollectionUpdateBatchByIDPayload(g.name, docs)
-			if err != nil {
-				return nil, err
 			}
 		}
 	}
@@ -2258,6 +2255,47 @@ func (t *NativeJSONTxn) touchNativeRowTracked(g *nativeJSONTxnBinding, ownedID [
 	}
 	return row, nil
 }
+
+// collectionBatchRawPayloadLen returns the exact version-1 raw byte length
+// produced by commitlog.EncodeCollectionInsertBatchByIDPayloadTo /
+// EncodeCollectionUpdateBatchByIDPayloadTo for (name, docs).
+func collectionBatchRawPayloadLen(name string, docs []commitlog.CollectionDocument) (int, bool) {
+	n := uint64(10 + len(name))
+	for _, doc := range docs {
+		extra := uint64(8) + uint64(len(doc.ID)) + uint64(len(doc.Document))
+		if extra > ^uint64(0)-n {
+			return 0, false
+		}
+		n += extra
+	}
+	if n > uint64(int(^uint(0)>>1)) {
+		return 0, false
+	}
+	return int(n), true
+}
+
+// acquireNativeMemberPayloadDst returns a pooled destination slice for encoding
+// one Command WAL member payload in t without aliasing any earlier live member
+// in t.members:
+//   - Member 0 of a pooled non-raw transaction (`!t.rawStaged && len(t.members) == 0`)
+//     reuses `t.updatePayloadBuf[:0]` (retained up to 256 KiB across pooled txns).
+//   - Subsequent members (`len(t.members) > 0` or `t.rawStaged`) of a pooled
+//     transaction acquire an exclusive, non-aliasing chunk from `t.depKeyChunks`
+//     (bounded to 128 KiB total and reset only on releaseStageBuffersBeforeDurableWait
+//     / closeLocked after WAL encoding and composite payload assembly complete).
+func (t *NativeJSONTxn) acquireNativeMemberPayloadDst(rawLen int) (dst []byte, usesUpdateBuf bool) {
+	if !t.pooled {
+		return nil, false
+	}
+	if !t.rawStaged && len(t.members) == 0 {
+		return t.updatePayloadBuf[:0], true
+	}
+	if rawLen > 0 {
+		return t.allocDepKeyChunk(rawLen)[:0], false
+	}
+	return nil, false
+}
+
 func (t *NativeJSONTxn) appendNativeMember(g *nativeJSONTxnBinding, kind commitlog.CommandKind, format commitlog.PayloadFormat, payload []byte) error {
 	limit := commitlog.MaxCompositeMutationMembersV1
 	if t.rawStaged {
@@ -2534,7 +2572,7 @@ func (t *NativeJSONTxn) stageNativeInsert(g *nativeJSONTxnBinding, ids, document
 		return err
 	}
 	compressWAL := t.db != nil && t.db.CommandWALEnabled() && t.db.DurabilityMode() == backenddb.DurabilityDurable
-	reusePayloadBuf := t.pooled && t.count == 1 && !t.rawStaged && len(t.members) == 0
+	rawLen, _ := collectionBatchRawPayloadLen(g.name, docs)
 	var payload []byte
 	var releaseWorkspace func()
 	if compressWAL {
@@ -2552,11 +2590,8 @@ func (t *NativeJSONTxn) stageNativeInsert(g *nativeJSONTxnBinding, ids, document
 			compressWAL = false
 		}
 	}
+	dst, usesUpdateBuf := t.acquireNativeMemberPayloadDst(rawLen)
 	if compressWAL {
-		var dst []byte
-		if reusePayloadBuf {
-			dst = t.updatePayloadBuf[:0]
-		}
 		var counters compresspolicy.BoundedDecisionCounters
 		payload, counters, err = commitlog.EncodeCollectionInsertBatchByIDPayloadWithPolicyAndStatsTo(
 			dst, g.name, docs, compresspolicy.GoalAuto, compresspolicy.DurabilityStrictFsync,
@@ -2565,22 +2600,20 @@ func (t *NativeJSONTxn) stageNativeInsert(g *nativeJSONTxnBinding, ids, document
 			releaseWorkspace()
 		}
 		if err == nil {
-			if reusePayloadBuf {
+			if usesUpdateBuf {
 				t.updatePayloadBuf = payload
 			}
 			t.db.RecordCommandWALDecision(counters)
 		}
-	} else if reusePayloadBuf {
-		payload, err = commitlog.EncodeCollectionInsertBatchByIDPayloadTo(t.updatePayloadBuf[:0], g.name, docs)
-		if err == nil {
+	} else {
+		payload, err = commitlog.EncodeCollectionInsertBatchByIDPayloadTo(dst, g.name, docs)
+		if err == nil && usesUpdateBuf {
 			t.updatePayloadBuf = payload
 			if len(payload) >= 4096 {
 				t.precomputedPayloadCRC = commitlog.ChecksumCommandPayload(payload)
 				t.hasPrecomputedPayloadCRC = true
 			}
 		}
-	} else {
-		payload, err = commitlog.EncodeCollectionInsertBatchByIDPayload(g.name, docs)
 	}
 	if useInlineDocs {
 		clear(docs)
@@ -2990,19 +3023,31 @@ func (t *NativeJSONTxn) appendNativeUpdateBatchMember(g *nativeJSONTxnBinding, d
 			compressWAL = false
 		}
 	}
+	rawLen, _ := collectionBatchRawPayloadLen(g.name, docs)
+	dst, usesUpdateBuf := t.acquireNativeMemberPayloadDst(rawLen)
 	if compressWAL {
 		var counters compresspolicy.BoundedDecisionCounters
 		payload, counters, err = commitlog.EncodeCollectionUpdateBatchByIDPayloadWithPolicyAndStatsTo(
-			nil, g.name, docs, compresspolicy.GoalAuto, compresspolicy.DurabilityStrictFsync,
+			dst, g.name, docs, compresspolicy.GoalAuto, compresspolicy.DurabilityStrictFsync,
 		)
 		if releaseWorkspace != nil {
 			releaseWorkspace()
 		}
 		if err == nil {
+			if usesUpdateBuf {
+				t.updatePayloadBuf = payload
+			}
 			t.db.RecordCommandWALDecision(counters)
 		}
 	} else {
-		payload, err = commitlog.EncodeCollectionUpdateBatchByIDPayload(g.name, docs)
+		payload, err = commitlog.EncodeCollectionUpdateBatchByIDPayloadTo(dst, g.name, docs)
+		if err == nil && usesUpdateBuf {
+			t.updatePayloadBuf = payload
+			if len(payload) >= 4096 {
+				t.precomputedPayloadCRC = commitlog.ChecksumCommandPayload(payload)
+				t.hasPrecomputedPayloadCRC = true
+			}
+		}
 	}
 	if err != nil {
 		return err

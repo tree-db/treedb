@@ -1241,6 +1241,137 @@ func TestTextV2RewriteBlockCacheMapBackingRetainedAcrossSingleEvictions(t *testi
 	}
 }
 
+func TestTextV2RewriteBlockCacheSteadyReplacementAt75PercentLoadNoRebuild(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		slotCount int
+		liveCap   int // exact 75% of slotCount
+	}{
+		{name: "12_in_16", slotCount: 16, liveCap: 12},
+		{name: "24_in_32", slotCount: 32, liveCap: 24},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			limits := memtable.DefaultCOWLimits()
+			budget, err := memtable.NewCOWBudget(limits)
+			if err != nil {
+				t.Fatalf("NewCOWBudget: %v", err)
+			}
+			defer budget.Close()
+
+			const entriesPerBlock = 16
+			blockEntryBytes := entriesPerBlock * int(unsafe.Sizeof(textV2RewriteValidityEntry{}))
+			indexBytes := tc.slotCount*int(unsafe.Sizeof(int32(0))) +
+				tc.slotCount*int(unsafe.Sizeof(textV2RewriteCachedBlock{}))
+			exactMaxBytes := indexBytes + tc.liveCap*blockEntryBytes
+
+			baseCharge := memtable.COWAllocationCharge(uint64(unsafe.Sizeof(textV2RewriteBlockCache{})))
+			lease, err := budget.AdmitNativeBytes(baseCharge)
+			if err != nil {
+				t.Fatalf("AdmitNativeBytes: %v", err)
+			}
+			cache := &textV2RewriteBlockCache{
+				maxBytes:     exactMaxBytes,
+				cowLease:     lease,
+				baseCharge:   baseCharge,
+				peakCowBytes: baseCharge,
+			}
+			defer cache.close()
+
+			keyFor := func(seq int) textV2RewriteBlockKey {
+				kind := textV2RewriteBlockKindNorm
+				if seq%2 == 1 {
+					kind = textV2RewriteBlockKindDocMap
+				}
+				return textV2RewriteBlockKey{
+					kind:       kind,
+					blockStart: uint64(seq)*128 + 1,
+				}
+			}
+
+			insertSeq := func(seq int) {
+				t.Helper()
+				cowBytes, err := cache.reserveDecoded(entriesPerBlock)
+				if err != nil {
+					t.Fatalf("reserveDecoded(%d): %v", seq, err)
+				}
+				entries := make([]textV2RewriteValidityEntry, entriesPerBlock)
+				entries[0] = textV2RewriteValidityEntry{Ordinal: uint64(seq + 1), Generation: 1}
+				cached, err := cache.put(keyFor(seq), textV2RewriteDecodedBlock{
+					blockStart: keyFor(seq).blockStart,
+					blockSize:  textV2DefaultNormBlockSize,
+					fieldCount: 1,
+					entries:    entries,
+					cowBytes:   cowBytes,
+				})
+				if err != nil || !cached {
+					t.Fatalf("put(%d) cached=%v err=%v", seq, cached, err)
+				}
+			}
+
+			// Fill to exact 75% live load (liveCap entries in slotCount slots).
+			for seq := 0; seq < tc.liveCap; seq++ {
+				insertSeq(seq)
+			}
+			if cache.count != tc.liveCap || len(cache.slots) != tc.slotCount || cap(cache.nodes) != tc.slotCount {
+				t.Fatalf("warmup state: count=%d slots=%d nodesCap=%d want %d/%d/%d",
+					cache.count, len(cache.slots), cap(cache.nodes), tc.liveCap, tc.slotCount, tc.slotCount)
+			}
+
+			origSlotsPtr := &cache.slots[0]
+			origNodesPtr := &cache.nodes[0]
+			steadyCow := cache.baseCharge + cache.slotCharge + cache.nodeCharge + cache.liveCharge
+			cache.peakCowBytes = steadyCow
+			evictionsBefore := cache.evictions
+
+			// Perform 250 steady-state miss replacements at exact 75% load.
+			const replacements = 250
+			for seq := tc.liveCap; seq < tc.liveCap+replacements; seq++ {
+				insertSeq(seq)
+
+				if len(cache.slots) != tc.slotCount || &cache.slots[0] != origSlotsPtr {
+					t.Fatalf("step %d: slots rebuilt/reallocated (len=%d want %d)", seq, len(cache.slots), tc.slotCount)
+				}
+				if cap(cache.nodes) != tc.slotCount || &cache.nodes[0] != origNodesPtr {
+					t.Fatalf("step %d: nodes reallocated (cap=%d want %d)", seq, cap(cache.nodes), tc.slotCount)
+				}
+				if cache.count != tc.liveCap {
+					t.Fatalf("step %d: count=%d want %d", seq, cache.count, tc.liveCap)
+				}
+				if cache.transientCharge != 0 || cache.peakCowBytes != steadyCow {
+					t.Fatalf("step %d: unexpected transient/growth COW charge: transient=%d peakCow=%d steady=%d",
+						seq, cache.transientCharge, cache.peakCowBytes, steadyCow)
+				}
+				for idx, v := range cache.slots {
+					if v < 0 {
+						t.Fatalf("step %d: unexpected tombstone at slot %d", seq, idx)
+					}
+				}
+				// Verify every surviving live entry is still findable across probe chains
+				// (including wrap-around chains) and the evicted key is absent.
+				evictedSeq := seq - tc.liveCap
+				if _, _, found := cache.lookup(keyFor(evictedSeq)); found {
+					t.Fatalf("step %d: evicted key seq=%d still found in slots", seq, evictedSeq)
+				}
+				for liveSeq := evictedSeq + 1; liveSeq <= seq; liveSeq++ {
+					k := keyFor(liveSeq)
+					_, h, found := cache.lookup(k)
+					if !found || h <= 0 || !cache.nodes[h-1].live || cache.nodes[h-1].key != k {
+						t.Fatalf("step %d: live key seq=%d lost after backward-shift delete (found=%v h=%d)", seq, liveSeq, found, h)
+					}
+				}
+			}
+			if gotEvictions := cache.evictions - evictionsBefore; gotEvictions != replacements {
+				t.Fatalf("evictions=%d want %d", gotEvictions, replacements)
+			}
+
+			cache.close()
+			if s := budget.Stats(); s.ReservedBytes != 0 || s.ExternalLeases != 0 {
+				t.Fatalf("after close: budget=%+v want 0 reserved / 0 leases", s)
+			}
+		})
+	}
+}
+
 func TestTextV2RewriteBlockCacheReserveSourceSingleRounding(t *testing.T) {
 	limits := memtable.DefaultCOWLimits()
 	limits.MaxInFlightBytes = 1 << 20

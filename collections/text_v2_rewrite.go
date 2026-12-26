@@ -299,15 +299,15 @@ type textV2RewriteBlockCache struct {
 	peakCowBytes    uint64
 
 	// Deterministic open-addressed slice hash index + flat node table (zero Go
-	// map runtime split tables, zero per-node heap pointers).
-	// slots encodes: 0 = empty, -1 = tombstone, h > 0 = node handle (nodes[h-1]).
-	slots      []int32
-	nodes      []textV2RewriteCachedBlock
-	count      int
-	tombstones int
-	head       int32 // 1-based MRU node handle (0 = empty)
-	tail       int32 // 1-based LRU node handle (0 = empty)
-	freeHead   int32 // 1-based free node stack head (0 = empty)
+	// map runtime split tables, zero per-node heap pointers, zero tombstones via
+	// Knuth Algorithm R backward-shift deletion).
+	// slots encodes: 0 = empty, h > 0 = node handle (nodes[h-1]).
+	slots    []int32
+	nodes    []textV2RewriteCachedBlock
+	count    int
+	head     int32 // 1-based MRU node handle (0 = empty)
+	tail     int32 // 1-based LRU node handle (0 = empty)
+	freeHead int32 // 1-based free node stack head (0 = empty)
 
 	normReaderInit   bool
 	normReader       *backenddb.SnapshotRootReader
@@ -386,7 +386,6 @@ func (cache *textV2RewriteBlockCache) close() {
 	cache.slots = nil
 	cache.nodes = nil
 	cache.count = 0
-	cache.tombstones = 0
 	cache.head = 0
 	cache.tail = 0
 	cache.freeHead = 0
@@ -445,7 +444,6 @@ func (cache *textV2RewriteBlockCache) dropIndex() {
 	}
 	cache.slots = nil
 	cache.nodes = nil
-	cache.tombstones = 0
 	cache.head = 0
 	cache.tail = 0
 	cache.freeHead = 0
@@ -605,25 +603,46 @@ func (cache *textV2RewriteBlockCache) lookup(key textV2RewriteBlockKey) (slotIdx
 	}
 	mask := uint64(n - 1)
 	i := int(hashTextV2RewriteBlockKey(key) & mask)
-	firstTomb := -1
 	for step := 0; step < n; step++ {
 		v := cache.slots[i]
 		if v == 0 {
-			if firstTomb >= 0 {
-				return firstTomb, 0, false
-			}
 			return i, 0, false
 		}
-		if v < 0 {
-			if firstTomb < 0 {
-				firstTomb = i
-			}
-		} else if cache.nodes[v-1].key == key {
+		if cache.nodes[v-1].key == key {
 			return i, v, true
 		}
 		i = int((uint64(i) + 1) & mask)
 	}
-	return firstTomb, 0, false
+	return -1, 0, false
+}
+
+// deleteSlot removes the entry at slot i using Knuth Algorithm R backward-shift
+// deletion so linear-probing chains remain intact with zero tombstones.
+func (cache *textV2RewriteBlockCache) deleteSlot(i int) {
+	n := len(cache.slots)
+	if n == 0 {
+		return
+	}
+	mask := uint64(n - 1)
+	cache.slots[i] = 0
+	for j := int((uint64(i) + 1) & mask); ; j = int((uint64(j) + 1) & mask) {
+		v := cache.slots[j]
+		if v == 0 {
+			return
+		}
+		home := int(hashTextV2RewriteBlockKey(cache.nodes[v-1].key) & mask)
+		var shift bool
+		if i <= j {
+			shift = home <= i || home > j
+		} else {
+			shift = home <= i && home > j
+		}
+		if shift {
+			cache.slots[i] = v
+			cache.slots[j] = 0
+			i = j
+		}
+	}
 }
 
 func (cache *textV2RewriteBlockCache) moveToFrontHandle(h int32) {
@@ -687,8 +706,7 @@ func (cache *textV2RewriteBlockCache) evictHandle(h int32) {
 		return
 	}
 	if slotIdx, gotH, found := cache.lookup(node.key); found && gotH == h {
-		cache.slots[slotIdx] = -1
-		cache.tombstones++
+		cache.deleteSlot(slotIdx)
 	}
 	cache.removeHandle(h)
 	cache.entryRetainedBytes -= node.entryBytes
@@ -745,9 +763,10 @@ func (cache *textV2RewriteBlockCache) growSlots(newCap int) error {
 					cache.dropIndex()
 					newCap = textV2RewriteBlockCacheMinSlots
 					newCharge = memtable.COWAllocationCharge(uint64(newCap) * slotElemBytes)
-				} else if len(cache.slots) > 0 && (cache.count+1)*4 <= len(cache.slots)*3 && newCap > len(cache.slots) {
-					newCap = len(cache.slots)
-					newCharge = memtable.COWAllocationCharge(uint64(newCap) * slotElemBytes)
+				} else if len(cache.slots) > 0 && (cache.count+1)*4 <= len(cache.slots)*3 {
+					// With zero tombstones, evicting down to <= 75% live load
+					// restores capacity in-place without rebuilding slots.
+					return nil
 				}
 				continue
 			}
@@ -771,7 +790,6 @@ func (cache *textV2RewriteBlockCache) growSlots(newCap int) error {
 		newSlots[i] = h
 	}
 	cache.slots = newSlots
-	cache.tombstones = 0
 	cache.slotCharge = newCharge
 	cache.transientCharge = 0
 	cache.syncRetainedBytes()
@@ -891,29 +909,30 @@ func (cache *textV2RewriteBlockCache) put(key textV2RewriteBlockKey, decoded tex
 		cache.dropIndex()
 	}
 
-	// 1. Ensure slots has <= 75% load+tombstones before insertion.
-	if len(cache.slots) == 0 || (cache.count+cache.tombstones+1)*4 > len(cache.slots)*3 {
-		newCap := len(cache.slots)
-		if newCap == 0 {
+	// 1. Ensure slots has <= 75% live load before insertion. Backward-shift
+	// deletion leaves zero tombstones, so steady-state replacement at 75% load
+	// never triggers same-size rebuilds.
+	if len(cache.slots) == 0 || (cache.count+1)*4 > len(cache.slots)*3 {
+		newCap := len(cache.slots) * 2
+		if newCap < textV2RewriteBlockCacheMinSlots {
 			newCap = textV2RewriteBlockCacheMinSlots
-		} else if (cache.count+1)*4 > newCap*3 {
-			doubled := newCap * 2
-			doubledIndex := doubled*int(unsafe.Sizeof(int32(0))) + cap(cache.nodes)*int(unsafe.Sizeof(textV2RewriteCachedBlock{}))
-			for cache.tail != 0 && cache.entryRetainedBytes+entryBytes+doubledIndex+cache.scratchBytes() > maxBytes && (cache.count+1)*4 > newCap*3 {
+		}
+		if len(cache.slots) > 0 {
+			doubledIndex := newCap*int(unsafe.Sizeof(int32(0))) + cap(cache.nodes)*int(unsafe.Sizeof(textV2RewriteCachedBlock{}))
+			for cache.tail != 0 && cache.entryRetainedBytes+entryBytes+doubledIndex+cache.scratchBytes() > maxBytes && (cache.count+1)*4 > len(cache.slots)*3 {
 				cache.evictTail()
 			}
-			if (cache.count+1)*4 > newCap*3 {
-				newCap = doubled
-			}
 		}
-		if err := cache.growSlots(newCap); err != nil {
-			if errors.Is(err, memtable.ErrCOWCapacity) {
-				if cache.count == 0 {
-					cache.dropIndex()
+		if len(cache.slots) == 0 || (cache.count+1)*4 > len(cache.slots)*3 {
+			if err := cache.growSlots(newCap); err != nil {
+				if errors.Is(err, memtable.ErrCOWCapacity) {
+					if cache.count == 0 {
+						cache.dropIndex()
+					}
+					return false, nil
 				}
-				return false, nil
+				return false, err
 			}
-			return false, err
 		}
 	}
 
@@ -996,9 +1015,6 @@ func (cache *textV2RewriteBlockCache) put(key textV2RewriteBlockKey, decoded tex
 		live:       true,
 	}
 	slotIdx, _, _ := cache.lookup(key)
-	if cache.slots[slotIdx] < 0 {
-		cache.tombstones--
-	}
 	cache.slots[slotIdx] = h
 	cache.count++
 	cache.pushFrontHandle(h)

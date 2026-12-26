@@ -46,7 +46,7 @@ func parseEphemeralWithCache(cache *ParseCache, ephemeral string) (Stmt, error) 
 	if err != nil {
 		return nil, err
 	}
-	cache.Put(cloned, stmt)
+	cache.putOwned(cloned, stmt)
 	return stmt, nil
 }
 
@@ -56,11 +56,13 @@ func parseEphemeralWithCache(cache *ParseCache, ephemeral string) (Stmt, error) 
 // tables, search_path, session parameters, SQL PREPARE registry, and advisory
 // locks). A DirectSession is not safe for concurrent use by multiple goroutines.
 type DirectSession struct {
-	conn       *sqlConn
-	tx         driver.Tx
-	closed     bool
-	rowScratch []query.Value
-	dvScratch  []driver.Value
+	conn                *sqlConn
+	tx                  driver.Tx
+	closed              bool
+	rowScratch          []query.Value
+	dvScratch           []driver.Value
+	autoParamTplScratch []byte
+	autoParamScratch    []ParamValue
 }
 
 // OpenDirectSession opens a dedicated DirectSession backed by a single *sqlConn
@@ -141,7 +143,37 @@ func (s *DirectSession) Close() error {
 	s.rowScratch = nil
 	clear(s.dvScratch)
 	s.dvScratch = nil
+	s.autoParamTplScratch = nil
+	clear(s.autoParamScratch)
+	s.autoParamScratch = nil
 	return firstErr
+}
+
+func (s *DirectSession) leaseAutoParamScratch(sqlLen int) ([]byte, []ParamValue) {
+	var tpl []byte
+	if sqlLen+32 > autoParamStackTplSize && sqlLen <= maxAutoParamSQLLen {
+		tpl = s.autoParamTplScratch
+		s.autoParamTplScratch = nil
+		if cap(tpl) < sqlLen+32 {
+			tpl = make([]byte, 0, sqlLen+32)
+		}
+	}
+	params := s.autoParamScratch
+	s.autoParamScratch = nil
+	if cap(params) < maxAutoParamLiterals {
+		params = make([]ParamValue, 0, maxAutoParamLiterals)
+	}
+	return tpl, params
+}
+
+func (s *DirectSession) releaseAutoParamScratch(tpl []byte, params []ParamValue) {
+	if cap(tpl) > 0 && cap(tpl) <= maxAutoParamSQLLen+64 {
+		s.autoParamTplScratch = tpl[:0]
+	}
+	if cap(params) > 0 && cap(params) <= maxAutoParamLiterals {
+		clear(params)
+		s.autoParamScratch = params[:0]
+	}
 }
 
 // ExecDirect executes a non-row-returning SQL statement directly on the session.
@@ -149,6 +181,17 @@ func (s *DirectSession) Close() error {
 // nil, queryStr may be an ephemeral string (cloned only on parse-cache miss or
 // retention paths).
 func (s *DirectSession) ExecDirect(ctx context.Context, queryStr string, preParsed Stmt, args []driver.NamedValue) (int64, error) {
+	return s.execDirectCore(ctx, queryStr, preParsed, nil, false, args)
+}
+
+// ExecDirectParams executes a non-row-returning SQL statement using pre-typed
+// []ParamValue parameters without driver.NamedValue boxing. When preParsed is
+// nil and params is empty, general literal auto-parameterization is attempted.
+func (s *DirectSession) ExecDirectParams(ctx context.Context, queryStr string, preParsed Stmt, params []ParamValue) (int64, error) {
+	return s.execDirectCore(ctx, queryStr, preParsed, params, true, nil)
+}
+
+func (s *DirectSession) execDirectCore(ctx context.Context, queryStr string, preParsed Stmt, params []ParamValue, useParams bool, args []driver.NamedValue) (int64, error) {
 	if s == nil || s.closed || s.conn == nil {
 		return 0, driver.ErrBadConn
 	}
@@ -161,66 +204,77 @@ func (s *DirectSession) ExecDirect(ctx context.Context, queryStr string, prePars
 			return 0, schemaErr("25P02", "current transaction is aborted due to deadlock, commands ignored until end of transaction block")
 		}
 		undoActive, prevInStmt, undoStart := c.beginAutocommitSessionUndo(ctx)
-		res, err := c.execDMLAST(ctx, preParsed, args)
+		var (
+			res driver.Result
+			err error
+		)
+		if useParams {
+			res, err = c.execDMLASTParams(ctx, preParsed, params)
+		} else {
+			res, err = c.execDMLAST(ctx, preParsed, args)
+		}
 		c.finishAutocommitSessionUndo(undoActive, prevInStmt, undoStart, err)
-		if err != nil {
-			return 0, err
-		}
-		if res == nil {
-			return 0, nil
-		}
-		n, _ := res.RowsAffected()
-		return n, nil
+		return directResultRowsAffected(res, err)
+	}
+
+	rawArgs := args
+	if useParams && len(params) > 0 {
+		rawArgs = paramValuesToNamedValues(params)
 	}
 
 	if !isTriviallySingleStatement(queryStr) {
-		res, err := c.ExecContext(ctx, strings.Clone(queryStr), args)
-		if err != nil {
-			return 0, err
-		}
-		if res == nil {
-			return 0, nil
-		}
-		n, _ := res.RowsAffected()
-		return n, nil
+		res, err := c.ExecContext(ctx, strings.Clone(queryStr), rawArgs)
+		return directResultRowsAffected(res, err)
 	}
 
 	if c.txAbortedByDeadlock {
 		if kind, ok := matchSQLTxnControl(queryStr); ok {
-			res, err := c.execSQLTxnControl(ctx, kind, args)
+			res, err := c.execSQLTxnControl(ctx, kind, rawArgs)
 			return directResultRowsAffected(res, err)
 		}
 		if kind, spName, matched, err := matchSQLSavepointControl(queryStr); matched {
 			if err != nil {
 				return 0, err
 			}
-			res, err := c.execSQLSavepointControl(ctx, kind, strings.Clone(spName), args)
+			res, err := c.execSQLSavepointControl(ctx, kind, strings.Clone(spName), rawArgs)
 			return directResultRowsAffected(res, err)
 		}
 		return 0, schemaErr("25P02", "current transaction is aborted due to deadlock, commands ignored until end of transaction block")
 	}
 
 	if kind, ok := matchSQLTxnControl(queryStr); ok {
-		res, err := c.execSQLTxnControl(ctx, kind, args)
+		res, err := c.execSQLTxnControl(ctx, kind, rawArgs)
 		return directResultRowsAffected(res, err)
 	}
 	if kind, spName, matched, err := matchSQLSavepointControl(queryStr); matched {
 		if err != nil {
 			return 0, err
 		}
-		res, err := c.execSQLSavepointControl(ctx, kind, strings.Clone(spName), args)
+		res, err := c.execSQLSavepointControl(ctx, kind, strings.Clone(spName), rawArgs)
 		return directResultRowsAffected(res, err)
 	}
 	if sessCmd, matched, err := matchSQLSessionSet(queryStr); matched {
 		if err != nil {
 			return 0, err
 		}
-		res, err := c.execSessionSetting(sessCmd, args)
+		res, err := c.execSessionSetting(sessCmd, rawArgs)
 		return directResultRowsAffected(res, err)
 	}
 	if IsCopyFromFileStatement(queryStr) {
-		res, err := c.execCopyFromFile(ctx, strings.Clone(queryStr), args)
+		res, err := c.execCopyFromFile(ctx, strings.Clone(queryStr), rawArgs)
 		return directResultRowsAffected(res, err)
+	}
+
+	if (!useParams && len(args) == 0) || (useParams && len(params) == 0) {
+		tplBuf, paramsBuf := s.leaseAutoParamScratch(len(queryStr))
+		if stmt, autoParams, autoOK := parseAutoParameterizedWithCache(c.connector.cfg.parseCache, queryStr, tplBuf, paramsBuf); autoOK {
+			undoActive, prevInStmt, undoStart := c.beginAutocommitSessionUndo(ctx)
+			res, err := c.execDMLASTParams(ctx, stmt, autoParams)
+			c.finishAutocommitSessionUndo(undoActive, prevInStmt, undoStart, err)
+			s.releaseAutoParamScratch(tplBuf, autoParams)
+			return directResultRowsAffected(res, err)
+		}
+		s.releaseAutoParamScratch(tplBuf, paramsBuf)
 	}
 
 	stmt, err := parseEphemeralWithCache(c.connector.cfg.parseCache, queryStr)
@@ -228,7 +282,12 @@ func (s *DirectSession) ExecDirect(ctx context.Context, queryStr string, prePars
 		return 0, err
 	}
 	undoActive, prevInStmt, undoStart := c.beginAutocommitSessionUndo(ctx)
-	res, err := c.execDMLAST(ctx, stmt, args)
+	var res driver.Result
+	if useParams {
+		res, err = c.execDMLASTParams(ctx, stmt, params)
+	} else {
+		res, err = c.execDMLAST(ctx, stmt, args)
+	}
 	c.finishAutocommitSessionUndo(undoActive, prevInStmt, undoStart, err)
 	return directResultRowsAffected(res, err)
 }
@@ -257,6 +316,10 @@ func isTriviallySingleStatement(s string) bool {
 }
 
 func (s *DirectSession) openDriverRows(ctx context.Context, queryStr string, preParsed Stmt, args []driver.NamedValue) (driver.Rows, error) {
+	return s.openDriverRowsCore(ctx, queryStr, preParsed, nil, false, args)
+}
+
+func (s *DirectSession) openDriverRowsCore(ctx context.Context, queryStr string, preParsed Stmt, params []ParamValue, useParams bool, args []driver.NamedValue) (driver.Rows, error) {
 	if s == nil || s.closed || s.conn == nil {
 		return nil, driver.ErrBadConn
 	}
@@ -270,7 +333,22 @@ func (s *DirectSession) openDriverRows(ctx context.Context, queryStr string, pre
 	stmt := preParsed
 	if stmt == nil {
 		if showKind, ok := matchSQLSessionShow(queryStr); ok {
-			return c.querySessionShow(ctx, showKind, args)
+			rawArgs := args
+			if useParams && len(params) > 0 {
+				rawArgs = paramValuesToNamedValues(params)
+			}
+			return c.querySessionShow(ctx, showKind, rawArgs)
+		}
+		if (!useParams && len(args) == 0) || (useParams && len(params) == 0) {
+			tplBuf, paramsBuf := s.leaseAutoParamScratch(len(queryStr))
+			if autoStmt, autoParams, autoOK := parseAutoParameterizedWithCache(c.connector.cfg.parseCache, queryStr, tplBuf, paramsBuf); autoOK {
+				undoActive, prevInStmt, undoStart := c.beginAutocommitSessionUndo(ctx)
+				rows, err := c.execQueryASTParams(ctx, autoStmt, autoParams)
+				c.finishAutocommitSessionUndo(undoActive, prevInStmt, undoStart, err)
+				s.releaseAutoParamScratch(tplBuf, autoParams)
+				return rows, err
+			}
+			s.releaseAutoParamScratch(tplBuf, paramsBuf)
 		}
 		var err error
 		stmt, err = parseEphemeralWithCache(c.connector.cfg.parseCache, queryStr)
@@ -279,7 +357,15 @@ func (s *DirectSession) openDriverRows(ctx context.Context, queryStr string, pre
 		}
 	}
 	undoActive, prevInStmt, undoStart := c.beginAutocommitSessionUndo(ctx)
-	rows, err := c.execQueryAST(ctx, stmt, args)
+	var (
+		rows driver.Rows
+		err  error
+	)
+	if useParams {
+		rows, err = c.execQueryASTParams(ctx, stmt, params)
+	} else {
+		rows, err = c.execQueryAST(ctx, stmt, args)
+	}
 	c.finishAutocommitSessionUndo(undoActive, prevInStmt, undoStart, err)
 	return rows, err
 }
@@ -298,10 +384,38 @@ func (s *DirectSession) QueryDirect(
 	onCols func(cols []string) error,
 	onRow func(vals []query.Value) error,
 ) (count int64, retErr error) {
-	rows, err := s.openDriverRows(ctx, queryStr, preParsed, args)
+	rows, err := s.openDriverRowsCore(ctx, queryStr, preParsed, nil, false, args)
 	if err != nil {
 		return 0, err
 	}
+	return s.streamDirectRows(ctx, rows, onCols, onRow)
+}
+
+// QueryDirectParams executes a row-returning SQL statement using pre-typed
+// []ParamValue parameters without driver.NamedValue boxing and streams rows
+// into onRow. When preParsed is nil and params is empty, general literal
+// auto-parameterization is attempted.
+func (s *DirectSession) QueryDirectParams(
+	ctx context.Context,
+	queryStr string,
+	preParsed Stmt,
+	params []ParamValue,
+	onCols func(cols []string) error,
+	onRow func(vals []query.Value) error,
+) (count int64, retErr error) {
+	rows, err := s.openDriverRowsCore(ctx, queryStr, preParsed, params, true, nil)
+	if err != nil {
+		return 0, err
+	}
+	return s.streamDirectRows(ctx, rows, onCols, onRow)
+}
+
+func (s *DirectSession) streamDirectRows(
+	ctx context.Context,
+	rows driver.Rows,
+	onCols func(cols []string) error,
+	onRow func(vals []query.Value) error,
+) (count int64, retErr error) {
 	// Lease scratch slices into locals so a re-entrant QueryDirect invoked
 	// inside onCols/onRow gets isolated scratch without clobbering the outer
 	// iteration.

@@ -1,0 +1,638 @@
+package sql
+
+import (
+	"context"
+	"database/sql/driver"
+	"fmt"
+	"math"
+	"reflect"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+	"unsafe"
+
+	"treedb.dev/query"
+)
+
+func TestW12_2_AutoParamEquivalence(t *testing.T) {
+	t.Run("NormalizeCases", func(t *testing.T) {
+		longStr := strings.Repeat("a", maxAutoParamStringLen+1)
+		cases := []struct {
+			name       string
+			sql        string
+			wantOK     bool
+			wantTpl    string
+			wantParams []query.Value
+		}{
+			{
+				name:       "select_where_int",
+				sql:        "SELECT val FROM items WHERE id = 42",
+				wantOK:     true,
+				wantTpl:    "SELECT val FROM items WHERE id = $1",
+				wantParams: []query.Value{query.Int64Value(42)},
+			},
+			{
+				name:       "select_where_for_update",
+				sql:        "SELECT val FROM items WHERE id = 42 FOR UPDATE",
+				wantOK:     true,
+				wantTpl:    "SELECT val FROM items WHERE id = $1 FOR UPDATE",
+				wantParams: []query.Value{query.Int64Value(42)},
+			},
+			{
+				name:       "select_where_for_share",
+				sql:        "SELECT val FROM items WHERE id = 42 FOR SHARE",
+				wantOK:     true,
+				wantTpl:    "SELECT val FROM items WHERE id = $1 FOR SHARE",
+				wantParams: []query.Value{query.Int64Value(42)},
+			},
+			{
+				name:       "update_binary_minus_and_where",
+				sql:        "UPDATE items SET val = val - 17 WHERE id = 42",
+				wantOK:     true,
+				wantTpl:    "UPDATE items SET val = val - $1 WHERE id = $2",
+				wantParams: []query.Value{query.Int64Value(17), query.Int64Value(42)},
+			},
+			{
+				name:       "update_unary_minus",
+				sql:        "UPDATE items SET val = -5 WHERE id = 42",
+				wantOK:     true,
+				wantTpl:    "UPDATE items SET val = $1 WHERE id = $2",
+				wantParams: []query.Value{query.Int64Value(-5), query.Int64Value(42)},
+			},
+			{
+				name:       "update_binary_minus_unary_minus",
+				sql:        "UPDATE items SET val = val - -5 WHERE id = 42",
+				wantOK:     true,
+				wantTpl:    "UPDATE items SET val = val - $1 WHERE id = $2",
+				wantParams: []query.Value{query.Int64Value(-5), query.Int64Value(42)},
+			},
+			{
+				name:       "insert_values_int_and_string",
+				sql:        "INSERT INTO events (a, b, tag) VALUES (1, 2, 'abc')",
+				wantOK:     true,
+				wantTpl:    "INSERT INTO events (a, b, tag) VALUES ($1, $2, $3)",
+				wantParams: []query.Value{query.Int64Value(1), query.Int64Value(2), query.StringValue("abc")},
+			},
+			{
+				name:       "insert_values_empty_string",
+				sql:        "INSERT INTO events (a, tag) VALUES (1, '')",
+				wantOK:     true,
+				wantTpl:    "INSERT INTO events (a, tag) VALUES ($1, $2)",
+				wantParams: []query.Value{query.Int64Value(1), query.StringValue("")},
+			},
+			{
+				name:       "delete_where",
+				sql:        "DELETE FROM events WHERE id = 99",
+				wantOK:     true,
+				wantTpl:    "DELETE FROM events WHERE id = $1",
+				wantParams: []query.Value{query.Int64Value(99)},
+			},
+			{
+				name:       "select_projection_literal_preserved_where_parameterized",
+				sql:        "SELECT 1 FROM items WHERE id = 42",
+				wantOK:     true,
+				wantTpl:    "SELECT 1 FROM items WHERE id = $1",
+				wantParams: []query.Value{query.Int64Value(42)},
+			},
+			{
+				name:       "quote_aware_double_colon_inside_string",
+				sql:        "SELECT val FROM items WHERE tag = 'foo::bar'",
+				wantOK:     true,
+				wantTpl:    "SELECT val FROM items WHERE tag = $1",
+				wantParams: []query.Value{query.StringValue("foo::bar")},
+			},
+			{
+				name:       "quote_aware_keyword_inside_string",
+				sql:        "SELECT val FROM items WHERE tag = 'ORDER BY 1 LIMIT 5'",
+				wantOK:     true,
+				wantTpl:    "SELECT val FROM items WHERE tag = $1",
+				wantParams: []query.Value{query.StringValue("ORDER BY 1 LIMIT 5")},
+			},
+			{
+				name:       "double_quoted_keyword_identifier",
+				sql:        `SELECT val FROM items WHERE "order" = 42`,
+				wantOK:     true,
+				wantTpl:    `SELECT val FROM items WHERE "order" = $1`,
+				wantParams: []query.Value{query.Int64Value(42)},
+			},
+			{
+				name:       "float_preserved_int_parameterized",
+				sql:        "UPDATE items SET score = score * 1.05 WHERE id = 42",
+				wantOK:     true,
+				wantTpl:    "UPDATE items SET score = score * 1.05 WHERE id = $1",
+				wantParams: []query.Value{query.Int64Value(42)},
+			},
+			{
+				name:       "trailing_semicolon",
+				sql:        "SELECT val FROM items WHERE id = 42;  ",
+				wantOK:     true,
+				wantTpl:    "SELECT val FROM items WHERE id = $1;  ",
+				wantParams: []query.Value{query.Int64Value(42)},
+			},
+			{
+				name:    "max_16_literals_ok",
+				sql:     "INSERT INTO t VALUES (1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16)",
+				wantOK:  true,
+				wantTpl: "INSERT INTO t VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)",
+				wantParams: []query.Value{
+					query.Int64Value(1), query.Int64Value(2), query.Int64Value(3), query.Int64Value(4),
+					query.Int64Value(5), query.Int64Value(6), query.Int64Value(7), query.Int64Value(8),
+					query.Int64Value(9), query.Int64Value(10), query.Int64Value(11), query.Int64Value(12),
+					query.Int64Value(13), query.Int64Value(14), query.Int64Value(15), query.Int64Value(16),
+				},
+			},
+			{name: "bail_select_1", sql: "SELECT 1", wantOK: false},
+			{name: "bail_order_by", sql: "SELECT val FROM items WHERE id = 42 ORDER BY 1", wantOK: false},
+			{name: "bail_group_by", sql: "SELECT val FROM items WHERE id = 42 GROUP BY 1", wantOK: false},
+			{name: "bail_limit", sql: "SELECT val FROM items WHERE id = 42 LIMIT 5", wantOK: false},
+			{name: "bail_offset", sql: "SELECT val FROM items WHERE id = 42 OFFSET 5", wantOK: false},
+			{name: "bail_returning", sql: "UPDATE items SET val = 1 WHERE id = 42 RETURNING id", wantOK: false},
+			{name: "bail_for_update_nowait", sql: "SELECT val FROM items WHERE id = 42 FOR UPDATE NOWAIT", wantOK: false},
+			{name: "bail_for_update_skip_locked", sql: "SELECT val FROM items WHERE id = 42 FOR UPDATE SKIP LOCKED", wantOK: false},
+			{name: "bail_escaped_quote", sql: "SELECT val FROM items WHERE tag = 'O''Brien'", wantOK: false},
+			{name: "bail_only_escaped_quote", sql: "SELECT val FROM items WHERE tag = ''''", wantOK: false},
+			{name: "bail_cast", sql: "SELECT val FROM items WHERE id = CAST('123' AS INT)", wantOK: false},
+			{name: "bail_double_colon", sql: "SELECT val FROM items WHERE id = '123'::int", wantOK: false},
+			{name: "bail_min_int64", sql: "SELECT val FROM items WHERE id = -9223372036854775808", wantOK: false},
+			{name: "bail_max_int64_plus_1", sql: "SELECT val FROM items WHERE id = 9223372036854775808", wantOK: false},
+			{name: "bail_unary_minus_space", sql: "SELECT val FROM items WHERE id = - 5", wantOK: false},
+			{name: "bail_dollar_param", sql: "SELECT val FROM items WHERE id = $1", wantOK: false},
+			{name: "bail_qmark_param", sql: "SELECT val FROM items WHERE id = ?", wantOK: false},
+			{name: "bail_line_comment", sql: "SELECT val FROM items WHERE id = 42 -- c", wantOK: false},
+			{name: "bail_block_comment", sql: "SELECT val FROM items WHERE id = 42 /* c */", wantOK: false},
+			{name: "bail_prefixed_string_E", sql: "SELECT val FROM items WHERE tag = E'abc'", wantOK: false},
+			{name: "bail_prefixed_string_Uamp", sql: "SELECT val FROM items WHERE tag = U&'abc'", wantOK: false},
+			{name: "bail_typed_string_literal", sql: "SELECT val FROM items WHERE d = DATE '2025-01-01'", wantOK: false},
+			{name: "bail_json_arrow", sql: "SELECT val FROM items WHERE doc->'k' = 'v'", wantOK: false},
+			{name: "bail_long_string", sql: "SELECT val FROM items WHERE tag = '" + longStr + "'", wantOK: false},
+			{name: "bail_17_literals", sql: "INSERT INTO t VALUES (1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17)", wantOK: false},
+			{name: "bail_multi_statement", sql: "SELECT val FROM items WHERE id = 1; SELECT 2", wantOK: false},
+			{name: "bail_null_keyword", sql: "SELECT val FROM items WHERE tag IS NOT NULL AND id = 1", wantOK: false},
+			{name: "bail_like_keyword", sql: "SELECT val FROM items WHERE tag LIKE 'a%'", wantOK: false},
+			{name: "bail_subquery_select", sql: "SELECT val FROM items WHERE id IN (SELECT id FROM other WHERE x = 1)", wantOK: false},
+		}
+
+		var tplBuf [512]byte
+		var paramsBuf [maxAutoParamLiterals]ParamValue
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				tpl, params, ok := normalizeSimpleSQLTemplate(tc.sql, tplBuf[:0], paramsBuf[:0])
+				if ok != tc.wantOK {
+					t.Fatalf("normalizeSimpleSQLTemplate(%q) ok = %v, want %v (tpl=%q)", tc.sql, ok, tc.wantOK, string(tpl))
+				}
+				if !tc.wantOK {
+					return
+				}
+				if string(tpl) != tc.wantTpl {
+					t.Fatalf("tpl = %q, want %q", string(tpl), tc.wantTpl)
+				}
+				if len(params) != len(tc.wantParams) {
+					t.Fatalf("len(params) = %d, want %d", len(params), len(tc.wantParams))
+				}
+				for i, want := range tc.wantParams {
+					got := params[i].Val
+					if got.Kind != want.Kind {
+						t.Fatalf("param[%d].Kind = %v, want %v", i, got.Kind, want.Kind)
+					}
+					switch want.Kind {
+					case query.KindInt64:
+						if got.I64 != want.I64 {
+							t.Fatalf("param[%d].I64 = %d, want %d", i, got.I64, want.I64)
+						}
+					case query.KindString:
+						if got.AsString() != want.AsString() {
+							t.Fatalf("param[%d].String = %q, want %q", i, got.AsString(), want.AsString())
+						}
+					}
+				}
+			})
+		}
+	})
+
+	t.Run("ExecutionParityAndTriggers", func(t *testing.T) {
+		_, conn := w11_2_openTestConnector(t)
+		sess, err := conn.OpenDirectSession()
+		if err != nil {
+			t.Fatalf("OpenDirectSession: %v", err)
+		}
+		defer sess.Close()
+		ctx := context.Background()
+
+		if _, err := sess.ExecDirect(ctx, `CREATE TABLE w12_items (id BIGINT PRIMARY KEY, val BIGINT NOT NULL, tag TEXT NOT NULL)`, nil, nil); err != nil {
+			t.Fatalf("CREATE TABLE w12_items: %v", err)
+		}
+		if _, err := sess.ExecDirect(ctx, `CREATE TABLE w12_events (id BIGINT PRIMARY KEY, src BIGINT NOT NULL, dst BIGINT NOT NULL, note TEXT NOT NULL)`, nil, nil); err != nil {
+			t.Fatalf("CREATE TABLE w12_events: %v", err)
+		}
+
+		// Seed rows using varying literals through DirectSession auto-param.
+		seedStmts := []string{
+			`INSERT INTO w12_items (id, val, tag) VALUES (1, 100, 'alpha')`,
+			`INSERT INTO w12_items (id, val, tag) VALUES (2, 200, 'foo::bar')`,
+			`INSERT INTO w12_items (id, val, tag) VALUES (3, 300, 'O''Brien')`,
+			fmt.Sprintf(`INSERT INTO w12_items (id, val, tag) VALUES (%d, -50, 'min')`, math.MinInt64),
+			`INSERT INTO w12_items (id, val, tag) VALUES (4, 400, '')`,
+		}
+		for _, q := range seedStmts {
+			n, err := sess.ExecDirect(ctx, q, nil, nil)
+			if err != nil || n != 1 {
+				t.Fatalf("ExecDirect(%q) = (%d, %v), want (1, nil)", q, n, err)
+			}
+		}
+
+		queryOne := func(sqlStr string, useUncached bool) ([]string, [][]any) {
+			t.Helper()
+			var pre Stmt
+			if useUncached {
+				var err error
+				pre, err = ParseUncached(sqlStr)
+				if err != nil {
+					t.Fatalf("ParseUncached(%q): %v", sqlStr, err)
+				}
+			}
+			var gotCols []string
+			var gotRows [][]any
+			_, err := sess.QueryDirect(ctx, sqlStr, pre, nil,
+				func(cols []string) error {
+					gotCols = append([]string(nil), cols...)
+					return nil
+				},
+				func(vals []query.Value) error {
+					row := make([]any, len(vals))
+					for i, v := range vals {
+						switch v.Kind {
+						case query.KindInt64:
+							row[i] = v.I64
+						case query.KindString:
+							row[i] = v.AsString()
+						default:
+							row[i] = v.Kind
+						}
+					}
+					gotRows = append(gotRows, row)
+					return nil
+				},
+			)
+			if err != nil {
+				t.Fatalf("QueryDirect(%q, uncached=%v): %v", sqlStr, useUncached, err)
+			}
+			return gotCols, gotRows
+		}
+
+		parityQueries := []string{
+			`SELECT id, val, tag FROM w12_items WHERE id = 1`,
+			`SELECT id, val, tag FROM w12_items WHERE id = 2`,
+			`SELECT id, val, tag FROM w12_items WHERE tag = 'foo::bar'`,
+			`SELECT id, val, tag FROM w12_items WHERE tag = 'O''Brien'`,
+			`SELECT id, val, tag FROM w12_items WHERE tag = ''`,
+			fmt.Sprintf(`SELECT id, val, tag FROM w12_items WHERE id = %d`, math.MinInt64),
+			`SELECT 1`,
+			`SELECT 1 FROM w12_items WHERE id = 1`,
+			`SELECT id, val FROM w12_items WHERE id = CAST('2' AS INT)`,
+			`SELECT id, val FROM w12_items WHERE id = '2'::int`,
+			`SELECT id, val FROM w12_items WHERE id > 0 ORDER BY 1 LIMIT 2`,
+		}
+		for _, q := range parityQueries {
+			c1, r1 := queryOne(q, false)
+			c2, r2 := queryOne(q, true)
+			if !reflect.DeepEqual(c1, c2) || !reflect.DeepEqual(r1, r2) {
+				t.Fatalf("parity mismatch for %q:\n  auto:     cols=%v rows=%v\n  uncached: cols=%v rows=%v", q, c1, r1, c2, r2)
+			}
+		}
+
+		// Transactional SELECT ... FOR UPDATE + UPDATE (binary minus & unary minus) + INSERT + DELETE.
+		if err := sess.BeginTx(ctx, driver.TxOptions{}); err != nil {
+			t.Fatalf("BeginTx: %v", err)
+		}
+		cSel, rSel := queryOne(`SELECT val FROM w12_items WHERE id = 1 FOR UPDATE`, false)
+		if !reflect.DeepEqual(cSel, []string{"val"}) || !reflect.DeepEqual(rSel, [][]any{{int64(100)}}) {
+			t.Fatalf("FOR UPDATE got cols=%v rows=%v", cSel, rSel)
+		}
+		if n, err := sess.ExecDirect(ctx, `UPDATE w12_items SET val = val - 17 WHERE id = 1`, nil, nil); err != nil || n != 1 {
+			t.Fatalf("UPDATE binary minus: n=%d err=%v", n, err)
+		}
+		if n, err := sess.ExecDirect(ctx, `UPDATE w12_items SET val = -5 WHERE id = 2`, nil, nil); err != nil || n != 1 {
+			t.Fatalf("UPDATE unary minus: n=%d err=%v", n, err)
+		}
+		if n, err := sess.ExecDirect(ctx, `INSERT INTO w12_events (id, src, dst, note) VALUES (10, 1, 2, 'moved')`, nil, nil); err != nil || n != 1 {
+			t.Fatalf("INSERT event: n=%d err=%v", n, err)
+		}
+		if n, err := sess.ExecDirect(ctx, `DELETE FROM w12_items WHERE id = 4`, nil, nil); err != nil || n != 1 {
+			t.Fatalf("DELETE item: n=%d err=%v", n, err)
+		}
+		// Also verify RETURNING bailout path in tx.
+		cRet, rRet := queryOne(`UPDATE w12_items SET val = val + 1 WHERE id = 1 RETURNING id, val`, false)
+		if !reflect.DeepEqual(cRet, []string{"id", "val"}) || !reflect.DeepEqual(rRet, [][]any{{int64(1), int64(84)}}) {
+			t.Fatalf("UPDATE RETURNING got cols=%v rows=%v", cRet, rRet)
+		}
+		if err := sess.Commit(); err != nil {
+			t.Fatalf("Commit: %v", err)
+		}
+
+		// Verify committed state.
+		_, r1 := queryOne(`SELECT val FROM w12_items WHERE id = 1`, true)
+		_, r2 := queryOne(`SELECT val FROM w12_items WHERE id = 2`, true)
+		_, r4 := queryOne(`SELECT val FROM w12_items WHERE id = 4`, true)
+		_, rev := queryOne(`SELECT src, dst, note FROM w12_events WHERE id = 10`, true)
+		if !reflect.DeepEqual(r1, [][]any{{int64(84)}}) {
+			t.Fatalf("id=1 val=%v, want 84", r1)
+		}
+		if !reflect.DeepEqual(r2, [][]any{{int64(-5)}}) {
+			t.Fatalf("id=2 val=%v, want -5", r2)
+		}
+		if len(r4) != 0 {
+			t.Fatalf("id=4 still exists: %v", r4)
+		}
+		if !reflect.DeepEqual(rev, [][]any{{int64(1), int64(2), "moved"}}) {
+			t.Fatalf("event id=10 = %v", rev)
+		}
+
+		// Verify BEFORE UPDATE FOR EACH ROW trigger works under auto-param in tx.
+		if _, err := sess.ExecDirect(ctx, `CREATE TABLE w12_trig_log (c BIGINT)`, nil, nil); err != nil {
+			t.Fatalf("CREATE TABLE w12_trig_log: %v", err)
+		}
+		if _, err := sess.ExecDirect(ctx, `CREATE FUNCTION w12_log_upd() RETURNS TRIGGER LANGUAGE SQL AS 'INSERT INTO w12_trig_log (c) VALUES (1)'`, nil, nil); err != nil {
+			t.Fatalf("CREATE FUNCTION: %v", err)
+		}
+		if _, err := sess.ExecDirect(ctx, `CREATE TRIGGER w12_items_bu BEFORE UPDATE ON w12_items FOR EACH ROW EXECUTE FUNCTION w12_log_upd()`, nil, nil); err != nil {
+			t.Fatalf("CREATE TRIGGER: %v", err)
+		}
+		if err := sess.BeginTx(ctx, driver.TxOptions{}); err != nil {
+			t.Fatalf("BeginTx trigger: %v", err)
+		}
+		if n, err := sess.ExecDirect(ctx, `UPDATE w12_items SET val = val + 10 WHERE id = 1`, nil, nil); err != nil || n != 1 {
+			t.Fatalf("UPDATE with trigger: n=%d err=%v", n, err)
+		}
+		if err := sess.Commit(); err != nil {
+			t.Fatalf("Commit trigger: %v", err)
+		}
+		_, rLog := queryOne(`SELECT c FROM w12_trig_log`, true)
+		if len(rLog) != 1 {
+			t.Fatalf("trigger log rows = %v, want 1 row", rLog)
+		}
+	})
+
+	t.Run("SyntaxErrorPreservation", func(t *testing.T) {
+		cache := NewParseCache(64)
+		badQueries := []string{
+			"SELECT FROM WHERE id = 42",
+			"UPDATE items SET = 5 WHERE id = 1",
+			"INSERT INTO items VALUES (1, 'unterminated",
+			"DELETE FROM items WHERE id = 1 + * 2",
+		}
+		var paramsBuf [maxAutoParamLiterals]ParamValue
+		for _, q := range badQueries {
+			_, wantErr := ParseUncached(q)
+			if wantErr == nil {
+				t.Fatalf("expected ParseUncached(%q) to fail", q)
+			}
+			if _, _, ok := parseAutoParameterizedWithCache(cache, q, nil, paramsBuf[:0]); ok {
+				t.Fatalf("expected parseAutoParameterizedWithCache(%q) to bail out on syntax error", q)
+			}
+			_, gotErr := parseEphemeralWithCache(cache, q)
+			if gotErr == nil || gotErr.Error() != wantErr.Error() {
+				t.Fatalf("error mismatch for %q:\n  got:  %v\n  want: %v", q, gotErr, wantErr)
+			}
+		}
+	})
+
+	t.Run("NoEphemeralBufferRetention", func(t *testing.T) {
+		cache := NewParseCache(64)
+		raw := []byte("SELECT val FROM items WHERE tag = 'secret_val' AND id = 42")
+		ephemeral := unsafe.String(&raw[0], len(raw))
+		var paramsBuf [maxAutoParamLiterals]ParamValue
+
+		stmt, params, ok := parseAutoParameterizedWithCache(cache, ephemeral, nil, paramsBuf[:0])
+		if !ok || stmt == nil || len(params) != 2 {
+			t.Fatalf("miss parse failed: ok=%v stmt=%v len(params)=%d", ok, stmt, len(params))
+		}
+		// Overwrite the ephemeral buffer completely before inspecting params & cache!
+		for i := range raw {
+			raw[i] = 'Z'
+		}
+		if got := params[0].Val.AsString(); got != "secret_val" {
+			t.Fatalf("string ParamValue aliased ephemeral buffer: got %q, want %q", got, "secret_val")
+		}
+		if got := params[1].Val.I64; got != 42 {
+			t.Fatalf("int ParamValue = %d, want 42", got)
+		}
+		// Verify the cached template key is intact and hits for a different literal.
+		stmt2, params2, ok2 := parseAutoParameterizedWithCache(cache, "SELECT val FROM items WHERE tag = 'other' AND id = 99", nil, paramsBuf[:0])
+		if !ok2 || stmt2 != stmt {
+			t.Fatalf("expected cache hit returning same shared Stmt: ok=%v same=%v", ok2, stmt2 == stmt)
+		}
+		if params2[0].Val.AsString() != "other" || params2[1].Val.I64 != 99 {
+			t.Fatalf("params2 = %+v", params2)
+		}
+	})
+
+	t.Run("ZeroAllocOnTemplateHitWithIntParams", func(t *testing.T) {
+		cache := NewParseCache(256)
+		queries := []string{
+			"SELECT val FROM items WHERE id = 100 FOR UPDATE",
+			"SELECT val FROM items WHERE id = 200 FOR UPDATE",
+			"UPDATE items SET val = val - 17 WHERE id = 100",
+			"UPDATE items SET val = val - 29 WHERE id = 200",
+			"INSERT INTO events (src, dst, amt) VALUES (100, 200, 17)",
+			"INSERT INTO events (src, dst, amt) VALUES (200, 300, 29)",
+		}
+		var paramsBuf [maxAutoParamLiterals]ParamValue
+		// Warm up templates in ParseCache.
+		for _, q := range queries {
+			if _, _, ok := parseAutoParameterizedWithCache(cache, q, nil, paramsBuf[:0]); !ok {
+				t.Fatalf("warmup failed for %q", q)
+			}
+		}
+
+		idx := 0
+		allocs := testing.AllocsPerRun(1000, func() {
+			q := queries[idx%len(queries)]
+			idx++
+			stmt, params, ok := parseAutoParameterizedWithCache(cache, q, nil, paramsBuf[:0])
+			if !ok || stmt == nil || len(params) == 0 {
+				t.Fatalf("expected cache hit for %q", q)
+			}
+		})
+		if allocs != 0 {
+			t.Fatalf("parseAutoParameterizedWithCache hit allocated %.2f allocs/op, want 0", allocs)
+		}
+	})
+
+	t.Run("ConcurrentRace", func(t *testing.T) {
+		cache := NewParseCache(64)
+		const workers = 8
+		const iters = 300
+		var wg sync.WaitGroup
+		wg.Add(workers)
+		for w := 0; w < workers; w++ {
+			go func(id int) {
+				defer wg.Done()
+				var paramsBuf [maxAutoParamLiterals]ParamValue
+				for i := 0; i < iters; i++ {
+					n := id*iters + i
+					q1 := "SELECT val FROM items WHERE id = " + strconv.Itoa(n) + " FOR UPDATE"
+					stmt, params, ok := parseAutoParameterizedWithCache(cache, q1, nil, paramsBuf[:0])
+					if !ok || stmt == nil || len(params) != 1 || params[0].Val.I64 != int64(n) {
+						t.Errorf("concurrent select mismatch: ok=%v params=%v", ok, params)
+						return
+					}
+					q2 := "INSERT INTO events (id, tag) VALUES (" + strconv.Itoa(n) + ", 'v" + strconv.Itoa(n%17) + "')"
+					stmt2, params2, ok2 := parseAutoParameterizedWithCache(cache, q2, nil, paramsBuf[:0])
+					if !ok2 || stmt2 == nil || len(params2) != 2 || params2[0].Val.I64 != int64(n) {
+						t.Errorf("concurrent insert mismatch: ok=%v params=%v", ok2, params2)
+						return
+					}
+					// Mix in bailouts and syntax errors.
+					_, _, _ = parseAutoParameterizedWithCache(cache, "SELECT 1", nil, paramsBuf[:0])
+					_, _, _ = parseAutoParameterizedWithCache(cache, "SELECT FROM WHERE id = "+strconv.Itoa(n), nil, paramsBuf[:0])
+				}
+			}(w)
+		}
+		wg.Wait()
+	})
+}
+
+func BenchmarkW12_2_ParseAutoParamHit(b *testing.B) {
+	const numQueries = 1024
+	selectQueries := make([]string, numQueries)
+	updateQueries := make([]string, numQueries)
+	for i := 0; i < numQueries; i++ {
+		selectQueries[i] = fmt.Sprintf("SELECT balance FROM ledger WHERE id = %d FOR UPDATE", i+1)
+		updateQueries[i] = fmt.Sprintf("UPDATE ledger SET balance = balance - %d WHERE id = %d", (i%50)+1, i+1)
+	}
+
+	b.Run("AutoParamHit_SelectForUpdate", func(b *testing.B) {
+		cache := NewParseCache(DefaultParseCacheCap)
+		var paramsBuf [maxAutoParamLiterals]ParamValue
+		_, _, ok := parseAutoParameterizedWithCache(cache, selectQueries[0], nil, paramsBuf[:0])
+		if !ok {
+			b.Fatal("warmup failed")
+		}
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			stmt, params, ok := parseAutoParameterizedWithCache(cache, selectQueries[i&(numQueries-1)], nil, paramsBuf[:0])
+			if !ok || stmt == nil || len(params) != 1 {
+				b.Fatal("unexpected miss")
+			}
+		}
+	})
+
+	b.Run("AutoParamHit_UpdateSetWhere", func(b *testing.B) {
+		cache := NewParseCache(DefaultParseCacheCap)
+		var paramsBuf [maxAutoParamLiterals]ParamValue
+		_, _, ok := parseAutoParameterizedWithCache(cache, updateQueries[0], nil, paramsBuf[:0])
+		if !ok {
+			b.Fatal("warmup failed")
+		}
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			stmt, params, ok := parseAutoParameterizedWithCache(cache, updateQueries[i&(numQueries-1)], nil, paramsBuf[:0])
+			if !ok || stmt == nil || len(params) != 2 {
+				b.Fatal("unexpected miss")
+			}
+		}
+	})
+
+	b.Run("ParseEphemeral_VaryingLiterals", func(b *testing.B) {
+		cache := NewParseCache(DefaultParseCacheCap)
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			stmt, err := parseEphemeralWithCache(cache, updateQueries[i&(numQueries-1)])
+			if err != nil || stmt == nil {
+				b.Fatalf("parseEphemeralWithCache: %v", err)
+			}
+		}
+	})
+}
+
+func BenchmarkW12_2_DirectSessionSimpleTxVaryingLiterals(b *testing.B) {
+	_, conn := w11_2_openTestConnector(b)
+	sess, err := conn.OpenDirectSession()
+	if err != nil {
+		b.Fatalf("OpenDirectSession: %v", err)
+	}
+	defer sess.Close()
+	ctx := context.Background()
+
+	if _, err := sess.ExecDirect(ctx, `CREATE TABLE w12_bench_rows (id BIGINT PRIMARY KEY, val BIGINT NOT NULL)`, nil, nil); err != nil {
+		b.Fatalf("CREATE TABLE w12_bench_rows: %v", err)
+	}
+	if _, err := sess.ExecDirect(ctx, `CREATE TABLE w12_bench_log (id BIGINT PRIMARY KEY, src BIGINT NOT NULL, dst BIGINT NOT NULL, amt BIGINT NOT NULL)`, nil, nil); err != nil {
+		b.Fatalf("CREATE TABLE w12_bench_log: %v", err)
+	}
+
+	const numRows = 512
+	if err := sess.BeginTx(ctx, driver.TxOptions{}); err != nil {
+		b.Fatalf("seed BeginTx: %v", err)
+	}
+	for i := 1; i <= numRows; i++ {
+		q := fmt.Sprintf(`INSERT INTO w12_bench_rows (id, val) VALUES (%d, 1000000)`, i)
+		if _, err := sess.ExecDirect(ctx, q, nil, nil); err != nil {
+			_ = sess.Rollback()
+			b.Fatalf("seed INSERT %d: %v", i, err)
+		}
+	}
+	if err := sess.Commit(); err != nil {
+		b.Fatalf("seed Commit: %v", err)
+	}
+
+	// Pre-format varying SQL strings outside the timed loop so benchmark
+	// allocations reflect strictly SQL parsing + execution.
+	const ringSize = 1024
+	selQueries := make([]string, ringSize)
+	updSrcQueries := make([]string, ringSize)
+	updDstQueries := make([]string, ringSize)
+	for i := 0; i < ringSize; i++ {
+		src := (i % numRows) + 1
+		dst := ((i + 1) % numRows) + 1
+		amt := (i % 10) + 1
+		selQueries[i] = fmt.Sprintf(`SELECT val FROM w12_bench_rows WHERE id = %d FOR UPDATE`, src)
+		updSrcQueries[i] = fmt.Sprintf(`UPDATE w12_bench_rows SET val = val - %d WHERE id = %d`, amt, src)
+		updDstQueries[i] = fmt.Sprintf(`UPDATE w12_bench_rows SET val = val + %d WHERE id = %d`, amt, dst)
+	}
+
+	onCols := func([]string) error { return nil }
+	onRow := func([]query.Value) error { return nil }
+
+	// Warmup one full tx.
+	if err := sess.BeginTx(ctx, driver.TxOptions{}); err != nil {
+		b.Fatalf("warmup BeginTx: %v", err)
+	}
+	if _, err := sess.QueryDirect(ctx, selQueries[0], nil, nil, onCols, onRow); err != nil {
+		b.Fatalf("warmup SELECT: %v", err)
+	}
+	if _, err := sess.ExecDirect(ctx, updSrcQueries[0], nil, nil); err != nil {
+		b.Fatalf("warmup UPDATE src: %v", err)
+	}
+	if _, err := sess.ExecDirect(ctx, updDstQueries[0], nil, nil); err != nil {
+		b.Fatalf("warmup UPDATE dst: %v", err)
+	}
+	if err := sess.Commit(); err != nil {
+		b.Fatalf("warmup Commit: %v", err)
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		idx := i & (ringSize - 1)
+		if err := sess.BeginTx(ctx, driver.TxOptions{}); err != nil {
+			b.Fatalf("BeginTx: %v", err)
+		}
+		if _, err := sess.QueryDirect(ctx, selQueries[idx], nil, nil, onCols, onRow); err != nil {
+			b.Fatalf("SELECT: %v", err)
+		}
+		if _, err := sess.ExecDirect(ctx, updSrcQueries[idx], nil, nil); err != nil {
+			b.Fatalf("UPDATE src: %v", err)
+		}
+		if _, err := sess.ExecDirect(ctx, updDstQueries[idx], nil, nil); err != nil {
+			b.Fatalf("UPDATE dst: %v", err)
+		}
+		if err := sess.Commit(); err != nil {
+			b.Fatalf("Commit: %v", err)
+		}
+	}
+}

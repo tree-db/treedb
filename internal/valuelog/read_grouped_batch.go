@@ -277,9 +277,9 @@ func (f *File) tryReadAtSparsePlainGroupedBatch(ra io.ReaderAt, win *ReadAheadWi
 		if uncachedMisses > 1 {
 			break
 		}
-		if vLen <= readAheadWindowSlotBytes {
-			simWinStart = vOff
-			simWinEnd = vOff + readAheadWindowSlotBytes
+		if ws, we, ok := win.simulateMissWindow(fileID, f.readerAt(), vOff, vLen); ok {
+			simWinStart = ws
+			simWinEnd = we
 			simReplaced = true
 		}
 	}

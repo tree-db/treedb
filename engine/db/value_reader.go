@@ -211,6 +211,9 @@ func (r valueReader) NewLeafLogReadAheadSession() tree.LeafLogReadAheadSession {
 	s.reader = r
 	s.admitOnMiss = r.admitReadAheadMisses
 	s.win.Reset()
+	if !s.admitOnMiss {
+		s.win.EnableAdaptiveRamp()
+	}
 	if _, ok := r.vlogs.(snapshotLogs); ok {
 		s.win.EnableSnapshotFrameReuse()
 	}

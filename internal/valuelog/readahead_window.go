@@ -19,14 +19,20 @@ const (
 	ReadAheadWindowSlotBytes        = readAheadWindowSlotBytes                        // 128 KiB per slot (exported for scan callers)
 	defaultReadAheadWindowBytes     = readAheadWindowSlots * readAheadWindowSlotBytes // 3 MiB max baseline (grown lazily per used slot)
 	maxSpeculativeWindowBytes       = readAheadWindowSpeculativeSlots * readAheadWindowSlotBytes
+
+	readAheadAdaptiveHeaderFloorBytes = 16 << 10 // 16 KiB floor on <=32 B unhinted header probes
+	readAheadAdaptiveStep1Bytes       = 32 << 10 // 32 KiB on 1st sequential hop
+	readAheadAdaptiveStep2Bytes       = 64 << 10 // 64 KiB on 2nd sequential hop (3rd+ reaches readAheadWindowSlotBytes)
+	readAheadAdaptiveSeqGapBytes      = 16 << 10 // 16 KiB max inter-record gap treated as sequential
 )
 
 type readAheadWindowSlot struct {
-	fileID uint32
-	base   io.ReaderAt
-	start  int64
-	end    int64
-	tick   uint64
+	fileID  uint32
+	base    io.ReaderAt
+	start   int64
+	end     int64
+	tick    uint64
+	raBytes uint32
 }
 
 // ReadAheadWindow is a bounded, caller-owned multi-slot sequential read-ahead
@@ -47,11 +53,23 @@ type ReadAheadWindow struct {
 	txBufObj      *readAheadOverflowBuf
 	reads         uint64
 	hits          uint64
+	adaptiveRamp  bool
 	txActive      bool
 	txSavedActive int
 	txSavedClock  uint64
 	txPinned      [readAheadWindowSlots]bool
 	txSavedTicks  [readAheadWindowSlots]uint64
+}
+
+// EnableAdaptiveRamp configures this window to issue exact/minimal refills on
+// cold or scattered misses and ramp per-slot sequential read-ahead
+// (32 KiB -> 64 KiB -> 128 KiB) only across consecutive sequential hops.
+// Reset, ReleaseBacking, and InstallBacking clear this mode back to false.
+func (w *ReadAheadWindow) EnableAdaptiveRamp() {
+	if w == nil {
+		return
+	}
+	w.adaptiveRamp = true
 }
 
 // Reset clears all cached ranges and file bindings while preserving the
@@ -71,6 +89,7 @@ func (w *ReadAheadWindow) Reset() {
 	clear(w.txSavedTicks[:])
 	w.active = 0
 	w.clock = 0
+	w.adaptiveRamp = false
 	w.releaseTxBufLocked()
 	w.txActive = false
 	w.txSavedActive = 0
@@ -481,10 +500,120 @@ func (w *ReadAheadWindow) bind(fileID uint32, base io.ReaderAt) io.ReaderAt {
 	return w
 }
 
-// ReadAt satisfies p from the active slot's buffered 128 KiB window when
-// present, otherwise refills that slot (forward-aligned by default, or
-// reverse-aligned when scanning backwards). All record CRC and framing checks
-// remain unchanged in the caller.
+func nextAdaptiveReadAheadBytes(cur uint32) uint32 {
+	switch {
+	case cur < readAheadAdaptiveStep1Bytes:
+		return readAheadAdaptiveStep1Bytes
+	case cur < readAheadAdaptiveStep2Bytes:
+		return readAheadAdaptiveStep2Bytes
+	default:
+		return readAheadWindowSlotBytes
+	}
+}
+
+// planSlotRefill computes the backing ReadAt offset, length, and next per-slot
+// sequential ramp target for a cache miss [off, needEnd) of length reqLen.
+// Preconditions: 0 < reqLen <= readAheadWindowSlotBytes, off >= 0,
+// needEnd == off + int64(reqLen).
+func (w *ReadAheadWindow) planSlotRefill(slot *readAheadWindowSlot, off, needEnd int64, reqLen int) (fillStart int64, fillBytes int, nextRABytes uint32) {
+	if !w.adaptiveRamp {
+		fillStart = off
+		if slot.end > slot.start && off < slot.start && slot.start-off <= readAheadWindowSlotBytes/2 {
+			if needEnd > readAheadWindowSlotBytes {
+				fillStart = needEnd - readAheadWindowSlotBytes
+			} else {
+				fillStart = 0
+			}
+		}
+		return fillStart, readAheadWindowSlotBytes, readAheadWindowSlotBytes
+	}
+
+	if slot.end > slot.start {
+		// Rule A: Same-record unhinted payload completion after a <=32 B header
+		// probe populated [slot.start, slot.start + 16 KiB) with raBytes == 0.
+		if slot.raBytes == 0 && off >= slot.start && off < slot.end {
+			return off, reqLen, 0
+		}
+		// Rule B: Forward sequential continuation.
+		if (off >= slot.end && off-slot.end <= readAheadAdaptiveSeqGapBytes) ||
+			(slot.raBytes > 0 && off >= slot.start && off < slot.end) {
+			nextRABytes = nextAdaptiveReadAheadBytes(slot.raBytes)
+			fillBytes = min(readAheadWindowSlotBytes, max(reqLen, int(nextRABytes)))
+			return off, fillBytes, nextRABytes
+		}
+		// Rule C: Reverse sequential continuation.
+		if off < slot.start && slot.start-off <= readAheadWindowSlotBytes/2 &&
+			(needEnd >= slot.start || slot.start-needEnd <= readAheadAdaptiveSeqGapBytes) {
+			nextRABytes = nextAdaptiveReadAheadBytes(slot.raBytes)
+			fillBytes = min(readAheadWindowSlotBytes, max(reqLen, int(nextRABytes)))
+			fillStart = max(int64(0), needEnd-int64(fillBytes))
+			return fillStart, fillBytes, nextRABytes
+		}
+	}
+
+	// Rule D: Cold slot or scattered non-sequential jump.
+	if reqLen <= HeaderSize+FrameHeaderSize {
+		return off, readAheadAdaptiveHeaderFloorBytes, 0
+	}
+	return off, reqLen, 0
+}
+
+// simulateMissWindow returns the [winStart, winEnd) range that a miss for
+// [off, off+reqLen) on (fileID, base) would populate, without mutating w or
+// issuing any underlying I/O.
+func (w *ReadAheadWindow) simulateMissWindow(fileID uint32, base io.ReaderAt, off int64, reqLen int) (winStart, winEnd int64, ok bool) {
+	if off < 0 || reqLen <= 0 || reqLen > readAheadWindowSlotBytes {
+		return 0, 0, false
+	}
+	if w == nil {
+		return off, off + readAheadWindowSlotBytes, true
+	}
+	var slotCopy readAheadWindowSlot
+	if base != nil {
+		scanSlots := readAheadWindowSlots
+		if w.txActive {
+			scanSlots = readAheadWindowTotalSlots
+		}
+		found := false
+		pinnedMatch := -1
+		if w.active >= 0 && w.active < scanSlots {
+			s := &w.slots[w.active]
+			if s.base == base && s.fileID == fileID {
+				if !w.isSlotPinnedLocked(w.active) {
+					slotCopy = *s
+					found = true
+				} else {
+					pinnedMatch = w.active
+				}
+			}
+		}
+		if !found {
+			for i := 0; i < scanSlots; i++ {
+				s := &w.slots[i]
+				if s.base == base && s.fileID == fileID {
+					if !w.isSlotPinnedLocked(i) {
+						slotCopy = *s
+						found = true
+						break
+					}
+					if pinnedMatch < 0 {
+						pinnedMatch = i
+					}
+				}
+			}
+		}
+		if !found && pinnedMatch >= 0 {
+			slotCopy = w.slots[pinnedMatch]
+		}
+	}
+	fillStart, fillBytes, _ := w.planSlotRefill(&slotCopy, off, off+int64(reqLen), reqLen)
+	return fillStart, fillStart + int64(fillBytes), true
+}
+
+// ReadAt satisfies p from the active slot's buffered window when present,
+// otherwise refills that slot according to eager 128 KiB or adaptive ramp
+// policy (forward-aligned by default, or reverse-aligned when scanning
+// backwards). All record CRC and framing checks remain unchanged in the caller.
 func (w *ReadAheadWindow) ReadAt(p []byte, off int64) (int, error) {
 	if len(p) == 0 {
 		return 0, nil
@@ -544,39 +673,36 @@ func (w *ReadAheadWindow) ReadAt(p []byte, off int64) (int, error) {
 	w.ensureSlotBufLocked(w.active)
 	slotBuf := w.slotBufLocked(w.active)
 
-	fillStart := off
-	// If the caller stepped backwards into the region immediately preceding the
-	// previous window, align the refill so earlier offsets land inside the window.
-	if slot.end > slot.start && off < slot.start && slot.start-off <= readAheadWindowSlotBytes/2 {
-		if needEnd > readAheadWindowSlotBytes {
-			fillStart = needEnd - readAheadWindowSlotBytes
-		} else {
-			fillStart = 0
-		}
-	}
+	fillStart, fillBytes, nextRABytes := w.planSlotRefill(slot, off, needEnd, len(p))
 	w.reads++
-	n, err := slot.base.ReadAt(slotBuf, fillStart)
+	n, err := slot.base.ReadAt(slotBuf[:fillBytes], fillStart)
 	fillEnd := fillStart + int64(n)
 	if off >= fillStart && needEnd <= fillEnd {
 		w.clock++
 		slot.tick = w.clock
 		slot.start = fillStart
 		slot.end = fillEnd
+		slot.raBytes = nextRABytes
 		return copy(p, slotBuf[off-fillStart:needEnd-fillStart]), nil
 	}
 	// If reverse alignment didn't reach needEnd (e.g., short read), retry exact
 	// forward read at off before failing.
 	if fillStart != off {
 		w.reads++
-		n, err = slot.base.ReadAt(slotBuf, off)
+		fillStart = off
+		n, err = slot.base.ReadAt(slotBuf[:len(p)], off)
 		if n >= len(p) {
+			w.clock++
+			slot.tick = w.clock
 			slot.start = off
 			slot.end = off + int64(n)
+			slot.raBytes = 0
 			return copy(p, slotBuf[:len(p)]), nil
 		}
 	}
 	slot.start = 0
 	slot.end = 0
+	slot.raBytes = 0
 	if n > 0 && off >= fillStart {
 		avail := min(len(p), n-int(off-fillStart))
 		if avail > 0 {

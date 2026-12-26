@@ -270,3 +270,207 @@ func TestReadAheadWindow_18SegmentInterleavedNoThrash(t *testing.T) {
 		t.Fatalf("interleaved 18-segment scan hits=%d, want >= %d", win.Hits(), segs*perSegRec-36)
 	}
 }
+
+type readAheadRecordedCall struct {
+	off int64
+	req int
+}
+
+type readAheadRecordingReaderAt struct {
+	data  []byte
+	calls []readAheadRecordedCall
+}
+
+func (r *readAheadRecordingReaderAt) ReadAt(p []byte, off int64) (int, error) {
+	r.calls = append(r.calls, readAheadRecordedCall{off: off, req: len(p)})
+	return bytes.NewReader(r.data).ReadAt(p, off)
+}
+
+func (r *readAheadRecordingReaderAt) resetCalls() {
+	r.calls = r.calls[:0]
+}
+
+// TestReadAheadWindow_AdaptiveRampExactScatteredAndSequentialRamp verifies:
+//   - Zero-value ReadAheadWindow keeps eager 128 KiB refills.
+//   - Adaptive mode issues exact reqLen reads on cold/scattered misses (or
+//     16 KiB floor on <=32 B unhinted header probes without triggering a ramp
+//     on same-record >16 KiB payload completion).
+//   - Forward and reverse sequential continuations ramp 32 KiB -> 64 KiB -> 128 KiB,
+//     and scattered jumps reset the ramp back to 0.
+//   - Reset, ReleaseBacking, and InstallBacking clear adaptiveRamp back to false.
+//   - simulateMissWindow mirrors planSlotRefill without I/O or window mutation.
+func TestReadAheadWindow_AdaptiveRampExactScatteredAndSequentialRamp(t *testing.T) {
+	const bufSize = 4 << 20 // 4 MiB
+	data := make([]byte, bufSize)
+	for i := range data {
+		data[i] = byte((i*31 + 7) & 0xff)
+	}
+	base := &readAheadRecordingReaderAt{data: data}
+	const fileID = uint32(7)
+
+	readAndCheck := func(t *testing.T, win *ReadAheadWindow, off int64, n int) {
+		t.Helper()
+		ra := win.Bind(fileID, base)
+		got := make([]byte, n)
+		gotN, err := ra.ReadAt(got, off)
+		if err != nil || gotN != n {
+			t.Fatalf("ReadAt(off=%d, len=%d) = (%d, %v), want (%d, nil)", off, n, gotN, err, n)
+		}
+		if !bytes.Equal(got, data[off:off+int64(n)]) {
+			t.Fatalf("ReadAt(off=%d, len=%d) returned corrupted bytes", off, n)
+		}
+	}
+
+	// 1. Zero-value ReadAheadWindow preserves eager 128 KiB refill on miss #1.
+	var eagerWin ReadAheadWindow
+	base.resetCalls()
+	readAndCheck(t, &eagerWin, 0, 12<<10)
+	if len(base.calls) != 1 || base.calls[0].req != readAheadWindowSlotBytes {
+		t.Fatalf("zero-value ReadAheadWindow calls=%+v, want 1 call of %d", base.calls, readAheadWindowSlotBytes)
+	}
+
+	// 2. Adaptive scattered hinted reads (>32 B): exact reqLen, no 128 KiB amp.
+	var win ReadAheadWindow
+	win.EnableAdaptiveRamp()
+	base.resetCalls()
+	const frameLen = 12 << 10
+	scatteredOffs := []int64{0, 256 << 10, 512 << 10, 64 << 10}
+	for _, off := range scatteredOffs {
+		readAndCheck(t, &win, off, frameLen)
+	}
+	if len(base.calls) != len(scatteredOffs) {
+		t.Fatalf("scattered reads issued %d calls, want %d", len(base.calls), len(scatteredOffs))
+	}
+	for i, c := range base.calls {
+		if c.off != scatteredOffs[i] || c.req != frameLen {
+			t.Fatalf("scattered call[%d]=%+v, want off=%d req=%d", i, c, scatteredOffs[i], frameLen)
+		}
+	}
+
+	// 3. Unhinted <=32 B header probe uses 16 KiB floor; <=16 KiB payload hits
+	//    in-window; >16 KiB same-record payload completion (Rule A) reads exact
+	//    reqLen without ramping raBytes.
+	base.resetCalls()
+	const probeOff1 = int64(800 << 10)
+	readAndCheck(t, &win, probeOff1, HeaderSize)
+	if len(base.calls) != 1 || base.calls[0].off != probeOff1 || base.calls[0].req != readAheadAdaptiveHeaderFloorBytes {
+		t.Fatalf("header probe calls=%+v, want off=%d req=%d", base.calls, probeOff1, readAheadAdaptiveHeaderFloorBytes)
+	}
+	readAndCheck(t, &win, probeOff1+HeaderSize, FrameHeaderSize)
+	readAndCheck(t, &win, probeOff1+HeaderSize, 10<<10)
+	if len(base.calls) != 1 {
+		t.Fatalf("payload within 16 KiB header floor should hit window, got calls=%+v", base.calls)
+	}
+
+	// Rule A: probe 20 B at 900 KiB -> 16 KiB floor; then 24 KiB payload at +20 B
+	// must read exact 24 KiB and keep raBytes == 0 (not ramp to 32 KiB).
+	base.resetCalls()
+	const probeOff2 = int64(900 << 10)
+	readAndCheck(t, &win, probeOff2, HeaderSize)
+	readAndCheck(t, &win, probeOff2+HeaderSize, 24<<10)
+	if len(base.calls) != 2 {
+		t.Fatalf("Rule A calls=%+v, want 2", base.calls)
+	}
+	if base.calls[0].req != readAheadAdaptiveHeaderFloorBytes {
+		t.Fatalf("Rule A probe req=%d, want %d", base.calls[0].req, readAheadAdaptiveHeaderFloorBytes)
+	}
+	if base.calls[1].off != probeOff2+HeaderSize || base.calls[1].req != 24<<10 {
+		t.Fatalf("Rule A payload completion call=%+v, want off=%d req=%d", base.calls[1], probeOff2+HeaderSize, 24<<10)
+	}
+
+	// 4. Forward sequential ramp: exact 12 KiB -> 32 KiB -> 64 KiB -> 128 KiB -> 128 KiB,
+	//    then scattered jump resets back to exact 12 KiB.
+	base.resetCalls()
+	seqOff := int64(1 << 20)
+	for i := 0; i < 32; i++ {
+		readAndCheck(t, &win, seqOff+int64(i)*frameLen, frameLen)
+	}
+	wantForwardReqs := []int{
+		frameLen,
+		readAheadAdaptiveStep1Bytes,
+		readAheadAdaptiveStep2Bytes,
+		readAheadWindowSlotBytes,
+		readAheadWindowSlotBytes,
+	}
+	if len(base.calls) < len(wantForwardReqs) {
+		t.Fatalf("forward sequential calls=%+v, want at least %d", base.calls, len(wantForwardReqs))
+	}
+	for i, wantReq := range wantForwardReqs {
+		if base.calls[i].req != wantReq {
+			t.Fatalf("forward ramp call[%d] req=%d, want %d (all=%+v)", i, base.calls[i].req, wantReq, base.calls)
+		}
+	}
+	// Scattered jump after full 128 KiB ramp resets raBytes -> exact frameLen.
+	base.resetCalls()
+	readAndCheck(t, &win, 2<<20, frameLen)
+	if len(base.calls) != 1 || base.calls[0].req != frameLen {
+		t.Fatalf("post-ramp scattered jump calls=%+v, want 1 call of %d", base.calls, frameLen)
+	}
+
+	// 5. Reverse sequential ramp: exact 12 KiB -> 32 KiB -> 64 KiB -> 128 KiB.
+	base.resetCalls()
+	revStart := int64(3<<20) - frameLen
+	for i := 0; i < 32; i++ {
+		readAndCheck(t, &win, revStart-int64(i)*frameLen, frameLen)
+	}
+	wantReverseReqs := []int{
+		frameLen,
+		readAheadAdaptiveStep1Bytes,
+		readAheadAdaptiveStep2Bytes,
+		readAheadWindowSlotBytes,
+	}
+	if len(base.calls) < len(wantReverseReqs) {
+		t.Fatalf("reverse sequential calls=%+v, want at least %d", base.calls, len(wantReverseReqs))
+	}
+	for i, wantReq := range wantReverseReqs {
+		if base.calls[i].req != wantReq {
+			t.Fatalf("reverse ramp call[%d] req=%d, want %d (all=%+v)", i, base.calls[i].req, wantReq, base.calls)
+		}
+	}
+
+	// 6. simulateMissWindow parity without mutating window or issuing I/O.
+	var simWin ReadAheadWindow
+	simWin.EnableAdaptiveRamp()
+	base.resetCalls()
+	// Cold scattered simulate (no prior reads): exact reqLen.
+	if ws, we, ok := simWin.simulateMissWindow(fileID, base, 100, 12<<10); !ok || ws != 100 || we != 100+(12<<10) {
+		t.Fatalf("cold simulateMissWindow = (%d, %d, %v), want (100, %d, true)", ws, we, ok, 100+(12<<10))
+	}
+	// Cold header probe simulate: 16 KiB floor.
+	if ws, we, ok := simWin.simulateMissWindow(fileID, base, 100, HeaderSize); !ok || ws != 100 || we != 100+readAheadAdaptiveHeaderFloorBytes {
+		t.Fatalf("cold probe simulateMissWindow = (%d, %d, %v), want (100, %d, true)", ws, we, ok, 100+readAheadAdaptiveHeaderFloorBytes)
+	}
+	// Nil window simulate: eager 128 KiB.
+	var nilWin *ReadAheadWindow
+	if ws, we, ok := nilWin.simulateMissWindow(fileID, base, 100, 12<<10); !ok || ws != 100 || we != 100+readAheadWindowSlotBytes {
+		t.Fatalf("nil simulateMissWindow = (%d, %d, %v), want (100, %d, true)", ws, we, ok, 100+readAheadWindowSlotBytes)
+	}
+	if len(base.calls) != 0 {
+		t.Fatalf("simulateMissWindow issued %d ReadAt calls, want 0", len(base.calls))
+	}
+	// Populate cold slot with 12 KiB, then simulate adjacent next miss -> 32 KiB.
+	readAndCheck(t, &simWin, 4096, 12<<10)
+	base.resetCalls()
+	if ws, we, ok := simWin.simulateMissWindow(fileID, base, 4096+(12<<10), 12<<10); !ok || ws != 4096+(12<<10) || we != 4096+(12<<10)+readAheadAdaptiveStep1Bytes {
+		t.Fatalf("step-1 simulateMissWindow = (%d, %d, %v), want (%d, %d, true)", ws, we, ok, 4096+(12<<10), 4096+(12<<10)+readAheadAdaptiveStep1Bytes)
+	}
+	if len(base.calls) != 0 {
+		t.Fatalf("step-1 simulateMissWindow issued %d ReadAt calls, want 0", len(base.calls))
+	}
+
+	// 7. Reset / ReleaseBacking / InstallBacking clear adaptiveRamp back to false.
+	win.Reset()
+	base.resetCalls()
+	readAndCheck(t, &win, 0, frameLen)
+	if len(base.calls) != 1 || base.calls[0].req != readAheadWindowSlotBytes {
+		t.Fatalf("after Reset(), calls=%+v, want eager %d", base.calls, readAheadWindowSlotBytes)
+	}
+	win.EnableAdaptiveRamp()
+	backing := win.ReleaseBacking()
+	win.InstallBacking(backing)
+	base.resetCalls()
+	readAndCheck(t, &win, 256<<10, frameLen)
+	if len(base.calls) != 1 || base.calls[0].req != readAheadWindowSlotBytes {
+		t.Fatalf("after ReleaseBacking+InstallBacking(), calls=%+v, want eager %d", base.calls, readAheadWindowSlotBytes)
+	}
+}

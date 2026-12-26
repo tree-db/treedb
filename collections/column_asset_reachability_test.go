@@ -3,6 +3,7 @@ package collections
 import (
 	"context"
 	"errors"
+	"fmt"
 	"math"
 	"os"
 	"path/filepath"
@@ -1797,6 +1798,488 @@ func BenchmarkColumnAssetReachabilityPlanSummaryM15A(b *testing.B) {
 			plan.Segments.Unknown != 0 ||
 			plan.RewriteDebtBytes != 0 {
 			b.Fatalf("unexpected plan: complete=%t refs=%+v segments=%+v debt=%d", plan.Complete, plan.Refs, plan.Segments, plan.RewriteDebtBytes)
+		}
+	}
+}
+
+func TestColumnAssetMappedResourcePinMatchesRootSymlinkAndEdgeCases(t *testing.T) {
+	base := t.TempDir()
+	realRoot := filepath.Join(base, "db")
+	siblingRoot := filepath.Join(base, "db2")
+	outsideDir := filepath.Join(base, "outside")
+	segDir := filepath.Join(realRoot, "events", "column-assets", "segments")
+	siblingSegDir := filepath.Join(siblingRoot, "events", "column-assets", "segments")
+	for _, dir := range []string{segDir, siblingSegDir, outsideDir} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatalf("MkdirAll(%s): %v", dir, err)
+		}
+	}
+
+	realSeg := filepath.Join(segDir, columnAssetSegmentFileName(1))
+	siblingSeg := filepath.Join(siblingSegDir, columnAssetSegmentFileName(1))
+	outsideSeg := filepath.Join(outsideDir, columnAssetSegmentFileName(2))
+	for _, p := range []string{realSeg, siblingSeg, outsideSeg} {
+		if err := os.WriteFile(p, []byte("segment"), 0o600); err != nil {
+			t.Fatalf("WriteFile(%s): %v", p, err)
+		}
+	}
+
+	linkedRoot := filepath.Join(base, "db-link")
+	if err := os.Symlink(realRoot, linkedRoot); err != nil {
+		t.Skipf("symlink unavailable: %v", err)
+	}
+	linkedSegDir := filepath.Join(outsideDir, "linked-segments")
+	if err := os.Symlink(segDir, linkedSegDir); err != nil {
+		t.Fatalf("Symlink linkedSegDir: %v", err)
+	}
+	outsideLeafLinkInside := filepath.Join(outsideDir, "leaf-link-inside.tca")
+	if err := os.Symlink(realSeg, outsideLeafLinkInside); err != nil {
+		t.Fatalf("Symlink outsideLeafLinkInside: %v", err)
+	}
+	relTarget, err := filepath.Rel(outsideDir, realSeg)
+	if err != nil {
+		t.Fatalf("filepath.Rel: %v", err)
+	}
+	outsideRelLeafLinkInside := filepath.Join(outsideDir, "rel-leaf-link-inside.tca")
+	if err := os.Symlink(relTarget, outsideRelLeafLinkInside); err != nil {
+		t.Fatalf("Symlink outsideRelLeafLinkInside: %v", err)
+	}
+	outsideLeafLinkOutside := filepath.Join(outsideDir, "leaf-link-outside.tca")
+	if err := os.Symlink(outsideSeg, outsideLeafLinkOutside); err != nil {
+		t.Fatalf("Symlink outsideLeafLinkOutside: %v", err)
+	}
+	outsideBrokenLink := filepath.Join(outsideDir, "broken-link.tca")
+	if err := os.Symlink(filepath.Join(realRoot, "does-not-exist.tca"), outsideBrokenLink); err != nil {
+		t.Fatalf("Symlink outsideBrokenLink: %v", err)
+	}
+
+	missingRoot := filepath.Join(base, "missing-db")
+	missingPathInExistingDir := filepath.Join(outsideDir, "missing-seg.tca")
+	missingPathInMissingDir := filepath.Join(base, "missing-dir", "seg.tca")
+
+	cases := []struct {
+		name    string
+		rootDir string
+		pin     mappedresource.Pin
+		want    bool
+	}{
+		{
+			name:    "empty rootDir fast path with empty pin",
+			rootDir: "",
+			pin:     mappedresource.Pin{},
+			want:    true,
+		},
+		{
+			name:    "empty rootDir fast path with arbitrary pin",
+			rootDir: "",
+			pin:     mappedresource.Pin{Root: siblingRoot, Path: siblingSeg},
+			want:    true,
+		},
+		{
+			name:    "lexical exact root match",
+			rootDir: realRoot,
+			pin:     mappedresource.Pin{Root: realRoot, Path: realSeg},
+			want:    true,
+		},
+		{
+			name:    "lexical path within root without pin root",
+			rootDir: realRoot,
+			pin:     mappedresource.Pin{Path: realSeg},
+			want:    true,
+		},
+		{
+			name:    "symlinked rootDir matches real pin root",
+			rootDir: linkedRoot,
+			pin:     mappedresource.Pin{Root: realRoot},
+			want:    true,
+		},
+		{
+			name:    "symlinked rootDir matches real pin path",
+			rootDir: linkedRoot,
+			pin:     mappedresource.Pin{Root: outsideDir, Path: realSeg},
+			want:    true,
+		},
+		{
+			name:    "real rootDir matches symlinked pin root",
+			rootDir: realRoot,
+			pin:     mappedresource.Pin{Root: linkedRoot},
+			want:    true,
+		},
+		{
+			name:    "real rootDir matches pin under symlinked parent dir",
+			rootDir: realRoot,
+			pin:     mappedresource.Pin{Root: outsideDir, Path: filepath.Join(linkedSegDir, columnAssetSegmentFileName(1))},
+			want:    true,
+		},
+		{
+			name:    "symlinked leaf segment file outside root pointing inside root",
+			rootDir: realRoot,
+			pin:     mappedresource.Pin{Root: outsideDir, Path: outsideLeafLinkInside},
+			want:    true,
+		},
+		{
+			name:    "symlinked leaf segment file outside root pointing inside root with empty pin root",
+			rootDir: realRoot,
+			pin:     mappedresource.Pin{Path: outsideLeafLinkInside},
+			want:    true,
+		},
+		{
+			name:    "relative symlinked leaf segment file outside root pointing inside root",
+			rootDir: realRoot,
+			pin:     mappedresource.Pin{Root: outsideDir, Path: outsideRelLeafLinkInside},
+			want:    true,
+		},
+		{
+			name:    "symlinked rootDir matches symlinked leaf segment file pointing inside root",
+			rootDir: linkedRoot,
+			pin:     mappedresource.Pin{Root: outsideDir, Path: outsideLeafLinkInside},
+			want:    true,
+		},
+		{
+			name:    "sibling prefix collision root does not match",
+			rootDir: realRoot,
+			pin:     mappedresource.Pin{Root: siblingRoot, Path: siblingSeg},
+			want:    false,
+		},
+		{
+			name:    "sibling prefix collision path without root does not match",
+			rootDir: realRoot,
+			pin:     mappedresource.Pin{Path: siblingSeg},
+			want:    false,
+		},
+		{
+			name:    "symlinked leaf segment file pointing outside root does not match",
+			rootDir: realRoot,
+			pin:     mappedresource.Pin{Root: outsideDir, Path: outsideLeafLinkOutside},
+			want:    false,
+		},
+		{
+			name:    "broken symlink leaf segment file does not match",
+			rootDir: realRoot,
+			pin:     mappedresource.Pin{Root: outsideDir, Path: outsideBrokenLink},
+			want:    false,
+		},
+		{
+			name:    "nonexistent pin path in existing dir does not match",
+			rootDir: realRoot,
+			pin:     mappedresource.Pin{Root: outsideDir, Path: missingPathInExistingDir},
+			want:    false,
+		},
+		{
+			name:    "nonexistent pin path in nonexistent dir does not match",
+			rootDir: realRoot,
+			pin:     mappedresource.Pin{Root: missingRoot, Path: missingPathInMissingDir},
+			want:    false,
+		},
+		{
+			name:    "empty pin fields against non-empty root do not match",
+			rootDir: realRoot,
+			pin:     mappedresource.Pin{},
+			want:    false,
+		},
+		{
+			name:    "nonexistent rootDir still matches lexically equal pin root",
+			rootDir: missingRoot,
+			pin:     mappedresource.Pin{Root: missingRoot},
+			want:    true,
+		},
+		{
+			name:    "nonexistent rootDir still matches lexically nested pin path",
+			rootDir: missingRoot,
+			pin:     mappedresource.Pin{Path: filepath.Join(missingRoot, "segments", "segment-000001.tca")},
+			want:    true,
+		},
+		{
+			name:    "nonexistent rootDir rejects non-matching existing pin",
+			rootDir: missingRoot,
+			pin:     mappedresource.Pin{Root: realRoot, Path: realSeg},
+			want:    false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := columnAssetMappedResourcePinMatchesRoot(tc.pin, tc.rootDir); got != tc.want {
+				t.Fatalf("columnAssetMappedResourcePinMatchesRoot(%+v, %q) = %v, want %v", tc.pin, tc.rootDir, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestColumnAssetRootMatcherMemoizationInvariants(t *testing.T) {
+	base := t.TempDir()
+	realRoot := filepath.Join(base, "db")
+	otherRoot := filepath.Join(base, "db2")
+	realSegDir := filepath.Join(realRoot, "events", "column-assets", "segments")
+	otherSegDir := filepath.Join(otherRoot, "events", "column-assets", "segments")
+	for _, dir := range []string{realSegDir, otherSegDir} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatalf("MkdirAll(%s): %v", dir, err)
+		}
+	}
+	realSeg := filepath.Join(realSegDir, columnAssetSegmentFileName(1))
+	otherSeg1 := filepath.Join(otherSegDir, columnAssetSegmentFileName(1))
+	otherSeg2 := filepath.Join(otherSegDir, columnAssetSegmentFileName(2))
+	for _, p := range []string{realSeg, otherSeg1, otherSeg2} {
+		if err := os.WriteFile(p, []byte("seg"), 0o600); err != nil {
+			t.Fatalf("WriteFile(%s): %v", p, err)
+		}
+	}
+
+	// 1. Lexical matches must never trigger canonical root resolution or cache allocations.
+	mLex := newColumnAssetRootMatcher(realRoot)
+	if !mLex.matches(mappedresource.Pin{Root: realRoot, Path: realSeg}) {
+		t.Fatal("expected lexical root match")
+	}
+	if !mLex.matches(mappedresource.Pin{Path: realSeg}) {
+		t.Fatal("expected lexical path match")
+	}
+	if mLex.canonicalRootInit || len(mLex.dirCanonCache) != 0 || len(mLex.pathCanonCache) != 0 {
+		t.Fatalf("lexical match triggered canonical resolution: init=%v dirs=%d paths=%d", mLex.canonicalRootInit, len(mLex.dirCanonCache), len(mLex.pathCanonCache))
+	}
+
+	// 2. Nonexistent rootDir must lazily fail canonicalRoot once and never resolve pin roots/paths.
+	missingRoot := filepath.Join(base, "does-not-exist")
+	mMissing := newColumnAssetRootMatcher(missingRoot)
+	if !mMissing.matches(mappedresource.Pin{Root: missingRoot}) {
+		t.Fatal("expected lexical match on nonexistent rootDir")
+	}
+	if mMissing.canonicalRootInit {
+		t.Fatal("lexical match on nonexistent rootDir should not resolve canonicalRoot")
+	}
+	if mMissing.matches(mappedresource.Pin{Root: otherRoot, Path: otherSeg1}) {
+		t.Fatal("non-matching pin should not match nonexistent rootDir")
+	}
+	if !mMissing.canonicalRootInit || mMissing.canonicalRootOK {
+		t.Fatalf("expected canonicalRootInit=true canonicalRootOK=false, got init=%v ok=%v", mMissing.canonicalRootInit, mMissing.canonicalRootOK)
+	}
+	if len(mMissing.dirCanonCache) != 0 || len(mMissing.pathCanonCache) != 0 {
+		t.Fatalf("expected zero pin canonical resolutions when canonicalRootOK=false, got dirs=%d paths=%d", len(mMissing.dirCanonCache), len(mMissing.pathCanonCache))
+	}
+
+	// 3. Reused matcher memoizes unique dirs and unique segment paths across multi-section pins,
+	//    while still detecting symlinked leaf segment files pointing inside canonicalRoot.
+	mReuse := newColumnAssetRootMatcher(realRoot)
+	for i := 0; i < 16; i++ {
+		if mReuse.matches(mappedresource.Pin{Root: otherRoot, Path: otherSeg1}) {
+			t.Fatalf("iter %d: unexpected match for otherSeg1", i)
+		}
+		if mReuse.matches(mappedresource.Pin{Root: otherRoot, Path: otherSeg2}) {
+			t.Fatalf("iter %d: unexpected match for otherSeg2", i)
+		}
+	}
+	// Expect exactly 2 unique dirs (otherRoot + otherSegDir) and 2 unique paths (otherSeg1 + otherSeg2).
+	if gotDirs, gotPaths := len(mReuse.dirCanonCache), len(mReuse.pathCanonCache); gotDirs != 2 || gotPaths != 2 {
+		t.Fatalf("memoization cache sizes = (dirs=%d, paths=%d), want (2, 2)", gotDirs, gotPaths)
+	}
+
+	leafLinkInside := filepath.Join(otherSegDir, "leaf-link-to-real.tca")
+	if err := os.Symlink(realSeg, leafLinkInside); err != nil {
+		t.Skipf("symlink unavailable: %v", err)
+	}
+	if !mReuse.matches(mappedresource.Pin{Root: otherRoot, Path: leafLinkInside}) {
+		t.Fatal("reused matcher failed to match symlinked leaf segment file pointing inside canonicalRoot")
+	}
+	// Repeating the same symlinked leaf pin must hit pathCanonCache and stay true.
+	if !mReuse.matches(mappedresource.Pin{Root: otherRoot, Path: leafLinkInside}) {
+		t.Fatal("reused matcher failed on cached symlinked leaf segment file")
+	}
+}
+
+func TestColumnAssetReachabilityMappedResourcePinsWithLimit_SymlinkLeafAndMultiRoot(t *testing.T) {
+	const namespaceName = "events/column-assets"
+	base := t.TempDir()
+	realRoot := filepath.Join(base, "db")
+	siblingRoot := filepath.Join(base, "db2")
+	outsideDir := filepath.Join(base, "outside")
+
+	realNS, err := columnAssetManagerNamespaceForRoot(realRoot, namespaceName)
+	if err != nil {
+		t.Fatalf("real namespace: %v", err)
+	}
+	if err := ensureColumnAssetManagerNamespace(realNS); err != nil {
+		t.Fatalf("ensure real namespace: %v", err)
+	}
+	siblingNS, err := columnAssetManagerNamespaceForRoot(siblingRoot, namespaceName)
+	if err != nil {
+		t.Fatalf("sibling namespace: %v", err)
+	}
+	if err := ensureColumnAssetManagerNamespace(siblingNS); err != nil {
+		t.Fatalf("ensure sibling namespace: %v", err)
+	}
+	if err := os.MkdirAll(outsideDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll outsideDir: %v", err)
+	}
+
+	realSeg := filepath.Join(realNS.SegmentDir, columnAssetSegmentFileName(1))
+	siblingSeg := filepath.Join(siblingNS.SegmentDir, columnAssetSegmentFileName(1))
+	for _, p := range []string{realSeg, siblingSeg} {
+		if err := os.WriteFile(p, make([]byte, 256), 0o600); err != nil {
+			t.Fatalf("WriteFile(%s): %v", p, err)
+		}
+	}
+
+	linkedRoot := filepath.Join(base, "db-link")
+	if err := os.Symlink(realRoot, linkedRoot); err != nil {
+		t.Skipf("symlink unavailable: %v", err)
+	}
+	linkedNS, err := columnAssetManagerNamespaceForRoot(linkedRoot, namespaceName)
+	if err != nil {
+		t.Fatalf("linked namespace: %v", err)
+	}
+	outsideLeafLink := filepath.Join(outsideDir, "leaf-link-inside.tca")
+	if err := os.Symlink(realSeg, outsideLeafLink); err != nil {
+		t.Fatalf("Symlink outsideLeafLink: %v", err)
+	}
+
+	mgr := mappedresource.NewManager()
+	var handles []*mappedresource.Handle
+	t.Cleanup(func() {
+		for _, h := range handles {
+			_ = h.Release()
+		}
+	})
+
+	acquire := func(partID uint64, resRoot, resPath string) {
+		t.Helper()
+		ref := ColumnAssetRef{
+			Kind:       ColumnAssetKindTCS1TypedColumnPart,
+			Namespace:  namespaceName,
+			Generation: 1,
+			PartID:     partID,
+			FileID:     1,
+			Offset:     int64(partID) * 16,
+			Length:     16,
+			Checksum:   uint32(partID + 1),
+		}
+		scope := mappedresource.Scope{
+			Kind:       mappedresource.ScopeColumnPartReader,
+			ID:         fmt.Sprintf("symlink-multiroot-%d", partID),
+			Namespace:  namespaceName,
+			Collection: "events",
+			Generation: 1,
+		}
+		h, err := mgr.AcquireBytes(
+			mappedResourceKeyForColumnAssetRef(ref),
+			scope,
+			mappedresource.SourceMapped,
+			make([]byte, 16),
+			mappedresource.AcquireOptions{
+				Reason:       "symlink-multiroot-test",
+				ResourceRoot: resRoot,
+				ResourcePath: resPath,
+			},
+		)
+		if err != nil {
+			t.Fatalf("AcquireBytes(part=%d): %v", partID, err)
+		}
+		handles = append(handles, h)
+	}
+
+	// 3 matching pins for realRoot: lexical root, symlinked root, and symlinked leaf segment file.
+	acquire(1, realRoot, realSeg)
+	acquire(2, linkedRoot, filepath.Join(linkedNS.SegmentDir, columnAssetSegmentFileName(1)))
+	acquire(3, outsideDir, outsideLeafLink)
+	// Non-matching pins: sibling prefix collision + nonexistent path.
+	acquire(4, siblingRoot, siblingSeg)
+	acquire(5, siblingRoot, siblingSeg)
+	acquire(6, outsideDir, filepath.Join(outsideDir, "missing-seg.tca"))
+
+	refs, stats, err := columnAssetReachabilityMappedResourcePinsWithLimit(realRoot, namespaceName, 0)
+	if err != nil {
+		t.Fatalf("columnAssetReachabilityMappedResourcePinsWithLimit: %v", err)
+	}
+	if len(refs) != 3 || stats.ActiveHandles != 3 || stats.PinnedRefs != 3 || stats.UnconvertiblePins != 0 {
+		t.Fatalf("got refs=%d stats=%+v, want 3 matched pinned refs and 0 unconvertible", len(refs), stats)
+	}
+}
+
+func BenchmarkColumnAssetReachabilityMappedResourcePins_MultiRootFleet(b *testing.B) {
+	const (
+		numRoots            = 32
+		segmentsPerRoot     = 2
+		sectionsPerSegment  = 16
+		pinsPerRoot         = segmentsPerRoot * sectionsPerSegment
+		sectionPayloadBytes = 64
+		namespaceName       = "events/column-assets"
+	)
+
+	base := b.TempDir()
+	roots := make([]string, numRoots)
+	mgr := mappedresource.NewManager()
+	handles := make([]*mappedresource.Handle, 0, numRoots*pinsPerRoot)
+	b.Cleanup(func() {
+		for _, h := range handles {
+			_ = h.Release()
+		}
+	})
+
+	payload := make([]byte, sectionPayloadBytes)
+	for r := 0; r < numRoots; r++ {
+		rootDir := filepath.Join(base, fmt.Sprintf("repo-%02d", r), "column-assets")
+		roots[r] = rootDir
+		if err := os.MkdirAll(rootDir, 0o755); err != nil {
+			b.Fatalf("MkdirAll root %d: %v", r, err)
+		}
+		ns, err := columnAssetManagerNamespaceForRoot(rootDir, namespaceName)
+		if err != nil {
+			b.Fatalf("namespace root %d: %v", r, err)
+		}
+		if err := ensureColumnAssetManagerNamespace(ns); err != nil {
+			b.Fatalf("ensure namespace root %d: %v", r, err)
+		}
+		for f := 1; f <= segmentsPerRoot; f++ {
+			segPath := filepath.Join(ns.SegmentDir, columnAssetSegmentFileName(uint32(f)))
+			if err := os.WriteFile(segPath, payload, 0o600); err != nil {
+				b.Fatalf("WriteFile(%s): %v", segPath, err)
+			}
+			for s := 0; s < sectionsPerSegment; s++ {
+				partID := uint64(f*100 + s + 1)
+				ref := ColumnAssetRef{
+					Kind:       ColumnAssetKindTCS1TypedColumnPart,
+					Namespace:  namespaceName,
+					Generation: 1,
+					PartID:     partID,
+					FileID:     uint32(f),
+					Offset:     int64(s) * sectionPayloadBytes,
+					Length:     sectionPayloadBytes,
+					Checksum:   uint32(r*1000 + int(partID)),
+				}
+				scope := mappedresource.Scope{
+					Kind:       mappedresource.ScopeColumnPartReader,
+					ID:         fmt.Sprintf("fleet-r%02d-f%d-s%02d", r, f, s),
+					Namespace:  namespaceName,
+					Collection: "events",
+					Generation: 1,
+				}
+				h, err := mgr.AcquireBytes(
+					mappedResourceKeyForColumnAssetRef(ref),
+					scope,
+					mappedresource.SourceMapped,
+					payload,
+					mappedresource.AcquireOptions{
+						Reason:       "multi-root-fleet-bench",
+						ResourceRoot: rootDir,
+						ResourcePath: segPath,
+					},
+				)
+				if err != nil {
+					b.Fatalf("AcquireBytes(r=%d f=%d s=%d): %v", r, f, s, err)
+				}
+				handles = append(handles, h)
+			}
+		}
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		refs, stats, err := columnAssetReachabilityMappedResourcePinsWithLimit(roots[i%numRoots], namespaceName, 0)
+		if err != nil {
+			b.Fatal(err)
+		}
+		if len(refs) != pinsPerRoot || stats.ActiveHandles != pinsPerRoot || stats.PinnedRefs != pinsPerRoot || stats.UnconvertiblePins != 0 {
+			b.Fatalf("unexpected fleet pin match: refs=%d stats=%+v want %d", len(refs), stats, pinsPerRoot)
 		}
 	}
 }

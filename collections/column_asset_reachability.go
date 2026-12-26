@@ -624,9 +624,10 @@ func columnAssetReachabilityMappedResourcePinsWithLimit(rootDir, namespace strin
 	if len(pins) == 0 {
 		return nil, stats, nil
 	}
-	refs := make([]ColumnAssetRef, 0, len(pins))
+	matcher := newColumnAssetRootMatcher(rootDir)
+	var refs []ColumnAssetRef
 	for _, pin := range pins {
-		if !columnAssetMappedResourcePinMatchesNamespace(pin, namespace) || !columnAssetMappedResourcePinMatchesRoot(pin, rootDir) {
+		if !columnAssetMappedResourcePinMatchesNamespace(pin, namespace) || !matcher.matches(pin) {
 			continue
 		}
 		stats.ActiveHandles++
@@ -703,36 +704,131 @@ func columnAssetMappedResourcePinMatchesNamespace(pin mappedresource.Pin, namesp
 	return pin.Key.Namespace == namespace || pin.Scope.Namespace == namespace
 }
 
-func columnAssetMappedResourcePinMatchesRoot(pin mappedresource.Pin, rootDir string) bool {
+type columnAssetCanonicalPathResult struct {
+	path string
+	ok   bool
+}
+
+// columnAssetRootMatcher memoizes canonical root, directory, and segment path
+// resolution across all pins inspected by a single reachability pass.
+type columnAssetRootMatcher struct {
+	rootDir           string
+	root              string
+	canonicalRootInit bool
+	canonicalRoot     string
+	canonicalRootOK   bool
+	dirCanonCache     map[string]columnAssetCanonicalPathResult
+	pathCanonCache    map[string]columnAssetCanonicalPathResult
+}
+
+func newColumnAssetRootMatcher(rootDir string) columnAssetRootMatcher {
 	if rootDir == "" {
-		return true
+		return columnAssetRootMatcher{}
 	}
-	root := columnAssetPathForRootCompare(rootDir)
-	canonicalRoot, canonicalRootOK := columnAssetCanonicalPathForRootCompare(rootDir)
-	if pin.Root != "" {
-		pinRoot := columnAssetPathForRootCompare(pin.Root)
-		if pinRoot == root {
-			return true
+	return columnAssetRootMatcher{
+		rootDir: rootDir,
+		root:    columnAssetPathForRootCompare(rootDir),
+	}
+}
+
+func (m *columnAssetRootMatcher) ensureCanonicalRoot() (string, bool) {
+	if !m.canonicalRootInit {
+		m.canonicalRoot, m.canonicalRootOK = columnAssetCanonicalPathForRootCompare(m.root)
+		m.canonicalRootInit = true
+	}
+	return m.canonicalRoot, m.canonicalRootOK
+}
+
+func (m *columnAssetRootMatcher) canonicalDir(dir string) (string, bool) {
+	if dir == "" {
+		return "", false
+	}
+	if m.dirCanonCache != nil {
+		if res, ok := m.dirCanonCache[dir]; ok {
+			return res.path, res.ok
 		}
-		if canonicalRootOK {
-			if canonicalPinRoot, ok := columnAssetCanonicalPathForRootCompare(pin.Root); ok && canonicalPinRoot == canonicalRoot {
-				return true
+	}
+	canon, ok := columnAssetCanonicalPathForRootCompare(dir)
+	if m.dirCanonCache == nil {
+		m.dirCanonCache = make(map[string]columnAssetCanonicalPathResult)
+	}
+	m.dirCanonCache[dir] = columnAssetCanonicalPathResult{path: canon, ok: ok}
+	return canon, ok
+}
+
+func (m *columnAssetRootMatcher) canonicalPath(path string) (string, bool) {
+	if path == "" {
+		return "", false
+	}
+	if m.pathCanonCache != nil {
+		if res, ok := m.pathCanonCache[path]; ok {
+			return res.path, res.ok
+		}
+	}
+	var res columnAssetCanonicalPathResult
+	dir := filepath.Dir(path)
+	if dir == path {
+		canon, ok := m.canonicalDir(path)
+		res = columnAssetCanonicalPathResult{path: canon, ok: ok}
+	} else if canonDir, ok := m.canonicalDir(dir); ok {
+		joined := filepath.Join(canonDir, filepath.Base(path))
+		if fi, err := os.Lstat(joined); err == nil {
+			if fi.Mode()&os.ModeSymlink != 0 {
+				canon, ok := columnAssetCanonicalPathForRootCompare(path)
+				res = columnAssetCanonicalPathResult{path: canon, ok: ok}
+			} else {
+				res = columnAssetCanonicalPathResult{path: columnAssetPathForRootCompare(joined), ok: true}
 			}
 		}
 	}
-	if pin.Path == "" {
-		return false
+	if m.pathCanonCache == nil {
+		m.pathCanonCache = make(map[string]columnAssetCanonicalPathResult)
 	}
-	path := columnAssetPathForRootCompare(pin.Path)
-	if columnAssetPathWithinRootForCompare(path, root) {
+	m.pathCanonCache[path] = res
+	return res.path, res.ok
+}
+
+func (m *columnAssetRootMatcher) matches(pin mappedresource.Pin) bool {
+	if m.rootDir == "" {
 		return true
 	}
-	if canonicalRootOK {
-		if canonicalPath, ok := columnAssetCanonicalPathForRootCompare(pin.Path); ok && columnAssetPathWithinRootForCompare(canonicalPath, canonicalRoot) {
+	var pinRoot string
+	if pin.Root != "" {
+		pinRoot = columnAssetPathForRootCompare(pin.Root)
+		if pinRoot == m.root {
+			return true
+		}
+	}
+	var path string
+	if pin.Path != "" {
+		path = columnAssetPathForRootCompare(pin.Path)
+		if columnAssetPathWithinRootForCompare(path, m.root) {
+			return true
+		}
+	}
+	if pinRoot == "" && path == "" {
+		return false
+	}
+	canonicalRoot, canonicalRootOK := m.ensureCanonicalRoot()
+	if !canonicalRootOK {
+		return false
+	}
+	if pinRoot != "" {
+		if canonicalPinRoot, ok := m.canonicalDir(pinRoot); ok && canonicalPinRoot == canonicalRoot {
+			return true
+		}
+	}
+	if path != "" {
+		if canonicalPath, ok := m.canonicalPath(path); ok && columnAssetPathWithinRootForCompare(canonicalPath, canonicalRoot) {
 			return true
 		}
 	}
 	return false
+}
+
+func columnAssetMappedResourcePinMatchesRoot(pin mappedresource.Pin, rootDir string) bool {
+	matcher := newColumnAssetRootMatcher(rootDir)
+	return matcher.matches(pin)
 }
 
 func columnAssetPathForRootCompare(path string) string {
@@ -740,7 +836,7 @@ func columnAssetPathForRootCompare(path string) string {
 		return ""
 	}
 	if abs, err := filepath.Abs(path); err == nil {
-		path = abs
+		return abs
 	}
 	return filepath.Clean(path)
 }
@@ -763,6 +859,13 @@ func columnAssetPathWithinRootForCompare(path, root string) bool {
 	}
 	if path == root {
 		return true
+	}
+	if os.PathSeparator == '/' && filepath.IsAbs(path) && filepath.IsAbs(root) &&
+		filepath.Clean(path) == path && filepath.Clean(root) == root {
+		if root == "/" {
+			return true
+		}
+		return len(path) > len(root) && strings.HasPrefix(path, root) && path[len(root)] == '/'
 	}
 	rel, err := filepath.Rel(root, path)
 	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) || filepath.IsAbs(rel) {

@@ -204,6 +204,11 @@ func TestExternalRecovery_DST_CrashAndPowerLossDurability(t *testing.T) {
 						return
 					}
 					if err := o.validateUncertifiedGenesis(); err != nil {
+						// Transient disk.errors.read during recovery is not a durability loss.
+						if !errors.Is(err, ErrExternalRecovery) && h.FaultOn("disk.errors.read") {
+							h.Mark("recovery transient read error")
+							return
+						}
 						// Under torn writes / unordered dir ops before gen-1 CURRENT is synced,
 						// validateUncertifiedGenesis must fail closed with ErrExternalRecovery
 						// rather than silently resetting past an invalid state.

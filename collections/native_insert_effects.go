@@ -47,10 +47,18 @@ func extractNativeInsertEffectsAndText(name string, incarnation uint64, plan *di
 }
 
 func extractNativeInsertEffectsAndTextPtr(name string, incarnation uint64, plan *directBufferedInsertPlan, primary []memtable.COWMutation, admit func(uint64) error, text []nativeJSONDomainChange, meta *CollectionMeta) ([]nativeJSONDomainChange, []txnhistory.Effect, error) {
-	return extractNativeInsertEffectsAndTextPtrWithScratch(name, incarnation, plan, primary, admit, text, meta, nil)
+	return extractNativeInsertEffectsAndTextPtrWithScratchAndTxn(name, incarnation, plan, primary, admit, text, meta, nil, nil)
+}
+
+func extractNativeInsertEffectsAndTextPtrWithTxn(name string, incarnation uint64, plan *directBufferedInsertPlan, primary []memtable.COWMutation, admit func(uint64) error, text []nativeJSONDomainChange, meta *CollectionMeta, txn *NativeJSONTxn) ([]nativeJSONDomainChange, []txnhistory.Effect, error) {
+	return extractNativeInsertEffectsAndTextPtrWithScratchAndTxn(name, incarnation, plan, primary, admit, text, meta, nil, txn)
 }
 
 func extractNativeInsertEffectsAndTextPtrWithScratch(name string, incarnation uint64, plan *directBufferedInsertPlan, primary []memtable.COWMutation, admit func(uint64) error, text []nativeJSONDomainChange, meta *CollectionMeta, scratch *nativeBulkPreimageScratch) ([]nativeJSONDomainChange, []txnhistory.Effect, error) {
+	return extractNativeInsertEffectsAndTextPtrWithScratchAndTxn(name, incarnation, plan, primary, admit, text, meta, scratch, nil)
+}
+
+func extractNativeInsertEffectsAndTextPtrWithScratchAndTxn(name string, incarnation uint64, plan *directBufferedInsertPlan, primary []memtable.COWMutation, admit func(uint64) error, text []nativeJSONDomainChange, meta *CollectionMeta, scratch *nativeBulkPreimageScratch, txn *NativeJSONTxn) ([]nativeJSONDomainChange, []txnhistory.Effect, error) {
 	if plan == nil || len(plan.rootNames) != len(plan.policies) || len(primary) != len(plan.primaryEntries) || admit == nil {
 		return nil, nil, backenddb.ErrNativeSemanticUnsupported
 	}
@@ -146,12 +154,16 @@ func extractNativeInsertEffectsAndTextPtrWithScratch(name string, incarnation ui
 	if preCollapse {
 		if scratch != nil {
 			effects = scratch.allocEffects(effectAllocCount, true)
+		} else if txn != nil {
+			effects = txn.allocBatchEffects(effectAllocCount)[:0]
 		} else {
 			effects = make([]txnhistory.Effect, 0, effectAllocCount)
 		}
 	} else {
 		if scratch != nil {
 			effects = scratch.allocEffects(totalEffects, false)
+		} else if txn != nil {
+			effects = txn.allocBatchEffects(totalEffects)
 		} else {
 			effects = make([]txnhistory.Effect, totalEffects)
 		}

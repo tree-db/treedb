@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sync"
 	"testing"
 
@@ -781,14 +782,23 @@ func TestLeafFrameValuePtrSummary_W15E1_ReadAtFallbackAllocsLargeAndEncryptedPar
 		}
 
 		if !raceEnabled {
+			var probe [HeaderSize + FrameHeaderSize]byte
+			rawReadAtAllocs := testing.AllocsPerRun(100, func() {
+				if _, readErr := f.File.ReadAt(probe[:], 0); readErr != nil {
+					t.Fatalf("probe ReadAt: %v", readErr)
+				}
+			})
+			if runtime.GOOS != "windows" && rawReadAtAllocs != 0 {
+				t.Fatalf("expected 0 stdlib ReadAt allocs on %s, got %.2f", runtime.GOOS, rawReadAtAllocs)
+			}
 			allocs := testing.AllocsPerRun(100, func() {
 				ok, readErr := f.ReadLeafFrameValuePtrSummary(framePtrs[0], true, &summary)
 				if readErr != nil || !ok {
 					t.Fatalf("ReadLeafFrameValuePtrSummary: ok=%v err=%v", ok, readErr)
 				}
 			})
-			if allocs != 0 {
-				t.Fatalf("ReadLeafFrameValuePtrSummary ReadAt fallback (trailerLen=%d) allocs=%.2f want 0", trailerLen, allocs)
+			if allocs > 3*rawReadAtAllocs {
+				t.Fatalf("ReadLeafFrameValuePtrSummary ReadAt fallback (trailerLen=%d) allocs=%.2f want <= %.2f (3*rawReadAt=%.2f)", trailerLen, allocs, 3*rawReadAtAllocs, rawReadAtAllocs)
 			}
 		}
 	})

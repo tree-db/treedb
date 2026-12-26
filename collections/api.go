@@ -23747,7 +23747,7 @@ func (c *Collection) validateUpdateBatchPlanRootDescriptors(plan *updateBatchPla
 	if plan == nil {
 		return nil
 	}
-	if plan.catalog != nil && len(plan.catalog.rootOverlays) != 0 && collectionMetaUsesIndexedOverlayRoots(plan.catalog.meta) {
+	if plan.catalog != nil && (len(plan.catalog.rootOverlays) != 0 || collectionMetaUsesIndexedOverlayRoots(plan.catalog.meta)) {
 		return c.validateRootOverlayDescriptorSystemDeltaForMeta(plan.meta, plan.baseCommitSeq, plan.baseSystemRoot, plan.rootNames, plan.baseRootIDs, plan.catalog.rootOverlays)
 	}
 	return c.validateRootDescriptorSystemDeltaForMeta(plan.meta, plan.baseCommitSeq, plan.baseSystemRoot, plan.rootNames, plan.baseRootIDs)
@@ -25769,15 +25769,18 @@ func (c *Collection) stageDirectPrimaryOverlayLocked(domain *collectionWriteDoma
 	domain.primaryOverlay.addEntries(direct.primaryEntries)
 	retainDirectBufferedDocumentArenaLocked(domain, plan)
 
+	wasEmpty := domain.count == 0
 	domain.loaded = true
 	domain.meta = plan.meta
-	domain.catalog = plan.catalog
-	domain.baseCommitSeq = plan.baseCommitSeq
-	domain.baseSystemRoot = plan.baseSystemRoot
-	domain.publishCatalogCacheLocked()
-	if plan.catalog != nil {
-		domain.primaryRoot = plan.catalog.rootID(direct.primaryRootName)
+	if wasEmpty {
+		domain.catalog = plan.catalog
+		domain.baseCommitSeq = plan.baseCommitSeq
+		domain.baseSystemRoot = plan.baseSystemRoot
+		if plan.catalog != nil {
+			domain.primaryRoot = plan.catalog.rootID(direct.primaryRootName)
+		}
 	}
+	domain.publishCatalogCacheLocked()
 	domain.setBufferedCountLocked(domain.count + modifiedCount)
 	domain.bufferedBytes = saturatingAddNonNegativeInt64(domain.bufferedBytes, direct.stagedBytes)
 	domain.mutableCount = saturatingAddNonNegativeInt(domain.mutableCount, modifiedCount)
@@ -25840,15 +25843,18 @@ func (c *Collection) stageDirectNoIndexTableUpdateLocked(domain *collectionWrite
 	if len(direct.primaryEntries) > 0 {
 		domain.hasNoIndexTableWrites.Store(true)
 	}
+	wasEmpty := domain.count == 0
 	domain.loaded = true
 	domain.meta = plan.meta
-	domain.catalog = plan.catalog
-	domain.baseCommitSeq = plan.baseCommitSeq
-	domain.baseSystemRoot = plan.baseSystemRoot
-	domain.publishCatalogCacheLocked()
-	if plan.catalog != nil {
-		domain.primaryRoot = plan.catalog.rootID(collectionPrimaryRootName(plan.meta.Name))
+	if wasEmpty {
+		domain.catalog = plan.catalog
+		domain.baseCommitSeq = plan.baseCommitSeq
+		domain.baseSystemRoot = plan.baseSystemRoot
+		if plan.catalog != nil {
+			domain.primaryRoot = plan.catalog.rootID(collectionPrimaryRootName(plan.meta.Name))
+		}
 	}
+	domain.publishCatalogCacheLocked()
 	domain.setBufferedCountLocked(saturatingAddNonNegativeInt(domain.count, newEntries))
 	domain.bufferedBytes = saturatingAddNonNegativeInt64(domain.bufferedBytes, stagedByteDelta)
 	domain.mutableCount = saturatingAddNonNegativeInt(domain.mutableCount, modifiedCount)
@@ -25955,94 +25961,82 @@ func (c *Collection) bufferDirectUpdateBatchPlanLocked(plan *updateBatchPlan) (b
 		domain.mu.Unlock()
 	}()
 
-	phaseStart := updateBatchStatsNow(detailedStats)
-	if domain.count != 0 {
-		canReadBuffered := updateBatchCanReadBufferedDomainLocked(domain, plan.meta, plan.baseSystemRoot)
-		if !canReadBuffered {
-			plan.stats.BufferStageValidation += updateBatchStatsSince(detailedStats, phaseStart)
-			return false, ErrConcurrentMutation
+	validatePlanLocked := func() error {
+		phaseStart := updateBatchStatsNow(detailedStats)
+		if domain.count != 0 {
+			canReadBuffered := updateBatchCanReadBufferedDomainLocked(domain, plan.meta, plan.baseSystemRoot)
+			if !canReadBuffered {
+				plan.stats.BufferStageValidation += updateBatchStatsSince(detailedStats, phaseStart)
+				return ErrConcurrentMutation
+			}
+			currentBufferedPlan := plan.bufferedBase && plan.bufferedReadGeneration == domain.writeGeneration
+			if len(direct.templateEntries) > 0 && !currentBufferedPlan {
+				// Template-v1 IDs are collection-global; stale direct plans can reuse
+				// an ID even when their primary document writes do not conflict.
+				plan.stats.BufferStageValidation += updateBatchStatsSince(detailedStats, phaseStart)
+				return ErrConcurrentMutation
+			}
+			if !currentBufferedPlan && domain.directUpdatePlanHasPrimaryWriteConflictLocked(plan) {
+				plan.stats.BufferStageValidation += updateBatchStatsSince(detailedStats, phaseStart)
+				return ErrConcurrentMutation
+			}
 		}
-		currentBufferedPlan := plan.bufferedBase && plan.bufferedReadGeneration == domain.writeGeneration
-		if len(direct.templateEntries) > 0 && !currentBufferedPlan {
-			// Template-v1 IDs are collection-global; stale direct plans can reuse
-			// an ID even when their primary document writes do not conflict.
+		if err := c.validateUpdateBatchPlanRootDescriptors(plan); err != nil {
 			plan.stats.BufferStageValidation += updateBatchStatsSince(detailedStats, phaseStart)
-			return false, ErrConcurrentMutation
+			return err
 		}
-		if !currentBufferedPlan && domain.directUpdatePlanHasPrimaryWriteConflictLocked(plan) {
-			plan.stats.BufferStageValidation += updateBatchStatsSince(detailedStats, phaseStart)
-			return false, ErrConcurrentMutation
-		}
-	}
-	if err := c.validateUpdateBatchPlanRootDescriptors(plan); err != nil {
 		plan.stats.BufferStageValidation += updateBatchStatsSince(detailedStats, phaseStart)
+
+		phaseStart = updateBatchStatsNow(detailedStats)
+		for _, rootName := range plan.rootNames {
+			baseRoot, ok := plan.baseRootIDs[rootName]
+			if !ok {
+				plan.stats.BufferStageRootScan += updateBatchStatsSince(detailedStats, phaseStart)
+				return fmt.Errorf("collections: UpdateBatch collection %q direct plan missing base root for %q", plan.meta.Name, rootName)
+			}
+			if hasPendingRootRunsForRootLocked(domain, rootName) {
+				if pendingBaseRoot, ok := pendingIndexedRootBaseIDLocked(domain, rootName); ok && pendingBaseRoot != baseRoot {
+					plan.stats.BufferStageRootScan += updateBatchStatsSince(detailedStats, phaseStart)
+					return errBufferedRootBaseMismatch(plan.meta.Name, rootName)
+				}
+			}
+		}
+		plan.stats.BufferStageRootScan += updateBatchStatsSince(detailedStats, phaseStart)
+		return nil
+	}
+	if err := validatePlanLocked(); err != nil {
 		return false, err
 	}
-	plan.stats.BufferStageValidation += updateBatchStatsSince(detailedStats, phaseStart)
 
-	phaseStart = updateBatchStatsNow(detailedStats)
-	for _, rootName := range plan.rootNames {
-		baseRoot, ok := plan.baseRootIDs[rootName]
-		if !ok {
-			plan.stats.BufferStageRootScan += updateBatchStatsSince(detailedStats, phaseStart)
-			return false, fmt.Errorf("collections: UpdateBatch collection %q direct plan missing base root for %q", plan.meta.Name, rootName)
+	phaseStart := updateBatchStatsNow(detailedStats)
+	computeAutoFlush := func() (bool, bool) {
+		addedRuns := estimateAccumulatedRootRunsForNamesLocked(domain, plan.rootNames)
+		autoFlush := false
+		if !primaryOnlyDirectUpdate {
+			autoFlush = shouldFlushBufferedIndexedWritesAfterAdding(domain, plan.meta.Options, modifiedCount, direct.stagedBytes, addedRuns)
 		}
-		if hasPendingRootRunsForRootLocked(domain, rootName) {
-			if pendingBaseRoot, ok := pendingIndexedRootBaseIDLocked(domain, rootName); ok && pendingBaseRoot != baseRoot {
-				plan.stats.BufferStageRootScan += updateBatchStatsSince(detailedStats, phaseStart)
-				return false, errBufferedRootBaseMismatch(plan.meta.Name, rootName)
+		syncFreeze := false
+		if !primaryOnlyDirectUpdate && collectionMetaHasSecondaryUniqueIndex(plan.meta) && bufferedIndexedAutoFlushEnabled(plan.meta.Options) {
+			for i := range plan.rootNames {
+				if _, ok := updateBatchPlanUniqueSecondaryIndex(plan, i); ok {
+					syncFreeze = true
+					autoFlush = true
+					break
+				}
 			}
 		}
+		return autoFlush, syncFreeze
 	}
-	plan.stats.BufferStageRootScan += updateBatchStatsSince(detailedStats, phaseStart)
-
-	phaseStart = updateBatchStatsNow(detailedStats)
-	if domain.count == 0 && plan.catalog != nil {
-		c.initializeWriteDomainFromCatalogLocked(domain, plan.catalog, plan.baseCommitSeq, plan.baseSystemRoot)
-	}
-	if domain.rootPolicies == nil {
-		domain.rootPolicies = make(map[string]backenddb.OrderedRootStoragePolicy, len(plan.rootNames))
-	}
-	if domain.rootBaseIDs == nil {
-		domain.rootBaseIDs = make(map[string]uint64, len(plan.rootNames))
-	}
-	if domain.rootRuns == nil {
-		domain.rootRuns = make(map[string][]memtable.Table, len(plan.rootNames))
-	}
-	addedRootRuns := estimateAccumulatedRootRunsForNamesLocked(domain, plan.rootNames)
-	shouldAutoFlushAfterAdding := false
-	if !primaryOnlyDirectUpdate {
-		shouldAutoFlushAfterAdding = shouldFlushBufferedIndexedWritesAfterAdding(domain, plan.meta.Options, modifiedCount, direct.stagedBytes, addedRootRuns)
-	}
-	requiresPreAppendFreeze := false
-	if !primaryOnlyDirectUpdate && collectionMetaHasSecondaryUniqueIndex(plan.meta) && bufferedIndexedAutoFlushEnabled(plan.meta.Options) {
-		for i := range plan.rootNames {
-			if _, ok := updateBatchPlanUniqueSecondaryIndex(plan, i); ok {
-				requiresPreAppendFreeze = true
-				shouldAutoFlushAfterAdding = true
-				break
-			}
-		}
-	}
-	if shouldAutoFlushAfterAdding && requiresPreAppendFreeze {
-		freezeStart := updateBatchStatsNow(detailedStats)
-		freezeMutableIndexedRunMapsLocked(domain)
-		plan.stats.BufferStageFreeze += updateBatchStatsSince(detailedStats, freezeStart)
-	}
+	var shouldAutoFlushAfterAdding bool
+	var requiresPreAppendFreeze bool
 	var preAppendFreezeTables []memtable.Table
-	if shouldAutoFlushAfterAdding && !requiresPreAppendFreeze {
-		preAppendFreezeTables = detachMutableIndexedRunTablesLocked(domain)
-	}
 	var checkpoint bufferedIndexedCheckpoint
-	collectionMetaCheckpoint := c.currentMeta()
-	rollbackOnError := shouldAutoFlushAfterAdding
-	if shouldAutoFlushAfterAdding {
-		checkpoint = checkpointBufferedIndexedDomain(domain)
-	}
-	rollbackGeneration := checkpoint.writeGeneration
-	freezePreAppendTables := func() {
+	var collectionMetaCheckpoint CollectionMeta
+	rollbackOnError := false
+	var rollbackGeneration uint64
+	freezePreAppendTables := func() time.Duration {
 		if len(preAppendFreezeTables) == 0 {
-			return
+			return 0
 		}
 		freezeDuration, lockReleased, relockWait := freezeIndexedRunTablesOutsideLock(domain, preAppendFreezeTables)
 		if lockReleased > 0 {
@@ -26054,8 +26048,54 @@ func (c *Collection) bufferDirectUpdateBatchPlanLocked(plan *updateBatchPlan) (b
 		plan.stats.BufferStageLockWait += updateBatchStatsDuration(detailedStats, relockWait)
 		plan.stats.BufferStageFreeze += updateBatchStatsDuration(detailedStats, freezeDuration)
 		preAppendFreezeTables = nil
+		return lockReleased
 	}
-	defer freezePreAppendTables()
+	defer func() {
+		_ = freezePreAppendTables()
+	}()
+	for {
+		shouldAutoFlushAfterAdding, requiresPreAppendFreeze = computeAutoFlush()
+		if domain.count == 0 || !shouldAutoFlushAfterAdding || requiresPreAppendFreeze {
+			break
+		}
+		preAppendFreezeTables = detachMutableIndexedRunTablesLocked(domain)
+		if len(preAppendFreezeTables) == 0 {
+			break
+		}
+		if lockReleased := freezePreAppendTables(); lockReleased > 0 {
+			plan.stats.BufferStageDomainPrepare += updateBatchStatsSince(detailedStats, phaseStart)
+			if err := validatePlanLocked(); err != nil {
+				return false, err
+			}
+			phaseStart = updateBatchStatsNow(detailedStats)
+			continue
+		}
+		break
+	}
+	wasEmpty := domain.count == 0
+	if wasEmpty && plan.catalog != nil {
+		c.initializeWriteDomainFromCatalogLocked(domain, plan.catalog, plan.baseCommitSeq, plan.baseSystemRoot)
+	}
+	if domain.rootPolicies == nil {
+		domain.rootPolicies = make(map[string]backenddb.OrderedRootStoragePolicy, len(plan.rootNames))
+	}
+	if domain.rootBaseIDs == nil {
+		domain.rootBaseIDs = make(map[string]uint64, len(plan.rootNames))
+	}
+	if domain.rootRuns == nil {
+		domain.rootRuns = make(map[string][]memtable.Table, len(plan.rootNames))
+	}
+	if shouldAutoFlushAfterAdding && requiresPreAppendFreeze {
+		freezeStart := updateBatchStatsNow(detailedStats)
+		freezeMutableIndexedRunMapsLocked(domain)
+		plan.stats.BufferStageFreeze += updateBatchStatsSince(detailedStats, freezeStart)
+	}
+	collectionMetaCheckpoint = c.currentMeta()
+	rollbackOnError = shouldAutoFlushAfterAdding
+	if shouldAutoFlushAfterAdding {
+		checkpoint = checkpointBufferedIndexedDomain(domain)
+	}
+	rollbackGeneration = checkpoint.writeGeneration
 	plan.stats.BufferStageDomainPrepare += updateBatchStatsSince(detailedStats, phaseStart)
 
 	overlayWouldFlush := false
@@ -26178,17 +26218,23 @@ func (c *Collection) bufferDirectUpdateBatchPlanLocked(plan *updateBatchPlan) (b
 	}
 	plan.stats.BufferStageRootAppend += updateBatchStatsSince(detailedStats, phaseStart)
 	retainDirectBufferedDocumentArenaLocked(domain, plan)
-	stagePrimaryDocumentCacheEntriesLocked(domain, plan.meta, plan.baseSystemRoot, direct.primaryEntries)
+	cacheSystemRoot := plan.baseSystemRoot
+	if !wasEmpty {
+		cacheSystemRoot = domain.baseSystemRoot
+	}
+	stagePrimaryDocumentCacheEntriesLocked(domain, plan.meta, cacheSystemRoot, direct.primaryEntries)
 
 	domain.loaded = true
 	domain.meta = plan.meta
-	domain.catalog = plan.catalog
-	domain.baseCommitSeq = plan.baseCommitSeq
-	domain.baseSystemRoot = plan.baseSystemRoot
-	domain.publishCatalogCacheLocked()
-	if plan.catalog != nil {
-		domain.primaryRoot = plan.catalog.rootID(collectionPrimaryRootName(plan.meta.Name))
+	if wasEmpty {
+		domain.catalog = plan.catalog
+		domain.baseCommitSeq = plan.baseCommitSeq
+		domain.baseSystemRoot = plan.baseSystemRoot
+		if plan.catalog != nil {
+			domain.primaryRoot = plan.catalog.rootID(collectionPrimaryRootName(plan.meta.Name))
+		}
 	}
+	domain.publishCatalogCacheLocked()
 	domain.setBufferedCountLocked(domain.count + modifiedCount)
 	domain.bufferedBytes = saturatingAddNonNegativeInt64(domain.bufferedBytes, direct.stagedBytes)
 	domain.mutableCount = saturatingAddNonNegativeInt(domain.mutableCount, modifiedCount)
@@ -26223,7 +26269,7 @@ func (c *Collection) bufferDirectUpdateBatchPlanLocked(plan *updateBatchPlan) (b
 		return false, err
 	}
 	if !primaryOnlyDirectUpdate && shouldFlushBufferedIndexedWrites(domain, plan.meta.Options) {
-		freezePreAppendTables()
+		_ = freezePreAppendTables()
 		flushDuration, lockReleased, relockWait, err := c.flushBufferedIndexedAfterThresholdLocked(domain, plan.meta.Options)
 		if lockReleased > 0 {
 			lockReleasedDuringHold += lockReleased
@@ -26373,7 +26419,8 @@ func (c *Collection) bufferUpdateBatchPlanLocked(plan *updateBatchPlan) (bool, e
 	}
 	plan.stats.BufferStageRootScan += updateBatchStatsSince(detailedStats, phaseStart)
 	phaseStart = updateBatchStatsNow(detailedStats)
-	if domain.count == 0 && plan.catalog != nil {
+	wasEmpty := domain.count == 0
+	if wasEmpty && plan.catalog != nil {
 		c.initializeWriteDomainFromCatalogLocked(domain, plan.catalog, plan.baseCommitSeq, plan.baseSystemRoot)
 	}
 	if domain.rootPolicies == nil {
@@ -26489,13 +26536,15 @@ func (c *Collection) bufferUpdateBatchPlanLocked(plan *updateBatchPlan) (bool, e
 	plan.deltaTables = nil
 	domain.loaded = true
 	domain.meta = plan.meta
-	domain.catalog = plan.catalog
-	domain.baseCommitSeq = plan.baseCommitSeq
-	domain.baseSystemRoot = plan.baseSystemRoot
-	domain.publishCatalogCacheLocked()
-	if plan.catalog != nil {
-		domain.primaryRoot = plan.catalog.rootID(primaryRootName)
+	if wasEmpty {
+		domain.catalog = plan.catalog
+		domain.baseCommitSeq = plan.baseCommitSeq
+		domain.baseSystemRoot = plan.baseSystemRoot
+		if plan.catalog != nil {
+			domain.primaryRoot = plan.catalog.rootID(primaryRootName)
+		}
 	}
+	domain.publishCatalogCacheLocked()
 	domain.setBufferedCountLocked(domain.count + modifiedCount)
 	domain.bufferedBytes = saturatingAddNonNegativeInt64(domain.bufferedBytes, stagedBytes)
 	domain.mutableCount = saturatingAddNonNegativeInt(domain.mutableCount, modifiedCount)

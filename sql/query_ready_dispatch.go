@@ -9,12 +9,14 @@ import (
 	"io"
 	"math"
 	"reflect"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
+	"unsafe"
 
 	"treedb.dev/collections"
 	"treedb.dev/query"
@@ -342,9 +344,9 @@ type stmtCatalogContext struct {
 	conn       *sqlConn
 	prevLookup func(string) (string, bool)
 	lookup     func(string) (string, bool)
-	lazyReady  atomic.Bool
-	lazyOnce   sync.Once
 	lazyFn     func(string) (string, bool)
+	lazyOnce   sync.Once
+	lazyReady  atomic.Bool
 }
 
 func (c *stmtCatalogContext) lookupParam(key string) (string, bool) {
@@ -353,7 +355,11 @@ func (c *stmtCatalogContext) lookupParam(key string) (string, bool) {
 
 func (c *stmtCatalogContext) getLazyLookup() func(string) (string, bool) {
 	c.lazyOnce.Do(func() {
-		c.lazyFn = c.lookupParam
+		if c.conn != nil {
+			c.lazyFn = c.conn.cachedStmtLookupForPrev(c.prevLookup)
+		} else {
+			c.lazyFn = c.lookupParam
+		}
 		c.lazyReady.Store(true)
 	})
 	return c.lazyFn
@@ -390,6 +396,12 @@ type stmtPrevCacheEntry struct {
 	wrapped *stmtCatalogContext
 }
 
+type stmtPrevBoundLookupEntry struct {
+	prev    func(string) (string, bool)
+	prevPtr unsafe.Pointer
+	bound   func(string) (string, bool)
+}
+
 type sessionLookupCtx struct {
 	context.Context
 	lookup func(string) (string, bool)
@@ -414,6 +426,7 @@ type connSessionSettingsCache struct {
 	bgStmtCtx           atomic.Pointer[stmtCatalogContext]
 	lastStmtNoPrev      [stmtPrevCacheSlots]stmtPrevCacheEntry
 	lastStmtPrev        [stmtPrevCacheSlots]stmtPrevCacheEntry
+	lastPrevBound       [stmtPrevCacheSlots]stmtPrevBoundLookupEntry
 	cachedMaxMemVal     int64
 	cachedMaxMemStr     string
 	cachedTxTableLoader extendedTableLoader
@@ -496,6 +509,7 @@ func (c *sqlConn) clearSessionSettingsCache() {
 	cache.defaultStmtLookup = nil
 	cache.lastStmtNoPrev = [stmtPrevCacheSlots]stmtPrevCacheEntry{}
 	cache.lastStmtPrev = [stmtPrevCacheSlots]stmtPrevCacheEntry{}
+	cache.lastPrevBound = [stmtPrevCacheSlots]stmtPrevBoundLookupEntry{}
 	cache.cachedMaxMemVal = 0
 	cache.cachedMaxMemStr = ""
 	cache.cachedTxTableLoader = nil
@@ -646,6 +660,54 @@ func (c *sqlConn) ensureDefaultStmtLookupLocked() (func(string) (string, bool), 
 		cache.bgStmtCtx.Store(bg)
 	}
 	return cache.defaultStmtLookup, bg
+}
+
+func (c *sqlConn) bindStmtLookupForPrev(prev func(string) (string, bool)) func(string) (string, bool) {
+	return func(key string) (string, bool) {
+		return c.lookupConnStatementParam(prev, key)
+	}
+}
+
+// cachedStmtLookupForPrev returns a connection-bound lookup closure for prev,
+// reusing up to stmtPrevCacheSlots closures per connection. Keeping prev alive
+// in the cache slot guarantees its funcval pointer remains unique while cached.
+func (c *sqlConn) cachedStmtLookupForPrev(prev func(string) (string, bool)) func(string) (string, bool) {
+	if c == nil {
+		return nil
+	}
+	if prev == nil {
+		cache := &c.sessionSettingsCache
+		cache.mu.Lock()
+		fn, _ := c.ensureDefaultStmtLookupLocked()
+		cache.mu.Unlock()
+		return fn
+	}
+	prevCopy := prev
+	prevPtr := *(*unsafe.Pointer)(unsafe.Pointer(&prevCopy))
+	cache := &c.sessionSettingsCache
+	cache.mu.Lock()
+	for i := 0; i < stmtPrevCacheSlots; i++ {
+		if cache.lastPrevBound[i].prevPtr == prevPtr && cache.lastPrevBound[i].bound != nil {
+			hit := cache.lastPrevBound[i]
+			if i > 0 {
+				copy(cache.lastPrevBound[1:i+1], cache.lastPrevBound[0:i])
+				cache.lastPrevBound[0] = hit
+			}
+			cache.mu.Unlock()
+			runtime.KeepAlive(prev)
+			return hit.bound
+		}
+	}
+	bound := c.bindStmtLookupForPrev(prev)
+	copy(cache.lastPrevBound[1:], cache.lastPrevBound[:stmtPrevCacheSlots-1])
+	cache.lastPrevBound[0] = stmtPrevBoundLookupEntry{
+		prev:    prev,
+		prevPtr: prevPtr,
+		bound:   bound,
+	}
+	cache.mu.Unlock()
+	runtime.KeepAlive(prev)
+	return bound
 }
 
 // lookupConnStatementParam fuses the per-statement lookup precedence stack

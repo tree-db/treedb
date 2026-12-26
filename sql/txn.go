@@ -4775,17 +4775,16 @@ func execUpdateInTx(
 	}
 	// Precompute all patched documents before staging any mutation so a
 	// mid-statement error never leaves earlier rows partially updated.
-	type pendingTxUpdate struct {
-		id          []byte
-		newID       []byte
-		original    []byte
-		replacement []byte
-		prevRawJSON []byte
-		hadPrevRaw  bool
-		newRawJSON  []byte
-		changed     bool
+	var (
+		pendingPtr *[]pendingTxUpdate
+		pending    []pendingTxUpdate
+	)
+	if len(ids) > 0 {
+		pendingPtr, pending = acquirePendingTxUpdates(len(ids))
+		defer func() {
+			releasePendingTxUpdates(pendingPtr, pending)
+		}()
 	}
-	pending := make([]pendingTxUpdate, 0, len(ids))
 	needOriginal := hasConstraints || touchesPK || len(ids) > 1
 	usePatchSlab := format == collections.DocumentFormatTemplateV1 && col != nil && len(ids) > 2
 	origSlab := newPooledSQLPatchDocSlab(len(ids))
@@ -5161,6 +5160,58 @@ func patchDocBytesForTxWithMat(
 	mat *collections.StoredDocumentJSONMaterializer,
 ) ([]byte, []byte, bool, error) {
 	return patchDocBytesForTxWithMatProj(col, format, current, stagedRawJSON, hasStagedRawJSON, ops, mat, nil, nil)
+}
+
+type pendingTxUpdate struct {
+	id          []byte
+	newID       []byte
+	original    []byte
+	replacement []byte
+	prevRawJSON []byte
+	hadPrevRaw  bool
+	newRawJSON  []byte
+	changed     bool
+}
+
+const pendingTxUpdatePoolMaxCap = 4096
+
+var pendingTxUpdatePool = sync.Pool{
+	New: func() any {
+		s := make([]pendingTxUpdate, 0, 8)
+		return &s
+	},
+}
+
+func acquirePendingTxUpdates(minCap int) (*[]pendingTxUpdate, []pendingTxUpdate) {
+	if minCap > pendingTxUpdatePoolMaxCap {
+		return nil, make([]pendingTxUpdate, 0, minCap)
+	}
+	sp := pendingTxUpdatePool.Get().(*[]pendingTxUpdate)
+	s := *sp
+	if cap(s) < minCap {
+		s = make([]pendingTxUpdate, 0, minCap)
+		*sp = s
+	} else {
+		s = s[:0]
+		*sp = s
+	}
+	return sp, s
+}
+
+func releasePendingTxUpdates(sp *[]pendingTxUpdate, s []pendingTxUpdate) {
+	clear(s)
+	if sp == nil {
+		return
+	}
+	if old := *sp; len(old) > 0 {
+		clear(old)
+	}
+	if cap(s) <= pendingTxUpdatePoolMaxCap {
+		*sp = s[:0]
+		pendingTxUpdatePool.Put(sp)
+		return
+	}
+	*sp = nil
 }
 
 var templateV1PatchSlicePool = sync.Pool{
@@ -7412,6 +7463,133 @@ func selectHasSessionDomainCastCtx(ctx context.Context, sel *SelectStmt) bool {
 	return selectHasSessionDomainCast(SessionParamLookupFromContext(ctx), sel)
 }
 
+func exprMayUseSessionLookup(e Expr) bool {
+	if e == nil {
+		return false
+	}
+	switch n := e.(type) {
+	case *IdentExpr, *LiteralExpr, *ParamExpr:
+		return false
+	case *BinaryExpr:
+		return exprMayUseSessionLookup(n.Left) || exprMayUseSessionLookup(n.Right)
+	case *UnaryExpr:
+		return exprMayUseSessionLookup(n.Child)
+	case *BetweenExpr:
+		return exprMayUseSessionLookup(n.Child) || exprMayUseSessionLookup(n.Low) || exprMayUseSessionLookup(n.High)
+	case *InExpr:
+		if exprMayUseSessionLookup(n.Child) {
+			return true
+		}
+		for _, a := range n.List {
+			if exprMayUseSessionLookup(a) {
+				return true
+			}
+		}
+		return false
+	case *LikeExpr:
+		return exprMayUseSessionLookup(n.Child) || exprMayUseSessionLookup(n.Pattern)
+	case *JSONPathExpr:
+		return exprMayUseSessionLookup(n.Target)
+	case *ArrayExpr:
+		for _, a := range n.Elements {
+			if exprMayUseSessionLookup(a) {
+				return true
+			}
+		}
+		return false
+	case *SubscriptExpr:
+		return exprMayUseSessionLookup(n.Target) || exprMayUseSessionLookup(n.Index)
+	case *CaseExpr:
+		if exprMayUseSessionLookup(n.Operand) || exprMayUseSessionLookup(n.Else) {
+			return true
+		}
+		for _, w := range n.Whens {
+			if exprMayUseSessionLookup(w.Cond) || exprMayUseSessionLookup(w.Result) {
+				return true
+			}
+		}
+		return false
+	default:
+		// Conservatively treat CastExpr, FuncExpr, subqueries, windows, and
+		// any future AST node as potentially needing sessionLookup.
+		return true
+	}
+}
+
+func selectMayUseSessionLookup(sel *SelectStmt) bool {
+	if sel == nil {
+		return false
+	}
+	for _, it := range sel.Select {
+		if exprMayUseSessionLookup(it.Expr) {
+			return true
+		}
+	}
+	if exprMayUseSessionLookup(sel.Where) || exprMayUseSessionLookup(sel.Having) {
+		return true
+	}
+	for _, g := range sel.GroupBy {
+		if exprMayUseSessionLookup(g) {
+			return true
+		}
+	}
+	for _, o := range sel.OrderBy {
+		if exprMayUseSessionLookup(o.Expr) {
+			return true
+		}
+	}
+	return false
+}
+
+type selectStagedRow struct {
+	row       query.Row
+	orderVals []query.Value
+	rawStart  int
+	rawEnd    int
+	hasRawDoc bool
+}
+
+const selectStagedRowPoolMaxCap = 4096
+
+var selectStagedRowPool = sync.Pool{
+	New: func() any {
+		s := make([]selectStagedRow, 0, 16)
+		return &s
+	},
+}
+
+func acquireSelectStagedRows(minCap int) (*[]selectStagedRow, []selectStagedRow) {
+	if minCap > selectStagedRowPoolMaxCap {
+		return nil, make([]selectStagedRow, 0, minCap)
+	}
+	sp := selectStagedRowPool.Get().(*[]selectStagedRow)
+	s := *sp
+	if cap(s) < minCap {
+		s = make([]selectStagedRow, 0, minCap)
+		*sp = s
+	} else {
+		s = s[:0]
+		*sp = s
+	}
+	return sp, s
+}
+
+func releaseSelectStagedRows(sp *[]selectStagedRow, s []selectStagedRow) {
+	clear(s)
+	if sp == nil {
+		return
+	}
+	if old := *sp; len(old) > 0 {
+		clear(old)
+	}
+	if cap(s) <= selectStagedRowPoolMaxCap {
+		*sp = s[:0]
+		selectStagedRowPool.Put(sp)
+		return
+	}
+	*sp = nil
+}
+
 type txPointSelectScratch struct {
 	doc   []byte
 	pkBuf [16]byte
@@ -8073,11 +8251,16 @@ func executeSelectInTxCoreWithMeta(
 		}
 	}
 
+	var sessionLookup func(string) (string, bool)
+	needsSession := selectNeedsSession(sel)
+	if needsSession || selectMayUseSessionLookup(sel) {
+		sessionLookup = SessionParamLookupFromContext(ctx)
+	}
 	sc := txSelectCompilerPool.Get().(*selectCompiler)
 	*sc = selectCompiler{
 		col:           col,
 		databaseName:  DatabaseNameFromContext(ctx),
-		sessionLookup: SessionParamLookupFromContext(ctx),
+		sessionLookup: sessionLookup,
 		meta:          txMeta,
 		stmt:          sel,
 		params:        params,
@@ -8087,7 +8270,7 @@ func executeSelectInTxCoreWithMeta(
 	}
 	// DML predicates use this executor directly. Only provide catalog
 	// access when evaluation can occur outside the transaction scan lock.
-	sessionEval := selectNeedsSession(sel) || selectHasSessionDomainCast(sc.sessionLookup, sel)
+	sessionEval := needsSession || selectHasSessionDomainCast(sc.sessionLookup, sel)
 	if sessionEval {
 		sc.catalogCtx = ctx
 	}
@@ -8431,14 +8614,6 @@ func executeSelectInTxCoreWithMeta(
 		}, orderVals, true, nil
 	}
 
-	type stagedRow struct {
-		row       query.Row
-		orderVals []query.Value
-		rawStart  int
-		rawEnd    int
-		hasRawDoc bool
-	}
-
 	const (
 		lockedReadArenaMaxRows  = 8192
 		lockedReadArenaMaxBytes = 16 << 20
@@ -8504,7 +8679,7 @@ func executeSelectInTxCoreWithMeta(
 		rawDocCaptured++
 		return start, len(rawDocArena), true
 	}
-	recordStagedLockedReadDoc := func(sr stagedRow) {
+	recordStagedLockedReadDoc := func(sr selectStagedRow) {
 		if rawDocArenaDropped || !sr.hasRawDoc || lockMode != collections.RowLockModeUpdate {
 			return
 		}
@@ -8600,7 +8775,10 @@ func executeSelectInTxCoreWithMeta(
 
 	// Point-ID-set fast path: WHERE _id IN (...) or WHERE <pk_col> IN (...)
 	// (O(|IN|) tx.GetInto lookups, zero full-table tx.Scan).
-	var staged []stagedRow
+	var (
+		stagedPtr *[]selectStagedRow
+		staged    []selectStagedRow
+	)
 	var scanned int64
 	maxScan := math.MaxInt
 	if opts.MaxScanDocs > 0 && opts.MaxScanDocs < int64(maxScan) {
@@ -8612,6 +8790,7 @@ func executeSelectInTxCoreWithMeta(
 	var truncated bool
 	var pkInBufPtr *[]byte
 	defer func() {
+		releaseSelectStagedRows(stagedPtr, staged)
 		if pkInBufPtr != nil {
 			pkPointDocPool.Put(pkInBufPtr)
 		}
@@ -8639,7 +8818,7 @@ func executeSelectInTxCoreWithMeta(
 			stagedCap = stopAfter
 		}
 		pkInBufPtr = pkPointDocPool.Get().(*[]byte)
-		staged = make([]stagedRow, 0, stagedCap)
+		stagedPtr, staged = acquireSelectStagedRows(stagedCap)
 		for i, id := range pointIDs {
 			if i&255 == 0 {
 				if err := ctx.Err(); err != nil {
@@ -8681,7 +8860,7 @@ func executeSelectInTxCoreWithMeta(
 			}
 			dropRawDocArenaIfOverBudget()
 			rawStart, rawEnd, hasRawDoc := appendRawDocForLockCache(rawDoc)
-			staged = append(staged, stagedRow{row: row, orderVals: orderVals, rawStart: rawStart, rawEnd: rawEnd, hasRawDoc: hasRawDoc})
+			staged = append(staged, selectStagedRow{row: row, orderVals: orderVals, rawStart: rawStart, rawEnd: rawEnd, hasRawDoc: hasRawDoc})
 			if stopAfter > 0 && len(staged) >= stopAfter {
 				stoppedEarly = true
 				break
@@ -8689,6 +8868,7 @@ func executeSelectInTxCoreWithMeta(
 		}
 	} else {
 		// General scan path via tx.Scan (snapshot + staged RYOW merge).
+		stagedPtr, staged = acquireSelectStagedRows(0)
 		if !plan.Distinct && len(plan.OrderBy) == 0 && plan.Limit > 0 && !lockSkipLocked {
 			off := plan.Offset
 			if off < 0 {
@@ -8724,7 +8904,7 @@ func executeSelectInTxCoreWithMeta(
 			}
 			dropRawDocArenaIfOverBudget()
 			rawStart, rawEnd, hasRawDoc := appendRawDocForLockCache(rec.Document)
-			staged = append(staged, stagedRow{row: row, orderVals: orderVals, rawStart: rawStart, rawEnd: rawEnd, hasRawDoc: hasRawDoc})
+			staged = append(staged, selectStagedRow{row: row, orderVals: orderVals, rawStart: rawStart, rawEnd: rawEnd, hasRawDoc: hasRawDoc})
 			if stopAfter > 0 && len(staged) >= stopAfter {
 				stoppedEarly = true
 				return false, nil
@@ -8767,7 +8947,7 @@ func executeSelectInTxCoreWithMeta(
 		}
 	}
 
-	applyDistinct := func(rows []stagedRow) []stagedRow {
+	applyDistinct := func(rows []selectStagedRow) []selectStagedRow {
 		if !plan.Distinct || len(rows) <= 1 {
 			return rows
 		}
@@ -8787,10 +8967,13 @@ func executeSelectInTxCoreWithMeta(
 				deduped = append(deduped, sr)
 			}
 		}
+		if len(deduped) < len(rows) {
+			clear(rows[len(deduped):])
+		}
 		return deduped
 	}
 
-	applyOrderBy := func(rows []stagedRow) {
+	applyOrderBy := func(rows []selectStagedRow) {
 		if len(plan.OrderBy) == 0 || len(rows) <= 1 {
 			return
 		}
@@ -8950,10 +9133,13 @@ func executeSelectInTxCoreWithMeta(
 				mode    collections.RowLockMode
 				hadLock bool
 			}
-			surviving := make([]stagedRow, 0, len(staged))
+			survivingPtr, surviving := acquireSelectStagedRows(len(staged))
+			defer func() {
+				releaseSelectStagedRows(survivingPtr, surviving)
+			}()
 			lockMeta := make(map[string]rowLockPrev, len(staged))
 			anyRefreshed := false
-			lockBatch := func(candidates []stagedRow) error {
+			lockBatch := func(candidates []selectStagedRow) error {
 				for _, sr := range candidates {
 					prevMode, hadLock := tx.RowLockInfo(sel.From.Name, sr.row.ID)
 					acquired, refreshedDoc, refreshedExists, refreshed, err := tx.LockKeyForReadCommittedRefresh(ctx, sel.From.Name, sr.row.ID, lockMode, lockNoWait, lockSkipLocked)
@@ -9043,9 +9229,21 @@ func executeSelectInTxCoreWithMeta(
 			// contended scans still satisfy LIMIT when later rows match.
 			if stopAfter > 0 && stoppedEarly && len(surviving) < start+plan.Limit {
 				lastID := append([]byte(nil), staged[len(staged)-1].row.ID...)
+				var (
+					refillPtr *[]selectStagedRow
+					refill    []selectStagedRow
+				)
+				defer func() {
+					releaseSelectStagedRows(refillPtr, refill)
+				}()
 				for len(surviving) < start+plan.Limit {
 					need := (start + plan.Limit) - len(surviving)
-					var refill []stagedRow
+					if refillPtr == nil {
+						refillPtr, refill = acquireSelectStagedRows(need)
+					} else {
+						clear(refill)
+						refill = refill[:0]
+					}
 					refillStoppedEarly := false
 					refillVisit := func(rec collections.DocumentRecord) (bool, error) {
 						if bytes.Compare(rec.ID, lastID) <= 0 {
@@ -9078,7 +9276,7 @@ func executeSelectInTxCoreWithMeta(
 						}
 						dropRawDocArenaIfOverBudget()
 						rawStart, rawEnd, hasRawDoc := appendRawDocForLockCache(rec.Document)
-						refill = append(refill, stagedRow{row: row, orderVals: orderVals, rawStart: rawStart, rawEnd: rawEnd, hasRawDoc: hasRawDoc})
+						refill = append(refill, selectStagedRow{row: row, orderVals: orderVals, rawStart: rawStart, rawEnd: rawEnd, hasRawDoc: hasRawDoc})
 						if len(refill) >= need {
 							refillStoppedEarly = true
 							return false, nil
@@ -9189,12 +9387,12 @@ func executeSelectInTxCoreWithMeta(
 		if start > len(staged) {
 			start = len(staged)
 		}
-		staged = staged[start:]
-		if plan.Limit > 0 && len(staged) > plan.Limit {
-			staged = staged[:plan.Limit]
+		outSlice := staged[start:]
+		if plan.Limit > 0 && len(outSlice) > plan.Limit {
+			outSlice = outSlice[:plan.Limit]
 		}
-		outRows = make([]query.Row, len(staged))
-		for i, sr := range staged {
+		outRows = make([]query.Row, len(outSlice))
+		for i, sr := range outSlice {
 			outRows[i] = sr.row
 		}
 	}

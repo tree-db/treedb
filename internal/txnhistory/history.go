@@ -2834,6 +2834,13 @@ func (j *History) pointWrittenAfter(start uint64, namespace Namespace, key strin
 	return false
 }
 
+func unsafeStringView(b []byte) string {
+	if len(b) == 0 {
+		return ""
+	}
+	return unsafe.String(unsafe.SliceData(b), len(b))
+}
+
 func (j *History) PointChanged(start uint64, key []byte) bool {
 	return j.PointChangedIn(start, Namespace{}, key)
 }
@@ -2844,13 +2851,18 @@ func (j *History) PointChangedIn(start uint64, namespace Namespace, key []byte) 
 	if start < j.floor || (namespace == (Namespace{}) && j.barrierSeq > start) {
 		return true
 	}
-	if j.pointWrittenAfter(start, namespace, string(key)) {
+	keyView := unsafeStringView(key)
+	if j.pointWrittenAfter(start, namespace, keyView) {
 		return true
 	}
-	return j.pointCoveredByRange(start, namespace, key)
+	return j.pointCoveredByRangeStr(start, namespace, keyView)
 }
 
 func (j *History) pointCoveredByRange(start uint64, namespace Namespace, key []byte) bool {
+	return j.pointCoveredByRangeStr(start, namespace, unsafeStringView(key))
+}
+
+func (j *History) pointCoveredByRangeStr(start uint64, namespace Namespace, key string) bool {
 	if j.rangeSeq <= start {
 		return false
 	}
@@ -2859,7 +2871,7 @@ func (j *History) pointCoveredByRange(start uint64, namespace Namespace, key []b
 		pointsEnd, end := j.chunkBounds(k)
 		for r := pointsEnd; r < end; r++ {
 			e := &j.records[(j.head+r)&mask]
-			if e.namespace == namespace && (e.barrier || e.rangeEffect && string(key) >= e.key && (!e.endBounded || string(key) < e.end)) {
+			if e.namespace == namespace && (e.barrier || e.rangeEffect && key >= e.key && (!e.endBounded || key < e.end)) {
 				return true
 			}
 		}
@@ -2880,6 +2892,8 @@ func (j *History) RangeChangedIn(start uint64, namespace Namespace, lo, hi []byt
 	if batch.IsDeleteRangeNoop(lo, hi) {
 		return false
 	}
+	loView := unsafeStringView(lo)
+	hiView := unsafeStringView(hi)
 	mask := len(j.records) - 1
 	nsBit := uint8(1) << namespace.Kind
 	for k := j.firstNewer(start); k < j.count; {
@@ -2901,13 +2915,13 @@ func (j *History) RangeChangedIn(start uint64, namespace Namespace, lo, hi []byt
 						lower, upper := 0, len(pts)
 						for lower < upper {
 							mid := lower + (upper-lower)/2
-							if pb.keyAt(pts[mid]) < string(lo) {
+							if pb.keyAt(pts[mid]) < loView {
 								lower = mid + 1
 							} else {
 								upper = mid
 							}
 						}
-						if lower < len(pts) && (hi == nil || pb.keyAt(pts[lower]) < string(hi)) {
+						if lower < len(pts) && (hi == nil || pb.keyAt(pts[lower]) < hiView) {
 							return true
 						}
 					}
@@ -2918,7 +2932,7 @@ func (j *History) RangeChangedIn(start uint64, namespace Namespace, lo, hi []byt
 						mid := lower + (upper-lower)/2
 						e := &effs[mid]
 						c := compareNamespace(e.namespace, namespace)
-						if c < 0 || c == 0 && e.key < string(lo) {
+						if c < 0 || c == 0 && e.key < loView {
 							lower = mid + 1
 						} else {
 							upper = mid
@@ -2926,7 +2940,7 @@ func (j *History) RangeChangedIn(start uint64, namespace Namespace, lo, hi []byt
 					}
 					if lower < len(effs) {
 						e := &effs[lower]
-						if e.namespace == namespace && (hi == nil || e.key < string(hi)) {
+						if e.namespace == namespace && (hi == nil || e.key < hiView) {
 							return true
 						}
 					}
@@ -2941,7 +2955,7 @@ func (j *History) RangeChangedIn(start uint64, namespace Namespace, lo, hi []byt
 						mid := lower + (upper-lower)/2
 						e := &j.records[(j.head+mid)&mask]
 						c := compareNamespace(e.namespace, namespace)
-						if c < 0 || c == 0 && ch.compactKeyAt(e) < string(lo) {
+						if c < 0 || c == 0 && ch.compactKeyAt(e) < loView {
 							lower = mid + 1
 						} else {
 							upper = mid
@@ -2949,7 +2963,7 @@ func (j *History) RangeChangedIn(start uint64, namespace Namespace, lo, hi []byt
 					}
 					if lower < pointsEnd {
 						e := &j.records[(j.head+lower)&mask]
-						if e.namespace == namespace && (hi == nil || ch.compactKeyAt(e) < string(hi)) {
+						if e.namespace == namespace && (hi == nil || ch.compactKeyAt(e) < hiView) {
 							return true
 						}
 					}
@@ -2958,7 +2972,7 @@ func (j *History) RangeChangedIn(start uint64, namespace Namespace, lo, hi []byt
 						mid := lower + (upper-lower)/2
 						e := &j.records[(j.head+mid)&mask]
 						c := compareNamespace(e.namespace, namespace)
-						if c < 0 || c == 0 && e.key < string(lo) {
+						if c < 0 || c == 0 && e.key < loView {
 							lower = mid + 1
 						} else {
 							upper = mid
@@ -2966,7 +2980,7 @@ func (j *History) RangeChangedIn(start uint64, namespace Namespace, lo, hi []byt
 					}
 					if lower < pointsEnd {
 						e := &j.records[(j.head+lower)&mask]
-						if e.namespace == namespace && (hi == nil || e.key < string(hi)) {
+						if e.namespace == namespace && (hi == nil || e.key < hiView) {
 							return true
 						}
 					}
@@ -2978,7 +2992,7 @@ func (j *History) RangeChangedIn(start uint64, namespace Namespace, lo, hi []byt
 				mid := lower + (upper-lower)/2
 				e := &j.records[(j.head+mid)&mask]
 				c := compareNamespace(e.namespace, namespace)
-				if c < 0 || c == 0 && e.key < string(lo) {
+				if c < 0 || c == 0 && e.key < loView {
 					lower = mid + 1
 				} else {
 					upper = mid
@@ -2986,14 +3000,14 @@ func (j *History) RangeChangedIn(start uint64, namespace Namespace, lo, hi []byt
 			}
 			if lower < pointsEnd {
 				e := &j.records[(j.head+lower)&mask]
-				if e.namespace == namespace && (hi == nil || e.key < string(hi)) {
+				if e.namespace == namespace && (hi == nil || e.key < hiView) {
 					return true
 				}
 			}
 		}
 		for r := pointsEnd; r < end; r++ {
 			e := &j.records[(j.head+r)&mask]
-			if e.namespace == namespace && (e.barrier || e.rangeEffect && (hi == nil || e.key < string(hi)) && (!e.endBounded || string(lo) < e.end)) {
+			if e.namespace == namespace && (e.barrier || e.rangeEffect && (hi == nil || e.key < hiView) && (!e.endBounded || loView < e.end)) {
 				return true
 			}
 		}

@@ -2092,15 +2092,46 @@ func runAndClearCleanups(cleanups *[]func()) {
 	if cleanups == nil || len(*cleanups) == 0 {
 		return
 	}
+	*cleanups = runAndClearCleanupsSlice(*cleanups)
+}
+
+func runAndClearCleanupsSlice(cleanups []func()) []func() {
+	if len(cleanups) == 0 {
+		return cleanups
+	}
 	var localBuf [4]func()
 	var toRun []func()
-	if len(*cleanups) <= len(localBuf) {
-		toRun = append(localBuf[:0], (*cleanups)...)
+	if len(cleanups) <= len(localBuf) {
+		toRun = append(localBuf[:0], cleanups...)
 	} else {
-		toRun = slices.Clone(*cleanups)
+		toRun = slices.Clone(cleanups)
 	}
-	clear(*cleanups)
-	*cleanups = (*cleanups)[:0]
+	clear(cleanups)
+	cleanups = cleanups[:0]
+	for _, fn := range toRun {
+		if fn != nil {
+			fn()
+		}
+	}
+	return cleanups
+}
+
+// runCleanupsFinal runs and clears *cleanups without writing the slice backing
+// pointer back into *cleanups, keeping stack-backed cleanup buffers non-escaping.
+func runCleanupsFinal(cleanups *[]func()) {
+	if cleanups == nil || len(*cleanups) == 0 {
+		return
+	}
+	var localBuf [4]func()
+	var toRun []func()
+	s := *cleanups
+	if len(s) <= len(localBuf) {
+		toRun = append(localBuf[:0], s...)
+	} else {
+		toRun = slices.Clone(s)
+	}
+	clear(s)
+	*cleanups = nil
 	for _, fn := range toRun {
 		if fn != nil {
 			fn()
@@ -2143,7 +2174,7 @@ func cloneTxnDocumentBytes(doc []byte) []byte {
 }
 
 const (
-	txnDocCloneSlabInlineBytes    = 512
+	txnDocCloneSlabInlineBytes    = 2048
 	txnDocCloneSlabMaxItem        = 4 << 10
 	txnDocCloneSlabMaxChunk       = 64 << 10
 	txnRowLockKeyInlineBytes      = 128
@@ -2906,19 +2937,20 @@ func (tx *Transaction) retainColsLocked(keep func(name string, st *txnCollection
 	tx.colInlineCount = writeIdx
 }
 
-func (tx *Transaction) clearColsAndDrainLocked(cleanups *[]func(), closeErr *error) {
+func (tx *Transaction) clearColsAndDrainLocked(cleanups []func()) ([]func(), error) {
+	var closeErr error
 	if tx.collections != nil {
 		for name, st := range tx.collections {
-			*cleanups = st.drainAndClearRebaseBatchesLocked(*cleanups)
+			cleanups = st.drainAndClearRebaseBatchesLocked(cleanups)
 			if st.view != nil {
-				*closeErr = errors.Join(*closeErr, st.view.releasePooled())
+				closeErr = errors.Join(closeErr, st.view.releasePooled())
 				st.view = nil
 			}
 			delete(tx.collections, name)
 			putTxnCollectionState(st)
 		}
 		tx.collections = nil
-		return
+		return cleanups, closeErr
 	}
 	for i := uint8(0); i < tx.colInlineCount; i++ {
 		st := tx.colInline[i]
@@ -2926,14 +2958,15 @@ func (tx *Transaction) clearColsAndDrainLocked(cleanups *[]func(), closeErr *err
 		if st == nil {
 			continue
 		}
-		*cleanups = st.drainAndClearRebaseBatchesLocked(*cleanups)
+		cleanups = st.drainAndClearRebaseBatchesLocked(cleanups)
 		if st.view != nil {
-			*closeErr = errors.Join(*closeErr, st.view.releasePooled())
+			closeErr = errors.Join(closeErr, st.view.releasePooled())
 			st.view = nil
 		}
 		putTxnCollectionState(st)
 	}
 	tx.colInlineCount = 0
+	return cleanups, closeErr
 }
 
 // Internal test helpers for inspecting collection state and installing commit hooks.
@@ -6910,10 +6943,17 @@ func cloneTxnRebaseBatches(src []*txnRebaseBatchHandle) []*txnRebaseBatchHandle 
 }
 
 func (tx *Transaction) drainPendingRebaseBatchCleanupsLocked(dst []func()) []func() {
-	tx.forEachColLocked(func(_ string, st *txnCollectionState) bool {
-		dst = st.drainRebaseBatchCleanupsLocked(dst)
-		return true
-	})
+	if tx.collections != nil {
+		for _, st := range tx.collections {
+			dst = st.drainRebaseBatchCleanupsLocked(dst)
+		}
+		return dst
+	}
+	for i := uint8(0); i < tx.colInlineCount; i++ {
+		if st := tx.colInline[i]; st != nil {
+			dst = st.drainRebaseBatchCleanupsLocked(dst)
+		}
+	}
 	return dst
 }
 
@@ -7469,6 +7509,93 @@ func (tx *Transaction) ReleaseSavepoint(name string) error {
 	return nil
 }
 
+// txnCommitGuards tracks commitWithCommandWALIntent lock and nativePrep
+// ownership on the caller's stack without escaping closures. Paired with an
+// outer `defer runCleanupsFinal(&pendingCleanups)`, teardown preserves the
+// exact LIFO panic-safety release order:
+// unlockCommitMu -> releaseNativePrep -> unlockTxMu -> runCleanupsFinal.
+type txnCommitGuards struct {
+	tx               *Transaction
+	manager          *CollectionManager
+	cs               *txnCommitShardTable
+	nativePrep       *txnNativeCommitPrep
+	prepRebaseSetSeq uint64
+	txMuLocked       bool
+	commitMuLocked   bool
+	commitMuRead     bool
+	hasRebases       bool
+}
+
+func (g *txnCommitGuards) unlockTxMu() {
+	if g.txMuLocked {
+		g.txMuLocked = false
+		g.tx.mu.Unlock()
+	}
+}
+
+func (g *txnCommitGuards) unlockCommitMu() {
+	if g.commitMuLocked {
+		g.commitMuLocked = false
+		if g.commitMuRead {
+			g.commitMuRead = false
+			g.manager.txnCommitMu.RUnlock()
+		} else {
+			g.cs.commitSerialized.Store(false)
+			g.manager.txnCommitMu.Unlock()
+		}
+	}
+}
+
+func (g *txnCommitGuards) releaseNativePrep() {
+	if g.nativePrep != nil {
+		releaseNativeCommitPrep(g.nativePrep)
+		g.nativePrep = nil
+	}
+}
+
+func (g *txnCommitGuards) syncCommitMuFromPrep(prep *txnNativeCommitPrep) {
+	if g != nil && prep != nil && prep.hookCommitMuUnlocked {
+		g.commitMuLocked = false
+		g.commitMuRead = false
+	}
+}
+
+func (g *txnCommitGuards) teardown() {
+	g.unlockCommitMu()
+	g.releaseNativePrep()
+	g.unlockTxMu()
+}
+
+func (g *txnCommitGuards) reconcileAfterTxUnlock(ctx context.Context, pendingCleanups []func()) ([]func(), error) {
+	// tx.mu was released across wait/cleanup, so staged writes/savepoints
+	// or snapshot baselines may have changed; unconditionally discard
+	// nativePrep and re-acquire any newly staged rebase locks before retry.
+	g.releaseNativePrep()
+	if g.tx.rebaseSetSeq != g.prepRebaseSetSeq {
+		g.hasRebases = g.tx.hasRebasesLocked()
+		if g.hasRebases {
+			if acqErr := g.tx.acquireRebaseLocksForCommitLocked(ctx); acqErr != nil {
+				depTicket := g.tx.elrDepTicket
+				pendingCleanups, _ = g.tx.closeLockedWithCleanups(false, pendingCleanups)
+				if errors.Is(acqErr, ErrTxnConflict) && depTicket != 0 {
+					g.unlockTxMu()
+					pendingCleanups = runAndClearCleanupsSlice(pendingCleanups)
+					if depErr, canceled := g.manager.awaitELRTicketContext(ctx, depTicket); depErr != nil {
+						return pendingCleanups, resolveELRWaitError(acqErr, depErr, canceled)
+					}
+				}
+				return pendingCleanups, acqErr
+			}
+			if g.manager.isClosing() {
+				pendingCleanups, _ = g.tx.closeLockedWithCleanups(false, pendingCleanups)
+				return pendingCleanups, backenddb.ErrClosed
+			}
+		}
+		g.prepRebaseSetSeq = g.tx.rebaseSetSeq
+	}
+	return pendingCleanups, nil
+}
+
 func (tx *Transaction) commitWithCommandWALIntent(ctx context.Context, replayIntent *backenddb.CommandWALIntent) error {
 	if tx == nil {
 		return ErrTxnClosed
@@ -7482,19 +7609,15 @@ func (tx *Transaction) commitWithCommandWALIntent(ctx context.Context, replayInt
 
 	var pendingCleanupBuf [4]func()
 	pendingCleanups := pendingCleanupBuf[:0]
-	defer func() {
-		runAndClearCleanups(&pendingCleanups)
-	}()
+	defer runCleanupsFinal(&pendingCleanups)
+
+	guards := txnCommitGuards{
+		tx: tx,
+	}
+	defer guards.teardown()
 
 	tx.mu.Lock()
-	txMuLocked := true
-	unlockTxMu := func() {
-		if txMuLocked {
-			txMuLocked = false
-			tx.mu.Unlock()
-		}
-	}
-	defer unlockTxMu()
+	guards.txMuLocked = true
 	if tx.closed {
 		return ErrTxnClosed
 	}
@@ -7556,8 +7679,8 @@ func (tx *Transaction) commitWithCommandWALIntent(ctx context.Context, replayInt
 		m := tx.manager
 		var closeErr error
 		pendingCleanups, closeErr = tx.closeLockedWithCleanups(false, pendingCleanups)
-		unlockTxMu()
-		runAndClearCleanups(&pendingCleanups)
+		guards.unlockTxMu()
+		pendingCleanups = runAndClearCleanupsSlice(pendingCleanups)
 		if depTicket != 0 && m != nil {
 			if depErr, canceled := m.awaitELRTicketContext(ctx, depTicket); depErr != nil {
 				if canceled {
@@ -7573,19 +7696,20 @@ func (tx *Transaction) commitWithCommandWALIntent(ctx context.Context, replayInt
 	}
 
 	m := tx.manager
+	guards.manager = m
 	if m.isClosing() {
 		pendingCleanups, _ = tx.closeLockedWithCleanups(false, pendingCleanups)
 		return backenddb.ErrClosed
 	}
 
-	hasRebases := tx.hasRebasesLocked()
-	if hasRebases {
+	guards.hasRebases = tx.hasRebasesLocked()
+	if guards.hasRebases {
 		if err := tx.acquireRebaseLocksForCommitLocked(ctx); err != nil {
 			depTicket := tx.elrDepTicket
 			pendingCleanups, _ = tx.closeLockedWithCleanups(false, pendingCleanups)
 			if errors.Is(err, ErrTxnConflict) && depTicket != 0 {
-				unlockTxMu()
-				runAndClearCleanups(&pendingCleanups)
+				guards.unlockTxMu()
+				pendingCleanups = runAndClearCleanupsSlice(pendingCleanups)
 				if depErr, canceled := m.awaitELRTicketContext(ctx, depTicket); depErr != nil {
 					return resolveELRWaitError(err, depErr, canceled)
 				}
@@ -7598,65 +7722,13 @@ func (tx *Transaction) commitWithCommandWALIntent(ctx context.Context, replayInt
 		}
 	}
 
-	var nativePrep *txnNativeCommitPrep
-	defer func() {
-		releaseNativeCommitPrep(nativePrep)
-		nativePrep = nil
-	}()
-	prepRebaseSetSeq := tx.rebaseSetSeq
+	guards.prepRebaseSetSeq = tx.rebaseSetSeq
 	if m.nativeJSON != nil && replayIntent == nil {
-		nativePrep = tx.prepareNativeCommitLocked()
+		guards.nativePrep = tx.prepareNativeCommitLocked()
 	}
 
 	cs := tx.getCommitState()
-	var (
-		commitMuLocked bool
-		commitMuRead   bool
-	)
-	unlockCommitMu := func() {
-		if commitMuLocked {
-			commitMuLocked = false
-			if commitMuRead {
-				commitMuRead = false
-				m.txnCommitMu.RUnlock()
-			} else {
-				cs.commitSerialized.Store(false)
-				m.txnCommitMu.Unlock()
-			}
-		}
-	}
-	defer unlockCommitMu()
-
-	reconcileAfterTxUnlock := func() error {
-		// tx.mu was released across wait/cleanup, so staged writes/savepoints
-		// or snapshot baselines may have changed; unconditionally discard
-		// nativePrep and re-acquire any newly staged rebase locks before retry.
-		releaseNativeCommitPrep(nativePrep)
-		nativePrep = nil
-		if tx.rebaseSetSeq != prepRebaseSetSeq {
-			hasRebases = tx.hasRebasesLocked()
-			if hasRebases {
-				if acqErr := tx.acquireRebaseLocksForCommitLocked(ctx); acqErr != nil {
-					depTicket := tx.elrDepTicket
-					pendingCleanups, _ = tx.closeLockedWithCleanups(false, pendingCleanups)
-					if errors.Is(acqErr, ErrTxnConflict) && depTicket != 0 {
-						unlockTxMu()
-						runAndClearCleanups(&pendingCleanups)
-						if depErr, canceled := m.awaitELRTicketContext(ctx, depTicket); depErr != nil {
-							return resolveELRWaitError(acqErr, depErr, canceled)
-						}
-					}
-					return acqErr
-				}
-				if m.isClosing() {
-					pendingCleanups, _ = tx.closeLockedWithCleanups(false, pendingCleanups)
-					return backenddb.ErrClosed
-				}
-			}
-			prepRebaseSetSeq = tx.rebaseSetSeq
-		}
-		return nil
-	}
+	guards.cs = cs
 
 	var done <-chan struct{}
 	if ctx != nil {
@@ -7673,26 +7745,26 @@ func (tx *Transaction) commitWithCommandWALIntent(ctx context.Context, replayInt
 		}
 		concurrentNative := false
 		if testCommitWriteErr == nil && m.nativeJSON != nil && m.nativeJSON.db != nil && replayIntent == nil && !forceKeepOldDoc && !m.changeStreamEnabled() {
-			if nativePrep == nil {
-				nativePrep = tx.prepareNativeCommitLocked()
+			if guards.nativePrep == nil {
+				guards.nativePrep = tx.prepareNativeCommitLocked()
 			}
-			if len(nativePrep.batches) > 0 && !tx.hasSerializableScanLocked() && !tx.hasStagedDDLLocked() {
+			if len(guards.nativePrep.batches) > 0 && !tx.hasSerializableScanLocked() && !tx.hasStagedDDLLocked() {
 				concurrentNative = true
 			}
 		}
 		if concurrentNative {
 			m.txnCommitMu.RLock()
-			commitMuLocked = true
-			commitMuRead = true
+			guards.commitMuLocked = true
+			guards.commitMuRead = true
 		} else {
 			m.txnCommitMu.Lock()
 			cs.commitSerialized.Store(true)
-			commitMuLocked = true
-			commitMuRead = false
+			guards.commitMuLocked = true
+			guards.commitMuRead = false
 		}
 
 		if m.isClosing() {
-			unlockCommitMu()
+			guards.unlockCommitMu()
 			pendingCleanups, _ = tx.closeLockedWithCleanups(false, pendingCleanups)
 			return backenddb.ErrClosed
 		}
@@ -7708,7 +7780,7 @@ func (tx *Transaction) commitWithCommandWALIntent(ctx context.Context, replayInt
 			if replayIntent != nil {
 				err = backenddb.ErrNativeSemanticUnsupported
 			} else {
-				published, err = tx.commitNativeLocked(ctx, false, concurrentNative, nativePrep, unlockCommitMu, &recorded, &refusal, &rebaseWaitCh, forceKeepOldDoc, &retryForOldDoc)
+				published, err = tx.commitNativeLocked(ctx, false, concurrentNative, guards.nativePrep, &guards, &recorded, &refusal, &rebaseWaitCh, forceKeepOldDoc, &retryForOldDoc)
 			}
 		} else {
 			published, err = tx.commitLegacyLocked(ctx, replayIntent, false)
@@ -7716,12 +7788,12 @@ func (tx *Transaction) commitWithCommandWALIntent(ctx context.Context, replayInt
 		if retryForOldDoc {
 			var attemptCleanupBuf [4]func()
 			attemptCleanups := tx.drainPendingRebaseBatchCleanupsLocked(attemptCleanupBuf[:0])
-			unlockCommitMu()
+			guards.unlockCommitMu()
 			if len(attemptCleanups) > 0 {
-				unlockTxMu()
-				runAndClearCleanups(&attemptCleanups)
+				guards.unlockTxMu()
+				attemptCleanups = runAndClearCleanupsSlice(attemptCleanups)
 				tx.mu.Lock()
-				txMuLocked = true
+				guards.txMuLocked = true
 				if tx.closed {
 					return ErrTxnClosed
 				}
@@ -7729,7 +7801,8 @@ func (tx *Transaction) commitWithCommandWALIntent(ctx context.Context, replayInt
 					pendingCleanups, _ = tx.closeLockedWithCleanups(false, pendingCleanups)
 					return backenddb.ErrClosed
 				}
-				if recErr := reconcileAfterTxUnlock(); recErr != nil {
+				var recErr error
+				if pendingCleanups, recErr = guards.reconcileAfterTxUnlock(ctx, pendingCleanups); recErr != nil {
 					return recErr
 				}
 			}
@@ -7745,9 +7818,9 @@ func (tx *Transaction) commitWithCommandWALIntent(ctx context.Context, replayInt
 			var attemptCleanupBuf [4]func()
 			attemptCleanups := tx.drainPendingRebaseBatchCleanupsLocked(attemptCleanupBuf[:0])
 			closeCh := tx.ensureCloseChLocked()
-			unlockCommitMu()
-			unlockTxMu()
-			runAndClearCleanups(&attemptCleanups)
+			guards.unlockCommitMu()
+			guards.unlockTxMu()
+			attemptCleanups = runAndClearCleanupsSlice(attemptCleanups)
 			var (
 				aborted bool
 				ctxErr  error
@@ -7760,7 +7833,7 @@ func (tx *Transaction) commitWithCommandWALIntent(ctx context.Context, replayInt
 				ctxErr = ctx.Err()
 			}
 			tx.mu.Lock()
-			txMuLocked = true
+			guards.txMuLocked = true
 			if tx.closed || aborted {
 				return ErrTxnClosed
 			}
@@ -7772,7 +7845,8 @@ func (tx *Transaction) commitWithCommandWALIntent(ctx context.Context, replayInt
 				pendingCleanups, _ = tx.closeLockedWithCleanups(false, pendingCleanups)
 				return backenddb.ErrClosed
 			}
-			if recErr := reconcileAfterTxUnlock(); recErr != nil {
+			var recErr error
+			if pendingCleanups, recErr = guards.reconcileAfterTxUnlock(ctx, pendingCleanups); recErr != nil {
 				return recErr
 			}
 			attempt--
@@ -7781,12 +7855,12 @@ func (tx *Transaction) commitWithCommandWALIntent(ctx context.Context, replayInt
 		if refusal != nil && attempt+1 < nativeInsertAttempts && !backenddb.CommitPublicationAccepted(err) && !errors.Is(err, ErrCommitAmbiguous) {
 			var attemptCleanupBuf [4]func()
 			attemptCleanups := tx.drainPendingRebaseBatchCleanupsLocked(attemptCleanupBuf[:0])
-			unlockCommitMu()
+			guards.unlockCommitMu()
 			if len(attemptCleanups) > 0 {
-				unlockTxMu()
-				runAndClearCleanups(&attemptCleanups)
+				guards.unlockTxMu()
+				attemptCleanups = runAndClearCleanupsSlice(attemptCleanups)
 				tx.mu.Lock()
-				txMuLocked = true
+				guards.txMuLocked = true
 				if tx.closed {
 					return ErrTxnClosed
 				}
@@ -7794,7 +7868,8 @@ func (tx *Transaction) commitWithCommandWALIntent(ctx context.Context, replayInt
 					pendingCleanups, _ = tx.closeLockedWithCleanups(false, pendingCleanups)
 					return backenddb.ErrClosed
 				}
-				if recErr := reconcileAfterTxUnlock(); recErr != nil {
+				var recErr error
+				if pendingCleanups, recErr = guards.reconcileAfterTxUnlock(ctx, pendingCleanups); recErr != nil {
 					return recErr
 				}
 			}
@@ -7813,7 +7888,7 @@ func (tx *Transaction) commitWithCommandWALIntent(ctx context.Context, replayInt
 
 	if err != nil {
 		depTicket := tx.elrDepTicket
-		if errors.Is(err, ErrTxnConflict) || hasRebases {
+		if errors.Is(err, ErrTxnConflict) || guards.hasRebases {
 			if cur := m.currentELRTicket(); cur > depTicket {
 				depTicket = cur
 				tx.elrDepTicket = depTicket
@@ -7823,10 +7898,10 @@ func (tx *Transaction) commitWithCommandWALIntent(ctx context.Context, replayInt
 		if tx.cold != nil {
 			beforeELRWait = tx.cold.testBeforeELRWait
 		}
-		unlockCommitMu()
+		guards.unlockCommitMu()
 		pendingCleanups, _ = tx.closeLockedWithCleanups(false, pendingCleanups)
-		unlockTxMu()
-		runAndClearCleanups(&pendingCleanups)
+		guards.unlockTxMu()
+		pendingCleanups = runAndClearCleanupsSlice(pendingCleanups)
 		if depTicket != 0 {
 			if beforeELRWait != nil {
 				beforeELRWait()
@@ -7840,17 +7915,17 @@ func (tx *Transaction) commitWithCommandWALIntent(ctx context.Context, replayInt
 
 	if !published {
 		depTicket := tx.elrDepTicket
-		if hasRebases {
+		if guards.hasRebases {
 			if cur := m.currentELRTicket(); cur > depTicket {
 				depTicket = cur
 				tx.elrDepTicket = depTicket
 			}
 		}
-		unlockCommitMu()
+		guards.unlockCommitMu()
 		var closeErr error
 		pendingCleanups, closeErr = tx.closeLockedWithCleanups(false, pendingCleanups)
-		unlockTxMu()
-		runAndClearCleanups(&pendingCleanups)
+		guards.unlockTxMu()
+		pendingCleanups = runAndClearCleanupsSlice(pendingCleanups)
 		if depTicket != 0 {
 			if depErr, _ := m.awaitELRTicketContext(ctx, depTicket); depErr != nil {
 				return depErr
@@ -7863,10 +7938,10 @@ func (tx *Transaction) commitWithCommandWALIntent(ctx context.Context, replayInt
 		newSeq := m.txnSeq.Add(1)
 		tx.recordCommittedKeysLocked(newSeq)
 	}
-	unlockCommitMu()
+	guards.unlockCommitMu()
 	var closeErr error
 	pendingCleanups, closeErr = tx.closeLockedWithCleanups(false, pendingCleanups)
-	unlockTxMu()
+	guards.unlockTxMu()
 	if closeErr != nil {
 		return &txnCommittedCleanupError{err: closeErr}
 	}
@@ -7908,7 +7983,7 @@ func (tx *Transaction) closeLockedWithCleanups(commitMuHeld bool, cleanups []fun
 	// Drain and clear ALL collection states (inline + map), savepoints,
 	// borrowed materializers, and row locks BEFORE zeroing and returning
 	// tx.hotScratch to txnHotScratchPool.
-	tx.clearColsAndDrainLocked(&cleanups, &closeErr)
+	cleanups, closeErr = tx.clearColsAndDrainLocked(cleanups)
 	tx.stagedWriteHints = nil
 	if tx.cold != nil {
 		tx.cold.savepoints = nil
@@ -8886,14 +8961,15 @@ type txnNativeCommitPrep struct {
 	hookTx               *Transaction
 	hookManager          *CollectionManager
 	hookCS               *txnCommitShardTable
-	hookRecorded         *bool
-	hookUnlockCommitMu   func()
 	hookInFlightSlot     *txnInFlightSlot
 	hookReservedKeys     []txnKeyID
 	hookReservedCols     []string
 	hookReservedKeysBuf  [4]txnKeyID
 	hookReservedColsBuf  [2]string
 	hookWriteShardMask   uint64
+	hookRecorded         bool
+	hookCommitMuHeld     bool
+	hookCommitMuUnlocked bool
 	hookConcurrentNative bool
 	hookInFlightActive   bool
 	hookInFlightReleased bool
@@ -8925,10 +9001,11 @@ func (p *txnNativeCommitPrep) resetHookState() {
 	p.hookTx = nil
 	p.hookManager = nil
 	p.hookCS = nil
-	p.hookRecorded = nil
-	p.hookUnlockCommitMu = nil
 	p.hookInFlightSlot = nil
 	p.hookWriteShardMask = 0
+	p.hookRecorded = false
+	p.hookCommitMuHeld = false
+	p.hookCommitMuUnlocked = false
 	p.hookConcurrentNative = false
 	p.hookInFlightActive = false
 	p.hookInFlightReleased = false
@@ -8965,7 +9042,6 @@ func (p *txnNativeCommitPrep) finishInFlight(shouldRecord bool, preAssignedSeq u
 	m := p.hookManager
 	cs := p.hookCS
 	tx := p.hookTx
-	recorded := p.hookRecorded
 	writeShardMask := p.hookWriteShardMask
 	m.txnCommitMu.RLock()
 	var (
@@ -8974,8 +9050,8 @@ func (p *txnNativeCommitPrep) finishInFlight(shouldRecord bool, preAssignedSeq u
 	)
 	if writeShardMask != 0 {
 		cs.lockShardMask(writeShardMask)
-		if shouldRecord && !*recorded {
-			*recorded = true
+		if shouldRecord && !p.hookRecorded {
+			p.hookRecorded = true
 			recordedNow = true
 			if preAssignedSeq != 0 {
 				newSeq = preAssignedSeq
@@ -8993,8 +9069,8 @@ func (p *txnNativeCommitPrep) finishInFlight(shouldRecord bool, preAssignedSeq u
 			}
 		}
 		cs.unlockShardMask(writeShardMask)
-	} else if shouldRecord && !*recorded {
-		*recorded = true
+	} else if shouldRecord && !p.hookRecorded {
+		p.hookRecorded = true
 		recordedNow = true
 		if preAssignedSeq != 0 {
 			newSeq = preAssignedSeq
@@ -9107,13 +9183,17 @@ func (p *txnNativeCommitPrep) beforeDurableWaitHook(installed bool) {
 		return
 	}
 	p.hookLogicalInstalled = true
-	if !*p.hookRecorded {
-		*p.hookRecorded = true
+	if !p.hookRecorded {
+		p.hookRecorded = true
 		newSeq := p.hookManager.txnSeq.Add(1)
 		p.hookTx.recordCommittedKeysLocked(newSeq)
 	}
 	p.exitCS()
-	p.hookUnlockCommitMu()
+	if p.hookCommitMuHeld && !p.hookCommitMuUnlocked {
+		p.hookCommitMuUnlocked = true
+		p.hookCS.commitSerialized.Store(false)
+		p.hookManager.txnCommitMu.Unlock()
+	}
 }
 
 func (p *txnNativeCommitPrep) hasBoundCol(name string) bool {
@@ -9387,13 +9467,14 @@ func (tx *Transaction) prepareNativeCommitLocked() *txnNativeCommitPrep {
 	return prep
 }
 
-func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool, concurrentNative bool, prep *txnNativeCommitPrep, unlockCommitMu func(), recorded *bool, projected **nativeInsertProjectedRefusal, rebaseWaitCh *<-chan struct{}, forceKeepOldDoc bool, retryForOldDoc *bool) (bool, error) {
+func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool, concurrentNative bool, prep *txnNativeCommitPrep, guards *txnCommitGuards, recorded *bool, projected **nativeInsertProjectedRefusal, rebaseWaitCh *<-chan struct{}, forceKeepOldDoc bool, retryForOldDoc *bool) (bool, error) {
 	if prep == nil {
 		prep = tx.prepareNativeCommitLocked()
 		defer releaseNativeCommitPrep(prep)
 	}
 	prep.resetHookState()
 	defer prep.resetHookState()
+	defer guards.syncCommitMuFromPrep(prep)
 	boundColNames := prep.boundColNames
 
 	// 1. Version-based conflict check (catches ABA, point-read, and serializable scan conflicts),
@@ -9403,8 +9484,7 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 	prep.hookTx = tx
 	prep.hookManager = m
 	prep.hookCS = cs
-	prep.hookRecorded = recorded
-	prep.hookUnlockCommitMu = unlockCommitMu
+	prep.hookCommitMuHeld = !concurrentNative && guards != nil && guards.commitMuLocked && !guards.commitMuRead
 	prep.hookConcurrentNative = concurrentNative
 	validateReads := tx.shouldValidateReadsLocked()
 
@@ -9515,7 +9595,9 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 
 		prep.hookInFlightActive = true
 		defer prep.finishInFlight(false, 0)
-		unlockCommitMu()
+		if guards != nil {
+			guards.unlockCommitMu()
+		}
 	} else if tx.opts.Isolation == IsolationSerializable {
 		var scanConflict error
 		tx.forEachColLocked(func(colName string, st *txnCollectionState) bool {
@@ -9883,7 +9965,7 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 			prep.beforeLogicalInstallFn = prep.beforeLogicalInstallHook
 			prep.afterLogicalInstallFn = prep.afterLogicalInstallHook
 		}
-		prep.hookELREarlyRelease = !validateOnly && !csCaptured && unlockCommitMu != nil && recorded != nil && ntx.db != nil && ntx.db.NativeCommandWALGroupCommitActive()
+		prep.hookELREarlyRelease = !validateOnly && !csCaptured && guards != nil && recorded != nil && ntx.db != nil && ntx.db.NativeCommandWALGroupCommitActive()
 		prep.hookWantBeforeDur = true
 		// Acquire nativeSeqFence ONLY inside BeforeLogicalInstall immediately
 		// before publishing the logical COW cut (after checkpoint admission
@@ -9899,7 +9981,7 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 		ntx.bumpLogicalInstallSeq = prep.afterLogicalInstallFn
 		ntx.commitHooks = prep
 	} else {
-		prep.hookWantBeforeDur = !validateOnly && !csCaptured && unlockCommitMu != nil && recorded != nil && ntx.db != nil && ntx.db.NativeCommandWALGroupCommitActive()
+		prep.hookWantBeforeDur = !validateOnly && !csCaptured && guards != nil && recorded != nil && ntx.db != nil && ntx.db.NativeCommandWALGroupCommitActive()
 		ntx.commitHooks = prep
 	}
 	var projectedRefusal *nativeInsertProjectedRefusal
@@ -9910,6 +9992,7 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 	}
 	err = ntx.commitNativePlanObserved(false, nil, false, nil, nil, nil, observeProjection)
 	prep.unlockSeqFence()
+	guards.syncCommitMuFromPrep(prep)
 	mustRecord := err == nil || backenddb.CommitPublicationAccepted(err) || errors.Is(err, ErrCommitAmbiguous) || prep.hookLogicalInstalled || prep.hookAssignedSeq != 0
 	if mustRecord {
 		tx.addRebaseCommitStats(fastPathCount, rebasedCount)
@@ -9921,15 +10004,18 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 	if concurrentNative {
 		prep.finishInFlight(mustRecord, prep.hookAssignedSeq)
 	}
-	if !concurrentNative && unlockCommitMu != nil && recorded != nil {
-		if mustRecord && !*recorded {
-			*recorded = true
+	if !concurrentNative && guards != nil && recorded != nil {
+		if mustRecord && !prep.hookRecorded {
+			prep.hookRecorded = true
 			newSeq := tx.manager.txnSeq.Add(1)
 			tx.recordCommittedKeysLocked(newSeq)
 		}
 		if err == nil {
-			unlockCommitMu()
+			guards.unlockCommitMu()
 		}
+	}
+	if recorded != nil && prep.hookRecorded {
+		*recorded = true
 	}
 	if err != nil {
 		if errors.Is(err, ErrCommitAmbiguous) || backenddb.CommitPublicationAccepted(err) || prep.hookLogicalInstalled {

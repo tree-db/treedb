@@ -661,7 +661,11 @@ func TestRowFieldProjectorSlottedSkipAvoidsNestedTemplateLookup(t *testing.T) {
 		t.Fatalf("unexpected projected values: %+v", out)
 	}
 	// Only the root template should have been looked up; nested commit/record templates were skipped in O(1).
-	if got := len(proj.templateByID); got != 1 {
+	got := 0
+	if proj.cold != nil {
+		got = len(proj.cold.templateByID)
+	}
+	if got != 1 {
 		t.Fatalf("templateByID len=%d want 1 (only root template looked up)", got)
 	}
 }

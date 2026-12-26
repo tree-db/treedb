@@ -196,7 +196,7 @@ func (s *blockCodecScratch) zstdSmall(level zstd.EncoderLevel) (*zstd.Encoder, e
 	idx := blockZSTDLevelIndex(level)
 	if idx == 0 {
 		if s.zstdSmallEnc == nil {
-			enc, err := newBlockZstdEncoderWithLevel(blockZstdSmallMaxBytes, level)
+			enc, err := getBlockZstdSmallEncoderWithLevel(level)
 			if err != nil {
 				return nil, err
 			}
@@ -206,13 +206,44 @@ func (s *blockCodecScratch) zstdSmall(level zstd.EncoderLevel) (*zstd.Encoder, e
 	}
 	slot := idx - 1
 	if s.zstdSmallExtraEncs[slot] == nil {
-		enc, err := newBlockZstdEncoderWithLevel(blockZstdSmallMaxBytes, level)
+		enc, err := getBlockZstdSmallEncoderWithLevel(level)
 		if err != nil {
 			return nil, err
 		}
 		s.zstdSmallExtraEncs[slot] = enc
 	}
 	return s.zstdSmallExtraEncs[slot], nil
+}
+
+func (s *blockCodecScratch) hasRetained() bool {
+	if s == nil {
+		return false
+	}
+	if s.lz4Compressor != nil || s.zstdSmallEnc != nil || cap(s.splitScratch) > 0 || cap(s.planeScratch) > 0 {
+		return true
+	}
+	for i := range s.zstdSmallExtraEncs {
+		if s.zstdSmallExtraEncs[i] != nil {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *blockCodecScratch) release() {
+	if s == nil {
+		return
+	}
+	if s.zstdSmallEnc != nil {
+		putBlockZstdSmallEncoderWithLevel(zstd.SpeedFastest, s.zstdSmallEnc)
+	}
+	if s.zstdSmallExtraEncs[0] != nil {
+		putBlockZstdSmallEncoderWithLevel(zstd.SpeedDefault, s.zstdSmallExtraEncs[0])
+	}
+	if s.zstdSmallExtraEncs[1] != nil {
+		putBlockZstdSmallEncoderWithLevel(zstd.SpeedBetterCompression, s.zstdSmallExtraEncs[1])
+	}
+	*s = blockCodecScratch{}
 }
 
 func (s *blockCodecScratch) lz4() *lz4.Compressor {

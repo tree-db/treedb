@@ -3773,7 +3773,7 @@ func (db *DB) tryPublishOrderedRootDeltaBatchGroupOptimistic(ordered []OrderedRo
 
 	writeReadLocked := true
 	defer func() {
-		idx.registry.Unregister(regID)
+		db.unregisterIndexPin(idx, regID)
 		if writeReadLocked {
 			db.writeMu.RUnlock()
 		}

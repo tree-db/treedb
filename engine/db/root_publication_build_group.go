@@ -943,8 +943,10 @@ func (group *RootPublicationBuildGroup) cleanupLocked(abandon bool) error {
 		group.vlogRefDelta = nil
 	}
 	if group.idx != nil && group.registered {
-		group.idx.registry.Unregister(group.registryID)
+		idx, regID := group.idx, group.registryID
 		group.registered = false
+		group.registryID = 0
+		group.db.unregisterIndexPin(idx, regID)
 	}
 	if len(group.pinnedValueLogSegments) != 0 && group.db != nil {
 		release := make(map[uint32]int64, len(group.pinnedValueLogSegments))

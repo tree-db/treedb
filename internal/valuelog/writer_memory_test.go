@@ -345,6 +345,9 @@ func TestWriterEnsureAppendBufCapReturnsDefaultBufferOnGrowth(t *testing.T) {
 }
 
 func TestWriterFlushKeepsIdleAppendBufferForReuse(t *testing.T) {
+	drainWriterAppendBufPoolForTest()
+	t.Cleanup(drainWriterAppendBufPoolForTest)
+
 	dir := t.TempDir()
 	path := filepath.Join(dir, "value-000001.log")
 
@@ -358,8 +361,11 @@ func TestWriterFlushKeepsIdleAppendBufferForReuse(t *testing.T) {
 	if err := writer.Flush(); err != nil {
 		t.Fatalf("Flush: %v", err)
 	}
-	if cap(writer.appendBuf) != defaultBufferSize {
-		t.Fatalf("appendBuf cap after Flush=%d want=%d", cap(writer.appendBuf), defaultBufferSize)
+	if writer.appendBuf != nil {
+		t.Fatalf("appendBuf retained on writer after Flush: len=%d cap=%d", len(writer.appendBuf), cap(writer.appendBuf))
+	}
+	if got := len(writerAppendBufPool); got != 1 {
+		t.Fatalf("writer append pool entries after Flush=%d want=1", got)
 	}
 }
 

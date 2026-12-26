@@ -2971,6 +2971,14 @@ func (db *DB) HasRetainedReadCaches() bool {
 	if vm != nil && vm.HasRetainedReadCaches() {
 		return true
 	}
+	if !db.systemVLogMu.TryLock() {
+		return true
+	}
+	sysVlogRetained := db.systemVLogWriter != nil && db.systemVLogWriter.HasRetainedIdleBuffers()
+	db.systemVLogMu.Unlock()
+	if sysVlogRetained {
+		return true
+	}
 	_, hasHook := db.readCacheHooksSnapshot()
 	if hasHook != nil && hasHook() {
 		return true
@@ -2995,6 +3003,12 @@ func (db *DB) PurgeReadCaches() {
 		if vm != nil {
 			vm.PurgeReadCachesNonBlocking()
 		}
+	}
+	if db.systemVLogMu.TryLock() {
+		if db.systemVLogWriter != nil {
+			db.systemVLogWriter.PurgeIdleBuffers()
+		}
+		db.systemVLogMu.Unlock()
 	}
 	purgeHook, _ := db.readCacheHooksSnapshot()
 	if purgeHook != nil {

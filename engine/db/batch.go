@@ -412,7 +412,7 @@ func (b *Batch) writeOptimistic(sync bool, intent *commandWALBatchIntent, maxEnt
 		return false, registerErr
 	}
 
-	defer idx.registry.Unregister(regID)
+	defer b.db.unregisterIndexPin(idx, regID)
 	if hook := b.db.testAfterOptimisticBaseCaptureHook; hook != nil {
 		hook()
 	}

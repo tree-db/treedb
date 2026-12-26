@@ -1097,3 +1097,236 @@ func BenchmarkPurgeReadCaches_Empty(b *testing.B) {
 		d.PurgeReadCaches()
 	}
 }
+
+type purgeCapturingLeafLogBackend struct {
+	*backenddb.DB
+	mu      sync.Mutex
+	leafLog backenddb.LeafPageLog
+}
+
+func (c *purgeCapturingLeafLogBackend) SetLeafPageLog(log backenddb.LeafPageLog) {
+	c.mu.Lock()
+	c.leafLog = log
+	c.mu.Unlock()
+	c.DB.SetLeafPageLog(log)
+}
+
+func (c *purgeCapturingLeafLogBackend) capturedLeafLog() backenddb.LeafPageLog {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.leafLog
+}
+
+func TestPurgeReadCaches_ReclaimsIdleValueLeafAndSystemWriterBuffers(t *testing.T) {
+	t.Run("ValueLogBlockZSTDAndEncryptedSystemWriter", func(t *testing.T) {
+		dir := t.TempDir()
+		key := bytes.Repeat([]byte{0x5a}, 32)
+		kr, err := treedb.NewSingleKeyRing(1, key)
+		if err != nil {
+			t.Fatalf("NewSingleKeyRing: %v", err)
+		}
+		opts := purgeTestOptions(dir)
+		opts.EncryptionKeyRing = kr
+		opts.ValueLog.BlockCodec = treedb.ValueLogBlockZSTD
+		opts.ValueLog.AllowOuterLeafZSTD = true
+
+		d, err := treedb.Open(opts)
+		if err != nil {
+			t.Fatalf("treedb.Open: %v", err)
+		}
+		defer func() { _ = d.Close() }()
+
+		if d.HasRetainedReadCaches() {
+			t.Fatal("fresh encrypted DB reported HasRetainedReadCaches() == true before writes")
+		}
+
+		// Write compressible value-log records WITHOUT performing any Get reads, so
+		// grouped-frame and outer-leaf read caches stay completely empty while
+		// caching.DB's value-log writer retains blockScratch, cipherScratch, and
+		// blockCodecScratch.zstdSmallEnc.
+		b := d.NewBatch()
+		for i := 0; i < 32; i++ {
+			if err := b.Set(purgeTestKey(i), purgeTestValue(i)); err != nil {
+				_ = b.Close()
+				t.Fatalf("Batch.Set(%d): %v", i, err)
+			}
+		}
+		if err := b.Write(); err != nil {
+			_ = b.Close()
+			t.Fatalf("Batch.Write: %v", err)
+		}
+		_ = b.Close()
+
+		if !d.HasRetainedReadCaches() {
+			t.Fatal("expected HasRetainedReadCaches() == true when idle value-log writer retains scratch/ZSTD encoder")
+		}
+		d.PurgeReadCaches()
+		if d.HasRetainedReadCaches() {
+			t.Fatal("expected HasRetainedReadCaches() == false after purging idle value-log writer buffers")
+		}
+
+		// Checkpoint populates outer-leaf writers (ZSTD block codec); purge again
+		// without warming read caches.
+		if err := d.Checkpoint(); err != nil {
+			t.Fatalf("Checkpoint: %v", err)
+		}
+		if !d.HasRetainedReadCaches() {
+			t.Fatal("expected HasRetainedReadCaches() == true after Checkpoint populated leaf-log writer buffers")
+		}
+		d.PurgeReadCaches()
+		if d.HasRetainedReadCaches() {
+			t.Fatal("expected HasRetainedReadCaches() == false after purging leaf-log writer buffers")
+		}
+
+		// Post-purge writes and reads must lazily re-acquire buffers/encoders and
+		// round-trip cleanly.
+		for i := 32; i < 40; i++ {
+			if err := d.Set(purgeTestKey(i), purgeTestValue(i)); err != nil {
+				t.Fatalf("post-purge Set(%d): %v", i, err)
+			}
+		}
+		for i := 0; i < 40; i++ {
+			got, err := d.Get(purgeTestKey(i))
+			if err != nil {
+				t.Fatalf("Get(%d): %v", i, err)
+			}
+			if !bytes.Equal(got, purgeTestValue(i)) {
+				t.Fatalf("Get(%d) mismatch after writer buffer purge", i)
+			}
+		}
+		d.PurgeReadCaches()
+		if d.HasRetainedReadCaches() {
+			t.Fatal("expected HasRetainedReadCaches() == false after final PurgeReadCaches()")
+		}
+	})
+
+	t.Run("SparseMultiLaneLeafLogAndBackendSystemVLogWriter", func(t *testing.T) {
+		dir := t.TempDir()
+		key := bytes.Repeat([]byte{0x71}, 32)
+		kr, err := treedb.NewSingleKeyRing(1, key)
+		if err != nil {
+			t.Fatalf("NewSingleKeyRing: %v", err)
+		}
+		backend, err := backenddb.Open(backenddb.Options{
+			Dir:                        dir,
+			Durability:                 backenddb.DurabilityWALOffRelaxed,
+			IndexOuterLeavesInValueLog: true,
+			LeafPageReadCacheEntries:   -1,
+			EncryptionKeyRing:          kr,
+			ValueLog: backenddb.ValueLogOptions{
+				Compression: backenddb.ValueLogCompressionBlock,
+				BlockCodec:  backenddb.ValueLogBlockZSTD,
+			},
+		})
+		if err != nil {
+			t.Fatalf("backenddb.Open: %v", err)
+		}
+		closed := false
+		var cached *caching.DB
+		defer func() {
+			if !closed {
+				if cached != nil {
+					_ = cached.Close()
+				}
+				_ = backend.Close()
+			}
+		}()
+
+		captured := &purgeCapturingLeafLogBackend{DB: backend}
+		cached, err = caching.Open(dir, captured, caching.Options{
+			IndexOuterLeavesInValueLog: true,
+			FlushApplyConcurrency:      4,
+			EncryptionKeyRing:          kr,
+			RelaxedSync:                true,
+			AllowUnsafe:                true,
+			ValueLogCompression:        uint8(treedb.ValueLogCompressionBlock),
+			ValueLogBlockCodec:         uint8(treedb.ValueLogBlockZSTD),
+			ValueLogAllowOuterLeafZSTD: true,
+		})
+		if err != nil {
+			t.Fatalf("caching.Open: %v", err)
+		}
+		backend.SetReadCacheHooks(cached.PurgeReadCaches, cached.HasRetainedReadCaches)
+
+		backend.PurgeReadCaches()
+		if backend.HasRetainedReadCaches() {
+			t.Fatal("expected clean initial HasRetainedReadCaches() == false")
+		}
+
+		// Exercise sparse multi-lane leafLogAppendLanesView by materializing worker
+		// lane 3 directly (leaving slots 1 and 2 nil!).
+		laneProvider, ok := captured.capturedLeafLog().(backenddb.LeafPageLogLaneProvider)
+		if !ok {
+			t.Fatalf("captured leaf log %T does not implement LeafPageLogLaneProvider", captured.capturedLeafLog())
+		}
+		lane3, ok := laneProvider.LeafPageLogLane(3)
+		if !ok || lane3 == nil {
+			t.Fatal("LeafPageLogLane(3) unavailable")
+		}
+		leafPage := bytes.Repeat([]byte("compressible-outer-leaf-page-4k-"), 128) // 4096 B
+		if _, err := lane3.AppendLeafPage(leafPage); err != nil {
+			t.Fatalf("lane3.AppendLeafPage: %v", err)
+		}
+		if err := lane3.Flush(); err != nil {
+			t.Fatalf("lane3.Flush: %v", err)
+		}
+		if !cached.HasRetainedReadCaches() || !backend.HasRetainedReadCaches() {
+			t.Fatal("expected sparse leaf-log worker lane 3 to report retained idle writer buffers")
+		}
+		backend.PurgeReadCaches()
+		if cached.HasRetainedReadCaches() || backend.HasRetainedReadCaches() {
+			t.Fatal("expected PurgeReadCaches() to clear sparse leaf-log worker lane 3 idle writer buffers")
+		}
+
+		// Exercise db.systemVLogWriter under non-blocking db.systemVLogMu.TryLock():
+		// AppendRawSystemValueLog flushes immediately, leaving cipherScratch on the
+		// encrypted systemVLogWriter without populating any read cache.
+		sysPayload := bytes.Repeat([]byte("system-dict-payload-"), 64)
+		sysPtr, err := backend.AppendRawSystemValueLog(0, sysPayload)
+		if err != nil {
+			t.Fatalf("AppendRawSystemValueLog: %v", err)
+		}
+		if cached.HasRetainedReadCaches() {
+			t.Fatal("expected cached layer HasRetainedReadCaches() == false after backend-only AppendRawSystemValueLog")
+		}
+		if !backend.HasRetainedReadCaches() {
+			t.Fatal("expected backend.HasRetainedReadCaches() == true when systemVLogWriter retains cipherScratch")
+		}
+		backend.PurgeReadCaches()
+		if backend.HasRetainedReadCaches() {
+			t.Fatal("expected backend.HasRetainedReadCaches() == false after purging systemVLogWriter idle buffers")
+		}
+
+		// Empty steady-state check + purge across sparse nil leaf-log slots and open
+		// systemVLogWriter must allocate 0 objects.
+		if allocs := testing.AllocsPerRun(50, func() {
+			if backend.HasRetainedReadCaches() {
+				t.Fatal("unexpected retained caches")
+			}
+			backend.PurgeReadCaches()
+		}); allocs != 0 {
+			t.Fatalf("expected 0 allocs/op on idle backend+caching HasRetainedReadCaches/PurgeReadCaches, got %v", allocs)
+		}
+
+		// Verify systemVLogWriter record remains readable and subsequent appends work.
+		gotSys, err := cached.ReadValueLogRecord(sysPtr)
+		if err != nil {
+			t.Fatalf("ReadValueLogRecord(sysPtr): %v", err)
+		}
+		if !bytes.Equal(gotSys, sysPayload) {
+			t.Fatal("system value-log record mismatch after PurgeReadCaches")
+		}
+		backend.PurgeReadCaches()
+		if backend.HasRetainedReadCaches() {
+			t.Fatal("expected backend.HasRetainedReadCaches() == false after purging read-back grouped cache")
+		}
+
+		closed = true
+		if err := cached.Close(); err != nil {
+			t.Fatalf("cached.Close: %v", err)
+		}
+		if err := backend.Close(); err != nil {
+			t.Fatalf("backend.Close: %v", err)
+		}
+	})
+}

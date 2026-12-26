@@ -2844,21 +2844,50 @@ func (tx *Transaction) registerBorrowedMaterializerLocked(mat *StoredDocumentJSO
 	tx.borrowedMaterializers = append(tx.borrowedMaterializers, mat)
 }
 
+func (tx *Transaction) unregisterBorrowedMaterializer(mat *StoredDocumentJSONMaterializer) {
+	if tx == nil || mat == nil {
+		return
+	}
+	tx.borrowedMatMu.Lock()
+	n := len(tx.borrowedMaterializers)
+	for i := 0; i < n; i++ {
+		if tx.borrowedMaterializers[i] == mat {
+			last := n - 1
+			tx.borrowedMaterializers[i] = tx.borrowedMaterializers[last]
+			tx.borrowedMaterializers[last] = nil
+			tx.borrowedMaterializers = tx.borrowedMaterializers[:last]
+			break
+		}
+	}
+	tx.borrowedMatMu.Unlock()
+}
+
 func (tx *Transaction) closeBorrowedMaterializersAndDetachLocked(markClosed bool) error {
+	var stackBuf [4]*StoredDocumentJSONMaterializer
+	var toClose []*StoredDocumentJSONMaterializer
 	tx.borrowedMatMu.Lock()
 	tx.borrowedMatCapture = nil
 	if markClosed {
 		tx.borrowedMatClosed = true
 	}
+	if n := len(tx.borrowedMaterializers); n > 0 {
+		if n <= len(stackBuf) {
+			toClose = stackBuf[:n]
+		} else {
+			toClose = make([]*StoredDocumentJSONMaterializer, n)
+		}
+		copy(toClose, tx.borrowedMaterializers)
+		clear(tx.borrowedMaterializers)
+		tx.borrowedMaterializers = tx.borrowedMaterializers[:0]
+	}
+	tx.borrowedMatMu.Unlock()
 	var closeErr error
-	for i, mat := range tx.borrowedMaterializers {
-		tx.borrowedMaterializers[i] = nil
+	for i, mat := range toClose {
+		toClose[i] = nil
 		if mat != nil {
 			closeErr = errors.Join(closeErr, mat.Close())
 		}
 	}
-	tx.borrowedMaterializers = tx.borrowedMaterializers[:0]
-	tx.borrowedMatMu.Unlock()
 	return closeErr
 }
 
@@ -2879,14 +2908,16 @@ func (tx *Transaction) setBorrowedMaterializerCaptureLocked(capture backenddb.Na
 // still invoke Close() safely because StoredDocumentJSONMaterializer.Close is
 // idempotent. It is safe to call even from inside tx.Update / rebase callbacks
 // (which already hold tx.mu) because borrowed materializer registration uses a
-// dedicated leaf mutex (tx.mu -> borrowedMatMu). When col.nativeJSON == nil,
-// tx == nil, or tx has no active native capture, this falls back to
+// dedicated leaf mutex (tx.borrowedMatMu) that never nests with mat.mu. When
+// col.nativeJSON == nil, tx == nil, col belongs to a different database/manager,
+// or tx has no active native capture, this falls back to
 // col.NewStoredDocumentJSONMaterializer().
 func (tx *Transaction) NewStoredDocumentJSONMaterializer(col *Collection) (*StoredDocumentJSONMaterializer, error) {
 	if col == nil {
 		return nil, errCollectionNil
 	}
-	if tx == nil || col.nativeJSON == nil {
+	if tx == nil || col.nativeJSON == nil || tx.manager == nil || tx.manager.nativeJSON == nil ||
+		col.nativeJSON != tx.manager.nativeJSON || col.nativeJSON.db != tx.manager.nativeJSON.db {
 		return col.NewStoredDocumentJSONMaterializer()
 	}
 	tx.borrowedMatMu.Lock()
@@ -2899,6 +2930,11 @@ func (tx *Transaction) NewStoredDocumentJSONMaterializer(col *Collection) (*Stor
 	if err != nil {
 		tx.borrowedMatMu.Unlock()
 		return nil, err
+	}
+	if col.nativeIncarnation != 0 && (read.collection == nil || read.collection.incarnation != col.nativeIncarnation) {
+		relErr := read.releasePooled()
+		tx.borrowedMatMu.Unlock()
+		return nil, errors.Join(fmt.Errorf("%w: collection %q was replaced", ErrCollectionNotFound, col.name), relErr)
 	}
 	format := normalizedDocumentFormat(read.meta.Options.DocumentFormat)
 	if format == DocumentFormatTemplateV1 {
@@ -2913,6 +2949,7 @@ func (tx *Transaction) NewStoredDocumentJSONMaterializer(col *Collection) (*Stor
 		mat.nativeRead = read
 		mat.ownsNativeRead = true
 		mat.nativeReadPooled = true
+		mat.borrowedTx = tx
 		tx.registerBorrowedMaterializerLocked(mat)
 		tx.borrowedMatMu.Unlock()
 		return mat, nil

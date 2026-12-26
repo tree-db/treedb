@@ -526,6 +526,127 @@ func TestW11_4_TxBorrowedMaterializerRefreshRetiredAndCloseSafety(t *testing.T) 
 		}
 	}
 
+	// Part 4a: Repeated explicit open/close cycles on one pinned tx unregister
+	// closed materializers so tx.borrowedMaterializers stays O(1) (zero growth).
+	loopTx, err := mgr.BeginTransaction(TransactionOptions{Isolation: IsolationReadCommitted})
+	if err != nil {
+		t.Fatalf("BeginTransaction loopTx: %v", err)
+	}
+	for i := 0; i < 64; i++ {
+		lm, err := loopTx.NewStoredDocumentJSONMaterializer(col)
+		if err != nil {
+			_ = loopTx.Abort()
+			t.Fatalf("loopTx open %d: %v", i, err)
+		}
+		if err := lm.Close(); err != nil {
+			_ = loopTx.Abort()
+			t.Fatalf("loopTx close %d: %v", i, err)
+		}
+	}
+	loopTx.borrowedMatMu.Lock()
+	remainingTracked := len(loopTx.borrowedMaterializers)
+	capTracked := cap(loopTx.borrowedMaterializers)
+	loopTx.borrowedMatMu.Unlock()
+	if remainingTracked != 0 || capTracked > len(loopTx.borrowedMatInlineBuf) {
+		_ = loopTx.Abort()
+		t.Fatalf("expected O(1) borrowedMaterializers after open/close loop, got len=%d cap=%d", remainingTracked, capTracked)
+	}
+	if err := loopTx.Abort(); err != nil {
+		t.Fatalf("loopTx.Abort: %v", err)
+	}
+
+	// Part 4b: Foreign-DB collection falls back to standalone materializer
+	// without borrowing tx.nativeCapture.
+	_, _, foreignCol := w11_4_openTemplateNativeFixture(t, false)
+	if _, err := foreignCol.Insert(id1, w11_4_makeRowDoc(t, 1, 4242, "foreign", true)); err != nil {
+		t.Fatalf("foreignCol Insert: %v", err)
+	}
+	foreignStored, err := foreignCol.Get(id1)
+	if err != nil {
+		t.Fatalf("foreignCol Get: %v", err)
+	}
+	ftx, err := mgr.BeginTransaction(TransactionOptions{Isolation: IsolationReadCommitted})
+	if err != nil {
+		t.Fatalf("BeginTransaction ftx: %v", err)
+	}
+	foreignMat, err := ftx.NewStoredDocumentJSONMaterializer(foreignCol)
+	if err != nil {
+		_ = ftx.Abort()
+		t.Fatalf("ftx.NewStoredDocumentJSONMaterializer(foreignCol): %v", err)
+	}
+	if foreignMat.nativeRead != nil && foreignMat.nativeRead.borrowedCapture {
+		_ = foreignMat.Close()
+		_ = ftx.Abort()
+		t.Fatalf("foreign collection must NOT borrow ftx.nativeCapture")
+	}
+	foreignJSON, err := foreignMat.StoredDocumentJSON(foreignStored)
+	if err != nil || !bytes.Contains(foreignJSON, []byte(`"balance":4242`)) {
+		_ = foreignMat.Close()
+		_ = ftx.Abort()
+		t.Fatalf("foreignMat.StoredDocumentJSON: %s err=%v", foreignJSON, err)
+	}
+	if err := foreignMat.Close(); err != nil {
+		_ = ftx.Abort()
+		t.Fatalf("foreignMat.Close: %v", err)
+	}
+	if err := ftx.Abort(); err != nil {
+		t.Fatalf("ftx.Abort: %v", err)
+	}
+
+	// Part 4c: Drop + recreate collection incarnation mismatch rejects borrowing
+	// with ErrCollectionNotFound and releases the pooled read cleanly.
+	if _, err := mgr.CreateCollection(&CollectionMeta{
+		Name: "inc_w11_4",
+		Options: CollectionOptions{
+			Engine:         EngineRow,
+			DocumentFormat: DocumentFormatTemplateV1,
+			RowSchema: &RowSchema{
+				Columns: []RowColumnDef{
+					{Name: "id", Type: RowColInt64, PrimaryKey: true},
+					{Name: "balance", Type: RowColInt64},
+				},
+			},
+		},
+	}); err != nil {
+		t.Fatalf("CreateCollection inc_w11_4: %v", err)
+	}
+	oldCol, err := mgr.OpenCollection("inc_w11_4")
+	if err != nil {
+		t.Fatalf("OpenCollection oldCol: %v", err)
+	}
+	if _, err := mgr.DropCollection("inc_w11_4"); err != nil {
+		t.Fatalf("DropCollection inc_w11_4: %v", err)
+	}
+	if _, err := mgr.CreateCollection(&CollectionMeta{
+		Name: "inc_w11_4",
+		Options: CollectionOptions{
+			Engine:         EngineRow,
+			DocumentFormat: DocumentFormatTemplateV1,
+			RowSchema: &RowSchema{
+				Columns: []RowColumnDef{
+					{Name: "id", Type: RowColInt64, PrimaryKey: true},
+					{Name: "balance", Type: RowColInt64},
+				},
+			},
+		},
+	}); err != nil {
+		t.Fatalf("recreate inc_w11_4: %v", err)
+	}
+	incTx, err := mgr.BeginTransaction(TransactionOptions{Isolation: IsolationReadCommitted})
+	if err != nil {
+		t.Fatalf("BeginTransaction incTx: %v", err)
+	}
+	if badMat, err := incTx.NewStoredDocumentJSONMaterializer(oldCol); !errors.Is(err, ErrCollectionNotFound) {
+		if badMat != nil {
+			_ = badMat.Close()
+		}
+		_ = incTx.Abort()
+		t.Fatalf("expected ErrCollectionNotFound on stale incarnation, got mat=%v err=%v", badMat, err)
+	}
+	if err := incTx.Abort(); err != nil {
+		t.Fatalf("incTx.Abort: %v", err)
+	}
+
 	// Verify zero COW view / capture leaks after all transactions completed.
 	if views := w11_4_cowStatUint64(t, db, "treedb.cache.cow.views"); views != 0 {
 		t.Fatalf("leaked cow views after test: %d", views)

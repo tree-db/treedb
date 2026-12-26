@@ -944,6 +944,7 @@ type StoredDocumentJSONMaterializer struct {
 	recResolver         recordingTemplateV1Resolver
 	closeFn             func() error
 	beginForegroundRead func() func()
+	borrowedTx          *Transaction
 }
 
 // IsClosed reports whether Close has already been invoked on this materializer.
@@ -964,8 +965,8 @@ func (m *StoredDocumentJSONMaterializer) Close() error {
 		return nil
 	}
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	if m.closed.Load() {
+		m.mu.Unlock()
 		return nil
 	}
 	m.closed.Store(true)
@@ -980,9 +981,11 @@ func (m *StoredDocumentJSONMaterializer) Close() error {
 	nativeRead := m.nativeRead
 	ownsNativeRead := m.ownsNativeRead
 	nativeReadPooled := m.nativeReadPooled
+	borrowedTx := m.borrowedTx
 	m.closeFn = nil
 	m.ownsNativeRead = false
 	m.nativeReadPooled = false
+	m.borrowedTx = nil
 	m.beginForegroundRead = nil
 	m.nativeRead = nil
 	m.templateResolver = nil
@@ -994,16 +997,21 @@ func (m *StoredDocumentJSONMaterializer) Close() error {
 	m.lastTplRec = templateV1Record{}
 	m.recByID = nil
 	m.recResolver = recordingTemplateV1Resolver{}
+	var err error
 	if closeFn != nil {
-		return closeFn()
-	}
-	if nativeRead != nil && ownsNativeRead {
+		err = closeFn()
+	} else if nativeRead != nil && ownsNativeRead {
 		if nativeReadPooled {
-			return nativeRead.releasePooled()
+			err = nativeRead.releasePooled()
+		} else {
+			err = nativeRead.Close()
 		}
-		return nativeRead.Close()
 	}
-	return nil
+	m.mu.Unlock()
+	if borrowedTx != nil {
+		borrowedTx.unregisterBorrowedMaterializer(m)
+	}
+	return err
 }
 
 func (m *StoredDocumentJSONMaterializer) computeRetainedScratchBytesLocked() uint64 {

@@ -1038,21 +1038,59 @@ func buildNativeCRUDFinalPlan(name string, opts collectionOptions, runtimes []in
 	return buildNativeCRUDFinalPlanWithRootNames(name, "", "", opts, runtimes, changed, stateEntries, roots)
 }
 
-// buildNativeCRUDFinalPlanPooled builds a CRUD final plan using pooled plan and
-// scratch allocations for callers that own the plan lifecycle and invoke the
-// returned release function after consuming the plan.
+const nativeCRUDKeyArenaPoolMaxCap = 64 << 10
+
+var nativeCRUDKeyArenaPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, 0, 256)
+		return &b
+	},
+}
+
+func getNativeCRUDKeyArena(need int) (*[]byte, []byte) {
+	if need <= 0 || need > nativeCRUDKeyArenaPoolMaxCap {
+		return nil, nil
+	}
+	p := nativeCRUDKeyArenaPool.Get().(*[]byte)
+	buf := *p
+	if cap(buf) < need {
+		buf = make([]byte, 0, need)
+		*p = buf
+	}
+	return p, buf[:0]
+}
+
+func putNativeCRUDKeyArena(p *[]byte) {
+	if p == nil {
+		return
+	}
+	buf := *p
+	clear(buf[:cap(buf)])
+	if cap(buf) <= nativeCRUDKeyArenaPoolMaxCap {
+		*p = buf[:0]
+		nativeCRUDKeyArenaPool.Put(p)
+	}
+}
+
+// buildNativeCRUDFinalPlanPooled builds a CRUD final plan using a pooled plan
+// and lightweight bounded keyArena for callers that own the plan lifecycle and
+// invoke the returned release function after consuming the plan.
 func buildNativeCRUDFinalPlanPooled(name string, opts collectionOptions, runtimes []indexRuntime, changed []preparedBatchUpdate, stateEntries, roots int) (*directBufferedInsertPlan, func(), error) {
 	plan := getDirectBufferedInsertPlan()
-	scratch := getUpdateBatchPlanScratch(len(changed), len(runtimes))
-	built, err := buildNativeCRUDFinalPlanCore(plan, scratch, nil, name, "", "", opts, runtimes, changed, stateEntries, roots)
+	totalKeyBytes := 0
+	for i := range changed {
+		totalKeyBytes += len(changed[i].documentID)
+	}
+	keyArenaPtr, keyBuf := getNativeCRUDKeyArena(totalKeyBytes)
+	built, err := buildNativeCRUDFinalPlanCore(plan, nil, keyBuf, name, "", "", opts, runtimes, changed, stateEntries, roots)
 	if err != nil {
 		putDirectBufferedInsertPlan(plan)
-		putUpdateBatchPlanScratch(scratch)
+		putNativeCRUDKeyArena(keyArenaPtr)
 		return nil, nil, err
 	}
 	return built, func() {
 		putDirectBufferedInsertPlan(plan)
-		putUpdateBatchPlanScratch(scratch)
+		putNativeCRUDKeyArena(keyArenaPtr)
 	}, nil
 }
 

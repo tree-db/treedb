@@ -1660,6 +1660,15 @@ func (z *Zipper) SetTwigMetaCache(c *node.TwigMetaCache) {
 	z.twigMetaCache = c
 }
 
+// InvalidateTwigMetaCache removes metaPageID from z's pinned TwigMeta cache
+// when maintenance paths overwrite or retire a TwigMeta page directly.
+func (z *Zipper) InvalidateTwigMetaCache(metaPageID uint64) {
+	if z == nil || z.twigMetaCache == nil || metaPageID == 0 {
+		return
+	}
+	z.twigMetaCache.Delete(metaPageID)
+}
+
 // TwigMetaCache returns the attached pinned [TwigMeta, TwigBloom] cache, if any.
 func (z *Zipper) TwigMetaCache() *node.TwigMetaCache {
 	if z == nil {
@@ -5238,7 +5247,7 @@ func (z *Zipper) coalesceInternalChildren(entries []internalEntry, budget *maint
 		}
 		n := node.NewNode(data)
 		recordZipperNodeLoad(metrics, ref, *n, zipperNodeLoadPager)
-		if n.Type() != page.PageTypeInternal {
+		if n.Type() != page.PageTypeInternal || n.IsTwigMetaPage() || n.HasInternalTwigMeta() {
 			return nil, false, nil
 		}
 		return n, true, nil

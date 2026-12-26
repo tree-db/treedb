@@ -1061,6 +1061,19 @@ func (z *Zipper) HasAnyDirtyTwig(rootID uint64) (bool, error) {
 	return false, nil
 }
 
+type drainTrackingAllocator struct {
+	base      PageAllocator
+	allocated []uint64
+}
+
+func (a *drainTrackingAllocator) Alloc(hint uint64) (uint64, error) {
+	pid, err := a.base.Alloc(hint)
+	if err == nil && pid != 0 {
+		a.allocated = append(a.allocated, pid)
+	}
+	return pid, err
+}
+
 // DrainAllTwigDeltas walks the tree rooted at rootID, draining every dirty
 // height-1 twig (HasInternalTwigMeta() == true) into clean base leaves while
 // leaving clean twigs and untouched base leaves untouched.
@@ -1079,8 +1092,23 @@ func (z *Zipper) DrainAllTwigDeltas(ctx context.Context, rootID uint64, collectO
 		return result, false, err
 	}
 
-	scratch := z.acquireApplyScratch()
-	defer z.releaseApplyScratch(scratch)
+	tracker := &drainTrackingAllocator{base: z.allocator}
+	drainZ := z.CloneWithAllocator(tracker)
+	defer func() {
+		if err == nil || len(tracker.allocated) == 0 {
+			return
+		}
+		if freer, ok := z.allocator.(interface{ Free(uint64) error }); ok {
+			for i := len(tracker.allocated) - 1; i >= 0; i-- {
+				if freeErr := freer.Free(tracker.allocated[i]); freeErr != nil {
+					err = errors.Join(err, freeErr)
+				}
+			}
+		}
+	}()
+
+	scratch := drainZ.acquireApplyScratch()
+	defer drainZ.releaseApplyScratch(scratch)
 
 	var (
 		metrics    adaptive.Metrics
@@ -1098,7 +1126,7 @@ func (z *Zipper) DrainAllTwigDeltas(ctx context.Context, rootID uint64, collectO
 		cfg.rawLeaves = &rawLeaves
 	}
 
-	newRootRef, splits, didChange, err := z.drainTwigRecursive(ctx, page.PageChildRef(rootID), nil, nil, &metrics, &retired, scratch, cfg, 0)
+	newRootRef, splits, didChange, err := drainZ.drainTwigRecursive(ctx, page.PageChildRef(rootID), nil, nil, &metrics, &retired, scratch, cfg, 0)
 	if err != nil {
 		return result, false, err
 	}
@@ -1132,15 +1160,15 @@ func (z *Zipper) DrainAllTwigDeltas(ctx context.Context, rootID uint64, collectO
 					if child.Ref.Kind == page.ChildRefPage {
 						allocHint = child.Ref.Page
 					}
-					pid, aErr := z.allocator.Alloc(allocHint)
+					pid, aErr := drainZ.allocator.Alloc(allocHint)
 					if aErr != nil {
 						return result, false, aErr
 					}
-					data, gErr := z.pager.GetForWrite(pid)
+					data, gErr := drainZ.pager.GetForWrite(pid)
 					if gErr != nil {
 						return result, false, gErr
 					}
-					curBuilder = z.newPooledBuilderForType(data, page.PageTypeInternal, nil)
+					curBuilder = drainZ.newPooledBuilderForType(data, page.PageTypeInternal, nil)
 					curBuilder.SetPageID(pid)
 					curStartKey = child.Key
 					curBuilder.SetInternalFenceBoundsBorrowed(curStartKey, nil)
@@ -1153,15 +1181,15 @@ func (z *Zipper) DrainAllTwigDeltas(ctx context.Context, rootID uint64, collectO
 				if addErr == node.ErrNodeFull {
 					prevID := curBuilder.PageID()
 					finishCur()
-					pid, aErr := z.allocator.Alloc(prevID)
+					pid, aErr := drainZ.allocator.Alloc(prevID)
 					if aErr != nil {
 						return result, false, aErr
 					}
-					data, gErr := z.pager.GetForWrite(pid)
+					data, gErr := drainZ.pager.GetForWrite(pid)
 					if gErr != nil {
 						return result, false, gErr
 					}
-					curBuilder = z.newPooledBuilderForType(data, page.PageTypeInternal, nil)
+					curBuilder = drainZ.newPooledBuilderForType(data, page.PageTypeInternal, nil)
 					curBuilder.SetPageID(pid)
 					curStartKey = child.Key
 					curBuilder.SetInternalFenceBoundsBorrowed(curStartKey, nil)
@@ -1178,12 +1206,12 @@ func (z *Zipper) DrainAllTwigDeltas(ctx context.Context, rootID uint64, collectO
 			finishCur()
 			currentLevelNodes = nextLevelNodes
 		}
-		newRoot, err = z.ensureRootPage(currentLevelNodes[0].Key, currentLevelNodes[0].Ref, &metrics)
+		newRoot, err = drainZ.ensureRootPage(currentLevelNodes[0].Key, currentLevelNodes[0].Ref, &metrics)
 		if err != nil {
 			return result, false, err
 		}
 	} else {
-		newRoot, err = z.ensureRootPage([]byte{}, newRootRef, &metrics)
+		newRoot, err = drainZ.ensureRootPage([]byte{}, newRootRef, &metrics)
 		if err != nil {
 			return result, false, err
 		}

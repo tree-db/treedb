@@ -3,7 +3,9 @@ package db
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
+	"sync/atomic"
 	"testing"
 
 	"treedb.dev/engine/page"
@@ -504,4 +506,322 @@ func TestTwigLogOwnedSeekAndVacuumPreservesDirtyRetainedOlderRoot(t *testing.T) 
 	}); err != nil {
 		t.Fatalf("WithOneShotRead on rebuilt olderRoot: %v", err)
 	}
+}
+
+func TestTwigLogLeafGenerationPackValidationFailsWithoutDraining(t *testing.T) {
+	dir := t.TempDir()
+	opts := Options{
+		Dir:                            dir,
+		IndexOuterLeavesInValueLog:     true,
+		IndexInternalPrefixCompression: true,
+		IndexInternalCompactChildRefs:  true,
+		LeafPrefixCompression:          true,
+		IndexColumnarLeaves:            true,
+	}
+	d, err := Open(opts)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	leafLog := newRewriteWriter(ValueLogDirPath(dir), 0, 0, 64<<20)
+	leafLog.ConfigureLeafLog(LeafLogDirPath(dir), rewriteLeafLogLaneID, 1)
+	leafLog.cipher = d.frameCipher
+	leafLog.blockCompression = true
+	d.SetLeafPageLog(leafLog)
+	defer func() {
+		d.SetLeafPageLog(nil)
+		_ = leafLog.Close()
+		_ = d.Close()
+	}()
+
+	const baseN = 2000
+	valPad := bytes.Repeat([]byte("M"), 112)
+	b0 := d.NewBatch()
+	for i := 0; i < baseN; i++ {
+		k := fmt.Sprintf("user:%08d", i*2)
+		v := append([]byte(fmt.Sprintf("init:%08d:", i)), valPad...)
+		if err := b0.Set([]byte(k), v); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := b0.WriteSync(); err != nil {
+		t.Fatal(err)
+	}
+	_ = b0.Close()
+
+	// Create dirty twigs.
+	b1 := d.NewBatch()
+	for j := 0; j < 20; j++ {
+		idx := (j * 71) % baseN
+		k := fmt.Sprintf("user:%08d", idx*2)
+		if err := b1.Set([]byte(k), append([]byte(fmt.Sprintf("d1:%08d:", idx)), valPad...)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := b1.WriteSync(); err != nil {
+		t.Fatal(err)
+	}
+	_ = b1.Close()
+
+	if dirty, err := d.hasAnyDirtyTwigFast(); err != nil || !dirty {
+		t.Fatalf("expected dirty twigs before invalid pack, got dirty=%v err=%v", dirty, err)
+	}
+
+	// 1. Failing MaintenanceLimits must reject BEFORE draining dirty twigs.
+	_, err = d.LeafGenerationPack(context.Background(), LeafGenerationPackOptions{
+		GenerationIDs: []uint64{1},
+		Force:         true,
+		MaintenanceLimits: LeafGenerationMaintenanceLimits{
+			NativeEntries: 1,
+			NativeBytes:   1,
+			PagerPages:    1,
+		},
+	})
+	if !errors.Is(err, ErrLeafGenerationMaintenanceLimit) {
+		t.Fatalf("expected ErrLeafGenerationMaintenanceLimit, got %v", err)
+	}
+	if dirty, dErr := d.hasAnyDirtyTwigFast(); dErr != nil || !dirty {
+		t.Fatalf("MaintenanceLimits rejection drained dirty twigs: dirty=%v err=%v", dirty, dErr)
+	}
+
+	// 2. Invalid GenerationIDs selection must reject BEFORE draining dirty twigs.
+	_, err = d.LeafGenerationPack(context.Background(), LeafGenerationPackOptions{
+		GenerationIDs: []uint64{999999},
+		Force:         true,
+	})
+	if err == nil {
+		t.Fatal("expected error for nonexistent GenerationIDs")
+	}
+	if dirty, dErr := d.hasAnyDirtyTwigFast(); dErr != nil || !dirty {
+		t.Fatalf("invalid GenerationIDs rejection drained dirty twigs: dirty=%v err=%v", dirty, dErr)
+	}
+}
+
+func TestTwigLogLeafGenerationPackFromPlanAndFencedRebasePreservesDirtyTwigs(t *testing.T) {
+	dir := t.TempDir()
+	opts := Options{
+		Dir:                            dir,
+		IndexOuterLeavesInValueLog:     true,
+		IndexInternalPrefixCompression: true,
+		IndexInternalCompactChildRefs:  true,
+		LeafPrefixCompression:          true,
+		IndexColumnarLeaves:            true,
+	}
+	d, err := Open(opts)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	leafLog := newRewriteWriter(ValueLogDirPath(dir), 0, 0, 64<<20)
+	leafLog.ConfigureLeafLog(LeafLogDirPath(dir), rewriteLeafLogLaneID, 1)
+	leafLog.cipher = d.frameCipher
+	leafLog.blockCompression = true
+	d.SetLeafPageLog(leafLog)
+	defer func() {
+		if leafLog != nil {
+			d.SetLeafPageLog(nil)
+			_ = leafLog.Close()
+		}
+		if d != nil {
+			_ = d.Close()
+		}
+	}()
+
+	const baseN = 2000
+	model := make(map[string][]byte, baseN+100)
+	valPad := bytes.Repeat([]byte("P"), 112)
+
+	// 1. Bulk-load base keys into generation 1.
+	b0 := d.NewBatch()
+	for i := 0; i < baseN; i++ {
+		k := fmt.Sprintf("user:%08d", i*2)
+		v := append([]byte(fmt.Sprintf("g1:%08d:", i)), valPad...)
+		if err := b0.Set([]byte(k), v); err != nil {
+			t.Fatal(err)
+		}
+		model[k] = append([]byte(nil), v...)
+	}
+	if err := b0.WriteSync(); err != nil {
+		t.Fatal(err)
+	}
+	_ = b0.Close()
+
+	// 2. Apply sparse dirty-twig batch (delta pages ALSO land in gen 1!) with
+	//    overwrites, inserts, and tombstones, then seal gen 1 so gen 1 is a
+	//    sealed candidate containing BOTH base leaves AND delta run pages!
+	b1 := d.NewBatch()
+	for j := 0; j < 20; j++ {
+		idx := (j * 71) % baseN
+		k := fmt.Sprintf("user:%08d", idx*2)
+		if j%5 == 0 {
+			if err := b1.Delete([]byte(k)); err != nil {
+				t.Fatal(err)
+			}
+			delete(model, k)
+		} else {
+			v := append([]byte(fmt.Sprintf("g1d:%07d:", idx)), valPad...)
+			if err := b1.Set([]byte(k), v); err != nil {
+				t.Fatal(err)
+			}
+			model[k] = append([]byte(nil), v...)
+		}
+	}
+	if err := b1.WriteSync(); err != nil {
+		t.Fatal(err)
+	}
+	_ = b1.Close()
+	if err := leafLog.Flush(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Rotate leaf_vlog segment so the next write seals generation 1 and lands in generation 2.
+	if err := leafLog.rotateLeaf(); err != nil {
+		t.Fatalf("rotateLeaf: %v", err)
+	}
+
+	// Apply a second sparse dirty-twig batch (delta pages land in gen 2, while
+	// base leaves + run[1] delta pages are in sealed gen 1!).
+	b2 := d.NewBatch()
+	for j := 0; j < 15; j++ {
+		idx := (j*83 + 3) % baseN
+		k := fmt.Sprintf("user:%08d", idx*2+1) // new odd keys
+		v := append([]byte(fmt.Sprintf("g2d:%07d:", idx)), valPad...)
+		if err := b2.Set([]byte(k), v); err != nil {
+			t.Fatal(err)
+		}
+		model[k] = append([]byte(nil), v...)
+	}
+	if err := b2.WriteSync(); err != nil {
+		t.Fatal(err)
+	}
+	_ = b2.Close()
+	if err := leafLog.Flush(); err != nil {
+		t.Fatal(err)
+	}
+
+	if dirty, err := d.hasAnyDirtyTwigFast(); err != nil || !dirty {
+		t.Fatalf("expected dirty twigs before LeafGenerationPackFromPlan, got dirty=%v err=%v", dirty, err)
+	}
+
+	verifyModel := func(dbInst *DB) {
+		t.Helper()
+		for k, wantV := range model {
+			gotV, gErr := dbInst.Get([]byte(k))
+			if gErr != nil || !bytes.Equal(gotV, wantV) {
+				t.Fatalf("Get(%q): got_len=%d err=%v want_len=%d", k, len(gotV), gErr, len(wantV))
+			}
+		}
+		// Spot-check tombstoned keys stay deleted (DB.Get returns (nil, nil) on miss).
+		for j := 0; j < 20; j += 5 {
+			idx := (j * 71) % baseN
+			k := fmt.Sprintf("user:%08d", idx*2)
+			if _, exists := model[k]; exists {
+				continue
+			}
+			if gotV, gErr := dbInst.Get([]byte(k)); gErr != nil || gotV != nil {
+				t.Fatalf("tombstoned key %q resurrected: val=%q err=%v", k, gotV, gErr)
+			}
+		}
+	}
+
+	// 3. Invoke LeafGenerationPackFromPlan DIRECTLY while dirty twigs exist
+	//    (packing sealed gen 1 containing both base leaves and run[1] delta pages)
+	//    AND inject a foreground sparse dirty-twig write right after copy completes
+	//    (before writeMu is acquired) via leafGenerationPackCopyComplete to
+	//    deterministically exercise fencedRebase!
+	var hookFired atomic.Bool
+	var hookErr error
+	unhook := registerLeafGenerationPackCopyHook(func(ev leafGenerationPackCopyEvent) {
+		if ev.Phase != leafGenerationPackCopyComplete || !hookFired.CompareAndSwap(false, true) {
+			return
+		}
+		bh := d.NewBatch()
+		for j := 0; j < 12; j++ {
+			idx := (j*67 + 11) % baseN
+			k := fmt.Sprintf("user:%08d", idx*2)
+			if j%4 == 0 {
+				if err := bh.Delete([]byte(k)); err != nil {
+					hookErr = err
+					_ = bh.Close()
+					return
+				}
+				delete(model, k)
+			} else {
+				v := append([]byte(fmt.Sprintf("reb:%07d:", idx)), valPad...)
+				if err := bh.Set([]byte(k), v); err != nil {
+					hookErr = err
+					_ = bh.Close()
+					return
+				}
+				model[k] = append([]byte(nil), v...)
+			}
+		}
+		if err := bh.WriteSync(); err != nil {
+			hookErr = err
+			_ = bh.Close()
+			return
+		}
+		_ = bh.Close()
+		hookErr = leafLog.Flush()
+	})
+	defer unhook()
+
+	packStats, err := d.LeafGenerationPackFromPlan(context.Background(), LeafGenerationPackFromPlanOptions{
+		Force:          true,
+		Sync:           true,
+		MaxGenerations: 1,
+	})
+	if hookErr != nil {
+		t.Fatalf("fencedRebase foreground write hook failed: %v", hookErr)
+	}
+	if err != nil {
+		t.Fatalf("LeafGenerationPackFromPlan with dirty twigs + fencedRebase: %v", err)
+	}
+	if packStats.GenerationsMatched == 0 {
+		t.Fatalf("expected LeafGenerationPackFromPlan to pack at least 1 generation, got stats=%+v", packStats)
+	}
+	if !hookFired.Load() {
+		t.Fatalf("expected fencedRebase foreground write hook to fire during LeafGenerationPackFromPlan")
+	}
+
+	// Verify dirty twigs survived LeafGenerationPackFromPlan + fencedRebase intact!
+	verifyModel(d)
+	if dirty, err := d.hasAnyDirtyTwigFast(); err != nil || !dirty {
+		t.Fatalf("expected dirty twigs preserved across LeafGenerationPackFromPlan, got dirty=%v err=%v", dirty, err)
+	}
+
+	// 4. Close and reopen cleanly, verify 100% of dirty twig puts/tombstones,
+	//    then verify DrainAllTwigDeltas + VacuumIndexOnline succeed cleanly!
+	d.SetLeafPageLog(nil)
+	if err := leafLog.Close(); err != nil {
+		t.Fatal(err)
+	}
+	leafLog = nil
+	if err := d.Close(); err != nil {
+		t.Fatal(err)
+	}
+	d = nil
+
+	d2, err := Open(opts)
+	if err != nil {
+		t.Fatalf("Reopen after LeafGenerationPackFromPlan: %v", err)
+	}
+	leafLog2 := newRewriteWriter(ValueLogDirPath(dir), 0, 0, 64<<20)
+	leafLog2.ConfigureLeafLog(LeafLogDirPath(dir), rewriteLeafLogLaneID, 50)
+	leafLog2.cipher = d2.frameCipher
+	leafLog2.blockCompression = true
+	d2.SetLeafPageLog(leafLog2)
+	defer func() {
+		d2.SetLeafPageLog(nil)
+		_ = leafLog2.Close()
+		_ = d2.Close()
+	}()
+
+	verifyModel(d2)
+	if err := d2.DrainAllTwigDeltas(context.Background()); err != nil {
+		t.Fatalf("DrainAllTwigDeltas after pack+reopen: %v", err)
+	}
+	verifyModel(d2)
+	if err := d2.VacuumIndexOnline(context.Background()); err != nil {
+		t.Fatalf("VacuumIndexOnline after pack+reopen+drain: %v", err)
+	}
+	verifyModel(d2)
 }

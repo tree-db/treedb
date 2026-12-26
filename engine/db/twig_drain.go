@@ -13,19 +13,38 @@ import (
 
 // hasAnyDirtyTwigFast reports whether the active user root currently has any
 // dirty height-1 twig deltas (O(1) on clean trees via the root dirty hint).
+// Pins baseSeq in idx.registry under rootReuseMu + db.mu before scanning so
+// concurrent commits cannot reuse pages out from under HasAnyDirtyTwig.
 func (db *DB) hasAnyDirtyTwigFast() (bool, error) {
 	if db == nil || !db.indexOuterLeavesInValueLog {
 		return false, nil
 	}
+	db.rootReuseMu.RLock()
+	db.mu.RLock()
 	idx := db.idx.Load()
-	if idx == nil || idx.zipper == nil {
+	if idx == nil || idx.zipper == nil || db.meta.UserRootPageID == 0 {
+		db.mu.RUnlock()
+		db.rootReuseMu.RUnlock()
 		return false, nil
 	}
-	db.mu.RLock()
 	rootID := db.meta.UserRootPageID
+	baseSeq := db.meta.CommitSeq
+	var (
+		regID       int64
+		registerErr error
+		registered  bool
+	)
+	if idx.registry != nil {
+		regID, registerErr = idx.registry.RegisterWithOwner(baseSeq, lifecycle.PinOwnerSnapshot)
+		registered = registerErr == nil
+	}
 	db.mu.RUnlock()
-	if rootID == 0 {
-		return false, nil
+	db.rootReuseMu.RUnlock()
+	if registerErr != nil {
+		return false, registerErr
+	}
+	if registered {
+		defer idx.registry.Unregister(regID)
 	}
 	return idx.zipper.HasAnyDirtyTwig(rootID)
 }
@@ -177,17 +196,7 @@ func (db *DB) drainAllTwigDeltasLocked(ctx context.Context) (retErr error) {
 	}
 
 	// Fast read-only precheck without taking writeMu or durablePublishMu.
-	idxPre := db.idx.Load()
-	if idxPre == nil || idxPre.zipper == nil {
-		return nil
-	}
-	db.mu.RLock()
-	preRoot := db.meta.UserRootPageID
-	db.mu.RUnlock()
-	if preRoot == 0 {
-		return nil
-	}
-	hasDirty, err := idxPre.zipper.HasAnyDirtyTwig(preRoot)
+	hasDirty, err := db.hasAnyDirtyTwigFast()
 	if err != nil {
 		return err
 	}

@@ -2763,6 +2763,9 @@ func treeUsesAllOuterLeafRefsWalk(p *pager.Pager, id uint64) (allOuter bool, has
 			return true, false, nil
 		}
 		if n.InternalLeafLogRefsEnabled() {
+			if n.IsTwigMetaPage() || n.HasInternalTwigMeta() {
+				return false, false, nil
+			}
 			// Validate all leaf-ref entries in a single linear,
 			// allocation-free pass without reconstructing separator keys.
 			if err := n.ValidateInternalLeafLogRefs(); err != nil {

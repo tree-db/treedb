@@ -3,6 +3,7 @@ package zipper_test
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"sort"
 	"testing"
@@ -505,4 +506,260 @@ func TestTwigLog_MultiRunFoldDrainAndPrecedence(t *testing.T) {
 		rootID = resAuto.RootID
 	}
 	verifyTreeMatchesModel(t, p, leafLog, rootID, model, []string{"a-before-all", "z-after-all"})
+}
+
+// buildHeight2TwigTree constructs a height-2 tree with multiple height-1 twigs
+// where only the left subtree (prefix "a-") has dirty twig deltas while the
+// right subtree (prefix "z-") remains completely clean.
+func buildHeight2TwigTree(t *testing.T, customAlloc zipper.PageAllocator) (*pager.Pager, *twigTestLeafLog, *zipper.Zipper, uint64, map[string][]byte) {
+	t.Helper()
+	p, err := pager.Open(t.TempDir()+"/index.db", 64*1024)
+	if err != nil {
+		t.Fatalf("pager.Open: %v", err)
+	}
+	if _, err := p.Alloc(2); err != nil {
+		t.Fatalf("pager.Alloc meta: %v", err)
+	}
+	var alloc zipper.PageAllocator = freelist.New(p, 0)
+	if customAlloc != nil {
+		alloc = customAlloc
+	}
+	leafLog := newTwigTestLeafLog()
+	z := zipper.New(p, alloc)
+	z.SetOuterLeavesInValueLog(true)
+	z.SetTwigLogEnabled(true)
+	z.SetLeafPageLog(leafLog)
+	z.SetLeafPageReader(leafLog)
+	z.SetLeafPrefixCompression(true)
+	z.SetIndexColumnarLeaves(true)
+	z.SetIndexInternalPrefixCompression(true, true)
+
+	// Load enough keys across "a-" and "z-" ranges to force a height-2 tree
+	// with multiple height-1 twigs (>350 leaves exceeds 1 prefix-compressed twig).
+	const perSide = 12000
+	model := make(map[string][]byte, perSide*2+64)
+	valPad := bytes.Repeat([]byte("V"), 96)
+	b0 := batch.New(nil, page.DefaultInlineThreshold)
+	for i := 0; i < perSide; i++ {
+		ka := fmt.Sprintf("a-%08d", i*2)
+		va := append([]byte(fmt.Sprintf("va-%08d:", i)), valPad...)
+		b0.Set([]byte(ka), va)
+		model[ka] = append([]byte(nil), va...)
+
+		kz := fmt.Sprintf("z-%08d", i*2)
+		vz := append([]byte(fmt.Sprintf("vz-%08d:", i)), valPad...)
+		b0.Set([]byte(kz), vz)
+		model[kz] = append([]byte(nil), vz...)
+	}
+	res0, err := z.ApplyWithOptions(0, b0, zipper.ApplyOptions{CollectOldPointerRefs: true})
+	if err != nil {
+		t.Fatalf("bulk apply: %v", err)
+	}
+	rootID := res0.RootID
+	rootData, err := p.Get(rootID)
+	if err != nil {
+		t.Fatalf("pager.Get(root): %v", err)
+	}
+	rn := node.NewNodeView(rootData)
+	if rn.Type() != page.PageTypeInternal || rn.InternalLeafLogRefsEnabled() {
+		t.Fatalf("expected height>=2 root (non-leaf-log internal), got type=%d leafLog=%v count=%d", rn.Type(), rn.InternalLeafLogRefsEnabled(), rn.Count())
+	}
+
+	// Sparse writes strictly in the "a-" subtree to dirty left twigs while
+	// leaving "z-" sibling twigs clean.
+	bDirty := batch.New(nil, page.DefaultInlineThreshold)
+	for j := 0; j < 20; j++ {
+		idx := j * 113
+		if idx >= perSide {
+			break
+		}
+		ka := fmt.Sprintf("a-%08d", idx*2)
+		va := append([]byte(fmt.Sprintf("dirty-%04d:", j)), valPad...)
+		bDirty.Set([]byte(ka), va)
+		model[ka] = append([]byte(nil), va...)
+	}
+	res1, err := z.ApplyWithOptions(rootID, bDirty, zipper.ApplyOptions{CollectOldPointerRefs: true})
+	if err != nil {
+		t.Fatalf("dirty apply: %v", err)
+	}
+	rootID = res1.RootID
+	dirty, err := z.HasAnyDirtyTwig(rootID)
+	if err != nil || !dirty {
+		t.Fatalf("expected dirty height-2 root, got dirty=%v err=%v", dirty, err)
+	}
+	return p, leafLog, z, rootID, model
+}
+
+func TestTwigLogSpanNativePreservesSubtreeDirtyHintOnCleanSiblingWrite(t *testing.T) {
+	p, leafLog, z, rootID, model := buildHeight2TwigTree(t, nil)
+	defer func() { _ = p.Close() }()
+
+	// Case 1: Reopen-equivalent DisableTwigLog (z.SetTwigLogEnabled(false)) with
+	// SpanNativeApply=true writing ONLY to clean rightmost sibling subtree ("z-00023998").
+	// Must fall back from SpanNativeApply and preserve HasAnyDirtyTwig(newRoot) == true!
+	z.SetTwigLogEnabled(false)
+	bClean1 := batch.New(nil, page.DefaultInlineThreshold)
+	bClean1.Set([]byte("z-00023998"), []byte("clean-sibling-update-1"))
+	model["z-00023998"] = []byte("clean-sibling-update-1")
+	res1, err := z.ApplyWithOptions(rootID, bClean1, zipper.ApplyOptions{
+		CollectOldPointerRefs: true,
+		SpanNativeApply:       true,
+	})
+	if err != nil {
+		t.Fatalf("ApplyWithOptions(DisableTwigLog, clean sibling): %v", err)
+	}
+	if res1.SpanNativeFallbackReason != "twig_delta_drain_required" {
+		t.Fatalf("SpanNativeFallbackReason=%q want %q", res1.SpanNativeFallbackReason, "twig_delta_drain_required")
+	}
+	rootID = res1.RootID
+	if dirty, err := z.HasAnyDirtyTwig(rootID); err != nil || !dirty {
+		t.Fatalf("after DisableTwigLog clean-sibling write, HasAnyDirtyTwig=%v err=%v want true", dirty, err)
+	}
+
+	// Case 2: TwigLog re-enabled, pointer-bearing batch (ineligible for Twig-Log)
+	// with SpanNativeApply=true writing ONLY to clean rightmost sibling subtree ("z-00023996").
+	z.SetTwigLogEnabled(true)
+	bPtr := batch.New(nil, page.DefaultInlineThreshold)
+	bPtr.SetPointer([]byte("z-00023996"), page.ValuePtr{FileID: page.ValueLogFileID(9), Offset: 128, Length: 64})
+	res2, err := z.ApplyWithOptions(rootID, bPtr, zipper.ApplyOptions{
+		CollectOldPointerRefs: true,
+		SpanNativeApply:       true,
+	})
+	if err != nil {
+		t.Fatalf("ApplyWithOptions(pointer batch, clean sibling): %v", err)
+	}
+	if res2.SpanNativeFallbackReason != "twig_delta_drain_required" {
+		t.Fatalf("pointer batch SpanNativeFallbackReason=%q want %q", res2.SpanNativeFallbackReason, "twig_delta_drain_required")
+	}
+	rootID = res2.RootID
+	if dirty, err := z.HasAnyDirtyTwig(rootID); err != nil || !dirty {
+		t.Fatalf("after pointer clean-sibling write, HasAnyDirtyTwig=%v err=%v want true", dirty, err)
+	}
+
+	// DrainAllTwigDeltas must find and drain the untouched dirty "a-" subtree!
+	drainRes, changed, err := z.DrainAllTwigDeltas(context.Background(), rootID, true)
+	if err != nil || !changed {
+		t.Fatalf("DrainAllTwigDeltas changed=%v err=%v want true,nil", changed, err)
+	}
+	rootID = drainRes.RootID
+	if dirty, err := z.HasAnyDirtyTwig(rootID); err != nil || dirty {
+		t.Fatalf("after DrainAllTwigDeltas expected clean tree, got dirty=%v err=%v", dirty, err)
+	}
+	delete(model, "z-00023996") // pointer entry verified separately below
+	tr := tree.New(p, leafLog, rootID)
+	for k, wantV := range model {
+		if k != "a-00000000" && k != "a-00000226" && k != "z-00023998" {
+			continue
+		}
+		got, gErr := tr.Get([]byte(k))
+		if gErr != nil || !bytes.Equal(got, wantV) {
+			t.Fatalf("Get(%q): got=%q err=%v want=%q", k, got, gErr, wantV)
+		}
+	}
+}
+
+type cancelAfterAllocTracker struct {
+	base       *freelist.Allocator
+	armCancel  bool
+	cancelAt   int
+	allocCount int
+	cancelFn   context.CancelFunc
+	live       map[uint64]struct{}
+	freedCount int
+}
+
+func (a *cancelAfterAllocTracker) Alloc(hint uint64) (uint64, error) {
+	pid, err := a.base.Alloc(hint)
+	if err != nil {
+		return 0, err
+	}
+	if a.armCancel {
+		a.allocCount++
+		if a.live == nil {
+			a.live = make(map[uint64]struct{})
+		}
+		a.live[pid] = struct{}{}
+		if a.allocCount >= a.cancelAt && a.cancelFn != nil {
+			a.cancelFn()
+		}
+	}
+	return pid, nil
+}
+
+func (a *cancelAfterAllocTracker) Free(id uint64) error {
+	delete(a.live, id)
+	a.freedCount++
+	return a.base.Free(id)
+}
+
+func TestTwigLogDrainAllTwigDeltasFreesAllocatedPagesOnContextCancel(t *testing.T) {
+	p, err := pager.Open(t.TempDir()+"/index.db", 64*1024)
+	if err != nil {
+		t.Fatalf("pager.Open: %v", err)
+	}
+	defer func() { _ = p.Close() }()
+	if _, err := p.Alloc(2); err != nil {
+		t.Fatalf("pager.Alloc: %v", err)
+	}
+	tracker := &cancelAfterAllocTracker{base: freelist.New(p, 0)}
+	leafLog := newTwigTestLeafLog()
+	z := zipper.New(p, tracker)
+	z.SetOuterLeavesInValueLog(true)
+	z.SetTwigLogEnabled(true)
+	z.SetLeafPageLog(leafLog)
+	z.SetLeafPageReader(leafLog)
+	z.SetLeafPrefixCompression(true)
+	z.SetIndexColumnarLeaves(true)
+	z.SetIndexInternalPrefixCompression(true, true)
+
+	// Build a height-2 tree and dirty MULTIPLE distinct height-1 twigs so
+	// canceling ctx after the first twig drains aborts mid-tree!
+	const n = 24000
+	valPad := bytes.Repeat([]byte("D"), 96)
+	b0 := batch.New(nil, page.DefaultInlineThreshold)
+	for i := 0; i < n; i++ {
+		k := fmt.Sprintf("k-%08d", i*2)
+		v := append([]byte(fmt.Sprintf("v-%08d:", i)), valPad...)
+		b0.Set([]byte(k), v)
+	}
+	res0, err := z.ApplyWithOptions(0, b0, zipper.ApplyOptions{})
+	if err != nil {
+		t.Fatalf("bulk apply: %v", err)
+	}
+	rootID := res0.RootID
+
+	b1 := batch.New(nil, page.DefaultInlineThreshold)
+	for i := 0; i < n; i += 250 {
+		k := fmt.Sprintf("k-%08d", i*2)
+		v := append([]byte(fmt.Sprintf("d-%08d:", i)), valPad...)
+		b1.Set([]byte(k), v)
+	}
+	res1, err := z.ApplyWithOptions(rootID, b1, zipper.ApplyOptions{})
+	if err != nil {
+		t.Fatalf("dirty apply: %v", err)
+	}
+	rootID = res1.RootID
+	if dirty, err := z.HasAnyDirtyTwig(rootID); err != nil || !dirty {
+		t.Fatalf("expected dirty twigs, got dirty=%v err=%v", dirty, err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	tracker.armCancel = true
+	tracker.cancelAt = 1
+	tracker.cancelFn = cancel
+
+	_, changed, err := z.DrainAllTwigDeltas(ctx, rootID, false)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got changed=%v err=%v", changed, err)
+	}
+	if tracker.allocCount == 0 {
+		t.Fatalf("expected at least 1 allocation before cancellation")
+	}
+	if len(tracker.live) != 0 {
+		t.Fatalf("leaked %d unpublished allocated pages on abort: %v", len(tracker.live), tracker.live)
+	}
+	if tracker.freedCount != tracker.allocCount {
+		t.Fatalf("freedCount=%d != allocCount=%d", tracker.freedCount, tracker.allocCount)
+	}
 }

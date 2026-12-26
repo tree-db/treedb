@@ -1139,6 +1139,9 @@ func (z *Zipper) ApplyWithOptions(rootID uint64, b *batch.Batch, opts ApplyOptio
 		prepareStart := time.Now()
 		prepared, err = z.PrepareReadOnly(rootID, b, opts.ReadOnlyPrepare)
 		preparedNs = elapsedNsSince(prepareStart)
+		if hasRootNode && rootNode.HasTwigSubtreeDirty() {
+			prepared.HasTwigDeltas = true
+		}
 		result.ReadOnlyPrepare = prepared
 		result.ReadOnlyPrepareNs = preparedNs
 		workerTarget := readOnlyWorkerTarget(opts)
@@ -1478,7 +1481,7 @@ func (z *Zipper) prepareReadOnlyRecursive(ref page.ChildRef, ops []batch.Entry, 
 		if depth > maxReadOnlyPrepareDepth {
 			return fmt.Errorf("%w: internal page cycle or excessive depth %d", ErrSpanNativeReducerValidation, depth)
 		}
-		if oldNode.HasInternalTwigMeta() {
+		if oldNode.HasInternalTwigMeta() || oldNode.HasTwigSubtreeDirty() {
 			result.HasTwigDeltas = true
 		}
 		count := oldNode.Count()

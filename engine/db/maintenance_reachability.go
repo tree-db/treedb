@@ -2089,7 +2089,7 @@ func computeProtectedLeafMult(ctx context.Context, snap *Snapshot, protectedRoot
 			continue
 		case page.PageTypeInternal:
 			var err error
-			if !verifyAlways && n.InternalLeafLogRefsEnabled() {
+			if !verifyAlways && n.InternalLeafLogRefsEnabled() && !n.HasInternalTwigMeta() {
 				err = n.ForEachInternalLeafLogFileID(func(uint32) error {
 					hasLeafRefs = true
 					return nil

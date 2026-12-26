@@ -752,3 +752,111 @@ func TestW10_5_NativeFlatCombinerDualFenceABvsBADeadlockFreedom(t *testing.T) {
 		t.Fatal("expected dual-fence commits to coalesce into native waves")
 	}
 }
+
+func TestW10_5_NativeFlatCombinerJournalCapacityCapNoSpuriousBarrier(t *testing.T) {
+	// Two individually-fitting point-effect commits (jCap/2 + 1 each) exceed
+	// c.txnJournalCapacity() when combined into one wave; Step A's cumulative
+	// cap must fall back cleanly pre-LSN so txnhistory never collapses into a
+	// spurious CapacityBarrierEffect.
+	cache, backend := nativeBridgeFixture(t, true)
+	w10_5_SeedSemanticRoot(t, cache, backend)
+
+	jCap := cache.cow.txnJournalCapacity()
+	if jCap < 8 {
+		t.Fatalf("unexpected tiny txnJournalCapacity=%d", jCap)
+	}
+	perTxnEffects := jCap/2 + 1
+	if perTxnEffects > cowNativeFlatCombinerMaxGroupEffects {
+		perTxnEffects = cowNativeFlatCombinerMaxGroupEffects/2 + 1
+	}
+	if perTxnEffects > jCap {
+		t.Fatalf("test sizing bug: perTxnEffects=%d > jCap=%d", perTxnEffects, jCap)
+	}
+
+	// Hold writerMu briefly so both workers enqueue together into the SAME native
+	// combiner wave; Step A's cumulative journal-capacity cap must reject the
+	// second member (causing clean pre-LSN fallback for both) so txnhistory never
+	// collapses into a spurious CapacityBarrierEffect, while both commits still
+	// succeed individually without evicting each other's startSeq.
+	const workers = 2
+	var (
+		ready atomic.Int32
+		start = make(chan struct{})
+		wg    sync.WaitGroup
+		errCh = make(chan error, workers)
+		ns    = txnhistory.Namespace{Kind: txnhistory.CollectionNamespace, Collection: 1, Domain: 1, Interpretation: 1}
+	)
+	cache.cow.writerMu.Lock()
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			tx, err := backend.BeginNativeConditionalTxn()
+			if err != nil {
+				errCh <- err
+				return
+			}
+			effects := make([]txnhistory.Effect, perTxnEffects)
+			for i := range effects {
+				effects[i] = txnhistory.Effect{
+					Namespace: ns,
+					Kind:      txnhistory.PointEffect,
+					Key:       []byte(fmt.Sprintf("cap-w%02d-k%04d", id, i)),
+				}
+			}
+			key := fmt.Sprintf("cap-primary-w%02d", id)
+			pub, _ := w10_5_NewNativePub(t, cache, tx, key, nil, nil, nil)
+			pub.Effects = effects
+			intent := w10_5_NativeIntent(t, backend, key)
+			ready.Add(1)
+			<-start
+			res, err := tx.CommitNative(pub, intent, false)
+			_ = tx.Close()
+			if err != nil || !res.LogicalInstalled {
+				errCh <- fmt.Errorf("worker %d commit failed: res=%+v err=%v", id, res, err)
+			}
+		}(w)
+	}
+	for ready.Load() < workers {
+		time.Sleep(time.Millisecond)
+	}
+	close(start)
+	// Wait until at least 1 follower reaches the combiner queue (leader + follower = 2).
+	deadline := time.Now().Add(2 * time.Second)
+	for cache.cowCombiner.queued.Load() < 1 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	cache.cow.writerMu.Unlock()
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatal(err)
+	}
+
+	if cache.cow.journal == nil {
+		t.Fatal("expected COW txn journal to be active")
+	}
+	bStats := cache.cow.journal.BarrierStats()
+	if bStats.EffectCapacity != 0 || bStats.ByteCapacity != 0 {
+		t.Fatalf("expected ZERO spurious capacity barriers from wave combining, got EffectCapacity=%d ByteCapacity=%d",
+			bStats.EffectCapacity, bStats.ByteCapacity)
+	}
+	if cache.cowCombiner.nativeFallbacks.Load() == 0 {
+		t.Fatal("expected wave-cap pre-LSN fallbacks > 0 when combined effects exceed journal capacity")
+	}
+
+	// Verify releaseNativeWaveScratch discards oversized maps/slices instead of
+	// pooling them.
+	big := acquireNativeWaveScratch()
+	for i := 0; i < cowNativeFlatCombinerMaxRetainCap+16; i++ {
+		big.writeKeys[nativeWavePointKey{ns: ns, key: fmt.Sprintf("big-%d", i)}] = struct{}{}
+	}
+	big.combinedEffects = make([]txnhistory.Effect, cowNativeFlatCombinerMaxRetainCap+16)
+	releaseNativeWaveScratch(big)
+	reused := acquireNativeWaveScratch()
+	if cap(reused.combinedEffects) > cowNativeFlatCombinerMaxRetainCap {
+		t.Fatalf("oversized scratch was returned to pool: cap=%d > maxRetain=%d",
+			cap(reused.combinedEffects), cowNativeFlatCombinerMaxRetainCap)
+	}
+	releaseNativeWaveScratch(reused)
+}

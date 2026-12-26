@@ -17,7 +17,10 @@ import (
 	"time"
 
 	treedb "treedb.dev"
+	backenddb "treedb.dev/engine/db"
 	"treedb.dev/internal/commitlog"
+	"treedb.dev/internal/memtable"
+	"treedb.dev/internal/node"
 )
 
 func w10_5_FindActiveCommandWALSegment(t *testing.T, dir string) string {
@@ -862,4 +865,145 @@ func BenchmarkW10_5_NativeCommitSolo1(b *testing.B) {
 	b.Run("relaxed", func(b *testing.B) {
 		w10_5_BenchNativeCommitParallel(b, treedb.ProfileCommandWALRelaxed, 1)
 	})
+}
+
+func TestW10_5_PrepareCombinedNativePrimaryDocumentGenerationExactCountAndOverflow(t *testing.T) {
+	dir := t.TempDir()
+	db, mgr := w10_5_OpenProfileManager(t, dir, treedb.ProfileCommandWALDurable)
+	defer func() {
+		_ = mgr.Close()
+		_ = db.Close()
+	}()
+
+	for _, name := range []string{"w10_5_gen_a", "w10_5_gen_b", "w10_5_gen_c"} {
+		if _, err := mgr.CreateCollection(&CollectionMeta{Name: name}); err != nil {
+			t.Fatalf("CreateCollection(%s): %v", name, err)
+		}
+		w10_5_SeedDoc(t, mgr, name, "seed", []byte(`{"v":0}`))
+	}
+
+	backend, err := db.NativeSemanticBackend()
+	if err != nil {
+		t.Fatalf("NativeSemanticBackend: %v", err)
+	}
+	tx, err := backend.BeginNativeConditionalTxn()
+	if err != nil {
+		t.Fatalf("BeginNativeConditionalTxn: %v", err)
+	}
+	defer tx.Close()
+
+	base, ok := tx.State().(*nativeEngineVersion)
+	if !ok || base == nil {
+		t.Fatalf("expected *nativeEngineVersion, got %T", tx.State())
+	}
+	exact := backend.AcquireSnapshot()
+	defer exact.Close()
+
+	colA, okA := base.names.Get("w10_5_gen_a")
+	colB, okB := base.names.Get("w10_5_gen_b")
+	colC, okC := base.names.Get("w10_5_gen_c")
+	if !okA || !okB || !okC {
+		t.Fatalf("missing seeded collections: a=%v b=%v c=%v", okA, okB, okC)
+	}
+
+	type bindingSpec struct {
+		col *nativeCollectionState
+		key string
+	}
+	makePlan := func(specs ...bindingSpec) *nativeJSONLogicalGroup {
+		g := &nativeJSONLogicalGroup{
+			bindings: make([]nativeJSONTxnBinding, len(specs)),
+			count:    len(specs),
+			custody:  &nativeMutationCustody{},
+		}
+		for i, sp := range specs {
+			g.bindings[i] = nativeJSONTxnBinding{
+				name:        sp.col.schema.meta.Name,
+				incarnation: sp.col.incarnation,
+				plan: &nativeJSONLogicalInsert{
+					name:        sp.col.schema.meta.Name,
+					incarnation: sp.col.incarnation,
+					mutations: []memtable.COWMutation{{
+						Key:   []byte(sp.key),
+						Value: []byte(`{"v":1}`),
+						Flags: node.FlagInline,
+					}},
+				},
+			}
+		}
+		return g
+	}
+	releasePub := func(pub backenddb.NativeFinalizedPublication) {
+		if pub.State == nil {
+			return
+		}
+		if rec := pub.State.Release(); rec != nil && rec.Work != nil {
+			comp, err := rec.Work.FinishSemanticCleanup()
+			if err != nil {
+				t.Fatalf("FinishSemanticCleanup: %v", err)
+			}
+			if comp.Refund != nil {
+				comp.Refund.Close()
+			}
+		}
+	}
+
+	// 1) Two disjoint commits touching the same collection in one wave must
+	// advance that collection's documentGeneration by +2.
+	pub1, err := prepareCombinedNativePrimaryUpdates(base, exact, []backenddb.NativePrimaryBatchCombinable{
+		makePlan(bindingSpec{col: colA, key: "a-1"}),
+		makePlan(bindingSpec{col: colA, key: "a-2"}),
+	})
+	if err != nil {
+		t.Fatalf("same-collection combined prepare failed: %v", err)
+	}
+	next1 := pub1.State.(*nativeEngineVersion)
+	gotA1, _ := next1.names.Get("w10_5_gen_a")
+	if got, want := gotA1.documentGeneration, colA.documentGeneration+2; got != want {
+		releasePub(pub1)
+		t.Fatalf("same-collection wave documentGeneration=%d, want %d (+2)", got, want)
+	}
+	releasePub(pub1)
+
+	// 2) Overlapping subsets {a}, {a, b}, {b, c} in one wave must advance each
+	// collection by its exact touching member count (+2, +2, +1).
+	pub2, err := prepareCombinedNativePrimaryUpdates(base, exact, []backenddb.NativePrimaryBatchCombinable{
+		makePlan(bindingSpec{col: colA, key: "m-a1"}),
+		makePlan(bindingSpec{col: colA, key: "m-a2"}, bindingSpec{col: colB, key: "m-b1"}),
+		makePlan(bindingSpec{col: colB, key: "m-b2"}, bindingSpec{col: colC, key: "m-c1"}),
+	})
+	if err != nil {
+		t.Fatalf("multi-collection subset combined prepare failed: %v", err)
+	}
+	next2 := pub2.State.(*nativeEngineVersion)
+	gotA2, _ := next2.names.Get("w10_5_gen_a")
+	gotB2, _ := next2.names.Get("w10_5_gen_b")
+	gotC2, _ := next2.names.Get("w10_5_gen_c")
+	if gotA2.documentGeneration != colA.documentGeneration+2 {
+		releasePub(pub2)
+		t.Fatalf("colA documentGeneration=%d, want %d (+2)", gotA2.documentGeneration, colA.documentGeneration+2)
+	}
+	if gotB2.documentGeneration != colB.documentGeneration+2 {
+		releasePub(pub2)
+		t.Fatalf("colB documentGeneration=%d, want %d (+2)", gotB2.documentGeneration, colB.documentGeneration+2)
+	}
+	if gotC2.documentGeneration != colC.documentGeneration+1 {
+		releasePub(pub2)
+		t.Fatalf("colC documentGeneration=%d, want %d (+1)", gotC2.documentGeneration, colC.documentGeneration+1)
+	}
+	releasePub(pub2)
+
+	// 3) Overflow check: documentGeneration == ^uint64(0)-1 with 2 touching members
+	// must fail closed with ErrCOWCapacity before WAL LSN assignment.
+	origGen := colA.documentGeneration
+	colA.documentGeneration = ^uint64(0) - 1
+	defer func() { colA.documentGeneration = origGen }()
+	pub3, err := prepareCombinedNativePrimaryUpdates(base, exact, []backenddb.NativePrimaryBatchCombinable{
+		makePlan(bindingSpec{col: colA, key: "ovf-1"}),
+		makePlan(bindingSpec{col: colA, key: "ovf-2"}),
+	})
+	if !errors.Is(err, memtable.ErrCOWCapacity) || pub3.State != nil {
+		releasePub(pub3)
+		t.Fatalf("expected ErrCOWCapacity with nil State on uint64 generation overflow, got state=%v err=%v", pub3.State != nil, err)
+	}
 }

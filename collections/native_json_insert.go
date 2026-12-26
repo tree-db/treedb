@@ -290,6 +290,7 @@ type nativeJSONPrimaryChange struct {
 	additional        []nativeJSONDomainChange
 	typed             *nativeTypedDelta
 	knownBrandNewKeys bool
+	generationDelta   uint64
 }
 
 // nativeNamedDomainChange keeps replacement-only metadata off the ordinary
@@ -330,6 +331,10 @@ func prepareNativeJSONPrimaries(base *nativeEngineVersion, changes []nativeJSONP
 // avoids deferred builder sealing, skips redundant base.collections lookups
 // when verifiedInBase is true, and returns the replacement directly.
 func prepareNativeSinglePrimaryUpdate(base *nativeEngineVersion, c *nativeCollectionState, entries []memtable.COWMutation, primaryPolicy backenddb.OrderedRootStoragePolicy, verifiedInBase, reportProjection, knownBrandNewKeys bool, prebuiltBulk *memtable.COWPrebuiltBulk) (*nativeEngineVersion, *nativeCollectionState, error) {
+	return prepareNativeSinglePrimaryUpdateWithDelta(base, c, entries, primaryPolicy, verifiedInBase, reportProjection, knownBrandNewKeys, prebuiltBulk, 1)
+}
+
+func prepareNativeSinglePrimaryUpdateWithDelta(base *nativeEngineVersion, c *nativeCollectionState, entries []memtable.COWMutation, primaryPolicy backenddb.OrderedRootStoragePolicy, verifiedInBase, reportProjection, knownBrandNewKeys bool, prebuiltBulk *memtable.COWPrebuiltBulk, genDelta uint64) (*nativeEngineVersion, *nativeCollectionState, error) {
 	if base == nil || base.inventory != nil {
 		return nil, nil, backenddb.ErrNativeSemanticUnsupported
 	}
@@ -363,10 +368,14 @@ func prepareNativeSinglePrimaryUpdate(base *nativeEngineVersion, c *nativeCollec
 	}
 	generation := c.documentGeneration
 	if len(entries) != 0 {
-		if generation == ^uint64(0) {
+		delta := genDelta
+		if delta == 0 {
+			delta = 1
+		}
+		if generation > ^uint64(0)-delta {
 			return next, nil, memtable.ErrCOWCapacity
 		}
-		generation++
+		generation += delta
 	}
 	old, ok := c.domains.Get("primary")
 	shareDomains := c.pending == c.domains || (c.domains.Len() == 0 && c.pending.Len() == 0)
@@ -849,10 +858,14 @@ func prepareNativeMultiPrimaryUpdates(base *nativeEngineVersion, changes []nativ
 		}
 		gen := c.documentGeneration
 		if len(changes[i].entries) != 0 {
-			if gen == ^uint64(0) {
+			delta := changes[i].generationDelta
+			if delta == 0 {
+				delta = 1
+			}
+			if gen > ^uint64(0)-delta {
 				return nil, memtable.ErrCOWCapacity
 			}
-			gen++
+			gen += delta
 		}
 		incs[i] = c.incarnation
 		names[i] = c.schema.meta.Name
@@ -1384,6 +1397,7 @@ func prepareCombinedNativePrimaryUpdates(
 		if gPlan.reportProjectedGeneration {
 			reportProjection = true
 		}
+		var memberTouched uint8
 		for bi := 0; bi < gPlan.count; bi++ {
 			b := &gPlan.bindings[bi]
 			c, cok := base.collections.Get(b.incarnation)
@@ -1415,12 +1429,25 @@ func prepareCombinedNativePrimaryUpdates(
 				}
 				changes[idx].knownBrandNewKeys = changes[idx].knownBrandNewKeys && b.plan.knownBrandNewKeys
 			}
+			if len(b.plan.mutations) > 0 && memberTouched&(uint8(1)<<uint(idx)) == 0 {
+				memberTouched |= uint8(1) << uint(idx)
+				changes[idx].generationDelta++
+			}
 			bucketCounts[idx] += len(b.plan.mutations)
 			totalMuts += len(b.plan.mutations)
 		}
 	}
 	if numCols == 0 || totalMuts == 0 {
 		return backenddb.NativeFinalizedPublication{}, backenddb.ErrNativeSemanticUnsupported
+	}
+	for k := 0; k < numCols; k++ {
+		delta := changes[k].generationDelta
+		if delta == 0 {
+			delta = 1
+		}
+		if changes[k].collection.documentGeneration > ^uint64(0)-delta {
+			return backenddb.NativeFinalizedPublication{}, memtable.ErrCOWCapacity
+		}
 	}
 
 	var stackMuts [64]memtable.COWMutation
@@ -1464,7 +1491,7 @@ func prepareCombinedNativePrimaryUpdates(
 		err  error
 	)
 	if numCols == 1 {
-		next, _, err = prepareNativeSinglePrimaryUpdate(
+		next, _, err = prepareNativeSinglePrimaryUpdateWithDelta(
 			base,
 			changes[0].collection,
 			changes[0].entries,
@@ -1473,6 +1500,7 @@ func prepareCombinedNativePrimaryUpdates(
 			reportProjection,
 			changes[0].knownBrandNewKeys,
 			nil,
+			changes[0].generationDelta,
 		)
 	} else {
 		next, err = prepareNativeMultiPrimaryUpdates(base, changes[:numCols], reportProjection)
@@ -1621,10 +1649,14 @@ func prepareNativeCollectionChanges(base *nativeEngineVersion, changes []nativeJ
 		}
 		generation := c.documentGeneration
 		if primary && (len(entries) != 0 || change.typed != nil) {
-			if generation == ^uint64(0) {
+			delta := change.generationDelta
+			if delta == 0 {
+				delta = 1
+			}
+			if generation > ^uint64(0)-delta {
 				return next, memtable.ErrCOWCapacity
 			}
-			generation++
+			generation += delta
 		}
 		domainCount := 1 + len(change.additional)
 		if !primary {

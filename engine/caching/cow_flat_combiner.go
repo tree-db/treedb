@@ -1441,8 +1441,26 @@ func acquireNativeWaveScratch() *nativeWaveScratch {
 	return nativeWaveScratchPool.Get().(*nativeWaveScratch)
 }
 
+const (
+	cowNativeFlatCombinerMaxGroupDeps    = cowFlatCombinerMaxGroupEntries
+	cowNativeFlatCombinerMaxGroupEffects = cowFlatCombinerMaxGroupEntries
+	cowNativeFlatCombinerMaxRetainCap    = 512
+	// Conservative upper bound >= unsafe.Sizeof(txnhistory.effect{}) (72B on 64-bit).
+	cowNativeFlatCombinerEffectRecBytes = 128
+)
+
 func releaseNativeWaveScratch(s *nativeWaveScratch) {
 	if s == nil {
+		return
+	}
+	if len(s.writeKeys) > cowNativeFlatCombinerMaxRetainCap ||
+		len(s.readKeys) > cowNativeFlatCombinerMaxRetainCap ||
+		len(s.primaryKeys) > cowNativeFlatCombinerMaxRetainCap ||
+		cap(s.trialPrimary) > cowNativeFlatCombinerMaxRetainCap ||
+		cap(s.combinedEffects) > cowNativeFlatCombinerMaxRetainCap ||
+		cap(s.plans) > cowNativeFlatCombinerMaxRetainCap {
+		// Discard oversized scratch rather than pinning bloated map buckets
+		// or slice backing arrays in the sync.Pool across future small waves.
 		return
 	}
 	clear(s.writeKeys)
@@ -1966,6 +1984,21 @@ func (db *DB) executeNativeCOWFlatCombinerGroup(group []*cowCombinerReq) {
 	var distinctIncs [cowNativeFlatCombinerMaxDistinctCollections]uint64
 	numIncs := 0
 	totalMutations := 0
+	totalDeps := 0
+	totalEffects := 0
+	var totalEffectKeyBytes uint64
+	maxWaveEffects := cowNativeFlatCombinerMaxGroupEffects
+	var (
+		journalCap      int
+		journalMaxBytes uint64
+	)
+	if c.journal != nil {
+		journalCap = c.txnJournalCapacity()
+		journalMaxBytes = c.budget.Limits().MaxInFlightBytes / 8
+		if journalCap < maxWaveEffects {
+			maxWaveEffects = journalCap
+		}
+	}
 
 	for _, r := range group {
 		b := r.b
@@ -1981,6 +2014,14 @@ func (db *DB) executeNativeCOWFlatCombinerGroup(group []*cowCombinerReq) {
 			r.fallbackStandalone = true
 			continue
 		}
+		// Cap cumulative point dependencies and effects strictly within wave
+		// and journal limits so combining never bloats scratch or forces a
+		// CapacityBarrierEffect collapse in txnhistory.
+		if len(plan.Dependencies) > cowNativeFlatCombinerMaxGroupDeps-totalDeps ||
+			len(plan.Effects) > maxWaveEffects-totalEffects {
+			r.fallbackStandalone = true
+			continue
+		}
 		// Reject any non-point / collection-wide / scan dependency or effect.
 		pointOnly := true
 		for i := range plan.Dependencies {
@@ -1989,17 +2030,40 @@ func (db *DB) executeNativeCOWFlatCombinerGroup(group []*cowCombinerReq) {
 				break
 			}
 		}
+		var memberEffectKeyBytes uint64
 		if pointOnly {
 			for i := range plan.Effects {
 				if plan.Effects[i].Kind != txnhistory.PointEffect {
 					pointOnly = false
 					break
 				}
+				kl := uint64(len(plan.Effects[i].Key))
+				if kl > ^uint64(0)-memberEffectKeyBytes {
+					pointOnly = false
+					break
+				}
+				memberEffectKeyBytes += kl
 			}
 		}
 		if !pointOnly {
 			r.fallbackStandalone = true
 			continue
+		}
+		if c.journal != nil {
+			if memberEffectKeyBytes > ^uint64(0)-totalEffectKeyBytes {
+				r.fallbackStandalone = true
+				continue
+			}
+			nextKeyBytes := totalEffectKeyBytes + memberEffectKeyBytes
+			nextEffects := totalEffects + len(plan.Effects)
+			estRecBytes := uint64(nextEffects) * cowNativeFlatCombinerEffectRecBytes
+			if nextKeyBytes > journalMaxBytes/2 ||
+				estRecBytes > journalMaxBytes ||
+				nextKeyBytes > journalMaxBytes-estRecBytes ||
+				uint64(256) > journalMaxBytes-estRecBytes-nextKeyBytes {
+				r.fallbackStandalone = true
+				continue
+			}
 		}
 		// Validate member's own txnhistory dependencies & write effects against curVisibleSeq.
 		if c.journal != nil {
@@ -2103,6 +2167,9 @@ func (db *DB) executeNativeCOWFlatCombinerGroup(group []*cowCombinerReq) {
 		distinctIncs = trialIncs
 		numIncs = trialNumIncs
 		totalMutations += memberMuts
+		totalDeps += len(plan.Dependencies)
+		totalEffects += len(plan.Effects)
+		totalEffectKeyBytes += memberEffectKeyBytes
 		accepted[acceptedCount] = r
 		acceptedCount++
 		scratch.plans = append(scratch.plans, combinable)
@@ -2177,6 +2244,15 @@ func (db *DB) executeNativeCOWFlatCombinerGroup(group []*cowCombinerReq) {
 		scratch.combinedEffects = scratch.combinedEffects[:0]
 		for i := 0; i < m; i++ {
 			scratch.combinedEffects = append(scratch.combinedEffects, accepted[i].b.cowState.native.plan.Effects...)
+		}
+		// Defense-in-depth: never let a combined wave collapse into a
+		// CapacityBarrierEffect in txnhistory; fall back standalone pre-LSN.
+		if len(scratch.combinedEffects) > 0 && totalEffectKeyBytes > 0 {
+			if txnhistory.PreparationAllocationSizes(journalCap, journalMaxBytes, nil, nil, false, scratch.combinedEffects) == ([5]uint64{}) {
+				cancelNewlyReserved()
+				failPreLSNFallback()
+				return
+			}
 		}
 		var err error
 		mutation, err = c.journal.PrepareEffects(nil, nil, false, scratch.combinedEffects)

@@ -2706,6 +2706,7 @@ type Transaction struct {
 	rowLockCounts           map[string]int
 	hasRowLocks             bool
 	rowLocksOversized       bool
+	rowLockCountsOversized  bool
 	borrowedMatMu           sync.Mutex // leaf lock (lock order: tx.mu -> borrowedMatMu -> mat.mu -> nativeRead.mu)
 	borrowedMatCapture      backenddb.NativeSemanticCapture
 	borrowedMatClosed       bool
@@ -2824,6 +2825,13 @@ func (tx *Transaction) ensureRowLocksMapLocked(hint int) {
 		return
 	}
 	tx.rowLocks = make(map[txnKeyID]RowLockMode, hint)
+}
+
+func (tx *Transaction) setRowLockLocked(key txnKeyID, mode RowLockMode) {
+	tx.rowLocks[key] = mode
+	if len(tx.rowLocks) > txnRowLocksMapPoolMaxLen {
+		tx.rowLocksOversized = true
+	}
 }
 
 func (tx *Transaction) registerBorrowedMaterializerLocked(mat *StoredDocumentJSONMaterializer) {
@@ -3405,6 +3413,9 @@ func (tx *Transaction) incRowLockCountLocked(colName string) {
 		tx.rowLockCounts = txnRowLockCountsMapPool.Get().(map[string]int)
 	}
 	tx.rowLockCounts[colName]++
+	if len(tx.rowLockCounts) > txnRowLockCountsMapPoolMaxLen {
+		tx.rowLockCountsOversized = true
+	}
 }
 
 func (tx *Transaction) decRowLockCountLocked(colName string) bool {
@@ -5388,7 +5399,7 @@ func (tx *Transaction) LockKey(ctx context.Context, collectionName string, id []
 				if !ok {
 					tx.incRowLockCountLocked(collectionName)
 				}
-				tx.rowLocks[key] = mode
+				tx.setRowLockLocked(key, mode)
 			}
 			tx.hasRowLocks = true
 			tx.recordReadWithKeyLocked(st, id, key.docID)
@@ -5604,7 +5615,7 @@ func (tx *Transaction) LockKeyForReadCommittedRefresh(
 					if !ok {
 						tx.incRowLockCountLocked(collectionName)
 					}
-					tx.rowLocks[key] = mode
+					tx.setRowLockLocked(key, mode)
 				}
 				tx.hasRowLocks = true
 				tx.recordReadWithKeyLocked(st, id, key.docID)
@@ -5620,7 +5631,7 @@ func (tx *Transaction) LockKeyForReadCommittedRefresh(
 				if !ok {
 					tx.incRowLockCountLocked(collectionName)
 				}
-				tx.rowLocks[key] = mode
+				tx.setRowLockLocked(key, mode)
 			}
 			tx.hasRowLocks = true
 			tx.recordReadWithKeyLocked(st, id, key.docID)
@@ -6034,7 +6045,7 @@ func (tx *Transaction) LockKeysForReadCommittedRefreshBatch(
 						if !hadLock {
 							tx.incRowLockCountLocked(collectionName)
 						}
-						tx.rowLocks[key] = mode
+						tx.setRowLockLocked(key, mode)
 					}
 					tx.hasRowLocks = true
 					st.ensureReadsMap(remaining)
@@ -6055,7 +6066,7 @@ func (tx *Transaction) LockKeysForReadCommittedRefreshBatch(
 					if !hadLock {
 						tx.incRowLockCountLocked(collectionName)
 					}
-					tx.rowLocks[key] = mode
+					tx.setRowLockLocked(key, mode)
 				}
 				tx.hasRowLocks = true
 				st.ensureReadsMap(remaining)
@@ -6204,15 +6215,13 @@ func (tx *Transaction) restoreRowLockBatchLocked(collectionName string, entries 
 			continue
 		}
 		tbl.restoreMode(tx, lookupKey, e.PrevMode)
-		if tx.rowLocks == nil {
-			tx.rowLocks = make(map[txnKeyID]RowLockMode, 4)
-		}
+		tx.ensureRowLocksMapLocked(4)
 		if _, alreadyLocked := tx.rowLocks[lookupKey]; alreadyLocked {
-			tx.rowLocks[lookupKey] = e.PrevMode
+			tx.setRowLockLocked(lookupKey, e.PrevMode)
 		} else {
 			ownedKey := txnKeyID{collection: collectionName, docID: string(e.ID)}
 			tx.incRowLockCountLocked(collectionName)
-			tx.rowLocks[ownedKey] = e.PrevMode
+			tx.setRowLockLocked(ownedKey, e.PrevMode)
 		}
 		if e.PrevMode != RowLockModeUpdate && st != nil {
 			tx.deleteLockedReadCacheLocked(st, lookupDocID)
@@ -6271,13 +6280,11 @@ func (tx *Transaction) RestoreRowLock(collectionName string, id []byte, prevMode
 		return
 	}
 	tbl.restoreMode(tx, key, prevMode)
-	if tx.rowLocks == nil {
-		tx.rowLocks = make(map[txnKeyID]RowLockMode, 4)
-	}
+	tx.ensureRowLocksMapLocked(4)
 	if _, alreadyLocked := tx.rowLocks[key]; !alreadyLocked {
 		tx.incRowLockCountLocked(collectionName)
 	}
-	tx.rowLocks[key] = prevMode
+	tx.setRowLockLocked(key, prevMode)
 	tx.hasRowLocks = true
 	if prevMode != RowLockModeUpdate {
 		if st := tx.collections[collectionName]; st != nil {
@@ -6733,13 +6740,11 @@ func (tx *Transaction) acquireRebaseLocksForCommitLocked(ctx context.Context) er
 				if got {
 					prev, existed := tx.rowLocks[k]
 					acquired = append(acquired, acquiredUndo{key: k, prev: prev, existed: existed})
-					if tx.rowLocks == nil {
-						tx.rowLocks = make(map[txnKeyID]RowLockMode, len(keys))
-					}
+					tx.ensureRowLocksMapLocked(len(keys))
 					if !existed {
 						tx.incRowLockCountLocked(k.collection)
 					}
-					tx.rowLocks[k] = RowLockModeUpdate
+					tx.setRowLockLocked(k, RowLockModeUpdate)
 					tx.hasRowLocks = true
 					break
 				}
@@ -7520,11 +7525,12 @@ func (tx *Transaction) releaseRowLocksLocked() {
 		if tx.rowLockCounts != nil {
 			m := tx.rowLockCounts
 			tx.rowLockCounts = nil
-			if len(m) <= txnRowLockCountsMapPoolMaxLen {
+			if !tx.rowLockCountsOversized && len(m) <= txnRowLockCountsMapPoolMaxLen {
 				clear(m)
 				txnRowLockCountsMapPool.Put(m)
 			}
 		}
+		tx.rowLockCountsOversized = false
 		tx.hasRowLocks = false
 		return
 	}
@@ -7558,11 +7564,12 @@ func (tx *Transaction) releaseRowLocksLocked() {
 	if tx.rowLockCounts != nil {
 		m := tx.rowLockCounts
 		tx.rowLockCounts = nil
-		if len(m) <= txnRowLockCountsMapPoolMaxLen {
+		if !tx.rowLockCountsOversized && len(m) <= txnRowLockCountsMapPoolMaxLen {
 			clear(m)
 			txnRowLockCountsMapPool.Put(m)
 		}
 	}
+	tx.rowLockCountsOversized = false
 	tx.hasRowLocks = false
 }
 

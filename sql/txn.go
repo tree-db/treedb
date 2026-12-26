@@ -563,14 +563,14 @@ func replaceOrReuseRegisteredTxMaterializer(
 				}
 				if slices.Contains(cache.retired, staleMat) {
 					for i := 0; i < cache.n; i++ {
-						if cache.inline[i].col == col && cache.inline[i].mat != nil && cache.inline[i].mat != staleMat {
+						if cache.inline[i].col == col && cache.inline[i].mat != nil && cache.inline[i].mat != staleMat && !cache.inline[i].mat.IsClosed() {
 							existingReplacement = cache.inline[i].mat
 							break
 						}
 					}
 					if existingReplacement == nil {
 						for i := range cache.extra {
-							if cache.extra[i].col == col && cache.extra[i].mat != nil && cache.extra[i].mat != staleMat {
+							if cache.extra[i].col == col && cache.extra[i].mat != nil && cache.extra[i].mat != staleMat && !cache.extra[i].mat.IsClosed() {
 								existingReplacement = cache.extra[i].mat
 								break
 							}
@@ -628,13 +628,17 @@ func replaceOrReuseRegisteredTxMaterializer(
 				sh.mu.Unlock()
 				return freshMat, true, nil
 			}
-			if cache.inline[i].mat != nil {
-				existing := cache.inline[i].mat
+			if existing := cache.inline[i].mat; existing != nil && !existing.IsClosed() {
 				sh.mu.Unlock()
 				_ = freshMat.Close()
 				txMaterializerReuseHits.Add(1)
 				return existing, true, nil
 			}
+			cache.inline[i].mat = freshMat
+			cache.inline[i].epoch = ep
+			txMatReplaceCount.Add(1)
+			sh.mu.Unlock()
+			return freshMat, true, nil
 		}
 	}
 	for i := range cache.extra {
@@ -647,13 +651,17 @@ func replaceOrReuseRegisteredTxMaterializer(
 				sh.mu.Unlock()
 				return freshMat, true, nil
 			}
-			if cache.extra[i].mat != nil {
-				existing := cache.extra[i].mat
+			if existing := cache.extra[i].mat; existing != nil && !existing.IsClosed() {
 				sh.mu.Unlock()
 				_ = freshMat.Close()
 				txMaterializerReuseHits.Add(1)
 				return existing, true, nil
 			}
+			cache.extra[i].mat = freshMat
+			cache.extra[i].epoch = ep
+			txMatReplaceCount.Add(1)
+			sh.mu.Unlock()
+			return freshMat, true, nil
 		}
 	}
 	if cache.n < len(cache.inline) {

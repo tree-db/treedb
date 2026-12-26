@@ -1681,15 +1681,11 @@ func (m *StoredDocumentJSONMaterializer) StoredDocumentJSON(document []byte) ([]
 		}
 		m.mu.Lock()
 		if nr := m.nativeRead; nr != nil {
-			m.mu.Unlock()
+			defer m.mu.Unlock()
 			out, err := nr.templateJSON(document)
 			if err != nil && errors.Is(err, memtable.ErrCOWCapacity) {
-				m.mu.Lock()
-				released := m.releaseRetainedMemoryLocked()
-				nrRetry := m.nativeRead
-				m.mu.Unlock()
-				if released && nrRetry != nil {
-					return materializeNativeTemplateV1JSONNoCache(nrRetry, nil, document)
+				if m.releaseRetainedMemoryLocked() {
+					return materializeNativeTemplateV1JSONNoCache(nr, nil, document)
 				}
 			}
 			return out, err
@@ -1774,16 +1770,12 @@ func (m *StoredDocumentJSONMaterializer) appendMaterializedJSON(dst, document []
 		}
 		m.mu.Lock()
 		if nr := m.nativeRead; nr != nil {
-			m.mu.Unlock()
+			defer m.mu.Unlock()
 			dstMark := len(dst)
 			out, err := nr.templateJSONAppend(dst, document)
 			if err != nil && errors.Is(err, memtable.ErrCOWCapacity) {
-				m.mu.Lock()
-				released := m.releaseRetainedMemoryLocked()
-				nrRetry := m.nativeRead
-				m.mu.Unlock()
-				if released && nrRetry != nil {
-					return materializeNativeTemplateV1JSONNoCache(nrRetry, dst[:dstMark], document)
+				if m.releaseRetainedMemoryLocked() {
+					return materializeNativeTemplateV1JSONNoCache(nr, dst[:dstMark], document)
 				}
 			}
 			return out, err

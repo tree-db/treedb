@@ -1537,31 +1537,29 @@ func (t *NativeJSONTxn) runBeforeDurableWait() {
 	t.releaseAfterCommit()
 }
 
-func (t *NativeJSONTxn) finishCommitNativePlan(
+func (t *NativeJSONTxn) finishCommitNativePlanSealed(st *nativeCommitJournalState) {
+	if st.sealedIntent != nil {
+		st.sealedIntent.ReleaseNativeSealedReceipt()
+		st.sealedIntent = nil
+	}
+}
+
+func (t *NativeJSONTxn) finishCommitNativePlanLogicalGroup(
 	st *nativeCommitJournalState,
-	apply *nativeCommandWALApplyCommit,
 	expired *bool,
 	retry *nativeBSONSetRetry,
 	projected **nativeInsertProjectedRefusal,
 	resultErr *error,
 ) {
-	if st.commitNativeAttempted {
-		st.runCommitFallback()
+	if !st.logicalGroupActive {
+		return
 	}
-	if st.sealedIntent != nil {
-		st.sealedIntent.ReleaseNativeSealedReceipt()
-		st.sealedIntent = nil
-	}
-	if st.logicalGroupActive {
-		st.logicalGroupActive = false
-		t.releaseAfterCommit()
-		// CommitNative and its finalizer are synchronous. Accepted sparse
-		// custody owns its replacement descriptors; this temporary ancestor
-		// belongs only to preparation. Drop borrowed aliases before refund,
-		// outside the publication gate and before the original import closes.
-		reimported := t.logicalGroup.reimported
-		clear(t.logicalGroup.changes)
-		t.logicalGroup = nativeJSONLogicalGroup{}
+	st.logicalGroupActive = false
+	// Release reimported and clear logicalGroup even if releaseAfterCommit panics.
+	defer func(p *nativeJSONLogicalGroup) {
+		reimported := p.reimported
+		clear(p.changes)
+		*p = nativeJSONLogicalGroup{}
 		if reimported != nil {
 			cleanupErr := finishPrivateNative(reimported.Release())
 			if cleanupErr != nil {
@@ -1570,8 +1568,18 @@ func (t *NativeJSONTxn) finishCommitNativePlan(
 			}
 			*resultErr = joinErrors(*resultErr, cleanupErr)
 		}
-	}
+	}(&t.logicalGroup)
 	t.releaseAfterCommit()
+}
+
+func (t *NativeJSONTxn) finishCommitNativePlanOuter(
+	st *nativeCommitJournalState,
+	apply *nativeCommandWALApplyCommit,
+	expired *bool,
+	retry *nativeBSONSetRetry,
+	projected **nativeInsertProjectedRefusal,
+	resultErr *error,
+) {
 	if st.committing != nil {
 		// Attachment clears Custody before the cache can assign or install
 		// a frame. If CommitNative unwinds, only an unaccepted original
@@ -1603,6 +1611,31 @@ func (t *NativeJSONTxn) finishCommitNativePlan(
 	}
 	if lease != nil {
 		lease.Close()
+	}
+}
+
+func (t *NativeJSONTxn) finishCommitNativePlan(
+	st *nativeCommitJournalState,
+	apply *nativeCommandWALApplyCommit,
+	expired *bool,
+	retry *nativeBSONSetRetry,
+	projected **nativeInsertProjectedRefusal,
+	resultErr *error,
+) {
+	// Nested non-capturing defers preserve full panic isolation across every
+	// cleanup stage in LIFO order (fallback -> sealed -> logicalGroup ->
+	// afterCommit -> outer close/unlock/stages/lease) without heap-escaping
+	// commitNativePlanWithJournal's stack state.
+	defer t.finishCommitNativePlanOuter(st, apply, expired, retry, projected, resultErr)
+	defer t.releaseAfterCommit()
+	if st.logicalGroupActive {
+		defer t.finishCommitNativePlanLogicalGroup(st, expired, retry, projected, resultErr)
+	}
+	if st.sealedIntent != nil {
+		defer t.finishCommitNativePlanSealed(st)
+	}
+	if st.commitNativeAttempted {
+		st.runCommitFallback()
 	}
 }
 

@@ -462,6 +462,70 @@ func TestW11_4_TxBorrowedMaterializerRefreshRetiredAndCloseSafety(t *testing.T) 
 		t.Fatalf("reentrant mat post-commit Close: %v", err)
 	}
 
+	// Part 3: Concurrent -race stress exercising StoredDocumentJSON and
+	// MaterializeJSONInto racing directly against mat.Close() and
+	// tx.RefreshSnapshot() while other goroutines recycle pooled NativeJSONRead
+	// handles from nativeJSONReadPool (regression test for PR #1500 P1).
+	const raceRounds = 64
+	for r := 0; r < raceRounds; r++ {
+		rtx, err := mgr.BeginTransaction(TransactionOptions{Isolation: IsolationReadCommitted})
+		if err != nil {
+			t.Fatalf("race round %d BeginTransaction: %v", r, err)
+		}
+		rmat, err := rtx.NewStoredDocumentJSONMaterializer(col)
+		if err != nil {
+			_ = rtx.Abort()
+			t.Fatalf("race round %d NewStoredDocumentJSONMaterializer: %v", r, err)
+		}
+		startCh := make(chan struct{})
+		var rwg sync.WaitGroup
+		rwg.Add(3)
+		go func() {
+			defer rwg.Done()
+			<-startCh
+			var dst [256]byte
+			for k := 0; k < 8; k++ {
+				if k%2 == 0 {
+					_, _ = rmat.StoredDocumentJSON(stored1)
+				} else {
+					_, _ = rmat.MaterializeJSONInto(dst[:0], stored1)
+				}
+			}
+		}()
+		go func() {
+			defer rwg.Done()
+			<-startCh
+			if r%2 == 0 {
+				_ = rmat.Close()
+			} else {
+				_ = rtx.RefreshSnapshot()
+				_ = rmat.Close()
+			}
+		}()
+		go func() {
+			defer rwg.Done()
+			<-startCh
+			// Concurrently open & close another borrowed materializer to
+			// aggressively recycle NativeJSONRead handles in nativeJSONReadPool.
+			if otherTx, berr := mgr.BeginTransaction(TransactionOptions{Isolation: IsolationReadCommitted}); berr == nil {
+				if om, merr := otherTx.NewStoredDocumentJSONMaterializer(col); merr == nil {
+					_, _ = om.StoredDocumentJSON(stored1)
+					_ = om.Close()
+				}
+				_ = otherTx.Abort()
+			}
+		}()
+		close(startCh)
+		rwg.Wait()
+		if err := rmat.Close(); err != nil {
+			_ = rtx.Abort()
+			t.Fatalf("race round %d final mat.Close: %v", r, err)
+		}
+		if err := rtx.Abort(); err != nil {
+			t.Fatalf("race round %d rtx.Abort: %v", r, err)
+		}
+	}
+
 	// Verify zero COW view / capture leaks after all transactions completed.
 	if views := w11_4_cowStatUint64(t, db, "treedb.cache.cow.views"); views != 0 {
 		t.Fatalf("leaked cow views after test: %d", views)

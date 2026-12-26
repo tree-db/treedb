@@ -236,6 +236,11 @@ func (db *DB) ObserveNativeProducer() (backenddb.NativeProducerObservation, erro
 	if err != nil {
 		return backenddb.NativeProducerObservation{}, err
 	}
+	// ObserveNativeProducer returns exact scalar budget counters (TotalBytes,
+	// ReservedBytes) to diagnostic/test/pressure-gate callers without idle
+	// carved fast-shard slack from PressureStats().
+	state.stats = db.cow.budget.Stats()
+	state.stats.PeakBytes = 0
 	return state.observation(db.cow.budget.Limits()), nil
 }
 

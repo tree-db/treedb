@@ -4762,22 +4762,30 @@ func encodeCompactBucketSpillChunk(dst []byte, bucket *compactSortBucket, order 
 	return dst
 }
 
+const (
+	compactPreflightColString uint8 = iota + 1
+	compactPreflightColNullableFixed
+	compactPreflightColFallback
+)
+
 type compactBucketPreflightCol struct {
-	colIdx      int
-	isString    bool
-	genBase     int
-	dictLen     int
-	hasFlags    bool
-	uniqueCount int
-	codeWidth   int64
+	kind          uint8
+	colIdx        int
+	genBase       int
+	dictLen       int
+	hasFlags      bool
+	fixedWidth    int64
+	hasNonPresent bool
+	presentCount  int
+	uniqueCount   int
+	codeWidth     int64
 }
 
 type compactBucketPreflightPlan struct {
-	baseHeaderBytes   int64
-	fixedPerRowBytes  int64
-	nullableFlagSlack int64
-	totalDictCodes    int
-	dynCols           []compactBucketPreflightCol
+	baseHeaderBytes  int64
+	fixedPerRowBytes int64
+	totalDictCodes   int
+	dynCols          []compactBucketPreflightCol
 }
 
 func buildCompactBucketPreflightPlan(bucket *compactSortBucket) compactBucketPreflightPlan {
@@ -4793,48 +4801,67 @@ func buildCompactBucketPreflightPlan(bucket *compactSortBucket) compactBucketPre
 		switch col.spec.ValueType {
 		case ColumnStoreValueInt64, ColumnStoreValueUint64, ColumnStoreValueDouble:
 			plan.baseHeaderBytes++
-			plan.fixedPerRowBytes += 8
-			if hasFlags {
-				plan.fixedPerRowBytes++
-				plan.nullableFlagSlack++
+			if !hasFlags {
+				plan.fixedPerRowBytes += 8
+			} else {
+				plan.dynCols = append(plan.dynCols, compactBucketPreflightCol{
+					kind:       compactPreflightColNullableFixed,
+					colIdx:     ci,
+					hasFlags:   true,
+					fixedWidth: 8,
+				})
 			}
 		case ColumnStoreValueInt32, ColumnStoreValueUint32, ColumnStoreValueFloat32:
 			plan.baseHeaderBytes++
-			plan.fixedPerRowBytes += 4
-			if hasFlags {
-				plan.fixedPerRowBytes++
-				plan.nullableFlagSlack++
+			if !hasFlags {
+				plan.fixedPerRowBytes += 4
+			} else {
+				plan.dynCols = append(plan.dynCols, compactBucketPreflightCol{
+					kind:       compactPreflightColNullableFixed,
+					colIdx:     ci,
+					hasFlags:   true,
+					fixedWidth: 4,
+				})
 			}
 		case ColumnStoreValueInt16, ColumnStoreValueUint16:
 			plan.baseHeaderBytes++
-			plan.fixedPerRowBytes += 2
-			if hasFlags {
-				plan.fixedPerRowBytes++
-				plan.nullableFlagSlack++
+			if !hasFlags {
+				plan.fixedPerRowBytes += 2
+			} else {
+				plan.dynCols = append(plan.dynCols, compactBucketPreflightCol{
+					kind:       compactPreflightColNullableFixed,
+					colIdx:     ci,
+					hasFlags:   true,
+					fixedWidth: 2,
+				})
 			}
 		case ColumnStoreValueInt8, ColumnStoreValueUint8, ColumnStoreValueBool:
 			plan.baseHeaderBytes++
-			plan.fixedPerRowBytes++
-			if hasFlags {
+			if !hasFlags {
 				plan.fixedPerRowBytes++
-				plan.nullableFlagSlack++
+			} else {
+				plan.dynCols = append(plan.dynCols, compactBucketPreflightCol{
+					kind:       compactPreflightColNullableFixed,
+					colIdx:     ci,
+					hasFlags:   true,
+					fixedWidth: 1,
+				})
 			}
 		case ColumnStoreValueString:
 			plan.baseHeaderBytes += 5 // allPresent byte + uint32 dict count
 			dictLen := col.strDict.count()
 			plan.dynCols = append(plan.dynCols, compactBucketPreflightCol{
+				kind:     compactPreflightColString,
 				colIdx:   ci,
-				isString: true,
 				genBase:  plan.totalDictCodes,
 				dictLen:  dictLen,
 				hasFlags: hasFlags,
 			})
 			plan.totalDictCodes += dictLen
-			if hasFlags {
-				plan.nullableFlagSlack++
-			}
 		default:
+			plan.baseHeaderBytes++ // mode=2 tagged value header
 			plan.dynCols = append(plan.dynCols, compactBucketPreflightCol{
+				kind:   compactPreflightColFallback,
 				colIdx: ci,
 			})
 		}
@@ -4845,8 +4872,9 @@ func buildCompactBucketPreflightPlan(bucket *compactSortBucket) compactBucketPre
 // selectNextCompactBucketSpillSpan scans order[start:] incrementally and
 // returns the largest non-empty span [start:end] whose preflight encoded size
 // fits within maxFramePayload (charging each distinct dictionary entry once per
-// span). It fails closed before allocation if row start alone exceeds the
-// 31-bit wire limit (0x7fffffff).
+// span and charging nullable fixed-width values only when present). It fails
+// closed before allocation if row start alone exceeds the 31-bit wire limit
+// (0x7fffffff).
 func selectNextCompactBucketSpillSpan(
 	plan *compactBucketPreflightPlan,
 	bucket *compactSortBucket,
@@ -4854,10 +4882,12 @@ func selectNextCompactBucketSpillSpan(
 	start int,
 	maxFramePayload int64,
 	encodeScratch *globalSortSpillEncodeScratch,
-) (int, error) {
+) (int, int64, error) {
 	epoch := encodeScratch.nextPreflightEpoch(plan.totalDictCodes)
 	preflightGen := encodeScratch.preflightGen
 	for di := range plan.dynCols {
+		plan.dynCols[di].hasNonPresent = false
+		plan.dynCols[di].presentCount = 0
 		plan.dynCols[di].uniqueCount = 0
 		plan.dynCols[di].codeWidth = 1
 	}
@@ -4867,18 +4897,39 @@ func selectNextCompactBucketSpillSpan(
 	for i := start; i < len(order); i++ {
 		r := order[i]
 		rowsInSpan := i - start + 1
-		idLen := int64(len(bucket.idAt(int(r))))
+		idLen := int64(bucket.idOffsets[int(r)+1] - bucket.idOffsets[int(r)])
 		rowDelta := plan.fixedPerRowBytes + uvarintEncodedLen(uint64(idLen)) + idLen
 
 		for di := range plan.dynCols {
 			dc := &plan.dynCols[di]
 			col := &bucket.cols[dc.colIdx]
-			if dc.isString {
-				if dc.hasFlags {
-					rowDelta++
-					if col.flags[r] != compactFlagPresent {
-						continue
+			switch dc.kind {
+			case compactPreflightColNullableFixed:
+				if col.flags[r] != compactFlagPresent {
+					if !dc.hasNonPresent {
+						dc.hasNonPresent = true
+						rowDelta += int64(rowsInSpan)
+					} else {
+						rowDelta++
 					}
+					continue
+				}
+				if dc.hasNonPresent {
+					rowDelta++
+				}
+				rowDelta += dc.fixedWidth
+			case compactPreflightColString:
+				if dc.hasFlags && col.flags[r] != compactFlagPresent {
+					if !dc.hasNonPresent {
+						dc.hasNonPresent = true
+						rowDelta += int64(rowsInSpan)
+					} else {
+						rowDelta++
+					}
+					continue
+				}
+				if dc.hasNonPresent {
+					rowDelta++
 				}
 				sc := int(col.codes[r])
 				if sc >= 0 && sc < dc.dictLen {
@@ -4890,26 +4941,24 @@ func selectNextCompactBucketSpillSpan(
 						dc.uniqueCount++
 						if dc.uniqueCount == 0x81 {
 							dc.codeWidth = 2
-							rowDelta += int64(rowsInSpan - 1)
+							rowDelta += int64(dc.presentCount)
 						} else if dc.uniqueCount == 0x4001 {
 							dc.codeWidth = 5
-							rowDelta += int64(rowsInSpan-1) * 3
+							rowDelta += int64(dc.presentCount) * 3
 						}
 					}
 				}
+				dc.presentCount++
 				rowDelta += dc.codeWidth
-			} else if len(col.fallback) > 0 {
-				rowDelta += encodedDeclaredValueBinarySize(col.fallback[r])
-			} else {
-				rowDelta++
+			case compactPreflightColFallback:
+				rowDelta += encodedDeclaredValueBinarySize(col.valueAt(int(r)))
 			}
 		}
 
 		nextBytes := spanBytes + rowDelta
 		if rowsInSpan == 1 {
-			minFirstRowBytes := nextBytes - plan.nullableFlagSlack
-			if _, err := encodeGlobalSortSpillFrameHeader(minFirstRowBytes, false); err != nil {
-				return 0, err
+			if _, err := encodeGlobalSortSpillFrameHeader(nextBytes, false); err != nil {
+				return 0, 0, err
 			}
 			spanBytes = nextBytes
 			end = i + 1
@@ -4924,7 +4973,7 @@ func selectNextCompactBucketSpillSpan(
 		spanBytes = nextBytes
 		end = i + 1
 	}
-	return end, nil
+	return end, spanBytes, nil
 }
 
 func writeCompactBucketSpillFrames(
@@ -4958,7 +5007,7 @@ func writeCompactBucketSpillFrames(
 		end := len(order)
 		if needPreflight {
 			var err error
-			end, err = selectNextCompactBucketSpillSpan(&plan, bucket, order, start, maxFramePayload, encodeScratch)
+			end, _, err = selectNextCompactBucketSpillSpan(&plan, bucket, order, start, maxFramePayload, encodeScratch)
 			if err != nil {
 				return rawBuf, framesWritten, err
 			}
@@ -8870,28 +8919,31 @@ func (c *Collection) partitionInsertOnlyPartsToSpill(
 const (
 	scatterPreflightColTypedDictStr uint8 = iota + 1
 	scatterPreflightColFallbackStr
+	scatterPreflightColNullableFixed
 	scatterPreflightColDeclaredVal
 )
 
 type scatterSpillPreflightCol struct {
-	kind        uint8
-	route       insertOnlyColumnRoute
-	genBase     int
-	dictLen     int
-	nullable    bool
-	strMapIdx   int
-	uniqueCount int
-	codeWidth   int64
+	kind          uint8
+	route         insertOnlyColumnRoute
+	genBase       int
+	dictLen       int
+	nullable      bool
+	fixedWidth    int64
+	strMapIdx     int
+	hasNonPresent bool
+	presentCount  int
+	uniqueCount   int
+	codeWidth     int64
 }
 
 type scatterSpillPreflightPlan struct {
-	baseHeaderBytes   int64
-	fixedPerRowBytes  int64
-	nullableFlagSlack int64
-	varIDs            bool
-	totalDictCodes    int
-	strMapCount       int
-	dynCols           []scatterSpillPreflightCol
+	baseHeaderBytes  int64
+	fixedPerRowBytes int64
+	varIDs           bool
+	totalDictCodes   int
+	strMapCount      int
+	dynCols          []scatterSpillPreflightCol
 }
 
 func buildScatterSpillPreflightPlan(
@@ -8921,37 +8973,7 @@ func buildScatterSpillPreflightPlan(
 		if route.isTyped && partBuf != nil && route.srcIdx < len(partBuf.columns) {
 			tc = &partBuf.columns[route.srcIdx]
 		}
-		mayHaveFlags := cols[ci].Nullable || !route.isTyped || tc == nil || tc.kind == gsPartColNullableScalar || tc.kind == gsPartColFallback
-		switch vt {
-		case ColumnStoreValueInt64, ColumnStoreValueUint64, ColumnStoreValueDouble:
-			plan.baseHeaderBytes++
-			plan.fixedPerRowBytes += 8
-			if mayHaveFlags {
-				plan.fixedPerRowBytes++
-				plan.nullableFlagSlack++
-			}
-		case ColumnStoreValueInt32, ColumnStoreValueUint32, ColumnStoreValueFloat32:
-			plan.baseHeaderBytes++
-			plan.fixedPerRowBytes += 4
-			if mayHaveFlags {
-				plan.fixedPerRowBytes++
-				plan.nullableFlagSlack++
-			}
-		case ColumnStoreValueInt16, ColumnStoreValueUint16:
-			plan.baseHeaderBytes++
-			plan.fixedPerRowBytes += 2
-			if mayHaveFlags {
-				plan.fixedPerRowBytes++
-				plan.nullableFlagSlack++
-			}
-		case ColumnStoreValueInt8, ColumnStoreValueUint8, ColumnStoreValueBool:
-			plan.baseHeaderBytes++
-			plan.fixedPerRowBytes++
-			if mayHaveFlags {
-				plan.fixedPerRowBytes++
-				plan.nullableFlagSlack++
-			}
-		case ColumnStoreValueString:
+		if vt == ColumnStoreValueString {
 			plan.baseHeaderBytes += 5 // allPresent byte + uint32 dict count
 			if tc != nil && len(tc.dictByCode) > 0 && (tc.kind == gsPartColString || (tc.kind == gsPartColNullableScalar && tc.scalarType == typedColumnCompactScalarString)) {
 				nullable := tc.kind == gsPartColNullableScalar
@@ -8964,9 +8986,6 @@ func buildScatterSpillPreflightPlan(
 					nullable: nullable,
 				})
 				plan.totalDictCodes += dictLen
-				if nullable {
-					plan.nullableFlagSlack++
-				}
 			} else {
 				plan.dynCols = append(plan.dynCols, scatterSpillPreflightCol{
 					kind:      scatterPreflightColFallbackStr,
@@ -8975,14 +8994,58 @@ func buildScatterSpillPreflightPlan(
 					nullable:  true,
 				})
 				plan.strMapCount++
-				plan.nullableFlagSlack++
 			}
-		default:
-			plan.dynCols = append(plan.dynCols, scatterSpillPreflightCol{
-				kind:  scatterPreflightColDeclaredVal,
-				route: route,
-			})
+			continue
 		}
+
+		if tc != nil {
+			switch tc.kind {
+			case gsPartColInt64, gsPartColUint64, gsPartColFloat64:
+				plan.baseHeaderBytes++
+				plan.fixedPerRowBytes += 8
+				continue
+			case gsPartColInt32, gsPartColUint32, gsPartColFloat32, gsPartColInt64Float32:
+				plan.baseHeaderBytes++
+				plan.fixedPerRowBytes += 4
+				continue
+			case gsPartColInt16, gsPartColUint16:
+				plan.baseHeaderBytes++
+				plan.fixedPerRowBytes += 2
+				continue
+			case gsPartColInt8, gsPartColUint8, gsPartColBool:
+				plan.baseHeaderBytes++
+				plan.fixedPerRowBytes++
+				continue
+			case gsPartColNullableScalar:
+				var fixedWidth int64
+				switch string(vt) {
+				case "int64", "double":
+					fixedWidth = 8
+				case "float32":
+					fixedWidth = 4
+				case "bool":
+					fixedWidth = 1
+				}
+				if fixedWidth > 0 {
+					plan.baseHeaderBytes++ // allPresent mode byte
+					plan.dynCols = append(plan.dynCols, scatterSpillPreflightCol{
+						kind:       scatterPreflightColNullableFixed,
+						route:      route,
+						nullable:   true,
+						fixedWidth: fixedWidth,
+					})
+					continue
+				}
+			}
+		}
+
+		// General columnar path in encodeGlobalSortSpillChunkAt writes mode=2 +
+		// encodeDeclaredValueBinary per row.
+		plan.baseHeaderBytes++
+		plan.dynCols = append(plan.dynCols, scatterSpillPreflightCol{
+			kind:  scatterPreflightColDeclaredVal,
+			route: route,
+		})
 	}
 	return plan
 }
@@ -8990,8 +9053,9 @@ func buildScatterSpillPreflightPlan(
 // selectNextGlobalSortScatterSpillSpan scans refs[start:] incrementally and
 // returns the largest non-empty span [start:end] whose preflight encoded size
 // fits within maxFramePayload (charging each distinct dictionary entry once per
-// span). It fails closed before allocation if row start alone exceeds the
-// 31-bit wire limit (0x7fffffff).
+// span and charging nullable fixed-width values only when present). It fails
+// closed before allocation if row start alone exceeds the 31-bit wire limit
+// (0x7fffffff).
 func selectNextGlobalSortScatterSpillSpan(
 	plan *scatterSpillPreflightPlan,
 	partIDs *globalSortPartIDs,
@@ -9001,11 +9065,13 @@ func selectNextGlobalSortScatterSpillSpan(
 	start int,
 	maxFramePayload int64,
 	encodeScratch *globalSortSpillEncodeScratch,
-) (int, error) {
+) (int, int64, error) {
 	epoch := encodeScratch.nextPreflightEpoch(plan.totalDictCodes)
 	preflightGen := encodeScratch.preflightGen
 	strMaps := encodeScratch.preparePreflightStrMaps(plan.strMapCount)
 	for di := range plan.dynCols {
+		plan.dynCols[di].hasNonPresent = false
+		plan.dynCols[di].presentCount = 0
 		plan.dynCols[di].uniqueCount = 0
 		plan.dynCols[di].codeWidth = 1
 	}
@@ -9030,14 +9096,36 @@ func selectNextGlobalSortScatterSpillSpan(
 		for di := range plan.dynCols {
 			dc := &plan.dynCols[di]
 			switch dc.kind {
+			case scatterPreflightColNullableFixed:
+				tc := &partBuf.columns[dc.route.srcIdx]
+				pr := ref.partRow
+				if tc.nulls[pr] || tc.defaults[pr] {
+					if !dc.hasNonPresent {
+						dc.hasNonPresent = true
+						rowDelta += int64(rowsInSpan)
+					} else {
+						rowDelta++
+					}
+					continue
+				}
+				if dc.hasNonPresent {
+					rowDelta++
+				}
+				rowDelta += dc.fixedWidth
 			case scatterPreflightColTypedDictStr:
 				tc := &partBuf.columns[dc.route.srcIdx]
 				pr := ref.partRow
-				if dc.nullable {
-					rowDelta++
-					if tc.nulls[pr] || tc.defaults[pr] {
-						continue
+				if dc.nullable && (tc.nulls[pr] || tc.defaults[pr]) {
+					if !dc.hasNonPresent {
+						dc.hasNonPresent = true
+						rowDelta += int64(rowsInSpan)
+					} else {
+						rowDelta++
 					}
+					continue
+				}
+				if dc.hasNonPresent {
+					rowDelta++
 				}
 				sc := tc.i64[pr]
 				if uint64(sc) < uint64(dc.dictLen) {
@@ -9049,19 +9137,19 @@ func selectNextGlobalSortScatterSpillSpan(
 						dc.uniqueCount++
 						if dc.uniqueCount == 0x81 {
 							dc.codeWidth = 2
-							rowDelta += int64(rowsInSpan - 1)
+							rowDelta += int64(dc.presentCount)
 						} else if dc.uniqueCount == 0x4001 {
 							dc.codeWidth = 5
-							rowDelta += int64(rowsInSpan-1) * 3
+							rowDelta += int64(dc.presentCount) * 3
 						}
 					}
 				}
+				dc.presentCount++
 				rowDelta += dc.codeWidth
 			case scatterPreflightColFallbackStr:
-				rowDelta++ // conservative flag byte when !allPresent
 				if dc.route.isTyped && partBuf != nil && dc.route.srcIdx < len(partBuf.columns) {
 					if err := partBuf.writeValueAt(dc.route.srcIdx, int(ref.partRow), &dv); err != nil {
-						return 0, err
+						return 0, 0, err
 					}
 				} else if !dc.route.isTyped && len(rowAssetVals) > 0 {
 					dv = rowAssetVals[ref.physRow][dc.route.srcIdx]
@@ -9069,7 +9157,16 @@ func selectNextGlobalSortScatterSpillSpan(
 					dv = columnDeclaredValue{}
 				}
 				if !dv.Present || dv.Null {
+					if !dc.hasNonPresent {
+						dc.hasNonPresent = true
+						rowDelta += int64(rowsInSpan)
+					} else {
+						rowDelta++
+					}
 					continue
+				}
+				if dc.hasNonPresent {
+					rowDelta++
 				}
 				seen := strMaps[dc.strMapIdx]
 				if _, ok := seen[dv.String]; !ok {
@@ -9079,17 +9176,18 @@ func selectNextGlobalSortScatterSpillSpan(
 					dc.uniqueCount++
 					if dc.uniqueCount == 0x81 {
 						dc.codeWidth = 2
-						rowDelta += int64(rowsInSpan - 1)
+						rowDelta += int64(dc.presentCount)
 					} else if dc.uniqueCount == 0x4001 {
 						dc.codeWidth = 5
-						rowDelta += int64(rowsInSpan-1) * 3
+						rowDelta += int64(dc.presentCount) * 3
 					}
 				}
+				dc.presentCount++
 				rowDelta += dc.codeWidth
 			case scatterPreflightColDeclaredVal:
 				if dc.route.isTyped && partBuf != nil && dc.route.srcIdx < len(partBuf.columns) {
 					if err := partBuf.writeValueAt(dc.route.srcIdx, int(ref.partRow), &dv); err != nil {
-						return 0, err
+						return 0, 0, err
 					}
 				} else if !dc.route.isTyped && len(rowAssetVals) > 0 {
 					dv = rowAssetVals[ref.physRow][dc.route.srcIdx]
@@ -9102,9 +9200,8 @@ func selectNextGlobalSortScatterSpillSpan(
 
 		nextBytes := spanBytes + rowDelta
 		if rowsInSpan == 1 {
-			minFirstRowBytes := nextBytes - plan.nullableFlagSlack
-			if _, err := encodeGlobalSortSpillFrameHeader(minFirstRowBytes, false); err != nil {
-				return 0, err
+			if _, err := encodeGlobalSortSpillFrameHeader(nextBytes, false); err != nil {
+				return 0, 0, err
 			}
 			spanBytes = nextBytes
 			end = i + 1
@@ -9119,7 +9216,7 @@ func selectNextGlobalSortScatterSpillSpan(
 		spanBytes = nextBytes
 		end = i + 1
 	}
-	return end, nil
+	return end, spanBytes, nil
 }
 
 func writeGlobalSortScatterBucketSpillChunks(
@@ -9157,7 +9254,7 @@ func writeGlobalSortScatterBucketSpillChunks(
 		end := len(refs)
 		if needPreflight {
 			var err error
-			end, err = selectNextGlobalSortScatterSpillSpan(&plan, partIDs, rowAssetVals, partBuf, refs, start, maxFramePayload, encodeScratch)
+			end, _, err = selectNextGlobalSortScatterSpillSpan(&plan, partIDs, rowAssetVals, partBuf, refs, start, maxFramePayload, encodeScratch)
 			if err != nil {
 				return chunkRaw, chunksWritten, err
 			}

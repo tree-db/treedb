@@ -723,6 +723,16 @@ func TestGlobalSortExternalRunSpillFrameSplitRoundTrip(t *testing.T) {
 		if gotCID != int64(i) {
 			t.Fatalf("merged row %d CounterID=%d want %d", i, gotCID, i)
 		}
+		var wantPayload string
+		if (i/3)%17 == 0 {
+			wantPayload = fmt.Sprintf("wide-%06d-%s", i, strings.Repeat("x", 2600))
+		} else {
+			wantPayload = fmt.Sprintf("norm-%06d-%s", i, strings.Repeat("y", 220))
+		}
+		gotPayload := mergedDecoded.cols[1].valueAt(i).String
+		if gotPayload != wantPayload {
+			t.Fatalf("merged row %d Payload mismatch: got len=%d want len=%d", i, len(gotPayload), len(wantPayload))
+		}
 	}
 }
 
@@ -1260,4 +1270,244 @@ func TestGlobalSortExternalRunTailClusteredWideStrings(t *testing.T) {
 			t.Fatalf("row %d mismatch", i)
 		}
 	}
+}
+
+func TestGlobalSortSpillPreflightExactNullableFixedWidthAccounting(t *testing.T) {
+	cols := []ColumnStoreColumn{
+		{Name: "DenseID", ValueType: ColumnStoreValueInt64},
+		{Name: "NullI64", ValueType: ColumnStoreValueInt64, Nullable: true},
+		{Name: "NullF64", ValueType: ColumnStoreValueDouble, Nullable: true},
+		{Name: "NullF32", ValueType: ColumnStoreValueFloat32, Nullable: true},
+		{Name: "NullBool", ValueType: ColumnStoreValueBool, Nullable: true},
+		{Name: "NullStr", ValueType: ColumnStoreValueString, Nullable: true, Dictionary: true},
+		{Name: "RawBytes", ValueType: ColumnStoreValueBytes, Nullable: true},
+	}
+
+	t.Run("scatter_preflight_exact_bytes_and_31bit_boundary", func(t *testing.T) {
+		colRoutes := make([]insertOnlyColumnRoute, len(cols))
+		for i := range cols {
+			colRoutes[i] = insertOnlyColumnRoute{isTyped: true, srcIdx: i}
+		}
+
+		// 3 rows: row 0 = all nullable cols NULL, row 1 = all present, row 2 = mixed NULL/present.
+		partBuf := &globalSortTypedPartBuffer{
+			rows: 3,
+			columns: []globalSortTypedPartCol{
+				{colName: "DenseID", kind: gsPartColInt64, i64: []int64{10, 20, 30}},
+				{
+					colName:  "NullI64",
+					kind:     gsPartColNullableScalar,
+					i64:      []int64{0, 100, 0},
+					nulls:    []bool{true, false, true},
+					defaults: []bool{false, false, false},
+				},
+				{
+					colName:  "NullF64",
+					kind:     gsPartColNullableScalar,
+					i64:      []int64{0, int64(math.Float64bits(3.5)), int64(math.Float64bits(7.25))},
+					nulls:    []bool{true, false, false},
+					defaults: []bool{false, false, false},
+				},
+				{
+					colName:  "NullF32",
+					kind:     gsPartColNullableScalar,
+					i64:      []int64{0, int64(math.Float32bits(1.5)), 0},
+					nulls:    []bool{true, false, false},
+					defaults: []bool{false, false, true}, // missing
+				},
+				{
+					colName:  "NullBool",
+					kind:     gsPartColNullableScalar,
+					i64:      []int64{0, 1, 0},
+					nulls:    []bool{true, false, true},
+					defaults: []bool{false, false, false},
+				},
+				{
+					colName:    "NullStr",
+					kind:       gsPartColNullableScalar,
+					scalarType: typedColumnCompactScalarString,
+					i64:        []int64{0, 0, 1},
+					nulls:      []bool{true, false, false},
+					defaults:   []bool{false, false, false},
+					dictByCode: []string{"alpha", "beta-value"},
+				},
+				{
+					colName: "RawBytes",
+					kind:    gsPartColFallback,
+					fallbackVals: []columnDeclaredValue{
+						{Type: ColumnStoreValueBytes, Present: true, Null: true},
+						{Type: ColumnStoreValueBytes, Present: true, Bytes: []byte("hello-world")},
+						{Type: ColumnStoreValueBytes, Present: false},
+					},
+				},
+			},
+		}
+		partIDs := &globalSortPartIDs{isDenseRange: true, baseID: 1}
+		plan := buildScatterSpillPreflightPlan(cols, colRoutes, partIDs, partBuf)
+		var scratch globalSortSpillEncodeScratch
+
+		// Verify byte-for-byte parity between preflightBytes and actual encoded length
+		// across single-row NULL, single-row present, and mixed multi-row spans.
+		spans := [][]spillRowRef{
+			{{physRow: 0, partRow: 0}},                                                     // all NULL
+			{{physRow: 1, partRow: 1}},                                                     // all present
+			{{physRow: 2, partRow: 2}},                                                     // mixed
+			{{physRow: 0, partRow: 0}, {physRow: 1, partRow: 1}},                           // NULL then present
+			{{physRow: 1, partRow: 1}, {physRow: 0, partRow: 0}},                           // present then NULL
+			{{physRow: 0, partRow: 0}, {physRow: 1, partRow: 1}, {physRow: 2, partRow: 2}}, // all 3
+		}
+		for idx, refs := range spans {
+			end, preflightBytes, err := selectNextGlobalSortScatterSpillSpan(&plan, partIDs, nil, partBuf, refs, 0, 1<<20, &scratch)
+			if err != nil {
+				t.Fatalf("span[%d] selectNextGlobalSortScatterSpillSpan: %v", idx, err)
+			}
+			if end != len(refs) {
+				t.Fatalf("span[%d] end=%d want %d", idx, end, len(refs))
+			}
+			encoded, err := encodeGlobalSortSpillChunkAt(nil, 4, cols, colRoutes, partIDs, nil, partBuf, refs, &scratch)
+			if err != nil {
+				t.Fatalf("span[%d] encodeGlobalSortSpillChunkAt: %v", idx, err)
+			}
+			actualBytes := int64(len(encoded) - 4)
+			if preflightBytes != actualBytes {
+				t.Fatalf("span[%d] preflightBytes=%d != actualBytes=%d", idx, preflightBytes, actualBytes)
+			}
+		}
+
+		// Exact 31-bit boundary (0x7fffffff) check without allocating 2 GiB:
+		// Row 0 has 4 NULL nullable fixed-width columns (int64, double, float32, bool).
+		// Using variable-length partIDs.offsets (preflight only reads offsets[1]-offsets[0]),
+		// size row 0's ID so total exact encoded length == math.MaxInt32 (0x7fffffff).
+		// Previously overcharging omitted NULL values (+21 bytes) rejected this valid row.
+		nonIDBytes := int64(4) + // row count
+			(1 + 8) + // DenseID (allPresent=0 + 8B)
+			(1 + 1) + // NullI64 NULL (allPresent=1 + 1B flag + 0B value)
+			(1 + 1) + // NullF64 NULL
+			(1 + 1) + // NullF32 NULL
+			(1 + 1) + // NullBool NULL
+			(1 + 1 + 4) + // NullStr NULL (allPresent=1 + 1B flag + 4B dict count 0)
+			(1 + 1) // RawBytes NULL (mode=2 + 1B null flag)
+		// For idLen near 2 GiB, uvarintEncodedLen(idLen) == 5.
+		idLenAtMax := globalSortSpillMaxFramePayloadBytes - nonIDBytes - 5
+		if uvarintEncodedLen(uint64(idLenAtMax)) != 5 {
+			t.Fatalf("expected 5-byte uvarint for idLen=%d", idLenAtMax)
+		}
+		varIDs := &globalSortPartIDs{offsets: []uint32{0, uint32(idLenAtMax)}}
+		boundaryPlan := buildScatterSpillPreflightPlan(cols, colRoutes, varIDs, partBuf)
+		row0Ref := []spillRowRef{{physRow: 0, partRow: 0}}
+
+		end, preflightBytes, err := selectNextGlobalSortScatterSpillSpan(&boundaryPlan, varIDs, nil, partBuf, row0Ref, 0, 64<<20, &scratch)
+		if err != nil {
+			t.Fatalf("valid exact 0x7fffffff row with NULL fixed-width cols rejected: %v", err)
+		}
+		if end != 1 || preflightBytes != globalSortSpillMaxFramePayloadBytes {
+			t.Fatalf("exact 0x7fffffff row: end=%d preflightBytes=%d want 1/%d", end, preflightBytes, globalSortSpillMaxFramePayloadBytes)
+		}
+
+		// +1 byte pushes exact payload to 0x80000000 -> must fail closed before allocation.
+		varIDsOver := &globalSortPartIDs{offsets: []uint32{0, uint32(idLenAtMax + 1)}}
+		if _, _, err := selectNextGlobalSortScatterSpillSpan(&boundaryPlan, varIDsOver, nil, partBuf, row0Ref, 0, 64<<20, &scratch); err == nil {
+			t.Fatalf("expected error for 0x80000000 single row")
+		}
+
+		// Flipping NullI64 from NULL to present adds +7 net bytes (+8 value, -1 flag)
+		// -> exact size is 0x7fffffff + 7 -> must fail closed before allocation.
+		partBuf.columns[1].nulls[0] = false
+		if _, _, err := selectNextGlobalSortScatterSpillSpan(&boundaryPlan, varIDs, nil, partBuf, row0Ref, 0, 64<<20, &scratch); err == nil {
+			t.Fatalf("expected error when NullI64 becomes present and pushes row past 0x7fffffff")
+		}
+	})
+
+	t.Run("compact_bucket_preflight_exact_bytes", func(t *testing.T) {
+		b := newCompactSortBucket(cols, 3)
+		appendRow := func(id string, denseID int64, nullFlags bool, strVal string, rawVal columnDeclaredValue) {
+			idx := b.rows
+			b.idArena = append(b.idArena, id...)
+			b.idOffsets = append(b.idOffsets, uint32(len(b.idArena)))
+			b.cols[0].i64 = append(b.cols[0].i64, denseID)
+			for ci := 1; ci <= 5; ci++ {
+				b.cols[ci].ensureFlags(idx)
+			}
+			if nullFlags {
+				b.cols[1].flags = append(b.cols[1].flags, compactFlagNull)
+				b.cols[1].i64 = append(b.cols[1].i64, 0)
+				b.cols[2].flags = append(b.cols[2].flags, compactFlagNull)
+				b.cols[2].f64 = append(b.cols[2].f64, 0)
+				b.cols[3].flags = append(b.cols[3].flags, compactFlagMissing)
+				b.cols[3].f32 = append(b.cols[3].f32, 0)
+				b.cols[4].flags = append(b.cols[4].flags, compactFlagNull)
+				b.cols[4].bools = append(b.cols[4].bools, false)
+				b.cols[5].flags = append(b.cols[5].flags, compactFlagNull)
+				b.cols[5].codes = append(b.cols[5].codes, 0)
+			} else {
+				b.cols[1].flags = append(b.cols[1].flags, compactFlagPresent)
+				b.cols[1].i64 = append(b.cols[1].i64, denseID*10)
+				b.cols[2].flags = append(b.cols[2].flags, compactFlagPresent)
+				b.cols[2].f64 = append(b.cols[2].f64, 2.5)
+				b.cols[3].flags = append(b.cols[3].flags, compactFlagPresent)
+				b.cols[3].f32 = append(b.cols[3].f32, 1.25)
+				b.cols[4].flags = append(b.cols[4].flags, compactFlagPresent)
+				b.cols[4].bools = append(b.cols[4].bools, true)
+				b.cols[5].flags = append(b.cols[5].flags, compactFlagPresent)
+				code, _, err := b.cols[5].strDict.intern([]byte(strVal))
+				if err != nil {
+					t.Fatalf("intern: %v", err)
+				}
+				b.cols[5].codes = append(b.cols[5].codes, code)
+			}
+			b.cols[6].appendFallback(rawVal)
+			b.rows++
+		}
+		appendRow("row-0", 1, true, "", columnDeclaredValue{Type: ColumnStoreValueBytes, Present: true, Null: true})
+		appendRow("row-1", 2, false, "present-str", columnDeclaredValue{Type: ColumnStoreValueBytes, Present: true, Bytes: []byte("abcde")})
+		appendRow("row-2", 3, true, "", columnDeclaredValue{Type: ColumnStoreValueBytes, Present: false})
+		b.sealDictionaries()
+
+		plan := buildCompactBucketPreflightPlan(b)
+		var scratch globalSortSpillEncodeScratch
+		orders := [][]uint32{
+			{0},       // all NULL
+			{1},       // all present
+			{0, 1},    // NULL then present
+			{1, 0},    // present then NULL
+			{0, 1, 2}, // all 3
+		}
+		for idx, ord := range orders {
+			end, preflightBytes, err := selectNextCompactBucketSpillSpan(&plan, b, ord, 0, 1<<20, &scratch)
+			if err != nil {
+				t.Fatalf("order[%d] selectNextCompactBucketSpillSpan: %v", idx, err)
+			}
+			if end != len(ord) {
+				t.Fatalf("order[%d] end=%d want %d", idx, end, len(ord))
+			}
+			encoded := encodeCompactBucketSpillChunk(nil, b, ord, &scratch)
+			if preflightBytes != int64(len(encoded)) {
+				t.Fatalf("order[%d] preflightBytes=%d != actualBytes=%d", idx, preflightBytes, len(encoded))
+			}
+		}
+
+		// Exact 31-bit boundary (0x7fffffff) check on selectNextCompactBucketSpillSpan
+		// without allocating 2 GiB: row 0 has 4 NULL/missing nullable fixed-width cols.
+		nonIDBytes := int64(4) + // row count
+			(1 + 8) + // DenseID
+			(1 + 1) + // NullI64 NULL
+			(1 + 1) + // NullF64 NULL
+			(1 + 1) + // NullF32 missing
+			(1 + 1) + // NullBool NULL
+			(1 + 1 + 4) + // NullStr NULL
+			(1 + 1) // RawBytes NULL
+		idLenAtMax := globalSortSpillMaxFramePayloadBytes - nonIDBytes - 5
+		b.idOffsets = []uint32{0, uint32(idLenAtMax)}
+		end, preflightBytes, err := selectNextCompactBucketSpillSpan(&plan, b, []uint32{0}, 0, 64<<20, &scratch)
+		if err != nil {
+			t.Fatalf("valid exact 0x7fffffff compact bucket row rejected: %v", err)
+		}
+		if end != 1 || preflightBytes != globalSortSpillMaxFramePayloadBytes {
+			t.Fatalf("compact exact 0x7fffffff row: end=%d preflightBytes=%d want 1/%d", end, preflightBytes, globalSortSpillMaxFramePayloadBytes)
+		}
+		b.idOffsets = []uint32{0, uint32(idLenAtMax + 1)}
+		if _, _, err := selectNextCompactBucketSpillSpan(&plan, b, []uint32{0}, 0, 64<<20, &scratch); err == nil {
+			t.Fatalf("expected error for 0x80000000 compact bucket single row")
+		}
+	})
 }

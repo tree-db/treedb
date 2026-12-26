@@ -520,10 +520,18 @@ func TestW13_1_EncodePKIDIntoParityAndZeroAllocs(t *testing.T) {
 
 type w13_1_panicOnValueCtx struct {
 	context.Context
+	conn        *sqlConn
+	sawPoolTrue *bool
 }
 
 func (c w13_1_panicOnValueCtx) Value(key any) any {
-	panic("w13_1 injected panic inside execQueryASTParams")
+	if _, ok := key.(sessionParamLookupCtxKey); ok {
+		if c.sawPoolTrue != nil && c.conn != nil {
+			*c.sawPoolTrue = c.conn.sessionSettingsCache.poolQueryRows
+		}
+		panic("w13_1 injected panic inside execQueryASTParams")
+	}
+	return c.Context.Value(key)
 }
 
 func TestW13_1_AutoParamOpenDriverRowsPanicRestoresPoolQueryRows(t *testing.T) {
@@ -551,16 +559,28 @@ func TestW13_1_AutoParamOpenDriverRowsPanicRestoresPoolQueryRows(t *testing.T) {
 	defer func() { _ = sess.Rollback() }()
 
 	// Auto-parameterized branch (preParsed == nil, params == nil, literal SQL).
-	// Panic inside execQueryASTParams must still restore poolQueryRows=false via defer.
-	var recovered any
+	// Panic inside execQueryASTParams (after poolQueryRows=true is set) must
+	// still restore poolQueryRows=false via defer.
+	var (
+		recovered   any
+		sawPoolTrue bool
+	)
 	func() {
 		defer func() {
 			recovered = recover()
 		}()
-		_, _ = sess.QueryDirectParams(w13_1_panicOnValueCtx{Context: ctx}, `SELECT balance FROM w13_1_panic_tbl WHERE id = 1`, nil, nil, nil, nil)
+		pCtx := w13_1_panicOnValueCtx{
+			Context:     ctx,
+			conn:        sess.conn,
+			sawPoolTrue: &sawPoolTrue,
+		}
+		_, _ = sess.QueryDirectParams(pCtx, `SELECT balance FROM w13_1_panic_tbl WHERE id = 1`, nil, nil, nil, nil)
 	}()
 	if recovered == nil {
 		t.Fatalf("expected injected panic inside auto-parameterized openDriverRowsCore")
+	}
+	if !sawPoolTrue {
+		t.Fatalf("expected panic to occur while poolQueryRows == true inside execQueryASTParams")
 	}
 	if sess.conn.sessionSettingsCache.poolQueryRows {
 		t.Fatalf("poolQueryRows leaked true after recovered panic on auto-parameterized branch")
@@ -678,6 +698,32 @@ func TestW13_1_DatabaseSQLColumnsPreservedAfterCloseAndPoolReuse(t *testing.T) {
 	// Verify cached shape.outCols was not mutated.
 	if shape := selA.getPKFastShape(); shape == nil || len(shape.outCols) != 1 || shape.outCols[0] != "balance" {
 		t.Fatalf("shape.outCols corrupted: %+v", shape)
+	}
+
+	// Direct non-pooled-outCols path (poolValues=true, poolOutCols=false):
+	// cs.Columns must remain independently owned and intact after rel() + pool reuse.
+	csUnpooledCols, _, relUnpooledCols, err := executeSelectInTxWithPoolEx(ctx, colA, mgr, sess.conn.activeTx, sess.conn.stagedTemplateJSON, selA, []ParamValue{{Val: query.Int64Value(1)}}, query.QueryOptions{}, true, false)
+	if err != nil {
+		t.Fatalf("executeSelectInTxWithPoolEx(poolOutCols=false): %v", err)
+	}
+	savedUnpooledCols := csUnpooledCols.Columns
+	if relUnpooledCols != nil {
+		relUnpooledCols()
+	}
+	colB, err := mgr.OpenCollectionShared("w13_1_cols_b")
+	if err != nil {
+		t.Fatalf("OpenCollectionShared b: %v", err)
+	}
+	selB := parsedB.(*SelectStmt)
+	_, _, relReuse, err := executeSelectInTxWithPoolEx(ctx, colB, mgr, sess.conn.activeTx, sess.conn.stagedTemplateJSON, selB, []ParamValue{{Val: query.Int64Value(1)}}, query.QueryOptions{}, true, true)
+	if err != nil {
+		t.Fatalf("executeSelectInTxWithPoolEx(reuse): %v", err)
+	}
+	if relReuse != nil {
+		relReuse()
+	}
+	if len(savedUnpooledCols) != 1 || savedUnpooledCols[0] != "balance" {
+		t.Fatalf("executeSelectInTxWithPoolEx(poolOutCols=false) Columns corrupted after rel()+reuse: %q", savedUnpooledCols)
 	}
 }
 

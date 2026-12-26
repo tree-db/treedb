@@ -18,6 +18,7 @@ func (db *DB) DrainRetiredIndexGenerations(lease *StableResourceCaptureLease) er
 	if err := db.publicationPoisonedError(); err != nil {
 		return err
 	}
+	db.sweepUnpinnedRetiredIndexes()
 	if db.ghostManager != nil {
 		db.ghostManager.scavenge(0)
 	}
@@ -124,6 +125,39 @@ func (db *DB) releaseIndexWithDrain(gen *indexGen, allowWait bool) {
 
 // maybeReleaseRetiredIndex releases a retired index generation once all reader
 // pins have drained and no explicit refs remain.
+func (db *DB) unregisterIndexPin(idx *indexGen, regID int64) {
+	if idx == nil || regID == 0 {
+		return
+	}
+	if idx.registry != nil {
+		idx.registry.Unregister(regID)
+	}
+	if db != nil && db.idx.Load() != idx {
+		db.maybeReleaseRetiredIndex(idx)
+	}
+}
+
+func (db *DB) sweepUnpinnedRetiredIndexes() {
+	if db == nil {
+		return
+	}
+	db.idxMu.Lock()
+	current := db.idx.Load()
+	var retired []*indexGen
+	for _, gen := range db.idxAll {
+		if gen == nil || gen == current || gen.refs.Load() != 0 {
+			continue
+		}
+		if gen.registry == nil || gen.registry.MinPinnedSeq() == math.MaxUint64 {
+			retired = append(retired, gen)
+		}
+	}
+	db.idxMu.Unlock()
+	for _, gen := range retired {
+		db.maybeReleaseRetiredIndex(gen)
+	}
+}
+
 func (db *DB) maybeReleaseRetiredIndex(gen *indexGen) {
 	if gen == nil {
 		return

@@ -1426,7 +1426,55 @@ func (w *Writer) Flush() error {
 		return err
 	}
 	w.trimTransientScratchBuffers()
+	w.releaseIdleAppendBuf()
 	return nil
+}
+
+// HasRetainedIdleBuffers reports whether an open, flushed writer retains idle
+// userspace append/scratch buffers or compression encoders that PurgeIdleBuffers
+// can release. It uses non-blocking closeMu admission and conservatively reports
+// true if Close holds closeMu.
+func (w *Writer) HasRetainedIdleBuffers() bool {
+	if w == nil {
+		return false
+	}
+	if !w.closeMu.TryLock() {
+		return true
+	}
+	defer w.closeMu.Unlock()
+	if w.closeAttempted || w.PendingBytes() != 0 {
+		return false
+	}
+	return cap(w.appendBuf) > 0 ||
+		cap(w.scratch) > 0 ||
+		cap(w.rawScratch) > 0 ||
+		cap(w.encScratch) > 0 ||
+		cap(w.blockScratch) > 0 ||
+		cap(w.cipherScratch) > 0 ||
+		w.dictEncoder != nil ||
+		w.codecs != nil ||
+		w.blockCodecScratch.hasRetained()
+}
+
+// PurgeIdleBuffers releases retained idle append/scratch slices and returns
+// cached dictionary/block encoders to their pools when the writer has zero
+// unflushed pending bytes. Unflushed bytes (PendingBytes() > 0) are untouched.
+func (w *Writer) PurgeIdleBuffers() {
+	if w == nil {
+		return
+	}
+	if !w.closeMu.TryLock() {
+		return
+	}
+	defer w.closeMu.Unlock()
+	if w.closeAttempted || w.PendingBytes() != 0 {
+		return
+	}
+	w.appendBuf = nil
+	w.releaseTransientScratchBuffers()
+	w.releaseDictEncoder()
+	w.blockCodecScratch.release()
+	w.codecs = nil
 }
 
 // RotateTo flushes and closes the current file, then opens (or creates) the
@@ -3700,6 +3748,7 @@ func (w *Writer) Close() error {
 		return w.closeErr
 	}
 	w.releaseDictEncoder()
+	w.blockCodecScratch.release()
 	w.releaseAppendBuf()
 	w.releaseTransientScratchBuffers()
 	w.pendingLeafFrames = nil

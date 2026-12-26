@@ -1,9 +1,76 @@
 package caching
 
+type idleBufferPurgeableWriter interface {
+	HasRetainedIdleBuffers() bool
+	PurgeIdleBuffers()
+}
+
+func (db *DB) forEachCachingWriterLane(fn func(*lane) bool) bool {
+	if db == nil {
+		return true
+	}
+	var seenInline [32]*lane
+	seenCount := 0
+	var seenMap map[*lane]struct{}
+	visit := func(l *lane) bool {
+		if l == nil {
+			return true
+		}
+		if seenMap != nil {
+			if _, dup := seenMap[l]; dup {
+				return true
+			}
+			seenMap[l] = struct{}{}
+			return fn(l)
+		}
+		for i := 0; i < seenCount; i++ {
+			if seenInline[i] == l {
+				return true
+			}
+		}
+		if seenCount < len(seenInline) {
+			seenInline[seenCount] = l
+			seenCount++
+			return fn(l)
+		}
+		seenMap = make(map[*lane]struct{}, len(seenInline)*2)
+		for i := 0; i < seenCount; i++ {
+			seenMap[seenInline[i]] = struct{}{}
+		}
+		seenMap[l] = struct{}{}
+		return fn(l)
+	}
+	for i := range db.lanes {
+		if !visit(&db.lanes[i]) {
+			return false
+		}
+	}
+	for _, l := range db.nativeRootValueLogAppendAuxLanesSnapshot() {
+		if !visit(l) {
+			return false
+		}
+	}
+	if !visit(&db.leafLog) {
+		return false
+	}
+	if view := db.leafLogAppendLanesView.Load(); view != nil {
+		for _, l := range *view {
+			if l == nil {
+				continue
+			}
+			if !visit(l) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 // HasRetainedReadCaches reports whether the cached layer's value-log reader
-// currently retains decoded grouped-frame, prefix, or decode-scratch caches.
-// It uses non-blocking lock admission and conservatively reports true when a
-// reader swap holds valueLogReaderMu for write.
+// currently retains decoded grouped-frame, prefix, or decode-scratch caches,
+// or whether any open value-log/leaf-log lane writer retains idle buffers or
+// compression encoders. It uses non-blocking lock admission and conservatively
+// reports true when a reader swap or lane writer lock is contended.
 func (db *DB) HasRetainedReadCaches() bool {
 	if db == nil || db.closing.Load() {
 		return false
@@ -17,22 +84,47 @@ func (db *DB) HasRetainedReadCaches() bool {
 		retained = reader.HasRetainedReadCaches()
 	}
 	db.valueLogReaderMu.RUnlock()
-	return retained
+	if retained {
+		return true
+	}
+	if !db.forEachCachingWriterLane(func(l *lane) bool {
+		if !l.vlogMu.TryLock() {
+			return false
+		}
+		w, ok := l.vlog.(idleBufferPurgeableWriter)
+		has := ok && w != nil && w.HasRetainedIdleBuffers()
+		l.vlogMu.Unlock()
+		return !has
+	}) {
+		return true
+	}
+	return false
 }
 
 // PurgeReadCaches releases unpinned decoded grouped-frame, prefix, and
-// decode-scratch caches held by the cached layer's value-log reader without
-// blocking behind active value-log readers or reader swaps.
+// decode-scratch caches held by the cached layer's value-log reader, as well
+// as idle append/scratch buffers and cached compression encoders across open
+// value-log and leaf-log writers, without blocking behind active readers or
+// writers.
 func (db *DB) PurgeReadCaches() {
 	if db == nil || db.closing.Load() {
 		return
 	}
-	if !db.valueLogReaderMu.TryRLock() {
-		return
+	if db.valueLogReaderMu.TryRLock() {
+		reader := db.valueLogReader
+		if reader != nil {
+			reader.PurgeReadCachesNonBlocking()
+		}
+		db.valueLogReaderMu.RUnlock()
 	}
-	reader := db.valueLogReader
-	if reader != nil {
-		reader.PurgeReadCachesNonBlocking()
-	}
-	db.valueLogReaderMu.RUnlock()
+	db.forEachCachingWriterLane(func(l *lane) bool {
+		if !l.vlogMu.TryLock() {
+			return true
+		}
+		if w, ok := l.vlog.(idleBufferPurgeableWriter); ok && w != nil {
+			w.PurgeIdleBuffers()
+		}
+		l.vlogMu.Unlock()
+		return true
+	})
 }

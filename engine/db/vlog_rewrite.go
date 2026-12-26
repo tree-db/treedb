@@ -9538,7 +9538,7 @@ func (db *DB) applyRewriteSwapBatchOptimisticWithOwner(swaps []rewriteSwap, sync
 		db.writeMu.RUnlock()
 		return false, registerErr
 	}
-	defer idx.registry.Unregister(regID)
+	defer db.unregisterIndexPin(idx, regID)
 	defer func() {
 		if writeReadLocked {
 			db.writeMu.RUnlock()

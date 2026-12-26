@@ -72,11 +72,9 @@ func (lease *dataDependencyLeaseV6) ReleaseDependencyDirectoryV6() (consumed boo
 		return err == nil, completion, err
 	}
 	idx, db := lease.generation, lease.db
-	idx.registry.Unregister(lease.registryID)
+	regID := lease.registryID
 	lease.registryID = 0
-	if db.idx.Load() != idx {
-		db.maybeReleaseRetiredIndex(idx)
-	}
+	db.unregisterIndexPin(idx, regID)
 	generationMetadata, generationCharge, releaseErr := idx.releaseWrapperBorrowCompletionV6(nil, nil)
 	if releaseErr != nil {
 		lease.failure.retainCause(1, releaseErr)

@@ -1402,9 +1402,10 @@ func (set *RecoverableRootSet) ReleaseWithError() error {
 			}
 		}
 		if set.oldestRegistryID != 0 && set.idx != nil {
-			set.idx.registry.Unregister(set.oldestRegistryID)
+			idx, id := set.idx, set.oldestRegistryID
 			set.oldestRegistryID = 0
 			set.idx = nil
+			set.db.unregisterIndexPin(idx, id)
 		}
 		if set.stableSnapshot != nil {
 			e := set.stableSnapshot.Close()

@@ -522,6 +522,77 @@ afterCancel:
 	}
 }
 
+func TestW11_2_PGWireSelectStarJoinVirtualCatalogDescribe(t *testing.T) {
+	env := startTestServer(t, Config{})
+	c := dialPG(t, "tcp", env.addr, false)
+	defer c.close()
+
+	if r := c.simpleQuery(`CREATE TABLE w11_2_vcat_t (id BIGINT PRIMARY KEY, rel TEXT) ENGINE=row`); r.err != nil {
+		t.Fatalf("CREATE TABLE: %v", r.err)
+	}
+	if r := c.simpleQuery(`INSERT INTO w11_2_vcat_t (id, rel) VALUES (1, 'w11_2_vcat_t')`); r.err != nil {
+		t.Fatalf("INSERT: %v", r.err)
+	}
+
+	q := `SELECT * FROM w11_2_vcat_t t JOIN pg_catalog.pg_class c ON t.rel = c.relname`
+
+	// 1. Simple Query: RowDescription must include both primary RowSchema columns
+	//    and joined pg_catalog.pg_class columns, matching the returned DataRow width.
+	res := c.simpleQuery(q)
+	if res.err != nil {
+		t.Fatalf("Simple Query JOIN pg_catalog.pg_class failed: %v", res.err)
+	}
+	if len(res.rows) != 1 {
+		t.Fatalf("expected 1 row from JOIN pg_catalog.pg_class, got %d", len(res.rows))
+	}
+	if len(res.cols) <= 2 {
+		t.Fatalf("expected >2 columns (table + pg_class), got %d: %+v", len(res.cols), res.cols)
+	}
+	if len(res.cols) != len(res.rows[0]) {
+		t.Fatalf("RowDescription cols (%d) != DataRow values (%d)", len(res.cols), len(res.rows[0]))
+	}
+
+	// 2. Extended Query Parse+Describe+Bind+Execute: Describe must match live
+	//    executed columns without triggering "cached plan must not change result type".
+	c.parseStmt(t, "s_vcat_join", q, nil)
+	if err := c.writeMsg(msgDescribe, append([]byte{'S'}, append([]byte("s_vcat_join"), 0)...)); err != nil {
+		t.Fatalf("Describe: %v", err)
+	}
+	if err := c.writeMsg(msgSync, nil); err != nil {
+		t.Fatalf("Sync: %v", err)
+	}
+	if err := c.w.Flush(); err != nil {
+		t.Fatalf("Flush: %v", err)
+	}
+	var descCols []colDesc
+	for {
+		mt, payload, err := c.readMsg()
+		if err != nil {
+			t.Fatalf("readMsg Describe: %v", err)
+		}
+		switch mt {
+		case respParamDescription:
+		case respRowDescription:
+			descCols = parseRowDescription(payload)
+		case respError:
+			t.Fatalf("Describe error: %v", parseErrorPayload(payload))
+		case respReadyForQuery:
+			goto descDone
+		}
+	}
+descDone:
+	if len(descCols) != len(res.cols) {
+		t.Fatalf("Extended Describe cols (%d) != Simple Query cols (%d)", len(descCols), len(res.cols))
+	}
+	ext := c.execExtended(t, "s_vcat_join", nil, nil, nil, 0)
+	if ext.err != nil {
+		t.Fatalf("Extended Execute JOIN pg_catalog.pg_class failed: %v", ext.err)
+	}
+	if len(ext.rows) != 1 || len(ext.rows[0]) != len(descCols) {
+		t.Fatalf("Extended Execute rows=%d rowCols=%d, want 1 row with %d cols", len(ext.rows), len(ext.rows[0]), len(descCols))
+	}
+}
+
 func BenchmarkW11_2_PGWireSimpleQueryPointSelectAndReturning(b *testing.B) {
 	env := w11_2_startNativeRelaxedServer(b)
 	c := dialPG(b, "tcp", env.addr, false)

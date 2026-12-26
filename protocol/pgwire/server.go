@@ -4782,12 +4782,25 @@ func (c *connHandler) describeSelectASTInto(dst []colDesc, ast tdbsql.Stmt, para
 		var scope selectSchemaScope
 		c.populateSelectSchemaScope(&scope, s, false, paramOIDs, ctes, seenViews, views, describeViewFields)
 		extended := inExtended || s.HasExtended || len(s.With) > 0 || s.From.Subquery != nil || s.From.TableFunc != nil || (s.Join != nil && (s.Join.Subquery != nil || s.Join.TableFunc != nil))
-		if !extended && scope.primarySchema == nil {
-			if _, ok := tdbsql.VirtualCatalogColumns(context.Background(), c.srv.mgr, s.From.Name); ok {
-				extended = true
-			} else if s.Join != nil && scope.joinSchema == nil {
+		if !extended {
+			if scope.primarySchema == nil {
+				if _, ok := tdbsql.VirtualCatalogColumns(context.Background(), c.srv.mgr, s.From.Name); ok {
+					extended = true
+				}
+			}
+			if !extended && s.Join != nil && scope.joinSchema == nil {
 				if _, ok := tdbsql.VirtualCatalogColumns(context.Background(), c.srv.mgr, s.Join.Table); ok {
 					extended = true
+				}
+			}
+			if !extended && len(s.ExtraJoins) > 0 {
+				for _, ej := range s.ExtraJoins {
+					if ej != nil && ej.Table != "" {
+						if _, ok := tdbsql.VirtualCatalogColumns(context.Background(), c.srv.mgr, ej.Table); ok {
+							extended = true
+							break
+						}
+					}
 				}
 			}
 		}

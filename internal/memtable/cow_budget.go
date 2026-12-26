@@ -98,24 +98,25 @@ func cowFastExtShardMetaCharge() uint64 {
 }
 
 type cowFastExtShard struct {
-	state        atomic.Uint64 // [63: frozen][62..43: active leases][42..22: minAvail][21..0: available bytes]
-	carved       uint64        // guarded by b.mu: total bytes carved into this shard (0 once frozen)
-	orphans      int           // guarded by b.mu: active leases folded into b.stats on freeze
-	epoch        uint32        // immutable after alloc: unique monotonic non-zero epoch ID (1..cowLeaseEpochMask)
-	bucket       uint8         // immutable after alloc: owning hash bucket 0..63
-	metaReleased bool          // guarded by b.mu: true once shard metadata release has been accounted
-	_            [64 - 2*8 - unsafe.Sizeof(int(0)) - 4 - 2]byte
+	state        atomic.Uint64    // [63: frozen][62..43: active leases][42..22: minAvail][21..0: available bytes]
+	carved       uint64           // guarded by b.mu: total bytes carved into this shard (0 once frozen)
+	frozenNext   *cowFastExtShard // guarded by b.mu: intrusive singly-linked list in pool.frozenByBucket[bucket]
+	orphans      int              // guarded by b.mu: active leases folded into b.stats on freeze
+	epoch        uint32           // immutable after alloc: unique monotonic non-zero epoch ID (1..cowLeaseEpochMask)
+	bucket       uint8            // immutable after alloc: owning hash bucket 0..63
+	metaReleased bool             // guarded by b.mu: true once shard metadata release has been accounted
+	_            [64 - 2*8 - unsafe.Sizeof(uintptr(0)) - unsafe.Sizeof(int(0)) - 4 - 2]byte
 }
 
 type cowFastExtPool struct {
 	// Line 0: b.mu-guarded pool accounting.
-	carved          uint64                      // sum of carved bytes across active shards in carvedMask
-	carvedMask      uint64                      // bit i set iff carvedShards[i] != nil (i in 0..63)
-	frozenByEpoch   map[uint32]*cowFastExtShard // frozen shards with orphans > 0 (lazily initialized)
-	liveShards      int                         // total live *cowFastExtShard objects (active + frozen with orphans > 0)
-	extraMetaShards int                         // max(0, liveShards - cowFastExtShards) dynamically admitted into ControlBytes
-	nextEpoch       uint32                      // monotonic shard epoch generator (1..cowLeaseEpochMask)
-	_               [64 - 2*8 - unsafe.Sizeof(uintptr(0)) - 2*unsafe.Sizeof(int(0)) - 4]byte
+	carved          uint64 // sum of carved bytes across active shards in carvedMask
+	carvedMask      uint64 // bit i set iff carvedShards[i] != nil (i in 0..63)
+	liveShards      int    // total live *cowFastExtShard objects (active + frozen with orphans > 0)
+	extraMetaShards int    // max(0, liveShards - cowFastExtShards) dynamically admitted into ControlBytes
+	frozenCount     int    // total frozen shards currently linked in frozenByBucket
+	nextEpoch       uint32 // monotonic shard epoch generator (1..cowLeaseEpochMask)
+	_               [64 - 2*8 - 3*unsafe.Sizeof(int(0)) - 4]byte
 	// Line 1: immutable after newCOWBudget.
 	fastChunk      uint64
 	maxCarved      uint64
@@ -139,6 +140,8 @@ type cowFastExtPool struct {
 	active [cowFastExtShards]atomic.Pointer[cowFastExtShard]
 	// Lines 12..19: b.mu-guarded active shard table mirrored by carvedMask.
 	carvedShards [cowFastExtShards]*cowFastExtShard
+	// Lines 20..27: b.mu-guarded per-bucket intrusive singly-linked lists of frozen shards with orphans > 0.
+	frozenByBucket [cowFastExtShards]*cowFastExtShard
 }
 
 func (p *cowFastExtPool) hasCarvedLocked() bool {
@@ -824,8 +827,8 @@ func (b *COWBudget) tryCarveOrRefillFastShardLocked(bucket uint8, charge uint64)
 		if b.refillFastShardLocked(best, charge, true) {
 			return best, true
 		}
-		if b.fastExt.carved >= b.fastExt.maxCarved && b.unallocatedHeadroomLocked() >= 4*chunk {
-			need := min(chunk, b.fastExt.maxShardCarved-best.carved)
+		need := min(chunk, b.fastExt.maxShardCarved-best.carved)
+		if b.fastExt.carved+need > b.fastExt.maxCarved && b.unallocatedHeadroomLocked() >= 4*chunk {
 			if b.evictSaturatedShardsForCarveLocked(need, charge, best) {
 				if b.refillFastShardLocked(best, charge, true) {
 					return best, true
@@ -886,10 +889,9 @@ func (b *COWBudget) freezeCarvedSlotLocked(s *cowFastExtShard) (avail, inUse, pe
 	peak = s.carved - minAvail
 	s.orphans += activeLeases
 	if s.orphans > 0 {
-		if b.fastExt.frozenByEpoch == nil {
-			b.fastExt.frozenByEpoch = make(map[uint32]*cowFastExtShard)
-		}
-		b.fastExt.frozenByEpoch[s.epoch] = s
+		s.frozenNext = b.fastExt.frozenByBucket[s.bucket]
+		b.fastExt.frozenByBucket[s.bucket] = s
+		b.fastExt.frozenCount++
 	}
 	b.fastExt.carved -= s.carved
 	s.carved = 0
@@ -1068,27 +1070,49 @@ func (b *COWBudget) debitExternalBytesLocked(delta uint64) {
 	b.stats.ExternalBytes -= delta
 }
 
+// consumeFrozenOrphanLocked decrements the orphan count on the frozen shard
+// identified by (bucket, epoch), unlinking it from the intrusive frozenByBucket
+// list and releasing its shard metadata when orphans reaches 0.
+func (b *COWBudget) consumeFrozenOrphanLocked(bucket uint8, epoch uint32) bool {
+	if b.fastExt == nil || bucket >= cowFastExtShards {
+		return false
+	}
+	var prev *cowFastExtShard
+	for cur := b.fastExt.frozenByBucket[bucket]; cur != nil; prev, cur = cur, cur.frozenNext {
+		if cur.epoch != epoch {
+			continue
+		}
+		cur.orphans--
+		if cur.orphans == 0 {
+			if prev == nil {
+				b.fastExt.frozenByBucket[bucket] = cur.frozenNext
+			} else {
+				prev.frozenNext = cur.frozenNext
+			}
+			cur.frozenNext = nil
+			b.fastExt.frozenCount--
+			b.releaseFastShardMetaLocked(cur)
+			return true
+		}
+		return false
+	}
+	return false
+}
+
 func (b *COWBudget) refundFrozenFastLeaseLocked(s *cowFastExtShard, charge uint64) {
 	b.debitExternalBytesLocked(charge)
 	b.stats.ExternalLeases--
 	if s != nil {
-		s.orphans--
-		if s.orphans == 0 {
-			if b.fastExt != nil && b.fastExt.frozenByEpoch != nil {
-				delete(b.fastExt.frozenByEpoch, s.epoch)
-			}
-			b.releaseFastShardMetaLocked(s)
-		}
+		b.consumeFrozenOrphanLocked(s.bucket, s.epoch)
 	}
 	b.updateFastHeadroomLocked()
 }
 
-func (b *COWBudget) refundFrozenFastLeaseByEpochLocked(epoch uint32, charge uint64) {
-	var s *cowFastExtShard
-	if b.fastExt != nil && b.fastExt.frozenByEpoch != nil {
-		s = b.fastExt.frozenByEpoch[epoch]
-	}
-	b.refundFrozenFastLeaseLocked(s, charge)
+func (b *COWBudget) refundFrozenFastLeaseByEpochLocked(bucket uint8, epoch uint32, charge uint64) {
+	b.debitExternalBytesLocked(charge)
+	b.stats.ExternalLeases--
+	b.consumeFrozenOrphanLocked(bucket, epoch)
+	b.updateFastHeadroomLocked()
 }
 
 // promoteFastLeaseLocked transitions a fast-path lease into b.mu-guarded
@@ -1117,15 +1141,8 @@ func (b *COWBudget) promoteFastLeaseLocked(l *COWExternalLease) bool {
 			s := b.fastExt.carvedShards[l.fastBucket]
 			if s == nil || s.epoch != epoch {
 				// Shard was already frozen and folded into b.stats; consume one orphan slot.
-				if b.fastExt.frozenByEpoch != nil {
-					if fs := b.fastExt.frozenByEpoch[epoch]; fs != nil {
-						fs.orphans--
-						if fs.orphans == 0 {
-							delete(b.fastExt.frozenByEpoch, epoch)
-							b.releaseFastShardMetaLocked(fs)
-							b.updateFastHeadroomLocked()
-						}
-					}
+				if b.consumeFrozenOrphanLocked(l.fastBucket, epoch) {
+					b.updateFastHeadroomLocked()
 				}
 				return true
 			}
@@ -1589,10 +1606,10 @@ func (l *COWExternalLease) Resize(bytes uint64) error {
 							atomic.StoreUint32(&l.state, cowLeasePack(cowLeaseStateOpen, epoch))
 							return nil
 						}
-						if s.carved < b.fastExt.maxShardCarved && b.fastExt.carved >= b.fastExt.maxCarved &&
-							b.unallocatedHeadroomLocked() >= 4*b.fastExt.fastChunk {
+						if s.carved < b.fastExt.maxShardCarved && b.unallocatedHeadroomLocked() >= 4*b.fastExt.fastChunk {
 							carveNeed := min(b.fastExt.fastChunk, b.fastExt.maxShardCarved-s.carved)
-							if b.evictSaturatedShardsForCarveLocked(carveNeed, need, s) &&
+							if b.fastExt.carved+carveNeed > b.fastExt.maxCarved &&
+								b.evictSaturatedShardsForCarveLocked(carveNeed, need, s) &&
 								b.refillFastShardLocked(s, need, false) {
 								l.charge = target
 								atomic.StoreUint32(&l.state, cowLeasePack(cowLeaseStateOpen, epoch))
@@ -1660,7 +1677,7 @@ func (l *COWExternalLease) Close() {
 					return
 				}
 				b.mu.Lock()
-				b.refundFrozenFastLeaseByEpochLocked(epoch, l.charge)
+				b.refundFrozenFastLeaseByEpochLocked(l.fastBucket, epoch, l.charge)
 				b.releaseControlLocked()
 				b.mu.Unlock()
 				b.releaseMaintenanceReservation()

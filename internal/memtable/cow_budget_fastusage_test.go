@@ -40,8 +40,24 @@ func assertFastCarvedMaskInvariant(t *testing.T, b *COWBudget) {
 	if b.fastExt.carved != wantCarved {
 		t.Fatalf("carved=%d, want %d", b.fastExt.carved, wantCarved)
 	}
-	if b.fastExt.liveShards != activeCount+len(b.fastExt.frozenByEpoch) {
-		t.Fatalf("liveShards=%d != activeCount(%d)+frozenByEpoch(%d)", b.fastExt.liveShards, activeCount, len(b.fastExt.frozenByEpoch))
+	frozenCount := 0
+	for bucket := 0; bucket < cowFastExtShards; bucket++ {
+		for cur := b.fastExt.frozenByBucket[bucket]; cur != nil; cur = cur.frozenNext {
+			if cur.bucket != uint8(bucket) {
+				t.Fatalf("frozenByBucket[%d] contains shard with bucket=%d", bucket, cur.bucket)
+			}
+			if cur.carved != 0 || cur.orphans <= 0 || cur.metaReleased {
+				t.Fatalf("frozenByBucket[%d] contains invalid shard: carved=%d orphans=%d metaReleased=%v",
+					bucket, cur.carved, cur.orphans, cur.metaReleased)
+			}
+			frozenCount++
+		}
+	}
+	if b.fastExt.frozenCount != frozenCount {
+		t.Fatalf("frozenCount=%d != walked frozenByBucket count=%d", b.fastExt.frozenCount, frozenCount)
+	}
+	if b.fastExt.liveShards != activeCount+frozenCount {
+		t.Fatalf("liveShards=%d != activeCount(%d)+frozenCount(%d)", b.fastExt.liveShards, activeCount, frozenCount)
 	}
 	wantExtra := 0
 	if b.fastExt.liveShards > cowFastExtShards {

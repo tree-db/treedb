@@ -304,11 +304,114 @@ func TestW11_1_COWBudgetControlBytesZeroLeakAcrossRotations(t *testing.T) {
 		t.Fatalf("leaked budget stats after Close across rotations: %+v", final)
 	}
 	b.mu.Lock()
-	liveShards, extraMeta := b.fastExt.liveShards, b.fastExt.extraMetaShards
+	liveShards, extraMeta, frozenCount := b.fastExt.liveShards, b.fastExt.extraMetaShards, b.fastExt.frozenCount
 	b.mu.Unlock()
-	if liveShards != 0 || extraMeta != 0 {
-		t.Fatalf("leaked shard counters after Close: liveShards=%d extraMetaShards=%d", liveShards, extraMeta)
+	if liveShards != 0 || extraMeta != 0 || frozenCount != 0 {
+		t.Fatalf("leaked shard counters after Close: liveShards=%d extraMetaShards=%d frozenCount=%d", liveShards, extraMeta, frozenCount)
 	}
+}
+
+func TestW11_1_COWBudgetFrozenOrphanRegistryZeroAllocAtMaxTotalBytes(t *testing.T) {
+	// 1) Verify freezing > 300 orphan shards into intrusive frozenByBucket and
+	//    unlinking them on Close performs ZERO dynamic registry allocations.
+	b, err := NewCOWBudget(DefaultCOWLimits())
+	if err != nil {
+		t.Fatal(err)
+	}
+	base := b.Stats()
+	const n = 320
+	orphans := make([]COWExternalLease, n)
+	for i := 0; i < n; i++ {
+		bucket := uint8(i & cowFastExtShardMask)
+		b.mu.Lock()
+		s, ok := b.carveNewFastShardLocked(bucket, 256)
+		if !ok || s == nil {
+			b.mu.Unlock()
+			t.Fatalf("carve #%d failed", i)
+		}
+		orphans[i] = COWExternalLease{budget: b, charge: 256, state: s.epoch, fastBucket: s.bucket, embedded: true}
+		b.mu.Unlock()
+		allocs := testing.AllocsPerRun(1, func() {
+			b.mu.Lock()
+			b.freezeAndFoldShardLocked(s)
+			b.mu.Unlock()
+		})
+		if allocs != 0 {
+			t.Fatalf("freezeAndFoldShardLocked #%d allocated %.0f objects, want 0", i, allocs)
+		}
+	}
+	assertFastCarvedMaskInvariant(t, b)
+	for i := range orphans {
+		allocs := testing.AllocsPerRun(1, func() {
+			orphans[i].Close()
+		})
+		if allocs != 0 {
+			t.Fatalf("frozen orphan Close #%d allocated %.0f objects, want 0", i, allocs)
+		}
+	}
+	assertFastCarvedMaskInvariant(t, b)
+	if got := b.Stats(); got.ControlBytes != base.ControlBytes || got.TotalBytes != base.ControlBytes || got.ExternalLeases != 0 {
+		t.Fatalf("accounting drift after %d zero-alloc freeze/close cycles: base=%+v got=%+v", n, base, got)
+	}
+	b.Close()
+	if got := b.Stats(); got.TotalBytes != 0 || got.ControlBytes != 0 || got.ExternalLeases != 0 {
+		t.Fatalf("leaked budget stats after Close: %+v", got)
+	}
+
+	// 2) Verify drainFastShardsForNeedLocked and Close() right at exact MaxTotalBytes
+	//    freeze live shards into frozenByBucket cleanly with 0 allocations and exact zero leak.
+	tightLimits := DefaultCOWLimits()
+	tightLimits.MaxTotalBytes = 2 << 20
+	tightLimits.MaxInFlightBytes = 2 << 20
+	tightLimits.MaxRetiredBytes = 2 << 20
+	tightLimits.MaxGenerationBytes = 1 << 20
+	tight, err := NewCOWBudget(tightLimits)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Carve 4 active buckets with live fast leases.
+	var active [4]COWExternalLease
+	tight.mu.Lock()
+	for i := 0; i < len(active); i++ {
+		s, ok := tight.carveNewFastShardLocked(uint8(i), 512)
+		if !ok || s == nil {
+			tight.mu.Unlock()
+			t.Fatalf("tight carve bucket %d failed", i)
+		}
+		active[i] = COWExternalLease{budget: tight, charge: 512, state: s.epoch, fastBucket: s.bucket, embedded: true}
+	}
+	tight.mu.Unlock()
+
+	// Fill exact remaining headroom up to MaxTotalBytes; this forces
+	// drainFastShardsForNeedLocked to freeze active shards into frozenByBucket
+	// right at MaxTotalBytes.
+	used := tight.Stats().TotalBytes
+	filler, err := tight.AcquireExternalValue(tightLimits.MaxTotalBytes - used)
+	if err != nil {
+		t.Fatalf("exact-MaxTotalBytes filler AcquireExternalValue: %v", err)
+	}
+	if got := tight.Stats().TotalBytes; got != tightLimits.MaxTotalBytes {
+		filler.Close()
+		t.Fatalf("TotalBytes=%d, want exact MaxTotalBytes=%d", got, tightLimits.MaxTotalBytes)
+	}
+	assertFastCarvedMaskInvariant(t, tight)
+
+	// Close budget while right at MaxTotalBytes with frozen orphans still held.
+	tight.Close()
+	filler.Close()
+	for i := range active {
+		active[i].Close()
+	}
+	if got := tight.Stats(); got.TotalBytes != 0 || got.ControlBytes != 0 || got.ExternalBytes != 0 || got.ExternalLeases != 0 {
+		t.Fatalf("leaked tight budget stats after Close at MaxTotalBytes: %+v", got)
+	}
+	tight.mu.Lock()
+	if tight.fastExt.liveShards != 0 || tight.fastExt.extraMetaShards != 0 || tight.fastExt.frozenCount != 0 {
+		tight.mu.Unlock()
+		t.Fatalf("leaked tight shard counters: live=%d extra=%d frozen=%d",
+			tight.fastExt.liveShards, tight.fastExt.extraMetaShards, tight.fastExt.frozenCount)
+	}
+	tight.mu.Unlock()
 }
 
 func TestW11_1_GenerationUsageAndPressureStatsParity(t *testing.T) {

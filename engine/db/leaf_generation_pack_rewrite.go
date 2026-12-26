@@ -269,6 +269,7 @@ type leafRefRewriteCtx struct {
 	rewrittenCommittedChildren map[uint64][]uint64 // committed oldID -> immediate committed child oldIDs rewritten
 
 	fencedRebase                   bool
+	fencedRebaseByteGuardCapped    bool
 	fencedLeafAppender             LeafPageLog
 	fencedRebaseLeavesRemaining    int
 	fencedLeafAppended             bool
@@ -551,6 +552,8 @@ type leafRefRewriteRunStats struct {
 	sourceLeafProfileByFile                map[uint32]leafPackEncodingProfile
 	defaultLeafProfile                     leafPackEncodingProfile
 	autoRawSinglePage                      bool
+	maxPublishedPhysicalBytes              int64
+	abortedNonReclaiming                   bool
 }
 
 type leafGenerationPackCopyPhase uint8
@@ -642,10 +645,16 @@ func runLeafGenerationPackPublishHook(event leafGenerationPackPublishEvent) erro
 }
 
 var errLeafGenerationPackPublishConflict = errors.New("leaf generation pack: copy basis changed before publish")
+var errLeafGenerationPackByteGuardExceeded = errors.New("leaf generation pack: publish-time appends exceed byte guard")
 
 const (
 	leafGenerationPackMaxUnfencedCatchupPasses = 4
 	leafGenerationPackMaxFencedRebaseLeaves    = 2048
+	// leafPackLateAppendPageUpperBound conservatively upper-bounds the physical
+	// bytes written to db.leafPageLog by a single publish-time outer-leaf append
+	// (uncompressed 4 KiB page + record header + grouped frame header + RID/
+	// offsets/cipher overhead).
+	leafPackLateAppendPageUpperBound int64 = page.PageSize + valuelog.HeaderSize + valuelog.FrameHeaderSize + 64
 )
 
 var leafGenerationPackDisableRebaseForTest atomic.Bool
@@ -1702,6 +1711,9 @@ func (c *leafRefRewriteCtx) rewriteLeafRefBatch(ptrs []page.LeafLogPtr) ([]page.
 			return nil, errLeafGenerationPackPublishConflict
 		}
 		if c.fencedRebaseLeavesRemaining < len(ptrs) {
+			if c.fencedRebaseByteGuardCapped {
+				return nil, errLeafGenerationPackByteGuardExceeded
+			}
 			return nil, errLeafGenerationPackPublishConflict
 		}
 		pages, err := c.readLeafPagesBatch(ptrs)
@@ -3596,11 +3608,15 @@ func (db *DB) rewriteLeafRefsOnline(ctx context.Context, writer *rewriteWriter, 
 	defer func() {
 		if !authority.retainedForRecovery {
 			if authority.directDestination && !authority.ownershipTransferred && authority.hasInstalledSegments() {
+				installed := authority.installedSegmentsSnapshot()
 				if rollbackErr := authority.rollbackPromoted(); rollbackErr != nil {
-					authority.retainPromotedCleanupForRecovery(authority.installedSegmentsSnapshot(), "")
+					authority.retainPromotedCleanupForRecovery(installed, "")
 					db.publicationPoisoned.Store(true)
 					err = errors.Join(err, rollbackErr, ErrRecoveryRequired)
 					return
+				}
+				for _, seg := range installed {
+					db.ForgetRecycledLeafLogFileID(seg.fileID)
 				}
 			}
 			err = errors.Join(err, authority.release())
@@ -3693,7 +3709,7 @@ func (db *DB) rewriteLeafRefsOnline(ctx context.Context, writer *rewriteWriter, 
 	if !leafGenerationPackCoalesceDisabled.Load() &&
 		sourceChunks == nil &&
 		maxCopiedBytes == 0 &&
-		(runStats == nil || runStats.privateCOWOwner == nil) &&
+		(runStats == nil || (runStats.privateCOWOwner == nil && runStats.maxPublishedPhysicalBytes == 0)) &&
 		snap.state.LeafGenerations != nil {
 		db.writeMu.RLock()
 		activeLeafLogRawIDs, activeErr := db.currentLeafPageLogRawFileIDSet()
@@ -4019,6 +4035,7 @@ func (db *DB) rewriteLeafRefsOnline(ctx context.Context, writer *rewriteWriter, 
 			writer.leafDictID, writer.leafDict = savedLeafDictID, savedLeafDict
 		}
 	}
+	stagedSystemDescriptorPages := 0
 	if len(collectionRootReplacements) > 0 && !deferredSystemLeaf {
 		if sysChanged {
 			if err := writer.Flush(); err != nil {
@@ -4031,6 +4048,7 @@ func (db *DB) rewriteLeafRefsOnline(ctx context.Context, writer *rewriteWriter, 
 			}
 		}
 		retiredBeforeCollectionDelta := len(leafCtx.retired)
+		copiedBeforeCollectionDelta := leafCtx.copied
 		replacedSysRoot, replacementChanged, err := leafCtx.applySystemRootCollectionRootReplacements(newSysRoot, collectionRootReplacements)
 		if err != nil {
 			restoreSystemLeafDict()
@@ -4040,11 +4058,13 @@ func (db *DB) rewriteLeafRefsOnline(ctx context.Context, writer *rewriteWriter, 
 		// but its virtual root IDs must be rebased during publish. Its retired list
 		// therefore has no ownership in the committed pager.
 		leafCtx.retired = leafCtx.retired[:retiredBeforeCollectionDelta]
+		stagedSystemDescriptorPages = leafCtx.copied - copiedBeforeCollectionDelta
 		newSysRoot = replacedSysRoot
 		sysChanged = sysChanged || replacementChanged
+	} else if len(collectionRootReplacements) > 0 && deferredSystemLeaf && db.systemRootUsesOuterLeaves() {
+		stagedSystemDescriptorPages = 1
 	}
 	restoreSystemLeafDict()
-	_ = newSysRoot
 	if !sysChanged && !userChanged && !deferredSystemLeaf {
 		if runStats != nil {
 			runStats.ApplyStages.TreeRewriteTimeNanos += time.Since(copyStarted).Nanoseconds()
@@ -4069,6 +4089,42 @@ func (db *DB) rewriteLeafRefsOnline(ctx context.Context, writer *rewriteWriter, 
 	})
 	if runStats != nil {
 		runStats.ApplyStages.TreeRewriteTimeNanos += time.Since(copyStarted).Nanoseconds()
+	}
+
+	var (
+		byteGuardActive   bool
+		byteGuardHeadroom int64
+	)
+	if runStats != nil && runStats.maxPublishedPhysicalBytes > 0 {
+		if err := writer.Flush(); err != nil {
+			return 0, 0, fmt.Errorf("vlog-rewrite: flush rewritten leaf refs: %w", err)
+		}
+		physicalPackedBytes, err := writer.flushedLeafPhysicalBytes()
+		if err != nil {
+			return 0, 0, fmt.Errorf("vlog-rewrite: measure rewritten leaf refs: %w", err)
+		}
+		// Reserve a conservative physical upper bound for any outer-leaf system
+		// descriptor pages that publication will append to db.leafPageLog.
+		// Unselected cross-gen absorption is disabled when maxPublishedPhysicalBytes
+		// is active, so physicalPackedBytes and maxPublishedPhysicalBytes cover
+		// the exact same reclaimable source generation set.
+		reservedLatePublishBytes := int64(stagedSystemDescriptorPages) * leafPackLateAppendPageUpperBound
+		maxAllowedPhysicalBytes := runStats.maxPublishedPhysicalBytes
+		if physicalPackedBytes+reservedLatePublishBytes >= maxAllowedPhysicalBytes {
+			runStats.abortedNonReclaiming = true
+			if closeErr := closeLeafGenerationPackStagingReaderFn(privateLeafReader); closeErr != nil {
+				return 0, 0, fmt.Errorf("vlog-rewrite: close copied leaf ref reader: %w", closeErr)
+			}
+			privateLeafReader = nil
+			leafCtx.privateLeafReader = nil
+			if closeErr := writer.Close(); closeErr != nil {
+				return 0, 0, fmt.Errorf("vlog-rewrite: close copied leaf refs: %w", closeErr)
+			}
+			runStats.CopyTimeNanos = time.Since(copyStarted).Nanoseconds()
+			return 0, 0, nil
+		}
+		byteGuardActive = true
+		byteGuardHeadroom = maxAllowedPhysicalBytes - 1 - (physicalPackedBytes + reservedLatePublishBytes)
 	}
 
 	// Pack publication is always durable. Copy fsync remains outside writeMu;
@@ -4138,10 +4194,14 @@ func (db *DB) rewriteLeafRefsOnline(ctx context.Context, writer *rewriteWriter, 
 		// in valueLogManager, unlink via exact retained handles and destinationParent
 		// FD before releasing pins so zero pathname re-resolution occurs.
 		if authority.directDestination && !segmentsRegistered && authority.hasInstalledSegments() {
+			installed := authority.installedSegmentsSnapshot()
 			if rollbackErr := authority.rollbackPromoted(); rollbackErr != nil {
-				authority.retainPromotedCleanupForRecovery(authority.installedSegmentsSnapshot(), "")
+				authority.retainPromotedCleanupForRecovery(installed, "")
 				db.publicationPoisoned.Store(true)
 				return 0, 0, errors.Join(baseErr, rollbackErr, ErrRecoveryRequired)
+			}
+			for _, seg := range installed {
+				db.ForgetRecycledLeafLogFileID(seg.fileID)
 			}
 			return 0, 0, errors.Join(baseErr, authority.release())
 		}
@@ -4305,13 +4365,33 @@ func (db *DB) rewriteLeafRefsOnline(ctx context.Context, writer *rewriteWriter, 
 			if err != nil {
 				return unlockAndCleanupBeforeVisibility(fmt.Errorf("vlog-rewrite: collect fenced collection root descriptors: %w", err))
 			}
+			fencedRebaseBudget := leafGenerationPackMaxFencedRebaseLeaves
+			fencedRebaseByteGuardCapped := false
+			if byteGuardActive {
+				// Bound late publish-time leaf appends through db.leafPageLog
+				// within the remaining byte-guard headroom BEFORE appending any
+				// leaf so a fenced rebase never publishes past the cap.
+				if allowed := int(byteGuardHeadroom / leafPackLateAppendPageUpperBound); allowed < fencedRebaseBudget {
+					fencedRebaseBudget = allowed
+					fencedRebaseByteGuardCapped = true
+				}
+			}
 			leafCtx.fencedRebase = true
+			leafCtx.fencedRebaseByteGuardCapped = fencedRebaseByteGuardCapped
 			leafCtx.fencedLeafAppender = db.leafPageLog
-			leafCtx.fencedRebaseLeavesRemaining = leafGenerationPackMaxFencedRebaseLeaves
+			leafCtx.fencedRebaseLeavesRemaining = fencedRebaseBudget
 			nextReplacements, nextStagedColRoots, nextUserRoot, nextUserChanged, nextPreColSysRoot, nextSysChanged, err := rewriteRootsForSnapshot(finalSnap, finalDescriptors)
 			leafCtx.fencedRebase = false
+			leafCtx.fencedRebaseByteGuardCapped = false
 			leafCtx.fencedLeafAppender = nil
 			if err != nil {
+				if errors.Is(err, errLeafGenerationPackByteGuardExceeded) {
+					if runStats != nil {
+						runStats.abortedNonReclaiming = true
+						runStats.ApplyStages.RevalidateTimeNanos += time.Since(publishStarted).Nanoseconds()
+					}
+					return unlockAndCleanupBeforeVisibility(nil)
+				}
 				if errors.Is(err, errLeafGenerationPackPublishConflict) {
 					if runStats != nil {
 						runStats.PublishConflict = true
@@ -4320,6 +4400,29 @@ func (db *DB) rewriteLeafRefsOnline(ctx context.Context, writer *rewriteWriter, 
 					return unlockAndCleanupBeforeVisibility(errLeafGenerationPackPublishConflict)
 				}
 				return unlockAndCleanupBeforeVisibility(err)
+			}
+			if byteGuardActive {
+				fencedRebaseLeavesUsed := fencedRebaseBudget - leafCtx.fencedRebaseLeavesRemaining
+				remainingHeadroom := byteGuardHeadroom - int64(fencedRebaseLeavesUsed)*leafPackLateAppendPageUpperBound
+				var extraDescPages int
+				if db.systemRootUsesOuterLeaves() && len(nextReplacements) > 0 {
+					if stagedSystemDescriptorPages == 0 {
+						if deferredSystemLeaf {
+							extraDescPages = 1
+						} else {
+							extraDescPages = len(nextReplacements)
+						}
+					} else if !deferredSystemLeaf && len(nextReplacements) > len(collectionRootReplacements) {
+						extraDescPages = len(nextReplacements) - len(collectionRootReplacements)
+					}
+				}
+				if extraDescPages > 0 && remainingHeadroom < int64(extraDescPages)*leafPackLateAppendPageUpperBound {
+					if runStats != nil {
+						runStats.abortedNonReclaiming = true
+						runStats.ApplyStages.RevalidateTimeNanos += time.Since(publishStarted).Nanoseconds()
+					}
+					return unlockAndCleanupBeforeVisibility(nil)
+				}
 			}
 			descriptors = finalDescriptors
 			collectionRootReplacements = nextReplacements

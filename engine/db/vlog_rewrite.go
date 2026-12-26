@@ -13384,6 +13384,40 @@ func (w *rewriteWriter) createdSegmentsSnapshot() ([]rewriteCreatedSegment, erro
 	return append([]rewriteCreatedSegment(nil), w.createdSegments...), nil
 }
 
+// flushedLeafPhysicalBytes returns the total flushed physical on-disk bytes
+// across all outer-leaf segments created by w. Callers must flush or sync w
+// before calling this helper so buffered bytes are reflected.
+func (w *rewriteWriter) flushedLeafPhysicalBytes() (int64, error) {
+	if w == nil || len(w.createdSegments) == 0 {
+		return 0, nil
+	}
+	var total int64
+	for _, seg := range w.createdSegments {
+		if seg.fileID == 0 {
+			continue
+		}
+		laneID, _ := valuelog.DecodeFileID(seg.fileID)
+		if laneID != rewriteLeafLogLaneID {
+			continue
+		}
+		if w.leafW != nil && seg.fileID == w.leafCurrentFileID {
+			if n := w.leafW.Size(); n > 0 {
+				total += n
+				continue
+			}
+		}
+		if seg.path == "" {
+			continue
+		}
+		info, err := os.Stat(seg.path)
+		if err != nil {
+			return 0, err
+		}
+		total += info.Size()
+	}
+	return total, nil
+}
+
 func (w *rewriteWriter) CreatedLeafPageLogSegmentsSnapshot() ([]LeafPageLogSegment, error) {
 	if w != nil {
 		if err := w.flushPendingBatches(); err != nil {

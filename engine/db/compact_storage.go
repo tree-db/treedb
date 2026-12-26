@@ -1282,6 +1282,13 @@ func (db *DB) compactStorageWithOwner(ctx context.Context, opts CompactStorageOp
 			}
 			break
 		}
+		if pack.Pack.ByteGuardRejected {
+			if len(stats.Phases) > 0 {
+				stats.Phases[len(stats.Phases)-1].Skipped = true
+				stats.Phases[len(stats.Phases)-1].SkipReason = compactStorageLeafPackSkipByteGuardRejected
+			}
+			continue
+		}
 		if compactStorageLeafPackMadeNoProgress(pack) {
 			if len(stats.Phases) > 0 {
 				stats.Phases[len(stats.Phases)-1].Skipped = true
@@ -2467,6 +2474,9 @@ func (db *DB) settleCompactStorageGC(ctx context.Context, opts CompactStorageOpt
 }
 
 func (db *DB) settleCompactStorageGCWithOwner(ctx context.Context, opts CompactStorageOptions, stats *CompactStorageStats, lockMaintenance bool, compactLeafLog *rewriteWriter, ignoredLeafPackRawFileIDs map[uint32]struct{}, leafPackPassesRemaining *int, auditSession *compactStorageAuditSession, leafPackPlanState *compactStorageLeafPackPlanState, owner *transactionowner.Owner) error {
+	if leafPackPlanState == nil {
+		leafPackPlanState = &compactStorageLeafPackPlanState{}
+	}
 	const maxSettlePasses = 4
 	ordinaryLeafRelocation := db.canRelocateOrdinaryLeaves(opts)
 	leafWorkPhase := "leaf-generation-pack"
@@ -2578,6 +2588,11 @@ func (db *DB) settleCompactStorageGCWithOwner(ctx context.Context, opts CompactS
 						stats.Phases[len(stats.Phases)-1].SkipReason = pack.SkipReason
 					}
 					allowLeafPack = false
+				} else if pack.Pack.ByteGuardRejected {
+					if len(stats.Phases) > 0 {
+						stats.Phases[len(stats.Phases)-1].Skipped = true
+						stats.Phases[len(stats.Phases)-1].SkipReason = compactStorageLeafPackSkipByteGuardRejected
+					}
 				} else if compactStorageLeafPackMadeNoProgress(pack) {
 					if len(stats.Phases) > 0 {
 						stats.Phases[len(stats.Phases)-1].Skipped = true
@@ -2886,21 +2901,40 @@ func compactStorageLeafPackSelectionErrorMeansNoDebt(err error) bool {
 }
 
 const (
-	compactStorageLeafPackSkipRunCreated = "compact_storage_run_created"
-	compactStorageLeafPackCopyAttempts   = 4
+	compactStorageLeafPackSkipRunCreated        = "compact_storage_run_created"
+	compactStorageLeafPackSkipByteGuardRejected = "byte_guard_rejected"
+	compactStorageLeafPackCopyAttempts          = 4
 )
 
 type compactStorageLeafPackPlanState struct {
-	key   treeReachabilityCacheKey
-	live  leafGenerationLiveScanStats
-	valid bool
+	key                   treeReachabilityCacheKey
+	live                  leafGenerationLiveScanStats
+	valid                 bool
+	rejectedGenerationIDs map[uint64]struct{}
 }
 
 func (state *compactStorageLeafPackPlanState) invalidate() {
 	if state == nil {
 		return
 	}
-	*state = compactStorageLeafPackPlanState{}
+	rejected := state.rejectedGenerationIDs
+	*state = compactStorageLeafPackPlanState{
+		rejectedGenerationIDs: rejected,
+	}
+}
+
+func (state *compactStorageLeafPackPlanState) noteRejectedGenerations(genIDs []uint64) {
+	if state == nil || len(genIDs) == 0 {
+		return
+	}
+	if state.rejectedGenerationIDs == nil {
+		state.rejectedGenerationIDs = make(map[uint64]struct{}, len(genIDs))
+	}
+	for _, genID := range genIDs {
+		if genID != 0 {
+			state.rejectedGenerationIDs[genID] = struct{}{}
+		}
+	}
 }
 
 func (state *compactStorageLeafPackPlanState) resetFromPlan(plan LeafGenerationPlan) {
@@ -2945,7 +2979,15 @@ func (db *DB) compactStorageLeafGenerationPlan(ctx context.Context, opts LeafGen
 }
 
 func (state *compactStorageLeafPackPlanState) advance(db *DB, pack LeafGenerationPackStats, result leafGenerationPackCarryResult) (retErr error) {
-	if state == nil || !state.valid || db == nil || pack.CopyAborts != 0 || result.publishedState == nil || result.protectedRootsOverlapSourceMaintenance {
+	if state == nil {
+		return nil
+	}
+	if pack.ByteGuardRejected {
+		// Nothing was published; keep the cached plan intact while excluding
+		// the rejected generation(s) from subsequent passes in this run.
+		return nil
+	}
+	if !state.valid || db == nil || pack.CopyAborts != 0 || result.publishedState == nil || result.protectedRootsOverlapSourceMaintenance {
 		state.invalidate()
 		return nil
 	}
@@ -3040,6 +3082,9 @@ func (db *DB) compactStorageLeafGenerationPackOrRelocate(ctx context.Context, op
 		return stats, err
 	}
 	plan = compactStorageFilterIgnoredLeafPackPlan(plan, opts, ignoredRawFileIDs)
+	if carry != nil && len(carry.rejectedGenerationIDs) > 0 {
+		plan = compactStorageFilterRejectedLeafPackPlan(plan, opts, carry.rejectedGenerationIDs)
+	}
 	stats.Plan = plan
 	if plan.Admission != leafGenerationPlanAdmissionEligible {
 		stats.SkipReason = "plan_admission:" + string(plan.Admission)
@@ -3076,7 +3121,61 @@ func (db *DB) compactStorageLeafGenerationPackOrRelocate(ctx context.Context, op
 	}
 	stats.Pack = packStats
 	stats.Ran = true
+	if packStats.ByteGuardRejected {
+		carry.noteRejectedGenerations(packStats.SourceGenerationIDs)
+	}
 	return stats, carry.advance(db, packStats, carryResult)
+}
+
+func compactStorageFilterRejectedLeafPackPlan(plan LeafGenerationPlan, opts LeafGenerationPackFromPlanOptions, rejectedGenIDs map[uint64]struct{}) LeafGenerationPlan {
+	if len(rejectedGenIDs) == 0 || len(plan.Candidates) == 0 {
+		return plan
+	}
+	out := plan
+	out.Generations = append([]LeafGenerationPlanGeneration(nil), plan.Generations...)
+	for i := range out.Generations {
+		if !out.Generations[i].Eligible {
+			continue
+		}
+		if _, rejected := rejectedGenIDs[out.Generations[i].GenerationID]; !rejected {
+			continue
+		}
+		out.Generations[i].Eligible = false
+		out.Generations[i].ConsolidationEligible = false
+		out.Generations[i].SkipReason = compactStorageLeafPackSkipByteGuardRejected
+	}
+	out.Candidates = make([]LeafGenerationPlanGeneration, 0, len(plan.Candidates))
+	out.CandidateGenerationIDs = make([]uint64, 0, len(plan.Candidates))
+	out.CandidateBytesTotal = 0
+	out.CandidateBytesLive = 0
+	out.CandidateBytesDead = 0
+	out.CandidateBytesToCopy = 0
+	out.CandidateLivePages = 0
+	out.ConsolidationCandidates = 0
+	out.CodecUpgradeCandidates = 0
+	for _, gen := range plan.Candidates {
+		if _, rejected := rejectedGenIDs[gen.GenerationID]; rejected {
+			continue
+		}
+		out.Candidates = append(out.Candidates, gen)
+		out.CandidateGenerationIDs = append(out.CandidateGenerationIDs, gen.GenerationID)
+		out.CandidateBytesTotal += gen.BytesTotal
+		out.CandidateBytesLive += gen.BytesLive
+		out.CandidateBytesDead += gen.BytesDead
+		out.CandidateBytesToCopy += gen.BytesToCopy
+		out.CandidateLivePages += gen.LivePages
+		if gen.ConsolidationEligible {
+			out.ConsolidationCandidates++
+		}
+		if gen.CodecUpgradeEligible {
+			out.CodecUpgradeCandidates++
+		}
+	}
+	out.ExpectedReclaimBytes = out.CandidateBytesDead
+	out.ExpectedReclaimRatioPPM = ratioPPM(out.CandidateBytesDead, out.CandidateBytesTotal)
+	out.ExpectedReclaimPerByteCopiedPPM = ratioPPM(out.CandidateBytesDead, out.CandidateBytesToCopy)
+	out.Admission = leafGenerationPlanAdmission(leafGenerationPackFromPlanPlanOptions(opts), out)
+	return out
 }
 
 func compactStorageFilterIgnoredLeafPackPlan(plan LeafGenerationPlan, opts LeafGenerationPackFromPlanOptions, ignoredRawFileIDs map[uint32]struct{}) LeafGenerationPlan {
@@ -4312,8 +4411,10 @@ func (db *DB) installCompactStorageLeafPageLogContext(ctx context.Context, opts 
 	compactDec := compresspolicy.Resolve(compactIntent, compresspolicy.StreamObservation{})
 	compactZSTDLevel := zstdEncoderLevelFromPolicy(compactDec.ZSTDLevel)
 	var (
-		compactLeafPromo       compresspolicy.PromotionDecision
-		compactLeafPromoProbed bool
+		compactLeafPromo        compresspolicy.PromotionDecision
+		compactLeafPromoProbed  bool
+		compactFastAutoHint     leafPackFastAutoSourceHint
+		compactFastAutoUseMinLZ bool
 	)
 	if db.valueLogManager != nil {
 		if set := db.valueLogManager.CurrentSetNoRefresh(); set != nil {
@@ -4328,6 +4429,9 @@ func (db *DB) installCompactStorageLeafPageLogContext(ctx context.Context, opts 
 				}
 			}
 			sort.Slice(leafRawIDs, func(i, j int) bool { return leafRawIDs[i] < leafRawIDs[j] })
+			if isLeafPackFastAutoIntent(compactIntent) && !db.hotLeafBlockCodecMinLZ && len(leafRawIDs) > 0 {
+				compactFastAutoHint = db.inspectLeafPackFastAutoSourceHint(ctx, set, leafRawIDs)
+			}
 			if len(leafRawIDs) > 0 {
 				if promo, probed, promoErr := db.evaluateLeafGenerationPromotion(ctx, set, leafRawIDs, compactIntent); promoErr == nil && probed {
 					compactLeafPromo = promo
@@ -4336,6 +4440,15 @@ func (db *DB) installCompactStorageLeafPageLogContext(ctx context.Context, opts 
 			}
 			_ = db.valueLogManager.Release(set)
 		}
+	}
+	if isLeafPackFastAutoIntent(compactIntent) {
+		if db.hotLeafBlockCodecMinLZ {
+			compactFastAutoHint = leafPackFastAutoSourceHint{
+				hasMinLZ:        true,
+				maxMinLZSourceK: leafPackFastAutoMaxFrameK,
+			}
+		}
+		compactDec, compactFastAutoUseMinLZ = applyLeafPackFastAutoDecision(compactIntent, compactDec, db.hotLeafBlockCodecMinLZ, compactFastAutoHint)
 	}
 	newWriter := func(startSeq uint32) *rewriteWriter {
 		w := newRewriteWriter(ValueLogDirPath(db.dir), 0, 0, db.effectiveLeafGenerationPackMaxSegmentBytes(), db.valueLogIdentityPins)
@@ -4349,6 +4462,10 @@ func (db *DB) installCompactStorageLeafPageLogContext(ctx context.Context, opts 
 		w.blockZSTDLevel = compactZSTDLevel
 		w.leafBlockZSTDLevel = compactZSTDLevel
 		applyPromotionDecisionToRewriteWriter(w, compactDec, compactLeafPromo, compactLeafPromoProbed, true)
+		if compactFastAutoUseMinLZ && !(compactLeafPromoProbed && compactLeafPromo.Action == compresspolicy.PromotionEmitRaw) {
+			w.setLeafBlockCompression(true)
+			w.leafBlockCodec = valuelog.BlockCodecMinLZ
+		}
 		w.blockBatchMaxKLimit = compactDec.MaxFrameK
 		w.blockBatchMaxRawCap = compactDec.TargetFrameBytes
 		return w

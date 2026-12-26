@@ -414,6 +414,75 @@ func TestW11_1_COWBudgetFrozenOrphanRegistryZeroAllocAtMaxTotalBytes(t *testing.
 	tight.mu.Unlock()
 }
 
+func TestW11_1_COWBudgetFrozenPerBucketCapBoundedAndRecoverable(t *testing.T) {
+	b, err := NewCOWBudget(DefaultCOWLimits())
+	if err != nil {
+		t.Fatal(err)
+	}
+	base := b.Stats()
+	defer func() {
+		b.Close()
+		if got := b.Stats(); got.TotalBytes != 0 || got.ControlBytes != 0 || got.ExternalBytes != 0 || got.ExternalLeases != 0 {
+			t.Fatalf("leaked budget stats after Close: %+v", got)
+		}
+	}()
+
+	const bucket uint8 = 7
+	orphans := make([]COWExternalLease, 0, cowFastExtMaxFrozenPerBucket)
+	for i := 0; i < cowFastExtMaxFrozenPerBucket; i++ {
+		b.mu.Lock()
+		s, ok := b.carveNewFastShardLocked(bucket, 256)
+		if !ok || s == nil {
+			b.mu.Unlock()
+			t.Fatalf("carve #%d on bucket %d failed before cap %d", i, bucket, cowFastExtMaxFrozenPerBucket)
+		}
+		orphans = append(orphans, COWExternalLease{budget: b, charge: 256, state: s.epoch, fastBucket: s.bucket, embedded: true})
+		b.freezeAndFoldShardLocked(s)
+		b.mu.Unlock()
+	}
+	assertFastCarvedMaskInvariant(t, b)
+
+	// Bucket 7 is now at exact cowFastExtMaxFrozenPerBucket (16): carving a 17th
+	// shard on the same bucket must fail closed to keep unlink depth strictly <= 16.
+	b.mu.Lock()
+	if got := b.fastExt.frozenBucketCount[bucket]; got != cowFastExtMaxFrozenPerBucket {
+		b.mu.Unlock()
+		t.Fatalf("frozenBucketCount[%d]=%d, want %d", bucket, got, cowFastExtMaxFrozenPerBucket)
+	}
+	if s, ok := b.carveNewFastShardLocked(bucket, 256); ok || s != nil {
+		b.mu.Unlock()
+		t.Fatalf("carve past per-bucket frozen cap unexpectedly succeeded: shard=%p ok=%v", s, ok)
+	}
+	b.mu.Unlock()
+
+	// Closing the oldest orphan (tail of the 16-entry intrusive list) drops
+	// frozenBucketCount[7] to 15 and immediately restores fast-shard carving.
+	orphans[0].Close()
+	assertFastCarvedMaskInvariant(t, b)
+
+	b.mu.Lock()
+	if got := b.fastExt.frozenBucketCount[bucket]; got != cowFastExtMaxFrozenPerBucket-1 {
+		b.mu.Unlock()
+		t.Fatalf("frozenBucketCount[%d] after oldest close = %d, want %d", bucket, got, cowFastExtMaxFrozenPerBucket-1)
+	}
+	fresh, ok := b.carveNewFastShardLocked(bucket, 256)
+	b.mu.Unlock()
+	if !ok || fresh == nil {
+		t.Fatalf("carve after freeing 1 frozen slot failed: shard=%p ok=%v", fresh, ok)
+	}
+	freshLease := COWExternalLease{budget: b, charge: 256, state: fresh.epoch, fastBucket: fresh.bucket, embedded: true}
+	freshLease.Close()
+
+	// Drain remaining orphans oldest-first and confirm exact rest accounting.
+	for i := 1; i < len(orphans); i++ {
+		orphans[i].Close()
+	}
+	assertFastCarvedMaskInvariant(t, b)
+	if got := b.Stats(); got.TotalBytes != base.ControlBytes || got.ControlBytes != base.ControlBytes || got.ExternalLeases != 0 {
+		t.Fatalf("accounting drift after oldest-first cleanup: base=%+v got=%+v", base, got)
+	}
+}
+
 func TestW11_1_GenerationUsageAndPressureStatsParity(t *testing.T) {
 	b, err := NewCOWBudget(DefaultCOWLimits())
 	if err != nil {

@@ -58,28 +58,29 @@ const (
 	cowIdleBatchMaxSlots = 2
 	cowIdleBatchMaxBytes = 8 << 20
 
-	cowFastExtShards          = 64
-	cowFastExtShardMask       = cowFastExtShards - 1
-	cowFastExtMinBudget       = 1 << 20   // 1 MiB minimum budget to enable sharded fast external leases
-	cowFastExtMediumBudget    = 16 << 20  // 16 MiB threshold for medium tier scaling
-	cowFastExtLargeBudget     = 64 << 20  // 64 MiB threshold for large tier scaling
-	cowFastExtMaxLease        = 32 << 10  // 32 KiB base max single fast-path lease charge (small/medium tiers)
-	cowFastExtLargeMaxLease   = 64 << 10  // 64 KiB max single fast-path lease charge on >= 64 MiB budgets
-	cowFastExtShardChunk      = 64 << 10  // 64 KiB pre-carved per active shard on < 16 MiB budgets
-	cowFastExtMedShardChunk   = 128 << 10 // 128 KiB pre-carved per active shard on [16 MiB, 64 MiB) budgets
-	cowFastExtLargeShardChunk = 256 << 10 // 256 KiB pre-carved per active shard on >= 64 MiB budgets
-	cowFastExtMaxCarved       = 4 << 20   // 4 MiB cap across all shards on < 16 MiB budgets
-	cowFastExtMaxMedCarved    = 16 << 20  // 16 MiB cap across all shards on [16 MiB, 64 MiB) budgets
-	cowFastExtMaxLargeCarved  = 32 << 20  // 32 MiB cap across all shards on >= 64 MiB budgets
-	cowFastExtMaxShardCarved  = 1 << 20   // 1 MiB cap per individual carved shard
-	cowFastAvailBits          = 22
-	cowFastAvailMask          = (uint64(1) << cowFastAvailBits) - 1 // up to 4 MiB - 1 per shard (maxShardCarved = 1 MiB)
-	cowFastMinShift           = 22
-	cowFastMinBits            = 21
-	cowFastMinMask            = (uint64(1) << cowFastMinBits) - 1 // up to 2 MiB - 1 per shard (maxShardCarved = 1 MiB)
-	cowFastLeasesShift        = 43
-	cowFastLeasesMask         = (uint64(1) << 20) - 1 // up to 1,048,575 simultaneous leases per shard
-	cowFastShardFrozen        = uint64(1) << 63
+	cowFastExtShards             = 64
+	cowFastExtShardMask          = cowFastExtShards - 1
+	cowFastExtMinBudget          = 1 << 20   // 1 MiB minimum budget to enable sharded fast external leases
+	cowFastExtMediumBudget       = 16 << 20  // 16 MiB threshold for medium tier scaling
+	cowFastExtLargeBudget        = 64 << 20  // 64 MiB threshold for large tier scaling
+	cowFastExtMaxLease           = 32 << 10  // 32 KiB base max single fast-path lease charge (small/medium tiers)
+	cowFastExtLargeMaxLease      = 64 << 10  // 64 KiB max single fast-path lease charge on >= 64 MiB budgets
+	cowFastExtShardChunk         = 64 << 10  // 64 KiB pre-carved per active shard on < 16 MiB budgets
+	cowFastExtMedShardChunk      = 128 << 10 // 128 KiB pre-carved per active shard on [16 MiB, 64 MiB) budgets
+	cowFastExtLargeShardChunk    = 256 << 10 // 256 KiB pre-carved per active shard on >= 64 MiB budgets
+	cowFastExtMaxCarved          = 4 << 20   // 4 MiB cap across all shards on < 16 MiB budgets
+	cowFastExtMaxMedCarved       = 16 << 20  // 16 MiB cap across all shards on [16 MiB, 64 MiB) budgets
+	cowFastExtMaxLargeCarved     = 32 << 20  // 32 MiB cap across all shards on >= 64 MiB budgets
+	cowFastExtMaxShardCarved     = 1 << 20   // 1 MiB cap per individual carved shard
+	cowFastExtMaxFrozenPerBucket = 16        // max live frozen orphan shards per bucket (64*16 = 1024 total, O(1) <=16-hop unlink)
+	cowFastAvailBits             = 22
+	cowFastAvailMask             = (uint64(1) << cowFastAvailBits) - 1 // up to 4 MiB - 1 per shard (maxShardCarved = 1 MiB)
+	cowFastMinShift              = 22
+	cowFastMinBits               = 21
+	cowFastMinMask               = (uint64(1) << cowFastMinBits) - 1 // up to 2 MiB - 1 per shard (maxShardCarved = 1 MiB)
+	cowFastLeasesShift           = 43
+	cowFastLeasesMask            = (uint64(1) << 20) - 1 // up to 1,048,575 simultaneous leases per shard
+	cowFastShardFrozen           = uint64(1) << 63
 
 	cowLeaseStateOpen     uint32 = 0
 	cowLeaseStateClosed   uint32 = 1
@@ -142,6 +143,8 @@ type cowFastExtPool struct {
 	carvedShards [cowFastExtShards]*cowFastExtShard
 	// Lines 20..27: b.mu-guarded per-bucket intrusive singly-linked lists of frozen shards with orphans > 0.
 	frozenByBucket [cowFastExtShards]*cowFastExtShard
+	// Line 28: b.mu-guarded per-bucket frozen shard count (strictly <= cowFastExtMaxFrozenPerBucket).
+	frozenBucketCount [cowFastExtShards]uint8
 }
 
 func (p *cowFastExtPool) hasCarvedLocked() bool {
@@ -576,6 +579,9 @@ func (b *COWBudget) carveNewFastShardLocked(bucket uint8, charge uint64) (*cowFa
 	if b.fastExt.active[bucket].Load() != nil {
 		return nil, false
 	}
+	if b.fastExt.frozenBucketCount[bucket] >= cowFastExtMaxFrozenPerBucket {
+		return nil, false
+	}
 	chunk := b.fastExt.fastChunk
 	if chunk < charge || chunk > cowFastMinMask || b.fastExt.carved+chunk > b.fastExt.maxCarved {
 		return nil, false
@@ -595,7 +601,8 @@ func (b *COWBudget) carveNewFastShardLocked(bucket uint8, charge uint64) (*cowFa
 		if !b.totalFitsLocked(metaCharge) {
 			return nil, false
 		}
-		if b.fastExt.active[bucket].Load() != nil || b.fastExt.carved+chunk > b.fastExt.maxCarved ||
+		if b.fastExt.active[bucket].Load() != nil || b.fastExt.frozenBucketCount[bucket] >= cowFastExtMaxFrozenPerBucket ||
+			b.fastExt.carved+chunk > b.fastExt.maxCarved ||
 			b.unallocatedHeadroomLocked() < 4*chunk || b.fastExt.nextEpoch >= cowLeaseEpochMask {
 			return nil, false
 		}
@@ -864,7 +871,14 @@ func (b *COWBudget) tryCarveOrRefillFastShardLocked(bucket uint8, charge uint64)
 		if s == nil || s.carved == 0 {
 			continue
 		}
-		avail := s.state.Load() & cowFastAvailMask
+		st := s.state.Load()
+		avail := st & cowFastAvailMask
+		leases := (st >> cowFastLeasesShift) & cowFastLeasesMask
+		// Skip rotating a bucket that would hit cowFastExtMaxFrozenPerBucket on
+		// freeze and therefore refuse immediate replacement carving.
+		if leases > 0 && b.fastExt.frozenBucketCount[cand] >= cowFastExtMaxFrozenPerBucket-1 {
+			continue
+		}
 		if avail < victimAvail || (avail == victimAvail && s.carved > victimCarved) {
 			victim, victimAvail, victimCarved = s, avail, s.carved
 		}
@@ -908,6 +922,7 @@ func (b *COWBudget) freezeCarvedSlotLocked(s *cowFastExtShard) (avail, inUse, pe
 		s.frozenNext = b.fastExt.frozenByBucket[s.bucket]
 		b.fastExt.frozenByBucket[s.bucket] = s
 		b.fastExt.frozenCount++
+		b.fastExt.frozenBucketCount[s.bucket]++
 	}
 	b.fastExt.carved -= s.carved
 	s.carved = 0
@@ -1107,6 +1122,7 @@ func (b *COWBudget) consumeFrozenOrphanLocked(bucket uint8, epoch uint32) bool {
 			}
 			cur.frozenNext = nil
 			b.fastExt.frozenCount--
+			b.fastExt.frozenBucketCount[bucket]--
 			b.releaseFastShardMetaLocked(cur)
 			return true
 		}

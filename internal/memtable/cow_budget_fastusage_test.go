@@ -42,6 +42,7 @@ func assertFastCarvedMaskInvariant(t *testing.T, b *COWBudget) {
 	}
 	frozenCount := 0
 	for bucket := 0; bucket < cowFastExtShards; bucket++ {
+		bucketFrozen := 0
 		for cur := b.fastExt.frozenByBucket[bucket]; cur != nil; cur = cur.frozenNext {
 			if cur.bucket != uint8(bucket) {
 				t.Fatalf("frozenByBucket[%d] contains shard with bucket=%d", bucket, cur.bucket)
@@ -50,7 +51,14 @@ func assertFastCarvedMaskInvariant(t *testing.T, b *COWBudget) {
 				t.Fatalf("frozenByBucket[%d] contains invalid shard: carved=%d orphans=%d metaReleased=%v",
 					bucket, cur.carved, cur.orphans, cur.metaReleased)
 			}
+			bucketFrozen++
 			frozenCount++
+		}
+		if bucketFrozen > cowFastExtMaxFrozenPerBucket {
+			t.Fatalf("frozenByBucket[%d] len=%d exceeds cowFastExtMaxFrozenPerBucket=%d", bucket, bucketFrozen, cowFastExtMaxFrozenPerBucket)
+		}
+		if int(b.fastExt.frozenBucketCount[bucket]) != bucketFrozen {
+			t.Fatalf("frozenBucketCount[%d]=%d != walked count=%d", bucket, b.fastExt.frozenBucketCount[bucket], bucketFrozen)
 		}
 	}
 	if b.fastExt.frozenCount != frozenCount {

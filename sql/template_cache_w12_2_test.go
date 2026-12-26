@@ -12,6 +12,8 @@ import (
 	"testing"
 	"unsafe"
 
+	"treedb.dev/collections"
+	backenddb "treedb.dev/engine/db"
 	"treedb.dev/query"
 )
 
@@ -171,6 +173,10 @@ func TestW12_2_AutoParamEquivalence(t *testing.T) {
 			{name: "bail_null_keyword", sql: "SELECT val FROM items WHERE tag IS NOT NULL AND id = 1", wantOK: false},
 			{name: "bail_like_keyword", sql: "SELECT val FROM items WHERE tag LIKE 'a%'", wantOK: false},
 			{name: "bail_subquery_select", sql: "SELECT val FROM items WHERE id IN (SELECT id FROM other WHERE x = 1)", wantOK: false},
+			{name: "bail_match_literal_arg", sql: "SELECT id FROM docs WHERE MATCH('body', 'hello')", wantOK: false},
+			{name: "bail_vector_distance_literal_arg", sql: "SELECT id FROM docs WHERE VECTOR_DISTANCE('emb', '[1,2,3]') < 1", wantOK: false},
+			{name: "bail_array_to_string", sql: "SELECT id FROM docs WHERE ARRAY_TO_STRING(tags, ',') = 'a,b'", wantOK: false},
+			{name: "bail_json_query", sql: "SELECT id FROM docs WHERE JSON_QUERY(doc, '$.a') = '1'", wantOK: false},
 		}
 
 		var tplBuf [512]byte
@@ -370,6 +376,89 @@ func TestW12_2_AutoParamEquivalence(t *testing.T) {
 		_, rLog := queryOne(`SELECT c FROM w12_trig_log`, true)
 		if len(rLog) != 1 {
 			t.Fatalf("trigger log rows = %v, want 1 row", rLog)
+		}
+	})
+
+	t.Run("SearchAndArrayToStringBailoutParity", func(t *testing.T) {
+		backend, err := backenddb.Open(backenddb.Options{Dir: t.TempDir()})
+		if err != nil {
+			t.Fatalf("backenddb.Open: %v", err)
+		}
+		mgr := collections.NewCollectionManager(backend)
+		conn := NewConnector(mgr)
+		t.Cleanup(func() {
+			_ = conn.Close()
+			_ = mgr.Close()
+			_ = backend.Close()
+		})
+		sess, err := conn.OpenDirectSession()
+		if err != nil {
+			t.Fatalf("OpenDirectSession: %v", err)
+		}
+		defer sess.Close()
+		ctx := context.Background()
+
+		if _, err := sess.ExecDirect(ctx, `CREATE TABLE w12_search_docs (id BIGINT PRIMARY KEY, cat BIGINT NOT NULL, body TEXT NOT NULL, emb VECTOR, tags TEXT[])`, nil, nil); err != nil {
+			t.Fatalf("CREATE TABLE w12_search_docs: %v", err)
+		}
+		if _, err := sess.ExecDirect(ctx, `CREATE INDEX w12_search_cat_idx ON w12_search_docs (cat)`, nil, nil); err != nil {
+			t.Fatalf("CREATE INDEX cat: %v", err)
+		}
+		if _, err := sess.ExecDirect(ctx, `CREATE TEXT INDEX w12_search_body_idx ON w12_search_docs (body)`, nil, nil); err != nil {
+			t.Fatalf("CREATE TEXT INDEX: %v", err)
+		}
+		if _, err := sess.ExecDirect(ctx, `CREATE VECTOR INDEX w12_search_emb_idx ON w12_search_docs (emb) WITH (dimensions = 3, metric = 'cosine')`, nil, nil); err != nil {
+			t.Fatalf("CREATE VECTOR INDEX: %v", err)
+		}
+		if _, err := sess.ExecDirect(ctx, `INSERT INTO w12_search_docs (id, cat, body, emb, tags) VALUES (1, 10, 'hello world', ARRAY[1.0, 0.0, 0.0], ARRAY['a','b'])`, nil, nil); err != nil {
+			t.Fatalf("INSERT search doc 1: %v", err)
+		}
+		if _, err := sess.ExecDirect(ctx, `INSERT INTO w12_search_docs (id, cat, body, emb, tags) VALUES (2, 20, 'goodbye moon', ARRAY[0.0, 1.0, 0.0], ARRAY['c','d'])`, nil, nil); err != nil {
+			t.Fatalf("INSERT search doc 2: %v", err)
+		}
+
+		queryIDs := func(sqlStr string, useUncached bool) []int64 {
+			t.Helper()
+			var pre Stmt
+			if useUncached {
+				var err error
+				pre, err = ParseUncached(sqlStr)
+				if err != nil {
+					t.Fatalf("ParseUncached(%q): %v", sqlStr, err)
+				}
+			}
+			var ids []int64
+			_, err := sess.QueryDirect(ctx, sqlStr, pre, nil, nil, func(vals []query.Value) error {
+				ids = append(ids, vals[0].I64)
+				return nil
+			})
+			if err != nil {
+				t.Fatalf("QueryDirect(%q, uncached=%v): %v", sqlStr, useUncached, err)
+			}
+			return ids
+		}
+
+		for _, q := range []string{
+			`SELECT id FROM w12_search_docs WHERE MATCH('body', 'hello')`,
+			`SELECT id, VECTOR_DISTANCE('emb', '[1,0,0]') AS d FROM w12_search_docs WHERE cat = 10`,
+			`SELECT id FROM w12_search_docs WHERE ARRAY_TO_STRING(tags, ',') = 'a,b'`,
+		} {
+			gotAuto := queryIDs(q, false)
+			gotUncached := queryIDs(q, true)
+			if !reflect.DeepEqual(gotAuto, gotUncached) || !reflect.DeepEqual(gotAuto, []int64{1}) {
+				t.Fatalf("search parity mismatch for %q: auto=%v uncached=%v want=[1]", q, gotAuto, gotUncached)
+			}
+		}
+		// Also verify VECTOR_DISTANCE in WHERE bails out cleanly and preserves exact error (never fails with "expected identifier or string literal").
+		qVecWhere := `SELECT id FROM w12_search_docs WHERE VECTOR_DISTANCE('emb', '[1,0,0]') < 0.5`
+		preVec, err := ParseUncached(qVecWhere)
+		if err != nil {
+			t.Fatalf("ParseUncached(%q): %v", qVecWhere, err)
+		}
+		_, errAuto := sess.QueryDirect(ctx, qVecWhere, nil, nil, nil, nil)
+		_, errUncached := sess.QueryDirect(ctx, qVecWhere, preVec, nil, nil, nil)
+		if (errAuto == nil) != (errUncached == nil) || (errAuto != nil && errAuto.Error() != errUncached.Error()) {
+			t.Fatalf("VECTOR_DISTANCE WHERE parity mismatch:\n  auto:     %v\n  uncached: %v", errAuto, errUncached)
 		}
 	})
 

@@ -98,7 +98,8 @@ func isAutoParamBailoutKeyword(word string, stmtKind autoParamStmtKind) bool {
 			eqUpperASCII(word, "ARRAY") ||
 			eqUpperASCII(word, "ALTER") ||
 			eqUpperASCII(word, "UNION") ||
-			eqUpperASCII(word, "ILIKE")
+			eqUpperASCII(word, "ILIKE") ||
+			eqUpperASCII(word, "MATCH")
 	case 6:
 		if eqUpperASCII(word, "VALUES") {
 			return stmtKind != autoParamStmtInsert
@@ -127,6 +128,15 @@ func isAutoParamBailoutKeyword(word string, stmtKind autoParamStmtKind) bool {
 	case 9:
 		return eqUpperASCII(word, "INTERSECT") ||
 			eqUpperASCII(word, "RETURNING")
+	case 10:
+		return eqUpperASCII(word, "JSON_QUERY") ||
+			eqUpperASCII(word, "JSON_VALUE") ||
+			eqUpperASCII(word, "JSON_TABLE")
+	case 11:
+		return eqUpperASCII(word, "JSON_EXISTS")
+	case 15:
+		return eqUpperASCII(word, "VECTOR_DISTANCE") ||
+			eqUpperASCII(word, "ARRAY_TO_STRING")
 	default:
 		return false
 	}

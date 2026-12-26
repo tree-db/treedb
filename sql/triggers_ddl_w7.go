@@ -568,15 +568,24 @@ func dropTriggersForTable(ctx context.Context, mgr *collections.CollectionManage
 	return nil
 }
 
-func updateAssignmentColumns(assignments []Assignment) []string {
+func updateAssignmentColumnsInto(dst []string, assignments []Assignment) []string {
 	if len(assignments) == 0 {
 		return nil
 	}
-	cols := make([]string, len(assignments))
+	cols := dst[:0]
+	if cap(cols) < len(assignments) {
+		cols = make([]string, len(assignments))
+	} else {
+		cols = cols[:len(assignments)]
+	}
 	for i, a := range assignments {
 		cols[i] = strings.ToLower(a.Column)
 	}
 	return cols
+}
+
+func updateAssignmentColumns(assignments []Assignment) []string {
+	return updateAssignmentColumnsInto(nil, assignments)
 }
 
 func triggerMatchesEvent(def *persistedTriggerDef, timing, event string, updateCols []string) bool {
@@ -705,6 +714,9 @@ func (c *sqlConn) materializeInsertSelectForTriggersInTx(ctx context.Context, s 
 }
 
 func (c *sqlConn) fireInsertBeforeTriggersInTx(ctx context.Context, s *InsertStmt, candidateRows int64) error {
+	if !tableHasTriggers(c.connector.mgr, s.Table) {
+		return nil
+	}
 	if err := c.fireTriggersInTx(ctx, s.Table, triggerTimingBefore, triggerEventInsert, nil, candidateRows); err != nil {
 		return err
 	}
@@ -719,6 +731,9 @@ func (c *sqlConn) fireInsertBeforeTriggersInTx(ctx context.Context, s *InsertStm
 }
 
 func (c *sqlConn) fireInsertAfterTriggersInTx(ctx context.Context, s *InsertStmt, totalAffected, insertedCount, updatedCount int64) error {
+	if !tableHasTriggers(c.connector.mgr, s.Table) {
+		return nil
+	}
 	if s.OnConflict != nil {
 		if err := c.fireTriggersInTx(ctx, s.Table, triggerTimingAfter, triggerEventInsert, nil, insertedCount); err != nil {
 			return err

@@ -198,11 +198,25 @@ func (c *sqlConn) acquireTxDDLReadLock(ctx context.Context) error {
 	if c.txDDLUnlock != nil || c.connector == nil || c.connector.mgr == nil {
 		return nil
 	}
-	unlock, err := acquireTableReadLock(ctx, c.connector.mgr, txDDLBarrierLockKey)
+	guard, err := acquireTableReadLockGuard(ctx, c.connector.mgr, txDDLBarrierLockKey)
 	if err != nil {
 		return err
 	}
-	c.txDDLUnlock = unlock
+	if guard.entry == nil {
+		return nil
+	}
+	cache := &c.sessionSettingsCache
+	if cache.txDDLGuard.entry == nil {
+		cache.txDDLGuard = guard
+		if cache.txDDLUnlockBound == nil {
+			cache.txDDLUnlockBound = cache.txDDLGuard.Release
+		}
+		c.txDDLUnlock = cache.txDDLUnlockBound
+		return nil
+	}
+	// Fallback if a previously detached guard on this conn was not yet released.
+	g := guard
+	c.txDDLUnlock = g.Release
 	return nil
 }
 
@@ -2128,15 +2142,15 @@ func bsonAnyToQueryValue(v any) (query.Value, error) {
 	}
 }
 
-func (c *sqlConn) beginMVCC(ctx context.Context, opts driver.TxOptions) (driver.Tx, error) {
+func (c *sqlConn) beginMVCCInto(ctx context.Context, opts driver.TxOptions, dst *sqlTx) error {
 	if c.txAbortedByDeadlock {
-		return nil, schemaErr("25P02", "current transaction is aborted due to deadlock, commands ignored until end of transaction block")
+		return schemaErr("25P02", "current transaction is aborted due to deadlock, commands ignored until end of transaction block")
 	}
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return err
 	}
 	if c.activeTx != nil {
-		return nil, fmt.Errorf("%w: nested transactions are not supported", ErrTransactionsUnsupported)
+		return fmt.Errorf("%w: nested transactions are not supported", ErrTransactionsUnsupported)
 	}
 	var txOpts collections.TransactionOptions
 	txOpts.ReadOnly = opts.ReadOnly
@@ -2150,23 +2164,32 @@ func (c *sqlConn) beginMVCC(ctx context.Context, opts driver.TxOptions) (driver.
 		txOpts.Isolation = collections.IsolationSerializable
 	default:
 		// Reject unsupported isolation levels fail-closed.
-		return nil, fmt.Errorf("%w: isolation level %s is not supported", ErrTransactionsUnsupported, stdsql.IsolationLevel(opts.Isolation))
+		return fmt.Errorf("%w: isolation level %s is not supported", ErrTransactionsUnsupported, stdsql.IsolationLevel(opts.Isolation))
 	}
 
 	startedAt := time.Now().UnixMicro()
 	tx, err := c.connector.mgr.BeginTransaction(txOpts)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	c.activeTx = tx
 	c.txStartMicros = startedAt
 	c.inReadOnlyTx = opts.ReadOnly
 	c.txManagedByDriver = true
-	return &sqlTx{
+	*dst = sqlTx{
 		conn:     c,
 		tx:       tx,
 		readOnly: opts.ReadOnly,
-	}, nil
+	}
+	return nil
+}
+
+func (c *sqlConn) beginMVCC(ctx context.Context, opts driver.TxOptions) (driver.Tx, error) {
+	tx := &sqlTx{}
+	if err := c.beginMVCCInto(ctx, opts, tx); err != nil {
+		return nil, err
+	}
+	return tx, nil
 }
 
 func (c *sqlConn) execSQLTxnControl(ctx context.Context, kind sqlTxnControlKind, args []driver.NamedValue) (driver.Result, error) {
@@ -2375,7 +2398,10 @@ func (c *sqlConn) execDMLASTInTxCore(ctx context.Context, stmt Stmt, params []Pa
 		if err != nil {
 			return nil, err
 		}
-		updCols := updateAssignmentColumns(s.Assignments)
+		var updCols []string
+		if tableHasTriggers(c.connector.mgr, s.Table) {
+			updCols = updateAssignmentColumns(s.Assignments)
+		}
 		var res driver.Result
 		err = c.withTriggerStmtSavepoint(s.Table, func() error {
 			stmtCtx := ctx
@@ -2538,7 +2564,7 @@ func (c *sqlConn) materializeSelectForInsertInTx(
 	if pErr != nil {
 		return 0, nil, pErr
 	}
-	if sel.HasExtended || selIsPart || sel.From.Name == "" || selectNeedsSession(sel) || selectHasSessionDomainCast(SessionParamLookupFromContext(ctx), sel) || sel.Join != nil || len(sel.ExtraJoins) > 0 || sel.Unnest != nil ||
+	if sel.HasExtended || selIsPart || sel.From.Name == "" || selectNeedsSession(sel) || selectHasSessionDomainCastCtx(ctx, sel) || sel.Join != nil || len(sel.ExtraJoins) > 0 || sel.Unnest != nil ||
 		resolvesToVirtualCatalog(ctx, c.connector.mgr, sel.From.Name) ||
 		(sel.Join != nil && resolvesToVirtualCatalog(ctx, c.connector.mgr, sel.Join.Table)) {
 		rows, qErr = c.execExtendedSelectInTx(ctx, sel, params)
@@ -2929,7 +2955,8 @@ func (c *sqlConn) execUpdateReturningInTx(
 		} else {
 			ctx = ensureColumnDefaultStatementCtx(ctx)
 			var err error
-			singleOps, err = compileUpdateOpsWithMgr(ctx, stmt.Assignments, params, meta.Options.RowSchema, c.connector.mgr, stmt.Table)
+			var singleOpsStack [4]compiledUpdateOp
+			singleOps, err = compileUpdateOpsWithMgrInto(singleOpsStack[:0], ctx, stmt.Assignments, params, meta.Options.RowSchema, c.connector.mgr, stmt.Table)
 			if err != nil {
 				return nil, err
 			}
@@ -3640,6 +3667,37 @@ var (
 	sqlRCCommitRebaseMaterializerCloses    atomic.Int64
 )
 
+type sqlSingleUpdateScratch struct {
+	dst    []byte
+	pkBuf  [16]byte
+	opsBuf [4]compiledUpdateOp
+}
+
+var sqlSingleUpdateScratchPool = sync.Pool{
+	New: func() any {
+		return &sqlSingleUpdateScratch{
+			dst: make([]byte, 0, 512),
+		}
+	},
+}
+
+func acquireSQLSingleUpdateScratch() *sqlSingleUpdateScratch {
+	return sqlSingleUpdateScratchPool.Get().(*sqlSingleUpdateScratch)
+}
+
+func releaseSQLSingleUpdateScratch(s *sqlSingleUpdateScratch) {
+	if s == nil {
+		return
+	}
+	clear(s.opsBuf[:])
+	if cap(s.dst) > sqlPatchDocSlabChunkBytes {
+		s.dst = make([]byte, 0, 512)
+	} else {
+		s.dst = s.dst[:0]
+	}
+	sqlSingleUpdateScratchPool.Put(s)
+}
+
 var sqlSinglePatchDstPool = sync.Pool{
 	New: func() any {
 		b := make([]byte, 0, 512)
@@ -3663,12 +3721,64 @@ func releaseSQLSinglePatchDst(p *[]byte) {
 	sqlSinglePatchDstPool.Put(p)
 }
 
+var txPointPKBufPool = sync.Pool{
+	New: func() any {
+		return new([16]byte)
+	},
+}
+
 const (
 	sqlPatchDocSlabMinBytes       = 4 << 10  // 4 KiB initial multi-row slab chunk
 	sqlPatchDocSlabChunkBytes     = 64 << 10 // 64 KiB max staging chunk
 	sqlPatchDocSlabDirectMinBytes = 8 << 10  // docs > 8 KiB allocate directly
 	sqlUpdateCurBufMaxRetainBytes = 1 << 20  // 1 MiB max retained GetInto scratch
 )
+
+var sqlPatchDocSlabPools [5]sync.Pool
+
+func sqlPatchDocSlabPoolBucket(size int) (bucket int, capBytes int) {
+	switch {
+	case size <= 4<<10:
+		return 0, 4 << 10
+	case size <= 8<<10:
+		return 1, 8 << 10
+	case size <= 16<<10:
+		return 2, 16 << 10
+	case size <= 32<<10:
+		return 3, 32 << 10
+	default:
+		return 4, sqlPatchDocSlabChunkBytes
+	}
+}
+
+func acquireSQLPatchDocSlabChunk(size int) *[]byte {
+	bucket, capBytes := sqlPatchDocSlabPoolBucket(size)
+	if v := sqlPatchDocSlabPools[bucket].Get(); v != nil {
+		p := v.(*[]byte)
+		if cap(*p) == capBytes {
+			*p = (*p)[:capBytes]
+			return p
+		}
+	}
+	b := make([]byte, capBytes)
+	return &b
+}
+
+func releaseSQLPatchDocSlabChunk(p *[]byte) {
+	if p == nil {
+		return
+	}
+	c := cap(*p)
+	if c < sqlPatchDocSlabMinBytes || c > sqlPatchDocSlabChunkBytes || c&(c-1) != 0 {
+		return
+	}
+	bucket, capBytes := sqlPatchDocSlabPoolBucket(c)
+	if c != capBytes {
+		return
+	}
+	*p = (*p)[:capBytes]
+	sqlPatchDocSlabPools[bucket].Put(p)
+}
 
 // sqlPatchDocSlab packs patched or original document bytes across multi-row
 // DML statements into progressive 4 KiB..64 KiB chunks with 3-index slicing
@@ -3677,9 +3787,12 @@ const (
 // without creating or disturbing slab chunks.
 type sqlPatchDocSlab struct {
 	singleOnly bool
+	pooled     bool
 	chunkCap   int
 	chunk      []byte
 	off        int
+	owned0     *[]byte
+	ownedMore  []*[]byte
 }
 
 func newSQLPatchDocSlab(expectedRows int) sqlPatchDocSlab {
@@ -3699,10 +3812,52 @@ func newSQLPatchDocSlab(expectedRows int) sqlPatchDocSlab {
 	return sqlPatchDocSlab{chunkCap: capBytes}
 }
 
+func newPooledSQLPatchDocSlab(expectedRows int) sqlPatchDocSlab {
+	s := newSQLPatchDocSlab(expectedRows)
+	s.pooled = true
+	return s
+}
+
+func (s *sqlPatchDocSlab) allocChunk(minNeed int) {
+	want := s.nextChunkCap(minNeed)
+	if s.pooled && want <= sqlPatchDocSlabChunkBytes {
+		p := acquireSQLPatchDocSlabChunk(want)
+		if s.owned0 == nil {
+			s.owned0 = p
+		} else {
+			s.ownedMore = append(s.ownedMore, p)
+		}
+		s.chunk = *p
+		s.off = 0
+		return
+	}
+	s.chunk = make([]byte, want)
+	s.off = 0
+}
+
 func (s *sqlPatchDocSlab) reset() {
 	if s == nil {
 		return
 	}
+	s.chunk = nil
+	s.off = 0
+}
+
+func (s *sqlPatchDocSlab) release() {
+	if s == nil {
+		return
+	}
+	if s.owned0 != nil {
+		releaseSQLPatchDocSlabChunk(s.owned0)
+		s.owned0 = nil
+	}
+	for i, p := range s.ownedMore {
+		if p != nil {
+			releaseSQLPatchDocSlabChunk(p)
+			s.ownedMore[i] = nil
+		}
+	}
+	s.ownedMore = nil
 	s.chunk = nil
 	s.off = 0
 }
@@ -3736,8 +3891,7 @@ func (s *sqlPatchDocSlab) reserveDst(currentLen int) []byte {
 		minNeed = 1
 	}
 	if s.chunk == nil || len(s.chunk)-s.off < minNeed {
-		s.chunk = make([]byte, s.nextChunkCap(minNeed))
-		s.off = 0
+		s.allocChunk(minNeed)
 	}
 	return s.chunk[s.off:s.off:len(s.chunk)]
 }
@@ -3788,8 +3942,7 @@ func (s *sqlPatchDocSlab) copy(src []byte) []byte {
 		return cp
 	}
 	if s.chunk == nil || len(s.chunk)-s.off < len(src) {
-		s.chunk = make([]byte, s.nextChunkCap(len(src)))
-		s.off = 0
+		s.allocChunk(len(src))
 	}
 	start := s.off
 	end := start + len(src)
@@ -4362,10 +4515,11 @@ func execUpdateInTx(
 	}
 
 	var (
-		ids       [][]byte
-		singleOps []compiledUpdateOp
-		perRowOps [][]compiledUpdateOp
-		opsLease  updateOpsLease
+		ids        [][]byte
+		singleOps  []compiledUpdateOp
+		perRowOps  [][]compiledUpdateOp
+		opsLease   updateOpsLease
+		updScratch *sqlSingleUpdateScratch
 	)
 	defer opsLease.release()
 	if pf := preflightedChildUpdateFromCtx(ctx, stmt.Table); pf != nil && (stmt.From == nil || !rcLock) {
@@ -4494,16 +4648,17 @@ func execUpdateInTx(
 		ids = joinRes.matchedIDs
 	} else {
 		ctx = ensureColumnDefaultStatementCtx(ctx)
+		updScratch = acquireSQLSingleUpdateScratch()
+		defer releaseSQLSingleUpdateScratch(updScratch)
 		var err error
-		singleOps, err = compileUpdateOpsWithMgr(ctx, stmt.Assignments, params, meta.Options.RowSchema, mgr, stmt.Table)
+		singleOps, err = compileUpdateOpsWithMgrInto(updScratch.opsBuf[:0], ctx, stmt.Assignments, params, meta.Options.RowSchema, mgr, stmt.Table)
 		if err != nil {
 			return 0, err
 		}
 
 		// Fast path: WHERE _id = ? or WHERE <pk_col> = ?
 		if (!hasConstraints || deltaRebaseBaseEligible) && !touchesPK {
-			var pointPKBuf [16]byte
-			if pointID, ok, err := extractPointIDPredicateForSchemaInto(stmt.Where, params, meta.Options.RowSchema, stmt.Table, dmlTargetAlias(stmt.Table, stmt.Alias), &pointPKBuf); err != nil {
+			if pointID, ok, err := extractPointIDPredicateForSchemaInto(stmt.Where, params, meta.Options.RowSchema, stmt.Table, dmlTargetAlias(stmt.Table, stmt.Alias), &updScratch.pkBuf); err != nil {
 				return 0, err
 			} else if ok {
 				if len(pointID) == 0 {
@@ -4513,7 +4668,9 @@ func execUpdateInTx(
 				if deltaRebaseBaseEligible && (!hadLock || (prevMode != collections.RowLockModeUpdate && prevMode != collections.RowLockModeNoKeyUpdate)) && isCommutativeSignedIntDeltaOps(singleOps, len(stmt.Assignments), meta) {
 					var singleIDBuf [1][]byte
 					singleIDBuf[0] = slices.Clone(pointID)
-					affected, err := stageDeltaRebases(singleIDBuf[:], singleOps, nil)
+					// stageDeltaRebases retains singleOps past execUpdateInTx return
+					// (inside commit-time rebase closures), so clone off pooled updScratch.opsBuf.
+					affected, err := stageDeltaRebases(singleIDBuf[:], slices.Clone(singleOps), nil)
 					if err == nil {
 						lockTracker.commit()
 						return affected, nil
@@ -4547,11 +4704,6 @@ func execUpdateInTx(
 					if format == collections.DocumentFormatTemplateV1 && col != nil && conn.canCacheTxMaterializer(tx) {
 						defer drainRetiredTxMaterializers(tx)
 					}
-					var singlePatchDstPtr *[]byte
-					if format == collections.DocumentFormatTemplateV1 && col != nil {
-						singlePatchDstPtr = acquireSQLSinglePatchDst()
-						defer releaseSQLSinglePatchDst(singlePatchDstPtr)
-					}
 					matched, changed, err := tx.Update(stmt.Table, pointID, func(current []byte) ([]byte, bool, error) {
 						var (
 							txMat    *collections.StoredDocumentJSONMaterializer
@@ -4568,8 +4720,8 @@ func execUpdateInTx(
 							}
 						}
 						var singleDst []byte
-						if singlePatchDstPtr != nil {
-							singleDst = (*singlePatchDstPtr)[:0]
+						if format == collections.DocumentFormatTemplateV1 && col != nil {
+							singleDst = updScratch.dst[:0]
 						}
 						repl, patchedJSON, chg, pErr := patchDocBytesWithGeneratedColsMatProjInto(singleDst, ctx, mgr, col, meta.Options.RowSchema, stmt.Table, pointID, format, current, stagedRaw, hasStagedRaw, singleOps, txMat, nil, nil)
 						if pErr != nil {
@@ -4632,12 +4784,16 @@ func execUpdateInTx(
 	pending := make([]pendingTxUpdate, 0, len(ids))
 	needOriginal := hasConstraints || touchesPK || len(ids) > 1
 	usePatchSlab := format == collections.DocumentFormatTemplateV1 && col != nil && len(ids) > 2
-	origSlab := newSQLPatchDocSlab(len(ids))
-	patchSlab := newSQLPatchDocSlab(len(ids))
+	origSlab := newPooledSQLPatchDocSlab(len(ids))
+	patchSlab := newPooledSQLPatchDocSlab(len(ids))
 	var singleRowPatchDstPtr *[]byte
 	if format == collections.DocumentFormatTemplateV1 && col != nil && len(ids) == 1 {
-		singleRowPatchDstPtr = acquireSQLSinglePatchDst()
-		defer releaseSQLSinglePatchDst(singleRowPatchDstPtr)
+		if updScratch != nil {
+			singleRowPatchDstPtr = &updScratch.dst
+		} else {
+			singleRowPatchDstPtr = acquireSQLSinglePatchDst()
+			defer releaseSQLSinglePatchDst(singleRowPatchDstPtr)
+		}
 	}
 	var (
 		curBuf         []byte
@@ -4648,6 +4804,8 @@ func execUpdateInTx(
 		stmtIncPaths   []string
 	)
 	defer func() {
+		origSlab.release()
+		patchSlab.release()
 		if stmtProj != nil {
 			_ = stmtProj.Close()
 		}
@@ -5195,8 +5353,9 @@ func execDeleteInTx(
 	} else {
 		// Fast path: WHERE _id = ? or WHERE <pk_col> = ?
 		if !hasConstraints {
-			var pointPKBuf [16]byte
-			if pointID, ok, err := extractPointIDPredicateForSchemaInto(stmt.Where, params, meta.Options.RowSchema, stmt.Table, dmlTargetAlias(stmt.Table, stmt.Alias), &pointPKBuf); err != nil {
+			pointPKBuf := txPointPKBufPool.Get().(*[16]byte)
+			defer txPointPKBufPool.Put(pointPKBuf)
+			if pointID, ok, err := extractPointIDPredicateForSchemaInto(stmt.Where, params, meta.Options.RowSchema, stmt.Table, dmlTargetAlias(stmt.Table, stmt.Alias), pointPKBuf); err != nil {
 				return 0, err
 			} else if ok {
 				if len(pointID) == 0 {
@@ -6052,7 +6211,10 @@ func (c *sqlConn) execQueryASTInTxCore(ctx context.Context, stmt Stmt, params []
 		if err != nil {
 			return nil, err
 		}
-		updCols := updateAssignmentColumns(s.Assignments)
+		var updCols []string
+		if tableHasTriggers(c.connector.mgr, s.Table) {
+			updCols = updateAssignmentColumns(s.Assignments)
+		}
 		var rows driver.Rows
 		err = c.withTriggerStmtSavepoint(s.Table, func() error {
 			stmtCtx := ctx
@@ -6182,7 +6344,7 @@ func (c *sqlConn) execQueryASTInTxCore(ctx context.Context, stmt Stmt, params []
 	if selIsPart && sel.Locking != nil && sel.Locking.Mode != RowLockNone {
 		return nil, fmt.Errorf("%w: SELECT ... FOR UPDATE/SHARE on partitioned table %q is not supported", ErrUnsupportedSQL, sel.From.Name)
 	}
-	if sel.HasExtended || selIsPart || sel.From.Name == "" || selectNeedsSession(sel) || selectHasSessionDomainCast(SessionParamLookupFromContext(ctx), sel) || sel.Join != nil || len(sel.ExtraJoins) > 0 || sel.Unnest != nil ||
+	if sel.HasExtended || selIsPart || sel.From.Name == "" || selectNeedsSession(sel) || selectHasSessionDomainCastCtx(ctx, sel) || sel.Join != nil || len(sel.ExtraJoins) > 0 || sel.Unnest != nil ||
 		resolvesToVirtualCatalog(ctx, c.connector.mgr, sel.From.Name) ||
 		(sel.Join != nil && resolvesToVirtualCatalog(ctx, c.connector.mgr, sel.Join.Table)) {
 		return c.execExtendedSelectInTx(ctx, sel, params)
@@ -7152,11 +7314,144 @@ func releaseDirectPKPointSelectOnErr(
 	}
 }
 
-func cloneDirectPKOutCols(src []string, owned bool) []string {
-	if owned {
-		return src
+func exprHasCastExpr(e Expr) bool {
+	if e == nil {
+		return false
 	}
-	return slices.Clone(src)
+	switch n := e.(type) {
+	case *CastExpr:
+		return true
+	case *FuncExpr:
+		for _, a := range n.Args {
+			if exprHasCastExpr(a) {
+				return true
+			}
+		}
+		return false
+	case *BinaryExpr:
+		return exprHasCastExpr(n.Left) || exprHasCastExpr(n.Right)
+	case *UnaryExpr:
+		return exprHasCastExpr(n.Child)
+	case *BetweenExpr:
+		return exprHasCastExpr(n.Child) || exprHasCastExpr(n.Low) || exprHasCastExpr(n.High)
+	case *InExpr:
+		if exprHasCastExpr(n.Child) {
+			return true
+		}
+		for _, a := range n.List {
+			if exprHasCastExpr(a) {
+				return true
+			}
+		}
+		return false
+	case *LikeExpr:
+		return exprHasCastExpr(n.Child) || exprHasCastExpr(n.Pattern)
+	case *JSONPathExpr:
+		return exprHasCastExpr(n.Target)
+	case *ArrayExpr:
+		for _, a := range n.Elements {
+			if exprHasCastExpr(a) {
+				return true
+			}
+		}
+		return false
+	case *SubscriptExpr:
+		return exprHasCastExpr(n.Target) || exprHasCastExpr(n.Index)
+	case *CaseExpr:
+		if exprHasCastExpr(n.Operand) || exprHasCastExpr(n.Else) {
+			return true
+		}
+		for _, w := range n.Whens {
+			if exprHasCastExpr(w.Cond) || exprHasCastExpr(w.Result) {
+				return true
+			}
+		}
+		return false
+	default:
+		return false
+	}
+}
+
+func selectHasAnyCastExpr(sel *SelectStmt) bool {
+	if sel == nil {
+		return false
+	}
+	for _, it := range sel.Select {
+		if exprHasCastExpr(it.Expr) {
+			return true
+		}
+	}
+	if exprHasCastExpr(sel.Where) || exprHasCastExpr(sel.Having) {
+		return true
+	}
+	for _, g := range sel.GroupBy {
+		if exprHasCastExpr(g) {
+			return true
+		}
+	}
+	for _, o := range sel.OrderBy {
+		if exprHasCastExpr(o.Expr) {
+			return true
+		}
+	}
+	return false
+}
+
+func selectHasSessionDomainCastCtx(ctx context.Context, sel *SelectStmt) bool {
+	if !selectHasAnyCastExpr(sel) {
+		return false
+	}
+	return selectHasSessionDomainCast(SessionParamLookupFromContext(ctx), sel)
+}
+
+type txPointSelectScratch struct {
+	doc   []byte
+	pkBuf [16]byte
+}
+
+var txPointSelectScratchPool = sync.Pool{
+	New: func() any {
+		return &txPointSelectScratch{
+			doc: make([]byte, 0, 512),
+		}
+	},
+}
+
+func acquireTxPointSelectScratch() *txPointSelectScratch {
+	return txPointSelectScratchPool.Get().(*txPointSelectScratch)
+}
+
+func releaseTxPointSelectScratch(s *txPointSelectScratch) {
+	if s == nil {
+		return
+	}
+	if cap(s.doc) > 1<<20 {
+		s.doc = make([]byte, 0, 512)
+	} else {
+		s.doc = s.doc[:0]
+	}
+	txPointSelectScratchPool.Put(s)
+}
+
+func materializeDirectPKOutCols(
+	outColsRO []string,
+	outColsOwned []string,
+	outColsStack *[txPointSelectMaxPooledCols]string,
+	outColsSecLen int,
+	allowRO bool,
+) []string {
+	if outColsRO != nil {
+		if allowRO {
+			return outColsRO
+		}
+		return slices.Clone(outColsRO)
+	}
+	if outColsOwned != nil {
+		return outColsOwned
+	}
+	cp := make([]string, outColsSecLen)
+	copy(cp, outColsStack[:outColsSecLen])
+	return cp
 }
 
 // tryExecuteDirectPKPointSelectInTx handles simple single-table, single-PK
@@ -7253,18 +7548,20 @@ func tryExecuteDirectPKPointSelectInTx(
 		fastProj       collections.RowSchemaFastProjection
 		hasFastProj    bool
 		slotStack      [16]int
-		pkStackBuf     [16]byte
 		pointID        []byte
-		outColsSrc     []string
-		outColsOwned   bool
-		outColsHeapRO  bool
+		outColsRO      []string
+		outColsOwned   []string
 		outColsStack   [txPointSelectMaxPooledCols]string
+		outColsSecLen  int
 		nonIDCols      []string
 		nonIDColsStack [8]string
 		outIsIDStack   [8]bool
 		outIsID        []bool
 		hasIDCol       bool
 	)
+
+	scratch := acquireTxPointSelectScratch()
+	defer releaseTxPointSelectScratch(scratch)
 
 	nSel := len(sel.Select)
 	shape := sel.getPKFastShape()
@@ -7309,13 +7606,12 @@ func tryExecuteDirectPKPointSelectInTx(
 		} else {
 			pv = p.lit
 		}
-		enc, ok := encodePKQueryValueForSeekInto(pkCol, pv, &pkStackBuf)
+		enc, ok := encodePKQueryValueForSeekInto(pkCol, pv, &scratch.pkBuf)
 		if !ok {
 			return nil, nil, nil, false, nil
 		}
 		pointID = enc
-		outColsSrc = shape.outCols
-		outColsHeapRO = true
+		outColsRO = shape.outCols
 		nonIDCols = shape.colNames
 	} else {
 		// Secondary direct branch: handles _id projections and/or WHERE _id = <lit|param>.
@@ -7375,7 +7671,7 @@ func tryExecuteDirectPKPointSelectInTx(
 			pv = params[paramIdx].Val
 		}
 		if whereIsPK {
-			enc, ok := encodePKQueryValueForSeekInto(pkCol, pv, &pkStackBuf)
+			enc, ok := encodePKQueryValueForSeekInto(pkCol, pv, &scratch.pkBuf)
 			if !ok {
 				return nil, nil, nil, false, nil
 			}
@@ -7403,11 +7699,11 @@ func tryExecuteDirectPKPointSelectInTx(
 			nonIDCols = make([]string, 0, nSel)
 			outIsID = make([]bool, nSel)
 		}
-		if nSel <= len(outColsStack) {
-			outColsSrc = outColsStack[:nSel]
+		useOutColsStack := nSel <= len(outColsStack)
+		if useOutColsStack {
+			outColsSecLen = nSel
 		} else {
-			outColsSrc = make([]string, nSel)
-			outColsOwned = true
+			outColsOwned = make([]string, nSel)
 		}
 		for i, item := range sel.Select {
 			if item.Star {
@@ -7442,10 +7738,14 @@ func tryExecuteDirectPKPointSelectInTx(
 				}
 				nonIDCols = append(nonIDCols, colName)
 			}
+			outName := idExpr.Path()
 			if item.Alias != "" {
-				outColsSrc[i] = item.Alias
+				outName = item.Alias
+			}
+			if useOutColsStack {
+				outColsStack[i] = outName
 			} else {
-				outColsSrc[i] = idExpr.Path()
+				outColsOwned[i] = outName
 			}
 		}
 		if len(nonIDCols) > 0 {
@@ -7458,7 +7758,7 @@ func tryExecuteDirectPKPointSelectInTx(
 	}
 
 	if hasLimit && limitVal == 0 {
-		outCols := cloneDirectPKOutCols(outColsSrc, outColsOwned)
+		outCols := materializeDirectPKOutCols(outColsRO, outColsOwned, &outColsStack, outColsSecLen, false)
 		return &CompiledSelect{
 			LimitZero:  true,
 			Columns:    outCols,
@@ -7476,17 +7776,15 @@ func tryExecuteDirectPKPointSelectInTx(
 		maxMem = query.DefaultMaxMemoryBytes
 	}
 
-	bufPtr := pkPointDocPool.Get().(*[]byte)
-	rawDoc, found, err := tx.GetInto(sel.From.Name, pointID, (*bufPtr)[:0])
+	rawDoc, found, err := tx.GetInto(sel.From.Name, pointID, scratch.doc[:0])
 	if cap(rawDoc) <= 1<<20 {
-		*bufPtr = rawDoc[:0]
+		scratch.doc = rawDoc[:0]
 	}
-	defer pkPointDocPool.Put(bufPtr)
 	if err != nil {
 		return nil, nil, nil, true, err
 	}
 	if !found || offsetVal >= 1 {
-		outCols := cloneDirectPKOutCols(outColsSrc, outColsOwned)
+		outCols := materializeDirectPKOutCols(outColsRO, outColsOwned, &outColsStack, outColsSecLen, false)
 		return &CompiledSelect{
 			Columns:    outCols,
 			DocColIdx:  -1,
@@ -7510,7 +7808,7 @@ func tryExecuteDirectPKPointSelectInTx(
 				return nil, nil, nil, true, lerr
 			}
 			if !acquired {
-				outCols := cloneDirectPKOutCols(outColsSrc, outColsOwned)
+				outCols := materializeDirectPKOutCols(outColsRO, outColsOwned, &outColsStack, outColsSecLen, false)
 				return &CompiledSelect{
 					Columns:    outCols,
 					DocColIdx:  -1,
@@ -7522,7 +7820,7 @@ func tryExecuteDirectPKPointSelectInTx(
 			if refreshed {
 				if !refreshedExists {
 					tx.RestoreRowLock(sel.From.Name, pointID, prevMode, hadLock)
-					outCols := cloneDirectPKOutCols(outColsSrc, outColsOwned)
+					outCols := materializeDirectPKOutCols(outColsRO, outColsOwned, &outColsStack, outColsSecLen, false)
 					return &CompiledSelect{
 						Columns:    outCols,
 						DocColIdx:  -1,
@@ -7540,7 +7838,7 @@ func tryExecuteDirectPKPointSelectInTx(
 				return nil, nil, nil, true, lerr
 			}
 			if !acquired {
-				outCols := cloneDirectPKOutCols(outColsSrc, outColsOwned)
+				outCols := materializeDirectPKOutCols(outColsRO, outColsOwned, &outColsStack, outColsSecLen, false)
 				return &CompiledSelect{
 					Columns:    outCols,
 					DocColIdx:  -1,
@@ -7565,11 +7863,7 @@ func tryExecuteDirectPKPointSelectInTx(
 		pr = getTxPointSelectResult()
 		idSlice = pr.idBuf[:len(pointID)]
 		copy(idSlice, pointID)
-		if readOnlyOutCols && outColsHeapRO {
-			outCols = outColsSrc
-		} else {
-			outCols = cloneDirectPKOutCols(outColsSrc, outColsOwned)
-		}
+		outCols = materializeDirectPKOutCols(outColsRO, outColsOwned, &outColsStack, outColsSecLen, readOnlyOutCols)
 		rowVals = pr.vals[:nSel]
 		cs = &pr.cs
 		res = &pr.res
@@ -7577,11 +7871,7 @@ func tryExecuteDirectPKPointSelectInTx(
 	} else {
 		idSlice = make([]byte, len(pointID))
 		copy(idSlice, pointID)
-		if readOnlyOutCols && outColsHeapRO {
-			outCols = outColsSrc
-		} else {
-			outCols = cloneDirectPKOutCols(outColsSrc, outColsOwned)
-		}
+		outCols = materializeDirectPKOutCols(outColsRO, outColsOwned, &outColsStack, outColsSecLen, readOnlyOutCols)
 		rowVals = make([]query.Value, nSel)
 		cs = &CompiledSelect{}
 		res = &query.QueryResult{}

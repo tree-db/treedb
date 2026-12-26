@@ -4312,8 +4312,10 @@ func (db *DB) installCompactStorageLeafPageLogContext(ctx context.Context, opts 
 	compactDec := compresspolicy.Resolve(compactIntent, compresspolicy.StreamObservation{})
 	compactZSTDLevel := zstdEncoderLevelFromPolicy(compactDec.ZSTDLevel)
 	var (
-		compactLeafPromo       compresspolicy.PromotionDecision
-		compactLeafPromoProbed bool
+		compactLeafPromo        compresspolicy.PromotionDecision
+		compactLeafPromoProbed  bool
+		compactFastAutoHint     leafPackFastAutoSourceHint
+		compactFastAutoUseMinLZ bool
 	)
 	if db.valueLogManager != nil {
 		if set := db.valueLogManager.CurrentSetNoRefresh(); set != nil {
@@ -4328,6 +4330,9 @@ func (db *DB) installCompactStorageLeafPageLogContext(ctx context.Context, opts 
 				}
 			}
 			sort.Slice(leafRawIDs, func(i, j int) bool { return leafRawIDs[i] < leafRawIDs[j] })
+			if isLeafPackFastAutoIntent(compactIntent) && !db.hotLeafBlockCodecMinLZ && len(leafRawIDs) > 0 {
+				compactFastAutoHint = db.inspectLeafPackFastAutoSourceHint(ctx, set, leafRawIDs)
+			}
 			if len(leafRawIDs) > 0 {
 				if promo, probed, promoErr := db.evaluateLeafGenerationPromotion(ctx, set, leafRawIDs, compactIntent); promoErr == nil && probed {
 					compactLeafPromo = promo
@@ -4336,6 +4341,15 @@ func (db *DB) installCompactStorageLeafPageLogContext(ctx context.Context, opts 
 			}
 			_ = db.valueLogManager.Release(set)
 		}
+	}
+	if isLeafPackFastAutoIntent(compactIntent) {
+		if db.hotLeafBlockCodecMinLZ {
+			compactFastAutoHint = leafPackFastAutoSourceHint{
+				hasMinLZ:   true,
+				maxSourceK: leafPackFastAutoMaxFrameK,
+			}
+		}
+		compactDec, compactFastAutoUseMinLZ = applyLeafPackFastAutoDecision(compactIntent, compactDec, db.hotLeafBlockCodecMinLZ, compactFastAutoHint)
 	}
 	newWriter := func(startSeq uint32) *rewriteWriter {
 		w := newRewriteWriter(ValueLogDirPath(db.dir), 0, 0, db.effectiveLeafGenerationPackMaxSegmentBytes(), db.valueLogIdentityPins)
@@ -4349,6 +4363,10 @@ func (db *DB) installCompactStorageLeafPageLogContext(ctx context.Context, opts 
 		w.blockZSTDLevel = compactZSTDLevel
 		w.leafBlockZSTDLevel = compactZSTDLevel
 		applyPromotionDecisionToRewriteWriter(w, compactDec, compactLeafPromo, compactLeafPromoProbed, true)
+		if compactFastAutoUseMinLZ && !(compactLeafPromoProbed && compactLeafPromo.Action == compresspolicy.PromotionEmitRaw) {
+			w.setLeafBlockCompression(true)
+			w.leafBlockCodec = valuelog.BlockCodecMinLZ
+		}
 		w.blockBatchMaxKLimit = compactDec.MaxFrameK
 		w.blockBatchMaxRawCap = compactDec.TargetFrameBytes
 		return w

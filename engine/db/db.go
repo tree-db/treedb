@@ -257,6 +257,7 @@ type DB struct {
 	valueLogGenerationPolicy       ValueLogGenerationPolicy
 	valueLogColdSegmentTarget      int64
 	allowOuterLeafZSTD             bool
+	hotLeafBlockCodecMinLZ         bool
 	valueLogDictLookup             valuelog.DictLookup
 	valueLogDictCurrentForClass    func(context.Context, string) (uint64, error)
 	valueLogDictLeafPayloadMode    func(context.Context, uint64) (bool, bool, error)
@@ -3762,6 +3763,7 @@ func openWithLock(opts Options, lock *lockfile.Lock, nativeSemanticOwner bool) (
 		valueLogGenerationPolicy:       opts.ValueLog.Generational.Policy,
 		valueLogColdSegmentTarget:      opts.ValueLog.Generational.ColdSegmentTargetBytes,
 		allowOuterLeafZSTD:             opts.ValueLog.AllowOuterLeafZSTD,
+		hotLeafBlockCodecMinLZ:         opts.ValueLog.Generational.HotLeafBlockCodecMinLZ,
 		valueLogDictLookup:             dictLookup,
 		valueLogDictCurrentForClass:    opts.ValueLog.DictCurrentForClass,
 		valueLogDictLeafPayloadMode:    opts.ValueLog.DictLeafPayloadMode,

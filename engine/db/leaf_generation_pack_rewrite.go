@@ -551,6 +551,8 @@ type leafRefRewriteRunStats struct {
 	sourceLeafProfileByFile                map[uint32]leafPackEncodingProfile
 	defaultLeafProfile                     leafPackEncodingProfile
 	autoRawSinglePage                      bool
+	maxPublishedPhysicalBytes              int64
+	abortedNonReclaiming                   bool
 }
 
 type leafGenerationPackCopyPhase uint8
@@ -3596,11 +3598,15 @@ func (db *DB) rewriteLeafRefsOnline(ctx context.Context, writer *rewriteWriter, 
 	defer func() {
 		if !authority.retainedForRecovery {
 			if authority.directDestination && !authority.ownershipTransferred && authority.hasInstalledSegments() {
+				installed := authority.installedSegmentsSnapshot()
 				if rollbackErr := authority.rollbackPromoted(); rollbackErr != nil {
-					authority.retainPromotedCleanupForRecovery(authority.installedSegmentsSnapshot(), "")
+					authority.retainPromotedCleanupForRecovery(installed, "")
 					db.publicationPoisoned.Store(true)
 					err = errors.Join(err, rollbackErr, ErrRecoveryRequired)
 					return
+				}
+				for _, seg := range installed {
+					db.ForgetRecycledLeafLogFileID(seg.fileID)
 				}
 			}
 			err = errors.Join(err, authority.release())
@@ -4071,6 +4077,29 @@ func (db *DB) rewriteLeafRefsOnline(ctx context.Context, writer *rewriteWriter, 
 		runStats.ApplyStages.TreeRewriteTimeNanos += time.Since(copyStarted).Nanoseconds()
 	}
 
+	if runStats != nil && runStats.maxPublishedPhysicalBytes > 0 {
+		if err := writer.Flush(); err != nil {
+			return 0, 0, fmt.Errorf("vlog-rewrite: flush rewritten leaf refs: %w", err)
+		}
+		physicalPackedBytes, err := writer.flushedLeafPhysicalBytes()
+		if err != nil {
+			return 0, 0, fmt.Errorf("vlog-rewrite: measure rewritten leaf refs: %w", err)
+		}
+		if physicalPackedBytes >= runStats.maxPublishedPhysicalBytes {
+			runStats.abortedNonReclaiming = true
+			if closeErr := closeLeafGenerationPackStagingReaderFn(privateLeafReader); closeErr != nil {
+				return 0, 0, fmt.Errorf("vlog-rewrite: close copied leaf ref reader: %w", closeErr)
+			}
+			privateLeafReader = nil
+			leafCtx.privateLeafReader = nil
+			if closeErr := writer.Close(); closeErr != nil {
+				return 0, 0, fmt.Errorf("vlog-rewrite: close copied leaf refs: %w", closeErr)
+			}
+			runStats.CopyTimeNanos = time.Since(copyStarted).Nanoseconds()
+			return 0, 0, nil
+		}
+	}
+
 	// Pack publication is always durable. Copy fsync remains outside writeMu;
 	// Sync=false is retained only for source compatibility with the pre-alpha
 	// API and no longer weakens the root/segment publication contract.
@@ -4138,10 +4167,14 @@ func (db *DB) rewriteLeafRefsOnline(ctx context.Context, writer *rewriteWriter, 
 		// in valueLogManager, unlink via exact retained handles and destinationParent
 		// FD before releasing pins so zero pathname re-resolution occurs.
 		if authority.directDestination && !segmentsRegistered && authority.hasInstalledSegments() {
+			installed := authority.installedSegmentsSnapshot()
 			if rollbackErr := authority.rollbackPromoted(); rollbackErr != nil {
-				authority.retainPromotedCleanupForRecovery(authority.installedSegmentsSnapshot(), "")
+				authority.retainPromotedCleanupForRecovery(installed, "")
 				db.publicationPoisoned.Store(true)
 				return 0, 0, errors.Join(baseErr, rollbackErr, ErrRecoveryRequired)
+			}
+			for _, seg := range installed {
+				db.ForgetRecycledLeafLogFileID(seg.fileID)
 			}
 			return 0, 0, errors.Join(baseErr, authority.release())
 		}

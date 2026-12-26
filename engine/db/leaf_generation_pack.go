@@ -2,8 +2,10 @@ package db
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -22,6 +24,8 @@ import (
 
 const leafGenerationPackDefaultMinReclaimPerByteCopiedPPM = 10000
 const leafGenerationPackDefaultLeafFrameK = 32
+const leafPackFastAutoMaxFrameK = 8
+const leafPackFastAutoProbeMaxFrames = 64
 const leafGenerationPackDirectIntentPrefix = ".leaf-pack-direct-"
 const defaultLeafGenerationPackMaxSegmentBytes int64 = 128 << 20
 const leafPackAutoColdCommitAge uint64 = 64
@@ -435,6 +439,206 @@ func isLeafPackFastAutoIntent(packIntent compresspolicy.Intent) bool {
 		!(packIntent.Override.HasMode && (packIntent.Override.Mode == compresspolicy.ModeDict || packIntent.Override.Mode == compresspolicy.ModeBlock))
 }
 
+type leafPackFastAutoSourceHint struct {
+	hasMinLZ   bool
+	maxSourceK int
+}
+
+// inspectLeafPackFastAutoSourceHint runs a bounded header-only scan of the
+// selected source leaf_vlog segments to detect incumbent MinLZ compression and
+// grouped frame size K without decompressing payloads.
+func (db *DB) inspectLeafPackFastAutoSourceHint(ctx context.Context, set *valuelog.Set, rawSourceIDs []uint32) leafPackFastAutoSourceHint {
+	if db == nil {
+		return leafPackFastAutoSourceHint{}
+	}
+	if db.hotLeafBlockCodecMinLZ {
+		return leafPackFastAutoSourceHint{
+			hasMinLZ:   true,
+			maxSourceK: leafPackFastAutoMaxFrameK,
+		}
+	}
+	if len(rawSourceIDs) == 0 {
+		return leafPackFastAutoSourceHint{}
+	}
+	var hint leafPackFastAutoSourceHint
+	for _, rawFileID := range rawSourceIDs {
+		if ctx != nil && ctx.Err() != nil {
+			break
+		}
+		if rawFileID == 0 {
+			continue
+		}
+		var (
+			r      io.ReaderAt
+			size   int64
+			closeF *os.File
+		)
+		if set != nil {
+			if f := set.Files[page.ValueLogFileID(rawFileID)]; f != nil && f.File != nil && !f.IsRemote() {
+				if info, err := f.File.Stat(); err == nil {
+					r = f.File
+					size = info.Size()
+				}
+			}
+		}
+		if r == nil {
+			path := leafGenerationFallbackPath(db.dir, rawFileID)
+			if path == "" {
+				continue
+			}
+			f, err := os.Open(path)
+			if err != nil {
+				continue
+			}
+			info, statErr := f.Stat()
+			if statErr != nil {
+				_ = f.Close()
+				continue
+			}
+			r = f
+			size = info.Size()
+			closeF = f
+		}
+		scanLeafSegmentFastAutoFrameHeaders(ctx, r, size, &hint)
+		if closeF != nil {
+			_ = closeF.Close()
+		}
+		if hint.hasMinLZ && hint.maxSourceK >= leafPackFastAutoMaxFrameK {
+			break
+		}
+	}
+	return hint
+}
+
+func scanLeafSegmentFastAutoFrameHeaders(ctx context.Context, r io.ReaderAt, size int64, hint *leafPackFastAutoSourceHint) {
+	const (
+		recordFlagGrouped  byte = 1 << 0
+		headerAndFrameSize      = valuelog.HeaderSize + valuelog.FrameHeaderSize
+	)
+	if r == nil || hint == nil || size < int64(headerAndFrameSize) {
+		return
+	}
+	var hdr [headerAndFrameSize]byte
+	var off int64
+	for scanned := 0; scanned < leafPackFastAutoProbeMaxFrames && size-off >= int64(headerAndFrameSize); scanned++ {
+		if ctx != nil && ctx.Err() != nil {
+			return
+		}
+		if _, err := r.ReadAt(hdr[:], off); err != nil {
+			return
+		}
+		if hdr[4] != valuelog.Version {
+			return
+		}
+		bodyLen := int64(binary.LittleEndian.Uint32(hdr[16:20]))
+		if bodyLen < 0 || bodyLen > size-off-int64(valuelog.HeaderSize) {
+			return
+		}
+		if hdr[5]&recordFlagGrouped != 0 && bodyLen >= int64(valuelog.FrameHeaderSize) {
+			fh := hdr[valuelog.HeaderSize:]
+			if fh[0] == valuelog.FrameVersion && fh[2] > 0 {
+				flags := fh[1]
+				if flags&valuelog.FrameFlagCompressed != 0 {
+					k := int(fh[2])
+					if k > hint.maxSourceK {
+						hint.maxSourceK = k
+					}
+					dictID := binary.LittleEndian.Uint64(fh[4:12])
+					if dictID == 0 && valuelog.BlockCodec(fh[3]) == valuelog.BlockCodecMinLZ {
+						hint.hasMinLZ = true
+					}
+					if hint.hasMinLZ && hint.maxSourceK >= leafPackFastAutoMaxFrameK {
+						return
+					}
+				}
+			}
+		}
+		off += int64(valuelog.HeaderSize) + bodyLen
+	}
+}
+
+func applyLeafPackFastAutoDecision(packIntent compresspolicy.Intent, packDec compresspolicy.Decision, hotLeafMinLZ bool, hint leafPackFastAutoSourceHint) (compresspolicy.Decision, bool) {
+	if !isLeafPackFastAutoIntent(packIntent) {
+		return packDec, false
+	}
+	// Honor an explicit non-MinLZ caller codec pin (for example ValueLogBlockLZ4).
+	if packIntent.Override.HasBlockCodec &&
+		packIntent.Override.BlockCodec != valuelog.BlockCodecNone &&
+		packIntent.Override.BlockCodec != valuelog.BlockCodecMinLZ {
+		return packDec, false
+	}
+	useMinLZ := hotLeafMinLZ || hint.hasMinLZ
+	targetMaxK := packDec.MaxFrameK
+	if hotLeafMinLZ && targetMaxK < leafPackFastAutoMaxFrameK {
+		targetMaxK = leafPackFastAutoMaxFrameK
+	}
+	if hint.maxSourceK > 0 {
+		sourceCap := hint.maxSourceK
+		if sourceCap > leafPackFastAutoMaxFrameK {
+			sourceCap = leafPackFastAutoMaxFrameK
+		}
+		if sourceCap > targetMaxK {
+			targetMaxK = sourceCap
+		}
+	}
+	if useMinLZ && packDec.Enabled {
+		packDec.Codec = valuelog.BlockCodecMinLZ
+	}
+	if targetMaxK > packDec.MaxFrameK {
+		packDec.MaxFrameK = targetMaxK
+		targetBytes := targetMaxK * page.PageSize
+		if targetBytes > packDec.TargetFrameBytes {
+			packDec.TargetFrameBytes = targetBytes
+		}
+	}
+	return packDec, useMinLZ
+}
+
+func applyFastAutoMinLZToLeafProfiles(
+	defaultProf leafPackEncodingProfile,
+	sourceProfiles map[uint32]leafPackEncodingProfile,
+	distinctCount int,
+	counters compresspolicy.BoundedDecisionCounters,
+) (leafPackEncodingProfile, map[uint32]leafPackEncodingProfile, int, compresspolicy.BoundedDecisionCounters) {
+	if defaultProf.blockCompression {
+		defaultProf.codec = valuelog.BlockCodecMinLZ
+		defaultProf.zstdLevel = compresspolicy.ZSTDLevelFastest
+	}
+	if len(sourceProfiles) == 0 {
+		return defaultProf, sourceProfiles, distinctCount, counters
+	}
+	distinct := make(map[leafPackEncodingProfile]struct{}, len(sourceProfiles))
+	var first leafPackEncodingProfile
+	firstSet := false
+	heterogeneous := false
+	for fid, prof := range sourceProfiles {
+		if prof.blockCompression {
+			prof.codec = valuelog.BlockCodecMinLZ
+			prof.zstdLevel = compresspolicy.ZSTDLevelFastest
+			sourceProfiles[fid] = prof
+		}
+		distinct[prof] = struct{}{}
+		if !firstSet {
+			first = prof
+			firstSet = true
+		} else if prof != first {
+			heterogeneous = true
+		}
+	}
+	if !heterogeneous && firstSet {
+		defaultProf = first
+		sourceProfiles = nil
+		if counters.SkipReason == "heterogeneous_sources" {
+			counters.SkipReason = "none"
+		}
+	}
+	distinctCount = len(distinct)
+	if distinctCount == 0 {
+		distinctCount = 1
+	}
+	return defaultProf, sourceProfiles, distinctCount, counters
+}
+
 // effectiveLeafPackGoal matches compresspolicy.effectiveGoal so BalanceProfile
 // overrides (e.g., BalanceReadLatency) govern leaf-pack frame caps consistently
 // with Resolve.
@@ -474,18 +678,28 @@ func chooseLeafPackFrameK(packIntent compresspolicy.Intent, packDec compresspoli
 	}
 	rawBytes := records * page.PageSize
 	maxDecodedBytes := packDec.TargetFrameBytes
+	incumbentK := leafGenerationPackDefaultLeafFrameK
+	if packDec.MaxFrameK > 0 && incumbentK > packDec.MaxFrameK {
+		incumbentK = packDec.MaxFrameK
+	}
+	if incumbentK < 1 {
+		incumbentK = 1
+	}
 	// ObservedRatio uses a neutral unprobed fallback default (0.70) until the
 	// caller passes a measured segment ratio so ChooseFrameGeometry does not
 	// treat unknown (0 -> 1.0) as incompressible K=1.
+	// packDec.MaxFrameK and packDec.TargetFrameBytes already enforce the
+	// policy's read-amplification cap, so only explicit AccessPointRead traces
+	// apply per-record point-read scoring penalties.
 	geom := valuelog.ChooseFrameGeometry(valuelog.FrameGeometryBudget{
 		Records:               records,
 		RawPayloadBytes:       rawBytes,
 		TargetCompressedBytes: valuelog.NormalizeBlockTargetCompressedBytes(packDec.TargetFrameBytes),
 		ObservedRatio:         0.70,
 		Codec:                 defaultProf.codec,
-		PointReadTrace:        effGoal == compresspolicy.GoalReadLatency || packIntent.Access == compresspolicy.AccessPointRead || enforceLeafCap,
+		PointReadTrace:        packIntent.Access == compresspolicy.AccessPointRead,
 		MaxDecodedBytes:       maxDecodedBytes,
-		IncumbentK:            leafGenerationPackDefaultLeafFrameK,
+		IncumbentK:            incumbentK,
 	})
 	k := geom.K
 	if k <= 0 {
@@ -959,13 +1173,25 @@ func (db *DB) leafGenerationPackLocked(ctx context.Context, opts LeafGenerationP
 	packIntent.Stream = compresspolicy.StreamLeafVLog
 	packDec := compresspolicy.Resolve(packIntent, compresspolicy.StreamObservation{})
 	blockCodec := db.valueLogBlockCodecForTier(packTier)
-	baseLeafProfile := baseLeafPackEncodingProfile(packIntent, packDec, db.leafPageBlockCodecForTier(packTier))
+	baseLeafCodec := db.leafPageBlockCodecForTier(packTier)
+	fastAutoUseMinLZ := false
+	if isLeafPackFastAutoIntent(packIntent) {
+		fastHint := db.inspectLeafPackFastAutoSourceHint(ctx, set, rawSourceIDs)
+		packDec, fastAutoUseMinLZ = applyLeafPackFastAutoDecision(packIntent, packDec, db.hotLeafBlockCodecMinLZ, fastHint)
+		if fastAutoUseMinLZ && packDec.Enabled {
+			baseLeafCodec = valuelog.BlockCodecMinLZ
+		}
+	}
+	baseLeafProfile := baseLeafPackEncodingProfile(packIntent, packDec, baseLeafCodec)
 	perFilePromo, packPromo, packPromoProbed, promoErr := db.evaluateLeafGenerationPromotionPerFile(ctx, set, rawSourceIDs, packIntent)
 	if promoErr != nil {
 		return stats, promoErr
 	}
 	defaultLeafProfile, packCounters := resolveLeafPackEncodingProfileForIntent(packIntent, baseLeafProfile, packPromo, packPromoProbed)
 	defaultLeafProfile, sourceLeafProfiles, distinctCount, packCounters, anyProfileAllowsDict := aggregateLeafPackCounters(packIntent, baseLeafProfile, rawSourceIDs, perFilePromo, packCounters)
+	if fastAutoUseMinLZ {
+		defaultLeafProfile, sourceLeafProfiles, distinctCount, packCounters = applyFastAutoMinLZToLeafProfiles(defaultLeafProfile, sourceLeafProfiles, distinctCount, packCounters)
+	}
 	stats.LeafProfileClasses = distinctCount
 	blockCompression := defaultLeafProfile.blockCompression
 	leafBlockCodec := defaultLeafProfile.codec
@@ -1074,6 +1300,21 @@ func (db *DB) leafGenerationPackLocked(ctx context.Context, opts LeafGenerationP
 			defaultLeafProfile:      defaultLeafProfile,
 			autoRawSinglePage:       opts.LeafFrameK <= 0,
 		}
+		if !opts.Force && isLeafPackFastAutoIntent(packIntent) && stats.SourceBytesTotal > 0 {
+			maxPhysical := stats.SourceBytesTotal
+			if leafPackHasConsolidation(selectedPlan) && len(selectedPlan.CandidateGenerationIDs) > 1 {
+				// Multi-generation small-file consolidation intentionally merges
+				// mostly-live generations to reduce file/generation debt where
+				// equal-codec/raw output can match SourceBytesTotal; allow a
+				// small frame-rounding slack while still blocking codec bloat.
+				slack := stats.SourceBytesTotal / 20
+				if slack < int64(page.PageSize) {
+					slack = int64(page.PageSize)
+				}
+				maxPhysical += slack
+			}
+			rewriteStats.maxPublishedPhysicalBytes = maxPhysical
+		}
 		leafFrameK := chooseLeafPackFrameK(packIntent, packDec, opts.LeafFrameK, defaultLeafProfile, leafPackSourceLivePages(selectedPlan), stats.SourceBytesLive)
 		stats.LeafFrameKChosen = leafFrameK
 		rewriteStarted := time.Now()
@@ -1084,9 +1325,11 @@ func (db *DB) leafGenerationPackLocked(ctx context.Context, opts LeafGenerationP
 		var removeErr error
 		if stagingDir != "" && !errors.Is(rewriteErr, ErrRecoveryRequired) {
 			removeErr = removeLeafGenerationPackStagingDirFn(stagingDir)
-			if removeErr == nil && rewriteErr != nil {
+			if removeErr == nil && (rewriteErr != nil || rewriteStats.abortedNonReclaiming) {
 				db.forgetRecycledLeafIfAbsent(layout.leafVLogDir, writer.createdSegments)
 			}
+		} else if rewriteStats.abortedNonReclaiming {
+			db.forgetRecycledLeafIfAbsent(layout.leafVLogDir, writer.createdSegments)
 		}
 		rewriteStats.ApplyStages.CleanupTimeNanos += time.Since(cleanupStarted).Nanoseconds()
 		stats.CopyTimeNanos += rewriteStats.CopyTimeNanos
@@ -1125,6 +1368,14 @@ func (db *DB) leafGenerationPackLocked(ctx context.Context, opts LeafGenerationP
 		}
 		if rewriteErr != nil {
 			return stats, fmt.Errorf("leaf generation pack: rewrite leaf refs: %w", errors.Join(rewriteErr, closeErr, removeErr))
+		}
+		if rewriteStats.abortedNonReclaiming {
+			if cleanupErr := errors.Join(closeErr, removeErr); cleanupErr != nil {
+				return stats, fmt.Errorf("leaf generation pack: cleanup aborted non-reclaiming pack: %w", cleanupErr)
+			}
+			stats.InternalPagesVisited = rewriteStats.InternalPagesVisited
+			stats.SubtreesPruned = rewriteStats.SubtreesPruned
+			return stats, nil
 		}
 		if cleanupErr := errors.Join(closeErr, removeErr); cleanupErr != nil && db.notifyError != nil {
 			db.notifyError(fmt.Errorf("leaf generation pack: post-publication cleanup: %w", cleanupErr))
@@ -1235,7 +1486,34 @@ func (db *DB) leafGenerationPackAllocators(leafStartSeq uint32, nextRID uint64, 
 	return seqAlloc, ridAlloc, nil
 }
 
+func leafPackHasConsolidation(plan LeafGenerationPlan) bool {
+	if plan.ConsolidationCandidates > 0 {
+		return true
+	}
+	for _, g := range plan.Candidates {
+		if g.ConsolidationEligible {
+			return true
+		}
+	}
+	for _, g := range plan.Generations {
+		if g.ConsolidationEligible {
+			return true
+		}
+	}
+	return false
+}
+
 func selectedLeafGenerationPackPlan(selection LeafGenerationPackSelection) LeafGenerationPlan {
+	consolidationCandidates := 0
+	codecUpgradeCandidates := 0
+	for _, g := range selection.Generations {
+		if g.ConsolidationEligible {
+			consolidationCandidates++
+		}
+		if g.CodecUpgradeEligible {
+			codecUpgradeCandidates++
+		}
+	}
 	return LeafGenerationPlan{
 		Admission:                       leafGenerationPlanAdmissionEligible,
 		Generations:                     append([]LeafGenerationPlanGeneration(nil), selection.Generations...),
@@ -1246,6 +1524,8 @@ func selectedLeafGenerationPackPlan(selection LeafGenerationPackSelection) LeafG
 		CandidateBytesDead:              selection.BytesDead,
 		CandidateBytesToCopy:            selection.BytesToCopy,
 		CandidateLivePages:              selection.LivePages,
+		ConsolidationCandidates:         consolidationCandidates,
+		CodecUpgradeCandidates:          codecUpgradeCandidates,
 		ExpectedReclaimBytes:            selection.ExpectedReclaimBytes,
 		ExpectedReclaimRatioPPM:         selection.ExpectedReclaimRatioPPM,
 		ExpectedReclaimPerByteCopiedPPM: selection.ExpectedReclaimPerByteCopiedPPM,

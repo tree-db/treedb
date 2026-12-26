@@ -66,65 +66,72 @@ type nativeJSONTxnBinding struct {
 	inlineScalarRefs        [4][]byte
 }
 type NativeJSONTxn struct {
-	mu                         sync.Mutex
-	db                         *backenddb.DB
-	core                       backenddb.NativeConditionalTxn
-	bindings                   []nativeJSONTxnBinding
-	singleBinding              [1]nativeJSONTxnBinding
-	members                    []commitlog.CompositeMutationMember
-	singleMember               [1]commitlog.CompositeMutationMember
-	count                      int
-	imported                   *nativeEngineVersion
-	dependencies               []txnhistory.Dependency
-	inlineDeps                 [8]txnhistory.Dependency
-	pooledDeps                 []txnhistory.Dependency
-	pooledDepsUsed             int
-	pooledDepsHandedOut        bool
-	inlinePrefetchIDs          [256]byte
-	inlinePrefetchIDsUsed      int
-	inlineStageIDs             [4][]byte
-	inlineStageDocs            [4]commitlog.CollectionDocument
-	inlineStageOrder           [4]int
-	depKeySlab                 []byte
-	updatePayloadBuf           []byte
-	batchMutations             []memtable.COWMutation
-	batchMutationsUsed         int
-	batchMutationsOverflow     [][]memtable.COWMutation
-	batchEffects               []txnhistory.Effect
-	batchEffectsUsed           int
-	batchEffectsOverflow       [][]txnhistory.Effect
-	batchRows                  []nativeJSONRow
-	batchRowsUsed              int
-	batchRowsOverflow          [][]nativeJSONRow
-	batchChanged               []preparedBatchUpdate
-	batchChangedUsed           int
-	batchChangedOverflow       [][]preparedBatchUpdate
-	custody                    *nativeMutationCustody
-	rawStaged                  bool
-	structuredBSONUpdate       bool
-	pooled                     bool
-	multiBacking               *nativeJSONMultiBacking
-	txnLeaseVal                memtable.COWExternalLease
-	lease                      *memtable.COWExternalLease
-	stageLeases                []*memtable.COWExternalLease
-	singleStageLease           [1]*memtable.COWExternalLease
-	stageLeaseVals             [nativeJSONMultiPoolMaxCount]memtable.COWExternalLease
-	logicalGroup               nativeJSONLogicalGroup
-	preparedPub                backenddb.NativePreparedPublication
-	beforeDurableWait          func()
-	beforeDurableWaitInstalled bool
-	admitStage0                func(uint64) error
-	charge                     uint64
-	precomputedPayloadCRC      uint32
-	hasPrecomputedPayloadCRC   bool
-	failure                    error
-	beforeLogicalInstall       func()
-	afterLogicalInstall        func(installed bool)
-	logicalInstallFenceKey     uintptr
-	acquireLogicalInstallFence func()
-	bumpLogicalInstallSeq      func(installed bool)
-	releaseLogicalInstallFence func()
-	afterCommitNativeFallback  func(logicalInstalled bool)
+	mu                                sync.Mutex
+	db                                *backenddb.DB
+	core                              backenddb.NativeConditionalTxn
+	bindings                          []nativeJSONTxnBinding
+	singleBinding                     [1]nativeJSONTxnBinding
+	members                           []commitlog.CompositeMutationMember
+	singleMember                      [1]commitlog.CompositeMutationMember
+	count                             int
+	imported                          *nativeEngineVersion
+	dependencies                      []txnhistory.Dependency
+	inlineDeps                        [8]txnhistory.Dependency
+	pooledDeps                        []txnhistory.Dependency
+	pooledDepsUsed                    int
+	pooledDepsHandedOut               bool
+	inlinePrefetchIDs                 [256]byte
+	inlinePrefetchIDsUsed             int
+	inlineStageIDs                    [4][]byte
+	inlineStageDocs                   [4]commitlog.CollectionDocument
+	inlineStageOrder                  [4]int
+	depKeySlab                        []byte
+	updatePayloadBuf                  []byte
+	batchMutations                    []memtable.COWMutation
+	batchMutationsUsed                int
+	batchMutationsOverflow            [][]memtable.COWMutation
+	batchEffects                      []txnhistory.Effect
+	batchEffectsUsed                  int
+	batchEffectsOverflow              [][]txnhistory.Effect
+	batchRows                         []nativeJSONRow
+	batchRowsUsed                     int
+	batchRowsOverflow                 [][]nativeJSONRow
+	batchChanged                      []preparedBatchUpdate
+	batchChangedUsed                  int
+	batchChangedOverflow              [][]preparedBatchUpdate
+	custody                           *nativeMutationCustody
+	rawStaged                         bool
+	structuredBSONUpdate              bool
+	pooled                            bool
+	multiBacking                      *nativeJSONMultiBacking
+	txnLeaseVal                       memtable.COWExternalLease
+	lease                             *memtable.COWExternalLease
+	stageLeases                       []*memtable.COWExternalLease
+	singleStageLease                  [1]*memtable.COWExternalLease
+	stageLeaseVals                    [nativeJSONMultiPoolMaxCount]memtable.COWExternalLease
+	logicalGroup                      nativeJSONLogicalGroup
+	preparedPub                       backenddb.NativePreparedPublication
+	beforeDurableWait                 func()
+	beforeDurableWaitInstalled        bool
+	admitStage0                       func(uint64) error
+	admitCommitFn                     func(uint64) error
+	beforeDurableWaitFn               func()
+	commitAfterCommit                 func()
+	commitCountCoords                 []*collectionSchemaCoordinator
+	commitCountCoordBuf               [4]*collectionSchemaCoordinator
+	commitCountAppliedEarly           bool
+	commitReleaseBuffersOnDurableWait bool
+	charge                            uint64
+	precomputedPayloadCRC             uint32
+	hasPrecomputedPayloadCRC          bool
+	failure                           error
+	beforeLogicalInstall              func()
+	afterLogicalInstall               func(installed bool)
+	logicalInstallFenceKey            uintptr
+	acquireLogicalInstallFence        func()
+	bumpLogicalInstallSeq             func(installed bool)
+	releaseLogicalInstallFence        func()
+	afterCommitNativeFallback         func(logicalInstalled bool)
 }
 
 const (
@@ -1453,6 +1460,185 @@ func (t *NativeJSONTxn) commitNativePlanObserved(sealed bool, apply *nativeComma
 	return t.commitNativePlanWithJournal(sealed, apply, typedGroup, stats, expired, retry, projected, nil)
 }
 
+type nativeCommitJournalState struct {
+	committing                   *backenddb.NativePreparedPublication
+	commitNativeAttempted        bool
+	commitNativePrePublication   bool
+	commitNativeLogicalInstalled bool
+	logicalGroupActive           bool
+	sealedIntent                 *backenddb.CommandWALIntent
+	afterCommitFallback          func(bool)
+}
+
+func (st *nativeCommitJournalState) runCommitFallback() {
+	if st.afterCommitFallback != nil {
+		fn := st.afterCommitFallback
+		st.afterCommitFallback = nil
+		fn(st.commitNativeLogicalInstalled)
+	}
+}
+
+func (t *NativeJSONTxn) admitCommit(bytes uint64) error {
+	charge := memtable.COWAllocationCharge(bytes)
+	if charge > ^uint64(0)-t.charge {
+		return memtable.ErrCOWCapacity
+	}
+	if err := t.lease.Resize(t.charge + charge); err != nil {
+		return err
+	}
+	t.charge += charge
+	return nil
+}
+
+func (t *NativeJSONTxn) admitCommitFunc() func(uint64) error {
+	if t.admitCommitFn == nil {
+		t.admitCommitFn = t.admitCommit
+	}
+	return t.admitCommitFn
+}
+
+func (t *NativeJSONTxn) releaseAfterCommit() {
+	if t.commitAfterCommit != nil {
+		fn := t.commitAfterCommit
+		t.commitAfterCommit = nil
+		fn()
+	}
+}
+
+func (t *NativeJSONTxn) applyInstalledLiveDocCount() {
+	if t.commitCountAppliedEarly {
+		return
+	}
+	t.commitCountAppliedEarly = true
+	for i := 0; i < t.count; i++ {
+		coord := t.commitCountCoords[i]
+		if coord == nil {
+			continue
+		}
+		g := &t.bindings[i]
+		if g.docCountInvalidate {
+			coord.liveDocCount.endMutationInvalidate()
+		} else {
+			coord.liveDocCount.endMutation(g.docCountDelta)
+		}
+	}
+}
+
+func (t *NativeJSONTxn) runBeforeDurableWait() {
+	// Apply the installed live document count before releasing
+	// coord.nativeBulkInsertMu so readers and subsequent bulk
+	// inserts never observe cached CountDocuments omitting rows
+	// that are already logically installed.
+	t.applyInstalledLiveDocCount()
+	if t.commitReleaseBuffersOnDurableWait {
+		t.releaseStageBuffersBeforeDurableWait()
+	}
+	t.beforeDurableWaitInstalled = true
+	t.releaseAfterCommit()
+}
+
+func (t *NativeJSONTxn) finishCommitNativePlanSealed(st *nativeCommitJournalState) {
+	if st.sealedIntent != nil {
+		st.sealedIntent.ReleaseNativeSealedReceipt()
+		st.sealedIntent = nil
+	}
+}
+
+func (t *NativeJSONTxn) finishCommitNativePlanLogicalGroup(
+	st *nativeCommitJournalState,
+	expired *bool,
+	retry *nativeBSONSetRetry,
+	projected **nativeInsertProjectedRefusal,
+	resultErr *error,
+) {
+	if !st.logicalGroupActive {
+		return
+	}
+	st.logicalGroupActive = false
+	// Release reimported and clear logicalGroup even if releaseAfterCommit panics.
+	defer func(p *nativeJSONLogicalGroup) {
+		reimported := p.reimported
+		clear(p.changes)
+		*p = nativeJSONLogicalGroup{}
+		if reimported != nil {
+			cleanupErr := finishPrivateNative(reimported.Release())
+			if cleanupErr != nil {
+				clearNativeCommitRetry(expired, retry, projected)
+				st.commitNativePrePublication = false
+			}
+			*resultErr = joinErrors(*resultErr, cleanupErr)
+		}
+	}(&t.logicalGroup)
+	t.releaseAfterCommit()
+}
+
+func (t *NativeJSONTxn) finishCommitNativePlanOuter(
+	st *nativeCommitJournalState,
+	apply *nativeCommandWALApplyCommit,
+	expired *bool,
+	retry *nativeBSONSetRetry,
+	projected **nativeInsertProjectedRefusal,
+	resultErr *error,
+) {
+	if st.committing != nil {
+		// Attachment clears Custody before the cache can assign or install
+		// a frame. If CommitNative unwinds, only an unaccepted original
+		// edge can return to this transaction's cleanup.
+		t.custody, _ = st.committing.Custody.(*nativeMutationCustody)
+		st.committing.Reprepare.(*nativeJSONLogicalGroup).participants = nil
+		st.committing = nil
+	}
+	err, stages, lease := t.closeLocked()
+	if err != nil {
+		clearNativeCommitRetry(expired, retry, projected)
+		st.commitNativePrePublication = false
+	}
+	*resultErr = joinErrors(*resultErr, err)
+	if err == nil && apply == nil && (!st.commitNativeAttempted || st.commitNativePrePublication) &&
+		*resultErr != nil &&
+		errors.Is(*resultErr, memtable.ErrCOWCapacity) &&
+		!errors.Is(*resultErr, ErrMutationNotAccepted) &&
+		!errors.Is(*resultErr, ErrCommitAmbiguous) &&
+		!backenddb.CommitPublicationAccepted(*resultErr) {
+		*resultErr = mutationNotAcceptedError(*resultErr)
+	}
+	t.mu.Unlock()
+	for i := range stages {
+		if stages[i] != nil {
+			stages[i].Close()
+			stages[i] = nil
+		}
+	}
+	if lease != nil {
+		lease.Close()
+	}
+}
+
+func (t *NativeJSONTxn) finishCommitNativePlan(
+	st *nativeCommitJournalState,
+	apply *nativeCommandWALApplyCommit,
+	expired *bool,
+	retry *nativeBSONSetRetry,
+	projected **nativeInsertProjectedRefusal,
+	resultErr *error,
+) {
+	// Nested non-capturing defers preserve full panic isolation across every
+	// cleanup stage in LIFO order (fallback -> sealed -> logicalGroup ->
+	// afterCommit -> outer close/unlock/stages/lease) without heap-escaping
+	// commitNativePlanWithJournal's stack state.
+	defer t.finishCommitNativePlanOuter(st, apply, expired, retry, projected, resultErr)
+	defer t.releaseAfterCommit()
+	if st.logicalGroupActive {
+		defer t.finishCommitNativePlanLogicalGroup(st, expired, retry, projected, resultErr)
+	}
+	if st.sealedIntent != nil {
+		defer t.finishCommitNativePlanSealed(st)
+	}
+	if st.commitNativeAttempted {
+		st.runCommitFallback()
+	}
+}
+
 func (t *NativeJSONTxn) commitNativePlanWithJournal(sealed bool, apply *nativeCommandWALApplyCommit, typedGroup bool, stats *CollectionInsertStats, expired *bool, retry *nativeBSONSetRetry, projected **nativeInsertProjectedRefusal, journal *nativeOperationJournal) (resultErr error) {
 	if expired != nil {
 		*expired = false
@@ -1468,45 +1654,14 @@ func (t *NativeJSONTxn) commitNativePlanWithJournal(sealed bool, apply *nativeCo
 		t.mu.Unlock()
 		return backenddb.ErrClosed
 	}
-	var committing *backenddb.NativePreparedPublication
-	var commitNativeAttempted bool
-	var commitNativePrePublication bool
-	defer func() {
-		if committing != nil {
-			// Attachment clears Custody before the cache can assign or install
-			// a frame. If CommitNative unwinds, only an unaccepted original
-			// edge can return to this transaction's cleanup.
-			t.custody, _ = committing.Custody.(*nativeMutationCustody)
-			committing.Reprepare.(*nativeJSONLogicalGroup).participants = nil
-			committing = nil
-		}
-		err, stages, lease := t.closeLocked()
-		if err != nil {
-			clearNativeCommitRetry(expired, retry, projected)
-			commitNativePrePublication = false
-		}
-		resultErr = joinErrors(resultErr, err)
-		if err == nil && apply == nil && (!commitNativeAttempted || commitNativePrePublication) &&
-			resultErr != nil &&
-			errors.Is(resultErr, memtable.ErrCOWCapacity) &&
-			!errors.Is(resultErr, ErrMutationNotAccepted) &&
-			!errors.Is(resultErr, ErrCommitAmbiguous) &&
-			!backenddb.CommitPublicationAccepted(resultErr) {
-			resultErr = mutationNotAcceptedError(resultErr)
-		}
-		t.mu.Unlock()
-		t = nil
-		for i := range stages {
-			if stages[i] != nil {
-				stages[i].Close()
-				stages[i] = nil
-			}
-		}
-		if lease != nil {
-			lease.Close()
-		}
-	}()
-	afterCommit := t.beforeDurableWait
+	var st nativeCommitJournalState
+	defer t.finishCommitNativePlan(&st, apply, expired, retry, projected, &resultErr)
+	resultErr = t.commitNativePlanWithJournalLocked(&st, sealed, apply, typedGroup, stats, expired, retry, projected, journal)
+	return resultErr
+}
+
+func (t *NativeJSONTxn) commitNativePlanWithJournalLocked(st *nativeCommitJournalState, sealed bool, apply *nativeCommandWALApplyCommit, typedGroup bool, stats *CollectionInsertStats, expired *bool, retry *nativeBSONSetRetry, projected **nativeInsertProjectedRefusal, journal *nativeOperationJournal) error {
+	t.commitAfterCommit = t.beforeDurableWait
 	t.beforeDurableWait = nil
 	t.beforeDurableWaitInstalled = false
 	beforeLogical := t.beforeLogicalInstall
@@ -1521,18 +1676,8 @@ func (t *NativeJSONTxn) commitNativePlanWithJournal(sealed bool, apply *nativeCo
 	t.bumpLogicalInstallSeq = nil
 	releaseFence := t.releaseLogicalInstallFence
 	t.releaseLogicalInstallFence = nil
-	afterCommitFallback := t.afterCommitNativeFallback
+	st.afterCommitFallback = t.afterCommitNativeFallback
 	t.afterCommitNativeFallback = nil
-	releaseAfterCommit := func() {
-		if afterCommit != nil {
-			fn := afterCommit
-			afterCommit = nil
-			fn()
-		}
-	}
-	if afterCommit != nil {
-		defer releaseAfterCommit()
-	}
 	if t.failure != nil {
 		return t.failure
 	}
@@ -1564,19 +1709,6 @@ func (t *NativeJSONTxn) commitNativePlanWithJournal(sealed bool, apply *nativeCo
 	}
 	rawEntries := t.core.NativeRawEntries()
 	returnCustodyOnInstall := !sealed && apply == nil && !typedGroup && len(rawEntries) == 0 && t.rootCoveredBSONUpdate()
-	// Each distinct allocation is admitted before construction; the outer
-	// image is charged from the codec's exact plan after member planning.
-	admit := func(bytes uint64) error {
-		charge := memtable.COWAllocationCharge(bytes)
-		if charge > ^uint64(0)-t.charge {
-			return memtable.ErrCOWCapacity
-		}
-		if err := t.lease.Resize(t.charge + charge); err != nil {
-			return err
-		}
-		t.charge += charge
-		return nil
-	}
 	var commitCharge uint64
 	for _, bytes := range [...]uint64{
 		uint64(unsafe.Sizeof(nativeJSONLogicalGroup{})),
@@ -1609,7 +1741,7 @@ func (t *NativeJSONTxn) commitNativePlanWithJournal(sealed bool, apply *nativeCo
 		if uint64(totalEffects) > ^uint64(0)/uint64(unsafe.Sizeof(txnhistory.Effect{})) {
 			return memtable.ErrCOWCapacity
 		}
-		if err := admit(uint64(totalEffects) * uint64(unsafe.Sizeof(txnhistory.Effect{}))); err != nil {
+		if err := t.admitCommit(uint64(totalEffects) * uint64(unsafe.Sizeof(txnhistory.Effect{}))); err != nil {
 			return err
 		}
 		effects = t.allocBatchEffects(totalEffects)[:0]
@@ -1636,7 +1768,7 @@ func (t *NativeJSONTxn) commitNativePlanWithJournal(sealed bool, apply *nativeCo
 		if err != nil {
 			return err
 		}
-		if err = admit(uint64(rawPlan.PayloadLen)); err != nil {
+		if err = t.admitCommit(uint64(rawPlan.PayloadLen)); err != nil {
 			return err
 		}
 		payload, err := commitlog.EncodeRawKVBatchPayloadPlanned(rawPlan, scan)
@@ -1679,7 +1811,7 @@ func (t *NativeJSONTxn) commitNativePlanWithJournal(sealed bool, apply *nativeCo
 		if capacity > commitlog.MaxCompositeMutationPayloadBytesV1 {
 			return memtable.ErrCOWCapacity
 		}
-		if err = admit(uint64(capacity)); err != nil {
+		if err = t.admitCommit(uint64(capacity)); err != nil {
 			return err
 		}
 		payload, err = commitlog.EncodeCompositeMutationPayloadTo(make([]byte, 0, capacity), members[:memberCount])
@@ -1696,24 +1828,7 @@ func (t *NativeJSONTxn) commitNativePlanWithJournal(sealed bool, apply *nativeCo
 	} else {
 		plan.changes = make([]nativeJSONPrimaryChange, t.count)
 	}
-	defer func(p *nativeJSONLogicalGroup) {
-		releaseAfterCommit()
-		// CommitNative and its finalizer are synchronous. Accepted sparse
-		// custody owns its replacement descriptors; this temporary ancestor
-		// belongs only to preparation. Drop borrowed aliases before refund,
-		// outside the publication gate and before the original import closes.
-		reimported := p.reimported
-		clear(p.changes)
-		*p = nativeJSONLogicalGroup{}
-		if reimported != nil {
-			cleanupErr := finishPrivateNative(reimported.Release())
-			if cleanupErr != nil {
-				clearNativeCommitRetry(expired, retry, projected)
-				commitNativePrePublication = false
-			}
-			resultErr = joinErrors(resultErr, cleanupErr)
-		}
-	}(plan)
+	st.logicalGroupActive = true
 	var prebuiltEffects *txnhistory.PrebuiltEffects
 	if len(t.bindings) == 1 && !t.rawStaged && t.bindings[0].prebuiltEffects != nil && len(effects) == len(t.bindings[0].effects) {
 		prebuiltEffects = t.bindings[0].prebuiltEffects
@@ -1730,7 +1845,7 @@ func (t *NativeJSONTxn) commitNativePlanWithJournal(sealed bool, apply *nativeCo
 			hasBarrier = hasCapacityBarrierEffects(effects)
 		}
 		if hasBarrier {
-			if err := admit(2 * uint64(unsafe.Sizeof(uintptr(0)))); err != nil {
+			if err := t.admitCommit(2 * uint64(unsafe.Sizeof(uintptr(0)))); err != nil {
 				return err
 			}
 			validateWriteEffects = t.validatePreCollapsedWriteEffects
@@ -1767,7 +1882,7 @@ func (t *NativeJSONTxn) commitNativePlanWithJournal(sealed bool, apply *nativeCo
 	var intent *backenddb.CommandWALIntent
 	var err error
 	if typedGroup {
-		intent, plan.participants, err = t.nativeTypedUpsertIntents(members[:memberCount], admit)
+		intent, plan.participants, err = t.nativeTypedUpsertIntents(members[:memberCount], t.admitCommitFunc())
 	} else {
 		intent, err = t.db.NewTrustedCommandWALIntent(kind, scope, format, payload)
 		if err == nil && intent != nil && t.hasPrecomputedPayloadCRC && memberCount == 1 && !typedMember && !graphSingleton && apply == nil {
@@ -1783,7 +1898,7 @@ func (t *NativeJSONTxn) commitNativePlanWithJournal(sealed bool, apply *nativeCo
 			t.custody = nil
 			return joinErrors(err, cancelPrivateNativePublication(native))
 		}
-		defer intent.ReleaseNativeSealedReceipt()
+		st.sealedIntent = intent
 	}
 	for i := 0; i < t.count; i++ {
 		t.bindings[i].probe.capture = nil
@@ -1813,12 +1928,11 @@ func (t *NativeJSONTxn) commitNativePlanWithJournal(sealed bool, apply *nativeCo
 		// ownership, the original native descriptor is still cancelled below.
 		t.bindings[0].plan.custody = nil
 	}
-	var countCoordBuf [4]*collectionSchemaCoordinator
-	var countCoords []*collectionSchemaCoordinator
-	if t.count <= len(countCoordBuf) {
-		countCoords = countCoordBuf[:t.count]
+	if t.count <= len(t.commitCountCoordBuf) {
+		clear(t.commitCountCoordBuf[:t.count])
+		t.commitCountCoords = t.commitCountCoordBuf[:t.count]
 	} else {
-		countCoords = make([]*collectionSchemaCoordinator, t.count)
+		t.commitCountCoords = make([]*collectionSchemaCoordinator, t.count)
 	}
 	for i := 0; i < t.count; i++ {
 		g := &t.bindings[i]
@@ -1827,47 +1941,16 @@ func (t *NativeJSONTxn) commitNativePlanWithJournal(sealed bool, apply *nativeCo
 		}
 		if coord := collectionSchemaCoordinatorForDBCollection(t.db, g.name); coord != nil {
 			coord.liveDocCount.beginMutation()
-			countCoords[i] = coord
+			t.commitCountCoords[i] = coord
 		}
 	}
-	countAppliedEarly := false
-	applyInstalledLiveDocCount := func() {
-		if countAppliedEarly {
-			return
+	t.commitCountAppliedEarly = false
+	if t.commitAfterCommit != nil {
+		t.commitReleaseBuffersOnDurableWait = t.db != nil && t.db.NativeCommandWALGroupCommitActive()
+		if t.beforeDurableWaitFn == nil {
+			t.beforeDurableWaitFn = t.runBeforeDurableWait
 		}
-		countAppliedEarly = true
-		for i := 0; i < t.count; i++ {
-			coord := countCoords[i]
-			if coord == nil {
-				continue
-			}
-			g := &t.bindings[i]
-			if g.docCountInvalidate {
-				coord.liveDocCount.endMutationInvalidate()
-			} else {
-				coord.liveDocCount.endMutation(g.docCountDelta)
-			}
-		}
-	}
-	if afterCommit != nil {
-		if t.db != nil && t.db.NativeCommandWALGroupCommitActive() {
-			native.BeforeDurableWait = func() {
-				// Apply the installed live document count before releasing
-				// coord.nativeBulkInsertMu so readers and subsequent bulk
-				// inserts never observe cached CountDocuments omitting rows
-				// that are already logically installed.
-				applyInstalledLiveDocCount()
-				t.releaseStageBuffersBeforeDurableWait()
-				t.beforeDurableWaitInstalled = true
-				releaseAfterCommit()
-			}
-		} else {
-			native.BeforeDurableWait = func() {
-				applyInstalledLiveDocCount()
-				t.beforeDurableWaitInstalled = true
-				releaseAfterCommit()
-			}
-		}
+		native.BeforeDurableWait = t.beforeDurableWaitFn
 	}
 	if beforeLogical != nil {
 		native.BeforeLogicalInstall = beforeLogical
@@ -1882,39 +1965,31 @@ func (t *NativeJSONTxn) commitNativePlanWithJournal(sealed bool, apply *nativeCo
 		native.ReleaseLogicalInstallFence = releaseFence
 	}
 	t.custody = nil
-	committing = native
-	commitNativeAttempted = true
-	var commitNativeLogicalInstalled bool
-	runCommitFallback := func() {
-		if afterCommitFallback != nil {
-			fn := afterCommitFallback
-			afterCommitFallback = nil
-			fn(commitNativeLogicalInstalled)
-		}
-	}
-	defer runCommitFallback()
+	st.committing = native
+	st.commitNativeAttempted = true
+	st.commitNativeLogicalInstalled = false
 	result, err := t.core.CommitNative(native, intent, sync)
-	committing = nil
-	commitNativeLogicalInstalled = result.LogicalInstalled || backenddb.CommitPublicationAccepted(err) || errors.Is(err, ErrCommitAmbiguous)
+	st.committing = nil
+	st.commitNativeLogicalInstalled = result.LogicalInstalled || backenddb.CommitPublicationAccepted(err) || errors.Is(err, ErrCommitAmbiguous)
 	if !t.beforeDurableWaitInstalled {
-		runCommitFallback()
+		st.runCommitFallback()
 	} else {
-		afterCommitFallback = nil
+		st.afterCommitFallback = nil
 	}
-	if countAppliedEarly {
+	if t.commitCountAppliedEarly {
 		if err != nil {
 			// Logical install succeeded before BeforeDurableWait, but a later
 			// durability/completion step failed; invalidate any cached count
 			// without double-decrementing liveDocCount.inFlight.
 			for i := 0; i < t.count; i++ {
-				if coord := countCoords[i]; coord != nil {
+				if coord := t.commitCountCoords[i]; coord != nil {
 					coord.liveDocCount.invalidate()
 				}
 			}
 		}
 	} else {
 		for i := 0; i < t.count; i++ {
-			coord := countCoords[i]
+			coord := t.commitCountCoords[i]
 			if coord == nil {
 				continue
 			}
@@ -1932,7 +2007,7 @@ func (t *NativeJSONTxn) commitNativePlanWithJournal(sealed bool, apply *nativeCo
 			}
 		}
 	}
-	releaseAfterCommit()
+	t.releaseAfterCommit()
 	if journal != nil && journal.requested {
 		journal.completion = result.Journal
 	}
@@ -1966,7 +2041,7 @@ func (t *NativeJSONTxn) commitNativePlanWithJournal(sealed bool, apply *nativeCo
 		apply.result = result
 	}
 
-	commitNativePrePublication = apply == nil && err != nil &&
+	st.commitNativePrePublication = apply == nil && err != nil &&
 		!result.Assigned && result.AssignedLSN == 0 && !result.Uncertain &&
 		!result.LogicalInstalled && !result.WALCompleted && !result.WALStable &&
 		!backenddb.CommitPublicationAccepted(err) &&
@@ -1978,7 +2053,7 @@ func (t *NativeJSONTxn) commitNativePlanWithJournal(sealed bool, apply *nativeCo
 		cleanupErr := cancelPrivateNativePublication(native)
 		if cleanupErr != nil {
 			clearNativeCommitRetry(expired, retry, projected)
-			commitNativePrePublication = false
+			st.commitNativePrePublication = false
 		}
 		err = joinErrors(err, cleanupErr)
 	}
@@ -2067,6 +2142,8 @@ func (t *NativeJSONTxn) releasePooled() error {
 	multi := t.multiBacking
 	t.multiBacking = nil
 	admit0 := t.admitStage0
+	admitCommit := t.admitCommitFn
+	beforeDurableWait := t.beforeDurableWaitFn
 	buf := t.updatePayloadBuf
 	// t.Close() (closeLocked) has already cleared every used prefix of these
 	// pooled slices; enforce only the per-buffer retention cap here without re-clearing [:cap].
@@ -2112,13 +2189,15 @@ func (t *NativeJSONTxn) releasePooled() error {
 		}
 	}
 	*t = NativeJSONTxn{
-		admitStage0:      admit0,
-		updatePayloadBuf: buf,
-		pooledDeps:       deps,
-		batchMutations:   muts,
-		batchEffects:     effs,
-		batchRows:        rows,
-		batchChanged:     changed,
+		admitStage0:         admit0,
+		admitCommitFn:       admitCommit,
+		beforeDurableWaitFn: beforeDurableWait,
+		updatePayloadBuf:    buf,
+		pooledDeps:          deps,
+		batchMutations:      muts,
+		batchEffects:        effs,
+		batchRows:           rows,
+		batchChanged:        changed,
 	}
 	nativeJSONTxnPool.Put(t)
 	return err
@@ -2303,6 +2382,12 @@ func (t *NativeJSONTxn) closeLocked() (error, []*memtable.COWExternalLease, *mem
 	t.preparedPub = backenddb.NativePreparedPublication{}
 	t.beforeDurableWait = nil
 	t.beforeDurableWaitInstalled = false
+	t.commitAfterCommit = nil
+	clear(t.commitCountCoords)
+	t.commitCountCoords = nil
+	clear(t.commitCountCoordBuf[:])
+	t.commitCountAppliedEarly = false
+	t.commitReleaseBuffersOnDurableWait = false
 	t.beforeLogicalInstall = nil
 	t.afterLogicalInstall = nil
 	t.logicalInstallFenceKey = 0

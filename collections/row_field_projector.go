@@ -579,8 +579,6 @@ func (c *Collection) newRowFieldProjectorWithBounds(paths []string, opts RowFiel
 		proj.shared = shared
 		proj.lazyCol = c
 		proj.externalNativeRead = externalNativeRead
-		proj.templateByID = make(map[uint64]*templateV1Template, 16)
-		proj.templatePlans = make(map[templateV1PlanKey]*templateV1NodePlan, 16)
 		if rowFastID, rowFastPlan, ok := c.tryBuildRowSchemaFastPlanForRead(root, rootCacheable, opts, externalNativeRead); ok {
 			proj.rowSchemaFastID = rowFastID
 			proj.rowSchemaFastPlan = rowFastPlan
@@ -730,7 +728,6 @@ func (c *Collection) acquireProjectorTemplateState(externalNativeRead *NativeJSO
 		return format, nil, nil
 	}
 	shared := &sharedProjectorTemplateState{
-		templates:           make(map[uint64]*templateV1Template, 16),
 		nativeRead:          nativeRead,
 		templateResolver:    templateResolver,
 		beginForegroundRead: beginForegroundRead,
@@ -752,8 +749,6 @@ func (p *RowFieldProjector) ensureTemplateState() error {
 		return err
 	}
 	p.shared = shared
-	p.templateByID = make(map[uint64]*templateV1Template, 16)
-	p.templatePlans = make(map[templateV1PlanKey]*templateV1NodePlan, 16)
 	return nil
 }
 
@@ -789,13 +784,14 @@ func (p *RowFieldProjector) Clone() (*RowFieldProjector, error) {
 		}
 		clone.shared = p.shared
 		p.shared.mu.RLock()
-		localTpls := make(map[uint64]*templateV1Template, max(16, len(p.shared.templates)))
-		for id, tpl := range p.shared.templates {
-			localTpls[id] = tpl
+		if len(p.shared.templates) > 0 {
+			localTpls := make(map[uint64]*templateV1Template, len(p.shared.templates))
+			for id, tpl := range p.shared.templates {
+				localTpls[id] = tpl
+			}
+			clone.templateByID = localTpls
 		}
 		p.shared.mu.RUnlock()
-		clone.templateByID = localTpls
-		clone.templatePlans = make(map[templateV1PlanKey]*templateV1NodePlan, 16)
 	}
 	return clone, nil
 }
@@ -1550,6 +1546,13 @@ func parseHex4(b []byte) (rune, bool) {
 
 // --- Template-V1 projector ---
 
+func (p *RowFieldProjector) cacheTemplate(id uint64, tpl *templateV1Template) {
+	if p.templateByID == nil {
+		p.templateByID = make(map[uint64]*templateV1Template, 4)
+	}
+	p.templateByID[id] = tpl
+}
+
 func (p *RowFieldProjector) lookupTemplate(id uint64) (*templateV1Template, error) {
 	if tpl, ok := p.templateByID[id]; ok {
 		return tpl, nil
@@ -1561,7 +1564,7 @@ func (p *RowFieldProjector) lookupTemplate(id uint64) (*templateV1Template, erro
 	shared.mu.RLock()
 	if tpl, ok := shared.templates[id]; ok {
 		shared.mu.RUnlock()
-		p.templateByID[id] = tpl
+		p.cacheTemplate(id, tpl)
 		return tpl, nil
 	}
 	shared.mu.RUnlock()
@@ -1569,7 +1572,7 @@ func (p *RowFieldProjector) lookupTemplate(id uint64) (*templateV1Template, erro
 	shared.mu.Lock()
 	if tpl, ok := shared.templates[id]; ok {
 		shared.mu.Unlock()
-		p.templateByID[id] = tpl
+		p.cacheTemplate(id, tpl)
 		return tpl, nil
 	}
 	var tpl *templateV1Template
@@ -1590,9 +1593,12 @@ func (p *RowFieldProjector) lookupTemplate(id uint64) (*templateV1Template, erro
 		shared.mu.Unlock()
 		return nil, err
 	}
+	if shared.templates == nil {
+		shared.templates = make(map[uint64]*templateV1Template, 4)
+	}
 	shared.templates[id] = tpl
 	shared.mu.Unlock()
-	p.templateByID[id] = tpl
+	p.cacheTemplate(id, tpl)
 	canLearnRowTpl := p.lazyCol != nil && p.lazyCol.rowTemplateID.Load() == 0
 	if canLearnRowTpl && p.externalNativeRead != nil {
 		canLearnRowTpl = p.externalNativeRead.collection != nil &&
@@ -1664,6 +1670,9 @@ func (p *RowFieldProjector) planForTemplate(templateID uint64, node *projectorPa
 		fieldCount:   len(tpl.fields),
 		steps:        steps,
 		slottedSteps: slottedSteps,
+	}
+	if p.templatePlans == nil {
+		p.templatePlans = make(map[templateV1PlanKey]*templateV1NodePlan, 4)
 	}
 	p.templatePlans[key] = plan
 	if node == p.root {

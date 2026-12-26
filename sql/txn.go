@@ -364,7 +364,15 @@ func (c *sqlConn) acquireTxMaterializer(tx *collections.Transaction, col *collec
 		return nil, false, nil
 	}
 	if !c.canCacheTxMaterializer(tx) {
-		mat, err := col.NewStoredDocumentJSONMaterializer()
+		var (
+			mat *collections.StoredDocumentJSONMaterializer
+			err error
+		)
+		if tx != nil {
+			mat, err = tx.NewStoredDocumentJSONMaterializer(col)
+		} else {
+			mat, err = col.NewStoredDocumentJSONMaterializer()
+		}
 		if err != nil {
 			return nil, false, err
 		}
@@ -377,17 +385,23 @@ func (c *sqlConn) acquireTxMaterializer(tx *collections.Transaction, col *collec
 		for i := 0; i < cache.n; i++ {
 			if cache.inline[i].col == col {
 				mat := cache.inline[i].mat
-				sh.mu.Unlock()
-				txMaterializerReuseHits.Add(1)
-				return mat, false, nil
+				if mat != nil && !mat.IsClosed() {
+					sh.mu.Unlock()
+					txMaterializerReuseHits.Add(1)
+					return mat, false, nil
+				}
+				break
 			}
 		}
 		for i := range cache.extra {
 			if cache.extra[i].col == col {
 				mat := cache.extra[i].mat
-				sh.mu.Unlock()
-				txMaterializerReuseHits.Add(1)
-				return mat, false, nil
+				if mat != nil && !mat.IsClosed() {
+					sh.mu.Unlock()
+					txMaterializerReuseHits.Add(1)
+					return mat, false, nil
+				}
+				break
 			}
 		}
 	}
@@ -400,7 +414,7 @@ func (c *sqlConn) acquireTxMaterializer(tx *collections.Transaction, col *collec
 	// Capture backend epoch BEFORE opening the materializer so the materializer's
 	// snapshot is guaranteed to be at least as fresh as ep.
 	ep := captureTxMatBackendEpoch(mgr)
-	mat, err := col.NewStoredDocumentJSONMaterializer()
+	mat, err := tx.NewStoredDocumentJSONMaterializer(col)
 	if err != nil {
 		return nil, false, err
 	}
@@ -422,19 +436,35 @@ func (c *sqlConn) acquireTxMaterializer(tx *collections.Transaction, col *collec
 		for i := 0; i < cache.n; i++ {
 			if cache.inline[i].col == col {
 				existing := cache.inline[i].mat
+				if existing != nil && !existing.IsClosed() {
+					sh.mu.Unlock()
+					_ = mat.Close()
+					txMaterializerReuseHits.Add(1)
+					return existing, false, nil
+				}
+				// Existing cached entry was closed when tx refreshed its
+				// borrowed snapshot; refresh the cached slot in place.
+				cache.inline[i].mat = mat
+				cache.inline[i].epoch = ep
 				sh.mu.Unlock()
-				_ = mat.Close()
 				txMaterializerReuseHits.Add(1)
-				return existing, false, nil
+				return mat, false, nil
 			}
 		}
 		for i := range cache.extra {
 			if cache.extra[i].col == col {
 				existing := cache.extra[i].mat
+				if existing != nil && !existing.IsClosed() {
+					sh.mu.Unlock()
+					_ = mat.Close()
+					txMaterializerReuseHits.Add(1)
+					return existing, false, nil
+				}
+				cache.extra[i].mat = mat
+				cache.extra[i].epoch = ep
 				sh.mu.Unlock()
-				_ = mat.Close()
 				txMaterializerReuseHits.Add(1)
-				return existing, false, nil
+				return mat, false, nil
 			}
 		}
 	}
@@ -461,12 +491,18 @@ func lookupCachedTxMaterializer(tx *collections.Transaction, col *collections.Co
 	}
 	for i := 0; i < cache.n; i++ {
 		if cache.inline[i].col == col {
-			return cache.inline[i].mat
+			if mat := cache.inline[i].mat; mat != nil && !mat.IsClosed() {
+				return mat
+			}
+			return nil
 		}
 	}
 	for i := range cache.extra {
 		if cache.extra[i].col == col {
-			return cache.extra[i].mat
+			if mat := cache.extra[i].mat; mat != nil && !mat.IsClosed() {
+				return mat
+			}
+			return nil
 		}
 	}
 	return nil
@@ -527,14 +563,14 @@ func replaceOrReuseRegisteredTxMaterializer(
 				}
 				if slices.Contains(cache.retired, staleMat) {
 					for i := 0; i < cache.n; i++ {
-						if cache.inline[i].col == col && cache.inline[i].mat != nil && cache.inline[i].mat != staleMat {
+						if cache.inline[i].col == col && cache.inline[i].mat != nil && cache.inline[i].mat != staleMat && !cache.inline[i].mat.IsClosed() {
 							existingReplacement = cache.inline[i].mat
 							break
 						}
 					}
 					if existingReplacement == nil {
 						for i := range cache.extra {
-							if cache.extra[i].col == col && cache.extra[i].mat != nil && cache.extra[i].mat != staleMat {
+							if cache.extra[i].col == col && cache.extra[i].mat != nil && cache.extra[i].mat != staleMat && !cache.extra[i].mat.IsClosed() {
 								existingReplacement = cache.extra[i].mat
 								break
 							}
@@ -592,13 +628,17 @@ func replaceOrReuseRegisteredTxMaterializer(
 				sh.mu.Unlock()
 				return freshMat, true, nil
 			}
-			if cache.inline[i].mat != nil {
-				existing := cache.inline[i].mat
+			if existing := cache.inline[i].mat; existing != nil && !existing.IsClosed() {
 				sh.mu.Unlock()
 				_ = freshMat.Close()
 				txMaterializerReuseHits.Add(1)
 				return existing, true, nil
 			}
+			cache.inline[i].mat = freshMat
+			cache.inline[i].epoch = ep
+			txMatReplaceCount.Add(1)
+			sh.mu.Unlock()
+			return freshMat, true, nil
 		}
 	}
 	for i := range cache.extra {
@@ -611,13 +651,17 @@ func replaceOrReuseRegisteredTxMaterializer(
 				sh.mu.Unlock()
 				return freshMat, true, nil
 			}
-			if cache.extra[i].mat != nil {
-				existing := cache.extra[i].mat
+			if existing := cache.extra[i].mat; existing != nil && !existing.IsClosed() {
 				sh.mu.Unlock()
 				_ = freshMat.Close()
 				txMaterializerReuseHits.Add(1)
 				return existing, true, nil
 			}
+			cache.extra[i].mat = freshMat
+			cache.extra[i].epoch = ep
+			txMatReplaceCount.Add(1)
+			sh.mu.Unlock()
+			return freshMat, true, nil
 		}
 	}
 	if cache.n < len(cache.inline) {

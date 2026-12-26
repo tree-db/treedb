@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math"
 	"slices"
+	"sync"
 	"unsafe"
 
 	backenddb "treedb.dev/engine/db"
@@ -30,12 +31,18 @@ const (
 	textV2PostingBlockMaxFieldCount     uint32 = 1024
 	textV2PostingBlockInlineTargetBytes        = 16 << 10
 	textV2PostingBlockMaxValueBytes            = 4 << 20
+	textV2PostingBlockEntryPoolMaxCap          = 1 << 14
 
 	textV2PostingBlockFlagHasTightSummary byte = 1 << 0
 	textV2PostingBlockValueSupportedFlags byte = textV2PostingBlockFlagHasTightSummary
 	textV2PostingBlockEntrySupportedFlags byte = 0
 
 	textV2PostingUpperBoundKindBM25FLaneMax byte = 1
+)
+
+var (
+	textV2PostingBlockEntryPool      sync.Pool
+	textV2PostingBlockEncScratchPool sync.Pool
 )
 
 type textV2PostingBlockKind byte
@@ -325,11 +332,49 @@ func buildTextV2PostingBlockKVs(term string, entries []textV2PostingBlockEntry, 
 			return nil, err
 		}
 	}
-	sorted := cloneTextV2PostingBlockEntryHeaders(entries)
+	var sortedPtr *[]textV2PostingBlockEntry
+	var sorted []textV2PostingBlockEntry
+	if pooled, _ := textV2PostingBlockEntryPool.Get().(*[]textV2PostingBlockEntry); pooled != nil {
+		sortedPtr = pooled
+		sorted = *pooled
+	}
+	if cap(sorted) < len(entries) {
+		sorted = make([]textV2PostingBlockEntry, len(entries))
+	} else {
+		sorted = sorted[:len(entries)]
+	}
+	defer func() {
+		if cap(sorted) <= textV2PostingBlockEntryPoolMaxCap {
+			clear(sorted)
+			sorted = sorted[:0]
+			if sortedPtr == nil {
+				sortedPtr = new([]textV2PostingBlockEntry)
+			}
+			*sortedPtr = sorted
+			textV2PostingBlockEntryPool.Put(sortedPtr)
+		}
+	}()
+	copy(sorted, entries)
 	slices.SortFunc(sorted, func(a, b textV2PostingBlockEntry) int { return compareUint64(a.Ordinal, b.Ordinal) })
 	if err := validateTextV2PostingBlockBuilderEntries(sorted, fieldCount); err != nil {
 		return nil, err
 	}
+	var encScratchPtr *[]byte
+	var encScratch []byte
+	if pooled, _ := textV2PostingBlockEncScratchPool.Get().(*[]byte); pooled != nil {
+		encScratchPtr = pooled
+		encScratch = *pooled
+	}
+	defer func() {
+		if cap(encScratch) <= textV2PostingBlockMaxValueBytes {
+			encScratch = encScratch[:0]
+			if encScratchPtr == nil {
+				encScratchPtr = new([]byte)
+			}
+			*encScratchPtr = encScratch
+			textV2PostingBlockEncScratchPool.Put(encScratchPtr)
+		}
+	}()
 	out := make([]textV2PostingBlockKV, 0, (len(sorted)+int(target)-1)/int(target))
 	for start := 0; start < len(sorted); {
 		chunkLen := min(int(target), len(sorted)-start)
@@ -349,7 +394,8 @@ func buildTextV2PostingBlockKVs(term string, entries []textV2PostingBlockEntry, 
 				return nil, err
 			}
 			populateTextV2PostingBlockTightSummary(&candidate, fieldCount, opts.docMeta)
-			encoded = encodeTextV2PostingBlockValueFromSorted(candidate, candidate.Entries)
+			encScratch = appendEncodedTextV2PostingBlockValueFromSorted(encScratch[:0], candidate, candidate.Entries)
+			encoded = encScratch
 			if len(encoded) <= textV2PostingBlockMaxValueBytes && (len(encoded) <= inlineTarget || chunkLen == 1) {
 				block = candidate
 				break
@@ -372,9 +418,11 @@ func buildTextV2PostingBlockKVs(term string, entries []textV2PostingBlockEntry, 
 				return nil, err
 			}
 		}
+		encodedValue := make([]byte, len(encoded))
+		copy(encodedValue, encoded)
 		out = append(out, textV2PostingBlockKV{
 			Key:   encodeTextV2PostingBlockKey(term, block.BlockStart, block.BlockID),
-			Value: encoded,
+			Value: encodedValue,
 		})
 		start += chunkLen
 		if !opts.FixedBlockID {
@@ -1269,12 +1317,6 @@ func estimateTextV2PostingBlockValueLen(value textV2PostingBlockValue, entries [
 		n += 3*binary.MaxVarintLen64 + 1 + len(entry.FieldFrequencies)*binary.MaxVarintLen64
 	}
 	return n + len(value.Summary.MaxFieldTermFrequencies) + textV2PostingBlockChecksumBytes
-}
-
-func cloneTextV2PostingBlockEntryHeaders(entries []textV2PostingBlockEntry) []textV2PostingBlockEntry {
-	// Used by block builders that only need to sort and encode immediately; the
-	// field-frequency slices remain read-only and are not retained in output KVs.
-	return append([]textV2PostingBlockEntry(nil), entries...)
 }
 
 func cloneTextV2PostingBlockEntries(entries []textV2PostingBlockEntry) []textV2PostingBlockEntry {

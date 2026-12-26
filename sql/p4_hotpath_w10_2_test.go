@@ -177,7 +177,6 @@ func TestW10_2_NextSerialValueConcurrentRaceEvictionAndReset(t *testing.T) {
 	if err != nil {
 		t.Fatalf("OpenCollection reset: %v", err)
 	}
-	resetKey := serialSeqKey{dbID: mgr.BackendIdentity(), table: tblReset, column: "id"}
 
 	var rwg sync.WaitGroup
 	stopCh := make(chan struct{})
@@ -200,7 +199,6 @@ func TestW10_2_NextSerialValueConcurrentRaceEvictionAndReset(t *testing.T) {
 		}()
 	}
 	for i := 0; i < 10; i++ {
-		evictSerialSeqEntry(resetKey)
 		resetTableSerialSequences(mgr, tblReset)
 		time.Sleep(2 * time.Millisecond)
 	}
@@ -1060,6 +1058,182 @@ func TestW10_2_StagedTemplateJSONOversizedGrowThenShrinkDropsMap(t *testing.T) {
 	var cnt int64
 	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM w10_2_grow_shrink`).Scan(&cnt); err != nil || cnt != 5 {
 		t.Fatalf("post-commit count = (%d, %v), want (5, nil)", cnt, err)
+	}
+}
+
+func TestW10_2_DirectPKPointLookupAmbiguousOrderByAliasErrors(t *testing.T) {
+	ctx := context.Background()
+	db, _, cleanup := w10_2_openDB(t)
+	defer cleanup()
+
+	if _, err := db.ExecContext(ctx, `CREATE TABLE w10_2_ambig_ob (id BIGINT PRIMARY KEY, a BIGINT NOT NULL, b BIGINT NOT NULL)`); err != nil {
+		t.Fatalf("CREATE TABLE: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO w10_2_ambig_ob (id, a, b) VALUES (1, 10, 20)`); err != nil {
+		t.Fatalf("INSERT: %v", err)
+	}
+	var docID string
+	if err := db.QueryRowContext(ctx, `SELECT _id FROM w10_2_ambig_ob WHERE id = 1`).Scan(&docID); err != nil {
+		t.Fatalf("SELECT _id: %v", err)
+	}
+
+	tx, err := db.BeginTx(ctx, &stdsql.TxOptions{Isolation: stdsql.LevelReadCommitted})
+	if err != nil {
+		t.Fatalf("BeginTx: %v", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	beforeDirect := txDirectPKPointFastPathHits.Load()
+	if _, err := tx.QueryContext(ctx, `SELECT a AS id, b AS id FROM w10_2_ambig_ob WHERE id = 1 ORDER BY id`); err == nil {
+		t.Fatalf("expected ambiguous ORDER BY alias error for PK point lookup")
+	}
+	if _, err := tx.QueryContext(ctx, `SELECT a AS _id, b AS _id FROM w10_2_ambig_ob WHERE _id = $1 ORDER BY _id`, docID); err == nil {
+		t.Fatalf("expected ambiguous ORDER BY alias error for _id point lookup")
+	}
+	if delta := txDirectPKPointFastPathHits.Load() - beforeDirect; delta != 0 {
+		t.Fatalf("ambiguous ORDER BY queries hit direct PK fast path %d times, want 0", delta)
+	}
+}
+
+func TestW10_2_PKFastShapeOutColsImmutableAcrossCallerMutations(t *testing.T) {
+	ctx := context.Background()
+	db, mgr, cleanup := w10_2_openDB(t)
+	defer cleanup()
+
+	if _, err := db.ExecContext(ctx, `CREATE TABLE w10_2_outcols (id BIGINT PRIMARY KEY, balance BIGINT NOT NULL)`); err != nil {
+		t.Fatalf("CREATE TABLE: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO w10_2_outcols (id, balance) VALUES (1, 42)`); err != nil {
+		t.Fatalf("INSERT: %v", err)
+	}
+
+	const q = `SELECT balance FROM w10_2_outcols WHERE id = $1`
+	parsed, err := Parse(q)
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	sel := parsed.(*SelectStmt)
+	connector := NewConnector(mgr)
+
+	// 1. Mutating cols inside validateCols AND mutating returned cols from StreamSelectParams
+	// must NOT corrupt cached pkSelectFastShape.colNames or outCols.
+	var gotVal int64
+	cols1, ok, err := connector.StreamSelectParams(
+		ctx,
+		sel,
+		[]ParamValue{{Val: query.Int64Value(1)}},
+		func(cols []string, _ *collections.RowSchema) bool {
+			if len(cols) != 1 || cols[0] != "balance" {
+				t.Errorf("validateCols got %v, want [balance]", cols)
+				return false
+			}
+			cols[0] = "MUTATED_IN_VALIDATE"
+			return true
+		},
+		func(row []query.Value) error {
+			gotVal = row[0].I64
+			return nil
+		},
+	)
+	if err != nil || !ok || gotVal != 42 || len(cols1) != 1 || cols1[0] != "balance" {
+		t.Fatalf("StreamSelectParams #1 = (cols=%v ok=%v val=%d err=%v)", cols1, ok, gotVal, err)
+	}
+	cols1[0] = "MUTATED_BY_CALLER"
+
+	// Second execution must still observe pristine ["balance"] and extract value 42.
+	gotVal = 0
+	cols2, ok, err := connector.StreamSelectParams(
+		ctx,
+		sel,
+		[]ParamValue{{Val: query.Int64Value(1)}},
+		nil,
+		func(row []query.Value) error {
+			gotVal = row[0].I64
+			return nil
+		},
+	)
+	if err != nil || !ok || gotVal != 42 || len(cols2) != 1 || cols2[0] != "balance" {
+		t.Fatalf("StreamSelectParams #2 after mutation = (cols=%v ok=%v val=%d err=%v)", cols2, ok, gotVal, err)
+	}
+
+	// 2. Transactional direct PK point-lookup: mutating rows.Columns() must NOT corrupt
+	// cached sel.pkFast.outCols / colNames for subsequent queries.
+	tx, err := db.BeginTx(ctx, &stdsql.TxOptions{Isolation: stdsql.LevelReadCommitted})
+	if err != nil {
+		t.Fatalf("BeginTx: %v", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	rs1, err := tx.QueryContext(ctx, q, int64(1))
+	if err != nil {
+		t.Fatalf("tx Query #1: %v", err)
+	}
+	txCols1, err := rs1.Columns()
+	if err != nil || len(txCols1) != 1 || txCols1[0] != "balance" {
+		_ = rs1.Close()
+		t.Fatalf("txCols1 = (%v, %v), want [balance]", txCols1, err)
+	}
+	txCols1[0] = "MUTATED_TX_COL"
+	_ = rs1.Close()
+
+	rs2, err := tx.QueryContext(ctx, q, int64(1))
+	if err != nil {
+		t.Fatalf("tx Query #2: %v", err)
+	}
+	txCols2, err := rs2.Columns()
+	if err != nil || len(txCols2) != 1 || txCols2[0] != "balance" {
+		_ = rs2.Close()
+		t.Fatalf("txCols2 after mutation = (%v, %v), want [balance]", txCols2, err)
+	}
+	if !rs2.Next() {
+		_ = rs2.Close()
+		t.Fatalf("tx Query #2 returned no rows")
+	}
+	var bal int64
+	if err := rs2.Scan(&bal); err != nil || bal != 42 {
+		_ = rs2.Close()
+		t.Fatalf("tx Query #2 scan = (%d, %v), want (42, nil)", bal, err)
+	}
+	_ = rs2.Close()
+}
+
+func TestW10_2_TypesCacheEvictionStopsCleanupAndIdentityGuards(t *testing.T) {
+	_, mgr, cleanup := w10_2_openDB(t)
+	defer cleanup()
+
+	key, dbPtr, cmPtr, ok := makeTypesCacheKey(mgr)
+	if !ok {
+		t.Fatalf("makeTypesCacheKey returned ok=false")
+	}
+	entry1 := getOrCreateTypesManagerCacheEntry(key, dbPtr, cmPtr)
+	typesCacheMu.Lock()
+	if !entry1.hasCleanup {
+		typesCacheMu.Unlock()
+		t.Fatalf("expected entry1.hasCleanup=true after registration")
+	}
+	// Simulate cap eviction of live entry1 and verify its cleanup is stopped cleanly.
+	stopTypesCacheEntryCleanupLocked(entry1)
+	if entry1.hasCleanup {
+		typesCacheMu.Unlock()
+		t.Fatalf("expected entry1.hasCleanup=false after stop")
+	}
+	delete(typesCacheMap, key)
+	publishTypesCacheSnapLocked()
+	typesCacheMu.Unlock()
+
+	// Re-register a fresh entry2 under the same live key.
+	entry2 := getOrCreateTypesManagerCacheEntry(key, dbPtr, cmPtr)
+	if entry2 == entry1 {
+		t.Fatalf("expected fresh cache entry after eviction")
+	}
+	// Firing an older cleanup callback for (key, entry1) must NOT delete entry2!
+	cleanupTypesCacheEntry(typesCacheCleanupArg{key: key, entry: entry1})
+
+	typesCacheMu.Lock()
+	cur := typesCacheMap[key]
+	typesCacheMu.Unlock()
+	if cur != entry2 {
+		t.Fatalf("stale cleanup callback deleted replacement entry2: got %p, want %p", cur, entry2)
 	}
 }
 

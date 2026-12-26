@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"math"
+	"slices"
+	"strings"
 	"sync"
 
 	"treedb.dev/collections"
@@ -292,6 +294,17 @@ func analyzePKFastShape(sel *SelectStmt) *pkSelectFastShape {
 		orderCol, ok := extractSimpleColRef(ob.Expr, tableName, tableAlias)
 		if !ok || orderCol != whereCol {
 			return &ineligiblePKFastShape
+		}
+		if obID, ok := ob.Expr.(*IdentExpr); ok && len(obID.Parts) == 1 {
+			aliasHits := 0
+			for _, item := range sel.Select {
+				if item.Alias != "" && strings.EqualFold(item.Alias, obID.Parts[0]) {
+					aliasHits++
+					if aliasHits > 1 {
+						return &ineligiblePKFastShape
+					}
+				}
+			}
 		}
 		hasOrderBy = true
 		reverse = ob.Desc
@@ -644,7 +657,7 @@ func preparePKFastExec(
 		}
 	}
 
-	if validateCols != nil && !validateCols(shape.outCols, fastProj.Schema) {
+	if validateCols != nil && !validateCols(slices.Clone(shape.outCols), fastProj.Schema) {
 		return false
 	}
 

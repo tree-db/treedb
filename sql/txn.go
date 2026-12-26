@@ -6660,6 +6660,22 @@ func tryExecuteDirectPKPointSelectInTx(
 		offsetVal = v
 	}
 
+	// Defer to selectCompiler when a bare ORDER BY identifier matches more than
+	// one explicit SELECT alias so ambiguous ORDER BY alias errors are preserved.
+	if len(sel.OrderBy) == 1 {
+		if obID, ok := sel.OrderBy[0].Expr.(*IdentExpr); ok && len(obID.Parts) == 1 {
+			aliasHits := 0
+			for _, item := range sel.Select {
+				if item.Alias != "" && strings.EqualFold(item.Alias, obID.Parts[0]) {
+					aliasHits++
+					if aliasHits > 1 {
+						return nil, nil, false, nil
+					}
+				}
+			}
+		}
+	}
+
 	var (
 		fastProj       collections.RowSchemaFastProjection
 		hasFastProj    bool
@@ -6722,7 +6738,7 @@ func tryExecuteDirectPKPointSelectInTx(
 			return nil, nil, false, nil
 		}
 		pointID = enc
-		outCols = shape.outCols
+		outCols = slices.Clone(shape.outCols)
 		nonIDCols = shape.colNames
 	} else {
 		// Secondary direct branch: handles _id projections and/or WHERE _id = <lit|param>.

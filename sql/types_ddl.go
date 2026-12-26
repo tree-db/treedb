@@ -1159,6 +1159,13 @@ type typesManagerCacheEntry struct {
 	epoch             atomic.Uint64
 	noTypesCollection atomic.Bool
 	tables            atomic.Pointer[map[string]map[string]*persistedUserType]
+	cleanup           runtime.Cleanup // guarded by typesCacheMu
+	hasCleanup        bool            // guarded by typesCacheMu
+}
+
+type typesCacheCleanupArg struct {
+	key   typesCacheKey
+	entry *typesManagerCacheEntry
 }
 
 var (
@@ -1235,10 +1242,18 @@ func publishTypesCacheSnapLocked() {
 	typesCacheSnap.Store(&cp)
 }
 
-func cleanupTypesCacheKey(key typesCacheKey) {
+func stopTypesCacheEntryCleanupLocked(e *typesManagerCacheEntry) {
+	if e != nil && e.hasCleanup {
+		e.cleanup.Stop()
+		e.cleanup = runtime.Cleanup{}
+		e.hasCleanup = false
+	}
+}
+
+func cleanupTypesCacheEntry(arg typesCacheCleanupArg) {
 	typesCacheMu.Lock()
-	if _, exists := typesCacheMap[key]; exists {
-		delete(typesCacheMap, key)
+	if cur, exists := typesCacheMap[arg.key]; exists && cur == arg.entry {
+		delete(typesCacheMap, arg.key)
 		publishTypesCacheSnapLocked()
 	}
 	typesCacheMu.Unlock()
@@ -1256,25 +1271,31 @@ func getOrCreateTypesManagerCacheEntry(key typesCacheKey, db *backenddb.DB, cm *
 		return entry
 	}
 	if len(typesCacheMap) >= typesCacheMaxManagers {
-		for k := range typesCacheMap {
+		for k, e := range typesCacheMap {
 			if (k.dbWeak != weak.Pointer[backenddb.DB]{} && k.dbWeak.Value() == nil) ||
 				(k.cmWeak != weak.Pointer[collections.CollectionManager]{} && k.cmWeak.Value() == nil) {
+				stopTypesCacheEntryCleanupLocked(e)
 				delete(typesCacheMap, k)
 			}
 		}
 		if len(typesCacheMap) >= typesCacheMaxManagers {
-			clear(typesCacheMap)
+			for k, e := range typesCacheMap {
+				stopTypesCacheEntryCleanupLocked(e)
+				delete(typesCacheMap, k)
+			}
 		}
 	}
 	entry := &typesManagerCacheEntry{}
+	if db != nil {
+		entry.cleanup = runtime.AddCleanup(db, cleanupTypesCacheEntry, typesCacheCleanupArg{key: key, entry: entry})
+		entry.hasCleanup = true
+	} else if cm != nil {
+		entry.cleanup = runtime.AddCleanup(cm, cleanupTypesCacheEntry, typesCacheCleanupArg{key: key, entry: entry})
+		entry.hasCleanup = true
+	}
 	typesCacheMap[key] = entry
 	publishTypesCacheSnapLocked()
 	typesCacheMu.Unlock()
-	if db != nil {
-		runtime.AddCleanup(db, cleanupTypesCacheKey, key)
-	} else if cm != nil {
-		runtime.AddCleanup(cm, cleanupTypesCacheKey, key)
-	}
 	return entry
 }
 

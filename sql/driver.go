@@ -10,6 +10,7 @@ import (
 	"io"
 	"math"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -515,7 +516,7 @@ func (c *Connector) StreamSelectParams(
 	if preparePKFastExec(col, sel, params, validateCols, &pkFast) {
 		handled, rerr := runPKFastExec(ctx, col, &pkFast, c.cfg.queryOpts.MaxScanDocs, emit)
 		if handled {
-			return pkFast.shape.outCols, true, rerr
+			return slices.Clone(pkFast.shape.outCols), true, rerr
 		}
 	}
 	qopts := c.cfg.queryOpts
@@ -1756,8 +1757,9 @@ func (c *sqlConn) execQueryAST(ctx context.Context, stmt Stmt, args []driver.Nam
 	if !sel.Explain && sel.Join == nil {
 		var pkFast preparedPKFastExec
 		if preparePKFastExec(col, sel, params, nil, &pkFast) {
-			sr := c.acquireStreamedRows(pkFast.shape.outCols, qopts.MaxMemoryBytes)
-			sr.setColTypes(inferSelectOutputSQLTypes(col, sel, pkFast.shape.outCols))
+			outCols := slices.Clone(pkFast.shape.outCols)
+			sr := c.acquireStreamedRows(outCols, qopts.MaxMemoryBytes)
+			sr.setColTypes(inferSelectOutputSQLTypes(col, sel, outCols))
 			handled, rerr := runPKFastExec(ctx, col, &pkFast, qopts.MaxScanDocs, sr.appendFn)
 			if handled {
 				if rerr != nil {

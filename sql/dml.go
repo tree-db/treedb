@@ -3160,7 +3160,7 @@ func (e *serialSeqEntry) armFastPathLocked() {
 var (
 	serialSeqMu            sync.RWMutex
 	serialSeqMap           = make(map[serialSeqKey]*serialSeqEntry)
-	serialSeqSnapshot      atomic.Pointer[map[serialSeqKey]*serialSeqEntry]
+	serialSeqFastMap       sync.Map // map[serialSeqKey]*serialSeqEntry for O(1) lock-free lookup & O(1) registration
 	serialTableResets      = make(map[serialTableKey]chan struct{})
 	serialTableResetActive atomic.Int64
 
@@ -3170,18 +3170,6 @@ var (
 	persistSerialValueFn             = savePersistedSerialValue
 	deletePersistedTableSerialDocsFn = deletePersistedTableSerialDocs
 )
-
-func publishSerialSeqSnapshotLocked() {
-	if len(serialSeqMap) == 0 {
-		serialSeqSnapshot.Store(nil)
-		return
-	}
-	snap := make(map[serialSeqKey]*serialSeqEntry, len(serialSeqMap))
-	for k, v := range serialSeqMap {
-		snap[k] = v
-	}
-	serialSeqSnapshot.Store(&snap)
-}
 
 func lockSerialSeqEntry(key serialSeqKey) *serialSeqEntry {
 	tkey := serialTableKey{dbID: key.dbID, table: key.table}
@@ -3206,7 +3194,7 @@ func lockSerialSeqEntry(key serialSeqKey) *serialSeqEntry {
 				e = &serialSeqEntry{}
 				e.curAtomic.Store(-1)
 				serialSeqMap[key] = e
-				publishSerialSeqSnapshotLocked()
+				serialSeqFastMap.Store(key, e)
 			}
 			serialSeqMu.Unlock()
 		}
@@ -3224,7 +3212,7 @@ func evictSerialSeqEntry(key serialSeqKey) {
 	e, ok := serialSeqMap[key]
 	if ok {
 		delete(serialSeqMap, key)
-		publishSerialSeqSnapshotLocked()
+		serialSeqFastMap.Delete(key)
 	}
 	serialSeqMu.Unlock()
 	if ok {
@@ -3368,16 +3356,12 @@ func deletePersistedTableSerialSequences(mgr *collections.CollectionManager, tab
 		serialTableResetActive.Add(1)
 		done = make(chan struct{})
 		serialTableResets[tkey] = done
-		removedAny := false
 		for k, e := range serialSeqMap {
 			if k.dbID == dbID && k.table == table {
 				delete(serialSeqMap, k)
+				serialSeqFastMap.Delete(k)
 				evicted = append(evicted, e)
-				removedAny = true
 			}
-		}
-		if removedAny {
-			publishSerialSeqSnapshotLocked()
 		}
 		serialSeqMu.Unlock()
 		break
@@ -3494,17 +3478,16 @@ func nextSerialValue(
 	}
 	key := serialSeqKey{dbID: dbID, table: table, column: colName}
 	if serialTableResetActive.Load() == 0 {
-		if snap := serialSeqSnapshot.Load(); snap != nil {
-			if e := (*snap)[key]; e != nil {
-				for {
-					c := e.curAtomic.Load()
-					hw := e.highWaterAtomic.Load()
-					if c < 0 || c >= hw || c == math.MaxInt64 {
-						break
-					}
-					if e.curAtomic.CompareAndSwap(c, c+1) {
-						return c + 1, nil
-					}
+		if v, ok := serialSeqFastMap.Load(key); ok {
+			e := v.(*serialSeqEntry)
+			for {
+				c := e.curAtomic.Load()
+				hw := e.highWaterAtomic.Load()
+				if c < 0 || c >= hw || c == math.MaxInt64 {
+					break
+				}
+				if e.curAtomic.CompareAndSwap(c, c+1) {
+					return c + 1, nil
 				}
 			}
 		}

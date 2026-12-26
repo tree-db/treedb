@@ -1163,12 +1163,38 @@ func (c *Collection) openNativeReadViewContext(ctx context.Context) (*Collection
 			}
 			continue
 		}
-		lease, err := read.capture.NativeAllocator().AdmitNativeBytes(memtable.COWAllocationCharge(uint64(unsafe.Sizeof(CollectionReadView{}))))
+		charge := memtable.COWAllocationCharge(uint64(unsafe.Sizeof(CollectionReadView{})))
+		leaseVal, leasePtr, useVal, err := admitNativeResizableValueOrPointer(read.capture.NativeAllocator(), charge)
 		if err != nil {
 			return nil, joinErrors(err, read.Close())
 		}
-		return &CollectionReadView{collection: c, nativeRead: read, nativeLease: lease}, nil
+		v := &CollectionReadView{collection: c, nativeRead: read}
+		if useVal {
+			v.nativeLeaseVal = leaseVal
+			v.nativeLease = &v.nativeLeaseVal
+		} else {
+			v.nativeLease = leasePtr
+		}
+		return v, nil
 	}
+}
+
+func admitNativeResizableValueOrPointer(alloc backenddb.NativeSemanticAllocator, charge uint64) (memtable.COWExternalLease, *memtable.COWExternalLease, bool, error) {
+	if alloc == nil {
+		return memtable.COWExternalLease{}, nil, false, backenddb.ErrNativeSemanticUnsupported
+	}
+	if resAlloc, ok := alloc.(nativeExternalResizableValueAllocator); ok {
+		v, err := resAlloc.AcquireExternalResizableValue(charge)
+		if err != nil {
+			return memtable.COWExternalLease{}, nil, false, err
+		}
+		return v, nil, true, nil
+	}
+	p, err := alloc.AdmitNativeBytes(charge)
+	if err != nil {
+		return memtable.COWExternalLease{}, nil, false, err
+	}
+	return memtable.COWExternalLease{}, p, false, nil
 }
 
 var collectionReadViewPool = sync.Pool{
@@ -1185,11 +1211,19 @@ func (c *Collection) openNativeReadViewFromCapture(capture backenddb.NativeSeman
 	if err != nil {
 		return nil, err
 	}
-	lease, err := capture.NativeAllocator().AdmitNativeBytes(memtable.COWAllocationCharge(uint64(unsafe.Sizeof(CollectionReadView{}))))
+	charge := memtable.COWAllocationCharge(uint64(unsafe.Sizeof(CollectionReadView{})))
+	leaseVal, leasePtr, useVal, err := admitNativeResizableValueOrPointer(capture.NativeAllocator(), charge)
 	if err != nil {
 		return nil, joinErrors(err, read.releasePooled())
 	}
-	return &CollectionReadView{collection: c, nativeRead: read, nativeLease: lease}, nil
+	v := &CollectionReadView{collection: c, nativeRead: read}
+	if useVal {
+		v.nativeLeaseVal = leaseVal
+		v.nativeLease = &v.nativeLeaseVal
+	} else {
+		v.nativeLease = leasePtr
+	}
+	return v, nil
 }
 
 // openNativeReadViewFromCapturePooled opens a single-owner pooled
@@ -1204,12 +1238,19 @@ func (c *Collection) openNativeReadViewFromCapturePooled(capture backenddb.Nativ
 	if err != nil {
 		return nil, err
 	}
-	lease, err := capture.NativeAllocator().AdmitNativeBytes(memtable.COWAllocationCharge(uint64(unsafe.Sizeof(CollectionReadView{}))))
+	charge := memtable.COWAllocationCharge(uint64(unsafe.Sizeof(CollectionReadView{})))
+	leaseVal, leasePtr, useVal, err := admitNativeResizableValueOrPointer(capture.NativeAllocator(), charge)
 	if err != nil {
 		return nil, joinErrors(err, read.releasePooled())
 	}
 	v := collectionReadViewPool.Get().(*CollectionReadView)
-	*v = CollectionReadView{collection: c, nativeRead: read, nativeLease: lease, pooled: true}
+	*v = CollectionReadView{collection: c, nativeRead: read, pooled: true}
+	if useVal {
+		v.nativeLeaseVal = leaseVal
+		v.nativeLease = &v.nativeLeaseVal
+	} else {
+		v.nativeLease = leasePtr
+	}
 	return v, nil
 }
 

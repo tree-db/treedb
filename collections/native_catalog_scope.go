@@ -16,6 +16,7 @@ type nativeCatalogScope struct {
 	capture               backenddb.NativeSemanticCapture
 	engine, privateEngine *nativeEngineVersion
 	collection            *nativeCollectionState
+	leaseVal              memtable.COWExternalLease
 	lease                 *memtable.COWExternalLease
 	failure               error
 }
@@ -40,12 +41,47 @@ func (m *NativeJSONManager) captureNativeCatalog(name string, charge uint64) (ba
 	return capture, lease, nil
 }
 
+// captureNativeCatalogValue preserves the exact ordering of captureNativeCatalog
+// while acquiring an embedded value lease when the allocator supports
+// nativeExternalValueAllocator (falling back to AdmitNativeBytes otherwise).
+func (m *NativeJSONManager) captureNativeCatalogValue(name string, charge uint64) (backenddb.NativeSemanticCapture, memtable.COWExternalLease, *memtable.COWExternalLease, bool, error) {
+	if err := ValidateCollectionName(name); err != nil {
+		return nil, memtable.COWExternalLease{}, nil, false, err
+	}
+	if m == nil || m.db == nil {
+		return nil, memtable.COWExternalLease{}, nil, false, backenddb.ErrClosed
+	}
+	capture, err := m.db.CaptureNativeSemanticState()
+	if err != nil {
+		return nil, memtable.COWExternalLease{}, nil, false, err
+	}
+	alloc := capture.NativeAllocator()
+	if valAlloc, ok := alloc.(nativeExternalValueAllocator); ok {
+		leaseVal, err := valAlloc.AcquireExternalValue(charge)
+		if err != nil {
+			return nil, memtable.COWExternalLease{}, nil, false, joinErrors(err, capture.Close())
+		}
+		return capture, leaseVal, nil, true, nil
+	}
+	leasePtr, err := alloc.AdmitNativeBytes(charge)
+	if err != nil {
+		return nil, memtable.COWExternalLease{}, nil, false, joinErrors(err, capture.Close())
+	}
+	return capture, memtable.COWExternalLease{}, leasePtr, false, nil
+}
+
 func (m *NativeJSONManager) captureCatalog(name string) (result *nativeCatalogScope, resultErr error) {
-	capture, lease, err := m.captureNativeCatalog(name, memtable.COWAllocationCharge(uint64(unsafe.Sizeof(nativeCatalogScope{}))))
+	capture, leaseVal, leasePtr, useVal, err := m.captureNativeCatalogValue(name, memtable.COWAllocationCharge(uint64(unsafe.Sizeof(nativeCatalogScope{}))))
 	if err != nil {
 		return nil, err
 	}
-	scope := &nativeCatalogScope{capture: capture, lease: lease}
+	scope := &nativeCatalogScope{capture: capture}
+	if useVal {
+		scope.leaseVal = leaseVal
+		scope.lease = &scope.leaseVal
+	} else {
+		scope.lease = leasePtr
+	}
 	defer func() {
 		if resultErr != nil {
 			resultErr = joinErrors(resultErr, scope.Close())

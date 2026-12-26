@@ -206,7 +206,7 @@ func (b *COWBudget) inFlightFitsLocked(n uint64) bool {
 		if ok && cowFits(b.limits.MaxInFlightBytes, used, n) {
 			return true
 		}
-		if b.drainFastShardsLocked() {
+		if b.drainFastShardsForNeedLocked(cowDrainNeed(b.limits.MaxInFlightBytes, used, ok, n)) {
 			continue
 		}
 		if !b.reclaimIdleScratchLocked() {

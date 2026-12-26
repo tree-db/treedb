@@ -177,6 +177,7 @@ type documentRowLocatorCandidate struct {
 type CollectionReadView struct {
 	nativeRead      *NativeJSONRead
 	nativeLease     *memtable.COWExternalLease
+	nativeLeaseVal  memtable.COWExternalLease
 	collection      *Collection
 	snapshot        *backenddb.Snapshot
 	catalog         *collectionCatalog

@@ -104,9 +104,11 @@ type NativeJSONTxn struct {
 	structuredBSONUpdate       bool
 	pooled                     bool
 	multiBacking               *nativeJSONMultiBacking
+	txnLeaseVal                memtable.COWExternalLease
 	lease                      *memtable.COWExternalLease
 	stageLeases                []*memtable.COWExternalLease
 	singleStageLease           [1]*memtable.COWExternalLease
+	stageLeaseVals             [nativeJSONMultiPoolMaxCount]memtable.COWExternalLease
 	logicalGroup               nativeJSONLogicalGroup
 	preparedPub                backenddb.NativePreparedPublication
 	beforeDurableWait          func()
@@ -259,7 +261,7 @@ func (m *NativeJSONManager) beginOnce(name string, additional []string, prepared
 			charge += memtable.COWAllocationCharge(n)
 		}
 	}
-	lease, err := core.NativeAllocator().AdmitNativeBytes(charge)
+	leaseVal, leasePtr, useVal, err := admitNativeResizableValueOrPointer(core.NativeAllocator(), charge)
 	if err != nil {
 		return nil, joinErrors(err, releaseNativeConditionalCore(core))
 	}
@@ -269,11 +271,16 @@ func (m *NativeJSONManager) beginOnce(name string, additional []string, prepared
 		t.db = m.db
 		t.core = core
 		t.count = count
-		t.lease = lease
 		t.charge = charge
 		t.pooled = true
 	} else {
-		t = &NativeJSONTxn{db: m.db, core: core, count: count, lease: lease, charge: charge}
+		t = &NativeJSONTxn{db: m.db, core: core, count: count, charge: charge}
+	}
+	if useVal {
+		t.txnLeaseVal = leaseVal
+		t.lease = &t.txnLeaseVal
+	} else {
+		t.lease = leasePtr
 	}
 	if count == 1 {
 		t.bindings = t.singleBinding[:1]
@@ -2174,15 +2181,15 @@ func (t *NativeJSONTxn) releaseStageBuffersBeforeDurableWait() {
 		docCountInvalidate := g.docCountInvalidate
 		validation := g.validationLease
 		probeLease := g.probe.detachScratch()
+		if probeLease != nil {
+			probeLease.Close()
+		}
 		*g = nativeJSONTxnBinding{
 			docCountDelta:      docCountDelta,
 			docCountInvalidate: docCountInvalidate,
 		}
 		if validation != nil {
 			validation.Close()
-		}
-		if probeLease != nil {
-			probeLease.Close()
 		}
 		if i < len(t.stageLeases) && t.stageLeases[i] != nil {
 			lease := t.stageLeases[i]
@@ -2196,8 +2203,11 @@ func (t *NativeJSONTxn) closeLocked() (error, []*memtable.COWExternalLease, *mem
 	var err error
 	for i := range t.bindings {
 		typed := t.bindings[i].typed
-		lease := t.bindings[i].probe.detachScratch()
 		validation := t.bindings[i].validationLease
+		probeLease := t.bindings[i].probe.detachScratch()
+		if probeLease != nil {
+			probeLease.Close()
+		}
 		// Plans and probes may borrow typed row IDs; detach the complete binding
 		// before a cancelled delta's original vector receipt can refund.
 		t.bindings[i] = nativeJSONTxnBinding{}
@@ -2206,9 +2216,6 @@ func (t *NativeJSONTxn) closeLocked() (error, []*memtable.COWExternalLease, *mem
 		done.Complete()
 		if validation != nil {
 			validation.Close()
-		}
-		if lease != nil {
-			lease.Close()
 		}
 	}
 	t.bindings = nil

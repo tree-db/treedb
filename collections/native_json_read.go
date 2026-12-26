@@ -32,11 +32,13 @@ type NativeJSONRead struct {
 	engine                     *nativeEngineVersion
 	privateEngine              *nativeEngineVersion
 	scratch                    *nativeDomainReadScratch
+	scratchLeaseVal            memtable.COWExternalLease
 	scratchLease               *memtable.COWExternalLease
 	templateCache              map[uint64]*templateV1Template
 	templateCacheLease         *memtable.COWExternalLease
 	templateCacheBytes         uint64
 	templateCacheRetainedBytes uint64
+	leaseVal                   memtable.COWExternalLease
 	lease                      *memtable.COWExternalLease
 	failure                    error
 	oneShot                    bool
@@ -71,11 +73,11 @@ func (m *NativeJSONManager) Capture(name string) (result *NativeJSONRead, result
 	for _, bytes := range valuelog.COWInspectionMetadataAllocationSizes() {
 		charge += memtable.COWAllocationCharge(bytes)
 	}
-	capture, lease, err := m.captureNativeCatalog(name, charge)
+	capture, leaseVal, leasePtr, useVal, err := m.captureNativeCatalogValue(name, charge)
 	if err != nil {
 		return nil, err
 	}
-	return m.newReadFromCapture(capture, lease, false, false, name)
+	return m.newReadFromCapture(capture, leaseVal, leasePtr, useVal, false, false, name)
 }
 
 // captureFromSharedCapture derives a per-collection NativeJSONRead from an
@@ -105,20 +107,38 @@ func (m *NativeJSONManager) captureFromSharedCaptureWithPool(capture backenddb.N
 	for _, bytes := range valuelog.COWInspectionMetadataAllocationSizes() {
 		charge += memtable.COWAllocationCharge(bytes)
 	}
-	lease, err := capture.NativeAllocator().AdmitNativeBytes(charge)
+	alloc := capture.NativeAllocator()
+	var (
+		leaseVal memtable.COWExternalLease
+		leasePtr *memtable.COWExternalLease
+		useVal   bool
+		err      error
+	)
+	if valAlloc, ok := alloc.(nativeExternalValueAllocator); ok {
+		leaseVal, err = valAlloc.AcquireExternalValue(charge)
+		useVal = true
+	} else {
+		leasePtr, err = alloc.AdmitNativeBytes(charge)
+	}
 	if err != nil {
 		return nil, err
 	}
-	return m.newReadFromCapture(capture, lease, true, pooled, name)
+	return m.newReadFromCapture(capture, leaseVal, leasePtr, useVal, true, pooled, name)
 }
 
-func (m *NativeJSONManager) newReadFromCapture(capture backenddb.NativeSemanticCapture, lease *memtable.COWExternalLease, borrowedCapture, pooled bool, name string) (result *NativeJSONRead, resultErr error) {
+func (m *NativeJSONManager) newReadFromCapture(capture backenddb.NativeSemanticCapture, leaseVal memtable.COWExternalLease, leasePtr *memtable.COWExternalLease, useVal, borrowedCapture, pooled bool, name string) (result *NativeJSONRead, resultErr error) {
 	var r *NativeJSONRead
 	if pooled {
 		r = nativeJSONReadPool.Get().(*NativeJSONRead)
-		*r = NativeJSONRead{capture: capture, borrowedCapture: borrowedCapture, lease: lease, database: m.db, pooled: true}
+		*r = NativeJSONRead{capture: capture, borrowedCapture: borrowedCapture, database: m.db, pooled: true}
 	} else {
-		r = &NativeJSONRead{capture: capture, borrowedCapture: borrowedCapture, lease: lease, database: m.db}
+		r = &NativeJSONRead{capture: capture, borrowedCapture: borrowedCapture, database: m.db}
+	}
+	if useVal {
+		r.leaseVal = leaseVal
+		r.lease = &r.leaseVal
+	} else {
+		r.lease = leasePtr
 	}
 	defer func() {
 		if resultErr != nil {
@@ -370,13 +390,9 @@ func (m *NativeJSONManager) getIntoCapture(collection string, id, dst []byte) (v
 	}
 	var col *nativeCollectionState
 	var privateEngine *nativeEngineVersion
-	var scratchLease *memtable.COWExternalLease
 	defer func() {
 		col = nil
 		resultErr = joinErrors(resultErr, closeNativeCatalog(capture, privateEngine))
-		if scratchLease != nil {
-			scratchLease.Close()
-		}
 	}()
 	_, col, privateEngine, err = resolveNativeCatalog(capture, collection)
 	if err != nil {
@@ -408,7 +424,9 @@ func (m *NativeJSONManager) getIntoCapture(collection string, id, dst []byte) (v
 			}
 			r := NativeJSONRead{meta: *meta, database: m.db, capture: capture, collection: col, oneShot: true}
 			out, err := r.reconstructPendingTyped(row, residual)
-			scratchLease = r.detachScratch()
+			if l := r.detachScratch(); l != nil {
+				l.Close()
+			}
 			r = NativeJSONRead{}
 			if err != nil {
 				return nil, format, err
@@ -458,19 +476,25 @@ func (m *NativeJSONManager) getIntoCapture(collection string, id, dst []byte) (v
 			r := NativeJSONRead{meta: *meta, database: m.db, capture: capture, collection: col, domain: domain, oneShot: true}
 			scratch, scratchErr := r.physicalScratch()
 			if scratchErr != nil {
-				scratchLease = r.detachScratch()
+				if l := r.detachScratch(); l != nil {
+					l.Close()
+				}
 				r = NativeJSONRead{}
 				return nil, format, scratchErr
 			}
 			entry, err = domain.baseEntry(id, scratch, r.readLeaf)
 			if err != nil {
-				scratchLease = r.detachScratch()
+				if l := r.detachScratch(); l != nil {
+					l.Close()
+				}
 				r = NativeJSONRead{}
 				return nil, format, err
 			}
 			out, matErr := r.materializeEntryLocked(id, entry, false, nil, reconstruct)
 			entry = node.LeafEntry{}
-			scratchLease = r.detachScratch()
+			if l := r.detachScratch(); l != nil {
+				l.Close()
+			}
 			r = NativeJSONRead{}
 			if matErr != nil {
 				return nil, format, matErr
@@ -497,7 +521,9 @@ func (m *NativeJSONManager) getIntoCapture(collection string, id, dst []byte) (v
 		} else {
 			r := NativeJSONRead{meta: *meta, database: m.db, capture: capture, collection: col, oneShot: true}
 			val, err = r.readValue(entry.ValuePtr, nil)
-			scratchLease = r.detachScratch()
+			if l := r.detachScratch(); l != nil {
+				l.Close()
+			}
 			r = NativeJSONRead{}
 		}
 		if err != nil {
@@ -506,7 +532,9 @@ func (m *NativeJSONManager) getIntoCapture(collection string, id, dst []byte) (v
 		if reconstruct {
 			r := NativeJSONRead{meta: *meta, database: m.db, capture: capture, collection: col, oneShot: true}
 			val, err = r.reconstructColumnDocument(id, val)
-			scratchLease = r.detachScratch()
+			if l := r.detachScratch(); l != nil {
+				l.Close()
+			}
 			r = NativeJSONRead{}
 			if err != nil {
 				return nil, format, err
@@ -521,7 +549,9 @@ func (m *NativeJSONManager) getIntoCapture(collection string, id, dst []byte) (v
 		r := NativeJSONRead{meta: *meta, database: m.db, capture: capture, collection: col, oneShot: true}
 		val, err := r.reconstructColumnDocument(id, entry.Value)
 		entry = node.LeafEntry{}
-		scratchLease = r.detachScratch()
+		if l := r.detachScratch(); l != nil {
+			l.Close()
+		}
 		r = NativeJSONRead{}
 		if err != nil {
 			return nil, format, err
@@ -623,9 +653,22 @@ var nativeDomainReadScratchPool = sync.Pool{
 // this independent receipt. No page storage is needed for a logical-source hit.
 func (r *NativeJSONRead) physicalScratch() (*nativeDomainReadScratch, error) {
 	if r.scratch == nil {
-		lease, err := r.capture.NativeAllocator().AdmitNativeBytes(memtable.COWAllocationCharge(uint64(unsafe.Sizeof(nativeDomainReadScratch{}))))
-		if err != nil {
-			return nil, err
+		charge := memtable.COWAllocationCharge(uint64(unsafe.Sizeof(nativeDomainReadScratch{})))
+		alloc := r.capture.NativeAllocator()
+		var lease *memtable.COWExternalLease
+		if valAlloc, ok := alloc.(nativeExternalValueAllocator); ok {
+			v, err := valAlloc.AcquireExternalValue(charge)
+			if err != nil {
+				return nil, err
+			}
+			r.scratchLeaseVal = v
+			lease = &r.scratchLeaseVal
+		} else {
+			p, err := alloc.AdmitNativeBytes(charge)
+			if err != nil {
+				return nil, err
+			}
+			lease = p
 		}
 		r.scratch = nativeDomainReadScratchPool.Get().(*nativeDomainReadScratch)
 		r.scratchLease = lease

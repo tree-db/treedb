@@ -4611,7 +4611,7 @@ func materializeNativeQueryColValue(r *queryRows, colIdx int, v query.Value) (qu
 	if v.Kind == query.KindMissing {
 		return query.NullValue(), nil
 	}
-	return v, nil
+	return cloneTxSelectValueOwned(v), nil
 }
 
 func dmlImplicitAlias(table string) string {

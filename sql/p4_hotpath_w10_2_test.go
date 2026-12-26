@@ -5,6 +5,7 @@ import (
 	"context"
 	stdsql "database/sql"
 	"fmt"
+	"reflect"
 	"runtime"
 	"slices"
 	"sync"
@@ -824,6 +825,241 @@ func TestW10_2_StagedTemplateJSONConnReuseAndSavepointDeepCopy(t *testing.T) {
 	}
 	if err := txP.Commit(); err != nil {
 		t.Fatalf("Commit part tx: %v", err)
+	}
+}
+
+func TestW10_2_DirectPKPointSelectIDPoolNoAliasingOnInsertSelect(t *testing.T) {
+	ctx := context.Background()
+	db, mgr, cleanup := w10_2_openDB(t)
+	defer cleanup()
+
+	if _, err := db.ExecContext(ctx, `CREATE TABLE w10_2_idpool_src (id BIGINT PRIMARY KEY, balance BIGINT NOT NULL)`); err != nil {
+		t.Fatalf("CREATE src: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `CREATE TABLE w10_2_idpool_dst (id BIGSERIAL PRIMARY KEY, src_id TEXT NOT NULL, balance BIGINT NOT NULL)`); err != nil {
+		t.Fatalf("CREATE dst: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `CREATE TABLE w10_2_idpool_dst_only (id BIGSERIAL PRIMARY KEY, src_id TEXT NOT NULL)`); err != nil {
+		t.Fatalf("CREATE dst_only: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO w10_2_idpool_src (id, balance) VALUES (1, 100), (2, 200)`); err != nil {
+		t.Fatalf("seed src: %v", err)
+	}
+
+	var wantID1, wantID2 string
+	if err := db.QueryRowContext(ctx, `SELECT _id FROM w10_2_idpool_src WHERE id = 1`).Scan(&wantID1); err != nil {
+		t.Fatalf("read wantID1: %v", err)
+	}
+	if err := db.QueryRowContext(ctx, `SELECT _id FROM w10_2_idpool_src WHERE id = 2`).Scan(&wantID2); err != nil {
+		t.Fatalf("read wantID2: %v", err)
+	}
+	if wantID1 == "" || wantID2 == "" || wantID1 == wantID2 {
+		t.Fatalf("unexpected source _ids: id1=%q id2=%q", wantID1, wantID2)
+	}
+
+	// 1. White-box pool aliasing check: Values[i].Bytes for _id must NOT alias
+	// pooled txPointSelectResult.idBuf across release + reuse by another PK lookup.
+	col, err := mgr.OpenCollection("w10_2_idpool_src")
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+	mvccTx, err := mgr.BeginTransaction(collections.TransactionOptions{Isolation: collections.IsolationReadCommitted})
+	if err != nil {
+		t.Fatalf("BeginTransaction: %v", err)
+	}
+	defer func() { _ = mvccTx.Abort() }()
+
+	for _, sqlStr := range []string{
+		`SELECT _id, balance FROM w10_2_idpool_src WHERE id = $1`,
+		`SELECT _id FROM w10_2_idpool_src WHERE id = $1`,
+	} {
+		parsed, err := Parse(sqlStr)
+		if err != nil {
+			t.Fatalf("Parse(%s): %v", sqlStr, err)
+		}
+		sel := parsed.(*SelectStmt)
+		_, res1, rel1, err := executeSelectInTxWithPool(ctx, col, mgr, mvccTx, nil, sel, []ParamValue{{Val: query.Int64Value(1)}}, query.QueryOptions{}, true)
+		if err != nil || len(res1.Rows) != 1 {
+			t.Fatalf("%s id=1: err=%v rows=%d", sqlStr, err, len(res1.Rows))
+		}
+		idVal1 := res1.Rows[0].Values[0]
+		if string(idVal1.Bytes) != wantID1 {
+			t.Fatalf("%s id=1 got %q, want %q", sqlStr, string(idVal1.Bytes), wantID1)
+		}
+		if len(idVal1.Bytes) > 0 && len(res1.Rows[0].ID) > 0 && &idVal1.Bytes[0] == &res1.Rows[0].ID[0] {
+			t.Fatalf("%s: Values[0].Bytes aliased pooled Row.ID buffer", sqlStr)
+		}
+		if rel1 != nil {
+			rel1()
+		}
+		// Immediately execute pooled lookup for id=2 so txPointSelectResultPool
+		// reuses the same pooled struct and overwrites pr.idBuf.
+		_, res2, rel2, err := executeSelectInTxWithPool(ctx, col, mgr, mvccTx, nil, sel, []ParamValue{{Val: query.Int64Value(2)}}, query.QueryOptions{}, true)
+		if err != nil || len(res2.Rows) != 1 {
+			t.Fatalf("%s id=2: err=%v rows=%d", sqlStr, err, len(res2.Rows))
+		}
+		if rel2 != nil {
+			rel2()
+		}
+		if string(idVal1.Bytes) != wantID1 {
+			t.Fatalf("%s: id=1 Value bytes corrupted after pool reuse: got %q, want %q", sqlStr, string(idVal1.Bytes), wantID1)
+		}
+	}
+
+	// 2. Belt-and-suspenders check on materializeNativeQueryColValue cloning slice-backed values.
+	backing := []byte("original-id-bytes")
+	clonedV, err := materializeNativeQueryColValue(&queryRows{docColIdx: -1}, 0, query.Value{Kind: query.KindString, Bytes: backing})
+	if err != nil {
+		t.Fatalf("materializeNativeQueryColValue: %v", err)
+	}
+	copy(backing, "OVERWRITTEN-BYTES")
+	if string(clonedV.Bytes) != "original-id-bytes" {
+		t.Fatalf("materializeNativeQueryColValue aliased input bytes: got %q", string(clonedV.Bytes))
+	}
+
+	// 3. End-to-end SQL tx: INSERT INTO dst SELECT _id, ... FROM src WHERE id = $1
+	// followed by pooled point SELECTs for id = 2 in the same transaction.
+	tx, err := db.BeginTx(ctx, &stdsql.TxOptions{Isolation: stdsql.LevelReadCommitted})
+	if err != nil {
+		t.Fatalf("BeginTx: %v", err)
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO w10_2_idpool_dst (src_id, balance) SELECT _id, balance FROM w10_2_idpool_src WHERE id = $1`, int64(1)); err != nil {
+		_ = tx.Rollback()
+		t.Fatalf("INSERT SELECT _id, balance: %v", err)
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO w10_2_idpool_dst_only (src_id) SELECT _id FROM w10_2_idpool_src WHERE id = $1`, int64(1)); err != nil {
+		_ = tx.Rollback()
+		t.Fatalf("INSERT SELECT _id: %v", err)
+	}
+	// Hammer pooled point SELECTs for id=2 to overwrite recycled txPointSelectResult.idBuf.
+	for i := 0; i < 8; i++ {
+		var b int64
+		if err := tx.QueryRowContext(ctx, `SELECT balance FROM w10_2_idpool_src WHERE id = 2`).Scan(&b); err != nil || b != 200 {
+			_ = tx.Rollback()
+			t.Fatalf("pooled SELECT id=2: (%d, %v)", b, err)
+		}
+	}
+	var gotSrcID string
+	var gotBal int64
+	if err := tx.QueryRowContext(ctx, `SELECT src_id, balance FROM w10_2_idpool_dst WHERE id = 1`).Scan(&gotSrcID, &gotBal); err != nil {
+		_ = tx.Rollback()
+		t.Fatalf("RYOW dst scan: %v", err)
+	}
+	if gotSrcID != wantID1 || gotBal != 100 {
+		_ = tx.Rollback()
+		t.Fatalf("RYOW dst got (%q, %d), want (%q, 100)", gotSrcID, gotBal, wantID1)
+	}
+	var gotOnlyID string
+	if err := tx.QueryRowContext(ctx, `SELECT src_id FROM w10_2_idpool_dst_only WHERE id = 1`).Scan(&gotOnlyID); err != nil {
+		_ = tx.Rollback()
+		t.Fatalf("RYOW dst_only scan: %v", err)
+	}
+	if gotOnlyID != wantID1 {
+		_ = tx.Rollback()
+		t.Fatalf("RYOW dst_only got %q, want %q", gotOnlyID, wantID1)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatalf("Commit: %v", err)
+	}
+	if err := db.QueryRowContext(ctx, `SELECT src_id, balance FROM w10_2_idpool_dst WHERE id = 1`).Scan(&gotSrcID, &gotBal); err != nil || gotSrcID != wantID1 || gotBal != 100 {
+		t.Fatalf("post-commit dst = (%q, %d, %v), want (%q, 100, nil)", gotSrcID, gotBal, err, wantID1)
+	}
+}
+
+func TestW10_2_StagedTemplateJSONOversizedGrowThenShrinkDropsMap(t *testing.T) {
+	ctx := context.Background()
+	db, mgr, cleanup := w10_2_openDB(t)
+	defer cleanup()
+
+	connector := NewConnector(mgr)
+	rawConn, err := connector.Connect(ctx)
+	if err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	sc := rawConn.(*sqlConn)
+	defer func() { _ = sc.Close() }()
+
+	// Case A: Insert 200 rows via sqlConn, delete 195 before reset (final len=5 <= 64).
+	// Peak oversized growth must still cause resetStagedTemplateJSON to drop the map!
+	for i := 0; i < 200; i++ {
+		sc.setStagedTemplateJSON("shrink_tbl", []byte(fmt.Sprintf("k%04d", i)), []byte(fmt.Sprintf(`{"id":%d}`, i)))
+	}
+	if !sc.stagedTemplateJSONOversized {
+		t.Fatalf("expected stagedTemplateJSONOversized=true after 200 staged entries")
+	}
+	for i := 5; i < 200; i++ {
+		deleteStagedTemplateJSON(sc.stagedTemplateJSON, "shrink_tbl", []byte(fmt.Sprintf("k%04d", i)))
+	}
+	if gotLen := len(sc.stagedTemplateJSON["shrink_tbl"]); gotLen != 5 {
+		t.Fatalf("len after 195 deletes = %d, want 5", gotLen)
+	}
+	sc.resetStagedTemplateJSON()
+	if sc.stagedTemplateJSONReuse != nil {
+		t.Fatalf("expected stagedTemplateJSONReuse == nil after peak oversized tx shrunk to 5 entries")
+	}
+	if sc.stagedTemplateJSONOversized {
+		t.Fatalf("expected stagedTemplateJSONOversized reset to false")
+	}
+
+	// Subsequent small tx cleanly re-establishes reuse.
+	sc.setStagedTemplateJSON("shrink_tbl", []byte("k0001"), []byte(`{"id":1}`))
+	sc.resetStagedTemplateJSON()
+	if sc.stagedTemplateJSONReuse == nil {
+		t.Fatalf("expected stagedTemplateJSONReuse restored after small tx")
+	}
+
+	// Case B: External mutator (e.g. setStagedTemplateJSONBatch / stagedSlab.set) grows
+	// an inner map to 200 entries, then deleteStagedTemplateJSON shrinks it below 64 ->
+	// deleteStagedTemplateJSON must replace the oversized map backing with a compact copy.
+	var extMap map[string]map[string][]byte
+	extIDs := make([][]byte, 200)
+	extRaws := make([][]byte, 200)
+	for i := 0; i < 200; i++ {
+		extIDs[i] = []byte(fmt.Sprintf("e%04d", i))
+		extRaws[i] = []byte(fmt.Sprintf(`{"id":%d}`, i))
+	}
+	setStagedTemplateJSONBatch(&extMap, "ext_tbl", extIDs, extRaws)
+	origPtr := reflect.ValueOf(extMap["ext_tbl"]).Pointer()
+	for i := 5; i < 200; i++ {
+		deleteStagedTemplateJSON(extMap, "ext_tbl", extIDs[i])
+	}
+	if gotLen := len(extMap["ext_tbl"]); gotLen != 5 {
+		t.Fatalf("extMap len = %d, want 5", gotLen)
+	}
+	afterPtr := reflect.ValueOf(extMap["ext_tbl"]).Pointer()
+	if afterPtr == origPtr {
+		t.Fatalf("deleteStagedTemplateJSON retained oversized map backing after shrinking 200 -> 5")
+	}
+	for i := 0; i < 5; i++ {
+		if raw, ok := lookupStagedTemplateJSON(extMap, "ext_tbl", extIDs[i]); !ok || string(raw) != string(extRaws[i]) {
+			t.Fatalf("surviving entry %d corrupted: got (%q, %v)", i, raw, ok)
+		}
+	}
+
+	// Case C: End-to-end SQL tx inserting 200 rows then deleting 195 before commit.
+	if _, err := db.ExecContext(ctx, `CREATE TABLE w10_2_grow_shrink (id BIGINT PRIMARY KEY, val TEXT)`); err != nil {
+		t.Fatalf("CREATE TABLE grow_shrink: %v", err)
+	}
+	tx, err := db.BeginTx(ctx, &stdsql.TxOptions{Isolation: stdsql.LevelReadCommitted})
+	if err != nil {
+		t.Fatalf("BeginTx: %v", err)
+	}
+	for i := 1; i <= 200; i++ {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO w10_2_grow_shrink (id, val) VALUES ($1, $2)`, int64(i), fmt.Sprintf("v%d", i)); err != nil {
+			_ = tx.Rollback()
+			t.Fatalf("INSERT %d: %v", i, err)
+		}
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM w10_2_grow_shrink WHERE id > 5`); err != nil {
+		_ = tx.Rollback()
+		t.Fatalf("DELETE > 5: %v", err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatalf("Commit: %v", err)
+	}
+	var cnt int64
+	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM w10_2_grow_shrink`).Scan(&cnt); err != nil || cnt != 5 {
+		t.Fatalf("post-commit count = (%d, %v), want (5, nil)", cnt, err)
 	}
 }
 

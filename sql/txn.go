@@ -993,6 +993,7 @@ func (c *sqlConn) clearActiveTxState(tx *collections.Transaction) {
 			// clearActiveTx(tx), so detach without clearing maps or reusing the slab.
 			c.stagedTemplateJSON = nil
 			c.stagedTemplateJSONSlab = nil
+			c.stagedTemplateJSONOversized = false
 		} else {
 			c.resetStagedTemplateJSON()
 		}
@@ -1433,23 +1434,32 @@ const (
 )
 
 // resetStagedTemplateJSON clears active transaction staged JSON state and
-// retains the outer map, bounded inner maps (len <= 64), and small byte slab
-// (cap <= 16 KiB) on sqlConn for zero-alloc reuse across subsequent transactions.
+// retains the outer map, bounded inner maps (peak len <= 64), and small byte
+// slab (cap <= 16 KiB) on sqlConn for zero-alloc reuse across subsequent
+// transactions. If peak map growth exceeded the retention bounds during the
+// transaction, the maps are dropped instead of retained.
 func (c *sqlConn) resetStagedTemplateJSON() {
 	if c == nil {
 		return
 	}
 	m := c.stagedTemplateJSON
+	oversized := c.stagedTemplateJSONOversized
 	c.stagedTemplateJSON = nil
+	c.stagedTemplateJSONOversized = false
 	if cap(c.stagedTemplateJSONSlab) > connStagedJSONMaxSlabCap {
 		c.stagedTemplateJSONSlab = nil
 	} else if len(c.stagedTemplateJSONSlab) > 0 {
 		c.stagedTemplateJSONSlab = c.stagedTemplateJSONSlab[:0]
 	}
+	if oversized {
+		c.stagedTemplateJSONReuse = nil
+		return
+	}
 	if m == nil {
 		return
 	}
 	if len(m) > connStagedJSONMaxRetainedTables {
+		c.stagedTemplateJSONReuse = nil
 		return
 	}
 	for tbl, inner := range m {
@@ -1518,11 +1528,14 @@ func (c *sqlConn) setStagedTemplateJSON(table string, id, rawJSON []byte) {
 	}
 	if len(rawJSON) == 0 {
 		tbl[key] = nil
-		return
+	} else {
+		vbuf := c.allocStagedTemplateJSONBytes(len(rawJSON))
+		copy(vbuf, rawJSON)
+		tbl[key] = vbuf
 	}
-	vbuf := c.allocStagedTemplateJSONBytes(len(rawJSON))
-	copy(vbuf, rawJSON)
-	tbl[key] = vbuf
+	if len(c.stagedTemplateJSON) > connStagedJSONMaxRetainedTables || len(tbl) > connStagedJSONMaxRetainedTableLen {
+		c.stagedTemplateJSONOversized = true
+	}
 }
 
 func (c *sqlConn) setStagedTemplateJSONBatch(table string, ids, rawJSONs [][]byte) {
@@ -1546,6 +1559,7 @@ func (c *sqlConn) setStagedTemplateJSONBatch(table string, ids, rawJSONs [][]byt
 		}
 		return
 	}
+	c.stagedTemplateJSONOversized = true
 	setStagedTemplateJSONBatch(&c.stagedTemplateJSON, table, ids, rawJSONs)
 }
 
@@ -1668,7 +1682,19 @@ func deleteStagedTemplateJSON(m map[string]map[string][]byte, table string, id [
 		return
 	}
 	if tbl := m[table]; tbl != nil {
+		prevLen := len(tbl)
 		delete(tbl, string(id))
+		// If an oversized inner map (potentially grown via external mutators
+		// like stagedSlab.set) shrinks back to the retention threshold, replace
+		// its large bucket array with a compact copy so resetStagedTemplateJSON
+		// never retains oversized Go map backing storage across transactions.
+		if prevLen > connStagedJSONMaxRetainedTableLen && len(tbl) <= connStagedJSONMaxRetainedTableLen {
+			compact := make(map[string][]byte, len(tbl))
+			for k, v := range tbl {
+				compact[k] = v
+			}
+			m[table] = compact
+		}
 	}
 }
 
@@ -2628,6 +2654,9 @@ func (c *sqlConn) execInsertReturningInTx(
 					}
 					return nil
 				}
+				if len(ids) > connStagedJSONMaxRetainedTableLen {
+					c.stagedTemplateJSONOversized = true
+				}
 				stagedBytes := 0
 				for i := 0; i < len(ids) && i < len(rawJSONs); i++ {
 					if sz := len(rawJSONs[i]); sz > 0 && sz <= stagedTemplateJSONDirectMinBytes && stagedBytes <= stagedTemplateJSONChunkMaxBytes {
@@ -2717,6 +2746,9 @@ func (c *sqlConn) execInsertReturningInTx(
 	}
 	var docStagedSlab stagedTemplateJSONSlab
 	if format == collections.DocumentFormatTemplateV1 && len(rawJSONs) > 0 {
+		if len(ids) > connStagedJSONMaxRetainedTableLen {
+			c.stagedTemplateJSONOversized = true
+		}
 		stagedBytes := 0
 		for i := 0; i < len(ids) && i < len(rawJSONs); i++ {
 			if sz := len(rawJSONs[i]); sz > 0 && sz <= stagedTemplateJSONDirectMinBytes && stagedBytes <= stagedTemplateJSONChunkMaxBytes {
@@ -6951,6 +6983,16 @@ func tryExecuteDirectPKPointSelectInTx(
 		}
 	}
 
+	var ownedIDValBytes []byte
+	if hasIDCol {
+		if usePooledResult {
+			ownedIDValBytes = make([]byte, len(pointID))
+			copy(ownedIDValBytes, pointID)
+		} else {
+			ownedIDValBytes = idSlice
+		}
+	}
+
 	if len(nonIDCols) > 0 {
 		var nonIDValsStack [8]query.Value
 		var nonIDVals []query.Value
@@ -7020,7 +7062,7 @@ func tryExecuteDirectPKPointSelectInTx(
 			nonIDIdx := 0
 			for i := 0; i < nSel; i++ {
 				if outIsID[i] {
-					rowVals[i] = query.Value{Kind: query.KindString, Bytes: idSlice}
+					rowVals[i] = query.Value{Kind: query.KindString, Bytes: ownedIDValBytes}
 				} else {
 					rowVals[i] = cloneTxSelectValueOwned(nonIDVals[nonIDIdx])
 					nonIDIdx++
@@ -7029,7 +7071,7 @@ func tryExecuteDirectPKPointSelectInTx(
 		}
 	} else {
 		for i := 0; i < nSel; i++ {
-			rowVals[i] = query.Value{Kind: query.KindString, Bytes: idSlice}
+			rowVals[i] = query.Value{Kind: query.KindString, Bytes: ownedIDValBytes}
 		}
 	}
 

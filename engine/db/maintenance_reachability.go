@@ -890,7 +890,7 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 				}
 			}
 			var err error
-			if collectLeafFiles && !collectLeafTotals && !valueLogProjection && !verifyAlways && n.InternalLeafLogRefsEnabled() {
+			if collectLeafFiles && !collectLeafTotals && !valueLogProjection && !verifyAlways && n.InternalLeafLogRefsEnabled() && !n.HasInternalTwigMeta() {
 				err = n.ForEachInternalLeafLogFileID(func(fileID uint32) error {
 					if streamDirect {
 						activeRootHasLeafRef = true

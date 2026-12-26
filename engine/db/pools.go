@@ -219,6 +219,7 @@ func (v OneShotReadView) GetAppendAtRoot(rootID uint64, key, dst []byte) ([]byte
 		}
 		var tr tree.Tree
 		bindings := s.reader.appendReadBindings()
+		bindings.TwigMetaCache = s.idx.twigMetaCache
 		tr.ResetAppendReadBindings(s.idx.pager, &bindings, rootID)
 		out, err = tr.GetAppend(key, dst)
 	}

@@ -451,6 +451,7 @@ type Iterator struct {
 	stackBuf            [16]CursorItem
 	leafState           combinedLeafKeyState
 	internalChildCursor node.InternalChildCursor
+	twig                *twigMergeState
 	start               []byte
 	end                 []byte
 	valid               bool
@@ -756,6 +757,7 @@ func (it *Iterator) cacheInternalRoute(ref page.ChildRef, n *node.Node) {
 }
 
 func (it *Iterator) seekRightMost() {
+	it.releaseTwigMerge()
 	it.resetStack()
 	it.resetPointerPrefetch()
 	it.prefetchArmed = false
@@ -798,6 +800,15 @@ func (it *Iterator) seekRightMost() {
 			return
 		} else if n.Type() == page.PageTypeInternal {
 			it.cacheInternalRoute(currRef, &n)
+			if n.InternalLeafLogRefsEnabled() && n.HasInternalTwigMeta() {
+				if it.skipKnownInlineOnlyOuterLeaves {
+					it.stack[len(it.stack)-1].Index = 0
+					it.stepBackward()
+					return
+				}
+				it.enterDirtyTwigReverse(nil, false)
+				return
+			}
 			childRef, err := n.GetInternalChildRef(uint16(index))
 			if err != nil {
 				it.err = err
@@ -816,6 +827,11 @@ func (it *Iterator) seekRightMost() {
 }
 
 func (it *Iterator) seek(key []byte) {
+	it.seekWithReverseStrict(key, false)
+}
+
+func (it *Iterator) seekWithReverseStrict(key []byte, reverseStrictLess bool) {
+	it.releaseTwigMerge()
 	it.resetStack()
 	it.resetPointerPrefetch()
 	it.prefetchArmed = false
@@ -901,6 +917,31 @@ func (it *Iterator) seek(key []byte) {
 			}
 
 			it.stack = append(it.stack, CursorItem{PageID: currRef.Page, Ref: currRef, Node: n, Index: index})
+
+			if n.InternalLeafLogRefsEnabled() && n.HasInternalTwigMeta() {
+				if it.skipKnownInlineOnlyOuterLeaves {
+					if it.reverse {
+						it.stack[len(it.stack)-1].Index = 0
+						it.stepBackward()
+						if !it.valid && it.err == nil {
+							it.seekExhaustedLeft = true
+						}
+					} else {
+						it.stack[len(it.stack)-1].Index = int(n.Count())
+						it.stepForward()
+					}
+					return
+				}
+				if it.reverse {
+					it.enterDirtyTwigReverse(key, reverseStrictLess)
+					if !it.valid && it.err == nil {
+						it.seekExhaustedLeft = true
+					}
+				} else {
+					it.enterDirtyTwigForward(key, index)
+				}
+				return
+			}
 
 			childRef, err := n.GetInternalChildRef(uint16(index))
 			if err != nil {
@@ -1041,6 +1082,10 @@ func (it *Iterator) getLeafKeyFlags(top *CursorItem) (key []byte, flags byte, er
 }
 
 func (it *Iterator) stepForward() {
+	if it.twig != nil && it.twig.active {
+		it.twigAdvance()
+		return
+	}
 	levelsPopped := 0
 	for len(it.stack) > 0 {
 		idx := len(it.stack) - 1
@@ -1124,6 +1169,15 @@ func (it *Iterator) stepForward() {
 				return
 			}
 
+			if n.Type() == page.PageTypeInternal && n.InternalLeafLogRefsEnabled() && n.HasInternalTwigMeta() {
+				if it.skipKnownInlineOnlyOuterLeaves {
+					it.stack[len(it.stack)-1].Index = int(n.Count())
+					break
+				}
+				it.enterDirtyTwigForward(nil, 0)
+				return
+			}
+
 			levelsPopped--
 			childRef, err := n.GetInternalChildRef(0)
 			if err != nil {
@@ -1141,6 +1195,10 @@ func (it *Iterator) stepForward() {
 }
 
 func (it *Iterator) stepBackward() {
+	if it.twig != nil && it.twig.active {
+		it.twigAdvance()
+		return
+	}
 	levelsPopped := 0
 outer:
 	for len(it.stack) > 0 {
@@ -1222,6 +1280,15 @@ outer:
 					return
 				}
 
+				if n.Type() == page.PageTypeInternal && n.InternalLeafLogRefsEnabled() && n.HasInternalTwigMeta() {
+					if it.skipKnownInlineOnlyOuterLeaves {
+						it.stack[len(it.stack)-1].Index = 0
+						continue outer
+					}
+					it.enterDirtyTwigReverse(nil, false)
+					return
+				}
+
 				levelsPopped--
 				childRef, err := n.GetInternalChildRef(uint16(count - 1))
 				if err != nil {
@@ -1248,6 +1315,10 @@ outer:
 func (it *Iterator) Next() {
 	if !it.valid {
 		panic("iterator invalid")
+	}
+	if it.twig != nil && it.twig.active {
+		it.twigAdvance()
+		return
 	}
 	if len(it.stack) == 0 {
 		return
@@ -1453,6 +1524,9 @@ func (it *Iterator) UnsafeEntryWithRevision() ([]byte, page.ValuePtr, byte, page
 	if !it.valid || len(it.stack) == 0 {
 		return val, ptr, flags, page.LegacyEntryRevision
 	}
+	if it.twig != nil && it.twig.active {
+		return val, ptr, flags, it.twig.currRev
+	}
 	top := &it.stack[len(it.stack)-1]
 	if top.Node.Type() != page.PageTypeLeaf || top.Index < 0 || top.Index >= int(top.Node.Count()) {
 		return val, ptr, flags, page.LegacyEntryRevision
@@ -1496,6 +1570,7 @@ func (it *Iterator) Close() error {
 	if it == nil || it.tree == nil {
 		return nil
 	}
+	it.releaseTwigMerge()
 	if it.leafSession != nil {
 		it.leafSession.Close()
 		it.leafSession = nil
@@ -1590,7 +1665,7 @@ func (it *Iterator) Seek(key []byte) {
 	if it.start != nil && (key == nil || compareTreeKey(key, it.start) < 0) {
 		key = it.start
 	}
-	if it.owned && it.valid && it.err == nil && key != nil && len(it.stack) > 0 && compareTreeKey(key, it.currKey) >= 0 {
+	if it.twig == nil && it.owned && it.valid && it.err == nil && key != nil && len(it.stack) > 0 && compareTreeKey(key, it.currKey) >= 0 {
 		top := &it.stack[len(it.stack)-1]
 		if top.Node.Type() == page.PageTypeLeaf && top.Node.Count() > 0 && len(key) <= cap(it.leafState.keyScratch) {
 			// SearchLeaf and last-key reconstruction share nodeKeyScratch. The
@@ -1632,7 +1707,7 @@ func (it *Iterator) seekReverse(key []byte) {
 		if it.end == nil {
 			it.seekRightMost()
 		} else {
-			it.seek(it.end)
+			it.seekWithReverseStrict(it.end, true)
 			if it.valid {
 				if compareTreeKey(it.currKey, it.end) >= 0 {
 					it.stepBackward()

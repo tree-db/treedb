@@ -1005,6 +1005,9 @@ func (db *DB) LeafGenerationPack(ctx context.Context, opts LeafGenerationPackOpt
 	if err := db.CheckStorageMaintenanceReady(); err != nil {
 		return stats, err
 	}
+	if err := db.drainAllTwigDeltasLocked(ctx); err != nil {
+		return stats, err
+	}
 	selectedPlan, err := db.validateLeafGenerationPackSelection(ctx, opts)
 	stats.SourceGenerationIDs = append(stats.SourceGenerationIDs, selectedPlan.CandidateGenerationIDs...)
 	stats.SourceBytesTotal = selectedPlan.CandidateBytesTotal

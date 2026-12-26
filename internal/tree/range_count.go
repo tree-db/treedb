@@ -117,6 +117,10 @@ func (t *Tree) countRange(
 		count, _, err := addRangeCount(0, n, limit, maxScan)
 		return count, true, err
 	case page.PageTypeInternal:
+		if root.InternalLeafLogRefsEnabled() && root.HasInternalTwigMeta() {
+			count, _, err := t.countDirtyTwigInRange(ctx, &root, start, end, start != nil, end != nil, verify, readLeaf, bounded, limit, maxScan, 0)
+			return count, true, err
+		}
 		// Multi-level B+Tree traversal below.
 	default:
 		return 0, true, page.ErrInvalidPageType
@@ -198,6 +202,14 @@ func (t *Tree) countRange(
 				return count, true, err
 			}
 		case page.PageTypeInternal:
+			if child.InternalLeafLogRefsEnabled() && child.HasInternalTwigMeta() {
+				var done bool
+				count, done, err = t.countDirtyTwigInRange(ctx, &child, start, end, childLeftBounded, childRightBounded, verify, readLeaf, bounded, limit, maxScan, count)
+				if err != nil || done {
+					return count, true, err
+				}
+				continue
+			}
 			if err := pushInternal(child, childLeftBounded, childRightBounded); err != nil {
 				return count, true, err
 			}

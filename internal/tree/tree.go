@@ -323,6 +323,7 @@ type Tree struct {
 	leafLogView         leafLogPageUnsafeViewReader
 	leafLogViewState    leafLogPageUnsafeViewStateReader
 	leafLogVerifyMarker leafLogPageChecksumVerifyMarker
+	twigMetaCache       *node.TwigMetaCache
 	rootPageID          uint64
 	pageLimit           uint64
 	pageNamespace       uint64
@@ -501,6 +502,7 @@ type AppendReadBindings struct {
 	LeafView      leafLogPageUnsafeViewReader
 	LeafViewState leafLogPageUnsafeViewStateReader
 	VerifyMarker  leafLogPageChecksumVerifyMarker
+	TwigMetaCache *node.TwigMetaCache
 }
 
 // ResetAppendReadBindings rebinds a complete, same-owner append reader without
@@ -525,8 +527,18 @@ func (t *Tree) ResetAppendReadBindings(p *pager.Pager, b *AppendReadBindings, ro
 		leafLogView:         b.LeafView,
 		leafLogViewState:    b.LeafViewState,
 		leafLogVerifyMarker: b.VerifyMarker,
+		twigMetaCache:       b.TwigMetaCache,
 		rootPageID:          root,
 	}
+}
+
+// SetTwigMetaCache attaches the bounded pinned [TwigMeta, TwigBloom] cache for
+// this tree's pager generation.
+func (t *Tree) SetTwigMetaCache(c *node.TwigMetaCache) {
+	if t == nil {
+		return
+	}
+	t.twigMetaCache = c
 }
 
 // SetRoot updates the root page ID.
@@ -966,7 +978,22 @@ func (t *Tree) getEntry(key, keyScratch, leafScratch []byte, readLeaf func(page.
 					}
 				}
 			}
-			if canCache {
+			if n.InternalLeafLogRefsEnabled() && n.HasInternalTwigMeta() {
+				canCache = false
+				childIdx, _ := n.SearchInternal(key)
+				entry, resolved, err := t.lookupTwigEntry(&n, childIdx, key, keyScratch, leafScratch, readLeaf, copyLeaf, bounded, verifyAlways, consume)
+				if err != nil {
+					return node.LeafEntry{}, err
+				}
+				if resolved {
+					return entry, nil
+				}
+				childRef, err := n.GetInternalChildRef(childIdx)
+				if err != nil {
+					return node.LeafEntry{}, err
+				}
+				currRef = childRef
+			} else if canCache {
 				idx, _ := n.SearchInternal(key)
 				// Copy sepLow before fetching sepHigh because base-delta internal
 				// pages decode both keys into n's shared keyScratch.
@@ -1309,11 +1336,27 @@ func (t *Tree) lookupLeafValueView(key []byte, dst []byte, appendMode bool) ([]b
 				}
 			}
 			if n.InternalLeafLogRefsEnabled() {
-				childRef, _, err := n.SearchInternalChildRef(key)
-				if err != nil {
-					return nil, page.ValuePtr{}, 0, page.LegacyEntryRevision, false, err
+				if n.HasInternalTwigMeta() {
+					childIdx, _ := n.SearchInternal(key)
+					v, vp, fl, rev, app, resolved, err := t.lookupTwigValueView(&n, childIdx, key, dst, appendMode, verifyAlways)
+					if err != nil {
+						return nil, page.ValuePtr{}, 0, page.LegacyEntryRevision, false, err
+					}
+					if resolved {
+						return v, vp, fl, rev, app, nil
+					}
+					childRef, err := n.GetInternalChildRef(childIdx)
+					if err != nil {
+						return nil, page.ValuePtr{}, 0, page.LegacyEntryRevision, false, err
+					}
+					currRef = childRef
+				} else {
+					childRef, _, err := n.SearchInternalChildRef(key)
+					if err != nil {
+						return nil, page.ValuePtr{}, 0, page.LegacyEntryRevision, false, err
+					}
+					currRef = childRef
 				}
-				currRef = childRef
 			} else {
 				if currRef.Kind == page.ChildRefPage {
 					if childID, ok := t.cacheInternalRouteAndSearch(currRef.Page, &n, key, verifyAlways); ok {
@@ -1734,6 +1777,10 @@ func (t *Tree) GetManyAppend(keys [][]byte, out [][]byte, arena []byte) ([]byte,
 			out[i] = nil
 			continue
 		}
+		if err == errTwigDeltaFallback {
+			statShard.fallbackCallsTotal.Add(1)
+			return t.getManyAppendFallbackFrom(keys, out, arena, i, verifyAlways)
+		}
 		if err != nil {
 			return arena, err
 		}
@@ -1788,6 +1835,10 @@ func (t *Tree) GetManyAppend(keys [][]byte, out [][]byte, arena []byte) ([]byte,
 			if err == ErrKeyNotFound {
 				out[i] = nil
 				continue
+			}
+			if err == errTwigDeltaFallback {
+				statShard.fallbackCallsTotal.Add(1)
+				return t.getManyAppendFallbackFrom(keys, out, arena, firstIdx, verifyAlways)
 			}
 			if err != nil {
 				return arena, err
@@ -1885,6 +1936,15 @@ func (t *Tree) GetManyView(keys [][]byte, fn GetManyViewFunc) error {
 		if err == ErrKeyNotFound {
 			continue
 		}
+		if err == errTwigDeltaFallback {
+			statShard.fallbackCallsTotal.Add(1)
+			for j := 0; j < i; j++ {
+				if err := fn(j, keys[j], nil, false); err != nil {
+					return err
+				}
+			}
+			return t.getManyViewDirectFrom(keys, i, fn)
+		}
 		if err != nil {
 			return err
 		}
@@ -1973,6 +2033,15 @@ func (t *Tree) GetManyView(keys [][]byte, fn GetManyViewFunc) error {
 			ref, groupable, err := t.findLeafRefForGetMany(key, verifyAlways)
 			if err == ErrKeyNotFound {
 				continue
+			}
+			if err == errTwigDeltaFallback {
+				statShard.fallbackCallsTotal.Add(1)
+				for j := 0; j < firstIdx; j++ {
+					if err := fn(j, keys[j], nil, false); err != nil {
+						return err
+					}
+				}
+				return t.getManyViewDirectFrom(keys, firstIdx, fn)
 			}
 			if err != nil {
 				return err
@@ -2168,11 +2237,27 @@ func (t *Tree) visitPointView(key []byte, outIndex int, fn GetManyViewFunc, veri
 				}
 			}
 			if n.InternalLeafLogRefsEnabled() {
-				childRef, _, err := n.SearchInternalChildRef(key)
-				if err != nil {
-					return err
+				if n.HasInternalTwigMeta() {
+					childIdx, _ := n.SearchInternal(key)
+					resolved, err := t.visitTwigPointView(&n, childIdx, key, outIndex, fn, verifyAlways, pointerScratch, leafValScratch)
+					if err != nil {
+						return err
+					}
+					if resolved {
+						return nil
+					}
+					childRef, err := n.GetInternalChildRef(childIdx)
+					if err != nil {
+						return err
+					}
+					currRef = childRef
+				} else {
+					childRef, _, err := n.SearchInternalChildRef(key)
+					if err != nil {
+						return err
+					}
+					currRef = childRef
 				}
-				currRef = childRef
 			} else {
 				if childID, ok := t.cacheInternalRouteAndSearch(currRef.Page, &n, key, verifyAlways); ok {
 					currRef = page.PageChildRef(childID)
@@ -2269,11 +2354,29 @@ func (t *Tree) appendPointValue(key []byte, out [][]byte, outIndex int, arena []
 				}
 			}
 			if n.InternalLeafLogRefsEnabled() {
-				childRef, _, err := n.SearchInternalChildRef(key)
-				if err != nil {
-					return arena, err
+				if n.HasInternalTwigMeta() {
+					childIdx, _ := n.SearchInternal(key)
+					var resolved bool
+					var err error
+					arena, resolved, err = t.appendTwigPointValue(&n, childIdx, key, out, outIndex, arena, verifyAlways)
+					if err != nil {
+						return arena, err
+					}
+					if resolved {
+						return arena, nil
+					}
+					childRef, err := n.GetInternalChildRef(childIdx)
+					if err != nil {
+						return arena, err
+					}
+					currRef = childRef
+				} else {
+					childRef, _, err := n.SearchInternalChildRef(key)
+					if err != nil {
+						return arena, err
+					}
+					currRef = childRef
 				}
-				currRef = childRef
 			} else {
 				if childID, ok := t.cacheInternalRouteAndSearch(currRef.Page, &n, key, verifyAlways); ok {
 					currRef = page.PageChildRef(childID)
@@ -2353,6 +2456,9 @@ func (t *Tree) probeLeafForGetMany(key []byte, verifyAlways bool, dst *node.Node
 				}
 			}
 			if n.InternalLeafLogRefsEnabled() {
+				if n.HasInternalTwigMeta() {
+					return page.ChildRef{}, false, errTwigDeltaFallback
+				}
 				childRef, _, err := n.SearchInternalChildRef(key)
 				if err != nil {
 					return page.ChildRef{}, false, err

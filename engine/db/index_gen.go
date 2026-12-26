@@ -11,6 +11,7 @@ import (
 	"treedb.dev/internal/freelist"
 	"treedb.dev/internal/lifecycle"
 	"treedb.dev/internal/lockfile"
+	"treedb.dev/internal/node"
 	"treedb.dev/internal/pager"
 	"treedb.dev/internal/primaryarena"
 	"treedb.dev/internal/retainedalloc"
@@ -35,6 +36,7 @@ type indexGen struct {
 	pager                 *pager.Pager
 	allocator             *freelist.Allocator
 	zipper                *zipper.Zipper
+	twigMetaCache         *node.TwigMetaCache
 
 	registry  *lifecycle.ReaderRegistry
 	graveyard *lifecycle.Graveyard

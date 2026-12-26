@@ -716,6 +716,27 @@ func (db *DB) vacuumIndexOnlineProductionV1WithHookAndOptions(ctx context.Contex
 			return skipErr
 		}
 	}
+	if db.indexOuterLeavesInValueLog {
+		hasDirty, dirtyErr := db.hasAnyDirtyTwigFast()
+		if dirtyErr != nil {
+			_ = roots.ReleaseWithError()
+			return dirtyErr
+		}
+		if hasDirty {
+			if relErr := roots.ReleaseWithError(); relErr != nil {
+				return relErr
+			}
+			if err := db.drainAllTwigDeltasLocked(ctx); err != nil {
+				return err
+			}
+			roots, err = db.captureRecoverableRootSetWithMaintenanceLockHeld(ctx)
+			if err != nil {
+				return err
+			}
+			seed.RecoverableSetCaptures++
+			seed.RecoverableRoots = uint64(len(roots.Roots()))
+		}
+	}
 	rebuildStarted = true
 	db.vacuumOnlinePhase.Store("rebuild")
 	seed.Phase = "rebuild"
@@ -2547,6 +2568,12 @@ func (db *DB) vacuumIndexOnlineRebuildV1(ctx context.Context, lockMaintenance bo
 		newZ.SetLeafPageReader(db.leafPageReader(db.valueLogManager))
 		newZ.SetLeafPageLog(db.leafPageLog)
 		newZ.SetOuterLeavesInValueLog(db.indexOuterLeavesInValueLog)
+		twigEnabled := db.indexOuterLeavesInValueLog && !db.disableTwigLog
+		newZ.SetTwigLogEnabled(twigEnabled)
+		if twigEnabled {
+			replacementGen.twigMetaCache = node.NewTwigMetaCache(node.DefaultTwigMetaCacheMaxEntries)
+			newZ.SetTwigMetaCache(replacementGen.twigMetaCache)
+		}
 		if replacementGen.primary != nil {
 			newZ.SetPrimaryDirectory(true)
 			if replacementGen.primary.CapsuleFormatV6() {

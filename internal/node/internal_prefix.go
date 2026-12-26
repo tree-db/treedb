@@ -119,9 +119,17 @@ func (n *Node) parseInternalPrefixMeta() (internalPrefixMeta, error) {
 	}
 	count := int(n.Count())
 	tailPos := len(data) - internalPrefixFooterTailSize
+	twigTail := 0
+	if n.HasInternalTwigMeta() {
+		twigTail = 8
+	}
+	metaEnd := tailPos - twigTail
+	if metaEnd < NodeHeaderSize {
+		return internalPrefixMeta{}, ErrCorruptedNode
+	}
 	streamEnd := int(getUint16At(data, tailPos))
 	metaSize := int(getUint16At(data, tailPos+2))
-	metaStart := tailPos - metaSize
+	metaStart := metaEnd - metaSize
 	if metaStart < NodeHeaderSize || streamEnd > metaStart {
 		return internalPrefixMeta{}, ErrCorruptedNode
 	}
@@ -1136,6 +1144,9 @@ func (n *Node) ForEachInternalCompactLeafLogFileID(fn func(uint32) error) (handl
 	if n.Type() != page.PageTypeInternal {
 		return false, ErrInvalidType
 	}
+	if n.IsTwigMetaPage() {
+		return false, nil
+	}
 	if !n.internalPrefixCompressed() || !n.internalLeafLogRefs() || !n.internalCompactChildRefs() {
 		return false, nil
 	}
@@ -1490,11 +1501,15 @@ func (b *Builder) addInternalPrefixChild(key []byte, ref page.ChildRef) error {
 			numFiles++
 		}
 		metaSize := b.internalPrefixMetaSize(true, numFiles)
+		twigTail := 0
+		if b.twigMetaPageID != 0 {
+			twigTail = 8
+		}
 		headroom := 0
 		if idx+1 >= 4 {
 			headroom = 32
 		}
-		total := NodeHeaderSize + newNumRestarts*DirectoryEntrySize + newStreamBytes + internalPrefixFooterTailSize + metaSize
+		total := NodeHeaderSize + newNumRestarts*DirectoryEntrySize + newStreamBytes + internalPrefixFooterTailSize + twigTail + metaSize
 		if total+headroom > len(b.data) {
 			return ErrNodeFull
 		}
@@ -1505,7 +1520,7 @@ func (b *Builder) addInternalPrefixChild(key []byte, ref page.ChildRef) error {
 		b.internalPrefixState = nextSt
 		b.internalPrefixStreamBytes = newStreamBytes
 		b.dirEnd = NodeHeaderSize + newNumRestarts*DirectoryEntrySize + newStreamBytes
-		b.heapStart = len(b.data) - internalPrefixFooterTailSize - metaSize
+		b.heapStart = len(b.data) - internalPrefixFooterTailSize - twigTail - metaSize
 	} else {
 		newMinChild = ref.Page
 		recompute := false
@@ -1569,7 +1584,11 @@ func (b *Builder) finishInternalPrefix() bool {
 
 	metaSize := b.internalPrefixMetaSize(leafLog, len(b.internalPrefixFiles))
 	tailPos := len(b.data) - internalPrefixFooterTailSize
-	metaStart := tailPos - metaSize
+	twigTail := 0
+	if b.twigMetaPageID != 0 && leafLog {
+		twigTail = 8
+	}
+	metaStart := tailPos - twigTail - metaSize
 
 	var st internalPrefixChildDecodeState
 	var prevKey []byte
@@ -1674,6 +1693,9 @@ func (b *Builder) finishInternalPrefix() bool {
 		}
 	}
 
+	if twigTail == 8 {
+		putUint64At(b.data, tailPos-8, b.twigMetaPageID)
+	}
 	putUint16At(b.data, tailPos, uint16(pos))
 	putUint16At(b.data, tailPos+2, uint16(metaSize))
 

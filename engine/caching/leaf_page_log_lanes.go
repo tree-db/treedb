@@ -33,6 +33,10 @@ var _ backenddb.LeafPageLogCompactStorageHandoff = (*cachingLeafPageLogGroup)(ni
 var _ backenddb.LeafPageLogSealedSegmentDetacher = (*cachingLeafPageLogGroup)(nil)
 var _ backenddb.LeafPageLogSequenceReserver = (*cachingLeafPageLogGroup)(nil)
 
+func (g *cachingLeafPageLogGroup) CompactOuterLeafLog() bool {
+	return g != nil
+}
+
 func (g *cachingLeafPageLogGroup) laneForWorkerIndex(workerIndex int) (*lane, bool) {
 	if g == nil || g.db == nil || !g.db.indexOuterLeavesInValueLog {
 		return nil, false

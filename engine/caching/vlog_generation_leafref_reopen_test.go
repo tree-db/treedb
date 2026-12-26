@@ -479,6 +479,7 @@ func TestCachedRewriteLeafRefs_RemainReopenableAfterLaterCheckpoint(t *testing.T
 	if err := db.runWithBackendMaintenance(func() error {
 		var err error
 		packStats, err = backend.LeafGenerationPackRunOnce(context.Background(), backenddb.LeafGenerationPackFromPlanOptions{
+			Force:                   true,
 			Sync:                    true,
 			MinPublishedAgeCommits:  1,
 			MinCandidateGenerations: 2,
@@ -495,6 +496,9 @@ func TestCachedRewriteLeafRefs_RemainReopenableAfterLaterCheckpoint(t *testing.T
 	}
 	if !packStats.Ran {
 		t.Fatalf("expected leaf generation pack to run, skip=%s", packStats.SkipReason)
+	}
+	if packStats.Pack.ByteGuardRejected || packStats.Pack.LeafPagesCopied <= 0 {
+		t.Fatalf("expected forced leaf generation pack to publish copied pages, got %+v", packStats.Pack)
 	}
 	sourceIDSet := make(map[uint32]struct{})
 	for _, gen := range packStats.Selection.Generations {

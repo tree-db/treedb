@@ -1686,3 +1686,138 @@ func TestLeafPackFastAuto_LatePublishReservedBounds(t *testing.T) {
 		t.Fatalf("leafPackLateAppendPageUpperBound=%d <= minRequired=%d", leafPackLateAppendPageUpperBound, minRequired)
 	}
 }
+
+func TestLeafPackFastAuto_SmallCompactCollectionWithDeferredSystemLeafDoesNotFalseReject(t *testing.T) {
+	requireLeafGenerationPackPromotionSupport(t)
+
+	dir := t.TempDir()
+	opts := Options{
+		Dir:                            dir,
+		Durability:                     DurabilityWALOffRelaxed,
+		DisableBackgroundPrune:         true,
+		IndexOuterLeavesInValueLog:     true,
+		IndexColumnarLeaves:            true,
+		IndexPackedValuePtr:            true,
+		LeafPrefixCompression:          true,
+		IndexInternalPrefixCompression: true,
+		IndexInternalCompactChildRefs:  true,
+		IndexShortestSeparators:        true,
+		ValueLog: ValueLogOptions{
+			CompressionGoal:    CompressionGoalAuto,
+			AllowOuterLeafZSTD: false,
+			PointerThreshold:   1024,
+			Generational: ValueLogGenerationConfig{
+				HotLeafBlockCodecMinLZ: true,
+			},
+		},
+	}
+
+	d, err := Open(opts)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	leafLog := newRewriteWriter(ValueLogDirPath(dir), 0, 0, 64<<20, d.valueLogIdentityPins)
+	leafLog.ConfigureLeafLog(LeafLogDirPath(dir), rewriteLeafLogLaneID, 0)
+	leafLog.setLeafBlockCompression(true)
+	leafLog.leafBlockCodec = valuelog.BlockCodecMinLZ
+	leafLog.blockBatchMaxKLimit = 8
+	leafLog.blockBatchMaxRawCap = 8 * page.PageSize
+	d.SetLeafPageLog(leafLog)
+	defer func() {
+		d.SetLeafPageLog(nil)
+		_ = leafLog.Close()
+		closeNoErr(t, d)
+	}()
+
+	if !leafPackWriterUsesCompactOuterLeaves(d.leafPageLog) {
+		t.Fatal("expected installed rewriteWriter leafPageLog to report compact outer-leaf capability")
+	}
+
+	// Seed a standalone sub-4KiB collection tree + 1-entry system collection
+	// descriptor so SystemRootPageID has a single outer leaf (< 300 B compact)
+	// and TotalSourceBytes < 4,192 B (leafPackLateAppendPageUpperBound).
+	sysKeyStr := "collections/root/users/primary"
+	sysKey := []byte(sysKeyStr)
+	publishColRev := func(rev int) uint64 {
+		mtCol := mustFrozenRawMemtable(
+			t,
+			"doc/0001", fmt.Sprintf(`{"name":"alice","rev":%d}`, rev),
+			"doc/0002", `{"name":"bob","role":"member"}`,
+		)
+		colIt := mtCol.NewIterator(nil, nil)
+		rootID, pErr := d.PublishOrderedRootIterator(d.State().RootPageID, colIt)
+		_ = colIt.Close()
+		if pErr != nil {
+			t.Fatalf("PublishOrderedRootIterator(rev=%d): %v", rev, pErr)
+		}
+		mtSys := mustFrozenRawMemtable(t, sysKeyStr, encodeCollectionRootDescriptorRootID(rootID))
+		sysIt := mtSys.NewIterator(nil, nil)
+		if _, sErr := d.PublishSystemRootIterator(sysIt); sErr != nil {
+			_ = sysIt.Close()
+			t.Fatalf("PublishSystemRootIterator(rev=%d): %v", rev, sErr)
+		}
+		_ = sysIt.Close()
+		return rootID
+	}
+
+	var colRoot uint64
+	for round := 0; round < 6; round++ {
+		colRoot = publishColRev(round)
+	}
+	rootEnc := []byte(encodeCollectionRootDescriptorRootID(colRoot))
+	// Rotate to a new active generation so the sub-4KiB generation is sealed.
+	if err := leafLog.rotateLeaf(); err != nil {
+		t.Fatalf("rotateLeaf: %v", err)
+	}
+	if err := d.Set([]byte("active/anchor"), []byte("anchor-val")); err != nil {
+		t.Fatalf("Set(anchor): %v", err)
+	}
+
+	snap := d.AcquireSnapshot()
+	if _, ok := leafPackSingleSystemOuterLeaf(snap.idx.pager, snap.state.SystemRootPageID); !ok {
+		_ = snap.Close()
+		t.Fatal("expected single outer leaf in SystemRootPageID")
+	}
+	estBound := estimateDeferredSystemLeafLatePublishUpperBound(snap, []vacuumCollectionRootReplacement{
+		{key: sysKey, value: rootEnc},
+	}, true)
+	_ = snap.Close()
+	if estBound <= 0 || estBound >= 1024 {
+		t.Fatalf("expected compact deferred system-leaf upper bound in (0, 1024), got %d", estBound)
+	}
+
+	plan, err := d.LeafGenerationPlan(context.Background(), LeafGenerationPlanOptions{
+		Force:                  true,
+		MinPublishedAgeCommits: 1,
+	})
+	if err != nil {
+		t.Fatalf("LeafGenerationPlan: %v", err)
+	}
+	var targetGen uint64
+	var sourceBytes int64
+	for _, g := range plan.Generations {
+		if g.State == leafGenerationStateSealed && g.BytesDead > 0 {
+			targetGen = g.GenerationID
+			sourceBytes = g.BytesTotal
+			break
+		}
+	}
+	if targetGen == 0 {
+		t.Fatalf("expected sealed generation with dead bytes in plan=%+v", plan.Generations)
+	}
+	if sourceBytes >= leafPackLateAppendPageUpperBound {
+		t.Fatalf("fixture sourceBytes=%d must be < %d to reproduce sub-4KiB byte-guard check", sourceBytes, leafPackLateAppendPageUpperBound)
+	}
+
+	packStats, err := d.LeafGenerationPack(context.Background(), LeafGenerationPackOptions{
+		GenerationIDs: []uint64{targetGen},
+		Force:         false,
+		Sync:          true,
+	})
+	if err != nil {
+		t.Fatalf("LeafGenerationPack(Force=false): %v", err)
+	}
+	if packStats.ByteGuardRejected || packStats.LeafPagesCopied <= 0 {
+		t.Fatalf("expected sub-4KiB compact collection pack to publish without false ByteGuardRejected, got %+v", packStats)
+	}
+}

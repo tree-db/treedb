@@ -57,6 +57,10 @@ func newCachingLeafPageLog(db *DB, l *lane) backenddb.LeafPageLog {
 	return &cachingLeafPageLog{db: db, lane: l}
 }
 
+func (l *cachingLeafPageLog) CompactOuterLeafLog() bool {
+	return l != nil
+}
+
 func (l *cachingLeafPageLog) ProtectedLeafGenerationRootIDs() []uint64 {
 	if l == nil || l.db == nil {
 		return nil

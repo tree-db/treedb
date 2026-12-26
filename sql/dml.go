@@ -4957,6 +4957,78 @@ func (r *multiDMLJoinResult) releaseJoinedSlab() {
 	r.joinedTbl.releaseOwnedSlab()
 }
 
+func (r *multiDMLJoinResult) scope() *outerScope {
+	if r == nil {
+		return nil
+	}
+	if r.curScope != nil {
+		return r.curScope
+	}
+	if r.joinedTbl == nil {
+		return nil
+	}
+	cols := make(map[string]bool, len(r.joinedTbl.columns))
+	for _, c := range r.joinedTbl.columns {
+		cols[c] = true
+	}
+	r.curScope = &outerScope{
+		aliases: r.joinedTbl.rootAliases,
+		columns: cols,
+	}
+	return r.curScope
+}
+
+// Strictly function-local scratch for evalMultiDMLJoin's PK-fastpath join loop.
+// Never returned inside multiDMLJoinResult; small batches use stack arrays and
+// medium batches (<= multiDMLJoinPoolScratchCap) reuse pooled slices cleared
+// before Put.
+const (
+	multiDMLJoinStackScratchCap = 64
+	multiDMLJoinPoolScratchCap  = 4096
+)
+
+type multiDMLJoinScratch struct {
+	uniqueToTargetRow []int
+	seenUnique        []bool
+}
+
+var multiDMLJoinScratchPool = sync.Pool{
+	New: func() any {
+		return &multiDMLJoinScratch{}
+	},
+}
+
+func acquireMultiDMLJoinScratch(n int) *multiDMLJoinScratch {
+	s := multiDMLJoinScratchPool.Get().(*multiDMLJoinScratch)
+	if cap(s.uniqueToTargetRow) < n || cap(s.seenUnique) < n {
+		targetCap := 128
+		for targetCap < n && targetCap < multiDMLJoinPoolScratchCap {
+			targetCap <<= 1
+		}
+		if targetCap < n {
+			targetCap = n
+		}
+		if cap(s.uniqueToTargetRow) < n {
+			s.uniqueToTargetRow = make([]int, targetCap)
+		}
+		if cap(s.seenUnique) < n {
+			s.seenUnique = make([]bool, targetCap)
+		}
+	}
+	return s
+}
+
+func releaseMultiDMLJoinScratch(s *multiDMLJoinScratch, n int) {
+	if s == nil {
+		return
+	}
+	if n > len(s.seenUnique) {
+		n = len(s.seenUnique)
+	}
+	clear(s.seenUnique[:n])
+	multiDMLJoinScratchPool.Put(s)
+}
+
 // evalMultiDMLJoin evaluates the target table cross-joined with the FROM/USING
 // table list and filtered by WHERE, deduplicating matched rows by target _id
 // (keeping the first matched source row per target row, matching PostgreSQL
@@ -4992,15 +5064,14 @@ func evalMultiDMLJoin(
 		}
 	}
 	ec := &extendedExecCtx{
-		ctx:          ctx,
-		mgr:          mgr,
-		params:       params,
-		qParams:      qParams,
-		opts:         qOpts,
-		budget:       budget,
-		ctes:         make(map[string]*memTable),
-		visitedViews: make(map[string]bool),
-		loadTable:    loadTable,
+		ctx:       ctx,
+		mgr:       mgr,
+		params:    params,
+		qParams:   qParams,
+		opts:      qOpts,
+		budget:    budget,
+		ctes:      make(map[string]*memTable),
+		loadTable: loadTable,
 	}
 
 	effTargetAlias := targetAlias
@@ -5036,15 +5107,7 @@ func evalMultiDMLJoin(
 			// Fresh unshared VALUES subquery: evaluate directly and rename/alias in place.
 			// Borrow from the DML slab pool only when len(fromJoins) == 0 so
 			// source joins (execMemJoin) never carry leading VALUES pool rounding slack.
-			var (
-				subTbl *memTable
-				sErr   error
-			)
-			if len(fromJoins) == 0 {
-				subTbl, sErr = ec.evalValuesListPooled(sub, nil)
-			} else {
-				subTbl, sErr = ec.evalValuesList(sub, nil)
-			}
+			subTbl, sErr := ec.evalValuesListWithOptions(sub, nil, len(fromJoins) == 0, fromRef.Alias, fromRef.ColumnAliases)
 			if sErr != nil {
 				return nil, sErr
 			}
@@ -5054,27 +5117,6 @@ func evalMultiDMLJoin(
 			// and callers of evalMultiDMLJoin only ever inspect fromTbl metadata
 			// (columns, colIndex, rootAliases, asPGArrayCols), never fromTbl.rows.
 			defer subTbl.releaseOwnedSlab()
-			if len(fromRef.ColumnAliases) > 0 {
-				if len(fromRef.ColumnAliases) > len(subTbl.columns) {
-					return nil, fmt.Errorf("%w: table %q has %d columns available but %d columns specified", ErrSyntax, fromRef.Alias, len(subTbl.columns), len(fromRef.ColumnAliases))
-				}
-				copy(subTbl.columns, fromRef.ColumnAliases)
-			}
-			idx := make(map[string]int, len(subTbl.columns)*2)
-			for i, colName := range subTbl.columns {
-				if _, exists := idx[colName]; !exists {
-					idx[colName] = i
-				}
-				if fromRef.Alias != "" {
-					if _, exists := idx[fromRef.Alias+"."+colName]; !exists {
-						idx[fromRef.Alias+"."+colName] = i
-					}
-				}
-			}
-			subTbl.colIndex = idx
-			if fromRef.Alias != "" {
-				subTbl.rootAliases = map[string]bool{fromRef.Alias: true}
-			}
 			fromTbl = subTbl
 		} else {
 			subTbl, sErr := ec.evalSelect(fromRef.Subquery, nil)
@@ -5203,23 +5245,82 @@ func evalMultiDMLJoin(
 		copy(outHidden[nTarget:], fromTbl.hidden)
 	}
 
-	colIdx := make(map[string]int, nTarget*2+len(fromTbl.colIndex)+nFrom)
-	outRoots := make(map[string]bool, 4+len(fromTbl.rootAliases))
+	bareTarget := ""
+	hasBareTarget := false
+	targetQualCount := nTarget
+	outRootsCap := 1 + len(fromTbl.rootAliases)
+	if targetAlias == "" {
+		bareTarget = bareTableQualifier(targetTable)
+		if bareTarget != "" && bareTarget != targetTable {
+			hasBareTarget = true
+			targetQualCount += nTarget
+			outRootsCap++
+		}
+	}
+	fromIdxBudget := len(fromTbl.colIndex)
+	if nFrom > fromIdxBudget {
+		fromIdxBudget = nFrom
+	}
+	colIdx := make(map[string]int, targetQualCount+nTarget+fromIdxBudget)
+	outRoots := make(map[string]bool, outRootsCap)
 
-	// Register target qualified names first.
+	// Register target qualified names first, packing all qualified strings into
+	// a single allocation.
 	// When an explicit alias is given on the target (e.g. UPDATE emp AS e FROM emp),
 	// PostgreSQL exposes only the alias "e" for target so "emp" can bind to FROM.
 	if targetAlias != "" {
+		totalLen := 0
+		for _, c := range targetTbl.columns {
+			totalLen += len(targetAlias) + 1 + len(c)
+		}
+		var sb strings.Builder
+		sb.Grow(totalLen)
+		for _, c := range targetTbl.columns {
+			sb.WriteString(targetAlias)
+			sb.WriteByte('.')
+			sb.WriteString(c)
+		}
+		packed := sb.String()
+		off := 0
+		prefixLen := len(targetAlias) + 1
 		for i, c := range targetTbl.columns {
-			colIdx[targetAlias+"."+c] = i
+			n := prefixLen + len(c)
+			colIdx[packed[off:off+n]] = i
+			off += n
 		}
 		outRoots[targetAlias] = true
 	} else {
-		bareTarget := bareTableQualifier(targetTable)
+		totalLen := 0
+		for _, c := range targetTbl.columns {
+			totalLen += len(targetTable) + 1 + len(c)
+			if hasBareTarget {
+				totalLen += len(bareTarget) + 1 + len(c)
+			}
+		}
+		var sb strings.Builder
+		sb.Grow(totalLen)
+		for _, c := range targetTbl.columns {
+			sb.WriteString(targetTable)
+			sb.WriteByte('.')
+			sb.WriteString(c)
+			if hasBareTarget {
+				sb.WriteString(bareTarget)
+				sb.WriteByte('.')
+				sb.WriteString(c)
+			}
+		}
+		packed := sb.String()
+		off := 0
+		tablePrefixLen := len(targetTable) + 1
+		barePrefixLen := len(bareTarget) + 1
 		for i, c := range targetTbl.columns {
-			colIdx[targetTable+"."+c] = i
-			if bareTarget != "" && bareTarget != targetTable {
-				colIdx[bareTarget+"."+c] = i
+			n := tablePrefixLen + len(c)
+			colIdx[packed[off:off+n]] = i
+			off += n
+			if hasBareTarget {
+				bn := barePrefixLen + len(c)
+				colIdx[packed[off:off+bn]] = i
+				off += bn
 			}
 		}
 		outRoots[targetTable] = true
@@ -5263,19 +5364,19 @@ func evalMultiDMLJoin(
 		catalogCtx:    ctx,
 	}
 
-	curScope := &outerScope{
-		aliases: make(map[string]bool, len(outRoots)+2),
-		columns: make(map[string]bool, len(outCols)),
-	}
-	for k, v := range outRoots {
-		curScope.aliases[k] = v
-	}
-	for _, c := range outCols {
-		curScope.columns[c] = true
-	}
-
-	var whereCE *compiledMemExpr
+	var (
+		curScope *outerScope
+		whereCE  *compiledMemExpr
+	)
 	if where != nil && !(usePKFast && pkPlan.exactWhereOnly) {
+		scopeCols := make(map[string]bool, len(outCols))
+		for _, c := range outCols {
+			scopeCols[c] = true
+		}
+		curScope = &outerScope{
+			aliases: outRoots,
+			columns: scopeCols,
+		}
 		resolvedWhere, err := ec.resolveSubqueriesInExpr(where, curScope, joinedTbl)
 		if err != nil {
 			return nil, err
@@ -5292,7 +5393,25 @@ func evalMultiDMLJoin(
 	}
 	if usePKFast && len(targetTbl.rows) > 0 && len(fromTbl.rows) > 0 && len(pkPlan.candIDs) > 0 {
 		numUnique := len(pkPlan.candIDs)
-		uniqueToTargetRow := make([]int, numUnique)
+		var (
+			uniqueToTargetStack [multiDMLJoinStackScratchCap]int
+			seenUniqueStack     [multiDMLJoinStackScratchCap]bool
+			uniqueToTargetRow   []int
+			seenUnique          []bool
+			joinScratch         *multiDMLJoinScratch
+		)
+		if numUnique <= multiDMLJoinStackScratchCap {
+			uniqueToTargetRow = uniqueToTargetStack[:numUnique]
+			seenUnique = seenUniqueStack[:numUnique]
+		} else if numUnique <= multiDMLJoinPoolScratchCap {
+			joinScratch = acquireMultiDMLJoinScratch(numUnique)
+			defer releaseMultiDMLJoinScratch(joinScratch, numUnique)
+			uniqueToTargetRow = joinScratch.uniqueToTargetRow[:numUnique]
+			seenUnique = joinScratch.seenUnique[:numUnique]
+		} else {
+			uniqueToTargetRow = make([]int, numUnique)
+			seenUnique = make([]bool, numUnique)
+		}
 		for i := range uniqueToTargetRow {
 			uniqueToTargetRow[i] = -1
 		}
@@ -5331,7 +5450,6 @@ func evalMultiDMLJoin(
 				uniqueToTargetRow[u] = ti
 			}
 		}
-		seenUnique := make([]bool, numUnique)
 		rowWidth := nTarget + nFrom
 		var (
 			joinedSlab         []query.Value
@@ -5897,7 +6015,7 @@ func evalMultiUpdateOpsCore(
 			}
 		}
 
-		resolvedVal, err := res.ec.resolveSubqueriesInExpr(a.Value, res.curScope, res.joinedTbl)
+		resolvedVal, err := res.ec.resolveSubqueriesInExpr(a.Value, res.scope(), res.joinedTbl)
 		if err != nil {
 			return nil, lease, err
 		}

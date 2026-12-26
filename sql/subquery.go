@@ -602,33 +602,93 @@ func newMemTable(cols []string) *memTable {
 	}
 }
 
-func (t *memTable) cloneWithAlias(alias, tableName string) *memTable {
-	idx := make(map[string]int, len(t.columns)*3)
-	for i, c := range t.columns {
+func buildAliasedColIndex(cols []string, alias, tableName string) (map[string]int, map[string]bool) {
+	hasAlias := alias != ""
+	hasTable := tableName != "" && tableName != alias
+	keysPerCol := 1
+	totalQualLen := 0
+	if hasAlias {
+		keysPerCol++
+		for _, c := range cols {
+			totalQualLen += len(alias) + 1 + len(c)
+		}
+	}
+	if hasTable {
+		keysPerCol++
+		for _, c := range cols {
+			totalQualLen += len(tableName) + 1 + len(c)
+		}
+	}
+	var packed string
+	if totalQualLen > 0 {
+		var sb strings.Builder
+		sb.Grow(totalQualLen)
+		for _, c := range cols {
+			if hasAlias {
+				sb.WriteString(alias)
+				sb.WriteByte('.')
+				sb.WriteString(c)
+			}
+			if hasTable {
+				sb.WriteString(tableName)
+				sb.WriteByte('.')
+				sb.WriteString(c)
+			}
+		}
+		packed = sb.String()
+	}
+
+	idx := make(map[string]int, len(cols)*keysPerCol)
+	off := 0
+	for i, c := range cols {
 		if _, exists := idx[c]; !exists {
 			idx[c] = i
 		}
-		if alias != "" {
-			if _, exists := idx[alias+"."+c]; !exists {
-				idx[alias+"."+c] = i
+		if hasAlias {
+			n := len(alias) + 1 + len(c)
+			q := packed[off : off+n]
+			off += n
+			if _, exists := idx[q]; !exists {
+				idx[q] = i
 			}
 		}
-		if tableName != "" && tableName != alias {
-			if _, exists := idx[tableName+"."+c]; !exists {
-				idx[tableName+"."+c] = i
+		if hasTable {
+			n := len(tableName) + 1 + len(c)
+			q := packed[off : off+n]
+			off += n
+			if _, exists := idx[q]; !exists {
+				idx[q] = i
 			}
 		}
 	}
 	var roots map[string]bool
-	if alias != "" || tableName != "" {
-		roots = make(map[string]bool, 2)
-		if alias != "" {
+	if hasAlias || tableName != "" {
+		rootCap := 1
+		if hasAlias && hasTable {
+			rootCap = 2
+		}
+		roots = make(map[string]bool, rootCap)
+		if hasAlias {
 			roots[alias] = true
 		}
 		if tableName != "" {
 			roots[tableName] = true
 		}
 	}
+	return idx, roots
+}
+
+func newAliasedMemTable(cols []string, alias, tableName string) *memTable {
+	idx, roots := buildAliasedColIndex(cols, alias, tableName)
+	return &memTable{
+		columns:     cols,
+		colIndex:    idx,
+		rootAliases: roots,
+	}
+}
+
+func (t *memTable) cloneWithAlias(alias, tableName string) *memTable {
+	idx, roots := buildAliasedColIndex(t.columns, alias, tableName)
 	return &memTable{
 		columns:       t.columns,
 		populateCols:  t.populateCols,
@@ -963,15 +1023,14 @@ func execExtendedSelectWithLoader(
 		}
 	}
 	ec := &extendedExecCtx{
-		ctx:          ctx,
-		mgr:          mgr,
-		params:       params,
-		qParams:      qParams,
-		opts:         opts,
-		budget:       newMemBudget(opts),
-		ctes:         make(map[string]*memTable),
-		visitedViews: make(map[string]bool),
-		loadTable:    loadTable,
+		ctx:       ctx,
+		mgr:       mgr,
+		params:    params,
+		qParams:   qParams,
+		opts:      opts,
+		budget:    newMemBudget(opts),
+		ctes:      make(map[string]*memTable),
+		loadTable: loadTable,
 	}
 	tbl, err := ec.evalSelect(stmt, nil)
 	if err != nil {
@@ -2557,6 +2616,9 @@ func (ec *extendedExecCtx) loadTableSourceWithWhere(name, alias string, where Ex
 	}
 	if ec.visitedViews[name] {
 		return nil, fmt.Errorf("treedb/sql: cyclic view reference detected involving %q", name)
+	}
+	if ec.visitedViews == nil {
+		ec.visitedViews = make(map[string]bool, 4)
 	}
 	ec.visitedViews[name] = true
 	defer delete(ec.visitedViews, name)
@@ -7713,20 +7775,34 @@ func (ec *extendedExecCtx) evalValuesListPooled(stmt *SelectStmt, outer *outerSc
 }
 
 func (ec *extendedExecCtx) evalValuesListWithPool(stmt *SelectStmt, outer *outerScope, usePool bool) (*memTable, error) {
+	return ec.evalValuesListWithOptions(stmt, outer, usePool, "", nil)
+}
+
+func (ec *extendedExecCtx) evalValuesListWithOptions(stmt *SelectStmt, outer *outerScope, usePool bool, alias string, colAliases []string) (*memTable, error) {
 	if len(stmt.Values) == 0 {
 		return nil, fmt.Errorf("%w: VALUES requires at least one row", ErrSyntax)
 	}
 	numCols := len(stmt.Values[0])
+	if len(colAliases) > numCols {
+		return nil, fmt.Errorf("%w: table %q has %d columns available but %d columns specified", ErrSyntax, alias, numCols, len(colAliases))
+	}
 	cols := make([]string, numCols)
 	for i := range cols {
-		if i < len(defaultValuesColNames) {
+		if i < len(colAliases) {
+			cols[i] = colAliases[i]
+		} else if i < len(defaultValuesColNames) {
 			cols[i] = defaultValuesColNames[i]
 		} else {
 			cols[i] = fmt.Sprintf("column%d", i+1)
 		}
 	}
 	dbName := DatabaseNameFromContext(ec.ctx)
-	tbl := newMemTable(cols)
+	var tbl *memTable
+	if alias != "" {
+		tbl = newAliasedMemTable(cols, alias, "")
+	} else {
+		tbl = newMemTable(cols)
+	}
 	tbl.databaseName = dbName
 	numRows := len(stmt.Values)
 	tbl.rows = make([][]query.Value, 0, numRows)

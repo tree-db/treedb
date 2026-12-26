@@ -1095,22 +1095,31 @@ func loadCollectionRowsByIDsWithOptions(
 		cols = append(cols, "_doc")
 	}
 
-	tbl := newMemTable(cols)
+	tbl := newAliasedMemTable(cols, alias, name)
 	if docColIdx >= 0 {
 		tbl.hidden = make([]bool, len(cols))
 		tbl.hidden[docColIdx] = true
 	}
 	markMemTablePGArrayCols(tbl, meta.Options.RowSchema)
 	markMemTableJSONBCols(tbl, meta.Options.RowSchema)
-	if schema := meta.Options.RowSchema; schema != nil {
-		for _, column := range schema.Columns {
-			if slot, ok := tbl.colIndex[column.Name]; ok {
-				setMemScalarType(&tbl.scalarTypes, slot, sqlTypeToMemScalarString(TypeFromRowColumn(column)))
+	if schema := meta.Options.RowSchema; schema != nil && len(schema.Columns) > 0 {
+		colOffset := 0
+		if !hasID {
+			colOffset = 1
+		}
+		for i, column := range schema.Columns {
+			typ := sqlTypeToMemScalarString(TypeFromRowColumn(column))
+			if typ == "" {
+				continue
 			}
+			if tbl.scalarTypes == nil {
+				tbl.scalarTypes = make([]string, colOffset+len(schema.Columns))
+			}
+			tbl.scalarTypes[colOffset+i] = typ
 		}
 	}
 	if len(ids) == 0 {
-		return tbl.cloneWithAlias(alias, name), nil
+		return tbl, nil
 	}
 
 	needDoc := includeDoc || hasDoc
@@ -1432,8 +1441,7 @@ func loadCollectionRowsByIDsWithOptions(
 		}
 		rowSlab = nil
 	}
-	out := tbl.cloneWithAlias(alias, name)
-	if len(out.rows) > 0 {
+	if len(tbl.rows) > 0 {
 		// Surviving rows retain the allocated backing slice; keep retainedSlabCharge
 		// charged on budget.used (do not refund in defer).
 		retainedSlabCharge = 0
@@ -1445,9 +1453,9 @@ func loadCollectionRowsByIDsWithOptions(
 				rowSlabHandle.slackBytes += unusedSlabBytes
 				rowSlabHandle.budget = budget
 			}
-			out.pooledSlab = rowSlabHandle
+			tbl.pooledSlab = rowSlabHandle
 			rowSlabHandle = nil
 		}
 	}
-	return out, nil
+	return tbl, nil
 }

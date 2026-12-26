@@ -163,6 +163,19 @@ func (st *sharedProjectorTemplateState) release() error {
 	return nil
 }
 
+// rowFieldProjectorCold holds JSON-only and slow-path template-v1 state so warm
+// RowSchema projectors keep a compact hot struct (<= 96 B).
+type rowFieldProjectorCold struct {
+	requiredNeedles    []projNeedle
+	requiredAnyNeedles []projNeedle
+	unescapeBuf        []byte
+	keyBuf             []byte
+	templateByID       map[uint64]*templateV1Template
+	templatePlans      map[templateV1PlanKey]*templateV1NodePlan
+	lastRootID         uint64
+	lastRootPlan       *templateV1NodePlan
+}
+
 // RowFieldProjector is single-goroutine owned; concurrent workers should each
 // create their own projector or call Clone on a shared parent projector. Close
 // must be called on the parent and each clone when finished to release any
@@ -171,22 +184,22 @@ type RowFieldProjector struct {
 	format                       DocumentFormat
 	numPaths                     int
 	root                         *projectorPathNode
-	requiredNeedles              []projNeedle
-	requiredAnyNeedles           []projNeedle
-	normalizeExtendedJSONNumbers bool
-	fullJSONObjectScan           bool
-	unescapeBuf                  []byte
-	keyBuf                       []byte
 	shared                       *sharedProjectorTemplateState
-	templateByID                 map[uint64]*templateV1Template
-	templatePlans                map[templateV1PlanKey]*templateV1NodePlan
-	lastRootID                   uint64
-	lastRootPlan                 *templateV1NodePlan
 	lazyCol                      *Collection
 	externalNativeRead           *NativeJSONRead // unowned caller/tx snapshot; never closed by Close()
 	rowSchemaFastID              uint64
 	rowSchemaFastPlan            *templateV1NodePlan
+	cold                         *rowFieldProjectorCold
+	normalizeExtendedJSONNumbers bool
+	fullJSONObjectScan           bool
 	closed                       bool
+}
+
+func (p *RowFieldProjector) ensureCold() *rowFieldProjectorCold {
+	if p.cold == nil {
+		p.cold = &rowFieldProjectorCold{}
+	}
+	return p.cold
 }
 
 const (
@@ -570,10 +583,14 @@ func (c *Collection) newRowFieldProjectorWithBounds(paths []string, opts RowFiel
 		format:                       format,
 		numPaths:                     len(paths),
 		root:                         root,
-		requiredNeedles:              needles,
-		requiredAnyNeedles:           anyNeedles,
 		normalizeExtendedJSONNumbers: opts.NormalizeExtendedJSONNumbers,
 		fullJSONObjectScan:           fullJSONObjectScan,
+	}
+	if len(needles) > 0 || len(anyNeedles) > 0 {
+		proj.cold = &rowFieldProjectorCold{
+			requiredNeedles:    needles,
+			requiredAnyNeedles: anyNeedles,
+		}
 	}
 	if format == DocumentFormatTemplateV1 {
 		proj.shared = shared
@@ -765,18 +782,24 @@ func (p *RowFieldProjector) Clone() (*RowFieldProjector, error) {
 	if p.closed {
 		return nil, backenddb.ErrClosed
 	}
+	var cold *rowFieldProjectorCold
+	if p.cold != nil && (len(p.cold.requiredNeedles) > 0 || len(p.cold.requiredAnyNeedles) > 0) {
+		cold = &rowFieldProjectorCold{
+			requiredNeedles:    p.cold.requiredNeedles,
+			requiredAnyNeedles: p.cold.requiredAnyNeedles,
+		}
+	}
 	clone := &RowFieldProjector{
 		format:                       p.format,
 		numPaths:                     p.numPaths,
 		root:                         p.root,
-		requiredNeedles:              p.requiredNeedles,
-		requiredAnyNeedles:           p.requiredAnyNeedles,
 		normalizeExtendedJSONNumbers: p.normalizeExtendedJSONNumbers,
 		fullJSONObjectScan:           p.fullJSONObjectScan,
 		lazyCol:                      p.lazyCol,
 		externalNativeRead:           p.externalNativeRead,
 		rowSchemaFastID:              p.rowSchemaFastID,
 		rowSchemaFastPlan:            p.rowSchemaFastPlan,
+		cold:                         cold,
 	}
 	if p.shared != nil {
 		if !p.shared.retain() {
@@ -789,7 +812,7 @@ func (p *RowFieldProjector) Clone() (*RowFieldProjector, error) {
 			for id, tpl := range p.shared.templates {
 				localTpls[id] = tpl
 			}
-			clone.templateByID = localTpls
+			clone.ensureCold().templateByID = localTpls
 		}
 		p.shared.mu.RUnlock()
 	}
@@ -803,12 +826,7 @@ func (p *RowFieldProjector) Close() error {
 		return nil
 	}
 	p.closed = true
-	p.unescapeBuf = nil
-	p.keyBuf = nil
-	p.templateByID = nil
-	p.templatePlans = nil
-	p.lastRootID = 0
-	p.lastRootPlan = nil
+	p.cold = nil
 	p.lazyCol = nil
 	p.externalNativeRead = nil
 	p.rowSchemaFastID = 0
@@ -929,10 +947,10 @@ func (p *RowFieldProjector) extractJSON(doc []byte, out []ProjectedScalar) (bool
 	if p.fullJSONObjectScan && !json.Valid(doc) {
 		return false, errors.New("collections: malformed JSON document")
 	}
-	if len(p.requiredNeedles) > 0 || len(p.requiredAnyNeedles) > 0 {
+	if cold := p.cold; cold != nil && (len(cold.requiredNeedles) > 0 || len(cold.requiredAnyNeedles) > 0) {
 		hasBackslash := -1
 		hasUnicodeEscape := -1
-		for _, needle := range p.requiredNeedles {
+		for _, needle := range cold.requiredNeedles {
 			if bytes.Index(doc, needle.bytes) < 0 {
 				if needle.safeFromSimpleEscapes {
 					if hasUnicodeEscape < 0 {
@@ -959,10 +977,10 @@ func (p *RowFieldProjector) extractJSON(doc []byte, out []ProjectedScalar) (bool
 				}
 			}
 		}
-		if len(p.requiredAnyNeedles) > 0 {
+		if len(cold.requiredAnyNeedles) > 0 {
 			matched := false
 			anyUnsafe := false
-			for _, needle := range p.requiredAnyNeedles {
+			for _, needle := range cold.requiredAnyNeedles {
 				if bytes.Index(doc, needle.bytes) >= 0 {
 					matched = true
 					break
@@ -1001,7 +1019,9 @@ func (p *RowFieldProjector) extractJSON(doc []byte, out []ProjectedScalar) (bool
 	if p.numPaths == 0 {
 		return true, nil
 	}
-	p.unescapeBuf = p.unescapeBuf[:0]
+	if p.cold != nil {
+		p.cold.unescapeBuf = p.cold.unescapeBuf[:0]
+	}
 	pos := skipJSONWhitespace(doc, 0)
 	if pos >= len(doc) || doc[pos] != '{' {
 		return false, errors.New("collections: malformed JSON document")
@@ -1247,17 +1267,19 @@ func (p *RowFieldProjector) scanJSONKey(doc []byte, pos int) ([]byte, int, error
 		if utf8.Valid(raw) {
 			return raw, i + 1, nil
 		}
-		p.keyBuf = appendNormalizedJSONUTF8(p.keyBuf[:0], raw)
-		return p.keyBuf, i + 1, nil
+		cold := p.ensureCold()
+		cold.keyBuf = appendNormalizedJSONUTF8(cold.keyBuf[:0], raw)
+		return cold.keyBuf, i + 1, nil
 	}
 	if c == '\\' {
-		p.keyBuf = p.keyBuf[:0]
+		cold := p.ensureCold()
+		cold.keyBuf = cold.keyBuf[:0]
 		var err error
-		p.keyBuf, i, err = appendUnescapedJSONString(p.keyBuf, doc, start, i)
+		cold.keyBuf, i, err = appendUnescapedJSONString(cold.keyBuf, doc, start, i)
 		if err != nil {
 			return nil, 0, err
 		}
-		return p.keyBuf, i, nil
+		return cold.keyBuf, i, nil
 	}
 	return nil, 0, errors.New("collections: invalid control character in JSON string")
 }
@@ -1277,18 +1299,20 @@ func (p *RowFieldProjector) parseJSONScalar(doc []byte, pos int, needSkipComplex
 			if utf8.Valid(raw) {
 				return ProjectedScalar{Kind: ProjectedScalarString, Bytes: raw}, i + 1, nil
 			}
-			bufStart := len(p.unescapeBuf)
-			p.unescapeBuf = appendNormalizedJSONUTF8(p.unescapeBuf, raw)
-			return ProjectedScalar{Kind: ProjectedScalarString, Bytes: p.unescapeBuf[bufStart:]}, i + 1, nil
+			cold := p.ensureCold()
+			bufStart := len(cold.unescapeBuf)
+			cold.unescapeBuf = appendNormalizedJSONUTF8(cold.unescapeBuf, raw)
+			return ProjectedScalar{Kind: ProjectedScalarString, Bytes: cold.unescapeBuf[bufStart:]}, i + 1, nil
 		}
 		if c == '\\' {
-			bufStart := len(p.unescapeBuf)
+			cold := p.ensureCold()
+			bufStart := len(cold.unescapeBuf)
 			var err error
-			p.unescapeBuf, i, err = appendUnescapedJSONString(p.unescapeBuf, doc, start, i)
+			cold.unescapeBuf, i, err = appendUnescapedJSONString(cold.unescapeBuf, doc, start, i)
 			if err != nil {
 				return ProjectedScalar{}, 0, err
 			}
-			return ProjectedScalar{Kind: ProjectedScalarString, Bytes: p.unescapeBuf[bufStart:]}, i, nil
+			return ProjectedScalar{Kind: ProjectedScalarString, Bytes: cold.unescapeBuf[bufStart:]}, i, nil
 		}
 		return ProjectedScalar{}, 0, errors.New("collections: invalid control character in JSON string")
 	case 't':
@@ -1547,15 +1571,18 @@ func parseHex4(b []byte) (rune, bool) {
 // --- Template-V1 projector ---
 
 func (p *RowFieldProjector) cacheTemplate(id uint64, tpl *templateV1Template) {
-	if p.templateByID == nil {
-		p.templateByID = make(map[uint64]*templateV1Template, 4)
+	cold := p.ensureCold()
+	if cold.templateByID == nil {
+		cold.templateByID = make(map[uint64]*templateV1Template, 4)
 	}
-	p.templateByID[id] = tpl
+	cold.templateByID[id] = tpl
 }
 
 func (p *RowFieldProjector) lookupTemplate(id uint64) (*templateV1Template, error) {
-	if tpl, ok := p.templateByID[id]; ok {
-		return tpl, nil
+	if p.cold != nil {
+		if tpl, ok := p.cold.templateByID[id]; ok {
+			return tpl, nil
+		}
 	}
 	shared := p.shared
 	if shared == nil {
@@ -1628,16 +1655,18 @@ func (p *RowFieldProjector) lookupTemplate(id uint64) (*templateV1Template, erro
 }
 
 func (p *RowFieldProjector) planForTemplate(templateID uint64, node *projectorPathNode) (*templateV1NodePlan, error) {
-	if node == p.root && templateID == p.lastRootID && p.lastRootPlan != nil {
-		return p.lastRootPlan, nil
-	}
 	key := templateV1PlanKey{templateID: templateID, node: node}
-	if plan, ok := p.templatePlans[key]; ok {
-		if node == p.root {
-			p.lastRootID = templateID
-			p.lastRootPlan = plan
+	if p.cold != nil {
+		if node == p.root && templateID == p.cold.lastRootID && p.cold.lastRootPlan != nil {
+			return p.cold.lastRootPlan, nil
 		}
-		return plan, nil
+		if plan, ok := p.cold.templatePlans[key]; ok {
+			if node == p.root {
+				p.cold.lastRootID = templateID
+				p.cold.lastRootPlan = plan
+			}
+			return plan, nil
+		}
 	}
 	tpl, err := p.lookupTemplate(templateID)
 	if err != nil {
@@ -1671,13 +1700,14 @@ func (p *RowFieldProjector) planForTemplate(templateID uint64, node *projectorPa
 		steps:        steps,
 		slottedSteps: slottedSteps,
 	}
-	if p.templatePlans == nil {
-		p.templatePlans = make(map[templateV1PlanKey]*templateV1NodePlan, 4)
+	cold := p.ensureCold()
+	if cold.templatePlans == nil {
+		cold.templatePlans = make(map[templateV1PlanKey]*templateV1NodePlan, 4)
 	}
-	p.templatePlans[key] = plan
+	cold.templatePlans[key] = plan
 	if node == p.root {
-		p.lastRootID = templateID
-		p.lastRootPlan = plan
+		cold.lastRootID = templateID
+		cold.lastRootPlan = plan
 	}
 	return plan, nil
 }
@@ -1700,8 +1730,10 @@ func (p *RowFieldProjector) extractTemplateV1(doc []byte, out []ProjectedScalar)
 				templates:        make(map[uint64]*templateV1Template, 4),
 				templateResolver: nextResolver,
 			},
-			templateByID:  make(map[uint64]*templateV1Template, 4),
-			templatePlans: make(map[templateV1PlanKey]*templateV1NodePlan, 4),
+			cold: &rowFieldProjectorCold{
+				templateByID:  make(map[uint64]*templateV1Template, 4),
+				templatePlans: make(map[templateV1PlanKey]*templateV1NodePlan, 4),
+			},
 		}
 		return tmp.extractTemplateV1(prepared[0], out)
 	}

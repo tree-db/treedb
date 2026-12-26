@@ -832,19 +832,182 @@ func TestTextV2RewriteBlockCacheBoundedLRUParityLegacyAndNative(t *testing.T) {
 				t.Fatalf("search result IDs mismatch capped=%d uncapped=%d", len(cappedIDs), len(uncappedIDs))
 			}
 
-			if !native {
-				// Ultra-small cap smaller than a single block must retain 0 bytes yet
-				// still produce identical rewrite outcomes.
-				tinyRW, tinyStorage, tinyIDs, tinyCache := runMode(t, false, 64)
-				if tinyCache == nil {
-					t.Fatal("expected tiny rewrite block cache to be instantiated")
+			// Ultra-small cap smaller than a single block must retain 0 bytes yet
+			// still produce identical rewrite outcomes on both legacy and native.
+			tinyRW, tinyStorage, tinyIDs, tinyCache := runMode(t, native, 64)
+			if tinyCache == nil {
+				t.Fatal("expected tiny rewrite block cache to be instantiated")
+			}
+			if tinyCache.peakBytes != 0 || tinyCache.retainedBytes != 0 {
+				t.Fatalf("tiny cap (64B) retained bytes: peak=%d retained=%d want 0", tinyCache.peakBytes, tinyCache.retainedBytes)
+			}
+			if tinyRW != uncappedRW || tinyStorage != uncappedStorage || !reflect.DeepEqual(tinyIDs, uncappedIDs) {
+				t.Fatalf("tiny cap mismatch rw=%+v storage=%+v ids=%d", tinyRW, tinyStorage, len(tinyIDs))
+			}
+		})
+	}
+}
+
+func TestTextV2RewriteBlockCacheNativeRepeatedReloadsUnderTightCOWBudget(t *testing.T) {
+	const docsN = 384 // 3 full norm/docmap blocks (128 docs/block)
+	const tightHeadroomBytes = uint64(32 << 20)
+
+	for _, tc := range []struct {
+		name             string
+		cacheCap         int
+		wantMinEvictions uint64
+		wantMaxRetained  int
+	}{
+		{
+			name:             "lru_8k_repeated_reloads",
+			cacheCap:         8192,
+			wantMinEvictions: 20,
+			wantMaxRetained:  8192,
+		},
+		{
+			name:             "uncached_64b_repeated_reloads",
+			cacheCap:         64,
+			wantMinEvictions: 0,
+			wantMaxRetained:  0,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			opts := treedb.OptionsFor(treedb.ProfileNoWALFast, dir)
+			opts.MemtableMode = "cow_btree"
+			limits := treedb.DefaultCOWMemtableLimits()
+			limits.MaxInFlightBytes = 128 << 20
+			limits.MaxGenerationBytes = 128 << 20
+			limits.MaxTotalBytes = 256 << 20
+			limits.MaxRetiredBytes = 256 << 20
+			opts.COWMemtableLimits = limits
+			opts.DisableBackgroundPrune = true
+			opts.BackgroundCheckpointInterval = -1
+			opts.BackgroundCheckpointIdleDuration = -1
+
+			d, err := treedb.Open(opts)
+			if err != nil {
+				t.Fatalf("treedb.Open: %v", err)
+			}
+			b, err := d.NativeSemanticBackend()
+			if err != nil {
+				_ = d.Close()
+				t.Fatalf("NativeSemanticBackend: %v", err)
+			}
+			manager := NewCollectionManager(b)
+			cut, err := b.CaptureNativeSemanticState()
+			if err != nil {
+				_ = manager.Close()
+				_ = d.Close()
+				t.Fatalf("CaptureNativeSemanticState: %v", err)
+			}
+			budget := cut.NativeAllocator().(nativeHNSWAdmissionBudget)
+			if err := cut.Close(); err != nil {
+				_ = manager.Close()
+				_ = d.Close()
+				t.Fatalf("cut.Close: %v", err)
+			}
+			t.Cleanup(func() {
+				if err := manager.Close(); err != nil {
+					t.Errorf("manager.Close: %v", err)
 				}
-				if tinyCache.peakBytes != 0 || tinyCache.retainedBytes != 0 {
-					t.Fatalf("tiny cap (64B) retained bytes: peak=%d retained=%d want 0", tinyCache.peakBytes, tinyCache.retainedBytes)
+				if err := d.Close(); err != nil {
+					t.Errorf("d.Close: %v", err)
 				}
-				if tinyRW != uncappedRW || tinyStorage != uncappedStorage || !reflect.DeepEqual(tinyIDs, uncappedIDs) {
-					t.Fatalf("tiny cap mismatch rw=%+v storage=%+v ids=%d", tinyRW, tinyStorage, len(tinyIDs))
+				if s := budget.Stats(); s.TotalBytes != 0 || s.ExternalLeases != 0 {
+					t.Errorf("native budget leaked on close: %+v", s)
 				}
+			})
+
+			if _, err := manager.CreateCollection(&CollectionMeta{Name: "docs"}); err != nil {
+				t.Fatalf("CreateCollection: %v", err)
+			}
+			col, err := manager.OpenCollection("docs")
+			if err != nil {
+				t.Fatalf("OpenCollection: %v", err)
+			}
+			ids := make([][]byte, docsN)
+			docs := make([][]byte, docsN)
+			for i := 0; i < docsN; i++ {
+				ids[i] = []byte(fmt.Sprintf("repo/pkg%02d/file_%04d.go", i%8, i))
+				docs[i] = []byte(fmt.Sprintf(`{"title":"mod%02d","body":"shared refund bucket%02d lane%02d"}`, i%8, i%16, i%12))
+			}
+			if _, err := col.InsertBatch(ids, docs); err != nil {
+				t.Fatalf("InsertBatch: %v", err)
+			}
+			def := TextIndexDefinition{
+				Name:    "lexical",
+				Version: TextIndexVersionV2,
+				Fields:  []TextIndexField{{Field: "title"}, {Field: "body"}},
+			}
+			if _, _, err := col.CreateTextIndex(def); err != nil {
+				t.Fatalf("CreateTextIndex: %v", err)
+			}
+			// Introduce 1 small update so rewrite scans all ~38 terms across all 3
+			// norm/docmap blocks, forcing >100 cache evictions and reloads.
+			if _, _, err := col.Update(ids[0], func([]byte) ([]byte, bool, error) {
+				return []byte(`{"title":"revised","body":"shared updated"}`), true, nil
+			}); err != nil {
+				t.Fatalf("Update: %v", err)
+			}
+
+			// Pin COW headroom down to tightHeadroomBytes while RewriteTextIndex runs.
+			if err := b.JoinNativeSemanticCleanup(); err != nil {
+				t.Fatalf("JoinNativeSemanticCleanup: %v", err)
+			}
+			capCut, err := b.CaptureNativeSemanticState()
+			if err != nil {
+				t.Fatalf("CaptureNativeSemanticState: %v", err)
+			}
+			blocker, err := capCut.NativeAllocator().AdmitNativeBytes(0)
+			if err != nil {
+				_ = capCut.Close()
+				t.Fatalf("AdmitNativeBytes: %v", err)
+			}
+			_ = capCut.Close()
+			beforeStats := budget.Stats()
+			avail := budget.Limits().MaxInFlightBytes - beforeStats.ReservedBytes
+			if avail > tightHeadroomBytes {
+				if err := blocker.Resize(avail - tightHeadroomBytes); err != nil {
+					blocker.Close()
+					t.Fatalf("blocker.Resize: %v", err)
+				}
+			}
+
+			var captured *textV2RewriteBlockCache
+			restore := setTextV2RewriteBlockCacheTestHook(tc.cacheCap, func(c *textV2RewriteBlockCache) {
+				captured = c
+			})
+			rwStats, rwErr := col.RewriteTextIndex("lexical", TextIndexRewriteOptions{})
+			restore()
+			blocker.Close()
+
+			if rwErr != nil {
+				t.Fatalf("RewriteTextIndex under tight %d MiB COW headroom failed: %v", tightHeadroomBytes>>20, rwErr)
+			}
+			if rwStats.Noop || rwStats.TermsRewritten == 0 || rwStats.StalePostingsPurged == 0 {
+				t.Fatalf("unexpected rewrite stats: %+v", rwStats)
+			}
+			if captured == nil {
+				t.Fatal("expected rewrite block cache to be instantiated")
+			}
+			if captured.peakBytes > tc.wantMaxRetained {
+				t.Fatalf("cache peakBytes=%d want <= %d", captured.peakBytes, tc.wantMaxRetained)
+			}
+			if captured.evictions < tc.wantMinEvictions {
+				t.Fatalf("cache evictions=%d want >= %d (misses=%d)", captured.evictions, tc.wantMinEvictions, captured.misses)
+			}
+			if captured.misses < 60 {
+				t.Fatalf("expected >= 60 reloads to stress cache eviction, got misses=%d", captured.misses)
+			}
+			if captured.liveCharge != 0 || captured.srcCharge != 0 || captured.cowLease != nil {
+				t.Fatalf("cache COW lease not cleanly released on rewrite exit: live=%d src=%d lease=%v", captured.liveCharge, captured.srcCharge, captured.cowLease)
+			}
+			// Peak COW charge must stay tightly bounded by cache cap + 1 block + 1
+			// temporary source buffer, NEVER accumulating across 100+ reloads.
+			maxExpectedCowBytes := uint64(tc.wantMaxRetained) + (64 << 10)
+			if captured.peakCowBytes == 0 || captured.peakCowBytes > maxExpectedCowBytes {
+				t.Fatalf("cache peakCowBytes=%d want in (0, %d] across %d reloads", captured.peakCowBytes, maxExpectedCowBytes, captured.misses)
 			}
 		})
 	}

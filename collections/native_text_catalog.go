@@ -179,6 +179,54 @@ func (n *nativeTextCatalog) withRecord(root string, key []byte, consume func([]b
 	return true, consume(value)
 }
 
+// withRecordAdmitted confines a borrowed inline record (or pointer-backed value
+// admitted via sourceAdmit) to one synchronous private codec call under the
+// original read exclusion. Unlike withRecord, temporary source buffer admission
+// is delegated to sourceAdmit and decoded-storage lifetime admission is owned
+// by the caller (e.g., a byte-bounded rewrite LRU cache that releases on
+// eviction).
+func (n *nativeTextCatalog) withRecordAdmitted(root string, key []byte, sourceAdmit func(uint64) error, consume func([]byte) error) (bool, error) {
+	r := n.read
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	domain, err := r.borrowedNamedDomain(n.relative(root))
+	if errors.Is(err, tree.ErrKeyNotFound) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	scratch, err := r.physicalScratch()
+	if err != nil {
+		return false, err
+	}
+	entry, err := domain.getEntry(key, scratch, r.readLeaf)
+	if errors.Is(err, tree.ErrKeyNotFound) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if entry.Flags&node.FlagTombstone != 0 {
+		return false, nil
+	}
+	var value []byte
+	if entry.Flags&node.FlagPointer != 0 {
+		value, err = r.readValue(entry.ValuePtr, sourceAdmit)
+		if err != nil {
+			return false, err
+		}
+	} else {
+		if sourceAdmit != nil {
+			if err := sourceAdmit(memtable.COWAllocationCharge(uint64(len(entry.Value)))); err != nil {
+				return false, err
+			}
+		}
+		value = entry.Value
+	}
+	return true, consume(value)
+}
+
 // normBlockSelected is a convenience wrapper around normBlockSelectedInto.
 func (n *nativeTextCatalog) normBlockSelected(root string, key []byte, allowed *textV2SearchOrdinalAllowSet) (decoded textV2SearchNormBlock, found bool, err error) {
 	return n.normBlockSelectedInto(textV2SearchNormBlock{}, root, key, allowed)

@@ -3194,7 +3194,7 @@ func leafPackWriterUsesCompactOuterLeaves(w LeafPageLog) bool {
 	for depth := 0; depth < 8 && cur != nil; depth++ {
 		switch v := cur.(type) {
 		case *rewriteWriter:
-			return v != nil
+			return v.leafPagesUseCompactPayload()
 		case *leafPageLogWithRecordLengthHints:
 			if v == nil {
 				return false

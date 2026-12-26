@@ -1732,6 +1732,11 @@ func TestLeafPackFastAuto_SmallCompactCollectionWithDeferredSystemLeafDoesNotFal
 	if !leafPackWriterUsesCompactOuterLeaves(d.leafPageLog) {
 		t.Fatal("expected installed rewriteWriter leafPageLog to report compact outer-leaf capability")
 	}
+	leafLog.leafDictUseRawPages = true
+	if leafPackWriterUsesCompactOuterLeaves(d.leafPageLog) {
+		t.Fatal("expected rewriteWriter with leafDictUseRawPages=true to report non-compact outer-leaf mode")
+	}
+	leafLog.leafDictUseRawPages = false
 
 	// Seed a standalone sub-4KiB collection tree + 1-entry system collection
 	// descriptor so SystemRootPageID has a single outer leaf (< 300 B compact)

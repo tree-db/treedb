@@ -985,6 +985,90 @@ func TestPurgeReadCaches_BackendReadCacheHooksLifecycle(t *testing.T) {
 	}
 }
 
+func TestPurgeReadCaches_PublicDBAndCachingNonBlockingUnderContendedValueLog(t *testing.T) {
+	dir := t.TempDir()
+	opts := purgeTestOptions(dir)
+	d, err := treedb.Open(opts)
+	if err != nil {
+		t.Fatalf("treedb.Open: %v", err)
+	}
+	defer func() { _ = d.Close() }()
+
+	for i := 0; i < 96; i++ {
+		if err := d.Set(purgeTestKey(i), purgeTestValue(i)); err != nil {
+			t.Fatalf("Set(%d): %v", i, err)
+		}
+	}
+	if err := d.Checkpoint(); err != nil {
+		t.Fatalf("Checkpoint: %v", err)
+	}
+	// Add uncheckpointed keys so both backend and cached value-log readers populate caches.
+	for i := 96; i < 128; i++ {
+		if err := d.Set(purgeTestKey(i), purgeTestValue(i)); err != nil {
+			t.Fatalf("Set(memtable %d): %v", i, err)
+		}
+	}
+	for pass := 0; pass < 2; pass++ {
+		for i := 0; i < 128; i++ {
+			if _, err := d.Get(purgeTestKey(i)); err != nil {
+				t.Fatalf("Get(%d): %v", i, err)
+			}
+		}
+	}
+	if !d.HasRetainedReadCaches() {
+		t.Fatal("expected retained read caches before concurrent Get/Purge hammer")
+	}
+
+	// Hammer concurrent point Gets (which acquire value-log file cacheMu/scratchMu
+	// and cached valueLogReaderMu) alongside rapid non-blocking HasRetainedReadCaches
+	// and PurgeReadCaches calls, verifying every probe/purge completes promptly.
+	var stop atomic.Bool
+	var readers sync.WaitGroup
+	for w := 0; w < 4; w++ {
+		w := w
+		readers.Add(1)
+		go func() {
+			defer readers.Done()
+			for step := 0; !stop.Load(); step++ {
+				k := purgeTestKey((step*13 + w*29) % 128)
+				got, err := d.Get(k)
+				if err != nil {
+					t.Errorf("concurrent Get: %v", err)
+					return
+				}
+				if len(got) == 0 {
+					t.Errorf("empty value on concurrent Get")
+					return
+				}
+			}
+		}()
+	}
+
+	for iter := 0; iter < 40; iter++ {
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			_ = d.HasRetainedReadCaches()
+			d.PurgeReadCaches()
+		}()
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+			stop.Store(true)
+			readers.Wait()
+			t.Fatalf("HasRetainedReadCaches/PurgeReadCaches stalled on iteration %d", iter)
+		}
+	}
+	stop.Store(true)
+	readers.Wait()
+
+	// Once readers stop, a final uncontended PurgeReadCaches reclaims all caches.
+	d.PurgeReadCaches()
+	if d.HasRetainedReadCaches() {
+		t.Fatal("expected HasRetainedReadCaches() == false after readers stopped and final PurgeReadCaches() ran")
+	}
+}
+
 func BenchmarkPurgeReadCaches_Empty(b *testing.B) {
 	dir := b.TempDir()
 	opts := purgeTestOptions(dir)

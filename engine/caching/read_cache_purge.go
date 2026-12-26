@@ -2,11 +2,15 @@ package caching
 
 // HasRetainedReadCaches reports whether the cached layer's value-log reader
 // currently retains decoded grouped-frame, prefix, or decode-scratch caches.
+// It uses non-blocking lock admission and conservatively reports true when a
+// reader swap holds valueLogReaderMu for write.
 func (db *DB) HasRetainedReadCaches() bool {
 	if db == nil || db.closing.Load() {
 		return false
 	}
-	db.valueLogReaderMu.RLock()
+	if !db.valueLogReaderMu.TryRLock() {
+		return true
+	}
 	reader := db.valueLogReader
 	var retained bool
 	if reader != nil {
@@ -16,11 +20,19 @@ func (db *DB) HasRetainedReadCaches() bool {
 	return retained
 }
 
-// PurgeReadCaches releases all decoded grouped-frame, prefix, and
-// decode-scratch caches held by the cached layer's value-log reader.
+// PurgeReadCaches releases unpinned decoded grouped-frame, prefix, and
+// decode-scratch caches held by the cached layer's value-log reader without
+// blocking behind active value-log readers or reader swaps.
 func (db *DB) PurgeReadCaches() {
 	if db == nil || db.closing.Load() {
 		return
 	}
-	db.clearValueLogGroupedFrameCache()
+	if !db.valueLogReaderMu.TryRLock() {
+		return
+	}
+	reader := db.valueLogReader
+	if reader != nil {
+		reader.PurgeReadCachesNonBlocking()
+	}
+	db.valueLogReaderMu.RUnlock()
 }

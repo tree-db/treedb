@@ -188,4 +188,102 @@ func TestReadCacheTracking_SynchronizesPausedMarkAndClearWithRetirement(t *testi
 			t.Fatal("expected HasRetainedReadCaches() == false after concurrent clear+retire")
 		}
 	})
+
+	t.Run("non_blocking_probe_and_purge_skip_busy_file_and_manager_locks", func(t *testing.T) {
+		dir := t.TempDir()
+		id1 := writeGroupedSeg(dir, 1)
+		id2 := writeGroupedSeg(dir, 2)
+
+		registry := rootpublication.NewIdentityPinRegistry()
+		m, err := NewManagerWithStableResourcePinRegistry(dir, registry)
+		if err != nil {
+			t.Fatalf("NewManager: %v", err)
+		}
+		defer func() { _ = m.Close() }()
+
+		f1 := m.files[id1]
+		f2 := m.files[id2]
+		dirtyFile(f1)
+		dirtyFile(f2)
+
+		// Hold f1.cacheMu (simulating an active reader on f1): HasRetainedReadCaches
+		// and PurgeReadCachesNonBlocking must both return immediately while still
+		// purging uncontended f2.
+		f1.cacheMu.Lock()
+		probeDone := make(chan bool, 1)
+		go func() {
+			probeDone <- m.HasRetainedReadCaches()
+		}()
+		select {
+		case got := <-probeDone:
+			if !got {
+				f1.cacheMu.Unlock()
+				t.Fatal("expected HasRetainedReadCaches() == true when f1 is dirty and cacheMu is held")
+			}
+		case <-time.After(2 * time.Second):
+			f1.cacheMu.Unlock()
+			t.Fatal("HasRetainedReadCaches() blocked on f1.cacheMu")
+		}
+
+		purgeDone := make(chan struct{})
+		go func() {
+			defer close(purgeDone)
+			m.PurgeReadCachesNonBlocking()
+		}()
+		select {
+		case <-purgeDone:
+		case <-time.After(2 * time.Second):
+			f1.cacheMu.Unlock()
+			t.Fatal("PurgeReadCachesNonBlocking() blocked on f1.cacheMu")
+		}
+		if f2.hasRetainedReadCaches() {
+			f1.cacheMu.Unlock()
+			t.Fatal("expected uncontended f2 to be purged while f1.cacheMu was held")
+		}
+		if got := m.dirtyReadCacheFiles.Load(); got != 1 {
+			f1.cacheMu.Unlock()
+			t.Fatalf("expected dirtyReadCacheFiles == 1 (busy f1 retained), got %d", got)
+		}
+		f1.cacheMu.Unlock()
+
+		// Hold m.mu.Lock() (simulating segment registration/retirement): both
+		// HasRetainedReadCaches and PurgeReadCachesNonBlocking must return immediately.
+		m.mu.Lock()
+		mgrProbeDone := make(chan bool, 1)
+		go func() {
+			mgrProbeDone <- m.HasRetainedReadCaches()
+		}()
+		select {
+		case got := <-mgrProbeDone:
+			if !got {
+				m.mu.Unlock()
+				t.Fatal("expected HasRetainedReadCaches() == true when m.mu is write-locked and dirtyReadCacheFiles > 0")
+			}
+		case <-time.After(2 * time.Second):
+			m.mu.Unlock()
+			t.Fatal("HasRetainedReadCaches() blocked on m.mu")
+		}
+
+		mgrPurgeDone := make(chan struct{})
+		go func() {
+			defer close(mgrPurgeDone)
+			m.PurgeReadCachesNonBlocking()
+		}()
+		select {
+		case <-mgrPurgeDone:
+		case <-time.After(2 * time.Second):
+			m.mu.Unlock()
+			t.Fatal("PurgeReadCachesNonBlocking() blocked on m.mu")
+		}
+		m.mu.Unlock()
+
+		// Once locks release, PurgeReadCachesNonBlocking reclaims f1 completely.
+		m.PurgeReadCachesNonBlocking()
+		if got := m.dirtyReadCacheFiles.Load(); got != 0 {
+			t.Fatalf("dirtyReadCacheFiles after final PurgeReadCachesNonBlocking = %d, want 0", got)
+		}
+		if m.HasRetainedReadCaches() {
+			t.Fatal("expected HasRetainedReadCaches() == false after final PurgeReadCachesNonBlocking")
+		}
+	})
 }

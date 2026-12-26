@@ -154,8 +154,8 @@ func TestW11_4_RowFieldProjectorFastPlanZeroMapAllocs(t *testing.T) {
 	if proj.rowSchemaFastID == 0 || proj.rowSchemaFastPlan == nil {
 		t.Fatalf("expected active rowSchemaFastPlan, got id=%d plan=%v", proj.rowSchemaFastID, proj.rowSchemaFastPlan)
 	}
-	if proj.templateByID != nil || proj.templatePlans != nil {
-		t.Fatalf("expected lazy nil maps on fast-plan creation, got templateByID=%v templatePlans=%v", proj.templateByID, proj.templatePlans)
+	if proj.cold != nil {
+		t.Fatalf("expected lazy nil cold state on fast-plan creation, got cold=%+v", proj.cold)
 	}
 
 	var out [2]ProjectedScalar
@@ -169,8 +169,8 @@ func TestW11_4_RowFieldProjectorFastPlanZeroMapAllocs(t *testing.T) {
 	if out[1].Kind != ProjectedScalarString || string(out[1].Bytes) != "alpha" {
 		t.Fatalf("out[1]=%+v, want string(alpha)", out[1])
 	}
-	if proj.templateByID != nil || proj.templatePlans != nil {
-		t.Fatalf("fast-plan Extract must leave slow-path maps nil, got templateByID=%v templatePlans=%v", proj.templateByID, proj.templatePlans)
+	if proj.cold != nil {
+		t.Fatalf("fast-plan Extract must leave cold state nil, got cold=%+v", proj.cold)
 	}
 
 	// Clone must also keep slow-path maps lazily nil on the fast path.
@@ -183,15 +183,15 @@ func TestW11_4_RowFieldProjectorFastPlanZeroMapAllocs(t *testing.T) {
 			t.Errorf("clone.Close: %v", err)
 		}
 	}()
-	if clone.templateByID != nil || clone.templatePlans != nil {
-		t.Fatalf("Clone must keep slow-path maps nil, got templateByID=%v templatePlans=%v", clone.templateByID, clone.templatePlans)
+	if clone.cold != nil {
+		t.Fatalf("Clone must keep cold state nil, got cold=%+v", clone.cold)
 	}
 	var cloneOut [2]ProjectedScalar
 	if ok, err := clone.Extract(stored1, cloneOut[:]); err != nil || !ok || cloneOut[0].Int64 != 500 || string(cloneOut[1].Bytes) != "alpha" {
 		t.Fatalf("clone fast-plan Extract mismatch: ok=%v err=%v out=%+v", ok, err, cloneOut)
 	}
-	if clone.templateByID != nil || clone.templatePlans != nil {
-		t.Fatalf("clone fast-plan Extract must leave slow-path maps nil")
+	if clone.cold != nil {
+		t.Fatalf("clone fast-plan Extract must leave cold state nil")
 	}
 
 	// Insert a document omitting the nullable meta field (different root template ID -> slow path fallback!).
@@ -213,8 +213,8 @@ func TestW11_4_RowFieldProjectorFastPlanZeroMapAllocs(t *testing.T) {
 			t.Errorf("proj2.Close: %v", err)
 		}
 	}()
-	if proj2.templateByID != nil || proj2.templatePlans != nil {
-		t.Fatalf("expected lazy nil maps on proj2 creation")
+	if proj2.cold != nil {
+		t.Fatalf("expected lazy nil cold state on proj2 creation")
 	}
 	var out2 [2]ProjectedScalar
 	ok, err = proj2.Extract(stored2, out2[:])
@@ -225,8 +225,8 @@ func TestW11_4_RowFieldProjectorFastPlanZeroMapAllocs(t *testing.T) {
 		out2[1].Kind != ProjectedScalarString || string(out2[1].Bytes) != "beta" {
 		t.Fatalf("slow-path Extract mismatch: %+v", out2)
 	}
-	if len(proj2.templateByID) == 0 || len(proj2.templatePlans) == 0 {
-		t.Fatalf("expected slow-path maps lazily populated, got len(templateByID)=%d len(templatePlans)=%d", len(proj2.templateByID), len(proj2.templatePlans))
+	if proj2.cold == nil || len(proj2.cold.templateByID) == 0 || len(proj2.cold.templatePlans) == 0 {
+		t.Fatalf("expected slow-path maps lazily populated, got cold=%+v", proj2.cold)
 	}
 }
 

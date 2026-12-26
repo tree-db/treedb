@@ -2452,7 +2452,9 @@ func (t *NativeJSONTxn) clearAndPromoteTemplateScratchLocked() {
 		}
 	}
 	if sc := t.templateScratch; sc != nil {
-		clear(sc.templatePrepared)
+		if sc.templatePrepared != nil {
+			clear(sc.templatePrepared[:cap(sc.templatePrepared)])
+		}
 		if cap(sc.templatePrepared) > nativeJSONTxnTemplateScratchMaxCap {
 			sc.templatePrepared = nil
 		} else if sc.templatePrepared != nil {

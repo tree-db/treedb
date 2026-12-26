@@ -652,6 +652,104 @@ func TestW12_3_TrackPointDepSlabReuseNoAliasing(t *testing.T) {
 	}
 }
 
+func TestW12_3_TemplateScratchClearsAllPreparedSlotsOnReuse(t *testing.T) {
+	_, mgr, recCol, _ := w12_3_openTemplateFixture(t, false)
+
+	// Run a pooled tx with 1 document so templateScratch.templatePrepared is
+	// initialized (cap >= 4) and truncated to len 0 on releasePooled.
+	tx1, err := mgr.nativeJSON.beginPooled(recCol.name)
+	if err != nil {
+		t.Fatalf("tx1 beginPooled: %v", err)
+	}
+	if err := tx1.InsertBatchInto(recCol.name, [][]byte{w12_3_encodeKey(1)}, [][]byte{w12_3_makeRecordDoc(t, 1, 10, "one", true)}); err != nil {
+		_ = tx1.releasePooled()
+		t.Fatalf("tx1 InsertBatchInto: %v", err)
+	}
+	sc1 := tx1.templateScratch
+	if sc1 == nil {
+		_ = tx1.releasePooled()
+		t.Fatalf("expected tx1.templateScratch to be initialized")
+	}
+	if err := tx1.Commit(); err != nil {
+		_ = tx1.releasePooled()
+		t.Fatalf("tx1 Commit: %v", err)
+	}
+	if err := tx1.releasePooled(); err != nil {
+		t.Fatalf("tx1 releasePooled: %v", err)
+	}
+	if len(sc1.templatePrepared) != 0 {
+		t.Fatalf("after tx1 release: len(templatePrepared)=%d, want 0", len(sc1.templatePrepared))
+	}
+	for i, s := range sc1.templatePrepared[:cap(sc1.templatePrepared)] {
+		if s != nil {
+			t.Fatalf("after tx1 release: templatePrepared[%d] not cleared (len=%d)", i, len(s))
+		}
+	}
+
+	// Reuse a pooled tx (seeding sc1 directly if sync.Pool dropped under -race)
+	// with 4 documents including a large (> 64 KiB) document so conversion arena
+	// exceeds nativeJSONTxnTemplateArenaMaxCap, then verify every slot in
+	// sc.templatePrepared[:cap] is nil after releasePooled.
+	tx2, err := mgr.nativeJSON.beginPooled(recCol.name)
+	if err != nil {
+		t.Fatalf("tx2 beginPooled: %v", err)
+	}
+	if tx2.templateScratch == nil {
+		tx2.templateScratch = sc1
+	}
+	sc2 := tx2.templateScratch
+	largeTag := string(bytes.Repeat([]byte("L"), nativeJSONTxnTemplateArenaMaxCap+4096))
+	ids4 := [][]byte{
+		w12_3_encodeKey(2),
+		w12_3_encodeKey(3),
+		w12_3_encodeKey(4),
+		w12_3_encodeKey(5),
+	}
+	docs4 := [][]byte{
+		w12_3_makeRecordDoc(t, 2, 20, "two", true),
+		w12_3_makeRecordDoc(t, 3, 30, "three", false),
+		w12_3_makeRecordDoc(t, 4, 40, "four", true),
+		w12_3_makeRecordDoc(t, 5, 50, largeTag, true),
+	}
+	if err := tx2.InsertBatchInto(recCol.name, ids4, docs4); err != nil {
+		_ = tx2.releasePooled()
+		t.Fatalf("tx2 InsertBatchInto(4 docs): %v", err)
+	}
+	if err := tx2.Commit(); err != nil {
+		_ = tx2.releasePooled()
+		t.Fatalf("tx2 Commit: %v", err)
+	}
+	if err := tx2.Close(); err != nil {
+		_ = tx2.releasePooled()
+		t.Fatalf("tx2 Close: %v", err)
+	}
+	if len(sc2.templatePrepared) != 0 {
+		_ = tx2.releasePooled()
+		t.Fatalf("after tx2 Close: len(templatePrepared)=%d, want 0", len(sc2.templatePrepared))
+	}
+	if cap(sc2.templatePrepared) < 4 {
+		_ = tx2.releasePooled()
+		t.Fatalf("after tx2 Close: cap(templatePrepared)=%d, want >= 4", cap(sc2.templatePrepared))
+	}
+	for i, s := range sc2.templatePrepared[:cap(sc2.templatePrepared)] {
+		if s != nil {
+			_ = tx2.releasePooled()
+			t.Fatalf("after tx2 Close: templatePrepared[%d] retained []byte reference (len=%d)!", i, len(s))
+		}
+	}
+	if sc2.templateConversionArena != nil {
+		_ = tx2.releasePooled()
+		t.Fatalf("after tx2 Close: templateConversionArena not detached")
+	}
+	if cap(tx2.templateArena) > nativeJSONTxnTemplateArenaMaxCap {
+		_ = tx2.releasePooled()
+		t.Fatalf("after tx2 Close: oversized templateArena retained (cap=%d > %d)", cap(tx2.templateArena), nativeJSONTxnTemplateArenaMaxCap)
+	}
+	if err := tx2.releasePooled(); err != nil {
+		t.Fatalf("tx2 releasePooled: %v", err)
+	}
+}
+
 func BenchmarkW12_3_SmallNativeTxUpdateInsertCommit(b *testing.B) {
 	ctx := context.Background()
 	_, mgr, recCol, evCol := w12_3_openTemplateFixture(b, true)

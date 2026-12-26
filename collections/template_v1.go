@@ -474,6 +474,9 @@ func prepareTemplateV1InsertDocumentsWithOptions(documents [][]byte, fallback te
 	var prepared [][]byte
 	if scratch != nil && cap(scratch.templatePrepared) >= len(documents) {
 		prepared = scratch.templatePrepared[:len(documents)]
+		if len(prepared) > len(scratch.templatePrepared) {
+			scratch.templatePrepared = prepared
+		}
 	} else {
 		preparedCap := len(documents)
 		if scratch != nil && preparedCap < 4 {

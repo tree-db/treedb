@@ -430,6 +430,11 @@ func CompressFloat64(dst []byte, values []float64, sc *Scratch) ([]byte, error) 
 		return dst, nil
 	}
 
+	// Next try ALP for decimal-scaled floats and skewed heavy hitters.
+	if out, ok := tryCompressALP64(dst, values, s); ok {
+		return out, nil
+	}
+
 	// Next try FloatMult for decimal-scaled prices/metrics.
 	if base := detectFloatMult64(values); base > 0 {
 		pri := s.ensurePrimary64(n)
@@ -526,6 +531,11 @@ func DecompressFloat64(dst []float64, src []byte, rows int, sc *Scratch) ([]floa
 		}
 		joinFloatQuant64(dst, pri, sec, k)
 		return dst, nil
+	case ModeALP:
+		if err := decodeALP64(dst, src[pos:], rows); err != nil {
+			return nil, err
+		}
+		return dst, nil
 	default:
 		return nil, errUnsupportedMode()
 	}
@@ -555,6 +565,10 @@ func CompressFloat32(dst []byte, values []float32, sc *Scratch) ([]byte, error) 
 		dst = encodeLatentStream64(dst, &s.ans, pri64, 32)
 		dst = encodeLatentStream64(dst, &s.ans, sec64, 32)
 		return dst, nil
+	}
+
+	if out, ok := tryCompressALP32(dst, values, s); ok {
+		return out, nil
 	}
 
 	if base := detectFloatMult32(values); base > 0 {
@@ -675,6 +689,11 @@ func DecompressFloat32(dst []float32, src []byte, rows int, sc *Scratch) ([]floa
 			sec32[i] = uint32(sec64[i])
 		}
 		joinFloatQuant32(dst, pri32, sec32, k)
+		return dst, nil
+	case ModeALP:
+		if err := decodeALP32(dst, src[pos:], rows); err != nil {
+			return nil, err
+		}
 		return dst, nil
 	default:
 		return nil, errUnsupportedMode()

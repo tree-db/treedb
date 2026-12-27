@@ -764,6 +764,109 @@ func cowBulkInitPayloadEncoder(entries []COWMutation, admittedPayload uint64) co
 		}
 	}
 
+	// Path 3.5: when neither side fits as a standalone full arena, pack all
+	// values plus a leading prefix of keys (or vice versa) into one
+	// page-aligned 8 KiB slab so both sides share one allocation instead of
+	// splitting into two independent cursors with separate remainder tails.
+	if totalValBytes > 0 && totalKeyBytes > 0 {
+		if totalBytes, ok := cowAdd(totalKeyBytes, totalValBytes); ok {
+			slab := entriesBudget
+			if totalBytes < slab {
+				slab = totalBytes
+			}
+			if slab > uint64(maxInt) {
+				slab = uint64(maxInt)
+			}
+			slab &^= 8191
+			if slab >= 32768 {
+				if totalValBytes < slab {
+					remSlab := slab - totalValBytes
+					keyEnd := 0
+					var keyBytes, keyAdmitted uint64
+					for keyEnd < len(entries) {
+						kl := uint64(len(entries[keyEnd].Key))
+						if keyBytes+kl > remSlab {
+							break
+						}
+						keyBytes += kl
+						if kl > 0 {
+							keyAdmitted += cowAllocation(kl)
+						}
+						keyEnd++
+					}
+					if keyBytes > 0 {
+						used := totalValBytes + keyBytes
+						charge := cowAllocation(used)
+						remKeyAdmitted := perKeyAdmitted - keyAdmitted
+						if charge <= entriesBudget && remKeyAdmitted <= entriesBudget-charge {
+							combined := make([]byte, used)
+							enc.valArena = combined[:totalValBytes]
+							enc.valArenaEnd = len(entries)
+							enc.keyArena = combined[totalValBytes:]
+							enc.keyArenaEnd = keyEnd
+							enc.baseCharge = charge
+							if keyEnd < len(entries) && totalKeyBytes > keyBytes {
+								enc.keyCursor = cowBulkChunkCursor{
+									entries:     entries,
+									chunkEnd:    keyEnd,
+									remBytes:    totalKeyBytes - keyBytes,
+									remAdmitted: remKeyAdmitted,
+									budgetCap:   entriesBudget - charge,
+								}
+								enc.useKeyCur = true
+							}
+							return enc
+						}
+					}
+				} else if totalKeyBytes < slab {
+					remSlab := slab - totalKeyBytes
+					valEnd := 0
+					var valBytes, valAdmitted uint64
+					for valEnd < len(entries) {
+						e := &entries[valEnd]
+						var vl uint64
+						if _, isConst := cowIsEmptyConstantValue(*e); !isConst {
+							vl = uint64(cowValueMetadataBytes + len(e.Value))
+						}
+						if valBytes+vl > remSlab {
+							break
+						}
+						valBytes += vl
+						if vl > 0 {
+							valAdmitted += cowAllocation(vl)
+						}
+						valEnd++
+					}
+					if valBytes > 0 {
+						used := totalKeyBytes + valBytes
+						charge := cowAllocation(used)
+						remValAdmitted := perValAdmitted - valAdmitted
+						if charge <= entriesBudget && remValAdmitted <= entriesBudget-charge {
+							combined := make([]byte, used)
+							enc.keyArena = combined[:totalKeyBytes]
+							enc.keyArenaEnd = len(entries)
+							enc.valArena = combined[totalKeyBytes:]
+							enc.valArenaEnd = valEnd
+							enc.baseCharge = charge
+							if valEnd < len(entries) && totalValBytes > valBytes {
+								enc.valCursor = cowBulkChunkCursor{
+									entries:     entries,
+									forValues:   true,
+									chunkEnd:    valEnd,
+									remBytes:    totalValBytes - valBytes,
+									remAdmitted: remValAdmitted,
+									budgetCap:   entriesBudget - charge,
+								}
+								enc.useValCur = true
+							}
+							return enc
+						}
+					}
+				}
+			}
+		}
+	}
+
 	// Path 4: chunked packing for whichever sides are non-empty.
 	valBudget := valLimit
 	if entriesBudget < valBudget {

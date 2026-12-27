@@ -2,6 +2,8 @@ package cowbtree
 
 import (
 	"errors"
+	"reflect"
+	"sync"
 	"sync/atomic"
 	"unsafe"
 )
@@ -36,9 +38,10 @@ func (a *ownedMapAllocation) retain() { a.refs.Add(1) }
 // OwnedMapRefund is preborn accounting metadata. It refers only to the original
 // independent lease and adjacent receipts, never to a descriptor or callback.
 type OwnedMapRefund struct {
-	lease OwnedMapLease
-	next  *OwnedMapRefund
-	used  bool
+	lease             OwnedMapLease
+	next              *OwnedMapRefund
+	used              bool
+	singleEntryPooled bool // packed in tail padding; keeps sizeof(OwnedMapRefund) unchanged
 }
 
 // Init binds the original separately admitted accounting lease before its
@@ -61,27 +64,69 @@ func (r *OwnedMapRefund) Completion() OwnedMapCompletion {
 	return OwnedMapCompletion{head: r, tail: r}
 }
 
+type ownedMapRecycleEntry struct {
+	pool   *ownedMapSingleEntryPool
+	refund *OwnedMapRefund
+}
+
 // OwnedMapCompletion contains only original independent accounting receipts.
 // The containing map/builder and every parent edge must be detached before
 // Complete. Successful sibling receipts may complete even when a cohort failed.
-type OwnedMapCompletion struct{ head, tail *OwnedMapRefund }
+type OwnedMapCompletion struct {
+	head, tail    *OwnedMapRefund
+	recyclePool   *ownedMapSingleEntryPool
+	recycleRefund *OwnedMapRefund
+	recycleExtra  [3]ownedMapRecycleEntry
+	recycleCount  uint8
+	recycleMore   []ownedMapRecycleEntry
+}
 
-// Append transfers only original independent receipts, without allocation.
-func (c *OwnedMapCompletion) Append(other OwnedMapCompletion) {
-	if other.head == nil {
+func (c *OwnedMapCompletion) addRecycle(pool *ownedMapSingleEntryPool, refund *OwnedMapRefund) {
+	if pool == nil || refund == nil {
 		return
 	}
-	if c.tail == nil {
-		c.head = other.head
-	} else {
-		c.tail.next = other.head
+	if c.recycleRefund == nil {
+		c.recyclePool = pool
+		c.recycleRefund = refund
+		return
 	}
-	c.tail = other.tail
+	if int(c.recycleCount) < len(c.recycleExtra) {
+		c.recycleExtra[c.recycleCount] = ownedMapRecycleEntry{pool: pool, refund: refund}
+		c.recycleCount++
+		return
+	}
+	c.recycleMore = append(c.recycleMore, ownedMapRecycleEntry{pool: pool, refund: refund})
+}
+
+// Append transfers only original independent receipts, preserving every pooled
+// single-entry slab attached to other (zero allocations for up to 4 slabs).
+func (c *OwnedMapCompletion) Append(other OwnedMapCompletion) {
+	if other.head != nil {
+		if c.tail == nil {
+			c.head = other.head
+		} else {
+			c.tail.next = other.head
+		}
+		c.tail = other.tail
+	}
+	if other.recycleRefund != nil {
+		c.addRecycle(other.recyclePool, other.recycleRefund)
+		for i := uint8(0); i < other.recycleCount; i++ {
+			c.addRecycle(other.recycleExtra[i].pool, other.recycleExtra[i].refund)
+		}
+		for i := range other.recycleMore {
+			c.addRecycle(other.recycleMore[i].pool, other.recycleMore[i].refund)
+		}
+	}
 }
 
 func (c OwnedMapCompletion) Complete() {
 	head := c.head
+	recyclePool, recycleRefund := c.recyclePool, c.recycleRefund
+	recycleExtra, recycleCount, recycleMore := c.recycleExtra, c.recycleCount, c.recycleMore
 	c.head, c.tail = nil, nil
+	c.recyclePool, c.recycleRefund = nil, nil
+	c.recycleCount, c.recycleMore = 0, nil
 	for head != nil {
 		lease, next := head.lease, head.next
 		head.lease, head.next = nil, nil
@@ -91,12 +136,38 @@ func (c OwnedMapCompletion) Complete() {
 		}
 		head = next
 	}
+	// Recycle single-entry slabs strictly after every lease.Close() returns.
+	if recyclePool != nil && recycleRefund != nil {
+		recyclePool.scrub(&recyclePool.pool, recycleRefund)
+	}
+	for i := uint8(0); i < recycleCount; i++ {
+		if e := recycleExtra[i]; e.pool != nil && e.refund != nil {
+			e.pool.scrub(&e.pool.pool, e.refund)
+		}
+	}
+	for i := range recycleMore {
+		if e := recycleMore[i]; e.pool != nil && e.refund != nil {
+			e.pool.scrub(&e.pool.pool, e.refund)
+		}
+	}
 }
 func (a *ownedMapAllocation) release(c *OwnedMapCompletion) {
 	if a == nil || a.refs.Add(-1) != 0 {
 		return
 	}
 	c.Append(a.refund.Completion())
+}
+
+func releaseOwnedAllocation[K ordered, V any](a *ownedMapAllocation, c *OwnedMapCompletion) {
+	if a == nil || a.refs.Add(-1) != 0 {
+		return
+	}
+	comp := a.refund.Completion()
+	if a.refund.singleEntryPooled {
+		comp.recyclePool = getOwnedMapSingleEntryPool[K, V]()
+		comp.recycleRefund = &a.refund
+	}
+	c.Append(comp)
 }
 
 // Metadata is populated only when sealing original nodes. Private copies may
@@ -263,6 +334,52 @@ type ownedMapSingleLeafSlab[K ordered, V any] struct {
 	inline [ownedMapSingleLeafInlineCap]mapPair[K, V]
 }
 
+type ownedMapSingleEntryPool struct {
+	pool  sync.Pool
+	scrub func(*sync.Pool, *OwnedMapRefund)
+}
+
+var ownedMapSingleEntryPools sync.Map // map[reflect.Type]*ownedMapSingleEntryPool
+
+func getOwnedMapSingleEntryPool[K ordered, V any]() *ownedMapSingleEntryPool {
+	key := reflect.TypeFor[ownedMapSingleEntrySlab[K, V]]()
+	if p, ok := ownedMapSingleEntryPools.Load(key); ok {
+		return p.(*ownedMapSingleEntryPool)
+	}
+	p := &ownedMapSingleEntryPool{
+		scrub: recycleOwnedMapSingleEntrySlab[K, V],
+	}
+	actual, _ := ownedMapSingleEntryPools.LoadOrStore(key, p)
+	return actual.(*ownedMapSingleEntryPool)
+}
+
+func recycleOwnedMapSingleEntrySlab[K ordered, V any](pool *sync.Pool, r *OwnedMapRefund) {
+	if r == nil {
+		return
+	}
+	refundOff := unsafe.Offsetof(ownedMapSingleEntrySlab[K, V]{}.alloc) + unsafe.Offsetof(ownedMapAllocation{}.refund)
+	slab := (*ownedMapSingleEntrySlab[K, V])(unsafe.Add(unsafe.Pointer(r), -int(refundOff)))
+	if slab.alloc.refs.Load() != 0 || slab.out.refs.Load() != 0 || slab.owned.ownership.refs.Load() != 0 {
+		panic("cowbtree: recycling live owned single-entry slab")
+	}
+	slab.alloc.refund.lease = nil
+	slab.alloc.refund.next = nil
+	slab.alloc.refund.used = false
+	slab.alloc.refund.singleEntryPooled = false
+	slab.out.tree = Map[K, V]{}
+	slab.out.allocation = nil
+	slab.out.lifetime = nil
+	slab.out.attempted = false
+	slab.out.err = nil
+	slab.owned.node = mapNode[K, V]{}
+	slab.owned.ownership.allocation = nil
+	slab.owned.ownership.lifetime = nil
+	slab.owned.ownership.err = nil
+	slab.owned.ownership.attempted = false
+	slab.inline[0] = mapPair[K, V]{}
+	pool.Put(slab)
+}
+
 func ownedMapSingleEntryCharge[K ordered, V any]() uint64 {
 	return uint64(unsafe.Sizeof(ownedMapSingleEntrySlab[K, V]{})) + 256
 }
@@ -310,10 +427,17 @@ func (m *OwnedMap[K, V]) SetSingle(key K, value V, lifetime OwnedValueLifetime[V
 				}
 				// Co-allocate allocation header, OwnedMap, single leaf node,
 				// and 1-entry inline pair into a compact slab for len==1 maps
-				// (such as single-domain native collection maps).
-				slab := &ownedMapSingleEntrySlab[K, V]{}
+				// (such as single-domain native collection maps). Reuse pooled
+				// slabs strictly after completion.Complete() closes the lease.
+				var slab *ownedMapSingleEntrySlab[K, V]
+				if pooled := getOwnedMapSingleEntryPool[K, V]().pool.Get(); pooled != nil {
+					slab = pooled.(*ownedMapSingleEntrySlab[K, V])
+				} else {
+					slab = &ownedMapSingleEntrySlab[K, V]{}
+				}
 				alloc := &slab.alloc
 				alloc.refund.Init(lease)
+				alloc.refund.singleEntryPooled = true
 				alloc.refs.Store(2) // 1 for OwnedMap header + 1 for the single mapOwnedLeafNode
 				out := &slab.out
 				out.allocation = alloc
@@ -715,7 +839,7 @@ func (m *OwnedMap[K, V]) Finish() (completion OwnedMapCompletion, err error) {
 	a := m.allocation
 	m.tree = Map[K, V]{}
 	m.allocation, m.lifetime = nil, nil
-	a.release(&completion)
+	releaseOwnedAllocation[K, V](a, &completion)
 	return completion, nil
 }
 func releaseOwnedNode[K ordered, V any](n *mapNode[K, V], completion *OwnedMapCompletion) error {
@@ -773,6 +897,6 @@ func releaseOwnedNode[K ordered, V any](n *mapNode[K, V], completion *OwnedMapCo
 	n.items, n.children, n.ownership = nil, nil, nil
 	o.allocation, o.lifetime = nil, nil
 	n, o = nil, nil
-	a.release(completion)
+	releaseOwnedAllocation[K, V](a, completion)
 	return nil
 }

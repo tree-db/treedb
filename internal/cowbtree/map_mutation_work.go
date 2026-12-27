@@ -95,7 +95,14 @@ func mapCopyCapacity(length, maximum int) int {
 }
 
 func mapGrowthCapacity(length, capacity, extra, maximum int) int {
-	return min(maximum, max(capacity*2, length+extra))
+	next := min(maximum, max(capacity*2, length+extra))
+	// After nodeSplit on a full node of degree >= 3 (max = 2*deg-1), both
+	// halves have len=cap=deg-1, so doubling yields max-1 and forces a second
+	// full-node allocation/copy just for the final slot before splitting.
+	if maximum > 4 && next < maximum && next >= maximum-2 {
+		return maximum
+	}
+	return next
 }
 
 func (tr *Map[K, V]) allocItems(length, capacity int) []mapPair[K, V] {

@@ -15,7 +15,7 @@ func buildTestLeafDictSamples(count, pageBytes int) [][]byte {
 		buf.Grow(pageBytes)
 		for entry := 0; buf.Len() < pageBytes; entry++ {
 			fmt.Fprintf(&buf, "acct/v1/shard/%02d/addr/%08x/%06d={\"region\":\"us-west-%d\",\"tenant\":\"t%03d\",\"seq\":%d,\"flags\":\"active,verified\"}|",
-				(i+entry)%32, uint32((i*131+entry*17)*2654435761), i*64+entry, entry%8, (i+entry)%128, i*100+entry)
+				(i+entry)%32, uint32(i*131+entry*17)*2654435761, i*64+entry, entry%8, (i+entry)%128, i*100+entry)
 		}
 		samples[i] = buf.Bytes()[:pageBytes]
 	}

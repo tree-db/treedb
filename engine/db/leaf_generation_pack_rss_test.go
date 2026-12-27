@@ -307,8 +307,18 @@ func TestCompactStorageFull_StorageDenseMultiGenCoalesceRoundTrip(t *testing.T) 
 	d2.SetLeafPageLog(leafLog2)
 	defer func() { _ = leafLog2.Close() }()
 
-	if _, err := d2.CompactStorage(context.Background(), CompactStorageOptions{Mode: CompactStorageFull}); err != nil {
+	stats, err := d2.CompactStorage(context.Background(), CompactStorageOptions{Mode: CompactStorageFull})
+	if err != nil {
 		t.Fatalf("CompactStorageFull: %v", err)
+	}
+	packedFrames := 0
+	for _, run := range stats.LeafGenerationPacks {
+		if run.Ran && !run.Pack.ByteGuardRejected && run.Pack.LeafFramesWritten > 0 {
+			packedFrames += run.Pack.LeafFramesWritten
+		}
+	}
+	if packedFrames == 0 {
+		t.Fatalf("expected non-rejected CompactStorageFull leaf pack writing frames, got %+v", stats.LeafGenerationPacks)
 	}
 
 	// Verify 100% key/value parity after ZSTD dict compaction & wave-arena coalescing.

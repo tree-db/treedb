@@ -498,11 +498,11 @@ func (b *nativePrimaryBatchCore) flushShrink() {
 	b.mu.Unlock()
 }
 
-func (b *nativePrimaryBatchCore) finishPrepare() {
+func (b *nativePrimaryBatchCore) finishPrepare() bool {
 	b.mu.Lock()
 	if !b.preparing {
 		b.mu.Unlock()
-		return
+		return false
 	}
 	unused := b.structRemaining + b.mapRemaining
 	b.structRemaining, b.mapRemaining = 0, 0
@@ -515,28 +515,34 @@ func (b *nativePrimaryBatchCore) finishPrepare() {
 	}
 	if b.refs == 0 {
 		lease := b.lease
+		var embeddedLease memtable.COWExternalLease
+		if lease == &b.leaseStorage {
+			embeddedLease = b.leaseStorage
+			b.leaseStorage = memtable.COWExternalLease{}
+			lease = &embeddedLease
+		}
 		b.lease = nil
+		b.liveBytes = 0
+		b.admittedBytes = 0
 		b.mu.Unlock()
 		if lease != nil {
 			lease.Close()
-			if lease == &b.leaseStorage {
-				b.leaseStorage = memtable.COWExternalLease{}
-			}
 		}
-		return
+		return true
 	}
 	if b.lease != nil && b.liveBytes < b.admittedBytes {
 		_ = b.lease.Resize(b.liveBytes)
 		b.admittedBytes = b.liveBytes
 	}
 	b.mu.Unlock()
+	return false
 }
 
-func (b *nativePrimaryBatchCore) releaseCharge(chargeSlot *uint64) {
+func (b *nativePrimaryBatchCore) releaseCharge(chargeSlot *uint64) bool {
 	b.mu.Lock()
 	if *chargeSlot == ^uint64(0) {
 		b.mu.Unlock()
-		return
+		return false
 	}
 	charge := *chargeSlot
 	*chargeSlot = ^uint64(0)
@@ -548,21 +554,116 @@ func (b *nativePrimaryBatchCore) releaseCharge(chargeSlot *uint64) {
 	b.liveBytes -= charge
 	if b.refs == 0 {
 		lease := b.lease
+		var embeddedLease memtable.COWExternalLease
+		if lease == &b.leaseStorage {
+			embeddedLease = b.leaseStorage
+			b.leaseStorage = memtable.COWExternalLease{}
+			lease = &embeddedLease
+		}
 		b.lease = nil
+		b.liveBytes = 0
+		b.admittedBytes = 0
+		b.structRemaining = 0
+		b.mapRemaining = 0
+		b.preparing = false
 		b.mu.Unlock()
 		if lease != nil {
 			lease.Close()
-			if lease == &b.leaseStorage {
-				b.leaseStorage = memtable.COWExternalLease{}
-			}
 		}
-		return
+		return true
 	}
 	if !b.preparing && b.lease != nil && b.liveBytes < b.admittedBytes {
 		_ = b.lease.Resize(b.liveBytes)
 		b.admittedBytes = b.liveBytes
 	}
 	b.mu.Unlock()
+	return false
+}
+
+var nativeDualPrimaryBatchLeasePool = sync.Pool{
+	New: func() any {
+		return new(nativeDualPrimaryBatchLease)
+	},
+}
+
+func acquireNativeDualPrimaryBatchLease(totalCharge, mapReserve uint64) *nativeDualPrimaryBatchLease {
+	b := nativeDualPrimaryBatchLeasePool.Get().(*nativeDualPrimaryBatchLease)
+	b.refs = 1 // preparation frame; released and trimmed by defer dualBatch.finishPrepare()
+	b.liveBytes = totalCharge
+	b.admittedBytes = totalCharge
+	b.mapRemaining = mapReserve
+	b.preparing = true
+	return b
+}
+
+func releaseNativeDualPrimaryBatchLease(b *nativeDualPrimaryBatchLease) {
+	b.holder = nativeDualPrimaryVersionHolder{}
+	b.engineRefund = nativeEngineRefund{}
+	b.engineSlice = nativeDualPrimaryLeaseSlice{}
+	clear(b.domains[:])
+	clear(b.domainRefunds[:])
+	clear(b.domainSlices[:])
+	clear(b.cols[:])
+	clear(b.colRefunds[:])
+	clear(b.colSlices[:])
+	clear(b.mapSlices[:])
+	b.mapSliceCount = 0
+	nativeDualPrimaryBatchLeasePool.Put(b)
+}
+
+func (b *nativeDualPrimaryBatchLease) finishPrepare() {
+	if b.nativePrimaryBatchCore.finishPrepare() {
+		releaseNativeDualPrimaryBatchLease(b)
+	}
+}
+
+func (b *nativeDualPrimaryBatchLease) releaseCharge(chargeSlot *uint64) {
+	if b.nativePrimaryBatchCore.releaseCharge(chargeSlot) {
+		releaseNativeDualPrimaryBatchLease(b)
+	}
+}
+
+var nativeMultiPrimaryBatchLeasePool = sync.Pool{
+	New: func() any {
+		return new(nativeMultiPrimaryBatchLease)
+	},
+}
+
+func acquireNativeMultiPrimaryBatchLease(totalCharge, mapReserve uint64) *nativeMultiPrimaryBatchLease {
+	b := nativeMultiPrimaryBatchLeasePool.Get().(*nativeMultiPrimaryBatchLease)
+	b.refs = 1 // preparation frame; released and trimmed by defer multiBatch.finishPrepare()
+	b.liveBytes = totalCharge
+	b.admittedBytes = totalCharge
+	b.mapRemaining = mapReserve
+	b.preparing = true
+	return b
+}
+
+func releaseNativeMultiPrimaryBatchLease(b *nativeMultiPrimaryBatchLease) {
+	b.holder = nativeMultiPrimaryVersionHolder{}
+	b.engineRefund = nativeEngineRefund{}
+	b.engineSlice = nativeMultiPrimaryLeaseSlice{}
+	clear(b.domains[:])
+	clear(b.domainRefunds[:])
+	clear(b.domainSlices[:])
+	clear(b.cols[:])
+	clear(b.colRefunds[:])
+	clear(b.colSlices[:])
+	clear(b.mapSlices[:])
+	b.mapSliceCount = 0
+	nativeMultiPrimaryBatchLeasePool.Put(b)
+}
+
+func (b *nativeMultiPrimaryBatchLease) finishPrepare() {
+	if b.nativePrimaryBatchCore.finishPrepare() {
+		releaseNativeMultiPrimaryBatchLease(b)
+	}
+}
+
+func (b *nativeMultiPrimaryBatchLease) releaseCharge(chargeSlot *uint64) {
+	if b.nativePrimaryBatchCore.releaseCharge(chargeSlot) {
+		releaseNativeMultiPrimaryBatchLease(b)
+	}
 }
 
 type nativeDualPrimaryLeaseSlice struct {
@@ -1158,15 +1259,7 @@ func prepareNativeMultiPrimaryUpdates(base *nativeEngineVersion, changes []nativ
 			// COW budget; fall through to the unbatched per-allocation path
 			// below, reusing the already-prepared roots.
 		} else if count == nativeMultiPrimaryFastMin {
-			dualBatch = &nativeDualPrimaryBatchLease{
-				nativePrimaryBatchCore: nativePrimaryBatchCore{
-					refs:          1, // preparation frame; released and trimmed by defer dualBatch.finishPrepare()
-					liveBytes:     totalCharge,
-					admittedBytes: totalCharge,
-					mapRemaining:  mapReserve,
-					preparing:     true,
-				},
-			}
+			dualBatch = acquireNativeDualPrimaryBatchLease(totalCharge, mapReserve)
 			if hasValResize {
 				dualBatch.leaseStorage = batchLeaseVal
 				dualBatch.lease = &dualBatch.leaseStorage
@@ -1191,15 +1284,7 @@ func prepareNativeMultiPrimaryUpdates(base *nativeEngineVersion, changes []nativ
 			next.refs.Store(1)
 			next.cleanup.Work = next
 		} else {
-			multiBatch = &nativeMultiPrimaryBatchLease{
-				nativePrimaryBatchCore: nativePrimaryBatchCore{
-					refs:          1, // preparation frame; released and trimmed by defer multiBatch.finishPrepare()
-					liveBytes:     totalCharge,
-					admittedBytes: totalCharge,
-					mapRemaining:  mapReserve,
-					preparing:     true,
-				},
-			}
+			multiBatch = acquireNativeMultiPrimaryBatchLease(totalCharge, mapReserve)
 			if hasValResize {
 				multiBatch.leaseStorage = batchLeaseVal
 				multiBatch.lease = &multiBatch.leaseStorage

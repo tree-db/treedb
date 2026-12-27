@@ -919,6 +919,15 @@ func (r *materializerNativeTemplateResolver) nextTemplateV1ID() (uint64, error) 
 
 // StoredDocumentJSONMaterializer reuses any resources needed to materialize
 // stored collection documents as JSON.
+//
+// Instances returned by public NewStoredDocumentJSONMaterializer constructors
+// are intentionally NOT returned to a sync.Pool inside public Close(): external
+// callers retain the raw pointer and may invoke idempotent double-Close() or
+// IsClosed() after another goroutine re-acquires a pooled struct, which would
+// race or close the new caller's live materializer. Any future pooling must be
+// strictly internal-only with exclusive single-owner lifetimes (note: the
+// Transaction.NewStoredDocumentJSONMaterializer caller in txn_mvcc.go is
+// outside W15-4's owned paths).
 type StoredDocumentJSONMaterializer struct {
 	mu                  sync.Mutex
 	closed              atomic.Bool
@@ -23373,6 +23382,7 @@ func newUpdateBatchPlan() *updateBatchPlan {
 type updateBatchPlanScratch struct {
 	changed                []preparedBatchUpdate
 	changedDocuments       [][]byte
+	primaryEntries         []directBufferedRootEntry
 	documentArena          []byte
 	keyArena               []byte
 	bsonSetDocumentScratch []byte
@@ -23388,6 +23398,7 @@ var updateBatchPlanScratchPool sync.Pool
 
 const (
 	updateBatchPlanScratchMaxChangedCap           = 1 << 15
+	updateBatchPlanScratchMaxPrimaryEntriesCap    = 1 << 14
 	updateBatchPlanScratchDocumentBytes           = 256
 	updateBatchPlanScratchMaxInitialDocumentArena = 4 << 20
 	updateBatchPlanScratchMaxDocumentArena        = 8 << 20
@@ -23428,6 +23439,7 @@ func getUpdateBatchPlanScratch(itemCount, runtimeCount int) *updateBatchPlanScra
 	} else {
 		scratch.changedDocuments = scratch.changedDocuments[:0]
 	}
+	scratch.primaryEntries = scratch.primaryEntries[:0]
 	documentArenaBytes := estimateUpdateBatchPlanDocumentArenaBytes(itemCount)
 	if cap(scratch.documentArena) < documentArenaBytes {
 		scratch.documentArena = make([]byte, 0, documentArenaBytes)
@@ -23504,6 +23516,12 @@ func putUpdateBatchPlanScratch(scratch *updateBatchPlanScratch) {
 		scratch.changedDocuments = nil
 	} else {
 		scratch.changedDocuments = scratch.changedDocuments[:0]
+	}
+	clear(scratch.primaryEntries)
+	if cap(scratch.primaryEntries) > updateBatchPlanScratchMaxPrimaryEntriesCap {
+		scratch.primaryEntries = nil
+	} else {
+		scratch.primaryEntries = scratch.primaryEntries[:0]
 	}
 	if cap(scratch.documentArena) > updateBatchPlanScratchMaxDocumentArena {
 		scratch.documentArena = nil
@@ -25227,7 +25245,11 @@ func (c *Collection) buildUpdateBatchPlan(items []updateBatchItem, mode updateBa
 		stats.TemplateRunBuild += updateBatchStatsSince(detailedStats, phaseStart)
 
 		phaseStart = updateBatchStatsNow(detailedStats)
-		primaryEntries := buildDirectBufferedPrimaryRootEntries(changed, scratch)
+		var primaryEntries []directBufferedRootEntry
+		if len(changed) > 0 {
+			primaryEntries = buildDirectBufferedPrimaryRootEntriesInto(scratch.primaryEntries[:0], nil, changed, scratch)
+			scratch.primaryEntries = primaryEntries
+		}
 		rootNames = append(rootNames, primaryRootName)
 		uniqueSecondary = append(uniqueSecondary, -1)
 		baseRootIDs[primaryRootName] = primaryRoot

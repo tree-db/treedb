@@ -1452,7 +1452,8 @@ func (t *NativeJSONTxn) prefetchNativeBatchRowsWithOwnedIDs(g *nativeJSONTxnBind
 					g.rows.rows = g.rows.rows[:0]
 					return true, false, nil, err
 				}
-				owned := bytes.Clone(entry.Value)
+				owned := t.allocSmallDocChunk(len(entry.Value))
+				copy(owned, entry.Value)
 				g.rows.rows[0].opening = owned
 				g.rows.rows[0].current = owned
 				g.rows.rows[0].currentExclusive = true
@@ -1555,7 +1556,7 @@ func (t *NativeJSONTxn) prefetchNativeBatchRowsWithOwnedIDs(g *nativeJSONTxnBind
 					return true, false, nil, err
 				}
 			}
-			slab := make([]byte, totalMemInlineBytes)
+			slab := t.allocSmallDocChunk(int(totalMemInlineBytes))
 			off := 0
 			for _, r := range memInlineRows {
 				src := g.rows.rows[r].opening
@@ -1587,12 +1588,14 @@ func (t *NativeJSONTxn) prefetchNativeBatchRowsWithOwnedIDs(g *nativeJSONTxnBind
 			for _, ch := range chunks {
 				if ch.end-start == 1 {
 					r := memInlineRows[start]
-					owned := bytes.Clone(g.rows.rows[r].opening)
+					src := g.rows.rows[r].opening
+					owned := t.allocSmallDocChunk(len(src))
+					copy(owned, src)
 					g.rows.rows[r].opening = owned
 					g.rows.rows[r].current = owned
 					g.rows.rows[r].currentExclusive = true
 				} else {
-					slab := make([]byte, ch.bytes)
+					slab := t.allocSmallDocChunk(ch.bytes)
 					off := 0
 					for i := start; i < ch.end; i++ {
 						r := memInlineRows[i]

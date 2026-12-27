@@ -596,3 +596,47 @@ func BenchmarkW21UncontendedReleaseWithActiveWaiter(b *testing.B) {
 		}
 	})
 }
+
+func TestW21ActiveTxnShardsPreallocatedNoColdShardMapAllocs(t *testing.T) {
+	mgr := &CollectionManager{}
+	mgr.txnSeq.Store(1)
+
+	// First registration lazily creates the 64-shard table with all shard.seqs
+	// maps preallocated so subsequent transactions across all 64 shards pay 0
+	// cold-shard map allocations.
+	warm := &Transaction{manager: mgr, startSeq: 1}
+	mgr.activeTxnCount.Add(1)
+	mgr.registerActiveTxn(warm, 1)
+	mgr.unregisterActiveTxn(warm)
+	mgr.activeTxnCount.Add(-1)
+
+	tbl := mgr.txnActiveShards.Load()
+	if tbl == nil {
+		t.Fatal("expected txnActiveShards to be initialized after warmup")
+	}
+	for i := range tbl.shards {
+		if tbl.shards[i].seqs == nil {
+			t.Fatalf("shard %d seqs map not preallocated by newTxnActiveShardTable", i)
+		}
+	}
+
+	// Preallocate distinct *Transaction pointers so hashing spans all 64 shards
+	// without pointer allocation noise inside AllocsPerRun.
+	const poolSize = 256
+	txns := make([]*Transaction, poolSize)
+	for i := range txns {
+		txns[i] = &Transaction{manager: mgr, startSeq: uint64(i + 2)}
+	}
+	idx := 0
+	allocs := testing.AllocsPerRun(poolSize, func() {
+		tx := txns[idx%poolSize]
+		idx++
+		mgr.activeTxnCount.Add(1)
+		mgr.registerActiveTxn(tx, tx.startSeq)
+		mgr.unregisterActiveTxn(tx)
+		mgr.activeTxnCount.Add(-1)
+	})
+	if allocs != 0 {
+		t.Fatalf("steady-state registerActiveTxn+unregisterActiveTxn allocs = %.1f, want 0", allocs)
+	}
+}

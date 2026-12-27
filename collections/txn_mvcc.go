@@ -754,6 +754,7 @@ type txnActiveShardTable struct {
 func newTxnActiveShardTable() *txnActiveShardTable {
 	tbl := &txnActiveShardTable{}
 	for i := range tbl.shards {
+		tbl.shards[i].seqs = make(map[*Transaction]uint64, 4)
 		tbl.shards[i].minSeq.Store(math.MaxUint64)
 		tbl.shards[i].pendingSeq.Store(math.MaxUint64)
 	}

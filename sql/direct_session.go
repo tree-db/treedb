@@ -298,19 +298,27 @@ func (s *DirectSession) execDirectCore(ctx context.Context, queryStr string, pre
 		cache = defaultParseCache
 	}
 	var (
-		stmt  Stmt
-		err   error
-		arena *parserLitArena
+		stmt Stmt
+		err  error
 	)
 	if cached, ok := cache.Get(queryStr); ok {
 		stmt = cached
 	} else if len(queryStr) > maxAutoParamSQLLen {
 		cloned := strings.Clone(queryStr)
-		arena = acquireParserLitArena()
+		arena := acquireParserLitArena()
 		stmt, err = parseSQLWithLitArena(cloned, true, arena)
 		if err != nil {
 			arena.release()
 			return 0, err
+		}
+		switch stmt.(type) {
+		case *InsertStmt, *UpdateStmt, *DeleteStmt:
+			// Single-use DML ASTs never escape execDMLAST / execDMLASTParams
+			// or enter ParseCache; release on both success and error paths.
+			defer arena.release()
+		default:
+			// Non-DML statements (e.g. PREPARE, CREATE VIEW) may retain AST
+			// nodes beyond this call, so leave the arena unpooled for GC.
 		}
 	} else {
 		cloned := strings.Clone(queryStr)
@@ -328,12 +336,6 @@ func (s *DirectSession) execDirectCore(ctx context.Context, queryStr string, pre
 		res, err = c.execDMLAST(ctx, stmt, args)
 	}
 	c.finishAutocommitSessionUndo(undoActive, prevInStmt, undoStart, err)
-	if arena != nil {
-		switch stmt.(type) {
-		case *InsertStmt, *UpdateStmt, *DeleteStmt:
-			arena.release()
-		}
-	}
 	return directResultRowsAffected(res, err)
 }
 

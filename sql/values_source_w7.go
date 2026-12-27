@@ -72,12 +72,16 @@ func (p *parser) parseValuesListOnly() (*SelectStmt, error) {
 		maxSlabExprs = 4096
 	)
 	var (
-		rows     [][]Expr
-		rowWidth int
-		slab     []Expr
-		slabOff  int
-		slabRows int
+		rows        [][]Expr
+		rowSliceIdx = -1
+		rowWidth    int
+		slab        []Expr
+		slabOff     int
+		slabRows    int
 	)
+	if p.litArena != nil {
+		rows, rowSliceIdx = p.litArena.allocRowSlice()
+	}
 	allocRow := func() []Expr {
 		if rowWidth >= maxSlabExprs {
 			return make([]Expr, 0, rowWidth)
@@ -98,7 +102,12 @@ func (p *parser) parseValuesListOnly() (*SelectStmt, error) {
 					rowsInSlab = 1
 				}
 			}
-			slab = make([]Expr, rowsInSlab*rowWidth)
+			slabLen := rowsInSlab * rowWidth
+			if p.litArena != nil {
+				slab = p.litArena.allocExprSlab(slabLen)
+			} else {
+				slab = make([]Expr, slabLen)
+			}
 			slabOff = 0
 		}
 		r := slab[slabOff : slabOff : slabOff+rowWidth]
@@ -140,6 +149,9 @@ func (p *parser) parseValuesListOnly() (*SelectStmt, error) {
 			break
 		}
 		p.advance()
+	}
+	if rowSliceIdx >= 0 {
+		p.litArena.retainRowSlice(rowSliceIdx, rows)
 	}
 	return buildValuesSelectStmt(rows, p.maxParamIdx), nil
 }

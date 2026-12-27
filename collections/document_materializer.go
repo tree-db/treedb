@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -1877,7 +1878,8 @@ func (v *CollectionReadView) fetchDocumentsByRowRef(refs []DocumentRowRef, opts 
 		}
 		ids[i] = refs[i].DocumentID
 	}
-	response, retained, foundCount, err := v.fetchRetainedPayloadsByID(ids, opts.Context)
+	response, retained, foundCount, retainedBuf, err := v.fetchRetainedPayloadsByID(ids, opts.Context, true)
+	defer putDocumentFetchRetainedArena(retainedBuf)
 	if err != nil {
 		return response, err
 	}
@@ -1916,17 +1918,20 @@ func (v *CollectionReadView) fetchDocumentsByID(ids [][]byte, expected []*Docume
 	if err != nil {
 		return DocumentFetchResponse{}, err
 	}
-	response, retained, foundCount, err := v.fetchRetainedPayloadsByID(ids, opts.Context)
+	canReconstruct := columnStoreCanReconstructDocument(v.catalog.meta)
+	transientRetained := canReconstruct || projection.active()
+	response, retained, foundCount, retainedBuf, err := v.fetchRetainedPayloadsByID(ids, opts.Context, transientRetained)
+	defer putDocumentFetchRetainedArena(retainedBuf)
 	if err != nil {
 		return response, err
 	}
 	if foundCount == 0 {
 		return response, nil
 	}
-	if expected != nil && !columnStoreCanReconstructDocument(v.catalog.meta) {
+	if expected != nil && !canReconstruct {
 		return response, errors.New("collections: document row ref materialization requires typed-storage reconstruction support")
 	}
-	if !columnStoreCanReconstructDocument(v.catalog.meta) {
+	if !canReconstruct {
 		isTemplateV1 := normalizedDocumentFormat(v.catalog.meta.Options.DocumentFormat) == DocumentFormatTemplateV1
 		var templateResolver templateV1Resolver
 		if isTemplateV1 && projection.active() {
@@ -1971,9 +1976,38 @@ func (v *CollectionReadView) fetchDocumentsByID(ids [][]byte, expected []*Docume
 	return v.fetchColumnStoreDocumentsByID(response, ids, retained, expected, opts, projection)
 }
 
-func (v *CollectionReadView) fetchRetainedPayloadsByID(ids [][]byte, ctx context.Context) (DocumentFetchResponse, [][]byte, int, error) {
+const (
+	documentFetchRetainedArenaMaxPoolCap    = 4 << 20 // 4 MiB
+	documentFetchEscapingRetainedMaxHintCap = 8 << 20 // 8 MiB
+)
+
+var documentFetchRetainedArenaPool = sync.Pool{
+	New: func() any {
+		buf := make([]byte, 0, 4096)
+		return &buf
+	},
+}
+
+func getDocumentFetchRetainedArena() *[]byte {
+	bufp := documentFetchRetainedArenaPool.Get().(*[]byte)
+	*bufp = (*bufp)[:0]
+	return bufp
+}
+
+func putDocumentFetchRetainedArena(bufp *[]byte) {
+	if bufp == nil {
+		return
+	}
+	if cap(*bufp) > documentFetchRetainedArenaMaxPoolCap {
+		return
+	}
+	*bufp = (*bufp)[:0]
+	documentFetchRetainedArenaPool.Put(bufp)
+}
+
+func (v *CollectionReadView) fetchRetainedPayloadsByID(ids [][]byte, ctx context.Context, transientRetained bool) (DocumentFetchResponse, [][]byte, int, *[]byte, error) {
 	if err := documentFetchContextErr(ctx); err != nil {
-		return DocumentFetchResponse{}, nil, 0, err
+		return DocumentFetchResponse{}, nil, 0, nil, err
 	}
 	response := DocumentFetchResponse{
 		Results: make([]DocumentFetchResult, len(ids)),
@@ -1981,19 +2015,28 @@ func (v *CollectionReadView) fetchRetainedPayloadsByID(ids [][]byte, ctx context
 			DocumentsRequested: uint64(len(ids)),
 		},
 	}
-	var idArena []byte
-	retained := make([][]byte, len(ids))
+	totalIDBytes := 0
 	for i, id := range ids {
 		if len(id) == 0 {
-			return response, retained, 0, fmt.Errorf("collections: document id at position %d cannot be empty", i)
+			return response, nil, 0, nil, fmt.Errorf("collections: document id at position %d cannot be empty", i)
 		}
+		totalIDBytes += len(id)
+	}
+	idArena := make([]byte, 0, totalIDBytes)
+	retained := make([][]byte, len(ids))
+	for i, id := range ids {
 		idStart := len(idArena)
 		idArena = append(idArena, id...)
 		response.Results[i].ID = idArena[idStart:len(idArena):len(idArena)]
 	}
 
 	foundCount := 0
+	var retainedBuf *[]byte
 	var retainedArena []byte
+	if transientRetained {
+		retainedBuf = getDocumentFetchRetainedArena()
+		retainedArena = *retainedBuf
+	}
 	var cfg ColumnStoreConfig
 	resolveRetained := false
 	if v.catalog != nil && v.catalog.meta.Options.ColumnStore != nil {
@@ -2022,6 +2065,20 @@ func (v *CollectionReadView) fetchRetainedPayloadsByID(ids [][]byte, ctx context
 		if len(value) == 0 {
 			retained[i] = []byte{}
 		} else {
+			if retainedArena == nil && !transientRetained {
+				hint := len(value)
+				if len(ids) > 1 {
+					if maxCount := documentFetchEscapingRetainedMaxHintCap / len(value); len(ids) > maxCount {
+						hint = documentFetchEscapingRetainedMaxHintCap
+					} else {
+						hint = len(value) * len(ids)
+					}
+					if hint < len(value) {
+						hint = len(value)
+					}
+				}
+				retainedArena = make([]byte, 0, hint)
+			}
 			start := len(retainedArena)
 			retainedArena = append(retainedArena, value...)
 			retained[i] = retainedArena[start:len(retainedArena):len(retainedArena)]
@@ -2031,10 +2088,14 @@ func (v *CollectionReadView) fetchRetainedPayloadsByID(ids [][]byte, ctx context
 		response.Stats.RetainedPayloadBytes += uint64(len(value))
 		return nil
 	})
-	if err != nil {
-		return response, retained, foundCount, err
+	if retainedBuf != nil {
+		*retainedBuf = retainedArena
 	}
-	return response, retained, foundCount, nil
+	if err != nil {
+		putDocumentFetchRetainedArena(retainedBuf)
+		return response, nil, foundCount, nil, err
+	}
+	return response, retained, foundCount, retainedBuf, nil
 }
 
 func documentFetchContextErr(ctx context.Context) error {

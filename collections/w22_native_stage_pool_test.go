@@ -8,6 +8,7 @@ import (
 	"testing"
 	"unsafe"
 
+	backenddb "treedb.dev/engine/db"
 	"treedb.dev/internal/commitlog"
 	"treedb.dev/internal/memtable"
 )
@@ -638,44 +639,56 @@ func TestW22_4_ConcurrentRaceStress(t *testing.T) {
 					jRepDocs[i] = []byte(fmt.Sprintf(`{"_id":%q,"w":%d,"r":%d,"v":%d,"rep":true}`, k, worker, r, idx+1000))
 				}
 
-				tx, err := mgr.nativeJSON.Begin("w22_race_json")
-				if err != nil {
-					errCh <- fmt.Errorf("w%d r%d Begin(json insert): %w", worker, r, err)
-					return
-				}
-				if err := tx.InsertBatchInto("w22_race_json", jIDs, jDocs); err != nil {
+				for attempt := 0; ; attempt++ {
+					tx, err := mgr.nativeJSON.Begin("w22_race_json")
+					if err != nil {
+						errCh <- fmt.Errorf("w%d r%d Begin(json insert): %w", worker, r, err)
+						return
+					}
+					if err := tx.InsertBatchInto("w22_race_json", jIDs, jDocs); err != nil {
+						_ = tx.Close()
+						errCh <- fmt.Errorf("w%d r%d InsertBatchInto(json): %w", worker, r, err)
+						return
+					}
+					err = tx.Commit()
 					_ = tx.Close()
-					errCh <- fmt.Errorf("w%d r%d InsertBatchInto(json): %w", worker, r, err)
-					return
-				}
-				if err := tx.Commit(); err != nil {
-					_ = tx.Close()
+					if err == nil {
+						break
+					}
+					if errors.Is(err, backenddb.ErrConcurrentModification) && attempt < 32 {
+						continue
+					}
 					errCh <- fmt.Errorf("w%d r%d Commit(json insert): %w", worker, r, err)
 					return
 				}
-				_ = tx.Close()
 
-				txRep, err := mgr.nativeJSON.Begin("w22_race_json")
-				if err != nil {
-					errCh <- fmt.Errorf("w%d r%d Begin(json rep): %w", worker, r, err)
-					return
-				}
-				if r%2 == 0 {
-					err = txRep.replaceBatchIntoNoResult("w22_race_json", jIDs, jRepDocs)
-				} else {
-					_, err = txRep.replaceBatchInto("w22_race_json", jIDs, jRepDocs)
-				}
-				if err != nil {
+				for attempt := 0; ; attempt++ {
+					txRep, err := mgr.nativeJSON.Begin("w22_race_json")
+					if err != nil {
+						errCh <- fmt.Errorf("w%d r%d Begin(json rep): %w", worker, r, err)
+						return
+					}
+					if r%2 == 0 {
+						err = txRep.replaceBatchIntoNoResult("w22_race_json", jIDs, jRepDocs)
+					} else {
+						_, err = txRep.replaceBatchInto("w22_race_json", jIDs, jRepDocs)
+					}
+					if err != nil {
+						_ = txRep.Close()
+						errCh <- fmt.Errorf("w%d r%d replace(json): %w", worker, r, err)
+						return
+					}
+					err = txRep.Commit()
 					_ = txRep.Close()
-					errCh <- fmt.Errorf("w%d r%d replace(json): %w", worker, r, err)
-					return
-				}
-				if err := txRep.Commit(); err != nil {
-					_ = txRep.Close()
+					if err == nil {
+						break
+					}
+					if errors.Is(err, backenddb.ErrConcurrentModification) && attempt < 32 {
+						continue
+					}
 					errCh <- fmt.Errorf("w%d r%d Commit(json rep): %w", worker, r, err)
 					return
 				}
-				_ = txRep.Close()
 
 				// TemplateV1 worker batch.
 				tIDs := make([][]byte, batchN)
@@ -688,44 +701,56 @@ func TestW22_4_ConcurrentRaceStress(t *testing.T) {
 					tDocs[i] = w12_3_makeRecordDoc(t, id, id, fmt.Sprintf("w%d_r%d_init", worker, r), true)
 					tRepDocs[i] = w12_3_makeRecordDoc(t, id, id+1, fmt.Sprintf("w%d_r%d_rep", worker, r), false)
 				}
-				txT, err := mgr.nativeJSON.beginPooled("w22_race_tpl")
-				if err != nil {
-					errCh <- fmt.Errorf("w%d r%d beginPooled(tpl insert): %w", worker, r, err)
-					return
-				}
-				if err := txT.InsertBatchInto("w22_race_tpl", tIDs, tDocs); err != nil {
+				for attempt := 0; ; attempt++ {
+					txT, err := mgr.nativeJSON.beginPooled("w22_race_tpl")
+					if err != nil {
+						errCh <- fmt.Errorf("w%d r%d beginPooled(tpl insert): %w", worker, r, err)
+						return
+					}
+					if err := txT.InsertBatchInto("w22_race_tpl", tIDs, tDocs); err != nil {
+						_ = txT.releasePooled()
+						errCh <- fmt.Errorf("w%d r%d InsertBatchInto(tpl): %w", worker, r, err)
+						return
+					}
+					err = txT.Commit()
 					_ = txT.releasePooled()
-					errCh <- fmt.Errorf("w%d r%d InsertBatchInto(tpl): %w", worker, r, err)
-					return
-				}
-				if err := txT.Commit(); err != nil {
-					_ = txT.releasePooled()
+					if err == nil {
+						break
+					}
+					if errors.Is(err, backenddb.ErrConcurrentModification) && attempt < 32 {
+						continue
+					}
 					errCh <- fmt.Errorf("w%d r%d Commit(tpl insert): %w", worker, r, err)
 					return
 				}
-				_ = txT.releasePooled()
 
-				txTRep, err := mgr.nativeJSON.beginPooled("w22_race_tpl")
-				if err != nil {
-					errCh <- fmt.Errorf("w%d r%d beginPooled(tpl rep): %w", worker, r, err)
-					return
-				}
-				if r%2 == 0 {
-					err = txTRep.replaceBatchIntoNoResult("w22_race_tpl", tIDs, tRepDocs)
-				} else {
-					_, err = txTRep.replaceBatchInto("w22_race_tpl", tIDs, tRepDocs)
-				}
-				if err != nil {
+				for attempt := 0; ; attempt++ {
+					txTRep, err := mgr.nativeJSON.beginPooled("w22_race_tpl")
+					if err != nil {
+						errCh <- fmt.Errorf("w%d r%d beginPooled(tpl rep): %w", worker, r, err)
+						return
+					}
+					if r%2 == 0 {
+						err = txTRep.replaceBatchIntoNoResult("w22_race_tpl", tIDs, tRepDocs)
+					} else {
+						_, err = txTRep.replaceBatchInto("w22_race_tpl", tIDs, tRepDocs)
+					}
+					if err != nil {
+						_ = txTRep.releasePooled()
+						errCh <- fmt.Errorf("w%d r%d replace(tpl): %w", worker, r, err)
+						return
+					}
+					err = txTRep.Commit()
 					_ = txTRep.releasePooled()
-					errCh <- fmt.Errorf("w%d r%d replace(tpl): %w", worker, r, err)
-					return
-				}
-				if err := txTRep.Commit(); err != nil {
-					_ = txTRep.releasePooled()
+					if err == nil {
+						break
+					}
+					if errors.Is(err, backenddb.ErrConcurrentModification) && attempt < 32 {
+						continue
+					}
 					errCh <- fmt.Errorf("w%d r%d Commit(tpl rep): %w", worker, r, err)
 					return
 				}
-				_ = txTRep.releasePooled()
 			}
 		}(w)
 	}

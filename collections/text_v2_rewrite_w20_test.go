@@ -465,7 +465,7 @@ func TestW20RewriteNormErrorEvictReplaceCloseRecycle(t *testing.T) {
 		cache, budget := w20RewriteNormNewCOWCache(t, textV2RewriteBlockCacheDefaultMaxBytes)
 		defer budget.Close()
 		raw := w20RewriteNormBuildRawBlock(1, 2, int(textV2DefaultNormBlockSize))
-		decoded, err := decodeTextV2RewriteNormBlockWithAdmit(raw, cache.reserveDecoded, cache.releaseDecoded)
+		decoded, err := decodeTextV2RewriteNormBlockWithAdmitPool(raw, cache.reserveDecoded, cache.releaseDecoded, cache)
 		if err != nil {
 			t.Fatalf("decode: %v", err)
 		}
@@ -475,6 +475,9 @@ func TestW20RewriteNormErrorEvictReplaceCloseRecycle(t *testing.T) {
 		}
 		_, h, _ := cache.lookup(key)
 		cache.evictHandle(h)
+		if cache.normEntryPoolEntries != int(textV2DefaultNormBlockSize) || cache.normPoolCOWBytes == 0 {
+			t.Fatalf("before close expected pooled slice, got entries=%d cow=%d", cache.normEntryPoolEntries, cache.normPoolCOWBytes)
+		}
 		cache.close()
 		if cache.normEntryPoolLen != 0 || cache.normEntryPoolEntries != 0 || cache.normPoolCOWBytes != 0 || cache.normPoolRetainedBytes != 0 {
 			t.Fatalf("after close pool not cleared: len=%d entries=%d cow=%d retained=%d", cache.normEntryPoolLen, cache.normEntryPoolEntries, cache.normPoolCOWBytes, cache.normPoolRetainedBytes)

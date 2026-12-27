@@ -3544,6 +3544,15 @@ func (s *Set) executeParallelPreadTasks(ptrs []page.ValuePtr, dst [][]byte, orde
 		if t.orderEnd-t.orderStart <= 1 || t.minOrigIdx >= bestErrIdx {
 			continue
 		}
+		if !errors.Is(err, ErrCorrupt) {
+			// Non-corrupt errors (e.g. I/O or transient frame-read failures)
+			// apply to the entire grouped frame at its earliest caller index.
+			if t.minOrigIdx < bestErrIdx {
+				bestErrIdx = t.minOrigIdx
+				bestErr = err
+			}
+			continue
+		}
 		runCount := t.orderEnd - t.orderStart
 		var members []int
 		if runCount <= len(replayIdxStack) {
@@ -3557,13 +3566,18 @@ func (s *Set) executeParallelPreadTasks(ptrs []page.ValuePtr, dst [][]byte, orde
 		slices.Sort(members)
 		replayedErr := false
 		for _, origIdx := range members {
-			if _, singleErr := t.file.ReadUnsafeAppend(ptrs[origIdx], verifyCRC, dst[origIdx][:0]); singleErr != nil {
+			val, singleErr := t.file.ReadUnsafeAppend(ptrs[origIdx], verifyCRC, dst[origIdx][:0])
+			if singleErr != nil {
 				if origIdx < bestErrIdx {
 					bestErrIdx = origIdx
 					bestErr = singleErr
 				}
 				replayedErr = true
 				break
+			}
+			if maxDecodedBytes > 0 {
+				dst[origIdx] = val
+				slotDone[origIdx] = true
 			}
 		}
 		if !replayedErr && t.minOrigIdx < bestErrIdx {
@@ -3716,19 +3730,26 @@ func (s *Set) readUnsafeAppendBatchInOrderWithWindowBounded(ptrs []page.ValuePtr
 		runEnd := groupedRecordBatchRun(ptrs, i)
 		if runEnd-i > 1 {
 			handled := false
+			var groupErr error
 			if win == nil {
-				if ok, err := f.readUnsafeAppendGroupedRecordBatchSinglePread(ptrs[i:runEnd], verifyCRC, dst[i:runEnd]); err != nil {
-					return nil, err
-				} else if ok {
+				var ok bool
+				if ok, groupErr = f.readUnsafeAppendGroupedRecordBatchSinglePread(ptrs[i:runEnd], verifyCRC, dst[i:runEnd]); groupErr == nil && ok {
 					handled = true
 				}
 			}
-			if !handled {
-				ok, err := f.readUnsafeAppendGroupedRecordBatchWithWindow(ptrs[i:runEnd], verifyCRC, dst[i:runEnd], win)
-				if err != nil {
-					return nil, err
+			if !handled && groupErr == nil {
+				var ok bool
+				if ok, groupErr = f.readUnsafeAppendGroupedRecordBatchWithWindow(ptrs[i:runEnd], verifyCRC, dst[i:runEnd], win); groupErr == nil && ok {
+					handled = true
 				}
-				handled = ok
+			}
+			if groupErr != nil {
+				// On bounded reads, an ErrCorrupt on a suffix sub-index past the
+				// decoded-byte budget must not mask a valid budgeted prefix; fall
+				// through to the caller-order per-pointer loop.
+				if !(maxDecodedBytes > 0 && errors.Is(groupErr, ErrCorrupt)) {
+					return nil, groupErr
+				}
 			}
 			if handled {
 				for j := i; j < runEnd; j++ {
@@ -5806,17 +5827,23 @@ func (m *Manager) ReadUnsafeAppendBatchBounded(ptrs []page.ValuePtr, dst [][]byt
 		runEnd := groupedRecordBatchRun(ptrs, i)
 		if runEnd-i > 1 {
 			handled := false
+			var groupErr error
 			if ok, err := f.readUnsafeAppendGroupedRecordBatchSinglePread(ptrs[i:runEnd], verifyCRC, dst[i:runEnd]); err != nil {
-				return nil, err
+				groupErr = err
 			} else if ok {
 				handled = true
 			}
-			if !handled {
-				ok, err := f.readUnsafeAppendGroupedRecordBatch(ptrs[i:runEnd], verifyCRC, dst[i:runEnd])
-				if err != nil {
-					return nil, err
+			if !handled && groupErr == nil {
+				if ok, err := f.readUnsafeAppendGroupedRecordBatch(ptrs[i:runEnd], verifyCRC, dst[i:runEnd]); err != nil {
+					groupErr = err
+				} else if ok {
+					handled = true
 				}
-				handled = ok
+			}
+			if groupErr != nil {
+				if !(maxDecodedBytes > 0 && errors.Is(groupErr, ErrCorrupt)) {
+					return nil, groupErr
+				}
 			}
 			if handled {
 				for j := i; j < runEnd; j++ {

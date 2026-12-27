@@ -403,3 +403,41 @@ func TestIteratorPrefetchRamp_ErrorSurfacesImmediately(t *testing.T) {
 		t.Fatalf("expected iterator invalid after batch error")
 	}
 }
+
+func TestIteratorPrefetchRamp_SmallToLargeDistinctGroupedTransitionBounded(t *testing.T) {
+	reader := &rampRecordingReader{vals: make(map[page.ValuePtr][]byte)}
+	// 2 small values (1 KiB) ramp runLimit up to 16, followed by 12 distinct
+	// grouped records each hinting 512 KiB. Without charging distinct grouped
+	// records against iteratorMaxLiveOverflowBytes, the second batch would
+	// materialize 12 * 512 KiB = 6 MiB in one call.
+	groups := [][]int{
+		{1024}, {1024},
+		{512 << 10}, {512 << 10}, {512 << 10}, {512 << 10},
+		{512 << 10}, {512 << 10}, {512 << 10}, {512 << 10},
+		{512 << 10}, {512 << 10}, {512 << 10}, {512 << 10},
+	}
+	tr, _, expected, cleanup := buildDistinctPointerTree(t, groups, true, reader)
+	defer cleanup()
+
+	it := tr.Iterator(nil, nil)
+	defer func() { _ = it.Close() }()
+
+	idx := 0
+	for ; it.Valid(); it.Next() {
+		if !bytes.Equal(it.UnsafeValue(), expected[idx]) {
+			t.Fatalf("entry %d mismatch", idx)
+		}
+		idx++
+	}
+	if err := it.Error(); err != nil {
+		t.Fatalf("iterator error: %v", err)
+	}
+	if idx != len(expected) {
+		t.Fatalf("read %d entries, want %d", idx, len(expected))
+	}
+	for i, sz := range reader.batchSizes {
+		if i > 0 && sz > 2 {
+			t.Fatalf("expected large distinct grouped transition batch[%d] <= 2 (1 MiB cap / 512 KiB), got %d (all=%v)", i, sz, reader.batchSizes)
+		}
+	}
+}

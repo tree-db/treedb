@@ -24,6 +24,9 @@ type parallelTrackingReaderAt struct {
 	readCount       atomic.Int64
 	delay           time.Duration
 	failAtOffset    map[int64]error
+	failOnceOffset  map[int64]error
+	failFirstNOff   map[int64]int
+	failOnceFired   sync.Map
 	delayOffset     map[int64]time.Duration
 }
 
@@ -52,6 +55,16 @@ func (p *parallelTrackingReaderAt) ReadAt(b []byte, off int64) (int, error) {
 		time.Sleep(d)
 	} else if p.delay > 0 {
 		time.Sleep(p.delay)
+	}
+	if err, ok := p.failOnceOffset[off]; ok {
+		limit := 1
+		if n, hasN := p.failFirstNOff[off]; hasN && n > 0 {
+			limit = n
+		}
+		v, _ := p.failOnceFired.LoadOrStore(off, new(atomic.Int32))
+		if int(v.(*atomic.Int32).Add(1)) <= limit {
+			return 0, err
+		}
 	}
 	if err, ok := p.failAtOffset[off]; ok {
 		return 0, err
@@ -336,6 +349,50 @@ func TestReadUnsafeAppendBatchParallelPread_CoalescedGroupedErrorPreservesCaller
 	_, err := set.ReadUnsafeAppendBatchWithWindow(batch, nil, nil)
 	if !errors.Is(err, errIdx1) {
 		t.Fatalf("got error %v want caller-order index 1 error %v", err, errIdx1)
+	}
+}
+
+func TestReadUnsafeAppendBatchParallelPread_PreservesTransientEarlierSingletonError(t *testing.T) {
+	dir := t.TempDir()
+	var nextRID uint64 = 1
+
+	f, tr, ptrs, _, clean := createTestUnmappedFile(t, dir, 0, 10, false, func(w *Writer) ([]page.ValuePtr, [][]byte) {
+		var allPtrs []page.ValuePtr
+		var allVals [][]byte
+		for i := 0; i < 6; i++ {
+			v := bytes.Repeat([]byte{byte('t' + i)}, 1024)
+			p, err := w.Append(0, nil, nextRID, v)
+			if err != nil {
+				t.Fatalf("Append: %v", err)
+			}
+			nextRID++
+			allPtrs = append(allPtrs, p)
+			allVals = append(allVals, v)
+		}
+		return allPtrs, allVals
+	})
+	defer clean()
+
+	errEarlyOnce := errors.New("transient singleton error at index 1")
+	errLatePersist := errors.New("persistent singleton error at index 4")
+	earlyOff := int64(ptrs[1].Offset - valueLogRecordCRCPrefixBytes)
+	tr.failOnceOffset = map[int64]error{
+		earlyOff: errEarlyOnce,
+	}
+	// A hinted singleton ReadAppend attempts a speculative full-record ReadAt
+	// and falls back to a header ReadAt on error, so fail both attempts within
+	// the initial parallel task while letting any hypothetical retry succeed.
+	tr.failFirstNOff = map[int64]int{
+		earlyOff: 2,
+	}
+	tr.failAtOffset = map[int64]error{
+		int64(ptrs[4].Offset - valueLogRecordCRCPrefixBytes): errLatePersist,
+	}
+
+	set := &Set{Files: map[uint32]*File{f.ID: f}}
+	_, err := set.ReadUnsafeAppendBatchWithWindow(ptrs, nil, nil)
+	if !errors.Is(err, errEarlyOnce) {
+		t.Fatalf("got error %v want transient earlier singleton error %v", err, errEarlyOnce)
 	}
 }
 

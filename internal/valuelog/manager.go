@@ -3385,17 +3385,55 @@ func (s *Set) executeParallelPreadTasks(ptrs []page.ValuePtr, dst [][]byte, orde
 	runWorker()
 	wg.Wait()
 
-	for _, err := range taskErrs {
-		if err != nil {
-			// Preserve exact caller-order first-error semantics: a coalesced
-			// grouped task may fail on a higher original index (e.g. index 4)
-			// than an independent failing task at index 1. Retry serially in
-			// caller order so the lowest-index failing pointer wins.
-			for i := range dst {
-				dst[i] = dst[i][:0]
-			}
-			return s.readUnsafeAppendBatchInOrderWithWindow(ptrs, dst, nil)
+	// Preserve recorded singleton errors (whose exact caller index is already
+	// known) rather than discarding them on retry. Only resolve coalesced
+	// multi-pointer grouped tasks that could have an earlier failing index than
+	// the best recorded error.
+	var (
+		bestErr    error
+		bestErrIdx = math.MaxInt
+	)
+	for i, err := range taskErrs {
+		if err == nil {
+			continue
 		}
+		t := tasks[i]
+		if t.orderEnd-t.orderStart == 1 {
+			origIdx := order[t.orderStart]
+			if origIdx < bestErrIdx {
+				bestErrIdx = origIdx
+				bestErr = err
+			}
+		}
+	}
+	for i, err := range taskErrs {
+		if err == nil {
+			continue
+		}
+		t := tasks[i]
+		if t.orderEnd-t.orderStart <= 1 || t.minOrigIdx >= bestErrIdx {
+			continue
+		}
+		for j := t.orderStart; j < t.orderEnd; j++ {
+			origIdx := order[j]
+			if origIdx >= bestErrIdx {
+				break
+			}
+			if _, singleErr := t.file.ReadUnsafeAppend(ptrs[origIdx], verifyCRC, dst[origIdx][:0]); singleErr != nil {
+				bestErrIdx = origIdx
+				bestErr = singleErr
+				break
+			}
+		}
+		if bestErr == nil {
+			// Task failed during the parallel pass (e.g. transient error) and
+			// succeeded on per-pointer replay; preserve the recorded failure.
+			bestErrIdx = t.minOrigIdx
+			bestErr = err
+		}
+	}
+	if bestErr != nil {
+		return nil, bestErr
 	}
 	return dst, nil
 }

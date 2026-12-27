@@ -2162,10 +2162,25 @@ func (it *Iterator) prefetchPointerRun() bool {
 		}
 		// Bound lookahead on transitions from small values to large values using
 		// per-pointer stored-length hints so a single batch cannot materialize
-		// far past iteratorMaxLiveOverflowBytes.
-		if !page.ValuePtrIsGrouped(ptr) {
-			hintBytes := int(page.ValuePtrRecordLength(ptr))
-			if hintBytes > iteratorMaxArenaSlotCap {
+		// far past iteratorMaxLiveOverflowBytes. Distinct grouped records are
+		// charged once per (FileID, Offset) while same-frame batching stays intact.
+		hintBytes := int(page.ValuePtrRecordLength(ptr))
+		if hintBytes > iteratorMaxArenaSlotCap {
+			chargeHint := true
+			if page.ValuePtrIsGrouped(ptr) {
+				if iteratorSamePrefetchGroupedRecord(firstPtr, ptr) && len(it.prefetchPtrs) > 0 {
+					chargeHint = false
+				} else {
+					for i := range it.prefetchPtrs {
+						prev := it.prefetchPtrs[i]
+						if page.ValuePtrIsGrouped(prev) && prev.FileID == ptr.FileID && prev.Offset == ptr.Offset {
+							chargeHint = false
+							break
+						}
+					}
+				}
+			}
+			if chargeHint {
 				if len(it.prefetchPtrs) >= iteratorPointerBatchMax && estRunOverflowB+hintBytes > iteratorMaxLiveOverflowBytes {
 					break
 				}

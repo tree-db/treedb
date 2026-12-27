@@ -8,12 +8,18 @@ import (
 	"testing"
 
 	treedb "treedb.dev"
+	"treedb.dev/internal/valuelog"
 )
 
 func TestOwnedGetValueLogMmapCacheRouteAfterReopen(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("mmap not supported on windows")
 	}
+	prevMaxMappedSealed := valuelog.MaxMappedSealedSegments
+	valuelog.MaxMappedSealedSegments = 8
+	t.Cleanup(func() {
+		valuelog.MaxMappedSealedSegments = prevMaxMappedSealed
+	})
 	for _, readOnly := range []bool{false, true} {
 		t.Run(fmt.Sprintf("read_only_%t", readOnly), func(t *testing.T) {
 			opts := treedb.Options{Dir: t.TempDir(), ValueLog: treedb.ValueLogOptions{

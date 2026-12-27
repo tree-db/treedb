@@ -4,14 +4,32 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"runtime"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"treedb.dev/engine/page"
+	"treedb.dev/internal/rootpublication"
 	templ "treedb.dev/internal/template"
 )
+
+type bytesCountingReaderAt struct {
+	r         io.ReaderAt
+	calls     atomic.Int64
+	bytesRead atomic.Int64
+}
+
+func (c *bytesCountingReaderAt) ReadAt(p []byte, off int64) (int, error) {
+	c.calls.Add(1)
+	n, err := c.r.ReadAt(p, off)
+	if n > 0 {
+		c.bytesRead.Add(int64(n))
+	}
+	return n, err
+}
 
 func TestDefaultSealedValueLogUsesPreadWhileLeafRetainsMmapBudget(t *testing.T) {
 	if MaxMappedSealedSegments != 0 {
@@ -88,6 +106,21 @@ func TestReopenedColdValueSegmentSkipsCurrentWritableMmapWhileFreshSegmentMaps(t
 			t.Fatalf("Append(cold %d): %v", i, err)
 		}
 	}
+	if err := cw.Sync(); err != nil {
+		_ = cw.Close()
+		t.Fatalf("Sync(cold): %v", err)
+	}
+	coldInfo, err := os.Stat(coldPath)
+	if err != nil {
+		_ = cw.Close()
+		t.Fatalf("Stat(cold): %v", err)
+	}
+	coldHint := RIDWatermarkEntry{
+		WriterToken:     cw.HandoffToken(),
+		RelPath:         RIDWatermarkSegmentRelPath(coldPath),
+		Size:            coldInfo.Size(),
+		ModTimeUnixNano: coldInfo.ModTime().UnixNano(),
+	}
 	if err := cw.Close(); err != nil {
 		t.Fatalf("Close(cold): %v", err)
 	}
@@ -103,18 +136,75 @@ func TestReopenedColdValueSegmentSkipsCurrentWritableMmapWhileFreshSegmentMaps(t
 		t.Fatalf("PromoteCurrentWritable(cold): %v", err)
 	}
 	coldFile := m.files[coldID]
-	if !coldFile.reopenedColdValueSegment {
-		t.Fatalf("expected discovered >=1MiB value segment to mark reopenedColdValueSegment=true")
+	if coldFile.reopenedColdPrefixBytes() != coldInfo.Size() {
+		t.Fatalf("reopenedColdPrefixBytes = %d, want %d", coldFile.reopenedColdPrefixBytes(), coldInfo.Size())
 	}
 	if data, _ := coldFile.mmapData.Load().([]byte); len(data) != 0 {
-		t.Fatalf("cold reopened value segment should not be mmapped, got len=%d", len(data))
+		t.Fatalf("cold reopened value segment should not eagerly mmap before new appends, got len=%d", len(data))
 	}
 	got, err := m.ReadAppend(coldPtr, nil)
 	if err != nil || !bytes.Equal(got, bigVal) {
 		t.Fatalf("ReadAppend(cold): err=%v match=%v", err, bytes.Equal(got, bigVal))
 	}
 	if data, _ := coldFile.mmapData.Load().([]byte); len(data) != 0 {
-		t.Fatalf("cold reopened value segment mapped after read, got len=%d", len(data))
+		t.Fatalf("cold reopened value segment mapped after pre-existing read, got len=%d", len(data))
+	}
+	if coldFile.totalMmapReadHits() != 0 || coldFile.mmapReadFallbackReadAt.Load() != 1 {
+		t.Fatalf("cold pre-existing read expected hits=0 fallbacks=1, got hits=%d fallbacks=%d", coldFile.totalMmapReadHits(), coldFile.mmapReadFallbackReadAt.Load())
+	}
+
+	// 1b. Resuming appends on the same >=1 MiB segment must honor
+	// CurrentWritableMmap for newly appended values while keeping pre-existing
+	// cold offsets on exact-length pread64.
+	pins := rootpublication.NewIdentityPinRegistry()
+	defer pins.Close()
+	resumed := ResumeWriter(coldPath, coldID, coldHint, pins)
+	if resumed == nil {
+		t.Fatalf("ResumeWriter(cold) returned nil")
+	}
+	newVal1 := bytes.Repeat([]byte("N"), 8<<10)
+	newVal2 := bytes.Repeat([]byte("M"), 8<<10)
+	newPtr1, err := resumed.Append(0, nil, 1001, newVal1)
+	if err != nil {
+		_ = resumed.Close()
+		t.Fatalf("Append(resumed 1): %v", err)
+	}
+	newPtr2, err := resumed.Append(0, nil, 1002, newVal2)
+	if err != nil {
+		_ = resumed.Close()
+		t.Fatalf("Append(resumed 2): %v", err)
+	}
+	if err := resumed.Close(); err != nil {
+		t.Fatalf("Close(resumed): %v", err)
+	}
+
+	gotNew1, err := m.ReadAppend(newPtr1, nil)
+	if err != nil || !bytes.Equal(gotNew1, newVal1) {
+		t.Fatalf("ReadAppend(resumed new1): err=%v match=%v", err, bytes.Equal(gotNew1, newVal1))
+	}
+	if data, _ := coldFile.mmapData.Load().([]byte); len(data) == 0 {
+		t.Fatalf("expected resumed currentWritable segment to map after newly appended read")
+	}
+	if hits, fallbacks := coldFile.totalMmapReadHits(), coldFile.mmapReadFallbackReadAt.Load(); hits != 1 || fallbacks != 1 {
+		t.Fatalf("resumed new1 read expected hits=1 fallbacks=1, got hits=%d fallbacks=%d", hits, fallbacks)
+	}
+
+	gotNew2, _, err := m.ReadUnsafeTo(newPtr2, nil)
+	if err != nil || !bytes.Equal(gotNew2, newVal2) {
+		t.Fatalf("ReadUnsafeTo(resumed new2): err=%v match=%v", err, bytes.Equal(gotNew2, newVal2))
+	}
+	if hits, fallbacks := coldFile.totalMmapReadHits(), coldFile.mmapReadFallbackReadAt.Load(); hits != 2 || fallbacks != 1 {
+		t.Fatalf("resumed new2 read expected hits=2 fallbacks=1, got hits=%d fallbacks=%d", hits, fallbacks)
+	}
+
+	// Pre-existing cold offsets still stay on exact-length pread64 even after
+	// the resumed segment has mapped newly appended bytes.
+	gotColdAgain, err := m.ReadAppend(coldPtr, nil)
+	if err != nil || !bytes.Equal(gotColdAgain, bigVal) {
+		t.Fatalf("ReadAppend(cold again): err=%v match=%v", err, bytes.Equal(gotColdAgain, bigVal))
+	}
+	if hits, fallbacks := coldFile.totalMmapReadHits(), coldFile.mmapReadFallbackReadAt.Load(); hits != 2 || fallbacks != 2 {
+		t.Fatalf("pre-existing cold offset after resume expected hits=2 fallbacks=2, got hits=%d fallbacks=%d", hits, fallbacks)
 	}
 
 	// 2. Fresh in-process value segment registered when created (< 1 MiB at open)
@@ -148,8 +238,8 @@ func TestReopenedColdValueSegmentSkipsCurrentWritableMmapWhileFreshSegmentMaps(t
 		t.Fatalf("Close(fresh): %v", err)
 	}
 	freshFile := m.files[freshID]
-	if freshFile.reopenedColdValueSegment {
-		t.Fatalf("fresh segment opened at 0 bytes should not be marked reopenedColdValueSegment")
+	if freshFile.reopenedColdPrefixBytes() != 0 {
+		t.Fatalf("fresh segment opened at 0 bytes should have reopenedColdPrefixBytes=0, got %d", freshFile.reopenedColdPrefixBytes())
 	}
 	if data, _ := freshFile.mmapData.Load().([]byte); len(data) == 0 {
 		t.Fatalf("expected fresh currentWritable value segment to be mmapped")
@@ -216,18 +306,25 @@ func TestSinglePreadGroupedReadsAndBatch_OneReadAtAndCacheAndCorruption(t *testi
 	}
 
 	// 1. Every point read entrypoint (Read, ReadUnsafe, ReadUnsafeTo, ReadAppend)
-	// must issue exactly 1 ReadAt on grouped compressed frames (both verified and unverified).
+	// must issue exactly 1 ReadAt on verified grouped compressed frames.
+	// Unchecked reads probe 32B header+frameHeader on an unknown frame (so plain
+	// frames remain sparse) and then use 1 exact-length ReadAt once known-encoded
+	// or when batch-reading multiple values from the same grouped frame.
 	for _, verifyCRC := range []bool{true, false} {
 		f, cr := makeCountingFile(rawBytes)
 		f.setGroupedFrameCacheEntries(0)
+		wantPointCalls := int64(1)
+		if !verifyCRC {
+			wantPointCalls = 2
+		}
 
 		cr.calls.Store(0)
 		got, err := f.Read(ptrs[0], verifyCRC)
 		if err != nil || !bytes.Equal(got, want[0]) {
 			t.Fatalf("Read(verify=%v): err=%v match=%v", verifyCRC, err, bytes.Equal(got, want[0]))
 		}
-		if calls := cr.calls.Load(); calls != 1 {
-			t.Fatalf("Read(verify=%v) ReadAt calls=%d, want 1", verifyCRC, calls)
+		if calls := cr.calls.Load(); calls != wantPointCalls {
+			t.Fatalf("Read(verify=%v) ReadAt calls=%d, want %d", verifyCRC, calls, wantPointCalls)
 		}
 
 		cr.calls.Store(0)
@@ -235,8 +332,8 @@ func TestSinglePreadGroupedReadsAndBatch_OneReadAtAndCacheAndCorruption(t *testi
 		if err != nil || !bytes.Equal(got, want[1]) {
 			t.Fatalf("ReadUnsafe(verify=%v): err=%v match=%v", verifyCRC, err, bytes.Equal(got, want[1]))
 		}
-		if calls := cr.calls.Load(); calls != 1 {
-			t.Fatalf("ReadUnsafe(verify=%v) ReadAt calls=%d, want 1", verifyCRC, calls)
+		if calls := cr.calls.Load(); calls != wantPointCalls {
+			t.Fatalf("ReadUnsafe(verify=%v) ReadAt calls=%d, want %d", verifyCRC, calls, wantPointCalls)
 		}
 
 		cr.calls.Store(0)
@@ -245,8 +342,8 @@ func TestSinglePreadGroupedReadsAndBatch_OneReadAtAndCacheAndCorruption(t *testi
 		if err != nil || !usedDst || !bytes.Equal(got, want[2]) {
 			t.Fatalf("ReadUnsafeTo(verify=%v): err=%v usedDst=%v match=%v", verifyCRC, err, usedDst, bytes.Equal(got, want[2]))
 		}
-		if calls := cr.calls.Load(); calls != 1 {
-			t.Fatalf("ReadUnsafeTo(verify=%v) ReadAt calls=%d, want 1", verifyCRC, calls)
+		if calls := cr.calls.Load(); calls != wantPointCalls {
+			t.Fatalf("ReadUnsafeTo(verify=%v) ReadAt calls=%d, want %d", verifyCRC, calls, wantPointCalls)
 		}
 
 		cr.calls.Store(0)
@@ -254,8 +351,21 @@ func TestSinglePreadGroupedReadsAndBatch_OneReadAtAndCacheAndCorruption(t *testi
 		if err != nil || !bytes.Equal(got, want[3]) {
 			t.Fatalf("ReadAppend(verify=%v): err=%v match=%v", verifyCRC, err, bytes.Equal(got, want[3]))
 		}
-		if calls := cr.calls.Load(); calls != 1 {
-			t.Fatalf("ReadAppend(verify=%v) ReadAt calls=%d, want 1", verifyCRC, calls)
+		if calls := cr.calls.Load(); calls != wantPointCalls {
+			t.Fatalf("ReadAppend(verify=%v) ReadAt calls=%d, want %d", verifyCRC, calls, wantPointCalls)
+		}
+
+		if !verifyCRC {
+			// Now that ReadAppend knows this frame is encoded, subsequent reads
+			// (even with groupedFrameCache disabled) use 1 exact-length ReadAt.
+			cr.calls.Store(0)
+			got, err = f.ReadAppend(ptrs[4], false, nil)
+			if err != nil || !bytes.Equal(got, want[4]) {
+				t.Fatalf("ReadAppend(known-encoded): err=%v match=%v", err, bytes.Equal(got, want[4]))
+			}
+			if calls := cr.calls.Load(); calls != 1 {
+				t.Fatalf("ReadAppend(known-encoded) ReadAt calls=%d, want 1", calls)
+			}
 		}
 
 		// Multi-pointer batch targeting the same grouped record: exactly 1 ReadAt total.
@@ -393,5 +503,145 @@ func TestSinglePreadGroupedReadsAndBatch_OneReadAtAndCacheAndCorruption(t *testi
 	close(errCh)
 	for err := range errCh {
 		t.Fatal(err)
+	}
+}
+
+func TestUncheckedPlainGroupedFrame_PreservesSparseBytesRead(t *testing.T) {
+	dir := t.TempDir()
+	fileID, err := EncodeFileID(0, 1)
+	if err != nil {
+		t.Fatalf("EncodeFileID: %v", err)
+	}
+	path := SegmentPath(dir, fileID)
+	w, err := NewWriter(path, fileID)
+	if err != nil {
+		t.Fatalf("NewWriter: %v", err)
+	}
+	// Disable compression so the grouped frame is written plain (unencoded)
+	// while keeping total record length well under maxUnverifiedGroupedSinglePreadBytes (256 KiB).
+	w.SetBlockCompression(BlockCodecSnappy, false)
+
+	const (
+		k          = 16
+		smallCount = 4
+		smallLen   = 64
+		largeLen   = 4 << 10
+	)
+	records := make([]Record, k)
+	want := make([][]byte, k)
+	for i := range records {
+		var v []byte
+		if i < smallCount {
+			v = bytes.Repeat([]byte{byte('a' + i)}, smallLen)
+		} else {
+			v = bytes.Repeat([]byte{byte('A' + i)}, largeLen)
+		}
+		records[i] = Record{RID: uint64(i + 1), Value: v}
+		want[i] = v
+	}
+	ptrs, stats, err := w.AppendFrameWithStatsInto(0, nil, records, make([]page.ValuePtr, k))
+	if err != nil {
+		_ = w.Close()
+		t.Fatalf("AppendFrame: %v", err)
+	}
+	if stats.Kept {
+		_ = w.Close()
+		t.Fatalf("expected plain (uncompressed) grouped frame")
+	}
+	if err := w.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	rawBytes, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("ReadFile: %v", err)
+	}
+	fullRecordLen := int64(page.ValuePtrRecordLength(ptrs[0]) + 4)
+	if fullRecordLen < 40<<10 || fullRecordLen > maxUnverifiedGroupedSinglePreadBytes {
+		t.Fatalf("unexpected plain frame record size %d (want 40KiB..256KiB)", fullRecordLen)
+	}
+
+	makeBytesCountingFile := func() (*File, *bytesCountingReaderAt) {
+		cr := &bytesCountingReaderAt{r: bytes.NewReader(rawBytes)}
+		f := &File{
+			ID:                        fileID,
+			Path:                      path,
+			remote:                    &remoteSegmentSource{reader: cr},
+			groupedFrameCacheEntries:  8,
+			groupedFrameCacheMaxRaw:   defaultGroupedFrameCacheMaxRawBytes,
+			groupedFrameCacheMaxBytes: defaultGroupedFrameCacheMaxBytes,
+			templateDecodeOpts:        templ.DecodeOptions{},
+		}
+		f.cacheStart.Store(-1)
+		f.mmapData.Store([]byte(nil))
+		return f, cr
+	}
+
+	// 1. Repeated ReadAppend(!verifyCRC) of small values in a ~49 KiB plain
+	// grouped frame must stay sparse: first read pulls header+metadata+value,
+	// subsequent reads hit the plain prefix cache and pull only header+value.
+	f, cr := makeBytesCountingFile()
+	prefixLen := int64(FrameHeaderSize + k*8 + (k+1)*4)
+	got, err := f.ReadAppend(ptrs[0], false, nil)
+	if err != nil || !bytes.Equal(got, want[0]) {
+		t.Fatalf("ReadAppend(first plain): err=%v match=%v", err, bytes.Equal(got, want[0]))
+	}
+	firstBytes := cr.bytesRead.Load()
+	wantFirstBytes := int64(HeaderSize) + prefixLen + smallLen
+	if firstBytes != wantFirstBytes {
+		t.Fatalf("ReadAppend(first plain) bytesRead=%d, want %d (full frame=%d)", firstBytes, wantFirstBytes, fullRecordLen)
+	}
+
+	var repeatedBytes int64
+	for iter := 0; iter < 12; iter++ {
+		idx := iter % smallCount
+		cr.bytesRead.Store(0)
+		got, err := f.ReadAppend(ptrs[idx], false, nil)
+		if err != nil || !bytes.Equal(got, want[idx]) {
+			t.Fatalf("ReadAppend(repeat %d idx=%d): err=%v match=%v", iter, idx, err, bytes.Equal(got, want[idx]))
+		}
+		n := cr.bytesRead.Load()
+		if wantCached := int64(HeaderSize + smallLen); n != wantCached {
+			t.Fatalf("ReadAppend(repeat %d idx=%d) bytesRead=%d, want %d (full frame=%d)", iter, idx, n, wantCached, fullRecordLen)
+		}
+		repeatedBytes += n
+	}
+	if total := firstBytes + repeatedBytes; total >= fullRecordLen/10 {
+		t.Fatalf("total bytes read across 13 small plain reads = %d, want << %d", total, fullRecordLen)
+	}
+
+	// 2. Unchecked Read / ReadUnsafe / ReadUnsafeTo on the same plain frame must
+	// also remain sparse and never read the full ~49 KiB record.
+	for name, fn := range map[string]func(*File, page.ValuePtr) ([]byte, error){
+		"Read": func(f *File, ptr page.ValuePtr) ([]byte, error) {
+			return f.Read(ptr, false)
+		},
+		"ReadUnsafe": func(f *File, ptr page.ValuePtr) ([]byte, error) {
+			return f.ReadUnsafe(ptr, false)
+		},
+		"ReadUnsafeTo": func(f *File, ptr page.ValuePtr) ([]byte, error) {
+			v, _, err := f.ReadUnsafeTo(ptr, false, nil)
+			return v, err
+		},
+	} {
+		fp, crp := makeBytesCountingFile()
+		v, err := fn(fp, ptrs[1])
+		if err != nil || !bytes.Equal(v, want[1]) {
+			t.Fatalf("%s(plain, verify=false): err=%v match=%v", name, err, bytes.Equal(v, want[1]))
+		}
+		if b := crp.bytesRead.Load(); b >= 2<<10 {
+			t.Fatalf("%s(plain, verify=false) read %d bytes (full frame=%d), expected sparse read < 2 KiB", name, b, fullRecordLen)
+		}
+	}
+
+	// 3. Verified (verifyCRC=true) reads on the same plain grouped frame must
+	// still issue exactly 1 exact-length ReadAt.
+	fv, crv := makeBytesCountingFile()
+	got, err = fv.ReadAppend(ptrs[2], true, nil)
+	if err != nil || !bytes.Equal(got, want[2]) {
+		t.Fatalf("ReadAppend(plain, verify=true): err=%v match=%v", err, bytes.Equal(got, want[2]))
+	}
+	if calls, b := crv.calls.Load(), crv.bytesRead.Load(); calls != 1 || b != fullRecordLen {
+		t.Fatalf("ReadAppend(plain, verify=true) calls=%d bytes=%d, want calls=1 bytes=%d", calls, b, fullRecordLen)
 	}
 }

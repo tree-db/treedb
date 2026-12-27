@@ -174,18 +174,25 @@ const (
 
 // File represents a value-log segment on disk.
 type File struct {
-	ID                 uint32
-	Path               string
-	File               *os.File
-	sharedFile         *stableio.SharedReadFile
-	remote             *remoteSegmentSource
-	manager            *Manager
-	RefCount           atomic.Int64
-	IsZombie           atomic.Bool
-	retryDeletePending atomic.Bool
-	stableIdentity     rootpublication.StableIdentity
-	stableNamespace    string
-	stableObserved     bool
+	ID uint32
+	// reopenedColdPrefixLo packs into the 4-byte alignment hole after ID
+	// (before Path string, 8-byte aligned) so File keeps its exact 3128B layout.
+	// Together with reopenedColdPrefixHi (48-bit exact byte watermark), it
+	// records the pre-existing cold on-disk prefix of a reopened >=1 MiB
+	// non-leaf value segment so cold pre-existing offsets use pread64 while
+	// newly appended offsets honor CurrentWritableMmap.
+	reopenedColdPrefixLo uint32
+	Path                 string
+	File                 *os.File
+	sharedFile           *stableio.SharedReadFile
+	remote               *remoteSegmentSource
+	manager              *Manager
+	RefCount             atomic.Int64
+	IsZombie             atomic.Bool
+	retryDeletePending   atomic.Bool
+	stableIdentity       rootpublication.StableIdentity
+	stableNamespace      string
+	stableObserved       bool
 	// pendingRetiredReconcile packs into the alignment hole after
 	// stableObserved so File keeps its exact layout.
 	pendingRetiredReconcile atomic.Bool
@@ -276,11 +283,11 @@ type File struct {
 	// legacyMappingV6 packs into the 7-byte alignment hole after deleteCompleted
 	// so sealedRewriteDecision (8B, 8B-aligned) adds 0 bytes to File (3128B).
 	legacyMappingV6 bool
-	// reopenedColdValueSegment packs into the same alignment hole before
-	// readCacheState (4-byte aligned) so File keeps its exact 3128B layout.
-	// Set once at openFile for pre-existing multi-MiB non-leaf value segments
-	// whose on-disk pages are cold, preventing eager mmap fault_around on reopen.
-	reopenedColdValueSegment bool
+	// reopenedColdPrefixHi packs into the 2-byte alignment hole after
+	// legacyMappingV6 (before readCacheState, 4-byte aligned) so File keeps
+	// its exact 3128B layout. Set once at openFile for pre-existing >=1 MiB
+	// non-leaf value segments alongside reopenedColdPrefixLo.
+	reopenedColdPrefixHi uint16
 	// readCacheState packs into the remaining 4B-aligned slot of the same
 	// alignment hole so File keeps its exact 3128B layout.
 	readCacheState atomic.Uint32
@@ -853,10 +860,30 @@ func openFile(path string, id uint32, dictLookup DictLookup, templateLookup Temp
 		sz := info.Size()
 		vf.noteVerifiedFileSize(sz)
 		if !isLeafLogFileID(id) && sz >= currentWritableColdReopenBytes {
-			vf.reopenedColdValueSegment = true
+			vf.setReopenedColdPrefixBytes(sz)
 		}
 	}
 	return vf, nil
+}
+
+func (f *File) reopenedColdPrefixBytes() int64 {
+	if f == nil {
+		return 0
+	}
+	return int64(uint64(f.reopenedColdPrefixHi)<<32 | uint64(f.reopenedColdPrefixLo))
+}
+
+func (f *File) setReopenedColdPrefixBytes(sz int64) {
+	if f == nil || sz <= 0 {
+		return
+	}
+	const max48 = (uint64(1) << 48) - 1
+	u := uint64(sz)
+	if u > max48 {
+		u = max48
+	}
+	f.reopenedColdPrefixLo = uint32(u)
+	f.reopenedColdPrefixHi = uint16(u >> 32)
 }
 
 func atomicMaxInt64(dst *atomic.Int64, val int64) bool {
@@ -1759,6 +1786,24 @@ func (f *File) Read(ptr page.ValuePtr, verifyCRC bool) ([]byte, error) {
 		}
 		return val, nil
 	}
+	if f.usesPersistentMmap() && f.reopenedColdPrefixBytes() > 0 && ptr.Offset >= 4 && !f.skipMmapForReopenedColdOffset(int64(ptr.Offset-4)) {
+		data, _ := f.mmapData.Load().([]byte)
+		if data == nil || !deadMappingsCapExhausted(f.deadMappingsCount.Load(), len(data)) {
+			if f.remapToFileSize() {
+				if val, err, ok := f.readViaMmap(ptr, verifyCRC); ok {
+					f.recordMmapReadHit(ptr.Offset)
+					if err != nil {
+						return nil, err
+					}
+					val, _, _, err = f.maybeDecodeLeafLogPayloadTo(val, nil)
+					if err != nil {
+						return nil, err
+					}
+					return val, nil
+				}
+			}
+		}
+	}
 	data, _ := f.mmapData.Load().([]byte)
 	if data != nil && deadMappingsCapExhausted(f.deadMappingsCount.Load(), len(data)) {
 		f.mmapReadMissDeadMappingCap.Add(1)
@@ -1828,22 +1873,24 @@ func (f *File) ReadUnsafe(ptr page.ValuePtr, verifyCRC bool) ([]byte, error) {
 	}
 	// Avoid per-read Stat/lock churn once we have exhausted the dead-mapping
 	// budget: remapToFileSize won't be able to grow the mapping safely again.
-	data, _ := f.mmapData.Load().([]byte)
-	if !deadMappingsCapExhausted(f.deadMappingsCount.Load(), len(data)) {
-		f.remapToFileSize()
-		if val, err, ok := f.readViaMmapView(ptr, verifyCRC); ok {
-			f.recordMmapReadHit(ptr.Offset)
-			if err != nil {
-				return nil, err
+	if ptr.Offset < 4 || !f.skipMmapForReopenedColdOffset(int64(ptr.Offset-4)) {
+		data, _ := f.mmapData.Load().([]byte)
+		if !deadMappingsCapExhausted(f.deadMappingsCount.Load(), len(data)) {
+			f.remapToFileSize()
+			if val, err, ok := f.readViaMmapView(ptr, verifyCRC); ok {
+				f.recordMmapReadHit(ptr.Offset)
+				if err != nil {
+					return nil, err
+				}
+				val, _, _, err = f.maybeDecodeLeafLogPayloadTo(val, nil)
+				if err != nil {
+					return nil, err
+				}
+				return val, nil
 			}
-			val, _, _, err = f.maybeDecodeLeafLogPayloadTo(val, nil)
-			if err != nil {
-				return nil, err
-			}
-			return val, nil
+		} else {
+			f.mmapReadMissDeadMappingCap.Add(1)
 		}
-	} else {
-		f.mmapReadMissDeadMappingCap.Add(1)
 	}
 	if page.ValuePtrIsGrouped(ptr) {
 		if val, _, err, ok := f.readGroupedCompressedFromFileToVerify(ptr, verifyCRC, nil); ok {
@@ -1934,25 +1981,27 @@ func (f *File) ReadUnsafeToWithWindow(ptr page.ValuePtr, verifyCRC bool, dst []b
 	}
 	// Avoid per-read Stat/lock churn once we have exhausted the dead-mapping
 	// budget: remapToFileSize won't be able to grow the mapping safely again.
-	data, _ := f.mmapData.Load().([]byte)
-	if !deadMappingsCapExhausted(f.deadMappingsCount.Load(), len(data)) {
-		f.remapToFileSize()
-		if val, usedDst, err, ok := f.readViaMmapViewTo(ptr, verifyCRC, dst); ok {
-			f.recordMmapReadHit(ptr.Offset)
-			if err != nil {
-				return nil, false, err
+	if ptr.Offset < 4 || !f.skipMmapForReopenedColdOffset(int64(ptr.Offset-4)) {
+		data, _ := f.mmapData.Load().([]byte)
+		if !deadMappingsCapExhausted(f.deadMappingsCount.Load(), len(data)) {
+			f.remapToFileSize()
+			if val, usedDst, err, ok := f.readViaMmapViewTo(ptr, verifyCRC, dst); ok {
+				f.recordMmapReadHit(ptr.Offset)
+				if err != nil {
+					return nil, false, err
+				}
+				val, compactUsedDst, compactDecoded, err := f.maybeDecodeLeafLogPayloadTo(val, dst)
+				if err != nil {
+					return nil, false, err
+				}
+				if compactDecoded {
+					return val, compactUsedDst, nil
+				}
+				return val, usedDst, nil
 			}
-			val, compactUsedDst, compactDecoded, err := f.maybeDecodeLeafLogPayloadTo(val, dst)
-			if err != nil {
-				return nil, false, err
-			}
-			if compactDecoded {
-				return val, compactUsedDst, nil
-			}
-			return val, usedDst, nil
+		} else {
+			f.mmapReadMissDeadMappingCap.Add(1)
 		}
-	} else {
-		f.mmapReadMissDeadMappingCap.Add(1)
 	}
 	if win == nil && page.ValuePtrIsGrouped(ptr) {
 		if val, usedDst, err, ok := f.readGroupedCompressedFromFileToVerify(ptr, verifyCRC, dst); ok {
@@ -2033,6 +2082,50 @@ func (f *File) readGroupedCompressedSlowFromFileToVerify(ptr page.ValuePtr, veri
 	start := int64(ptr.Offset - 4)
 	subIndex := int(page.ValuePtrSubIndex(ptr))
 
+	if !verifyCRC {
+		// Unchecked grouped fallback: probe only the record header + frame
+		// header (32 bytes) so plain grouped frames stay on the sparse route
+		// without pulling in the full frame payload.
+		var hdrAndFrame [HeaderSize + FrameHeaderSize]byte
+		n, readErr := f.readAt(hdrAndFrame[:], start)
+		if readErr != nil && n < HeaderSize {
+			return nil, false, readErr, true
+		}
+		header := hdrAndFrame[:HeaderSize]
+		if header[4] != Version {
+			return nil, false, ErrCorrupt, true
+		}
+		if header[5]&recordFlagGrouped == 0 {
+			return nil, false, nil, false
+		}
+		valueLen := binary.LittleEndian.Uint32(header[16:20])
+		if recordSizeExceedsMax(valueLen) {
+			return nil, false, ErrRecordTooLarge, true
+		}
+		expectedLen := uint32(headerWithoutCRC) + valueLen
+		if !page.ValuePtrRecordLengthHintMatches(ptr, expectedLen) {
+			return nil, false, ErrCorrupt, true
+		}
+		if int(valueLen) < FrameHeaderSize {
+			return nil, false, ErrCorrupt, true
+		}
+		if readErr != nil && n < HeaderSize+FrameHeaderSize {
+			return nil, false, readErr, true
+		}
+		frameHeader := hdrAndFrame[HeaderSize:]
+		if frameHeader[0] != FrameVersion {
+			return nil, false, ErrCorrupt, true
+		}
+		k := int(frameHeader[2])
+		if k <= 0 || k > MaxFrameK {
+			return nil, false, ErrCorrupt, true
+		}
+		if frameHeader[1]&frameFlagEncoded == 0 {
+			return nil, false, nil, false
+		}
+		return f.finishGroupedEncodedRemainderTo(start, false, expectedLen, valueLen, frameHeader, k, subIndex, false, dst)
+	}
+
 	header := getHeaderScratch()
 	defer putHeaderScratch(header)
 	if _, err := f.readAt(header[:], start); err != nil {
@@ -2055,29 +2148,18 @@ func (f *File) readGroupedCompressedSlowFromFileToVerify(ptr page.ValuePtr, veri
 	if int(valueLen) < FrameHeaderSize {
 		return nil, false, ErrCorrupt, true
 	}
-	var verifiedPayload []byte
-	if verifyCRC {
-		payloadScratch := getDecodeScratch(int(valueLen))
-		verifiedPayload = payloadScratch[:valueLen]
-		defer putDecodeScratch(payloadScratch)
-		if _, err := f.readAt(verifiedPayload, start+HeaderSize); err != nil {
-			return nil, false, err, true
-		}
-		f.noteRecordCRCCheckAt(uint64(start))
-		if crc.ChecksumParts(header[4:], verifiedPayload) != binary.LittleEndian.Uint32(header[:4]) {
-			return nil, false, ErrCorrupt, true
-		}
+	payloadScratch := getDecodeScratch(int(valueLen))
+	verifiedPayload := payloadScratch[:valueLen]
+	defer putDecodeScratch(payloadScratch)
+	if _, err := f.readAt(verifiedPayload, start+HeaderSize); err != nil {
+		return nil, false, err, true
+	}
+	f.noteRecordCRCCheckAt(uint64(start))
+	if crc.ChecksumParts(header[4:], verifiedPayload) != binary.LittleEndian.Uint32(header[:4]) {
+		return nil, false, ErrCorrupt, true
 	}
 
-	frameOff := start + HeaderSize
-	var frameHeader [FrameHeaderSize]byte
-	if verifyCRC {
-		copy(frameHeader[:], verifiedPayload[:FrameHeaderSize])
-	} else {
-		if _, err := f.readAt(frameHeader[:], frameOff); err != nil {
-			return nil, false, err, true
-		}
-	}
+	frameHeader := verifiedPayload[:FrameHeaderSize]
 	if frameHeader[0] != FrameVersion {
 		return nil, false, ErrCorrupt, true
 	}
@@ -2086,9 +2168,6 @@ func (f *File) readGroupedCompressedSlowFromFileToVerify(ptr page.ValuePtr, veri
 		return nil, false, ErrCorrupt, true
 	}
 	encoded := frameHeader[1]&frameFlagEncoded != 0
-	if !encoded && !verifyCRC {
-		return nil, false, nil, false
-	}
 	if frameHeader[1]&FrameFlagEncrypted != 0 && f.cipher == nil {
 		return nil, false, crypto.ErrMissingKeyRing, true
 	}
@@ -2103,16 +2182,7 @@ func (f *File) readGroupedCompressedSlowFromFileToVerify(ptr page.ValuePtr, veri
 		return nil, false, ErrCorrupt, true
 	}
 
-	off := FrameHeaderSize + ridBytes
-	const maxPrefixLen = FrameHeaderSize + (MaxFrameK * 8) + ((MaxFrameK + 1) * 4)
-	var prefix [maxPrefixLen]byte
-	if verifyCRC {
-		copy(prefix[:prefixLen], verifiedPayload[:prefixLen])
-	} else {
-		if _, err := f.readAt(prefix[:prefixLen], frameOff); err != nil {
-			return nil, false, err, true
-		}
-	}
+	prefix := verifiedPayload[:prefixLen]
 	for ridOff, i := FrameHeaderSize, 0; i < k; i, ridOff = i+1, ridOff+8 {
 		if binary.LittleEndian.Uint64(prefix[ridOff:ridOff+8]) == 0 {
 			return nil, false, ErrCorrupt, true
@@ -2120,6 +2190,7 @@ func (f *File) readGroupedCompressedSlowFromFileToVerify(ptr page.ValuePtr, veri
 	}
 
 	var offsets [MaxFrameK + 1]uint32
+	off := FrameHeaderSize + ridBytes
 	prev := uint32(0)
 	for i := 0; i < k+1; i++ {
 		cur := binary.LittleEndian.Uint32(prefix[off : off+4])
@@ -2141,7 +2212,7 @@ func (f *File) readGroupedCompressedSlowFromFileToVerify(ptr page.ValuePtr, veri
 	}
 	cacheableRaw := encoded && f.groupedFrameCacheAllowsRaw(int(rawLen))
 	if encoded {
-		if out, usedDst, err, hit := f.groupedFrameCacheReadTo(start, verifyCRC, k, &offsets, rawLen, subIndex, dst); hit {
+		if out, usedDst, err, hit := f.groupedFrameCacheReadTo(start, true, k, &offsets, rawLen, subIndex, dst); hit {
 			return out, usedDst, err, true
 		}
 	}
@@ -2153,28 +2224,79 @@ func (f *File) readGroupedCompressedSlowFromFileToVerify(ptr page.ValuePtr, veri
 		Reserved: frameHeader[3],
 		DictID:   binary.LittleEndian.Uint64(frameHeader[4:12]),
 	}
+	return f.finishGroupedFromPayloadTo(start, true, expectedLen, k, offsets, frame, encoded, cacheableRaw, rawLen, valStart, valEnd, verifiedPayload[prefixLen:], dst)
+}
 
-	framePayloadLen := int(valueLen) - prefixLen
-	if framePayloadLen < 0 {
+func (f *File) finishGroupedEncodedRemainderTo(start int64, verifyCRC bool, expectedLen, valueLen uint32, frameHeader []byte, k, subIndex int, publishPrefixCache bool, dst []byte) ([]byte, bool, error, bool) {
+	if frameHeader[1]&FrameFlagEncrypted != 0 && f.cipher == nil {
+		return nil, false, crypto.ErrMissingKeyRing, true
+	}
+	if subIndex < 0 || subIndex >= k {
 		return nil, false, ErrCorrupt, true
 	}
-	var framePayload []byte
-	var payloadScratch []byte
-	if verifyCRC {
-		framePayload = verifiedPayload[prefixLen:]
-	} else {
-		payloadScratch = getDecodeScratch(framePayloadLen)
-		framePayload = payloadScratch[:framePayloadLen]
-		if _, err := f.readAt(framePayload, frameOff+int64(prefixLen)); err != nil {
-			putDecodeScratch(payloadScratch)
-			return nil, false, err, true
+	ridBytes := k * 8
+	offsetBytes := (k + 1) * 4
+	prefixLen := FrameHeaderSize + ridBytes + offsetBytes
+	if int(valueLen) < prefixLen {
+		return nil, false, ErrCorrupt, true
+	}
+	remLen := int(valueLen) - FrameHeaderSize
+	remPoolPtr, rem := getPreadScratch(remLen)
+	defer putPreadScratch(remPoolPtr, rem)
+	if _, err := f.readAt(rem, start+HeaderSize+FrameHeaderSize); err != nil {
+		return nil, false, err, true
+	}
+	for ridOff, i := 0, 0; i < k; i, ridOff = i+1, ridOff+8 {
+		if binary.LittleEndian.Uint64(rem[ridOff:ridOff+8]) == 0 {
+			return nil, false, ErrCorrupt, true
 		}
 	}
-	res, usedDst, retErr, ok = f.finishGroupedFromPayloadTo(start, verifyCRC, expectedLen, k, offsets, frame, encoded, cacheableRaw, rawLen, valStart, valEnd, framePayload, dst)
-	if payloadScratch != nil {
-		putDecodeScratch(payloadScratch)
+	var offsets [MaxFrameK + 1]uint32
+	off := ridBytes
+	prev := uint32(0)
+	for i := 0; i < k+1; i++ {
+		cur := binary.LittleEndian.Uint32(rem[off : off+4])
+		if cur < prev {
+			return nil, false, ErrCorrupt, true
+		}
+		offsets[i] = cur
+		prev = cur
+		off += 4
 	}
-	return res, usedDst, retErr, ok
+	rawLen := offsets[k]
+	if limits.MaxRecordSize > 0 && int64(rawLen) > limits.MaxRecordSize {
+		return nil, false, ErrRecordTooLarge, true
+	}
+	valStart := offsets[subIndex]
+	valEnd := offsets[subIndex+1]
+	if valEnd < valStart || valEnd > rawLen {
+		return nil, false, ErrCorrupt, true
+	}
+	if publishPrefixCache {
+		f.cacheMu.Lock()
+		f.cacheK = k
+		f.cacheFlags = frameHeader[1]
+		f.cacheLen = prefixLen
+		f.cacheOffs = offsets
+		f.setCacheRawLocked(nil, false)
+		f.cacheStart.Store(start)
+		if k > 0 {
+			f.markReadCacheDirty()
+		}
+		f.cacheMu.Unlock()
+	}
+	if out, usedDst, err, hit := f.groupedFrameCacheReadTo(start, verifyCRC, k, &offsets, rawLen, subIndex, dst); hit {
+		return out, usedDst, err, true
+	}
+	cacheableRaw := f.groupedFrameCacheAllowsRaw(int(rawLen))
+	frame := FrameHeader{
+		Version:  frameHeader[0],
+		Flags:    frameHeader[1],
+		K:        uint8(k),
+		Reserved: frameHeader[3],
+		DictID:   binary.LittleEndian.Uint64(frameHeader[4:12]),
+	}
+	return f.finishGroupedFromPayloadTo(start, verifyCRC, expectedLen, k, offsets, frame, true, cacheableRaw, rawLen, valStart, valEnd, rem[ridBytes+offsetBytes:], dst)
 }
 
 func (f *File) finishGroupedFromPayloadTo(start int64, verifyCRC bool, expectedLen uint32, k int, offsets [MaxFrameK + 1]uint32, frame FrameHeader, encoded, cacheableRaw bool, rawLen, valStart, valEnd uint32, framePayload []byte, dst []byte) ([]byte, bool, error, bool) {
@@ -2252,6 +2374,10 @@ func (f *File) finishGroupedFromPayloadTo(start int64, verifyCRC bool, expectedL
 }
 
 func (f *File) readGroupedCompressedFromFileToVerify(ptr page.ValuePtr, verifyCRC bool, dst []byte) (res []byte, usedDst bool, retErr error, ok bool) {
+	return f.readGroupedCompressedFromFileToVerifyMode(ptr, verifyCRC, false, dst)
+}
+
+func (f *File) readGroupedCompressedFromFileToVerifyMode(ptr page.ValuePtr, verifyCRC, knownEncoded bool, dst []byte) (res []byte, usedDst bool, retErr error, ok bool) {
 	if f == nil || f.readerAt() == nil {
 		return nil, false, errors.New("valuelog: nil file"), true
 	}
@@ -2275,10 +2401,12 @@ func (f *File) readGroupedCompressedFromFileToVerify(ptr page.ValuePtr, verifyCR
 	// Single exact-length pread64 fast path using the pointer's record-length
 	// hint: avoids a 20-byte header pread followed by a contiguous payload
 	// pread (which doubles syscalls and tricks Linux ondemand_readahead into
-	// sequential readahead on random cold lookups).
+	// sequential readahead on random cold lookups). Only pull the full record
+	// before inspecting frameHeader when verifying CRC or when the frame is
+	// already known to be encoded; unchecked plain frames stay on the sparse route.
 	if hint := page.ValuePtrRecordLength(ptr); hint > uint32(headerWithoutCRC) {
 		hintValueLen := hint - uint32(headerWithoutCRC)
-		if !recordSizeExceedsMax(hintValueLen) && (verifyCRC || hint <= maxUnverifiedGroupedSinglePreadBytes) {
+		if !recordSizeExceedsMax(hintValueLen) && (verifyCRC || (knownEncoded && hint <= maxUnverifiedGroupedSinglePreadBytes)) {
 			totalLen := HeaderSize + int(hintValueLen)
 			recPoolPtr, rec := getPreadScratch(totalLen)
 			if _, err := f.readAt(rec, start); err == nil {
@@ -2317,6 +2445,9 @@ func (f *File) readGroupedCompressedFromFileToVerify(ptr page.ValuePtr, verifyCR
 					return nil, false, ErrCorrupt, true
 				}
 				encoded := frameHeader[1]&frameFlagEncoded != 0
+				if !encoded && !verifyCRC {
+					return nil, false, nil, false
+				}
 				if frameHeader[1]&FrameFlagEncrypted != 0 && f.cipher == nil {
 					return nil, false, crypto.ErrMissingKeyRing, true
 				}
@@ -2389,19 +2520,26 @@ func (f *File) ReadAppend(ptr page.ValuePtr, verifyCRC bool, dst []byte) ([]byte
 		f.recordMmapReadHit(ptr.Offset)
 		return val, err
 	}
-	if !f.usesPersistentMmap() && f.tryEnableSealedLazyMmap() {
-		if val, err, ok := f.readViaMmapAppend(ptr, verifyCRC, dst); ok {
-			f.recordMmapReadHit(ptr.Offset)
-			return val, err
+	if !f.usesPersistentMmap() {
+		if f.tryEnableSealedLazyMmap() {
+			if val, err, ok := f.readViaMmapAppend(ptr, verifyCRC, dst); ok {
+				f.recordMmapReadHit(ptr.Offset)
+				return val, err
+			}
+		}
+	} else if f.reopenedColdPrefixBytes() > 0 && ptr.Offset >= 4 && !f.skipMmapForReopenedColdOffset(int64(ptr.Offset-4)) {
+		data, _ := f.mmapData.Load().([]byte)
+		if data == nil || !deadMappingsCapExhausted(f.deadMappingsCount.Load(), len(data)) {
+			if f.remapToFileSize() {
+				if val, err, ok := f.readViaMmapAppend(ptr, verifyCRC, dst); ok {
+					f.recordMmapReadHit(ptr.Offset)
+					return val, err
+				}
+			}
 		}
 	}
-	trySingleGrouped := verifyCRC
-	if !trySingleGrouped && page.ValuePtrIsGrouped(ptr) {
-		hint := page.ValuePtrRecordLength(ptr)
-		trySingleGrouped = hint > uint32(headerWithoutCRC) && hint <= maxUnverifiedGroupedSinglePreadBytes
-	}
-	if trySingleGrouped {
-		if val, usedDst, err, ok := f.readGroupedCompressedFromFileToVerify(ptr, verifyCRC, dst[len(dst):cap(dst)]); ok {
+	if verifyCRC {
+		if val, usedDst, err, ok := f.readGroupedCompressedFromFileToVerify(ptr, true, dst[len(dst):cap(dst)]); ok {
 			if err != nil {
 				return nil, err
 			}
@@ -2417,6 +2555,8 @@ func (f *File) ReadAppend(ptr page.ValuePtr, verifyCRC bool, dst []byte) ([]byte
 		}
 	}
 	// Fast path (bench/unsafe reads): grouped + no CRC.
+	// Unchecked plain frames remain on the sparse route (metadata + requested
+	// value only), while known-encoded frames use the single exact-length pread.
 	if !verifyCRC && page.ValuePtrIsGrouped(ptr) && ptr.Offset >= 4 {
 		start := int64(ptr.Offset - 4)
 		subIndex := int(page.ValuePtrSubIndex(ptr))
@@ -2435,63 +2575,37 @@ func (f *File) ReadAppend(ptr page.ValuePtr, verifyCRC bool, dst []byte) ([]byte
 			return f.appendMaybeDecodeLeafLogPayload(dst, val)
 		}
 
-		// Read header to discover the frame length/flags.
-		var header [HeaderSize]byte
-		if _, err := f.readAt(header[:], start); err != nil {
-			return nil, err
-		}
-		if header[4] != Version {
-			return nil, ErrCorrupt
-		}
-		if header[5]&recordFlagGrouped == 0 {
-			return nil, ErrCorrupt
-		}
-		valueLen := binary.LittleEndian.Uint32(header[16:20])
-		if recordSizeExceedsMax(valueLen) {
-			return nil, ErrRecordTooLarge
-		}
-
 		frameOff := start + HeaderSize
 
-		// Cache hit?
+		// Consult single-frame prefix cache before reading from disk so
+		// known-encoded frames take the single exact-length pread and repeated
+		// reads into a plain frame read only the 20B header + requested value.
+		var (
+			cachedPlainHit   bool
+			cachedEncodedHit bool
+			cachedPrefixLen  int
+			cachedValStart   uint32
+			cachedValEnd     uint32
+			cachedRawLen     uint32
+		)
 		if f.cacheStart.Load() == start {
 			f.cacheMu.RLock()
-			hit := f.cacheStart.Load() == start && f.cacheK > 0 && f.cacheLen > 0 && subIndex < f.cacheK && f.cacheFlags&(frameFlagEncoded|FrameFlagHasValuePtrSummary) == 0
-			if hit {
-				prefixLen := f.cacheLen
-				valStart := f.cacheOffs[subIndex]
-				valEnd := f.cacheOffs[subIndex+1]
-				rawLen := f.cacheOffs[f.cacheK]
-				f.cacheMu.RUnlock()
-
-				if valEnd < valStart || valEnd > rawLen {
-					return nil, ErrCorrupt
+			if f.cacheStart.Load() == start && f.cacheK > 0 {
+				if f.cacheFlags&frameFlagEncoded != 0 {
+					cachedEncodedHit = true
+				} else if f.cacheLen > 0 && subIndex < f.cacheK && f.cacheFlags&FrameFlagHasValuePtrSummary == 0 {
+					cachedPlainHit = true
+					cachedPrefixLen = f.cacheLen
+					cachedValStart = f.cacheOffs[subIndex]
+					cachedValEnd = f.cacheOffs[subIndex+1]
+					cachedRawLen = f.cacheOffs[f.cacheK]
 				}
-				if prefixLen+int(rawLen) != int(valueLen) {
-					return nil, ErrCorrupt
-				}
-
-				f.mmapReadFallbackReadAt.Add(1)
-				return f.appendPayloadFromFile(dst, frameOff+int64(prefixLen)+int64(valStart), int(valEnd-valStart))
 			}
 			f.cacheMu.RUnlock()
 		}
 
-		// Cache miss: read frame header to get k/flags, then read full prefix.
-		var frameHeader [FrameHeaderSize]byte
-		if _, err := f.readAt(frameHeader[:], frameOff); err != nil {
-			return nil, err
-		}
-		if frameHeader[0] != FrameVersion {
-			return nil, ErrCorrupt
-		}
-		k := int(frameHeader[2])
-		if k <= 0 || k > MaxFrameK {
-			return nil, ErrCorrupt
-		}
-		fFlags := frameHeader[1]
-		if fFlags&frameFlagEncoded != 0 {
-			if val, usedDst, err, ok := f.readGroupedCompressedFromFileToVerify(ptr, false, dst[len(dst):cap(dst)]); ok {
+		if cachedEncodedHit {
+			if val, usedDst, err, ok := f.readGroupedCompressedFromFileToVerifyMode(ptr, false, true, dst[len(dst):cap(dst)]); ok {
 				if err != nil {
 					return nil, err
 				}
@@ -2505,31 +2619,109 @@ func (f *File) ReadAppend(ptr page.ValuePtr, verifyCRC bool, dst []byte) ([]byte
 				}
 				return f.appendMaybeDecodeLeafLogPayload(dst, val)
 			}
+		}
+
+		if cachedPlainHit {
+			var header [HeaderSize]byte
+			if _, err := f.readAt(header[:], start); err != nil {
+				return nil, err
+			}
+			if header[4] != Version || header[5]&recordFlagGrouped == 0 {
+				return nil, ErrCorrupt
+			}
+			valueLen := binary.LittleEndian.Uint32(header[16:20])
+			if recordSizeExceedsMax(valueLen) {
+				return nil, ErrRecordTooLarge
+			}
+			expectedLen := uint32(headerWithoutCRC) + valueLen
+			if !page.ValuePtrRecordLengthHintMatches(ptr, expectedLen) {
+				return nil, ErrCorrupt
+			}
+			if cachedValEnd < cachedValStart || cachedValEnd > cachedRawLen {
+				return nil, ErrCorrupt
+			}
+			if cachedPrefixLen+int(cachedRawLen) != int(valueLen) {
+				return nil, ErrCorrupt
+			}
 			f.mmapReadFallbackReadAt.Add(1)
+			return f.appendPayloadFromFile(dst, frameOff+int64(cachedPrefixLen)+int64(cachedValStart), int(cachedValEnd-cachedValStart))
+		}
+
+		// Cache miss: probe record header + frame header (32 bytes) in 1 ReadAt
+		// to determine whether the frame is plain (sparse) or encoded.
+		var hdrAndFrame [HeaderSize + FrameHeaderSize]byte
+		n, readErr := f.readAt(hdrAndFrame[:], start)
+		if readErr != nil && n < HeaderSize {
+			return nil, readErr
+		}
+		header := hdrAndFrame[:HeaderSize]
+		if header[4] != Version || header[5]&recordFlagGrouped == 0 {
+			return nil, ErrCorrupt
+		}
+		valueLen := binary.LittleEndian.Uint32(header[16:20])
+		if recordSizeExceedsMax(valueLen) {
+			return nil, ErrRecordTooLarge
+		}
+		expectedLen := uint32(headerWithoutCRC) + valueLen
+		if !page.ValuePtrRecordLengthHintMatches(ptr, expectedLen) {
+			return nil, ErrCorrupt
+		}
+		if int(valueLen) < FrameHeaderSize {
+			return nil, ErrCorrupt
+		}
+		if readErr != nil && n < HeaderSize+FrameHeaderSize {
+			return nil, readErr
+		}
+		frameHeader := hdrAndFrame[HeaderSize:]
+		if frameHeader[0] != FrameVersion {
+			return nil, ErrCorrupt
+		}
+		k := int(frameHeader[2])
+		if k <= 0 || k > MaxFrameK {
+			return nil, ErrCorrupt
+		}
+		fFlags := frameHeader[1]
+		if fFlags&frameFlagEncoded != 0 {
+			f.mmapReadFallbackReadAt.Add(1)
+			val, usedDst, err, ok := f.finishGroupedEncodedRemainderTo(start, false, expectedLen, valueLen, frameHeader, k, subIndex, true, dst[len(dst):cap(dst)])
+			if ok {
+				if err != nil {
+					return nil, err
+				}
+				if !usedDst {
+					noteGrowReadAppendCompressedFallback(len(val))
+					noteGrowReadAppendCompressedFallbackDst(dst, len(val))
+					if len(dst) == 0 {
+						out, _, _, err := f.maybeDecodeLeafLogPayloadTo(val, nil)
+						return out, err
+					}
+				}
+				return f.appendMaybeDecodeLeafLogPayload(dst, val)
+			}
 			return f.appendDecodedRecordTo(ptr, verifyCRC, dst)
 		}
-		f.mmapReadFallbackReadAt.Add(1)
 		ridBytes := k * 8
 		offsetBytes := (k + 1) * 4
 		prefixLen := FrameHeaderSize + ridBytes + offsetBytes
 		if int(valueLen) < prefixLen {
 			return nil, ErrCorrupt
 		}
-
-		const maxPrefixLen = FrameHeaderSize + (MaxFrameK * 8) + ((MaxFrameK + 1) * 4)
-		var prefix [maxPrefixLen]byte
-		if _, err := f.readAt(prefix[:prefixLen], frameOff); err != nil {
-			return nil, err
-		}
 		if subIndex < 0 || subIndex >= k {
 			return nil, ErrCorrupt
 		}
 
-		off := FrameHeaderSize + ridBytes
+		const maxRIDOffsetsLen = (MaxFrameK * 8) + ((MaxFrameK + 1) * 4)
+		var ridOffsets [maxRIDOffsetsLen]byte
+		ridOffsetsLen := ridBytes + offsetBytes
+		if _, err := f.readAt(ridOffsets[:ridOffsetsLen], frameOff+FrameHeaderSize); err != nil {
+			return nil, err
+		}
+
+		off := ridBytes
 		var offsets [MaxFrameK + 1]uint32
 		prev := uint32(0)
 		for i := 0; i < k+1; i++ {
-			cur := binary.LittleEndian.Uint32(prefix[off : off+4])
+			cur := binary.LittleEndian.Uint32(ridOffsets[off : off+4])
 			if cur < prev {
 				return nil, ErrCorrupt
 			}
@@ -2567,6 +2759,7 @@ func (f *File) ReadAppend(ptr page.ValuePtr, verifyCRC bool, dst []byte) ([]byte
 		}
 		f.cacheMu.Unlock()
 
+		f.mmapReadFallbackReadAt.Add(1)
 		return f.appendPayloadFromFile(dst, frameOff+int64(prefixLen)+int64(valStart), int(valEnd-valStart))
 	}
 
@@ -2822,12 +3015,15 @@ func (f *File) readUnsafeAppendGroupedRecordBatchSinglePread(ptrs []page.ValuePt
 	if f == nil || f.readerAt() == nil || len(ptrs) < 2 {
 		return false, nil
 	}
-	if data, _ := f.mmapData.Load().([]byte); len(data) > 0 {
-		return false, nil
-	}
 	first := ptrs[0]
 	if first.Offset < valueLogRecordCRCPrefixBytes || !page.ValuePtrIsGrouped(first) {
 		return false, nil
+	}
+	start := int64(first.Offset - valueLogRecordCRCPrefixBytes)
+	if !f.skipMmapForReopenedColdOffset(start) {
+		if data, _ := f.mmapData.Load().([]byte); len(data) > 0 {
+			return false, nil
+		}
 	}
 	hint := page.ValuePtrRecordLength(first)
 	if hint <= uint32(headerWithoutCRC) {
@@ -2845,7 +3041,6 @@ func (f *File) readUnsafeAppendGroupedRecordBatchSinglePread(ptrs []page.ValuePt
 	if err := f.ensureCurrentWritableReadableFor(first); err != nil {
 		return true, err
 	}
-	start := int64(first.Offset - valueLogRecordCRCPrefixBytes)
 	totalLen := HeaderSize + int(hintValueLen)
 	recPoolPtr, rec := getPreadScratch(totalLen)
 	if _, err := f.readAt(rec, start); err != nil {
@@ -4572,7 +4767,7 @@ func (m *Manager) PromoteCurrentWritableReplacing(fileID, previousFileID uint32)
 	m.untrackSealedMmapResidentLocked(f)
 	f.bumpSealedCodecEpoch()
 	m.currentWritableByLane[key] = fileID
-	if f.currentWritablePersistentMmapEnabled() {
+	if f.currentWritablePersistentMmapEnabled() && !f.shouldDeferColdReopenMmap() {
 		f.reserveCurrentWritableMmapLocked()
 	}
 	return nil

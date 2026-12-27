@@ -3353,25 +3353,44 @@ func (s *Set) executeParallelPreadTasks(ptrs []page.ValuePtr, dst [][]byte, orde
 			return nil
 		}
 
+		var runIdxStack [32]int
 		var runPtrStack [32]page.ValuePtr
 		var runDstStack [32][]byte
+		var runIdx []int
 		var runPtrs []page.ValuePtr
 		var runDst [][]byte
 		if runCount <= len(runPtrStack) {
+			runIdx = runIdxStack[:runCount]
 			runPtrs = runPtrStack[:runCount]
 			runDst = runDstStack[:runCount]
 		} else {
+			runIdx = make([]int, runCount)
 			runPtrs = make([]page.ValuePtr, runCount)
 			runDst = make([][]byte, runCount)
 		}
 		for j := 0; j < runCount; j++ {
-			idx := order[t.orderStart+j]
+			runIdx[j] = order[t.orderStart+j]
+		}
+		var budget *groupedBatchBudget
+		if maxDecodedBytes > 0 {
+			slices.Sort(runIdx)
+			budget = &groupedBatchBudget{
+				baseIdx:         runIdx[0],
+				maxDecodedBytes: maxDecodedBytes,
+			}
+		}
+		for j := 0; j < runCount; j++ {
+			idx := runIdx[j]
 			runPtrs[j] = ptrs[idx]
 			runDst[j] = dst[idx][:0]
 		}
 		commitRun := func() {
-			for j := 0; j < runCount; j++ {
-				idx := order[t.orderStart+j]
+			written := runCount
+			if budget != nil && budget.stopped {
+				written = budget.written
+			}
+			for j := 0; j < written; j++ {
+				idx := runIdx[j]
 				dst[idx] = runDst[j]
 				if maxDecodedBytes > 0 {
 					slotDone[idx] = true
@@ -3379,7 +3398,7 @@ func (s *Set) executeParallelPreadTasks(ptrs []page.ValuePtr, dst [][]byte, orde
 			}
 		}
 		if t.unmapped {
-			if ok, err := t.file.readUnsafeAppendGroupedRecordBatchSinglePread(runPtrs, verifyCRC, runDst); err != nil {
+			if ok, err := t.file.readUnsafeAppendGroupedRecordBatchSinglePreadBounded(runPtrs, verifyCRC, runDst, budget); err != nil {
 				return err
 			} else if ok {
 				commitRun()
@@ -3389,25 +3408,39 @@ func (s *Set) executeParallelPreadTasks(ptrs []page.ValuePtr, dst [][]byte, orde
 				return err
 			}
 			t.file.mmapReadFallbackReadAt.Add(1)
-			if err := t.file.readAtAppendGroupedRecordBatch(runPtrs, verifyCRC, runDst); err != nil {
+			if err := t.file.readAtAppendGroupedRecordBatchWithWindowBounded(runPtrs, verifyCRC, runDst, nil, budget); err != nil {
 				return err
 			}
 			commitRun()
 			return nil
 		}
-		if ok, err := t.file.readUnsafeAppendGroupedRecordBatchWithWindow(runPtrs, verifyCRC, runDst, nil); err != nil {
+		if ok, err := t.file.readUnsafeAppendGroupedRecordBatchWithWindowBounded(runPtrs, verifyCRC, runDst, nil, budget); err != nil {
 			return err
 		} else if ok {
 			commitRun()
 			return nil
 		}
 		for j := 0; j < runCount; j++ {
-			idx := order[t.orderStart+j]
+			if budget != nil && budget.baseIdx+j >= 2 && budget.decodedBytes >= budget.maxDecodedBytes {
+				budget.written = j
+				budget.stopped = true
+				break
+			}
+			idx := runIdx[j]
 			val, err := t.file.ReadUnsafeAppend(ptrs[idx], verifyCRC, dst[idx][:0])
 			if err != nil {
 				return err
 			}
+			if budget != nil && budget.baseIdx+j >= 2 && budget.decodedBytes+len(val) > budget.maxDecodedBytes {
+				budget.written = j
+				budget.stopped = true
+				break
+			}
 			runDst[j] = val
+			if budget != nil {
+				budget.decodedBytes += len(val)
+				budget.written = j + 1
+			}
 		}
 		commitRun()
 		return nil

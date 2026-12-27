@@ -1300,6 +1300,10 @@ func loadCollectionRowsByIDs(
 	return loadCollectionRowsByIDsWithOptions(ctx, col, tx, stagedTemplateJSON, name, alias, ids, budget, !multiDMLOmitDocFromCtx(ctx))
 }
 
+const maxPooledLoadRowsRawBufCap = 256 << 10 // 256 KiB
+
+var loadRowsRawBufPool sync.Pool
+
 // loadCollectionRowsByIDsWithOptions is the option-bearing implementation of
 // loadCollectionRowsByIDs. When includeDoc is false and the table does not
 // declare an explicit _doc column, it skips materializing the synthetic hidden
@@ -1439,14 +1443,45 @@ func loadCollectionRowsByIDsWithOptions(
 		}
 		defer func() { _ = readView.Close() }()
 	}
-	var rawBuf []byte
+	var (
+		rawBuf       []byte
+		rawBufHandle *[]byte
+	)
+	if v := loadRowsRawBufPool.Get(); v != nil {
+		if h, ok := v.(*[]byte); ok {
+			rawBufHandle = h
+			rawBuf = (*h)[:0]
+		}
+	}
+	defer func() {
+		if cap(rawBuf) == 0 || cap(rawBuf) > maxPooledLoadRowsRawBufCap {
+			return
+		}
+		if rawBufHandle == nil {
+			b := rawBuf[:0]
+			rawBufHandle = &b
+		} else {
+			*rawBufHandle = rawBuf[:0]
+		}
+		loadRowsRawBufPool.Put(rawBufHandle)
+	}()
 	var docSlab []byte
+
+	omitDoc := multiDMLOmitDocFromCtx(ctx)
+	succeeded := false
+	defer func() {
+		if !succeeded {
+			tbl.releaseOwnedSlab()
+			tbl.releaseOwnedIDChunks()
+		}
+	}()
 
 	// Allocate owned byte storage on demand only after a lookup returns a visible
 	// row: ALL byte copies for the first visible row (len(tbl.rows) == 0) and any
 	// oversized slice (> 16 KiB) use exact-sized standalone copies so single-row
 	// lookups never allocate or retain a 4 KiB chunk. Subsequent visible rows pack
-	// into bounded non-pooled chunks (4 KiB -> 16 KiB -> 64 KiB).
+	// into bounded chunks (4 KiB -> 16 KiB -> 64 KiB), pooled only when omitDoc
+	// is true (non-escaping multi-DML paths that transfer and release pooledIDChunks).
 	const (
 		minIDChunkBytes = 4 << 10  // 4 KiB
 		maxIDChunkBytes = 64 << 10 // 64 KiB
@@ -1465,7 +1500,15 @@ func loadCollectionRowsByIDsWithOptions(
 			if chunkCap < len(src) {
 				chunkCap = len(src)
 			}
-			idChunk = make([]byte, 0, chunkCap)
+			if omitDoc {
+				var h *[]byte
+				idChunk, h = getPooledIDChunk(chunkCap)
+				if h != nil {
+					tbl.pooledIDChunks = append(tbl.pooledIDChunks, h)
+				}
+			} else {
+				idChunk = make([]byte, 0, chunkCap)
+			}
 			if nextIDChunkCap < maxIDChunkBytes {
 				nextIDChunkCap *= 4
 				if nextIDChunkCap > maxIDChunkBytes {
@@ -1518,7 +1561,11 @@ func loadCollectionRowsByIDsWithOptions(
 	}()
 	rowSlabPos := 0
 
-	tbl.rows = make([][]query.Value, 0, len(ids))
+	if omitDoc {
+		tbl.rows, tbl.pooledRows = getPooledMemTableRows(len(ids))
+	} else {
+		tbl.rows = make([][]query.Value, 0, len(ids))
+	}
 	for i, id := range ids {
 		if i&255 == 0 {
 			if err := ctx.Err(); err != nil {
@@ -1724,6 +1771,10 @@ func loadCollectionRowsByIDsWithOptions(
 			tbl.pooledSlab = rowSlabHandle
 			rowSlabHandle = nil
 		}
+	} else {
+		tbl.releaseOwnedSlab()
+		tbl.releaseOwnedIDChunks()
 	}
+	succeeded = true
 	return tbl, nil
 }

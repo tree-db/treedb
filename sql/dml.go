@@ -325,6 +325,8 @@ func execUpdateCore(
 			if err != nil {
 				return 0, stats, err
 			}
+			defer joinRes.releaseIDChunks()
+			defer joinRes.releaseMatchedIDs()
 			defer joinRes.releaseJoinedSlab()
 			allOps, opsLease, err = evalMultiUpdateOpsCore(joinRes, stmt.Assignments, params, schema, true)
 			if err != nil {
@@ -499,6 +501,8 @@ func execDeleteCore(
 		if err != nil {
 			return 0, err
 		}
+		defer joinRes.releaseIDChunks()
+		defer joinRes.releaseMatchedIDs()
 		joinRes.releaseJoinedSlab()
 		ids := joinRes.matchedIDs
 		if len(ids) == 0 {
@@ -5097,15 +5101,75 @@ func dmlExprReferencesDocForSchema(e Expr, targetQuals map[string]struct{}, sche
 	}
 }
 
+// Bounded power-of-two size-classed sync.Pool for transient [][]byte matchedIDs
+// slices (16 .. 4096 IDs) returned by evalMultiDMLJoin on non-escaping
+// multiDMLOmitDocFromCtx paths. Returned slices are cleared across their full
+// capacity before Put so GC never retains dead byte slices.
+const (
+	minPooledMatchedIDsShift = 4                             // 16 IDs
+	maxPooledMatchedIDsShift = 12                            // 4096 IDs
+	maxPooledMatchedIDsCap   = 1 << maxPooledMatchedIDsShift // 4096 IDs
+	matchedIDsPoolCount      = maxPooledMatchedIDsShift - minPooledMatchedIDsShift + 1
+)
+
+var matchedIDsPools [matchedIDsPoolCount]sync.Pool
+
+func matchedIDsPoolClass(n int) (classIdx int, classCap int, ok bool) {
+	if n <= 0 || n > maxPooledMatchedIDsCap {
+		return 0, 0, false
+	}
+	if n <= (1 << minPooledMatchedIDsShift) {
+		return 0, 1 << minPooledMatchedIDsShift, true
+	}
+	shift := bits.Len(uint(n - 1))
+	return shift - minPooledMatchedIDsShift, 1 << shift, true
+}
+
+func getPooledMatchedIDs(n int) ([][]byte, *[][]byte) {
+	if n <= 0 {
+		return nil, nil
+	}
+	classIdx, classCap, ok := matchedIDsPoolClass(n)
+	if !ok {
+		return make([][]byte, 0, n), nil
+	}
+	if v := matchedIDsPools[classIdx].Get(); v != nil {
+		if h, valid := v.(*[][]byte); valid && cap(*h) == classCap {
+			*h = (*h)[:0]
+			return *h, h
+		}
+	}
+	s := make([][]byte, 0, classCap)
+	h := &s
+	return s, h
+}
+
+func putPooledMatchedIDs(h *[][]byte) {
+	if h == nil || cap(*h) == 0 {
+		return
+	}
+	c := cap(*h)
+	classIdx, classCap, ok := matchedIDsPoolClass(c)
+	if !ok || c != classCap {
+		return
+	}
+	full := (*h)[:classCap:classCap]
+	clear(full)
+	*h = full[:0]
+	matchedIDsPools[classIdx].Put(h)
+}
+
 type multiDMLJoinResult struct {
-	ec             *extendedExecCtx
-	curScope       *outerScope
-	joinedTbl      *memTable
-	fromTbl        *memTable
-	targetTable    string
-	nTarget        int
-	matchedIDs     [][]byte
-	usedPKFastPath bool
+	ec               *extendedExecCtx
+	curScope         *outerScope
+	joinedTbl        *memTable
+	fromTbl          *memTable
+	targetTable      string
+	nTarget          int
+	matchedIDs       [][]byte
+	pooledMatchedIDs *[][]byte
+	pooledIDChunks   []*[]byte
+	usedPKFastPath   bool
 }
 
 func (r *multiDMLJoinResult) releaseJoinedSlab() {
@@ -5113,6 +5177,31 @@ func (r *multiDMLJoinResult) releaseJoinedSlab() {
 		return
 	}
 	r.joinedTbl.releaseOwnedSlab()
+}
+
+// releaseMatchedIDs clears and returns any pooled matchedIDs slice owned by
+// this join result. Callers MUST invoke this only after all references to
+// r.matchedIDs are unreachable (NEVER inside evalMultiUpdateOpsCore).
+func (r *multiDMLJoinResult) releaseMatchedIDs() {
+	if r == nil || r.pooledMatchedIDs == nil {
+		return
+	}
+	h := r.pooledMatchedIDs
+	r.pooledMatchedIDs = nil
+	r.matchedIDs = nil
+	putPooledMatchedIDs(h)
+}
+
+// releaseIDChunks returns any pooled byte chunks transferred from targetTbl.
+// Callers MUST invoke this only after all references to r.matchedIDs and any
+// compiledUpdateOp values referencing target row bytes are unreachable.
+func (r *multiDMLJoinResult) releaseIDChunks() {
+	if r == nil || len(r.pooledIDChunks) == 0 {
+		return
+	}
+	chunks := r.pooledIDChunks
+	r.pooledIDChunks = nil
+	putPooledIDChunks(chunks)
 }
 
 func (r *multiDMLJoinResult) scope() *outerScope {
@@ -5364,9 +5453,11 @@ func evalMultiDMLJoin(
 		defer pkPlan.release()
 		targetTbl = pkPlan.targetTbl
 		// targetTbl never escapes evalMultiDMLJoin; all matched values are
-		// copied into joinedTbl.rows (Bytes/Elems live in separate non-pooled
-		// idChunk/docSlab/CloneValueOwned buffers).
+		// copied into joinedTbl.rows (Bytes/Elems live in idChunk/docSlab/
+		// CloneValueOwned buffers). pooledIDChunks are transferred to
+		// multiDMLJoinResult on success, or released below on error/empty.
 		defer targetTbl.releaseOwnedSlab()
+		defer targetTbl.releaseOwnedIDChunks()
 	} else {
 		// Non-PK fallback: detach any rounded pooled slab on fromTbl to exact
 		// size before loading the target table so pool rounding slack never
@@ -5546,9 +5637,22 @@ func evalMultiDMLJoin(
 		}
 	}
 
-	var matchedIDs [][]byte
+	omitDoc := multiDMLOmitDocFromCtx(ctx)
+	var (
+		matchedIDs       [][]byte
+		pooledMatchedIDs *[][]byte
+	)
+	defer func() {
+		if pooledMatchedIDs != nil {
+			putPooledMatchedIDs(pooledMatchedIDs)
+		}
+	}()
 	if whereCE == nil && len(targetTbl.rows) > 0 {
-		matchedIDs = make([][]byte, 0, len(targetTbl.rows))
+		if omitDoc {
+			matchedIDs, pooledMatchedIDs = getPooledMatchedIDs(len(targetTbl.rows))
+		} else {
+			matchedIDs = make([][]byte, 0, len(targetTbl.rows))
+		}
 	}
 	if usePKFast && len(targetTbl.rows) > 0 && len(fromTbl.rows) > 0 && len(pkPlan.candIDs) > 0 {
 		numUnique := len(pkPlan.candIDs)
@@ -5613,6 +5717,7 @@ func evalMultiDMLJoin(
 		var (
 			joinedSlab         []query.Value
 			joinedSlabHandle   *pooledValuesSlab
+			joinedRowsHandle   *[][]query.Value
 			joinedSlabPos      int
 			nextResidChunkRows = 16
 			scratch            []query.Value
@@ -5620,6 +5725,10 @@ func evalMultiDMLJoin(
 		defer func() {
 			if joinedSlabHandle != nil {
 				putPooledValuesSlab(joinedSlabHandle)
+			}
+			if joinedRowsHandle != nil {
+				joinedTbl.rows = nil
+				putPooledMemTableRows(joinedRowsHandle)
 			}
 		}()
 		const maxResidChunkRows = 256
@@ -5629,11 +5738,14 @@ func evalMultiDMLJoin(
 			// non-RETURNING / non-partitioned paths (multiDMLOmitDocFromCtx) that
 			// strictly release joinedTbl; otherwise allocate exact-size unpooled so
 			// RETURNING never carries pool-class rounding slack or leaks pool slabs.
-			joinedTbl.rows = make([][]query.Value, 0, len(targetTbl.rows))
-			if multiDMLOmitDocFromCtx(ctx) {
+			if omitDoc {
+				joinedTbl.rows, joinedRowsHandle = getPooledMemTableRows(len(targetTbl.rows))
 				joinedSlab, joinedSlabHandle = acquireValuesSlabForBudget(ec.budget, len(targetTbl.rows), rowWidth)
-			} else if ec.budget.canPreallocValuesSlab(len(targetTbl.rows), rowWidth) {
-				joinedSlab = make([]query.Value, len(targetTbl.rows)*rowWidth)
+			} else {
+				joinedTbl.rows = make([][]query.Value, 0, len(targetTbl.rows))
+				if ec.budget.canPreallocValuesSlab(len(targetTbl.rows), rowWidth) {
+					joinedSlab = make([]query.Value, len(targetTbl.rows)*rowWidth)
+				}
 			}
 		} else {
 			// Residual WHERE predicate: allocate joined-row storage only in bounded
@@ -5665,9 +5777,10 @@ func evalMultiDMLJoin(
 			if ti < 0 {
 				continue
 			}
-			// Extract idBytes from targetTbl.rows[ti][targetIDSlot] (non-pooled
-			// idChunk) rather than pkPlan.candIDs[uIdx] (pooled idSlab) so
-			// matchedIDs never aliases pooled pkPlan buffers after release().
+			// Extract idBytes from targetTbl.rows[ti][targetIDSlot] (owned
+			// idChunk transferred to res.pooledIDChunks) rather than
+			// pkPlan.candIDs[uIdx] (pooled idSlab) so matchedIDs never aliases
+			// pooled pkPlan buffers after release().
 			idVal := targetTbl.rows[ti][targetIDSlot]
 			var idBytes []byte
 			switch idVal.Kind {
@@ -5788,6 +5901,8 @@ func evalMultiDMLJoin(
 		if len(joinedTbl.rows) > 0 {
 			joinedTbl.pooledSlab = joinedSlabHandle
 			joinedSlabHandle = nil
+			joinedTbl.pooledRows = joinedRowsHandle
+			joinedRowsHandle = nil
 		}
 	} else if len(targetTbl.rows) > 0 && len(fromTbl.rows) > 0 {
 		seenIDs := make(map[string]struct{}, len(targetTbl.rows))
@@ -5845,15 +5960,32 @@ func evalMultiDMLJoin(
 		}
 	}
 
+	var transferredIDChunks []*[]byte
+	if targetTbl != nil && len(targetTbl.pooledIDChunks) > 0 {
+		if len(matchedIDs) > 0 || len(joinedTbl.rows) > 0 {
+			transferredIDChunks = targetTbl.pooledIDChunks
+			targetTbl.pooledIDChunks = nil
+		}
+	}
+	var resPooledMatchedIDs *[][]byte
+	if len(matchedIDs) > 0 {
+		resPooledMatchedIDs = pooledMatchedIDs
+		pooledMatchedIDs = nil
+	} else if pooledMatchedIDs != nil {
+		matchedIDs = nil
+	}
+
 	return &multiDMLJoinResult{
-		ec:             ec,
-		curScope:       curScope,
-		joinedTbl:      joinedTbl,
-		fromTbl:        fromTbl,
-		targetTable:    targetTable,
-		nTarget:        nTarget,
-		matchedIDs:     matchedIDs,
-		usedPKFastPath: usePKFast,
+		ec:               ec,
+		curScope:         curScope,
+		joinedTbl:        joinedTbl,
+		fromTbl:          fromTbl,
+		targetTable:      targetTable,
+		nTarget:          nTarget,
+		matchedIDs:       matchedIDs,
+		pooledMatchedIDs: resPooledMatchedIDs,
+		pooledIDChunks:   transferredIDChunks,
+		usedPKFastPath:   usePKFast,
 	}, nil
 }
 

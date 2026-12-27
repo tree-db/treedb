@@ -3348,13 +3348,17 @@ func (s *Set) executeParallelPreadTasks(ptrs []page.ValuePtr, dst [][]byte, orde
 	numTasks := len(tasks)
 	verifyCRC := !s.disableReadChecksum
 	taskErrs := make([]error, numTasks)
-	var slotDone []bool
+	var (
+		slotDone       []bool
+		completedBytes atomic.Int64
+	)
 	if maxDecodedBytes > 0 {
 		slotDone = make([]bool, len(ptrs))
 	}
 
-	runTask := func(t parallelPreadTask) error {
+	runTask := func(t parallelPreadTask) (int64, error) {
 		runCount := t.orderEnd - t.orderStart
+		var actual int64
 		if runCount == 1 {
 			origIdx := order[t.orderStart]
 			ptr := ptrs[origIdx]
@@ -3364,20 +3368,29 @@ func (s *Set) executeParallelPreadTasks(ptrs []page.ValuePtr, dst [][]byte, orde
 			)
 			if t.unmapped {
 				if err = t.file.ensureCurrentWritableReadableFor(ptr); err != nil {
-					return err
+					return 0, err
 				}
 				val, err = t.file.readAppendFromFile(ptr, verifyCRC, dst[origIdx][:0])
 			} else {
 				val, err = t.file.ReadUnsafeAppend(ptr, verifyCRC, dst[origIdx][:0])
 			}
 			if err != nil {
-				return err
+				return 0, err
+			}
+			actual = int64(len(val))
+			if maxDecodedBytes > 0 {
+				if origIdx >= 2 && (completedBytes.Load()+actual > int64(maxDecodedBytes)) {
+					// Discard speculative oversized singleton output immediately
+					// instead of retaining it in dst while sibling workers finish.
+					dst[origIdx] = nil
+					return actual, nil
+				}
+				dst[origIdx] = val
+				slotDone[origIdx] = true
+				return actual, nil
 			}
 			dst[origIdx] = val
-			if maxDecodedBytes > 0 {
-				slotDone[origIdx] = true
-			}
-			return nil
+			return actual, nil
 		}
 
 		var runIdxStack [32]int
@@ -3411,41 +3424,44 @@ func (s *Set) executeParallelPreadTasks(ptrs []page.ValuePtr, dst [][]byte, orde
 			runPtrs[j] = ptrs[idx]
 			runDst[j] = dst[idx][:0]
 		}
-		commitRun := func() {
+		commitRun := func() int64 {
 			written := runCount
 			if budget != nil && budget.stopped {
 				written = budget.written
 			}
+			var runBytes int64
 			for j := 0; j < written; j++ {
 				idx := runIdx[j]
 				dst[idx] = runDst[j]
+				runBytes += int64(len(runDst[j]))
 				if maxDecodedBytes > 0 {
 					slotDone[idx] = true
 				}
 			}
+			if budget != nil && budget.stopped && runBytes < int64(maxDecodedBytes) {
+				runBytes = int64(maxDecodedBytes)
+			}
+			return runBytes
 		}
 		if t.unmapped {
 			if ok, err := t.file.readUnsafeAppendGroupedRecordBatchSinglePreadBounded(runPtrs, verifyCRC, runDst, budget); err != nil {
-				return err
+				return 0, err
 			} else if ok {
-				commitRun()
-				return nil
+				return commitRun(), nil
 			}
 			if err := t.file.ensureCurrentWritableReadableFor(runPtrs[0]); err != nil {
-				return err
+				return 0, err
 			}
 			t.file.mmapReadFallbackReadAt.Add(1)
 			if err := t.file.readAtAppendGroupedRecordBatchWithWindowBounded(runPtrs, verifyCRC, runDst, nil, budget); err != nil {
-				return err
+				return 0, err
 			}
-			commitRun()
-			return nil
+			return commitRun(), nil
 		}
 		if ok, err := t.file.readUnsafeAppendGroupedRecordBatchWithWindowBounded(runPtrs, verifyCRC, runDst, nil, budget); err != nil {
-			return err
+			return 0, err
 		} else if ok {
-			commitRun()
-			return nil
+			return commitRun(), nil
 		}
 		for j := 0; j < runCount; j++ {
 			if budget != nil && budget.baseIdx+j >= 2 && budget.decodedBytes >= budget.maxDecodedBytes {
@@ -3456,7 +3472,7 @@ func (s *Set) executeParallelPreadTasks(ptrs []page.ValuePtr, dst [][]byte, orde
 			idx := runIdx[j]
 			val, err := t.file.ReadUnsafeAppend(ptrs[idx], verifyCRC, dst[idx][:0])
 			if err != nil {
-				return err
+				return 0, err
 			}
 			if budget != nil && budget.baseIdx+j >= 2 && budget.decodedBytes+len(val) > budget.maxDecodedBytes {
 				budget.written = j
@@ -3469,8 +3485,7 @@ func (s *Set) executeParallelPreadTasks(ptrs []page.ValuePtr, dst [][]byte, orde
 				budget.written = j + 1
 			}
 		}
-		commitRun()
-		return nil
+		return commitRun(), nil
 	}
 
 	workers := numTasks
@@ -3499,7 +3514,6 @@ func (s *Set) executeParallelPreadTasks(ptrs []page.ValuePtr, dst [][]byte, orde
 		nextBoundedIdx   int
 		inFlightCount    int
 		inFlightReserved int64
-		completedBytes   int64
 	)
 	if maxDecodedBytes > 0 && minReservePerJob < 1 {
 		minReservePerJob = 1
@@ -3525,12 +3539,13 @@ func (s *Set) executeParallelPreadTasks(ptrs []page.ValuePtr, dst [][]byte, orde
 		budgetMu.Lock()
 		defer budgetMu.Unlock()
 		for {
-			if nextBoundedIdx >= numTasks || completedBytes >= int64(maxDecodedBytes) {
+			curCompleted := completedBytes.Load()
+			if nextBoundedIdx >= numTasks || curCompleted >= int64(maxDecodedBytes) {
 				return 0, 0, false
 			}
 			t := tasks[nextBoundedIdx]
 			reserved := taskReserveBytes(t)
-			if t.minOrigIdx < 2 || inFlightCount == 0 || completedBytes+inFlightReserved+reserved <= int64(maxDecodedBytes) {
+			if t.minOrigIdx < 2 || inFlightCount == 0 || curCompleted+inFlightReserved+reserved <= int64(maxDecodedBytes) {
 				tIdx := nextBoundedIdx
 				nextBoundedIdx++
 				inFlightCount++
@@ -3547,19 +3562,15 @@ func (s *Set) executeParallelPreadTasks(ptrs []page.ValuePtr, dst [][]byte, orde
 				return
 			}
 			t := tasks[tIdx]
-			err := runTask(t)
+			actual, err := runTask(t)
 			taskErrs[tIdx] = err
 			if maxDecodedBytes > 0 {
-				var actual int64
-				if err == nil {
-					for j := t.orderStart; j < t.orderEnd; j++ {
-						actual += int64(len(dst[order[j]]))
-					}
-				}
 				budgetMu.Lock()
 				inFlightCount--
 				inFlightReserved -= reserved
-				completedBytes += actual
+				if err == nil && actual > 0 {
+					completedBytes.Add(actual)
+				}
 				budgetCond.Broadcast()
 				budgetMu.Unlock()
 			}

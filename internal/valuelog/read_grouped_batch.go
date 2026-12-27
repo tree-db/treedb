@@ -565,8 +565,7 @@ func (f *File) appendGroupedRecordBatchFromRecordBounded(header []byte, payload 
 		unlockLargeDecode()
 	}()
 
-	var deferredTemplIdx []int
-	var deferredTemplPayloads [][]byte
+	var deferredSlices [][]byte
 	for i, ptr := range ptrs {
 		if bounded && budget.baseIdx+i >= 2 && budget.decodedBytes >= budget.maxDecodedBytes {
 			budget.written = i
@@ -584,9 +583,23 @@ func (f *File) appendGroupedRecordBatchFromRecordBounded(header []byte, payload 
 		}
 		valSlice := raw[valStart:valEnd]
 		if lockedLargeDecode && f.templateLookup != nil && templ.IsEncodedPayload(valSlice) {
-			deferredTemplIdx = append(deferredTemplIdx, i)
-			deferredTemplPayloads = append(deferredTemplPayloads, append([]byte(nil), valSlice...))
-			continue
+			// Copy remaining requested slices out of decodeScratch so we can
+			// release scratch and unlock largeEncodedFrameDecodeMu before
+			// invoking templateLookup callbacks, then decode & budget in exact
+			// caller order starting at i.
+			deferredSlices = make([][]byte, len(ptrs)-i)
+			for j := i; j < len(ptrs); j++ {
+				sj := int(page.ValuePtrSubIndex(ptrs[j]))
+				if sj < 0 || sj >= k {
+					// Defer sub-index validation until caller-order budget check.
+					continue
+				}
+				vs, ve := offsets[sj], offsets[sj+1]
+				if ve >= vs && ve <= rawLen {
+					deferredSlices[j-i] = append([]byte(nil), raw[vs:ve]...)
+				}
+			}
+			break
 		}
 		out, err := f.appendGroupedBatchValue(dst[i][:0], valSlice)
 		if err != nil {
@@ -613,21 +626,37 @@ func (f *File) appendGroupedRecordBatchFromRecordBounded(header []byte, payload 
 		pooledRaw = false
 	}
 	unlockLargeDecode()
-	for di, idx := range deferredTemplIdx {
-		out, err := f.appendGroupedBatchValue(dst[idx][:0], deferredTemplPayloads[di])
-		if err != nil {
-			return err
-		}
-		if bounded && budget.baseIdx+idx >= 2 && budget.decodedBytes+len(out) > budget.maxDecodedBytes {
-			budget.written = idx
-			budget.stopped = true
-			break
-		}
-		dst[idx] = out
-		if bounded {
-			budget.decodedBytes += len(out)
-			if idx+1 > budget.written {
-				budget.written = idx + 1
+	if len(deferredSlices) > 0 {
+		startIdx := len(ptrs) - len(deferredSlices)
+		for offsetIdx, slice := range deferredSlices {
+			i := startIdx + offsetIdx
+			if bounded && budget.baseIdx+i >= 2 && budget.decodedBytes >= budget.maxDecodedBytes {
+				budget.written = i
+				budget.stopped = true
+				break
+			}
+			subIndex := int(page.ValuePtrSubIndex(ptrs[i]))
+			if subIndex < 0 || subIndex >= k {
+				return ErrCorrupt
+			}
+			valStart := offsets[subIndex]
+			valEnd := offsets[subIndex+1]
+			if valEnd < valStart || valEnd > rawLen {
+				return ErrCorrupt
+			}
+			out, err := f.appendGroupedBatchValue(dst[i][:0], slice)
+			if err != nil {
+				return err
+			}
+			if bounded && budget.baseIdx+i >= 2 && budget.decodedBytes+len(out) > budget.maxDecodedBytes {
+				budget.written = i
+				budget.stopped = true
+				break
+			}
+			dst[i] = out
+			if bounded {
+				budget.decodedBytes += len(out)
+				budget.written = i + 1
 			}
 		}
 	}

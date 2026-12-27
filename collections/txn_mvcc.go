@@ -2165,7 +2165,9 @@ const (
 )
 
 // txnBatchDocChunkPool caches fixed 64 KiB pointer-free byte chunks used by
-// (*Transaction).InsertBatch and (*Transaction).ReplaceBatch. Up to 16 MiB
+// (*Transaction).InsertBatch, (*Transaction).ReplaceBatch,
+// (*Transaction).LockKeysForReadCommittedRefreshBatch (baseline docs only), and
+// (*Transaction).stageReadCommittedRebaseBatchIndexed. Up to 16 MiB
 // (256 chunks) are retained in a strong freelist so steady-state transactions
 // reuse chunks across GC cycles; overflow spills to sync.Pool outside p.mu.
 type txnBatchDocChunkPool struct {
@@ -2216,6 +2218,85 @@ func (p *txnBatchDocChunkPool) putAll(chunks [][]byte) {
 		b := chunk[:txnInsertBatchDocChunkBytes:txnInsertBatchDocChunkBytes]
 		p.overflow.Put(&b)
 	}
+}
+
+const txnBatchScratchPoolMaxLen = 8192
+
+var txnInsertBatchSeenPool sync.Pool
+
+func getInsertBatchSeenMap(hint int) map[string]struct{} {
+	if hint <= txnBatchScratchPoolMaxLen {
+		if v := txnInsertBatchSeenPool.Get(); v != nil {
+			return v.(map[string]struct{})
+		}
+	}
+	return make(map[string]struct{}, hint)
+}
+
+func putInsertBatchSeenMap(m map[string]struct{}) {
+	if m == nil || len(m) > txnBatchScratchPoolMaxLen {
+		return
+	}
+	clear(m)
+	txnInsertBatchSeenPool.Put(m)
+}
+
+type replaceBatchPlanItem struct {
+	exists        bool
+	needBaseline  bool
+	baselineFound bool
+	baselineDoc   []byte
+	superseded    bool
+}
+
+type replaceBatchPlanBuf struct {
+	items []replaceBatchPlanItem
+}
+
+var txnReplaceBatchPlanPool sync.Pool
+
+func getReplaceBatchPlan(n int) (*replaceBatchPlanBuf, []replaceBatchPlanItem) {
+	if v := txnReplaceBatchPlanPool.Get(); v != nil {
+		buf := v.(*replaceBatchPlanBuf)
+		if cap(buf.items) >= n {
+			return buf, buf.items[:n]
+		}
+		if cap(buf.items) <= txnBatchScratchPoolMaxLen {
+			buf.items = make([]replaceBatchPlanItem, n)
+			return buf, buf.items
+		}
+	}
+	items := make([]replaceBatchPlanItem, n)
+	return &replaceBatchPlanBuf{items: items}, items
+}
+
+func putReplaceBatchPlan(buf *replaceBatchPlanBuf) {
+	if buf == nil || cap(buf.items) > txnBatchScratchPoolMaxLen {
+		return
+	}
+	full := buf.items[:cap(buf.items)]
+	clear(full)
+	buf.items = full[:0]
+	txnReplaceBatchPlanPool.Put(buf)
+}
+
+var txnReplaceBatchSeenIdxPool sync.Pool
+
+func getReplaceBatchSeenIdxMap(hint int) map[string]int {
+	if hint <= txnBatchScratchPoolMaxLen {
+		if v := txnReplaceBatchSeenIdxPool.Get(); v != nil {
+			return v.(map[string]int)
+		}
+	}
+	return make(map[string]int, hint)
+}
+
+func putReplaceBatchSeenIdxMap(m map[string]int) {
+	if m == nil || len(m) > txnBatchScratchPoolMaxLen {
+		return
+	}
+	clear(m)
+	txnReplaceBatchSeenIdxPool.Put(m)
 }
 
 type txnStagedOp uint8
@@ -4871,24 +4952,44 @@ func (tx *Transaction) InsertBatch(collectionName string, ids, documents [][]byt
 	if len(ids) == 0 {
 		return nil
 	}
-	var seen map[string]struct{}
-	if len(ids) > 4 {
-		seen = make(map[string]struct{}, len(ids))
-	}
+	sortedUnique := true
 	for i, id := range ids {
 		if len(id) == 0 {
 			return errors.New("collections: document id cannot be empty")
 		}
-		if seen != nil {
-			key := unsafeStringFromBytes(id)
-			if _, dup := seen[key]; dup {
+		if sortedUnique && i > 0 {
+			cmp := bytes.Compare(ids[i-1], id)
+			if cmp == 0 {
 				return ErrDocumentExists
 			}
-			seen[key] = struct{}{}
-		} else if i > 0 {
-			for j := 0; j < i; j++ {
-				if bytes.Equal(ids[j], id) {
+			if cmp > 0 {
+				sortedUnique = false
+			}
+		}
+	}
+	if !sortedUnique {
+		if len(ids) > 4 {
+			var seen map[string]struct{}
+			if len(ids) <= txnBatchScratchPoolMaxLen {
+				seen = getInsertBatchSeenMap(len(ids))
+				defer putInsertBatchSeenMap(seen)
+			} else {
+				seen = make(map[string]struct{}, len(ids))
+			}
+			for _, id := range ids {
+				key := unsafeStringFromBytes(id)
+				if _, dup := seen[key]; dup {
 					return ErrDocumentExists
+				}
+				seen[key] = struct{}{}
+			}
+		} else {
+			for i := 1; i < len(ids); i++ {
+				id := ids[i]
+				for j := 0; j < i; j++ {
+					if bytes.Equal(ids[j], id) {
+						return ErrDocumentExists
+					}
 				}
 			}
 		}
@@ -5081,17 +5182,14 @@ func (tx *Transaction) ReplaceBatch(collectionName string, ids, documents [][]by
 	captureBaseline := !st.stagedCreated && !st.stagedDropped
 	useLockedCache := !st.stagedCreated && !st.stagedDropped && st.view != nil && !st.schemaAltered && len(st.lockedReadCache) > 0 && tx.rowLocks != nil
 
-	type replaceBatchPlanItem struct {
-		exists        bool
-		needBaseline  bool
-		baselineFound bool
-		baselineDoc   []byte
-		superseded    bool
-	}
 	var planBuf [16]replaceBatchPlanItem
 	var plan []replaceBatchPlanItem
 	if len(ids) <= len(planBuf) {
 		plan = planBuf[:len(ids)]
+	} else if len(ids) <= txnBatchScratchPoolMaxLen {
+		var planPoolBuf *replaceBatchPlanBuf
+		planPoolBuf, plan = getReplaceBatchPlan(len(ids))
+		defer putReplaceBatchPlan(planPoolBuf)
 	} else {
 		plan = make([]replaceBatchPlanItem, len(ids))
 	}
@@ -5102,7 +5200,12 @@ func (tx *Transaction) ReplaceBatch(collectionName string, ids, documents [][]by
 		readScratch []byte
 	)
 	if !sortedUnique {
-		seenIdx = make(map[string]int, len(ids))
+		if len(ids) <= txnBatchScratchPoolMaxLen {
+			seenIdx = getReplaceBatchSeenIdxMap(len(ids))
+			defer putReplaceBatchSeenIdxMap(seenIdx)
+		} else {
+			seenIdx = make(map[string]int, len(ids))
+		}
 	}
 	cloneBaselineDoc := func(src []byte) []byte {
 		if len(src) == 0 {
@@ -6051,13 +6154,9 @@ func (tx *Transaction) stageReadCommittedRebaseBatchIndexed(
 	if len(ids) == 0 {
 		return 0, nil
 	}
-	remainingIDBytes := 0
 	for _, id := range ids {
 		if len(id) == 0 {
 			return 0, errors.New("collections: document id cannot be empty")
-		}
-		if len(id) <= txnInsertBatchDocSlabMaxDocSize {
-			remainingIDBytes += len(id)
 		}
 	}
 	st, err := tx.ensureCollectionLocked(collectionName)
@@ -6069,10 +6168,6 @@ func (tx *Transaction) stageReadCommittedRebaseBatchIndexed(
 
 	var (
 		readScratch  []byte
-		idChunk      []byte
-		idOff        int
-		inputChunk   []byte
-		inputOff     int
 		mapsEnsured  bool
 		stagedRebase uint64
 		batchHandle  *txnRebaseBatchHandle
@@ -6101,58 +6196,26 @@ func (tx *Transaction) stageReadCommittedRebaseBatchIndexed(
 
 	allocOwnedID := func(id []byte) []byte {
 		if len(id) <= txnInsertBatchDocSlabMaxDocSize {
-			if len(idChunk)-idOff < len(id) {
-				chunkSize := remainingIDBytes + len(id)
-				if chunkSize > txnInsertBatchDocChunkBytes {
-					chunkSize = txnInsertBatchDocChunkBytes
-				}
-				if chunkSize < len(id) {
-					chunkSize = len(id)
-				}
-				idChunk = make([]byte, chunkSize)
-				idOff = 0
-			}
-			end := idOff + len(id)
-			copy(idChunk[idOff:end], id)
-			owned := idChunk[idOff:end:end]
-			idOff = end
+			owned := tx.allocBatchDocBytesLocked(len(id))
+			copy(owned, id)
 			return owned
 		}
 		return append([]byte(nil), id...)
 	}
 
-	copyIntoInputSlab := func(src []byte, remainingRows int) []byte {
+	copyIntoInputSlab := func(src []byte) []byte {
 		if len(src) == 0 {
 			return []byte{}
 		}
 		if len(src) <= txnInsertBatchDocSlabMaxDocSize {
-			if len(inputChunk)-inputOff < len(src) {
-				chunkSize := txnInsertBatchDocChunkBytes
-				if remainingRows > 0 && remainingRows <= txnInsertBatchDocChunkBytes/len(src) {
-					est := len(src) * remainingRows
-					if est < chunkSize {
-						chunkSize = est
-					}
-				}
-				if chunkSize < len(src) {
-					chunkSize = len(src)
-				}
-				inputChunk = make([]byte, chunkSize)
-				inputOff = 0
-			}
-			end := inputOff + len(src)
-			copy(inputChunk[inputOff:end], src)
-			owned := inputChunk[inputOff:end:end]
-			inputOff = end
+			owned := tx.allocBatchDocBytesLocked(len(src))
+			copy(owned, src)
 			return owned
 		}
 		return tx.cloneDocBytesLocked(src)
 	}
 
 	for i, id := range ids {
-		if len(id) <= txnInsertBatchDocSlabMaxDocSize {
-			remainingIDBytes -= len(id)
-		}
 		if trackReads {
 			tx.recordReadLocked(st, id)
 		}
@@ -6248,7 +6311,7 @@ func (tx *Transaction) stageReadCommittedRebaseBatchIndexed(
 					return matched, err
 				}
 			} else {
-				priorDoc = copyIntoInputSlab(current, len(ids)-i)
+				priorDoc = copyIntoInputSlab(current)
 				tx.captureSnapshotBaselineWithDocLocked(st, docKey, true, priorDoc)
 			}
 			tx.stageWriteWithKeyLocked(st, docKey, txnStagedWrite{
@@ -6289,7 +6352,7 @@ func (tx *Transaction) stageReadCommittedRebaseBatchIndexed(
 		if hasPrev {
 			priorDoc = current
 		} else {
-			priorDoc = copyIntoInputSlab(current, len(ids)-i)
+			priorDoc = copyIntoInputSlab(current)
 			tx.captureSnapshotBaselineWithDocLocked(st, docKey, true, priorDoc)
 		}
 
@@ -6903,13 +6966,9 @@ func (tx *Transaction) LockKeysForReadCommittedRefreshBatch(
 		tx.mu.Unlock()
 		return entries, false, nil
 	}
-	remainingIDBytes := 0
 	for _, id := range sortedUniqueIDs {
 		if len(id) == 0 {
 			return dst[:0], false, errors.New("collections: document id cannot be empty")
-		}
-		if len(id) <= txnInsertBatchDocSlabMaxDocSize {
-			remainingIDBytes += len(id)
 		}
 	}
 	if ctx == nil {
@@ -6924,58 +6983,14 @@ func (tx *Transaction) LockKeysForReadCommittedRefreshBatch(
 		entries = make([]RowLockBatchEntry, 0, len(sortedUniqueIDs))
 	}
 
-	var (
-		idChunk     []byte
-		idOff       int
-		docChunk    []byte
-		docOff      int
-		readScratch []byte
-	)
-	allocDocKey := func(id []byte) string {
-		if len(id) <= txnInsertBatchDocSlabMaxDocSize {
-			if len(idChunk)-idOff < len(id) {
-				chunkSize := remainingIDBytes
-				if chunkSize > txnInsertBatchDocChunkBytes {
-					chunkSize = txnInsertBatchDocChunkBytes
-				}
-				if chunkSize < len(id) {
-					chunkSize = len(id)
-				}
-				idChunk = make([]byte, chunkSize)
-				idOff = 0
-			}
-			end := idOff + len(id)
-			copy(idChunk[idOff:end], id)
-			owned := idChunk[idOff:end:end]
-			idOff = end
-			remainingIDBytes -= len(id)
-			return unsafeStringFromBytes(owned)
-		}
-		return string(id)
-	}
-	cloneBaselineDoc := func(src []byte, remainingKeys int) []byte {
+	var readScratch []byte
+	cloneBaselineDoc := func(src []byte) []byte {
 		if len(src) == 0 {
 			return []byte{}
 		}
 		if len(src) <= txnInsertBatchDocSlabMaxDocSize {
-			if len(docChunk)-docOff < len(src) {
-				chunkSize := txnInsertBatchDocChunkBytes
-				if remainingKeys > 0 && remainingKeys <= txnInsertBatchDocChunkBytes/len(src) {
-					est := len(src) * remainingKeys
-					if est < chunkSize {
-						chunkSize = est
-					}
-				}
-				if chunkSize < len(src) {
-					chunkSize = len(src)
-				}
-				docChunk = make([]byte, chunkSize)
-				docOff = 0
-			}
-			end := docOff + len(src)
-			copy(docChunk[docOff:end], src)
-			owned := docChunk[docOff:end:end]
-			docOff = end
+			owned := tx.allocBatchDocBytesLocked(len(src))
+			copy(owned, src)
 			return owned
 		}
 		return cloneTxnDocumentBytes(src)
@@ -7008,7 +7023,7 @@ func (tx *Transaction) LockKeysForReadCommittedRefreshBatch(
 	tbl := tx.getRowLockTable()
 
 	for i, id := range sortedUniqueIDs {
-		docKey := allocDocKey(id)
+		docKey := tx.internRowLockKeyLocked(id)
 		key := txnKeyID{collection: collectionName, docID: docKey}
 		remaining := len(sortedUniqueIDs) - i
 		var waitTbl *txnRowLockTable
@@ -7154,7 +7169,7 @@ func (tx *Transaction) LockKeysForReadCommittedRefreshBatch(
 					st.ensureSnapBaselineMap(remaining)
 					var cachedDoc []byte
 					if found {
-						cachedDoc = cloneBaselineDoc(doc, remaining)
+						cachedDoc = cloneBaselineDoc(doc)
 					}
 					st.snapBaseline[docKey] = txnSnapBaseline{
 						existed: found,
@@ -7218,7 +7233,7 @@ func (tx *Transaction) LockKeysForReadCommittedRefreshBatch(
 								}
 								var ownedDoc []byte
 								if found {
-									ownedDoc = cloneBaselineDoc(doc, remaining)
+									ownedDoc = cloneBaselineDoc(doc)
 								}
 								st.snapBaseline[docKey] = txnSnapBaseline{
 									existed: found,

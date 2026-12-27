@@ -1367,12 +1367,12 @@ func (f *File) groupedFrameCacheReadAppend(start int64, verifyCRC bool, expected
 	return cache.readAppendTo(start, verifyCRC, expectedK, expectedOffsets, expectedRawLen, subIndex, dst, true, f)
 }
 
-func (f *File) groupedFrameCacheReadBatchAppend(start int64, verifyCRC bool, expectedK int, expectedOffsets *[MaxFrameK + 1]uint32, expectedRawLen uint32, ptrs []page.ValuePtr, dst [][]byte) (hit bool, err error) {
+func (f *File) groupedFrameCacheReadBatchAppend(start int64, verifyCRC bool, expectedK int, expectedOffsets *[MaxFrameK + 1]uint32, expectedRawLen uint32, ptrs []page.ValuePtr, dst [][]byte, budget *groupedBatchBudget) (hit bool, err error) {
 	if f == nil || f.closed.Load() {
 		return false, nil
 	}
 	cache := f.groupedFrameCache.Load()
-	return cache.readBatchAppend(start, verifyCRC, expectedK, expectedOffsets, expectedRawLen, ptrs, dst, f)
+	return cache.readBatchAppendBounded(start, verifyCRC, expectedK, expectedOffsets, expectedRawLen, ptrs, dst, f, budget)
 }
 
 func (f *File) groupedFrameCacheStore(start int64, verifyCRC bool, k int, offsets [MaxFrameK + 1]uint32, raw []byte, pooled bool) bool {
@@ -2312,12 +2312,32 @@ func (f *File) finishGroupedFromPayloadTo(start int64, verifyCRC bool, expectedL
 	raw := framePayload
 	var decodeScratch []byte
 	pooledRaw := false
+	lockedLargeDecode := false
+	unlockLargeDecode := func() {
+		if lockedLargeDecode {
+			lockedLargeDecode = false
+			largeEncodedFrameDecodeMu.Unlock()
+		}
+	}
 	var err error
 	if encoded {
+		dictLookup := f.dictLookup
+		if rawLen > parallelPreadMaxTaskHintBytes {
+			if frame.DictID != 0 && dictLookup != nil {
+				dictBytes, dictErr := dictLookup(frame.DictID)
+				if dictErr != nil {
+					return nil, false, dictErr, true
+				}
+				dictLookup = func(uint64) ([]byte, error) { return dictBytes, nil }
+			}
+			largeEncodedFrameDecodeMu.Lock()
+			lockedLargeDecode = true
+		}
 		decodeScratch = f.takeDecodeScratch(decodeScratchCapForFrame(frame, rawLen))
 		pooledRaw = true
-		raw, err = decodeFramePayloadWithCipherTo(frame, framePayload, f.dictLookup, f.cipher, f.ID, uint64(start), rawLen, decodeScratch)
+		raw, err = decodeFramePayloadWithCipherTo(frame, framePayload, dictLookup, f.cipher, f.ID, uint64(start), rawLen, decodeScratch)
 	}
+	defer unlockLargeDecode()
 	if err != nil {
 		if pooledRaw {
 			f.releaseDecodeScratch(decodeScratch)
@@ -2340,6 +2360,7 @@ func (f *File) finishGroupedFromPayloadTo(start int64, verifyCRC bool, expectedL
 		if pooledRaw && !cachedRaw {
 			f.releaseDecodeScratch(raw)
 		}
+		unlockLargeDecode()
 		decoded, err := templ.DecodePayloadAppend(nil, encodedVal, func(id uint64) (templ.TemplateDef, error) {
 			return resolveTemplateDef(id, f.templateLookup, f.templateDefCache)
 		}, f.templateDecodeOpts)
@@ -2538,6 +2559,10 @@ func (f *File) ReadAppend(ptr page.ValuePtr, verifyCRC bool, dst []byte) ([]byte
 			}
 		}
 	}
+	return f.readAppendFromFile(ptr, verifyCRC, dst)
+}
+
+func (f *File) readAppendFromFile(ptr page.ValuePtr, verifyCRC bool, dst []byte) ([]byte, error) {
 	if verifyCRC {
 		if val, usedDst, err, ok := f.readGroupedCompressedFromFileToVerify(ptr, true, dst[len(dst):cap(dst)]); ok {
 			if err != nil {
@@ -2962,6 +2987,30 @@ func (s *Set) ReadUnsafeAppendBatch(ptrs []page.ValuePtr, dst [][]byte) ([][]byt
 	return s.ReadUnsafeAppendBatchWithWindow(ptrs, dst, nil)
 }
 
+// ReadUnsafeAppendBatchBounded resolves pointers in order like
+// ReadUnsafeAppendBatch, stopping early after a contiguous prefix of at least
+// min(len(ptrs), 2) entries once cumulative decoded output reaches
+// maxDecodedBytes (when maxDecodedBytes > 0).
+func (s *Set) ReadUnsafeAppendBatchBounded(ptrs []page.ValuePtr, dst [][]byte, maxDecodedBytes int) ([][]byte, error) {
+	if maxDecodedBytes <= 0 {
+		return s.ReadUnsafeAppendBatchWithWindow(ptrs, dst, nil)
+	}
+	if len(ptrs) == 0 {
+		return dst[:0], nil
+	}
+	if cap(dst) < len(ptrs) {
+		dst = make([][]byte, len(ptrs))
+	} else {
+		dst = dst[:len(ptrs)]
+	}
+	if len(ptrs) >= parallelPreadMinTasks {
+		if out, handled, err := s.readUnsafeAppendBatchParallelPreadBounded(ptrs, dst, maxDecodedBytes); handled {
+			return out, err
+		}
+	}
+	return s.readUnsafeAppendBatchInOrderWithWindowBounded(ptrs, dst, nil, maxDecodedBytes)
+}
+
 // ReadUnsafeAppendBatchWithWindow resolves pointers in order like
 // ReadUnsafeAppendBatch and optionally uses a caller-owned ReadAheadWindow on
 // unmapped ReadAt paths to coalesce sequential reads across grouped frames and
@@ -2974,6 +3023,11 @@ func (s *Set) ReadUnsafeAppendBatchWithWindow(ptrs []page.ValuePtr, dst [][]byte
 		dst = make([][]byte, len(ptrs))
 	} else {
 		dst = dst[:len(ptrs)]
+	}
+	if win == nil && len(ptrs) >= parallelPreadMinTasks {
+		if out, handled, err := s.readUnsafeAppendBatchParallelPread(ptrs, dst); handled {
+			return out, err
+		}
 	}
 	if len(ptrs) > 2 {
 		monotonic := true
@@ -3011,7 +3065,672 @@ func (s *Set) ReadUnsafeAppendBatchWithWindow(ptrs []page.ValuePtr, dst [][]byte
 	return s.readUnsafeAppendBatchInOrderWithWindow(ptrs, dst, win)
 }
 
+const (
+	parallelPreadMinTasks   = 4
+	parallelPreadMaxWorkers = 8
+	// Cap per-task stored record length on the parallel pread path so at most
+	// parallelPreadMaxWorkers * parallelPreadMaxTaskHintBytes (2 MiB) of raw
+	// payload scratch can be live concurrently across workers. Tasks with
+	// omitted (0) or larger hints fall back to the serial path.
+	parallelPreadMaxTaskHintBytes = 256 << 10
+)
+
+// largeEncodedFrameDecodeMu serializes full-frame decompression scratch
+// allocation for highly compressed frames whose decoded rawLen exceeds
+// parallelPreadMaxTaskHintBytes (256 KiB), preventing parallel pread workers
+// from simultaneously holding multiple multi-MiB decode scratch buffers.
+var largeEncodedFrameDecodeMu sync.Mutex
+
+type parallelPreadTask struct {
+	file       *File
+	orderStart int
+	orderEnd   int
+	minOrigIdx int
+	unmapped   bool
+}
+
+type dstBackingRange struct {
+	start uintptr
+	end   uintptr
+}
+
+func (f *File) isUnmappedColdPread(ptr page.ValuePtr) bool {
+	if f == nil || f.readerAt() == nil || ptr.Offset < valueLogRecordCRCPrefixBytes {
+		return false
+	}
+	start := int64(ptr.Offset - valueLogRecordCRCPrefixBytes)
+	if f.skipMmapForReopenedColdOffset(start) {
+		return true
+	}
+	if f.usesPersistentMmap() && f.reopenedColdPrefixBytes() > 0 {
+		// Newly appended offsets beyond a resumed segment's cold prefix must
+		// stay eligible for CurrentWritableMmap remap rather than pread-only.
+		return false
+	}
+	data, _ := f.mmapData.Load().([]byte)
+	if len(data) > 0 {
+		return false
+	}
+	if f.File != nil && !f.usesPersistentMmap() {
+		countCap, _ := f.sealedLazyMmapBudgetSnapshot()
+		if countCap > 0 {
+			// Sealed segments with an explicit non-zero mmap budget remain eligible
+			// for lazy mmap admission on the normal read path.
+			return false
+		}
+	}
+	return true
+}
+
+func dstSlicesDisjoint(dst [][]byte) bool {
+	var (
+		prevEnd    uintptr
+		hasPrev    bool
+		ascending  = true
+		nonZeroCap = 0
+	)
+	for i := range dst {
+		c := cap(dst[i])
+		if c == 0 {
+			continue
+		}
+		nonZeroCap++
+		full := dst[i][:c]
+		start := uintptr(unsafe.Pointer(&full[0]))
+		end := start + uintptr(c)
+		if end < start {
+			return false
+		}
+		if hasPrev && start < prevEnd {
+			ascending = false
+		}
+		prevEnd = end
+		hasPrev = true
+	}
+	if nonZeroCap <= 1 || ascending {
+		return true
+	}
+	var stackBuf [64]dstBackingRange
+	var ranges []dstBackingRange
+	if nonZeroCap <= len(stackBuf) {
+		ranges = stackBuf[:0]
+	} else {
+		ranges = make([]dstBackingRange, 0, nonZeroCap)
+	}
+	for i := range dst {
+		c := cap(dst[i])
+		if c == 0 {
+			continue
+		}
+		full := dst[i][:c]
+		start := uintptr(unsafe.Pointer(&full[0]))
+		ranges = append(ranges, dstBackingRange{start: start, end: start + uintptr(c)})
+	}
+	slices.SortFunc(ranges, func(a, b dstBackingRange) int {
+		if a.start < b.start {
+			return -1
+		}
+		if a.start > b.start {
+			return 1
+		}
+		if a.end < b.end {
+			return -1
+		}
+		if a.end > b.end {
+			return 1
+		}
+		return 0
+	})
+	for i := 1; i < len(ranges); i++ {
+		if ranges[i].start < ranges[i-1].end {
+			return false
+		}
+	}
+	return true
+}
+
+func (s *Set) readUnsafeAppendBatchParallelPread(ptrs []page.ValuePtr, dst [][]byte) ([][]byte, bool, error) {
+	return s.readUnsafeAppendBatchParallelPreadBounded(ptrs, dst, 0)
+}
+
+func (s *Set) readUnsafeAppendBatchParallelPreadBounded(ptrs []page.ValuePtr, dst [][]byte, maxDecodedBytes int) ([][]byte, bool, error) {
+	// Zero-allocation precheck so warm/mmapped paths pay no sorting or
+	// goroutine overhead. Also require bounded non-zero stored-length hints on
+	// unmapped tasks so concurrent worker scratch stays bounded by bytes.
+	var (
+		unmappedCount int
+		lastFileID    uint32
+		lastFile      *File
+	)
+	for i, ptr := range ptrs {
+		if i == 0 || ptr.FileID != lastFileID {
+			f, ok := s.Files[ptr.FileID]
+			if !ok {
+				return nil, false, nil
+			}
+			lastFileID = ptr.FileID
+			lastFile = f
+		}
+		if lastFile.isUnmappedColdPread(ptr) {
+			hint := page.ValuePtrRecordLength(ptr)
+			if hint == 0 || hint > parallelPreadMaxTaskHintBytes {
+				return nil, false, nil
+			}
+			unmappedCount++
+		}
+	}
+	if unmappedCount < parallelPreadMinTasks {
+		return nil, false, nil
+	}
+	if !dstSlicesDisjoint(dst) {
+		return nil, false, nil
+	}
+
+	var orderStack [64]int
+	var order []int
+	if len(ptrs) <= len(orderStack) {
+		order = orderStack[:len(ptrs)]
+	} else {
+		order = make([]int, len(ptrs))
+	}
+	for i := range order {
+		order[i] = i
+	}
+	slices.SortFunc(order, func(a, b int) int {
+		pa, pb := ptrs[a], ptrs[b]
+		if pa.FileID != pb.FileID {
+			if pa.FileID < pb.FileID {
+				return -1
+			}
+			return 1
+		}
+		if pa.Offset != pb.Offset {
+			if pa.Offset < pb.Offset {
+				return -1
+			}
+			return 1
+		}
+		ga, gb := page.ValuePtrIsGrouped(pa), page.ValuePtrIsGrouped(pb)
+		if ga != gb {
+			if ga {
+				return -1
+			}
+			return 1
+		}
+		if ga {
+			la, lb := page.ValuePtrRecordLength(pa), page.ValuePtrRecordLength(pb)
+			if la != lb {
+				if la < lb {
+					return -1
+				}
+				return 1
+			}
+			sa, sb := page.ValuePtrSubIndex(pa), page.ValuePtrSubIndex(pb)
+			if sa != sb {
+				if sa < sb {
+					return -1
+				}
+				return 1
+			}
+		}
+		if a < b {
+			return -1
+		}
+		if a > b {
+			return 1
+		}
+		return 0
+	})
+
+	var tasksStack [64]parallelPreadTask
+	var tasks []parallelPreadTask
+	if len(ptrs) <= len(tasksStack) {
+		tasks = tasksStack[:0]
+	} else {
+		tasks = make([]parallelPreadTask, 0, len(ptrs))
+	}
+
+	var (
+		distinctUnmapped int
+		curFileID        uint32
+		curFile          *File
+	)
+	for k := 0; k < len(order); {
+		origIdx := order[k]
+		ptr := ptrs[origIdx]
+		if k == 0 || ptr.FileID != curFileID {
+			curFileID = ptr.FileID
+			curFile = s.Files[curFileID]
+		}
+		runEnd := k + 1
+		minIdx := origIdx
+		if ptr.Offset >= valueLogRecordCRCPrefixBytes && page.ValuePtrIsGrouped(ptr) {
+			recLen := page.ValuePtrRecordLength(ptr)
+			prevOrig := origIdx
+			for runEnd < len(order) {
+				nextOrig := order[runEnd]
+				nextPtr := ptrs[nextOrig]
+				if nextPtr.FileID != ptr.FileID || nextPtr.Offset != ptr.Offset || !page.ValuePtrIsGrouped(nextPtr) || page.ValuePtrRecordLength(nextPtr) != recLen {
+					break
+				}
+				if maxDecodedBytes > 0 && nextOrig != prevOrig+1 && nextOrig != prevOrig-1 {
+					break
+				}
+				if nextOrig < minIdx {
+					minIdx = nextOrig
+				}
+				prevOrig = nextOrig
+				runEnd++
+			}
+		}
+		unmapped := curFile.isUnmappedColdPread(ptr)
+		if unmapped {
+			distinctUnmapped++
+		}
+		tasks = append(tasks, parallelPreadTask{
+			file:       curFile,
+			orderStart: k,
+			orderEnd:   runEnd,
+			minOrigIdx: minIdx,
+			unmapped:   unmapped,
+		})
+		k = runEnd
+	}
+	if distinctUnmapped < parallelPreadMinTasks {
+		return nil, false, nil
+	}
+
+	out, err := s.executeParallelPreadTasks(ptrs, dst, order, tasks, maxDecodedBytes)
+	return out, true, err
+}
+
+func (s *Set) executeParallelPreadTasks(ptrs []page.ValuePtr, dst [][]byte, order []int, tasks []parallelPreadTask, maxDecodedBytes int) ([][]byte, error) {
+	numTasks := len(tasks)
+	verifyCRC := !s.disableReadChecksum
+	taskErrs := make([]error, numTasks)
+	var (
+		slotDone       []bool
+		completedBytes atomic.Int64
+	)
+	if maxDecodedBytes > 0 {
+		slotDone = make([]bool, len(ptrs))
+	}
+
+	runTask := func(t parallelPreadTask) (int64, error) {
+		runCount := t.orderEnd - t.orderStart
+		var actual int64
+		if runCount == 1 {
+			origIdx := order[t.orderStart]
+			ptr := ptrs[origIdx]
+			var (
+				val []byte
+				err error
+			)
+			if t.unmapped {
+				if err = t.file.ensureCurrentWritableReadableFor(ptr); err != nil {
+					return 0, err
+				}
+				val, err = t.file.readAppendFromFile(ptr, verifyCRC, dst[origIdx][:0])
+			} else {
+				val, err = t.file.ReadUnsafeAppend(ptr, verifyCRC, dst[origIdx][:0])
+			}
+			if err != nil {
+				return 0, err
+			}
+			actual = int64(len(val))
+			if maxDecodedBytes > 0 {
+				if origIdx >= 2 && (completedBytes.Load()+actual > int64(maxDecodedBytes)) {
+					// Discard speculative oversized singleton output immediately
+					// instead of retaining it in dst while sibling workers finish.
+					dst[origIdx] = nil
+					return actual, nil
+				}
+				dst[origIdx] = val
+				slotDone[origIdx] = true
+				return actual, nil
+			}
+			dst[origIdx] = val
+			return actual, nil
+		}
+
+		var runIdxStack [32]int
+		var runPtrStack [32]page.ValuePtr
+		var runDstStack [32][]byte
+		var runIdx []int
+		var runPtrs []page.ValuePtr
+		var runDst [][]byte
+		if runCount <= len(runPtrStack) {
+			runIdx = runIdxStack[:runCount]
+			runPtrs = runPtrStack[:runCount]
+			runDst = runDstStack[:runCount]
+		} else {
+			runIdx = make([]int, runCount)
+			runPtrs = make([]page.ValuePtr, runCount)
+			runDst = make([][]byte, runCount)
+		}
+		for j := 0; j < runCount; j++ {
+			runIdx[j] = order[t.orderStart+j]
+		}
+		var budget *groupedBatchBudget
+		if maxDecodedBytes > 0 {
+			slices.Sort(runIdx)
+			curCompleted := completedBytes.Load()
+			if curCompleted > int64(maxDecodedBytes) {
+				curCompleted = int64(maxDecodedBytes)
+			}
+			budget = &groupedBatchBudget{
+				baseIdx:         runIdx[0],
+				decodedBytes:    int(curCompleted),
+				maxDecodedBytes: maxDecodedBytes,
+			}
+		}
+		for j := 0; j < runCount; j++ {
+			idx := runIdx[j]
+			runPtrs[j] = ptrs[idx]
+			runDst[j] = dst[idx][:0]
+		}
+		commitRun := func() int64 {
+			written := runCount
+			if budget != nil && budget.stopped {
+				written = budget.written
+			}
+			var runBytes int64
+			curCompleted := completedBytes.Load()
+			for j := 0; j < written; j++ {
+				idx := runIdx[j]
+				valBytes := int64(len(runDst[j]))
+				if maxDecodedBytes > 0 && idx >= 2 && curCompleted+runBytes+valBytes > int64(maxDecodedBytes) {
+					for k := j; k < written; k++ {
+						dst[runIdx[k]] = nil
+					}
+					runBytes += valBytes
+					break
+				}
+				dst[idx] = runDst[j]
+				runBytes += valBytes
+				if maxDecodedBytes > 0 {
+					slotDone[idx] = true
+				}
+			}
+			if budget != nil && budget.stopped && runBytes < int64(maxDecodedBytes) {
+				runBytes = int64(maxDecodedBytes)
+			}
+			return runBytes
+		}
+		if t.unmapped {
+			if ok, err := t.file.readUnsafeAppendGroupedRecordBatchSinglePreadBounded(runPtrs, verifyCRC, runDst, budget); err != nil {
+				return 0, err
+			} else if ok {
+				return commitRun(), nil
+			}
+			if err := t.file.ensureCurrentWritableReadableFor(runPtrs[0]); err != nil {
+				return 0, err
+			}
+			t.file.mmapReadFallbackReadAt.Add(1)
+			if err := t.file.readAtAppendGroupedRecordBatchWithWindowBounded(runPtrs, verifyCRC, runDst, nil, budget); err != nil {
+				return 0, err
+			}
+			return commitRun(), nil
+		}
+		if ok, err := t.file.readUnsafeAppendGroupedRecordBatchWithWindowBounded(runPtrs, verifyCRC, runDst, nil, budget); err != nil {
+			return 0, err
+		} else if ok {
+			return commitRun(), nil
+		}
+		for j := 0; j < runCount; j++ {
+			if budget != nil && budget.baseIdx+j >= 2 && budget.decodedBytes >= budget.maxDecodedBytes {
+				budget.written = j
+				budget.stopped = true
+				break
+			}
+			idx := runIdx[j]
+			val, err := t.file.ReadUnsafeAppend(ptrs[idx], verifyCRC, dst[idx][:0])
+			if err != nil {
+				return 0, err
+			}
+			if budget != nil && budget.baseIdx+j >= 2 && budget.decodedBytes+len(val) > budget.maxDecodedBytes {
+				budget.written = j
+				budget.stopped = true
+				break
+			}
+			runDst[j] = val
+			if budget != nil {
+				budget.decodedBytes += len(val)
+				budget.written = j + 1
+			}
+		}
+		return commitRun(), nil
+	}
+
+	workers := numTasks
+	if workers > parallelPreadMaxWorkers {
+		workers = parallelPreadMaxWorkers
+	}
+	if maxDecodedBytes > 0 {
+		// Dispatch tasks in ascending caller-order prefix (minOrigIdx) so the
+		// decoded-byte budget is spent on the contiguous scan prefix rather
+		// than on higher-index suffix entries when offsets are descending.
+		slices.SortFunc(tasks, func(a, b parallelPreadTask) int {
+			if a.minOrigIdx < b.minOrigIdx {
+				return -1
+			}
+			if a.minOrigIdx > b.minOrigIdx {
+				return 1
+			}
+			return 0
+		})
+	}
+	var (
+		nextTask         atomic.Int32
+		minReservePerJob = int64(maxDecodedBytes / parallelPreadMaxWorkers)
+		budgetMu         sync.Mutex
+		budgetCond       = sync.NewCond(&budgetMu)
+		nextBoundedIdx   int
+		inFlightCount    int
+		inFlightReserved int64
+	)
+	if maxDecodedBytes > 0 && minReservePerJob < 1 {
+		minReservePerJob = 1
+	}
+	taskReserveBytes := func(t parallelPreadTask) int64 {
+		var hintSum int64
+		for j := t.orderStart; j < t.orderEnd; j++ {
+			hintSum += int64(page.ValuePtrRecordLength(ptrs[order[j]]))
+		}
+		if hintSum < minReservePerJob {
+			return minReservePerJob
+		}
+		return hintSum
+	}
+	claimTask := func() (int, int64, bool) {
+		if maxDecodedBytes <= 0 {
+			tIdx := int(nextTask.Add(1) - 1)
+			if tIdx >= numTasks {
+				return 0, 0, false
+			}
+			return tIdx, 0, true
+		}
+		budgetMu.Lock()
+		defer budgetMu.Unlock()
+		for {
+			curCompleted := completedBytes.Load()
+			if nextBoundedIdx >= numTasks || curCompleted >= int64(maxDecodedBytes) {
+				return 0, 0, false
+			}
+			t := tasks[nextBoundedIdx]
+			reserved := taskReserveBytes(t)
+			if t.minOrigIdx < 2 || inFlightCount == 0 || curCompleted+inFlightReserved+reserved <= int64(maxDecodedBytes) {
+				tIdx := nextBoundedIdx
+				nextBoundedIdx++
+				inFlightCount++
+				inFlightReserved += reserved
+				return tIdx, reserved, true
+			}
+			budgetCond.Wait()
+		}
+	}
+	runWorker := func() {
+		for {
+			tIdx, reserved, ok := claimTask()
+			if !ok {
+				return
+			}
+			t := tasks[tIdx]
+			actual, err := runTask(t)
+			taskErrs[tIdx] = err
+			if maxDecodedBytes > 0 {
+				budgetMu.Lock()
+				inFlightCount--
+				inFlightReserved -= reserved
+				if err == nil && actual > 0 {
+					completedBytes.Add(actual)
+				}
+				budgetCond.Broadcast()
+				budgetMu.Unlock()
+			}
+		}
+	}
+
+	var wg sync.WaitGroup
+	wg.Add(workers - 1)
+	for w := 1; w < workers; w++ {
+		go func() {
+			defer wg.Done()
+			runWorker()
+		}()
+	}
+	runWorker()
+	wg.Wait()
+
+	// Preserve recorded singleton errors (whose exact caller index is already
+	// known) rather than discarding them on retry. For failed coalesced
+	// multi-pointer grouped tasks that could have an earlier failing caller
+	// index than bestErrIdx, replay their members in ascending original caller
+	// order (not sub-index order), and preserve the recorded frame error at
+	// t.minOrigIdx if replay succeeds transiently.
+	var (
+		bestErr    error
+		bestErrIdx = math.MaxInt
+	)
+	for i, err := range taskErrs {
+		if err == nil {
+			continue
+		}
+		t := tasks[i]
+		if t.orderEnd-t.orderStart == 1 {
+			origIdx := order[t.orderStart]
+			if origIdx < bestErrIdx {
+				bestErrIdx = origIdx
+				bestErr = err
+			}
+		}
+	}
+	var replayIdxStack [32]int
+	for i, err := range taskErrs {
+		if err == nil {
+			continue
+		}
+		t := tasks[i]
+		if t.orderEnd-t.orderStart <= 1 || t.minOrigIdx >= bestErrIdx {
+			continue
+		}
+		runCount := t.orderEnd - t.orderStart
+		var members []int
+		if runCount <= len(replayIdxStack) {
+			members = replayIdxStack[:0]
+		} else {
+			members = make([]int, 0, runCount)
+		}
+		for j := t.orderStart; j < t.orderEnd; j++ {
+			members = append(members, order[j])
+		}
+		slices.Sort(members)
+		replayedErr := false
+		for _, origIdx := range members {
+			val, singleErr := t.file.ReadUnsafeAppend(ptrs[origIdx], verifyCRC, dst[origIdx][:0])
+			if singleErr != nil {
+				if origIdx < bestErrIdx {
+					bestErrIdx = origIdx
+					bestErr = singleErr
+				}
+				replayedErr = true
+				break
+			}
+			if maxDecodedBytes > 0 {
+				dst[origIdx] = val
+				slotDone[origIdx] = true
+			}
+		}
+		if !replayedErr && t.minOrigIdx < bestErrIdx {
+			// Task failed during the parallel pass (e.g. transient frame read
+			// error) and every member succeeded on per-pointer replay; preserve
+			// the recorded failure at the group's earliest caller index.
+			bestErrIdx = t.minOrigIdx
+			bestErr = err
+		}
+	}
+
+	if maxDecodedBytes > 0 {
+		// Ensure the returned contiguous prefix contains at least min(len(ptrs), 2)
+		// entries (or surfaces any earlier error) and retains <= maxDecodedBytes
+		// beyond the 2-entry baseline.
+		minPrefix := 2
+		if len(ptrs) < minPrefix {
+			minPrefix = len(ptrs)
+		}
+		var (
+			prefixLen int
+			keptBytes int
+		)
+		for prefixLen < len(ptrs) {
+			if prefixLen >= minPrefix && keptBytes >= maxDecodedBytes {
+				break
+			}
+			if bestErr != nil && prefixLen >= bestErrIdx {
+				return nil, bestErr
+			}
+			if !slotDone[prefixLen] {
+				if prefixLen >= minPrefix {
+					break
+				}
+				f, ok := s.Files[ptrs[prefixLen].FileID]
+				if !ok {
+					return nil, &fileNotFoundError{id: ptrs[prefixLen].FileID, inSnapshot: true}
+				}
+				val, err := f.ReadUnsafeAppend(ptrs[prefixLen], verifyCRC, dst[prefixLen][:0])
+				if err != nil {
+					return nil, err
+				}
+				dst[prefixLen] = val
+				slotDone[prefixLen] = true
+			}
+			valLen := len(dst[prefixLen])
+			if prefixLen >= minPrefix && keptBytes+valLen > maxDecodedBytes {
+				break
+			}
+			keptBytes += valLen
+			prefixLen++
+		}
+		if bestErr != nil && bestErrIdx < prefixLen {
+			return nil, bestErr
+		}
+		for i := prefixLen; i < len(dst); i++ {
+			dst[i] = nil
+		}
+		return dst[:prefixLen], nil
+	}
+
+	if bestErr != nil {
+		return nil, bestErr
+	}
+	return dst, nil
+}
+
 func (f *File) readUnsafeAppendGroupedRecordBatchSinglePread(ptrs []page.ValuePtr, verifyCRC bool, dst [][]byte) (bool, error) {
+	return f.readUnsafeAppendGroupedRecordBatchSinglePreadBounded(ptrs, verifyCRC, dst, nil)
+}
+
+func (f *File) readUnsafeAppendGroupedRecordBatchSinglePreadBounded(ptrs []page.ValuePtr, verifyCRC bool, dst [][]byte, budget *groupedBatchBudget) (bool, error) {
 	if f == nil || f.readerAt() == nil || len(ptrs) < 2 {
 		return false, nil
 	}
@@ -3063,16 +3782,27 @@ func (f *File) readUnsafeAppendGroupedRecordBatchSinglePread(ptrs []page.ValuePt
 		return true, ErrCorrupt
 	}
 	f.mmapReadFallbackReadAt.Add(1)
-	return true, f.appendGroupedRecordBatchFromRecord(header, rec[HeaderSize:], ptrs, verifyCRC, dst)
+	return true, f.appendGroupedRecordBatchFromRecordBounded(header, rec[HeaderSize:], ptrs, verifyCRC, dst, budget)
 }
 
 func (s *Set) readUnsafeAppendBatchInOrderWithWindow(ptrs []page.ValuePtr, dst [][]byte, win *ReadAheadWindow) ([][]byte, error) {
+	return s.readUnsafeAppendBatchInOrderWithWindowBounded(ptrs, dst, win, 0)
+}
+
+func (s *Set) readUnsafeAppendBatchInOrderWithWindowBounded(ptrs []page.ValuePtr, dst [][]byte, win *ReadAheadWindow, maxDecodedBytes int) ([][]byte, error) {
 	var (
-		fileID    uint32
-		f         *File
-		verifyCRC = !s.disableReadChecksum
+		fileID       uint32
+		f            *File
+		verifyCRC    = !s.disableReadChecksum
+		decodedBytes int
 	)
 	for i := 0; i < len(ptrs); {
+		if maxDecodedBytes > 0 && i >= 2 && decodedBytes >= maxDecodedBytes {
+			for j := i; j < len(dst); j++ {
+				dst[j] = nil
+			}
+			return dst[:i], nil
+		}
 		ptr := ptrs[i]
 		if i == 0 || ptr.FileID != fileID {
 			next, ok := s.Files[ptr.FileID]
@@ -3084,19 +3814,42 @@ func (s *Set) readUnsafeAppendBatchInOrderWithWindow(ptrs []page.ValuePtr, dst [
 		}
 		runEnd := groupedRecordBatchRun(ptrs, i)
 		if runEnd-i > 1 {
-			if win == nil {
-				if ok, err := f.readUnsafeAppendGroupedRecordBatchSinglePread(ptrs[i:runEnd], verifyCRC, dst[i:runEnd]); err != nil {
-					return nil, err
-				} else if ok {
-					i = runEnd
-					continue
+			var budget *groupedBatchBudget
+			if maxDecodedBytes > 0 {
+				budget = &groupedBatchBudget{
+					baseIdx:         i,
+					decodedBytes:    decodedBytes,
+					maxDecodedBytes: maxDecodedBytes,
 				}
 			}
-			ok, err := f.readUnsafeAppendGroupedRecordBatchWithWindow(ptrs[i:runEnd], verifyCRC, dst[i:runEnd], win)
-			if err != nil {
-				return nil, err
+			handled := false
+			var groupErr error
+			if win == nil {
+				var ok bool
+				if ok, groupErr = f.readUnsafeAppendGroupedRecordBatchSinglePreadBounded(ptrs[i:runEnd], verifyCRC, dst[i:runEnd], budget); groupErr == nil && ok {
+					handled = true
+				}
 			}
-			if ok {
+			if !handled && groupErr == nil {
+				var ok bool
+				if ok, groupErr = f.readUnsafeAppendGroupedRecordBatchWithWindowBounded(ptrs[i:runEnd], verifyCRC, dst[i:runEnd], win, budget); groupErr == nil && ok {
+					handled = true
+				}
+			}
+			if groupErr != nil {
+				return nil, groupErr
+			}
+			if handled {
+				if budget != nil {
+					decodedBytes = budget.decodedBytes
+					if budget.stopped {
+						stopIdx := i + budget.written
+						for k := stopIdx; k < len(dst); k++ {
+							dst[k] = nil
+						}
+						return dst[:stopIdx], nil
+					}
+				}
 				i = runEnd
 				continue
 			}
@@ -3118,6 +3871,13 @@ func (s *Set) readUnsafeAppendBatchInOrderWithWindow(ptrs []page.ValuePtr, dst [
 				return nil, err
 			}
 		}
+		if maxDecodedBytes > 0 && i >= 2 && decodedBytes+len(dst[i]) > maxDecodedBytes {
+			for j := i; j < len(dst); j++ {
+				dst[j] = nil
+			}
+			return dst[:i], nil
+		}
+		decodedBytes += len(dst[i])
 		i++
 	}
 	return dst, nil
@@ -5110,6 +5870,10 @@ func (m *Manager) ReadUnsafeAppend(ptr page.ValuePtr, dst []byte) ([]byte, error
 }
 
 func (m *Manager) ReadUnsafeAppendBatch(ptrs []page.ValuePtr, dst [][]byte) ([][]byte, error) {
+	return m.ReadUnsafeAppendBatchBounded(ptrs, dst, 0)
+}
+
+func (m *Manager) ReadUnsafeAppendBatchBounded(ptrs []page.ValuePtr, dst [][]byte, maxDecodedBytes int) ([][]byte, error) {
 	if len(ptrs) == 0 {
 		return dst[:0], nil
 	}
@@ -5119,9 +5883,10 @@ func (m *Manager) ReadUnsafeAppendBatch(ptrs []page.ValuePtr, dst [][]byte) ([][
 		dst = dst[:len(ptrs)]
 	}
 	var (
-		fileID    uint32
-		f         *File
-		verifyCRC = !m.disableReadChecksum
+		fileID       uint32
+		f            *File
+		verifyCRC    = !m.disableReadChecksum
+		decodedBytes int
 	)
 	defer func() {
 		if f != nil {
@@ -5129,6 +5894,12 @@ func (m *Manager) ReadUnsafeAppendBatch(ptrs []page.ValuePtr, dst [][]byte) ([][
 		}
 	}()
 	for i := 0; i < len(ptrs); {
+		if maxDecodedBytes > 0 && i >= 2 && decodedBytes >= maxDecodedBytes {
+			for j := i; j < len(dst); j++ {
+				dst[j] = nil
+			}
+			return dst[:i], nil
+		}
 		ptr := ptrs[i]
 		if f == nil || ptr.FileID != fileID {
 			if f != nil {
@@ -5144,17 +5915,42 @@ func (m *Manager) ReadUnsafeAppendBatch(ptrs []page.ValuePtr, dst [][]byte) ([][
 		}
 		runEnd := groupedRecordBatchRun(ptrs, i)
 		if runEnd-i > 1 {
-			if ok, err := f.readUnsafeAppendGroupedRecordBatchSinglePread(ptrs[i:runEnd], verifyCRC, dst[i:runEnd]); err != nil {
-				return nil, err
+			var budget *groupedBatchBudget
+			if maxDecodedBytes > 0 {
+				budget = &groupedBatchBudget{
+					baseIdx:         i,
+					decodedBytes:    decodedBytes,
+					maxDecodedBytes: maxDecodedBytes,
+				}
+			}
+			handled := false
+			var groupErr error
+			if ok, err := f.readUnsafeAppendGroupedRecordBatchSinglePreadBounded(ptrs[i:runEnd], verifyCRC, dst[i:runEnd], budget); err != nil {
+				groupErr = err
 			} else if ok {
-				i = runEnd
-				continue
+				handled = true
 			}
-			ok, err := f.readUnsafeAppendGroupedRecordBatch(ptrs[i:runEnd], verifyCRC, dst[i:runEnd])
-			if err != nil {
-				return nil, err
+			if !handled && groupErr == nil {
+				if ok, err := f.readUnsafeAppendGroupedRecordBatchBounded(ptrs[i:runEnd], verifyCRC, dst[i:runEnd], budget); err != nil {
+					groupErr = err
+				} else if ok {
+					handled = true
+				}
 			}
-			if ok {
+			if groupErr != nil {
+				return nil, groupErr
+			}
+			if handled {
+				if budget != nil {
+					decodedBytes = budget.decodedBytes
+					if budget.stopped {
+						stopIdx := i + budget.written
+						for k := stopIdx; k < len(dst); k++ {
+							dst[k] = nil
+						}
+						return dst[:stopIdx], nil
+					}
+				}
 				i = runEnd
 				continue
 			}
@@ -5164,6 +5960,13 @@ func (m *Manager) ReadUnsafeAppendBatch(ptrs []page.ValuePtr, dst [][]byte) ([][
 		if err != nil {
 			return nil, err
 		}
+		if maxDecodedBytes > 0 && i >= 2 && decodedBytes+len(dst[i]) > maxDecodedBytes {
+			for j := i; j < len(dst); j++ {
+				dst[j] = nil
+			}
+			return dst[:i], nil
+		}
+		decodedBytes += len(dst[i])
 		i++
 	}
 	return dst, nil

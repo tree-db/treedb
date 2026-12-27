@@ -849,6 +849,20 @@ func (c *groupedFrameCache) readBatchAppend(
 	dst [][]byte,
 	f *File,
 ) (hit bool, err error) {
+	return c.readBatchAppendBounded(start, verifyCRC, expectedK, expectedOffsets, expectedRawLen, ptrs, dst, f, nil)
+}
+
+func (c *groupedFrameCache) readBatchAppendBounded(
+	start int64,
+	verifyCRC bool,
+	expectedK int,
+	expectedOffsets *[MaxFrameK + 1]uint32,
+	expectedRawLen uint32,
+	ptrs []page.ValuePtr,
+	dst [][]byte,
+	f *File,
+	budget *groupedBatchBudget,
+) (hit bool, err error) {
 	if c == nil || c.capacity <= 0 || len(c.shards) == 0 || len(ptrs) == 0 || len(dst) < len(ptrs) {
 		return false, nil
 	}
@@ -940,15 +954,36 @@ func (c *groupedFrameCache) readBatchAppend(
 	if pinned != nil {
 		defer c.releaseRawBuf(pinned, false)
 	}
+	bounded := budget != nil && budget.maxDecodedBytes > 0
 	for i, ptr := range ptrs {
+		if bounded && budget.baseIdx+i >= 2 && budget.decodedBytes >= budget.maxDecodedBytes {
+			budget.written = i
+			budget.stopped = true
+			break
+		}
 		subIndex := int(page.ValuePtrSubIndex(ptr))
+		if subIndex < 0 || subIndex >= expectedK {
+			return true, ErrCorrupt
+		}
 		valStart := expectedOffsets[subIndex]
 		valEnd := expectedOffsets[subIndex+1]
+		if valEnd < valStart || valEnd > expectedRawLen {
+			return true, ErrCorrupt
+		}
 		out, valErr := f.appendGroupedBatchValue(dst[i][:0], raw[valStart:valEnd])
 		if valErr != nil {
 			return true, valErr
 		}
+		if bounded && budget.baseIdx+i >= 2 && budget.decodedBytes+len(out) > budget.maxDecodedBytes {
+			budget.written = i
+			budget.stopped = true
+			break
+		}
 		dst[i] = out
+		if bounded {
+			budget.decodedBytes += len(out)
+			budget.written = i + 1
+		}
 	}
 	return true, nil
 }

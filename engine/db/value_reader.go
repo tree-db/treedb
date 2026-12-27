@@ -17,6 +17,10 @@ type unsafeAppendBatchReader interface {
 	ReadUnsafeAppendBatch(ptrs []page.ValuePtr, dst [][]byte) ([][]byte, error)
 }
 
+type unsafeAppendBatchBoundedReader interface {
+	ReadUnsafeAppendBatchBounded(ptrs []page.ValuePtr, dst [][]byte, maxDecodedBytes int) ([][]byte, error)
+}
+
 type unsafeAppendBatchWindowReader interface {
 	ReadUnsafeAppendBatchWithWindow(ptrs []page.ValuePtr, dst [][]byte, win *valuelog.ReadAheadWindow) ([][]byte, error)
 }
@@ -323,6 +327,48 @@ func (r valueReader) ReadUnsafeAppend(ptr page.ValuePtr, dst []byte) ([]byte, er
 
 func (r valueReader) ReadUnsafeAppendBatch(ptrs []page.ValuePtr, dst [][]byte) ([][]byte, error) {
 	return r.ReadUnsafeAppendBatchWithWindow(ptrs, dst, nil)
+}
+
+func (r valueReader) ReadUnsafeAppendBatchBounded(ptrs []page.ValuePtr, dst [][]byte, maxDecodedBytes int) ([][]byte, error) {
+	if r.vlogs == nil {
+		return nil, errors.New("treedb: missing value-log reader")
+	}
+	if appender, ok := r.vlogs.(unsafeAppendBatchBoundedReader); ok {
+		return appender.ReadUnsafeAppendBatchBounded(ptrs, dst, maxDecodedBytes)
+	}
+	if maxDecodedBytes <= 0 {
+		return r.ReadUnsafeAppendBatchWithWindow(ptrs, dst, nil)
+	}
+	if len(ptrs) == 0 {
+		return dst[:0], nil
+	}
+	if cap(dst) < len(ptrs) {
+		dst = make([][]byte, len(ptrs))
+	} else {
+		dst = dst[:len(ptrs)]
+	}
+	decodedBytes := 0
+	for i := range ptrs {
+		if i >= 2 && decodedBytes >= maxDecodedBytes {
+			for j := i; j < len(dst); j++ {
+				dst[j] = nil
+			}
+			return dst[:i], nil
+		}
+		val, err := r.ReadUnsafeAppend(ptrs[i], dst[i][:0])
+		if err != nil {
+			return nil, err
+		}
+		if i >= 2 && decodedBytes+len(val) > maxDecodedBytes {
+			for j := i; j < len(dst); j++ {
+				dst[j] = nil
+			}
+			return dst[:i], nil
+		}
+		dst[i] = val
+		decodedBytes += len(val)
+	}
+	return dst, nil
 }
 
 func (r valueReader) ReadUnsafeAppendBatchWithWindow(ptrs []page.ValuePtr, dst [][]byte, win *valuelog.ReadAheadWindow) ([][]byte, error) {

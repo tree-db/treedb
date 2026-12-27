@@ -612,6 +612,9 @@ func TestW14_4_CompositeWALPayloadBufReuseBoundedAndErrorDetach(t *testing.T) {
 }
 
 func TestW14_4_SmallDocChunks512KiBReuseAndCapDrop(t *testing.T) {
+	nativeByteChunkStrongPool.drain()
+	defer nativeByteChunkStrongPool.drain()
+
 	if nativeJSONTxnSmallDocSlabMaxCap != 512<<10 {
 		t.Fatalf("nativeJSONTxnSmallDocSlabMaxCap=%d, want %d", nativeJSONTxnSmallDocSlabMaxCap, 512<<10)
 	}
@@ -648,9 +651,11 @@ func TestW14_4_SmallDocChunks512KiBReuseAndCapDrop(t *testing.T) {
 		return ids, docs
 	}
 
+	var warmChunkPtrs []uintptr
 	round := 0
 	tx := w14AcquireSamePooledTxn(t, mgr, func() *NativeJSONTxn {
 		round++
+		nativeByteChunkStrongPool.drain()
 		txW, err := mgr.nativeJSON.beginPooled("w14_slab_docs")
 		if err != nil {
 			t.Fatalf("warm beginPooled: %v", err)
@@ -665,17 +670,24 @@ func TestW14_4_SmallDocChunks512KiBReuseAndCapDrop(t *testing.T) {
 			_ = txW.releasePooled()
 			t.Fatalf("warm Commit: %v", err)
 		}
+		if txW.smallDocChunks.totalBytes != batchN*docLen || len(txW.smallDocChunks.chunks) == 0 {
+			_ = txW.releasePooled()
+			t.Fatalf("warm smallDocChunks totalBytes=%d chunks=%d, want %d (>0 chunks)",
+				txW.smallDocChunks.totalBytes, len(txW.smallDocChunks.chunks), batchN*docLen)
+		}
+		warmChunkPtrs = warmChunkPtrs[:0]
+		for _, ch := range txW.smallDocChunks.chunks {
+			warmChunkPtrs = append(warmChunkPtrs, uintptr(unsafe.Pointer(&ch[:1][0])))
+		}
 		return txW
 	}, "w14_slab_docs")
 
-	if tx.smallDocChunks.totalBytes != batchN*docLen || len(tx.smallDocChunks.chunks) == 0 {
+	// W19-1 detaches eligible >=4 KiB chunks into nativeByteChunkStrongPool on releasePooled
+	// so *tx never aliases strong-pooled chunks; steady InsertBatchInto pops them back lazily.
+	if tx.smallDocChunks.totalBytes != 0 || len(tx.smallDocChunks.chunks) != 0 {
 		_ = tx.releasePooled()
-		t.Fatalf("warm smallDocChunks totalBytes=%d chunks=%d, want %d (>0 chunks)",
-			tx.smallDocChunks.totalBytes, len(tx.smallDocChunks.chunks), batchN*docLen)
-	}
-	warmChunkPtrs := make([]uintptr, len(tx.smallDocChunks.chunks))
-	for i, ch := range tx.smallDocChunks.chunks {
-		warmChunkPtrs[i] = uintptr(unsafe.Pointer(&ch[:1][0]))
+		t.Fatalf("expected detached smallDocChunks after releasePooled: totalBytes=%d chunks=%d",
+			tx.smallDocChunks.totalBytes, len(tx.smallDocChunks.chunks))
 	}
 
 	// Steady-state 256 KiB batch must reuse every pooled smallDocChunks slab with 0 reallocs.

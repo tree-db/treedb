@@ -200,6 +200,9 @@ func TestW16_SealedAndUnsealedPooledIntentLifetime(t *testing.T) {
 }
 
 func TestW16_DepKeyChunkSlabCapAndNoAliasing(t *testing.T) {
+	nativeByteChunkStrongPool.drain()
+	defer nativeByteChunkStrongPool.drain()
+
 	if nativeJSONTxnDepKeyChunkSlabMaxCap != 512<<10 {
 		t.Fatalf("nativeJSONTxnDepKeyChunkSlabMaxCap = %d, want %d", nativeJSONTxnDepKeyChunkSlabMaxCap, 512<<10)
 	}

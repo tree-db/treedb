@@ -3,6 +3,7 @@ package collections
 import (
 	"bytes"
 	"errors"
+	"math/bits"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -95,6 +96,28 @@ func (c *nativePooledByteChunks) alloc(pooled bool, n, maxTotalBytes int) []byte
 		}
 		return ch[:n:n]
 	}
+	if n >= nativeJSONTxnByteChunkStrongMinCap && n <= nativeJSONTxnByteChunkStrongMaxCap &&
+		len(c.chunks) < nativePooledByteChunksMaxCount && c.totalBytes >= 0 && c.totalBytes+n <= maxTotalBytes {
+		avail := maxTotalBytes - c.totalBytes
+		if avail > maxTotalBytes {
+			avail = maxTotalBytes
+		}
+		if ch := nativeByteChunkStrongPool.get(n, avail); ch != nil {
+			c.chunks = append(c.chunks, ch)
+			c.totalBytes += cap(ch)
+			if last := len(c.chunks) - 1; c.used < last {
+				c.chunks[c.used], c.chunks[last] = c.chunks[last], c.chunks[c.used]
+			}
+			c.used++
+			if rem := cap(ch) - n; rem > 0 {
+				if c.splitSlotPlus1 == 0 || c.splitSlotPlus1 > c.used || rem > cap(c.chunks[c.splitSlotPlus1-1])-c.splitOff {
+					c.splitSlotPlus1 = c.used
+					c.splitOff = n
+				}
+			}
+			return ch[:n:n]
+		}
+	}
 	// Allocate exact n bytes so backing matches caller's COWAllocationCharge(n) 1:1.
 	ch := make([]byte, n)
 	if len(c.chunks) < nativePooledByteChunksMaxCount && c.totalBytes+cap(ch) <= maxTotalBytes {
@@ -158,6 +181,36 @@ func (c *nativePooledByteChunks) reset(pooled bool) {
 	if !pooled {
 		*c = nativePooledByteChunks{}
 	}
+}
+
+// releaseToStrongPool returns eligible byte chunks (>= minCap && <= maxCap) to
+// pool and detaches accepted chunks from c so *NativeJSONTxn (in sync.Pool) and
+// the strong pool never alias the same backing array. Unaccepted or below-minCap
+// chunks remain attached to c with accurate totalBytes.
+func (c *nativePooledByteChunks) releaseToStrongPool(pool *nativeByteChunkFreelist) {
+	if pool == nil || len(c.chunks) == 0 {
+		return
+	}
+	kept := 0
+	keptBytes := 0
+	for i := 0; i < len(c.chunks); i++ {
+		ch := c.chunks[i]
+		if pool.put(ch) {
+			c.chunks[i] = nil
+			continue
+		}
+		if kept != i {
+			c.chunks[kept] = ch
+			c.chunks[i] = nil
+		}
+		kept++
+		keptBytes += cap(ch)
+	}
+	c.chunks = c.chunks[:kept]
+	c.totalBytes = keptBytes
+	c.used = 0
+	c.splitSlotPlus1 = 0
+	c.splitOff = 0
 }
 
 type nativeCommitLifecycleHooks interface {
@@ -300,8 +353,13 @@ const (
 	nativeJSONTxnTemplateScratchMaxCap      = 4096
 	nativeJSONTxnDepKeyChunkSlabMaxCap      = 512 << 10
 	nativeJSONTxnBatchStrongMinCap          = 128
-	nativeJSONTxnBatchStrongMaxBytes        = 32 << 20 // 32 MiB global total across all 4 batch slice strong pools
-	nativeJSONTxnBatchStrongPerTypeMaxBytes = 8 << 20  // 8 MiB per batch slice strong pool
+	nativeJSONTxnBatchStrongMaxBytes        = 32 << 20  // 32 MiB global total across all 4 batch slice strong pools
+	nativeJSONTxnBatchStrongPerTypeMaxBytes = 8 << 20   // 8 MiB per batch slice strong pool
+	nativeJSONTxnDepsStrongMinCap           = 128       // 128 minimum dependency slice cap for strong freelist
+	nativeJSONTxnDepsStrongMaxBytes         = 8 << 20   // 8 MiB global/per-type cap for pooledDeps strong pool
+	nativeJSONTxnByteChunkStrongMinCap      = 4096      // 4 KiB minimum byte chunk size for strong freelist
+	nativeJSONTxnByteChunkStrongMaxCap      = 512 << 10 // 512 KiB maximum byte chunk size for strong freelist
+	nativeJSONTxnByteChunkStrongMaxBytes    = 16 << 20  // 16 MiB global cap for pointer-free []byte chunk strong pool
 )
 
 // Compile-time guard: every pooled NativeJSONTxn backing slice cap stays <= 2 MiB.
@@ -315,6 +373,8 @@ const (
 	_ uint = nativeJSONTxnPoolMaxBufferBytes - nativeJSONTxnCompositeWALMaxCap
 	_ uint = nativeJSONTxnPoolMaxBufferBytes - nativeJSONTxnDepKeyChunkSlabMaxCap
 	_ uint = nativeJSONTxnBatchStrongMaxBytes - 4*nativeJSONTxnBatchStrongPerTypeMaxBytes
+	_ uint = nativeJSONTxnDepsStrongMaxBytes - nativeJSONTxnDepsPoolMaxCap*uint(unsafe.Sizeof(txnhistory.Dependency{}))
+	_ uint = nativeJSONTxnByteChunkStrongMaxBytes - nativeJSONTxnByteChunkStrongMaxCap
 )
 
 // nativeBatchSliceStrongPool is a bounded GC-surviving strong freelist for
@@ -540,7 +600,272 @@ var (
 		globalMaxBytes: nativeJSONTxnBatchStrongMaxBytes,
 		globalBytes:    &nativeJSONTxnBatchStrongTotalBytes,
 	}
+	nativeJSONTxnDepsStrongPool = nativeBatchSliceStrongPool[txnhistory.Dependency]{
+		maxCap:         nativeJSONTxnDepsPoolMaxCap,
+		maxBytes:       nativeJSONTxnDepsStrongMaxBytes,
+		elemSize:       int64(unsafe.Sizeof(txnhistory.Dependency{})),
+		globalMaxBytes: nativeJSONTxnDepsStrongMaxBytes,
+	}
 )
+
+const nativeByteChunkBucketCount = 8
+
+func nativeByteChunkClass(c int) int {
+	if c <= nativeJSONTxnByteChunkStrongMinCap {
+		return 0
+	}
+	cls := bits.Len(uint(c-1)) - 12
+	if cls < 0 {
+		return 0
+	}
+	if cls >= nativeByteChunkBucketCount {
+		return nativeByteChunkBucketCount - 1
+	}
+	return cls
+}
+
+// nativeByteChunkFreelist is a bounded GC-surviving strong freelist for
+// pointer-free []byte chunks (smallDocChunks and depKeyChunks). Chunks are
+// partitioned into 8 power-of-two size-class buckets (4 KiB .. 512 KiB) with
+// coldest-bucket LRU eviction so lookups and full-pool evictions run in O(1)
+// amortized time and recover cleanly across workload size shifts. Its mutex is
+// a tiny leaf lock never held across t.mu.
+type nativeByteChunkFreelist struct {
+	mu          sync.Mutex
+	buckets     [nativeByteChunkBucketCount][][]byte
+	bucketBytes [nativeByteChunkBucketCount]int64
+	bucketSeq   [nativeByteChunkBucketCount]uint64
+	seq         uint64
+	bytes       int64
+	minCap      int
+	maxCap      int
+	maxBytes    int64
+}
+
+func (p *nativeByteChunkFreelist) get(n, maxAllowedCap int) []byte {
+	if p == nil || n < p.minCap || n > p.maxCap || maxAllowedCap < n {
+		return nil
+	}
+	upper := n + (n >> 2)
+	if upper < n || upper > maxAllowedCap {
+		upper = maxAllowedCap
+	}
+	if upper > p.maxCap {
+		upper = p.maxCap
+	}
+	startCls := nativeByteChunkClass(n)
+	endCls := nativeByteChunkClass(upper)
+
+	p.mu.Lock()
+	bestCls := -1
+	bestIdx := -1
+	bestCap := 0
+	for cls := startCls; cls <= endCls; cls++ {
+		b := p.buckets[cls]
+		for i := len(b) - 1; i >= 0; i-- {
+			cc := cap(b[i])
+			if cc == n {
+				bestCls = cls
+				bestIdx = i
+				bestCap = cc
+				break
+			}
+			if cc > n && cc <= upper && (bestIdx < 0 || cc < bestCap) {
+				bestCls = cls
+				bestIdx = i
+				bestCap = cc
+			}
+		}
+		if bestIdx >= 0 && bestCap == n {
+			break
+		}
+	}
+	if bestIdx < 0 {
+		p.mu.Unlock()
+		return nil
+	}
+	b := p.buckets[bestCls]
+	ch := b[bestIdx]
+	last := len(b) - 1
+	b[bestIdx] = b[last]
+	b[last] = nil
+	p.buckets[bestCls] = b[:last]
+	sz := int64(cap(ch))
+	p.bucketBytes[bestCls] -= sz
+	p.bytes -= sz
+	p.seq++
+	p.bucketSeq[bestCls] = p.seq
+	p.mu.Unlock()
+	return ch[:cap(ch):cap(ch)]
+}
+
+// evictColdestOtherLocked pops chunks in O(1) per chunk from the coldest
+// non-empty size-class buckets other than incomingCls until at least need
+// bytes are freed. Caller must hold p.mu and have verified
+// p.bytes-p.bucketBytes[incomingCls] >= need.
+func (p *nativeByteChunkFreelist) evictColdestOtherLocked(incomingCls int, need int64) int64 {
+	var freed int64
+	for freed < need {
+		evCls := -1
+		var evSeq uint64
+		for cls := 0; cls < nativeByteChunkBucketCount; cls++ {
+			if cls == incomingCls || len(p.buckets[cls]) == 0 {
+				continue
+			}
+			if evCls < 0 || p.bucketSeq[cls] < evSeq {
+				evCls = cls
+				evSeq = p.bucketSeq[cls]
+			}
+		}
+		if evCls < 0 {
+			break
+		}
+		b := p.buckets[evCls]
+		for len(b) > 0 && freed < need {
+			last := len(b) - 1
+			ch := b[last]
+			b[last] = nil
+			b = b[:last]
+			sz := int64(cap(ch))
+			p.bucketBytes[evCls] -= sz
+			freed += sz
+		}
+		p.buckets[evCls] = b
+	}
+	return freed
+}
+
+func (p *nativeByteChunkFreelist) incompatBytesInBucketLocked(cls, c int) int64 {
+	upper := c + (c >> 2)
+	if upper < c {
+		upper = p.maxCap
+	}
+	var total int64
+	for _, ev := range p.buckets[cls] {
+		if ec := cap(ev); ec < c || ec > upper {
+			total += int64(ec)
+		}
+	}
+	return total
+}
+
+// evictIncompatInBucketLocked removes incompatible entries (cap < c || cap > c+(c>>2))
+// from p.buckets[cls] in a single O(N) pass (oldest first) until at least need bytes
+// are freed. Caller must hold p.mu and have verified
+// incompatBytesInBucketLocked(cls, c) >= need.
+func (p *nativeByteChunkFreelist) evictIncompatInBucketLocked(cls, c int, need int64) int64 {
+	upper := c + (c >> 2)
+	if upper < c {
+		upper = p.maxCap
+	}
+	b := p.buckets[cls]
+	var freed int64
+	kept := 0
+	for i := 0; i < len(b); i++ {
+		ch := b[i]
+		if freed < need {
+			if ec := cap(ch); ec < c || ec > upper {
+				freed += int64(ec)
+				b[i] = nil
+				continue
+			}
+		}
+		if kept != i {
+			b[kept] = ch
+			b[i] = nil
+		}
+		kept++
+	}
+	p.buckets[cls] = b[:kept]
+	p.bucketBytes[cls] -= freed
+	return freed
+}
+
+func (p *nativeByteChunkFreelist) put(ch []byte) bool {
+	if p == nil {
+		return false
+	}
+	c := cap(ch)
+	if c < p.minCap || c > p.maxCap {
+		return false
+	}
+	sz := int64(c)
+	if sz <= 0 || sz > p.maxBytes {
+		return false
+	}
+	cls := nativeByteChunkClass(c)
+	p.mu.Lock()
+	if sz > p.maxBytes-p.bytes {
+		need := sz - (p.maxBytes - p.bytes)
+		otherBytes := p.bytes - p.bucketBytes[cls]
+		var freed int64
+		if otherBytes >= need {
+			freed = p.evictColdestOtherLocked(cls, need)
+		} else {
+			shortfall := need - otherBytes
+			if p.incompatBytesInBucketLocked(cls, c) < shortfall {
+				p.mu.Unlock()
+				return false
+			}
+			if otherBytes > 0 {
+				freed = p.evictColdestOtherLocked(cls, otherBytes)
+			}
+			if rem := need - freed; rem > 0 {
+				freed += p.evictIncompatInBucketLocked(cls, c, rem)
+			}
+		}
+		p.buckets[cls] = append(p.buckets[cls], ch[:cap(ch):cap(ch)])
+		p.bucketBytes[cls] += sz
+		p.bytes = p.bytes - freed + sz
+		p.seq++
+		p.bucketSeq[cls] = p.seq
+		p.mu.Unlock()
+		return true
+	}
+	p.buckets[cls] = append(p.buckets[cls], ch[:cap(ch):cap(ch)])
+	p.bucketBytes[cls] += sz
+	p.bytes += sz
+	p.seq++
+	p.bucketSeq[cls] = p.seq
+	p.mu.Unlock()
+	return true
+}
+
+func (p *nativeByteChunkFreelist) retainedBytes() int64 {
+	if p == nil {
+		return 0
+	}
+	p.mu.Lock()
+	b := p.bytes
+	p.mu.Unlock()
+	return b
+}
+
+func (p *nativeByteChunkFreelist) drain() [][]byte {
+	if p == nil {
+		return nil
+	}
+	p.mu.Lock()
+	var old [][]byte
+	for cls := 0; cls < nativeByteChunkBucketCount; cls++ {
+		if len(p.buckets[cls]) > 0 {
+			old = append(old, p.buckets[cls]...)
+		}
+		p.buckets[cls] = nil
+		p.bucketBytes[cls] = 0
+		p.bucketSeq[cls] = 0
+	}
+	p.bytes = 0
+	p.seq = 0
+	p.mu.Unlock()
+	return old
+}
+
+var nativeByteChunkStrongPool = nativeByteChunkFreelist{
+	minCap:   nativeJSONTxnByteChunkStrongMinCap,
+	maxCap:   nativeJSONTxnByteChunkStrongMaxCap,
+	maxBytes: nativeJSONTxnByteChunkStrongMaxBytes,
+}
 
 type nativeJSONMultiBacking struct {
 	bindings    []nativeJSONTxnBinding
@@ -1029,14 +1354,28 @@ func (t *NativeJSONTxn) growDependencies(newCap int) {
 		}
 		return
 	}
-	next := make([]txnhistory.Dependency, len(t.dependencies), newCap)
-	copy(next, t.dependencies)
+	var next []txnhistory.Dependency
+	if t.pooled && newCap >= nativeJSONTxnDepsStrongMinCap && newCap <= nativeJSONTxnDepsPoolMaxCap {
+		next = nativeJSONTxnDepsStrongPool.get(newCap)
+	}
+	var dst []txnhistory.Dependency
+	if next != nil {
+		dst = next[:len(t.dependencies):newCap]
+	} else {
+		next = make([]txnhistory.Dependency, len(t.dependencies), newCap)
+		dst = next
+	}
+	copy(dst, t.dependencies)
+	oldDeps := t.pooledDeps
 	t.clearPooledDepsLocked()
-	t.dependencies = next
+	t.dependencies = dst
 	if t.pooled && cap(next) <= nativeJSONTxnDepsPoolMaxCap {
 		t.pooledDeps = next[:0]
-		t.pooledDepsUsed = len(next)
+		t.pooledDepsUsed = len(dst)
 		t.pooledDepsHandedOut = true
+		if cap(oldDeps) >= nativeJSONTxnDepsStrongMinCap && cap(oldDeps) <= nativeJSONTxnDepsPoolMaxCap {
+			_ = nativeJSONTxnDepsStrongPool.put(oldDeps[:0])
+		}
 	}
 }
 
@@ -2668,10 +3007,14 @@ func (t *NativeJSONTxn) releasePooled() error {
 		changed = changed[:0]
 	}
 	t.mu.Unlock()
-	// Return cleared pure-data batch slices (>= minCap) to the bounded GC-surviving
-	// strong pools. Nil out any accepted slice so *t (in nativeJSONTxnPool) and the
-	// strong pool never alias the same backing array; rejected slices remain on *t
-	// for sync.Pool overflow handling. Do not rescan or clear untouched tail capacity.
+	// Return cleared pure-data batch/dependency slices (>= minCap) and eligible
+	// pointer-free byte chunks to the bounded GC-surviving strong pools. Detach
+	// every accepted buffer so *t (in nativeJSONTxnPool) and the strong pools
+	// never alias the same backing array; rejected buffers remain on *t for
+	// sync.Pool overflow handling. Do not rescan or clear untouched tail capacity.
+	if deps != nil && nativeJSONTxnDepsStrongPool.put(deps) {
+		deps = nil
+	}
 	if rows != nil && nativeJSONTxnBatchRowsStrongPool.put(rows) {
 		rows = nil
 	}
@@ -2684,6 +3027,8 @@ func (t *NativeJSONTxn) releasePooled() error {
 	if effs != nil && nativeJSONTxnBatchEffStrongPool.put(effs) {
 		effs = nil
 	}
+	smallDocChunks.releaseToStrongPool(&nativeByteChunkStrongPool)
+	depKeyChunks.releaseToStrongPool(&nativeByteChunkStrongPool)
 	if multi != nil {
 		clear(multi.bindings)
 		clear(multi.stageLeases)

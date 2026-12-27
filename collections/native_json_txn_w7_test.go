@@ -269,7 +269,11 @@ func TestW7_1384_ReleaseStageBuffersBeforeDurableWaitClearsOverflowAndPromotes(t
 
 func TestW7_1384_TwoStatementBatch4096PooledZeroExtraSliceAllocs(t *testing.T) {
 	w18DrainBatchStrongPools()
-	defer w18DrainBatchStrongPools()
+	w19DrainStrongPools()
+	defer func() {
+		w18DrainBatchStrongPools()
+		w19DrainStrongPools()
+	}()
 
 	_, mgr, budget, closeAll := openNativeJSONPoolTestManager(t, "accounts", "transfers")
 	defer func() {
@@ -300,6 +304,7 @@ func TestW7_1384_TwoStatementBatch4096PooledZeroExtraSliceAllocs(t *testing.T) {
 
 	var (
 		tx         *NativeJSONTxn
+		depsPtr    *txnhistory.Dependency
 		rowsPtr    *nativeJSONRow
 		changedPtr *preparedBatchUpdate
 		mutsPtr    *memtable.COWMutation
@@ -308,6 +313,10 @@ func TestW7_1384_TwoStatementBatch4096PooledZeroExtraSliceAllocs(t *testing.T) {
 	for attempt := 0; attempt < 64; attempt++ {
 		txWarm := w7_1384_runTwoCollectionBatch4096Cycle(t, mgr, accIDs, txfIDs, ownedDst)
 		txWarm.releaseStageBuffersBeforeDurableWait()
+		if cap(txWarm.pooledDeps) < 2*batchN+2 {
+			_ = txWarm.releasePooled()
+			t.Fatalf("warmup pooledDeps cap=%d, want >= %d", cap(txWarm.pooledDeps), 2*batchN+2)
+		}
 		if cap(txWarm.batchRows) < 2*batchN {
 			_ = txWarm.releasePooled()
 			t.Fatalf("warmup batchRows cap=%d, want >= %d", cap(txWarm.batchRows), 2*batchN)
@@ -324,6 +333,7 @@ func TestW7_1384_TwoStatementBatch4096PooledZeroExtraSliceAllocs(t *testing.T) {
 			_ = txWarm.releasePooled()
 			t.Fatalf("warmup batchEffects cap=%d, want >= %d", cap(txWarm.batchEffects), 4*batchN)
 		}
+		candDepsPtr := &txWarm.pooledDeps[:1][0]
 		candRowsPtr := &txWarm.batchRows[:1][0]
 		candChangedPtr := &txWarm.batchChanged[:1][0]
 		candMutsPtr := &txWarm.batchMutations[:1][0]
@@ -337,6 +347,7 @@ func TestW7_1384_TwoStatementBatch4096PooledZeroExtraSliceAllocs(t *testing.T) {
 		}
 		if cand == txWarm {
 			tx = cand
+			depsPtr = candDepsPtr
 			rowsPtr = candRowsPtr
 			changedPtr = candChangedPtr
 			mutsPtr = candMutsPtr
@@ -350,19 +361,14 @@ func TestW7_1384_TwoStatementBatch4096PooledZeroExtraSliceAllocs(t *testing.T) {
 	if tx == nil {
 		t.Fatalf("failed to observe recycled NativeJSONTxn from sync.Pool after 64 attempts")
 	}
-	if cap(tx.pooledDeps) < 2*batchN+2 {
+	// W18-1/W19-1 detach pure-data batch slices and pooledDeps into the GC-surviving
+	// strong pools on releasePooled and pop them lazily on allocBatch*/growDependencies
+	// so *tx never aliases a strong-pooled slice.
+	if tx.pooledDeps != nil || tx.batchRows != nil || tx.batchChanged != nil || tx.batchMutations != nil || tx.batchEffects != nil {
 		_ = tx.releasePooled()
-		t.Fatalf("steady pooledDeps cap=%d, want >= %d", cap(tx.pooledDeps), 2*batchN+2)
+		t.Fatalf("expected detached pooled slices after releasePooled: deps=%v rows=%v changed=%v muts=%v effs=%v",
+			tx.pooledDeps != nil, tx.batchRows != nil, tx.batchChanged != nil, tx.batchMutations != nil, tx.batchEffects != nil)
 	}
-	// W18-1 detaches pure-data batch slices into the GC-surviving strong pools on releasePooled
-	// and pops them lazily on allocBatch* so *tx never aliases a strong-pooled slice.
-	if tx.batchRows != nil || tx.batchChanged != nil || tx.batchMutations != nil || tx.batchEffects != nil {
-		_ = tx.releasePooled()
-		t.Fatalf("expected detached batch slices after releasePooled: rows=%v changed=%v muts=%v effs=%v",
-			tx.batchRows != nil, tx.batchChanged != nil, tx.batchMutations != nil, tx.batchEffects != nil)
-	}
-
-	depsPtr := &tx.pooledDeps[:1][0]
 
 	ns0 := tx.bindings[0].namespace()
 	ns1 := tx.bindings[1].namespace()
@@ -421,40 +427,26 @@ func TestW7_1384_TwoStatementBatch4096PooledZeroExtraSliceAllocs(t *testing.T) {
 	}
 
 	// Strict 0-alloc check specifically on the 5 pooled buffer operations themselves.
-	var txDirect *NativeJSONTxn
-	for attempt := 0; attempt < 32; attempt++ {
-		cand, err := mgr.nativeJSON.beginPooled("accounts", "transfers")
-		if err != nil {
-			t.Fatalf("direct beginPooled: %v", err)
-		}
-		if cap(cand.pooledDeps) >= 2*batchN+2 {
-			txDirect = cand
-			break
-		}
-		// Warm cand in case sync.Pool dropped the previous Put under -race.
-		cand.releaseStageBuffersBeforeDurableWait()
-		if err := cand.releasePooled(); err != nil {
-			t.Fatalf("direct retry releasePooled: %v", err)
-		}
-		w := w7_1384_runTwoCollectionBatch4096Cycle(t, mgr, accIDs, txfIDs, ownedDst)
-		w.releaseStageBuffersBeforeDurableWait()
-		if err := w.releasePooled(); err != nil {
-			t.Fatalf("direct rewarm releasePooled: %v", err)
-		}
-	}
-	if txDirect == nil {
-		t.Fatalf("failed to obtain warmed NativeJSONTxn for direct 0-alloc check")
+	// Under W18-1/W19-1, releasePooled detaches all 5 buffers into the GC-surviving
+	// strong pools, so any pooled txn lazily pops them back cleanly.
+	txDirect, err := mgr.nativeJSON.beginPooled("accounts", "transfers")
+	if err != nil {
+		t.Fatalf("direct beginPooled: %v", err)
 	}
 	// Trigger one lazy pop from the strong pools before checking capacities and steady 0-alloc reuse.
+	txDirect.dependencies = txDirect.inlineDeps[:2]
+	txDirect.growDependencies(batchN + 2)
+	txDirect.clearPooledDepsLocked()
+	txDirect.dependencies = nil
 	_ = txDirect.allocBatchRows(batchN)
 	_ = txDirect.allocBatchChanged(batchN)
 	_ = txDirect.allocBatchMutations(batchN)
 	_ = txDirect.allocBatchEffects(batchN)
 	txDirect.clearAndPromoteBatchBuffersLocked()
-	if cap(txDirect.batchRows) < 2*batchN || cap(txDirect.batchChanged) < 2*batchN || cap(txDirect.batchMutations) < 2*batchN || cap(txDirect.batchEffects) < 4*batchN {
+	if cap(txDirect.pooledDeps) < 2*batchN+2 || cap(txDirect.batchRows) < 2*batchN || cap(txDirect.batchChanged) < 2*batchN || cap(txDirect.batchMutations) < 2*batchN || cap(txDirect.batchEffects) < 4*batchN {
 		_ = txDirect.releasePooled()
-		t.Fatalf("direct lazy pop missed strong-pooled batch buffers: rows=%d changed=%d muts=%d effs=%d",
-			cap(txDirect.batchRows), cap(txDirect.batchChanged), cap(txDirect.batchMutations), cap(txDirect.batchEffects))
+		t.Fatalf("direct lazy pop missed strong-pooled buffers: deps=%d rows=%d changed=%d muts=%d effs=%d",
+			cap(txDirect.pooledDeps), cap(txDirect.batchRows), cap(txDirect.batchChanged), cap(txDirect.batchMutations), cap(txDirect.batchEffects))
 	}
 	bufAllocs := testing.AllocsPerRun(10, func() {
 		txDirect.dependencies = txDirect.inlineDeps[:2]
@@ -583,17 +575,13 @@ func TestW7_1384_TwoCollectionBatch4096_EndToEndCommitAndRace(t *testing.T) {
 				// return a different unwarmed *NativeJSONTxn left in the package-global
 				// nativeJSONTxnPool by an earlier test (which also has admitStage0 != nil
 				// yet zero-cap batch slices). Pointer identity checks whether sync.Pool
-				// actually returned round 1's promoted txn. Under W18-1, batch* slices are
-				// detached to the GC-surviving strong pools on releasePooled and popped
-				// lazily during round 2.
-				if cap(tx.pooledDeps) < 2*batchN+2 {
+				// actually returned round 1's promoted txn. Under W18-1/W19-1, batch*
+				// slices and pooledDeps are detached to the GC-surviving strong pools on
+				// releasePooled and popped lazily during round 2.
+				if tx.pooledDeps != nil || tx.batchRows != nil || tx.batchChanged != nil || tx.batchMutations != nil || tx.batchEffects != nil {
 					_ = tx.releasePooled()
-					t.Fatalf("round 2 recycled pool entry pooledDeps not warmed: deps=%d", cap(tx.pooledDeps))
-				}
-				if tx.batchRows != nil || tx.batchChanged != nil || tx.batchMutations != nil || tx.batchEffects != nil {
-					_ = tx.releasePooled()
-					t.Fatalf("round 2 recycled pool entry retained strong-pooled batch slices: rows=%v changed=%v muts=%v effs=%v",
-						tx.batchRows != nil, tx.batchChanged != nil, tx.batchMutations != nil, tx.batchEffects != nil)
+					t.Fatalf("round 2 recycled pool entry retained strong-pooled slices: deps=%v rows=%v changed=%v muts=%v effs=%v",
+						tx.pooledDeps != nil, tx.batchRows != nil, tx.batchChanged != nil, tx.batchMutations != nil, tx.batchEffects != nil)
 				}
 			}
 			if _, err := tx.UpdateBatchInto("e2e_accounts", in.updItems); err != nil {

@@ -71,9 +71,19 @@ func TestDictCodecCache_256KiBWindowRoundTripAndRatioParity(t *testing.T) {
 		for _, noEntropy := range []bool{false, true} {
 			name := fmt.Sprintf("level=%v/noEntropy=%v", lvl, noEntropy)
 			t.Run(name, func(t *testing.T) {
-				entry := getDictCodecsWithOpts(testDictID, dict, lvl, noEntropy)
+				entry := getDictCodecsWithProfile(testDictID, dict, lvl, noEntropy, true)
 				if entry == nil || entry.encPool == nil || entry.decPool == nil {
-					t.Fatalf("getDictCodecsWithOpts returned nil entry/pools")
+					t.Fatalf("getDictCodecsWithProfile(compactWindow=true) returned nil entry/pools")
+				}
+				if !entry.key.compactWindow {
+					t.Fatalf("expected compactWindow=true key on leaf-pack profile")
+				}
+				defaultEntry := getDictCodecsWithOpts(testDictID, dict, lvl, noEntropy)
+				if defaultEntry == nil || defaultEntry.key.compactWindow {
+					t.Fatalf("expected getDictCodecsWithOpts to preserve compactWindow=false (1 MiB window)")
+				}
+				if defaultEntry == entry {
+					t.Fatalf("expected distinct cache entries for compactWindow=false vs true")
 				}
 				enc := entry.encPool.Get().(*zstd.Encoder)
 				defer entry.encPool.Put(enc)

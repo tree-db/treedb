@@ -1448,7 +1448,9 @@ func (c *leafRefRewriteCtx) releaseLeafPackScratch() {
 
 func (c *leafRefRewriteCtx) ensureLeafFramePreparers(n int) []*valuelog.FramePreparer {
 	for len(c.leafFramePreparers) < n {
-		c.leafFramePreparers = append(c.leafFramePreparers, c.writer.newLeafFramePreparer())
+		fp := c.writer.newLeafFramePreparer()
+		fp.SetDictCompactEncoder(true)
+		c.leafFramePreparers = append(c.leafFramePreparers, fp)
 	}
 	return c.leafFramePreparers[:n]
 }

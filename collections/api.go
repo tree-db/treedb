@@ -924,19 +924,23 @@ func (r *materializerNativeTemplateResolver) nextTemplateV1ID() (uint64, error) 
 // are intentionally NOT returned to a sync.Pool inside public Close(): external
 // callers retain the raw pointer and may invoke idempotent double-Close() or
 // IsClosed() after another goroutine re-acquires a pooled struct, which would
-// race or close the new caller's live materializer. Any future pooling must be
-// strictly internal-only with exclusive single-owner lifetimes (note: the
-// Transaction.NewStoredDocumentJSONMaterializer caller in txn_mvcc.go is
-// outside W15-4's owned paths).
+// race or close the new caller's live materializer. Transaction cannot embed
+// this ~400 B struct inline because unsafe.Sizeof(Transaction{}) is capped at
+// 312 B, and txnHotScratch is zeroed and globally pooled on close. Strictly
+// internal single-owner callers may acquire pooled TemplateV1 instances via
+// Transaction.newBorrowedMaterializerPooled and return them exclusively via
+// releasePooled (never via Close).
 type StoredDocumentJSONMaterializer struct {
 	mu                  sync.Mutex
 	closed              atomic.Bool
-	nativeRead          *NativeJSONRead
 	ownsNativeRead      bool
 	nativeReadPooled    bool
 	patchScratchInUse   bool
-	documentFormat      DocumentFormat
 	columnReconstructed bool
+	internalPooled      bool
+	poolRefs            atomic.Int32
+	nativeRead          *NativeJSONRead
+	documentFormat      DocumentFormat
 	templateResolver    templateV1Resolver
 	nativeResolver      materializerNativeTemplateResolver
 	retainLeaseVal      memtable.COWExternalLease
@@ -953,6 +957,45 @@ type StoredDocumentJSONMaterializer struct {
 	closeFn             func() error
 	beginForegroundRead func() func()
 	borrowedTx          *Transaction
+}
+
+var borrowedMaterializerPool = sync.Pool{
+	New: func() any {
+		return new(StoredDocumentJSONMaterializer)
+	},
+}
+
+// releasePooled closes resources held by an internal pooled materializer and
+// releases the caller's pool reference. The materializer is returned to
+// borrowedMaterializerPool only once both the caller and any owning Transaction
+// teardown path have released their references (poolRefs == 0). Callers MUST
+// NOT access the materializer (including Close or IsClosed) after calling
+// releasePooled.
+func (m *StoredDocumentJSONMaterializer) releasePooled() error {
+	if m == nil {
+		return nil
+	}
+	err := m.Close()
+	if m.internalPooled {
+		m.releasePoolRef()
+	}
+	return err
+}
+
+func (m *StoredDocumentJSONMaterializer) releasePoolRef() {
+	if m.poolRefs.Add(-1) != 0 {
+		return
+	}
+	// Strictly single-owner here: both caller releasePooled and any tx
+	// unregister/close teardown have completed. Never zero m.mu.
+	m.internalPooled = false
+	m.documentFormat = ""
+	m.ownsNativeRead = false
+	m.nativeReadPooled = false
+	m.patchScratchInUse = false
+	m.columnReconstructed = false
+	m.closed.Store(false)
+	borrowedMaterializerPool.Put(m)
 }
 
 // IsClosed reports whether Close has already been invoked on this materializer.

@@ -571,7 +571,9 @@ type portal struct {
 	directRows       *tdbsql.DirectRows
 	rowsSent         int64
 	completed        bool
+	owner            *connHandler
 	rowCancel        context.CancelFunc
+	rowCancelID      uint64
 	savepointDepth   int
 }
 
@@ -637,8 +639,14 @@ func (p *portal) closeRows() {
 		p.rows = nil
 	}
 	if p.rowCancel != nil {
-		p.rowCancel()
+		rowCancel := p.rowCancel
+		rowCancelID := p.rowCancelID
 		p.rowCancel = nil
+		p.rowCancelID = 0
+		if c := p.owner; c != nil {
+			c.clearActiveCancelID(rowCancelID)
+		}
+		rowCancel()
 	}
 }
 
@@ -756,6 +764,8 @@ type connHandler struct {
 
 	activeMu       sync.Mutex
 	activeCancel   context.CancelFunc
+	activeCancelID uint64
+	nextCancelID   uint64
 	activeIsBatch  bool
 	connCancelSlot reusableCancelSlot
 	connBatchSlot  reusableCancelSlot
@@ -822,6 +832,7 @@ func (c *connHandler) resetReusableCancelSlots() {
 	c.connCancelSlot = reusableCancelSlot{}
 	c.connBatchSlot = reusableCancelSlot{}
 	c.activeCancel = nil
+	c.activeCancelID = 0
 	c.activeMu.Unlock()
 	if c1 != nil {
 		c1()
@@ -857,6 +868,7 @@ func (c *connHandler) beginActiveCtxForBatch(implicitBatch bool) (context.Contex
 	}
 	ctx := slot.ctx
 	c.activeCancel = slot.cancel
+	c.activeCancelID = 0
 	c.activeIsBatch = implicitBatch
 	c.activeMu.Unlock()
 	if staleCancel != nil {
@@ -873,6 +885,7 @@ func (c *connHandler) endActiveCtx(cancel context.CancelFunc) {
 	var wasCanceled bool
 	c.activeMu.Lock()
 	c.activeCancel = nil
+	c.activeCancelID = 0
 	slot := &c.connCancelSlot
 	if c.activeIsBatch {
 		slot = &c.connBatchSlot
@@ -924,18 +937,76 @@ func (c *connHandler) ensureStreamCallbacks() {
 func (c *connHandler) cancelActiveQuery() {
 	c.activeMu.Lock()
 	cancel := c.activeCancel
+	cancelID := c.activeCancelID
 	if cancel != nil {
 		c.activeCancel = nil
-		if c.activeIsBatch {
-			c.connBatchSlot.canceled = true
-		} else {
-			c.connCancelSlot.canceled = true
+		c.activeCancelID = 0
+		if cancelID == 0 {
+			if c.activeIsBatch {
+				c.connBatchSlot.canceled = true
+			} else {
+				c.connCancelSlot.canceled = true
+			}
 		}
 	}
 	c.activeMu.Unlock()
 	if cancel != nil {
 		cancel()
 	}
+}
+
+func (c *connHandler) clearActiveCancelID(cancelID uint64) {
+	if cancelID == 0 {
+		return
+	}
+	c.activeMu.Lock()
+	if c.activeCancelID == cancelID {
+		c.activeCancel = nil
+		c.activeCancelID = 0
+	}
+	c.activeMu.Unlock()
+}
+
+func (c *connHandler) hasOtherOpenPortal(cur *portal) bool {
+	if &c.unnamedPortal != cur && (c.unnamedPortal.directRows != nil || c.unnamedPortal.rows != nil) {
+		return true
+	}
+	for _, p := range c.portals {
+		if p != cur && (p.directRows != nil || p.rows != nil) {
+			return true
+		}
+	}
+	return false
+}
+
+func (c *connHandler) acquirePortalRowCtx(execCtx context.Context, maxRows int, p *portal) (context.Context, context.CancelFunc, uint64) {
+	if maxRows == 0 && !c.hasOtherOpenPortal(p) &&
+		execCtx != nil && c.activeCtx == execCtx &&
+		c.activeCtxDB == c.databaseName() && c.activeCtxImplicit == c.inImplicitBatch {
+		return execCtx, nil, 0
+	}
+	// Use a portal-scoped context (not the per-Execute ctx) so rows remain
+	// open across PortalSuspended -> Execute resume cycles and stay isolated
+	// when another portal is already open.
+	rowBase := c.baseDatabaseCtx()
+	rowImplicit := c.inImplicitBatch
+	if rowImplicit {
+		rowBase = c.dbBatchCtx
+	}
+	rowCtx, rowCancel := context.WithCancel(rowBase)
+	c.activeMu.Lock()
+	c.nextCancelID++
+	if c.nextCancelID == 0 {
+		c.nextCancelID = 1
+	}
+	rowCancelID := c.nextCancelID
+	c.activeCancel = rowCancel
+	c.activeCancelID = rowCancelID
+	c.activeMu.Unlock()
+	c.activeCtx = rowCtx
+	c.activeCtxDB = c.dbCtxName
+	c.activeCtxImplicit = rowImplicit
+	return rowCtx, rowCancel, rowCancelID
 }
 
 func (c *connHandler) closeAllPortals() {
@@ -2115,31 +2186,23 @@ func (c *connHandler) handleExecute(payload []byte) error {
 					}
 				}
 				p.materializeArgs()
-				// Use a portal-scoped context (not the per-Execute ctx) so rows remain
-				// open across PortalSuspended -> Execute resume cycles.
-				rowBase := c.baseDatabaseCtx()
-				rowImplicit := c.inImplicitBatch
-				if rowImplicit {
-					rowBase = c.dbBatchCtx
-				}
-				rowCtx, rowCancel := context.WithCancel(rowBase)
-				c.activeMu.Lock()
-				c.activeCancel = rowCancel
-				c.activeMu.Unlock()
-				c.activeCtx = rowCtx
-				c.activeCtxDB = c.dbCtxName
-				c.activeCtxImplicit = rowImplicit
+				rowCtx, rowCancel, rowCancelID := c.acquirePortalRowCtx(ctx, maxRows, p)
 				drows, err := c.openDirectPortalRows(rowCtx, ps, p.args)
 				if startedImplicit && implicitStorageUnsupported(err) {
 					c.rollbackStorageAttempt()
 					drows, err = c.openDirectPortalRows(rowCtx, ps, p.args)
 				}
 				if err != nil {
-					rowCancel()
+					if rowCancel != nil {
+						c.clearActiveCancelID(rowCancelID)
+						rowCancel()
+					}
 					return c.failExtended(err)
 				}
 				p.directRows = drows
+				p.owner = c
 				p.rowCancel = rowCancel
+				p.rowCancelID = rowCancelID
 				liveCols := c.resolveColsFromNames(drows.Columns(), c.sqlPreparedTarget(ps.ast), nil, ps.paramOIDs, ps.checkColumnNames)
 				if len(p.cols) == 0 {
 					p.cols = liveCols
@@ -2150,9 +2213,10 @@ func (c *connHandler) handleExecute(payload []byte) error {
 						Message: "cached plan must not change result type",
 					})
 				}
-			} else {
+			} else if p.rowCancel != nil {
 				c.activeMu.Lock()
 				c.activeCancel = p.rowCancel
+				c.activeCancelID = p.rowCancelID
 				c.activeMu.Unlock()
 			}
 			fetched, suspended, sqlErr, wireErr := c.streamDirectPortalRows(p, maxRows)
@@ -2191,31 +2255,23 @@ func (c *connHandler) handleExecute(payload []byte) error {
 				}
 			}
 			p.materializeArgs()
-			// Use a portal-scoped context (not the per-Execute ctx) so rows remain
-			// open across PortalSuspended -> Execute resume cycles.
-			rowBase := c.baseDatabaseCtx()
-			rowImplicit := c.inImplicitBatch
-			if rowImplicit {
-				rowBase = c.dbBatchCtx
-			}
-			rowCtx, rowCancel := context.WithCancel(rowBase)
-			c.activeMu.Lock()
-			c.activeCancel = rowCancel
-			c.activeMu.Unlock()
-			c.activeCtx = rowCtx
-			c.activeCtxDB = c.dbCtxName
-			c.activeCtxImplicit = rowImplicit
+			rowCtx, rowCancel, rowCancelID := c.acquirePortalRowCtx(ctx, maxRows, p)
 			rows, err := c.queryPrepared(rowCtx, ps, p.args)
 			if startedImplicit && implicitStorageUnsupported(err) {
 				c.rollbackStorageAttempt()
 				rows, err = c.queryPrepared(rowCtx, ps, p.args)
 			}
 			if err != nil {
-				rowCancel()
+				if rowCancel != nil {
+					c.clearActiveCancelID(rowCancelID)
+					rowCancel()
+				}
 				return c.failExtended(err)
 			}
 			p.rows = rows
+			p.owner = c
 			p.rowCancel = rowCancel
+			p.rowCancelID = rowCancelID
 			liveCols, err := c.resolveRowsCols(rows, c.sqlPreparedTarget(ps.ast), nil, ps.paramOIDs, ps.checkColumnNames)
 			if err != nil {
 				p.closeRows()
@@ -2230,9 +2286,10 @@ func (c *connHandler) handleExecute(payload []byte) error {
 					Message: "cached plan must not change result type",
 				})
 			}
-		} else {
+		} else if p.rowCancel != nil {
 			c.activeMu.Lock()
 			c.activeCancel = p.rowCancel
+			c.activeCancelID = p.rowCancelID
 			c.activeMu.Unlock()
 		}
 

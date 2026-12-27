@@ -989,7 +989,7 @@ func cowDeltaL1PlanMergeBatch(l1 *cowDeltaL1, l0 []cowDeltaEntry, entries []COWM
 		return cowL1MergePlan{
 			outChunks:  numParts,
 			outCount:   m,
-			nodeCharge: cowDeltaL1HeaderCharge(numParts) + sliceCharge,
+			nodeCharge: cowDeltaL1BatchHeaderCharge(numParts) + sliceCharge,
 		}
 	}
 	chunks := l1.chunks
@@ -1036,14 +1036,95 @@ func cowDeltaL1PlanMergeBatch(l1 *cowDeltaL1, l0 []cowDeltaEntry, entries []COWM
 	return cowL1MergePlan{
 		outChunks:  outChunks,
 		outCount:   outCount,
-		nodeCharge: cowDeltaL1HeaderCharge(outChunks) + sliceCharge,
+		nodeCharge: cowDeltaL1BatchHeaderCharge(outChunks) + sliceCharge,
 	}
 }
 
+type cowDeltaL1Inline2 struct {
+	l1     cowDeltaL1
+	chunks [2]cowDeltaChunk
+}
+
+type cowDeltaL1Inline4 struct {
+	l1     cowDeltaL1
+	chunks [4]cowDeltaChunk
+}
+
+const cowDeltaEntryCoalesceMax = 63
+
+// cowDeltaL1BatchHeaderCharge returns the exact charge allocated by
+// allocCowDeltaL1WithChunks(n) so cowDeltaL1PlanMergeBatch and
+// cowDeltaL1BuildMergeBatch agree exactly.
+func cowDeltaL1BatchHeaderCharge(n int) uint64 {
+	if n <= 2 {
+		if c := cowAllocation(uint64(unsafe.Sizeof(cowDeltaL1Inline2{}))); c <= cowDeltaL1HeaderCharge(n) {
+			return c
+		}
+	} else if n == 4 {
+		if c := cowAllocation(uint64(unsafe.Sizeof(cowDeltaL1Inline4{}))); c <= cowDeltaL1HeaderCharge(n) {
+			return c
+		}
+	}
+	return cowDeltaL1HeaderCharge(n)
+}
+
+// allocCowDeltaL1WithChunks allocates cowDeltaL1 and its chunk slice header in
+// one object when n in {1, 2, 4} without exceeding cowDeltaL1HeaderCharge(n).
+func allocCowDeltaL1WithChunks(n int) (*cowDeltaL1, []cowDeltaChunk, uint64) {
+	if n <= 2 {
+		w := &cowDeltaL1Inline2{}
+		if c := cowAllocation(uint64(unsafe.Sizeof(*w))); c <= cowDeltaL1HeaderCharge(n) {
+			return &w.l1, w.chunks[:0:n], c
+		}
+	} else if n == 4 {
+		w := &cowDeltaL1Inline4{}
+		if c := cowAllocation(uint64(unsafe.Sizeof(*w))); c <= cowDeltaL1HeaderCharge(n) {
+			return &w.l1, w.chunks[:0:n], c
+		}
+	}
+	return &cowDeltaL1{}, make([]cowDeltaChunk, 0, n), cowDeltaL1HeaderCharge(n)
+}
+
+// cowDeltaGroupPlan selects the largest contiguous prefix [start:end) of split
+// parts whose combined []cowDeltaEntry backing stays within both
+// cowDeltaEntryCoalesceMax and the planned sum of per-chunk cowDeltaCharge.
+// It scans past intermediate power-of-2 crossings so e.g. [16,16,16,15] (m=63)
+// coalesces into one 63-entry backing (2048 B == 4*512 B).
+func cowDeltaGroupPlan(numParts, base, rem, start int) (end, groupLen int, charge uint64) {
+	partLen := base
+	if start < rem {
+		partLen++
+	}
+	end = start + 1
+	groupLen = partLen
+	sumCharge := cowDeltaCharge(partLen)
+	charge = sumCharge
+	bestEnd, bestLen, bestCharge := end, groupLen, charge
+	for end < numParts {
+		nextLen := base
+		if end < rem {
+			nextLen++
+		}
+		if groupLen+nextLen > cowDeltaEntryCoalesceMax {
+			break
+		}
+		groupLen += nextLen
+		sumCharge += cowDeltaCharge(nextLen)
+		nextCharge := cowDeltaCharge(groupLen)
+		if nextCharge <= sumCharge {
+			bestEnd = end + 1
+			bestLen = groupLen
+			bestCharge = nextCharge
+		}
+		end++
+	}
+	return bestEnd, bestLen, bestCharge
+}
+
 // cowDeltaL1BuildMergeBatch executes the exact merge planned by
-// cowDeltaL1PlanMergeBatch, allocating exact-capacity slices so actual
-// structural charge equals plan.nodeCharge, and returning exact brand-new
-// distinct key count and cowLogicalDelta.
+// cowDeltaL1PlanMergeBatch, allocating slices whose actual structural charge
+// never exceeds plan.nodeCharge, and returning exact brand-new distinct key
+// count and cowLogicalDelta.
 func cowDeltaL1BuildMergeBatch(
 	private *btree.Map[string, cowValue],
 	privateMaxKey string,
@@ -1132,32 +1213,37 @@ func cowDeltaL1BuildMergeBatch(
 		logicalDelta.replaceWithRaw(len(rawKey), se.value, false, true, prevVal, prevRaw, exists)
 	}
 
-	outChunks := make([]cowDeltaChunk, 0, plan.outChunks)
+	outL1, outChunks, headerCharge := allocCowDeltaL1WithChunks(plan.outChunks)
 	var sliceCharge uint64
 
 	if l1 == nil || len(l1.chunks) == 0 {
 		numParts, base, rem := cowDeltaSplitParts(m)
 		pos := 0
-		for p := 0; p < numParts; p++ {
-			partLen := base
-			if p < rem {
-				partLen++
+		for p := 0; p < numParts; {
+			end, groupLen, groupCharge := cowDeltaGroupPlan(numParts, base, rem, p)
+			backing := make([]cowDeltaEntry, groupLen)
+			off := 0
+			for ; p < end; p++ {
+				partLen := base
+				if p < rem {
+					partLen++
+				}
+				chunkEntries := backing[off : off+partLen : off+partLen]
+				off += partLen
+				for i := 0; i < partLen; i++ {
+					chunkEntries[i] = stream[pos]
+					accountEntry(pos, false, "")
+					pos++
+				}
+				outChunks = append(outChunks, cowDeltaChunk{minKey: chunkEntries[0].key, entries: chunkEntries})
 			}
-			chunkEntries := make([]cowDeltaEntry, partLen)
-			for i := 0; i < partLen; i++ {
-				chunkEntries[i] = stream[pos]
-				accountEntry(pos, false, "")
-				pos++
-			}
-			outChunks = append(outChunks, cowDeltaChunk{minKey: chunkEntries[0].key, entries: chunkEntries})
-			sliceCharge += cowDeltaCharge(partLen)
+			sliceCharge += groupCharge
 		}
 		last := outChunks[len(outChunks)-1].entries
-		return &cowDeltaL1{
-			chunks: outChunks,
-			count:  plan.outCount,
-			maxKey: last[len(last)-1].key,
-		}, brandNew, logicalDelta, cowDeltaL1HeaderCharge(len(outChunks)) + sliceCharge
+		outL1.chunks = outChunks
+		outL1.count = plan.outCount
+		outL1.maxKey = last[len(last)-1].key
+		return outL1, brandNew, logicalDelta, headerCharge + sliceCharge
 	}
 
 	chunks := l1.chunks
@@ -1192,49 +1278,56 @@ func cowDeltaL1BuildMergeBatch(
 		}
 		mergedLen += (len(ce) - cei) + (sIdx - si)
 
+		// Coalesce only split parts belonging to this single touched chunk so
+		// untouched sibling chunks are never coupled to dead entries.
 		numParts, base, rem := cowDeltaSplitParts(mergedLen)
 		cei, si = 0, sStart
-		for p := 0; p < numParts; p++ {
-			partLen := base
-			if p < rem {
-				partLen++
-			}
-			chunkEntries := make([]cowDeltaEntry, partLen)
-			for out := 0; out < partLen; out++ {
-				if cei < len(ce) && si < sIdx {
-					se := stream[si]
-					if se.key < ce[cei].key {
-						chunkEntries[out] = se
+		for p := 0; p < numParts; {
+			end, groupLen, groupCharge := cowDeltaGroupPlan(numParts, base, rem, p)
+			backing := make([]cowDeltaEntry, groupLen)
+			off := 0
+			for ; p < end; p++ {
+				partLen := base
+				if p < rem {
+					partLen++
+				}
+				chunkEntries := backing[off : off+partLen : off+partLen]
+				off += partLen
+				for out := 0; out < partLen; out++ {
+					if cei < len(ce) && si < sIdx {
+						se := stream[si]
+						if se.key < ce[cei].key {
+							chunkEntries[out] = se
+							accountEntry(si, false, "")
+							si++
+						} else if se.key > ce[cei].key {
+							chunkEntries[out] = ce[cei]
+							cei++
+						} else {
+							chunkEntries[out] = se
+							accountEntry(si, true, ce[cei].value)
+							si++
+							cei++
+						}
+					} else if si < sIdx {
+						chunkEntries[out] = stream[si]
 						accountEntry(si, false, "")
 						si++
-					} else if se.key > ce[cei].key {
+					} else {
 						chunkEntries[out] = ce[cei]
 						cei++
-					} else {
-						chunkEntries[out] = se
-						accountEntry(si, true, ce[cei].value)
-						si++
-						cei++
 					}
-				} else if si < sIdx {
-					chunkEntries[out] = stream[si]
-					accountEntry(si, false, "")
-					si++
-				} else {
-					chunkEntries[out] = ce[cei]
-					cei++
 				}
+				outChunks = append(outChunks, cowDeltaChunk{minKey: chunkEntries[0].key, entries: chunkEntries})
 			}
-			outChunks = append(outChunks, cowDeltaChunk{minKey: chunkEntries[0].key, entries: chunkEntries})
-			sliceCharge += cowDeltaCharge(partLen)
+			sliceCharge += groupCharge
 		}
 	}
 	last := outChunks[len(outChunks)-1].entries
-	return &cowDeltaL1{
-		chunks: outChunks,
-		count:  plan.outCount,
-		maxKey: last[len(last)-1].key,
-	}, brandNew, logicalDelta, cowDeltaL1HeaderCharge(len(outChunks)) + sliceCharge
+	outL1.chunks = outChunks
+	outL1.count = plan.outCount
+	outL1.maxKey = last[len(last)-1].key
+	return outL1, brandNew, logicalDelta, headerCharge + sliceCharge
 }
 
 // --- Zero-alloc 3-way ScanOwned merge (precedence L0 > L1 > tree) ---

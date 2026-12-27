@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"unsafe"
 
 	"treedb.dev/engine/page"
 	"treedb.dev/internal/node"
@@ -2000,22 +2001,114 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 	return result, nil
 }
 
-const maxPooledReachabilitySliceCap = 1 << 18
+const (
+	maxPooledReachabilitySliceCap       = 1 << 18
+	maxPooledScannedPtrTotalBytes       = 8 << 20
+	maxPooledScannedPtrEntries          = 64
+	maxPooledPendingOuterLeafTotalBytes = 8 << 20
+	maxPooledPendingOuterLeafEntries    = 32
+)
 
 type scannedPtr struct {
 	pageID uint64
 	ptr    page.ValuePtr
 }
 
-// Both scannedPtr and pendingOuterLeaf are pointer-free, so [:0] reset on
-// pooled buffers suffices without clear. Pools store slice-header pointers to
-// avoid SA6002 boxing allocations.
-var reachabilityScannedPtrBufPool = sync.Pool{
-	New: func() any {
-		buf := make([]scannedPtr, 0, 64)
-		return &buf
-	},
+// reachabilitySlicePool is a bounded, byte-budgeted LIFO freelist for
+// pointer-free reachability scratch slices. Storing *[]T avoids boxing
+// allocations and keeps exact backing-array byte and entry accounting.
+type reachabilitySlicePool[T any] struct {
+	mu            sync.Mutex
+	items         []*[]T
+	totalBytes    int64
+	maxTotalBytes int64
+	maxEntries    int
+	elemBytes     int64
+	newHook       func() *[]T // test-only; protected by mu
 }
+
+func newReachabilitySlicePool[T any](maxTotalBytes int64, maxEntries int) reachabilitySlicePool[T] {
+	var zero T
+	return reachabilitySlicePool[T]{
+		maxTotalBytes: maxTotalBytes,
+		maxEntries:    maxEntries,
+		elemBytes:     int64(unsafe.Sizeof(zero)),
+	}
+}
+
+func (p *reachabilitySlicePool[T]) get(initCap int) *[]T {
+	p.mu.Lock()
+	if n := len(p.items); n > 0 {
+		bp := p.items[n-1]
+		p.items[n-1] = nil
+		p.items = p.items[:n-1]
+		p.totalBytes -= int64(cap(*bp)) * p.elemBytes
+		p.mu.Unlock()
+		*bp = (*bp)[:0]
+		return bp
+	}
+	hook := p.newHook
+	p.mu.Unlock()
+	if hook != nil {
+		return hook()
+	}
+	buf := make([]T, 0, initCap)
+	return &buf
+}
+
+func (p *reachabilitySlicePool[T]) put(bp *[]T) bool {
+	if bp == nil {
+		return false
+	}
+	c := cap(*bp)
+	if c == 0 || c > maxPooledReachabilitySliceCap {
+		*bp = nil
+		return false
+	}
+	*bp = (*bp)[:0]
+	entryBytes := int64(c) * p.elemBytes
+	p.mu.Lock()
+	if len(p.items) >= p.maxEntries || p.totalBytes+entryBytes > p.maxTotalBytes {
+		p.mu.Unlock()
+		*bp = nil
+		return false
+	}
+	p.items = append(p.items, bp)
+	p.totalBytes += entryBytes
+	p.mu.Unlock()
+	return true
+}
+
+func (p *reachabilitySlicePool[T]) drain() {
+	p.mu.Lock()
+	clear(p.items)
+	p.items = p.items[:0]
+	p.totalBytes = 0
+	p.mu.Unlock()
+}
+
+func (p *reachabilitySlicePool[T]) stats() (entries int, totalBytes int64) {
+	p.mu.Lock()
+	entries = len(p.items)
+	totalBytes = p.totalBytes
+	p.mu.Unlock()
+	return entries, totalBytes
+}
+
+func (p *reachabilitySlicePool[T]) setNewHook(fn func() *[]T) func() *[]T {
+	p.mu.Lock()
+	prev := p.newHook
+	p.newHook = fn
+	p.mu.Unlock()
+	return prev
+}
+
+// Both scannedPtr and pendingOuterLeaf are pointer-free, so [:0] reset on
+// pooled buffers suffices without clear.
+var reachabilityScannedPtrBufPool = newReachabilitySlicePool[scannedPtr](
+	maxPooledScannedPtrTotalBytes,
+	maxPooledScannedPtrEntries,
+)
 
 func acquireReachabilityScannedPtrBuf(initCap int) *[]scannedPtr {
 	if initCap < 64 {
@@ -2023,16 +2116,11 @@ func acquireReachabilityScannedPtrBuf(initCap int) *[]scannedPtr {
 	} else if initCap > 4096 {
 		initCap = 4096
 	}
-	if pooled := reachabilityScannedPtrBufPool.Get(); pooled != nil {
-		bp := pooled.(*[]scannedPtr)
-		*bp = (*bp)[:0]
-		if cap(*bp) < initCap {
-			*bp = make([]scannedPtr, 0, initCap)
-		}
-		return bp
+	bp := reachabilityScannedPtrBufPool.get(initCap)
+	if cap(*bp) < initCap {
+		*bp = make([]scannedPtr, 0, initCap)
 	}
-	buf := make([]scannedPtr, 0, initCap)
-	return &buf
+	return bp
 }
 
 // reachabilityScannedPtrReleaseHook is a test-only hook invoked once per
@@ -2046,41 +2134,25 @@ func releaseReachabilityScannedPtrBuf(bp *[]scannedPtr) {
 	if reachabilityScannedPtrReleaseHook != nil {
 		reachabilityScannedPtrReleaseHook(bp)
 	}
-	if cap(*bp) == 0 || cap(*bp) > maxPooledReachabilitySliceCap {
-		*bp = nil
-		return
-	}
-	*bp = (*bp)[:0]
-	reachabilityScannedPtrBufPool.Put(bp)
+	reachabilityScannedPtrBufPool.put(bp)
 }
 
-var reachabilityPendingOuterLeafPool = sync.Pool{
-	New: func() any {
-		buf := make([]pendingOuterLeaf, 0, 64)
-		return &buf
-	},
-}
+var reachabilityPendingOuterLeafPool = newReachabilitySlicePool[pendingOuterLeaf](
+	maxPooledPendingOuterLeafTotalBytes,
+	maxPooledPendingOuterLeafEntries,
+)
 
 func acquireReachabilityPendingOuterLeaves() *[]pendingOuterLeaf {
-	if pooled := reachabilityPendingOuterLeafPool.Get(); pooled != nil {
-		bp := pooled.(*[]pendingOuterLeaf)
-		*bp = (*bp)[:0]
-		return bp
-	}
-	buf := make([]pendingOuterLeaf, 0, 64)
-	return &buf
+	return reachabilityPendingOuterLeafPool.get(64)
 }
 
 func releaseReachabilityPendingOuterLeaves(bp *[]pendingOuterLeaf) {
-	if bp == nil {
-		return
-	}
-	if cap(*bp) == 0 || cap(*bp) > maxPooledReachabilitySliceCap {
-		*bp = nil
-		return
-	}
-	*bp = (*bp)[:0]
-	reachabilityPendingOuterLeafPool.Put(bp)
+	reachabilityPendingOuterLeafPool.put(bp)
+}
+
+func drainReachabilitySlicePools() {
+	reachabilityScannedPtrBufPool.drain()
+	reachabilityPendingOuterLeafPool.drain()
 }
 
 // pendingOuterLeaf packs the per-page leaf-total weight into the trailing

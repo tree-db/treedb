@@ -117,6 +117,47 @@ func TestMergeScratch_InternalKeyHighWaterSizing(t *testing.T) {
 	}
 }
 
+func TestMergeScratch_HighWaterFallsBackToSmallerPooledBuffer(t *testing.T) {
+	restore := w20ZipKeyDrainPoolForTest(t)
+	defer restore()
+
+	key := w20ZipKeyMakePayload(64, 83)
+	s := newMergeScratch()
+	s.internalKeyHighWaterCap = mergeInternalKeyScratchPoolMaxCap // 8 MiB high-water demand
+
+	// Seed freelist with 2 MiB and 4 MiB buffers (both < 8 MiB high-water).
+	buf2MiB := make([]byte, 0, 2<<20)
+	ptr2MiB := unsafe.SliceData(buf2MiB[:cap(buf2MiB)])
+	buf4MiB := make([]byte, 0, 4<<20)
+	ptr4MiB := unsafe.SliceData(buf4MiB[:cap(buf4MiB)])
+	if !mergeInternalKeyScratchPool.put(buf2MiB) || !mergeInternalKeyScratchPool.put(buf4MiB) {
+		t.Fatalf("failed to seed freelist with 2 MiB and 4 MiB buffers")
+	}
+
+	// Must reuse the largest idle buffer (4 MiB) instead of allocating a fresh 8 MiB buffer.
+	out := s.cloneInternalKey(key)
+	if !bytes.Equal(out, key) {
+		t.Fatalf("corrupted key on fallback reuse")
+	}
+	if gotPtr := unsafe.SliceData(s.internalKeyScratch); gotPtr != ptr4MiB {
+		t.Fatalf("expected fallback reuse of largest idle 4 MiB buffer: got=%p (cap=%d) want=%p", gotPtr, cap(s.internalKeyScratch), ptr4MiB)
+	}
+
+	// Second high-water scratch with only the 2 MiB buffer remaining must reuse it too.
+	s2 := newMergeScratch()
+	s2.internalKeyHighWaterCap = mergeInternalKeyScratchPoolMaxCap
+	out2 := s2.cloneInternalKey(key)
+	if !bytes.Equal(out2, key) {
+		t.Fatalf("corrupted key on second fallback reuse")
+	}
+	if gotPtr := unsafe.SliceData(s2.internalKeyScratch); gotPtr != ptr2MiB {
+		t.Fatalf("expected fallback reuse of remaining idle 2 MiB buffer: got=%p (cap=%d) want=%p", gotPtr, cap(s2.internalKeyScratch), ptr2MiB)
+	}
+
+	s.resetInternalKeyScratch()
+	s2.resetInternalKeyScratch()
+}
+
 func TestMergeScratch_InternalKeyFreelistBudgetAndEviction(t *testing.T) {
 	var f internalKeyScratchFreelist
 

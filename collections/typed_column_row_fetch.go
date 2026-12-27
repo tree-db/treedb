@@ -526,7 +526,7 @@ func isBlockCacheableRowFetchColumn(part *typedColumnAdapterPart, name string, f
 			return col.Definition.Type == typedcolumn.ColumnTypeInt64 ||
 				(col.Definition.Type == typedcolumn.ColumnTypeFloat32 && col.Definition.Encoding == typedcolumn.EncodingRawFloat32)
 		case ColumnStoreValueString:
-			return field.Dictionary && col.Definition.Encoding == typedcolumn.EncodingLowCardinalityUint32 && adapterColumnHasDictValues(col)
+			return field.Dictionary && isTypedColumnLowCardinalityCodeEncoding(col.Definition.Encoding) && adapterColumnHasDictValues(col)
 		default:
 			return false
 		}
@@ -991,7 +991,7 @@ func decodeTypedColumnSelectedRows(
 				addBatchName(col.Definition.Name)
 			}
 		case ColumnStoreValueString:
-			if field.Dictionary && col.Definition.Encoding == typedcolumn.EncodingLowCardinalityUint32 {
+			if field.Dictionary && isTypedColumnLowCardinalityCodeEncoding(col.Definition.Encoding) {
 				addBatchName(col.Definition.Name)
 			}
 		}
@@ -1113,7 +1113,7 @@ func decodeTypedColumnSelectedRows(
 				continue
 
 			case ColumnStoreValueString:
-				if field.Dictionary && col.Definition.Encoding == typedcolumn.EncodingLowCardinalityUint32 {
+				if field.Dictionary && isTypedColumnLowCardinalityCodeEncoding(col.Definition.Encoding) {
 					if adapterColumnHasDictValues(col) {
 						rawCodes := scanned.Columns[col.Definition.Name]
 						if err := chargeMem(int64(len(rawCodes)) * 16); err != nil {

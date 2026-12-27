@@ -749,7 +749,7 @@ func scanRemoteTypedColumnPartMatches(
 			}
 		}
 		switch {
-		case !spec.isInt64 && g.Encoding == typedcolumn.EncodingLowCardinalityUint32:
+		case !spec.isInt64 && isTypedColumnLowCardinalityCodeEncoding(g.Encoding):
 			codes, err := gr.DecodeUint32CodesInto(u32Scratch, g)
 			if err != nil {
 				return nil, 0, true, fmt.Errorf("collections: remote typed_column_part decode codes %q: %w", spec.colName, err)

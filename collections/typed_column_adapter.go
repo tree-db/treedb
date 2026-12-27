@@ -188,14 +188,43 @@ type typedColumnAdapterTypeMapping struct {
 	Encoding   typedcolumn.Encoding
 }
 
+type typedColumnAdapterDictOrder uint8
+
+const (
+	typedColumnAdapterDictOrderUnknown typedColumnAdapterDictOrder = iota
+	typedColumnAdapterDictOrderSorted
+	typedColumnAdapterDictOrderUnsorted
+)
+
 type typedColumnAdapterColumn struct {
 	Field                  TypedStorageField
 	Definition             typedcolumn.ColumnDefinition
 	Dictionary             map[string]int64
 	ReverseDictionary      map[int64]string
 	DictionaryValuesByCode []string
+	dictValuesOrder        typedColumnAdapterDictOrder
 	cachedProjectedDict    *columnBlockCachedDict
 	FixedWidthEncoding     ColumnFixedWidthEncoding
+}
+
+func (c *typedColumnAdapterColumn) setDictionaryValuesByCode(values []string, knownSorted bool) {
+	c.DictionaryValuesByCode = values
+	if knownSorted || typedColumnAdapterStringSliceSorted(values) {
+		c.dictValuesOrder = typedColumnAdapterDictOrderSorted
+	} else {
+		c.dictValuesOrder = typedColumnAdapterDictOrderUnsorted
+	}
+}
+
+func (c typedColumnAdapterColumn) dictValuesSorted() bool {
+	switch c.dictValuesOrder {
+	case typedColumnAdapterDictOrderSorted:
+		return true
+	case typedColumnAdapterDictOrderUnsorted:
+		return false
+	default:
+		return typedColumnAdapterStringSliceSorted(c.DictionaryValuesByCode)
+	}
 }
 
 type typedColumnAdapterDictionaryMode struct {
@@ -2006,7 +2035,7 @@ func typedColumnAdapterPartFromDecodedImageWithDiagnostics(opts typedColumnAdapt
 					}
 					return nil, err
 				}
-				columns[i].DictionaryValuesByCode = valuesByCode
+				columns[i].setDictionaryValuesByCode(valuesByCode, true)
 			}
 		}
 	}
@@ -2114,7 +2143,7 @@ func typedColumnAdapterDecodePartDictionariesForModes(
 				}
 				return nil, err
 			}
-			columns[i].DictionaryValuesByCode = valuesByCode
+			columns[i].setDictionaryValuesByCode(valuesByCode, true)
 			if mode.Forward {
 				columns[i].Dictionary = decoded.Forward[name]
 			}
@@ -2193,6 +2222,8 @@ func typedColumnAdapterRequiresExactStoredEncoding(field TypedStorageField) bool
 	switch field.ValueType {
 	case ColumnStoreValueInt64:
 		return field.FixedWidthEncoding != ColumnFixedWidthEncodingDefault
+	case ColumnStoreValueString:
+		return !field.Dictionary
 	case ColumnStoreValueFloat32Vector:
 		return false
 	case ColumnStoreValueInt32, ColumnStoreValueUint32, ColumnStoreValueUint64:
@@ -2540,7 +2571,7 @@ func typedColumnSortedGroupedDistinctCodeColumn(part *typedColumnAdapterPart, sc
 	if err != nil {
 		return columnTypedColumnSortedGroupedDistinctCodeColumn{}, err
 	}
-	if column.Field.ValueType != ColumnStoreValueString || column.Definition.Type != typedcolumn.ColumnTypeLowCardinalityCode || column.Definition.Encoding != typedcolumn.EncodingLowCardinalityUint32 {
+	if column.Field.ValueType != ColumnStoreValueString || column.Definition.Type != typedcolumn.ColumnTypeLowCardinalityCode || !isTypedColumnLowCardinalityCodeEncoding(column.Definition.Encoding) {
 		return columnTypedColumnSortedGroupedDistinctCodeColumn{}, fmt.Errorf("%w: sorted grouped-distinct column %q is not a non-null dictionary string", ErrColumnQueryPlanUnsupported, columnName)
 	}
 	return columnTypedColumnSortedGroupedDistinctCodeColumn{Codes: codes, Dictionary: valuesByCode}, nil
@@ -2577,7 +2608,7 @@ func typedColumnSortedGroupedDistinctScannedColumn(part *typedColumnAdapterPart,
 	if column.Field.Nullable {
 		return typedColumnAdapterColumn{}, nil, nil, fmt.Errorf("%w: sorted grouped-distinct column %q is nullable", ErrColumnQueryPlanUnsupported, columnName)
 	}
-	if column.Field.ValueType != ColumnStoreValueString || column.Definition.Type != typedcolumn.ColumnTypeLowCardinalityCode || column.Definition.Encoding != typedcolumn.EncodingLowCardinalityUint32 {
+	if column.Field.ValueType != ColumnStoreValueString || column.Definition.Type != typedcolumn.ColumnTypeLowCardinalityCode || !isTypedColumnLowCardinalityCodeEncoding(column.Definition.Encoding) {
 		return typedColumnAdapterColumn{}, nil, nil, fmt.Errorf("%w: sorted grouped-distinct column %q is not a dictionary string", ErrColumnQueryPlanUnsupported, columnName)
 	}
 	valuesByCode, err := typedColumnSortedGroupedDistinctDictionaryValuesByCode(column)
@@ -3224,13 +3255,13 @@ func typedColumnPhysicalQueryPreparedAdapterPartWithOptions(prepared *typedColum
 		mode := typedColumnPreparedAdapterDictionaryModeForColumn(opts, adapterColumn.Definition.Name)
 		if mode.ValuesByCode {
 			if preparedColumn.DictionaryValuesByCode != nil {
-				adapterColumn.DictionaryValuesByCode = preparedColumn.DictionaryValuesByCode
+				adapterColumn.setDictionaryValuesByCode(preparedColumn.DictionaryValuesByCode, false)
 			} else if preparedColumn.Dictionaries != nil {
 				valuesByCode, err := typedColumnAdapterDictionaryValuesByCodeFromForward(preparedColumn.Dictionaries, int(adapterColumn.Definition.Cardinality))
 				if err != nil {
 					return nil, err
 				}
-				adapterColumn.DictionaryValuesByCode = valuesByCode
+				adapterColumn.setDictionaryValuesByCode(valuesByCode, false)
 			}
 		}
 		partColumn, err := typedColumnPreparedColumnWithOptionalPayloads(preparedColumn, readRange, !opts.LazyPayloads)
@@ -6378,18 +6409,22 @@ func typedColumnDenseStringCodeColumn(adapterPart *typedColumnAdapterPart, field
 			break
 		}
 	}
-	wantEncoding := typedcolumn.EncodingLowCardinalityUint32
+	adapterEncodingOK := isTypedColumnLowCardinalityCodeEncoding(adapterColumn.Definition.Encoding)
 	if adapterColumn.Field.Nullable {
-		wantEncoding = typedcolumn.EncodingNullableInt64
+		adapterEncodingOK = adapterColumn.Definition.Encoding == typedcolumn.EncodingNullableInt64
 	}
-	if adapterColumn.Definition.Type != typedcolumn.ColumnTypeLowCardinalityCode || adapterColumn.Definition.Encoding != wantEncoding {
+	if adapterColumn.Definition.Type != typedcolumn.ColumnTypeLowCardinalityCode || !adapterEncodingOK {
 		return typedColumnAdapterColumn{}, typedcolumn.ColumnPartColumn{}, 0, fmt.Errorf("%w: dense typed-column %s column %q is not a compatible low-cardinality string", ErrColumnQueryPlanUnsupported, role, column)
 	}
 	partColumn, ok := adapterPart.Part.Columns[adapterColumn.Definition.Name]
 	if !ok {
 		return typedColumnAdapterColumn{}, typedcolumn.ColumnPartColumn{}, 0, fmt.Errorf("collections: dense typed-column %s missing column %q", role, adapterColumn.Definition.Name)
 	}
-	if partColumn.Definition.Type != typedcolumn.ColumnTypeLowCardinalityCode || partColumn.Definition.Encoding != wantEncoding || (!adapterColumn.Field.Nullable && partColumn.Definition.Cardinality == 0) {
+	partEncodingOK := isTypedColumnLowCardinalityCodeEncoding(partColumn.Definition.Encoding)
+	if adapterColumn.Field.Nullable {
+		partEncodingOK = partColumn.Definition.Encoding == typedcolumn.EncodingNullableInt64
+	}
+	if partColumn.Definition.Type != typedcolumn.ColumnTypeLowCardinalityCode || !partEncodingOK || (!adapterColumn.Field.Nullable && partColumn.Definition.Cardinality == 0) {
 		return typedColumnAdapterColumn{}, typedcolumn.ColumnPartColumn{}, 0, fmt.Errorf("%w: dense typed-column %s column %q type=%s encoding=%s cardinality=%d", ErrColumnQueryPlanUnsupported, role, column, partColumn.Definition.Type, partColumn.Definition.Encoding, partColumn.Definition.Cardinality)
 	}
 	if uint64(int(partColumn.Definition.Cardinality)) != uint64(partColumn.Definition.Cardinality) {
@@ -8757,7 +8792,7 @@ func finalizeTypedColumnAdapterStringDictionaries(opts typedColumnAdapterOptions
 			columns[i].ReverseDictionary = reverse
 		}
 		if mode.ValuesByCode {
-			columns[i].DictionaryValuesByCode = sortedValues
+			columns[i].setDictionaryValuesByCode(sortedValues, true)
 		}
 		columns[i].Definition.Cardinality = uint32(len(dict))
 		return nil
@@ -9730,7 +9765,7 @@ func typedColumnAdapterHasStringPredicateColumn(fields []TypedStorageField, colu
 	if err != nil || !ok {
 		return ok, err
 	}
-	if adapterColumn.Field.ValueType != ColumnStoreValueString || adapterColumn.Definition.Type != typedcolumn.ColumnTypeLowCardinalityCode || adapterColumn.Definition.Encoding != typedcolumn.EncodingLowCardinalityUint32 {
+	if adapterColumn.Field.ValueType != ColumnStoreValueString || adapterColumn.Definition.Type != typedcolumn.ColumnTypeLowCardinalityCode || !isTypedColumnLowCardinalityCodeEncoding(adapterColumn.Definition.Encoding) {
 		return false, fmt.Errorf("%w: typed-column string predicate column %q is not encoded as low-cardinality uint32 codes", ErrColumnQueryPlanUnsupported, column)
 	}
 	if err := requireTypedColumnAdapterCapability(adapterColumn, columnsemantics.OpDictionaryEquality, fmt.Sprintf("typed-column string predicate column %q", column)); err != nil {
@@ -10268,7 +10303,7 @@ func typedColumnAdapterPrepareStringPredicateScanPart(fields []TypedStorageField
 	if !ok {
 		return typedColumnStringPredicatePreparedPart{}, fmt.Errorf("collections: typed-column string predicate scan missing column %q", adapterColumn.Definition.Name)
 	}
-	if partColumn.Definition.Type != typedcolumn.ColumnTypeLowCardinalityCode || partColumn.Definition.Encoding != typedcolumn.EncodingLowCardinalityUint32 {
+	if partColumn.Definition.Type != typedcolumn.ColumnTypeLowCardinalityCode || !isTypedColumnLowCardinalityCodeEncoding(partColumn.Definition.Encoding) {
 		return typedColumnStringPredicatePreparedPart{}, fmt.Errorf("%w: typed-column string predicate scan column %q type=%s encoding=%s", ErrColumnQueryPlanUnsupported, column, partColumn.Definition.Type, partColumn.Definition.Encoding)
 	}
 	dict := adapterPart.Dictionary[adapterColumn.Definition.Name]
@@ -10325,7 +10360,7 @@ func scanTypedColumnStringEqualityPredicateCodes(part *typedcolumn.ColumnPart, v
 	if !ok {
 		return false, 0, 0, fmt.Errorf("missing primary id column %q", typedColumnAdapterPrimaryIDColumn)
 	}
-	if valueCol.Definition.Type != typedcolumn.ColumnTypeLowCardinalityCode || valueCol.Definition.Encoding != typedcolumn.EncodingLowCardinalityUint32 {
+	if valueCol.Definition.Type != typedcolumn.ColumnTypeLowCardinalityCode || !isTypedColumnLowCardinalityCodeEncoding(valueCol.Definition.Encoding) {
 		return false, 0, 0, fmt.Errorf("value column %q is not low-cardinality uint32", valueColumn)
 	}
 	if idCol.Definition.Type != typedcolumn.ColumnTypeInt64 {
@@ -11084,7 +11119,7 @@ func typedColumnStringResolvePreparedCodes(column *typedColumnPreparedColumnStat
 	if column == nil {
 		return nil, nil, false, errors.New("collections: typed-column string prepared state missing column")
 	}
-	if column.Column.Definition.Type != typedcolumn.ColumnTypeLowCardinalityCode || column.Column.Definition.Encoding != typedcolumn.EncodingLowCardinalityUint32 {
+	if column.Column.Definition.Type != typedcolumn.ColumnTypeLowCardinalityCode || !isTypedColumnLowCardinalityCodeEncoding(column.Column.Definition.Encoding) {
 		return nil, nil, false, fmt.Errorf("collections: typed-column string prepared column %q type=%s encoding=%s", column.Plan.Definition.Name, column.Column.Definition.Type, column.Column.Definition.Encoding)
 	}
 	if len(values) == 0 {
@@ -11127,7 +11162,7 @@ func scanTypedColumnStringPredicatePartWithVisibility(part *typedcolumn.ColumnPa
 	if !ok {
 		return false, fmt.Errorf("missing primary id column %q", typedColumnAdapterPrimaryIDColumn)
 	}
-	if valueCol.Definition.Type != typedcolumn.ColumnTypeLowCardinalityCode || valueCol.Definition.Encoding != typedcolumn.EncodingLowCardinalityUint32 || idCol.Definition.Type != typedcolumn.ColumnTypeInt64 {
+	if valueCol.Definition.Type != typedcolumn.ColumnTypeLowCardinalityCode || !isTypedColumnLowCardinalityCodeEncoding(valueCol.Definition.Encoding) || idCol.Definition.Type != typedcolumn.ColumnTypeInt64 {
 		return false, fmt.Errorf("value column is not low-cardinality uint32 or primary id column is not int64")
 	}
 	cardinality := valueCol.Definition.Cardinality
@@ -11770,12 +11805,26 @@ func typedColumnAdapterNormalizeZoneOp(op ColumnZoneOp, negated bool) (ColumnZon
 	}
 }
 
+func typedColumnAdapterStringSliceSorted(vals []string) bool {
+	for i := 1; i < len(vals); i++ {
+		if vals[i-1] > vals[i] {
+			return false
+		}
+	}
+	return true
+}
+
 // typedColumnAdapterStringDictLowerBound finds the smallest dictionary code
 // lb in [0, n] whose string value is >= target (using O(log n) binary search on
-// sorted flat/slice dictionaries, or O(n) rank scan on a forward map). exact is
-// true iff lb < n and dict[lb] == target.
+// sorted flat/slice dictionaries, or verified-sorted forward map). Returns
+// ok=false (fail-closed) when dictionary code order is not verified
+// lexicographically non-decreasing (e.g. frequency-ordered EncodingUint32PFOR).
+// exact is true iff lb < n and dict[lb] == target.
 func typedColumnAdapterStringDictLowerBound(col typedColumnAdapterColumn, target string) (lb int, n int, exact bool, ok bool) {
 	if cd := col.cachedProjectedDict; cd != nil && cd.count() > 0 {
+		if !cd.sorted {
+			return 0, 0, false, false
+		}
 		n = cd.count()
 		lo, hi := 0, n
 		for lo < hi {
@@ -11795,6 +11844,9 @@ func typedColumnAdapterStringDictLowerBound(col typedColumnAdapterColumn, target
 		return lo, n, false, true
 	}
 	if n = len(col.DictionaryValuesByCode); n > 0 {
+		if !col.dictValuesSorted() {
+			return 0, 0, false, false
+		}
 		lo, hi := 0, n
 		for lo < hi {
 			mid := int(uint(lo+hi) >> 1)
@@ -11810,21 +11862,31 @@ func typedColumnAdapterStringDictLowerBound(col typedColumnAdapterColumn, target
 		return lo, n, false, true
 	}
 	if n = len(col.Dictionary); n > 0 {
-		// Adapter string dictionaries are strictly bytewise ascending with
-		// dense codes [0, n), so the lower bound equals the count of entries
-		// strictly less than target.
-		if code, exists := col.Dictionary[target]; exists {
-			if code >= 0 && int(code) < n {
-				return int(code), n, true, true
+		byCode := make([]string, n)
+		seen := make([]bool, n)
+		for s, c := range col.Dictionary {
+			if c < 0 || int(c) >= n || seen[c] {
+				return 0, 0, false, false
+			}
+			byCode[c] = s
+			seen[c] = true
+		}
+		if !typedColumnAdapterStringSliceSorted(byCode) {
+			return 0, 0, false, false
+		}
+		lo, hi := 0, n
+		for lo < hi {
+			mid := int(uint(lo+hi) >> 1)
+			if byCode[mid] < target {
+				lo = mid + 1
+			} else {
+				hi = mid
 			}
 		}
-		less := 0
-		for s := range col.Dictionary {
-			if s < target {
-				less++
-			}
+		if lo < n && byCode[lo] == target {
+			return lo, n, true, true
 		}
-		return less, n, false, true
+		return lo, n, false, true
 	}
 	return 0, 0, false, false
 }
@@ -11900,7 +11962,7 @@ func typedColumnAdapterComputeBlockMaskWithTopKInto(
 		if pred.IsString {
 			col, ok := part.columnByName(pred.Column)
 			if !ok || !col.Field.Dictionary ||
-				(col.Definition.Encoding != typedcolumn.EncodingLowCardinalityUint32 &&
+				(!isTypedColumnLowCardinalityCodeEncoding(col.Definition.Encoding) &&
 					col.Definition.Encoding != typedcolumn.EncodingNullableInt64) ||
 				(len(col.Dictionary) == 0 && col.cachedProjectedDict.count() == 0 && len(col.DictionaryValuesByCode) == 0) {
 				continue
@@ -12213,7 +12275,7 @@ func typedColumnAdapterComputeBlockMaskWithTopKInto(
 					if boundStr, boundActive := topKBound.StringCutoff(); boundActive &&
 						col.Field.ValueType == ColumnStoreValueString &&
 						col.Field.Dictionary &&
-						(col.Definition.Encoding == typedcolumn.EncodingLowCardinalityUint32 ||
+						(isTypedColumnLowCardinalityCodeEncoding(col.Definition.Encoding) ||
 							col.Definition.Encoding == typedcolumn.EncodingNullableInt64) {
 						lb, _, exact, hasDict := typedColumnAdapterStringDictLowerBound(col, boundStr)
 						if (hasDict || (col.Field.Nullable && topKNullsLast)) && ensureMask() {
@@ -12623,7 +12685,7 @@ func typedColumnAdapterDecodeProjectedBatchWithMaskOptionsAndSkip(
 				batchNames = append(batchNames, col.Definition.Name)
 			}
 		case ColumnStoreValueString:
-			if field.Dictionary && col.Definition.Encoding == typedcolumn.EncodingLowCardinalityUint32 {
+			if field.Dictionary && isTypedColumnLowCardinalityCodeEncoding(col.Definition.Encoding) {
 				batchNames = append(batchNames, col.Definition.Name)
 			}
 		}
@@ -12809,7 +12871,7 @@ func typedColumnAdapterDecodeProjectedBatchWithMaskOptionsAndSkip(
 				continue
 
 			case ColumnStoreValueString:
-				if field.Dictionary && col.Definition.Encoding == typedcolumn.EncodingLowCardinalityUint32 {
+				if field.Dictionary && isTypedColumnLowCardinalityCodeEncoding(col.Definition.Encoding) {
 					if dict, dictBytes, dictArena, dictOffsets, dictAllASCII, dictValidUTF8, dictImmutable, dictSorted, dictRuneLens, dictHashes, haveDict := populateProjectedDictSlicesWithOptions(col, prev, skipStringDict, skipDictBytes, populateDictRuneLens, populateDictHashes); haveDict {
 						dst.Dict = dict
 						dst.DictBytes = dictBytes
@@ -13359,7 +13421,7 @@ func typedColumnAdapterCanPruneBlocksForProjectedScanWithSkip(
 					supported = col.Definition.Type == typedcolumn.ColumnTypeInt64 ||
 						(allowNullableCached && col.Definition.Type == typedcolumn.ColumnTypeFloat32 && col.Definition.Encoding == typedcolumn.EncodingRawFloat32)
 				case ColumnStoreValueString:
-					supported = field.Dictionary && col.Definition.Encoding == typedcolumn.EncodingLowCardinalityUint32
+					supported = field.Dictionary && isTypedColumnLowCardinalityCodeEncoding(col.Definition.Encoding)
 				}
 			}
 			if !supported {
@@ -14093,7 +14155,7 @@ func typedColumnAdapterCanCacheColumnGranules(
 			return col.Definition.Type == typedcolumn.ColumnTypeInt64 ||
 				(col.Definition.Type == typedcolumn.ColumnTypeFloat32 && col.Definition.Encoding == typedcolumn.EncodingRawFloat32)
 		case ColumnStoreValueString:
-			return field.Dictionary && col.Definition.Encoding == typedcolumn.EncodingLowCardinalityUint32
+			return field.Dictionary && isTypedColumnLowCardinalityCodeEncoding(col.Definition.Encoding)
 		}
 		return false
 	}
@@ -16123,12 +16185,44 @@ func typedColumnAdapterInt64Stats(part *typedColumnAdapterPart, columnName strin
 
 func typedColumnAdapterStringDictMinMax(col typedColumnAdapterColumn) (minStr, maxStr string, ok bool) {
 	if cd := col.cachedProjectedDict; cd != nil && cd.count() > 0 {
-		minStr, ok1 := cd.valueAt(0)
-		maxStr, ok2 := cd.valueAt(cd.count() - 1)
-		return minStr, maxStr, ok1 && ok2
+		if cd.sorted {
+			minStr, ok1 := cd.valueAt(0)
+			maxStr, ok2 := cd.valueAt(cd.count() - 1)
+			return minStr, maxStr, ok1 && ok2
+		}
+		n := cd.count()
+		minStr, ok0 := cd.valueAt(0)
+		if !ok0 {
+			return "", "", false
+		}
+		maxStr = minStr
+		for i := 1; i < n; i++ {
+			s, okI := cd.valueAt(i)
+			if !okI {
+				return "", "", false
+			}
+			if s < minStr {
+				minStr = s
+			} else if s > maxStr {
+				maxStr = s
+			}
+		}
+		return minStr, maxStr, true
 	}
 	if n := len(col.DictionaryValuesByCode); n > 0 {
-		return col.DictionaryValuesByCode[0], col.DictionaryValuesByCode[n-1], true
+		if col.dictValuesSorted() {
+			return col.DictionaryValuesByCode[0], col.DictionaryValuesByCode[n-1], true
+		}
+		minStr, maxStr = col.DictionaryValuesByCode[0], col.DictionaryValuesByCode[0]
+		for i := 1; i < n; i++ {
+			s := col.DictionaryValuesByCode[i]
+			if s < minStr {
+				minStr = s
+			} else if s > maxStr {
+				maxStr = s
+			}
+		}
+		return minStr, maxStr, true
 	}
 	if len(col.Dictionary) > 0 {
 		first := true
@@ -16425,13 +16519,13 @@ func typedColumnAdapterSortedDictValueAt(col typedColumnAdapterColumn, code int6
 		return "", false
 	}
 	if cd := col.cachedProjectedDict; cd != nil && cd.count() > 0 {
-		if int(code) >= cd.count() {
+		if !cd.sorted || int(code) >= cd.count() {
 			return "", false
 		}
 		return cd.valueAt(int(code))
 	}
 	if n := len(col.DictionaryValuesByCode); n > 0 {
-		if int(code) >= n {
+		if int(code) >= n || !col.dictValuesSorted() {
 			return "", false
 		}
 		return col.DictionaryValuesByCode[int(code)], true
@@ -16519,7 +16613,7 @@ func typedColumnAdapterComputeBlockAlwaysTrueMask(
 			continue
 		}
 		if !columnMetadataAggSupportsStringStats(col.Field) ||
-			(col.Definition.Encoding != typedcolumn.EncodingLowCardinalityUint32 &&
+			(!isTypedColumnLowCardinalityCodeEncoding(col.Definition.Encoding) &&
 				col.Definition.Encoding != typedcolumn.EncodingNullableInt64) {
 			continue
 		}
@@ -18130,6 +18224,7 @@ func typedColumnPartPointValuesFromRangeReaderWithDictCache(
 		readOffset      int
 		readLength      int
 		isRawFloat32Vec bool
+		skipPayload     bool
 		needsRead       bool
 		payload         []byte
 	}
@@ -18207,8 +18302,11 @@ func typedColumnPartPointValuesFromRangeReaderWithDictCache(
 					g.Encoding == typedcolumn.EncodingDeltaVarint ||
 					g.Encoding == typedcolumn.EncodingDoubleDeltaVarint ||
 					g.Encoding == typedcolumn.EncodingDeltaBitpack ||
+					g.Encoding == typedcolumn.EncodingInt64RLE ||
 					g.Encoding == typedcolumn.EncodingPCO ||
-					g.Encoding == typedcolumn.EncodingLowCardinalityUint32)
+					g.Encoding == typedcolumn.EncodingLowCardinalityUint32 ||
+					(g.Encoding == typedcolumn.EncodingUint32PFOR && g.Min >= 0 && uint64(g.Min) < uint64(partCol.definition.Cardinality)))
+			plan.skipPayload = skipPayload
 			if !skipPayload && blk.payloadLength > 0 {
 				plan.readOffset = blk.payloadOffset
 				plan.readLength = blk.payloadLength
@@ -18359,9 +18457,15 @@ func typedColumnPartPointValuesFromRangeReaderWithDictCache(
 			out[p.colIdx] = scratch.singleScalar[0]
 			continue
 		}
-		encodedVal, err := reader.DecodeInt64At(blockGranule, p.local)
-		if err != nil {
-			return nil, true, fmt.Errorf("collections: typed-column adapter column %q block %d: %w", col.Definition.Name, p.blockIdx, err)
+		var encodedVal int64
+		if p.skipPayload {
+			encodedVal = blockGranule.Min
+		} else {
+			var err error
+			encodedVal, err = reader.DecodeInt64At(blockGranule, p.local)
+			if err != nil {
+				return nil, true, fmt.Errorf("collections: typed-column adapter column %q block %d: %w", col.Definition.Name, p.blockIdx, err)
+			}
 		}
 		if col.Field.ValueType == ColumnStoreValueString {
 			if cachedDict != nil {
@@ -18490,8 +18594,9 @@ func ZoneMapPredicateFromColumnZonePredicates(preds []ColumnZonePredicate) *type
 	return typedcolumn.ZMAnd(children...)
 }
 
-// typedColumnAdapterLookupDictCode finds target in a sorted flat or slice
-// dictionary via O(log N) binary search with zero allocations.
+// typedColumnAdapterLookupDictCode finds target in a flat or slice dictionary
+// (using O(log N) binary search when sorted, or linear scan when unsorted such
+// as frequency-ordered EncodingUint32PFOR).
 func typedColumnAdapterLookupDictCode(col typedColumnAdapterColumn, target string) (int64, bool) {
 	if len(col.Dictionary) > 0 {
 		code, ok := col.Dictionary[target]
@@ -18499,6 +18604,14 @@ func typedColumnAdapterLookupDictCode(col typedColumnAdapterColumn, target strin
 	}
 	if cd := col.cachedProjectedDict; cd != nil && cd.count() > 0 {
 		n := cd.count()
+		if !cd.sorted {
+			for i := 0; i < n; i++ {
+				if s, ok := cd.valueAt(i); ok && s == target {
+					return int64(i), true
+				}
+			}
+			return 0, false
+		}
 		lo, hi := 0, n
 		for lo < hi {
 			mid := int(uint(lo+hi) >> 1)
@@ -18517,6 +18630,14 @@ func typedColumnAdapterLookupDictCode(col typedColumnAdapterColumn, target strin
 		return 0, false
 	}
 	if n := len(col.DictionaryValuesByCode); n > 0 {
+		if !col.dictValuesSorted() {
+			for i, s := range col.DictionaryValuesByCode {
+				if s == target {
+					return int64(i), true
+				}
+			}
+			return 0, false
+		}
 		lo, hi := 0, n
 		for lo < hi {
 			mid := int(uint(lo+hi) >> 1)

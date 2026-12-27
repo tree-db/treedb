@@ -36,28 +36,36 @@ func TestW15_NativePublicCommandWALCompletionPoolReuseAndSafety(t *testing.T) {
 		}
 	}
 
-	// 1. Double-ReleaseNativeCommandWAL safety for both ordinary durable and bulk waiter.
-	for _, bytes := range []int{128, 0} {
-		c, err := database.PrepareNativeCommandWAL(bytes, true)
-		if err != nil {
-			t.Fatalf("PrepareNativeCommandWAL(%d, true): %v", bytes, err)
-		}
-		wantBulk := int64(0)
-		if bytes == 0 {
-			wantBulk = 1
-		}
-		if got := database.commandWALGroupCommit.durableIntents.Load(); got != 1 {
-			t.Fatalf("bytes=%d: durableIntents=%d want 1", bytes, got)
-		}
-		if got := database.commandWALGroupCommit.bulkDurableIntents.Load(); got != wantBulk {
-			t.Fatalf("bytes=%d: bulkDurableIntents=%d want %d", bytes, got, wantBulk)
-		}
-		c.ReleaseNativeCommandWAL()
-		c.ReleaseNativeCommandWAL() // idempotent double-release guard
-		assertZeroIntents("after double ReleaseNativeCommandWAL")
+	// 1. Bulk-waiter handles (bytes == 0, durable == true, used by
+	// AnnounceNativeDurableWaiter) stay unpooled and permanently terminal across
+	// repeated Release and subsequent checkout reuse.
+	cBulk, err := database.PrepareNativeCommandWAL(0, true)
+	if err != nil {
+		t.Fatalf("PrepareNativeCommandWAL(0, true): %v", err)
 	}
+	if got := database.commandWALGroupCommit.durableIntents.Load(); got != 1 {
+		t.Fatalf("bulk: durableIntents=%d want 1", got)
+	}
+	if got := database.commandWALGroupCommit.bulkDurableIntents.Load(); got != 1 {
+		t.Fatalf("bulk: bulkDurableIntents=%d want 1", got)
+	}
+	staleRelease := cBulk.ReleaseNativeCommandWAL
+	staleRelease()
+	staleRelease() // idempotent double-release guard on unpooled bulk waiter
+	assertZeroIntents("after double ReleaseNativeCommandWAL (bulk)")
 
-	// 2. CompleteNativeCommandWAL terminal reuse & double-Complete returns ErrClosed.
+	cNext, err := database.PrepareNativeCommandWAL(128, true)
+	if err != nil {
+		t.Fatalf("PrepareNativeCommandWAL(128, true) after bulk: %v", err)
+	}
+	staleRelease() // must NOT affect cNext
+	if got := database.commandWALGroupCommit.durableIntents.Load(); got != 1 {
+		t.Fatalf("stale bulk release withdrew active cNext durableIntents=%d want 1", got)
+	}
+	cNext.ReleaseNativeCommandWAL()
+	assertZeroIntents("after cNext ReleaseNativeCommandWAL")
+
+	// 2. Non-bulk pooled handle completes cleanly once.
 	c, err := database.PrepareNativeCommandWAL(256, true)
 	if err != nil {
 		t.Fatalf("PrepareNativeCommandWAL: %v", err)
@@ -65,10 +73,6 @@ func TestW15_NativePublicCommandWALCompletionPoolReuseAndSafety(t *testing.T) {
 	if _, err := c.CompleteNativeCommandWAL(nil); err != nil {
 		t.Fatalf("CompleteNativeCommandWAL: %v", err)
 	}
-	if _, err := c.CompleteNativeCommandWAL(nil); !errors.Is(err, ErrClosed) {
-		t.Fatalf("second CompleteNativeCommandWAL err=%v want ErrClosed", err)
-	}
-	c.ReleaseNativeCommandWAL() // no-op after CompleteNativeCommandWAL
 	assertZeroIntents("after CompleteNativeCommandWAL")
 
 	// 3. Pre-assignment refusal leaves the completion handle usable & balanced.
@@ -88,7 +92,6 @@ func TestW15_NativePublicCommandWALCompletionPoolReuseAndSafety(t *testing.T) {
 		t.Fatalf("pre-assignment refusal cleared/recycled completion db prematurely")
 	}
 	assertZeroIntents("after pre-assignment refusal withdraw")
-	cPre.ReleaseNativeCommandWAL()
 	cPre.ReleaseNativeCommandWAL()
 	assertZeroIntents("after releasing refused completion")
 

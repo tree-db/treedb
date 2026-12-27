@@ -52,11 +52,14 @@ func (db *DB) CaptureNativeSemanticState(owner *transactionowner.Owner) (*Native
 }
 
 // CapturePooledNativeSemanticState returns a single-owner *NativeSemanticCapture
-// backed by a sync.Pool. Unlike CaptureNativeSemanticState (which remains safe
-// for arbitrary concurrent or post-Close method calls), callers MUST release
-// the returned capture with Release() once and MUST NOT retain or call any
-// method on it after Release() returns. Calling Close() alone safely closes
-// the cut without returning the struct to the pool.
+// backed by a sync.Pool. Unlike CaptureNativeSemanticState (which is not
+// recycled, though callers must still serialize State, Snapshot, and
+// LogicalSequence against Close and refresh and stop using borrowed state once
+// its lifetime ends; only Close, NativeCatalogProjection, and
+// BeginRefreshNativeCut serialize on projectionMu), callers MUST release the
+// returned capture with Release() once and MUST NOT retain or call any method
+// on it after Release() returns. Calling Close() alone safely closes the cut
+// without returning the struct to the pool.
 func (db *DB) CapturePooledNativeSemanticState(owner *transactionowner.Owner) (*NativeSemanticCapture, error) {
 	if db == nil || db.cow == nil || owner == nil || db.cow.txnOwner != owner {
 		return nil, ErrCOWUnsupported

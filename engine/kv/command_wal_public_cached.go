@@ -1964,7 +1964,11 @@ func (tdb *DB) NativeCommandWALCompletionBytes() uint64 {
 
 // PrepareNativeCommandWAL joins the owning public DB's completion policy. The
 // authenticated native publisher calls it while retaining its owner lifetime;
-// callers must release or complete the returned request on every exit.
+// callers must release or complete the returned request exactly once on every
+// exit and must not retain or reuse the handle after ReleaseNativeCommandWAL
+// or CompleteNativeCommandWAL returns. Bulk-waiter handles (durable && bytes == 0,
+// returned as bound release callbacks by AnnounceNativeDurableWaiter) stay
+// unpooled and permanently terminal.
 func (tdb *DB) PrepareNativeCommandWAL(bytes int, durable bool) (db.NativeCommandWALCompletion, error) {
 	if tdb == nil || !tdb.commandWALCached || tdb.backend == nil {
 		return nil, ErrClosed
@@ -1974,8 +1978,13 @@ func (tdb *DB) PrepareNativeCommandWAL(bytes int, durable bool) (db.NativeComman
 	// announcements separately so compressed bulk cohorts (< 64 KiB) activate
 	// bulk peer limits without leaking bulk delays onto 4-63 KiB point writes.
 	bulkWaiter := durable && bytes == 0
-	completion := nativePublicCommandWALCompletionPool.Get().(*nativePublicCommandWALCompletion)
-	*completion = nativePublicCommandWALCompletion{db: tdb, bytes: bytes, durable: durable, announced: durable, announcedBulk: bulkWaiter, pooled: true}
+	var completion *nativePublicCommandWALCompletion
+	if bulkWaiter {
+		completion = &nativePublicCommandWALCompletion{db: tdb, bytes: bytes, durable: durable, announced: durable, announcedBulk: true}
+	} else {
+		completion = nativePublicCommandWALCompletionPool.Get().(*nativePublicCommandWALCompletion)
+		*completion = nativePublicCommandWALCompletion{db: tdb, bytes: bytes, durable: durable, announced: durable, pooled: true}
+	}
 	if durable {
 		// Announce before native producer serialization, without holding a public
 		// gate. The existing coordinator can now distinguish queued producers

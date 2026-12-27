@@ -166,6 +166,7 @@ type Writer struct {
 	dictEncoderKey          dictCodecKey
 	dictFrameEncodeLevel    zstd.EncoderLevel
 	dictFrameEnableEntropy  bool
+	dictDisableFastDecode   bool
 	dictCodec               BlockCodec
 	blockCodec              BlockCodec
 	blockZSTDLevel          zstd.EncoderLevel
@@ -1182,6 +1183,25 @@ func (w *Writer) SetDictFrameEncoderOptions(level zstd.EncoderLevel, enableEntro
 	w.skipDictID = 0
 	w.noBenefit = 0
 	w.skipRemain = 0
+}
+
+// SetDictFastDecode controls zstd.WithDictFastDecode on dictionary encoders.
+// Defaults to true for fast point-read decode; cold StorageDense compaction may
+// set false so ZSTD can emit per-block optimal Huffman/FSE tables for higher
+// compression density.
+func (w *Writer) SetDictFastDecode(enabled bool) {
+	if w == nil {
+		return
+	}
+	disable := !enabled
+	if w.dictDisableFastDecode != disable {
+		w.releaseDictEncoder()
+		w.dictDisableFastDecode = disable
+		w.codecs = nil
+		w.skipDictID = 0
+		w.noBenefit = 0
+		w.skipRemain = 0
+	}
 }
 
 func (w *Writer) releaseDictEncoder() {
@@ -2515,11 +2535,12 @@ func (w *Writer) AppendFrameWithStatsInto(dictID uint64, dict []byte, records []
 
 		level := normalizeDictFrameEncodeLevel(w.dictFrameEncodeLevel)
 		noEntropy := !w.dictFrameEnableEntropy
-		key := dictCodecKey{dictID: dictID, level: level, noEntropy: noEntropy}
+		dictFastDecode := !w.dictDisableFastDecode
+		key := dictCodecKey{dictID: dictID, level: level, noEntropy: noEntropy, dictFastDecode: dictFastDecode}
 
 		codecs := w.codecs
 		if codecs == nil || codecs.key != key {
-			codecs = getDictCodecsWithOpts(dictID, dict, level, noEntropy)
+			codecs = getDictCodecsWithOptions(dictID, dict, level, noEntropy, false, dictFastDecode)
 			if codecs != nil {
 				w.codecs = codecs
 			}

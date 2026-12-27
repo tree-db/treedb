@@ -62,11 +62,12 @@ func (db *DB) effectiveLeafGenerationPackMaxSegmentBytes() int64 {
 }
 
 type leafPackEncodingProfile struct {
-	blockCompression bool
-	codec            valuelog.BlockCodec
-	zstdLevel        compresspolicy.ZSTDLevelHint
-	allowDict        bool
-	forbidZSTD       bool
+	blockCompression      bool
+	codec                 valuelog.BlockCodec
+	zstdLevel             compresspolicy.ZSTDLevelHint
+	allowDict             bool
+	forbidZSTD            bool
+	disableDictFastDecode bool
 }
 
 func leafPackIntentForbidsZSTD(packIntent compresspolicy.Intent) bool {
@@ -193,11 +194,12 @@ func baseLeafPackEncodingProfile(packIntent compresspolicy.Intent, packDec compr
 		dictLegal = leafPackDictCandidateLegal(packIntent, codec, packDec.ZSTDLevel)
 	}
 	base := leafPackEncodingProfile{
-		blockCompression: blockEnabled,
-		codec:            codec,
-		zstdLevel:        packDec.ZSTDLevel,
-		allowDict:        dictLegal && blockEnabled,
-		forbidZSTD:       forbidZSTD,
+		blockCompression:      blockEnabled,
+		codec:                 codec,
+		zstdLevel:             packDec.ZSTDLevel,
+		allowDict:             dictLegal && blockEnabled,
+		forbidZSTD:            forbidZSTD,
+		disableDictFastDecode: effectiveLeafPackGoal(packIntent) == compresspolicy.GoalStorageDense && packIntent.Tier == compresspolicy.TierColdCompact,
 	}
 	// Align GoalAuto/legacy ZSTD base level with PromotionTarget so an
 	// already-ZSTD or unprobed generation matches a PromotionUpgrade generation
@@ -223,11 +225,12 @@ func resolveLeafPackEncodingProfile(base leafPackEncodingProfile, promo compress
 			return base
 		}
 		return leafPackEncodingProfile{
-			blockCompression: true,
-			codec:            promo.TargetCodec,
-			zstdLevel:        promo.TargetZSTDLevel,
-			allowDict:        base.allowDict,
-			forbidZSTD:       base.forbidZSTD,
+			blockCompression:      true,
+			codec:                 promo.TargetCodec,
+			zstdLevel:             promo.TargetZSTDLevel,
+			allowDict:             base.allowDict,
+			forbidZSTD:            base.forbidZSTD,
+			disableDictFastDecode: base.disableDictFastDecode,
 		}
 	case compresspolicy.PromotionKeepMinLZ:
 		return leafPackEncodingProfile{
@@ -237,8 +240,9 @@ func resolveLeafPackEncodingProfile(base leafPackEncodingProfile, promo compress
 			// Keep base.allowDict: KeepMinLZ only rejects no-dict ZSTD vs MinLZ;
 			// an admitted (or legacy pinned) outer_leaf dictionary is already
 			// holdout-checked against BestNoDictBytes = min(MinLZ, ZSTD).
-			allowDict:  base.allowDict,
-			forbidZSTD: base.forbidZSTD,
+			allowDict:             base.allowDict,
+			forbidZSTD:            base.forbidZSTD,
+			disableDictFastDecode: base.disableDictFastDecode,
 		}
 	case compresspolicy.PromotionEmitRaw:
 		return leafPackEncodingProfile{
@@ -1342,6 +1346,7 @@ func (db *DB) leafGenerationPackLocked(ctx context.Context, opts LeafGenerationP
 		writer.leafBlockCodec = leafBlockCodec
 		writer.blockZSTDLevel = blockZSTDLevel
 		writer.leafBlockZSTDLevel = blockZSTDLevel
+		writer.leafDictDisableFastDecode = defaultLeafProfile.disableDictFastDecode
 		if effectiveLeafPackGoal(packIntent) == compresspolicy.GoalReadLatency || isLeafPackFastAutoIntent(packIntent) || opts.LeafFrameK <= 0 {
 			writer.blockBatchMaxKLimit = packDec.MaxFrameK
 			writer.blockBatchMaxRawCap = packDec.TargetFrameBytes

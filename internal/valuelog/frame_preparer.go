@@ -32,6 +32,7 @@ type FramePreparer struct {
 	dictFrameEncodeLevel   zstd.EncoderLevel
 	dictFrameEnableEntropy bool
 	dictCompactEncoder     bool
+	dictDisableFastDecode  bool
 	dictCodec              BlockCodec
 	blockCodec             BlockCodec
 	blockZSTDLevel         zstd.EncoderLevel
@@ -74,6 +75,7 @@ func (p *FramePreparer) ResetForReuse() {
 	p.dictFrameEncodeLevel = zstd.SpeedFastest
 	p.dictFrameEnableEntropy = false
 	p.dictCompactEncoder = false
+	p.dictDisableFastDecode = false
 	p.dictCodec = BlockCodecNone
 	p.blockCodec = BlockCodecSnappy
 	p.blockZSTDLevel = zstd.SpeedFastest
@@ -96,7 +98,30 @@ func (p *FramePreparer) SetDictCompactEncoder(enabled bool) {
 	if p == nil {
 		return
 	}
-	p.dictCompactEncoder = enabled
+	if p.dictCompactEncoder != enabled {
+		p.releaseDictEncoder()
+		p.dictCompactEncoder = enabled
+		p.codecs = nil
+	}
+}
+
+// SetDictFastDecode controls zstd.WithDictFastDecode on dictionary encoders.
+// Defaults to true for fast point-read decode; cold StorageDense compaction may
+// set false so ZSTD can emit per-block optimal Huffman/FSE tables for higher
+// compression density.
+func (p *FramePreparer) SetDictFastDecode(enabled bool) {
+	if p == nil {
+		return
+	}
+	disable := !enabled
+	if p.dictDisableFastDecode != disable {
+		p.releaseDictEncoder()
+		p.dictDisableFastDecode = disable
+		p.codecs = nil
+		p.skipDictID = 0
+		p.noBenefit = 0
+		p.skipRemain = 0
+	}
 }
 
 // SetEmitLeafValuePtrSummary enables emitting the uncompressed ValuePtr
@@ -435,11 +460,12 @@ func (p *FramePreparer) PrepareFrameInto(dst []byte, dictID uint64, dict []byte,
 
 		level := normalizeDictFrameEncodeLevel(p.dictFrameEncodeLevel)
 		noEntropy := !p.dictFrameEnableEntropy
-		key := dictCodecKey{dictID: dictID, level: level, noEntropy: noEntropy, compactWindow: p.dictCompactEncoder}
+		dictFastDecode := !p.dictDisableFastDecode
+		key := dictCodecKey{dictID: dictID, level: level, noEntropy: noEntropy, compactWindow: p.dictCompactEncoder, dictFastDecode: dictFastDecode}
 
 		codecs := p.codecs
 		if codecs == nil || codecs.key != key {
-			codecs = getDictCodecsWithProfile(dictID, dict, level, noEntropy, p.dictCompactEncoder)
+			codecs = getDictCodecsWithOptions(dictID, dict, level, noEntropy, p.dictCompactEncoder, dictFastDecode)
 			if codecs != nil {
 				p.codecs = codecs
 			}

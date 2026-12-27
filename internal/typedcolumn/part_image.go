@@ -2292,6 +2292,51 @@ type indexedDictColScratch struct {
 	fsstEncScratch  []byte
 }
 
+const indexedDictColScratchPoolMax = 16
+
+var indexedDictColScratchPool struct {
+	mu   sync.Mutex
+	free []*indexedDictColScratch
+}
+
+func acquireIndexedDictColScratch() *indexedDictColScratch {
+	indexedDictColScratchPool.mu.Lock()
+	if n := len(indexedDictColScratchPool.free); n > 0 {
+		s := indexedDictColScratchPool.free[n-1]
+		indexedDictColScratchPool.free[n-1] = nil
+		indexedDictColScratchPool.free = indexedDictColScratchPool.free[:n-1]
+		indexedDictColScratchPool.mu.Unlock()
+		return s
+	}
+	indexedDictColScratchPool.mu.Unlock()
+	return &indexedDictColScratch{}
+}
+
+func trimPooledDictScratchSlice(buf []byte) []byte {
+	if cap(buf) > autoCodecMaxPooledScratchBytes {
+		return nil
+	}
+	return buf[:0]
+}
+
+func releaseIndexedDictColScratch(s *indexedDictColScratch) {
+	if s == nil {
+		return
+	}
+	s.rawScratch = trimPooledDictScratchSlice(s.rawScratch)
+	s.frontScratch = trimPooledDictScratchSlice(s.frontScratch)
+	s.fsstScratch = trimPooledDictScratchSlice(s.fsstScratch)
+	s.encScratch = trimPooledDictScratchSlice(s.encScratch)
+	s.frontEncScratch = trimPooledDictScratchSlice(s.frontEncScratch)
+	s.fsstEncScratch = trimPooledDictScratchSlice(s.fsstEncScratch)
+
+	indexedDictColScratchPool.mu.Lock()
+	if len(indexedDictColScratchPool.free) < indexedDictColScratchPoolMax {
+		indexedDictColScratchPool.free = append(indexedDictColScratchPool.free, s)
+	}
+	indexedDictColScratchPool.mu.Unlock()
+}
+
 type encodedIndexedDictResult struct {
 	entryCount uint32
 	flags      uint16
@@ -2553,9 +2598,10 @@ func (b *columnPartImageBuilder) encodePreparedDictionaryIndexed(section ColumnP
 		for w := 0; w < workers; w++ {
 			go func() {
 				defer wg.Done()
-				var scratch indexedDictColScratch
+				scratch := acquireIndexedDictColScratch()
+				defer releaseIndexedDictColScratch(scratch)
 				for idx := range colCh {
-					results[idx], errs[idx] = b.encodeOneIndexedDictionaryColumn(section.Name, prepared.columns[idx], compression, useAuto, true, &scratch)
+					results[idx], errs[idx] = b.encodeOneIndexedDictionaryColumn(section.Name, prepared.columns[idx], compression, useAuto, true, scratch)
 				}
 			}()
 		}
@@ -2585,9 +2631,10 @@ func (b *columnPartImageBuilder) encodePreparedDictionaryIndexed(section ColumnP
 			}
 		}
 	} else {
-		var scratch indexedDictColScratch
+		scratch := acquireIndexedDictColScratch()
+		defer releaseIndexedDictColScratch(scratch)
 		for i, col := range prepared.columns {
-			res, err := b.encodeOneIndexedDictionaryColumn(section.Name, col, compression, useAuto, false, &scratch)
+			res, err := b.encodeOneIndexedDictionaryColumn(section.Name, col, compression, useAuto, false, scratch)
 			if err != nil {
 				return columnPartImageSectionData{}, err
 			}

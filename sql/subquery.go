@@ -364,6 +364,125 @@ func putPooledValuesSlab(h *pooledValuesSlab) {
 	valuesSlabPools[idx].Put(h)
 }
 
+// Bounded power-of-two size-classed sync.Pool for transient [][]query.Value row
+// slices (16 .. 4096 rows) owned by non-escaping memTables (e.g. multi-DML PK
+// point-load and joined tables). Returned slices are cleared across their full
+// capacity before Put so GC never retains dead row slices.
+const (
+	minPooledMemTableRowsShift = 4                               // 16 rows
+	maxPooledMemTableRowsShift = 12                              // 4096 rows
+	maxPooledMemTableRowsCap   = 1 << maxPooledMemTableRowsShift // 4096 rows
+	memTableRowsPoolCount      = maxPooledMemTableRowsShift - minPooledMemTableRowsShift + 1
+)
+
+var memTableRowsPools [memTableRowsPoolCount]sync.Pool
+
+func memTableRowsPoolClass(n int) (classIdx int, classCap int, ok bool) {
+	if n <= 0 || n > maxPooledMemTableRowsCap {
+		return 0, 0, false
+	}
+	if n <= (1 << minPooledMemTableRowsShift) {
+		return 0, 1 << minPooledMemTableRowsShift, true
+	}
+	shift := bits.Len(uint(n - 1))
+	return shift - minPooledMemTableRowsShift, 1 << shift, true
+}
+
+func getPooledMemTableRows(n int) ([][]query.Value, *[][]query.Value) {
+	if n <= 0 {
+		return nil, nil
+	}
+	classIdx, classCap, ok := memTableRowsPoolClass(n)
+	if !ok {
+		return make([][]query.Value, 0, n), nil
+	}
+	if v := memTableRowsPools[classIdx].Get(); v != nil {
+		if h, valid := v.(*[][]query.Value); valid && cap(*h) == classCap {
+			*h = (*h)[:0]
+			return *h, h
+		}
+	}
+	s := make([][]query.Value, 0, classCap)
+	h := &s
+	return s, h
+}
+
+func putPooledMemTableRows(h *[][]query.Value) {
+	if h == nil || cap(*h) == 0 {
+		return
+	}
+	c := cap(*h)
+	classIdx, classCap, ok := memTableRowsPoolClass(c)
+	if !ok || c != classCap {
+		return
+	}
+	full := (*h)[:classCap:classCap]
+	clear(full)
+	*h = full[:0]
+	memTableRowsPools[classIdx].Put(h)
+}
+
+// Bounded size-classed sync.Pool for 4 KiB / 16 KiB / 64 KiB byte chunks used
+// to pack copied IDs and scalar byte/string values in non-escaping multi-DML
+// point loads. Lifetime is managed explicitly via releaseOwnedIDChunks() /
+// multiDMLJoinResult.releaseIDChunks() (NEVER inside releaseOwnedSlab()).
+const (
+	idChunkPoolClass4K  = 4 << 10  // 4 KiB
+	idChunkPoolClass16K = 16 << 10 // 16 KiB
+	idChunkPoolClass64K = 64 << 10 // 64 KiB
+)
+
+var idChunkPools [3]sync.Pool
+
+func idChunkPoolClass(n int) (classIdx int, classCap int, ok bool) {
+	switch {
+	case n <= 0 || n > idChunkPoolClass64K:
+		return 0, 0, false
+	case n <= idChunkPoolClass4K:
+		return 0, idChunkPoolClass4K, true
+	case n <= idChunkPoolClass16K:
+		return 1, idChunkPoolClass16K, true
+	default:
+		return 2, idChunkPoolClass64K, true
+	}
+}
+
+func getPooledIDChunk(chunkCap int) ([]byte, *[]byte) {
+	classIdx, classCap, ok := idChunkPoolClass(chunkCap)
+	if !ok {
+		return make([]byte, 0, chunkCap), nil
+	}
+	if v := idChunkPools[classIdx].Get(); v != nil {
+		if h, valid := v.(*[]byte); valid && cap(*h) == classCap {
+			*h = (*h)[:0]
+			return *h, h
+		}
+	}
+	b := make([]byte, 0, classCap)
+	h := &b
+	return b, h
+}
+
+func putPooledIDChunk(h *[]byte) {
+	if h == nil || cap(*h) == 0 {
+		return
+	}
+	c := cap(*h)
+	classIdx, classCap, ok := idChunkPoolClass(c)
+	if !ok || c != classCap {
+		return
+	}
+	*h = (*h)[:0]
+	idChunkPools[classIdx].Put(h)
+}
+
+func putPooledIDChunks(chunks []*[]byte) {
+	for i, h := range chunks {
+		putPooledIDChunk(h)
+		chunks[i] = nil
+	}
+}
+
 // memTable is a bounded in-memory relational table used for CTEs, derived tables,
 // views, subqueries, RIGHT/FULL joins, and window function evaluation.
 type memTable struct {
@@ -384,19 +503,51 @@ type memTable struct {
 	sessionLookup     func(string) (string, bool)
 	rows              [][]query.Value
 	pooledSlab        *pooledValuesSlab // non-nil only when this memTable exclusively owns a pooled []query.Value backing slab
+	pooledRows        *[][]query.Value  // non-nil only when this memTable exclusively owns a pooled [][]query.Value row slice
+	pooledIDChunks    []*[]byte         // non-nil only when this memTable owns pooled id/value byte chunks; NOT released by releaseOwnedSlab()
 }
 
 // releaseOwnedSlab clears and returns this memTable's exclusively owned pooled
-// []query.Value backing slab (if any) and detaches t.rows. Callers MUST invoke
-// this only after all references to t.rows and its row slices are unreachable.
+// []query.Value backing slab and pooled [][]query.Value row slice (if any) and
+// detaches t.rows. Callers MUST invoke this only after all references to t.rows
+// and its row slices are unreachable.
+//
+// NOTE: This method intentionally does NOT release t.pooledIDChunks because
+// callers such as evalMultiDMLJoin release targetTbl's row slab/slice while
+// downstream matchedIDs and copied query.Value.Bytes still reference bytes
+// inside those chunks. Use releaseOwnedIDChunks() explicitly for chunk cleanup.
 func (t *memTable) releaseOwnedSlab() {
-	if t == nil || t.pooledSlab == nil {
+	if t == nil {
 		return
 	}
-	h := t.pooledSlab
-	t.pooledSlab = nil
-	t.rows = nil
-	putPooledValuesSlab(h)
+	hadOwned := false
+	if t.pooledSlab != nil {
+		h := t.pooledSlab
+		t.pooledSlab = nil
+		putPooledValuesSlab(h)
+		hadOwned = true
+	}
+	if t.pooledRows != nil {
+		r := t.pooledRows
+		t.pooledRows = nil
+		putPooledMemTableRows(r)
+		hadOwned = true
+	}
+	if hadOwned {
+		t.rows = nil
+	}
+}
+
+// releaseOwnedIDChunks returns any pooled byte chunks owned by this memTable.
+// Callers MUST invoke this only after all references to bytes copied into these
+// chunks (e.g. matchedIDs and query.Value.Bytes) are unreachable.
+func (t *memTable) releaseOwnedIDChunks() {
+	if t == nil || len(t.pooledIDChunks) == 0 {
+		return
+	}
+	chunks := t.pooledIDChunks
+	t.pooledIDChunks = nil
+	putPooledIDChunks(chunks)
 }
 
 // detachPooledSlabToExact copies t.rows into an exact-size unpooled

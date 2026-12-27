@@ -696,7 +696,7 @@ func (s *ColumnPartScanner) ScanProjectedGranulesInto(dst map[string][]int64, co
 				continue
 			}
 			block := col.Blocks[bi]
-			decoded, err := s.decodeBlock(col.Definition.Type, block.Granule)
+			decoded, err := s.decodeBlock(col.Definition, block.Granule)
 			if err != nil {
 				return ProjectedScanResult{}, true, err
 			}
@@ -827,7 +827,7 @@ func (s *ColumnPartScanner) ValueAt(locator RowLocator, columnName string) (int6
 		if locator.PartRow < block.Descriptor.FirstRow || locator.PartRow >= block.Descriptor.FirstRow+block.Descriptor.RowCount {
 			continue
 		}
-		values, err := s.decodeBlock(column.Definition.Type, block.Granule)
+		values, err := s.decodeBlock(column.Definition, block.Granule)
 		if err != nil {
 			return 0, err
 		}
@@ -853,7 +853,7 @@ func (s *ColumnPartScanner) scanColumnInto(name string, dst []int64) ([]int64, P
 	}
 	diagnostics.GranulesDecoded = granulesDecoded
 	for _, block := range column.Blocks {
-		values, err := s.decodeBlock(column.Definition.Type, block.Granule)
+		values, err := s.decodeBlock(column.Definition, block.Granule)
 		if err != nil {
 			return nil, diagnostics, err
 		}
@@ -900,7 +900,7 @@ func (s *ColumnPartScanner) scanColumnRowsInto(name string, dst []int64, rows []
 		if start == rowIndex {
 			continue
 		}
-		values, err := s.decodeBlock(column.Definition.Type, block.Granule)
+		values, err := s.decodeBlock(column.Definition, block.Granule)
 		if err != nil {
 			return nil, diagnostics, err
 		}
@@ -981,16 +981,16 @@ func countGranulesCoveredByBlocks(blocks []ColumnBlock) (int, error) {
 	return total, nil
 }
 
-func (s *ColumnPartScanner) decodeBlock(columnType ColumnType, g EncodedGranule) ([]int64, error) {
+func (s *ColumnPartScanner) decodeBlock(def ColumnDefinition, g EncodedGranule) ([]int64, error) {
 	if g.Encoding == EncodingNullableInt64 {
 		values, nulls, defaults, err := s.reader.DecodeNullableInt64Into(s.values[:0], s.nulls[:0], s.defaults[:0], g)
 		if err != nil {
 			return nil, err
 		}
 		s.values, s.nulls, s.defaults = values, nulls, defaults
-		return values, validateNullableDecodedCarrierValues(columnType, values)
+		return values, validateNullableDecodedCarrierValues(def.Type, values)
 	}
-	switch columnType {
+	switch def.Type {
 	case ColumnTypeInt64:
 		values, err := s.reader.DecodeInt64Into(s.values[:0], g)
 		if err != nil {
@@ -999,7 +999,7 @@ func (s *ColumnPartScanner) decodeBlock(columnType ColumnType, g EncodedGranule)
 		s.values = values
 		return values, nil
 	case ColumnTypeLowCardinalityCode:
-		codes, err := s.reader.DecodeUint32CodesInto(s.codes[:0], g)
+		codes, err := decodeLowCardinalityBlockCodes(&s.reader, s.codes[:0], def, g)
 		if err != nil {
 			return nil, err
 		}
@@ -1025,14 +1025,89 @@ func (s *ColumnPartScanner) decodeBlock(columnType ColumnType, g EncodedGranule)
 		}
 		return s.scratch, nil
 	case ColumnTypeInt8, ColumnTypeUint8, ColumnTypeInt16, ColumnTypeUint16, ColumnTypeInt32, ColumnTypeUint32:
-		values, err := s.reader.DecodeIntegerAsInt64Into(s.scratch[:0], columnType, g)
+		values, err := s.reader.DecodeIntegerAsInt64Into(s.scratch[:0], def.Type, g)
 		if err != nil {
 			return nil, err
 		}
 		s.scratch = values
 		return values, nil
 	default:
-		return nil, fmt.Errorf("typedcolumn: unsupported column type %s", columnType)
+		return nil, fmt.Errorf("typedcolumn: unsupported column type %s", def.Type)
+	}
+}
+
+func validateLowCardinalityGranuleMinMax(name string, cardinality uint32, g EncodedGranule) error {
+	if !g.HasMinMax {
+		return nil
+	}
+	if g.Min < 0 || g.Max < 0 || g.Min > g.Max || uint64(g.Max) >= uint64(cardinality) {
+		return fmt.Errorf("typedcolumn: low-cardinality column %s granule minmax [%d,%d] outside cardinality %d", name, g.Min, g.Max, cardinality)
+	}
+	return nil
+}
+
+func decodeLowCardinalityBlockCodes(r *GranuleReader, dst []uint32, def ColumnDefinition, g EncodedGranule) ([]uint32, error) {
+	if def.Cardinality == 0 {
+		return r.DecodeUint32CodesInto(dst, g)
+	}
+	if err := validateLowCardinalityGranuleMinMax(def.Name, def.Cardinality, g); err != nil {
+		return nil, err
+	}
+	switch g.Encoding {
+	case EncodingLowCardinalityUint32:
+		raw, err := r.decompressPayload(g)
+		if err != nil {
+			return nil, err
+		}
+		header, err := parseUint32CodesHeader(raw, g.Rows)
+		if err != nil {
+			return nil, err
+		}
+		if header.cardinality > def.Cardinality {
+			return nil, fmt.Errorf("typedcolumn: low-cardinality column %s granule header cardinality %d exceeds column cardinality %d", def.Name, header.cardinality, def.Cardinality)
+		}
+		out := ensureUint32Len(dst, g.Rows)
+		maxCode := unpackUint32Codes(out, header.data, header.width)
+		if maxCode >= header.cardinality || maxCode >= def.Cardinality {
+			for _, code := range out {
+				if code >= header.cardinality {
+					return nil, fmt.Errorf("typedcolumn: code %d outside cardinality %d", code, header.cardinality)
+				}
+				if code >= def.Cardinality {
+					return nil, fmt.Errorf("typedcolumn: low-cardinality column %s code %d outside cardinality %d", def.Name, code, def.Cardinality)
+				}
+			}
+		}
+		return out, nil
+	case EncodingUint32PFOR:
+		raw, err := r.decompressPayload(g)
+		if err != nil {
+			return nil, err
+		}
+		out, headerCardinality, err := DecodeUint32PFORInto(dst, raw, g.Rows)
+		if err != nil {
+			return nil, err
+		}
+		if headerCardinality > def.Cardinality {
+			return nil, fmt.Errorf("typedcolumn: low-cardinality column %s granule header cardinality %d exceeds column cardinality %d", def.Name, headerCardinality, def.Cardinality)
+		}
+		for _, code := range out {
+			if code >= def.Cardinality {
+				return nil, fmt.Errorf("typedcolumn: low-cardinality column %s code %d outside cardinality %d", def.Name, code, def.Cardinality)
+			}
+		}
+		return out, nil
+	default:
+		codes, err := r.DecodeUint32CodesInto(dst, g)
+		if err != nil {
+			return nil, err
+		}
+		for _, code := range codes {
+			if code >= def.Cardinality {
+				return nil, fmt.Errorf("typedcolumn: low-cardinality column %s code %d outside cardinality %d", def.Name, code, def.Cardinality)
+			}
+		}
+		return codes, nil
 	}
 }
 

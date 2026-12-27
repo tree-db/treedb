@@ -612,6 +612,7 @@ func typedColumnProductionEncodingKnown(encoding typedcolumn.Encoding) bool {
 		typedcolumn.EncodingNullableInt64,
 		typedcolumn.EncodingBoolBitpackRLE,
 		typedcolumn.EncodingLowCardinalityUint32,
+		typedcolumn.EncodingUint32PFOR,
 		typedcolumn.EncodingRawFloat32Vector,
 		typedcolumn.EncodingByteSplitFloat32Vector,
 		typedcolumn.EncodingByteSplitFloat16Vector,

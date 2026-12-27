@@ -672,6 +672,8 @@ func physicalColumnLayoutForContract(logicalType string, def ColumnDefinition) c
 		streaming := logicalType == "string"
 		statsPruning := streaming && def.Compression == CompressionNone
 		return columnPartContractLayout{endian: ColumnPartLayoutEndianCodecDefined, streaming: streaming, stats: statsPruning, pruning: statsPruning}
+	case EncodingUint32PFOR:
+		return columnPartContractLayout{endian: ColumnPartLayoutEndianCodecDefined}
 	case EncodingNullableInt64:
 		return columnPartContractLayout{endian: ColumnPartLayoutEndianCodecDefined}
 	default:

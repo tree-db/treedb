@@ -1004,11 +1004,14 @@ func maxDecodedBlockRawBytes(columnType ColumnType, cardinality uint32, fixedWid
 		if encoding == EncodingNullableInt64 {
 			return maxNullableInt64RawBytes(rows, 8)
 		}
-		if encoding != EncodingLowCardinalityUint32 {
+		if encoding != EncodingLowCardinalityUint32 && encoding != EncodingUint32PFOR {
 			return 0, fmt.Errorf("unsupported low-cardinality encoding %d", encoding)
 		}
 		if cardinality == 0 || cardinality > maxCodeCardinality {
 			return 0, fmt.Errorf("invalid low-cardinality cardinality %d", cardinality)
+		}
+		if encoding == EncodingUint32PFOR {
+			return maxUint32PFORRawBytesChecked(rows)
 		}
 		codeBytes, err := checkedMulInt(rows, 4, "low-cardinality code bytes")
 		if err != nil {

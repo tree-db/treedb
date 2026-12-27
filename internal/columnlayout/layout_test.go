@@ -515,3 +515,27 @@ func TestStringListLayoutCapabilitiesAndValidateGranule(t *testing.T) {
 		t.Fatalf("string_list wrong-encoding ValidateGranule err=%v want %s", err, ReasonEncodingPhysicalMismatch)
 	}
 }
+
+func TestCapabilitiesUint32PFORPassesDescriptorValidationAndRejectsDirectView(t *testing.T) {
+	caps := CapabilitiesFor(Descriptor{
+		Logical:     columnsemantics.LogicalString,
+		Physical:    typedcolumn.ColumnTypeLowCardinalityCode,
+		Encoding:    typedcolumn.EncodingUint32PFOR,
+		Compression: typedcolumn.CompressionNone,
+	})
+	if cap := caps.validateDescriptor(OpDictionaryCodeLookup); !cap.Supported() {
+		t.Fatalf("Uint32PFOR validateDescriptor=%+v want supported", cap)
+	}
+	if caps.DirectView.Eligible {
+		t.Fatalf("Uint32PFOR DirectView must not be eligible: %+v", caps.DirectView)
+	}
+	bad := CapabilitiesFor(Descriptor{
+		Logical:     columnsemantics.LogicalInt64,
+		Physical:    typedcolumn.ColumnTypeInt64,
+		Encoding:    typedcolumn.EncodingUint32PFOR,
+		Compression: typedcolumn.CompressionNone,
+	})
+	if cap := bad.validateDescriptor(OpDictionaryCodeLookup); cap.Supported() || cap.Reason != ReasonEncodingPhysicalMismatch {
+		t.Fatalf("wrong physical type validateDescriptor=%+v want %s", cap, ReasonEncodingPhysicalMismatch)
+	}
+}

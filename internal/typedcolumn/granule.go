@@ -101,6 +101,10 @@ const (
 	// EncodingInt64RLE is the v1 pure integer run-length encoding for int64
 	// granules: version (1B) | runCount (uvarint) | values[] (zigzag varint) | lengths[] (uvarint).
 	EncodingInt64RLE
+	// EncodingUint32PFOR is the v1 opt-in chunked Patched Frame-of-Reference
+	// encoding for low-cardinality uint32 dictionary codes:
+	// version (1B) | cardinality (4B LE) | chunks[1024].
+	EncodingUint32PFOR
 )
 
 func (e Encoding) String() string {
@@ -197,6 +201,8 @@ func (e Encoding) String() string {
 		return "row_locator_compact"
 	case EncodingInt64RLE:
 		return "int64_rle"
+	case EncodingUint32PFOR:
+		return "uint32_pfor"
 	default:
 		return fmt.Sprintf("encoding_%d", e)
 	}
@@ -1587,6 +1593,8 @@ func maxGranuleRawPayloadBytes(encoding Encoding, rows int) int {
 		return 2 + rows*binary.MaxVarintLen64
 	case EncodingLowCardinalityUint32:
 		return 1 + binary.MaxVarintLen64 + rows*4
+	case EncodingUint32PFOR:
+		return maxUint32PFORRawBytes(rows)
 	case EncodingRawFloat32:
 		return rows * 4
 	case EncodingRawFloat64:

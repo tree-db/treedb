@@ -494,6 +494,12 @@ func (db *DB) AcquireSnapshot() *Snapshot {
 				putCachingSnapshotBody(pooled)
 				return nil
 			}
+			// When snapshot isolation freezes multiple populated shards (>=1 MiB
+			// total backlog) into an otherwise idle queue, wake flushLoop so
+			// subsequent range scans do not keep merging N overlapping shards.
+			if len(db.queue)-queueStart > 1 && db.queueBacklogBytes.Load() >= 1<<20 {
+				db.requestBackgroundFlush()
+			}
 			if snapshotDebug {
 				db.snapshotRotationsTotal.Add(1)
 				// Every shard is replaced, including empty/unrelated shards.

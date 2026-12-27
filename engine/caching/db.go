@@ -23172,8 +23172,8 @@ func (db *DB) autoCheckpointLoop(interval time.Duration, maxWALBytes int64, idle
 				}
 				armIdle(delay)
 			}
-			if hasCleanup && intervalCh == nil && idleCh == nil {
-				if cleanupRetryCh == nil {
+			if hasCleanup {
+				if cleanupRetryCh == nil && intervalCh == nil && idleCh == nil {
 					armCleanupRetry()
 				}
 			} else {
@@ -23191,15 +23191,21 @@ func (db *DB) autoCheckpointLoop(interval time.Duration, maxWALBytes int64, idle
 		return false
 	}
 
+	ensureDeferredCleanupRetry := func(deferred bool) {
+		if deferred && cleanupRetryCh == nil {
+			armCleanupRetry()
+			db.autoCheckpointTimersArmed.Store(true)
+		}
+	}
+
 	var cowGen cowGenerationPressureLoopState
 	defer cowGen.stop()
 
-	if db.commandWALCleanupPending.Load() {
-		db.runPendingCommandWALCleanup()
-	}
+	cleanupDeferred := db.runPendingCommandWALCleanup()
 	if interval > 0 || db.commandWALCleanupPending.Load() || db.autoCheckpointIdlePending.Load() {
 		_ = syncTimers()
 	}
+	ensureDeferredCleanupRetry(cleanupDeferred)
 	for {
 		if db.cow == nil && cowGen.retryCh == nil && intervalCh == nil && idleCh == nil && cleanupRetryCh == nil {
 			if !syncTimers() {
@@ -23224,19 +23230,18 @@ func (db *DB) autoCheckpointLoop(interval time.Duration, maxWALBytes int64, idle
 		case <-db.closeCh:
 			return
 		case <-db.autoCheckpointWakeCh:
-			if db.commandWALCleanupPending.Load() {
-				db.runPendingCommandWALCleanup()
-			}
+			cleanupDeferred := db.runPendingCommandWALCleanup()
 			_ = syncTimers()
+			ensureDeferredCleanupRetry(cleanupDeferred)
 		case <-cleanupRetryCh:
 			cleanupRetryCh = nil
-			if db.commandWALCleanupPending.Load() {
-				db.runPendingCommandWALCleanup()
-			}
+			cleanupDeferred := db.runPendingCommandWALCleanup()
 			_ = syncTimers()
+			ensureDeferredCleanupRetry(cleanupDeferred)
 		case <-intervalCh:
-			db.maybeAutoCheckpoint(maxWALBytes, autoCheckpointModeInterval)
+			cleanupDeferred := db.maybeAutoCheckpoint(maxWALBytes, autoCheckpointModeInterval)
 			_ = syncTimers()
+			ensureDeferredCleanupRetry(cleanupDeferred)
 		case <-db.nativeGenerationFlushCh:
 			cowGen.onFlushSignal(db)
 			if idleInterval > 0 && !cowGen.blockedAllocation {
@@ -23268,15 +23273,17 @@ func (db *DB) autoCheckpointLoop(interval time.Duration, maxWALBytes int64, idle
 				db.autoCheckpointTimersArmed.Store(true)
 			}
 		case <-db.autoCheckpointOnceCh:
-			db.maybeAutoCheckpoint(maxWALBytes, autoCheckpointModeForce)
+			cleanupDeferred := db.maybeAutoCheckpoint(maxWALBytes, autoCheckpointModeForce)
 			_ = syncTimers()
+			ensureDeferredCleanupRetry(cleanupDeferred)
 		case <-db.autoCheckpointResampleCh:
 			current := db.effectiveWALBytes()
 			db.noteAutoCheckpointWALGrowth(current)
 			_ = syncTimers()
 		case <-db.autoCheckpointWriteCh:
+			cleanupDeferred := false
 			if maxWALBytes > 0 {
-				db.maybeAutoCheckpoint(maxWALBytes, autoCheckpointModeSize)
+				cleanupDeferred = db.maybeAutoCheckpoint(maxWALBytes, autoCheckpointModeSize)
 			}
 			if idleInterval > 0 {
 				armIdle(idleInterval)
@@ -23286,12 +23293,13 @@ func (db *DB) autoCheckpointLoop(interval time.Duration, maxWALBytes int64, idle
 			} else if idleCh != nil {
 				db.autoCheckpointTimersArmed.Store(true)
 			}
+			ensureDeferredCleanupRetry(cleanupDeferred)
 		case <-idleCh:
 			idleCh = nil
 			// Defer idle checkpoints while a checkpoint or any foreground
-			// writer/producer (including stalled COW pressure relief) is active,
+			// writer/producer or active foreground iterator is active,
 			// re-arming the timer so genuine idleness afterward still fires.
-			if db.checkpointing.Load() || db.activeForegroundWrites.Load() > 0 {
+			if db.checkpointing.Load() || db.activeForegroundWrites.Load() > 0 || db.activeForegroundIterators.Load() > 0 {
 				armIdle(idleInterval)
 				db.autoCheckpointTimersArmed.Store(true)
 				continue
@@ -23306,19 +23314,22 @@ func (db *DB) autoCheckpointLoop(interval time.Duration, maxWALBytes int64, idle
 					continue
 				}
 			}
-			db.maybeAutoCheckpoint(maxWALBytes, autoCheckpointModeIdle)
+			cleanupDeferred := db.maybeAutoCheckpoint(maxWALBytes, autoCheckpointModeIdle)
 			_ = syncTimers()
+			ensureDeferredCleanupRetry(cleanupDeferred)
 		}
 	}
 }
 
-func (db *DB) maybeAutoCheckpoint(maxWALBytes int64, mode autoCheckpointMode) {
+func (db *DB) maybeAutoCheckpoint(maxWALBytes int64, mode autoCheckpointMode) (cleanupDeferred bool) {
 	preCleaned := false
 	if db.externalCommandWAL && (mode == autoCheckpointModeIdle || mode == autoCheckpointModeSize) {
 		// Reclaim already-covered WAL segments (e.g. deferred from an explicit
 		// checkpoint) before sampling effective/reclaimable WAL bytes so stale
 		// covered segments do not trigger a redundant automatic checkpoint.
-		db.runPendingCommandWALCleanup()
+		if db.runPendingCommandWALCleanup() {
+			cleanupDeferred = true
+		}
 		preCleaned = true
 	}
 	effectiveBytes := db.effectiveWALBytes()
@@ -23328,9 +23339,11 @@ func (db *DB) maybeAutoCheckpoint(maxWALBytes int64, mode autoCheckpointMode) {
 		// WAL bytes arrived. The next existing worker event gets one retry; never
 		// spin or schedule a separate task for cleanup debt.
 		if !preCleaned {
-			db.runPendingCommandWALCleanup()
+			if db.runPendingCommandWALCleanup() {
+				cleanupDeferred = true
+			}
 		}
-		return
+		return cleanupDeferred
 	}
 	reclaimableBytes := db.reclaimableWALBytes()
 
@@ -23342,7 +23355,7 @@ func (db *DB) maybeAutoCheckpoint(maxWALBytes int64, mode autoCheckpointMode) {
 		if interval := time.Duration(db.autoCheckpointWorkerInterval.Load()); interval > 0 {
 			if dirtySince := db.autoCheckpointDirtySinceUnixNano.Load(); dirtySince > 0 {
 				if age := time.Since(time.Unix(0, dirtySince)); age >= 0 && age < interval {
-					return
+					return cleanupDeferred
 				}
 			}
 		}
@@ -23352,11 +23365,11 @@ func (db *DB) maybeAutoCheckpoint(maxWALBytes int64, mode autoCheckpointMode) {
 	// produce tiny write bursts.
 	if mode == autoCheckpointModeIdle {
 		if effectiveBytes < db.minIdleCheckpointWALBytes() {
-			return
+			return cleanupDeferred
 		}
 		last := db.autoCheckpointLastUnixNano.Load()
 		if last > 0 && time.Since(time.Unix(0, last)) < autoCheckpointMinIdleInterval {
-			return
+			return cleanupDeferred
 		}
 	}
 
@@ -23365,18 +23378,18 @@ func (db *DB) maybeAutoCheckpoint(maxWALBytes int64, mode autoCheckpointMode) {
 		// proceed
 	case autoCheckpointModeSize:
 		if maxWALBytes <= 0 || reclaimableBytes < maxWALBytes {
-			return
+			return cleanupDeferred
 		}
 		// Avoid repeatedly checkpointing when WAL bytes cannot be reduced (e.g.
 		// value-log segments retained for pointers). Rearm once reclaimable bytes
 		// drop below maxWALBytes/2; every successful size pass also re-arms so a
 		// later threshold crossing can trigger another pass.
 		if !db.autoCheckpointSizeArmed.CompareAndSwap(true, false) {
-			return
+			return cleanupDeferred
 		}
 	default:
 		// Unknown mode: be conservative and do nothing.
-		return
+		return cleanupDeferred
 	}
 
 	before := effectiveBytes
@@ -23387,7 +23400,9 @@ func (db *DB) maybeAutoCheckpoint(maxWALBytes int64, mode autoCheckpointMode) {
 	// writer admission. Consume at most one coalesced cleanup request before
 	// sampling WAL relief and re-arming the size trigger, and join any queued
 	// COW semantic cleanup so retired generations refund memory promptly.
-	db.runPendingCommandWALCleanup()
+	if db.runPendingCommandWALCleanup() {
+		cleanupDeferred = true
+	}
 	if err == nil && db.cow != nil && db.cow.hasPendingSemanticCleanup() {
 		_ = db.joinPendingSemanticCleanupBeforeCheckpoint(context.Background())
 	}
@@ -23408,7 +23423,7 @@ func (db *DB) maybeAutoCheckpoint(maxWALBytes int64, mode autoCheckpointMode) {
 		if mode == autoCheckpointModeSize && maxWALBytes > 0 {
 			db.autoCheckpointSizeArmed.CompareAndSwap(false, true)
 		}
-		return
+		return cleanupDeferred
 	}
 	if mode == autoCheckpointModeSize && maxWALBytes > 0 {
 		db.autoCheckpointSizeArmed.CompareAndSwap(false, true)
@@ -23429,6 +23444,7 @@ func (db *DB) maybeAutoCheckpoint(maxWALBytes int64, mode autoCheckpointMode) {
 	db.autoCheckpointLastWALReclaimableBefore.Store(beforeReclaimable)
 	db.autoCheckpointLastWALReclaimableAfter.Store(afterReclaimable)
 	db.autoCheckpointLastWALTrimmed.Store(trimmed)
+	return cleanupDeferred
 }
 
 func (db *DB) startVlogGenerationLoop() {
@@ -31851,15 +31867,23 @@ func (db *DB) requestCommandWALCleanup() {
 // by the existing automatic-checkpoint worker after checkpointContext has
 // released flushMu and cache writer admission. A concurrent new request stays
 // latched for a later worker event rather than being cleared by this pass.
-func (db *DB) runPendingCommandWALCleanup() {
-	if db == nil || !db.commandWALCleanupPending.CompareAndSwap(true, false) {
-		return
+// Returns true when pending cleanup was deferred because foreground iterators
+// are active (without consuming the pending bit).
+func (db *DB) runPendingCommandWALCleanup() bool {
+	if db == nil {
+		return false
+	}
+	if db.activeForegroundIterators.Load() > 0 {
+		return db.commandWALCleanupPending.Load()
+	}
+	if !db.commandWALCleanupPending.CompareAndSwap(true, false) {
+		return false
 	}
 	maintainer, ok := db.backend.(backendDeferredCoveredPrefixMaintainer)
 	if !ok {
 		db.commandWALCleanupPending.Store(true)
 		db.commandWALCleanupRetries.Add(1)
-		return
+		return false
 	}
 
 	db.commandWALCleanupActive.Store(true)
@@ -31873,9 +31897,10 @@ func (db *DB) runPendingCommandWALCleanup() {
 		if err != nil {
 			db.reportError(fmt.Errorf("cachingdb: cleanup covered command WAL prefix: %w", err))
 		}
-		return
+		return false
 	}
 	db.commandWALCleanupCompletions.Add(1)
+	return false
 }
 
 func (db *DB) checkpointContext(ctx context.Context, automatic bool) (retErr error) {
@@ -35597,23 +35622,57 @@ func (db *DB) rotateMemtableLockedForIterator(newCapacity int) error {
 	return db.rotateMutableShardsLocked(newCapacity, triggerFlush)
 }
 
+func (db *DB) requestBackgroundFlush() {
+	if db == nil {
+		return
+	}
+	db.flushRequested.Store(true)
+	select {
+	case db.flushCh <- struct{}{}:
+	default:
+	}
+}
+
+func (db *DB) shouldDeferRangeIteratorFlush() bool {
+	if db == nil {
+		return false
+	}
+	threshold := db.mutableFlushThreshold()
+	if threshold <= 0 {
+		return true
+	}
+	return db.queueBacklogBytes.Load() < threshold*2
+}
+
 func (db *DB) rotateMemtableLockedForRangeIterator(newCapacity int) error {
+	return db.rotateMemtableLockedForRangeIteratorDeferred(newCapacity, nil)
+}
+
+func (db *DB) rotateMemtableLockedForRangeIteratorDeferred(newCapacity int, deferFlush *bool) error {
 	// Range iterators must binary-search and merge every overlapping immutable
 	// shard in db.queue. When rotating multiple non-empty hash-sharded mutable
-	// tables into an empty queue, trigger a background flush so subsequent
-	// range scans do not keep merging N overlapping shard memtables.
-	triggerFlush := len(db.queue) > 0
-	if !triggerFlush {
+	// tables into an empty queue, schedule a background flush so subsequent
+	// range scans do not keep merging N overlapping shard memtables. When the
+	// caller supplies deferFlush and backlog is below backpressure, defer the
+	// flush wake until the foreground iterator closes so flushLoop does not
+	// contend with the active scan.
+	wantFlush := len(db.queue) > 0
+	if !wantFlush {
 		nonEmptyShards := 0
 		for i := range db.mutableShards {
 			if mt := db.mutableShards[i].mem; mt != nil && mt.Len() > 0 {
 				nonEmptyShards++
 				if nonEmptyShards > 1 {
-					triggerFlush = true
+					wantFlush = true
 					break
 				}
 			}
 		}
+	}
+	triggerFlush := wantFlush
+	if wantFlush && deferFlush != nil && db.shouldDeferRangeIteratorFlush() {
+		*deferFlush = true
+		triggerFlush = false
 	}
 	return db.rotateMutableShardsLocked(newCapacity, triggerFlush)
 }
@@ -42024,12 +42083,13 @@ func (db *DB) Iterator(start, end []byte) (merging.Iterator, error) {
 			}
 		}
 	}
+	deferRangeFlush := false
 	if rotate {
 		// Rotating is required for snapshot semantics, but allocating a large arena
 		// for the *new* mutable memtable is often wasted (iterator-heavy paths may
 		// not write concurrently). Use a small initial capacity and allow it to grow
 		// if/when writes resume.
-		if err := db.rotateMemtableLockedForRangeIterator(minMemtablePrealloc); err != nil {
+		if err := db.rotateMemtableLockedForRangeIteratorDeferred(minMemtablePrealloc, &deferRangeFlush); err != nil {
 			db.mu.Unlock()
 			return db.foregroundIteratorError(err)
 		}
@@ -42055,15 +42115,22 @@ func (db *DB) Iterator(start, end []byte) (merging.Iterator, error) {
 	if queueLenLocked > 0 {
 		view = db.retainMemtableView()
 		if queueLenLocked > 1 && !db.flushRequested.Load() {
-			db.flushRequested.Store(true)
-			select {
-			case db.flushCh <- struct{}{}:
-			default:
+			if db.shouldDeferRangeIteratorFlush() {
+				deferRangeFlush = true
+			} else {
+				db.requestBackgroundFlush()
 			}
 		}
 	}
 
 	db.mu.Unlock()
+	flushOnReturnErr := func() {
+		if deferRangeFlush {
+			deferRangeFlush = false
+			db.requestBackgroundFlush()
+		}
+	}
+	defer flushOnReturnErr()
 
 	// Backend-only fast path: with an empty immutable queue after rotation there
 	// are no in-memory iterator sources to merge. Avoid memtable view retain/release
@@ -42152,7 +42219,14 @@ func (db *DB) Iterator(start, end []byte) (merging.Iterator, error) {
 			view = nil
 			releaseView = false
 		}
-		return db.wrapForegroundIteratorLeaseWithResources(it, leasedView, heldSources)
+		wrapped := db.wrapForegroundIteratorLeaseWithResources(it, leasedView, heldSources)
+		if deferRangeFlush {
+			if tracked, ok := wrapped.(*foregroundTrackedIterator); ok {
+				tracked.flushOnClose = true
+				deferRangeFlush = false
+			}
+		}
+		return wrapped
 	}
 
 	// Fast path for full scans: if the in-memory key ranges are disjoint from the
@@ -42362,11 +42436,12 @@ func putIteratorSourcesBuf(box *[]merging.IteratorSource) {
 
 type foregroundTrackedIterator struct {
 	merging.Iterator
-	db         *DB
-	view       *memtableView
-	sourcesBox *[]merging.IteratorSource
-	closeOnce  sync.Once
-	closeErr   error
+	db           *DB
+	view         *memtableView
+	sourcesBox   *[]merging.IteratorSource
+	flushOnClose bool
+	closeOnce    sync.Once
+	closeErr     error
 }
 
 // Both interior pointers retain one owner. The existing tracked iterator keeps
@@ -42399,6 +42474,10 @@ func (it *foregroundTrackedIterator) Close() error {
 		}
 		if it.db != nil {
 			it.db.endForegroundRead()
+			if it.flushOnClose {
+				it.flushOnClose = false
+				it.db.requestBackgroundFlush()
+			}
 		}
 	})
 	return it.closeErr
@@ -42658,8 +42737,9 @@ func (db *DB) ReverseIterator(start, end []byte) (merging.Iterator, error) {
 			}
 		}
 	}
+	deferRangeFlush := false
 	if rotate {
-		if err := db.rotateMemtableLockedForRangeIterator(minMemtablePrealloc); err != nil {
+		if err := db.rotateMemtableLockedForRangeIteratorDeferred(minMemtablePrealloc, &deferRangeFlush); err != nil {
 			db.mu.Unlock()
 			return db.foregroundIteratorError(err)
 		}
@@ -42680,15 +42760,22 @@ func (db *DB) ReverseIterator(start, end []byte) (merging.Iterator, error) {
 	if queueLenLocked > 0 {
 		view = db.retainMemtableView()
 		if queueLenLocked > 1 && !db.flushRequested.Load() {
-			db.flushRequested.Store(true)
-			select {
-			case db.flushCh <- struct{}{}:
-			default:
+			if db.shouldDeferRangeIteratorFlush() {
+				deferRangeFlush = true
+			} else {
+				db.requestBackgroundFlush()
 			}
 		}
 	}
 
 	db.mu.Unlock()
+	flushOnReturnErr := func() {
+		if deferRangeFlush {
+			deferRangeFlush = false
+			db.requestBackgroundFlush()
+		}
+	}
+	defer flushOnReturnErr()
 
 	if err := db.ensureBackendRange(); err != nil {
 		return db.foregroundIteratorError(err)
@@ -42775,7 +42862,14 @@ func (db *DB) ReverseIterator(start, end []byte) (merging.Iterator, error) {
 			view = nil
 			releaseView = false
 		}
-		return db.wrapForegroundIteratorLeaseWithResources(it, leasedView, heldSources)
+		wrapped := db.wrapForegroundIteratorLeaseWithResources(it, leasedView, heldSources)
+		if deferRangeFlush {
+			if tracked, ok := wrapped.(*foregroundTrackedIterator); ok {
+				tracked.flushOnClose = true
+				deferRangeFlush = false
+			}
+		}
+		return wrapped
 	}
 
 	sourcesBox := getIteratorSourcesBuf()

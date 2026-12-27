@@ -214,6 +214,7 @@ func transferFixedWALPendingBuf(dst, src *fixedWAL) {
 // partial reserve write or full-sync failure without changing append I/O.
 var fixedWALInitializeWrite = writeFixedAt
 var fixedWALInitializeSync = stableio.SyncFile
+var fixedWALPreallocate = preallocateFixedWAL
 var fixedWALUnacceptedSync = stableio.SyncFile
 var fixedWALRepairWrite = writeFixedAt
 var fixedWALRepairSync = stableio.SyncFile
@@ -471,6 +472,18 @@ func (state *fixedWAL) releaseReaderSlices() {
 	}
 	state.extents = nil
 	state.validatedFrames = nil
+}
+
+func (state *fixedWAL) adoptPrefaultedMmap(ahead *fixedWALAheadReserve) {
+	if state == nil || state.mmap != nil || ahead == nil || ahead.state != state {
+		return
+	}
+	mapped := ahead.takePrefaultedMmap()
+	if int64(len(mapped)) >= state.capacity {
+		state.mmap = mapped
+	} else if len(mapped) > 0 {
+		unmapFixedWAL(mapped)
+	}
 }
 
 func (state *fixedWAL) tryMapWritable(file *os.File) {
@@ -780,6 +793,10 @@ func initializeFixedWALWithParentSync(file **os.File, capacity int64, parent *os
 }
 
 func initializeFixedWALWithParentSyncAndStoreID(file **os.File, capacity int64, parent *os.File, syncParent bool, storeID uint64) (*fixedWAL, error) {
+	return initializeFixedWALWithParentSyncStoreIDAndMode(file, capacity, parent, syncParent, storeID, false)
+}
+
+func initializeFixedWALWithParentSyncStoreIDAndMode(file **os.File, capacity int64, parent *os.File, syncParent bool, storeID uint64, relaxed bool) (*fixedWAL, error) {
 	if !FixedWALCreationSupported() {
 		return nil, rootpublication.ErrNamespacePersistenceUnsupported
 	}
@@ -847,7 +864,12 @@ func initializeFixedWALWithParentSyncAndStoreID(file **os.File, capacity int64, 
 	if err = durabilitycut.EmitStableNamespace(durabilitycut.NamespaceCreate, durabilitycut.ResourceCommandWAL, parent.Name(), "", private.Name(), parent, private, "", privateName); err != nil {
 		return nil, err
 	}
-	state, err := writeInitializedFixedWALCancelableWithStoreID(private, capacity, storeID, nil)
+	var state *fixedWAL
+	if relaxed {
+		state, err = writeFallocatedFixedWALCancelableWithStoreID(private, capacity, storeID, nil)
+	} else {
+		state, err = writeInitializedFixedWALCancelableWithStoreID(private, capacity, storeID, nil)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -967,6 +989,59 @@ func writeInitializedFixedWALCancelableWithStoreID(file *os.File, capacity int64
 		return nil, err
 	}
 	state.tailZeroed = true
+	state.syncedPhysical = fixedWALHeaderSize
+	return state, nil
+}
+
+// writeFallocatedFixedWALCancelableWithStoreID initializes a fresh private
+// fixed-WAL container for relaxed-durability workloads using fallocate(0) +
+// an identity-fenced TDBWAL4 4 KiB header and 4 KiB zero stop-witness (8 KiB
+// total) followed by a full SyncFile. Physical disk blocks are reserved before
+// mmap so MAP_SHARED writes never SIGBUS on ENOSPC, and TDBWAL4 fencing matches
+// recycled fixed-WAL recovery invariants without multi-MiB zero-fill stalls.
+// When fallocate is unsupported or durabilitycut is active, it falls back to
+// writeInitializedFixedWALCancelableWithStoreID.
+func writeFallocatedFixedWALCancelableWithStoreID(file *os.File, capacity int64, storeID uint64, cancelled func() bool) (*fixedWAL, error) {
+	capacity, err := fixedWALCapacity(capacity)
+	if err != nil {
+		return nil, err
+	}
+	if cancelled != nil && cancelled() {
+		return nil, errFixedWALAheadCancelled
+	}
+	if durabilitycut.Enabled() {
+		return writeInitializedFixedWALCancelableWithStoreID(file, capacity, storeID, cancelled)
+	}
+	supported, preErr := fixedWALPreallocate(file, capacity)
+	if preErr != nil {
+		return nil, preErr
+	}
+	if !supported {
+		return writeInitializedFixedWALCancelableWithStoreID(file, capacity, storeID, cancelled)
+	}
+	if cancelled != nil && cancelled() {
+		return nil, errFixedWALAheadCancelled
+	}
+	state := &fixedWAL{storeID: storeID, capacity: capacity, physical: fixedWALHeaderSize, v4: true, tailZeroed: true}
+	if err := fillFixedWALIdentity(&state.identity); err != nil {
+		return nil, err
+	}
+	var buf [2 * fixedWALHeaderSize]byte
+	copy(buf[:8], fixedWALMagicV4[:])
+	copy(buf[8:24], state.identity[:])
+	binary.LittleEndian.PutUint64(buf[24:32], uint64(capacity))
+	binary.LittleEndian.PutUint32(buf[32:36], crc.Checksum(buf[:32]))
+	encodeFixedWALStoreIDHeader(buf[:fixedWALHeaderSize], storeID)
+	writeLen := min(int64(len(buf)), capacity)
+	if err := fixedWALInitializeWrite(file, buf[:writeLen], 0); err != nil {
+		return nil, err
+	}
+	if cancelled != nil && cancelled() {
+		return nil, errFixedWALAheadCancelled
+	}
+	if err := fixedWALInitializeSync(file); err != nil {
+		return nil, err
+	}
 	state.syncedPhysical = fixedWALHeaderSize
 	return state, nil
 }
@@ -1844,7 +1919,7 @@ func (state *fixedWAL) flushExtent(w *Writer, frame []byte, lsn uint64) error {
 			copy(footer, fixedWALEndMagic[:])
 		}
 		binary.LittleEndian.PutUint32(footer[92:96], headerCRC^fixedWALExtentToEndMagicCRCDiff)
-		if state.v4 && end+fixedWALWitnessSize <= state.capacity && int64(len(state.mmap)) >= end+fixedWALWitnessSize {
+		if state.v4 && !state.tailZeroed && end+fixedWALWitnessSize <= state.capacity && int64(len(state.mmap)) >= end+fixedWALWitnessSize {
 			clear(state.mmap[end : end+fixedWALWitnessSize])
 		}
 		storeFixedWALRelaxedFrontier(state.mmap, end)
@@ -1857,7 +1932,7 @@ func (state *fixedWAL) flushExtent(w *Writer, frame []byte, lsn uint64) error {
 		return nil
 	}
 	stopWitnessSize := 0
-	if state.v4 && end+fixedWALWitnessSize <= state.capacity {
+	if state.v4 && !state.tailZeroed && end+fixedWALWitnessSize <= state.capacity {
 		stopWitnessSize = fixedWALWitnessSize
 	}
 	if fixedWALSupportsPwritev && len(frame) >= 4096 {
@@ -2087,7 +2162,7 @@ func (state *fixedWAL) flushExtentDSync(w *Writer, frame []byte, lsn uint64, end
 	}
 	imageSize := int(end - state.physical)
 	stopWitnessSize := 0
-	if state.v4 && end+fixedWALWitnessSize <= state.capacity {
+	if state.v4 && !state.tailZeroed && end+fixedWALWitnessSize <= state.capacity {
 		stopWitnessSize = fixedWALWitnessSize
 	}
 
@@ -2210,12 +2285,13 @@ func (w *Writer) prepareFixedSuccessorAheadWithParentSync(file **os.File, parent
 	needsCapacity := state != nil && state.logical == 0 && !state.fitsEmptyFrame(plan.incoming)
 	if (state == nil && selection.fixed) || needsCapacity {
 		aheadCapacityOK := ahead != nil && ahead.state != nil &&
-			(plan.capacity == ahead.state.capacity || (ahead.state.v4 && ahead.state.capacity >= plan.capacity && ahead.state.capacity <= fixedWALDefaultPhysicalBudget))
+			!(ahead.freshFallocated && !w.fixedRelaxedRotation) &&
+			(plan.capacity == ahead.state.capacity || (!ahead.freshFallocated && ahead.state.v4 && ahead.state.capacity >= plan.capacity && ahead.state.capacity <= fixedWALDefaultPhysicalBudget))
 		if aheadCapacityOK && state == nil && info.Size() == 0 {
 			state, err = publishFixedWALReplacementWithParentSync(file, parent, ahead.file, ahead.name, ahead.state, syncParent)
 		} else {
 			initStart := time.Now()
-			state, err = initializeFixedWALWithParentSyncAndStoreID(file, plan.capacity, parent, syncParent, w.storeID)
+			state, err = initializeFixedWALWithParentSyncStoreIDAndMode(file, plan.capacity, parent, syncParent, w.storeID, w.fixedRelaxedRotation)
 			w.fixedRotation.observeSyncReserve(plan.capacity, time.Since(initStart))
 		}
 		if err != nil {

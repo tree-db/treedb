@@ -1188,6 +1188,7 @@ func (w *Writer) rotateToWithSyncObservedAhead(path string, syncCurrent bool, ro
 	w.f = file
 	w.fixed = state
 	if w.fixed != nil {
+		w.fixed.adoptPrefaultedMmap(preparedAhead)
 		w.fixed.tryMapWritable(w.f)
 		if w.fixed.relaxedFrontier != 0 && w.fixed.relaxedFrontier != w.fixed.physical && len(w.fixed.mmap) >= fixedWALHeaderSize {
 			storeFixedWALRelaxedFrontier(w.fixed.mmap, w.fixed.physical)
@@ -1947,7 +1948,7 @@ func (w *Writer) tryAppendFixedCommandV2DirectMmap(plan commandFrameV2Encoding) 
 		copy(footer, fixedWALEndMagic[:])
 	}
 	binary.LittleEndian.PutUint32(footer[92:96], headerCRC^fixedWALExtentToEndMagicCRCDiff)
-	if state.v4 && end+fixedWALWitnessSize <= state.capacity && int64(len(state.mmap)) >= end+fixedWALWitnessSize {
+	if state.v4 && !state.tailZeroed && end+fixedWALWitnessSize <= state.capacity && int64(len(state.mmap)) >= end+fixedWALWitnessSize {
 		clear(state.mmap[end : end+fixedWALWitnessSize])
 	}
 
@@ -2119,7 +2120,7 @@ func (w *Writer) tryAppendFixedRawKVPointCommandV2DirectMmap(class CommandDurabi
 		copy(footer, fixedWALEndMagic[:])
 	}
 	binary.LittleEndian.PutUint32(footer[92:96], headerCRC^fixedWALExtentToEndMagicCRCDiff)
-	if state.v4 && end+fixedWALWitnessSize <= state.capacity && int64(len(state.mmap)) >= end+fixedWALWitnessSize {
+	if state.v4 && !state.tailZeroed && end+fixedWALWitnessSize <= state.capacity && int64(len(state.mmap)) >= end+fixedWALWitnessSize {
 		clear(state.mmap[end : end+fixedWALWitnessSize])
 	}
 

@@ -398,10 +398,11 @@ func TestCOWPressureMaterializationRelaxedCrashReopen(t *testing.T) {
 				t.Fatalf("ReadFile(%s): %v", activeWAL, err)
 			}
 			fixedWALMagic := []byte{'T', 'D', 'B', 'W', 'A', 'L', 3, 0}
+			fixedWALMagicV4 := []byte{'T', 'D', 'B', 'W', 'A', 'L', 4, 0}
 			fixedWALExtentMagic := []byte{'T', 'D', 'B', 'E', 'X', 'T', 3, 0}
 			fixedWALEndMagic := []byte{'T', 'D', 'B', 'E', 'N', 'D', 3, 0}
 			const fixedWALWitnessSize = 96
-			if bytes.HasPrefix(image, fixedWALMagic) {
+			if bytes.HasPrefix(image, fixedWALMagic) || bytes.HasPrefix(image, fixedWALMagicV4) {
 				// Preallocated fixed-size WAL container: match fixed_wal.go's
 				// interrupted relaxed extent signature (corrupted payload +
 				// all-zero 96-byte extent footer).

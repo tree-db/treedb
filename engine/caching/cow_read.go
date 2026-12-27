@@ -139,6 +139,7 @@ func (s *Snapshot) cowSeekGEMergeAdmitted(start, end []byte) (key, value []byte,
 
 type cowOwnedIterator struct {
 	merging.Iterator
+	db       *DB
 	snapshot *Snapshot
 	lease    *memtable.COWExternalLease
 	once     sync.Once
@@ -150,18 +151,21 @@ func (db *DB) cowIterator(start, end []byte, reverse bool) (merging.Iterator, er
 	if err != nil {
 		return nil, err
 	}
+	db.beginForegroundRead()
 	s, err := db.acquireCOWSnapshotWithError()
 	if err != nil {
+		db.endForegroundRead()
 		lease.Close()
 		return nil, err
 	}
 	it, err := s.bindNewIterator(func() (merging.Iterator, error) { return s.buildIteratorLocked(start, end, reverse) })
 	if err != nil {
 		err = joinCOWCleanupError(err, s.Close())
+		db.endForegroundRead()
 		lease.Close()
 		return nil, err
 	}
-	return &cowOwnedIterator{Iterator: it, snapshot: s, lease: lease}, nil
+	return &cowOwnedIterator{Iterator: it, db: db, snapshot: s, lease: lease}, nil
 }
 
 func (it *cowOwnedIterator) Close() error {
@@ -171,6 +175,10 @@ func (it *cowOwnedIterator) Close() error {
 		// original basis owns any physical failure; this wrapper detaches its
 		// consumed Snapshot alias before refunding its independent allocation.
 		it.snapshot = nil
+		if it.db != nil {
+			it.db.endForegroundRead()
+			it.db = nil
+		}
 		it.lease.Close()
 		it.lease = nil
 	})

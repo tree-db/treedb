@@ -3279,15 +3279,20 @@ func (s *Set) readUnsafeAppendBatchParallelPreadBounded(ptrs []page.ValuePtr, ds
 		minIdx := origIdx
 		if ptr.Offset >= valueLogRecordCRCPrefixBytes && page.ValuePtrIsGrouped(ptr) {
 			recLen := page.ValuePtrRecordLength(ptr)
+			prevOrig := origIdx
 			for runEnd < len(order) {
 				nextOrig := order[runEnd]
 				nextPtr := ptrs[nextOrig]
 				if nextPtr.FileID != ptr.FileID || nextPtr.Offset != ptr.Offset || !page.ValuePtrIsGrouped(nextPtr) || page.ValuePtrRecordLength(nextPtr) != recLen {
 					break
 				}
+				if maxDecodedBytes > 0 && nextOrig != prevOrig+1 {
+					break
+				}
 				if nextOrig < minIdx {
 					minIdx = nextOrig
 				}
+				prevOrig = nextOrig
 				runEnd++
 			}
 		}
@@ -3542,15 +3547,6 @@ func (s *Set) executeParallelPreadTasks(ptrs []page.ValuePtr, dst [][]byte, orde
 		}
 		t := tasks[i]
 		if t.orderEnd-t.orderStart <= 1 || t.minOrigIdx >= bestErrIdx {
-			continue
-		}
-		if !errors.Is(err, ErrCorrupt) {
-			// Non-corrupt errors (e.g. I/O or transient frame-read failures)
-			// apply to the entire grouped frame at its earliest caller index.
-			if t.minOrigIdx < bestErrIdx {
-				bestErrIdx = t.minOrigIdx
-				bestErr = err
-			}
 			continue
 		}
 		runCount := t.orderEnd - t.orderStart

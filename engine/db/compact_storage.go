@@ -1723,7 +1723,7 @@ func (db *DB) compactStorageIndexVacuumDebtForExecution(ctx context.Context, opt
 	if !debt.IndexVacuumRequired && slotCopies == 2 && db != nil && !db.commandWAL &&
 		owner == nil && !db.nativeSemanticActive.Load() &&
 		runtime.GOOS != "windows" && !db.readOnly {
-		if idx := db.idx.Load(); idx != nil && idx.primary == nil {
+		if hasIdx, hasPrimary := db.currentIndexHasPrimary(); hasIdx && !hasPrimary {
 			singleCopyDebt := db.compactStorageIndexVacuumDebtFromReport(opts, report, 1)
 			if singleCopyDebt.IndexVacuumRequired {
 				if ctx != nil {
@@ -1849,12 +1849,43 @@ func (db *DB) compactStorageDurableSlotsDiverged() bool {
 			s0.MaxEntryRevision != s1.MaxEntryRevision)
 }
 
+func (db *DB) withCurrentIndexGen(fn func(idx *indexGen)) bool {
+	if db == nil {
+		return false
+	}
+	idx := db.acquireIndexWithWrapperBorrow()
+	if idx == nil {
+		return false
+	}
+	defer func() {
+		db.releaseIndexWithDrain(idx, false)
+		metadata, charge, err := idx.releaseWrapperBorrowCompletionV6(nil, nil)
+		if err != nil {
+			db.retainOriginalCleanupError(&idx.closeFailure)
+		}
+		idx = nil
+		if charge != 0 {
+			metadata.RemovePending(charge)
+		}
+	}()
+	if fn != nil {
+		fn(idx)
+	}
+	return true
+}
+
+func (db *DB) currentIndexHasPrimary() (hasIndex bool, hasPrimary bool) {
+	hasIndex = db.withCurrentIndexGen(func(idx *indexGen) {
+		hasPrimary = idx.primary != nil
+	})
+	return hasIndex, hasPrimary
+}
+
 func (db *DB) compactStorageExpectedVacuumSlotCopies() uint64 {
 	if db == nil {
 		return 1
 	}
-	idx := db.idx.Load()
-	if idx != nil && idx.primary != nil {
+	if _, hasPrimary := db.currentIndexHasPrimary(); hasPrimary {
 		return 2
 	}
 	if db.commandWAL {
@@ -1875,11 +1906,13 @@ func (db *DB) compactStorageIndexChunkSlackReclaimable(opts CompactStorageOption
 	if db == nil || db.dir == "" {
 		return false
 	}
-	gen := db.idx.Load()
-	if gen == nil || gen.pager == nil {
-		return false
-	}
-	replacementChunk := vacuumReplacementChunkSize(db.chunkSize, gen)
+	var replacementChunk int64
+	db.withCurrentIndexGen(func(gen *indexGen) {
+		if gen.pager == nil {
+			return
+		}
+		replacementChunk = vacuumReplacementChunkSize(db.chunkSize, gen)
+	})
 	if replacementChunk <= 0 {
 		return false
 	}
@@ -1974,7 +2007,7 @@ func (db *DB) compactStorageVacuumIndexOnlineWithOwner(ctx context.Context, lock
 	// On non-command-WAL profiles with concurrent writers, non-convergence is
 	// non-fatal and falls through safely to standard 2-slot online vacuum.
 	if db != nil && runtime.GOOS != "windows" && !db.readOnly {
-		if idx := db.idx.Load(); idx != nil && idx.primary == nil {
+		if hasIdx, hasPrimary := db.currentIndexHasPrimary(); hasIdx && !hasPrimary {
 			if ctx != nil {
 				if err := ctx.Err(); err != nil {
 					return err

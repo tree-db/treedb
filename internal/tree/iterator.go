@@ -488,6 +488,9 @@ type Iterator struct {
 	prefetchOverflowBorrowed       bool
 	prefetchOverflowIdleBatches    uint8
 	prefetchKeyScratch             []byte
+	prefetchRunCap                 int
+	prefetchObservedValMax         int
+	prefetchRunConsumed            bool
 	prefetchArmed                  bool
 	leafEndBound                   int
 	leafSamePageSteps              int
@@ -650,6 +653,7 @@ func (t *Tree) acquireIterator(start, end []byte, mode IteratorMode, includeTomb
 	it.prefetchValsArenaDirty = 0
 	it.prefetchOverflowBorrowed = false
 	it.prefetchOverflowIdleBatches = 0
+	it.resetPointerPrefetchRamp()
 	it.leafEndBound = -1
 	it.leafSamePageSteps = 0
 	if cap(it.stack) == 0 {
@@ -761,6 +765,7 @@ func (it *Iterator) seekRightMost() {
 	it.releaseTwigMerge()
 	it.resetStack()
 	it.resetPointerPrefetch()
+	it.resetPointerPrefetchRamp()
 	it.prefetchArmed = false
 	it.leafState.resetPage()
 	it.internalChildCursor.Reset()
@@ -835,6 +840,7 @@ func (it *Iterator) seekWithReverseStrict(key []byte, reverseStrictLess bool) {
 	it.releaseTwigMerge()
 	it.resetStack()
 	it.resetPointerPrefetch()
+	it.resetPointerPrefetchRamp()
 	it.prefetchArmed = false
 	it.leafState.resetPage()
 	it.internalChildCursor.Reset()
@@ -1460,6 +1466,9 @@ func (it *Iterator) UnsafeValue() []byte {
 		}
 		it.ptrScratch = val
 		it.currVal = it.ptrScratch
+		if it.prefetchObservedValMax > iteratorMaxArenaSlotCap {
+			it.prefetchObservedValMax = len(it.currVal)
+		}
 		it.valOK = true
 		return it.currVal
 	}
@@ -1471,6 +1480,9 @@ func (it *Iterator) UnsafeValue() []byte {
 			return nil
 		}
 		it.currVal = val
+		if it.prefetchObservedValMax > iteratorMaxArenaSlotCap {
+			it.prefetchObservedValMax = len(it.currVal)
+		}
 		it.valOK = true
 		return it.currVal
 	}
@@ -1483,6 +1495,9 @@ func (it *Iterator) UnsafeValue() []byte {
 		}
 		it.ptrScratch = val
 		it.currVal = it.ptrScratch
+		if it.prefetchObservedValMax > iteratorMaxArenaSlotCap {
+			it.prefetchObservedValMax = len(it.currVal)
+		}
 		it.valOK = true
 		return it.currVal
 	}
@@ -1493,6 +1508,9 @@ func (it *Iterator) UnsafeValue() []byte {
 		return nil
 	}
 	it.currVal = val
+	if it.prefetchObservedValMax > iteratorMaxArenaSlotCap {
+		it.prefetchObservedValMax = len(it.currVal)
+	}
 	it.valOK = true
 	return it.currVal
 }
@@ -1617,6 +1635,7 @@ func (it *Iterator) Close() error {
 	it.prefetchValSlotCap = 0
 	it.prefetchOverflowBorrowed = false
 	it.prefetchOverflowIdleBatches = 0
+	it.resetPointerPrefetchRamp()
 	it.prefetchArmed = false
 	it.leafEndBound = -1
 	it.leafSamePageSteps = 0
@@ -1684,6 +1703,7 @@ func (it *Iterator) Seek(key []byte) {
 					// its path, but discard every prior row/prefetch result just
 					// as root positioning does. loadCurrent enforces end bounds.
 					it.resetPointerPrefetch()
+					it.resetPointerPrefetchRamp()
 					it.prefetchArmed = false
 					it.leafState.resetPage()
 					it.leafEndBound = -1
@@ -1964,6 +1984,43 @@ func (it *Iterator) ensureInlineValueLoaded() bool {
 	return true
 }
 
+func nextPointerPrefetchCap(cur int) int {
+	switch {
+	case cur < iteratorPointerBatchMax:
+		return iteratorPointerBatchMax
+	case cur < 16:
+		return 16
+	default:
+		return iteratorPoolMaxPrefetchCap
+	}
+}
+
+func (it *Iterator) resetPointerPrefetchRamp() {
+	it.prefetchRunCap = 0
+	it.prefetchObservedValMax = 0
+	it.prefetchRunConsumed = false
+}
+
+func (it *Iterator) effectivePointerPrefetchLimit() int {
+	limit := it.prefetchRunCap
+	if limit < iteratorPointerBatchMax {
+		limit = iteratorPointerBatchMax
+	}
+	if limit > iteratorPoolMaxPrefetchCap {
+		limit = iteratorPoolMaxPrefetchCap
+	}
+	if it.prefetchObservedValMax > iteratorMaxArenaSlotCap {
+		maxByBytes := iteratorMaxLiveOverflowBytes / it.prefetchObservedValMax
+		if maxByBytes < 1 {
+			maxByBytes = 1
+		}
+		if limit > maxByBytes {
+			limit = maxByBytes
+		}
+	}
+	return limit
+}
+
 func (it *Iterator) resetPointerPrefetch() {
 	it.prefetchRef = page.ChildRef{}
 	it.prefetchStart = 0
@@ -1995,6 +2052,9 @@ func (it *Iterator) tryUsePrefetchedPointerValue() bool {
 	}
 	if pos < 0 || pos >= it.prefetchLen {
 		return false
+	}
+	if pos > 0 {
+		it.prefetchRunConsumed = true
 	}
 	it.currVal = it.prefetchVals[pos]
 	it.valOK = true
@@ -2041,7 +2101,14 @@ func (it *Iterator) prefetchPointerRun() bool {
 		prefetchNode.SetKeyScratch(it.prefetchKeyScratch)
 	}
 
-	limit := iteratorPointerBatchMax
+	if it.prefetchRunCap == 0 {
+		it.prefetchRunCap = iteratorPointerBatchMax
+	} else if it.prefetchRunConsumed {
+		it.prefetchRunCap = nextPointerPrefetchCap(it.prefetchRunCap)
+	}
+	it.prefetchRunConsumed = false
+	runLimit := it.effectivePointerPrefetchLimit()
+	limit := runLimit
 	var firstPtr page.ValuePtr
 	for idx := top.Index; idx >= 0 && idx < count; idx += step {
 		if len(it.prefetchPtrs) >= limit {
@@ -2086,10 +2153,10 @@ func (it *Iterator) prefetchPointerRun() bool {
 		}
 		if len(it.prefetchPtrs) == 0 {
 			firstPtr = ptr
-			if iteratorGroupedRecordPrefetchEligible(firstPtr) {
+			if iteratorGroupedRecordPrefetchEligible(firstPtr) && limit < iteratorGroupedRecordBatchMax {
 				limit = iteratorGroupedRecordBatchMax
 			}
-		} else if len(it.prefetchPtrs) >= iteratorPointerBatchMax && !iteratorSamePrefetchGroupedRecord(firstPtr, ptr) {
+		} else if len(it.prefetchPtrs) >= runLimit && !iteratorSamePrefetchGroupedRecord(firstPtr, ptr) {
 			break
 		}
 		it.prefetchPtrs = append(it.prefetchPtrs, ptr)
@@ -2247,6 +2314,7 @@ func (it *Iterator) prefetchPointerRun() bool {
 				}
 			}
 		}
+		it.prefetchObservedValMax = maxObserved
 		if fitCount >= 2 {
 			targetSlotCap := roundUpPow2Int(fitMax2)
 			if targetSlotCap < iteratorDefaultPrefetchValSlotCap {
@@ -2271,6 +2339,14 @@ func (it *Iterator) prefetchPointerRun() bool {
 		if maxObserved > nextSlotCap || len(it.prefetchOverflowBufs) > 0 {
 			it.updatePrefetchOverflowBufs(overflowUsed, arenaCount, slotCap, nextSlotCap)
 		}
+	} else {
+		maxObserved := 0
+		for i := range it.prefetchVals {
+			if n := len(it.prefetchVals[i]); n > maxObserved {
+				maxObserved = n
+			}
+		}
+		it.prefetchObservedValMax = maxObserved
 	}
 	it.prefetchLen = prefetchLen
 	return true

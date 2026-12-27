@@ -64,6 +64,11 @@ func (r *OwnedMapRefund) Completion() OwnedMapCompletion {
 	return OwnedMapCompletion{head: r, tail: r}
 }
 
+type ownedMapRecycleEntry struct {
+	pool   *ownedMapSingleEntryPool
+	refund *OwnedMapRefund
+}
+
 // OwnedMapCompletion contains only original independent accounting receipts.
 // The containing map/builder and every parent edge must be detached before
 // Complete. Successful sibling receipts may complete even when a cohort failed.
@@ -71,9 +76,30 @@ type OwnedMapCompletion struct {
 	head, tail    *OwnedMapRefund
 	recyclePool   *ownedMapSingleEntryPool
 	recycleRefund *OwnedMapRefund
+	recycleExtra  [3]ownedMapRecycleEntry
+	recycleCount  uint8
+	recycleMore   []ownedMapRecycleEntry
 }
 
-// Append transfers only original independent receipts, without allocation.
+func (c *OwnedMapCompletion) addRecycle(pool *ownedMapSingleEntryPool, refund *OwnedMapRefund) {
+	if pool == nil || refund == nil {
+		return
+	}
+	if c.recycleRefund == nil {
+		c.recyclePool = pool
+		c.recycleRefund = refund
+		return
+	}
+	if int(c.recycleCount) < len(c.recycleExtra) {
+		c.recycleExtra[c.recycleCount] = ownedMapRecycleEntry{pool: pool, refund: refund}
+		c.recycleCount++
+		return
+	}
+	c.recycleMore = append(c.recycleMore, ownedMapRecycleEntry{pool: pool, refund: refund})
+}
+
+// Append transfers only original independent receipts, preserving every pooled
+// single-entry slab attached to other (zero allocations for up to 4 slabs).
 func (c *OwnedMapCompletion) Append(other OwnedMapCompletion) {
 	if other.head != nil {
 		if c.tail == nil {
@@ -83,17 +109,24 @@ func (c *OwnedMapCompletion) Append(other OwnedMapCompletion) {
 		}
 		c.tail = other.tail
 	}
-	if c.recycleRefund == nil && other.recycleRefund != nil {
-		c.recyclePool = other.recyclePool
-		c.recycleRefund = other.recycleRefund
+	if other.recycleRefund != nil {
+		c.addRecycle(other.recyclePool, other.recycleRefund)
+		for i := uint8(0); i < other.recycleCount; i++ {
+			c.addRecycle(other.recycleExtra[i].pool, other.recycleExtra[i].refund)
+		}
+		for i := range other.recycleMore {
+			c.addRecycle(other.recycleMore[i].pool, other.recycleMore[i].refund)
+		}
 	}
 }
 
 func (c OwnedMapCompletion) Complete() {
 	head := c.head
 	recyclePool, recycleRefund := c.recyclePool, c.recycleRefund
+	recycleExtra, recycleCount, recycleMore := c.recycleExtra, c.recycleCount, c.recycleMore
 	c.head, c.tail = nil, nil
 	c.recyclePool, c.recycleRefund = nil, nil
+	c.recycleCount, c.recycleMore = 0, nil
 	for head != nil {
 		lease, next := head.lease, head.next
 		head.lease, head.next = nil, nil
@@ -103,9 +136,19 @@ func (c OwnedMapCompletion) Complete() {
 		}
 		head = next
 	}
-	// Recycle single-entry slab strictly after every lease.Close() returns.
+	// Recycle single-entry slabs strictly after every lease.Close() returns.
 	if recyclePool != nil && recycleRefund != nil {
 		recyclePool.scrub(&recyclePool.pool, recycleRefund)
+	}
+	for i := uint8(0); i < recycleCount; i++ {
+		if e := recycleExtra[i]; e.pool != nil && e.refund != nil {
+			e.pool.scrub(&e.pool.pool, e.refund)
+		}
+	}
+	for i := range recycleMore {
+		if e := recycleMore[i]; e.pool != nil && e.refund != nil {
+			e.pool.scrub(&e.pool.pool, e.refund)
+		}
 	}
 }
 func (a *ownedMapAllocation) release(c *OwnedMapCompletion) {

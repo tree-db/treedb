@@ -168,14 +168,17 @@ func TestW16_CowDeltaL1BuildMergeBatch_PartialMergeRetentionBound(t *testing.T) 
 
 func TestW16_CowBulkInitPayloadEncoder_Path35ParityAndCharge(t *testing.T) {
 	cases := []struct {
-		name   string
-		n      int
-		keyLen int
-		valLen int
+		name      string
+		n         int
+		keyLen    int
+		valLen    int
+		wantBr    int // 1: totalValBytes < slab, 2: totalKeyBytes < slab
+		wantSplit bool
 	}{
-		{name: "val39B_exact64", n: 3500, keyLen: 16, valLen: 39},
-		{name: "keysSmallerThanSlab", n: 3500, keyLen: 16, valLen: 80},
-		{name: "oddValLen", n: 2048, keyLen: 24, valLen: 41},
+		// totalVal=224000, totalKey=56000, slab=278528 -> Path 3.5 branch 1.
+		{name: "branch1_val39B_exact64", n: 3500, keyLen: 16, valLen: 39, wantBr: 1, wantSplit: true},
+		// totalVal=33792 >= slab=32768, totalKey=4224 < slab, rem=28544=223*128 exact -> Path 3.5 branch 2.
+		{name: "branch2_keysSmallerThanSlab", n: 264, keyLen: 16, valLen: 103, wantBr: 2, wantSplit: true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -188,6 +191,15 @@ func TestW16_CowBulkInitPayloadEncoder_Path35ParityAndCharge(t *testing.T) {
 			}
 			admitted := w16AdmittedPayload(muts)
 			enc := cowBulkInitPayloadEncoder(muts, admitted)
+			if tc.wantBr == 1 {
+				if enc.valArenaEnd != tc.n || enc.keyArenaEnd <= 0 || enc.keyArenaEnd >= tc.n || !enc.useKeyCur || enc.useValCur {
+					t.Fatalf("expected Path 3.5 branch 1, got valEnd=%d keyEnd=%d useKeyCur=%v useValCur=%v", enc.valArenaEnd, enc.keyArenaEnd, enc.useKeyCur, enc.useValCur)
+				}
+			} else if tc.wantBr == 2 {
+				if enc.keyArenaEnd != tc.n || enc.valArenaEnd <= 0 || enc.valArenaEnd >= tc.n || !enc.useValCur || enc.useKeyCur {
+					t.Fatalf("expected Path 3.5 branch 2, got valEnd=%d keyEnd=%d useKeyCur=%v useValCur=%v", enc.valArenaEnd, enc.keyArenaEnd, enc.useKeyCur, enc.useValCur)
+				}
+			}
 			got := make([]cowDeltaEntry, len(muts))
 			for i, e := range muts {
 				got[i] = enc.encode(i, e)

@@ -798,7 +798,7 @@ func cowBulkInitPayloadEncoder(entries []COWMutation, admittedPayload uint64) co
 						used := totalValBytes + keyBytes
 						charge := cowAllocation(used)
 						remKeyAdmitted := perKeyAdmitted - keyAdmitted
-						if charge <= entriesBudget && charge+remKeyAdmitted <= entriesBudget {
+						if charge <= entriesBudget && remKeyAdmitted <= entriesBudget-charge {
 							combined := make([]byte, used)
 							enc.valArena = combined[:totalValBytes]
 							enc.valArenaEnd = len(entries)
@@ -841,7 +841,7 @@ func cowBulkInitPayloadEncoder(entries []COWMutation, admittedPayload uint64) co
 						used := totalKeyBytes + valBytes
 						charge := cowAllocation(used)
 						remValAdmitted := perValAdmitted - valAdmitted
-						if charge <= entriesBudget && charge+remValAdmitted <= entriesBudget {
+						if charge <= entriesBudget && remValAdmitted <= entriesBudget-charge {
 							combined := make([]byte, used)
 							enc.keyArena = combined[:totalKeyBytes]
 							enc.keyArenaEnd = len(entries)

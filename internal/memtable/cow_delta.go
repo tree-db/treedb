@@ -1072,13 +1072,13 @@ func cowDeltaL1BatchHeaderCharge(n int) uint64 {
 // one object when n in {1, 2, 4} without exceeding cowDeltaL1HeaderCharge(n).
 func allocCowDeltaL1WithChunks(n int) (*cowDeltaL1, []cowDeltaChunk, uint64) {
 	if n <= 2 {
-		w := &cowDeltaL1Inline2{}
-		if c := cowAllocation(uint64(unsafe.Sizeof(*w))); c <= cowDeltaL1HeaderCharge(n) {
+		if c := cowAllocation(uint64(unsafe.Sizeof(cowDeltaL1Inline2{}))); c <= cowDeltaL1HeaderCharge(n) {
+			w := &cowDeltaL1Inline2{}
 			return &w.l1, w.chunks[:0:n], c
 		}
 	} else if n == 4 {
-		w := &cowDeltaL1Inline4{}
-		if c := cowAllocation(uint64(unsafe.Sizeof(*w))); c <= cowDeltaL1HeaderCharge(n) {
+		if c := cowAllocation(uint64(unsafe.Sizeof(cowDeltaL1Inline4{}))); c <= cowDeltaL1HeaderCharge(n) {
+			w := &cowDeltaL1Inline4{}
 			return &w.l1, w.chunks[:0:n], c
 		}
 	}

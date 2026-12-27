@@ -173,6 +173,7 @@ func TestW16_OwnedMapSingleEntrySlab_RecycledStrictlyAfterLeaseClose(t *testing.
 	if !sawUsedDuringClose || !sawPooledDuringClose {
 		t.Fatalf("slab was recycled before lease.Close() finished: used=%v pooled=%v", sawUsedDuringClose, sawPooledDuringClose)
 	}
+	// Single-threaded test: no concurrent SetSingle can pop the slab yet.
 	if capturedRefund.used || capturedRefund.singleEntryPooled || capturedRefund.lease != nil || capturedRefund.next != nil {
 		t.Fatalf("refund not scrubbed after Complete(): %+v", capturedRefund)
 	}
@@ -407,12 +408,208 @@ func TestW16_MapGrowthCapacityPostSplit(t *testing.T) {
 	for i := 0; i < 31; i++ {
 		m.Set(i*2+1, i)
 	}
-	// Key 1 already replaced/inserted; ensure we didn't overflow 63.
-	if m.AllocationCharge() != afterFirst && len(left.items) <= 63 {
-		// Split on 64th key is allowed; verify cap jumped straight to 63 on first insert.
+	// i=0 already inserted key 1; remaining i=1..30 insert 30 new keys, bringing
+	// left to 62 entries with no split and zero additional allocations.
+	if m.AllocationCharge() != afterFirst {
 		t.Fatalf("unexpected charge growth before split: before=%d afterFirst=%d now=%d len=%d", beforeCharge, afterFirst, m.AllocationCharge(), len(left.items))
 	}
 	checkMutationCounts(t, m)
+}
+
+type w16NestedMapLifetime struct{}
+
+func (w16NestedMapLifetime) Retain(m *OwnedMap[string, *ownedTestValue]) { m.Retain() }
+func (w16NestedMapLifetime) Release(m *OwnedMap[string, *ownedTestValue]) (OwnedMapCompletion, error) {
+	if !m.Release() {
+		return OwnedMapCompletion{}, nil
+	}
+	return m.Finish()
+}
+
+func TestW16_OwnedMapSingleEntrySlab_MultiAppendAndNestedFinish(t *testing.T) {
+	// 1. Multi-Append of 6 same-pool single-entry slabs (1 primary + 3 inline + 2 overflow).
+	b, err := NewOwnedMapBuilder[string, *ownedTestValue](nil, 1, ownedTestLifetime{}, perfNoopAdmit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := b.Set("k", &ownedTestValue{}); err != nil {
+		t.Fatal(err)
+	}
+	base := b.Seal()
+	defer func() {
+		if base.Release() {
+			c, _ := base.Finish()
+			c.Complete()
+		}
+	}()
+
+	const nSlabs = 6
+	var combined OwnedMapCompletion
+	refunds := make([]*OwnedMapRefund, nSlabs)
+	leases := make([]*w16Lease, nSlabs)
+	vals := make([]*ownedTestValue, nSlabs)
+	sawUsed := make([]bool, nSlabs)
+	for i := 0; i < nSlabs; i++ {
+		idx := i
+		vals[i] = &ownedTestValue{}
+		leases[i] = &w16Lease{
+			onClose: func() {
+				sawUsed[idx] = refunds[idx].used
+			},
+		}
+		m, err := base.SetSingle("k", vals[i], ownedTestLifetime{}, func(bytes uint64) (OwnedMapLease, error) {
+			leases[idx].charge = bytes
+			return leases[idx], nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		refunds[i] = &m.allocation.refund
+		if !m.Release() {
+			t.Fatalf("slab %d expected last release", i)
+		}
+		c, err := m.Finish()
+		if err != nil {
+			t.Fatal(err)
+		}
+		combined.Append(c)
+	}
+	if combined.recycleRefund == nil || int(combined.recycleCount) != len(combined.recycleExtra) || len(combined.recycleMore) != nSlabs-1-len(combined.recycleExtra) {
+		t.Fatalf("unexpected recycle layout: primary=%v count=%d more=%d", combined.recycleRefund != nil, combined.recycleCount, len(combined.recycleMore))
+	}
+	combined.Complete()
+	for i := 0; i < nSlabs; i++ {
+		if leases[i].closed.Load() != 1 || !sawUsed[i] {
+			t.Fatalf("slab %d lease/order mismatch: closed=%d sawUsed=%v", i, leases[i].closed.Load(), sawUsed[i])
+		}
+		if vals[i].refs != 0 || vals[i].destroys != 1 {
+			t.Fatalf("slab %d val lifecycle: refs=%d destroys=%d", i, vals[i].refs, vals[i].destroys)
+		}
+		if refunds[i].used || refunds[i].singleEntryPooled || refunds[i].lease != nil || refunds[i].next != nil {
+			t.Fatalf("slab %d refund not scrubbed after Complete(): %+v", i, refunds[i])
+		}
+	}
+
+	// Verify 4-slab multi-Append stays 0 allocs/op on non-race steady state.
+	if !w16RaceEnabled() {
+		v := &ownedTestValue{}
+		allocs := testing.AllocsPerRun(100, func() {
+			var batch OwnedMapCompletion
+			for i := 0; i < 4; i++ {
+				m, err := base.SetSingle("k", v, ownedTestLifetime{}, perfNoopAdmit)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if !m.Release() {
+					t.Fatal("expected last release")
+				}
+				c, err := m.Finish()
+				if err != nil {
+					t.Fatal(err)
+				}
+				batch.Append(c)
+			}
+			batch.Complete()
+		})
+		if allocs != 0 {
+			t.Fatalf("4-slab multi-Append steady-state allocs/op = %.2f, want 0", allocs)
+		}
+	}
+
+	// 2. Nested single-entry OwnedMap inside single-entry OwnedMap.
+	innerBase := func() *OwnedMap[string, *ownedTestValue] {
+		ib, err := NewOwnedMapBuilder[string, *ownedTestValue](nil, 1, ownedTestLifetime{}, perfNoopAdmit)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := ib.Set("ik", &ownedTestValue{}); err != nil {
+			t.Fatal(err)
+		}
+		return ib.Seal()
+	}()
+	defer func() {
+		if innerBase.Release() {
+			c, _ := innerBase.Finish()
+			c.Complete()
+		}
+	}()
+	innerVal := &ownedTestValue{}
+	var innerRefund *OwnedMapRefund
+	var innerSawUsed bool
+	innerLease := &w16Lease{onClose: func() { innerSawUsed = innerRefund.used }}
+	inner, err := innerBase.SetSingle("ik", innerVal, ownedTestLifetime{}, func(bytes uint64) (OwnedMapLease, error) {
+		innerLease.charge = bytes
+		return innerLease, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	innerRefund = &inner.allocation.refund
+
+	outerBuilder, err := NewOwnedMapBuilder[string, *OwnedMap[string, *ownedTestValue]](nil, 1, w16NestedMapLifetime{}, perfNoopAdmit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	outerSeed := func() *OwnedMap[string, *ownedTestValue] {
+		ib, err := NewOwnedMapBuilder[string, *ownedTestValue](nil, 1, ownedTestLifetime{}, perfNoopAdmit)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := ib.Set("seed", &ownedTestValue{}); err != nil {
+			t.Fatal(err)
+		}
+		return ib.Seal()
+	}()
+	if err := outerBuilder.Set("ok", outerSeed); err != nil {
+		t.Fatal(err)
+	}
+	outerBase := outerBuilder.Seal()
+	if outerSeed.Release() {
+		c, _ := outerSeed.Finish()
+		c.Complete()
+	}
+	defer func() {
+		if outerBase.Release() {
+			c, _ := outerBase.Finish()
+			c.Complete()
+		}
+	}()
+
+	var outerRefund *OwnedMapRefund
+	var outerSawUsed bool
+	outerLease := &w16Lease{onClose: func() { outerSawUsed = outerRefund.used }}
+	outer, err := outerBase.SetSingle("ok", inner, w16NestedMapLifetime{}, func(bytes uint64) (OwnedMapLease, error) {
+		outerLease.charge = bytes
+		return outerLease, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	outerRefund = &outer.allocation.refund
+	// Drop creator's reference so outer holds the sole remaining ref on inner.
+	if inner.Release() {
+		t.Fatal("inner released while retained by outer")
+	}
+	if !outer.Release() {
+		t.Fatal("expected last release on outer")
+	}
+	comp, err := outer.Finish()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if comp.recycleRefund == nil || comp.recycleCount != 1 {
+		t.Fatalf("expected both inner and outer single-entry slabs queued for recycling, got primary=%v count=%d", comp.recycleRefund != nil, comp.recycleCount)
+	}
+	comp.Complete()
+	if outerLease.closed.Load() != 1 || innerLease.closed.Load() != 1 || !outerSawUsed || !innerSawUsed {
+		t.Fatalf("nested lease/order mismatch: outer=(%d,%v) inner=(%d,%v)", outerLease.closed.Load(), outerSawUsed, innerLease.closed.Load(), innerSawUsed)
+	}
+	if outerRefund.used || outerRefund.singleEntryPooled || innerRefund.used || innerRefund.singleEntryPooled {
+		t.Fatalf("nested refunds not scrubbed after Complete(): outer=%+v inner=%+v", outerRefund, innerRefund)
+	}
+	if innerVal.refs != 0 || innerVal.destroys != 1 {
+		t.Fatalf("inner val lifecycle: refs=%d destroys=%d", innerVal.refs, innerVal.destroys)
+	}
 }
 
 func BenchmarkW16_OwnedMapSetSingle_Len1(b *testing.B) {

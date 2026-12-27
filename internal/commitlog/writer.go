@@ -1947,7 +1947,7 @@ func (w *Writer) tryAppendFixedCommandV2DirectMmap(plan commandFrameV2Encoding) 
 		copy(footer, fixedWALEndMagic[:])
 	}
 	binary.LittleEndian.PutUint32(footer[92:96], headerCRC^fixedWALExtentToEndMagicCRCDiff)
-	if state.v4 && end+fixedWALWitnessSize <= state.capacity && int64(len(state.mmap)) >= end+fixedWALWitnessSize {
+	if state.v4 && !state.tailZeroed && end+fixedWALWitnessSize <= state.capacity && int64(len(state.mmap)) >= end+fixedWALWitnessSize {
 		clear(state.mmap[end : end+fixedWALWitnessSize])
 	}
 
@@ -2119,7 +2119,7 @@ func (w *Writer) tryAppendFixedRawKVPointCommandV2DirectMmap(class CommandDurabi
 		copy(footer, fixedWALEndMagic[:])
 	}
 	binary.LittleEndian.PutUint32(footer[92:96], headerCRC^fixedWALExtentToEndMagicCRCDiff)
-	if state.v4 && end+fixedWALWitnessSize <= state.capacity && int64(len(state.mmap)) >= end+fixedWALWitnessSize {
+	if state.v4 && !state.tailZeroed && end+fixedWALWitnessSize <= state.capacity && int64(len(state.mmap)) >= end+fixedWALWitnessSize {
 		clear(state.mmap[end : end+fixedWALWitnessSize])
 	}
 

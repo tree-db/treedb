@@ -23194,7 +23194,7 @@ func (db *DB) autoCheckpointLoop(interval time.Duration, maxWALBytes int64, idle
 	var cowGen cowGenerationPressureLoopState
 	defer cowGen.stop()
 
-	if db.commandWALCleanupPending.Load() {
+	if db.commandWALCleanupPending.Load() && db.activeForegroundIterators.Load() == 0 {
 		db.runPendingCommandWALCleanup()
 	}
 	if interval > 0 || db.commandWALCleanupPending.Load() || db.autoCheckpointIdlePending.Load() {
@@ -23224,13 +23224,27 @@ func (db *DB) autoCheckpointLoop(interval time.Duration, maxWALBytes int64, idle
 		case <-db.closeCh:
 			return
 		case <-db.autoCheckpointWakeCh:
+			cleanupDeferred := false
 			if db.commandWALCleanupPending.Load() {
-				db.runPendingCommandWALCleanup()
+				if db.activeForegroundIterators.Load() > 0 {
+					cleanupDeferred = true
+				} else {
+					db.runPendingCommandWALCleanup()
+				}
 			}
 			_ = syncTimers()
+			if cleanupDeferred {
+				armCleanupRetry()
+				db.autoCheckpointTimersArmed.Store(true)
+			}
 		case <-cleanupRetryCh:
 			cleanupRetryCh = nil
 			if db.commandWALCleanupPending.Load() {
+				if db.activeForegroundIterators.Load() > 0 {
+					armCleanupRetry()
+					db.autoCheckpointTimersArmed.Store(true)
+					continue
+				}
 				db.runPendingCommandWALCleanup()
 			}
 			_ = syncTimers()
@@ -23289,9 +23303,9 @@ func (db *DB) autoCheckpointLoop(interval time.Duration, maxWALBytes int64, idle
 		case <-idleCh:
 			idleCh = nil
 			// Defer idle checkpoints while a checkpoint or any foreground
-			// writer/producer (including stalled COW pressure relief) is active,
+			// writer/producer or active foreground iterator is active,
 			// re-arming the timer so genuine idleness afterward still fires.
-			if db.checkpointing.Load() || db.activeForegroundWrites.Load() > 0 {
+			if db.checkpointing.Load() || db.activeForegroundWrites.Load() > 0 || db.activeForegroundIterators.Load() > 0 {
 				armIdle(idleInterval)
 				db.autoCheckpointTimersArmed.Store(true)
 				continue
@@ -35597,23 +35611,57 @@ func (db *DB) rotateMemtableLockedForIterator(newCapacity int) error {
 	return db.rotateMutableShardsLocked(newCapacity, triggerFlush)
 }
 
+func (db *DB) requestBackgroundFlush() {
+	if db == nil {
+		return
+	}
+	db.flushRequested.Store(true)
+	select {
+	case db.flushCh <- struct{}{}:
+	default:
+	}
+}
+
+func (db *DB) shouldDeferRangeIteratorFlush() bool {
+	if db == nil {
+		return false
+	}
+	threshold := db.mutableFlushThreshold()
+	if threshold <= 0 {
+		return true
+	}
+	return db.queueBacklogBytes.Load() < threshold*2
+}
+
 func (db *DB) rotateMemtableLockedForRangeIterator(newCapacity int) error {
+	return db.rotateMemtableLockedForRangeIteratorDeferred(newCapacity, nil)
+}
+
+func (db *DB) rotateMemtableLockedForRangeIteratorDeferred(newCapacity int, deferFlush *bool) error {
 	// Range iterators must binary-search and merge every overlapping immutable
 	// shard in db.queue. When rotating multiple non-empty hash-sharded mutable
-	// tables into an empty queue, trigger a background flush so subsequent
-	// range scans do not keep merging N overlapping shard memtables.
-	triggerFlush := len(db.queue) > 0
-	if !triggerFlush {
+	// tables into an empty queue, schedule a background flush so subsequent
+	// range scans do not keep merging N overlapping shard memtables. When the
+	// caller supplies deferFlush and backlog is below backpressure, defer the
+	// flush wake until the foreground iterator closes so flushLoop does not
+	// contend with the active scan.
+	wantFlush := len(db.queue) > 0
+	if !wantFlush {
 		nonEmptyShards := 0
 		for i := range db.mutableShards {
 			if mt := db.mutableShards[i].mem; mt != nil && mt.Len() > 0 {
 				nonEmptyShards++
 				if nonEmptyShards > 1 {
-					triggerFlush = true
+					wantFlush = true
 					break
 				}
 			}
 		}
+	}
+	triggerFlush := wantFlush
+	if wantFlush && deferFlush != nil && db.shouldDeferRangeIteratorFlush() {
+		*deferFlush = true
+		triggerFlush = false
 	}
 	return db.rotateMutableShardsLocked(newCapacity, triggerFlush)
 }
@@ -42024,12 +42072,13 @@ func (db *DB) Iterator(start, end []byte) (merging.Iterator, error) {
 			}
 		}
 	}
+	deferRangeFlush := false
 	if rotate {
 		// Rotating is required for snapshot semantics, but allocating a large arena
 		// for the *new* mutable memtable is often wasted (iterator-heavy paths may
 		// not write concurrently). Use a small initial capacity and allow it to grow
 		// if/when writes resume.
-		if err := db.rotateMemtableLockedForRangeIterator(minMemtablePrealloc); err != nil {
+		if err := db.rotateMemtableLockedForRangeIteratorDeferred(minMemtablePrealloc, &deferRangeFlush); err != nil {
 			db.mu.Unlock()
 			return db.foregroundIteratorError(err)
 		}
@@ -42055,15 +42104,22 @@ func (db *DB) Iterator(start, end []byte) (merging.Iterator, error) {
 	if queueLenLocked > 0 {
 		view = db.retainMemtableView()
 		if queueLenLocked > 1 && !db.flushRequested.Load() {
-			db.flushRequested.Store(true)
-			select {
-			case db.flushCh <- struct{}{}:
-			default:
+			if db.shouldDeferRangeIteratorFlush() {
+				deferRangeFlush = true
+			} else {
+				db.requestBackgroundFlush()
 			}
 		}
 	}
 
 	db.mu.Unlock()
+	flushOnReturnErr := func() {
+		if deferRangeFlush {
+			deferRangeFlush = false
+			db.requestBackgroundFlush()
+		}
+	}
+	defer flushOnReturnErr()
 
 	// Backend-only fast path: with an empty immutable queue after rotation there
 	// are no in-memory iterator sources to merge. Avoid memtable view retain/release
@@ -42152,7 +42208,14 @@ func (db *DB) Iterator(start, end []byte) (merging.Iterator, error) {
 			view = nil
 			releaseView = false
 		}
-		return db.wrapForegroundIteratorLeaseWithResources(it, leasedView, heldSources)
+		wrapped := db.wrapForegroundIteratorLeaseWithResources(it, leasedView, heldSources)
+		if deferRangeFlush {
+			if tracked, ok := wrapped.(*foregroundTrackedIterator); ok {
+				tracked.flushOnClose = true
+				deferRangeFlush = false
+			}
+		}
+		return wrapped
 	}
 
 	// Fast path for full scans: if the in-memory key ranges are disjoint from the
@@ -42362,11 +42425,12 @@ func putIteratorSourcesBuf(box *[]merging.IteratorSource) {
 
 type foregroundTrackedIterator struct {
 	merging.Iterator
-	db         *DB
-	view       *memtableView
-	sourcesBox *[]merging.IteratorSource
-	closeOnce  sync.Once
-	closeErr   error
+	db           *DB
+	view         *memtableView
+	sourcesBox   *[]merging.IteratorSource
+	flushOnClose bool
+	closeOnce    sync.Once
+	closeErr     error
 }
 
 // Both interior pointers retain one owner. The existing tracked iterator keeps
@@ -42399,6 +42463,10 @@ func (it *foregroundTrackedIterator) Close() error {
 		}
 		if it.db != nil {
 			it.db.endForegroundRead()
+			if it.flushOnClose {
+				it.flushOnClose = false
+				it.db.requestBackgroundFlush()
+			}
 		}
 	})
 	return it.closeErr
@@ -42658,8 +42726,9 @@ func (db *DB) ReverseIterator(start, end []byte) (merging.Iterator, error) {
 			}
 		}
 	}
+	deferRangeFlush := false
 	if rotate {
-		if err := db.rotateMemtableLockedForRangeIterator(minMemtablePrealloc); err != nil {
+		if err := db.rotateMemtableLockedForRangeIteratorDeferred(minMemtablePrealloc, &deferRangeFlush); err != nil {
 			db.mu.Unlock()
 			return db.foregroundIteratorError(err)
 		}
@@ -42680,15 +42749,22 @@ func (db *DB) ReverseIterator(start, end []byte) (merging.Iterator, error) {
 	if queueLenLocked > 0 {
 		view = db.retainMemtableView()
 		if queueLenLocked > 1 && !db.flushRequested.Load() {
-			db.flushRequested.Store(true)
-			select {
-			case db.flushCh <- struct{}{}:
-			default:
+			if db.shouldDeferRangeIteratorFlush() {
+				deferRangeFlush = true
+			} else {
+				db.requestBackgroundFlush()
 			}
 		}
 	}
 
 	db.mu.Unlock()
+	flushOnReturnErr := func() {
+		if deferRangeFlush {
+			deferRangeFlush = false
+			db.requestBackgroundFlush()
+		}
+	}
+	defer flushOnReturnErr()
 
 	if err := db.ensureBackendRange(); err != nil {
 		return db.foregroundIteratorError(err)
@@ -42775,7 +42851,14 @@ func (db *DB) ReverseIterator(start, end []byte) (merging.Iterator, error) {
 			view = nil
 			releaseView = false
 		}
-		return db.wrapForegroundIteratorLeaseWithResources(it, leasedView, heldSources)
+		wrapped := db.wrapForegroundIteratorLeaseWithResources(it, leasedView, heldSources)
+		if deferRangeFlush {
+			if tracked, ok := wrapped.(*foregroundTrackedIterator); ok {
+				tracked.flushOnClose = true
+				deferRangeFlush = false
+			}
+		}
+		return wrapped
 	}
 
 	sourcesBox := getIteratorSourcesBuf()

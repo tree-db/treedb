@@ -5229,6 +5229,9 @@ func execUpdateInTx(
 					if matched && changed && format == collections.DocumentFormatTemplateV1 {
 						if len(newRawJSON) > 0 {
 							setStagedTemplateJSON(stagedTemplateJSON, stmt.Table, pointID, newRawJSON)
+							if conn != nil && stagedTemplateJSON == &conn.stagedTemplateJSON {
+								conn.noteStagedTemplateJSONLen(stmt.Table, 1)
+							}
 						} else {
 							deleteStagedTemplateJSON(*stagedTemplateJSON, stmt.Table, pointID)
 						}

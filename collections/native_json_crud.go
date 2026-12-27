@@ -1088,6 +1088,10 @@ type nativeCRUDBatchedPlan struct {
 	rootNames         []string
 	policies          []backenddb.OrderedRootStoragePolicy
 	keyArena          []byte
+	usedPrimary       int
+	usedIndexState    int
+	usedRoots         int
+	usedKeyBytes      int
 	class             int
 }
 
@@ -1131,12 +1135,23 @@ func sameSliceBacking[T any](a, b []T) bool {
 	return cap(a) > 0 && cap(b) > 0 && unsafe.SliceData(a) == unsafe.SliceData(b)
 }
 
-func clearAndRetainSlice[T any](owned, current []T, maxCap int) []T {
-	if cap(current) > 0 {
-		clear(current[:cap(current)])
+func clearUsedAndRetainSlice[T any](owned, current []T, used, maxCap int) []T {
+	clearLen := len(current)
+	if clearLen > 0 {
+		clear(current[:clearLen])
 	}
-	if cap(owned) > 0 && !sameSliceBacking(owned, current) {
-		clear(owned[:cap(owned)])
+	if cap(owned) > 0 {
+		ownedClear := max(len(owned), used)
+		if ownedClear > cap(owned) {
+			ownedClear = cap(owned)
+		}
+		if sameSliceBacking(owned, current) {
+			if ownedClear > clearLen {
+				clear(owned[clearLen:ownedClear])
+			}
+		} else if ownedClear > 0 {
+			clear(owned[:ownedClear])
+		}
 	}
 	if cap(current) > 0 && cap(current) <= maxCap {
 		if cap(owned) <= maxCap && cap(owned) > cap(current) {
@@ -1159,18 +1174,25 @@ func putNativeCRUDBatchedPlan(wrap *nativeCRUDBatchedPlan) {
 	if validClass {
 		classCap = nativeCRUDBatchedPlanClassEntries[wrap.class]
 	}
-	wrap.primaryEntries = clearAndRetainSlice(wrap.primaryEntries, wrap.plan.primaryEntries, classCap)
-	wrap.indexStateEntries = clearAndRetainSlice(wrap.indexStateEntries, wrap.plan.indexStateEntries, classCap)
-	wrap.rootNames = clearAndRetainSlice(wrap.rootNames, wrap.plan.rootNames, nativeCRUDBatchedPlanMaxRoots)
-	wrap.policies = clearAndRetainSlice(wrap.policies, wrap.plan.policies, nativeCRUDBatchedPlanMaxRoots)
+	wrap.primaryEntries = clearUsedAndRetainSlice(wrap.primaryEntries, wrap.plan.primaryEntries, wrap.usedPrimary, classCap)
+	wrap.indexStateEntries = clearUsedAndRetainSlice(wrap.indexStateEntries, wrap.plan.indexStateEntries, wrap.usedIndexState, classCap)
+	wrap.rootNames = clearUsedAndRetainSlice(wrap.rootNames, wrap.plan.rootNames, wrap.usedRoots, nativeCRUDBatchedPlanMaxRoots)
+	wrap.policies = clearUsedAndRetainSlice(wrap.policies, wrap.plan.policies, wrap.usedRoots, nativeCRUDBatchedPlanMaxRoots)
 	if cap(wrap.keyArena) > 0 {
-		clear(wrap.keyArena[:cap(wrap.keyArena)])
+		clearBytes := min(max(len(wrap.keyArena), wrap.usedKeyBytes), cap(wrap.keyArena))
+		if clearBytes > 0 {
+			clear(wrap.keyArena[:clearBytes])
+		}
 		if cap(wrap.keyArena) <= nativeCRUDBatchedPlanMaxKeyBytes {
 			wrap.keyArena = wrap.keyArena[:0]
 		} else {
 			wrap.keyArena = nil
 		}
 	}
+	wrap.usedPrimary = 0
+	wrap.usedIndexState = 0
+	wrap.usedRoots = 0
+	wrap.usedKeyBytes = 0
 	wrap.plan = directBufferedInsertPlan{}
 	if validClass {
 		nativeCRUDBatchedPlanPools[wrap.class].Put(wrap)
@@ -1344,6 +1366,10 @@ func buildNativeCRUDFinalPlanWithRootNamesPooled(name, primaryRootName, indexSta
 			wrap := nativeCRUDBatchedPlanPools[class].Get().(*nativeCRUDBatchedPlan)
 			handle.batched = wrap
 			plan = &wrap.plan
+			wrap.usedPrimary = len(changed)
+			wrap.usedIndexState = 0
+			wrap.usedRoots = roots
+			wrap.usedKeyBytes = totalKeyBytes
 			if len(changed) > 0 && cap(wrap.primaryEntries) < len(changed) {
 				wrap.primaryEntries = make([]directBufferedRootEntry, 0, classCap)
 			}
@@ -1355,6 +1381,7 @@ func buildNativeCRUDFinalPlanWithRootNamesPooled(name, primaryRootName, indexSta
 				keyBuf = wrap.keyArena[:0]
 			}
 			if persistIndexState {
+				wrap.usedIndexState = stateEntries
 				if stateEntries > 0 && cap(wrap.indexStateEntries) < stateEntries {
 					wrap.indexStateEntries = make([]directBufferedRootEntry, 0, classCap)
 				}

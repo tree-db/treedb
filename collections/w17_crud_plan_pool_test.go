@@ -208,9 +208,69 @@ func TestW17_CRUDPlanPool_PointerZeroingAndCapDrop(t *testing.T) {
 	if wrap.plan.primaryEntries != nil || wrap.plan.indexStateEntries != nil ||
 		wrap.plan.rootNames != nil || wrap.plan.policies != nil ||
 		wrap.plan.secondaryRootPlans != nil || wrap.plan.templateEntries != nil ||
-		wrap.plan.primaryRootName != "" || wrap.plan.indexStateRootName != "" {
-		t.Fatalf("wrap.plan not zeroed on release: %+v", wrap.plan)
+		wrap.plan.primaryRootName != "" || wrap.plan.indexStateRootName != "" ||
+		wrap.usedPrimary != 0 || wrap.usedIndexState != 0 ||
+		wrap.usedRoots != 0 || wrap.usedKeyBytes != 0 {
+		t.Fatalf("wrap.plan or used counters not zeroed on release: %+v", wrap)
 	}
+
+	// Verify written-prefix-only scrubbing: unused tail capacity (beyond used*
+	// and len(plan.*)) is NOT unnecessarily cleared, while the written prefix and
+	// builder-error writes (len(plan.primaryEntries) == 0, usedPrimary > 0) ARE
+	// scrubbed before returning to the pool.
+	prefixWrap := &nativeCRUDBatchedPlan{
+		class:             0,
+		primaryEntries:    make([]directBufferedRootEntry, 0, 64),
+		indexStateEntries: make([]directBufferedRootEntry, 0, 64),
+		rootNames:         make([]string, 0, 8),
+		policies:          make([]backenddb.OrderedRootStoragePolicy, 0, 8),
+		keyArena:          make([]byte, 0, 1024),
+		usedPrimary:       4,
+		usedIndexState:    0, // unindexed batch reusing a previously-indexed wrapper
+		usedRoots:         1,
+		usedKeyBytes:      16,
+	}
+	prefixPrimary := prefixWrap.primaryEntries[:64]
+	prefixPrimary[3] = directBufferedRootEntry{key: []byte("errk"), value: []byte("errv")}
+	prefixPrimary[5] = directBufferedRootEntry{key: []byte("sentinel")}
+	prefixIndex := prefixWrap.indexStateEntries[:64]
+	prefixIndex[0] = directBufferedRootEntry{key: []byte("idx_sentinel")}
+	prefixKey := prefixWrap.keyArena[:1024]
+	copy(prefixKey[:16], []byte("0123456789abcdef"))
+	prefixKey[512] = 0xAB
+	// Simulate builder error before plan.primaryEntries was assigned.
+	prefixWrap.plan.primaryEntries = prefixWrap.primaryEntries[:0]
+	prefixWrap.plan.indexStateEntries = nil
+	prefixWrap.plan.rootNames = prefixWrap.rootNames[:1]
+	prefixWrap.plan.rootNames[0] = "r0"
+	prefixWrap.plan.policies = prefixWrap.policies[:1]
+	prefixWrap.plan.policies[0] = 2
+
+	ph := nativeCRUDPlanPoolHandle{batched: prefixWrap}
+	ph.release()
+	for i := 0; i < 4; i++ {
+		if prefixPrimary[i].key != nil || prefixPrimary[i].value != nil || prefixPrimary[i].flags != 0 {
+			t.Fatalf("error-written primary[%d] not cleared: %+v", i, prefixPrimary[i])
+		}
+	}
+	if prefixPrimary[5].key == nil {
+		t.Fatal("unused primary tail beyond usedPrimary was unexpectedly cleared")
+	}
+	if prefixIndex[0].key == nil {
+		t.Fatal("unindexed batch unexpectedly cleared unused indexStateEntries")
+	}
+	for i := 0; i < 16; i++ {
+		if prefixKey[i] != 0 {
+			t.Fatalf("used keyArena[%d] not cleared: %d", i, prefixKey[i])
+		}
+	}
+	if prefixKey[512] != 0xAB {
+		t.Fatal("unused keyArena tail beyond usedKeyBytes was unexpectedly cleared")
+	}
+	// Clean up test sentinels before they could ever be observed elsewhere.
+	clear(prefixPrimary)
+	clear(prefixIndex)
+	prefixKey[512] = 0
 
 	// Simulate reallocation beyond maxRoots / classCap (e.g. buildNativeCRUDFinalPlanCore
 	// or nativeTemplatePlanEntries plan.addRoot). release() must clear and drop oversized slices.

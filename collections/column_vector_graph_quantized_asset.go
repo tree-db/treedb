@@ -1970,6 +1970,17 @@ const columnVectorGraphScalarU8AlphaAbsValuesPoolMaxCap = 1 << 20 // 8 MiB of fl
 
 var columnVectorGraphScalarU8AlphaAbsValuesPool sync.Pool
 
+func getColumnVectorGraphScalarU8AlphaAbsValues(needCap int) (*[]float64, []float64) {
+	pooled, _ := columnVectorGraphScalarU8AlphaAbsValuesPool.Get().(*[]float64)
+	if pooled == nil {
+		s := make([]float64, 0, needCap)
+		pooled = &s
+	} else if cap(*pooled) < needCap {
+		*pooled = make([]float64, 0, needCap)
+	}
+	return pooled, (*pooled)[:0]
+}
+
 func putColumnVectorGraphScalarU8AlphaAbsValues(pooled *[]float64) {
 	if pooled == nil || cap(*pooled) > columnVectorGraphScalarU8AlphaAbsValuesPoolMaxCap {
 		return
@@ -1977,6 +1988,70 @@ func putColumnVectorGraphScalarU8AlphaAbsValues(pooled *[]float64) {
 	*pooled = (*pooled)[:0]
 	columnVectorGraphScalarU8AlphaAbsValuesPool.Put(pooled)
 }
+
+func siftDownMinHeapFloat64(h []float64, i int) {
+	n := len(h)
+	v := h[i]
+	for {
+		left := 2*i + 1
+		if left >= n {
+			break
+		}
+		smallest := left
+		if right := left + 1; right < n && h[right] < h[left] {
+			smallest = right
+		}
+		if v <= h[smallest] {
+			break
+		}
+		h[i] = h[smallest]
+		i = smallest
+	}
+	h[i] = v
+}
+
+func heapifyMinFloat64(h []float64) {
+	for i := len(h)/2 - 1; i >= 0; i-- {
+		siftDownMinHeapFloat64(h, i)
+	}
+}
+
+func siftDownMaxHeapFloat64(h []float64, i int) {
+	n := len(h)
+	v := h[i]
+	for {
+		left := 2*i + 1
+		if left >= n {
+			break
+		}
+		largest := left
+		if right := left + 1; right < n && h[right] > h[left] {
+			largest = right
+		}
+		if v >= h[largest] {
+			break
+		}
+		h[i] = h[largest]
+		i = largest
+	}
+	h[i] = v
+}
+
+func heapifyMaxFloat64(h []float64) {
+	for i := len(h)/2 - 1; i >= 0; i-- {
+		siftDownMaxHeapFloat64(h, i)
+	}
+}
+
+type scalarU8AbsQuantileMode uint8
+
+const (
+	scalarU8AbsQuantileModeNone scalarU8AbsQuantileMode = iota
+	scalarU8AbsQuantileModeMaxOnly
+	scalarU8AbsQuantileModeMinHeap
+	scalarU8AbsQuantileModeMaxHeap
+	scalarU8AbsQuantileModeQuickselect
+)
 
 func computeColumnVectorGraphScalarU8GranuleAlpha(def VectorIndexDefinition, q QuantizedVectorIndexDefinition, rows []columnVectorGraphAssetRow) (float32, error) {
 	cfg, err := normalizedScalarU8CalibrationConfigForIdentity(q)
@@ -1986,30 +2061,63 @@ func computeColumnVectorGraphScalarU8GranuleAlpha(def VectorIndexDefinition, q Q
 	if cfg == nil || cfg.Mode != ScalarU8CalibrationModePerGranuleAlpha {
 		return 0, fmt.Errorf("mode %q is not per_granule_alpha", scalarU8CalibrationMode(q))
 	}
+	return computeColumnVectorGraphScalarU8GranuleAlphaWithPolicy(def, cfg.AlphaPolicy, rows)
+}
+
+func computeColumnVectorGraphScalarU8GranuleAlphaWithPolicy(def VectorIndexDefinition, policy ScalarU8AlphaPolicy, rows []columnVectorGraphAssetRow) (float32, error) {
 	var absValues []float64
-	if cfg.AlphaPolicy.Name == ScalarU8AlphaPolicyAbsQuantile {
+	mode := scalarU8AbsQuantileModeNone
+	idx := 0
+	heapSize := 0
+	need := 0
+	if policy.Name == ScalarU8AlphaPolicyAbsQuantile {
 		if def.Dimensions <= 0 {
 			return 0, fmt.Errorf("dimensions=%d must be positive", def.Dimensions)
 		}
 		if len(rows) != 0 && def.Dimensions > math.MaxInt/len(rows) {
 			return 0, errors.New("abs_quantile coordinate count overflow")
 		}
-		need := len(rows) * def.Dimensions
-		if need > 0 && need <= columnVectorGraphScalarU8AlphaAbsValuesPoolMaxCap {
-			pooled, _ := columnVectorGraphScalarU8AlphaAbsValuesPool.Get().(*[]float64)
-			if pooled == nil {
-				s := make([]float64, 0, need)
-				pooled = &s
-			} else if cap(*pooled) < need {
-				*pooled = make([]float64, 0, need)
+		need = len(rows) * def.Dimensions
+		if need > 0 {
+			idx = int((uint64(need)*uint64(policy.QuantilePPM) + 999999) / 1000000)
+			if idx <= 0 {
+				idx = 1
 			}
-			absValues = (*pooled)[:0]
-			defer putColumnVectorGraphScalarU8AlphaAbsValues(pooled)
-		} else if need > columnVectorGraphScalarU8AlphaAbsValuesPoolMaxCap {
-			absValues = make([]float64, 0, need)
+			if idx > need {
+				idx = need
+			}
+			topK := need - (idx - 1) // 1 <= topK <= need
+			switch {
+			case topK == 1:
+				mode = scalarU8AbsQuantileModeMaxOnly
+			case topK <= idx && topK <= columnVectorGraphScalarU8AlphaAbsValuesPoolMaxCap &&
+				(need > columnVectorGraphScalarU8AlphaAbsValuesPoolMaxCap || topK <= need/16):
+				mode = scalarU8AbsQuantileModeMinHeap
+				heapSize = topK
+				var pooled *[]float64
+				pooled, absValues = getColumnVectorGraphScalarU8AlphaAbsValues(topK)
+				defer putColumnVectorGraphScalarU8AlphaAbsValues(pooled)
+			case idx < topK && idx <= columnVectorGraphScalarU8AlphaAbsValuesPoolMaxCap &&
+				(need > columnVectorGraphScalarU8AlphaAbsValuesPoolMaxCap || idx <= need/16):
+				mode = scalarU8AbsQuantileModeMaxHeap
+				heapSize = idx
+				var pooled *[]float64
+				pooled, absValues = getColumnVectorGraphScalarU8AlphaAbsValues(idx)
+				defer putColumnVectorGraphScalarU8AlphaAbsValues(pooled)
+			default:
+				mode = scalarU8AbsQuantileModeQuickselect
+				if need <= columnVectorGraphScalarU8AlphaAbsValuesPoolMaxCap {
+					var pooled *[]float64
+					pooled, absValues = getColumnVectorGraphScalarU8AlphaAbsValues(need)
+					defer putColumnVectorGraphScalarU8AlphaAbsValues(pooled)
+				} else {
+					absValues = make([]float64, 0, need)
+				}
+			}
 		}
 	}
 	maxAbs := float64(0)
+	minValidAbs := math.Inf(1)
 	for rowIdx, row := range rows {
 		if len(row.Vector) != def.Dimensions {
 			return 0, fmt.Errorf("row %d vector dimensions=%d want %d", rowIdx, len(row.Vector), def.Dimensions)
@@ -2031,42 +2139,152 @@ func computeColumnVectorGraphScalarU8GranuleAlpha(def VectorIndexDefinition, q Q
 				invNorm = computed
 			}
 		}
-		for _, value := range row.Vector {
-			normalized := float64(value) * float64(invNorm)
-			if math.IsNaN(normalized) || math.IsInf(normalized, 0) {
-				return 0, fmt.Errorf("row %d normalized coordinate is not finite", rowIdx)
+		invNorm64 := float64(invNorm)
+		switch mode {
+		case scalarU8AbsQuantileModeMinHeap:
+			if len(absValues) == heapSize {
+				for _, value := range row.Vector {
+					normalized := float64(value) * invNorm64
+					if math.IsNaN(normalized) || math.IsInf(normalized, 0) {
+						return 0, fmt.Errorf("row %d normalized coordinate is not finite", rowIdx)
+					}
+					abs := math.Abs(normalized)
+					if abs > maxAbs {
+						maxAbs = abs
+					}
+					if abs > 0 && abs < minValidAbs && validColumnVectorGraphScalarU8Alpha(float32(abs)) {
+						minValidAbs = abs
+					}
+					if abs > absValues[0] {
+						absValues[0] = abs
+						siftDownMinHeapFloat64(absValues, 0)
+					}
+				}
+			} else {
+				for _, value := range row.Vector {
+					normalized := float64(value) * invNorm64
+					if math.IsNaN(normalized) || math.IsInf(normalized, 0) {
+						return 0, fmt.Errorf("row %d normalized coordinate is not finite", rowIdx)
+					}
+					abs := math.Abs(normalized)
+					if abs > maxAbs {
+						maxAbs = abs
+					}
+					if abs > 0 && abs < minValidAbs && validColumnVectorGraphScalarU8Alpha(float32(abs)) {
+						minValidAbs = abs
+					}
+					if len(absValues) < heapSize {
+						absValues = append(absValues, abs)
+						if len(absValues) == heapSize {
+							heapifyMinFloat64(absValues)
+						}
+					} else if abs > absValues[0] {
+						absValues[0] = abs
+						siftDownMinHeapFloat64(absValues, 0)
+					}
+				}
 			}
-			abs := math.Abs(normalized)
-			if abs > maxAbs {
-				maxAbs = abs
+		case scalarU8AbsQuantileModeMaxHeap:
+			if len(absValues) == heapSize {
+				for _, value := range row.Vector {
+					normalized := float64(value) * invNorm64
+					if math.IsNaN(normalized) || math.IsInf(normalized, 0) {
+						return 0, fmt.Errorf("row %d normalized coordinate is not finite", rowIdx)
+					}
+					abs := math.Abs(normalized)
+					if abs > maxAbs {
+						maxAbs = abs
+					}
+					if abs > 0 && abs < minValidAbs && validColumnVectorGraphScalarU8Alpha(float32(abs)) {
+						minValidAbs = abs
+					}
+					if abs < absValues[0] {
+						absValues[0] = abs
+						siftDownMaxHeapFloat64(absValues, 0)
+					}
+				}
+			} else {
+				for _, value := range row.Vector {
+					normalized := float64(value) * invNorm64
+					if math.IsNaN(normalized) || math.IsInf(normalized, 0) {
+						return 0, fmt.Errorf("row %d normalized coordinate is not finite", rowIdx)
+					}
+					abs := math.Abs(normalized)
+					if abs > maxAbs {
+						maxAbs = abs
+					}
+					if abs > 0 && abs < minValidAbs && validColumnVectorGraphScalarU8Alpha(float32(abs)) {
+						minValidAbs = abs
+					}
+					if len(absValues) < heapSize {
+						absValues = append(absValues, abs)
+						if len(absValues) == heapSize {
+							heapifyMaxFloat64(absValues)
+						}
+					} else if abs < absValues[0] {
+						absValues[0] = abs
+						siftDownMaxHeapFloat64(absValues, 0)
+					}
+				}
 			}
-			if cfg.AlphaPolicy.Name == ScalarU8AlphaPolicyAbsQuantile {
+		case scalarU8AbsQuantileModeQuickselect:
+			for _, value := range row.Vector {
+				normalized := float64(value) * invNorm64
+				if math.IsNaN(normalized) || math.IsInf(normalized, 0) {
+					return 0, fmt.Errorf("row %d normalized coordinate is not finite", rowIdx)
+				}
+				abs := math.Abs(normalized)
+				if abs > maxAbs {
+					maxAbs = abs
+				}
+				if abs > 0 && abs < minValidAbs && validColumnVectorGraphScalarU8Alpha(float32(abs)) {
+					minValidAbs = abs
+				}
 				absValues = append(absValues, abs)
+			}
+		case scalarU8AbsQuantileModeMaxOnly:
+			for _, value := range row.Vector {
+				normalized := float64(value) * invNorm64
+				if math.IsNaN(normalized) || math.IsInf(normalized, 0) {
+					return 0, fmt.Errorf("row %d normalized coordinate is not finite", rowIdx)
+				}
+				abs := math.Abs(normalized)
+				if abs > maxAbs {
+					maxAbs = abs
+				}
+				if abs > 0 && abs < minValidAbs && validColumnVectorGraphScalarU8Alpha(float32(abs)) {
+					minValidAbs = abs
+				}
+			}
+		default:
+			for _, value := range row.Vector {
+				normalized := float64(value) * invNorm64
+				if math.IsNaN(normalized) || math.IsInf(normalized, 0) {
+					return 0, fmt.Errorf("row %d normalized coordinate is not finite", rowIdx)
+				}
+				abs := math.Abs(normalized)
+				if abs > maxAbs {
+					maxAbs = abs
+				}
 			}
 		}
 	}
 	alpha64 := maxAbs
-	if cfg.AlphaPolicy.Name == ScalarU8AlphaPolicyAbsQuantile {
-		if len(absValues) == 0 {
+	if policy.Name == ScalarU8AlphaPolicyAbsQuantile {
+		if need == 0 {
 			return 0, errors.New("abs_quantile has no coordinates")
 		}
-		idx := int((uint64(len(absValues))*uint64(cfg.AlphaPolicy.QuantilePPM) + 999999) / 1000000)
-		if idx <= 0 {
-			idx = 1
+		switch mode {
+		case scalarU8AbsQuantileModeMaxOnly:
+			alpha64 = maxAbs
+		case scalarU8AbsQuantileModeMinHeap, scalarU8AbsQuantileModeMaxHeap:
+			alpha64 = absValues[0]
+		default:
+			alpha64 = quickselectFloat64(absValues, idx-1)
 		}
-		if idx > len(absValues) {
-			idx = len(absValues)
-		}
-		alpha64 = quickselectFloat64(absValues, idx-1)
 		if !validColumnVectorGraphScalarU8Alpha(float32(alpha64)) && maxAbs > 0 {
-			best := math.Inf(1)
-			for _, candidate := range absValues {
-				if candidate < best && validColumnVectorGraphScalarU8Alpha(float32(candidate)) {
-					best = candidate
-				}
-			}
-			if !math.IsInf(best, 1) {
-				alpha64 = best
+			if !math.IsInf(minValidAbs, 1) {
+				alpha64 = minValidAbs
 			} else if validColumnVectorGraphScalarU8Alpha(float32(maxAbs)) {
 				alpha64 = maxAbs
 			}

@@ -536,6 +536,38 @@ func TestW19_1_ByteChunkStrongPoolWorkloadShiftRecovery(t *testing.T) {
 	if got512 == nil || &got512[0] != &big512[0] {
 		t.Fatalf("get(512 KiB) did not return displaced 512 KiB chunk")
 	}
+
+	// 3. Same-bucket incompatible workload shift: fill bucket 7 (256..512 KiB)
+	//    with 32 x 512 KiB chunks (16 MiB). Another 512 KiB must be rejected
+	//    without mutation, while 320 KiB chunks (same bucket 7, but 512 KiB >
+	//    400 KiB 1.25x limit) must displace cold 512 KiB entries, survive GC,
+	//    and be reused on get(320 KiB).
+	w19DrainStrongPools()
+	for i := 0; i < 32; i++ {
+		if !nativeByteChunkStrongPool.put(make([]byte, 512<<10)) {
+			t.Fatalf("failed to seed bucket-7 512 KiB chunk %d", i)
+		}
+	}
+	if nativeByteChunkStrongPool.put(make([]byte, 512<<10)) {
+		t.Fatalf("duplicate 512 KiB put unexpectedly displaced compatible 512 KiB entries")
+	}
+	if got := nativeByteChunkStrongPool.retainedBytes(); got != nativeJSONTxnByteChunkStrongMaxBytes {
+		t.Fatalf("rejected 512 KiB put mutated retainedBytes=%d", got)
+	}
+	c320 := make([]byte, 320<<10)
+	if !nativeByteChunkStrongPool.put(c320) {
+		t.Fatalf("320 KiB chunk starved by incompatible 512 KiB entries in same bucket 7")
+	}
+	if got := nativeByteChunkStrongPool.retainedBytes(); got > nativeJSONTxnByteChunkStrongMaxBytes {
+		t.Fatalf("retainedBytes=%d exceeded 16 MiB cap after same-bucket displacement", got)
+	}
+	for i := 0; i < 3; i++ {
+		runtime.GC()
+	}
+	got320 := nativeByteChunkStrongPool.get(320<<10, 512<<10)
+	if got320 == nil || &got320[0] != &c320[0] {
+		t.Fatalf("get(320 KiB) did not return displaced 320 KiB chunk after GC")
+	}
 }
 
 func TestW19_1_ConcurrentRaceStress(t *testing.T) {

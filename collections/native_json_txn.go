@@ -735,6 +735,52 @@ func (p *nativeByteChunkFreelist) evictColdestOtherLocked(incomingCls int, need 
 	return freed
 }
 
+func (p *nativeByteChunkFreelist) incompatBytesInBucketLocked(cls, c int) int64 {
+	upper := c + (c >> 2)
+	if upper < c {
+		upper = p.maxCap
+	}
+	var total int64
+	for _, ev := range p.buckets[cls] {
+		if ec := cap(ev); ec < c || ec > upper {
+			total += int64(ec)
+		}
+	}
+	return total
+}
+
+// evictIncompatInBucketLocked removes incompatible entries (cap < c || cap > c+(c>>2))
+// from p.buckets[cls] in a single O(N) pass (oldest first) until at least need bytes
+// are freed. Caller must hold p.mu and have verified
+// incompatBytesInBucketLocked(cls, c) >= need.
+func (p *nativeByteChunkFreelist) evictIncompatInBucketLocked(cls, c int, need int64) int64 {
+	upper := c + (c >> 2)
+	if upper < c {
+		upper = p.maxCap
+	}
+	b := p.buckets[cls]
+	var freed int64
+	kept := 0
+	for i := 0; i < len(b); i++ {
+		ch := b[i]
+		if freed < need {
+			if ec := cap(ch); ec < c || ec > upper {
+				freed += int64(ec)
+				b[i] = nil
+				continue
+			}
+		}
+		if kept != i {
+			b[kept] = ch
+			b[i] = nil
+		}
+		kept++
+	}
+	p.buckets[cls] = b[:kept]
+	p.bucketBytes[cls] -= freed
+	return freed
+}
+
 func (p *nativeByteChunkFreelist) put(ch []byte) bool {
 	if p == nil {
 		return false
@@ -751,11 +797,23 @@ func (p *nativeByteChunkFreelist) put(ch []byte) bool {
 	p.mu.Lock()
 	if sz > p.maxBytes-p.bytes {
 		need := sz - (p.maxBytes - p.bytes)
-		if p.bytes-p.bucketBytes[cls] < need {
-			p.mu.Unlock()
-			return false
+		otherBytes := p.bytes - p.bucketBytes[cls]
+		var freed int64
+		if otherBytes >= need {
+			freed = p.evictColdestOtherLocked(cls, need)
+		} else {
+			shortfall := need - otherBytes
+			if p.incompatBytesInBucketLocked(cls, c) < shortfall {
+				p.mu.Unlock()
+				return false
+			}
+			if otherBytes > 0 {
+				freed = p.evictColdestOtherLocked(cls, otherBytes)
+			}
+			if rem := need - freed; rem > 0 {
+				freed += p.evictIncompatInBucketLocked(cls, c, rem)
+			}
 		}
-		freed := p.evictColdestOtherLocked(cls, need)
 		p.buckets[cls] = append(p.buckets[cls], ch[:cap(ch):cap(ch)])
 		p.bucketBytes[cls] += sz
 		p.bytes = p.bytes - freed + sz

@@ -609,14 +609,15 @@ func TestBgStorageMaintain_MultiDBGateContentionZeroRetrySpinAndZeroIdleWakeups(
 		dbs[i].bgStorageMaintain.Start(dbs[i], interval)
 	}
 
-	// Wait for DB-0..19 to finish their initial audit and latch clean.
+	// Wait for DB-0..19 to finish their initial audit, latch clean, and park their
+	// 0-Hz idle timers (so runOnceMode has completed runs.Add(1) before assertions).
 	deadline := time.Now().Add(10 * time.Second)
 	for time.Now().Before(deadline) {
 		allLatched := true
 		for i := 0; i < numDBs; i++ {
 			w := &dbs[i].bgStorageMaintain
 			w.stateMu.Lock()
-			latched := w.hasCleanLatch
+			latched := w.hasCleanLatch && w.timerParked
 			w.stateMu.Unlock()
 			if !latched {
 				allLatched = false
@@ -665,12 +666,16 @@ func TestBgStorageMaintain_MultiDBGateContentionZeroRetrySpinAndZeroIdleWakeups(
 	if err := dbs[1].Checkpoint(); err != nil {
 		t.Fatalf("Checkpoint k-wake: %v", err)
 	}
+	reLatched := false
 	wakeDeadline := time.Now().Add(3 * time.Second)
 	for time.Now().Before(wakeDeadline) {
 		if planCalls[1].Load() >= 2 {
 			w1 := &dbs[1].bgStorageMaintain
 			w1.stateMu.Lock()
-			reLatched := w1.hasCleanLatch
+			// Wait for timerParked as well as hasCleanLatch so runOnceMode has
+			// finished incrementing w1.runs and parked the 0-Hz idle timer before
+			// snapshotting runsAfterWake for the post-relatch idle window.
+			reLatched = w1.hasCleanLatch && w1.timerParked
 			w1.stateMu.Unlock()
 			if reLatched {
 				break
@@ -678,9 +683,26 @@ func TestBgStorageMaintain_MultiDBGateContentionZeroRetrySpinAndZeroIdleWakeups(
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	if planCalls[1].Load() != 2 || dbs[1].bgStorageMaintain.runs.Load() != 2 {
-		t.Fatalf("db[1]: expected write to wake 0-Hz worker once and re-latch (runs=2 plans=2), got runs=%d plans=%d",
+	if !reLatched {
+		t.Fatalf("db[1]: did not re-latch clean after wake write (runs=%d plans=%d)",
 			dbs[1].bgStorageMaintain.runs.Load(), planCalls[1].Load())
+	}
+	runsAfterWake := dbs[1].bgStorageMaintain.runs.Load()
+	plansAfterWake := planCalls[1].Load()
+	// Set() clears the 0-Hz latch before Checkpoint() finishes flushing; under
+	// slower disk I/O (e.g. macOS APFS F_FULLFSYNC), multiple 60ms ticks can
+	// overlap Checkpoint (deferring on queue backlog or running a pre-Checkpoint
+	// audit followed by the post-Checkpoint audit). Assert that db[1] did wake
+	// and run a post-write audit, re-latched clean with its 0-Hz timer parked,
+	// and stays completely flat across a 6*interval post-relatch idle window.
+	if plansAfterWake < 2 || runsAfterWake < plansAfterWake {
+		t.Fatalf("db[1]: expected write to wake 0-Hz worker for audit and re-latch (plans>=2, runs>=plans), got runs=%d plans=%d",
+			runsAfterWake, plansAfterWake)
+	}
+	time.Sleep(6 * interval)
+	if dbs[1].bgStorageMaintain.runs.Load() != runsAfterWake || planCalls[1].Load() != plansAfterWake {
+		t.Fatalf("db[1]: expected 0 idle wakeups after re-latching clean (runs=%d plans=%d), got runs=%d plans=%d",
+			runsAfterWake, plansAfterWake, dbs[1].bgStorageMaintain.runs.Load(), planCalls[1].Load())
 	}
 	for i := 2; i < numDBs; i++ {
 		if dbs[i].bgStorageMaintain.runs.Load() != 1 || planCalls[i].Load() != 1 {

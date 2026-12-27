@@ -78,11 +78,23 @@ var decodeScratchOversizeDropsTotal atomic.Uint64
 var decodeScratchOversizeDroppedBytesTotal atomic.Uint64
 
 func DecodeScratchStatsSnapshot() DecodeScratchStats {
+	smallDecodeScratchPool.mu.Lock()
+	smallEntries := smallDecodeScratchPool.entries
+	smallRetainedBuffers := decodeScratchSmallPoolRetainedBuffers.Load()
+	smallRetainedBytes := decodeScratchSmallPoolRetainedBytes.Load()
+	smallDecodeScratchPool.mu.Unlock()
+
+	largeDecodeScratchPool.mu.Lock()
+	largeEntries := largeDecodeScratchPool.entries
+	largeRetainedBuffers := decodeScratchLargePoolRetainedBuffers.Load()
+	largeRetainedBytes := decodeScratchLargePoolRetainedBytes.Load()
+	largeDecodeScratchPool.mu.Unlock()
+
 	return DecodeScratchStats{
 		SmallPoolMaxEntries:      smallDecodeScratchPoolEntries,
-		SmallPoolEntries:         int(smallDecodeScratchEntries.Load()),
-		SmallPoolRetainedBuffers: decodeScratchSmallPoolRetainedBuffers.Load(),
-		SmallPoolRetainedBytes:   decodeScratchSmallPoolRetainedBytes.Load(),
+		SmallPoolEntries:         smallEntries,
+		SmallPoolRetainedBuffers: smallRetainedBuffers,
+		SmallPoolRetainedBytes:   smallRetainedBytes,
 		SmallPoolGetsTotal:       decodeScratchSmallPoolGetsTotal.Load(),
 		SmallPoolHitsTotal:       decodeScratchSmallPoolHitsTotal.Load(),
 		SmallPoolMissesTotal:     decodeScratchSmallPoolMissesTotal.Load(),
@@ -94,9 +106,9 @@ func DecodeScratchStatsSnapshot() DecodeScratchStats {
 		SmallAllocatedBytesTotal: decodeScratchSmallAllocatedBytesTotal.Load(),
 
 		LargePoolMaxEntries:      largeDecodeScratchPoolEntries,
-		LargePoolEntries:         int(largeDecodeScratchEntries.Load()),
-		LargePoolRetainedBuffers: decodeScratchLargePoolRetainedBuffers.Load(),
-		LargePoolRetainedBytes:   decodeScratchLargePoolRetainedBytes.Load(),
+		LargePoolEntries:         largeEntries,
+		LargePoolRetainedBuffers: largeRetainedBuffers,
+		LargePoolRetainedBytes:   largeRetainedBytes,
 		LargePoolGetsTotal:       decodeScratchLargePoolGetsTotal.Load(),
 		LargePoolHitsTotal:       decodeScratchLargePoolHitsTotal.Load(),
 		LargePoolMissesTotal:     decodeScratchLargePoolMissesTotal.Load(),

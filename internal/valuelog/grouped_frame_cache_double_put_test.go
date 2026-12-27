@@ -10,15 +10,8 @@ func TestGroupedFrameCacheStoreEntry_TinyLFURejectWindowNoDoublePut(t *testing.T
 	if classCap != targetCap {
 		t.Fatalf("unexpected classCap=%d want=%d", classCap, targetCap)
 	}
-drain:
-	for {
-		select {
-		case <-smallDecodeScratchPools[cls]:
-			smallDecodeScratchEntries.Add(-1)
-		default:
-			break drain
-		}
-	}
+	drainSmallDecodeScratchClassForTest(cls)
+	t.Cleanup(func() { drainSmallDecodeScratchClassForTest(cls) })
 
 	c := newGroupedFrameCache(nil, 4, 1<<20, 1<<20, nil)
 	c.shards = c.shards[:1]
@@ -54,17 +47,7 @@ drain:
 		t.Fatal("expected cold entry to be admitted into scan window")
 	}
 
-	returned := 0
-collect:
-	for {
-		select {
-		case <-smallDecodeScratchPools[cls]:
-			smallDecodeScratchEntries.Add(-1)
-			returned++
-		default:
-			break collect
-		}
-	}
+	returned := drainSmallDecodeScratchClassForTest(cls)
 	if returned != 1 {
 		t.Fatalf("oversized pooled buffer returned %d times to decodeScratch pool, want exactly 1", returned)
 	}

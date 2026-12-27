@@ -335,7 +335,120 @@ const (
 	textV2RewriteNormPoolMaxEntryCount   = 4096
 	textV2RewriteNormPoolMaxTotalEntries = 65536
 	textV2RewriteNormPoolSlots           = 16
+
+	textV2RewriteGlobalPoolMaxBytes    = 16 << 20
+	textV2RewriteGlobalPoolMaxSliceCap = 1 << 16
+	textV2RewriteGlobalPoolMaxEntries  = 1024
 )
+
+// textV2RewriteGlobalEntryFreelist is a process-wide, GC-surviving,
+// byte-bounded freelist of pointer-free []textV2RewriteValidityEntry slices
+// reused across short-lived textV2RewriteBlockCache instances.
+type textV2RewriteGlobalEntryFreelist struct {
+	mu         sync.Mutex
+	items      [][]textV2RewriteValidityEntry
+	totalBytes int
+}
+
+var textV2RewriteGlobalEntryPool textV2RewriteGlobalEntryFreelist
+
+func (p *textV2RewriteGlobalEntryFreelist) getBestFit(entryCount, maxCap int) ([]textV2RewriteValidityEntry, bool) {
+	if entryCount <= 0 || entryCount > textV2RewriteGlobalPoolMaxSliceCap || maxCap < entryCount {
+		return nil, false
+	}
+	upper := entryCount + entryCount/2
+	if maxCap < upper {
+		upper = maxCap
+	}
+	if upper > textV2RewriteGlobalPoolMaxSliceCap {
+		upper = textV2RewriteGlobalPoolMaxSliceCap
+	}
+
+	p.mu.Lock()
+	bestIdx := -1
+	bestCap := 0
+	for i := len(p.items) - 1; i >= 0; i-- {
+		c := cap(p.items[i])
+		if c < entryCount || c > upper {
+			continue
+		}
+		if c == entryCount {
+			bestIdx = i
+			bestCap = c
+			break
+		}
+		if bestIdx < 0 || c < bestCap {
+			bestIdx = i
+			bestCap = c
+		}
+	}
+	if bestIdx < 0 {
+		p.mu.Unlock()
+		return nil, false
+	}
+	s := p.items[bestIdx]
+	last := len(p.items) - 1
+	if bestIdx != last {
+		p.items[bestIdx] = p.items[last]
+	}
+	p.items[last] = nil
+	p.items = p.items[:last]
+	p.totalBytes -= textV2RewriteValidityEntriesBytes(s)
+	if p.totalBytes < 0 {
+		p.totalBytes = 0
+	}
+	p.mu.Unlock()
+	return s[:0], true
+}
+
+func (p *textV2RewriteGlobalEntryFreelist) put(s []textV2RewriteValidityEntry) bool {
+	c := cap(s)
+	if c <= 0 || c > textV2RewriteGlobalPoolMaxSliceCap {
+		return false
+	}
+	sliceBytes := textV2RewriteValidityEntriesBytes(s)
+	if sliceBytes <= 0 || sliceBytes > textV2RewriteGlobalPoolMaxBytes {
+		return false
+	}
+	s = s[:0]
+
+	p.mu.Lock()
+	if len(p.items) >= textV2RewriteGlobalPoolMaxEntries || p.totalBytes+sliceBytes > textV2RewriteGlobalPoolMaxBytes {
+		drop := 0
+		for drop < len(p.items) && (len(p.items)-drop >= textV2RewriteGlobalPoolMaxEntries || p.totalBytes+sliceBytes > textV2RewriteGlobalPoolMaxBytes) {
+			p.totalBytes -= textV2RewriteValidityEntriesBytes(p.items[drop])
+			drop++
+		}
+		if drop > 0 {
+			copy(p.items, p.items[drop:])
+			clear(p.items[len(p.items)-drop:])
+			p.items = p.items[:len(p.items)-drop]
+		}
+		if p.totalBytes < 0 {
+			p.totalBytes = 0
+		}
+	}
+	p.items = append(p.items, s)
+	p.totalBytes += sliceBytes
+	p.mu.Unlock()
+	return true
+}
+
+func (p *textV2RewriteGlobalEntryFreelist) drain() {
+	p.mu.Lock()
+	clear(p.items)
+	p.items = p.items[:0]
+	p.totalBytes = 0
+	p.mu.Unlock()
+}
+
+func (p *textV2RewriteGlobalEntryFreelist) stats() (count int, totalBytes int) {
+	p.mu.Lock()
+	count = len(p.items)
+	totalBytes = p.totalBytes
+	p.mu.Unlock()
+	return count, totalBytes
+}
 
 func textV2RewriteBlockCacheMinIndexBytes() int {
 	return textV2RewriteBlockCacheMinSlots*int(unsafe.Sizeof(int32(0))) +
@@ -482,16 +595,21 @@ func (cache *textV2RewriteBlockCache) recycleNormEntriesWithHeadroom(entries []t
 	entryCap := cap(entries)
 	if entryCap <= 0 || entryCap > textV2RewriteNormPoolMaxEntryCount || cache.normEntryPoolLen >= textV2RewriteNormPoolSlots {
 		cache.releaseDecoded(cowBytes)
+		if entryCap > 0 {
+			textV2RewriteGlobalEntryPool.put(entries)
+		}
 		return
 	}
 	if entryCap > textV2RewriteNormPoolMaxTotalEntries-cache.normEntryPoolEntries {
 		cache.releaseDecoded(cowBytes)
+		textV2RewriteGlobalEntryPool.put(entries)
 		return
 	}
 	retained := textV2RewriteValidityEntriesBytes(entries)
 	maxBytes := cache.effectiveMaxBytes()
 	if reservedBytes < 0 || cache.entryRetainedBytes+cache.normPoolRetainedBytes+retained+reservedBytes+cache.indexBytes()+cache.scratchBytes() > maxBytes {
 		cache.releaseDecoded(cowBytes)
+		textV2RewriteGlobalEntryPool.put(entries)
 		return
 	}
 	cache.normEntryPool[cache.normEntryPoolLen] = textV2RewritePooledNormSlice{
@@ -532,6 +650,9 @@ func (cache *textV2RewriteBlockCache) dropOnePooledNormSlice() bool {
 	}
 	cache.syncRetainedBytes()
 	_ = cache.resizeCOWLease()
+	if cap(item.entries) > 0 {
+		textV2RewriteGlobalEntryPool.put(item.entries)
+	}
 	return true
 }
 
@@ -551,7 +672,13 @@ func (cache *textV2RewriteBlockCache) clearNormEntryPool() {
 		return
 	}
 	hadCharge := cache.normPoolCOWBytes > 0
-	clear(cache.normEntryPool[:cache.normEntryPoolLen])
+	for i := 0; i < cache.normEntryPoolLen; i++ {
+		entries := cache.normEntryPool[i].entries
+		cache.normEntryPool[i] = textV2RewritePooledNormSlice{}
+		if cap(entries) > 0 {
+			textV2RewriteGlobalEntryPool.put(entries)
+		}
+	}
 	cache.normEntryPoolLen = 0
 	cache.normEntryPoolEntries = 0
 	cache.normPoolRetainedBytes = 0
@@ -678,6 +805,22 @@ func (cache *textV2RewriteBlockCache) close() {
 	if cache == nil {
 		return
 	}
+	for i := range cache.nodes {
+		node := &cache.nodes[i]
+		if node.live && node.poolable && cap(node.entries) > 0 {
+			entries := node.entries
+			node.entries = nil
+			node.live = false
+			textV2RewriteGlobalEntryPool.put(entries)
+		}
+	}
+	for i := 0; i < cache.normEntryPoolLen; i++ {
+		entries := cache.normEntryPool[i].entries
+		cache.normEntryPool[i] = textV2RewritePooledNormSlice{}
+		if cap(entries) > 0 {
+			textV2RewriteGlobalEntryPool.put(entries)
+		}
+	}
 	cache.slots = nil
 	cache.nodes = nil
 	cache.count = 0
@@ -694,7 +837,6 @@ func (cache *textV2RewriteBlockCache) close() {
 	cache.liveCharge = 0
 	cache.normPoolCOWBytes = 0
 	cache.normPoolRetainedBytes = 0
-	clear(cache.normEntryPool[:cache.normEntryPoolLen])
 	cache.normEntryPoolLen = 0
 	cache.normEntryPoolEntries = 0
 	cache.srcCharge = 0
@@ -954,16 +1096,52 @@ func acquireTextV2RewriteEntries(entryCount int, reserve func(int) (uint64, erro
 		if err != nil {
 			return nil, 0, false, err
 		}
-		entries = make([]textV2RewriteValidityEntry, 0, entryCount)
-		if pool != nil && pool.cowLease != nil && cap(entries) > entryCount &&
+		var globalHit bool
+		if entryCount > 0 {
+			maxCap := entryCount
+			if pool != nil {
+				maxCap = entryCount + entryCount/2
+				maxBytes := pool.effectiveMaxBytes()
+				idxBytes := pool.indexBytes()
+				if minIndex := textV2RewriteBlockCacheMinIndexBytes(); idxBytes < minIndex {
+					idxBytes = minIndex
+				}
+				overhead := pool.entryRetainedBytes + idxBytes + pool.scratchBytes()
+				availEntries := entryCount
+				if maxBytes > overhead {
+					entrySize := int(unsafe.Sizeof(textV2RewriteValidityEntry{}))
+					if n := (maxBytes - overhead) / entrySize; n > availEntries {
+						availEntries = n
+					}
+				}
+				if availEntries < maxCap {
+					maxCap = availEntries
+				}
+			}
+			entries, globalHit = textV2RewriteGlobalEntryPool.getBestFit(entryCount, maxCap)
+		}
+		if globalHit && pool != nil && pool.cowLease != nil && cap(entries) > entryCount &&
 			cowBytes == textV2RewriteValidityEntriesCOWCharge(entryCount) {
 			var recErr error
 			cowBytes, recErr = pool.reconcileDecodedCOW(cowBytes, cap(entries))
 			if recErr != nil {
-				if release != nil {
-					release(cowBytes)
+				textV2RewriteGlobalEntryPool.put(entries)
+				entries = nil
+				globalHit = false
+			}
+		}
+		if !globalHit {
+			entries = make([]textV2RewriteValidityEntry, 0, entryCount)
+			if pool != nil && pool.cowLease != nil && cap(entries) > entryCount &&
+				cowBytes == textV2RewriteValidityEntriesCOWCharge(entryCount) {
+				var recErr error
+				cowBytes, recErr = pool.reconcileDecodedCOW(cowBytes, cap(entries))
+				if recErr != nil {
+					if release != nil {
+						release(cowBytes)
+					}
+					return nil, 0, false, recErr
 				}
-				return nil, 0, false, recErr
 			}
 		}
 	}
@@ -1111,8 +1289,13 @@ func (cache *textV2RewriteBlockCache) evictHandleWithOptions(h int32, recycle bo
 	cache.syncRetainedBytes()
 	if recycle && poolable && (keyKind == textV2RewriteBlockKindNorm || keyKind == textV2RewriteBlockKindDocMap) {
 		cache.recycleNormEntriesWithHeadroom(entries, cowBytes, reservedBytes)
-	} else if cowBytes > 0 {
-		cache.releaseDecoded(cowBytes)
+	} else {
+		if cowBytes > 0 {
+			cache.releaseDecoded(cowBytes)
+		}
+		if poolable && cap(entries) > 0 {
+			textV2RewriteGlobalEntryPool.put(entries)
+		}
 	}
 }
 

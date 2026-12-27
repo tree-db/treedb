@@ -139,6 +139,8 @@ func w20RewriteNormWithSnapshot(tb testing.TB, d *backenddb.DB, fn func(*backend
 }
 
 func TestW20RewriteNormExactCapAndCOWParity(t *testing.T) {
+	textV2RewriteGlobalEntryPool.drain()
+	defer textV2RewriteGlobalEntryPool.drain()
 	entryCounts := []int{0, 1, 17, 127, 128, 129, 4096}
 	cache, budget := w20RewriteNormNewCOWCache(t, textV2RewriteBlockCacheDefaultMaxBytes)
 	defer func() {
@@ -204,6 +206,7 @@ func TestW20RewriteNormExactCapAndCOWParity(t *testing.T) {
 	}
 
 	// Second pass via cache.normBlockAt against real blocks confirms exact cap == entryCount.
+	textV2RewriteGlobalEntryPool.drain()
 	d, _ := w20RewriteNormOpenFixture(t, 2, 2)
 	defer func() { _ = d.Close() }()
 	w20RewriteNormWithSnapshot(t, d, func(snap *backenddb.Snapshot, catalog *collectionCatalog, searchCtx *textV2SearchContext) {

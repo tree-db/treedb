@@ -2964,3 +2964,103 @@ done:
 	VZEROUPPER
 	MOVQ DX, ret+40(FP)
 	RET
+
+// func filterUint8RangeMaskAVX2(src *byte, n int, low uint8, high uint8, dst *uint64) int
+// Requires: AVX, AVX2, POPCNT
+TEXT ·filterUint8RangeMaskAVX2(SB), NOSPLIT, $0-40
+	MOVQ         src+0(FP), AX
+	MOVQ         n+8(FP), CX
+	MOVBLZX      low+16(FP), DX
+	MOVBLZX      high+17(FP), BX
+	MOVQ         dst+24(FP), SI
+	SUBL         DX, BX
+	VMOVD        DX, X0
+	VPBROADCASTB X0, Y1
+	VMOVD        BX, X0
+	VPBROADCASTB X0, Y0
+	VPXOR        Y2, Y2, Y2
+	XORQ         DX, DX
+
+loop64:
+	CMPQ      CX, $0x00000040
+	JL        done
+	VMOVDQU   (AX), Y3
+	VMOVDQU   32(AX), Y4
+	VPSUBB    Y1, Y3, Y3
+	VPSUBB    Y1, Y4, Y4
+	VPSUBUSB  Y0, Y3, Y3
+	VPSUBUSB  Y0, Y4, Y4
+	VPCMPEQB  Y2, Y3, Y3
+	VPCMPEQB  Y2, Y4, Y4
+	VPMOVMSKB Y3, BX
+	VPMOVMSKB Y4, DI
+	SHLQ      $0x20, DI
+	ORQ       DI, BX
+	MOVQ      BX, (SI)
+	POPCNTQ   BX, BX
+	ADDQ      BX, DX
+	ADDQ      $0x00000040, AX
+	ADDQ      $0x00000008, SI
+	SUBQ      $0x00000040, CX
+	JMP       loop64
+
+done:
+	VZEROUPPER
+	MOVQ DX, ret+32(FP)
+	RET
+
+// func filterUint16RangeMaskAVX2(src *byte, n int, low uint16, high uint16, dst *uint64) int
+// Requires: AVX, AVX2, POPCNT
+TEXT ·filterUint16RangeMaskAVX2(SB), NOSPLIT, $0-40
+	MOVQ         src+0(FP), AX
+	MOVQ         n+8(FP), CX
+	MOVWLZX      low+16(FP), DX
+	MOVWLZX      high+18(FP), BX
+	MOVQ         dst+24(FP), SI
+	SUBL         DX, BX
+	VMOVD        DX, X0
+	VPBROADCASTW X0, Y1
+	VMOVD        BX, X0
+	VPBROADCASTW X0, Y0
+	VPXOR        Y2, Y2, Y2
+	XORQ         DX, DX
+
+loop64:
+	CMPQ      CX, $0x00000040
+	JL        done
+	VMOVDQU   (AX), Y3
+	VMOVDQU   32(AX), Y4
+	VMOVDQU   64(AX), Y5
+	VMOVDQU   96(AX), Y6
+	VPSUBW    Y1, Y3, Y3
+	VPSUBW    Y1, Y4, Y4
+	VPSUBW    Y1, Y5, Y5
+	VPSUBW    Y1, Y6, Y6
+	VPSUBUSW  Y0, Y3, Y3
+	VPSUBUSW  Y0, Y4, Y4
+	VPSUBUSW  Y0, Y5, Y5
+	VPSUBUSW  Y0, Y6, Y6
+	VPCMPEQW  Y2, Y3, Y3
+	VPCMPEQW  Y2, Y4, Y4
+	VPCMPEQW  Y2, Y5, Y5
+	VPCMPEQW  Y2, Y6, Y6
+	VPACKSSWB Y4, Y3, Y3
+	VPERMQ    $0xd8, Y3, Y3
+	VPACKSSWB Y6, Y5, Y5
+	VPERMQ    $0xd8, Y5, Y5
+	VPMOVMSKB Y3, BX
+	VPMOVMSKB Y5, DI
+	SHLQ      $0x20, DI
+	ORQ       DI, BX
+	MOVQ      BX, (SI)
+	POPCNTQ   BX, BX
+	ADDQ      BX, DX
+	ADDQ      $0x00000080, AX
+	ADDQ      $0x00000008, SI
+	SUBQ      $0x00000040, CX
+	JMP       loop64
+
+done:
+	VZEROUPPER
+	MOVQ DX, ret+32(FP)
+	RET

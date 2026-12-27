@@ -51,6 +51,10 @@ func main() {
 	// 6. Vectorized int64 range predicate -> 64-bit word bitmask + match count.
 	genFilterInt64RangeMask()
 
+	// 7. Fused uint8/uint16 range predicate -> 64-bit word bitmask + match count.
+	genFilterUint8RangeMask()
+	genFilterUint16RangeMask()
+
 	Generate()
 }
 
@@ -1827,6 +1831,154 @@ func genFilterInt64RangeMask() {
 	ADDQ(cnt, total)
 
 	ADDQ(U32(512), src)
+	ADDQ(U32(8), dst)
+	SUBQ(U32(64), n)
+	JMP(LabelRef("loop64"))
+
+	Label("done")
+	VZEROUPPER()
+	Store(total, ReturnIndex(0))
+	RET()
+}
+
+// ============================================================================
+// 7. Fused uint8/uint16 range predicate -> 64-bit word bitmask + match count
+// ============================================================================
+
+func genFilterUint8RangeMask() {
+	TEXT("filterUint8RangeMaskAVX2", NOSPLIT, "func(src *byte, n int, low uint8, high uint8, dst *uint64) int")
+	Pragma("noescape")
+	Doc("filterUint8RangeMaskAVX2 evaluates low <= src[i] <= high (with low <= high) for full 64-element blocks,",
+		"writing 64-bit bitmask words to dst and returning the match count across src[:n&^63].",
+		"Caller handles low > high and the final n&63 tail elements.")
+
+	src := Load(Param("src"), GP64())
+	n := Load(Param("n"), GP64())
+	low := Load(Param("low"), GP32())
+	high := Load(Param("high"), GP32())
+	dst := Load(Param("dst"), GP64())
+
+	// Unsigned range check without wraparound or NOT:
+	// d = uint8(v - low); match iff sat_sub_u8(d, high - low) == 0.
+	span := GP32()
+	MOVL(high, span)
+	SUBL(low, span)
+
+	xLow, xSpan := XMM(), XMM()
+	yLow, ySpan, yZero := YMM(), YMM(), YMM()
+	VMOVD(low, xLow)
+	VPBROADCASTB(xLow, yLow)
+	VMOVD(span, xSpan)
+	VPBROADCASTB(xSpan, ySpan)
+	VPXOR(yZero, yZero, yZero)
+
+	total := GP64()
+	XORQ(total, total)
+
+	Label("loop64")
+	CMPQ(n, U32(64))
+	JL(LabelRef("done"))
+
+	y0, y1 := YMM(), YMM()
+	VMOVDQU(Mem{Base: src, Disp: 0}, y0)
+	VMOVDQU(Mem{Base: src, Disp: 32}, y1)
+	VPSUBB(yLow, y0, y0)
+	VPSUBB(yLow, y1, y1)
+	VPSUBUSB(ySpan, y0, y0)
+	VPSUBUSB(ySpan, y1, y1)
+	VPCMPEQB(yZero, y0, y0)
+	VPCMPEQB(yZero, y1, y1)
+
+	m0, m1 := GP64(), GP64()
+	VPMOVMSKB(y0, m0.As32())
+	VPMOVMSKB(y1, m1.As32())
+	SHLQ(U8(32), m1)
+	ORQ(m1, m0)
+	MOVQ(m0, Mem{Base: dst})
+	cnt := GP64()
+	POPCNTQ(m0, cnt)
+	ADDQ(cnt, total)
+
+	ADDQ(U32(64), src)
+	ADDQ(U32(8), dst)
+	SUBQ(U32(64), n)
+	JMP(LabelRef("loop64"))
+
+	Label("done")
+	VZEROUPPER()
+	Store(total, ReturnIndex(0))
+	RET()
+}
+
+func genFilterUint16RangeMask() {
+	TEXT("filterUint16RangeMaskAVX2", NOSPLIT, "func(src *byte, n int, low uint16, high uint16, dst *uint64) int")
+	Pragma("noescape")
+	Doc("filterUint16RangeMaskAVX2 evaluates low <= uint16LE(src[2*i:]) <= high (with low <= high) for full 64-element blocks,",
+		"writing 64-bit bitmask words to dst and returning the match count across src[:2*(n&^63)].",
+		"Caller handles low > high and the final n&63 tail elements.")
+
+	src := Load(Param("src"), GP64())
+	n := Load(Param("n"), GP64())
+	low := Load(Param("low"), GP32())
+	high := Load(Param("high"), GP32())
+	dst := Load(Param("dst"), GP64())
+
+	// Unsigned range check without wraparound or NOT:
+	// d = uint16(v - low); match iff sat_sub_u16(d, high - low) == 0.
+	span := GP32()
+	MOVL(high, span)
+	SUBL(low, span)
+
+	xLow, xSpan := XMM(), XMM()
+	yLow, ySpan, yZero := YMM(), YMM(), YMM()
+	VMOVD(low, xLow)
+	VPBROADCASTW(xLow, yLow)
+	VMOVD(span, xSpan)
+	VPBROADCASTW(xSpan, ySpan)
+	VPXOR(yZero, yZero, yZero)
+
+	total := GP64()
+	XORQ(total, total)
+
+	Label("loop64")
+	CMPQ(n, U32(64))
+	JL(LabelRef("done"))
+
+	y0, y1, y2, y3 := YMM(), YMM(), YMM(), YMM()
+	VMOVDQU(Mem{Base: src, Disp: 0}, y0)
+	VMOVDQU(Mem{Base: src, Disp: 32}, y1)
+	VMOVDQU(Mem{Base: src, Disp: 64}, y2)
+	VMOVDQU(Mem{Base: src, Disp: 96}, y3)
+	VPSUBW(yLow, y0, y0)
+	VPSUBW(yLow, y1, y1)
+	VPSUBW(yLow, y2, y2)
+	VPSUBW(yLow, y3, y3)
+	VPSUBUSW(ySpan, y0, y0)
+	VPSUBUSW(ySpan, y1, y1)
+	VPSUBUSW(ySpan, y2, y2)
+	VPSUBUSW(ySpan, y3, y3)
+	VPCMPEQW(yZero, y0, y0)
+	VPCMPEQW(yZero, y1, y1)
+	VPCMPEQW(yZero, y2, y2)
+	VPCMPEQW(yZero, y3, y3)
+
+	// Pure AVX2 pack (no BMI2 PEXT): restore exact 0..31 element order with VPERMQ $0xD8.
+	VPACKSSWB(y1, y0, y0)
+	VPERMQ(U8(0xD8), y0, y0)
+	VPACKSSWB(y3, y2, y2)
+	VPERMQ(U8(0xD8), y2, y2)
+
+	m0, m1 := GP64(), GP64()
+	VPMOVMSKB(y0, m0.As32())
+	VPMOVMSKB(y2, m1.As32())
+	SHLQ(U8(32), m1)
+	ORQ(m1, m0)
+	MOVQ(m0, Mem{Base: dst})
+	cnt := GP64()
+	POPCNTQ(m0, cnt)
+	ADDQ(cnt, total)
+
+	ADDQ(U32(128), src)
 	ADDQ(U32(8), dst)
 	SUBQ(U32(64), n)
 	JMP(LabelRef("loop64"))

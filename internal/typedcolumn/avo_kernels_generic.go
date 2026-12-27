@@ -29,3 +29,11 @@ func unpackBitPackedUint32(dst []uint32, payload []byte, bitWidth uint8) {
 func filterInt64RangeMask(src []int64, low, high int64, dst []uint64) int {
 	return filterInt64RangeMaskGeneric(src, low, high, dst)
 }
+
+func filterUint8RangeMask(src []byte, low, high uint8, dst []uint64) int {
+	return filterUint8RangeMaskGeneric(src, low, high, dst)
+}
+
+func filterUint16RangeMask(src []byte, n int, low, high uint16, dst []uint64) int {
+	return filterUint16RangeMaskGeneric(src, n, low, high, dst)
+}

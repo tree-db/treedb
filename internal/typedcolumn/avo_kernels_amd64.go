@@ -271,3 +271,28 @@ func filterInt64RangeMask(src []int64, low, high int64, dst []uint64) int {
 	}
 	return count
 }
+
+func filterUint8RangeMask(src []byte, low, high uint8, dst []uint64) int {
+	n := len(src)
+	if !hasAvoAVX2Popcnt || n < 64 {
+		return filterUint8RangeMaskGeneric(src, low, high, dst)
+	}
+	full := n &^ 63
+	count := filterUint8RangeMaskAVX2(&src[0], full, low, high, &dst[0])
+	if full < n {
+		count += filterUint8RangeMaskGeneric(src[full:], low, high, dst[full>>6:])
+	}
+	return count
+}
+
+func filterUint16RangeMask(src []byte, n int, low, high uint16, dst []uint64) int {
+	if !hasAvoAVX2Popcnt || n < 64 {
+		return filterUint16RangeMaskGeneric(src, n, low, high, dst)
+	}
+	full := n &^ 63
+	count := filterUint16RangeMaskAVX2(&src[0], full, low, high, &dst[0])
+	if full < n {
+		count += filterUint16RangeMaskGeneric(src[full*2:], n-full, low, high, dst[full>>6:])
+	}
+	return count
+}

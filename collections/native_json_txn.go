@@ -31,6 +31,7 @@ type nativeTypedUpdateImage struct {
 
 type nativePooledByteChunks struct {
 	chunks         [][]byte // bounded pool of byte chunks; sum(cap) <= maxTotalBytes
+	largeChunks    [][]byte // strong-pool-only chunks (> maxTotalBytes up to 2 MiB, or overflow when totalBytes+n > maxTotalBytes)
 	used           int      // chunks[:used] are live in the current tx (never aliased)
 	totalBytes     int      // sum of cap(chunks[i])
 	splitSlotPlus1 int      // 1-based index of live chunk with unallocated tail in [splitOff:cap]
@@ -42,10 +43,27 @@ type nativeTemplateArenaPromo struct {
 	arena []byte
 }
 
-const nativePooledByteChunksMaxCount = 256
+const (
+	nativePooledByteChunksMaxCount      = 256
+	nativePooledByteChunksMaxLargeCount = 8
+	nativePooledByteChunksMaxOverflow   = 32
+)
 
 func (c *nativePooledByteChunks) alloc(pooled bool, n, maxTotalBytes int) []byte {
-	if !pooled || n <= 0 || n > maxTotalBytes {
+	if !pooled || n <= 0 {
+		return make([]byte, n)
+	}
+	if n > maxTotalBytes {
+		if n >= nativeJSONTxnByteChunkStrongMinCap && n <= nativeJSONTxnByteChunkStrongMaxCap {
+			ch := nativeByteChunkStrongPool.get(n, n+(n>>2))
+			if ch == nil {
+				ch = make([]byte, n)
+			}
+			if len(c.largeChunks) < nativePooledByteChunksMaxLargeCount {
+				c.largeChunks = append(c.largeChunks, ch)
+			}
+			return ch[:n:n]
+		}
 		return make([]byte, n)
 	}
 	bestIdx := -1
@@ -118,9 +136,9 @@ func (c *nativePooledByteChunks) alloc(pooled bool, n, maxTotalBytes int) []byte
 			return ch[:n:n]
 		}
 	}
-	// Allocate exact n bytes so backing matches caller's COWAllocationCharge(n) 1:1.
-	ch := make([]byte, n)
-	if len(c.chunks) < nativePooledByteChunksMaxCount && c.totalBytes+cap(ch) <= maxTotalBytes {
+	if len(c.chunks) < nativePooledByteChunksMaxCount && c.totalBytes+n <= maxTotalBytes {
+		// Allocate exact n bytes so backing matches caller's COWAllocationCharge(n) 1:1.
+		ch := make([]byte, n)
 		c.chunks = append(c.chunks, ch)
 		c.totalBytes += cap(ch)
 		if last := len(c.chunks) - 1; c.used < last {
@@ -134,7 +152,8 @@ func (c *nativePooledByteChunks) alloc(pooled bool, n, maxTotalBytes int) []byte
 		for i := c.used; i < len(c.chunks); i++ {
 			freeBytes += cap(c.chunks[i])
 		}
-		if c.totalBytes-freeBytes+cap(ch) <= maxTotalBytes {
+		if c.totalBytes-freeBytes+n <= maxTotalBytes {
+			ch := make([]byte, n)
 			for len(c.chunks) >= nativePooledByteChunksMaxCount || c.totalBytes+cap(ch) > maxTotalBytes {
 				smallIdx := c.used
 				smallCap := cap(c.chunks[smallIdx])
@@ -159,7 +178,17 @@ func (c *nativePooledByteChunks) alloc(pooled bool, n, maxTotalBytes int) []byte
 			return ch[:n:n]
 		}
 	}
-	return ch[:n:n]
+	if n >= nativeJSONTxnByteChunkStrongMinCap && n <= nativeJSONTxnByteChunkStrongMaxCap {
+		ch := nativeByteChunkStrongPool.get(n, n+(n>>2))
+		if ch == nil {
+			ch = make([]byte, n)
+		}
+		if len(c.largeChunks) < nativePooledByteChunksMaxOverflow {
+			c.largeChunks = append(c.largeChunks, ch)
+		}
+		return ch[:n:n]
+	}
+	return make([]byte, n)
 }
 
 func (c *nativePooledByteChunks) retainAllocated(buf []byte, maxTotalBytes int) {
@@ -180,15 +209,42 @@ func (c *nativePooledByteChunks) reset(pooled bool) {
 	c.splitOff = 0
 	if !pooled {
 		*c = nativePooledByteChunks{}
+		return
+	}
+	if len(c.largeChunks) > 0 {
+		for i, ch := range c.largeChunks {
+			c.largeChunks[i] = nil
+			if ch != nil {
+				_ = nativeByteChunkStrongPool.put(ch)
+			}
+		}
+		c.largeChunks = c.largeChunks[:0]
 	}
 }
 
 // releaseToStrongPool returns eligible byte chunks (>= minCap && <= maxCap) to
 // pool and detaches accepted chunks from c so *NativeJSONTxn (in sync.Pool) and
 // the strong pool never alias the same backing array. Unaccepted or below-minCap
-// chunks remain attached to c with accurate totalBytes.
+// chunks remain attached to c with accurate totalBytes. Any remaining
+// strong-only largeChunks are always detached and returned to pool so
+// *NativeJSONTxn never retains >maxTotalBytes chunks in sync.Pool.
 func (c *nativePooledByteChunks) releaseToStrongPool(pool *nativeByteChunkFreelist) {
-	if pool == nil || len(c.chunks) == 0 {
+	if pool == nil || (len(c.chunks) == 0 && len(c.largeChunks) == 0) {
+		return
+	}
+	if len(c.largeChunks) > 0 {
+		for i, ch := range c.largeChunks {
+			c.largeChunks[i] = nil
+			if ch != nil {
+				_ = pool.put(ch)
+			}
+		}
+		c.largeChunks = c.largeChunks[:0]
+	}
+	if len(c.chunks) == 0 {
+		c.used = 0
+		c.splitSlotPlus1 = 0
+		c.splitOff = 0
 		return
 	}
 	kept := 0
@@ -353,13 +409,13 @@ const (
 	nativeJSONTxnTemplateScratchMaxCap      = 4096
 	nativeJSONTxnDepKeyChunkSlabMaxCap      = 512 << 10
 	nativeJSONTxnBatchStrongMinCap          = 128
-	nativeJSONTxnBatchStrongMaxBytes        = 32 << 20  // 32 MiB global total across all 4 batch slice strong pools
-	nativeJSONTxnBatchStrongPerTypeMaxBytes = 8 << 20   // 8 MiB per batch slice strong pool
-	nativeJSONTxnDepsStrongMinCap           = 128       // 128 minimum dependency slice cap for strong freelist
-	nativeJSONTxnDepsStrongMaxBytes         = 8 << 20   // 8 MiB global/per-type cap for pooledDeps strong pool
-	nativeJSONTxnByteChunkStrongMinCap      = 4096      // 4 KiB minimum byte chunk size for strong freelist
-	nativeJSONTxnByteChunkStrongMaxCap      = 512 << 10 // 512 KiB maximum byte chunk size for strong freelist
-	nativeJSONTxnByteChunkStrongMaxBytes    = 16 << 20  // 16 MiB global cap for pointer-free []byte chunk strong pool
+	nativeJSONTxnBatchStrongMaxBytes        = 32 << 20 // 32 MiB global total across all 4 batch slice strong pools
+	nativeJSONTxnBatchStrongPerTypeMaxBytes = 8 << 20  // 8 MiB per batch slice strong pool
+	nativeJSONTxnDepsStrongMinCap           = 128      // 128 minimum dependency slice cap for strong freelist
+	nativeJSONTxnDepsStrongMaxBytes         = 8 << 20  // 8 MiB global/per-type cap for pooledDeps strong pool
+	nativeJSONTxnByteChunkStrongMinCap      = 4096     // 4 KiB minimum byte chunk size for strong freelist
+	nativeJSONTxnByteChunkStrongMaxCap      = 2 << 20  // 2 MiB maximum byte chunk size for strong freelist
+	nativeJSONTxnByteChunkStrongMaxBytes    = 16 << 20 // 16 MiB global cap for pointer-free []byte chunk strong pool
 )
 
 // Compile-time guard: every pooled NativeJSONTxn backing slice cap stays <= 2 MiB.
@@ -608,7 +664,7 @@ var (
 	}
 )
 
-const nativeByteChunkBucketCount = 8
+const nativeByteChunkBucketCount = 10
 
 func nativeByteChunkClass(c int) int {
 	if c <= nativeJSONTxnByteChunkStrongMinCap {
@@ -626,7 +682,7 @@ func nativeByteChunkClass(c int) int {
 
 // nativeByteChunkFreelist is a bounded GC-surviving strong freelist for
 // pointer-free []byte chunks (smallDocChunks and depKeyChunks). Chunks are
-// partitioned into 8 power-of-two size-class buckets (4 KiB .. 512 KiB) with
+// partitioned into 10 power-of-two size-class buckets (4 KiB .. 2 MiB) with
 // coldest-bucket LRU eviction so lookups and full-pool evictions run in O(1)
 // amortized time and recover cleanly across workload size shifts. Its mutex is
 // a tiny leaf lock never held across t.mu.

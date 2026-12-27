@@ -242,15 +242,27 @@ func parseSQLWithLitArena(sqlStr string, internLiterals bool, arena *parserLitAr
 const (
 	parserLitArenaChunkCap  = 512
 	parserLitArenaMaxChunks = 32
+
+	parserLitArenaExprChunkCap  = 4096
+	parserLitArenaMaxExprChunks = 16
+
+	parserLitArenaRowSliceInitCap = 256
+	parserLitArenaRowSliceMaxCap  = 4096
+	parserLitArenaMaxRowSlices    = 8
 )
 
-// parserLitArena is a pooled chunked bump allocator for LiteralExpr nodes
-// used during single-use execution of oversized DML statements. A single
-// goroutine owns an acquired arena until release clears every used slot and
-// returns the bounded chunk list to parserLitArenaPool.
+// parserLitArena is a pooled chunked bump allocator for LiteralExpr nodes,
+// Expr row slabs, and top-level [][]Expr row buffers used during single-use
+// execution of oversized DML statements. A single goroutine owns an acquired
+// arena until release clears every used slot and returns the bounded storage
+// to parserLitArenaPool.
 type parserLitArena struct {
-	chunks [][]LiteralExpr
-	cur    int
+	chunks      [][]LiteralExpr
+	cur         int
+	exprChunks  [][]Expr
+	exprCur     int
+	rowSlices   [][][]Expr
+	rowSliceCur int
 }
 
 var parserLitArenaPool = sync.Pool{
@@ -282,6 +294,68 @@ func (a *parserLitArena) alloc(v query.Value) *LiteralExpr {
 	return &ch[0]
 }
 
+// allocExprSlab returns a fresh []Expr of length and capacity n carved from
+// bounded pooled exprChunks, or an unpooled slice if n exceeds the chunk cap
+// or the arena's retained chunk limit is exhausted.
+func (a *parserLitArena) allocExprSlab(n int) []Expr {
+	if n <= 0 {
+		return nil
+	}
+	if n > parserLitArenaExprChunkCap {
+		return make([]Expr, n)
+	}
+	for a.exprCur < len(a.exprChunks) {
+		ch := a.exprChunks[a.exprCur]
+		if cap(ch)-len(ch) >= n {
+			start := len(ch)
+			end := start + n
+			a.exprChunks[a.exprCur] = ch[:end]
+			return ch[start:end:end]
+		}
+		a.exprCur++
+	}
+	if len(a.exprChunks) >= parserLitArenaMaxExprChunks {
+		return make([]Expr, n)
+	}
+	ch := make([]Expr, n, parserLitArenaExprChunkCap)
+	a.exprChunks = append(a.exprChunks, ch)
+	return ch[:n:n]
+}
+
+// allocRowSlice returns a disjoint, zero-length [][]Expr buffer and its slot
+// index from the arena's indexed rowSlices list so multi-VALUES and
+// INSERT ... VALUES ... UNION VALUES ... statements never alias each other.
+func (a *parserLitArena) allocRowSlice() ([][]Expr, int) {
+	idx := a.rowSliceCur
+	a.rowSliceCur++
+	if idx < len(a.rowSlices) {
+		buf := a.rowSlices[idx]
+		if buf == nil {
+			buf = make([][]Expr, 0, parserLitArenaRowSliceInitCap)
+			a.rowSlices[idx] = buf
+		}
+		return buf, idx
+	}
+	if len(a.rowSlices) < parserLitArenaMaxRowSlices {
+		buf := make([][]Expr, 0, parserLitArenaRowSliceInitCap)
+		a.rowSlices = append(a.rowSlices, buf)
+		return buf, len(a.rowSlices) - 1
+	}
+	return nil, -1
+}
+
+// retainRowSlice upgrades slot idx to a grown [][]Expr backing array when it
+// stayed within parserLitArenaRowSliceMaxCap so subsequent oversized DML
+// statements reuse the grown capacity without reallocating.
+func (a *parserLitArena) retainRowSlice(idx int, rows [][]Expr) {
+	if a == nil || idx < 0 || idx >= len(a.rowSlices) {
+		return
+	}
+	if cap(rows) > cap(a.rowSlices[idx]) && cap(rows) <= parserLitArenaRowSliceMaxCap {
+		a.rowSlices[idx] = rows[:0]
+	}
+}
+
 func (a *parserLitArena) release() {
 	if a == nil {
 		return
@@ -301,6 +375,44 @@ func (a *parserLitArena) release() {
 		a.chunks = a.chunks[:parserLitArenaMaxChunks]
 	}
 	a.cur = 0
+
+	usedExpr := a.exprCur + 1
+	if usedExpr > len(a.exprChunks) {
+		usedExpr = len(a.exprChunks)
+	}
+	for i := 0; i < usedExpr; i++ {
+		ch := a.exprChunks[i]
+		if cap(ch) > 0 {
+			clear(ch[:cap(ch)])
+			a.exprChunks[i] = ch[:0]
+		}
+	}
+	if len(a.exprChunks) > parserLitArenaMaxExprChunks {
+		clear(a.exprChunks[parserLitArenaMaxExprChunks:])
+		a.exprChunks = a.exprChunks[:parserLitArenaMaxExprChunks]
+	}
+	a.exprCur = 0
+
+	usedRows := a.rowSliceCur
+	if usedRows > len(a.rowSlices) {
+		usedRows = len(a.rowSlices)
+	}
+	for i := 0; i < usedRows; i++ {
+		buf := a.rowSlices[i]
+		if cap(buf) > parserLitArenaRowSliceMaxCap {
+			clear(buf[:cap(buf)])
+			a.rowSlices[i] = nil
+		} else if cap(buf) > 0 {
+			clear(buf[:cap(buf)])
+			a.rowSlices[i] = buf[:0]
+		}
+	}
+	if len(a.rowSlices) > parserLitArenaMaxRowSlices {
+		clear(a.rowSlices[parserLitArenaMaxRowSlices:])
+		a.rowSlices = a.rowSlices[:parserLitArenaMaxRowSlices]
+	}
+	a.rowSliceCur = 0
+
 	parserLitArenaPool.Put(a)
 }
 
@@ -459,7 +571,12 @@ func (p *parser) parseExprRowSlab(slab *exprRowSlab, expectedWidth int, checkCur
 		expectedWidth = 1
 	}
 	if len(slab.chunk)-slab.used < expectedWidth {
-		slab.chunk = make([]Expr, nextExprRowSlabChunkSize(len(slab.chunk), expectedWidth))
+		need := nextExprRowSlabChunkSize(len(slab.chunk), expectedWidth)
+		if p.litArena != nil {
+			slab.chunk = p.litArena.allocExprSlab(need)
+		} else {
+			slab.chunk = make([]Expr, need)
+		}
 		slab.used = 0
 	}
 	start := slab.used
@@ -535,13 +652,23 @@ func (p *parser) parseExprRowRagged(slab *exprRowSlab, checkCurrentTS *bool) ([]
 	n := len(scratch)
 	if n > len(slab.chunk)-slab.used {
 		if (len(slab.chunk) > 0 && slab.used < len(slab.chunk)/2) || n > maxExprRowSlabChunkSize/2 {
-			row := make([]Expr, n)
+			var row []Expr
+			if p.litArena != nil {
+				row = p.litArena.allocExprSlab(n)
+			} else {
+				row = make([]Expr, n)
+			}
 			copy(row, scratch)
 			clear(scratch)
 			slab.scratch = scratch[:0]
 			return row, nil
 		}
-		slab.chunk = make([]Expr, nextExprRowSlabChunkSize(len(slab.chunk), n))
+		need := nextExprRowSlabChunkSize(len(slab.chunk), n)
+		if p.litArena != nil {
+			slab.chunk = p.litArena.allocExprSlab(need)
+		} else {
+			slab.chunk = make([]Expr, need)
+		}
 		slab.used = 0
 	}
 	start := slab.used
@@ -2345,6 +2472,10 @@ func (p *parser) parseInsert() (*InsertStmt, error) {
 	if _, err := p.expect(TokValues); err != nil {
 		return nil, err
 	}
+	rowSliceIdx := -1
+	if p.litArena != nil {
+		stmt.Rows, rowSliceIdx = p.litArena.allocRowSlice()
+	}
 	var rowSlab exprRowSlab
 	for {
 		var (
@@ -2369,6 +2500,9 @@ func (p *parser) parseInsert() (*InsertStmt, error) {
 			break
 		}
 		p.advance()
+	}
+	if rowSliceIdx >= 0 {
+		p.litArena.retainRowSlice(rowSliceIdx, stmt.Rows)
 	}
 	if p.isIdentWord("UNION") {
 		sel, err := p.parseInsertValuesUnion(stmt.Rows)

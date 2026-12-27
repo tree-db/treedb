@@ -409,7 +409,7 @@ func TestW22_1_TxUpdateFromNonRebaseAndDeleteUsingRace(t *testing.T) {
 	if err != nil {
 		t.Fatalf("begin txHolder: %v", err)
 	}
-	if _, err := txHolder.ExecContext(ctx, `UPDATE w22_nonrebase SET val = val + 1 WHERE id = 17`); err != nil {
+	if _, err := txHolder.ExecContext(ctx, `UPDATE w22_nonrebase SET val = 171, tag = 'holder' WHERE id = 17`); err != nil {
 		_ = txHolder.Rollback()
 		t.Fatalf("holder update id=17: %v", err)
 	}

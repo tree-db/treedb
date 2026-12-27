@@ -507,8 +507,11 @@ func isBlockCacheableRowFetchColumn(part *typedColumnAdapterPart, name string, f
 	if !ok {
 		return false
 	}
+	allowNativeFloatPCO := !field.Nullable &&
+		((field.ValueType == ColumnStoreValueFloat32 && col.Definition.Type == typedcolumn.ColumnTypeFloat32) ||
+			(field.ValueType == ColumnStoreValueDouble && col.Definition.Type == typedcolumn.ColumnTypeFloat64))
 	for _, blk := range partCol.Blocks {
-		if blk.Descriptor.Encoding == typedcolumn.EncodingPCO || blk.Granule.Encoding == typedcolumn.EncodingPCO {
+		if !allowNativeFloatPCO && (blk.Descriptor.Encoding == typedcolumn.EncodingPCO || blk.Granule.Encoding == typedcolumn.EncodingPCO) {
 			return false
 		}
 		if blk.Descriptor.Encoding != partCol.Definition.Encoding || blk.Granule.Encoding != partCol.Definition.Encoding {
@@ -521,10 +524,10 @@ func isBlockCacheableRowFetchColumn(part *typedColumnAdapterPart, name string, f
 			return true
 		case ColumnStoreValueDouble:
 			return col.Definition.Type == typedcolumn.ColumnTypeInt64 ||
-				(col.Definition.Type == typedcolumn.ColumnTypeFloat64 && col.Definition.Encoding == typedcolumn.EncodingRawFloat64)
+				(col.Definition.Type == typedcolumn.ColumnTypeFloat64 && isTypedColumnNativeFloat64Encoding(col.Definition.Encoding))
 		case ColumnStoreValueFloat32:
 			return col.Definition.Type == typedcolumn.ColumnTypeInt64 ||
-				(col.Definition.Type == typedcolumn.ColumnTypeFloat32 && col.Definition.Encoding == typedcolumn.EncodingRawFloat32)
+				(col.Definition.Type == typedcolumn.ColumnTypeFloat32 && isTypedColumnNativeFloat32Encoding(col.Definition.Encoding))
 		case ColumnStoreValueString:
 			return field.Dictionary && isTypedColumnLowCardinalityCodeEncoding(col.Definition.Encoding) && adapterColumnHasDictValues(col)
 		default:
@@ -1050,7 +1053,7 @@ func decodeTypedColumnSelectedRows(
 					cols[i] = dst
 					continue
 				}
-				if col.Definition.Type == typedcolumn.ColumnTypeFloat64 && col.Definition.Encoding == typedcolumn.EncodingRawFloat64 {
+				if col.Definition.Type == typedcolumn.ColumnTypeFloat64 && isTypedColumnNativeFloat64Encoding(col.Definition.Encoding) {
 					if err := chargeMem(int64(nRows) * 8); err != nil {
 						return nil, 0, err
 					}
@@ -1083,7 +1086,7 @@ func decodeTypedColumnSelectedRows(
 					cols[i] = dst
 					continue
 				}
-				if col.Definition.Type == typedcolumn.ColumnTypeFloat32 && col.Definition.Encoding == typedcolumn.EncodingRawFloat32 {
+				if col.Definition.Type == typedcolumn.ColumnTypeFloat32 && isTypedColumnNativeFloat32Encoding(col.Definition.Encoding) {
 					if err := chargeMem(int64(nRows) * 8); err != nil {
 						return nil, 0, err
 					}

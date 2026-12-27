@@ -187,7 +187,14 @@ func validateTypedColumnPreparedInt64AggregatePart(part *typedColumnPreparedPart
 		return fmt.Errorf("collections: typed-column int64 aggregate prepared column %q layout capability %s", adapterColumn.Definition.Name, cap.Error())
 	}
 	if preparedColumn.Plan.Layout.Reducers.Int64FixedWidthRaw && !preparedColumn.Certification.DirectViewCertified {
-		return fmt.Errorf("collections: typed-column int64 aggregate prepared column %q lacks certified fixed-width direct-view contract", adapterColumn.Definition.Name)
+		if !preparedColumn.Certification.StreamingCertified {
+			return fmt.Errorf("collections: typed-column int64 aggregate prepared column %q lacks certified fixed-width direct-view contract", adapterColumn.Definition.Name)
+		}
+		// Heterogeneous AutoCodec int64 parts whose block 0 is uncompressed raw_int64
+		// cannot use fixed-width direct views, but remain certified for streaming
+		// granule reductions across all blocks.
+		preparedColumn.Plan.Layout.Reducers.Int64FixedWidthRaw = false
+		preparedColumn.Plan.Layout.Reducers.Int64Streaming = true
 	}
 	if preparedColumn.Plan.Layout.Reducers.Int64Streaming && !preparedColumn.Certification.StreamingCertified {
 		return fmt.Errorf("collections: typed-column int64 aggregate prepared column %q lacks certified streaming contract", adapterColumn.Definition.Name)

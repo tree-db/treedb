@@ -278,7 +278,7 @@ func CapabilitiesFor(desc Descriptor) Capabilities {
 				caps.Reducers.Int64Streaming = true
 			}
 		}
-	case typedcolumn.EncodingDeltaVarint, typedcolumn.EncodingDoubleDeltaVarint, typedcolumn.EncodingDeltaBitpack:
+	case typedcolumn.EncodingDeltaVarint, typedcolumn.EncodingDoubleDeltaVarint, typedcolumn.EncodingDeltaBitpack, typedcolumn.EncodingInt64RLE:
 		caps.Layout.Kind = LayoutVariableWidth
 		caps.Layout.VariableWidth = true
 		caps.Layout.Endian = EndianCodecDefined
@@ -328,7 +328,7 @@ func CapabilitiesFor(desc Descriptor) Capabilities {
 			caps.Reducers.BoolCounts = true
 			caps.Stats.BoolCounts = true
 		}
-	case typedcolumn.EncodingLowCardinalityUint32:
+	case typedcolumn.EncodingLowCardinalityUint32, typedcolumn.EncodingUint32PFOR:
 		caps.Layout.Kind = LayoutVariableWidth
 		caps.Layout.VariableWidth = true
 		caps.Layout.Endian = EndianCodecDefined
@@ -990,7 +990,7 @@ func (c Capabilities) SupportsSemanticOperation(op columnsemantics.Operation) Ca
 		return c.validateDescriptor(Operation(op))
 	case columnsemantics.OpEquality, columnsemantics.OpInequality, columnsemantics.OpInList:
 		if c.Descriptor.Logical == columnsemantics.LogicalString {
-			if c.Reducers.DictionaryCodes || c.Descriptor.Encoding == typedcolumn.EncodingLowCardinalityUint32 {
+			if c.Reducers.DictionaryCodes || c.Descriptor.Encoding == typedcolumn.EncodingLowCardinalityUint32 || c.Descriptor.Encoding == typedcolumn.EncodingUint32PFOR {
 				return c.validateDescriptor(Operation(op))
 			}
 			return Unsupported(Operation(op), ReasonOperationUnsupported, "string layout lacks dictionary-code equality")

@@ -532,8 +532,10 @@ func columnPartContractLayoutForBlocks(logicalType string, sectionDef ColumnDefi
 	if len(blocks) == 0 {
 		return base
 	}
+	scalarInt64 := logicalType == "int64" && sectionDef.Type == ColumnTypeInt64 && sectionDef.FixedWidthElements == 0
 	direct := base.direct
 	streaming := base.streaming
+	allScalarInt64Streamable := scalarInt64 && (base.streaming || base.direct)
 	stats := base.stats
 	pruning := base.pruning
 	for _, block := range blocks {
@@ -547,19 +549,19 @@ func columnPartContractLayoutForBlocks(logicalType string, sectionDef ColumnDefi
 			direct = direct && bl.direct
 		}
 		blockStreaming := bl.streaming
-		if sectionDef.Encoding == EncodingRawInt64 &&
-			sectionDef.Compression != CompressionNone &&
-			block.Descriptor.Encoding == EncodingRawInt64 &&
-			block.Descriptor.Compression == CompressionNone &&
-			bl.direct {
-			// Preserve legacy StreamingCertified for compressed raw_int64 sections
-			// where an individual block fell back to CompressionNone, while keeping
-			// DirectViewCertified false.
+		if scalarInt64 && bl.direct {
+			// Uncompressed raw_int64 blocks are also streamable via Int64Cursor
+			// when combined with compressed or heterogeneous int64 blocks under
+			// AutoCodec, while keeping DirectViewCertified false.
 			blockStreaming = true
 		}
 		streaming = streaming && blockStreaming
+		allScalarInt64Streamable = allScalarInt64Streamable && blockStreaming
 		stats = stats && bl.stats
 		pruning = pruning && bl.pruning
+	}
+	if !direct && allScalarInt64Streamable {
+		streaming = true
 	}
 	base.direct = direct
 	base.streaming = streaming

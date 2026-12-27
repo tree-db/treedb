@@ -660,7 +660,7 @@ func validateTypedColumnProductionPartColumnLayout(field TypedStorageField, colu
 	if err := validateTypedColumnProductionDefinition(field, column.Definition); err != nil {
 		return err
 	}
-	return validateTypedColumnProductionBlocks(field.Path, column.Definition.Encoding, column.Definition.Compression, explicitUncompressedRequest, column.Blocks)
+	return validateTypedColumnProductionBlocks(field.Path, column.Definition.Type, column.Definition.Encoding, column.Definition.Compression, explicitUncompressedRequest, column.Blocks)
 }
 
 func validateTypedColumnProductionPrimaryColumnLayout(column typedcolumn.ColumnPartColumn) error {
@@ -676,29 +676,57 @@ func validateTypedColumnProductionPrimaryColumnLayout(column typedcolumn.ColumnP
 	default:
 		return fmt.Errorf("%w: primary-id column %q encoding=%s is unsupported", errTypedColumnProductionLayoutUnsupported, column.Definition.Name, column.Definition.Encoding)
 	}
-	return validateTypedColumnProductionBlocks(typedColumnAdapterPrimaryIDColumn, column.Definition.Encoding, column.Definition.Compression, false, column.Blocks)
+	return validateTypedColumnProductionBlocks(typedColumnAdapterPrimaryIDColumn, "", column.Definition.Encoding, column.Definition.Compression, false, column.Blocks)
 }
 
-func typedColumnProductionBlockEncodingCompatible(wantEncoding, actualEncoding typedcolumn.Encoding) bool {
+func isTypedColumnAutoInt64Encoding(enc typedcolumn.Encoding) bool {
+	switch enc {
+	case typedcolumn.EncodingRawInt64,
+		typedcolumn.EncodingDeltaVarint,
+		typedcolumn.EncodingDoubleDeltaVarint,
+		typedcolumn.EncodingDeltaBitpack,
+		typedcolumn.EncodingPCO,
+		typedcolumn.EncodingInt64RLE:
+		return true
+	default:
+		return false
+	}
+}
+
+func typedColumnProductionBlockEncodingCompatible(colType typedcolumn.ColumnType, wantEncoding, actualEncoding typedcolumn.Encoding) bool {
 	if actualEncoding == wantEncoding {
 		return true
 	}
-	// Non-indexed float32_vector columns may switch between raw and byte-split
-	// encodings across blocks under AutoCodec while column.Definition.Encoding
-	// records block 0's encoding.
-	return (wantEncoding == typedcolumn.EncodingRawFloat32Vector || wantEncoding == typedcolumn.EncodingByteSplitFloat32Vector) &&
-		(actualEncoding == typedcolumn.EncodingRawFloat32Vector || actualEncoding == typedcolumn.EncodingByteSplitFloat32Vector)
+	// Under AutoCodec, column.Definition.Encoding records block 0's encoding while
+	// subsequent blocks may select any compatible non-nullable logical encoding
+	// for the same physical column type.
+	switch colType {
+	case typedcolumn.ColumnTypeFloat32Vector:
+		return (wantEncoding == typedcolumn.EncodingRawFloat32Vector || wantEncoding == typedcolumn.EncodingByteSplitFloat32Vector) &&
+			(actualEncoding == typedcolumn.EncodingRawFloat32Vector || actualEncoding == typedcolumn.EncodingByteSplitFloat32Vector)
+	case typedcolumn.ColumnTypeInt64:
+		return isTypedColumnAutoInt64Encoding(wantEncoding) && isTypedColumnAutoInt64Encoding(actualEncoding)
+	case typedcolumn.ColumnTypeFloat32:
+		return isTypedColumnNativeFloat32Encoding(wantEncoding) && isTypedColumnNativeFloat32Encoding(actualEncoding)
+	case typedcolumn.ColumnTypeFloat64:
+		return isTypedColumnNativeFloat64Encoding(wantEncoding) && isTypedColumnNativeFloat64Encoding(actualEncoding)
+	case typedcolumn.ColumnTypeLowCardinalityCode:
+		return (wantEncoding == typedcolumn.EncodingLowCardinalityUint32 || wantEncoding == typedcolumn.EncodingUint32PFOR) &&
+			(actualEncoding == typedcolumn.EncodingLowCardinalityUint32 || actualEncoding == typedcolumn.EncodingUint32PFOR)
+	default:
+		return false
+	}
 }
 
-func validateTypedColumnProductionBlocks(label string, wantEncoding typedcolumn.Encoding, requestedCompression typedcolumn.Compression, explicitUncompressedRequest bool, blocks []typedcolumn.ColumnBlock) error {
+func validateTypedColumnProductionBlocks(label string, colType typedcolumn.ColumnType, wantEncoding typedcolumn.Encoding, requestedCompression typedcolumn.Compression, explicitUncompressedRequest bool, blocks []typedcolumn.ColumnBlock) error {
 	if err := validateTypedColumnProductionCompression(requestedCompression); err != nil {
 		return err
 	}
 	for i, block := range blocks {
-		if !typedColumnProductionBlockEncodingCompatible(wantEncoding, block.Descriptor.Encoding) {
+		if !typedColumnProductionBlockEncodingCompatible(colType, wantEncoding, block.Descriptor.Encoding) {
 			return fmt.Errorf("%w: field %q block %d descriptor encoding=%s want %s", errTypedColumnProductionLayoutUnsupported, label, i, block.Descriptor.Encoding, wantEncoding)
 		}
-		if !typedColumnProductionBlockEncodingCompatible(wantEncoding, block.Granule.Encoding) {
+		if !typedColumnProductionBlockEncodingCompatible(colType, wantEncoding, block.Granule.Encoding) {
 			return fmt.Errorf("%w: field %q block %d granule encoding=%s want %s", errTypedColumnProductionLayoutUnsupported, label, i, block.Granule.Encoding, wantEncoding)
 		}
 		if block.Descriptor.Encoding != block.Granule.Encoding {

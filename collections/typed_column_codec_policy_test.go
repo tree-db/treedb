@@ -232,12 +232,20 @@ func TestTypedColumnProductionCompressionPolicyDefaultsDurable2297(t *testing.T)
 			}
 		}
 		for _, detail := range part.Image.CompressionDetail {
-			if detail.Column != "time_us" || detail.RequestedCompression != string(TypedColumnCompressionMinLZ) {
+			if detail.Column != "time_us" {
 				continue
 			}
-			foundColumnPolicy = true
-			if detail.Blocks == 0 || detail.CompressionAttempted == 0 || detail.EncodedRawBytes == 0 || detail.StoredBytes == 0 {
-				t.Fatalf("compression detail=%+v want production MinLZ attempted with byte accounting", detail)
+			switch {
+			case detail.RequestedCompression == string(TypedColumnCompressionMinLZ):
+				foundColumnPolicy = true
+				if detail.Blocks == 0 || detail.CompressionAttempted == 0 || detail.EncodedRawBytes == 0 || detail.StoredBytes == 0 {
+					t.Fatalf("compression detail=%+v want production MinLZ attempted with byte accounting", detail)
+				}
+			case detail.Encoding == typedcolumn.EncodingInt64RLE.String():
+				foundColumnPolicy = true
+				if detail.Blocks == 0 || detail.EncodedRawBytes == 0 || detail.StoredBytes == 0 || detail.StoredBytes >= int64(len(values)*8) {
+					t.Fatalf("compression detail=%+v want compact AutoCodec RLE storage with byte accounting", detail)
+				}
 			}
 		}
 		for _, section := range part.Image.SerializedSections {

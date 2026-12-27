@@ -248,12 +248,12 @@ func TestTypedColumnProductionCapabilityValidatesCompressedReadLayouts(t *testin
 				Granule:    typedcolumn.EncodedGranule{Encoding: typedcolumn.EncodingByteSplitFloat32Vector, Compression: typedcolumn.CompressionMinLZ, StoredBytes: 64, RawBytes: 128},
 			},
 		}
-		if err := validateTypedColumnProductionBlocks("emb", typedcolumn.EncodingRawFloat32Vector, typedcolumn.CompressionNone, false, blocks); err != nil {
+		if err := validateTypedColumnProductionBlocks("emb", typedcolumn.ColumnTypeFloat32Vector, typedcolumn.EncodingRawFloat32Vector, typedcolumn.CompressionNone, false, blocks); err != nil {
 			t.Fatalf("expected mixed raw+bytesplit float32_vector blocks accepted, got %v", err)
 		}
 		// Reverse order: bytesplit column with later raw/none block.
 		revBlocks := []typedcolumn.ColumnBlock{blocks[1], blocks[0]}
-		if err := validateTypedColumnProductionBlocks("emb", typedcolumn.EncodingByteSplitFloat32Vector, typedcolumn.CompressionMinLZ, false, revBlocks); err != nil {
+		if err := validateTypedColumnProductionBlocks("emb", typedcolumn.ColumnTypeFloat32Vector, typedcolumn.EncodingByteSplitFloat32Vector, typedcolumn.CompressionMinLZ, false, revBlocks); err != nil {
 			t.Fatalf("expected reverse bytesplit+raw float32_vector blocks accepted, got %v", err)
 		}
 		// Compressed raw_float32_vector must fail closed.
@@ -261,21 +261,57 @@ func TestTypedColumnProductionCapabilityValidatesCompressedReadLayouts(t *testin
 			Descriptor: typedcolumn.ColumnBlockDescriptor{Encoding: typedcolumn.EncodingRawFloat32Vector, Compression: typedcolumn.CompressionMinLZ, StoredBytes: 64, RawBytes: 128},
 			Granule:    typedcolumn.EncodedGranule{Encoding: typedcolumn.EncodingRawFloat32Vector, Compression: typedcolumn.CompressionMinLZ, StoredBytes: 64, RawBytes: 128},
 		}}
-		if err := validateTypedColumnProductionBlocks("emb", typedcolumn.EncodingByteSplitFloat32Vector, typedcolumn.CompressionMinLZ, false, badRaw); !errors.Is(err, errTypedColumnProductionLayoutUnsupported) {
+		if err := validateTypedColumnProductionBlocks("emb", typedcolumn.ColumnTypeFloat32Vector, typedcolumn.EncodingByteSplitFloat32Vector, typedcolumn.CompressionMinLZ, false, badRaw); !errors.Is(err, errTypedColumnProductionLayoutUnsupported) {
 			t.Fatalf("expected compressed raw_float32_vector rejection, got %v", err)
 		}
-		// Non-vector cross-encoding mixing must still fail closed.
+		// Non-auto cross-encoding mixing (nullable_int64 vs delta_varint) must still fail closed.
 		badScalar := []typedcolumn.ColumnBlock{{
 			Descriptor: typedcolumn.ColumnBlockDescriptor{Encoding: typedcolumn.EncodingDeltaVarint, Compression: typedcolumn.CompressionNone, StoredBytes: 128, RawBytes: 128},
 			Granule:    typedcolumn.EncodedGranule{Encoding: typedcolumn.EncodingDeltaVarint, Compression: typedcolumn.CompressionNone, StoredBytes: 128, RawBytes: 128},
 		}}
-		if err := validateTypedColumnProductionBlocks("id", typedcolumn.EncodingRawInt64, typedcolumn.CompressionNone, false, badScalar); !errors.Is(err, errTypedColumnProductionLayoutUnsupported) {
-			t.Fatalf("expected non-vector cross-encoding rejection, got %v", err)
+		if err := validateTypedColumnProductionBlocks("id", typedcolumn.ColumnTypeInt64, typedcolumn.EncodingNullableInt64, typedcolumn.CompressionNone, false, badScalar); !errors.Is(err, errTypedColumnProductionLayoutUnsupported) {
+			t.Fatalf("expected non-auto cross-encoding rejection, got %v", err)
 		}
 		// Descriptor/granule encoding mismatch must still fail closed.
 		blocks[1].Granule.Encoding = typedcolumn.EncodingRawFloat32Vector
-		if err := validateTypedColumnProductionBlocks("emb", typedcolumn.EncodingRawFloat32Vector, typedcolumn.CompressionNone, false, blocks); !errors.Is(err, errTypedColumnProductionLayoutUnsupported) {
+		if err := validateTypedColumnProductionBlocks("emb", typedcolumn.ColumnTypeFloat32Vector, typedcolumn.EncodingRawFloat32Vector, typedcolumn.CompressionNone, false, blocks); !errors.Is(err, errTypedColumnProductionLayoutUnsupported) {
 			t.Fatalf("expected descriptor/granule encoding mismatch rejection, got %v", err)
+		}
+	})
+	t.Run("heterogeneous scalar and low_card auto encodings", func(t *testing.T) {
+		intBlocks := []typedcolumn.ColumnBlock{
+			{
+				Descriptor: typedcolumn.ColumnBlockDescriptor{Encoding: typedcolumn.EncodingDeltaBitpack, Compression: typedcolumn.CompressionNone, StoredBytes: 128, RawBytes: 128},
+				Granule:    typedcolumn.EncodedGranule{Encoding: typedcolumn.EncodingDeltaBitpack, Compression: typedcolumn.CompressionNone, StoredBytes: 128, RawBytes: 128},
+			},
+			{
+				Descriptor: typedcolumn.ColumnBlockDescriptor{Encoding: typedcolumn.EncodingInt64RLE, Compression: typedcolumn.CompressionNone, StoredBytes: 64, RawBytes: 64},
+				Granule:    typedcolumn.EncodedGranule{Encoding: typedcolumn.EncodingInt64RLE, Compression: typedcolumn.CompressionNone, StoredBytes: 64, RawBytes: 64},
+			},
+		}
+		if err := validateTypedColumnProductionBlocks("region", typedcolumn.ColumnTypeInt64, typedcolumn.EncodingDeltaBitpack, typedcolumn.CompressionNone, false, intBlocks); err != nil {
+			t.Fatalf("expected mixed int64 auto encodings accepted, got %v", err)
+		}
+		strBlocks := []typedcolumn.ColumnBlock{
+			{
+				Descriptor: typedcolumn.ColumnBlockDescriptor{Encoding: typedcolumn.EncodingLowCardinalityUint32, Compression: typedcolumn.CompressionNone, StoredBytes: 128, RawBytes: 128},
+				Granule:    typedcolumn.EncodedGranule{Encoding: typedcolumn.EncodingLowCardinalityUint32, Compression: typedcolumn.CompressionNone, StoredBytes: 128, RawBytes: 128},
+			},
+			{
+				Descriptor: typedcolumn.ColumnBlockDescriptor{Encoding: typedcolumn.EncodingUint32PFOR, Compression: typedcolumn.CompressionNone, StoredBytes: 64, RawBytes: 64},
+				Granule:    typedcolumn.EncodedGranule{Encoding: typedcolumn.EncodingUint32PFOR, Compression: typedcolumn.CompressionNone, StoredBytes: 64, RawBytes: 64},
+			},
+		}
+		if err := validateTypedColumnProductionBlocks("url", typedcolumn.ColumnTypeLowCardinalityCode, typedcolumn.EncodingLowCardinalityUint32, typedcolumn.CompressionNone, false, strBlocks); err != nil {
+			t.Fatalf("expected mixed low_card+pfor blocks accepted, got %v", err)
+		}
+		// Cross-type PCO -> raw_float64 on int64 column must fail closed.
+		badCross := []typedcolumn.ColumnBlock{{
+			Descriptor: typedcolumn.ColumnBlockDescriptor{Encoding: typedcolumn.EncodingRawFloat64, Compression: typedcolumn.CompressionNone, StoredBytes: 128, RawBytes: 128},
+			Granule:    typedcolumn.EncodedGranule{Encoding: typedcolumn.EncodingRawFloat64, Compression: typedcolumn.CompressionNone, StoredBytes: 128, RawBytes: 128},
+		}}
+		if err := validateTypedColumnProductionBlocks("x", typedcolumn.ColumnTypeInt64, typedcolumn.EncodingPCO, typedcolumn.CompressionNone, false, badCross); !errors.Is(err, errTypedColumnProductionLayoutUnsupported) {
+			t.Fatalf("expected cross-type PCO->raw_float64 rejection on int64, got %v", err)
 		}
 	})
 }

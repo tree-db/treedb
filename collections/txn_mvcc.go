@@ -754,6 +754,12 @@ type txnActiveShardTable struct {
 func newTxnActiveShardTable() *txnActiveShardTable {
 	tbl := &txnActiveShardTable{}
 	for i := range tbl.shards {
+		m := make(map[*Transaction]uint64, 4)
+		// Force Go's SwissMap single-group backing storage allocation during
+		// table init so first inserts into cold shards incur zero allocations.
+		m[nil] = 0
+		delete(m, nil)
+		tbl.shards[i].seqs = m
 		tbl.shards[i].minSeq.Store(math.MaxUint64)
 		tbl.shards[i].pendingSeq.Store(math.MaxUint64)
 	}

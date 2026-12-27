@@ -596,3 +596,53 @@ func BenchmarkW21UncontendedReleaseWithActiveWaiter(b *testing.B) {
 		}
 	})
 }
+
+func TestW21ActiveTxnShardsPreallocatedNoColdShardMapAllocs(t *testing.T) {
+	mgr := &CollectionManager{}
+	mgr.txnSeq.Store(1)
+
+	// Preallocate one distinct *Transaction pointer per shard so we deterministically
+	// exercise the very first insert into every one of the 64 shards.
+	var byShard [txnActiveShardCount]*Transaction
+	filled := 0
+	for filled < txnActiveShardCount {
+		tx := &Transaction{manager: mgr, startSeq: uint64(filled + 2)}
+		idx := txnActiveShardIndex(tx)
+		if byShard[idx] == nil {
+			byShard[idx] = tx
+			filled++
+		}
+	}
+
+	// Lazily initialize the 64-shard table once (without touching any shard).
+	tbl := getTxnActiveShards(mgr)
+	if tbl == nil {
+		t.Fatal("expected txnActiveShards to be initialized")
+	}
+	for i := range tbl.shards {
+		if tbl.shards[i].seqs == nil {
+			t.Fatalf("shard %d seqs map not preallocated by newTxnActiveShardTable", i)
+		}
+		if len(tbl.shards[i].seqs) != 0 {
+			t.Fatalf("shard %d seqs map not empty after init: len=%d", i, len(tbl.shards[i].seqs))
+		}
+	}
+
+	// Measure total allocations (not truncated average) across the very first
+	// registerActiveTxn+unregisterActiveTxn into all 64 previously untouched shards.
+	prevProcs := runtime.GOMAXPROCS(1)
+	defer runtime.GOMAXPROCS(prevProcs)
+	runtime.GC()
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	for _, tx := range byShard {
+		mgr.activeTxnCount.Add(1)
+		mgr.registerActiveTxn(tx, tx.startSeq)
+		mgr.unregisterActiveTxn(tx)
+		mgr.activeTxnCount.Add(-1)
+	}
+	runtime.ReadMemStats(&after)
+	if got := after.Mallocs - before.Mallocs; got != 0 {
+		t.Fatalf("first insert+delete across all %d cold shards allocated %d times, want 0", txnActiveShardCount, got)
+	}
+}

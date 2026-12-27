@@ -2238,13 +2238,212 @@ const (
 	txnRowLockKeySlabMaxItem      = 256
 	txnRowLockKeySlabMaxChunk     = 4096
 	txnRowLocksMapPoolMaxLen      = 256
+	txnRowLocksLargeMapPoolMaxLen = 8192
+	txnRowLocksLargeMapPoolMaxCap = 16
 	txnRowLockCountsMapPoolMaxLen = 32
+
+	txnRowLocksPoolTierSmall     uint8 = 0 // <= 256 (txnRowLocksMapPool)
+	txnRowLocksPoolTierLarge     uint8 = 1 // 257..8192 (globalTxnRowLocksLargeMapPool)
+	txnRowLocksPoolTierOversized uint8 = 2 // > 8192 (drop to GC)
+
+	txnKeyIDSlicePoolMaxBytes        = 16 << 20 // 16 MiB global cap of GC-surviving []txnKeyID slices
+	txnKeyIDSlicePoolMinCap          = 128
+	txnKeyIDSlicePoolMaxCap          = 16384
+	txnAcquiredUndoSlicePoolMaxBytes = 8 << 20 // 8 MiB global cap of GC-surviving []txnAcquiredUndo slices
+	txnAcquiredUndoSlicePoolMinCap   = 128
+	txnAcquiredUndoSlicePoolMaxCap   = 16384
+	txnRebaseOutcomeMapPoolMaxCap    = 16
+	txnRebaseOutcomeMapPoolMaxLen    = 8192
 )
 
 var txnRowLocksMapPool = sync.Pool{
 	New: func() any {
 		return make(map[txnKeyID]RowLockMode, 4)
 	},
+}
+
+// txnRowLocksLargeMapPool is a bounded GC-surviving strong freelist for large
+// per-transaction rowLocks maps (257..8192 entries) so medium/large locking
+// transactions reuse map buckets across GC cycles without unbounded retention.
+type txnRowLocksLargeMapPool struct {
+	mu   sync.Mutex
+	free []map[txnKeyID]RowLockMode
+}
+
+var globalTxnRowLocksLargeMapPool txnRowLocksLargeMapPool
+
+func (p *txnRowLocksLargeMapPool) get(hint int) map[txnKeyID]RowLockMode {
+	p.mu.Lock()
+	if n := len(p.free); n > 0 {
+		m := p.free[n-1]
+		p.free[n-1] = nil
+		p.free = p.free[:n-1]
+		p.mu.Unlock()
+		return m
+	}
+	p.mu.Unlock()
+	return make(map[txnKeyID]RowLockMode, hint)
+}
+
+func (p *txnRowLocksLargeMapPool) put(m map[txnKeyID]RowLockMode) {
+	if m == nil || len(m) > txnRowLocksLargeMapPoolMaxLen {
+		return
+	}
+	clear(m)
+	p.mu.Lock()
+	if len(p.free) < txnRowLocksLargeMapPoolMaxCap {
+		p.free = append(p.free, m)
+	}
+	p.mu.Unlock()
+}
+
+// txnKeyIDSliceStrongPool is a bounded GC-surviving strong freelist for
+// []txnKeyID scratch slices used by commitNativeLocked (hookReservedKeys) and
+// acquireRebaseLocksForCommitLocked (keys).
+type txnKeyIDSliceStrongPool struct {
+	mu    sync.Mutex
+	free  [][]txnKeyID
+	bytes int64
+}
+
+var globalTxnKeyIDSlicePool txnKeyIDSliceStrongPool
+
+func (p *txnKeyIDSliceStrongPool) get(hint int) []txnKeyID {
+	wantCap := hint
+	if wantCap < txnKeyIDSlicePoolMinCap {
+		wantCap = txnKeyIDSlicePoolMinCap
+	}
+	if wantCap > txnKeyIDSlicePoolMaxCap {
+		return make([]txnKeyID, 0, wantCap)
+	}
+	p.mu.Lock()
+	for i := len(p.free) - 1; i >= 0; i-- {
+		s := p.free[i]
+		if cap(s) >= wantCap {
+			last := len(p.free) - 1
+			p.free[i] = p.free[last]
+			p.free[last] = nil
+			p.free = p.free[:last]
+			p.bytes -= int64(cap(s)) * int64(unsafe.Sizeof(txnKeyID{}))
+			p.mu.Unlock()
+			return s[:0]
+		}
+	}
+	p.mu.Unlock()
+	return make([]txnKeyID, 0, wantCap)
+}
+
+func (p *txnKeyIDSliceStrongPool) put(s []txnKeyID) {
+	c := cap(s)
+	if c < txnKeyIDSlicePoolMinCap || c > txnKeyIDSlicePoolMaxCap {
+		return
+	}
+	clear(s[:c])
+	s = s[:0]
+	sz := int64(c) * int64(unsafe.Sizeof(txnKeyID{}))
+	p.mu.Lock()
+	if p.bytes+sz <= txnKeyIDSlicePoolMaxBytes {
+		p.free = append(p.free, s)
+		p.bytes += sz
+	}
+	p.mu.Unlock()
+}
+
+type txnAcquiredUndo struct {
+	key     txnKeyID
+	prev    RowLockMode
+	existed bool
+}
+
+// txnAcquiredUndoSliceStrongPool is a bounded GC-surviving strong freelist for
+// []txnAcquiredUndo undo logs used by acquireRebaseLocksForCommitLocked.
+type txnAcquiredUndoSliceStrongPool struct {
+	mu    sync.Mutex
+	free  [][]txnAcquiredUndo
+	bytes int64
+}
+
+var globalTxnAcquiredUndoSlicePool txnAcquiredUndoSliceStrongPool
+
+func (p *txnAcquiredUndoSliceStrongPool) get(hint int) []txnAcquiredUndo {
+	wantCap := hint
+	if wantCap < txnAcquiredUndoSlicePoolMinCap {
+		wantCap = txnAcquiredUndoSlicePoolMinCap
+	}
+	if wantCap > txnAcquiredUndoSlicePoolMaxCap {
+		return make([]txnAcquiredUndo, 0, wantCap)
+	}
+	p.mu.Lock()
+	for i := len(p.free) - 1; i >= 0; i-- {
+		s := p.free[i]
+		if cap(s) >= wantCap {
+			last := len(p.free) - 1
+			p.free[i] = p.free[last]
+			p.free[last] = nil
+			p.free = p.free[:last]
+			p.bytes -= int64(cap(s)) * int64(unsafe.Sizeof(txnAcquiredUndo{}))
+			p.mu.Unlock()
+			return s[:0]
+		}
+	}
+	p.mu.Unlock()
+	return make([]txnAcquiredUndo, 0, wantCap)
+}
+
+func (p *txnAcquiredUndoSliceStrongPool) put(s []txnAcquiredUndo) {
+	c := cap(s)
+	if c < txnAcquiredUndoSlicePoolMinCap || c > txnAcquiredUndoSlicePoolMaxCap {
+		return
+	}
+	clear(s[:c])
+	s = s[:0]
+	sz := int64(c) * int64(unsafe.Sizeof(txnAcquiredUndo{}))
+	p.mu.Lock()
+	if p.bytes+sz <= txnAcquiredUndoSlicePoolMaxBytes {
+		p.free = append(p.free, s)
+		p.bytes += sz
+	}
+	p.mu.Unlock()
+}
+
+// txnRebaseOutcomeMapPool is a bounded GC-surviving strong freelist for
+// per-commit attemptRebaseUpdates maps in commitNativeLocked.
+type txnRebaseOutcomeMapPool struct {
+	mu   sync.Mutex
+	free []map[txnKeyID]txnRebaseOutcome
+}
+
+var globalTxnRebaseOutcomeMapPool txnRebaseOutcomeMapPool
+
+func (p *txnRebaseOutcomeMapPool) get(hint int) map[txnKeyID]txnRebaseOutcome {
+	if hint > txnRebaseOutcomeMapPoolMaxLen {
+		return make(map[txnKeyID]txnRebaseOutcome, hint)
+	}
+	p.mu.Lock()
+	if n := len(p.free); n > 0 {
+		m := p.free[n-1]
+		p.free[n-1] = nil
+		p.free = p.free[:n-1]
+		p.mu.Unlock()
+		return m
+	}
+	p.mu.Unlock()
+	if hint < 16 {
+		hint = 16
+	}
+	return make(map[txnKeyID]txnRebaseOutcome, hint)
+}
+
+func (p *txnRebaseOutcomeMapPool) put(m map[txnKeyID]txnRebaseOutcome) {
+	if m == nil || len(m) > txnRebaseOutcomeMapPoolMaxLen {
+		return
+	}
+	clear(m)
+	p.mu.Lock()
+	if len(p.free) < txnRebaseOutcomeMapPoolMaxCap {
+		p.free = append(p.free, m)
+	}
+	p.mu.Unlock()
 }
 
 var txnRowLockCountsMapPool = sync.Pool{
@@ -2878,7 +3077,7 @@ type Transaction struct {
 	opts                   TransactionOptions
 	colInlineCount         uint8
 	hasRowLocks            bool
-	rowLocksOversized      bool
+	rowLocksPoolTier       uint8
 	rowLockCountsOversized bool
 	borrowedMatClosed      bool
 	forceFullRefresh       bool
@@ -3225,12 +3424,15 @@ func (tx *Transaction) internRowLockKeyLocked(id []byte) string {
 }
 
 // internRowLockKeyIfInDocCloneInlineLocked ensures a docKey taken from
-// st.rebases/st.writes (which stageReadCommittedRebase may clone into
-// tx.hotScratch.docCloneInline) is copied out into txnRowLockKeyScratch before
+// st.rebases/st.writes (which may be backed by tx.hotScratch.docCloneInline or
+// tx.hotScratch.batchDocChunks) is copied out into txnRowLockKeyScratch before
 // it can ever be inserted into or retained by txnRowLockTable.
 func (tx *Transaction) internRowLockKeyIfInDocCloneInlineLocked(docKey string) string {
 	if tx == nil || tx.hotScratch == nil || len(docKey) == 0 {
 		return docKey
+	}
+	if len(tx.hotScratch.batchDocChunks) > 0 {
+		return tx.internRowLockKeyLocked(unsafe.Slice(unsafe.StringData(docKey), len(docKey)))
 	}
 	base := uintptr(unsafe.Pointer(&tx.hotScratch.docCloneInline[0]))
 	ptr := uintptr(unsafe.Pointer(unsafe.StringData(docKey)))
@@ -3241,8 +3443,10 @@ func (tx *Transaction) internRowLockKeyIfInDocCloneInlineLocked(docKey string) s
 }
 
 func (tx *Transaction) ensureRowLocksMapLocked(hint int) {
-	if hint > txnRowLocksMapPoolMaxLen {
-		tx.rowLocksOversized = true
+	if hint > txnRowLocksLargeMapPoolMaxLen {
+		tx.rowLocksPoolTier = txnRowLocksPoolTierOversized
+	} else if hint > txnRowLocksMapPoolMaxLen && tx.rowLocksPoolTier < txnRowLocksPoolTierLarge {
+		tx.rowLocksPoolTier = txnRowLocksPoolTierLarge
 	}
 	if tx.rowLocks != nil {
 		return
@@ -3251,13 +3455,20 @@ func (tx *Transaction) ensureRowLocksMapLocked(hint int) {
 		tx.rowLocks = txnRowLocksMapPool.Get().(map[txnKeyID]RowLockMode)
 		return
 	}
+	if hint <= txnRowLocksLargeMapPoolMaxLen {
+		tx.rowLocks = globalTxnRowLocksLargeMapPool.get(hint)
+		return
+	}
 	tx.rowLocks = make(map[txnKeyID]RowLockMode, hint)
 }
 
 func (tx *Transaction) setRowLockLocked(key txnKeyID, mode RowLockMode) {
 	tx.rowLocks[key] = mode
-	if len(tx.rowLocks) > txnRowLocksMapPoolMaxLen {
-		tx.rowLocksOversized = true
+	n := len(tx.rowLocks)
+	if n > txnRowLocksLargeMapPoolMaxLen {
+		tx.rowLocksPoolTier = txnRowLocksPoolTierOversized
+	} else if n > txnRowLocksMapPoolMaxLen && tx.rowLocksPoolTier < txnRowLocksPoolTierLarge {
+		tx.rowLocksPoolTier = txnRowLocksPoolTierLarge
 	}
 }
 
@@ -7270,14 +7481,37 @@ func (tx *Transaction) acquireRebaseLocksForCommitLocked(ctx context.Context) er
 	if ctx != nil {
 		done = ctx.Done()
 	}
-	type acquiredUndo struct {
-		key     txnKeyID
-		prev    RowLockMode
-		existed bool
-	}
+	var (
+		keys     []txnKeyID
+		acquired []txnAcquiredUndo
+	)
+	defer func() {
+		if keys != nil {
+			globalTxnKeyIDSlicePool.put(keys)
+		}
+		if acquired != nil {
+			globalTxnAcquiredUndoSlicePool.put(acquired)
+		}
+	}()
 	for {
 		startRebaseSetSeq := tx.rebaseSetSeq
-		var keys []txnKeyID
+		if keys != nil {
+			clear(keys)
+			keys = keys[:0]
+		} else {
+			estKeys := 0
+			tx.forEachColLocked(func(_ string, st *txnCollectionState) bool {
+				if st.stagedCreated || st.stagedDropped || st.schemaAltered || !st.hasAnyRebases() {
+					return true
+				}
+				estKeys += st.rebaseCount()
+				return true
+			})
+			if estKeys == 0 {
+				return nil
+			}
+			keys = globalTxnKeyIDSlicePool.get(estKeys)
+		}
 		tx.forEachColLocked(func(colName string, st *txnCollectionState) bool {
 			if st.stagedCreated || st.stagedDropped || st.schemaAltered || !st.hasAnyRebases() {
 				return true
@@ -7308,13 +7542,31 @@ func (tx *Transaction) acquireRebaseLocksForCommitLocked(ctx context.Context) er
 		if len(keys) == 0 {
 			return nil
 		}
-		sort.Slice(keys, func(i, j int) bool {
-			if keys[i].collection != keys[j].collection {
-				return keys[i].collection < keys[j].collection
+		slices.SortFunc(keys, func(a, b txnKeyID) int {
+			if a.collection != b.collection {
+				if a.collection < b.collection {
+					return -1
+				}
+				return 1
 			}
-			return keys[i].docID < keys[j].docID
+			if a.docID < b.docID {
+				return -1
+			}
+			if a.docID > b.docID {
+				return 1
+			}
+			return 0
 		})
-		acquired := make([]acquiredUndo, 0, len(keys))
+		if acquired != nil {
+			clear(acquired)
+			acquired = acquired[:0]
+		}
+		if cap(acquired) < len(keys) {
+			if acquired != nil {
+				globalTxnAcquiredUndoSlicePool.put(acquired)
+			}
+			acquired = globalTxnAcquiredUndoSlicePool.get(len(keys))
+		}
 		rollbackAcquired := func() {
 			for i := len(acquired) - 1; i >= 0; i-- {
 				u := acquired[i]
@@ -7371,7 +7623,7 @@ func (tx *Transaction) acquireRebaseLocksForCommitLocked(ctx context.Context) er
 				}
 				if got {
 					prev, existed := tx.rowLocks[k]
-					acquired = append(acquired, acquiredUndo{key: k, prev: prev, existed: existed})
+					acquired = append(acquired, txnAcquiredUndo{key: k, prev: prev, existed: existed})
 					tx.ensureRowLocksMapLocked(len(keys))
 					if !existed {
 						tx.incRowLockCountLocked(k.collection)
@@ -8203,9 +8455,12 @@ func (tx *Transaction) closeLockedWithCleanups(commitMuHeld bool, cleanups []fun
 	if hs := tx.hotScratch; hs != nil {
 		tx.hotScratch = nil
 		if chunks := hs.batchDocChunks; len(chunks) > 0 {
-			if !retainedRowLockKey {
-				globalTxnBatchDocChunkPool.putAll(chunks)
-			}
+			// Safe even when retainedRowLockKey is true: every tryAcquireCore
+			// caller interns row-lock keys via internRowLockKeyLocked or
+			// internRowLockKeyIfInDocCloneInlineLocked (which copies out of
+			// batchDocChunks into rowLockKeyScratch), so txnRowLockTable never
+			// aliases batchDocChunks.
+			globalTxnBatchDocChunkPool.putAll(chunks)
 			clear(chunks)
 		}
 		hs.batchDocCur = nil
@@ -8216,21 +8471,35 @@ func (tx *Transaction) closeLockedWithCleanups(commitMuHeld bool, cleanups []fun
 	return cleanups, closeErr
 }
 
+func (tx *Transaction) returnRowLocksMapLocked() {
+	if tx.rowLocks != nil {
+		m := tx.rowLocks
+		tier := tx.rowLocksPoolTier
+		tx.rowLocks = nil
+		tx.rowLocksPoolTier = txnRowLocksPoolTierSmall
+		switch tier {
+		case txnRowLocksPoolTierSmall:
+			if len(m) <= txnRowLocksMapPoolMaxLen {
+				clear(m)
+				txnRowLocksMapPool.Put(m)
+			}
+		case txnRowLocksPoolTierLarge:
+			if len(m) <= txnRowLocksLargeMapPoolMaxLen {
+				globalTxnRowLocksLargeMapPool.put(m)
+			}
+		}
+		return
+	}
+	tx.rowLocksPoolTier = txnRowLocksPoolTierSmall
+}
+
 func (tx *Transaction) releaseRowLocksLocked() {
 	tx.forEachColLocked(func(_ string, st *txnCollectionState) bool {
 		tx.clearLockedReadCacheLocked(st)
 		return true
 	})
 	if tx.manager == nil {
-		if tx.rowLocks != nil {
-			m := tx.rowLocks
-			tx.rowLocks = nil
-			if !tx.rowLocksOversized && len(m) <= txnRowLocksMapPoolMaxLen {
-				clear(m)
-				txnRowLocksMapPool.Put(m)
-			}
-		}
-		tx.rowLocksOversized = false
+		tx.returnRowLocksMapLocked()
 		if tx.rowLockCounts != nil {
 			m := tx.rowLockCounts
 			tx.rowLockCounts = nil
@@ -8263,15 +8532,7 @@ func (tx *Transaction) releaseRowLocksLocked() {
 			tbl.clearWait(tx)
 		}
 	}
-	if tx.rowLocks != nil {
-		m := tx.rowLocks
-		tx.rowLocks = nil
-		if !tx.rowLocksOversized && len(m) <= txnRowLocksMapPoolMaxLen {
-			clear(m)
-			txnRowLocksMapPool.Put(m)
-		}
-	}
-	tx.rowLocksOversized = false
+	tx.returnRowLocksMapLocked()
 	if tx.rowLockCounts != nil {
 		m := tx.rowLockCounts
 		tx.rowLockCounts = nil
@@ -9168,8 +9429,15 @@ func (p *txnNativeCommitPrep) resetHookState() {
 	if p == nil {
 		return
 	}
-	clear(p.hookReservedKeys)
-	p.hookReservedKeys = nil
+	if p.hookReservedKeys != nil {
+		rk := p.hookReservedKeys
+		p.hookReservedKeys = nil
+		if cap(rk) >= txnKeyIDSlicePoolMinCap && cap(rk) <= txnKeyIDSlicePoolMaxCap {
+			globalTxnKeyIDSlicePool.put(rk)
+		} else {
+			clear(rk)
+		}
+	}
 	clear(p.hookReservedCols)
 	p.hookReservedCols = nil
 	clear(p.hookReservedKeysBuf[:])
@@ -9724,7 +9992,18 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 		if concurrentNative {
 			tx.inFlightSlot = txnInFlightSlot{}
 			prep.hookInFlightSlot = &tx.inFlightSlot
-			reservedKeys := prep.hookReservedKeysBuf[:0]
+			totalWrites := 0
+			for _, colName := range prep.writeColNames {
+				if st := tx.lookupColLocked(colName); st != nil && st.hasWrites {
+					totalWrites += len(st.writes)
+				}
+			}
+			var reservedKeys []txnKeyID
+			if totalWrites <= len(prep.hookReservedKeysBuf) {
+				reservedKeys = prep.hookReservedKeysBuf[:0]
+			} else {
+				reservedKeys = globalTxnKeyIDSlicePool.get(totalWrites)
+			}
 			reservedCols := prep.hookReservedColsBuf[:0]
 			var writeShardMask uint64
 			for _, colName := range prep.writeColNames {
@@ -9898,12 +10177,18 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 	hs := tx.ensureHotScratchLocked()
 	var (
 		attemptRebaseUpdates          map[txnKeyID]txnRebaseOutcome
+		attemptRebaseUpdatesOversized bool
 		fastPathCount                 uint64
 		rebasedCount                  uint64
 		anyChangedRebaseWithoutOldDoc bool
 		liveDocBuf                    = hs.readBuf[:0]
 		docIDBuf                      = hs.docIDBuf[:0]
 	)
+	defer func() {
+		if attemptRebaseUpdates != nil && !attemptRebaseUpdatesOversized {
+			globalTxnRebaseOutcomeMapPool.put(attemptRebaseUpdates)
+		}
+	}()
 	tx.clearNoopRebaseKeysLocked()
 	var liveCheckErr error
 	tx.forEachColLocked(func(colName string, st *txnCollectionState) bool {
@@ -9985,7 +10270,13 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 						rebasedCount++
 					}
 					if attemptRebaseUpdates == nil {
-						attemptRebaseUpdates = make(map[txnKeyID]txnRebaseOutcome, st.rebaseCount())
+						hint := st.rebaseCount()
+						if hint > txnRebaseOutcomeMapPoolMaxLen {
+							attemptRebaseUpdatesOversized = true
+							attemptRebaseUpdates = make(map[txnKeyID]txnRebaseOutcome, hint)
+						} else {
+							attemptRebaseUpdates = globalTxnRebaseOutcomeMapPool.get(hint)
+						}
 					}
 					rk := txnKeyID{collection: colName, docID: docKey}
 					attemptRebaseUpdates[rk] = out

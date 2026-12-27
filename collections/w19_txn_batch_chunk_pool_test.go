@@ -537,11 +537,23 @@ func TestW19_TxnBatchDocChunkPool_RowLockKeyRetainedDropsToGC(t *testing.T) {
 		t.Fatalf("tx2 LockKey: %v", err)
 	}
 
-	// CRITICAL SAFETY GUARD: because tx1.rowLockKeyRetained was true, tx1's
-	// batchDocChunks MUST NOT have been recycled back to globalTxnBatchDocChunkPool!
-	if got := len(w19SnapshotBatchChunkPoolFree()); got != 0 {
+	// W20-1 invariant: every tryAcquireCore caller interns row-lock keys via
+	// internRowLockKeyLocked or internRowLockKeyIfInDocCloneInlineLocked (which
+	// copies out of batchDocChunks into rowLockKeyScratch), so txnRowLockTable
+	// never aliases batchDocChunks. Therefore tx1's batchDocChunks MUST be
+	// safely recycled even when tx1.rowLockKeyRetained was true.
+	recycled := w19SnapshotBatchChunkPoolFree()
+	if got := len(recycled); got != numChunks {
 		_ = tx2.Abort()
-		t.Fatalf("batchDocChunks were recycled despite rowLockKeyRetained=true: free len=%d, want 0", got)
+		t.Fatalf("batchDocChunks were not recycled when rowLockKeyRetained=true: free len=%d, want %d", got, numChunks)
+	}
+
+	// Poison every byte of every recycled chunk and verify the handed-off lock
+	// entry in txnRowLockTable remains completely intact (proving zero aliasing).
+	for _, ch := range recycled {
+		for i := range ch {
+			ch[i] = 0xFE
+		}
 	}
 
 	// Verify handed-off lock entry in txnRowLockTable is intact.
@@ -549,10 +561,17 @@ func TestW19_TxnBatchDocChunkPool_RowLockKeyRetainedDropsToGC(t *testing.T) {
 	shard := &tbl.shards[txnRowLockShardIndex(lookupKey)]
 	shard.mu.Lock()
 	entry := shard.locks[lookupKey]
+	var storedKey txnKeyID
+	for k, v := range shard.locks {
+		if v == entry {
+			storedKey = k
+			break
+		}
+	}
 	shard.mu.Unlock()
-	if entry == nil || entry.owner != tx2 {
+	if entry == nil || entry.owner != tx2 || storedKey != lookupKey {
 		_ = tx2.Abort()
-		t.Fatalf("handed-off row lock entry corrupted: entry=%v", entry)
+		t.Fatalf("handed-off row lock entry corrupted after chunk poison: entry=%v storedKey=%+v wantKey=%+v", entry, storedKey, lookupKey)
 	}
 	if err := tx2.Abort(); err != nil {
 		t.Fatalf("tx2 Abort: %v", err)
@@ -561,7 +580,8 @@ func TestW19_TxnBatchDocChunkPool_RowLockKeyRetainedDropsToGC(t *testing.T) {
 		t.Fatalf("leaked row locks: %d", got)
 	}
 
-	// Contrast: uncontended tx3 with InsertBatch MUST recycle its chunks.
+	// Contrast: uncontended tx3 with InsertBatch reuses the recycled chunks and
+	// returns the same count on Abort.
 	tx3, err := mgr.BeginTransaction(TransactionOptions{Isolation: IsolationReadCommitted})
 	if err != nil {
 		t.Fatalf("BeginTransaction tx3: %v", err)

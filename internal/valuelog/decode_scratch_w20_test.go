@@ -147,13 +147,28 @@ func TestW20ValScratchByteBudgetAndEntryCap(t *testing.T) {
 	if sBytes != smallDecodeScratchPoolMaxBytes || sEntries != 33 {
 		t.Fatalf("small mixed exact budget=(entries=%d bytes=%d) want=(33 %d)", sEntries, sBytes, smallDecodeScratchPoolMaxBytes)
 	}
-	// Any additional small buffer must drop cleanly without exceeding budget.
+	// Putting an empty-class 8 KiB+32 B buffer evicts one bloated 256 KiB entry
+	// instead of dropping the empty class, while keeping hard byte/entry caps.
+	smallBefore := DecodeScratchStatsSnapshot()
 	putDecodeScratch(make([]byte, 0, smallDecodeScratchClassCaps[0]))
+	smallAfter := DecodeScratchStatsSnapshot()
 	smallDecodeScratchPool.mu.Lock()
 	sEntries, sBytes = smallDecodeScratchPool.entries, smallDecodeScratchPool.bytes
+	sC0 := len(smallDecodeScratchPool.buckets[0])
+	sC5 := len(smallDecodeScratchPool.buckets[smallDecodeScratchClassCount-1])
 	smallDecodeScratchPool.mu.Unlock()
-	if sBytes != smallDecodeScratchPoolMaxBytes || sEntries != 33 {
-		t.Fatalf("small overflow altered pool=(entries=%d bytes=%d) want=(33 %d)", sEntries, sBytes, smallDecodeScratchPoolMaxBytes)
+	wantSmallBytesAfterEvict := smallDecodeScratchPoolMaxBytes - cap256K + smallDecodeScratchClassCaps[0]
+	if sC0 != 1 || sC5 != 30 || sEntries != 33 || sBytes != wantSmallBytesAfterEvict || sBytes > smallDecodeScratchPoolMaxBytes {
+		t.Fatalf("small cross-class evict=(entries=%d bytes=%d c0=%d c5=%d) want=(33 %d 1 30)",
+			sEntries, sBytes, sC0, sC5, wantSmallBytesAfterEvict)
+	}
+	if HotPathStatsCompiledIn {
+		if got := smallAfter.SmallPoolDropsTotal - smallBefore.SmallPoolDropsTotal; got != 1 {
+			t.Fatalf("small cross-class evict drops delta=%d want 1", got)
+		}
+		if got := smallAfter.SmallPoolDroppedBytes - smallBefore.SmallPoolDroppedBytes; got != uint64(cap256K) {
+			t.Fatalf("small cross-class evict dropped bytes delta=%d want %d", got, cap256K)
+		}
 	}
 
 	// Verify popped freelist backing-array slot is cleared to nil.
@@ -197,13 +212,28 @@ func TestW20ValScratchByteBudgetAndEntryCap(t *testing.T) {
 	if lBytes != largeDecodeScratchPoolMaxBytes || lEntries != 7 {
 		t.Fatalf("large mixed exact budget=(entries=%d bytes=%d) want=(7 %d)", lEntries, lBytes, largeDecodeScratchPoolMaxBytes)
 	}
-	// Extra large buffer must drop cleanly without exceeding budget.
+	// Putting an under-fair-share 512 KiB buffer evicts one bloated 4 MiB entry
+	// instead of dropping, while keeping hard byte/entry caps intact.
+	largeBefore := DecodeScratchStatsSnapshot()
 	putDecodeScratch(make([]byte, 0, 512<<10))
+	largeAfter := DecodeScratchStatsSnapshot()
 	largeDecodeScratchPool.mu.Lock()
 	lEntries, lBytes = largeDecodeScratchPool.entries, largeDecodeScratchPool.bytes
+	lC0 := len(largeDecodeScratchPool.buckets[0])
+	lC3 := len(largeDecodeScratchPool.buckets[largeDecodeScratchClassCount-1])
 	largeDecodeScratchPool.mu.Unlock()
-	if lBytes != largeDecodeScratchPoolMaxBytes || lEntries != 7 {
-		t.Fatalf("large overflow altered pool=(entries=%d bytes=%d) want=(7 %d)", lEntries, lBytes, largeDecodeScratchPoolMaxBytes)
+	wantLargeBytesAfterEvict := largeDecodeScratchPoolMaxBytes - (4 << 20) + (512 << 10)
+	if lC0 != 3 || lC3 != 2 || lEntries != 7 || lBytes != wantLargeBytesAfterEvict || lBytes > largeDecodeScratchPoolMaxBytes {
+		t.Fatalf("large cross-class evict=(entries=%d bytes=%d c0=%d c3=%d) want=(7 %d 3 2)",
+			lEntries, lBytes, lC0, lC3, wantLargeBytesAfterEvict)
+	}
+	if HotPathStatsCompiledIn {
+		if got := largeAfter.LargePoolDropsTotal - largeBefore.LargePoolDropsTotal; got != 1 {
+			t.Fatalf("large cross-class evict drops delta=%d want 1", got)
+		}
+		if got := largeAfter.LargePoolDroppedBytes - largeBefore.LargePoolDroppedBytes; got != uint64(4<<20) {
+			t.Fatalf("large cross-class evict dropped bytes delta=%d want %d", got, 4<<20)
+		}
 	}
 
 	// Verify popped large freelist backing-array slot is cleared to nil.

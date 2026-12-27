@@ -53,8 +53,8 @@ func (r *SequentialReader) Close() {
 	r.frameBuf = nil
 	r.rawScratch = nil
 	r.tmplScratch = nil
-	r.win.ReleaseBacking()
-	r.win.Reset()
+	buf := r.win.ReleaseBacking()
+	putReadAheadSlotBuf(buf)
 }
 
 // ReadAppend resolves ptr and appends the decoded value onto dst. The returned

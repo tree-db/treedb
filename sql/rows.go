@@ -215,7 +215,7 @@ func inferSelectOutputSQLTypes(col *collections.Collection, sel *SelectStmt, out
 		return nil
 	}
 	useCache := sel.ephemeralArena == nil
-	var slot uint64
+	var slot int
 	if useCache {
 		slot = selectOutputTypesCacheSlot(sel, metaPtr)
 		if cached := selectOutputTypesCacheTable[slot].Load(); cached != nil &&

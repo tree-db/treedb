@@ -10131,7 +10131,7 @@ func validateTypedColumnAdapterInt64AggregateTargetedSections(image typedcolumn.
 			}
 			expectedBytes += block.Descriptor.StoredBytes
 		}
-		if err := validateTypedColumnProductionBlocks(section.Column, section.Encoding, section.Compression, false, column.Blocks); err != nil {
+		if err := validateTypedColumnProductionBlocks(section.Column, column.Definition.Type, section.Encoding, section.Compression, false, column.Blocks); err != nil {
 			return fmt.Errorf("collections: typed-column int64 aggregate image column %q blocks validation failed: %w", section.Column, err)
 		}
 		if section.Length != expectedBytes {

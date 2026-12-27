@@ -199,16 +199,24 @@ type valuesSlabStrongPools struct {
 	mu         sync.Mutex
 	bins       [valuesSlabPoolCount][]*pooledValuesSlab
 	totalBytes int64
+	maxBytes   int64 // zero defaults to valuesSlabStrongMaxBytes
 }
 
 var valuesSlabStrong valuesSlabStrongPools
+
+func (p *valuesSlabStrongPools) maxCapBytes() int64 {
+	if p.maxBytes > 0 {
+		return p.maxBytes
+	}
+	return valuesSlabStrongMaxBytes
+}
 
 func (p *valuesSlabStrongPools) get(classIdx, classCap int) *pooledValuesSlab {
 	if classIdx < 0 || classIdx >= len(p.bins) || classCap != 1<<(minPooledValuesSlabShift+classIdx) {
 		return nil
 	}
 	sz := int64(classCap) * valuesSlabElemByteSize
-	if sz <= 0 || sz > valuesSlabStrongMaxBytes {
+	if sz <= 0 || sz > p.maxCapBytes() {
 		return nil
 	}
 	p.mu.Lock()
@@ -237,12 +245,13 @@ func (p *valuesSlabStrongPools) put(classIdx, classCap int, h *pooledValuesSlab)
 		return false
 	}
 	sz := int64(classCap) * valuesSlabElemByteSize
-	if sz <= 0 || sz > valuesSlabStrongMaxBytes {
+	maxBytes := p.maxCapBytes()
+	if sz <= 0 || sz > maxBytes {
 		return false
 	}
 	p.mu.Lock()
 	bin := p.bins[classIdx]
-	if len(bin) >= valuesSlabStrongMaxPerClass || sz > valuesSlabStrongMaxBytes-p.totalBytes {
+	if len(bin) >= valuesSlabStrongMaxPerClass || sz > maxBytes-p.totalBytes {
 		p.mu.Unlock()
 		return false
 	}

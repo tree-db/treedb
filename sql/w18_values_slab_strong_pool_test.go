@@ -230,12 +230,14 @@ func TestW18_ValuesSlabStrongCapsAndSpill(t *testing.T) {
 		putPooledValuesSlab(h)
 	}
 
-	// Part 2: strict global byte cap (valuesSlabStrongMaxBytes == 32 MiB) across classes.
+	// Part 2: global byte cap (valuesSlabStrongMaxBytes == 32 MiB) invariant across all classes.
+	// Note: on 32-bit architectures (e.g. GOARCH=386 where sizeof(query.Value) is 52 bytes),
+	// 4 slabs per class totals < 32 MiB, so the exact byte-cap rejection boundary is also
+	// verified below with a local pool whose limit is derived from valuesSlabElemByteSize.
 	resetValuesSlabStrongForTest(t)
 
 	var expectedTotal int64
 	var expectedCounts [valuesSlabPoolCount]int
-	globalRejected := 0
 
 	for idx := valuesSlabPoolCount - 1; idx >= 0; idx-- {
 		cCap := 1 << (minPooledValuesSlabShift + idx)
@@ -250,13 +252,9 @@ func TestW18_ValuesSlabStrongCapsAndSpill(t *testing.T) {
 		}
 		for _, h := range batch {
 			putPooledValuesSlab(h)
-			if expectedCounts[idx] < valuesSlabStrongMaxPerClass {
-				if sz <= valuesSlabStrongMaxBytes-expectedTotal {
-					expectedCounts[idx]++
-					expectedTotal += sz
-				} else {
-					globalRejected++
-				}
+			if expectedCounts[idx] < valuesSlabStrongMaxPerClass && sz <= valuesSlabStrongMaxBytes-expectedTotal {
+				expectedCounts[idx]++
+				expectedTotal += sz
 			}
 			gotCounts, gotTotal := snapshotValuesSlabStrongStats()
 			if gotCounts[idx] != expectedCounts[idx] || gotTotal != expectedTotal {
@@ -268,8 +266,58 @@ func TestW18_ValuesSlabStrongCapsAndSpill(t *testing.T) {
 			}
 		}
 	}
-	if globalRejected == 0 {
-		t.Fatal("expected at least one slab to be rejected by valuesSlabStrongMaxBytes cap")
+
+	// Part 3: architecture-independent byte-cap boundary test on a local pool.
+	largeIdx, largeCap, _ := valuesSlabPoolClass(65536)
+	smallIdx, smallCap, _ := valuesSlabPoolClass(16384)
+	szLarge := int64(largeCap) * valuesSlabElemByteSize
+	szSmall := int64(smallCap) * valuesSlabElemByteSize
+	limit := 2*szLarge + szSmall
+	bounded := valuesSlabStrongPools{maxBytes: limit}
+
+	makeHandle := func(idx, cCap int) *pooledValuesSlab {
+		return &pooledValuesSlab{
+			buf:      make([]query.Value, cCap),
+			classIdx: uint8(idx),
+		}
+	}
+	l1, l2, l3 := makeHandle(largeIdx, largeCap), makeHandle(largeIdx, largeCap), makeHandle(largeIdx, largeCap)
+	s1, s2 := makeHandle(smallIdx, smallCap), makeHandle(smallIdx, smallCap)
+
+	if !bounded.put(largeIdx, largeCap, l1) || !bounded.put(largeIdx, largeCap, l2) {
+		t.Fatal("expected first two large slabs to fit within bounded.maxBytes")
+	}
+	// Rejected by byte cap while bin still has 2 < valuesSlabStrongMaxPerClass free slots.
+	if bounded.put(largeIdx, largeCap, l3) {
+		t.Fatal("expected third large slab to be rejected by bounded.maxBytes")
+	}
+	if bounded.totalBytes != 2*szLarge || len(bounded.bins[largeIdx]) != 2 {
+		t.Fatalf("after rejected large put: totalBytes=%d bin=%d, want %d/2",
+			bounded.totalBytes, len(bounded.bins[largeIdx]), 2*szLarge)
+	}
+	// Exact-boundary fit for a smaller class succeeds; next one is rejected with free slots remaining.
+	if !bounded.put(smallIdx, smallCap, s1) {
+		t.Fatal("expected small slab to fit at exact bounded.maxBytes boundary")
+	}
+	if bounded.totalBytes != limit {
+		t.Fatalf("totalBytes=%d, want exact limit %d", bounded.totalBytes, limit)
+	}
+	if bounded.put(smallIdx, smallCap, s2) {
+		t.Fatal("expected second small slab to be rejected at bounded.maxBytes boundary")
+	}
+	if bounded.totalBytes != limit || len(bounded.bins[smallIdx]) != 1 {
+		t.Fatalf("after rejected small put: totalBytes=%d bin=%d, want %d/1",
+			bounded.totalBytes, len(bounded.bins[smallIdx]), limit)
+	}
+	// Popping one large slab frees space so l3 can now be retained.
+	if got := bounded.get(largeIdx, largeCap); got != l2 {
+		t.Fatalf("expected LIFO pop l2 (%p), got %p", l2, got)
+	}
+	if !bounded.put(largeIdx, largeCap, l3) {
+		t.Fatal("expected l3 to be accepted after freeing space")
+	}
+	if bounded.totalBytes != limit {
+		t.Fatalf("totalBytes after re-insert = %d, want %d", bounded.totalBytes, limit)
 	}
 }
 

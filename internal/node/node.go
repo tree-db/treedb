@@ -149,6 +149,7 @@ type Node struct {
 	internalPrefixEntryMeta   internalPrefixMeta
 	internalPrefixEntryState  internalPrefixChildDecodeState
 	internalPrefixEntryRef    page.ChildRef
+	internalPrefixEntryKeyBuf [256]byte
 }
 
 // NewNode creates a Node wrapper around the given page data.

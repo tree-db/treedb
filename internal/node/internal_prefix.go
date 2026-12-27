@@ -655,8 +655,15 @@ func (c *InternalChildCursor) ChildRef(n *Node, pageID uint64, index uint16) (pa
 
 func (n *Node) getInternalPrefixEntryRefView(index uint16) ([]byte, page.ChildRef, error) {
 	if n.internalPrefixEntryValid {
-		if index == n.internalPrefixEntryIndex && len(n.keyScratch) >= n.internalPrefixEntryKeyLen {
-			return n.keyScratch[:n.internalPrefixEntryKeyLen], n.internalPrefixEntryRef, nil
+		if index == n.internalPrefixEntryIndex {
+			keyLen := n.internalPrefixEntryKeyLen
+			if n.fixedKeyScratch && keyLen > cap(n.keyScratch) {
+				n.internalPrefixEntryValid = false
+				return nil, page.ChildRef{}, ErrCorruptedNode
+			}
+			keyBuf := append(n.keyScratch[:0], n.internalPrefixEntryKeyBuf[:keyLen]...)
+			n.keyScratch = keyBuf
+			return keyBuf, n.internalPrefixEntryRef, nil
 		}
 		if index > 0 && index == n.internalPrefixEntryIndex+1 && int(index) < n.internalPrefixEntryMeta.count {
 			data := n.data
@@ -664,54 +671,61 @@ func (n *Node) getInternalPrefixEntryRefView(index uint16) ([]byte, page.ChildRe
 			limit := m.streamEnd
 			idx := int(index)
 			isRestart := index%internalPrefixRestartInterval == 0
-			if isRestart || len(n.keyScratch) >= n.internalPrefixEntryKeyLen {
-				var pos int
-				var keyBuf []byte
-				sLen := 0
-				if isRestart {
-					r := idx / internalPrefixRestartInterval
-					pos = int(getUint16At(data, NodeHeaderSize+r*DirectoryEntrySize))
-					if pos < m.streamStart || pos >= limit {
-						n.internalPrefixEntryValid = false
-						return nil, page.ChildRef{}, ErrCorruptedNode
-					}
-					n.internalPrefixEntryState = internalPrefixChildDecodeState{}
-					keyBuf = n.keyScratch[:0]
-				} else {
-					pos = n.internalPrefixEntryPos
-					keyBuf = n.keyScratch[:n.internalPrefixEntryKeyLen]
-					sv, npos, ok := readUvarintFast(data, pos, limit)
-					if !ok || sv > uint64(len(keyBuf)) {
-						n.internalPrefixEntryValid = false
-						return nil, page.ChildRef{}, ErrCorruptedNode
-					}
-					sLen = int(sv)
-					pos = npos
-				}
-				sufV, npos, ok := readUvarintFast(data, pos, limit)
-				if !ok || sufV > uint64(limit-npos) {
+			var pos int
+			sLen := 0
+			if isRestart {
+				r := idx / internalPrefixRestartInterval
+				pos = int(getUint16At(data, NodeHeaderSize+r*DirectoryEntrySize))
+				if pos < m.streamStart || pos >= limit {
 					n.internalPrefixEntryValid = false
 					return nil, page.ChildRef{}, ErrCorruptedNode
 				}
-				sufLen := int(sufV)
-				if n.fixedKeyScratch && sLen+sufLen > cap(keyBuf) {
+				n.internalPrefixEntryState = internalPrefixChildDecodeState{}
+			} else {
+				pos = n.internalPrefixEntryPos
+				sv, npos, ok := readUvarintFast(data, pos, limit)
+				if !ok || sv > uint64(n.internalPrefixEntryKeyLen) {
 					n.internalPrefixEntryValid = false
 					return nil, page.ChildRef{}, ErrCorruptedNode
 				}
-				keyBuf = append(keyBuf[:sLen], data[npos:npos+sufLen]...)
-				pos = npos + sufLen
-				ref, np, derr := decodeInternalPrefixChild(data, pos, limit, isRestart, m, &n.internalPrefixEntryState)
-				if derr != nil {
-					n.internalPrefixEntryValid = false
-					return nil, page.ChildRef{}, derr
-				}
-				n.keyScratch = keyBuf
+				sLen = int(sv)
+				pos = npos
+			}
+			sufV, npos, ok := readUvarintFast(data, pos, limit)
+			if !ok || sufV > uint64(limit-npos) {
+				n.internalPrefixEntryValid = false
+				return nil, page.ChildRef{}, ErrCorruptedNode
+			}
+			sufLen := int(sufV)
+			totalLen := sLen + sufLen
+			if n.fixedKeyScratch && totalLen > cap(n.keyScratch) {
+				n.internalPrefixEntryValid = false
+				return nil, page.ChildRef{}, ErrCorruptedNode
+			}
+			var keyBuf []byte
+			if totalLen <= len(n.internalPrefixEntryKeyBuf) {
+				copy(n.internalPrefixEntryKeyBuf[sLen:totalLen], data[npos:npos+sufLen])
+				keyBuf = append(n.keyScratch[:0], n.internalPrefixEntryKeyBuf[:totalLen]...)
+			} else {
+				keyBuf = append(n.keyScratch[:0], n.internalPrefixEntryKeyBuf[:sLen]...)
+				keyBuf = append(keyBuf, data[npos:npos+sufLen]...)
+			}
+			pos = npos + sufLen
+			ref, np, derr := decodeInternalPrefixChild(data, pos, limit, isRestart, m, &n.internalPrefixEntryState)
+			if derr != nil {
+				n.internalPrefixEntryValid = false
+				return nil, page.ChildRef{}, derr
+			}
+			n.keyScratch = keyBuf
+			if totalLen <= len(n.internalPrefixEntryKeyBuf) {
 				n.internalPrefixEntryIndex = index
 				n.internalPrefixEntryPos = np
-				n.internalPrefixEntryKeyLen = len(keyBuf)
+				n.internalPrefixEntryKeyLen = totalLen
 				n.internalPrefixEntryRef = ref
-				return keyBuf, ref, nil
+			} else {
+				n.internalPrefixEntryValid = false
 			}
+			return keyBuf, ref, nil
 		}
 	}
 
@@ -764,13 +778,16 @@ func (n *Node) getInternalPrefixEntryRefView(index uint16) ([]byte, page.ChildRe
 		pos = np
 	}
 	n.keyScratch = keyBuf
-	n.internalPrefixEntryValid = true
-	n.internalPrefixEntryIndex = index
-	n.internalPrefixEntryPos = pos
-	n.internalPrefixEntryKeyLen = len(keyBuf)
-	n.internalPrefixEntryMeta = m
-	n.internalPrefixEntryState = st
-	n.internalPrefixEntryRef = ref
+	if len(keyBuf) <= len(n.internalPrefixEntryKeyBuf) {
+		copy(n.internalPrefixEntryKeyBuf[:len(keyBuf)], keyBuf)
+		n.internalPrefixEntryValid = true
+		n.internalPrefixEntryIndex = index
+		n.internalPrefixEntryPos = pos
+		n.internalPrefixEntryKeyLen = len(keyBuf)
+		n.internalPrefixEntryMeta = m
+		n.internalPrefixEntryState = st
+		n.internalPrefixEntryRef = ref
+	}
 	return keyBuf, ref, nil
 }
 

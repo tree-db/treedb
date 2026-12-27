@@ -274,6 +274,58 @@ func TestGetInternalPrefixEntryRefViewCorruptErrors(t *testing.T) {
 	assertEntryMatches(t, cn, items, 1, "after-corrupt-restart-1")
 }
 
+func TestGetInternalPrefixEntryRefViewValueCopyIsolation(t *testing.T) {
+	nPtr, items := buildCursorTestInternalPrefixNode(t, 48, true, true, "k-")
+	nPtr.SetKeyScratch(make([]byte, 0, 128))
+	orig := *nPtr
+
+	// Reproduce zipper's stabilizeReadOnlyChildSeparatorBounds(oldNode node.Node, ...):
+	// caller decodes i, then i+1 on orig, then passes orig BY VALUE to a helper that
+	// decodes i on the value copy (overwriting the shared keyScratch backing array),
+	// then caller continues with i+1 and i+2 on orig.
+	readByValue := func(copyNode Node, idx uint16) ([]byte, page.ChildRef) {
+		k, ref, err := copyNode.GetInternalEntryRefView(idx)
+		if err != nil {
+			t.Fatalf("copyNode.GetInternalEntryRefView(%d): %v", idx, err)
+		}
+		return append([]byte(nil), k...), ref
+	}
+
+	for i := 0; i < len(items)-1; i++ {
+		assertEntryMatches(t, &orig, items, i, "orig-i")
+		assertEntryMatches(t, &orig, items, i+1, "orig-i+1")
+
+		// Value copy decodes index i, clobbering the shared keyScratch backing array.
+		gotK, gotRef := readByValue(orig, uint16(i))
+		if !bytes.Equal(gotK, items[i].key) || gotRef != items[i].ref {
+			t.Fatalf("value copy idx=%d got (%q, %+v), want (%q, %+v)", i, gotK, gotRef, items[i].key, items[i].ref)
+		}
+
+		// Re-reading i+1 (same-index hit) and advancing to i+2 (sequential-next hit)
+		// on orig must still return exact keys despite shared keyScratch clobbering.
+		assertEntryMatches(t, &orig, items, i+1, "orig-after-copy-same-idx")
+		if i+2 < len(items) {
+			assertEntryMatches(t, &orig, items, i+2, "orig-after-copy-next-idx")
+		}
+	}
+}
+
+func TestGetInternalPrefixEntryRefViewOversizedKeys(t *testing.T) {
+	// Keys > 256 bytes exceed inline internalPrefixEntryKeyBuf and must fall back
+	// cleanly without caching stale state.
+	longPrefix := string(bytes.Repeat([]byte("a"), 270)) + "/key-"
+	n, items := buildCursorTestInternalPrefixNode(t, 24, false, true, longPrefix)
+	for i := 0; i < len(items); i++ {
+		assertEntryMatches(t, n, items, i, "oversized-seq")
+		if i > 0 && n.internalPrefixEntryValid {
+			t.Fatalf("expected oversized key (>256B) at idx=%d not to set cursor valid", i)
+		}
+	}
+	for i := len(items) - 1; i >= 0; i-- {
+		assertEntryMatches(t, n, items, i, "oversized-rev")
+	}
+}
+
 func BenchmarkGetInternalPrefixEntryRefView_Sequential(b *testing.B) {
 	cases := []struct {
 		name    string

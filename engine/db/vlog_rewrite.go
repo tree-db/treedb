@@ -7030,6 +7030,10 @@ func (db *DB) valueLogRewriteOnlineOnceWithOwner(ctx context.Context, opts Value
 	writer.leafBlockCodec = db.leafPageBlockCodecForTier(rewriteTier)
 	writer.blockZSTDLevel = baseBlockZSTDLevel
 	writer.leafBlockZSTDLevel = baseBlockZSTDLevel
+	if effectiveLeafPackGoal(rewriteIntent) == compresspolicy.GoalStorageDense && rewriteTier == compresspolicy.TierColdCompact {
+		writer.valueDictDisableFastDecode = true
+		writer.leafDictDisableFastDecode = true
+	}
 	// Locks held: maintenanceMu only; db.mu and writeMu are not held during
 	// rewrite promotion probing or counter recording.
 	applyPromotionDecisionToRewriteWriter(writer, rewriteDec, sourcePromo, sourcePromoProbed, false)
@@ -10862,6 +10866,8 @@ type rewriteWriter struct {
 	leafBlockCodec             valuelog.BlockCodec
 	blockZSTDLevel             zstd.EncoderLevel
 	leafBlockZSTDLevel         zstd.EncoderLevel
+	valueDictDisableFastDecode bool
+	leafDictDisableFastDecode  bool
 	blockBatchMaxKLimit        int
 	segmentValueBatchMaxKLimit int
 	blockBatchMaxRawCap        int
@@ -11976,6 +11982,7 @@ func (w *rewriteWriter) newLeafFramePreparer() *valuelog.FramePreparer {
 	leafZSTDLevel := w.effectiveLeafBlockZSTDLevel()
 	fp.SetBlockZSTDLevel(leafZSTDLevel)
 	fp.SetDictFrameEncoderOptions(rewriteLeafDictEncoderLevelForZSTD(leafZSTDLevel), true)
+	fp.SetDictFastDecode(!w.leafDictDisableFastDecode)
 	fp.SetKeepPolicy(w.keepIoNsPerByte, w.keepEncodeNsRaw, w.keepSafetyMargin)
 	fp.SetEmitLeafValuePtrSummary(true)
 	return fp
@@ -12273,6 +12280,10 @@ func (w *rewriteWriter) rotate() error {
 		}
 		writer.SetBlockCompression(w.blockCodec, w.blockCompression)
 		writer.SetBlockZSTDLevel(w.blockZSTDLevel)
+		if w.valueDictDisableFastDecode {
+			writer.SetDictFrameEncoderOptions(w.blockZSTDLevel, true)
+			writer.SetDictFastDecode(false)
+		}
 		writer.SetKeepPolicy(w.keepIoNsPerByte, w.keepEncodeNsRaw, w.keepSafetyMargin)
 		writer.SetCipher(w.cipher)
 		w.w = writer
@@ -12320,6 +12331,10 @@ func (w *rewriteWriter) rotate() error {
 	}
 	w.w.SetBlockCompression(w.blockCodec, w.blockCompression)
 	w.w.SetBlockZSTDLevel(w.blockZSTDLevel)
+	if w.valueDictDisableFastDecode {
+		w.w.SetDictFrameEncoderOptions(w.blockZSTDLevel, true)
+		w.w.SetDictFastDecode(false)
+	}
 	w.w.SetKeepPolicy(w.keepIoNsPerByte, w.keepEncodeNsRaw, w.keepSafetyMargin)
 	w.lane = nextLane
 	w.seq = nextSeq
@@ -12533,6 +12548,7 @@ func (w *rewriteWriter) rotateLeafCaptureWith(capture rewriteLeafRotationCapture
 		leafZSTDLevel := w.effectiveLeafBlockZSTDLevel()
 		writer.SetBlockZSTDLevel(leafZSTDLevel)
 		writer.SetDictFrameEncoderOptions(rewriteLeafDictEncoderLevelForZSTD(leafZSTDLevel), true)
+		writer.SetDictFastDecode(!w.leafDictDisableFastDecode)
 		writer.SetKeepPolicy(w.keepIoNsPerByte, w.keepEncodeNsRaw, w.keepSafetyMargin)
 		writer.SetCipher(w.cipher)
 		w.leafW = writer
@@ -12567,6 +12583,7 @@ func (w *rewriteWriter) rotateLeafCaptureWith(capture rewriteLeafRotationCapture
 	leafZSTDLevel := w.effectiveLeafBlockZSTDLevel()
 	w.leafW.SetBlockZSTDLevel(leafZSTDLevel)
 	w.leafW.SetDictFrameEncoderOptions(rewriteLeafDictEncoderLevelForZSTD(leafZSTDLevel), true)
+	w.leafW.SetDictFastDecode(!w.leafDictDisableFastDecode)
 	w.leafW.SetKeepPolicy(w.keepIoNsPerByte, w.keepEncodeNsRaw, w.keepSafetyMargin)
 	w.leafSeq = nextSeq
 	if err := w.noteCreatedSegment(path, fileID, w.leafW); err != nil {
@@ -12595,6 +12612,10 @@ func (w *rewriteWriter) setRuntimeBlockCodec(codec valuelog.BlockCodec, enabled 
 	if w.w != nil {
 		w.w.SetBlockCompression(codec, enabled)
 		w.w.SetBlockZSTDLevel(zstdLevel)
+		if w.valueDictDisableFastDecode {
+			w.w.SetDictFrameEncoderOptions(zstdLevel, true)
+			w.w.SetDictFastDecode(false)
+		}
 	}
 	return nil
 }
@@ -12607,16 +12628,19 @@ func (w *rewriteWriter) setRuntimeLeafEncodingProfile(prof leafPackEncodingProfi
 	if w.leafBlockCodec == prof.codec &&
 		w.leafBlockCompressionSet &&
 		w.leafBlockCompression == prof.blockCompression &&
-		w.leafBlockZSTDLevel == zstdLevel {
+		w.leafBlockZSTDLevel == zstdLevel &&
+		w.leafDictDisableFastDecode == prof.disableDictFastDecode {
 		return
 	}
 	w.leafBlockCodec = prof.codec
 	w.setLeafBlockCompression(prof.blockCompression)
 	w.leafBlockZSTDLevel = zstdLevel
+	w.leafDictDisableFastDecode = prof.disableDictFastDecode
 	if w.leafW != nil {
 		w.leafW.SetBlockCompression(prof.codec, prof.blockCompression)
 		w.leafW.SetBlockZSTDLevel(zstdLevel)
 		w.leafW.SetDictFrameEncoderOptions(rewriteLeafDictEncoderLevelForZSTD(zstdLevel), true)
+		w.leafW.SetDictFastDecode(!prof.disableDictFastDecode)
 	}
 }
 
@@ -12628,6 +12652,7 @@ func applyLeafEncodingProfileToPreparer(fp *valuelog.FramePreparer, prof leafPac
 	fp.SetBlockCompression(prof.codec, prof.blockCompression)
 	fp.SetBlockZSTDLevel(zstdLevel)
 	fp.SetDictFrameEncoderOptions(rewriteLeafDictEncoderLevelForZSTD(zstdLevel), true)
+	fp.SetDictFastDecode(!prof.disableDictFastDecode)
 }
 
 func (w *rewriteWriter) SetKeepPolicy(ioNsPerStoredByte, encodeNsPerRawByte, safetyMargin float64) {

@@ -9,10 +9,11 @@ import (
 )
 
 type dictCodecKey struct {
-	dictID        uint64
-	level         zstd.EncoderLevel
-	noEntropy     bool
-	compactWindow bool
+	dictID         uint64
+	level          zstd.EncoderLevel
+	noEntropy      bool
+	compactWindow  bool
+	dictFastDecode bool
 }
 
 type dictCodecEntry struct {
@@ -83,7 +84,7 @@ func newDictCodecCache(capacity int) *dictCodecCache {
 	}
 }
 
-func newDictCodecZSTDEncoder(dictCopy []byte, level zstd.EncoderLevel, noEntropy, compactWindow bool) (*zstd.Encoder, error) {
+func newDictCodecZSTDEncoder(dictCopy []byte, level zstd.EncoderLevel, noEntropy, compactWindow, dictFastDecode bool) (*zstd.Encoder, error) {
 	if compactWindow {
 		return zstd.NewWriter(nil,
 			zstd.WithEncoderDict(dictCopy),
@@ -95,7 +96,7 @@ func newDictCodecZSTDEncoder(dictCopy []byte, level zstd.EncoderLevel, noEntropy
 			// Trade ratio for throughput: dict-compressed payload streams tend to be
 			// match-heavy, so literal entropy coding can be an expensive marginal win.
 			zstd.WithNoEntropyCompression(noEntropy),
-			zstd.WithDictFastDecode(true),
+			zstd.WithDictFastDecode(dictFastDecode),
 		)
 	}
 	return zstd.NewWriter(nil,
@@ -105,20 +106,24 @@ func newDictCodecZSTDEncoder(dictCopy []byte, level zstd.EncoderLevel, noEntropy
 		zstd.WithEncoderConcurrency(1),
 		zstd.WithEncoderCRC(false),
 		zstd.WithNoEntropyCompression(noEntropy),
-		zstd.WithDictFastDecode(true),
+		zstd.WithDictFastDecode(dictFastDecode),
 	)
 }
 
 func (c *dictCodecCache) getOrAdd(dictID uint64, dict []byte, level zstd.EncoderLevel, noEntropy bool) *dictCodecEntry {
-	return c.getOrAddWithProfile(dictID, dict, level, noEntropy, false)
+	return c.getOrAddWithOptions(dictID, dict, level, noEntropy, false, true)
 }
 
 func (c *dictCodecCache) getOrAddWithProfile(dictID uint64, dict []byte, level zstd.EncoderLevel, noEntropy, compactWindow bool) *dictCodecEntry {
+	return c.getOrAddWithOptions(dictID, dict, level, noEntropy, compactWindow, true)
+}
+
+func (c *dictCodecCache) getOrAddWithOptions(dictID uint64, dict []byte, level zstd.EncoderLevel, noEntropy, compactWindow, dictFastDecode bool) *dictCodecEntry {
 	if c == nil || c.cap == 0 || dictID == 0 || len(dict) == 0 {
 		return nil
 	}
 	level = normalizeDictFrameEncodeLevel(level)
-	key := dictCodecKey{dictID: dictID, level: level, noEntropy: noEntropy, compactWindow: compactWindow}
+	key := dictCodecKey{dictID: dictID, level: level, noEntropy: noEntropy, compactWindow: compactWindow, dictFastDecode: dictFastDecode}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if elem, ok := c.items[key]; ok {
@@ -132,7 +137,7 @@ func (c *dictCodecCache) getOrAddWithProfile(dictID uint64, dict []byte, level z
 		key:      key,
 		dictCopy: dictCopy,
 	}
-	enc0, err := newDictCodecZSTDEncoder(dictCopy, level, noEntropy, compactWindow)
+	enc0, err := newDictCodecZSTDEncoder(dictCopy, level, noEntropy, compactWindow, dictFastDecode)
 	if err != nil {
 		return nil
 	}
@@ -149,7 +154,7 @@ func (c *dictCodecCache) getOrAddWithProfile(dictID uint64, dict []byte, level z
 	}
 	entry.encPool = &sync.Pool{
 		New: func() any {
-			enc, _ := newDictCodecZSTDEncoder(dictCopy, level, noEntropy, compactWindow)
+			enc, _ := newDictCodecZSTDEncoder(dictCopy, level, noEntropy, compactWindow, dictFastDecode)
 			return enc
 		},
 	}
@@ -220,17 +225,21 @@ func getDictCodecsWithOpts(dictID uint64, dict []byte, level zstd.EncoderLevel, 
 }
 
 func getDictCodecsWithProfile(dictID uint64, dict []byte, level zstd.EncoderLevel, noEntropy, compactWindow bool) *dictCodecEntry {
+	return getDictCodecsWithOptions(dictID, dict, level, noEntropy, compactWindow, true)
+}
+
+func getDictCodecsWithOptions(dictID uint64, dict []byte, level zstd.EncoderLevel, noEntropy, compactWindow, dictFastDecode bool) *dictCodecEntry {
 	if dictID == 0 {
 		return nil
 	}
 	level = normalizeDictFrameEncodeLevel(level)
-	key := dictCodecKey{dictID: dictID, level: level, noEntropy: noEntropy, compactWindow: compactWindow}
+	key := dictCodecKey{dictID: dictID, level: level, noEntropy: noEntropy, compactWindow: compactWindow, dictFastDecode: dictFastDecode}
 	if snap := dictCodecsSnap.Load(); snap != nil {
 		if entry := snap.byKey[key]; entry != nil {
 			return entry
 		}
 	}
-	return dictCodecs.getOrAddWithProfile(dictID, dict, level, noEntropy, compactWindow)
+	return dictCodecs.getOrAddWithOptions(dictID, dict, level, noEntropy, compactWindow, dictFastDecode)
 }
 
 // EvictDictCodecs removes cached zstd encoder/decoder entries for the given

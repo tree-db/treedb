@@ -1367,12 +1367,12 @@ func (f *File) groupedFrameCacheReadAppend(start int64, verifyCRC bool, expected
 	return cache.readAppendTo(start, verifyCRC, expectedK, expectedOffsets, expectedRawLen, subIndex, dst, true, f)
 }
 
-func (f *File) groupedFrameCacheReadBatchAppend(start int64, verifyCRC bool, expectedK int, expectedOffsets *[MaxFrameK + 1]uint32, expectedRawLen uint32, ptrs []page.ValuePtr, dst [][]byte) (hit bool, err error) {
+func (f *File) groupedFrameCacheReadBatchAppend(start int64, verifyCRC bool, expectedK int, expectedOffsets *[MaxFrameK + 1]uint32, expectedRawLen uint32, ptrs []page.ValuePtr, dst [][]byte, budget *groupedBatchBudget) (hit bool, err error) {
 	if f == nil || f.closed.Load() {
 		return false, nil
 	}
 	cache := f.groupedFrameCache.Load()
-	return cache.readBatchAppend(start, verifyCRC, expectedK, expectedOffsets, expectedRawLen, ptrs, dst, f)
+	return cache.readBatchAppendBounded(start, verifyCRC, expectedK, expectedOffsets, expectedRawLen, ptrs, dst, f, budget)
 }
 
 func (f *File) groupedFrameCacheStore(start int64, verifyCRC bool, k int, offsets [MaxFrameK + 1]uint32, raw []byte, pooled bool) bool {
@@ -2312,11 +2312,19 @@ func (f *File) finishGroupedFromPayloadTo(start int64, verifyCRC bool, expectedL
 	raw := framePayload
 	var decodeScratch []byte
 	pooledRaw := false
+	lockedLargeDecode := false
 	var err error
 	if encoded {
+		if rawLen > parallelPreadMaxTaskHintBytes {
+			largeEncodedFrameDecodeMu.Lock()
+			lockedLargeDecode = true
+		}
 		decodeScratch = f.takeDecodeScratch(decodeScratchCapForFrame(frame, rawLen))
 		pooledRaw = true
 		raw, err = decodeFramePayloadWithCipherTo(frame, framePayload, f.dictLookup, f.cipher, f.ID, uint64(start), rawLen, decodeScratch)
+	}
+	if lockedLargeDecode {
+		defer largeEncodedFrameDecodeMu.Unlock()
 	}
 	if err != nil {
 		if pooledRaw {
@@ -3053,6 +3061,12 @@ const (
 	// omitted (0) or larger hints fall back to the serial path.
 	parallelPreadMaxTaskHintBytes = 256 << 10
 )
+
+// largeEncodedFrameDecodeMu serializes full-frame decompression scratch
+// allocation for highly compressed frames whose decoded rawLen exceeds
+// parallelPreadMaxTaskHintBytes (256 KiB), preventing parallel pread workers
+// from simultaneously holding multiple multi-MiB decode scratch buffers.
+var largeEncodedFrameDecodeMu sync.Mutex
 
 type parallelPreadTask struct {
 	file       *File

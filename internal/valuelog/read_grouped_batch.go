@@ -515,30 +515,44 @@ func (f *File) appendGroupedRecordBatchFromRecordBounded(header []byte, payload 
 
 	start := int64(first.Offset - 4)
 	encoded := frame.Flags&frameFlagEncoded != 0
-	if encoded && !bounded {
-		if hit, cacheErr := f.groupedFrameCacheReadBatchAppend(start, verifyCRC, k, &offsets, rawLen, ptrs, dst); hit {
+	if encoded {
+		if hit, cacheErr := f.groupedFrameCacheReadBatchAppend(start, verifyCRC, k, &offsets, rawLen, ptrs, dst, budget); hit {
 			return cacheErr
 		}
 	}
 
 	raw := framePayload
 	pooledRaw := false
+	lockedLargeDecode := false
 	if encoded {
+		if rawLen > parallelPreadMaxTaskHintBytes {
+			largeEncodedFrameDecodeMu.Lock()
+			lockedLargeDecode = true
+		}
 		decodeDst := f.takeDecodeScratch(decodeScratchCapForFrame(frame, rawLen))
 		pooledRaw = true
 		raw, err = decodeFramePayloadWithCipherTo(frame, framePayload, f.dictLookup, f.cipher, first.FileID, first.Offset-4, rawLen, decodeDst)
 		if err != nil {
 			f.releaseDecodeScratch(decodeDst)
+			if lockedLargeDecode {
+				largeEncodedFrameDecodeMu.Unlock()
+			}
 			return err
 		}
 		if uint32(len(raw)) != rawLen {
 			f.releaseDecodeScratch(raw)
+			if lockedLargeDecode {
+				largeEncodedFrameDecodeMu.Unlock()
+			}
 			return ErrCorrupt
 		}
 	}
 	defer func() {
 		if pooledRaw {
 			f.releaseDecodeScratch(raw)
+		}
+		if lockedLargeDecode {
+			largeEncodedFrameDecodeMu.Unlock()
 		}
 	}()
 

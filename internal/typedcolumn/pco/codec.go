@@ -33,6 +33,7 @@ type Scratch struct {
 	secondary []uint64
 	primary32 []uint32
 	second32  []uint32
+	alt       []byte
 	ans       ansScratch
 }
 
@@ -431,11 +432,25 @@ func CompressFloat64(dst []byte, values []float64, sc *Scratch) ([]byte, error) 
 	}
 
 	// Next try ALP for decimal-scaled floats and skewed heavy hitters.
-	if out, ok := tryCompressALP64(dst, values, s); ok {
-		return out, nil
+	// Compare against the existing FloatMult/Classic candidate so ALP never
+	// inflates low-cardinality or sequential decimal columns.
+	startLen := len(dst)
+	if alpOut, ok := tryCompressALP64(dst, values, s); ok {
+		alpLen := len(alpOut) - startLen
+		alt := compressFloat64Fallback(s.alt[:0], values, s)
+		s.alt = alt
+		if len(alt) <= alpLen {
+			return append(alpOut[:startLen], alt...), nil
+		}
+		return alpOut, nil
 	}
 
-	// Next try FloatMult for decimal-scaled prices/metrics.
+	return compressFloat64Fallback(dst, values, s), nil
+}
+
+func compressFloat64Fallback(dst []byte, values []float64, s *Scratch) []byte {
+	n := len(values)
+	// Try FloatMult for decimal-scaled prices/metrics.
 	if base := detectFloatMult64(values); base > 0 {
 		pri := s.ensurePrimary64(n)
 		sec := s.ensureSecondary64(n)
@@ -444,14 +459,14 @@ func CompressFloat64(dst []byte, values []float64, sc *Scratch) ([]byte, error) 
 		dst = binary.LittleEndian.AppendUint64(dst, math.Float64bits(base))
 		dst = encodeLatentStream64(dst, &s.ans, pri, 64)
 		dst = encodeLatentStream64(dst, &s.ans, sec, 64)
-		return dst, nil
+		return dst
 	}
 
 	pri := s.ensurePrimary64(n)
 	float64sToLatents(pri, values)
 	dst = appendHeader(dst, DTypeFloat64, ModeClassic, n)
 	dst = encodeLatentStream64(dst, &s.ans, pri, 64)
-	return dst, nil
+	return dst
 }
 
 // DecompressFloat64 decompresses a PCO v1 float64 payload into dst with exact
@@ -567,10 +582,22 @@ func CompressFloat32(dst []byte, values []float32, sc *Scratch) ([]byte, error) 
 		return dst, nil
 	}
 
-	if out, ok := tryCompressALP32(dst, values, s); ok {
-		return out, nil
+	startLen := len(dst)
+	if alpOut, ok := tryCompressALP32(dst, values, s); ok {
+		alpLen := len(alpOut) - startLen
+		alt := compressFloat32Fallback(s.alt[:0], values, s)
+		s.alt = alt
+		if len(alt) <= alpLen {
+			return append(alpOut[:startLen], alt...), nil
+		}
+		return alpOut, nil
 	}
 
+	return compressFloat32Fallback(dst, values, s), nil
+}
+
+func compressFloat32Fallback(dst []byte, values []float32, s *Scratch) []byte {
+	n := len(values)
 	if base := detectFloatMult32(values); base > 0 {
 		pri32 := s.ensurePrimary32(n)
 		sec32 := s.ensureSecondary32(n)
@@ -585,7 +612,7 @@ func CompressFloat32(dst []byte, values []float32, sc *Scratch) ([]byte, error) 
 		dst = binary.LittleEndian.AppendUint32(dst, math.Float32bits(base))
 		dst = encodeLatentStream64(dst, &s.ans, pri64, 32)
 		dst = encodeLatentStream64(dst, &s.ans, sec64, 32)
-		return dst, nil
+		return dst
 	}
 
 	pri32 := s.ensurePrimary32(n)
@@ -596,7 +623,7 @@ func CompressFloat32(dst []byte, values []float32, sc *Scratch) ([]byte, error) 
 	}
 	dst = appendHeader(dst, DTypeFloat32, ModeClassic, n)
 	dst = encodeLatentStream64(dst, &s.ans, pri64, 32)
-	return dst, nil
+	return dst
 }
 
 // DecompressFloat32 decompresses a PCO v1 float32 payload into dst with exact

@@ -67,9 +67,10 @@ func TestALP_EmptyRowsUsesClassic(t *testing.T) {
 
 func TestALP_ExactIEEE754SpecialsAndSubnormals(t *testing.T) {
 	const n = 256
+	rng := rand.New(rand.NewSource(1604))
 	vals64 := make([]float64, n)
 	for i := range vals64 {
-		vals64[i] = float64(1000+i) / 100.0
+		vals64[i] = float64(rng.Intn(50000)) / 100.0
 	}
 	// Inject <= 10% special values covering -0.0, +0.0, NaN payloads, +-Inf, subnormals.
 	specials64 := []float64{
@@ -111,7 +112,7 @@ func TestALP_ExactIEEE754SpecialsAndSubnormals(t *testing.T) {
 	// Float32 equivalent.
 	vals32 := make([]float32, n)
 	for i := range vals32 {
-		vals32[i] = float32(1000+i) / 100.0
+		vals32[i] = float32(rng.Intn(50000)) / 100.0
 	}
 	specials32 := []float32{
 		float32(math.Copysign(0, -1)),
@@ -593,6 +594,145 @@ func TestALP_FailClosedValidation(t *testing.T) {
 				t.Fatalf("got err=%v want %q", err, wantIntErr)
 			}
 		})
+	}
+}
+
+func TestALP_NeverWorseThanLegacy(t *testing.T) {
+	const n = 8192
+	var sc Scratch
+
+	// 1. Alternating low-cardinality decimals (19.99 / 100000.99).
+	alt64 := make([]float64, n)
+	alt32 := make([]float32, n)
+	for i := 0; i < n; i++ {
+		if i&1 == 0 {
+			alt64[i] = 19.99
+			alt32[i] = 19.99
+		} else {
+			alt64[i] = 100000.99
+			alt32[i] = 100000.99
+		}
+	}
+
+	// 2. Sequential decimals (i+1)/100.
+	seq64 := make([]float64, n)
+	seq32 := make([]float32, n)
+	for i := 0; i < n; i++ {
+		seq64[i] = float64(i+1) / 100.0
+		seq32[i] = float32(i+1) / 100.0
+	}
+
+	// Check float64 cases against legacy fallback.
+	f64Cases := []struct {
+		name string
+		vals []float64
+	}{
+		{"alternating_low_card", alt64},
+		{"sequential_2dp", seq64},
+	}
+	for _, tc := range f64Cases {
+		t.Run("f64/"+tc.name, func(t *testing.T) {
+			legacy := compressFloat64Legacy(nil, tc.vals, &sc)
+			gotEnc, err := CompressFloat64(nil, tc.vals, &sc)
+			if err != nil {
+				t.Fatalf("CompressFloat64: %v", err)
+			}
+			if len(gotEnc) > len(legacy) {
+				t.Fatalf("compressed len %d > legacy len %d (mode=%d)", len(gotEnc), len(legacy), decodeHeaderMode(t, gotEnc))
+			}
+			gotVals, err := DecompressFloat64(nil, gotEnc, len(tc.vals), &sc)
+			if err != nil {
+				t.Fatalf("DecompressFloat64: %v", err)
+			}
+			for i := range tc.vals {
+				if math.Float64bits(gotVals[i]) != math.Float64bits(tc.vals[i]) {
+					t.Fatalf("row %d bits=%016x want=%016x", i, math.Float64bits(gotVals[i]), math.Float64bits(tc.vals[i]))
+				}
+			}
+		})
+	}
+
+	// Also verify non-empty caller dst keeps prefix cleanly when fallback beats ALP.
+	prefix := []byte("CALLER_PREFIX_XYZ")
+	dst := append([]byte(nil), prefix...)
+	gotPrefixed, err := CompressFloat64(dst, seq64, &sc)
+	if err != nil {
+		t.Fatalf("CompressFloat64(prefixed): %v", err)
+	}
+	if !bytes.HasPrefix(gotPrefixed, prefix) {
+		t.Fatal("caller dst prefix corrupted when fallback beat ALP")
+	}
+	legacySeq := compressFloat64Legacy(nil, seq64, &sc)
+	if len(gotPrefixed)-len(prefix) > len(legacySeq) {
+		t.Fatalf("prefixed delta %d > legacy %d", len(gotPrefixed)-len(prefix), len(legacySeq))
+	}
+
+	// Check float32 cases against legacy fallback.
+	f32Cases := []struct {
+		name string
+		vals []float32
+	}{
+		{"alternating_low_card", alt32},
+		{"sequential_2dp", seq32},
+	}
+	for _, tc := range f32Cases {
+		t.Run("f32/"+tc.name, func(t *testing.T) {
+			legacy := compressFloat32Fallback(nil, tc.vals, &sc)
+			gotEnc, err := CompressFloat32(nil, tc.vals, &sc)
+			if err != nil {
+				t.Fatalf("CompressFloat32: %v", err)
+			}
+			if len(gotEnc) > len(legacy) {
+				t.Fatalf("compressed len %d > legacy len %d (mode=%d)", len(gotEnc), len(legacy), decodeHeaderMode(t, gotEnc))
+			}
+			gotVals, err := DecompressFloat32(nil, gotEnc, len(tc.vals), &sc)
+			if err != nil {
+				t.Fatalf("DecompressFloat32: %v", err)
+			}
+			for i := range tc.vals {
+				if math.Float32bits(gotVals[i]) != math.Float32bits(tc.vals[i]) {
+					t.Fatalf("row %d bits=%08x want=%08x", i, math.Float32bits(gotVals[i]), math.Float32bits(tc.vals[i]))
+				}
+			}
+		})
+	}
+
+	// Confirm random decimal_2dp_div100 and skewed_hh still select ModeALP when strictly smaller.
+	rng := rand.New(rand.NewSource(1604))
+	prices := make([]float64, n)
+	for i := range prices {
+		prices[i] = float64(rng.Intn(50000)) / 100.0
+	}
+	encPrices, err := CompressFloat64(nil, prices, &sc)
+	if err != nil {
+		t.Fatalf("CompressFloat64(prices): %v", err)
+	}
+	legacyPrices := compressFloat64Legacy(nil, prices, &sc)
+	if len(encPrices) >= len(legacyPrices) {
+		t.Fatalf("expected prices ALP (%d) < legacy (%d)", len(encPrices), len(legacyPrices))
+	}
+	if mode := decodeHeaderMode(t, encPrices); mode != ModeALP {
+		t.Fatalf("prices mode=%d want=%d (ModeALP)", mode, ModeALP)
+	}
+
+	skewed := make([]float64, n)
+	for i := range skewed {
+		if rng.Intn(100) < 5 {
+			skewed[i] = math.Sqrt(float64(i) + 0.1234567)
+		} else {
+			skewed[i] = 19.99
+		}
+	}
+	encSkew, err := CompressFloat64(nil, skewed, &sc)
+	if err != nil {
+		t.Fatalf("CompressFloat64(skewed): %v", err)
+	}
+	legacySkew := compressFloat64Legacy(nil, skewed, &sc)
+	if len(encSkew) >= len(legacySkew) {
+		t.Fatalf("expected skewed ALP (%d) < legacy (%d)", len(encSkew), len(legacySkew))
+	}
+	if mode := decodeHeaderMode(t, encSkew); mode != ModeALP {
+		t.Fatalf("skewed mode=%d want=%d (ModeALP)", mode, ModeALP)
 	}
 }
 

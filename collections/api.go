@@ -939,6 +939,7 @@ type StoredDocumentJSONMaterializer struct {
 	columnReconstructed bool
 	internalPooled      bool
 	poolRefs            atomic.Int32
+	poolGen             atomic.Uint64 // monotonic checkout generation; never zeroed on pool return
 	nativeRead          *NativeJSONRead
 	documentFormat      DocumentFormat
 	templateResolver    templateV1Resolver
@@ -963,6 +964,20 @@ var borrowedMaterializerPool = sync.Pool{
 	New: func() any {
 		return new(StoredDocumentJSONMaterializer)
 	},
+}
+
+// releasePooledGen releases a single-owner pooled materializer only if its
+// current checkout generation matches gen, preventing stale copies of a
+// PooledBorrowedMaterializer value handle from closing or dropping poolRefs
+// after the struct has been released and/or reused by a new owner.
+func (m *StoredDocumentJSONMaterializer) releasePooledGen(gen uint64) error {
+	if m == nil {
+		return nil
+	}
+	if gen != 0 && !m.poolGen.CompareAndSwap(gen, gen+1) {
+		return nil
+	}
+	return m.releasePooled()
 }
 
 // releasePooled closes resources held by an internal pooled materializer and

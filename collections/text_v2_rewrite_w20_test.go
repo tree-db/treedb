@@ -510,22 +510,34 @@ func TestW20RewriteNormPoolBoundsAndClear(t *testing.T) {
 		t.Fatalf("oversized entry not dropped: entries=%d poolCow=%d live=%d", cache.normEntryPoolEntries, cache.normPoolCOWBytes, cache.liveCharge)
 	}
 
-	// Non-exact capacity slice passed to recycle is stored under its true cap
-	// and never returned for a different entryCount request.
+	// Non-exact capacity slice passed to recycle is stored under its true cap,
+	// rejected when outside [entryCount, entryCount+entryCount/2], and reused
+	// on near-size requests with exact COW charge transfer.
 	odd, oddCow := allocAdmitted(130)
+	oddCap := cap(odd)
 	oddPtr := w20RewriteNormSlicePtr(odd)
 	cache.recycleNormEntries(odd, oddCow)
-	if _, _, ok := cache.borrowNormEntries(128); ok {
-		t.Fatal("borrowNormEntries(128) unexpectedly returned cap=130 slice")
+	if cache.normEntryPoolEntries != oddCap || cache.normPoolCOWBytes != oddCow {
+		t.Fatalf("odd slice accounting mismatch: entries=%d poolCow=%d want %d/%d", cache.normEntryPoolEntries, cache.normPoolCOWBytes, oddCap, oddCow)
 	}
-	if cache.normEntryPoolEntries != 130 || cache.normPoolCOWBytes != oddCow {
-		t.Fatalf("odd slice accounting mismatch: entries=%d poolCow=%d want 130/%d", cache.normEntryPoolEntries, cache.normPoolCOWBytes, oddCow)
+	if _, _, ok := cache.borrowNormEntries(80); ok {
+		t.Fatalf("borrowNormEntries(80) unexpectedly returned cap=%d slice (>1.5x)", oddCap)
 	}
+	if _, _, ok := cache.borrowNormEntries(oddCap + 1); ok {
+		t.Fatalf("borrowNormEntries(%d) unexpectedly returned cap=%d slice", oddCap+1, oddCap)
+	}
+	near, nearCow, ok := cache.borrowNormEntries(128)
+	if !ok || w20RewriteNormSlicePtr(near) != oddPtr || cap(near) != oddCap || nearCow != oddCow {
+		t.Fatalf("borrowNormEntries(128) near-fit mismatch: ok=%v ptr=%p/%p cap=%d/%d cow=%d/%d", ok, w20RewriteNormSlicePtr(near), oddPtr, cap(near), oddCap, nearCow, oddCow)
+	}
+	if cache.liveCharge != oddCow || cache.normPoolCOWBytes != 0 {
+		t.Fatalf("near-fit borrow charge mismatch: live=%d poolCow=%d want %d/0", cache.liveCharge, cache.normPoolCOWBytes, oddCow)
+	}
+	cache.recycleNormEntries(near, nearCow)
 	cache.clearNormEntryPool()
 	if cache.normPoolCOWBytes != 0 || cache.normPoolRetainedBytes != 0 || cache.retainedBytes != 0 {
 		t.Fatalf("clearNormEntryPool left charges: poolCow=%d poolRetained=%d retained=%d", cache.normPoolCOWBytes, cache.normPoolRetainedBytes, cache.retainedBytes)
 	}
-	_ = oddPtr
 
 	// Pool-only cache stays charged to BOTH cowLease and retainedBytes; borrowing
 	// transfers charge back to live without double-charging; reclaimOne / reclaimAll
@@ -579,22 +591,45 @@ func TestW20RewriteNormPoolBoundsAndClear(t *testing.T) {
 		t.Fatalf("after reclaimAll reserved=%d want empty reserved=%d", got, wantEmptyReserved)
 	}
 
-	// Doc-map blocks must NOT be recycled into normEntryPool and must refund COW on evict.
+	// Doc-map blocks with poolable=true recycle into the shared validity-entry pool
+	// while keeping COW ownership exact; poolable=false refunds COW on evict.
 	docEntries, docCow := allocAdmitted(int(textV2DefaultDocMapBlockSize))
+	docCap := cap(docEntries)
 	docKey := textV2RewriteBlockKey{kind: textV2RewriteBlockKindDocMap, blockStart: 1}
 	if cached, err := cache.put(docKey, textV2RewriteDecodedBlock{
 		blockStart: 1,
 		blockSize:  textV2DefaultDocMapBlockSize,
 		entries:    docEntries,
 		cowBytes:   docCow,
-		poolable:   true, // even if mistakenly tagged, docmap kind must never enter norm pool
+		poolable:   true,
 	}); err != nil || !cached {
 		t.Fatalf("docmap put cached=%v err=%v", cached, err)
 	}
 	_, docH, _ := cache.lookup(docKey)
 	cache.evictHandle(docH)
+	if cache.normEntryPoolEntries != docCap || cache.normPoolCOWBytes != docCow || cache.liveCharge != 0 {
+		t.Fatalf("poolable docmap entry did not recycle cleanly: entries=%d/%d poolCow=%d/%d live=%d", cache.normEntryPoolEntries, docCap, cache.normPoolCOWBytes, docCow, cache.liveCharge)
+	}
+	cache.clearNormEntryPool()
+	if cache.normPoolCOWBytes != 0 || cache.normPoolRetainedBytes != 0 || cache.normEntryPoolEntries != 0 {
+		t.Fatalf("clearNormEntryPool after docmap left charges: entries=%d poolCow=%d poolRetained=%d", cache.normEntryPoolEntries, cache.normPoolCOWBytes, cache.normPoolRetainedBytes)
+	}
+
+	docUnpooled, docUnpooledCow := allocAdmitted(int(textV2DefaultDocMapBlockSize))
+	docKey2 := textV2RewriteBlockKey{kind: textV2RewriteBlockKindDocMap, blockStart: 129}
+	if cached, err := cache.put(docKey2, textV2RewriteDecodedBlock{
+		blockStart: 129,
+		blockSize:  textV2DefaultDocMapBlockSize,
+		entries:    docUnpooled,
+		cowBytes:   docUnpooledCow,
+		poolable:   false,
+	}); err != nil || !cached {
+		t.Fatalf("unpooled docmap put cached=%v err=%v", cached, err)
+	}
+	_, docH2, _ := cache.lookup(docKey2)
+	cache.evictHandle(docH2)
 	if cache.normEntryPoolEntries != 0 || cache.normPoolCOWBytes != 0 || cache.liveCharge != 0 {
-		t.Fatalf("docmap entry entered norm pool: entries=%d poolCow=%d live=%d", cache.normEntryPoolEntries, cache.normPoolCOWBytes, cache.liveCharge)
+		t.Fatalf("non-poolable docmap entry entered pool: entries=%d poolCow=%d live=%d", cache.normEntryPoolEntries, cache.normPoolCOWBytes, cache.liveCharge)
 	}
 
 	// Slot cap must never exceed textV2RewriteNormPoolSlots (16).

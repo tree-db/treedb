@@ -644,6 +644,7 @@ func TestCOWValueUsesManagedMapping(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			withMappedSealedBudget(t, 8)
 			t.Cleanup(func() {
 				if err := manager.Close(); err != nil {
 					t.Error(err)

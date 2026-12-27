@@ -276,6 +276,11 @@ type File struct {
 	// legacyMappingV6 packs into the 7-byte alignment hole after deleteCompleted
 	// so sealedRewriteDecision (8B, 8B-aligned) adds 0 bytes to File (3128B).
 	legacyMappingV6 bool
+	// reopenedColdValueSegment packs into the same alignment hole before
+	// readCacheState (4-byte aligned) so File keeps its exact 3128B layout.
+	// Set once at openFile for pre-existing multi-MiB non-leaf value segments
+	// whose on-disk pages are cold, preventing eager mmap fault_around on reopen.
+	reopenedColdValueSegment bool
 	// readCacheState packs into the remaining 4B-aligned slot of the same
 	// alignment hole so File keeps its exact 3128B layout.
 	readCacheState atomic.Uint32
@@ -845,7 +850,11 @@ func openFile(path string, id uint32, dictLookup DictLookup, templateLookup Temp
 		}
 	}
 	if info, err := vf.File.Stat(); err == nil {
-		vf.noteVerifiedFileSize(info.Size())
+		sz := info.Size()
+		vf.noteVerifiedFileSize(sz)
+		if !isLeafLogFileID(id) && sz >= currentWritableColdReopenBytes {
+			vf.reopenedColdValueSegment = true
+		}
 	}
 	return vf, nil
 }
@@ -1754,8 +1763,8 @@ func (f *File) Read(ptr page.ValuePtr, verifyCRC bool) ([]byte, error) {
 	if data != nil && deadMappingsCapExhausted(f.deadMappingsCount.Load(), len(data)) {
 		f.mmapReadMissDeadMappingCap.Add(1)
 	}
-	if !verifyCRC {
-		if val, _, err, ok := f.readGroupedCompressedFromFileTo(ptr, nil); ok {
+	if page.ValuePtrIsGrouped(ptr) {
+		if val, _, err, ok := f.readGroupedCompressedFromFileToVerify(ptr, verifyCRC, nil); ok {
 			if err != nil {
 				return nil, err
 			}
@@ -1802,6 +1811,18 @@ func (f *File) ReadUnsafe(ptr page.ValuePtr, verifyCRC bool) ([]byte, error) {
 				return val, nil
 			}
 		}
+		if page.ValuePtrIsGrouped(ptr) {
+			if val, _, err, ok := f.readGroupedCompressedFromFileToVerify(ptr, verifyCRC, nil); ok {
+				if err != nil {
+					return nil, err
+				}
+				val, _, _, err = f.maybeDecodeLeafLogPayloadTo(val, nil)
+				if err != nil {
+					return nil, err
+				}
+				return val, nil
+			}
+		}
 		f.mmapReadFallbackReadAt.Add(1)
 		return f.readAtWithDict(ptr, verifyCRC)
 	}
@@ -1823,6 +1844,18 @@ func (f *File) ReadUnsafe(ptr page.ValuePtr, verifyCRC bool) ([]byte, error) {
 		}
 	} else {
 		f.mmapReadMissDeadMappingCap.Add(1)
+	}
+	if page.ValuePtrIsGrouped(ptr) {
+		if val, _, err, ok := f.readGroupedCompressedFromFileToVerify(ptr, verifyCRC, nil); ok {
+			if err != nil {
+				return nil, err
+			}
+			val, _, _, err = f.maybeDecodeLeafLogPayloadTo(val, nil)
+			if err != nil {
+				return nil, err
+			}
+			return val, nil
+		}
 	}
 	f.mmapReadFallbackReadAt.Add(1)
 	return f.readAtWithDict(ptr, verifyCRC)
@@ -1880,8 +1913,8 @@ func (f *File) ReadUnsafeToWithWindow(ptr page.ValuePtr, verifyCRC bool, dst []b
 					return val, usedDst, nil
 				}
 			}
-			if !verifyCRC {
-				if val, usedDst, err, ok := f.readGroupedCompressedFromFileTo(ptr, dst); ok {
+			if page.ValuePtrIsGrouped(ptr) {
+				if val, usedDst, err, ok := f.readGroupedCompressedFromFileToVerify(ptr, verifyCRC, dst); ok {
 					if err != nil {
 						return nil, false, err
 					}
@@ -1921,8 +1954,8 @@ func (f *File) ReadUnsafeToWithWindow(ptr page.ValuePtr, verifyCRC bool, dst []b
 	} else {
 		f.mmapReadMissDeadMappingCap.Add(1)
 	}
-	if !verifyCRC {
-		if val, usedDst, err, ok := f.readGroupedCompressedFromFileTo(ptr, dst); ok {
+	if win == nil && page.ValuePtrIsGrouped(ptr) {
+		if val, usedDst, err, ok := f.readGroupedCompressedFromFileToVerify(ptr, verifyCRC, dst); ok {
 			if err != nil {
 				return nil, false, err
 			}
@@ -1949,28 +1982,59 @@ func (f *File) readGroupedCompressedFromFileTo(ptr page.ValuePtr, dst []byte) ([
 	return f.readGroupedCompressedFromFileToVerify(ptr, false, dst)
 }
 
-func (f *File) readGroupedCompressedFromFileToVerify(ptr page.ValuePtr, verifyCRC bool, dst []byte) (res []byte, usedDst bool, retErr error, ok bool) {
-	if f == nil || f.readerAt() == nil {
-		return nil, false, errors.New("valuelog: nil file"), true
-	}
-	if ptr.Offset < 4 || !page.ValuePtrIsGrouped(ptr) {
-		return nil, false, nil, false
-	}
+const maxUnverifiedGroupedSinglePreadBytes = 256 << 10
 
+var preadScratchPools = [4]sync.Pool{
+	{New: func() any { b := make([]byte, 4<<10); return &b }},
+	{New: func() any { b := make([]byte, 16<<10); return &b }},
+	{New: func() any { b := make([]byte, 32<<10); return &b }},
+	{New: func() any { b := make([]byte, 64<<10); return &b }},
+}
+
+func getPreadScratch(n int) (*[]byte, []byte) {
+	switch {
+	case n <= 4<<10:
+		p := preadScratchPools[0].Get().(*[]byte)
+		return p, (*p)[:n]
+	case n <= 16<<10:
+		p := preadScratchPools[1].Get().(*[]byte)
+		return p, (*p)[:n]
+	case n <= 32<<10:
+		p := preadScratchPools[2].Get().(*[]byte)
+		return p, (*p)[:n]
+	case n <= 64<<10:
+		p := preadScratchPools[3].Get().(*[]byte)
+		return p, (*p)[:n]
+	default:
+		s := getDecodeScratch(n)
+		return nil, s[:n]
+	}
+}
+
+func putPreadScratch(p *[]byte, s []byte) {
+	if p == nil {
+		putDecodeScratch(s)
+		return
+	}
+	switch cap(*p) {
+	case 4 << 10:
+		preadScratchPools[0].Put(p)
+	case 16 << 10:
+		preadScratchPools[1].Put(p)
+	case 32 << 10:
+		preadScratchPools[2].Put(p)
+	case 64 << 10:
+		preadScratchPools[3].Put(p)
+	}
+}
+
+//go:noinline
+func (f *File) readGroupedCompressedSlowFromFileToVerify(ptr page.ValuePtr, verifyCRC bool, dst []byte) (res []byte, usedDst bool, retErr error, ok bool) {
 	start := int64(ptr.Offset - 4)
 	subIndex := int(page.ValuePtrSubIndex(ptr))
-	if !verifyCRC {
-		if out, usedDst, err, hit := f.groupedFrameCacheReadByOffsetTo(start, false, ptr, subIndex, dst); hit {
-			return out, usedDst, err, true
-		}
-	}
+
 	header := getHeaderScratch()
-	defer func() {
-		putHeaderScratch(header)
-		if ok {
-			f.mmapReadFallbackReadAt.Add(1)
-		}
-	}()
+	defer putHeaderScratch(header)
 	if _, err := f.readAt(header[:], start); err != nil {
 		return nil, false, err, true
 	}
@@ -2106,18 +2170,20 @@ func (f *File) readGroupedCompressedFromFileToVerify(ptr page.ValuePtr, verifyCR
 			return nil, false, err, true
 		}
 	}
+	res, usedDst, retErr, ok = f.finishGroupedFromPayloadTo(start, verifyCRC, expectedLen, k, offsets, frame, encoded, cacheableRaw, rawLen, valStart, valEnd, framePayload, dst)
+	if payloadScratch != nil {
+		putDecodeScratch(payloadScratch)
+	}
+	return res, usedDst, retErr, ok
+}
+
+func (f *File) finishGroupedFromPayloadTo(start int64, verifyCRC bool, expectedLen uint32, k int, offsets [MaxFrameK + 1]uint32, frame FrameHeader, encoded, cacheableRaw bool, rawLen, valStart, valEnd uint32, framePayload []byte, dst []byte) ([]byte, bool, error, bool) {
 	var splitErr error
-	framePayload, _, splitErr = stripFrameSummaryTrailerBytes(framePayload, frameHeader[1])
+	framePayload, _, splitErr = stripFrameSummaryTrailerBytes(framePayload, frame.Flags)
 	if splitErr != nil {
-		if payloadScratch != nil {
-			putDecodeScratch(payloadScratch)
-		}
 		return nil, false, splitErr, true
 	}
 	if !encoded && uint32(len(framePayload)) != rawLen {
-		if payloadScratch != nil {
-			putDecodeScratch(payloadScratch)
-		}
 		return nil, false, ErrCorrupt, true
 	}
 
@@ -2129,9 +2195,6 @@ func (f *File) readGroupedCompressedFromFileToVerify(ptr page.ValuePtr, verifyCR
 		decodeScratch = f.takeDecodeScratch(decodeScratchCapForFrame(frame, rawLen))
 		pooledRaw = true
 		raw, err = decodeFramePayloadWithCipherTo(frame, framePayload, f.dictLookup, f.cipher, f.ID, uint64(start), rawLen, decodeScratch)
-	}
-	if payloadScratch != nil {
-		putDecodeScratch(payloadScratch)
 	}
 	if err != nil {
 		if pooledRaw {
@@ -2147,7 +2210,7 @@ func (f *File) readGroupedCompressedFromFileToVerify(ptr page.ValuePtr, verifyCR
 	}
 	val := raw[valStart:valEnd]
 	if f.templateLookup != nil && templ.IsEncodedPayload(val) {
-		encoded := append([]byte(nil), val...)
+		encodedVal := append([]byte(nil), val...)
 		cachedRaw := false
 		if cacheableRaw {
 			cachedRaw = f.groupedFrameCacheStoreWithRecordLen(start, verifyCRC, expectedLen, k, offsets, raw, pooledRaw)
@@ -2155,7 +2218,7 @@ func (f *File) readGroupedCompressedFromFileToVerify(ptr page.ValuePtr, verifyCR
 		if pooledRaw && !cachedRaw {
 			f.releaseDecodeScratch(raw)
 		}
-		decoded, err := templ.DecodePayloadAppend(nil, encoded, func(id uint64) (templ.TemplateDef, error) {
+		decoded, err := templ.DecodePayloadAppend(nil, encodedVal, func(id uint64) (templ.TemplateDef, error) {
 			return resolveTemplateDef(id, f.templateLookup, f.templateDefCache)
 		}, f.templateDecodeOpts)
 		if err != nil {
@@ -2188,6 +2251,133 @@ func (f *File) readGroupedCompressedFromFileToVerify(ptr page.ValuePtr, verifyCR
 	return out, false, nil, true
 }
 
+func (f *File) readGroupedCompressedFromFileToVerify(ptr page.ValuePtr, verifyCRC bool, dst []byte) (res []byte, usedDst bool, retErr error, ok bool) {
+	if f == nil || f.readerAt() == nil {
+		return nil, false, errors.New("valuelog: nil file"), true
+	}
+	if ptr.Offset < 4 || !page.ValuePtrIsGrouped(ptr) {
+		return nil, false, nil, false
+	}
+
+	start := int64(ptr.Offset - 4)
+	subIndex := int(page.ValuePtrSubIndex(ptr))
+	if !verifyCRC {
+		if out, usedDst, err, hit := f.groupedFrameCacheReadByOffsetTo(start, false, ptr, subIndex, dst); hit {
+			return out, usedDst, err, true
+		}
+	}
+	defer func() {
+		if ok {
+			f.mmapReadFallbackReadAt.Add(1)
+		}
+	}()
+
+	// Single exact-length pread64 fast path using the pointer's record-length
+	// hint: avoids a 20-byte header pread followed by a contiguous payload
+	// pread (which doubles syscalls and tricks Linux ondemand_readahead into
+	// sequential readahead on random cold lookups).
+	if hint := page.ValuePtrRecordLength(ptr); hint > uint32(headerWithoutCRC) {
+		hintValueLen := hint - uint32(headerWithoutCRC)
+		if !recordSizeExceedsMax(hintValueLen) && (verifyCRC || hint <= maxUnverifiedGroupedSinglePreadBytes) {
+			totalLen := HeaderSize + int(hintValueLen)
+			recPoolPtr, rec := getPreadScratch(totalLen)
+			if _, err := f.readAt(rec, start); err == nil {
+				defer putPreadScratch(recPoolPtr, rec)
+				headerBytes := rec[:HeaderSize]
+				if headerBytes[4] != Version {
+					return nil, false, ErrCorrupt, true
+				}
+				if headerBytes[5]&recordFlagGrouped == 0 {
+					return nil, false, nil, false
+				}
+				valueLen := binary.LittleEndian.Uint32(headerBytes[16:20])
+				if recordSizeExceedsMax(valueLen) {
+					return nil, false, ErrRecordTooLarge, true
+				}
+				expectedLen := uint32(headerWithoutCRC) + valueLen
+				if expectedLen != hint {
+					return nil, false, ErrCorrupt, true
+				}
+				if int(valueLen) < FrameHeaderSize {
+					return nil, false, ErrCorrupt, true
+				}
+				if verifyCRC {
+					f.noteRecordCRCCheckAt(uint64(start))
+					if crc.Checksum(rec[4:]) != binary.LittleEndian.Uint32(headerBytes[:4]) {
+						return nil, false, ErrCorrupt, true
+					}
+				}
+				fullPayload := rec[HeaderSize:]
+				frameHeader := fullPayload[:FrameHeaderSize]
+				if frameHeader[0] != FrameVersion {
+					return nil, false, ErrCorrupt, true
+				}
+				k := int(frameHeader[2])
+				if k <= 0 || k > MaxFrameK {
+					return nil, false, ErrCorrupt, true
+				}
+				encoded := frameHeader[1]&frameFlagEncoded != 0
+				if frameHeader[1]&FrameFlagEncrypted != 0 && f.cipher == nil {
+					return nil, false, crypto.ErrMissingKeyRing, true
+				}
+				if subIndex < 0 || subIndex >= k {
+					return nil, false, ErrCorrupt, true
+				}
+				ridBytes := k * 8
+				offsetBytes := (k + 1) * 4
+				prefixLen := FrameHeaderSize + ridBytes + offsetBytes
+				if int(valueLen) < prefixLen {
+					return nil, false, ErrCorrupt, true
+				}
+				prefix := fullPayload[:prefixLen]
+				for ridOff, i := FrameHeaderSize, 0; i < k; i, ridOff = i+1, ridOff+8 {
+					if binary.LittleEndian.Uint64(prefix[ridOff:ridOff+8]) == 0 {
+						return nil, false, ErrCorrupt, true
+					}
+				}
+				var offsets [MaxFrameK + 1]uint32
+				off := FrameHeaderSize + ridBytes
+				prev := uint32(0)
+				for i := 0; i < k+1; i++ {
+					cur := binary.LittleEndian.Uint32(prefix[off : off+4])
+					if cur < prev {
+						return nil, false, ErrCorrupt, true
+					}
+					offsets[i] = cur
+					prev = cur
+					off += 4
+				}
+				rawLen := offsets[k]
+				if limits.MaxRecordSize > 0 && int64(rawLen) > limits.MaxRecordSize {
+					return nil, false, ErrRecordTooLarge, true
+				}
+				valStart := offsets[subIndex]
+				valEnd := offsets[subIndex+1]
+				if valEnd < valStart || valEnd > rawLen {
+					return nil, false, ErrCorrupt, true
+				}
+				if encoded {
+					if out, usedDst, err, hit := f.groupedFrameCacheReadTo(start, verifyCRC, k, &offsets, rawLen, subIndex, dst); hit {
+						return out, usedDst, err, true
+					}
+				}
+				cacheableRaw := encoded && f.groupedFrameCacheAllowsRaw(int(rawLen))
+				frame := FrameHeader{
+					Version:  frameHeader[0],
+					Flags:    frameHeader[1],
+					K:        uint8(k),
+					Reserved: frameHeader[3],
+					DictID:   binary.LittleEndian.Uint64(frameHeader[4:12]),
+				}
+				return f.finishGroupedFromPayloadTo(start, verifyCRC, expectedLen, k, offsets, frame, encoded, cacheableRaw, rawLen, valStart, valEnd, fullPayload[prefixLen:], dst)
+			}
+			putPreadScratch(recPoolPtr, rec)
+		}
+	}
+
+	return f.readGroupedCompressedSlowFromFileToVerify(ptr, verifyCRC, dst)
+}
+
 func (f *File) ReadAppend(ptr page.ValuePtr, verifyCRC bool, dst []byte) ([]byte, error) {
 	if f == nil || f.readerAt() == nil {
 		return nil, errors.New("valuelog: nil file")
@@ -2205,8 +2395,13 @@ func (f *File) ReadAppend(ptr page.ValuePtr, verifyCRC bool, dst []byte) ([]byte
 			return val, err
 		}
 	}
-	if verifyCRC {
-		if val, usedDst, err, ok := f.readGroupedCompressedFromFileToVerify(ptr, true, dst[len(dst):cap(dst)]); ok {
+	trySingleGrouped := verifyCRC
+	if !trySingleGrouped && page.ValuePtrIsGrouped(ptr) {
+		hint := page.ValuePtrRecordLength(ptr)
+		trySingleGrouped = hint > uint32(headerWithoutCRC) && hint <= maxUnverifiedGroupedSinglePreadBytes
+	}
+	if trySingleGrouped {
+		if val, usedDst, err, ok := f.readGroupedCompressedFromFileToVerify(ptr, verifyCRC, dst[len(dst):cap(dst)]); ok {
 			if err != nil {
 				return nil, err
 			}
@@ -2381,10 +2576,8 @@ func (f *File) ReadAppend(ptr page.ValuePtr, verifyCRC bool, dst []byte) ([]byte
 }
 
 func (f *File) readAtWithDict(ptr page.ValuePtr, verifyCRC bool) ([]byte, error) {
-	if verifyCRC {
-		f.noteRecordCRCCheckAt(ptr.Offset)
-	}
-	return readAtWithDictCipher(f.readerAt(), ptr, verifyCRC, f.dictLookup, f.templateLookup, f.templateDefCache, f.templateDecodeOpts, f.cipher)
+	val, _, err := f.readAtWithDictToWithWindow(ptr, verifyCRC, nil, nil)
+	return val, err
 }
 
 func (f *File) readAtWithDictTo(ptr page.ValuePtr, verifyCRC bool, dst []byte) ([]byte, bool, error) {
@@ -2625,6 +2818,56 @@ func (s *Set) ReadUnsafeAppendBatchWithWindow(ptrs []page.ValuePtr, dst [][]byte
 	return s.readUnsafeAppendBatchInOrderWithWindow(ptrs, dst, win)
 }
 
+func (f *File) readUnsafeAppendGroupedRecordBatchSinglePread(ptrs []page.ValuePtr, verifyCRC bool, dst [][]byte) (bool, error) {
+	if f == nil || f.readerAt() == nil || len(ptrs) < 2 {
+		return false, nil
+	}
+	if data, _ := f.mmapData.Load().([]byte); len(data) > 0 {
+		return false, nil
+	}
+	first := ptrs[0]
+	if first.Offset < valueLogRecordCRCPrefixBytes || !page.ValuePtrIsGrouped(first) {
+		return false, nil
+	}
+	hint := page.ValuePtrRecordLength(first)
+	if hint <= uint32(headerWithoutCRC) {
+		return false, nil
+	}
+	hintValueLen := hint - uint32(headerWithoutCRC)
+	if recordSizeExceedsMax(hintValueLen) || (!verifyCRC && hint > maxUnverifiedGroupedSinglePreadBytes) {
+		return false, nil
+	}
+	for _, ptr := range ptrs[1:] {
+		if ptr.FileID != first.FileID || ptr.Offset != first.Offset || !page.ValuePtrIsGrouped(ptr) || page.ValuePtrRecordLength(ptr) != hint {
+			return false, nil
+		}
+	}
+	if err := f.ensureCurrentWritableReadableFor(first); err != nil {
+		return true, err
+	}
+	start := int64(first.Offset - valueLogRecordCRCPrefixBytes)
+	totalLen := HeaderSize + int(hintValueLen)
+	recPoolPtr, rec := getPreadScratch(totalLen)
+	if _, err := f.readAt(rec, start); err != nil {
+		putPreadScratch(recPoolPtr, rec)
+		return false, nil
+	}
+	defer putPreadScratch(recPoolPtr, rec)
+	header := rec[:HeaderSize]
+	if header[4] != Version || header[5]&recordFlagGrouped == 0 {
+		return true, ErrCorrupt
+	}
+	valueLen := binary.LittleEndian.Uint32(header[16:20])
+	if recordSizeExceedsMax(valueLen) {
+		return true, ErrRecordTooLarge
+	}
+	if uint32(headerWithoutCRC)+valueLen != hint {
+		return true, ErrCorrupt
+	}
+	f.mmapReadFallbackReadAt.Add(1)
+	return true, f.appendGroupedRecordBatchFromRecord(header, rec[HeaderSize:], ptrs, verifyCRC, dst)
+}
+
 func (s *Set) readUnsafeAppendBatchInOrderWithWindow(ptrs []page.ValuePtr, dst [][]byte, win *ReadAheadWindow) ([][]byte, error) {
 	var (
 		fileID    uint32
@@ -2643,6 +2886,14 @@ func (s *Set) readUnsafeAppendBatchInOrderWithWindow(ptrs []page.ValuePtr, dst [
 		}
 		runEnd := groupedRecordBatchRun(ptrs, i)
 		if runEnd-i > 1 {
+			if win == nil {
+				if ok, err := f.readUnsafeAppendGroupedRecordBatchSinglePread(ptrs[i:runEnd], verifyCRC, dst[i:runEnd]); err != nil {
+					return nil, err
+				} else if ok {
+					i = runEnd
+					continue
+				}
+			}
 			ok, err := f.readUnsafeAppendGroupedRecordBatchWithWindow(ptrs[i:runEnd], verifyCRC, dst[i:runEnd], win)
 			if err != nil {
 				return nil, err
@@ -2807,6 +3058,18 @@ func (s *Set) readUnsafeAppendBatchReorderedWithWindow(ptrs []page.ValuePtr, dst
 					idx := order[k+j]
 					runPtrs[j] = ptrs[idx]
 					runDst[j] = dst[idx][:0]
+				}
+				if win == nil {
+					if ok, err := f.readUnsafeAppendGroupedRecordBatchSinglePread(runPtrs, verifyCRC, runDst); err != nil {
+						reorderedErr = err
+						return nil, err
+					} else if ok {
+						for j := 0; j < runCount; j++ {
+							dst[order[k+j]] = runDst[j]
+						}
+						k = runEnd
+						continue
+					}
 				}
 				ok, err := f.readUnsafeAppendGroupedRecordBatchWithWindow(runPtrs, verifyCRC, runDst, win)
 				if err != nil {
@@ -4683,6 +4946,12 @@ func (m *Manager) ReadUnsafeAppendBatch(ptrs []page.ValuePtr, dst [][]byte) ([][
 		}
 		runEnd := groupedRecordBatchRun(ptrs, i)
 		if runEnd-i > 1 {
+			if ok, err := f.readUnsafeAppendGroupedRecordBatchSinglePread(ptrs[i:runEnd], verifyCRC, dst[i:runEnd]); err != nil {
+				return nil, err
+			} else if ok {
+				i = runEnd
+				continue
+			}
 			ok, err := f.readUnsafeAppendGroupedRecordBatch(ptrs[i:runEnd], verifyCRC, dst[i:runEnd])
 			if err != nil {
 				return nil, err

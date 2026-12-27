@@ -186,6 +186,7 @@ func TestFileReadViaMmapViewTo_DoesNotCacheGroupedFrameWithNilDst(t *testing.T) 
 	if runtime.GOOS == "windows" {
 		t.Skip("mmap not supported on windows")
 	}
+	withMappedSealedBudget(t, 8)
 
 	dir := t.TempDir()
 	fileID, err := EncodeFileID(0, 1)
@@ -615,6 +616,7 @@ func TestReadViaMmapViewTo_NilDstPoolsFrameDecodeScratchAndBoundsAllocs(t *testi
 	if runtime.GOOS == "windows" {
 		t.Skip("mmap not supported on windows")
 	}
+	withMappedSealedBudget(t, 8)
 
 	const (
 		smallLen = 512

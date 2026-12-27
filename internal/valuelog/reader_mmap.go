@@ -76,10 +76,23 @@ const (
 	maxMappedSealedBytesEnvKey      = "TREEDB_VLOG_MAX_MAPPED_SEALED_BYTES"
 	maxMappedLeafSealedEnvKey       = "TREEDB_VLOG_MAX_MAPPED_LEAF_SEALED_SEGMENTS"
 	maxMappedLeafBytesEnvKey        = "TREEDB_VLOG_MAX_MAPPED_LEAF_SEALED_BYTES"
-	defaultAdaptiveCapEnabled       = true
-	defaultMaxMappedSealed          = 64
+	defaultAdaptiveCapEnabled = true
+	// Sealed non-leaf value_vlog segments default to exact-length pread64 rather
+	// than lazy mmap: on Linux, cold random mmap reads trigger 64 KiB
+	// fault_around over-reads across multi-GiB scattered value segments, whereas
+	// single exact-length pread64 reads only the requested record/frame bytes
+	// with zero fault_around, zero VMA bloat, and zero warm-read regression.
+	// Operators can opt back into sealed value_vlog mmap via
+	// TREEDB_VLOG_MAX_MAPPED_SEALED_SEGMENTS.
+	defaultMaxMappedSealed          = 0
 	defaultMaxMappedSealedBytes     = 512 << 20
 	defaultMaxMappedLeafSealed      = 512
+	// Pre-existing non-leaf value_vlog segments at or above this size when opened
+	// are treated as cold on-disk data so CurrentWritableMmap does not eagerly
+	// map hundreds of MiB of cold reopened segments and trigger 64 KiB
+	// fault_around on cold queries. Fresh in-process segments (<1 MiB at open)
+	// remain eligible for CurrentWritableMmap.
+	currentWritableColdReopenBytes = 1 << 20
 	// Leaf-log reads are on the BTree traversal hot path, but long sync/restore
 	// workloads can keep multiple GiB of sealed leaf generations mapped into the
 	// process RSS. Keep a bounded 1.5GiB sealed-leaf window by default and let
@@ -194,10 +207,13 @@ func (f *File) currentWritablePersistentMmapEnabled() bool {
 	if isLeaf && disableCurrentWritableMmapByEnv && !enableCurrentLeafWritableMmap {
 		return false
 	}
-	if f.manager != nil && f.manager.currentWritableMmap.Load() {
+	if enableCurrentWritableMmap {
 		return true
 	}
-	if enableCurrentWritableMmap {
+	if f.manager != nil && f.manager.currentWritableMmap.Load() {
+		if !isLeaf && f.reopenedColdValueSegment {
+			return false
+		}
 		return true
 	}
 	return enableCurrentLeafWritableMmap && isLeaf

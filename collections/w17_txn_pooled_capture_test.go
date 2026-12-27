@@ -417,11 +417,138 @@ func TestW17_PooledBorrowedMaterializerLifecycleAndFallback(t *testing.T) {
 	if err != nil {
 		t.Fatalf("JSON NewPooledBorrowedMaterializer: %v", err)
 	}
-	if fbJSON.Mat == nil || fbJSON.Mat.internalPooled {
-		t.Fatalf("JSON fallback unexpectedly pooled")
+	if fbJSON.Mat == nil || fbJSON.Mat.internalPooled || fbJSON.gen != 0 {
+		t.Fatalf("JSON fallback unexpectedly pooled: gen=%d", fbJSON.gen)
 	}
 	if err := fbJSON.Release(); err != nil {
 		t.Fatalf("fbJSON.Release: %v", err)
+	}
+}
+
+func TestW17_PooledBorrowedMaterializerStaleCopySafeAfterReuse(t *testing.T) {
+	mgr, cols := w13_3_openNativeManager(t, DocumentFormatTemplateV1, "w17_pmat_gen")
+	col := cols[0]
+	docID := []byte("g1")
+	if _, err := col.Insert(docID, w13_3_makeTemplateDoc(t, "g1", 42)); err != nil {
+		t.Fatalf("insert g1: %v", err)
+	}
+	stored, err := col.Get(docID)
+	if err != nil {
+		t.Fatalf("get g1: %v", err)
+	}
+
+	// Acquire p1, copy value handle, release p1, and abort tx1 so the struct returns to pool.
+	// Loop briefly in case a background P drops the sync.Pool entry between Get/Put.
+	var (
+		reused   bool
+		copyOfP1 PooledBorrowedMaterializer
+		p2       PooledBorrowedMaterializer
+		tx2      *Transaction
+	)
+	for attempt := 0; attempt < 64; attempt++ {
+		tx1, err := mgr.BeginTransaction(TransactionOptions{Isolation: IsolationReadCommitted})
+		if err != nil {
+			t.Fatalf("BeginTransaction tx1: %v", err)
+		}
+		p1, err := tx1.NewPooledBorrowedMaterializer(col)
+		if err != nil {
+			_ = tx1.Abort()
+			t.Fatalf("NewPooledBorrowedMaterializer p1: %v", err)
+		}
+		if p1.gen == 0 {
+			_ = p1.Release()
+			_ = tx1.Abort()
+			t.Fatalf("expected non-zero checkout generation for pooled materializer")
+		}
+		origPtr := p1.Mat
+		copyOfP1 = p1
+		if err := p1.Release(); err != nil {
+			_ = tx1.Abort()
+			t.Fatalf("p1.Release: %v", err)
+		}
+		if err := tx1.Abort(); err != nil {
+			t.Fatalf("tx1.Abort: %v", err)
+		}
+
+		tx2, err = mgr.BeginTransaction(TransactionOptions{Isolation: IsolationReadCommitted})
+		if err != nil {
+			t.Fatalf("BeginTransaction tx2: %v", err)
+		}
+		p2, err = tx2.NewPooledBorrowedMaterializer(col)
+		if err != nil {
+			_ = tx2.Abort()
+			t.Fatalf("NewPooledBorrowedMaterializer p2: %v", err)
+		}
+		if p2.Mat == origPtr {
+			reused = true
+			if p2.gen <= copyOfP1.gen {
+				_ = p2.Release()
+				_ = tx2.Abort()
+				t.Fatalf("expected p2.gen (%d) > copyOfP1.gen (%d)", p2.gen, copyOfP1.gen)
+			}
+			break
+		}
+		_ = p2.Release()
+		_ = tx2.Abort()
+	}
+	if !reused {
+		t.Fatalf("failed to observe sync.Pool reuse of PooledBorrowedMaterializer within 64 attempts")
+	}
+	defer func() { _ = tx2.Abort() }()
+
+	refsBefore := p2.Mat.poolRefs.Load()
+	// Calling Release on the stale value copy MUST be a no-op and MUST NOT close p2 or drop poolRefs.
+	if err := copyOfP1.Release(); err != nil {
+		_ = p2.Release()
+		t.Fatalf("copyOfP1.Release: %v", err)
+	}
+	if p2.Mat.IsClosed() {
+		_ = p2.Release()
+		t.Fatalf("stale copyOfP1.Release closed reused p2.Mat")
+	}
+	if refsAfter := p2.Mat.poolRefs.Load(); refsAfter != refsBefore {
+		_ = p2.Release()
+		t.Fatalf("stale copyOfP1.Release changed p2.Mat.poolRefs from %d to %d", refsBefore, refsAfter)
+	}
+	js, err := p2.Mat.StoredDocumentJSON(stored)
+	if err != nil || !bytes.Contains(js, []byte(`"v":42`)) {
+		_ = p2.Release()
+		t.Fatalf("reused p2.Mat.StoredDocumentJSON after stale release = %q err=%v", js, err)
+	}
+	if err := p2.Release(); err != nil {
+		t.Fatalf("p2.Release: %v", err)
+	}
+
+	// Concurrent double-release on value copies under -race.
+	for i := 0; i < 64; i++ {
+		txc, err := mgr.BeginTransaction(TransactionOptions{Isolation: IsolationReadCommitted})
+		if err != nil {
+			t.Fatalf("race iter %d begin: %v", i, err)
+		}
+		pc, err := txc.NewPooledBorrowedMaterializer(col)
+		if err != nil {
+			_ = txc.Abort()
+			t.Fatalf("race iter %d acquire: %v", i, err)
+		}
+		pcCopy := pc
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			if err := pc.Release(); err != nil {
+				t.Errorf("race iter %d pc.Release: %v", i, err)
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			if err := pcCopy.Release(); err != nil {
+				t.Errorf("race iter %d pcCopy.Release: %v", i, err)
+			}
+		}()
+		wg.Wait()
+		if err := txc.Abort(); err != nil {
+			t.Fatalf("race iter %d abort: %v", i, err)
+		}
 	}
 }
 

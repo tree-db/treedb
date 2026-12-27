@@ -450,13 +450,13 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 	} else if !streamDirect {
 		leafMemo = make(map[uint64]leafGenerationSubtreeStats, 64)
 	}
-	// Batch up to 4M outer leaves (32B/entry = 128 MiB, lazily grown via append
-	// so small DBs allocate only their actual leaf count) before sorting by
-	// physical (FileID, Offset, SubIndex) order. This increases intra-file
-	// density 8x on multi-hundred-GiB databases so consecutive frames land
-	// inside the 128 KiB ReadAheadWindow instead of triggering per-leaf
-	// scattered preads.
-	const maxPendingOuterLeaves = 4 << 20
+	// Batch up to maxReachabilityPendingOuterLeaves (1<<17 = 131,072 leaves =
+	// 4 MiB, lazily grown via append) before sorting by physical (FileID,
+	// Offset, SubIndex) order. Staying at <= 1<<17 ensures Go's 1.25x slice
+	// growth (~164K cap = ~5.0 MiB) never exceeds maxPooledReachabilitySliceCap
+	// (1<<18 = 262,144) so reachabilityPendingOuterLeafPool retains the buffer
+	// across scans while preserving high sequential ReadAheadWindow density.
+	const maxPendingOuterLeaves = maxReachabilityPendingOuterLeaves
 	childStacks := make([][]uint64, 0, 8)
 	var inlineLeafCursor leafFrameInlineCursor
 	var pendingOuterLeavesBuf *[]pendingOuterLeaf
@@ -1143,10 +1143,12 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 
 		// Process sorted pendingOuterLeaves in bounded waves (aligned on
 		// (FileID, Offset) frame boundaries) so worker scannedPtr buffers stay
-		// strictly bounded even on roots with tens of millions of pointers.
-		// When runValueLog is false (leaf-totals-only scan), workers accumulate
-		// zero value pointers so a single parallel fan-out processes all leaves.
-		const maxWaveLeaves = 65536
+		// strictly bounded within maxPooledReachabilitySliceCap (1<<18) even on
+		// roots with tens of millions of pointers. When runValueLog is false
+		// (leaf-totals-only scan), workers accumulate zero value pointers so a
+		// single parallel fan-out processes all leaves; directRefCountsOnly also
+		// skips workerPtrBufs and keeps maxReachabilityWaveLeaves.
+		const maxWaveLeaves = maxReachabilityWaveLeaves
 		type chunkRange struct{ start, end int }
 		type workerResult struct {
 			err                  error
@@ -1636,10 +1638,7 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 		}
 
 		nTotal := len(pendingOuterLeaves)
-		waveSize := maxWaveLeaves
-		if !runValueLog {
-			waveSize = nTotal
-		}
+		collectPtrBufs := runValueLog && !directRefCountsOnly
 		chunks := make([]chunkRange, 0, maxWorkers)
 		var workerFileRefMaps []map[uint32]uint64
 		var mergeFileIDBuf [64]uint32
@@ -1652,25 +1651,36 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 			workerPtrBufs = grown
 		}
 		for waveStart := 0; waveStart < nTotal; {
-			waveEnd := waveStart + waveSize
-			if waveEnd >= nTotal {
-				waveEnd = nTotal
-			} else {
-				for waveEnd < nTotal &&
-					pendingOuterLeaves[waveEnd].fileID == pendingOuterLeaves[waveEnd-1].fileID &&
-					pendingOuterLeaves[waveEnd].offset == pendingOuterLeaves[waveEnd-1].offset {
-					waveEnd++
-				}
-			}
-			waveLen := waveEnd - waveStart
+			var waveEnd int
 			results := func() []workerResult {
+				remaining := nTotal - waveStart
 				extraWorkers := 0
-				if maxWorkers > 1 && waveLen >= 32 {
+				if maxWorkers > 1 && remaining >= 32 {
 					extraWorkers = acquireReachabilityExtraWorkers(maxWorkers - 1)
 				}
 				defer releaseReachabilityExtraWorkers(extraWorkers)
 
 				workers := 1 + extraWorkers
+				waveSize := maxWaveLeaves
+				if !runValueLog {
+					waveSize = remaining
+				} else if collectPtrBufs {
+					waveSize = maxReachabilityPtrWaveLeavesPerWorker * workers
+					if waveSize > maxReachabilityPtrWaveLeaves {
+						waveSize = maxReachabilityPtrWaveLeaves
+					}
+				}
+				waveEnd = waveStart + waveSize
+				if waveEnd >= nTotal {
+					waveEnd = nTotal
+				} else {
+					for waveEnd < nTotal &&
+						pendingOuterLeaves[waveEnd].fileID == pendingOuterLeaves[waveEnd-1].fileID &&
+						pendingOuterLeaves[waveEnd].offset == pendingOuterLeaves[waveEnd-1].offset {
+						waveEnd++
+					}
+				}
+				waveLen := waveEnd - waveStart
 				chunks = chunks[:0]
 				if workers <= 1 {
 					chunks = append(chunks, chunkRange{start: waveStart, end: waveEnd})
@@ -2002,11 +2012,15 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 }
 
 const (
-	maxPooledReachabilitySliceCap       = 1 << 18
-	maxPooledScannedPtrTotalBytes       = 8 << 20
-	maxPooledScannedPtrEntries          = 64
-	maxPooledPendingOuterLeafTotalBytes = 8 << 20
-	maxPooledPendingOuterLeafEntries    = 32
+	maxPooledReachabilitySliceCap         = 1 << 18
+	maxPooledScannedPtrTotalBytes         = 8 << 20
+	maxPooledScannedPtrEntries            = 64
+	maxPooledPendingOuterLeafTotalBytes   = 8 << 20
+	maxPooledPendingOuterLeafEntries      = 32
+	maxReachabilityPendingOuterLeaves     = 1 << 17
+	maxReachabilityWaveLeaves             = 65536
+	maxReachabilityPtrWaveLeavesPerWorker = 512
+	maxReachabilityPtrWaveLeaves          = 8192
 )
 
 type scannedPtr struct {

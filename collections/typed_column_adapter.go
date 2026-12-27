@@ -10948,6 +10948,20 @@ func typedColumnPreparedPartDictionaryBytes(preparedPart *typedColumnPreparedPar
 	return preparedPart.Image.CategoryBytes(typedcolumn.ColumnPartImageCategoryDictionaries)
 }
 
+// typedColumnContiguousCodeRange reports whether codes has more than one entry
+// forming a single strictly increasing contiguous interval [low, high].
+func typedColumnContiguousCodeRange(codes []uint32) (low, high uint32, ok bool) {
+	if len(codes) <= 1 {
+		return 0, 0, false
+	}
+	for i := 1; i < len(codes); i++ {
+		if codes[i] <= codes[i-1] || codes[i]-codes[i-1] != 1 {
+			return 0, 0, false
+		}
+	}
+	return codes[0], codes[len(codes)-1], true
+}
+
 func scanTypedColumnStringPreparedPartWithVisibility(preparedPart *typedColumnPreparedPartState, valueColumn string, codes []uint32, valueByCode map[uint32]string, generation uint64, partID uint64, result *TypedColumnStringPredicateScanResult, visibility *typedColumnLatestPhysicalPart, readRange typedColumnPreparedRangeReader, scratch *typedColumnStringPredicateScanScratch) (bool, error) {
 	if preparedPart == nil {
 		return false, errors.New("nil typed-column prepared part")
@@ -10979,6 +10993,7 @@ func scanTypedColumnStringPreparedPartWithVisibility(preparedPart *typedColumnPr
 	if scratch == nil {
 		scratch = &typedColumnStringPredicateScanScratch{}
 	}
+	lowCode, highCode, isContiguous := typedColumnContiguousCodeRange(codes)
 	idBlockIndex := 0
 	decodedAny := false
 	for blockIdx := range preparedColumn.BlockPlans {
@@ -11015,6 +11030,8 @@ func scanTypedColumnStringPreparedPartWithVisibility(preparedPart *typedColumnPr
 		selection := block.CandidateSelection
 		if len(codes) == 1 {
 			selection, err = typedkernel.SelectDictionaryCode(typedkernel.DictionaryPredicateRequest{Rows: block.Descriptor.RowCount, Selection: selection, Granule: granule, HasGranule: true, Reader: &scratch.reader, Code: codes[0]}, &scratch.kernel)
+		} else if isContiguous {
+			selection, err = typedkernel.SelectDictionaryCodeRange(typedkernel.DictionaryPredicateRequest{Rows: block.Descriptor.RowCount, Selection: selection, Granule: granule, HasGranule: true, Reader: &scratch.reader, LowCode: lowCode, HighCode: highCode}, &scratch.kernel)
 		} else {
 			selection, err = typedkernel.SelectDictionaryCodesIn(typedkernel.DictionaryPredicateRequest{Rows: block.Descriptor.RowCount, Selection: selection, Granule: granule, HasGranule: true, Reader: &scratch.reader, Codes: codes}, &scratch.kernel)
 		}

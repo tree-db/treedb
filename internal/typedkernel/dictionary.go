@@ -16,6 +16,8 @@ type DictionaryPredicateRequest struct {
 	HasGranule bool
 	Reader     *typedcolumn.GranuleReader
 	Code       uint32
+	LowCode    uint32
+	HighCode   uint32
 	Codes      []uint32
 }
 
@@ -40,6 +42,31 @@ func SelectDictionaryCode(req DictionaryPredicateRequest, scratch *Scratch) (typ
 		codeScratch = &scratch.Dictionary
 	}
 	return reader.SelectUint32Code(req.Granule, req.Selection, req.Code, codeScratch)
+}
+
+// CountDictionaryCodeRange counts selected rows whose dictionary code satisfies
+// LowCode <= code <= HighCode.
+func CountDictionaryCodeRange(req DictionaryPredicateRequest) (int, error) {
+	reader, err := dictionaryPredicateReader(req)
+	if err != nil {
+		return 0, err
+	}
+	return reader.CountUint32CodeRange(req.Granule, req.Selection, req.LowCode, req.HighCode)
+}
+
+// SelectDictionaryCodeRange returns selected rows whose dictionary code
+// satisfies LowCode <= code <= HighCode.
+func SelectDictionaryCodeRange(req DictionaryPredicateRequest, scratch *Scratch) (typedcolumn.RowSelection, error) {
+	reader, err := dictionaryPredicateReader(req)
+	if err != nil {
+		return typedcolumn.RowSelection{}, err
+	}
+	var local typedcolumn.Uint32CodeSelectionScratch
+	codeScratch := &local
+	if scratch != nil {
+		codeScratch = &scratch.Dictionary
+	}
+	return reader.SelectUint32CodeRange(req.Granule, req.Selection, req.LowCode, req.HighCode, codeScratch)
 }
 
 // CountDictionaryCodesIn counts selected rows whose dictionary code is in

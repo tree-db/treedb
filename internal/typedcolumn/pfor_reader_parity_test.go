@@ -3,6 +3,7 @@ package typedcolumn
 import (
 	"encoding/binary"
 	"slices"
+	"strings"
 	"testing"
 )
 
@@ -401,11 +402,20 @@ func TestPFORReaderParity_FailClosedCorruptInputs(t *testing.T) {
 	validPFOR.HasMinMax = false // force decode path in DecodeInt64At
 
 	// Corrupt cases:
-	// 1) truncated PFOR header
+	// 1) truncated PFOR header (update PayloadRef.Length so validateGranule
+	//    doesn't short-circuit before the PFOR header guard)
 	truncHdr := validPFOR
 	truncHdr.Payload = []byte{uint32PFORVersion, 1, 2}
 	truncHdr.RawBytes = len(truncHdr.Payload)
 	truncHdr.StoredBytes = len(truncHdr.Payload)
+	truncHdr.PayloadRef.Length = len(truncHdr.Payload)
+
+	// 1b) valid 5-byte PFOR header with missing chunk payload
+	truncChunk := validPFOR
+	truncChunk.Payload = slices.Clone(validPFOR.Payload[:uint32PFORHeaderBytes])
+	truncChunk.RawBytes = len(truncChunk.Payload)
+	truncChunk.StoredBytes = len(truncChunk.Payload)
+	truncChunk.PayloadRef.Length = len(truncChunk.Payload)
 
 	// 2) bad PFOR version
 	badVer := validPFOR
@@ -432,15 +442,17 @@ func TestPFORReaderParity_FailClosedCorruptInputs(t *testing.T) {
 	unknownEnc.Encoding = Encoding(255)
 
 	corruptGranules := []struct {
-		name string
-		g    EncodedGranule
+		name      string
+		g         EncodedGranule
+		errSubstr string
 	}{
-		{"truncated_header", truncHdr},
-		{"bad_version", badVer},
-		{"zero_cardinality", zeroCard},
-		{"huge_cardinality", hugeCard},
-		{"code_oob_header", codeOOB},
-		{"unknown_encoding", unknownEnc},
+		{"truncated_header", truncHdr, "truncated header"},
+		{"truncated_chunk", truncChunk, "truncated payload"},
+		{"bad_version", badVer, "invalid version"},
+		{"zero_cardinality", zeroCard, "invalid cardinality"},
+		{"huge_cardinality", hugeCard, "invalid cardinality"},
+		{"code_oob_header", codeOOB, "outside cardinality"},
+		{"unknown_encoding", unknownEnc, ""},
 	}
 
 	allSel, err := NewAllRowSelection(len(codes))
@@ -458,58 +470,78 @@ func TestPFORReaderParity_FailClosedCorruptInputs(t *testing.T) {
 
 	for _, tc := range corruptGranules {
 		t.Run(tc.name, func(t *testing.T) {
-			if _, err := gr.CountUint32Codes(tc.g, nil); err == nil {
-				t.Fatal("CountUint32Codes succeeded on corrupt granule")
+			checkErr := func(op string, err error) {
+				t.Helper()
+				if err == nil {
+					t.Fatalf("%s succeeded on corrupt granule", op)
+				}
+				if tc.errSubstr != "" && !strings.Contains(err.Error(), tc.errSubstr) {
+					t.Fatalf("%s error=%q does not contain %q", op, err.Error(), tc.errSubstr)
+				}
 			}
-			if _, err := gr.DecodeInt64At(tc.g, 0); err == nil {
-				t.Fatal("DecodeInt64At succeeded on corrupt granule")
-			}
-			if _, err := gr.CountUint32Code(tc.g, allSel, 1); err == nil {
-				t.Fatal("CountUint32Code succeeded on corrupt granule")
-			}
-			if _, err := gr.CountUint32CodesIn(tc.g, allSel, []uint32{1, 2}, &scratch); err == nil {
-				t.Fatal("CountUint32CodesIn succeeded on corrupt granule")
-			}
-			if _, err := gr.SelectUint32Code(tc.g, allSel, 1, &scratch); err == nil {
-				t.Fatal("SelectUint32Code succeeded on corrupt granule")
-			}
-			if _, err := gr.SelectUint32CodesIn(tc.g, allSel, []uint32{1, 2}, &scratch); err == nil {
-				t.Fatal("SelectUint32CodesIn succeeded on corrupt granule")
-			}
-			if _, err := arena.GroupedCountCodes([]EncodedGranule{tc.g}, 16); err == nil {
-				t.Fatal("GroupedCountCodes(card=16) succeeded on corrupt granule")
-			}
+			_, err := gr.CountUint32Codes(tc.g, nil)
+			checkErr("CountUint32Codes", err)
+			_, err = gr.DecodeInt64At(tc.g, 0)
+			checkErr("DecodeInt64At", err)
+			_, err = gr.CountUint32Code(tc.g, allSel, 1)
+			checkErr("CountUint32Code", err)
+			_, err = gr.CountUint32CodesIn(tc.g, allSel, []uint32{1, 2}, &scratch)
+			checkErr("CountUint32CodesIn", err)
+			_, err = gr.SelectUint32Code(tc.g, allSel, 1, &scratch)
+			checkErr("SelectUint32Code", err)
+			_, err = gr.SelectUint32CodesIn(tc.g, allSel, []uint32{1, 2}, &scratch)
+			checkErr("SelectUint32CodesIn", err)
+			_, err = arena.GroupedCountCodes([]EncodedGranule{tc.g}, 16)
+			checkErr("GroupedCountCodes(card=16)", err)
 			if _, err := arena.GroupedCountCodes([]EncodedGranule{tc.g}, 0); err == nil {
 				t.Fatal("GroupedCountCodes(card=0) succeeded on corrupt granule")
 			}
-			if _, err := arena.GroupedCountCodesSelected([]EncodedGranule{tc.g}, []RowSelection{allSel}, 16); err == nil {
-				t.Fatal("GroupedCountCodesSelected succeeded on corrupt granule")
-			}
-			if _, err := arena.ExactDistinctCodes([]EncodedGranule{tc.g}, 16); err == nil {
-				t.Fatal("ExactDistinctCodes succeeded on corrupt granule")
-			}
-			if _, err := arena.ExactDistinctCodesSelected([]EncodedGranule{tc.g}, []RowSelection{allSel}, 16); err == nil {
-				t.Fatal("ExactDistinctCodesSelected succeeded on corrupt granule")
-			}
-			if _, _, err := arena.FilteredGroupedCountCodes([]EncodedGranule{tc.g}, []EncodedGranule{rawFilterMatch}, Int64RangePredicate{Low: 4, High: 6}, 16); err == nil {
-				t.Fatal("FilteredGroupedCountCodes(raw) succeeded on corrupt granule")
-			}
-			if _, _, err := arena.FilteredGroupedCountCodes([]EncodedGranule{tc.g}, []EncodedGranule{rleFilterMatch}, Int64RangePredicate{Low: 4, High: 6}, 16); err == nil {
-				t.Fatal("FilteredGroupedCountCodes(rle match) succeeded on corrupt granule")
-			}
-			if tc.name != "code_oob_header" {
-				// Header/encoding corruption must fail closed even when RLE filter matches 0 rows.
-				if _, _, err := arena.FilteredGroupedCountCodes([]EncodedGranule{tc.g}, []EncodedGranule{rleFilterNoMatch}, Int64RangePredicate{Low: 4, High: 6}, 16); err == nil {
-					t.Fatal("FilteredGroupedCountCodes(rle 0-match) succeeded on corrupt header/encoding")
-				}
-			}
-			if _, err := arena.TimeBucketedCountCodes([]EncodedGranule{tc.g}, []EncodedGranule{tsGranule}, 10, 16); err == nil {
-				t.Fatal("TimeBucketedCountCodes succeeded on corrupt granule")
-			}
+			_, err = arena.GroupedCountCodesSelected([]EncodedGranule{tc.g}, []RowSelection{allSel}, 16)
+			checkErr("GroupedCountCodesSelected", err)
+			_, err = arena.ExactDistinctCodes([]EncodedGranule{tc.g}, 16)
+			checkErr("ExactDistinctCodes", err)
+			_, err = arena.ExactDistinctCodesSelected([]EncodedGranule{tc.g}, []RowSelection{allSel}, 16)
+			checkErr("ExactDistinctCodesSelected", err)
+			_, _, err = arena.FilteredGroupedCountCodes([]EncodedGranule{tc.g}, []EncodedGranule{rawFilterMatch}, Int64RangePredicate{Low: 4, High: 6}, 16)
+			checkErr("FilteredGroupedCountCodes(raw)", err)
+			_, _, err = arena.FilteredGroupedCountCodes([]EncodedGranule{tc.g}, []EncodedGranule{rleFilterMatch}, Int64RangePredicate{Low: 4, High: 6}, 16)
+			checkErr("FilteredGroupedCountCodes(rle match)", err)
+			// Corrupt PFOR payload (header, missing chunk, or OOB code) must fail closed even when RLE filter matches 0 rows.
+			_, _, err = arena.FilteredGroupedCountCodes([]EncodedGranule{tc.g}, []EncodedGranule{rleFilterNoMatch}, Int64RangePredicate{Low: 4, High: 6}, 16)
+			checkErr("FilteredGroupedCountCodes(rle 0-match)", err)
+			_, err = arena.TimeBucketedCountCodes([]EncodedGranule{tc.g}, []EncodedGranule{tsGranule}, 10, 16)
+			checkErr("TimeBucketedCountCodes", err)
 		})
 	}
 
-	// Valid PFOR granule with caller-supplied cardinality too small (card=4 < code 7).
+	// Constant PFOR granule with HasMinMax metadata + truncated/corrupt payload must fail closed in DecodeInt64At.
+	t.Run("constant_pfor_corrupt_decode_int64_at", func(t *testing.T) {
+		constPFOR := buildCodeGranuleForTest(t, EncodingUint32PFOR, CompressionNone, []uint32{7, 7, 7, 7, 7, 7, 7, 7}, 16)
+		if !constPFOR.HasMinMax || constPFOR.Min != 7 || constPFOR.Max != 7 {
+			t.Fatalf("expected constant HasMinMax metadata on PFOR granule, got %+v", constPFOR)
+		}
+		got, err := gr.DecodeInt64At(constPFOR, 3)
+		if err != nil || got != 7 {
+			t.Fatalf("DecodeInt64At(valid constant PFOR)=(%d, %v) want (7, nil)", got, err)
+		}
+		corruptConst := constPFOR
+		corruptConst.Payload = slices.Clone(constPFOR.Payload[:uint32PFORHeaderBytes])
+		corruptConst.RawBytes = len(corruptConst.Payload)
+		corruptConst.StoredBytes = len(corruptConst.Payload)
+		corruptConst.PayloadRef.Length = len(corruptConst.Payload)
+		if _, err := gr.DecodeInt64At(corruptConst, 0); err == nil {
+			t.Fatal("DecodeInt64At succeeded on constant PFOR granule with truncated chunk payload")
+		}
+		badCardConst := constPFOR
+		badCardConst.Payload = slices.Clone(constPFOR.Payload)
+		binary.LittleEndian.PutUint32(badCardConst.Payload[1:5], 4) // card=4 < code 7
+		if _, err := gr.DecodeInt64At(badCardConst, 0); err == nil {
+			t.Fatal("DecodeInt64At succeeded on constant PFOR granule with code >= header cardinality")
+		}
+	})
+
+	// Valid PFOR granule with caller-supplied cardinality too small (card=4 < code 7):
+	// also verify RLE filter path returns identical partial diagnostics as raw filter on per-row error.
 	t.Run("code_ge_caller_cardinality", func(t *testing.T) {
 		if _, err := arena.GroupedCountCodes([]EncodedGranule{validPFOR}, 4); err == nil {
 			t.Fatal("GroupedCountCodes(card=4) succeeded when code >= 4")
@@ -523,8 +555,16 @@ func TestPFORReaderParity_FailClosedCorruptInputs(t *testing.T) {
 		if _, err := arena.ExactDistinctCodesSelected([]EncodedGranule{validPFOR}, []RowSelection{allSel}, 4); err == nil {
 			t.Fatal("ExactDistinctCodesSelected(card=4) succeeded when code >= 4")
 		}
-		if _, _, err := arena.FilteredGroupedCountCodes([]EncodedGranule{validPFOR}, []EncodedGranule{rleFilterMatch}, Int64RangePredicate{Low: 4, High: 6}, 4); err == nil {
+		_, rawDiag, rawErr := arena.FilteredGroupedCountCodes([]EncodedGranule{validPFOR}, []EncodedGranule{rawFilterMatch}, Int64RangePredicate{Low: 4, High: 6}, 4)
+		if rawErr == nil {
+			t.Fatal("FilteredGroupedCountCodes(raw, card=4) succeeded when code >= 4")
+		}
+		_, rleDiag, rleErr := arena.FilteredGroupedCountCodes([]EncodedGranule{validPFOR}, []EncodedGranule{rleFilterMatch}, Int64RangePredicate{Low: 4, High: 6}, 4)
+		if rleErr == nil {
 			t.Fatal("FilteredGroupedCountCodes(rle, card=4) succeeded when code >= 4")
+		}
+		if rleDiag != rawDiag {
+			t.Fatalf("FilteredGroupedCountCodes partial diagnostics on error: rle=%+v want raw=%+v", rleDiag, rawDiag)
 		}
 		if _, err := arena.TimeBucketedCountCodes([]EncodedGranule{validPFOR}, []EncodedGranule{tsGranule}, 10, 4); err == nil {
 			t.Fatal("TimeBucketedCountCodes(card=4) succeeded when code >= 4")

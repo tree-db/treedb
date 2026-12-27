@@ -127,12 +127,14 @@ func (a *AggregateArena) FilteredGroupedCountCodes(codeGranules []EncodedGranule
 				return nil, diagnostics, err
 			}
 			a.filterMask = mask
-			matched, err := a.accumulateMaskedCodeCounts(codeGranule, mask, matchCount, counts)
+			matched, decoded, err := a.accumulateMaskedCodeCounts(codeGranule, mask, matchCount, counts)
+			if decoded {
+				diagnostics.Decoded++
+			}
+			diagnostics.Matched += matched
 			if err != nil {
 				return nil, diagnostics, err
 			}
-			diagnostics.Decoded++
-			diagnostics.Matched += matched
 			continue
 		}
 		filterValues, err := a.reader.DecodeInt64(filterGranule)
@@ -639,19 +641,19 @@ func parseUint32PFORCardinality(raw []byte, rows int) (uint32, error) {
 	return cardinality, nil
 }
 
-func (a *AggregateArena) accumulateMaskedCodeCounts(codeGranule EncodedGranule, mask []byte, matchCount int, counts []uint64) (int, error) {
+func (a *AggregateArena) accumulateMaskedCodeCounts(codeGranule EncodedGranule, mask []byte, matchCount int, counts []uint64) (int, bool, error) {
 	switch codeGranule.Encoding {
 	case EncodingLowCardinalityUint32:
 		codeRaw, err := a.reader.decompressPayload(codeGranule)
 		if err != nil {
-			return 0, err
+			return 0, false, err
 		}
 		header, err := parseUint32CodesHeader(codeRaw, codeGranule.Rows)
 		if err != nil {
-			return 0, err
+			return 0, false, err
 		}
 		if matchCount == 0 {
-			return 0, nil
+			return 0, true, nil
 		}
 		matched := 0
 		byteIdx := 0
@@ -663,7 +665,7 @@ func (a *AggregateArena) accumulateMaskedCodeCounts(codeGranule EncodedGranule, 
 				row := baseRow + bit
 				code := readUint32Code(header.data, header.width, row)
 				if code >= header.cardinality || int(code) >= len(counts) {
-					return 0, fmt.Errorf("typedcolumn: code %d outside counts", code)
+					return matched, true, fmt.Errorf("typedcolumn: code %d outside counts", code)
 				}
 				counts[code]++
 				matched++
@@ -684,28 +686,21 @@ func (a *AggregateArena) accumulateMaskedCodeCounts(codeGranule EncodedGranule, 
 				}
 				code := readUint32Code(header.data, header.width, row)
 				if code >= header.cardinality || int(code) >= len(counts) {
-					return 0, fmt.Errorf("typedcolumn: code %d outside counts", code)
+					return matched, true, fmt.Errorf("typedcolumn: code %d outside counts", code)
 				}
 				counts[code]++
 				matched++
 				word &= word - 1
 			}
 		}
-		return matched, nil
+		return matched, true, nil
 	case EncodingUint32PFOR:
-		if matchCount == 0 {
-			codeRaw, err := a.reader.decompressPayload(codeGranule)
-			if err != nil {
-				return 0, err
-			}
-			if _, err := parseUint32PFORCardinality(codeRaw, codeGranule.Rows); err != nil {
-				return 0, err
-			}
-			return 0, nil
-		}
 		codes, headerCardinality, err := a.reader.decodeUint32PFORCodes(codeGranule)
 		if err != nil {
-			return 0, err
+			return 0, false, err
+		}
+		if matchCount == 0 {
+			return 0, true, nil
 		}
 		matched := 0
 		byteIdx := 0
@@ -717,7 +712,7 @@ func (a *AggregateArena) accumulateMaskedCodeCounts(codeGranule EncodedGranule, 
 				row := baseRow + bit
 				code := codes[row]
 				if code >= headerCardinality || int(code) >= len(counts) {
-					return 0, fmt.Errorf("typedcolumn: code %d outside counts", code)
+					return matched, true, fmt.Errorf("typedcolumn: code %d outside counts", code)
 				}
 				counts[code]++
 				matched++
@@ -738,16 +733,16 @@ func (a *AggregateArena) accumulateMaskedCodeCounts(codeGranule EncodedGranule, 
 				}
 				code := codes[row]
 				if code >= headerCardinality || int(code) >= len(counts) {
-					return 0, fmt.Errorf("typedcolumn: code %d outside counts", code)
+					return matched, true, fmt.Errorf("typedcolumn: code %d outside counts", code)
 				}
 				counts[code]++
 				matched++
 				word &= word - 1
 			}
 		}
-		return matched, nil
+		return matched, true, nil
 	default:
-		return 0, fmt.Errorf("typedcolumn: unsupported code encoding %s", codeGranule.Encoding)
+		return 0, false, fmt.Errorf("typedcolumn: unsupported code encoding %s", codeGranule.Encoding)
 	}
 }
 

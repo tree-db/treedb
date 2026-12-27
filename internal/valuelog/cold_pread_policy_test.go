@@ -838,3 +838,105 @@ func TestReopenedColdValueSegment_COWGroupedAndSequentialBypassMmap(t *testing.T
 		t.Fatalf("SequentialReader(1, cold cached) touched mmap: hits=%d->%d", hitsBefore, f.totalMmapReadHits())
 	}
 }
+
+func TestReopenedColdValueSegment_NoWindowGroupedBatchMapsNewAppends(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("mmap unsupported on windows")
+	}
+	dir := t.TempDir()
+
+	coldID, err := EncodeFileID(0, 1)
+	if err != nil {
+		t.Fatalf("EncodeFileID(cold): %v", err)
+	}
+	coldPath := SegmentPath(dir, coldID)
+	cw, err := NewWriter(coldPath, coldID)
+	if err != nil {
+		t.Fatalf("NewWriter(cold): %v", err)
+	}
+	bigVal := bytes.Repeat([]byte("R"), 64<<10)
+	for i := 0; i < 20; i++ {
+		if _, err := cw.Append(0, nil, uint64(1+i), bigVal); err != nil {
+			_ = cw.Close()
+			t.Fatalf("Append(cold %d): %v", i, err)
+		}
+	}
+	if err := cw.Sync(); err != nil {
+		_ = cw.Close()
+		t.Fatalf("Sync(cold): %v", err)
+	}
+	coldInfo, err := os.Stat(coldPath)
+	if err != nil {
+		_ = cw.Close()
+		t.Fatalf("Stat(cold): %v", err)
+	}
+	coldHint := RIDWatermarkEntry{
+		WriterToken:     cw.HandoffToken(),
+		RelPath:         RIDWatermarkSegmentRelPath(coldPath),
+		Size:            coldInfo.Size(),
+		ModTimeUnixNano: coldInfo.ModTime().UnixNano(),
+	}
+	if err := cw.Close(); err != nil {
+		t.Fatalf("Close(cold): %v", err)
+	}
+
+	m, err := NewManager(dir)
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	defer func() { _ = m.Close() }()
+	m.SetCurrentWritableMmapEnabled(true)
+	if err := m.PromoteCurrentWritable(coldID); err != nil {
+		t.Fatalf("PromoteCurrentWritable: %v", err)
+	}
+	f := m.files[coldID]
+	if data, _ := f.mmapData.Load().([]byte); len(data) != 0 {
+		t.Fatalf("expected unmapped cold reopened segment before append, got len=%d", len(data))
+	}
+
+	pins := rootpublication.NewIdentityPinRegistry()
+	defer pins.Close()
+	resumed := ResumeWriter(coldPath, coldID, coldHint, pins)
+	if resumed == nil {
+		t.Fatalf("ResumeWriter returned nil")
+	}
+	resumed.SetBlockCompression(BlockCodecSnappy, true)
+	newRecs := make([]Record, 4)
+	newWant := make([][]byte, 4)
+	for i := range newRecs {
+		v := bytes.Repeat([]byte(fmt.Sprintf("new-grouped-%02d-", i)), 128)
+		newRecs[i] = Record{RID: uint64(5000 + i), Value: v}
+		newWant[i] = v
+	}
+	newPtrs, _, err := resumed.AppendFrameWithStatsInto(0, nil, newRecs, make([]page.ValuePtr, 4))
+	if err != nil {
+		_ = resumed.Close()
+		t.Fatalf("AppendFrame(new): %v", err)
+	}
+	if err := resumed.Close(); err != nil {
+		t.Fatalf("Close(resumed): %v", err)
+	}
+
+	// No-window grouped batch read of newly appended records (without any prior
+	// point read warming the mapping) must map and serve via mmap.
+	set := &Set{Files: map[uint32]*File{coldID: f}}
+	hitsBefore := f.totalMmapReadHits()
+	vals, err := set.ReadUnsafeAppendBatch(newPtrs[:2], nil)
+	if err != nil || len(vals) != 2 || !bytes.Equal(vals[0], newWant[0]) || !bytes.Equal(vals[1], newWant[1]) {
+		t.Fatalf("ReadUnsafeAppendBatch(new, first): err=%v len=%d", err, len(vals))
+	}
+	if data, _ := f.mmapData.Load().([]byte); len(data) == 0 {
+		t.Fatalf("expected no-window grouped batch on newly appended records to map segment")
+	}
+	if f.totalMmapReadHits() <= hitsBefore {
+		t.Fatalf("expected first no-window grouped batch to hit mmap after remap, hits=%d->%d", hitsBefore, f.totalMmapReadHits())
+	}
+	hitsBefore = f.totalMmapReadHits()
+	vals, err = set.ReadUnsafeAppendBatch(newPtrs[2:], vals[:0])
+	if err != nil || len(vals) != 2 || !bytes.Equal(vals[0], newWant[2]) || !bytes.Equal(vals[1], newWant[3]) {
+		t.Fatalf("ReadUnsafeAppendBatch(new, second): err=%v len=%d", err, len(vals))
+	}
+	if f.totalMmapReadHits() <= hitsBefore {
+		t.Fatalf("expected second no-window grouped batch to hit mmap, hits=%d->%d", hitsBefore, f.totalMmapReadHits())
+	}
+}

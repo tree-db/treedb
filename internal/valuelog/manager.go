@@ -3024,6 +3024,9 @@ func (f *File) readUnsafeAppendGroupedRecordBatchSinglePread(ptrs []page.ValuePt
 		if data, _ := f.mmapData.Load().([]byte); len(data) > 0 {
 			return false, nil
 		}
+		if f.usesPersistentMmap() && f.reopenedColdPrefixBytes() > 0 {
+			return false, nil
+		}
 	}
 	hint := page.ValuePtrRecordLength(first)
 	if hint <= uint32(headerWithoutCRC) {

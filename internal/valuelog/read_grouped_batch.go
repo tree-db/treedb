@@ -66,6 +66,17 @@ func (f *File) readUnsafeAppendGroupedRecordBatchWithWindow(ptrs []page.ValuePtr
 			f.recordMmapReadHit(first.Offset)
 			return true, err
 		}
+		if f.usesPersistentMmap() && f.reopenedColdPrefixBytes() > 0 {
+			data, _ := f.mmapData.Load().([]byte)
+			if data == nil || !deadMappingsCapExhausted(f.deadMappingsCount.Load(), len(data)) {
+				if f.remapToFileSize() {
+					if ok, err := f.readViaMmapAppendGroupedRecordBatch(ptrs, verifyCRC, dst); ok {
+						f.recordMmapReadHit(first.Offset)
+						return true, err
+					}
+				}
+			}
+		}
 		data, _ := f.mmapData.Load().([]byte)
 		if data != nil && deadMappingsCapExhausted(f.deadMappingsCount.Load(), len(data)) {
 			f.mmapReadMissDeadMappingCap.Add(1)

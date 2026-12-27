@@ -33,6 +33,10 @@ func (b *spyMaintenanceAutoVacuumBackend) VacuumIndexOnline(ctx context.Context)
 	return ctx.Err()
 }
 
+func (b *spyMaintenanceAutoVacuumBackend) VacuumIndexOnlinePreserveTwigs(ctx context.Context) error {
+	return b.VacuumIndexOnline(ctx)
+}
+
 func TestRunWithBackendMaintenance_SkipsRedundantAutoVacuumCheckpoint(t *testing.T) {
 	dir := t.TempDir()
 	base, err := backenddb.Open(backenddb.Options{Dir: dir})

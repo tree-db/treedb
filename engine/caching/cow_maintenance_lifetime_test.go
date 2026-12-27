@@ -106,6 +106,10 @@ func (b *cowMaintenanceLifetimeBackend) VacuumIndexOnline(ctx context.Context) e
 	return errCOWMaintenanceAcceptedReport
 }
 
+func (b *cowMaintenanceLifetimeBackend) VacuumIndexOnlinePreserveTwigs(ctx context.Context) error {
+	return b.VacuumIndexOnline(ctx)
+}
+
 func (b *cowMaintenanceLifetimeBackend) compactIndexWithAcceptedReport() error {
 	b.t.Helper()
 	before := b.DB.Stats()

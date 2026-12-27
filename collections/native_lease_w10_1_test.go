@@ -250,6 +250,14 @@ func TestW10_1_NativeHotSitesValueLeaseAndFallback(t *testing.T) {
 
 	// Sites 4 & 5: NativeJSONTxn beginOnce + admitStage (single, multi 2..4, >4 dynamic fallback, and mock fallback)
 	t.Run("NativeJSONTxn_BeginAndStage_ValueAndFallback", func(t *testing.T) {
+		// Settle any lazy post-insert COW retirement on realBudget before
+		// snapshotting beforeReal so unrelated retirement does not trigger a
+		// false ExternalLeases delta.
+		if settleTx, err := mgr.nativeJSON.beginPooled(cols[0].name); err != nil {
+			t.Fatalf("settle beginPooled: %v", err)
+		} else if err := settleTx.releasePooled(); err != nil {
+			t.Fatalf("settle releasePooled: %v", err)
+		}
 		beforeReal := realBudget.Stats()
 		// 1-collection pooled txn: embedded txnLeaseVal + stageLeaseVals[0]
 		tx1, err := mgr.nativeJSON.beginPooled(cols[0].name)

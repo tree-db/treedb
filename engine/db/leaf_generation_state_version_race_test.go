@@ -233,7 +233,7 @@ func TestVacuumIndexOnlineConcurrentWritesLeafGenerationStateVersionRace(t *test
 					return
 				}
 				written.Add(1)
-				time.Sleep(2 * time.Millisecond)
+				runtime.Gosched()
 			}
 		}()
 	}
@@ -256,11 +256,18 @@ func TestVacuumIndexOnlineConcurrentWritesLeafGenerationStateVersionRace(t *test
 	warmupWrites := written.Load()
 
 	// Run online vacuums concurrently with foreground writers; bounded catch-up
-	// aborts under heavy concurrent writes are expected and retried.
+	// aborts under heavy concurrent writes are expected and retried. Keep
+	// running until at least 2 vacuum passes succeed AND foreground writers
+	// advance past warmupWrites (so fast runners cannot finish all vacuums
+	// between two foreground commits).
 	succeeded := 0
-	for attempt := 0; attempt < 20 && (succeeded < 2 || written.Load() == warmupWrites); attempt++ {
+	for attempt := 0; ctx.Err() == nil && (succeeded < 2 || written.Load() == warmupWrites); attempt++ {
+		if attempt >= 200 && succeeded >= 1 && written.Load() > warmupWrites {
+			break
+		}
 		err := d.VacuumIndexOnline(ctx)
 		if errors.Is(err, ErrVacuumConcurrentMutation) {
+			runtime.Gosched()
 			continue
 		}
 		if err != nil {

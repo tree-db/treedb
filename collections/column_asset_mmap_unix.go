@@ -5,6 +5,8 @@ package collections
 import (
 	"os"
 	"syscall"
+
+	"golang.org/x/sys/unix"
 )
 
 func mmapColumnPhysicalAssetFile(file *os.File) ([]byte, error) {
@@ -33,7 +35,16 @@ func mmapColumnPhysicalAssetFilePrefix(file *os.File, size int64) ([]byte, error
 	if file == nil || size <= 0 || size > int64(maxCollectionInt) {
 		return nil, os.ErrInvalid
 	}
-	return syscall.Mmap(int(file.Fd()), 0, int(size), syscall.PROT_READ, syscall.MAP_SHARED)
+	mapped, err := syscall.Mmap(int(file.Fd()), 0, int(size), syscall.PROT_READ, syscall.MAP_SHARED)
+	if err != nil {
+		return nil, err
+	}
+	// Column-asset segments contain many independent sections/columns accessed
+	// selectively (e.g. cold section-scoped CachedVerify projected scans). Disable
+	// aggressive OS sequential readahead so faulting a narrow column range does
+	// not pull unrelated megabytes of the segment into the page cache.
+	_ = unix.Madvise(mapped, unix.MADV_RANDOM)
+	return mapped, nil
 }
 
 func columnAssetVerifiedChecksumFileIdentityFromFile(file *os.File) columnAssetVerifiedChecksumFileIdentity {

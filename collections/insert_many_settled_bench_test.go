@@ -555,8 +555,11 @@ func TestInsertBatchValidatedBSONNoResultIDsConflictAndParallelDomains(t *testin
 	}
 	st := owner.Stats()
 	scans2 := parseCount(st["treedb.command_wal.cleanup.scan.count_total"])
-	if got := st["treedb.cache.checkpoint.stage.command_wal_cleanup.samples"]; got != "" && got != "0" {
-		t.Fatalf("premature pre-fallback command_wal_cleanup stage ran %s times, want 0", got)
+	// RunDeferredCommandWALCheckpointCleanup records one authoritative cleanup
+	// stage sample per checkpoint (2 checkpoints -> 2 samples, zero duplicate
+	// pre-fallback scans).
+	if got := st["treedb.cache.checkpoint.stage.command_wal_cleanup.samples"]; got != "2" {
+		t.Fatalf("command_wal_cleanup stage ran %q times across 2 checkpoints, want 2", got)
 	}
 	if scans1 != scans0+1 || scans2 != scans1+1 {
 		t.Fatalf("command_wal cleanup scans progression = (%d -> %d -> %d), want exactly +1 per checkpoint", scans0, scans1, scans2)

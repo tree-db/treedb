@@ -3165,10 +3165,8 @@ func (c *sqlConn) execInsertReturningInTx(
 				}
 				if format == collections.DocumentFormatTemplateV1 && len(rawJSONs) > i {
 					stagedSlab.set(&c.stagedTemplateJSON, effectiveStmt.Table, ids[i], rawJSONs[i], len(ids))
+					c.noteStagedTemplateJSONLen(effectiveStmt.Table, len(ids))
 				}
-			}
-			if format == collections.DocumentFormatTemplateV1 && len(rawJSONs) > 0 {
-				c.noteStagedTemplateJSONLen(effectiveStmt.Table, len(ids))
 			}
 			if len(meta.Options.RowSchema.ForeignKeys) > 0 {
 				for _, rv := range rowValues {
@@ -3260,10 +3258,8 @@ func (c *sqlConn) execInsertReturningInTx(
 		}
 		if format == collections.DocumentFormatTemplateV1 && len(rawJSONs) > i {
 			docStagedSlab.set(&c.stagedTemplateJSON, effectiveStmt.Table, ids[i], rawJSONs[i], len(ids))
+			c.noteStagedTemplateJSONLen(effectiveStmt.Table, len(ids))
 		}
-	}
-	if format == collections.DocumentFormatTemplateV1 && len(rawJSONs) > 0 {
-		c.noteStagedTemplateJSONLen(effectiveStmt.Table, len(ids))
 	}
 	return rows, nil
 }
@@ -3596,6 +3592,7 @@ func (c *sqlConn) execUpdateReturningInTx(
 					if format == collections.DocumentFormatTemplateV1 {
 						if len(pu.newRawJSON) > 0 {
 							stagedSlab.set(&c.stagedTemplateJSON, stmt.Table, pu.newID, pu.newRawJSON, len(pending))
+							c.noteStagedTemplateJSONLen(stmt.Table, len(pending))
 						} else {
 							deleteStagedTemplateJSON(c.stagedTemplateJSON, stmt.Table, pu.newID)
 						}
@@ -3608,15 +3605,13 @@ func (c *sqlConn) execUpdateReturningInTx(
 					if format == collections.DocumentFormatTemplateV1 {
 						if len(pu.newRawJSON) > 0 {
 							stagedSlab.set(&c.stagedTemplateJSON, stmt.Table, pu.id, pu.newRawJSON, len(pending))
+							c.noteStagedTemplateJSONLen(stmt.Table, len(pending))
 						} else {
 							deleteStagedTemplateJSON(c.stagedTemplateJSON, stmt.Table, pu.id)
 						}
 					}
 				}
 			}
-		}
-		if format == collections.DocumentFormatTemplateV1 && len(pending) > 0 {
-			c.noteStagedTemplateJSONLen(stmt.Table, len(pending))
 		}
 		if hasConstraints && meta.Options.RowSchema != nil {
 			schema := meta.Options.RowSchema
@@ -5551,6 +5546,9 @@ func execUpdateInTx(
 						}
 						if len(pu.newRawJSON) > 0 {
 							stagedSlab.set(stagedTemplateJSON, stmt.Table, pu.id, pu.newRawJSON, len(pending))
+							if conn != nil && stagedTemplateJSON == &conn.stagedTemplateJSON {
+								conn.noteStagedTemplateJSONLen(stmt.Table, len(pending))
+							}
 						} else {
 							deleteStagedTemplateJSON(*stagedTemplateJSON, stmt.Table, pu.id)
 						}
@@ -5568,6 +5566,9 @@ func execUpdateInTx(
 						if format == collections.DocumentFormatTemplateV1 {
 							if len(pu.newRawJSON) > 0 {
 								stagedSlab.set(stagedTemplateJSON, stmt.Table, pu.newID, pu.newRawJSON, len(pending))
+								if conn != nil && stagedTemplateJSON == &conn.stagedTemplateJSON {
+									conn.noteStagedTemplateJSONLen(stmt.Table, len(pending))
+								}
 							} else {
 								deleteStagedTemplateJSON(*stagedTemplateJSON, stmt.Table, pu.newID)
 							}
@@ -5580,6 +5581,9 @@ func execUpdateInTx(
 						if format == collections.DocumentFormatTemplateV1 {
 							if len(pu.newRawJSON) > 0 {
 								stagedSlab.set(stagedTemplateJSON, stmt.Table, pu.id, pu.newRawJSON, len(pending))
+								if conn != nil && stagedTemplateJSON == &conn.stagedTemplateJSON {
+									conn.noteStagedTemplateJSONLen(stmt.Table, len(pending))
+								}
 							} else {
 								deleteStagedTemplateJSON(*stagedTemplateJSON, stmt.Table, pu.id)
 							}
@@ -5588,9 +5592,6 @@ func execUpdateInTx(
 				}
 				affected++
 			}
-		}
-		if format == collections.DocumentFormatTemplateV1 && len(pending) > 0 && conn != nil && stagedTemplateJSON == &conn.stagedTemplateJSON {
-			conn.noteStagedTemplateJSONLen(stmt.Table, len(pending))
 		}
 		if hasConstraints && meta.Options.RowSchema != nil {
 			schema := meta.Options.RowSchema

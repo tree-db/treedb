@@ -364,13 +364,13 @@
       "expected_outcome": "accepted:stable-root",
       "expected_typed_error": "none",
       "state": {
-        "root_meta_generation": "selected_slot=1 commit_seq=4 slot0=3 slot1=4",
-        "freelist_generation": "generation=5",
+        "root_meta_generation": "selected_slot=0 commit_seq=5 slot0=5 slot1=4",
+        "freelist_generation": "generation=6",
         "external_resource_ids_frontiers": "stable_image_tree_artifact=stable_image_tree.json manifest_entries=1",
         "namespace_generations": "stable_image_tree_artifact=stable_image_tree.json",
         "wal_lineage": "profile=command_wal_relaxed applied_lsn=3",
-        "durable_lsn": "durable_wal_lsn=0 durable_root_seq=4",
-        "cleanup_maintenance_pins": "slot0_commit_seq=3 slot1_commit_seq=4"
+        "durable_lsn": "durable_wal_lsn=0 durable_root_seq=5",
+        "cleanup_maintenance_pins": "slot0_commit_seq=5 slot1_commit_seq=4"
       },
       "seed": 3674,
       "cut_id": "cut/public-command-wal-unlink-stable-image/before-deletion-directory-sync/000",
@@ -380,7 +380,7 @@
       "expected_recovery": {
         "rejected": false,
         "error_type": "",
-        "commit_seq": 4,
+        "commit_seq": 5,
         "applied_lsn": 3
       },
       "claim_boundary": "normal public read-only reopen of the pre-directory-sync WAL cleanup image"

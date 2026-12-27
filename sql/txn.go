@@ -999,6 +999,10 @@ type txUpdateOpsEntry struct {
 	arena                *txDeltaRebaseArena
 	stagePatchSlabChunk0 *[]byte
 	stagePatchSlabChunks []*[]byte
+	pooledMatchedIDs0    *[][]byte
+	pooledMatchedIDsMore []*[][]byte
+	pooledIDChunk0       *[]byte
+	pooledIDChunksMore   []*[]byte
 }
 
 type txUpdateOpsRegistryShard struct {
@@ -1092,6 +1096,48 @@ func attachTxStagePatchSlabChunks(tx *collections.Transaction, s *sqlPatchDocSla
 	sh.mu.Unlock()
 }
 
+// attachTxJoinResultBuffers transfers ownership of joinRes's pooledMatchedIDs
+// and pooledIDChunks to the transaction's post-commit/post-abort cleanup list
+// so they stay valid through commit-time RC delta-rebase execution and are
+// returned to their pools strictly after tx.Commit() / tx.Abort() completes.
+func attachTxJoinResultBuffers(tx *collections.Transaction, joinRes *multiDMLJoinResult) {
+	if joinRes == nil {
+		return
+	}
+	matchedH := joinRes.pooledMatchedIDs
+	idChunks := joinRes.pooledIDChunks
+	joinRes.pooledMatchedIDs = nil
+	joinRes.pooledIDChunks = nil
+	if tx == nil || (matchedH == nil && len(idChunks) == 0) {
+		return
+	}
+	sh := &txUpdateOpsRegistry[txRegistryShardIdx(tx)]
+	sh.mu.Lock()
+	if sh.entries == nil {
+		sh.entries = make(map[*collections.Transaction]txUpdateOpsEntry)
+	}
+	entry := sh.entries[tx]
+	if matchedH != nil {
+		if entry.pooledMatchedIDs0 == nil {
+			entry.pooledMatchedIDs0 = matchedH
+		} else {
+			entry.pooledMatchedIDsMore = append(entry.pooledMatchedIDsMore, matchedH)
+		}
+	}
+	for _, c := range idChunks {
+		if c == nil {
+			continue
+		}
+		if entry.pooledIDChunk0 == nil {
+			entry.pooledIDChunk0 = c
+		} else {
+			entry.pooledIDChunksMore = append(entry.pooledIDChunksMore, c)
+		}
+	}
+	sh.entries[tx] = entry
+	sh.mu.Unlock()
+}
+
 func releaseTxUpdateOpsLeases(tx *collections.Transaction) {
 	if tx == nil {
 		return
@@ -1120,6 +1166,21 @@ func releaseTxUpdateOpsLeases(tx *collections.Transaction) {
 			releaseSQLPatchDocSlabChunk(p)
 			entry.stagePatchSlabChunks[i] = nil
 		}
+	}
+	if entry.pooledMatchedIDs0 != nil {
+		putPooledMatchedIDs(entry.pooledMatchedIDs0)
+	}
+	for i, h := range entry.pooledMatchedIDsMore {
+		if h != nil {
+			putPooledMatchedIDs(h)
+			entry.pooledMatchedIDsMore[i] = nil
+		}
+	}
+	if entry.pooledIDChunk0 != nil {
+		putPooledIDChunk(entry.pooledIDChunk0)
+	}
+	if len(entry.pooledIDChunksMore) > 0 {
+		putPooledIDChunks(entry.pooledIDChunksMore)
 	}
 }
 
@@ -5033,6 +5094,8 @@ func execUpdateInTx(
 					if jErr != nil {
 						return 0, jErr
 					}
+					defer joinRes.releaseIDChunks()
+					defer joinRes.releaseMatchedIDs()
 					defer joinRes.releaseJoinedSlab()
 					if usedPKFast && joinRes.fromTbl != nil {
 						fromCols := make(map[string]struct{}, len(joinRes.fromTbl.colIndex))
@@ -5070,14 +5133,27 @@ func execUpdateInTx(
 									if err := validatePerRowUpdateOpsEnumColumns(ctx, mgr, stmt.Table, deltaOps); err != nil {
 										return 0, err
 									}
-									if poolDeltaOps && !deltaLease.isEmpty() {
-										// Attach pooled []compiledUpdateOp slabs to tx BEFORE
-										// staging any rebase closures so they stay alive through
-										// commit-time RC conflict rebases (as well as panics,
-										// savepoint failures, or speculative fallbacks) and are
-										// cleared+returned strictly after Commit/Abort returns.
-										attachTxUpdateOpsLease(tx, deltaLease)
-										keepDeltaLease = true
+									if poolDeltaOps {
+										if !deltaLease.isEmpty() {
+											// Attach pooled []compiledUpdateOp slabs to tx BEFORE
+											// staging any rebase closures so they stay alive through
+											// commit-time RC conflict rebases (as well as panics,
+											// savepoint failures, or speculative fallbacks) and are
+											// cleared+returned strictly after Commit/Abort returns.
+											attachTxUpdateOpsLease(tx, deltaLease)
+											keepDeltaLease = true
+										}
+										// Attach joinRes's pooledMatchedIDs and pooledIDChunks to
+										// tx BEFORE calling stageDeltaRebases so batchState.targetIDs
+										// and rebase closures keep valid backing memory until
+										// Commit/Abort completes.
+										attachTxJoinResultBuffers(tx, joinRes)
+									} else {
+										// Cannot attach to tx cleanup; detach without returning to
+										// pool so the local defer never frees buffers owned by
+										// batchState.targetIDs / rebaseFn.
+										joinRes.pooledMatchedIDs = nil
+										joinRes.pooledIDChunks = nil
 									}
 									affected, err := stageDeltaRebases(joinRes.matchedIDs, nil, deltaOps)
 									if err == nil {
@@ -5097,17 +5173,30 @@ func execUpdateInTx(
 							}
 						}
 					}
-					// Speculative path did not commit; return joined slab before
-					// re-running evalMultiDMLJoinWithRCLock below.
+					// Speculative path did not commit; return joined slab and pooled ID
+					// buffers before re-running evalMultiDMLJoinWithRCLock below.
 					joinRes.releaseJoinedSlab()
+					joinRes.releaseMatchedIDs()
+					joinRes.releaseIDChunks()
 				}
 			}
 		}
+		var joinRes *multiDMLJoinResult
+		// LIFO defer order: register joinRes ID/chunk cleanup BEFORE
+		// releasePooledStmtRowLockTracker so lockTracker.restoreAll() reads
+		// still-valid ID bytes on error paths before pooledIDChunks are recycled.
+		defer func() {
+			if joinRes != nil {
+				joinRes.releaseMatchedIDs()
+				joinRes.releaseIDChunks()
+			}
+		}()
 		if rcLock {
 			lockTracker = acquirePooledStmtRowLockTracker(tx, stmt.Table)
 			defer releasePooledStmtRowLockTracker(lockTracker)
 		}
-		joinRes, _, _, err := evalMultiDMLJoinWithRCLock(joinCtx, mgr, tx, *stagedTemplateJSON, stmt.Table, stmt.Alias, stmt.From, stmt.FromJoins, stmt.Where, params, qOpts, rcLock, lockTracker.raw())
+		var err error
+		joinRes, _, _, err = evalMultiDMLJoinWithRCLock(joinCtx, mgr, tx, *stagedTemplateJSON, stmt.Table, stmt.Alias, stmt.From, stmt.FromJoins, stmt.Where, params, qOpts, rcLock, lockTracker.raw())
 		if err != nil {
 			return 0, err
 		}
@@ -5878,6 +5967,16 @@ func execDeleteInTx(
 	hasConstraints := conn != nil && conn.tableHasConstraintsInTx(tx, stmt.Table, true)
 
 	rcLock := shouldRCLockDML(ctx, tx, stmt.Table)
+	var joinRes *multiDMLJoinResult
+	// LIFO defer order: register joinRes ID/chunk cleanup BEFORE
+	// releasePooledStmtRowLockTracker so lockTracker.restoreAll() reads
+	// still-valid ID bytes on error paths before pooledIDChunks are recycled.
+	defer func() {
+		if joinRes != nil {
+			joinRes.releaseMatchedIDs()
+			joinRes.releaseIDChunks()
+		}
+	}()
 	var lockTracker *pooledStmtRowLockTracker
 	if rcLock {
 		lockTracker = acquirePooledStmtRowLockTracker(tx, stmt.Table)
@@ -5886,7 +5985,8 @@ func execDeleteInTx(
 
 	var ids [][]byte
 	if stmt.Using != nil {
-		joinRes, _, _, err := evalMultiDMLJoinWithRCLock(ctx, mgr, tx, *stagedTemplateJSON, stmt.Table, stmt.Alias, stmt.Using, stmt.UsingJoins, stmt.Where, params, qOpts, rcLock, lockTracker.raw())
+		var err error
+		joinRes, _, _, err = evalMultiDMLJoinWithRCLock(ctx, mgr, tx, *stagedTemplateJSON, stmt.Table, stmt.Alias, stmt.Using, stmt.UsingJoins, stmt.Where, params, qOpts, rcLock, lockTracker.raw())
 		if err != nil {
 			return 0, err
 		}
@@ -6124,8 +6224,19 @@ func evalMultiDMLJoinWithRCLock(
 		return loadCollectionToMemTableInTx(loadCtx, loadCol, tx, stagedTemplateJSON, name, alias, qOpts, b)
 	}
 	var origCandSet map[string]struct{}
+	var retainedIDChunks []*[]byte
+	releaseRetainedChunks := func() {
+		if len(retainedIDChunks) > 0 {
+			putPooledIDChunks(retainedIDChunks)
+			retainedIDChunks = nil
+		}
+	}
 	for {
 		if err := ctx.Err(); err != nil {
+			if len(retainedIDChunks) > 0 && lockTracker != nil && lockTracker.len() > 0 {
+				lockTracker.restoreAll()
+			}
+			releaseRetainedChunks()
 			return nil, nil, false, err
 		}
 		pointLoader := func(loadCtx context.Context, loadCol *collections.Collection, name, alias string, candIDs [][]byte, b *memBudget) (*memTable, error) {
@@ -6151,6 +6262,10 @@ func evalMultiDMLJoinWithRCLock(
 		budget := newMemBudget(qOpts)
 		joinRes, err := evalMultiDMLJoin(withMultiDMLPointLoader(evalCtx, pointLoader), mgr, targetTable, targetAlias, fromRef, fromJoins, where, params, qOpts, budget, txLoader)
 		if err != nil {
+			if len(retainedIDChunks) > 0 && lockTracker != nil && lockTracker.len() > 0 {
+				lockTracker.restoreAll()
+			}
+			releaseRetainedChunks()
 			return nil, nil, false, err
 		}
 		if !rcLock {
@@ -6175,6 +6290,10 @@ func evalMultiDMLJoinWithRCLock(
 		}
 		if allLocked {
 			lockTracker.restoreUnmatched(joinRes.matchedIDs)
+			if len(retainedIDChunks) > 0 {
+				joinRes.pooledIDChunks = append(joinRes.pooledIDChunks, retainedIDChunks...)
+				retainedIDChunks = nil
+			}
 			return joinRes, budget, joinRes.usedPKFastPath, nil
 		}
 		// Deadlock-freedom rule: if any target ID in the original candidate set
@@ -6184,12 +6303,15 @@ func evalMultiDMLJoinWithRCLock(
 		if lockTracker.len() > 0 {
 			lockTracker.restoreAll()
 		}
+		releaseRetainedChunks()
 		if hook := testBeforeMultiDMLRCLock.Load(); hook != nil {
 			(*hook)()
 		}
 		_, anyRefreshed, err := lockTracker.lockIDsSorted(ctx, joinRes.matchedIDs)
 		if err != nil {
 			joinRes.releaseJoinedSlab()
+			joinRes.releaseMatchedIDs()
+			joinRes.releaseIDChunks()
 			return nil, nil, false, err
 		}
 		if !anyRefreshed {
@@ -6222,6 +6344,17 @@ func evalMultiDMLJoinWithRCLock(
 			}
 		}
 		joinRes.releaseJoinedSlab()
+		joinRes.releaseMatchedIDs()
+		// lockTracker.records retains ID byte slices pointing into
+		// joinRes.pooledIDChunks while locks are held across the retry pass.
+		// Keep those chunks alive until either lockTracker.restoreAll() clears
+		// them or the final joinRes takes ownership on return.
+		if lockTracker.len() > 0 && len(joinRes.pooledIDChunks) > 0 {
+			retainedIDChunks = append(retainedIDChunks, joinRes.pooledIDChunks...)
+			joinRes.pooledIDChunks = nil
+		} else {
+			joinRes.releaseIDChunks()
+		}
 	}
 }
 

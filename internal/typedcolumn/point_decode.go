@@ -11,7 +11,7 @@ import (
 
 // DecodeInt64At decodes the single int64 value at row in g without allocating
 // a full granule slice for raw, delta-varint, or double-delta-varint payloads.
-// For other supported encodings (delta-bitpack, PCO, low-cardinality, bool),
+// For other supported encodings (delta-bitpack, PCO, low-cardinality, PFOR, bool),
 // it reuses GranuleReader internal scratch buffers.
 func (r *GranuleReader) DecodeInt64At(g EncodedGranule, row int) (int64, error) {
 	if err := validateGranuleDecodeRows(g.Rows); err != nil {
@@ -25,7 +25,7 @@ func (r *GranuleReader) DecodeInt64At(g EncodedGranule, row int) (int64, error) 
 		return g.Min, nil
 	}
 	switch g.Encoding {
-	case EncodingLowCardinalityUint32:
+	case EncodingLowCardinalityUint32, EncodingUint32PFOR:
 		codes, err := r.DecodeUint32CodesInto(r.codes[:0], g)
 		if err != nil {
 			return 0, err

@@ -1,0 +1,643 @@
+package typedcolumn
+
+import (
+	"encoding/binary"
+	"slices"
+	"strings"
+	"testing"
+)
+
+func buildCodeGranuleForTest(t *testing.T, enc Encoding, comp Compression, codes []uint32, cardinality uint32) EncodedGranule {
+	t.Helper()
+	gb := NewGranuleBuilder(Config{Encoding: enc, Compression: comp})
+	g, err := gb.BuildUint32Codes(codes, cardinality)
+	if err != nil {
+		t.Fatalf("BuildUint32Codes(enc=%s, comp=%s): %v", enc, comp, err)
+	}
+	g.Payload = slices.Clone(g.Payload)
+	return g
+}
+
+func buildInt64GranuleForTest(t *testing.T, enc Encoding, comp Compression, vals []int64) EncodedGranule {
+	t.Helper()
+	gb := NewGranuleBuilder(Config{Encoding: enc, Compression: comp})
+	g, err := gb.BuildInt64(vals)
+	if err != nil {
+		t.Fatalf("BuildInt64(enc=%s, comp=%s): %v", enc, comp, err)
+	}
+	g.Payload = slices.Clone(g.Payload)
+	return g
+}
+
+func selectionRowsForTest(sel RowSelection) []int {
+	var out []int
+	for row := 0; row < sel.Rows(); row++ {
+		if sel.Contains(row) {
+			out = append(out, row)
+		}
+	}
+	return out
+}
+
+func makeAllRowSelectionShapes(t *testing.T, rows int) []struct {
+	name string
+	sel  RowSelection
+} {
+	t.Helper()
+	emptySel, err := NewEmptyRowSelection(rows)
+	if err != nil {
+		t.Fatalf("NewEmptyRowSelection: %v", err)
+	}
+	allSel, err := NewAllRowSelection(rows)
+	if err != nil {
+		t.Fatalf("NewAllRowSelection: %v", err)
+	}
+	rangeSel, err := NewRangeRowSelection(rows, 1, max(2, rows/2))
+	if err != nil {
+		t.Fatalf("NewRangeRowSelection: %v", err)
+	}
+	rangesSel, err := NewRangesRowSelection(rows, []RowRange{
+		{Start: 0, End: min(5, rows)},
+		{Start: min(17, rows-1), End: min(35, rows)},
+		{Start: max(0, rows-9), End: rows},
+	})
+	if err != nil {
+		t.Fatalf("NewRangesRowSelection: %v", err)
+	}
+	words := make([]uint64, rowSelectionBitmapWords(rows))
+	for row := 0; row < rows; row += 3 {
+		words[row/64] |= uint64(1) << uint(row%64)
+	}
+	bitmapSel, err := NewBitmapRowSelection(rows, words)
+	if err != nil {
+		t.Fatalf("NewBitmapRowSelection: %v", err)
+	}
+	var sparse []int
+	for row := 0; row < rows; row += 7 {
+		sparse = append(sparse, row)
+	}
+	sparseSel, err := NewSparseRowSelection(rows, sparse)
+	if err != nil {
+		t.Fatalf("NewSparseRowSelection: %v", err)
+	}
+	return []struct {
+		name string
+		sel  RowSelection
+	}{
+		{"empty", emptySel},
+		{"all", allSel},
+		{"range", rangeSel},
+		{"ranges", rangesSel},
+		{"bitmap", bitmapSel},
+		{"sparse", sparseSel},
+	}
+}
+
+func TestPFORReaderParity_AllReadersSelectionsAndAggregates(t *testing.T) {
+	// Exercise single-chunk, multi-chunk (>1024), non-multiple-of-64 tail,
+	// constant granule, and multiple cardinalities/compressions.
+	cases := []struct {
+		name string
+		rows int
+		card uint32
+		comp Compression
+		gen  func(rows int, card uint32) []uint32
+	}{
+		{
+			name: "skewed_137_card64_none",
+			rows: 137,
+			card: 64,
+			comp: CompressionNone,
+			gen:  func(rows int, card uint32) []uint32 { return makeSkewedDictCodes(rows, card, 11) },
+		},
+		{
+			name: "skewed_2053_card4096_zstd",
+			rows: 2053,
+			card: 4096,
+			comp: CompressionZSTD,
+			gen:  func(rows int, card uint32) []uint32 { return makeSkewedDictCodes(rows, card, 29) },
+		},
+		{
+			name: "constant_69_card32_none",
+			rows: 69,
+			card: 32,
+			comp: CompressionNone,
+			gen: func(rows int, _ uint32) []uint32 {
+				out := make([]uint32, rows)
+				for i := range out {
+					out[i] = 7
+				}
+				return out
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			codes := tc.gen(tc.rows, tc.card)
+			lowG := buildCodeGranuleForTest(t, EncodingLowCardinalityUint32, tc.comp, codes, tc.card)
+			pforG := buildCodeGranuleForTest(t, EncodingUint32PFOR, tc.comp, codes, tc.card)
+
+			var rLow, rPFOR GranuleReader
+
+			// 1. CountUint32Codes parity
+			cLow, err := rLow.CountUint32Codes(lowG, nil)
+			if err != nil {
+				t.Fatalf("CountUint32Codes(low): %v", err)
+			}
+			cPFOR, err := rPFOR.CountUint32Codes(pforG, nil)
+			if err != nil {
+				t.Fatalf("CountUint32Codes(pfor): %v", err)
+			}
+			if !slices.Equal(cLow, cPFOR) {
+				t.Fatalf("CountUint32Codes mismatch")
+			}
+
+			// 2. DecodeInt64At parity (both with HasMinMax and with HasMinMax disabled)
+			pforNoMinMax := pforG
+			pforNoMinMax.HasMinMax = false
+			for _, row := range []int{0, 1, tc.rows / 3, tc.rows / 2, tc.rows - 1} {
+				vLow, err := rLow.DecodeInt64At(lowG, row)
+				if err != nil {
+					t.Fatalf("DecodeInt64At(low, %d): %v", row, err)
+				}
+				vPFOR, err := rPFOR.DecodeInt64At(pforG, row)
+				if err != nil {
+					t.Fatalf("DecodeInt64At(pfor, %d): %v", row, err)
+				}
+				vPFORNoMM, err := rPFOR.DecodeInt64At(pforNoMinMax, row)
+				if err != nil {
+					t.Fatalf("DecodeInt64At(pforNoMM, %d): %v", row, err)
+				}
+				if vLow != vPFOR || vLow != vPFORNoMM || vPFOR != int64(codes[row]) {
+					t.Fatalf("DecodeInt64At(row=%d): low=%d pfor=%d pforNoMM=%d want=%d", row, vLow, vPFOR, vPFORNoMM, codes[row])
+				}
+			}
+
+			// 3. code_selection.go parity across all RowSelection shapes
+			shapes := makeAllRowSelectionShapes(t, tc.rows)
+			queryCodes := []uint32{codes[0], codes[tc.rows/2], tc.card - 1, tc.card + 5}
+			queryCodeSets := [][]uint32{
+				{},
+				{codes[0]},
+				{codes[0], codes[tc.rows/2], tc.card - 1, tc.card + 9},
+				{tc.card, tc.card + 1},
+			}
+			var sLow, sPFOR Uint32CodeSelectionScratch
+			for _, shape := range shapes {
+				for _, q := range queryCodes {
+					cntLow, err := rLow.CountUint32Code(lowG, shape.sel, q)
+					if err != nil {
+						t.Fatalf("CountUint32Code(low, %s, %d): %v", shape.name, q, err)
+					}
+					cntPFOR, err := rPFOR.CountUint32Code(pforG, shape.sel, q)
+					if err != nil {
+						t.Fatalf("CountUint32Code(pfor, %s, %d): %v", shape.name, q, err)
+					}
+					if cntLow != cntPFOR {
+						t.Fatalf("CountUint32Code(%s, %d): low=%d pfor=%d", shape.name, q, cntLow, cntPFOR)
+					}
+
+					selLow, err := rLow.SelectUint32Code(lowG, shape.sel, q, &sLow)
+					if err != nil {
+						t.Fatalf("SelectUint32Code(low, %s, %d): %v", shape.name, q, err)
+					}
+					selPFOR, err := rPFOR.SelectUint32Code(pforG, shape.sel, q, &sPFOR)
+					if err != nil {
+						t.Fatalf("SelectUint32Code(pfor, %s, %d): %v", shape.name, q, err)
+					}
+					if !slices.Equal(selectionRowsForTest(selLow), selectionRowsForTest(selPFOR)) {
+						t.Fatalf("SelectUint32Code(%s, %d) rows mismatch", shape.name, q)
+					}
+				}
+				for _, qSet := range queryCodeSets {
+					cntLow, err := rLow.CountUint32CodesIn(lowG, shape.sel, qSet, &sLow)
+					if err != nil {
+						t.Fatalf("CountUint32CodesIn(low, %s): %v", shape.name, err)
+					}
+					cntPFOR, err := rPFOR.CountUint32CodesIn(pforG, shape.sel, qSet, &sPFOR)
+					if err != nil {
+						t.Fatalf("CountUint32CodesIn(pfor, %s): %v", shape.name, err)
+					}
+					if cntLow != cntPFOR {
+						t.Fatalf("CountUint32CodesIn(%s): low=%d pfor=%d", shape.name, cntLow, cntPFOR)
+					}
+
+					selLow, err := rLow.SelectUint32CodesIn(lowG, shape.sel, qSet, &sLow)
+					if err != nil {
+						t.Fatalf("SelectUint32CodesIn(low, %s): %v", shape.name, err)
+					}
+					selPFOR, err := rPFOR.SelectUint32CodesIn(pforG, shape.sel, qSet, &sPFOR)
+					if err != nil {
+						t.Fatalf("SelectUint32CodesIn(pfor, %s): %v", shape.name, err)
+					}
+					if !slices.Equal(selectionRowsForTest(selLow), selectionRowsForTest(selPFOR)) {
+						t.Fatalf("SelectUint32CodesIn(%s) rows mismatch", shape.name)
+					}
+				}
+			}
+
+			// 4. Aggregate parity: GroupedCountCodes, GroupedCountCodesSelected,
+			//    ExactDistinctCodes, ExactDistinctCodesSelected
+			var aLow, aPFOR AggregateArena
+			for _, cardArg := range []uint32{tc.card, 0} {
+				gLow, err := aLow.GroupedCountCodes([]EncodedGranule{lowG, lowG}, cardArg)
+				if err != nil {
+					t.Fatalf("GroupedCountCodes(low, card=%d): %v", cardArg, err)
+				}
+				gPFOR, err := aPFOR.GroupedCountCodes([]EncodedGranule{pforG, pforG}, cardArg)
+				if err != nil {
+					t.Fatalf("GroupedCountCodes(pfor, card=%d): %v", cardArg, err)
+				}
+				if !slices.Equal(gLow, gPFOR) {
+					t.Fatalf("GroupedCountCodes(card=%d) mismatch", cardArg)
+				}
+				// Mixed granule slice (low + pfor)
+				gMixed, err := aPFOR.GroupedCountCodes([]EncodedGranule{lowG, pforG}, cardArg)
+				if err != nil {
+					t.Fatalf("GroupedCountCodes(mixed, card=%d): %v", cardArg, err)
+				}
+				if !slices.Equal(gLow, gMixed) {
+					t.Fatalf("GroupedCountCodes(mixed, card=%d) mismatch", cardArg)
+				}
+
+				dLow, err := aLow.ExactDistinctCodes([]EncodedGranule{lowG}, cardArg)
+				if err != nil {
+					t.Fatalf("ExactDistinctCodes(low, card=%d): %v", cardArg, err)
+				}
+				dPFOR, err := aPFOR.ExactDistinctCodes([]EncodedGranule{pforG}, cardArg)
+				if err != nil {
+					t.Fatalf("ExactDistinctCodes(pfor, card=%d): %v", cardArg, err)
+				}
+				if dLow != dPFOR {
+					t.Fatalf("ExactDistinctCodes(card=%d): low=%d pfor=%d", cardArg, dLow, dPFOR)
+				}
+
+				for _, shape := range shapes {
+					gsLow, err := aLow.GroupedCountCodesSelected([]EncodedGranule{lowG}, []RowSelection{shape.sel}, cardArg)
+					if err != nil {
+						t.Fatalf("GroupedCountCodesSelected(low, %s, card=%d): %v", shape.name, cardArg, err)
+					}
+					gsPFOR, err := aPFOR.GroupedCountCodesSelected([]EncodedGranule{pforG}, []RowSelection{shape.sel}, cardArg)
+					if err != nil {
+						t.Fatalf("GroupedCountCodesSelected(pfor, %s, card=%d): %v", shape.name, cardArg, err)
+					}
+					if !slices.Equal(gsLow, gsPFOR) {
+						t.Fatalf("GroupedCountCodesSelected(%s, card=%d) mismatch", shape.name, cardArg)
+					}
+
+					dsLow, err := aLow.ExactDistinctCodesSelected([]EncodedGranule{lowG}, []RowSelection{shape.sel}, cardArg)
+					if err != nil {
+						t.Fatalf("ExactDistinctCodesSelected(low, %s, card=%d): %v", shape.name, cardArg, err)
+					}
+					dsPFOR, err := aPFOR.ExactDistinctCodesSelected([]EncodedGranule{pforG}, []RowSelection{shape.sel}, cardArg)
+					if err != nil {
+						t.Fatalf("ExactDistinctCodesSelected(pfor, %s, card=%d): %v", shape.name, cardArg, err)
+					}
+					if dsLow != dsPFOR {
+						t.Fatalf("ExactDistinctCodesSelected(%s, card=%d): low=%d pfor=%d", shape.name, cardArg, dsLow, dsPFOR)
+					}
+				}
+			}
+
+			// 5. FilteredGroupedCountCodes parity (Raw vs RLE filter, LowCard vs PFOR codes)
+			// Build 3 granules: one skipped by MinMax, one with 0 matches inside MinMax range,
+			// one with partial run matches including tail bits.
+			fValsSkip := make([]int64, tc.rows)
+			fValsZero := make([]int64, tc.rows)
+			fValsMix := make([]int64, tc.rows)
+			for r := 0; r < tc.rows; r++ {
+				fValsSkip[r] = 1000
+				if r < tc.rows/2 {
+					fValsZero[r] = 10
+				} else {
+					fValsZero[r] = 90
+				}
+				switch (r / 19) % 4 {
+				case 0:
+					fValsMix[r] = 20
+				case 1:
+					fValsMix[r] = 50
+				case 2:
+					fValsMix[r] = 55
+				default:
+					fValsMix[r] = 80
+				}
+			}
+			filterRawGranules := []EncodedGranule{
+				buildInt64GranuleForTest(t, EncodingRawInt64, CompressionNone, fValsSkip),
+				buildInt64GranuleForTest(t, EncodingRawInt64, CompressionNone, fValsZero),
+				buildInt64GranuleForTest(t, EncodingRawInt64, CompressionNone, fValsMix),
+			}
+			filterRLEGranules := []EncodedGranule{
+				buildInt64GranuleForTest(t, EncodingInt64RLE, CompressionNone, fValsSkip),
+				buildInt64GranuleForTest(t, EncodingInt64RLE, CompressionNone, fValsZero),
+				buildInt64GranuleForTest(t, EncodingInt64RLE, CompressionNone, fValsMix),
+			}
+			lowGranules := []EncodedGranule{lowG, lowG, lowG}
+			pforGranules := []EncodedGranule{pforG, pforG, pforG}
+
+			predicates := []Int64RangePredicate{
+				{Low: 40, High: 60},  // partial match + zero-match + minmax-skip
+				{Low: 0, High: 1000}, // all match
+				{Low: 60, High: 40},  // empty predicate
+			}
+			for _, pred := range predicates {
+				baseCounts, baseDiag, err := aLow.FilteredGroupedCountCodes(lowGranules, filterRawGranules, pred, 0)
+				if err != nil {
+					t.Fatalf("FilteredGroupedCountCodes(low+raw, %+v): %v", pred, err)
+				}
+				baseCopy := slices.Clone(baseCounts)
+
+				combos := []struct {
+					name    string
+					codes   []EncodedGranule
+					filters []EncodedGranule
+				}{
+					{"low+rle", lowGranules, filterRLEGranules},
+					{"pfor+raw", pforGranules, filterRawGranules},
+					{"pfor+rle", pforGranules, filterRLEGranules},
+				}
+				for _, combo := range combos {
+					gotCounts, gotDiag, err := aPFOR.FilteredGroupedCountCodes(combo.codes, combo.filters, pred, 0)
+					if err != nil {
+						t.Fatalf("FilteredGroupedCountCodes(%s, %+v): %v", combo.name, pred, err)
+					}
+					if !slices.Equal(baseCopy, gotCounts) {
+						t.Fatalf("FilteredGroupedCountCodes(%s, %+v) counts mismatch", combo.name, pred)
+					}
+					if gotDiag != baseDiag {
+						t.Fatalf("FilteredGroupedCountCodes(%s, %+v) diag=%+v want %+v", combo.name, pred, gotDiag, baseDiag)
+					}
+				}
+			}
+
+			// 6. TimeBucketedCountCodes parity
+			tsVals := make([]int64, tc.rows)
+			for r := 0; r < tc.rows; r++ {
+				tsVals[r] = int64(r*37 - 500)
+			}
+			tsG := buildInt64GranuleForTest(t, EncodingDeltaVarint, CompressionNone, tsVals)
+			for _, cardArg := range []uint32{tc.card, 0} {
+				tbLow, err := aLow.TimeBucketedCountCodes([]EncodedGranule{lowG}, []EncodedGranule{tsG}, 1000, cardArg)
+				if err != nil {
+					t.Fatalf("TimeBucketedCountCodes(low, card=%d): %v", cardArg, err)
+				}
+				tbLowCounts := slices.Clone(tbLow.Counts)
+				tbPFOR, err := aPFOR.TimeBucketedCountCodes([]EncodedGranule{pforG}, []EncodedGranule{tsG}, 1000, cardArg)
+				if err != nil {
+					t.Fatalf("TimeBucketedCountCodes(pfor, card=%d): %v", cardArg, err)
+				}
+				if tbLow.Buckets != tbPFOR.Buckets || tbLow.MinBucket != tbPFOR.MinBucket || tbLow.Cardinality != tbPFOR.Cardinality || !slices.Equal(tbLowCounts, tbPFOR.Counts) {
+					t.Fatalf("TimeBucketedCountCodes(card=%d) mismatch", cardArg)
+				}
+			}
+		})
+	}
+}
+
+func TestPFORReaderParity_FailClosedCorruptInputs(t *testing.T) {
+	codes := []uint32{0, 1, 2, 3, 4, 5, 6, 7}
+	validPFOR := buildCodeGranuleForTest(t, EncodingUint32PFOR, CompressionNone, codes, 16)
+	validPFOR.HasMinMax = false // force decode path in DecodeInt64At
+
+	// Corrupt cases:
+	// 1) truncated PFOR header (update PayloadRef.Length so validateGranule
+	//    doesn't short-circuit before the PFOR header guard)
+	truncHdr := validPFOR
+	truncHdr.Payload = []byte{uint32PFORVersion, 1, 2}
+	truncHdr.RawBytes = len(truncHdr.Payload)
+	truncHdr.StoredBytes = len(truncHdr.Payload)
+	truncHdr.PayloadRef.Length = len(truncHdr.Payload)
+
+	// 1b) valid 5-byte PFOR header with missing chunk payload
+	truncChunk := validPFOR
+	truncChunk.Payload = slices.Clone(validPFOR.Payload[:uint32PFORHeaderBytes])
+	truncChunk.RawBytes = len(truncChunk.Payload)
+	truncChunk.StoredBytes = len(truncChunk.Payload)
+	truncChunk.PayloadRef.Length = len(truncChunk.Payload)
+
+	// 2) bad PFOR version
+	badVer := validPFOR
+	badVer.Payload = slices.Clone(validPFOR.Payload)
+	badVer.Payload[0] = 99
+
+	// 3) zero cardinality in header
+	zeroCard := validPFOR
+	zeroCard.Payload = slices.Clone(validPFOR.Payload)
+	binary.LittleEndian.PutUint32(zeroCard.Payload[1:5], 0)
+
+	// 4) header cardinality > maxCodeCardinality
+	hugeCard := validPFOR
+	hugeCard.Payload = slices.Clone(validPFOR.Payload)
+	binary.LittleEndian.PutUint32(hugeCard.Payload[1:5], maxCodeCardinality+1)
+
+	// 5) code >= header cardinality (header card=4, max code=7)
+	codeOOB := validPFOR
+	codeOOB.Payload = slices.Clone(validPFOR.Payload)
+	binary.LittleEndian.PutUint32(codeOOB.Payload[1:5], 4)
+
+	// 6) unknown encoding
+	unknownEnc := validPFOR
+	unknownEnc.Encoding = Encoding(255)
+
+	corruptGranules := []struct {
+		name      string
+		g         EncodedGranule
+		errSubstr string
+	}{
+		{"truncated_header", truncHdr, "truncated header"},
+		{"truncated_chunk", truncChunk, "truncated payload"},
+		{"bad_version", badVer, "invalid version"},
+		{"zero_cardinality", zeroCard, "invalid cardinality"},
+		{"huge_cardinality", hugeCard, "invalid cardinality"},
+		{"code_oob_header", codeOOB, "outside cardinality"},
+		{"unknown_encoding", unknownEnc, ""},
+	}
+
+	allSel, err := NewAllRowSelection(len(codes))
+	if err != nil {
+		t.Fatalf("NewAllRowSelection: %v", err)
+	}
+	rleFilterMatch := buildInt64GranuleForTest(t, EncodingInt64RLE, CompressionNone, []int64{5, 5, 5, 5, 5, 5, 5, 5})
+	rleFilterNoMatch := buildInt64GranuleForTest(t, EncodingInt64RLE, CompressionNone, []int64{1, 1, 1, 1, 9, 9, 9, 9})
+	rawFilterMatch := buildInt64GranuleForTest(t, EncodingRawInt64, CompressionNone, []int64{5, 5, 5, 5, 5, 5, 5, 5})
+	tsGranule := buildInt64GranuleForTest(t, EncodingRawInt64, CompressionNone, []int64{10, 20, 30, 40, 50, 60, 70, 80})
+
+	var gr GranuleReader
+	var scratch Uint32CodeSelectionScratch
+	var arena AggregateArena
+
+	for _, tc := range corruptGranules {
+		t.Run(tc.name, func(t *testing.T) {
+			checkErr := func(op string, err error) {
+				t.Helper()
+				if err == nil {
+					t.Fatalf("%s succeeded on corrupt granule", op)
+				}
+				if tc.errSubstr != "" && !strings.Contains(err.Error(), tc.errSubstr) {
+					t.Fatalf("%s error=%q does not contain %q", op, err.Error(), tc.errSubstr)
+				}
+			}
+			_, err := gr.CountUint32Codes(tc.g, nil)
+			checkErr("CountUint32Codes", err)
+			_, err = gr.DecodeInt64At(tc.g, 0)
+			checkErr("DecodeInt64At", err)
+			_, err = gr.CountUint32Code(tc.g, allSel, 1)
+			checkErr("CountUint32Code", err)
+			_, err = gr.CountUint32CodesIn(tc.g, allSel, []uint32{1, 2}, &scratch)
+			checkErr("CountUint32CodesIn", err)
+			_, err = gr.SelectUint32Code(tc.g, allSel, 1, &scratch)
+			checkErr("SelectUint32Code", err)
+			_, err = gr.SelectUint32CodesIn(tc.g, allSel, []uint32{1, 2}, &scratch)
+			checkErr("SelectUint32CodesIn", err)
+			_, err = arena.GroupedCountCodes([]EncodedGranule{tc.g}, 16)
+			checkErr("GroupedCountCodes(card=16)", err)
+			if _, err := arena.GroupedCountCodes([]EncodedGranule{tc.g}, 0); err == nil {
+				t.Fatal("GroupedCountCodes(card=0) succeeded on corrupt granule")
+			}
+			_, err = arena.GroupedCountCodesSelected([]EncodedGranule{tc.g}, []RowSelection{allSel}, 16)
+			checkErr("GroupedCountCodesSelected", err)
+			_, err = arena.ExactDistinctCodes([]EncodedGranule{tc.g}, 16)
+			checkErr("ExactDistinctCodes", err)
+			_, err = arena.ExactDistinctCodesSelected([]EncodedGranule{tc.g}, []RowSelection{allSel}, 16)
+			checkErr("ExactDistinctCodesSelected", err)
+			_, _, err = arena.FilteredGroupedCountCodes([]EncodedGranule{tc.g}, []EncodedGranule{rawFilterMatch}, Int64RangePredicate{Low: 4, High: 6}, 16)
+			checkErr("FilteredGroupedCountCodes(raw)", err)
+			_, _, err = arena.FilteredGroupedCountCodes([]EncodedGranule{tc.g}, []EncodedGranule{rleFilterMatch}, Int64RangePredicate{Low: 4, High: 6}, 16)
+			checkErr("FilteredGroupedCountCodes(rle match)", err)
+			// Corrupt PFOR payload (header, missing chunk, or OOB code) must fail closed even when RLE filter matches 0 rows.
+			_, _, err = arena.FilteredGroupedCountCodes([]EncodedGranule{tc.g}, []EncodedGranule{rleFilterNoMatch}, Int64RangePredicate{Low: 4, High: 6}, 16)
+			checkErr("FilteredGroupedCountCodes(rle 0-match)", err)
+			_, err = arena.TimeBucketedCountCodes([]EncodedGranule{tc.g}, []EncodedGranule{tsGranule}, 10, 16)
+			checkErr("TimeBucketedCountCodes", err)
+		})
+	}
+
+	// Constant PFOR granule with HasMinMax metadata + truncated/corrupt payload must fail closed in DecodeInt64At.
+	t.Run("constant_pfor_corrupt_decode_int64_at", func(t *testing.T) {
+		constPFOR := buildCodeGranuleForTest(t, EncodingUint32PFOR, CompressionNone, []uint32{7, 7, 7, 7, 7, 7, 7, 7}, 16)
+		if !constPFOR.HasMinMax || constPFOR.Min != 7 || constPFOR.Max != 7 {
+			t.Fatalf("expected constant HasMinMax metadata on PFOR granule, got %+v", constPFOR)
+		}
+		got, err := gr.DecodeInt64At(constPFOR, 3)
+		if err != nil || got != 7 {
+			t.Fatalf("DecodeInt64At(valid constant PFOR)=(%d, %v) want (7, nil)", got, err)
+		}
+		corruptConst := constPFOR
+		corruptConst.Payload = slices.Clone(constPFOR.Payload[:uint32PFORHeaderBytes])
+		corruptConst.RawBytes = len(corruptConst.Payload)
+		corruptConst.StoredBytes = len(corruptConst.Payload)
+		corruptConst.PayloadRef.Length = len(corruptConst.Payload)
+		if _, err := gr.DecodeInt64At(corruptConst, 0); err == nil {
+			t.Fatal("DecodeInt64At succeeded on constant PFOR granule with truncated chunk payload")
+		}
+		badCardConst := constPFOR
+		badCardConst.Payload = slices.Clone(constPFOR.Payload)
+		binary.LittleEndian.PutUint32(badCardConst.Payload[1:5], 4) // card=4 < code 7
+		if _, err := gr.DecodeInt64At(badCardConst, 0); err == nil {
+			t.Fatal("DecodeInt64At succeeded on constant PFOR granule with code >= header cardinality")
+		}
+	})
+
+	// Valid PFOR granule with caller-supplied cardinality too small (card=4 < code 7):
+	// also verify RLE filter path returns identical partial diagnostics as raw filter on per-row error.
+	t.Run("code_ge_caller_cardinality", func(t *testing.T) {
+		if _, err := arena.GroupedCountCodes([]EncodedGranule{validPFOR}, 4); err == nil {
+			t.Fatal("GroupedCountCodes(card=4) succeeded when code >= 4")
+		}
+		if _, err := arena.GroupedCountCodesSelected([]EncodedGranule{validPFOR}, []RowSelection{allSel}, 4); err == nil {
+			t.Fatal("GroupedCountCodesSelected(card=4) succeeded when code >= 4")
+		}
+		if _, err := arena.ExactDistinctCodes([]EncodedGranule{validPFOR}, 4); err == nil {
+			t.Fatal("ExactDistinctCodes(card=4) succeeded when code >= 4")
+		}
+		if _, err := arena.ExactDistinctCodesSelected([]EncodedGranule{validPFOR}, []RowSelection{allSel}, 4); err == nil {
+			t.Fatal("ExactDistinctCodesSelected(card=4) succeeded when code >= 4")
+		}
+		_, rawDiag, rawErr := arena.FilteredGroupedCountCodes([]EncodedGranule{validPFOR}, []EncodedGranule{rawFilterMatch}, Int64RangePredicate{Low: 4, High: 6}, 4)
+		if rawErr == nil {
+			t.Fatal("FilteredGroupedCountCodes(raw, card=4) succeeded when code >= 4")
+		}
+		_, rleDiag, rleErr := arena.FilteredGroupedCountCodes([]EncodedGranule{validPFOR}, []EncodedGranule{rleFilterMatch}, Int64RangePredicate{Low: 4, High: 6}, 4)
+		if rleErr == nil {
+			t.Fatal("FilteredGroupedCountCodes(rle, card=4) succeeded when code >= 4")
+		}
+		if rleDiag != rawDiag {
+			t.Fatalf("FilteredGroupedCountCodes partial diagnostics on error: rle=%+v want raw=%+v", rleDiag, rawDiag)
+		}
+		if _, err := arena.TimeBucketedCountCodes([]EncodedGranule{validPFOR}, []EncodedGranule{tsGranule}, 10, 4); err == nil {
+			t.Fatal("TimeBucketedCountCodes(card=4) succeeded when code >= 4")
+		}
+	})
+}
+
+func BenchmarkFilteredGroupedCount_RLEFilter(b *testing.B) {
+	const (
+		granules = 16
+		rowsPerG = 8192
+		card     = 1024
+	)
+	filterVals := make([]int64, rowsPerG)
+	for i := 0; i < rowsPerG; i++ {
+		// Long runs (~512 rows each) with ~12.5% selectivity for [10, 10].
+		switch (i / 512) % 8 {
+		case 3:
+			filterVals[i] = 10
+		default:
+			filterVals[i] = int64((i / 512) % 8)
+		}
+	}
+	codes := makeSkewedDictCodes(rowsPerG, card, 2026)
+
+	buildSlice := func(enc Encoding, buildFn func(*GranuleBuilder) (EncodedGranule, error)) []EncodedGranule {
+		gb := NewGranuleBuilder(Config{Encoding: enc, Compression: CompressionNone})
+		g, err := buildFn(gb)
+		if err != nil {
+			b.Fatal(err)
+		}
+		g.Payload = slices.Clone(g.Payload)
+		out := make([]EncodedGranule, granules)
+		for i := range out {
+			out[i] = g
+		}
+		return out
+	}
+
+	rawFilters := buildSlice(EncodingRawInt64, func(gb *GranuleBuilder) (EncodedGranule, error) { return gb.BuildInt64(filterVals) })
+	rleFilters := buildSlice(EncodingInt64RLE, func(gb *GranuleBuilder) (EncodedGranule, error) { return gb.BuildInt64(filterVals) })
+	lowCodes := buildSlice(EncodingLowCardinalityUint32, func(gb *GranuleBuilder) (EncodedGranule, error) { return gb.BuildUint32Codes(codes, card) })
+	pforCodes := buildSlice(EncodingUint32PFOR, func(gb *GranuleBuilder) (EncodedGranule, error) { return gb.BuildUint32Codes(codes, card) })
+
+	pred := Int64RangePredicate{Low: 10, High: 10}
+	totalRows := int64(granules * rowsPerG)
+
+	cases := []struct {
+		name    string
+		codes   []EncodedGranule
+		filters []EncodedGranule
+	}{
+		{"FullDecodeBaseline_LowCard", lowCodes, rawFilters},
+		{"RLEPushdown_LowCard", lowCodes, rleFilters},
+		{"FullDecodeBaseline_PFOR", pforCodes, rawFilters},
+		{"RLEPushdown_PFOR", pforCodes, rleFilters},
+	}
+
+	for _, tc := range cases {
+		b.Run(tc.name, func(b *testing.B) {
+			var arena AggregateArena
+			// Warm arena scratch
+			if _, _, err := arena.FilteredGroupedCountCodes(tc.codes, tc.filters, pred, card); err != nil {
+				b.Fatal(err)
+			}
+			b.SetBytes(totalRows)
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				if _, _, err := arena.FilteredGroupedCountCodes(tc.codes, tc.filters, pred, card); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}

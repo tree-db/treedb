@@ -1,6 +1,7 @@
 package typedcolumn
 
 import (
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"math/bits"
@@ -15,6 +16,7 @@ type AggregateArena struct {
 	counts       []uint64
 	bucketCounts []uint64
 	codeBits     []uint64
+	filterMask   []byte
 	seenInt64    map[int64]struct{}
 }
 
@@ -22,6 +24,7 @@ func (a *AggregateArena) Reset() {
 	a.counts = a.counts[:0]
 	a.bucketCounts = a.bucketCounts[:0]
 	a.codeBits = a.codeBits[:0]
+	a.filterMask = a.filterMask[:0]
 	clear(a.seenInt64)
 }
 
@@ -63,12 +66,25 @@ func (a *AggregateArena) GroupedCountCodesSelected(granules []EncodedGranule, se
 	}
 	clear(counts)
 	for i, g := range granules {
-		header, err := a.reader.uint32CodesHeader(g)
-		if err != nil {
-			return nil, err
-		}
-		if err := addUint32CodeCountsSelection(header, selections[i], counts); err != nil {
-			return nil, err
+		switch g.Encoding {
+		case EncodingLowCardinalityUint32:
+			header, err := a.reader.uint32CodesHeader(g)
+			if err != nil {
+				return nil, err
+			}
+			if err := addUint32CodeCountsSelection(header, selections[i], counts); err != nil {
+				return nil, err
+			}
+		case EncodingUint32PFOR:
+			codes, headerCardinality, err := a.reader.decodeUint32PFORCodes(g)
+			if err != nil {
+				return nil, err
+			}
+			if err := addUint32SliceCodeCountsSelection(codes, headerCardinality, selections[i], counts); err != nil {
+				return nil, err
+			}
+		default:
+			return nil, fmt.Errorf("typedcolumn: unsupported code encoding %s", g.Encoding)
 		}
 	}
 	a.counts = counts
@@ -101,6 +117,26 @@ func (a *AggregateArena) FilteredGroupedCountCodes(codeGranules []EncodedGranule
 			diagnostics.SkippedByMinMax++
 			continue
 		}
+		if filterGranule.Encoding == EncodingInt64RLE {
+			filterRaw, err := a.reader.decompressPayload(filterGranule)
+			if err != nil {
+				return nil, diagnostics, err
+			}
+			mask, matchCount, err := filterRangeInt64RLE(a.filterMask[:0], filterRaw, filterGranule.Rows, filter.Low, filter.High)
+			if err != nil {
+				return nil, diagnostics, err
+			}
+			a.filterMask = mask
+			matched, decoded, err := a.accumulateMaskedCodeCounts(codeGranule, mask, matchCount, counts)
+			if decoded {
+				diagnostics.Decoded++
+			}
+			diagnostics.Matched += matched
+			if err != nil {
+				return nil, diagnostics, err
+			}
+			continue
+		}
 		filterValues, err := a.reader.DecodeInt64(filterGranule)
 		if err != nil {
 			return nil, diagnostics, err
@@ -108,28 +144,47 @@ func (a *AggregateArena) FilteredGroupedCountCodes(codeGranules []EncodedGranule
 		if len(filterValues) != codeGranule.Rows {
 			return nil, diagnostics, errors.New("typedcolumn: filter/code row mismatch")
 		}
-		if codeGranule.Encoding != EncodingLowCardinalityUint32 {
+		switch codeGranule.Encoding {
+		case EncodingLowCardinalityUint32:
+			codeRaw, err := a.reader.decompressPayload(codeGranule)
+			if err != nil {
+				return nil, diagnostics, err
+			}
+			header, err := parseUint32CodesHeader(codeRaw, codeGranule.Rows)
+			if err != nil {
+				return nil, diagnostics, err
+			}
+			diagnostics.Decoded++
+			for row, value := range filterValues {
+				if value < filter.Low || value > filter.High {
+					continue
+				}
+				code := readUint32Code(header.data, header.width, row)
+				if code >= header.cardinality || int(code) >= len(counts) {
+					return nil, diagnostics, fmt.Errorf("typedcolumn: code %d outside counts", code)
+				}
+				counts[code]++
+				diagnostics.Matched++
+			}
+		case EncodingUint32PFOR:
+			codes, headerCardinality, err := a.reader.decodeUint32PFORCodes(codeGranule)
+			if err != nil {
+				return nil, diagnostics, err
+			}
+			diagnostics.Decoded++
+			for row, value := range filterValues {
+				if value < filter.Low || value > filter.High {
+					continue
+				}
+				code := codes[row]
+				if code >= headerCardinality || int(code) >= len(counts) {
+					return nil, diagnostics, fmt.Errorf("typedcolumn: code %d outside counts", code)
+				}
+				counts[code]++
+				diagnostics.Matched++
+			}
+		default:
 			return nil, diagnostics, fmt.Errorf("typedcolumn: unsupported code encoding %s", codeGranule.Encoding)
-		}
-		codeRaw, err := a.reader.decompressPayload(codeGranule)
-		if err != nil {
-			return nil, diagnostics, err
-		}
-		header, err := parseUint32CodesHeader(codeRaw, codeGranule.Rows)
-		if err != nil {
-			return nil, diagnostics, err
-		}
-		diagnostics.Decoded++
-		for row, value := range filterValues {
-			if value < filter.Low || value > filter.High {
-				continue
-			}
-			code := readUint32Code(header.data, header.width, row)
-			if code >= header.cardinality || int(code) >= len(counts) {
-				return nil, diagnostics, fmt.Errorf("typedcolumn: code %d outside counts", code)
-			}
-			counts[code]++
-			diagnostics.Matched++
 		}
 	}
 	a.counts = counts
@@ -223,12 +278,25 @@ func (a *AggregateArena) ExactDistinctCodesSelected(granules []EncodedGranule, s
 	}
 	clear(a.codeBits)
 	for i, g := range granules {
-		header, err := a.reader.uint32CodesHeader(g)
-		if err != nil {
-			return 0, err
-		}
-		if err := markUint32DistinctCodesSelection(header, selections[i], cardinality, a.codeBits); err != nil {
-			return 0, err
+		switch g.Encoding {
+		case EncodingLowCardinalityUint32:
+			header, err := a.reader.uint32CodesHeader(g)
+			if err != nil {
+				return 0, err
+			}
+			if err := markUint32DistinctCodesSelection(header, selections[i], cardinality, a.codeBits); err != nil {
+				return 0, err
+			}
+		case EncodingUint32PFOR:
+			codes, headerCardinality, err := a.reader.decodeUint32PFORCodes(g)
+			if err != nil {
+				return 0, err
+			}
+			if err := markUint32SliceDistinctCodesSelection(codes, headerCardinality, selections[i], cardinality, a.codeBits); err != nil {
+				return 0, err
+			}
+		default:
+			return 0, fmt.Errorf("typedcolumn: unsupported code encoding %s", g.Encoding)
 		}
 	}
 	distinct := 0
@@ -316,35 +384,61 @@ func (a *AggregateArena) TimeBucketedCountCodes(codeGranules []EncodedGranule, t
 		if err != nil {
 			return TimeBucketedCounts{}, err
 		}
-		if codeGranule.Encoding != EncodingLowCardinalityUint32 {
-			return TimeBucketedCounts{}, fmt.Errorf("typedcolumn: unsupported code encoding %s", codeGranule.Encoding)
-		}
-		codeRaw, err := a.reader.decompressPayload(codeGranule)
-		if err != nil {
-			return TimeBucketedCounts{}, err
-		}
-		header, err := parseUint32CodesHeader(codeRaw, codeGranule.Rows)
-		if err != nil {
-			return TimeBucketedCounts{}, err
-		}
-		if len(times) != codeGranule.Rows {
-			return TimeBucketedCounts{}, errors.New("typedcolumn: time/code row mismatch")
-		}
-		for row, timestamp := range times {
-			code := readUint32Code(header.data, header.width, row)
-			if code >= header.cardinality || code >= cardinality {
-				return TimeBucketedCounts{}, fmt.Errorf("typedcolumn: code %d outside cardinality %d", code, cardinality)
-			}
-			bucketIndex64 := floorDiv(timestamp, bucketWidth) - minBucket
-			if bucketIndex64 < 0 || bucketIndex64 >= int64(buckets) {
-				return TimeBucketedCounts{}, fmt.Errorf("typedcolumn: timestamp %d outside bucket range [%d,%d]", timestamp, minBucket, maxBucket)
-			}
-			bucketIndex := int(bucketIndex64)
-			cell, err := bucketCellIndex(bucketIndex, buckets, code, cardinality, len(a.bucketCounts))
+		switch codeGranule.Encoding {
+		case EncodingLowCardinalityUint32:
+			codeRaw, err := a.reader.decompressPayload(codeGranule)
 			if err != nil {
 				return TimeBucketedCounts{}, err
 			}
-			a.bucketCounts[cell]++
+			header, err := parseUint32CodesHeader(codeRaw, codeGranule.Rows)
+			if err != nil {
+				return TimeBucketedCounts{}, err
+			}
+			if len(times) != codeGranule.Rows {
+				return TimeBucketedCounts{}, errors.New("typedcolumn: time/code row mismatch")
+			}
+			for row, timestamp := range times {
+				code := readUint32Code(header.data, header.width, row)
+				if code >= header.cardinality || code >= cardinality {
+					return TimeBucketedCounts{}, fmt.Errorf("typedcolumn: code %d outside cardinality %d", code, cardinality)
+				}
+				bucketIndex64 := floorDiv(timestamp, bucketWidth) - minBucket
+				if bucketIndex64 < 0 || bucketIndex64 >= int64(buckets) {
+					return TimeBucketedCounts{}, fmt.Errorf("typedcolumn: timestamp %d outside bucket range [%d,%d]", timestamp, minBucket, maxBucket)
+				}
+				bucketIndex := int(bucketIndex64)
+				cell, err := bucketCellIndex(bucketIndex, buckets, code, cardinality, len(a.bucketCounts))
+				if err != nil {
+					return TimeBucketedCounts{}, err
+				}
+				a.bucketCounts[cell]++
+			}
+		case EncodingUint32PFOR:
+			codes, headerCardinality, err := a.reader.decodeUint32PFORCodes(codeGranule)
+			if err != nil {
+				return TimeBucketedCounts{}, err
+			}
+			if len(times) != codeGranule.Rows {
+				return TimeBucketedCounts{}, errors.New("typedcolumn: time/code row mismatch")
+			}
+			for row, timestamp := range times {
+				code := codes[row]
+				if code >= headerCardinality || code >= cardinality {
+					return TimeBucketedCounts{}, fmt.Errorf("typedcolumn: code %d outside cardinality %d", code, cardinality)
+				}
+				bucketIndex64 := floorDiv(timestamp, bucketWidth) - minBucket
+				if bucketIndex64 < 0 || bucketIndex64 >= int64(buckets) {
+					return TimeBucketedCounts{}, fmt.Errorf("typedcolumn: timestamp %d outside bucket range [%d,%d]", timestamp, minBucket, maxBucket)
+				}
+				bucketIndex := int(bucketIndex64)
+				cell, err := bucketCellIndex(bucketIndex, buckets, code, cardinality, len(a.bucketCounts))
+				if err != nil {
+					return TimeBucketedCounts{}, err
+				}
+				a.bucketCounts[cell]++
+			}
+		default:
+			return TimeBucketedCounts{}, fmt.Errorf("typedcolumn: unsupported code encoding %s", codeGranule.Encoding)
 		}
 	}
 	return TimeBucketedCounts{
@@ -491,27 +585,283 @@ func (a *AggregateArena) prepareCounts(granules []EncodedGranule, cardinality ui
 }
 
 func (a *AggregateArena) forEachCode(g EncodedGranule, fn func(uint32) error) error {
-	if g.Encoding != EncodingLowCardinalityUint32 {
-		return fmt.Errorf("typedcolumn: unsupported code encoding %s", g.Encoding)
-	}
-	raw, err := a.reader.decompressPayload(g)
-	if err != nil {
-		return err
-	}
-	header, err := parseUint32CodesHeader(raw, g.Rows)
-	if err != nil {
-		return err
-	}
-	for row := 0; row < g.Rows; row++ {
-		code := readUint32Code(header.data, header.width, row)
-		if code >= header.cardinality {
-			return fmt.Errorf("typedcolumn: code %d outside cardinality %d", code, header.cardinality)
-		}
-		if err := fn(code); err != nil {
+	switch g.Encoding {
+	case EncodingLowCardinalityUint32:
+		raw, err := a.reader.decompressPayload(g)
+		if err != nil {
 			return err
 		}
+		header, err := parseUint32CodesHeader(raw, g.Rows)
+		if err != nil {
+			return err
+		}
+		for row := 0; row < g.Rows; row++ {
+			code := readUint32Code(header.data, header.width, row)
+			if code >= header.cardinality {
+				return fmt.Errorf("typedcolumn: code %d outside cardinality %d", code, header.cardinality)
+			}
+			if err := fn(code); err != nil {
+				return err
+			}
+		}
+		return nil
+	case EncodingUint32PFOR:
+		codes, headerCardinality, err := a.reader.decodeUint32PFORCodes(g)
+		if err != nil {
+			return err
+		}
+		for _, code := range codes {
+			if code >= headerCardinality {
+				return fmt.Errorf("typedcolumn: code %d outside cardinality %d", code, headerCardinality)
+			}
+			if err := fn(code); err != nil {
+				return err
+			}
+		}
+		return nil
+	default:
+		return fmt.Errorf("typedcolumn: unsupported code encoding %s", g.Encoding)
 	}
-	return nil
+}
+
+func parseUint32PFORCardinality(raw []byte, rows int) (uint32, error) {
+	if err := validateGranuleDecodeRows(rows); err != nil {
+		return 0, err
+	}
+	if len(raw) < uint32PFORHeaderBytes {
+		return 0, errUint32PFORTruncatedHeader()
+	}
+	if raw[0] != uint32PFORVersion {
+		return 0, errUint32PFORInvalidVersion(raw[0])
+	}
+	cardinality := binary.LittleEndian.Uint32(raw[1:5])
+	if cardinality == 0 || cardinality > maxCodeCardinality {
+		return 0, errUint32PFORInvalidCardinality(cardinality)
+	}
+	return cardinality, nil
+}
+
+func (a *AggregateArena) accumulateMaskedCodeCounts(codeGranule EncodedGranule, mask []byte, matchCount int, counts []uint64) (int, bool, error) {
+	switch codeGranule.Encoding {
+	case EncodingLowCardinalityUint32:
+		codeRaw, err := a.reader.decompressPayload(codeGranule)
+		if err != nil {
+			return 0, false, err
+		}
+		header, err := parseUint32CodesHeader(codeRaw, codeGranule.Rows)
+		if err != nil {
+			return 0, false, err
+		}
+		if matchCount == 0 {
+			return 0, true, nil
+		}
+		matched := 0
+		byteIdx := 0
+		for ; byteIdx+8 <= len(mask); byteIdx += 8 {
+			word := binary.LittleEndian.Uint64(mask[byteIdx : byteIdx+8])
+			baseRow := byteIdx * 8
+			for word != 0 {
+				bit := bits.TrailingZeros64(word)
+				row := baseRow + bit
+				code := readUint32Code(header.data, header.width, row)
+				if code >= header.cardinality || int(code) >= len(counts) {
+					return matched, true, fmt.Errorf("typedcolumn: code %d outside counts", code)
+				}
+				counts[code]++
+				matched++
+				word &= word - 1
+			}
+		}
+		if byteIdx < len(mask) {
+			var word uint64
+			for j := byteIdx; j < len(mask); j++ {
+				word |= uint64(mask[j]) << uint((j-byteIdx)*8)
+			}
+			baseRow := byteIdx * 8
+			for word != 0 {
+				bit := bits.TrailingZeros64(word)
+				row := baseRow + bit
+				if row >= codeGranule.Rows {
+					break
+				}
+				code := readUint32Code(header.data, header.width, row)
+				if code >= header.cardinality || int(code) >= len(counts) {
+					return matched, true, fmt.Errorf("typedcolumn: code %d outside counts", code)
+				}
+				counts[code]++
+				matched++
+				word &= word - 1
+			}
+		}
+		return matched, true, nil
+	case EncodingUint32PFOR:
+		codes, headerCardinality, err := a.reader.decodeUint32PFORCodes(codeGranule)
+		if err != nil {
+			return 0, false, err
+		}
+		if matchCount == 0 {
+			return 0, true, nil
+		}
+		matched := 0
+		byteIdx := 0
+		for ; byteIdx+8 <= len(mask); byteIdx += 8 {
+			word := binary.LittleEndian.Uint64(mask[byteIdx : byteIdx+8])
+			baseRow := byteIdx * 8
+			for word != 0 {
+				bit := bits.TrailingZeros64(word)
+				row := baseRow + bit
+				code := codes[row]
+				if code >= headerCardinality || int(code) >= len(counts) {
+					return matched, true, fmt.Errorf("typedcolumn: code %d outside counts", code)
+				}
+				counts[code]++
+				matched++
+				word &= word - 1
+			}
+		}
+		if byteIdx < len(mask) {
+			var word uint64
+			for j := byteIdx; j < len(mask); j++ {
+				word |= uint64(mask[j]) << uint((j-byteIdx)*8)
+			}
+			baseRow := byteIdx * 8
+			for word != 0 {
+				bit := bits.TrailingZeros64(word)
+				row := baseRow + bit
+				if row >= codeGranule.Rows {
+					break
+				}
+				code := codes[row]
+				if code >= headerCardinality || int(code) >= len(counts) {
+					return matched, true, fmt.Errorf("typedcolumn: code %d outside counts", code)
+				}
+				counts[code]++
+				matched++
+				word &= word - 1
+			}
+		}
+		return matched, true, nil
+	default:
+		return 0, false, fmt.Errorf("typedcolumn: unsupported code encoding %s", codeGranule.Encoding)
+	}
+}
+
+func addUint32SliceCodeCountsSelection(codes []uint32, headerCardinality uint32, selection RowSelection, counts []uint64) error {
+	addRow := func(row int) error {
+		code := codes[row]
+		if code >= headerCardinality || int(code) >= len(counts) {
+			return fmt.Errorf("typedcolumn: code %d outside counts", code)
+		}
+		counts[code]++
+		return nil
+	}
+	addRange := func(start, end int) error {
+		for row := start; row < end; row++ {
+			if err := addRow(row); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	switch selection.Kind() {
+	case RowSelectionEmpty:
+		return nil
+	case RowSelectionAll:
+		return addRange(0, selection.Rows())
+	case RowSelectionRange:
+		start, end, _ := selection.SingleRange()
+		return addRange(start, end)
+	case RowSelectionRanges:
+		for _, r := range selection.Ranges() {
+			if err := addRange(r.Start, r.End); err != nil {
+				return err
+			}
+		}
+		return nil
+	case RowSelectionBitmap:
+		for wordIndex, word := range selection.BitmapWords() {
+			for word != 0 {
+				bit := bits.TrailingZeros64(word)
+				row := wordIndex*64 + bit
+				if row >= selection.Rows() {
+					break
+				}
+				if err := addRow(row); err != nil {
+					return err
+				}
+				word &^= uint64(1) << uint(bit)
+			}
+		}
+		return nil
+	case RowSelectionSparse:
+		for _, row := range selection.SparseRows() {
+			if err := addRow(row); err != nil {
+				return err
+			}
+		}
+		return nil
+	default:
+		return fmt.Errorf("typedcolumn: unsupported code row selection shape %s", selection.Shape().Kind)
+	}
+}
+
+func markUint32SliceDistinctCodesSelection(codes []uint32, headerCardinality uint32, selection RowSelection, cardinality uint32, out []uint64) error {
+	markRow := func(row int) error {
+		code := codes[row]
+		if code >= headerCardinality || code >= cardinality || int(code/64) >= len(out) {
+			return fmt.Errorf("typedcolumn: code %d outside cardinality %d", code, cardinality)
+		}
+		out[code/64] |= uint64(1) << uint(code%64)
+		return nil
+	}
+	markRange := func(start, end int) error {
+		for row := start; row < end; row++ {
+			if err := markRow(row); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	switch selection.Kind() {
+	case RowSelectionEmpty:
+		return nil
+	case RowSelectionAll:
+		return markRange(0, selection.Rows())
+	case RowSelectionRange:
+		start, end, _ := selection.SingleRange()
+		return markRange(start, end)
+	case RowSelectionRanges:
+		for _, r := range selection.Ranges() {
+			if err := markRange(r.Start, r.End); err != nil {
+				return err
+			}
+		}
+		return nil
+	case RowSelectionBitmap:
+		for wordIndex, word := range selection.BitmapWords() {
+			for word != 0 {
+				bit := bits.TrailingZeros64(word)
+				row := wordIndex*64 + bit
+				if row >= selection.Rows() {
+					break
+				}
+				if err := markRow(row); err != nil {
+					return err
+				}
+				word &^= uint64(1) << uint(bit)
+			}
+		}
+		return nil
+	case RowSelectionSparse:
+		for _, row := range selection.SparseRows() {
+			if err := markRow(row); err != nil {
+				return err
+			}
+		}
+		return nil
+	default:
+		return fmt.Errorf("typedcolumn: unsupported code row selection shape %s", selection.Shape().Kind)
+	}
 }
 
 func inferCodeCardinality(granules []EncodedGranule, cardinality uint32) (uint32, error) {
@@ -524,19 +874,33 @@ func inferCodeCardinality(granules []EncodedGranule, cardinality uint32) (uint32
 	maxCardinality := cardinality
 	var reader GranuleReader
 	for _, g := range granules {
-		if g.Encoding != EncodingLowCardinalityUint32 {
+		var headerCardinality uint32
+		switch g.Encoding {
+		case EncodingLowCardinalityUint32:
+			raw, err := reader.decompressPayload(g)
+			if err != nil {
+				return 0, err
+			}
+			header, err := parseUint32CodesHeader(raw, g.Rows)
+			if err != nil {
+				return 0, err
+			}
+			headerCardinality = header.cardinality
+		case EncodingUint32PFOR:
+			raw, err := reader.decompressPayload(g)
+			if err != nil {
+				return 0, err
+			}
+			card, err := parseUint32PFORCardinality(raw, g.Rows)
+			if err != nil {
+				return 0, err
+			}
+			headerCardinality = card
+		default:
 			return 0, fmt.Errorf("typedcolumn: unsupported code encoding %s", g.Encoding)
 		}
-		raw, err := reader.decompressPayload(g)
-		if err != nil {
-			return 0, err
-		}
-		header, err := parseUint32CodesHeader(raw, g.Rows)
-		if err != nil {
-			return 0, err
-		}
-		if maxCardinality == 0 || header.cardinality > maxCardinality {
-			maxCardinality = header.cardinality
+		if maxCardinality == 0 || headerCardinality > maxCardinality {
+			maxCardinality = headerCardinality
 		}
 	}
 	if maxCardinality == 0 {

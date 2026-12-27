@@ -507,8 +507,11 @@ func isBlockCacheableRowFetchColumn(part *typedColumnAdapterPart, name string, f
 	if !ok {
 		return false
 	}
+	allowNativeFloatPCO := !field.Nullable &&
+		((field.ValueType == ColumnStoreValueFloat32 && col.Definition.Type == typedcolumn.ColumnTypeFloat32) ||
+			(field.ValueType == ColumnStoreValueDouble && col.Definition.Type == typedcolumn.ColumnTypeFloat64))
 	for _, blk := range partCol.Blocks {
-		if blk.Descriptor.Encoding == typedcolumn.EncodingPCO || blk.Granule.Encoding == typedcolumn.EncodingPCO {
+		if !allowNativeFloatPCO && (blk.Descriptor.Encoding == typedcolumn.EncodingPCO || blk.Granule.Encoding == typedcolumn.EncodingPCO) {
 			return false
 		}
 		if blk.Descriptor.Encoding != partCol.Definition.Encoding || blk.Granule.Encoding != partCol.Definition.Encoding {

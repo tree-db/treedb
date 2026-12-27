@@ -425,3 +425,27 @@ func TestCapabilityUint32PFORKnownAndRespectsLexicalOrderGuard(t *testing.T) {
 		t.Fatalf("wrong physical type capability=%+v want %s", cap, ReasonEncodingPhysicalMismatch)
 	}
 }
+
+func TestCapabilityInt64RLEKnownAndSupportsNumericOps(t *testing.T) {
+	if !slices.Contains(Encodings(), typedcolumn.EncodingInt64RLE) || !IsKnownEncoding(typedcolumn.EncodingInt64RLE) {
+		t.Fatalf("EncodingInt64RLE missing from Encodings()/IsKnownEncoding")
+	}
+	desc := Descriptor{
+		Logical:  LogicalInt64,
+		Physical: typedcolumn.ColumnTypeInt64,
+		Encoding: typedcolumn.EncodingInt64RLE,
+	}
+	for _, op := range []Operation{OpEquality, OpOrderedRange, OpSum, OpMin, OpMax, OpPruneOrderedRange} {
+		if cap := CapabilityFor(desc, op); cap.Status != StatusSupported || cap.Reason != ReasonSupported {
+			t.Fatalf("op %s capability=%+v want supported", op, cap)
+		}
+	}
+	badDesc := Descriptor{
+		Logical:  LogicalString,
+		Physical: typedcolumn.ColumnTypeLowCardinalityCode,
+		Encoding: typedcolumn.EncodingInt64RLE,
+	}
+	if cap := CapabilityFor(badDesc, OpEquality); cap.Status != StatusUnsupported || cap.Reason != ReasonEncodingPhysicalMismatch {
+		t.Fatalf("wrong physical type capability=%+v want %s", cap, ReasonEncodingPhysicalMismatch)
+	}
+}

@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"testing"
 
+	"treedb.dev/internal/columnsemantics"
 	"treedb.dev/internal/typedcolumn"
 )
 
@@ -265,8 +266,19 @@ func TestAutoCodecLogicalActivation(t *testing.T) {
 		}
 	})
 
-	// 3. Row fetch round-trip verification across multiple blocks.
+	// 3. Row fetch round-trip & cacheability verification across multiple blocks.
 	t.Run("row_fetch", func(t *testing.T) {
+		for _, tc := range []struct {
+			name  string
+			field TypedStorageField
+		}{
+			{name: "dec_f32", field: fields[1]},
+			{name: "dec_f64", field: fields[2]},
+		} {
+			if !isBlockCacheableRowFetchColumn(part, tc.name, tc.field) {
+				t.Fatalf("isBlockCacheableRowFetchColumn(%q) = false, want true for native EncodingPCO float", tc.name)
+			}
+		}
 		sortedRows := []int{0, 1, 15, 16, 255, 256, 2047, 2048, 4096, 6144, totalRows - 1}
 		scanDst := make(map[string][]int64, len(projNames))
 		var scanColNames []string
@@ -446,68 +458,135 @@ func TestAutoCodecHeterogeneousInt64ImageRoundTrip(t *testing.T) {
 	fields := []TypedStorageField{
 		{Name: "mixed_i64", Path: "mixed_i64", Owner: TypedStorageOwnerColumnPart, ValueType: ColumnStoreValueInt64},
 	}
-	want := make([]int64, totalRows)
-	rows := make([]typedColumnAdapterRow, totalRows)
-	// Block 0: run-heavy (selects EncodingInt64RLE).
-	// Block 1: full-range pseudorandom int64 (selects EncodingRawInt64 or another non-RLE candidate).
-	rng := uint64(0x9e3779b97f4a7c15)
-	for i := 0; i < totalRows; i++ {
-		var v int64
-		if i < blockRows {
-			v = int64((i / 512) * 100)
-		} else {
-			rng ^= rng << 13
-			rng ^= rng >> 7
-			rng ^= rng << 17
-			v = int64(rng)
-		}
-		want[i] = v
-		rows[i] = typedColumnAdapterRow{
-			PrimaryID: int64(i),
-			Values:    map[string]columnDeclaredValue{"mixed_i64": {Type: ColumnStoreValueInt64, Present: true, Int64: v}},
-		}
-	}
-	opts := typedColumnAdapterOptions{
-		PartID:         3,
-		SchemaVersion:  1,
-		RowsPerGranule: blockRows,
-		Fields:         fields,
-		AutoCodec:      true,
-	}
-	part, err := buildTypedColumnAdapterPart(opts, rows)
-	if err != nil {
-		t.Fatalf("buildTypedColumnAdapterPart: %v", err)
-	}
-	col := part.Part.Columns["mixed_i64"]
-	if len(col.Blocks) != 2 {
-		t.Fatalf("expected 2 blocks, got %d", len(col.Blocks))
-	}
-	if col.Blocks[0].Descriptor.Encoding != typedcolumn.EncodingInt64RLE {
-		t.Fatalf("block 0 encoding=%s want %s", col.Blocks[0].Descriptor.Encoding, typedcolumn.EncodingInt64RLE)
-	}
-	if col.Blocks[1].Descriptor.Encoding == col.Blocks[0].Descriptor.Encoding {
-		t.Fatalf("expected heterogeneous block 1 encoding, got %s for both blocks", col.Blocks[1].Descriptor.Encoding)
-	}
 
-	// Round-trip through persisted image serialization + production layout validation.
-	img, err := part.buildImage()
-	if err != nil {
-		t.Fatalf("part.buildImage: %v", err)
-	}
-	decoded, err := typedColumnAdapterPartFromBytes(opts, img.Bytes)
-	if err != nil {
-		t.Fatalf("typedColumnAdapterPartFromBytes: %v", err)
-	}
-	got, err := decoded.scanColumnValues("mixed_i64")
-	if err != nil {
-		t.Fatalf("decoded.scanColumnValues: %v", err)
-	}
-	if len(got) != totalRows {
-		t.Fatalf("decoded rows=%d want %d", len(got), totalRows)
-	}
-	for i := 0; i < totalRows; i++ {
-		if got[i].Int64 != want[i] {
-			t.Fatalf("row %d mixed_i64=%d want %d", i, got[i].Int64, want[i])
+	for _, reverseOrder := range []bool{false, true} {
+		name := "rle_then_random"
+		if reverseOrder {
+			name = "random_then_rle"
 		}
+		t.Run(name, func(t *testing.T) {
+			want := make([]int64, totalRows)
+			rows := make([]typedColumnAdapterRow, totalRows)
+			rng := uint64(0x9e3779b97f4a7c15)
+			for i := 0; i < totalRows; i++ {
+				inRunBlock := i < blockRows
+				if reverseOrder {
+					inRunBlock = i >= blockRows
+				}
+				var v int64
+				if inRunBlock {
+					v = int64(((i % blockRows) / 512) * 100)
+				} else {
+					rng ^= rng << 13
+					rng ^= rng >> 7
+					rng ^= rng << 17
+					v = int64(rng)
+				}
+				want[i] = v
+				rows[i] = typedColumnAdapterRow{
+					PrimaryID: int64(i),
+					Values:    map[string]columnDeclaredValue{"mixed_i64": {Type: ColumnStoreValueInt64, Present: true, Int64: v}},
+				}
+			}
+			opts := typedColumnAdapterOptions{
+				PartID:         3,
+				SchemaVersion:  1,
+				RowsPerGranule: blockRows,
+				Fields:         fields,
+				AutoCodec:      true,
+			}
+			part, err := buildTypedColumnAdapterPart(opts, rows)
+			if err != nil {
+				t.Fatalf("buildTypedColumnAdapterPart: %v", err)
+			}
+			col := part.Part.Columns["mixed_i64"]
+			if len(col.Blocks) != 2 {
+				t.Fatalf("expected 2 blocks, got %d", len(col.Blocks))
+			}
+			rleIdx, randIdx := 0, 1
+			if reverseOrder {
+				rleIdx, randIdx = 1, 0
+			}
+			if col.Blocks[rleIdx].Descriptor.Encoding != typedcolumn.EncodingInt64RLE {
+				t.Fatalf("block %d encoding=%s want %s", rleIdx, col.Blocks[rleIdx].Descriptor.Encoding, typedcolumn.EncodingInt64RLE)
+			}
+			if col.Blocks[randIdx].Descriptor.Encoding == typedcolumn.EncodingInt64RLE {
+				t.Fatalf("expected heterogeneous block %d encoding, got %s for both blocks", randIdx, col.Blocks[randIdx].Descriptor.Encoding)
+			}
+
+			// Round-trip through persisted image serialization, layout certification,
+			// prepared aggregate validation, and scan decode.
+			img, err := part.buildImage()
+			if err != nil {
+				t.Fatalf("part.buildImage: %v", err)
+			}
+			parsedImage, err := typedcolumn.ParseColumnPartImage(img.Bytes)
+			if err != nil {
+				t.Fatalf("ParseColumnPartImage: %v", err)
+			}
+			cert, err := typedcolumn.CertifyColumnPartLayoutContractFromImage(parsedImage)
+			if err != nil {
+				t.Fatalf("CertifyColumnPartLayoutContractFromImage: %v", err)
+			}
+			certCol, ok := cert.Column("mixed_i64")
+			if !ok {
+				t.Fatalf("missing certified column mixed_i64")
+			}
+			if certCol.DirectViewCertified {
+				t.Fatalf("expected DirectViewCertified=false on heterogeneous blocks")
+			}
+			if !certCol.StreamingCertified {
+				t.Fatalf("expected StreamingCertified=true on heterogeneous int64 blocks (block0=%s block1=%s)", col.Blocks[0].Descriptor.Encoding, col.Blocks[1].Descriptor.Encoding)
+			}
+
+			decoded, err := typedColumnAdapterPartFromBytes(opts, img.Bytes)
+			if err != nil {
+				t.Fatalf("typedColumnAdapterPartFromBytes: %v", err)
+			}
+			adapterCol, ok := decoded.columnByName("mixed_i64")
+			if !ok {
+				t.Fatalf("missing adapter column mixed_i64")
+			}
+			readRange := func(offset int, length int, _ bool) ([]byte, error) {
+				if offset < 0 || length < 0 || offset+length > len(img.Bytes) {
+					return nil, fmt.Errorf("out of range read offset=%d length=%d total=%d", offset, length, len(img.Bytes))
+				}
+				return img.Bytes[offset : offset+length], nil
+			}
+			blockSelection := func(_ typedcolumn.EncodedGranule, rows int) (typedcolumn.RowSelection, bool, error) {
+				sel, err := typedcolumn.NewAllRowSelection(rows)
+				return sel, false, err
+			}
+			ref := ColumnAssetRef{Generation: 1, PartID: 3, Length: int64(len(img.Bytes))}
+			requests := []typedColumnPreparedColumnRequest{{
+				Field:     fields[0],
+				Operation: columnsemantics.OpSum,
+			}}
+			prepState, partDiag, err := typedColumnPreparePartStateFromRangesWithOptions(
+				ref, ref, totalRows, totalRows, fields, 1, requests, readRange, blockSelection, typedColumnPreparePartStateOptions{},
+			)
+			if err != nil {
+				t.Fatalf("typedColumnPreparePartStateFromRangesWithOptions: %v", err)
+			}
+			if partDiag.Fallback {
+				t.Fatalf("unexpected prepared-state fallback: %s", partDiag.FallbackReason)
+			}
+			if err := validateTypedColumnPreparedInt64AggregatePart(prepState, adapterCol); err != nil {
+				t.Fatalf("validateTypedColumnPreparedInt64AggregatePart: %v", err)
+			}
+
+			got, err := decoded.scanColumnValues("mixed_i64")
+			if err != nil {
+				t.Fatalf("decoded.scanColumnValues: %v", err)
+			}
+			if len(got) != totalRows {
+				t.Fatalf("decoded rows=%d want %d", len(got), totalRows)
+			}
+			for i := 0; i < totalRows; i++ {
+				if got[i].Int64 != want[i] {
+					t.Fatalf("row %d mixed_i64=%d want %d", i, got[i].Int64, want[i])
+				}
+			}
+		})
 	}
 }

@@ -549,6 +549,59 @@ func TestW22_SelectInDirectSessionExecutionParity(t *testing.T) {
 	}
 }
 
+func TestW22_SelectInCustomSearchPathDoesNotCacheEphemeralArena(t *testing.T) {
+	_, conn := w11_2_openTestConnector(t)
+	sess, err := conn.OpenDirectSession()
+	if err != nil {
+		t.Fatalf("OpenDirectSession: %v", err)
+	}
+	defer sess.Close()
+
+	ctx := context.Background()
+	if _, err := sess.ExecDirect(ctx, `CREATE SCHEMA w22_sp`, nil, nil); err != nil {
+		t.Fatalf("CREATE SCHEMA w22_sp: %v", err)
+	}
+	if _, err := sess.ExecDirect(ctx, `SET search_path TO w22_sp`, nil, nil); err != nil {
+		t.Fatalf("SET search_path: %v", err)
+	}
+
+	const totalRows = 300
+	w22SeedAccountsTable(t, sess, "w22_sp_accounts", totalRows)
+
+	ids := makeW22IDRange(w22AccountBaseID, 256)
+	q := buildW22SelectInQuery("w22_sp_accounts", ids, "FOR UPDATE")
+	if len(q) <= maxAutoParamSQLLen {
+		t.Fatalf("expected oversized SQL > %d bytes, got %d", maxAutoParamSQLLen, len(q))
+	}
+
+	if err := sess.BeginTx(ctx, driver.TxOptions{}); err != nil {
+		t.Fatalf("BeginTx: %v", err)
+	}
+	got := w22QueryAccountRows(t, sess, ctx, q, nil)
+	if err := sess.Commit(); err != nil {
+		t.Fatalf("Commit: %v", err)
+	}
+	if len(got) != len(ids) {
+		t.Fatalf("custom search_path SELECT IN returned %d rows, want %d", len(got), len(ids))
+	}
+
+	// Verify neither the original SelectStmt nor resolveSelect's shallow copy
+	// was stored in selectOutputTypesCacheTable, and no cached entry retains
+	// a non-nil ephemeralArena.
+	for i := range selectOutputTypesCacheTable {
+		entry := selectOutputTypesCacheTable[i].Load()
+		if entry == nil {
+			continue
+		}
+		if entry.sel != nil && entry.sel.ephemeralArena != nil {
+			t.Fatalf("selectOutputTypesCacheTable[%d] retained non-nil sel.ephemeralArena", i)
+		}
+		if entry.fromName == "w22_sp_accounts" || entry.fromName == "w22_sp.w22_sp_accounts" {
+			t.Fatalf("selectOutputTypesCacheTable[%d] retained ephemeral search_path SelectStmt (fromName=%q)", i, entry.fromName)
+		}
+	}
+}
+
 func TestW22_SelectInConcurrentRace(t *testing.T) {
 	_, conn := w11_2_openTestConnector(t)
 	ctx := context.Background()

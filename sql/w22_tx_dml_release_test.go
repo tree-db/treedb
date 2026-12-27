@@ -404,21 +404,28 @@ func TestW22_1_TxUpdateFromNonRebaseAndDeleteUsingRace(t *testing.T) {
 	}
 
 	// 2. Trigger evalMultiDMLJoinWithRCLock refresh retry via testBeforeMultiDMLRCLock
-	//    so discarded intermediate joinRes (slab + matchedIDs + retained idChunks) is exercised!
-	var hookFired atomic.Int32
+	//    with a concurrent txHolder holding the row lock on id=17 so lockIDsSorted
+	//    blocks, refreshes its RC snapshot upon txHolder.Commit(), and retries the join.
+	txHolder, err := db.BeginTx(ctx, rcOpts)
+	if err != nil {
+		t.Fatalf("begin txHolder: %v", err)
+	}
+	if _, err := txHolder.ExecContext(ctx, `UPDATE w22_nonrebase SET val = val + 1 WHERE id = 17`); err != nil {
+		_ = txHolder.Rollback()
+		t.Fatalf("holder update id=17: %v", err)
+	}
+
+	initialJoinDone := make(chan struct{})
+	var hookOnce sync.Once
 	hookFn := func() {
-		if hookFired.Add(1) != 1 {
-			return
-		}
-		// Commit a concurrent update to row 17 before tx2 acquires row locks,
-		// forcing lockTracker.lockIDsSorted to report anyRefreshed=true and retry.
-		_, _ = db.ExecContext(ctx, `UPDATE w22_nonrebase SET val = val + 1 WHERE id = 17`)
+		hookOnce.Do(func() { close(initialJoinDone) })
 	}
 	prevHook := testBeforeMultiDMLRCLock.Swap(&hookFn)
 	defer testBeforeMultiDMLRCLock.Store(prevHook)
 
 	tx2, err := db.BeginTx(ctx, rcOpts)
 	if err != nil {
+		_ = txHolder.Rollback()
 		t.Fatalf("begin tx2: %v", err)
 	}
 	// Update tag (non-int-delta) so it enters the lock-and-refresh evalMultiDMLJoinWithRCLock path directly.
@@ -431,7 +438,24 @@ func TestW22_1_TxUpdateFromNonRebaseAndDeleteUsingRace(t *testing.T) {
 		fmt.Fprintf(&updTag, "(%d, 'updated-%03d')", i, i)
 	}
 	updTag.WriteString(") AS v(id, tag) WHERE t.id = v.id")
-	if _, err := tx2.ExecContext(ctx, updTag.String()); err != nil {
+
+	updDone := make(chan error, 1)
+	go func() {
+		_, err := tx2.ExecContext(ctx, updTag.String())
+		updDone <- err
+	}()
+	select {
+	case <-initialJoinDone:
+	case err := <-updDone:
+		_ = txHolder.Rollback()
+		_ = tx2.Rollback()
+		t.Fatalf("tx2 finished before entering RC lock acquisition: %v", err)
+	}
+	if err := txHolder.Commit(); err != nil {
+		_ = tx2.Rollback()
+		t.Fatalf("commit txHolder: %v", err)
+	}
+	if err := <-updDone; err != nil {
 		_ = tx2.Rollback()
 		t.Fatalf("update tag with RC refresh retry: %v", err)
 	}
@@ -439,9 +463,6 @@ func TestW22_1_TxUpdateFromNonRebaseAndDeleteUsingRace(t *testing.T) {
 		t.Fatalf("commit tx2: %v", err)
 	}
 	testBeforeMultiDMLRCLock.Store(prevHook)
-	if hookFired.Load() == 0 {
-		t.Fatalf("expected testBeforeMultiDMLRCLock hook to fire")
-	}
 
 	var val17 int
 	var tag17 string

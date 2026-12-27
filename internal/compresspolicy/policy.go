@@ -171,6 +171,7 @@ const (
 	ZSTDLevelFastest ZSTDLevelHint = iota
 	ZSTDLevelDefault
 	ZSTDLevelBetter
+	ZSTDLevelBest
 )
 
 // String returns a human-readable name for the ZSTD level hint.
@@ -182,6 +183,8 @@ func (l ZSTDLevelHint) String() string {
 		return "default"
 	case ZSTDLevelBetter:
 		return "better"
+	case ZSTDLevelBest:
+		return "best"
 	default:
 		return fmt.Sprintf("unknown(%d)", uint8(l))
 	}
@@ -220,6 +223,8 @@ type ExplicitOverride struct {
 	BlockCodec          valuelog.BlockCodec
 	HasAutoPolicy       bool
 	AutoPolicy          AutoPolicy
+	HasBlockZSTDLevel   bool
+	BlockZSTDLevel      ZSTDLevelHint
 	AllowOuterLeafZSTD  bool
 	DisableLeafHotMinLZ bool
 	HotValueLogMinLZ    bool
@@ -535,20 +540,29 @@ func Resolve(intent Intent, obs StreamObservation) Decision {
 			Codec:   valuelog.BlockCodecNone,
 		}
 	}
+	var dec Decision
 	if intent.Goal == GoalAuto && intent.Override.HasMode && intent.Override.Mode == ModeBlock &&
 		intent.Override.HasBlockCodec &&
 		(isExplicitAutoBlockCodec(intent.Override.BlockCodec) || intent.Override.BlockCodec == valuelog.BlockCodecSnappy) {
-		return resolveLegacyOverride(intent, obs)
-	}
-	if intent.BalanceProfile != BalanceAuto && intent.BalanceProfile.Valid() {
-		intent.Goal = GoalForBalanceProfile(intent.BalanceProfile)
-	}
+		dec = resolveLegacyOverride(intent, obs)
+	} else {
+		if intent.BalanceProfile != BalanceAuto && intent.BalanceProfile.Valid() {
+			intent.Goal = GoalForBalanceProfile(intent.BalanceProfile)
+		}
 
-	if intent.Goal == GoalAuto && hasLegacyOverride(intent.Override) {
-		return resolveLegacyOverride(intent, obs)
+		if intent.Goal == GoalAuto && hasLegacyOverride(intent.Override) {
+			dec = resolveLegacyOverride(intent, obs)
+		} else {
+			dec = resolveSemanticGoal(intent, obs)
+		}
 	}
-
-	return resolveSemanticGoal(intent, obs)
+	if dec.Enabled && intent.Override.HasBlockZSTDLevel {
+		dec.ZSTDLevel = intent.Override.BlockZSTDLevel
+		if dec.ShouldUpgradeAtGen1 {
+			dec.UpgradeZSTDLevel = intent.Override.BlockZSTDLevel
+		}
+	}
+	return dec
 }
 
 func resolveLegacyOverride(intent Intent, obs StreamObservation) Decision {

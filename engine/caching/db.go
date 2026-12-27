@@ -10405,6 +10405,9 @@ type Options struct {
 	// using backenddb.ValueLogBlockCodec values (0=auto/unset -> snappy fallback,
 	// 1=snappy, 2=lz4, 3=zstd, 4=minlz).
 	ValueLogBlockCodec uint8
+	// ValueLogBlockZSTDLevel optionally overrides the ZSTD encoder level for
+	// ValueLogBlockZSTD frames (0=auto/policy default).
+	ValueLogBlockZSTDLevel zstd.EncoderLevel
 	// ValueLogAllowOuterLeafZSTD opts live outer-leaf (leaf_vlog) writes into
 	// ZSTD / Dict-ZSTD when ValueLogBlockCodec is ZSTD.
 	ValueLogAllowOuterLeafZSTD bool
@@ -11007,6 +11010,7 @@ type DB struct {
 	valueLogPolicyConfig                 *backenddb.CompressionPolicyConfig
 	valueLogCompressionMode              uint8
 	valueLogBlockCodec                   valuelog.BlockCodec
+	valueLogBlockZSTDLevel               zstd.EncoderLevel
 	valueLogBlockTargetBytes             int
 	valueLogIncompressibleHold           uint64
 	valueLogIncompressibleProbe          uint64
@@ -15825,6 +15829,7 @@ func Open(dir string, backend BackendDB, opts Options) (*DB, error) {
 		valueLogPolicyConfig:                       valueLogPolicyConfig,
 		valueLogCompressionMode:                    uint8(valueLogCompressionMode),
 		valueLogBlockCodec:                         valueLogBlockCodec,
+		valueLogBlockZSTDLevel:                     opts.ValueLogBlockZSTDLevel,
 		valueLogAllowOuterLeafZSTD:                 valueLogAllowOuterLeafZSTD,
 		valueLogLeafHotMinLZDisabled:               !valueLogHotLeafBlockCodecMinLZ,
 		valueLogAsyncWritebackDisabled:             !envBoolDefaultTrue(envVlogAsyncWriteback),
@@ -18816,6 +18821,7 @@ func (db *DB) vlogDictPrepareLoop(l *lane) {
 			preparer.SetDictCodec(valuelog.BlockCodecNone)
 		}
 		preparer.SetBlockCompression(task.blockCodec, task.blockCompression)
+		preparer.SetBlockZSTDLevel(db.valueLogBlockZSTDLevel)
 		preparer.SetEmitLeafValuePtrSummary(task.emitLeafValuePtrSummary)
 		preparer.SetKeepPolicy(task.ioNsPerStored, task.encodeNsPerRaw, task.safetyMargin)
 		if task.measureEncode {
@@ -20347,6 +20353,7 @@ func (db *DB) prepareAppendFrameOne(
 	preparer := getVlogFramePreparer()
 	preparer.SetDictFrameEncoderOptions(db.valueLogDictFrameEncodeLevel, db.valueLogDictFrameEnableEntropy)
 	preparer.SetBlockCompression(blockCodec, true)
+	preparer.SetBlockZSTDLevel(db.valueLogBlockZSTDLevel)
 	preparer.SetEmitLeafValuePtrSummary(true)
 	preparer.SetKeepPolicy(ioNsPerStoredByte, encodeNsPerRawByte, safetyMargin)
 	preparer.SetEncodeSampleStride(0)
@@ -20585,6 +20592,7 @@ func (db *DB) prepareAppendFramesWithOptions(
 			preparer.SetDictCodec(valuelog.BlockCodecNone)
 		}
 		preparer.SetBlockCompression(blockCodec, blockCompression)
+		preparer.SetBlockZSTDLevel(db.valueLogBlockZSTDLevel)
 		preparer.SetEmitLeafValuePtrSummary(leafLogAppend)
 		preparer.SetKeepPolicy(ioNsPerStoredByte, encodeNsPerRawByte, safetyMargin)
 		preparer.SetEncodeSampleStride(0)
@@ -36011,6 +36019,9 @@ func (db *DB) setVlogWriterMode(l *lane, w valueWriter, mode vlogCompressionWrit
 		return
 	}
 	setter.SetBlockCompression(codec, mode == vlogWriteBlock)
+	if zstdSetter, ok := any(w).(blockZSTDLevelSetter); ok {
+		zstdSetter.SetBlockZSTDLevel(db.valueLogBlockZSTDLevel)
+	}
 	if dcSetter, ok := any(w).(dictCodecSetter); ok {
 		if mode == vlogWriteDictLZ4 {
 			dcSetter.SetDictCodec(valuelog.BlockCodecLZ4)

@@ -162,7 +162,7 @@ func PromotionTarget(intent Intent) (enabled bool, codec valuelog.BlockCodec, le
 		level = dec.UpgradeZSTDLevel
 	}
 
-	if IsZSTDCodec(codec) && intent.Goal == GoalAuto {
+	if IsZSTDCodec(codec) && intent.Goal == GoalAuto && !intent.Override.HasBlockZSTDLevel {
 		switch intent.Tier {
 		case TierGen1WarmRewrite, TierGen1ColumnL1:
 			if level < ZSTDLevelDefault {

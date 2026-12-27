@@ -107,8 +107,8 @@ func TestBlockZSTDLevel_RoundTripAndParity(t *testing.T) {
 	if got := normalizeBlockZSTDLevel(zstd.EncoderLevel(99)); got != zstd.SpeedFastest {
 		t.Fatalf("normalizeBlockZSTDLevel(99)=%v want SpeedFastest", got)
 	}
-	if got := normalizeBlockZSTDLevel(zstd.SpeedBestCompression); got != zstd.SpeedFastest {
-		t.Fatalf("normalizeBlockZSTDLevel(SpeedBestCompression)=%v want SpeedFastest", got)
+	if got := normalizeBlockZSTDLevel(zstd.SpeedBestCompression); got != zstd.SpeedBestCompression {
+		t.Fatalf("normalizeBlockZSTDLevel(SpeedBestCompression)=%v want SpeedBestCompression", got)
 	}
 
 	levels := []struct {
@@ -119,6 +119,7 @@ func TestBlockZSTDLevel_RoundTripAndParity(t *testing.T) {
 		{name: "SpeedFastest", level: zstd.SpeedFastest},
 		{name: "SpeedDefault", level: zstd.SpeedDefault},
 		{name: "SpeedBetterCompression", level: zstd.SpeedBetterCompression},
+		{name: "SpeedBestCompression", level: zstd.SpeedBestCompression},
 		{name: "UnknownFallback", level: zstd.EncoderLevel(99)},
 	}
 

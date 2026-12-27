@@ -1175,6 +1175,7 @@ func openValidatedWithCacheRole(opts Options, backendOnly bool) (*DB, error) {
 		ValueLogPolicyConfig:                       opts.ValueLog.PolicyConfig,
 		ValueLogCompression:                        uint8(opts.ValueLog.Compression),
 		ValueLogBlockCodec:                         uint8(opts.ValueLog.BlockCodec),
+		ValueLogBlockZSTDLevel:                     opts.ValueLog.BlockZSTDLevel,
 		ValueLogAllowOuterLeafZSTD:                 opts.ValueLog.AllowOuterLeafZSTD,
 		ValueLogBlockTargetCompressedBytes:         opts.ValueLog.BlockTargetCompressedBytes,
 		ValueLogIncompressibleHoldBytes:            opts.ValueLog.IncompressibleHoldBytes,
@@ -1408,6 +1409,7 @@ const (
 	envVlogDictMaxK                    = "TREEDB_VLOG_DICT_MAX_K"                      // int
 	envVlogDictClassMode               = "TREEDB_VLOG_DICT_CLASS_MODE"                 // single|split_outer_leaf
 	envVlogDictZstdLevel               = "TREEDB_VLOG_DICT_ZSTD_LEVEL"                 // fastest|default|better|best|int
+	envVlogBlockZstdLevel              = "TREEDB_VLOG_BLOCK_ZSTD_LEVEL"                // fastest|default|better|best|int
 	envVlogDictEntropy                 = "TREEDB_VLOG_DICT_ENTROPY"                    // bool
 	envVlogDictAdaptiveRatio           = "TREEDB_VLOG_DICT_ADAPTIVE_RATIO"             // float64
 	envVlogDictMinPayloadSavings       = "TREEDB_VLOG_DICT_MIN_PAYLOAD_SAVINGS_RATIO"  // float64
@@ -1582,6 +1584,11 @@ func applyEnvMaintenanceOverridesReturningFlags(opts *Options) (appliedMode, app
 	if v, ok := envString(envVlogDictZstdLevel); ok {
 		if level, ok := parseZstdEncoderLevel(v); ok {
 			opts.ValueLog.DictFrameEncodeLevel = level
+		}
+	}
+	if v, ok := envString(envVlogBlockZstdLevel); ok {
+		if level, ok := parseZstdEncoderLevel(v); ok {
+			opts.ValueLog.BlockZSTDLevel = level
 		}
 	}
 	if enabled, ok := envBoolSet(envVlogDictEntropy); ok {

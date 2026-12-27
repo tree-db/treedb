@@ -70,22 +70,42 @@ func alpEncodeFloat32(v float32, e, f uint8) (int64, bool) {
 	return k, true
 }
 
+// alpSampleIndex returns a deterministic, offset-varied index in bucket j of
+// alpMaxSample stratified buckets over [0, n) so periodic exceptions (e.g.
+// every 16th/20th/32nd row) do not alias onto the same phase.
+func alpSampleIndex(j, n int) int {
+	lo := (j * n) / alpMaxSample
+	hi := ((j + 1) * n) / alpMaxSample
+	span := hi - lo
+	if span <= 1 {
+		return lo
+	}
+	off := int((uint64(j) * 0x9e3779b97f4a7c15 >> 32) % uint64(span))
+	return lo + off
+}
+
 func alpSelectParams64(values []float64) (bestE, bestF uint8, ok bool) {
 	n := len(values)
 	if n == 0 {
 		return 0, 0, false
 	}
-	step := 1
-	if n > alpMaxSample {
-		step = n / alpMaxSample
-	}
 	var sample [alpMaxSample]float64
 	sn := 0
-	for i := 0; i < n && sn < alpMaxSample; i += step {
-		v := values[i]
-		if !math.IsNaN(v) && !math.IsInf(v, 0) {
-			sample[sn] = v
-			sn++
+	if n <= alpMaxSample {
+		for i := 0; i < n; i++ {
+			v := values[i]
+			if !math.IsNaN(v) && !math.IsInf(v, 0) {
+				sample[sn] = v
+				sn++
+			}
+		}
+	} else {
+		for j := 0; j < alpMaxSample; j++ {
+			v := values[alpSampleIndex(j, n)]
+			if !math.IsNaN(v) && !math.IsInf(v, 0) {
+				sample[sn] = v
+				sn++
+			}
 		}
 	}
 	if sn == 0 {
@@ -125,6 +145,9 @@ func alpSelectParams64(values []float64) (bestE, bestF uint8, ok bool) {
 			}
 			bw := bits.Len64(uint64(maxVal) - uint64(minVal))
 			cost := float64(bw) + float64(exc)*invSN*alpExcBitCost64
+			if cost == 0 {
+				return e, f, true
+			}
 			if cost >= alpMaxCost64 {
 				continue
 			}
@@ -144,18 +167,25 @@ func alpSelectParams32(values []float32) (bestE, bestF uint8, ok bool) {
 	if n == 0 {
 		return 0, 0, false
 	}
-	step := 1
-	if n > alpMaxSample {
-		step = n / alpMaxSample
-	}
 	var sample [alpMaxSample]float32
 	sn := 0
-	for i := 0; i < n && sn < alpMaxSample; i += step {
-		v := values[i]
-		fv := float64(v)
-		if !math.IsNaN(fv) && !math.IsInf(fv, 0) {
-			sample[sn] = v
-			sn++
+	if n <= alpMaxSample {
+		for i := 0; i < n; i++ {
+			v := values[i]
+			fv := float64(v)
+			if !math.IsNaN(fv) && !math.IsInf(fv, 0) {
+				sample[sn] = v
+				sn++
+			}
+		}
+	} else {
+		for j := 0; j < alpMaxSample; j++ {
+			v := values[alpSampleIndex(j, n)]
+			fv := float64(v)
+			if !math.IsNaN(fv) && !math.IsInf(fv, 0) {
+				sample[sn] = v
+				sn++
+			}
 		}
 	}
 	if sn == 0 {
@@ -195,6 +225,9 @@ func alpSelectParams32(values []float32) (bestE, bestF uint8, ok bool) {
 			}
 			bw := bits.Len64(uint64(maxVal) - uint64(minVal))
 			cost := float64(bw) + float64(exc)*invSN*alpExcBitCost32
+			if cost == 0 {
+				return e, f, true
+			}
 			if cost >= alpMaxCost32 {
 				continue
 			}
@@ -338,8 +371,7 @@ func tryCompressALP64(dst []byte, values []float64, s *Scratch) ([]byte, bool) {
 	rawLimit := n * 8
 	maxBytes := MaxEncodedBytes(n, 8)
 	encoded := s.ensurePrimary64(n)
-	patchIdxs := s.ensureSecondary64(n)
-	patchCount := 0
+	patchIdxs := s.alpPatches[:0]
 	var minVal, maxVal int64
 	hasValid := false
 
@@ -357,16 +389,18 @@ func tryCompressALP64(dst []byte, values []float64, s *Scratch) ([]byte, bool) {
 			}
 			continue
 		}
-		patchIdxs[patchCount] = uint64(i)
-		patchCount++
-		if uint64(patchCount)*9 >= uint64(rawLimit) {
+		patchIdxs = append(patchIdxs, uint64(i))
+		if uint64(len(patchIdxs))*9 >= uint64(rawLimit) {
+			s.alpPatches = patchIdxs
 			return dst, false
 		}
 	}
+	s.alpPatches = patchIdxs
 	if !hasValid {
 		return dst, false
 	}
 
+	patchCount := len(patchIdxs)
 	minU := uint64(minVal)
 	bw := uint8(bits.Len64(uint64(maxVal) - minU))
 	packedLen := (uint64(n)*uint64(bw) + 7) >> 3
@@ -379,7 +413,7 @@ func tryCompressALP64(dst []byte, values []float64, s *Scratch) ([]byte, bool) {
 	dst = append(dst, e, f, bw)
 	dst = binary.LittleEndian.AppendUint64(dst, minU)
 	dst = binary.AppendUvarint(dst, packedLen)
-	dst = packALPBits(dst, encoded, patchIdxs[:patchCount], minU, bw)
+	dst = packALPBits(dst, encoded, patchIdxs, minU, bw)
 	dst = binary.AppendUvarint(dst, uint64(patchCount))
 	var prevIdx uint64
 	for p := 0; p < patchCount; p++ {
@@ -416,8 +450,7 @@ func tryCompressALP32(dst []byte, values []float32, s *Scratch) ([]byte, bool) {
 	rawLimit := n * 4
 	maxBytes := MaxEncodedBytes(n, 4)
 	encoded := s.ensurePrimary64(n)
-	patchIdxs := s.ensureSecondary64(n)
-	patchCount := 0
+	patchIdxs := s.alpPatches[:0]
 	var minVal, maxVal int64
 	hasValid := false
 
@@ -435,16 +468,18 @@ func tryCompressALP32(dst []byte, values []float32, s *Scratch) ([]byte, bool) {
 			}
 			continue
 		}
-		patchIdxs[patchCount] = uint64(i)
-		patchCount++
-		if uint64(patchCount)*5 >= uint64(rawLimit) {
+		patchIdxs = append(patchIdxs, uint64(i))
+		if uint64(len(patchIdxs))*5 >= uint64(rawLimit) {
+			s.alpPatches = patchIdxs
 			return dst, false
 		}
 	}
+	s.alpPatches = patchIdxs
 	if !hasValid {
 		return dst, false
 	}
 
+	patchCount := len(patchIdxs)
 	minU := uint64(minVal)
 	bw := uint8(bits.Len64(uint64(maxVal) - minU))
 	packedLen := (uint64(n)*uint64(bw) + 7) >> 3
@@ -457,7 +492,7 @@ func tryCompressALP32(dst []byte, values []float32, s *Scratch) ([]byte, bool) {
 	dst = append(dst, e, f, bw)
 	dst = binary.LittleEndian.AppendUint64(dst, minU)
 	dst = binary.AppendUvarint(dst, packedLen)
-	dst = packALPBits(dst, encoded, patchIdxs[:patchCount], minU, bw)
+	dst = packALPBits(dst, encoded, patchIdxs, minU, bw)
 	dst = binary.AppendUvarint(dst, uint64(patchCount))
 	var prevIdx uint64
 	for p := 0; p < patchCount; p++ {

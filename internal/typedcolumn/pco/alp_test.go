@@ -697,6 +697,34 @@ func TestALP_NeverWorseThanLegacy(t *testing.T) {
 		})
 	}
 
+	// Confirm alternating 19.99 with one repeated NaN payload never beats fallback.
+	altNaN := make([]float64, 256)
+	nanPayload := math.Float64frombits(0x7FF8000012345678)
+	for i := range altNaN {
+		if i&1 == 0 {
+			altNaN[i] = 19.99
+		} else {
+			altNaN[i] = nanPayload
+		}
+	}
+	legacyAltNaN := compressFloat64Legacy(nil, altNaN, &sc)
+	encAltNaN, err := CompressFloat64(nil, altNaN, &sc)
+	if err != nil {
+		t.Fatalf("CompressFloat64(altNaN): %v", err)
+	}
+	if len(encAltNaN) > len(legacyAltNaN) {
+		t.Fatalf("altNaN compressed len %d > legacy len %d (mode=%d)", len(encAltNaN), len(legacyAltNaN), decodeHeaderMode(t, encAltNaN))
+	}
+	gotAltNaN, err := DecompressFloat64(nil, encAltNaN, len(altNaN), &sc)
+	if err != nil {
+		t.Fatalf("DecompressFloat64(altNaN): %v", err)
+	}
+	for i := range altNaN {
+		if math.Float64bits(gotAltNaN[i]) != math.Float64bits(altNaN[i]) {
+			t.Fatalf("altNaN[%d] bits=%016x want=%016x", i, math.Float64bits(gotAltNaN[i]), math.Float64bits(altNaN[i]))
+		}
+	}
+
 	// Confirm random decimal_2dp_div100 and skewed_hh still select ModeALP when strictly smaller.
 	rng := rand.New(rand.NewSource(1604))
 	prices := make([]float64, n)
@@ -733,6 +761,88 @@ func TestALP_NeverWorseThanLegacy(t *testing.T) {
 	}
 	if mode := decodeHeaderMode(t, encSkew); mode != ModeALP {
 		t.Fatalf("skewed mode=%d want=%d (ModeALP)", mode, ModeALP)
+	}
+}
+
+func TestALP_PeriodicExceptionsNotAliased(t *testing.T) {
+	const n = 4096
+	vals := make([]float64, n)
+	for i := range vals {
+		if i%20 == 0 {
+			vals[i] = 1e30
+		} else {
+			vals[i] = 19.99
+		}
+	}
+	var sc Scratch
+	enc, err := CompressFloat64(nil, vals, &sc)
+	if err != nil {
+		t.Fatalf("CompressFloat64: %v", err)
+	}
+	if mode := decodeHeaderMode(t, enc); mode != ModeALP {
+		t.Fatalf("periodic 5%% exception mode=%d want=%d (ModeALP)", mode, ModeALP)
+	}
+	got, err := DecompressFloat64(nil, enc, n, &sc)
+	if err != nil {
+		t.Fatalf("DecompressFloat64: %v", err)
+	}
+	for i := range vals {
+		if math.Float64bits(got[i]) != math.Float64bits(vals[i]) {
+			t.Fatalf("row %d bits=%016x want=%016x", i, math.Float64bits(got[i]), math.Float64bits(vals[i]))
+		}
+	}
+}
+
+func TestALP_PatchScratchLazyAllocation(t *testing.T) {
+	const n = 4096
+	rng := rand.New(rand.NewSource(42))
+
+	f64 := make([]float64, n)
+	for i := range f64 {
+		f64[i] = float64(rng.Intn(50000)) / 100.0
+	}
+	var sc64 Scratch
+	enc64, err := CompressFloat64(nil, f64, &sc64)
+	if err != nil {
+		t.Fatalf("CompressFloat64: %v", err)
+	}
+	if mode := decodeHeaderMode(t, enc64); mode != ModeALP {
+		t.Fatalf("f64 mode=%d want=%d (ModeALP)", mode, ModeALP)
+	}
+	if cap(sc64.alpPatches) != 0 {
+		t.Fatalf("patch-free f64 grew alpPatches cap to %d, want 0", cap(sc64.alpPatches))
+	}
+
+	f32 := make([]float32, n)
+	for i := range f32 {
+		f32[i] = float32(rng.Intn(50000)) / 100.0
+	}
+	var sc32 Scratch
+	enc32, err := CompressFloat32(nil, f32, &sc32)
+	if err != nil {
+		t.Fatalf("CompressFloat32: %v", err)
+	}
+	if mode := decodeHeaderMode(t, enc32); mode != ModeALP {
+		t.Fatalf("f32 mode=%d want=%d (ModeALP)", mode, ModeALP)
+	}
+	if cap(sc32.alpPatches) != 0 {
+		t.Fatalf("patch-free f32 grew alpPatches cap to %d, want 0", cap(sc32.alpPatches))
+	}
+
+	// Zero-cost fast return sanity (constant block -> e=0,f=0,bw=0,exc=0).
+	constVals := make([]float64, n)
+	for i := range constVals {
+		constVals[i] = 42.0
+	}
+	if e, f, ok := alpSelectParams64(constVals); !ok || e != 0 || f != 0 {
+		t.Fatalf("constant f64 params=(%d,%d,%v) want (0,0,true)", e, f, ok)
+	}
+	constVals32 := make([]float32, n)
+	for i := range constVals32 {
+		constVals32[i] = 42.0
+	}
+	if e, f, ok := alpSelectParams32(constVals32); !ok || e != 0 || f != 0 {
+		t.Fatalf("constant f32 params=(%d,%d,%v) want (0,0,true)", e, f, ok)
 	}
 }
 

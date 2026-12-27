@@ -29,12 +29,13 @@ const (
 // Scratch holds reusable buffers for zero-alloc PCO compression and decompression.
 // A Scratch instance is not safe for concurrent use by multiple goroutines.
 type Scratch struct {
-	primary   []uint64
-	secondary []uint64
-	primary32 []uint32
-	second32  []uint32
-	alt       []byte
-	ans       ansScratch
+	primary    []uint64
+	secondary  []uint64
+	primary32  []uint32
+	second32   []uint32
+	alpPatches []uint64
+	alt        []byte
+	ans        ansScratch
 }
 
 func (s *Scratch) ensurePrimary64(n int) []uint64 {

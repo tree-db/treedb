@@ -1658,11 +1658,11 @@ func (p *compactSortBucketPool) release(b *compactSortBucket) {
 	if p == nil || b == nil {
 		return
 	}
-	if p.maxRetainBytes > 0 && b.capacityBytes() > p.maxRetainBytes {
-		return
-	}
 	b.reset(p.maxRetainBytes)
 	capBytes := b.capacityBytes()
+	if p.maxRetainBytes > 0 && capBytes > p.maxRetainBytes {
+		return
+	}
 	p.mu.Lock()
 	if len(p.buckets) < p.maxPooled && (p.maxTotalRetainBytes <= 0 || p.retainedBytes+capBytes <= p.maxTotalRetainBytes) {
 		p.buckets = append(p.buckets, b)

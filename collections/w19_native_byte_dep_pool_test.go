@@ -383,15 +383,15 @@ func TestW19_1_ByteChunkStrongPoolStrictCapDisplacementAndPartialDetach(t *testi
 		t.Fatalf("get(16 KiB) did not return displaced larger chunk")
 	}
 
-	// Failed displacement must leave existing entries untouched.
+	// Failed displacement (insufficient other-bucket bytes) must leave existing entries untouched.
 	pool.drain()
 	c8 := make([]byte, 8<<10)
 	c24 := make([]byte, 24<<10)
 	if !pool.put(c8) || !pool.put(c24) {
 		t.Fatalf("failed to seed 8 KiB + 24 KiB")
 	}
-	if pool.put(make([]byte, 16<<10)) {
-		t.Fatalf("16 KiB chunk succeeded despite only 8 KiB strictly smaller capacity")
+	if pool.put(make([]byte, 24<<10)) {
+		t.Fatalf("24 KiB chunk succeeded despite only 8 KiB in other buckets")
 	}
 	if pool.retainedBytes() != 32<<10 {
 		t.Fatalf("failed displacement mutated retainedBytes=%d", pool.retainedBytes())
@@ -469,6 +469,72 @@ func TestW19_1_ByteChunkStrongPoolStrictCapDisplacementAndPartialDetach(t *testi
 	if len(txFull.smallDocChunks.chunks) != 1 || txFull.smallDocChunks.totalBytes != 512<<10 || &txFull.smallDocChunks.chunks[0][0] != &ovfChunk[0] {
 		t.Fatalf("expected full byte chunk strong pool to fall back to retaining chunk on *tx: len=%d bytes=%d",
 			len(txFull.smallDocChunks.chunks), txFull.smallDocChunks.totalBytes)
+	}
+}
+
+func TestW19_1_ByteChunkStrongPoolWorkloadShiftRecovery(t *testing.T) {
+	w19DrainStrongPools()
+	defer w19DrainStrongPools()
+
+	// 1. Downward workload shift: fill 16 MiB pool with 32 x 512 KiB chunks,
+	//    then shift to 64 KiB chunks and verify cold 512 KiB chunks are displaced,
+	//    strict 16 MiB cap holds, exact-cap-first wins, and 1.25x COW parity holds.
+	for i := 0; i < 32; i++ {
+		if !nativeByteChunkStrongPool.put(make([]byte, 512<<10)) {
+			t.Fatalf("failed to seed 512 KiB chunk %d", i)
+		}
+	}
+	if got := nativeByteChunkStrongPool.retainedBytes(); got != nativeJSONTxnByteChunkStrongMaxBytes {
+		t.Fatalf("seeded retainedBytes=%d, want %d", got, nativeJSONTxnByteChunkStrongMaxBytes)
+	}
+
+	c64 := make([]byte, 64<<10)
+	c72 := make([]byte, 72<<10) // 1.125x of 64 KiB (within 1.25x)
+	if !nativeByteChunkStrongPool.put(c64) {
+		t.Fatalf("64 KiB chunk starved by full 512 KiB pool")
+	}
+	if !nativeByteChunkStrongPool.put(c72) {
+		t.Fatalf("72 KiB chunk rejected after 512 KiB eviction freed headroom")
+	}
+	if got := nativeByteChunkStrongPool.retainedBytes(); got > nativeJSONTxnByteChunkStrongMaxBytes {
+		t.Fatalf("retainedBytes=%d exceeded 16 MiB cap after workload shift", got)
+	}
+
+	var chunks nativePooledByteChunks
+	gotExact := chunks.alloc(true, 64<<10, nativeJSONTxnSmallDocSlabMaxCap)
+	if &gotExact[0] != &c64[0] || len(gotExact) != 64<<10 || cap(gotExact) != 64<<10 {
+		t.Fatalf("alloc(64 KiB) did not prefer exact 64 KiB chunk over 72 KiB chunk")
+	}
+	gotFit := chunks.alloc(true, 64<<10, nativeJSONTxnSmallDocSlabMaxCap)
+	if &gotFit[0] != &c72[0] || len(gotFit) != 64<<10 || cap(gotFit) != 64<<10 {
+		t.Fatalf("alloc(64 KiB) did not reuse 1.25x 72 KiB chunk with 3-index cap parity")
+	}
+	tail8 := chunks.alloc(true, 8<<10, nativeJSONTxnSmallDocSlabMaxCap)
+	if &tail8[0] != &c72[64<<10] || len(tail8) != 8<<10 || cap(tail8) != 8<<10 {
+		t.Fatalf("split tail from 72 KiB chunk did not carve [64 KiB:72 KiB]")
+	}
+
+	// 2. Upward workload shift: fill 16 MiB pool with 4096 x 4 KiB chunks, then
+	//    put a 512 KiB chunk and verify O(1)-per-chunk eviction of 128 x 4 KiB chunks.
+	w19DrainStrongPools()
+	for i := 0; i < 4096; i++ {
+		if !nativeByteChunkStrongPool.put(make([]byte, 4096)) {
+			t.Fatalf("failed to seed 4 KiB chunk %d", i)
+		}
+	}
+	if got := nativeByteChunkStrongPool.retainedBytes(); got != nativeJSONTxnByteChunkStrongMaxBytes {
+		t.Fatalf("4 KiB seeded retainedBytes=%d, want %d", got, nativeJSONTxnByteChunkStrongMaxBytes)
+	}
+	big512 := make([]byte, 512<<10)
+	if !nativeByteChunkStrongPool.put(big512) {
+		t.Fatalf("512 KiB chunk failed to displace cold 4 KiB chunks")
+	}
+	if got := nativeByteChunkStrongPool.retainedBytes(); got != nativeJSONTxnByteChunkStrongMaxBytes {
+		t.Fatalf("retainedBytes=%d after 4 KiB -> 512 KiB displacement, want %d", got, nativeJSONTxnByteChunkStrongMaxBytes)
+	}
+	got512 := nativeByteChunkStrongPool.get(512<<10, 512<<10)
+	if got512 == nil || &got512[0] != &big512[0] {
+		t.Fatalf("get(512 KiB) did not return displaced 512 KiB chunk")
 	}
 }
 

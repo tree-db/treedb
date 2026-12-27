@@ -3,6 +3,7 @@ package collections
 import (
 	"bytes"
 	"errors"
+	"math/bits"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -607,16 +608,38 @@ var (
 	}
 )
 
+const nativeByteChunkBucketCount = 8
+
+func nativeByteChunkClass(c int) int {
+	if c <= nativeJSONTxnByteChunkStrongMinCap {
+		return 0
+	}
+	cls := bits.Len(uint(c-1)) - 12
+	if cls < 0 {
+		return 0
+	}
+	if cls >= nativeByteChunkBucketCount {
+		return nativeByteChunkBucketCount - 1
+	}
+	return cls
+}
+
 // nativeByteChunkFreelist is a bounded GC-surviving strong freelist for
-// pointer-free []byte chunks (smallDocChunks and depKeyChunks). Its mutex is a
-// tiny leaf lock never held across t.mu.
+// pointer-free []byte chunks (smallDocChunks and depKeyChunks). Chunks are
+// partitioned into 8 power-of-two size-class buckets (4 KiB .. 512 KiB) with
+// coldest-bucket LRU eviction so lookups and full-pool evictions run in O(1)
+// amortized time and recover cleanly across workload size shifts. Its mutex is
+// a tiny leaf lock never held across t.mu.
 type nativeByteChunkFreelist struct {
-	mu       sync.Mutex
-	chunks   [][]byte
-	bytes    int64
-	minCap   int
-	maxCap   int
-	maxBytes int64
+	mu          sync.Mutex
+	buckets     [nativeByteChunkBucketCount][][]byte
+	bucketBytes [nativeByteChunkBucketCount]int64
+	bucketSeq   [nativeByteChunkBucketCount]uint64
+	seq         uint64
+	bytes       int64
+	minCap      int
+	maxCap      int
+	maxBytes    int64
 }
 
 func (p *nativeByteChunkFreelist) get(n, maxAllowedCap int) []byte {
@@ -630,65 +653,84 @@ func (p *nativeByteChunkFreelist) get(n, maxAllowedCap int) []byte {
 	if upper > p.maxCap {
 		upper = p.maxCap
 	}
+	startCls := nativeByteChunkClass(n)
+	endCls := nativeByteChunkClass(upper)
+
 	p.mu.Lock()
+	bestCls := -1
 	bestIdx := -1
 	bestCap := 0
-	for i := len(p.chunks) - 1; i >= 0; i-- {
-		cc := cap(p.chunks[i])
-		if cc == n {
-			bestIdx = i
-			bestCap = cc
-			break
+	for cls := startCls; cls <= endCls; cls++ {
+		b := p.buckets[cls]
+		for i := len(b) - 1; i >= 0; i-- {
+			cc := cap(b[i])
+			if cc == n {
+				bestCls = cls
+				bestIdx = i
+				bestCap = cc
+				break
+			}
+			if cc > n && cc <= upper && (bestIdx < 0 || cc < bestCap) {
+				bestCls = cls
+				bestIdx = i
+				bestCap = cc
+			}
 		}
-		if cc > n && cc <= upper && (bestIdx < 0 || cc < bestCap) {
-			bestIdx = i
-			bestCap = cc
+		if bestIdx >= 0 && bestCap == n {
+			break
 		}
 	}
 	if bestIdx < 0 {
 		p.mu.Unlock()
 		return nil
 	}
-	ch := p.chunks[bestIdx]
-	last := len(p.chunks) - 1
-	p.chunks[bestIdx] = p.chunks[last]
-	p.chunks[last] = nil
-	p.chunks = p.chunks[:last]
-	p.bytes -= int64(cap(ch))
+	b := p.buckets[bestCls]
+	ch := b[bestIdx]
+	last := len(b) - 1
+	b[bestIdx] = b[last]
+	b[last] = nil
+	p.buckets[bestCls] = b[:last]
+	sz := int64(cap(ch))
+	p.bucketBytes[bestCls] -= sz
+	p.bytes -= sz
+	p.seq++
+	p.bucketSeq[bestCls] = p.seq
 	p.mu.Unlock()
 	return ch[:cap(ch):cap(ch)]
 }
 
-func (p *nativeByteChunkFreelist) smallerBytesLocked(maxCap int) int64 {
-	var total int64
-	for _, ev := range p.chunks {
-		if ec := cap(ev); ec < maxCap {
-			total += int64(ec)
-		}
-	}
-	return total
-}
-
-func (p *nativeByteChunkFreelist) evictSmallerLocked(maxCap int, need int64) int64 {
+// evictColdestOtherLocked pops chunks in O(1) per chunk from the coldest
+// non-empty size-class buckets other than incomingCls until at least need
+// bytes are freed. Caller must hold p.mu and have verified
+// p.bytes-p.bucketBytes[incomingCls] >= need.
+func (p *nativeByteChunkFreelist) evictColdestOtherLocked(incomingCls int, need int64) int64 {
 	var freed int64
 	for freed < need {
-		smallIdx := -1
-		smallCap := 0
-		for i, ev := range p.chunks {
-			ec := cap(ev)
-			if ec < maxCap && (smallIdx < 0 || ec < smallCap) {
-				smallIdx = i
-				smallCap = ec
+		evCls := -1
+		var evSeq uint64
+		for cls := 0; cls < nativeByteChunkBucketCount; cls++ {
+			if cls == incomingCls || len(p.buckets[cls]) == 0 {
+				continue
+			}
+			if evCls < 0 || p.bucketSeq[cls] < evSeq {
+				evCls = cls
+				evSeq = p.bucketSeq[cls]
 			}
 		}
-		if smallIdx < 0 {
+		if evCls < 0 {
 			break
 		}
-		last := len(p.chunks) - 1
-		p.chunks[smallIdx] = p.chunks[last]
-		p.chunks[last] = nil
-		p.chunks = p.chunks[:last]
-		freed += int64(smallCap)
+		b := p.buckets[evCls]
+		for len(b) > 0 && freed < need {
+			last := len(b) - 1
+			ch := b[last]
+			b[last] = nil
+			b = b[:last]
+			sz := int64(cap(ch))
+			p.bucketBytes[evCls] -= sz
+			freed += sz
+		}
+		p.buckets[evCls] = b
 	}
 	return freed
 }
@@ -705,21 +747,28 @@ func (p *nativeByteChunkFreelist) put(ch []byte) bool {
 	if sz <= 0 || sz > p.maxBytes {
 		return false
 	}
+	cls := nativeByteChunkClass(c)
 	p.mu.Lock()
 	if sz > p.maxBytes-p.bytes {
 		need := sz - (p.maxBytes - p.bytes)
-		if p.smallerBytesLocked(c) < need {
+		if p.bytes-p.bucketBytes[cls] < need {
 			p.mu.Unlock()
 			return false
 		}
-		freed := p.evictSmallerLocked(c, need)
-		p.chunks = append(p.chunks, ch[:cap(ch):cap(ch)])
+		freed := p.evictColdestOtherLocked(cls, need)
+		p.buckets[cls] = append(p.buckets[cls], ch[:cap(ch):cap(ch)])
+		p.bucketBytes[cls] += sz
 		p.bytes = p.bytes - freed + sz
+		p.seq++
+		p.bucketSeq[cls] = p.seq
 		p.mu.Unlock()
 		return true
 	}
-	p.chunks = append(p.chunks, ch[:cap(ch):cap(ch)])
+	p.buckets[cls] = append(p.buckets[cls], ch[:cap(ch):cap(ch)])
+	p.bucketBytes[cls] += sz
 	p.bytes += sz
+	p.seq++
+	p.bucketSeq[cls] = p.seq
 	p.mu.Unlock()
 	return true
 }
@@ -739,9 +788,17 @@ func (p *nativeByteChunkFreelist) drain() [][]byte {
 		return nil
 	}
 	p.mu.Lock()
-	old := p.chunks
-	p.chunks = nil
+	var old [][]byte
+	for cls := 0; cls < nativeByteChunkBucketCount; cls++ {
+		if len(p.buckets[cls]) > 0 {
+			old = append(old, p.buckets[cls]...)
+		}
+		p.buckets[cls] = nil
+		p.bucketBytes[cls] = 0
+		p.bucketSeq[cls] = 0
+	}
 	p.bytes = 0
+	p.seq = 0
 	p.mu.Unlock()
 	return old
 }

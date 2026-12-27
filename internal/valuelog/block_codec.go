@@ -92,11 +92,11 @@ func blockMinLZEncodeLevel(rawLen int) int {
 	return MinLZEncodeLevel(rawLen)
 }
 
-const blockZstdLevelCount = 3
+const blockZstdLevelCount = 4
 
 func normalizeBlockZSTDLevel(level zstd.EncoderLevel) zstd.EncoderLevel {
 	switch level {
-	case zstd.SpeedFastest, zstd.SpeedDefault, zstd.SpeedBetterCompression:
+	case zstd.SpeedFastest, zstd.SpeedDefault, zstd.SpeedBetterCompression, zstd.SpeedBestCompression:
 		return level
 	default:
 		return zstd.SpeedFastest
@@ -109,6 +109,8 @@ func blockZSTDLevelIndex(level zstd.EncoderLevel) int {
 		return 1
 	case zstd.SpeedBetterCompression:
 		return 2
+	case zstd.SpeedBestCompression:
+		return 3
 	default:
 		return 0
 	}

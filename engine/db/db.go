@@ -255,6 +255,7 @@ type DB struct {
 	valueLogPolicyConfig           *CompressionPolicyConfig
 	valueLogAutoPolicy             ValueLogAutoPolicy
 	valueLogBlockCodec             ValueLogBlockCodec
+	valueLogBlockZSTDLevel         zstd.EncoderLevel
 	valueLogModeInherited          bool
 	valueLogBlockCodecInherited    bool
 	valueLogAutoPolicyInherited    bool
@@ -1583,6 +1584,12 @@ type ValueLogOptions struct {
 	Compression ValueLogCompressionMode
 	// BlockCodec selects the block codec for block compression.
 	BlockCodec ValueLogBlockCodec
+	// BlockZSTDLevel optionally overrides the ZSTD encoder level used for
+	// ValueLogBlockZSTD block/outer-leaf frames and offline compaction.
+	// Zero uses the policy/tier default (CompressionGoal / BalanceProfile).
+	// Supported non-zero values: zstd.SpeedFastest, zstd.SpeedDefault,
+	// zstd.SpeedBetterCompression, zstd.SpeedBestCompression.
+	BlockZSTDLevel zstd.EncoderLevel
 	// AllowOuterLeafZSTD opts outer-leaf (leaf_vlog) pages into ZSTD / Dict-ZSTD
 	// compression when BlockCodec is ValueLogBlockZSTD instead of silently
 	// falling back to LZ4.
@@ -3441,6 +3448,11 @@ func validateOptions(opts Options) error {
 	default:
 		return fmt.Errorf("treedb: invalid value-log block codec %d", opts.ValueLog.BlockCodec)
 	}
+	switch opts.ValueLog.BlockZSTDLevel {
+	case 0, zstd.SpeedFastest, zstd.SpeedDefault, zstd.SpeedBetterCompression, zstd.SpeedBestCompression:
+	default:
+		return fmt.Errorf("treedb: invalid value-log block zstd level %d", opts.ValueLog.BlockZSTDLevel)
+	}
 	if opts.ValueLog.BlockTargetCompressedBytes < 0 {
 		return fmt.Errorf("treedb: invalid value-log block target compressed bytes %d", opts.ValueLog.BlockTargetCompressedBytes)
 	}
@@ -3767,6 +3779,7 @@ func openWithLock(opts Options, lock *lockfile.Lock, nativeSemanticOwner bool) (
 		valueLogPolicyConfig:           cloneCompressionPolicyConfig(opts.ValueLog.PolicyConfig),
 		valueLogAutoPolicy:             opts.ValueLog.AutoPolicy,
 		valueLogBlockCodec:             opts.ValueLog.BlockCodec,
+		valueLogBlockZSTDLevel:         opts.ValueLog.BlockZSTDLevel,
 		valueLogModeInherited:          modeInherited,
 		valueLogBlockCodecInherited:    codecInherited,
 		valueLogAutoPolicyInherited:    policyInherited,

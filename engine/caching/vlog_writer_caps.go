@@ -1,6 +1,7 @@
 package caching
 
 import (
+	"github.com/tree-db/compress/zstd"
 	"treedb.dev/engine/page"
 	"treedb.dev/internal/valuelog"
 )
@@ -39,6 +40,10 @@ type rawWritevStrategySetter interface {
 
 type blockCompressionSetter interface {
 	SetBlockCompression(codec valuelog.BlockCodec, enabled bool)
+}
+
+type blockZSTDLevelSetter interface {
+	SetBlockZSTDLevel(level zstd.EncoderLevel)
 }
 
 type dictCodecSetter interface {

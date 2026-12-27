@@ -1443,6 +1443,10 @@ func (db *DB) compressPolicyIntent(tier compresspolicy.LifecycleTier) compresspo
 		db.valueLogGenerationPolicy == ValueLogGenerationOff,
 	)
 	intent.BalanceProfile = compresspolicy.BalanceProfile(db.valueLogBalanceProfile)
+	if hint, ok := zstdPolicyHintFromEncoderLevel(db.valueLogBlockZSTDLevel); ok {
+		intent.Override.HasBlockZSTDLevel = true
+		intent.Override.BlockZSTDLevel = hint
+	}
 	applyCompressionPolicyConfig(&intent, db.valueLogPolicyConfig)
 	return intent
 }
@@ -1517,8 +1521,25 @@ func zstdEncoderLevelFromPolicy(level compresspolicy.ZSTDLevelHint) zstd.Encoder
 		return zstd.SpeedDefault
 	case compresspolicy.ZSTDLevelBetter:
 		return zstd.SpeedBetterCompression
+	case compresspolicy.ZSTDLevelBest:
+		return zstd.SpeedBestCompression
 	default:
 		return zstd.SpeedFastest
+	}
+}
+
+func zstdPolicyHintFromEncoderLevel(level zstd.EncoderLevel) (compresspolicy.ZSTDLevelHint, bool) {
+	switch level {
+	case zstd.SpeedFastest:
+		return compresspolicy.ZSTDLevelFastest, true
+	case zstd.SpeedDefault:
+		return compresspolicy.ZSTDLevelDefault, true
+	case zstd.SpeedBetterCompression:
+		return compresspolicy.ZSTDLevelBetter, true
+	case zstd.SpeedBestCompression:
+		return compresspolicy.ZSTDLevelBest, true
+	default:
+		return compresspolicy.ZSTDLevelFastest, false
 	}
 }
 
@@ -5918,7 +5939,9 @@ func (db *DB) ValueLogRewriteOnline(ctx context.Context, opts ValueLogRewriteOnl
 
 func zstdPolicyLevelFromEncoder(lvl zstd.EncoderLevel) compresspolicy.ZSTDLevelHint {
 	switch lvl {
-	case zstd.SpeedBetterCompression, zstd.SpeedBestCompression:
+	case zstd.SpeedBestCompression:
+		return compresspolicy.ZSTDLevelBest
+	case zstd.SpeedBetterCompression:
 		return compresspolicy.ZSTDLevelBetter
 	case zstd.SpeedDefault:
 		return compresspolicy.ZSTDLevelDefault

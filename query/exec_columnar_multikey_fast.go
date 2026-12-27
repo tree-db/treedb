@@ -6652,12 +6652,14 @@ func (cp *CompiledPlan) tryExecColumnarMultiKeyGroupBy(
 	var fastFilter []columnarFastPred
 	var hasFastFilter bool
 	var useLazyDictLike bool
+	var useAdaptiveReorder bool
 	if cp.filterExpr != nil {
 		fastFilter, hasFastFilter = compileColumnarFastFilter(cp.filterExpr)
 		if !hasFastFilter {
 			return nil, false, nil
 		}
 		useLazyDictLike = !lazyDictLikeForceDisable.Load() && fastFilterHasCheapAndExpensiveDictLike(fastFilter)
+		useAdaptiveReorder = useLazyDictLike && !adaptiveConjunctReorderDisable.Load()
 		if useLazyDictLike && len(zonePreds) > 0 {
 			// Drop substring ColumnZoneOpLike from zonePreds when lazy 3-state
 			// dict-LIKE is active: otherwise evalStringColumnZonePredicate would
@@ -6788,6 +6790,7 @@ func (cp *CompiledPlan) tryExecColumnarMultiKeyGroupBy(
 			return ws, nil
 		}
 		ws := acquireMKPhase1Worker(len(cp.columnarFields), len(plan.keys), plan.aggStride)
+		ws.lazyLike.setAdaptiveReorder(useAdaptiveReorder)
 		ws.dictReg = dictReg
 		for ki := range plan.keys {
 			if plan.keys[ki].kind == mkKeyCase && len(plan.keys[ki].branches) > 0 {

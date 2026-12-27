@@ -61,7 +61,8 @@ type commandWALCheckpointCutoverHookBox struct {
 }
 
 type commandWALCheckpointCleanupHookBox struct {
-	fn func(sync bool) error
+	fn     func(sync bool) error
+	custom bool
 }
 
 // CommandWALPointAppendFunc appends a raw-KV point mutation (Set when isDelete
@@ -5330,6 +5331,22 @@ func (db *DB) SetCommandWALCheckpointCutoverHook(h func()) {
 	db.commandWALCheckpointCutover.Store(&commandWALCheckpointCutoverHookBox{fn: h})
 }
 
+// SetDefaultCommandWALCheckpointCleanupHook installs the public wrapper's
+// default command-WAL checkpoint cleanup hook without marking it as a custom
+// override, so CheckpointDeferringCommandWALCleanup callers can use their
+// pre-scanned authoritative cleanup path while still honoring test overrides
+// installed via SetCommandWALCheckpointCleanupHook.
+func (db *DB) SetDefaultCommandWALCheckpointCleanupHook(h func(sync bool) error) {
+	if db == nil {
+		return
+	}
+	if h == nil {
+		db.commandWALCheckpointCleanup.Store(nil)
+		return
+	}
+	db.commandWALCheckpointCleanup.Store(&commandWALCheckpointCleanupHookBox{fn: h, custom: false})
+}
+
 // SetCommandWALCheckpointCleanupHook installs an optional hook called after a
 // cached checkpoint has published command-WAL coverage.
 func (db *DB) SetCommandWALCheckpointCleanupHook(h func(sync bool) error) {
@@ -5340,7 +5357,36 @@ func (db *DB) SetCommandWALCheckpointCleanupHook(h func(sync bool) error) {
 		db.commandWALCheckpointCleanup.Store(nil)
 		return
 	}
-	db.commandWALCheckpointCleanup.Store(&commandWALCheckpointCleanupHookBox{fn: h})
+	db.commandWALCheckpointCleanup.Store(&commandWALCheckpointCleanupHookBox{fn: h, custom: true})
+}
+
+// RunDeferredCommandWALCheckpointCleanup executes the deferred authoritative
+// command-WAL cleanup after CheckpointDeferringCommandWALCleanup and records
+// the checkpoint cleanup stage telemetry. If a custom cleanup hook was
+// installed via SetCommandWALCheckpointCleanupHook, it invokes that hook
+// instead of defaultFn (closing any unused pre-scan first).
+func (db *DB) RunDeferredCommandWALCheckpointCleanup(sync bool, defaultFn func() error, closePreScan func()) error {
+	if db == nil {
+		if defaultFn != nil {
+			return defaultFn()
+		}
+		return nil
+	}
+	if box := db.commandWALCheckpointCleanup.Load(); box != nil && box.fn != nil && box.custom {
+		if closePreScan != nil {
+			closePreScan()
+		}
+		return db.cleanupCommandWALCheckpointTimed(sync)
+	}
+	if defaultFn == nil {
+		if closePreScan != nil {
+			closePreScan()
+		}
+		return nil
+	}
+	start := time.Now()
+	defer recordCheckpointStageSince(&db.checkpointStageCommandWALCleanup, start)
+	return defaultFn()
 }
 
 // SetCommandWALPointAppendHook installs the external command-WAL point-write
@@ -31727,7 +31773,7 @@ func (db *DB) checkpointDeferringCommandWALCleanupWithOptions(skipAutoVacuum boo
 		}
 		return err
 	}
-	return db.checkpointContextWithOptions(context.Background(), false, skipAutoVacuum)
+	return db.checkpointContextWithCommandWALCleanupOptions(context.Background(), false, skipAutoVacuum, true)
 }
 
 // CheckpointContext is Checkpoint with cooperative cancellation while waiting
@@ -31908,6 +31954,10 @@ func (db *DB) checkpointContext(ctx context.Context, automatic bool) (retErr err
 }
 
 func (db *DB) checkpointContextWithOptions(ctx context.Context, automatic bool, skipAutoVacuum bool) (retErr error) {
+	return db.checkpointContextWithCommandWALCleanupOptions(ctx, automatic, skipAutoVacuum, false)
+}
+
+func (db *DB) checkpointContextWithCommandWALCleanupOptions(ctx context.Context, automatic bool, skipAutoVacuum bool, deferCommandWALCleanup bool) (retErr error) {
 	if db == nil {
 		return nil
 	}
@@ -31923,11 +31973,40 @@ func (db *DB) checkpointContextWithOptions(ctx context.Context, automatic bool, 
 		}
 	}()
 	if db.cow != nil {
-		err := db.checkpointCOWContextWithOptions(ctx, automatic, skipAutoVacuum)
+		var err error
+		if deferCommandWALCleanup && !automatic {
+			err = db.checkpointCOWContextDeferringCommandWALCleanupWithOptions(ctx, skipAutoVacuum)
+		} else {
+			err = db.checkpointCOWContextWithOptions(ctx, automatic, skipAutoVacuum)
+		}
 		if err == nil && db.effectiveWALBytes() <= 0 {
 			db.autoCheckpointDirtySinceUnixNano.Store(0)
 		}
 		return err
+	}
+	runBackendCheckpointBoundary := func(cleanupNeeded bool) (bool, error) {
+		cleanupHook := db.loadCommandWALCheckpointCleanupHook()
+		checkpoint, canDeferCleanup := db.backend.(interface {
+			backendDeferredCoveredPrefixMaintainer
+			CheckpointWithoutCommandWALCleanup() error
+		})
+		deferCleanupToCaller := canDeferCleanup && deferCommandWALCleanup && !automatic && db.externalCommandWAL
+		cleanupAfterBoundary := !deferCleanupToCaller && canDeferCleanup && !automatic && db.externalCommandWAL && cleanupNeeded && cleanupHook != nil
+		var err error
+		if deferCleanupToCaller {
+			if immediate, ok := db.backend.(interface {
+				CheckpointForImmediateCommandWALCleanup() error
+			}); ok {
+				err = immediate.CheckpointForImmediateCommandWALCleanup()
+			} else {
+				err = checkpoint.CheckpointWithoutCommandWALCleanup()
+			}
+		} else if cleanupAfterBoundary {
+			err = checkpoint.CheckpointWithoutCommandWALCleanup()
+		} else {
+			err = db.backendCheckpointBoundary(automatic)
+		}
+		return deferCleanupToCaller, err
 	}
 	start := time.Now()
 	defer func() {
@@ -32187,13 +32266,15 @@ func (db *DB) checkpointContextWithOptions(ctx context.Context, automatic bool, 
 					return err
 				}
 				backendBoundaryStart := time.Now()
-				err = db.backendCheckpointBoundary(automatic)
+				deferredCleanup, err := runBackendCheckpointBoundary(true)
 				recordCheckpointStageSince(&db.checkpointStageBackendBoundary, backendBoundaryStart)
 				if err != nil {
 					return err
 				}
-				if err := db.cleanupCommandWALCheckpointBoundary(automatic, true); err != nil {
-					return err
+				if !deferredCleanup {
+					if err := db.cleanupCommandWALCheckpointBoundary(automatic, true); err != nil {
+						return err
+					}
 				}
 			}
 			db.checkpointNoopSkips.Add(1)
@@ -32432,13 +32513,14 @@ func (db *DB) checkpointContextWithOptions(ctx context.Context, automatic bool, 
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	cleanupNeeded := commandWALAppliedLSN != 0 || commandWALPublishCovered
 	backendBoundaryStart := time.Now()
-	commitErr := db.backendCheckpointBoundary(automatic)
+	deferredCleanup, commitErr := runBackendCheckpointBoundary(cleanupNeeded)
 	recordCheckpointStageSince(&db.checkpointStageBackendBoundary, backendBoundaryStart)
 	if commitErr != nil {
 		return commitErr
 	}
-	if commandWALAppliedLSN != 0 || commandWALPublishCovered {
+	if cleanupNeeded && !deferredCleanup {
 		if err := db.cleanupCommandWALCheckpointBoundary(automatic, true); err != nil {
 			return err
 		}

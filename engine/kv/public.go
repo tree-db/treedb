@@ -1265,7 +1265,7 @@ func openValidatedWithCacheRole(opts Options, backendOnly bool) (*DB, error) {
 		out.commandWALPointMaxPayloadBytes -= db.RawKVCommandWALMaterializedRIDFrameReserve
 		cached.SetCommandWALCheckpointCutoverHook(out.snapshotPublicCommandWALCheckpointCutover)
 		cached.SetCommandWALCheckpointPublishHook(out.preparePublicCommandWALPendingPublish)
-		cached.SetCommandWALCheckpointCleanupHook(out.cleanupPublicCommandWALCheckpoint)
+		cached.SetDefaultCommandWALCheckpointCleanupHook(out.cleanupPublicCommandWALCheckpoint)
 		cached.SetCommandWALPointAppendHook(out.appendPublicRawKVPointCommandForCached)
 		cached.SetAutoCheckpointWALBytesHooks(out.publicCommandWALAutoCheckpointBytes, backend.NewCommandWALPressureSampler())
 	}
@@ -3047,13 +3047,16 @@ func (db *DB) checkpointCachedForPublicCommandWALContextWithOptions(ctx context.
 		if checkpointErr != nil {
 			return checkpointErr
 		}
+		db.clearPublishedPublicCommandWALPending()
 		preScan := db.backend.StartCommandWALClosedSegmentPreScan()
 		refreshErr := db.refreshPublicCommandWALCheckpointFallback()
 		if refreshErr != nil {
 			preScan.Close()
 			return refreshErr
 		}
-		if err := db.backend.CleanupCommandWALCoveredSegmentsAtCheckpointWithPreScan(true, preScan); err != nil {
+		if err := db.cached.RunDeferredCommandWALCheckpointCleanup(true, func() error {
+			return db.backend.CleanupCommandWALCoveredSegmentsAtCheckpointWithPreScan(true, preScan)
+		}, preScan.Close); err != nil {
 			return err
 		}
 	} else {

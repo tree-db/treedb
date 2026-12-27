@@ -359,6 +359,7 @@ func validateTypedColumnProductionInt64Definition(field TypedStorageField, def t
 		typedcolumn.EncodingDeltaVarint,
 		typedcolumn.EncodingDoubleDeltaVarint,
 		typedcolumn.EncodingDeltaBitpack,
+		typedcolumn.EncodingInt64RLE,
 		typedcolumn.EncodingPCO:
 		return nil
 	default:
@@ -606,6 +607,7 @@ func typedColumnProductionEncodingKnown(encoding typedcolumn.Encoding) bool {
 		typedcolumn.EncodingDeltaVarint,
 		typedcolumn.EncodingDoubleDeltaVarint,
 		typedcolumn.EncodingDeltaBitpack,
+		typedcolumn.EncodingInt64RLE,
 		typedcolumn.EncodingPCO,
 		typedcolumn.EncodingNullableInt64,
 		typedcolumn.EncodingBoolBitpackRLE,

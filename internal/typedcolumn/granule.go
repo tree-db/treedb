@@ -98,6 +98,9 @@ const (
 	// Section-level compact row locator encoding storing primary IDs in
 	// physical part-row order. This is not a column granule codec.
 	EncodingRowLocatorCompact
+	// EncodingInt64RLE is the v1 pure integer run-length encoding for int64
+	// granules: version (1B) | runCount (uvarint) | values[] (zigzag varint) | lengths[] (uvarint).
+	EncodingInt64RLE
 )
 
 func (e Encoding) String() string {
@@ -192,6 +195,8 @@ func (e Encoding) String() string {
 		return "row_locator_runs"
 	case EncodingRowLocatorCompact:
 		return "row_locator_compact"
+	case EncodingInt64RLE:
+		return "int64_rle"
 	default:
 		return fmt.Sprintf("encoding_%d", e)
 	}
@@ -411,6 +416,14 @@ func (r *GranuleReader) int64Cursor(g EncodedGranule) (int64Cursor, error) {
 		if raw[0] != deltaBitpackVersion {
 			return int64Cursor{}, errDeltaBitpackInvalidVersion(raw[0])
 		}
+	case EncodingInt64RLE:
+		rc, valPos, lenPos, err := parseInt64RLEHeaderAndValues(raw, g.Rows)
+		if err != nil {
+			return int64Cursor{}, err
+		}
+		cursor.rleRunCount = rc
+		cursor.rleValPos = valPos
+		cursor.rleLenPos = lenPos
 	case EncodingPCO:
 		vals, err := pco.DecompressInt64(r.values[:0], raw, g.Rows, r.ensurePCOScratch())
 		if err != nil {
@@ -553,6 +566,8 @@ func (r *GranuleReader) CountSumInt64(g EncodedGranule) (int, int64, error) {
 		}
 	case EncodingDeltaBitpack:
 		return countSumDeltaBitpack(raw, g.Rows)
+	case EncodingInt64RLE:
+		return countSumInt64RLE(raw, g.Rows)
 	case EncodingPCO:
 		vals, err := pco.DecompressInt64(r.values[:0], raw, g.Rows, r.ensurePCOScratch())
 		if err != nil {
@@ -593,6 +608,13 @@ func (r *GranuleReader) RangeScanCountInt64(g EncodedGranule, low, high int64) (
 	if low > high || (g.HasMinMax && (high < g.Min || low > g.Max)) {
 		r.values = r.values[:0]
 		return 0, nil
+	}
+	if g.Encoding == EncodingInt64RLE {
+		raw, err := r.decompressPayload(g)
+		if err != nil {
+			return 0, err
+		}
+		return countRangeInt64RLE(raw, g.Rows, low, high)
 	}
 	values, err := r.DecodeInt64(g)
 	if err != nil {
@@ -655,6 +677,12 @@ func decodeInt64Payload(dst []int64, raw []byte, g EncodedGranule) ([]int64, err
 	case EncodingDeltaBitpack:
 		var err error
 		out, err = decodeDeltaBitpack(out, raw, g.Rows)
+		if err != nil {
+			return nil, err
+		}
+	case EncodingInt64RLE:
+		var err error
+		out, err = decodeInt64RLE(out, raw, g.Rows)
 		if err != nil {
 			return nil, err
 		}
@@ -761,6 +789,8 @@ func encodeInt64Payload(dst []byte, values []int64, encoding Encoding) ([]byte, 
 			return dst[:0], nil
 		}
 		return encodeDeltaBitpack(dst, values), nil
+	case EncodingInt64RLE:
+		return encodeInt64RLE(dst, values), nil
 	case EncodingPCO:
 		return pco.CompressInt64(dst, values, nil)
 	default:
@@ -837,6 +867,13 @@ type int64Cursor struct {
 	bpBlockIdx   int
 	bpMinDelta   int64
 	bpBitWidth   uint8
+	rleRunCount  int
+	rleRunIdx    int
+	rleValPos    int
+	rleLenPos    int
+	rleRunRem    uint64
+	rleRunVal    int64
+	rleSumRows   uint64
 	pcoValues    []int64
 }
 
@@ -952,6 +989,36 @@ func (c *int64Cursor) Next() (int64, error) {
 			c.offset = c.bpBlockEnd
 		}
 		return v, nil
+	case EncodingInt64RLE:
+		if c.rleRunRem == 0 {
+			if c.rleRunIdx >= c.rleRunCount {
+				return 0, errInt64RLERunCountMismatch()
+			}
+			uVal, nVal, ok := readUvarintFast(c.raw, c.rleValPos)
+			if !ok {
+				return 0, errInt64RLEMalformedValue()
+			}
+			uLen, nLen, ok := readUvarintFast(c.raw, c.rleLenPos)
+			if !ok {
+				return 0, errInt64RLEMalformedLength()
+			}
+			if uLen == 0 {
+				return 0, errInt64RLEZeroLengthRun()
+			}
+			if uLen > uint64(c.rows)-c.rleSumRows {
+				return 0, errInt64RLERunSumOverflow(c.rows)
+			}
+			c.rleRunVal = unzigzag(uVal)
+			c.rleRunRem = uLen
+			c.rleValPos += nVal
+			c.rleLenPos += nLen
+			c.rleSumRows += uLen
+			c.rleRunIdx++
+			c.offset = c.rleLenPos
+		}
+		c.rleRunRem--
+		c.row++
+		return c.rleRunVal, nil
 	case EncodingPCO:
 		v := c.pcoValues[c.row]
 		c.row++
@@ -967,6 +1034,9 @@ func (c *int64Cursor) Next() (int64, error) {
 func (c *int64Cursor) Finish() error {
 	if c.row != c.rows {
 		return fmt.Errorf("typedcolumn: decoded rows=%d want=%d", c.row, c.rows)
+	}
+	if c.encoding == EncodingInt64RLE && (c.rleRunIdx != c.rleRunCount || c.rleRunRem != 0 || c.rleSumRows != uint64(c.rows)) {
+		return errInt64RLERunCountMismatch()
 	}
 	if c.encoding != EncodingRawInt64 && c.offset != len(c.raw) {
 		return fmt.Errorf("typedcolumn: trailing %s bytes", c.encoding)
@@ -1507,6 +1577,8 @@ func maxGranuleRawPayloadBytes(encoding Encoding, rows int) int {
 		return rows * binary.MaxVarintLen64
 	case EncodingDeltaBitpack:
 		return maxDeltaBitpackRawBytes(rows)
+	case EncodingInt64RLE:
+		return maxInt64RLERawBytes(rows)
 	case EncodingPCO:
 		return pco.MaxEncodedBytes(rows, 8)
 	case EncodingNullableInt64:

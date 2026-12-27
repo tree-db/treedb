@@ -1230,9 +1230,11 @@ func (c *sqlConn) clearActiveTxState(tx *collections.Transaction) {
 		c.inAutocommitConstraintTx = false
 		if (tx != nil && tx.HasStagedDDL()) || len(c.txDDLOps) > 0 {
 			// commitActiveTxWithDDL detaches c.stagedTemplateJSON before calling
-			// clearActiveTx(tx), so detach without clearing maps or reusing the slab.
+			// clearActiveTx(tx), so detach without clearing maps or reusing the
+			// slab or recycling pooled 64 KiB chunks.
 			c.stagedTemplateJSON = nil
 			c.stagedTemplateJSONSlab = nil
+			c.stagedTemplateJSONChunks = nil
 			c.stagedTemplateJSONOversized = false
 		} else {
 			c.resetStagedTemplateJSON()
@@ -1587,10 +1589,66 @@ func openCollectionSharedOptionalInTx(mgr *collections.CollectionManager, tx *co
 }
 
 const (
-	stagedTemplateJSONChunkMinBytes  = 4 << 10  // 4 KiB initial multi-row chunk
-	stagedTemplateJSONChunkMaxBytes  = 64 << 10 // 64 KiB max chunk so surviving entries never pin > 64 KiB
-	stagedTemplateJSONDirectMinBytes = 32 << 10 // entries > 32 KiB get an exact independent copy
+	stagedTemplateJSONChunkMinBytes      = 4 << 10  // 4 KiB initial multi-row chunk
+	stagedTemplateJSONChunkMaxBytes      = 64 << 10 // 64 KiB max chunk so surviving entries never pin > 64 KiB
+	stagedTemplateJSONDirectMinBytes     = 32 << 10 // entries > 32 KiB get an exact independent copy
+	stagedTemplateJSONChunkPoolMaxBytes  = 16 << 20 // 16 MiB global cap of GC-surviving 64 KiB chunks
+	stagedTemplateJSONChunkPoolMaxChunks = stagedTemplateJSONChunkPoolMaxBytes / stagedTemplateJSONChunkMaxBytes
 )
+
+// stagedTemplateJSONChunkPool caches fixed 64 KiB pointer-free byte chunks
+// used by (*sqlConn).setStagedTemplateJSONBatch. Up to 16 MiB (256 chunks) are
+// retained in a strong freelist so steady-state transactions reuse chunks across
+// GC cycles; overflow spills to sync.Pool.
+type stagedTemplateJSONChunkPool struct {
+	mu       sync.Mutex
+	free     [][]byte
+	overflow sync.Pool
+}
+
+var globalStagedTemplateJSONChunkPool stagedTemplateJSONChunkPool
+
+func (p *stagedTemplateJSONChunkPool) get() []byte {
+	p.mu.Lock()
+	if n := len(p.free); n > 0 {
+		chunk := p.free[n-1]
+		p.free[n-1] = nil
+		p.free = p.free[:n-1]
+		p.mu.Unlock()
+		return chunk[:stagedTemplateJSONChunkMaxBytes:stagedTemplateJSONChunkMaxBytes]
+	}
+	p.mu.Unlock()
+	if v := p.overflow.Get(); v != nil {
+		if b := v.(*[]byte); b != nil && cap(*b) == stagedTemplateJSONChunkMaxBytes {
+			return (*b)[:stagedTemplateJSONChunkMaxBytes:stagedTemplateJSONChunkMaxBytes]
+		}
+	}
+	return make([]byte, stagedTemplateJSONChunkMaxBytes)
+}
+
+func (p *stagedTemplateJSONChunkPool) putAll(chunks [][]byte) {
+	if len(chunks) == 0 {
+		return
+	}
+	i := 0
+	p.mu.Lock()
+	for ; i < len(chunks) && len(p.free) < stagedTemplateJSONChunkPoolMaxChunks; i++ {
+		chunk := chunks[i]
+		if cap(chunk) != stagedTemplateJSONChunkMaxBytes {
+			continue
+		}
+		p.free = append(p.free, chunk[:stagedTemplateJSONChunkMaxBytes:stagedTemplateJSONChunkMaxBytes])
+	}
+	p.mu.Unlock()
+	for ; i < len(chunks); i++ {
+		chunk := chunks[i]
+		if cap(chunk) != stagedTemplateJSONChunkMaxBytes {
+			continue
+		}
+		b := chunk[:stagedTemplateJSONChunkMaxBytes:stagedTemplateJSONChunkMaxBytes]
+		p.overflow.Put(&b)
+	}
+}
 
 type stagedTemplateJSONSlab struct {
 	singleOnly bool
@@ -1691,6 +1749,11 @@ func (c *sqlConn) resetStagedTemplateJSON() {
 	} else if len(c.stagedTemplateJSONSlab) > 0 {
 		c.stagedTemplateJSONSlab = c.stagedTemplateJSONSlab[:0]
 	}
+	if len(c.stagedTemplateJSONChunks) > 0 {
+		globalStagedTemplateJSONChunkPool.putAll(c.stagedTemplateJSONChunks)
+		clear(c.stagedTemplateJSONChunks)
+	}
+	c.stagedTemplateJSONChunks = nil
 	if oversized {
 		c.stagedTemplateJSONReuse = nil
 		return
@@ -1800,7 +1863,7 @@ func (c *sqlConn) setStagedTemplateJSONBatch(table string, ids, rawJSONs [][]byt
 		return
 	}
 	c.stagedTemplateJSONOversized = true
-	setStagedTemplateJSONBatch(&c.stagedTemplateJSON, table, ids, rawJSONs)
+	setStagedTemplateJSONBatchPooled(&c.stagedTemplateJSON, table, ids, rawJSONs, &c.stagedTemplateJSONChunks)
 }
 
 func setStagedTemplateJSON(m *map[string]map[string][]byte, table string, id, rawJSON []byte) {
@@ -1822,6 +1885,10 @@ func setStagedTemplateJSON(m *map[string]map[string][]byte, table string, id, ra
 }
 
 func setStagedTemplateJSONBatch(m *map[string]map[string][]byte, table string, ids, rawJSONs [][]byte) {
+	setStagedTemplateJSONBatchPooled(m, table, ids, rawJSONs, nil)
+}
+
+func setStagedTemplateJSONBatchPooled(m *map[string]map[string][]byte, table string, ids, rawJSONs [][]byte, chunks *[][]byte) {
 	n := len(ids)
 	if len(rawJSONs) < n {
 		n = len(rawJSONs)
@@ -1856,21 +1923,26 @@ func setStagedTemplateJSONBatch(m *map[string]map[string][]byte, table string, i
 			return string(id)
 		}
 		if len(keySlab)-keyOff < len(id) {
-			chunkBytes := 0
-			for j := idx; j < n; j++ {
-				sz := len(ids[j])
-				if sz == 0 || sz > stagedTemplateJSONDirectMinBytes {
-					continue
+			if chunks != nil {
+				keySlab = globalStagedTemplateJSONChunkPool.get()
+				*chunks = append(*chunks, keySlab)
+			} else {
+				chunkBytes := 0
+				for j := idx; j < n; j++ {
+					sz := len(ids[j])
+					if sz == 0 || sz > stagedTemplateJSONDirectMinBytes {
+						continue
+					}
+					if chunkBytes+sz > stagedTemplateJSONChunkMaxBytes {
+						break
+					}
+					chunkBytes += sz
 				}
-				if chunkBytes+sz > stagedTemplateJSONChunkMaxBytes {
-					break
+				if chunkBytes < len(id) {
+					chunkBytes = len(id)
 				}
-				chunkBytes += sz
+				keySlab = make([]byte, chunkBytes)
 			}
-			if chunkBytes < len(id) {
-				chunkBytes = len(id)
-			}
-			keySlab = make([]byte, chunkBytes)
 			keyOff = 0
 		}
 		start := keyOff
@@ -1892,21 +1964,26 @@ func setStagedTemplateJSONBatch(m *map[string]map[string][]byte, table string, i
 			continue
 		}
 		if len(buf)-off < len(raw) {
-			chunkBytes := 0
-			for j := i; j < n; j++ {
-				sz := len(rawJSONs[j])
-				if sz == 0 || sz > stagedTemplateJSONDirectMinBytes {
-					continue
+			if chunks != nil {
+				buf = globalStagedTemplateJSONChunkPool.get()
+				*chunks = append(*chunks, buf)
+			} else {
+				chunkBytes := 0
+				for j := i; j < n; j++ {
+					sz := len(rawJSONs[j])
+					if sz == 0 || sz > stagedTemplateJSONDirectMinBytes {
+						continue
+					}
+					if chunkBytes+sz > stagedTemplateJSONChunkMaxBytes {
+						break
+					}
+					chunkBytes += sz
 				}
-				if chunkBytes+sz > stagedTemplateJSONChunkMaxBytes {
-					break
+				if chunkBytes < len(raw) {
+					chunkBytes = len(raw)
 				}
-				chunkBytes += sz
+				buf = make([]byte, chunkBytes)
 			}
-			if chunkBytes < len(raw) {
-				chunkBytes = len(raw)
-			}
-			buf = make([]byte, chunkBytes)
 			off = 0
 		}
 		start := off

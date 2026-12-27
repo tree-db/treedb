@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"sync"
 	"sync/atomic"
+	"time"
 	"unsafe"
 
 	"treedb.dev/collections"
@@ -163,6 +164,11 @@ type columnarLazyDictLikeCache struct {
 	cheapLUTs  [][]uint8
 	cheapOrder []int
 	likeOrder  []int
+	orderer    columnarConjunctOrderer
+}
+
+func (c *columnarLazyDictLikeCache) setAdaptiveReorder(enabled bool) {
+	c.orderer.setEnabled(enabled)
 }
 
 func (c *columnarLazyDictLikeCache) reset() {
@@ -173,6 +179,7 @@ func (c *columnarLazyDictLikeCache) reset() {
 		c.slots[i].evaluated = 0
 		c.slots[i].dictLen = 0
 	}
+	c.orderer.reset()
 }
 
 func (c *columnarLazyDictLikeCache) release() {
@@ -188,6 +195,7 @@ func (c *columnarLazyDictLikeCache) release() {
 	c.cheapLUTs = c.cheapLUTs[:0]
 	c.cheapOrder = c.cheapOrder[:0]
 	c.likeOrder = c.likeOrder[:0]
+	c.orderer.release()
 }
 
 func (c *columnarLazyDictLikeCache) ensurePredCapacity(n int) {
@@ -241,6 +249,13 @@ func (c *columnarLazyDictLikeCache) evalFilter(
 		return fillAllVisibleRowIndices(batch, dstRows), true
 	}
 
+	reorderEnabled := c.orderer.isEnabled()
+	if reorderEnabled {
+		c.orderer.ensurePreds(len(preds))
+	}
+	sampleCheap := reorderEnabled && len(c.cheapOrder) > 1 && c.orderer.shouldSample()
+	sampleLike := reorderEnabled && len(c.likeOrder) > 1 && c.orderer.shouldSample()
+
 	canCachePart := batch.Generation != 0 || batch.PartID != 0
 
 	// If zone maps proved all cheap predicates always-true on this granule,
@@ -272,11 +287,20 @@ func (c *columnarLazyDictLikeCache) evalFilter(
 			}
 			c.cheapLUTs[pi] = slot.lut
 		}
+		if reorderEnabled && c.orderer.likeReordered {
+			c.orderer.applyOrder(c.likeOrder)
+		}
+		if sampleLike {
+			matched := c.evalOrderSampled(batch, preds, c.likeOrder, dstRows[:0])
+			c.orderer.finishGranule(nil, c.likeOrder)
+			return matched, true
+		}
 		return evalColumnarDictFilterMaskWithLUTs(batch, preds, c.cheapLUTs, c.likeOrder, dstRows[:0]), true
 	}
 
 	// Step 1: Build/reuse eager LUTs for cheap dictionary predicates and select
-	// the most selective cheap predicate first.
+	// the most selective cheap predicate first (until Hellerstein reordering
+	// takes over after checkpoint 0).
 	bestCheapDictPos := -1
 	bestCheapDictRatio := 2.0
 	for oi, pi := range c.cheapOrder {
@@ -314,29 +338,48 @@ func (c *columnarLazyDictLikeCache) evalFilter(
 			}
 		}
 	}
-	if len(c.cheapOrder) > 1 && bestCheapDictPos > 0 {
-		if isDictPredKind(preds[c.cheapOrder[0]].kind) || bestCheapDictRatio <= 0.25 {
-			c.cheapOrder[0], c.cheapOrder[bestCheapDictPos] = c.cheapOrder[bestCheapDictPos], c.cheapOrder[0]
+	if len(c.cheapOrder) > 1 {
+		if reorderEnabled && c.orderer.cheapReordered {
+			c.orderer.applyOrder(c.cheapOrder)
+		} else if bestCheapDictPos > 0 {
+			if isDictPredKind(preds[c.cheapOrder[0]].kind) || bestCheapDictRatio <= 0.25 {
+				c.cheapOrder[0], c.cheapOrder[bestCheapDictPos] = c.cheapOrder[bestCheapDictPos], c.cheapOrder[0]
+			}
 		}
 	}
 
 	// Evaluate all cheap predicates first into matched.
-	matched := evalColumnarDictFilterMaskWithLUTs(batch, preds, c.cheapLUTs, c.cheapOrder, dstRows[:0])
+	var matched []int
+	if sampleCheap {
+		matched = c.evalOrderSampled(batch, preds, c.cheapOrder, dstRows[:0])
+	} else {
+		matched = evalColumnarDictFilterMaskWithLUTs(batch, preds, c.cheapLUTs, c.cheapOrder, dstRows[:0])
+	}
 	if len(matched) == 0 || len(c.likeOrder) == 0 {
+		if sampleCheap || sampleLike {
+			c.orderer.finishGranule(c.cheapOrder, nil)
+		}
 		return matched, true
 	}
 
-	// Step 2: Order expensive dict-LIKE predicates with positive LIKE ahead of
-	// negated NOT LIKE so selective positive predicates prune `matched` first
-	// (e.g., Q22: `Title LIKE '%Google%'` before `URL NOT LIKE '%.google.%'`).
+	// Step 2: Order expensive dict-LIKE predicates within likeOrder. Before
+	// Hellerstein checkpoint 0, keep positive LIKE ahead of negated NOT LIKE so
+	// selective positive predicates prune `matched` first (e.g., Q22:
+	// `Title LIKE '%Google%'` before `URL NOT LIKE '%.google.%'`). After
+	// checkpoint 0, apply the checkpointed Hellerstein order strictly within
+	// likeOrder (never hoisting dict-LIKE ahead of cheap predicates).
 	if len(c.likeOrder) > 1 {
-		pos := 0
-		for i := 0; i < len(c.likeOrder); i++ {
-			if !preds[c.likeOrder[i]].negated {
-				if i != pos {
-					c.likeOrder[pos], c.likeOrder[i] = c.likeOrder[i], c.likeOrder[pos]
+		if reorderEnabled && c.orderer.likeReordered {
+			c.orderer.applyOrder(c.likeOrder)
+		} else {
+			pos := 0
+			for i := 0; i < len(c.likeOrder); i++ {
+				if !preds[c.likeOrder[i]].negated {
+					if i != pos {
+						c.likeOrder[pos], c.likeOrder[i] = c.likeOrder[i], c.likeOrder[pos]
+					}
+					pos++
 				}
-				pos++
 			}
 		}
 	}
@@ -348,20 +391,37 @@ func (c *columnarLazyDictLikeCache) evalFilter(
 		if len(matched) == 0 {
 			break
 		}
+		var seen int
+		var t0 time.Time
+		if sampleLike {
+			seen = len(matched)
+			t0 = time.Now()
+		}
 		p := &preds[pi]
 		col := &batch.Columns[p.slotIdx]
 		dLen := dictColumnLen(col)
 		if dLen == 0 {
-			return matched[:0], true
+			matched = matched[:0]
+			if sampleLike {
+				c.orderer.record(pi, seen, 0, time.Since(t0).Nanoseconds())
+			}
+			break
 		}
 		slot := &c.slots[pi]
 		samePart := slot.matchesPart(canCachePart, batch, dLen)
 
 		if samePart && slot.eager {
 			if slot.impossible {
-				return matched[:0], true
+				matched = matched[:0]
+				if sampleLike {
+					c.orderer.record(pi, seen, 0, time.Since(t0).Nanoseconds())
+				}
+				break
 			}
 			matched = filterMatchedByEagerDictLUT(col, slot.lut, matched)
+			if sampleLike {
+				c.orderer.record(pi, seen, len(matched), time.Since(t0).Nanoseconds())
+			}
 			continue
 		}
 
@@ -385,9 +445,16 @@ func (c *columnarLazyDictLikeCache) evalFilter(
 			slot.evaluated = dLen
 			lazyDictLikeEagerFallbacks.Add(1)
 			if hits == 0 {
-				return matched[:0], true
+				matched = matched[:0]
+				if sampleLike {
+					c.orderer.record(pi, seen, 0, time.Since(t0).Nanoseconds())
+				}
+				break
 			}
 			matched = filterMatchedByEagerDictLUT(col, lut, matched)
+			if sampleLike {
+				c.orderer.record(pi, seen, len(matched), time.Since(t0).Nanoseconds())
+			}
 			continue
 		}
 
@@ -413,9 +480,146 @@ func (c *columnarLazyDictLikeCache) evalFilter(
 		if newlyTested > 0 {
 			lazyDictLikeCodesTested.Add(int64(newlyTested))
 		}
+		if sampleLike {
+			c.orderer.record(pi, seen, len(matched), time.Since(t0).Nanoseconds())
+		}
 	}
 
+	if sampleCheap || sampleLike {
+		c.orderer.finishGranule(c.cheapOrder, c.likeOrder)
+	}
 	return matched, true
+}
+
+// evalOrderSampled evaluates each conjunct in order sequentially while
+// recording per-conjunct (seenRows, keptRows, costNs) into c.orderer. Only
+// called during the first adaptiveConjunctSampleGranules granules per worker.
+func (c *columnarLazyDictLikeCache) evalOrderSampled(
+	batch *collections.ProjectedColumnBatch,
+	preds []columnarFastPred,
+	order []int,
+	dstRows []int,
+) []int {
+	if len(order) == 0 {
+		return dstRows[:0]
+	}
+	seen0 := batch.Rows
+	if batch.Visible != nil {
+		seen0 = int(columnarBatchVisibleRows(batch))
+	}
+	single := [1]int{order[0]}
+	t0 := time.Now()
+	matched := evalColumnarDictFilterMaskWithLUTs(batch, preds, c.cheapLUTs, single[:], dstRows[:0])
+	c.orderer.record(order[0], seen0, len(matched), time.Since(t0).Nanoseconds())
+
+	for oi := 1; oi < len(order) && len(matched) > 0; oi++ {
+		pi := order[oi]
+		seen := len(matched)
+		t := time.Now()
+		matched = refineMatchedByFastPred(batch, &preds[pi], c.cheapLUTs[pi], matched)
+		c.orderer.record(pi, seen, len(matched), time.Since(t).Nanoseconds())
+	}
+	return matched
+}
+
+// refineMatchedByFastPred mirrors the refinement loop of
+// evalColumnarDictFilterMaskWithLUTs for a single predicate so per-conjunct
+// cost/selectivity sampling during the first 8 granules preserves identical
+// three-valued NULL/missing semantics and inner-loop performance.
+func refineMatchedByFastPred(
+	batch *collections.ProjectedColumnBatch,
+	p *columnarFastPred,
+	lut []uint8,
+	out []int,
+) []int {
+	n := batch.Rows
+	col := &batch.Columns[p.slotIdx]
+	nullable := col.Valid != nil || col.Missing != nil
+	w := 0
+	switch p.kind {
+	case colPredIsNull, colPredIsNotNull:
+		isNotNull := p.kind == colPredIsNotNull
+		if columnarColumnHasNoNulls(col, n) {
+			if isNotNull {
+				w = len(out)
+			}
+			break
+		}
+		fullCheck := columnarColumnNeedsFullNullCheck(col, n)
+		for _, r := range out {
+			if columnarNullPredRowMatches(col, r, isNotNull, fullCheck) {
+				out[w] = r
+				w++
+			}
+		}
+	case colPredIntEq:
+		v, vals := p.intVal, col.Int64s
+		for _, r := range out {
+			if (!nullable || !columnarRowIsNullOrMissing(col, r)) && vals[r] == v {
+				out[w] = r
+				w++
+			}
+		}
+	case colPredIntNeq:
+		v, vals := p.intVal, col.Int64s
+		for _, r := range out {
+			if (!nullable || !columnarRowIsNullOrMissing(col, r)) && vals[r] != v {
+				out[w] = r
+				w++
+			}
+		}
+	case colPredIntLt:
+		v, vals := p.intVal, col.Int64s
+		for _, r := range out {
+			if (!nullable || !columnarRowIsNullOrMissing(col, r)) && vals[r] < v {
+				out[w] = r
+				w++
+			}
+		}
+	case colPredIntLte:
+		v, vals := p.intVal, col.Int64s
+		for _, r := range out {
+			if (!nullable || !columnarRowIsNullOrMissing(col, r)) && vals[r] <= v {
+				out[w] = r
+				w++
+			}
+		}
+	case colPredIntGt:
+		v, vals := p.intVal, col.Int64s
+		for _, r := range out {
+			if (!nullable || !columnarRowIsNullOrMissing(col, r)) && vals[r] > v {
+				out[w] = r
+				w++
+			}
+		}
+	case colPredIntGte:
+		v, vals := p.intVal, col.Int64s
+		for _, r := range out {
+			if (!nullable || !columnarRowIsNullOrMissing(col, r)) && vals[r] >= v {
+				out[w] = r
+				w++
+			}
+		}
+	case colPredIntIn:
+		set, neg, vals := p.intSet, p.negated, col.Int64s
+		for _, r := range out {
+			if nullable && columnarRowIsNullOrMissing(col, r) {
+				continue
+			}
+			_, ok := set[vals[r]]
+			if ok != neg {
+				out[w] = r
+				w++
+			}
+		}
+	case colPredDictLike, colPredDictMultiLike, colPredDictEq, colPredDictNeq, colPredDictLt, colPredDictLte, colPredDictGt, colPredDictGte, colPredDictIn:
+		if codesU32 := col.DictCodesU32; len(codesU32) > 0 {
+			w = evalDictPredRefine(codesU32, col, lut, nullable, out)
+		} else {
+			w = evalDictPredRefine(col.DictCodes, col, lut, nullable, out)
+		}
+	}
+	return out[:w]
 }
 
 func filterMatchedByEagerDictLUT(col *collections.ProjectedColumnSlice, lut []uint8, matched []int) []int {

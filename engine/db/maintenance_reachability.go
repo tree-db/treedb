@@ -1208,11 +1208,21 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 				*wr.ptrs = append(*wr.ptrs, scannedPtr{pageID: pageID, ptr: ptr})
 			}
 			var win *valuelog.ReadAheadWindow
+			ensureWin := func() *valuelog.ReadAheadWindow {
+				if win == nil {
+					win = acquireLeafBatchReadAheadWindow()
+				}
+				return win
+			}
+			defer func() {
+				if win != nil {
+					releaseLeafBatchReadAheadWindow(win)
+				}
+			}()
 			var seqReader *valuelog.SequentialReader
 			var scratch []byte
 			if runValueLog {
-				win = acquireLeafBatchReadAheadWindow()
-				defer releaseLeafBatchReadAheadWindow(win)
+				win = ensureWin()
 				scratch = make([]byte, 0, page.PageSize)
 				if set, ok := snap.reader.vlogs.(*valuelog.Set); ok && set != nil {
 					seqReader = set.NewSequentialReader()
@@ -1271,25 +1281,28 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 				}
 				if firstPtr.IsGrouped() {
 					// Choose whether to route header decode through the worker's
-					// 128 KiB ReadAheadWindow: share &win only when runNeedValueLog
+					// 128 KiB ReadAheadWindow: share win only when runNeedValueLog
 					// is about to read the same frame payload immediately below,
 					// or when the next distinct fallback frame in this chunk falls
 					// within the same 128 KiB window. Otherwise issue a direct <=3 KiB
 					// header ReadAt to avoid 32x read amplification on sparse runs.
+					// Leaf-totals-only scans (!runValueLog) acquire win lazily here
+					// so dense fallback runs keep read-ahead without allocating a
+					// window for sparse runs.
 					var frameWin *valuelog.ReadAheadWindow
 					if runNeedValueLog {
-						frameWin = win
-					} else if win != nil {
+						frameWin = ensureWin()
+					} else {
 						vptr := firstPtr.ValuePtr()
 						start := int64(firstPtr.Offset - 4)
-						if win.Contains(vptr.FileID, start, len(headerPrefixBuf)) {
+						if win != nil && win.Contains(vptr.FileID, start, len(headerPrefixBuf)) {
 							frameWin = win
 						} else if runEnd < r.end &&
 							pendingOuterLeaves[runEnd].needLeafTotals &&
 							pendingOuterLeaves[runEnd].fileID == first.fileID &&
 							pendingOuterLeaves[runEnd].offset >= first.offset &&
 							pendingOuterLeaves[runEnd].offset-first.offset <= uint64(valuelog.ReadAheadWindowSlotBytes-len(headerPrefixBuf)) {
-							frameWin = win
+							frameWin = ensureWin()
 						}
 					}
 					firstRecLen := firstPtr.RecordLength()
@@ -2022,9 +2035,16 @@ func acquireReachabilityScannedPtrBuf(initCap int) *[]scannedPtr {
 	return &buf
 }
 
+// reachabilityScannedPtrReleaseHook is a test-only hook invoked once per
+// released scannedPtr buffer pointer (nil in production).
+var reachabilityScannedPtrReleaseHook func(*[]scannedPtr)
+
 func releaseReachabilityScannedPtrBuf(bp *[]scannedPtr) {
 	if bp == nil {
 		return
+	}
+	if reachabilityScannedPtrReleaseHook != nil {
+		reachabilityScannedPtrReleaseHook(bp)
 	}
 	if cap(*bp) == 0 || cap(*bp) > maxPooledReachabilitySliceCap {
 		*bp = nil

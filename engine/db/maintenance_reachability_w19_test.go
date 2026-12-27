@@ -2,6 +2,7 @@ package db
 
 import (
 	"context"
+	"errors"
 	"maps"
 	"reflect"
 	"runtime"
@@ -12,6 +13,19 @@ import (
 	"treedb.dev/engine/page"
 	"treedb.dev/internal/valuelog"
 )
+
+type cancelAfterErrCallsCtx struct {
+	context.Context
+	failAt int64
+	calls  atomic.Int64
+}
+
+func (c *cancelAfterErrCallsCtx) Err() error {
+	if c.calls.Add(1) >= c.failAt {
+		return context.Canceled
+	}
+	return nil
+}
 
 func TestW19Reach_RepeatedScanEquivalence(t *testing.T) {
 	d, cleanup := buildReachabilityOuterLeafBenchDB(t, 4096)
@@ -100,7 +114,9 @@ func TestW19Reach_RepeatedScanEquivalence(t *testing.T) {
 }
 
 func TestW19Reach_ErrorPathReturnsBuffersNoDoublePutOrLeak(t *testing.T) {
-	d, cleanup := buildReachabilityOuterLeafBenchDB(t, 4096)
+	// 16,384 keys produce >128 outer leaves so GOMAXPROCS(1) hits multiple
+	// ctx.Err() checks (every 64 leaves) inside processRange after borrowing.
+	d, cleanup := buildReachabilityOuterLeafBenchDB(t, 16384)
 	defer cleanup()
 
 	snap := d.AcquireSnapshot()
@@ -156,12 +172,96 @@ func TestW19Reach_ErrorPathReturnsBuffersNoDoublePutOrLeak(t *testing.T) {
 		t.Fatalf("expected merge error when value-log segment %d is omitted", removedID)
 	}
 
-	// 2. Worker-error path: pre-canceled context returns error cleanly.
-	canceledCtx, cancel := context.WithCancel(context.Background())
-	cancel()
-	if _, err := d.maintenanceReachabilityScan(canceledCtx, snap, opts); err == nil {
-		t.Fatal("expected error for canceled context")
+	// 2. Worker-error path: inject cancellation strictly AFTER a worker has
+	// recorded at least one pointer (borrowing from reachabilityScannedPtrBufPool)
+	// and verify every borrowed buffer is released exactly once before scan exit.
+	prevProcs := runtime.GOMAXPROCS(1)
+	defer runtime.GOMAXPROCS(prevProcs)
+	origNew := reachabilityScannedPtrBufPool.New
+	origHook := reachabilityScannedPtrReleaseHook
+	defer func() {
+		reachabilityScannedPtrBufPool.New = origNew
+		reachabilityScannedPtrReleaseHook = origHook
+	}()
+
+	var (
+		trackMu       sync.Mutex
+		borrowedPtrs  []*[]scannedPtr
+		releasedCount map[*[]scannedPtr]int
+	)
+	resetTracking := func() {
+		trackMu.Lock()
+		borrowedPtrs = nil
+		releasedCount = make(map[*[]scannedPtr]int)
+		trackMu.Unlock()
+		runtime.GC()
+		runtime.GC()
 	}
+	reachabilityScannedPtrBufPool.New = func() any {
+		buf := make([]scannedPtr, 0, 64)
+		bp := &buf
+		trackMu.Lock()
+		borrowedPtrs = append(borrowedPtrs, bp)
+		trackMu.Unlock()
+		return bp
+	}
+	reachabilityScannedPtrReleaseHook = func(bp *[]scannedPtr) {
+		trackMu.Lock()
+		releasedCount[bp]++
+		trackMu.Unlock()
+	}
+
+	triggeredMidWorker := false
+	for failAt := int64(1); failAt <= 512; failAt++ {
+		resetTracking()
+		ctx := &cancelAfterErrCallsCtx{
+			Context: context.Background(),
+			failAt:  failAt,
+		}
+		_, err := d.maintenanceReachabilityScan(ctx, snap, opts)
+		trackMu.Lock()
+		borrowed := append([]*[]scannedPtr(nil), borrowedPtrs...)
+		released := maps.Clone(releasedCount)
+		trackMu.Unlock()
+		if len(borrowed) == 0 {
+			continue
+		}
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("failAt=%d: expected context.Canceled after borrow, got err=%v", failAt, err)
+		}
+		for _, bp := range borrowed {
+			if got := released[bp]; got != 1 {
+				t.Fatalf("failAt=%d: worker-error borrowed buffer %p released %d times, want 1", failAt, bp, got)
+			}
+		}
+		triggeredMidWorker = true
+		break
+	}
+	if !triggeredMidWorker {
+		t.Fatal("failed to trigger worker cancellation after borrowing scannedPtr buffer")
+	}
+
+	// Verify merge-error path also releases every borrowed buffer exactly once.
+	resetTracking()
+	if err := runWithBrokenState(); err == nil {
+		t.Fatal("expected merge error on tracked run")
+	}
+	trackMu.Lock()
+	mergeBorrowed := append([]*[]scannedPtr(nil), borrowedPtrs...)
+	mergeReleased := maps.Clone(releasedCount)
+	trackMu.Unlock()
+	if len(mergeBorrowed) == 0 {
+		t.Fatal("expected merge-error scan to borrow at least one scannedPtr buffer")
+	}
+	for _, bp := range mergeBorrowed {
+		if got := mergeReleased[bp]; got != 1 {
+			t.Fatalf("merge-error borrowed buffer %p released %d times, want 1", bp, got)
+		}
+	}
+
+	// Restore pool hooks before cap-bound checks and post-error equivalence scan.
+	reachabilityScannedPtrBufPool.New = origNew
+	reachabilityScannedPtrReleaseHook = origHook
 
 	// 3. Subsequent healthy scan must succeed identically with no corruption.
 	afterErr, err := d.maintenanceReachabilityScan(context.Background(), snap, opts)
@@ -213,43 +313,6 @@ func TestW19Reach_ErrorPathReturnsBuffersNoDoublePutOrLeak(t *testing.T) {
 		t.Fatal("expected oversized pendingOuterLeaf buffer backing slice to be dropped")
 	}
 	releaseReachabilityPendingOuterLeaves(nil)
-
-	// Re-run merge-error path with a tracked pool New constructor and single
-	// canary buffer under GOMAXPROCS(1): verify acquire occurred and that the
-	// canary *[]scannedPtr is never double-put (hits <= 1; Go's -race runtime
-	// may randomly drop sync.Pool entries).
-	prevProcs := runtime.GOMAXPROCS(1)
-	defer runtime.GOMAXPROCS(prevProcs)
-	origNew := reachabilityScannedPtrBufPool.New
-	var newCalls atomic.Int64
-	reachabilityScannedPtrBufPool.New = func() any {
-		newCalls.Add(1)
-		buf := make([]scannedPtr, 0, 64)
-		return &buf
-	}
-	defer func() { reachabilityScannedPtrBufPool.New = origNew }()
-	runtime.GC()
-	runtime.GC()
-
-	canary := make([]scannedPtr, 0, 4096)
-	canaryBP := &canary
-	reachabilityScannedPtrBufPool.Put(canaryBP)
-	if err := runWithBrokenState(); err == nil {
-		t.Fatal("expected merge error on canary run")
-	}
-	hits := 0
-	for i := 0; i < 8; i++ {
-		p := reachabilityScannedPtrBufPool.Get()
-		if p == nil {
-			continue
-		}
-		if p.(*[]scannedPtr) == canaryBP {
-			hits++
-		}
-	}
-	if hits > 1 {
-		t.Fatalf("canary *[]scannedPtr double-put after merge error: hits=%d", hits)
-	}
 }
 
 func TestW19Reach_DirectRefCountsSkipsPtrBufPool(t *testing.T) {

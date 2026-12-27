@@ -315,8 +315,10 @@ func hashTextV2RewriteBlockKey(k textV2RewriteBlockKey) uint64 {
 }
 
 const (
-	textV2RewriteBlockCacheMinSlots   = 8
-	textV2RewriteBlockCacheSketchSize = 512
+	textV2RewriteBlockCacheMinSlots      = 8
+	textV2RewriteBlockCacheSketchSize    = 512
+	textV2RewriteNormPoolMaxEntryCount   = 4096
+	textV2RewriteNormPoolMaxTotalEntries = 65536
 )
 
 func textV2RewriteBlockCacheMinIndexBytes() int {
@@ -366,6 +368,54 @@ type textV2RewriteBlockCache struct {
 	normReader       *backenddb.SnapshotRootReader
 	docMapReader     *backenddb.SnapshotRootReader
 	rawScratch       []byte
+
+	normEntryPool        map[int][][]textV2RewriteValidityEntry
+	normEntryPoolEntries int
+}
+
+func (cache *textV2RewriteBlockCache) borrowValidityEntries(entryCount int) []textV2RewriteValidityEntry {
+	if entryCount <= 0 {
+		return nil
+	}
+	if cache != nil && entryCount <= textV2RewriteNormPoolMaxEntryCount && cache.normEntryPool != nil {
+		bucket := cache.normEntryPool[entryCount]
+		if n := len(bucket); n > 0 {
+			entries := bucket[n-1]
+			bucket[n-1] = nil
+			cache.normEntryPool[entryCount] = bucket[:n-1]
+			cache.normEntryPoolEntries -= cap(entries)
+			if cap(entries) == entryCount {
+				return entries[:0]
+			}
+		}
+	}
+	return make([]textV2RewriteValidityEntry, 0, entryCount)
+}
+
+func (cache *textV2RewriteBlockCache) recycleValidityEntries(entries []textV2RewriteValidityEntry) {
+	if cache == nil {
+		return
+	}
+	entryCap := cap(entries)
+	if entryCap <= 0 || entryCap > textV2RewriteNormPoolMaxEntryCount {
+		return
+	}
+	if entryCap > textV2RewriteNormPoolMaxTotalEntries-cache.normEntryPoolEntries {
+		return
+	}
+	if cache.normEntryPool == nil {
+		cache.normEntryPool = make(map[int][][]textV2RewriteValidityEntry)
+	}
+	cache.normEntryPool[entryCap] = append(cache.normEntryPool[entryCap], entries[:0])
+	cache.normEntryPoolEntries += entryCap
+}
+
+func (cache *textV2RewriteBlockCache) clearValidityEntryPool() {
+	if cache == nil {
+		return
+	}
+	cache.normEntryPool = nil
+	cache.normEntryPoolEntries = 0
 }
 
 func (cache *textV2RewriteBlockCache) encodeBlockKey(blockStart uint64) []byte {
@@ -502,6 +552,7 @@ func (cache *textV2RewriteBlockCache) close() {
 	cache.transientCharge = 0
 	clear(cache.freqSketch[:])
 	cache.sketchOps = 0
+	cache.clearValidityEntryPool()
 	if cache.cowLease != nil {
 		cache.cowLease.Close()
 		cache.cowLease = nil
@@ -575,6 +626,10 @@ func (cache *textV2RewriteBlockCache) reclaimOne() bool {
 		cache.dropIndex()
 		return true
 	}
+	if cache.normEntryPoolEntries > 0 {
+		cache.clearValidityEntryPool()
+		return true
+	}
 	return false
 }
 
@@ -590,6 +645,10 @@ func (cache *textV2RewriteBlockCache) reclaimAll() bool {
 	}
 	if cache.slots != nil || cache.nodes != nil || cache.slotCharge > 0 || cache.nodeCharge > 0 {
 		cache.dropIndex()
+		reclaimed = true
+	}
+	if cache.normEntryPoolEntries > 0 {
+		cache.clearValidityEntryPool()
 		reclaimed = true
 	}
 	return reclaimed
@@ -806,6 +865,7 @@ func (cache *textV2RewriteBlockCache) evictHandle(h int32) {
 	cache.removeHandle(h)
 	cache.entryRetainedBytes -= node.entryBytes
 	cowBytes := node.cowBytes
+	entries := node.entries
 	*node = textV2RewriteCachedBlock{next: cache.freeHead}
 	cache.freeHead = h
 	cache.count--
@@ -814,6 +874,7 @@ func (cache *textV2RewriteBlockCache) evictHandle(h int32) {
 	if cowBytes > 0 {
 		cache.releaseDecoded(cowBytes)
 	}
+	cache.recycleValidityEntries(entries)
 }
 
 func (cache *textV2RewriteBlockCache) evictTail() {
@@ -1035,6 +1096,7 @@ func (cache *textV2RewriteBlockCache) putWithAdmit(key textV2RewriteBlockKey, de
 			return false, nil
 		}
 		oldCow := node.cowBytes
+		oldEntries := node.entries
 		cache.entryRetainedBytes = cache.entryRetainedBytes - node.entryBytes + entryBytes
 		node.entries = decoded.entries
 		node.entryBytes = entryBytes
@@ -1042,6 +1104,9 @@ func (cache *textV2RewriteBlockCache) putWithAdmit(key textV2RewriteBlockKey, de
 		cache.moveToFrontHandle(existingH)
 		if oldCow > 0 {
 			cache.releaseDecoded(oldCow)
+		}
+		if cap(oldEntries) > 0 && (cap(decoded.entries) == 0 || &oldEntries[:1][0] != &decoded.entries[:1][0]) {
+			cache.recycleValidityEntries(oldEntries)
 		}
 		if newTotal > maxBytes {
 			for cache.tail != 0 && cache.tail != existingH && cache.entryRetainedBytes+cache.indexBytes()+cache.scratchBytes() > maxBytes {
@@ -1334,23 +1399,39 @@ func decodeTextV2RewriteNormBlock(raw []byte) (textV2RewriteDecodedBlock, error)
 }
 
 func decodeTextV2RewriteNormBlockWithAdmit(raw []byte, reserve func(int) (uint64, error), release func(uint64)) (_ textV2RewriteDecodedBlock, retErr error) {
+	return decodeTextV2RewriteNormBlockWithAdmitPool(raw, reserve, release, nil)
+}
+
+func decodeTextV2RewriteNormBlockWithAdmitPool(raw []byte, reserve func(int) (uint64, error), release func(uint64), pool *textV2RewriteBlockCache) (_ textV2RewriteDecodedBlock, retErr error) {
 	cur, blockStart, blockSize, fieldCount, entryCount, err := parseTextV2RewriteNormBlockHeader(raw)
 	if err != nil {
 		return textV2RewriteDecodedBlock{}, err
 	}
 	var cowBytes uint64
+	var entries []textV2RewriteValidityEntry
 	if reserve != nil {
 		cowBytes, err = reserve(int(entryCount))
 		if err != nil {
 			return textV2RewriteDecodedBlock{}, err
 		}
 		defer func() {
-			if retErr != nil && release != nil {
-				release(cowBytes)
+			if retErr != nil {
+				if release != nil {
+					release(cowBytes)
+				}
+				if pool != nil && entries != nil {
+					pool.recycleValidityEntries(entries)
+				}
 			}
 		}()
+		if pool != nil {
+			entries = pool.borrowValidityEntries(int(entryCount))
+		} else {
+			entries = make([]textV2RewriteValidityEntry, 0, int(entryCount))
+		}
+	} else {
+		entries = make([]textV2RewriteValidityEntry, 0, int(entryCount))
 	}
-	entries := make([]textV2RewriteValidityEntry, 0, int(entryCount))
 	var prev uint64
 	for i := uint64(0); i < entryCount; i++ {
 		ordinal, err := cur.readUvarint()
@@ -1606,7 +1687,7 @@ func (cache *textV2RewriteBlockCache) normEntryNativeMiss(
 			return scanErr
 		}
 		var decodeErr error
-		res.decoded, decodeErr = decodeTextV2RewriteNormBlockWithAdmit(raw, cache.reserveDecoded, cache.releaseDecoded)
+		res.decoded, decodeErr = decodeTextV2RewriteNormBlockWithAdmitPool(raw, cache.reserveDecoded, cache.releaseDecoded, cache)
 		if decodeErr != nil {
 			return decodeErr
 		}
@@ -1668,7 +1749,7 @@ func (cache *textV2RewriteBlockCache) normBlockAt(snap *backenddb.Snapshot, cata
 			defer cache.releaseSource()
 			return catalog.nativeText.withRecordAdmitted(ctx.normBlocksRootName, blockKey, cache.reserveSource, func(raw []byte) error {
 				var decodeErr error
-				decoded, decodeErr = decodeTextV2RewriteNormBlockWithAdmit(raw, cache.reserveDecoded, cache.releaseDecoded)
+				decoded, decodeErr = decodeTextV2RewriteNormBlockWithAdmitPool(raw, cache.reserveDecoded, cache.releaseDecoded, cache)
 				return decodeErr
 			})
 		}()
@@ -1686,18 +1767,20 @@ func (cache *textV2RewriteBlockCache) normBlockAt(snap *backenddb.Snapshot, cata
 		if !found {
 			return nil, 0, false, errMalformedTextStorage("missing text-v2 norm block %d", blockStart)
 		}
-		decoded, err = decodeTextV2RewriteNormBlockWithAdmit(raw, cache.reserveDecoded, cache.releaseDecoded)
+		decoded, err = decodeTextV2RewriteNormBlockWithAdmitPool(raw, cache.reserveDecoded, cache.releaseDecoded, cache)
 		if err != nil {
 			return nil, 0, false, err
 		}
 	}
 	if decoded.blockStart != blockStart || decoded.blockSize != textV2DefaultNormBlockSize || decoded.fieldCount != uint32(len(ctx.fieldNames)) {
 		cache.releaseDecoded(decoded.cowBytes)
+		cache.recycleValidityEntries(decoded.entries)
 		return nil, 0, false, errMalformedTextStorage("text-v2 norm block key/value mismatch")
 	}
 	cached, err := cache.putWithFreq(key, decoded, candFreq)
 	if err != nil {
 		cache.releaseDecoded(decoded.cowBytes)
+		cache.recycleValidityEntries(decoded.entries)
 		return nil, 0, false, err
 	}
 	return decoded.entries, decoded.cowBytes, cached, nil
@@ -1755,7 +1838,7 @@ func (cache *textV2RewriteBlockCache) normEntry(snap *backenddb.Snapshot, catalo
 				return textV2RewriteValidityEntry{}, false, err
 			}
 		} else {
-			res.decoded, err = decodeTextV2RewriteNormBlockWithAdmit(raw, cache.reserveDecoded, cache.releaseDecoded)
+			res.decoded, err = decodeTextV2RewriteNormBlockWithAdmitPool(raw, cache.reserveDecoded, cache.releaseDecoded, cache)
 			if err != nil {
 				return textV2RewriteValidityEntry{}, false, err
 			}
@@ -1767,6 +1850,7 @@ func (cache *textV2RewriteBlockCache) normEntry(snap *backenddb.Snapshot, catalo
 	if res.blockStart != blockStart || res.blockSize != textV2DefaultNormBlockSize || res.fieldCount != uint32(len(ctx.fieldNames)) {
 		if res.admit {
 			cache.releaseDecoded(res.decoded.cowBytes)
+			cache.recycleValidityEntries(res.decoded.entries)
 		}
 		return textV2RewriteValidityEntry{}, false, errMalformedTextStorage("text-v2 norm block key/value mismatch")
 	}
@@ -1783,11 +1867,13 @@ func (cache *textV2RewriteBlockCache) normEntry(snap *backenddb.Snapshot, catalo
 		cached, err := cache.putWithFreq(key, res.decoded, candFreq)
 		if err != nil {
 			cache.releaseDecoded(res.decoded.cowBytes)
+			cache.recycleValidityEntries(res.decoded.entries)
 			return textV2RewriteValidityEntry{}, false, err
 		}
 		entry, found = findTextV2RewriteValidityEntry(res.decoded.entries, ordinal)
 		if !cached {
 			cache.releaseDecoded(res.decoded.cowBytes)
+			cache.recycleValidityEntries(res.decoded.entries)
 		}
 	}
 	if !found {

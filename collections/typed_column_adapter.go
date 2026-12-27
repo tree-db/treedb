@@ -188,14 +188,43 @@ type typedColumnAdapterTypeMapping struct {
 	Encoding   typedcolumn.Encoding
 }
 
+type typedColumnAdapterDictOrder uint8
+
+const (
+	typedColumnAdapterDictOrderUnknown typedColumnAdapterDictOrder = iota
+	typedColumnAdapterDictOrderSorted
+	typedColumnAdapterDictOrderUnsorted
+)
+
 type typedColumnAdapterColumn struct {
 	Field                  TypedStorageField
 	Definition             typedcolumn.ColumnDefinition
 	Dictionary             map[string]int64
 	ReverseDictionary      map[int64]string
 	DictionaryValuesByCode []string
+	dictValuesOrder        typedColumnAdapterDictOrder
 	cachedProjectedDict    *columnBlockCachedDict
 	FixedWidthEncoding     ColumnFixedWidthEncoding
+}
+
+func (c *typedColumnAdapterColumn) setDictionaryValuesByCode(values []string, knownSorted bool) {
+	c.DictionaryValuesByCode = values
+	if knownSorted || typedColumnAdapterStringSliceSorted(values) {
+		c.dictValuesOrder = typedColumnAdapterDictOrderSorted
+	} else {
+		c.dictValuesOrder = typedColumnAdapterDictOrderUnsorted
+	}
+}
+
+func (c typedColumnAdapterColumn) dictValuesSorted() bool {
+	switch c.dictValuesOrder {
+	case typedColumnAdapterDictOrderSorted:
+		return true
+	case typedColumnAdapterDictOrderUnsorted:
+		return false
+	default:
+		return typedColumnAdapterStringSliceSorted(c.DictionaryValuesByCode)
+	}
 }
 
 type typedColumnAdapterDictionaryMode struct {
@@ -2006,7 +2035,7 @@ func typedColumnAdapterPartFromDecodedImageWithDiagnostics(opts typedColumnAdapt
 					}
 					return nil, err
 				}
-				columns[i].DictionaryValuesByCode = valuesByCode
+				columns[i].setDictionaryValuesByCode(valuesByCode, true)
 			}
 		}
 	}
@@ -2114,7 +2143,7 @@ func typedColumnAdapterDecodePartDictionariesForModes(
 				}
 				return nil, err
 			}
-			columns[i].DictionaryValuesByCode = valuesByCode
+			columns[i].setDictionaryValuesByCode(valuesByCode, true)
 			if mode.Forward {
 				columns[i].Dictionary = decoded.Forward[name]
 			}
@@ -3226,13 +3255,13 @@ func typedColumnPhysicalQueryPreparedAdapterPartWithOptions(prepared *typedColum
 		mode := typedColumnPreparedAdapterDictionaryModeForColumn(opts, adapterColumn.Definition.Name)
 		if mode.ValuesByCode {
 			if preparedColumn.DictionaryValuesByCode != nil {
-				adapterColumn.DictionaryValuesByCode = preparedColumn.DictionaryValuesByCode
+				adapterColumn.setDictionaryValuesByCode(preparedColumn.DictionaryValuesByCode, false)
 			} else if preparedColumn.Dictionaries != nil {
 				valuesByCode, err := typedColumnAdapterDictionaryValuesByCodeFromForward(preparedColumn.Dictionaries, int(adapterColumn.Definition.Cardinality))
 				if err != nil {
 					return nil, err
 				}
-				adapterColumn.DictionaryValuesByCode = valuesByCode
+				adapterColumn.setDictionaryValuesByCode(valuesByCode, false)
 			}
 		}
 		partColumn, err := typedColumnPreparedColumnWithOptionalPayloads(preparedColumn, readRange, !opts.LazyPayloads)
@@ -8763,7 +8792,7 @@ func finalizeTypedColumnAdapterStringDictionaries(opts typedColumnAdapterOptions
 			columns[i].ReverseDictionary = reverse
 		}
 		if mode.ValuesByCode {
-			columns[i].DictionaryValuesByCode = sortedValues
+			columns[i].setDictionaryValuesByCode(sortedValues, true)
 		}
 		columns[i].Definition.Cardinality = uint32(len(dict))
 		return nil
@@ -11815,7 +11844,7 @@ func typedColumnAdapterStringDictLowerBound(col typedColumnAdapterColumn, target
 		return lo, n, false, true
 	}
 	if n = len(col.DictionaryValuesByCode); n > 0 {
-		if !typedColumnAdapterStringSliceSorted(col.DictionaryValuesByCode) {
+		if !col.dictValuesSorted() {
 			return 0, 0, false, false
 		}
 		lo, hi := 0, n
@@ -16181,7 +16210,7 @@ func typedColumnAdapterStringDictMinMax(col typedColumnAdapterColumn) (minStr, m
 		return minStr, maxStr, true
 	}
 	if n := len(col.DictionaryValuesByCode); n > 0 {
-		if typedColumnAdapterStringSliceSorted(col.DictionaryValuesByCode) {
+		if col.dictValuesSorted() {
 			return col.DictionaryValuesByCode[0], col.DictionaryValuesByCode[n-1], true
 		}
 		minStr, maxStr = col.DictionaryValuesByCode[0], col.DictionaryValuesByCode[0]
@@ -16496,7 +16525,7 @@ func typedColumnAdapterSortedDictValueAt(col typedColumnAdapterColumn, code int6
 		return cd.valueAt(int(code))
 	}
 	if n := len(col.DictionaryValuesByCode); n > 0 {
-		if int(code) >= n || !typedColumnAdapterStringSliceSorted(col.DictionaryValuesByCode) {
+		if int(code) >= n || !col.dictValuesSorted() {
 			return "", false
 		}
 		return col.DictionaryValuesByCode[int(code)], true
@@ -18601,7 +18630,7 @@ func typedColumnAdapterLookupDictCode(col typedColumnAdapterColumn, target strin
 		return 0, false
 	}
 	if n := len(col.DictionaryValuesByCode); n > 0 {
-		if !typedColumnAdapterStringSliceSorted(col.DictionaryValuesByCode) {
+		if !col.dictValuesSorted() {
 			for i, s := range col.DictionaryValuesByCode {
 				if s == target {
 					return int64(i), true

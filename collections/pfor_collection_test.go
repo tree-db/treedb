@@ -195,6 +195,9 @@ func TestPFORCollectionDenseAndProjectedDecode(t *testing.T) {
 	if valsByCode[0] != "apple" || valsByCode[1] != "mango" || valsByCode[2] != "zebra" {
 		t.Fatalf("valsByCode=%v want [apple mango zebra]", valsByCode)
 	}
+	if adapterCol.dictValuesOrder != typedColumnAdapterDictOrderSorted {
+		t.Fatalf("dictValuesOrder=%d want %d (cached sorted)", adapterCol.dictValuesOrder, typedColumnAdapterDictOrderSorted)
+	}
 
 	// 2. typedColumnAdapterCanCacheColumnGranules accepts EncodingUint32PFOR.
 	if !typedColumnAdapterCanCacheColumnGranules(fields[0], &adapterCol, partCol) {
@@ -642,6 +645,10 @@ func TestPFORCollectionFrequencyOrderedLexicalGuardsFailClosed(t *testing.T) {
 	}
 	if _, _, _, okLB := typedColumnAdapterStringDictLowerBound(valuesOnlyCol, "mango"); okLB {
 		t.Fatalf("expected StringDictLowerBound to fail closed on unsorted DictionaryValuesByCode")
+	}
+	valuesOnlyCol.setDictionaryValuesByCode(dict, false)
+	if valuesOnlyCol.dictValuesOrder != typedColumnAdapterDictOrderUnsorted || valuesOnlyCol.dictValuesSorted() {
+		t.Fatalf("expected cached unsorted state for frequency-ordered dict, got order=%d sorted=%v", valuesOnlyCol.dictValuesOrder, valuesOnlyCol.dictValuesSorted())
 	}
 }
 

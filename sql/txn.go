@@ -995,8 +995,10 @@ func (a *txDeltaRebaseArena) release() {
 }
 
 type txUpdateOpsEntry struct {
-	leases []updateOpsLease
-	arena  *txDeltaRebaseArena
+	leases               []updateOpsLease
+	arena                *txDeltaRebaseArena
+	stagePatchSlabChunk0 *[]byte
+	stagePatchSlabChunks []*[]byte
 }
 
 type txUpdateOpsRegistryShard struct {
@@ -1057,6 +1059,39 @@ func hasTxUpdateOpsLeases(tx *collections.Transaction) bool {
 	return ok
 }
 
+func attachTxStagePatchSlabChunks(tx *collections.Transaction, s *sqlPatchDocSlab) {
+	if s == nil {
+		return
+	}
+	owned0 := s.owned0
+	ownedMore := s.ownedMore
+	s.owned0 = nil
+	s.ownedMore = nil
+	s.chunk = nil
+	s.off = 0
+	if tx == nil || (owned0 == nil && len(ownedMore) == 0) {
+		return
+	}
+	sh := &txUpdateOpsRegistry[txRegistryShardIdx(tx)]
+	sh.mu.Lock()
+	if sh.entries == nil {
+		sh.entries = make(map[*collections.Transaction]txUpdateOpsEntry)
+	}
+	entry := sh.entries[tx]
+	if owned0 != nil {
+		if entry.stagePatchSlabChunk0 == nil {
+			entry.stagePatchSlabChunk0 = owned0
+		} else {
+			entry.stagePatchSlabChunks = append(entry.stagePatchSlabChunks, owned0)
+		}
+	}
+	if len(ownedMore) > 0 {
+		entry.stagePatchSlabChunks = append(entry.stagePatchSlabChunks, ownedMore...)
+	}
+	sh.entries[tx] = entry
+	sh.mu.Unlock()
+}
+
 func releaseTxUpdateOpsLeases(tx *collections.Transaction) {
 	if tx == nil {
 		return
@@ -1076,6 +1111,15 @@ func releaseTxUpdateOpsLeases(tx *collections.Transaction) {
 	}
 	if entry.arena != nil {
 		entry.arena.release()
+	}
+	if entry.stagePatchSlabChunk0 != nil {
+		releaseSQLPatchDocSlabChunk(entry.stagePatchSlabChunk0)
+	}
+	for i, p := range entry.stagePatchSlabChunks {
+		if p != nil {
+			releaseSQLPatchDocSlabChunk(p)
+			entry.stagePatchSlabChunks[i] = nil
+		}
 	}
 }
 
@@ -3991,13 +4035,60 @@ var txPointPKBufPool = sync.Pool{
 }
 
 const (
-	sqlPatchDocSlabMinBytes       = 4 << 10  // 4 KiB initial multi-row slab chunk
-	sqlPatchDocSlabChunkBytes     = 64 << 10 // 64 KiB max staging chunk
-	sqlPatchDocSlabDirectMinBytes = 8 << 10  // docs > 8 KiB allocate directly
-	sqlUpdateCurBufMaxRetainBytes = 1 << 20  // 1 MiB max retained GetInto scratch
+	sqlPatchDocSlabMinBytes           = 4 << 10  // 4 KiB initial multi-row slab chunk
+	sqlPatchDocSlabChunkBytes         = 64 << 10 // 64 KiB max staging chunk
+	sqlPatchDocSlabDirectMinBytes     = 8 << 10  // docs > 8 KiB allocate directly
+	sqlUpdateCurBufMaxRetainBytes     = 1 << 20  // 1 MiB max retained GetInto scratch
+	sqlPatchDocSlabStrongPoolMaxBytes = 16 << 20 // 16 MiB global GC-surviving cap across all 5 chunk classes
 )
 
-var sqlPatchDocSlabPools [5]sync.Pool
+// sqlPatchDocSlabStrongPool caches pointer-free 4/8/16/32/64 KiB *[]byte slab
+// chunks in a bounded GC-surviving freelist fronting sqlPatchDocSlabPools.
+// Chunks returned once the 16 MiB global cap is full spill to sync.Pool.
+type sqlPatchDocSlabStrongPool struct {
+	mu         sync.Mutex
+	totalBytes int
+	buckets    [5][]*[]byte
+}
+
+var (
+	sqlPatchDocSlabStrongPools sqlPatchDocSlabStrongPool
+	sqlPatchDocSlabPools       [5]sync.Pool
+)
+
+func (p *sqlPatchDocSlabStrongPool) get(bucket, capBytes int) *[]byte {
+	p.mu.Lock()
+	b := p.buckets[bucket]
+	if n := len(b); n > 0 {
+		chunk := b[n-1]
+		b[n-1] = nil
+		p.buckets[bucket] = b[:n-1]
+		p.totalBytes -= capBytes
+		p.mu.Unlock()
+		if chunk != nil && cap(*chunk) == capBytes {
+			*chunk = (*chunk)[:capBytes:capBytes]
+			return chunk
+		}
+		return nil
+	}
+	p.mu.Unlock()
+	return nil
+}
+
+func (p *sqlPatchDocSlabStrongPool) put(bucket, capBytes int, chunk *[]byte) bool {
+	if chunk == nil || bucket < 0 || bucket >= len(p.buckets) || capBytes <= 0 || cap(*chunk) != capBytes {
+		return false
+	}
+	p.mu.Lock()
+	if capBytes > sqlPatchDocSlabStrongPoolMaxBytes-p.totalBytes {
+		p.mu.Unlock()
+		return false
+	}
+	p.buckets[bucket] = append(p.buckets[bucket], chunk)
+	p.totalBytes += capBytes
+	p.mu.Unlock()
+	return true
+}
 
 func sqlPatchDocSlabPoolBucket(size int) (bucket int, capBytes int) {
 	switch {
@@ -4016,10 +4107,12 @@ func sqlPatchDocSlabPoolBucket(size int) (bucket int, capBytes int) {
 
 func acquireSQLPatchDocSlabChunk(size int) *[]byte {
 	bucket, capBytes := sqlPatchDocSlabPoolBucket(size)
+	if p := sqlPatchDocSlabStrongPools.get(bucket, capBytes); p != nil {
+		return p
+	}
 	if v := sqlPatchDocSlabPools[bucket].Get(); v != nil {
-		p := v.(*[]byte)
-		if cap(*p) == capBytes {
-			*p = (*p)[:capBytes]
+		if p := v.(*[]byte); p != nil && cap(*p) == capBytes {
+			*p = (*p)[:capBytes:capBytes]
 			return p
 		}
 	}
@@ -4039,7 +4132,10 @@ func releaseSQLPatchDocSlabChunk(p *[]byte) {
 	if c != capBytes {
 		return
 	}
-	*p = (*p)[:capBytes]
+	*p = (*p)[:capBytes:capBytes]
+	if sqlPatchDocSlabStrongPools.put(bucket, capBytes, p) {
+		return
+	}
 	sqlPatchDocSlabPools[bucket].Put(p)
 }
 
@@ -4440,7 +4536,12 @@ func (s *sqlRCRebaseBatchState) closeCommitResources() {
 		return
 	}
 	s.releaseCommitReaders()
-	s.commitPatchSlab.reset()
+	// commitPatchSlab is only live during a single commit/validate attempt.
+	// stagePatchSlab MUST NOT be released here because closeCommitResources is
+	// a per-attempt callback (not a tx-close callback) and staged writes may
+	// remain live across ordinary==true staging, tx.Validate, ROLLBACK TO
+	// SAVEPOINT, and Commit() retries.
+	s.commitPatchSlab.release()
 }
 
 func execUpdateInTx(
@@ -4607,6 +4708,11 @@ func execUpdateInTx(
 				if err := ctx.Err(); err != nil {
 					return err
 				}
+				poolStagePatchSlab := canAttachTxUpdateOpsLease(conn, tx)
+				stagePatchSlab := newSQLPatchDocSlab(len(targetIDs))
+				if poolStagePatchSlab {
+					stagePatchSlab = newPooledSQLPatchDocSlab(len(targetIDs))
+				}
 				batchState := &sqlRCRebaseBatchState{
 					rebaseCtx:       rebaseCtx,
 					mgr:             mgr,
@@ -4623,8 +4729,8 @@ func execUpdateInTx(
 					hasNarrowIntInc: hasNarrowIntInc,
 					hasChecks:       hasChecks,
 					incPaths:        incPaths,
-					stagePatchSlab:  newSQLPatchDocSlab(len(targetIDs)),
-					commitPatchSlab: newSQLPatchDocSlab(len(targetIDs)),
+					stagePatchSlab:  stagePatchSlab,
+					commitPatchSlab: newPooledSQLPatchDocSlab(len(targetIDs)),
 				}
 				matched, sErr := tx.StageReadCommittedRebaseBatchIndexedWithAttemptRelease(
 					stmt.Table,
@@ -4660,7 +4766,11 @@ func execUpdateInTx(
 					batchState.releaseCommitReaders,
 					batchState.closeCommitResources,
 				)
-				batchState.stagePatchSlab.reset()
+				if poolStagePatchSlab {
+					attachTxStagePatchSlabChunks(tx, &batchState.stagePatchSlab)
+				} else {
+					batchState.stagePatchSlab.reset()
+				}
 				if sErr != nil {
 					return sErr
 				}

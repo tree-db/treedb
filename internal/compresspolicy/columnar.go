@@ -40,6 +40,15 @@ const (
 	// DefaultColumnarDensityZSTDMinExtraSave requires ZSTD to beat MinLZ by at
 	// least 3% on density-biased columnar blocks.
 	DefaultColumnarDensityZSTDMinExtraSave = 0.03
+	// DefaultColumnarCheapSkipBytesPerRow skips expensive numeric/entropy
+	// columnar trials under GoalAuto, GoalBalanced, and GoalReadLatency once a
+	// fast codec already compresses to <= 0.15 bytes/row.
+	DefaultColumnarCheapSkipBytesPerRow = 0.15
+	// DefaultColumnarBalancedSkipZSTDRatio skips ZSTD on balanced/auto
+	// columnar blocks when a fast codec already compresses to <= 25% of raw.
+	// This is stricter than DefaultColumnarSpeedSkipZSTDRatio (0.60), which
+	// remains unchanged for GoalWriteSpeed and ObjectiveThroughputHot.
+	DefaultColumnarBalancedSkipZSTDRatio = 0.25
 	// DefaultColumnarSpeedSkipZSTDRatio skips ZSTD completely on speed-biased
 	// columnar blocks when MinLZ already compresses to <= 60% of raw.
 	DefaultColumnarSpeedSkipZSTDRatio = 0.60

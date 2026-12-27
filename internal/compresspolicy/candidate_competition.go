@@ -1703,3 +1703,131 @@ func CompeteCandidatesWithProfile(
 		},
 	}, nil
 }
+
+// isExpensiveColumnarTrial reports whether cand is an expensive columnar trial
+// (ZSTD / ByteSplit4, dictionary codec, or pluggable custom CodecSlot codec)
+// as opposed to a raw baseline or fast non-dictionary block codec.
+func isExpensiveColumnarTrial(cand CandidateID) bool {
+	if cand.IsRaw() {
+		return false
+	}
+	return IsZSTDCodec(cand.Codec) || cand.IsDict || cand.CodecSlot != 0
+}
+
+// isZSTDColumnarTrial reports whether cand uses a ZSTD block codec variant
+// (including legacy dict_zstd represented as IsDict with BlockCodecNone).
+func isZSTDColumnarTrial(cand CandidateID) bool {
+	if IsZSTDCodec(cand.Codec) {
+		return true
+	}
+	return cand.IsDict && cand.Codec == valuelog.BlockCodecNone
+}
+
+// ShouldSkipExpensiveColumnarTrial decides whether a deferred expensive columnar
+// trial should be skipped given the best compressed size already found on the
+// same block or granule (best_so_far early exit).
+//
+// Precedence and rules (zero allocations, deterministic):
+//  1. Fail-open on invalid inputs: if rawBytes <= 0, bestStoredBytes <= 0,
+//     rowCount <= 0, or bestStoredBytes > rawBytes, returns
+//     (false, CandidateExcludeNone).
+//  2. GoalOff always wins over objective: returns
+//     (true, CandidateExcludePolicyDisallows).
+//  3. GoalStorageDense or ObjectiveNetBytesCold never skips for early-exit
+//     cost/density floors (preserves maximum density): returns
+//     (false, CandidateExcludeNone).
+//  4. Raw baseline is never skipped for early-exit floors.
+//  5. GoalReadLatency wins over ObjectiveThroughputHot/ObjectiveBalanced: skips
+//     ZSTD, ZSTDByteSplit4, and IsDict trials when
+//     bestStoredBytes/rowCount <= DefaultColumnarCheapSkipBytesPerRow (0.15)
+//     or bestStoredBytes/rawBytes <= DefaultColumnarSpeedSkipZSTDRatio (0.60),
+//     returning (true, CandidateExcludeEncodeCeiling).
+//  6. GoalWriteSpeed or ObjectiveThroughputHot: skips ZSTD trials when
+//     bestStoredBytes/rawBytes <= DefaultColumnarSpeedSkipZSTDRatio (0.60),
+//     returning (true, CandidateExcludeEncodeCeiling).
+//  7. GoalAuto, GoalBalanced, ObjectiveAuto, or ObjectiveBalanced (and any
+//     invalid goal treated as GoalAuto): skips expensive trials (ZSTD,
+//     ZSTDByteSplit4, IsDict, or custom CodecSlot != 0) when
+//     bestStoredBytes/rowCount <= DefaultColumnarCheapSkipBytesPerRow (0.15),
+//     or skips ZSTD trials when
+//     bestStoredBytes/rawBytes <= DefaultColumnarBalancedSkipZSTDRatio (0.25),
+//     returning (true, CandidateExcludeEncodeCeiling).
+//
+// Reuses existing CandidateExclusionReason values so callers in autocodec and
+// typedcolumn can adopt early-exit gating without enum/String() changes.
+func ShouldSkipExpensiveColumnarTrial(
+	goal CompressionGoal,
+	objective CompetitionObjective,
+	rawBytes, bestStoredBytes, rowCount int64,
+	cand CandidateID,
+) (skip bool, reason CandidateExclusionReason) {
+	if rawBytes <= 0 || bestStoredBytes <= 0 || rowCount <= 0 || bestStoredBytes > rawBytes {
+		return false, CandidateExcludeNone
+	}
+	if goal == GoalOff {
+		return true, CandidateExcludePolicyDisallows
+	}
+	if !goal.Valid() {
+		goal = GoalAuto
+	}
+	if goal == GoalStorageDense || objective == ObjectiveNetBytesCold {
+		return false, CandidateExcludeNone
+	}
+	if cand.IsRaw() {
+		return false, CandidateExcludeNone
+	}
+
+	bytesPerRow := float64(bestStoredBytes) / float64(rowCount)
+	ratio := float64(bestStoredBytes) / float64(rawBytes)
+	isZSTD := isZSTDColumnarTrial(cand)
+	isExpensive := isExpensiveColumnarTrial(cand)
+
+	if goal == GoalReadLatency {
+		if (isZSTD || cand.IsDict) &&
+			(bytesPerRow <= DefaultColumnarCheapSkipBytesPerRow || ratio <= DefaultColumnarSpeedSkipZSTDRatio) {
+			return true, CandidateExcludeEncodeCeiling
+		}
+		return false, CandidateExcludeNone
+	}
+
+	if goal == GoalWriteSpeed || objective == ObjectiveThroughputHot {
+		if isZSTD && ratio <= DefaultColumnarSpeedSkipZSTDRatio {
+			return true, CandidateExcludeEncodeCeiling
+		}
+		return false, CandidateExcludeNone
+	}
+
+	// GoalAuto, GoalBalanced, ObjectiveAuto, ObjectiveBalanced.
+	if isExpensive && bytesPerRow <= DefaultColumnarCheapSkipBytesPerRow {
+		return true, CandidateExcludeEncodeCeiling
+	}
+	if isZSTD && ratio <= DefaultColumnarBalancedSkipZSTDRatio {
+		return true, CandidateExcludeEncodeCeiling
+	}
+	return false, CandidateExcludeNone
+}
+
+// FixedOverheadAmortizedRatio projects the full-column compression ratio
+// (rawBytes / projectedStoredBytes; higher is better) when a scheme incurs a
+// fixed overhead (such as a dictionary or transform header) plus a sample
+// payload scaled linearly from sampleBytes to rawBytes:
+//
+//	projected = fixedOverheadBytes + encodedSampleBytes * (rawBytes / sampleBytes)
+//
+// Fail-safe: returns 0 if rawBytes <= 0, sampleBytes <= 0,
+// fixedOverheadBytes < 0, encodedSampleBytes < 0, projected <= 0, or if the
+// result would be NaN or Inf.
+func FixedOverheadAmortizedRatio(rawBytes, sampleBytes, fixedOverheadBytes, encodedSampleBytes int64) float64 {
+	if rawBytes <= 0 || sampleBytes <= 0 || fixedOverheadBytes < 0 || encodedSampleBytes < 0 {
+		return 0
+	}
+	projected := float64(fixedOverheadBytes) + float64(encodedSampleBytes)*(float64(rawBytes)/float64(sampleBytes))
+	if projected <= 0 || math.IsNaN(projected) || math.IsInf(projected, 0) {
+		return 0
+	}
+	ratio := float64(rawBytes) / projected
+	if math.IsNaN(ratio) || math.IsInf(ratio, 0) {
+		return 0
+	}
+	return ratio
+}

@@ -50,13 +50,21 @@ func (r *rampRecordingReader) ReadUnsafeAppend(ptr page.ValuePtr, dst []byte) ([
 }
 
 func (r *rampRecordingReader) ReadUnsafeAppendBatch(ptrs []page.ValuePtr, dst [][]byte) ([][]byte, error) {
-	r.batchSizes = append(r.batchSizes, len(ptrs))
+	return r.ReadUnsafeAppendBatchBounded(ptrs, dst, 0)
+}
+
+func (r *rampRecordingReader) ReadUnsafeAppendBatchBounded(ptrs []page.ValuePtr, dst [][]byte, maxDecodedBytes int) ([][]byte, error) {
 	if cap(dst) < len(ptrs) {
 		dst = make([][]byte, len(ptrs))
 	} else {
 		dst = dst[:len(ptrs)]
 	}
+	decodedBytes := 0
 	for i, ptr := range ptrs {
+		if maxDecodedBytes > 0 && i >= 2 && decodedBytes >= maxDecodedBytes {
+			r.batchSizes = append(r.batchSizes, i)
+			return dst[:i], nil
+		}
 		if err, ok := r.errAtPtr[ptr]; ok {
 			return nil, err
 		}
@@ -64,8 +72,14 @@ func (r *rampRecordingReader) ReadUnsafeAppendBatch(ptrs []page.ValuePtr, dst []
 		if !ok {
 			return nil, fmt.Errorf("missing ptr %v", ptr)
 		}
+		if maxDecodedBytes > 0 && i >= 2 && decodedBytes+len(v) > maxDecodedBytes {
+			r.batchSizes = append(r.batchSizes, i)
+			return dst[:i], nil
+		}
 		dst[i] = append(dst[i][:0], v...)
+		decodedBytes += len(v)
 	}
+	r.batchSizes = append(r.batchSizes, len(ptrs))
 	return dst, nil
 }
 
@@ -522,6 +536,106 @@ func TestIteratorPrefetchRamp_OmittedLengthHintStaysConservative(t *testing.T) {
 			for i, sz := range reader.batchSizes {
 				if sz > 2 {
 					t.Fatalf("omitted length-hint batch[%d] expanded to %d > 2 (all=%v)", i, sz, reader.batchSizes)
+				}
+			}
+		})
+	}
+}
+
+type unboundedOnlyBatchReader struct {
+	inner *rampRecordingReader
+}
+
+func (r *unboundedOnlyBatchReader) Read(ptr page.ValuePtr) ([]byte, error) {
+	return r.inner.Read(ptr)
+}
+func (r *unboundedOnlyBatchReader) ReadUnsafe(ptr page.ValuePtr) ([]byte, error) {
+	return r.inner.ReadUnsafe(ptr)
+}
+func (r *unboundedOnlyBatchReader) ReadUnsafeAppend(ptr page.ValuePtr, dst []byte) ([]byte, error) {
+	return r.inner.ReadUnsafeAppend(ptr, dst)
+}
+func (r *unboundedOnlyBatchReader) ReadUnsafeAppendBatch(ptrs []page.ValuePtr, dst [][]byte) ([][]byte, error) {
+	return r.inner.ReadUnsafeAppendBatch(ptrs, dst)
+}
+
+func TestIteratorPrefetchRamp_CompressedGroupedDecodedBudgetBounded(t *testing.T) {
+	for _, bounded := range []bool{true, false} {
+		name := "UnboundedReaderConservative"
+		if bounded {
+			name = "BoundedReaderEnforcesDecodedCap"
+		}
+		t.Run(name, func(t *testing.T) {
+			reader := &rampRecordingReader{vals: make(map[page.ValuePtr][]byte)}
+			p, err := pager.Open(filepath.Join(t.TempDir(), "index.db"), 64*1024)
+			if err != nil {
+				t.Fatalf("pager.Open: %v", err)
+			}
+			defer func() { _ = p.Close() }()
+
+			rootID, err := p.Alloc(1)
+			if err != nil {
+				t.Fatalf("Alloc: %v", err)
+			}
+			rootBuf, err := p.GetForWrite(rootID)
+			if err != nil {
+				t.Fatalf("GetForWrite: %v", err)
+			}
+			n := node.NewNode(rootBuf)
+			n.SetPageID(rootID)
+			n.SetType(page.PageTypeLeaf)
+			n.SetCount(0)
+			n.UpdateChecksum()
+
+			// 2 small values followed by 12 distinct grouped records with tiny
+			// compressed stored-length hints (128 B) that decode to 512 KiB each.
+			var expected [][]byte
+			var offset uint64 = 128
+			for i := 0; i < 14; i++ {
+				key := []byte(fmt.Sprintf("k/%06d", i))
+				valLen := 1024
+				if i >= 2 {
+					valLen = 512 << 10
+				}
+				val := bytes.Repeat([]byte{byte('a' + (i % 26))}, valLen)
+				ptr := page.ValuePtr{
+					FileID: 1,
+					Offset: offset,
+					Length: page.ValuePtrMarkGrouped(128, 0),
+				}
+				offset += 4096
+				reader.vals[ptr] = val
+				expected = append(expected, val)
+				if err := n.AddLeafEntry(key, nil, node.FlagPointer, ptr); err != nil {
+					t.Fatalf("AddLeafEntry %d: %v", i, err)
+				}
+			}
+			n.UpdateChecksum()
+
+			var vr tree.ValueLogReader = reader
+			if !bounded {
+				vr = &unboundedOnlyBatchReader{inner: reader}
+			}
+			tr := tree.New(p, vr, rootID)
+			it := tr.Iterator(nil, nil)
+			defer func() { _ = it.Close() }()
+
+			idx := 0
+			for ; it.Valid(); it.Next() {
+				if !bytes.Equal(it.UnsafeValue(), expected[idx]) {
+					t.Fatalf("entry %d mismatch", idx)
+				}
+				idx++
+			}
+			if err := it.Error(); err != nil {
+				t.Fatalf("iterator error: %v", err)
+			}
+			if idx != len(expected) {
+				t.Fatalf("read %d entries, want %d", idx, len(expected))
+			}
+			for i, sz := range reader.batchSizes {
+				if sz > 2 {
+					t.Fatalf("compressed grouped batch[%d] materialized %d > 2 values (all=%v)", i, sz, reader.batchSizes)
 				}
 			}
 		})

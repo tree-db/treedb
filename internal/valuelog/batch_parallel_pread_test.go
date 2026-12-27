@@ -502,3 +502,193 @@ func TestReadUnsafeAppendBatchParallelPread_ConcurrentRaceSafety(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestReadUnsafeAppendBatchParallelPread_GroupedCallerOrderSubIndexReordering(t *testing.T) {
+	dir := t.TempDir()
+	var nextRID uint64 = 1
+
+	// Write 1 grouped frame (K=2) + 4 singleton records so parallel pread activates.
+	f, tr, ptrs, _, clean := createTestUnmappedFile(t, dir, 0, 11, true, func(w *Writer) ([]page.ValuePtr, [][]byte) {
+		var allPtrs []page.ValuePtr
+		var allVals [][]byte
+		recs := []Record{
+			{RID: nextRID, Value: bytes.Repeat([]byte("g0"), 512)},
+			{RID: nextRID + 1, Value: bytes.Repeat([]byte("g1"), 512)},
+		}
+		nextRID += 2
+		gp, err := w.AppendFrame(0, nil, recs)
+		if err != nil {
+			t.Fatalf("AppendFrame: %v", err)
+		}
+		allPtrs = append(allPtrs, gp...)
+		allVals = append(allVals, recs[0].Value, recs[1].Value)
+		for i := 0; i < 4; i++ {
+			v := bytes.Repeat([]byte{byte('s' + i)}, 512)
+			p, err := w.Append(0, nil, nextRID, v)
+			if err != nil {
+				t.Fatalf("Append: %v", err)
+			}
+			nextRID++
+			allPtrs = append(allPtrs, p)
+			allVals = append(allVals, v)
+		}
+		return allPtrs, allVals
+	})
+	defer clean()
+
+	// Caller order:
+	//   idx 0: grouped record with INVALID sub-index 3 (should return ErrCorrupt)
+	//   idx 1: failing singleton (errSingleton)
+	//   idx 2,3: valid singletons
+	//   idx 4: valid sub-index 0 of the same grouped record as idx 0
+	//   idx 5: valid singleton
+	badGrouped := ptrs[0]
+	badGrouped.Length = page.ValuePtrMarkGrouped(page.ValuePtrRecordLength(ptrs[0]), 3)
+	errSingleton := errors.New("singleton error at caller index 1")
+	tr.failAtOffset = map[int64]error{
+		int64(ptrs[2].Offset - valueLogRecordCRCPrefixBytes): errSingleton,
+	}
+
+	batch := []page.ValuePtr{badGrouped, ptrs[2], ptrs[3], ptrs[4], ptrs[0], ptrs[5]}
+	set := &Set{Files: map[uint32]*File{f.ID: f}}
+	_, err := set.ReadUnsafeAppendBatchWithWindow(batch, nil, nil)
+	if !errors.Is(err, ErrCorrupt) {
+		t.Fatalf("got err=%v want ErrCorrupt from caller index 0 (not singleton error %v)", err, errSingleton)
+	}
+}
+
+func TestReadUnsafeAppendBatchParallelPread_TransientGroupedErrorBeforeLaterSingleton(t *testing.T) {
+	dir := t.TempDir()
+	var nextRID uint64 = 1
+
+	f, tr, ptrs, _, clean := createTestUnmappedFile(t, dir, 0, 12, true, func(w *Writer) ([]page.ValuePtr, [][]byte) {
+		var allPtrs []page.ValuePtr
+		var allVals [][]byte
+		recs := []Record{
+			{RID: nextRID, Value: bytes.Repeat([]byte("t0"), 512)},
+			{RID: nextRID + 1, Value: bytes.Repeat([]byte("t1"), 512)},
+		}
+		nextRID += 2
+		gp, err := w.AppendFrame(0, nil, recs)
+		if err != nil {
+			t.Fatalf("AppendFrame: %v", err)
+		}
+		allPtrs = append(allPtrs, gp...)
+		allVals = append(allVals, recs[0].Value, recs[1].Value)
+		for i := 0; i < 4; i++ {
+			v := bytes.Repeat([]byte{byte('u' + i)}, 512)
+			p, err := w.Append(0, nil, nextRID, v)
+			if err != nil {
+				t.Fatalf("Append: %v", err)
+			}
+			nextRID++
+			allPtrs = append(allPtrs, p)
+			allVals = append(allVals, v)
+		}
+		return allPtrs, allVals
+	})
+	defer clean()
+
+	errGroupedOnce := errors.New("transient grouped frame error at caller index 0")
+	errSingletonLate := errors.New("persistent singleton error at caller index 2")
+	groupedOff := int64(ptrs[0].Offset - valueLogRecordCRCPrefixBytes)
+	tr.failOnceOffset = map[int64]error{
+		groupedOff: errGroupedOnce,
+	}
+	// readUnsafeAppendGroupedRecordBatchSinglePread returns error directly on
+	// ReadAt failure, or falls through to readAtAppendGroupedRecordBatch; fail
+	// the initial parallel task attempt while letting per-pointer replay succeed.
+	tr.failFirstNOff = map[int64]int{
+		groupedOff: 2,
+	}
+	tr.failAtOffset = map[int64]error{
+		int64(ptrs[3].Offset - valueLogRecordCRCPrefixBytes): errSingletonLate,
+	}
+
+	// idx 0 & idx 4 share the grouped frame (minOrigIdx=0); idx 2 is a persistent singleton failure.
+	batch := []page.ValuePtr{ptrs[0], ptrs[2], ptrs[3], ptrs[4], ptrs[1], ptrs[5]}
+	set := &Set{Files: map[uint32]*File{f.ID: f}}
+	_, err := set.ReadUnsafeAppendBatchWithWindow(batch, nil, nil)
+	if !errors.Is(err, errGroupedOnce) {
+		t.Fatalf("got err=%v want transient grouped error %v (not later singleton %v)", err, errGroupedOnce, errSingletonLate)
+	}
+}
+
+func TestReadUnsafeAppendBatchParallelPread_OversizedHintFallsBackToSerial(t *testing.T) {
+	dir := t.TempDir()
+	var nextRID uint64 = 1
+
+	f, tr, ptrs, vals, clean := createTestUnmappedFile(t, dir, 0, 13, false, func(w *Writer) ([]page.ValuePtr, [][]byte) {
+		var allPtrs []page.ValuePtr
+		var allVals [][]byte
+		for i := 0; i < 6; i++ {
+			sz := 512
+			if i == 3 {
+				sz = parallelPreadMaxTaskHintBytes + 4096
+			}
+			v := bytes.Repeat([]byte{byte('L' + i)}, sz)
+			p, err := w.Append(0, nil, nextRID, v)
+			if err != nil {
+				t.Fatalf("Append: %v", err)
+			}
+			nextRID++
+			allPtrs = append(allPtrs, p)
+			allVals = append(allVals, v)
+		}
+		return allPtrs, allVals
+	})
+	defer clean()
+
+	tr.delay = 2 * time.Millisecond
+	set := &Set{Files: map[uint32]*File{f.ID: f}}
+	got, err := set.ReadUnsafeAppendBatchWithWindow(ptrs, nil, nil)
+	if err != nil {
+		t.Fatalf("ReadUnsafeAppendBatchWithWindow: %v", err)
+	}
+	if tr.maxInFlight.Load() != 1 {
+		t.Fatalf("expected serial fallback (maxInFlight=1) for oversized hint, got %d", tr.maxInFlight.Load())
+	}
+	for i := range vals {
+		if !bytes.Equal(got[i], vals[i]) {
+			t.Fatalf("slot %d mismatch", i)
+		}
+	}
+}
+
+func TestReadUnsafeAppendBatchBounded_CapsDecodedBytesOnCompressedGroupedFrames(t *testing.T) {
+	dir := t.TempDir()
+	var nextRID uint64 = 1
+
+	// Write 8 distinct highly compressible 512 KiB grouped frames (each stored
+	// hint is tiny < 8 KiB, but decoded payload is 512 KiB).
+	f, _, ptrs, vals, clean := createTestUnmappedFile(t, dir, 0, 14, true, func(w *Writer) ([]page.ValuePtr, [][]byte) {
+		var allPtrs []page.ValuePtr
+		var allVals [][]byte
+		for g := 0; g < 8; g++ {
+			v := bytes.Repeat([]byte{byte('A' + g)}, 512<<10)
+			gp, err := w.AppendFrame(0, nil, []Record{{RID: nextRID, Value: v}})
+			if err != nil {
+				t.Fatalf("AppendFrame %d: %v", g, err)
+			}
+			nextRID++
+			allPtrs = append(allPtrs, gp...)
+			allVals = append(allVals, v)
+		}
+		return allPtrs, allVals
+	})
+	defer clean()
+
+	set := &Set{Files: map[uint32]*File{f.ID: f}}
+	got, err := set.ReadUnsafeAppendBatchBounded(ptrs, nil, 1<<20)
+	if err != nil {
+		t.Fatalf("ReadUnsafeAppendBatchBounded: %v", err)
+	}
+	if len(got) != 2 {
+		t.Fatalf("got %d entries, want 2 (1 MiB budget / 512 KiB decoded)", len(got))
+	}
+	for i := range got {
+		if !bytes.Equal(got[i], vals[i]) {
+			t.Fatalf("slot %d mismatch", i)
+		}
+	}
+}

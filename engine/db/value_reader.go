@@ -17,6 +17,10 @@ type unsafeAppendBatchReader interface {
 	ReadUnsafeAppendBatch(ptrs []page.ValuePtr, dst [][]byte) ([][]byte, error)
 }
 
+type unsafeAppendBatchBoundedReader interface {
+	ReadUnsafeAppendBatchBounded(ptrs []page.ValuePtr, dst [][]byte, maxDecodedBytes int) ([][]byte, error)
+}
+
 type unsafeAppendBatchWindowReader interface {
 	ReadUnsafeAppendBatchWithWindow(ptrs []page.ValuePtr, dst [][]byte, win *valuelog.ReadAheadWindow) ([][]byte, error)
 }
@@ -322,6 +326,16 @@ func (r valueReader) ReadUnsafeAppend(ptr page.ValuePtr, dst []byte) ([]byte, er
 }
 
 func (r valueReader) ReadUnsafeAppendBatch(ptrs []page.ValuePtr, dst [][]byte) ([][]byte, error) {
+	return r.ReadUnsafeAppendBatchWithWindow(ptrs, dst, nil)
+}
+
+func (r valueReader) ReadUnsafeAppendBatchBounded(ptrs []page.ValuePtr, dst [][]byte, maxDecodedBytes int) ([][]byte, error) {
+	if r.vlogs == nil {
+		return nil, errors.New("treedb: missing value-log reader")
+	}
+	if appender, ok := r.vlogs.(unsafeAppendBatchBoundedReader); ok {
+		return appender.ReadUnsafeAppendBatchBounded(ptrs, dst, maxDecodedBytes)
+	}
 	return r.ReadUnsafeAppendBatchWithWindow(ptrs, dst, nil)
 }
 

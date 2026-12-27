@@ -185,6 +185,13 @@ type vlogUnsafeBatchAppender interface {
 	ReadUnsafeAppendBatch(ptrs []page.ValuePtr, dst [][]byte) ([][]byte, error)
 }
 
+// Optional fast path for batched append-style pointer reads that enforce a
+// decoded-byte budget and return a contiguous prefix (at least 2 entries when
+// len(ptrs) >= 2) once decoded output reaches maxDecodedBytes.
+type vlogUnsafeBoundedBatchAppender interface {
+	ReadUnsafeAppendBatchBounded(ptrs []page.ValuePtr, dst [][]byte, maxDecodedBytes int) ([][]byte, error)
+}
+
 // Optional fast path for scratch-based unsafe reads. Callers can provide a
 // reusable dst buffer to avoid allocating decode scratch and extra copies.
 type vlogUnsafeToReader interface {
@@ -313,6 +320,7 @@ type Tree struct {
 	vlogReader          ValueLogReader
 	vlogAppender        vlogUnsafeAppender
 	vlogBatcher         vlogUnsafeBatchAppender
+	vlogBoundedBatcher  vlogUnsafeBoundedBatchAppender
 	vlogToReader        vlogUnsafeToReader
 	vlogKeyReader       vlogUnsafeKeyReader
 	vlogKeyAppender     vlogUnsafeKeyAppender
@@ -342,6 +350,9 @@ func New(p *pager.Pager, sr ValueLogReader, root uint64) *Tree {
 	}
 	if batcher, ok := sr.(vlogUnsafeBatchAppender); ok {
 		t.vlogBatcher = batcher
+	}
+	if bounded, ok := sr.(vlogUnsafeBoundedBatchAppender); ok {
+		t.vlogBoundedBatcher = bounded
 	}
 	if toer, ok := sr.(vlogUnsafeToReader); ok {
 		t.vlogToReader = toer
@@ -424,6 +435,11 @@ func (t *Tree) Reset(p *pager.Pager, sr ValueLogReader, root uint64) {
 		t.vlogBatcher = batcher
 	} else {
 		t.vlogBatcher = nil
+	}
+	if bounded, ok := sr.(vlogUnsafeBoundedBatchAppender); ok {
+		t.vlogBoundedBatcher = bounded
+	} else {
+		t.vlogBoundedBatcher = nil
 	}
 	if toer, ok := sr.(vlogUnsafeToReader); ok {
 		t.vlogToReader = toer
@@ -515,11 +531,13 @@ func (t *Tree) ResetAppendReadBindings(p *pager.Pager, b *AppendReadBindings, ro
 		return
 	}
 	leafFactory, _ := b.LeafToState.(leafLogReadAheadSessionFactory)
+	boundedBatcher, _ := b.Batcher.(vlogUnsafeBoundedBatchAppender)
 	*t = Tree{
 		pager:               p,
 		vlogReader:          b.Reader,
 		vlogAppender:        b.Appender,
 		vlogBatcher:         b.Batcher,
+		vlogBoundedBatcher:  boundedBatcher,
 		vlogToReader:        b.ToReader,
 		leafLogToReader:     b.LeafToReader,
 		leafLogToState:      b.LeafToState,

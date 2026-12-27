@@ -468,6 +468,7 @@ type Iterator struct {
 	leafSession         LeafLogReadAheadSession
 	vlogAppender        vlogUnsafeAppender
 	vlogBatcher         vlogUnsafeBatchAppender
+	vlogBoundedBatcher  vlogUnsafeBoundedBatchAppender
 	vlogKeyReader       vlogUnsafeKeyReader
 	vlogKeyAppender     vlogUnsafeKeyAppender
 	vlogKeyBatcher      vlogUnsafeKeyBatchAppender
@@ -647,6 +648,7 @@ func (t *Tree) acquireIterator(start, end []byte, mode IteratorMode, includeTomb
 	it.verifyAlways = t.pager != nil && t.pager.VerifyOnRead()
 	it.vlogAppender = t.vlogAppender
 	it.vlogBatcher = t.vlogBatcher
+	it.vlogBoundedBatcher = t.vlogBoundedBatcher
 	it.vlogKeyReader = t.vlogKeyReader
 	it.vlogKeyAppender = t.vlogKeyAppender
 	it.vlogKeyBatcher = t.vlogKeyBatcher
@@ -1622,6 +1624,7 @@ func (it *Iterator) Close() error {
 	it.ptrOK = false
 	it.vlogAppender = nil
 	it.vlogBatcher = nil
+	it.vlogBoundedBatcher = nil
 	it.vlogKeyReader = nil
 	it.vlogKeyAppender = nil
 	it.vlogKeyBatcher = nil
@@ -2165,10 +2168,13 @@ func (it *Iterator) prefetchPointerRun() bool {
 		// far past iteratorMaxLiveOverflowBytes. Omitted hints (0, e.g. records
 		// exceeding page.ValuePtrGroupedMaxRecordLen or legacy pointers) are
 		// treated as unknown sizes and kept at the conservative 2-record limit
-		// until decoded sizes are observed. Distinct grouped records are charged
-		// once per (FileID, Offset) while same-frame batching stays intact.
+		// until decoded sizes are observed. For distinct grouped records whose
+		// stored length may be compressed, require a decoded-byte-bounded batch
+		// reader before expanding beyond 2 distinct records; otherwise keep
+		// cross-frame lookahead at the conservative 2-record baseline.
 		hintBytes := int(page.ValuePtrRecordLength(ptr))
-		if hintBytes == 0 || hintBytes > iteratorMaxArenaSlotCap {
+		unboundedGrouped := page.ValuePtrIsGrouped(ptr) && it.vlogBoundedBatcher == nil
+		if hintBytes == 0 || unboundedGrouped || hintBytes > iteratorMaxArenaSlotCap {
 			chargeHint := true
 			if page.ValuePtrIsGrouped(ptr) {
 				if iteratorSamePrefetchGroupedRecord(firstPtr, ptr) && len(it.prefetchPtrs) > 0 {
@@ -2184,7 +2190,7 @@ func (it *Iterator) prefetchPointerRun() bool {
 				}
 			}
 			if chargeHint {
-				if hintBytes == 0 {
+				if hintBytes == 0 || unboundedGrouped {
 					if len(it.prefetchPtrs) >= iteratorPointerBatchMax {
 						break
 					}
@@ -2293,6 +2299,8 @@ func (it *Iterator) prefetchPointerRun() bool {
 	var err error
 	if it.vlogKeyBatcher != nil {
 		it.prefetchVals, err = it.vlogKeyBatcher.ReadUnsafeAppendBatchForKeys(it.prefetchPtrs, it.prefetchKeys, it.prefetchVals)
+	} else if it.vlogBoundedBatcher != nil {
+		it.prefetchVals, err = it.vlogBoundedBatcher.ReadUnsafeAppendBatchBounded(it.prefetchPtrs, it.prefetchVals, iteratorMaxLiveOverflowBytes)
 	} else if it.vlogBatcher != nil {
 		it.prefetchVals, err = it.vlogBatcher.ReadUnsafeAppendBatch(it.prefetchPtrs, it.prefetchVals)
 	} else if it.vlogKeyAppender != nil {
@@ -2333,6 +2341,19 @@ func (it *Iterator) prefetchPointerRun() bool {
 		it.valid = false
 		it.resetPointerPrefetch()
 		return false
+	}
+	if len(it.prefetchVals) < prefetchLen {
+		prefetchLen = len(it.prefetchVals)
+		it.prefetchPtrs = it.prefetchPtrs[:prefetchLen]
+		if len(it.prefetchKeys) > prefetchLen {
+			it.prefetchKeys = it.prefetchKeys[:prefetchLen]
+		}
+		if overflowUsed > prefetchLen {
+			overflowUsed = prefetchLen
+		}
+		if arenaCount > prefetchLen-overflowUsed {
+			arenaCount = prefetchLen - overflowUsed
+		}
 	}
 	if !it.owned {
 		var (

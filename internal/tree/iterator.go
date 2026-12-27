@@ -1466,9 +1466,7 @@ func (it *Iterator) UnsafeValue() []byte {
 		}
 		it.ptrScratch = val
 		it.currVal = it.ptrScratch
-		if it.prefetchObservedValMax > iteratorMaxArenaSlotCap {
-			it.prefetchObservedValMax = len(it.currVal)
-		}
+		it.observeSingletonPointerValueLen(len(it.currVal))
 		it.valOK = true
 		return it.currVal
 	}
@@ -1480,9 +1478,7 @@ func (it *Iterator) UnsafeValue() []byte {
 			return nil
 		}
 		it.currVal = val
-		if it.prefetchObservedValMax > iteratorMaxArenaSlotCap {
-			it.prefetchObservedValMax = len(it.currVal)
-		}
+		it.observeSingletonPointerValueLen(len(it.currVal))
 		it.valOK = true
 		return it.currVal
 	}
@@ -1495,9 +1491,7 @@ func (it *Iterator) UnsafeValue() []byte {
 		}
 		it.ptrScratch = val
 		it.currVal = it.ptrScratch
-		if it.prefetchObservedValMax > iteratorMaxArenaSlotCap {
-			it.prefetchObservedValMax = len(it.currVal)
-		}
+		it.observeSingletonPointerValueLen(len(it.currVal))
 		it.valOK = true
 		return it.currVal
 	}
@@ -1508,11 +1502,15 @@ func (it *Iterator) UnsafeValue() []byte {
 		return nil
 	}
 	it.currVal = val
-	if it.prefetchObservedValMax > iteratorMaxArenaSlotCap {
-		it.prefetchObservedValMax = len(it.currVal)
-	}
+	it.observeSingletonPointerValueLen(len(it.currVal))
 	it.valOK = true
 	return it.currVal
+}
+
+func (it *Iterator) observeSingletonPointerValueLen(n int) {
+	if n > iteratorMaxArenaSlotCap || it.prefetchObservedValMax > iteratorMaxArenaSlotCap {
+		it.prefetchObservedValMax = n
+	}
 }
 
 func (it *Iterator) UnsafeEntry() ([]byte, page.ValuePtr, byte) {
@@ -2109,7 +2107,10 @@ func (it *Iterator) prefetchPointerRun() bool {
 	it.prefetchRunConsumed = false
 	runLimit := it.effectivePointerPrefetchLimit()
 	limit := runLimit
-	var firstPtr page.ValuePtr
+	var (
+		firstPtr        page.ValuePtr
+		estRunOverflowB int
+	)
 	for idx := top.Index; idx >= 0 && idx < count; idx += step {
 		if len(it.prefetchPtrs) >= limit {
 			break
@@ -2158,6 +2159,18 @@ func (it *Iterator) prefetchPointerRun() bool {
 			}
 		} else if len(it.prefetchPtrs) >= runLimit && !iteratorSamePrefetchGroupedRecord(firstPtr, ptr) {
 			break
+		}
+		// Bound lookahead on transitions from small values to large values using
+		// per-pointer stored-length hints so a single batch cannot materialize
+		// far past iteratorMaxLiveOverflowBytes.
+		if !page.ValuePtrIsGrouped(ptr) {
+			hintBytes := int(page.ValuePtrRecordLength(ptr))
+			if hintBytes > iteratorMaxArenaSlotCap {
+				if len(it.prefetchPtrs) >= iteratorPointerBatchMax && estRunOverflowB+hintBytes > iteratorMaxLiveOverflowBytes {
+					break
+				}
+				estRunOverflowB += hintBytes
+			}
 		}
 		it.prefetchPtrs = append(it.prefetchPtrs, ptr)
 		if needsKeys {

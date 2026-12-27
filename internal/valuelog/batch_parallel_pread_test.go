@@ -16,13 +16,15 @@ import (
 )
 
 type parallelTrackingReaderAt struct {
-	r            io.ReaderAt
-	inFlight     atomic.Int32
-	maxInFlight  atomic.Int32
-	readCount    atomic.Int64
-	delay        time.Duration
-	failAtOffset map[int64]error
-	delayOffset  map[int64]time.Duration
+	r               io.ReaderAt
+	inFlight        atomic.Int32
+	maxInFlight     atomic.Int32
+	sharedInFlight  *atomic.Int32
+	sharedMaxFlight *atomic.Int32
+	readCount       atomic.Int64
+	delay           time.Duration
+	failAtOffset    map[int64]error
+	delayOffset     map[int64]time.Duration
 }
 
 func (p *parallelTrackingReaderAt) ReadAt(b []byte, off int64) (int, error) {
@@ -34,6 +36,16 @@ func (p *parallelTrackingReaderAt) ReadAt(b []byte, off int64) (int, error) {
 		}
 	}
 	defer p.inFlight.Add(-1)
+	if p.sharedInFlight != nil && p.sharedMaxFlight != nil {
+		scur := p.sharedInFlight.Add(1)
+		for {
+			sprev := p.sharedMaxFlight.Load()
+			if scur <= sprev || p.sharedMaxFlight.CompareAndSwap(sprev, scur) {
+				break
+			}
+		}
+		defer p.sharedInFlight.Add(-1)
+	}
 	p.readCount.Add(1)
 
 	if d, ok := p.delayOffset[off]; ok && d > 0 {
@@ -184,10 +196,22 @@ func TestReadUnsafeAppendBatchParallelPread_MatchesSerialMixedFilesGroupedAndSin
 				dst[i] = arena[i*2048 : i*2048 : (i+1)*2048]
 			}
 
+			var sharedInFlight, sharedMax atomic.Int32
+			tr1.sharedInFlight, tr1.sharedMaxFlight = &sharedInFlight, &sharedMax
+			tr2.sharedInFlight, tr2.sharedMaxFlight = &sharedInFlight, &sharedMax
+
 			got, err := set.ReadUnsafeAppendBatchWithWindow(batchPtrs, dst, nil)
 			if err != nil {
 				t.Fatalf("ReadUnsafeAppendBatchWithWindow: %v", err)
 			}
+			// Assert real concurrent overlap immediately after the batch call,
+			// before the serial verification pass.
+			if sharedPeak := sharedMax.Load(); sharedPeak < 2 {
+				t.Fatalf("expected overlapping concurrent pread fanout >= 2, got sharedPeak=%d (tr1=%d tr2=%d)", sharedPeak, tr1.maxInFlight.Load(), tr2.maxInFlight.Load())
+			}
+			tr1.sharedInFlight, tr1.sharedMaxFlight = nil, nil
+			tr2.sharedInFlight, tr2.sharedMaxFlight = nil, nil
+
 			if len(got) != len(batchWant) {
 				t.Fatalf("len(got)=%d want %d", len(got), len(batchWant))
 			}
@@ -208,10 +232,6 @@ func TestReadUnsafeAppendBatchParallelPread_MatchesSerialMixedFilesGroupedAndSin
 				}
 			}
 
-			// Verify parallel fanout actually occurred and no mmap was created.
-			if maxPar := tr1.maxInFlight.Load() + tr2.maxInFlight.Load(); maxPar < 2 {
-				t.Fatalf("expected concurrent pread fanout >= 2, got tr1=%d tr2=%d", tr1.maxInFlight.Load(), tr2.maxInFlight.Load())
-			}
 			if d, _ := f1.mmapData.Load().([]byte); len(d) != 0 {
 				t.Fatalf("parallel pread unexpectedly created mmap on f1 (len=%d)", len(d))
 			}

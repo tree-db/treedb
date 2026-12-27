@@ -3046,8 +3046,24 @@ func (f *File) isUnmappedColdPread(ptr page.ValuePtr) bool {
 	if f.skipMmapForReopenedColdOffset(start) {
 		return true
 	}
+	if f.usesPersistentMmap() && f.reopenedColdPrefixBytes() > 0 {
+		// Newly appended offsets beyond a resumed segment's cold prefix must
+		// stay eligible for CurrentWritableMmap remap rather than pread-only.
+		return false
+	}
 	data, _ := f.mmapData.Load().([]byte)
-	return len(data) == 0
+	if len(data) > 0 {
+		return false
+	}
+	if f.File != nil && !f.usesPersistentMmap() {
+		countCap, _ := f.sealedLazyMmapBudgetSnapshot()
+		if countCap > 0 {
+			// Sealed segments with an explicit non-zero mmap budget remain eligible
+			// for lazy mmap admission on the normal read path.
+			return false
+		}
+	}
+	return true
 }
 
 func dstSlicesDisjoint(dst [][]byte) bool {

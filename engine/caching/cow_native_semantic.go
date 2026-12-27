@@ -3,6 +3,7 @@ package caching
 import (
 	"context"
 	"sync"
+	"sync/atomic"
 	"unsafe"
 
 	"treedb.dev/engine/batch"
@@ -24,6 +25,13 @@ type NativeSemanticCapture struct {
 	leaseStorage memtable.COWExternalLease
 	dictionary   cowDictionaryReadProvider // immutable provider capability; shared decoders own copied definitions
 	prevDict     cowDictionaryReadProvider
+	pooled       atomic.Bool // true only for single-owner captures acquired via CapturePooledNativeSemanticState
+}
+
+var nativeSemanticCapturePool = sync.Pool{
+	New: func() any {
+		return &NativeSemanticCapture{}
+	},
 }
 
 func (db *DB) CaptureNativeSemanticState(owner *transactionowner.Owner) (*NativeSemanticCapture, error) {
@@ -41,6 +49,59 @@ func (db *DB) CaptureNativeSemanticState(owner *transactionowner.Owner) (*Native
 	}
 	provider, _ := db.loadDictStore().(cowDictionaryReadProvider)
 	return &NativeSemanticCapture{cache: db.cow, cut: cut, leaseStorage: lease, dictionary: provider}, nil
+}
+
+// CapturePooledNativeSemanticState returns a single-owner *NativeSemanticCapture
+// backed by a sync.Pool. Unlike CaptureNativeSemanticState (which is not
+// recycled, though callers must still serialize State, Snapshot, and
+// LogicalSequence against Close and refresh and stop using borrowed state once
+// its lifetime ends; only Close, NativeCatalogProjection, and
+// BeginRefreshNativeCut serialize on projectionMu), callers MUST release the
+// returned capture with Release() once and MUST NOT retain or call any method
+// on it after Release() returns. Calling Close() alone safely closes the cut
+// without returning the struct to the pool.
+func (db *DB) CapturePooledNativeSemanticState(owner *transactionowner.Owner) (*NativeSemanticCapture, error) {
+	if db == nil || db.cow == nil || owner == nil || db.cow.txnOwner != owner {
+		return nil, ErrCOWUnsupported
+	}
+	lease, err := db.cow.budget.AcquireExternalValue(memtable.COWAllocationCharge(uint64(unsafe.Sizeof(NativeSemanticCapture{}))))
+	if err != nil {
+		return nil, err
+	}
+	cut := db.cow.retainCut()
+	if cut == nil {
+		lease.Close()
+		return nil, backenddb.ErrClosed
+	}
+	provider, _ := db.loadDictStore().(cowDictionaryReadProvider)
+	c := nativeSemanticCapturePool.Get().(*NativeSemanticCapture)
+	// Never zero projectionMu; only initialize data fields on the unreferenced
+	// single-owner pooled instance.
+	c.cache = db.cow
+	c.cut = cut
+	c.prevCut = nil
+	c.leaseStorage = lease
+	c.dictionary = provider
+	c.prevDict = nil
+	c.pooled.Store(true)
+	return c, nil
+}
+
+// Release closes c (if still open) and, if c was acquired from
+// CapturePooledNativeSemanticState, scrubs all data/reference fields without
+// zeroing projectionMu and returns c to the pool at most once. Callers must
+// NOT access c after Release returns. On non-pooled captures from
+// CaptureNativeSemanticState, Release behaves identically to Close.
+func (c *NativeSemanticCapture) Release() error {
+	if c == nil {
+		return nil
+	}
+	if !c.pooled.CompareAndSwap(true, false) {
+		return c.Close()
+	}
+	err := c.Close()
+	nativeSemanticCapturePool.Put(c)
+	return err
 }
 
 // One fixed, separately synchronized derived slot belongs to the original cut.

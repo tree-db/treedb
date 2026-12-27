@@ -46097,6 +46097,24 @@ func (c *cowCache) hasReclaimableWork() bool {
 	return semanticActive
 }
 
+var cowGenerationPreflightPool = sync.Pool{
+	New: func() any {
+		return &cowGenerationPreflight{}
+	},
+}
+
+func acquireCOWGenerationPreflight() *cowGenerationPreflight {
+	return cowGenerationPreflightPool.Get().(*cowGenerationPreflight)
+}
+
+func releaseCOWGenerationPreflight(pf *cowGenerationPreflight) {
+	if pf == nil {
+		return
+	}
+	*pf = cowGenerationPreflight{}
+	cowGenerationPreflightPool.Put(pf)
+}
+
 func (b *Batch) writeRegularLocked(syncWrite bool, unlockWriteMu func(), releaseCallbackLeaseOnUnwind bool) error {
 	var (
 		cowPrechecked      bool
@@ -46108,7 +46126,7 @@ func (b *Batch) writeRegularLocked(syncWrite bool, unlockWriteMu func(), release
 		cowZeroInlineWAL   bool
 		cowZeroInlineLen   int
 		cowZeroInlineRef   []byte
-		cowPreflight       cowGenerationPreflight
+		cowPreflight       *cowGenerationPreflight
 	)
 	if b.db.cow != nil {
 		if len(b.entries) == 0 && b.cowState.native == nil {
@@ -46138,9 +46156,11 @@ func (b *Batch) writeRegularLocked(syncWrite bool, unlockWriteMu func(), release
 			// before acquiring writerMu to shorten the publication lock hold.
 			cowPrechecked = true
 			cowAllDeletes, cowDurability, cowDebugPtr, cowValueLogEnabled, cowEligibleIdxs, cowZeroInlineWAL, cowZeroInlineLen, cowZeroInlineRef = b.cowWriteRegularPrecheck(syncWrite)
-			cowPreflight = b.cowBuildGenerationPreflight(cowValueLogEnabled, cowEligibleIdxs, true)
+			cowPreflight = acquireCOWGenerationPreflight()
+			*cowPreflight = b.cowBuildGenerationPreflight(cowValueLogEnabled, cowEligibleIdxs, true)
 		} else {
-			cowPreflight = b.cowBuildGenerationPreflight(false, nil, false)
+			cowPreflight = acquireCOWGenerationPreflight()
+			*cowPreflight = b.cowBuildGenerationPreflight(false, nil, false)
 		}
 		var leaseWaitStart time.Time
 		if valuelog.HotPathStatsCompiledIn {
@@ -46157,6 +46177,8 @@ func (b *Batch) writeRegularLocked(syncWrite bool, unlockWriteMu func(), release
 				soloCombinerLeader = false
 				b.db.cowCombiner.releaseOrHandoff()
 			}
+			releaseCOWGenerationPreflight(cowPreflight)
+			cowPreflight = nil
 		}()
 
 		pressureJoins := 0
@@ -46174,7 +46196,7 @@ func (b *Batch) writeRegularLocked(syncWrite bool, unlockWriteMu func(), release
 				cowDebugPtr,
 				cowValueLogEnabled,
 				cowEligibleIdxs,
-				&cowPreflight,
+				cowPreflight,
 				unlockWriteMu,
 			)
 			if handled {
@@ -46200,7 +46222,7 @@ func (b *Batch) writeRegularLocked(syncWrite bool, unlockWriteMu func(), release
 			} else {
 				b.db.cow.writerMu.Lock()
 			}
-			rollover, pressure, pressureRollover, err := b.cowGenerationRolloverWithPreflight(!pressureRolloverUsed, &cowPreflight)
+			rollover, pressure, pressureRollover, err := b.cowGenerationRolloverWithPreflight(!pressureRolloverUsed, cowPreflight)
 			if pressureRollover {
 				pressureRolloverUsed = true
 			}

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unsafe"
 
@@ -286,18 +287,21 @@ type NativeJSONTxn struct {
 }
 
 const (
-	nativeJSONMultiPoolMaxCount         = 4
-	nativeJSONTxnPoolMaxBufferBytes     = 2 << 20   // 2 MiB hard ceiling per pooled backing slice
-	nativeJSONTxnDepsPoolMaxCap         = 16384     // 16384 * 88 B = 1.375 MiB <= 2 MiB
-	nativeJSONTxnBatchRowsPoolMaxCap    = 16384     // 16384 * 104 B = 1.625 MiB <= 2 MiB
-	nativeJSONTxnBatchChangedPoolMaxCap = 8192      // 8192 * 184 B = 1.4375 MiB <= 2 MiB
-	nativeJSONTxnBatchMutPoolMaxCap     = 8192      // 8192 * 88 B = 0.6875 MiB <= 2 MiB
-	nativeJSONTxnBatchEffPoolMaxCap     = 16384     // 16384 * 88 B = 1.375 MiB <= 2 MiB
-	nativeJSONTxnSmallDocSlabMaxCap     = 512 << 10 // 512 KiB (+448 KiB max retained RSS per pooled NativeJSONTxn; <= 2 MiB ceiling)
-	nativeJSONTxnCompositeWALMaxCap     = 256 << 10 // 256 KiB (matches updatePayloadBuf cap; <= 2 MiB ceiling)
-	nativeJSONTxnTemplateArenaMaxCap    = 64 << 10
-	nativeJSONTxnTemplateScratchMaxCap  = 4096
-	nativeJSONTxnDepKeyChunkSlabMaxCap  = 512 << 10
+	nativeJSONMultiPoolMaxCount             = 4
+	nativeJSONTxnPoolMaxBufferBytes         = 2 << 20   // 2 MiB hard ceiling per pooled backing slice
+	nativeJSONTxnDepsPoolMaxCap             = 16384     // 16384 * 88 B = 1.375 MiB <= 2 MiB
+	nativeJSONTxnBatchRowsPoolMaxCap        = 16384     // 16384 * 104 B = 1.625 MiB <= 2 MiB
+	nativeJSONTxnBatchChangedPoolMaxCap     = 8192      // 8192 * 184 B = 1.4375 MiB <= 2 MiB
+	nativeJSONTxnBatchMutPoolMaxCap         = 8192      // 8192 * 88 B = 0.6875 MiB <= 2 MiB
+	nativeJSONTxnBatchEffPoolMaxCap         = 16384     // 16384 * 88 B = 1.375 MiB <= 2 MiB
+	nativeJSONTxnSmallDocSlabMaxCap         = 512 << 10 // 512 KiB (+448 KiB max retained RSS per pooled NativeJSONTxn; <= 2 MiB ceiling)
+	nativeJSONTxnCompositeWALMaxCap         = 256 << 10 // 256 KiB (matches updatePayloadBuf cap; <= 2 MiB ceiling)
+	nativeJSONTxnTemplateArenaMaxCap        = 64 << 10
+	nativeJSONTxnTemplateScratchMaxCap      = 4096
+	nativeJSONTxnDepKeyChunkSlabMaxCap      = 512 << 10
+	nativeJSONTxnBatchStrongMinCap          = 128
+	nativeJSONTxnBatchStrongMaxBytes        = 32 << 20 // 32 MiB global total across all 4 batch slice strong pools
+	nativeJSONTxnBatchStrongPerTypeMaxBytes = 8 << 20  // 8 MiB per batch slice strong pool
 )
 
 // Compile-time guard: every pooled NativeJSONTxn backing slice cap stays <= 2 MiB.
@@ -310,6 +314,232 @@ const (
 	_ uint = nativeJSONTxnPoolMaxBufferBytes - nativeJSONTxnSmallDocSlabMaxCap
 	_ uint = nativeJSONTxnPoolMaxBufferBytes - nativeJSONTxnCompositeWALMaxCap
 	_ uint = nativeJSONTxnPoolMaxBufferBytes - nativeJSONTxnDepKeyChunkSlabMaxCap
+	_ uint = nativeJSONTxnBatchStrongMaxBytes - 4*nativeJSONTxnBatchStrongPerTypeMaxBytes
+)
+
+// nativeBatchSliceStrongPool is a bounded GC-surviving strong freelist for
+// cleared, pure-data NativeJSONTxn batch slices. Its mutex is a tiny leaf lock
+// never held across t.mu.
+type nativeBatchSliceStrongPool[T any] struct {
+	mu             sync.Mutex
+	slices         [][]T
+	bytes          int64
+	maxCap         int
+	maxBytes       int64
+	elemSize       int64
+	globalMaxBytes int64
+	globalBytes    *atomic.Int64
+}
+
+func (p *nativeBatchSliceStrongPool[T]) get(minCap int) []T {
+	if p == nil || minCap < nativeJSONTxnBatchStrongMinCap || minCap > p.maxCap || p.elemSize <= 0 {
+		return nil
+	}
+	p.mu.Lock()
+	for i := len(p.slices) - 1; i >= 0; i-- {
+		s := p.slices[i]
+		if cap(s) >= minCap {
+			last := len(p.slices) - 1
+			p.slices[i] = p.slices[last]
+			p.slices[last] = nil
+			p.slices = p.slices[:last]
+			sz := int64(cap(s)) * p.elemSize
+			p.bytes -= sz
+			p.mu.Unlock()
+			if p.globalBytes != nil {
+				p.globalBytes.Add(-sz)
+			}
+			return s[:0]
+		}
+	}
+	p.mu.Unlock()
+	return nil
+}
+
+func (p *nativeBatchSliceStrongPool[T]) smallerBytesLocked(maxCap int) int64 {
+	var total int64
+	for _, ev := range p.slices {
+		if ec := cap(ev); ec < maxCap {
+			total += int64(ec) * p.elemSize
+		}
+	}
+	return total
+}
+
+// evictSmallerLocked removes strictly smaller entries (cap < maxCap), smallest
+// first, until at least need bytes are freed. Caller must hold p.mu and have
+// verified smallerBytesLocked(maxCap) >= need.
+func (p *nativeBatchSliceStrongPool[T]) evictSmallerLocked(maxCap int, need int64) int64 {
+	var freed int64
+	for freed < need {
+		smallIdx := -1
+		smallCap := 0
+		for i, ev := range p.slices {
+			ec := cap(ev)
+			if ec < maxCap && (smallIdx < 0 || ec < smallCap) {
+				smallIdx = i
+				smallCap = ec
+			}
+		}
+		if smallIdx < 0 {
+			break
+		}
+		last := len(p.slices) - 1
+		p.slices[smallIdx] = p.slices[last]
+		p.slices[last] = nil
+		p.slices = p.slices[:last]
+		freed += int64(smallCap) * p.elemSize
+	}
+	return freed
+}
+
+func (p *nativeBatchSliceStrongPool[T]) putWithEvictionGlobal(s []T, c int, sz int64) bool {
+	p.mu.Lock()
+	var typeNeed int64
+	if sz > p.maxBytes-p.bytes {
+		typeNeed = sz - (p.maxBytes - p.bytes)
+	}
+	smallerBytes := p.smallerBytesLocked(c)
+	if smallerBytes < typeNeed {
+		p.mu.Unlock()
+		return false
+	}
+	for {
+		cur := p.globalBytes.Load()
+		var globalNeed int64
+		if cur >= p.globalMaxBytes {
+			globalNeed = sz
+		} else if sz > p.globalMaxBytes-cur {
+			globalNeed = sz - (p.globalMaxBytes - cur)
+		}
+		need := typeNeed
+		if globalNeed > need {
+			need = globalNeed
+		}
+		if need > smallerBytes {
+			p.mu.Unlock()
+			return false
+		}
+		// Invariant: both typeNeed and globalNeed are <= sz, so delta >= 0.
+		delta := sz - need
+		if p.globalBytes.CompareAndSwap(cur, cur+delta) {
+			freed := p.evictSmallerLocked(c, need)
+			p.slices = append(p.slices, s[:0])
+			p.bytes = p.bytes - freed + sz
+			p.mu.Unlock()
+			if extra := freed - need; extra > 0 {
+				p.globalBytes.Add(-extra)
+			}
+			return true
+		}
+	}
+}
+
+func (p *nativeBatchSliceStrongPool[T]) put(s []T) bool {
+	if p == nil || p.elemSize <= 0 {
+		return false
+	}
+	c := cap(s)
+	if c < nativeJSONTxnBatchStrongMinCap || c > p.maxCap {
+		return false
+	}
+	sz := int64(c) * p.elemSize
+	if sz <= 0 || sz > p.maxBytes || sz > p.globalMaxBytes {
+		return false
+	}
+	if p.globalBytes != nil {
+		for {
+			cur := p.globalBytes.Load()
+			if cur >= p.globalMaxBytes || sz > p.globalMaxBytes-cur {
+				return p.putWithEvictionGlobal(s, c, sz)
+			}
+			if p.globalBytes.CompareAndSwap(cur, cur+sz) {
+				break
+			}
+		}
+	}
+	p.mu.Lock()
+	if sz > p.maxBytes-p.bytes {
+		need := sz - (p.maxBytes - p.bytes)
+		if p.smallerBytesLocked(c) < need {
+			p.mu.Unlock()
+			if p.globalBytes != nil {
+				p.globalBytes.Add(-sz)
+			}
+			return false
+		}
+		freed := p.evictSmallerLocked(c, need)
+		p.slices = append(p.slices, s[:0])
+		p.bytes = p.bytes - freed + sz
+		p.mu.Unlock()
+		if p.globalBytes != nil && freed > 0 {
+			p.globalBytes.Add(-freed)
+		}
+		return true
+	}
+	p.slices = append(p.slices, s[:0])
+	p.bytes += sz
+	p.mu.Unlock()
+	return true
+}
+
+func (p *nativeBatchSliceStrongPool[T]) retainedBytes() int64 {
+	if p == nil {
+		return 0
+	}
+	p.mu.Lock()
+	b := p.bytes
+	p.mu.Unlock()
+	return b
+}
+
+func (p *nativeBatchSliceStrongPool[T]) drain() [][]T {
+	if p == nil {
+		return nil
+	}
+	p.mu.Lock()
+	old := p.slices
+	p.slices = nil
+	drained := p.bytes
+	p.bytes = 0
+	p.mu.Unlock()
+	if p.globalBytes != nil && drained > 0 {
+		p.globalBytes.Add(-drained)
+	}
+	return old
+}
+
+var nativeJSONTxnBatchStrongTotalBytes atomic.Int64
+
+var (
+	nativeJSONTxnBatchRowsStrongPool = nativeBatchSliceStrongPool[nativeJSONRow]{
+		maxCap:         nativeJSONTxnBatchRowsPoolMaxCap,
+		maxBytes:       nativeJSONTxnBatchStrongPerTypeMaxBytes,
+		elemSize:       int64(unsafe.Sizeof(nativeJSONRow{})),
+		globalMaxBytes: nativeJSONTxnBatchStrongMaxBytes,
+		globalBytes:    &nativeJSONTxnBatchStrongTotalBytes,
+	}
+	nativeJSONTxnBatchChangedStrongPool = nativeBatchSliceStrongPool[preparedBatchUpdate]{
+		maxCap:         nativeJSONTxnBatchChangedPoolMaxCap,
+		maxBytes:       nativeJSONTxnBatchStrongPerTypeMaxBytes,
+		elemSize:       int64(unsafe.Sizeof(preparedBatchUpdate{})),
+		globalMaxBytes: nativeJSONTxnBatchStrongMaxBytes,
+		globalBytes:    &nativeJSONTxnBatchStrongTotalBytes,
+	}
+	nativeJSONTxnBatchMutStrongPool = nativeBatchSliceStrongPool[memtable.COWMutation]{
+		maxCap:         nativeJSONTxnBatchMutPoolMaxCap,
+		maxBytes:       nativeJSONTxnBatchStrongPerTypeMaxBytes,
+		elemSize:       int64(unsafe.Sizeof(memtable.COWMutation{})),
+		globalMaxBytes: nativeJSONTxnBatchStrongMaxBytes,
+		globalBytes:    &nativeJSONTxnBatchStrongTotalBytes,
+	}
+	nativeJSONTxnBatchEffStrongPool = nativeBatchSliceStrongPool[txnhistory.Effect]{
+		maxCap:         nativeJSONTxnBatchEffPoolMaxCap,
+		maxBytes:       nativeJSONTxnBatchStrongPerTypeMaxBytes,
+		elemSize:       int64(unsafe.Sizeof(txnhistory.Effect{})),
+		globalMaxBytes: nativeJSONTxnBatchStrongMaxBytes,
+		globalBytes:    &nativeJSONTxnBatchStrongTotalBytes,
+	}
 )
 
 type nativeJSONMultiBacking struct {
@@ -2438,6 +2668,22 @@ func (t *NativeJSONTxn) releasePooled() error {
 		changed = changed[:0]
 	}
 	t.mu.Unlock()
+	// Return cleared pure-data batch slices (>= minCap) to the bounded GC-surviving
+	// strong pools. Nil out any accepted slice so *t (in nativeJSONTxnPool) and the
+	// strong pool never alias the same backing array; rejected slices remain on *t
+	// for sync.Pool overflow handling. Do not rescan or clear untouched tail capacity.
+	if rows != nil && nativeJSONTxnBatchRowsStrongPool.put(rows) {
+		rows = nil
+	}
+	if changed != nil && nativeJSONTxnBatchChangedStrongPool.put(changed) {
+		changed = nil
+	}
+	if muts != nil && nativeJSONTxnBatchMutStrongPool.put(muts) {
+		muts = nil
+	}
+	if effs != nil && nativeJSONTxnBatchEffStrongPool.put(effs) {
+		effs = nil
+	}
 	if multi != nil {
 		clear(multi.bindings)
 		clear(multi.stageLeases)
@@ -2545,14 +2791,27 @@ func (t *NativeJSONTxn) clearAndPromoteTemplateScratchLocked() {
 	}
 }
 
-func allocPooledBatchSlice[T any](pooled bool, buf *[]T, used *int, overflow *[][]T, n, maxCap int, zeroReused bool) []T {
+func allocPooledBatchSlice[T any](pooled bool, buf *[]T, used *int, overflow *[][]T, strongPool *nativeBatchSliceStrongPool[T], n, maxCap int, zeroReused bool) []T {
 	if !pooled || n <= 0 {
 		return make([]T, n)
 	}
 	curUsed := *used
 	if curUsed == 0 && n <= maxCap {
 		if cap(*buf) < n {
-			*buf = make([]T, n)
+			var next []T
+			if n >= nativeJSONTxnBatchStrongMinCap && strongPool != nil {
+				next = strongPool.get(n)
+			}
+			if next == nil {
+				next = make([]T, n)
+			} else {
+				next = next[:n]
+			}
+			old := *buf
+			*buf = next
+			if old != nil && cap(old) >= nativeJSONTxnBatchStrongMinCap && cap(old) <= maxCap && strongPool != nil {
+				_ = strongPool.put(old)
+			}
 		} else {
 			*buf = (*buf)[:n]
 			if zeroReused {
@@ -2630,19 +2889,19 @@ func (t *NativeJSONTxn) clearAndPromoteBatchBuffersLocked() {
 }
 
 func (t *NativeJSONTxn) allocBatchMutations(n int) []memtable.COWMutation {
-	return allocPooledBatchSlice(t.pooled, &t.batchMutations, &t.batchMutationsUsed, &t.batchMutationsOverflow, n, nativeJSONTxnBatchMutPoolMaxCap, false)
+	return allocPooledBatchSlice(t.pooled, &t.batchMutations, &t.batchMutationsUsed, &t.batchMutationsOverflow, &nativeJSONTxnBatchMutStrongPool, n, nativeJSONTxnBatchMutPoolMaxCap, false)
 }
 
 func (t *NativeJSONTxn) allocBatchEffects(n int) []txnhistory.Effect {
-	return allocPooledBatchSlice(t.pooled, &t.batchEffects, &t.batchEffectsUsed, &t.batchEffectsOverflow, n, nativeJSONTxnBatchEffPoolMaxCap, false)
+	return allocPooledBatchSlice(t.pooled, &t.batchEffects, &t.batchEffectsUsed, &t.batchEffectsOverflow, &nativeJSONTxnBatchEffStrongPool, n, nativeJSONTxnBatchEffPoolMaxCap, false)
 }
 
 func (t *NativeJSONTxn) allocBatchRows(n int) []nativeJSONRow {
-	return allocPooledBatchSlice(t.pooled, &t.batchRows, &t.batchRowsUsed, &t.batchRowsOverflow, n, nativeJSONTxnBatchRowsPoolMaxCap, true)
+	return allocPooledBatchSlice(t.pooled, &t.batchRows, &t.batchRowsUsed, &t.batchRowsOverflow, &nativeJSONTxnBatchRowsStrongPool, n, nativeJSONTxnBatchRowsPoolMaxCap, true)
 }
 
 func (t *NativeJSONTxn) allocBatchChanged(n int) []preparedBatchUpdate {
-	return allocPooledBatchSlice(t.pooled, &t.batchChanged, &t.batchChangedUsed, &t.batchChangedOverflow, n, nativeJSONTxnBatchChangedPoolMaxCap, true)
+	return allocPooledBatchSlice(t.pooled, &t.batchChanged, &t.batchChangedUsed, &t.batchChangedOverflow, &nativeJSONTxnBatchChangedStrongPool, n, nativeJSONTxnBatchChangedPoolMaxCap, true)
 }
 
 func (t *NativeJSONTxn) releaseStageBuffersBeforeDurableWait() {

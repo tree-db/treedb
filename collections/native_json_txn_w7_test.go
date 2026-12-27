@@ -154,6 +154,9 @@ func TestW7_1384_PerBufferPoolCapsByteBoundedAndOversizedDrop(t *testing.T) {
 }
 
 func TestW7_1384_ReleaseStageBuffersBeforeDurableWaitClearsOverflowAndPromotes(t *testing.T) {
+	w18DrainBatchStrongPools()
+	defer w18DrainBatchStrongPools()
+
 	_, mgr, _, closeAll := openNativeJSONPoolTestManager(t, "ovf_clear_a", "ovf_clear_b")
 	defer func() {
 		if err := closeAll(); err != nil {
@@ -265,6 +268,9 @@ func TestW7_1384_ReleaseStageBuffersBeforeDurableWaitClearsOverflowAndPromotes(t
 }
 
 func TestW7_1384_TwoStatementBatch4096PooledZeroExtraSliceAllocs(t *testing.T) {
+	w18DrainBatchStrongPools()
+	defer w18DrainBatchStrongPools()
+
 	_, mgr, budget, closeAll := openNativeJSONPoolTestManager(t, "accounts", "transfers")
 	defer func() {
 		if err := closeAll(); err != nil {
@@ -292,10 +298,36 @@ func TestW7_1384_TwoStatementBatch4096PooledZeroExtraSliceAllocs(t *testing.T) {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 
-	var tx *NativeJSONTxn
+	var (
+		tx         *NativeJSONTxn
+		rowsPtr    *nativeJSONRow
+		changedPtr *preparedBatchUpdate
+		mutsPtr    *memtable.COWMutation
+		effsPtr    *txnhistory.Effect
+	)
 	for attempt := 0; attempt < 64; attempt++ {
 		txWarm := w7_1384_runTwoCollectionBatch4096Cycle(t, mgr, accIDs, txfIDs, ownedDst)
 		txWarm.releaseStageBuffersBeforeDurableWait()
+		if cap(txWarm.batchRows) < 2*batchN {
+			_ = txWarm.releasePooled()
+			t.Fatalf("warmup batchRows cap=%d, want >= %d", cap(txWarm.batchRows), 2*batchN)
+		}
+		if cap(txWarm.batchChanged) < 2*batchN {
+			_ = txWarm.releasePooled()
+			t.Fatalf("warmup batchChanged cap=%d, want >= %d", cap(txWarm.batchChanged), 2*batchN)
+		}
+		if cap(txWarm.batchMutations) < 2*batchN {
+			_ = txWarm.releasePooled()
+			t.Fatalf("warmup batchMutations cap=%d, want >= %d", cap(txWarm.batchMutations), 2*batchN)
+		}
+		if cap(txWarm.batchEffects) < 4*batchN {
+			_ = txWarm.releasePooled()
+			t.Fatalf("warmup batchEffects cap=%d, want >= %d", cap(txWarm.batchEffects), 4*batchN)
+		}
+		candRowsPtr := &txWarm.batchRows[:1][0]
+		candChangedPtr := &txWarm.batchChanged[:1][0]
+		candMutsPtr := &txWarm.batchMutations[:1][0]
+		candEffsPtr := &txWarm.batchEffects[:1][0]
 		if err := txWarm.releasePooled(); err != nil {
 			t.Fatalf("warmup releasePooled: %v", err)
 		}
@@ -305,6 +337,10 @@ func TestW7_1384_TwoStatementBatch4096PooledZeroExtraSliceAllocs(t *testing.T) {
 		}
 		if cand == txWarm {
 			tx = cand
+			rowsPtr = candRowsPtr
+			changedPtr = candChangedPtr
+			mutsPtr = candMutsPtr
+			effsPtr = candEffsPtr
 			break
 		}
 		if err := cand.releasePooled(); err != nil {
@@ -318,28 +354,15 @@ func TestW7_1384_TwoStatementBatch4096PooledZeroExtraSliceAllocs(t *testing.T) {
 		_ = tx.releasePooled()
 		t.Fatalf("steady pooledDeps cap=%d, want >= %d", cap(tx.pooledDeps), 2*batchN+2)
 	}
-	if cap(tx.batchRows) < 2*batchN {
+	// W18-1 detaches pure-data batch slices into the GC-surviving strong pools on releasePooled
+	// and pops them lazily on allocBatch* so *tx never aliases a strong-pooled slice.
+	if tx.batchRows != nil || tx.batchChanged != nil || tx.batchMutations != nil || tx.batchEffects != nil {
 		_ = tx.releasePooled()
-		t.Fatalf("steady batchRows cap=%d, want >= %d", cap(tx.batchRows), 2*batchN)
-	}
-	if cap(tx.batchChanged) < 2*batchN {
-		_ = tx.releasePooled()
-		t.Fatalf("steady batchChanged cap=%d, want >= %d", cap(tx.batchChanged), 2*batchN)
-	}
-	if cap(tx.batchMutations) < 2*batchN {
-		_ = tx.releasePooled()
-		t.Fatalf("steady batchMutations cap=%d, want >= %d", cap(tx.batchMutations), 2*batchN)
-	}
-	if cap(tx.batchEffects) < 4*batchN {
-		_ = tx.releasePooled()
-		t.Fatalf("steady batchEffects cap=%d, want >= %d", cap(tx.batchEffects), 4*batchN)
+		t.Fatalf("expected detached batch slices after releasePooled: rows=%v changed=%v muts=%v effs=%v",
+			tx.batchRows != nil, tx.batchChanged != nil, tx.batchMutations != nil, tx.batchEffects != nil)
 	}
 
 	depsPtr := &tx.pooledDeps[:1][0]
-	rowsPtr := &tx.batchRows[:1][0]
-	changedPtr := &tx.batchChanged[:1][0]
-	mutsPtr := &tx.batchMutations[:1][0]
-	effsPtr := &tx.batchEffects[:1][0]
 
 	ns0 := tx.bindings[0].namespace()
 	ns1 := tx.bindings[1].namespace()
@@ -382,6 +405,11 @@ func TestW7_1384_TwoStatementBatch4096PooledZeroExtraSliceAllocs(t *testing.T) {
 		_ = tx.releasePooled()
 		t.Fatalf("steady batchEffects missed pooled backing")
 	}
+	if cap(tx.batchRows) < 2*batchN || cap(tx.batchChanged) < 2*batchN || cap(tx.batchMutations) < 2*batchN || cap(tx.batchEffects) < 4*batchN {
+		_ = tx.releasePooled()
+		t.Fatalf("steady lazily-popped batch caps too small: rows=%d changed=%d muts=%d effs=%d",
+			cap(tx.batchRows), cap(tx.batchChanged), cap(tx.batchMutations), cap(tx.batchEffects))
+	}
 	if len(tx.batchRowsOverflow) != 0 || len(tx.batchChangedOverflow) != 0 || len(tx.batchMutationsOverflow) != 0 || len(tx.batchEffectsOverflow) != 0 {
 		_ = tx.releasePooled()
 		t.Fatalf("steady transaction allocated unexpected overflow slices")
@@ -399,7 +427,7 @@ func TestW7_1384_TwoStatementBatch4096PooledZeroExtraSliceAllocs(t *testing.T) {
 		if err != nil {
 			t.Fatalf("direct beginPooled: %v", err)
 		}
-		if cap(cand.pooledDeps) >= 2*batchN+2 && cap(cand.batchRows) >= 2*batchN {
+		if cap(cand.pooledDeps) >= 2*batchN+2 {
 			txDirect = cand
 			break
 		}
@@ -416,6 +444,17 @@ func TestW7_1384_TwoStatementBatch4096PooledZeroExtraSliceAllocs(t *testing.T) {
 	}
 	if txDirect == nil {
 		t.Fatalf("failed to obtain warmed NativeJSONTxn for direct 0-alloc check")
+	}
+	// Trigger one lazy pop from the strong pools before checking capacities and steady 0-alloc reuse.
+	_ = txDirect.allocBatchRows(batchN)
+	_ = txDirect.allocBatchChanged(batchN)
+	_ = txDirect.allocBatchMutations(batchN)
+	_ = txDirect.allocBatchEffects(batchN)
+	txDirect.clearAndPromoteBatchBuffersLocked()
+	if cap(txDirect.batchRows) < 2*batchN || cap(txDirect.batchChanged) < 2*batchN || cap(txDirect.batchMutations) < 2*batchN || cap(txDirect.batchEffects) < 4*batchN {
+		_ = txDirect.releasePooled()
+		t.Fatalf("direct lazy pop missed strong-pooled batch buffers: rows=%d changed=%d muts=%d effs=%d",
+			cap(txDirect.batchRows), cap(txDirect.batchChanged), cap(txDirect.batchMutations), cap(txDirect.batchEffects))
 	}
 	bufAllocs := testing.AllocsPerRun(10, func() {
 		txDirect.dependencies = txDirect.inlineDeps[:2]
@@ -544,11 +583,17 @@ func TestW7_1384_TwoCollectionBatch4096_EndToEndCommitAndRace(t *testing.T) {
 				// return a different unwarmed *NativeJSONTxn left in the package-global
 				// nativeJSONTxnPool by an earlier test (which also has admitStage0 != nil
 				// yet zero-cap batch slices). Pointer identity checks whether sync.Pool
-				// actually returned round 1's promoted txn.
-				if cap(tx.pooledDeps) < 2*batchN+2 || cap(tx.batchRows) < batchN || cap(tx.batchChanged) < 2*batchN || cap(tx.batchMutations) < 2*batchN {
+				// actually returned round 1's promoted txn. Under W18-1, batch* slices are
+				// detached to the GC-surviving strong pools on releasePooled and popped
+				// lazily during round 2.
+				if cap(tx.pooledDeps) < 2*batchN+2 {
 					_ = tx.releasePooled()
-					t.Fatalf("round 2 recycled pool entry not warmed: deps=%d rows=%d changed=%d muts=%d effs=%d",
-						cap(tx.pooledDeps), cap(tx.batchRows), cap(tx.batchChanged), cap(tx.batchMutations), cap(tx.batchEffects))
+					t.Fatalf("round 2 recycled pool entry pooledDeps not warmed: deps=%d", cap(tx.pooledDeps))
+				}
+				if tx.batchRows != nil || tx.batchChanged != nil || tx.batchMutations != nil || tx.batchEffects != nil {
+					_ = tx.releasePooled()
+					t.Fatalf("round 2 recycled pool entry retained strong-pooled batch slices: rows=%v changed=%v muts=%v effs=%v",
+						tx.batchRows != nil, tx.batchChanged != nil, tx.batchMutations != nil, tx.batchEffects != nil)
 				}
 			}
 			if _, err := tx.UpdateBatchInto("e2e_accounts", in.updItems); err != nil {
@@ -562,6 +607,13 @@ func TestW7_1384_TwoCollectionBatch4096_EndToEndCommitAndRace(t *testing.T) {
 			if err := tx.Commit(); err != nil {
 				_ = tx.releasePooled()
 				t.Fatalf("round %d Commit: %v", round, err)
+			}
+			if round == 2 {
+				if cap(tx.pooledDeps) < 2*batchN+2 || cap(tx.batchRows) < batchN || cap(tx.batchChanged) < 2*batchN || cap(tx.batchMutations) < 2*batchN {
+					_ = tx.releasePooled()
+					t.Fatalf("round 2 Commit did not reuse/promote pool buffers: deps=%d rows=%d changed=%d muts=%d effs=%d",
+						cap(tx.pooledDeps), cap(tx.batchRows), cap(tx.batchChanged), cap(tx.batchMutations), cap(tx.batchEffects))
+				}
 			}
 			if round == 1 {
 				// Verify promotion happened on Commit/Close and pin the OS thread across

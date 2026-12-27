@@ -578,6 +578,10 @@ func (d *compactStringDictArena) estimatedBytes() int64 {
 	return total
 }
 
+func (d *compactStringDictArena) capacityBytes() int64 {
+	return int64(cap(d.arena)) + int64(cap(d.offsets))*4 + int64(cap(d.hashes))*8 + int64(cap(d.slots))*4
+}
+
 func (d *compactStringDictArena) ensureTableFor(minEntries int) {
 	need := 64
 	for need*2 < minEntries*3 {
@@ -988,7 +992,7 @@ func (col *compactBucketColumn) capacityBytes() int64 {
 	total += int64(cap(col.f32)) * 4
 	total += int64(cap(col.bools))
 	total += int64(cap(col.codes)) * 4
-	total += int64(cap(col.strDict.arena)) + int64(cap(col.strDict.offsets))*4 + int64(cap(col.strDict.hashes))*8 + int64(cap(col.strDict.slots))*4
+	total += col.strDict.capacityBytes()
 	if len(col.fallback) > 0 || col.fallbackBytes > 0 {
 		total += col.fallbackBytes + int64(cap(col.fallback)-len(col.fallback))*256
 	} else {
@@ -1256,26 +1260,138 @@ func (b *compactSortBucket) ensureRowCapacity(rowHint int) {
 	}
 }
 
+type compactBucketTrimCandidate struct {
+	colIdx int // -1 for bucket-level arena/offsets, >= 0 for b.cols[colIdx]
+	bytes  int64
+}
+
+func sortCompactBucketTrimCandidatesDesc(candidates []compactBucketTrimCandidate) {
+	slices.SortFunc(candidates, func(a, b compactBucketTrimCandidate) int {
+		if a.bytes != b.bytes {
+			if a.bytes > b.bytes {
+				return -1
+			}
+			return 1
+		}
+		if a.colIdx < b.colIdx {
+			return -1
+		}
+		if a.colIdx > b.colIdx {
+			return 1
+		}
+		return 0
+	})
+}
+
 func (b *compactSortBucket) reset(maxRetainBytes int64) {
 	if b == nil {
 		return
 	}
-	dropLarge := maxRetainBytes > 0 && b.capacityBytes() > maxRetainBytes
 	b.rows = 0
-	if dropLarge {
-		b.idArena = nil
-		b.idOffsets = make([]uint32, 1)
-	} else {
-		b.idArena = b.idArena[:0]
-		b.idOffsets = append(b.idOffsets[:0], 0)
-	}
+	b.idArena = b.idArena[:0]
+	b.idOffsets = append(b.idOffsets[:0], 0)
 	for i := range b.cols {
-		b.cols[i].reset(dropLarge)
+		b.cols[i].reset(false)
 		if b.cols[i].spec.ValueType == ColumnStoreValueString {
 			b.cols[i].strDict.init()
 		}
 	}
+	if maxRetainBytes > 0 {
+		if curCap := b.capacityBytes(); curCap > maxRetainBytes {
+			b.trimRetainedCapacity(curCap, maxRetainBytes)
+		}
+	}
 	b.recomputeEstimatedBytes()
+}
+
+func (b *compactSortBucket) trimRetainedCapacity(curCap, maxRetainBytes int64) {
+	var candidatesBuf [32]compactBucketTrimCandidate
+	candidates := candidatesBuf[:0]
+
+	// Stage 1: selectively drop the largest variable-width string dictionaries
+	// and idArena in descending capacity order so wide schemas retain their
+	// fixed-width column slices across pool cycles.
+	for i := range b.cols {
+		if b.cols[i].spec.ValueType == ColumnStoreValueString {
+			d := &b.cols[i].strDict
+			if cap(d.arena) > 0 || cap(d.offsets) > 2 || cap(d.hashes) > 0 || cap(d.slots) > 0 {
+				candidates = append(candidates, compactBucketTrimCandidate{
+					colIdx: i,
+					bytes:  d.capacityBytes(),
+				})
+			}
+		}
+	}
+	if idCap := int64(cap(b.idArena)); idCap > 0 {
+		candidates = append(candidates, compactBucketTrimCandidate{
+			colIdx: -1,
+			bytes:  idCap,
+		})
+	}
+	sortCompactBucketTrimCandidatesDesc(candidates)
+	for _, c := range candidates {
+		if curCap <= maxRetainBytes {
+			return
+		}
+		if c.colIdx < 0 {
+			curCap -= int64(cap(b.idArena))
+			b.idArena = nil
+			continue
+		}
+		col := &b.cols[c.colIdx]
+		before := col.strDict.capacityBytes()
+		col.strDict.reset(true)
+		col.strDict.init()
+		after := col.strDict.capacityBytes()
+		curCap -= before - after
+	}
+	if curCap <= maxRetainBytes {
+		return
+	}
+
+	// Stage 2: fallback — drop fixed-width/fallback column backing slices (and
+	// oversized idOffsets) in descending capacity order until within budget.
+	candidates = candidates[:0]
+	for i := range b.cols {
+		colCap := b.cols[i].capacityBytes()
+		minCap := int64(0)
+		if b.cols[i].spec.ValueType == ColumnStoreValueString {
+			minCap = 4
+		}
+		if colCap > minCap {
+			candidates = append(candidates, compactBucketTrimCandidate{
+				colIdx: i,
+				bytes:  colCap,
+			})
+		}
+	}
+	if cap(b.idOffsets) > 1 {
+		candidates = append(candidates, compactBucketTrimCandidate{
+			colIdx: -1,
+			bytes:  int64(cap(b.idOffsets)) * 4,
+		})
+	}
+	sortCompactBucketTrimCandidatesDesc(candidates)
+	for _, c := range candidates {
+		if curCap <= maxRetainBytes {
+			return
+		}
+		if c.colIdx < 0 {
+			before := int64(cap(b.idOffsets)) * 4
+			b.idOffsets = make([]uint32, 1)
+			after := int64(cap(b.idOffsets)) * 4
+			curCap -= before - after
+			continue
+		}
+		col := &b.cols[c.colIdx]
+		before := col.capacityBytes()
+		col.reset(true)
+		if col.spec.ValueType == ColumnStoreValueString {
+			col.strDict.init()
+		}
+		after := col.capacityBytes()
+		curCap -= before - after
+	}
 }
 
 func (b *compactSortBucket) sealDictionaries() {

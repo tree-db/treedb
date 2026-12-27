@@ -402,6 +402,45 @@ func TestW21ReadAheadWindow_CrossClassFairShareEviction(t *testing.T) {
 		t.Fatalf("healthy classes modified: counts=%v entries=%d totalBytes=%d", counts, entries, totalBytes)
 	}
 	assertReadAheadSlotBufPoolInvariants(t)
+
+	// Case E: All five smaller buckets sit at exactly 2 MiB (10 MiB total,
+	// 31 entries); returning the first 3 MiB buffer to the empty 3 MiB bucket
+	// reclaims just enough space from donors with >=2 entries without emptying
+	// any bucket or exceeding either global ceiling.
+	resetReadAheadSlotBufPoolForTest()
+	twoMiBSeed := []struct {
+		size  int
+		count int
+	}{
+		{2 << 20, 1},    // 2 MiB (only 1 entry; protected from emptying)
+		{1 << 20, 2},    // 2 MiB
+		{512 << 10, 4},  // 2 MiB
+		{256 << 10, 8},  // 2 MiB
+		{128 << 10, 16}, // 2 MiB
+	}
+	for _, s := range twoMiBSeed {
+		for i := 0; i < s.count; i++ {
+			if !putReadAheadSlotBuf(make([]byte, s.size)) {
+				t.Fatalf("twoMiB seed %d[%d] failed", s.size, i)
+			}
+		}
+	}
+	if !putReadAheadSlotBuf(make([]byte, 3<<20)) {
+		t.Fatalf("expected empty 3 MiB bucket to admit its first buffer when five smaller buckets hold 2 MiB each")
+	}
+	counts, entries, totalBytes = snapshotReadAheadSlotBufPoolForTest()
+	if counts[5] != 1 {
+		t.Fatalf("expected 3 MiB bucket to contain 1 entry, got counts=%v", counts)
+	}
+	for i := 0; i < 5; i++ {
+		if counts[i] == 0 {
+			t.Fatalf("bucket %d was emptied when admitting first 3 MiB buffer (counts=%v)", i, counts)
+		}
+	}
+	if entries > readAheadSlotBufPoolMaxEntries || totalBytes > readAheadSlotBufPoolMaxBytes {
+		t.Fatalf("pool ceiling violated: entries=%d totalBytes=%d", entries, totalBytes)
+	}
+	assertReadAheadSlotBufPoolInvariants(t)
 }
 
 func TestW21ReadAheadWindow_TxBufHighWaterReuse(t *testing.T) {
@@ -465,8 +504,7 @@ func TestW21ReadAheadWindow_TxBufHighWaterReuse(t *testing.T) {
 	win.releaseTxBufLocked()
 
 	// ReleaseBacking clears txBufHighWaterCap so a subsequent pass starts lazy
-	// even when a 3 MiB buffer is available in the pool.
-	putReadAheadSlotBuf(make([]byte, 3<<20))
+	// when no larger buffer is idle in the pool.
 	_ = win.ReleaseBacking()
 	if win.txBufHighWaterCap != 0 {
 		t.Fatalf("ReleaseBacking did not clear txBufHighWaterCap: got %d", win.txBufHighWaterCap)
@@ -479,6 +517,7 @@ func TestW21ReadAheadWindow_TxBufHighWaterReuse(t *testing.T) {
 	win.releaseTxBufLocked()
 
 	// InstallBacking also clears txBufHighWaterCap.
+	resetReadAheadSlotBufPoolForTest()
 	win.InstallBacking(nil)
 	if win.txBufHighWaterCap != 0 {
 		t.Fatalf("InstallBacking did not clear txBufHighWaterCap: got %d", win.txBufHighWaterCap)
@@ -488,6 +527,39 @@ func TestW21ReadAheadWindow_TxBufHighWaterReuse(t *testing.T) {
 		t.Fatalf("after InstallBacking cap=%d, want lazy 128 KiB", cap(win.txBuf))
 	}
 	win.releaseTxBufLocked()
+
+	// Fresh window against a seeded 3 MiB bucket reuses the idle 3 MiB buffer
+	// on slot 24 with zero growth copies and zero allocations across all 24
+	// overflow slots (24..47).
+	resetReadAheadSlotBufPoolForTest()
+	seeded3M := make([]byte, 3<<20)
+	seeded3MPtr := unsafe.SliceData(seeded3M[:1])
+	if !putReadAheadSlotBuf(seeded3M) {
+		t.Fatalf("failed to seed 3 MiB buffer")
+	}
+	var fresh ReadAheadWindow
+	fresh.ensureSlotBufLocked(readAheadWindowSlots + 0)
+	if cap(fresh.txBuf) != 3<<20 || unsafe.SliceData(fresh.txBuf[:1]) != seeded3MPtr {
+		t.Fatalf("fresh window did not reuse seeded 3 MiB buffer: cap=%d ptr=%p want=%p",
+			cap(fresh.txBuf), unsafe.SliceData(fresh.txBuf[:1]), seeded3MPtr)
+	}
+	for slotIdx := readAheadWindowSlots + 1; slotIdx < readAheadWindowTotalSlots; slotIdx++ {
+		fresh.ensureSlotBufLocked(slotIdx)
+		if unsafe.SliceData(fresh.txBuf[:1]) != seeded3MPtr {
+			t.Fatalf("fresh window slot %d replaced reused 3 MiB buffer", slotIdx)
+		}
+	}
+	fresh.releaseTxBufLocked()
+	freshAllocs := testing.AllocsPerRun(50, func() {
+		var w ReadAheadWindow
+		for slotIdx := readAheadWindowSlots; slotIdx < readAheadWindowTotalSlots; slotIdx++ {
+			w.ensureSlotBufLocked(slotIdx)
+		}
+		w.releaseTxBufLocked()
+	})
+	if freshAllocs != 0 {
+		t.Fatalf("fresh window against seeded 3 MiB allocs/op=%v, want 0", freshAllocs)
+	}
 	assertReadAheadSlotBufPoolInvariants(t)
 }
 

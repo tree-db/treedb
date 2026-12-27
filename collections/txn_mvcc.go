@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"math/bits"
 	"slices"
 	"sort"
@@ -733,14 +734,96 @@ func (cs *txnCommitShardTable) reset() {
 	}
 }
 
+const (
+	txnRowLockDeadlockScratchMaxCap = 1024
+	txnActiveShardCount             = 64
+)
+
+type txnActiveShard struct {
+	mu         sync.Mutex
+	seqs       map[*Transaction]uint64
+	minSeq     atomic.Uint64
+	pendingSeq atomic.Uint64
+	_          [64]byte // cache-line padding to prevent false sharing across shards
+}
+
+type txnActiveShardTable struct {
+	shards [txnActiveShardCount]txnActiveShard
+}
+
+func newTxnActiveShardTable() *txnActiveShardTable {
+	tbl := &txnActiveShardTable{}
+	for i := range tbl.shards {
+		tbl.shards[i].minSeq.Store(math.MaxUint64)
+		tbl.shards[i].pendingSeq.Store(math.MaxUint64)
+	}
+	return tbl
+}
+
+func getTxnActiveShards(m *CollectionManager) *txnActiveShardTable {
+	if tbl := m.txnActiveShards.Load(); tbl != nil {
+		return tbl
+	}
+	tbl := newTxnActiveShardTable()
+	if m.txnActiveShards.CompareAndSwap(nil, tbl) {
+		return tbl
+	}
+	if existing := m.txnActiveShards.Load(); existing != nil {
+		return existing
+	}
+	return tbl
+}
+
+func txnActiveShardIndex(tx *Transaction) uint64 {
+	p := uint64(uintptr(unsafe.Pointer(tx)))
+	p ^= p >> 16
+	p *= 0x9e3779b97f4a7c15
+	return (p >> 58) & (txnActiveShardCount - 1)
+}
+
 type txnRowLockTable struct {
-	shards      [txnRowLockShards]txnRowLockShard
-	dirtyMask   atomic.Uint64
-	waitMu      sync.Mutex
-	waiting     map[*Transaction]txnRowLockWaiter
-	waiterCount atomic.Int64
-	queued      map[*Transaction]txnRowLockQueued
-	queuedCount atomic.Int64
+	shards          [txnRowLockShards]txnRowLockShard
+	dirtyMask       atomic.Uint64
+	waitMu          sync.Mutex
+	waiting         map[*Transaction]txnRowLockWaiter
+	waiterCount     atomic.Int64
+	queued          map[*Transaction]txnRowLockQueued
+	queuedCount     atomic.Int64
+	deadlockVisited map[*Transaction]struct{} // guarded by waitMu
+	deadlockStack   []*Transaction            // guarded by waitMu
+}
+
+func (t *txnRowLockTable) resetDeadlockScratchLocked(hint int) (map[*Transaction]struct{}, []*Transaction) {
+	visited := t.deadlockVisited
+	if visited == nil {
+		if hint < 8 {
+			hint = 8
+		}
+		visited = make(map[*Transaction]struct{}, hint)
+		t.deadlockVisited = visited
+	} else {
+		clear(visited)
+	}
+	stack := t.deadlockStack[:0]
+	if cap(stack) < hint {
+		stack = make([]*Transaction, 0, hint)
+	}
+	return visited, stack
+}
+
+func (t *txnRowLockTable) releaseDeadlockScratchLocked(visited map[*Transaction]struct{}, stack []*Transaction) {
+	if len(visited) > txnRowLockDeadlockScratchMaxCap {
+		t.deadlockVisited = nil
+	} else {
+		clear(visited)
+		t.deadlockVisited = visited
+	}
+	if cap(stack) > txnRowLockDeadlockScratchMaxCap {
+		t.deadlockStack = nil
+	} else {
+		clear(stack)
+		t.deadlockStack = stack[:0]
+	}
 }
 
 func (t *txnRowLockTable) markShardDirty(idx uint64) {
@@ -1145,25 +1228,26 @@ func (e *txnRowLockEntry) collectBlockersLocked(tx *Transaction, mode RowLockMod
 	return out
 }
 
+func isDeadlockTarget(cand, self *Transaction, extraTargets *txnRowLockQueueNode) bool {
+	if cand == self {
+		return true
+	}
+	for n := extraTargets; n != nil; n = n.next {
+		if n.tx == cand {
+			return true
+		}
+	}
+	return false
+}
+
 func (t *txnRowLockTable) detectDeadlockForTargetsLocked(self *Transaction, startHolders []*Transaction, extraTargets *txnRowLockQueueNode) bool {
 	if len(t.waiting) == 0 || len(startHolders) == 0 {
 		return false
 	}
-	isTarget := func(cand *Transaction) bool {
-		if cand == self {
-			return true
-		}
-		for n := extraTargets; n != nil; n = n.next {
-			if n.tx == cand {
-				return true
-			}
-		}
-		return false
-	}
-	visited := make(map[*Transaction]struct{}, len(startHolders))
-	stack := make([]*Transaction, 0, len(startHolders))
+	visited, stack := t.resetDeadlockScratchLocked(len(startHolders))
 	for _, h := range startHolders {
-		if isTarget(h) {
+		if isDeadlockTarget(h, self, extraTargets) {
+			t.releaseDeadlockScratchLocked(visited, stack)
 			return true
 		}
 		if _, seen := visited[h]; !seen {
@@ -1172,14 +1256,17 @@ func (t *txnRowLockTable) detectDeadlockForTargetsLocked(self *Transaction, star
 		}
 	}
 	for len(stack) > 0 {
-		cur := stack[len(stack)-1]
-		stack = stack[:len(stack)-1]
+		last := len(stack) - 1
+		cur := stack[last]
+		stack[last] = nil
+		stack = stack[:last]
 		w, ok := t.waiting[cur]
 		if !ok {
 			continue
 		}
 		for _, next := range w.holders {
-			if isTarget(next) {
+			if isDeadlockTarget(next, self, extraTargets) {
+				t.releaseDeadlockScratchLocked(visited, stack)
 				return true
 			}
 			if _, seen := visited[next]; !seen {
@@ -1188,6 +1275,7 @@ func (t *txnRowLockTable) detectDeadlockForTargetsLocked(self *Transaction, star
 			}
 		}
 	}
+	t.releaseDeadlockScratchLocked(visited, stack)
 	return false
 }
 
@@ -1361,7 +1449,7 @@ func (t *txnRowLockTable) rewireAfterFrontInsertWhileWaitMuLocked(front *txnRowL
 	}
 }
 
-func (t *txnRowLockTable) finishQueuedNodeLocked(tx *Transaction, key txnKeyID, grantedMode RowLockMode) {
+func (t *txnRowLockTable) finishQueuedNodeLocked(tx *Transaction, key txnKeyID, grantedMode RowLockMode, entry *txnRowLockEntry) {
 	if t.waiterCount.Load() == 0 && t.queuedCount.Load() == 0 {
 		return
 	}
@@ -1374,8 +1462,8 @@ func (t *txnRowLockTable) finishQueuedNodeLocked(tx *Transaction, key txnKeyID, 
 		delete(t.queued, tx)
 		t.queuedCount.Add(-1)
 	}
-	if len(t.waiting) > 0 {
-		t.pruneWaiterHolderWhileWaitMuLocked(tx, key, grantedMode)
+	if entry != nil && entry.waitHead != nil && len(t.waiting) > 0 {
+		t.pruneWaiterHolderWhileWaitMuLocked(tx, key, grantedMode, entry)
 	}
 	t.waitMu.Unlock()
 }
@@ -1389,8 +1477,8 @@ func (t *txnRowLockTable) unlinkAndRewireWhileWaitMuLocked(tx *Transaction, node
 		delete(t.queued, tx)
 		t.queuedCount.Add(-1)
 	}
-	if len(t.waiting) > 0 {
-		t.pruneWaiterHolderWhileWaitMuLocked(tx, key, RowLockModeNone)
+	if entry != nil && entry.waitHead != nil && len(t.waiting) > 0 {
+		t.pruneWaiterHolderWhileWaitMuLocked(tx, key, RowLockModeNone, entry)
 	}
 	if entry.waitHead != nil {
 		unlinkedBarrier := node != nil && node.mode.isExclusive() && node.checkDeadlock
@@ -1538,7 +1626,7 @@ func (t *txnRowLockTable) tryAcquireCoreWithWait(key txnKeyID, tx *Transaction, 
 		if !mode.isExclusive() || txHeldMode.isExclusive() {
 			if existing != nil {
 				entry.unlinkNode(existing)
-				t.finishQueuedNodeLocked(tx, key, txHeldMode)
+				t.finishQueuedNodeLocked(tx, key, txHeldMode, entry)
 				if entry.canWaitHeadProceed() {
 					entry.wakeWaitHeadLocked()
 				}
@@ -1568,7 +1656,7 @@ func (t *txnRowLockTable) tryAcquireCoreWithWait(key txnKeyID, tx *Transaction, 
 			entry.grantOwnershipLocked(tx, mode)
 			if existing != nil {
 				entry.unlinkNode(existing)
-				t.finishQueuedNodeLocked(tx, key, mode)
+				t.finishQueuedNodeLocked(tx, key, mode, entry)
 			}
 			s.mu.Unlock()
 			return true, nil, false, false
@@ -1636,7 +1724,7 @@ func (t *txnRowLockTable) tryAcquireCoreWithWait(key txnKeyID, tx *Transaction, 
 		entry.grantOwnershipLocked(tx, mode)
 		if existing != nil {
 			entry.unlinkNode(existing)
-			t.finishQueuedNodeLocked(tx, key, mode)
+			t.finishQueuedNodeLocked(tx, key, mode, entry)
 		}
 		if !mode.isExclusive() && entry.waitHead != nil {
 			entry.wakeLeadingShareWaitersLocked()
@@ -1674,10 +1762,10 @@ func (t *txnRowLockTable) detectDeadlockLocked(self *Transaction, startHolders [
 	if len(t.waiting) == 0 || len(startHolders) == 0 {
 		return false
 	}
-	visited := make(map[*Transaction]struct{}, len(startHolders))
-	stack := make([]*Transaction, 0, len(startHolders))
+	visited, stack := t.resetDeadlockScratchLocked(len(startHolders))
 	for _, h := range startHolders {
 		if h == self {
+			t.releaseDeadlockScratchLocked(visited, stack)
 			return true
 		}
 		if _, seen := visited[h]; !seen {
@@ -1686,14 +1774,17 @@ func (t *txnRowLockTable) detectDeadlockLocked(self *Transaction, startHolders [
 		}
 	}
 	for len(stack) > 0 {
-		cur := stack[len(stack)-1]
-		stack = stack[:len(stack)-1]
+		last := len(stack) - 1
+		cur := stack[last]
+		stack[last] = nil
+		stack = stack[:last]
 		w, ok := t.waiting[cur]
 		if !ok {
 			continue
 		}
 		for _, next := range w.holders {
 			if next == self {
+				t.releaseDeadlockScratchLocked(visited, stack)
 				return true
 			}
 			if _, seen := visited[next]; !seen {
@@ -1702,6 +1793,7 @@ func (t *txnRowLockTable) detectDeadlockLocked(self *Transaction, startHolders [
 			}
 		}
 	}
+	t.releaseDeadlockScratchLocked(visited, stack)
 	return false
 }
 
@@ -1772,9 +1864,13 @@ func (t *txnRowLockTable) clearWait(tx *Transaction) {
 	s.mu.Unlock()
 }
 
-func (t *txnRowLockTable) pruneWaiterHolderWhileWaitMuLocked(holder *Transaction, key txnKeyID, newMode RowLockMode) {
-	for waiter, w := range t.waiting {
-		if w.key != key || (newMode != RowLockModeNone && rowLockModesConflict(newMode, w.mode)) {
+func (t *txnRowLockTable) pruneWaiterHolderWhileWaitMuLocked(holder *Transaction, key txnKeyID, newMode RowLockMode, entry *txnRowLockEntry) {
+	if entry == nil || entry.waitHead == nil || len(t.waiting) == 0 {
+		return
+	}
+	for node := entry.waitHead; node != nil; node = node.next {
+		w, ok := t.waiting[node.tx]
+		if !ok || w.key != key || (newMode != RowLockModeNone && rowLockModesConflict(newMode, w.mode)) {
 			continue
 		}
 		n := 0
@@ -1785,21 +1881,21 @@ func (t *txnRowLockTable) pruneWaiterHolderWhileWaitMuLocked(holder *Transaction
 			}
 		}
 		if n == 0 {
-			delete(t.waiting, waiter)
+			delete(t.waiting, node.tx)
 			t.waiterCount.Add(-1)
 		} else if n < len(w.holders) {
 			w.holders = w.holders[:n]
-			t.waiting[waiter] = w
+			t.waiting[node.tx] = w
 		}
 	}
 }
 
-func (t *txnRowLockTable) pruneWaiterHolderLocked(holder *Transaction, key txnKeyID, newMode RowLockMode) {
-	if t.waiterCount.Load() == 0 {
+func (t *txnRowLockTable) pruneWaiterHolderLocked(holder *Transaction, key txnKeyID, newMode RowLockMode, entry *txnRowLockEntry) {
+	if entry == nil || entry.waitHead == nil || t.waiterCount.Load() == 0 {
 		return
 	}
 	t.waitMu.Lock()
-	t.pruneWaiterHolderWhileWaitMuLocked(holder, key, newMode)
+	t.pruneWaiterHolderWhileWaitMuLocked(holder, key, newMode, entry)
 	t.waitMu.Unlock()
 }
 
@@ -1817,7 +1913,7 @@ func (t *txnRowLockTable) restoreMode(tx *Transaction, key txnKeyID, prev RowLoc
 	if entry.holders == nil {
 		if entry.owner == tx && entry.ownerMode != prev {
 			entry.ownerMode = prev
-			t.pruneWaiterHolderLocked(tx, key, prev)
+			t.pruneWaiterHolderLocked(tx, key, prev, entry)
 			if entry.waitHead != nil {
 				entry.wakeWaitHeadLocked()
 			}
@@ -1826,7 +1922,7 @@ func (t *txnRowLockTable) restoreMode(tx *Transaction, key txnKeyID, prev RowLoc
 	}
 	if cur, ok := entry.holders[tx]; ok && cur != prev {
 		entry.holders[tx] = prev
-		t.pruneWaiterHolderLocked(tx, key, prev)
+		t.pruneWaiterHolderLocked(tx, key, prev, entry)
 		if entry.waitHead != nil {
 			entry.wakeWaitHeadLocked()
 		}
@@ -1846,7 +1942,7 @@ func (t *txnRowLockTable) releaseOne(tx *Transaction, key txnKeyID) (retained bo
 	}
 	if entry.holders == nil {
 		if entry.owner == tx {
-			t.pruneWaiterHolderLocked(tx, key, RowLockModeNone)
+			t.pruneWaiterHolderLocked(tx, key, RowLockModeNone, entry)
 			if entry.waitHead == nil {
 				delete(s.locks, key)
 				putTxnRowLockEntry(entry)
@@ -1864,7 +1960,7 @@ func (t *txnRowLockTable) releaseOne(tx *Transaction, key txnKeyID) (retained bo
 		if len(entry.holders) == 0 {
 			entry.holders = nil
 		}
-		t.pruneWaiterHolderLocked(tx, key, RowLockModeNone)
+		t.pruneWaiterHolderLocked(tx, key, RowLockModeNone, entry)
 		if entry.waitHead != nil {
 			entry.wakeWaitHeadLocked()
 			return true
@@ -1935,6 +2031,10 @@ func (t *txnRowLockTable) wakeAllAndClear() {
 	t.waiterCount.Store(0)
 	clear(t.queued)
 	t.queuedCount.Store(0)
+	clear(t.deadlockVisited)
+	t.deadlockVisited = nil
+	clear(t.deadlockStack[:cap(t.deadlockStack)])
+	t.deadlockStack = nil
 	t.waitMu.Unlock()
 }
 
@@ -3770,102 +3870,231 @@ func (tx *Transaction) getCommitState() *txnCommitShardTable {
 	return getTxnCommitState(tx.manager)
 }
 
-func (m *CollectionManager) registerActiveTxnLocked(tx *Transaction, startSeq uint64) {
-	wasEmpty := len(m.txnActiveSeqs) == 0
-	if m.txnActiveSeqs == nil {
-		m.txnActiveSeqs = make(map[*Transaction]uint64, 16)
-	}
-	old, existed := m.txnActiveSeqs[tx]
-	m.txnActiveSeqs[tx] = startSeq
-	if wasEmpty || startSeq < m.txnMinActiveSeq.Load() {
-		m.txnMinActiveSeq.Store(startSeq)
-	} else if existed && old <= m.txnMinActiveSeq.Load() && startSeq > old {
-		m.recomputeMinActiveSeqLocked()
+func (m *CollectionManager) lowerTxnMinActiveSeq(seq uint64) {
+	for {
+		cur := m.txnMinActiveSeq.Load()
+		if seq >= cur {
+			return
+		}
+		if m.txnMinActiveSeq.CompareAndSwap(cur, seq) {
+			return
+		}
 	}
 }
 
-func (m *CollectionManager) recomputeMinActiveSeqLocked() uint64 {
-	m.txnActiveRecomputes.Add(1)
-	minSeq := m.txnSeq.Load()
-	for _, seq := range m.txnActiveSeqs {
-		if seq < minSeq {
-			minSeq = seq
+func (m *CollectionManager) recomputeGlobalMinActiveSeq(countRecompute bool) uint64 {
+	tbl := m.txnActiveShards.Load()
+	if tbl == nil {
+		now := m.txnSeq.Load()
+		m.txnMinActiveSeq.Store(now)
+		return now
+	}
+	m.txnMinRecomputeMu.Lock()
+	defer m.txnMinRecomputeMu.Unlock()
+	for {
+		base := m.txnSeq.Load()
+		newMin := base
+		winnerShard := -1
+		for i := 0; i < txnActiveShardCount; i++ {
+			// Load pendingSeq BEFORE minSeq so no concurrent BeginTransaction
+			// can slip between minSeq publish and pendingSeq clear.
+			pSeq := tbl.shards[i].pendingSeq.Load()
+			sMin := tbl.shards[i].minSeq.Load()
+			cand := pSeq
+			if sMin < cand {
+				cand = sMin
+			}
+			if cand < newMin {
+				newMin = cand
+				winnerShard = i
+			}
+		}
+		m.txnMinActiveSeq.Store(newMin)
+		if countRecompute {
+			m.txnActiveRecomputes.Add(1)
+		}
+		if winnerShard < 0 {
+			return newMin
+		}
+		// Dekker re-check: if winnerShard's oldest txn unregistered concurrently
+		// and took the fast path while m.txnMinActiveSeq was still older, both
+		// pendingSeq and minSeq on winnerShard are now > newMin. Re-scan so
+		// m.txnMinActiveSeq can never remain permanently pinned.
+		pSeq := tbl.shards[winnerShard].pendingSeq.Load()
+		sMin := tbl.shards[winnerShard].minSeq.Load()
+		if pSeq <= newMin || sMin <= newMin {
+			return newMin
 		}
 	}
-	m.txnMinActiveSeq.Store(minSeq)
-	return minSeq
 }
 
 func (m *CollectionManager) registerActiveTxn(tx *Transaction, startSeq uint64) {
-	m.txnActiveMu.Lock()
-	m.registerActiveTxnLocked(tx, startSeq)
-	m.txnActiveMu.Unlock()
+	tbl := getTxnActiveShards(m)
+	shard := &tbl.shards[txnActiveShardIndex(tx)]
+	shard.mu.Lock()
+	if shard.seqs == nil {
+		shard.seqs = make(map[*Transaction]uint64, 4)
+	}
+	old, existed := shard.seqs[tx]
+	shard.seqs[tx] = startSeq
+	shardMin := shard.minSeq.Load()
+	if startSeq < shardMin {
+		shardMin = startSeq
+		shard.minSeq.Store(shardMin)
+	} else if existed && old <= shardMin && startSeq > old {
+		shardMin = math.MaxUint64
+		for _, s := range shard.seqs {
+			if s < shardMin {
+				shardMin = s
+			}
+		}
+		shard.minSeq.Store(shardMin)
+	}
+	curMin := m.txnMinActiveSeq.Load()
+	needRecompute := existed && old <= curMin && startSeq > old && (shardMin == math.MaxUint64 || shardMin > curMin)
+	shard.mu.Unlock()
+	if startSeq < curMin {
+		m.lowerTxnMinActiveSeq(startSeq)
+	} else if needRecompute {
+		m.recomputeGlobalMinActiveSeq(true)
+	} else if m.activeTxnCount.Load() <= 1 && m.txnMinActiveSeq.Load() < startSeq {
+		m.recomputeGlobalMinActiveSeq(false)
+	}
 }
 
 func (m *CollectionManager) updateActiveTxnSeq(tx *Transaction, seq uint64) (advanced bool, newMin uint64) {
-	m.txnActiveMu.Lock()
-	defer m.txnActiveMu.Unlock()
-	old, ok := m.txnActiveSeqs[tx]
-	if !ok {
+	tbl := m.txnActiveShards.Load()
+	if tbl == nil {
 		return false, m.txnSeq.Load()
 	}
-	m.txnActiveSeqs[tx] = seq
+	shard := &tbl.shards[txnActiveShardIndex(tx)]
+	shard.mu.Lock()
+	old, ok := shard.seqs[tx]
+	if !ok {
+		shard.mu.Unlock()
+		return false, m.txnSeq.Load()
+	}
+	if seq == old {
+		shard.mu.Unlock()
+		return false, m.txnMinActiveSeq.Load()
+	}
+	shard.seqs[tx] = seq
+	shardMin := shard.minSeq.Load()
+	if seq < shardMin {
+		shardMin = seq
+		shard.minSeq.Store(shardMin)
+	} else if old <= shardMin && seq > old {
+		shardMin = math.MaxUint64
+		for _, s := range shard.seqs {
+			if s < shardMin {
+				shardMin = s
+			}
+		}
+		shard.minSeq.Store(shardMin)
+	}
+	// Dekker store-load ordering: shard.minSeq is stored BEFORE loading m.txnMinActiveSeq.
 	curMin := m.txnMinActiveSeq.Load()
 	if seq < curMin {
-		m.txnMinActiveSeq.Store(seq)
+		shard.mu.Unlock()
+		m.lowerTxnMinActiveSeq(seq)
 		return false, seq
 	}
-	if old > curMin || seq == old {
+	if old > curMin || seq <= old || (shardMin != math.MaxUint64 && shardMin <= curMin) {
+		shard.mu.Unlock()
 		return false, curMin
 	}
-	newMin = m.recomputeMinActiveSeqLocked()
+	shard.mu.Unlock()
+	newMin = m.recomputeGlobalMinActiveSeq(true)
 	return newMin > curMin, newMin
 }
 
 func (m *CollectionManager) unregisterActiveTxn(tx *Transaction) (advanced bool, newMin uint64) {
-	m.txnActiveMu.Lock()
-	defer m.txnActiveMu.Unlock()
-	old, ok := m.txnActiveSeqs[tx]
+	tbl := m.txnActiveShards.Load()
+	if tbl == nil {
+		return false, m.txnSeq.Load()
+	}
+	shard := &tbl.shards[txnActiveShardIndex(tx)]
+	shard.mu.Lock()
+	old, ok := shard.seqs[tx]
 	if !ok {
-		if len(m.txnActiveSeqs) == 0 {
+		shard.mu.Unlock()
+		if m.activeTxnCount.Load() <= 0 {
 			return false, m.txnSeq.Load()
 		}
 		return false, m.txnMinActiveSeq.Load()
 	}
-	delete(m.txnActiveSeqs, tx)
-	curMin := m.txnMinActiveSeq.Load()
-	if len(m.txnActiveSeqs) == 0 {
-		now := m.txnSeq.Load()
-		m.txnMinActiveSeq.Store(now)
-		return now > curMin, now
+	delete(shard.seqs, tx)
+	shardMin := uint64(math.MaxUint64)
+	if len(shard.seqs) == 0 {
+		shard.minSeq.Store(math.MaxUint64)
+	} else if old <= shard.minSeq.Load() {
+		for _, s := range shard.seqs {
+			if s < shardMin {
+				shardMin = s
+			}
+		}
+		shard.minSeq.Store(shardMin)
+	} else {
+		shardMin = shard.minSeq.Load()
 	}
-	if old > curMin {
+	// Dekker store-load ordering: shard.minSeq MUST be stored BEFORE reading
+	// m.txnMinActiveSeq.Load().
+	curMin := m.txnMinActiveSeq.Load()
+	if (old > curMin && m.activeTxnCount.Load() > 1) || (shardMin != math.MaxUint64 && shardMin <= curMin) {
+		shard.mu.Unlock()
 		return false, curMin
 	}
-	newMin = m.recomputeMinActiveSeqLocked()
+	shard.mu.Unlock()
+	newMin = m.recomputeGlobalMinActiveSeq(true)
 	return newMin > curMin, newMin
 }
 
 func (m *CollectionManager) minActiveTxnSeq(exclude *Transaction) uint64 {
-	m.txnActiveMu.Lock()
-	defer m.txnActiveMu.Unlock()
-	if len(m.txnActiveSeqs) == 0 {
+	if m.activeTxnCount.Load() <= 0 {
+		return m.txnSeq.Load()
+	}
+	tbl := m.txnActiveShards.Load()
+	if tbl == nil {
 		return m.txnSeq.Load()
 	}
 	curMin := m.txnMinActiveSeq.Load()
 	if exclude == nil {
 		return curMin
 	}
-	if old, ok := m.txnActiveSeqs[exclude]; !ok || old > curMin {
+	exIdx := txnActiveShardIndex(exclude)
+	exShard := &tbl.shards[exIdx]
+	exShard.mu.Lock()
+	old, ok := exShard.seqs[exclude]
+	if !ok || old > curMin {
+		exShard.mu.Unlock()
 		return curMin
 	}
+	// Load base txnSeq BEFORE scanning shards so concurrent BeginTransaction
+	// calls with startSeq < base are guaranteed visible via pendingSeq/minSeq.
 	minSeq := m.txnSeq.Load()
-	for t, seq := range m.txnActiveSeqs {
+	for t, seq := range exShard.seqs {
 		if t == exclude {
 			continue
 		}
 		if seq < minSeq {
 			minSeq = seq
+		}
+	}
+	exShard.mu.Unlock()
+	if minSeq <= curMin {
+		return minSeq
+	}
+	for i := uint64(0); i < txnActiveShardCount; i++ {
+		if i == exIdx {
+			continue
+		}
+		pSeq := tbl.shards[i].pendingSeq.Load()
+		sMin := tbl.shards[i].minSeq.Load()
+		if pSeq < minSeq {
+			minSeq = pSeq
+		}
+		if sMin < minSeq {
+			minSeq = sMin
 		}
 	}
 	return minSeq
@@ -3916,16 +4145,32 @@ func (m *CollectionManager) BeginTransaction(opts ...TransactionOptions) (*Trans
 		// so startSeq is aligned with the captured cut (zero false conflicts, zero missed conflicts).
 		cs.nativeSeqFence.RLock()
 	}
-	// Increment activeTxnCount and register tx in txnActiveSeqs atomically
-	// BEFORE loading txnSeq so concurrent RLock finishInFlight commits that
-	// advance txnSeq strictly after startSeq always observe activeTxnCount >= 2
-	// and minActiveTxnSeq <= startSeq.
-	m.txnActiveMu.Lock()
-	m.activeTxnCount.Add(1)
+	// Increment activeTxnCount and publish pendingSeq BEFORE loading startSeq
+	// so concurrent RLock finishInFlight commits that advance txnSeq strictly
+	// after startSeq always observe activeTxnCount >= 2 and
+	// minActiveTxnSeq <= startSeq without acquiring a global mutex.
+	activeTbl := getTxnActiveShards(m)
+	activeShard := &activeTbl.shards[txnActiveShardIndex(tx)]
+	activeShard.mu.Lock()
+	prevActive := m.activeTxnCount.Add(1) - 1
+	s0 := m.txnSeq.Load()
+	activeShard.pendingSeq.Store(s0)
 	startSeq := m.txnSeq.Load()
 	tx.startSeq = startSeq
-	m.registerActiveTxnLocked(tx, startSeq)
-	m.txnActiveMu.Unlock()
+	if activeShard.seqs == nil {
+		activeShard.seqs = make(map[*Transaction]uint64, 4)
+	}
+	activeShard.seqs[tx] = startSeq
+	if startSeq < activeShard.minSeq.Load() {
+		activeShard.minSeq.Store(startSeq)
+	}
+	activeShard.pendingSeq.Store(math.MaxUint64)
+	activeShard.mu.Unlock()
+	if startSeq < m.txnMinActiveSeq.Load() {
+		m.lowerTxnMinActiveSeq(startSeq)
+	} else if prevActive == 0 && m.txnMinActiveSeq.Load() < startSeq {
+		m.recomputeGlobalMinActiveSeq(false)
+	}
 
 	rollbackBegin := func() {
 		m.unregisterActiveTxn(tx)
@@ -9095,9 +9340,9 @@ func (tx *Transaction) pruneOrEvictTxnKeyVerLocked(newSeq uint64) {
 func (tx *Transaction) recordCommittedKeysIntoLockedShards(cs *txnCommitShardTable, heldShardMask uint64, newSeq uint64) {
 	// If every other active transaction already has minTrackedSeq >= newSeq
 	// (and newSeq was already bumped in m.txnSeq before minActiveTxnSeq
-	// acquired m.txnActiveMu, so every future BeginTransaction will read
-	// startSeq >= newSeq), no active or future transaction can ever observe
-	// ver > baseSeq for newSeq.
+	// scanned the sharded active-txn pendingSeq/minSeq state, so every future
+	// BeginTransaction will read startSeq >= newSeq), no active or future
+	// transaction can ever observe ver > baseSeq for newSeq.
 	minSeq := tx.manager.minActiveTxnSeq(tx)
 	if minSeq >= newSeq {
 		return

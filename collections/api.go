@@ -538,8 +538,8 @@ type CollectionManager struct {
 	txnCollectionVer    map[string]uint64
 	txnEvictedSeq       uint64
 	txnKeyVerPruneAt    int
-	txnActiveMu         sync.Mutex
-	txnActiveSeqs       map[*Transaction]uint64
+	txnActiveShards     atomic.Pointer[txnActiveShardTable]
+	txnMinRecomputeMu   sync.Mutex
 	txnMinActiveSeq     atomic.Uint64
 	txnActiveRecomputes atomic.Uint64
 

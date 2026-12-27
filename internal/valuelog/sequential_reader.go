@@ -120,14 +120,77 @@ func (r *SequentialReader) readSingletonAppend(f *File, ptr page.ValuePtr, verif
 	return append(dst, val...), nil
 }
 
+func sequentialTemplateDecodedLen(val []byte, def templ.TemplateDef, off int, maxDecoded int) int {
+	var need int
+	if def.Kind == templ.TemplateMask {
+		need = len(def.Base)
+	} else {
+		for _, a := range def.Anchors {
+			need += len(a)
+		}
+		if gapCount64, gn := binary.Uvarint(val[off:]); gn > 0 && gapCount64 > 0 && int(gapCount64) == len(def.Anchors)+1 {
+			cur := off + gn
+			gapSum := 0
+			ok := true
+			for i := 0; i < int(gapCount64); i++ {
+				gapLen64, ln := binary.Uvarint(val[cur:])
+				if ln <= 0 || gapLen64 > uint64(len(val)-cur-ln) {
+					ok = false
+					break
+				}
+				cur += ln + int(gapLen64)
+				gapSum += int(gapLen64)
+			}
+			if ok && cur == len(val) {
+				need += gapSum
+			} else {
+				need += len(val) - off
+			}
+		} else {
+			need += len(val) - off
+		}
+	}
+	if maxDecoded > 0 && need > maxDecoded {
+		return 0
+	}
+	return need
+}
+
+func sequentialFrameBufCap(frame FrameHeader, rawLen uint32) int {
+	if frame.Flags&FrameFlagCompressed != 0 && frame.DictID == 0 && BlockCodec(frame.Reserved) == BlockCodecZSTDByteSplit4 {
+		return int(rawLen)
+	}
+	return decodeScratchCapForFrame(frame, rawLen)
+}
+
 func (r *SequentialReader) finishGroupedValue(f *File, val []byte, dst []byte) ([]byte, error) {
 	if f.templateLookup != nil && templ.IsEncodedPayload(val) {
-		if r.tmplScratch == nil {
-			need := len(val) * 2
-			if need < 256 {
-				need = 256
+		if len(val) > 4 {
+			if id, n := binary.Uvarint(val[4:]); n > 0 {
+				def, err := resolveTemplateDef(id, f.templateLookup, f.templateDefCache)
+				if err != nil {
+					return nil, err
+				}
+				if need := sequentialTemplateDecodedLen(val, def, 4+n, f.templateDecodeOpts.MaxDecodedBytes); need > 0 && cap(r.tmplScratch) < need {
+					putDecodeScratch(r.tmplScratch)
+					r.tmplScratch = getDecodeScratch(need)[:0]
+				}
+				prevTmpl := r.tmplScratch
+				decoded, err := templ.DecodePayloadAppend(prevTmpl[:0], val, func(gotID uint64) (templ.TemplateDef, error) {
+					if gotID == id {
+						return def, nil
+					}
+					return resolveTemplateDef(gotID, f.templateLookup, f.templateDefCache)
+				}, f.templateDecodeOpts)
+				if err != nil {
+					return nil, err
+				}
+				if cap(prevTmpl) > 0 && !sliceAliasesBytes(prevTmpl, decoded) {
+					putDecodeScratch(prevTmpl)
+				}
+				r.tmplScratch = decoded
+				return f.appendMaybeDecodeLeafLogPayload(dst, decoded)
 			}
-			r.tmplScratch = getDecodeScratch(need)[:0]
 		}
 		prevTmpl := r.tmplScratch
 		decoded, err := templ.DecodePayloadAppend(prevTmpl[:0], val, func(id uint64) (templ.TemplateDef, error) {
@@ -306,7 +369,7 @@ func (r *SequentialReader) decodeGroupedRecord(f *File, ptr page.ValuePtr, start
 			Reserved: payload[3],
 			DictID:   binary.LittleEndian.Uint64(payload[4:12]),
 		}
-		need := zstdDecodeDstCap(rawLen)
+		need := sequentialFrameBufCap(frame, rawLen)
 		if cap(r.frameBuf) < need {
 			putDecodeScratch(r.frameBuf)
 			r.frameBuf = getDecodeScratch(need)[:0]

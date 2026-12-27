@@ -327,6 +327,7 @@ const (
 	textV2RewriteBlockCacheSketchSize    = 512
 	textV2RewriteNormPoolMaxEntryCount   = 4096
 	textV2RewriteNormPoolMaxTotalEntries = 65536
+	textV2RewriteNormPoolSlots           = 16
 )
 
 func textV2RewriteBlockCacheMinIndexBytes() int {
@@ -377,55 +378,67 @@ type textV2RewriteBlockCache struct {
 	docMapReader     *backenddb.SnapshotRootReader
 	rawScratch       []byte
 
-	normEntryPool         map[int][]textV2RewritePooledNormSlice
+	// Fixed inline exact-size norm-slice freelist covered by baseCharge (zero
+	// heap map/bucket metadata, zero allocations on borrow/recycle cycles).
+	normEntryPool         [textV2RewriteNormPoolSlots]textV2RewritePooledNormSlice
+	normEntryPoolLen      int
 	normEntryPoolEntries  int
 	normPoolRetainedBytes int
 	normPoolCOWBytes      uint64
 }
 
 func (cache *textV2RewriteBlockCache) borrowNormEntries(entryCount int) ([]textV2RewriteValidityEntry, uint64, bool) {
-	if cache == nil || entryCount <= 0 || entryCount > textV2RewriteNormPoolMaxEntryCount || cache.normEntryPool == nil {
+	if cache == nil || entryCount <= 0 || entryCount > textV2RewriteNormPoolMaxEntryCount || cache.normEntryPoolLen == 0 {
 		return nil, 0, false
 	}
-	bucket := cache.normEntryPool[entryCount]
-	n := len(bucket)
-	if n == 0 {
-		return nil, 0, false
-	}
-	item := bucket[n-1]
-	bucket[n-1] = textV2RewritePooledNormSlice{}
-	cache.normEntryPool[entryCount] = bucket[:n-1]
-	cache.normEntryPoolEntries -= cap(item.entries)
-	cache.normPoolRetainedBytes -= item.retainedBytes
-	if item.cowBytes >= cache.normPoolCOWBytes {
-		cache.normPoolCOWBytes = 0
-	} else {
-		cache.normPoolCOWBytes -= item.cowBytes
-	}
-	wantCow := uint64(0)
-	if cache.cowLease != nil {
-		wantCow = memtable.COWAllocationCharge(uint64(entryCount) * uint64(unsafe.Sizeof(textV2RewriteValidityEntry{})))
-	}
-	if cap(item.entries) != entryCount || item.cowBytes != wantCow {
+	for i := cache.normEntryPoolLen - 1; i >= 0; i-- {
+		if cap(cache.normEntryPool[i].entries) != entryCount {
+			continue
+		}
+		item := cache.normEntryPool[i]
+		last := cache.normEntryPoolLen - 1
+		if i != last {
+			cache.normEntryPool[i] = cache.normEntryPool[last]
+		}
+		cache.normEntryPool[last] = textV2RewritePooledNormSlice{}
+		cache.normEntryPoolLen = last
+		cache.normEntryPoolEntries -= cap(item.entries)
+		cache.normPoolRetainedBytes -= item.retainedBytes
+		if item.cowBytes >= cache.normPoolCOWBytes {
+			cache.normPoolCOWBytes = 0
+		} else {
+			cache.normPoolCOWBytes -= item.cowBytes
+		}
+		wantCow := uint64(0)
+		if cache.cowLease != nil {
+			wantCow = memtable.COWAllocationCharge(uint64(entryCount) * uint64(unsafe.Sizeof(textV2RewriteValidityEntry{})))
+		}
+		if item.cowBytes != wantCow {
+			cache.syncRetainedBytes()
+			_ = cache.resizeCOWLease()
+			return nil, 0, false
+		}
+		// Transfer the already-charged COW bytes directly from pool to live
+		// ownership so the caller skips reserveDecoded with zero double-charging.
+		if cache.cowLease != nil && item.cowBytes > 0 {
+			cache.liveCharge += item.cowBytes
+		}
 		cache.syncRetainedBytes()
-		_ = cache.resizeCOWLease()
-		return nil, 0, false
+		return item.entries[:0], item.cowBytes, true
 	}
-	// Transfer the already-charged COW bytes directly from pool to live
-	// ownership so the caller skips reserveDecoded with zero double-charging.
-	if cache.cowLease != nil && item.cowBytes > 0 {
-		cache.liveCharge += item.cowBytes
-	}
-	cache.syncRetainedBytes()
-	return item.entries[:0], item.cowBytes, true
+	return nil, 0, false
 }
 
 func (cache *textV2RewriteBlockCache) recycleNormEntries(entries []textV2RewriteValidityEntry, cowBytes uint64) {
+	cache.recycleNormEntriesWithHeadroom(entries, cowBytes, 0)
+}
+
+func (cache *textV2RewriteBlockCache) recycleNormEntriesWithHeadroom(entries []textV2RewriteValidityEntry, cowBytes uint64, reservedBytes int) {
 	if cache == nil {
 		return
 	}
 	entryCap := cap(entries)
-	if entryCap <= 0 || entryCap > textV2RewriteNormPoolMaxEntryCount {
+	if entryCap <= 0 || entryCap > textV2RewriteNormPoolMaxEntryCount || cache.normEntryPoolLen >= textV2RewriteNormPoolSlots {
 		cache.releaseDecoded(cowBytes)
 		return
 	}
@@ -435,18 +448,16 @@ func (cache *textV2RewriteBlockCache) recycleNormEntries(entries []textV2Rewrite
 	}
 	retained := textV2RewriteValidityEntriesBytes(entries)
 	maxBytes := cache.effectiveMaxBytes()
-	if cache.entryRetainedBytes+cache.normPoolRetainedBytes+retained+cache.indexBytes()+cache.scratchBytes() > maxBytes {
+	if reservedBytes < 0 || cache.entryRetainedBytes+cache.normPoolRetainedBytes+retained+reservedBytes+cache.indexBytes()+cache.scratchBytes() > maxBytes {
 		cache.releaseDecoded(cowBytes)
 		return
 	}
-	if cache.normEntryPool == nil {
-		cache.normEntryPool = make(map[int][]textV2RewritePooledNormSlice)
-	}
-	cache.normEntryPool[entryCap] = append(cache.normEntryPool[entryCap], textV2RewritePooledNormSlice{
+	cache.normEntryPool[cache.normEntryPoolLen] = textV2RewritePooledNormSlice{
 		entries:       entries[:0],
 		cowBytes:      cowBytes,
 		retainedBytes: retained,
-	})
+	}
+	cache.normEntryPoolLen++
 	cache.normEntryPoolEntries += entryCap
 	cache.normPoolRetainedBytes += retained
 	// Transfer existing COW charge from live to pooled ownership instead of
@@ -463,34 +474,23 @@ func (cache *textV2RewriteBlockCache) recycleNormEntries(entries []textV2Rewrite
 }
 
 func (cache *textV2RewriteBlockCache) dropOnePooledNormSlice() bool {
-	if cache == nil || cache.normEntryPoolEntries <= 0 {
+	if cache == nil || cache.normEntryPoolLen <= 0 {
 		return false
 	}
-	for k, bucket := range cache.normEntryPool {
-		n := len(bucket)
-		if n == 0 {
-			continue
-		}
-		item := bucket[n-1]
-		bucket[n-1] = textV2RewritePooledNormSlice{}
-		cache.normEntryPool[k] = bucket[:n-1]
-		cache.normEntryPoolEntries -= cap(item.entries)
-		cache.normPoolRetainedBytes -= item.retainedBytes
-		if item.cowBytes >= cache.normPoolCOWBytes {
-			cache.normPoolCOWBytes = 0
-		} else {
-			cache.normPoolCOWBytes -= item.cowBytes
-		}
-		if cache.normEntryPoolEntries <= 0 {
-			cache.clearNormEntryPool()
-			return true
-		}
-		cache.syncRetainedBytes()
-		_ = cache.resizeCOWLease()
-		return true
+	last := cache.normEntryPoolLen - 1
+	item := cache.normEntryPool[last]
+	cache.normEntryPool[last] = textV2RewritePooledNormSlice{}
+	cache.normEntryPoolLen = last
+	cache.normEntryPoolEntries -= cap(item.entries)
+	cache.normPoolRetainedBytes -= item.retainedBytes
+	if item.cowBytes >= cache.normPoolCOWBytes {
+		cache.normPoolCOWBytes = 0
+	} else {
+		cache.normPoolCOWBytes -= item.cowBytes
 	}
-	cache.clearNormEntryPool()
-	return false
+	cache.syncRetainedBytes()
+	_ = cache.resizeCOWLease()
+	return true
 }
 
 func (cache *textV2RewriteBlockCache) trimNormEntryPoolToFit(extraBytes, maxBytes int) {
@@ -509,7 +509,8 @@ func (cache *textV2RewriteBlockCache) clearNormEntryPool() {
 		return
 	}
 	hadCharge := cache.normPoolCOWBytes > 0
-	cache.normEntryPool = nil
+	clear(cache.normEntryPool[:cache.normEntryPoolLen])
+	cache.normEntryPoolLen = 0
 	cache.normEntryPoolEntries = 0
 	cache.normPoolRetainedBytes = 0
 	cache.normPoolCOWBytes = 0
@@ -651,7 +652,8 @@ func (cache *textV2RewriteBlockCache) close() {
 	cache.liveCharge = 0
 	cache.normPoolCOWBytes = 0
 	cache.normPoolRetainedBytes = 0
-	cache.normEntryPool = nil
+	clear(cache.normEntryPool[:cache.normEntryPoolLen])
+	cache.normEntryPoolLen = 0
 	cache.normEntryPoolEntries = 0
 	cache.srcCharge = 0
 	cache.transientCharge = 0
@@ -726,12 +728,7 @@ func (cache *textV2RewriteBlockCache) reclaimOne() bool {
 		return true
 	}
 	if cache.tail != 0 {
-		cache.evictTail()
-		// If evictTail moved a poolable norm block into normEntryPool, drop
-		// one pooled slice so reclaimOne genuinely restores COW headroom.
-		if cache.normEntryPoolEntries > 0 {
-			cache.dropOnePooledNormSlice()
-		}
+		cache.evictTailNoRecycle()
 		if cache.count == 0 && (cache.slots != nil || cache.nodes != nil || cache.slotCharge > 0 || cache.nodeCharge > 0) {
 			cache.dropIndex()
 		}
@@ -966,6 +963,10 @@ func (cache *textV2RewriteBlockCache) removeHandle(h int32) {
 }
 
 func (cache *textV2RewriteBlockCache) evictHandle(h int32) {
+	cache.evictHandleWithOptions(h, true, 0)
+}
+
+func (cache *textV2RewriteBlockCache) evictHandleWithOptions(h int32, recycle bool, reservedBytes int) {
 	if h == 0 {
 		return
 	}
@@ -987,8 +988,8 @@ func (cache *textV2RewriteBlockCache) evictHandle(h int32) {
 	cache.count--
 	cache.evictions++
 	cache.syncRetainedBytes()
-	if poolable && keyKind == textV2RewriteBlockKindNorm {
-		cache.recycleNormEntries(entries, cowBytes)
+	if recycle && poolable && keyKind == textV2RewriteBlockKindNorm {
+		cache.recycleNormEntriesWithHeadroom(entries, cowBytes, reservedBytes)
 	} else if cowBytes > 0 {
 		cache.releaseDecoded(cowBytes)
 	}
@@ -996,7 +997,19 @@ func (cache *textV2RewriteBlockCache) evictHandle(h int32) {
 
 func (cache *textV2RewriteBlockCache) evictTail() {
 	if cache.tail != 0 {
-		cache.evictHandle(cache.tail)
+		cache.evictHandleWithOptions(cache.tail, true, 0)
+	}
+}
+
+func (cache *textV2RewriteBlockCache) evictTailNoRecycle() {
+	if cache.tail != 0 {
+		cache.evictHandleWithOptions(cache.tail, false, 0)
+	}
+}
+
+func (cache *textV2RewriteBlockCache) evictTailFor(reservedBytes int) {
+	if cache.tail != 0 {
+		cache.evictHandleWithOptions(cache.tail, true, reservedBytes)
 	}
 }
 
@@ -1035,7 +1048,7 @@ func (cache *textV2RewriteBlockCache) growSlots(newCap int) error {
 				continue
 			}
 			if cache.tail != 0 {
-				cache.evictTail()
+				cache.evictTailNoRecycle()
 				if cache.count == 0 {
 					cache.dropIndex()
 					newCap = textV2RewriteBlockCacheMinSlots
@@ -1109,7 +1122,7 @@ func (cache *textV2RewriteBlockCache) growNodes(newCap int) error {
 				continue
 			}
 			if cache.tail != 0 {
-				cache.evictTail()
+				cache.evictTailNoRecycle()
 				// Evicting an entry frees a handle on freeHead, eliminating the
 				// need to allocate a larger nodes backing slice.
 				if cache.freeHead != 0 {
@@ -1238,7 +1251,7 @@ func (cache *textV2RewriteBlockCache) putWithAdmit(key textV2RewriteBlockKey, de
 		cache.trimNormEntryPoolToFit(cache.indexBytes()+cache.scratchBytes(), maxBytes)
 		if cache.entryRetainedBytes+cache.indexBytes()+cache.scratchBytes() > maxBytes {
 			for cache.tail != 0 && cache.tail != existingH && cache.entryRetainedBytes+cache.indexBytes()+cache.scratchBytes() > maxBytes {
-				cache.evictTail()
+				cache.evictTailNoRecycle()
 				cache.trimNormEntryPoolToFit(cache.indexBytes()+cache.scratchBytes(), maxBytes)
 			}
 		}
@@ -1250,7 +1263,7 @@ func (cache *textV2RewriteBlockCache) putWithAdmit(key textV2RewriteBlockKey, de
 	if entryBytes+cache.scratchBytes()+minIndex > maxBytes {
 		cache.trimNormEntryPoolToFit(cache.indexBytes()+cache.scratchBytes(), maxBytes)
 		for cache.tail != 0 && cache.retainedBytes > maxBytes {
-			cache.evictTail()
+			cache.evictTailNoRecycle()
 			cache.trimNormEntryPoolToFit(cache.indexBytes()+cache.scratchBytes(), maxBytes)
 		}
 		if cache.count == 0 && cache.retainedBytes > maxBytes {
@@ -1271,7 +1284,7 @@ func (cache *textV2RewriteBlockCache) putWithAdmit(key textV2RewriteBlockKey, de
 	}
 	cache.trimNormEntryPoolToFit(entryBytes+needIndex+cache.scratchBytes(), maxBytes)
 	for cache.tail != 0 && cache.entryRetainedBytes+entryBytes+needIndex+cache.scratchBytes() > maxBytes {
-		cache.evictTail()
+		cache.evictTailFor(entryBytes)
 		cache.trimNormEntryPoolToFit(entryBytes+needIndex+cache.scratchBytes(), maxBytes)
 	}
 	if cache.count == 0 && cache.indexBytes() > minIndex {
@@ -1290,7 +1303,7 @@ func (cache *textV2RewriteBlockCache) putWithAdmit(key textV2RewriteBlockKey, de
 			doubledIndex := newCap*int(unsafe.Sizeof(int32(0))) + cap(cache.nodes)*int(unsafe.Sizeof(textV2RewriteCachedBlock{}))
 			cache.trimNormEntryPoolToFit(entryBytes+doubledIndex+cache.scratchBytes(), maxBytes)
 			for cache.tail != 0 && cache.entryRetainedBytes+entryBytes+doubledIndex+cache.scratchBytes() > maxBytes && (cache.count+1)*4 > len(cache.slots)*3 {
-				cache.evictTail()
+				cache.evictTailFor(entryBytes)
 				cache.trimNormEntryPoolToFit(entryBytes+doubledIndex+cache.scratchBytes(), maxBytes)
 			}
 		}
@@ -1316,7 +1329,7 @@ func (cache *textV2RewriteBlockCache) putWithAdmit(key textV2RewriteBlockKey, de
 		grownIndex := cap(cache.slots)*int(unsafe.Sizeof(int32(0))) + newCap*int(unsafe.Sizeof(textV2RewriteCachedBlock{}))
 		cache.trimNormEntryPoolToFit(entryBytes+grownIndex+cache.scratchBytes(), maxBytes)
 		if cache.tail != 0 && cache.entryRetainedBytes+entryBytes+grownIndex+cache.scratchBytes() > maxBytes {
-			cache.evictTail()
+			cache.evictTailFor(entryBytes)
 			cache.trimNormEntryPoolToFit(entryBytes+grownIndex+cache.scratchBytes(), maxBytes)
 		}
 		if cache.freeHead == 0 && len(cache.nodes) == cap(cache.nodes) {
@@ -1364,7 +1377,7 @@ func (cache *textV2RewriteBlockCache) putWithAdmit(key textV2RewriteBlockKey, de
 	// Enforce total retention bound including index slices + scratch buffer.
 	cache.trimNormEntryPoolToFit(entryBytes+cache.indexBytes()+cache.scratchBytes(), maxBytes)
 	for cache.tail != 0 && cache.entryRetainedBytes+entryBytes+cache.indexBytes()+cache.scratchBytes() > maxBytes {
-		cache.evictTail()
+		cache.evictTailFor(entryBytes)
 		cache.trimNormEntryPoolToFit(entryBytes+cache.indexBytes()+cache.scratchBytes(), maxBytes)
 	}
 	if cache.entryRetainedBytes+entryBytes+cache.indexBytes()+cache.scratchBytes() > maxBytes {
@@ -1449,7 +1462,7 @@ func (cache *textV2RewriteBlockCache) getLegacyBlockRaw(snap *backenddb.Snapshot
 		newScratchBytes := cap(raw)
 		cache.trimNormEntryPoolToFit(cache.indexBytes()+newScratchBytes, maxBytes)
 		for cache.tail != 0 && cache.entryRetainedBytes+cache.indexBytes()+newScratchBytes > maxBytes {
-			cache.evictTail()
+			cache.evictTailNoRecycle()
 			cache.trimNormEntryPoolToFit(cache.indexBytes()+newScratchBytes, maxBytes)
 		}
 		if cache.count == 0 && cache.entryRetainedBytes+cache.indexBytes()+newScratchBytes > maxBytes {

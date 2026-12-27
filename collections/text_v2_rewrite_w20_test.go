@@ -476,8 +476,8 @@ func TestW20RewriteNormErrorEvictReplaceCloseRecycle(t *testing.T) {
 		_, h, _ := cache.lookup(key)
 		cache.evictHandle(h)
 		cache.close()
-		if cache.normEntryPool != nil || cache.normEntryPoolEntries != 0 {
-			t.Fatalf("after close pool not cleared: map=%v entries=%d", cache.normEntryPool != nil, cache.normEntryPoolEntries)
+		if cache.normEntryPoolLen != 0 || cache.normEntryPoolEntries != 0 || cache.normPoolCOWBytes != 0 || cache.normPoolRetainedBytes != 0 {
+			t.Fatalf("after close pool not cleared: len=%d entries=%d cow=%d retained=%d", cache.normEntryPoolLen, cache.normEntryPoolEntries, cache.normPoolCOWBytes, cache.normPoolRetainedBytes)
 		}
 		if s := budget.Stats(); s.ReservedBytes != 0 || s.ExternalLeases != 0 {
 			t.Fatalf("after close budget=%+v want 0", s)
@@ -569,8 +569,8 @@ func TestW20RewriteNormPoolBoundsAndClear(t *testing.T) {
 	if !cache.reclaimAll() {
 		t.Fatal("expected reclaimAll to drop remaining pooled slice")
 	}
-	if cache.normEntryPool != nil || cache.normEntryPoolEntries != 0 || cache.normPoolCOWBytes != 0 || cache.normPoolRetainedBytes != 0 {
-		t.Fatalf("after reclaimAll pool not cleared: map=%v entries=%d cow=%d retained=%d", cache.normEntryPool != nil, cache.normEntryPoolEntries, cache.normPoolCOWBytes, cache.normPoolRetainedBytes)
+	if cache.normEntryPoolLen != 0 || cache.normEntryPoolEntries != 0 || cache.normPoolCOWBytes != 0 || cache.normPoolRetainedBytes != 0 {
+		t.Fatalf("after reclaimAll pool not cleared: len=%d entries=%d cow=%d retained=%d", cache.normEntryPoolLen, cache.normEntryPoolEntries, cache.normPoolCOWBytes, cache.normPoolRetainedBytes)
 	}
 	if got := budget.Stats().ReservedBytes; got != wantEmptyReserved {
 		t.Fatalf("after reclaimAll reserved=%d want empty reserved=%d", got, wantEmptyReserved)
@@ -594,16 +594,34 @@ func TestW20RewriteNormPoolBoundsAndClear(t *testing.T) {
 		t.Fatalf("docmap entry entered norm pool: entries=%d poolCow=%d live=%d", cache.normEntryPoolEntries, cache.normPoolCOWBytes, cache.liveCharge)
 	}
 
-	// Total pooled entries must never exceed textV2RewriteNormPoolMaxTotalEntries (65536).
-	const blocks = 600
-	for i := 0; i < blocks; i++ {
+	// Slot cap must never exceed textV2RewriteNormPoolSlots (16).
+	for i := 0; i < textV2RewriteNormPoolSlots+8; i++ {
 		s, c := allocAdmitted(int(textV2DefaultNormBlockSize))
+		cache.recycleNormEntries(s, c)
+	}
+	if cache.normEntryPoolLen != textV2RewriteNormPoolSlots {
+		t.Fatalf("pool len=%d want %d", cache.normEntryPoolLen, textV2RewriteNormPoolSlots)
+	}
+	if cache.normEntryPoolEntries != textV2RewriteNormPoolSlots*int(textV2DefaultNormBlockSize) {
+		t.Fatalf("pooled entries=%d want %d", cache.normEntryPoolEntries, textV2RewriteNormPoolSlots*int(textV2DefaultNormBlockSize))
+	}
+	wantSlotCapCow := uint64(textV2RewriteNormPoolSlots) * oneCowWant
+	if cache.normPoolCOWBytes != wantSlotCapCow {
+		t.Fatalf("normPoolCOWBytes=%d want %d", cache.normPoolCOWBytes, wantSlotCapCow)
+	}
+	cache.clearNormEntryPool()
+
+	// Total pooled entries must never exceed textV2RewriteNormPoolMaxTotalEntries (65536).
+	const maxBlk = textV2RewriteNormPoolMaxEntryCount
+	maxBlkCow := memtable.COWAllocationCharge(uint64(maxBlk) * uint64(unsafe.Sizeof(textV2RewriteValidityEntry{})))
+	for i := 0; i < textV2RewriteNormPoolSlots+2; i++ {
+		s, c := allocAdmitted(maxBlk)
 		cache.recycleNormEntries(s, c)
 	}
 	if cache.normEntryPoolEntries != textV2RewriteNormPoolMaxTotalEntries {
 		t.Fatalf("pooled entries=%d want cap %d", cache.normEntryPoolEntries, textV2RewriteNormPoolMaxTotalEntries)
 	}
-	wantTotalCow := uint64(textV2RewriteNormPoolMaxTotalEntries/int(textV2DefaultNormBlockSize)) * oneCowWant
+	wantTotalCow := uint64(textV2RewriteNormPoolMaxTotalEntries/maxBlk) * maxBlkCow
 	if cache.normPoolCOWBytes != wantTotalCow {
 		t.Fatalf("normPoolCOWBytes=%d want %d", cache.normPoolCOWBytes, wantTotalCow)
 	}
@@ -653,8 +671,74 @@ func TestW20RewriteNormPoolBoundsAndClear(t *testing.T) {
 	}
 
 	cache.close()
-	if cache.normEntryPool != nil || cache.normEntryPoolEntries != 0 || cache.normPoolCOWBytes != 0 || cache.normPoolRetainedBytes != 0 {
-		t.Fatalf("after close pool not cleared: map=%v entries=%d cow=%d retained=%d", cache.normEntryPool != nil, cache.normEntryPoolEntries, cache.normPoolCOWBytes, cache.normPoolRetainedBytes)
+	if cache.normEntryPoolLen != 0 || cache.normEntryPoolEntries != 0 || cache.normPoolCOWBytes != 0 || cache.normPoolRetainedBytes != 0 {
+		t.Fatalf("after close pool not cleared: len=%d entries=%d cow=%d retained=%d", cache.normEntryPoolLen, cache.normEntryPoolEntries, cache.normPoolCOWBytes, cache.normPoolRetainedBytes)
+	}
+}
+
+func TestW20RewriteNormPoolReclaimOneRestoresSeparateLease(t *testing.T) {
+	baseCharge := memtable.COWAllocationCharge(uint64(unsafe.Sizeof(textV2RewriteBlockCache{})))
+	oneCow := memtable.COWAllocationCharge(uint64(textV2DefaultNormBlockSize) * uint64(unsafe.Sizeof(textV2RewriteValidityEntry{})))
+	const (
+		otherBase = uint64(64)
+		limit     = uint64(64 << 10)
+	)
+
+	limits := memtable.DefaultCOWLimits()
+	limits.MaxTotalBytes = limit
+	limits.MaxInFlightBytes = limit
+	limits.MaxRetiredBytes = limit
+	limits.MaxGenerationBytes = limit
+	budget, err := memtable.NewCOWBudget(limits)
+	if err != nil {
+		t.Fatalf("NewCOWBudget: %v", err)
+	}
+	defer budget.Close()
+
+	cacheLease, err := budget.AcquireExternal(baseCharge)
+	if err != nil {
+		t.Fatalf("AcquireExternal(cache): %v", err)
+	}
+	cache := &textV2RewriteBlockCache{
+		maxBytes:     textV2RewriteBlockCacheDefaultMaxBytes,
+		cowLease:     cacheLease,
+		baseCharge:   baseCharge,
+		peakCowBytes: baseCharge,
+	}
+	defer cache.close()
+	if err := cache.resizeCOWLease(); err != nil {
+		t.Fatalf("resizeCOWLease: %v", err)
+	}
+
+	otherLease, err := budget.AcquireExternal(otherBase)
+	if err != nil {
+		t.Fatalf("AcquireExternal(other): %v", err)
+	}
+	defer otherLease.Close()
+
+	cow, err := cache.reserveDecoded(int(textV2DefaultNormBlockSize))
+	if err != nil {
+		t.Fatalf("reserveDecoded: %v", err)
+	}
+	cache.recycleNormEntries(make([]textV2RewriteValidityEntry, 0, textV2DefaultNormBlockSize), cow)
+	if cache.normEntryPoolLen != 1 || cache.normPoolCOWBytes != cow {
+		t.Fatalf("expected 1 pooled slice charging %d, got len=%d poolCow=%d", cow, cache.normEntryPoolLen, cache.normPoolCOWBytes)
+	}
+
+	// Fill all remaining shared COW budget headroom on the separate lease.
+	spare := limit - budget.Stats().TotalBytes
+	filledTarget := otherBase + spare
+	if err := otherLease.Resize(filledTarget); err != nil {
+		t.Fatalf("otherLease.Resize(fill=%d total=%d limit=%d): %v", filledTarget, budget.Stats().TotalBytes, limit, err)
+	}
+	if err := otherLease.Resize(filledTarget + oneCow); err != memtable.ErrCOWCapacity {
+		t.Fatalf("expected ErrCOWCapacity while sole slice is pooled, got %v", err)
+	}
+	if !cache.reclaimOne() {
+		t.Fatal("expected reclaimOne to drop the sole pooled slice")
+	}
+	if err := otherLease.Resize(filledTarget + oneCow); err != nil {
+		t.Fatalf("separate lease could not grow immediately after reclaimOne dropped sole pooled slice: %v", err)
 	}
 }
 
@@ -671,14 +755,9 @@ func TestW20RewriteNormPoolZeroAllocBorrowRecycle(t *testing.T) {
 		t.Fatalf("reserveDecoded(%d): %v", n, err)
 	}
 	s := make([]textV2RewriteValidityEntry, 0, n)
-	// Warm the pool map and bucket slice once so steady-state cycles stay allocation-free.
-	cache.recycleNormEntries(s, cow)
 	var ok bool
-	s, cow, ok = cache.borrowNormEntries(n)
-	if !ok {
-		t.Fatal("warmup borrowNormEntries failed")
-	}
 
+	// No warmup needed: the fixed inline pool array lives inside cache baseCharge.
 	allocs := testing.AllocsPerRun(100, func() {
 		cache.recycleNormEntries(s, cow)
 		s, cow, ok = cache.borrowNormEntries(n)
@@ -691,10 +770,10 @@ func TestW20RewriteNormPoolZeroAllocBorrowRecycle(t *testing.T) {
 	}
 	cache.recycleNormEntries(s, cow)
 	if !cache.reclaimOne() {
-		t.Fatal("expected reclaimOne to clear pool")
+		t.Fatal("expected reclaimOne to drop pooled slice")
 	}
-	if cache.normEntryPool != nil || cache.normEntryPoolEntries != 0 || cache.normPoolCOWBytes != 0 {
-		t.Fatalf("after reclaimOne pool not cleared: map=%v entries=%d cow=%d", cache.normEntryPool != nil, cache.normEntryPoolEntries, cache.normPoolCOWBytes)
+	if cache.normEntryPoolLen != 0 || cache.normEntryPoolEntries != 0 || cache.normPoolCOWBytes != 0 {
+		t.Fatalf("after reclaimOne pool not cleared: len=%d entries=%d cow=%d", cache.normEntryPoolLen, cache.normEntryPoolEntries, cache.normPoolCOWBytes)
 	}
 }
 

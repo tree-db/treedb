@@ -2,8 +2,6 @@ package zipper
 
 import (
 	"bytes"
-	"runtime"
-	"runtime/debug"
 	"sync"
 	"testing"
 	"unsafe"
@@ -21,11 +19,9 @@ func w20ZipKeyMakePayload(n int, seed byte) []byte {
 
 func w20ZipKeyDrainPoolForTest(t *testing.T) func() {
 	t.Helper()
-	runtime.GC()
-	prev := debug.SetGCPercent(-1)
+	mergeInternalKeyScratchPool.drain()
 	return func() {
-		debug.SetGCPercent(prev)
-		runtime.GC()
+		mergeInternalKeyScratchPool.drain()
 	}
 }
 
@@ -149,7 +145,7 @@ func TestW20ZipKey_MaxPoolCapBoundaryAndDiscard(t *testing.T) {
 	sExact.reset()
 
 	// Drain pool before discard checks.
-	runtime.GC()
+	mergeInternalKeyScratchPool.drain()
 
 	for _, tc := range []struct {
 		name  string
@@ -159,7 +155,7 @@ func TestW20ZipKey_MaxPoolCapBoundaryAndDiscard(t *testing.T) {
 		{name: "reset", reset: (*mergeScratch).reset},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			runtime.GC()
+			mergeInternalKeyScratchPool.drain()
 			s := newMergeScratch()
 			hugePtr := w20ZipKeySeedOversized(s, w20ZipKeyPoolMaxCap+1)
 			tc.reset(s)
@@ -210,7 +206,7 @@ func TestW20ZipKey_CloneLargerThanInitCapAndPooledCap(t *testing.T) {
 
 	// 3. Pooled 2MiB buffer is too small for a 3MiB src; src must not be lost
 	// and the 2MiB buffer must be returned to the pool for another caller.
-	runtime.GC()
+	mergeInternalKeyScratchPool.drain()
 	sPool := newMergeScratch()
 	pooled2MiBPtr := w20ZipKeySeedOversized(sPool, 2<<20)
 	sPool.resetInternalKeyScratch()

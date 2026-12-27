@@ -334,9 +334,11 @@ type pendingLeafPagePersist struct {
 }
 
 const (
-	mergeSplitKeyArenaInitCap         = page.PageSize
-	mergeSplitKeyArenaKeepCap         = 1 << 20
-	mergeInternalKeyScratchPoolMaxCap = 8 << 20
+	mergeSplitKeyArenaInitCap             = page.PageSize
+	mergeSplitKeyArenaKeepCap             = 1 << 20
+	mergeInternalKeyScratchPoolMaxCap     = 8 << 20
+	mergeInternalKeyScratchPoolMaxBytes   = 16 << 20
+	mergeInternalKeyScratchPoolMaxEntries = 16
 	mergeSplitArenaInitCap            = 64
 	mergeSplitArenaKeepCap            = 1 << 15
 	mergeOuterLeafPageInitCap         = 16
@@ -384,17 +386,157 @@ var globalLeafRefCachePages = struct {
 	pages: make([]*leafRefCachePage, 0, mergeLeafRefCachePagesPerChunk),
 }
 
-// mergeInternalKeyScratchPool caches *[]byte headers (SA6002-clean) for
+// internalKeyScratchFreelist is a bounded GC-surviving LIFO freelist for
 // oversized internalKeyScratch buffers above mergeSplitKeyArenaKeepCap up to
-// mergeInternalKeyScratchPoolMaxCap while keeping idle per-mergeScratch
-// retention capped at mergeSplitKeyArenaKeepCap.
-var mergeInternalKeyScratchPool sync.Pool
+// mergeInternalKeyScratchPoolMaxCap. Unlike sync.Pool, idle buffers survive
+// GC cycles while total idle memory stays strictly bounded by
+// mergeInternalKeyScratchPoolMaxBytes and mergeInternalKeyScratchPoolMaxEntries.
+type internalKeyScratchFreelist struct {
+	mu         sync.Mutex
+	entries    [][]byte
+	totalBytes int
+}
+
+func (f *internalKeyScratchFreelist) get(minCap int) ([]byte, bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	bestIdx := -1
+	bestCap := 0
+	// Scan from most-recently-pushed to oldest so exact/equal best-fit ties
+	// reuse the hottest LIFO buffer.
+	for i := len(f.entries) - 1; i >= 0; i-- {
+		c := cap(f.entries[i])
+		if c < minCap {
+			continue
+		}
+		if bestIdx == -1 || c < bestCap {
+			bestIdx = i
+			bestCap = c
+			if c == minCap {
+				break
+			}
+		}
+	}
+	if bestIdx < 0 {
+		return nil, false
+	}
+	buf := f.entries[bestIdx]
+	copy(f.entries[bestIdx:], f.entries[bestIdx+1:])
+	f.entries[len(f.entries)-1] = nil
+	f.entries = f.entries[:len(f.entries)-1]
+	f.totalBytes -= cap(buf)
+	return buf[:0], true
+}
+
+func (f *internalKeyScratchFreelist) getLargest(minCap int) ([]byte, bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	bestIdx := -1
+	bestCap := 0
+	// Scan from most-recently-pushed to oldest so ties reuse the hottest LIFO buffer.
+	for i := len(f.entries) - 1; i >= 0; i-- {
+		c := cap(f.entries[i])
+		if c < minCap {
+			continue
+		}
+		if bestIdx == -1 || c > bestCap {
+			bestIdx = i
+			bestCap = c
+		}
+	}
+	if bestIdx < 0 {
+		return nil, false
+	}
+	buf := f.entries[bestIdx]
+	copy(f.entries[bestIdx:], f.entries[bestIdx+1:])
+	f.entries[len(f.entries)-1] = nil
+	f.entries = f.entries[:len(f.entries)-1]
+	f.totalBytes -= cap(buf)
+	return buf[:0], true
+}
+
+func (f *internalKeyScratchFreelist) put(buf []byte) bool {
+	c := cap(buf)
+	if c <= mergeSplitKeyArenaKeepCap || c > mergeInternalKeyScratchPoolMaxCap || c > mergeInternalKeyScratchPoolMaxBytes {
+		return false
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if len(f.entries) >= mergeInternalKeyScratchPoolMaxEntries || f.totalBytes+c > mergeInternalKeyScratchPoolMaxBytes {
+		needBytes := f.totalBytes + c - mergeInternalKeyScratchPoolMaxBytes
+		needEntries := len(f.entries) + 1 - mergeInternalKeyScratchPoolMaxEntries
+		smallerBytes := 0
+		smallerCount := 0
+		for _, e := range f.entries {
+			if ec := cap(e); ec < c {
+				smallerBytes += ec
+				smallerCount++
+			}
+		}
+		if smallerBytes < needBytes || smallerCount < needEntries {
+			return false
+		}
+		for len(f.entries) >= mergeInternalKeyScratchPoolMaxEntries || f.totalBytes+c > mergeInternalKeyScratchPoolMaxBytes {
+			evictIdx := -1
+			evictCap := 0
+			for i, e := range f.entries {
+				ec := cap(e)
+				if ec < c && (evictIdx == -1 || ec < evictCap) {
+					evictIdx = i
+					evictCap = ec
+				}
+			}
+			if evictIdx < 0 {
+				return false
+			}
+			copy(f.entries[evictIdx:], f.entries[evictIdx+1:])
+			f.entries[len(f.entries)-1] = nil
+			f.entries = f.entries[:len(f.entries)-1]
+			f.totalBytes -= evictCap
+		}
+	}
+	f.entries = append(f.entries, buf[:0])
+	f.totalBytes += c
+	return true
+}
+
+func (f *internalKeyScratchFreelist) drain() {
+	f.mu.Lock()
+	clear(f.entries)
+	f.entries = f.entries[:0]
+	f.totalBytes = 0
+	f.mu.Unlock()
+}
+
+func (f *internalKeyScratchFreelist) stats() (entries int, totalBytes int) {
+	f.mu.Lock()
+	entries = len(f.entries)
+	totalBytes = f.totalBytes
+	f.mu.Unlock()
+	return entries, totalBytes
+}
+
+func internalKeyScratchHighWaterCap(used int) int {
+	if used <= mergeSplitKeyArenaInitCap {
+		return mergeSplitKeyArenaInitCap
+	}
+	if used >= mergeInternalKeyScratchPoolMaxCap {
+		return mergeInternalKeyScratchPoolMaxCap
+	}
+	pow2 := 1 << bits.Len(uint(used-1))
+	if pow2 > mergeInternalKeyScratchPoolMaxCap {
+		return mergeInternalKeyScratchPoolMaxCap
+	}
+	return pow2
+}
+
+var mergeInternalKeyScratchPool internalKeyScratchFreelist
 
 type mergeScratch struct {
 	mu                        sync.Mutex
 	splitKeyArena             []byte
 	internalKeyScratch        []byte
-	internalKeyScratchPoolHdr *[]byte
+	internalKeyHighWaterCap   int
 	splitArena                []Split
 	outerLeafBuildPages       []*outerLeafBuildPage
 	leafPageScratch           [][]byte
@@ -445,40 +587,34 @@ func (s *mergeScratch) cloneSplitKey(src []byte) []byte {
 }
 
 func (s *mergeScratch) ensureInternalKeyScratchLocked(minCap int) {
-	if minCap < mergeSplitKeyArenaInitCap {
-		minCap = mergeSplitKeyArenaInitCap
+	baseMinCap := max(minCap, mergeSplitKeyArenaInitCap)
+	wantCap := max(baseMinCap, s.internalKeyHighWaterCap)
+	if buf, ok := mergeInternalKeyScratchPool.get(wantCap); ok {
+		s.internalKeyScratch = buf
+		return
 	}
-	if p, ok := mergeInternalKeyScratchPool.Get().(*[]byte); ok && p != nil {
-		buf := (*p)[:0]
-		if cap(buf) >= minCap {
+	if wantCap > baseMinCap {
+		if buf, ok := mergeInternalKeyScratchPool.getLargest(baseMinCap); ok {
 			s.internalKeyScratch = buf
-			s.internalKeyScratchPoolHdr = p
 			return
 		}
-		// Return the smaller pooled buffer so another caller can reuse it.
-		*p = buf
-		mergeInternalKeyScratchPool.Put(p)
 	}
-	s.internalKeyScratch = make([]byte, 0, minCap)
-	s.internalKeyScratchPoolHdr = nil
+	s.internalKeyScratch = make([]byte, 0, wantCap)
 }
 
 func (s *mergeScratch) putInternalKeyScratchLocked() {
-	p := s.internalKeyScratchPoolHdr
-	s.internalKeyScratchPoolHdr = nil
 	if cap(s.internalKeyScratch) <= mergeSplitKeyArenaKeepCap || cap(s.internalKeyScratch) > mergeInternalKeyScratchPoolMaxCap {
 		return
 	}
-	if p == nil {
-		b := s.internalKeyScratch[:0]
-		p = &b
-	} else {
-		*p = s.internalKeyScratch[:0]
-	}
-	mergeInternalKeyScratchPool.Put(p)
+	mergeInternalKeyScratchPool.put(s.internalKeyScratch[:0])
 }
 
 func (s *mergeScratch) resetInternalKeyScratchLocked() {
+	if used := len(s.internalKeyScratch); used > 0 {
+		if hw := internalKeyScratchHighWaterCap(used); hw > s.internalKeyHighWaterCap {
+			s.internalKeyHighWaterCap = hw
+		}
+	}
 	if cap(s.internalKeyScratch) > mergeSplitKeyArenaKeepCap {
 		s.putInternalKeyScratchLocked()
 		s.internalKeyScratch = nil

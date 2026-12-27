@@ -15,10 +15,10 @@ import (
 // reader intended for one-shot cold scans (such as CREATE TEXT INDEX backfill).
 //
 // Unlike Set.ReadAppend, SequentialReader never inserts decoded grouped frames
-// into File's shared groupedFrameCache and never retains pooled decode scratch
-// buffers across calls. Instead it keeps at most one decoded grouped frame in
-// its own reusable buffer (avoiding repeated decompression for adjacent records
-// in the same grouped frame) and releases all backing memory on Close.
+// into File's shared groupedFrameCache. Instead it keeps at most one decoded
+// grouped frame in its own reusable scratch buffers (avoiding repeated
+// decompression for adjacent records in the same grouped frame) and returns
+// those private scratch buffers to the bounded decode scratch pool on Close.
 type SequentialReader struct {
 	set *Set
 	win ReadAheadWindow
@@ -40,7 +40,8 @@ func (s *Set) NewSequentialReader() *SequentialReader {
 	return &SequentialReader{set: s}
 }
 
-// Close releases all private buffers retained by the reader.
+// Close releases all private buffers retained by the reader, returning its
+// decode scratch buffers to the bounded decode scratch pool.
 func (r *SequentialReader) Close() {
 	if r == nil {
 		return
@@ -50,6 +51,9 @@ func (r *SequentialReader) Close() {
 	r.frameStart = 0
 	r.frameExpLen = 0
 	r.frameK = 0
+	putDecodeScratch(r.frameBuf)
+	putDecodeScratch(r.rawScratch)
+	putDecodeScratch(r.tmplScratch)
 	r.frameBuf = nil
 	r.rawScratch = nil
 	r.tmplScratch = nil
@@ -118,11 +122,22 @@ func (r *SequentialReader) readSingletonAppend(f *File, ptr page.ValuePtr, verif
 
 func (r *SequentialReader) finishGroupedValue(f *File, val []byte, dst []byte) ([]byte, error) {
 	if f.templateLookup != nil && templ.IsEncodedPayload(val) {
-		decoded, err := templ.DecodePayloadAppend(r.tmplScratch[:0], val, func(id uint64) (templ.TemplateDef, error) {
+		if r.tmplScratch == nil {
+			need := len(val) * 2
+			if need < 256 {
+				need = 256
+			}
+			r.tmplScratch = getDecodeScratch(need)[:0]
+		}
+		prevTmpl := r.tmplScratch
+		decoded, err := templ.DecodePayloadAppend(prevTmpl[:0], val, func(id uint64) (templ.TemplateDef, error) {
 			return resolveTemplateDef(id, f.templateLookup, f.templateDefCache)
 		}, f.templateDecodeOpts)
 		if err != nil {
 			return nil, err
+		}
+		if cap(prevTmpl) > 0 && !sliceAliasesBytes(prevTmpl, decoded) {
+			putDecodeScratch(prevTmpl)
 		}
 		r.tmplScratch = decoded
 		return f.appendMaybeDecodeLeafLogPayload(dst, decoded)
@@ -167,7 +182,8 @@ func (r *SequentialReader) loadGroupedFrame(f *File, ptr page.ValuePtr, start in
 		return false, ErrCorrupt
 	}
 	if cap(r.rawScratch) < int(valueLen) {
-		r.rawScratch = make([]byte, valueLen)
+		putDecodeScratch(r.rawScratch)
+		r.rawScratch = getDecodeScratch(int(valueLen))[:valueLen]
 	}
 	payload := r.rawScratch[:valueLen]
 	if _, err := ra.ReadAt(payload, start+HeaderSize); err != nil {
@@ -292,18 +308,28 @@ func (r *SequentialReader) decodeGroupedRecord(f *File, ptr page.ValuePtr, start
 		}
 		need := zstdDecodeDstCap(rawLen)
 		if cap(r.frameBuf) < need {
-			r.frameBuf = make([]byte, 0, need)
+			putDecodeScratch(r.frameBuf)
+			r.frameBuf = getDecodeScratch(need)[:0]
 		}
-		decoded, err := decodeFramePayloadWithCipherTo(frame, framePayload, f.dictLookup, f.cipher, f.ID, uint64(start), rawLen, r.frameBuf[:0])
+		prevBuf := r.frameBuf
+		decoded, err := decodeFramePayloadWithCipherTo(frame, framePayload, f.dictLookup, f.cipher, f.ID, uint64(start), rawLen, prevBuf[:0])
 		if err != nil {
 			return false, err
+		}
+		if cap(prevBuf) > 0 && !sliceAliasesBytes(prevBuf, decoded) {
+			putDecodeScratch(prevBuf)
 		}
 		r.frameBuf = decoded
 	} else {
 		if uint32(len(framePayload)) != rawLen {
 			return false, ErrCorrupt
 		}
-		r.frameBuf = append(r.frameBuf[:0], framePayload...)
+		if cap(r.frameBuf) < len(framePayload) {
+			putDecodeScratch(r.frameBuf)
+			r.frameBuf = getDecodeScratch(len(framePayload))
+		}
+		r.frameBuf = r.frameBuf[:len(framePayload)]
+		copy(r.frameBuf, framePayload)
 	}
 	if uint32(len(r.frameBuf)) != rawLen {
 		return false, ErrCorrupt

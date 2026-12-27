@@ -8,8 +8,10 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"unsafe"
 
 	"treedb.dev/engine/page"
+	templ "treedb.dev/internal/template"
 )
 
 func TestSequentialReader_ParityAndZeroGroupedFrameCachePopulation(t *testing.T) {
@@ -222,4 +224,380 @@ func TestSequentialReader_CorruptMmapLengthHintReturnsErrCorrupt(t *testing.T) {
 	if !errors.Is(err, ErrCorrupt) && !errors.Is(err, ErrRecordTooLarge) {
 		t.Fatalf("expected ErrCorrupt/ErrRecordTooLarge for corrupt header length, got %v", err)
 	}
+}
+
+func TestSequentialReader_PoolScratchLifecycleAndZeroSteadyStateAllocs(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "value-l0-000001.log")
+	fileID, err := EncodeFileID(0, 1)
+	if err != nil {
+		t.Fatalf("EncodeFileID: %v", err)
+	}
+
+	def := templ.TemplateDef{
+		Kind: templ.TemplateAnchors,
+		Anchors: [][]byte{
+			[]byte(`{"collection":"docs","status":"ok","body":"`),
+			[]byte(`","tail":"end-marker-0123456789"}`),
+		},
+	}
+	defBytes, err := templ.EncodeTemplateDef(def, templ.Config{})
+	if err != nil {
+		t.Fatalf("EncodeTemplateDef: %v", err)
+	}
+	tmplPayload, err := templ.EncodePayload(7, [][]byte{
+		[]byte("lead-"),
+		bytes.Repeat([]byte("template-body-chunk-"), 24),
+		[]byte("-tail"),
+	})
+	if err != nil {
+		t.Fatalf("EncodePayload: %v", err)
+	}
+	wantTmplDecoded, err := templ.DecodePayloadAppend(nil, tmplPayload, func(id uint64) (templ.TemplateDef, error) {
+		if id != 7 {
+			return templ.TemplateDef{}, fmt.Errorf("unexpected template id %d", id)
+		}
+		return def, nil
+	}, templ.DecodeOptions{})
+	if err != nil {
+		t.Fatalf("DecodePayloadAppend: %v", err)
+	}
+
+	w, err := NewWriter(path, fileID)
+	if err != nil {
+		t.Fatalf("NewWriter: %v", err)
+	}
+	rid := uint64(1)
+
+	// 1. Small encoded grouped frame (~4 KiB raw).
+	w.SetBlockCompression(BlockCodecSnappy, true)
+	smallEncodedBatch := make([]Record, 4)
+	for i := range smallEncodedBatch {
+		smallEncodedBatch[i] = Record{
+			RID:   rid,
+			Value: []byte(fmt.Sprintf("small-enc-%02d-%s", i, bytes.Repeat([]byte("compressible-alpha "), 60))),
+		}
+		rid++
+	}
+	smallEncodedPtrs, err := w.AppendFrame(0, nil, smallEncodedBatch)
+	if err != nil {
+		t.Fatalf("AppendFrame(small encoded): %v", err)
+	}
+
+	// 2. Large encoded grouped frame (~32 KiB raw) to test growing scratch reuse.
+	largeEncodedBatch := make([]Record, 4)
+	for i := range largeEncodedBatch {
+		largeEncodedBatch[i] = Record{
+			RID:   rid,
+			Value: []byte(fmt.Sprintf("large-enc-%02d-%s", i, bytes.Repeat([]byte("compressible-omega-payload "), 320))),
+		}
+		rid++
+	}
+	largeEncodedPtrs, err := w.AppendFrame(0, nil, largeEncodedBatch)
+	if err != nil {
+		t.Fatalf("AppendFrame(large encoded): %v", err)
+	}
+
+	// 3. Unencoded grouped frame (~12 KiB raw).
+	w.SetBlockCompression(BlockCodecSnappy, false)
+	unencodedBatch := make([]Record, 4)
+	for i := range unencodedBatch {
+		unencodedBatch[i] = Record{
+			RID:   rid,
+			Value: []byte(fmt.Sprintf("unenc-%02d-%s", i, bytes.Repeat([]byte("raw-unencoded-segment "), 140))),
+		}
+		rid++
+	}
+	unencodedPtrs, err := w.AppendFrame(0, nil, unencodedBatch)
+	if err != nil {
+		t.Fatalf("AppendFrame(unencoded): %v", err)
+	}
+
+	// 4. Template-encoded grouped frame (block-compressed).
+	w.SetBlockCompression(BlockCodecSnappy, true)
+	tmplBatch := make([]Record, 4)
+	for i := range tmplBatch {
+		tmplBatch[i] = Record{
+			RID:   rid,
+			Value: tmplPayload,
+		}
+		rid++
+	}
+	tmplPtrs, err := w.AppendFrame(0, nil, tmplBatch)
+	if err != nil {
+		t.Fatalf("AppendFrame(template): %v", err)
+	}
+
+	if err := w.Flush(); err != nil {
+		t.Fatalf("Flush: %v", err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatalf("Close writer: %v", err)
+	}
+
+	// Confirm encoded frames are compressed on disk and unencoded frame is raw.
+	rawFile, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("ReadFile: %v", err)
+	}
+	checkFlag := func(name string, ptr page.ValuePtr, wantEncoded bool) {
+		t.Helper()
+		frameStart := int(ptr.Offset-valueLogRecordCRCPrefixBytes) + HeaderSize
+		if frameStart+FrameHeaderSize > len(rawFile) {
+			t.Fatalf("%s frame header out of range", name)
+		}
+		gotEncoded := rawFile[frameStart+1]&frameFlagEncoded != 0
+		if gotEncoded != wantEncoded {
+			t.Fatalf("%s frameFlagEncoded=%v want %v", name, gotEncoded, wantEncoded)
+		}
+	}
+	checkFlag("smallEncoded", smallEncodedPtrs[0], true)
+	checkFlag("largeEncoded", largeEncodedPtrs[0], true)
+	checkFlag("unencoded", unencodedPtrs[0], false)
+	checkFlag("template", tmplPtrs[0], true)
+
+	mgr, err := NewManager(dir)
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	defer func() { _ = mgr.Close() }()
+	mgr.SetTemplateLookup(func(id uint64) ([]byte, error) {
+		if id != 7 {
+			return nil, fmt.Errorf("unexpected template id %d", id)
+		}
+		return defBytes, nil
+	}, templ.DecodeOptions{})
+
+	set := mgr.CurrentSet()
+	defer mgr.Release(set)
+	f := set.Files[fileID]
+	if f == nil {
+		t.Fatalf("missing file %d", fileID)
+	}
+
+	// Verify Close() without ReadAppend and double Close() are safe & idempotent.
+	emptySR := set.NewSequentialReader()
+	emptySR.Close()
+	emptySR.Close()
+
+	// Verify mmap unencoded frame does not alias mmapData in sr.frameBuf.
+	f.remapToFileSize()
+	if mmapData, _ := f.mmapData.Load().([]byte); len(mmapData) > 0 {
+		sr := set.NewSequentialReader()
+		got, err := sr.ReadAppend(unencodedPtrs[0], nil)
+		if err != nil {
+			t.Fatalf("mmap ReadAppend(unencoded): %v", err)
+		}
+		if !bytes.Equal(got, unencodedBatch[0].Value) {
+			t.Fatalf("mmap unencoded value mismatch")
+		}
+		if sliceAliasesBytes(mmapData, sr.frameBuf) {
+			t.Fatalf("sr.frameBuf must not alias mmap backing")
+		}
+		sr.Close()
+		sr.Close()
+	}
+
+	// Disable mmap to exercise rawScratch + frameBuf + tmplScratch together.
+	f.mmapData.Store([]byte(nil))
+
+	// Verify correctness, distinct backing arrays, growing frames, and double Close().
+	sr := set.NewSequentialReader()
+	dst := make([]byte, 0, 64<<10)
+	var got []byte
+	got, err = sr.ReadAppend(smallEncodedPtrs[0], dst[:0])
+	if err != nil || !bytes.Equal(got, smallEncodedBatch[0].Value) {
+		t.Fatalf("small encoded read failed: err=%v len=%d", err, len(got))
+	}
+	got, err = sr.ReadAppend(largeEncodedPtrs[0], dst[:0])
+	if err != nil || !bytes.Equal(got, largeEncodedBatch[0].Value) {
+		t.Fatalf("large encoded read failed: err=%v len=%d", err, len(got))
+	}
+	got, err = sr.ReadAppend(unencodedPtrs[0], dst[:0])
+	if err != nil || !bytes.Equal(got, unencodedBatch[0].Value) {
+		t.Fatalf("unencoded read failed: err=%v len=%d", err, len(got))
+	}
+	got, err = sr.ReadAppend(tmplPtrs[0], dst[:0])
+	if err != nil || !bytes.Equal(got, wantTmplDecoded) {
+		t.Fatalf("template read failed: err=%v len=%d want=%d", err, len(got), len(wantTmplDecoded))
+	}
+	if sliceAliasesBytes(sr.rawScratch, sr.frameBuf) {
+		t.Fatalf("sr.rawScratch must not alias sr.frameBuf")
+	}
+	if sliceAliasesBytes(sr.frameBuf, sr.tmplScratch) {
+		t.Fatalf("sr.frameBuf must not alias sr.tmplScratch")
+	}
+	if sliceAliasesBytes(sr.rawScratch, sr.tmplScratch) {
+		t.Fatalf("sr.rawScratch must not alias sr.tmplScratch")
+	}
+	if sliceAliasesBytes(sr.frameBuf, got) || sliceAliasesBytes(sr.tmplScratch, got) || sliceAliasesBytes(sr.rawScratch, got) {
+		t.Fatalf("returned dst must not alias SequentialReader internal scratch")
+	}
+	sr.Close()
+	if sr.frameBuf != nil || sr.rawScratch != nil || sr.tmplScratch != nil || sr.hasFrame {
+		t.Fatalf("Close did not nil SequentialReader scratch fields")
+	}
+	sr.Close()
+
+	if raceEnabled {
+		return
+	}
+
+	// Steady-state lifecycle allocation gates: repeated NewSequentialReader +
+	// ReadAppend + Close must reuse pooled rawScratch/frameBuf/tmplScratch
+	// with zero scratch allocations (allowing only small struct overhead if
+	// SequentialReader escapes).
+	checkSteadyState := func(name string, fn func(dst []byte) ([]byte, error)) {
+		t.Helper()
+		warmDst := make([]byte, 0, 64<<10)
+		for i := 0; i < 4; i++ {
+			var err error
+			warmDst, err = fn(warmDst[:0])
+			if err != nil {
+				t.Fatalf("%s warmup[%d]: %v", name, i, err)
+			}
+		}
+		res := testing.Benchmark(func(b *testing.B) {
+			buf := make([]byte, 0, 64<<10)
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				var err error
+				buf, err = fn(buf[:0])
+				if err != nil {
+					b.Fatalf("%s: %v", name, err)
+				}
+			}
+		})
+		// Allow for Go size-class rounding of the SequentialReader struct itself
+		// plus small stack-escaped headerBuf, while strictly rejecting any
+		// per-lifecycle rawScratch/frameBuf/tmplScratch allocation.
+		maxAllowed := int64(unsafe.Sizeof(SequentialReader{})) + 1024
+		if bpo := res.AllocedBytesPerOp(); bpo > maxAllowed {
+			t.Fatalf("%s allocated %d B/op (%d allocs/op), want <= %d B/op (0 scratch allocs)", name, bpo, res.AllocsPerOp(), maxAllowed)
+		}
+	}
+
+	checkSteadyState("encoded_pread", func(buf []byte) ([]byte, error) {
+		r := set.NewSequentialReader()
+		out, err := r.ReadAppend(largeEncodedPtrs[0], buf)
+		r.Close()
+		return out, err
+	})
+	checkSteadyState("unencoded_pread", func(buf []byte) ([]byte, error) {
+		r := set.NewSequentialReader()
+		out, err := r.ReadAppend(unencodedPtrs[0], buf)
+		r.Close()
+		return out, err
+	})
+	checkSteadyState("growing_encoded_pread", func(buf []byte) ([]byte, error) {
+		r := set.NewSequentialReader()
+		out, err := r.ReadAppend(smallEncodedPtrs[0], buf)
+		if err == nil {
+			out, err = r.ReadAppend(largeEncodedPtrs[0], out[:0])
+		}
+		r.Close()
+		return out, err
+	})
+	checkSteadyState("template_encoded_pread", func(buf []byte) ([]byte, error) {
+		r := set.NewSequentialReader()
+		out, err := r.ReadAppend(tmplPtrs[0], buf)
+		r.Close()
+		return out, err
+	})
+}
+
+func BenchmarkSequentialReaderGroupedLifecycle(b *testing.B) {
+	dir := b.TempDir()
+	path := filepath.Join(dir, "value-l0-000001.log")
+	fileID, err := EncodeFileID(0, 1)
+	if err != nil {
+		b.Fatalf("EncodeFileID: %v", err)
+	}
+
+	w, err := NewWriter(path, fileID)
+	if err != nil {
+		b.Fatalf("NewWriter: %v", err)
+	}
+	rid := uint64(1)
+
+	w.SetBlockCompression(BlockCodecSnappy, true)
+	encodedBatch := make([]Record, 4)
+	for i := range encodedBatch {
+		encodedBatch[i] = Record{
+			RID:   rid,
+			Value: []byte(fmt.Sprintf("bench-enc-%02d-%s", i, bytes.Repeat([]byte("compressible-wikipedia-text "), 256))),
+		}
+		rid++
+	}
+	encodedPtrs, err := w.AppendFrame(0, nil, encodedBatch)
+	if err != nil {
+		b.Fatalf("AppendFrame(encoded): %v", err)
+	}
+
+	w.SetBlockCompression(BlockCodecSnappy, false)
+	unencodedBatch := make([]Record, 4)
+	for i := range unencodedBatch {
+		unencodedBatch[i] = Record{
+			RID:   rid,
+			Value: []byte(fmt.Sprintf("bench-raw-%02d-%s", i, bytes.Repeat([]byte("uncompressed-record-payload "), 128))),
+		}
+		rid++
+	}
+	unencodedPtrs, err := w.AppendFrame(0, nil, unencodedBatch)
+	if err != nil {
+		b.Fatalf("AppendFrame(unencoded): %v", err)
+	}
+
+	if err := w.Flush(); err != nil {
+		b.Fatalf("Flush: %v", err)
+	}
+	if err := w.Close(); err != nil {
+		b.Fatalf("Close writer: %v", err)
+	}
+
+	mgr, err := NewManager(dir)
+	if err != nil {
+		b.Fatalf("NewManager: %v", err)
+	}
+	defer func() { _ = mgr.Close() }()
+
+	set := mgr.CurrentSet()
+	defer mgr.Release(set)
+	f := set.Files[fileID]
+	if f == nil {
+		b.Fatalf("missing file %d", fileID)
+	}
+
+	runBench := func(b *testing.B, ptr page.ValuePtr) {
+		dst := make([]byte, 0, 64<<10)
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			sr := set.NewSequentialReader()
+			out, err := sr.ReadAppend(ptr, dst[:0])
+			if err != nil {
+				b.Fatalf("ReadAppend: %v", err)
+			}
+			dst = out
+			sr.Close()
+		}
+	}
+
+	f.remapToFileSize()
+	b.Run("encoded_mmap", func(b *testing.B) {
+		runBench(b, encodedPtrs[0])
+	})
+	b.Run("unencoded_mmap", func(b *testing.B) {
+		runBench(b, unencodedPtrs[0])
+	})
+
+	// Disable mmap to benchmark the pread fallback path (rawScratch + frameBuf).
+	f.mmapData.Store([]byte(nil))
+	b.Run("encoded_pread", func(b *testing.B) {
+		runBench(b, encodedPtrs[0])
+	})
+	b.Run("unencoded_pread", func(b *testing.B) {
+		runBench(b, unencodedPtrs[0])
+	})
 }

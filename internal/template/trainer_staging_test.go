@@ -183,13 +183,14 @@ func TestTrainerStagingStoreAsyncActivation(t *testing.T) {
 
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
-		if store.pendingCount() > 0 {
+		if store.pendingCount() > 0 && eng.stats.TemplatesPublished.Load() > 0 {
 			break
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
-	if store.pendingCount() == 0 {
-		t.Fatalf("expected staged template waiting for durability barrier")
+	if store.pendingCount() == 0 || eng.stats.TemplatesPublished.Load() == 0 {
+		t.Fatalf("expected staged template waiting for durability barrier (pending=%d published=%d)",
+			store.pendingCount(), eng.stats.TemplatesPublished.Load())
 	}
 	if got := eng.RecentTemplateIDs(); len(got) != 0 {
 		t.Fatalf("staged template activated before onDurable barrier: %v", got)

@@ -393,6 +393,8 @@ func (s *trainShard) publishBatch(ctx context.Context, store Store, items []pend
 				}
 				continue
 			}
+			idVal.Store(id)
+			activate()
 			if item.bucket != nil {
 				item.bucket.lastPublishSample = item.samplesSeen
 				item.bucket.templatesPublished++
@@ -403,8 +405,6 @@ func (s *trainShard) publishBatch(ctx context.Context, store Store, items []pend
 			if s.stagedUndurableCnt.Load() > 0 && s.stagedSince.IsZero() {
 				s.stagedSince = time.Now()
 			}
-			idVal.Store(id)
-			activate()
 		}
 		return
 	}

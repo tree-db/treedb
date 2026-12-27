@@ -834,9 +834,19 @@ func (c *sqlConn) withConnStatementContext(ctx context.Context, stmt Stmt) conte
 		prev := SessionParamLookupFromContext(ctx)
 		cacheable := isComparableSessionCtx(ctx) && catalogConn(ctx) == nil
 		if prev == nil {
-			cache.mu.Lock()
-			defaultLookup, _ := c.ensureDefaultStmtLookupLocked()
-			if cacheable {
+			if !cacheable {
+				var defaultLookup func(string) (string, bool)
+				if bg := cache.bgStmtCtx.Load(); bg != nil {
+					defaultLookup = bg.lookup
+				} else {
+					cache.mu.Lock()
+					defaultLookup, _ = c.ensureDefaultStmtLookupLocked()
+					cache.mu.Unlock()
+				}
+				wrapped = &stmtCatalogContext{Context: ctx, conn: c, lookup: defaultLookup}
+			} else {
+				cache.mu.Lock()
+				defaultLookup, _ := c.ensureDefaultStmtLookupLocked()
 				if hit, ok := lookupStmtPrevCacheLocked(&cache.lastStmtNoPrev, ctx); ok {
 					wrapped = hit
 					cache.mu.Unlock()
@@ -846,9 +856,6 @@ func (c *sqlConn) withConnStatementContext(ctx context.Context, stmt Stmt) conte
 					cache.mu.Unlock()
 					wrapped = w
 				}
-			} else {
-				cache.mu.Unlock()
-				wrapped = &stmtCatalogContext{Context: ctx, conn: c, lookup: defaultLookup}
 			}
 		} else if cacheable {
 			cache.mu.Lock()

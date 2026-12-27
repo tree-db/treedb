@@ -7497,6 +7497,109 @@ func (r *txPointSelectResult) release() {
 	txPointSelectResultPool.Put(r)
 }
 
+const (
+	txSelectOutRowsPoolMaxCap     = 4096
+	txSelectIDsPoolMaxCap         = 4096
+	txSelectRawDocArenaPoolMaxCap = 256 << 10 // 256 KiB
+)
+
+var txSelectIDChunkPool = sync.Pool{
+	New: func() any {
+		return new([txSelectIDChunkBytes]byte)
+	},
+}
+
+func getPooledTxSelectIDChunk() *[txSelectIDChunkBytes]byte {
+	return txSelectIDChunkPool.Get().(*[txSelectIDChunkBytes]byte)
+}
+
+func putPooledTxSelectIDChunk(h *[txSelectIDChunkBytes]byte) {
+	if h == nil {
+		return
+	}
+	txSelectIDChunkPool.Put(h)
+}
+
+var txSelectOutRowsPool = sync.Pool{
+	New: func() any {
+		s := make([]query.Row, 0, 64)
+		return &s
+	},
+}
+
+func putPooledTxSelectOutRows(sp *[]query.Row) {
+	if sp == nil {
+		return
+	}
+	s := *sp
+	if cap(s) == 0 || cap(s) > txSelectOutRowsPoolMaxCap {
+		*sp = nil
+		return
+	}
+	clear(s[:cap(s)])
+	*sp = s[:0]
+	txSelectOutRowsPool.Put(sp)
+}
+
+var txSelectIDsPool = sync.Pool{
+	New: func() any {
+		s := make([][]byte, 0, 64)
+		return &s
+	},
+}
+
+func acquireTxSelectIDs(n int) (*[][]byte, [][]byte) {
+	if n > txSelectIDsPoolMaxCap {
+		return nil, make([][]byte, n)
+	}
+	sp := txSelectIDsPool.Get().(*[][]byte)
+	s := *sp
+	if cap(s) < n {
+		s = make([][]byte, n)
+		*sp = s[:0]
+	} else {
+		s = s[:n]
+	}
+	return sp, s
+}
+
+func releaseTxSelectIDs(sp *[][]byte, s [][]byte) {
+	if sp == nil {
+		clear(s)
+		return
+	}
+	clear(s[:cap(s)])
+	if old := *sp; cap(old) > 0 && cap(old) <= txSelectIDsPoolMaxCap {
+		clear(old[:cap(old)])
+	}
+	if cap(s) <= txSelectIDsPoolMaxCap {
+		*sp = s[:0]
+		txSelectIDsPool.Put(sp)
+		return
+	}
+	*sp = nil
+}
+
+var txSelectRawDocArenaPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, 0, 4096)
+		return &b
+	},
+}
+
+func putTxSelectRawDocArena(bp *[]byte) {
+	if bp == nil {
+		return
+	}
+	b := *bp
+	if cap(b) == 0 || cap(b) > txSelectRawDocArenaPoolMaxCap {
+		*bp = nil
+		return
+	}
+	*bp = b[:0]
+	txSelectRawDocArenaPool.Put(bp)
+}
+
 type txSelectValueChunker struct {
 	cols           int
 	exactOnly      bool
@@ -7509,6 +7612,9 @@ type txSelectValueChunker struct {
 	sharedSlack    *int64 // optional shared slack accumulator across valChunker + orderChunker
 	inline         [4]*pooledValuesSlab
 	handles        []*pooledValuesSlab
+	idChunkInline  [4]*[txSelectIDChunkBytes]byte
+	idChunkHandles []*[txSelectIDChunkBytes]byte
+	outRowsHandle  *[]query.Row
 	pointReleaseFn func()
 }
 
@@ -7573,12 +7679,67 @@ func (c *txSelectValueChunker) addHandle(h *pooledValuesSlab) {
 	c.handles = append(c.handles, h)
 }
 
-func (c *txSelectValueChunker) hasPooledHandles() bool {
-	return c != nil && len(c.handles) > 0
+func (c *txSelectValueChunker) addIDChunk(h *[txSelectIDChunkBytes]byte) {
+	if h == nil {
+		return
+	}
+	if c.idChunkHandles == nil {
+		c.idChunkHandles = c.idChunkInline[:0]
+	}
+	c.idChunkHandles = append(c.idChunkHandles, h)
 }
 
-// release clears and returns all pooled []query.Value slabs borrowed by this
-// chunker to valuesSlabPools. It is safe and idempotent to call multiple times.
+func (c *txSelectValueChunker) allocOutRows(n int) []query.Row {
+	if n <= 0 {
+		return make([]query.Row, 0)
+	}
+	if c == nil || !c.usePool || n > txSelectOutRowsPoolMaxCap {
+		return make([]query.Row, n)
+	}
+	sp := txSelectOutRowsPool.Get().(*[]query.Row)
+	s := *sp
+	if cap(s) < n {
+		s = make([]query.Row, n)
+		*sp = s[:0]
+	} else {
+		s = s[:n]
+	}
+	if c.outRowsHandle != nil {
+		putPooledTxSelectOutRows(c.outRowsHandle)
+	}
+	c.outRowsHandle = sp
+	return s
+}
+
+func (c *txSelectValueChunker) allocOutRowsCap(minCap int) []query.Row {
+	if minCap <= 0 {
+		return make([]query.Row, 0)
+	}
+	if c == nil || !c.usePool || minCap > txSelectOutRowsPoolMaxCap {
+		return make([]query.Row, 0, minCap)
+	}
+	sp := txSelectOutRowsPool.Get().(*[]query.Row)
+	s := *sp
+	if cap(s) < minCap {
+		s = make([]query.Row, 0, minCap)
+		*sp = s
+	} else {
+		s = s[:0]
+	}
+	if c.outRowsHandle != nil {
+		putPooledTxSelectOutRows(c.outRowsHandle)
+	}
+	c.outRowsHandle = sp
+	return s
+}
+
+func (c *txSelectValueChunker) hasPooledHandles() bool {
+	return c != nil && (len(c.handles) > 0 || len(c.idChunkHandles) > 0 || c.outRowsHandle != nil)
+}
+
+// release clears and returns all pooled []query.Value slabs, ID byte chunks,
+// and []query.Row buffers borrowed by this chunker. It is safe and idempotent
+// to call multiple times.
 func (c *txSelectValueChunker) release() {
 	if c == nil {
 		return
@@ -7590,6 +7751,16 @@ func (c *txSelectValueChunker) release() {
 	}
 	c.handles = nil
 	c.inline = [4]*pooledValuesSlab{}
+	for i, h := range c.idChunkHandles {
+		putPooledTxSelectIDChunk(h)
+		c.idChunkHandles[i] = nil
+	}
+	c.idChunkHandles = nil
+	c.idChunkInline = [4]*[txSelectIDChunkBytes]byte{}
+	if c.outRowsHandle != nil {
+		putPooledTxSelectOutRows(c.outRowsHandle)
+		c.outRowsHandle = nil
+	}
 	c.buf = nil
 	c.off = 0
 	if c.pointReleaseFn != nil {
@@ -7599,15 +7770,16 @@ func (c *txSelectValueChunker) release() {
 	}
 }
 
-// detachRelease transfers ownership of all borrowed pooled slabs into an
-// idempotent cleanup closure (intended for Wave 7B #1386 queryRows.Close()).
-// Returns nil when no pooled slabs were borrowed.
+// detachRelease transfers ownership of all borrowed pooled slabs, ID byte
+// chunks, and []query.Row buffers into an idempotent cleanup closure (intended
+// for Wave 7B #1386 queryRows.Close()). Returns nil when no pooled resources
+// were borrowed.
 func (c *txSelectValueChunker) detachRelease() func() {
 	if c == nil {
 		return nil
 	}
 	c.clearSlack()
-	if len(c.handles) == 0 {
+	if len(c.handles) == 0 && len(c.idChunkHandles) == 0 && c.outRowsHandle == nil {
 		c.buf = nil
 		c.off = 0
 		if c.pointReleaseFn != nil {
@@ -7617,10 +7789,22 @@ func (c *txSelectValueChunker) detachRelease() func() {
 		}
 		return nil
 	}
-	owned := make([]*pooledValuesSlab, len(c.handles))
-	copy(owned, c.handles)
-	c.handles = nil
-	c.inline = [4]*pooledValuesSlab{}
+	var owned []*pooledValuesSlab
+	if len(c.handles) > 0 {
+		owned = make([]*pooledValuesSlab, len(c.handles))
+		copy(owned, c.handles)
+		c.handles = nil
+		c.inline = [4]*pooledValuesSlab{}
+	}
+	var ownedIDChunks []*[txSelectIDChunkBytes]byte
+	if len(c.idChunkHandles) > 0 {
+		ownedIDChunks = make([]*[txSelectIDChunkBytes]byte, len(c.idChunkHandles))
+		copy(ownedIDChunks, c.idChunkHandles)
+		c.idChunkHandles = nil
+		c.idChunkInline = [4]*[txSelectIDChunkBytes]byte{}
+	}
+	outRows := c.outRowsHandle
+	c.outRowsHandle = nil
 	c.buf = nil
 	c.off = 0
 	pointRelease := c.pointReleaseFn
@@ -7633,6 +7817,17 @@ func (c *txSelectValueChunker) detachRelease() func() {
 			}
 		}
 		owned = nil
+		for i, h := range ownedIDChunks {
+			if h != nil {
+				putPooledTxSelectIDChunk(h)
+				ownedIDChunks[i] = nil
+			}
+		}
+		ownedIDChunks = nil
+		if outRows != nil {
+			putPooledTxSelectOutRows(outRows)
+			outRows = nil
+		}
 		if pointRelease != nil {
 			pointRelease()
 			pointRelease = nil
@@ -7712,10 +7907,11 @@ func (c *txSelectValueChunker) alloc(maxMem, memUsed int64) []query.Value {
 }
 
 type txSelectByteChunker struct {
-	exactOnly bool
-	emitted   int
-	buf       []byte
-	off       int
+	exactOnly  bool
+	emitted    int
+	buf        []byte
+	off        int
+	valChunker *txSelectValueChunker
 }
 
 func (c *txSelectByteChunker) copyID(id []byte, maxMem, memUsed int64) []byte {
@@ -7747,7 +7943,13 @@ func (c *txSelectByteChunker) copyID(id []byte, maxMem, memUsed int64) []byte {
 			copy(out, id)
 			return out
 		}
-		c.buf = make([]byte, chunkCap)
+		if chunkCap == txSelectIDChunkBytes && c.valChunker != nil && c.valChunker.usePool {
+			h := getPooledTxSelectIDChunk()
+			c.valChunker.addIDChunk(h)
+			c.buf = h[:]
+		} else {
+			c.buf = make([]byte, chunkCap)
+		}
 		c.off = 0
 	}
 	s := c.off
@@ -9072,7 +9274,7 @@ func executeSelectInTxCoreWithMeta(
 		}
 		defer orderChunker.release()
 	}
-	idChunker := txSelectByteChunker{exactOnly: hasPointID}
+	idChunker := txSelectByteChunker{exactOnly: hasPointID, valChunker: valChunker}
 
 	evalDoc := func(id, doc []byte) (query.Row, []query.Value, bool, error) {
 		rowDoc := doc
@@ -9160,15 +9362,24 @@ func executeSelectInTxCoreWithMeta(
 	)
 	captureRawForLockCache := lockMode == collections.RowLockModeUpdate && tx.Isolation() == collections.IsolationReadCommitted
 	var rawDocArena []byte
+	var rawDocArenaPtr *[]byte
 	var rawDocArenaCap int64
 	var rawDocCaptured int
 	var rawDocArenaDropped bool
+	releaseRawDocArena := func() {
+		if rawDocArenaPtr != nil {
+			putTxSelectRawDocArena(rawDocArenaPtr)
+			rawDocArenaPtr = nil
+		}
+	}
+	defer releaseRawDocArena()
 	dropRawDocArena := func() {
 		if rawDocArenaCap > 0 || captureRawForLockCache {
 			rawDocArena = nil
 			rawDocArenaCap = 0
 			captureRawForLockCache = false
 			rawDocArenaDropped = true
+			releaseRawDocArena()
 		}
 	}
 	dropRawDocArenaIfOverBudget := func() {
@@ -9195,8 +9406,9 @@ func executeSelectInTxCoreWithMeta(
 			if nextCap > lockedReadArenaMaxBytes {
 				nextCap = lockedReadArenaMaxBytes
 			}
+			var avail int64
 			if maxMem > 0 {
-				avail := maxMem - memUsed
+				avail = maxMem - memUsed
 				if avail < int64(needLen) {
 					captureRawForLockCache = false
 					return 0, 0, false
@@ -9209,10 +9421,33 @@ func executeSelectInTxCoreWithMeta(
 				captureRawForLockCache = false
 				return 0, 0, false
 			}
-			grown := make([]byte, len(rawDocArena), nextCap)
-			copy(grown, rawDocArena)
-			rawDocArena = grown
-			rawDocArenaCap = int64(cap(rawDocArena))
+			if rawDocArena == nil && rawDocArenaPtr == nil && nextCap <= txSelectRawDocArenaPoolMaxCap {
+				bp := txSelectRawDocArenaPool.Get().(*[]byte)
+				buf := *bp
+				if cap(buf) < needLen {
+					buf = make([]byte, 0, nextCap)
+					*bp = buf
+				}
+				rawDocArenaPtr = bp
+				if maxMem > 0 && int64(cap(buf)) > avail {
+					rawDocArena = buf[:0:int(avail)]
+				} else {
+					rawDocArena = buf[:0]
+				}
+				rawDocArenaCap = int64(cap(rawDocArena))
+			} else {
+				grown := make([]byte, len(rawDocArena), nextCap)
+				copy(grown, rawDocArena)
+				if nextCap <= txSelectRawDocArenaPoolMaxCap {
+					if rawDocArenaPtr != nil && cap(grown) > cap(*rawDocArenaPtr) {
+						*rawDocArenaPtr = grown[:0:cap(grown)]
+					}
+				} else if rawDocArenaPtr != nil {
+					releaseRawDocArena()
+				}
+				rawDocArena = grown
+				rawDocArenaCap = int64(cap(rawDocArena))
+			}
 		}
 		start := len(rawDocArena)
 		rawDocArena = append(rawDocArena, rawDoc...)
@@ -9540,7 +9775,9 @@ func executeSelectInTxCoreWithMeta(
 					if len(staged) <= len(stackIDs) {
 						ids = stackIDs[:len(staged)]
 					} else {
-						ids = make([][]byte, len(staged))
+						var idsPtr *[][]byte
+						idsPtr, ids = acquireTxSelectIDs(len(staged))
+						defer releaseTxSelectIDs(idsPtr, ids)
 					}
 					for i := range staged {
 						ids[i] = staged[i].row.ID
@@ -9642,7 +9879,7 @@ func executeSelectInTxCoreWithMeta(
 		}
 		staged = applyDistinct(staged)
 		applyOrderBy(staged)
-		outRows := make([]query.Row, len(staged))
+		outRows := valChunker.allocOutRows(len(staged))
 		for i, sr := range staged {
 			outRows[i] = sr.row
 		}
@@ -9887,7 +10124,7 @@ func executeSelectInTxCoreWithMeta(
 				keptRows = keptRows[:start+plan.Limit]
 			}
 			outSlice := keptRows[start:]
-			outRows = make([]query.Row, len(outSlice))
+			outRows = valChunker.allocOutRows(len(outSlice))
 			for i, sr := range outSlice {
 				outRows[i] = sr.row
 			}
@@ -9906,7 +10143,7 @@ func executeSelectInTxCoreWithMeta(
 				}
 			}
 		} else {
-			outRows = make([]query.Row, 0, len(staged))
+			outRows = valChunker.allocOutRowsCap(len(staged))
 			skippedOffset := 0
 			for _, sr := range staged {
 				acquired, err := tx.LockKey(ctx, sel.From.Name, sr.row.ID, lockMode, lockNoWait, lockSkipLocked)
@@ -9934,7 +10171,7 @@ func executeSelectInTxCoreWithMeta(
 		if plan.Limit > 0 && len(outSlice) > plan.Limit {
 			outSlice = outSlice[:plan.Limit]
 		}
-		outRows = make([]query.Row, len(outSlice))
+		outRows = valChunker.allocOutRows(len(outSlice))
 		for i, sr := range outSlice {
 			outRows[i] = sr.row
 		}

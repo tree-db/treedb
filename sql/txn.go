@@ -845,9 +845,124 @@ func txMatRegistryLen() int {
 	return total
 }
 
+const (
+	txDeltaRebaseInitBytesCap      = 256
+	txDeltaRebaseMaxPooledBytesCap = 4096
+	txDeltaRebaseInitOpsCap        = 16
+	txDeltaRebaseMaxPooledOpsCap   = 128
+)
+
+// txDeltaRebaseArena owns pointID byte copies and compiledUpdateOp slices for
+// single-row RC delta rebase closures until the transaction finishes (Commit,
+// Abort, or Rollback). It is never recycled on execUpdateInTx return or
+// ROLLBACK TO SAVEPOINT, keeping deferred rebase closures isolated from pooled
+// updScratch and from subsequent statements.
+type txDeltaRebaseArena struct {
+	bytesBuf []byte
+	opsBuf   []compiledUpdateOp
+	oldBytes [][]byte
+	oldOps   [][]compiledUpdateOp
+}
+
+var txDeltaRebaseArenaPool = sync.Pool{
+	New: func() any {
+		return &txDeltaRebaseArena{
+			bytesBuf: make([]byte, 0, txDeltaRebaseInitBytesCap),
+			opsBuf:   make([]compiledUpdateOp, 0, txDeltaRebaseInitOpsCap),
+		}
+	},
+}
+
+func (a *txDeltaRebaseArena) cloneBytes(src []byte) []byte {
+	n := len(src)
+	if n == 0 {
+		return nil
+	}
+	if a.bytesBuf == nil || cap(a.bytesBuf)-len(a.bytesBuf) < n {
+		if len(a.bytesBuf) > 0 {
+			a.oldBytes = append(a.oldBytes, a.bytesBuf)
+		}
+		allocCap := txDeltaRebaseInitBytesCap
+		if a.bytesBuf != nil {
+			allocCap = cap(a.bytesBuf) * 2
+			if allocCap < txDeltaRebaseInitBytesCap {
+				allocCap = txDeltaRebaseInitBytesCap
+			}
+			if allocCap > txDeltaRebaseMaxPooledBytesCap {
+				allocCap = txDeltaRebaseMaxPooledBytesCap
+			}
+		}
+		if allocCap < n {
+			allocCap = n
+		}
+		a.bytesBuf = make([]byte, 0, allocCap)
+	}
+	start := len(a.bytesBuf)
+	a.bytesBuf = append(a.bytesBuf, src...)
+	return a.bytesBuf[start : start+n : start+n]
+}
+
+func (a *txDeltaRebaseArena) cloneOps(src []compiledUpdateOp) []compiledUpdateOp {
+	n := len(src)
+	if n == 0 {
+		return nil
+	}
+	if a.opsBuf == nil || cap(a.opsBuf)-len(a.opsBuf) < n {
+		if len(a.opsBuf) > 0 {
+			a.oldOps = append(a.oldOps, a.opsBuf)
+		}
+		allocCap := txDeltaRebaseInitOpsCap
+		if a.opsBuf != nil {
+			allocCap = cap(a.opsBuf) * 2
+			if allocCap < txDeltaRebaseInitOpsCap {
+				allocCap = txDeltaRebaseInitOpsCap
+			}
+			if allocCap > txDeltaRebaseMaxPooledOpsCap {
+				allocCap = txDeltaRebaseMaxPooledOpsCap
+			}
+		}
+		if allocCap < n {
+			allocCap = n
+		}
+		a.opsBuf = make([]compiledUpdateOp, 0, allocCap)
+	}
+	start := len(a.opsBuf)
+	a.opsBuf = append(a.opsBuf, src...)
+	return a.opsBuf[start : start+n : start+n]
+}
+
+func (a *txDeltaRebaseArena) release() {
+	clear(a.opsBuf)
+	for i := range a.oldOps {
+		clear(a.oldOps[i])
+		a.oldOps[i] = nil
+	}
+	a.oldOps = nil
+	for i := range a.oldBytes {
+		a.oldBytes[i] = nil
+	}
+	a.oldBytes = nil
+	if cap(a.bytesBuf) > txDeltaRebaseMaxPooledBytesCap {
+		a.bytesBuf = nil
+	} else {
+		a.bytesBuf = a.bytesBuf[:0]
+	}
+	if cap(a.opsBuf) > txDeltaRebaseMaxPooledOpsCap {
+		a.opsBuf = nil
+	} else {
+		a.opsBuf = a.opsBuf[:0]
+	}
+	txDeltaRebaseArenaPool.Put(a)
+}
+
+type txUpdateOpsEntry struct {
+	leases []updateOpsLease
+	arena  *txDeltaRebaseArena
+}
+
 type txUpdateOpsRegistryShard struct {
 	mu      sync.Mutex
-	entries map[*collections.Transaction][]updateOpsLease
+	entries map[*collections.Transaction]txUpdateOpsEntry
 	_       [40]byte
 }
 
@@ -864,10 +979,32 @@ func attachTxUpdateOpsLease(tx *collections.Transaction, lease updateOpsLease) {
 	sh := &txUpdateOpsRegistry[txRegistryShardIdx(tx)]
 	sh.mu.Lock()
 	if sh.entries == nil {
-		sh.entries = make(map[*collections.Transaction][]updateOpsLease)
+		sh.entries = make(map[*collections.Transaction]txUpdateOpsEntry)
 	}
-	sh.entries[tx] = append(sh.entries[tx], lease)
+	entry := sh.entries[tx]
+	entry.leases = append(entry.leases, lease)
+	sh.entries[tx] = entry
 	sh.mu.Unlock()
+}
+
+func cloneSingleDeltaRebaseInputs(conn *sqlConn, tx *collections.Transaction, pointID []byte, singleOps []compiledUpdateOp) ([]byte, []compiledUpdateOp) {
+	if !canAttachTxUpdateOpsLease(conn, tx) {
+		return slices.Clone(pointID), slices.Clone(singleOps)
+	}
+	sh := &txUpdateOpsRegistry[txRegistryShardIdx(tx)]
+	sh.mu.Lock()
+	if sh.entries == nil {
+		sh.entries = make(map[*collections.Transaction]txUpdateOpsEntry)
+	}
+	entry := sh.entries[tx]
+	if entry.arena == nil {
+		entry.arena = txDeltaRebaseArenaPool.Get().(*txDeltaRebaseArena)
+	}
+	idCopy := entry.arena.cloneBytes(pointID)
+	opsCopy := entry.arena.cloneOps(singleOps)
+	sh.entries[tx] = entry
+	sh.mu.Unlock()
+	return idCopy, opsCopy
 }
 
 func hasTxUpdateOpsLeases(tx *collections.Transaction) bool {
@@ -876,7 +1013,7 @@ func hasTxUpdateOpsLeases(tx *collections.Transaction) bool {
 	}
 	sh := &txUpdateOpsRegistry[txRegistryShardIdx(tx)]
 	sh.mu.Lock()
-	ok := len(sh.entries[tx]) > 0
+	ok := len(sh.entries[tx].leases) > 0
 	sh.mu.Unlock()
 	return ok
 }
@@ -887,13 +1024,19 @@ func releaseTxUpdateOpsLeases(tx *collections.Transaction) {
 	}
 	sh := &txUpdateOpsRegistry[txRegistryShardIdx(tx)]
 	sh.mu.Lock()
-	leases := sh.entries[tx]
-	if leases != nil {
+	entry, ok := sh.entries[tx]
+	if ok {
 		delete(sh.entries, tx)
 	}
 	sh.mu.Unlock()
-	for i := range leases {
-		leases[i].release()
+	if !ok {
+		return
+	}
+	for i := range entry.leases {
+		entry.leases[i].release()
+	}
+	if entry.arena != nil {
+		entry.arena.release()
 	}
 }
 
@@ -4670,11 +4813,13 @@ func execUpdateInTx(
 				}
 				prevMode, hadLock := tx.RowLockInfo(stmt.Table, pointID)
 				if deltaRebaseBaseEligible && (!hadLock || (prevMode != collections.RowLockModeUpdate && prevMode != collections.RowLockModeNoKeyUpdate)) && isCommutativeSignedIntDeltaOps(singleOps, len(stmt.Assignments), meta) {
+					// stageDeltaRebases retains pointID and singleOps past execUpdateInTx
+					// return (inside commit-time rebase closures), so copy into tx-scoped
+					// owned storage rather than borrowing pooled updScratch.
+					idCopy, opsCopy := cloneSingleDeltaRebaseInputs(conn, tx, pointID, singleOps)
 					var singleIDBuf [1][]byte
-					singleIDBuf[0] = slices.Clone(pointID)
-					// stageDeltaRebases retains singleOps past execUpdateInTx return
-					// (inside commit-time rebase closures), so clone off pooled updScratch.opsBuf.
-					affected, err := stageDeltaRebases(singleIDBuf[:], slices.Clone(singleOps), nil)
+					singleIDBuf[0] = idCopy
+					affected, err := stageDeltaRebases(singleIDBuf[:], opsCopy, nil)
 					if err == nil {
 						lockTracker.commit()
 						return affected, nil
@@ -4701,7 +4846,7 @@ func execUpdateInTx(
 						if refreshed && format == collections.DocumentFormatTemplateV1 && col != nil {
 							conn.invalidateTxMaterializer(tx, col)
 						}
-						lockTracker.tracker.record(slices.Clone(pointID), prevMode, hadLock)
+						lockTracker.recordKeyCopy(pointID, prevMode, hadLock)
 					}
 					var newRawJSON []byte
 					stagedRaw, hasStagedRaw := lookupStagedTemplateJSON(*stagedTemplateJSON, stmt.Table, pointID)
@@ -5425,7 +5570,7 @@ func execDeleteInTx(
 					if !acquired {
 						return 0, nil
 					}
-					lockTracker.tracker.record(slices.Clone(pointID), prevMode, hadLock)
+					lockTracker.recordKeyCopy(pointID, prevMode, hadLock)
 				}
 				deleted, err := tx.Delete(stmt.Table, pointID)
 				if err != nil {
@@ -6884,9 +7029,16 @@ const (
 	txPointSelectMaxPooledIDLen = 64
 )
 
+const (
+	pooledStmtRowLockKeyInlineCap = 64
+	pooledStmtRowLockKeyMaxCap    = 4096
+)
+
 type pooledStmtRowLockTracker struct {
 	tracker     stmtRowLockTracker
 	commitLocks bool
+	keyInline   [pooledStmtRowLockKeyInlineCap]byte
+	keyBuf      []byte
 }
 
 var stmtRowLockTrackerPool = sync.Pool{
@@ -6909,8 +7061,61 @@ func releasePooledStmtRowLockTracker(p *pooledStmtRowLockTracker) {
 	if !p.commitLocks {
 		p.tracker.restoreAll()
 	}
+	var keepKeyBuf []byte
+	if cap(p.keyBuf) > pooledStmtRowLockKeyInlineCap && cap(p.keyBuf) <= pooledStmtRowLockKeyMaxCap {
+		keepKeyBuf = p.keyBuf[:0]
+	}
 	*p = pooledStmtRowLockTracker{}
+	p.keyBuf = keepKeyBuf
 	stmtRowLockTrackerPool.Put(p)
+}
+
+func (p *pooledStmtRowLockTracker) copyKey(id []byte) []byte {
+	n := len(id)
+	if n == 0 {
+		return nil
+	}
+	if n > pooledStmtRowLockKeyMaxCap {
+		cp := make([]byte, n)
+		copy(cp, id)
+		return cp
+	}
+	if p.keyBuf == nil {
+		p.keyBuf = p.keyInline[:0]
+	}
+	if cap(p.keyBuf)-len(p.keyBuf) < n {
+		chunkCap := cap(p.keyBuf) * 2
+		if chunkCap < 256 {
+			chunkCap = 256
+		}
+		if chunkCap > pooledStmtRowLockKeyMaxCap {
+			chunkCap = pooledStmtRowLockKeyMaxCap
+		}
+		if chunkCap < n {
+			chunkCap = n
+		}
+		p.keyBuf = make([]byte, 0, chunkCap)
+	}
+	start := len(p.keyBuf)
+	p.keyBuf = append(p.keyBuf, id...)
+	return p.keyBuf[start : start+n : start+n]
+}
+
+func (p *pooledStmtRowLockTracker) recordKeyCopy(id []byte, prevMode collections.RowLockMode, hadLock bool) {
+	if p.tracker.indexOf(id) >= 0 {
+		return
+	}
+	var keyCopy []byte
+	if hadLock {
+		// collections.(*Transaction).RestoreRowLockBatch updates tx.rowLocks using
+		// unsafeStringFromBytes(e.ID) when HadLock is true; Go's mapassign replaces
+		// the stored string header with the new key pointer, so HadLock entries
+		// must not point into pooled keyInline/keyBuf storage that is cleared on release.
+		keyCopy = slices.Clone(id)
+	} else {
+		keyCopy = p.copyKey(id)
+	}
+	p.tracker.record(keyCopy, prevMode, hadLock)
 }
 
 func (p *pooledStmtRowLockTracker) raw() *stmtRowLockTracker {

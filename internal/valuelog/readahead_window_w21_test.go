@@ -309,6 +309,188 @@ func TestW21ReadAheadWindow_StrictPoolCeilingsAndBounds(t *testing.T) {
 	assertReadAheadSlotBufPoolInvariants(t)
 }
 
+func TestW21ReadAheadWindow_CrossClassFairShareEviction(t *testing.T) {
+	resetReadAheadSlotBufPoolForTest()
+	t.Cleanup(resetReadAheadSlotBufPoolForTest)
+
+	// Case A: 4 x 3 MiB fills the 12 MiB byte budget; returning 128 KiB to an
+	// empty class evicts one 3 MiB buffer and retains the 128 KiB buffer.
+	for i := 0; i < 4; i++ {
+		if !putReadAheadSlotBuf(make([]byte, 3<<20)) {
+			t.Fatalf("seed 3 MiB[%d] failed", i)
+		}
+	}
+	if !putReadAheadSlotBuf(make([]byte, 128<<10)) {
+		t.Fatalf("expected 128 KiB return to evict over-represented 3 MiB class")
+	}
+	counts, entries, totalBytes := snapshotReadAheadSlotBufPoolForTest()
+	if counts[5] != 3 || counts[0] != 1 || entries != 4 || totalBytes != (3*(3<<20)+(128<<10)) {
+		t.Fatalf("after 4x3MiB + 128KiB: counts=%v entries=%d totalBytes=%d", counts, entries, totalBytes)
+	}
+	// Same-class saturation on 4 x 3 MiB still refuses self-eviction.
+	resetReadAheadSlotBufPoolForTest()
+	for i := 0; i < 4; i++ {
+		if !putReadAheadSlotBuf(make([]byte, 3<<20)) {
+			t.Fatalf("reseed 3 MiB[%d] failed", i)
+		}
+	}
+	if putReadAheadSlotBuf(make([]byte, 3<<20)) {
+		t.Fatalf("expected 5th 3 MiB return not to self-evict")
+	}
+	assertReadAheadSlotBufPoolInvariants(t)
+
+	// Case B: 32 x 128 KiB fills the 32-entry budget; returning 3 MiB to an
+	// empty class evicts one 128 KiB buffer and retains the 3 MiB buffer.
+	resetReadAheadSlotBufPoolForTest()
+	for i := 0; i < 32; i++ {
+		if !putReadAheadSlotBuf(make([]byte, 128<<10)) {
+			t.Fatalf("seed 128 KiB[%d] failed", i)
+		}
+	}
+	if !putReadAheadSlotBuf(make([]byte, 3<<20)) {
+		t.Fatalf("expected 3 MiB return to evict over-represented 128 KiB class")
+	}
+	counts, entries, totalBytes = snapshotReadAheadSlotBufPoolForTest()
+	if counts[0] != 31 || counts[5] != 1 || entries != 32 || totalBytes != (31*(128<<10)+(3<<20)) {
+		t.Fatalf("after 32x128KiB + 3MiB: counts=%v entries=%d totalBytes=%d", counts, entries, totalBytes)
+	}
+	assertReadAheadSlotBufPoolInvariants(t)
+
+	// Case C: Multi-entry eviction when 6 x 2 MiB fills 12 MiB and a 3 MiB
+	// buffer arrives (evicts 2 x 2 MiB -> 4 x 2 MiB + 1 x 3 MiB = 11 MiB).
+	resetReadAheadSlotBufPoolForTest()
+	for i := 0; i < 6; i++ {
+		if !putReadAheadSlotBuf(make([]byte, 2<<20)) {
+			t.Fatalf("seed 2 MiB[%d] failed", i)
+		}
+	}
+	if !putReadAheadSlotBuf(make([]byte, 3<<20)) {
+		t.Fatalf("expected 3 MiB return to evict two 2 MiB buffers")
+	}
+	counts, entries, totalBytes = snapshotReadAheadSlotBufPoolForTest()
+	if counts[4] != 4 || counts[5] != 1 || entries != 5 || totalBytes != (11<<20) {
+		t.Fatalf("after 6x2MiB + 3MiB: counts=%v entries=%d totalBytes=%d", counts, entries, totalBytes)
+	}
+	assertReadAheadSlotBufPoolInvariants(t)
+
+	// Case D: Healthy classes at/below fair share (2 MiB / 5 entries) are never
+	// drained even when the pool is full at 12 MiB.
+	resetReadAheadSlotBufPoolForTest()
+	seed := []struct {
+		size  int
+		count int
+	}{
+		{3 << 20, 1},   // 3 MiB (3M-3M < 2M -> protected)
+		{2 << 20, 1},   // 2 MiB (2M-2M < 2M -> protected)
+		{1 << 20, 2},   // 2 MiB
+		{512 << 10, 4}, // 2 MiB
+		{256 << 10, 8}, // 2 MiB
+		{128 << 10, 8}, // 1 MiB
+	}
+	for _, s := range seed {
+		for i := 0; i < s.count; i++ {
+			if !putReadAheadSlotBuf(make([]byte, s.size)) {
+				t.Fatalf("seed %d[%d] failed", s.size, i)
+			}
+		}
+	}
+	if putReadAheadSlotBuf(make([]byte, 128<<10)) {
+		t.Fatalf("expected return to fail without draining healthy classes below fair share")
+	}
+	counts, entries, totalBytes = snapshotReadAheadSlotBufPoolForTest()
+	if counts[5] != 1 || counts[4] != 1 || counts[3] != 2 || counts[2] != 4 || counts[1] != 8 || counts[0] != 8 || entries != 24 || totalBytes != (12<<20) {
+		t.Fatalf("healthy classes modified: counts=%v entries=%d totalBytes=%d", counts, entries, totalBytes)
+	}
+	assertReadAheadSlotBufPoolInvariants(t)
+}
+
+func TestW21ReadAheadWindow_TxBufHighWaterReuse(t *testing.T) {
+	resetReadAheadSlotBufPoolForTest()
+	t.Cleanup(resetReadAheadSlotBufPoolForTest)
+
+	var win ReadAheadWindow
+	win.beginSpeculative()
+	// Cold pass must grow lazily starting at 128 KiB.
+	win.ensureSlotBufLocked(readAheadWindowSlots + 0)
+	if cap(win.txBuf) != 128<<10 {
+		t.Fatalf("cold pass cap=%d, want 128 KiB", cap(win.txBuf))
+	}
+	win.ensureSlotBufLocked(readAheadWindowSlots + 23)
+	if cap(win.txBuf) != 3<<20 || win.txBufHighWaterCap != 3<<20 {
+		t.Fatalf("after full growth: cap=%d hwm=%d, want 3 MiB", cap(win.txBuf), win.txBufHighWaterCap)
+	}
+	win.rollbackSpeculative()
+	if win.txBuf != nil || win.txBufHighWaterCap != 3<<20 {
+		t.Fatalf("after rollback: txBuf=%v hwm=%d", win.txBuf != nil, win.txBufHighWaterCap)
+	}
+
+	readAheadSlotBufPool.mu.Lock()
+	pooled3MPtr := unsafe.SliceData(readAheadSlotBufPool.buckets[5][0][:1])
+	readAheadSlotBufPool.mu.Unlock()
+
+	// Warmed pass on the same window reuses 3 MiB in place from slot 24 with
+	// zero copies across the remaining overflow slots.
+	win.ensureSlotBufLocked(readAheadWindowSlots + 0)
+	if cap(win.txBuf) != 3<<20 || unsafe.SliceData(win.txBuf[:1]) != pooled3MPtr {
+		t.Fatalf("warmed slot 24 did not reuse 3 MiB buffer: cap=%d ptr=%p want=%p",
+			cap(win.txBuf), unsafe.SliceData(win.txBuf[:1]), pooled3MPtr)
+	}
+	for _, slotIdx := range []int{25, 26, 31, 39, 47} {
+		win.ensureSlotBufLocked(slotIdx)
+		if unsafe.SliceData(win.txBuf[:1]) != pooled3MPtr {
+			t.Fatalf("slot %d replaced reused 3 MiB txBuf", slotIdx)
+		}
+	}
+	// Reset preserves txBufHighWaterCap and returns txBuf to the pool.
+	win.Reset()
+	if win.txBuf != nil || win.txBufHighWaterCap != 3<<20 {
+		t.Fatalf("after Reset: txBuf=%v hwm=%d", win.txBuf != nil, win.txBufHighWaterCap)
+	}
+	warmCycle := func() {
+		win.ensureSlotBufLocked(readAheadWindowSlots + 0)
+		win.ensureSlotBufLocked(readAheadWindowSlots + 23)
+		win.releaseTxBufLocked()
+	}
+	if allocs := testing.AllocsPerRun(50, warmCycle); allocs != 0 {
+		t.Fatalf("warmed reused txBuf allocs/op=%v, want 0", allocs)
+	}
+
+	// Pool miss on the high-water class must fall back lazily to 128 KiB
+	// rather than allocating a fresh 3 MiB buffer.
+	resetReadAheadSlotBufPoolForTest()
+	win.ensureSlotBufLocked(readAheadWindowSlots + 0)
+	if cap(win.txBuf) != 128<<10 {
+		t.Fatalf("pool-miss fallback cap=%d, want lazy 128 KiB", cap(win.txBuf))
+	}
+	win.releaseTxBufLocked()
+
+	// ReleaseBacking clears txBufHighWaterCap so a subsequent pass starts lazy
+	// even when a 3 MiB buffer is available in the pool.
+	putReadAheadSlotBuf(make([]byte, 3<<20))
+	_ = win.ReleaseBacking()
+	if win.txBufHighWaterCap != 0 {
+		t.Fatalf("ReleaseBacking did not clear txBufHighWaterCap: got %d", win.txBufHighWaterCap)
+	}
+	win.ensureSlotBufLocked(readAheadWindowSlots + 0)
+	if cap(win.txBuf) != 128<<10 {
+		t.Fatalf("after ReleaseBacking cap=%d, want lazy 128 KiB", cap(win.txBuf))
+	}
+	win.ensureSlotBufLocked(readAheadWindowSlots + 23)
+	win.releaseTxBufLocked()
+
+	// InstallBacking also clears txBufHighWaterCap.
+	win.InstallBacking(nil)
+	if win.txBufHighWaterCap != 0 {
+		t.Fatalf("InstallBacking did not clear txBufHighWaterCap: got %d", win.txBufHighWaterCap)
+	}
+	win.ensureSlotBufLocked(readAheadWindowSlots + 0)
+	if cap(win.txBuf) != 128<<10 {
+		t.Fatalf("after InstallBacking cap=%d, want lazy 128 KiB", cap(win.txBuf))
+	}
+	win.releaseTxBufLocked()
+	assertReadAheadSlotBufPoolInvariants(t)
+}
+
 func TestW21ReadAheadWindow_TxBufGrowthNoAliasOrDoublePut(t *testing.T) {
 	resetReadAheadSlotBufPoolForTest()
 	t.Cleanup(resetReadAheadSlotBufPoolForTest)
@@ -549,6 +731,30 @@ func BenchmarkW21ReadAheadWindowGrow(b *testing.B) {
 	})
 
 	b.Run("TxBufGrow", func(b *testing.B) {
+		b.ReportAllocs()
+		slots := [...]int{
+			readAheadWindowSlots + 0,
+			readAheadWindowSlots + 1,
+			readAheadWindowSlots + 2,
+			readAheadWindowSlots + 7,
+			readAheadWindowSlots + 15,
+			readAheadWindowSlots + 23,
+		}
+		var win ReadAheadWindow
+		for _, slotIdx := range slots {
+			win.ensureSlotBufLocked(slotIdx)
+		}
+		win.releaseTxBufLocked()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			for _, slotIdx := range slots {
+				win.ensureSlotBufLocked(slotIdx)
+			}
+			win.releaseTxBufLocked()
+		}
+	})
+
+	b.Run("TxBufGrowColdWindow", func(b *testing.B) {
 		b.ReportAllocs()
 		slots := [...]int{
 			readAheadWindowSlots + 0,

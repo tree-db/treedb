@@ -837,3 +837,58 @@ func TestReadUnsafeAppendBatchBounded_PrioritizesCallerPrefixOnDescendingOffsets
 		t.Fatalf("too many ReadAt calls (%d) on descending-offset bounded batch; expected caller-prefix prioritization", reads)
 	}
 }
+
+func TestReadUnsafeAppendBatchBounded_GroupedSuffixErrorBeyondBudgetIgnored(t *testing.T) {
+	dir := t.TempDir()
+	var nextRID uint64 = 1
+
+	// 1 KiB singleton + 1 grouped frame with two valid 512 KiB values; pass a
+	// 4th pointer with an invalid sub-index into the same frame. Under a 1 MiB
+	// budget, entries 0..1 (513 KiB) fit and entry 2 (512 KiB) exceeds 1 MiB,
+	// so the bounded reader must return [0..1] without failing on entry 3's
+	// invalid sub-index.
+	f, _, ptrs, vals, clean := createTestUnmappedFile(t, dir, 0, 18, true, func(w *Writer) ([]page.ValuePtr, [][]byte) {
+		var allPtrs []page.ValuePtr
+		var allVals [][]byte
+		small := bytes.Repeat([]byte("z"), 1024)
+		sp, err := w.Append(0, nil, nextRID, small)
+		if err != nil {
+			t.Fatalf("Append: %v", err)
+		}
+		nextRID++
+		allPtrs = append(allPtrs, sp)
+		allVals = append(allVals, small)
+
+		recs := []Record{
+			{RID: nextRID, Value: bytes.Repeat([]byte("a"), 512<<10)},
+			{RID: nextRID + 1, Value: bytes.Repeat([]byte("b"), 512<<10)},
+		}
+		nextRID += 2
+		gp, err := w.AppendFrame(0, nil, recs)
+		if err != nil {
+			t.Fatalf("AppendFrame: %v", err)
+		}
+		allPtrs = append(allPtrs, gp...)
+		allVals = append(allVals, recs[0].Value, recs[1].Value)
+		return allPtrs, allVals
+	})
+	defer clean()
+
+	badSuffix := ptrs[1]
+	badSuffix.Length = page.ValuePtrMarkGrouped(page.ValuePtrRecordLength(ptrs[1]), 5)
+	batch := []page.ValuePtr{ptrs[0], ptrs[1], ptrs[2], badSuffix}
+
+	set := &Set{Files: map[uint32]*File{f.ID: f}}
+	got, err := set.ReadUnsafeAppendBatchBounded(batch, nil, 1<<20)
+	if err != nil {
+		t.Fatalf("expected valid 2-entry prefix without failing on out-of-budget suffix sub-index, got err=%v", err)
+	}
+	if len(got) != 2 {
+		t.Fatalf("got %d entries, want 2", len(got))
+	}
+	for i := range got {
+		if !bytes.Equal(got[i], vals[i]) {
+			t.Fatalf("slot %d mismatch", i)
+		}
+	}
+}

@@ -3286,7 +3286,7 @@ func (s *Set) readUnsafeAppendBatchParallelPreadBounded(ptrs []page.ValuePtr, ds
 				if nextPtr.FileID != ptr.FileID || nextPtr.Offset != ptr.Offset || !page.ValuePtrIsGrouped(nextPtr) || page.ValuePtrRecordLength(nextPtr) != recLen {
 					break
 				}
-				if maxDecodedBytes > 0 && nextOrig != prevOrig+1 {
+				if maxDecodedBytes > 0 && nextOrig != prevOrig+1 && nextOrig != prevOrig-1 {
 					break
 				}
 				if nextOrig < minIdx {
@@ -3642,6 +3642,10 @@ func (s *Set) executeParallelPreadTasks(ptrs []page.ValuePtr, dst [][]byte, orde
 }
 
 func (f *File) readUnsafeAppendGroupedRecordBatchSinglePread(ptrs []page.ValuePtr, verifyCRC bool, dst [][]byte) (bool, error) {
+	return f.readUnsafeAppendGroupedRecordBatchSinglePreadBounded(ptrs, verifyCRC, dst, nil)
+}
+
+func (f *File) readUnsafeAppendGroupedRecordBatchSinglePreadBounded(ptrs []page.ValuePtr, verifyCRC bool, dst [][]byte, budget *groupedBatchBudget) (bool, error) {
 	if f == nil || f.readerAt() == nil || len(ptrs) < 2 {
 		return false, nil
 	}
@@ -3693,7 +3697,7 @@ func (f *File) readUnsafeAppendGroupedRecordBatchSinglePread(ptrs []page.ValuePt
 		return true, ErrCorrupt
 	}
 	f.mmapReadFallbackReadAt.Add(1)
-	return true, f.appendGroupedRecordBatchFromRecord(header, rec[HeaderSize:], ptrs, verifyCRC, dst)
+	return true, f.appendGroupedRecordBatchFromRecordBounded(header, rec[HeaderSize:], ptrs, verifyCRC, dst, budget)
 }
 
 func (s *Set) readUnsafeAppendBatchInOrderWithWindow(ptrs []page.ValuePtr, dst [][]byte, win *ReadAheadWindow) ([][]byte, error) {
@@ -3725,17 +3729,25 @@ func (s *Set) readUnsafeAppendBatchInOrderWithWindowBounded(ptrs []page.ValuePtr
 		}
 		runEnd := groupedRecordBatchRun(ptrs, i)
 		if runEnd-i > 1 {
+			var budget *groupedBatchBudget
+			if maxDecodedBytes > 0 {
+				budget = &groupedBatchBudget{
+					baseIdx:         i,
+					decodedBytes:    decodedBytes,
+					maxDecodedBytes: maxDecodedBytes,
+				}
+			}
 			handled := false
 			var groupErr error
 			if win == nil {
 				var ok bool
-				if ok, groupErr = f.readUnsafeAppendGroupedRecordBatchSinglePread(ptrs[i:runEnd], verifyCRC, dst[i:runEnd]); groupErr == nil && ok {
+				if ok, groupErr = f.readUnsafeAppendGroupedRecordBatchSinglePreadBounded(ptrs[i:runEnd], verifyCRC, dst[i:runEnd], budget); groupErr == nil && ok {
 					handled = true
 				}
 			}
 			if !handled && groupErr == nil {
 				var ok bool
-				if ok, groupErr = f.readUnsafeAppendGroupedRecordBatchWithWindow(ptrs[i:runEnd], verifyCRC, dst[i:runEnd], win); groupErr == nil && ok {
+				if ok, groupErr = f.readUnsafeAppendGroupedRecordBatchWithWindowBounded(ptrs[i:runEnd], verifyCRC, dst[i:runEnd], win, budget); groupErr == nil && ok {
 					handled = true
 				}
 			}
@@ -3743,14 +3755,15 @@ func (s *Set) readUnsafeAppendBatchInOrderWithWindowBounded(ptrs []page.ValuePtr
 				return nil, groupErr
 			}
 			if handled {
-				for j := i; j < runEnd; j++ {
-					if maxDecodedBytes > 0 && j >= 2 && (decodedBytes >= maxDecodedBytes || decodedBytes+len(dst[j]) > maxDecodedBytes) {
-						for k := j; k < len(dst); k++ {
+				if budget != nil {
+					decodedBytes = budget.decodedBytes
+					if budget.stopped {
+						stopIdx := i + budget.written
+						for k := stopIdx; k < len(dst); k++ {
 							dst[k] = nil
 						}
-						return dst[:j], nil
+						return dst[:stopIdx], nil
 					}
-					decodedBytes += len(dst[j])
 				}
 				i = runEnd
 				continue
@@ -5817,15 +5830,23 @@ func (m *Manager) ReadUnsafeAppendBatchBounded(ptrs []page.ValuePtr, dst [][]byt
 		}
 		runEnd := groupedRecordBatchRun(ptrs, i)
 		if runEnd-i > 1 {
+			var budget *groupedBatchBudget
+			if maxDecodedBytes > 0 {
+				budget = &groupedBatchBudget{
+					baseIdx:         i,
+					decodedBytes:    decodedBytes,
+					maxDecodedBytes: maxDecodedBytes,
+				}
+			}
 			handled := false
 			var groupErr error
-			if ok, err := f.readUnsafeAppendGroupedRecordBatchSinglePread(ptrs[i:runEnd], verifyCRC, dst[i:runEnd]); err != nil {
+			if ok, err := f.readUnsafeAppendGroupedRecordBatchSinglePreadBounded(ptrs[i:runEnd], verifyCRC, dst[i:runEnd], budget); err != nil {
 				groupErr = err
 			} else if ok {
 				handled = true
 			}
 			if !handled && groupErr == nil {
-				if ok, err := f.readUnsafeAppendGroupedRecordBatch(ptrs[i:runEnd], verifyCRC, dst[i:runEnd]); err != nil {
+				if ok, err := f.readUnsafeAppendGroupedRecordBatchBounded(ptrs[i:runEnd], verifyCRC, dst[i:runEnd], budget); err != nil {
 					groupErr = err
 				} else if ok {
 					handled = true
@@ -5835,14 +5856,15 @@ func (m *Manager) ReadUnsafeAppendBatchBounded(ptrs []page.ValuePtr, dst [][]byt
 				return nil, groupErr
 			}
 			if handled {
-				for j := i; j < runEnd; j++ {
-					if maxDecodedBytes > 0 && j >= 2 && (decodedBytes >= maxDecodedBytes || decodedBytes+len(dst[j]) > maxDecodedBytes) {
-						for k := j; k < len(dst); k++ {
+				if budget != nil {
+					decodedBytes = budget.decodedBytes
+					if budget.stopped {
+						stopIdx := i + budget.written
+						for k := stopIdx; k < len(dst); k++ {
 							dst[k] = nil
 						}
-						return dst[:j], nil
+						return dst[:stopIdx], nil
 					}
-					decodedBytes += len(dst[j])
 				}
 				i = runEnd
 				continue

@@ -33,11 +33,27 @@ func groupedRecordBatchRun(ptrs []page.ValuePtr, i int) int {
 	return j
 }
 
+type groupedBatchBudget struct {
+	baseIdx         int
+	decodedBytes    int
+	maxDecodedBytes int
+	written         int
+	stopped         bool
+}
+
 func (f *File) readUnsafeAppendGroupedRecordBatch(ptrs []page.ValuePtr, verifyCRC bool, dst [][]byte) (bool, error) {
-	return f.readUnsafeAppendGroupedRecordBatchWithWindow(ptrs, verifyCRC, dst, nil)
+	return f.readUnsafeAppendGroupedRecordBatchWithWindowBounded(ptrs, verifyCRC, dst, nil, nil)
+}
+
+func (f *File) readUnsafeAppendGroupedRecordBatchBounded(ptrs []page.ValuePtr, verifyCRC bool, dst [][]byte, budget *groupedBatchBudget) (bool, error) {
+	return f.readUnsafeAppendGroupedRecordBatchWithWindowBounded(ptrs, verifyCRC, dst, nil, budget)
 }
 
 func (f *File) readUnsafeAppendGroupedRecordBatchWithWindow(ptrs []page.ValuePtr, verifyCRC bool, dst [][]byte, win *ReadAheadWindow) (bool, error) {
+	return f.readUnsafeAppendGroupedRecordBatchWithWindowBounded(ptrs, verifyCRC, dst, win, nil)
+}
+
+func (f *File) readUnsafeAppendGroupedRecordBatchWithWindowBounded(ptrs []page.ValuePtr, verifyCRC bool, dst [][]byte, win *ReadAheadWindow, budget *groupedBatchBudget) (bool, error) {
 	if f == nil || f.readerAt() == nil {
 		return true, errors.New("valuelog: nil file")
 	}
@@ -62,7 +78,7 @@ func (f *File) readUnsafeAppendGroupedRecordBatchWithWindow(ptrs []page.ValuePtr
 	}
 	start := int64(first.Offset - valueLogRecordCRCPrefixBytes)
 	if !f.skipMmapForReopenedColdOffset(start) {
-		if ok, err := f.readViaMmapAppendGroupedRecordBatch(ptrs, verifyCRC, dst); ok {
+		if ok, err := f.readViaMmapAppendGroupedRecordBatchBounded(ptrs, verifyCRC, dst, budget); ok {
 			f.recordMmapReadHit(first.Offset)
 			return true, err
 		}
@@ -70,7 +86,7 @@ func (f *File) readUnsafeAppendGroupedRecordBatchWithWindow(ptrs []page.ValuePtr
 			data, _ := f.mmapData.Load().([]byte)
 			if data == nil || !deadMappingsCapExhausted(f.deadMappingsCount.Load(), len(data)) {
 				if f.remapToFileSize() {
-					if ok, err := f.readViaMmapAppendGroupedRecordBatch(ptrs, verifyCRC, dst); ok {
+					if ok, err := f.readViaMmapAppendGroupedRecordBatchBounded(ptrs, verifyCRC, dst, budget); ok {
 						f.recordMmapReadHit(first.Offset)
 						return true, err
 					}
@@ -83,10 +99,14 @@ func (f *File) readUnsafeAppendGroupedRecordBatchWithWindow(ptrs []page.ValuePtr
 		}
 	}
 	f.mmapReadFallbackReadAt.Add(1)
-	return true, f.readAtAppendGroupedRecordBatchWithWindow(ptrs, verifyCRC, dst, win)
+	return true, f.readAtAppendGroupedRecordBatchWithWindowBounded(ptrs, verifyCRC, dst, win, budget)
 }
 
 func (f *File) readViaMmapAppendGroupedRecordBatch(ptrs []page.ValuePtr, verifyCRC bool, dst [][]byte) (bool, error) {
+	return f.readViaMmapAppendGroupedRecordBatchBounded(ptrs, verifyCRC, dst, nil)
+}
+
+func (f *File) readViaMmapAppendGroupedRecordBatchBounded(ptrs []page.ValuePtr, verifyCRC bool, dst [][]byte, budget *groupedBatchBudget) (bool, error) {
 	data, _ := f.mmapData.Load().([]byte)
 	if data == nil {
 		f.mmapReadMissNoMapping.Add(1)
@@ -127,14 +147,18 @@ func (f *File) readViaMmapAppendGroupedRecordBatch(ptrs []page.ValuePtr, verifyC
 		}
 	}
 	payload := data[start+HeaderSize : end]
-	return true, f.appendGroupedRecordBatchFromRecord(header, payload, ptrs, verifyCRC, dst)
+	return true, f.appendGroupedRecordBatchFromRecordBounded(header, payload, ptrs, verifyCRC, dst, budget)
 }
 
 func (f *File) readAtAppendGroupedRecordBatch(ptrs []page.ValuePtr, verifyCRC bool, dst [][]byte) error {
-	return f.readAtAppendGroupedRecordBatchWithWindow(ptrs, verifyCRC, dst, nil)
+	return f.readAtAppendGroupedRecordBatchWithWindowBounded(ptrs, verifyCRC, dst, nil, nil)
 }
 
 func (f *File) readAtAppendGroupedRecordBatchWithWindow(ptrs []page.ValuePtr, verifyCRC bool, dst [][]byte, win *ReadAheadWindow) error {
+	return f.readAtAppendGroupedRecordBatchWithWindowBounded(ptrs, verifyCRC, dst, win, nil)
+}
+
+func (f *File) readAtAppendGroupedRecordBatchWithWindowBounded(ptrs []page.ValuePtr, verifyCRC bool, dst [][]byte, win *ReadAheadWindow, budget *groupedBatchBudget) error {
 	ptr := ptrs[0]
 	if ptr.Offset < valueLogRecordCRCPrefixBytes {
 		return ErrCorrupt
@@ -166,7 +190,7 @@ func (f *File) readAtAppendGroupedRecordBatchWithWindow(ptrs []page.ValuePtr, ve
 			return ErrCorrupt
 		}
 	}
-	if !verifyCRC && win != nil && int(valueLen) > readAheadWindowSlotBytes {
+	if !verifyCRC && win != nil && budget == nil && int(valueLen) > readAheadWindowSlotBytes {
 		if done, err := f.tryReadAtSparsePlainGroupedBatch(ra, win, start, valueLen, ptrs, dst); done {
 			return err
 		}
@@ -177,7 +201,7 @@ func (f *File) readAtAppendGroupedRecordBatchWithWindow(ptrs []page.ValuePtr, ve
 		putDecodeScratch(payloadScratch)
 		return err
 	}
-	err := f.appendGroupedRecordBatchFromRecord(header[:], payload, ptrs, verifyCRC, dst)
+	err := f.appendGroupedRecordBatchFromRecordBounded(header[:], payload, ptrs, verifyCRC, dst, budget)
 	putDecodeScratch(payloadScratch)
 	return err
 }
@@ -432,6 +456,10 @@ func parseGroupedFramePayloadAll(payload []byte) (FrameHeader, int, [MaxFrameK +
 }
 
 func (f *File) appendGroupedRecordBatchFromRecord(header []byte, payload []byte, ptrs []page.ValuePtr, verifyCRC bool, dst [][]byte) error {
+	return f.appendGroupedRecordBatchFromRecordBounded(header, payload, ptrs, verifyCRC, dst, nil)
+}
+
+func (f *File) appendGroupedRecordBatchFromRecordBounded(header []byte, payload []byte, ptrs []page.ValuePtr, verifyCRC bool, dst [][]byte, budget *groupedBatchBudget) error {
 	if len(header) < HeaderSize || len(ptrs) == 0 || len(dst) < len(ptrs) {
 		return ErrCorrupt
 	}
@@ -470,21 +498,24 @@ func (f *File) appendGroupedRecordBatchFromRecord(header []byte, payload []byte,
 	if limits.MaxRecordSize > 0 && int64(rawLen) > limits.MaxRecordSize {
 		return ErrRecordTooLarge
 	}
-	for _, ptr := range ptrs {
-		subIndex := int(page.ValuePtrSubIndex(ptr))
-		if subIndex < 0 || subIndex >= k {
-			return ErrCorrupt
-		}
-		valStart := offsets[subIndex]
-		valEnd := offsets[subIndex+1]
-		if valEnd < valStart || valEnd > rawLen {
-			return ErrCorrupt
+	bounded := budget != nil && budget.maxDecodedBytes > 0
+	if !bounded {
+		for _, ptr := range ptrs {
+			subIndex := int(page.ValuePtrSubIndex(ptr))
+			if subIndex < 0 || subIndex >= k {
+				return ErrCorrupt
+			}
+			valStart := offsets[subIndex]
+			valEnd := offsets[subIndex+1]
+			if valEnd < valStart || valEnd > rawLen {
+				return ErrCorrupt
+			}
 		}
 	}
 
 	start := int64(first.Offset - 4)
 	encoded := frame.Flags&frameFlagEncoded != 0
-	if encoded {
+	if encoded && !bounded {
 		if hit, cacheErr := f.groupedFrameCacheReadBatchAppend(start, verifyCRC, k, &offsets, rawLen, ptrs, dst); hit {
 			return cacheErr
 		}
@@ -512,14 +543,34 @@ func (f *File) appendGroupedRecordBatchFromRecord(header []byte, payload []byte,
 	}()
 
 	for i, ptr := range ptrs {
+		if bounded && budget.baseIdx+i >= 2 && budget.decodedBytes >= budget.maxDecodedBytes {
+			budget.written = i
+			budget.stopped = true
+			break
+		}
 		subIndex := int(page.ValuePtrSubIndex(ptr))
+		if subIndex < 0 || subIndex >= k {
+			return ErrCorrupt
+		}
 		valStart := offsets[subIndex]
 		valEnd := offsets[subIndex+1]
+		if valEnd < valStart || valEnd > rawLen {
+			return ErrCorrupt
+		}
 		out, err := f.appendGroupedBatchValue(dst[i][:0], raw[valStart:valEnd])
 		if err != nil {
 			return err
 		}
+		if bounded && budget.baseIdx+i >= 2 && budget.decodedBytes+len(out) > budget.maxDecodedBytes {
+			budget.written = i
+			budget.stopped = true
+			break
+		}
 		dst[i] = out
+		if bounded {
+			budget.decodedBytes += len(out)
+			budget.written = i + 1
+		}
 	}
 	if encoded && verifyCRC && f.groupedFrameCacheAllowsRaw(int(rawLen)) {
 		if f.groupedFrameCacheStoreWithRecordLen(start, verifyCRC, expectedLen, k, offsets, raw, true) {

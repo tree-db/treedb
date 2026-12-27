@@ -29,6 +29,16 @@ func (r *GranuleReader) CountUint32Code(g EncodedGranule, selection RowSelection
 	if selection.IsEmpty() {
 		return 0, nil
 	}
+	if g.Encoding == EncodingUint32PFOR {
+		codes, cardinality, err := r.decodeUint32PFORCodes(g)
+		if err != nil {
+			return 0, err
+		}
+		if code >= cardinality {
+			return 0, nil
+		}
+		return countUint32SliceCodeSelection(codes, cardinality, selection, code)
+	}
 	header, err := r.uint32CodesHeader(g)
 	if err != nil {
 		return 0, err
@@ -50,6 +60,17 @@ func (r *GranuleReader) CountUint32CodesIn(g EncodedGranule, selection RowSelect
 	}
 	if scratch == nil {
 		scratch = &Uint32CodeSelectionScratch{}
+	}
+	if g.Encoding == EncodingUint32PFOR {
+		decoded, cardinality, err := r.decodeUint32PFORCodes(g)
+		if err != nil {
+			return 0, err
+		}
+		bits, any := prepareUint32CodeSet(codes, cardinality, scratch)
+		if !any {
+			return 0, nil
+		}
+		return countUint32SliceCodeSetSelection(decoded, cardinality, selection, bits)
 	}
 	header, err := r.uint32CodesHeader(g)
 	if err != nil {
@@ -75,6 +96,16 @@ func (r *GranuleReader) SelectUint32Code(g EncodedGranule, selection RowSelectio
 	if scratch == nil {
 		scratch = &Uint32CodeSelectionScratch{}
 	}
+	if g.Encoding == EncodingUint32PFOR {
+		codes, cardinality, err := r.decodeUint32PFORCodes(g)
+		if err != nil {
+			return RowSelection{}, err
+		}
+		if code >= cardinality {
+			return NewEmptyRowSelection(g.Rows)
+		}
+		return selectUint32SliceCodeSelection(codes, cardinality, g.Rows, selection, code, scratch)
+	}
 	header, err := r.uint32CodesHeader(g)
 	if err != nil {
 		return RowSelection{}, err
@@ -98,6 +129,17 @@ func (r *GranuleReader) SelectUint32CodesIn(g EncodedGranule, selection RowSelec
 	if scratch == nil {
 		scratch = &Uint32CodeSelectionScratch{}
 	}
+	if g.Encoding == EncodingUint32PFOR {
+		decoded, cardinality, err := r.decodeUint32PFORCodes(g)
+		if err != nil {
+			return RowSelection{}, err
+		}
+		bits, any := prepareUint32CodeSet(codes, cardinality, scratch)
+		if !any {
+			return NewEmptyRowSelection(g.Rows)
+		}
+		return selectUint32SliceCodeSetSelection(decoded, cardinality, g.Rows, selection, bits, scratch)
+	}
 	header, err := r.uint32CodesHeader(g)
 	if err != nil {
 		return RowSelection{}, err
@@ -107,6 +149,10 @@ func (r *GranuleReader) SelectUint32CodesIn(g EncodedGranule, selection RowSelec
 		return NewEmptyRowSelection(g.Rows)
 	}
 	return selectUint32CodeSetSelection(header, g.Rows, selection, bits, scratch)
+}
+
+func isUint32CodeEncoding(enc Encoding) bool {
+	return enc == EncodingLowCardinalityUint32 || enc == EncodingUint32PFOR
 }
 
 func (r *GranuleReader) uint32CodesHeader(g EncodedGranule) (uint32CodesHeader, error) {
@@ -121,7 +167,7 @@ func (r *GranuleReader) uint32CodesHeader(g EncodedGranule) (uint32CodesHeader, 
 }
 
 func validateUint32CodeSelectionRows(g EncodedGranule, selection RowSelection) error {
-	if g.Encoding != EncodingLowCardinalityUint32 {
+	if !isUint32CodeEncoding(g.Encoding) {
 		return fmt.Errorf("typedcolumn: code predicate got encoding %d", g.Encoding)
 	}
 	if err := validateGranuleDecodeRows(g.Rows); err != nil {
@@ -578,4 +624,296 @@ func validateUint32CodeSelectedGranules(granules []EncodedGranule, selections []
 		}
 	}
 	return nil
+}
+
+func countUint32SliceCodeSelection(codes []uint32, cardinality uint32, selection RowSelection, code uint32) (int, error) {
+	countRange := func(start, end int) (int, error) {
+		count := 0
+		for row := start; row < end; row++ {
+			got := codes[row]
+			if got >= cardinality {
+				return 0, fmt.Errorf("typedcolumn: code %d outside cardinality %d", got, cardinality)
+			}
+			if got == code {
+				count++
+			}
+		}
+		return count, nil
+	}
+	switch selection.Kind() {
+	case RowSelectionEmpty:
+		return 0, nil
+	case RowSelectionAll:
+		return countRange(0, selection.Rows())
+	case RowSelectionRange:
+		start, end, _ := selection.SingleRange()
+		return countRange(start, end)
+	case RowSelectionRanges:
+		count := 0
+		for _, r := range selection.Ranges() {
+			n, err := countRange(r.Start, r.End)
+			if err != nil {
+				return 0, err
+			}
+			count += n
+		}
+		return count, nil
+	case RowSelectionBitmap:
+		count := 0
+		for wordIndex, word := range selection.BitmapWords() {
+			for word != 0 {
+				bit := bits.TrailingZeros64(word)
+				row := wordIndex*64 + bit
+				if row >= selection.Rows() {
+					break
+				}
+				got := codes[row]
+				if got >= cardinality {
+					return 0, fmt.Errorf("typedcolumn: code %d outside cardinality %d", got, cardinality)
+				}
+				if got == code {
+					count++
+				}
+				word &^= uint64(1) << uint(bit)
+			}
+		}
+		return count, nil
+	case RowSelectionSparse:
+		count := 0
+		for _, row := range selection.SparseRows() {
+			got := codes[row]
+			if got >= cardinality {
+				return 0, fmt.Errorf("typedcolumn: code %d outside cardinality %d", got, cardinality)
+			}
+			if got == code {
+				count++
+			}
+		}
+		return count, nil
+	default:
+		return 0, fmt.Errorf("typedcolumn: unsupported code row selection shape %s", selection.Shape().Kind)
+	}
+}
+
+func countUint32SliceCodeSetSelection(codes []uint32, cardinality uint32, selection RowSelection, codeBits []uint64) (int, error) {
+	countRange := func(start, end int) (int, error) {
+		count := 0
+		for row := start; row < end; row++ {
+			got := codes[row]
+			if got >= cardinality {
+				return 0, fmt.Errorf("typedcolumn: code %d outside cardinality %d", got, cardinality)
+			}
+			if uint32CodeSetContains(codeBits, got) {
+				count++
+			}
+		}
+		return count, nil
+	}
+	switch selection.Kind() {
+	case RowSelectionEmpty:
+		return 0, nil
+	case RowSelectionAll:
+		return countRange(0, selection.Rows())
+	case RowSelectionRange:
+		start, end, _ := selection.SingleRange()
+		return countRange(start, end)
+	case RowSelectionRanges:
+		count := 0
+		for _, r := range selection.Ranges() {
+			n, err := countRange(r.Start, r.End)
+			if err != nil {
+				return 0, err
+			}
+			count += n
+		}
+		return count, nil
+	case RowSelectionBitmap:
+		count := 0
+		for wordIndex, word := range selection.BitmapWords() {
+			for word != 0 {
+				bit := bits.TrailingZeros64(word)
+				row := wordIndex*64 + bit
+				if row >= selection.Rows() {
+					break
+				}
+				got := codes[row]
+				if got >= cardinality {
+					return 0, fmt.Errorf("typedcolumn: code %d outside cardinality %d", got, cardinality)
+				}
+				if uint32CodeSetContains(codeBits, got) {
+					count++
+				}
+				word &^= uint64(1) << uint(bit)
+			}
+		}
+		return count, nil
+	case RowSelectionSparse:
+		count := 0
+		for _, row := range selection.SparseRows() {
+			got := codes[row]
+			if got >= cardinality {
+				return 0, fmt.Errorf("typedcolumn: code %d outside cardinality %d", got, cardinality)
+			}
+			if uint32CodeSetContains(codeBits, got) {
+				count++
+			}
+		}
+		return count, nil
+	default:
+		return 0, fmt.Errorf("typedcolumn: unsupported code row selection shape %s", selection.Shape().Kind)
+	}
+}
+
+func selectUint32SliceCodeSelection(codes []uint32, cardinality uint32, rows int, selection RowSelection, code uint32, scratch *Uint32CodeSelectionScratch) (RowSelection, error) {
+	switch selection.Kind() {
+	case RowSelectionEmpty:
+		return NewEmptyRowSelection(rows)
+	case RowSelectionSparse:
+		scratch.Rows = scratch.Rows[:0]
+		for _, row := range selection.SparseRows() {
+			got := codes[row]
+			if got >= cardinality {
+				return RowSelection{}, fmt.Errorf("typedcolumn: code %d outside cardinality %d", got, cardinality)
+			}
+			if got == code {
+				scratch.Rows = append(scratch.Rows, row)
+			}
+		}
+		return uint32CodeRowsSelection(rows, scratch)
+	default:
+		words := rowSelectionBitmapWords(rows)
+		if cap(scratch.Bitmap) < words {
+			scratch.Bitmap = make([]uint64, words)
+		} else {
+			scratch.Bitmap = scratch.Bitmap[:words]
+			clear(scratch.Bitmap)
+		}
+		applyRange := func(start, end int) error {
+			for row := start; row < end; row++ {
+				got := codes[row]
+				if got >= cardinality {
+					return fmt.Errorf("typedcolumn: code %d outside cardinality %d", got, cardinality)
+				}
+				if got == code {
+					scratch.Bitmap[row/64] |= uint64(1) << uint(row%64)
+				}
+			}
+			return nil
+		}
+		switch selection.Kind() {
+		case RowSelectionAll:
+			if err := applyRange(0, rows); err != nil {
+				return RowSelection{}, err
+			}
+		case RowSelectionRange:
+			start, end, _ := selection.SingleRange()
+			if err := applyRange(start, end); err != nil {
+				return RowSelection{}, err
+			}
+		case RowSelectionRanges:
+			for _, r := range selection.Ranges() {
+				if err := applyRange(r.Start, r.End); err != nil {
+					return RowSelection{}, err
+				}
+			}
+		case RowSelectionBitmap:
+			for wordIndex, word := range selection.BitmapWords() {
+				for word != 0 {
+					bit := bits.TrailingZeros64(word)
+					row := wordIndex*64 + bit
+					if row >= rows {
+						break
+					}
+					got := codes[row]
+					if got >= cardinality {
+						return RowSelection{}, fmt.Errorf("typedcolumn: code %d outside cardinality %d", got, cardinality)
+					}
+					if got == code {
+						scratch.Bitmap[wordIndex] |= uint64(1) << uint(bit)
+					}
+					word &^= uint64(1) << uint(bit)
+				}
+			}
+		default:
+			return RowSelection{}, fmt.Errorf("typedcolumn: unsupported code row selection shape %s", selection.Shape().Kind)
+		}
+		return NewBitmapRowSelectionNoCopy(rows, scratch.Bitmap)
+	}
+}
+
+func selectUint32SliceCodeSetSelection(codes []uint32, cardinality uint32, rows int, selection RowSelection, codeBits []uint64, scratch *Uint32CodeSelectionScratch) (RowSelection, error) {
+	switch selection.Kind() {
+	case RowSelectionEmpty:
+		return NewEmptyRowSelection(rows)
+	case RowSelectionSparse:
+		scratch.Rows = scratch.Rows[:0]
+		for _, row := range selection.SparseRows() {
+			got := codes[row]
+			if got >= cardinality {
+				return RowSelection{}, fmt.Errorf("typedcolumn: code %d outside cardinality %d", got, cardinality)
+			}
+			if uint32CodeSetContains(codeBits, got) {
+				scratch.Rows = append(scratch.Rows, row)
+			}
+		}
+		return uint32CodeRowsSelection(rows, scratch)
+	default:
+		words := rowSelectionBitmapWords(rows)
+		if cap(scratch.Bitmap) < words {
+			scratch.Bitmap = make([]uint64, words)
+		} else {
+			scratch.Bitmap = scratch.Bitmap[:words]
+			clear(scratch.Bitmap)
+		}
+		applyRange := func(start, end int) error {
+			for row := start; row < end; row++ {
+				got := codes[row]
+				if got >= cardinality {
+					return fmt.Errorf("typedcolumn: code %d outside cardinality %d", got, cardinality)
+				}
+				if uint32CodeSetContains(codeBits, got) {
+					scratch.Bitmap[row/64] |= uint64(1) << uint(row%64)
+				}
+			}
+			return nil
+		}
+		switch selection.Kind() {
+		case RowSelectionAll:
+			if err := applyRange(0, rows); err != nil {
+				return RowSelection{}, err
+			}
+		case RowSelectionRange:
+			start, end, _ := selection.SingleRange()
+			if err := applyRange(start, end); err != nil {
+				return RowSelection{}, err
+			}
+		case RowSelectionRanges:
+			for _, r := range selection.Ranges() {
+				if err := applyRange(r.Start, r.End); err != nil {
+					return RowSelection{}, err
+				}
+			}
+		case RowSelectionBitmap:
+			for wordIndex, word := range selection.BitmapWords() {
+				for word != 0 {
+					bit := bits.TrailingZeros64(word)
+					row := wordIndex*64 + bit
+					if row >= rows {
+						break
+					}
+					got := codes[row]
+					if got >= cardinality {
+						return RowSelection{}, fmt.Errorf("typedcolumn: code %d outside cardinality %d", got, cardinality)
+					}
+					if uint32CodeSetContains(codeBits, got) {
+						scratch.Bitmap[wordIndex] |= uint64(1) << uint(bit)
+					}
+					word &^= uint64(1) << uint(bit)
+				}
+			}
+		default:
+			return RowSelection{}, fmt.Errorf("typedcolumn: unsupported code row selection shape %s", selection.Shape().Kind)
+		}
+		return NewBitmapRowSelectionNoCopy(rows, scratch.Bitmap)
+	}
 }

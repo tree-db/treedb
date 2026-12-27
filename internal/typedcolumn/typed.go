@@ -475,27 +475,56 @@ func (r *GranuleReader) DecodeUint32CodesInto(dst []uint32, g EncodedGranule) ([
 }
 
 func (r *GranuleReader) CountUint32Codes(g EncodedGranule, counts []int) ([]int, error) {
-	if g.Encoding != EncodingLowCardinalityUint32 {
+	switch g.Encoding {
+	case EncodingLowCardinalityUint32:
+		raw, err := r.decompressPayload(g)
+		if err != nil {
+			return nil, err
+		}
+		header, err := parseUint32CodesHeader(raw, g.Rows)
+		if err != nil {
+			return nil, err
+		}
+		out := ensureIntLen(counts, int(header.cardinality))
+		clear(out)
+		for i := 0; i < g.Rows; i++ {
+			code := readUint32Code(header.data, header.width, i)
+			if code >= header.cardinality {
+				return nil, fmt.Errorf("typedcolumn: code %d outside cardinality %d", code, header.cardinality)
+			}
+			out[code]++
+		}
+		return out, nil
+	case EncodingUint32PFOR:
+		codes, cardinality, err := r.decodeUint32PFORCodes(g)
+		if err != nil {
+			return nil, err
+		}
+		out := ensureIntLen(counts, int(cardinality))
+		clear(out)
+		for _, code := range codes {
+			if code >= cardinality {
+				return nil, fmt.Errorf("typedcolumn: code %d outside cardinality %d", code, cardinality)
+			}
+			out[code]++
+		}
+		return out, nil
+	default:
 		return nil, fmt.Errorf("typedcolumn: code count got encoding %d", g.Encoding)
 	}
+}
+
+func (r *GranuleReader) decodeUint32PFORCodes(g EncodedGranule) ([]uint32, uint32, error) {
 	raw, err := r.decompressPayload(g)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
-	header, err := parseUint32CodesHeader(raw, g.Rows)
+	codes, cardinality, err := DecodeUint32PFORInto(r.codes[:0], raw, g.Rows)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
-	out := ensureIntLen(counts, int(header.cardinality))
-	clear(out)
-	for i := 0; i < g.Rows; i++ {
-		code := readUint32Code(header.data, header.width, i)
-		if code >= header.cardinality {
-			return nil, fmt.Errorf("typedcolumn: code %d outside cardinality %d", code, header.cardinality)
-		}
-		out[code]++
-	}
-	return out, nil
+	r.codes = codes
+	return codes, cardinality, nil
 }
 
 func encodeBoolPayload(dst []byte, values []bool) []byte {

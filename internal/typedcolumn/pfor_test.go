@@ -687,16 +687,25 @@ func TestUint32PFORColumnPartRoundTrip(t *testing.T) {
 		t.Fatal("expected DecodeUint32CodesInto error on code >= header cardinality")
 	}
 
-	// Verify point_decode stays fail-closed for EncodingUint32PFOR.
-	if _, err := gr.DecodeInt64At(g, 0); err == nil {
-		t.Fatal("expected DecodeInt64At to reject EncodingUint32PFOR fail-closed")
+	// Verify DecodeInt64At parity for EncodingUint32PFOR and fail-closed on corrupt payload.
+	for row, want := range []int64{1, 2, 3} {
+		got, err := gr.DecodeInt64At(g, row)
+		if err != nil {
+			t.Fatalf("DecodeInt64At(row=%d): %v", row, err)
+		}
+		if got != want {
+			t.Fatalf("DecodeInt64At(row=%d)=%d want %d", row, got, want)
+		}
+	}
+	if _, err := gr.DecodeInt64At(corrupt, 0); err == nil {
+		t.Fatal("expected DecodeInt64At error on corrupt PFOR payload")
 	}
 }
 
 func TestUint32PFORAggregateRejectsMisinterpretation(t *testing.T) {
 	// Six copies of code 1 with cardinality 64: if misparsed as legacy
 	// EncodingLowCardinalityUint32, the 5-byte PFOR header + 1-byte packed body
-	// silently decodes as [0, 0, 0, 1, 1, 63].
+	// silently decodes as [0, 0, 0, 1, 1, 63] (distinct=3, wrong counts).
 	codes := []uint32{1, 1, 1, 1, 1, 1}
 	gb := NewGranuleBuilder(Config{Encoding: EncodingUint32PFOR, Compression: CompressionNone})
 	g, err := gb.BuildUint32Codes(codes, 64)
@@ -704,17 +713,30 @@ func TestUint32PFORAggregateRejectsMisinterpretation(t *testing.T) {
 		t.Fatalf("BuildUint32Codes: %v", err)
 	}
 	var arena AggregateArena
-	if _, err := arena.GroupedCountCodes([]EncodedGranule{g}, 64); err == nil {
-		t.Fatal("expected GroupedCountCodes(card=64) to reject EncodingUint32PFOR")
-	}
-	if _, err := arena.GroupedCountCodes([]EncodedGranule{g}, 0); err == nil {
-		t.Fatal("expected GroupedCountCodes(card=0) to reject EncodingUint32PFOR")
-	}
-	if _, err := arena.ExactDistinctCodes([]EncodedGranule{g}, 64); err == nil {
-		t.Fatal("expected ExactDistinctCodes(card=64) to reject EncodingUint32PFOR")
-	}
-	if _, err := arena.ExactDistinctCodes([]EncodedGranule{g}, 0); err == nil {
-		t.Fatal("expected ExactDistinctCodes(card=0) to reject EncodingUint32PFOR")
+	for _, card := range []uint32{64, 0} {
+		counts, err := arena.GroupedCountCodes([]EncodedGranule{g}, card)
+		if err != nil {
+			t.Fatalf("GroupedCountCodes(card=%d): %v", card, err)
+		}
+		if len(counts) != 64 {
+			t.Fatalf("GroupedCountCodes(card=%d) len=%d want 64", card, len(counts))
+		}
+		for code, got := range counts {
+			want := uint64(0)
+			if code == 1 {
+				want = 6
+			}
+			if got != want {
+				t.Fatalf("GroupedCountCodes(card=%d) counts[%d]=%d want %d", card, code, got, want)
+			}
+		}
+		distinct, err := arena.ExactDistinctCodes([]EncodedGranule{g}, card)
+		if err != nil {
+			t.Fatalf("ExactDistinctCodes(card=%d): %v", card, err)
+		}
+		if distinct != 1 {
+			t.Fatalf("ExactDistinctCodes(card=%d)=%d want 1", card, distinct)
+		}
 	}
 }
 

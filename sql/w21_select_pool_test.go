@@ -77,7 +77,7 @@ func TestW21_3_RawDocArenaPoolLockedReadAliasingAndBudget(t *testing.T) {
 	}
 	// Release locks on tx1 so tx2 can lock and mutate the same rows while
 	// reusing the pooled rawDocArena backing buffer.
-	if err := tx1.Commit(); err != nil {
+	if err := tx1.Commit(ctx); err != nil {
 		t.Fatalf("tx1 Commit: %v", err)
 	}
 
@@ -137,7 +137,7 @@ func TestW21_3_RawDocArenaPoolLockedReadAliasingAndBudget(t *testing.T) {
 	if rel2b != nil {
 		rel2b()
 	}
-	if err := tx2.Commit(); err != nil {
+	if err := tx2.Commit(ctx); err != nil {
 		t.Fatalf("tx2 Commit: %v", err)
 	}
 

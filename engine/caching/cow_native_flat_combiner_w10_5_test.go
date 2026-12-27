@@ -677,9 +677,21 @@ func TestW10_5_NativeFlatCombinerDualFenceABvsBADeadlockFreedom(t *testing.T) {
 	)
 	var (
 		wg     sync.WaitGroup
+		ready  atomic.Int32
 		errCh  = make(chan error, workers)
 		doneCh = make(chan struct{})
 	)
+	// Hold writerMu briefly until the initial mixed A+B workers queue together in
+	// db.cowCombiner (matching TestW10_5_NativeFlatCombinerPreLSNPressureFallbackAndZeroLeak),
+	// ensuring deterministic wave coalescing even on low-core/GOMAXPROCS=1 runners,
+	// then run all remaining concurrent A+B vs B+A iterations unthrottled.
+	cache.cow.writerMu.Lock()
+	writerLocked := true
+	defer func() {
+		if writerLocked {
+			cache.cow.writerMu.Unlock()
+		}
+	}()
 	// Half of the workers carry fenceA, half carry fenceB; waves gather A+B and B+A
 	// arrival orderings concurrently and must always acquire fences in ascending uintptr order.
 	for w := 0; w < workers; w++ {
@@ -694,6 +706,9 @@ func TestW10_5_NativeFlatCombinerDualFenceABvsBADeadlockFreedom(t *testing.T) {
 				}
 				tx, err := backend.BeginNativeConditionalTxn()
 				if err != nil {
+					if iter == 0 {
+						ready.Add(1)
+					}
 					errCh <- err
 					return
 				}
@@ -718,6 +733,9 @@ func TestW10_5_NativeFlatCombinerDualFenceABvsBADeadlockFreedom(t *testing.T) {
 						bumped.Add(1)
 					}
 				}
+				if iter == 0 {
+					ready.Add(1)
+				}
 				res, err := tx.CommitNative(pub, w10_5_NativeIntent(t, backend, key), false)
 				_ = tx.Close()
 				if err != nil || !res.LogicalInstalled {
@@ -735,6 +753,16 @@ func TestW10_5_NativeFlatCombinerDualFenceABvsBADeadlockFreedom(t *testing.T) {
 			}
 		}(w)
 	}
+	queueDeadline := time.Now().Add(5 * time.Second)
+	for ready.Load() < workers || cache.cowCombiner.queued.Load() < workers-1 {
+		if len(errCh) > 0 || time.Now().After(queueDeadline) {
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+	writerLocked = false
+	cache.cow.writerMu.Unlock()
+
 	go func() {
 		wg.Wait()
 		close(doneCh)

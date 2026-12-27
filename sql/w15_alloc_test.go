@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	treedb "treedb.dev"
 	"treedb.dev/collections"
@@ -487,16 +488,30 @@ func TestW15_SelectInTx_StagedRowReuseAndParity(t *testing.T) {
 	}
 
 	// 5. Verify RC refresh + refill path: tx1 locks row 1, tx2 runs
-	// SELECT id FROM w15_sel WHERE grp = 0 LIMIT 3 FOR UPDATE while tx1 commits
-	// an update moving row 1 out of grp=0.
+	// SELECT id FROM w15_sel WHERE grp = 0 LIMIT 3 FOR UPDATE, synchronizes
+	// deterministically after its initial scan stages candidates, and then tx1
+	// commits an update moving row 1 out of grp=0.
 	tx1, err := sqlDB.BeginTx(ctx, &stdsql.TxOptions{Isolation: stdsql.LevelReadCommitted})
 	if err != nil {
 		t.Fatal(err)
 	}
+	tx1Closed := false
+	defer func() {
+		if !tx1Closed {
+			_ = tx1.Rollback()
+		}
+	}()
 	if _, err := tx1.ExecContext(ctx, `UPDATE w15_sel SET grp = 99 WHERE id = 1`); err != nil {
-		_ = tx1.Rollback()
 		t.Fatal(err)
 	}
+
+	initialScanDone := make(chan struct{})
+	var hookOnce sync.Once
+	hookFn := func() {
+		hookOnce.Do(func() { close(initialScanDone) })
+	}
+	testBeforeSelectForUpdateRCLock.Store(&hookFn)
+	defer testBeforeSelectForUpdateRCLock.Store(nil)
 
 	tx2Done := make(chan []int64, 1)
 	tx2Err := make(chan error, 1)
@@ -527,22 +542,28 @@ func TestW15_SelectInTx_StagedRowReuseAndParity(t *testing.T) {
 		tx2Done <- out
 	}()
 
+	select {
+	case <-initialScanDone:
+	case err := <-tx2Err:
+		t.Fatalf("tx2 failed before entering RC lock acquisition: %v", err)
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for tx2 to enter RC lock acquisition")
+	}
+
 	// Commit tx1 so tx2 sees row 1 moved out of grp=0 and must refill past initial stopAfter.
 	if err := tx1.Commit(); err != nil {
 		t.Fatal(err)
 	}
+	tx1Closed = true
 	select {
 	case err := <-tx2Err:
 		t.Fatalf("tx2 RC refresh+refill failed: %v", err)
 	case got := <-tx2Done:
-		if len(got) != 3 {
-			t.Fatalf("tx2 RC refresh+refill got %v, want 3 rows", got)
+		if fmt.Sprint(got) != "[4 7 10]" {
+			t.Fatalf("tx2 RC refresh+refill got %v, want [4 7 10]", got)
 		}
-		for _, id := range got {
-			if id == 1 {
-				t.Fatalf("tx2 RC refresh+refill included stale row id=1: %v", got)
-			}
-		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for tx2 RC refresh+refill")
 	}
 
 	// 6. Verify QueryResult.Rows returned from consecutive queries are independent.

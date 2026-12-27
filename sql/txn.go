@@ -7550,6 +7550,8 @@ type selectStagedRow struct {
 	hasRawDoc bool
 }
 
+var testBeforeSelectForUpdateRCLock atomic.Pointer[func()]
+
 const selectStagedRowPoolMaxCap = 4096
 
 var selectStagedRowPool = sync.Pool{
@@ -9220,6 +9222,9 @@ func executeSelectInTxCoreWithMeta(
 				return nil
 			}
 
+			if hook := testBeforeSelectForUpdateRCLock.Load(); hook != nil && *hook != nil {
+				(*hook)()
+			}
 			if err := lockBatch(staged); err != nil {
 				return nil, nil, err
 			}

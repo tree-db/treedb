@@ -869,6 +869,7 @@ type sqlConn struct {
 	stagedTemplateJSONSlab      []byte
 	stagedTemplateJSONChunks    [][]byte
 	stagedTemplateJSONOversized bool
+	stagedTemplateJSONTooLarge  bool
 	savepoints                  []sqlSavepoint
 	txDDLOps                    []txDDLOp
 	txTempTables                map[string]bool
@@ -1259,6 +1260,7 @@ func (c *sqlConn) Close() error {
 	c.stagedTemplateJSONSlab = nil
 	c.stagedTemplateJSONChunks = nil
 	c.stagedTemplateJSONOversized = false
+	c.stagedTemplateJSONTooLarge = false
 	c.txManagedByDriver = false
 	c.releaseAllAdvisoryLocks(true)
 	if err := c.dropTempTables(context.Background()); err != nil && abortErr == nil {

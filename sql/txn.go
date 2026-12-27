@@ -1280,6 +1280,7 @@ func (c *sqlConn) clearActiveTxState(tx *collections.Transaction) {
 			c.stagedTemplateJSONSlab = nil
 			c.stagedTemplateJSONChunks = nil
 			c.stagedTemplateJSONOversized = false
+			c.stagedTemplateJSONTooLarge = false
 		} else {
 			c.resetStagedTemplateJSON()
 		}
@@ -1694,6 +1695,49 @@ func (p *stagedTemplateJSONChunkPool) putAll(chunks [][]byte) {
 	}
 }
 
+const (
+	stagedTemplateJSONMapPoolMaxEntries = 8192
+	stagedTemplateJSONMapPoolMaxMaps    = 16
+)
+
+// stagedTemplateJSONMapStrongPool caches cleared inner stagedTemplateJSON
+// maps (64 < peak len <= 8192) across transactions and GC cycles. Up to 16
+// maps are retained in a strong freelist protected by a leaf mutex; overflow
+// is dropped to GC.
+type stagedTemplateJSONMapStrongPool struct {
+	mu   sync.Mutex
+	free []map[string][]byte
+}
+
+var globalStagedTemplateJSONMapPool stagedTemplateJSONMapStrongPool
+
+func (p *stagedTemplateJSONMapStrongPool) get() map[string][]byte {
+	p.mu.Lock()
+	if n := len(p.free); n > 0 {
+		m := p.free[n-1]
+		p.free[n-1] = nil
+		p.free = p.free[:n-1]
+		p.mu.Unlock()
+		return m
+	}
+	p.mu.Unlock()
+	return nil
+}
+
+func (p *stagedTemplateJSONMapStrongPool) put(m map[string][]byte) {
+	if m == nil {
+		return
+	}
+	if len(m) != 0 {
+		clear(m)
+	}
+	p.mu.Lock()
+	if len(p.free) < stagedTemplateJSONMapPoolMaxMaps {
+		p.free = append(p.free, m)
+	}
+	p.mu.Unlock()
+}
+
 type stagedTemplateJSONSlab struct {
 	singleOnly bool
 	chunkCap   int
@@ -1778,45 +1822,87 @@ const (
 // resetStagedTemplateJSON clears active transaction staged JSON state and
 // retains the outer map, bounded inner maps (peak len <= 64), and small byte
 // slab (cap <= 16 KiB) on sqlConn for zero-alloc reuse across subsequent
-// transactions. If peak map growth exceeded the retention bounds during the
-// transaction, the maps are dropped instead of retained.
+// noteStagedTemplateJSONLen updates oversized / too-large pool-eligibility flags
+// after direct stagedSlab.set / setStagedTemplateJSON mutations on c.stagedTemplateJSON.
+func (c *sqlConn) noteStagedTemplateJSONLen(table string, hint int) {
+	if c == nil {
+		return
+	}
+	if len(c.stagedTemplateJSON) > connStagedJSONMaxRetainedTables || hint > connStagedJSONMaxRetainedTableLen {
+		c.stagedTemplateJSONOversized = true
+	}
+	if hint > stagedTemplateJSONMapPoolMaxEntries {
+		c.stagedTemplateJSONTooLarge = true
+	}
+	if tbl := c.stagedTemplateJSON[table]; tbl != nil {
+		if len(tbl) > connStagedJSONMaxRetainedTableLen {
+			c.stagedTemplateJSONOversized = true
+		}
+		if len(tbl) > stagedTemplateJSONMapPoolMaxEntries {
+			c.stagedTemplateJSONTooLarge = true
+		}
+	}
+}
+
+// transactions. Oversized inner maps (64 < len <= 8192, never peaked > 8192)
+// are cleared and returned to globalStagedTemplateJSONMapPool strictly before
+// pooled 64 KiB byte chunks are recycled.
 func (c *sqlConn) resetStagedTemplateJSON() {
 	if c == nil {
 		return
 	}
 	m := c.stagedTemplateJSON
+	chunks := c.stagedTemplateJSONChunks
 	oversized := c.stagedTemplateJSONOversized
+	tooLarge := c.stagedTemplateJSONTooLarge
 	c.stagedTemplateJSON = nil
+	c.stagedTemplateJSONChunks = nil
 	c.stagedTemplateJSONOversized = false
+	c.stagedTemplateJSONTooLarge = false
 	if cap(c.stagedTemplateJSONSlab) > connStagedJSONMaxSlabCap {
 		c.stagedTemplateJSONSlab = nil
 	} else if len(c.stagedTemplateJSONSlab) > 0 {
 		c.stagedTemplateJSONSlab = c.stagedTemplateJSONSlab[:0]
 	}
-	if len(c.stagedTemplateJSONChunks) > 0 {
-		globalStagedTemplateJSONChunkPool.putAll(c.stagedTemplateJSONChunks)
-		clear(c.stagedTemplateJSONChunks)
-	}
-	c.stagedTemplateJSONChunks = nil
-	if oversized {
+	// Clear and recycle eligible inner maps strictly BEFORE returning pooled
+	// 64 KiB byte chunks to globalStagedTemplateJSONChunkPool so no retained
+	// or pooled map can ever hold dangling string/slice references into
+	// recycled chunk memory.
+	if oversized || (m != nil && len(m) > connStagedJSONMaxRetainedTables) {
 		c.stagedTemplateJSONReuse = nil
-		return
-	}
-	if m == nil {
-		return
-	}
-	if len(m) > connStagedJSONMaxRetainedTables {
-		c.stagedTemplateJSONReuse = nil
-		return
-	}
-	for tbl, inner := range m {
-		if inner == nil || len(inner) > connStagedJSONMaxRetainedTableLen {
-			delete(m, tbl)
-			continue
+		for _, inner := range m {
+			if inner == nil {
+				continue
+			}
+			n := len(inner)
+			if !tooLarge && n > connStagedJSONMaxRetainedTableLen && n <= stagedTemplateJSONMapPoolMaxEntries {
+				clear(inner)
+				globalStagedTemplateJSONMapPool.put(inner)
+			}
 		}
-		clear(inner)
+	} else if m != nil {
+		for tbl, inner := range m {
+			if inner == nil {
+				delete(m, tbl)
+				continue
+			}
+			n := len(inner)
+			if n > connStagedJSONMaxRetainedTableLen {
+				delete(m, tbl)
+				if !tooLarge && n <= stagedTemplateJSONMapPoolMaxEntries {
+					clear(inner)
+					globalStagedTemplateJSONMapPool.put(inner)
+				}
+				continue
+			}
+			clear(inner)
+		}
+		c.stagedTemplateJSONReuse = m
 	}
-	c.stagedTemplateJSONReuse = m
+	if len(chunks) > 0 {
+		globalStagedTemplateJSONChunkPool.putAll(chunks)
+		clear(chunks)
+	}
 }
 
 func (c *sqlConn) allocStagedTemplateJSONBytes(n int) []byte {
@@ -1882,6 +1968,9 @@ func (c *sqlConn) setStagedTemplateJSON(table string, id, rawJSON []byte) {
 	}
 	if len(c.stagedTemplateJSON) > connStagedJSONMaxRetainedTables || len(tbl) > connStagedJSONMaxRetainedTableLen {
 		c.stagedTemplateJSONOversized = true
+		if len(tbl) > stagedTemplateJSONMapPoolMaxEntries {
+			c.stagedTemplateJSONTooLarge = true
+		}
 	}
 }
 
@@ -1908,6 +1997,9 @@ func (c *sqlConn) setStagedTemplateJSONBatch(table string, ids, rawJSONs [][]byt
 	}
 	c.stagedTemplateJSONOversized = true
 	setStagedTemplateJSONBatchPooled(&c.stagedTemplateJSON, table, ids, rawJSONs, &c.stagedTemplateJSONChunks)
+	if n > stagedTemplateJSONMapPoolMaxEntries || len(c.stagedTemplateJSON[table]) > stagedTemplateJSONMapPoolMaxEntries {
+		c.stagedTemplateJSONTooLarge = true
+	}
 }
 
 func setStagedTemplateJSON(m *map[string]map[string][]byte, table string, id, rawJSON []byte) {
@@ -1949,7 +2041,12 @@ func setStagedTemplateJSONBatchPooled(m *map[string]map[string][]byte, table str
 	}
 	tbl := (*m)[table]
 	if tbl == nil {
-		tbl = make(map[string][]byte, n)
+		if chunks != nil && n > connStagedJSONMaxRetainedTableLen && n <= stagedTemplateJSONMapPoolMaxEntries {
+			tbl = globalStagedTemplateJSONMapPool.get()
+		}
+		if tbl == nil {
+			tbl = make(map[string][]byte, n)
+		}
 		(*m)[table] = tbl
 	}
 	var (
@@ -3068,6 +3165,7 @@ func (c *sqlConn) execInsertReturningInTx(
 				}
 				if format == collections.DocumentFormatTemplateV1 && len(rawJSONs) > i {
 					stagedSlab.set(&c.stagedTemplateJSON, effectiveStmt.Table, ids[i], rawJSONs[i], len(ids))
+					c.noteStagedTemplateJSONLen(effectiveStmt.Table, len(ids))
 				}
 			}
 			if len(meta.Options.RowSchema.ForeignKeys) > 0 {
@@ -3160,6 +3258,7 @@ func (c *sqlConn) execInsertReturningInTx(
 		}
 		if format == collections.DocumentFormatTemplateV1 && len(rawJSONs) > i {
 			docStagedSlab.set(&c.stagedTemplateJSON, effectiveStmt.Table, ids[i], rawJSONs[i], len(ids))
+			c.noteStagedTemplateJSONLen(effectiveStmt.Table, len(ids))
 		}
 	}
 	return rows, nil
@@ -3493,6 +3592,7 @@ func (c *sqlConn) execUpdateReturningInTx(
 					if format == collections.DocumentFormatTemplateV1 {
 						if len(pu.newRawJSON) > 0 {
 							stagedSlab.set(&c.stagedTemplateJSON, stmt.Table, pu.newID, pu.newRawJSON, len(pending))
+							c.noteStagedTemplateJSONLen(stmt.Table, len(pending))
 						} else {
 							deleteStagedTemplateJSON(c.stagedTemplateJSON, stmt.Table, pu.newID)
 						}
@@ -3505,6 +3605,7 @@ func (c *sqlConn) execUpdateReturningInTx(
 					if format == collections.DocumentFormatTemplateV1 {
 						if len(pu.newRawJSON) > 0 {
 							stagedSlab.set(&c.stagedTemplateJSON, stmt.Table, pu.id, pu.newRawJSON, len(pending))
+							c.noteStagedTemplateJSONLen(stmt.Table, len(pending))
 						} else {
 							deleteStagedTemplateJSON(c.stagedTemplateJSON, stmt.Table, pu.id)
 						}
@@ -5123,6 +5224,9 @@ func execUpdateInTx(
 					if matched && changed && format == collections.DocumentFormatTemplateV1 {
 						if len(newRawJSON) > 0 {
 							setStagedTemplateJSON(stagedTemplateJSON, stmt.Table, pointID, newRawJSON)
+							if conn != nil && stagedTemplateJSON == &conn.stagedTemplateJSON {
+								conn.noteStagedTemplateJSONLen(stmt.Table, 1)
+							}
 						} else {
 							deleteStagedTemplateJSON(*stagedTemplateJSON, stmt.Table, pointID)
 						}
@@ -5442,6 +5546,9 @@ func execUpdateInTx(
 						}
 						if len(pu.newRawJSON) > 0 {
 							stagedSlab.set(stagedTemplateJSON, stmt.Table, pu.id, pu.newRawJSON, len(pending))
+							if conn != nil && stagedTemplateJSON == &conn.stagedTemplateJSON {
+								conn.noteStagedTemplateJSONLen(stmt.Table, len(pending))
+							}
 						} else {
 							deleteStagedTemplateJSON(*stagedTemplateJSON, stmt.Table, pu.id)
 						}
@@ -5459,6 +5566,9 @@ func execUpdateInTx(
 						if format == collections.DocumentFormatTemplateV1 {
 							if len(pu.newRawJSON) > 0 {
 								stagedSlab.set(stagedTemplateJSON, stmt.Table, pu.newID, pu.newRawJSON, len(pending))
+								if conn != nil && stagedTemplateJSON == &conn.stagedTemplateJSON {
+									conn.noteStagedTemplateJSONLen(stmt.Table, len(pending))
+								}
 							} else {
 								deleteStagedTemplateJSON(*stagedTemplateJSON, stmt.Table, pu.newID)
 							}
@@ -5471,6 +5581,9 @@ func execUpdateInTx(
 						if format == collections.DocumentFormatTemplateV1 {
 							if len(pu.newRawJSON) > 0 {
 								stagedSlab.set(stagedTemplateJSON, stmt.Table, pu.id, pu.newRawJSON, len(pending))
+								if conn != nil && stagedTemplateJSON == &conn.stagedTemplateJSON {
+									conn.noteStagedTemplateJSONLen(stmt.Table, len(pending))
+								}
 							} else {
 								deleteStagedTemplateJSON(*stagedTemplateJSON, stmt.Table, pu.id)
 							}

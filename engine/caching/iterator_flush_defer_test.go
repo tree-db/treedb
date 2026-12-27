@@ -2,9 +2,13 @@ package caching
 
 import (
 	"fmt"
+	"path/filepath"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	backenddb "treedb.dev/engine/db"
+	"treedb.dev/internal/transactionowner"
 )
 
 type deferredCleanupTestBackend struct {
@@ -131,5 +135,209 @@ func TestAutoCheckpointLoop_DefersCommandWALCleanupWhileForegroundIteratorActive
 	}
 	if got := backend.cleanupCalls.Load(); got == 0 {
 		t.Fatal("expected deferred command-WAL cleanup to run after foreground iterator closed")
+	}
+}
+
+func TestAutoCheckpointLoop_DefersCommandWALCleanupOnSizeModeWriteNotification(t *testing.T) {
+	backend := &deferredCleanupTestBackend{MockBackend: NewMockBackend()}
+	db, err := Open(t.TempDir(), backend, Options{
+		AllowUnsafe:        true,
+		ExternalCommandWAL: true,
+	})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() {
+		if err := db.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+	}()
+
+	var currentWALBytes atomic.Int64
+	currentWALBytes.Store(4 << 20)
+	db.SetAutoCheckpointWALBytesHooks(func() int64 { return currentWALBytes.Load() }, nil)
+	db.StartAutoCheckpoint(0, 64<<20, 10*time.Second)
+
+	// Hold an active foreground iterator lease.
+	it, err := db.Iterator(nil, nil)
+	if err != nil {
+		t.Fatalf("Iterator: %v", err)
+	}
+
+	// Mark pending command-WAL cleanup and trigger below-threshold size-mode
+	// write notifications while the iterator is open.
+	db.requestCommandWALCleanup()
+	db.noteAutoCheckpointWALGrowth(4 << 20)
+	currentWALBytes.Store(8 << 20)
+	db.noteAutoCheckpointWALGrowth(8 << 20)
+
+	time.Sleep(80 * time.Millisecond)
+	if got := backend.cleanupCalls.Load(); got != 0 {
+		_ = it.Close()
+		t.Fatalf("size-mode write notification ran command-WAL cleanup %d time(s) while iterator was active", got)
+	}
+	if !db.commandWALCleanupPending.Load() {
+		_ = it.Close()
+		t.Fatal("expected commandWALCleanupPending to remain latched while deferred")
+	}
+
+	// Zero-byte path in maybeAutoCheckpoint must also defer without consuming
+	// the pending bit while an iterator is active.
+	currentWALBytes.Store(0)
+	if deferred := db.maybeAutoCheckpoint(64<<20, autoCheckpointModeSize); !deferred {
+		_ = it.Close()
+		t.Fatal("expected zero-byte maybeAutoCheckpoint path to report cleanupDeferred=true")
+	}
+	if got := backend.cleanupCalls.Load(); got != 0 || !db.commandWALCleanupPending.Load() {
+		_ = it.Close()
+		t.Fatalf("zero-byte path ran cleanup or cleared pending bit while iterator active: calls=%d pending=%v",
+			got, db.commandWALCleanupPending.Load())
+	}
+
+	if err := it.Close(); err != nil {
+		t.Fatalf("it.Close: %v", err)
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if backend.cleanupCalls.Load() > 0 && !db.commandWALCleanupPending.Load() {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if got := backend.cleanupCalls.Load(); got == 0 {
+		t.Fatal("expected deferred command-WAL cleanup retry to run after iterator closed")
+	}
+}
+
+type cowDeferredCleanupBackend struct {
+	*backenddb.DB
+	cleanupCalls atomic.Int32
+}
+
+func (b *cowDeferredCleanupBackend) CleanupCommandWALCoveredPrefix() (bool, error) {
+	b.cleanupCalls.Add(1)
+	return true, nil
+}
+
+func TestAutoCheckpointLoop_DefersCommandWALCleanupForCOWIterators(t *testing.T) {
+	dir := t.TempDir()
+	rawBackend, err := backenddb.Open(backenddb.Options{
+		Dir:                    filepath.Join(dir, "backend"),
+		CommandWAL:             true,
+		Durability:             backenddb.DurabilityWALOnRelaxed,
+		DisableBackgroundPrune: true,
+	})
+	if err != nil {
+		t.Fatalf("backenddb.Open: %v", err)
+	}
+	owner := transactionowner.New()
+	if err := rawBackend.BindPrivateCOWOwner(owner); err != nil {
+		_ = rawBackend.Close()
+		t.Fatalf("BindPrivateCOWOwner: %v", err)
+	}
+	backend := &cowDeferredCleanupBackend{DB: rawBackend}
+	cache, err := Open(dir, backend, Options{
+		TransactionOwner:         owner,
+		MemtableMode:             "cow_ordered",
+		ExternalCommandWAL:       true,
+		MemtableShards:           2,
+		FlushThreshold:           1 << 30,
+		ValueLogPointerThreshold: 1,
+		ValueLogCompression:      uint8(vlogCompressionOff),
+	})
+	if err != nil {
+		_ = rawBackend.Close()
+		t.Fatalf("Open COW cache: %v", err)
+	}
+	if err := rawBackend.BindNativeSemanticBridge(owner, cache); err != nil {
+		_ = cache.Close()
+		_ = rawBackend.Close()
+		t.Fatalf("BindNativeSemanticBridge: %v", err)
+	}
+	defer func() {
+		if !cache.closing.Load() {
+			_ = cache.Close()
+		}
+		_ = rawBackend.Close()
+	}()
+	if cache.cow == nil {
+		t.Fatal("expected COW mode active")
+	}
+
+	writeCOWAutoFallbackRaw(t, cache, rawBackend, "v1")
+
+	var currentWALBytes atomic.Int64
+	currentWALBytes.Store(4 << 20)
+	cache.SetAutoCheckpointWALBytesHooks(func() int64 { return currentWALBytes.Load() }, nil)
+	cache.StartAutoCheckpoint(0, 64<<20, 10*time.Second)
+
+	for _, reverse := range []bool{false, true} {
+		name := "forward"
+		if reverse {
+			name = "reverse"
+		}
+		t.Run(name, func(t *testing.T) {
+			beforeCalls := backend.cleanupCalls.Load()
+			var (
+				it  interface{ Close() error }
+				err error
+			)
+			if reverse {
+				it, err = cache.ReverseIterator(nil, nil)
+			} else {
+				it, err = cache.Iterator(nil, nil)
+			}
+			if err != nil {
+				t.Fatalf("open COW %s iterator: %v", name, err)
+			}
+			if got := cache.activeForegroundIterators.Load(); got != 1 {
+				_ = it.Close()
+				t.Fatalf("COW %s iterator activeForegroundIterators=%d want 1", name, got)
+			}
+
+			cache.requestCommandWALCleanup()
+			currentWALBytes.Add(4 << 20)
+			cache.noteAutoCheckpointWALGrowth(currentWALBytes.Load())
+
+			time.Sleep(80 * time.Millisecond)
+			if got := backend.cleanupCalls.Load(); got != beforeCalls {
+				_ = it.Close()
+				t.Fatalf("COW %s iterator failed to defer command-WAL cleanup: before=%d after=%d", name, beforeCalls, got)
+			}
+			if !cache.commandWALCleanupPending.Load() {
+				_ = it.Close()
+				t.Fatalf("COW %s iterator cleared commandWALCleanupPending while active", name)
+			}
+
+			if err := it.Close(); err != nil {
+				t.Fatalf("COW %s iterator Close: %v", name, err)
+			}
+			if got := cache.activeForegroundIterators.Load(); got != 0 {
+				t.Fatalf("COW %s iterator Close left activeForegroundIterators=%d want 0", name, got)
+			}
+
+			deadline := time.Now().Add(2 * time.Second)
+			for time.Now().Before(deadline) {
+				if backend.cleanupCalls.Load() > beforeCalls {
+					break
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+			if got := backend.cleanupCalls.Load(); got <= beforeCalls {
+				t.Fatalf("expected deferred cleanup after COW %s iterator closed: before=%d after=%d", name, beforeCalls, got)
+			}
+		})
+	}
+
+	// Construction failure after Close must release activeForegroundIterators.
+	if err := cache.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if _, err := cache.Iterator(nil, nil); err == nil {
+		t.Fatal("expected closed COW Iterator to fail")
+	}
+	if got := cache.activeForegroundIterators.Load(); got != 0 {
+		t.Fatalf("failed COW Iterator leaked activeForegroundIterators=%d want 0", got)
 	}
 }

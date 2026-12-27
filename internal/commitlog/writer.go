@@ -1188,6 +1188,7 @@ func (w *Writer) rotateToWithSyncObservedAhead(path string, syncCurrent bool, ro
 	w.f = file
 	w.fixed = state
 	if w.fixed != nil {
+		w.fixed.adoptPrefaultedMmap(preparedAhead)
 		w.fixed.tryMapWritable(w.f)
 		if w.fixed.relaxedFrontier != 0 && w.fixed.relaxedFrontier != w.fixed.physical && len(w.fixed.mmap) >= fixedWALHeaderSize {
 			storeFixedWALRelaxedFrontier(w.fixed.mmap, w.fixed.physical)

@@ -23172,8 +23172,8 @@ func (db *DB) autoCheckpointLoop(interval time.Duration, maxWALBytes int64, idle
 				}
 				armIdle(delay)
 			}
-			if hasCleanup && intervalCh == nil && idleCh == nil {
-				if cleanupRetryCh == nil {
+			if hasCleanup {
+				if cleanupRetryCh == nil && intervalCh == nil && idleCh == nil {
 					armCleanupRetry()
 				}
 			} else {
@@ -23191,15 +23191,21 @@ func (db *DB) autoCheckpointLoop(interval time.Duration, maxWALBytes int64, idle
 		return false
 	}
 
+	ensureDeferredCleanupRetry := func(deferred bool) {
+		if deferred && cleanupRetryCh == nil {
+			armCleanupRetry()
+			db.autoCheckpointTimersArmed.Store(true)
+		}
+	}
+
 	var cowGen cowGenerationPressureLoopState
 	defer cowGen.stop()
 
-	if db.commandWALCleanupPending.Load() && db.activeForegroundIterators.Load() == 0 {
-		db.runPendingCommandWALCleanup()
-	}
+	cleanupDeferred := db.runPendingCommandWALCleanup()
 	if interval > 0 || db.commandWALCleanupPending.Load() || db.autoCheckpointIdlePending.Load() {
 		_ = syncTimers()
 	}
+	ensureDeferredCleanupRetry(cleanupDeferred)
 	for {
 		if db.cow == nil && cowGen.retryCh == nil && intervalCh == nil && idleCh == nil && cleanupRetryCh == nil {
 			if !syncTimers() {
@@ -23224,33 +23230,18 @@ func (db *DB) autoCheckpointLoop(interval time.Duration, maxWALBytes int64, idle
 		case <-db.closeCh:
 			return
 		case <-db.autoCheckpointWakeCh:
-			cleanupDeferred := false
-			if db.commandWALCleanupPending.Load() {
-				if db.activeForegroundIterators.Load() > 0 {
-					cleanupDeferred = true
-				} else {
-					db.runPendingCommandWALCleanup()
-				}
-			}
+			cleanupDeferred := db.runPendingCommandWALCleanup()
 			_ = syncTimers()
-			if cleanupDeferred {
-				armCleanupRetry()
-				db.autoCheckpointTimersArmed.Store(true)
-			}
+			ensureDeferredCleanupRetry(cleanupDeferred)
 		case <-cleanupRetryCh:
 			cleanupRetryCh = nil
-			if db.commandWALCleanupPending.Load() {
-				if db.activeForegroundIterators.Load() > 0 {
-					armCleanupRetry()
-					db.autoCheckpointTimersArmed.Store(true)
-					continue
-				}
-				db.runPendingCommandWALCleanup()
-			}
+			cleanupDeferred := db.runPendingCommandWALCleanup()
 			_ = syncTimers()
+			ensureDeferredCleanupRetry(cleanupDeferred)
 		case <-intervalCh:
-			db.maybeAutoCheckpoint(maxWALBytes, autoCheckpointModeInterval)
+			cleanupDeferred := db.maybeAutoCheckpoint(maxWALBytes, autoCheckpointModeInterval)
 			_ = syncTimers()
+			ensureDeferredCleanupRetry(cleanupDeferred)
 		case <-db.nativeGenerationFlushCh:
 			cowGen.onFlushSignal(db)
 			if idleInterval > 0 && !cowGen.blockedAllocation {
@@ -23282,15 +23273,17 @@ func (db *DB) autoCheckpointLoop(interval time.Duration, maxWALBytes int64, idle
 				db.autoCheckpointTimersArmed.Store(true)
 			}
 		case <-db.autoCheckpointOnceCh:
-			db.maybeAutoCheckpoint(maxWALBytes, autoCheckpointModeForce)
+			cleanupDeferred := db.maybeAutoCheckpoint(maxWALBytes, autoCheckpointModeForce)
 			_ = syncTimers()
+			ensureDeferredCleanupRetry(cleanupDeferred)
 		case <-db.autoCheckpointResampleCh:
 			current := db.effectiveWALBytes()
 			db.noteAutoCheckpointWALGrowth(current)
 			_ = syncTimers()
 		case <-db.autoCheckpointWriteCh:
+			cleanupDeferred := false
 			if maxWALBytes > 0 {
-				db.maybeAutoCheckpoint(maxWALBytes, autoCheckpointModeSize)
+				cleanupDeferred = db.maybeAutoCheckpoint(maxWALBytes, autoCheckpointModeSize)
 			}
 			if idleInterval > 0 {
 				armIdle(idleInterval)
@@ -23300,6 +23293,7 @@ func (db *DB) autoCheckpointLoop(interval time.Duration, maxWALBytes int64, idle
 			} else if idleCh != nil {
 				db.autoCheckpointTimersArmed.Store(true)
 			}
+			ensureDeferredCleanupRetry(cleanupDeferred)
 		case <-idleCh:
 			idleCh = nil
 			// Defer idle checkpoints while a checkpoint or any foreground
@@ -23320,19 +23314,22 @@ func (db *DB) autoCheckpointLoop(interval time.Duration, maxWALBytes int64, idle
 					continue
 				}
 			}
-			db.maybeAutoCheckpoint(maxWALBytes, autoCheckpointModeIdle)
+			cleanupDeferred := db.maybeAutoCheckpoint(maxWALBytes, autoCheckpointModeIdle)
 			_ = syncTimers()
+			ensureDeferredCleanupRetry(cleanupDeferred)
 		}
 	}
 }
 
-func (db *DB) maybeAutoCheckpoint(maxWALBytes int64, mode autoCheckpointMode) {
+func (db *DB) maybeAutoCheckpoint(maxWALBytes int64, mode autoCheckpointMode) (cleanupDeferred bool) {
 	preCleaned := false
 	if db.externalCommandWAL && (mode == autoCheckpointModeIdle || mode == autoCheckpointModeSize) {
 		// Reclaim already-covered WAL segments (e.g. deferred from an explicit
 		// checkpoint) before sampling effective/reclaimable WAL bytes so stale
 		// covered segments do not trigger a redundant automatic checkpoint.
-		db.runPendingCommandWALCleanup()
+		if db.runPendingCommandWALCleanup() {
+			cleanupDeferred = true
+		}
 		preCleaned = true
 	}
 	effectiveBytes := db.effectiveWALBytes()
@@ -23342,9 +23339,11 @@ func (db *DB) maybeAutoCheckpoint(maxWALBytes int64, mode autoCheckpointMode) {
 		// WAL bytes arrived. The next existing worker event gets one retry; never
 		// spin or schedule a separate task for cleanup debt.
 		if !preCleaned {
-			db.runPendingCommandWALCleanup()
+			if db.runPendingCommandWALCleanup() {
+				cleanupDeferred = true
+			}
 		}
-		return
+		return cleanupDeferred
 	}
 	reclaimableBytes := db.reclaimableWALBytes()
 
@@ -23356,7 +23355,7 @@ func (db *DB) maybeAutoCheckpoint(maxWALBytes int64, mode autoCheckpointMode) {
 		if interval := time.Duration(db.autoCheckpointWorkerInterval.Load()); interval > 0 {
 			if dirtySince := db.autoCheckpointDirtySinceUnixNano.Load(); dirtySince > 0 {
 				if age := time.Since(time.Unix(0, dirtySince)); age >= 0 && age < interval {
-					return
+					return cleanupDeferred
 				}
 			}
 		}
@@ -23366,11 +23365,11 @@ func (db *DB) maybeAutoCheckpoint(maxWALBytes int64, mode autoCheckpointMode) {
 	// produce tiny write bursts.
 	if mode == autoCheckpointModeIdle {
 		if effectiveBytes < db.minIdleCheckpointWALBytes() {
-			return
+			return cleanupDeferred
 		}
 		last := db.autoCheckpointLastUnixNano.Load()
 		if last > 0 && time.Since(time.Unix(0, last)) < autoCheckpointMinIdleInterval {
-			return
+			return cleanupDeferred
 		}
 	}
 
@@ -23379,18 +23378,18 @@ func (db *DB) maybeAutoCheckpoint(maxWALBytes int64, mode autoCheckpointMode) {
 		// proceed
 	case autoCheckpointModeSize:
 		if maxWALBytes <= 0 || reclaimableBytes < maxWALBytes {
-			return
+			return cleanupDeferred
 		}
 		// Avoid repeatedly checkpointing when WAL bytes cannot be reduced (e.g.
 		// value-log segments retained for pointers). Rearm once reclaimable bytes
 		// drop below maxWALBytes/2; every successful size pass also re-arms so a
 		// later threshold crossing can trigger another pass.
 		if !db.autoCheckpointSizeArmed.CompareAndSwap(true, false) {
-			return
+			return cleanupDeferred
 		}
 	default:
 		// Unknown mode: be conservative and do nothing.
-		return
+		return cleanupDeferred
 	}
 
 	before := effectiveBytes
@@ -23401,7 +23400,9 @@ func (db *DB) maybeAutoCheckpoint(maxWALBytes int64, mode autoCheckpointMode) {
 	// writer admission. Consume at most one coalesced cleanup request before
 	// sampling WAL relief and re-arming the size trigger, and join any queued
 	// COW semantic cleanup so retired generations refund memory promptly.
-	db.runPendingCommandWALCleanup()
+	if db.runPendingCommandWALCleanup() {
+		cleanupDeferred = true
+	}
 	if err == nil && db.cow != nil && db.cow.hasPendingSemanticCleanup() {
 		_ = db.joinPendingSemanticCleanupBeforeCheckpoint(context.Background())
 	}
@@ -23422,7 +23423,7 @@ func (db *DB) maybeAutoCheckpoint(maxWALBytes int64, mode autoCheckpointMode) {
 		if mode == autoCheckpointModeSize && maxWALBytes > 0 {
 			db.autoCheckpointSizeArmed.CompareAndSwap(false, true)
 		}
-		return
+		return cleanupDeferred
 	}
 	if mode == autoCheckpointModeSize && maxWALBytes > 0 {
 		db.autoCheckpointSizeArmed.CompareAndSwap(false, true)
@@ -23443,6 +23444,7 @@ func (db *DB) maybeAutoCheckpoint(maxWALBytes int64, mode autoCheckpointMode) {
 	db.autoCheckpointLastWALReclaimableBefore.Store(beforeReclaimable)
 	db.autoCheckpointLastWALReclaimableAfter.Store(afterReclaimable)
 	db.autoCheckpointLastWALTrimmed.Store(trimmed)
+	return cleanupDeferred
 }
 
 func (db *DB) startVlogGenerationLoop() {
@@ -31865,15 +31867,23 @@ func (db *DB) requestCommandWALCleanup() {
 // by the existing automatic-checkpoint worker after checkpointContext has
 // released flushMu and cache writer admission. A concurrent new request stays
 // latched for a later worker event rather than being cleared by this pass.
-func (db *DB) runPendingCommandWALCleanup() {
-	if db == nil || !db.commandWALCleanupPending.CompareAndSwap(true, false) {
-		return
+// Returns true when pending cleanup was deferred because foreground iterators
+// are active (without consuming the pending bit).
+func (db *DB) runPendingCommandWALCleanup() bool {
+	if db == nil {
+		return false
+	}
+	if db.activeForegroundIterators.Load() > 0 {
+		return db.commandWALCleanupPending.Load()
+	}
+	if !db.commandWALCleanupPending.CompareAndSwap(true, false) {
+		return false
 	}
 	maintainer, ok := db.backend.(backendDeferredCoveredPrefixMaintainer)
 	if !ok {
 		db.commandWALCleanupPending.Store(true)
 		db.commandWALCleanupRetries.Add(1)
-		return
+		return false
 	}
 
 	db.commandWALCleanupActive.Store(true)
@@ -31887,9 +31897,10 @@ func (db *DB) runPendingCommandWALCleanup() {
 		if err != nil {
 			db.reportError(fmt.Errorf("cachingdb: cleanup covered command WAL prefix: %w", err))
 		}
-		return
+		return false
 	}
 	db.commandWALCleanupCompletions.Add(1)
+	return false
 }
 
 func (db *DB) checkpointContext(ctx context.Context, automatic bool) (retErr error) {

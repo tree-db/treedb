@@ -40,24 +40,25 @@ const (
 	fixedWALPrefaultChunk     = 4 << 20
 )
 
-func prefaultFixedWALCancelable(file *os.File, capacity int64, cancelled func() bool) {
-	if file == nil || capacity <= 0 || durabilitycut.Enabled() || !fixedWALWritableMmapArchSupported() {
+func fixedWALPrefaultSupported() bool {
+	return !durabilitycut.Enabled() && fixedWALWritableMmapArchSupported()
+}
+
+// fixedWALPrefaultChunkFn defaults to MADV_POPULATE_WRITE and can be overridden in tests.
+var fixedWALPrefaultChunkFn = func(chunk []byte) error {
+	return unix.Madvise(chunk, fixedWALMadvPopulateWrite)
+}
+
+func prefaultMappedFixedWALCancelable(mapped []byte, cancelled func() bool) {
+	if len(mapped) == 0 || !fixedWALPrefaultSupported() {
 		return
 	}
-	if uint64(capacity) > uint64(^uint(0)>>1) {
-		return
-	}
-	mapped, err := unix.Mmap(int(file.Fd()), 0, int(capacity), unix.PROT_READ|unix.PROT_WRITE, unix.MAP_SHARED)
-	if err != nil {
-		return
-	}
-	defer func() { _ = unix.Munmap(mapped) }()
 	for off := 0; off < len(mapped); off += fixedWALPrefaultChunk {
 		if cancelled != nil && cancelled() {
 			return
 		}
 		end := min(off+fixedWALPrefaultChunk, len(mapped))
-		if err := unix.Madvise(mapped[off:end], fixedWALMadvPopulateWrite); err != nil {
+		if err := fixedWALPrefaultChunkFn(mapped[off:end]); err != nil {
 			return
 		}
 	}

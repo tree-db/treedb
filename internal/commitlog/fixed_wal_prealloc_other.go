@@ -8,4 +8,8 @@ func preallocateFixedWAL(_ *os.File, _ int64) (bool, error) {
 	return false, nil
 }
 
-func prefaultFixedWALCancelable(_ *os.File, _ int64, _ func() bool) {}
+func fixedWALPrefaultSupported() bool {
+	return false
+}
+
+func prefaultMappedFixedWALCancelable(_ []byte, _ func() bool) {}

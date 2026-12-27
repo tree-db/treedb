@@ -474,6 +474,18 @@ func (state *fixedWAL) releaseReaderSlices() {
 	state.validatedFrames = nil
 }
 
+func (state *fixedWAL) adoptPrefaultedMmap(ahead *fixedWALAheadReserve) {
+	if state == nil || state.mmap != nil || ahead == nil || ahead.state != state {
+		return
+	}
+	mapped := ahead.takePrefaultedMmap()
+	if int64(len(mapped)) >= state.capacity {
+		state.mmap = mapped
+	} else if len(mapped) > 0 {
+		unmapFixedWAL(mapped)
+	}
+}
+
 func (state *fixedWAL) tryMapWritable(file *os.File) {
 	if state == nil || state.mmap != nil || file == nil || state.capacity <= 0 {
 		return
@@ -2273,7 +2285,8 @@ func (w *Writer) prepareFixedSuccessorAheadWithParentSync(file **os.File, parent
 	needsCapacity := state != nil && state.logical == 0 && !state.fitsEmptyFrame(plan.incoming)
 	if (state == nil && selection.fixed) || needsCapacity {
 		aheadCapacityOK := ahead != nil && ahead.state != nil &&
-			(plan.capacity == ahead.state.capacity || (ahead.state.v4 && ahead.state.capacity >= plan.capacity && ahead.state.capacity <= fixedWALDefaultPhysicalBudget))
+			!(ahead.freshFallocated && !w.fixedRelaxedRotation) &&
+			(plan.capacity == ahead.state.capacity || (!ahead.freshFallocated && ahead.state.v4 && ahead.state.capacity >= plan.capacity && ahead.state.capacity <= fixedWALDefaultPhysicalBudget))
 		if aheadCapacityOK && state == nil && info.Size() == 0 {
 			state, err = publishFixedWALReplacementWithParentSync(file, parent, ahead.file, ahead.name, ahead.state, syncParent)
 		} else {

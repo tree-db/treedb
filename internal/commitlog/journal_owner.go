@@ -1515,6 +1515,7 @@ func (j *CommandJournal) rotateActiveSegmentWithStableResourcesLocked(syncCurren
 	}
 	j.writer.fixed = state
 	if j.writer.fixed != nil {
+		j.writer.fixed.adoptPrefaultedMmap(preparedAhead)
 		j.writer.fixed.tryMapWritable(j.writer.f)
 	}
 	j.writer.containerSelection = selection

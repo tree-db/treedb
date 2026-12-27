@@ -101,6 +101,103 @@ func FilterInt64RangeMask(src []int64, low, high int64, dst []uint64) int {
 	return filterInt64RangeMask(src, low, high, dst[:words])
 }
 
+// FilterUint8RangeMask evaluates low <= src[i] <= high across src, writing a
+// 64-bit word bitmask into dst[:(len(src)+63)/64] (clearing all unused tail bits)
+// and returning the total number of matching elements.
+// Caller must ensure len(dst) >= (len(src)+63)/64.
+func FilterUint8RangeMask(src []byte, low, high uint8, dst []uint64) int {
+	n := len(src)
+	if n == 0 {
+		return 0
+	}
+	words := (n + 63) / 64
+	_ = dst[words-1]
+	if low > high {
+		clear(dst[:words])
+		return 0
+	}
+	return filterUint8RangeMask(src, low, high, dst[:words])
+}
+
+// FilterUint16RangeMask evaluates low <= uint16LE(src[2*i:2*i+2]) <= high across
+// n little-endian uint16 elements in src, writing a 64-bit word bitmask into
+// dst[:(n+63)/64] (clearing all unused tail bits) and returning the total number
+// of matching elements.
+// Caller must ensure len(src) >= 2*n and len(dst) >= (n+63)/64.
+func FilterUint16RangeMask(src []byte, n int, low, high uint16, dst []uint64) int {
+	if n <= 0 {
+		return 0
+	}
+	words := (n + 63) / 64
+	_ = dst[words-1]
+	if low > high {
+		clear(dst[:words])
+		return 0
+	}
+	_ = src[n*2-1]
+	return filterUint16RangeMask(src[:n*2], n, low, high, dst[:words])
+}
+
+// offsetRangeBounds maps signed range [low, high] relative to base into an
+// unsigned offset range [loOff, hiOff] within [0, maxVal] without signed overflow.
+// Returns empty=true if no non-wrapping base + offset (0 <= offset <= maxVal) matches.
+func offsetRangeBounds(base, low, high int64, maxVal uint64) (loOff, hiOff uint64, empty bool) {
+	if low > high || high < base {
+		return 0, 0, true
+	}
+	if low > base {
+		loOff = uint64(low) - uint64(base)
+		if loOff > maxVal {
+			return 0, 0, true
+		}
+	}
+	hiOff = uint64(high) - uint64(base)
+	if hiOff > maxVal {
+		hiOff = maxVal
+	}
+	return loOff, hiOff, false
+}
+
+// FilterOffsetRangeMaskW8 evaluates low <= base + uint64(src[i]) <= high
+// (non-wrapping signed sum) across n 8-bit unsigned offsets in src, writing a
+// 64-bit word bitmask into dst[:(n+63)/64] (clearing all unused tail bits)
+// and returning the total number of matching elements.
+// Caller must ensure len(dst) >= (n+63)/64 and (when the range can match) len(src) >= n.
+func FilterOffsetRangeMaskW8(src []byte, n int, base, low, high int64, dst []uint64) int {
+	if n <= 0 {
+		return 0
+	}
+	words := (n + 63) / 64
+	_ = dst[words-1]
+	lo, hi, empty := offsetRangeBounds(base, low, high, 0xFF)
+	if empty {
+		clear(dst[:words])
+		return 0
+	}
+	_ = src[n-1]
+	return filterUint8RangeMask(src[:n], uint8(lo), uint8(hi), dst[:words])
+}
+
+// FilterOffsetRangeMaskW16 evaluates low <= base + uint64(uint16LE(src[2*i:])) <= high
+// (non-wrapping signed sum) across n 16-bit little-endian unsigned offsets in src,
+// writing a 64-bit word bitmask into dst[:(n+63)/64] (clearing all unused tail bits)
+// and returning the total number of matching elements.
+// Caller must ensure len(dst) >= (n+63)/64 and (when the range can match) len(src) >= 2*n.
+func FilterOffsetRangeMaskW16(src []byte, n int, base, low, high int64, dst []uint64) int {
+	if n <= 0 {
+		return 0
+	}
+	words := (n + 63) / 64
+	_ = dst[words-1]
+	lo, hi, empty := offsetRangeBounds(base, low, high, 0xFFFF)
+	if empty {
+		clear(dst[:words])
+		return 0
+	}
+	_ = src[n*2-1]
+	return filterUint16RangeMask(src[:n*2], n, uint16(lo), uint16(hi), dst[:words])
+}
+
 // --- Pure-Go scalar reference implementations (also fallback & differential oracle) ---
 
 func unpackUint32CodesGeneric(dst []uint32, data []byte, width byte) uint32 {
@@ -397,6 +494,69 @@ func filterInt64RangeMaskGeneric(src []int64, low, high int64, dst []uint64) int
 		var mask uint64
 		for i := base; i < end; i++ {
 			v := src[i]
+			if v >= low && v <= high {
+				mask |= uint64(1) << uint(i-base)
+				count++
+			}
+		}
+		dst[w] = mask
+	}
+	return count
+}
+
+func filterUint8RangeMaskGeneric(src []byte, low, high uint8, dst []uint64) int {
+	n := len(src)
+	if n == 0 {
+		return 0
+	}
+	words := (n + 63) / 64
+	_ = dst[words-1]
+	if low > high {
+		clear(dst[:words])
+		return 0
+	}
+	_ = src[n-1]
+	count := 0
+	for w := 0; w < words; w++ {
+		base := w * 64
+		end := base + 64
+		if end > n {
+			end = n
+		}
+		var mask uint64
+		for i := base; i < end; i++ {
+			v := src[i]
+			if v >= low && v <= high {
+				mask |= uint64(1) << uint(i-base)
+				count++
+			}
+		}
+		dst[w] = mask
+	}
+	return count
+}
+
+func filterUint16RangeMaskGeneric(src []byte, n int, low, high uint16, dst []uint64) int {
+	if n <= 0 {
+		return 0
+	}
+	words := (n + 63) / 64
+	_ = dst[words-1]
+	if low > high {
+		clear(dst[:words])
+		return 0
+	}
+	_ = src[n*2-1]
+	count := 0
+	for w := 0; w < words; w++ {
+		base := w * 64
+		end := base + 64
+		if end > n {
+			end = n
+		}
+		var mask uint64
+		for i := base; i < end; i++ {
+			v := binary.LittleEndian.Uint16(src[i*2:])
 			if v >= low && v <= high {
 				mask |= uint64(1) << uint(i-base)
 				count++

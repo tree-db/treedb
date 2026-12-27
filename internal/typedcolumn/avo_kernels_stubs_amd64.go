@@ -97,3 +97,17 @@ func unpackBitPackedUint32AVX2(dst *uint32, src *byte, n int, payloadLen int, bi
 //
 //go:noescape
 func filterInt64RangeMaskAVX2(src *int64, n int, low int64, high int64, dst *uint64) int
+
+// filterUint8RangeMaskAVX2 evaluates low <= src[i] <= high (with low <= high) for full 64-element blocks,
+// writing 64-bit bitmask words to dst and returning the match count across src[:n&^63].
+// Caller handles low > high and the final n&63 tail elements.
+//
+//go:noescape
+func filterUint8RangeMaskAVX2(src *byte, n int, low uint8, high uint8, dst *uint64) int
+
+// filterUint16RangeMaskAVX2 evaluates low <= uint16LE(src[2*i:]) <= high (with low <= high) for full 64-element blocks,
+// writing 64-bit bitmask words to dst and returning the match count across src[:2*(n&^63)].
+// Caller handles low > high and the final n&63 tail elements.
+//
+//go:noescape
+func filterUint16RangeMaskAVX2(src *byte, n int, low uint16, high uint16, dst *uint64) int

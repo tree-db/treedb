@@ -671,7 +671,10 @@ func TestBgStorageMaintain_MultiDBGateContentionZeroRetrySpinAndZeroIdleWakeups(
 		if planCalls[1].Load() >= 2 {
 			w1 := &dbs[1].bgStorageMaintain
 			w1.stateMu.Lock()
-			reLatched = w1.hasCleanLatch
+			// Wait for timerParked as well as hasCleanLatch so runOnceMode has
+			// finished incrementing w1.runs and parked the 0-Hz idle timer before
+			// snapshotting runsAfterWake for the post-relatch idle window.
+			reLatched = w1.hasCleanLatch && w1.timerParked
 			w1.stateMu.Unlock()
 			if reLatched {
 				break

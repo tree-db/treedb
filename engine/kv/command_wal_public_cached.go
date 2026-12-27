@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"strconv"
-	"sync"
 	"time"
 	"unsafe"
 
@@ -1939,21 +1938,6 @@ type nativePublicCommandWALCompletion struct {
 	announced     bool
 	announcedBulk bool
 	registered    bool
-	pooled        bool
-}
-
-var nativePublicCommandWALCompletionPool = sync.Pool{
-	New: func() any {
-		return &nativePublicCommandWALCompletion{}
-	},
-}
-
-func (c *nativePublicCommandWALCompletion) recycle() {
-	if c == nil || !c.pooled {
-		return
-	}
-	*c = nativePublicCommandWALCompletion{}
-	nativePublicCommandWALCompletionPool.Put(c)
 }
 
 // NativeCommandWALCompletionBytes reports transient adapter storage for the
@@ -1964,11 +1948,7 @@ func (tdb *DB) NativeCommandWALCompletionBytes() uint64 {
 
 // PrepareNativeCommandWAL joins the owning public DB's completion policy. The
 // authenticated native publisher calls it while retaining its owner lifetime;
-// callers must release or complete the returned request exactly once on every
-// exit and must not retain or reuse the handle after ReleaseNativeCommandWAL
-// or CompleteNativeCommandWAL returns. Bulk-waiter handles (durable && bytes == 0,
-// returned as bound release callbacks by AnnounceNativeDurableWaiter) stay
-// unpooled and permanently terminal.
+// callers must release or complete the returned request on every exit.
 func (tdb *DB) PrepareNativeCommandWAL(bytes int, durable bool) (db.NativeCommandWALCompletion, error) {
 	if tdb == nil || !tdb.commandWALCached || tdb.backend == nil {
 		return nil, ErrClosed
@@ -1978,13 +1958,7 @@ func (tdb *DB) PrepareNativeCommandWAL(bytes int, durable bool) (db.NativeComman
 	// announcements separately so compressed bulk cohorts (< 64 KiB) activate
 	// bulk peer limits without leaking bulk delays onto 4-63 KiB point writes.
 	bulkWaiter := durable && bytes == 0
-	var completion *nativePublicCommandWALCompletion
-	if bulkWaiter {
-		completion = &nativePublicCommandWALCompletion{db: tdb, bytes: bytes, durable: durable, announced: durable, announcedBulk: true}
-	} else {
-		completion = nativePublicCommandWALCompletionPool.Get().(*nativePublicCommandWALCompletion)
-		*completion = nativePublicCommandWALCompletion{db: tdb, bytes: bytes, durable: durable, announced: durable, pooled: true}
-	}
+	completion := &nativePublicCommandWALCompletion{db: tdb, bytes: bytes, durable: durable, announced: durable, announcedBulk: bulkWaiter}
 	if durable {
 		// Announce before native producer serialization, without holding a public
 		// gate. The existing coordinator can now distinguish queued producers
@@ -2007,20 +1981,11 @@ func (c *nativePublicCommandWALCompletion) withdrawIntent() {
 	}
 }
 func (c *nativePublicCommandWALCompletion) ReleaseNativeCommandWAL() {
-	if c == nil {
-		return
-	}
-	tdb := c.db
-	if tdb == nil {
-		return
-	}
 	c.withdrawIntent()
-	awaiting := c.registration.awaiting
-	c.db, c.registration = nil, publicCommandWALRegistration{}
-	if awaiting {
-		tdb.commandWALGroupCommit.failPanickedCompletion(tdb)
+	if c.registration.awaiting {
+		c.registration = publicCommandWALRegistration{}
+		c.db.commandWALGroupCommit.failPanickedCompletion(c.db)
 	}
-	c.recycle()
 }
 func (c *nativePublicCommandWALCompletion) RegisterNativeCommandWAL(appendFrame func(bool) (uint64, error)) error {
 	if c.db == nil || c.registered {
@@ -2099,9 +2064,6 @@ func (tdb *DB) AwaitCommandWALTicketDurableContext(ctx context.Context, ticket u
 	return tdb.commandWALGroupCommit.awaitTicketDurableContext(ctx, ticket)
 }
 func (c *nativePublicCommandWALCompletion) CompleteNativeCommandWAL(installErr error) (result db.NativeCommandWALCompletionResult, err error) {
-	if c == nil {
-		return result, ErrClosed
-	}
 	c.withdrawIntent()
 	tdb, registration := c.db, c.registration
 	c.db, c.registration = nil, publicCommandWALRegistration{}
@@ -2129,7 +2091,6 @@ func (c *nativePublicCommandWALCompletion) CompleteNativeCommandWAL(installErr e
 	}
 	tdb.finishPublicCommandWALGroupPublication(publication, err)
 	returned = true
-	c.recycle()
 	// The original COW receipt poisons assigned failures, including failures
 	// before registration. A preassignment refusal leaves the handle usable.
 	return result, err

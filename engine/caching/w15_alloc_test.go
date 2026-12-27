@@ -134,10 +134,12 @@ func TestW15_NativeSemanticCapturePoolReuseAndDoubleClose(t *testing.T) {
 			}
 		}()
 	}
-	wg.Wait()
-	close(errCh)
+	go func() {
+		wg.Wait()
+		close(errCh)
+	}()
 	for err := range errCh {
-		t.Fatal(err)
+		t.Error(err)
 	}
 
 	// 4. Pooled capture stays fast and zero-alloc on the capture struct itself.
@@ -217,10 +219,12 @@ func TestW15_COWGenerationPreflightPoolReuse(t *testing.T) {
 			}
 		}(w)
 	}
-	wg.Wait()
-	close(errCh)
+	go func() {
+		wg.Wait()
+		close(errCh)
+	}()
 	for err := range errCh {
-		t.Fatal(err)
+		t.Error(err)
 	}
 	for w := 0; w < writers; w++ {
 		for i := 0; i < ops; i++ {

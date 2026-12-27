@@ -441,3 +441,89 @@ func TestIteratorPrefetchRamp_SmallToLargeDistinctGroupedTransitionBounded(t *te
 		}
 	}
 }
+
+func TestIteratorPrefetchRamp_OmittedLengthHintStaysConservative(t *testing.T) {
+	for _, grouped := range []bool{false, true} {
+		name := "NonGrouped"
+		if grouped {
+			name = "Grouped"
+		}
+		t.Run(name, func(t *testing.T) {
+			reader := &rampRecordingReader{vals: make(map[page.ValuePtr][]byte)}
+			p, err := pager.Open(filepath.Join(t.TempDir(), "index.db"), 64*1024)
+			if err != nil {
+				t.Fatalf("pager.Open: %v", err)
+			}
+			defer func() { _ = p.Close() }()
+
+			rootID, err := p.Alloc(1)
+			if err != nil {
+				t.Fatalf("Alloc: %v", err)
+			}
+			rootBuf, err := p.GetForWrite(rootID)
+			if err != nil {
+				t.Fatalf("GetForWrite: %v", err)
+			}
+			n := node.NewNode(rootBuf)
+			n.SetPageID(rootID)
+			n.SetType(page.PageTypeLeaf)
+			n.SetCount(0)
+			n.UpdateChecksum()
+
+			// 2 small hinted entries ramp runLimit up to 16, followed by 12
+			// distinct entries whose record-length hint is omitted (0), as
+			// produced for oversized >8 MiB records or legacy pointers.
+			var expected [][]byte
+			var offset uint64 = 128
+			for i := 0; i < 14; i++ {
+				key := []byte(fmt.Sprintf("k/%06d", i))
+				val := bytes.Repeat([]byte{byte('a' + (i % 26))}, 1024)
+				var length uint32
+				if i < 2 {
+					if grouped {
+						length = page.ValuePtrMarkGrouped(uint32(len(val)), 0)
+					} else {
+						length = uint32(len(val))
+					}
+				} else if grouped {
+					length = page.ValuePtrMarkGrouped(0, 0)
+				}
+				ptr := page.ValuePtr{
+					FileID: 1,
+					Offset: offset,
+					Length: length,
+				}
+				offset += 4096
+				reader.vals[ptr] = val
+				expected = append(expected, val)
+				if err := n.AddLeafEntry(key, nil, node.FlagPointer, ptr); err != nil {
+					t.Fatalf("AddLeafEntry %d: %v", i, err)
+				}
+			}
+			n.UpdateChecksum()
+
+			tr := tree.New(p, reader, rootID)
+			it := tr.Iterator(nil, nil)
+			defer func() { _ = it.Close() }()
+
+			idx := 0
+			for ; it.Valid(); it.Next() {
+				if !bytes.Equal(it.UnsafeValue(), expected[idx]) {
+					t.Fatalf("entry %d mismatch", idx)
+				}
+				idx++
+			}
+			if err := it.Error(); err != nil {
+				t.Fatalf("iterator error: %v", err)
+			}
+			if idx != len(expected) {
+				t.Fatalf("read %d entries, want %d", idx, len(expected))
+			}
+			for i, sz := range reader.batchSizes {
+				if sz > 2 {
+					t.Fatalf("omitted length-hint batch[%d] expanded to %d > 2 (all=%v)", i, sz, reader.batchSizes)
+				}
+			}
+		})
+	}
+}

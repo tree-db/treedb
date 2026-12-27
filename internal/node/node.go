@@ -141,6 +141,15 @@ type Node struct {
 	internalMetaCount uint16
 	internalMetaFlags uint16
 	internalMeta      internalBaseDeltaMeta
+
+	internalPrefixEntryValid  bool
+	internalPrefixEntryIndex  uint16
+	internalPrefixEntryPos    int
+	internalPrefixEntryKeyLen int
+	internalPrefixEntryMeta   internalPrefixMeta
+	internalPrefixEntryState  internalPrefixChildDecodeState
+	internalPrefixEntryRef    page.ChildRef
+	internalPrefixEntryKeyBuf [256]byte
 }
 
 // NewNode creates a Node wrapper around the given page data.
@@ -181,6 +190,7 @@ func InitNodeView(n *Node, data []byte) {
 	n.leafValid = false
 	n.leafColPrefixMetaValid = false
 	n.internalMetaValid = false
+	n.internalPrefixEntryValid = false
 	if len(data) >= NodeHeaderSize {
 		flags := getUint16At(data, 12)
 		n.ptype = page.PageType(flags & pageTypeMask)
@@ -208,6 +218,7 @@ func (n *Node) SetKeyScratch(buf []byte) {
 	if n == nil {
 		return
 	}
+	n.internalPrefixEntryValid = false
 	if cap(buf) == 0 {
 		n.keyScratch = nil
 		return
@@ -224,7 +235,11 @@ func (n *Node) SetFixedKeyScratch(buf []byte) {
 
 // TakeKeyScratch detaches and returns the node key scratch buffer, if any.
 func (n *Node) TakeKeyScratch() []byte {
-	if n == nil || cap(n.keyScratch) == 0 {
+	if n == nil {
+		return nil
+	}
+	n.internalPrefixEntryValid = false
+	if cap(n.keyScratch) == 0 {
 		return nil
 	}
 	out := n.keyScratch[:0]
@@ -258,6 +273,7 @@ func (n *Node) SetType(t page.PageType) {
 	flags := getUint16At(n.data, 12)
 	flags = (flags & nodeFlagMask) | uint16(t)
 	binary.LittleEndian.PutUint16(n.data[12:14], flags)
+	n.internalPrefixEntryValid = false
 }
 
 func (n *Node) rawFlags() uint16 {
@@ -269,6 +285,7 @@ func (n *Node) setRawFlags(flags uint16) {
 	n.ptype = page.PageType(flags & pageTypeMask)
 	n.leafColPrefixMetaValid = false
 	n.internalMetaValid = false
+	n.internalPrefixEntryValid = false
 }
 
 func (n *Node) leafPrefixCompressed() bool {
@@ -574,6 +591,7 @@ func (n *Node) SetCount(c uint16) {
 	binary.LittleEndian.PutUint16(n.data[14:16], c)
 	n.leafColPrefixMetaValid = false
 	n.internalMetaValid = false
+	n.internalPrefixEntryValid = false
 }
 
 // Checksum returns the checksum from the header.
@@ -611,6 +629,7 @@ func (n *Node) setOffset(index uint16, offset uint16) {
 	binary.LittleEndian.PutUint16(n.data[dirOffset:dirOffset+2], offset)
 	n.leafColPrefixMetaValid = false
 	n.internalMetaValid = false
+	n.internalPrefixEntryValid = false
 }
 
 // FreeSpace returns the number of bytes available for new items.

@@ -262,6 +262,7 @@ func composePrefixVirtualKeyU64At(prev uint64, data []byte, off int, suffixLen i
 }
 
 func (n *Node) ensureKeyScratch(size int) []byte {
+	n.internalPrefixEntryValid = false
 	if size < 0 {
 		return nil
 	}

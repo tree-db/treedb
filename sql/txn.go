@@ -6309,6 +6309,9 @@ func evalMultiDMLJoinWithRCLock(
 		}
 		_, anyRefreshed, err := lockTracker.lockIDsSorted(ctx, joinRes.matchedIDs)
 		if err != nil {
+			if lockTracker.len() > 0 {
+				lockTracker.restoreAll()
+			}
 			joinRes.releaseJoinedSlab()
 			joinRes.releaseMatchedIDs()
 			joinRes.releaseIDChunks()

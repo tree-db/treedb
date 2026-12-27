@@ -177,6 +177,194 @@ func TestW20_TxnKeyIDSliceStrongPool_GCByteCapClearAndNoInlineReturn(t *testing.
 	}
 }
 
+func TestW20_StrongSlicePools_SmallToLargeDisplacement(t *testing.T) {
+	t.Run("txnKeyIDSliceStrongPool", func(t *testing.T) {
+		var p txnKeyIDSliceStrongPool
+		elemSize := int64(unsafe.Sizeof(txnKeyID{}))
+		// Put one medium (512) slice, then fill the rest of the 16 MiB cap with
+		// small (128) slices so p.bytes == txnKeyIDSlicePoolMaxBytes.
+		med := make([]txnKeyID, 0, 512)
+		medPtr := uintptr(unsafe.Pointer(&med[:cap(med)][0]))
+		p.put(med)
+		smallBytes := int64(txnKeyIDSlicePoolMinCap) * elemSize
+		remSmall := int((txnKeyIDSlicePoolMaxBytes - int64(512)*elemSize) / smallBytes)
+		for i := 0; i < remSmall; i++ {
+			p.put(make([]txnKeyID, 0, txnKeyIDSlicePoolMinCap))
+		}
+		p.mu.Lock()
+		if p.bytes != txnKeyIDSlicePoolMaxBytes {
+			got := p.bytes
+			p.mu.Unlock()
+			t.Fatalf("setup bytes=%d, want %d", got, txnKeyIDSlicePoolMaxBytes)
+		}
+		p.mu.Unlock()
+
+		// Putting a larger (2048) slice must displace smallest-first (cap 128),
+		// keeping the cap-512 slice intact and staying <= 16 MiB.
+		large := make([]txnKeyID, 0, 2048)
+		largePtr := uintptr(unsafe.Pointer(&large[:cap(large)][0]))
+		p.put(large)
+
+		p.mu.Lock()
+		if p.bytes > txnKeyIDSlicePoolMaxBytes {
+			got := p.bytes
+			p.mu.Unlock()
+			t.Fatalf("post-displacement bytes=%d exceeded cap %d", got, txnKeyIDSlicePoolMaxBytes)
+		}
+		foundMed := false
+		for _, e := range p.free {
+			if uintptr(unsafe.Pointer(&e[:cap(e)][0])) == medPtr {
+				foundMed = true
+				break
+			}
+		}
+		p.mu.Unlock()
+		if !foundMed {
+			t.Fatalf("smallest-first eviction unexpectedly evicted cap-512 slice while cap-128 slices remained")
+		}
+
+		gotLarge := p.get(2048)
+		if uintptr(unsafe.Pointer(&gotLarge[:cap(gotLarge)][0])) != largePtr {
+			t.Fatalf("displaced large slice was not returned by get(2048)")
+		}
+
+		// When filled with maxCap slices, putting a smaller or equal slice must
+		// reject without mutating p.free or p.bytes.
+		var pFull txnKeyIDSliceStrongPool
+		maxSliceBytes := int64(txnKeyIDSlicePoolMaxCap) * elemSize
+		maxFit := int(txnKeyIDSlicePoolMaxBytes / maxSliceBytes)
+		for i := 0; i < maxFit; i++ {
+			pFull.put(make([]txnKeyID, 0, txnKeyIDSlicePoolMaxCap))
+		}
+		pFull.mu.Lock()
+		wantLen, wantBytes := len(pFull.free), pFull.bytes
+		pFull.mu.Unlock()
+		pFull.put(make([]txnKeyID, 0, 512))
+		pFull.put(make([]txnKeyID, 0, txnKeyIDSlicePoolMaxCap))
+		pFull.mu.Lock()
+		if len(pFull.free) != wantLen || pFull.bytes != wantBytes {
+			gotLen, gotBytes := len(pFull.free), pFull.bytes
+			pFull.mu.Unlock()
+			t.Fatalf("reject mutated full pool: got (len=%d, bytes=%d), want (%d, %d)", gotLen, gotBytes, wantLen, wantBytes)
+		}
+		pFull.mu.Unlock()
+	})
+
+	t.Run("txnAcquiredUndoSliceStrongPool", func(t *testing.T) {
+		var p txnAcquiredUndoSliceStrongPool
+		elemSize := int64(unsafe.Sizeof(txnAcquiredUndo{}))
+		med := make([]txnAcquiredUndo, 0, 512)
+		medPtr := uintptr(unsafe.Pointer(&med[:cap(med)][0]))
+		p.put(med)
+		smallBytes := int64(txnAcquiredUndoSlicePoolMinCap) * elemSize
+		remSmall := int((txnAcquiredUndoSlicePoolMaxBytes - int64(512)*elemSize) / smallBytes)
+		for i := 0; i < remSmall; i++ {
+			p.put(make([]txnAcquiredUndo, 0, txnAcquiredUndoSlicePoolMinCap))
+		}
+
+		large := make([]txnAcquiredUndo, 0, 2048)
+		largePtr := uintptr(unsafe.Pointer(&large[:cap(large)][0]))
+		p.put(large)
+
+		p.mu.Lock()
+		if p.bytes > txnAcquiredUndoSlicePoolMaxBytes {
+			got := p.bytes
+			p.mu.Unlock()
+			t.Fatalf("post-displacement bytes=%d exceeded cap %d", got, txnAcquiredUndoSlicePoolMaxBytes)
+		}
+		foundMed := false
+		for _, e := range p.free {
+			if uintptr(unsafe.Pointer(&e[:cap(e)][0])) == medPtr {
+				foundMed = true
+				break
+			}
+		}
+		p.mu.Unlock()
+		if !foundMed {
+			t.Fatalf("smallest-first eviction unexpectedly evicted cap-512 slice while cap-128 slices remained")
+		}
+
+		gotLarge := p.get(2048)
+		if uintptr(unsafe.Pointer(&gotLarge[:cap(gotLarge)][0])) != largePtr {
+			t.Fatalf("displaced large slice was not returned by get(2048)")
+		}
+
+		// When filled with maxCap slices, putting a smaller or equal slice must
+		// reject without mutating p.free or p.bytes.
+		var pFull txnAcquiredUndoSliceStrongPool
+		maxSliceBytes := int64(txnAcquiredUndoSlicePoolMaxCap) * elemSize
+		maxFit := int(txnAcquiredUndoSlicePoolMaxBytes / maxSliceBytes)
+		for i := 0; i < maxFit; i++ {
+			pFull.put(make([]txnAcquiredUndo, 0, txnAcquiredUndoSlicePoolMaxCap))
+		}
+		pFull.mu.Lock()
+		wantLen, wantBytes := len(pFull.free), pFull.bytes
+		pFull.mu.Unlock()
+		pFull.put(make([]txnAcquiredUndo, 0, 512))
+		pFull.put(make([]txnAcquiredUndo, 0, txnAcquiredUndoSlicePoolMaxCap))
+		pFull.mu.Lock()
+		if len(pFull.free) != wantLen || pFull.bytes != wantBytes {
+			gotLen, gotBytes := len(pFull.free), pFull.bytes
+			pFull.mu.Unlock()
+			t.Fatalf("reject mutated full pool: got (len=%d, bytes=%d), want (%d, %d)", gotLen, gotBytes, wantLen, wantBytes)
+		}
+		pFull.mu.Unlock()
+	})
+}
+
+func TestW20_AcquireRebaseLocks_LazyCheckoutWhenFullyLocked(t *testing.T) {
+	w20IsolateCommitPools(t)
+	ctx := context.Background()
+
+	mgr, _ := w13_3_openNativeManager(t, DocumentFormatJSON, "w20_lazy")
+	tx, err := mgr.BeginTransaction(TransactionOptions{Isolation: IsolationReadCommitted})
+	if err != nil {
+		t.Fatalf("BeginTransaction: %v", err)
+	}
+	defer func() { _ = tx.Abort() }()
+
+	tx.mu.Lock()
+	st, err := tx.ensureCollectionLocked("w20_lazy")
+	if err != nil {
+		tx.mu.Unlock()
+		t.Fatalf("ensureCollectionLocked: %v", err)
+	}
+	st.rebases = map[string]TxnReadCommittedRebaseFunc{
+		"ord_1": func(liveDoc []byte) ([]byte, bool, error) { return liveDoc, false, nil },
+		"ord_2": func(liveDoc []byte) ([]byte, bool, error) { return liveDoc, false, nil },
+	}
+	if st.writes == nil {
+		st.writes = make(map[string]txnStagedWrite, 2)
+	}
+	batchHandle := &txnRebaseBatchHandle{}
+	st.writes["idx_1"] = txnStagedWrite{op: txnOpPut, rebaseBatch: batchHandle}
+	st.indexedRebaseCount = 1
+
+	tx.ensureRowLocksMapLocked(4)
+	tx.setRowLockLocked(txnKeyID{collection: "w20_lazy", docID: "ord_1"}, RowLockModeUpdate)
+	tx.setRowLockLocked(txnKeyID{collection: "w20_lazy", docID: "ord_2"}, RowLockModeUpdate)
+	tx.setRowLockLocked(txnKeyID{collection: "w20_lazy", docID: "idx_1"}, RowLockModeUpdate)
+	tx.hasRowLocks = true
+
+	// Call acquireRebaseLocksForCommitLocked: all ordinary + indexed rebase keys
+	// are already exclusively locked, so neither pool may be touched.
+	if err := tx.acquireRebaseLocksForCommitLocked(ctx); err != nil {
+		tx.mu.Unlock()
+		t.Fatalf("acquireRebaseLocksForCommitLocked: %v", err)
+	}
+	tx.mu.Unlock()
+
+	globalTxnKeyIDSlicePool.mu.Lock()
+	keyFree := len(globalTxnKeyIDSlicePool.free)
+	globalTxnKeyIDSlicePool.mu.Unlock()
+	globalTxnAcquiredUndoSlicePool.mu.Lock()
+	undoFree := len(globalTxnAcquiredUndoSlicePool.free)
+	globalTxnAcquiredUndoSlicePool.mu.Unlock()
+	if keyFree != 0 || undoFree != 0 {
+		t.Fatalf("fully-locked tx checked out pooled slices: keyFree=%d undoFree=%d, want (0, 0)", keyFree, undoFree)
+	}
+}
+
 func TestW20_TxnAcquiredUndoSliceStrongPool_GCByteCapAndClear(t *testing.T) {
 	var p txnAcquiredUndoSliceStrongPool
 
@@ -404,40 +592,47 @@ func TestW20_BatchDocChunksInternAndRecycleUnderContendedRebaseLock(t *testing.T
 	st1 := tx1.collectionState("w20_intern")
 	targetID := string(ids[0])
 	w := st1.writes[targetID]
-	// Construct a string directly backed by the batchDocChunks docID slice.
+	// Install a synthetic batchDocChunks-backed rebase key in st1.rebases and
+	// invoke the actual production acquireRebaseLocksForCommitLocked path.
 	chunkBackedKey := unsafeStringFromBytes(w.docID)
 	chunkPtr := uintptr(unsafe.Pointer(unsafe.StringData(chunkBackedKey)))
-	internedKey := tx1.internRowLockKeyIfInDocCloneInlineLocked(chunkBackedKey)
-	internedPtr := uintptr(unsafe.Pointer(unsafe.StringData(internedKey)))
+	if st1.rebases == nil {
+		st1.rebases = make(map[string]TxnReadCommittedRebaseFunc, 1)
+	}
+	st1.rebases[chunkBackedKey] = func(liveDoc []byte) ([]byte, bool, error) {
+		return liveDoc, false, nil
+	}
 	numChunks := len(tx1.hotScratch.batchDocChunks)
-	tx1.mu.Unlock()
-
-	if internedKey != targetID {
-		_ = tx1.Abort()
-		t.Fatalf("internedKey = %q, want %q", internedKey, targetID)
-	}
-	if internedPtr == chunkPtr {
-		_ = tx1.Abort()
-		t.Fatalf("internRowLockKeyIfInDocCloneInlineLocked failed to copy out of batchDocChunks (ptr=%#x)", chunkPtr)
-	}
-
-	// Acquire a row lock using the interned key, contend with tx2 so
-	// tx1.rowLockKeyRetained = true on Abort, then poison every recycled chunk
-	// and verify the handed-off lock key in txnRowLockTable is intact.
-	tbl := getRowLockTable(mgr)
-	lockKey := txnKeyID{collection: "w20_intern", docID: internedKey}
-	tx1.mu.Lock()
-	got, _, _, _ := tbl.tryAcquireCore(lockKey, tx1, RowLockModeUpdate, true)
-	if !got {
+	if err := tx1.acquireRebaseLocksForCommitLocked(ctx); err != nil {
 		tx1.mu.Unlock()
 		_ = tx1.Abort()
-		t.Fatalf("tx1 failed to acquire initial row lock")
+		t.Fatalf("tx1 acquireRebaseLocksForCommitLocked: %v", err)
 	}
-	tx1.ensureRowLocksMapLocked(1)
-	tx1.setRowLockLocked(lockKey, RowLockModeUpdate)
-	tx1.incRowLockCountLocked("w20_intern")
-	tx1.hasRowLocks = true
 	tx1.mu.Unlock()
+
+	// Verify the lock key stored in txnRowLockTable was interned out of
+	// batchDocChunks into rowLockKeyScratch (different backing pointer).
+	tbl := getRowLockTable(mgr)
+	lookupKey := txnKeyID{collection: "w20_intern", docID: targetID}
+	shard := &tbl.shards[txnRowLockShardIndex(lookupKey)]
+	shard.mu.Lock()
+	entryBefore := shard.locks[lookupKey]
+	var storedKeyBefore txnKeyID
+	for k, v := range shard.locks {
+		if v == entryBefore {
+			storedKeyBefore = k
+			break
+		}
+	}
+	shard.mu.Unlock()
+	if entryBefore == nil || entryBefore.owner != tx1 || storedKeyBefore != lookupKey {
+		_ = tx1.Abort()
+		t.Fatalf("acquireRebaseLocksForCommitLocked did not acquire expected lock: entry=%v storedKey=%+v", entryBefore, storedKeyBefore)
+	}
+	if uintptr(unsafe.Pointer(unsafe.StringData(storedKeyBefore.docID))) == chunkPtr {
+		_ = tx1.Abort()
+		t.Fatalf("txnRowLockTable key still aliases batchDocChunks (ptr=%#x)", chunkPtr)
+	}
 
 	tx2, err := mgr.BeginTransaction(TransactionOptions{Isolation: IsolationReadCommitted})
 	if err != nil {
@@ -492,13 +687,19 @@ func TestW20_BatchDocChunksInternAndRecycleUnderContendedRebaseLock(t *testing.T
 		}
 	}
 
-	shard := &tbl.shards[txnRowLockShardIndex(lockKey)]
 	shard.mu.Lock()
-	entry := shard.locks[txnKeyID{collection: "w20_intern", docID: targetID}]
+	entry := shard.locks[lookupKey]
+	var storedKeyAfter txnKeyID
+	for k, v := range shard.locks {
+		if v == entry {
+			storedKeyAfter = k
+			break
+		}
+	}
 	shard.mu.Unlock()
-	if entry == nil || entry.owner != tx2 {
+	if entry == nil || entry.owner != tx2 || storedKeyAfter != lookupKey {
 		_ = tx2.Abort()
-		t.Fatalf("handed-off lock entry corrupted after poisoning recycled batchDocChunks: entry=%v", entry)
+		t.Fatalf("handed-off lock entry corrupted after poisoning recycled batchDocChunks: entry=%v storedKey=%+v", entry, storedKeyAfter)
 	}
 	if err := tx2.Abort(); err != nil {
 		t.Fatalf("tx2 Abort: %v", err)

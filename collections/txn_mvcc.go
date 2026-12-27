@@ -2340,12 +2340,46 @@ func (p *txnKeyIDSliceStrongPool) put(s []txnKeyID) {
 	}
 	clear(s[:c])
 	s = s[:0]
-	sz := int64(c) * int64(unsafe.Sizeof(txnKeyID{}))
+	const elemSize = int64(unsafe.Sizeof(txnKeyID{}))
+	sz := int64(c) * elemSize
 	p.mu.Lock()
-	if p.bytes+sz <= txnKeyIDSlicePoolMaxBytes {
-		p.free = append(p.free, s)
-		p.bytes += sz
+	if p.bytes+sz > txnKeyIDSlicePoolMaxBytes {
+		shortfall := p.bytes + sz - txnKeyIDSlicePoolMaxBytes
+		var evictable int64
+		for _, e := range p.free {
+			if cap(e) < c {
+				evictable += int64(cap(e)) * elemSize
+				if evictable >= shortfall {
+					break
+				}
+			}
+		}
+		if evictable < shortfall {
+			p.mu.Unlock()
+			return
+		}
+		for p.bytes+sz > txnKeyIDSlicePoolMaxBytes {
+			minIdx := -1
+			minCap := c
+			for i, e := range p.free {
+				if ec := cap(e); ec < minCap {
+					minCap = ec
+					minIdx = i
+				}
+			}
+			if minIdx < 0 {
+				p.mu.Unlock()
+				return
+			}
+			last := len(p.free) - 1
+			p.free[minIdx] = p.free[last]
+			p.free[last] = nil
+			p.free = p.free[:last]
+			p.bytes -= int64(minCap) * elemSize
+		}
 	}
+	p.free = append(p.free, s)
+	p.bytes += sz
 	p.mu.Unlock()
 }
 
@@ -2397,12 +2431,46 @@ func (p *txnAcquiredUndoSliceStrongPool) put(s []txnAcquiredUndo) {
 	}
 	clear(s[:c])
 	s = s[:0]
-	sz := int64(c) * int64(unsafe.Sizeof(txnAcquiredUndo{}))
+	const elemSize = int64(unsafe.Sizeof(txnAcquiredUndo{}))
+	sz := int64(c) * elemSize
 	p.mu.Lock()
-	if p.bytes+sz <= txnAcquiredUndoSlicePoolMaxBytes {
-		p.free = append(p.free, s)
-		p.bytes += sz
+	if p.bytes+sz > txnAcquiredUndoSlicePoolMaxBytes {
+		shortfall := p.bytes + sz - txnAcquiredUndoSlicePoolMaxBytes
+		var evictable int64
+		for _, e := range p.free {
+			if cap(e) < c {
+				evictable += int64(cap(e)) * elemSize
+				if evictable >= shortfall {
+					break
+				}
+			}
+		}
+		if evictable < shortfall {
+			p.mu.Unlock()
+			return
+		}
+		for p.bytes+sz > txnAcquiredUndoSlicePoolMaxBytes {
+			minIdx := -1
+			minCap := c
+			for i, e := range p.free {
+				if ec := cap(e); ec < minCap {
+					minCap = ec
+					minIdx = i
+				}
+			}
+			if minIdx < 0 {
+				p.mu.Unlock()
+				return
+			}
+			last := len(p.free) - 1
+			p.free[minIdx] = p.free[last]
+			p.free[last] = nil
+			p.free = p.free[:last]
+			p.bytes -= int64(minCap) * elemSize
+		}
 	}
+	p.free = append(p.free, s)
+	p.bytes += sz
 	p.mu.Unlock()
 }
 
@@ -7475,6 +7543,18 @@ func (tx *Transaction) checkKeyConflictOrRebaseWaitShardLocked(s *txnKeyVerShard
 // (colName, docID) order before m.txnCommitMu is acquired. Must be called with
 // tx.mu held and returns with tx.mu held. On error, only locks newly acquired
 // or upgraded by this call are rolled back.
+func (tx *Transaction) estimateRebaseKeyCountLocked() int {
+	estKeys := 0
+	tx.forEachColLocked(func(_ string, st *txnCollectionState) bool {
+		if st.stagedCreated || st.stagedDropped || st.schemaAltered || !st.hasAnyRebases() {
+			return true
+		}
+		estKeys += st.rebaseCount()
+		return true
+	})
+	return estKeys
+}
+
 func (tx *Transaction) acquireRebaseLocksForCommitLocked(ctx context.Context) error {
 	tbl := tx.getRowLockTable()
 	var done <-chan struct{}
@@ -7498,19 +7578,6 @@ func (tx *Transaction) acquireRebaseLocksForCommitLocked(ctx context.Context) er
 		if keys != nil {
 			clear(keys)
 			keys = keys[:0]
-		} else {
-			estKeys := 0
-			tx.forEachColLocked(func(_ string, st *txnCollectionState) bool {
-				if st.stagedCreated || st.stagedDropped || st.schemaAltered || !st.hasAnyRebases() {
-					return true
-				}
-				estKeys += st.rebaseCount()
-				return true
-			})
-			if estKeys == 0 {
-				return nil
-			}
-			keys = globalTxnKeyIDSlicePool.get(estKeys)
 		}
 		tx.forEachColLocked(func(colName string, st *txnCollectionState) bool {
 			if st.stagedCreated || st.stagedDropped || st.schemaAltered || !st.hasAnyRebases() {
@@ -7520,6 +7587,9 @@ func (tx *Transaction) acquireRebaseLocksForCommitLocked(ctx context.Context) er
 				k := txnKeyID{collection: colName, docID: docKey}
 				if prev, ok := tx.rowLocks[k]; ok && prev.isExclusive() {
 					continue
+				}
+				if keys == nil {
+					keys = globalTxnKeyIDSlicePool.get(tx.estimateRebaseKeyCountLocked())
 				}
 				k.docID = tx.internRowLockKeyIfInDocCloneInlineLocked(docKey)
 				keys = append(keys, k)
@@ -7532,6 +7602,9 @@ func (tx *Transaction) acquireRebaseLocksForCommitLocked(ctx context.Context) er
 					k := txnKeyID{collection: colName, docID: docKey}
 					if prev, ok := tx.rowLocks[k]; ok && prev.isExclusive() {
 						continue
+					}
+					if keys == nil {
+						keys = globalTxnKeyIDSlicePool.get(tx.estimateRebaseKeyCountLocked())
 					}
 					k.docID = tx.internRowLockKeyIfInDocCloneInlineLocked(docKey)
 					keys = append(keys, k)

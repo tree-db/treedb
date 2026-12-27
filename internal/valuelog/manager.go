@@ -2313,19 +2313,31 @@ func (f *File) finishGroupedFromPayloadTo(start int64, verifyCRC bool, expectedL
 	var decodeScratch []byte
 	pooledRaw := false
 	lockedLargeDecode := false
+	unlockLargeDecode := func() {
+		if lockedLargeDecode {
+			lockedLargeDecode = false
+			largeEncodedFrameDecodeMu.Unlock()
+		}
+	}
 	var err error
 	if encoded {
+		dictLookup := f.dictLookup
 		if rawLen > parallelPreadMaxTaskHintBytes {
+			if frame.DictID != 0 && dictLookup != nil {
+				dictBytes, dictErr := dictLookup(frame.DictID)
+				if dictErr != nil {
+					return nil, false, dictErr, true
+				}
+				dictLookup = func(uint64) ([]byte, error) { return dictBytes, nil }
+			}
 			largeEncodedFrameDecodeMu.Lock()
 			lockedLargeDecode = true
 		}
 		decodeScratch = f.takeDecodeScratch(decodeScratchCapForFrame(frame, rawLen))
 		pooledRaw = true
-		raw, err = decodeFramePayloadWithCipherTo(frame, framePayload, f.dictLookup, f.cipher, f.ID, uint64(start), rawLen, decodeScratch)
+		raw, err = decodeFramePayloadWithCipherTo(frame, framePayload, dictLookup, f.cipher, f.ID, uint64(start), rawLen, decodeScratch)
 	}
-	if lockedLargeDecode {
-		defer largeEncodedFrameDecodeMu.Unlock()
-	}
+	defer unlockLargeDecode()
 	if err != nil {
 		if pooledRaw {
 			f.releaseDecodeScratch(decodeScratch)
@@ -2348,6 +2360,7 @@ func (f *File) finishGroupedFromPayloadTo(start int64, verifyCRC bool, expectedL
 		if pooledRaw && !cachedRaw {
 			f.releaseDecodeScratch(raw)
 		}
+		unlockLargeDecode()
 		decoded, err := templ.DecodePayloadAppend(nil, encodedVal, func(id uint64) (templ.TemplateDef, error) {
 			return resolveTemplateDef(id, f.templateLookup, f.templateDefCache)
 		}, f.templateDecodeOpts)

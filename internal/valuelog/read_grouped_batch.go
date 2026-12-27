@@ -8,6 +8,7 @@ import (
 	"treedb.dev/engine/page"
 	"treedb.dev/internal/crc"
 	"treedb.dev/internal/limits"
+	templ "treedb.dev/internal/template"
 )
 
 // groupedRecordBatchRun returns the maximal contiguous run starting at i that
@@ -524,26 +525,36 @@ func (f *File) appendGroupedRecordBatchFromRecordBounded(header []byte, payload 
 	raw := framePayload
 	pooledRaw := false
 	lockedLargeDecode := false
+	unlockLargeDecode := func() {
+		if lockedLargeDecode {
+			lockedLargeDecode = false
+			largeEncodedFrameDecodeMu.Unlock()
+		}
+	}
 	if encoded {
+		dictLookup := f.dictLookup
 		if rawLen > parallelPreadMaxTaskHintBytes {
+			if frame.DictID != 0 && dictLookup != nil {
+				dictBytes, dictErr := dictLookup(frame.DictID)
+				if dictErr != nil {
+					return dictErr
+				}
+				dictLookup = func(uint64) ([]byte, error) { return dictBytes, nil }
+			}
 			largeEncodedFrameDecodeMu.Lock()
 			lockedLargeDecode = true
 		}
 		decodeDst := f.takeDecodeScratch(decodeScratchCapForFrame(frame, rawLen))
 		pooledRaw = true
-		raw, err = decodeFramePayloadWithCipherTo(frame, framePayload, f.dictLookup, f.cipher, first.FileID, first.Offset-4, rawLen, decodeDst)
+		raw, err = decodeFramePayloadWithCipherTo(frame, framePayload, dictLookup, f.cipher, first.FileID, first.Offset-4, rawLen, decodeDst)
 		if err != nil {
 			f.releaseDecodeScratch(decodeDst)
-			if lockedLargeDecode {
-				largeEncodedFrameDecodeMu.Unlock()
-			}
+			unlockLargeDecode()
 			return err
 		}
 		if uint32(len(raw)) != rawLen {
 			f.releaseDecodeScratch(raw)
-			if lockedLargeDecode {
-				largeEncodedFrameDecodeMu.Unlock()
-			}
+			unlockLargeDecode()
 			return ErrCorrupt
 		}
 	}
@@ -551,11 +562,11 @@ func (f *File) appendGroupedRecordBatchFromRecordBounded(header []byte, payload 
 		if pooledRaw {
 			f.releaseDecodeScratch(raw)
 		}
-		if lockedLargeDecode {
-			largeEncodedFrameDecodeMu.Unlock()
-		}
+		unlockLargeDecode()
 	}()
 
+	var deferredTemplIdx []int
+	var deferredTemplPayloads [][]byte
 	for i, ptr := range ptrs {
 		if bounded && budget.baseIdx+i >= 2 && budget.decodedBytes >= budget.maxDecodedBytes {
 			budget.written = i
@@ -571,7 +582,13 @@ func (f *File) appendGroupedRecordBatchFromRecordBounded(header []byte, payload 
 		if valEnd < valStart || valEnd > rawLen {
 			return ErrCorrupt
 		}
-		out, err := f.appendGroupedBatchValue(dst[i][:0], raw[valStart:valEnd])
+		valSlice := raw[valStart:valEnd]
+		if lockedLargeDecode && f.templateLookup != nil && templ.IsEncodedPayload(valSlice) {
+			deferredTemplIdx = append(deferredTemplIdx, i)
+			deferredTemplPayloads = append(deferredTemplPayloads, append([]byte(nil), valSlice...))
+			continue
+		}
+		out, err := f.appendGroupedBatchValue(dst[i][:0], valSlice)
 		if err != nil {
 			return err
 		}
@@ -589,6 +606,29 @@ func (f *File) appendGroupedRecordBatchFromRecordBounded(header []byte, payload 
 	if encoded && verifyCRC && f.groupedFrameCacheAllowsRaw(int(rawLen)) {
 		if f.groupedFrameCacheStoreWithRecordLen(start, verifyCRC, expectedLen, k, offsets, raw, true) {
 			pooledRaw = false
+		}
+	}
+	if pooledRaw {
+		f.releaseDecodeScratch(raw)
+		pooledRaw = false
+	}
+	unlockLargeDecode()
+	for di, idx := range deferredTemplIdx {
+		out, err := f.appendGroupedBatchValue(dst[idx][:0], deferredTemplPayloads[di])
+		if err != nil {
+			return err
+		}
+		if bounded && budget.baseIdx+idx >= 2 && budget.decodedBytes+len(out) > budget.maxDecodedBytes {
+			budget.written = idx
+			budget.stopped = true
+			break
+		}
+		dst[idx] = out
+		if bounded {
+			budget.decodedBytes += len(out)
+			if idx+1 > budget.written {
+				budget.written = idx + 1
+			}
 		}
 	}
 	return nil

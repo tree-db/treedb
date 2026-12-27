@@ -98,7 +98,7 @@ Operational guidance from the embedded Python suite:
 
 - **Durability vs. zero-ETL trade-off:** TreeDB ingests and compacts into a crash-durable (`command_wal_durable`, `sizing="columnar"`) local directory for repeated SQL/JSON analytics and durable mixed OLTP; one-off queries over existing Parquet or NDJSON files avoid ingest and compaction overhead in ephemeral scanners.
 - **Lossless JSON with declared typed columns:** Store raw JSON documents losslessly (`document_format="json"`, `retained_payload="non-column"`) while declaring frequently filtered or grouped paths as typed columns so analytical queries scan compressed columns directly; ad-hoc queries on undeclared paths reconstruct retained JSON.
-- **Read-only analytical reopen:** Open compacted databases with `read_only=True` for analytical queries and zero-copy `execute_arrow()` streaming, avoiding the `512 MiB` column-block cache cap used in writable mode.
+- **Read-only analytical reopen:** Open compacted databases with `sizing="columnar"` and `read_only=True` for analytical queries and zero-copy `execute_arrow()` streaming (the default `"embedded"` sizing keeps `read_only=True` KV-only). On 64-bit hosts, the columnar block cache defaults to `1.5 GiB` (overridable via `TREEDB_COLUMN_BLOCK_CACHE_MB` and trimmed under `GOMEMLIMIT`); a smaller explicit cap such as `512 MiB` can evict decoded string-dictionary blocks between wide queries.
 - **Bounded container memory caps:** Under tight Linux cgroup v2 memory limits (`MemorySwapMax=0`), set `GOMEMLIMIT` below the cgroup ceiling (for example `GOMEMLIMIT=2800MiB` in a `4 GiB` container) because Go's runtime does not read cgroup limits automatically.
 
 ## Building From Source

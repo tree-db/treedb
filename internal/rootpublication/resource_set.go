@@ -1254,7 +1254,155 @@ const (
 	stableResourceViewPhysicalCount
 )
 
+// deferredFrontierState batches exact-RID union and SHA-256 summary hashing
+// across a single unionStableResourceSets call. Each input frontier is still
+// validated via validateDurableFrontier on entry, while already-validated
+// entries in the view avoid O(B^2) re-validation and re-hashing on every step.
+type deferredFrontierEntry struct {
+	validated   bool
+	dirty       bool
+	inOrder     bool
+	nextCompact int
+	rids        []uint64
+}
+
+type deferredFrontierState struct {
+	inline   [stableResourceEntryLinearLookupLimit]deferredFrontierEntry
+	overflow []deferredFrontierEntry
+	hasDirty bool
+}
+
+func (state *deferredFrontierState) entry(index int) *deferredFrontierEntry {
+	if index < len(state.inline) {
+		return &state.inline[index]
+	}
+	overflowIndex := index - len(state.inline)
+	if overflowIndex >= len(state.overflow) {
+		needed := overflowIndex + 1
+		if needed <= cap(state.overflow) {
+			state.overflow = state.overflow[:needed]
+		} else {
+			grown := make([]deferredFrontierEntry, needed, max(needed, cap(state.overflow)*2))
+			copy(grown, state.overflow)
+			state.overflow = grown
+		}
+	}
+	return &state.overflow[overflowIndex]
+}
+
+func (state *deferredFrontierState) compatible(index int, existing, incoming DurableFrontier) bool {
+	acc := state.entry(index)
+	if !acc.validated {
+		if validateDurableFrontier(existing) != nil {
+			return false
+		}
+		acc.validated = true
+	}
+	return validateDurableFrontier(incoming) == nil
+}
+
+func (state *deferredFrontierState) merge(index int, dst *DurableFrontier, incoming DurableFrontier) {
+	if incoming.Bytes > dst.Bytes {
+		dst.Bytes = incoming.Bytes
+	}
+	if incoming.MaxLSN > dst.MaxLSN {
+		dst.MaxLSN = incoming.MaxLSN
+	}
+	var incomingRIDs []uint64
+	if incoming.exactRIDs != nil {
+		incomingRIDs = incoming.exactRIDs.values
+	}
+	if len(incomingRIDs) == 0 {
+		return
+	}
+	acc := state.entry(index)
+	if !acc.dirty {
+		var existingRIDs []uint64
+		if dst.exactRIDs != nil {
+			existingRIDs = dst.exactRIDs.values
+		}
+		if len(existingRIDs) == 0 {
+			dst.MaxRID = incoming.MaxRID
+			dst.RIDSetDigest = incoming.RIDSetDigest
+			dst.RIDCount = incoming.RIDCount
+			dst.RIDMin = incoming.RIDMin
+			dst.RIDMax = incoming.RIDMax
+			dst.exactRIDs = &exactRIDMembership{values: append([]uint64(nil), incomingRIDs...)}
+			return
+		}
+		if dst.RIDCount == incoming.RIDCount && dst.RIDSetDigest == incoming.RIDSetDigest && slices.Equal(existingRIDs, incomingRIDs) {
+			return
+		}
+		acc.dirty = true
+		acc.inOrder = true
+		acc.nextCompact = 4096
+		acc.rids = existingRIDs
+		dst.exactRIDs = nil
+		state.hasDirty = true
+	}
+	if acc.inOrder && len(acc.rids) > 0 {
+		last := acc.rids[len(acc.rids)-1]
+		if incomingRIDs[0] > last {
+			acc.rids = append(acc.rids, incomingRIDs...)
+			return
+		}
+		if len(acc.rids) == len(incomingRIDs) && acc.rids[0] == incomingRIDs[0] && last == incomingRIDs[len(incomingRIDs)-1] && slices.Equal(acc.rids, incomingRIDs) {
+			return
+		}
+		acc.inOrder = false
+	}
+	acc.rids = append(acc.rids, incomingRIDs...)
+	if !acc.inOrder && len(acc.rids) >= acc.nextCompact {
+		slices.Sort(acc.rids)
+		acc.rids = slices.Compact(acc.rids)
+		acc.inOrder = true
+		acc.nextCompact = max(4096, len(acc.rids)*2)
+	}
+}
+
+func (state *deferredFrontierState) finalize(entries []stableResourceEntry) {
+	if !state.hasDirty {
+		return
+	}
+	finalizeEntry := func(index int, acc *deferredFrontierEntry) {
+		if !acc.dirty {
+			return
+		}
+		rids := acc.rids
+		if !acc.inOrder {
+			slices.Sort(rids)
+			rids = slices.Compact(rids)
+		}
+		if len(rids) > 0 && len(rids)*2 < cap(rids) {
+			shrunk := make([]uint64, len(rids))
+			copy(shrunk, rids)
+			rids = shrunk
+		} else {
+			rids = rids[:len(rids):len(rids)]
+		}
+		summary := newExactRIDFrontierOwned(rids)
+		dst := &entries[index].frontier
+		dst.MaxRID = summary.MaxRID
+		dst.RIDSetDigest = summary.RIDSetDigest
+		dst.RIDCount = summary.RIDCount
+		dst.RIDMin = summary.RIDMin
+		dst.RIDMax = summary.RIDMax
+		dst.exactRIDs = summary.exactRIDs
+	}
+	limit := min(len(entries), len(state.inline))
+	for i := 0; i < limit; i++ {
+		finalizeEntry(i, &state.inline[i])
+	}
+	for i := range state.overflow {
+		finalizeEntry(len(state.inline)+i, &state.overflow[i])
+	}
+}
+
 func mergeViewEntry(entries *[]stableResourceEntry, lookup *stableResourceEntryLookup, incoming stableResourceEntry, mode stableResourceViewMode, work *StableResourceClosureWork) error {
+	return mergeViewEntryWithDeferred(entries, lookup, incoming, mode, work, nil)
+}
+
+func mergeViewEntryWithDeferred(entries *[]stableResourceEntry, lookup *stableResourceEntryLookup, incoming stableResourceEntry, mode stableResourceViewMode, work *StableResourceClosureWork, deferred *deferredFrontierState) error {
 	logicalKey := incoming.token.logicalKey()
 	if work != nil {
 		work.PhysicalEntryLookupProbes++
@@ -1286,8 +1434,19 @@ func mergeViewEntry(entries *[]stableResourceEntry, lookup *stableResourceEntryL
 		if !coalesce {
 			continue
 		}
-		if !existing.namespaceCompatible(incoming.token) || (mode != stableResourceViewValidatedCount && !frontierCompatible(entry.frontier, incoming.frontier)) {
+		if !existing.namespaceCompatible(incoming.token) {
 			return fmt.Errorf("%w: incompatible duplicate stable identity %+v", ErrResourceConflict, existing.identityKey())
+		}
+		if mode != stableResourceViewValidatedCount {
+			var frontierOK bool
+			if deferred != nil {
+				frontierOK = deferred.compatible(i, entry.frontier, incoming.frontier)
+			} else {
+				frontierOK = frontierCompatible(entry.frontier, incoming.frontier)
+			}
+			if !frontierOK {
+				return fmt.Errorf("%w: incompatible duplicate stable identity %+v", ErrResourceConflict, existing.identityKey())
+			}
 		}
 		if mode != stableResourceViewPhysicalPinned && mode != stableResourceViewPhysicalCount {
 			if err := mergeStableLogicalObligations(&entry.logicalObligations, incoming.logicalObligations); err != nil {
@@ -1295,7 +1454,11 @@ func mergeViewEntry(entries *[]stableResourceEntry, lookup *stableResourceEntryL
 			}
 		}
 		if mode != stableResourceViewValidatedCount && mode != stableResourceViewPhysicalCount {
-			entry.frontier = maxFrontier(entry.frontier, incoming.frontier)
+			if deferred != nil {
+				deferred.merge(i, &entry.frontier, incoming.frontier)
+			} else {
+				entry.frontier = maxFrontier(entry.frontier, incoming.frontier)
+			}
 			mergeStableResourceDescriptorIdentity(entry, incoming.logicalLane, incoming.resourceID, incoming.diagnosticPath)
 			for field := range incoming.reachability.reachableFields() {
 				entry.reachability.addReachable(field)
@@ -1341,6 +1504,10 @@ func mergeViewEntry(entries *[]stableResourceEntry, lookup *stableResourceEntryL
 }
 
 func mergeViewEntryLinear(entries *[]stableResourceEntry, incoming stableResourceEntry, mode stableResourceViewMode, work *StableResourceClosureWork) error {
+	return mergeViewEntryLinearWithDeferred(entries, incoming, mode, work, nil)
+}
+
+func mergeViewEntryLinearWithDeferred(entries *[]stableResourceEntry, incoming stableResourceEntry, mode stableResourceViewMode, work *StableResourceClosureWork, deferred *deferredFrontierState) error {
 	logicalKey := incoming.token.logicalKey()
 	if work != nil {
 		work.PhysicalEntryLookupProbes++
@@ -1361,8 +1528,19 @@ func mergeViewEntryLinear(entries *[]stableResourceEntry, incoming stableResourc
 		if !coalesce {
 			continue
 		}
-		if !existing.namespaceCompatible(incoming.token) || (mode != stableResourceViewValidatedCount && !frontierCompatible(entry.frontier, incoming.frontier)) {
+		if !existing.namespaceCompatible(incoming.token) {
 			return fmt.Errorf("%w: incompatible duplicate stable identity %+v", ErrResourceConflict, existing.identityKey())
+		}
+		if mode != stableResourceViewValidatedCount {
+			var frontierOK bool
+			if deferred != nil {
+				frontierOK = deferred.compatible(i, entry.frontier, incoming.frontier)
+			} else {
+				frontierOK = frontierCompatible(entry.frontier, incoming.frontier)
+			}
+			if !frontierOK {
+				return fmt.Errorf("%w: incompatible duplicate stable identity %+v", ErrResourceConflict, existing.identityKey())
+			}
 		}
 		if mode != stableResourceViewPhysicalPinned && mode != stableResourceViewPhysicalCount {
 			if err := mergeStableLogicalObligations(&entry.logicalObligations, incoming.logicalObligations); err != nil {
@@ -1370,7 +1548,11 @@ func mergeViewEntryLinear(entries *[]stableResourceEntry, incoming stableResourc
 			}
 		}
 		if mode != stableResourceViewValidatedCount && mode != stableResourceViewPhysicalCount {
-			entry.frontier = maxFrontier(entry.frontier, incoming.frontier)
+			if deferred != nil {
+				deferred.merge(i, &entry.frontier, incoming.frontier)
+			} else {
+				entry.frontier = maxFrontier(entry.frontier, incoming.frontier)
+			}
 			mergeStableResourceDescriptorIdentity(entry, incoming.logicalLane, incoming.resourceID, incoming.diagnosticPath)
 			for field := range incoming.reachability.reachableFields() {
 				entry.reachability.addReachable(field)
@@ -5070,6 +5252,7 @@ func unionStableResourceSets(mode stableResourceViewMode, sets ...*StableResourc
 	view.owner.Store(uint32(ResourceOwnerView))
 	single := singleStableResourceSet(sets)
 	lookup := stableResourceEntryLookup{}
+	var deferred deferredFrontierState
 	var evidenceCandidates map[ResourceKind][]stableLogicalMembershipEvidence
 	var inheritedDirectory *DependencyDirectoryV2
 	for _, set := range sets {
@@ -5147,12 +5330,12 @@ func unionStableResourceSets(mode stableResourceViewMode, sets ...*StableResourc
 			}
 			var err error
 			if lookup.logical == nil && len(view.entries) < stableResourceEntryLinearLookupLimit {
-				err = mergeViewEntryLinear(&view.entries, *entry, mode, nil)
+				err = mergeViewEntryLinearWithDeferred(&view.entries, *entry, mode, nil, &deferred)
 			} else {
 				if lookup.logical == nil {
 					lookup = newStableResourceEntryLookup(view.entries)
 				}
-				err = mergeViewEntry(&view.entries, &lookup, *entry, mode, nil)
+				err = mergeViewEntryWithDeferred(&view.entries, &lookup, *entry, mode, nil, &deferred)
 			}
 			if err != nil {
 				mergeErr = err
@@ -5168,6 +5351,7 @@ func unionStableResourceSets(mode stableResourceViewMode, sets ...*StableResourc
 	if mode == stableResourceViewValidatedCount || mode == stableResourceViewPhysicalCount {
 		return view, nil
 	}
+	deferred.finalize(view.entries)
 	sortStableResourceEntries(view.entries)
 	if len(evidenceCandidates) != 0 {
 		view.extras = &stableResourceSetExtras{logicalMembershipEvidence: stableUnionLogicalMembershipEvidence(view.entries, evidenceCandidates)}

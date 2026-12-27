@@ -10,7 +10,6 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
-	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -332,15 +331,31 @@ func cloneStableLogicalObligations(obligations []StableLogicalObligation) []Stab
 }
 
 func NewRIDFrontier(rids []uint64) DurableFrontier {
-	ordered := append([]uint64(nil), rids...)
-	sort.Slice(ordered, func(i, j int) bool { return ordered[i] < ordered[j] })
-	unique := ordered[:0]
-	for _, rid := range ordered {
-		if len(unique) == 0 || unique[len(unique)-1] != rid {
-			unique = append(unique, rid)
+	if len(rids) == 0 {
+		return DurableFrontier{}
+	}
+	ordered := make([]uint64, len(rids))
+	copy(ordered, rids)
+	sorted := true
+	for i := 1; i < len(ordered); i++ {
+		if ordered[i-1] >= ordered[i] {
+			sorted = false
+			break
 		}
 	}
-	return newExactRIDFrontier(unique)
+	unique := ordered
+	if !sorted {
+		slices.Sort(ordered)
+		unique = slices.Compact(ordered)
+		if len(unique)*2 < cap(unique) {
+			shrunk := make([]uint64, len(unique))
+			copy(shrunk, unique)
+			unique = shrunk
+		} else {
+			unique = unique[:len(unique):len(unique)]
+		}
+	}
+	return newExactRIDFrontierOwned(unique)
 }
 
 // RIDs returns a sorted, unique copy of the exact external-RID membership.
@@ -360,6 +375,16 @@ func newExactRIDFrontier(sortedUnique []uint64) DurableFrontier {
 	return frontier
 }
 
+// newExactRIDFrontierOwned takes ownership of an already-allocated sorted,
+// unique slice without cloning it a second time.
+func newExactRIDFrontierOwned(sortedUnique []uint64) DurableFrontier {
+	frontier := exactRIDSummary(sortedUnique)
+	if len(sortedUnique) != 0 {
+		frontier.exactRIDs = &exactRIDMembership{values: sortedUnique}
+	}
+	return frontier
+}
+
 // exactRIDSummary validates/digests actual operands using fixed local byte
 // storage. Constructors and validators share this exact encoding.
 func exactRIDSummary(values []uint64) DurableFrontier {
@@ -369,11 +394,27 @@ func exactRIDSummary(values []uint64) DurableFrontier {
 	}
 	frontier.RIDMin, frontier.RIDMax = values[0], values[len(values)-1]
 	frontier.MaxRID = frontier.RIDMax
+	const chunkRIDs = 64
+	if len(values) <= chunkRIDs {
+		var buf [chunkRIDs * 8]byte
+		for i, rid := range values {
+			binary.LittleEndian.PutUint64(buf[i*8:], rid)
+		}
+		frontier.RIDSetDigest = sha256.Sum256(buf[:len(values)*8])
+		return frontier
+	}
 	h := sha256.New()
-	var raw [8]byte
-	for _, rid := range values {
-		binary.LittleEndian.PutUint64(raw[:], rid)
-		_, _ = h.Write(raw[:])
+	var buf [chunkRIDs * 8]byte
+	for len(values) > 0 {
+		chunk := values
+		if len(chunk) > chunkRIDs {
+			chunk = chunk[:chunkRIDs]
+		}
+		for i, rid := range chunk {
+			binary.LittleEndian.PutUint64(buf[i*8:], rid)
+		}
+		_, _ = h.Write(buf[:len(chunk)*8])
+		values = values[len(chunk):]
 	}
 	h.Sum(frontier.RIDSetDigest[:0])
 	return frontier
@@ -394,13 +435,25 @@ func validateDurableFrontier(frontier DurableFrontier) error {
 		}
 		return nil
 	}
-	want := exactRIDSummary(frontier.exactRIDs.values)
-	if want.RIDCount != frontier.RIDCount || want.RIDMin != frontier.RIDMin || want.RIDMax != frontier.RIDMax ||
-		want.MaxRID != frontier.MaxRID || want.RIDSetDigest != frontier.RIDSetDigest {
+	values := frontier.exactRIDs.values
+	if uint64(len(values)) != frontier.RIDCount {
 		return fmt.Errorf("%w: exact RID membership disagrees with summary", ErrUnresolvedResource)
 	}
-	for i, rid := range frontier.exactRIDs.values {
-		if i > 0 && frontier.exactRIDs.values[i-1] >= rid {
+	if len(values) == 0 {
+		if frontier.RIDMin != 0 || frontier.RIDMax != 0 || frontier.MaxRID != 0 || frontier.RIDSetDigest != [32]byte{} {
+			return fmt.Errorf("%w: exact RID membership disagrees with summary", ErrUnresolvedResource)
+		}
+		return nil
+	}
+	if values[0] != frontier.RIDMin || values[len(values)-1] != frontier.RIDMax || values[len(values)-1] != frontier.MaxRID {
+		return fmt.Errorf("%w: exact RID membership disagrees with summary", ErrUnresolvedResource)
+	}
+	want := exactRIDSummary(values)
+	if want.RIDSetDigest != frontier.RIDSetDigest {
+		return fmt.Errorf("%w: exact RID membership disagrees with summary", ErrUnresolvedResource)
+	}
+	for i := 1; i < len(values); i++ {
+		if values[i-1] >= values[i] {
 			return fmt.Errorf("%w: exact RID membership is not sorted and unique", ErrUnresolvedResource)
 		}
 	}
@@ -1204,16 +1257,56 @@ func frontierCompatible(older, newer DurableFrontier) bool {
 }
 
 func maxFrontier(older, newer DurableFrontier) DurableFrontier {
-	out := cloneDurableFrontier(older)
-	if newer.Bytes > out.Bytes {
-		out.Bytes = newer.Bytes
+	bytesMax := older.Bytes
+	if newer.Bytes > bytesMax {
+		bytesMax = newer.Bytes
 	}
-	if newer.MaxLSN > out.MaxLSN {
-		out.MaxLSN = newer.MaxLSN
+	lsnMax := older.MaxLSN
+	if newer.MaxLSN > lsnMax {
+		lsnMax = newer.MaxLSN
 	}
-	olderRIDs, newerRIDs := older.RIDs(), newer.RIDs()
-	if len(olderRIDs) != 0 || len(newerRIDs) != 0 {
-		union := make([]uint64, 0, len(olderRIDs)+len(newerRIDs))
+	var olderRIDs, newerRIDs []uint64
+	if older.exactRIDs != nil {
+		olderRIDs = older.exactRIDs.values
+	}
+	if newer.exactRIDs != nil {
+		newerRIDs = newer.exactRIDs.values
+	}
+	if len(olderRIDs) == 0 && len(newerRIDs) == 0 {
+		out := cloneDurableFrontier(older)
+		out.Bytes = bytesMax
+		out.MaxLSN = lsnMax
+		return out
+	}
+	if len(newerRIDs) == 0 {
+		out := cloneDurableFrontier(older)
+		out.Bytes = bytesMax
+		out.MaxLSN = lsnMax
+		return out
+	}
+	if len(olderRIDs) == 0 {
+		out := cloneDurableFrontier(newer)
+		out.Bytes = bytesMax
+		out.MaxLSN = lsnMax
+		return out
+	}
+	if older.RIDCount == newer.RIDCount && older.RIDSetDigest == newer.RIDSetDigest && slices.Equal(olderRIDs, newerRIDs) {
+		out := cloneDurableFrontier(older)
+		out.Bytes = bytesMax
+		out.MaxLSN = lsnMax
+		return out
+	}
+	var union []uint64
+	if olderRIDs[len(olderRIDs)-1] < newerRIDs[0] {
+		union = make([]uint64, len(olderRIDs)+len(newerRIDs))
+		copy(union, olderRIDs)
+		copy(union[len(olderRIDs):], newerRIDs)
+	} else if newerRIDs[len(newerRIDs)-1] < olderRIDs[0] {
+		union = make([]uint64, len(olderRIDs)+len(newerRIDs))
+		copy(union, newerRIDs)
+		copy(union[len(newerRIDs):], olderRIDs)
+	} else {
+		union = make([]uint64, 0, len(olderRIDs)+len(newerRIDs))
 		i, j := 0, 0
 		for i < len(olderRIDs) || j < len(newerRIDs) {
 			var next uint64
@@ -1233,10 +1326,17 @@ func maxFrontier(older, newer DurableFrontier) DurableFrontier {
 				union = append(union, next)
 			}
 		}
-		ridFrontier := newExactRIDFrontier(union)
-		out.MaxRID, out.RIDSetDigest, out.RIDCount = ridFrontier.MaxRID, ridFrontier.RIDSetDigest, ridFrontier.RIDCount
-		out.RIDMin, out.RIDMax, out.exactRIDs = ridFrontier.RIDMin, ridFrontier.RIDMax, ridFrontier.exactRIDs
+		if len(union)*2 < cap(union) {
+			shrunk := make([]uint64, len(union))
+			copy(shrunk, union)
+			union = shrunk
+		} else {
+			union = union[:len(union):len(union)]
+		}
 	}
+	out := newExactRIDFrontierOwned(union)
+	out.Bytes = bytesMax
+	out.MaxLSN = lsnMax
 	return out
 }
 

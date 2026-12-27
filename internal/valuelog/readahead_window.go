@@ -5,11 +5,100 @@ import (
 	"sync"
 )
 
-type readAheadOverflowBuf struct {
-	data []byte
+const (
+	readAheadSlotBufPoolMaxBytes   = 12 << 20 // 12 MiB retained across all buckets
+	readAheadSlotBufPoolMaxEntries = 32
+)
+
+var readAheadSlotBufClassSizes = [...]int{
+	128 << 10, // 128 KiB (1 slot)
+	256 << 10, // 256 KiB (2 slots)
+	512 << 10, // 512 KiB (4 slots)
+	1 << 20,   // 1 MiB   (8 slots)
+	2 << 20,   // 2 MiB   (16 slots)
+	3 << 20,   // 3 MiB   (24 slots)
 }
 
-var readAheadOverflowBufPool sync.Pool
+type readAheadSlotBufFreelist struct {
+	mu         sync.Mutex
+	buckets    [len(readAheadSlotBufClassSizes)][][]byte
+	entries    int
+	totalBytes int
+}
+
+var readAheadSlotBufPool readAheadSlotBufFreelist
+
+func readAheadSlotBufClassIndex(need int) int {
+	for i, size := range readAheadSlotBufClassSizes {
+		if need <= size {
+			return i
+		}
+	}
+	return -1
+}
+
+func readAheadSlotBufExactClassIndex(capBytes int) int {
+	for i, size := range readAheadSlotBufClassSizes {
+		if capBytes == size {
+			return i
+		}
+	}
+	return -1
+}
+
+// getReadAheadSlotBuf returns a slice with len == cap == bucketCap (rounded up
+// to the smallest pool bucket >= need) from the bounded freelist, or allocates
+// a fresh slice of size bucketCap on miss. Needs exceeding the largest bucket
+// (3 MiB) are allocated directly and never pooled.
+func getReadAheadSlotBuf(need int) []byte {
+	if need <= 0 {
+		return nil
+	}
+	idx := readAheadSlotBufClassIndex(need)
+	if idx < 0 {
+		return make([]byte, need)
+	}
+	bucketCap := readAheadSlotBufClassSizes[idx]
+	readAheadSlotBufPool.mu.Lock()
+	bkt := readAheadSlotBufPool.buckets[idx]
+	if n := len(bkt); n > 0 {
+		b := bkt[n-1]
+		bkt[n-1] = nil
+		readAheadSlotBufPool.buckets[idx] = bkt[:n-1]
+		readAheadSlotBufPool.entries--
+		readAheadSlotBufPool.totalBytes -= cap(b)
+		readAheadSlotBufPool.mu.Unlock()
+		return b[:bucketCap]
+	}
+	readAheadSlotBufPool.mu.Unlock()
+	return make([]byte, bucketCap)
+}
+
+// putReadAheadSlotBuf returns buf to the bounded class freelist when its
+// capacity matches a pool bucket and both global entry and byte ceilings allow.
+// Slices with cap < 128 KiB, cap > 3 MiB, or non-bucket capacities are dropped.
+func putReadAheadSlotBuf(buf []byte) bool {
+	c := cap(buf)
+	if c < readAheadSlotBufClassSizes[0] || c > readAheadSlotBufClassSizes[len(readAheadSlotBufClassSizes)-1] {
+		return false
+	}
+	idx := readAheadSlotBufExactClassIndex(c)
+	if idx < 0 {
+		return false
+	}
+	buf = buf[:0]
+	readAheadSlotBufPool.mu.Lock()
+	if readAheadSlotBufPool.entries >= readAheadSlotBufPoolMaxEntries ||
+		readAheadSlotBufPool.totalBytes+c > readAheadSlotBufPoolMaxBytes {
+		readAheadSlotBufPool.mu.Unlock()
+		return false
+	}
+	readAheadSlotBufPool.buckets[idx] = append(readAheadSlotBufPool.buckets[idx], buf)
+	readAheadSlotBufPool.entries++
+	readAheadSlotBufPool.totalBytes += c
+	readAheadSlotBufPool.mu.Unlock()
+	return true
+}
 
 const (
 	readAheadWindowSlots            = 24
@@ -50,7 +139,6 @@ type ReadAheadWindow struct {
 	clock         uint64
 	buf           []byte
 	txBuf         []byte
-	txBufObj      *readAheadOverflowBuf
 	reads         uint64
 	hits          uint64
 	adaptiveRamp  bool
@@ -240,20 +328,12 @@ func (w *ReadAheadWindow) rollbackSpeculative() {
 }
 
 func (w *ReadAheadWindow) releaseTxBufLocked() {
-	if w.txBuf == nil && w.txBufObj == nil {
+	if w.txBuf == nil {
 		return
 	}
-	b := w.txBuf[:0]
-	obj := w.txBufObj
+	b := w.txBuf
 	w.txBuf = nil
-	w.txBufObj = nil
-	if cap(b) >= readAheadWindowSlotBytes && cap(b) <= maxSpeculativeWindowBytes {
-		if obj == nil {
-			obj = &readAheadOverflowBuf{}
-		}
-		obj.data = b
-		readAheadOverflowBufPool.Put(obj)
-	}
+	putReadAheadSlotBuf(b)
 }
 
 func (w *ReadAheadWindow) isSlotPinnedLocked(i int) bool {
@@ -275,17 +355,6 @@ func (w *ReadAheadWindow) ensureSlotBufLocked(slotIdx int) {
 		if len(w.txBuf) >= needCap {
 			return
 		}
-		if w.txBuf == nil {
-			if pooled, ok := readAheadOverflowBufPool.Get().(*readAheadOverflowBuf); ok && pooled != nil {
-				w.txBufObj = pooled
-				b := pooled.data
-				if cap(b) >= needCap {
-					w.txBuf = b[:needCap]
-					return
-				}
-				w.txBuf = b[:0]
-			}
-		}
 		if cap(w.txBuf) >= needCap {
 			w.txBuf = w.txBuf[:needCap]
 			return
@@ -297,9 +366,11 @@ func (w *ReadAheadWindow) ensureSlotBufLocked(slotIdx int) {
 		if nextCap < needCap {
 			nextCap = needCap
 		}
-		nextBuf := make([]byte, nextCap)
-		copy(nextBuf, w.txBuf)
+		nextBuf := getReadAheadSlotBuf(nextCap)
+		old := w.txBuf
+		copy(nextBuf, old)
 		w.txBuf = nextBuf
+		putReadAheadSlotBuf(old)
 		return
 	}
 	needCap := (slotIdx + 1) * readAheadWindowSlotBytes
@@ -317,9 +388,11 @@ func (w *ReadAheadWindow) ensureSlotBufLocked(slotIdx int) {
 	if nextCap < needCap {
 		nextCap = needCap
 	}
-	nextBuf := make([]byte, nextCap)
-	copy(nextBuf, w.buf)
+	nextBuf := getReadAheadSlotBuf(nextCap)
+	old := w.buf
+	copy(nextBuf, old)
 	w.buf = nextBuf
+	putReadAheadSlotBuf(old)
 }
 
 func (w *ReadAheadWindow) selectUnpinnedSlotLocked(fileID uint32, base io.ReaderAt) (int, bool) {
@@ -349,8 +422,8 @@ func (w *ReadAheadWindow) selectUnpinnedSlotLocked(fileID uint32, base io.Reader
 	return evict, true
 }
 
-// ReleaseBacking returns the backing buffer for pool retention and resets the
-// window metadata.
+// ReleaseBacking transfers ownership of the backing buffer back to the caller
+// (it does not return buf to the internal pool) and resets the window metadata.
 func (w *ReadAheadWindow) ReleaseBacking() []byte {
 	if w == nil {
 		return nil
@@ -361,7 +434,9 @@ func (w *ReadAheadWindow) ReleaseBacking() []byte {
 	return buf
 }
 
-// InstallBacking installs a previously retained backing buffer.
+// InstallBacking installs a previously retained backing buffer, transferring
+// exclusive ownership of buf to the ReadAheadWindow (it may be copied and
+// returned to the internal pool if the window grows beyond cap(buf)).
 func (w *ReadAheadWindow) InstallBacking(buf []byte) {
 	if w == nil {
 		return

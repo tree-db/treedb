@@ -78,32 +78,12 @@ func tryGetReadAheadSlotBuf(need int) []byte {
 	return nil
 }
 
-// tryGetLargestReadAheadSlotBuf pops the largest already-retained pooled
-// slice whose capacity is >= need, returning nil without allocating if none is
-// available.
-func tryGetLargestReadAheadSlotBuf(need int) []byte {
-	if need <= 0 {
-		return nil
+func readAheadSlotBucketCap(need int) int {
+	idx := readAheadSlotBufClassIndex(need)
+	if idx < 0 {
+		return need
 	}
-	minIdx := readAheadSlotBufClassIndex(need)
-	if minIdx < 0 {
-		return nil
-	}
-	readAheadSlotBufPool.mu.Lock()
-	for idx := len(readAheadSlotBufClassSizes) - 1; idx >= minIdx; idx-- {
-		bkt := readAheadSlotBufPool.buckets[idx]
-		if n := len(bkt); n > 0 {
-			b := bkt[n-1]
-			bkt[n-1] = nil
-			readAheadSlotBufPool.buckets[idx] = bkt[:n-1]
-			readAheadSlotBufPool.entries--
-			readAheadSlotBufPool.totalBytes -= cap(b)
-			readAheadSlotBufPool.mu.Unlock()
-			return b[:readAheadSlotBufClassSizes[idx]]
-		}
-	}
-	readAheadSlotBufPool.mu.Unlock()
-	return nil
+	return readAheadSlotBufClassSizes[idx]
 }
 
 // getReadAheadSlotBuf returns a slice with len == cap == bucketCap (rounded up
@@ -501,21 +481,18 @@ func (w *ReadAheadWindow) slotBufLocked(slotIdx int) []byte {
 func (w *ReadAheadWindow) ensureSlotBufLocked(slotIdx int) {
 	if slotIdx >= readAheadWindowSlots {
 		needCap := (slotIdx - readAheadWindowSlots + 1) * readAheadWindowSlotBytes
+		demandCap := readAheadSlotBucketCap(needCap)
+		if demandCap > maxSpeculativeWindowBytes {
+			demandCap = maxSpeculativeWindowBytes
+		}
+		if demandCap > w.txBufHighWaterCap {
+			w.txBufHighWaterCap = demandCap
+		}
 		if len(w.txBuf) >= needCap {
 			return
 		}
-		if w.txBuf == nil {
-			var pooled []byte
-			if w.txBufHighWaterCap >= needCap && w.txBufHighWaterCap <= maxSpeculativeWindowBytes {
-				pooled = tryGetReadAheadSlotBuf(w.txBufHighWaterCap)
-			}
-			if pooled == nil {
-				pooled = tryGetLargestReadAheadSlotBuf(needCap)
-			}
-			if pooled != nil {
-				if cap(pooled) > w.txBufHighWaterCap && cap(pooled) <= maxSpeculativeWindowBytes {
-					w.txBufHighWaterCap = cap(pooled)
-				}
+		if w.txBuf == nil && w.txBufHighWaterCap > needCap {
+			if pooled := tryGetReadAheadSlotBuf(w.txBufHighWaterCap); pooled != nil {
 				w.txBuf = pooled
 				return
 			}
@@ -532,9 +509,6 @@ func (w *ReadAheadWindow) ensureSlotBufLocked(slotIdx int) {
 			nextCap = needCap
 		}
 		nextBuf := getReadAheadSlotBuf(nextCap)
-		if cap(nextBuf) > w.txBufHighWaterCap && cap(nextBuf) <= maxSpeculativeWindowBytes {
-			w.txBufHighWaterCap = cap(nextBuf)
-		}
 		old := w.txBuf
 		copy(nextBuf, old)
 		w.txBuf = nextBuf

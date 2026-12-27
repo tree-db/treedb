@@ -503,8 +503,38 @@ func TestW21ReadAheadWindow_TxBufHighWaterReuse(t *testing.T) {
 	}
 	win.releaseTxBufLocked()
 
+	// Fresh 1-slot speculative pass must take the smallest fitting class
+	// (128 KiB) rather than stealing the pool's last 3 MiB buffer, leaving the
+	// 3 MiB buffer available for a concurrent baseline window.
+	resetReadAheadSlotBufPoolForTest()
+	seeded3M := make([]byte, 3<<20)
+	seeded3MPtr := unsafe.SliceData(seeded3M[:1])
+	if !putReadAheadSlotBuf(seeded3M) {
+		t.Fatalf("failed to seed 3 MiB buffer")
+	}
+	var specWin ReadAheadWindow
+	specWin.beginSpeculative()
+	specWin.ensureSlotBufLocked(readAheadWindowSlots + 0)
+	if cap(specWin.txBuf) != 128<<10 {
+		t.Fatalf("1-slot speculative pass took cap=%d, want 128 KiB", cap(specWin.txBuf))
+	}
+	if specWin.txBufHighWaterCap != 128<<10 {
+		t.Fatalf("1-slot speculative pass recorded hwm=%d, want 128 KiB", specWin.txBufHighWaterCap)
+	}
+	var baseWin ReadAheadWindow
+	baseWin.ensureSlotBufLocked(readAheadWindowSlots - 1) // 3 MiB baseline
+	if cap(baseWin.buf) != 3<<20 || unsafe.SliceData(baseWin.buf[:1]) != seeded3MPtr {
+		t.Fatalf("concurrent baseline window did not claim seeded 3 MiB buffer: cap=%d ptr=%p want=%p",
+			cap(baseWin.buf), unsafe.SliceData(baseWin.buf[:1]), seeded3MPtr)
+	}
+	specWin.Reset()
+	if specWin.txBufHighWaterCap != 128<<10 {
+		t.Fatalf("after Reset: 1-slot speculative hwm=%d, want 128 KiB", specWin.txBufHighWaterCap)
+	}
+	putReadAheadSlotBuf(baseWin.ReleaseBacking())
+
 	// ReleaseBacking clears txBufHighWaterCap so a subsequent pass starts lazy
-	// when no larger buffer is idle in the pool.
+	// even when a 3 MiB buffer is idle in the pool.
 	_ = win.ReleaseBacking()
 	if win.txBufHighWaterCap != 0 {
 		t.Fatalf("ReleaseBacking did not clear txBufHighWaterCap: got %d", win.txBufHighWaterCap)
@@ -517,7 +547,6 @@ func TestW21ReadAheadWindow_TxBufHighWaterReuse(t *testing.T) {
 	win.releaseTxBufLocked()
 
 	// InstallBacking also clears txBufHighWaterCap.
-	resetReadAheadSlotBufPoolForTest()
 	win.InstallBacking(nil)
 	if win.txBufHighWaterCap != 0 {
 		t.Fatalf("InstallBacking did not clear txBufHighWaterCap: got %d", win.txBufHighWaterCap)
@@ -527,39 +556,6 @@ func TestW21ReadAheadWindow_TxBufHighWaterReuse(t *testing.T) {
 		t.Fatalf("after InstallBacking cap=%d, want lazy 128 KiB", cap(win.txBuf))
 	}
 	win.releaseTxBufLocked()
-
-	// Fresh window against a seeded 3 MiB bucket reuses the idle 3 MiB buffer
-	// on slot 24 with zero growth copies and zero allocations across all 24
-	// overflow slots (24..47).
-	resetReadAheadSlotBufPoolForTest()
-	seeded3M := make([]byte, 3<<20)
-	seeded3MPtr := unsafe.SliceData(seeded3M[:1])
-	if !putReadAheadSlotBuf(seeded3M) {
-		t.Fatalf("failed to seed 3 MiB buffer")
-	}
-	var fresh ReadAheadWindow
-	fresh.ensureSlotBufLocked(readAheadWindowSlots + 0)
-	if cap(fresh.txBuf) != 3<<20 || unsafe.SliceData(fresh.txBuf[:1]) != seeded3MPtr {
-		t.Fatalf("fresh window did not reuse seeded 3 MiB buffer: cap=%d ptr=%p want=%p",
-			cap(fresh.txBuf), unsafe.SliceData(fresh.txBuf[:1]), seeded3MPtr)
-	}
-	for slotIdx := readAheadWindowSlots + 1; slotIdx < readAheadWindowTotalSlots; slotIdx++ {
-		fresh.ensureSlotBufLocked(slotIdx)
-		if unsafe.SliceData(fresh.txBuf[:1]) != seeded3MPtr {
-			t.Fatalf("fresh window slot %d replaced reused 3 MiB buffer", slotIdx)
-		}
-	}
-	fresh.releaseTxBufLocked()
-	freshAllocs := testing.AllocsPerRun(50, func() {
-		var w ReadAheadWindow
-		for slotIdx := readAheadWindowSlots; slotIdx < readAheadWindowTotalSlots; slotIdx++ {
-			w.ensureSlotBufLocked(slotIdx)
-		}
-		w.releaseTxBufLocked()
-	})
-	if freshAllocs != 0 {
-		t.Fatalf("fresh window against seeded 3 MiB allocs/op=%v, want 0", freshAllocs)
-	}
 	assertReadAheadSlotBufPoolInvariants(t)
 }
 

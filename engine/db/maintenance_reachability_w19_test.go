@@ -177,11 +177,12 @@ func TestW19Reach_ErrorPathReturnsBuffersNoDoublePutOrLeak(t *testing.T) {
 	// and verify every borrowed buffer is released exactly once before scan exit.
 	prevProcs := runtime.GOMAXPROCS(1)
 	defer runtime.GOMAXPROCS(prevProcs)
-	origNew := reachabilityScannedPtrBufPool.New
+	origNew := reachabilityScannedPtrBufPool.setNewHook(nil)
 	origHook := reachabilityScannedPtrReleaseHook
 	defer func() {
-		reachabilityScannedPtrBufPool.New = origNew
+		reachabilityScannedPtrBufPool.setNewHook(origNew)
 		reachabilityScannedPtrReleaseHook = origHook
+		drainReachabilitySlicePools()
 	}()
 
 	var (
@@ -194,17 +195,16 @@ func TestW19Reach_ErrorPathReturnsBuffersNoDoublePutOrLeak(t *testing.T) {
 		borrowedPtrs = nil
 		releasedCount = make(map[*[]scannedPtr]int)
 		trackMu.Unlock()
-		runtime.GC()
-		runtime.GC()
+		drainReachabilitySlicePools()
 	}
-	reachabilityScannedPtrBufPool.New = func() any {
+	reachabilityScannedPtrBufPool.setNewHook(func() *[]scannedPtr {
 		buf := make([]scannedPtr, 0, 64)
 		bp := &buf
 		trackMu.Lock()
 		borrowedPtrs = append(borrowedPtrs, bp)
 		trackMu.Unlock()
 		return bp
-	}
+	})
 	reachabilityScannedPtrReleaseHook = func(bp *[]scannedPtr) {
 		trackMu.Lock()
 		releasedCount[bp]++
@@ -260,7 +260,7 @@ func TestW19Reach_ErrorPathReturnsBuffersNoDoublePutOrLeak(t *testing.T) {
 	}
 
 	// Restore pool hooks before cap-bound checks and post-error equivalence scan.
-	reachabilityScannedPtrBufPool.New = origNew
+	reachabilityScannedPtrBufPool.setNewHook(origNew)
 	reachabilityScannedPtrReleaseHook = origHook
 
 	// 3. Subsequent healthy scan must succeed identically with no corruption.
@@ -274,6 +274,7 @@ func TestW19Reach_ErrorPathReturnsBuffersNoDoublePutOrLeak(t *testing.T) {
 	}
 
 	// 4. Deterministic cap-bound & reset checks on pool helpers directly.
+	drainReachabilitySlicePools()
 	origPtrCap := maxPooledReachabilitySliceCap
 	smallPtr := make([]scannedPtr, 1, origPtrCap)
 	smallPtrBP := &smallPtr
@@ -325,18 +326,19 @@ func TestW19Reach_DirectRefCountsSkipsPtrBufPool(t *testing.T) {
 	}
 	defer func() { _ = snap.Close() }()
 
-	// Empty the pool via double GC and instrument New: any Get() during
-	// directRefCountsOnly MUST invoke New (100% deterministic even under -race).
-	origNew := reachabilityScannedPtrBufPool.New
+	// Drain the pool and instrument newHook: any get() during
+	// directRefCountsOnly MUST invoke newHook (100% deterministic even under -race).
 	var newCalls atomic.Int64
-	reachabilityScannedPtrBufPool.New = func() any {
+	origNew := reachabilityScannedPtrBufPool.setNewHook(func() *[]scannedPtr {
 		newCalls.Add(1)
 		buf := make([]scannedPtr, 0, 64)
 		return &buf
-	}
-	defer func() { reachabilityScannedPtrBufPool.New = origNew }()
-	runtime.GC()
-	runtime.GC()
+	})
+	defer func() {
+		reachabilityScannedPtrBufPool.setNewHook(origNew)
+		drainReachabilitySlicePools()
+	}()
+	drainReachabilitySlicePools()
 
 	res, err := d.maintenanceReachabilityScan(context.Background(), snap, maintenanceReachabilityScanOptions{
 		Collectors: maintenanceReachabilityValueLogRefCounts,

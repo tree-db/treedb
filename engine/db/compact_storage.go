@@ -1849,13 +1849,34 @@ func (db *DB) compactStorageDurableSlotsDiverged() bool {
 			s0.MaxEntryRevision != s1.MaxEntryRevision)
 }
 
+// Optional test hook invoked inside withCurrentIndexGen right after acquiring
+// the current indexGen (and before the callback runs). Nil in production.
+var testCompactStorageWithCurrentIndexGenHook func(idx *indexGen)
+
 func (db *DB) withCurrentIndexGen(fn func(idx *indexGen)) bool {
 	if db == nil {
 		return false
 	}
+	// Pin teardownMu across generation lookup, callback, and both release calls
+	// so concurrent Close() cannot physically close the generation (clearing
+	// idx.primary) or clear db.ghostManager while we inspect or release idx.
+	// Using TryRLock avoids deadlocking with callers that may already be racing
+	// with a Close() that has already entered teardownMu.Lock().
+	if db.closing.Load() || !db.teardownMu.TryRLock() {
+		return false
+	}
+	if db.closing.Load() {
+		db.teardownMu.RUnlock()
+		return false
+	}
+	defer db.teardownMu.RUnlock()
+
 	idx := db.acquireIndexWithWrapperBorrow()
 	if idx == nil {
 		return false
+	}
+	if hook := testCompactStorageWithCurrentIndexGenHook; hook != nil {
+		hook(idx)
 	}
 	defer func() {
 		db.releaseIndexWithDrain(idx, false)

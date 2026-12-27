@@ -1,6 +1,7 @@
 package collections
 
 import (
+	"sync"
 	"sync/atomic"
 	"unsafe"
 
@@ -32,6 +33,10 @@ type nativeMutationCustody struct {
 
 type nativeExternalValueAllocator interface {
 	AcquireExternalValue(bytes uint64) (memtable.COWExternalLease, error)
+}
+
+var nativeMutationCustodyPool = sync.Pool{
+	New: func() any { return new(nativeMutationCustody) },
 }
 
 func newNativeMutationCustody(domainCount, collectionCount int, allocator backenddb.NativeSemanticAllocator) (*nativeMutationCustody, error) {
@@ -72,13 +77,14 @@ func newNativeMutationCustody(domainCount, collectionCount int, allocator backen
 	if err != nil {
 		return nil, err
 	}
-	w := &nativeMutationCustody{}
+	w := nativeMutationCustodyPool.Get().(*nativeMutationCustody)
 	if useVal {
 		w.leaseStorage = leaseVal
 		w.refundStorage.lease = &w.leaseStorage
 	} else {
 		w.refundStorage.lease = leasePtr
 	}
+	w.refundStorage.custodyPool = w
 	w.refund = &w.refundStorage
 	if domainCount <= len(w.inlineDomains) {
 		w.domains = w.inlineDomains[:0:domainCount]

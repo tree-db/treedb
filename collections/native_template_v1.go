@@ -246,7 +246,7 @@ func (r *nativeTemplateResolver) readKey(key []byte) ([]byte, *memtable.COWExter
 	}
 	if r.probe != nil {
 		if r.tempLease != nil {
-			return r.probe.templateValueWithTempLease(key, r.tempLease)
+			return r.probe.templateValueViewWithTempLease(key, r.tempLease)
 		}
 		raw, err := r.probe.templateValue(key, r.admit)
 		return raw, nil, err
@@ -656,7 +656,13 @@ func (r *NativeJSONRead) templateValue(key []byte, admit func(uint64) error) ([]
 	}
 	return bytes.Clone(entry.Value), nil
 }
-func (r *NativeJSONRead) templateValueWithTempLease(key []byte, lease *nativeResizableTempLease) ([]byte, *memtable.COWExternalLease, error) {
+
+// templateValueViewWithTempLease returns a zero-clone view for inline template
+// entries. Callers MUST hold r.mu, finish reading/decoding the returned slice
+// synchronously before any subsequent readLeaf call on r (base inline entries
+// are backed by reusable r.scratch.leaf), and MUST NOT retain the slice.
+// Pointer-backed values are still allocated and returned with ptrLease.
+func (r *NativeJSONRead) templateValueViewWithTempLease(key []byte, lease *nativeResizableTempLease) ([]byte, *memtable.COWExternalLease, error) {
 	if r.collection == nil {
 		return nil, nil, errTemplateV1MissingTemplateRoot
 	}
@@ -692,7 +698,14 @@ func (r *NativeJSONRead) templateValueWithTempLease(key []byte, lease *nativeRes
 	if err = lease.admit(memtable.COWAllocationCharge(uint64(len(entry.Value)))); err != nil {
 		return nil, nil, err
 	}
-	return bytes.Clone(entry.Value), nil, nil
+	return entry.Value, nil, nil
+}
+func (r *NativeJSONRead) templateValueWithTempLease(key []byte, lease *nativeResizableTempLease) ([]byte, *memtable.COWExternalLease, error) {
+	val, ptrLease, err := r.templateValueViewWithTempLease(key, lease)
+	if err != nil || ptrLease != nil {
+		return val, ptrLease, err
+	}
+	return bytes.Clone(val), nil, nil
 }
 
 func (r *NativeJSONRead) readTemplateValuePointer(ptr page.ValuePtr) ([]byte, *memtable.COWExternalLease, error) {
@@ -906,7 +919,7 @@ func (r *NativeJSONRead) readTemplateV1WithTempLeaseLocked(id uint64, lease *nat
 	var keyBuf [1 + binary.MaxVarintLen64]byte
 	keyBuf[0] = 0x02
 	n := binary.PutUvarint(keyBuf[1:], id)
-	raw, ptrLease, err := r.templateValueWithTempLease(keyBuf[:1+n], lease)
+	raw, ptrLease, err := r.templateValueViewWithTempLease(keyBuf[:1+n], lease)
 	if ptrLease != nil {
 		defer ptrLease.Close()
 	}
@@ -937,7 +950,7 @@ func (r *NativeJSONRead) readTemplateV1ByHashWithTempLeaseLocked(hash [32]byte, 
 	var hashKeyBuf [1 + 32]byte
 	hashKeyBuf[0] = 0x01
 	copy(hashKeyBuf[1:], hash[:])
-	raw, ptrLease, err := r.templateValueWithTempLease(hashKeyBuf[:], lease)
+	raw, ptrLease, err := r.templateValueViewWithTempLease(hashKeyBuf[:], lease)
 	if ptrLease != nil {
 		defer ptrLease.Close()
 	}
@@ -965,7 +978,7 @@ func (r *NativeJSONRead) readNextTemplateV1IDWithTempLeaseLocked(lease *nativeRe
 	if err := lease.admit(memtable.COWAllocationCharge(2)); err != nil {
 		return 0, err
 	}
-	raw, ptrLease, err := r.templateValueWithTempLease(templateV1NextIDKey(), lease)
+	raw, ptrLease, err := r.templateValueViewWithTempLease(templateV1NextIDKey(), lease)
 	if ptrLease != nil {
 		defer ptrLease.Close()
 	}

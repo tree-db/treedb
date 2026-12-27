@@ -2757,16 +2757,29 @@ type txnColdState struct {
 	testBeforeELRWait       func()
 }
 
+// txnRowLockKeyScratch holds the small inline buffer backing short row-lock
+// key strings interned by internRowLockKeyLocked. Kept separate from
+// txnHotScratch so contended row-lock handoffs/waits only ever retain this
+// small buffer rather than the 2 KiB+ docCloneInline / readBuf scratch.
+type txnRowLockKeyScratch struct {
+	inline [txnRowLockKeyInlineBytes]byte
+	slab   []byte
+}
+
+var txnRowLockKeyScratchPool = sync.Pool{
+	New: func() any { return new(txnRowLockKeyScratch) },
+}
+
 // txnHotScratch holds tx.mu-guarded scratch buffers pooled across transactions.
 // It is lazily acquired on first use and safely zeroed and returned at the end
 // of closeLockedWithCleanups strictly after all collection state maps, slabs,
-// and row-lock references have been drained (and never returned if any external
-// row-lock table entry retained a key backed by rowLockKeyInline/docCloneInline).
+// and row-lock references have been drained. Row-lock key interning lives in
+// txnRowLockKeyScratch so contended row-lock waits/handoffs never pin this
+// larger scratch buffer.
 type txnHotScratch struct {
-	docCloneInline   [txnDocCloneSlabInlineBytes]byte
-	rowLockKeyInline [txnRowLockKeyInlineBytes]byte
-	readBuf          [512]byte
-	docIDBuf         [64]byte
+	docCloneInline [txnDocCloneSlabInlineBytes]byte
+	readBuf        [512]byte
+	docIDBuf       [64]byte
 }
 
 var txnHotScratchPool = sync.Pool{
@@ -2796,7 +2809,7 @@ type Transaction struct {
 	hotScratch             *txnHotScratch
 	docCloneSlab           []byte
 	docCloneSlabOff        int
-	rowLockKeySlab         []byte
+	rowLockKeyScratch      *txnRowLockKeyScratch
 	rowLockKeyOff          int
 	cold                   *txnColdState
 	rowLockTable           *txnRowLockTable
@@ -2810,7 +2823,7 @@ type Transaction struct {
 	borrowedMatClosed      bool
 	forceFullRefresh       bool
 	closed                 bool
-	hotScratchRetained     bool
+	rowLockKeyRetained     bool
 }
 
 func (tx *Transaction) ensureColdLocked() *txnColdState {
@@ -2829,7 +2842,7 @@ func (tx *Transaction) ensureHotScratchLocked() *txnHotScratch {
 
 func (tx *Transaction) releaseOneRowLockLocked(tbl *txnRowLockTable, key txnKeyID) {
 	if tbl.releaseOne(tx, key) {
-		tx.hotScratchRetained = true
+		tx.rowLockKeyRetained = true
 	}
 }
 
@@ -3091,12 +3104,25 @@ func (tx *Transaction) internRowLockKeyLocked(id []byte) string {
 	if tx == nil || n > txnRowLockKeySlabMaxItem {
 		return string(id)
 	}
-	if tx.rowLockKeySlab == nil && n <= txnRowLockKeyInlineBytes {
-		tx.rowLockKeySlab = tx.ensureHotScratchLocked().rowLockKeyInline[:]
-		tx.rowLockKeyOff = 0
+	ks := tx.rowLockKeyScratch
+	if ks == nil {
+		if n <= txnRowLockKeyInlineBytes {
+			ks = txnRowLockKeyScratchPool.Get().(*txnRowLockKeyScratch)
+			tx.rowLockKeyScratch = ks
+			ks.slab = ks.inline[:]
+			tx.rowLockKeyOff = 0
+		} else {
+			nextCap := 256
+			if nextCap < n {
+				nextCap = n
+			}
+			ks = &txnRowLockKeyScratch{slab: make([]byte, nextCap)}
+			tx.rowLockKeyScratch = ks
+			tx.rowLockKeyOff = 0
+		}
 	}
-	if len(tx.rowLockKeySlab)-tx.rowLockKeyOff < n {
-		nextCap := len(tx.rowLockKeySlab) * 2
+	if len(ks.slab)-tx.rowLockKeyOff < n {
+		nextCap := len(ks.slab) * 2
 		if nextCap < 256 {
 			nextCap = 256
 		}
@@ -3106,14 +3132,30 @@ func (tx *Transaction) internRowLockKeyLocked(id []byte) string {
 		if nextCap < n {
 			nextCap = n
 		}
-		tx.rowLockKeySlab = make([]byte, nextCap)
+		ks.slab = make([]byte, nextCap)
 		tx.rowLockKeyOff = 0
 	}
 	start := tx.rowLockKeyOff
 	end := start + n
-	copy(tx.rowLockKeySlab[start:end], id)
+	copy(ks.slab[start:end], id)
 	tx.rowLockKeyOff = end
-	return unsafeStringFromBytes(tx.rowLockKeySlab[start:end])
+	return unsafeStringFromBytes(ks.slab[start:end])
+}
+
+// internRowLockKeyIfInDocCloneInlineLocked ensures a docKey taken from
+// st.rebases/st.writes (which stageReadCommittedRebase may clone into
+// tx.hotScratch.docCloneInline) is copied out into txnRowLockKeyScratch before
+// it can ever be inserted into or retained by txnRowLockTable.
+func (tx *Transaction) internRowLockKeyIfInDocCloneInlineLocked(docKey string) string {
+	if tx == nil || tx.hotScratch == nil || len(docKey) == 0 {
+		return docKey
+	}
+	base := uintptr(unsafe.Pointer(&tx.hotScratch.docCloneInline[0]))
+	ptr := uintptr(unsafe.Pointer(unsafe.StringData(docKey)))
+	if ptr >= base && ptr < base+uintptr(len(tx.hotScratch.docCloneInline)) {
+		return tx.internRowLockKeyLocked(unsafe.Slice(unsafe.StringData(docKey), len(docKey)))
+	}
+	return docKey
 }
 
 func (tx *Transaction) ensureRowLocksMapLocked(hint int) {
@@ -3406,6 +3448,9 @@ func (m *CollectionManager) BeginTransaction(opts ...TransactionOptions) (*Trans
 		return nil, backenddb.ErrClosed
 	}
 	cs := getTxnCommitState(m)
+	// Keep *Transaction unpooled: external callers retain tx after Commit/Abort
+	// (e.g. concurrent defer Abort(), IsClosed/Wait), so recycling it risks
+	// cross-transaction aborts or races.
 	tx := &Transaction{
 		manager:     m,
 		opts:        opt,
@@ -5849,7 +5894,7 @@ func (tx *Transaction) LockKey(ctx context.Context, collectionName string, id []
 			return true, nil
 		}
 		if waitCh != nil {
-			tx.hotScratchRetained = true
+			tx.rowLockKeyRetained = true
 		}
 		tx.mu.Unlock()
 
@@ -6084,7 +6129,7 @@ func (tx *Transaction) LockKeyForReadCommittedRefresh(
 			return true, nil, false, false, nil
 		}
 		if waitCh != nil {
-			tx.hotScratchRetained = true
+			tx.rowLockKeyRetained = true
 		}
 		tx.mu.Unlock()
 
@@ -6565,7 +6610,7 @@ func (tx *Transaction) LockKeysForReadCommittedRefreshBatch(
 				break
 			}
 			if waitCh != nil {
-				tx.hotScratchRetained = true
+				tx.rowLockKeyRetained = true
 			}
 			tx.mu.Unlock()
 			locked = false
@@ -7136,6 +7181,7 @@ func (tx *Transaction) acquireRebaseLocksForCommitLocked(ctx context.Context) er
 				if prev, ok := tx.rowLocks[k]; ok && prev.isExclusive() {
 					continue
 				}
+				k.docID = tx.internRowLockKeyIfInDocCloneInlineLocked(docKey)
 				keys = append(keys, k)
 			}
 			if st.indexedRebaseCount > 0 {
@@ -7147,6 +7193,7 @@ func (tx *Transaction) acquireRebaseLocksForCommitLocked(ctx context.Context) er
 					if prev, ok := tx.rowLocks[k]; ok && prev.isExclusive() {
 						continue
 					}
+					k.docID = tx.internRowLockKeyIfInDocCloneInlineLocked(docKey)
 					keys = append(keys, k)
 				}
 			}
@@ -7228,7 +7275,7 @@ func (tx *Transaction) acquireRebaseLocksForCommitLocked(ctx context.Context) er
 					break
 				}
 				waited = true
-				tx.hotScratchRetained = true
+				tx.rowLockKeyRetained = true
 				closeCh := tx.ensureCloseChLocked()
 				tx.mu.Unlock()
 				var ctxErr error
@@ -8037,16 +8084,20 @@ func (tx *Transaction) closeLockedWithCleanups(commitMuHeld bool, cleanups []fun
 	tx.commitState = nil
 	tx.docCloneSlab = nil
 	tx.docCloneSlabOff = 0
-	tx.rowLockKeySlab = nil
 	tx.rowLockKeyOff = 0
-	if hs := tx.hotScratch; hs != nil {
-		tx.hotScratch = nil
-		if !tx.hotScratchRetained {
-			*hs = txnHotScratch{}
-			txnHotScratchPool.Put(hs)
+	if ks := tx.rowLockKeyScratch; ks != nil {
+		tx.rowLockKeyScratch = nil
+		if !tx.rowLockKeyRetained {
+			*ks = txnRowLockKeyScratch{}
+			txnRowLockKeyScratchPool.Put(ks)
 		}
 	}
-	tx.hotScratchRetained = false
+	tx.rowLockKeyRetained = false
+	if hs := tx.hotScratch; hs != nil {
+		tx.hotScratch = nil
+		*hs = txnHotScratch{}
+		txnHotScratchPool.Put(hs)
+	}
 	return cleanups, closeErr
 }
 
@@ -8085,7 +8136,7 @@ func (tx *Transaction) releaseRowLocksLocked() {
 		if tbl != nil {
 			tbl.clearWait(tx)
 			if tbl.releaseAll(tx, tx.rowLocks) {
-				tx.hotScratchRetained = true
+				tx.rowLockKeyRetained = true
 			}
 		}
 	} else {

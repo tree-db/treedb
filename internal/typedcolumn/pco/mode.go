@@ -13,6 +13,7 @@ const (
 	ModeIntMult    Mode = 1
 	ModeFloatMult  Mode = 2
 	ModeFloatQuant Mode = 3
+	ModeALP        Mode = 4
 )
 
 // fastDiv64 implements Granlund–Montgomery unsigned 64-bit division by a

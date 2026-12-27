@@ -400,10 +400,43 @@ func (s *DirectSession) openDriverRowsCore(ctx context.Context, queryStr string,
 			}
 			s.releaseAutoParamScratch(tplBuf, paramsBuf)
 		}
+		cache := c.connector.cfg.parseCache
+		if cache == nil {
+			cache = defaultParseCache
+		}
 		var err error
-		stmt, err = parseEphemeralWithCache(c.connector.cfg.parseCache, queryStr)
-		if err != nil {
-			return nil, err
+		if cached, ok := cache.Get(queryStr); ok {
+			stmt = cached
+		} else if len(queryStr) > maxAutoParamSQLLen {
+			cloned := strings.Clone(queryStr)
+			arena := acquireParserLitArena()
+			stmt, err = parseSQLWithLitArena(cloned, true, arena)
+			if err != nil {
+				arena.release()
+				return nil, err
+			}
+			if sel, ok := stmt.(*SelectStmt); ok {
+				// All driver.Rows implementations returned by execQueryAST /
+				// execQueryASTParams materialize synchronously before
+				// openDriverRowsCore returns. Clear sel.ephemeralArena before
+				// releasing the arena because inferSelectOutputSQLTypes retains
+				// sel in selectOutputTypesCacheTable.
+				sel.ephemeralArena = arena
+				defer func() {
+					sel.ephemeralArena = nil
+					arena.release()
+				}()
+			}
+			// Non-SelectStmt statements (e.g. PREPARE, DML RETURNING) may
+			// retain AST nodes beyond this call, so leave the arena unpooled
+			// for GC.
+		} else {
+			cloned := strings.Clone(queryStr)
+			stmt, err = parseSQL(cloned, true)
+			if err != nil {
+				return nil, err
+			}
+			cache.putOwned(cloned, stmt)
 		}
 	}
 	undoActive, prevInStmt, undoStart := c.beginAutocommitSessionUndo(ctx)

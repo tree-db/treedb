@@ -1345,7 +1345,12 @@ func (c *selectCompiler) lowerExprWithGroup(e Expr, inPostGroup bool, groupKeyNa
 				return nil, err
 			}
 		}
-		vals := make([]query.Value, len(n.List))
+		var vals []query.Value
+		if c.stmt != nil && c.stmt.ephemeralArena != nil {
+			vals = c.stmt.ephemeralArena.allocQueryValues(len(n.List))
+		} else {
+			vals = make([]query.Value, len(n.List))
+		}
 		for i, item := range n.List {
 			v, err := c.evalStaticValue(item)
 			if err != nil {

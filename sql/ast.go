@@ -137,6 +137,11 @@ type SelectStmt struct {
 	recursive *recursiveCTEPlan
 	// setOp is set when a query is combined with UNION [ALL|DISTINCT].
 	setOp *valuesSetOp
+	// ephemeralArena holds the single-use parserLitArena owned by the active
+	// DirectSession.openDriverRowsCore call for oversized uncached SELECTs.
+	// Always cleared to nil before arena.release() so caches retaining sel
+	// (e.g. selectOutputTypesCacheTable) never hold a dangling arena pointer.
+	ephemeralArena *parserLitArena
 }
 
 func (*SelectStmt) stmtNode() {}

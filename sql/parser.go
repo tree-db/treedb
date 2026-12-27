@@ -249,20 +249,32 @@ const (
 	parserLitArenaRowSliceInitCap = 256
 	parserLitArenaRowSliceMaxCap  = 4096
 	parserLitArenaMaxRowSlices    = 8
+
+	parserLitArenaInListInitCap = 256
+	parserLitArenaInListMaxCap  = 4096
+	parserLitArenaMaxInLists    = 8
+
+	parserLitArenaInValInitCap   = 256
+	parserLitArenaInValMaxCap    = 4096
+	parserLitArenaMaxInValSlices = 8
 )
 
 // parserLitArena is a pooled chunked bump allocator for LiteralExpr nodes,
-// Expr row slabs, and top-level [][]Expr row buffers used during single-use
-// execution of oversized DML statements. A single goroutine owns an acquired
-// arena until release clears every used slot and returns the bounded storage
-// to parserLitArenaPool.
+// Expr row slabs, top-level [][]Expr row buffers, IN-list []Expr buffers, and
+// compiled IN-list []query.Value buffers used during single-use execution of
+// oversized statements. A single goroutine owns an acquired arena until release
+// clears every used slot and returns the bounded storage to parserLitArenaPool.
 type parserLitArena struct {
-	chunks      [][]LiteralExpr
-	cur         int
-	exprChunks  [][]Expr
-	exprCur     int
-	rowSlices   [][][]Expr
-	rowSliceCur int
+	chunks        [][]LiteralExpr
+	cur           int
+	exprChunks    [][]Expr
+	exprCur       int
+	rowSlices     [][][]Expr
+	rowSliceCur   int
+	inExprLists   [][]Expr
+	inExprListCur int
+	inValSlices   [][]query.Value
+	inValSliceCur int
 }
 
 var parserLitArenaPool = sync.Pool{
@@ -356,6 +368,82 @@ func (a *parserLitArena) retainRowSlice(idx int, rows [][]Expr) {
 	}
 }
 
+// allocInExprList returns a disjoint, zero-length []Expr buffer and its slot
+// index from the arena's indexed inExprLists slice so multiple IN (...) clauses
+// in the same query never alias each other.
+func (a *parserLitArena) allocInExprList() ([]Expr, int) {
+	idx := a.inExprListCur
+	a.inExprListCur++
+	if idx < len(a.inExprLists) {
+		buf := a.inExprLists[idx]
+		if buf == nil {
+			buf = make([]Expr, 0, parserLitArenaInListInitCap)
+			a.inExprLists[idx] = buf
+		}
+		return buf, idx
+	}
+	if len(a.inExprLists) < parserLitArenaMaxInLists {
+		buf := make([]Expr, 0, parserLitArenaInListInitCap)
+		a.inExprLists = append(a.inExprLists, buf)
+		return buf, len(a.inExprLists) - 1
+	}
+	return nil, -1
+}
+
+// retainInExprList upgrades slot idx to a grown []Expr backing array when it
+// stayed within parserLitArenaInListMaxCap so subsequent oversized SELECT ...
+// WHERE ... IN (...) statements reuse the grown capacity without reallocating.
+func (a *parserLitArena) retainInExprList(idx int, list []Expr) {
+	if a == nil || idx < 0 || idx >= len(a.inExprLists) {
+		return
+	}
+	if cap(list) > cap(a.inExprLists[idx]) && cap(list) <= parserLitArenaInListMaxCap {
+		a.inExprLists[idx] = list[:0]
+	}
+}
+
+func nextInValSliceCap(n int) int {
+	c := parserLitArenaInValInitCap
+	for c < n && c < parserLitArenaInValMaxCap {
+		c <<= 1
+	}
+	if c > parserLitArenaInValMaxCap {
+		return parserLitArenaInValMaxCap
+	}
+	return c
+}
+
+// allocQueryValues returns a disjoint []query.Value of length n from the
+// arena's bounded inValSlices pool, or falls back to an unpooled slice if a is
+// nil, n exceeds parserLitArenaInValMaxCap, or all pool slots are in use.
+func (a *parserLitArena) allocQueryValues(n int) []query.Value {
+	if n <= 0 {
+		return make([]query.Value, 0)
+	}
+	if a == nil || n > parserLitArenaInValMaxCap {
+		return make([]query.Value, n)
+	}
+	idx := a.inValSliceCur
+	if idx >= parserLitArenaMaxInValSlices {
+		return make([]query.Value, n)
+	}
+	a.inValSliceCur++
+	if idx < len(a.inValSlices) {
+		buf := a.inValSlices[idx]
+		if cap(buf) >= n && cap(buf) <= parserLitArenaInValMaxCap {
+			return buf[:n:n]
+		}
+		allocCap := nextInValSliceCap(n)
+		buf = make([]query.Value, n, allocCap)
+		a.inValSlices[idx] = buf[:0]
+		return buf[:n:n]
+	}
+	allocCap := nextInValSliceCap(n)
+	buf := make([]query.Value, n, allocCap)
+	a.inValSlices = append(a.inValSlices, buf[:0])
+	return buf[:n:n]
+}
+
 func (a *parserLitArena) release() {
 	if a == nil {
 		return
@@ -412,6 +500,46 @@ func (a *parserLitArena) release() {
 		a.rowSlices = a.rowSlices[:parserLitArenaMaxRowSlices]
 	}
 	a.rowSliceCur = 0
+
+	usedInLists := a.inExprListCur
+	if usedInLists > len(a.inExprLists) {
+		usedInLists = len(a.inExprLists)
+	}
+	for i := 0; i < usedInLists; i++ {
+		buf := a.inExprLists[i]
+		if cap(buf) > parserLitArenaInListMaxCap {
+			clear(buf[:cap(buf)])
+			a.inExprLists[i] = nil
+		} else if cap(buf) > 0 {
+			clear(buf[:cap(buf)])
+			a.inExprLists[i] = buf[:0]
+		}
+	}
+	if len(a.inExprLists) > parserLitArenaMaxInLists {
+		clear(a.inExprLists[parserLitArenaMaxInLists:])
+		a.inExprLists = a.inExprLists[:parserLitArenaMaxInLists]
+	}
+	a.inExprListCur = 0
+
+	usedInVals := a.inValSliceCur
+	if usedInVals > len(a.inValSlices) {
+		usedInVals = len(a.inValSlices)
+	}
+	for i := 0; i < usedInVals; i++ {
+		buf := a.inValSlices[i]
+		if cap(buf) > parserLitArenaInValMaxCap {
+			clear(buf[:cap(buf)])
+			a.inValSlices[i] = nil
+		} else if cap(buf) > 0 {
+			clear(buf[:cap(buf)])
+			a.inValSlices[i] = buf[:0]
+		}
+	}
+	if len(a.inValSlices) > parserLitArenaMaxInValSlices {
+		clear(a.inValSlices[parserLitArenaMaxInValSlices:])
+		a.inValSlices = a.inValSlices[:parserLitArenaMaxInValSlices]
+	}
+	a.inValSliceCur = 0
 
 	parserLitArenaPool.Put(a)
 }
@@ -3116,6 +3244,10 @@ func (p *parser) parsePostfixPredicate(left Expr, negated bool) (Expr, error) {
 		}
 		var list []Expr
 		if p.cur.Kind != closeTok {
+			inListIdx := -1
+			if p.litArena != nil {
+				list, inListIdx = p.litArena.allocInExprList()
+			}
 			for {
 				e, err := p.parseExpr()
 				if err != nil {
@@ -3126,6 +3258,9 @@ func (p *parser) parsePostfixPredicate(left Expr, negated bool) (Expr, error) {
 					break
 				}
 				p.advance()
+			}
+			if inListIdx >= 0 {
+				p.litArena.retainInExprList(inListIdx, list)
 			}
 		}
 		if _, err := p.expect(closeTok); err != nil {

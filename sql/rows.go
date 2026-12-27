@@ -214,28 +214,34 @@ func inferSelectOutputSQLTypes(col *collections.Collection, sel *SelectStmt, out
 	if metaPtr == nil {
 		return nil
 	}
-	slot := selectOutputTypesCacheSlot(sel, metaPtr)
-	if cached := selectOutputTypesCacheTable[slot].Load(); cached != nil &&
-		cached.sel == sel &&
-		cached.metaPtr == metaPtr &&
-		cached.fromName == sel.From.Name &&
-		cached.fromAlias == sel.From.Alias &&
-		slices.Equal(cached.outCols, outCols) {
-		return cached.colTypes
+	useCache := sel.ephemeralArena == nil
+	var slot int
+	if useCache {
+		slot = selectOutputTypesCacheSlot(sel, metaPtr)
+		if cached := selectOutputTypesCacheTable[slot].Load(); cached != nil &&
+			cached.sel == sel &&
+			cached.metaPtr == metaPtr &&
+			cached.fromName == sel.From.Name &&
+			cached.fromAlias == sel.From.Alias &&
+			slices.Equal(cached.outCols, outCols) {
+			return cached.colTypes
+		}
 	}
 
 	meta := *metaPtr
 	hasRow := meta.Options.RowSchema != nil && len(meta.Options.RowSchema.Columns) > 0
 	hasCol := meta.Options.ColumnStore != nil && meta.Options.ColumnStore.Enabled && len(meta.Options.ColumnStore.Columns) > 0
 	if !hasRow && !hasCol {
-		selectOutputTypesCacheTable[slot].Store(&selectOutputTypesCacheEntry{
-			sel:       sel,
-			metaPtr:   metaPtr,
-			fromName:  sel.From.Name,
-			fromAlias: sel.From.Alias,
-			outCols:   slices.Clone(outCols),
-			colTypes:  nil,
-		})
+		if useCache {
+			selectOutputTypesCacheTable[slot].Store(&selectOutputTypesCacheEntry{
+				sel:       sel,
+				metaPtr:   metaPtr,
+				fromName:  sel.From.Name,
+				fromAlias: sel.From.Alias,
+				outCols:   slices.Clone(outCols),
+				colTypes:  nil,
+			})
+		}
 		return nil
 	}
 
@@ -406,14 +412,16 @@ func inferSelectOutputSQLTypes(col *collections.Collection, sel *SelectStmt, out
 	if !anySet {
 		out = nil
 	}
-	selectOutputTypesCacheTable[slot].Store(&selectOutputTypesCacheEntry{
-		sel:       sel,
-		metaPtr:   metaPtr,
-		fromName:  sel.From.Name,
-		fromAlias: sel.From.Alias,
-		outCols:   slices.Clone(outCols),
-		colTypes:  out,
-	})
+	if useCache {
+		selectOutputTypesCacheTable[slot].Store(&selectOutputTypesCacheEntry{
+			sel:       sel,
+			metaPtr:   metaPtr,
+			fromName:  sel.From.Name,
+			fromAlias: sel.From.Alias,
+			outCols:   slices.Clone(outCols),
+			colTypes:  out,
+		})
+	}
 	return out
 }
 

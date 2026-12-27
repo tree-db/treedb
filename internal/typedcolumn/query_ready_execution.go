@@ -388,7 +388,7 @@ func PrepareQueryReadyOperator(reader *QueryReadyBaseDeltaReader, request QueryR
 				return nil, fmt.Errorf("typedcolumn: query-ready operator part %d missing column %s", loaded.Part.Descriptor.PartID, column)
 			}
 			_, stringColumn := stringColumns[column]
-			if stringColumn && (partColumn.Definition.Type != ColumnTypeLowCardinalityCode || (partColumn.Definition.Encoding != EncodingLowCardinalityUint32 && partColumn.Definition.Encoding != EncodingNullableInt64)) {
+			if stringColumn && (partColumn.Definition.Type != ColumnTypeLowCardinalityCode || (partColumn.Definition.Encoding != EncodingLowCardinalityUint32 && partColumn.Definition.Encoding != EncodingUint32PFOR && partColumn.Definition.Encoding != EncodingNullableInt64)) {
 				return nil, fmt.Errorf("typedcolumn: query-ready operator column %s type=%s encoding=%s want low-cardinality code", column, partColumn.Definition.Type, partColumn.Definition.Encoding)
 			}
 			if column == request.ValueColumn && (partColumn.Definition.Type != ColumnTypeInt64 || partColumn.Definition.Encoding == EncodingNullableInt64) {

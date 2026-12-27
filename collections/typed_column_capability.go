@@ -367,6 +367,10 @@ func validateTypedColumnProductionInt64Definition(field TypedStorageField, def t
 	}
 }
 
+func isTypedColumnLowCardinalityCodeEncoding(enc typedcolumn.Encoding) bool {
+	return enc == typedcolumn.EncodingLowCardinalityUint32 || enc == typedcolumn.EncodingUint32PFOR
+}
+
 func validateTypedColumnProductionStringDefinition(field TypedStorageField, def typedcolumn.ColumnDefinition) error {
 	if def.Type != typedcolumn.ColumnTypeLowCardinalityCode {
 		return typedColumnProductionTypeMismatch(field, def, typedcolumn.ColumnTypeLowCardinalityCode)
@@ -377,7 +381,7 @@ func validateTypedColumnProductionStringDefinition(field TypedStorageField, def 
 		}
 		return nil
 	}
-	if def.Encoding != typedcolumn.EncodingLowCardinalityUint32 {
+	if !isTypedColumnLowCardinalityCodeEncoding(def.Encoding) {
 		return typedColumnProductionEncodingMismatch(field, def, typedcolumn.EncodingLowCardinalityUint32)
 	}
 	return nil

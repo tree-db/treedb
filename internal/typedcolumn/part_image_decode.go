@@ -2208,8 +2208,55 @@ func validateAttachedColumnPayloadShape(name string, def ColumnDefinition, block
 		if _, err := NewPackedUintRows(block.Descriptor.RowCount, def.FixedWidthElements, bitsPerElement, block.Granule.Payload); err != nil {
 			return fmt.Errorf("typedcolumn: image column %s block %d packed_uint payload: %w", name, block.Descriptor.CodecBlockOrdinal, err)
 		}
+	case ColumnTypeLowCardinalityCode:
+		if def.Cardinality > 0 && def.Cardinality <= maxCodeCardinality {
+			g := block.Granule
+			switch g.Encoding {
+			case EncodingLowCardinalityUint32, EncodingUint32PFOR:
+				if err := validateLowCardinalityGranuleMinMax(name, def.Cardinality, g); err != nil {
+					return fmt.Errorf("typedcolumn: image column %s block %d: %w", name, block.Descriptor.CodecBlockOrdinal, err)
+				}
+				if g.Compression == CompressionNone {
+					headerCardinality, err := parseLowCardinalityHeaderCardinality(g.Encoding, g.Payload, g.Rows)
+					if err != nil {
+						return fmt.Errorf("typedcolumn: image column %s block %d low-cardinality payload: %w", name, block.Descriptor.CodecBlockOrdinal, err)
+					}
+					if headerCardinality > def.Cardinality {
+						return fmt.Errorf("typedcolumn: image column %s block %d granule header cardinality %d exceeds column cardinality %d", name, block.Descriptor.CodecBlockOrdinal, headerCardinality, def.Cardinality)
+					}
+				}
+			}
+		}
 	}
 	return nil
+}
+
+func parseLowCardinalityHeaderCardinality(encoding Encoding, raw []byte, rows int) (uint32, error) {
+	switch encoding {
+	case EncodingLowCardinalityUint32:
+		header, err := parseUint32CodesHeader(raw, rows)
+		if err != nil {
+			return 0, err
+		}
+		return header.cardinality, nil
+	case EncodingUint32PFOR:
+		if err := validateGranuleDecodeRows(rows); err != nil {
+			return 0, err
+		}
+		if len(raw) < uint32PFORHeaderBytes {
+			return 0, errUint32PFORTruncatedHeader()
+		}
+		if raw[0] != uint32PFORVersion {
+			return 0, errUint32PFORInvalidVersion(raw[0])
+		}
+		cardinality := binary.LittleEndian.Uint32(raw[1:5])
+		if cardinality == 0 || cardinality > maxCodeCardinality {
+			return 0, errUint32PFORInvalidCardinality(cardinality)
+		}
+		return cardinality, nil
+	default:
+		return 0, fmt.Errorf("typedcolumn: unsupported low-cardinality encoding %d", encoding)
+	}
 }
 
 func attachUint32OffsetsListColumnPayloadsFromImage(image ColumnPartImage, name string, column ColumnPartColumn, columns map[string]ColumnPartColumn) error {

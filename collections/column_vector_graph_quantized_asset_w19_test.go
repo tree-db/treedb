@@ -305,7 +305,9 @@ func TestW19VecAlphaPoolBypassAndBounds(t *testing.T) {
 		t.Fatalf("empty call unexpectedly populated pool with %T", got)
 	}
 
-	// 2. Oversized input (need > 1<<20) bypasses pool Get/Put and matches reference.
+	// 2. Oversized high-quantile input (need > 1<<20, QuantilePPM=999000) uses the
+	// streaming bounded top-K min-heap (topK <= 1<<20), matches reference, and
+	// returns a bounded pooled slice (cap == topK, not need).
 	const maxCap = columnVectorGraphScalarU8AlphaAbsValuesPoolMaxCap
 	overDef, overQ := w19VecAlphaFixture(maxCap+1, VectorMetricCosine)
 	overRows := w19VecAlphaMakeRows(1, maxCap+1, 201, VectorMetricCosine)
@@ -320,11 +322,39 @@ func TestW19VecAlphaPoolBypassAndBounds(t *testing.T) {
 	if math.Float32bits(gotOver) != math.Float32bits(wantOver) {
 		t.Fatalf("over alpha=%v want %v", gotOver, wantOver)
 	}
+	overNeed := maxCap + 1
+	overIdx := int((uint64(overNeed)*uint64(ScalarU8AlphaPolicyAbsQuantilePPM999) + 999999) / 1000000)
+	overTopK := overNeed - (overIdx - 1)
+	if got := columnVectorGraphScalarU8AlphaAbsValuesPool.Get(); got != nil {
+		p, ok := got.(*[]float64)
+		if !ok {
+			t.Fatalf("oversized high-quantile call populated pool with unexpected type %T", got)
+		}
+		if len(*p) != 0 || cap(*p) != overTopK {
+			t.Fatalf("pooled oversized top-K slice len=%d cap=%d want len=0 cap=%d", len(*p), cap(*p), overTopK)
+		}
+	}
+	w19VecAlphaDrainPool()
+
+	// 2b. Oversized mid-quantile fallback (need > 2*(1<<20), QuantilePPM=500000)
+	// where both idx and topK exceed PoolMaxCap bypasses pool Get/Put.
+	midPolicy := ScalarU8AlphaPolicy{
+		Name:        ScalarU8AlphaPolicyAbsQuantile,
+		QuantilePPM: 500000,
+	}
+	midRows := []columnVectorGraphAssetRow{overRows[0], overRows[0]} // need = 2*(maxCap+1)
+	gotMid, err := computeColumnVectorGraphScalarU8GranuleAlphaWithPolicy(overDef, midPolicy, midRows)
+	if err != nil {
+		t.Fatalf("mid-quantile oversized compute: %v", err)
+	}
+	if !validColumnVectorGraphScalarU8Alpha(gotMid) {
+		t.Fatalf("mid-quantile oversized alpha=%v is invalid", gotMid)
+	}
 	if got := columnVectorGraphScalarU8AlphaAbsValuesPool.Get(); got != nil {
 		if p, ok := got.(*[]float64); ok {
-			t.Fatalf("oversized call unexpectedly populated pool with *[]float64 (len=%d cap=%d)", len(*p), cap(*p))
+			t.Fatalf("oversized mid-quantile call unexpectedly populated pool with *[]float64 (len=%d cap=%d)", len(*p), cap(*p))
 		}
-		t.Fatalf("oversized call unexpectedly populated pool with %T", got)
+		t.Fatalf("oversized mid-quantile call unexpectedly populated pool with %T", got)
 	}
 
 	// 3. Direct put helper rejects cap > 1<<20 and accepts/resets cap <= 1<<20.
@@ -341,7 +371,7 @@ func TestW19VecAlphaPoolBypassAndBounds(t *testing.T) {
 	// Drain exactCap so subsequent checks start cleanly.
 	w19VecAlphaDrainPool()
 
-	// 4. Exact boundary (need == 1<<20) matches reference and may be pooled.
+	// 4. Exact boundary (need == 1<<20) matches reference and pools a bounded top-K heap slice.
 	exactDef, exactQ := w19VecAlphaFixture(maxCap, VectorMetricCosine)
 	exactRows := w19VecAlphaMakeRows(1, maxCap, 202, VectorMetricCosine)
 	wantExact, err := w19VecAlphaReference(exactDef, exactQ, exactRows)
@@ -355,26 +385,30 @@ func TestW19VecAlphaPoolBypassAndBounds(t *testing.T) {
 	if math.Float32bits(gotExact) != math.Float32bits(wantExact) {
 		t.Fatalf("exact alpha=%v want %v", gotExact, wantExact)
 	}
+	exactIdx := int((uint64(maxCap)*uint64(ScalarU8AlphaPolicyAbsQuantilePPM999) + 999999) / 1000000)
+	exactTopK := maxCap - (exactIdx - 1)
 	if got := columnVectorGraphScalarU8AlphaAbsValuesPool.Get(); got != nil {
 		p, ok := got.(*[]float64)
 		if !ok {
 			t.Fatalf("pool returned unexpected type %T (want *[]float64)", got)
 		}
-		if len(*p) != 0 || cap(*p) != maxCap {
-			t.Fatalf("pooled exact slice len=%d cap=%d want len=0 cap=%d", len(*p), cap(*p), maxCap)
+		if len(*p) != 0 || cap(*p) != exactTopK {
+			t.Fatalf("pooled exact slice len=%d cap=%d want len=0 cap=%d", len(*p), cap(*p), exactTopK)
 		}
 	}
 
 	// 5. Pool reuse & grow path: verify small pooled *[]float64 is reused and grown safely.
+	// Use need=2048 (topK=3) and need=32768 (topK=33) so QuantilePPM=999000 exercises
+	// the pooled streaming min-heap path (topK > 1).
 	w19VecAlphaDrainPool()
-	smallRows := w19VecAlphaMakeRows(8, 16, 203, VectorMetricCosine) // need=128
+	smallRows := w19VecAlphaMakeRows(128, 16, 203, VectorMetricCosine) // need=2048, topK=3
 	wantSmall, err := w19VecAlphaReference(def, q, smallRows)
 	if err != nil {
 		t.Fatalf("small reference: %v", err)
 	}
 	reused := false
 	for attempt := 0; attempt < 64; attempt++ {
-		seedSlice := make([]float64, 0, 128)
+		seedSlice := make([]float64, 0, 16)
 		seedPtr := &seedSlice
 		columnVectorGraphScalarU8AlphaAbsValuesPool.Put(seedPtr)
 		got, err := computeColumnVectorGraphScalarU8GranuleAlpha(def, q, smallRows)
@@ -384,7 +418,7 @@ func TestW19VecAlphaPoolBypassAndBounds(t *testing.T) {
 		if math.Float32bits(got) != math.Float32bits(wantSmall) {
 			t.Fatalf("reuse alpha=%v want %v", got, wantSmall)
 		}
-		if pooled, _ := columnVectorGraphScalarU8AlphaAbsValuesPool.Get().(*[]float64); pooled == seedPtr && len(*pooled) == 0 && cap(*pooled) >= 128 {
+		if pooled, _ := columnVectorGraphScalarU8AlphaAbsValuesPool.Get().(*[]float64); pooled == seedPtr && len(*pooled) == 0 && cap(*pooled) >= 16 {
 			reused = true
 			break
 		}
@@ -392,8 +426,8 @@ func TestW19VecAlphaPoolBypassAndBounds(t *testing.T) {
 	if !reused {
 		t.Fatalf("failed to observe pooled *[]float64 reuse after 64 attempts")
 	}
-	// Grow a smaller pooled slice to a larger need <= maxCap.
-	growRows := w19VecAlphaMakeRows(32, 16, 204, VectorMetricCosine) // need=512
+	// Grow a smaller pooled slice to a larger topK <= maxCap.
+	growRows := w19VecAlphaMakeRows(2048, 16, 204, VectorMetricCosine) // need=32768, topK=33
 	wantGrow, err := w19VecAlphaReference(def, q, growRows)
 	if err != nil {
 		t.Fatalf("grow reference: %v", err)
@@ -410,7 +444,7 @@ func TestW19VecAlphaPoolBypassAndBounds(t *testing.T) {
 		if math.Float32bits(got) != math.Float32bits(wantGrow) {
 			t.Fatalf("grow alpha=%v want %v", got, wantGrow)
 		}
-		if pooled, _ := columnVectorGraphScalarU8AlphaAbsValuesPool.Get().(*[]float64); pooled == tinyPtr && len(*pooled) == 0 && cap(*pooled) >= 512 {
+		if pooled, _ := columnVectorGraphScalarU8AlphaAbsValuesPool.Get().(*[]float64); pooled == tinyPtr && len(*pooled) == 0 && cap(*pooled) >= 33 {
 			grew = true
 			break
 		}
@@ -420,7 +454,8 @@ func TestW19VecAlphaPoolBypassAndBounds(t *testing.T) {
 	}
 
 	// 6. Early error return still returns pooled slice reset to len=0.
-	badRows := []columnVectorGraphAssetRow{{Vector: make([]float32, 8), InvNorm: 1}}
+	badRows := make([]columnVectorGraphAssetRow, 128) // need=2048, topK=3 -> borrows from pool
+	badRows[0] = columnVectorGraphAssetRow{Vector: make([]float32, 8), InvNorm: 1}
 	errReturned := false
 	for attempt := 0; attempt < 64; attempt++ {
 		errSlice := make([]float64, 0, 64)

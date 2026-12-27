@@ -458,7 +458,30 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 	const maxPendingOuterLeaves = 4 << 20
 	childStacks := make([][]uint64, 0, 8)
 	var inlineLeafCursor leafFrameInlineCursor
+	var pendingOuterLeavesBuf *[]pendingOuterLeaf
 	var pendingOuterLeaves []pendingOuterLeaf
+	var workerPtrBufs []*[]scannedPtr
+	defer func() {
+		if pendingOuterLeavesBuf != nil {
+			*pendingOuterLeavesBuf = pendingOuterLeaves
+			releaseReachabilityPendingOuterLeaves(pendingOuterLeavesBuf)
+			pendingOuterLeavesBuf = nil
+			pendingOuterLeaves = nil
+		}
+		for i, bp := range workerPtrBufs {
+			if bp != nil {
+				workerPtrBufs[i] = nil
+				releaseReachabilityScannedPtrBuf(bp)
+			}
+		}
+	}()
+	appendPendingOuterLeaf := func(item pendingOuterLeaf) {
+		if pendingOuterLeavesBuf == nil {
+			pendingOuterLeavesBuf = acquireReachabilityPendingOuterLeaves()
+			pendingOuterLeaves = (*pendingOuterLeavesBuf)[:0]
+		}
+		pendingOuterLeaves = append(pendingOuterLeaves, item)
+	}
 	var flushPendingOuterLeaves func(runValueLog bool) error
 	var activeRootSegments map[uint32]struct{}
 	recordActiveRootSegment := func(fileID uint32) {
@@ -953,7 +976,7 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 								}
 							}
 							if needValueLog || needLeafTotals {
-								pendingOuterLeaves = append(pendingOuterLeaves, makePendingOuterLeafWithTotals(pageID, ptr, leafWeight, needLeafTotals))
+								appendPendingOuterLeaf(makePendingOuterLeafWithTotals(pageID, ptr, leafWeight, needLeafTotals))
 								if len(pendingOuterLeaves) >= maxPendingOuterLeaves {
 									if flushErr := flushPendingOuterLeaves(valueLogProjection); flushErr != nil {
 										return flushErr
@@ -971,7 +994,7 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 							}
 						}
 						if valueLogProjection && !ptr.HasKnownNoValuePtrs() {
-							pendingOuterLeaves = append(pendingOuterLeaves, makePendingOuterLeaf(pageID, ptr, 0))
+							appendPendingOuterLeaf(makePendingOuterLeaf(pageID, ptr, 0))
 						}
 					}
 					return nil
@@ -1124,10 +1147,6 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 		// zero value pointers so a single parallel fan-out processes all leaves.
 		const maxWaveLeaves = 65536
 		type chunkRange struct{ start, end int }
-		type scannedPtr struct {
-			pageID uint64
-			ptr    page.ValuePtr
-		}
 		type workerResult struct {
 			err                  error
 			outerLeafRecords     int64
@@ -1136,7 +1155,7 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 			physicalBytesRead    uint64
 			leafFrameProjections uint64
 			leafTotals           leafGenerationSubtreeStats
-			ptrs                 []scannedPtr
+			ptrs                 *[]scannedPtr
 			pointerCount         uint64
 			fileRefCounts        map[uint32]uint64
 		}
@@ -1151,7 +1170,7 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 			maxWorkers = 1
 		}
 
-		processRange := func(r chunkRange, ptrBuf []scannedPtr, fileRefBuf map[uint32]uint64) workerResult {
+		processRange := func(r chunkRange, ptrBuf *[]scannedPtr, fileRefBuf map[uint32]uint64) workerResult {
 			wr := workerResult{
 				ptrs:          ptrBuf,
 				fileRefCounts: fileRefBuf,
@@ -1169,7 +1188,7 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 				lastRefCount = 0
 			}
 			recordScannedPtr := func(pageID uint64, ptr page.ValuePtr) {
-				if !page.IsValueLogFileID(ptr.FileID) {
+				if !runValueLog || !page.IsValueLogFileID(ptr.FileID) {
 					return
 				}
 				if directRefCountsOnly {
@@ -1184,20 +1203,26 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 					return
 				}
 				if wr.ptrs == nil {
-					initCap := r.end - r.start
-					if initCap < 64 {
-						initCap = 64
-					} else if initCap > 4096 {
-						initCap = 4096
-					}
-					wr.ptrs = make([]scannedPtr, 0, initCap)
+					wr.ptrs = acquireReachabilityScannedPtrBuf(r.end - r.start)
 				}
-				wr.ptrs = append(wr.ptrs, scannedPtr{pageID: pageID, ptr: ptr})
+				*wr.ptrs = append(*wr.ptrs, scannedPtr{pageID: pageID, ptr: ptr})
 			}
-			var win valuelog.ReadAheadWindow
+			var win *valuelog.ReadAheadWindow
+			ensureWin := func() *valuelog.ReadAheadWindow {
+				if win == nil {
+					win = acquireLeafBatchReadAheadWindow()
+				}
+				return win
+			}
+			defer func() {
+				if win != nil {
+					releaseLeafBatchReadAheadWindow(win)
+				}
+			}()
 			var seqReader *valuelog.SequentialReader
 			var scratch []byte
 			if runValueLog {
+				win = ensureWin()
 				scratch = make([]byte, 0, page.PageSize)
 				if set, ok := snap.reader.vlogs.(*valuelog.Set); ok && set != nil {
 					seqReader = set.NewSequentialReader()
@@ -1256,25 +1281,28 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 				}
 				if firstPtr.IsGrouped() {
 					// Choose whether to route header decode through the worker's
-					// 128 KiB ReadAheadWindow: share &win only when runNeedValueLog
+					// 128 KiB ReadAheadWindow: share win only when runNeedValueLog
 					// is about to read the same frame payload immediately below,
 					// or when the next distinct fallback frame in this chunk falls
 					// within the same 128 KiB window. Otherwise issue a direct <=3 KiB
 					// header ReadAt to avoid 32x read amplification on sparse runs.
+					// Leaf-totals-only scans (!runValueLog) acquire win lazily here
+					// so dense fallback runs keep read-ahead without allocating a
+					// window for sparse runs.
 					var frameWin *valuelog.ReadAheadWindow
 					if runNeedValueLog {
-						frameWin = &win
+						frameWin = ensureWin()
 					} else {
 						vptr := firstPtr.ValuePtr()
 						start := int64(firstPtr.Offset - 4)
-						if win.Contains(vptr.FileID, start, len(headerPrefixBuf)) {
-							frameWin = &win
+						if win != nil && win.Contains(vptr.FileID, start, len(headerPrefixBuf)) {
+							frameWin = win
 						} else if runEnd < r.end &&
 							pendingOuterLeaves[runEnd].needLeafTotals &&
 							pendingOuterLeaves[runEnd].fileID == first.fileID &&
 							pendingOuterLeaves[runEnd].offset >= first.offset &&
 							pendingOuterLeaves[runEnd].offset-first.offset <= uint64(valuelog.ReadAheadWindowSlotBytes-len(headerPrefixBuf)) {
-							frameWin = &win
+							frameWin = ensureWin()
 						}
 					}
 					firstRecLen := firstPtr.RecordLength()
@@ -1494,7 +1522,7 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 							scratch = data[:0]
 							state = tree.LeafLogPageReadState{RecordChecksumVerified: readChecksum}
 						} else {
-							data, _, state, err = snap.reader.ReadLeafLogPageUnsafeToWithStateAndWindow(firstPtr, scratch[:0], &win)
+							data, _, state, err = snap.reader.ReadLeafLogPageUnsafeToWithStateAndWindow(firstPtr, scratch[:0], win)
 							if err != nil {
 								wr.err = err
 								return wr
@@ -1561,7 +1589,7 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 					}
 				} else if len(missItems) == 1 {
 					item := missItems[0]
-					data, _, state, err := snap.reader.ReadLeafLogPageUnsafeToWithStateAndWindow(item.ptr(), scratch[:0], &win)
+					data, _, state, err := snap.reader.ReadLeafLogPageUnsafeToWithStateAndWindow(item.ptr(), scratch[:0], win)
 					if err != nil {
 						wr.err = err
 						return wr
@@ -1587,7 +1615,7 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 						off := mi * page.PageSize
 						missDst[mi] = missArena[off : off : off+page.PageSize]
 					}
-					vals, err := snap.reader.ReadUnsafeAppendBatchWithWindow(missVPtrs, missDst, &win)
+					vals, err := snap.reader.ReadUnsafeAppendBatchWithWindow(missVPtrs, missDst, win)
 					if err != nil {
 						wr.err = err
 						return wr
@@ -1612,14 +1640,15 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 			waveSize = nTotal
 		}
 		chunks := make([]chunkRange, 0, maxWorkers)
-		var workerPtrBufs [][]scannedPtr
 		var workerFileRefMaps []map[uint32]uint64
 		var mergeFileIDBuf [64]uint32
 		mergeFileIDs := mergeFileIDBuf[:0]
 		if directRefCountsOnly {
 			workerFileRefMaps = make([]map[uint32]uint64, maxWorkers)
-		} else {
-			workerPtrBufs = make([][]scannedPtr, maxWorkers)
+		} else if runValueLog && len(workerPtrBufs) < maxWorkers {
+			grown := make([]*[]scannedPtr, maxWorkers)
+			copy(grown, workerPtrBufs)
+			workerPtrBufs = grown
 		}
 		for waveStart := 0; waveStart < nTotal; {
 			waveEnd := waveStart + waveSize
@@ -1664,31 +1693,54 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 					}
 				}
 
-				seedWorkerBufs := func(idx int) ([]scannedPtr, map[uint32]uint64) {
-					var ptrBuf []scannedPtr
+				seedWorkerBufs := func(idx int) (*[]scannedPtr, map[uint32]uint64) {
+					var ptrBuf *[]scannedPtr
 					var refMap map[uint32]uint64
 					if directRefCountsOnly {
 						if idx < len(workerFileRefMaps) && workerFileRefMaps[idx] != nil {
 							refMap = workerFileRefMaps[idx]
 							clear(refMap)
 						}
-					} else if idx < len(workerPtrBufs) && workerPtrBufs[idx] != nil {
-						ptrBuf = workerPtrBufs[idx][:0]
+					} else if runValueLog && idx < len(workerPtrBufs) && workerPtrBufs[idx] != nil {
+						ptrBuf = workerPtrBufs[idx]
+						workerPtrBufs[idx] = nil
+						*ptrBuf = (*ptrBuf)[:0]
 					}
 					return ptrBuf, refMap
+				}
+
+				reclaimPtrBufs := func(res []workerResult) {
+					// Unconditionally reclaim single-owner pointer buffers
+					// before inspecting worker or merge errors so scan-exit
+					// defer returns every borrowed buffer exactly once.
+					for i := range res {
+						if res[i].ptrs == nil {
+							continue
+						}
+						if i < len(workerPtrBufs) {
+							if workerPtrBufs[i] != nil && workerPtrBufs[i] != res[i].ptrs {
+								releaseReachabilityScannedPtrBuf(workerPtrBufs[i])
+							}
+							workerPtrBufs[i] = res[i].ptrs
+						} else {
+							releaseReachabilityScannedPtrBuf(res[i].ptrs)
+							res[i].ptrs = nil
+						}
+					}
 				}
 
 				res := make([]workerResult, len(chunks))
 				if len(chunks) == 1 {
 					ptrBuf, refMap := seedWorkerBufs(0)
 					res[0] = processRange(chunks[0], ptrBuf, refMap)
+					reclaimPtrBufs(res)
 					return res
 				}
 				var wg sync.WaitGroup
 				for ci := 1; ci < len(chunks); ci++ {
 					ptrBuf, refMap := seedWorkerBufs(ci)
 					wg.Add(1)
-					go func(idx int, r chunkRange, pBuf []scannedPtr, rMap map[uint32]uint64) {
+					go func(idx int, r chunkRange, pBuf *[]scannedPtr, rMap map[uint32]uint64) {
 						defer wg.Done()
 						res[idx] = processRange(r, pBuf, rMap)
 					}(ci, chunks[ci], ptrBuf, refMap)
@@ -1696,6 +1748,7 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 				ptrBuf0, refMap0 := seedWorkerBufs(0)
 				res[0] = processRange(chunks[0], ptrBuf0, refMap0)
 				wg.Wait()
+				reclaimPtrBufs(res)
 				return res
 			}()
 			for i := range results {
@@ -1743,7 +1796,11 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 					}
 					continue
 				}
-				for _, sp := range wr.ptrs {
+				var ptrs []scannedPtr
+				if wr.ptrs != nil {
+					ptrs = *wr.ptrs
+				}
+				for _, sp := range ptrs {
 					ptr := sp.ptr
 					result.valuePointerRecords++
 					result.nestedValuePointers++
@@ -1859,8 +1916,9 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 					entry.valueLogTallies[ptr.FileID] = tally
 					memo[sp.pageID] = entry
 				}
-				if i < len(workerPtrBufs) && wr.ptrs != nil {
-					workerPtrBufs[i] = wr.ptrs[:0]
+				if wr.ptrs != nil {
+					*wr.ptrs = (*wr.ptrs)[:0]
+					wr.ptrs = nil
 				}
 			}
 			waveStart = waveEnd
@@ -1940,6 +1998,89 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 	result.counters.SharedScans = 1
 	runMaintenanceReachabilityScanHook(result)
 	return result, nil
+}
+
+const maxPooledReachabilitySliceCap = 1 << 18
+
+type scannedPtr struct {
+	pageID uint64
+	ptr    page.ValuePtr
+}
+
+// Both scannedPtr and pendingOuterLeaf are pointer-free, so [:0] reset on
+// pooled buffers suffices without clear. Pools store slice-header pointers to
+// avoid SA6002 boxing allocations.
+var reachabilityScannedPtrBufPool = sync.Pool{
+	New: func() any {
+		buf := make([]scannedPtr, 0, 64)
+		return &buf
+	},
+}
+
+func acquireReachabilityScannedPtrBuf(initCap int) *[]scannedPtr {
+	if initCap < 64 {
+		initCap = 64
+	} else if initCap > 4096 {
+		initCap = 4096
+	}
+	if pooled := reachabilityScannedPtrBufPool.Get(); pooled != nil {
+		bp := pooled.(*[]scannedPtr)
+		*bp = (*bp)[:0]
+		if cap(*bp) < initCap {
+			*bp = make([]scannedPtr, 0, initCap)
+		}
+		return bp
+	}
+	buf := make([]scannedPtr, 0, initCap)
+	return &buf
+}
+
+// reachabilityScannedPtrReleaseHook is a test-only hook invoked once per
+// released scannedPtr buffer pointer (nil in production).
+var reachabilityScannedPtrReleaseHook func(*[]scannedPtr)
+
+func releaseReachabilityScannedPtrBuf(bp *[]scannedPtr) {
+	if bp == nil {
+		return
+	}
+	if reachabilityScannedPtrReleaseHook != nil {
+		reachabilityScannedPtrReleaseHook(bp)
+	}
+	if cap(*bp) == 0 || cap(*bp) > maxPooledReachabilitySliceCap {
+		*bp = nil
+		return
+	}
+	*bp = (*bp)[:0]
+	reachabilityScannedPtrBufPool.Put(bp)
+}
+
+var reachabilityPendingOuterLeafPool = sync.Pool{
+	New: func() any {
+		buf := make([]pendingOuterLeaf, 0, 64)
+		return &buf
+	},
+}
+
+func acquireReachabilityPendingOuterLeaves() *[]pendingOuterLeaf {
+	if pooled := reachabilityPendingOuterLeafPool.Get(); pooled != nil {
+		bp := pooled.(*[]pendingOuterLeaf)
+		*bp = (*bp)[:0]
+		return bp
+	}
+	buf := make([]pendingOuterLeaf, 0, 64)
+	return &buf
+}
+
+func releaseReachabilityPendingOuterLeaves(bp *[]pendingOuterLeaf) {
+	if bp == nil {
+		return
+	}
+	if cap(*bp) == 0 || cap(*bp) > maxPooledReachabilitySliceCap {
+		*bp = nil
+		return
+	}
+	*bp = (*bp)[:0]
+	reachabilityPendingOuterLeafPool.Put(bp)
 }
 
 // pendingOuterLeaf packs the per-page leaf-total weight into the trailing

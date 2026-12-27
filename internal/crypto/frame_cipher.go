@@ -7,6 +7,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"math/bits"
 	"path/filepath"
 	"sync"
 	"sync/atomic"
@@ -24,7 +25,12 @@ const (
 	// AES256KeySize is the required key length in bytes for StaticKeyRing.
 	AES256KeySize = 32
 
-	maxPooledScratchCap = 4 << 20 // 4 MiB
+	maxPooledScratchCap        = 4 << 20 // 4 MiB
+	maxPooledScratchTotalBytes = 4 << 20 // 4 MiB shared across all size classes per FrameCipher
+	maxPooledScratchEntries    = 1024    // bounds slice-header overhead for tiny buffers
+	scratchMinClassShift       = 0       // 1 B
+	scratchMaxClassShift       = 22      // 4 MiB (1 << 22 == maxPooledScratchCap)
+	scratchClassCount          = scratchMaxClassShift - scratchMinClassShift + 1
 )
 
 var (
@@ -124,16 +130,15 @@ type cipherScratch struct {
 	aadBuf [64]byte
 }
 
-type bufScratch struct {
-	buf []byte
-}
-
 // FrameCipher seals and opens storage frames using a KeyRing and pooled scratch
 // buffers. A nil *FrameCipher represents disabled encryption.
 type FrameCipher struct {
-	ring        KeyRing
-	scratchPool sync.Pool
-	bufPool     sync.Pool
+	ring                 KeyRing
+	scratchPool          sync.Pool
+	scratchMu            sync.Mutex
+	bufBuckets           [scratchClassCount][][]byte
+	retainedScratchBytes int
+	retainedScratchCount int
 }
 
 // NewFrameCipher creates a FrameCipher backed by ring.
@@ -170,30 +175,82 @@ func (c *FrameCipher) Overhead() int {
 	return KeyIDSize + aead.NonceSize() + aead.Overhead()
 }
 
+func scratchClassShiftCeil(minCap int) int {
+	if minCap <= (1 << scratchMinClassShift) {
+		return scratchMinClassShift
+	}
+	shift := bits.Len(uint(minCap - 1))
+	if shift < scratchMinClassShift {
+		return scratchMinClassShift
+	}
+	if shift > scratchMaxClassShift {
+		return scratchMaxClassShift
+	}
+	return shift
+}
+
+func scratchClassShiftFloor(capacity int) int {
+	if capacity <= (1 << scratchMinClassShift) {
+		return scratchMinClassShift
+	}
+	shift := bits.Len(uint(capacity)) - 1
+	if shift < scratchMinClassShift {
+		return scratchMinClassShift
+	}
+	if shift > scratchMaxClassShift {
+		return scratchMaxClassShift
+	}
+	return shift
+}
+
 // GetScratch borrows a pooled byte slice with at least minCap capacity.
 func (c *FrameCipher) GetScratch(minCap int) []byte {
 	if minCap <= 0 {
 		return nil
 	}
-	if c != nil {
-		if v := c.bufPool.Get(); v != nil {
-			s := v.(*bufScratch)
-			if cap(s.buf) >= minCap {
-				buf := s.buf[:0]
-				s.buf = nil
-				return buf
-			}
-		}
+	if c == nil || minCap > maxPooledScratchCap {
+		return make([]byte, 0, minCap)
 	}
-	return make([]byte, 0, minCap)
+	shift := scratchClassShiftCeil(minCap)
+	idx := shift - scratchMinClassShift
+	c.scratchMu.Lock()
+	bucket := c.bufBuckets[idx]
+	if n := len(bucket); n > 0 {
+		buf := bucket[n-1]
+		bucket[n-1] = nil
+		c.bufBuckets[idx] = bucket[:n-1]
+		c.retainedScratchBytes -= cap(buf)
+		c.retainedScratchCount--
+		c.scratchMu.Unlock()
+		if cap(buf) >= minCap {
+			return buf[:0]
+		}
+	} else {
+		c.scratchMu.Unlock()
+	}
+	classCap := 1 << shift
+	if classCap < minCap {
+		classCap = minCap
+	}
+	return make([]byte, 0, classCap)
 }
 
-// PutScratch returns a borrowed scratch buffer to the pool if within size cap.
+// PutScratch returns a borrowed scratch buffer to the bounded size-classed
+// freelist if within both the per-buffer cap and the shared per-cipher budget.
 func (c *FrameCipher) PutScratch(buf []byte) {
 	if c == nil || cap(buf) == 0 || cap(buf) > maxPooledScratchCap {
 		return
 	}
-	c.bufPool.Put(&bufScratch{buf: buf[:0]})
+	shift := scratchClassShiftFloor(cap(buf))
+	idx := shift - scratchMinClassShift
+	c.scratchMu.Lock()
+	if c.retainedScratchCount < maxPooledScratchEntries &&
+		cap(buf) <= maxPooledScratchTotalBytes-c.retainedScratchBytes {
+		c.bufBuckets[idx] = append(c.bufBuckets[idx], buf[:0])
+		c.retainedScratchBytes += cap(buf)
+		c.retainedScratchCount++
+	}
+	c.scratchMu.Unlock()
 }
 
 // SealFrame encrypts plaintext and appends [key_id(4B LE) || nonce || ciphertext+tag]

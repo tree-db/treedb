@@ -895,7 +895,7 @@ func (c *Collection) typedColumnPartValuesForVisibleRowAtSnapshotIntoWithCache(s
 	return c.typedColumnPartValuesForVisibleRowAtSnapshotIntoWithCacheProjected(snap, manifestRootID, cfg, physicalRow, cache, dst, nil)
 }
 
-func (c *Collection) typedColumnPartValuesForVisibleRowAtSnapshotIntoWithCacheProjected(snap *backenddb.Snapshot, manifestRootID uint64, cfg ColumnStoreConfig, physicalRow columnPhysicalVisibleRow, cache *typedColumnPartReconstructionCache, dst []columnDeclaredValue, selected []bool) (typedColumnPartVisibleValues, error) {
+func (c *Collection) typedColumnPartValuesForVisibleRowAtSnapshotIntoWithCacheProjected(snap *backenddb.Snapshot, manifestRootID uint64, cfg ColumnStoreConfig, physicalRow columnPhysicalVisibleRow, cache *typedColumnPartReconstructionCache, dst []columnDeclaredValue, selected []bool) (ret typedColumnPartVisibleValues, err error) {
 	if p := physicalRow.Preserved; p != nil {
 		physicalRow.Generation, physicalRow.PartID = p.Generation, p.PartID
 		physicalRow.RowIndex, physicalRow.AppliedCommandLSN = p.RowIndex, p.AppliedCommandLSN
@@ -961,13 +961,26 @@ func (c *Collection) typedColumnPartValuesForVisibleRowAtSnapshotIntoWithCachePr
 		if cache != nil && cache.ReadCache != nil {
 			readCache = cache.ReadCache
 		} else {
-			localReadCache, err := newColumnPhysicalAssetReadCacheWithIntegrity(c.db.ColumnAssetRootDir(), cfg.AssetManager.Namespace, ColumnAssetReadIntegrityVerify)
-			if err != nil {
-				return typedColumnPartVisibleValues{}, err
+			localReadCache, cacheErr := newColumnPhysicalAssetReadCacheWithIntegrity(c.db.ColumnAssetRootDir(), cfg.AssetManager.Namespace, ColumnAssetReadIntegrityVerify)
+			if cacheErr != nil {
+				return typedColumnPartVisibleValues{}, cacheErr
 			}
 			localReadCache.operationLocal = c.nativeOperationLocalReads
 			readCache = &localReadCache
 			closeReadCache = true
+			// Defer close past valuesForRowInto so uncached (cache == nil) point
+			// reconstruction can safely borrow mapped pages or ReadAt scratch
+			// without cloning raw vector blocks.
+			defer func() {
+				if closeErr := readCache.close(); closeErr != nil {
+					if err != nil {
+						err = errors.Join(err, closeErr)
+					} else {
+						ret = typedColumnPartVisibleValues{}
+						err = closeErr
+					}
+				}
+			}()
 		}
 		if (cache == nil || cache.PointOnly) && readCache.isRemoteRef(ref.Ref) {
 			var dictCache *typedColumnPointDictCache
@@ -980,19 +993,9 @@ func (c *Collection) typedColumnPartValuesForVisibleRowAtSnapshotIntoWithCachePr
 				DictionaryModes: typedColumnValuesByCodeDictionaryModes(fields),
 			}, ref.Ref, readCache, physicalRow.RowIndex, selected, dst, dictCache)
 			if pointErr != nil {
-				if closeReadCache {
-					if closeErr := readCache.close(); closeErr != nil {
-						pointErr = errors.Join(pointErr, closeErr)
-					}
-				}
 				return typedColumnPartVisibleValues{}, fmt.Errorf("collections: typed-column reconstruction point decode generation=%d part_id=%d: %w", ref.Ref.Generation, ref.Ref.PartID, pointErr)
 			}
 			if handled {
-				if closeReadCache {
-					if closeErr := readCache.close(); closeErr != nil {
-						return typedColumnPartVisibleValues{}, closeErr
-					}
-				}
 				if cache != nil {
 					cache.PartLoads++
 					cache.TypedPartDecodes++
@@ -1002,11 +1005,6 @@ func (c *Collection) typedColumnPartValuesForVisibleRowAtSnapshotIntoWithCachePr
 		}
 		raw, readErr := readCache.read(ref.Ref, nil)
 		if readErr != nil {
-			if closeReadCache {
-				if closeErr := readCache.close(); closeErr != nil {
-					readErr = errors.Join(readErr, closeErr)
-				}
-			}
 			return typedColumnPartVisibleValues{}, fmt.Errorf("collections: typed-column reconstruction read generation=%d part_id=%d: %w", ref.Ref.Generation, ref.Ref.PartID, readErr)
 		}
 		if cache != nil {
@@ -1023,19 +1021,9 @@ func (c *Collection) typedColumnPartValuesForVisibleRowAtSnapshotIntoWithCachePr
 				DictionaryModes: typedColumnValuesByCodeDictionaryModes(fields),
 			}, ref.Ref, raw, physicalRow.RowIndex, selected, dst, dictCache)
 			if pointErr != nil {
-				if closeReadCache {
-					if closeErr := readCache.close(); closeErr != nil {
-						pointErr = errors.Join(pointErr, closeErr)
-					}
-				}
 				return typedColumnPartVisibleValues{}, fmt.Errorf("collections: typed-column reconstruction point decode generation=%d part_id=%d: %w", ref.Ref.Generation, ref.Ref.PartID, pointErr)
 			}
 			if handled {
-				if closeReadCache {
-					if closeErr := readCache.close(); closeErr != nil {
-						return typedColumnPartVisibleValues{}, closeErr
-					}
-				}
 				if cache != nil {
 					cache.TypedPartDecodes++
 				}
@@ -1048,31 +1036,25 @@ func (c *Collection) typedColumnPartValuesForVisibleRowAtSnapshotIntoWithCachePr
 			DictionaryModes: typedColumnValuesByCodeDictionaryModes(fields),
 		}, raw)
 		if err != nil {
-			if closeReadCache {
-				if closeErr := readCache.close(); closeErr != nil {
-					err = errors.Join(err, closeErr)
-				}
-			}
 			return typedColumnPartVisibleValues{}, fmt.Errorf("collections: typed-column reconstruction decode generation=%d part_id=%d: %w", ref.Ref.Generation, ref.Ref.PartID, err)
 		}
 		// Only mapped payloads remain stable across read-cache calls. A serving
 		// mapped payload remains protected because the read view clears this
 		// decoded cache and its logical handles before releasing its holder/pool.
-		// The read-at fallback reuses scratch, so reconstruction owns its raw
-		// vector blocks.
-		decoded, err = part.scanDecodedValuesSelectedForReconstruction(selected, !closeReadCache && readCache.lastView)
-		var closeErr error
-		if closeReadCache {
-			closeErr = readCache.close()
+		// When cache == nil && closeReadCache, the local readCache stays open
+		// until after valuesForRowInto returns via defer, so both mapped views
+		// and local ReadAt scratch remain stable for this call with zero clones.
+		// Otherwise, non-view ReadAt fallback reuses scratch, so reconstruction
+		// must clone retained raw vector blocks (or only the target block if
+		// cache == nil).
+		targetRow := -1
+		if cache == nil {
+			targetRow = physicalRow.RowIndex
 		}
+		borrowMapped := (cache == nil && closeReadCache) || (!closeReadCache && readCache.lastView)
+		decoded, err = part.scanDecodedValuesSelectedForReconstructionTargetRow(selected, borrowMapped, targetRow)
 		if err != nil {
-			if closeErr != nil {
-				err = errors.Join(err, closeErr)
-			}
 			return typedColumnPartVisibleValues{}, err
-		}
-		if closeErr != nil {
-			return typedColumnPartVisibleValues{}, closeErr
 		}
 		if cache != nil {
 			cache.TypedPartDecodes++

@@ -6926,11 +6926,20 @@ func (p *typedColumnAdapterPart) scanDecodedValuesSelected(selected []bool) (typ
 // entry. Otherwise only retained raw vector payloads are copied, never unrelated
 // image sections or the read-at cache's reusable scratch.
 func (p *typedColumnAdapterPart) scanDecodedValuesSelectedForReconstruction(selected []bool, borrowMapped bool) (typedColumnPartDecodedValues, error) {
+	return p.scanDecodedValuesSelectedForReconstructionTargetRow(selected, borrowMapped, -1)
+}
+
+// scanDecodedValuesSelectedForReconstructionTargetRow matches
+// scanDecodedValuesSelectedForReconstruction, except when targetRow >= 0 and
+// !borrowMapped it clones only the single block containing targetRow's resolved
+// physical row index rather than every block in the part.
+func (p *typedColumnAdapterPart) scanDecodedValuesSelectedForReconstructionTargetRow(selected []bool, borrowMapped bool, targetRow int) (typedColumnPartDecodedValues, error) {
 	if p == nil || p.Part == nil || selected != nil && len(selected) != len(p.Columns) {
 		return p.scanDecodedValuesSelectedWithPrimaryLocator(selected, true)
 	}
 	var rawColumns []typedcolumn.ColumnPartColumn
 	decodeSelection := selected
+	singleRowClone := !borrowMapped && targetRow >= 0
 	for i, column := range p.Columns {
 		if selected != nil && !selected[i] || column.Field.Nullable || column.Field.ValueType != ColumnStoreValueFloat32Vector || column.Definition.Encoding != typedcolumn.EncodingRawFloat32Vector || column.Definition.Compression != typedcolumn.CompressionNone {
 			continue
@@ -6964,7 +6973,7 @@ func (p *typedColumnAdapterPart) scanDecodedValuesSelectedForReconstruction(sele
 				decodeSelection[j] = selected == nil || selected[j]
 			}
 		}
-		if !borrowMapped {
+		if !borrowMapped && !singleRowClone {
 			raw.Blocks = slices.Clone(raw.Blocks)
 			for j := range raw.Blocks {
 				raw.Blocks[j].Granule.Payload = bytes.Clone(raw.Blocks[j].Granule.Payload)
@@ -6976,6 +6985,34 @@ func (p *typedColumnAdapterPart) scanDecodedValuesSelectedForReconstruction(sele
 	decoded, err := p.scanDecodedValuesSelectedWithPrimaryLocator(decodeSelection, true)
 	if err != nil {
 		return typedColumnPartDecodedValues{}, err
+	}
+	if singleRowClone && rawColumns != nil {
+		partRow := -1
+		if targetRow < len(decoded.PrimaryIDs) {
+			if len(decoded.RowByPrimaryID) != 0 {
+				if targetRow < len(decoded.RowByPrimaryID) && decoded.RowByPrimaryID[targetRow] >= 0 {
+					partRow = decoded.RowByPrimaryID[targetRow]
+				}
+			} else if decoded.PrimaryIDs[targetRow] == int64(targetRow) {
+				partRow = targetRow
+			}
+		}
+		for i := range rawColumns {
+			if rawColumns[i].Definition.Type != typedcolumn.ColumnTypeFloat32Vector {
+				continue
+			}
+			blkIdx := -1
+			if partRow >= 0 {
+				blkIdx = typedColumnPointFloat32BlockIndex(rawColumns[i].Blocks, partRow)
+			}
+			if blkIdx < 0 {
+				rawColumns[i].Blocks = nil
+				continue
+			}
+			blk := rawColumns[i].Blocks[blkIdx]
+			blk.Granule.Payload = bytes.Clone(blk.Granule.Payload)
+			rawColumns[i].Blocks = []typedcolumn.ColumnBlock{blk}
+		}
 	}
 	decoded.RawFloat32Columns = rawColumns
 	return decoded, nil
@@ -7007,16 +7044,24 @@ func validateTypedColumnPointFloat32(column typedcolumn.ColumnPartColumn, rows i
 	return nil
 }
 
+func typedColumnPointFloat32BlockIndex(blocks []typedcolumn.ColumnBlock, row int) int {
+	idx := sort.Search(len(blocks), func(i int) bool {
+		block := blocks[i].Descriptor
+		return row < block.FirstRow || row-block.FirstRow < block.RowCount
+	})
+	if idx == len(blocks) || row < blocks[idx].Descriptor.FirstRow {
+		return -1
+	}
+	return idx
+}
+
 func typedColumnPointFloat32Vector(column typedcolumn.ColumnPartColumn, row int) ([]float32, error) {
 	return typedColumnPointFloat32VectorAppend(nil, column, row)
 }
 
 func typedColumnPointFloat32VectorAppend(dst []float32, column typedcolumn.ColumnPartColumn, row int) ([]float32, error) {
-	idx := sort.Search(len(column.Blocks), func(i int) bool {
-		block := column.Blocks[i].Descriptor
-		return row < block.FirstRow || row-block.FirstRow < block.RowCount
-	})
-	if idx == len(column.Blocks) || row < column.Blocks[idx].Descriptor.FirstRow {
+	idx := typedColumnPointFloat32BlockIndex(column.Blocks, row)
+	if idx < 0 {
 		return nil, fmt.Errorf("collections: point vector row=%d outside column %q", row, column.Definition.Name)
 	}
 	block := column.Blocks[idx]

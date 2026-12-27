@@ -2216,9 +2216,24 @@ func autoLogicalEncodingsForColumnType(def ColumnDefinition) []Encoding {
 		return []Encoding{EncodingRawFloat64, EncodingPCO}
 	case ColumnTypeFloat32Vector:
 		return []Encoding{EncodingRawFloat32Vector, EncodingByteSplitFloat32Vector}
+	case ColumnTypeLowCardinalityCode:
+		if def.Encoding == EncodingNullableInt64 {
+			return nil
+		}
+		return []Encoding{EncodingLowCardinalityUint32, EncodingUint32PFOR}
 	default:
 		return nil
 	}
+}
+
+func lowCardinalityCodeByteWidth(cardinality uint32) int {
+	if cardinality > 0 && cardinality <= 256 {
+		return 1
+	}
+	if cardinality > 256 && cardinality <= 65536 {
+		return 2
+	}
+	return 4
 }
 
 func (b *ColumnPartBuilder) isLogicalEncodingAutoEligible(def ColumnDefinition) bool {
@@ -2284,6 +2299,8 @@ func (b *ColumnPartBuilder) probeJointEncodingAndCodec(batch Batch, def ColumnDe
 		sampleRefBytes = sampleRows * 8
 	} else if def.Type == ColumnTypeInt32 || def.Type == ColumnTypeUint32 || def.Type == ColumnTypeFloat32 {
 		sampleRefBytes = sampleRows * 4
+	} else if def.Type == ColumnTypeLowCardinalityCode {
+		sampleRefBytes = sampleRows * lowCardinalityCodeByteWidth(def.Cardinality)
 	}
 	dataClass := compresspolicy.ColumnarDataClassForBlock(colClass, sampleRows*8)
 
@@ -2404,6 +2421,9 @@ func (b *ColumnPartBuilder) probeJointEncodingAndCodec(batch Batch, def ColumnDe
 		case EncodingDeltaBitpack:
 			logicalEncCostNs = rowsInSample * 3
 			logicalDecCostNs = rowsInSample * 2
+		case EncodingUint32PFOR:
+			logicalEncCostNs = rowsInSample * 3
+			logicalDecCostNs = rowsInSample * 2
 		case EncodingPCO:
 			logicalEncCostNs = rowsInSample * 10
 			logicalDecCostNs = rowsInSample * 6
@@ -2418,6 +2438,8 @@ func (b *ColumnPartBuilder) probeJointEncodingAndCodec(batch Batch, def ColumnDe
 			refBytes = (sampleEnd - start) * 8
 		} else if def.Type == ColumnTypeInt32 || def.Type == ColumnTypeUint32 || def.Type == ColumnTypeFloat32 {
 			refBytes = (sampleEnd - start) * 4
+		} else if def.Type == ColumnTypeLowCardinalityCode {
+			refBytes = sampleRows * lowCardinalityCodeByteWidth(def.Cardinality)
 		}
 		if refBytes <= 0 {
 			refBytes = 1
@@ -2639,7 +2661,7 @@ func (b *ColumnPartBuilder) applyMemoizedCodecToGranule(g EncodedGranule, codec 
 func isCompactLogicalEncoding(enc Encoding) bool {
 	switch enc {
 	case EncodingPCO, EncodingDeltaVarint, EncodingDoubleDeltaVarint,
-		EncodingDeltaBitpack, EncodingInt64RLE:
+		EncodingDeltaBitpack, EncodingInt64RLE, EncodingUint32PFOR:
 		return true
 	default:
 		return false

@@ -3744,12 +3744,7 @@ func (s *Set) readUnsafeAppendBatchInOrderWithWindowBounded(ptrs []page.ValuePtr
 				}
 			}
 			if groupErr != nil {
-				// On bounded reads, an ErrCorrupt on a suffix sub-index past the
-				// decoded-byte budget must not mask a valid budgeted prefix; fall
-				// through to the caller-order per-pointer loop.
-				if !(maxDecodedBytes > 0 && errors.Is(groupErr, ErrCorrupt)) {
-					return nil, groupErr
-				}
+				return nil, groupErr
 			}
 			if handled {
 				for j := i; j < runEnd; j++ {
@@ -5841,9 +5836,7 @@ func (m *Manager) ReadUnsafeAppendBatchBounded(ptrs []page.ValuePtr, dst [][]byt
 				}
 			}
 			if groupErr != nil {
-				if !(maxDecodedBytes > 0 && errors.Is(groupErr, ErrCorrupt)) {
-					return nil, groupErr
-				}
+				return nil, groupErr
 			}
 			if handled {
 				for j := i; j < runEnd; j++ {

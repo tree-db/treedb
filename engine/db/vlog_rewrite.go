@@ -7555,6 +7555,7 @@ func (db *DB) valueLogRewriteOnlineOnceWithOwner(ctx context.Context, opts Value
 				win                valuelog.ReadAheadWindow
 				frameSummary       valuelog.LeafFrameValuePtrSummary
 				scratch            []byte
+				leafKeyScratch     []byte
 				pendingOuterLeaves []pendingOuterLeaf
 				neededItems        []pendingOuterLeaf
 				childStacks        = make([][]uint64, 0, 8)
@@ -7574,26 +7575,31 @@ func (db *DB) valueLogRewriteOnlineOnceWithOwner(ctx context.Context, opts Value
 				if n.Type() != page.PageTypeLeaf {
 					return fmt.Errorf("vlog-rewrite: invalid outer leaf page type %d for file=%d offset=%d", n.Type(), itemPtr.FileID, itemPtr.Offset)
 				}
+				n.SetKeyScratch(leafKeyScratch)
 				count := n.Count()
+				var scanErr error
 				for i := uint16(0); i < count; i++ {
 					if i&63 == 0 {
 						if err := ctx.Err(); err != nil {
 							canceledErr = err
-							return nil
+							break
 						}
 					}
 					key, _, oldPtr, flags, entryErr := n.GetLeafEntryView(i)
 					if entryErr != nil {
-						return entryErr
+						scanErr = entryErr
+						break
 					}
 					if err := processCandidate(key, oldPtr, flags); err != nil {
-						return err
+						scanErr = err
+						break
 					}
 					if stopScanning || canceledErr != nil {
-						return nil
+						break
 					}
 				}
-				return nil
+				leafKeyScratch = n.TakeKeyScratch()
+				return scanErr
 			}
 
 			subIndexMatchesFilter := func(subIndex uint8) (bool, error) {
@@ -7772,26 +7778,31 @@ func (db *DB) valueLogRewriteOnlineOnceWithOwner(ctx context.Context, opts Value
 				case page.PageTypePrimaryDirectory:
 					return errUseIterator
 				case page.PageTypeLeaf:
+					n.SetKeyScratch(leafKeyScratch)
 					count := n.Count()
+					var scanErr error
 					for i := uint16(0); i < count; i++ {
 						if i&63 == 0 {
 							if err := ctx.Err(); err != nil {
 								canceledErr = err
-								return nil
+								break
 							}
 						}
 						key, _, oldPtr, flags, entryErr := n.GetLeafEntryView(i)
 						if entryErr != nil {
-							return entryErr
+							scanErr = entryErr
+							break
 						}
 						if err := processCandidate(key, oldPtr, flags); err != nil {
-							return err
+							scanErr = err
+							break
 						}
 						if stopScanning || canceledErr != nil {
-							return nil
+							break
 						}
 					}
-					return nil
+					leafKeyScratch = n.TakeKeyScratch()
+					return scanErr
 				case page.PageTypeInternal:
 					for len(childStacks) <= depth {
 						childStacks = append(childStacks, nil)

@@ -191,16 +191,27 @@ func (c *nativePooledByteChunks) alloc(pooled bool, n, maxTotalBytes int) []byte
 	return make([]byte, n)
 }
 
-func (c *nativePooledByteChunks) retainAllocated(buf []byte, maxTotalBytes int) {
+func (c *nativePooledByteChunks) retainAllocated(buf []byte, maxTotalBytes int) bool {
 	if cap(buf) == 0 || cap(buf) > maxTotalBytes {
-		return
+		return false
 	}
 	if len(c.chunks) >= nativePooledByteChunksMaxCount || c.totalBytes+cap(buf) > maxTotalBytes {
-		return
+		return false
 	}
 	c.chunks = append(c.chunks, buf[:cap(buf)])
 	c.totalBytes += cap(buf)
 	c.used = len(c.chunks)
+	return true
+}
+
+func (c *nativePooledByteChunks) retainLargeForStrongPool(buf []byte) {
+	cc := cap(buf)
+	if cc < nativeJSONTxnByteChunkStrongMinCap || cc > nativeJSONTxnByteChunkStrongMaxCap {
+		return
+	}
+	if len(c.largeChunks) < nativePooledByteChunksMaxOverflow {
+		c.largeChunks = append(c.largeChunks, buf[:cc:cc])
+	}
 }
 
 func (c *nativePooledByteChunks) reset(pooled bool) {
@@ -396,26 +407,29 @@ type NativeJSONTxn struct {
 }
 
 const (
-	nativeJSONMultiPoolMaxCount             = 4
-	nativeJSONTxnPoolMaxBufferBytes         = 2 << 20   // 2 MiB hard ceiling per pooled backing slice
-	nativeJSONTxnDepsPoolMaxCap             = 16384     // 16384 * 88 B = 1.375 MiB <= 2 MiB
-	nativeJSONTxnBatchRowsPoolMaxCap        = 16384     // 16384 * 104 B = 1.625 MiB <= 2 MiB
-	nativeJSONTxnBatchChangedPoolMaxCap     = 8192      // 8192 * 184 B = 1.4375 MiB <= 2 MiB
-	nativeJSONTxnBatchMutPoolMaxCap         = 8192      // 8192 * 88 B = 0.6875 MiB <= 2 MiB
-	nativeJSONTxnBatchEffPoolMaxCap         = 16384     // 16384 * 88 B = 1.375 MiB <= 2 MiB
-	nativeJSONTxnSmallDocSlabMaxCap         = 512 << 10 // 512 KiB (+448 KiB max retained RSS per pooled NativeJSONTxn; <= 2 MiB ceiling)
-	nativeJSONTxnCompositeWALMaxCap         = 256 << 10 // 256 KiB (matches updatePayloadBuf cap; <= 2 MiB ceiling)
-	nativeJSONTxnTemplateArenaMaxCap        = 64 << 10
-	nativeJSONTxnTemplateScratchMaxCap      = 4096
-	nativeJSONTxnDepKeyChunkSlabMaxCap      = 512 << 10
-	nativeJSONTxnBatchStrongMinCap          = 128
-	nativeJSONTxnBatchStrongMaxBytes        = 32 << 20 // 32 MiB global total across all 4 batch slice strong pools
-	nativeJSONTxnBatchStrongPerTypeMaxBytes = 8 << 20  // 8 MiB per batch slice strong pool
-	nativeJSONTxnDepsStrongMinCap           = 128      // 128 minimum dependency slice cap for strong freelist
-	nativeJSONTxnDepsStrongMaxBytes         = 8 << 20  // 8 MiB global/per-type cap for pooledDeps strong pool
-	nativeJSONTxnByteChunkStrongMinCap      = 4096     // 4 KiB minimum byte chunk size for strong freelist
-	nativeJSONTxnByteChunkStrongMaxCap      = 2 << 20  // 2 MiB maximum byte chunk size for strong freelist
-	nativeJSONTxnByteChunkStrongMaxBytes    = 16 << 20 // 16 MiB global cap for pointer-free []byte chunk strong pool
+	nativeJSONMultiPoolMaxCount                 = 4
+	nativeJSONTxnPoolMaxBufferBytes             = 2 << 20   // 2 MiB hard ceiling per pooled backing slice
+	nativeJSONTxnDepsPoolMaxCap                 = 16384     // 16384 * 88 B = 1.375 MiB <= 2 MiB
+	nativeJSONTxnBatchRowsPoolMaxCap            = 16384     // 16384 * 104 B = 1.625 MiB <= 2 MiB
+	nativeJSONTxnBatchChangedPoolMaxCap         = 8192      // 8192 * 184 B = 1.4375 MiB <= 2 MiB
+	nativeJSONTxnBatchMutPoolMaxCap             = 8192      // 8192 * 88 B = 0.6875 MiB <= 2 MiB
+	nativeJSONTxnBatchEffPoolMaxCap             = 16384     // 16384 * 88 B = 1.375 MiB <= 2 MiB
+	nativeJSONTxnSmallDocSlabMaxCap             = 512 << 10 // 512 KiB (+448 KiB max retained RSS per pooled NativeJSONTxn; <= 2 MiB ceiling)
+	nativeJSONTxnCompositeWALMaxCap             = 256 << 10 // 256 KiB (matches updatePayloadBuf cap; <= 2 MiB ceiling)
+	nativeJSONTxnTemplateArenaMaxCap            = 64 << 10
+	nativeJSONTxnTemplateScratchMaxCap          = 4096
+	nativeJSONTxnDepKeyChunkSlabMaxCap          = 512 << 10
+	nativeJSONTxnBatchStrongMinCap              = 128
+	nativeJSONTxnBatchStrongMaxBytes            = 32 << 20 // 32 MiB global total across all 4 batch slice strong pools
+	nativeJSONTxnBatchStrongPerTypeMaxBytes     = 8 << 20  // 8 MiB per batch slice strong pool
+	nativeJSONTxnDepsStrongMinCap               = 128      // 128 minimum dependency slice cap for strong freelist
+	nativeJSONTxnDepsStrongMaxBytes             = 8 << 20  // 8 MiB global/per-type cap for pooledDeps strong pool
+	nativeJSONTxnByteChunkStrongMinCap          = 4096     // 4 KiB minimum byte chunk size for strong freelist
+	nativeJSONTxnByteChunkStrongMaxCap          = 2 << 20  // 2 MiB maximum byte chunk size for strong freelist
+	nativeJSONTxnByteChunkStrongMaxBytes        = 16 << 20 // 16 MiB global cap for pointer-free []byte chunk strong pool
+	nativeJSONTxnTemplatePreparedStrongMinCap   = 64       // 64 minimum templatePrepared slice cap for strong freelist
+	nativeJSONTxnTemplatePreparedStrongMaxCap   = 8192     // 8192 maximum templatePrepared slice cap for strong freelist
+	nativeJSONTxnTemplatePreparedStrongMaxBytes = 4 << 20  // 4 MiB global cap for cleared templatePrepared [][]byte strong pool
 )
 
 // Compile-time guard: every pooled NativeJSONTxn backing slice cap stays <= 2 MiB.
@@ -431,6 +445,7 @@ const (
 	_ uint = nativeJSONTxnBatchStrongMaxBytes - 4*nativeJSONTxnBatchStrongPerTypeMaxBytes
 	_ uint = nativeJSONTxnDepsStrongMaxBytes - nativeJSONTxnDepsPoolMaxCap*uint(unsafe.Sizeof(txnhistory.Dependency{}))
 	_ uint = nativeJSONTxnByteChunkStrongMaxBytes - nativeJSONTxnByteChunkStrongMaxCap
+	_ uint = nativeJSONTxnTemplatePreparedStrongMaxBytes - nativeJSONTxnTemplatePreparedStrongMaxCap*uint(unsafe.Sizeof([]byte(nil)))
 )
 
 // nativeBatchSliceStrongPool is a bounded GC-surviving strong freelist for
@@ -921,6 +936,139 @@ var nativeByteChunkStrongPool = nativeByteChunkFreelist{
 	minCap:   nativeJSONTxnByteChunkStrongMinCap,
 	maxCap:   nativeJSONTxnByteChunkStrongMaxCap,
 	maxBytes: nativeJSONTxnByteChunkStrongMaxBytes,
+}
+
+// templatePreparedFreelist is a bounded GC-surviving strong freelist for
+// cleared template_v1 prepared [][]byte slices. Every element in [:cap(s)] is
+// cleared on put so the pool never retains []byte pointers; callers must nil
+// their reference whenever put returns true (zero aliasing). Its mutex is a
+// tiny leaf lock never held across t.mu.
+type templatePreparedFreelist struct {
+	mu       sync.Mutex
+	slices   [][][]byte
+	bytes    int64
+	minCap   int
+	maxCap   int
+	maxBytes int64
+}
+
+func (p *templatePreparedFreelist) get(minCap int) [][]byte {
+	if p == nil || minCap < p.minCap || minCap > p.maxCap {
+		return nil
+	}
+	p.mu.Lock()
+	bestIdx := -1
+	bestCap := 0
+	for i := len(p.slices) - 1; i >= 0; i-- {
+		c := cap(p.slices[i])
+		if c == minCap {
+			bestIdx = i
+			bestCap = c
+			break
+		}
+		if c > minCap && (bestIdx < 0 || c < bestCap) {
+			bestIdx = i
+			bestCap = c
+		}
+	}
+	if bestIdx < 0 {
+		p.mu.Unlock()
+		return nil
+	}
+	s := p.slices[bestIdx]
+	last := len(p.slices) - 1
+	p.slices[bestIdx] = p.slices[last]
+	p.slices[last] = nil
+	p.slices = p.slices[:last]
+	p.bytes -= int64(cap(s)) * int64(unsafe.Sizeof([]byte(nil)))
+	p.mu.Unlock()
+	return s[:0]
+}
+
+func (p *templatePreparedFreelist) put(s [][]byte) bool {
+	if p == nil {
+		return false
+	}
+	c := cap(s)
+	if c < p.minCap || c > p.maxCap {
+		return false
+	}
+	elemSize := int64(unsafe.Sizeof([]byte(nil)))
+	sz := int64(c) * elemSize
+	if sz <= 0 || sz > p.maxBytes {
+		return false
+	}
+	clear(s[:c])
+	p.mu.Lock()
+	if sz > p.maxBytes-p.bytes {
+		need := sz - (p.maxBytes - p.bytes)
+		var smallerBytes int64
+		for _, ev := range p.slices {
+			if ec := cap(ev); ec < c {
+				smallerBytes += int64(ec) * elemSize
+			}
+		}
+		if smallerBytes < need {
+			p.mu.Unlock()
+			return false
+		}
+		var freed int64
+		for freed < need {
+			smallIdx := -1
+			smallCap := 0
+			for i, ev := range p.slices {
+				ec := cap(ev)
+				if ec < c && (smallIdx < 0 || ec < smallCap) {
+					smallIdx = i
+					smallCap = ec
+				}
+			}
+			if smallIdx < 0 {
+				break
+			}
+			last := len(p.slices) - 1
+			p.slices[smallIdx] = p.slices[last]
+			p.slices[last] = nil
+			p.slices = p.slices[:last]
+			freed += int64(smallCap) * elemSize
+		}
+		p.slices = append(p.slices, s[:0])
+		p.bytes = p.bytes - freed + sz
+		p.mu.Unlock()
+		return true
+	}
+	p.slices = append(p.slices, s[:0])
+	p.bytes += sz
+	p.mu.Unlock()
+	return true
+}
+
+func (p *templatePreparedFreelist) retainedBytes() int64 {
+	if p == nil {
+		return 0
+	}
+	p.mu.Lock()
+	b := p.bytes
+	p.mu.Unlock()
+	return b
+}
+
+func (p *templatePreparedFreelist) drain() [][][]byte {
+	if p == nil {
+		return nil
+	}
+	p.mu.Lock()
+	old := p.slices
+	p.slices = nil
+	p.bytes = 0
+	p.mu.Unlock()
+	return old
+}
+
+var templatePreparedStrongPool = templatePreparedFreelist{
+	minCap:   nativeJSONTxnTemplatePreparedStrongMinCap,
+	maxCap:   nativeJSONTxnTemplatePreparedStrongMaxCap,
+	maxBytes: nativeJSONTxnTemplatePreparedStrongMaxBytes,
 }
 
 type nativeJSONMultiBacking struct {
@@ -3085,6 +3233,10 @@ func (t *NativeJSONTxn) releasePooled() error {
 	}
 	smallDocChunks.releaseToStrongPool(&nativeByteChunkStrongPool)
 	depKeyChunks.releaseToStrongPool(&nativeByteChunkStrongPool)
+	templateArenas.releaseToStrongPool(&nativeByteChunkStrongPool)
+	if templateScratch != nil && templateScratch.templatePrepared != nil && templatePreparedStrongPool.put(templateScratch.templatePrepared) {
+		templateScratch.templatePrepared = nil
+	}
 	if multi != nil {
 		clear(multi.bindings)
 		clear(multi.stageLeases)
@@ -3156,12 +3308,20 @@ func (t *NativeJSONTxn) clearAndPromoteTemplateScratchLocked() {
 	if t.pooled && len(t.templateArenaPromos) > 0 {
 		for i, promo := range t.templateArenaPromos {
 			if promo.slot >= 0 && promo.slot < len(t.templateArenas.chunks) {
-				oldCap := cap(t.templateArenas.chunks[promo.slot])
+				old := t.templateArenas.chunks[promo.slot]
+				oldCap := cap(old)
 				newCap := cap(promo.arena)
 				if newCap > oldCap && t.templateArenas.totalBytes-oldCap+newCap <= nativeJSONTxnTemplateArenaMaxCap {
 					t.templateArenas.chunks[promo.slot] = promo.arena
 					t.templateArenas.totalBytes = t.templateArenas.totalBytes - oldCap + newCap
+					if old != nil {
+						_ = nativeByteChunkStrongPool.put(old)
+					}
+				} else if promo.arena != nil {
+					_ = nativeByteChunkStrongPool.put(promo.arena)
 				}
+			} else if promo.arena != nil {
+				_ = nativeByteChunkStrongPool.put(promo.arena)
 			}
 			t.templateArenaPromos[i] = nativeTemplateArenaPromo{}
 		}
@@ -3174,11 +3334,13 @@ func (t *NativeJSONTxn) clearAndPromoteTemplateScratchLocked() {
 	if sc := t.templateScratch; sc != nil {
 		if sc.templatePrepared != nil {
 			clear(sc.templatePrepared[:cap(sc.templatePrepared)])
-		}
-		if cap(sc.templatePrepared) > nativeJSONTxnTemplateScratchMaxCap {
-			sc.templatePrepared = nil
-		} else if sc.templatePrepared != nil {
-			sc.templatePrepared = sc.templatePrepared[:0]
+			if t.pooled && templatePreparedStrongPool.put(sc.templatePrepared) {
+				sc.templatePrepared = nil
+			} else if cap(sc.templatePrepared) > nativeJSONTxnTemplateScratchMaxCap {
+				sc.templatePrepared = nil
+			} else {
+				sc.templatePrepared = sc.templatePrepared[:0]
+			}
 		}
 		if cap(sc.templateHashOffsets) > nativeJSONTxnTemplateScratchMaxCap {
 			sc.templateHashOffsets = nil

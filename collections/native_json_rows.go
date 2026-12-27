@@ -3145,7 +3145,7 @@ func (t *NativeJSONTxn) prepareTemplateDocumentsWithTxnScratch(g *nativeJSONTxnB
 		borrowedSlot = -1
 		borrowedCap  int
 	)
-	if t.pooled && len(documents) < parallelTemplateV1PrepareMin {
+	if t.pooled {
 		if t.templateScratch == nil {
 			t.templateScratch = new(insertBatchPlanScratch)
 		}
@@ -3169,12 +3169,15 @@ func (t *NativeJSONTxn) prepareTemplateDocumentsWithTxnScratch(g *nativeJSONTxnB
 				// even if conversion grew off it mid-batch (early prepared[i] slices
 				// may still reference the borrowed slot's bytes).
 				t.templateArenas.used = borrowedSlot + 1
-				if unsafe.SliceData(outArena) != unsafe.SliceData(t.templateArenas.chunks[borrowedSlot]) &&
-					cap(outArena) > borrowedCap && cap(outArena) <= nativeJSONTxnTemplateArenaMaxCap {
-					t.recordTemplateArenaPromotion(borrowedSlot, outArena)
+				if unsafe.SliceData(outArena) != unsafe.SliceData(t.templateArenas.chunks[borrowedSlot]) {
+					if cap(outArena) > borrowedCap && cap(outArena) <= nativeJSONTxnTemplateArenaMaxCap {
+						t.recordTemplateArenaPromotion(borrowedSlot, outArena)
+					} else {
+						t.templateArenas.retainLargeForStrongPool(outArena)
+					}
 				}
-			} else if cap(outArena) <= nativeJSONTxnTemplateArenaMaxCap {
-				t.templateArenas.retainAllocated(outArena, nativeJSONTxnTemplateArenaMaxCap)
+			} else if !t.templateArenas.retainAllocated(outArena, nativeJSONTxnTemplateArenaMaxCap) {
+				t.templateArenas.retainLargeForStrongPool(outArena)
 			}
 		} else if err != nil && borrowedSlot >= 0 {
 			t.templateArenas.used = borrowedSlot + 1

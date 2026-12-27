@@ -318,7 +318,7 @@ func (f *File) InspectCOWRecordInto(ptr page.ValuePtr, limits COWReadLimits, rea
 	if err := f.cowCheckReadSource(ptr, limits, false); err != nil {
 		return COWRecordShape{}, nil, false, err
 	}
-	data, verifiedSize := f.cowLoadMappedData()
+	data, verifiedSize := f.cowLoadMappedData(ptr)
 	recordLen := page.ValuePtrRecordLength(ptr)
 	recordBytes := uint64(recordLen) + 4
 	if recordLen == 0 {
@@ -431,7 +431,7 @@ func (f *File) InspectCOWLeafRecordPinnedInto(ptr page.ValuePtr, limits COWReadL
 	if err := f.cowCheckReadSource(ptr, limits, true); err != nil {
 		return COWRecordShape{}, nil, false, err
 	}
-	data, verifiedSize := f.cowLoadMappedData()
+	data, verifiedSize := f.cowLoadMappedData(ptr)
 	recordLen := page.ValuePtrRecordLength(ptr)
 	recordBytes := uint64(recordLen) + 4
 	if recordLen == 0 {
@@ -543,8 +543,11 @@ func (f *File) cowCheckReadSource(ptr page.ValuePtr, limits COWReadLimits, leaf 
 	return nil
 }
 
-func (f *File) cowLoadMappedData() ([]byte, int64) {
+func (f *File) cowLoadMappedData(ptr page.ValuePtr) ([]byte, int64) {
 	if runtime.GOOS == "windows" {
+		return nil, 0
+	}
+	if ptr.Offset >= valueLogRecordCRCPrefixBytes && f.skipMmapForReopenedColdOffset(int64(ptr.Offset-valueLogRecordCRCPrefixBytes)) {
 		return nil, 0
 	}
 	data, _ := f.mmapData.Load().([]byte)
@@ -589,7 +592,7 @@ func (f *File) inspectCOWRecord(ptr page.ValuePtr, limits COWReadLimits, leaf bo
 	}
 	// A full mapped record covers a selected raw value's prefix even when
 	// it sits beyond the fixed metadata window. The parser verifies the hint.
-	data, verifiedSize := f.cowLoadMappedData()
+	data, verifiedSize := f.cowLoadMappedData(ptr)
 	recordLen := page.ValuePtrRecordLength(ptr)
 	recordBytes := uint64(recordLen) + 4
 	if recordLen == 0 {
@@ -624,8 +627,11 @@ func (f *File) inspectCOWRecord(ptr page.ValuePtr, limits COWReadLimits, leaf bo
 // mapping stays live until the borrow ends.
 func (f *File) cowMappedRecordRange(ptr page.ValuePtr, limits COWReadLimits, recordBytes uint64) []byte {
 	if runtime.GOOS == "windows" || recordBytes < HeaderSize || recordBytes > limits.MaxRecordBytes ||
-		recordBytes-4 > math.MaxUint32 || ptr.Offset-4 > math.MaxInt64-recordBytes ||
+		recordBytes-4 > math.MaxUint32 || ptr.Offset < valueLogRecordCRCPrefixBytes || ptr.Offset-4 > math.MaxInt64-recordBytes ||
 		!page.ValuePtrRecordLengthHintMatches(ptr, uint32(recordBytes-4)) {
+		return nil
+	}
+	if f.skipMmapForReopenedColdOffset(int64(ptr.Offset - valueLogRecordCRCPrefixBytes)) {
 		return nil
 	}
 	data, _ := f.mmapData.Load().([]byte)

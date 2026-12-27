@@ -645,3 +645,196 @@ func TestUncheckedPlainGroupedFrame_PreservesSparseBytesRead(t *testing.T) {
 		t.Fatalf("ReadAppend(plain, verify=true) calls=%d bytes=%d, want calls=1 bytes=%d", calls, b, fullRecordLen)
 	}
 }
+
+func TestReopenedColdValueSegment_COWGroupedAndSequentialBypassMmap(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("mmap unsupported on windows")
+	}
+	dir := t.TempDir()
+
+	// Create a >= 1 MiB value segment whose opening records include a grouped
+	// frame so we can exercise COW, grouped batch fallback, and SequentialReader
+	// against the pre-existing cold prefix.
+	coldID, err := EncodeFileID(0, 1)
+	if err != nil {
+		t.Fatalf("EncodeFileID(cold): %v", err)
+	}
+	coldPath := SegmentPath(dir, coldID)
+	cw, err := NewWriter(coldPath, coldID)
+	if err != nil {
+		t.Fatalf("NewWriter(cold): %v", err)
+	}
+	cw.SetBlockCompression(BlockCodecSnappy, true)
+	groupedRecs := make([]Record, 4)
+	groupedWant := make([][]byte, 4)
+	for i := range groupedRecs {
+		v := bytes.Repeat([]byte(fmt.Sprintf("cold-grouped-%02d-", i)), 128)
+		groupedRecs[i] = Record{RID: uint64(i + 1), Value: v}
+		groupedWant[i] = v
+	}
+	groupedPtrs, _, err := cw.AppendFrameWithStatsInto(0, nil, groupedRecs, make([]page.ValuePtr, 4))
+	if err != nil {
+		_ = cw.Close()
+		t.Fatalf("AppendFrame(cold): %v", err)
+	}
+	cw.SetBlockCompression(BlockCodecSnappy, false)
+	bigVal := bytes.Repeat([]byte("P"), 64<<10)
+	var coldPtr page.ValuePtr
+	for i := 0; i < 20; i++ {
+		coldPtr, err = cw.Append(0, nil, uint64(100+i), bigVal)
+		if err != nil {
+			_ = cw.Close()
+			t.Fatalf("Append(cold %d): %v", i, err)
+		}
+	}
+	if err := cw.Sync(); err != nil {
+		_ = cw.Close()
+		t.Fatalf("Sync(cold): %v", err)
+	}
+	coldInfo, err := os.Stat(coldPath)
+	if err != nil {
+		_ = cw.Close()
+		t.Fatalf("Stat(cold): %v", err)
+	}
+	coldHint := RIDWatermarkEntry{
+		WriterToken:     cw.HandoffToken(),
+		RelPath:         RIDWatermarkSegmentRelPath(coldPath),
+		Size:            coldInfo.Size(),
+		ModTimeUnixNano: coldInfo.ModTime().UnixNano(),
+	}
+	if err := cw.Close(); err != nil {
+		t.Fatalf("Close(cold): %v", err)
+	}
+
+	m, err := NewManager(dir)
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	defer func() { _ = m.Close() }()
+	m.SetCurrentWritableMmapEnabled(true)
+	if err := m.PromoteCurrentWritable(coldID); err != nil {
+		t.Fatalf("PromoteCurrentWritable: %v", err)
+	}
+	f := m.files[coldID]
+	if data, _ := f.mmapData.Load().([]byte); len(data) != 0 {
+		t.Fatalf("expected unmapped cold reopened segment before append, got len=%d", len(data))
+	}
+
+	cowLimits := COWReadLimits{
+		MaxRecordBytes: 1 << 20,
+		MaxRawBytes:    1 << 20,
+		MaxValueBytes:  1 << 20,
+	}
+
+	// 1. Before any append creates a mapping, cold-prefix COW reads must not
+	// create a mapping via cowLoadMappedData or cowMappedRecordRange.
+	if data, _ := f.cowLoadMappedData(coldPtr); data != nil {
+		t.Fatalf("cowLoadMappedData returned mapping for cold offset before append")
+	}
+	if mapped := f.cowMappedRecordRange(coldPtr, cowLimits, uint64(page.ValuePtrRecordLength(coldPtr))+4); mapped != nil {
+		t.Fatalf("cowMappedRecordRange returned mapping for cold offset before append")
+	}
+	beforeFallbacks := f.mmapReadFallbackReadAt.Load()
+	shape, _, fromMmap, err := f.InspectCOWRecordInto(coldPtr, cowLimits, nil)
+	if err != nil || fromMmap {
+		t.Fatalf("InspectCOWRecordInto(cold, pre-map): err=%v fromMmap=%v", err, fromMmap)
+	}
+	if data, _ := f.mmapData.Load().([]byte); len(data) != 0 {
+		t.Fatalf("cold COW read must not create mmap before append, got len=%d", len(data))
+	}
+	if f.totalMmapReadHits() != 0 || f.mmapReadFallbackReadAt.Load() <= beforeFallbacks {
+		t.Fatalf("cold COW read expected 0 mmap hits and fallback increment, got hits=%d fallbacks=%d->%d", f.totalMmapReadHits(), beforeFallbacks, f.mmapReadFallbackReadAt.Load())
+	}
+
+	// Resume appends so a read of the newly appended record maps the segment.
+	pins := rootpublication.NewIdentityPinRegistry()
+	defer pins.Close()
+	resumed := ResumeWriter(coldPath, coldID, coldHint, pins)
+	if resumed == nil {
+		t.Fatalf("ResumeWriter returned nil")
+	}
+	newVal := bytes.Repeat([]byte("Q"), 8<<10)
+	newPtr, err := resumed.Append(0, nil, 9001, newVal)
+	if err != nil {
+		_ = resumed.Close()
+		t.Fatalf("Append(new): %v", err)
+	}
+	if err := resumed.Close(); err != nil {
+		t.Fatalf("Close(resumed): %v", err)
+	}
+	if got, err := m.ReadAppend(newPtr, nil); err != nil || !bytes.Equal(got, newVal) {
+		t.Fatalf("ReadAppend(new): err=%v match=%v", err, bytes.Equal(got, newVal))
+	}
+	if data, _ := f.mmapData.Load().([]byte); len(data) == 0 {
+		t.Fatalf("expected resumed segment to be mapped after reading newly appended record")
+	}
+
+	// 2. After mapping exists, cold-prefix COW reads must still bypass mmap.
+	hitsBefore := f.totalMmapReadHits()
+	fbBefore := f.mmapReadFallbackReadAt.Load()
+	if data, _ := f.cowLoadMappedData(coldPtr); data != nil {
+		t.Fatalf("cowLoadMappedData returned mapping for cold offset after append")
+	}
+	if mapped := f.cowMappedRecordRange(coldPtr, cowLimits, shape.RecordBytes); mapped != nil {
+		t.Fatalf("cowMappedRecordRange returned mapping for cold offset after append")
+	}
+	_, _, fromMmap, err = f.InspectCOWRecordInto(coldPtr, cowLimits, nil)
+	if err != nil || fromMmap {
+		t.Fatalf("InspectCOWRecordInto(cold, post-map): err=%v fromMmap=%v", err, fromMmap)
+	}
+	if f.totalMmapReadHits() != hitsBefore || f.mmapReadFallbackReadAt.Load() <= fbBefore {
+		t.Fatalf("post-map cold COW read touched mmap: hits=%d->%d fallbacks=%d->%d", hitsBefore, f.totalMmapReadHits(), fbBefore, f.mmapReadFallbackReadAt.Load())
+	}
+
+	// 3. Grouped batch fallback must bypass mmap for both windowed runs and
+	// runs without a usable length hint.
+	hitsBefore = f.totalMmapReadHits()
+	fbBefore = f.mmapReadFallbackReadAt.Load()
+	var win ReadAheadWindow
+	dst := make([][]byte, 2)
+	ok, err := f.readUnsafeAppendGroupedRecordBatchWithWindow(groupedPtrs[:2], true, dst, &win)
+	if err != nil || !ok || !bytes.Equal(dst[0], groupedWant[0]) || !bytes.Equal(dst[1], groupedWant[1]) {
+		t.Fatalf("windowed grouped batch cold read failed: ok=%v err=%v", ok, err)
+	}
+	if f.totalMmapReadHits() != hitsBefore || f.mmapReadFallbackReadAt.Load() <= fbBefore {
+		t.Fatalf("windowed grouped batch touched mmap: hits=%d->%d fallbacks=%d->%d", hitsBefore, f.totalMmapReadHits(), fbBefore, f.mmapReadFallbackReadAt.Load())
+	}
+
+	noHintPtrs := []page.ValuePtr{groupedPtrs[2], groupedPtrs[3]}
+	noHintPtrs[0].Length = page.ValuePtrMarkGrouped(0, page.ValuePtrSubIndex(groupedPtrs[2]))
+	noHintPtrs[1].Length = page.ValuePtrMarkGrouped(0, page.ValuePtrSubIndex(groupedPtrs[3]))
+	hitsBefore = f.totalMmapReadHits()
+	fbBefore = f.mmapReadFallbackReadAt.Load()
+	dst = make([][]byte, 2)
+	ok, err = f.readUnsafeAppendGroupedRecordBatchWithWindow(noHintPtrs, true, dst, nil)
+	if err != nil || !ok || !bytes.Equal(dst[0], groupedWant[2]) || !bytes.Equal(dst[1], groupedWant[3]) {
+		t.Fatalf("no-hint grouped batch cold read failed: ok=%v err=%v", ok, err)
+	}
+	if f.totalMmapReadHits() != hitsBefore || f.mmapReadFallbackReadAt.Load() <= fbBefore {
+		t.Fatalf("no-hint grouped batch touched mmap: hits=%d->%d fallbacks=%d->%d", hitsBefore, f.totalMmapReadHits(), fbBefore, f.mmapReadFallbackReadAt.Load())
+	}
+
+	// 4. SequentialReader must bypass mmap on cold grouped frames while
+	// retaining its reader-local decoded-frame cache for sibling sub-indices.
+	set := &Set{Files: map[uint32]*File{coldID: f}}
+	sr := set.NewSequentialReader()
+	defer sr.Close()
+	hitsBefore = f.totalMmapReadHits()
+	got0, err := sr.ReadAppend(groupedPtrs[0], nil)
+	if err != nil || !bytes.Equal(got0, groupedWant[0]) {
+		t.Fatalf("SequentialReader(0): err=%v match=%v", err, bytes.Equal(got0, groupedWant[0]))
+	}
+	if f.totalMmapReadHits() != hitsBefore {
+		t.Fatalf("SequentialReader(cold) touched mmap: hits=%d->%d", hitsBefore, f.totalMmapReadHits())
+	}
+	if !sr.hasFrame || sr.frameStart != int64(groupedPtrs[0].Offset-valueLogRecordCRCPrefixBytes) {
+		t.Fatalf("SequentialReader did not populate reader-local frame cache for cold grouped frame")
+	}
+	got1, err := sr.ReadAppend(groupedPtrs[1], nil)
+	if err != nil || !bytes.Equal(got1, groupedWant[1]) {
+		t.Fatalf("SequentialReader(1): err=%v match=%v", err, bytes.Equal(got1, groupedWant[1]))
+	}
+	if f.totalMmapReadHits() != hitsBefore {
+		t.Fatalf("SequentialReader(1, cold cached) touched mmap: hits=%d->%d", hitsBefore, f.totalMmapReadHits())
+	}
+}

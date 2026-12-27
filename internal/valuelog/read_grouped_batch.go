@@ -60,13 +60,16 @@ func (f *File) readUnsafeAppendGroupedRecordBatchWithWindow(ptrs []page.ValuePtr
 	if err := f.ensureCurrentWritableReadableFor(first); err != nil {
 		return true, err
 	}
-	if ok, err := f.readViaMmapAppendGroupedRecordBatch(ptrs, verifyCRC, dst); ok {
-		f.recordMmapReadHit(first.Offset)
-		return true, err
-	}
-	data, _ := f.mmapData.Load().([]byte)
-	if data != nil && deadMappingsCapExhausted(f.deadMappingsCount.Load(), len(data)) {
-		f.mmapReadMissDeadMappingCap.Add(1)
+	start := int64(first.Offset - valueLogRecordCRCPrefixBytes)
+	if !f.skipMmapForReopenedColdOffset(start) {
+		if ok, err := f.readViaMmapAppendGroupedRecordBatch(ptrs, verifyCRC, dst); ok {
+			f.recordMmapReadHit(first.Offset)
+			return true, err
+		}
+		data, _ := f.mmapData.Load().([]byte)
+		if data != nil && deadMappingsCapExhausted(f.deadMappingsCount.Load(), len(data)) {
+			f.mmapReadMissDeadMappingCap.Add(1)
+		}
 	}
 	f.mmapReadFallbackReadAt.Add(1)
 	return true, f.readAtAppendGroupedRecordBatchWithWindow(ptrs, verifyCRC, dst, win)

@@ -356,6 +356,85 @@ func (p *nativeBatchSliceStrongPool[T]) get(minCap int) []T {
 	return nil
 }
 
+func (p *nativeBatchSliceStrongPool[T]) smallerBytesLocked(maxCap int) int64 {
+	var total int64
+	for _, ev := range p.slices {
+		if ec := cap(ev); ec < maxCap {
+			total += int64(ec) * p.elemSize
+		}
+	}
+	return total
+}
+
+// evictSmallerLocked removes strictly smaller entries (cap < maxCap), smallest
+// first, until at least need bytes are freed. Caller must hold p.mu and have
+// verified smallerBytesLocked(maxCap) >= need.
+func (p *nativeBatchSliceStrongPool[T]) evictSmallerLocked(maxCap int, need int64) int64 {
+	var freed int64
+	for freed < need {
+		smallIdx := -1
+		smallCap := 0
+		for i, ev := range p.slices {
+			ec := cap(ev)
+			if ec < maxCap && (smallIdx < 0 || ec < smallCap) {
+				smallIdx = i
+				smallCap = ec
+			}
+		}
+		if smallIdx < 0 {
+			break
+		}
+		last := len(p.slices) - 1
+		p.slices[smallIdx] = p.slices[last]
+		p.slices[last] = nil
+		p.slices = p.slices[:last]
+		freed += int64(smallCap) * p.elemSize
+	}
+	return freed
+}
+
+func (p *nativeBatchSliceStrongPool[T]) putWithEvictionGlobal(s []T, c int, sz int64) bool {
+	p.mu.Lock()
+	var typeNeed int64
+	if sz > p.maxBytes-p.bytes {
+		typeNeed = sz - (p.maxBytes - p.bytes)
+	}
+	smallerBytes := p.smallerBytesLocked(c)
+	if smallerBytes < typeNeed {
+		p.mu.Unlock()
+		return false
+	}
+	for {
+		cur := p.globalBytes.Load()
+		var globalNeed int64
+		if cur >= p.globalMaxBytes {
+			globalNeed = sz
+		} else if sz > p.globalMaxBytes-cur {
+			globalNeed = sz - (p.globalMaxBytes - cur)
+		}
+		need := typeNeed
+		if globalNeed > need {
+			need = globalNeed
+		}
+		if need > smallerBytes {
+			p.mu.Unlock()
+			return false
+		}
+		// Invariant: both typeNeed and globalNeed are <= sz, so delta >= 0.
+		delta := sz - need
+		if p.globalBytes.CompareAndSwap(cur, cur+delta) {
+			freed := p.evictSmallerLocked(c, need)
+			p.slices = append(p.slices, s[:0])
+			p.bytes = p.bytes - freed + sz
+			p.mu.Unlock()
+			if extra := freed - need; extra > 0 {
+				p.globalBytes.Add(-extra)
+			}
+			return true
+		}
+	}
+}
+
 func (p *nativeBatchSliceStrongPool[T]) put(s []T) bool {
 	if p == nil || p.elemSize <= 0 {
 		return false
@@ -371,8 +450,8 @@ func (p *nativeBatchSliceStrongPool[T]) put(s []T) bool {
 	if p.globalBytes != nil {
 		for {
 			cur := p.globalBytes.Load()
-			if sz > p.globalMaxBytes-cur {
-				return false
+			if cur >= p.globalMaxBytes || sz > p.globalMaxBytes-cur {
+				return p.putWithEvictionGlobal(s, c, sz)
 			}
 			if p.globalBytes.CompareAndSwap(cur, cur+sz) {
 				break
@@ -381,11 +460,22 @@ func (p *nativeBatchSliceStrongPool[T]) put(s []T) bool {
 	}
 	p.mu.Lock()
 	if sz > p.maxBytes-p.bytes {
-		p.mu.Unlock()
-		if p.globalBytes != nil {
-			p.globalBytes.Add(-sz)
+		need := sz - (p.maxBytes - p.bytes)
+		if p.smallerBytesLocked(c) < need {
+			p.mu.Unlock()
+			if p.globalBytes != nil {
+				p.globalBytes.Add(-sz)
+			}
+			return false
 		}
-		return false
+		freed := p.evictSmallerLocked(c, need)
+		p.slices = append(p.slices, s[:0])
+		p.bytes = p.bytes - freed + sz
+		p.mu.Unlock()
+		if p.globalBytes != nil && freed > 0 {
+			p.globalBytes.Add(-freed)
+		}
+		return true
 	}
 	p.slices = append(p.slices, s[:0])
 	p.bytes += sz

@@ -524,6 +524,138 @@ func TestW18_1_ConcurrentRaceStress(t *testing.T) {
 	}
 }
 
+func TestW18_1_StrongPoolLargerSliceDisplacesSmallerEntries(t *testing.T) {
+	elemSize := int64(unsafe.Sizeof(nativeJSONRow{}))
+	var globalBytes atomic.Int64
+
+	// 1. Per-type displacement: full pool of cap=128 slices rejects same-size put,
+	//    evicts strictly smaller entries smallest-first for a larger cap=512 slice.
+	poolA := nativeBatchSliceStrongPool[nativeJSONRow]{
+		maxCap:         nativeJSONTxnBatchRowsPoolMaxCap,
+		maxBytes:       8 * 128 * elemSize,
+		elemSize:       elemSize,
+		globalMaxBytes: 16 * 128 * elemSize,
+		globalBytes:    &globalBytes,
+	}
+	for i := 0; i < 8; i++ {
+		if !poolA.put(make([]nativeJSONRow, 0, 128)) {
+			t.Fatalf("failed to seed poolA small slice %d", i)
+		}
+	}
+	if poolA.put(make([]nativeJSONRow, 0, 128)) {
+		t.Fatalf("same-size put unexpectedly displaced existing entries")
+	}
+	large := make([]nativeJSONRow, 0, 512)
+	if !poolA.put(large) {
+		t.Fatalf("larger cap=512 slice failed to displace cap=128 entries")
+	}
+	if poolA.retainedBytes() != 8*128*elemSize || globalBytes.Load() != 8*128*elemSize {
+		t.Fatalf("unexpected accounting after per-type displacement: poolA=%d global=%d",
+			poolA.retainedBytes(), globalBytes.Load())
+	}
+	gotLarge := poolA.get(512)
+	if gotLarge == nil || &gotLarge[:1][0] != &large[:1][0] {
+		t.Fatalf("get(512) did not return displaced larger slice")
+	}
+
+	// 2. Failed displacement must leave existing entries untouched.
+	poolA.drain()
+	s256 := make([]nativeJSONRow, 0, 256)
+	s768 := make([]nativeJSONRow, 0, 768)
+	if !poolA.put(s256) || !poolA.put(s768) {
+		t.Fatalf("failed to seed mixed poolA")
+	}
+	if poolA.put(make([]nativeJSONRow, 0, 512)) {
+		t.Fatalf("put(512) succeeded despite only 256 strictly smaller capacity")
+	}
+	if poolA.retainedBytes() != 1024*elemSize || globalBytes.Load() != 1024*elemSize {
+		t.Fatalf("failed displacement mutated byte accounting: poolA=%d global=%d",
+			poolA.retainedBytes(), globalBytes.Load())
+	}
+	got768 := poolA.get(768)
+	got256 := poolA.get(256)
+	if got768 == nil || &got768[:1][0] != &s768[:1][0] || got256 == nil || &got256[:1][0] != &s256[:1][0] {
+		t.Fatalf("failed displacement evicted existing entries")
+	}
+
+	// 3. Global-cap displacement: poolA evicts only its own strictly smaller entries
+	//    without touching poolB when globalBytes is full.
+	poolA.drain()
+	globalBytes.Store(0)
+	poolA.maxBytes = 12 * 128 * elemSize
+	poolA.globalMaxBytes = 16 * 128 * elemSize
+	poolB := nativeBatchSliceStrongPool[nativeJSONRow]{
+		maxCap:         nativeJSONTxnBatchRowsPoolMaxCap,
+		maxBytes:       12 * 128 * elemSize,
+		elemSize:       elemSize,
+		globalMaxBytes: 16 * 128 * elemSize,
+		globalBytes:    &globalBytes,
+	}
+	for i := 0; i < 4; i++ {
+		if !poolA.put(make([]nativeJSONRow, 0, 256)) {
+			t.Fatalf("failed to seed poolA cap=256[%d]", i)
+		}
+	}
+	bKeep := make([]nativeJSONRow, 0, 1024)
+	if !poolB.put(bKeep) {
+		t.Fatalf("failed to seed poolB cap=1024")
+	}
+	if globalBytes.Load() != 16*128*elemSize {
+		t.Fatalf("expected global cap to be full: got=%d want=%d", globalBytes.Load(), 16*128*elemSize)
+	}
+	aBig := make([]nativeJSONRow, 0, 512)
+	if !poolA.put(aBig) {
+		t.Fatalf("poolA.put(512) failed to displace poolA's own smaller entries under global cap")
+	}
+	if poolA.retainedBytes() != 1024*elemSize || poolB.retainedBytes() != 1024*elemSize || globalBytes.Load() != 16*128*elemSize {
+		t.Fatalf("unexpected accounting after global displacement: poolA=%d poolB=%d global=%d",
+			poolA.retainedBytes(), poolB.retainedBytes(), globalBytes.Load())
+	}
+	gotABig := poolA.get(512)
+	gotBKeep := poolB.get(1024)
+	if gotABig == nil || &gotABig[:1][0] != &aBig[:1][0] || gotBKeep == nil || &gotBKeep[:1][0] != &bKeep[:1][0] {
+		t.Fatalf("global displacement corrupted poolA or poolB entries")
+	}
+
+	// 4. End-to-end NativeJSONTxn workload shift from cap=128 to cap=4096.
+	w18DrainBatchStrongPools()
+	defer w18DrainBatchStrongPools()
+
+	for {
+		if !nativeJSONTxnBatchRowsStrongPool.put(make([]nativeJSONRow, 0, 128)) {
+			break
+		}
+	}
+	_, mgr, _, closeAll := openNativeJSONPoolTestManager(t, "w18_displace")
+	defer func() {
+		if err := closeAll(); err != nil {
+			t.Fatalf("closeAll: %v", err)
+		}
+	}()
+	tx, err := mgr.nativeJSON.beginPooled("w18_displace")
+	if err != nil {
+		t.Fatalf("beginPooled: %v", err)
+	}
+	tx.batchRows = nil
+	rBig := tx.allocBatchRows(4096)
+	bigPtr := &rBig[0]
+	if err := tx.releasePooled(); err != nil {
+		t.Fatalf("releasePooled: %v", err)
+	}
+	if tx.batchRows != nil {
+		t.Fatalf("larger cap=4096 slice was not admitted by displacing cap=128 entries")
+	}
+	if got := nativeJSONTxnBatchRowsStrongPool.retainedBytes(); got > nativeJSONTxnBatchStrongPerTypeMaxBytes {
+		t.Fatalf("rows strong pool exceeded 8 MiB after displacement: got=%d", got)
+	}
+	runtime.GC()
+	fresh := NativeJSONTxn{pooled: true}
+	reused := fresh.allocBatchRows(4096)
+	if &reused[0] != bigPtr {
+		t.Fatalf("displacing cap=4096 slice did not survive GC for reacquire")
+	}
+}
+
 func BenchmarkW18_1_BatchSliceAllocWithGC(b *testing.B) {
 	w18DrainBatchStrongPools()
 	defer w18DrainBatchStrongPools()

@@ -177,6 +177,9 @@ func (r *SequentialReader) loadGroupedFrame(f *File, ptr page.ValuePtr, start in
 }
 
 func (r *SequentialReader) readRecordViaMmap(f *File, ptr page.ValuePtr, start int64) (header, payload []byte, ok bool, err error) {
+	if f.skipMmapForReopenedColdOffset(start) {
+		return nil, nil, false, nil
+	}
 	data, _ := f.mmapData.Load().([]byte)
 	if data == nil {
 		return nil, nil, false, nil

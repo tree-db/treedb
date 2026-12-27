@@ -77,9 +77,22 @@ const (
 	maxMappedLeafSealedEnvKey       = "TREEDB_VLOG_MAX_MAPPED_LEAF_SEALED_SEGMENTS"
 	maxMappedLeafBytesEnvKey        = "TREEDB_VLOG_MAX_MAPPED_LEAF_SEALED_BYTES"
 	defaultAdaptiveCapEnabled       = true
-	defaultMaxMappedSealed          = 64
-	defaultMaxMappedSealedBytes     = 512 << 20
-	defaultMaxMappedLeafSealed      = 512
+	// Sealed non-leaf value_vlog segments default to exact-length pread64 rather
+	// than lazy mmap: on Linux, cold random mmap reads trigger 64 KiB
+	// fault_around over-reads across multi-GiB scattered value segments, whereas
+	// single exact-length pread64 reads only the requested record/frame bytes
+	// with zero fault_around, zero VMA bloat, and zero warm-read regression.
+	// Operators can opt back into sealed value_vlog mmap via
+	// TREEDB_VLOG_MAX_MAPPED_SEALED_SEGMENTS.
+	defaultMaxMappedSealed      = 0
+	defaultMaxMappedSealedBytes = 512 << 20
+	defaultMaxMappedLeafSealed  = 512
+	// Pre-existing non-leaf value_vlog segments at or above this size when opened
+	// are treated as cold on-disk data so CurrentWritableMmap does not eagerly
+	// map hundreds of MiB of cold reopened segments and trigger 64 KiB
+	// fault_around on cold queries. Fresh in-process segments (<1 MiB at open)
+	// remain eligible for CurrentWritableMmap.
+	currentWritableColdReopenBytes = 1 << 20
 	// Leaf-log reads are on the BTree traversal hot path, but long sync/restore
 	// workloads can keep multiple GiB of sealed leaf generations mapped into the
 	// process RSS. Keep a bounded 1.5GiB sealed-leaf window by default and let
@@ -194,13 +207,40 @@ func (f *File) currentWritablePersistentMmapEnabled() bool {
 	if isLeaf && disableCurrentWritableMmapByEnv && !enableCurrentLeafWritableMmap {
 		return false
 	}
-	if f.manager != nil && f.manager.currentWritableMmap.Load() {
-		return true
-	}
 	if enableCurrentWritableMmap {
 		return true
 	}
+	if f.manager != nil && f.manager.currentWritableMmap.Load() {
+		return true
+	}
 	return enableCurrentLeafWritableMmap && isLeaf
+}
+
+// skipMmapForReopenedColdOffset reports whether start lies within the
+// pre-existing cold prefix of a resumed >=1 MiB non-leaf value segment.
+// Pre-existing cold offsets stay on exact-length pread64 to avoid Linux
+// 64 KiB mmap fault_around, while newly appended offsets (>= coldPrefix)
+// continue to honor CurrentWritableMmap.
+func (f *File) skipMmapForReopenedColdOffset(start int64) bool {
+	if f == nil || start < 0 || enableCurrentWritableMmap {
+		return false
+	}
+	coldPrefix := f.reopenedColdPrefixBytes()
+	if coldPrefix <= 0 || start >= coldPrefix {
+		return false
+	}
+	return f.currentWritable.Load()
+}
+
+// shouldDeferColdReopenMmap reports whether a reopened >=1 MiB non-leaf value
+// segment should defer creating its current-writable mmap until bytes beyond
+// the pre-existing cold prefix are actually appended and read.
+func (f *File) shouldDeferColdReopenMmap() bool {
+	if f == nil || enableCurrentWritableMmap {
+		return false
+	}
+	coldPrefix := f.reopenedColdPrefixBytes()
+	return coldPrefix > 0 && f.fileSize.Load() <= coldPrefix
 }
 
 func effectiveMaxDeadMappings(mappedLen int) int {
@@ -501,7 +541,7 @@ func (f *File) maybeScheduleRemap() {
 	// under this same lock, then joins outside both closeMu and Manager.mu.
 	f.closeMu.Lock()
 	defer f.closeMu.Unlock()
-	if f.closed.Load() || f.File == nil || !f.usesPersistentMmap() {
+	if f.closed.Load() || f.File == nil || !f.usesPersistentMmap() || f.shouldDeferColdReopenMmap() {
 		return
 	}
 	data, _ := f.mmapData.Load().([]byte)
@@ -765,6 +805,9 @@ func (f *File) readViaMmap(ptr page.ValuePtr, verifyCRC bool) ([]byte, error, bo
 // uncompressed records. The returned slice is only valid as long as the mapping
 // remains alive; callers must treat it as ephemeral/unsafe.
 func (f *File) readViaMmapView(ptr page.ValuePtr, verifyCRC bool) ([]byte, error, bool) {
+	if ptr.Offset >= 4 && f.skipMmapForReopenedColdOffset(int64(ptr.Offset-4)) {
+		return nil, nil, false
+	}
 	data, _ := f.mmapData.Load().([]byte)
 	if data == nil {
 		f.mmapReadMissNoMapping.Add(1)
@@ -1083,6 +1126,9 @@ func (f *File) readViaMmapView(ptr page.ValuePtr, verifyCRC bool) ([]byte, error
 // This avoids allocating a fresh decode buffer on the unsafe view path while
 // also avoiding the extra copy that readViaMmapAppend performs.
 func (f *File) readViaMmapViewTo(ptr page.ValuePtr, verifyCRC bool, dst []byte) ([]byte, bool, error, bool) {
+	if ptr.Offset >= 4 && f.skipMmapForReopenedColdOffset(int64(ptr.Offset-4)) {
+		return nil, false, nil, false
+	}
 	data, _ := f.mmapData.Load().([]byte)
 	if data == nil {
 		f.mmapReadMissNoMapping.Add(1)
@@ -1354,6 +1400,9 @@ func (f *File) readViaMmapViewTo(ptr page.ValuePtr, verifyCRC bool, dst []byte) 
 }
 
 func (f *File) readViaMmapAppend(ptr page.ValuePtr, verifyCRC bool, dst []byte) ([]byte, error, bool) {
+	if ptr.Offset >= 4 && f.skipMmapForReopenedColdOffset(int64(ptr.Offset-4)) {
+		return nil, nil, false
+	}
 	data, _ := f.mmapData.Load().([]byte)
 	if data == nil {
 		f.mmapReadMissNoMapping.Add(1)

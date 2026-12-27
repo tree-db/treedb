@@ -417,6 +417,7 @@ func TestValueLogManager_MmapReadAppend(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("mmap not supported on windows")
 	}
+	withMappedSealedBudget(t, 8)
 
 	dir := t.TempDir()
 	fileID, err := EncodeFileID(0, 1)

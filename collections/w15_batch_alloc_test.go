@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"runtime"
+	"runtime/debug"
 	"sync"
 	"testing"
 	"unsafe"
@@ -228,51 +229,63 @@ func TestW15_Batch_PrefetchSmallDocChunksReuseAndCOWParity(t *testing.T) {
 	}
 
 	// Warm run populates smallDocChunks with exact inline slab bytes.
-	tx, err := mgr.nativeJSON.beginPooled("w15_prefetch")
-	if err != nil {
-		t.Fatalf("beginPooled #1: %v", err)
-	}
-	tx.smallDocChunks = nativePooledByteChunks{}
-	g := &tx.bindings[0]
-	beforeCharge := g.stageCharge
-	prefetched, _, _, err := tx.prefetchNativeBatchRowsWithOwnedIDs(g, batchN, func(i int) []byte { return ids[i] }, false)
-	if err != nil || !prefetched {
-		_ = tx.releasePooled()
-		t.Fatalf("prefetch #1: prefetched=%v err=%v", prefetched, err)
-	}
-	// Verify every prefetched row matches original doc and does not alias siblings.
-	for i := 0; i < batchN; i++ {
-		if !bytes.Equal(g.rows.rows[i].opening, docs[i]) || !bytes.Equal(g.rows.rows[i].current, docs[i]) {
-			_ = tx.releasePooled()
-			t.Fatalf("row[%d] mismatch after prefetch #1", i)
+	// Pin GC and OS thread and drain global nativeByteChunkStrongPool so
+	// sync.Pool handoff + strong-pool pop are deterministic across package runs.
+	prevGC := debug.SetGCPercent(-1)
+	defer debug.SetGCPercent(prevGC)
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+
+	nativeByteChunkStrongPool.drain()
+	defer nativeByteChunkStrongPool.drain()
+
+	var (
+		warmPtr        uintptr
+		warmCount      int
+		warmStageDelta uint64
+	)
+	tx2 := w14AcquireSamePooledTxn(t, mgr, func() *NativeJSONTxn {
+		nativeByteChunkStrongPool.drain()
+		tx, err := mgr.nativeJSON.beginPooled("w15_prefetch")
+		if err != nil {
+			t.Fatalf("beginPooled #1: %v", err)
 		}
-		if i > 0 && uintptr(unsafe.Pointer(&g.rows.rows[i-1].opening[0]))+uintptr(len(g.rows.rows[i-1].opening)) > uintptr(unsafe.Pointer(&g.rows.rows[i].opening[0])) &&
-			uintptr(unsafe.Pointer(&g.rows.rows[i].opening[0])) >= uintptr(unsafe.Pointer(&g.rows.rows[i-1].opening[0])) {
+		tx.smallDocChunks = nativePooledByteChunks{}
+		g := &tx.bindings[0]
+		beforeCharge := g.stageCharge
+		prefetched, _, _, err := tx.prefetchNativeBatchRowsWithOwnedIDs(g, batchN, func(i int) []byte { return ids[i] }, false)
+		if err != nil || !prefetched {
 			_ = tx.releasePooled()
-			t.Fatalf("row[%d] aliases row[%d]", i, i-1)
+			t.Fatalf("prefetch #1: prefetched=%v err=%v", prefetched, err)
 		}
-	}
-	if tx.smallDocChunks.totalBytes != batchN*docLen || len(tx.smallDocChunks.chunks) == 0 {
-		gotBytes, gotChunks := tx.smallDocChunks.totalBytes, len(tx.smallDocChunks.chunks)
-		_ = tx.releasePooled()
-		t.Fatalf("warm smallDocChunks totalBytes=%d chunks=%d, want %d (>0 chunks)", gotBytes, gotChunks, batchN*docLen)
-	}
-	if g.stageCharge <= beforeCharge {
-		_ = tx.releasePooled()
-		t.Fatalf("expected positive COW stageCharge delta: before=%d after=%d", beforeCharge, g.stageCharge)
-	}
-	warmPtr := uintptr(unsafe.Pointer(&tx.smallDocChunks.chunks[0][:1][0]))
-	warmCount := len(tx.smallDocChunks.chunks)
-	warmStageDelta := g.stageCharge - beforeCharge
-	if err := tx.releasePooled(); err != nil {
-		t.Fatalf("releasePooled #1: %v", err)
-	}
+		// Verify every prefetched row matches original doc and does not alias siblings.
+		for i := 0; i < batchN; i++ {
+			if !bytes.Equal(g.rows.rows[i].opening, docs[i]) || !bytes.Equal(g.rows.rows[i].current, docs[i]) {
+				_ = tx.releasePooled()
+				t.Fatalf("row[%d] mismatch after prefetch #1", i)
+			}
+			if i > 0 && uintptr(unsafe.Pointer(&g.rows.rows[i-1].opening[0]))+uintptr(len(g.rows.rows[i-1].opening)) > uintptr(unsafe.Pointer(&g.rows.rows[i].opening[0])) &&
+				uintptr(unsafe.Pointer(&g.rows.rows[i].opening[0])) >= uintptr(unsafe.Pointer(&g.rows.rows[i-1].opening[0])) {
+				_ = tx.releasePooled()
+				t.Fatalf("row[%d] aliases row[%d]", i, i-1)
+			}
+		}
+		if tx.smallDocChunks.totalBytes != batchN*docLen || len(tx.smallDocChunks.chunks) == 0 {
+			gotBytes, gotChunks := tx.smallDocChunks.totalBytes, len(tx.smallDocChunks.chunks)
+			_ = tx.releasePooled()
+			t.Fatalf("warm smallDocChunks totalBytes=%d chunks=%d, want %d (>0 chunks)", gotBytes, gotChunks, batchN*docLen)
+		}
+		if g.stageCharge <= beforeCharge {
+			_ = tx.releasePooled()
+			t.Fatalf("expected positive COW stageCharge delta: before=%d after=%d", beforeCharge, g.stageCharge)
+		}
+		warmPtr = uintptr(unsafe.Pointer(&tx.smallDocChunks.chunks[0][:1][0]))
+		warmCount = len(tx.smallDocChunks.chunks)
+		warmStageDelta = g.stageCharge - beforeCharge
+		return tx
+	}, "w15_prefetch")
 
 	// Steady-state run reuses the pooled slab pointer with identical COW charge delta.
-	tx2, err := mgr.nativeJSON.beginPooled("w15_prefetch")
-	if err != nil {
-		t.Fatalf("beginPooled #2: %v", err)
-	}
 	g2 := &tx2.bindings[0]
 	beforeCharge2 := g2.stageCharge
 	prefetched2, _, _, err := tx2.prefetchNativeBatchRowsWithOwnedIDs(g2, batchN, func(i int) []byte { return ids[i] }, false)

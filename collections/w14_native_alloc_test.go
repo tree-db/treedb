@@ -105,6 +105,9 @@ func TestW14_4_InsertEffectsPooledBackingAndPreCollapse(t *testing.T) {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 
+	nativeJSONTxnBatchEffStrongPool.drain()
+	defer nativeJSONTxnBatchEffStrongPool.drain()
+
 	const batchN = 64
 	makeBatch := func(prefix string, round int) ([][]byte, [][]byte) {
 		ids := make([][]byte, batchN)
@@ -118,9 +121,12 @@ func TestW14_4_InsertEffectsPooledBackingAndPreCollapse(t *testing.T) {
 
 	// 1. Single-collection indexed insert: finalizeNativeRowsWithStats must allocate
 	//    g.effects directly from tx.batchEffects with 0 overflow slices on warm reuse.
+	const perRowEffects = 3 // primary + index_state + 1 secondary index
+	var effBasePtr *txnhistory.Effect
 	warmRound := 0
 	txSingle := w14AcquireSamePooledTxn(t, mgr, func() *NativeJSONTxn {
 		warmRound++
+		nativeJSONTxnBatchEffStrongPool.drain()
 		tx, err := mgr.nativeJSON.beginPooled("w14_eff_a")
 		if err != nil {
 			t.Fatalf("warm single beginPooled: %v", err)
@@ -135,15 +141,22 @@ func TestW14_4_InsertEffectsPooledBackingAndPreCollapse(t *testing.T) {
 			_ = tx.releasePooled()
 			t.Fatalf("warm single Commit: %v", err)
 		}
+		if cap(tx.batchEffects) < perRowEffects*batchN {
+			gotCap := cap(tx.batchEffects)
+			_ = tx.releasePooled()
+			t.Fatalf("warm single batchEffects cap=%d before releasePooled, want >= %d", gotCap, perRowEffects*batchN)
+		}
+		effBasePtr = &tx.batchEffects[:1][0]
 		return tx
 	}, "w14_eff_a")
 
-	const perRowEffects = 3 // primary + index_state + 1 secondary index
-	if cap(txSingle.batchEffects) < perRowEffects*batchN {
+	// releasePooled detaches eligible batchEffects into nativeJSONTxnBatchEffStrongPool
+	// so *tx never aliases strong-pooled slices; finalizeNativeRowsWithStats pops it lazily.
+	if cap(txSingle.batchEffects) != 0 {
+		gotCap := cap(txSingle.batchEffects)
 		_ = txSingle.releasePooled()
-		t.Fatalf("warm single batchEffects cap=%d, want >= %d", cap(txSingle.batchEffects), perRowEffects*batchN)
+		t.Fatalf("expected detached batchEffects after releasePooled, got cap=%d", gotCap)
 	}
-	effBasePtr := &txSingle.batchEffects[:1][0]
 	ids1, docs1 := makeBatch("s-steady", 1)
 	if err := txSingle.InsertBatchInto("w14_eff_a", ids1, docs1); err != nil {
 		_ = txSingle.releasePooled()
@@ -172,8 +185,11 @@ func TestW14_4_InsertEffectsPooledBackingAndPreCollapse(t *testing.T) {
 
 	// 2. Multi-collection composite commit: both bindings' g.effects must live in
 	//    disjoint spans of tx.batchEffects with zero overflow on warm reuse.
+	wantMultiCap := 4 * perRowEffects * batchN // 3*batchN (binding 0) + 3*batchN (binding 1) + 6*batchN (merged)
+	var multiEffBase *txnhistory.Effect
 	txMulti := w14AcquireSamePooledTxn(t, mgr, func() *NativeJSONTxn {
 		warmRound++
+		nativeJSONTxnBatchEffStrongPool.drain()
 		tx, err := mgr.nativeJSON.beginPooled("w14_eff_a", "w14_eff_b")
 		if err != nil {
 			t.Fatalf("warm multi beginPooled: %v", err)
@@ -193,15 +209,20 @@ func TestW14_4_InsertEffectsPooledBackingAndPreCollapse(t *testing.T) {
 			_ = tx.releasePooled()
 			t.Fatalf("warm multi Commit: %v", err)
 		}
+		if cap(tx.batchEffects) < wantMultiCap {
+			gotCap := cap(tx.batchEffects)
+			_ = tx.releasePooled()
+			t.Fatalf("warm multi batchEffects cap=%d before releasePooled, want >= %d", gotCap, wantMultiCap)
+		}
+		multiEffBase = &tx.batchEffects[:1][0]
 		return tx
 	}, "w14_eff_a", "w14_eff_b")
 
-	wantMultiCap := 4 * perRowEffects * batchN // 3*batchN (binding 0) + 3*batchN (binding 1) + 6*batchN (merged)
-	if cap(txMulti.batchEffects) < wantMultiCap {
+	if cap(txMulti.batchEffects) != 0 {
+		gotCap := cap(txMulti.batchEffects)
 		_ = txMulti.releasePooled()
-		t.Fatalf("warm multi batchEffects cap=%d, want >= %d", cap(txMulti.batchEffects), wantMultiCap)
+		t.Fatalf("expected detached multi batchEffects after releasePooled, got cap=%d", gotCap)
 	}
-	multiEffBase := &txMulti.batchEffects[:1][0]
 	idsA, docsA := makeBatch("ma-steady", 1)
 	idsB, docsB := makeBatch("mb-steady", 1)
 	if err := txMulti.InsertBatchInto("w14_eff_a", idsA, docsA); err != nil {

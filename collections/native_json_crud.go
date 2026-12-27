@@ -1068,12 +1068,145 @@ func putNativeCRUDInlinePlanIndexed(wrap *nativeCRUDInlinePlanIndexed) {
 	nativeCRUDInlinePlanIndexedPool.Put(wrap)
 }
 
-// nativeCRUDPlanPoolHandle owns a pooled inline CRUD plan wrapper without
-// allocating a release closure. Callers release it once CommitNative has copied
-// all primary/index keys (releaseStageBuffersBeforeDurableWait / closeLocked).
+// nativeCRUDBatchedPlan pools multi-row CRUD plans within bounded caps across
+// power-of-two entry size classes (64/256/1024/4096) so b=64 commits do not
+// pin 4096-entry slices while avoiding per-commit primaryEntries/keyArena
+// allocations for multi-row DML.
+const (
+	nativeCRUDBatchedPlanMaxEntries      = 4096
+	nativeCRUDBatchedPlanMaxKeyBytes     = 256 << 10
+	nativeCRUDBatchedPlanMaxRoots        = 16
+	nativeCRUDBatchedPlanMaxStateEntries = 4096
+)
+
+var nativeCRUDBatchedPlanClassEntries = [...]int{64, 256, 1024, 4096}
+
+type nativeCRUDBatchedPlan struct {
+	plan              directBufferedInsertPlan
+	primaryEntries    []directBufferedRootEntry
+	indexStateEntries []directBufferedRootEntry
+	rootNames         []string
+	policies          []backenddb.OrderedRootStoragePolicy
+	keyArena          []byte
+	usedPrimary       int
+	usedIndexState    int
+	usedRoots         int
+	usedKeyBytes      int
+	class             int
+}
+
+var nativeCRUDBatchedPlanPools = [len(nativeCRUDBatchedPlanClassEntries)]sync.Pool{
+	{New: func() any { return &nativeCRUDBatchedPlan{class: 0} }},
+	{New: func() any { return &nativeCRUDBatchedPlan{class: 1} }},
+	{New: func() any { return &nativeCRUDBatchedPlan{class: 2} }},
+	{New: func() any { return &nativeCRUDBatchedPlan{class: 3} }},
+}
+
+func nativeCRUDBatchedPlanClass(entries int) (int, bool) {
+	if entries < 0 || entries > nativeCRUDBatchedPlanMaxEntries {
+		return -1, false
+	}
+	for i, limit := range nativeCRUDBatchedPlanClassEntries {
+		if entries <= limit {
+			return i, true
+		}
+	}
+	return -1, false
+}
+
+func nextPow2AtLeast(n, minCap, maxCap int) int {
+	if n <= minCap {
+		return minCap
+	}
+	if n >= maxCap {
+		return maxCap
+	}
+	c := minCap
+	for c < n && c < maxCap {
+		c <<= 1
+	}
+	if c > maxCap {
+		return maxCap
+	}
+	return c
+}
+
+func sameSliceBacking[T any](a, b []T) bool {
+	return cap(a) > 0 && cap(b) > 0 && unsafe.SliceData(a) == unsafe.SliceData(b)
+}
+
+func clearUsedAndRetainSlice[T any](owned, current []T, used, maxCap int) []T {
+	clearLen := len(current)
+	if clearLen > 0 {
+		clear(current[:clearLen])
+	}
+	if cap(owned) > 0 {
+		ownedClear := max(len(owned), used)
+		if ownedClear > cap(owned) {
+			ownedClear = cap(owned)
+		}
+		if sameSliceBacking(owned, current) {
+			if ownedClear > clearLen {
+				clear(owned[clearLen:ownedClear])
+			}
+		} else if ownedClear > 0 {
+			clear(owned[:ownedClear])
+		}
+	}
+	if cap(current) > 0 && cap(current) <= maxCap {
+		if cap(owned) <= maxCap && cap(owned) > cap(current) {
+			return owned[:0]
+		}
+		return current[:0]
+	}
+	if cap(owned) > 0 && cap(owned) <= maxCap {
+		return owned[:0]
+	}
+	return nil
+}
+
+func putNativeCRUDBatchedPlan(wrap *nativeCRUDBatchedPlan) {
+	if wrap == nil {
+		return
+	}
+	validClass := wrap.class >= 0 && wrap.class < len(nativeCRUDBatchedPlanPools)
+	classCap := nativeCRUDBatchedPlanMaxEntries
+	if validClass {
+		classCap = nativeCRUDBatchedPlanClassEntries[wrap.class]
+	}
+	wrap.primaryEntries = clearUsedAndRetainSlice(wrap.primaryEntries, wrap.plan.primaryEntries, wrap.usedPrimary, classCap)
+	wrap.indexStateEntries = clearUsedAndRetainSlice(wrap.indexStateEntries, wrap.plan.indexStateEntries, wrap.usedIndexState, classCap)
+	wrap.rootNames = clearUsedAndRetainSlice(wrap.rootNames, wrap.plan.rootNames, wrap.usedRoots, nativeCRUDBatchedPlanMaxRoots)
+	wrap.policies = clearUsedAndRetainSlice(wrap.policies, wrap.plan.policies, wrap.usedRoots, nativeCRUDBatchedPlanMaxRoots)
+	if cap(wrap.keyArena) > 0 {
+		clearBytes := min(max(len(wrap.keyArena), wrap.usedKeyBytes), cap(wrap.keyArena))
+		if clearBytes > 0 {
+			clear(wrap.keyArena[:clearBytes])
+		}
+		if cap(wrap.keyArena) <= nativeCRUDBatchedPlanMaxKeyBytes {
+			wrap.keyArena = wrap.keyArena[:0]
+		} else {
+			wrap.keyArena = nil
+		}
+	}
+	wrap.usedPrimary = 0
+	wrap.usedIndexState = 0
+	wrap.usedRoots = 0
+	wrap.usedKeyBytes = 0
+	wrap.plan = directBufferedInsertPlan{}
+	if validClass {
+		nativeCRUDBatchedPlanPools[wrap.class].Put(wrap)
+	}
+}
+
+// nativeCRUDPlanPoolHandle owns a pooled inline or bounded batched CRUD plan
+// wrapper without allocating a release closure. Callers release it once
+// CommitNative has copied all primary/index keys
+// (releaseStageBuffersBeforeDurableWait / closeLocked).
 type nativeCRUDPlanPoolHandle struct {
 	noIndex *nativeCRUDInlinePlanNoIndex
 	indexed *nativeCRUDInlinePlanIndexed
+	batched *nativeCRUDBatchedPlan
 }
 
 func (h *nativeCRUDPlanPoolHandle) release() {
@@ -1084,6 +1217,10 @@ func (h *nativeCRUDPlanPoolHandle) release() {
 	if h.indexed != nil {
 		putNativeCRUDInlinePlanIndexed(h.indexed)
 		h.indexed = nil
+	}
+	if h.batched != nil {
+		putNativeCRUDBatchedPlan(h.batched)
+		h.batched = nil
 	}
 }
 
@@ -1182,7 +1319,8 @@ func buildNativeCRUDFinalPlanWithRootNames(name, primaryRootName, indexStateRoot
 }
 
 // buildNativeCRUDFinalPlanWithRootNamesPooled pools the small inline CRUD plan
-// wrappers (nativeCRUDInlinePlanNoIndex / nativeCRUDInlinePlanIndexed) for
+// wrappers (nativeCRUDInlinePlanNoIndex / nativeCRUDInlinePlanIndexed) and
+// bounded multi-row plans (nativeCRUDBatchedPlan, 64/256/1024/4096 classes) for
 // callers that own the plan lifecycle through CommitNative and release the
 // returned nativeCRUDPlanPoolHandle after all primary keys have been copied.
 func buildNativeCRUDFinalPlanWithRootNamesPooled(name, primaryRootName, indexStateRootName string, opts collectionOptions, runtimes []indexRuntime, changed []preparedBatchUpdate, stateEntries, roots int) (*directBufferedInsertPlan, nativeCRUDPlanPoolHandle, error) {
@@ -1215,6 +1353,49 @@ func buildNativeCRUDFinalPlanWithRootNamesPooled(name, primaryRootName, indexSta
 		plan.rootNames = wrap.rootNames[:0]
 		plan.policies = wrap.policies[:0]
 		keyBuf = wrap.keyArena[:0]
+	} else if len(changed) <= nativeCRUDBatchedPlanMaxEntries &&
+		totalKeyBytes >= 0 && totalKeyBytes <= nativeCRUDBatchedPlanMaxKeyBytes &&
+		roots >= 0 && roots <= nativeCRUDBatchedPlanMaxRoots &&
+		(!persistIndexState || (stateEntries >= 0 && stateEntries <= nativeCRUDBatchedPlanMaxStateEntries)) {
+		entryCount := len(changed)
+		if persistIndexState && stateEntries > entryCount {
+			entryCount = stateEntries
+		}
+		if class, ok := nativeCRUDBatchedPlanClass(entryCount); ok {
+			classCap := nativeCRUDBatchedPlanClassEntries[class]
+			wrap := nativeCRUDBatchedPlanPools[class].Get().(*nativeCRUDBatchedPlan)
+			handle.batched = wrap
+			plan = &wrap.plan
+			wrap.usedPrimary = len(changed)
+			wrap.usedIndexState = 0
+			wrap.usedRoots = roots
+			wrap.usedKeyBytes = totalKeyBytes
+			if len(changed) > 0 && cap(wrap.primaryEntries) < len(changed) {
+				wrap.primaryEntries = make([]directBufferedRootEntry, 0, classCap)
+			}
+			plan.primaryEntries = wrap.primaryEntries[:0]
+			if totalKeyBytes > 0 {
+				if cap(wrap.keyArena) < totalKeyBytes {
+					wrap.keyArena = make([]byte, 0, nextPow2AtLeast(totalKeyBytes, 256, nativeCRUDBatchedPlanMaxKeyBytes))
+				}
+				keyBuf = wrap.keyArena[:0]
+			}
+			if persistIndexState {
+				wrap.usedIndexState = stateEntries
+				if stateEntries > 0 && cap(wrap.indexStateEntries) < stateEntries {
+					wrap.indexStateEntries = make([]directBufferedRootEntry, 0, classCap)
+				}
+				plan.indexStateEntries = wrap.indexStateEntries[:0]
+			}
+			if cap(wrap.rootNames) < roots {
+				wrap.rootNames = make([]string, 0, min(nativeCRUDBatchedPlanMaxRoots, max(roots, 8)))
+			}
+			plan.rootNames = wrap.rootNames[:0]
+			if cap(wrap.policies) < roots {
+				wrap.policies = make([]backenddb.OrderedRootStoragePolicy, 0, min(nativeCRUDBatchedPlanMaxRoots, max(roots, 8)))
+			}
+			plan.policies = wrap.policies[:0]
+		}
 	}
 	built, err := buildNativeCRUDFinalPlanCore(plan, nil, keyBuf, name, primaryRootName, indexStateRootName, opts, runtimes, changed, stateEntries, roots)
 	if err != nil {

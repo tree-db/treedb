@@ -1264,6 +1264,7 @@ type deferredFrontierEntry struct {
 	inOrder     bool
 	nextCompact int
 	rids        []uint64
+	pairRIDs    []uint64
 }
 
 type deferredFrontierState struct {
@@ -1340,7 +1341,7 @@ func (state *deferredFrontierState) merge(index int, dst *DurableFrontier, incom
 		dst.exactRIDs = nil
 		state.hasDirty = true
 	}
-	if acc.inOrder && len(acc.rids) > 0 {
+	if acc.inOrder && len(acc.rids) > 0 && len(acc.pairRIDs) == 0 {
 		last := acc.rids[len(acc.rids)-1]
 		if incomingRIDs[0] > last {
 			acc.rids = append(acc.rids, incomingRIDs...)
@@ -1349,7 +1350,15 @@ func (state *deferredFrontierState) merge(index int, dst *DurableFrontier, incom
 		if len(acc.rids) == len(incomingRIDs) && acc.rids[0] == incomingRIDs[0] && last == incomingRIDs[len(incomingRIDs)-1] && slices.Equal(acc.rids, incomingRIDs) {
 			return
 		}
+		// Keep a 2-frontier non-monotonic union as two separate sorted runs so
+		// finalization merges them linearly via two pointers without sorting.
+		acc.pairRIDs = append([]uint64(nil), incomingRIDs...)
+		return
+	}
+	if len(acc.pairRIDs) > 0 {
 		acc.inOrder = false
+		acc.rids = append(acc.rids, acc.pairRIDs...)
+		acc.pairRIDs = nil
 	}
 	acc.rids = append(acc.rids, incomingRIDs...)
 	if !acc.inOrder && len(acc.rids) >= acc.nextCompact {
@@ -1360,6 +1369,30 @@ func (state *deferredFrontierState) merge(index int, dst *DurableFrontier, incom
 	}
 }
 
+func mergeSortedUniqueUint64(a, b []uint64) []uint64 {
+	out := make([]uint64, 0, len(a)+len(b))
+	i, j := 0, 0
+	for i < len(a) || j < len(b) {
+		var next uint64
+		switch {
+		case j == len(b) || (i < len(a) && a[i] < b[j]):
+			next = a[i]
+			i++
+		case i == len(a) || b[j] < a[i]:
+			next = b[j]
+			j++
+		default:
+			next = a[i]
+			i++
+			j++
+		}
+		if len(out) == 0 || out[len(out)-1] != next {
+			out = append(out, next)
+		}
+	}
+	return out
+}
+
 func (state *deferredFrontierState) finalize(entries []stableResourceEntry) {
 	if !state.hasDirty {
 		return
@@ -1368,10 +1401,15 @@ func (state *deferredFrontierState) finalize(entries []stableResourceEntry) {
 		if !acc.dirty {
 			return
 		}
-		rids := acc.rids
-		if !acc.inOrder {
-			slices.Sort(rids)
-			rids = slices.Compact(rids)
+		var rids []uint64
+		if len(acc.pairRIDs) > 0 {
+			rids = mergeSortedUniqueUint64(acc.rids, acc.pairRIDs)
+		} else {
+			rids = acc.rids
+			if !acc.inOrder {
+				slices.Sort(rids)
+				rids = slices.Compact(rids)
+			}
 		}
 		if len(rids) > 0 && len(rids)*2 < cap(rids) {
 			shrunk := make([]uint64, len(rids))

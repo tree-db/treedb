@@ -69,6 +69,9 @@ func TestW19_TransactionSizeAndPoolConstants(t *testing.T) {
 	if txnBatchDocChunkPoolMaxChunks != 256 {
 		t.Fatalf("txnBatchDocChunkPoolMaxChunks = %d, want 256", txnBatchDocChunkPoolMaxChunks)
 	}
+	if txnBatchDocChunkMaxPerTx != 256 {
+		t.Fatalf("txnBatchDocChunkMaxPerTx = %d, want 256", txnBatchDocChunkMaxPerTx)
+	}
 }
 
 func TestW19_TxnBatchDocChunkPool_ReuseAcrossTxsAndGC(t *testing.T) {
@@ -479,9 +482,9 @@ func TestW19_TxnBatchDocChunkPool_RowLockKeyRetainedDropsToGC(t *testing.T) {
 	tx1.mu.Lock()
 	numChunks := len(tx1.hotScratch.batchDocChunks)
 	tx1.mu.Unlock()
-	if numChunks < 2 {
+	if numChunks < 1 {
 		_ = tx1.Abort()
-		t.Fatalf("expected >= 2 pooled batchDocChunks in tx1, got %d", numChunks)
+		t.Fatalf("expected >= 1 pooled batchDocChunks in tx1, got %d", numChunks)
 	}
 
 	if acq, err := tx1.LockKey(ctx, "w19_rl", lockKey, RowLockModeUpdate, false, false); err != nil || !acq {
@@ -573,6 +576,115 @@ func TestW19_TxnBatchDocChunkPool_RowLockKeyRetainedDropsToGC(t *testing.T) {
 	if got := len(w19SnapshotBatchChunkPoolFree()); got != numChunks {
 		t.Fatalf("uncontended tx3 did not recycle batchDocChunks: free len=%d, want %d", got, numChunks)
 	}
+}
+
+func TestW19_TxnBatchDocChunkPool_TailReuseAcrossStatementsAndPerTxCap(t *testing.T) {
+	w19IsolateBatchChunkPool(t)
+	ctx := context.Background()
+
+	t.Run("RepeatedSmallReplaceBatchReusesActiveTailChunk", func(t *testing.T) {
+		mgr, cols := w13_3_openNativeManager(t, DocumentFormatJSON, "w19_tail")
+		col := cols[0]
+		ids := [][]byte{[]byte("k0"), []byte("k1")}
+		for i, id := range ids {
+			if _, err := col.Insert(id, []byte(fmt.Sprintf(`{"_id":"k%d","v":0}`, i))); err != nil {
+				t.Fatalf("seed Insert %d: %v", i, err)
+			}
+		}
+
+		tx, err := mgr.BeginTransaction(TransactionOptions{Isolation: IsolationReadCommitted})
+		if err != nil {
+			t.Fatalf("BeginTransaction: %v", err)
+		}
+		const stmts = 500
+		var lastDocs [2][]byte
+		for s := 1; s <= stmts; s++ {
+			lastDocs[0] = []byte(fmt.Sprintf(`{"_id":"k0","v":%d}`, s))
+			lastDocs[1] = []byte(fmt.Sprintf(`{"_id":"k1","v":%d}`, s))
+			if n, err := tx.ReplaceBatch("w19_tail", ids, lastDocs[:]); err != nil || n != 2 {
+				_ = tx.Abort()
+				t.Fatalf("stmt %d ReplaceBatch: n=%d err=%v", s, n, err)
+			}
+		}
+		tx.mu.Lock()
+		gotChunks := len(tx.hotScratch.batchDocChunks)
+		tx.mu.Unlock()
+		// 500 statements * ~40 B/stmt (~20 KiB total) must reuse the active
+		// 64 KiB tail chunk instead of allocating 500+ chunks.
+		if gotChunks < 1 || gotChunks > 4 {
+			_ = tx.Abort()
+			t.Fatalf("expected active tail chunk reuse across %d small ReplaceBatch calls (1..4 chunks), got %d chunks", stmts, gotChunks)
+		}
+		for i, id := range ids {
+			got, err := tx.Get("w19_tail", id)
+			if err != nil || !bytes.Equal(got, lastDocs[i]) {
+				_ = tx.Abort()
+				t.Fatalf("tx.Get(%q) = (%q, %v), want %q", id, got, err, lastDocs[i])
+			}
+		}
+		if err := tx.Commit(ctx); err != nil {
+			t.Fatalf("Commit: %v", err)
+		}
+		for i, id := range ids {
+			got, err := col.Get(id)
+			if err != nil || !bytes.Equal(got, lastDocs[i]) {
+				t.Fatalf("col.Get(%q) = (%q, %v), want %q", id, got, err, lastDocs[i])
+			}
+		}
+	})
+
+	t.Run("PerTxPooledChunkHardCap256", func(t *testing.T) {
+		globalTxnBatchDocChunkPool.mu.Lock()
+		globalTxnBatchDocChunkPool.free = nil
+		globalTxnBatchDocChunkPool.mu.Unlock()
+
+		mgr, cols := w13_3_openNativeManager(t, DocumentFormatJSON, "w19_cap")
+		col := cols[0]
+		ids := [][]byte{[]byte("c0"), []byte("c1")}
+		pad := strings.Repeat("a", 30<<10)
+		for i, id := range ids {
+			if _, err := col.Insert(id, []byte(fmt.Sprintf(`{"_id":"c%d","v":0,"p":"%s"}`, i, pad))); err != nil {
+				t.Fatalf("seed Insert %d: %v", i, err)
+			}
+		}
+
+		tx, err := mgr.BeginTransaction(TransactionOptions{Isolation: IsolationReadCommitted})
+		if err != nil {
+			t.Fatalf("BeginTransaction: %v", err)
+		}
+		// Each ReplaceBatch writes 2 * ~30 KiB (~60 KiB) <= 32 KiB per doc, so
+		// > 256 iterations exceeds the 16 MiB (256-chunk) per-tx tracked cap.
+		const stmts = txnBatchDocChunkMaxPerTx + 32
+		var lastDocs [2][]byte
+		for s := 1; s <= stmts; s++ {
+			lastDocs[0] = []byte(fmt.Sprintf(`{"_id":"c0","v":%d,"p":"%s"}`, s, pad))
+			lastDocs[1] = []byte(fmt.Sprintf(`{"_id":"c1","v":%d,"p":"%s"}`, s, pad))
+			if n, err := tx.ReplaceBatch("w19_cap", ids, lastDocs[:]); err != nil || n != 2 {
+				_ = tx.Abort()
+				t.Fatalf("stmt %d ReplaceBatch: n=%d err=%v", s, n, err)
+			}
+		}
+		tx.mu.Lock()
+		trackedChunks := len(tx.hotScratch.batchDocChunks)
+		tx.mu.Unlock()
+		if trackedChunks != txnBatchDocChunkMaxPerTx {
+			_ = tx.Abort()
+			t.Fatalf("tracked batchDocChunks = %d, want hard cap %d", trackedChunks, txnBatchDocChunkMaxPerTx)
+		}
+		for i, id := range ids {
+			got, err := tx.Get("w19_cap", id)
+			if err != nil || !bytes.Equal(got, lastDocs[i]) {
+				_ = tx.Abort()
+				t.Fatalf("post-cap tx.Get(%q) mismatch: err=%v len=%d wantLen=%d", id, err, len(got), len(lastDocs[i]))
+			}
+		}
+		if err := tx.Abort(); err != nil {
+			t.Fatalf("Abort: %v", err)
+		}
+		if got := len(w19SnapshotBatchChunkPoolFree()); got != txnBatchDocChunkMaxPerTx {
+			t.Fatalf("free pool len=%d after capped tx Abort, want %d", got, txnBatchDocChunkMaxPerTx)
+		}
+	})
 }
 
 func TestW19_TxnBatchDocChunkPool_SavepointRollbackCommitRYOWIsolation(t *testing.T) {

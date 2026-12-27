@@ -1924,6 +1924,22 @@ func (db *DB) NewTrustedCommandWALIntent(kind commitlog.CommandKind, scope commi
 	return intent, nil
 }
 
+// NewPooledTrustedCommandWALIntent behaves like NewTrustedCommandWALIntent
+// except the returned *CommandWALIntent is drawn from the opt-in sync.Pool via
+// NewPooledCommandWALIntent. Callers MUST call intent.Release() once
+// synchronous use (including any sealed-receipt release) has completed and MUST
+// NOT retain or access intent after Release returns. Existing
+// NewTrustedCommandWALIntent remains heap-allocated and safe for callers that
+// do not release.
+func (db *DB) NewPooledTrustedCommandWALIntent(kind commitlog.CommandKind, scope commitlog.CommandScope, payloadFormat commitlog.PayloadFormat, payload []byte) (*CommandWALIntent, error) {
+	intent, err := db.NewPooledCommandWALIntent(kind, scope, payloadFormat, payload)
+	if err != nil || intent == nil {
+		return intent, err
+	}
+	intent.inner.trustedPayload = true
+	return intent, nil
+}
+
 func newCommandWALReplayIntent(env commitlog.CommandEnvelope, replayToken uint64) *CommandWALIntent {
 	return &CommandWALIntent{inner: commandWALBatchIntent{
 		kind:          env.Kind,

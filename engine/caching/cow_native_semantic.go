@@ -561,6 +561,18 @@ func (db *DB) CaptureNativeCut() (backenddb.NativeSemanticCapture, error) {
 	return db.CaptureNativeSemanticState(db.cow.txnOwner)
 }
 
+// CapturePooledNativeCut is the opt-in pooled counterpart to CaptureNativeCut.
+// Callers MUST release the returned capture via Release() (or
+// backenddb.ReleaseNativeSemanticCapture) once and MUST NOT retain or access it
+// after Release returns. Calling Close() alone safely closes the cut without
+// returning the struct to the pool.
+func (db *DB) CapturePooledNativeCut() (backenddb.NativeSemanticCapture, error) {
+	if db == nil || db.cow == nil {
+		return nil, ErrCOWUnsupported
+	}
+	return db.CapturePooledNativeSemanticState(db.cow.txnOwner)
+}
+
 // BorrowNativeSemanticCut pins the current live cut with a lock-free atomic
 // refcount and returns it directly without allocating a NativeSemanticCapture
 // wrapper or acquiring a COWBudget external lease. Returns ErrNativeSemanticUnsupported

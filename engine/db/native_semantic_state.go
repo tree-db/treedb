@@ -457,6 +457,39 @@ func (db *DB) CaptureNativeSemanticState() (NativeSemanticCapture, error) {
 	return db.nativeSemanticBridge.CaptureNativeCut()
 }
 
+// CapturePooledNativeSemanticState captures a single-owner complete cut through
+// an optional pooled bridge method so NativeSemanticBridge remains backward
+// compatible. When the bridge does not implement CapturePooledNativeCut, it
+// falls back to CaptureNativeCut. Callers MUST release the returned capture
+// via ReleaseNativeSemanticCapture once and MUST NOT retain or access it
+// afterward. Existing CaptureNativeSemanticState remains unpooled and safe for
+// callers that only call Close().
+func (db *DB) CapturePooledNativeSemanticState() (NativeSemanticCapture, error) {
+	if !db.HasNativeSemanticBridge() {
+		return nil, ErrNativeSemanticUnsupported
+	}
+	if pooled, ok := db.nativeSemanticBridge.(interface {
+		CapturePooledNativeCut() (NativeSemanticCapture, error)
+	}); ok {
+		return pooled.CapturePooledNativeCut()
+	}
+	return db.nativeSemanticBridge.CaptureNativeCut()
+}
+
+// ReleaseNativeSemanticCapture releases a capture returned by
+// CapturePooledNativeSemanticState (or CaptureNativeSemanticState). If the
+// capture implements Release() error, it closes and returns the capture to its
+// pool at most once; otherwise it calls Close().
+func ReleaseNativeSemanticCapture(capture NativeSemanticCapture) error {
+	if capture == nil {
+		return nil
+	}
+	if releaser, ok := capture.(interface{ Release() error }); ok {
+		return releaser.Release()
+	}
+	return capture.Close()
+}
+
 // NativeGroupedValueCursor holds a bounded cursor-local table of pinned decoded
 // grouped value-log frames across consecutive borrowed reads sharing
 // (FileID, Offset). Slices returned by BorrowGroupedValue remain valid only

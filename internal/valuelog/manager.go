@@ -3414,8 +3414,13 @@ func (s *Set) executeParallelPreadTasks(ptrs []page.ValuePtr, dst [][]byte, orde
 		var budget *groupedBatchBudget
 		if maxDecodedBytes > 0 {
 			slices.Sort(runIdx)
+			curCompleted := completedBytes.Load()
+			if curCompleted > int64(maxDecodedBytes) {
+				curCompleted = int64(maxDecodedBytes)
+			}
 			budget = &groupedBatchBudget{
 				baseIdx:         runIdx[0],
+				decodedBytes:    int(curCompleted),
 				maxDecodedBytes: maxDecodedBytes,
 			}
 		}
@@ -3430,10 +3435,19 @@ func (s *Set) executeParallelPreadTasks(ptrs []page.ValuePtr, dst [][]byte, orde
 				written = budget.written
 			}
 			var runBytes int64
+			curCompleted := completedBytes.Load()
 			for j := 0; j < written; j++ {
 				idx := runIdx[j]
+				valBytes := int64(len(runDst[j]))
+				if maxDecodedBytes > 0 && idx >= 2 && curCompleted+runBytes+valBytes > int64(maxDecodedBytes) {
+					for k := j; k < written; k++ {
+						dst[runIdx[k]] = nil
+					}
+					runBytes += valBytes
+					break
+				}
 				dst[idx] = runDst[j]
-				runBytes += int64(len(runDst[j]))
+				runBytes += valBytes
 				if maxDecodedBytes > 0 {
 					slotDone[idx] = true
 				}

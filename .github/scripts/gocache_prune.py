@@ -28,6 +28,7 @@ Protocol (matching Go 1.26 cmd/go/internal/cache/cache.go):
 from __future__ import annotations
 
 import argparse
+import math
 import os
 import shutil
 import sys
@@ -89,8 +90,8 @@ def entry_size_bytes(entry: os.DirEntry[str]) -> int:
 
 
 def mark_cache(cache_dir: str, backdate_minutes: float = 240.0, now: float | None = None) -> int:
-    if backdate_minutes <= 0:
-        raise ValueError("backdate_minutes must be > 0")
+    if not math.isfinite(backdate_minutes) or backdate_minutes <= 0:
+        raise ValueError("backdate_minutes must be finite and > 0")
     now_ts = time.time() if now is None else now
     target_ts = now_ts - backdate_minutes * 60.0
     marked = 0
@@ -116,8 +117,8 @@ def prune_cache(
     cache_dir: str, keep_minutes: float = 120.0, now: float | None = None
 ) -> Tuple[int, int, int, int, int, int]:
     """Return (kept_a, removed_a, kept_d, removed_d, kept_bytes, removed_bytes)."""
-    if keep_minutes <= 0:
-        raise ValueError("keep_minutes must be > 0")
+    if not math.isfinite(keep_minutes) or keep_minutes <= 0:
+        raise ValueError("keep_minutes must be finite and > 0")
     now_ts = time.time() if now is None else now
     cutoff = now_ts - keep_minutes * 60.0
 

@@ -1,3 +1,6 @@
+from __future__ import annotations
+
+import math
 import os
 import tempfile
 import unittest
@@ -141,6 +144,44 @@ class GoCachePruneTest(unittest.TestCase):
             self.assertEqual(gocache_prune.main(["prune", tmp]), 0)
             self.assertFalse(os.path.exists(p_a))
             self.assertFalse(os.path.exists(p_d))
+
+    def test_rejects_non_finite_and_non_positive_minutes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            for bad in (0.0, -5.0, math.nan, math.inf, -math.inf):
+                with self.assertRaises(ValueError):
+                    gocache_prune.mark_cache(tmp, backdate_minutes=bad)
+                with self.assertRaises(ValueError):
+                    gocache_prune.prune_cache(tmp, keep_minutes=bad)
+
+    def test_skips_symlinks_and_handles_malformed_action_entry(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            now = 1_800_000_000.0
+            stale = now - 240.0 * 60.0
+            fresh = now - 5.0 * 60.0
+
+            target = os.path.join(tmp, "outside.txt")
+            _write_file(target, b"keep-me", mtime=stale)
+
+            link_a = os.path.join(tmp, "0a", "0a" + "a" * 62 + "-a")
+            link_d = os.path.join(tmp, "0b", "0b" + "b" * 62 + "-d")
+            os.makedirs(os.path.dirname(link_a), exist_ok=True)
+            os.makedirs(os.path.dirname(link_d), exist_ok=True)
+            os.symlink(target, link_a)
+            os.symlink(target, link_d)
+
+            bad_a = os.path.join(tmp, "0c", "0c" + "c" * 62 + "-a")
+            _write_file(bad_a, b"\xff\xfe malformed\n", mtime=fresh)
+
+            self.assertEqual(gocache_prune.mark_cache(tmp, backdate_minutes=240.0, now=now), 1)
+            # Symlink target must keep its untouched mtime, and malformed fresh -a must not crash prune.
+            os.utime(bad_a, (fresh, fresh))
+            kept_a, removed_a, kept_d, removed_d, _, _ = gocache_prune.prune_cache(
+                tmp, keep_minutes=120.0, now=now
+            )
+            self.assertEqual((kept_a, removed_a, kept_d, removed_d), (1, 0, 0, 0))
+            self.assertTrue(os.path.islink(link_a))
+            self.assertTrue(os.path.islink(link_d))
+            self.assertTrue(os.path.exists(target))
 
 
 if __name__ == "__main__":

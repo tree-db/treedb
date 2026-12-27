@@ -3193,6 +3193,7 @@ func (tx *Transaction) unregisterBorrowedMaterializer(mat *StoredDocumentJSONMat
 	if tx == nil || mat == nil {
 		return
 	}
+	removed := false
 	tx.borrowedMatMu.Lock()
 	n := len(tx.borrowedMaterializers)
 	for i := 0; i < n; i++ {
@@ -3201,10 +3202,15 @@ func (tx *Transaction) unregisterBorrowedMaterializer(mat *StoredDocumentJSONMat
 			tx.borrowedMaterializers[i] = tx.borrowedMaterializers[last]
 			tx.borrowedMaterializers[last] = nil
 			tx.borrowedMaterializers = tx.borrowedMaterializers[:last]
+			removed = true
 			break
 		}
 	}
+	releaseRef := removed && mat.internalPooled
 	tx.borrowedMatMu.Unlock()
+	if releaseRef {
+		mat.releasePoolRef()
+	}
 }
 
 func (tx *Transaction) closeBorrowedMaterializersAndDetachLocked(markClosed bool) error {
@@ -3230,7 +3236,11 @@ func (tx *Transaction) closeBorrowedMaterializersAndDetachLocked(markClosed bool
 	for i, mat := range toClose {
 		toClose[i] = nil
 		if mat != nil {
+			releaseRef := mat.internalPooled
 			closeErr = errors.Join(closeErr, mat.Close())
+			if releaseRef {
+				mat.releasePoolRef()
+			}
 		}
 	}
 	return closeErr
@@ -3258,6 +3268,21 @@ func (tx *Transaction) setBorrowedMaterializerCaptureLocked(capture backenddb.Na
 // or tx has no active native capture, this falls back to
 // col.NewStoredDocumentJSONMaterializer().
 func (tx *Transaction) NewStoredDocumentJSONMaterializer(col *Collection) (*StoredDocumentJSONMaterializer, error) {
+	return tx.acquireBorrowedMaterializer(col, false)
+}
+
+// newBorrowedMaterializerPooled acquires a borrowed TemplateV1 materializer
+// from borrowedMaterializerPool for strictly internal single-owner callers.
+// Callers MUST release the returned materializer via releasePooled() exactly
+// once and MUST NOT retain or access it (including Close or IsClosed) after
+// releasePooled() returns. On Read Committed snapshot refresh or transaction
+// close, tx closes the underlying resources while keeping the struct out of
+// the pool until the exclusive owner calls releasePooled().
+func (tx *Transaction) newBorrowedMaterializerPooled(col *Collection) (*StoredDocumentJSONMaterializer, error) {
+	return tx.acquireBorrowedMaterializer(col, true)
+}
+
+func (tx *Transaction) acquireBorrowedMaterializer(col *Collection, pooled bool) (*StoredDocumentJSONMaterializer, error) {
 	if col == nil {
 		return nil, errCollectionNil
 	}
@@ -3286,12 +3311,25 @@ func (tx *Transaction) NewStoredDocumentJSONMaterializer(col *Collection) (*Stor
 	}
 	format := normalizedDocumentFormat(read.meta.Options.DocumentFormat)
 	if format == DocumentFormatTemplateV1 {
-		mat := &StoredDocumentJSONMaterializer{
-			documentFormat:   format,
-			nativeRead:       read,
-			ownsNativeRead:   true,
-			nativeReadPooled: true,
-			borrowedTx:       tx,
+		var mat *StoredDocumentJSONMaterializer
+		if pooled {
+			mat = borrowedMaterializerPool.Get().(*StoredDocumentJSONMaterializer)
+			mat.internalPooled = true
+			mat.poolRefs.Store(2) // 1 for exclusive caller + 1 for tx borrowedMaterializers
+			mat.documentFormat = format
+			mat.nativeRead = read
+			mat.ownsNativeRead = true
+			mat.nativeReadPooled = true
+			mat.borrowedTx = tx
+			mat.closed.Store(false)
+		} else {
+			mat = &StoredDocumentJSONMaterializer{
+				documentFormat:   format,
+				nativeRead:       read,
+				ownsNativeRead:   true,
+				nativeReadPooled: true,
+				borrowedTx:       tx,
+			}
 		}
 		tx.registerBorrowedMaterializerLocked(mat)
 		tx.borrowedMatMu.Unlock()
@@ -4696,6 +4734,24 @@ func (tx *Transaction) ReplaceBatch(collectionName string, ids, documents [][]by
 // The callback runs while holding the transaction lock and must not call other
 // methods on the same Transaction.
 func (tx *Transaction) Update(collectionName string, id []byte, update func(current []byte) (replacement []byte, changed bool, err error)) (bool, bool, error) {
+	return tx.updateCore(collectionName, id, update, true)
+}
+
+// UpdateBorrowed behaves like Update, except current passed to update may
+// alias transaction-owned scratch memory (for reads from storage) or the
+// staged write slice (for uncommitted writes in tx).
+//
+// Callers MUST NOT mutate current in place and MUST NOT retain current past
+// the return of update. Callers that need an isolated slice that may be
+// retained or mutated must use Update instead.
+//
+// The callback runs while holding the transaction lock and must not call other
+// methods on the same Transaction.
+func (tx *Transaction) UpdateBorrowed(collectionName string, id []byte, update func(current []byte) (replacement []byte, changed bool, err error)) (bool, bool, error) {
+	return tx.updateCore(collectionName, id, update, false)
+}
+
+func (tx *Transaction) updateCore(collectionName string, id []byte, update func(current []byte) (replacement []byte, changed bool, err error), isolateCallbackInput bool) (bool, bool, error) {
 	tx.mu.Lock()
 	defer tx.mu.Unlock()
 	if tx.closed {
@@ -4730,8 +4786,10 @@ func (tx *Transaction) Update(collectionName string, id []byte, update func(curr
 			}
 			if len(w.document) == 0 {
 				current = []byte{}
-			} else {
+			} else if isolateCallbackInput {
 				current = slices.Clone(w.document)
+			} else {
+				current = w.document
 			}
 			found = true
 			foundInWrites = true
@@ -4747,11 +4805,13 @@ func (tx *Transaction) Update(collectionName string, id []byte, update func(curr
 		}
 		found = true
 		priorDoc = tx.cloneDocBytesLocked(raw)
-		// Keep public Update callback input off recyclable hotScratch.
 		if len(raw) == 0 {
 			current = []byte{}
-		} else {
+		} else if isolateCallbackInput {
+			// Keep public Update callback input off recyclable hotScratch.
 			current = slices.Clone(raw)
+		} else {
+			current = raw
 		}
 	}
 	replacement, changed, err := update(current)

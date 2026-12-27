@@ -439,3 +439,75 @@ func TestAutoCodecLogicalActivation(t *testing.T) {
 		}
 	})
 }
+
+func TestAutoCodecHeterogeneousInt64ImageRoundTrip(t *testing.T) {
+	const blockRows = 2048
+	const totalRows = blockRows * 2
+	fields := []TypedStorageField{
+		{Name: "mixed_i64", Path: "mixed_i64", Owner: TypedStorageOwnerColumnPart, ValueType: ColumnStoreValueInt64},
+	}
+	want := make([]int64, totalRows)
+	rows := make([]typedColumnAdapterRow, totalRows)
+	// Block 0: run-heavy (selects EncodingInt64RLE).
+	// Block 1: full-range pseudorandom int64 (selects EncodingRawInt64 or another non-RLE candidate).
+	rng := uint64(0x9e3779b97f4a7c15)
+	for i := 0; i < totalRows; i++ {
+		var v int64
+		if i < blockRows {
+			v = int64((i / 512) * 100)
+		} else {
+			rng ^= rng << 13
+			rng ^= rng >> 7
+			rng ^= rng << 17
+			v = int64(rng)
+		}
+		want[i] = v
+		rows[i] = typedColumnAdapterRow{
+			PrimaryID: int64(i),
+			Values:    map[string]columnDeclaredValue{"mixed_i64": {Type: ColumnStoreValueInt64, Present: true, Int64: v}},
+		}
+	}
+	opts := typedColumnAdapterOptions{
+		PartID:         3,
+		SchemaVersion:  1,
+		RowsPerGranule: blockRows,
+		Fields:         fields,
+		AutoCodec:      true,
+	}
+	part, err := buildTypedColumnAdapterPart(opts, rows)
+	if err != nil {
+		t.Fatalf("buildTypedColumnAdapterPart: %v", err)
+	}
+	col := part.Part.Columns["mixed_i64"]
+	if len(col.Blocks) != 2 {
+		t.Fatalf("expected 2 blocks, got %d", len(col.Blocks))
+	}
+	if col.Blocks[0].Descriptor.Encoding != typedcolumn.EncodingInt64RLE {
+		t.Fatalf("block 0 encoding=%s want %s", col.Blocks[0].Descriptor.Encoding, typedcolumn.EncodingInt64RLE)
+	}
+	if col.Blocks[1].Descriptor.Encoding == col.Blocks[0].Descriptor.Encoding {
+		t.Fatalf("expected heterogeneous block 1 encoding, got %s for both blocks", col.Blocks[1].Descriptor.Encoding)
+	}
+
+	// Round-trip through persisted image serialization + production layout validation.
+	img, err := part.buildImage()
+	if err != nil {
+		t.Fatalf("part.buildImage: %v", err)
+	}
+	decoded, err := typedColumnAdapterPartFromBytes(opts, img.Bytes)
+	if err != nil {
+		t.Fatalf("typedColumnAdapterPartFromBytes: %v", err)
+	}
+	got, err := decoded.scanColumnValues("mixed_i64")
+	if err != nil {
+		t.Fatalf("decoded.scanColumnValues: %v", err)
+	}
+	if len(got) != totalRows {
+		t.Fatalf("decoded rows=%d want %d", len(got), totalRows)
+	}
+	for i := 0; i < totalRows; i++ {
+		if got[i].Int64 != want[i] {
+			t.Fatalf("row %d mixed_i64=%d want %d", i, got[i].Int64, want[i])
+		}
+	}
+}

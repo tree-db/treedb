@@ -264,12 +264,12 @@ func TestTypedColumnProductionCapabilityValidatesCompressedReadLayouts(t *testin
 		if err := validateTypedColumnProductionBlocks("emb", typedcolumn.ColumnTypeFloat32Vector, typedcolumn.EncodingByteSplitFloat32Vector, typedcolumn.CompressionMinLZ, false, badRaw); !errors.Is(err, errTypedColumnProductionLayoutUnsupported) {
 			t.Fatalf("expected compressed raw_float32_vector rejection, got %v", err)
 		}
-		// Non-auto cross-encoding mixing (raw_int64 vs delta_varint) must still fail closed.
+		// Non-auto cross-encoding mixing (nullable_int64 vs delta_varint) must still fail closed.
 		badScalar := []typedcolumn.ColumnBlock{{
 			Descriptor: typedcolumn.ColumnBlockDescriptor{Encoding: typedcolumn.EncodingDeltaVarint, Compression: typedcolumn.CompressionNone, StoredBytes: 128, RawBytes: 128},
 			Granule:    typedcolumn.EncodedGranule{Encoding: typedcolumn.EncodingDeltaVarint, Compression: typedcolumn.CompressionNone, StoredBytes: 128, RawBytes: 128},
 		}}
-		if err := validateTypedColumnProductionBlocks("id", typedcolumn.ColumnTypeInt64, typedcolumn.EncodingRawInt64, typedcolumn.CompressionNone, false, badScalar); !errors.Is(err, errTypedColumnProductionLayoutUnsupported) {
+		if err := validateTypedColumnProductionBlocks("id", typedcolumn.ColumnTypeInt64, typedcolumn.EncodingNullableInt64, typedcolumn.CompressionNone, false, badScalar); !errors.Is(err, errTypedColumnProductionLayoutUnsupported) {
 			t.Fatalf("expected non-auto cross-encoding rejection, got %v", err)
 		}
 		// Descriptor/granule encoding mismatch must still fail closed.

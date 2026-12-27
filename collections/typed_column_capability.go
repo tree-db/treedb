@@ -681,7 +681,9 @@ func validateTypedColumnProductionPrimaryColumnLayout(column typedcolumn.ColumnP
 
 func isTypedColumnAutoInt64Encoding(enc typedcolumn.Encoding) bool {
 	switch enc {
-	case typedcolumn.EncodingDeltaVarint,
+	case typedcolumn.EncodingRawInt64,
+		typedcolumn.EncodingDeltaVarint,
+		typedcolumn.EncodingDoubleDeltaVarint,
 		typedcolumn.EncodingDeltaBitpack,
 		typedcolumn.EncodingPCO,
 		typedcolumn.EncodingInt64RLE:

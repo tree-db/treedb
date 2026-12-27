@@ -477,15 +477,19 @@ func prepareTemplateV1InsertDocumentsWithOptions(documents [][]byte, fallback te
 		if len(prepared) > len(scratch.templatePrepared) {
 			scratch.templatePrepared = prepared
 		}
+	} else if scratch != nil {
+		if pooled := templatePreparedStrongPool.get(len(documents)); pooled != nil {
+			prepared = pooled[:len(documents)]
+		} else {
+			preparedCap := len(documents)
+			if preparedCap < 4 {
+				preparedCap = 4
+			}
+			prepared = make([][]byte, len(documents), preparedCap)
+		}
+		scratch.templatePrepared = prepared
 	} else {
-		preparedCap := len(documents)
-		if scratch != nil && preparedCap < 4 {
-			preparedCap = 4
-		}
-		prepared = make([][]byte, len(documents), preparedCap)
-		if scratch != nil {
-			scratch.templatePrepared = prepared
-		}
+		prepared = make([][]byte, len(documents))
 	}
 
 	// Parallel conversion/validation path for large batches once template IDs
@@ -522,6 +526,12 @@ func prepareTemplateV1InsertDocumentsWithOptions(documents [][]byte, fallback te
 	var conversionArena []byte
 	if scratch != nil && cap(scratch.templateConversionArena) >= arenaNeed {
 		conversionArena = scratch.templateConversionArena[:0]
+	} else if scratch != nil && arenaNeed >= nativeJSONTxnByteChunkStrongMinCap && arenaNeed <= nativeJSONTxnByteChunkStrongMaxCap {
+		if ch := nativeByteChunkStrongPool.get(arenaNeed, arenaNeed+(arenaNeed>>2)); ch != nil {
+			conversionArena = ch[:0]
+		} else {
+			conversionArena = make([]byte, 0, arenaNeed)
+		}
 	} else {
 		conversionArena = make([]byte, 0, arenaNeed)
 	}
@@ -646,6 +656,12 @@ func prepareTemplateV1InsertDocumentsParallel(
 	var conversionArena []byte
 	if scratch != nil && cap(scratch.templateConversionArena) >= totalArena {
 		conversionArena = scratch.templateConversionArena[:totalArena]
+	} else if scratch != nil && totalArena >= nativeJSONTxnByteChunkStrongMinCap && totalArena <= nativeJSONTxnByteChunkStrongMaxCap {
+		if ch := nativeByteChunkStrongPool.get(totalArena, totalArena+(totalArena>>2)); ch != nil {
+			conversionArena = ch[:totalArena]
+		} else {
+			conversionArena = make([]byte, totalArena)
+		}
 	} else {
 		conversionArena = make([]byte, totalArena)
 	}
@@ -697,7 +713,7 @@ func prepareTemplateV1InsertDocumentsParallel(
 	}
 	wg.Wait()
 	if scratch != nil {
-		scratch.templateConversionArena = conversionArena[:0]
+		scratch.templateConversionArena = conversionArena
 	}
 	for _, werr := range errs {
 		if werr != nil {

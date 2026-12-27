@@ -23,47 +23,107 @@ type FSSTTable struct {
 	Symbols [FSSTMaxSymbols][8]byte
 }
 
-// FSSTEncodeIndex is a compact (~0.5 KiB) first-byte lookup index for fast
-// longest-match FSST encoding.
-type FSSTEncodeIndex struct {
-	start [256]uint8
-	cnt   [256]uint8
-	ids   [FSSTMaxSymbols]uint8
+const fsstHashBuckets = 1024
+
+func fsstHash2(p16 uint16) uint32 {
+	return (uint32(p16) * 2654435761) >> 22
 }
 
-// BuildIndex builds a reusable encode index from t, grouping symbols by their
-// first byte ordered longest-first.
+// FSSTEncodeIndex is a compact, cache-friendly lookup index for fast
+// longest-match FSST encoding.
+type FSSTEncodeIndex struct {
+	short1 [256]uint8
+	hStart [fsstHashBuckets]uint8
+	hCnt   [fsstHashBuckets]uint8
+	vals   [FSSTMaxSymbols]uint64
+	masks  [FSSTMaxSymbols]uint64
+	ids    [FSSTMaxSymbols]uint8
+	lens   [FSSTMaxSymbols]uint8
+}
+
+// BuildIndex builds a reusable encode index from t using stack-only storage
+// (zero heap allocations), grouping len>=2 symbols into a 1024-bucket 2-byte
+// prefix hash table ordered longest-first then lowest-id-first, with O(1)
+// 1-byte fallback in short1.
 func (t *FSSTTable) BuildIndex() FSSTEncodeIndex {
 	var ix FSSTEncodeIndex
+	for i := range ix.short1 {
+		ix.short1[i] = FSSTEscape
+	}
 	if t == nil || t.Count == 0 {
 		return ix
 	}
-	var buckets [256][]uint8
+
+	// Pass 1: populate short1 (lowest-id 1-byte symbol per byte) and count
+	// len>=2 symbols per 2-byte prefix hash bucket.
 	for id := 0; id < int(t.Count); id++ {
-		if t.Lens[id] == 0 || t.Lens[id] > 8 {
+		l := t.Lens[id]
+		if l == 0 || l > 8 {
 			continue
 		}
-		b0 := t.Symbols[id][0]
-		buckets[b0] = append(buckets[b0], uint8(id))
-	}
-	pos := 0
-	for b0 := 0; b0 < 256; b0++ {
-		grp := buckets[b0]
-		if len(grp) == 0 {
-			continue
-		}
-		sort.Slice(grp, func(i, j int) bool {
-			li, lj := t.Lens[grp[i]], t.Lens[grp[j]]
-			if li != lj {
-				return li > lj
+		if l == 1 {
+			b0 := t.Symbols[id][0]
+			if ix.short1[b0] == FSSTEscape {
+				ix.short1[b0] = uint8(id)
 			}
-			return grp[i] < grp[j]
-		})
-		ix.start[b0] = uint8(pos)
-		ix.cnt[b0] = uint8(len(grp))
-		for _, id := range grp {
-			ix.ids[pos] = id
-			pos++
+			continue
+		}
+		p16 := binary.LittleEndian.Uint16(t.Symbols[id][:2])
+		ix.hCnt[fsstHash2(p16)]++
+	}
+
+	// Prefix sum into hStart and per-bucket scatter cursor.
+	var writePos [fsstHashBuckets]uint8
+	var pos uint8
+	for h := 0; h < fsstHashBuckets; h++ {
+		ix.hStart[h] = pos
+		writePos[h] = pos
+		pos += ix.hCnt[h]
+	}
+
+	// Pass 2: scatter len>=2 symbols into packed parallel arrays.
+	for id := 0; id < int(t.Count); id++ {
+		l := t.Lens[id]
+		if l < 2 || l > 8 {
+			continue
+		}
+		p16 := binary.LittleEndian.Uint16(t.Symbols[id][:2])
+		h := fsstHash2(p16)
+		p := writePos[h]
+		writePos[h] = p + 1
+
+		mask := ^uint64(0) >> (64 - 8*uint(l))
+		ix.vals[p] = binary.LittleEndian.Uint64(t.Symbols[id][:]) & mask
+		ix.masks[p] = mask
+		ix.ids[p] = uint8(id)
+		ix.lens[p] = l
+	}
+
+	// Pass 3: in-place insertion sort each bucket by (len desc, id asc).
+	for h := 0; h < fsstHashBuckets; h++ {
+		cnt := int(ix.hCnt[h])
+		if cnt <= 1 {
+			continue
+		}
+		start := int(ix.hStart[h])
+		end := start + cnt
+		for i := start + 1; i < end; i++ {
+			v := ix.vals[i]
+			m := ix.masks[i]
+			id := ix.ids[i]
+			l := ix.lens[i]
+			j := i - 1
+			for j >= start && (ix.lens[j] < l || (ix.lens[j] == l && ix.ids[j] > id)) {
+				ix.vals[j+1] = ix.vals[j]
+				ix.masks[j+1] = ix.masks[j]
+				ix.ids[j+1] = ix.ids[j]
+				ix.lens[j+1] = ix.lens[j]
+				j--
+			}
+			ix.vals[j+1] = v
+			ix.masks[j+1] = m
+			ix.ids[j+1] = id
+			ix.lens[j+1] = l
 		}
 	}
 	return ix
@@ -101,9 +161,10 @@ func TrainFSST(samples [][]byte) FSSTTable {
 
 	// 5 generations of greedy symbol refinement (standard FSST training schedule).
 	const generations = 5
+	counts := make(map[symKey]int, 1024)
 	for gen := 0; gen < generations; gen++ {
 		ix := tbl.BuildIndex()
-		counts := make(map[symKey]int, 1024)
+		clear(counts)
 
 		for _, s := range sampled {
 			i := 0
@@ -111,7 +172,7 @@ func TrainFSST(samples [][]byte) FSSTTable {
 			hasPrev := false
 			for i < len(s) {
 				var cur symKey
-				if id, l, ok := matchFSSTSymbol(&tbl, &ix, s[i:]); ok {
+				if id, l, ok := matchFSSTSymbol(&ix, s[i:]); ok {
 					cur.len = l
 					copy(cur.buf[:], tbl.Symbols[id][:l])
 					i += int(l)
@@ -179,34 +240,46 @@ func TrainFSST(samples [][]byte) FSSTTable {
 	return tbl
 }
 
-func matchFSSTSymbol(t *FSSTTable, ix *FSSTEncodeIndex, rem []byte) (uint8, uint8, bool) {
-	if len(rem) == 0 {
-		return 0, 0, false
-	}
-	b0 := rem[0]
-	cnt := int(ix.cnt[b0])
-	if cnt == 0 {
-		return 0, 0, false
-	}
-	start := int(ix.start[b0])
+func matchFSSTSymbol(ix *FSSTEncodeIndex, rem []byte) (uint8, uint8, bool) {
 	remLen := len(rem)
-	for j := 0; j < cnt; j++ {
-		id := ix.ids[start+j]
-		l := int(t.Lens[id])
-		if l > remLen {
-			continue
-		}
-		sym := &t.Symbols[id]
-		matched := true
-		for k := 1; k < l; k++ {
-			if rem[k] != sym[k] {
-				matched = false
-				break
+	if remLen == 0 {
+		return 0, 0, false
+	}
+	if remLen >= 8 {
+		word := binary.LittleEndian.Uint64(rem)
+		h := fsstHash2(uint16(word))
+		if cnt := int(ix.hCnt[h]); cnt > 0 {
+			start := int(ix.hStart[h])
+			end := start + cnt
+			for j := start; j < end; j++ {
+				if (word & ix.masks[j]) == ix.vals[j] {
+					return ix.ids[j], ix.lens[j], true
+				}
 			}
 		}
-		if matched {
-			return id, uint8(l), true
+		if id := ix.short1[byte(word)]; id != FSSTEscape {
+			return id, 1, true
 		}
+		return 0, 0, false
+	}
+	if remLen >= 2 {
+		var word uint64
+		for k := 0; k < remLen; k++ {
+			word |= uint64(rem[k]) << (8 * uint(k))
+		}
+		h := fsstHash2(uint16(word))
+		if cnt := int(ix.hCnt[h]); cnt > 0 {
+			start := int(ix.hStart[h])
+			end := start + cnt
+			for j := start; j < end; j++ {
+				if int(ix.lens[j]) <= remLen && (word&ix.masks[j]) == ix.vals[j] {
+					return ix.ids[j], ix.lens[j], true
+				}
+			}
+		}
+	}
+	if id := ix.short1[rem[0]]; id != FSSTEscape {
+		return id, 1, true
 	}
 	return 0, 0, false
 }
@@ -214,26 +287,93 @@ func matchFSSTSymbol(t *FSSTTable, ix *FSSTEncodeIndex, rem []byte) (uint8, uint
 // EncodeInto compresses src using t and ix, appending to dst and returning the
 // extended slice. Worst-case output length is 2*len(src).
 func (t *FSSTTable) EncodeInto(ix *FSSTEncodeIndex, dst, src []byte) []byte {
-	if len(src) == 0 {
+	n := len(src)
+	if n == 0 {
 		return dst
 	}
-	need := len(dst) + len(src)*2
+	base := len(dst)
+	need := base + n*2
 	if cap(dst) < need {
-		grown := make([]byte, len(dst), need)
+		grown := make([]byte, base, need)
 		copy(grown, dst)
 		dst = grown
 	}
+	out := dst[:need]
+	outPos := base
+
 	i := 0
-	for i < len(src) {
-		if id, l, ok := matchFSSTSymbol(t, ix, src[i:]); ok {
-			dst = append(dst, id)
-			i += int(l)
-		} else {
-			dst = append(dst, FSSTEscape, src[i])
-			i++
+	limit := n - 8
+	for i <= limit {
+		word := binary.LittleEndian.Uint64(src[i:])
+		h := fsstHash2(uint16(word))
+		if cnt := int(ix.hCnt[h]); cnt > 0 {
+			start := int(ix.hStart[h])
+			end := start + cnt
+			matched := false
+			for j := start; j < end; j++ {
+				if (word & ix.masks[j]) == ix.vals[j] {
+					out[outPos] = ix.ids[j]
+					outPos++
+					i += int(ix.lens[j])
+					matched = true
+					break
+				}
+			}
+			if matched {
+				continue
+			}
 		}
+		b0 := byte(word)
+		if id := ix.short1[b0]; id != FSSTEscape {
+			out[outPos] = id
+			outPos++
+		} else {
+			out[outPos] = FSSTEscape
+			out[outPos+1] = b0
+			outPos += 2
+		}
+		i++
 	}
-	return dst
+
+	for i < n {
+		remLen := n - i
+		if remLen >= 2 {
+			var word uint64
+			for k := 0; k < remLen; k++ {
+				word |= uint64(src[i+k]) << (8 * uint(k))
+			}
+			h := fsstHash2(uint16(word))
+			if cnt := int(ix.hCnt[h]); cnt > 0 {
+				start := int(ix.hStart[h])
+				end := start + cnt
+				matched := false
+				for j := start; j < end; j++ {
+					l := int(ix.lens[j])
+					if l <= remLen && (word&ix.masks[j]) == ix.vals[j] {
+						out[outPos] = ix.ids[j]
+						outPos++
+						i += l
+						matched = true
+						break
+					}
+				}
+				if matched {
+					continue
+				}
+			}
+		}
+		b0 := src[i]
+		if id := ix.short1[b0]; id != FSSTEscape {
+			out[outPos] = id
+			outPos++
+		} else {
+			out[outPos] = FSSTEscape
+			out[outPos+1] = b0
+			outPos += 2
+		}
+		i++
+	}
+	return out[:outPos]
 }
 
 // DecodeInto expands FSST-encoded bytes src using t, appending to dst.

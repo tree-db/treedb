@@ -1071,6 +1071,102 @@ var templatePreparedStrongPool = templatePreparedFreelist{
 	maxBytes: nativeJSONTxnTemplatePreparedStrongMaxBytes,
 }
 
+const nativeStageSlicePoolMaxCap = 8192
+
+// nativeStageSlicePool is a bounded per-P sync.Pool for strictly-local
+// NativeJSONTxn batch staging slices (stageNativeInsert and
+// replaceBatchIntoCore). Slices with cap > maxCap are never retained.
+// When clearOnPut is true, every element across full capacity [:cap(s)] is
+// cleared before returning to the pool so zero pointers or stale booleans are
+// retained. Storing *[]T avoids interface boxing allocations on Put.
+type nativeStageSlicePool[T any] struct {
+	pool       sync.Pool
+	maxCap     int
+	clearOnPut bool
+}
+
+func (p *nativeStageSlicePool[T]) getLen(n int) (*[]T, []T) {
+	if n <= 0 {
+		return nil, nil
+	}
+	if n > p.maxCap {
+		return nil, make([]T, n)
+	}
+	if v := p.pool.Get(); v != nil {
+		holder := v.(*[]T)
+		s := *holder
+		if cap(s) >= n {
+			return holder, s[:n]
+		}
+		s = make([]T, n)
+		*holder = s[:0]
+		return holder, s
+	}
+	s := make([]T, n)
+	holder := new([]T)
+	*holder = s[:0]
+	return holder, s
+}
+
+func (p *nativeStageSlicePool[T]) getCap(n int) (*[]T, []T) {
+	if n <= 0 {
+		return nil, nil
+	}
+	if n > p.maxCap {
+		return nil, make([]T, 0, n)
+	}
+	if v := p.pool.Get(); v != nil {
+		holder := v.(*[]T)
+		s := *holder
+		if cap(s) >= n {
+			return holder, s[:0]
+		}
+		s = make([]T, 0, n)
+		*holder = s
+		return holder, s
+	}
+	s := make([]T, 0, n)
+	holder := new([]T)
+	*holder = s
+	return holder, s
+}
+
+func (p *nativeStageSlicePool[T]) put(holder *[]T) {
+	if holder == nil {
+		return
+	}
+	s := *holder
+	c := cap(s)
+	if c == 0 || c > p.maxCap {
+		*holder = nil
+		return
+	}
+	if p.clearOnPut {
+		clear(s[:c])
+	}
+	*holder = s[:0]
+	p.pool.Put(holder)
+}
+
+var (
+	nativeStageByteSlicesPool = nativeStageSlicePool[[]byte]{
+		maxCap:     nativeStageSlicePoolMaxCap,
+		clearOnPut: true,
+	}
+	nativeStageDocsPool = nativeStageSlicePool[commitlog.CollectionDocument]{
+		maxCap:     nativeStageSlicePoolMaxCap,
+		clearOnPut: true,
+	}
+	nativeStageBoolPool = nativeStageSlicePool[bool]{
+		maxCap:     nativeStageSlicePoolMaxCap,
+		clearOnPut: true,
+	}
+	nativeStageIntPool = nativeStageSlicePool[int]{
+		maxCap:     nativeStageSlicePoolMaxCap,
+		clearOnPut: false,
+	}
+)
+
 type nativeJSONMultiBacking struct {
 	bindings    []nativeJSONTxnBinding
 	stageLeases []*memtable.COWExternalLease

@@ -2383,6 +2383,28 @@ func (t *NativeJSONTxn) stageNativeInsert(g *nativeJSONTxnBinding, ids, document
 	if err != nil {
 		return err
 	}
+	var (
+		orderHolder      *[]int
+		trackedIDsHolder *[][]byte
+		docsHolder       *[]commitlog.CollectionDocument
+		inlineIDsLen     int
+		inlineDocsLen    int
+	)
+	defer func() {
+		if orderHolder != nil {
+			nativeStageIntPool.put(orderHolder)
+		}
+		if inlineIDsLen > 0 {
+			clear(t.inlineStageIDs[:inlineIDsLen])
+		} else if trackedIDsHolder != nil {
+			nativeStageByteSlicesPool.put(trackedIDsHolder)
+		}
+		if inlineDocsLen > 0 {
+			clear(t.inlineStageDocs[:inlineDocsLen])
+		} else if docsHolder != nil {
+			nativeStageDocsPool.put(docsHolder)
+		}
+	}()
 	var order []int
 	if len(ids) > 1 {
 		for i := 1; i < len(ids); i++ {
@@ -2390,7 +2412,7 @@ func (t *NativeJSONTxn) stageNativeInsert(g *nativeJSONTxnBinding, ids, document
 				if len(ids) <= len(t.inlineStageOrder) {
 					order = t.inlineStageOrder[:len(ids)]
 				} else {
-					order = make([]int, len(ids))
+					orderHolder, order = nativeStageIntPool.getLen(len(ids))
 				}
 				for j := range order {
 					order[j] = j
@@ -2430,12 +2452,12 @@ func (t *NativeJSONTxn) stageNativeInsert(g *nativeJSONTxnBinding, ids, document
 			}
 		}
 	}
-	useInlineTrackedIDs := len(ids) <= len(t.inlineStageIDs)
 	var trackedIDs [][]byte
-	if useInlineTrackedIDs {
+	if len(ids) <= len(t.inlineStageIDs) {
 		trackedIDs = t.inlineStageIDs[:len(ids)]
+		inlineIDsLen = len(ids)
 	} else {
-		trackedIDs = make([][]byte, len(ids))
+		trackedIDsHolder, trackedIDs = nativeStageByteSlicesPool.getLen(len(ids))
 	}
 	if order == nil {
 		err = t.trackPointDependenciesSliceInto(g.namespace(), txnhistory.PointEffect, ids, trackedIDs)
@@ -2445,9 +2467,6 @@ func (t *NativeJSONTxn) stageNativeInsert(g *nativeJSONTxnBinding, ids, document
 		}, trackedIDs)
 	}
 	if err != nil {
-		if useInlineTrackedIDs {
-			clear(trackedIDs)
-		}
 		return err
 	}
 	var (
@@ -2461,9 +2480,6 @@ func (t *NativeJSONTxn) stageNativeInsert(g *nativeJSONTxnBinding, ids, document
 		docAllocCharge, useSingleSlab = nativeByteSlabVsSeparateCharge(uint64(totalDocBytes), separateDocCharge, separateDocOverflow)
 		if useSingleSlab {
 			if err = t.admitStage(g, docAllocCharge); err != nil {
-				if useInlineTrackedIDs {
-					clear(trackedIDs)
-				}
 				return err
 			}
 			docSlab = t.allocSmallDocChunk(totalDocBytes)
@@ -2478,15 +2494,9 @@ func (t *NativeJSONTxn) stageNativeInsert(g *nativeJSONTxnBinding, ids, document
 				return len(normalized[orderedItemIndex(order, k)])
 			}, inlineChunksBuf[:0])
 			if !ok {
-				if useInlineTrackedIDs {
-					clear(trackedIDs)
-				}
 				return memtable.ErrCOWCapacity
 			}
 			if err = t.admitStage(g, docAllocCharge); err != nil {
-				if useInlineTrackedIDs {
-					clear(trackedIDs)
-				}
 				return err
 			}
 		}
@@ -2495,43 +2505,25 @@ func (t *NativeJSONTxn) stageNativeInsert(g *nativeJSONTxnBinding, ids, document
 	chunkIdx := 0
 	var chunkSlab []byte
 	chunkOff := 0
-	useInlineDocs := len(ids) <= len(t.inlineStageDocs)
 	var docs []commitlog.CollectionDocument
-	if useInlineDocs {
+	if len(ids) <= len(t.inlineStageDocs) {
 		docs = t.inlineStageDocs[:len(ids)]
+		inlineDocsLen = len(ids)
 	} else {
-		docs = make([]commitlog.CollectionDocument, len(ids))
+		docsHolder, docs = nativeStageDocsPool.getLen(len(ids))
 	}
 	for i := range ids {
 		origIdx := orderedItemIndex(order, i)
 		doc := normalized[origIdx]
 		state, err := t.validateDocument(g, doc, runtimes, planner.options, len(ids)-i)
 		if err != nil {
-			if useInlineTrackedIDs {
-				clear(trackedIDs)
-			}
-			if useInlineDocs {
-				clear(docs)
-			}
 			return err
 		}
 		row, err := t.touchNativeInsertRowTracked(g, trackedIDs[i])
 		if err != nil {
-			if useInlineTrackedIDs {
-				clear(trackedIDs)
-			}
-			if useInlineDocs {
-				clear(docs)
-			}
 			return err
 		}
 		if row.current != nil {
-			if useInlineTrackedIDs {
-				clear(trackedIDs)
-			}
-			if useInlineDocs {
-				clear(docs)
-			}
 			return ErrDocumentExists
 		}
 		if len(doc) > 0 {
@@ -2565,13 +2557,7 @@ func (t *NativeJSONTxn) stageNativeInsert(g *nativeJSONTxnBinding, ids, document
 		}
 		docs[i] = commitlog.CollectionDocument{ID: row.id, Document: canonical}
 	}
-	if useInlineTrackedIDs {
-		clear(trackedIDs)
-	}
 	if err = t.admitMemberPayload(g, docs, nil); err != nil {
-		if useInlineDocs {
-			clear(docs)
-		}
 		return err
 	}
 	compressWAL := t.db != nil && t.db.CommandWALEnabled() && t.db.DurabilityMode() == backenddb.DurabilityDurable
@@ -2583,9 +2569,6 @@ func (t *NativeJSONTxn) stageNativeInsert(g *nativeJSONTxnBinding, ids, document
 		releaseWorkspace, wsErr = t.admitMemberCompressionWorkspace(g, docs)
 		if wsErr != nil {
 			if !errors.Is(wsErr, memtable.ErrCOWCapacity) {
-				if useInlineDocs {
-					clear(docs)
-				}
 				return wsErr
 			}
 			// Optional compression workspace failed admission after the raw
@@ -2617,9 +2600,6 @@ func (t *NativeJSONTxn) stageNativeInsert(g *nativeJSONTxnBinding, ids, document
 				t.hasPrecomputedPayloadCRC = true
 			}
 		}
-	}
-	if useInlineDocs {
-		clear(docs)
 	}
 	if err != nil {
 		return err
@@ -3287,6 +3267,36 @@ func (t *NativeJSONTxn) replaceBatchIntoCore(name string, ids, documents [][]byt
 	if err := validateReplaceBatchInputsFast(ids, documents); err != nil {
 		return nil, err
 	}
+	var (
+		matchedHolder    *[]bool
+		docsHolder       *[]commitlog.CollectionDocument
+		changedHolder    *[]int
+		trackedIDsHolder *[][]byte
+		inputsHolder     *[][]byte
+		clearInlineDocs  bool
+		inlineInputsLen  int
+	)
+	defer func() {
+		if matchedHolder != nil {
+			nativeStageBoolPool.put(matchedHolder)
+		}
+		if clearInlineDocs {
+			clear(t.inlineReplaceDocs[:])
+		} else if docsHolder != nil {
+			nativeStageDocsPool.put(docsHolder)
+		}
+		if changedHolder != nil {
+			nativeStageIntPool.put(changedHolder)
+		}
+		if trackedIDsHolder != nil {
+			nativeStageByteSlicesPool.put(trackedIDsHolder)
+		}
+		if inlineInputsLen > 0 {
+			clear(t.inlineReplaceInputs[:inlineInputsLen])
+		} else if inputsHolder != nil {
+			nativeStageByteSlicesPool.put(inputsHolder)
+		}
+	}()
 	var matchedBuf [16]bool
 	var matched []bool
 	if needResult {
@@ -3294,15 +3304,14 @@ func (t *NativeJSONTxn) replaceBatchIntoCore(name string, ids, documents [][]byt
 	} else if len(ids) <= len(matchedBuf) {
 		matched = matchedBuf[:len(ids)]
 	} else {
-		matched = make([]bool, len(ids))
+		matchedHolder, matched = nativeStageBoolPool.getLen(len(ids))
 	}
-	useInlineDocs := len(ids) <= len(t.inlineReplaceDocs)
 	var docs []commitlog.CollectionDocument
-	if useInlineDocs {
+	if len(ids) <= len(t.inlineReplaceDocs) {
 		docs = t.inlineReplaceDocs[:0]
-		defer clear(t.inlineReplaceDocs[:])
+		clearInlineDocs = true
 	} else {
-		docs = make([]commitlog.CollectionDocument, 0, len(ids))
+		docsHolder, docs = nativeStageDocsPool.getCap(len(ids))
 	}
 	planner, err := nativeJSONInsertPlannerForSchema(g.probe.collection.schema, g.probe.meta)
 	if err != nil {
@@ -3325,7 +3334,7 @@ func (t *NativeJSONTxn) replaceBatchIntoCore(name string, ids, documents [][]byt
 		if len(ids) <= len(inlineChangedIndices) {
 			changedIndices = inlineChangedIndices[:0]
 		} else {
-			changedIndices = make([]int, 0, len(ids))
+			changedHolder, changedIndices = nativeStageIntPool.getCap(len(ids))
 		}
 	}
 	var prefetched, directRowOrder bool
@@ -3342,7 +3351,7 @@ func (t *NativeJSONTxn) replaceBatchIntoCore(name string, ids, documents [][]byt
 		if len(ids) <= len(inlineTrackedIDs) {
 			trackedIDs = inlineTrackedIDs[:len(ids)]
 		} else {
-			trackedIDs = make([][]byte, len(ids))
+			trackedIDsHolder, trackedIDs = nativeStageByteSlicesPool.getLen(len(ids))
 		}
 		if err = t.trackPointDependenciesSliceInto(g.namespace(), txnhistory.PointEffect, ids, trackedIDs); err != nil {
 			return nil, err
@@ -3423,11 +3432,12 @@ func (t *NativeJSONTxn) replaceBatchIntoCore(name string, ids, documents [][]byt
 		}
 		singleSlab = t.allocSmallDocChunk(int(totalDocBytes))
 	} else {
+		var matchedIndicesHolder *[]int
 		if matchedCount < len(ids) {
 			if matchedCount <= len(inlineMatchBuf) {
 				matchedIndices = inlineMatchBuf[:0]
 			} else {
-				matchedIndices = make([]int, 0, matchedCount)
+				matchedIndicesHolder, matchedIndices = nativeStageIntPool.getCap(matchedCount)
 			}
 			for i := range ids {
 				isMatched := false
@@ -3448,6 +3458,9 @@ func (t *NativeJSONTxn) replaceBatchIntoCore(name string, ids, documents [][]byt
 			}
 			return len(documents[k])
 		}, inlineChunksBuf[:0])
+		if matchedIndicesHolder != nil {
+			nativeStageIntPool.put(matchedIndicesHolder)
+		}
 		if !ok {
 			return nil, memtable.ErrCOWCapacity
 		}
@@ -3551,38 +3564,29 @@ func (t *NativeJSONTxn) replaceBatchIntoCore(name string, ids, documents [][]byt
 	}
 	if templateBatch {
 		var inputs [][]byte
-		useInlineInputs := len(docs) <= len(t.inlineReplaceInputs)
-		if useInlineInputs {
+		if len(docs) <= len(t.inlineReplaceInputs) {
 			inputs = t.inlineReplaceInputs[:len(docs)]
+			inlineInputsLen = len(docs)
 		} else {
-			inputs = make([][]byte, len(docs))
+			inputsHolder, inputs = nativeStageByteSlicesPool.getLen(len(docs))
 		}
 		for i := range docs {
 			inputs[i] = docs[i].Document
 		}
 		normalized, options, err := t.prepareTemplateDocumentsWithTxnScratch(g, inputs, planner.options)
 		if err != nil {
-			if useInlineInputs {
-				clear(inputs)
-			}
 			return nil, fmt.Errorf("collections: update batch replacement prepare: %w", err)
 		}
 		planner.options = options
 		for i, document := range normalized {
 			state, err := t.validateDocument(g, document, runtimes, planner.options, len(docs)-i)
 			if err != nil {
-				if useInlineInputs {
-					clear(inputs)
-				}
 				return nil, updateBatchItemError(changedIndices[i], err)
 			}
 			// Later touches may grow or shift the sorted row slice. Only the
 			// separately owned ID survives that movement, never a saved row pointer.
 			row := g.rows.find(docs[i].ID)
 			if row == nil {
-				if useInlineInputs {
-					clear(inputs)
-				}
 				return nil, backenddb.ErrNativeSemanticUnsupported
 			}
 			row.current = document
@@ -3591,9 +3595,6 @@ func (t *NativeJSONTxn) replaceBatchIntoCore(name string, ids, documents [][]byt
 			if needResult {
 				result[changedIndices[i]].Modified = true
 			}
-		}
-		if useInlineInputs {
-			clear(inputs)
 		}
 	}
 	if err = t.appendNativeUpdateBatchMember(g, docs); err != nil {

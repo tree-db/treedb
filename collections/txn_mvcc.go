@@ -796,10 +796,13 @@ type txnRowLockTable struct {
 func (t *txnRowLockTable) resetDeadlockScratchLocked(hint int) (map[*Transaction]struct{}, []*Transaction) {
 	visited := t.deadlockVisited
 	if visited == nil {
-		if hint < 8 {
-			hint = 8
+		initHint := hint
+		if initHint < 8 {
+			initHint = 8
+		} else if initHint > txnRowLockDeadlockScratchMaxCap {
+			initHint = txnRowLockDeadlockScratchMaxCap
 		}
-		visited = make(map[*Transaction]struct{}, hint)
+		visited = make(map[*Transaction]struct{}, initHint)
 		t.deadlockVisited = visited
 	} else {
 		clear(visited)
@@ -3914,7 +3917,13 @@ func (m *CollectionManager) recomputeGlobalMinActiveSeq(countRecompute bool) uin
 			m.txnActiveRecomputes.Add(1)
 		}
 		if winnerShard < 0 {
-			return newMin
+			// If txnSeq advanced during the scan, a txn that was at == base
+			// may have committed and unregistered via the fast path; re-scan
+			// so m.txnMinActiveSeq cannot lag at a stale base watermark.
+			if m.txnSeq.Load() == base {
+				return newMin
+			}
+			continue
 		}
 		// Dekker re-check: if winnerShard's oldest txn unregistered concurrently
 		// and took the fast path while m.txnMinActiveSeq was still older, both

@@ -465,8 +465,9 @@ func (c *leafRefRewriteCtx) appendCoalescedLeafEmits(emits []coalescedLeafEmit) 
 	numFrames := len(frameRanges)
 
 	workers := runtime.GOMAXPROCS(0)
-	if workers > 16 {
-		workers = 16
+	maxWorkers := c.leafPackParallelMaxWorkers(16)
+	if workers > maxWorkers {
+		workers = maxWorkers
 	}
 	if workers > numFrames {
 		workers = numFrames
@@ -849,7 +850,21 @@ func (c *leafRefRewriteCtx) planHeight1InternalCoalescing(n *node.Node, allowRec
 	}
 
 	keySlab := make([]byte, 0, int(count)*24)
-	origEntries := make([]internalRewriteEntry, 0, int(count))
+	if cap(c.coalesceOrigEntries) < int(count) {
+		c.coalesceOrigEntries = make([]internalRewriteEntry, 0, int(count))
+	} else {
+		c.coalesceOrigEntries = c.coalesceOrigEntries[:0]
+	}
+	origEntries := c.coalesceOrigEntries
+	defer func() {
+		clear(origEntries)
+		c.coalesceOrigEntries = origEntries[:0]
+		if cap(c.coalesceWaveArena) > leafPackMaxRetainedWaveArenaBytes {
+			c.coalesceWaveArena = nil
+		} else {
+			c.coalesceWaveArena = c.coalesceWaveArena[:0]
+		}
+	}()
 	if err := n.ForEachInternalEntryRef(func(keyView []byte, childRef page.ChildRef) error {
 		if childRef.Kind != page.ChildRefLeafLog {
 			return errHeight1HasPageChild
@@ -972,6 +987,11 @@ func (c *leafRefRewriteCtx) planHeight1InternalCoalescing(n *node.Node, allowRec
 		}
 
 		runLen := runEnd - runStart
+		if cap(c.coalesceWaveArena) > leafPackMaxRetainedWaveArenaBytes {
+			c.coalesceWaveArena = nil
+		} else {
+			c.coalesceWaveArena = c.coalesceWaveArena[:0]
+		}
 		isCrossGenAt := func(idx int) bool {
 			return allowCrossGen && runIsCrossGen[idx]
 		}
@@ -1009,15 +1029,28 @@ func (c *leafRefRewriteCtx) planHeight1InternalCoalescing(n *node.Node, allowRec
 				return err
 			}
 			// readLeafPagesBatch reuses c.leafBatchArena across calls; when
-			// loading a mixed run in multiple waves, copy each wave into an
-			// owned slab so later waves never overwrite earlier rawPages slices.
+			// loading a mixed run in multiple waves, copy each wave into
+			// c.coalesceWaveArena so later waves never overwrite earlier
+			// rawPages slices while avoiding per-wave heap allocations.
 			var slab []byte
 			if copyPages {
 				totalBytes := 0
 				for _, p := range pages {
 					totalBytes += len(p)
 				}
-				slab = make([]byte, totalBytes)
+				start := len(c.coalesceWaveArena)
+				if cap(c.coalesceWaveArena)-start >= totalBytes {
+					c.coalesceWaveArena = c.coalesceWaveArena[:start+totalBytes]
+					slab = c.coalesceWaveArena[start : start+totalBytes]
+				} else {
+					newCap := cap(c.coalesceWaveArena) * 2
+					if need := start + totalBytes; newCap < need {
+						newCap = need
+					}
+					fresh := make([]byte, totalBytes, newCap)
+					c.coalesceWaveArena = fresh
+					slab = fresh
+				}
 			}
 			slabOff := 0
 			for k, idx := range indices {

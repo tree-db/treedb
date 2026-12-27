@@ -28,7 +28,15 @@ type dictCodecCache struct {
 	items map[dictCodecKey]*list.Element
 }
 
-const defaultDictCodecCacheSize = 64
+const (
+	defaultDictCodecCacheSize = 64
+	// dictCodecEncoderWindowSize bounds pooled ZSTD dictionary encoder windows
+	// to 256 KiB. Grouped outer-leaf frames are at most K=32 * 4 KiB = 128 KiB
+	// (plus <=128 KiB dictionary history), so a 256 KiB window preserves 100%
+	// of intra-frame + dictionary match reach while cutting per-encoder history
+	// buffers from 2 MiB to 384 KiB (with WithLowerEncoderMem(true)).
+	dictCodecEncoderWindowSize = 256 << 10
+)
 
 var dictCodecs = newDictCodecCache(defaultDictCodecCacheSize)
 
@@ -92,7 +100,8 @@ func (c *dictCodecCache) getOrAdd(dictID uint64, dict []byte, level zstd.Encoder
 	enc0, err := zstd.NewWriter(nil,
 		zstd.WithEncoderDict(dictCopy),
 		zstd.WithEncoderLevel(level),
-		zstd.WithWindowSize(1<<20),
+		zstd.WithWindowSize(dictCodecEncoderWindowSize),
+		zstd.WithLowerEncoderMem(true),
 		zstd.WithEncoderConcurrency(1),
 		zstd.WithEncoderCRC(false),
 		// Trade ratio for throughput: dict-compressed payload streams tend to be
@@ -119,7 +128,8 @@ func (c *dictCodecCache) getOrAdd(dictID uint64, dict []byte, level zstd.Encoder
 			enc, _ := zstd.NewWriter(nil,
 				zstd.WithEncoderDict(dictCopy),
 				zstd.WithEncoderLevel(level),
-				zstd.WithWindowSize(1<<20),
+				zstd.WithWindowSize(dictCodecEncoderWindowSize),
+				zstd.WithLowerEncoderMem(true),
 				zstd.WithEncoderConcurrency(1),
 				zstd.WithEncoderCRC(false),
 				zstd.WithNoEntropyCompression(noEntropy),

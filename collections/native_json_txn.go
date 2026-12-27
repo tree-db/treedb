@@ -297,7 +297,7 @@ const (
 	nativeJSONTxnCompositeWALMaxCap     = 256 << 10 // 256 KiB (matches updatePayloadBuf cap; <= 2 MiB ceiling)
 	nativeJSONTxnTemplateArenaMaxCap    = 64 << 10
 	nativeJSONTxnTemplateScratchMaxCap  = 4096
-	nativeJSONTxnDepKeyChunkSlabMaxCap  = 128 << 10
+	nativeJSONTxnDepKeyChunkSlabMaxCap  = 512 << 10
 )
 
 // Compile-time guard: every pooled NativeJSONTxn backing slice cap stays <= 2 MiB.
@@ -309,6 +309,7 @@ const (
 	_ uint = nativeJSONTxnPoolMaxBufferBytes - nativeJSONTxnBatchEffPoolMaxCap*uint(unsafe.Sizeof(txnhistory.Effect{}))
 	_ uint = nativeJSONTxnPoolMaxBufferBytes - nativeJSONTxnSmallDocSlabMaxCap
 	_ uint = nativeJSONTxnPoolMaxBufferBytes - nativeJSONTxnCompositeWALMaxCap
+	_ uint = nativeJSONTxnPoolMaxBufferBytes - nativeJSONTxnDepKeyChunkSlabMaxCap
 )
 
 type nativeJSONMultiBacking struct {
@@ -1625,6 +1626,7 @@ type nativeCommitJournalState struct {
 	commitNativeLogicalInstalled bool
 	logicalGroupActive           bool
 	sealedIntent                 *backenddb.CommandWALIntent
+	sealedIntentPooled           bool
 	afterCommitFallback          func(bool)
 	afterCommitHooks             nativeCommitLifecycleHooks
 }
@@ -1708,8 +1710,14 @@ func (t *NativeJSONTxn) runBeforeDurableWait() {
 
 func (t *NativeJSONTxn) finishCommitNativePlanSealed(st *nativeCommitJournalState) {
 	if st.sealedIntent != nil {
-		st.sealedIntent.ReleaseNativeSealedReceipt()
+		intent := st.sealedIntent
+		pooled := st.sealedIntentPooled
 		st.sealedIntent = nil
+		st.sealedIntentPooled = false
+		intent.ReleaseNativeSealedReceipt()
+		if pooled {
+			intent.Release()
+		}
 	}
 }
 
@@ -2078,25 +2086,34 @@ func (t *NativeJSONTxn) commitNativePlanWithJournalLocked(st *nativeCommitJourna
 		native.ObserveAssigned = apply.observe
 	}
 	var intent *backenddb.CommandWALIntent
+	var pooledIntent bool
 	var err error
 	if typedGroup {
 		intent, plan.participants, err = t.nativeTypedUpsertIntents(members[:memberCount], t.admitCommitFunc())
 	} else {
-		intent, err = t.db.NewTrustedCommandWALIntent(kind, scope, format, payload)
-		if err == nil && intent != nil && t.hasPrecomputedPayloadCRC && memberCount == 1 && !typedMember && !graphSingleton && apply == nil {
+		intent, err = t.db.NewPooledTrustedCommandWALIntent(kind, scope, format, payload)
+		pooledIntent = err == nil && intent != nil
+		if pooledIntent && t.hasPrecomputedPayloadCRC && memberCount == 1 && !typedMember && !graphSingleton && apply == nil {
 			intent.SetPrecomputedPayloadCRC(t.precomputedPayloadCRC)
 		}
 	}
 	if err != nil {
+		if pooledIntent {
+			intent.Release()
+		}
 		t.custody = nil
 		return joinErrors(err, cancelPrivateNativePublication(native))
 	}
 	if sealed {
 		if err = intent.PrepareSealedReceiptWithAdmission(t.core.NativeAllocator()); err != nil {
+			if pooledIntent {
+				intent.Release()
+			}
 			t.custody = nil
 			return joinErrors(err, cancelPrivateNativePublication(native))
 		}
 		st.sealedIntent = intent
+		st.sealedIntentPooled = pooledIntent
 	}
 	for i := 0; i < t.count; i++ {
 		t.bindings[i].probe.capture = nil
@@ -2258,6 +2275,13 @@ func (t *NativeJSONTxn) commitNativePlanWithJournalLocked(st *nativeCommitJourna
 	}
 	if pooledCompositeWALBuf != nil && err == nil && !result.Uncertain {
 		t.compositeWALPayloadBuf = pooledCompositeWALBuf[:0]
+	}
+	// Sealed intents remain retained in st.sealedIntent past CommitNative and
+	// are released in finishCommitNativePlanSealed strictly after
+	// ReleaseNativeSealedReceipt(). Release unsealed pooled intents only here,
+	// after CommitNative and all post-commit uses have completed.
+	if pooledIntent && !sealed {
+		intent.Release()
 	}
 	native, intent, plan, payload, effects = nil, nil, nil, nil, nil
 	return err
@@ -2446,7 +2470,7 @@ func (t *NativeJSONTxn) releasePooled() error {
 }
 
 // allocDepKeyChunk returns a byte slice of exact length and capacity n from
-// the transaction's bounded depKeyChunks pool (total retained <= 128 KiB).
+// the transaction's bounded depKeyChunks pool (total retained <= 512 KiB).
 // Chunks never alias across calls within the same transaction, never allocate
 // speculative uncharged overflow capacity, and are reused only after
 // releaseStageBuffersBeforeDurableWait / closeLocked (once CommitNative has

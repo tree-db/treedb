@@ -5,8 +5,10 @@ import (
 	"context"
 	"errors"
 	"math"
+	"math/bits"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"unsafe"
 
@@ -794,6 +796,16 @@ func encodePKOrderedUint64(col collections.RowColumnDef, v query.Value) (uint64,
 	}
 }
 
+const (
+	multiDMLPKPlanMinShift          = 6  // 64 rows
+	multiDMLPKPlanMaxShift          = 13 // 8192 rows
+	multiDMLPKPlanMaxPooledRows     = 1 << multiDMLPKPlanMaxShift
+	multiDMLPKPlanPoolCount         = multiDMLPKPlanMaxShift - multiDMLPKPlanMinShift + 1
+	multiDMLPKPlanStrongMaxBytes    = 8 << 20 // 8 MiB global strong freelist cap
+	multiDMLPKPlanStrongMaxPerClass = 32
+	multiDMLPKPlanSeenMapEstPerRow  = 32 // conservative bucket-overhead estimate per map entry
+)
+
 type multiDMLPointLookupPlan struct {
 	targetTbl          *memTable
 	fromColIdx         int
@@ -801,6 +813,210 @@ type multiDMLPointLookupPlan struct {
 	candIDs            [][]byte // unique candidate PK IDs in first-seen fromTbl order
 	fromRowToUniqueIdx []int    // index into candIDs for each fromTbl row, or -1 if NULL/empty
 	exactWhereOnly     bool     // true iff where is strictly target.pk = from.col with exact non-coerced types
+
+	// Pooled transient backing buffers owned by this plan until release().
+	idSlab        []byte
+	seenCandU64   map[uint64]int
+	classCap      int
+	classIdx      uint8
+	pooled        bool
+	retainedBytes int64 // exact bytes accounted in multiDMLPKPlanPool.strong while parked
+}
+
+// multiDMLPKPlanStrongPools is a bounded, GC-surviving strong freelist fronting
+// per-class sync.Pool overflow so transient multiDMLPointLookupPlan buffers
+// survive GC cycles without unbounded memory retention.
+//
+// mu is a leaf mutex held only for a slice pop/push and byte-cap accounting
+// (never held during clear or allocation).
+type multiDMLPKPlanStrongPools struct {
+	mu         sync.Mutex
+	bins       [multiDMLPKPlanPoolCount][]*multiDMLPointLookupPlan
+	totalBytes int64
+	maxBytes   int64 // zero defaults to multiDMLPKPlanStrongMaxBytes
+}
+
+type multiDMLPKPlanPoolState struct {
+	strong   multiDMLPKPlanStrongPools
+	overflow [multiDMLPKPlanPoolCount]sync.Pool
+}
+
+var multiDMLPKPlanPool multiDMLPKPlanPoolState
+
+func multiDMLPKPlanClass(n int) (classIdx int, classCap int, ok bool) {
+	if n <= 0 || n > multiDMLPKPlanMaxPooledRows {
+		return 0, 0, false
+	}
+	if n <= (1 << multiDMLPKPlanMinShift) {
+		return 0, 1 << multiDMLPKPlanMinShift, true
+	}
+	shift := bits.Len(uint(n - 1))
+	return shift - multiDMLPKPlanMinShift, 1 << shift, true
+}
+
+func (p *multiDMLPointLookupPlan) estimatedRetainedBytes() int64 {
+	if p == nil {
+		return 0
+	}
+	sz := int64(unsafe.Sizeof(multiDMLPointLookupPlan{}))
+	sz += int64(cap(p.fromRowToUniqueIdx)) * int64(unsafe.Sizeof(int(0)))
+	sz += int64(cap(p.candIDs)) * int64(unsafe.Sizeof([]byte(nil)))
+	sz += int64(cap(p.idSlab))
+	if p.seenCandU64 != nil {
+		sz += int64(p.classCap) * multiDMLPKPlanSeenMapEstPerRow
+	}
+	return sz
+}
+
+func (s *multiDMLPKPlanStrongPools) maxCapBytes() int64 {
+	if s.maxBytes > 0 {
+		return s.maxBytes
+	}
+	return multiDMLPKPlanStrongMaxBytes
+}
+
+func (s *multiDMLPKPlanStrongPools) get(classIdx, classCap int) *multiDMLPointLookupPlan {
+	if classIdx < 0 || classIdx >= len(s.bins) || classCap != 1<<(multiDMLPKPlanMinShift+classIdx) {
+		return nil
+	}
+	s.mu.Lock()
+	bin := s.bins[classIdx]
+	n := len(bin)
+	if n == 0 {
+		s.mu.Unlock()
+		return nil
+	}
+	p := bin[n-1]
+	bin[n-1] = nil
+	s.bins[classIdx] = bin[:n-1]
+	if p != nil {
+		s.totalBytes -= p.retainedBytes
+		p.retainedBytes = 0
+		if s.totalBytes < 0 {
+			s.totalBytes = 0
+		}
+	}
+	s.mu.Unlock()
+	if p != nil && int(p.classIdx) == classIdx && p.classCap == classCap &&
+		cap(p.fromRowToUniqueIdx) == classCap && cap(p.candIDs) == classCap &&
+		(cap(p.idSlab) == 0 || cap(p.idSlab) == classCap*16) {
+		return p
+	}
+	return nil
+}
+
+func (s *multiDMLPKPlanStrongPools) put(classIdx, classCap int, p *multiDMLPointLookupPlan) bool {
+	if p == nil || classIdx < 0 || classIdx >= len(s.bins) || classCap != 1<<(multiDMLPKPlanMinShift+classIdx) {
+		return false
+	}
+	if int(p.classIdx) != classIdx || p.classCap != classCap ||
+		cap(p.fromRowToUniqueIdx) != classCap || cap(p.candIDs) != classCap ||
+		(cap(p.idSlab) != 0 && cap(p.idSlab) != classCap*16) {
+		return false
+	}
+	sz := p.estimatedRetainedBytes()
+	maxBytes := s.maxCapBytes()
+	if sz <= 0 || sz > maxBytes {
+		return false
+	}
+	s.mu.Lock()
+	bin := s.bins[classIdx]
+	if len(bin) >= multiDMLPKPlanStrongMaxPerClass || sz > maxBytes-s.totalBytes {
+		s.mu.Unlock()
+		return false
+	}
+	p.retainedBytes = sz
+	s.bins[classIdx] = append(bin, p)
+	s.totalBytes += sz
+	s.mu.Unlock()
+	return true
+}
+
+func (pool *multiDMLPKPlanPoolState) acquire(nFromRows int) *multiDMLPointLookupPlan {
+	classIdx, classCap, ok := multiDMLPKPlanClass(nFromRows)
+	if !ok {
+		return &multiDMLPointLookupPlan{
+			fromRowToUniqueIdx: make([]int, nFromRows),
+			candIDs:            make([][]byte, 0, nFromRows),
+		}
+	}
+	if p := pool.strong.get(classIdx, classCap); p != nil {
+		p.fromRowToUniqueIdx = p.fromRowToUniqueIdx[:nFromRows]
+		p.candIDs = p.candIDs[:0]
+		p.pooled = true
+		return p
+	}
+	if v := pool.overflow[classIdx].Get(); v != nil {
+		if p, valid := v.(*multiDMLPointLookupPlan); valid &&
+			int(p.classIdx) == classIdx && p.classCap == classCap &&
+			cap(p.fromRowToUniqueIdx) == classCap && cap(p.candIDs) == classCap &&
+			(cap(p.idSlab) == 0 || cap(p.idSlab) == classCap*16) {
+			p.fromRowToUniqueIdx = p.fromRowToUniqueIdx[:nFromRows]
+			p.candIDs = p.candIDs[:0]
+			p.pooled = true
+			return p
+		}
+	}
+	return &multiDMLPointLookupPlan{
+		fromRowToUniqueIdx: make([]int, nFromRows, classCap),
+		candIDs:            make([][]byte, 0, classCap),
+		classCap:           classCap,
+		classIdx:           uint8(classIdx),
+		pooled:             true,
+	}
+}
+
+func (pool *multiDMLPKPlanPoolState) release(p *multiDMLPointLookupPlan) {
+	if p == nil || (p.classCap > 0 && !p.pooled) {
+		return
+	}
+	wasPooled := p.pooled
+	p.pooled = false
+	p.targetTbl = nil
+	p.pkCol = collections.RowColumnDef{}
+	p.fromColIdx = 0
+	p.exactWhereOnly = false
+	if cap(p.candIDs) > 0 {
+		full := p.candIDs[:cap(p.candIDs):cap(p.candIDs)]
+		clear(full)
+		p.candIDs = full[:0]
+	} else {
+		p.candIDs = nil
+	}
+	if p.seenCandU64 != nil {
+		if !wasPooled || len(p.seenCandU64) > multiDMLPKPlanMaxPooledRows {
+			p.seenCandU64 = nil
+		} else {
+			clear(p.seenCandU64)
+		}
+	}
+	if !wasPooled {
+		p.fromRowToUniqueIdx = nil
+		p.idSlab = nil
+		return
+	}
+	classIdx := int(p.classIdx)
+	if classIdx < 0 || classIdx >= len(pool.overflow) {
+		return
+	}
+	classCap := 1 << (multiDMLPKPlanMinShift + classIdx)
+	if p.classCap != classCap || cap(p.fromRowToUniqueIdx) != classCap || cap(p.candIDs) != classCap {
+		return
+	}
+	if cap(p.idSlab) != 0 && cap(p.idSlab) != classCap*16 {
+		p.idSlab = nil
+	} else if cap(p.idSlab) > 0 {
+		p.idSlab = p.idSlab[:0]
+	}
+	p.fromRowToUniqueIdx = p.fromRowToUniqueIdx[:0]
+	if pool.strong.put(classIdx, classCap, p) {
+		return
+	}
+	pool.overflow[classIdx].Put(p)
+}
+
+func (p *multiDMLPointLookupPlan) release() {
+	multiDMLPKPlanPool.release(p)
 }
 
 // tryLoadMultiDMLTargetByPK attempts to load only the target rows referenced by
@@ -880,18 +1096,67 @@ func (ec *extendedExecCtx) tryLoadMultiDMLTargetByPK(
 	}
 
 	nFromRows := len(fromTbl.rows)
-	fromRowToUniqueIdx := make([]int, nFromRows)
+	exactWhereOnly := isStandalonePKJoinWhere(where)
+	if nFromRows == 0 {
+		var targetTbl *memTable
+		if pointLoader != nil {
+			targetTbl, err = pointLoader(ec.ctx, col, targetTable, effTargetAlias, nil, ec.budget)
+		} else {
+			targetTbl, err = loadCollectionRowsByIDsWithOptions(ec.ctx, col, nil, nil, targetTable, effTargetAlias, nil, ec.budget, !multiDMLOmitDocFromCtx(ec.ctx))
+		}
+		if err != nil {
+			return nil, false, err
+		}
+		multiDMLPointFastPathHits.Add(1)
+		return &multiDMLPointLookupPlan{
+			targetTbl:      targetTbl,
+			fromColIdx:     fromColIdx,
+			pkCol:          pkCol,
+			exactWhereOnly: exactWhereOnly,
+		}, true, nil
+	}
+
+	plan := multiDMLPKPlanPool.acquire(nFromRows)
+	keepPlan := false
+	defer func() {
+		if !keepPlan {
+			plan.release()
+		}
+	}()
+	fromRowToUniqueIdx := plan.fromRowToUniqueIdx
 	for i := range fromRowToUniqueIdx {
 		fromRowToUniqueIdx[i] = -1
 	}
-	candIDs := make([][]byte, 0, nFromRows)
-	exactWhereOnly := isStandalonePKJoinWhere(where)
+	candIDs := plan.candIDs
 
 	if isFixedHexNumericPKCol(pkCol) {
-		seenCandU64 := make(map[uint64]int, nFromRows)
+		seenCandU64 := plan.seenCandU64
+		if seenCandU64 == nil {
+			mapCap := nFromRows
+			if plan.pooled && plan.classCap > mapCap {
+				mapCap = plan.classCap
+			}
+			seenCandU64 = make(map[uint64]int, mapCap)
+			if plan.pooled {
+				plan.seenCandU64 = seenCandU64
+			}
+		}
 		var idSlab []byte
 		if ec.budget.canPreallocBytes(nFromRows, 1, 16) {
-			idSlab = make([]byte, nFromRows*16)
+			needBytes := nFromRows * 16
+			if plan.pooled {
+				slabCap := plan.classCap * 16
+				if cap(plan.idSlab) >= slabCap {
+					idSlab = plan.idSlab[:needBytes:needBytes]
+				} else if ec.budget.canPreallocBytes(plan.classCap, 1, 16) {
+					plan.idSlab = make([]byte, slabCap)
+					idSlab = plan.idSlab[:needBytes:needBytes]
+				} else {
+					idSlab = make([]byte, needBytes)
+				}
+			} else {
+				idSlab = make([]byte, needBytes)
+			}
 		}
 		idSlabPos := 0
 		for i, fRow := range fromTbl.rows {
@@ -1009,14 +1274,14 @@ func (ec *extendedExecCtx) tryLoadMultiDMLTargetByPK(
 		return nil, false, err
 	}
 	multiDMLPointFastPathHits.Add(1)
-	return &multiDMLPointLookupPlan{
-		targetTbl:          targetTbl,
-		fromColIdx:         fromColIdx,
-		pkCol:              pkCol,
-		candIDs:            candIDs,
-		fromRowToUniqueIdx: fromRowToUniqueIdx,
-		exactWhereOnly:     exactWhereOnly,
-	}, true, nil
+	plan.targetTbl = targetTbl
+	plan.fromColIdx = fromColIdx
+	plan.pkCol = pkCol
+	plan.candIDs = candIDs
+	plan.fromRowToUniqueIdx = fromRowToUniqueIdx
+	plan.exactWhereOnly = exactWhereOnly
+	keepPlan = true
+	return plan, true, nil
 }
 
 // loadCollectionRowsByIDs builds the exact same memTable layout as

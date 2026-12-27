@@ -5361,6 +5361,7 @@ func evalMultiDMLJoin(
 	}
 	var targetTbl *memTable
 	if usePKFast {
+		defer pkPlan.release()
 		targetTbl = pkPlan.targetTbl
 		// targetTbl never escapes evalMultiDMLJoin; all matched values are
 		// copied into joinedTbl.rows (Bytes/Elems live in separate non-pooled
@@ -5664,7 +5665,17 @@ func evalMultiDMLJoin(
 			if ti < 0 {
 				continue
 			}
-			idBytes := pkPlan.candIDs[uIdx]
+			// Extract idBytes from targetTbl.rows[ti][targetIDSlot] (non-pooled
+			// idChunk) rather than pkPlan.candIDs[uIdx] (pooled idSlab) so
+			// matchedIDs never aliases pooled pkPlan buffers after release().
+			idVal := targetTbl.rows[ti][targetIDSlot]
+			var idBytes []byte
+			switch idVal.Kind {
+			case query.KindBytes, query.KindString:
+				idBytes = idVal.Bytes
+			default:
+				idBytes = []byte(idVal.AsString())
+			}
 			if whereCE != nil {
 				copy(scratch[:nTarget], targetTbl.rows[ti])
 				copy(scratch[nTarget:], fRow)

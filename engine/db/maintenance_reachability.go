@@ -2069,14 +2069,72 @@ func (p *reachabilitySlicePool[T]) put(bp *[]T) bool {
 	entryBytes := int64(c) * p.elemBytes
 	p.mu.Lock()
 	if len(p.items) >= p.maxEntries || p.totalBytes+entryBytes > p.maxTotalBytes {
-		p.mu.Unlock()
-		*bp = nil
-		return false
+		if entryBytes > p.maxTotalBytes || !p.evictSmallerLocked(c, entryBytes) {
+			p.mu.Unlock()
+			*bp = nil
+			return false
+		}
 	}
 	p.items = append(p.items, bp)
 	p.totalBytes += entryBytes
 	p.mu.Unlock()
 	return true
+}
+
+// evictSmallerLocked evicts the smallest idle buffers with cap < newCap only
+// when doing so allows a buffer of size newBytes to fit within both
+// maxTotalBytes and maxEntries. Returns false with p.items untouched if
+// strictly smaller idle entries are insufficient.
+func (p *reachabilitySlicePool[T]) evictSmallerLocked(newCap int, newBytes int64) bool {
+	needBytes := p.totalBytes + newBytes - p.maxTotalBytes
+	needEntries := len(p.items) + 1 - p.maxEntries
+	if needBytes <= 0 && needEntries <= 0 {
+		return true
+	}
+	var (
+		smallerBytes int64
+		smallerCount int
+	)
+	for _, item := range p.items {
+		if c := cap(*item); c < newCap {
+			smallerCount++
+			smallerBytes += int64(c) * p.elemBytes
+		}
+	}
+	if smallerCount < needEntries || smallerBytes < needBytes {
+		return false
+	}
+	for needBytes > 0 || needEntries > 0 {
+		minIdx := -1
+		minCap := newCap
+		for i, item := range p.items {
+			if item == nil {
+				continue
+			}
+			if c := cap(*item); c < minCap {
+				minCap = c
+				minIdx = i
+			}
+		}
+		if minIdx < 0 {
+			break
+		}
+		evictedBytes := int64(minCap) * p.elemBytes
+		p.items[minIdx] = nil
+		p.totalBytes -= evictedBytes
+		needBytes -= evictedBytes
+		needEntries--
+	}
+	dst := 0
+	for _, item := range p.items {
+		if item != nil {
+			p.items[dst] = item
+			dst++
+		}
+	}
+	clear(p.items[dst:])
+	p.items = p.items[:dst]
+	return p.totalBytes+newBytes <= p.maxTotalBytes && len(p.items) < p.maxEntries
 }
 
 func (p *reachabilitySlicePool[T]) drain() {

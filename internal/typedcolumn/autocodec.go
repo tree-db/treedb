@@ -648,7 +648,24 @@ func eligibleZSTDLevelsForStream(dst *[3]compresspolicy.ZSTDLevelHint, intent co
 	return dst[:count], minlzEligible
 }
 
+func competitionObjectiveForBalanceProfile(prof compresspolicy.BalanceProfile) compresspolicy.CompetitionObjective {
+	switch prof {
+	case compresspolicy.BalanceFastestPreferSpeed, compresspolicy.BalanceReadLatency:
+		return compresspolicy.ObjectiveThroughputHot
+	case compresspolicy.BalanceBestCompressionBoundedSlow, compresspolicy.BalanceReadHeavyFullSection:
+		return compresspolicy.ObjectiveNetBytesCold
+	case compresspolicy.BalanceBalanced, compresspolicy.BalanceBalancedPreferFast:
+		return compresspolicy.ObjectiveBalanced
+	default:
+		return compresspolicy.ObjectiveAuto
+	}
+}
+
 func encodeAutoBlockWithClassLogicalSizeLevelAndDecision(dst, raw []byte, opts AutoCodecOptions, class compresspolicy.ColumnarBlockClass, logicalSize int, stats *autoCodecEncodeStats) (Compression, []byte, AutoCodecDecision, compresspolicy.ZSTDLevelHint, error) {
+	return encodeAutoBlockWithClassLogicalSizeRowCountLevelAndDecision(dst, raw, opts, class, logicalSize, 0, stats)
+}
+
+func encodeAutoBlockWithClassLogicalSizeRowCountLevelAndDecision(dst, raw []byte, opts AutoCodecOptions, class compresspolicy.ColumnarBlockClass, logicalSize, rowCount int, stats *autoCodecEncodeStats) (Compression, []byte, AutoCodecDecision, compresspolicy.ZSTDLevelHint, error) {
 	classSize := len(raw)
 	if logicalSize > classSize {
 		classSize = logicalSize
@@ -657,10 +674,11 @@ func encodeAutoBlockWithClassLogicalSizeLevelAndDecision(dst, raw []byte, opts A
 	if err != nil {
 		return CompressionNone, nil, AutoCodecDecision{}, 0, err
 	}
-	intent, _, objSpec, err := resolveAutoCodecBalanceObjective(opts, class)
+	intent, balProfile, objSpec, err := resolveAutoCodecBalanceObjective(opts, class)
 	if err != nil {
 		return CompressionNone, nil, AutoCodecDecision{}, 0, err
 	}
+	compObj := competitionObjectiveForBalanceProfile(balProfile)
 	dataClass := compresspolicy.ColumnarDataClassForBlock(class, classSize)
 	if slicesOverlap(dst, raw) {
 		dst = nil
@@ -763,10 +781,39 @@ func encodeAutoBlockWithClassLogicalSizeLevelAndDecision(dst, raw []byte, opts A
 				return c, out, dec, lvl, pErr
 			}
 
-			// MinLZ-only or read-amp-rejected goal (e.g. GoalReadLatency,
-			// GoalWriteSpeed@L0, or balanced L1 large dictionary where 4.5 > 4.0):
-			// skip ZSTD trial completely.
-			if !zstdEligible {
+			// Filter ZSTD levels via best_so_far early-exit before running any
+			// sample probe or ZSTD encoder when rowCount > 0 and no explicit
+			// caller ZSTDExtraSavingsRatio override is set.
+			activeZSTDLevels := zstdLevels
+			if zstdEligible && rowCount > 0 && opts.ZSTDExtraSavingsRatio <= 0 {
+				bestStoredBytes := len(raw)
+				if minlzLen < bestStoredBytes {
+					bestStoredBytes = minlzLen
+				}
+				var keptBuf [3]compresspolicy.ZSTDLevelHint
+				kept := keptBuf[:0]
+				for _, lvl := range zstdLevels {
+					cand := autoCodecCandidateID(CompressionZSTD, lvl)
+					if skip, _ := compresspolicy.ShouldSkipExpensiveColumnarTrial(
+						intent.Goal,
+						compObj,
+						int64(len(raw)),
+						int64(bestStoredBytes),
+						int64(rowCount),
+						cand,
+					); skip {
+						continue
+					}
+					kept = append(kept, lvl)
+				}
+				activeZSTDLevels = kept
+			}
+
+			// MinLZ-only, read-amp-rejected, or early-exit-skipped goal (e.g.
+			// GoalReadLatency, GoalWriteSpeed@L0, balanced L1 large dictionary,
+			// or best_so_far already below early-exit threshold): skip ZSTD
+			// trial completely without allocating probeScratch or ZSTD encoders.
+			if !zstdEligible || len(activeZSTDLevels) == 0 {
 				if !minlzMeetsMinSavings {
 					dec := autoCodecResultToDecision(intent, dataClass, 2, CompressionNone, 0, "below_min_savings")
 					return CompressionNone, append(minlzBuf[:0], raw...), dec, 0, nil
@@ -825,7 +872,7 @@ func encodeAutoBlockWithClassLogicalSizeLevelAndDecision(dst, raw []byte, opts A
 			if useSampleProbe {
 				scratchCap = len(probeInput)
 			}
-			for _, lvl := range zstdLevels {
+			for _, lvl := range activeZSTDLevels {
 				zstdEnc, zErr := getZstdEncoderForLevel(lvl)
 				if zErr != nil {
 					if probeScratch != nil {
@@ -875,7 +922,7 @@ func encodeAutoBlockWithClassLogicalSizeLevelAndDecision(dst, raw []byte, opts A
 				cands = append(cands, makeCalibratedColumnarCandidateObservation(id, len(raw), projectedLen, probeFailed, cal))
 				if !useSampleProbe {
 					if fullEncodedZSTD == nil {
-						fullEncodedZSTD = make(map[compresspolicy.ZSTDLevelHint]*[]byte, len(zstdLevels))
+						fullEncodedZSTD = make(map[compresspolicy.ZSTDLevelHint]*[]byte, len(activeZSTDLevels))
 					}
 					fullEncodedZSTD[lvl] = scratch
 				} else {

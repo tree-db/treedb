@@ -2123,6 +2123,7 @@ func autoLogicalEncodingsForColumnType(def ColumnDefinition) []Encoding {
 	case ColumnTypeInt64:
 		return []Encoding{
 			EncodingRawInt64,
+			EncodingInt64RLE,
 			EncodingDeltaVarint,
 			EncodingDoubleDeltaVarint,
 			EncodingDeltaBitpack,
@@ -2191,26 +2192,50 @@ func (b *ColumnPartBuilder) probeJointEncodingAndCodec(batch Batch, def ColumnDe
 	if sampleEnd-start > autoCodecJointSampleMaxRows {
 		sampleEnd = start + autoCodecJointSampleMaxRows
 	}
-	_, _, objSpec, err := resolveAutoCodecBalanceObjective(b.opts.Compression.AutoCodecOptions, colClass)
+	_, balProfile, objSpec, err := resolveAutoCodecBalanceObjective(b.opts.Compression.AutoCodecOptions, colClass)
 	if err != nil {
 		return EncodedGranule{}, 0, err
 	}
+	compObj := competitionObjectiveForBalanceProfile(balProfile)
 	cal := intent.Calibrator
 	if cal == nil || intent.CalibrationMode == compresspolicy.CalibrationDeterministicPriors {
 		cal = nil
 	}
-	dataClass := compresspolicy.ColumnarDataClassForBlock(colClass, (sampleEnd-start)*8)
+	sampleRows := sampleEnd - start
+	sampleRefBytes := 0
+	if def.Type == ColumnTypeFloat32Vector {
+		sampleRefBytes = sampleRows * def.FixedWidthElements * 4
+	} else if def.Type == ColumnTypeInt64 || def.Type == ColumnTypeUint64 || def.Type == ColumnTypeFloat64 {
+		sampleRefBytes = sampleRows * 8
+	} else if def.Type == ColumnTypeInt32 || def.Type == ColumnTypeUint32 || def.Type == ColumnTypeFloat32 {
+		sampleRefBytes = sampleRows * 4
+	}
+	dataClass := compresspolicy.ColumnarDataClassForBlock(colClass, sampleRows*8)
 
 	var (
-		bestScore    float64
-		hasBest      bool
-		bestEnc      Encoding
-		bestComp     Compression
-		bestZLevel   compresspolicy.ZSTDLevelHint
-		bestSample   EncodedGranule
-		fullIsSample = (sampleEnd == end)
+		bestScore       float64
+		hasBest         bool
+		bestStoredBytes int
+		bestEnc         Encoding
+		bestComp        Compression
+		bestZLevel      compresspolicy.ZSTDLevelHint
+		bestSample      EncodedGranule
+		fullIsSample    = (sampleEnd == end)
 	)
 	for _, enc := range candidates {
+		if enc == EncodingPCO && hasBest && bestStoredBytes > 0 && sampleRows > 0 && sampleRefBytes > 0 {
+			pcoCand := compresspolicy.CandidateID{CodecSlot: 1}
+			if skip, _ := compresspolicy.ShouldSkipExpensiveColumnarTrial(
+				intent.Goal,
+				compObj,
+				int64(sampleRefBytes),
+				int64(bestStoredBytes),
+				int64(sampleRows),
+				pcoCand,
+			); skip {
+				continue
+			}
+		}
 		candDef := def
 		candDef.Encoding = enc
 		candDef.Compression = CompressionNone
@@ -2233,7 +2258,7 @@ func (b *ColumnPartBuilder) probeJointEncodingAndCodec(batch Batch, def ColumnDe
 			}
 		} else {
 			physStart := time.Now()
-			chosenComp, encoded, _, lvl, autoErr := encodeAutoBlockWithClassLogicalSizeLevelAndDecision(b.autoCodecScratch[:0], rawG.Payload, b.opts.Compression.AutoCodecOptions, colClass, 0, nil)
+			chosenComp, encoded, _, lvl, autoErr := encodeAutoBlockWithClassLogicalSizeRowCountLevelAndDecision(b.autoCodecScratch[:0], rawG.Payload, b.opts.Compression.AutoCodecOptions, colClass, 0, sampleRows, nil)
 			physEncNs = time.Since(physStart).Nanoseconds()
 			if autoErr != nil {
 				return EncodedGranule{}, 0, autoErr
@@ -2271,6 +2296,10 @@ func (b *ColumnPartBuilder) probeJointEncodingAndCodec(batch Batch, def ColumnDe
 			}
 		}
 
+		if storedLen > 0 && (bestStoredBytes == 0 || storedLen < bestStoredBytes) {
+			bestStoredBytes = storedLen
+		}
+
 		// Score joint (LogicalEncoding x PhysicalCodec) candidate via CP1
 		// objective weights using deterministic calibrated physical codec costs
 		// plus per-element logical transform costs (never noisy single-shot
@@ -2286,8 +2315,11 @@ func (b *ColumnPartBuilder) probeJointEncodingAndCodec(batch Batch, def ColumnDe
 			decRate = 15
 		}
 		var logicalEncCostNs, logicalDecCostNs int64
-		rowsInSample := int64(sampleEnd - start)
+		rowsInSample := int64(sampleRows)
 		switch enc {
+		case EncodingInt64RLE:
+			logicalEncCostNs = rowsInSample * 2
+			logicalDecCostNs = rowsInSample * 1
 		case EncodingDeltaVarint:
 			logicalEncCostNs = rowsInSample * 3
 			logicalDecCostNs = rowsInSample * 2
@@ -2401,7 +2433,7 @@ func (b *ColumnPartBuilder) applyAutoCodecToGranule(g EncodedGranule, colType Co
 func (b *ColumnPartBuilder) applyAutoCodecToGranuleWithLevel(g EncodedGranule, colType ColumnType) (EncodedGranule, compresspolicy.ZSTDLevelHint, error) {
 	raw := g.Payload
 	start := time.Now()
-	chosen, encoded, _, winLevel, err := encodeAutoBlockWithClassLogicalSizeLevelAndDecision(b.autoCodecScratch[:0], raw, b.opts.Compression.AutoCodecOptions, columnarBlockClassForColumnType(colType), 0, nil)
+	chosen, encoded, _, winLevel, err := encodeAutoBlockWithClassLogicalSizeRowCountLevelAndDecision(b.autoCodecScratch[:0], raw, b.opts.Compression.AutoCodecOptions, columnarBlockClassForColumnType(colType), 0, g.Rows, nil)
 	elapsed := time.Since(start).Nanoseconds()
 	if err != nil {
 		return EncodedGranule{}, 0, err
@@ -2532,7 +2564,7 @@ func (b *ColumnPartBuilder) applyMemoizedCodecToGranule(g EncodedGranule, codec 
 func isCompactLogicalEncoding(enc Encoding) bool {
 	switch enc {
 	case EncodingPCO, EncodingDeltaVarint, EncodingDoubleDeltaVarint,
-		EncodingDeltaBitpack:
+		EncodingDeltaBitpack, EncodingInt64RLE:
 		return true
 	default:
 		return false

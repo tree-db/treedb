@@ -33,9 +33,12 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: ~/.cache/go-build
-          key: gobuild-${{ runner.os }}-${{ runner.arch }}-go1.26.0-${{ github.job }}-${{ github.sha }}
+          key: gobuild-v2-${{ runner.os }}-${{ runner.arch }}-go1.26.0-${{ github.job }}-${{ github.sha }}
           restore-keys: |
-            gobuild-${{ runner.os }}-${{ runner.arch }}-go1.26.0-${{ github.job }}-
+            gobuild-v2-${{ runner.os }}-${{ runner.arch }}-go1.26.0-${{ github.job }}-
+      - name: Mark Go build cache before build (main only)
+        if: github.ref == 'refs/heads/main'
+        run: python3 -B .github/scripts/gocache_prune.py mark ~/.cache/go-build
       - name: Cache elan toolchain
         uses: actions/cache@v4
         with:
@@ -277,12 +280,16 @@ jobs:
         if: always()
         run: rm -rf /tmp/pl-nightly /tmp/pl-summary.md /tmp/pl-summary.json /tmp/lean-verify.log
 
+      - name: Prune unused Go build cache entries (main only)
+        if: github.ref == 'refs/heads/main'
+        run: python3 -B .github/scripts/gocache_prune.py prune ~/.cache/go-build
+
       - name: Save Go build cache (main only)
         if: github.ref == 'refs/heads/main'
         uses: actions/cache/save@v4
         with:
           path: ~/.cache/go-build
-          key: gobuild-${{ runner.os }}-${{ runner.arch }}-go1.26.0-${{ github.job }}-${{ github.sha }}
+          key: gobuild-v2-${{ runner.os }}-${{ runner.arch }}-go1.26.0-${{ github.job }}-${{ github.sha }}
 
   compaction-liveness-and-soak:
     runs-on: ubuntu-latest
@@ -304,9 +311,12 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: ~/.cache/go-build
-          key: gobuild-${{ runner.os }}-${{ runner.arch }}-go1.26.0-${{ github.job }}-${{ github.sha }}
+          key: gobuild-v2-${{ runner.os }}-${{ runner.arch }}-go1.26.0-${{ github.job }}-${{ github.sha }}
           restore-keys: |
-            gobuild-${{ runner.os }}-${{ runner.arch }}-go1.26.0-${{ github.job }}-
+            gobuild-v2-${{ runner.os }}-${{ runner.arch }}-go1.26.0-${{ github.job }}-
+      - name: Mark Go build cache before build (main only)
+        if: github.ref == 'refs/heads/main'
+        run: python3 -B .github/scripts/gocache_prune.py mark ~/.cache/go-build
 
       - name: Build compaction_certify Binary
         run: |
@@ -441,9 +451,13 @@ jobs:
         if: always()
         run: rm -rf /tmp/compaction-*
 
+      - name: Prune unused Go build cache entries (main only)
+        if: github.ref == 'refs/heads/main'
+        run: python3 -B .github/scripts/gocache_prune.py prune ~/.cache/go-build
+
       - name: Save Go build cache (main only)
         if: github.ref == 'refs/heads/main'
         uses: actions/cache/save@v4
         with:
           path: ~/.cache/go-build
-          key: gobuild-${{ runner.os }}-${{ runner.arch }}-go1.26.0-${{ github.job }}-${{ github.sha }}
+          key: gobuild-v2-${{ runner.os }}-${{ runner.arch }}-go1.26.0-${{ github.job }}-${{ github.sha }}

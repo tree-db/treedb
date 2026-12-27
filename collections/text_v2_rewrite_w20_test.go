@@ -658,6 +658,46 @@ func TestW20RewriteNormPoolBoundsAndClear(t *testing.T) {
 	}
 }
 
+func TestW20RewriteNormPoolZeroAllocBorrowRecycle(t *testing.T) {
+	cache, budget := w20RewriteNormNewCOWCache(t, textV2RewriteBlockCacheDefaultMaxBytes)
+	defer func() {
+		cache.close()
+		budget.Close()
+	}()
+
+	const n = int(textV2DefaultNormBlockSize)
+	cow, err := cache.reserveDecoded(n)
+	if err != nil {
+		t.Fatalf("reserveDecoded(%d): %v", n, err)
+	}
+	s := make([]textV2RewriteValidityEntry, 0, n)
+	// Warm the pool map and bucket slice once so steady-state cycles stay allocation-free.
+	cache.recycleNormEntries(s, cow)
+	var ok bool
+	s, cow, ok = cache.borrowNormEntries(n)
+	if !ok {
+		t.Fatal("warmup borrowNormEntries failed")
+	}
+
+	allocs := testing.AllocsPerRun(100, func() {
+		cache.recycleNormEntries(s, cow)
+		s, cow, ok = cache.borrowNormEntries(n)
+		if !ok || cap(s) != n {
+			t.Fatalf("borrowNormEntries failed: ok=%v cap=%d", ok, cap(s))
+		}
+	})
+	if allocs != 0 {
+		t.Fatalf("steady-state recycle/borrow allocated %.2f allocs/op, want 0", allocs)
+	}
+	cache.recycleNormEntries(s, cow)
+	if !cache.reclaimOne() {
+		t.Fatal("expected reclaimOne to clear pool")
+	}
+	if cache.normEntryPool != nil || cache.normEntryPoolEntries != 0 || cache.normPoolCOWBytes != 0 {
+		t.Fatalf("after reclaimOne pool not cleared: map=%v entries=%d cow=%d", cache.normEntryPool != nil, cache.normEntryPoolEntries, cache.normPoolCOWBytes)
+	}
+}
+
 func TestW20RewriteNormConcurrentCachesRace(t *testing.T) {
 	d, _ := w20RewriteNormOpenFixture(t, 6, 2)
 	defer func() { _ = d.Close() }()

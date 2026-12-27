@@ -394,14 +394,7 @@ func (cache *textV2RewriteBlockCache) borrowNormEntries(entryCount int) ([]textV
 	}
 	item := bucket[n-1]
 	bucket[n-1] = textV2RewritePooledNormSlice{}
-	if n == 1 {
-		delete(cache.normEntryPool, entryCount)
-	} else {
-		cache.normEntryPool[entryCount] = bucket[:n-1]
-	}
-	if len(cache.normEntryPool) == 0 {
-		cache.normEntryPool = nil
-	}
+	cache.normEntryPool[entryCount] = bucket[:n-1]
 	cache.normEntryPoolEntries -= cap(item.entries)
 	cache.normPoolRetainedBytes -= item.retainedBytes
 	if item.cowBytes >= cache.normPoolCOWBytes {
@@ -476,25 +469,21 @@ func (cache *textV2RewriteBlockCache) dropOnePooledNormSlice() bool {
 	for k, bucket := range cache.normEntryPool {
 		n := len(bucket)
 		if n == 0 {
-			delete(cache.normEntryPool, k)
 			continue
 		}
 		item := bucket[n-1]
 		bucket[n-1] = textV2RewritePooledNormSlice{}
-		if n == 1 {
-			delete(cache.normEntryPool, k)
-		} else {
-			cache.normEntryPool[k] = bucket[:n-1]
-		}
-		if len(cache.normEntryPool) == 0 {
-			cache.normEntryPool = nil
-		}
+		cache.normEntryPool[k] = bucket[:n-1]
 		cache.normEntryPoolEntries -= cap(item.entries)
 		cache.normPoolRetainedBytes -= item.retainedBytes
 		if item.cowBytes >= cache.normPoolCOWBytes {
 			cache.normPoolCOWBytes = 0
 		} else {
 			cache.normPoolCOWBytes -= item.cowBytes
+		}
+		if cache.normEntryPoolEntries <= 0 {
+			cache.clearNormEntryPool()
+			return true
 		}
 		cache.syncRetainedBytes()
 		_ = cache.resizeCOWLease()

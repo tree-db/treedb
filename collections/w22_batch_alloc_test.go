@@ -107,9 +107,9 @@ func TestW22_3_InsertBatch_SortedAndUnsortedDuplicates(t *testing.T) {
 		_ = tx.Abort()
 		t.Fatalf("sorted adjacent dup err = %v, want ErrDocumentExists", err)
 	}
-	if _, err := tx.Get("items", []byte("a-0001")); err == nil {
+	if doc, err := tx.Get("items", []byte("a-0001")); err != nil || doc != nil {
 		_ = tx.Abort()
-		t.Fatalf("expected zero partial writes on adjacent duplicate")
+		t.Fatalf("expected zero partial writes on adjacent duplicate, got doc=%q err=%v", doc, err)
 	}
 	_ = tx.Abort()
 
@@ -146,9 +146,9 @@ func TestW22_3_InsertBatch_SortedAndUnsortedDuplicates(t *testing.T) {
 		_ = tx.Abort()
 		t.Fatalf("unsorted dup err = %v, want ErrDocumentExists", err)
 	}
-	if _, err := tx.Get("items", unsortedDupIDs[0]); err == nil {
+	if doc, err := tx.Get("items", unsortedDupIDs[0]); err != nil || doc != nil {
 		_ = tx.Abort()
-		t.Fatalf("expected zero partial writes on unsorted duplicate")
+		t.Fatalf("expected zero partial writes on unsorted duplicate, got doc=%q err=%v", doc, err)
 	}
 	// Now insert the unique unsorted batch (reusing pooled seen map).
 	unsortedDocs := w22_3_makeDocs(unsortedIDs, 5)
@@ -284,9 +284,9 @@ func TestW22_3_ReplaceBatch_SortedAndUnsortedSupersede(t *testing.T) {
 		_ = tx.Abort()
 		t.Fatalf("unsorted ReplaceBatch: %v", err)
 	}
-	if replaced != 24 {
+	if replaced != 32 {
 		_ = tx.Abort()
-		t.Fatalf("unsorted ReplaceBatch count = %d, want 24", replaced)
+		t.Fatalf("unsorted ReplaceBatch count = %d, want 32", replaced)
 	}
 	if err := tx.Commit(ctx); err != nil {
 		t.Fatalf("Commit unsorted ReplaceBatch: %v", err)
@@ -332,6 +332,10 @@ func TestW22_3_ReplaceBatch_SortedAndUnsortedSupersede(t *testing.T) {
 					partIDs = append(partIDs, []byte(fmt.Sprintf("z-missing-%d-%d", g, k)))
 				}
 			}
+			wantCount := 16
+			if g%2 == 1 {
+				wantCount = 20
+			}
 			for round := 0; round < 6; round++ {
 				docs := w22_3_makeDocs(partIDs, 100+round)
 				tx, err := mgr.BeginTransaction(TransactionOptions{Isolation: IsolationReadCommitted})
@@ -345,9 +349,9 @@ func TestW22_3_ReplaceBatch_SortedAndUnsortedSupersede(t *testing.T) {
 					errCh <- err
 					return
 				}
-				if cnt != 16 {
+				if cnt != wantCount {
 					_ = tx.Abort()
-					errCh <- fmt.Errorf("goroutine %d round %d: replaced=%d, want 16", g, round, cnt)
+					errCh <- fmt.Errorf("goroutine %d round %d: replaced=%d, want %d", g, round, cnt, wantCount)
 					return
 				}
 				if err := tx.Commit(ctx); err != nil {

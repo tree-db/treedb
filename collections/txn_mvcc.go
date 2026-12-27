@@ -5977,7 +5977,7 @@ func (tx *Transaction) StageReadCommittedRebaseBatchReadOnly(
 					return matched, err
 				}
 			} else {
-				priorDoc = copyIntoInputSlab(current)
+				priorDoc = copyIntoInputSlab(current, len(ids)-i)
 				tx.captureSnapshotBaselineWithDocLocked(st, docKey, true, priorDoc)
 			}
 			tx.stageWriteWithKeyLocked(st, docKey, txnStagedWrite{
@@ -6015,7 +6015,7 @@ func (tx *Transaction) StageReadCommittedRebaseBatchReadOnly(
 		if hasPrev {
 			priorDoc = current
 		} else {
-			priorDoc = copyIntoInputSlab(current)
+			priorDoc = copyIntoInputSlab(current, len(ids)-i)
 			tx.captureSnapshotBaselineWithDocLocked(st, docKey, true, priorDoc)
 		}
 

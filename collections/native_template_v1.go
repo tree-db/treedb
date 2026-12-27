@@ -1011,7 +1011,57 @@ func (r *NativeJSONRead) cachedTemplateV1WithLeaseLocked(id uint64, admit func(u
 	entryCharge := nativeTemplateRetainedCharge(tpl)
 	if r.templateCache == nil {
 		if !r.inlineTplSet {
-			lease, leaseErr := r.capture.NativeAllocator().AdmitNativeBytes(entryCharge)
+			if tempLease != nil {
+				if tempLease.useVal {
+					if resizeErr := tempLease.val.Resize(entryCharge); resizeErr == nil {
+						r.templateCacheLeaseVal = tempLease.val
+						r.templateCacheLease = &r.templateCacheLeaseVal
+						tempLease.val = memtable.COWExternalLease{}
+						tempLease.useVal = false
+						tempLease.charge = 0
+						r.templateCacheBytes = entryCharge
+						r.templateCacheRetainedBytes = entryCharge
+						r.inlineTplID = id
+						r.inlineTpl = tpl
+						r.inlineTplSet = true
+						return tpl, true, nil
+					}
+					return tpl, false, nil
+				}
+				if tempLease.ptr != nil {
+					if resizeErr := tempLease.ptr.Resize(entryCharge); resizeErr == nil {
+						r.templateCacheLease = tempLease.ptr
+						tempLease.ptr = nil
+						tempLease.charge = 0
+						r.templateCacheBytes = entryCharge
+						r.templateCacheRetainedBytes = entryCharge
+						r.inlineTplID = id
+						r.inlineTpl = tpl
+						r.inlineTplSet = true
+						return tpl, true, nil
+					}
+					return tpl, false, nil
+				}
+			}
+			alloc := r.capture.NativeAllocator()
+			if alloc == nil {
+				return tpl, false, nil
+			}
+			if resAlloc, ok := alloc.(nativeExternalResizableValueAllocator); ok {
+				leaseVal, leaseErr := resAlloc.AcquireExternalResizableValue(entryCharge)
+				if leaseErr == nil {
+					r.templateCacheLeaseVal = leaseVal
+					r.templateCacheLease = &r.templateCacheLeaseVal
+					r.templateCacheBytes = entryCharge
+					r.templateCacheRetainedBytes = entryCharge
+					r.inlineTplID = id
+					r.inlineTpl = tpl
+					r.inlineTplSet = true
+					return tpl, true, nil
+				}
+				return tpl, false, nil
+			}
+			lease, leaseErr := alloc.AdmitNativeBytes(entryCharge)
 			if leaseErr == nil {
 				r.templateCacheLease = lease
 				r.templateCacheBytes = entryCharge

@@ -219,7 +219,15 @@ func TestW12_1_NativeJSONReadInlineTemplateSlot(t *testing.T) {
 			read.mu.Unlock()
 		}()
 
-		got1, cached1, err := read.lookupTemplateV1Cached(tplID1)
+		read.mu.Lock()
+		var tmpLease nativeResizableTempLease
+		if lErr := tmpLease.acquire(mockAlloc); lErr != nil {
+			read.mu.Unlock()
+			t.Fatalf("tmpLease acquire: %v", lErr)
+		}
+		got1, cached1, err := read.cachedTemplateV1WithLeaseLocked(tplID1, tmpLease.admit, nil)
+		tmpLease.close()
+		read.mu.Unlock()
 		if err != nil || got1 == nil || got1.id != tplID1 || cached1 {
 			t.Fatalf("tight 1st lookup = (%v, cached=%v, err=%v), want (tpl1, false, nil)", got1, cached1, err)
 		}
@@ -232,11 +240,22 @@ func TestW12_1_NativeJSONReadInlineTemplateSlot(t *testing.T) {
 
 		// Measure exact temp lease peak for tpl2 (with failAdmit=true) so Case B
 		// leaves strictly >= tempPeak and < tempPeak + promoteAdd headroom.
-		got2Probe, cached2Probe, err := read.lookupTemplateV1Cached(tplID2)
-		if err != nil || got2Probe == nil || cached2Probe {
-			t.Fatalf("probe 2nd lookup = (%v, cached=%v, err=%v)", got2Probe, cached2Probe, err)
+		read.mu.Lock()
+		var probeLease nativeResizableTempLease
+		if pErr := probeLease.acquire(mockAlloc); pErr != nil {
+			read.mu.Unlock()
+			t.Fatalf("probe acquire: %v", pErr)
 		}
-		tempPeak2 := mockAlloc.maxTotalDelta
+		got2Probe, err := read.readTemplateV1WithTempLeaseLocked(tplID2, &probeLease)
+		tempPeak2 := probeLease.charge + memtable.COWAllocationCharge(uint64(unsafe.Sizeof(memtable.COWExternalLease{})))
+		probeLease.close()
+		read.mu.Unlock()
+		if err != nil || got2Probe == nil {
+			t.Fatalf("probe 2nd lookup = (%v, err=%v)", got2Probe, err)
+		}
+		if mockAlloc.maxTotalDelta > tempPeak2 {
+			tempPeak2 = mockAlloc.maxTotalDelta
+		}
 		if tempPeak2 == 0 {
 			tempPeak2 = charge2
 		}
@@ -337,6 +356,10 @@ func (a *w12_1_BudgetAllocator) NewNativeCOWWriter(n uint64) (*memtable.COWWrite
 }
 
 func (a *w12_1_BudgetAllocator) AcquireExternalResizableValue(bytes uint64) (memtable.COWExternalLease, error) {
+	if a.failAdmit && bytes > 0 {
+		a.recordPeak()
+		return memtable.COWExternalLease{}, memtable.ErrCOWCapacity
+	}
 	p, err := a.budget.AcquireExternal(bytes)
 	if err != nil {
 		return memtable.COWExternalLease{}, err

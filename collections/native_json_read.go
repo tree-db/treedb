@@ -37,6 +37,7 @@ type NativeJSONRead struct {
 	inlineTplID                uint64
 	inlineTpl                  *templateV1Template
 	templateCache              map[uint64]*templateV1Template
+	templateCacheLeaseVal      memtable.COWExternalLease
 	templateCacheLease         *memtable.COWExternalLease
 	templateCacheBytes         uint64
 	templateCacheRetainedBytes uint64
@@ -599,7 +600,8 @@ func (m *NativeJSONManager) withOneShotRead(name string, fn func(*NativeJSONRead
 	defer func() {
 		r.domain = nativeDomainRead{}
 		scratchLease := r.detachScratch()
-		templateCacheLease := r.detachTemplateCache()
+		templateCacheLease := r.clearTemplateCacheFieldsLocked()
+		clearTemplateCacheVal := templateCacheLease == &r.templateCacheLeaseVal
 		r.meta = CollectionMeta{}
 		r.database = nil
 		metadataLease := r.metadataLease
@@ -616,6 +618,9 @@ func (m *NativeJSONManager) withOneShotRead(name string, fn func(*NativeJSONRead
 		}
 		if templateCacheLease != nil {
 			templateCacheLease.Close()
+		}
+		if clearTemplateCacheVal {
+			r.templateCacheLeaseVal = memtable.COWExternalLease{}
 		}
 		if metadataLease != nil {
 			metadataLease.Close()
@@ -731,7 +736,7 @@ func (r *NativeJSONRead) lookupCachedTemplateLocked(id uint64) (*templateV1Templ
 	return nil, false
 }
 
-func (r *NativeJSONRead) detachTemplateCache() *memtable.COWExternalLease {
+func (r *NativeJSONRead) clearTemplateCacheFieldsLocked() *memtable.COWExternalLease {
 	lease := r.templateCacheLease
 	r.templateCacheLease = nil
 	r.templateCache = nil
@@ -740,6 +745,20 @@ func (r *NativeJSONRead) detachTemplateCache() *memtable.COWExternalLease {
 	r.inlineTplSet = false
 	r.templateCacheBytes = 0
 	r.templateCacheRetainedBytes = 0
+	return lease
+}
+
+func (r *NativeJSONRead) detachTemplateCache() *memtable.COWExternalLease {
+	lease := r.clearTemplateCacheFieldsLocked()
+	if lease == &r.templateCacheLeaseVal {
+		// External callers (e.g. api.go releaseRetainedMemoryLocked) release
+		// r.mu before calling lease.Close() while r remains live, so copy the
+		// embedded lease out to a standalone allocation and clear the slot now.
+		out := new(memtable.COWExternalLease)
+		*out = r.templateCacheLeaseVal
+		r.templateCacheLeaseVal = memtable.COWExternalLease{}
+		return out
+	}
 	return lease
 }
 
@@ -1259,7 +1278,7 @@ func (r *NativeJSONRead) Close() error {
 	}
 	r.domain = nativeDomainRead{}
 	scratchLease := r.detachScratch()
-	templateCacheLease := r.detachTemplateCache()
+	templateCacheLease := r.clearTemplateCacheFieldsLocked()
 	r.meta = CollectionMeta{}
 	r.database = nil
 	metadataLease := r.metadataLease
@@ -1281,6 +1300,7 @@ func (r *NativeJSONRead) Close() error {
 	lease := r.lease
 	r.lease = nil
 	clearScratchVal := scratchLease == &r.scratchLeaseVal
+	clearTemplateCacheVal := templateCacheLease == &r.templateCacheLeaseVal
 	clearLeaseVal := lease == &r.leaseVal
 	r.mu.Unlock()
 	if scratchLease != nil {
@@ -1295,6 +1315,9 @@ func (r *NativeJSONRead) Close() error {
 	lease.Close()
 	if clearScratchVal {
 		r.scratchLeaseVal = memtable.COWExternalLease{}
+	}
+	if clearTemplateCacheVal {
+		r.templateCacheLeaseVal = memtable.COWExternalLease{}
 	}
 	if clearLeaseVal {
 		r.leaseVal = memtable.COWExternalLease{}

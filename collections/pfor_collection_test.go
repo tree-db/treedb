@@ -5,8 +5,10 @@ import (
 	"context"
 	"crypto/sha256"
 	"hash/crc32"
+	"io"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 
 	"treedb.dev/internal/remotecolumn"
@@ -615,7 +617,9 @@ func TestPFORCollectionFrequencyOrderedLexicalGuardsFailClosed(t *testing.T) {
 		t.Fatalf("TopK(mango) unexpectedly pruned unsorted PFOR dict: mask=%v", keepTopK)
 	}
 
-	// 5. Block always-true mask for lexical predicate MUST fail closed on unsorted PFOR dict.
+	// 5. Block always-true mask for lexical predicate MUST fail closed on unsorted PFOR dict,
+	// including a mixed-code granule whose numeric code endpoints ("apple"=0, "banana"=2)
+	// are both < "mango" while an interior code ("zebra"=1) is > "mango".
 	var scratch []bool
 	maskB0, _ := typedColumnAdapterComputeBlockAlwaysTrueMask(
 		adapterPart,
@@ -624,6 +628,38 @@ func TestPFORCollectionFrequencyOrderedLexicalGuardsFailClosed(t *testing.T) {
 	)
 	if maskB0 != 0 {
 		t.Fatalf("block 0 (zebra) falsely marked always-true for status < mango: mask=%b", maskB0)
+	}
+	mixedDict := []string{"apple", "zebra", "banana"} // code 0="apple", 1="zebra", 2="banana"
+	mixedCodes := []uint32{0, 1, 2, 0}
+	mixedPart, _, mixedFields, _ := buildTestPFORPartAndImage(
+		t, 7007, 4, []int64{0, 1, 2, 3}, mixedDict, mixedCodes, []int64{1, 2, 3, 4}, typedcolumn.EncodingRawInt64, false,
+	)
+	mixedDictMap := map[string]int64{"apple": 0, "zebra": 1, "banana": 2}
+	mixedCol := typedColumnAdapterColumn{
+		Field:      mixedFields[0],
+		Definition: mixedPart.Columns["status"].Definition,
+		Dictionary: mixedDictMap,
+	}
+	mixedCol.setDictionaryValuesByCode(mixedDict, false)
+	mixedAdapterPart := &typedColumnAdapterPart{
+		Part: mixedPart,
+		Columns: []typedColumnAdapterColumn{
+			mixedCol,
+			{Field: mixedFields[1], Definition: mixedPart.Columns["score"].Definition},
+		},
+		Dictionary: map[string]map[string]int64{"status": mixedDictMap},
+	}
+	gMixed := mixedPart.Columns["status"].Blocks[0].Granule
+	if !gMixed.HasMinMax || gMixed.Min != 0 || gMixed.Max != 2 {
+		t.Fatalf("mixed granule min/max=(%d,%d) want (0,2)", gMixed.Min, gMixed.Max)
+	}
+	maskMixed, _ := typedColumnAdapterComputeBlockAlwaysTrueMask(
+		mixedAdapterPart,
+		[]ColumnZonePredicate{{Column: "status", Op: ColumnZoneOpLt, IsString: true, StrVal: "mango"}},
+		0, nil, 0, &scratch,
+	)
+	if maskMixed != 0 {
+		t.Fatalf("mixed-code granule (min=0:apple, max=2:banana, interior=1:zebra) falsely marked always-true for status < mango: mask=%b", maskMixed)
 	}
 
 	// 6. typedColumnAdapterStringDictMinMax returns true lexical min/max ("apple", "zebra").
@@ -652,9 +688,24 @@ func TestPFORCollectionFrequencyOrderedLexicalGuardsFailClosed(t *testing.T) {
 	}
 }
 
+type pforRecordingReaderAt struct {
+	mu     sync.Mutex
+	r      io.ReaderAt
+	ranges [][2]int64
+}
+
+func (s *pforRecordingReaderAt) ReadAt(p []byte, off int64) (int, error) {
+	s.mu.Lock()
+	s.ranges = append(s.ranges, [2]int64{off, off + int64(len(p))})
+	s.mu.Unlock()
+	return s.r.ReadAt(p, off)
+}
+
 func TestPFORCollectionConstantGranuleSkipPayload(t *testing.T) {
-	// Constant granules for both EncodingUint32PFOR ("steady") and EncodingInt64RLE (4242).
-	const rows = 16
+	// Use enough rows so __primary_id (>96 KiB) pushes the constant EncodingUint32PFOR
+	// ("steady") and EncodingInt64RLE (4242) column data sections well past the initial
+	// 64 KiB point-read prefix prefetch.
+	const rows = 12000
 	ids := make([]int64, rows)
 	scores := make([]int64, rows)
 	codes := make([]uint32, rows)
@@ -666,7 +717,7 @@ func TestPFORCollectionConstantGranuleSkipPayload(t *testing.T) {
 	dict := []string{"steady"}
 
 	part, image, fields, schemaVer := buildTestPFORPartAndImage(
-		t, 7006, 8, ids, dict, codes, scores, typedcolumn.EncodingInt64RLE, false,
+		t, 7006, 4000, ids, dict, codes, scores, typedcolumn.EncodingInt64RLE, false,
 	)
 
 	// Sanity-check that both columns have constant granules with HasMinMax && Min == Max.
@@ -683,26 +734,38 @@ func TestPFORCollectionConstantGranuleSkipPayload(t *testing.T) {
 	}
 
 	// Corrupt the on-disk payload bytes for "status" (EncodingUint32PFOR) and "score" (EncodingInt64RLE)
-	// so that ANY attempt to read and decode their payloads fails loudly.
+	// and verify both data sections sit beyond the 64 KiB prefix.
 	corrupted := append([]byte(nil), image.Bytes...)
 	parsed, err := typedcolumn.ParseColumnPartImageManifest(corrupted, len(corrupted))
 	if err != nil {
 		t.Fatalf("ParseColumnPartImageManifest: %v", err)
 	}
-	corruptedCols := 0
+	type byteSpan struct {
+		col   string
+		start int64
+		end   int64
+	}
+	var forbidden []byteSpan
 	for _, sec := range parsed.Sections {
 		if sec.Kind == typedcolumn.ColumnPartImageSectionColumnData && (sec.Column == "status" || sec.Column == "score") {
+			if sec.Offset < 64*1024 {
+				t.Fatalf("column %q data section offset=%d is inside 64 KiB prefix; increase fixture size", sec.Column, sec.Offset)
+			}
 			for i := 0; i < sec.Length; i++ {
 				corrupted[sec.Offset+i] = 0xFF
 			}
-			corruptedCols++
+			forbidden = append(forbidden, byteSpan{
+				col:   sec.Column,
+				start: int64(sec.Offset),
+				end:   int64(sec.Offset + sec.Length),
+			})
 		}
 	}
-	if corruptedCols != 2 {
-		t.Fatalf("expected to corrupt 2 column data sections, corrupted=%d", corruptedCols)
+	if len(forbidden) != 2 {
+		t.Fatalf("expected 2 constant column data sections (status, score), got %d", len(forbidden))
 	}
 
-	// Write corrupted image to a real local asset file and read via range reader with skip-checksums.
+	// Register a recording spy reader via remotecolumn so every range read is captured.
 	rootDir := t.TempDir()
 	const namespace = "pfor_skip"
 	ref := ColumnAssetRef{
@@ -725,6 +788,9 @@ func TestPFORCollectionConstantGranuleSkipPayload(t *testing.T) {
 	if err := os.WriteFile(segPath, corrupted, 0o644); err != nil {
 		t.Fatalf("WriteFile: %v", err)
 	}
+	spy := &pforRecordingReaderAt{r: bytes.NewReader(corrupted)}
+	unreg := remotecolumn.Register(segPath, int64(len(corrupted)), spy, nil)
+	defer unreg()
 
 	readCache, err := newColumnPhysicalAssetReadCacheWithIntegrity(rootDir, namespace, ColumnAssetReadIntegritySkipChecksums)
 	if err != nil {
@@ -737,7 +803,7 @@ func TestPFORCollectionConstantGranuleSkipPayload(t *testing.T) {
 		Fields:        fields,
 	}
 
-	for _, targetID := range []int{0, 7, 8, 15} {
+	for _, targetID := range []int{0, 3999, 4000, 11999} {
 		vals, handled, err := typedColumnPartPointValuesFromRangeReaderWithDictCache(
 			opts,
 			ref,
@@ -761,6 +827,20 @@ func TestPFORCollectionConstantGranuleSkipPayload(t *testing.T) {
 		}
 		if vals[1].Int64 != 4242 {
 			t.Fatalf("primaryID=%d score=%d want 4242", targetID, vals[1].Int64)
+		}
+	}
+
+	spy.mu.Lock()
+	recorded := append([][2]int64(nil), spy.ranges...)
+	spy.mu.Unlock()
+	if len(recorded) == 0 {
+		t.Fatalf("expected recording spy to observe range reads")
+	}
+	for _, r := range recorded {
+		for _, f := range forbidden {
+			if r[0] < f.end && r[1] > f.start {
+				t.Fatalf("point read range [%d,%d) overlapped constant %q payload [%d,%d)", r[0], r[1], f.col, f.start, f.end)
+			}
 		}
 	}
 }

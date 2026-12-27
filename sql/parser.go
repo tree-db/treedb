@@ -219,9 +219,14 @@ func ParseUncached(sqlStr string) (Stmt, error) {
 }
 
 func parseSQL(sqlStr string, internLiterals bool) (Stmt, error) {
+	return parseSQLWithLitArena(sqlStr, internLiterals, nil)
+}
+
+func parseSQLWithLitArena(sqlStr string, internLiterals bool, arena *parserLitArena) (Stmt, error) {
 	p := parser{
 		lex:            NewLexer(sqlStr),
 		internLiterals: internLiterals,
+		litArena:       arena,
 	}
 	p.advance()
 	stmt, err := p.parseStatement()
@@ -232,6 +237,71 @@ func parseSQL(sqlStr string, internLiterals bool) (Stmt, error) {
 		sel.pkFast = analyzePKFastShape(sel)
 	}
 	return stmt, nil
+}
+
+const (
+	parserLitArenaChunkCap  = 512
+	parserLitArenaMaxChunks = 32
+)
+
+// parserLitArena is a pooled chunked bump allocator for LiteralExpr nodes
+// used during single-use execution of oversized DML statements. A single
+// goroutine owns an acquired arena until release clears every used slot and
+// returns the bounded chunk list to parserLitArenaPool.
+type parserLitArena struct {
+	chunks [][]LiteralExpr
+	cur    int
+}
+
+var parserLitArenaPool = sync.Pool{
+	New: func() any {
+		return &parserLitArena{}
+	},
+}
+
+func acquireParserLitArena() *parserLitArena {
+	return parserLitArenaPool.Get().(*parserLitArena)
+}
+
+func (a *parserLitArena) alloc(v query.Value) *LiteralExpr {
+	for a.cur < len(a.chunks) {
+		ch := a.chunks[a.cur]
+		if len(ch) < cap(ch) {
+			idx := len(ch)
+			ch = ch[:idx+1]
+			a.chunks[a.cur] = ch
+			e := &ch[idx]
+			e.Val = v
+			return e
+		}
+		a.cur++
+	}
+	ch := make([]LiteralExpr, 1, parserLitArenaChunkCap)
+	ch[0].Val = v
+	a.chunks = append(a.chunks, ch)
+	return &ch[0]
+}
+
+func (a *parserLitArena) release() {
+	if a == nil {
+		return
+	}
+	used := a.cur + 1
+	if used > len(a.chunks) {
+		used = len(a.chunks)
+	}
+	for i := 0; i < used; i++ {
+		if len(a.chunks[i]) > 0 {
+			clear(a.chunks[i])
+			a.chunks[i] = a.chunks[i][:0]
+		}
+	}
+	if len(a.chunks) > parserLitArenaMaxChunks {
+		clear(a.chunks[parserLitArenaMaxChunks:])
+		a.chunks = a.chunks[:parserLitArenaMaxChunks]
+	}
+	a.cur = 0
+	parserLitArenaPool.Put(a)
 }
 
 type parser struct {
@@ -254,6 +324,7 @@ type parser struct {
 	// fixed-size independent chunk slabs (16 -> 64 -> 256 -> 512) that are never
 	// grown with append so returned pointers stay permanently valid and
 	// ParseCache ASTs never retain dead backing arrays.
+	litArena   *parserLitArena
 	litCount   uint8
 	unaryCount uint8
 	paramCount uint8
@@ -497,6 +568,9 @@ func (p *parser) allocLiteral(v query.Value) *LiteralExpr {
 			}
 			return &falseLiteral
 		}
+	}
+	if p.litArena != nil {
+		return p.litArena.alloc(v)
 	}
 	if p.litCount < parserStandaloneNodeLimit {
 		p.litCount++

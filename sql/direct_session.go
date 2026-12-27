@@ -293,9 +293,32 @@ func (s *DirectSession) execDirectCore(ctx context.Context, queryStr string, pre
 		s.releaseAutoParamScratch(tplBuf, paramsBuf)
 	}
 
-	stmt, err := parseEphemeralWithCache(c.connector.cfg.parseCache, queryStr)
-	if err != nil {
-		return 0, err
+	cache := c.connector.cfg.parseCache
+	if cache == nil {
+		cache = defaultParseCache
+	}
+	var (
+		stmt  Stmt
+		err   error
+		arena *parserLitArena
+	)
+	if cached, ok := cache.Get(queryStr); ok {
+		stmt = cached
+	} else if len(queryStr) > maxAutoParamSQLLen {
+		cloned := strings.Clone(queryStr)
+		arena = acquireParserLitArena()
+		stmt, err = parseSQLWithLitArena(cloned, true, arena)
+		if err != nil {
+			arena.release()
+			return 0, err
+		}
+	} else {
+		cloned := strings.Clone(queryStr)
+		stmt, err = parseSQL(cloned, true)
+		if err != nil {
+			return 0, err
+		}
+		cache.putOwned(cloned, stmt)
 	}
 	undoActive, prevInStmt, undoStart := c.beginAutocommitSessionUndo(ctx)
 	var res driver.Result
@@ -305,6 +328,12 @@ func (s *DirectSession) execDirectCore(ctx context.Context, queryStr string, pre
 		res, err = c.execDMLAST(ctx, stmt, args)
 	}
 	c.finishAutocommitSessionUndo(undoActive, prevInStmt, undoStart, err)
+	if arena != nil {
+		switch stmt.(type) {
+		case *InsertStmt, *UpdateStmt, *DeleteStmt:
+			arena.release()
+		}
+	}
 	return directResultRowsAffected(res, err)
 }
 

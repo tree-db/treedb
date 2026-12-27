@@ -831,7 +831,13 @@ func (j *CommandJournal) maybeRotateForFrameLockedObservedWithNamespaceDebt(fram
 		if total < fixedWALBulkStreamMinIncoming {
 			j.bulkStreamSmallPointStreak++
 			if j.bulkStreamSmallPointStreak >= bulkStreamSmallPointReturnThreshold && activeBytes > 0 {
-				returnToFixed = true
+				// If an async bulk-return fixed-WAL preallocation is already in
+				// flight, stay on the active bulkStream segment until it becomes
+				// ready instead of stalling relaxed point writes on a synchronous
+				// fallocate + fdatasync reserve.
+				if !(relaxed && j.fixedAhead != nil && j.fixedAhead.fromBulkStream && !j.fixedAhead.ready && !j.fixedAhead.done) {
+					returnToFixed = true
+				}
 			}
 		} else {
 			j.bulkStreamSmallPointStreak = 0

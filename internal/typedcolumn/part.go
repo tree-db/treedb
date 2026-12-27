@@ -1177,7 +1177,7 @@ func normalizeColumnDefinition(def ColumnDefinition, defaultCompression Compress
 		if def.Encoding == 0 {
 			def.Encoding = EncodingLowCardinalityUint32
 		}
-		if def.Encoding != EncodingLowCardinalityUint32 && def.Encoding != EncodingNullableInt64 {
+		if def.Encoding != EncodingLowCardinalityUint32 && def.Encoding != EncodingUint32PFOR && def.Encoding != EncodingNullableInt64 {
 			return ColumnDefinition{}, fmt.Errorf("typedcolumn: unsupported low-cardinality encoding %s for %s", def.Encoding, def.Name)
 		}
 	case ColumnTypeBool:

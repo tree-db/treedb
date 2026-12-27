@@ -404,14 +404,29 @@ func (b *GranuleBuilder) BuildUint32Codes(codes []uint32, cardinality uint32) (E
 	if maxCode >= cardinality {
 		return EncodedGranule{}, fmt.Errorf("typedcolumn: code %d outside cardinality %d", maxCode, cardinality)
 	}
-	raw := encodeUint32CodesPayload(b.raw[:0], codes, cardinality, maxCode)
+	var (
+		raw []byte
+		enc Encoding
+		err error
+	)
+	switch b.cfg.Encoding {
+	case EncodingUint32PFOR:
+		enc = EncodingUint32PFOR
+		raw, err = EncodeUint32PFORInto(b.raw[:0], codes, cardinality)
+		if err != nil {
+			return EncodedGranule{}, err
+		}
+	default:
+		enc = EncodingLowCardinalityUint32
+		raw = encodeUint32CodesPayload(b.raw[:0], codes, cardinality, maxCode)
+	}
 	b.raw = raw
-	selection, err := admitCompressionInto(b.compressed[:0], raw, EncodingLowCardinalityUint32, b.cfg.Compression)
+	selection, err := admitCompressionInto(b.compressed[:0], raw, enc, b.cfg.Compression)
 	if err != nil {
 		return EncodedGranule{}, err
 	}
 	b.compressed = selection.Scratch
-	return newEncodedGranule(len(codes), int64(minCode), int64(maxCode), true, EncodingLowCardinalityUint32, selection), nil
+	return newEncodedGranule(len(codes), int64(minCode), int64(maxCode), true, enc, selection), nil
 }
 
 func (r *GranuleReader) DecodeUint32Codes(g EncodedGranule) ([]uint32, error) {
@@ -424,27 +439,39 @@ func (r *GranuleReader) DecodeUint32Codes(g EncodedGranule) ([]uint32, error) {
 }
 
 func (r *GranuleReader) DecodeUint32CodesInto(dst []uint32, g EncodedGranule) ([]uint32, error) {
-	if g.Encoding != EncodingLowCardinalityUint32 {
-		return nil, fmt.Errorf("typedcolumn: code decode got encoding %d", g.Encoding)
-	}
-	raw, err := r.decompressPayload(g)
-	if err != nil {
-		return nil, err
-	}
-	header, err := parseUint32CodesHeader(raw, g.Rows)
-	if err != nil {
-		return nil, err
-	}
-	out := ensureUint32Len(dst, g.Rows)
-	maxCode := unpackUint32Codes(out, header.data, header.width)
-	if maxCode >= header.cardinality {
-		for _, code := range out {
-			if code >= header.cardinality {
-				return nil, fmt.Errorf("typedcolumn: code %d outside cardinality %d", code, header.cardinality)
+	switch g.Encoding {
+	case EncodingLowCardinalityUint32:
+		raw, err := r.decompressPayload(g)
+		if err != nil {
+			return nil, err
+		}
+		header, err := parseUint32CodesHeader(raw, g.Rows)
+		if err != nil {
+			return nil, err
+		}
+		out := ensureUint32Len(dst, g.Rows)
+		maxCode := unpackUint32Codes(out, header.data, header.width)
+		if maxCode >= header.cardinality {
+			for _, code := range out {
+				if code >= header.cardinality {
+					return nil, fmt.Errorf("typedcolumn: code %d outside cardinality %d", code, header.cardinality)
+				}
 			}
 		}
+		return out, nil
+	case EncodingUint32PFOR:
+		raw, err := r.decompressPayload(g)
+		if err != nil {
+			return nil, err
+		}
+		out, _, err := DecodeUint32PFORInto(dst, raw, g.Rows)
+		if err != nil {
+			return nil, err
+		}
+		return out, nil
+	default:
+		return nil, fmt.Errorf("typedcolumn: code decode got encoding %d", g.Encoding)
 	}
-	return out, nil
 }
 
 func (r *GranuleReader) CountUint32Codes(g EncodedGranule, counts []int) ([]int, error) {

@@ -396,3 +396,32 @@ func TestCapabilityReasonCodesAreStable(t *testing.T) {
 		}
 	}
 }
+
+func TestCapabilityUint32PFORKnownAndRespectsLexicalOrderGuard(t *testing.T) {
+	if !slices.Contains(Encodings(), typedcolumn.EncodingUint32PFOR) || !IsKnownEncoding(typedcolumn.EncodingUint32PFOR) {
+		t.Fatalf("EncodingUint32PFOR missing from Encodings()/IsKnownEncoding")
+	}
+	desc := Descriptor{
+		Logical:  LogicalString,
+		Physical: typedcolumn.ColumnTypeLowCardinalityCode,
+		Encoding: typedcolumn.EncodingUint32PFOR,
+	}
+	if cap := CapabilityFor(desc, OpEquality); cap.Status != StatusSupported || cap.Reason != ReasonSupported {
+		t.Fatalf("OpEquality capability=%+v want supported", cap)
+	}
+	if cap := CapabilityFor(desc, OpOrderedRange); cap.Status != StatusFallback || cap.Reason != ReasonDictionaryOrderUnproven {
+		t.Fatalf("OpOrderedRange capability=%+v want fallback %s", cap, ReasonDictionaryOrderUnproven)
+	}
+	if cap := CapabilityFor(desc, OpPruneOrderedRange); cap.Status != StatusUnsupported || cap.Reason != ReasonDictionaryOrderUnproven {
+		t.Fatalf("OpPruneOrderedRange capability=%+v want unsupported %s", cap, ReasonDictionaryOrderUnproven)
+	}
+	// Wrong physical type must fail physical-encoding mismatch, not unknown-encoding.
+	badDesc := Descriptor{
+		Logical:  LogicalInt64,
+		Physical: typedcolumn.ColumnTypeInt64,
+		Encoding: typedcolumn.EncodingUint32PFOR,
+	}
+	if cap := CapabilityFor(badDesc, OpEquality); cap.Status != StatusUnsupported || cap.Reason != ReasonEncodingPhysicalMismatch {
+		t.Fatalf("wrong physical type capability=%+v want %s", cap, ReasonEncodingPhysicalMismatch)
+	}
+}

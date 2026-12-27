@@ -108,6 +108,9 @@ func (a *AggregateArena) FilteredGroupedCountCodes(codeGranules []EncodedGranule
 		if len(filterValues) != codeGranule.Rows {
 			return nil, diagnostics, errors.New("typedcolumn: filter/code row mismatch")
 		}
+		if codeGranule.Encoding != EncodingLowCardinalityUint32 {
+			return nil, diagnostics, fmt.Errorf("typedcolumn: unsupported code encoding %s", codeGranule.Encoding)
+		}
 		codeRaw, err := a.reader.decompressPayload(codeGranule)
 		if err != nil {
 			return nil, diagnostics, err
@@ -313,6 +316,9 @@ func (a *AggregateArena) TimeBucketedCountCodes(codeGranules []EncodedGranule, t
 		if err != nil {
 			return TimeBucketedCounts{}, err
 		}
+		if codeGranule.Encoding != EncodingLowCardinalityUint32 {
+			return TimeBucketedCounts{}, fmt.Errorf("typedcolumn: unsupported code encoding %s", codeGranule.Encoding)
+		}
 		codeRaw, err := a.reader.decompressPayload(codeGranule)
 		if err != nil {
 			return TimeBucketedCounts{}, err
@@ -485,6 +491,9 @@ func (a *AggregateArena) prepareCounts(granules []EncodedGranule, cardinality ui
 }
 
 func (a *AggregateArena) forEachCode(g EncodedGranule, fn func(uint32) error) error {
+	if g.Encoding != EncodingLowCardinalityUint32 {
+		return fmt.Errorf("typedcolumn: unsupported code encoding %s", g.Encoding)
+	}
 	raw, err := a.reader.decompressPayload(g)
 	if err != nil {
 		return err
@@ -515,6 +524,9 @@ func inferCodeCardinality(granules []EncodedGranule, cardinality uint32) (uint32
 	maxCardinality := cardinality
 	var reader GranuleReader
 	for _, g := range granules {
+		if g.Encoding != EncodingLowCardinalityUint32 {
+			return 0, fmt.Errorf("typedcolumn: unsupported code encoding %s", g.Encoding)
+		}
 		raw, err := reader.decompressPayload(g)
 		if err != nil {
 			return 0, err

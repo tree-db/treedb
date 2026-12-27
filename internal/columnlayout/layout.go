@@ -1192,7 +1192,7 @@ func validatePhysicalEncoding(physical typedcolumn.ColumnType, encoding typedcol
 		}
 	case typedcolumn.ColumnTypeLowCardinalityCode:
 		switch encoding {
-		case typedcolumn.EncodingLowCardinalityUint32, typedcolumn.EncodingNullableInt64:
+		case typedcolumn.EncodingLowCardinalityUint32, typedcolumn.EncodingUint32PFOR, typedcolumn.EncodingNullableInt64:
 			return ReasonSupported, true
 		}
 	case typedcolumn.ColumnTypeBool:

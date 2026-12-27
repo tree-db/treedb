@@ -110,17 +110,19 @@ var largeDecodeScratchClassCaps = [largeDecodeScratchClassCount]int{
 }
 
 type smallDecodeScratchFreelist struct {
-	mu      sync.Mutex
-	buckets [smallDecodeScratchClassCount][][]byte
-	bytes   int
-	entries int
+	mu         sync.Mutex
+	buckets    [smallDecodeScratchClassCount][][]byte
+	bytes      int
+	entries    int
+	classBytes [smallDecodeScratchClassCount]int
 }
 
 type largeDecodeScratchFreelist struct {
-	mu      sync.Mutex
-	buckets [largeDecodeScratchClassCount][][]byte
-	bytes   int
-	entries int
+	mu         sync.Mutex
+	buckets    [largeDecodeScratchClassCount][][]byte
+	bytes      int
+	entries    int
+	classBytes [largeDecodeScratchClassCount]int
 }
 
 // smallDecodeScratchPool is size-classed and byte-budgeted because Celestia
@@ -261,6 +263,7 @@ func getDecodeScratch(minCap int) []byte {
 				buf = bucket[n-1]
 				bucket[n-1] = nil
 				largeDecodeScratchPool.buckets[cls] = bucket[:n-1]
+				largeDecodeScratchPool.classBytes[cls] -= cap(buf)
 				largeDecodeScratchPool.bytes -= cap(buf)
 				largeDecodeScratchPool.entries--
 				if HotPathStatsCompiledIn {
@@ -307,6 +310,7 @@ func getDecodeScratch(minCap int) []byte {
 		buf = bucket[n-1]
 		bucket[n-1] = nil
 		smallDecodeScratchPool.buckets[cls] = bucket[:n-1]
+		smallDecodeScratchPool.classBytes[cls] -= cap(buf)
 		smallDecodeScratchPool.bytes -= cap(buf)
 		smallDecodeScratchPool.entries--
 		if HotPathStatsCompiledIn {
@@ -336,6 +340,211 @@ func getDecodeScratch(minCap int) []byte {
 	return make([]byte, 0, classCap)
 }
 
+const (
+	smallDecodeScratchByteFairShare  = smallDecodeScratchPoolMaxBytes / smallDecodeScratchClassCount
+	smallDecodeScratchEntryFairShare = smallDecodeScratchPoolEntries / smallDecodeScratchClassCount
+	largeDecodeScratchByteFairShare  = largeDecodeScratchPoolMaxBytes / largeDecodeScratchClassCount
+	largeDecodeScratchEntryFairShare = largeDecodeScratchPoolEntries / largeDecodeScratchClassCount
+)
+
+func evictSmallDecodeScratchLocked(cls, c int, buf []byte) bool {
+	var simCount [smallDecodeScratchClassCount]int
+	var simBytes [smallDecodeScratchClassCount]int
+	for i := range smallDecodeScratchPool.buckets {
+		simCount[i] = len(smallDecodeScratchPool.buckets[i])
+		simBytes[i] = smallDecodeScratchPool.classBytes[i]
+	}
+	simEntries := smallDecodeScratchPool.entries
+	simTotalBytes := smallDecodeScratchPool.bytes
+
+	if simEntries >= smallDecodeScratchPoolEntries {
+		if simCount[cls] >= smallDecodeScratchEntryFairShare {
+			return false
+		}
+		for simEntries >= smallDecodeScratchPoolEntries {
+			donor := -1
+			bestCount := smallDecodeScratchEntryFairShare
+			bestBytes := -1
+			for other := range smallDecodeScratchPool.buckets {
+				if other == cls || simCount[other] <= smallDecodeScratchEntryFairShare {
+					continue
+				}
+				if simCount[other] > bestCount ||
+					(simCount[other] == bestCount && simBytes[other] > bestBytes) {
+					donor = other
+					bestCount = simCount[other]
+					bestBytes = simBytes[other]
+				}
+			}
+			if donor < 0 {
+				return false
+			}
+			idx := simCount[donor] - 1
+			evCap := cap(smallDecodeScratchPool.buckets[donor][idx])
+			simCount[donor] = idx
+			simBytes[donor] -= evCap
+			simEntries--
+			simTotalBytes -= evCap
+		}
+	}
+
+	if c > smallDecodeScratchPoolMaxBytes-simTotalBytes {
+		if smallDecodeScratchPool.classBytes[cls] >= smallDecodeScratchByteFairShare {
+			return false
+		}
+		for c > smallDecodeScratchPoolMaxBytes-simTotalBytes {
+			donor := -1
+			bestBytes := smallDecodeScratchByteFairShare
+			for other := range smallDecodeScratchPool.buckets {
+				if other == cls || simCount[other] == 0 || simBytes[other] <= smallDecodeScratchByteFairShare {
+					continue
+				}
+				if simBytes[other] > bestBytes {
+					donor = other
+					bestBytes = simBytes[other]
+				}
+			}
+			if donor < 0 {
+				return false
+			}
+			idx := simCount[donor] - 1
+			evCap := cap(smallDecodeScratchPool.buckets[donor][idx])
+			simCount[donor] = idx
+			simBytes[donor] -= evCap
+			simEntries--
+			simTotalBytes -= evCap
+		}
+	}
+
+	for other := range smallDecodeScratchPool.buckets {
+		if other == cls {
+			continue
+		}
+		otherBucket := smallDecodeScratchPool.buckets[other]
+		targetLen := simCount[other]
+		for n := len(otherBucket); n > targetLen; n-- {
+			evCap := cap(otherBucket[n-1])
+			otherBucket[n-1] = nil
+			smallDecodeScratchPool.classBytes[other] -= evCap
+			smallDecodeScratchPool.bytes -= evCap
+			smallDecodeScratchPool.entries--
+			if HotPathStatsCompiledIn {
+				noteDecodeScratchSmallPoolTake(evCap)
+				decodeScratchSmallPoolDropsTotal.Add(1)
+				decodeScratchSmallPoolDroppedBytesTotal.Add(uint64(evCap))
+			}
+		}
+		smallDecodeScratchPool.buckets[other] = otherBucket[:targetLen]
+	}
+	smallDecodeScratchPool.buckets[cls] = append(smallDecodeScratchPool.buckets[cls], buf)
+	smallDecodeScratchPool.classBytes[cls] += c
+	smallDecodeScratchPool.bytes += c
+	smallDecodeScratchPool.entries++
+	if HotPathStatsCompiledIn {
+		noteDecodeScratchSmallPoolPut(c)
+	}
+	return true
+}
+
+func evictLargeDecodeScratchLocked(cls, c int, buf []byte) bool {
+	var simCount [largeDecodeScratchClassCount]int
+	var simBytes [largeDecodeScratchClassCount]int
+	for i := range largeDecodeScratchPool.buckets {
+		simCount[i] = len(largeDecodeScratchPool.buckets[i])
+		simBytes[i] = largeDecodeScratchPool.classBytes[i]
+	}
+	simEntries := largeDecodeScratchPool.entries
+	simTotalBytes := largeDecodeScratchPool.bytes
+
+	if simEntries >= largeDecodeScratchPoolEntries {
+		if simCount[cls] >= largeDecodeScratchEntryFairShare {
+			return false
+		}
+		for simEntries >= largeDecodeScratchPoolEntries {
+			donor := -1
+			bestCount := largeDecodeScratchEntryFairShare
+			bestBytes := -1
+			for other := range largeDecodeScratchPool.buckets {
+				if other == cls || simCount[other] <= largeDecodeScratchEntryFairShare {
+					continue
+				}
+				if simCount[other] > bestCount ||
+					(simCount[other] == bestCount && simBytes[other] > bestBytes) {
+					donor = other
+					bestCount = simCount[other]
+					bestBytes = simBytes[other]
+				}
+			}
+			if donor < 0 {
+				return false
+			}
+			idx := simCount[donor] - 1
+			evCap := cap(largeDecodeScratchPool.buckets[donor][idx])
+			simCount[donor] = idx
+			simBytes[donor] -= evCap
+			simEntries--
+			simTotalBytes -= evCap
+		}
+	}
+
+	if c > largeDecodeScratchPoolMaxBytes-simTotalBytes {
+		if largeDecodeScratchPool.classBytes[cls] >= largeDecodeScratchByteFairShare {
+			return false
+		}
+		for c > largeDecodeScratchPoolMaxBytes-simTotalBytes {
+			donor := -1
+			bestBytes := largeDecodeScratchByteFairShare
+			for other := range largeDecodeScratchPool.buckets {
+				if other == cls || simCount[other] == 0 || simBytes[other] <= largeDecodeScratchByteFairShare {
+					continue
+				}
+				if simBytes[other] > bestBytes {
+					donor = other
+					bestBytes = simBytes[other]
+				}
+			}
+			if donor < 0 {
+				return false
+			}
+			idx := simCount[donor] - 1
+			evCap := cap(largeDecodeScratchPool.buckets[donor][idx])
+			simCount[donor] = idx
+			simBytes[donor] -= evCap
+			simEntries--
+			simTotalBytes -= evCap
+		}
+	}
+
+	for other := range largeDecodeScratchPool.buckets {
+		if other == cls {
+			continue
+		}
+		otherBucket := largeDecodeScratchPool.buckets[other]
+		targetLen := simCount[other]
+		for n := len(otherBucket); n > targetLen; n-- {
+			evCap := cap(otherBucket[n-1])
+			otherBucket[n-1] = nil
+			largeDecodeScratchPool.classBytes[other] -= evCap
+			largeDecodeScratchPool.bytes -= evCap
+			largeDecodeScratchPool.entries--
+			if HotPathStatsCompiledIn {
+				noteDecodeScratchLargePoolTake(evCap)
+				decodeScratchLargePoolDropsTotal.Add(1)
+				decodeScratchLargePoolDroppedBytesTotal.Add(uint64(evCap))
+			}
+		}
+		largeDecodeScratchPool.buckets[other] = otherBucket[:targetLen]
+	}
+	largeDecodeScratchPool.buckets[cls] = append(largeDecodeScratchPool.buckets[cls], buf)
+	largeDecodeScratchPool.classBytes[cls] += c
+	largeDecodeScratchPool.bytes += c
+	largeDecodeScratchPool.entries++
+	if HotPathStatsCompiledIn {
+		noteDecodeScratchLargePoolPut(c)
+	}
+	return true
+}
+
 func putDecodeScratch(buf []byte) {
 	if buf == nil {
 		return
@@ -362,12 +571,15 @@ func putDecodeScratch(buf []byte) {
 		if smallDecodeScratchPool.entries < smallDecodeScratchPoolEntries &&
 			c <= smallDecodeScratchPoolMaxBytes-smallDecodeScratchPool.bytes {
 			smallDecodeScratchPool.buckets[cls] = append(smallDecodeScratchPool.buckets[cls], buf)
+			smallDecodeScratchPool.classBytes[cls] += c
 			smallDecodeScratchPool.bytes += c
 			smallDecodeScratchPool.entries++
 			stored = true
 			if HotPathStatsCompiledIn {
 				noteDecodeScratchSmallPoolPut(c)
 			}
+		} else {
+			stored = evictSmallDecodeScratchLocked(cls, c, buf)
 		}
 		smallDecodeScratchPool.mu.Unlock()
 		if !stored && HotPathStatsCompiledIn {
@@ -393,12 +605,15 @@ func putDecodeScratch(buf []byte) {
 		if largeDecodeScratchPool.entries < largeDecodeScratchPoolEntries &&
 			c <= largeDecodeScratchPoolMaxBytes-largeDecodeScratchPool.bytes {
 			largeDecodeScratchPool.buckets[cls] = append(largeDecodeScratchPool.buckets[cls], buf)
+			largeDecodeScratchPool.classBytes[cls] += c
 			largeDecodeScratchPool.bytes += c
 			largeDecodeScratchPool.entries++
 			stored = true
 			if HotPathStatsCompiledIn {
 				noteDecodeScratchLargePoolPut(c)
 			}
+		} else {
+			stored = evictLargeDecodeScratchLocked(cls, c, buf)
 		}
 		largeDecodeScratchPool.mu.Unlock()
 		if !stored && HotPathStatsCompiledIn {

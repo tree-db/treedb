@@ -9,11 +9,13 @@ func drainSmallDecodeScratchClassForTest(cls int) int {
 	for i := range bucket {
 		c := cap(bucket[i])
 		bucket[i] = nil
+		smallDecodeScratchPool.classBytes[cls] -= c
 		smallDecodeScratchPool.bytes -= c
 		smallDecodeScratchPool.entries--
 		noteDecodeScratchSmallPoolTake(c)
 	}
 	smallDecodeScratchPool.buckets[cls] = bucket[:0]
+	smallDecodeScratchPool.classBytes[cls] = 0
 	smallDecodeScratchPool.mu.Unlock()
 	return drained
 }
@@ -28,6 +30,7 @@ func drainDecodeScratchPoolsForTest() {
 			noteDecodeScratchSmallPoolTake(c)
 		}
 		smallDecodeScratchPool.buckets[cls] = bucket[:0]
+		smallDecodeScratchPool.classBytes[cls] = 0
 	}
 	smallDecodeScratchPool.bytes = 0
 	smallDecodeScratchPool.entries = 0
@@ -42,6 +45,7 @@ func drainDecodeScratchPoolsForTest() {
 			noteDecodeScratchLargePoolTake(c)
 		}
 		largeDecodeScratchPool.buckets[cls] = bucket[:0]
+		largeDecodeScratchPool.classBytes[cls] = 0
 	}
 	largeDecodeScratchPool.bytes = 0
 	largeDecodeScratchPool.entries = 0
@@ -619,8 +623,9 @@ func TestDecodeScratchPool_HeadroomAndDropAtByteBudget(t *testing.T) {
 		t.Fatalf("small pool with 32x 8KiB buffers: expected 0 allocs for 180KiB, got %f", allocs)
 	}
 
-	// Once the full 8 MiB small budget is saturated, an extra 256 KiB buffer is
-	// dropped cleanly without exceeding the byte budget or evicting other classes.
+	// Once the full 8 MiB small budget is saturated by class 0, putting a
+	// 256 KiB buffer into empty class 5 evicts the minimum needed entries from
+	// class 0 (32 x 8224 B) while staying strictly within the 8 MiB ceiling.
 	drainDecodeScratchPoolsForTest()
 	fullSmall := smallDecodeScratchPoolMaxBytes / smallCap
 	for i := 0; i < fullSmall; i++ {
@@ -629,11 +634,21 @@ func TestDecodeScratchPool_HeadroomAndDropAtByteBudget(t *testing.T) {
 	before := DecodeScratchStatsSnapshot()
 	putDecodeScratch(make([]byte, 0, 256<<10))
 	after := DecodeScratchStatsSnapshot()
-	if after.SmallPoolEntries != before.SmallPoolEntries {
-		t.Fatalf("saturated small pool entries changed: before=%d after=%d", before.SmallPoolEntries, after.SmallPoolEntries)
+	smallDecodeScratchPool.mu.Lock()
+	gotSmallBytes := smallDecodeScratchPool.bytes
+	gotSmallC5 := len(smallDecodeScratchPool.buckets[5])
+	smallDecodeScratchPool.mu.Unlock()
+	if gotSmallC5 != 1 {
+		t.Fatalf("expected empty 256KiB class to be retained via cross-class eviction, got len=%d", gotSmallC5)
 	}
-	if HotPathStatsCompiledIn && after.SmallPoolDropsTotal-before.SmallPoolDropsTotal != 1 {
-		t.Fatalf("expected 1 drop on saturated small pool, got %d", after.SmallPoolDropsTotal-before.SmallPoolDropsTotal)
+	if after.SmallPoolEntries != before.SmallPoolEntries-31 {
+		t.Fatalf("small pool entries after cross-class eviction=%d want %d", after.SmallPoolEntries, before.SmallPoolEntries-31)
+	}
+	if gotSmallBytes > smallDecodeScratchPoolMaxBytes {
+		t.Fatalf("small pool bytes=%d exceeded max %d", gotSmallBytes, smallDecodeScratchPoolMaxBytes)
+	}
+	if HotPathStatsCompiledIn && after.SmallPoolDropsTotal-before.SmallPoolDropsTotal != 32 {
+		t.Fatalf("expected 32 evicted drops on saturated small pool, got %d", after.SmallPoolDropsTotal-before.SmallPoolDropsTotal)
 	}
 
 	// 2. Large pool: filling 4 x 512 KiB (the old global cap) leaves ample
@@ -671,8 +686,9 @@ func TestDecodeScratchPool_HeadroomAndDropAtByteBudget(t *testing.T) {
 		t.Fatalf("large pool with 4x 512KiB buffers: expected 0 allocs for 2MiB, got %f", allocs)
 	}
 
-	// Once the full 16 MiB large budget is saturated, an extra 2 MiB buffer is
-	// dropped cleanly without exceeding the byte budget or evicting other classes.
+	// Once the full 16 MiB large budget is saturated by class 0, putting a
+	// 2 MiB buffer into empty class 2 evicts the minimum needed entries from
+	// class 0 (4 x 512 KiB) while staying strictly within the 16 MiB ceiling.
 	drainDecodeScratchPoolsForTest()
 	fullLarge := largeDecodeScratchPoolMaxBytes / largeBaseCap
 	for i := 0; i < fullLarge; i++ {
@@ -681,11 +697,21 @@ func TestDecodeScratchPool_HeadroomAndDropAtByteBudget(t *testing.T) {
 	before = DecodeScratchStatsSnapshot()
 	putDecodeScratch(make([]byte, 0, 2<<20))
 	after = DecodeScratchStatsSnapshot()
-	if after.LargePoolEntries != before.LargePoolEntries {
-		t.Fatalf("saturated large pool entries changed: before=%d after=%d", before.LargePoolEntries, after.LargePoolEntries)
+	largeDecodeScratchPool.mu.Lock()
+	gotLargeBytes := largeDecodeScratchPool.bytes
+	gotLargeC2 := len(largeDecodeScratchPool.buckets[2])
+	largeDecodeScratchPool.mu.Unlock()
+	if gotLargeC2 != 1 {
+		t.Fatalf("expected empty 2MiB class to be retained via cross-class eviction, got len=%d", gotLargeC2)
 	}
-	if HotPathStatsCompiledIn && after.LargePoolDropsTotal-before.LargePoolDropsTotal != 1 {
-		t.Fatalf("expected 1 drop on saturated large pool, got %d", after.LargePoolDropsTotal-before.LargePoolDropsTotal)
+	if after.LargePoolEntries != before.LargePoolEntries-3 {
+		t.Fatalf("large pool entries after cross-class eviction=%d want %d", after.LargePoolEntries, before.LargePoolEntries-3)
+	}
+	if gotLargeBytes > largeDecodeScratchPoolMaxBytes {
+		t.Fatalf("large pool bytes=%d exceeded max %d", gotLargeBytes, largeDecodeScratchPoolMaxBytes)
+	}
+	if HotPathStatsCompiledIn && after.LargePoolDropsTotal-before.LargePoolDropsTotal != 4 {
+		t.Fatalf("expected 4 evicted drops on saturated large pool, got %d", after.LargePoolDropsTotal-before.LargePoolDropsTotal)
 	}
 }
 

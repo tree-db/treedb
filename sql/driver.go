@@ -867,6 +867,7 @@ type sqlConn struct {
 	stagedTemplateJSON          map[string]map[string][]byte
 	stagedTemplateJSONReuse     map[string]map[string][]byte
 	stagedTemplateJSONSlab      []byte
+	stagedTemplateJSONChunks    [][]byte
 	stagedTemplateJSONOversized bool
 	savepoints                  []sqlSavepoint
 	txDDLOps                    []txDDLOp
@@ -1256,6 +1257,7 @@ func (c *sqlConn) Close() error {
 	abortErr := c.abortActiveTx()
 	c.stagedTemplateJSONReuse = nil
 	c.stagedTemplateJSONSlab = nil
+	c.stagedTemplateJSONChunks = nil
 	c.stagedTemplateJSONOversized = false
 	c.txManagedByDriver = false
 	c.releaseAllAdvisoryLocks(true)

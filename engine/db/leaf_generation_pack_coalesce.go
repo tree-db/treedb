@@ -197,6 +197,7 @@ func (c *leafRefRewriteCtx) packSparseLeafGroupPages(rawPages [][]byte, usePool 
 		curPooled   bool
 		curBuilder  *node.Builder
 		prevLastKey []byte
+		keyScratch  []byte
 	)
 
 	cleanupOnErr := func() {
@@ -241,10 +242,12 @@ func (c *leafRefRewriteCtx) packSparseLeafGroupPages(rawPages [][]byte, usePool 
 
 	for _, raw := range rawPages {
 		src := node.NewNodeView(raw)
+		src.SetKeyScratch(keyScratch)
 		nEntries := src.Count()
 		for ei := uint16(0); ei < nEntries; ei++ {
 			k, v, ptr, flags, rev, err := src.GetLeafEntryViewWithRevision(ei)
 			if err != nil {
+				keyScratch = src.TakeKeyScratch()
 				cleanupOnErr()
 				return nil, nil, nil, err
 			}
@@ -257,6 +260,7 @@ func (c *leafRefRewriteCtx) packSparseLeafGroupPages(rawPages [][]byte, usePool 
 			err = curBuilder.TryAddLeafEntryWithRevisionReserve(k, v, flags, ptr, rev, 0)
 			if errors.Is(err, node.ErrNodeFull) {
 				if curBuilder.Count() == 0 {
+					keyScratch = src.TakeKeyScratch()
 					cleanupOnErr()
 					return nil, nil, nil, fmt.Errorf("leaf coalesce: single entry exceeds empty leaf page (key_len=%d val_len=%d flags=%d)", len(k), len(v), flags)
 				}
@@ -269,15 +273,18 @@ func (c *leafRefRewriteCtx) packSparseLeafGroupPages(rawPages [][]byte, usePool 
 				}
 				startPage(sep)
 				if err := curBuilder.TryAddLeafEntryWithRevisionReserve(k, v, flags, ptr, rev, 0); err != nil {
+					keyScratch = src.TakeKeyScratch()
 					cleanupOnErr()
 					return nil, nil, nil, fmt.Errorf("leaf coalesce: retry add on fresh leaf failed: %w", err)
 				}
 			} else if err != nil {
+				keyScratch = src.TakeKeyScratch()
 				cleanupOnErr()
 				return nil, nil, nil, err
 			}
 			prevLastKey = append(prevLastKey[:0], k...)
 		}
+		keyScratch = src.TakeKeyScratch()
 	}
 	finishPage()
 	if len(outPages) == 0 {

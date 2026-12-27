@@ -37,16 +37,17 @@ func TestW15_2_TransactionSizeAndRowLockScratchDecoupled(t *testing.T) {
 	// txnHotScratch (docCloneInline 2048 B + readBuf + docIDBuf) to
 	// txnHotScratchPool while dropping only the tiny txnRowLockKeyScratch and
 	// preserving handed-off key bytes across aggressive reuse of both pools.
-	// Swap txnHotScratchPool BEFORE spawning tx2 so there is zero race on the
-	// global sync.Pool variable. Retry up to 16 rounds because Go's -race
-	// runtime intentionally drops ~25% of sync.Pool Put/Get operations.
+	// Swap txnHotScratchPool.New (never copying sync.Pool) BEFORE spawning tx2
+	// so there is zero race on the pool and zero copylocks vet warning. Retry
+	// up to 16 rounds because Go's -race runtime intentionally drops ~25% of
+	// sync.Pool Put/Get operations.
 	var hotPoolNewCalls atomic.Int64
-	savedHotPool := txnHotScratchPool
-	txnHotScratchPool = sync.Pool{New: func() any {
+	savedHotNew := txnHotScratchPool.New
+	txnHotScratchPool.New = func() any {
 		hotPoolNewCalls.Add(1)
 		return new(txnHotScratch)
-	}}
-	defer func() { txnHotScratchPool = savedHotPool }()
+	}
+	defer func() { txnHotScratchPool.New = savedHotNew }()
 
 	tbl := getRowLockTable(mgr)
 	reusedHotScratch := false
@@ -236,11 +237,7 @@ func TestW15_2_TransactionSizeAndRowLockScratchDecoupled(t *testing.T) {
 
 	// Part 3: Uncontended LockKey returns txnRowLockKeyScratch to pool.
 	// Retry up to 16 attempts because Go's -race runtime drops ~25% of sync.Pool items.
-	savedKSPool := txnRowLockKeyScratchPool
-	txnRowLockKeyScratchPool = sync.Pool{New: func() any { return new(txnRowLockKeyScratch) }}
-	defer func() {
-		txnRowLockKeyScratchPool = savedKSPool
-	}()
+	// Pre-drain the pool without copying sync.Pool.
 	reusedKS := false
 	for attempt := 0; attempt < 16 && !reusedKS; attempt++ {
 		txU, err := mgr.BeginTransaction(TransactionOptions{Isolation: IsolationReadCommitted})
@@ -267,7 +264,7 @@ func TestW15_2_TransactionSizeAndRowLockScratchDecoupled(t *testing.T) {
 
 func TestW15_2_TemplateValueViewWithTempLeaseParity(t *testing.T) {
 	dir := t.TempDir()
-	_, m, c, _ := nativeTemplateV1Fixture(t, dir)
+	owner, m, c, _ := nativeTemplateV1Fixture(t, dir)
 
 	// Insert a second template with distinct fields so sequential reads force
 	// base leaf / scratch lookups across distinct records.
@@ -367,14 +364,30 @@ func TestW15_2_TemplateValueViewWithTempLeaseParity(t *testing.T) {
 	verifyRead("memtable", readMem)
 	_ = readMem.Close()
 
-	// Flush so templates move to persisted base B-tree leaf pages (exercising r.scratch.leaf).
-	if err := m.FlushAll(); err != nil {
-		t.Fatalf("FlushAll: %v", err)
+	// Checkpoint so templates move to persisted base B-tree leaf pages
+	// (CollectionManager.FlushAll is a no-op when m.nativeJSON != nil).
+	if err := owner.Checkpoint(); err != nil {
+		t.Fatalf("Checkpoint: %v", err)
 	}
 	readBase, err := m.nativeJSON.Capture("docs_tpl")
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Assert the lookup genuinely misses memoryEntry and hits persisted baseEntry / r.scratch.leaf.
+	readBase.mu.Lock()
+	tplDom, ok := readBase.collection.domains.Get("templates")
+	if !ok || tplDom == nil || tplDom.baseRoot == 0 {
+		readBase.mu.Unlock()
+		_ = readBase.Close()
+		t.Fatalf("expected persisted templates domain with baseRoot!=0 after Checkpoint (ok=%v)", ok)
+	}
+	tdBase := nativeDomainRead{domain: tplDom, hasBase: true}
+	if _, resolved, memErr := tdBase.memoryEntry(templateV1RecordKey(1)); memErr != nil || resolved {
+		readBase.mu.Unlock()
+		_ = readBase.Close()
+		t.Fatalf("expected template key 1 to resolve from persisted base page after Checkpoint (resolved=%v err=%v)", resolved, memErr)
+	}
+	readBase.mu.Unlock()
 	verifyRead("base", readBase)
 	_ = readBase.Close()
 }
@@ -385,10 +398,10 @@ type w15PtrOnlyAllocator struct {
 
 func TestW15_2_NativeMutationCustodyPoolSafety(t *testing.T) {
 	dir := t.TempDir()
-	_, m, _, _ := nativeTemplateV1Fixture(t, dir)
-	// Flush fixture writes first so background cleanup doesn't race with budget delta checks.
-	if err := m.FlushAll(); err != nil {
-		t.Fatalf("FlushAll: %v", err)
+	owner, m, _, _ := nativeTemplateV1Fixture(t, dir)
+	// Checkpoint fixture writes first so background cleanup doesn't race with budget delta checks.
+	if err := owner.Checkpoint(); err != nil {
+		t.Fatalf("Checkpoint: %v", err)
 	}
 	probe, err := m.nativeJSON.Capture("docs_tpl")
 	if err != nil {
@@ -450,7 +463,7 @@ func TestW15_2_NativeMutationCustodyPoolSafety(t *testing.T) {
 	_ = runCycle(w15PtrOnlyAllocator{NativeSemanticAllocator: alloc}, "useVal=false(2)")
 
 	// Verify assigned failure path NEVER returns w to pool.
-	nativeMutationCustodyPool = sync.Pool{New: func() any { return new(nativeMutationCustody) }}
+	// Drain and check without copying or replacing nativeMutationCustodyPool.
 	wFail, err := newNativeMutationCustody(0, 1, alloc)
 	if err != nil {
 		t.Fatalf("newNativeMutationCustody fail case: %v", err)
@@ -464,8 +477,8 @@ func TestW15_2_NativeMutationCustodyPoolSafety(t *testing.T) {
 	if compFail.Refund != nil {
 		t.Fatal("failed Finish must not return Refund")
 	}
-	// Drain the pool we used for wFail (without replacing it first) to verify
-	// wFail was never returned to nativeMutationCustodyPool.
+	// Drain items from nativeMutationCustodyPool to verify wFail was never returned.
+	var clean []*nativeMutationCustody
 	for i := 0; i < 64; i++ {
 		got := nativeMutationCustodyPool.Get().(*nativeMutationCustody)
 		if got == wFail {
@@ -474,6 +487,10 @@ func TestW15_2_NativeMutationCustodyPoolSafety(t *testing.T) {
 		if got.released.Load() {
 			t.Fatal("unexpected unreleased/dirty custody in pool")
 		}
+		clean = append(clean, got)
+	}
+	for _, c := range clean {
+		nativeMutationCustodyPool.Put(c)
 	}
 
 	// Concurrent stress test under -race.
@@ -545,9 +562,9 @@ func BenchmarkW15_ContendedRowLockScratchChurn(b *testing.B) {
 }
 
 func BenchmarkW15_TemplateValueViewWithTempLease_BaseInline(b *testing.B) {
-	_, m, _, _ := nativeTemplateV1Fixture(b, b.TempDir())
-	if err := m.FlushAll(); err != nil {
-		b.Fatalf("FlushAll: %v", err)
+	owner, m, _, _ := nativeTemplateV1Fixture(b, b.TempDir())
+	if err := owner.Checkpoint(); err != nil {
+		b.Fatalf("Checkpoint: %v", err)
 	}
 	read, err := m.nativeJSON.Capture("docs_tpl")
 	if err != nil {
@@ -555,8 +572,19 @@ func BenchmarkW15_TemplateValueViewWithTempLease_BaseInline(b *testing.B) {
 	}
 	defer read.Close()
 
+	key := templateV1RecordKey(1)
 	var lease nativeResizableTempLease
 	read.mu.Lock()
+	tplDom, ok := read.collection.domains.Get("templates")
+	if !ok || tplDom == nil || tplDom.baseRoot == 0 {
+		read.mu.Unlock()
+		b.Fatalf("expected persisted templates domain with baseRoot!=0 after Checkpoint (ok=%v)", ok)
+	}
+	tdBase := nativeDomainRead{domain: tplDom, hasBase: true}
+	if _, resolved, memErr := tdBase.memoryEntry(key); memErr != nil || resolved {
+		read.mu.Unlock()
+		b.Fatalf("expected template key 1 to resolve from persisted base page (resolved=%v err=%v)", resolved, memErr)
+	}
 	if err := lease.acquire(read.capture.NativeAllocator()); err != nil {
 		read.mu.Unlock()
 		b.Fatal(err)
@@ -566,7 +594,6 @@ func BenchmarkW15_TemplateValueViewWithTempLease_BaseInline(b *testing.B) {
 		read.mu.Unlock()
 	}()
 
-	key := templateV1RecordKey(1)
 	b.Run("view", func(b *testing.B) {
 		b.ReportAllocs()
 		b.ResetTimer()

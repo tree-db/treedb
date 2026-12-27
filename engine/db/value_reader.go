@@ -336,7 +336,39 @@ func (r valueReader) ReadUnsafeAppendBatchBounded(ptrs []page.ValuePtr, dst [][]
 	if appender, ok := r.vlogs.(unsafeAppendBatchBoundedReader); ok {
 		return appender.ReadUnsafeAppendBatchBounded(ptrs, dst, maxDecodedBytes)
 	}
-	return r.ReadUnsafeAppendBatchWithWindow(ptrs, dst, nil)
+	if maxDecodedBytes <= 0 {
+		return r.ReadUnsafeAppendBatchWithWindow(ptrs, dst, nil)
+	}
+	if len(ptrs) == 0 {
+		return dst[:0], nil
+	}
+	if cap(dst) < len(ptrs) {
+		dst = make([][]byte, len(ptrs))
+	} else {
+		dst = dst[:len(ptrs)]
+	}
+	decodedBytes := 0
+	for i := range ptrs {
+		if i >= 2 && decodedBytes >= maxDecodedBytes {
+			for j := i; j < len(dst); j++ {
+				dst[j] = nil
+			}
+			return dst[:i], nil
+		}
+		val, err := r.ReadUnsafeAppend(ptrs[i], dst[i][:0])
+		if err != nil {
+			return nil, err
+		}
+		if i >= 2 && decodedBytes+len(val) > maxDecodedBytes {
+			for j := i; j < len(dst); j++ {
+				dst[j] = nil
+			}
+			return dst[:i], nil
+		}
+		dst[i] = val
+		decodedBytes += len(val)
+	}
+	return dst, nil
 }
 
 func (r valueReader) ReadUnsafeAppendBatchWithWindow(ptrs []page.ValuePtr, dst [][]byte, win *valuelog.ReadAheadWindow) ([][]byte, error) {

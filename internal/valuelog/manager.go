@@ -3316,10 +3316,7 @@ func (s *Set) executeParallelPreadTasks(ptrs []page.ValuePtr, dst [][]byte, orde
 	numTasks := len(tasks)
 	verifyCRC := !s.disableReadChecksum
 	taskErrs := make([]error, numTasks)
-	var (
-		slotDone      []bool
-		decodedBudget atomic.Int64
-	)
+	var slotDone []bool
 	if maxDecodedBytes > 0 {
 		slotDone = make([]bool, len(ptrs))
 	}
@@ -3347,7 +3344,6 @@ func (s *Set) executeParallelPreadTasks(ptrs []page.ValuePtr, dst [][]byte, orde
 			dst[origIdx] = val
 			if maxDecodedBytes > 0 {
 				slotDone[origIdx] = true
-				decodedBudget.Add(int64(len(val)))
 			}
 			return nil
 		}
@@ -3369,17 +3365,12 @@ func (s *Set) executeParallelPreadTasks(ptrs []page.ValuePtr, dst [][]byte, orde
 			runDst[j] = dst[idx][:0]
 		}
 		commitRun := func() {
-			var runBytes int64
 			for j := 0; j < runCount; j++ {
 				idx := order[t.orderStart+j]
 				dst[idx] = runDst[j]
 				if maxDecodedBytes > 0 {
 					slotDone[idx] = true
-					runBytes += int64(len(runDst[j]))
 				}
-			}
-			if maxDecodedBytes > 0 {
-				decodedBudget.Add(runBytes)
 			}
 		}
 		if t.unmapped {
@@ -3421,17 +3412,92 @@ func (s *Set) executeParallelPreadTasks(ptrs []page.ValuePtr, dst [][]byte, orde
 	if workers > parallelPreadMaxWorkers {
 		workers = parallelPreadMaxWorkers
 	}
-	var nextTask atomic.Int32
-	runWorker := func() {
-		for {
-			if maxDecodedBytes > 0 && decodedBudget.Load() >= int64(maxDecodedBytes) {
-				return
+	if maxDecodedBytes > 0 {
+		// Dispatch tasks in ascending caller-order prefix (minOrigIdx) so the
+		// decoded-byte budget is spent on the contiguous scan prefix rather
+		// than on higher-index suffix entries when offsets are descending.
+		slices.SortFunc(tasks, func(a, b parallelPreadTask) int {
+			if a.minOrigIdx < b.minOrigIdx {
+				return -1
 			}
+			if a.minOrigIdx > b.minOrigIdx {
+				return 1
+			}
+			return 0
+		})
+	}
+	var (
+		nextTask         atomic.Int32
+		minReservePerJob = int64(maxDecodedBytes / parallelPreadMaxWorkers)
+		budgetMu         sync.Mutex
+		budgetCond       = sync.NewCond(&budgetMu)
+		nextBoundedIdx   int
+		inFlightCount    int
+		inFlightReserved int64
+		completedBytes   int64
+	)
+	if maxDecodedBytes > 0 && minReservePerJob < 1 {
+		minReservePerJob = 1
+	}
+	taskReserveBytes := func(t parallelPreadTask) int64 {
+		var hintSum int64
+		for j := t.orderStart; j < t.orderEnd; j++ {
+			hintSum += int64(page.ValuePtrRecordLength(ptrs[order[j]]))
+		}
+		if hintSum < minReservePerJob {
+			return minReservePerJob
+		}
+		return hintSum
+	}
+	claimTask := func() (int, int64, bool) {
+		if maxDecodedBytes <= 0 {
 			tIdx := int(nextTask.Add(1) - 1)
 			if tIdx >= numTasks {
+				return 0, 0, false
+			}
+			return tIdx, 0, true
+		}
+		budgetMu.Lock()
+		defer budgetMu.Unlock()
+		for {
+			if nextBoundedIdx >= numTasks || completedBytes >= int64(maxDecodedBytes) {
+				return 0, 0, false
+			}
+			t := tasks[nextBoundedIdx]
+			reserved := taskReserveBytes(t)
+			if t.minOrigIdx < 2 || inFlightCount == 0 || completedBytes+inFlightReserved+reserved <= int64(maxDecodedBytes) {
+				tIdx := nextBoundedIdx
+				nextBoundedIdx++
+				inFlightCount++
+				inFlightReserved += reserved
+				return tIdx, reserved, true
+			}
+			budgetCond.Wait()
+		}
+	}
+	runWorker := func() {
+		for {
+			tIdx, reserved, ok := claimTask()
+			if !ok {
 				return
 			}
-			taskErrs[tIdx] = runTask(tasks[tIdx])
+			t := tasks[tIdx]
+			err := runTask(t)
+			taskErrs[tIdx] = err
+			if maxDecodedBytes > 0 {
+				var actual int64
+				if err == nil {
+					for j := t.orderStart; j < t.orderEnd; j++ {
+						actual += int64(len(dst[order[j]]))
+					}
+				}
+				budgetMu.Lock()
+				inFlightCount--
+				inFlightReserved -= reserved
+				completedBytes += actual
+				budgetCond.Broadcast()
+				budgetMu.Unlock()
+			}
 		}
 	}
 
@@ -3522,6 +3588,9 @@ func (s *Set) executeParallelPreadTasks(ptrs []page.ValuePtr, dst [][]byte, orde
 			keptBytes int
 		)
 		for prefixLen < len(ptrs) {
+			if prefixLen >= minPrefix && keptBytes >= maxDecodedBytes {
+				break
+			}
 			if bestErr != nil && prefixLen >= bestErrIdx {
 				return nil, bestErr
 			}
@@ -3646,23 +3715,29 @@ func (s *Set) readUnsafeAppendBatchInOrderWithWindowBounded(ptrs []page.ValuePtr
 		}
 		runEnd := groupedRecordBatchRun(ptrs, i)
 		if runEnd-i > 1 {
+			handled := false
 			if win == nil {
 				if ok, err := f.readUnsafeAppendGroupedRecordBatchSinglePread(ptrs[i:runEnd], verifyCRC, dst[i:runEnd]); err != nil {
 					return nil, err
 				} else if ok {
-					for j := i; j < runEnd; j++ {
-						decodedBytes += len(dst[j])
-					}
-					i = runEnd
-					continue
+					handled = true
 				}
 			}
-			ok, err := f.readUnsafeAppendGroupedRecordBatchWithWindow(ptrs[i:runEnd], verifyCRC, dst[i:runEnd], win)
-			if err != nil {
-				return nil, err
+			if !handled {
+				ok, err := f.readUnsafeAppendGroupedRecordBatchWithWindow(ptrs[i:runEnd], verifyCRC, dst[i:runEnd], win)
+				if err != nil {
+					return nil, err
+				}
+				handled = ok
 			}
-			if ok {
+			if handled {
 				for j := i; j < runEnd; j++ {
+					if maxDecodedBytes > 0 && j >= 2 && (decodedBytes >= maxDecodedBytes || decodedBytes+len(dst[j]) > maxDecodedBytes) {
+						for k := j; k < len(dst); k++ {
+							dst[k] = nil
+						}
+						return dst[:j], nil
+					}
 					decodedBytes += len(dst[j])
 				}
 				i = runEnd
@@ -5730,21 +5805,27 @@ func (m *Manager) ReadUnsafeAppendBatchBounded(ptrs []page.ValuePtr, dst [][]byt
 		}
 		runEnd := groupedRecordBatchRun(ptrs, i)
 		if runEnd-i > 1 {
+			handled := false
 			if ok, err := f.readUnsafeAppendGroupedRecordBatchSinglePread(ptrs[i:runEnd], verifyCRC, dst[i:runEnd]); err != nil {
 				return nil, err
 			} else if ok {
-				for j := i; j < runEnd; j++ {
-					decodedBytes += len(dst[j])
+				handled = true
+			}
+			if !handled {
+				ok, err := f.readUnsafeAppendGroupedRecordBatch(ptrs[i:runEnd], verifyCRC, dst[i:runEnd])
+				if err != nil {
+					return nil, err
 				}
-				i = runEnd
-				continue
+				handled = ok
 			}
-			ok, err := f.readUnsafeAppendGroupedRecordBatch(ptrs[i:runEnd], verifyCRC, dst[i:runEnd])
-			if err != nil {
-				return nil, err
-			}
-			if ok {
+			if handled {
 				for j := i; j < runEnd; j++ {
+					if maxDecodedBytes > 0 && j >= 2 && (decodedBytes >= maxDecodedBytes || decodedBytes+len(dst[j]) > maxDecodedBytes) {
+						for k := j; k < len(dst); k++ {
+							dst[k] = nil
+						}
+						return dst[:j], nil
+					}
 					decodedBytes += len(dst[j])
 				}
 				i = runEnd

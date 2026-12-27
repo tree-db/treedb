@@ -692,3 +692,148 @@ func TestReadUnsafeAppendBatchBounded_CapsDecodedBytesOnCompressedGroupedFrames(
 		}
 	}
 }
+
+func TestReadUnsafeAppendBatchBounded_TruncatesWithinCoalescedGroupedRun(t *testing.T) {
+	dir := t.TempDir()
+	var nextRID uint64 = 1
+
+	// 1 small singleton followed by 1 grouped frame containing 8 x 512 KiB
+	// compressible records (serial path since only 2 distinct frames).
+	f, _, ptrs, vals, clean := createTestUnmappedFile(t, dir, 0, 15, true, func(w *Writer) ([]page.ValuePtr, [][]byte) {
+		var allPtrs []page.ValuePtr
+		var allVals [][]byte
+		small := bytes.Repeat([]byte("z"), 1024)
+		sp, err := w.Append(0, nil, nextRID, small)
+		if err != nil {
+			t.Fatalf("Append: %v", err)
+		}
+		nextRID++
+		allPtrs = append(allPtrs, sp)
+		allVals = append(allVals, small)
+
+		recs := make([]Record, 8)
+		for i := range recs {
+			v := bytes.Repeat([]byte{byte('a' + i)}, 512<<10)
+			recs[i] = Record{RID: nextRID, Value: v}
+			allVals = append(allVals, v)
+			nextRID++
+		}
+		gp, err := w.AppendFrame(0, nil, recs)
+		if err != nil {
+			t.Fatalf("AppendFrame: %v", err)
+		}
+		allPtrs = append(allPtrs, gp...)
+		return allPtrs, allVals
+	})
+	defer clean()
+
+	set := &Set{Files: map[uint32]*File{f.ID: f}}
+	got, err := set.ReadUnsafeAppendBatchBounded(ptrs, nil, 1<<20)
+	if err != nil {
+		t.Fatalf("ReadUnsafeAppendBatchBounded: %v", err)
+	}
+	// Entry 0 (1 KiB) + Entry 1 (512 KiB) = 513 KiB; Entry 2 (512 KiB) would
+	// push total to 1025 KiB > 1 MiB, so it must truncate at 2 entries.
+	if len(got) != 2 {
+		t.Fatalf("got %d entries, want 2 (<= 1 MiB budget)", len(got))
+	}
+	for i := range got {
+		if !bytes.Equal(got[i], vals[i]) {
+			t.Fatalf("slot %d mismatch", i)
+		}
+	}
+}
+
+func TestReadUnsafeAppendBatchBounded_BudgetExhaustedBeforeSpeculativeError(t *testing.T) {
+	dir := t.TempDir()
+	var nextRID uint64 = 1
+
+	// 6 distinct 512 KiB compressed grouped frames; entry 2 fails persistently.
+	// Entries 0 and 1 fill the 1 MiB budget (2 x 512 KiB = 1 MiB), so the
+	// bounded reader must return entries 0..1 without surfacing entry 2's error.
+	f, tr, ptrs, vals, clean := createTestUnmappedFile(t, dir, 0, 16, true, func(w *Writer) ([]page.ValuePtr, [][]byte) {
+		var allPtrs []page.ValuePtr
+		var allVals [][]byte
+		for g := 0; g < 6; g++ {
+			v := bytes.Repeat([]byte{byte('A' + g)}, 512<<10)
+			gp, err := w.AppendFrame(0, nil, []Record{{RID: nextRID, Value: v}})
+			if err != nil {
+				t.Fatalf("AppendFrame %d: %v", g, err)
+			}
+			nextRID++
+			allPtrs = append(allPtrs, gp...)
+			allVals = append(allVals, v)
+		}
+		return allPtrs, allVals
+	})
+	defer clean()
+
+	tr.failAtOffset = map[int64]error{
+		int64(ptrs[2].Offset - valueLogRecordCRCPrefixBytes): errors.New("speculative error at index 2"),
+	}
+
+	set := &Set{Files: map[uint32]*File{f.ID: f}}
+	got, err := set.ReadUnsafeAppendBatchBounded(ptrs, nil, 1<<20)
+	if err != nil {
+		t.Fatalf("expected budgeted prefix [0..1] without speculative index-2 error, got err=%v", err)
+	}
+	if len(got) != 2 {
+		t.Fatalf("got %d entries, want 2", len(got))
+	}
+	for i := range got {
+		if !bytes.Equal(got[i], vals[i]) {
+			t.Fatalf("slot %d mismatch", i)
+		}
+	}
+}
+
+func TestReadUnsafeAppendBatchBounded_PrioritizesCallerPrefixOnDescendingOffsets(t *testing.T) {
+	dir := t.TempDir()
+	var nextRID uint64 = 1
+
+	// 24 distinct 64 KiB compressed frames passed in descending offset order.
+	// With a 1 MiB budget, workers must prioritize caller indices 0..15 and
+	// return a 16-entry contiguous prefix without reading all 24 frames.
+	f, tr, ptrs, vals, clean := createTestUnmappedFile(t, dir, 0, 17, true, func(w *Writer) ([]page.ValuePtr, [][]byte) {
+		var allPtrs []page.ValuePtr
+		var allVals [][]byte
+		for g := 0; g < 24; g++ {
+			v := bytes.Repeat([]byte{byte('a' + (g % 26))}, 64<<10)
+			gp, err := w.AppendFrame(0, nil, []Record{{RID: nextRID, Value: v}})
+			if err != nil {
+				t.Fatalf("AppendFrame %d: %v", g, err)
+			}
+			nextRID++
+			allPtrs = append(allPtrs, gp...)
+			allVals = append(allVals, v)
+		}
+		return allPtrs, allVals
+	})
+	defer clean()
+
+	// Reverse ptrs/vals so caller order is strictly descending file offset.
+	revPtrs := make([]page.ValuePtr, len(ptrs))
+	revVals := make([][]byte, len(vals))
+	for i := range ptrs {
+		revPtrs[i] = ptrs[len(ptrs)-1-i]
+		revVals[i] = vals[len(vals)-1-i]
+	}
+
+	set := &Set{Files: map[uint32]*File{f.ID: f}}
+	got, err := set.ReadUnsafeAppendBatchBounded(revPtrs, nil, 1<<20)
+	if err != nil {
+		t.Fatalf("ReadUnsafeAppendBatchBounded: %v", err)
+	}
+	if len(got) != 16 {
+		t.Fatalf("got %d entries, want 16 (1 MiB / 64 KiB caller prefix)", len(got))
+	}
+	for i := range got {
+		if !bytes.Equal(got[i], revVals[i]) {
+			t.Fatalf("slot %d mismatch", i)
+		}
+	}
+	// Each frame takes <= 2 ReadAt calls; verify we did not read the full 24-frame tail.
+	if reads := tr.readCount.Load(); reads > 40 {
+		t.Fatalf("too many ReadAt calls (%d) on descending-offset bounded batch; expected caller-prefix prioritization", reads)
+	}
+}

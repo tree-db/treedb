@@ -13,6 +13,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/tree-db/compress/zstd"
 	"treedb.dev/engine/batch"
 	"treedb.dev/engine/page"
 	"treedb.dev/internal/adaptive"
@@ -239,6 +240,8 @@ type leafRefRewriteCtx struct {
 	coalesceFrames        []coalesceEncodedFrame
 	coalesceFrameRanges   []leafPackFrameRange
 	coalescePagesBuf      [][]byte
+	coalesceWaveArena     []byte
+	coalesceOrigEntries   []internalRewriteEntry
 	alloc                 interface {
 		Alloc(hint uint64) (uint64, error)
 	}
@@ -1336,9 +1339,118 @@ func (c *leafRefRewriteCtx) readLeafPagesBatch(ptrs []page.LeafLogPtr) ([][]byte
 	return c.leafBatchPages, nil
 }
 
+const (
+	// leafPackMaxZSTDBetterWorkers caps concurrent SpeedBetterCompression ZSTD
+	// leaf-pack workers. Each betterFastEncoderDict retains ~8.5 MiB of hash
+	// tables and history; bounding concurrency prevents 16-core hosts from
+	// pinning >135 MiB of live ZSTD encoder state per pack pass while keeping
+	// multi-core throughput high.
+	leafPackMaxZSTDBetterWorkers = 4
+	// leafPackMaxZSTDWorkers caps concurrent ZSTD leaf-pack workers for
+	// SpeedDefault / SpeedFastest (~1-3 MiB per encoder).
+	leafPackMaxZSTDWorkers = 6
+	// leafPackMaxRetainedWaveArenaBytes bounds per-context wave copy scratch.
+	leafPackMaxRetainedWaveArenaBytes = 4 << 20
+)
+
+func (c *leafRefRewriteCtx) leafPackZSTDConfig() (usesZSTD bool, maxLevel zstd.EncoderLevel) {
+	if c == nil || c.writer == nil {
+		return false, 0
+	}
+	hasDict := c.writer.leafDictID != 0 && len(c.writer.leafDict) > 0
+	checkProfile := func(enabled, allowDict bool, codec valuelog.BlockCodec, level zstd.EncoderLevel) {
+		if !enabled {
+			return
+		}
+		if allowDict && hasDict {
+			usesZSTD = true
+			if dl := rewriteLeafDictEncoderLevelForZSTD(level); dl > maxLevel {
+				maxLevel = dl
+			}
+			return
+		}
+		if codec == valuelog.BlockCodecZSTD || codec == valuelog.BlockCodecZSTDByteSplit4 {
+			usesZSTD = true
+			if level > maxLevel {
+				maxLevel = level
+			}
+		}
+	}
+	if c.hasPerSourceLeafProfiles() {
+		checkProfile(c.defaultLeafProfile.blockCompression, c.defaultLeafProfile.allowDict, c.defaultLeafProfile.codec, zstdEncoderLevelFromPolicy(c.defaultLeafProfile.zstdLevel))
+		for _, prof := range c.sourceLeafProfileByFile {
+			checkProfile(prof.blockCompression, prof.allowDict, prof.codec, zstdEncoderLevelFromPolicy(prof.zstdLevel))
+		}
+		return usesZSTD, maxLevel
+	}
+	leafCodec := c.writer.leafBlockCodec
+	if leafCodec == 0 {
+		leafCodec = c.writer.blockCodec
+	}
+	checkProfile(c.writer.effectiveLeafBlockCompression(), true, leafCodec, c.writer.effectiveLeafBlockZSTDLevel())
+	return usesZSTD, maxLevel
+}
+
+func (c *leafRefRewriteCtx) leafPackParallelMaxWorkers(defaultMax int) int {
+	if defaultMax <= 1 {
+		return defaultMax
+	}
+	usesZSTD, maxLevel := c.leafPackZSTDConfig()
+	if !usesZSTD {
+		return defaultMax
+	}
+	zstdCap := leafPackMaxZSTDWorkers
+	if maxLevel >= zstd.SpeedBetterCompression {
+		zstdCap = leafPackMaxZSTDBetterWorkers
+	}
+	if defaultMax > zstdCap {
+		return zstdCap
+	}
+	return defaultMax
+}
+
+func (c *leafRefRewriteCtx) releaseLeafFramePreparers() {
+	if c == nil {
+		return
+	}
+	for i, fp := range c.leafFramePreparers {
+		if fp != nil {
+			fp.ResetForReuse()
+			c.leafFramePreparers[i] = nil
+		}
+	}
+	c.leafFramePreparers = nil
+}
+
+func (c *leafRefRewriteCtx) releaseLeafPackScratch() {
+	if c == nil {
+		return
+	}
+	c.releaseLeafFramePreparers()
+	for i := range c.leafCoalesceScratches {
+		clear(c.leafCoalesceScratches[i].records)
+		c.leafCoalesceScratches[i] = leafCoalesceWorkerScratch{}
+	}
+	c.leafCoalesceScratches = nil
+	c.coalesceFrames = nil
+	c.coalesceFrameRanges = nil
+	c.coalescePagesBuf = nil
+	c.coalesceWaveArena = nil
+	clear(c.coalesceOrigEntries)
+	c.coalesceOrigEntries = nil
+	c.leafBatchArena = nil
+	c.leafBatchPages = nil
+	c.leafBatchValuePtrs = nil
+	c.leafScratch = nil
+	c.leafReadWindow.Reset()
+	c.leafReadWindowInit = false
+}
+
 func (c *leafRefRewriteCtx) ensureLeafFramePreparers(n int) []*valuelog.FramePreparer {
 	for len(c.leafFramePreparers) < n {
-		c.leafFramePreparers = append(c.leafFramePreparers, c.writer.newLeafFramePreparer())
+		fp := c.writer.newLeafFramePreparer()
+		fp.SetDictCompactEncoder(true)
+		c.leafFramePreparers = append(c.leafFramePreparers, fp)
 	}
 	return c.leafFramePreparers[:n]
 }
@@ -1531,8 +1643,9 @@ func (c *leafRefRewriteCtx) prepackLeafRefsParallel(ptrs []page.LeafLogPtr, k in
 	frameRanges := c.buildLeafPackFrameRanges(ptrs, k)
 	numFrames := len(frameRanges)
 	workers := runtime.GOMAXPROCS(0)
-	if workers > 16 {
-		workers = 16
+	maxWorkers := c.leafPackParallelMaxWorkers(16)
+	if workers > maxWorkers {
+		workers = maxWorkers
 	}
 	if workers > numFrames {
 		workers = numFrames
@@ -1558,7 +1671,7 @@ func (c *leafRefRewriteCtx) prepackLeafRefsParallel(ptrs []page.LeafLogPtr, k in
 	leafDict := c.writer.leafDict
 	preparers := c.ensureLeafFramePreparers(workers)
 
-	windowSize := workers * 4
+	windowSize := workers * 2
 	if windowSize > numFrames {
 		windowSize = numFrames
 	}
@@ -1869,8 +1982,9 @@ func (c *leafRefRewriteCtx) rewriteLeafRefBatch(ptrs []page.LeafLogPtr) ([]page.
 	frameRanges := c.buildLeafPackFrameRanges(ptrs, k)
 	numFrames := len(frameRanges)
 	workers := runtime.GOMAXPROCS(0)
-	if workers > 8 {
-		workers = 8
+	maxWorkers := c.leafPackParallelMaxWorkers(8)
+	if workers > maxWorkers {
+		workers = maxWorkers
 	}
 	if workers > numFrames {
 		workers = numFrames
@@ -4703,6 +4817,7 @@ func (db *DB) rewriteLeafRefsOnline(ctx context.Context, writer *rewriteWriter, 
 		maxCopiedBytes:            maxCopiedBytes,
 		leafFrameK:                leafFrameK,
 	}
+	defer leafCtx.releaseLeafPackScratch()
 	if runStats != nil {
 		if len(runStats.sourceLeafProfileByFile) > 0 {
 			leafCtx.sourceLeafProfileByFile = runStats.sourceLeafProfileByFile
@@ -5062,6 +5177,7 @@ func (db *DB) rewriteLeafRefsOnline(ctx context.Context, writer *rewriteWriter, 
 		byteGuardHeadroom = maxAllowedPhysicalBytes - 1 - (physicalPackedBytes + reservedLatePublishBytes)
 	}
 
+	leafCtx.releaseLeafFramePreparers()
 	// Pack publication is always durable. Copy fsync remains outside writeMu;
 	// Sync=false is retained only for source compatibility with the pre-alpha
 	// API and no longer weakens the root/segment publication contract.

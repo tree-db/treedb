@@ -31,6 +31,7 @@ type FramePreparer struct {
 
 	dictFrameEncodeLevel   zstd.EncoderLevel
 	dictFrameEnableEntropy bool
+	dictCompactEncoder     bool
 	dictCodec              BlockCodec
 	blockCodec             BlockCodec
 	blockZSTDLevel         zstd.EncoderLevel
@@ -72,6 +73,7 @@ func (p *FramePreparer) ResetForReuse() {
 	p.skipRemain = 0
 	p.dictFrameEncodeLevel = zstd.SpeedFastest
 	p.dictFrameEnableEntropy = false
+	p.dictCompactEncoder = false
 	p.dictCodec = BlockCodecNone
 	p.blockCodec = BlockCodecSnappy
 	p.blockZSTDLevel = zstd.SpeedFastest
@@ -84,6 +86,17 @@ func (p *FramePreparer) ResetForReuse() {
 	p.keepEncodeNsPerRawByte = 0
 	p.keepSafetyMargin = DefaultKeepSafetyMargin
 	p.emitLeafValuePtrSummary = false
+}
+
+// SetDictCompactEncoder opts this preparer into the 256 KiB lower-memory ZSTD
+// dictionary encoder profile intended for bounded outer-leaf pack frames
+// (<=128 KiB raw K=32 frames). General value-log writers leave this false to
+// preserve the 1 MiB match window.
+func (p *FramePreparer) SetDictCompactEncoder(enabled bool) {
+	if p == nil {
+		return
+	}
+	p.dictCompactEncoder = enabled
 }
 
 // SetEmitLeafValuePtrSummary enables emitting the uncompressed ValuePtr
@@ -422,11 +435,11 @@ func (p *FramePreparer) PrepareFrameInto(dst []byte, dictID uint64, dict []byte,
 
 		level := normalizeDictFrameEncodeLevel(p.dictFrameEncodeLevel)
 		noEntropy := !p.dictFrameEnableEntropy
-		key := dictCodecKey{dictID: dictID, level: level, noEntropy: noEntropy}
+		key := dictCodecKey{dictID: dictID, level: level, noEntropy: noEntropy, compactWindow: p.dictCompactEncoder}
 
 		codecs := p.codecs
 		if codecs == nil || codecs.key != key {
-			codecs = getDictCodecsWithOpts(dictID, dict, level, noEntropy)
+			codecs = getDictCodecsWithProfile(dictID, dict, level, noEntropy, p.dictCompactEncoder)
 			if codecs != nil {
 				p.codecs = codecs
 			}

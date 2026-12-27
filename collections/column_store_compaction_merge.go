@@ -1823,7 +1823,7 @@ func (d *globalSortTypedPartBuffer) decodeFromPart(part *typedColumnAdapterPart)
 			if !ok {
 				return fmt.Errorf("collections: typed-column adapter missing column %q", col.Definition.Name)
 			}
-			if partCol.Definition.Type != typedcolumn.ColumnTypeFloat32 || partCol.Definition.Encoding != typedcolumn.EncodingRawFloat32 {
+			if partCol.Definition.Type != typedcolumn.ColumnTypeFloat32 || !isTypedColumnNativeFloat32Encoding(partCol.Definition.Encoding) {
 				return fmt.Errorf("collections: typed-column adapter native float32 column %q type=%s encoding=%s", col.Definition.Name, partCol.Definition.Type, partCol.Definition.Encoding)
 			}
 			if cap(c.f32) < rows {
@@ -1855,7 +1855,7 @@ func (d *globalSortTypedPartBuffer) decodeFromPart(part *typedColumnAdapterPart)
 			if !ok {
 				return fmt.Errorf("collections: typed-column adapter missing column %q", col.Definition.Name)
 			}
-			if partCol.Definition.Type != typedcolumn.ColumnTypeFloat64 || partCol.Definition.Encoding != typedcolumn.EncodingRawFloat64 {
+			if partCol.Definition.Type != typedcolumn.ColumnTypeFloat64 || !isTypedColumnNativeFloat64Encoding(partCol.Definition.Encoding) {
 				return fmt.Errorf("collections: typed-column adapter native float64 column %q type=%s encoding=%s", col.Definition.Name, partCol.Definition.Type, partCol.Definition.Encoding)
 			}
 			if cap(c.f64) < rows {

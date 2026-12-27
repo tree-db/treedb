@@ -1768,14 +1768,33 @@ func buildTypedColumnAdapterPartFromPreparedBatch(prepared *typedColumnAdapterPr
 	}
 	if opts.AutoCodec {
 		for i := range columns {
-			if columns[i].Field.ValueType != ColumnStoreValueFloat32Vector || opts.isVectorIndexedField(columns[i].Field) {
+			// Column index i+1 skips the leading primary-id column in partOpts.Columns.
+			if i+1 >= len(partOpts.Columns) || partOpts.Columns[i+1].Name != columns[i].Definition.Name {
 				continue
 			}
-			// Column index i+1 skips the leading primary-id column in partOpts.Columns.
-			if i+1 < len(partOpts.Columns) &&
-				partOpts.Columns[i+1].Name == columns[i].Definition.Name &&
-				partOpts.Columns[i+1].Encoding == typedcolumn.EncodingRawFloat32Vector {
-				partOpts.Columns[i+1].Encoding = 0
+			field := columns[i].Field
+			def := &partOpts.Columns[i+1]
+			switch field.ValueType {
+			case ColumnStoreValueFloat32Vector:
+				if !opts.isVectorIndexedField(field) && def.Encoding == typedcolumn.EncodingRawFloat32Vector {
+					def.Encoding = 0
+				}
+			case ColumnStoreValueInt64:
+				if !field.Nullable && field.FixedWidthEncoding == ColumnFixedWidthEncodingDefault && !opts.Int64EncodingSet && def.Type == typedcolumn.ColumnTypeInt64 {
+					def.Encoding = 0
+				}
+			case ColumnStoreValueFloat32:
+				if !field.Nullable && field.FixedWidthEncoding == ColumnFixedWidthEncodingLittleEndian && def.Type == typedcolumn.ColumnTypeFloat32 {
+					def.Encoding = 0
+				}
+			case ColumnStoreValueDouble:
+				if !field.Nullable && field.FixedWidthEncoding == ColumnFixedWidthEncodingLittleEndian && def.Type == typedcolumn.ColumnTypeFloat64 {
+					def.Encoding = 0
+				}
+			case ColumnStoreValueString:
+				if !field.Nullable && def.Type == typedcolumn.ColumnTypeLowCardinalityCode && def.Encoding == typedcolumn.EncodingLowCardinalityUint32 {
+					def.Encoding = 0
+				}
 			}
 		}
 	}
@@ -2223,7 +2242,7 @@ func typedColumnAdapterRequiresExactStoredEncoding(field TypedStorageField) bool
 	case ColumnStoreValueInt64:
 		return field.FixedWidthEncoding != ColumnFixedWidthEncodingDefault
 	case ColumnStoreValueString:
-		return !field.Dictionary
+		return false
 	case ColumnStoreValueFloat32Vector:
 		return false
 	case ColumnStoreValueInt32, ColumnStoreValueUint32, ColumnStoreValueUint64:
@@ -7801,12 +7820,20 @@ func typedColumnAdapterExtendGranuleCoverage(coveredStart, coveredEnd, first, la
 	return first, last
 }
 
+func isTypedColumnNativeFloat32Encoding(enc typedcolumn.Encoding) bool {
+	return enc == typedcolumn.EncodingRawFloat32 || enc == typedcolumn.EncodingPCO
+}
+
+func isTypedColumnNativeFloat64Encoding(enc typedcolumn.Encoding) bool {
+	return enc == typedcolumn.EncodingRawFloat64 || enc == typedcolumn.EncodingPCO
+}
+
 func (p *typedColumnAdapterPart) scanNativeFloat32ColumnValues(column typedColumnAdapterColumn) ([]columnDeclaredValue, error) {
 	partColumn, ok := p.Part.Columns[column.Definition.Name]
 	if !ok {
 		return nil, fmt.Errorf("collections: typed-column adapter missing column %q", column.Definition.Name)
 	}
-	if partColumn.Definition.Type != typedcolumn.ColumnTypeFloat32 || partColumn.Definition.Encoding != typedcolumn.EncodingRawFloat32 {
+	if partColumn.Definition.Type != typedcolumn.ColumnTypeFloat32 || !isTypedColumnNativeFloat32Encoding(partColumn.Definition.Encoding) {
 		return nil, fmt.Errorf("collections: typed-column adapter native float32 column %q type=%s encoding=%s", column.Definition.Name, partColumn.Definition.Type, partColumn.Definition.Encoding)
 	}
 	out := make([]columnDeclaredValue, p.Part.Descriptor.RowCount)
@@ -7837,7 +7864,7 @@ func (p *typedColumnAdapterPart) scanNativeFloat64ColumnValues(column typedColum
 	if !ok {
 		return nil, fmt.Errorf("collections: typed-column adapter missing column %q", column.Definition.Name)
 	}
-	if partColumn.Definition.Type != typedcolumn.ColumnTypeFloat64 || partColumn.Definition.Encoding != typedcolumn.EncodingRawFloat64 {
+	if partColumn.Definition.Type != typedcolumn.ColumnTypeFloat64 || !isTypedColumnNativeFloat64Encoding(partColumn.Definition.Encoding) {
 		return nil, fmt.Errorf("collections: typed-column adapter native float64 column %q type=%s encoding=%s", column.Definition.Name, partColumn.Definition.Type, partColumn.Definition.Encoding)
 	}
 	out := make([]columnDeclaredValue, p.Part.Descriptor.RowCount)
@@ -8293,8 +8320,8 @@ func encodeTypedColumnAdapterValueValidated(column typedColumnAdapterColumn, val
 }
 
 func encodeTypedColumnAdapterNativeFloat32Value(column typedColumnAdapterColumn, value columnDeclaredValue) (float32, error) {
-	if column.Field.ValueType != ColumnStoreValueFloat32 || column.Definition.Type != typedcolumn.ColumnTypeFloat32 || column.Definition.Encoding != typedcolumn.EncodingRawFloat32 {
-		return 0, fmt.Errorf("%w: %s is not native raw float32", errTypedColumnAdapterUnsupportedType, column.Field.ValueType)
+	if column.Field.ValueType != ColumnStoreValueFloat32 || column.Definition.Type != typedcolumn.ColumnTypeFloat32 || !isTypedColumnNativeFloat32Encoding(column.Definition.Encoding) {
+		return 0, fmt.Errorf("%w: %s is not native float32", errTypedColumnAdapterUnsupportedType, column.Field.ValueType)
 	}
 	if err := validateTypedColumnAdapterDeclaredValue(column, value); err != nil {
 		return 0, err
@@ -8303,8 +8330,8 @@ func encodeTypedColumnAdapterNativeFloat32Value(column typedColumnAdapterColumn,
 }
 
 func encodeTypedColumnAdapterNativeFloat64Value(column typedColumnAdapterColumn, value columnDeclaredValue) (float64, error) {
-	if column.Field.ValueType != ColumnStoreValueDouble || column.Definition.Type != typedcolumn.ColumnTypeFloat64 || column.Definition.Encoding != typedcolumn.EncodingRawFloat64 {
-		return 0, fmt.Errorf("%w: %s is not native raw float64", errTypedColumnAdapterUnsupportedType, column.Field.ValueType)
+	if column.Field.ValueType != ColumnStoreValueDouble || column.Definition.Type != typedcolumn.ColumnTypeFloat64 || !isTypedColumnNativeFloat64Encoding(column.Definition.Encoding) {
+		return 0, fmt.Errorf("%w: %s is not native float64", errTypedColumnAdapterUnsupportedType, column.Field.ValueType)
 	}
 	if err := validateTypedColumnAdapterDeclaredValue(column, value); err != nil {
 		return 0, err
@@ -12768,7 +12795,7 @@ func typedColumnAdapterDecodeProjectedBatchWithMaskOptionsAndSkip(
 					batch.Columns[i] = dst
 					continue
 				}
-				if col.Definition.Type == typedcolumn.ColumnTypeFloat64 && col.Definition.Encoding == typedcolumn.EncodingRawFloat64 {
+				if col.Definition.Type == typedcolumn.ColumnTypeFloat64 && isTypedColumnNativeFloat64Encoding(col.Definition.Encoding) {
 					partCol, ok := part.Part.Columns[col.Definition.Name]
 					if !ok {
 						return 0, false, fmt.Errorf("collections: typed-column adapter missing column %q", col.Definition.Name)
@@ -12820,7 +12847,7 @@ func typedColumnAdapterDecodeProjectedBatchWithMaskOptionsAndSkip(
 					batch.Columns[i] = dst
 					continue
 				}
-				if col.Definition.Type == typedcolumn.ColumnTypeFloat32 && col.Definition.Encoding == typedcolumn.EncodingRawFloat32 {
+				if col.Definition.Type == typedcolumn.ColumnTypeFloat32 && isTypedColumnNativeFloat32Encoding(col.Definition.Encoding) {
 					partCol, ok := part.Part.Columns[col.Definition.Name]
 					if !ok {
 						return 0, false, fmt.Errorf("collections: typed-column adapter missing column %q", col.Definition.Name)
@@ -13416,10 +13443,10 @@ func typedColumnAdapterCanPruneBlocksForProjectedScanWithSkip(
 					supported = true
 				case ColumnStoreValueDouble:
 					supported = col.Definition.Type == typedcolumn.ColumnTypeInt64 ||
-						(allowNullableCached && col.Definition.Type == typedcolumn.ColumnTypeFloat64 && col.Definition.Encoding == typedcolumn.EncodingRawFloat64)
+						(allowNullableCached && col.Definition.Type == typedcolumn.ColumnTypeFloat64 && isTypedColumnNativeFloat64Encoding(col.Definition.Encoding))
 				case ColumnStoreValueFloat32:
 					supported = col.Definition.Type == typedcolumn.ColumnTypeInt64 ||
-						(allowNullableCached && col.Definition.Type == typedcolumn.ColumnTypeFloat32 && col.Definition.Encoding == typedcolumn.EncodingRawFloat32)
+						(allowNullableCached && col.Definition.Type == typedcolumn.ColumnTypeFloat32 && isTypedColumnNativeFloat32Encoding(col.Definition.Encoding))
 				case ColumnStoreValueString:
 					supported = field.Dictionary && isTypedColumnLowCardinalityCodeEncoding(col.Definition.Encoding)
 				}
@@ -13525,7 +13552,7 @@ func typedColumnAdapterDecodeGranuleMiss(
 					owned[j] = math.Float64frombits(uint64(v))
 				}
 				entry = newColumnBlockCachedFloat64Granule(owned, nil, nil)
-			} else if col.Definition.Type == typedcolumn.ColumnTypeFloat64 && col.Definition.Encoding == typedcolumn.EncodingRawFloat64 {
+			} else if col.Definition.Type == typedcolumn.ColumnTypeFloat64 && isTypedColumnNativeFloat64Encoding(col.Definition.Encoding) {
 				owned := make([]float64, 0, block.Descriptor.RowCount)
 				vals, err := scratch.reader.DecodeFloat64Into(owned, granule)
 				if err != nil {
@@ -13555,7 +13582,7 @@ func typedColumnAdapterDecodeGranuleMiss(
 					owned[j] = float64(math.Float32frombits(uint32(v)))
 				}
 				entry = newColumnBlockCachedFloat64Granule(owned, nil, nil)
-			} else if col.Definition.Type == typedcolumn.ColumnTypeFloat32 && col.Definition.Encoding == typedcolumn.EncodingRawFloat32 {
+			} else if col.Definition.Type == typedcolumn.ColumnTypeFloat32 && isTypedColumnNativeFloat32Encoding(col.Definition.Encoding) {
 				vals, err := scratch.reader.DecodeFloat32Into(scratch.f32Scratch[:0], granule)
 				if err != nil {
 					return nil, fmt.Errorf("collections: typed-column adapter native float32 column %q block %d: %w", colName, blockIdx, err)
@@ -13797,7 +13824,7 @@ func typedColumnAdapterDecodePartColMiss(
 		case ColumnStoreValueDouble:
 			owned := make([]float64, rowCount)
 			isIntBits := col.Definition.Type == typedcolumn.ColumnTypeInt64
-			isRawF64 := col.Definition.Type == typedcolumn.ColumnTypeFloat64 && col.Definition.Encoding == typedcolumn.EncodingRawFloat64
+			isRawF64 := col.Definition.Type == typedcolumn.ColumnTypeFloat64 && isTypedColumnNativeFloat64Encoding(col.Definition.Encoding)
 			if !isIntBits && !isRawF64 {
 				return nil, nil
 			}
@@ -13849,7 +13876,7 @@ func typedColumnAdapterDecodePartColMiss(
 		case ColumnStoreValueFloat32:
 			owned := make([]float64, rowCount)
 			isIntBits := col.Definition.Type == typedcolumn.ColumnTypeInt64
-			isRawF32 := col.Definition.Type == typedcolumn.ColumnTypeFloat32 && col.Definition.Encoding == typedcolumn.EncodingRawFloat32
+			isRawF32 := col.Definition.Type == typedcolumn.ColumnTypeFloat32 && isTypedColumnNativeFloat32Encoding(col.Definition.Encoding)
 			if !isIntBits && !isRawF32 {
 				return nil, nil
 			}
@@ -14150,10 +14177,10 @@ func typedColumnAdapterCanCacheColumnGranules(
 			return true
 		case ColumnStoreValueDouble:
 			return col.Definition.Type == typedcolumn.ColumnTypeInt64 ||
-				(col.Definition.Type == typedcolumn.ColumnTypeFloat64 && col.Definition.Encoding == typedcolumn.EncodingRawFloat64)
+				(col.Definition.Type == typedcolumn.ColumnTypeFloat64 && isTypedColumnNativeFloat64Encoding(col.Definition.Encoding))
 		case ColumnStoreValueFloat32:
 			return col.Definition.Type == typedcolumn.ColumnTypeInt64 ||
-				(col.Definition.Type == typedcolumn.ColumnTypeFloat32 && col.Definition.Encoding == typedcolumn.EncodingRawFloat32)
+				(col.Definition.Type == typedcolumn.ColumnTypeFloat32 && isTypedColumnNativeFloat32Encoding(col.Definition.Encoding))
 		case ColumnStoreValueString:
 			return field.Dictionary && isTypedColumnLowCardinalityCodeEncoding(col.Definition.Encoding)
 		}

@@ -3271,6 +3271,42 @@ func (tx *Transaction) NewStoredDocumentJSONMaterializer(col *Collection) (*Stor
 	return tx.acquireBorrowedMaterializer(col, false)
 }
 
+// PooledBorrowedMaterializer wraps a single-owner pooled materializer
+// acquired via Transaction.NewPooledBorrowedMaterializer. Callers MUST
+// call Release exactly once and MUST NOT access Mat (including Close or
+// IsClosed) afterward. Calling Mat.Close directly instead of Release bypasses
+// pool reference release.
+type PooledBorrowedMaterializer struct {
+	Mat *StoredDocumentJSONMaterializer
+}
+
+// NewPooledBorrowedMaterializer acquires a single-owner borrowed materializer
+// from borrowedMaterializerPool when tx holds an active TemplateV1 native
+// capture, and otherwise falls back to an unpooled
+// col.NewStoredDocumentJSONMaterializer(). Callers MUST release the returned
+// wrapper via Release() exactly once and MUST NOT call Mat.Close() directly or
+// access Mat (including Close or IsClosed) after Release() returns.
+func (tx *Transaction) NewPooledBorrowedMaterializer(col *Collection) (PooledBorrowedMaterializer, error) {
+	mat, err := tx.newBorrowedMaterializerPooled(col)
+	if err != nil {
+		return PooledBorrowedMaterializer{}, err
+	}
+	return PooledBorrowedMaterializer{Mat: mat}, nil
+}
+
+// Release closes resources held by Mat and releases the caller's pool reference
+// when Mat is pooled. Release is idempotent and clears Mat to nil; callers MUST
+// NOT retain or access the previous Mat pointer (including Close or IsClosed)
+// after Release returns.
+func (p *PooledBorrowedMaterializer) Release() error {
+	if p == nil || p.Mat == nil {
+		return nil
+	}
+	m := p.Mat
+	p.Mat = nil
+	return m.releasePooled()
+}
+
 // newBorrowedMaterializerPooled acquires a borrowed TemplateV1 materializer
 // from borrowedMaterializerPool for strictly internal single-owner callers.
 // Callers MUST release the returned materializer via releasePooled() exactly
@@ -3527,7 +3563,7 @@ func (m *CollectionManager) BeginTransaction(opts ...TransactionOptions) (*Trans
 			return nil, backenddb.ErrClosed
 		}
 		var err error
-		nativeCapture, err = m.nativeJSON.db.CaptureNativeSemanticState()
+		nativeCapture, err = m.nativeJSON.db.CapturePooledNativeSemanticState()
 		cs.nativeSeqFence.RUnlock()
 		if err != nil {
 			rollbackBegin()
@@ -3665,7 +3701,7 @@ func (tx *Transaction) refreshSnapshotLocked() error {
 			cs.nativeSeqFence.RUnlock()
 		} else {
 			var err error
-			newNativeCapture, err = m.nativeJSON.db.CaptureNativeSemanticState()
+			newNativeCapture, err = m.nativeJSON.db.CapturePooledNativeSemanticState()
 			cs.nativeSeqFence.RUnlock()
 			if err != nil {
 				m.txnCommitMu.RUnlock()
@@ -3708,7 +3744,7 @@ func (tx *Transaction) refreshSnapshotLocked() error {
 			inPlaceRefresher.AbortRefreshNativeCut()
 			tx.setBorrowedMaterializerCaptureLocked(tx.nativeCapture)
 		} else if newNativeCapture != nil {
-			_ = newNativeCapture.Close()
+			_ = backenddb.ReleaseNativeSemanticCapture(newNativeCapture)
 		}
 		if newSnap != nil {
 			_ = newSnap.Close()
@@ -3831,7 +3867,7 @@ func (tx *Transaction) refreshSnapshotLocked() error {
 	} else {
 		closeErr = errors.Join(closeErr, tx.closeBorrowedMaterializersAndDetachLocked(false))
 		if tx.nativeCapture != nil {
-			closeErr = errors.Join(closeErr, tx.nativeCapture.Close())
+			closeErr = errors.Join(closeErr, backenddb.ReleaseNativeSemanticCapture(tx.nativeCapture))
 		}
 		tx.nativeCapture = newNativeCapture
 		tx.setBorrowedMaterializerCaptureLocked(newNativeCapture)
@@ -6772,8 +6808,10 @@ func (tx *Transaction) restoreRowLockBatchLocked(collectionName string, entries 
 		}
 		tbl.restoreMode(tx, lookupKey, e.PrevMode)
 		tx.ensureRowLocksMapLocked(4)
-		if _, alreadyLocked := tx.rowLocks[lookupKey]; alreadyLocked {
-			tx.setRowLockLocked(lookupKey, e.PrevMode)
+		if curMode, alreadyLocked := tx.rowLocks[lookupKey]; alreadyLocked {
+			if curMode != e.PrevMode {
+				tx.setRowLockLocked(txnKeyID{collection: collectionName, docID: string(e.ID)}, e.PrevMode)
+			}
 		} else {
 			ownedKey := txnKeyID{collection: collectionName, docID: string(e.ID)}
 			tx.incRowLockCountLocked(collectionName)
@@ -8108,7 +8146,7 @@ func (tx *Transaction) closeLockedWithCleanups(commitMuHeld bool, cleanups []fun
 	}
 	closeErr = errors.Join(closeErr, tx.closeBorrowedMaterializersAndDetachLocked(true))
 	if tx.nativeCapture != nil {
-		closeErr = errors.Join(closeErr, tx.nativeCapture.Close())
+		closeErr = errors.Join(closeErr, backenddb.ReleaseNativeSemanticCapture(tx.nativeCapture))
 		tx.nativeCapture = nil
 	}
 	if tx.snap != nil {

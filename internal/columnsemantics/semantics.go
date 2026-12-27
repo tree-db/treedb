@@ -321,7 +321,7 @@ func validatePhysicalEncoding(physical typedcolumn.ColumnType, encoding typedcol
 	switch physical {
 	case typedcolumn.ColumnTypeInt64:
 		switch encoding {
-		case typedcolumn.EncodingRawInt64, typedcolumn.EncodingDeltaVarint, typedcolumn.EncodingDoubleDeltaVarint, typedcolumn.EncodingDeltaBitpack, typedcolumn.EncodingPCO, typedcolumn.EncodingNullableInt64:
+		case typedcolumn.EncodingRawInt64, typedcolumn.EncodingDeltaVarint, typedcolumn.EncodingDoubleDeltaVarint, typedcolumn.EncodingDeltaBitpack, typedcolumn.EncodingInt64RLE, typedcolumn.EncodingPCO, typedcolumn.EncodingNullableInt64:
 			return ReasonSupported, true
 		}
 	case typedcolumn.ColumnTypeLowCardinalityCode:

@@ -3369,18 +3369,17 @@ func (s *Set) executeParallelPreadTasks(ptrs []page.ValuePtr, dst [][]byte, orde
 	runWorker()
 	wg.Wait()
 
-	var (
-		firstErr    error
-		firstErrIdx = math.MaxInt
-	)
-	for i, err := range taskErrs {
-		if err != nil && tasks[i].minOrigIdx < firstErrIdx {
-			firstErrIdx = tasks[i].minOrigIdx
-			firstErr = err
+	for _, err := range taskErrs {
+		if err != nil {
+			// Preserve exact caller-order first-error semantics: a coalesced
+			// grouped task may fail on a higher original index (e.g. index 4)
+			// than an independent failing task at index 1. Retry serially in
+			// caller order so the lowest-index failing pointer wins.
+			for i := range dst {
+				dst[i] = dst[i][:0]
+			}
+			return s.readUnsafeAppendBatchInOrderWithWindow(ptrs, dst, nil)
 		}
-	}
-	if firstErr != nil {
-		return nil, firstErr
 	}
 	return dst, nil
 }

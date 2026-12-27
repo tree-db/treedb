@@ -266,6 +266,59 @@ func TestReadUnsafeAppendBatchParallelPread_LowestIndexErrorWins(t *testing.T) {
 	}
 }
 
+func TestReadUnsafeAppendBatchParallelPread_CoalescedGroupedErrorPreservesCallerOrder(t *testing.T) {
+	dir := t.TempDir()
+	var nextRID uint64 = 1
+
+	f, tr, ptrs, _, clean := createTestUnmappedFile(t, dir, 0, 9, true, func(w *Writer) ([]page.ValuePtr, [][]byte) {
+		var allPtrs []page.ValuePtr
+		var allVals [][]byte
+		recs := make([]Record, 2)
+		for i := range recs {
+			v := bytes.Repeat([]byte{byte('g' + i)}, 1024)
+			recs[i] = Record{RID: nextRID, Value: v}
+			nextRID++
+			allVals = append(allVals, v)
+		}
+		gp, err := w.AppendFrame(0, nil, recs)
+		if err != nil {
+			t.Fatalf("AppendFrame: %v", err)
+		}
+		allPtrs = append(allPtrs, gp...)
+		for i := 0; i < 4; i++ {
+			v := bytes.Repeat([]byte{byte('s' + i)}, 1024)
+			p, err := w.Append(0, nil, nextRID, v)
+			if err != nil {
+				t.Fatalf("Append: %v", err)
+			}
+			nextRID++
+			allPtrs = append(allPtrs, p)
+			allVals = append(allVals, v)
+		}
+		return allPtrs, allVals
+	})
+	defer clean()
+
+	// Index 0 is a valid grouped pointer; index 4 points to the SAME grouped
+	// record with an invalid sub-index (triggers ErrCorrupt when coalesced with
+	// index 0). Index 1 is an independent singleton that fails with errIdx1.
+	// Caller order must return errIdx1 (index 1), not ErrCorrupt (index 4).
+	badGrouped := ptrs[0]
+	badGrouped.Length = page.ValuePtrMarkGrouped(page.ValuePtrRecordLength(ptrs[0]), 9)
+	batch := []page.ValuePtr{ptrs[0], ptrs[2], ptrs[3], ptrs[4], badGrouped, ptrs[5]}
+
+	errIdx1 := errors.New("independent read failure at caller index 1")
+	tr.failAtOffset = map[int64]error{
+		int64(ptrs[2].Offset - valueLogRecordCRCPrefixBytes): errIdx1,
+	}
+
+	set := &Set{Files: map[uint32]*File{f.ID: f}}
+	_, err := set.ReadUnsafeAppendBatchWithWindow(batch, nil, nil)
+	if !errors.Is(err, errIdx1) {
+		t.Fatalf("got error %v want caller-order index 1 error %v", err, errIdx1)
+	}
+}
+
 func TestReadUnsafeAppendBatchParallelPread_AliasedDstFallsBackSafely(t *testing.T) {
 	dir := t.TempDir()
 	var nextRID uint64 = 1

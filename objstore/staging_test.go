@@ -622,6 +622,56 @@ func TestStageSnapshot_RejectsRemoteBackedSource(t *testing.T) {
 	} else if !strings.Contains(err.Error(), "RestoreSnapshot") {
 		t.Fatalf("expected error directing caller to RestoreSnapshot, got %v", err)
 	}
+
+	// Corrupt/malformed validity marker must fail closed instead of assuming local.
+	if err := os.WriteFile(filepath.Join(dir, validityMarkerFileName), []byte("{corrupt-json"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if staged, cleanup, err := StageSnapshotDir(ctx, dir, StageDirOptions{PrivateClosed: true}); err == nil {
+		cleanup()
+		t.Fatalf("expected corrupt validity marker to be rejected, got dir=%q", staged)
+	} else if !strings.Contains(err.Error(), "validity marker") {
+		t.Fatalf("expected validity marker error, got %v", err)
+	}
+}
+
+func TestStageSnapshot_CleanupPreservesReplacedDecoyDir(t *testing.T) {
+	ctx := context.Background()
+	dbDir := filepath.Join(t.TempDir(), "db")
+	d := openStagingTestDB(t, dbDir)
+	defer func() { _ = d.Close() }()
+
+	stagingRoot := filepath.Join(t.TempDir(), "stage-root")
+	staged, cleanup, err := StageSnapshotDir(ctx, dbDir, StageDirOptions{
+		StagingRoot: stagingRoot,
+		Checkpoint:  func(context.Context) error { return d.Checkpoint() },
+	})
+	if err != nil {
+		t.Fatalf("StageSnapshotDir: %v", err)
+	}
+	movedOriginal := staged + ".orig"
+	if err := os.Rename(staged, movedOriginal); err != nil {
+		cleanup()
+		t.Fatal(err)
+	}
+	defer func() { _ = os.RemoveAll(movedOriginal) }()
+
+	decoyFile := filepath.Join(staged, "keep-decoy.txt")
+	if err := os.MkdirAll(staged, 0o700); err != nil {
+		cleanup()
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(decoyFile, []byte("precious"), 0o600); err != nil {
+		cleanup()
+		t.Fatal(err)
+	}
+
+	// cleanup() must NOT delete the replacement decoy directory.
+	cleanup()
+	got, err := os.ReadFile(decoyFile)
+	if err != nil || string(got) != "precious" {
+		t.Fatalf("decoy file disturbed by cleanup: got=(%q, %v), want (\"precious\", nil)", got, err)
+	}
 }
 
 func TestStageSnapshot_SharedBudgetAcrossLiveRetries(t *testing.T) {
@@ -759,10 +809,15 @@ func TestStageSnapshot_RejectsStagingInsideDBDir(t *testing.T) {
 		t.Fatalf("expected error for symlinked nested stagingRoot, got dir=%q", dir)
 	}
 
-	// Empty StagingRoot with TMPDIR pointing inside dbDir must also be rejected
+	// Empty StagingRoot with OS temp dir pointing inside dbDir must also be rejected
 	// without calling Checkpoint or creating any directory inside dbDir.
 	tmpInDB := filepath.Join(dbDir, "tmp")
 	t.Setenv("TMPDIR", tmpInDB)
+	t.Setenv("TMP", tmpInDB)
+	t.Setenv("TEMP", tmpInDB)
+	if filepath.Clean(os.TempDir()) != filepath.Clean(tmpInDB) {
+		t.Fatalf("os.TempDir() = %q, want %q", os.TempDir(), tmpInDB)
+	}
 	tmpCheckpointCalled := false
 	if dir, cleanup, err := StageSnapshotDir(ctx, dbDir, StageDirOptions{
 		Checkpoint: func(context.Context) error {

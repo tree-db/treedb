@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -14,6 +15,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"time"
 
 	"treedb.dev/engine/db"
 	"treedb.dev/internal/collectionwal"
@@ -158,15 +160,17 @@ func SweepStaleSnapshotStageDirs(stagingRoot string) (int, error) {
 			release()
 			continue
 		}
-		if err := removeStageDirContentsThenDir(p); err != nil {
-			release()
-			errs = append(errs, fmt.Errorf("objstore: remove stale stage dir %q: %w", p, err))
-			continue
-		}
+		removedDir, rmErr := removeStageDirContentsThenDir(p, preInfo)
 		// Release/close the LOCK fd only after payload, LOCK, and dir removal
 		// finish so no concurrent sweeper can grab the directory mid-removal.
 		release()
-		removed++
+		if rmErr != nil {
+			errs = append(errs, fmt.Errorf("objstore: remove stale stage dir %q: %w", p, rmErr))
+			continue
+		}
+		if removedDir {
+			removed++
+		}
 	}
 	return removed, errors.Join(errs...)
 }
@@ -219,19 +223,18 @@ func hasDistinctWindowsVolumes(baseVol, targetVol string) bool {
 func isSameOrWithinDir(baseDir, targetDir string) (bool, error) {
 	baseClean := filepath.Clean(baseDir)
 	targetClean := filepath.Clean(targetDir)
-	if hasDistinctWindowsVolumes(filepath.VolumeName(baseClean), filepath.VolumeName(targetClean)) {
-		return false, nil
+	if !hasDistinctWindowsVolumes(filepath.VolumeName(baseClean), filepath.VolumeName(targetClean)) {
+		rel, err := filepath.Rel(baseClean, targetClean)
+		if err != nil {
+			return false, err
+		}
+		if rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))) {
+			return true, nil
+		}
 	}
-	rel, err := filepath.Rel(baseClean, targetClean)
-	if err != nil {
-		return false, err
-	}
-	if rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))) {
-		return true, nil
-	}
-	// Also compare directory identities across existing ancestors so
-	// case-insensitive filesystem aliases (e.g. /data/Store vs
-	// /data/store/staging) are rejected even when lexical paths differ.
+	// Always compare directory identities across existing ancestors so
+	// case-insensitive aliases (e.g. /data/Store vs /data/store/staging) and
+	// Windows SUBST drive aliases are rejected even when lexical paths differ.
 	baseInfo, err := os.Stat(baseClean)
 	if err != nil {
 		return false, nil
@@ -266,9 +269,27 @@ func checkNoUnfinishedIndexSwap(dir string) error {
 	return nil
 }
 
+func readValidityMarkerStrict(dir string) (*localValidityMarker, error) {
+	raw, err := os.ReadFile(filepath.Join(dir, validityMarkerFileName))
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("objstore: read validity marker in %q: %w", dir, err)
+	}
+	var marker localValidityMarker
+	if err := json.Unmarshal(raw, &marker); err != nil {
+		return nil, fmt.Errorf("objstore: decode validity marker in %q: %w", dir, err)
+	}
+	return &marker, nil
+}
+
 func checkLocalMaterializedSnapshot(dir string) error {
-	marker, ok := readValidityMarker(dir)
-	if !ok {
+	marker, err := readValidityMarkerStrict(dir)
+	if err != nil {
+		return err
+	}
+	if marker == nil {
 		return nil
 	}
 	if marker.Hybrid || len(marker.RemoteSegments) > 0 || len(marker.RemoteColumnAssets) > 0 {
@@ -325,12 +346,30 @@ func isMissingLockErr(err error) bool {
 	return errors.As(err, &pe) && errors.Is(pe.Err, os.ErrNotExist) && filepath.Base(pe.Path) == snapshotStageLockFileName
 }
 
-func isMissingCanonicalIndexDuringSwap(dir string, err error) bool {
+func isMissingCanonicalIndexErr(err error) bool {
 	var pe *fs.PathError
-	if !errors.As(err, &pe) || !errors.Is(pe.Err, os.ErrNotExist) || filepath.Base(pe.Path) != "index.db" {
+	return errors.As(err, &pe) && errors.Is(pe.Err, os.ErrNotExist) && filepath.Base(pe.Path) == "index.db"
+}
+
+func isMissingCanonicalIndexDuringSwap(dir string, err error) bool {
+	if !isMissingCanonicalIndexErr(err) {
 		return false
 	}
 	return errors.Is(checkNoUnfinishedIndexSwap(dir), errUnfinishedIndexSwap)
+}
+
+func waitRetryBackoff(ctx context.Context, d time.Duration) error {
+	if d <= 0 {
+		return ctx.Err()
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
 }
 
 // StageSnapshotDir optionally checkpoints dbDir and materializes an isolated
@@ -430,10 +469,15 @@ func StageSnapshotDir(ctx context.Context, dbDir string, opts StageDirOptions) (
 		_ = os.RemoveAll(stageDir)
 		return "", nil, fmt.Errorf("objstore: lock snapshot stage dir %q: %w", stageDir, lockErr)
 	}
+	stageDirInfo, statErr := os.Lstat(stageDir)
+	if statErr != nil {
+		unlockStage()
+		return "", nil, fmt.Errorf("objstore: stat snapshot stage dir %q: %w", stageDir, statErr)
+	}
 	var cleanupOnce sync.Once
 	cleanup = func() {
 		cleanupOnce.Do(func() {
-			_ = removeStageDirContentsThenDir(stageDir)
+			_, _ = removeStageDirContentsThenDir(stageDir, stageDirInfo)
 			unlockStage()
 		})
 	}
@@ -446,16 +490,37 @@ func StageSnapshotDir(ctx context.Context, dbDir string, opts StageDirOptions) (
 	budget := newStagingByteBudget(opts.MaxBytes)
 
 	// Fast/verified path when the source LOCK can be acquired shared (closed,
-	// externally read-only, or in-process read-only stores).
-	_, prepErr := db.PrepareSnapshot(ctx, resolvedDir, db.SnapshotPolicy{
-		VerifyOnly:     true,
-		ReadOnlySource: true,
-		Stage: func(stageCtx context.Context, _ db.SnapshotPreparation) error {
-			return populateSnapshotStageOnceWithHookAndSharedBudget(stageCtx, resolvedDir, stageDir, budget, nil)
-		},
-	})
-	if prepErr == nil {
-		return stageDir, cleanup, nil
+	// externally read-only, or in-process read-only stores). If a live index
+	// swap finishes between PrepareSnapshot's index.db check and our fallback
+	// swap-artifact check, retry PrepareSnapshot within a bounded loop.
+	var prepErr error
+	for prepAttempt := 0; prepAttempt < maxLiveSnapshotStageAttempts; prepAttempt++ {
+		if prepAttempt > 0 {
+			if err := clearDirContents(stageDir); err != nil {
+				cleanup()
+				return "", nil, err
+			}
+		}
+		_, prepErr = db.PrepareSnapshot(ctx, resolvedDir, db.SnapshotPolicy{
+			VerifyOnly:     true,
+			ReadOnlySource: true,
+			Stage: func(stageCtx context.Context, _ db.SnapshotPreparation) error {
+				return populateSnapshotStageOnceWithHookAndSharedBudget(stageCtx, resolvedDir, stageDir, budget, nil)
+			},
+		})
+		if prepErr == nil {
+			return stageDir, cleanup, nil
+		}
+		if opts.Checkpoint != nil && isMissingCanonicalIndexErr(prepErr) && !errors.Is(checkNoUnfinishedIndexSwap(resolvedDir), errUnfinishedIndexSwap) {
+			if _, idxErr := os.Stat(filepath.Join(resolvedDir, "index.db")); idxErr == nil && prepAttempt+1 < maxLiveSnapshotStageAttempts {
+				if sleepErr := waitRetryBackoff(ctx, time.Duration(prepAttempt+1)*25*time.Millisecond); sleepErr != nil {
+					cleanup()
+					return "", nil, sleepErr
+				}
+				continue
+			}
+		}
+		break
 	}
 	if opts.PrivateClosed && isMissingLockErr(prepErr) {
 		if err := checkNoUnfinishedIndexSwap(resolvedDir); err != nil {
@@ -508,6 +573,12 @@ func StageSnapshotDir(ctx context.Context, dbDir string, opts StageDirOptions) (
 				return "", nil, err
 			}
 			lastErr = err
+			if errors.Is(err, errUnfinishedIndexSwap) && attempt+1 < maxLiveSnapshotStageAttempts {
+				if sleepErr := waitRetryBackoff(ctx, time.Duration(attempt+1)*25*time.Millisecond); sleepErr != nil {
+					cleanup()
+					return "", nil, sleepErr
+				}
+			}
 		}
 	}
 	cleanup()
@@ -941,24 +1012,70 @@ func clearDirContents(dir string) error {
 	return nil
 }
 
-// removeStageDirContentsThenDir removes every payload entry inside stageDir
-// except snapshotStageLockFileName first, and removes the LOCK marker and
-// stageDir itself only after payload cleanup succeeds. If removal fails or is
-// interrupted, LOCK remains in place so the next sweep can safely reclaim the
-// directory.
-func removeStageDirContentsThenDir(stageDir string) error {
-	if err := clearDirContents(stageDir); err != nil {
+// removeStageDirContentsThenDir opens stageDir via os.OpenRoot, verifies the
+// opened directory identity matches expectedInfo (when non-nil), removes every
+// payload entry inside the root except snapshotStageLockFileName first, and
+// removes the LOCK marker and stageDir itself only after payload cleanup
+// succeeds. If the pathname was replaced with a different directory or symlink,
+// the replacement is left untouched and (false, nil) is returned.
+func removeStageDirContentsThenDir(stageDir string, expectedInfo os.FileInfo) (bool, error) {
+	root, err := os.OpenRoot(stageDir)
+	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return nil
+			return false, nil
 		}
-		return err
+		return false, err
 	}
-	lockPath := filepath.Join(stageDir, snapshotStageLockFileName)
-	if err := os.Remove(lockPath); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return err
+	defer root.Close()
+	openedInfo, err := root.Stat(".")
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return false, nil
+		}
+		return false, err
 	}
-	if err := os.Remove(stageDir); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return err
+	if expectedInfo != nil && !os.SameFile(openedInfo, expectedInfo) {
+		return false, nil
 	}
-	return nil
+	dirFile, err := root.Open(".")
+	if err != nil {
+		return false, err
+	}
+	entries, err := dirFile.ReadDir(-1)
+	_ = dirFile.Close()
+	if err != nil {
+		return false, err
+	}
+	for _, entry := range entries {
+		// Preserve the stage owner LOCK file until payload cleanup succeeds.
+		if entry.Name() == snapshotStageLockFileName {
+			continue
+		}
+		if err := root.RemoveAll(entry.Name()); err != nil {
+			return false, err
+		}
+	}
+	if err := root.Remove(snapshotStageLockFileName); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return false, err
+	}
+	_ = root.Close()
+	if expectedInfo != nil {
+		curInfo, statErr := os.Lstat(stageDir)
+		if statErr != nil {
+			if errors.Is(statErr, os.ErrNotExist) {
+				return false, nil
+			}
+			return false, statErr
+		}
+		if !curInfo.IsDir() || !os.SameFile(curInfo, expectedInfo) {
+			return false, nil
+		}
+	}
+	if err := os.Remove(stageDir); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return false, nil
+		}
+		return false, err
+	}
+	return true, nil
 }

@@ -955,7 +955,11 @@ func TestW11_CompactInPlaceReservesOutputSlabsUnderBudget(t *testing.T) {
 		compSet := &pairFlatSet{}
 		defer releasePairFlatSet(compSet, &curMem, &compSetHeld)
 
-		const tightBudget int64 = 200000
+		// Because multi-chunk compaction borrows keys zero-copy from pb.chunks
+		// (0 B keyArena), simultaneous live memory is old slabs (~80 KiB) + fresh
+		// output slabs (~80 KiB). A 130 KiB budget cannot hold both simultaneously,
+		// whereas 200 KiB succeeds cleanly with peakMem >= 160 KiB.
+		const tightBudget int64 = 130000
 		safe, err := pb.compactInPlaceBounded(nil, nil, NullSemanticsSQL, compTbl, compSet, &compSetHeld, 256, rec1, tightBudget, &curMem, &peakMem)
 		if !safe || !errors.Is(err, ErrMemoryLimitExceeded) {
 			t.Fatalf("expected ErrMemoryLimitExceeded, got safe=%v err=%v (cur=%d peak=%d)", safe, err, curMem.Load(), peakMem.Load())
@@ -968,6 +972,19 @@ func TestW11_CompactInPlaceReservesOutputSlabsUnderBudget(t *testing.T) {
 		}
 		if curMem.Load() != pb.accounted+compTbl.accounted+compSetHeld {
 			t.Fatalf("curMem leaked: got %d want %d", curMem.Load(), pb.accounted+compTbl.accounted+compSetHeld)
+		}
+
+		const ampleBudget int64 = 200000
+		peakMem.Store(curMem.Load())
+		safe, err = pb.compactInPlaceBounded(nil, nil, NullSemanticsSQL, compTbl, compSet, &compSetHeld, 256, rec1, ampleBudget, &curMem, &peakMem)
+		if !safe || err != nil {
+			t.Fatalf("ample budget zero-copy compaction failed: safe=%v err=%v", safe, err)
+		}
+		if peakMem.Load() < 160000 {
+			t.Fatalf("expected peakMem >= 160000 reflecting simultaneous old+fresh slabs, got %d", peakMem.Load())
+		}
+		if curMem.Load() != pb.accounted+compTbl.accounted+compSetHeld {
+			t.Fatalf("post-compaction curMem=%d want=%d", curMem.Load(), pb.accounted+compTbl.accounted+compSetHeld)
 		}
 		curMem.Add(-compTbl.accounted)
 	})

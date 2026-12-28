@@ -1187,11 +1187,9 @@ func (t *dictDistinctPhase2Table) ensureEmptyEntryCap(wantEntries int) {
 	if cap(t.keyChunk) < wantEntries {
 		t.keyChunk = make([]uint32, 0, wantEntries)
 	}
-	if len(t.dictRefs) == 0 && t.dictReg == nil {
-		if wantArena := min(wantEntries*24, 1<<20); cap(t.keyArena) < wantArena {
-			t.keyArena = make([]byte, 0, wantArena)
-		}
-	}
+	// Phase-2 tables exclusively consume records via consumeChunkZeroCopy
+	// (borrowing from zeroCopyChunks or dictRefs), so t.keyArena is never
+	// populated in Phase 2 even when dictRefs is disabled under tight budgets.
 	if cap(t.distinctCounts) < wantEntries {
 		t.distinctCounts = make([]int64, 0, wantEntries)
 	}

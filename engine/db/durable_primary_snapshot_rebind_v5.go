@@ -23,7 +23,7 @@ import (
 // privately, flushed and validated before installation. No live DB may use this
 // operation. A process crash between the two renames leaves a fail-closed staged
 // directory; the snapshot installer never publishes it without successful rebind.
-func rebindDurablePrimarySnapshotLayoutV5(ctx context.Context, dir, sideRoot string, remotePaths map[string]struct{}, fc *crypto.FrameCipher) error {
+func rebindDurablePrimarySnapshotLayoutV5(ctx context.Context, dir, sideRoot string, remotePaths map[string]struct{}, fc *crypto.FrameCipher, privateStage bool) error {
 	paths := [2]string{filepath.Join(dir, indexFileName), filepath.Join(dir, primaryIndexFileName)}
 	var copies [2]string
 	var sizes [2]int64
@@ -75,41 +75,57 @@ func rebindDurablePrimarySnapshotLayoutV5(ctx context.Context, dir, sideRoot str
 	// installation, retained WAL StoreID rotation, and format.json update all
 	// succeed. This is rollback custody, not a third recovery namespace or a
 	// live publication path.
-	backup0, err := createSnapshotRollbackHardlink(dir, ".primary-rebind-index-original-*", paths[0])
-	if err != nil {
-		return err
-	}
-	defer func() {
-		if backup0 != "" {
-			_ = os.Remove(backup0)
-		}
-	}()
-	backup1, err := createSnapshotRollbackHardlink(dir, ".primary-rebind-original-*", paths[1])
-	if err != nil {
-		return err
-	}
-	defer func() {
-		if backup1 != "" {
-			_ = os.Remove(backup1)
-		}
-	}()
 	formatPath := formatConfigPath(dir)
-	formatBackup, err := createOptionalSnapshotRollbackHardlink(dir, ".primary-rebind-format-original-*", formatPath)
+	formatBackup, err := createOptionalSnapshotRollbackBackup(dir, ".primary-rebind-format-original-*", formatPath, privateStage, true)
 	if err != nil {
 		return err
 	}
 	defer func() {
-		if formatBackup != "" {
-			_ = os.Remove(formatBackup)
+		if formatBackup != nil {
+			_ = formatBackup.discard()
+		}
+	}()
+	backup0, err := createSnapshotRollbackBackup(dir, ".primary-rebind-index-original-*", paths[0], privateStage, false)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if backup0 != nil {
+			_ = backup0.discard()
+		}
+	}()
+	backup1, err := createSnapshotRollbackBackup(dir, ".primary-rebind-original-*", paths[1], privateStage, false)
+	if err != nil {
+		_ = backup0.restore()
+		backup0 = nil
+		return err
+	}
+	defer func() {
+		if backup1 != nil {
+			_ = backup1.discard()
 		}
 	}()
 	if err = os.Rename(copies[1], paths[1]); err != nil {
-		return err
+		var rbErr error
+		if backup1.moved {
+			rbErr = errors.Join(rbErr, backup1.restore())
+			backup1 = nil
+		}
+		if backup0.moved {
+			rbErr = errors.Join(rbErr, backup0.restore())
+			backup0 = nil
+		}
+		return errors.Join(err, rbErr)
 	}
 	copies[1] = ""
 	if err = os.Rename(copies[0], paths[0]); err != nil {
-		rollback := os.Rename(backup1, paths[1])
-		backup1 = ""
+		var rb0Err error
+		if backup0.moved {
+			rb0Err = backup0.restore()
+			backup0 = nil
+		}
+		rollback := errors.Join(backup1.restore(), rb0Err)
+		backup1 = nil
 		return errors.Join(err, rollback, syncPrimarySnapshotNamespaceV5(dir))
 	}
 	copies[0] = ""
@@ -117,41 +133,41 @@ func rebindDurablePrimarySnapshotLayoutV5(ctx context.Context, dir, sideRoot str
 	if walErr != nil {
 		rollback := errors.Join(
 			rollbackSnapshotRetainedWALStoreIDs(reboundWALs),
-			os.Rename(backup1, paths[1]),
-			os.Rename(backup0, paths[0]),
+			backup1.restore(),
+			backup0.restore(),
 			syncPrimarySnapshotNamespaceV5(dir),
 		)
-		backup0, backup1 = "", ""
+		backup0, backup1 = nil, nil
 		return errors.Join(walErr, rollback)
 	}
 	if newStoreID != 0 {
 		if err = updateFormatConfigStoreID(dir, newStoreID); err != nil {
 			var formatRollbackErr error
-			if formatBackup != "" && atomicfile.ReplacementMayHaveCommitted(err) {
-				formatRollbackErr = os.Rename(formatBackup, formatPath)
-				formatBackup = ""
+			if formatBackup != nil && atomicfile.ReplacementMayHaveCommitted(err) {
+				formatRollbackErr = formatBackup.restore()
+				formatBackup = nil
 			}
 			rollback := errors.Join(
 				formatRollbackErr,
 				rollbackSnapshotRetainedWALStoreIDs(reboundWALs),
-				os.Rename(backup1, paths[1]),
-				os.Rename(backup0, paths[0]),
+				backup1.restore(),
+				backup0.restore(),
 				syncPrimarySnapshotNamespaceV5(dir),
 			)
-			backup0, backup1 = "", ""
+			backup0, backup1 = nil, nil
 			return errors.Join(fmt.Errorf("treedb: update rebound primary snapshot format store_id: %w", err), rollback)
 		}
 	}
 	var removeFormatBackupErr error
-	if formatBackup != "" {
-		removeFormatBackupErr = os.Remove(formatBackup)
-		formatBackup = ""
+	if formatBackup != nil {
+		removeFormatBackupErr = formatBackup.discard()
+		formatBackup = nil
 	}
-	if err = errors.Join(os.Remove(backup1), os.Remove(backup0), removeFormatBackupErr); err != nil {
-		backup0, backup1 = "", ""
+	if err = errors.Join(backup1.discard(), backup0.discard(), removeFormatBackupErr); err != nil {
+		backup0, backup1 = nil, nil
 		return err
 	}
-	backup0, backup1 = "", ""
+	backup0, backup1 = nil, nil
 	return syncPrimarySnapshotNamespaceV5(dir)
 }
 

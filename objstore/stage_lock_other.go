@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 )
 
 const (
@@ -184,11 +185,42 @@ func removeStageDirContentsThenDir(stageDir string, expectedInfo os.FileInfo, ex
 			return false, nil
 		}
 	}
-	if err := os.Remove(stageDir); err != nil {
+	parentPath := filepath.Dir(stageDir)
+	reapDir, err := os.MkdirTemp(parentPath, ".treedb-reap-*")
+	if err != nil {
+		return false, err
+	}
+	_ = os.Chmod(reapDir, 0o700)
+	movedPath := filepath.Join(reapDir, "stage")
+	if err := os.Rename(stageDir, movedPath); err != nil {
+		_ = os.Remove(reapDir)
 		if errors.Is(err, os.ErrNotExist) {
 			return false, nil
 		}
 		return false, err
 	}
+	movedInfo, statErr := os.Lstat(movedPath)
+	if statErr != nil {
+		_ = os.Remove(reapDir)
+		return false, statErr
+	}
+	if !movedInfo.IsDir() || !os.SameFile(movedInfo, openedInfo) || (expectedInfo != nil && !os.SameFile(movedInfo, expectedInfo)) {
+		if _, dstErr := os.Lstat(stageDir); errors.Is(dstErr, os.ErrNotExist) {
+			_ = os.Rename(movedPath, stageDir)
+		}
+		_ = os.Remove(reapDir)
+		return false, fmt.Errorf("objstore: stage directory %q changed before final removal", stageDir)
+	}
+	if err := os.Remove(movedPath); err != nil {
+		if _, dstErr := os.Lstat(stageDir); errors.Is(dstErr, os.ErrNotExist) {
+			_ = os.Rename(movedPath, stageDir)
+		}
+		_ = os.Remove(reapDir)
+		if errors.Is(err, os.ErrNotExist) {
+			return false, nil
+		}
+		return false, err
+	}
+	_ = os.Remove(reapDir)
 	return true, nil
 }

@@ -20,9 +20,12 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-var removeStageDirAtFunc = func(parentFD int, base string) error {
-	return unix.Unlinkat(parentFD, base, unix.AT_REMOVEDIR)
-}
+var (
+	removeStageDirAtFunc = func(parentFD int, base string) error {
+		return unix.Unlinkat(parentFD, base, unix.AT_REMOVEDIR)
+	}
+	beforeFinalReapMove func(parentFD int, base string)
+)
 
 const (
 	stageDirLockSupported   = true
@@ -189,28 +192,24 @@ func acquireStageDirLock(dir string) (string, func(), error) {
 	}
 
 	lockPath := stageOwnerLockPath(dir)
-	f, err := os.OpenFile(lockPath, os.O_RDWR|os.O_CREATE|syscall.O_NOFOLLOW, 0o600)
+	// Always create a brand-new sibling lock file with O_CREATE|O_EXCL so an
+	// existing file at the same name is never truncated or overwritten.
+	f, err := os.OpenFile(lockPath, os.O_RDWR|os.O_CREATE|os.O_EXCL|syscall.O_NOFOLLOW, 0o600)
 	if err != nil {
 		_ = os.Remove(noncePath)
 		return "", nil, err
 	}
 	if err := flockRetryEINTR(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
 		_ = f.Close()
+		_ = os.Remove(lockPath)
 		_ = os.Remove(noncePath)
 		return "", nil, err
 	}
 	cleanupFail := func() {
 		_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
 		_ = f.Close()
+		_ = os.Remove(lockPath)
 		_ = os.Remove(noncePath)
-	}
-	if err := f.Truncate(0); err != nil {
-		cleanupFail()
-		return "", nil, err
-	}
-	if _, err := f.Seek(0, io.SeekStart); err != nil {
-		cleanupFail()
-		return "", nil, err
 	}
 	if _, err := f.WriteString(marker); err != nil {
 		cleanupFail()
@@ -538,7 +537,60 @@ func removeStageDirContentsThenDir(stageDir string, expectedInfo os.FileInfo, ex
 			return false, nil
 		}
 	}
-	if err := removeStageDirAtFunc(parentFD, base); err != nil {
+	// Quarantine the stage dir inside a fresh mode-0700 cleanup directory and
+	// revalidate its identity there before calling rmdir(2), so a concurrent
+	// rename at base can never cause deletion of an unrelated empty directory.
+	reapSuffix := expectedNonce
+	if reapSuffix == "" {
+		var err error
+		reapSuffix, err = newStageNonce()
+		if err != nil {
+			if removedNonce {
+				restoreStageDirNonceFD(dirFD, expectedNonce)
+			}
+			return false, err
+		}
+	}
+	var reapDirName string
+	var reapFD = -1
+	for attempt := 0; attempt < 16; attempt++ {
+		cand := fmt.Sprintf(".treedb-reap-%s-%d", reapSuffix, attempt)
+		if mkErr := unix.Mkdirat(parentFD, cand, 0o700); mkErr != nil {
+			if errors.Is(mkErr, unix.EEXIST) {
+				continue
+			}
+			if removedNonce {
+				restoreStageDirNonceFD(dirFD, expectedNonce)
+			}
+			return false, mkErr
+		}
+		fd, openErr := openDirAtNoFollow(parentFD, cand)
+		if openErr != nil {
+			_ = unix.Unlinkat(parentFD, cand, unix.AT_REMOVEDIR)
+			if removedNonce {
+				restoreStageDirNonceFD(dirFD, expectedNonce)
+			}
+			return false, openErr
+		}
+		reapDirName = cand
+		reapFD = fd
+		break
+	}
+	if reapFD < 0 {
+		if removedNonce {
+			restoreStageDirNonceFD(dirFD, expectedNonce)
+		}
+		return false, errors.New("objstore: failed to allocate quarantine cleanup directory")
+	}
+	cleanupReapDir := func() {
+		_ = unix.Close(reapFD)
+		_ = unix.Unlinkat(parentFD, reapDirName, unix.AT_REMOVEDIR)
+	}
+	if beforeFinalReapMove != nil {
+		beforeFinalReapMove(parentFD, base)
+	}
+	if err := unix.Renameat(parentFD, base, reapFD, "stage"); err != nil {
+		cleanupReapDir()
 		if errors.Is(err, unix.ENOENT) {
 			return false, nil
 		}
@@ -547,5 +599,43 @@ func removeStageDirContentsThenDir(stageDir string, expectedInfo os.FileInfo, ex
 		}
 		return false, err
 	}
+	var movedSt unix.Stat_t
+	if err := unix.Fstatat(reapFD, "stage", &movedSt, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+		if removedNonce {
+			restoreStageDirNonceFD(dirFD, expectedNonce)
+		}
+		cleanupReapDir()
+		return false, err
+	}
+	if movedSt.Mode&unix.S_IFMT != unix.S_IFDIR || movedSt.Dev != st.Dev || movedSt.Ino != st.Ino || (expectedInfo != nil && !sameStatFileInfo(&movedSt, expectedInfo)) {
+		// Concurrent rename moved an unrelated entry into our quarantine dir.
+		// Attempt to move it back only if base is currently absent, never
+		// deleting it, and fail closed.
+		var dstSt unix.Stat_t
+		if errors.Is(unix.Fstatat(parentFD, base, &dstSt, unix.AT_SYMLINK_NOFOLLOW), unix.ENOENT) {
+			_ = unix.Renameat(reapFD, "stage", parentFD, base)
+		}
+		if removedNonce {
+			restoreStageDirNonceFD(dirFD, expectedNonce)
+		}
+		cleanupReapDir()
+		return false, fmt.Errorf("objstore: stage directory %q changed before final removal", stageDir)
+	}
+	if err := removeStageDirAtFunc(reapFD, "stage"); err != nil {
+		// Move back to base if absent so the next sweep finds the stage dir.
+		var dstSt unix.Stat_t
+		if errors.Is(unix.Fstatat(parentFD, base, &dstSt, unix.AT_SYMLINK_NOFOLLOW), unix.ENOENT) {
+			_ = unix.Renameat(reapFD, "stage", parentFD, base)
+		}
+		cleanupReapDir()
+		if errors.Is(err, unix.ENOENT) {
+			return false, nil
+		}
+		if removedNonce {
+			restoreStageDirNonceFD(dirFD, expectedNonce)
+		}
+		return false, err
+	}
+	cleanupReapDir()
 	return true, nil
 }

@@ -66,7 +66,22 @@ func RebindDurableRootSnapshotLayoutWithRemotePathsV1(ctx context.Context, dir, 
 // roots and format.json. When ring is nil, any retained encrypted stream WAL
 // carrying an encrypted StoreID candidate fails closed before roots are
 // installed.
+// RebindDurableRootSnapshotPrivateStageV1 behaves like
+// RebindDurableRootSnapshotLayoutWithRemotePathsV1 for an exclusively owned,
+// disposable staging copy. When the staging filesystem rejects hard links
+// (e.g. EOPNOTSUPP/ENOSYS/EXDEV/EPERM/EMLINK), rollback custody falls back to
+// inode-preserving renames for index.db / index.db.primary and a file copy for
+// format.json (which is read before atomic update). Never call this on a live
+// store or a directory that must remain openable across mid-rebind crashes.
+func RebindDurableRootSnapshotPrivateStageV1(ctx context.Context, dir string) error {
+	return rebindDurableRootSnapshotLayoutWithOptionsV1(ctx, dir, "", nil, nil, true)
+}
+
 func RebindDurableRootSnapshotLayoutWithEncryptionV1(ctx context.Context, dir, sideRoot string, remotePaths map[string]struct{}, ring crypto.KeyRing) error {
+	return rebindDurableRootSnapshotLayoutWithOptionsV1(ctx, dir, sideRoot, remotePaths, ring, false)
+}
+
+func rebindDurableRootSnapshotLayoutWithOptionsV1(ctx context.Context, dir, sideRoot string, remotePaths map[string]struct{}, ring crypto.KeyRing, privateStage bool) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -89,7 +104,7 @@ func RebindDurableRootSnapshotLayoutWithEncryptionV1(ctx context.Context, dir, s
 	}
 	remotePaths = normalizeSnapshotRemotePathsV1(remotePaths)
 	if _, err := os.Stat(filepath.Join(dir, primaryIndexFileName)); err == nil {
-		return rebindDurablePrimarySnapshotLayoutV5(ctx, dir, sideRoot, remotePaths, fc)
+		return rebindDurablePrimarySnapshotLayoutV5(ctx, dir, sideRoot, remotePaths, fc, privateStage)
 	} else if !os.IsNotExist(err) {
 		return err
 	}
@@ -181,66 +196,71 @@ func RebindDurableRootSnapshotLayoutWithEncryptionV1(ctx context.Context, dir, s
 	}
 	// Keep rollback custody of the original index and format.json until
 	// retained WAL headers and format.json store_id have also been updated.
-	backupPath, err := createSnapshotRollbackHardlink(dir, ".durable-root-rebind-original-*", indexPath)
-	if err != nil {
-		return fmt.Errorf("treedb: create rebound snapshot index backup: %w", err)
-	}
-	defer func() {
-		if backupPath != "" {
-			_ = os.Remove(backupPath)
-		}
-	}()
 	formatPath := formatConfigPath(dir)
-	formatBackup, err := createOptionalSnapshotRollbackHardlink(dir, ".durable-root-rebind-format-original-*", formatPath)
+	formatBackup, err := createOptionalSnapshotRollbackBackup(dir, ".durable-root-rebind-format-original-*", formatPath, privateStage, true)
 	if err != nil {
 		return fmt.Errorf("treedb: create rebound snapshot format backup: %w", err)
 	}
 	defer func() {
-		if formatBackup != "" {
-			_ = os.Remove(formatBackup)
+		if formatBackup != nil {
+			_ = formatBackup.discard()
+		}
+	}()
+	indexBackup, err := createSnapshotRollbackBackup(dir, ".durable-root-rebind-original-*", indexPath, privateStage, false)
+	if err != nil {
+		return fmt.Errorf("treedb: create rebound snapshot index backup: %w", err)
+	}
+	defer func() {
+		if indexBackup != nil {
+			_ = indexBackup.discard()
 		}
 	}()
 	if err := os.Rename(temporaryPath, indexPath); err != nil {
-		return fmt.Errorf("treedb: install rebound snapshot index: %w", err)
+		var rbErr error
+		if indexBackup.moved {
+			rbErr = indexBackup.restore()
+			indexBackup = nil
+		}
+		return errors.Join(fmt.Errorf("treedb: install rebound snapshot index: %w", err), rbErr)
 	}
 	cleanupTemporary = false
 	reboundWALs, walErr := applySnapshotRetainedWALStoreIDs(retainedWALs, newStoreID, fc)
 	if walErr != nil {
 		rbErr := errors.Join(
 			rollbackSnapshotRetainedWALStoreIDs(reboundWALs),
-			os.Rename(backupPath, indexPath),
+			indexBackup.restore(),
 			syncPrimarySnapshotNamespaceV5(dir),
 		)
-		backupPath = ""
+		indexBackup = nil
 		return errors.Join(walErr, rbErr)
 	}
 	if newStoreID != 0 {
 		if err := updateFormatConfigStoreID(dir, newStoreID); err != nil {
 			var formatRollbackErr error
-			if formatBackup != "" && atomicfile.ReplacementMayHaveCommitted(err) {
-				formatRollbackErr = os.Rename(formatBackup, formatPath)
-				formatBackup = ""
+			if formatBackup != nil && atomicfile.ReplacementMayHaveCommitted(err) {
+				formatRollbackErr = formatBackup.restore()
+				formatBackup = nil
 			}
 			rbErr := errors.Join(
 				formatRollbackErr,
 				rollbackSnapshotRetainedWALStoreIDs(reboundWALs),
-				os.Rename(backupPath, indexPath),
+				indexBackup.restore(),
 				syncPrimarySnapshotNamespaceV5(dir),
 			)
-			backupPath = ""
+			indexBackup = nil
 			return errors.Join(fmt.Errorf("treedb: update rebound snapshot format store_id: %w", err), rbErr)
 		}
 	}
 	var removeBackupErr error
-	if formatBackup != "" {
-		removeBackupErr = os.Remove(formatBackup)
-		formatBackup = ""
+	if formatBackup != nil {
+		removeBackupErr = formatBackup.discard()
+		formatBackup = nil
 	}
-	if err := errors.Join(os.Remove(backupPath), removeBackupErr); err != nil {
-		backupPath = ""
+	if err := errors.Join(indexBackup.discard(), removeBackupErr); err != nil {
+		indexBackup = nil
 		return fmt.Errorf("treedb: remove rebound snapshot backup: %w", err)
 	}
-	backupPath = ""
+	indexBackup = nil
 	parent, err := os.Open(dir)
 	if err != nil {
 		return fmt.Errorf("treedb: open rebound snapshot index namespace: %w", err)
@@ -262,28 +282,90 @@ type snapshotRetainedWAL struct {
 	origHeaderBytes  []byte
 }
 
-func createSnapshotRollbackHardlink(dir, pattern, targetPath string) (string, error) {
+var snapshotRebindLinkFunc = os.Link
+
+type snapshotRollbackBackup struct {
+	path   string
+	target string
+	moved  bool
+}
+
+func (b *snapshotRollbackBackup) restore() error {
+	if b == nil || b.path == "" {
+		return nil
+	}
+	p := b.path
+	b.path = ""
+	return os.Rename(p, b.target)
+}
+
+func (b *snapshotRollbackBackup) discard() error {
+	if b == nil || b.path == "" {
+		return nil
+	}
+	p := b.path
+	b.path = ""
+	return os.Remove(p)
+}
+
+func copySnapshotRollbackFile(srcPath, dstPath string) error {
+	in, err := os.Open(srcPath)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	info, err := in.Stat()
+	if err != nil {
+		return err
+	}
+	out, err := os.OpenFile(dstPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, info.Mode().Perm())
+	if err != nil {
+		return err
+	}
+	_, copyErr := io.Copy(out, in)
+	closeErr := out.Close()
+	if err := errors.Join(copyErr, closeErr); err != nil {
+		_ = os.Remove(dstPath)
+		return err
+	}
+	return nil
+}
+
+func createSnapshotRollbackBackup(dir, pattern, targetPath string, privateStage, allowCopyFallback bool) (*snapshotRollbackBackup, error) {
 	backup, err := os.CreateTemp(dir, pattern)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 	backupPath := backup.Name()
 	if err := errors.Join(backup.Close(), os.Remove(backupPath)); err != nil {
-		return "", err
+		return nil, err
 	}
-	if err := os.Link(targetPath, backupPath); err != nil {
-		return "", err
+	if err := snapshotRebindLinkFunc(targetPath, backupPath); err == nil {
+		return &snapshotRollbackBackup{path: backupPath, target: targetPath}, nil
+	} else if !privateStage || !isSnapshotRebindHardlinkUnsupported(err) {
+		return nil, err
 	}
-	return backupPath, nil
+	if allowCopyFallback {
+		if err := copySnapshotRollbackFile(targetPath, backupPath); err != nil {
+			return nil, err
+		}
+		return &snapshotRollbackBackup{path: backupPath, target: targetPath}, nil
+	}
+	// Move the original file directly to preserve its exact inode without hard
+	// links or extra disk usage on disposable private staging directories.
+	if err := os.Rename(targetPath, backupPath); err != nil {
+		return nil, err
+	}
+	return &snapshotRollbackBackup{path: backupPath, target: targetPath, moved: true}, nil
 }
 
-func createOptionalSnapshotRollbackHardlink(dir, pattern, targetPath string) (string, error) {
+func createOptionalSnapshotRollbackBackup(dir, pattern, targetPath string, privateStage, allowCopyFallback bool) (*snapshotRollbackBackup, error) {
 	if _, err := os.Stat(targetPath); errors.Is(err, os.ErrNotExist) {
-		return "", nil
+		return nil, nil
 	} else if err != nil {
-		return "", err
+		return nil, err
 	}
-	return createSnapshotRollbackHardlink(dir, pattern, targetPath)
+	return createSnapshotRollbackBackup(dir, pattern, targetPath, privateStage, allowCopyFallback)
 }
 
 func validateSnapshotRetainedWALStoreIDs(dir string, oldStoreID uint64, fc *crypto.FrameCipher) ([]snapshotRetainedWAL, error) {

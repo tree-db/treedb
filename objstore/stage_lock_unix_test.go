@@ -735,3 +735,139 @@ func TestStageSnapshot_RejectsWriteOnlyMode0300Root(t *testing.T) {
 		t.Fatalf("expected no lockfiles or stage dirs created under mode-0300 root, got %d entries", len(entries))
 	}
 }
+
+func TestStageSnapshot_LockCollisionDoesNotOverwriteExistingOwnerFile(t *testing.T) {
+	base := t.TempDir()
+	stageDir := filepath.Join(base, "treedb-snap-collision")
+	if err := os.MkdirAll(stageDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	lockPath := stageOwnerLockPath(stageDir)
+	const existing = "pre-existing-owner-sentinel\n"
+	if err := os.WriteFile(lockPath, []byte(existing), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, unlock, err := acquireStageDirLock(stageDir); err == nil {
+		unlock()
+		t.Fatal("expected acquireStageDirLock to fail on pre-existing sibling lock file")
+	} else if !errors.Is(err, os.ErrExist) {
+		t.Fatalf("expected os.ErrExist, got %v", err)
+	}
+	got, err := os.ReadFile(lockPath)
+	if err != nil || string(got) != existing {
+		t.Fatalf("existing sibling lock file modified: got=(%q, %v), want %q", got, err, existing)
+	}
+}
+
+func TestStageSnapshot_QuarantineDetectsSwapBeforeFinalRemoval(t *testing.T) {
+	base := t.TempDir()
+	stageDir := filepath.Join(base, "treedb-snap-race")
+	if err := os.MkdirAll(stageDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	stageInfo, err := os.Lstat(stageDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	nonce, unlock, err := acquireStageDirLock(stageDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unlock()
+
+	unrelatedDir := filepath.Join(base, "unrelated-moved")
+	if err := os.MkdirAll(unrelatedDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	unrelatedKeep := filepath.Join(unrelatedDir, "keep.txt")
+	if err := os.WriteFile(unrelatedKeep, []byte("precious"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	origHook := beforeFinalReapMove
+	beforeFinalReapMove = func(int, string) {
+		_ = os.Rename(stageDir, stageDir+".orig")
+		_ = os.Rename(unrelatedDir, stageDir)
+	}
+	t.Cleanup(func() {
+		beforeFinalReapMove = origHook
+		_ = os.RemoveAll(stageDir + ".orig")
+	})
+
+	removed, rmErr := removeStageDirContentsThenDir(stageDir, stageInfo, nonce)
+	if rmErr == nil || removed {
+		t.Fatalf("expected swap failure (false, non-nil), got (%t, %v)", removed, rmErr)
+	}
+	got, readErr := os.ReadFile(unrelatedKeep)
+	if readErr != nil {
+		// Unrelated dir was restored back to stageDir path when base was absent.
+		got, readErr = os.ReadFile(filepath.Join(stageDir, "keep.txt"))
+	}
+	if readErr != nil || string(got) != "precious" {
+		t.Fatalf("unrelated directory disturbed during swap race: got=(%q, %v)", got, readErr)
+	}
+}
+
+func TestStageSnapshot_CleanupRetryableOnLocklessStage(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("chmod 0500 does not block unlink as root")
+	}
+	base := t.TempDir()
+	dbDir := filepath.Join(base, "db")
+	d := openStagingTestDB(t, dbDir)
+	defer func() { _ = d.Close() }()
+
+	tmpRoot := filepath.Join(base, "lockless-tmp")
+	if err := os.MkdirAll(tmpRoot, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("TMPDIR", tmpRoot)
+	t.Setenv("TMP", tmpRoot)
+	t.Setenv("TEMP", tmpRoot)
+
+	var cleanupErrs []error
+	staged, cleanup, err := StageSnapshotDir(context.Background(), dbDir, StageDirOptions{
+		Checkpoint:     func(context.Context) error { return d.Checkpoint() },
+		OnCleanupError: func(e error) { cleanupErrs = append(cleanupErrs, e) },
+	})
+	if err != nil {
+		t.Fatalf("StageSnapshotDir: %v", err)
+	}
+
+	roSub := filepath.Join(staged, "ro-sub")
+	if err := os.MkdirAll(roSub, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(roSub, "payload.txt"), []byte("keep"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(roSub, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = os.Chmod(roSub, 0o700)
+	})
+
+	// First cleanup fails and reports error; stage remains intact.
+	cleanup()
+	if len(cleanupErrs) != 1 {
+		t.Fatalf("expected 1 reported cleanup error, got %d (%v)", len(cleanupErrs), cleanupErrs)
+	}
+	if _, statErr := os.Stat(staged); statErr != nil {
+		t.Fatalf("expected staged dir to remain after failed first cleanup, stat err=%v", statErr)
+	}
+
+	// Restore permissions and retry cleanup: must succeed and remove stage dir.
+	if err := os.Chmod(roSub, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	cleanup()
+	if _, statErr := os.Stat(staged); !os.IsNotExist(statErr) {
+		t.Fatalf("expected retried cleanup to remove %q, stat err=%v", staged, statErr)
+	}
+	// Third call after completion is a safe no-op.
+	cleanup()
+	if len(cleanupErrs) != 1 {
+		t.Fatalf("expected no additional cleanup errors after success, got %d", len(cleanupErrs))
+	}
+}

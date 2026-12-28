@@ -938,6 +938,77 @@ func TestStageSnapshot_LiveFallbackVerificationAndEncryptedVerifier(t *testing.T
 	}
 }
 
+func TestStageSnapshot_LivePermanentVerifySnapshotErrorNotRetried(t *testing.T) {
+	ctx := context.Background()
+	dbDir := filepath.Join(t.TempDir(), "live-perm-err")
+	d := openStagingTestDB(t, dbDir)
+	defer func() { _ = d.Close() }()
+	if err := d.Checkpoint(); err != nil {
+		t.Fatal(err)
+	}
+
+	var copyTotal int64
+	if err := filepath.WalkDir(dbDir, func(p string, entry fs.DirEntry, wErr error) error {
+		if wErr != nil || entry.IsDir() {
+			return wErr
+		}
+		if entry.Name() == snapshotStageLockFileName || entry.Name() == "INIT.LOCK" {
+			return nil
+		}
+		rel, err := filepath.Rel(dbDir, p)
+		if err != nil {
+			return err
+		}
+		relSlash := filepath.ToSlash(rel)
+		if relSlash == "wal" || strings.HasPrefix(relSlash, "wal/") {
+			return nil
+		}
+		info, err := entry.Info()
+		if err != nil {
+			return err
+		}
+		copyTotal += info.Size()
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	idxInfo, err := os.Stat(filepath.Join(dbDir, "index.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Budget allows exactly one copy + rebind; a second attempt would hit ErrStagingBudgetExceeded.
+	oneAttemptBudget := copyTotal + idxInfo.Size() + rebindMetadataMarginBytes + 1024
+	stagingRoot := filepath.Join(t.TempDir(), "stage-root")
+	if err := os.MkdirAll(stagingRoot, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	sentinel := errors.New("deterministic verifier failure")
+	wrappedSentinel := errors.Join(sentinel, os.ErrNotExist)
+	calls := 0
+	dir, cleanup, err := StageSnapshotDir(ctx, dbDir, StageDirOptions{
+		StagingRoot: stagingRoot,
+		MaxBytes:    oneAttemptBudget,
+		Checkpoint:  func(context.Context) error { return d.Checkpoint() },
+		VerifySnapshot: func(context.Context, string) error {
+			calls++
+			return wrappedSentinel
+		},
+	})
+	if err == nil {
+		cleanup()
+		t.Fatalf("expected permanent VerifySnapshot error, got dir=%q", dir)
+	}
+	if calls != 1 {
+		t.Fatalf("VerifySnapshot called %d times, want 1", calls)
+	}
+	if !errors.Is(err, sentinel) {
+		t.Fatalf("expected original sentinel error preserved (not ErrStagingBudgetExceeded), got %v", err)
+	}
+	if errors.Is(err, ErrStagingBudgetExceeded) {
+		t.Fatalf("permanent VerifySnapshot error was masked by ErrStagingBudgetExceeded: %v", err)
+	}
+}
+
 func TestStageSnapshot_RelativeTMPDIRReturnsAbsoluteAndCleansUpAfterChdir(t *testing.T) {
 	ctx := context.Background()
 	base := t.TempDir()

@@ -41,6 +41,7 @@ var (
 
 const (
 	maxLiveSnapshotStageAttempts = 5
+	maxStageDirAllocAttempts     = 16
 	snapshotStageDirPrefix       = "treedb-snap-"
 	snapshotStageLockFileName    = "LOCK"
 )
@@ -71,6 +72,10 @@ type StageDirOptions struct {
 	// StageSnapshotDir verifies the rebound copy via db.PrepareSnapshot and
 	// fails closed on crypto.ErrMissingKeyRing rather than bypassing checks.
 	VerifySnapshot func(ctx context.Context, stageDir string) error
+	// OnCleanupError is an optional callback invoked whenever cleanup() fails
+	// to remove the stage directory (for instance on a transient filesystem
+	// error). Failed cleanup calls remain retryable until removal succeeds.
+	OnCleanupError func(error)
 	// PrivateClosed asserts that dbDir is an exclusively owned, closed directory
 	// (such as a portable snapshot installed by RestoreSnapshot, which has no
 	// LOCK file). When true and db.PrepareSnapshot fails because LOCK is
@@ -582,36 +587,51 @@ func StageSnapshotDir(ctx context.Context, dbDir string, opts StageDirOptions) (
 	if rootErr != nil {
 		return "", nil, fmt.Errorf("objstore: lock snapshot staging root %q: %w", stagingRoot, rootErr)
 	}
-	stageRootDir, err := os.MkdirTemp(mktempRoot, snapshotStageDirPrefix+"*")
-	if err != nil {
-		releaseRoot()
-		return "", nil, fmt.Errorf("objstore: create snapshot stage dir: %w", err)
-	}
-	// Only create a sibling owner lock (<stageRootDir>.lock) and per-stage
-	// nonce inside an explicit dedicated staging root distinct from
-	// os.TempDir(); never drop lockfiles into the shared OS temp dir. When
-	// locked, stage snapshot payload into <stageRootDir>/data so the returned
-	// directory stays completely free of owner metadata dotfiles.
 	hasSiblingLock := useLocks
-	stageDir := stageRootDir
-	stageNonce := ""
-	unlockStage := func() {}
-	if hasSiblingLock {
-		var lockErr error
-		stageNonce, unlockStage, lockErr = acquireStageDirLock(stageRootDir)
+	var (
+		stageRootDir string
+		stageDir     string
+		stageNonce   string
+		unlockStage  = func() {}
+	)
+	for allocAttempt := 0; allocAttempt < maxStageDirAllocAttempts; allocAttempt++ {
+		candRootDir, mkErr := os.MkdirTemp(mktempRoot, snapshotStageDirPrefix+"*")
+		if mkErr != nil {
+			releaseRoot()
+			return "", nil, fmt.Errorf("objstore: create snapshot stage dir: %w", mkErr)
+		}
+		if !hasSiblingLock {
+			stageRootDir = candRootDir
+			stageDir = candRootDir
+			break
+		}
+		nonce, unlock, lockErr := acquireStageDirLock(candRootDir)
 		if lockErr != nil {
+			_ = os.RemoveAll(candRootDir)
+			if errors.Is(lockErr, os.ErrExist) {
+				// Existing sibling owner file collided; leave it untouched and allocate a new name.
+				continue
+			}
 			releaseRoot()
-			_ = os.RemoveAll(stageRootDir)
-			return "", nil, fmt.Errorf("objstore: lock snapshot stage dir %q: %w", stageRootDir, lockErr)
+			return "", nil, fmt.Errorf("objstore: lock snapshot stage dir %q: %w", candRootDir, lockErr)
 		}
-		stageDir = filepath.Join(stageRootDir, "data")
-		if err := os.Mkdir(stageDir, 0o700); err != nil {
+		dataDir := filepath.Join(candRootDir, "data")
+		if mkDataErr := os.Mkdir(dataDir, 0o700); mkDataErr != nil {
 			releaseRoot()
-			_ = os.RemoveAll(stageRootDir)
-			_ = os.Remove(stageOwnerLockPath(stageRootDir))
-			unlockStage()
-			return "", nil, fmt.Errorf("objstore: create snapshot stage data dir %q: %w", stageDir, err)
+			_ = os.RemoveAll(candRootDir)
+			_ = os.Remove(stageOwnerLockPath(candRootDir))
+			unlock()
+			return "", nil, fmt.Errorf("objstore: create snapshot stage data dir %q: %w", dataDir, mkDataErr)
 		}
+		stageRootDir = candRootDir
+		stageDir = dataDir
+		stageNonce = nonce
+		unlockStage = unlock
+		break
+	}
+	if stageRootDir == "" {
+		releaseRoot()
+		return "", nil, fmt.Errorf("objstore: failed to allocate unique snapshot stage dir and owner lock after %d attempts", maxStageDirAllocAttempts)
 	}
 	releaseRoot()
 	stageRootInfo, statErr := os.Lstat(stageRootDir)
@@ -627,15 +647,33 @@ func StageSnapshotDir(ctx context.Context, dbDir string, opts StageDirOptions) (
 			return "", nil, fmt.Errorf("objstore: stat snapshot stage data dir %q: %w", stageDir, statErr)
 		}
 	}
-	var cleanupOnce sync.Once
+	var (
+		cleanupMu sync.Mutex
+		cleaned   bool
+	)
 	cleanup = func() {
-		cleanupOnce.Do(func() {
-			removedDir, rmErr := removeStageDirContentsThenDir(stageRootDir, stageRootInfo, stageNonce)
-			if hasSiblingLock && rmErr == nil && removedDir {
-				_ = os.Remove(stageOwnerLockPath(stageRootDir))
+		cleanupMu.Lock()
+		defer cleanupMu.Unlock()
+		if cleaned {
+			return
+		}
+		removedDir, rmErr := removeStageDirContentsThenDir(stageRootDir, stageRootInfo, stageNonce)
+		if rmErr != nil {
+			if opts.OnCleanupError != nil {
+				opts.OnCleanupError(rmErr)
 			}
-			unlockStage()
-		})
+			return
+		}
+		if hasSiblingLock && removedDir {
+			if rmLockErr := os.Remove(stageOwnerLockPath(stageRootDir)); rmLockErr != nil && !errors.Is(rmLockErr, os.ErrNotExist) {
+				if opts.OnCleanupError != nil {
+					opts.OnCleanupError(rmLockErr)
+				}
+				return
+			}
+		}
+		unlockStage()
+		cleaned = true
 	}
 
 	if err := checkLocalMaterializedSnapshot(resolvedDir); err != nil {
@@ -738,7 +776,12 @@ func StageSnapshotDir(ctx context.Context, dbDir string, opts StageDirOptions) (
 			if verifyErr == nil {
 				return stageDir, cleanup, nil
 			}
-			if errors.Is(verifyErr, ErrStagingBudgetExceeded) || errors.Is(verifyErr, crypto.ErrMissingKeyRing) {
+			var cbErr *verifierCallbackError
+			if errors.As(verifyErr, &cbErr) {
+				cleanup()
+				return "", nil, fmt.Errorf("objstore: verify live snapshot copy: %w", cbErr.err)
+			}
+			if !errors.Is(verifyErr, errUnfinishedIndexSwap) && !errors.Is(verifyErr, os.ErrNotExist) {
 				cleanup()
 				return "", nil, verifyErr
 			}
@@ -791,6 +834,13 @@ func reserveRebindBudget(stageDir string, budget *stagingByteBudget) error {
 	return budget.add(total, "durable-root-rebind")
 }
 
+type verifierCallbackError struct {
+	err error
+}
+
+func (e *verifierCallbackError) Error() string { return e.err.Error() }
+func (e *verifierCallbackError) Unwrap() error { return e.err }
+
 func verifyPrivateStagedCopy(ctx context.Context, stageDir string, budget *stagingByteBudget, label string, verifyFn func(context.Context, string) error) error {
 	// Charge the durable-root rebind upper bound against the shared byte budget
 	// before rebinding creates a second copy of index.db/index.db.primary and
@@ -801,12 +851,14 @@ func verifyPrivateStagedCopy(ctx context.Context, stageDir string, budget *stagi
 	// Rebind durable-root physical identities inside the private stageDir copy
 	// so engine verification opens the copied files rather than rejecting them
 	// for differing from the source directory's inodes. Never touch the source.
-	if err := db.RebindDurableRootSnapshotLayoutWithRemotePathsV1(ctx, stageDir, "", nil); err != nil {
+	// Uses inode-preserving move fallback (and copy fallback for format.json)
+	// if the staging filesystem rejects hard links.
+	if err := db.RebindDurableRootSnapshotPrivateStageV1(ctx, stageDir); err != nil {
 		return fmt.Errorf("objstore: verify %s copy: %w", label, err)
 	}
 	if verifyFn != nil {
 		if err := verifyFn(ctx, stageDir); err != nil {
-			return fmt.Errorf("objstore: verify %s copy: %w", label, err)
+			return &verifierCallbackError{err: err}
 		}
 		return nil
 	}

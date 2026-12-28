@@ -878,6 +878,48 @@ func TestDocumentConstraintsSQLWriteGuard(t *testing.T) {
 	if bsWinVal != "escaped_ok" || bsRN != 1 {
 		t.Fatalf("tx window backslash row = (%q, %d), want (escaped_ok, 1)", bsWinVal, bsRN)
 	}
+
+	// 25. Nested JSON traversal paths (payload.city) must NOT be escaped inside
+	//     transactional projections on constrained document collections.
+	_, err = mgr.CreateCollection(&collections.CollectionMeta{
+		Name: "doc_nested_json",
+		Options: collections.CollectionOptions{
+			Engine:         collections.EngineDocument,
+			DocumentFormat: collections.DocumentFormatJSON,
+			DocumentConstraints: &collections.DocumentConstraints{
+				Columns: []collections.DocumentColumnConstraint{
+					{Name: "id", Type: collections.RowColInt64, DeclaredType: "BIGINT", NotNull: true, PrimaryKey: true},
+					{Name: "payload", Type: collections.RowColJSON, NotNull: true},
+				},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateCollection(doc_nested_json): %v", err)
+	}
+	njCol, err := mgr.OpenCollection("doc_nested_json")
+	if err != nil {
+		t.Fatalf("OpenCollection(doc_nested_json): %v", err)
+	}
+	if _, err := njCol.Insert([]byte("n1"), []byte(`{"id":1,"payload":{"city":"Paris"}}`)); err != nil {
+		t.Fatalf("njCol.Insert(n1): %v", err)
+	}
+	if _, err := njCol.Insert([]byte("n2"), []byte(`{"id":2,"payload":{"city":"Berlin"}}`)); err != nil {
+		t.Fatalf("njCol.Insert(n2): %v", err)
+	}
+	txNJ, err := db.Begin()
+	if err != nil {
+		t.Fatalf("Begin(txNJ): %v", err)
+	}
+	var gotCity string
+	if err := txNJ.QueryRow(`SELECT payload.city FROM doc_nested_json WHERE payload.city = 'Paris'`).Scan(&gotCity); err != nil {
+		_ = txNJ.Rollback()
+		t.Fatalf("tx SELECT payload.city WHERE payload.city = 'Paris': %v", err)
+	}
+	_ = txNJ.Rollback()
+	if gotCity != "Paris" {
+		t.Fatalf("tx nested payload.city = %q, want Paris", gotCity)
+	}
 }
 
 func TestDocumentConstraintsTxCTAS(t *testing.T) {

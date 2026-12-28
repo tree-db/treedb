@@ -4561,6 +4561,12 @@ func (c *connHandler) lookupScopeSource(name string, explicitSchema bool, param 
 	if schema := c.lookupRowSchema(name); schema != nil && len(schema.Columns) > 0 {
 		return schema, nil, nil
 	}
+	if meta, ok := c.lookupCollectionMeta(name); ok {
+		if dcCols := docConstraintsCols(meta); len(dcCols) > 0 {
+			oids, pop := colDescOIDMap(dcCols)
+			return nil, oids, pop
+		}
+	}
 	if describeViewFields {
 		if cols, hasPopulate, ok := c.describeViewCols(name, seenViews, views); ok &&
 			(hasPopulate || (views != nil && views.recheck)) {

@@ -81,4 +81,80 @@ func TestPGWireDocumentConstraintsPreparedDescribe(t *testing.T) {
 	}
 	expectMsg(t, c, respCommandComplete)
 	expectReady(t, c, 'I')
+
+	// Explicit projection: SELECT age, name FROM doc_pw
+	c.writeParse("doc_pw_proj", "SELECT age, name FROM doc_pw", nil)
+	c.writeDescribe('S', "doc_pw_proj")
+	c.writeSync()
+
+	expectMsg(t, c, respParseComplete)
+	typ, _, err = c.readMsg()
+	if err != nil || typ != respParamDescription {
+		t.Fatalf("expected ParameterDescription for proj, got %q err=%v", typ, err)
+	}
+	typ, payload, err = c.readMsg()
+	if err != nil || typ != respRowDescription {
+		t.Fatalf("expected RowDescription for proj, got %q err=%v", typ, err)
+	}
+	projCols := parseRowDescription(payload)
+	wantProj := []colDesc{
+		{Name: "age", OID: OIDInt4},
+		{Name: "name", OID: OIDText},
+	}
+	if len(projCols) != len(wantProj) || projCols[0].Name != wantProj[0].Name || projCols[0].OID != wantProj[0].OID || projCols[1].Name != wantProj[1].Name || projCols[1].OID != wantProj[1].OID {
+		t.Fatalf("Describe('S') proj cols = %+v, want %+v", projCols, wantProj)
+	}
+	expectReady(t, c, 'I')
+
+	c.writeBind("", "doc_pw_proj", nil, nil, nil)
+	c.writeExecute("", 0)
+	c.writeSync()
+	expectMsg(t, c, respBindComplete)
+	typ, rowPayload, err = c.readMsg()
+	if err != nil || typ != respDataRow {
+		t.Fatalf("expected DataRow for proj, got %q err=%v", typ, err)
+	}
+	vals = parseDataRow(rowPayload)
+	if len(vals) != 2 || string(vals[0]) != "33" || string(vals[1]) != "ada" {
+		t.Fatalf("proj DataRow vals = %q, want [33 ada]", vals)
+	}
+	expectMsg(t, c, respCommandComplete)
+	expectReady(t, c, 'I')
+
+	// Explicit projection with expressions: SELECT id, NULLIF(age, 0), age % 10 FROM doc_pw
+	// (Note: OpAdd sets MayOverflowInt64 so wire Describe intentionally reports OIDText;
+	// NULLIF and OpMod preserve concrete int OIDs and prove scope propagation.)
+	c.writeParse("doc_pw_expr", "SELECT id, NULLIF(age, 0), age % 10 FROM doc_pw", nil)
+	c.writeDescribe('S', "doc_pw_expr")
+	c.writeSync()
+
+	expectMsg(t, c, respParseComplete)
+	typ, _, err = c.readMsg()
+	if err != nil || typ != respParamDescription {
+		t.Fatalf("expected ParameterDescription for expr, got %q err=%v", typ, err)
+	}
+	typ, payload, err = c.readMsg()
+	if err != nil || typ != respRowDescription {
+		t.Fatalf("expected RowDescription for expr, got %q err=%v", typ, err)
+	}
+	exprCols := parseRowDescription(payload)
+	if len(exprCols) != 3 || exprCols[0].Name != "id" || exprCols[0].OID != OIDInt8 || exprCols[1].OID != OIDInt4 || exprCols[2].OID != OIDInt8 {
+		t.Fatalf("Describe('S') expr cols = %+v, want [id(OIDInt8), NULLIF(OIDInt4), mod(OIDInt8)]", exprCols)
+	}
+	expectReady(t, c, 'I')
+
+	c.writeBind("", "doc_pw_expr", nil, nil, nil)
+	c.writeExecute("", 0)
+	c.writeSync()
+	expectMsg(t, c, respBindComplete)
+	typ, rowPayload, err = c.readMsg()
+	if err != nil || typ != respDataRow {
+		t.Fatalf("expected DataRow for expr, got %q err=%v", typ, err)
+	}
+	vals = parseDataRow(rowPayload)
+	if len(vals) != 3 || string(vals[0]) != "1" || string(vals[1]) != "33" || string(vals[2]) != "3" {
+		t.Fatalf("expr DataRow vals = %q, want [1 33 3]", vals)
+	}
+	expectMsg(t, c, respCommandComplete)
+	expectReady(t, c, 'I')
 }

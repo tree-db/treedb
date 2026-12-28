@@ -7180,11 +7180,33 @@ func escapeRowFieldProjectorPath(name string) string {
 }
 
 func escapeRowFieldProjectorPathsForMeta(meta collections.CollectionMeta, paths []string) []string {
-	if meta.Options.DocumentConstraints == nil || len(meta.Options.DocumentConstraints.Columns) == 0 {
+	dc := meta.Options.DocumentConstraints
+	if dc == nil || len(dc.Columns) == 0 {
 		return paths
 	}
 	var escaped []string
 	for i, p := range paths {
+		if strings.IndexByte(p, '\\') < 0 && strings.IndexByte(p, '.') < 0 {
+			continue
+		}
+		isLiteral := false
+		for _, col := range dc.Columns {
+			if col.Name == p {
+				isLiteral = true
+				break
+			}
+		}
+		if !isLiteral && meta.Options.DeclaredColumns != nil {
+			for _, colName := range *meta.Options.DeclaredColumns {
+				if colName == p {
+					isLiteral = true
+					break
+				}
+			}
+		}
+		if !isLiteral {
+			continue
+		}
 		e := escapeRowFieldProjectorPath(p)
 		if e == p {
 			continue

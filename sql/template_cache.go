@@ -3,6 +3,7 @@ package sql
 import (
 	"database/sql/driver"
 	"strconv"
+	"strings"
 	"unsafe"
 
 	"treedb.dev/query"
@@ -664,6 +665,88 @@ func parseAutoParameterizedWithCacheInfo(
 	}
 	cache.putOwned(ownedTpl, stmt)
 	return stmt, params, true, false
+}
+
+// EphemeralParseLease holds a single-use parserLitArena attached to an
+// ephemeral parsed Stmt returned by ParseEphemeralAutoParamWithArena.
+// Callers must check Active() and defer Release() on an active lease so any
+// SelectStmt.ephemeralArena pointer is cleared and the arena is returned to
+// the freelist.
+type EphemeralParseLease struct {
+	sel   *SelectStmt
+	arena *parserLitArena
+}
+
+// Active reports whether the lease holds an active parserLitArena.
+func (l EphemeralParseLease) Active() bool { return l.arena != nil }
+
+// Release detaches any SelectStmt.ephemeralArena pointer and returns the
+// leased parserLitArena to the freelist. Release is idempotent and safe on a
+// nil or inactive lease.
+func (l *EphemeralParseLease) Release() {
+	if l == nil || l.arena == nil {
+		return
+	}
+	if l.sel != nil {
+		l.sel.ephemeralArena = nil
+		l.sel = nil
+	}
+	arena := l.arena
+	l.arena = nil
+	arena.release()
+}
+
+// ParseEphemeralAutoParamWithArena parses an ephemeral SQL string using this
+// Connector's ParseCache with general literal auto-parameterization. On
+// auto-parameterization bailout for large or many-literal SQL, it parses into
+// a pooled parserLitArena and returns an active EphemeralParseLease (attaching
+// sel.ephemeralArena for *SelectStmt) instead of polluting ParseCache.
+// Callers must release an active lease once execution of the returned Stmt
+// completes.
+func (c *Connector) ParseEphemeralAutoParamWithArena(
+	ephemeral string,
+	tplBuf []byte,
+	paramsBuf []ParamValue,
+) (Stmt, []ParamValue, EphemeralParseLease, error) {
+	cache := defaultParseCache
+	if c != nil && c.cfg.parseCache != nil {
+		cache = c.cfg.parseCache
+	}
+	stmt, params, ok, tooManyLiterals := parseAutoParameterizedWithCacheInfo(cache, ephemeral, tplBuf, paramsBuf)
+	if ok {
+		return stmt, params, EphemeralParseLease{}, nil
+	}
+	if cached, hit := cache.Get(ephemeral); hit {
+		return cached, nil, EphemeralParseLease{}, nil
+	}
+	if len(ephemeral) > maxAutoParamSQLLen || (tooManyLiterals && len(ephemeral) >= ephemeralLargeLiteralSQLMinLen) {
+		cloned := strings.Clone(ephemeral)
+		arena := acquireParserLitArena()
+		stmt, err := parseSQLWithLitArena(cloned, true, arena)
+		if err != nil {
+			arena.release()
+			return nil, nil, EphemeralParseLease{}, err
+		}
+		switch s := stmt.(type) {
+		case *SelectStmt:
+			s.ephemeralArena = arena
+			return stmt, nil, EphemeralParseLease{sel: s, arena: arena}, nil
+		case *InsertStmt, *UpdateStmt, *DeleteStmt:
+			return stmt, nil, EphemeralParseLease{arena: arena}, nil
+		default:
+			// Non-SELECT/non-DML statements (e.g. PREPARE, CREATE VIEW) may
+			// retain AST nodes beyond this call, so leave the arena unpooled
+			// for GC.
+			return stmt, nil, EphemeralParseLease{}, nil
+		}
+	}
+	cloned := strings.Clone(ephemeral)
+	stmt, err := parseSQL(cloned, true)
+	if err != nil {
+		return nil, nil, EphemeralParseLease{}, err
+	}
+	cache.putOwned(cloned, stmt)
+	return stmt, nil, EphemeralParseLease{}, nil
 }
 
 // ParseEphemeralAutoParam parses an ephemeral SQL string using this Connector's

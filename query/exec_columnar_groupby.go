@@ -4068,6 +4068,10 @@ func (cp *CompiledPlan) execColumnarPairHashCountDistinct(
 			if ws != nil {
 				ws.lutScratch = lutScratch
 				ws.lutScratch2 = lutScratch2
+			} else if filterMode == dictFilterEmpty {
+				lutScratch = nil
+				lutScratch2 = nil
+				sameColCaches[workerID].release()
 			}
 			if filterMode == dictFilterEmpty {
 				return nil

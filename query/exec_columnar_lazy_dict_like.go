@@ -177,13 +177,19 @@ func (c *columnarLazyDictLikeCache) ensureSlotLUT(slot *lazyDictPredSlot, dLen i
 		}
 		return slot.lut, nil
 	}
+	if cap(slot.lut) > 0 {
+		old := slot.lut
+		for j := range c.cheapLUTs {
+			if len(c.cheapLUTs[j]) > 0 && &c.cheapLUTs[j][0] == &old[0] {
+				c.cheapLUTs[j] = nil
+			}
+		}
+		slot.lut = nil
+		releaseLazyDictLUT(old)
+	}
 	if slot.accounted > 0 && c.curMem != nil {
 		c.curMem.Add(-slot.accounted)
 		slot.accounted = 0
-	}
-	if cap(slot.lut) > 0 {
-		releaseLazyDictLUT(slot.lut)
-		slot.lut = nil
 	}
 	need := int64(dLen)
 	if c.maxMem > 0 && c.curMem != nil && !tryReserveAtomicMem(c.curMem, c.peakMem, need, c.maxMem) {
@@ -219,22 +225,22 @@ func (c *columnarLazyDictLikeCache) reset() {
 }
 
 func (c *columnarLazyDictLikeCache) release() {
-	for i := range c.slots {
-		if c.slots[i].accounted > 0 && c.curMem != nil {
-			c.curMem.Add(-c.slots[i].accounted)
-			c.slots[i].accounted = 0
-		}
-		if cap(c.slots[i].lut) > 0 {
-			releaseLazyDictLUT(c.slots[i].lut)
-			c.slots[i].lut = nil
-		}
-		c.slots[i] = lazyDictPredSlot{}
-	}
-	c.slots = c.slots[:0]
 	clear(c.cheapLUTs)
 	c.cheapLUTs = c.cheapLUTs[:0]
 	c.cheapOrder = c.cheapOrder[:0]
 	c.likeOrder = c.likeOrder[:0]
+	for i := range c.slots {
+		acc := c.slots[i].accounted
+		old := c.slots[i].lut
+		c.slots[i] = lazyDictPredSlot{}
+		if cap(old) > 0 {
+			releaseLazyDictLUT(old)
+		}
+		if acc > 0 && c.curMem != nil {
+			c.curMem.Add(-acc)
+		}
+	}
+	c.slots = c.slots[:0]
 	c.budgetErr = nil
 	c.orderer.release()
 }

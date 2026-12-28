@@ -3010,6 +3010,13 @@ func (cp *CompiledPlan) execColumnarDictKeyPartitionedCountDistinct(
 			if sc != nil {
 				sc.lutScratch = lutScratch
 				sc.lutScratch2 = lutScratch2
+			} else {
+				// No worker scratch state owns these buffers yet; refund on empty return.
+				if filterMode == dictFilterEmpty {
+					lutScratch = nil
+					lutScratch2 = nil
+					sameColCaches[workerID].release()
+				}
 			}
 			if filterMode == dictFilterEmpty {
 				return nil

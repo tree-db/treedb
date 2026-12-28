@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -303,19 +304,25 @@ func TestAcquireSharedReuseBrowserStyle(t *testing.T) {
 	}
 
 	// Replacing the file at path with a different inode must NOT reuse r1's lock.
-	moved := path + ".old"
-	if err := os.Rename(path, moved); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(path, []byte("new-inode"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if unexpected, err := AcquireShared(path); !errors.Is(err, ErrLocked) {
-		if unexpected != nil {
-			_ = unexpected.Close()
+	// Windows rejects renaming a file while an open handle is held.
+	t.Run("RenameReplacement", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("Windows rejects renaming an open lock file")
 		}
-		t.Fatalf("AcquireShared after inode replacement = %v, want ErrLocked", err)
-	}
+		moved := path + ".old"
+		if err := os.Rename(path, moved); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte("new-inode"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if unexpected, err := AcquireShared(path); !errors.Is(err, ErrLocked) {
+			if unexpected != nil {
+				_ = unexpected.Close()
+			}
+			t.Fatalf("AcquireShared after inode replacement = %v, want ErrLocked", err)
+		}
+	})
 
 	// Closing r1 and r2 still keeps the lock held while r2Retained is open.
 	if err := r1.Close(); err != nil {

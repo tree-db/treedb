@@ -4,7 +4,10 @@ package objstore
 
 import (
 	"context"
+	"crypto/subtle"
 	"errors"
+	"fmt"
+	"io"
 	"os"
 )
 
@@ -42,4 +45,152 @@ func acquireStageDirLock(string) (string, func(), error) {
 
 func tryLockExistingStageDirForSweep(string, os.FileInfo) (string, func(), bool, error) {
 	return "", nil, false, errStageDirLockUnsupported
+}
+
+func clearDirContentsBound(dir string, expectedInfo os.FileInfo) error {
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	if expectedInfo != nil {
+		openedInfo, err := root.Stat(".")
+		if err != nil {
+			return err
+		}
+		if !os.SameFile(openedInfo, expectedInfo) {
+			return fmt.Errorf("objstore: snapshot stage directory %q changed during retry", dir)
+		}
+	}
+	dirFile, err := root.Open(".")
+	if err != nil {
+		return err
+	}
+	entries, err := dirFile.ReadDir(-1)
+	_ = dirFile.Close()
+	if err != nil {
+		return err
+	}
+	for _, entry := range entries {
+		if err := root.RemoveAll(entry.Name()); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func verifyStageDirNonceRoot(root *os.Root, expectedNonce string) (stageNonceStatus, error) {
+	if expectedNonce == "" {
+		return stageNonceMatch, nil
+	}
+	lstatInfo, err := root.Lstat(stageNonceFileName)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return stageNonceMissing, nil
+		}
+		return stageNonceMismatch, err
+	}
+	if !lstatInfo.Mode().IsRegular() {
+		return stageNonceMismatch, nil
+	}
+	f, err := root.Open(stageNonceFileName)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return stageNonceMissing, nil
+		}
+		return stageNonceMismatch, err
+	}
+	defer f.Close()
+	fdInfo, err := f.Stat()
+	if err != nil {
+		return stageNonceMismatch, err
+	}
+	if !fdInfo.Mode().IsRegular() || !os.SameFile(lstatInfo, fdInfo) {
+		return stageNonceMismatch, nil
+	}
+	want := []byte(expectedNonce + "\n")
+	buf, err := io.ReadAll(io.LimitReader(f, int64(len(want))+1))
+	if err != nil {
+		return stageNonceMismatch, err
+	}
+	if subtle.ConstantTimeCompare(buf, want) == 1 {
+		return stageNonceMatch, nil
+	}
+	return stageNonceMismatch, nil
+}
+
+func removeStageDirContentsThenDir(stageDir string, expectedInfo os.FileInfo, expectedNonce string) (bool, error) {
+	if linfo, err := os.Lstat(stageDir); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return false, nil
+		}
+		return false, err
+	} else if !linfo.IsDir() || (expectedInfo != nil && !os.SameFile(linfo, expectedInfo)) {
+		return false, nil
+	}
+	root, err := os.OpenRoot(stageDir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return false, nil
+		}
+		return false, err
+	}
+	defer root.Close()
+	openedInfo, err := root.Stat(".")
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return false, nil
+		}
+		return false, err
+	}
+	if expectedInfo != nil && !os.SameFile(openedInfo, expectedInfo) {
+		return false, nil
+	}
+	nonceStatus, err := verifyStageDirNonceRoot(root, expectedNonce)
+	if err != nil {
+		return false, err
+	}
+	if nonceStatus == stageNonceMismatch {
+		return false, nil
+	}
+	dirFile, err := root.Open(".")
+	if err != nil {
+		return false, err
+	}
+	entries, err := dirFile.ReadDir(-1)
+	_ = dirFile.Close()
+	if err != nil {
+		return false, err
+	}
+	if nonceStatus == stageNonceMissing {
+		if expectedInfo == nil || len(entries) != 0 {
+			return false, nil
+		}
+	} else {
+		for _, entry := range entries {
+			if err := root.RemoveAll(entry.Name()); err != nil {
+				return false, err
+			}
+		}
+	}
+	_ = root.Close()
+	if expectedInfo != nil {
+		curInfo, statErr := os.Lstat(stageDir)
+		if statErr != nil {
+			if errors.Is(statErr, os.ErrNotExist) {
+				return false, nil
+			}
+			return false, statErr
+		}
+		if !curInfo.IsDir() || !os.SameFile(curInfo, expectedInfo) {
+			return false, nil
+		}
+	}
+	if err := os.Remove(stageDir); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return false, nil
+		}
+		return false, err
+	}
+	return true, nil
 }

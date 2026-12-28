@@ -5,6 +5,7 @@ package objstore
 import (
 	"context"
 	"crypto/rand"
+	"crypto/subtle"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -15,7 +16,13 @@ import (
 	"sync"
 	"syscall"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
+
+var removeStageDirAtFunc = func(parentFD int, base string) error {
+	return unix.Unlinkat(parentFD, base, unix.AT_REMOVEDIR)
+}
 
 const (
 	stageDirLockSupported   = true
@@ -289,4 +296,257 @@ func tryLockExistingStageDirForSweep(dir string, expectedInfo os.FileInfo) (nonc
 	return nonce, func() {
 		once.Do(unlockAndClose)
 	}, true, nil
+}
+
+func openDirNoFollow(dir string) (int, error) {
+	return unix.Open(dir, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+}
+
+func openDirAtNoFollow(parentFD int, name string) (int, error) {
+	return unix.Openat(parentFD, name, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+}
+
+func sameStatFileInfo(st *unix.Stat_t, info os.FileInfo) bool {
+	if st == nil || info == nil || !info.IsDir() {
+		return false
+	}
+	want, ok := info.Sys().(*syscall.Stat_t)
+	if !ok || want == nil {
+		return false
+	}
+	return uint64(st.Dev) == uint64(want.Dev) && uint64(st.Ino) == uint64(want.Ino)
+}
+
+func readDirNamesFromFD(dirFD int) ([]string, error) {
+	dupFD, err := unix.FcntlInt(uintptr(dirFD), unix.F_DUPFD_CLOEXEC, 0)
+	if err != nil {
+		return nil, err
+	}
+	f := os.NewFile(uintptr(dupFD), ".")
+	defer f.Close()
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		return nil, err
+	}
+	return f.Readdirnames(-1)
+}
+
+func removeEntryTreeAt(dirFD int, name string) error {
+	if name == "" || name == "." || name == ".." {
+		return fmt.Errorf("objstore: refusing to remove invalid entry name %q", name)
+	}
+	err := unix.Unlinkat(dirFD, name, 0)
+	if err == nil || errors.Is(err, unix.ENOENT) {
+		return nil
+	}
+	if !errors.Is(err, unix.EISDIR) && !errors.Is(err, unix.EPERM) {
+		return err
+	}
+	subFD, openErr := openDirAtNoFollow(dirFD, name)
+	if openErr != nil {
+		if errors.Is(openErr, unix.ENOENT) {
+			return nil
+		}
+		if errors.Is(openErr, unix.ENOTDIR) || errors.Is(openErr, unix.ELOOP) {
+			return err
+		}
+		return openErr
+	}
+	entries, readErr := readDirNamesFromFD(subFD)
+	if readErr != nil {
+		_ = unix.Close(subFD)
+		return readErr
+	}
+	for _, child := range entries {
+		if rmErr := removeEntryTreeAt(subFD, child); rmErr != nil {
+			_ = unix.Close(subFD)
+			return rmErr
+		}
+	}
+	_ = unix.Close(subFD)
+	if rmErr := unix.Unlinkat(dirFD, name, unix.AT_REMOVEDIR); rmErr != nil && !errors.Is(rmErr, unix.ENOENT) {
+		return rmErr
+	}
+	return nil
+}
+
+func clearDirContentsBound(dir string, expectedInfo os.FileInfo) error {
+	dirFD, err := openDirNoFollow(dir)
+	if err != nil {
+		return err
+	}
+	defer unix.Close(dirFD)
+	if expectedInfo != nil {
+		var st unix.Stat_t
+		if err := unix.Fstat(dirFD, &st); err != nil {
+			return err
+		}
+		if !sameStatFileInfo(&st, expectedInfo) {
+			return fmt.Errorf("objstore: snapshot stage directory %q changed during retry", dir)
+		}
+	}
+	entries, err := readDirNamesFromFD(dirFD)
+	if err != nil {
+		return err
+	}
+	for _, name := range entries {
+		if err := removeEntryTreeAt(dirFD, name); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func verifyStageDirNonceFD(dirFD int, expectedNonce string) (stageNonceStatus, error) {
+	if expectedNonce == "" {
+		return stageNonceMatch, nil
+	}
+	fd, err := unix.Openat(dirFD, stageNonceFileName, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
+	if err != nil {
+		if errors.Is(err, unix.ENOENT) {
+			return stageNonceMissing, nil
+		}
+		if errors.Is(err, unix.ELOOP) || errors.Is(err, unix.ENOTDIR) || errors.Is(err, unix.EISDIR) {
+			return stageNonceMismatch, nil
+		}
+		return stageNonceMismatch, err
+	}
+	f := os.NewFile(uintptr(fd), stageNonceFileName)
+	defer f.Close()
+	var st unix.Stat_t
+	if err := unix.Fstat(fd, &st); err != nil {
+		return stageNonceMismatch, err
+	}
+	if st.Mode&unix.S_IFMT != unix.S_IFREG {
+		return stageNonceMismatch, nil
+	}
+	want := []byte(expectedNonce + "\n")
+	buf, err := io.ReadAll(io.LimitReader(f, int64(len(want))+1))
+	if err != nil {
+		return stageNonceMismatch, err
+	}
+	if subtle.ConstantTimeCompare(buf, want) == 1 {
+		return stageNonceMatch, nil
+	}
+	return stageNonceMismatch, nil
+}
+
+func restoreStageDirNonceFD(dirFD int, nonce string) {
+	if nonce == "" {
+		return
+	}
+	fd, err := unix.Openat(dirFD, stageNonceFileName, unix.O_WRONLY|unix.O_CREAT|unix.O_EXCL|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0o600)
+	if err != nil {
+		return
+	}
+	f := os.NewFile(uintptr(fd), stageNonceFileName)
+	_, _ = f.WriteString(nonce + "\n")
+	_ = f.Close()
+}
+
+// removeStageDirContentsThenDir opens stageDir relative to its parent via
+// openat(O_DIRECTORY|O_NOFOLLOW), verifies fstat matches expectedInfo (when
+// non-nil) and the regular-file per-stage nonce inside <stageDir>/.treedb-stage-nonce
+// (opened with O_NOFOLLOW|O_NONBLOCK) matches expectedNonce (when non-empty),
+// removes every entry via unlinkat relative to the pinned dirFD, and removes
+// stageDir itself via atomic unlinkat(AT_REMOVEDIR).
+//
+// If the nonce file is missing (for instance after a crash between unlinking
+// the nonce and rmdir), a strictly empty directory whose identity matches
+// expectedInfo is removed via atomic unlinkat(AT_REMOVEDIR). Any non-empty
+// directory missing its nonce, mismatched nonce/identity, FIFO, or symlink is
+// left untouched and (false, nil) is returned. If the final rmdir fails after
+// unlinking the nonce, the nonce file is best-effort restored on the pinned
+// dirFD so the next sweep retains full proof.
+func removeStageDirContentsThenDir(stageDir string, expectedInfo os.FileInfo, expectedNonce string) (bool, error) {
+	parentPath := filepath.Dir(stageDir)
+	base := filepath.Base(stageDir)
+	parentFD, err := openDirNoFollow(parentPath)
+	if err != nil {
+		if errors.Is(err, unix.ENOENT) || errors.Is(err, unix.ELOOP) || errors.Is(err, unix.ENOTDIR) {
+			return false, nil
+		}
+		return false, err
+	}
+	defer unix.Close(parentFD)
+
+	dirFD, err := openDirAtNoFollow(parentFD, base)
+	if err != nil {
+		if errors.Is(err, unix.ENOENT) || errors.Is(err, unix.ELOOP) || errors.Is(err, unix.ENOTDIR) {
+			return false, nil
+		}
+		return false, err
+	}
+	defer unix.Close(dirFD)
+
+	var st unix.Stat_t
+	if err := unix.Fstat(dirFD, &st); err != nil {
+		if errors.Is(err, unix.ENOENT) {
+			return false, nil
+		}
+		return false, err
+	}
+	if expectedInfo != nil && !sameStatFileInfo(&st, expectedInfo) {
+		return false, nil
+	}
+	nonceStatus, err := verifyStageDirNonceFD(dirFD, expectedNonce)
+	if err != nil {
+		return false, err
+	}
+	if nonceStatus == stageNonceMismatch {
+		return false, nil
+	}
+	entries, err := readDirNamesFromFD(dirFD)
+	if err != nil {
+		return false, err
+	}
+	removedNonce := false
+	if nonceStatus == stageNonceMissing {
+		// Only reclaim a strictly empty leftover shell with matching dev:ino
+		// via kernel-atomic rmdir(2); never delete contents without nonce proof.
+		if expectedInfo == nil || len(entries) != 0 {
+			return false, nil
+		}
+	} else {
+		// Remove all payload entries before deleting the per-stage nonce proof so
+		// an interrupted cleanup preserves both the nonce and sibling owner lock
+		// for the next sweep.
+		var nonceEntry string
+		for _, name := range entries {
+			if expectedNonce != "" && name == stageNonceFileName {
+				nonceEntry = name
+				continue
+			}
+			if err := removeEntryTreeAt(dirFD, name); err != nil {
+				return false, err
+			}
+		}
+		if nonceEntry != "" {
+			if err := unix.Unlinkat(dirFD, nonceEntry, 0); err != nil && !errors.Is(err, unix.ENOENT) {
+				return false, err
+			}
+			removedNonce = true
+		}
+	}
+	if expectedInfo != nil {
+		var curSt unix.Stat_t
+		if err := unix.Fstatat(parentFD, base, &curSt, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+			if errors.Is(err, unix.ENOENT) {
+				return false, nil
+			}
+			return false, err
+		}
+		if curSt.Mode&unix.S_IFMT != unix.S_IFDIR || !sameStatFileInfo(&curSt, expectedInfo) {
+			return false, nil
+		}
+	}
+	if err := removeStageDirAtFunc(parentFD, base); err != nil {
+		if errors.Is(err, unix.ENOENT) {
+			return false, nil
+		}
+		if removedNonce {
+			restoreStageDirNonceFD(dirFD, expectedNonce)
+		}
+		return false, err
+	}
+	return true, nil
 }

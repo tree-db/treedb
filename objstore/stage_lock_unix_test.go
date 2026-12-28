@@ -10,6 +10,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 func writeStageOwnerMarker(t *testing.T, dir string) string {
@@ -491,10 +493,10 @@ func TestSweepStaleSnapshotStageDirs_EmptyShellAndRemoveFailureRetry(t *testing.
 		t.Fatal(err)
 	}
 	wantMarker := writeStageOwnerMarker(t, retryDir)
-	origRemove := removeStageDirFunc
+	origRemove := removeStageDirAtFunc
 	injectedErr := errors.New("injected rmdir failure")
-	removeStageDirFunc = func(string) error { return injectedErr }
-	t.Cleanup(func() { removeStageDirFunc = origRemove })
+	removeStageDirAtFunc = func(int, string) error { return injectedErr }
+	t.Cleanup(func() { removeStageDirAtFunc = origRemove })
 
 	removed, err := SweepStaleSnapshotStageDirs(stagingRoot)
 	if !errors.Is(err, injectedErr) || removed != 0 {
@@ -507,7 +509,7 @@ func TestSweepStaleSnapshotStageDirs_EmptyShellAndRemoveFailureRetry(t *testing.
 		t.Fatalf("expected nonce file restored after final remove failure, lstat err=%v", statErr)
 	}
 
-	removeStageDirFunc = origRemove
+	removeStageDirAtFunc = origRemove
 	removed, err = SweepStaleSnapshotStageDirs(stagingRoot)
 	if err != nil || removed != 1 {
 		t.Fatalf("expected retry sweep to reclaim retryDir (1, nil), got (%d, %v)", removed, err)
@@ -571,5 +573,126 @@ func TestSweepStaleSnapshotStageDirs_EmptyShellAndRemoveFailureRetry(t *testing.
 	}
 	if got, readErr := os.ReadFile(keepFile); readErr != nil || string(got) != "keep" {
 		t.Fatalf("expected non-empty dir preserved, got=(%q, %v)", got, readErr)
+	}
+}
+
+func TestSweepStaleSnapshotStageDirs_SymlinkStageAndFIFONonceAndBoundRetry(t *testing.T) {
+	base := t.TempDir()
+	stagingRoot := filepath.Join(base, "stage-root")
+	if err := os.MkdirAll(stagingRoot, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	// (a) removeStageDirContentsThenDir must never follow a symlink at stageDir.
+	realTarget := filepath.Join(base, "real-target")
+	if err := os.MkdirAll(realTarget, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	targetInfo, err := os.Lstat(realTarget)
+	if err != nil {
+		t.Fatal(err)
+	}
+	nonce, unlock, err := acquireStageDirLock(realTarget)
+	if err != nil {
+		t.Fatal(err)
+	}
+	unlock()
+	keepTarget := filepath.Join(realTarget, "keep.txt")
+	if err := os.WriteFile(keepTarget, []byte("precious"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	symStage := filepath.Join(stagingRoot, "treedb-snap-symlink-stage")
+	if err := os.Symlink(realTarget, symStage); err != nil {
+		t.Fatal(err)
+	}
+	removed, err := removeStageDirContentsThenDir(symStage, targetInfo, nonce)
+	if err != nil || removed {
+		t.Fatalf("expected symlink stage untouched (false, nil), got (%t, %v)", removed, err)
+	}
+	if got, readErr := os.ReadFile(keepTarget); readErr != nil || string(got) != "precious" {
+		t.Fatalf("symlink target disturbed: got=(%q, %v)", got, readErr)
+	}
+
+	// (b) A FIFO at .treedb-stage-nonce must never block and must be rejected.
+	fifoStage := filepath.Join(stagingRoot, "treedb-snap-fifo-nonce")
+	if err := os.MkdirAll(fifoStage, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	fifoInfo, err := os.Lstat(fifoStage)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const staleNonce = "0123456789abcdef0123456789abcdef"
+	fifoMarker, ok := formatStageOwnerMarker(fifoInfo, staleNonce)
+	if !ok {
+		t.Fatal("formatStageOwnerMarker failed")
+	}
+	if err := os.WriteFile(stageOwnerLockPath(fifoStage), []byte(fifoMarker), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := unix.Mkfifo(filepath.Join(fifoStage, stageNonceFileName), 0o600); err != nil {
+		t.Fatalf("Mkfifo: %v", err)
+	}
+	done := make(chan struct{})
+	var swept int
+	var sweepErr error
+	go func() {
+		swept, sweepErr = SweepStaleSnapshotStageDirs(stagingRoot)
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("SweepStaleSnapshotStageDirs blocked on FIFO .treedb-stage-nonce")
+	}
+	if sweepErr != nil || swept != 0 {
+		t.Fatalf("expected FIFO nonce stage skipped (0, nil), got (%d, %v)", swept, sweepErr)
+	}
+	if _, statErr := os.Lstat(fifoStage); statErr != nil {
+		t.Fatalf("expected FIFO stage dir preserved, lstat err=%v", statErr)
+	}
+
+	// (c) clearDirContentsBound fails closed if the directory is swapped.
+	origRetry := filepath.Join(base, "retry-orig")
+	if err := os.MkdirAll(origRetry, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	origInfo, err := os.Lstat(origRetry)
+	if err != nil {
+		t.Fatal(err)
+	}
+	movedRetry := origRetry + ".moved"
+	if err := os.Rename(origRetry, movedRetry); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(origRetry, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	replacementKeep := filepath.Join(origRetry, "keep-replacement.txt")
+	if err := os.WriteFile(replacementKeep, []byte("stay"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := clearDirContentsBound(origRetry, origInfo); err == nil {
+		t.Fatal("expected clearDirContentsBound to fail when directory identity changed")
+	}
+	if got, readErr := os.ReadFile(replacementKeep); readErr != nil || string(got) != "stay" {
+		t.Fatalf("replacement dir content disturbed by clearDirContentsBound: got=(%q, %v)", got, readErr)
+	}
+
+	// (d) StageSnapshotDir with an explicit StagingRoot fails closed when
+	// os.TempDir() cannot be stated, rather than creating an unsweepable stage.
+	dbDir := filepath.Join(base, "db")
+	d := openStagingTestDB(t, dbDir)
+	defer func() { _ = d.Close() }()
+	missingTmp := filepath.Join(base, "does-not-exist-tmp")
+	t.Setenv("TMPDIR", missingTmp)
+	t.Setenv("TMP", missingTmp)
+	t.Setenv("TEMP", missingTmp)
+	if dir, cleanup, err := StageSnapshotDir(context.Background(), dbDir, StageDirOptions{
+		StagingRoot: stagingRoot,
+		Checkpoint:  func(context.Context) error { return d.Checkpoint() },
+	}); err == nil {
+		cleanup()
+		t.Fatalf("expected error when os.TempDir() is unavailable with explicit StagingRoot, got dir=%q", dir)
 	}
 }

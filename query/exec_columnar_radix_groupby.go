@@ -3857,7 +3857,7 @@ func releaseRadixLocalPreAgg(lp *radixLocalPreAgg) {
 		return
 	}
 	if lp.isFlatI64 {
-		if lp.disabled && cap(lp.flatI64) == 0 {
+		if cap(lp.flatI64) == 0 {
 			return
 		}
 		if int64(cap(lp.flatI64))*radixFlatI64SlotBytes > radixMaxPooledLocalPreAgg {
@@ -3871,7 +3871,7 @@ func releaseRadixLocalPreAgg(lp *radixLocalPreAgg) {
 		radixLocalPreAggFlatI64Pool.Put(lp)
 		return
 	}
-	if lp.disabled && cap(lp.slotMeta) == 0 {
+	if cap(lp.slotMeta) == 0 {
 		return
 	}
 	totalCap := int64(cap(lp.slotMeta))*2 +
@@ -13037,13 +13037,12 @@ func tryLocalPreAggDenseI64DictCountStar[C ~int64 | ~uint32](
 	return true, 0, nil, nil
 }
 
-// radixSample256Int64NearUnique performs a zero-allocation 256-row cardinality
-// probe on a leading dense int64 key column using a 2 KiB stack tag table.
-// Returning true (>= 245/256 = 95.7% distinct, calibrated to maxEntries=4096)
-// guarantees that any single or composite group key beginning with vals[0..255]
-// has >= 95.7% distinct tuples in that window, avoiding radixLocalPreAgg
-// allocation and probe/flush overhead on unique streams (e.g. Q32 WatchID).
-func radixSample256Int64NearUnique(vals []int64) bool {
+// radixSample256SliceNearUnique performs a zero-allocation 256-row batch-local
+// cardinality probe on a dense key or dictionary-code slice using a 2 KiB stack
+// tag table. Returning true (>= 245/256 = 95.7% distinct in the current batch,
+// calibrated to maxEntries=4096) guarantees that any single or composite group
+// key containing vals[0..255] has >= 95.7% distinct tuples in that window.
+func radixSample256SliceNearUnique[T ~int64 | ~uint32](vals []T) bool {
 	if len(vals) < 256 {
 		return false
 	}
@@ -13068,6 +13067,10 @@ func radixSample256Int64NearUnique(vals []int64) bool {
 		}
 	}
 	return distinct >= 245
+}
+
+func radixSample256Int64NearUnique(vals []int64) bool {
+	return radixSample256SliceNearUnique(vals)
 }
 
 func tryLocalPreAggDenseI64I64DictCountStar[C1, C2 ~int64 | ~uint32](
@@ -13604,7 +13607,20 @@ func (cp *CompiledPlan) tryLocalPreAggBatch(
 	filtered bool,
 	matched []int,
 ) (done bool, startRow int, remMatched []int, err error) {
-	if !plan.supportsLocalPreAgg || store.isPreAggDisabled() {
+	if !plan.supportsLocalPreAgg {
+		return false, 0, matched, nil
+	}
+	if store.isPreAggDisabled() {
+		if w.localPreAgg == nil {
+			w.localPreAgg = &radixLocalPreAgg{
+				plan:      plan,
+				sem:       cp.opts.NullSemantics,
+				isFlatI64: plan.useFlatI64Table(),
+				disabled:  true,
+			}
+		} else {
+			w.localPreAgg.disabled = true
+		}
 		return false, 0, matched, nil
 	}
 	var sc *collections.ProjectedColumnSlice
@@ -13620,13 +13636,6 @@ func (cp *CompiledPlan) tryLocalPreAggBatch(
 		if dLen <= 0 {
 			return false, 0, matched, nil
 		}
-		// Part/slice dictionary cardinality metadata gate: if the part's string
-		// dictionary already has >= 93.75% as many distinct entries as rows in
-		// the batch, any group key containing sc has < 6.25% duplicate rows.
-		if !filtered && batch.Visible == nil && batch.Rows >= 64 && dLen*16 >= batch.Rows*15 {
-			store.recordPreAggWindow(dLen*21 > batch.Rows*20, true)
-			return false, 0, matched, nil
-		}
 		strCodes = sc.DictCodes
 		strCodesU32 = sc.DictCodesU32
 		scValid = sc.Valid
@@ -13636,18 +13645,24 @@ func (cp *CompiledPlan) tryLocalPreAggBatch(
 	}
 
 	if w.localPreAgg == nil {
-		// Before allocating a per-worker local pre-agg table, sample 256 rows of
-		// a non-computed dense leading int64 key on stack (2 KiB, 0 allocs).
-		if !filtered && batch.Visible == nil && batch.Rows >= 512 && plan.numIntKeys >= 1 && !plan.intKeys[0].isComputed() {
-			c0 := &batch.Columns[plan.intKeys[0].colSlot]
-			if c0.Valid == nil && c0.Missing == nil && len(c0.Int64s) >= 256 {
-				if radixSample256Int64NearUnique(c0.Int64s[:256]) {
-					store.recordPreAggWindow(true, true)
-					return false, 0, matched, nil
-				}
+		if _, _, ok := chooseRadixLocalPreAggSize(plan, perWorkerPreAggBudget); !ok {
+			w.localPreAgg = &radixLocalPreAgg{
+				plan:      plan,
+				sem:       cp.opts.NullSemantics,
+				isFlatI64: plan.useFlatI64Table(),
+				disabled:  true,
 			}
+			return false, 0, matched, nil
 		}
-		w.localPreAgg = acquireRadixLocalPreAgg(plan, cp.opts.NullSemantics, perWorkerPreAggBudget)
+		// Start with a lightweight zero-slice strike tracker; backing hash-table
+		// slices are materialized only once the batch-local 256-row uniqueness
+		// probe confirms the stream is not near-unique.
+		w.localPreAgg = &radixLocalPreAgg{
+			plan:       plan,
+			sem:        cp.opts.NullSemantics,
+			isFlatI64:  plan.useFlatI64Table(),
+			bypassStep: radixLocalPreAggBypassInit,
+		}
 	}
 	lp := w.localPreAgg
 	if lp.disabled || store.isPreAggDisabled() {
@@ -13671,6 +13686,58 @@ func (cp *CompiledPlan) tryLocalPreAggBatch(
 				return false, 0, matched, nil
 			}
 			lp.bypassLeft = 0
+		}
+	}
+
+	unallocatedLP := (lp.isFlatI64 && cap(lp.flatI64) == 0) || (!lp.isFlatI64 && cap(lp.slotMeta) == 0)
+	if unallocatedLP {
+		sampleNearUnique := false
+		if !filtered && batch.Visible == nil && batch.Rows >= 512 {
+			if plan.numIntKeys >= 1 && !plan.intKeys[0].isComputed() {
+				c0 := &batch.Columns[plan.intKeys[0].colSlot]
+				if c0.Valid == nil && c0.Missing == nil && len(c0.Int64s) >= 256 {
+					sampleNearUnique = radixSample256SliceNearUnique(c0.Int64s[:256])
+				}
+			}
+			if !sampleNearUnique && isDictShape && !strNullable {
+				if len(strCodesU32) >= 256 {
+					sampleNearUnique = radixSample256SliceNearUnique(strCodesU32[:256])
+				} else if len(strCodes) >= 256 {
+					sampleNearUnique = radixSample256SliceNearUnique(strCodes[:256])
+				}
+			}
+		}
+		if sampleNearUnique {
+			store.recordPreAggWindow(true, true)
+			lp.lowHitStrikes++
+			lp.nearUniqueStrikes++
+			if lp.nearUniqueStrikes >= radixLocalPreAggNearUniqueStrikes || lp.lowHitStrikes >= radixLocalPreAggLowHitStrikes || store.isPreAggDisabled() {
+				lp.disabled = true
+			} else if isDictShape {
+				if lp.partSkipStep == 0 {
+					lp.partSkipStep = radixLocalPreAggPartSkipInit
+				} else {
+					lp.partSkipStep = min(lp.partSkipStep*2, radixLocalPreAggPartSkipMax)
+				}
+				lp.partSkipLeft = lp.partSkipStep
+			} else {
+				lp.bypassLeft = lp.bypassStep
+				lp.bypassStep = min(lp.bypassStep*2, radixLocalPreAggBypassMax)
+			}
+			return false, 0, matched, nil
+		}
+		savedNU := lp.nearUniqueStrikes
+		savedLH := lp.lowHitStrikes
+		savedBS := lp.bypassStep
+		savedPS := lp.partSkipStep
+		lp = acquireRadixLocalPreAgg(plan, cp.opts.NullSemantics, perWorkerPreAggBudget)
+		lp.nearUniqueStrikes = savedNU
+		lp.lowHitStrikes = savedLH
+		lp.bypassStep = savedBS
+		lp.partSkipStep = savedPS
+		w.localPreAgg = lp
+		if lp.disabled {
+			return false, 0, matched, nil
 		}
 	}
 

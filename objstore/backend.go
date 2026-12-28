@@ -628,9 +628,9 @@ func (b *FSBackend) objectETagFromFileCtx(ctx context.Context, cleanKey string, 
 			return "", err
 		}
 	}
-	id, hasID := fsFileIdentityOfFile(f, info)
+	preID, okPre := fsFileIdentityOfFile(f, info)
 	b.mu.Lock()
-	etag, ok := b.getCachedETagIDLocked(cleanKey, id, hasID)
+	etag, ok := b.getCachedETagIDLocked(cleanKey, preID, okPre)
 	b.mu.Unlock()
 	if ok {
 		return etag, nil
@@ -640,9 +640,15 @@ func (b *FSBackend) objectETagFromFileCtx(ctx context.Context, cleanKey string, 
 	if err != nil {
 		return "", err
 	}
-	b.mu.Lock()
-	b.putCachedETagIDLocked(cleanKey, info, id, hasID, etag)
-	b.mu.Unlock()
+	if okPre {
+		if postInfo, statErr := f.Stat(); statErr == nil {
+			if postID, okPost := fsFileIdentityOfFile(f, postInfo); okPost && postID == preID {
+				b.mu.Lock()
+				b.putCachedETagIDLocked(cleanKey, postInfo, postID, true, etag)
+				b.mu.Unlock()
+			}
+		}
+	}
 	return etag, nil
 }
 
@@ -776,15 +782,21 @@ func (b *FSBackend) GetWithETag(ctx context.Context, key string) ([]byte, string
 		return nil, "", err
 	}
 	defer func() { _ = f.Close() }()
+	preID, okPre := fsFileIdentityOfFile(f, info)
 	data, err := io.ReadAll(f)
 	if err != nil {
 		return nil, "", err
 	}
 	etag := formatSHA256ETag(sha256.Sum256(data))
-	id, hasID := fsFileIdentityOfFile(f, info)
-	b.mu.Lock()
-	b.putCachedETagIDLocked(cleanKey, info, id, hasID, etag)
-	b.mu.Unlock()
+	if okPre {
+		if postInfo, statErr := f.Stat(); statErr == nil {
+			if postID, okPost := fsFileIdentityOfFile(f, postInfo); okPost && postID == preID {
+				b.mu.Lock()
+				b.putCachedETagIDLocked(cleanKey, postInfo, postID, true, etag)
+				b.mu.Unlock()
+			}
+		}
+	}
 	return data, etag, nil
 }
 

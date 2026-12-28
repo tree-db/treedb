@@ -473,6 +473,71 @@ func TestCreateTableUniqueConstraints(t *testing.T) {
 					t.Fatalf("expected doc_tpl_tx constraint absent after reopen, got %+v", afterTpl.Indexes)
 				}
 				alterMustExec(t, tplDB2, `INSERT INTO doc_tpl_tx (code) VALUES ('t1')`)
+
+				// Sequential metadata-only DROP CONSTRAINT statements in one REPEATABLE READ
+				// tx on legacy template-v1 must reuse staged metadata (not reload col.Meta()).
+				tplTwoDir := t.TempDir()
+				tplTwoMgr, tplTwoCleanup := openNonWALBackendTestManager(t, tplTwoDir)
+				tplTwoDB := tdbsql.OpenDB(tplTwoMgr)
+				alterMustExec(t, tplTwoDB, `CREATE TABLE doc_tpl_two (a TEXT UNIQUE, b TEXT UNIQUE) ENGINE = document`)
+				alterMustExec(t, tplTwoDB, `INSERT INTO doc_tpl_two (a, b) VALUES ('a1', 'b1')`)
+				ctx := context.Background()
+				txTplTwo, err := tplTwoDB.BeginTx(ctx, &stdsql.TxOptions{Isolation: stdsql.LevelRepeatableRead})
+				if err != nil {
+					_ = tplTwoDB.Close()
+					tplTwoCleanup()
+					t.Fatalf("BEGIN txTplTwo: %v", err)
+				}
+				if _, err := txTplTwo.ExecContext(ctx, `ALTER TABLE doc_tpl_two DROP CONSTRAINT doc_tpl_two_a_key`); err != nil {
+					_ = txTplTwo.Rollback()
+					_ = tplTwoDB.Close()
+					tplTwoCleanup()
+					t.Fatalf("txTplTwo DROP CONSTRAINT a: %v", err)
+				}
+				// Dropping the already-dropped first constraint must fail closed against staged metadata.
+				if _, err := txTplTwo.ExecContext(ctx, `ALTER TABLE doc_tpl_two DROP CONSTRAINT doc_tpl_two_a_key`); err == nil || !strings.Contains(err.Error(), "does not exist") {
+					_ = txTplTwo.Rollback()
+					_ = tplTwoDB.Close()
+					tplTwoCleanup()
+					t.Fatalf("txTplTwo duplicate DROP CONSTRAINT a: got %v, want does not exist", err)
+				}
+				if _, err := txTplTwo.ExecContext(ctx, `ALTER TABLE doc_tpl_two DROP CONSTRAINT doc_tpl_two_b_key`); err != nil {
+					_ = txTplTwo.Rollback()
+					_ = tplTwoDB.Close()
+					tplTwoCleanup()
+					t.Fatalf("txTplTwo DROP CONSTRAINT b: %v", err)
+				}
+				// Reusing the first dropped constraint's name in the same transaction
+				// proves the second ALTER preserved the first removal in staged metadata.
+				if _, err := txTplTwo.ExecContext(ctx, `CREATE TABLE doc_tpl_reuse (x TEXT CONSTRAINT doc_tpl_two_a_key UNIQUE) ENGINE = document WITH (document_format = 'json')`); err != nil {
+					_ = txTplTwo.Rollback()
+					_ = tplTwoDB.Close()
+					tplTwoCleanup()
+					t.Fatalf("txTplTwo CREATE TABLE doc_tpl_reuse: %v", err)
+				}
+				if err := txTplTwo.Commit(); err != nil {
+					_ = tplTwoDB.Close()
+					tplTwoCleanup()
+					t.Fatalf("txTplTwo Commit: %v", err)
+				}
+				if twoMeta := createTableLikeMeta(t, tplTwoMgr, "doc_tpl_two"); len(twoMeta.Indexes) != 0 {
+					_ = tplTwoDB.Close()
+					tplTwoCleanup()
+					t.Fatalf("expected both doc_tpl_two constraints dropped, got %+v", twoMeta.Indexes)
+				}
+				if err := tplTwoDB.Close(); err != nil {
+					tplTwoCleanup()
+					t.Fatalf("tplTwoDB.Close: %v", err)
+				}
+				tplTwoCleanup()
+				tplTwoMgr2, tplTwoCleanup2 := openNonWALBackendTestManager(t, tplTwoDir)
+				defer tplTwoCleanup2()
+				tplTwoDB2 := tdbsql.OpenDB(tplTwoMgr2)
+				defer func() { _ = tplTwoDB2.Close() }()
+				if twoMeta2 := createTableLikeMeta(t, tplTwoMgr2, "doc_tpl_two"); len(twoMeta2.Indexes) != 0 {
+					t.Fatalf("expected both doc_tpl_two constraints absent after reopen, got %+v", twoMeta2.Indexes)
+				}
+				alterMustExec(t, tplTwoDB2, `INSERT INTO doc_tpl_two (a, b) VALUES ('a1', 'b1')`)
 				return
 			}
 			txMix, err := docDB2.Begin()

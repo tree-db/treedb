@@ -1142,11 +1142,22 @@ func (c *sqlConn) execAlterTableInTx(ctx context.Context, stmt *AlterTableStmt) 
 		// Allow metadata-only ALTER TABLE ... DROP CONSTRAINT on legacy
 		// template-v1 document tables even though full row txns are unsupported.
 		if errors.Is(err, collections.ErrTxnUnsupportedSchema) && allActionsDropConstraint(stmt.Actions) {
-			if col := openCollectionOptionalInTx(c.connector.mgr, c.activeTx, stmt.Table); col != nil {
-				cm := col.Meta()
-				if cm.Options.RowSchema == nil && collections.InferCollectionEngine(cm) == collections.EngineDocument {
-					meta = cm
+			foundStaged := false
+			for _, st := range c.activeTx.StagedDDLCollections() {
+				if st.Name == stmt.Table && st.Meta.Options.RowSchema == nil && collections.InferCollectionEngine(st.Meta) == collections.EngineDocument {
+					meta = st.Meta
 					err = nil
+					foundStaged = true
+					break
+				}
+			}
+			if !foundStaged {
+				if col := openCollectionOptionalInTx(c.connector.mgr, c.activeTx, stmt.Table); col != nil {
+					cm := col.Meta()
+					if cm.Options.RowSchema == nil && collections.InferCollectionEngine(cm) == collections.EngineDocument {
+						meta = cm
+						err = nil
+					}
 				}
 			}
 		}

@@ -81,13 +81,14 @@ type FailoverBackend struct {
 }
 
 var (
-	_ Backend              = (*FailoverBackend)(nil)
-	_ VerifiedRangeBackend = (*FailoverBackend)(nil)
-	_ GetWithETagBackend   = (*FailoverBackend)(nil)
-	_ ConditionalBackend   = (*FailoverBackend)(nil)
-	_ DeleteBackend        = (*FailoverBackend)(nil)
-	_ StreamingPutBackend  = (*FailoverBackend)(nil)
-	_ ListBackend          = (*FailoverBackend)(nil)
+	_ Backend                        = (*FailoverBackend)(nil)
+	_ VerifiedRangeBackend           = (*FailoverBackend)(nil)
+	_ GetWithETagBackend             = (*FailoverBackend)(nil)
+	_ ConditionalBackend             = (*FailoverBackend)(nil)
+	_ DeleteBackend                  = (*FailoverBackend)(nil)
+	_ StreamingPutBackend            = (*FailoverBackend)(nil)
+	_ ConditionalStreamingPutBackend = (*FailoverBackend)(nil)
+	_ ListBackend                    = (*FailoverBackend)(nil)
 )
 
 // NewFailoverBackend constructs a FailoverBackend routing reads to primary and
@@ -190,6 +191,19 @@ func (f *FailoverBackend) PutReader(ctx context.Context, key string, r io.Reader
 		return "", fmt.Errorf("objstore: failover primary backend does not support StreamingPutBackend: %w", errors.ErrUnsupported)
 	}
 	return sb.PutReader(ctx, key, r, size, contentType)
+}
+
+// PutReaderIfAbsent forwards conditional streaming create writes to the primary
+// backend (never failing over to fallback).
+func (f *FailoverBackend) PutReaderIfAbsent(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	csb, ok := f.primary.(ConditionalStreamingPutBackend)
+	if !ok {
+		return "", fmt.Errorf("objstore: failover primary backend does not support ConditionalStreamingPutBackend: %w", errors.ErrUnsupported)
+	}
+	return csb.PutReaderIfAbsent(ctx, key, r, size, contentType)
 }
 
 // List forwards prefix listing to the primary backend.

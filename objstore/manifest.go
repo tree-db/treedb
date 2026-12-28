@@ -19,6 +19,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/tree-db/compress/zstd"
@@ -33,6 +34,13 @@ const (
 
 	// DefaultManifestFileName is the pointer manifest filename published at <prefix>/manifest.json.
 	DefaultManifestFileName = "manifest.json"
+
+	// DefaultPublishConcurrency is the default number of concurrent immutable
+	// segment/column-asset uploads performed by StageIncrementalSnapshot when
+	// PublishOptions.Concurrency <= 0.
+	DefaultPublishConcurrency = 4
+
+	maxPublishConcurrency = 32
 
 	// validityMarkerFileName is written inside localIndexDir ONLY after
 	// treedb.Open succeeds so a stale or corrupt archive can never wedge future opens.
@@ -67,6 +75,68 @@ func remoteObjectRefMatchesLocal(prevRef RemoteObjectRef, info fs.FileInfo) bool
 		return false
 	}
 	return true
+}
+
+func publishConcurrency(opts PublishOptions) int {
+	c := opts.Concurrency
+	if c <= 0 {
+		return DefaultPublishConcurrency
+	}
+	if c > maxPublishConcurrency {
+		return maxPublishConcurrency
+	}
+	return c
+}
+
+// hashLocalFileStreaming opens absPath, hashes its contents via streaming
+// io.Copy (no full-file heap allocation), checks pre/post stat consistency
+// against initialInfo, rewinds the returned *os.File to offset 0, and returns
+// the exact byte count read, SHA-256 hex digest, and whether the file metadata
+// remained stable across the hash pass. On error, no file descriptor is left open.
+func hashLocalFileStreaming(absPath string, initialInfo fs.FileInfo) (f *os.File, size int64, sha string, info fs.FileInfo, stableRef bool, err error) {
+	info = initialInfo
+	for readAttempt := 0; readAttempt < 2; readAttempt++ {
+		if readAttempt > 0 {
+			info, err = os.Stat(absPath)
+			if err != nil {
+				return nil, 0, "", nil, false, err
+			}
+		}
+		opened, openErr := os.Open(absPath)
+		if openErr != nil {
+			return nil, 0, "", nil, false, openErr
+		}
+		openInfo, openStatErr := opened.Stat()
+		h := sha256.New()
+		n, copyErr := io.Copy(h, opened)
+		if copyErr != nil {
+			_ = opened.Close()
+			return nil, 0, "", nil, false, copyErr
+		}
+		postInfo, statPostErr := os.Stat(absPath)
+		fdPostInfo, fdStatErr := opened.Stat()
+		isStable := openStatErr == nil &&
+			statPostErr == nil &&
+			fdStatErr == nil &&
+			n == info.Size() &&
+			openInfo.Size() == info.Size() &&
+			fdPostInfo.Size() == info.Size() &&
+			postInfo.Size() == info.Size() &&
+			postInfo.ModTime().Equal(info.ModTime()) &&
+			fdPostInfo.ModTime().Equal(info.ModTime()) &&
+			os.SameFile(info, openInfo) &&
+			os.SameFile(info, postInfo) &&
+			os.SameFile(info, fdPostInfo)
+		if isStable || readAttempt == 1 {
+			if _, seekErr := opened.Seek(0, io.SeekStart); seekErr != nil {
+				_ = opened.Close()
+				return nil, 0, "", nil, false, seekErr
+			}
+			return opened, n, hex.EncodeToString(h.Sum(nil)), info, isStable, nil
+		}
+		_ = opened.Close()
+	}
+	return nil, 0, "", nil, false, errors.New("objstore: unreachable streaming hash retry")
 }
 
 // SnapshotManifest is the atomic manifest published for a quiesced TreeDB
@@ -107,6 +177,11 @@ type PublishOptions struct {
 	// for zero-call O(delta) reuse when the destination guarantees retention of
 	// objects referenced by prev's versioned manifest.
 	VerifyPriorObjects bool
+	// Concurrency bounds the number of concurrent immutable segment and column
+	// asset uploads (and associated Stat probes) performed by
+	// StageIncrementalSnapshot. Defaults to DefaultPublishConcurrency (4) when
+	// <= 0, and is capped at 32. Setting Concurrency == 1 executes sequentially.
+	Concurrency int
 	// PartitionID optionally records the partition identifier for consensus-backed
 	// snapshots. Omitted from JSON when empty.
 	PartitionID string
@@ -626,6 +701,9 @@ func StageIncrementalSnapshot(ctx context.Context, d *treedb.DB, localDir string
 		return nil, err
 	}
 	authCond, hasAuthCond := authBackend.(ConditionalBackend)
+	authCondStream, hasAuthCondStream := authBackend.(ConditionalStreamingPutBackend)
+	authStream, hasAuthStream := authBackend.(StreamingPutBackend)
+	useStream := (hasAuthCond && hasAuthCondStream) || (!hasAuthCond && hasAuthStream)
 	resolvedLocalDir, err := filepath.EvalSymlinks(filepath.Clean(localDir))
 	if err != nil {
 		return nil, fmt.Errorf("objstore: resolve localDir %q: %w", localDir, err)
@@ -845,73 +923,58 @@ func StageIncrementalSnapshot(ctx context.Context, d *treedb.DB, localDir string
 		return nil, err
 	}
 
-	uploadImmutable := func(files []walkedFile, prevByPath map[string]RemoteObjectRef) ([]RemoteObjectRef, error) {
-		refs := make([]RemoteObjectRef, 0, len(files))
-		for _, wf := range files {
-			if err := ctx.Err(); err != nil {
-				return nil, err
-			}
-			// Stat AFTER meta.tar.zst capture so any append-only growth
-			// referenced by the captured metadata is guaranteed to be reflected
-			// in info.Size() and info.ModTime().
-			info, err := os.Stat(wf.absPath)
-			if err != nil {
-				return nil, fmt.Errorf("objstore: stat remote object %q: %w", wf.relSlash, err)
-			}
-			// O(delta) fast path: unchanged immutable segment/asset matches prev
-			// path + exact byte length + file identity -> reuse prev ref with 0
-			// file reads, 0 hashing, and (unless VerifyPriorObjects is set) 0
-			// object-key network calls.
-			if prevRef, ok := prevByPath[wf.relSlash]; ok && remoteObjectRefMatchesLocal(prevRef, info) {
-				canReuse := true
-				if opts.VerifyPriorObjects {
-					fullPrevKey := joinPrefixKey(prefix, prevRef.ObjectKey)
-					meta, statErr := authBackend.Stat(ctx, fullPrevKey)
-					if statErr == nil && meta.Size == prevRef.Bytes {
-						prevRef.ETag = meta.ETag
-					} else if statErr != nil && !errors.Is(statErr, ErrNotFound) {
-						return nil, fmt.Errorf("objstore: verify prior object %q: %w", fullPrevKey, statErr)
-					} else {
-						canReuse = false
-					}
-				}
-				if canReuse {
-					refs = append(refs, prevRef)
-					continue
-				}
-			}
+	var expectedMu sync.Mutex
+	checkExpected := func(rel string, n int64, sha string) error {
+		if expected == nil {
+			return nil
+		}
+		expectedMu.Lock()
+		err := expected.check(rel, n, sha)
+		expectedMu.Unlock()
+		return err
+	}
 
-			// Read the file and verify pre/post stat consistency so we only
-			// record ModTimeUnixNano/localInfo when the stat matches the exact
-			// bytes hashed.
-			var (
-				raw       []byte
-				stableRef bool
-			)
-			for readAttempt := 0; readAttempt < 2; readAttempt++ {
-				if readAttempt > 0 {
-					info, err = os.Stat(wf.absPath)
-					if err != nil {
-						return nil, fmt.Errorf("objstore: stat remote object %q: %w", wf.relSlash, err)
-					}
-				}
-				raw, err = os.ReadFile(wf.absPath)
-				if err != nil {
-					return nil, fmt.Errorf("objstore: read remote object %q: %w", wf.relSlash, err)
-				}
-				postInfo, statPostErr := os.Stat(wf.absPath)
-				if statPostErr == nil &&
-					int64(len(raw)) == info.Size() &&
-					postInfo.Size() == info.Size() &&
-					postInfo.ModTime().Equal(info.ModTime()) &&
-					os.SameFile(info, postInfo) {
-					stableRef = true
-					break
+	uploadOne := func(workCtx context.Context, wf walkedFile, prevRef RemoteObjectRef, hasPrev bool) (RemoteObjectRef, error) {
+		if err := workCtx.Err(); err != nil {
+			return RemoteObjectRef{}, err
+		}
+		// Stat AFTER meta.tar.zst capture so any append-only growth
+		// referenced by the captured metadata is guaranteed to be reflected
+		// in info.Size() and info.ModTime().
+		info, err := os.Stat(wf.absPath)
+		if err != nil {
+			return RemoteObjectRef{}, fmt.Errorf("objstore: stat remote object %q: %w", wf.relSlash, err)
+		}
+		// O(delta) fast path: unchanged immutable segment/asset matches prev
+		// path + exact byte length + file identity -> reuse prev ref with 0
+		// file reads, 0 hashing, and (unless VerifyPriorObjects is set) 0
+		// object-key network calls.
+		if hasPrev && remoteObjectRefMatchesLocal(prevRef, info) {
+			canReuse := true
+			if opts.VerifyPriorObjects {
+				fullPrevKey := joinPrefixKey(prefix, prevRef.ObjectKey)
+				meta, statErr := authBackend.Stat(workCtx, fullPrevKey)
+				if statErr == nil && meta.Size == prevRef.Bytes {
+					prevRef.ETag = meta.ETag
+				} else if statErr != nil && !errors.Is(statErr, ErrNotFound) {
+					return RemoteObjectRef{}, fmt.Errorf("objstore: verify prior object %q: %w", fullPrevKey, statErr)
+				} else {
+					canReuse = false
 				}
 			}
-			sha := sha256HexBytes(raw)
-			if err := expected.check(wf.relSlash, int64(len(raw)), sha); err != nil {
-				return nil, err
+			if canReuse {
+				return prevRef, nil
+			}
+		}
+
+		if useStream {
+			f, size, sha, stableInfo, stableRef, openErr := hashLocalFileStreaming(wf.absPath, info)
+			if openErr != nil {
+				return RemoteObjectRef{}, fmt.Errorf("objstore: read remote object %q: %w", wf.relSlash, openErr)
+			}
+			defer func() { _ = f.Close() }()
+			if err := checkExpected(wf.relSlash, size, sha); err != nil {
+				return RemoteObjectRef{}, err
 			}
 			base := path.Base(wf.relSlash)
 			objRelKey := fmt.Sprintf("objects/%s/%s/%s", sha[:2], sha, base)
@@ -919,43 +982,46 @@ func StageIncrementalSnapshot(ctx context.Context, d *treedb.DB, localDir string
 
 			// Content-addressed + size deduplication: skip upload when already present.
 			var etag string
-			meta, statErr := authBackend.Stat(ctx, fullKey)
+			meta, statErr := authBackend.Stat(workCtx, fullKey)
 			if statErr == nil && expected != nil {
-				existing, getErr := authBackend.Get(ctx, fullKey)
+				existing, getErr := authBackend.Get(workCtx, fullKey)
 				if getErr != nil {
-					return nil, getErr
+					return RemoteObjectRef{}, getErr
 				}
-				if !bytes.Equal(existing, raw) {
-					return nil, fmt.Errorf("objstore: existing snapshot object %q differs: %w", fullKey, ErrPreconditionFailed)
+				if int64(len(existing)) != size || !strings.EqualFold(sha256HexBytes(existing), sha) {
+					return RemoteObjectRef{}, fmt.Errorf("objstore: existing snapshot object %q differs: %w", fullKey, ErrPreconditionFailed)
 				}
 				etag = meta.ETag
-			} else if statErr == nil && meta.Size == int64(len(raw)) {
+			} else if statErr == nil && meta.Size == size {
 				etag = meta.ETag
 			} else if statErr != nil && !errors.Is(statErr, ErrNotFound) {
-				return nil, fmt.Errorf("objstore: stat %q: %w", fullKey, statErr)
+				return RemoteObjectRef{}, fmt.Errorf("objstore: stat %q: %w", fullKey, statErr)
 			} else if hasAuthCond {
-				putETag, putErr := authCond.PutIfAbsent(ctx, fullKey, raw, "application/octet-stream")
+				putETag, putErr := authCondStream.PutReaderIfAbsent(workCtx, fullKey, f, size, "application/octet-stream")
 				if putErr == nil {
 					etag = putETag
 				} else if errors.Is(putErr, ErrPreconditionFailed) {
-					existing, getErr := authBackend.Get(ctx, fullKey)
+					existing, getErr := authBackend.Get(workCtx, fullKey)
 					if getErr != nil {
-						return nil, fmt.Errorf("objstore: verify existing object %q after conflict: %w", fullKey, getErr)
+						return RemoteObjectRef{}, fmt.Errorf("objstore: verify existing object %q after conflict: %w", fullKey, getErr)
 					}
-					if !bytes.Equal(existing, raw) {
-						return nil, fmt.Errorf("objstore: immutable object %q already exists with different content: %w", fullKey, ErrPreconditionFailed)
+					if int64(len(existing)) != size || !strings.EqualFold(sha256HexBytes(existing), sha) {
+						return RemoteObjectRef{}, fmt.Errorf("objstore: immutable object %q already exists with different content: %w", fullKey, ErrPreconditionFailed)
 					}
-					if postMeta, err := authBackend.Stat(ctx, fullKey); err == nil {
+					if postMeta, err := authBackend.Stat(workCtx, fullKey); err == nil {
 						etag = postMeta.ETag
 					}
 				} else {
-					return nil, fmt.Errorf("objstore: upload %q: %w", fullKey, putErr)
+					return RemoteObjectRef{}, fmt.Errorf("objstore: upload %q: %w", fullKey, putErr)
 				}
 			} else {
-				if err := authBackend.Put(ctx, fullKey, raw, "application/octet-stream"); err != nil {
-					return nil, fmt.Errorf("objstore: upload %q: %w", fullKey, err)
+				putETag, putErr := authStream.PutReader(workCtx, fullKey, f, size, "application/octet-stream")
+				if putErr != nil {
+					return RemoteObjectRef{}, fmt.Errorf("objstore: upload %q: %w", fullKey, putErr)
 				}
-				if postMeta, err := authBackend.Stat(ctx, fullKey); err == nil {
+				if putETag != "" {
+					etag = putETag
+				} else if postMeta, err := authBackend.Stat(workCtx, fullKey); err == nil {
 					etag = postMeta.ETag
 				}
 			}
@@ -963,26 +1029,195 @@ func StageIncrementalSnapshot(ctx context.Context, d *treedb.DB, localDir string
 			ref := RemoteObjectRef{
 				Path:      wf.relSlash,
 				ObjectKey: objRelKey,
-				Bytes:     int64(len(raw)),
+				Bytes:     size,
 				SHA256:    sha,
 				ETag:      etag,
 			}
 			if stableRef {
-				ref.ModTimeUnixNano = info.ModTime().UnixNano()
-				ref.localInfo = info
+				ref.ModTimeUnixNano = stableInfo.ModTime().UnixNano()
+				ref.localInfo = stableInfo
 			}
-			refs = append(refs, ref)
+			return ref, nil
 		}
-		return refs, nil
+
+		// Non-streaming fallback for custom backends implementing neither
+		// ConditionalStreamingPutBackend (when hasAuthCond) nor
+		// StreamingPutBackend (when !hasAuthCond).
+		var (
+			raw       []byte
+			stableRef bool
+		)
+		for readAttempt := 0; readAttempt < 2; readAttempt++ {
+			if readAttempt > 0 {
+				info, err = os.Stat(wf.absPath)
+				if err != nil {
+					return RemoteObjectRef{}, fmt.Errorf("objstore: stat remote object %q: %w", wf.relSlash, err)
+				}
+			}
+			raw, err = os.ReadFile(wf.absPath)
+			if err != nil {
+				return RemoteObjectRef{}, fmt.Errorf("objstore: read remote object %q: %w", wf.relSlash, err)
+			}
+			postInfo, statPostErr := os.Stat(wf.absPath)
+			if statPostErr == nil &&
+				int64(len(raw)) == info.Size() &&
+				postInfo.Size() == info.Size() &&
+				postInfo.ModTime().Equal(info.ModTime()) &&
+				os.SameFile(info, postInfo) {
+				stableRef = true
+				break
+			}
+		}
+		sha := sha256HexBytes(raw)
+		if err := checkExpected(wf.relSlash, int64(len(raw)), sha); err != nil {
+			return RemoteObjectRef{}, err
+		}
+		base := path.Base(wf.relSlash)
+		objRelKey := fmt.Sprintf("objects/%s/%s/%s", sha[:2], sha, base)
+		fullKey := joinPrefixKey(prefix, objRelKey)
+
+		// Content-addressed + size deduplication: skip upload when already present.
+		var etag string
+		meta, statErr := authBackend.Stat(workCtx, fullKey)
+		if statErr == nil && expected != nil {
+			existing, getErr := authBackend.Get(workCtx, fullKey)
+			if getErr != nil {
+				return RemoteObjectRef{}, getErr
+			}
+			if !bytes.Equal(existing, raw) {
+				return RemoteObjectRef{}, fmt.Errorf("objstore: existing snapshot object %q differs: %w", fullKey, ErrPreconditionFailed)
+			}
+			etag = meta.ETag
+		} else if statErr == nil && meta.Size == int64(len(raw)) {
+			etag = meta.ETag
+		} else if statErr != nil && !errors.Is(statErr, ErrNotFound) {
+			return RemoteObjectRef{}, fmt.Errorf("objstore: stat %q: %w", fullKey, statErr)
+		} else if hasAuthCond {
+			putETag, putErr := authCond.PutIfAbsent(workCtx, fullKey, raw, "application/octet-stream")
+			if putErr == nil {
+				etag = putETag
+			} else if errors.Is(putErr, ErrPreconditionFailed) {
+				existing, getErr := authBackend.Get(workCtx, fullKey)
+				if getErr != nil {
+					return RemoteObjectRef{}, fmt.Errorf("objstore: verify existing object %q after conflict: %w", fullKey, getErr)
+				}
+				if !bytes.Equal(existing, raw) {
+					return RemoteObjectRef{}, fmt.Errorf("objstore: immutable object %q already exists with different content: %w", fullKey, ErrPreconditionFailed)
+				}
+				if postMeta, err := authBackend.Stat(workCtx, fullKey); err == nil {
+					etag = postMeta.ETag
+				}
+			} else {
+				return RemoteObjectRef{}, fmt.Errorf("objstore: upload %q: %w", fullKey, putErr)
+			}
+		} else {
+			if err := authBackend.Put(workCtx, fullKey, raw, "application/octet-stream"); err != nil {
+				return RemoteObjectRef{}, fmt.Errorf("objstore: upload %q: %w", fullKey, err)
+			}
+			if postMeta, err := authBackend.Stat(workCtx, fullKey); err == nil {
+				etag = postMeta.ETag
+			}
+		}
+
+		ref := RemoteObjectRef{
+			Path:      wf.relSlash,
+			ObjectKey: objRelKey,
+			Bytes:     int64(len(raw)),
+			SHA256:    sha,
+			ETag:      etag,
+		}
+		if stableRef {
+			ref.ModTimeUnixNano = info.ModTime().UnixNano()
+			ref.localInfo = info
+		}
+		return ref, nil
 	}
 
-	remoteSegments, err := uploadImmutable(segmentFiles, prevSegByPath)
-	if err != nil {
-		return nil, err
+	type uploadJob struct {
+		isAsset bool
+		idx     int
+		wf      walkedFile
+		prevRef RemoteObjectRef
+		hasPrev bool
 	}
-	remoteColAssets, err := uploadImmutable(colAssetFiles, prevAssetByPath)
-	if err != nil {
-		return nil, err
+	remoteSegments := make([]RemoteObjectRef, len(segmentFiles))
+	remoteColAssets := make([]RemoteObjectRef, len(colAssetFiles))
+	jobs := make([]uploadJob, 0, len(segmentFiles)+len(colAssetFiles))
+	for i, wf := range segmentFiles {
+		prevRef, hasPrev := prevSegByPath[wf.relSlash]
+		jobs = append(jobs, uploadJob{isAsset: false, idx: i, wf: wf, prevRef: prevRef, hasPrev: hasPrev})
+	}
+	for i, wf := range colAssetFiles {
+		prevRef, hasPrev := prevAssetByPath[wf.relSlash]
+		jobs = append(jobs, uploadJob{isAsset: true, idx: i, wf: wf, prevRef: prevRef, hasPrev: hasPrev})
+	}
+
+	if len(jobs) > 0 {
+		workers := publishConcurrency(opts)
+		if workers > len(jobs) {
+			workers = len(jobs)
+		}
+		if workers == 1 {
+			for _, job := range jobs {
+				ref, err := uploadOne(ctx, job.wf, job.prevRef, job.hasPrev)
+				if err != nil {
+					return nil, err
+				}
+				if job.isAsset {
+					remoteColAssets[job.idx] = ref
+				} else {
+					remoteSegments[job.idx] = ref
+				}
+			}
+		} else {
+			workCtx, cancel := context.WithCancel(ctx)
+			defer cancel()
+			var (
+				firstErr error
+				errOnce  sync.Once
+				nextIdx  atomic.Int64
+				wg       sync.WaitGroup
+			)
+			setErr := func(err error) {
+				errOnce.Do(func() {
+					firstErr = err
+					cancel()
+				})
+			}
+			wg.Add(workers)
+			for w := 0; w < workers; w++ {
+				go func() {
+					defer wg.Done()
+					for {
+						if workCtx.Err() != nil {
+							return
+						}
+						j := int(nextIdx.Add(1) - 1)
+						if j >= len(jobs) {
+							return
+						}
+						job := jobs[j]
+						ref, err := uploadOne(workCtx, job.wf, job.prevRef, job.hasPrev)
+						if err != nil {
+							setErr(err)
+							return
+						}
+						if job.isAsset {
+							remoteColAssets[job.idx] = ref
+						} else {
+							remoteSegments[job.idx] = ref
+						}
+					}
+				}()
+			}
+			wg.Wait()
+			if firstErr != nil {
+				return nil, firstErr
+			}
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+		}
 	}
 
 	for rel := range expected {

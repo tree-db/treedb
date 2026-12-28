@@ -13360,6 +13360,11 @@ type typedColumnProjectedBatchScratch struct {
 	batchHasBorrowedSlices bool
 }
 
+func widenCachedInt8ToInt64(dst []int64, src []int8)     { typedcolumn.WidenInt8ToInt64(dst, src) }
+func widenCachedInt16ToInt64(dst []int64, src []int16)   { typedcolumn.WidenInt16ToInt64(dst, src) }
+func widenCachedInt32ToInt64(dst []int64, src []int32)   { typedcolumn.WidenInt32ToInt64(dst, src) }
+func widenCachedUint32ToInt64(dst []int64, src []uint32) { typedcolumn.WidenUint32ToInt64(dst, src) }
+
 func assignCachedDictCodes(
 	dst *ProjectedColumnSlice,
 	entry *columnBlockCachedGranule,

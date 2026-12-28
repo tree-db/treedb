@@ -111,3 +111,15 @@ func filterUint8RangeMaskAVX2(src *byte, n int, low uint8, high uint8, dst *uint
 //
 //go:noescape
 func filterUint16RangeMaskAVX2(src *byte, n int, low uint16, high uint16, dst *uint64) int
+
+//go:noescape
+func widenInt8ToInt64AVX2(dst *int64, src *int8, n int)
+
+//go:noescape
+func widenInt16ToInt64AVX2(dst *int64, src *int16, n int)
+
+//go:noescape
+func widenInt32ToInt64AVX2(dst *int64, src *int32, n int)
+
+//go:noescape
+func widenUint32ToInt64AVX2(dst *int64, src *uint32, n int)

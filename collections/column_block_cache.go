@@ -1724,69 +1724,24 @@ func (g *columnBlockCachedGranule) int64At(idx int) int64 {
 }
 
 // copyInt64Range copies [start, end) integer values from g into dst[:end-start]
-// using 4x-unrolled BCE-hinted widening loops for compact representations.
+// using AVX2 widening kernels when available (falling back to 4x-unrolled scalar).
 func (g *columnBlockCachedGranule) copyInt64Range(dst []int64, start, end int) {
 	n := end - start
 	if n <= 0 {
 		return
 	}
 	dst = dst[:n]
-	_ = dst[n-1]
 	switch {
 	case g.int64s != nil:
 		copy(dst, g.int64s[start:end])
 	case g.int8s != nil:
-		src := g.int8s[start:end]
-		_ = src[n-1]
-		i := 0
-		for ; i+3 < n; i += 4 {
-			dst[i] = int64(src[i])
-			dst[i+1] = int64(src[i+1])
-			dst[i+2] = int64(src[i+2])
-			dst[i+3] = int64(src[i+3])
-		}
-		for ; i < n; i++ {
-			dst[i] = int64(src[i])
-		}
+		widenCachedInt8ToInt64(dst, g.int8s[start:end])
 	case g.int16s != nil:
-		src := g.int16s[start:end]
-		_ = src[n-1]
-		i := 0
-		for ; i+3 < n; i += 4 {
-			dst[i] = int64(src[i])
-			dst[i+1] = int64(src[i+1])
-			dst[i+2] = int64(src[i+2])
-			dst[i+3] = int64(src[i+3])
-		}
-		for ; i < n; i++ {
-			dst[i] = int64(src[i])
-		}
+		widenCachedInt16ToInt64(dst, g.int16s[start:end])
 	case g.int32s != nil:
-		src := g.int32s[start:end]
-		_ = src[n-1]
-		i := 0
-		for ; i+3 < n; i += 4 {
-			dst[i] = int64(src[i])
-			dst[i+1] = int64(src[i+1])
-			dst[i+2] = int64(src[i+2])
-			dst[i+3] = int64(src[i+3])
-		}
-		for ; i < n; i++ {
-			dst[i] = int64(src[i])
-		}
+		widenCachedInt32ToInt64(dst, g.int32s[start:end])
 	case g.uint32s != nil:
-		src := g.uint32s[start:end]
-		_ = src[n-1]
-		i := 0
-		for ; i+3 < n; i += 4 {
-			dst[i] = int64(src[i])
-			dst[i+1] = int64(src[i+1])
-			dst[i+2] = int64(src[i+2])
-			dst[i+3] = int64(src[i+3])
-		}
-		for ; i < n; i++ {
-			dst[i] = int64(src[i])
-		}
+		widenCachedUint32ToInt64(dst, g.uint32s[start:end])
 	}
 }
 

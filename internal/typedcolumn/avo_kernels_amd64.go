@@ -296,3 +296,55 @@ func filterUint16RangeMask(src []byte, n int, low, high uint16, dst []uint64) in
 	}
 	return count
 }
+
+func widenInt8ToInt64(dst []int64, src []int8) {
+	n := len(src)
+	if !hasAvoAVX2 || n < 16 {
+		widenInt8ToInt64Generic(dst, src)
+		return
+	}
+	full := n &^ 3
+	widenInt8ToInt64AVX2(&dst[0], &src[0], full)
+	for i := full; i < n; i++ {
+		dst[i] = int64(src[i])
+	}
+}
+
+func widenInt16ToInt64(dst []int64, src []int16) {
+	n := len(src)
+	if !hasAvoAVX2 || n < 16 {
+		widenInt16ToInt64Generic(dst, src)
+		return
+	}
+	full := n &^ 3
+	widenInt16ToInt64AVX2(&dst[0], &src[0], full)
+	for i := full; i < n; i++ {
+		dst[i] = int64(src[i])
+	}
+}
+
+func widenInt32ToInt64(dst []int64, src []int32) {
+	n := len(src)
+	if !hasAvoAVX2 || n < 16 {
+		widenInt32ToInt64Generic(dst, src)
+		return
+	}
+	full := n &^ 3
+	widenInt32ToInt64AVX2(&dst[0], &src[0], full)
+	for i := full; i < n; i++ {
+		dst[i] = int64(src[i])
+	}
+}
+
+func widenUint32ToInt64(dst []int64, src []uint32) {
+	n := len(src)
+	if !hasAvoAVX2 || n < 16 {
+		widenUint32ToInt64Generic(dst, src)
+		return
+	}
+	full := n &^ 3
+	widenUint32ToInt64AVX2(&dst[0], &src[0], full)
+	for i := full; i < n; i++ {
+		dst[i] = int64(src[i])
+	}
+}

@@ -37,3 +37,19 @@ func filterUint8RangeMask(src []byte, low, high uint8, dst []uint64) int {
 func filterUint16RangeMask(src []byte, n int, low, high uint16, dst []uint64) int {
 	return filterUint16RangeMaskGeneric(src, n, low, high, dst)
 }
+
+func widenInt8ToInt64(dst []int64, src []int8) {
+	widenInt8ToInt64Generic(dst, src)
+}
+
+func widenInt16ToInt64(dst []int64, src []int16) {
+	widenInt16ToInt64Generic(dst, src)
+}
+
+func widenInt32ToInt64(dst []int64, src []int32) {
+	widenInt32ToInt64Generic(dst, src)
+}
+
+func widenUint32ToInt64(dst []int64, src []uint32) {
+	widenUint32ToInt64Generic(dst, src)
+}

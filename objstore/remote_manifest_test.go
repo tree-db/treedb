@@ -941,7 +941,9 @@ func TestVerifyExistingObjectSHA256_EdgeCases(t *testing.T) {
 	})
 
 	// (l) Wrapper embedding *MemoryBackend that rewrites Stat/Get (and PutIfAbsent)
-	// while inheriting promoted GetWithETag must NOT bypass key translation.
+	// while inheriting promoted GetWithETag must NOT bypass key translation,
+	// whereas a wrapper explicitly implementing RoutedGetWithETagBackend
+	// preserves its verified ETag.
 	t.Run("embedded_wrapper_inherits_get_with_etag_preserves_key_routing", func(t *testing.T) {
 		data := []byte("rewritten-get-only")
 		sha := sha256HexBytes(data)
@@ -960,6 +962,43 @@ func TestVerifyExistingObjectSHA256_EdgeCases(t *testing.T) {
 		}
 		if gotETag != "" {
 			t.Fatalf("gotETag=%q, want empty (must not read untranslated GetWithETag)", gotETag)
+		}
+
+		// Wrapper opting into RoutedGetWithETagBackend preserves the exact verified ETag.
+		wantMeta, err := inner.Stat(ctx, "ns/k")
+		if err != nil || wantMeta.ETag == "" {
+			t.Fatalf("inner.Stat(ns/k) = (%+v, %v), want non-empty ETag", wantMeta, err)
+		}
+		routed := routedGWEWrapper{keyRewriteNoGWEOverride: w}
+		gotETag, err = verifyExistingObjectSHA256(ctx, routed, "k", int64(len(data)), sha, ObjectMeta{}, false)
+		if err != nil {
+			t.Fatalf("verifyExistingObjectSHA256(RoutedGetWithETagBackend): %v", err)
+		}
+		if gotETag != wantMeta.ETag {
+			t.Fatalf("gotETag=%q, want %q", gotETag, wantMeta.ETag)
+		}
+	})
+
+	// (n) Conflict verification (hasMeta=false) must fall through to a full
+	// read even when Stat returns ErrNotFound (e.g. HTTP HEAD 404 while GET
+	// serves the object), and propagate ErrNotFound if GET also misses.
+	t.Run("conflict_verify_stat_not_found_falls_back_to_get", func(t *testing.T) {
+		data := []byte("head-404-get-200-object")
+		sha := sha256HexBytes(data)
+		inner := NewMemoryBackend()
+		if err := inner.Put(ctx, "k", data, "application/octet-stream"); err != nil {
+			t.Fatalf("Put: %v", err)
+		}
+		w := statNotFoundWrapper{MemoryBackend: inner}
+		gotETag, err := verifyExistingObjectSHA256(ctx, w, "k", int64(len(data)), sha, ObjectMeta{}, false)
+		if err != nil {
+			t.Fatalf("verifyExistingObjectSHA256(stat ErrNotFound, get 200): %v", err)
+		}
+		if gotETag != "" {
+			t.Fatalf("gotETag=%q, want empty for wrapper Get fallback", gotETag)
+		}
+		if _, err := verifyExistingObjectSHA256(ctx, w, "missing", int64(len(data)), sha, ObjectMeta{}, false); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("verifyExistingObjectSHA256(stat ErrNotFound, get ErrNotFound) err=%v, want ErrNotFound", err)
 		}
 	})
 
@@ -1072,6 +1111,22 @@ func (w keyRewriteNoGWEOverride) Stat(ctx context.Context, key string) (ObjectMe
 }
 func (w keyRewriteNoGWEOverride) Get(ctx context.Context, key string) ([]byte, error) {
 	return w.MemoryBackend.Get(ctx, w.prefix+key)
+}
+
+type routedGWEWrapper struct {
+	keyRewriteNoGWEOverride
+}
+
+func (w routedGWEWrapper) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.MemoryBackend.GetWithETag(ctx, w.prefix+key)
+}
+
+type statNotFoundWrapper struct {
+	*MemoryBackend
+}
+
+func (w statNotFoundWrapper) Stat(context.Context, string) (ObjectMeta, error) {
+	return ObjectMeta{}, ErrNotFound
 }
 
 type keyRewriteNoRangeOverride struct {
@@ -1197,14 +1252,14 @@ func TestHashLocalFileStreaming_RespectsContextCancel(t *testing.T) {
 	if _, _, _, _, err := hashLocalFileOnly(ctx, src, info); !errors.Is(err, context.Canceled) {
 		t.Fatalf("hashLocalFileOnly(canceled) err=%v, want context.Canceled", err)
 	}
-	if f, _, _, _, err := spoolImmutableCopy(ctx, src, int64(len(data)), sha, info); !errors.Is(err, context.Canceled) || f != nil {
+	if f, _, _, _, err := spoolImmutableCopy(ctx, src, int64(len(data)), sha, info, ""); !errors.Is(err, context.Canceled) || f != nil {
 		t.Fatalf("spoolImmutableCopy(canceled) = (%v, %v), want (nil, context.Canceled)", f, err)
 	}
 
 	// Deterministic mid-copy cancel after temp file creation must clean up temp file.
 	midCtx, midCancel := context.WithCancel(context.Background())
 	defer midCancel()
-	if f, _, _, _, err := copyAndHashToTemp(midCtx, &cancelOnSecondRead{cancel: midCancel}); !errors.Is(err, context.Canceled) || f != nil {
+	if f, _, _, _, err := copyAndHashToTemp(midCtx, &cancelOnSecondRead{cancel: midCancel}, ""); !errors.Is(err, context.Canceled) || f != nil {
 		t.Fatalf("copyAndHashToTemp(mid-cancel) = (%v, %v), want (nil, context.Canceled)", f, err)
 	}
 	entries, err := os.ReadDir(tmpRoot)
@@ -1277,5 +1332,53 @@ func TestStageIncrementalSnapshot_RetriesConditionalRequestConflict(t *testing.T
 	got, err := b.Get(context.Background(), joinPrefixKey("pfx", manifest.RemoteSegments[0].ObjectKey))
 	if err != nil || !bytes.Equal(got, payload) {
 		t.Fatalf("uploaded object = (%q, %v), want %q", got, err, payload)
+	}
+}
+
+type tempDirSpyStreamBackend struct {
+	*MemoryBackend
+	scratchDir   string
+	sawTempInDir bool
+}
+
+func (b *tempDirSpyStreamBackend) PutReaderIfAbsent(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	if f, ok := r.(*os.File); ok {
+		if filepath.Dir(f.Name()) == filepath.Clean(b.scratchDir) {
+			b.sawTempInDir = true
+		}
+	}
+	data, err := io.ReadAll(r)
+	if err != nil {
+		return "", err
+	}
+	return b.MemoryBackend.PutIfAbsent(ctx, key, data, contentType)
+}
+
+func TestStageIncrementalSnapshot_RespectsPublishOptionsTempDir(t *testing.T) {
+	// Finding 3 (#1861 / PRRT_kwDOWSOVKs7Jo7U6): PublishOptions.TempDir selects
+	// the scratch directory for streaming immutable spools and is cleaned up.
+	payload := []byte("scratch-tempdir-segment-payload")
+	localDir := makeStageTestDir(t, map[string][]byte{"value-l255-000001.log": payload})
+	scratchDir := t.TempDir()
+	b := &tempDirSpyStreamBackend{
+		MemoryBackend: NewMemoryBackend(),
+		scratchDir:    scratchDir,
+	}
+	if _, err := StageIncrementalSnapshot(context.Background(), nil, localDir, b, "pfx", nil, PublishOptions{
+		SnapshotID:  "snap-custom-tmpdir",
+		Concurrency: 1,
+		TempDir:     scratchDir,
+	}); err != nil {
+		t.Fatalf("StageIncrementalSnapshot: %v", err)
+	}
+	if !b.sawTempInDir {
+		t.Fatalf("expected spool file created under PublishOptions.TempDir %q", scratchDir)
+	}
+	entries, err := os.ReadDir(scratchDir)
+	if err != nil {
+		t.Fatalf("ReadDir(%q): %v", scratchDir, err)
+	}
+	if len(entries) != 0 {
+		t.Fatalf("leaked temp files in %q: %v", scratchDir, entries)
 	}
 }

@@ -190,9 +190,30 @@ func isKnownGetWithETagBackend(b Backend) (GetWithETagBackend, bool) {
 	}
 }
 
+// RoutedGetWithETagBackend is optionally implemented by wrapper backends whose
+// ETag-aware read is explicitly known to apply the same key routing and
+// coherence rules as Stat and Get. It uses a distinct method name so embedding
+// built-in backends (*HTTPBackend, *FSBackend, *MemoryBackend, or
+// *FailoverBackend) never accidentally promotes it to an outer key-rewriting
+// wrapper.
+type RoutedGetWithETagBackend interface {
+	GetWithETagRouted(ctx context.Context, key string) (data []byte, etag string, err error)
+}
+
 func verifyExistingFullRead(ctx context.Context, b Backend, fullKey string, expectedSize int64, expectedSHA string) (string, error) {
 	ctx = withPrimaryOnlyReads(ctx)
-	if gwe, ok := isKnownGetWithETagBackend(b); ok {
+	if rgwe, ok := b.(RoutedGetWithETagBackend); ok {
+		existing, readETag, gweErr := rgwe.GetWithETagRouted(ctx, fullKey)
+		if gweErr == nil {
+			if int64(len(existing)) != expectedSize || !strings.EqualFold(sha256HexBytes(existing), expectedSHA) {
+				return "", fmt.Errorf("objstore: immutable object %q already exists with different content: %w", fullKey, ErrPreconditionFailed)
+			}
+			return readETag, nil
+		}
+		if !errors.Is(gweErr, errors.ErrUnsupported) {
+			return "", gweErr
+		}
+	} else if gwe, ok := isKnownGetWithETagBackend(b); ok {
 		existing, readETag, gweErr := gwe.GetWithETag(ctx, fullKey)
 		if gweErr == nil {
 			if int64(len(existing)) != expectedSize || !strings.EqualFold(sha256HexBytes(existing), expectedSHA) {
@@ -299,10 +320,11 @@ func verifyExistingObjectWithRangeSHA256(ctx context.Context, b Backend, vr Veri
 //     GetRangeVerified methods on custom wrappers that may rewrite keys).
 //     If a range response omits its ETag or ignores Range with HTTP 200,
 //     falls back to a single full read and binds only that read's ETag.
-//   - On unknown/custom wrappers (or when Stat is unsupported on conflict
-//     verification, or for expectedSize == 0), performs a single complete read
-//     via GetWithETag (falling back to Get on errors.ErrUnsupported or when
-//     absent) and returns only the read's ETag.
+//   - On unknown/custom wrappers (or when Stat fails on conflict verification,
+//     or for expectedSize == 0), performs a single complete read via
+//     RoutedGetWithETagBackend (when implemented) or GetWithETag on built-in
+//     backends (falling back to Get on errors.ErrUnsupported or when absent)
+//     and returns only the read's ETag.
 func verifyExistingObjectSHA256(ctx context.Context, b Backend, fullKey string, expectedSize int64, expectedSHA string, meta ObjectMeta, hasMeta bool) (string, error) {
 	if ctx != nil {
 		if err := ctx.Err(); err != nil {
@@ -332,9 +354,9 @@ func verifyExistingObjectSHA256(ctx context.Context, b Backend, fullKey string, 
 			if ctx != nil && ctx.Err() != nil {
 				return "", ctx.Err()
 			}
-			if errors.Is(err, ErrNotFound) {
-				return "", err
-			}
+			// After a conditional create conflict, fall through to a full read
+			// even if Stat returns ErrNotFound (e.g. HEAD returns 404 while GET
+			// serves the object). If GET also returns ErrNotFound, propagate it.
 			return verifyExistingFullRead(ctx, b, fullKey, expectedSize, expectedSHA)
 		}
 		if meta.Size >= 0 && meta.Size != expectedSize {
@@ -399,13 +421,13 @@ func hashLocalFileOnly(ctx context.Context, absPath string, initialInfo fs.FileI
 	return 0, "", nil, false, errors.New("objstore: unreachable streaming hash retry")
 }
 
-func copyAndHashToTemp(ctx context.Context, r io.Reader) (tmp *os.File, cleanup func(), size int64, sha string, err error) {
+func copyAndHashToTemp(ctx context.Context, r io.Reader, tempDir string) (tmp *os.File, cleanup func(), size int64, sha string, err error) {
 	if ctx != nil {
 		if err := ctx.Err(); err != nil {
 			return nil, nil, 0, "", err
 		}
 	}
-	tmp, err = os.CreateTemp("", "objstore-stage-*.tmp")
+	tmp, err = os.CreateTemp(tempDir, "objstore-stage-*.tmp")
 	if err != nil {
 		return nil, nil, 0, "", err
 	}
@@ -428,14 +450,15 @@ func copyAndHashToTemp(ctx context.Context, r io.Reader) (tmp *os.File, cleanup 
 }
 
 // spoolImmutableCopy copies up to expectedSize bytes from absPath into an
-// immutable temporary file while recomputing its SHA-256 digest (checking ctx
-// cancellation between chunks). It verifies the spooled prefix matches
-// expectedSize and expectedSHA so concurrent in-place mutations between the
-// dedup hash pass and upload can never commit mismatched bytes under the
-// content-addressed key; if absPath grew past expectedSize (append), staging
-// still succeeds with stableRef=false so the ref cannot be reused as a
-// whole-file match. Callers must invoke cleanup to close and remove the temp file.
-func spoolImmutableCopy(ctx context.Context, absPath string, expectedSize int64, expectedSHA string, initialInfo fs.FileInfo) (f *os.File, cleanup func(), info fs.FileInfo, stableRef bool, err error) {
+// immutable temporary file under tempDir (or os.TempDir() when empty) while
+// recomputing its SHA-256 digest (checking ctx cancellation between chunks).
+// It verifies the spooled prefix matches expectedSize and expectedSHA so
+// concurrent in-place mutations between the dedup hash pass and upload can
+// never commit mismatched bytes under the content-addressed key; if absPath
+// grew past expectedSize (append), staging still succeeds with stableRef=false
+// so the ref cannot be reused as a whole-file match. Callers must invoke
+// cleanup to close and remove the temp file.
+func spoolImmutableCopy(ctx context.Context, absPath string, expectedSize int64, expectedSHA string, initialInfo fs.FileInfo, tempDir string) (f *os.File, cleanup func(), info fs.FileInfo, stableRef bool, err error) {
 	if ctx != nil {
 		if err := ctx.Err(); err != nil {
 			return nil, nil, nil, false, err
@@ -447,7 +470,7 @@ func spoolImmutableCopy(ctx context.Context, absPath string, expectedSize int64,
 		return nil, nil, nil, false, openErr
 	}
 	openInfo, openStatErr := opened.Stat()
-	tmp, clean, n, gotSHA, copyErr := copyAndHashToTemp(ctx, io.LimitReader(opened, expectedSize))
+	tmp, clean, n, gotSHA, copyErr := copyAndHashToTemp(ctx, io.LimitReader(opened, expectedSize), tempDir)
 	fdPostInfo, fdStatErr := opened.Stat()
 	_ = opened.Close()
 	if copyErr != nil {
@@ -524,6 +547,10 @@ type PublishOptions struct {
 	// explicitly opts a custom backend into parallel calls; values are capped
 	// at 32. Setting Concurrency == 1 executes sequentially.
 	Concurrency int
+	// TempDir optionally selects the scratch directory used when spooling
+	// immutable copies of local segment and column asset files for streaming
+	// upload. When empty, os.TempDir() is used.
+	TempDir string
 	// PartitionID optionally records the partition identifier for consensus-backed
 	// snapshots. Omitted from JSON when empty.
 	PartitionID string
@@ -1340,7 +1367,7 @@ func StageIncrementalSnapshot(ctx context.Context, d *treedb.DB, localDir string
 			} else if statErr != nil && !errors.Is(statErr, ErrNotFound) {
 				return RemoteObjectRef{}, fmt.Errorf("objstore: stat %q: %w", fullKey, statErr)
 			} else {
-				f, cleanup, spoolInfo, spoolStable, spoolErr := spoolImmutableCopy(workCtx, wf.absPath, size, sha, stableInfo)
+				f, cleanup, spoolInfo, spoolStable, spoolErr := spoolImmutableCopy(workCtx, wf.absPath, size, sha, stableInfo, opts.TempDir)
 				if spoolErr != nil {
 					return RemoteObjectRef{}, fmt.Errorf("objstore: spool remote object %q: %w", wf.relSlash, spoolErr)
 				}

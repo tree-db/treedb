@@ -21,6 +21,8 @@ import (
 // ErrStagingBudgetExceeded indicates snapshot staging exceeded StageDirOptions.MaxBytes.
 var ErrStagingBudgetExceeded = errors.New("objstore: snapshot staging exceeded max bytes budget")
 
+var errSnapshotSymlink = errors.New("objstore: symlink is not supported in snapshot staging")
+
 const (
 	maxLiveSnapshotStageAttempts = 5
 	snapshotStageDirPrefix       = "treedb-snap-"
@@ -344,7 +346,7 @@ func StageSnapshotDir(ctx context.Context, dbDir string, opts StageDirOptions) (
 		if err := populateSnapshotStageOnceWithHookAndBudget(ctx, resolvedDir, stageDir, opts.MaxBytes, nil); err == nil {
 			return stageDir, cleanup, nil
 		} else {
-			if errors.Is(err, ErrStagingBudgetExceeded) {
+			if errors.Is(err, ErrStagingBudgetExceeded) || errors.Is(err, errSnapshotSymlink) {
 				cleanup()
 				return "", nil, err
 			}
@@ -531,15 +533,21 @@ func walkSnapshotFiles(ctx context.Context, root string) (metaFiles, immutableFi
 			return err
 		}
 		relSlash := filepath.ToSlash(rel)
-		if entry.IsDir() {
-			if relSlash == "wal" || strings.HasPrefix(relSlash, "wal/") {
+		if relSlash == "wal" || strings.HasPrefix(relSlash, "wal/") {
+			if entry.IsDir() {
 				return filepath.SkipDir
 			}
+			return nil
+		}
+		if entry.IsDir() {
 			return nil
 		}
 		base := path.Base(relSlash)
 		if base == "LOCK" || base == "INIT.LOCK" || strings.HasSuffix(base, ".tmp") || strings.HasSuffix(base, ".lock") {
 			return nil
+		}
+		if entry.Type()&fs.ModeSymlink != 0 {
+			return fmt.Errorf("%w: %q", errSnapshotSymlink, relSlash)
 		}
 		if !entry.Type().IsRegular() {
 			return nil

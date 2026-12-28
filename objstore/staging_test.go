@@ -410,6 +410,66 @@ func TestStageSnapshot_LiveLockedDBRequiresCheckpoint(t *testing.T) {
 	}
 }
 
+func TestStageSnapshot_RejectsSymlinkedStorageDir(t *testing.T) {
+	ctx := context.Background()
+	dbDir := filepath.Join(t.TempDir(), "db")
+	d := openStagingTestDB(t, dbDir)
+	if err := d.Checkpoint(); err != nil {
+		_ = d.Close()
+		t.Fatal(err)
+	}
+	if err := d.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Replace value_vlog with a symlink to an external directory holding its contents.
+	vlogDir := filepath.Join(dbDir, "value_vlog")
+	extVlog := filepath.Join(t.TempDir(), "ext-value-vlog")
+	if err := os.Rename(vlogDir, extVlog); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(extVlog, vlogDir); err != nil {
+		t.Fatalf("symlink value_vlog: %v", err)
+	}
+
+	stagingRoot := filepath.Join(t.TempDir(), "stage")
+	if err := os.MkdirAll(stagingRoot, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if dir, cleanup, err := StageSnapshotDir(ctx, dbDir, StageDirOptions{StagingRoot: stagingRoot}); err == nil {
+		cleanup()
+		t.Fatalf("expected error for symlinked value_vlog dir, got dir=%q", dir)
+	} else if !strings.Contains(err.Error(), "symlink") || !strings.Contains(err.Error(), "value_vlog") {
+		t.Fatalf("expected symlink value_vlog error, got %v", err)
+	}
+	entries, err := os.ReadDir(stagingRoot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, entry := range entries {
+		if strings.HasPrefix(entry.Name(), snapshotStageDirPrefix) {
+			t.Fatalf("stagingRoot leaked temp dir %q after symlink rejection", entry.Name())
+		}
+	}
+
+	// A symlinked wal/ directory must still be skipped without error.
+	srcDir := t.TempDir()
+	dstDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(srcDir, "index.db"), []byte("idx"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	extWAL := filepath.Join(t.TempDir(), "ext-wal")
+	if err := os.MkdirAll(extWAL, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(extWAL, filepath.Join(srcDir, "wal")); err != nil {
+		t.Fatal(err)
+	}
+	if err := populateSnapshotStageOnce(ctx, srcDir, dstDir); err != nil {
+		t.Fatalf("expected symlinked wal/ to be skipped cleanly, got %v", err)
+	}
+}
+
 func TestStageSnapshot_RejectsStagingInsideDBDir(t *testing.T) {
 	ctx := context.Background()
 	dbDir := filepath.Join(t.TempDir(), "db")

@@ -10,6 +10,10 @@ import (
 
 var hasDictSearchAVX2 = cpuid.CPU.Supports(cpuid.AVX2)
 
+func prefetchReadBatch8(ptrs *[8]*byte) {
+	prefetchT0Batch8(ptrs)
+}
+
 // indexNeedleFast searches arena for needle using an AVX2 two-byte (rarest-pair)
 // prefilter when AVX2 is available and len(arena) >= len(needle)+31, falling
 // back to bytes.Index for short tails or non-AVX2 hosts.

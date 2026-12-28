@@ -7884,7 +7884,163 @@ func (t *radixPartTable) consumeChunkString(ctx context.Context, chunk []byte) e
 			}
 			t.maxCountStar = maxCountStar
 		}
+		var (
+			pfHdrs     [8]uint64
+			pfRefs     [8]uint64
+			pfCnts     [8]int64
+			pfSlots    [8]uint64
+			pfPtrsA    [8]*byte
+			pfPtrsB    [8]*byte
+			pfResolved [8][]byte
+			pfResReady [8]bool
+		)
 		for pos < n {
+			for pos+8*24 <= n && count+8 < growAt && (budgetBytes <= 0 || (count+8 <= cap(entStr) && count+8 <= cap(counts))) {
+				if rowIter&4095 == 0 {
+					if err := ctx.Err(); err != nil {
+						syncOut()
+						return err
+					}
+				}
+				allRef := uint64(radixDictRefFlag) << 56
+				for k := 0; k < 8; k++ {
+					rec := (*[24]byte)(unsafe.Add(chunkBase, uintptr(pos+k*24)))
+					h := binary.LittleEndian.Uint64(rec[0:8])
+					pfHdrs[k] = h
+					pfRefs[k] = binary.LittleEndian.Uint64(rec[8:16])
+					pfCnts[k] = int64(binary.LittleEndian.Uint64(rec[16:24]))
+					allRef &= h
+				}
+				if uint8(allRef>>56)&radixDictRefFlag == 0 {
+					break
+				}
+				rowIter += 8
+
+				// Stage 1: inspect L1/L2-resident primary hash slots; for cross-part hit
+				// candidates (e.h3 == wantH3 && e.off != refCode), pre-resolve both
+				// incoming and existing dictRefs and issue batched PREFETCHT0 across all
+				// 8 lanes so cold 144 MB DictArena string cache lines fetch from DRAM in
+				// parallel across hardware MSHRs before bytes.Equal runs in Stage 2.
+				hasStrPF := false
+				for k := 0; k < 8; k++ {
+					h := pfHdrs[k]
+					s := h & mask
+					pfSlots[k] = s
+					pfResReady[k] = false
+					pfPtrsA[k] = nil
+					pfPtrsB[k] = nil
+					wantMeta := curGenHi | uint16(radixH2(h))
+					if meta[s] != wantMeta {
+						continue
+					}
+					e := &entStr[slots[s]]
+					if e.h3 != radixH3(h) || e.isNull != 0 || (e.isDictRef != 0 && e.off == pfRefs[k]) {
+						continue
+					}
+					res := resolveRadixDictRef(dictRefs, pfRefs[k])
+					pfResolved[k] = res
+					pfResReady[k] = true
+					if len(res) > 0 {
+						pfPtrsA[k] = &res[0]
+						hasStrPF = true
+					}
+					if e.isDictRef != 0 {
+						ex := resolveRadixDictRef(dictRefs, e.off)
+						if len(ex) > 0 {
+							pfPtrsB[k] = &ex[0]
+							hasStrPF = true
+						}
+					}
+				}
+				if hasStrPF {
+					prefetchReadBatch8(&pfPtrsA)
+					prefetchReadBatch8(&pfPtrsB)
+				}
+
+				// Stage 2: probe, compare (with DictArena lines prefetched), and update/insert.
+				for k := 0; k < 8; k++ {
+					hdr := pfHdrs[k]
+					refCode := pfRefs[k]
+					rowCnt := pfCnts[k]
+					wantMeta := curGenHi | uint16(radixH2(hdr))
+					wantH3 := radixH3(hdr)
+					slot := pfSlots[k]
+					found := -1
+					resolved := pfResolved[k]
+					resolvedReady := pfResReady[k]
+					for {
+						m := meta[slot]
+						if m&0xFF00 != curGenHi {
+							break
+						}
+						if m == wantMeta {
+							idx := slots[slot]
+							e := &entStr[idx]
+							if e.h3 == wantH3 && e.isNull == 0 {
+								if e.isDictRef != 0 && e.off == refCode {
+									found = int(idx)
+									break
+								}
+								if !resolvedReady {
+									resolved = resolveRadixDictRef(dictRefs, refCode)
+									resolvedReady = true
+								}
+								var existing []byte
+								if e.isDictRef != 0 {
+									existing = resolveRadixDictRef(dictRefs, e.off)
+								} else if e.length > 0 {
+									if useZC {
+										so := e.off & 0xFFFFFFFF
+										existing = chunkRefs[e.off>>32][so : so+uint64(e.length)]
+									} else {
+										existing = strArena[e.off : e.off+uint64(e.length)]
+									}
+								}
+								if len(existing) == len(resolved) && (len(resolved) == 0 || bytes.Equal(existing, resolved)) {
+									found = int(idx)
+									break
+								}
+							}
+						}
+						slot = (slot + 1) & mask
+					}
+					if found >= 0 {
+						allSingleRow = false
+						c := counts[found] + rowCnt
+						counts[found] = c
+						if c > maxCountStar {
+							maxCountStar = c
+						}
+						continue
+					}
+					idx := count
+					count++
+					if idx < cap(entStr) {
+						entStr = entStr[:idx+1]
+						entStr[idx] = radixEntryStr{off: refCode, h3: wantH3, isDictRef: 1}
+					} else {
+						entStr = append(entStr, radixEntryStr{off: refCode, h3: wantH3, isDictRef: 1})
+					}
+					if idx < cap(counts) {
+						counts = counts[:idx+1]
+						counts[idx] = rowCnt
+					} else {
+						counts = append(counts, rowCnt)
+					}
+					meta[slot] = wantMeta
+					slots[slot] = uint32(idx)
+					if rowCnt != 1 {
+						allSingleRow = false
+					}
+					if rowCnt > maxCountStar {
+						maxCountStar = rowCnt
+					}
+				}
+				pos += 8 * 24
+			}
+			if pos >= n {
+				break
+			}
 			if rowIter&4095 == 0 {
 				if err := ctx.Err(); err != nil {
 					syncOut()

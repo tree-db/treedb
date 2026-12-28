@@ -4,6 +4,8 @@ package query
 
 import "bytes"
 
+func prefetchReadBatch8(_ *[8]*byte) {}
+
 func indexNeedleFast(arena, needle []byte, _, _ int) int {
 	nLen := len(needle)
 	if nLen == 0 {

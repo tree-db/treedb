@@ -50,3 +50,25 @@ not_found:
 	VZEROUPPER
 	MOVQ AX, ret+40(FP)
 	RET
+
+// func prefetchT0Batch8(ptrs *[8]*byte)
+// Requires: MMX+
+TEXT ·prefetchT0Batch8(SB), NOSPLIT, $0-8
+	MOVQ       ptrs+0(FP), AX
+	MOVQ       (AX), CX
+	PREFETCHT0 (CX)
+	MOVQ       8(AX), CX
+	PREFETCHT0 (CX)
+	MOVQ       16(AX), CX
+	PREFETCHT0 (CX)
+	MOVQ       24(AX), CX
+	PREFETCHT0 (CX)
+	MOVQ       32(AX), CX
+	PREFETCHT0 (CX)
+	MOVQ       40(AX), CX
+	PREFETCHT0 (CX)
+	MOVQ       48(AX), CX
+	PREFETCHT0 (CX)
+	MOVQ       56(AX), AX
+	PREFETCHT0 (AX)
+	RET

@@ -1258,6 +1258,84 @@ func TestCollectionMetaV7RowSchemaRoundTrip(t *testing.T) {
 	}
 }
 
+func TestCollectionMetaV7DocumentConstraintsRoundTripAndMissingEngine(t *testing.T) {
+	dc := &collections.DocumentConstraints{
+		Columns: []collections.DocumentColumnConstraint{
+			{Name: "id", Type: collections.RowColInt64, DeclaredType: "BIGSERIAL", NotNull: true, PrimaryKey: true, AutoIncrement: true},
+			{Name: "name", Type: collections.RowColString, DeclaredType: "TEXT", FoldName: true, NotNull: true},
+			{Name: "status", Type: collections.RowColString, DeclaredType: "TEXT", DefaultExpr: "'open'"},
+		},
+		OrderedPrimaryKeyIDs: true,
+	}
+
+	// Valid EngineDocument + DocumentConstraints round-trips over v7.
+	meta := collections.CollectionMeta{
+		Name: "doc_constraints_v7",
+		Options: collections.CollectionOptions{
+			Engine:              collections.EngineDocument,
+			DocumentFormat:      collections.DocumentFormatJSON,
+			DocumentConstraints: dc,
+		},
+	}
+	if !collectionMetaNeedsV7(meta) {
+		t.Fatal("expected collectionMetaNeedsV7=true for DocumentConstraints")
+	}
+	encoded, err := encodeCollectionMeta(meta)
+	if err != nil {
+		t.Fatalf("encodeCollectionMeta: %v", err)
+	}
+	ver, _, err := readUvarint(encoded)
+	if err != nil || ver != 7 {
+		t.Fatalf("wire version = %d (err=%v), want 7", ver, err)
+	}
+	decoded, err := decodeCollectionMeta(encoded)
+	if err != nil {
+		t.Fatalf("decodeCollectionMeta: %v", err)
+	}
+	wantNorm, err := collections.NormalizeCollectionMetaV1(meta)
+	if err != nil {
+		t.Fatalf("NormalizeCollectionMetaV1(want): %v", err)
+	}
+	gotNorm, err := collections.NormalizeCollectionMetaV1(decoded)
+	if err != nil {
+		t.Fatalf("NormalizeCollectionMetaV1(got): %v", err)
+	}
+	if !reflect.DeepEqual(gotNorm, wantNorm) {
+		t.Fatalf("DocumentConstraints v7 round-trip mismatch:\ngot:  %+v\nwant: %+v", gotNorm, wantNorm)
+	}
+	if gotNorm.Options.DocumentConstraints == nil || !reflect.DeepEqual(gotNorm.Options.DocumentConstraints, dc) {
+		t.Fatalf("decoded DocumentConstraints = %+v, want %+v", gotNorm.Options.DocumentConstraints, dc)
+	}
+
+	// Omitted Engine with non-nil DocumentConstraints must still trigger v7 and
+	// fail closed rather than falling back to v5/v6 and silently dropping constraints.
+	missingEngineMeta := collections.CollectionMeta{
+		Name: "doc_constraints_no_engine",
+		Options: collections.CollectionOptions{
+			DocumentFormat:      collections.DocumentFormatJSON,
+			DocumentConstraints: dc,
+		},
+	}
+	if !collectionMetaNeedsV7(missingEngineMeta) {
+		t.Fatal("expected collectionMetaNeedsV7=true when DocumentConstraints is set without Engine")
+	}
+	if _, err := encodeCollectionMeta(missingEngineMeta); err == nil {
+		t.Fatal("encodeCollectionMeta with DocumentConstraints and omitted Engine succeeded, want error")
+	}
+	if _, err := normalizeClientCollectionMeta(missingEngineMeta); err == nil {
+		t.Fatal("normalizeClientCollectionMeta with DocumentConstraints and omitted Engine succeeded, want error")
+	}
+	client, _, _ := serveCollectionPipe(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	if err := client.Hello(ctx); err != nil {
+		t.Fatalf("Hello: %v", err)
+	}
+	if _, err := client.CreateCollection(ctx, missingEngineMeta); err == nil {
+		t.Fatal("CreateCollection with DocumentConstraints and omitted Engine succeeded, want error")
+	}
+}
+
 func TestMetadataCommandsPreserveAllMetricsAndHalfPrecisionQuantizedCodecs(t *testing.T) {
 	client, _, _ := serveCollectionPipe(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)

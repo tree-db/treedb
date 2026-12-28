@@ -135,6 +135,9 @@ func TestDocumentConstraintsValidation(t *testing.T) {
 	}{
 		{name: "empty_columns", dc: &DocumentConstraints{}},
 		{name: "empty_col_name", dc: &DocumentConstraints{Columns: []DocumentColumnConstraint{{Name: "", Type: RowColInt64}}}},
+		{name: "invalid_utf8_col_name", dc: &DocumentConstraints{Columns: []DocumentColumnConstraint{{Name: "a\xffb", Type: RowColInt64}}}},
+		{name: "invalid_utf8_declared_type", dc: &DocumentConstraints{Columns: []DocumentColumnConstraint{{Name: "a", Type: RowColInt64, DeclaredType: "INT\xff"}}}},
+		{name: "invalid_utf8_default_expr", dc: &DocumentConstraints{Columns: []DocumentColumnConstraint{{Name: "a", Type: RowColString, DefaultExpr: "'\xfe'"}}}},
 		{name: "dot_in_col_name", dc: &DocumentConstraints{Columns: []DocumentColumnConstraint{{Name: "a.b", Type: RowColInt64}}}},
 		{name: "nul_in_col_name", dc: &DocumentConstraints{Columns: []DocumentColumnConstraint{{Name: "a\x00b", Type: RowColInt64}}}},
 		{name: "duplicate_col_name", dc: &DocumentConstraints{Columns: []DocumentColumnConstraint{
@@ -365,8 +368,54 @@ func TestDocumentConstraintsConflictsAndReopenPersistence(t *testing.T) {
 			})
 		}
 
-		// Dot and NUL field names must be rejected across all 3 document formats.
+		// Dot, NUL, and invalid UTF-8 field names must be rejected across all 3 document formats.
+		invalidUTF8Cases := []struct {
+			suffix string
+			col    DocumentColumnConstraint
+		}{
+			{suffix: "invalid_utf8_name_pair", col: DocumentColumnConstraint{Name: "a\xff", Type: RowColString}},
+			{suffix: "invalid_utf8_declared_type", col: DocumentColumnConstraint{Name: "a", Type: RowColString, DeclaredType: "TEXT\xff"}},
+			{suffix: "invalid_utf8_default_expr", col: DocumentColumnConstraint{Name: "a", Type: RowColString, DefaultExpr: "'\xfe'"}},
+		}
 		for _, format := range []DocumentFormat{DocumentFormatTemplateV1, DocumentFormatJSON, DocumentFormatBSON} {
+			for _, bad := range invalidUTF8Cases {
+				name := "bad_utf8_" + string(format) + "_" + bad.suffix
+				t.Run(name, func(t *testing.T) {
+					_, err := mgr.CreateCollection(&CollectionMeta{
+						Name: name,
+						Options: CollectionOptions{
+							Engine:         EngineDocument,
+							DocumentFormat: format,
+							DocumentConstraints: &DocumentConstraints{
+								Columns: []DocumentColumnConstraint{bad.col},
+							},
+						},
+					})
+					if err == nil {
+						t.Fatalf("CreateCollection(%s, %s) succeeded, want error", format, bad.suffix)
+					}
+				})
+			}
+			// Distinct invalid UTF-8 column names must fail before JSON persistence can fold both to U+FFFD.
+			dupName := "bad_utf8_dup_" + string(format)
+			t.Run(dupName, func(t *testing.T) {
+				_, err := mgr.CreateCollection(&CollectionMeta{
+					Name: dupName,
+					Options: CollectionOptions{
+						Engine:         EngineDocument,
+						DocumentFormat: format,
+						DocumentConstraints: &DocumentConstraints{
+							Columns: []DocumentColumnConstraint{
+								{Name: "\xff", Type: RowColString},
+								{Name: "\xfe", Type: RowColString},
+							},
+						},
+					},
+				})
+				if err == nil {
+					t.Fatalf("CreateCollection(%s) with invalid UTF-8 names succeeded, want error", format)
+				}
+			})
 			for _, badField := range []string{"nested.field", "bad\x00field"} {
 				name := "bad_field_" + string(format)
 				if strings.Contains(badField, ".") {

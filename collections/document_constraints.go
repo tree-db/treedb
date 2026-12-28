@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"unicode/utf8"
 )
 
 // DocumentColumnConstraint defines one SQL-constrained column on an
@@ -60,6 +61,9 @@ func ValidateDocumentConstraints(dc *DocumentConstraints) error {
 		if col.Name == "" {
 			return fmt.Errorf("collections: document_constraints column[%d] name cannot be empty", i)
 		}
+		if !utf8.ValidString(col.Name) {
+			return fmt.Errorf("collections: document_constraints column[%d] name must be valid UTF-8", i)
+		}
 		if strings.IndexByte(col.Name, '.') >= 0 {
 			return fmt.Errorf("collections: document_constraints column %q cannot contain '.'", col.Name)
 		}
@@ -68,6 +72,12 @@ func ValidateDocumentConstraints(dc *DocumentConstraints) error {
 		}
 		if err := validateTemplateV1FieldName(col.Name); err != nil {
 			return fmt.Errorf("collections: document_constraints column %q: %w", col.Name, err)
+		}
+		if !utf8.ValidString(col.DeclaredType) {
+			return fmt.Errorf("collections: document_constraints column %q declared_type must be valid UTF-8", col.Name)
+		}
+		if !utf8.ValidString(col.DefaultExpr) {
+			return fmt.Errorf("collections: document_constraints column %q default_expr must be valid UTF-8", col.Name)
 		}
 		if _, dup := seen[col.Name]; dup {
 			return fmt.Errorf("collections: document_constraints duplicate column name %q", col.Name)

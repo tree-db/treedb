@@ -57,6 +57,7 @@ func collectionMetaNeedsV7(meta collections.CollectionMeta) bool {
 		meta.Options.Engine != "" ||
 		meta.Options.PrimaryLayout != "" ||
 		meta.Options.RowSchema != nil ||
+		meta.Options.DocumentConstraints != nil ||
 		meta.Options.ColumnSidecars != nil {
 		return true
 	}

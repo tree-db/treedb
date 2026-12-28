@@ -2511,7 +2511,7 @@ func (cp *CompiledPlan) execColumnarDictKeyPartitionedCountDistinct(
 
 	var preFilter *columnarPreFilterSpec
 	useLazyDictLike := hasFastFilter && !sameColDictFilter && !lazyDictLikeForceDisable.Load() && fastFilterHasCheapAndExpensiveDictLike(fastFilter)
-	deferLikeFromPreFilter := useLazyDictLike && maxScan <= 0
+	deferLikeFromPreFilter := useLazyDictLike && maxScan <= 0 && cp.allowsRawDictFilterCallbacks(ctx)
 	if hasFastFilter {
 		if deferLikeFromPreFilter {
 			preFilter = buildColumnarPreFilterSpecWithLazyLike(cp.columnarFields, cp.filterExpr, fastFilter, cp.opts.NullSemantics, workers, false)
@@ -2855,7 +2855,7 @@ func (cp *CompiledPlan) execColumnarDictKeyPartitionedCountDistinct(
 	if usePreFilterGranule {
 		scanOpts.PreFilterGranule = preFilter.makePreFilterGranuleFn(ctx, &scanCount, maxScan, nil)
 	}
-	if useLazyDictLike && maxScan <= 0 {
+	if deferLikeFromPreFilter {
 		preCols := preFilter.preFilterColumns()
 		scanOpts.PartDictFilter = func(workerID int, gen, partID uint64, partIdx int, lookup func(colName string) (collections.ProjectedColumnSlice, bool)) bool {
 			return workerLazyCaches[workerID].evalPartDictLikePrefilter(cp.columnarFields, preCols, fastFilter, gen, partID, partIdx, lookup)

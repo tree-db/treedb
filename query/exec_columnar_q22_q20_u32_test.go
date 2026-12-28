@@ -929,3 +929,165 @@ func TestCountOnly_CheapPositiveLikeKeptInZoneAndSkippedByPartDictFilter(t *test
 		t.Fatalf("expected zone pruning of all parts before row decode: stats=%+v", res.Stats)
 	}
 }
+
+// Regression test: when non-bypass RLS disables raw dictionary callbacks in
+// ScanProjectedColumnsParallel, both COUNT(*) and partitioned COUNT(DISTINCT)
+// must retain LIKE zone predicates (pruning nonmatching parts) and keep LIKE in
+// PREWHERE (pruning miss-only granules inside matching parts) while enforcing
+// tenant visibility cleanly.
+func TestRLS_NonBypassRetainsLikeZoneAndPreWherePruning(t *testing.T) {
+	ctx := context.Background()
+	d, cleanup, err := treedb.OpenBackendWithCachedLeafLog(treedb.Options{Dir: t.TempDir()})
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	defer func() {
+		_ = d.Close()
+		cleanup()
+	}()
+	mgr := collections.NewCollectionManager(d)
+	var colOpts collections.CollectionOptions
+	if err := json.Unmarshal([]byte(`{
+		"document_format": "json",
+		"primary_layout": "column_shredded",
+		"column_store": {
+			"enabled": true,
+			"retained_payload": "non-column",
+			"profile_support": "benchmark-relaxed",
+			"columns": [
+				{"name": "tenant_id", "path": "tenant_id", "value_type": "string", "dictionary": true, "nullable": false, "owner": "typed_column_part"},
+				{"name": "SearchPhrase", "path": "SearchPhrase", "value_type": "string", "dictionary": true, "nullable": false, "owner": "typed_column_part"},
+				{"name": "Title", "path": "Title", "value_type": "string", "dictionary": true, "nullable": false, "owner": "typed_column_part"},
+				{"name": "URL", "path": "URL", "value_type": "string", "dictionary": true, "nullable": false, "owner": "typed_column_part"},
+				{"name": "UserID", "path": "UserID", "value_type": "int64", "nullable": false, "owner": "typed_column_part"}
+			]
+		}
+	}`), &colOpts); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if _, err := mgr.CreateCollection(&collections.CollectionMeta{Name: "rls_like_prune", Options: colOpts}); err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	col, err := mgr.OpenCollection("rls_like_prune")
+	if err != nil {
+		t.Fatalf("open col: %v", err)
+	}
+
+	// Part 1: 64 rows for tenant t1 with NO Title LIKE '%Google%' match (pruned at part level).
+	var ids1, docs1 [][]byte
+	for i := 0; i < 64; i++ {
+		ids1 = append(ids1, []byte(fmt.Sprintf("nm-%03d", i)))
+		docs1 = append(docs1, []byte(fmt.Sprintf(`{"tenant_id":"t1","SearchPhrase":"p%d","Title":"Other %d","URL":"https://other/%d","UserID":%d}`, i%3, i, i, i)))
+	}
+	if _, err := col.InsertBatch(ids1, docs1); err != nil {
+		t.Fatalf("InsertBatch nonmatching: %v", err)
+	}
+
+	// Part 2: 16,384 rows (2 granules at DefaultRowsPerGranule=8192):
+	// - Granule 0: all tenant t1, SearchPhrase <> '', zero Title LIKE '%Google%' hits (pruned at granule level).
+	// - Granule 1: mixed t1/t2 with >= 2,048 distinct Title/URL values and mixed matches.
+	const granuleRows = 8192
+	const numRows = 2 * granuleRows
+	ids2 := make([][]byte, 0, numRows)
+	docs2 := make([][]byte, 0, numRows)
+	wantT1Count := int64(0)
+	wantT1Groups := make(map[string]map[int64]struct{})
+	for i := 0; i < numRows; i++ {
+		tenant := "t1"
+		if i >= granuleRows && i%2 == 1 {
+			tenant = "t2"
+		}
+		phrase := fmt.Sprintf("q%d", i%4)
+		title := fmt.Sprintf("plain item %05d", i)
+		if i >= granuleRows && i%6 == 0 {
+			title = fmt.Sprintf("Google news %05d", i)
+		}
+		url := fmt.Sprintf("https://example.org/%05d", i)
+		if i >= granuleRows && i%12 == 0 {
+			url = fmt.Sprintf("https://www.google.com/%05d", i)
+		}
+		uid := int64(500 + (i % 9))
+		ids2 = append(ids2, []byte(fmt.Sprintf("m-%05d", i)))
+		docs2 = append(docs2, []byte(fmt.Sprintf(`{"tenant_id":%q,"SearchPhrase":%q,"Title":%q,"URL":%q,"UserID":%d}`, tenant, phrase, title, url, uid)))
+		if tenant == "t1" && strings.Contains(title, "Google") {
+			wantT1Count++
+			if phrase != "" && !strings.Contains(url, ".google.") {
+				if wantT1Groups[phrase] == nil {
+					wantT1Groups[phrase] = make(map[int64]struct{})
+				}
+				wantT1Groups[phrase][uid] = struct{}{}
+			}
+		}
+	}
+	if _, err := col.InsertBatch(ids2, docs2); err != nil {
+		t.Fatalf("InsertBatch matching: %v", err)
+	}
+	col.SetRLSPolicy(collections.RLSPolicy{Enabled: true, TenantField: "tenant_id"})
+	ctxT1 := collections.WithPrincipal(ctx, collections.Principal{TenantID: "t1"})
+
+	// 1. COUNT(*): nonmatching part must be pruned via retained LIKE zone predicate.
+	qCount := QueryPlan{
+		Filter:  Like(Field("Title"), "%Google%"),
+		GroupBy: &GroupBySpec{Aggs: []AggSpec{{Name: "c", Op: AggCountStar}}},
+	}
+	cpCount, err := Compile(col, mgr, qCount, QueryOptions{NullSemantics: NullSemanticsSQL, Workers: 1})
+	if err != nil {
+		t.Fatalf("compile count: %v", err)
+	}
+	resCount, err := cpCount.Execute(ctxT1)
+	if err != nil {
+		t.Fatalf("execute count: %v", err)
+	}
+	if len(resCount.Rows) != 1 || resCount.Rows[0].Values[0].I64 != wantT1Count {
+		t.Fatalf("rls count got=%+v want=%d", resCount.Rows, wantT1Count)
+	}
+	if resCount.Stats.PartsPruned == 0 {
+		t.Fatalf("rls count expected nonmatching part pruned via LIKE zone pred: stats=%+v", resCount.Stats)
+	}
+
+	// 2. Partitioned COUNT(DISTINCT): both nonmatching part AND miss-only granule pruned via zone + PREWHERE.
+	var captured collections.ColumnarBatchScanStats
+	hook := func(s collections.ColumnarBatchScanStats) {
+		captured.PartsScanned += s.PartsScanned
+		captured.PartsPruned += s.PartsPruned
+		captured.GranulesScanned += s.GranulesScanned
+		captured.GranulesPruned += s.GranulesPruned
+		captured.PreFilterGranulesPruned += s.PreFilterGranulesPruned
+	}
+	prev := columnarPreFilterStatsHook.Swap(&hook)
+	defer columnarPreFilterStatsHook.Store(prev)
+
+	qDist := QueryPlan{
+		Filter: And(
+			Neq(Field("SearchPhrase"), Lit(StringValue(""))),
+			And(
+				Like(Field("Title"), "%Google%"),
+				&Expr{Kind: ExprLike, Child: Field("URL"), Pattern: "%.google.%", Negated: true},
+			),
+		),
+		GroupBy: &GroupBySpec{
+			Keys: []NamedExpr{{Name: "SearchPhrase", Expr: Field("SearchPhrase")}},
+			Aggs: []AggSpec{{Name: "u", Op: AggCountDistinct, Expr: Field("UserID")}},
+		},
+	}
+	cpDist, err := Compile(col, mgr, qDist, QueryOptions{NullSemantics: NullSemanticsSQL, Workers: 1})
+	if err != nil {
+		t.Fatalf("compile dist: %v", err)
+	}
+	resDist, err := cpDist.Execute(ctxT1)
+	if err != nil {
+		t.Fatalf("execute dist: %v", err)
+	}
+	if len(resDist.Rows) != len(wantT1Groups) {
+		t.Fatalf("rls dist rows=%d want=%d got=%+v", len(resDist.Rows), len(wantT1Groups), resDist.Rows)
+	}
+	for _, row := range resDist.Rows {
+		k := string(row.Values[0].Bytes)
+		if gotU := row.Values[1].I64; gotU != int64(len(wantT1Groups[k])) {
+			t.Fatalf("rls dist key=%q distinct=%d want=%d", k, gotU, len(wantT1Groups[k]))
+		}
+	}
+	if captured.PartsPruned == 0 || captured.PreFilterGranulesPruned == 0 || captured.GranulesScanned == 0 {
+		t.Fatalf("rls dist expected part + granule pruning via zone/PREWHERE: stats=%+v", captured)
+	}
+}

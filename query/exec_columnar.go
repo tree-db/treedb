@@ -355,6 +355,18 @@ func isCheapPositiveDictLikePred(p *columnarFastPred) bool {
 		(p.likeFast == likeFastExact || p.likeFast == likeFastPrefix || p.likeFast == likeFastMatchAll)
 }
 
+// allowsRawDictFilterCallbacks reports whether ScanProjectedColumnsParallel
+// will honor PartDictFilter / GranuleDictColFilter for ctx. Non-bypass RLS
+// scans disable both callbacks centrally, so callers must retain LIKE zone
+// predicates and non-deferred PREWHERE when this returns false.
+func (cp *CompiledPlan) allowsRawDictFilterCallbacks(ctx context.Context) bool {
+	if cp == nil || cp.col == nil || !cp.col.RLSEnabled() {
+		return true
+	}
+	resolved, err := cp.col.ResolveRLSRead(ctx)
+	return err == nil && resolved.Bypass
+}
+
 func isCheapPositiveLikeZonePred(zp collections.ColumnZonePredicate) bool {
 	if zp.Op != collections.ColumnZoneOpLike || zp.Negated || zp.CaseInsensitive {
 		return false
@@ -1547,7 +1559,8 @@ func (cp *CompiledPlan) execColumnarGroupBy(
 	hasResidualFilter := len(residualFilter) > 0
 	hasFastFilter := hasPushedFilter && !hasResidualFilter
 	isCountOnlyFastPath := len(cp.groupKeys) == 0 && len(cp.preProject) == 0 && len(cp.groupAggs) == 1 && cp.groupAggs[0].op == AggCountStar && hasFastFilter
-	if isCountOnlyFastPath && maxScan <= 0 && len(zonePreds) > 0 && fastFilterHasDictPred(fastFilter) {
+	allowRawDictCallbacks := isCountOnlyFastPath && maxScan <= 0 && cp.allowsRawDictFilterCallbacks(ctx)
+	if isCountOnlyFastPath && maxScan <= 0 && allowRawDictCallbacks && len(zonePreds) > 0 && fastFilterHasDictPred(fastFilter) {
 		filteredZone := make([]collections.ColumnZonePredicate, 0, len(zonePreds))
 		for _, zp := range zonePreds {
 			if zp.Op == collections.ColumnZoneOpLike && !zp.Negated && !isCheapPositiveLikeZonePred(zp) {
@@ -1608,7 +1621,7 @@ func (cp *CompiledPlan) execColumnarGroupBy(
 	} else {
 		scanOpts.PreFilter = preFilter.makePreFilterFn(ctx, &scanCount, maxScan, nil)
 	}
-	useCountOnlyPartDictFilter := isCountOnlyFastPath && maxScan <= 0 && fastFilterHasDictPred(fastFilter)
+	useCountOnlyPartDictFilter := isCountOnlyFastPath && maxScan <= 0 && allowRawDictCallbacks && fastFilterHasDictPred(fastFilter)
 	if useCountOnlyPartDictFilter {
 		scanOpts.PartDictFilter = func(workerID int, gen, partID uint64, partIdx int, lookup func(colName string) (collections.ProjectedColumnSlice, bool)) bool {
 			return workerPartLUTs[workerID].evalPartDictLikePrefilter(cp.columnarFields, fastFilter, gen, partID, partIdx, lookup)

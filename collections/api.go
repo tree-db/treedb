@@ -39,6 +39,7 @@ import (
 )
 
 const (
+	collectionMetaVersionV8      = 8
 	collectionMetaVersion        = 7
 	collectionMetaVersionV6      = 6
 	collectionMetaVersionV5      = 5
@@ -2495,6 +2496,12 @@ type CollectionOptions struct {
 	// RowSchema declares an optional strict column schema for EngineRow and
 	// EngineHybrid collections backed by native binary TD1D storage.
 	RowSchema *RowSchema `json:"row_schema,omitempty"`
+	// DocumentConstraints declares optional SQL-enforced column constraints
+	// (PRIMARY KEY, NOT NULL, DEFAULT, AUTO_INCREMENT) for EngineDocument
+	// collections across template-v1, json, and bson formats. This is
+	// SQL-enforced metadata only: non-SQL collections.Collection.Insert*,
+	// mongo_gateway, nativewire, and COPY do not enforce it.
+	DocumentConstraints *DocumentConstraints `json:"document_constraints,omitempty"`
 	// DeclaredColumns optionally preserves the original SQL column declaration
 	// order independently of physical storage projection order (e.g. when
 	// WITH (columns = ...) reorders or projects columns).
@@ -34095,11 +34102,18 @@ func encodeCollectionMeta(meta CollectionMeta) ([]byte, error) {
 	return encodeNormalizedCollectionMeta(normalized)
 }
 
+func encodedCollectionMetaVersion(meta CollectionMeta) int {
+	if meta.Options.DocumentConstraints != nil {
+		return collectionMetaVersionV8
+	}
+	return collectionMetaVersion
+}
+
 // encodeNormalizedCollectionMeta requires meta to already be normalized by
 // normalizeCollectionMeta so disk metadata preserves canonical defaults/order.
 func encodeNormalizedCollectionMeta(meta CollectionMeta) ([]byte, error) {
 	raw, err := json.Marshal(collectionMetaDisk{
-		Version:       collectionMetaVersion,
+		Version:       encodedCollectionMetaVersion(meta),
 		Name:          meta.Name,
 		Options:       meta.Options,
 		Indexes:       meta.Indexes,
@@ -34126,8 +34140,11 @@ func decodeCollectionMetaWithOmittedScalarU8(raw []byte) (CollectionMeta, []scal
 	if err := json.Unmarshal(raw, &disk); err != nil {
 		return CollectionMeta{}, nil, err
 	}
-	if disk.Version != collectionMetaVersionV5 && disk.Version != collectionMetaVersionV6 && disk.Version != collectionMetaVersion {
+	if disk.Version != collectionMetaVersionV5 && disk.Version != collectionMetaVersionV6 && disk.Version != collectionMetaVersion && disk.Version != collectionMetaVersionV8 {
 		return CollectionMeta{}, nil, fmt.Errorf("collections: unsupported collection metadata version %d", disk.Version)
+	}
+	if disk.Version != collectionMetaVersionV8 && disk.Options.DocumentConstraints != nil {
+		return CollectionMeta{}, nil, fmt.Errorf("collections: metadata version %d cannot define document_constraints", disk.Version)
 	}
 	if disk.Version == collectionMetaVersionV5 {
 		for _, index := range disk.Indexes {
@@ -34136,7 +34153,7 @@ func decodeCollectionMetaWithOmittedScalarU8(raw []byte) (CollectionMeta, []scal
 			}
 		}
 	}
-	if disk.Version != collectionMetaVersion {
+	if disk.Version < collectionMetaVersion {
 		for _, index := range disk.VectorIndexes {
 			if index.Representation != "" {
 				return CollectionMeta{}, nil, fmt.Errorf("collections: metadata version %d cannot define vector representation %q", disk.Version, index.Representation)

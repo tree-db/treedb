@@ -42,6 +42,7 @@ type Client struct {
 	denseTypedQuantizedNegotiated bool
 	denseNormalizedNegotiated     bool
 	denseOrdinaryNegotiated       bool
+	documentConstraintsNegotiated bool
 	requestedCompression          CompressionCodec
 	activeCompression             CompressionCodec
 	compressScratch               []byte
@@ -112,11 +113,21 @@ func (c *Client) Hello(ctx context.Context) error {
 	c.denseTypedQuantizedNegotiated = false
 	c.denseNormalizedNegotiated = false
 	c.denseOrdinaryNegotiated = false
+	c.documentConstraintsNegotiated = false
 	c.activeCompression = CompressionNone
 	var helloBody []byte
+	var err error
+	helloBody, err = iwire.AppendSection(nil, iwire.Section{
+		ID: iwire.SectionCapabilitySet,
+		Bytes: appendStringMap(nil, map[string]string{
+			documentConstraintsCapabilityKey: documentConstraintsCapabilityVersion,
+		}),
+	})
+	if err != nil {
+		return err
+	}
 	if c.requestedCompression != CompressionNone {
-		var err error
-		helloBody, err = iwire.AppendSection(nil, iwire.Section{
+		helloBody, err = iwire.AppendSection(helloBody, iwire.Section{
 			ID:    iwire.SectionCompression,
 			Bytes: []byte{byte(c.requestedCompression)},
 		})
@@ -147,6 +158,9 @@ func (c *Client) Hello(ctx context.Context) error {
 	caps, err := decodeStringMap(raw)
 	if err != nil {
 		return err
+	}
+	if supportsCapabilityVersion(caps[documentConstraintsCapabilityKey], documentConstraintsCapabilityVersion) {
+		c.documentConstraintsNegotiated = true
 	}
 	for _, version := range strings.Split(caps["dense_vector_search_versions"], ",") {
 		if version == "2" {

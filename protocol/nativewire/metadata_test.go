@@ -1,8 +1,11 @@
 package nativewire
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
+	"errors"
+	"net"
 	"reflect"
 	"strings"
 	"testing"
@@ -1255,6 +1258,648 @@ func TestCollectionMetaV7RowSchemaRoundTrip(t *testing.T) {
 	}
 	if gotNorm.Options.RowSchema == nil || !reflect.DeepEqual(gotNorm.Options.RowSchema, schema) {
 		t.Fatalf("decoded RowSchema = %+v, want %+v", gotNorm.Options.RowSchema, schema)
+	}
+}
+
+func TestCollectionMetaV7DocumentConstraintsRoundTripAndMissingEngine(t *testing.T) {
+	dc := &collections.DocumentConstraints{
+		Columns: []collections.DocumentColumnConstraint{
+			{Name: "id", Type: collections.RowColInt64, DeclaredType: "BIGSERIAL", NotNull: true, PrimaryKey: true, AutoIncrement: true},
+			{Name: "name", Type: collections.RowColString, DeclaredType: "TEXT", FoldName: true, NotNull: true},
+			{Name: "status", Type: collections.RowColString, DeclaredType: "TEXT", DefaultExpr: "'open'"},
+		},
+		OrderedPrimaryKeyIDs: true,
+	}
+
+	// Valid EngineDocument + DocumentConstraints round-trips over v7.
+	meta := collections.CollectionMeta{
+		Name: "doc_constraints_v7",
+		Options: collections.CollectionOptions{
+			Engine:              collections.EngineDocument,
+			DocumentFormat:      collections.DocumentFormatJSON,
+			DocumentConstraints: dc,
+		},
+	}
+	if !collectionMetaNeedsV7(meta) {
+		t.Fatal("expected collectionMetaNeedsV7=true for DocumentConstraints")
+	}
+	encoded, err := encodeCollectionMeta(meta)
+	if err != nil {
+		t.Fatalf("encodeCollectionMeta: %v", err)
+	}
+	ver, _, err := readUvarint(encoded)
+	if err != nil || ver != 7 {
+		t.Fatalf("wire version = %d (err=%v), want 7", ver, err)
+	}
+	decoded, err := decodeCollectionMeta(encoded)
+	if err != nil {
+		t.Fatalf("decodeCollectionMeta: %v", err)
+	}
+	wantNorm, err := collections.NormalizeCollectionMetaV1(meta)
+	if err != nil {
+		t.Fatalf("NormalizeCollectionMetaV1(want): %v", err)
+	}
+	gotNorm, err := collections.NormalizeCollectionMetaV1(decoded)
+	if err != nil {
+		t.Fatalf("NormalizeCollectionMetaV1(got): %v", err)
+	}
+	if !reflect.DeepEqual(gotNorm, wantNorm) {
+		t.Fatalf("DocumentConstraints v7 round-trip mismatch:\ngot:  %+v\nwant: %+v", gotNorm, wantNorm)
+	}
+	if gotNorm.Options.DocumentConstraints == nil || !reflect.DeepEqual(gotNorm.Options.DocumentConstraints, dc) {
+		t.Fatalf("decoded DocumentConstraints = %+v, want %+v", gotNorm.Options.DocumentConstraints, dc)
+	}
+
+	// Omitted Engine with non-nil DocumentConstraints must still trigger v7 and
+	// fail closed rather than falling back to v5/v6 and silently dropping constraints.
+	missingEngineMeta := collections.CollectionMeta{
+		Name: "doc_constraints_no_engine",
+		Options: collections.CollectionOptions{
+			DocumentFormat:      collections.DocumentFormatJSON,
+			DocumentConstraints: dc,
+		},
+	}
+	if !collectionMetaNeedsV7(missingEngineMeta) {
+		t.Fatal("expected collectionMetaNeedsV7=true when DocumentConstraints is set without Engine")
+	}
+	if _, err := encodeCollectionMeta(missingEngineMeta); err == nil {
+		t.Fatal("encodeCollectionMeta with DocumentConstraints and omitted Engine succeeded, want error")
+	}
+	if _, err := normalizeClientCollectionMeta(missingEngineMeta); err == nil {
+		t.Fatal("normalizeClientCollectionMeta with DocumentConstraints and omitted Engine succeeded, want error")
+	}
+	client, _, _ := serveCollectionPipe(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	if err := client.Hello(ctx); err != nil {
+		t.Fatalf("Hello: %v", err)
+	}
+	if _, err := client.CreateCollection(ctx, missingEngineMeta); err == nil {
+		t.Fatal("CreateCollection with DocumentConstraints and omitted Engine succeeded, want error")
+	}
+}
+
+func TestCollectionMetaMixedVersionDocumentConstraintsCompatibility(t *testing.T) {
+	dc := &collections.DocumentConstraints{
+		Columns: []collections.DocumentColumnConstraint{
+			{Name: "id", Type: collections.RowColInt64, DeclaredType: "BIGSERIAL", NotNull: true, PrimaryKey: true, AutoIncrement: true},
+			{Name: "email", Type: collections.RowColString, DeclaredType: "TEXT", NotNull: true},
+		},
+		OrderedPrimaryKeyIDs: true,
+	}
+	client, server, mgr, _ := serveCollectionPipeWithServer(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	if err := client.Hello(ctx); err != nil {
+		t.Fatalf("Hello: %v", err)
+	}
+	if !client.documentConstraintsNegotiated {
+		t.Fatal("expected new client to negotiate document_constraints_versions=1")
+	}
+	created, err := client.CreateCollection(ctx, collections.CollectionMeta{
+		Name: "constrained_mixed",
+		Options: collections.CollectionOptions{
+			Engine:              collections.EngineDocument,
+			DocumentFormat:      collections.DocumentFormatJSON,
+			DocumentConstraints: dc,
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	if !reflect.DeepEqual(created.Options.DocumentConstraints, dc) {
+		t.Fatalf("created DocumentConstraints = %+v, want %+v", created.Options.DocumentConstraints, dc)
+	}
+	listedNew, err := client.ListCollections(ctx)
+	if err != nil {
+		t.Fatalf("ListCollections(new client): %v", err)
+	}
+	if len(listedNew) != 1 || !reflect.DeepEqual(listedNew[0].Options.DocumentConstraints, dc) {
+		t.Fatalf("new client ListCollections = %+v, want DocumentConstraints preserved", listedNew)
+	}
+
+	// Simulate an older client whose FrameHello omits document_constraints_versions.
+	legacyState := &connState{documentConstraints: true}
+	if err := server.validateHelloBody(nil, legacyState); err != nil {
+		t.Fatalf("validateHelloBody(legacy): %v", err)
+	}
+	if legacyState.documentConstraints {
+		t.Fatal("legacy client without capability must not negotiate document_constraints")
+	}
+
+	// Older peer decoding v7 strictly (without document_constraints field).
+	assertLegacyV7Meta := func(label string, rawMeta []byte) collections.CollectionMeta {
+		t.Helper()
+		decoded, err := decodeCollectionMeta(rawMeta)
+		if err != nil {
+			t.Fatalf("%s decodeCollectionMeta: %v", label, err)
+		}
+		if decoded.Options.DocumentConstraints != nil {
+			t.Fatalf("%s leaked DocumentConstraints to legacy peer: %+v", label, decoded.Options.DocumentConstraints)
+		}
+		// Verify the wire JSON envelope itself uses version 7 and omits document_constraints.
+		ver, off, err := readUvarint(rawMeta)
+		if err != nil || ver != 7 {
+			t.Fatalf("%s wire version=%d (err=%v), want 7", label, ver, err)
+		}
+		if bytes.Contains(rawMeta[off:], []byte(`"document_constraints"`)) {
+			t.Fatalf("%s wire payload unexpectedly contains document_constraints key", label)
+		}
+		if !bytes.Contains(rawMeta[off:], []byte(`"version":7`)) {
+			t.Fatalf("%s wire JSON payload did not encode version 7", label)
+		}
+		return decoded
+	}
+
+	// 1. ListCollections for legacy peer omits document_constraints cleanly.
+	listResp, err := server.handleListCollectionsForState(legacyState)
+	if err != nil {
+		t.Fatalf("handleListCollectionsForState(legacy): %v", err)
+	}
+	listVec, err := iwire.DecodeByteVector(listResp[0].Bytes, server.limits)
+	if err != nil || listVec.Len() != 1 {
+		t.Fatalf("DecodeByteVector(list): len=%d err=%v", listVec.Len(), err)
+	}
+	item, _ := listVec.Item(0)
+	assertLegacyV7Meta("ListCollections", item)
+
+	// 2. CreateIndex for legacy peer applies mutation, returns v7 without document_constraints,
+	//    and keeps persisted DocumentConstraints intact on server.
+	idxDef := collections.IndexDefinition{
+		Name:          "idx_email",
+		Field:         "email",
+		ValueType:     collections.IndexValueString,
+		StoragePolicy: collections.RootStorageFast,
+	}
+	encodedIdxDef, err := encodeIndexDefinition(idxDef)
+	if err != nil {
+		t.Fatalf("encodeIndexDefinition: %v", err)
+	}
+	createIdxResp, err := server.handleCreateIndex(legacyState, []iwire.Section{
+		{ID: iwire.SectionIdempotencyKey, Bytes: []byte("legacy-create-idx-1")},
+		collectionNameRef("constrained_mixed"),
+		{ID: iwire.SectionIndexDefinition, Bytes: encodedIdxDef},
+	})
+	if err != nil {
+		t.Fatalf("handleCreateIndex(legacy): %v", err)
+	}
+	createdIdxMeta := assertLegacyV7Meta("CreateIndex", createIdxResp[0].Bytes)
+	if len(createdIdxMeta.Indexes) != 1 || createdIdxMeta.Indexes[0].Name != "idx_email" {
+		t.Fatalf("CreateIndex legacy response indexes = %+v, want idx_email", createdIdxMeta.Indexes)
+	}
+	col, err := mgr.OpenCollection("constrained_mixed")
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+	if !reflect.DeepEqual(col.Meta().Options.DocumentConstraints, dc) {
+		t.Fatalf("server lost DocumentConstraints after legacy CreateIndex: %+v", col.Meta().Options.DocumentConstraints)
+	}
+
+	// 3. DropIndex for legacy peer applies mutation, returns v7 without document_constraints,
+	//    and keeps persisted DocumentConstraints intact on server.
+	dropIdxResp, err := server.handleDropIndex(legacyState, []iwire.Section{
+		{ID: iwire.SectionIdempotencyKey, Bytes: []byte("legacy-drop-idx-1")},
+		collectionNameRef("constrained_mixed"),
+		{ID: iwire.SectionIndexName, Bytes: encodeIndexName("idx_email")},
+	})
+	if err != nil {
+		t.Fatalf("handleDropIndex(legacy): %v", err)
+	}
+	droppedIdxMeta := assertLegacyV7Meta("DropIndex", dropIdxResp[0].Bytes)
+	if len(droppedIdxMeta.Indexes) != 0 {
+		t.Fatalf("DropIndex legacy response indexes = %+v, want empty", droppedIdxMeta.Indexes)
+	}
+	if !reflect.DeepEqual(col.Meta().Options.DocumentConstraints, dc) {
+		t.Fatalf("server lost DocumentConstraints after legacy DropIndex: %+v", col.Meta().Options.DocumentConstraints)
+	}
+}
+
+func TestCollectionMetaMixedVersionIdempotencyReplay(t *testing.T) {
+	dc := &collections.DocumentConstraints{
+		Columns: []collections.DocumentColumnConstraint{
+			{Name: "id", Type: collections.RowColInt64, DeclaredType: "BIGSERIAL", NotNull: true, PrimaryKey: true, AutoIncrement: true},
+			{Name: "email", Type: collections.RowColString, DeclaredType: "TEXT", NotNull: true},
+		},
+		OrderedPrimaryKeyIDs: true,
+	}
+	_, server, mgr, _ := serveCollectionPipeWithServer(t)
+	newState := &connState{documentConstraints: true}
+	legacyState := &connState{documentConstraints: false}
+
+	assertV8WithConstraints := func(label string, rawMeta []byte) collections.CollectionMeta {
+		t.Helper()
+		decoded, err := decodeCollectionMeta(rawMeta)
+		if err != nil {
+			t.Fatalf("%s decodeCollectionMeta(new): %v", label, err)
+		}
+		if !reflect.DeepEqual(decoded.Options.DocumentConstraints, dc) {
+			t.Fatalf("%s new peer DocumentConstraints = %+v, want %+v", label, decoded.Options.DocumentConstraints, dc)
+		}
+		_, off, err := readUvarint(rawMeta)
+		if err != nil {
+			t.Fatalf("%s readUvarint: %v", label, err)
+		}
+		if !bytes.Contains(rawMeta[off:], []byte(`"version":8`)) {
+			t.Fatalf("%s new peer JSON payload did not encode version 8", label)
+		}
+		return decoded
+	}
+	assertV7WithoutConstraints := func(label string, rawMeta []byte) collections.CollectionMeta {
+		t.Helper()
+		decoded, err := decodeCollectionMeta(rawMeta)
+		if err != nil {
+			t.Fatalf("%s decodeCollectionMeta(legacy): %v", label, err)
+		}
+		if decoded.Options.DocumentConstraints != nil {
+			t.Fatalf("%s legacy peer received DocumentConstraints: %+v", label, decoded.Options.DocumentConstraints)
+		}
+		_, off, err := readUvarint(rawMeta)
+		if err != nil {
+			t.Fatalf("%s readUvarint: %v", label, err)
+		}
+		if bytes.Contains(rawMeta[off:], []byte(`"document_constraints"`)) {
+			t.Fatalf("%s legacy peer payload contains document_constraints", label)
+		}
+		if !bytes.Contains(rawMeta[off:], []byte(`"version":7`)) {
+			t.Fatalf("%s legacy peer JSON payload did not encode version 7", label)
+		}
+		return decoded
+	}
+
+	colMeta := collections.CollectionMeta{
+		Name: "idem_mixed",
+		Options: collections.CollectionOptions{
+			Engine:              collections.EngineDocument,
+			DocumentFormat:      collections.DocumentFormatJSON,
+			DocumentConstraints: dc,
+		},
+	}
+	encodedCreate, err := encodeCollectionMeta(colMeta)
+	if err != nil {
+		t.Fatalf("encodeCollectionMeta: %v", err)
+	}
+	createSections := []iwire.Section{
+		{ID: iwire.SectionIdempotencyKey, Bytes: []byte("idem-create-1")},
+		{ID: iwire.SectionCollectionMeta, Bytes: encodedCreate},
+	}
+	// CreateCollection: new -> legacy replay
+	catBefore := server.catalogVersion.Load()
+	createNewResp, err := server.handleCreateCollectionForState(newState, createSections)
+	if err != nil {
+		t.Fatalf("handleCreateCollectionForState(new): %v", err)
+	}
+	assertV8WithConstraints("CreateCollection(new)", createNewResp[0].Bytes)
+	catAfter := server.catalogVersion.Load()
+	if catAfter != catBefore+1 {
+		t.Fatalf("catalogVersion=%d, want %d", catAfter, catBefore+1)
+	}
+	createLegacyReplay, err := server.handleCreateCollectionForState(legacyState, createSections)
+	if err != nil {
+		t.Fatalf("handleCreateCollectionForState(legacy replay): %v", err)
+	}
+	assertV7WithoutConstraints("CreateCollection(legacy replay)", createLegacyReplay[0].Bytes)
+	if server.catalogVersion.Load() != catAfter {
+		t.Fatal("CreateCollection replay re-executed mutation")
+	}
+
+	// CreateIndex: new -> legacy replay (executes once)
+	idxDef, err := encodeIndexDefinition(collections.IndexDefinition{
+		Name:          "idx_email",
+		Field:         "email",
+		ValueType:     collections.IndexValueString,
+		StoragePolicy: collections.RootStorageFast,
+	})
+	if err != nil {
+		t.Fatalf("encodeIndexDefinition: %v", err)
+	}
+	createIdxSections := []iwire.Section{
+		{ID: iwire.SectionIdempotencyKey, Bytes: []byte("idem-create-idx-1")},
+		collectionNameRef("idem_mixed"),
+		{ID: iwire.SectionIndexDefinition, Bytes: idxDef},
+	}
+	idxCatBefore := server.catalogVersion.Load()
+	idxNewResp, err := server.handleCreateIndex(newState, createIdxSections)
+	if err != nil {
+		t.Fatalf("handleCreateIndex(new): %v", err)
+	}
+	if m := assertV8WithConstraints("CreateIndex(new)", idxNewResp[0].Bytes); len(m.Indexes) != 1 {
+		t.Fatalf("CreateIndex(new) indexes=%+v, want 1", m.Indexes)
+	}
+	idxCatAfter := server.catalogVersion.Load()
+	idxLegacyReplay, err := server.handleCreateIndex(legacyState, createIdxSections)
+	if err != nil {
+		t.Fatalf("handleCreateIndex(legacy replay): %v", err)
+	}
+	if m := assertV7WithoutConstraints("CreateIndex(legacy replay)", idxLegacyReplay[0].Bytes); len(m.Indexes) != 1 {
+		t.Fatalf("CreateIndex(legacy replay) indexes=%+v, want 1", m.Indexes)
+	}
+	if server.catalogVersion.Load() != idxCatAfter || idxCatAfter != idxCatBefore+1 {
+		t.Fatalf("CreateIndex replay mutated catalog version: before=%d after=%d now=%d", idxCatBefore, idxCatAfter, server.catalogVersion.Load())
+	}
+
+	// DropIndex: legacy -> new replay (executes once, capable client still gets v8 with DocumentConstraints!)
+	dropIdxSections := []iwire.Section{
+		{ID: iwire.SectionIdempotencyKey, Bytes: []byte("idem-drop-idx-1")},
+		collectionNameRef("idem_mixed"),
+		{ID: iwire.SectionIndexName, Bytes: encodeIndexName("idx_email")},
+	}
+	dropCatBefore := server.catalogVersion.Load()
+	dropLegacyResp, err := server.handleDropIndex(legacyState, dropIdxSections)
+	if err != nil {
+		t.Fatalf("handleDropIndex(legacy): %v", err)
+	}
+	if m := assertV7WithoutConstraints("DropIndex(legacy)", dropLegacyResp[0].Bytes); len(m.Indexes) != 0 {
+		t.Fatalf("DropIndex(legacy) indexes=%+v, want 0", m.Indexes)
+	}
+	dropCatAfter := server.catalogVersion.Load()
+	dropNewReplay, err := server.handleDropIndex(newState, dropIdxSections)
+	if err != nil {
+		t.Fatalf("handleDropIndex(new replay): %v", err)
+	}
+	if m := assertV8WithConstraints("DropIndex(new replay)", dropNewReplay[0].Bytes); len(m.Indexes) != 0 {
+		t.Fatalf("DropIndex(new replay) indexes=%+v, want 0", m.Indexes)
+	}
+	if server.catalogVersion.Load() != dropCatAfter || dropCatAfter != dropCatBefore+1 {
+		t.Fatalf("DropIndex replay mutated catalog version: before=%d after=%d now=%d", dropCatBefore, dropCatAfter, server.catalogVersion.Load())
+	}
+
+	// Persisted collection metadata still carries DocumentConstraints intact.
+	col, err := mgr.OpenCollection("idem_mixed")
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+	if !reflect.DeepEqual(col.Meta().Options.DocumentConstraints, dc) {
+		t.Fatalf("server lost DocumentConstraints after mixed-version replays: %+v", col.Meta().Options.DocumentConstraints)
+	}
+}
+
+type staticClusterCreateSubmitter struct {
+	replicated []byte
+}
+
+func (s *staticClusterCreateSubmitter) ClusterAdmissionStatus(context.Context) (ClusterAdmissionStatus, error) {
+	return ClusterLeaderAdmission(), nil
+}
+
+func (s *staticClusterCreateSubmitter) SubmitCommandEntryV1(_ context.Context, _ []byte, metadata ClusterRequestMetadata) (ClusterSubmitResult, error) {
+	return ClusterSubmitResult{
+		ActualAck:            metadata.AckPolicy,
+		CommittedRecoverable: true,
+		CommittedApplied:     true,
+		ResponseSections: []iwire.Section{
+			{ID: iwire.SectionCollectionMeta, Bytes: s.replicated},
+		},
+	}, nil
+}
+
+func TestClusteredCreateCollectionReplyCapabilityFiltering(t *testing.T) {
+	dc := &collections.DocumentConstraints{
+		Columns: []collections.DocumentColumnConstraint{
+			{Name: "id", Type: collections.RowColInt64, DeclaredType: "BIGSERIAL", NotNull: true, PrimaryKey: true, AutoIncrement: true},
+			{Name: "email", Type: collections.RowColString, DeclaredType: "TEXT", NotNull: true},
+		},
+		OrderedPrimaryKeyIDs: true,
+	}
+	colMeta := collections.CollectionMeta{
+		Name: "clustered_doc_constraints",
+		Options: collections.CollectionOptions{
+			Engine:              collections.EngineDocument,
+			DocumentFormat:      collections.DocumentFormatJSON,
+			DocumentConstraints: dc,
+		},
+	}
+	encodedV8, err := encodeCollectionMeta(colMeta)
+	if err != nil {
+		t.Fatalf("encodeCollectionMeta: %v", err)
+	}
+	submitter := &staticClusterCreateSubmitter{replicated: append([]byte(nil), encodedV8...)}
+	server := NewServer(ServerOptions{
+		ClusterSubmitter: submitter,
+	})
+	defer func() { _ = server.Close() }()
+
+	reqSections := []iwire.Section{
+		{ID: iwire.SectionCommandHeader, Bytes: iwire.AppendCommandHeader(nil, iwire.CommandHeader{ID: iwire.CommandCreateCollection, Version: 1})},
+		{ID: iwire.SectionIdempotencyKey, Bytes: []byte("cluster-create-1")},
+		{ID: iwire.SectionExpectedCatalogVersion, Bytes: binary.AppendUvarint(nil, 1)},
+		{ID: iwire.SectionCollectionMeta, Bytes: encodedV8},
+	}
+	var reqBody []byte
+	for _, sec := range reqSections {
+		reqBody, err = iwire.AppendSection(reqBody, sec)
+		if err != nil {
+			t.Fatalf("AppendSection: %v", err)
+		}
+	}
+	reqHeader := iwire.Header{
+		Version:   iwire.Version{Major: iwire.ProtocolMajorV1, Minor: iwire.ProtocolMinorV1},
+		Type:      iwire.FrameRequest,
+		StreamID:  1,
+		RequestID: 1,
+	}
+
+	callForState := func(label string, supportsDocConstraints bool) []byte {
+		t.Helper()
+		var out bytes.Buffer
+		st := &connState{hello: true, documentConstraints: supportsDocConstraints}
+		if err := server.handleFrame(context.Background(), &out, st, reqHeader, reqBody); err != nil {
+			t.Fatalf("%s handleFrame: %v", label, err)
+		}
+		respHeader, respBody, err := readFrame(&out, server.limits)
+		if err != nil {
+			t.Fatalf("%s readFrame: %v", label, err)
+		}
+		if respHeader.Type != iwire.FrameResponse {
+			t.Fatalf("%s response type=%d, want FrameResponse (body=%q)", label, respHeader.Type, respBody)
+		}
+		secs, err := iwire.DecodeSections(respBody, server.limits)
+		if err != nil {
+			t.Fatalf("%s DecodeSections: %v", label, err)
+		}
+		raw, found, err := singletonSection(secs, iwire.SectionCollectionMeta)
+		if err != nil || !found {
+			t.Fatalf("%s missing SectionCollectionMeta (found=%v err=%v)", label, found, err)
+		}
+		return raw
+	}
+
+	// Legacy peer (no document_constraints_versions capability) gets v7 without document_constraints.
+	legacyRaw := callForState("legacy", false)
+	legacyMeta, err := decodeCollectionMeta(legacyRaw)
+	if err != nil {
+		t.Fatalf("decodeCollectionMeta(legacy): %v", err)
+	}
+	if legacyMeta.Options.DocumentConstraints != nil {
+		t.Fatalf("legacy peer leaked DocumentConstraints: %+v", legacyMeta.Options.DocumentConstraints)
+	}
+	if bytes.Contains(legacyRaw, []byte(`"document_constraints"`)) || !bytes.Contains(legacyRaw, []byte(`"version":7`)) {
+		t.Fatalf("legacy peer payload must be v7 without document_constraints, got %q", legacyRaw)
+	}
+
+	// Capable peer gets full v8 with DocumentConstraints.
+	newRaw := callForState("capable", true)
+	newMeta, err := decodeCollectionMeta(newRaw)
+	if err != nil {
+		t.Fatalf("decodeCollectionMeta(capable): %v", err)
+	}
+	if !reflect.DeepEqual(newMeta.Options.DocumentConstraints, dc) {
+		t.Fatalf("capable peer DocumentConstraints = %+v, want %+v", newMeta.Options.DocumentConstraints, dc)
+	}
+	if !bytes.Contains(newRaw, []byte(`"version":8`)) {
+		t.Fatalf("capable peer payload must be v8, got %q", newRaw)
+	}
+
+	// Replicated response slice must remain untouched.
+	if !bytes.Equal(submitter.replicated, encodedV8) {
+		t.Fatal("clustered CreateCollection mutated replicated response bytes")
+	}
+}
+
+func TestClientCreateCollectionRequiresDocumentConstraintsCapability(t *testing.T) {
+	clientConn, serverConn := net.Pipe()
+	defer func() { _ = clientConn.Close() }()
+	defer func() { _ = serverConn.Close() }()
+
+	gotRequest := make(chan iwire.Header, 1)
+	serverDone := make(chan struct{})
+	go func() {
+		defer close(serverDone)
+		limits := iwire.DefaultLimits()
+		hdr, _, err := readFrame(serverConn, limits)
+		if err != nil {
+			t.Errorf("server readFrame(hello): %v", err)
+			return
+		}
+		if hdr.Type != iwire.FrameHello {
+			t.Errorf("first frame type = %d, want FrameHello", hdr.Type)
+			return
+		}
+		// Respond with FrameHelloOK omitting document_constraints_versions.
+		body, err := iwire.AppendSection(nil, iwire.Section{
+			ID:    iwire.SectionCapabilitySet,
+			Bytes: appendStringMap(nil, map[string]string{"protocol": "treedb-native-wire"}),
+		})
+		if err != nil {
+			t.Errorf("AppendSection: %v", err)
+			return
+		}
+		if err := writeFrame(serverConn, iwire.Header{Type: iwire.FrameHelloOK, StreamID: hdr.StreamID, RequestID: hdr.RequestID}, body); err != nil {
+			t.Errorf("writeFrame(HelloOK): %v", err)
+			return
+		}
+		// Wait briefly for any unexpected create frame.
+		_ = serverConn.SetReadDeadline(time.Now().Add(150 * time.Millisecond))
+		nextHdr, _, err := readFrame(serverConn, limits)
+		if err == nil {
+			gotRequest <- nextHdr
+		}
+	}()
+
+	client := NewClient(clientConn)
+	defer func() { _ = client.Close() }()
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	if err := client.Hello(ctx); err != nil {
+		t.Fatalf("Hello: %v", err)
+	}
+	if client.documentConstraintsNegotiated {
+		t.Fatal("client erroneously marked document_constraints negotiated")
+	}
+
+	_, err := client.CreateCollection(ctx, collections.CollectionMeta{
+		Name: "unnegotiated_dc",
+		Options: collections.CollectionOptions{
+			Engine:         collections.EngineDocument,
+			DocumentFormat: collections.DocumentFormatJSON,
+			DocumentConstraints: &collections.DocumentConstraints{
+				Columns: []collections.DocumentColumnConstraint{
+					{Name: "id", Type: collections.RowColInt64, NotNull: true, PrimaryKey: true},
+				},
+			},
+		},
+	})
+	if err == nil {
+		t.Fatal("CreateCollection with DocumentConstraints succeeded without negotiated capability, want ErrUnsupportedFeature")
+	}
+	var perr *iwire.ProtocolError
+	if !errors.As(err, &perr) || perr.Code != iwire.ErrUnsupportedFeature {
+		t.Fatalf("CreateCollection err = %v, want ErrUnsupportedFeature", err)
+	}
+	select {
+	case hdr := <-gotRequest:
+		t.Fatalf("unexpected frame sent to server without capability: %+v", hdr)
+	case <-serverDone:
+	}
+}
+
+func TestRejectedSecondHelloPreservesDocumentConstraintsCapability(t *testing.T) {
+	dc := &collections.DocumentConstraints{
+		Columns: []collections.DocumentColumnConstraint{
+			{Name: "id", Type: collections.RowColInt64, NotNull: true, PrimaryKey: true},
+		},
+		OrderedPrimaryKeyIDs: true,
+	}
+	_, server, mgr, _ := serveCollectionPipeWithServer(t)
+	if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+		Name: "hello_preserve_dc",
+		Options: collections.CollectionOptions{
+			Engine:              collections.EngineDocument,
+			DocumentFormat:      collections.DocumentFormatJSON,
+			DocumentConstraints: dc,
+		},
+	}); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+
+	validHello, err := iwire.AppendSection(nil, iwire.Section{
+		ID:    iwire.SectionCapabilitySet,
+		Bytes: appendStringMap(nil, map[string]string{documentConstraintsCapabilityKey: documentConstraintsCapabilityVersion}),
+	})
+	if err != nil {
+		t.Fatalf("AppendSection(validHello): %v", err)
+	}
+	state := &connState{}
+	if err := server.validateHelloBody(validHello, state); err != nil {
+		t.Fatalf("validateHelloBody(validHello): %v", err)
+	}
+	if !state.documentConstraints {
+		t.Fatal("expected state.documentConstraints=true after valid Hello")
+	}
+
+	// Rejected second Hello omitting document_constraints_versions with invalid compression codec 255.
+	badHello, err := iwire.AppendSection(nil, iwire.Section{
+		ID:    iwire.SectionCompression,
+		Bytes: []byte{255},
+	})
+	if err != nil {
+		t.Fatalf("AppendSection(badHello): %v", err)
+	}
+	if err := server.validateHelloBody(badHello, state); err == nil {
+		t.Fatal("validateHelloBody(badHello) succeeded, want error")
+	}
+	if !state.documentConstraints {
+		t.Fatal("rejected second Hello cleared state.documentConstraints")
+	}
+
+	// ListCollections must still return v8 with DocumentConstraints intact.
+	listResp, err := server.handleListCollectionsForState(state)
+	if err != nil {
+		t.Fatalf("handleListCollectionsForState: %v", err)
+	}
+	listVec, err := iwire.DecodeByteVector(listResp[0].Bytes, server.limits)
+	if err != nil || listVec.Len() != 1 {
+		t.Fatalf("DecodeByteVector: len=%d err=%v", listVec.Len(), err)
+	}
+	item, _ := listVec.Item(0)
+	if !bytes.Contains(item, []byte(`"version":8`)) {
+		t.Fatalf("expected v8 metadata payload after rejected Hello, got %q", item)
+	}
+	decoded, err := decodeCollectionMeta(item)
+	if err != nil {
+		t.Fatalf("decodeCollectionMeta: %v", err)
+	}
+	if !reflect.DeepEqual(decoded.Options.DocumentConstraints, dc) {
+		t.Fatalf("decoded DocumentConstraints = %+v, want %+v", decoded.Options.DocumentConstraints, dc)
 	}
 }
 

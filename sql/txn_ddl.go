@@ -876,8 +876,11 @@ func (c *sqlConn) execAlterTableAddColumnInTx(ctx context.Context, stmt *AlterTa
 		if isExplicitZeroColumnTable(meta) && engine == collections.EngineRow {
 			rowSchema = &collections.RowSchema{}
 		} else {
-			if stmt.IfNotExists && meta.Options.DeclaredColumns != nil && slices.Contains(*meta.Options.DeclaredColumns, colDef.Name) {
-				return driver.RowsAffected(0), nil
+			if documentColumnExistsInMeta(meta, colDef.Name) {
+				if stmt.IfNotExists {
+					return driver.RowsAffected(0), nil
+				}
+				return nil, fmt.Errorf("treedb/sql: duplicate column %q in table %q", colDef.Name, stmt.Table)
 			}
 			if colDef.Name == "_id" {
 				return nil, fmt.Errorf("treedb/sql: declared column \"_id\" is only supported on tables with a strict row schema (ENGINE = row or template_v1 ENGINE = hybrid)")
@@ -897,15 +900,7 @@ func (c *sqlConn) execAlterTableAddColumnInTx(ctx context.Context, stmt *AlterTa
 			if !colDef.Nullable {
 				return nil, fmt.Errorf("treedb/sql: NOT NULL constraint on column %q is not supported on ENGINE = document (use ENGINE = row or template_v1 ENGINE = hybrid)", colDef.Name)
 			}
-			var existingDeclared []string
-			if meta.Options.DeclaredColumns != nil {
-				existingDeclared = *meta.Options.DeclaredColumns
-			}
-			for _, existing := range existingDeclared {
-				if existing == colDef.Name {
-					return nil, fmt.Errorf("treedb/sql: duplicate column %q in table %q", colDef.Name, stmt.Table)
-				}
-			}
+			existingDeclared := documentDeclaredAndConstrainedColumns(meta)
 			if isUserType && colUT.Kind == UserTypeDomain {
 				docNonEmpty := false
 				if _, sErr := c.activeTx.Scan(stmt.Table, 1, func(_ collections.DocumentRecord) (bool, error) {

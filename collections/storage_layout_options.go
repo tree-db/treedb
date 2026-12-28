@@ -307,6 +307,22 @@ func normalizeStorageLayoutOptions(meta *CollectionMeta, docFormat DocumentForma
 			return fmt.Errorf("collections: row_schema requires document_format %q, got %q", DocumentFormatTemplateV1, docFormat)
 		}
 	}
+	if meta.Options.DocumentConstraints != nil {
+		if meta.Options.RowSchema != nil {
+			return errors.New("collections: document_constraints cannot be combined with row_schema")
+		}
+		if err := ValidateDocumentConstraints(meta.Options.DocumentConstraints); err != nil {
+			return err
+		}
+		if engine != EngineDocument {
+			return fmt.Errorf("collections: document_constraints requires engine %q, got %q", EngineDocument, engine)
+		}
+		switch docFormat {
+		case DocumentFormatTemplateV1, DocumentFormatJSON, DocumentFormatBSON:
+		default:
+			return fmt.Errorf("collections: document_constraints unsupported document_format %q", docFormat)
+		}
+	}
 	return nil
 }
 

@@ -3848,6 +3848,8 @@ func inferCTASProjectionSchema(
 						nativeZeroCols = true
 					} else if meta.Options.RowSchema != nil && len(meta.Options.RowSchema.Columns) > 0 {
 						nativeRowSchema = meta.Options.RowSchema
+					} else if meta.Options.DocumentConstraints != nil && len(meta.Options.DocumentConstraints.Columns) > 0 {
+						nativeStar = false
 					} else {
 						nativeStar = true
 					}
@@ -3991,13 +3993,33 @@ func inferCTASProjectionSchema(
 			return nil
 		}
 		typedByName := make(map[string]string)
+		if dc := meta.Options.DocumentConstraints; dc != nil && len(dc.Columns) > 0 {
+			for _, cc := range dc.Columns {
+				colTypeName := rowColTypeToCTASName(cc.Type)
+				if dt := strings.ToUpper(strings.TrimSpace(rowDeclaredSQLType(cc.ToRowColumnDef()))); dt != "" {
+					switch dt {
+					case "SMALLSERIAL":
+						colTypeName = "SMALLINT"
+					case "SERIAL":
+						colTypeName = "INTEGER"
+					case "BIGSERIAL":
+						colTypeName = "BIGINT"
+					default:
+						colTypeName = dt
+					}
+				}
+				if colTypeName != "" {
+					typedByName[cc.Name] = colTypeName
+				}
+			}
+		}
 		if layout, layoutErr := collections.ResolveTypedStorageLayout(meta); layoutErr == nil && layout.Enabled {
 			for _, f := range layout.Fields {
 				if t := typedFieldTypeToCTASName(string(f.ValueType)); t != "" {
-					if f.Name != "" {
+					if f.Name != "" && typedByName[f.Name] == "" {
 						typedByName[f.Name] = t
 					}
-					if f.Path != "" {
+					if f.Path != "" && typedByName[f.Path] == "" {
 						typedByName[f.Path] = t
 					}
 				}
@@ -4011,13 +4033,14 @@ func inferCTASProjectionSchema(
 					break
 				}
 			}
+			isDocConstraints := meta.Options.DocumentConstraints != nil && len(meta.Options.DocumentConstraints.Columns) > 0
 			extra := 0
-			if !hasID {
+			if !hasID && !isDocConstraints {
 				extra = 1
 			}
 			sCols := make([]string, 0, len(decl)+extra)
 			sTypes := make([]string, 0, len(decl)+extra)
-			if !hasID {
+			if !hasID && !isDocConstraints {
 				sCols = append(sCols, "_id")
 				sTypes = append(sTypes, "TEXT")
 			}
@@ -5842,6 +5865,51 @@ func ExecTruncateTable(ctx context.Context, mgr *collections.CollectionManager, 
 }
 
 // ExecAlterTableAddColumn executes ALTER TABLE tbl ADD [COLUMN] col type [NULL | NOT NULL].
+func documentDeclaredAndConstrainedColumns(meta collections.CollectionMeta) []string {
+	var declared []string
+	if meta.Options.DeclaredColumns != nil {
+		declared = *meta.Options.DeclaredColumns
+	}
+	var constrained []collections.DocumentColumnConstraint
+	if meta.Options.DocumentConstraints != nil {
+		constrained = meta.Options.DocumentConstraints.Columns
+	}
+	if len(declared) == 0 && len(constrained) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(declared)+len(constrained))
+	seen := make(map[string]struct{}, len(declared)+len(constrained))
+	for _, name := range declared {
+		if _, ok := seen[name]; ok {
+			continue
+		}
+		seen[name] = struct{}{}
+		out = append(out, name)
+	}
+	for _, col := range constrained {
+		if _, ok := seen[col.Name]; ok {
+			continue
+		}
+		seen[col.Name] = struct{}{}
+		out = append(out, col.Name)
+	}
+	return out
+}
+
+func documentColumnExistsInMeta(meta collections.CollectionMeta, colName string) bool {
+	if meta.Options.DeclaredColumns != nil && slices.Contains(*meta.Options.DeclaredColumns, colName) {
+		return true
+	}
+	if meta.Options.DocumentConstraints != nil {
+		for _, col := range meta.Options.DocumentConstraints.Columns {
+			if col.Name == colName {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func ExecAlterTableAddColumn(ctx context.Context, mgr *collections.CollectionManager, stmt *AlterTableAddColumnStmt) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -5911,8 +5979,11 @@ func ExecAlterTableAddColumn(ctx context.Context, mgr *collections.CollectionMan
 		if isExplicitZeroColumnTable(meta) && engine == collections.EngineRow {
 			rowSchema = &collections.RowSchema{}
 		} else {
-			if stmt.IfNotExists && meta.Options.DeclaredColumns != nil && slices.Contains(*meta.Options.DeclaredColumns, colDef.Name) {
-				return nil
+			if documentColumnExistsInMeta(meta, colDef.Name) {
+				if stmt.IfNotExists {
+					return nil
+				}
+				return fmt.Errorf("treedb/sql: duplicate column %q in table %q", colDef.Name, stmt.Table)
 			}
 			if colDef.Name == "_id" {
 				return fmt.Errorf("treedb/sql: declared column \"_id\" is only supported on tables with a strict row schema (ENGINE = row or template_v1 ENGINE = hybrid)")
@@ -6239,15 +6310,10 @@ func execAlterDocumentTableAddColumnWithDefault(
 	hasDefault bool,
 	defaultVal query.Value,
 ) error {
-	var existingDeclared []string
-	if meta.Options.DeclaredColumns != nil {
-		existingDeclared = *meta.Options.DeclaredColumns
+	if documentColumnExistsInMeta(meta, colName) {
+		return fmt.Errorf("treedb/sql: duplicate column %q in table %q", colName, table)
 	}
-	for _, existing := range existingDeclared {
-		if existing == colName {
-			return fmt.Errorf("treedb/sql: duplicate column %q in table %q", colName, table)
-		}
-	}
+	existingDeclared := documentDeclaredAndConstrainedColumns(meta)
 
 	policy := col.RLSPolicy()
 	if policy.Enabled {

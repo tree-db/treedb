@@ -2815,6 +2815,9 @@ func (c *sqlConn) execDMLASTInTxCore(ctx context.Context, stmt Stmt, params []Pa
 				c.lastOnConflictInserted, c.lastOnConflictUpdated = prevIns, prevUpd
 			}()
 			if len(s.Returning) > 0 {
+				if err := c.rejectUnsupportedDocumentConstraintsInTx(s.Table); err != nil {
+					return err
+				}
 				insStmt, _, mErr := c.materializeInsertSelectForTriggersInTx(ctx, s, params)
 				if mErr != nil {
 					return mErr
@@ -2840,6 +2843,9 @@ func (c *sqlConn) execDMLASTInTxCore(ctx context.Context, stmt Stmt, params []Pa
 				return fmt.Errorf("treedb/sql: cannot INSERT into reserved collection %q", s.Table)
 			}
 			if err := c.acquireTxDDLReadLock(ctx); err != nil {
+				return err
+			}
+			if err := c.rejectUnsupportedDocumentConstraintsInTx(s.Table); err != nil {
 				return err
 			}
 			insStmt, selectColCount, sErr := c.materializeInsertSelectForTriggersInTx(ctx, s, params)
@@ -2876,6 +2882,9 @@ func (c *sqlConn) execDMLASTInTxCore(ctx context.Context, stmt Stmt, params []Pa
 		}
 		var res driver.Result
 		err = c.withTriggerStmtSavepoint(s.Table, func() error {
+			if err := c.rejectUnsupportedDocumentConstraintsInTx(s.Table); err != nil {
+				return err
+			}
 			stmtCtx := ctx
 			var capPF *preflightedChildUpdate
 			var capPartMap map[string]*preflightedChildUpdate
@@ -3069,6 +3078,20 @@ func (c *sqlConn) materializeSelectForInsertInTx(
 	return drainDriverRowsToQueryValues(rows)
 }
 
+func (c *sqlConn) rejectUnsupportedDocumentConstraintsInTx(table string) error {
+	if c == nil || c.activeTx == nil {
+		return nil
+	}
+	meta, err := c.activeTx.MetaView(table)
+	if err != nil {
+		if errors.Is(err, collections.ErrCollectionNotFound) {
+			return nil
+		}
+		return err
+	}
+	return rejectUnsupportedDocumentConstraintsSQLWrite(meta)
+}
+
 func (c *sqlConn) execInsertReturningInTx(
 	ctx context.Context,
 	stmt *InsertStmt,
@@ -3116,6 +3139,9 @@ func (c *sqlConn) execInsertReturningInTx(
 	}
 	meta, err := c.activeTx.MetaView(effectiveStmt.Table)
 	if err != nil {
+		return nil, err
+	}
+	if err := rejectUnsupportedDocumentConstraintsSQLWrite(meta); err != nil {
 		return nil, err
 	}
 	col := openCollectionSharedOptionalInTx(c.connector.mgr, c.activeTx, effectiveStmt.Table)
@@ -3359,6 +3385,9 @@ func (c *sqlConn) execUpdateReturningInTx(
 	}
 	meta, err := c.activeTx.MetaView(stmt.Table)
 	if err != nil {
+		return nil, err
+	}
+	if err := rejectUnsupportedDocumentConstraintsSQLWrite(meta); err != nil {
 		return nil, err
 	}
 	col := openCollectionSharedOptionalInTx(c.connector.mgr, c.activeTx, stmt.Table)
@@ -3918,6 +3947,9 @@ func execInsertInTx(
 	}
 	meta, err := tx.MetaView(stmt.Table)
 	if err != nil {
+		return 0, err
+	}
+	if err := rejectUnsupportedDocumentConstraintsSQLWrite(meta); err != nil {
 		return 0, err
 	}
 	col := openCollectionSharedOptionalInTx(mgr, tx, stmt.Table)
@@ -4733,6 +4765,9 @@ func execUpdateInTx(
 	}
 	meta, err := tx.MetaView(stmt.Table)
 	if err != nil {
+		return 0, err
+	}
+	if err := rejectUnsupportedDocumentConstraintsSQLWrite(meta); err != nil {
 		return 0, err
 	}
 	col := openCollectionSharedOptionalInTx(mgr, tx, stmt.Table)
@@ -6467,7 +6502,7 @@ func newTxWhereEvaluator(
 	docFmt := docFormatForTx(col, txMeta)
 	var proj *collections.RowFieldProjector
 	if len(paths) > 0 && col != nil {
-		proj, err = col.NewRowFieldProjector(paths, collections.RowFieldProjectorOptions{})
+		proj, err = col.NewRowFieldProjector(escapeRowFieldProjectorPathsForMeta(txMeta, paths), collections.RowFieldProjectorOptions{})
 		if err != nil {
 			return nil, err
 		}
@@ -6861,6 +6896,9 @@ func (c *sqlConn) execQueryASTInTxCore(ctx context.Context, stmt Stmt, params []
 			defer func() {
 				c.lastOnConflictInserted, c.lastOnConflictUpdated = prevIns, prevUpd
 			}()
+			if err := c.rejectUnsupportedDocumentConstraintsInTx(s.Table); err != nil {
+				return err
+			}
 			insStmt, _, mErr := c.materializeInsertSelectForTriggersInTx(ctx, s, params)
 			if mErr != nil {
 				return mErr
@@ -6915,6 +6953,9 @@ func (c *sqlConn) execQueryASTInTxCore(ctx context.Context, stmt Stmt, params []
 		}
 		var rows driver.Rows
 		err = c.withTriggerStmtSavepoint(s.Table, func() error {
+			if err := c.rejectUnsupportedDocumentConstraintsInTx(s.Table); err != nil {
+				return err
+			}
 			stmtCtx := ctx
 			var capPF *preflightedChildUpdate
 			var capPartMap map[string]*preflightedChildUpdate
@@ -7122,6 +7163,67 @@ func (c *sqlConn) execExtendedSelectInTx(
 	})
 }
 
+func escapeRowFieldProjectorPath(name string) string {
+	if strings.IndexByte(name, '\\') < 0 && strings.IndexByte(name, '.') < 0 {
+		return name
+	}
+	var b strings.Builder
+	b.Grow(len(name) + 4)
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		if c == '\\' || c == '.' {
+			b.WriteByte('\\')
+		}
+		b.WriteByte(c)
+	}
+	return b.String()
+}
+
+func escapeRowFieldProjectorPathForMeta(meta collections.CollectionMeta, path string) string {
+	dc := meta.Options.DocumentConstraints
+	if dc == nil || len(dc.Columns) == 0 {
+		return path
+	}
+	if strings.IndexByte(path, '\\') < 0 && strings.IndexByte(path, '.') < 0 {
+		return path
+	}
+	for _, col := range dc.Columns {
+		if col.Name == path {
+			return escapeRowFieldProjectorPath(path)
+		}
+	}
+	if meta.Options.DeclaredColumns != nil {
+		for _, colName := range *meta.Options.DeclaredColumns {
+			if colName == path {
+				return escapeRowFieldProjectorPath(path)
+			}
+		}
+	}
+	return path
+}
+
+func escapeRowFieldProjectorPathsForMeta(meta collections.CollectionMeta, paths []string) []string {
+	dc := meta.Options.DocumentConstraints
+	if dc == nil || len(dc.Columns) == 0 {
+		return paths
+	}
+	var escaped []string
+	for i, p := range paths {
+		e := escapeRowFieldProjectorPathForMeta(meta, p)
+		if e == p {
+			continue
+		}
+		if escaped == nil {
+			escaped = append([]string(nil), paths...)
+		}
+		escaped[i] = e
+	}
+	if escaped != nil {
+		return escaped
+	}
+	return paths
+}
+
 func loadCollectionToMemTableInTx(
 	ctx context.Context,
 	col *collections.Collection,
@@ -7239,6 +7341,8 @@ func loadCollectionToMemTableInTx(
 		}
 
 		projPaths := make([]string, 0, len(cols))
+		projectorPaths := make([]string, 0, len(cols))
+		escapeLiteralNames := meta.Options.DocumentConstraints != nil && len(meta.Options.DocumentConstraints.Columns) > 0
 		colToProj := make([]int, len(cols))
 		for i, cn := range cols {
 			if cn == "_id" || cn == "_doc" {
@@ -7247,12 +7351,17 @@ func loadCollectionToMemTableInTx(
 			}
 			colToProj[i] = len(projPaths)
 			projPaths = append(projPaths, cn)
+			if escapeLiteralNames {
+				projectorPaths = append(projectorPaths, escapeRowFieldProjectorPath(cn))
+			} else {
+				projectorPaths = append(projectorPaths, cn)
+			}
 		}
 
 		var proj *collections.RowFieldProjector
-		if len(projPaths) > 0 && col != nil {
+		if len(projectorPaths) > 0 && col != nil {
 			var err error
-			proj, err = col.NewRowFieldProjector(projPaths, collections.RowFieldProjectorOptions{})
+			proj, err = col.NewRowFieldProjector(projectorPaths, collections.RowFieldProjectorOptions{})
 			if err != nil {
 				return nil, err
 			}
@@ -7262,11 +7371,18 @@ func loadCollectionToMemTableInTx(
 		tuple := make([]query.Value, len(projPaths))
 
 		tbl := newMemTable(cols)
-		if docColIdx >= 0 {
+		hideSyntheticID := !hasID && meta.Options.RowSchema == nil && escapeLiteralNames
+		if docColIdx >= 0 || hideSyntheticID {
 			tbl.hidden = make([]bool, len(cols))
-			tbl.hidden[docColIdx] = true
+			if docColIdx >= 0 {
+				tbl.hidden[docColIdx] = true
+			}
+			if hideSyntheticID {
+				tbl.hidden[0] = true
+			}
 		}
 		markMemTablePGArrayCols(tbl, meta.Options.RowSchema)
+		applyCollectionMemTableTypes(tbl, meta)
 
 		var scanned int64
 		truncated, err := tx.Scan(name, scanLimit, func(rec collections.DocumentRecord) (bool, error) {
@@ -9417,7 +9533,7 @@ func executeSelectInTxCoreWithMeta(
 
 	var proj *collections.RowFieldProjector
 	if len(paths) > 0 && col != nil {
-		proj, err = col.NewRowFieldProjector(paths, collections.RowFieldProjectorOptions{})
+		proj, err = col.NewRowFieldProjector(escapeRowFieldProjectorPathsForMeta(txMeta, paths), collections.RowFieldProjectorOptions{})
 		if err != nil {
 			return nil, nil, err
 		}
@@ -10720,7 +10836,7 @@ func executeGroupedSelectInTx(
 	var proj *collections.RowFieldProjector
 	if len(paths) > 0 && col != nil {
 		var err error
-		proj, err = col.NewRowFieldProjector(paths, collections.RowFieldProjectorOptions{})
+		proj, err = col.NewRowFieldProjector(escapeRowFieldProjectorPathsForMeta(txMeta, paths), collections.RowFieldProjectorOptions{})
 		if err != nil {
 			return nil, err
 		}

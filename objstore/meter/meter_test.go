@@ -1,0 +1,2494 @@
+package meter
+
+import (
+	"bytes"
+	"compress/gzip"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"math"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	treedb "treedb.dev"
+	"treedb.dev/objstore"
+)
+
+type minimalStubBackend struct {
+	mu   sync.Mutex
+	data map[string][]byte
+	err  error
+}
+
+func (s *minimalStubBackend) Put(_ context.Context, key string, data []byte, _ string) error {
+	if s.err != nil {
+		return s.err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.data == nil {
+		s.data = make(map[string][]byte)
+	}
+	s.data[key] = append([]byte(nil), data...)
+	return nil
+}
+
+func (s *minimalStubBackend) Get(_ context.Context, key string) ([]byte, error) {
+	if s.err != nil {
+		return nil, s.err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	b, ok := s.data[key]
+	if !ok {
+		return nil, objstore.ErrNotFound
+	}
+	return append([]byte(nil), b...), nil
+}
+
+func (s *minimalStubBackend) GetRange(_ context.Context, key string, offset, length int64) ([]byte, error) {
+	if s.err != nil {
+		return nil, s.err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	b, ok := s.data[key]
+	if !ok {
+		return nil, objstore.ErrNotFound
+	}
+	return append([]byte(nil), b[offset:offset+length]...), nil
+}
+
+func (s *minimalStubBackend) Stat(_ context.Context, key string) (objstore.ObjectMeta, error) {
+	if s.err != nil {
+		return objstore.ObjectMeta{}, s.err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	b, ok := s.data[key]
+	if !ok {
+		return objstore.ObjectMeta{}, objstore.ErrNotFound
+	}
+	return objstore.ObjectMeta{Size: int64(len(b)), ETag: `"stub"`}, nil
+}
+
+type listOnlyCapStub struct {
+	*minimalStubBackend
+}
+
+func (s *listOnlyCapStub) List(context.Context, string, string, int) (objstore.ListPage, error) {
+	return objstore.ListPage{}, nil
+}
+
+type deleteAndStreamStub struct {
+	*minimalStubBackend
+	putReaderFn func(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error)
+}
+
+func (s *deleteAndStreamStub) Delete(context.Context, string) error {
+	return s.err
+}
+
+func (s *deleteAndStreamStub) PutReader(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	if s.putReaderFn != nil {
+		return s.putReaderFn(ctx, key, r, size, contentType)
+	}
+	data, err := io.ReadAll(r)
+	if err != nil {
+		return "", err
+	}
+	if err := s.Put(ctx, key, data, contentType); err != nil {
+		return "", err
+	}
+	return `"stream-etag"`, nil
+}
+
+type capStubCSP struct {
+	*minimalStubBackend
+	fn func(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error)
+}
+
+func (s *capStubCSP) PutReaderIfAbsent(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	if s.fn != nil {
+		return s.fn(ctx, key, r, size, contentType)
+	}
+	if r != nil {
+		if _, err := io.ReadAll(r); err != nil {
+			return "", err
+		}
+	}
+	return `"csp-etag"`, s.err
+}
+
+func TestWrapBackend_Nil(t *testing.T) {
+	w, mb := WrapBackend(nil, Meta{})
+	if w != nil || mb != nil {
+		t.Fatalf("WrapBackend(nil) = (%v, %v), want (nil, nil)", w, mb)
+	}
+}
+
+func TestWrapBackend_MinimalStubFailsAllOptionalAssertions(t *testing.T) {
+	inner := &minimalStubBackend{}
+	wrapped, mb := WrapBackend(inner, Meta{Provider: "custom", Bucket: "b"})
+	if mb.Unwrap() != inner {
+		t.Fatal("Unwrap() did not return inner")
+	}
+
+	if _, ok := wrapped.(objstore.VerifiedRangeBackend); ok {
+		t.Fatal("minimal stub must not satisfy VerifiedRangeBackend")
+	}
+	if _, ok := wrapped.(objstore.GetWithETagBackend); ok {
+		t.Fatal("minimal stub must not satisfy GetWithETagBackend")
+	}
+	if _, ok := wrapped.(objstore.ListBackend); ok {
+		t.Fatal("minimal stub must not satisfy ListBackend")
+	}
+	if _, ok := wrapped.(objstore.DeleteBackend); ok {
+		t.Fatal("minimal stub must not satisfy DeleteBackend")
+	}
+	if _, ok := wrapped.(objstore.ConditionalBackend); ok {
+		t.Fatal("minimal stub must not satisfy ConditionalBackend")
+	}
+	if _, ok := wrapped.(objstore.StreamingPutBackend); ok {
+		t.Fatal("minimal stub must not satisfy StreamingPutBackend")
+	}
+	if _, ok := wrapped.(objstore.ConditionalStreamingPutBackend); ok {
+		t.Fatal("minimal stub must not satisfy ConditionalStreamingPutBackend")
+	}
+	if _, ok := wrapped.(*wrap000); !ok {
+		t.Fatalf("expected *wrap000 for 4-method stub, got %T", wrapped)
+	}
+	if _, ok := any(mb).(interface{ UnwrapTransparentBackend() objstore.Backend }); ok {
+		t.Fatal("*MeteredBackend must not expose UnwrapTransparentBackend")
+	}
+}
+
+func TestWrapBackend_PartialSubsetsExactParity(t *testing.T) {
+	t.Run("list_only", func(t *testing.T) {
+		w, mb := WrapBackend(&listOnlyCapStub{minimalStubBackend: &minimalStubBackend{}}, Meta{})
+		if _, ok := w.(objstore.ListBackend); !ok {
+			t.Fatal("expected ListBackend")
+		}
+		if _, ok := w.(objstore.VerifiedRangeBackend); ok {
+			t.Fatal("unexpected VerifiedRangeBackend")
+		}
+		if _, ok := w.(objstore.GetWithETagBackend); ok {
+			t.Fatal("unexpected GetWithETagBackend")
+		}
+		if _, ok := w.(objstore.DeleteBackend); ok {
+			t.Fatal("unexpected DeleteBackend")
+		}
+		if _, ok := w.(objstore.ConditionalBackend); ok {
+			t.Fatal("unexpected ConditionalBackend")
+		}
+		if _, ok := w.(objstore.StreamingPutBackend); ok {
+			t.Fatal("unexpected StreamingPutBackend")
+		}
+		if _, ok := w.(objstore.ConditionalStreamingPutBackend); ok {
+			t.Fatal("unexpected ConditionalStreamingPutBackend")
+		}
+		if _, err := w.(objstore.ListBackend).List(context.Background(), "", "", 10); err != nil {
+			t.Fatalf("List: %v", err)
+		}
+		if got := mb.Snapshot().Ops[OpList].Calls; got != 1 {
+			t.Fatalf("list calls = %d, want 1", got)
+		}
+	})
+
+	t.Run("delete_and_streaming_put", func(t *testing.T) {
+		w, _ := WrapBackend(&deleteAndStreamStub{minimalStubBackend: &minimalStubBackend{}}, Meta{})
+		if _, ok := w.(objstore.DeleteBackend); !ok {
+			t.Fatal("expected DeleteBackend")
+		}
+		if _, ok := w.(objstore.StreamingPutBackend); !ok {
+			t.Fatal("expected StreamingPutBackend")
+		}
+		if _, ok := w.(objstore.VerifiedRangeBackend); ok {
+			t.Fatal("unexpected VerifiedRangeBackend")
+		}
+		if _, ok := w.(objstore.GetWithETagBackend); ok {
+			t.Fatal("unexpected GetWithETagBackend")
+		}
+		if _, ok := w.(objstore.ListBackend); ok {
+			t.Fatal("unexpected ListBackend")
+		}
+		if _, ok := w.(objstore.ConditionalBackend); ok {
+			t.Fatal("unexpected ConditionalBackend")
+		}
+		if _, ok := w.(objstore.ConditionalStreamingPutBackend); ok {
+			t.Fatal("unexpected ConditionalStreamingPutBackend")
+		}
+	})
+
+	t.Run("fsbackend_full_parity", func(t *testing.T) {
+		fs, err := objstore.NewFSBackend(t.TempDir())
+		if err != nil {
+			t.Fatalf("NewFSBackend: %v", err)
+		}
+		w, _ := WrapBackend(fs, Meta{Provider: "fs"})
+		assertAllSevenCaps(t, w)
+	})
+}
+
+func assertAllSevenCaps(t *testing.T, w objstore.Backend) {
+	t.Helper()
+	if _, ok := w.(objstore.VerifiedRangeBackend); !ok {
+		t.Fatal("expected VerifiedRangeBackend")
+	}
+	if _, ok := w.(objstore.GetWithETagBackend); !ok {
+		t.Fatal("expected GetWithETagBackend")
+	}
+	if _, ok := w.(objstore.ListBackend); !ok {
+		t.Fatal("expected ListBackend")
+	}
+	if _, ok := w.(objstore.DeleteBackend); !ok {
+		t.Fatal("expected DeleteBackend")
+	}
+	if _, ok := w.(objstore.ConditionalBackend); !ok {
+		t.Fatal("expected ConditionalBackend")
+	}
+	if _, ok := w.(objstore.StreamingPutBackend); !ok {
+		t.Fatal("expected StreamingPutBackend")
+	}
+	if _, ok := w.(objstore.ConditionalStreamingPutBackend); !ok {
+		t.Fatal("expected ConditionalStreamingPutBackend")
+	}
+}
+
+func newMockS3Server(t *testing.T) *httptest.Server {
+	t.Helper()
+	var (
+		mu      sync.Mutex
+		objects = make(map[string][]byte)
+		etags   = make(map[string]string)
+		seq     int
+	)
+	nextETag := func() string {
+		seq++
+		return fmt.Sprintf(`"etag-%d"`, seq)
+	}
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		key := strings.TrimPrefix(r.URL.Path, "/")
+		switch r.Method {
+		case http.MethodPut:
+			body, err := io.ReadAll(r.Body)
+			if err != nil {
+				w.WriteHeader(http.StatusInternalServerError)
+				return
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			if r.Header.Get("If-None-Match") == "*" {
+				if _, exists := objects[key]; exists {
+					w.WriteHeader(http.StatusPreconditionFailed)
+					return
+				}
+			}
+			if want := r.Header.Get("If-Match"); want != "" {
+				if cur, exists := etags[key]; !exists || cur != want {
+					w.WriteHeader(http.StatusPreconditionFailed)
+					return
+				}
+			}
+			objects[key] = body
+			etag := nextETag()
+			etags[key] = etag
+			w.Header().Set("ETag", etag)
+			w.WriteHeader(http.StatusOK)
+
+		case http.MethodHead:
+			mu.Lock()
+			b, ok := objects[key]
+			etag := etags[key]
+			mu.Unlock()
+			if !ok {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			w.Header().Set("Content-Length", fmt.Sprintf("%d", len(b)))
+			w.Header().Set("ETag", etag)
+			w.WriteHeader(http.StatusOK)
+
+		case http.MethodGet:
+			if r.URL.Query().Get("list-type") == "2" {
+				w.Header().Set("Content-Type", "application/xml")
+				w.WriteHeader(http.StatusOK)
+				_, _ = io.WriteString(w, `<?xml version="1.0" encoding="UTF-8"?><ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>`)
+				return
+			}
+			mu.Lock()
+			b, ok := objects[key]
+			etag := etags[key]
+			mu.Unlock()
+			if !ok {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			if rng := r.Header.Get("Range"); strings.HasPrefix(rng, "bytes=") {
+				var start, end int
+				if _, err := fmt.Sscanf(rng, "bytes=%d-%d", &start, &end); err == nil && start >= 0 && end >= start && end < len(b) {
+					w.Header().Set("ETag", etag)
+					w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, len(b)))
+					w.WriteHeader(http.StatusPartialContent)
+					_, _ = w.Write(b[start : end+1])
+					return
+				}
+				w.WriteHeader(http.StatusRequestedRangeNotSatisfiable)
+				return
+			}
+			w.Header().Set("ETag", etag)
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(b)
+
+		case http.MethodDelete:
+			mu.Lock()
+			delete(objects, key)
+			delete(etags, key)
+			mu.Unlock()
+			w.WriteHeader(http.StatusNoContent)
+
+		default:
+			w.WriteHeader(http.StatusMethodNotAllowed)
+		}
+	}))
+}
+
+func TestWrapBackend_HTTPBackendFullOpsAndMetrics(t *testing.T) {
+	srv := newMockS3Server(t)
+	defer srv.Close()
+
+	httpBackend := objstore.NewHTTPBackend(srv.URL, srv.Client(), nil)
+	wrapped, mb := WrapBackend(httpBackend, Meta{
+		Provider: "s3",
+		Region:   "us-west-2",
+		Bucket:   "test-bucket",
+		Prefix:   "app/",
+	})
+	assertAllSevenCaps(t, wrapped)
+
+	ctx := context.Background()
+	payload := []byte("hello world!")
+	if err := wrapped.Put(ctx, "a.txt", payload, "text/plain"); err != nil {
+		t.Fatalf("Put: %v", err)
+	}
+	etag, err := wrapped.(objstore.StreamingPutBackend).PutReader(ctx, "b.txt", bytes.NewReader(payload), int64(len(payload)), "text/plain")
+	if err != nil || etag == "" {
+		t.Fatalf("PutReader: etag=%q err=%v", etag, err)
+	}
+	etagCS, err := wrapped.(objstore.ConditionalStreamingPutBackend).PutReaderIfAbsent(ctx, "e.txt", bytes.NewReader(payload), int64(len(payload)), "text/plain")
+	if err != nil || etagCS == "" {
+		t.Fatalf("PutReaderIfAbsent: etag=%q err=%v", etagCS, err)
+	}
+	etagA, err := wrapped.(objstore.ConditionalBackend).PutIfAbsent(ctx, "c.txt", payload, "text/plain")
+	if err != nil || etagA == "" {
+		t.Fatalf("PutIfAbsent: etag=%q err=%v", etagA, err)
+	}
+	etagB, err := wrapped.(objstore.ConditionalBackend).PutIfMatch(ctx, "c.txt", []byte("updated!"), "text/plain", etagA)
+	if err != nil || etagB == "" {
+		t.Fatalf("PutIfMatch: etag=%q err=%v", etagB, err)
+	}
+	got, err := wrapped.Get(ctx, "a.txt")
+	if err != nil || !bytes.Equal(got, payload) {
+		t.Fatalf("Get: %q err=%v", got, err)
+	}
+	got2, gotETag, err := wrapped.(objstore.GetWithETagBackend).GetWithETag(ctx, "c.txt")
+	if err != nil || string(got2) != "updated!" || gotETag != etagB {
+		t.Fatalf("GetWithETag: %q %q err=%v", got2, gotETag, err)
+	}
+	rng, err := wrapped.GetRange(ctx, "a.txt", 0, 5)
+	if err != nil || string(rng) != "hello" {
+		t.Fatalf("GetRange: %q err=%v", rng, err)
+	}
+	meta, err := wrapped.Stat(ctx, "c.txt")
+	if err != nil || meta.Size != 8 {
+		t.Fatalf("Stat: %+v err=%v", meta, err)
+	}
+	rr, err := wrapped.(objstore.VerifiedRangeBackend).GetRangeVerified(ctx, "c.txt", 0, 4, meta.Size, meta.ETag)
+	if err != nil || string(rr.Data) != "upda" {
+		t.Fatalf("GetRangeVerified: %+v err=%v", rr, err)
+	}
+	if _, err := wrapped.(objstore.ListBackend).List(ctx, "", "", 10); err != nil {
+		t.Fatalf("List: %v", err)
+	}
+	if err := wrapped.(objstore.DeleteBackend).Delete(ctx, "a.txt"); err != nil {
+		t.Fatalf("Delete: %v", err)
+	}
+	// Missing key -> NotFound only, NOT Errors or Throttled.
+	if _, err := wrapped.Stat(ctx, "missing.txt"); !errors.Is(err, objstore.ErrNotFound) {
+		t.Fatalf("Stat missing err=%v, want ErrNotFound", err)
+	}
+
+	snap := mb.Snapshot()
+	if snap.Provider != "s3" || snap.Region != "us-west-2" || snap.Bucket != "test-bucket" || snap.Prefix != "app/" {
+		t.Fatalf("unexpected meta: %+v", snap)
+	}
+	if snap.TotalCalls != 13 {
+		t.Fatalf("TotalCalls = %d, want 13", snap.TotalCalls)
+	}
+	if snap.TotalNotFound != 1 || snap.TotalErrors != 0 || snap.TotalThrottled != 0 {
+		t.Fatalf("outcomes: notFound=%d errors=%d throttled=%d", snap.TotalNotFound, snap.TotalErrors, snap.TotalThrottled)
+	}
+	wantBytesUp := uint64(len(payload)*4 + 8)
+	if snap.TotalBytesUp != wantBytesUp {
+		t.Fatalf("TotalBytesUp = %d, want %d", snap.TotalBytesUp, wantBytesUp)
+	}
+	if st := snap.Ops[OpPutReaderIfAbsent]; st.Calls != 1 || st.BytesIn != uint64(len(payload)) || st.Errors != 0 {
+		t.Fatalf("unexpected OpPutReaderIfAbsent stats: %+v", st)
+	}
+	wantBytesDown := uint64(len(payload) + 8 + 5 + 4)
+	if snap.TotalBytesDown != wantBytesDown {
+		t.Fatalf("TotalBytesDown = %d, want %d", snap.TotalBytesDown, wantBytesDown)
+	}
+	// Verify latency bucket sum matches TotalCalls.
+	var bucketSum uint64
+	for _, st := range snap.Ops {
+		for _, n := range st.Buckets {
+			bucketSum += n
+		}
+	}
+	if bucketSum != snap.TotalCalls {
+		t.Fatalf("bucket sum = %d, want %d", bucketSum, snap.TotalCalls)
+	}
+	// Verify JSON marshaling works cleanly.
+	if _, err := json.Marshal(snap); err != nil {
+		t.Fatalf("json.Marshal(snap): %v", err)
+	}
+
+	// Verify Delta(prev).
+	if err := wrapped.Put(ctx, "d.txt", []byte("abcd"), "text/plain"); err != nil {
+		t.Fatalf("Put d.txt: %v", err)
+	}
+	delta := mb.Delta(snap)
+	if delta.TotalCalls != 1 || delta.TotalBytesUp != 4 || delta.Ops[OpPut].Calls != 1 || delta.Ops[OpPut].BytesIn != 4 {
+		t.Fatalf("unexpected delta: %+v", delta)
+	}
+}
+
+type partialFailReader struct {
+	payload []byte
+	pos     int
+	failErr error
+}
+
+func (r *partialFailReader) Read(p []byte) (int, error) {
+	if r.pos >= len(r.payload) {
+		return 0, r.failErr
+	}
+	n := copy(p, r.payload[r.pos:])
+	r.pos += n
+	if r.pos >= len(r.payload) {
+		return n, r.failErr
+	}
+	return n, nil
+}
+
+func TestPutReader_PartialReadRecordsExactBytes(t *testing.T) {
+	boom := errors.New("disk read failed")
+	stub := &deleteAndStreamStub{
+		minimalStubBackend: &minimalStubBackend{},
+		putReaderFn: func(_ context.Context, _ string, r io.Reader, _ int64, _ string) (string, error) {
+			if _, ok := r.(io.Seeker); ok {
+				t.Error("non-seekable reader must not advertise io.Seeker")
+			}
+			if _, ok := r.(io.ReaderAt); ok {
+				t.Error("non-ReaderAt reader must not advertise io.ReaderAt")
+			}
+			buf := make([]byte, 4)
+			for {
+				_, err := r.Read(buf)
+				if err != nil {
+					return "", err
+				}
+			}
+		},
+	}
+	wrapped, mb := WrapBackend(stub, Meta{})
+	sp := wrapped.(objstore.StreamingPutBackend)
+	_, err := sp.PutReader(context.Background(), "k", &partialFailReader{
+		payload: []byte("1234567"),
+		failErr: boom,
+	}, 100, "application/octet-stream")
+	if !errors.Is(err, boom) {
+		t.Fatalf("err = %v, want %v", err, boom)
+	}
+	snap := mb.Snapshot()
+	st := snap.Ops[OpPutReader]
+	if st.Calls != 1 || st.Errors != 1 || st.BytesIn != 0 || snap.TotalBytesUp != 0 {
+		t.Fatalf("unexpected PutReader stats on error: %+v totalUp=%d, want calls=1 errors=1 bytesIn=0", st, snap.TotalBytesUp)
+	}
+}
+
+func TestPutReader_PreservesReplayableCapabilitiesAndSameOrigin307(t *testing.T) {
+	// Verify wrapPutReader preserves exact io.Seeker / io.ReaderAt subsets.
+	t.Run("capability_preservation", func(t *testing.T) {
+		wPlain, _ := wrapPutReader(strings.NewReader("abc"))
+		if _, ok := wPlain.(io.Seeker); !ok {
+			t.Fatal("strings.Reader wrapper must preserve io.Seeker")
+		}
+		if _, ok := wPlain.(io.ReaderAt); !ok {
+			t.Fatal("strings.Reader wrapper must preserve io.ReaderAt")
+		}
+
+		so := struct {
+			io.Reader
+			io.Seeker
+		}{Reader: bytes.NewReader([]byte("abc")), Seeker: bytes.NewReader([]byte("abc"))}
+		wSeek, _ := wrapPutReader(so)
+		if _, ok := wSeek.(io.Seeker); !ok {
+			t.Fatal("seek-only wrapper must preserve io.Seeker")
+		}
+		if _, ok := wSeek.(io.ReaderAt); ok {
+			t.Fatal("seek-only wrapper must not advertise io.ReaderAt")
+		}
+
+		raOnly := struct {
+			io.Reader
+			io.ReaderAt
+		}{Reader: bytes.NewReader([]byte("abc")), ReaderAt: bytes.NewReader([]byte("abc"))}
+		wRA, _ := wrapPutReader(raOnly)
+		if _, ok := wRA.(io.ReaderAt); !ok {
+			t.Fatal("ReaderAt-only wrapper must preserve io.ReaderAt")
+		}
+		if _, ok := wRA.(io.Seeker); ok {
+			t.Fatal("ReaderAt-only wrapper must not advertise io.Seeker")
+		}
+	})
+
+	// End-to-end: metered PutReader with *bytes.Reader follows a same-origin
+	// 307 Temporary Redirect and resends the full body without double-counting.
+	t.Run("same_origin_307_resends_full_body", func(t *testing.T) {
+		var (
+			mu          sync.Mutex
+			attempts    int
+			firstBody   []byte
+			secondBody  []byte
+			redirectURL = "/dest/object.bin"
+		)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			body, err := io.ReadAll(r.Body)
+			if err != nil {
+				w.WriteHeader(http.StatusInternalServerError)
+				return
+			}
+			mu.Lock()
+			attempts++
+			cur := attempts
+			if r.URL.Path == "/orig/object.bin" {
+				firstBody = body
+				mu.Unlock()
+				w.Header().Set("Location", redirectURL)
+				w.WriteHeader(http.StatusTemporaryRedirect)
+				return
+			}
+			if r.URL.Path == redirectURL && r.Method == http.MethodPut {
+				secondBody = body
+				mu.Unlock()
+				w.Header().Set("ETag", `"redirected-etag"`)
+				w.WriteHeader(http.StatusOK)
+				return
+			}
+			mu.Unlock()
+			t.Errorf("unexpected request %d: %s %s", cur, r.Method, r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+		}))
+		defer srv.Close()
+
+		hb := objstore.NewHTTPBackend(srv.URL, srv.Client(), nil)
+		wrapped, mb := WrapBackend(hb, Meta{Provider: "custom", Bucket: "b"})
+		payload := []byte("prefix-hello-307-replay-body-0123456789")
+		br := bytes.NewReader(payload)
+		// Advance past "prefix-" to verify non-zero initial offset handling too.
+		const skip = 7
+		if _, err := br.Seek(skip, io.SeekStart); err != nil {
+			t.Fatalf("Seek: %v", err)
+		}
+		wantBody := payload[skip:]
+
+		etag, err := wrapped.(objstore.StreamingPutBackend).PutReader(
+			context.Background(),
+			"orig/object.bin",
+			br,
+			int64(len(wantBody)),
+			"application/octet-stream",
+		)
+		if err != nil {
+			t.Fatalf("PutReader across 307 failed: %v", err)
+		}
+		if etag != `"redirected-etag"` {
+			t.Fatalf("etag = %q, want %q", etag, `"redirected-etag"`)
+		}
+		mu.Lock()
+		gotAttempts := attempts
+		gotFirst := firstBody
+		gotSecond := secondBody
+		mu.Unlock()
+		if gotAttempts != 2 {
+			t.Fatalf("attempts = %d, want 2", gotAttempts)
+		}
+		if !bytes.Equal(gotFirst, wantBody) || !bytes.Equal(gotSecond, wantBody) {
+			t.Fatalf("body mismatch: first=%q second=%q want=%q", gotFirst, gotSecond, wantBody)
+		}
+		if br.Len() != 0 {
+			t.Fatalf("reader cursor not advanced: remaining=%d want=0", br.Len())
+		}
+		snap := mb.Snapshot()
+		st := snap.Ops[OpPutReader]
+		if st.Calls != 1 || st.Errors != 0 || st.BytesIn != uint64(len(wantBody)) || snap.TotalBytesUp != uint64(len(wantBody)) {
+			t.Fatalf("PutReader stats = %+v totalUp=%d, want calls=1 errors=0 bytesIn=%d (no double-count)",
+				st, snap.TotalBytesUp, len(wantBody))
+		}
+	})
+}
+
+func TestPutReaderIfAbsent_MetricsAndReplaySafety(t *testing.T) {
+	t.Run("partial_read_and_non_seekable_caps", func(t *testing.T) {
+		boom := errors.New("disk read failed")
+		stub := &capStubCSP{
+			minimalStubBackend: &minimalStubBackend{},
+			fn: func(_ context.Context, _ string, r io.Reader, _ int64, _ string) (string, error) {
+				if _, ok := r.(io.Seeker); ok {
+					t.Error("non-seekable reader must not advertise io.Seeker")
+				}
+				if _, ok := r.(io.ReaderAt); ok {
+					t.Error("non-ReaderAt reader must not advertise io.ReaderAt")
+				}
+				buf := make([]byte, 4)
+				for {
+					_, err := r.Read(buf)
+					if err != nil {
+						return "", err
+					}
+				}
+			},
+		}
+		wrapped, mb := WrapBackend(stub, Meta{})
+		csp := wrapped.(objstore.ConditionalStreamingPutBackend)
+		_, err := csp.PutReaderIfAbsent(context.Background(), "k", &partialFailReader{
+			payload: []byte("1234567"),
+			failErr: boom,
+		}, 100, "application/octet-stream")
+		if !errors.Is(err, boom) {
+			t.Fatalf("err = %v, want %v", err, boom)
+		}
+		snap := mb.Snapshot()
+		st := snap.Ops[OpPutReaderIfAbsent]
+		if st.Calls != 1 || st.Errors != 1 || st.BytesIn != 0 || snap.TotalBytesUp != 0 {
+			t.Fatalf("unexpected PutReaderIfAbsent stats on error: %+v totalUp=%d, want calls=1 errors=1 bytesIn=0", st, snap.TotalBytesUp)
+		}
+	})
+
+	t.Run("reader_at_only_single_count", func(t *testing.T) {
+		payload := []byte("reader-at-replay-payload-0123456789")
+		stub := &capStubCSP{
+			minimalStubBackend: &minimalStubBackend{},
+			fn: func(_ context.Context, _ string, r io.Reader, _ int64, _ string) (string, error) {
+				if _, ok := r.(io.Seeker); ok {
+					t.Error("ReaderAt-only reader must not advertise io.Seeker")
+				}
+				ra, ok := r.(io.ReaderAt)
+				if !ok {
+					t.Fatal("ReaderAt-only reader must preserve io.ReaderAt")
+				}
+				buf := make([]byte, len(payload))
+				for attempt := 0; attempt < 2; attempt++ {
+					if _, err := ra.ReadAt(buf, 0); err != nil && !errors.Is(err, io.EOF) {
+						return "", err
+					}
+				}
+				return `"ra-etag"`, nil
+			},
+		}
+		raOnly := struct {
+			io.Reader
+			io.ReaderAt
+		}{Reader: bytes.NewReader(payload), ReaderAt: bytes.NewReader(payload)}
+		wrapped, mb := WrapBackend(stub, Meta{})
+		etag, err := wrapped.(objstore.ConditionalStreamingPutBackend).PutReaderIfAbsent(
+			context.Background(), "k", raOnly, int64(len(payload)), "application/octet-stream",
+		)
+		if err != nil || etag != `"ra-etag"` {
+			t.Fatalf("PutReaderIfAbsent = (%q, %v)", etag, err)
+		}
+		st := mb.Snapshot().Ops[OpPutReaderIfAbsent]
+		if st.Calls != 1 || st.Errors != 0 || st.BytesIn != uint64(len(payload)) {
+			t.Fatalf("stats = %+v, want calls=1 errors=0 bytesIn=%d", st, len(payload))
+		}
+	})
+
+	t.Run("same_origin_307_resends_full_body_single_count", func(t *testing.T) {
+		var (
+			mu         sync.Mutex
+			attempts   int
+			firstBody  []byte
+			secondBody []byte
+		)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			body, err := io.ReadAll(r.Body)
+			if err != nil {
+				w.WriteHeader(http.StatusInternalServerError)
+				return
+			}
+			mu.Lock()
+			attempts++
+			if r.URL.Path == "/orig/obj.bin" {
+				firstBody = body
+				mu.Unlock()
+				w.Header().Set("Location", "/dest/obj.bin")
+				w.WriteHeader(http.StatusTemporaryRedirect)
+				return
+			}
+			if r.URL.Path == "/dest/obj.bin" && r.Method == http.MethodPut && r.Header.Get("If-None-Match") == "*" {
+				secondBody = body
+				mu.Unlock()
+				w.Header().Set("ETag", `"cond-redirect-etag"`)
+				w.WriteHeader(http.StatusOK)
+				return
+			}
+			mu.Unlock()
+			w.WriteHeader(http.StatusBadRequest)
+		}))
+		defer srv.Close()
+
+		hb := objstore.NewHTTPBackend(srv.URL, srv.Client(), nil)
+		wrapped, mb := WrapBackend(hb, Meta{Provider: "custom", Bucket: "b"})
+		payload := []byte("prefix-cond-stream-307-body-0123456789")
+		br := bytes.NewReader(payload)
+		const skip = 7
+		if _, err := br.Seek(skip, io.SeekStart); err != nil {
+			t.Fatalf("Seek: %v", err)
+		}
+		wantBody := payload[skip:]
+
+		etag, err := wrapped.(objstore.ConditionalStreamingPutBackend).PutReaderIfAbsent(
+			context.Background(), "orig/obj.bin", br, int64(len(wantBody)), "application/octet-stream",
+		)
+		if err != nil || etag != `"cond-redirect-etag"` {
+			t.Fatalf("PutReaderIfAbsent = (%q, %v)", etag, err)
+		}
+		mu.Lock()
+		gotAttempts := attempts
+		gotFirst := firstBody
+		gotSecond := secondBody
+		mu.Unlock()
+		if gotAttempts != 2 || !bytes.Equal(gotFirst, wantBody) || !bytes.Equal(gotSecond, wantBody) {
+			t.Fatalf("attempts=%d first=%q second=%q want=%q", gotAttempts, gotFirst, gotSecond, wantBody)
+		}
+		st := mb.Snapshot().Ops[OpPutReaderIfAbsent]
+		if st.Calls != 1 || st.Errors != 0 || st.BytesIn != uint64(len(wantBody)) {
+			t.Fatalf("stats = %+v, want calls=1 errors=0 bytesIn=%d", st, len(wantBody))
+		}
+	})
+
+	t.Run("errors_throttled_buckets_and_delta", func(t *testing.T) {
+		srv := newMockS3Server(t)
+		defer srv.Close()
+
+		wrapped, mb, err := NewProviderMeteredBackend(ProviderOptions{
+			Provider:        "custom",
+			Bucket:          "b",
+			Region:          "us-west-2",
+			EndpointURL:     srv.URL,
+			AccessKeyID:     "AKIA",
+			SecretAccessKey: "SECRET",
+			UsePathStyle:    true,
+			HTTPClient:      srv.Client(),
+		})
+		if err != nil {
+			t.Fatalf("NewProviderMeteredBackend: %v", err)
+		}
+		csp, ok := wrapped.(objstore.ConditionalStreamingPutBackend)
+		if !ok {
+			t.Fatal("NewProviderMeteredBackend must implement ConditionalStreamingPutBackend")
+		}
+		ctx := context.Background()
+		body := []byte("conditional-stream")
+		prev := mb.Snapshot()
+		if _, err := csp.PutReaderIfAbsent(ctx, "once.bin", bytes.NewReader(body), int64(len(body)), "application/octet-stream"); err != nil {
+			t.Fatalf("first PutReaderIfAbsent: %v", err)
+		}
+		if _, err := csp.PutReaderIfAbsent(ctx, "once.bin", bytes.NewReader(body), int64(len(body)), "application/octet-stream"); !errors.Is(err, objstore.ErrPreconditionFailed) {
+			t.Fatalf("second PutReaderIfAbsent err = %v, want ErrPreconditionFailed", err)
+		}
+
+		// Verify throttled classification via 429 stub.
+		throtStub := &capStubCSP{
+			minimalStubBackend: &minimalStubBackend{err: errors.New(`objstore: PUT "k" failed with status 429`)},
+		}
+		tw, tmb := WrapBackend(throtStub, Meta{})
+		_, _ = tw.(objstore.ConditionalStreamingPutBackend).PutReaderIfAbsent(ctx, "k", strings.NewReader("x"), 1, "text/plain")
+		tst := tmb.Snapshot().Ops[OpPutReaderIfAbsent]
+		if tst.Calls != 1 || tst.Errors != 1 || tst.Throttled != 1 {
+			t.Fatalf("throttle stats = %+v, want calls=1 errors=1 throttled=1", tst)
+		}
+
+		delta := mb.Delta(prev)
+		st := delta.Ops[OpPutReaderIfAbsent]
+		var bsum uint64
+		for _, n := range st.Buckets {
+			bsum += n
+		}
+		if st.Calls != 2 || st.Errors != 1 || st.NotFound != 0 || st.Throttled != 0 || bsum != st.Calls {
+			t.Fatalf("unexpected delta OpPutReaderIfAbsent: %+v bsum=%d", st, bsum)
+		}
+		if got := EstimateCostUSD(delta, 0).PutListRequestsUSD; math.Abs(got-(2.0/1000.0)*S3StandardPutListUSDPer1000) > 1e-12 {
+			t.Fatalf("PutListRequestsUSD = %.15f, want %.15f", got, (2.0/1000.0)*S3StandardPutListUSDPer1000)
+		}
+	})
+}
+
+type stubStatusError struct {
+	code int
+	msg  string
+}
+
+func (e stubStatusError) Error() string   { return e.msg }
+func (e stubStatusError) StatusCode() int { return e.code }
+
+func TestErrorClassification_NotFoundVsRealErrorVsThrottle(t *testing.T) {
+	cases := []struct {
+		name      string
+		err       error
+		wantNF    uint64
+		wantErr   uint64
+		wantThrot uint64
+	}{
+		{"not_found", objstore.ErrNotFound, 1, 0, 0},
+		{"wrapped_not_found", fmt.Errorf("wrap: %w", objstore.ErrNotFound), 1, 0, 0},
+		{"generic_500", errors.New("status 500 internal server error"), 0, 1, 0},
+		{"numeric_non_status_14290", errors.New("short read of 14290 bytes"), 0, 1, 0},
+		{"numeric_non_status_5032", errors.New("offset 5032 out of range"), 0, 1, 0},
+		{"key_contains_503_status_403", errors.New(`objstore: PUT "reports/503.json" failed with status 403`), 0, 1, 0},
+		{"key_contains_slowdown_status_403", errors.New(`objstore: PUT "reports/slowdown.json" failed with status 403`), 0, 1, 0},
+		{"etag_contains_503_status_403", errors.New(`objstore: PUT "k" (If-Match: "etag-503") status 403`), 0, 1, 0},
+		{"key_contains_got_429_status_403", errors.New(`objstore: PUT "dir/got 429/obj" failed with status 403`), 0, 1, 0},
+		{"short_read_got_429_bytes", errors.New("short read: got 429 bytes"), 0, 1, 0},
+		{"word_forgot_429", errors.New("client forgot 429 header"), 0, 1, 0},
+		{"range_expected_206_got_429", errors.New("objstore: remote snapshot stale: expected HTTP 206, got 429"), 0, 1, 1},
+		{"range_expected_206_got_503", errors.New("objstore: remote snapshot stale: expected HTTP 206, got 503"), 0, 1, 1},
+		{"structured_status_403_with_503_in_msg", stubStatusError{code: 403, msg: "PUT reports/503.json forbidden"}, 0, 1, 0},
+		{"structured_status_429", stubStatusError{code: 429, msg: "rate limited"}, 0, 1, 1},
+		{"structured_status_503", stubStatusError{code: 503, msg: "backend busy"}, 0, 1, 1},
+		{"http_429", errors.New("objstore: GET \"k\" failed with status 429"), 0, 1, 1},
+		{"http_503", errors.New("objstore: PUT \"reports/503.json\" failed with status 503"), 0, 1, 1},
+		{"status_eq_429", errors.New("status=429"), 0, 1, 1},
+		{"http_1_1_503", errors.New("HTTP/1.1 503"), 0, 1, 1},
+		{"quoted_code_slowdown", errors.New(`S3 Error Code: "SlowDown"`), 0, 1, 1},
+		{"slowdown_mixed_case", errors.New("S3 Error Code: SlowDown"), 0, 1, 1},
+		{"throttling_exception", errors.New("ThrottlingException: rate exceeded"), 0, 1, 1},
+		{"too_many_requests", errors.New("Too Many Requests"), 0, 1, 1},
+		{"service_unavailable", errors.New("Service Unavailable"), 0, 1, 1},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			stub := &minimalStubBackend{err: tc.err}
+			wrapped, mb := WrapBackend(stub, Meta{})
+			_, _ = wrapped.Stat(context.Background(), "k")
+			st := mb.Snapshot().Ops[OpStat]
+			if st.NotFound != tc.wantNF || st.Errors != tc.wantErr || st.Throttled != tc.wantThrot {
+				t.Fatalf("got (nf=%d err=%d throt=%d), want (%d %d %d)",
+					st.NotFound, st.Errors, st.Throttled, tc.wantNF, tc.wantErr, tc.wantThrot)
+			}
+		})
+	}
+
+	// End-to-end HTTPBackend regression: HTTP 403 on key "reports/503.json".
+	t.Run("e2e_http_403_key_reports_503_json", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusForbidden)
+		}))
+		defer srv.Close()
+
+		hb := objstore.NewHTTPBackend(srv.URL, srv.Client(), nil)
+		wrapped, mb := WrapBackend(hb, Meta{Provider: "s3", Bucket: "b"})
+		err := wrapped.Put(context.Background(), "reports/503.json", []byte(`{"ok":true}`), "application/json")
+		if err == nil {
+			t.Fatal("expected HTTP 403 error, got nil")
+		}
+		st := mb.Snapshot().Ops[OpPut]
+		if st.Calls != 1 || st.Errors != 1 || st.Throttled != 0 || st.NotFound != 0 {
+			t.Fatalf("PUT reports/503.json 403 stats = %+v, want calls=1 errors=1 throttled=0 notFound=0", st)
+		}
+	})
+
+	// End-to-end HTTPBackend regression: key containing "got 429" returning HTTP 403
+	// must NOT classify as throttled.
+	t.Run("e2e_http_403_key_got_429", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusForbidden)
+		}))
+		defer srv.Close()
+
+		hb := objstore.NewHTTPBackend(srv.URL, srv.Client(), nil)
+		wrapped, mb := WrapBackend(hb, Meta{Provider: "s3", Bucket: "b"})
+		if err := wrapped.Put(context.Background(), "dir/got 429/obj", []byte("x"), "text/plain"); err == nil {
+			t.Fatal("expected HTTP 403 error, got nil")
+		}
+		st := mb.Snapshot().Ops[OpPut]
+		if st.Calls != 1 || st.Errors != 1 || st.Throttled != 0 || st.NotFound != 0 {
+			t.Fatalf("PUT dir/got 429/obj 403 stats = %+v, want calls=1 errors=1 throttled=0 notFound=0", st)
+		}
+	})
+
+	// End-to-end HTTPBackend regression: GetRange and GetRangeVerified receiving
+	// HTTP 429 and HTTP 503 return "expected HTTP 206, got <code>" and must
+	// increment both Errors and Throttled.
+	for _, status := range []int{http.StatusTooManyRequests, http.StatusServiceUnavailable} {
+		t.Run(fmt.Sprintf("e2e_http_range_%d", status), func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(status)
+			}))
+			defer srv.Close()
+
+			hb := objstore.NewHTTPBackend(srv.URL, srv.Client(), nil)
+			wrapped, mb := WrapBackend(hb, Meta{Provider: "s3", Bucket: "b"})
+			ctx := context.Background()
+
+			if _, err := wrapped.GetRange(ctx, "seg.log", 0, 16); err == nil {
+				t.Fatalf("expected HTTP %d GetRange error, got nil", status)
+			}
+			if _, err := wrapped.(objstore.VerifiedRangeBackend).GetRangeVerified(ctx, "seg.log", 0, 16, 16, ""); err == nil {
+				t.Fatalf("expected HTTP %d GetRangeVerified error, got nil", status)
+			}
+
+			snap := mb.Snapshot()
+			gr := snap.Ops[OpGetRange]
+			if gr.Calls != 1 || gr.Errors != 1 || gr.Throttled != 1 || gr.NotFound != 0 {
+				t.Fatalf("GetRange %d stats = %+v, want calls=1 errors=1 throttled=1 notFound=0", status, gr)
+			}
+			grv := snap.Ops[OpGetRangeVerified]
+			if grv.Calls != 1 || grv.Errors != 1 || grv.Throttled != 1 || grv.NotFound != 0 {
+				t.Fatalf("GetRangeVerified %d stats = %+v, want calls=1 errors=1 throttled=1 notFound=0", status, grv)
+			}
+		})
+	}
+}
+
+func TestLatencyBuckets(t *testing.T) {
+	cases := []struct {
+		d    time.Duration
+		want int
+	}{
+		{0, 0},
+		{9*time.Millisecond + 999*time.Microsecond, 0},
+		{10 * time.Millisecond, 1},
+		{49 * time.Millisecond, 1},
+		{50 * time.Millisecond, 2},
+		{99 * time.Millisecond, 2},
+		{100 * time.Millisecond, 3},
+		{249 * time.Millisecond, 3},
+		{250 * time.Millisecond, 4},
+		{999 * time.Millisecond, 4},
+		{time.Second, 5},
+		{5 * time.Second, 5},
+	}
+	for _, tc := range cases {
+		if got := latencyBucket(tc.d); got != tc.want {
+			t.Fatalf("latencyBucket(%v) = %d, want %d", tc.d, got, tc.want)
+		}
+	}
+}
+
+func TestEstimateCostUSD(t *testing.T) {
+	snap := Snapshot{
+		Ops: map[string]OpStats{
+			OpPut:               {Calls: 1000},
+			OpPutReader:         {Calls: 500},
+			OpPutIfAbsent:       {Calls: 250},
+			OpPutIfMatch:        {Calls: 250},
+			OpPutReaderIfAbsent: {Calls: 250},
+			OpList:              {Calls: 1000}, // total PUT/LIST = 3250 -> $0.01625
+			OpGet:               {Calls: 2000},
+			OpGetWithETag:       {Calls: 1000},
+			OpGetRange:          {Calls: 1000},
+			OpGetRangeVerified:  {Calls: 500},
+			OpStat:              {Calls: 500},  // total GET/HEAD = 5000 -> $0.002
+			OpDelete:            {Calls: 9999}, // free
+		},
+		TotalBytesDown: 2 * bytesPerGiB, // $0.18
+	}
+	got := EstimateCostUSD(snap, 10*bytesPerGiB) // $0.23
+	wantStorage := 0.23
+	wantPutList := 0.01625
+	wantGetHead := 0.002
+	wantEgress := 0.18
+	wantTotal := wantStorage + wantPutList + wantGetHead + wantEgress
+
+	approxEq := func(name string, a, b float64) {
+		if math.Abs(a-b) > 1e-12 {
+			t.Fatalf("%s = %.15f, want %.15f", name, a, b)
+		}
+	}
+	approxEq("StorageMonthlyPerGB", got.StorageMonthlyPerGB, 0.023)
+	approxEq("StorageMonthlyUSD", got.StorageMonthlyUSD, wantStorage)
+	approxEq("PutListRequestsUSD", got.PutListRequestsUSD, wantPutList)
+	approxEq("GetHeadRequestsUSD", got.GetHeadRequestsUSD, wantGetHead)
+	approxEq("EgressUSD", got.EgressUSD, wantEgress)
+	approxEq("TotalEstimatedUSD", got.TotalEstimatedUSD, wantTotal)
+}
+
+func TestNewProviderMeteredBackend(t *testing.T) {
+	srv := newMockS3Server(t)
+	defer srv.Close()
+
+	tests := []struct {
+		name        string
+		opts        ProviderOptions
+		wantErr     bool
+		wantRegion  string
+		wantBaseURL string
+	}{
+		{
+			name: "s3_with_endpoint",
+			opts: ProviderOptions{
+				Provider:        "s3",
+				Bucket:          "my-bucket",
+				Region:          "us-west-2",
+				EndpointURL:     srv.URL,
+				AccessKeyID:     "AKIA",
+				SecretAccessKey: "SECRET",
+				SessionToken:    "TOK",
+				UsePathStyle:    true,
+				Prefix:          "p/",
+				HTTPClient:      srv.Client(),
+			},
+			wantRegion:  "us-west-2",
+			wantBaseURL: srv.URL + "/my-bucket",
+		},
+		{
+			name: "r2_default_endpoint",
+			opts: ProviderOptions{
+				Provider:        "r2",
+				AccountID:       "acct123",
+				Bucket:          "r2-bucket",
+				AccessKeyID:     "AKIA",
+				SecretAccessKey: "SECRET",
+			},
+			wantRegion:  "auto",
+			wantBaseURL: "https://acct123.r2.cloudflarestorage.com/r2-bucket",
+		},
+		{
+			name: "r2_custom_endpoint",
+			opts: ProviderOptions{
+				Provider:        "r2",
+				Bucket:          "r2-bucket",
+				EndpointURL:     srv.URL,
+				AccessKeyID:     "AKIA",
+				SecretAccessKey: "SECRET",
+				UsePathStyle:    true,
+				HTTPClient:      srv.Client(),
+			},
+			wantRegion: "auto",
+		},
+		{
+			name: "minio",
+			opts: ProviderOptions{
+				Provider:        "minio",
+				Bucket:          "m-bucket",
+				Region:          "us-east-1",
+				EndpointURL:     srv.URL,
+				AccessKeyID:     "minioadmin",
+				SecretAccessKey: "minioadmin",
+				UsePathStyle:    true,
+				HTTPClient:      srv.Client(),
+			},
+			wantRegion: "us-east-1",
+		},
+		{
+			name: "gcs_defaults",
+			opts: ProviderOptions{
+				Provider:        "gcs",
+				Bucket:          "g-bucket",
+				AccessKeyID:     "GOOG1",
+				SecretAccessKey: "SECRET",
+			},
+			wantRegion:  "auto",
+			wantBaseURL: "https://g-bucket.storage.googleapis.com",
+		},
+		{
+			name: "custom",
+			opts: ProviderOptions{
+				Provider:        "custom",
+				Bucket:          "c-bucket",
+				Region:          "eu-central-1",
+				EndpointURL:     srv.URL,
+				AccessKeyID:     "AKIA",
+				SecretAccessKey: "SECRET",
+				UsePathStyle:    true,
+				HTTPClient:      srv.Client(),
+			},
+			wantRegion: "eu-central-1",
+		},
+		{
+			name: "unsupported",
+			opts: ProviderOptions{
+				Provider: "azure",
+				Bucket:   "b",
+			},
+			wantErr: true,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			w, mb, err := NewProviderMeteredBackend(tc.opts)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatal("expected error, got nil")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("NewProviderMeteredBackend: %v", err)
+			}
+			assertAllSevenCaps(t, w)
+			snap := mb.Snapshot()
+			if snap.Provider != tc.opts.Provider || snap.Region != tc.wantRegion {
+				t.Fatalf("meta = (%q, %q), want (%q, %q)", snap.Provider, snap.Region, tc.opts.Provider, tc.wantRegion)
+			}
+			if tc.wantBaseURL != "" {
+				hb, ok := mb.Unwrap().(*objstore.HTTPBackend)
+				if !ok {
+					t.Fatalf("expected *objstore.HTTPBackend, got %T", mb.Unwrap())
+				}
+				if hb.BaseURL != tc.wantBaseURL {
+					t.Fatalf("BaseURL = %q, want %q", hb.BaseURL, tc.wantBaseURL)
+				}
+			}
+		})
+	}
+}
+
+func TestWrapBackend_ConcurrentRace(t *testing.T) {
+	srv := newMockS3Server(t)
+	defer srv.Close()
+
+	wrapped, mb := WrapBackend(objstore.NewHTTPBackend(srv.URL, srv.Client(), nil), Meta{Provider: "s3"})
+	ctx := context.Background()
+	const workers = 16
+	const iters = 10
+
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for i := 0; i < workers; i++ {
+		go func(id int) {
+			defer wg.Done()
+			key := fmt.Sprintf("k-%d", id)
+			payload := []byte("0123456789")
+			for j := 0; j < iters; j++ {
+				if err := wrapped.Put(ctx, key, payload, "application/octet-stream"); err != nil {
+					t.Errorf("Put: %v", err)
+				}
+				if _, err := wrapped.Get(ctx, key); err != nil {
+					t.Errorf("Get: %v", err)
+				}
+				if _, err := wrapped.GetRange(ctx, key, 2, 4); err != nil {
+					t.Errorf("GetRange: %v", err)
+				}
+				if _, err := wrapped.Stat(ctx, key); err != nil {
+					t.Errorf("Stat: %v", err)
+				}
+				if _, err := wrapped.(objstore.ListBackend).List(ctx, "", "", 10); err != nil {
+					t.Errorf("List: %v", err)
+				}
+				if err := wrapped.(objstore.DeleteBackend).Delete(ctx, key); err != nil {
+					t.Errorf("Delete: %v", err)
+				}
+				_ = mb.Snapshot()
+			}
+		}(i)
+	}
+	wg.Wait()
+
+	snap := mb.Snapshot()
+	wantPerOp := uint64(workers * iters)
+	for _, op := range []string{OpPut, OpGet, OpGetRange, OpStat, OpList, OpDelete} {
+		if got := snap.Ops[op].Calls; got != wantPerOp {
+			t.Fatalf("%s calls = %d, want %d", op, got, wantPerOp)
+		}
+	}
+	if snap.TotalErrors != 0 || snap.TotalThrottled != 0 {
+		t.Fatalf("unexpected errors=%d throttled=%d", snap.TotalErrors, snap.TotalThrottled)
+	}
+	if snap.TotalBytesUp != wantPerOp*10 || snap.TotalBytesDown != wantPerOp*14 {
+		t.Fatalf("bytes up=%d down=%d, want up=%d down=%d",
+			snap.TotalBytesUp, snap.TotalBytesDown, wantPerOp*10, wantPerOp*14)
+	}
+}
+
+func TestMeter_ConcurrentSnapshotCoherence(t *testing.T) {
+	m := NewMeter(Meta{Provider: "s3", Bucket: "b"})
+	const (
+		writers = 8
+		readers = 4
+		iters   = 2000
+	)
+	errs := []error{
+		nil,
+		objstore.ErrNotFound,
+		errors.New(`objstore: GET "k" failed with status 500`),
+		errors.New(`objstore: GET "k" failed with status 503`),
+		errors.New(`objstore: GET "k" failed with status 429`),
+	}
+	durs := []time.Duration{
+		time.Millisecond,
+		15 * time.Millisecond,
+		75 * time.Millisecond,
+		150 * time.Millisecond,
+		500 * time.Millisecond,
+		2 * time.Second,
+	}
+
+	stop := make(chan struct{})
+	var writerWG sync.WaitGroup
+	var readerWG sync.WaitGroup
+
+	checkSnap := func(snap Snapshot) {
+		var totalBucketSum uint64
+		for op, st := range snap.Ops {
+			var bsum uint64
+			for _, n := range st.Buckets {
+				bsum += n
+			}
+			totalBucketSum += bsum
+			if st.Calls != bsum {
+				t.Errorf("op %s incoherent: calls=%d bucketSum=%d", op, st.Calls, bsum)
+			}
+			if st.Errors+st.NotFound > st.Calls {
+				t.Errorf("op %s incoherent: errors=%d + notFound=%d > calls=%d", op, st.Errors, st.NotFound, st.Calls)
+			}
+			if st.Throttled > st.Errors {
+				t.Errorf("op %s incoherent: throttled=%d > errors=%d", op, st.Throttled, st.Errors)
+			}
+		}
+		if snap.TotalCalls != totalBucketSum {
+			t.Errorf("total incoherent: calls=%d bucketSum=%d", snap.TotalCalls, totalBucketSum)
+		}
+		if snap.TotalErrors+snap.TotalNotFound > snap.TotalCalls {
+			t.Errorf("total incoherent: errors=%d + notFound=%d > calls=%d", snap.TotalErrors, snap.TotalNotFound, snap.TotalCalls)
+		}
+	}
+
+	readerWG.Add(readers)
+	for r := 0; r < readers; r++ {
+		go func() {
+			defer readerWG.Done()
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+					checkSnap(m.Snapshot())
+				}
+			}
+		}()
+	}
+
+	writerWG.Add(writers)
+	for w := 0; w < writers; w++ {
+		go func(id int) {
+			defer writerWG.Done()
+			for i := 0; i < iters; i++ {
+				err := errs[(id+i)%len(errs)]
+				dur := durs[(id+i)%len(durs)]
+				m.record(opGet, 0, uint64(i&63), dur, err)
+			}
+		}(w)
+	}
+	writerWG.Wait()
+	close(stop)
+	readerWG.Wait()
+
+	final := m.Snapshot()
+	checkSnap(final)
+	if final.TotalCalls != writers*iters {
+		t.Fatalf("final TotalCalls = %d, want %d", final.TotalCalls, writers*iters)
+	}
+}
+
+type readSpyClose struct {
+	onRead func()
+	body   io.Reader
+}
+
+func (r *readSpyClose) Read(p []byte) (int, error) {
+	if r.onRead != nil {
+		r.onRead()
+	}
+	return r.body.Read(p)
+}
+
+func (r *readSpyClose) Close() error { return nil }
+
+func TestPutReader_ReadBeforeFirstSeekCurrent(t *testing.T) {
+	// Finding 1 (#1858 / PRRT_kwDOWSOVKs7Joc4t): reads issued before the first
+	// Seek(0, io.SeekCurrent) must not be dropped from BytesIn on either
+	// PutReader or PutReaderIfAbsent.
+	readThenSeek := func(ctx context.Context, key string, r io.Reader, size int64, ct string) (string, error) {
+		head := make([]byte, 2)
+		if _, err := io.ReadFull(r, head); err != nil {
+			return "", err
+		}
+		if _, err := r.(io.Seeker).Seek(0, io.SeekCurrent); err != nil {
+			return "", err
+		}
+		rest, err := io.ReadAll(r)
+		if err != nil {
+			return "", err
+		}
+		if got := string(head) + string(rest); got != "12345678" {
+			return "", fmt.Errorf("got %q, want 12345678", got)
+		}
+		return `"etag-8"`, nil
+	}
+
+	readSeekRewind := func(ctx context.Context, key string, r io.Reader, size int64, ct string) (string, error) {
+		rs := r.(io.ReadSeeker)
+		head := make([]byte, 2)
+		if _, err := io.ReadFull(rs, head); err != nil {
+			return "", err
+		}
+		if _, err := rs.Seek(0, io.SeekCurrent); err != nil {
+			return "", err
+		}
+		if _, err := rs.Seek(4, io.SeekStart); err != nil {
+			return "", err
+		}
+		all, err := io.ReadAll(rs)
+		if err != nil {
+			return "", err
+		}
+		if string(all) != "45678901" {
+			return "", fmt.Errorf("got %q, want 45678901", all)
+		}
+		return `"etag-rw"`, nil
+	}
+
+	t.Run("PutReader", func(t *testing.T) {
+		stub := &deleteAndStreamStub{
+			minimalStubBackend: &minimalStubBackend{},
+			putReaderFn:        readThenSeek,
+		}
+		w, mb := WrapBackend(stub, Meta{})
+		if _, err := w.(objstore.StreamingPutBackend).PutReader(context.Background(), "k", strings.NewReader("12345678"), -1, "text/plain"); err != nil {
+			t.Fatalf("PutReader: %v", err)
+		}
+		if st := mb.Snapshot().Ops[OpPutReader]; st.BytesIn != 8 {
+			t.Fatalf("PutReader BytesIn = %d, want 8", st.BytesIn)
+		}
+
+		stubRW := &deleteAndStreamStub{
+			minimalStubBackend: &minimalStubBackend{},
+			putReaderFn:        readSeekRewind,
+		}
+		wRW, mbRW := WrapBackend(stubRW, Meta{})
+		sr := strings.NewReader("XXXX45678901")
+		if _, err := sr.Seek(4, io.SeekStart); err != nil {
+			t.Fatalf("Seek: %v", err)
+		}
+		if _, err := wRW.(objstore.StreamingPutBackend).PutReader(context.Background(), "k2", sr, -1, "text/plain"); err != nil {
+			t.Fatalf("PutReader rewind: %v", err)
+		}
+		if st := mbRW.Snapshot().Ops[OpPutReader]; st.BytesIn != 8 {
+			t.Fatalf("PutReader rewind BytesIn = %d, want 8", st.BytesIn)
+		}
+	})
+
+	t.Run("PutReaderIfAbsent", func(t *testing.T) {
+		stub := &capStubCSP{
+			minimalStubBackend: &minimalStubBackend{},
+			fn:                 readThenSeek,
+		}
+		w, mb := WrapBackend(stub, Meta{})
+		if _, err := w.(objstore.ConditionalStreamingPutBackend).PutReaderIfAbsent(context.Background(), "k", strings.NewReader("12345678"), -1, "text/plain"); err != nil {
+			t.Fatalf("PutReaderIfAbsent: %v", err)
+		}
+		if st := mb.Snapshot().Ops[OpPutReaderIfAbsent]; st.BytesIn != 8 {
+			t.Fatalf("PutReaderIfAbsent BytesIn = %d, want 8", st.BytesIn)
+		}
+	})
+}
+
+func TestNewProviderMeteredBackend_Gzip409ConditionalRequestConflict(t *testing.T) {
+	// Finding 2 (#1858 / PRRT_kwDOWSOVKs7JogFB): conditional PUTs must leave
+	// Accept-Encoding untouched so Go's transport decodes gzip-coded 409 XML
+	// ConditionalRequestConflict responses into ErrPreconditionFailed while
+	// marking wire egress incomplete.
+	const xmlBody = `<Error><Code>ConditionalRequestConflict</Code><Message>conflict</Message></Error>`
+	var gzBuf bytes.Buffer
+	gw := gzip.NewWriter(&gzBuf)
+	if _, err := gw.Write([]byte(xmlBody)); err != nil {
+		t.Fatalf("gzip write: %v", err)
+	}
+	if err := gw.Close(); err != nil {
+		t.Fatalf("gzip close: %v", err)
+	}
+	gzBytes := gzBuf.Bytes()
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.Contains(r.Header.Get("Accept-Encoding"), "gzip") {
+			t.Errorf("expected conditional PUT to preserve gzip Accept-Encoding negotiation, got %q", r.Header.Get("Accept-Encoding"))
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Encoding", "gzip")
+		w.Header().Set("Content-Type", "application/xml")
+		w.WriteHeader(http.StatusConflict)
+		_, _ = w.Write(gzBytes)
+	}))
+	defer srv.Close()
+
+	wrapped, mb, err := NewProviderMeteredBackend(ProviderOptions{
+		Provider:        "custom",
+		Bucket:          "b",
+		Region:          "us-west-2",
+		EndpointURL:     srv.URL,
+		AccessKeyID:     "AKIA",
+		SecretAccessKey: "SECRET",
+		UsePathStyle:    true,
+		HTTPClient:      srv.Client(),
+	})
+	if err != nil {
+		t.Fatalf("NewProviderMeteredBackend: %v", err)
+	}
+
+	ctx := context.Background()
+	if _, err := wrapped.(objstore.ConditionalBackend).PutIfAbsent(ctx, "m.json", []byte("{}"), "application/json"); !errors.Is(err, objstore.ErrPreconditionFailed) {
+		t.Fatalf("PutIfAbsent gzip 409 err=%v, want ErrPreconditionFailed", err)
+	}
+	if _, err := wrapped.(objstore.ConditionalStreamingPutBackend).PutReaderIfAbsent(ctx, "s.bin", bytes.NewReader([]byte("x")), 1, "application/octet-stream"); !errors.Is(err, objstore.ErrPreconditionFailed) {
+		t.Fatalf("PutReaderIfAbsent gzip 409 err=%v, want ErrPreconditionFailed", err)
+	}
+	snap := mb.Snapshot()
+	if snap.HTTPBytesOut != 0 {
+		t.Fatalf("gzip-decoded 409 body must not be billed as HTTPBytesOut, got %d", snap.HTTPBytesOut)
+	}
+	if snap.HTTPBodyBytesRead != uint64(2*len(xmlBody)) {
+		t.Fatalf("HTTPBodyBytesRead = %d, want %d", snap.HTTPBodyBytesRead, 2*len(xmlBody))
+	}
+	if snap.HTTPBytesOutIncomplete != 2 || !snap.EgressEstimateIncomplete {
+		t.Fatalf("expected incomplete=2/true, got %d/%v", snap.HTTPBytesOutIncomplete, snap.EgressEstimateIncomplete)
+	}
+}
+
+func TestHTTPAttemptRoundTripper_ConcurrentSnapshotCoherence(t *testing.T) {
+	// Finding 3 (#1858 / PRRT_kwDOWSOVKs7JogFK): related HTTP counters must be
+	// captured atomically under httpMu so billable counts never exceed attempts
+	// in Snapshot or Delta.
+	m := NewMeter(Meta{Provider: "custom"})
+	m.wireMetered = true
+	rt := &httpAttemptRoundTripper{
+		base: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Body:       http.NoBody,
+				Request:    req,
+			}, nil
+		}),
+		meter: m,
+	}
+
+	const (
+		writers = 8
+		readers = 4
+		iters   = 1000
+	)
+	stop := make(chan struct{})
+	var writerWG, readerWG sync.WaitGroup
+
+	check := func(label string, s Snapshot) {
+		if s.HTTPPutListBillable > s.HTTPPutListAttempts {
+			t.Errorf("%s incoherent put/list: billable=%d > attempts=%d", label, s.HTTPPutListBillable, s.HTTPPutListAttempts)
+		}
+		if s.HTTPGetHeadBillable > s.HTTPGetHeadAttempts {
+			t.Errorf("%s incoherent get/head: billable=%d > attempts=%d", label, s.HTTPGetHeadBillable, s.HTTPGetHeadAttempts)
+		}
+	}
+
+	baseline := m.Snapshot()
+	readerWG.Add(readers)
+	for range readers {
+		go func() {
+			defer readerWG.Done()
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+					cur := m.Snapshot()
+					check("snapshot", cur)
+				}
+			}
+		}()
+	}
+
+	writerWG.Add(writers)
+	for w := range writers {
+		go func(id int) {
+			defer writerWG.Done()
+			for i := range iters {
+				method := http.MethodGet
+				if (id+i)%2 == 0 {
+					method = http.MethodPut
+				}
+				req, err := http.NewRequest(method, "http://example.invalid/k", nil)
+				if err != nil {
+					t.Errorf("NewRequest: %v", err)
+					return
+				}
+				resp, err := rt.RoundTrip(req)
+				if err != nil {
+					t.Errorf("RoundTrip: %v", err)
+					return
+				}
+				_ = resp.Body.Close()
+			}
+		}(w)
+	}
+	writerWG.Wait()
+	close(stop)
+	readerWG.Wait()
+
+	final := m.Snapshot()
+	check("final", final)
+	if final.HTTPPutListAttempts+final.HTTPGetHeadAttempts != writers*iters {
+		t.Fatalf("total attempts = %d, want %d", final.HTTPPutListAttempts+final.HTTPGetHeadAttempts, writers*iters)
+	}
+	if final.HTTPPutListBillable != final.HTTPPutListAttempts || final.HTTPGetHeadBillable != final.HTTPGetHeadAttempts {
+		t.Fatalf("final billable mismatch: put/list=%d/%d get/head=%d/%d",
+			final.HTTPPutListBillable, final.HTTPPutListAttempts,
+			final.HTTPGetHeadBillable, final.HTTPGetHeadAttempts)
+	}
+	waveDelta := m.Delta(baseline)
+	check("wave_delta", waveDelta)
+	if waveDelta.HTTPPutListBillable != waveDelta.HTTPPutListAttempts || waveDelta.HTTPGetHeadBillable != waveDelta.HTTPGetHeadAttempts {
+		t.Fatalf("wave delta billable mismatch: put/list=%d/%d get/head=%d/%d",
+			waveDelta.HTTPPutListBillable, waveDelta.HTTPPutListAttempts,
+			waveDelta.HTTPGetHeadBillable, waveDelta.HTTPGetHeadAttempts)
+	}
+	idleDelta := m.Delta(final)
+	if idleDelta.HTTPPutListAttempts != 0 || idleDelta.HTTPPutListBillable != 0 ||
+		idleDelta.HTTPGetHeadAttempts != 0 || idleDelta.HTTPGetHeadBillable != 0 {
+		t.Fatalf("expected zero idle delta after completed requests, got %+v", idleDelta)
+	}
+}
+
+type seekTrackingReader struct {
+	r     *bytes.Reader
+	seeks atomic.Int64
+}
+
+func (s *seekTrackingReader) Read(p []byte) (int, error) {
+	return s.r.Read(p)
+}
+
+func (s *seekTrackingReader) Seek(offset int64, whence int) (int64, error) {
+	s.seeks.Add(1)
+	return s.r.Seek(offset, whence)
+}
+
+func TestPutReader_ZeroLengthAndCanceledDoNotSeek(t *testing.T) {
+	srv := newMockS3Server(t)
+	defer srv.Close()
+
+	httpWrapped, _ := WrapBackend(objstore.NewHTTPBackend(srv.URL, srv.Client(), nil), Meta{Provider: "s3"})
+	fsBackend, err := objstore.NewFSBackend(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewFSBackend: %v", err)
+	}
+	fsWrapped, _ := WrapBackend(fsBackend, Meta{Provider: "fs"})
+
+	cancelledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	for _, b := range []struct {
+		name string
+		be   objstore.Backend
+	}{
+		{name: "http", be: httpWrapped},
+		{name: "fs", be: fsWrapped},
+	} {
+		t.Run(b.name+"_zero_length", func(t *testing.T) {
+			r1 := &seekTrackingReader{r: bytes.NewReader(nil)}
+			if _, err := b.be.(objstore.StreamingPutBackend).PutReader(context.Background(), "zero-1", r1, 0, "application/octet-stream"); err != nil {
+				t.Fatalf("PutReader(size=0): %v", err)
+			}
+			if got := r1.seeks.Load(); got != 0 {
+				t.Fatalf("PutReader(size=0) called Seek %d times, want 0", got)
+			}
+
+			r2 := &seekTrackingReader{r: bytes.NewReader(nil)}
+			if _, err := b.be.(objstore.ConditionalStreamingPutBackend).PutReaderIfAbsent(context.Background(), "zero-2", r2, 0, "application/octet-stream"); err != nil {
+				t.Fatalf("PutReaderIfAbsent(size=0): %v", err)
+			}
+			if got := r2.seeks.Load(); got != 0 {
+				t.Fatalf("PutReaderIfAbsent(size=0) called Seek %d times, want 0", got)
+			}
+		})
+
+		t.Run(b.name+"_precanceled", func(t *testing.T) {
+			payload := []byte("should-not-seek")
+			r1 := &seekTrackingReader{r: bytes.NewReader(payload)}
+			if _, err := b.be.(objstore.StreamingPutBackend).PutReader(cancelledCtx, "cancel-1", r1, int64(len(payload)), "application/octet-stream"); err == nil {
+				t.Fatal("expected error for pre-canceled PutReader")
+			}
+			r2 := &seekTrackingReader{r: bytes.NewReader(payload)}
+			if _, err := b.be.(objstore.ConditionalStreamingPutBackend).PutReaderIfAbsent(cancelledCtx, "cancel-2", r2, int64(len(payload)), "application/octet-stream"); err == nil {
+				t.Fatal("expected error for pre-canceled PutReaderIfAbsent")
+			}
+			if b.name == "fs" {
+				if got := r1.seeks.Load(); got != 0 {
+					t.Fatalf("pre-canceled FS PutReader called Seek %d times, want 0", got)
+				}
+				if got := r2.seeks.Load(); got != 0 {
+					t.Fatalf("pre-canceled FS PutReaderIfAbsent called Seek %d times, want 0", got)
+				}
+				return
+			}
+			// HTTPBackend.putReader currently seeks before checking ctx.Err();
+			// verify meter introduces ZERO additional Seek calls relative to the
+			// unwrapped backend.
+			unwrapped := objstore.NewHTTPBackend(srv.URL, srv.Client(), nil)
+			u1 := &seekTrackingReader{r: bytes.NewReader(payload)}
+			_, _ = unwrapped.PutReader(cancelledCtx, "cancel-u1", u1, int64(len(payload)), "application/octet-stream")
+			if got, want := r1.seeks.Load(), u1.seeks.Load(); got != want {
+				t.Fatalf("pre-canceled HTTP PutReader seeks = %d, want unwrapped count %d", got, want)
+			}
+			u2 := &seekTrackingReader{r: bytes.NewReader(payload)}
+			_, _ = unwrapped.PutReaderIfAbsent(cancelledCtx, "cancel-u2", u2, int64(len(payload)), "application/octet-stream")
+			if got, want := r2.seeks.Load(), u2.seeks.Load(); got != want {
+				t.Fatalf("pre-canceled HTTP PutReaderIfAbsent seeks = %d, want unwrapped count %d", got, want)
+			}
+		})
+	}
+}
+
+func TestIsThrottleError_IgnoresFSPathErrorPath(t *testing.T) {
+	pathErr := fmt.Errorf("objstore: mkdir: %w", &os.PathError{
+		Op:   "mkdir",
+		Path: "/var/data/slowdown-service-unavailable/429",
+		Err:  errors.New("permission denied"),
+	})
+	linkErr := fmt.Errorf("objstore: link: %w", &os.LinkError{
+		Op:  "link",
+		Old: "/tmp/throttled/old",
+		New: "/tmp/too many requests/new",
+		Err: errors.New("cross-device link"),
+	})
+
+	stub := &minimalStubBackend{err: pathErr}
+	wrapped, mb := WrapBackend(stub, Meta{Provider: "fs"})
+	if err := wrapped.Put(context.Background(), "k1", []byte("v"), "application/octet-stream"); err == nil {
+		t.Fatal("expected PathError")
+	}
+	stub.err = linkErr
+	if err := wrapped.Put(context.Background(), "k2", []byte("v"), "application/octet-stream"); err == nil {
+		t.Fatal("expected LinkError")
+	}
+
+	snap := mb.Snapshot()
+	if snap.TotalErrors != 2 {
+		t.Fatalf("TotalErrors = %d, want 2", snap.TotalErrors)
+	}
+	if snap.TotalThrottled != 0 {
+		t.Fatalf("TotalThrottled = %d, want 0 (FS path text must not trigger throttle classification)", snap.TotalThrottled)
+	}
+}
+
+func TestStageIncrementalSnapshot_MeteredFailoverUsesPrimaryOnly(t *testing.T) {
+	ctx := context.Background()
+	dbDir := filepath.Join(t.TempDir(), "db")
+	opts := treedb.OptionsForEmbedded(treedb.ProfileCommandWALDurable, dbDir)
+	opts.ValueLog.PointerThreshold = 64
+	d, err := treedb.Open(opts)
+	if err != nil {
+		t.Fatalf("treedb.Open: %v", err)
+	}
+	defer func() { _ = d.Close() }()
+
+	if err := d.SetSync([]byte("k1"), bytes.Repeat([]byte("primary-only-"), 128)); err != nil {
+		t.Fatalf("SetSync: %v", err)
+	}
+
+	primary := objstore.NewMemoryBackend()
+	fallback := objstore.NewMemoryBackend()
+	const prefix = "tenant/p1"
+
+	// Publish initial snapshot to primary, copy all objects to fallback, then
+	// delete one segment from primary so it exists ONLY on fallback.
+	prev, err := objstore.PublishSnapshot(ctx, d, dbDir, primary, prefix, objstore.PublishOptions{SnapshotID: "snap-1"})
+	if err != nil {
+		t.Fatalf("PublishSnapshot: %v", err)
+	}
+	if len(prev.RemoteSegments) == 0 {
+		t.Fatal("expected at least one remote segment")
+	}
+	seg := prev.RemoteSegments[0]
+	segKey := prefix + "/" + seg.ObjectKey
+	segBytes, err := primary.Get(ctx, segKey)
+	if err != nil {
+		t.Fatalf("primary.Get(%q): %v", segKey, err)
+	}
+	if err := fallback.Put(ctx, segKey, segBytes, "application/octet-stream"); err != nil {
+		t.Fatalf("fallback.Put(%q): %v", segKey, err)
+	}
+	if err := primary.Delete(ctx, segKey); err != nil {
+		t.Fatalf("primary.Delete(%q): %v", segKey, err)
+	}
+
+	fb, err := objstore.NewFailoverBackend(primary, fallback, objstore.FailoverOptions{
+		FallbackOnNotFound: true,
+	})
+	if err != nil {
+		t.Fatalf("NewFailoverBackend: %v", err)
+	}
+	wrapped, _ := WrapBackend(fb, Meta{Provider: "memory", Prefix: prefix})
+
+	if _, err := objstore.StageIncrementalSnapshot(ctx, d, dbDir, wrapped, prefix, prev, objstore.PublishOptions{
+		SnapshotID:         "snap-2",
+		VerifyPriorObjects: true,
+	}); err != nil {
+		t.Fatalf("StageIncrementalSnapshot: %v", err)
+	}
+	if _, err := primary.Stat(ctx, segKey); err != nil {
+		t.Fatalf("expected segment %q uploaded to primary instead of reusing fallback copy: %v", segKey, err)
+	}
+
+	// Non-failover metered wrapper must keep recording operations during staging.
+	meteredPrimary, mb := WrapBackend(primary, Meta{Provider: "memory", Prefix: prefix})
+	if _, err := objstore.StageIncrementalSnapshot(ctx, d, dbDir, meteredPrimary, prefix, prev, objstore.PublishOptions{
+		SnapshotID:         "snap-3",
+		VerifyPriorObjects: true,
+	}); err != nil {
+		t.Fatalf("StageIncrementalSnapshot(metered primary): %v", err)
+	}
+	if got := mb.Snapshot().TotalCalls; got == 0 {
+		t.Fatal("expected metered non-failover backend to record calls during StageIncrementalSnapshot")
+	}
+}
+
+// opaqueUnwrapWrapper implements Unwrap() objstore.Backend (like a key-scoping
+// wrapper) WITHOUT opting into UnwrapTransparentBackend().
+type opaqueUnwrapWrapper struct {
+	inner     objstore.Backend
+	statCalls atomic.Int64
+	getCalls  atomic.Int64
+	putCalls  atomic.Int64
+}
+
+func (w *opaqueUnwrapWrapper) Unwrap() objstore.Backend { return w.inner }
+
+func (w *opaqueUnwrapWrapper) Put(ctx context.Context, key string, data []byte, ct string) error {
+	w.putCalls.Add(1)
+	return w.inner.Put(ctx, key, data, ct)
+}
+
+func (w *opaqueUnwrapWrapper) Get(ctx context.Context, key string) ([]byte, error) {
+	w.getCalls.Add(1)
+	return w.inner.Get(ctx, key)
+}
+
+func (w *opaqueUnwrapWrapper) GetRange(ctx context.Context, key string, off, n int64) ([]byte, error) {
+	return w.inner.GetRange(ctx, key, off, n)
+}
+
+func (w *opaqueUnwrapWrapper) Stat(ctx context.Context, key string) (objstore.ObjectMeta, error) {
+	w.statCalls.Add(1)
+	return w.inner.Stat(ctx, key)
+}
+
+func TestStageIncrementalSnapshot_OpaqueUnwrapWrapperNotBypassed(t *testing.T) {
+	ctx := context.Background()
+	dbDir := filepath.Join(t.TempDir(), "db")
+	opts := treedb.OptionsForEmbedded(treedb.ProfileCommandWALDurable, dbDir)
+	opts.ValueLog.PointerThreshold = 64
+	d, err := treedb.Open(opts)
+	if err != nil {
+		t.Fatalf("treedb.Open: %v", err)
+	}
+	defer func() { _ = d.Close() }()
+	if err := d.SetSync([]byte("k1"), bytes.Repeat([]byte("opaque-unwrap-"), 128)); err != nil {
+		t.Fatalf("SetSync: %v", err)
+	}
+
+	primary := objstore.NewMemoryBackend()
+	fallback := objstore.NewMemoryBackend()
+	const prefix = "tenant/opaque"
+	prev, err := objstore.PublishSnapshot(ctx, d, dbDir, primary, prefix, objstore.PublishOptions{SnapshotID: "snap-1"})
+	if err != nil {
+		t.Fatalf("PublishSnapshot: %v", err)
+	}
+	fb, err := objstore.NewFailoverBackend(primary, fallback, objstore.FailoverOptions{FallbackOnNotFound: true})
+	if err != nil {
+		t.Fatalf("NewFailoverBackend: %v", err)
+	}
+	opaque := &opaqueUnwrapWrapper{inner: fb}
+	if _, err := objstore.StageIncrementalSnapshot(ctx, d, dbDir, opaque, prefix, prev, objstore.PublishOptions{
+		SnapshotID:         "snap-2",
+		VerifyPriorObjects: true,
+	}); err != nil {
+		t.Fatalf("StageIncrementalSnapshot: %v", err)
+	}
+	if opaque.putCalls.Load() == 0 && opaque.getCalls.Load() == 0 && opaque.statCalls.Load() == 0 {
+		t.Fatal("expected opaque wrapper implementing only Unwrap() (not UnwrapTransparentBackend()) NOT to be bypassed")
+	}
+}
+
+// keyScopedEmbeddedMeter simulates an outer key-scoping wrapper that embeds
+// *MeteredBackend. It must NOT inherit UnwrapTransparentBackend() and bypass
+// into the wrapped failover primary.
+type keyScopedEmbeddedMeter struct {
+	*MeteredBackend
+	prefix   string
+	getCalls atomic.Int64
+	putCalls atomic.Int64
+	stCalls  atomic.Int64
+}
+
+func (w *keyScopedEmbeddedMeter) Put(ctx context.Context, key string, data []byte, ct string) error {
+	w.putCalls.Add(1)
+	return w.MeteredBackend.Put(ctx, w.prefix+key, data, ct)
+}
+func (w *keyScopedEmbeddedMeter) Get(ctx context.Context, key string) ([]byte, error) {
+	w.getCalls.Add(1)
+	return w.MeteredBackend.Get(ctx, w.prefix+key)
+}
+func (w *keyScopedEmbeddedMeter) GetRange(ctx context.Context, key string, off, n int64) ([]byte, error) {
+	return w.MeteredBackend.GetRange(ctx, w.prefix+key, off, n)
+}
+func (w *keyScopedEmbeddedMeter) Stat(ctx context.Context, key string) (objstore.ObjectMeta, error) {
+	w.stCalls.Add(1)
+	return w.MeteredBackend.Stat(ctx, w.prefix+key)
+}
+
+func TestEmbeddedMeteredBackend_NotBypassedByAuthoritativeUnwrap(t *testing.T) {
+	ctx := context.Background()
+	primary := objstore.NewMemoryBackend()
+	fallback := objstore.NewMemoryBackend()
+	fb, err := objstore.NewFailoverBackend(primary, fallback, objstore.FailoverOptions{FallbackOnNotFound: true})
+	if err != nil {
+		t.Fatalf("NewFailoverBackend: %v", err)
+	}
+	_, mb := WrapBackend(fb, Meta{Provider: "custom"})
+	if _, ok := any(mb).(interface{ UnwrapTransparentBackend() objstore.Backend }); ok {
+		t.Fatal("*MeteredBackend must not implement UnwrapTransparentBackend")
+	}
+	scoped := &keyScopedEmbeddedMeter{MeteredBackend: mb, prefix: "tenant-a/"}
+	if _, ok := any(scoped).(interface{ UnwrapTransparentBackend() objstore.Backend }); ok {
+		t.Fatal("wrapper embedding *MeteredBackend must not inherit UnwrapTransparentBackend")
+	}
+
+	// Stage a snapshot through scoped; verify outer key-scoping wrapper was
+	// used rather than bypassing to raw primary.
+	dbDir := filepath.Join(t.TempDir(), "db")
+	opts := treedb.OptionsForEmbedded(treedb.ProfileCommandWALDurable, dbDir)
+	opts.ValueLog.PointerThreshold = 64
+	d, err := treedb.Open(opts)
+	if err != nil {
+		t.Fatalf("treedb.Open: %v", err)
+	}
+	defer func() { _ = d.Close() }()
+	if err := d.SetSync([]byte("k1"), bytes.Repeat([]byte("scoped-embed-"), 128)); err != nil {
+		t.Fatalf("SetSync: %v", err)
+	}
+	if _, err := objstore.StageIncrementalSnapshot(ctx, d, dbDir, scoped, "snap", nil, objstore.PublishOptions{SnapshotID: "snap-1"}); err != nil {
+		t.Fatalf("StageIncrementalSnapshot: %v", err)
+	}
+	if scoped.putCalls.Load() == 0 && scoped.stCalls.Load() == 0 {
+		t.Fatal("expected key-scoping wrapper embedding *MeteredBackend NOT to be bypassed")
+	}
+}
+
+type failingRoundTripper struct {
+	err error
+}
+
+func (f failingRoundTripper) RoundTrip(*http.Request) (*http.Response, error) {
+	return nil, f.err
+}
+
+func TestPutReader_PrehashDoesNotCountOnTransportError(t *testing.T) {
+	transportErr := errors.New("dial tcp: connection refused")
+	wrapped, mb, err := NewProviderMeteredBackend(ProviderOptions{
+		Provider:        "custom",
+		Bucket:          "b",
+		Region:          "us-west-2",
+		EndpointURL:     "http://127.0.0.1:9",
+		AccessKeyID:     "AKIA",
+		SecretAccessKey: "SECRET",
+		UsePathStyle:    true,
+		HTTPClient:      &http.Client{Transport: failingRoundTripper{err: transportErr}},
+	})
+	if err != nil {
+		t.Fatalf("NewProviderMeteredBackend: %v", err)
+	}
+
+	payload := bytes.Repeat([]byte("prehash-"), 256) // 2 KiB (<= 16 MiB SigV4 pre-hash limit)
+	r1 := bytes.NewReader(payload)
+	if _, err := wrapped.(objstore.StreamingPutBackend).PutReader(context.Background(), "k1", r1, int64(len(payload)), "application/octet-stream"); err == nil {
+		t.Fatal("expected transport error from PutReader")
+	}
+	r2 := bytes.NewReader(payload)
+	if _, err := wrapped.(objstore.ConditionalStreamingPutBackend).PutReaderIfAbsent(context.Background(), "k2", r2, int64(len(payload)), "application/octet-stream"); err == nil {
+		t.Fatal("expected transport error from PutReaderIfAbsent")
+	}
+
+	snap := mb.Snapshot()
+	if st := snap.Ops[OpPutReader]; st.Calls != 1 || st.Errors != 1 || st.BytesIn != 0 {
+		t.Fatalf("PutReader stats = %+v, want calls=1 errors=1 bytesIn=0", st)
+	}
+	if st := snap.Ops[OpPutReaderIfAbsent]; st.Calls != 1 || st.Errors != 1 || st.BytesIn != 0 {
+		t.Fatalf("PutReaderIfAbsent stats = %+v, want calls=1 errors=1 bytesIn=0", st)
+	}
+	if snap.TotalBytesUp != 0 {
+		t.Fatalf("TotalBytesUp = %d, want 0 when transport fails before upload", snap.TotalBytesUp)
+	}
+}
+
+func TestNewProviderMeteredBackend_RangeRetry404To206WireAttempts(t *testing.T) {
+	payload := []byte("0123456789abcdef")
+	var attempts atomic.Int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := attempts.Add(1)
+		if r.Method == http.MethodGet && r.Header.Get("Range") != "" {
+			if n == 1 {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			w.Header().Set("ETag", `"etag-1"`)
+			w.Header().Set("Content-Range", fmt.Sprintf("bytes 0-5/%d", len(payload)))
+			w.WriteHeader(http.StatusPartialContent)
+			_, _ = w.Write(payload[:6])
+			return
+		}
+		w.WriteHeader(http.StatusBadRequest)
+	}))
+	defer srv.Close()
+
+	wrapped, mb, err := NewProviderMeteredBackend(ProviderOptions{
+		Provider:        "custom",
+		Bucket:          "b",
+		Region:          "us-west-2",
+		EndpointURL:     srv.URL,
+		AccessKeyID:     "AKIA",
+		SecretAccessKey: "SECRET",
+		UsePathStyle:    true,
+		HTTPClient:      srv.Client(),
+	})
+	if err != nil {
+		t.Fatalf("NewProviderMeteredBackend: %v", err)
+	}
+	got, err := wrapped.GetRange(context.Background(), "obj.bin", 0, 6)
+	if err != nil || string(got) != "012345" {
+		t.Fatalf("GetRange = (%q, %v), want (%q, nil)", got, err, "012345")
+	}
+
+	snap := mb.Snapshot()
+	if st := snap.Ops[OpGetRange]; st.Calls != 1 || st.Errors != 0 || st.BytesOut != 6 {
+		t.Fatalf("OpGetRange = %+v, want calls=1 errors=0 bytesOut=6", st)
+	}
+	if snap.HTTPGetHeadAttempts != 2 || snap.HTTPGetHeadBillable != 2 {
+		t.Fatalf("HTTPGetHeadAttempts/Billable = %d/%d, want 2/2 (404 then 206)", snap.HTTPGetHeadAttempts, snap.HTTPGetHeadBillable)
+	}
+	wantGetCost := (2.0 / 1000.0) * S3StandardGetHeadUSDPer1000
+	cost := EstimateCostUSD(snap, 0)
+	if math.Abs(cost.GetHeadRequestsUSD-wantGetCost) > 1e-12 {
+		t.Fatalf("GetHeadRequestsUSD = %.12f, want %.12f (2 wire GET attempts)", cost.GetHeadRequestsUSD, wantGetCost)
+	}
+
+	// Delta must subtract HTTP attempt and billable counters accurately and preserve WireMetered.
+	delta := mb.Delta(snap)
+	if !delta.WireMetered || delta.HTTPGetHeadAttempts != 0 || delta.HTTPPutListAttempts != 0 || delta.HTTPGetHeadBillable != 0 || delta.HTTPPutListBillable != 0 || delta.HTTPThrottledAttempts != 0 || delta.HTTPTransportErrors != 0 {
+		t.Fatalf("expected WireMetered=true and zero delta HTTP counters, got %+v", delta)
+	}
+}
+
+func TestNewProviderMeteredBackend_WireBillingEdgeCases(t *testing.T) {
+	t.Run("503_to_206_excludes_5xx_from_billable_count", func(t *testing.T) {
+		payload := []byte("0123456789abcdef")
+		var attempts atomic.Int64
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if attempts.Add(1) == 1 {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+			w.Header().Set("ETag", `"etag-1"`)
+			w.Header().Set("Content-Range", fmt.Sprintf("bytes 0-5/%d", len(payload)))
+			w.WriteHeader(http.StatusPartialContent)
+			_, _ = w.Write(payload[:6])
+		}))
+		defer srv.Close()
+
+		wrapped, mb, err := NewProviderMeteredBackend(ProviderOptions{
+			Provider:        "custom",
+			Bucket:          "b",
+			Region:          "us-west-2",
+			EndpointURL:     srv.URL,
+			AccessKeyID:     "AKIA",
+			SecretAccessKey: "SECRET",
+			UsePathStyle:    true,
+			HTTPClient:      srv.Client(),
+		})
+		if err != nil {
+			t.Fatalf("NewProviderMeteredBackend: %v", err)
+		}
+		got, err := wrapped.GetRange(context.Background(), "obj.bin", 0, 6)
+		if err != nil || string(got) != "012345" {
+			t.Fatalf("GetRange = (%q, %v), want (%q, nil)", got, err, "012345")
+		}
+		snap := mb.Snapshot()
+		if !snap.WireMetered {
+			t.Fatal("expected WireMetered=true")
+		}
+		if st := snap.Ops[OpGetRange]; st.Calls != 1 || st.Errors != 0 {
+			t.Fatalf("OpGetRange = %+v, want calls=1 errors=0", st)
+		}
+		if snap.HTTPThrottledAttempts != 1 || snap.HTTPGetHeadAttempts != 2 || snap.HTTPGetHeadBillable != 1 || snap.HTTPTransportErrors != 0 {
+			t.Fatalf("wire counters = throttled:%d attempts:%d billable:%d transportErr:%d, want 1/2/1/0",
+				snap.HTTPThrottledAttempts, snap.HTTPGetHeadAttempts, snap.HTTPGetHeadBillable, snap.HTTPTransportErrors)
+		}
+		wantGetCost := (1.0 / 1000.0) * S3StandardGetHeadUSDPer1000
+		cost := EstimateCostUSD(snap, 0)
+		if math.Abs(cost.GetHeadRequestsUSD-wantGetCost) > 1e-12 {
+			t.Fatalf("GetHeadRequestsUSD = %.12f, want %.12f (1 billable GET; 503 excluded)", cost.GetHeadRequestsUSD, wantGetCost)
+		}
+	})
+
+	t.Run("local_rejected_zero_length_range_bills_zero", func(t *testing.T) {
+		wrapped, mb, err := NewProviderMeteredBackend(ProviderOptions{
+			Provider:        "custom",
+			Bucket:          "b",
+			Region:          "us-west-2",
+			EndpointURL:     "http://127.0.0.1:9",
+			AccessKeyID:     "AKIA",
+			SecretAccessKey: "SECRET",
+			UsePathStyle:    true,
+		})
+		if err != nil {
+			t.Fatalf("NewProviderMeteredBackend: %v", err)
+		}
+		if _, err := wrapped.GetRange(context.Background(), "obj.bin", 0, 0); err == nil {
+			t.Fatal("expected error for zero-length GetRange")
+		}
+		snap := mb.Snapshot()
+		if !snap.WireMetered || snap.HTTPGetHeadAttempts != 0 || snap.HTTPPutListAttempts != 0 {
+			t.Fatalf("unexpected wire counters: %+v", snap)
+		}
+		if cost := EstimateCostUSD(snap, 0); cost.TotalEstimatedUSD != 0 {
+			t.Fatalf("TotalEstimatedUSD = %.12f, want 0 for locally rejected call", cost.TotalEstimatedUSD)
+		}
+	})
+
+	t.Run("responseless_transport_error_not_billed", func(t *testing.T) {
+		wrapped, mb, err := NewProviderMeteredBackend(ProviderOptions{
+			Provider:        "custom",
+			Bucket:          "b",
+			Region:          "us-west-2",
+			EndpointURL:     "http://127.0.0.1:9",
+			AccessKeyID:     "AKIA",
+			SecretAccessKey: "SECRET",
+			UsePathStyle:    true,
+			HTTPClient:      &http.Client{Transport: failingRoundTripper{err: errors.New("dns lookup failed")}},
+		})
+		if err != nil {
+			t.Fatalf("NewProviderMeteredBackend: %v", err)
+		}
+		if _, err := wrapped.GetRange(context.Background(), "obj.bin", 0, 6); err == nil {
+			t.Fatal("expected transport error")
+		}
+		snap := mb.Snapshot()
+		if snap.HTTPTransportErrors != 1 || snap.HTTPGetHeadAttempts != 1 || snap.HTTPGetHeadBillable != 0 || snap.HTTPPutListAttempts != 0 || snap.HTTPPutListBillable != 0 {
+			t.Fatalf("wire counters = transportErr:%d getAttempts:%d getBillable:%d putAttempts:%d putBillable:%d, want 1/1/0/0/0",
+				snap.HTTPTransportErrors, snap.HTTPGetHeadAttempts, snap.HTTPGetHeadBillable, snap.HTTPPutListAttempts, snap.HTTPPutListBillable)
+		}
+		if cost := EstimateCostUSD(snap, 0); cost.TotalEstimatedUSD != 0 {
+			t.Fatalf("TotalEstimatedUSD = %.12f, want 0 for response-less transport error", cost.TotalEstimatedUSD)
+		}
+	})
+
+	t.Run("list_xml_egress_billed_from_http_bytes_out", func(t *testing.T) {
+		xmlBody := `<?xml version="1.0" encoding="UTF-8"?><ListBucketResult><IsTruncated>false</IsTruncated><Contents><Key>a.bin</Key><Size>12</Size><ETag>"e1"</ETag></Contents></ListBucketResult>`
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/xml")
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, xmlBody)
+		}))
+		defer srv.Close()
+
+		wrapped, mb, err := NewProviderMeteredBackend(ProviderOptions{
+			Provider:        "custom",
+			Bucket:          "b",
+			Region:          "us-west-2",
+			EndpointURL:     srv.URL,
+			AccessKeyID:     "AKIA",
+			SecretAccessKey: "SECRET",
+			UsePathStyle:    true,
+			HTTPClient:      srv.Client(),
+		})
+		if err != nil {
+			t.Fatalf("NewProviderMeteredBackend: %v", err)
+		}
+		if _, err := wrapped.(objstore.ListBackend).List(context.Background(), "", "", 10); err != nil {
+			t.Fatalf("List: %v", err)
+		}
+		snap := mb.Snapshot()
+		if st := snap.Ops[OpList]; st.Calls != 1 || st.BytesOut != 0 {
+			t.Fatalf("OpList = %+v, want calls=1 bytesOut=0", st)
+		}
+		if snap.HTTPBytesOut != uint64(len(xmlBody)) {
+			t.Fatalf("HTTPBytesOut = %d, want %d", snap.HTTPBytesOut, len(xmlBody))
+		}
+		if snap.HTTPPutListAttempts != 1 || snap.HTTPGetHeadAttempts != 0 {
+			t.Fatalf("wire attempts = putList:%d getHead:%d, want 1/0", snap.HTTPPutListAttempts, snap.HTTPGetHeadAttempts)
+		}
+		wantEgress := (float64(len(xmlBody)) / bytesPerGiB) * S3StandardEgressUSDPerGiB
+		cost := EstimateCostUSD(snap, 0)
+		if math.Abs(cost.EgressUSD-wantEgress) > 1e-18 || cost.EgressUSD <= 0 {
+			t.Fatalf("EgressUSD = %.18f, want %.18f (> 0)", cost.EgressUSD, wantEgress)
+		}
+		if delta := mb.Delta(snap); delta.HTTPBytesOut != 0 {
+			t.Fatalf("expected zero delta HTTPBytesOut, got %d", delta.HTTPBytesOut)
+		}
+		if snap.HTTPBodyBytesRead != uint64(len(xmlBody)) || snap.HTTPBytesOutIncomplete != 0 || snap.EgressEstimateIncomplete {
+			t.Fatalf("identity List response expected complete egress: bodyRead=%d incomplete=%d flag=%v",
+				snap.HTTPBodyBytesRead, snap.HTTPBytesOutIncomplete, snap.EgressEstimateIncomplete)
+		}
+	})
+
+	t.Run("gzip_encoded_response_not_billed_and_marks_incomplete", func(t *testing.T) {
+		decompressed := bytes.Repeat([]byte("decompressed-payload-"), 100)
+		rt := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode:   http.StatusOK,
+				Header:       http.Header{"ETag": []string{`"gz-etag"`}, "Content-Encoding": []string{"gzip"}},
+				Uncompressed: true,
+				Body:         io.NopCloser(bytes.NewReader(decompressed)),
+				Request:      req,
+			}, nil
+		})
+		wrapped, mb, err := NewProviderMeteredBackend(ProviderOptions{
+			Provider:        "custom",
+			Bucket:          "b",
+			Region:          "us-west-2",
+			EndpointURL:     "http://example.invalid",
+			AccessKeyID:     "AKIA",
+			SecretAccessKey: "SECRET",
+			UsePathStyle:    true,
+			HTTPClient:      &http.Client{Transport: rt},
+		})
+		if err != nil {
+			t.Fatalf("NewProviderMeteredBackend: %v", err)
+		}
+		got, err := wrapped.Get(context.Background(), "gz.bin")
+		if err != nil || !bytes.Equal(got, decompressed) {
+			t.Fatalf("Get: len=%d err=%v", len(got), err)
+		}
+		snap := mb.Snapshot()
+		if snap.HTTPBytesOut != 0 {
+			t.Fatalf("gzip-decoded bytes must NOT be billed as HTTPBytesOut, got %d", snap.HTTPBytesOut)
+		}
+		if snap.HTTPBodyBytesRead != uint64(len(decompressed)) {
+			t.Fatalf("HTTPBodyBytesRead = %d, want %d", snap.HTTPBodyBytesRead, len(decompressed))
+		}
+		if snap.HTTPBytesOutIncomplete != 1 || !snap.EgressEstimateIncomplete {
+			t.Fatalf("expected incomplete egress=1/true, got %d/%v", snap.HTTPBytesOutIncomplete, snap.EgressEstimateIncomplete)
+		}
+		if cost := EstimateCostUSD(snap, 0); cost.EgressUSD != 0 {
+			t.Fatalf("expected EgressUSD=0 for encoded body, got %v", cost.EgressUSD)
+		}
+	})
+
+	t.Run("early_closed_unread_response_marks_incomplete_without_draining", func(t *testing.T) {
+		var reads atomic.Int64
+		var seenAcceptEnc string
+		rt := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			seenAcceptEnc = req.Header.Get("Accept-Encoding")
+			return &http.Response{
+				StatusCode:    http.StatusOK,
+				ContentLength: 1 << 20,
+				Header:        http.Header{"ETag": []string{`"e200"`}},
+				Body: &readSpyClose{
+					onRead: func() { reads.Add(1) },
+					body:   bytes.NewReader(bytes.Repeat([]byte("X"), 1<<20)),
+				},
+				Request: req,
+			}, nil
+		})
+		wrapped, mb, err := NewProviderMeteredBackend(ProviderOptions{
+			Provider:        "custom",
+			Bucket:          "b",
+			Region:          "us-west-2",
+			EndpointURL:     "http://example.invalid",
+			AccessKeyID:     "AKIA",
+			SecretAccessKey: "SECRET",
+			UsePathStyle:    true,
+			HTTPClient:      &http.Client{Transport: rt},
+		})
+		if err != nil {
+			t.Fatalf("NewProviderMeteredBackend: %v", err)
+		}
+		// GetRange receives HTTP 200 ignoring Range and closes without draining.
+		if _, err := wrapped.GetRange(context.Background(), "seg.bin", 0, 16); err == nil {
+			t.Fatal("expected GetRange error on HTTP 200")
+		}
+		if seenAcceptEnc != "identity" {
+			t.Fatalf("expected Accept-Encoding: identity on outbound request, got %q", seenAcceptEnc)
+		}
+		if reads.Load() != 0 {
+			t.Fatalf("early-closed response must not be drained, reads=%d", reads.Load())
+		}
+		snap := mb.Snapshot()
+		if snap.HTTPBytesOut != 0 || snap.HTTPBytesOutIncomplete != 1 || !snap.EgressEstimateIncomplete {
+			t.Fatalf("expected HTTPBytesOut=0 incomplete=1/true, got out=%d inc=%d flag=%v",
+				snap.HTTPBytesOut, snap.HTTPBytesOutIncomplete, snap.EgressEstimateIncomplete)
+		}
+	})
+
+	t.Run("intact_gzip_body_counts_compressed_wire_bytes", func(t *testing.T) {
+		gzBytes := []byte("\x1f\x8b\x08\x00\x00\x00\x00\x00\x00\xffcompressed-wire-bytes")
+		rt := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode:    http.StatusOK,
+				ContentLength: int64(len(gzBytes)),
+				Header:        http.Header{"ETag": []string{`"gz-raw"`}, "Content-Encoding": []string{"gzip"}},
+				Uncompressed:  false,
+				Body:          io.NopCloser(bytes.NewReader(gzBytes)),
+				Request:       req,
+			}, nil
+		})
+		wrapped, mb, err := NewProviderMeteredBackend(ProviderOptions{
+			Provider:        "custom",
+			Bucket:          "b",
+			Region:          "us-west-2",
+			EndpointURL:     "http://example.invalid",
+			AccessKeyID:     "AKIA",
+			SecretAccessKey: "SECRET",
+			UsePathStyle:    true,
+			HTTPClient:      &http.Client{Transport: rt},
+		})
+		if err != nil {
+			t.Fatalf("NewProviderMeteredBackend: %v", err)
+		}
+		got, err := wrapped.Get(context.Background(), "raw.gz")
+		if err != nil || !bytes.Equal(got, gzBytes) {
+			t.Fatalf("Get: len=%d err=%v", len(got), err)
+		}
+		snap := mb.Snapshot()
+		if snap.HTTPBytesOut != uint64(len(gzBytes)) || snap.HTTPBodyBytesRead != uint64(len(gzBytes)) {
+			t.Fatalf("expected intact gzip bytes counted: out=%d body=%d want=%d",
+				snap.HTTPBytesOut, snap.HTTPBodyBytesRead, len(gzBytes))
+		}
+		if snap.HTTPUnmeteredBodyBytesRead != 0 || snap.HTTPBytesOutIncomplete != 0 || snap.EgressEstimateIncomplete {
+			t.Fatalf("expected complete egress for intact gzip body: unmetered=%d inc=%d flag=%v",
+				snap.HTTPUnmeteredBodyBytesRead, snap.HTTPBytesOutIncomplete, snap.EgressEstimateIncomplete)
+		}
+		wantEgress := (float64(len(gzBytes)) / bytesPerGiB) * S3StandardEgressUSDPerGiB
+		if cost := EstimateCostUSD(snap, 0); math.Abs(cost.EgressUSD-wantEgress) > 1e-18 || cost.EgressUSD <= 0 {
+			t.Fatalf("EgressUSD = %.18f, want %.18f", cost.EgressUSD, wantEgress)
+		}
+	})
+
+	t.Run("delta_incomplete_when_unmetered_body_read_spans_snapshots", func(t *testing.T) {
+		decompressed := bytes.Repeat([]byte("unmetered-span-"), 64)
+		m := NewMeter(Meta{Provider: "custom"})
+		m.wireMetered = true
+		rt := &httpAttemptRoundTripper{
+			base: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				return &http.Response{
+					StatusCode:   http.StatusOK,
+					Header:       http.Header{"Content-Encoding": []string{"gzip"}},
+					Uncompressed: true,
+					Body:         io.NopCloser(bytes.NewReader(decompressed)),
+					Request:      req,
+				}, nil
+			}),
+			meter: m,
+		}
+		req, err := http.NewRequest(http.MethodGet, "http://example.invalid/obj", nil)
+		if err != nil {
+			t.Fatalf("NewRequest: %v", err)
+		}
+		resp, err := rt.RoundTrip(req)
+		if err != nil {
+			t.Fatalf("RoundTrip: %v", err)
+		}
+		// Capture baseline AFTER RoundTrip marked HTTPBytesOutIncomplete=1,
+		// but BEFORE reading the decoded body.
+		baseline := m.Snapshot()
+		if _, err := io.ReadAll(resp.Body); err != nil {
+			t.Fatalf("ReadAll: %v", err)
+		}
+		_ = resp.Body.Close()
+
+		delta := m.Delta(baseline)
+		if delta.HTTPBytesOut != 0 || delta.HTTPBytesOutIncomplete != 0 {
+			t.Fatalf("expected delta out=0 inc=0, got out=%d inc=%d", delta.HTTPBytesOut, delta.HTTPBytesOutIncomplete)
+		}
+		if delta.HTTPUnmeteredBodyBytesRead != uint64(len(decompressed)) || delta.HTTPBodyBytesRead != uint64(len(decompressed)) {
+			t.Fatalf("expected unmetered/body=%d, got unmetered=%d body=%d",
+				len(decompressed), delta.HTTPUnmeteredBodyBytesRead, delta.HTTPBodyBytesRead)
+		}
+		if !delta.EgressEstimateIncomplete {
+			t.Fatal("expected Delta.EgressEstimateIncomplete=true when unmetered body bytes were read in the interval")
+		}
+	})
+
+	t.Run("body_read_error_records_transport_error_once", func(t *testing.T) {
+		bodyErr := errors.New("unexpected reset mid-body")
+		rt := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"ETag": []string{`"e1"`}},
+				Body:       &errReadCloser{prefix: []byte("abc"), err: bodyErr},
+				Request:    req,
+			}, nil
+		})
+		wrapped, mb, err := NewProviderMeteredBackend(ProviderOptions{
+			Provider:        "custom",
+			Bucket:          "b",
+			Region:          "us-west-2",
+			EndpointURL:     "http://example.invalid",
+			AccessKeyID:     "AKIA",
+			SecretAccessKey: "SECRET",
+			UsePathStyle:    true,
+			HTTPClient:      &http.Client{Transport: rt},
+		})
+		if err != nil {
+			t.Fatalf("NewProviderMeteredBackend: %v", err)
+		}
+		// (a) Truncated GET body read error.
+		if _, err := wrapped.Get(context.Background(), "a.bin"); err == nil {
+			t.Fatal("expected GET body read error")
+		}
+		snap := mb.Snapshot()
+		if snap.HTTPTransportErrors != 1 || snap.HTTPGetHeadAttempts != 1 || snap.HTTPBytesOut != 3 {
+			t.Fatalf("after GET body err: transportErr:%d getHead:%d bytesOut:%d, want 1/1/3",
+				snap.HTTPTransportErrors, snap.HTTPGetHeadAttempts, snap.HTTPBytesOut)
+		}
+
+		// (b) PUT/DELETE whose response body drain returns an error.
+		if err := wrapped.Put(context.Background(), "b.bin", []byte("hi"), "application/octet-stream"); err != nil {
+			// Put may succeed or surface the drain error depending on backend;
+			// either way the body read error must be recorded exactly once.
+			t.Logf("Put returned drain error: %v", err)
+		}
+		snap2 := mb.Snapshot()
+		if snap2.HTTPTransportErrors != 2 || snap2.HTTPPutListAttempts != 1 {
+			t.Fatalf("after PUT drain err: transportErr:%d putList:%d, want 2/1",
+				snap2.HTTPTransportErrors, snap2.HTTPPutListAttempts)
+		}
+		if err := wrapped.(objstore.DeleteBackend).Delete(context.Background(), "b.bin"); err != nil {
+			t.Logf("Delete returned drain error: %v", err)
+		}
+		snap3 := mb.Snapshot()
+		if snap3.HTTPTransportErrors != 3 {
+			t.Fatalf("after DELETE drain err: transportErr:%d, want 3", snap3.HTTPTransportErrors)
+		}
+	})
+
+	t.Run("r2_virtual_host_and_conflicting_flags", func(t *testing.T) {
+		if _, _, err := NewProviderMeteredBackend(ProviderOptions{
+			Provider:        "r2",
+			AccountID:       "acct123",
+			Bucket:          "mybucket",
+			AccessKeyID:     "AKIA",
+			SecretAccessKey: "SECRET",
+			UsePathStyle:    true,
+			UseVirtualHost:  true,
+		}); err == nil {
+			t.Fatal("expected error when both UsePathStyle and UseVirtualHost are true")
+		}
+
+		_, mbPath, err := NewProviderMeteredBackend(ProviderOptions{
+			Provider:        "r2",
+			AccountID:       "acct123",
+			Bucket:          "mybucket",
+			AccessKeyID:     "AKIA",
+			SecretAccessKey: "SECRET",
+		})
+		if err != nil {
+			t.Fatalf("r2 default path-style: %v", err)
+		}
+		hbPath := mbPath.Unwrap().(*objstore.HTTPBackend)
+		if !strings.Contains(hbPath.BaseURL, "/mybucket") {
+			t.Fatalf("expected path-style R2 BaseURL containing /mybucket, got %q", hbPath.BaseURL)
+		}
+
+		_, mbVHost, err := NewProviderMeteredBackend(ProviderOptions{
+			Provider:        "r2",
+			AccountID:       "acct123",
+			Bucket:          "mybucket",
+			AccessKeyID:     "AKIA",
+			SecretAccessKey: "SECRET",
+			UseVirtualHost:  true,
+		})
+		if err != nil {
+			t.Fatalf("r2 virtual-host: %v", err)
+		}
+		hbVHost := mbVHost.Unwrap().(*objstore.HTTPBackend)
+		if !strings.HasPrefix(hbVHost.BaseURL, "https://mybucket.") {
+			t.Fatalf("expected virtual-host R2 BaseURL starting with https://mybucket., got %q", hbVHost.BaseURL)
+		}
+
+		// EndpointURL override preserves path-style addressing when neither flag is set.
+		_, mbOverridePath, err := NewProviderMeteredBackend(ProviderOptions{
+			Provider:        "r2",
+			Bucket:          "mybucket",
+			EndpointURL:     "https://gateway.example.com",
+			AccessKeyID:     "AKIA",
+			SecretAccessKey: "SECRET",
+		})
+		if err != nil {
+			t.Fatalf("r2 override default path-style: %v", err)
+		}
+		if got := mbOverridePath.Unwrap().(*objstore.HTTPBackend).BaseURL; got != "https://gateway.example.com/mybucket" {
+			t.Fatalf("r2 override default BaseURL = %q, want %q", got, "https://gateway.example.com/mybucket")
+		}
+
+		// EndpointURL override honors explicit UseVirtualHost=true.
+		_, mbOverrideVHost, err := NewProviderMeteredBackend(ProviderOptions{
+			Provider:        "r2",
+			Bucket:          "mybucket",
+			EndpointURL:     "https://gateway.example.com",
+			AccessKeyID:     "AKIA",
+			SecretAccessKey: "SECRET",
+			UseVirtualHost:  true,
+		})
+		if err != nil {
+			t.Fatalf("r2 override virtual-host: %v", err)
+		}
+		if got := mbOverrideVHost.Unwrap().(*objstore.HTTPBackend).BaseURL; got != "https://mybucket.gateway.example.com" {
+			t.Fatalf("r2 override virtual-host BaseURL = %q, want %q", got, "https://mybucket.gateway.example.com")
+		}
+	})
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+type errReadCloser struct {
+	prefix []byte
+	sent   bool
+	err    error
+}
+
+func (e *errReadCloser) Read(p []byte) (int, error) {
+	if !e.sent && len(e.prefix) > 0 {
+		n := copy(p, e.prefix)
+		e.prefix = e.prefix[n:]
+		e.sent = true
+		return n, e.err
+	}
+	return 0, e.err
+}
+
+func (e *errReadCloser) Close() error { return nil }

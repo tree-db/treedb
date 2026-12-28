@@ -1967,6 +1967,9 @@ func (cp *CompiledPlan) execColumnarGroupBy(
 		}
 		return nil
 	})
+	for i := range workerPartLUTs {
+		workerPartLUTs[i].release()
+	}
 	if err != nil {
 		if errors.Is(err, collections.ErrColumnQueryPlanUnsupported) {
 			return cp.execColumnarFallback(ctx, stats)

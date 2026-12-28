@@ -5917,6 +5917,12 @@ func (cp *CompiledPlan) execColumnarPairHashCountDistinct(
 	if fallbackHit.Load() {
 		return nil, false, nil
 	}
+	for _, ws := range workerStates {
+		if ws != nil {
+			ws.lutScratch = nil
+			ws.lutScratch2 = nil
+		}
+	}
 	for i := range workerPartLUTs {
 		workerPartLUTs[i].release()
 	}

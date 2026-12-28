@@ -998,7 +998,7 @@ func TestZeroCopyPreFilter_GranuleDictColFilterSkipsNonFilterPayload(t *testing.
 	if err != nil {
 		t.Fatalf("scan: %v", err)
 	}
-	wantOrder := "verifyCol:0,filter:1,verifyCol:0,filter:2,verifyRemaining,out"
+	wantOrder := "verifyCol:0,filter:1,filter:2,verifyRemaining,out"
 	if gotOrder := strings.Join(verifyOrder, ","); gotOrder != wantOrder {
 		t.Fatalf("unexpected verify/filter order: got=%s want=%s", gotOrder, wantOrder)
 	}

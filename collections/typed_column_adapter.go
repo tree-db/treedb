@@ -15121,6 +15121,10 @@ func typedColumnAdapterScanZeroCopyGranulesWithPreFilter(
 	payloadReady := false
 	remainingPayloadVerified := verifyPayloadData == nil
 	deferVerifyRemaining := len(payloadDictFilterIdx) > 0 && verifyPayloadCol != nil && verifyPayloadData != nil
+	var verifiedPayloadCols []bool
+	if deferVerifyRemaining {
+		verifiedPayloadCols = make([]bool, nPayload)
+	}
 
 	for bi := 0; bi < numBlocks; bi++ {
 		if cancelFlag != nil && cancelFlag.Load() {
@@ -15422,10 +15426,13 @@ func typedColumnAdapterScanZeroCopyGranulesWithPreFilter(
 		if len(payloadDictFilterIdx) > 0 {
 			granuleKept := true
 			for _, i := range payloadDictFilterIdx {
-				if verifyPayloadCol != nil && !remainingPayloadVerified {
+				if verifyPayloadCol != nil && !remainingPayloadVerified && (len(verifiedPayloadCols) <= i || !verifiedPayloadCols[i]) {
 					unlockPrune()
 					if err := verifyPayloadCol(i); err != nil {
 						return res, err
+					}
+					if i < len(verifiedPayloadCols) {
+						verifiedPayloadCols[i] = true
 					}
 					lockPrune()
 					refreshCacheIDsAfterRelock(true)

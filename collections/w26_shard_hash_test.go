@@ -10,7 +10,8 @@ import (
 func assertW26ShardInvariantsLocked(t *testing.T, s *txnKeyVerShard, label string) {
 	t.Helper()
 	actual := 0
-	for col, m := range s.keyVerByCol {
+	for col, entry := range s.keyVerByCol {
+		m := entry.m
 		if len(m) == 0 {
 			t.Fatalf("%s: empty inner map leaked for collection %q", label, col)
 		}
@@ -28,8 +29,8 @@ func assertW26ShardInvariantsLocked(t *testing.T, s *txnKeyVerShard, label strin
 			t.Fatalf("%s: hotCol=%q missing from keyVerByCol", label, s.hotCol)
 		}
 		// Compare map pointers via fmt %p to verify exact single source of truth.
-		if fmt.Sprintf("%p", got) != fmt.Sprintf("%p", s.hotMap) {
-			t.Fatalf("%s: hotMap (%p) != keyVerByCol[%q] (%p)", label, s.hotMap, s.hotCol, got)
+		if fmt.Sprintf("%p", got.m) != fmt.Sprintf("%p", s.hotMap) {
+			t.Fatalf("%s: hotMap (%p) != keyVerByCol[%q] (%p)", label, s.hotMap, s.hotCol, got.m)
 		}
 	} else if s.hotCol != "" {
 		t.Fatalf("%s: hotCol=%q non-empty while hotMap is nil", label, s.hotCol)
@@ -309,7 +310,8 @@ func TestW26_ColNameCloneAndNoCallerBufferPinning(t *testing.T) {
 	if hotPtr >= bufStart && hotPtr < bufEnd {
 		t.Fatalf("hotCol points inside caller buffer [%#x, %#x): ptr=%#x", bufStart, bufEnd, hotPtr)
 	}
-	for col, m := range s.keyVerByCol {
+	for col, entry := range s.keyVerByCol {
+		m := entry.m
 		colPtr := uintptr(unsafe.Pointer(unsafe.StringData(col)))
 		if colPtr >= bufStart && colPtr < bufEnd {
 			t.Fatalf("keyVerByCol key %q points inside caller buffer [%#x, %#x): ptr=%#x", col, bufStart, bufEnd, colPtr)
@@ -372,15 +374,16 @@ func TestW26_KeyVerMultiColHardEvictAndReset(t *testing.T) {
 
 	cs := getTxnCommitState(mgr)
 	s := &cs.shards[targetShard]
-	s.mu.Lock()
-	assertW26ShardInvariantsLocked(t, s, "multi-col commit")
-	wantTotal := len(cols) * perCol
-	if s.entryCount != wantTotal || cs.totalKeyVer.Load() != int64(wantTotal) {
-		s.mu.Unlock()
-		t.Fatalf("entryCount=%d totalKeyVer=%d, want %d", s.entryCount, cs.totalKeyVer.Load(), wantTotal)
-	}
-	s.peakEntries = txnKeyVerShardMaxEntries + 1
-	s.mu.Unlock()
+	func() {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		assertW26ShardInvariantsLocked(t, s, "multi-col commit")
+		wantTotal := len(cols) * perCol
+		if s.entryCount != wantTotal || cs.totalKeyVer.Load() != int64(wantTotal) {
+			t.Fatalf("entryCount=%d totalKeyVer=%d, want %d", s.entryCount, cs.totalKeyVer.Load(), wantTotal)
+		}
+		s.peakEntries = txnKeyVerShardMaxEntries + 1
+	}()
 
 	// cs.reset() must nil keyVerByCol when peakEntries > txnKeyVerShardMaxEntries.
 	cs.reset()
@@ -478,6 +481,45 @@ func TestW26_SmallShardResetRecyclesColMaps(t *testing.T) {
 	if s.freeColMaps != nil || s.keyVerByCol != nil {
 		t.Fatalf("oversized reset must drop freeColMaps and keyVerByCol")
 	}
+}
+
+func TestW26_OversizedPruneReleasesFreeColMaps(t *testing.T) {
+	cs := &txnCommitShardTable{}
+	s := &cs.shards[0]
+	s.mu.Lock()
+	s.setKeyVerLocked(txnKeyID{collection: "burst_col", docID: "k"}, 5)
+	s.setMinVerLocked(5)
+	s.peakEntries = txnKeyVerShardMaxEntries + 1
+	// Seed freeColMaps as if an earlier collection emptied before peak grew.
+	s.freeColMaps = []map[string]uint32{make(map[string]uint32)}
+	s.mu.Unlock()
+	cs.dirtyMask.Store(1)
+	cs.totalKeyVer.Store(txnKeyVerIncrementalPruneThreshold + 1)
+
+	if reclaimed := cs.pruneStaleIncremental(0, 10); reclaimed != 1 {
+		t.Fatalf("reclaimed=%d, want 1", reclaimed)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.freeColMaps != nil || s.keyVerByCol != nil || s.peakEntries != 0 {
+		t.Fatalf("oversized prune left freeColMaps=%v keyVerByCol=%v peakEntries=%d",
+			s.freeColMaps != nil, s.keyVerByCol != nil, s.peakEntries)
+	}
+}
+
+func BenchmarkW26_KeyVerAlternatingCols(b *testing.B) {
+	s := &txnKeyVerShard{}
+	cols := [2]string{"orders", "accounts"}
+	s.setKeyVerLocked(txnKeyID{collection: cols[0], docID: "k"}, 1)
+	s.setKeyVerLocked(txnKeyID{collection: cols[1], docID: "k"}, 2)
+	b.ReportAllocs()
+	b.ResetTimer()
+	var sum uint64
+	for i := 0; i < b.N; i++ {
+		m := s.ensureKeyVerMapLocked(cols[i&1])
+		sum += s.keyVers[m["k"]]
+	}
+	w26BenchVerSink = sum
 }
 
 var w26BenchSink int

@@ -1708,7 +1708,7 @@ func TestTxnKeyVerInsertBatchDoesNotPinIDSlabW6C4(t *testing.T) {
 	for i := range cs.shards {
 		s := &cs.shards[i]
 		s.mu.Lock()
-		for docID := range s.keyVerByCol["slab_pin"] {
+		for docID := range s.keyVerByCol["slab_pin"].m {
 			seen++
 			ptr := uintptr(unsafe.Pointer(unsafe.StringData(docID)))
 			if ptr >= slabStart && ptr < slabEnd {
@@ -1769,7 +1769,7 @@ func TestTxnKeyVerInsertBatchDoesNotPinIDSlabW6C4(t *testing.T) {
 	for i := range cs.shards {
 		s := &cs.shards[i]
 		s.mu.Lock()
-		for docID := range s.keyVerByCol["slab_pin"] {
+		for docID := range s.keyVerByCol["slab_pin"].m {
 			seen2++
 			ptr := uintptr(unsafe.Pointer(unsafe.StringData(docID)))
 			if (ptr >= slabStart && ptr < slabEnd) || (ptr >= slab2Start && ptr < slab2End) {

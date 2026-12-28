@@ -237,9 +237,14 @@ var (
 
 const txnMaxFreeColMaps = 4
 
+type txnKeyVerColEntry struct {
+	name string
+	m    map[string]uint32
+}
+
 type txnKeyVerShard struct {
 	mu                    sync.Mutex
-	keyVerByCol           map[string]map[string]uint32
+	keyVerByCol           map[string]txnKeyVerColEntry
 	freeColMaps           []map[string]uint32
 	hotCol                string
 	hotMap                map[string]uint32
@@ -268,11 +273,11 @@ func (s *txnKeyVerShard) keyVerMapLocked(colName string) map[string]uint32 {
 	if s.keyVerByCol == nil {
 		return nil
 	}
-	return s.keyVerByCol[colName]
+	return s.keyVerByCol[colName].m
 }
 
 func (s *txnKeyVerShard) recycleColMapLocked(m map[string]uint32) {
-	if m == nil || len(s.freeColMaps) >= txnMaxFreeColMaps {
+	if m == nil || s.peakEntries > txnKeyVerShardMaxEntries || len(s.freeColMaps) >= txnMaxFreeColMaps {
 		return
 	}
 	clear(m)
@@ -284,11 +289,12 @@ func (s *txnKeyVerShard) ensureKeyVerMapLocked(colName string) map[string]uint32
 		return s.hotMap
 	}
 	if s.keyVerByCol == nil {
-		s.keyVerByCol = make(map[string]map[string]uint32)
+		s.keyVerByCol = make(map[string]txnKeyVerColEntry)
 	}
-	m, ok := s.keyVerByCol[colName]
+	entry, ok := s.keyVerByCol[colName]
 	if !ok {
 		ownedCol := strings.Clone(colName)
+		var m map[string]uint32
 		if n := len(s.freeColMaps); n > 0 {
 			m = s.freeColMaps[n-1]
 			s.freeColMaps[n-1] = nil
@@ -296,14 +302,14 @@ func (s *txnKeyVerShard) ensureKeyVerMapLocked(colName string) map[string]uint32
 		} else {
 			m = make(map[string]uint32)
 		}
-		s.keyVerByCol[ownedCol] = m
+		s.keyVerByCol[ownedCol] = txnKeyVerColEntry{name: ownedCol, m: m}
 		s.hotCol = ownedCol
 		s.hotMap = m
 		return m
 	}
-	s.hotCol = strings.Clone(colName)
-	s.hotMap = m
-	return m
+	s.hotCol = entry.name
+	s.hotMap = entry.m
+	return entry.m
 }
 
 func (s *txnKeyVerShard) getKeyVerLocked(k txnKeyID) (uint64, bool) {
@@ -472,7 +478,8 @@ func (cs *txnCommitShardTable) tryReserveKeyVerSlot() bool {
 func (cs *txnCommitShardTable) pruneStaleShardLocked(s *txnKeyVerShard, minSeq uint64) int {
 	deleted := 0
 	var minRemaining uint64
-	for col, m := range s.keyVerByCol {
+	for col, entry := range s.keyVerByCol {
+		m := entry.m
 		for docID, slot := range m {
 			ver := s.keyVers[slot]
 			if ver <= minSeq {
@@ -552,7 +559,8 @@ func (cs *txnCommitShardTable) pruneStaleIncremental(heldMask uint64, minSeq uin
 			var minRemaining uint64
 			completed := true
 			remainingCols := len(s.keyVerByCol)
-			for col, m := range s.keyVerByCol {
+			for col, entry := range s.keyVerByCol {
+		m := entry.m
 				remaining := budget - examined
 				if remaining <= 0 {
 					completed = false
@@ -619,6 +627,7 @@ func (cs *txnCommitShardTable) pruneStaleIncremental(heldMask uint64, minSeq uin
 					s.resetEmptyKeyVerBackingLocked()
 					if s.peakEntries > txnKeyVerShardMaxEntries {
 						s.keyVerByCol = nil
+						s.freeColMaps = nil
 						s.peakEntries = 0
 					}
 				}
@@ -627,6 +636,7 @@ func (cs *txnCommitShardTable) pruneStaleIncremental(heldMask uint64, minSeq uin
 			s.resetEmptyKeyVerBackingLocked()
 			if s.peakEntries > txnKeyVerShardMaxEntries || len(s.keyVerByCol) > 0 {
 				s.keyVerByCol = nil
+				s.freeColMaps = nil
 			}
 			s.setMinVerLocked(0)
 			s.setPruneScannedSeqLocked(0)
@@ -684,7 +694,8 @@ func (cs *txnCommitShardTable) reclaimStaleAcrossShards(heldMask uint64, curIdx 
 func (cs *txnCommitShardTable) hardEvictShardLocked(s *txnKeyVerShard, idx int, newSeq uint64, retainOne bool) (int, bool) {
 	cs.markShardDirty(idx)
 	evictSeq := newSeq
-	for _, m := range s.keyVerByCol {
+	for _, entry := range s.keyVerByCol {
+		m := entry.m
 		for _, slot := range m {
 			if ver := s.keyVers[slot]; ver > evictSeq {
 				evictSeq = ver
@@ -788,7 +799,8 @@ func (cs *txnCommitShardTable) reset() {
 			s.keyVers = nil
 			s.freeKeyVerSlots = nil
 		} else {
-			for col, m := range s.keyVerByCol {
+			for col, entry := range s.keyVerByCol {
+		m := entry.m
 				if len(s.freeColMaps) >= txnMaxFreeColMaps {
 					break
 				}

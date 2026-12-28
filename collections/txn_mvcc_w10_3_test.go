@@ -183,7 +183,7 @@ func TestW10_3_KeyVerUint64SlabNoPinAndConcurrentConflictRace(t *testing.T) {
 	for i := range cs.shards {
 		s := &cs.shards[i]
 		s.mu.Lock()
-		for docID, slot := range s.keyVerByCol["slab_w10_3"] {
+		for docID, slot := range s.keyVerByCol["slab_w10_3"].m {
 			if s.keyVers[slot] == 0 {
 				s.mu.Unlock()
 				_ = observer.Abort()

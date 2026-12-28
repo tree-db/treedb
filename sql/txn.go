@@ -3364,6 +3364,9 @@ func (c *sqlConn) execUpdateReturningInTx(
 	if err != nil {
 		return nil, err
 	}
+	if err := rejectUnsupportedDocumentConstraintsSQLWrite(meta); err != nil {
+		return nil, err
+	}
 	col := openCollectionSharedOptionalInTx(c.connector.mgr, c.activeTx, stmt.Table)
 	format := docFormatForTx(col, meta)
 	qOpts := c.effectiveQueryOptsWithCtx(ctx)
@@ -4739,6 +4742,9 @@ func execUpdateInTx(
 	}
 	meta, err := tx.MetaView(stmt.Table)
 	if err != nil {
+		return 0, err
+	}
+	if err := rejectUnsupportedDocumentConstraintsSQLWrite(meta); err != nil {
 		return 0, err
 	}
 	col := openCollectionSharedOptionalInTx(mgr, tx, stmt.Table)

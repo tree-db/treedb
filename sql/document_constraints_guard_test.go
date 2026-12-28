@@ -102,4 +102,41 @@ func TestDocumentConstraintsSQLWriteGuard(t *testing.T) {
 	_, err = tx3.Exec(`INSERT INTO doc_guarded (id) VALUES (1) ON CONFLICT (id) DO NOTHING`)
 	assertSQLState0A000(t, "tx INSERT ON CONFLICT", err)
 	_ = tx3.Rollback()
+
+	// Unconstrained JSON document collection continues to accept SQL UPDATE.
+	if _, err := db.Exec(`UPDATE doc_plain SET name = 'updated'`); err != nil {
+		t.Fatalf("UPDATE unconstrained doc_plain failed: %v", err)
+	}
+
+	// 7. Autocommit UPDATE
+	_, err = db.Exec(`UPDATE doc_guarded SET name = NULL`)
+	assertSQLState0A000(t, "autocommit UPDATE", err)
+
+	// 8. Autocommit UPDATE ... RETURNING
+	rows, err = db.Query(`UPDATE doc_guarded SET name = NULL RETURNING id`)
+	if rows != nil {
+		_ = rows.Close()
+	}
+	assertSQLState0A000(t, "autocommit UPDATE RETURNING", err)
+
+	// 9. Explicit transaction UPDATE
+	tx4, err := db.Begin()
+	if err != nil {
+		t.Fatalf("Begin4: %v", err)
+	}
+	_, err = tx4.Exec(`UPDATE doc_guarded SET name = NULL`)
+	assertSQLState0A000(t, "tx UPDATE", err)
+	_ = tx4.Rollback()
+
+	// 10. Explicit transaction UPDATE ... RETURNING
+	tx5, err := db.Begin()
+	if err != nil {
+		t.Fatalf("Begin5: %v", err)
+	}
+	rows, err = tx5.Query(`UPDATE doc_guarded SET name = NULL RETURNING id`)
+	if rows != nil {
+		_ = rows.Close()
+	}
+	assertSQLState0A000(t, "tx UPDATE RETURNING", err)
+	_ = tx5.Rollback()
 }

@@ -60,6 +60,31 @@ func encodeCollectionMetaVectorForState(metas []collections.CollectionMeta, stat
 	return encodeCollectionMetaVector(filtered)
 }
 
+func adaptCollectionMetaSectionsForState(sections []iwire.Section, state *connState) ([]iwire.Section, error) {
+	if state == nil || state.documentConstraints || len(sections) == 0 {
+		return sections, nil
+	}
+	out := cloneSections(sections)
+	for i := range out {
+		if out[i].ID != iwire.SectionCollectionMeta {
+			continue
+		}
+		meta, err := decodeCollectionMeta(out[i].Bytes)
+		if err != nil {
+			return nil, err
+		}
+		if meta.Options.DocumentConstraints == nil {
+			continue
+		}
+		encoded, err := encodeCollectionMetaForState(meta, state)
+		if err != nil {
+			return nil, err
+		}
+		out[i].Bytes = encoded
+	}
+	return out, nil
+}
+
 type metadataIdempotencyEntry struct {
 	commandID iwire.CommandID
 	signature [sha256.Size]byte

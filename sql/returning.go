@@ -1788,6 +1788,9 @@ func execUpdateReturning(
 		return nil, stats, err
 	}
 	meta := col.Meta()
+	if err := rejectUnsupportedDocumentConstraintsSQLWrite(meta); err != nil {
+		return nil, stats, err
+	}
 	schema := meta.Options.RowSchema
 	if updateAssignmentsTouchPrimaryKey(schema, stmt.Assignments) {
 		return nil, stats, fmt.Errorf("%w: updating PRIMARY KEY column requires a transactional connection", ErrUnsupportedSQL)

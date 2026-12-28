@@ -230,6 +230,44 @@ func docConstraintRowColDef(dc *collections.DocumentConstraints, colName string)
 	return &rc, nil
 }
 
+func rejectDocNestedDomainUpdate(
+	ctx context.Context,
+	mgr *collections.CollectionManager,
+	table string,
+	dc *collections.DocumentConstraints,
+	colName string,
+	enumCols *map[string]*persistedUserType,
+	enumColsLoaded *bool,
+) error {
+	if dc == nil {
+		return nil
+	}
+	dot := strings.IndexByte(colName, '.')
+	if dot < 0 {
+		return nil
+	}
+	top := colName[:dot]
+	c, _, ok := docConstraintsColumnByName(dc, top)
+	if !ok || c.Type != collections.RowColJSON || c.PrimaryKey {
+		return nil
+	}
+	if !*enumColsLoaded && mgr != nil && table != "" {
+		loaded, err := loadTableEnumColumnsCtx(ctx, mgr, table)
+		if err != nil {
+			return err
+		}
+		*enumCols = loaded
+		*enumColsLoaded = true
+	}
+	if ut, isUT := (*enumCols)[top]; isUT && ut.Kind == UserTypeDomain {
+		return &SQLStateError{
+			Code:    "0A000",
+			Message: fmt.Sprintf("treedb/sql: nested UPDATE on domain-constrained JSON column %q is not supported", top),
+		}
+	}
+	return nil
+}
+
 func rowValueToDocGoValue(col collections.RowColumnDef, rv collections.RowValue, format collections.DocumentFormat) (any, error) {
 	if rv.IsNull {
 		return nil, nil

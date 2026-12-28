@@ -1060,6 +1060,27 @@ func TestDocConstraintsDomainEnumUpsertAndTxInc(t *testing.T) {
 			if _, err := db.ExecContext(ctx, `INSERT INTO nested_dom_ok (id, payload.x) VALUES (1, 2)`); err != nil {
 				t.Fatalf("valid nested INSERT into ok_json: %v", err)
 			}
+
+			// 10. Nested UPDATE / ON CONFLICT DO UPDATE beneath JSONB domain fails closed (0A000) without mutating row.
+			if _, err := db.ExecContext(ctx, `CREATE DOMAIN only_null AS JSONB CHECK (VALUE IS NULL)`); err != nil {
+				t.Fatalf("CREATE DOMAIN only_null: %v", err)
+			}
+			if _, err := db.ExecContext(ctx, fmt.Sprintf(`CREATE TABLE nested_upd_dom (id BIGINT PRIMARY KEY, payload only_null) ENGINE = document%s`, tc.withOpt)); err != nil {
+				t.Fatalf("CREATE nested_upd_dom: %v", err)
+			}
+			if _, err := db.ExecContext(ctx, `INSERT INTO nested_upd_dom (id, payload) VALUES (1, NULL)`); err != nil {
+				t.Fatalf("INSERT nested_upd_dom NULL: %v", err)
+			}
+			_, err = db.ExecContext(ctx, `UPDATE nested_upd_dom SET payload.x = 1 WHERE id = 1`)
+			assertSQLState(t, err, "0A000", "nested UPDATE on domain-constrained JSON")
+			_, err = db.ExecContext(ctx, `UPDATE nested_upd_dom AS n SET payload.x = v.x FROM (VALUES (1, 1)) AS v(id, x) WHERE n.id = v.id`)
+			assertSQLState(t, err, "0A000", "nested UPDATE FROM on domain-constrained JSON")
+			_, err = db.ExecContext(ctx, `INSERT INTO nested_upd_dom (id, payload) VALUES (1, NULL) ON CONFLICT (id) DO UPDATE SET payload.x = 1`)
+			assertSQLState(t, err, "0A000", "nested ON CONFLICT DO UPDATE on domain-constrained JSON")
+			var isNull bool
+			if err := db.QueryRowContext(ctx, `SELECT payload IS NULL FROM nested_upd_dom WHERE id = 1`).Scan(&isNull); err != nil || !isNull {
+				t.Fatalf("payload mutated after rejected nested UPDATE: isNull=%v err=%v", isNull, err)
+			}
 		})
 	}
 }

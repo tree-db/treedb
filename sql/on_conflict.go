@@ -1652,6 +1652,11 @@ func execInsertOnConflictInTxWithTargetInner(
 						rollbackStmt()
 						return 0, target, nil, dcErr
 					}
+					enumLoaded := true
+					if err := rejectDocNestedDomainUpdate(ctx, mgr, stmt.Table, dc, assign.Column, &enumCols, &enumLoaded); err != nil {
+						rollbackStmt()
+						return 0, target, nil, err
+					}
 					if rc != nil {
 						docRowCols[aIdx] = *rc
 						op.RowCol = &docRowCols[aIdx]

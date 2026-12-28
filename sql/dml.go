@@ -662,6 +662,9 @@ func compileUpdateOpsWithDocConstraintsInto(dst []compiledUpdateOp, ctx context.
 			if dcErr != nil {
 				return nil, dcErr
 			}
+			if err := rejectDocNestedDomainUpdate(ctx, mgr, table, dc, a.Column, &enumCols, &enumColsLoaded); err != nil {
+				return nil, err
+			}
 		}
 		// Check for increment pattern: col = col + delta or col = col - delta.
 		if bin, ok := a.Value.(*BinaryExpr); ok && (bin.Op == query.OpAdd || bin.Op == query.OpSub) {
@@ -6621,6 +6624,17 @@ func evalMultiUpdateOpsWithDocConstraintsCore(
 				rc, dcErr := docConstraintRowColDef(dc, a.Column)
 				if dcErr != nil {
 					return nil, lease, dcErr
+				}
+				var (
+					targetMgr   *collections.CollectionManager
+					targetTable string
+				)
+				if res.ec != nil {
+					targetMgr = res.ec.mgr
+					targetTable = res.targetTable
+				}
+				if err := rejectDocNestedDomainUpdate(res.ec.ctx, targetMgr, targetTable, dc, a.Column, &enumCols, &enumColsLoaded); err != nil {
+					return nil, lease, err
 				}
 				if rc != nil {
 					if rc.PrimaryKey {

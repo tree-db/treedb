@@ -3034,3 +3034,113 @@ func TestStageIncrementalSnapshot_MetaConflictWithoutHeadSupport(t *testing.T) {
 		t.Fatalf("MetaSHA256 mismatch: %s != %s", m1.MetaSHA256, m2.MetaSHA256)
 	}
 }
+
+func TestStageIncrementalSnapshot_RejectsUnpinnedSegmentETagOnRangeBackend(t *testing.T) {
+	// PRRT_kwDOWSOVKs7JqFsi: staging a range-backed RemoteObjectRef whose
+	// verifying GET omits ETag must fail cleanly (even when HEAD sends an ETag),
+	// while digest-only metadata archive verification still succeeds without an ETag.
+	segData := []byte("unpinned-segment-bytes")
+	segSHA := testSHA256(segData)
+	idxData := []byte("idx-unpinned-etag")
+	localDir := t.TempDir()
+	vlogDir := filepath.Join(localDir, "value_vlog")
+	if err := os.MkdirAll(vlogDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(localDir, "index.db"), idxData, 0o644); err != nil {
+		t.Fatalf("WriteFile index.db: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(vlogDir, "value-l255-000001.log"), segData, 0o644); err != nil {
+		t.Fatalf("WriteFile seg: %v", err)
+	}
+
+	var (
+		mu      sync.Mutex
+		objects = make(map[string][]byte)
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		key := strings.TrimPrefix(r.URL.Path, "/")
+		mu.Lock()
+		defer mu.Unlock()
+		switch r.Method {
+		case http.MethodHead:
+			b, ok := objects[key]
+			if !ok {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			w.Header().Set("Content-Length", fmt.Sprintf("%d", len(b)))
+			// Intentionally send an ETag on HEAD while omitting it on GET.
+			w.Header().Set("ETag", `"`+testSHA256(b)+`"`)
+			w.WriteHeader(http.StatusOK)
+		case http.MethodPut:
+			if r.Header.Get("If-None-Match") == "*" {
+				if _, exists := objects[key]; exists {
+					w.WriteHeader(http.StatusPreconditionFailed)
+					return
+				}
+			}
+			b, err := io.ReadAll(r.Body)
+			if err != nil {
+				w.WriteHeader(http.StatusInternalServerError)
+				return
+			}
+			objects[key] = b
+			w.Header().Set("ETag", `"`+testSHA256(b)+`"`)
+			w.WriteHeader(http.StatusOK)
+		case http.MethodGet:
+			b, ok := objects[key]
+			if !ok {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			w.Header().Set("Content-Length", fmt.Sprintf("%d", len(b)))
+			// Deliberately omit ETag on GET.
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(b)
+		default:
+			w.WriteHeader(http.StatusMethodNotAllowed)
+		}
+	}))
+	defer srv.Close()
+
+	hb := objstore.NewHTTPBackend(srv.URL, srv.Client(), nil)
+	ctx := context.Background()
+
+	// Seed the segment directly so inventory verification runs via GET.
+	segKey := "pfx/objects/" + segSHA[:2] + "/" + segSHA + "/value-l255-000001.log"
+	objects[segKey] = segData
+
+	inv := &objstore.SnapshotInventory{
+		SchemaVersion: objstore.SnapshotManifestSchemaVersion,
+		Files: []objstore.SnapshotFile{
+			{Path: "index.db", Bytes: int64(len(idxData)), SHA256: testSHA256(idxData)},
+			{Path: "value_vlog/value-l255-000001.log", Bytes: int64(len(segData)), SHA256: segSHA},
+		},
+	}
+	if _, err := objstore.StageIncrementalSnapshot(ctx, nil, localDir, hb, "pfx", nil, objstore.PublishOptions{
+		SnapshotID:  "snap-unpinned-seg",
+		Inventory:   inv,
+		Concurrency: 1,
+	}); !errors.Is(err, objstore.ErrPreconditionFailed) {
+		t.Fatalf("StageIncrementalSnapshot(segment GET missing ETag) err=%v, want ErrPreconditionFailed", err)
+	}
+
+	// Metadata-only retry whose verifying GET omits ETag must still succeed.
+	metaOnlyDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(metaOnlyDir, "index.db"), idxData, 0o644); err != nil {
+		t.Fatalf("WriteFile metaOnly index.db: %v", err)
+	}
+	metaOpts := objstore.PublishOptions{SnapshotID: "snap-meta-no-get-etag", Concurrency: 1}
+	m1, err := objstore.StageIncrementalSnapshot(ctx, nil, metaOnlyDir, hb, "pfx", nil, metaOpts)
+	if err != nil {
+		t.Fatalf("first meta-only StageIncrementalSnapshot: %v", err)
+	}
+	m2, err := objstore.StageIncrementalSnapshot(ctx, nil, metaOnlyDir, hb, "pfx", nil, metaOpts)
+	if err != nil {
+		t.Fatalf("retry meta-only StageIncrementalSnapshot (GET omits ETag): %v", err)
+	}
+	if m1.MetaSHA256 != m2.MetaSHA256 {
+		t.Fatalf("MetaSHA256 mismatch: %s != %s", m1.MetaSHA256, m2.MetaSHA256)
+	}
+}

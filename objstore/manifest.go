@@ -432,6 +432,29 @@ func verifyExistingObjectSHA256(ctx context.Context, b Backend, fullKey string, 
 	return verifyExistingObjectWithRangeSHA256(ctx, b, vr, fullKey, expectedSize, expectedSHA, meta)
 }
 
+// verifyExistingRemoteObjectSHA256 verifies a range-backed object reference
+// (segment or column asset) via verifyExistingObjectSHA256 and requires a
+// nonempty ETag from the verifying read whenever the backend supports
+// VerifiedRangeBackend, preventing an unpinned RemoteObjectRef from letting a
+// later range reader latch a same-size replacement. Metadata archive
+// verification calls verifyExistingObjectSHA256 directly.
+func verifyExistingRemoteObjectSHA256(ctx context.Context, b Backend, fullKey string, expectedSize int64, expectedSHA string, meta ObjectMeta, hasMeta bool) (string, error) {
+	verifiedETag, err := verifyExistingObjectSHA256(ctx, b, fullKey, expectedSize, expectedSHA, meta, hasMeta)
+	if err != nil {
+		return "", err
+	}
+	if verifiedETag == "" {
+		check := b
+		if primary, didUnwrap, uerr := unwrapPrimaryForVerify(b); uerr == nil && didUnwrap {
+			check = primary
+		}
+		if _, hasVR := check.(VerifiedRangeBackend); hasVR {
+			return "", fmt.Errorf("objstore: verified staging for range-backed object %q requires a nonempty ETag from the verifying read: %w", fullKey, ErrPreconditionFailed)
+		}
+	}
+	return verifiedETag, nil
+}
+
 // hashLocalFileOnly streams absPath directly into a SHA-256 hasher without
 // creating any temporary file (checking ctx cancellation between chunks). It
 // checks pre/post stat consistency against initialInfo, retrying once on
@@ -1418,7 +1441,7 @@ func StageIncrementalSnapshot(ctx context.Context, d *treedb.DB, localDir string
 			var etag string
 			meta, statErr := authBackend.Stat(workCtx, fullKey)
 			if statErr == nil && expected != nil {
-				verifiedETag, verifyErr := verifyExistingObjectSHA256(workCtx, authBackend, fullKey, size, sha, meta, true)
+				verifiedETag, verifyErr := verifyExistingRemoteObjectSHA256(workCtx, authBackend, fullKey, size, sha, meta, true)
 				if verifyErr != nil {
 					return RemoteObjectRef{}, verifyErr
 				}
@@ -1470,7 +1493,7 @@ func StageIncrementalSnapshot(ctx context.Context, d *treedb.DB, localDir string
 						if fbErr == nil {
 							etag = fbETag
 						} else if errors.Is(fbErr, ErrPreconditionFailed) && !errors.Is(fbErr, ErrConditionalRequestConflict) {
-							verifiedETag, verifyErr := verifyExistingObjectSHA256(workCtx, authBackend, fullKey, size, sha, ObjectMeta{}, false)
+							verifiedETag, verifyErr := verifyExistingRemoteObjectSHA256(workCtx, authBackend, fullKey, size, sha, ObjectMeta{}, false)
 							if verifyErr != nil {
 								return RemoteObjectRef{}, fmt.Errorf("objstore: verify existing object %q after conflict: %w", fullKey, verifyErr)
 							}
@@ -1479,7 +1502,7 @@ func StageIncrementalSnapshot(ctx context.Context, d *treedb.DB, localDir string
 							return RemoteObjectRef{}, fmt.Errorf("objstore: upload %q: %w", fullKey, fbErr)
 						}
 					} else if errors.Is(putErr, ErrPreconditionFailed) && !errors.Is(putErr, ErrConditionalRequestConflict) {
-						verifiedETag, verifyErr := verifyExistingObjectSHA256(workCtx, authBackend, fullKey, size, sha, ObjectMeta{}, false)
+						verifiedETag, verifyErr := verifyExistingRemoteObjectSHA256(workCtx, authBackend, fullKey, size, sha, ObjectMeta{}, false)
 						if verifyErr != nil {
 							return RemoteObjectRef{}, fmt.Errorf("objstore: verify existing object %q after conflict: %w", fullKey, verifyErr)
 						}
@@ -1554,7 +1577,7 @@ func StageIncrementalSnapshot(ctx context.Context, d *treedb.DB, localDir string
 		var etag string
 		meta, statErr := authBackend.Stat(workCtx, fullKey)
 		if statErr == nil && expected != nil {
-			verifiedETag, verifyErr := verifyExistingObjectSHA256(workCtx, authBackend, fullKey, int64(len(raw)), sha, meta, true)
+			verifiedETag, verifyErr := verifyExistingRemoteObjectSHA256(workCtx, authBackend, fullKey, int64(len(raw)), sha, meta, true)
 			if verifyErr != nil {
 				return RemoteObjectRef{}, verifyErr
 			}
@@ -1568,7 +1591,7 @@ func StageIncrementalSnapshot(ctx context.Context, d *treedb.DB, localDir string
 			if putErr == nil {
 				etag = putETag
 			} else if errors.Is(putErr, ErrPreconditionFailed) && !errors.Is(putErr, ErrConditionalRequestConflict) {
-				verifiedETag, verifyErr := verifyExistingObjectSHA256(workCtx, authBackend, fullKey, int64(len(raw)), sha, ObjectMeta{}, false)
+				verifiedETag, verifyErr := verifyExistingRemoteObjectSHA256(workCtx, authBackend, fullKey, int64(len(raw)), sha, ObjectMeta{}, false)
 				if verifyErr != nil {
 					return RemoteObjectRef{}, fmt.Errorf("objstore: verify existing object %q after conflict: %w", fullKey, verifyErr)
 				}

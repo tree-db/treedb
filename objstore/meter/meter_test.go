@@ -2533,6 +2533,50 @@ func TestStageIncrementalSnapshot_MeteredMemoryRetrySameID(t *testing.T) {
 		t.Fatalf("expected metered OpGetWithETag call during retry verification, got %+v", st)
 	}
 
+	// Inventory-backed deduplication of an existing segment through
+	// meter.WrapBackend must succeed and meter OpGetWithETag.
+	segData := []byte("metered-inventory-dedup-segment")
+	segSum := sha256.Sum256(segData)
+	segSHA := hex.EncodeToString(segSum[:])
+	idxData := []byte("idx-metered-retry")
+	idxSum := sha256.Sum256(idxData)
+	idxSHA := hex.EncodeToString(idxSum[:])
+	vlogDir := filepath.Join(localDir, "value_vlog")
+	if err := os.MkdirAll(vlogDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(vlogDir, "value-l255-000001.log"), segData, 0o644); err != nil {
+		t.Fatalf("WriteFile seg: %v", err)
+	}
+	mem2 := objstore.NewMemoryBackend()
+	segKey := "pfx/objects/" + segSHA[:2] + "/" + segSHA + "/value-l255-000001.log"
+	wantSegETag, err := mem2.PutIfAbsent(ctx, segKey, segData, "application/octet-stream")
+	if err != nil {
+		t.Fatalf("seed segment: %v", err)
+	}
+	wrapped2, mb2 := WrapBackend(mem2, Meta{Provider: "custom"})
+	inv := &objstore.SnapshotInventory{
+		SchemaVersion: objstore.SnapshotManifestSchemaVersion,
+		Files: []objstore.SnapshotFile{
+			{Path: "index.db", Bytes: int64(len(idxData)), SHA256: idxSHA},
+			{Path: "value_vlog/value-l255-000001.log", Bytes: int64(len(segData)), SHA256: segSHA},
+		},
+	}
+	mInv, err := objstore.StageIncrementalSnapshot(ctx, nil, localDir, wrapped2, "pfx", nil, objstore.PublishOptions{
+		SnapshotID:  "snap-metered-inv",
+		Inventory:   inv,
+		Concurrency: 1,
+	})
+	if err != nil {
+		t.Fatalf("StageIncrementalSnapshot(inventory): %v", err)
+	}
+	if len(mInv.RemoteSegments) != 1 || mInv.RemoteSegments[0].ETag != wantSegETag {
+		t.Fatalf("RemoteSegments=%+v, want ETag %q", mInv.RemoteSegments, wantSegETag)
+	}
+	if st := mb2.Snapshot().Ops[OpGetWithETag]; st.Calls == 0 {
+		t.Fatalf("expected metered OpGetWithETag during inventory dedup, got %+v", st)
+	}
+
 	// Custom key-rewriting wrapper inheriting GetWithETag must NOT be promoted
 	// to RoutedGetWithETagBackend through WrapBackend.
 	inner := objstore.NewMemoryBackend()

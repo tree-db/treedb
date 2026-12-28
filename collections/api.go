@@ -2495,6 +2495,12 @@ type CollectionOptions struct {
 	// RowSchema declares an optional strict column schema for EngineRow and
 	// EngineHybrid collections backed by native binary TD1D storage.
 	RowSchema *RowSchema `json:"row_schema,omitempty"`
+	// DocumentConstraints declares optional SQL-enforced column constraints
+	// (PRIMARY KEY, NOT NULL, DEFAULT, AUTO_INCREMENT) for EngineDocument
+	// collections across template-v1, json, and bson formats. This is
+	// SQL-enforced metadata only: non-SQL collections.Collection.Insert*,
+	// mongo_gateway, nativewire, and COPY do not enforce it.
+	DocumentConstraints *DocumentConstraints `json:"document_constraints,omitempty"`
 	// DeclaredColumns optionally preserves the original SQL column declaration
 	// order independently of physical storage projection order (e.g. when
 	// WITH (columns = ...) reorders or projects columns).

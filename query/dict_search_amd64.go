@@ -31,7 +31,7 @@ func indexNeedleFast(arena, needle []byte, offA, offB int) int {
 	bB := needle[offB]
 	pos := 0
 	falsePos := 0
-	const maxPrefilterFalsePos = 8
+	const minPrefilterFalsePosBeforeCheck = 16
 	totalCandidates := len(arena) - nLen + 1
 	for pos+32 <= totalCandidates {
 		bulkLimit := (totalCandidates - pos) &^ 31
@@ -46,9 +46,11 @@ func indexNeedleFast(arena, needle []byte, offA, offB int) int {
 		}
 		falsePos++
 		pos = cand + 1
-		// Fall back to Go's Rabin-Karp / SIMD bytes.Index if the two-byte
-		// prefilter is non-selective on repetitive input (avoids O(N*M) scans).
-		if falsePos >= maxPrefilterFalsePos {
+		// Density-based fallback to Go's Rabin-Karp / SIMD bytes.Index: only
+		// bail out when the two-byte prefilter is genuinely non-selective on
+		// repetitive input, bounding worst-case verification work while keeping
+		// full AVX2 speed on multi-megabyte URL/text dictionaries.
+		if falsePos >= minPrefilterFalsePosBeforeCheck && uint64(falsePos)*uint64(max(nLen, 64)) > uint64(pos) {
 			break
 		}
 	}

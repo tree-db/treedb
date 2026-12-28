@@ -80,3 +80,23 @@ func TestIndexNeedleFastRepetitiveFallback(t *testing.T) {
 		t.Fatalf("got=%d want=%d on matching repetitive arena", got, targetPos)
 	}
 }
+
+func BenchmarkIndexNeedleFast_AdversarialRepetitive(b *testing.B) {
+	arena := bytes.Repeat([]byte{'b'}, 1<<20)
+	needle := append(bytes.Repeat([]byte{'b'}, 4095), 'a')
+	offA, offB := pickTwoByteOffsets(needle)
+	b.Run("AVX2_WithDensityFallback", func(b *testing.B) {
+		for i := 0; i < b.N; i++ {
+			if indexNeedleFast(arena, needle, offA, offB) != -1 {
+				b.Fatal("unexpected hit")
+			}
+		}
+	})
+	b.Run("Stdlib_bytesIndex", func(b *testing.B) {
+		for i := 0; i < b.N; i++ {
+			if bytes.Index(arena, needle) != -1 {
+				b.Fatal("unexpected hit")
+			}
+		}
+	})
+}

@@ -1884,8 +1884,17 @@ func (ctrl *BackgroundColumnCompactionController) runCycle(now time.Time) {
 
 	if shouldCompact {
 		compactStats, preempted, err := ctrl.runBackgroundCompact(summary, windowWorkers)
+		if compactStats.Compacted {
+			cycle.CompactStats = compactStats
+			if !ctrl.cfg.DisableEagerGC && len(compactStats.SupersededRefs) > 0 {
+				ctrl.appendPendingSupersededRefs(compactStats.SupersededRefs)
+			}
+		}
 		if err != nil {
 			if isBackgroundCompactionBenignCancelErr(err) || isBackgroundCompactionRetryablePreApplyErr(err) {
+				if cycle.CompactStats.Compacted {
+					ctrl.recordCycle(cycle)
+				}
 				return
 			}
 			cycle.Err = err
@@ -1893,11 +1902,10 @@ func (ctrl *BackgroundColumnCompactionController) runCycle(now time.Time) {
 			return
 		}
 		if preempted {
+			if cycle.CompactStats.Compacted {
+				ctrl.recordCycle(cycle)
+			}
 			return
-		}
-		cycle.CompactStats = compactStats
-		if !ctrl.cfg.DisableEagerGC && compactStats.Compacted && len(compactStats.SupersededRefs) > 0 {
-			ctrl.appendPendingSupersededRefs(compactStats.SupersededRefs)
 		}
 	}
 

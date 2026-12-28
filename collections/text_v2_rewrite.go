@@ -3403,18 +3403,23 @@ func (p *textV2RewritePlan) processRewriteTerm(
 	}
 	p.stats.PostingBlocksAfter += uint64(len(newBlocks))
 	p.sealedBlocksAfter += uint64(len(newBlocks))
-	newKeySet := make(map[string]struct{}, len(newBlocks))
+	var newKeySet map[string]struct{}
+	if len(term.oldKeys) > 0 {
+		newKeySet = make(map[string]struct{}, len(newBlocks))
+	}
 	for _, block := range newBlocks {
 		if checkBudget != nil {
 			if err := checkBudget(); err != nil {
 				return err
 			}
 		}
-		newKeySet[string(block.Key)] = struct{}{}
+		if newKeySet != nil {
+			newKeySet[string(block.Key)] = struct{}{}
+		}
 		if err := admitMutation(); err != nil {
 			return err
 		}
-		p.postingBlocksTable.SetSteal(append([]byte(nil), block.Key...), append([]byte(nil), block.Value...))
+		p.postingBlocksTable.SetSteal(block.Key, block.Value)
 	}
 	for _, oldKey := range term.oldKeys {
 		if checkBudget != nil {

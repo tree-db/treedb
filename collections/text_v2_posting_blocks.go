@@ -25,13 +25,16 @@ const (
 	// to stay cache-local in B-tree leaves. The root storage policy still owns the
 	// physical inline-vs-value-log-leaf decision; oversized values remain ordinary
 	// root values and therefore visible to existing TreeDB maintenance scanning.
-	textV2PostingBlockTargetPostings    uint32 = 128
-	textV2PostingBlockMicroPostings     uint32 = 32
-	textV2PostingBlockMaxPostings       uint32 = 64 * 1024
-	textV2PostingBlockMaxFieldCount     uint32 = 1024
-	textV2PostingBlockInlineTargetBytes        = 16 << 10
-	textV2PostingBlockMaxValueBytes            = 4 << 20
-	textV2PostingBlockEntryPoolMaxCap          = 1 << 14
+	textV2PostingBlockTargetPostings        uint32 = 128
+	textV2PostingBlockMicroPostings         uint32 = 32
+	textV2PostingBlockMaxPostings           uint32 = 64 * 1024
+	textV2PostingBlockMaxFieldCount         uint32 = 1024
+	textV2PostingBlockInlineTargetBytes            = 16 << 10
+	textV2PostingBlockMaxValueBytes                = 4 << 20
+	textV2PostingBlockEntryPoolMaxCap              = 1 << 16
+	textV2PostingBlockEntryPoolMaxIdleBytes        = 8 << 20
+	textV2PostingBlockEntryPoolMaxItems            = 64
+	textV2PostingBlockEntrySize                    = int(unsafe.Sizeof(textV2PostingBlockEntry{}))
 
 	textV2PostingBlockFlagHasTightSummary byte = 1 << 0
 	textV2PostingBlockValueSupportedFlags byte = textV2PostingBlockFlagHasTightSummary
@@ -40,8 +43,83 @@ const (
 	textV2PostingUpperBoundKindBM25FLaneMax byte = 1
 )
 
+type textV2PostingBlockEntryFreelist struct {
+	mu        sync.Mutex
+	items     [][]textV2PostingBlockEntry
+	idleBytes int
+}
+
+func (f *textV2PostingBlockEntryFreelist) get(n int) []textV2PostingBlockEntry {
+	f.mu.Lock()
+	for i := len(f.items) - 1; i >= 0; i-- {
+		if cap(f.items[i]) >= n {
+			buf := f.items[i]
+			last := len(f.items) - 1
+			if i != last {
+				f.items[i] = f.items[last]
+			}
+			f.items[last] = nil
+			f.items = f.items[:last]
+			f.idleBytes -= cap(buf) * textV2PostingBlockEntrySize
+			f.mu.Unlock()
+			return buf[:n]
+		}
+	}
+	f.mu.Unlock()
+	return make([]textV2PostingBlockEntry, n)
+}
+
+func (f *textV2PostingBlockEntryFreelist) put(buf []textV2PostingBlockEntry) {
+	c := cap(buf)
+	if c == 0 || c > textV2PostingBlockEntryPoolMaxCap {
+		return
+	}
+	clear(buf)
+	buf = buf[:0]
+	bufBytes := c * textV2PostingBlockEntrySize
+	f.mu.Lock()
+	if len(f.items) >= textV2PostingBlockEntryPoolMaxItems {
+		evictedBytes := cap(f.items[0]) * textV2PostingBlockEntrySize
+		if f.idleBytes-evictedBytes+bufBytes <= textV2PostingBlockEntryPoolMaxIdleBytes {
+			copy(f.items, f.items[1:])
+			f.items[len(f.items)-1] = buf
+			f.idleBytes = f.idleBytes - evictedBytes + bufBytes
+		}
+		f.mu.Unlock()
+		return
+	}
+	if f.idleBytes+bufBytes <= textV2PostingBlockEntryPoolMaxIdleBytes {
+		f.items = append(f.items, buf)
+		f.idleBytes += bufBytes
+	}
+	f.mu.Unlock()
+}
+
+func (f *textV2PostingBlockEntryFreelist) pop() ([]textV2PostingBlockEntry, bool) {
+	f.mu.Lock()
+	if len(f.items) == 0 {
+		f.mu.Unlock()
+		return nil, false
+	}
+	last := len(f.items) - 1
+	buf := f.items[last]
+	f.items[last] = nil
+	f.items = f.items[:last]
+	f.idleBytes -= cap(buf) * textV2PostingBlockEntrySize
+	f.mu.Unlock()
+	return buf, true
+}
+
+func (f *textV2PostingBlockEntryFreelist) stats() (items int, idleBytes int) {
+	f.mu.Lock()
+	items = len(f.items)
+	idleBytes = f.idleBytes
+	f.mu.Unlock()
+	return items, idleBytes
+}
+
 var (
-	textV2PostingBlockEntryPool      sync.Pool
+	textV2PostingBlockEntryPool      textV2PostingBlockEntryFreelist
 	textV2PostingBlockEncScratchPool sync.Pool
 )
 
@@ -332,30 +410,22 @@ func buildTextV2PostingBlockKVs(term string, entries []textV2PostingBlockEntry, 
 			return nil, err
 		}
 	}
-	var sortedPtr *[]textV2PostingBlockEntry
-	var sorted []textV2PostingBlockEntry
-	if pooled, _ := textV2PostingBlockEntryPool.Get().(*[]textV2PostingBlockEntry); pooled != nil {
-		sortedPtr = pooled
-		sorted = *pooled
-	}
-	if cap(sorted) < len(entries) {
-		sorted = make([]textV2PostingBlockEntry, len(entries))
-	} else {
-		sorted = sorted[:len(entries)]
-	}
-	defer func() {
-		if cap(sorted) <= textV2PostingBlockEntryPoolMaxCap {
-			clear(sorted)
-			sorted = sorted[:0]
-			if sortedPtr == nil {
-				sortedPtr = new([]textV2PostingBlockEntry)
-			}
-			*sortedPtr = sorted
-			textV2PostingBlockEntryPool.Put(sortedPtr)
+	isSorted := true
+	for i := 1; i < len(entries); i++ {
+		if entries[i].Ordinal < entries[i-1].Ordinal {
+			isSorted = false
+			break
 		}
-	}()
-	copy(sorted, entries)
-	slices.SortFunc(sorted, func(a, b textV2PostingBlockEntry) int { return compareUint64(a.Ordinal, b.Ordinal) })
+	}
+	var sorted []textV2PostingBlockEntry
+	if isSorted {
+		sorted = entries
+	} else {
+		sorted = textV2PostingBlockEntryPool.get(len(entries))
+		defer textV2PostingBlockEntryPool.put(sorted)
+		copy(sorted, entries)
+		slices.SortFunc(sorted, func(a, b textV2PostingBlockEntry) int { return compareUint64(a.Ordinal, b.Ordinal) })
+	}
 	if err := validateTextV2PostingBlockBuilderEntries(sorted, fieldCount); err != nil {
 		return nil, err
 	}

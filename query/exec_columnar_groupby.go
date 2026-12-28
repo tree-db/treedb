@@ -4242,14 +4242,19 @@ func (cp *CompiledPlan) execColumnarPairHashCountDistinct(
 			}
 
 			// Dense Mode A with sibling aggs, non-null key & val (e.g. Q9):
-			// cache last key->gi and deduplicate repeated (k, v) pairs via
-			// consecutive + L1 seenCache before lock-free L2 staging scatter.
+			// 256-slot direct-mapped stack L1 key->gi cache + hoisted typed sibling
+			// slices + deduplication of repeated (k, v) pairs before lock-free L2 scatter.
 			if numSib > 0 && !keyNullable && !valNullable {
 				n := batch.Rows
 				if len(ks) >= n && len(vs) >= n {
 					ks = ks[:n]
 					vs = vs[:n]
 				}
+				type l1KeyGISlot struct {
+					k       int64
+					giPlus1 int32
+				}
+				var l1GI [256]l1KeyGISlot
 				var (
 					lastK    int64
 					lastGI   int
@@ -4258,34 +4263,218 @@ func (cp *CompiledPlan) execColumnarPairHashCountDistinct(
 					hasLastP bool
 				)
 				intTable := ws.intTable
-				runRow := func(r int) error {
-					k := ks[r]
-					var gi int
+				lookupGI := func(k int64) (int, error) {
 					if hasLastK && k == lastK {
-						gi = lastGI
-					} else {
-						var inserted bool
-						gi, inserted = intTable.findOrInsert(k)
-						if inserted && (len(intTable.keys)&63 == 0 || len(intTable.keys) == 1) {
-							nb := intTable.approxBytes()
-							if nb > ws.intTableBytes {
-								if err := addMem(nb - ws.intTableBytes); err != nil {
-									return err
-								}
-								ws.intTableBytes = nb
+						return lastGI, nil
+					}
+					hasLastP = false
+					slotIdx := uint8((uint64(k) * 0x9e3779b97f4a7c15) >> 56)
+					if s := l1GI[slotIdx]; s.giPlus1 != 0 && s.k == k {
+						gi := int(s.giPlus1 - 1)
+						lastK, lastGI, hasLastK = k, gi, true
+						return gi, nil
+					}
+					gi, inserted := intTable.findOrInsert(k)
+					if inserted && (len(intTable.keys)&63 == 0 || len(intTable.keys) == 1) {
+						nb := intTable.approxBytes()
+						if nb > ws.intTableBytes {
+							if err := addMem(nb - ws.intTableBytes); err != nil {
+								return 0, err
+							}
+							ws.intTableBytes = nb
+						}
+					}
+					if gi < math.MaxInt32 {
+						l1GI[slotIdx] = l1KeyGISlot{k: k, giPlus1: int32(gi + 1)}
+					}
+					lastK, lastGI, hasLastK = k, gi, true
+					return gi, nil
+				}
+
+				// Check whether all sibling aggregates are dense non-null int64 / count
+				// columns so we can hoist their []int64 slices outside the row loop.
+				type hoistedIntSib struct {
+					vals []int64
+					op   AggOp
+				}
+				var hoistedStack [8]hoistedIntSib
+				var hoisted []hoistedIntSib
+				allDenseIntSib := true
+				if numSib <= len(hoistedStack) {
+					hoisted = hoistedStack[:numSib]
+				} else {
+					hoisted = make([]hoistedIntSib, numSib)
+				}
+				for si, sp := range p.siblingAggs {
+					if sp.op == AggCountStar {
+						hoisted[si] = hoistedIntSib{op: AggCountStar}
+						continue
+					}
+					col := &batch.Columns[sp.colSlot]
+					if col.Missing != nil || col.Valid != nil {
+						allDenseIntSib = false
+						break
+					}
+					switch lockedSibKinds[si] {
+					case sibKindCountOnly:
+						hoisted[si] = hoistedIntSib{op: AggCountStar}
+					case sibKindInt64:
+						if len(col.Int64s) < n {
+							allDenseIntSib = false
+							break
+						}
+						hoisted[si] = hoistedIntSib{vals: col.Int64s[:n], op: sp.op}
+					default:
+						allDenseIntSib = false
+					}
+					if !allDenseIntSib {
+						break
+					}
+				}
+
+				// Specialize Q9's exact 3-sibling shape: 1 COUNT(*) + 2 int64 SUM/AVG
+				// in any slot order, unfiltered & all rows visible.
+				cSlot, s0Slot, s1Slot := -1, -1, -1
+				if allDenseIntSib && numSib == 3 && !batchHasFilter && batch.Visible == nil {
+					for si := 0; si < 3; si++ {
+						switch hoisted[si].op {
+						case AggCountStar:
+							if cSlot < 0 {
+								cSlot = si
+							}
+						case AggSum, AggAvg:
+							if s0Slot < 0 {
+								s0Slot = si
+							} else if s1Slot < 0 {
+								s1Slot = si
 							}
 						}
-						lastK, lastGI, hasLastK = k, gi, true
-						hasLastP = false
 					}
-					base := gi * numSib
-					safe, err := updateTypedAggsRow(batch, p.siblingAggs, lockedSibKinds, intTable.aggs[base:base+numSib], &intTable.strArena, r, sem, maxMem, &usedMem, &peakMem)
+				}
+
+				if cSlot >= 0 && s0Slot >= 0 && s1Slot >= 0 {
+					s0Vals := hoisted[s0Slot].vals
+					s1Vals := hoisted[s1Slot].vals
+					stage := ws.stage
+					stageLen := &ws.stageLen
+					for r := 0; r < n; r++ {
+						k := ks[r]
+						var gi int
+						if hasLastK && k == lastK {
+							gi = lastGI
+						} else {
+							var err error
+							gi, err = lookupGI(k)
+							if err != nil {
+								return err
+							}
+						}
+						base := gi * 3
+						dst := intTable.aggs[base : base+3]
+						dst[cSlot].count++
+						dst[s0Slot].addInt(s0Vals[r])
+						dst[s1Slot].addInt(s1Vals[r])
+
+						v := vs[r]
+						if hasLastP && v == lastV {
+							if r&1023 == 1023 {
+								if err := ctx.Err(); err != nil {
+									return err
+								}
+							}
+							continue
+						}
+						lastV, hasLastP = v, true
+						h := pairHash(k, v)
+						if partDedup != nil && !partDedup.disabled {
+							if partDedup.seenOrInsert(k, v, h) {
+								if r&1023 == 1023 {
+									if err := ctx.Err(); err != nil {
+										return err
+									}
+								}
+								continue
+							}
+						} else if sc != nil {
+							ci := h & pairSeenCacheMask
+							if sc.valid[ci] != 0 && sc.pairs[ci].k == k && sc.pairs[ci].v == v {
+								if r&1023 == 1023 {
+									if err := ctx.Err(); err != nil {
+										return err
+									}
+								}
+								continue
+							}
+							sc.valid[ci] = 1
+							sc.pairs[ci] = pairHashKV{k: k, v: v}
+						}
+						pi := h >> partShift
+						sn := stageLen[pi]
+						sBase := int(pi) << stageShift
+						stage[sBase+int(sn)] = pairHashKV{k: k, v: v}
+						sn++
+						if int(sn) == stageCap {
+							if err := flushStageToChunk(ws, pi, stage[sBase:sBase+stageCap]); err != nil {
+								return err
+							}
+							sn = 0
+						}
+						stageLen[pi] = sn
+						if r&1023 == 1023 {
+							if err := ctx.Err(); err != nil {
+								return err
+							}
+						}
+					}
+					if nb := intTable.approxBytes(); nb > ws.intTableBytes {
+						if err := addMem(nb - ws.intTableBytes); err != nil {
+							return err
+						}
+						ws.intTableBytes = nb
+					}
+					return nil
+				}
+
+				runRow := func(r int) error {
+					k := ks[r]
+					gi, err := lookupGI(k)
 					if err != nil {
 						return err
 					}
-					if !safe {
-						fallbackHit.Store(true)
-						return errUnnestEarlyStop
+					base := gi * numSib
+					if allDenseIntSib {
+						dst := intTable.aggs[base : base+numSib]
+						for si := range hoisted {
+							acc := &dst[si]
+							hSpec := &hoisted[si]
+							switch hSpec.op {
+							case AggCountStar:
+								acc.count++
+							case AggSum, AggAvg:
+								acc.addInt(hSpec.vals[r])
+							case AggMin:
+								val := hSpec.vals[r]
+								if acc.count == 0 || val < acc.ext {
+									acc.ext = val
+								}
+								acc.count++
+							case AggMax:
+								val := hSpec.vals[r]
+								if acc.count == 0 || val > acc.ext {
+									acc.ext = val
+								}
+								acc.count++
+							}
+						}
+					} else {
+						safe, uerr := updateTypedAggsRow(batch, p.siblingAggs, lockedSibKinds, intTable.aggs[base:base+numSib], &intTable.strArena, r, sem, maxMem, &usedMem, &peakMem)
+						if uerr != nil {
+							return uerr
+						}
+						if !safe {
+							fallbackHit.Store(true)
+							return errUnnestEarlyStop
+						}
 					}
 					v := vs[r]
 					if hasLastP && v == lastV {

@@ -470,6 +470,115 @@ func TestStageSnapshot_RejectsSymlinkedStorageDir(t *testing.T) {
 	}
 }
 
+func TestStageSnapshot_RejectsUnfinishedIndexSwap(t *testing.T) {
+	ctx := context.Background()
+	for _, artifact := range indexSwapArtifactNames {
+		t.Run(artifact, func(t *testing.T) {
+			srcDir := t.TempDir()
+			dstDir := t.TempDir()
+			if err := os.WriteFile(filepath.Join(srcDir, "index.db"), []byte("root-v1"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(srcDir, artifact), []byte("swap-in-progress"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := populateSnapshotStageOnce(ctx, srcDir, dstDir); !errors.Is(err, errUnfinishedIndexSwap) {
+				t.Fatalf("expected errUnfinishedIndexSwap for %s, got %v", artifact, err)
+			}
+		})
+	}
+
+	// End-to-end live DB with index.db.new.ready fails closed after retries.
+	dbDir := filepath.Join(t.TempDir(), "live-swap")
+	d := openStagingTestDB(t, dbDir)
+	defer func() { _ = d.Close() }()
+	if err := os.WriteFile(filepath.Join(dbDir, "index.db.new.ready"), []byte("pending"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if dir, cleanup, err := StageSnapshotDir(ctx, dbDir, StageDirOptions{
+		Checkpoint: func(context.Context) error { return d.Checkpoint() },
+	}); err == nil {
+		cleanup()
+		t.Fatalf("expected error for live DB with index.db.new.ready, got dir=%q", dir)
+	} else if !errors.Is(err, errUnfinishedIndexSwap) {
+		t.Fatalf("expected wrapped errUnfinishedIndexSwap, got %v", err)
+	}
+}
+
+func TestStageSnapshot_DistinctVolumesAndSameFileAncestors(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		baseVol string
+		tgtVol  string
+		want    bool
+	}{
+		{name: "different_drive_letters", baseVol: "D:", tgtVol: "C:", want: true},
+		{name: "same_drive_different_case", baseVol: "C:", tgtVol: "c:", want: false},
+		{name: "non_volume_posix", baseVol: "", tgtVol: "", want: false},
+		{name: "one_empty_one_volume", baseVol: "D:", tgtVol: "", want: true},
+		{name: "distinct_unc_shares", baseVol: `\\srv\a`, tgtVol: `\\srv\b`, want: true},
+	} {
+		if got := hasDistinctWindowsVolumes(tc.baseVol, tc.tgtVol); got != tc.want {
+			t.Errorf("%s: hasDistinctWindowsVolumes(%q, %q) = %t, want %t", tc.name, tc.baseVol, tc.tgtVol, got, tc.want)
+		}
+	}
+
+	// Ancestor os.SameFile detects directory aliases even when lexical paths differ.
+	realBase := filepath.Join(t.TempDir(), "Store")
+	if err := os.MkdirAll(realBase, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	alias := filepath.Join(t.TempDir(), "store-alias")
+	if err := os.Symlink(realBase, alias); err != nil {
+		t.Fatal(err)
+	}
+	inside, err := isSameOrWithinDir(realBase, filepath.Join(alias, "nested", "nonexistent"))
+	if err != nil {
+		t.Fatalf("isSameOrWithinDir: %v", err)
+	}
+	if !inside {
+		t.Fatalf("expected ancestor os.SameFile check to detect %q as inside %q", filepath.Join(alias, "nested", "nonexistent"), realBase)
+	}
+}
+
+func TestStageSnapshot_PrivateClosedRestoredSnapshotWithoutLock(t *testing.T) {
+	ctx := context.Background()
+	srcDir := filepath.Join(t.TempDir(), "src")
+	d := openStagingTestDB(t, srcDir)
+	backend := NewMemoryBackend()
+	if _, err := PublishSnapshot(ctx, d, srcDir, backend, "portable/p1", PublishOptions{SnapshotID: "snap-1"}); err != nil {
+		_ = d.Close()
+		t.Fatalf("PublishSnapshot: %v", err)
+	}
+	if err := d.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	restoredDir := filepath.Join(t.TempDir(), "restored")
+	if _, _, err := RestoreSnapshot(ctx, backend, "portable/p1", restoredDir); err != nil {
+		t.Fatalf("RestoreSnapshot: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(restoredDir, snapshotStageLockFileName)); !os.IsNotExist(err) {
+		t.Fatalf("expected restored portable dir to have no LOCK file, stat err=%v", err)
+	}
+
+	// Without explicit PrivateClosed opt-in, missing LOCK must fail closed.
+	if dir, cleanup, err := StageSnapshotDir(ctx, restoredDir, StageDirOptions{}); err == nil {
+		cleanup()
+		t.Fatalf("expected missing LOCK without PrivateClosed to fail, got dir=%q", dir)
+	}
+
+	// With explicit PrivateClosed opt-in, staging succeeds and copies index.db.
+	staged, cleanup, err := StageSnapshotDir(ctx, restoredDir, StageDirOptions{PrivateClosed: true})
+	if err != nil {
+		t.Fatalf("StageSnapshotDir(PrivateClosed: true): %v", err)
+	}
+	defer cleanup()
+	if _, err := os.Stat(filepath.Join(staged, "index.db")); err != nil {
+		t.Fatalf("expected index.db in staged portable snapshot: %v", err)
+	}
+}
+
 func TestStageSnapshot_RejectsStagingInsideDBDir(t *testing.T) {
 	ctx := context.Background()
 	dbDir := filepath.Join(t.TempDir(), "db")

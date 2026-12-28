@@ -21,7 +21,17 @@ import (
 // ErrStagingBudgetExceeded indicates snapshot staging exceeded StageDirOptions.MaxBytes.
 var ErrStagingBudgetExceeded = errors.New("objstore: snapshot staging exceeded max bytes budget")
 
-var errSnapshotSymlink = errors.New("objstore: symlink is not supported in snapshot staging")
+var (
+	errSnapshotSymlink     = errors.New("objstore: symlink is not supported in snapshot staging")
+	errUnfinishedIndexSwap = errors.New("objstore: unfinished index swap artifact present")
+
+	indexSwapArtifactNames = []string{
+		"index.db.new",
+		"index.db.bak",
+		"index.db.new.ready",
+		"index.db.primary.new",
+	}
+)
 
 const (
 	maxLiveSnapshotStageAttempts = 5
@@ -44,6 +54,13 @@ type StageDirOptions struct {
 	// (so acknowledged writes are flushed out of wal/ before staging); closed or
 	// read-only stores verified via db.PrepareSnapshot may leave it nil.
 	Checkpoint func(context.Context) error
+	// PrivateClosed asserts that dbDir is an exclusively owned, closed directory
+	// (such as a portable snapshot installed by RestoreSnapshot, which has no
+	// LOCK file). When true and db.PrepareSnapshot fails because LOCK is
+	// missing, StageSnapshotDir verifies no unfinished index swap artifacts
+	// exist and stages with metadata/inventory verification directly. Never set
+	// this for a directory that a live writer may open concurrently.
+	PrivateClosed bool
 }
 
 // ValidateStagingRootAgainstDirs checks that stagingRoot is not equal to or
@@ -194,12 +211,71 @@ func resolvePathWithMissingTail(p string) (string, error) {
 	}
 }
 
+func hasDistinctWindowsVolumes(baseVol, targetVol string) bool {
+	return (baseVol != "" || targetVol != "") && !strings.EqualFold(baseVol, targetVol)
+}
+
 func isSameOrWithinDir(baseDir, targetDir string) (bool, error) {
-	rel, err := filepath.Rel(filepath.Clean(baseDir), filepath.Clean(targetDir))
+	baseClean := filepath.Clean(baseDir)
+	targetClean := filepath.Clean(targetDir)
+	if hasDistinctWindowsVolumes(filepath.VolumeName(baseClean), filepath.VolumeName(targetClean)) {
+		return false, nil
+	}
+	rel, err := filepath.Rel(baseClean, targetClean)
 	if err != nil {
 		return false, err
 	}
-	return rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))), nil
+	if rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))) {
+		return true, nil
+	}
+	// Also compare directory identities across existing ancestors so
+	// case-insensitive filesystem aliases (e.g. /data/Store vs
+	// /data/store/staging) are rejected even when lexical paths differ.
+	baseInfo, err := os.Stat(baseClean)
+	if err != nil {
+		return false, nil
+	}
+	cur := targetClean
+	for {
+		curInfo, statErr := os.Stat(cur)
+		if statErr == nil {
+			if os.SameFile(curInfo, baseInfo) {
+				return true, nil
+			}
+		} else if !errors.Is(statErr, os.ErrNotExist) {
+			return false, statErr
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			break
+		}
+		cur = parent
+	}
+	return false, nil
+}
+
+func checkNoUnfinishedIndexSwap(dir string) error {
+	for _, name := range indexSwapArtifactNames {
+		if _, err := os.Lstat(filepath.Join(dir, name)); err == nil {
+			return fmt.Errorf("%w: %s", errUnfinishedIndexSwap, name)
+		} else if !os.IsNotExist(err) {
+			return err
+		}
+	}
+	return nil
+}
+
+func isMissingLockErr(err error) bool {
+	var pe *fs.PathError
+	return errors.As(err, &pe) && errors.Is(pe.Err, os.ErrNotExist) && filepath.Base(pe.Path) == snapshotStageLockFileName
+}
+
+func isMissingCanonicalIndexDuringSwap(dir string, err error) bool {
+	var pe *fs.PathError
+	if !errors.As(err, &pe) || !errors.Is(pe.Err, os.ErrNotExist) || filepath.Base(pe.Path) != "index.db" {
+		return false
+	}
+	return errors.Is(checkNoUnfinishedIndexSwap(dir), errUnfinishedIndexSwap)
 }
 
 // StageSnapshotDir optionally checkpoints dbDir and materializes an isolated
@@ -319,10 +395,26 @@ func StageSnapshotDir(ctx context.Context, dbDir string, opts StageDirOptions) (
 	if prepErr == nil {
 		return stageDir, cleanup, nil
 	}
-	if !errors.Is(prepErr, db.ErrLocked) {
+	if opts.PrivateClosed && isMissingLockErr(prepErr) {
+		if err := checkNoUnfinishedIndexSwap(resolvedDir); err != nil {
+			cleanup()
+			return "", nil, err
+		}
+		if err := populateSnapshotStageOnceWithHookAndBudget(ctx, resolvedDir, stageDir, opts.MaxBytes, nil); err != nil {
+			cleanup()
+			return "", nil, err
+		}
+		return stageDir, cleanup, nil
+	}
+	missingDuringLiveSwap := opts.Checkpoint != nil && isMissingCanonicalIndexDuringSwap(resolvedDir, prepErr)
+	if !errors.Is(prepErr, db.ErrLocked) && !missingDuringLiveSwap {
 		cleanup()
 		return "", nil, prepErr
 	}
+	// Note: internal/lockfile.AcquireShared uses a mode-less processLocks map,
+	// so in-process shared/read-only handles also surface as db.ErrLocked.
+	// Require Checkpoint on the live fallback so uncheckpointed cached writes
+	// in wal/ are never silently omitted.
 	if opts.Checkpoint == nil {
 		cleanup()
 		return "", nil, fmt.Errorf("objstore: live locked database %q requires StageDirOptions.Checkpoint: %w", resolvedDir, db.ErrLocked)
@@ -397,6 +489,9 @@ func populateSnapshotStageOnceWithHook(ctx context.Context, srcDir, dstDir strin
 }
 
 func populateSnapshotStageOnceWithHookAndBudget(ctx context.Context, srcDir, dstDir string, maxBytes int64, beforeCopyMeta func()) error {
+	if err := checkNoUnfinishedIndexSwap(srcDir); err != nil {
+		return err
+	}
 	metaFiles, immutableFiles, err := walkSnapshotFiles(ctx, srcDir)
 	if err != nil {
 		return err
@@ -476,8 +571,12 @@ func populateSnapshotStageOnceWithHookAndBudget(ctx context.Context, srcDir, dst
 	}
 
 	// Re-walk BOTH metadata and immutable files and verify:
-	// 1. Metadata file set and SHA-256 digests are unchanged (no root publish or rewrite).
-	// 2. Immutable file set, size, mtime, and inode are unchanged (no new/deleted/replaced/grown segment).
+	// 1. No unfinished index swap artifacts appeared during staging.
+	// 2. Metadata file set and SHA-256 digests are unchanged (no root publish or rewrite).
+	// 3. Immutable file set, size, mtime, and inode are unchanged (no new/deleted/replaced/grown segment).
+	if err := checkNoUnfinishedIndexSwap(srcDir); err != nil {
+		return err
+	}
 	postMetaFiles, postImmFiles, err := walkSnapshotFiles(ctx, srcDir)
 	if err != nil {
 		return err

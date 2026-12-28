@@ -943,18 +943,25 @@ func TestPGIndexDef_MultiNeGuardVectorReprAndOIDCollision(t *testing.T) {
 		}
 		db := tdbsql.OpenDB(mgr)
 		t.Cleanup(func() { _ = db.Close() })
-		var oid int64
-		if err := db.QueryRow(`SELECT oid FROM pg_catalog.pg_class WHERE relname = 'sub.idx' AND relkind = 'i' LIMIT 1`).Scan(&oid); err != nil {
-			t.Fatalf("lookup oid: %v", err)
+		var oidA, oidB int64
+		if err := db.QueryRow(`SELECT oid FROM pg_catalog.pg_class WHERE relname = 'sub.idx' AND relkind = 'i' LIMIT 1`).Scan(&oidA); err != nil {
+			t.Fatalf("lookup oidA: %v", err)
 		}
-		var got string
-		err = db.QueryRow(`SELECT pg_get_indexdef($1, 0, false)`, oid).Scan(&got)
-		if err == nil || !strings.Contains(err.Error(), "collides") {
-			t.Fatalf("expected OID collision error, got (%q, %v)", got, err)
+		if err := db.QueryRow(`SELECT oid FROM pg_catalog.pg_class WHERE relname = 'idx' AND relkind = 'i' LIMIT 1`).Scan(&oidB); err != nil {
+			t.Fatalf("lookup oidB: %v", err)
 		}
-		err = db.QueryRow(`SELECT pg_get_indexdef($1, 1, false)`, oid).Scan(&got)
-		if err == nil || !strings.Contains(err.Error(), "collides") {
-			t.Fatalf("expected OID collision error on col 1, got (%q, %v)", got, err)
+		if oidA == oidB {
+			t.Fatalf("expected distinct OIDs for coltbl/sub.idx and coltbl.sub/idx, both got %d", oidA)
+		}
+		var gotA, gotB string
+		if err := db.QueryRow(`SELECT pg_get_indexdef($1, 0, false)`, oidA).Scan(&gotA); err != nil {
+			t.Fatalf("pg_get_indexdef(oidA): %v", err)
+		}
+		if err := db.QueryRow(`SELECT pg_get_indexdef($1, 0, false)`, oidB).Scan(&gotB); err != nil {
+			t.Fatalf("pg_get_indexdef(oidB): %v", err)
+		}
+		if !strings.Contains(gotA, `"sub.idx"`) || !strings.Contains(gotB, `idx`) || !strings.Contains(gotB, `coltbl.sub`) {
+			t.Fatalf("unexpected indexdefs: gotA=%q gotB=%q", gotA, gotB)
 		}
 	})
 }

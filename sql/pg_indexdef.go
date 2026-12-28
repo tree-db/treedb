@@ -420,7 +420,7 @@ func (cache *pgIndexDefCache) load(ctx context.Context) (map[int64]resolvedPGInd
 					idxCols = []resolvedPGIndexCol{{name: idx.Field}}
 				}
 				btreeOpts, btreeErr := buildBtreeIndexOptions(meta, idx, idxCols)
-				putPGIndexDef(m, oids.get("index", meta.Name+"."+idx.Name), resolvedPGIndexDef{
+				putPGIndexDef(m, oids.get("index", catalogTableObjectKey(meta.Name, idx.Name)), resolvedPGIndexDef{
 					kind:          pgIndexKindBtree,
 					schema:        schema,
 					table:         relName,
@@ -442,7 +442,7 @@ func (cache *pgIndexDefCache) load(ctx context.Context) (map[int64]resolvedPGInd
 					}
 				}
 				textOpts, textErr := buildTextIndexOptions(idx)
-				putPGIndexDef(m, oids.get("index", meta.Name+"."+idx.Name), resolvedPGIndexDef{
+				putPGIndexDef(m, oids.get("index", catalogTableObjectKey(meta.Name, idx.Name)), resolvedPGIndexDef{
 					kind:                pgIndexKindText,
 					schema:              schema,
 					table:               relName,
@@ -459,7 +459,7 @@ func (cache *pgIndexDefCache) load(ctx context.Context) (map[int64]resolvedPGInd
 					idxCols = []resolvedPGIndexCol{{name: idx.Field}}
 				}
 				vecOpts, vecErr := buildVectorIndexOptions(idx)
-				putPGIndexDef(m, oids.get("index", meta.Name+"."+idx.Name), resolvedPGIndexDef{
+				putPGIndexDef(m, oids.get("index", catalogTableObjectKey(meta.Name, idx.Name)), resolvedPGIndexDef{
 					kind:          pgIndexKindVector,
 					schema:        schema,
 					table:         relName,

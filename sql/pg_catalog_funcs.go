@@ -574,17 +574,17 @@ func evalToRegClass(ctx context.Context, sessionLookup func(string) (string, boo
 			}
 			for _, idx := range meta.Indexes {
 				if idx.Name == wantRel {
-					return oids.get("index", meta.Name+"."+idx.Name), true
+					return oids.get("index", catalogTableObjectKey(meta.Name, idx.Name)), true
 				}
 			}
 			for _, idx := range meta.TextIndexes {
 				if idx.Name == wantRel {
-					return oids.get("index", meta.Name+"."+idx.Name), true
+					return oids.get("index", catalogTableObjectKey(meta.Name, idx.Name)), true
 				}
 			}
 			for _, idx := range meta.VectorIndexes {
 				if idx.Name == wantRel {
-					return oids.get("index", meta.Name+"."+idx.Name), true
+					return oids.get("index", catalogTableObjectKey(meta.Name, idx.Name)), true
 				}
 			}
 		}

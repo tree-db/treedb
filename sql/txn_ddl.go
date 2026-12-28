@@ -1139,6 +1139,26 @@ func (c *sqlConn) execAlterTableInTx(ctx context.Context, stmt *AlterTableStmt) 
 	}
 	meta, err := c.activeTx.Meta(stmt.Table)
 	if err != nil {
+		if errors.Is(err, collections.ErrTxnUnsupportedSchema) {
+			if col := openCollectionOptionalInTx(c.connector.mgr, c.activeTx, stmt.Table); col != nil {
+				cm := col.Meta()
+				if cm.Options.RowSchema == nil && collections.InferCollectionEngine(cm) == collections.EngineDocument {
+					allDrop := len(stmt.Actions) > 0
+					for _, act := range stmt.Actions {
+						if act.Kind != AlterActionDropConstraint {
+							allDrop = false
+							break
+						}
+					}
+					if allDrop {
+						return nil, &SQLStateError{
+							Code:    "0A000",
+							Message: "ALTER TABLE ... DROP CONSTRAINT on ENGINE = document is not supported inside a transaction; execute outside a transaction",
+						}
+					}
+				}
+			}
+		}
 		return nil, err
 	}
 	engine := collections.InferCollectionEngine(meta)
@@ -1146,6 +1166,17 @@ func (c *sqlConn) execAlterTableInTx(ctx context.Context, stmt *AlterTableStmt) 
 		return nil, fmt.Errorf("%w: ALTER TABLE is not supported on typed column tables or tables with column sidecars or vector indexes", ErrUnsupportedSQL)
 	}
 	if meta.Options.RowSchema == nil {
+		if engine == collections.EngineDocument {
+			for _, act := range stmt.Actions {
+				if act.Kind != AlterActionDropConstraint {
+					return nil, fmt.Errorf("%w: ALTER TABLE DROP/ALTER COLUMN requires a strict row schema (ENGINE = row or hybrid)", ErrUnsupportedSQL)
+				}
+			}
+			return nil, &SQLStateError{
+				Code:    "0A000",
+				Message: "ALTER TABLE ... DROP CONSTRAINT on ENGINE = document is not supported inside a transaction; execute outside a transaction",
+			}
+		}
 		return nil, fmt.Errorf("%w: ALTER TABLE DROP/ALTER COLUMN requires a strict row schema (ENGINE = row or hybrid)", ErrUnsupportedSQL)
 	}
 

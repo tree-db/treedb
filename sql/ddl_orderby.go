@@ -503,6 +503,20 @@ func execShowCreateTableInTx(ctx context.Context, mgr *collections.CollectionMan
 	return execShowCreateTableInTxWithDefault(ctx, mgr, tx, table, collections.CompressionBalanceAuto)
 }
 
+func validateShowCreateTableSupported(meta collections.CollectionMeta) error {
+	if meta.Options.RowSchema == nil && collections.InferCollectionEngine(meta) == collections.EngineDocument {
+		for _, idx := range meta.Indexes {
+			if idx.Constraint && idx.Unique {
+				return &SQLStateError{
+					Code:    "0A000",
+					Message: fmt.Sprintf("SHOW CREATE TABLE does not yet support ENGINE = document table %q with UNIQUE constraints (column SQL types are not persisted)", meta.Name),
+				}
+			}
+		}
+	}
+	return nil
+}
+
 func execShowCreateTableInTxWithDefault(ctx context.Context, mgr *collections.CollectionManager, tx *collections.Transaction, table string, defaultProfile collections.CompressionBalanceProfile) (driver.Rows, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -514,6 +528,9 @@ func execShowCreateTableInTxWithDefault(ctx context.Context, mgr *collections.Co
 			}
 			if st.StagedDropped {
 				return nil, fmt.Errorf("treedb/sql: table %q does not exist", table)
+			}
+			if err := validateShowCreateTableSupported(st.Meta); err != nil {
+				return nil, err
 			}
 			return &showCreateTableRows{
 				table:     st.Meta.Name,
@@ -540,6 +557,9 @@ func execShowCreateTableWithDefault(ctx context.Context, mgr *collections.Collec
 		return nil, fmt.Errorf("treedb/sql: table %q does not exist: %w", table, err)
 	}
 	meta := col.Meta()
+	if err := validateShowCreateTableSupported(meta); err != nil {
+		return nil, err
+	}
 	return &showCreateTableRows{
 		table:     meta.Name,
 		createDDL: formatShowCreateTableWithProfileAndDefault(meta, lookupEffectiveTableCompressionProfile(mgr, meta), defaultProfile),

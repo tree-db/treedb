@@ -143,10 +143,14 @@ func (c *connHandler) beginActiveExplicitTx(opts *stdsql.TxOptions) error {
 func (c *connHandler) commitActiveExplicitTx() error {
 	if c.directSess != nil {
 		c.directTx = false
-		return c.directSess.Commit()
+		return c.directSess.CommitContext(c.baseDatabaseCtx())
 	}
 	tx := c.tx
 	c.tx = nil
+	if err := c.flushBufferedReplies(); err != nil {
+		_ = tx.Rollback()
+		return err
+	}
 	return tx.Commit()
 }
 

@@ -725,7 +725,7 @@ type connHandler struct {
 	// avoid per-statement closure and context.WithValue allocations on hot paths.
 	lookupSessionParamFn     func(string) (string, bool)
 	setSessionParamFn        func(name, value string, isLocal, reset bool) (string, error)
-	flushBufferedRepliesFn   func()
+	flushBufferedRepliesFn   func() error
 	activeCtx                context.Context
 	activeCtxDB              string
 	activeCtxImplicit        bool
@@ -796,11 +796,11 @@ func (c *connHandler) ensureSessionParamFns() {
 	}
 }
 
-func (c *connHandler) flushBufferedReplies() {
+func (c *connHandler) flushBufferedReplies() error {
 	if c == nil || c.wc == nil || c.wc.w == nil || c.wc.w.Buffered() == 0 {
-		return
+		return nil
 	}
-	_ = c.wc.flush()
+	return c.wc.flush()
 }
 
 func (c *connHandler) baseDatabaseCtx() context.Context {
@@ -2610,11 +2610,15 @@ func (c *connHandler) commitImplicitTx() error {
 	var err error
 	if c.directImplicit {
 		c.directImplicit = false
-		err = c.directSess.Commit()
+		err = c.directSess.CommitContext(c.baseDatabaseCtx())
 	} else {
 		tx := c.implicitTx
 		c.implicitTx = nil
-		err = tx.Commit()
+		if err = c.flushBufferedReplies(); err != nil {
+			_ = tx.Rollback()
+		} else {
+			err = tx.Commit()
+		}
 	}
 	c.finishIsolation(err == nil)
 	if err != nil {

@@ -557,6 +557,204 @@ func TestW26_PipelineFlushBeforeAdvisoryLockWait(t *testing.T) {
 	}
 }
 
+func TestW26_PipelineFlushBeforeDDLBarrierAndStagedDDLCommit(t *testing.T) {
+	env := w11_2_startNativeRelaxedServer(t)
+	setup := dialPG(t, "tcp", env.addr, false)
+	defer setup.close()
+	if _, err := setup.nc.Write(encodeSimpleQueryMsg("CREATE TABLE t_ddl_base (id INT PRIMARY KEY)")); err != nil {
+		t.Fatalf("setup create: %v", err)
+	}
+	if res := readOneSimpleReply(t, setup); res.err != nil {
+		t.Fatalf("setup create err: %v", res.err)
+	}
+
+	t.Run("direct_create_table", func(t *testing.T) {
+		holder := dialPG(t, "tcp", env.addr, false)
+		defer holder.close()
+		for _, q := range []string{"BEGIN", "INSERT INTO t_ddl_base (id) VALUES (1)"} {
+			if _, err := holder.nc.Write(encodeSimpleQueryMsg(q)); err != nil {
+				t.Fatalf("holder write %q: %v", q, err)
+			}
+			if res := readOneSimpleReply(t, holder); res.err != nil {
+				t.Fatalf("holder %q err: %v", q, res.err)
+			}
+		}
+
+		waiter := dialPG(t, "tcp", env.addr, false)
+		defer waiter.close()
+		var batch []byte
+		batch = append(batch, encodeSimpleQueryMsg("SELECT 1")...)
+		batch = append(batch, encodeSimpleQueryMsg("CREATE TABLE t_ddl_direct (id INT PRIMARY KEY)")...)
+		if _, err := waiter.nc.Write(batch); err != nil {
+			t.Fatalf("waiter batch: %v", err)
+		}
+		_ = waiter.nc.SetReadDeadline(time.Now().Add(5 * time.Second))
+		res1 := readOneSimpleReply(t, waiter)
+		if res1.err != nil || len(res1.rows) != 1 || string(res1.rows[0][0]) != "1" {
+			t.Fatalf("waiter q1 got (%v, %v), want 1", res1.rows, res1.err)
+		}
+
+		if _, err := holder.nc.Write(encodeSimpleQueryMsg("COMMIT")); err != nil {
+			t.Fatalf("holder commit write: %v", err)
+		}
+		if res := readOneSimpleReply(t, holder); res.err != nil {
+			t.Fatalf("holder commit err: %v", res.err)
+		}
+		if res2 := readOneSimpleReply(t, waiter); res2.err != nil {
+			t.Fatalf("waiter direct DDL err: %v", res2.err)
+		}
+	})
+
+	t.Run("staged_ddl_commit", func(t *testing.T) {
+		holder := dialPG(t, "tcp", env.addr, false)
+		defer holder.close()
+		for _, q := range []string{"BEGIN", "INSERT INTO t_ddl_base (id) VALUES (2)"} {
+			if _, err := holder.nc.Write(encodeSimpleQueryMsg(q)); err != nil {
+				t.Fatalf("holder write %q: %v", q, err)
+			}
+			if res := readOneSimpleReply(t, holder); res.err != nil {
+				t.Fatalf("holder %q err: %v", q, res.err)
+			}
+		}
+
+		waiter := dialPG(t, "tcp", env.addr, false)
+		defer waiter.close()
+		for _, q := range []string{"BEGIN", "CREATE TABLE t_ddl_staged (id INT PRIMARY KEY)"} {
+			if _, err := waiter.nc.Write(encodeSimpleQueryMsg(q)); err != nil {
+				t.Fatalf("waiter setup %q: %v", q, err)
+			}
+			if res := readOneSimpleReply(t, waiter); res.err != nil {
+				t.Fatalf("waiter setup %q err: %v", q, res.err)
+			}
+		}
+		var batch []byte
+		batch = append(batch, encodeSimpleQueryMsg("SELECT 1")...)
+		batch = append(batch, encodeSimpleQueryMsg("COMMIT")...)
+		if _, err := waiter.nc.Write(batch); err != nil {
+			t.Fatalf("waiter batch: %v", err)
+		}
+		_ = waiter.nc.SetReadDeadline(time.Now().Add(5 * time.Second))
+		res1 := readOneSimpleReply(t, waiter)
+		if res1.err != nil || len(res1.rows) != 1 || string(res1.rows[0][0]) != "1" {
+			t.Fatalf("waiter q1 got (%v, %v), want 1", res1.rows, res1.err)
+		}
+
+		if _, err := holder.nc.Write(encodeSimpleQueryMsg("COMMIT")); err != nil {
+			t.Fatalf("holder commit write: %v", err)
+		}
+		if res := readOneSimpleReply(t, holder); res.err != nil {
+			t.Fatalf("holder commit err: %v", res.err)
+		}
+		if res2 := readOneSimpleReply(t, waiter); res2.err != nil {
+			t.Fatalf("waiter staged DDL commit err: %v", res2.err)
+		}
+	})
+}
+
+func TestW26_PipelineFlushBeforeBatchRowLockWait(t *testing.T) {
+	env := w11_2_startNativeRelaxedServer(t)
+	setup := dialPG(t, "tcp", env.addr, false)
+	defer setup.close()
+	for _, q := range []string{
+		"CREATE TABLE t_batch_lock (id INT PRIMARY KEY, v INT)",
+		"INSERT INTO t_batch_lock (id, v) VALUES (1, 10), (2, 20), (3, 30)",
+	} {
+		if _, err := setup.nc.Write(encodeSimpleQueryMsg(q)); err != nil {
+			t.Fatalf("setup %q: %v", q, err)
+		}
+		if res := readOneSimpleReply(t, setup); res.err != nil {
+			t.Fatalf("setup %q err: %v", q, res.err)
+		}
+	}
+
+	holder := dialPG(t, "tcp", env.addr, false)
+	defer holder.close()
+	for _, q := range []string{"BEGIN", "SELECT id FROM t_batch_lock WHERE id = 2 FOR UPDATE"} {
+		if _, err := holder.nc.Write(encodeSimpleQueryMsg(q)); err != nil {
+			t.Fatalf("holder %q: %v", q, err)
+		}
+		if res := readOneSimpleReply(t, holder); res.err != nil {
+			t.Fatalf("holder %q err: %v", q, res.err)
+		}
+	}
+
+	waiter := dialPG(t, "tcp", env.addr, false)
+	defer waiter.close()
+	var batch []byte
+	batch = append(batch, encodeSimpleQueryMsg("SELECT 1")...)
+	batch = append(batch, encodeSimpleQueryMsg("SELECT id FROM t_batch_lock WHERE id IN (2, 3) FOR UPDATE")...)
+	if _, err := waiter.nc.Write(batch); err != nil {
+		t.Fatalf("waiter batch: %v", err)
+	}
+	_ = waiter.nc.SetReadDeadline(time.Now().Add(5 * time.Second))
+	res1 := readOneSimpleReply(t, waiter)
+	if res1.err != nil || len(res1.rows) != 1 || string(res1.rows[0][0]) != "1" {
+		t.Fatalf("waiter q1 got (%v, %v), want 1", res1.rows, res1.err)
+	}
+
+	if _, err := holder.nc.Write(encodeSimpleQueryMsg("COMMIT")); err != nil {
+		t.Fatalf("holder commit: %v", err)
+	}
+	if res := readOneSimpleReply(t, holder); res.err != nil {
+		t.Fatalf("holder commit err: %v", res.err)
+	}
+	res2 := readOneSimpleReply(t, waiter)
+	if res2.err != nil || len(res2.rows) != 2 {
+		t.Fatalf("waiter batch lock got (%v, %v), want 2 rows", res2.rows, res2.err)
+	}
+}
+
+func TestW26_FailedPreWaitFlushAbortsWait(t *testing.T) {
+	env := startTestServer(t, Config{})
+	holder := dialPG(t, "tcp", env.addr, false)
+	defer holder.close()
+	if _, err := holder.nc.Write(encodeSimpleQueryMsg("SELECT pg_advisory_lock(77)")); err != nil {
+		t.Fatalf("holder lock: %v", err)
+	}
+	if res := readOneSimpleReply(t, holder); res.err != nil {
+		t.Fatalf("holder lock err: %v", res.err)
+	}
+
+	directSess, err := env.srv.connector.OpenDirectSession()
+	if err != nil {
+		t.Fatalf("OpenDirectSession: %v", err)
+	}
+	writeErr := io.ErrClosedPipe
+	ch := &connHandler{
+		srv:        env.srv,
+		wc:         &wireConn{w: bufio.NewWriterSize(failingWriter{err: writeErr}, 4096)},
+		directSess: directSess,
+		txState:    'I',
+		params:     map[string]string{"database": "treedb"},
+		session:    map[string]string{},
+		stmts:      make(map[string]*preparedStmt),
+		portals:    make(map[string]*portal),
+	}
+	defer ch.cleanup()
+	if err := ch.wc.writeReadyForQuery('I'); err != nil {
+		t.Fatalf("buffer reply: %v", err)
+	}
+	ctx := ch.baseDatabaseCtx()
+	_, execErr := directSess.ExecDirect(ctx, "SELECT pg_advisory_lock(77)", nil, nil)
+	if execErr == nil {
+		t.Fatalf("expected failed pre-wait flush to abort advisory lock wait")
+	}
+	if _, err := holder.nc.Write(encodeSimpleQueryMsg("SELECT pg_advisory_unlock(77)")); err != nil {
+		t.Fatalf("holder unlock: %v", err)
+	}
+	if res := readOneSimpleReply(t, holder); res.err != nil {
+		t.Fatalf("holder unlock err: %v", res.err)
+	}
+}
+
+type failingWriter struct {
+	err error
+}
+
+func (f failingWriter) Write([]byte) (int, error) {
+	return 0, f.err
+}
+
 func BenchmarkW26_LookupSessionParam(b *testing.B) {
 	c := &connHandler{
 		session: map[string]string{

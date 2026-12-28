@@ -454,7 +454,14 @@ func (t *advisoryLockTable) lock(ctx context.Context, owner *sqlConn, k advisory
 		t.mu.Unlock()
 		owner.advisoryMu.Unlock()
 
-		collections.NotifyBeforeLockWait(ctx)
+		if err := collections.NotifyBeforeLockWait(ctx); err != nil {
+			t.mu.Lock()
+			clearWaitLocked(true)
+			t.removeWaiterLocked(e, waitCh)
+			t.cleanupIfEmptyLocked(k, e)
+			t.mu.Unlock()
+			return err
+		}
 		if checkDisconnect != nil && ticker == nil {
 			ticker = time.NewTicker(25 * time.Millisecond)
 			defer ticker.Stop()

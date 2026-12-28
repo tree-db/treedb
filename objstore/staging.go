@@ -27,9 +27,10 @@ import (
 var ErrStagingBudgetExceeded = errors.New("objstore: snapshot staging exceeded max bytes budget")
 
 var (
-	errSnapshotSymlink     = errors.New("objstore: symlink is not supported in snapshot staging")
-	errUnfinishedIndexSwap = errors.New("objstore: unfinished index swap artifact present")
-	sameFileFunc           = os.SameFile
+	errSnapshotSymlink       = errors.New("objstore: symlink is not supported in snapshot staging")
+	errUnfinishedIndexSwap   = errors.New("objstore: unfinished index swap artifact present")
+	sameFileFunc             = os.SameFile
+	removeStageOwnerLockFunc = os.Remove
 
 	indexSwapArtifactNames = []string{
 		"index.db.new",
@@ -179,6 +180,20 @@ func SweepStaleSnapshotStageDirs(stagingRoot string) (int, error) {
 	var errs []error
 	for _, entry := range entries {
 		name := entry.Name()
+		if strings.HasPrefix(name, ".treedb-reap-") {
+			if !entry.Type().IsDir() {
+				continue
+			}
+			swept, qErr := sweepQuarantineDirUnix(stagingRoot, name)
+			if qErr != nil {
+				errs = append(errs, fmt.Errorf("objstore: sweep quarantine dir %q: %w", filepath.Join(stagingRoot, name), qErr))
+				continue
+			}
+			if swept {
+				removed++
+			}
+			continue
+		}
 		if !strings.HasPrefix(name, snapshotStageDirPrefix) || strings.HasSuffix(name, ".lock") {
 			continue
 		}
@@ -648,32 +663,50 @@ func StageSnapshotDir(ctx context.Context, dbDir string, opts StageDirOptions) (
 		}
 	}
 	var (
-		cleanupMu sync.Mutex
-		cleaned   bool
+		cleanupMu   sync.Mutex
+		dirRemoved  bool
+		lockRemoved = !hasSiblingLock
+		reapDir     string
+		reapEntry   string
 	)
+	lockPath := stageOwnerLockPath(stageRootDir)
 	cleanup = func() {
+		var reportErr error
 		cleanupMu.Lock()
-		defer cleanupMu.Unlock()
-		if cleaned {
+		if dirRemoved && lockRemoved {
+			cleanupMu.Unlock()
 			return
 		}
-		removedDir, rmErr := removeStageDirContentsThenDir(stageRootDir, stageRootInfo, stageNonce)
-		if rmErr != nil {
-			if opts.OnCleanupError != nil {
-				opts.OnCleanupError(rmErr)
-			}
-			return
-		}
-		if hasSiblingLock && removedDir {
-			if rmLockErr := os.Remove(stageOwnerLockPath(stageRootDir)); rmLockErr != nil && !errors.Is(rmLockErr, os.ErrNotExist) {
-				if opts.OnCleanupError != nil {
-					opts.OnCleanupError(rmLockErr)
+		if !dirRemoved {
+			res, rmErr := removeStageDirContentsThenDirState(stageRootDir, stageRootInfo, stageNonce, reapDir, reapEntry)
+			reapDir = res.reapDir
+			reapEntry = res.reapEntry
+			if rmErr != nil {
+				reportErr = rmErr
+			} else {
+				dirRemoved = true
+				if !res.removed {
+					// Directory no longer matched our identity (replaced/gone);
+					// do not delete sibling owner lock for a different dir.
+					lockRemoved = true
 				}
-				return
 			}
 		}
-		unlockStage()
-		cleaned = true
+		if dirRemoved && !lockRemoved {
+			if rmLockErr := removeStageOwnerLockFunc(lockPath); rmLockErr != nil && !errors.Is(rmLockErr, os.ErrNotExist) {
+				reportErr = rmLockErr
+			} else {
+				lockRemoved = true
+			}
+		}
+		done := dirRemoved && lockRemoved
+		if done {
+			unlockStage()
+		}
+		cleanupMu.Unlock()
+		if reportErr != nil && opts.OnCleanupError != nil {
+			opts.OnCleanupError(reportErr)
+		}
 	}
 
 	// On error returns, StageSnapshotDir does not return cleanup to the caller.
@@ -683,7 +716,7 @@ func StageSnapshotDir(ctx context.Context, dbDir string, opts StageDirOptions) (
 	cleanupOnError := func() {
 		cleanup()
 		cleanupMu.Lock()
-		stillDirty := !cleaned
+		stillDirty := !(dirRemoved && lockRemoved)
 		cleanupMu.Unlock()
 		if stillDirty {
 			unlockStage()

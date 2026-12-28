@@ -124,103 +124,150 @@ func verifyStageDirNonceRoot(root *os.Root, expectedNonce string) (stageNonceSta
 	return stageNonceMismatch, nil
 }
 
+type stageCleanupResult struct {
+	removed   bool
+	reapDir   string
+	reapEntry string
+}
+
+func sweepQuarantineDirUnix(string, string) (bool, error) {
+	return false, nil
+}
+
 func removeStageDirContentsThenDir(stageDir string, expectedInfo os.FileInfo, expectedNonce string) (bool, error) {
-	if linfo, err := os.Lstat(stageDir); err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return false, nil
-		}
-		return false, err
-	} else if !linfo.IsDir() || (expectedInfo != nil && !os.SameFile(linfo, expectedInfo)) {
-		return false, nil
+	res, err := removeStageDirContentsThenDirState(stageDir, expectedInfo, expectedNonce, "", "")
+	return res.removed, err
+}
+
+func removeStageDirContentsThenDirState(stageDir string, expectedInfo os.FileInfo, expectedNonce, existingReapDir, existingReapEntry string) (stageCleanupResult, error) {
+	targetDir := stageDir
+	reapDir := existingReapDir
+	reapEntry := existingReapEntry
+	if existingReapDir != "" && existingReapEntry != "" {
+		targetDir = filepath.Join(existingReapDir, existingReapEntry)
 	}
-	root, err := os.OpenRoot(stageDir)
+	if linfo, err := os.Lstat(targetDir); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			if existingReapDir != "" {
+				_ = os.Remove(existingReapDir)
+			}
+			return stageCleanupResult{}, nil
+		}
+		return stageCleanupResult{reapDir: reapDir, reapEntry: reapEntry}, err
+	} else if !linfo.IsDir() || (expectedInfo != nil && !os.SameFile(linfo, expectedInfo)) {
+		return stageCleanupResult{}, nil
+	}
+	root, err := os.OpenRoot(targetDir)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return false, nil
+			if existingReapDir != "" {
+				_ = os.Remove(existingReapDir)
+			}
+			return stageCleanupResult{}, nil
 		}
-		return false, err
+		return stageCleanupResult{reapDir: reapDir, reapEntry: reapEntry}, err
 	}
 	defer root.Close()
 	openedInfo, err := root.Stat(".")
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return false, nil
+			return stageCleanupResult{}, nil
 		}
-		return false, err
+		return stageCleanupResult{reapDir: reapDir, reapEntry: reapEntry}, err
 	}
 	if expectedInfo != nil && !os.SameFile(openedInfo, expectedInfo) {
-		return false, nil
+		return stageCleanupResult{}, nil
 	}
 	nonceStatus, err := verifyStageDirNonceRoot(root, expectedNonce)
 	if err != nil {
-		return false, err
+		return stageCleanupResult{reapDir: reapDir, reapEntry: reapEntry}, err
 	}
 	if nonceStatus != stageNonceMatch {
-		return false, nil
+		return stageCleanupResult{}, nil
 	}
 	dirFile, err := root.Open(".")
 	if err != nil {
-		return false, err
+		return stageCleanupResult{reapDir: reapDir, reapEntry: reapEntry}, err
 	}
 	entries, err := dirFile.ReadDir(-1)
 	_ = dirFile.Close()
 	if err != nil {
-		return false, err
+		return stageCleanupResult{reapDir: reapDir, reapEntry: reapEntry}, err
 	}
 	for _, entry := range entries {
 		if err := root.RemoveAll(entry.Name()); err != nil {
-			return false, err
+			return stageCleanupResult{reapDir: reapDir, reapEntry: reapEntry}, err
 		}
 	}
 	_ = root.Close()
+	if existingReapDir != "" && existingReapEntry != "" {
+		if curInfo, statErr := os.Lstat(targetDir); statErr != nil {
+			if errors.Is(statErr, os.ErrNotExist) {
+				_ = os.Remove(existingReapDir)
+				return stageCleanupResult{}, nil
+			}
+			return stageCleanupResult{reapDir: reapDir, reapEntry: reapEntry}, statErr
+		} else if !curInfo.IsDir() || !os.SameFile(curInfo, openedInfo) || (expectedInfo != nil && !os.SameFile(curInfo, expectedInfo)) {
+			return stageCleanupResult{}, fmt.Errorf("objstore: quarantined stage directory %q changed before final removal", reapDir)
+		}
+		if err := os.Remove(targetDir); err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				_ = os.Remove(existingReapDir)
+				return stageCleanupResult{}, nil
+			}
+			return stageCleanupResult{reapDir: reapDir, reapEntry: reapEntry}, err
+		}
+		_ = os.Remove(existingReapDir)
+		return stageCleanupResult{removed: true}, nil
+	}
 	if expectedInfo != nil {
 		curInfo, statErr := os.Lstat(stageDir)
 		if statErr != nil {
 			if errors.Is(statErr, os.ErrNotExist) {
-				return false, nil
+				return stageCleanupResult{}, nil
 			}
-			return false, statErr
+			return stageCleanupResult{}, statErr
 		}
 		if !curInfo.IsDir() || !os.SameFile(curInfo, expectedInfo) {
-			return false, nil
+			return stageCleanupResult{}, nil
 		}
 	}
 	parentPath := filepath.Dir(stageDir)
-	reapDir, err := os.MkdirTemp(parentPath, ".treedb-reap-*")
+	reapDir, err = os.MkdirTemp(parentPath, ".treedb-reap-*")
 	if err != nil {
-		return false, err
+		return stageCleanupResult{}, err
 	}
 	_ = os.Chmod(reapDir, 0o700)
-	movedPath := filepath.Join(reapDir, "stage")
+	reapEntry = "stage"
+	movedPath := filepath.Join(reapDir, reapEntry)
 	if err := os.Rename(stageDir, movedPath); err != nil {
 		_ = os.Remove(reapDir)
 		if errors.Is(err, os.ErrNotExist) {
-			return false, nil
+			return stageCleanupResult{}, nil
 		}
-		return false, err
+		return stageCleanupResult{}, err
 	}
 	movedInfo, statErr := os.Lstat(movedPath)
 	if statErr != nil {
 		_ = os.Remove(reapDir)
-		return false, statErr
+		return stageCleanupResult{}, statErr
 	}
 	if !movedInfo.IsDir() || !os.SameFile(movedInfo, openedInfo) || (expectedInfo != nil && !os.SameFile(movedInfo, expectedInfo)) {
 		if _, dstErr := os.Lstat(stageDir); errors.Is(dstErr, os.ErrNotExist) {
 			_ = os.Rename(movedPath, stageDir)
 		}
 		_ = os.Remove(reapDir)
-		return false, fmt.Errorf("objstore: stage directory %q changed before final removal", stageDir)
+		return stageCleanupResult{}, fmt.Errorf("objstore: stage directory %q changed before final removal", stageDir)
 	}
 	if err := os.Remove(movedPath); err != nil {
 		if _, dstErr := os.Lstat(stageDir); errors.Is(dstErr, os.ErrNotExist) {
-			_ = os.Rename(movedPath, stageDir)
+			if mvErr := os.Rename(movedPath, stageDir); mvErr == nil {
+				_ = os.Remove(reapDir)
+				return stageCleanupResult{}, err
+			}
 		}
-		_ = os.Remove(reapDir)
-		if errors.Is(err, os.ErrNotExist) {
-			return false, nil
-		}
-		return false, err
+		return stageCleanupResult{reapDir: reapDir, reapEntry: reapEntry}, err
 	}
 	_ = os.Remove(reapDir)
-	return true, nil
+	return stageCleanupResult{removed: true}, nil
 }

@@ -927,3 +927,193 @@ func TestStageSnapshot_FailedStagingReleasesLockForSweep(t *testing.T) {
 		}
 	}
 }
+
+func TestStageSnapshot_CleanupRetriesOwnerLockRemoval(t *testing.T) {
+	base := t.TempDir()
+	dbDir := filepath.Join(base, "db")
+	d := openStagingTestDB(t, dbDir)
+	defer func() { _ = d.Close() }()
+
+	stagingRoot := filepath.Join(base, "stage-root")
+	if err := os.MkdirAll(stagingRoot, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	var cleanupErrs []error
+	staged, cleanup, err := StageSnapshotDir(context.Background(), dbDir, StageDirOptions{
+		StagingRoot:    stagingRoot,
+		Checkpoint:     func(context.Context) error { return d.Checkpoint() },
+		OnCleanupError: func(e error) { cleanupErrs = append(cleanupErrs, e) },
+	})
+	if err != nil {
+		t.Fatalf("StageSnapshotDir: %v", err)
+	}
+	stageRootDir := filepath.Dir(staged)
+	lockPath := stageOwnerLockPath(stageRootDir)
+
+	origRmLock := removeStageOwnerLockFunc
+	lockFailErr := errors.New("transient lock unlink failure")
+	failOnce := true
+	removeStageOwnerLockFunc = func(p string) error {
+		if failOnce && p == lockPath {
+			failOnce = false
+			return lockFailErr
+		}
+		return origRmLock(p)
+	}
+	t.Cleanup(func() { removeStageOwnerLockFunc = origRmLock })
+
+	// Call 1 removes stageRootDir but fails to unlink .lock.
+	cleanup()
+	if _, statErr := os.Stat(stageRootDir); !os.IsNotExist(statErr) {
+		t.Fatalf("expected stageRootDir removed on call 1, stat err=%v", statErr)
+	}
+	if _, statErr := os.Stat(lockPath); statErr != nil {
+		t.Fatalf("expected .lock still present after failed unlink, stat err=%v", statErr)
+	}
+	if len(cleanupErrs) != 1 || !errors.Is(cleanupErrs[0], lockFailErr) {
+		t.Fatalf("expected 1 lockFailErr, got %v", cleanupErrs)
+	}
+
+	// Call 2 retries unlinking .lock and finishes cleanly.
+	cleanup()
+	if _, statErr := os.Stat(lockPath); !os.IsNotExist(statErr) {
+		t.Fatalf("expected .lock removed on retry cleanup, stat err=%v", statErr)
+	}
+}
+
+func TestStageSnapshot_CleanupOnCleanupErrorReentrant(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("chmod 0500 does not block unlink as root")
+	}
+	base := t.TempDir()
+	dbDir := filepath.Join(base, "db")
+	d := openStagingTestDB(t, dbDir)
+	defer func() { _ = d.Close() }()
+
+	tmpRoot := filepath.Join(base, "reentrant-tmp")
+	if err := os.MkdirAll(tmpRoot, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("TMPDIR", tmpRoot)
+	t.Setenv("TMP", tmpRoot)
+	t.Setenv("TEMP", tmpRoot)
+
+	var (
+		cleanupFn func()
+		roSub     string
+		reentered bool
+	)
+	staged, cleanup, err := StageSnapshotDir(context.Background(), dbDir, StageDirOptions{
+		Checkpoint: func(context.Context) error { return d.Checkpoint() },
+		OnCleanupError: func(error) {
+			if !reentered && roSub != "" {
+				reentered = true
+				_ = os.Chmod(roSub, 0o700)
+				cleanupFn()
+			}
+		},
+	})
+	if err != nil {
+		t.Fatalf("StageSnapshotDir: %v", err)
+	}
+	cleanupFn = cleanup
+	roSub = filepath.Join(staged, "ro-sub")
+	if err := os.MkdirAll(roSub, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(roSub, "payload.txt"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(roSub, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(roSub, 0o700) })
+
+	// Must not deadlock when OnCleanupError calls cleanup() re-entrantly.
+	cleanup()
+	if !reentered {
+		t.Fatal("expected OnCleanupError to re-enter cleanup()")
+	}
+	if _, statErr := os.Stat(staged); !os.IsNotExist(statErr) {
+		t.Fatalf("expected re-entrant cleanup to remove %q, stat err=%v", staged, statErr)
+	}
+}
+
+func TestStageSnapshot_CleanupRetriesQuarantinedStageWhenOriginalOccupied(t *testing.T) {
+	base := t.TempDir()
+	dbDir := filepath.Join(base, "db")
+	d := openStagingTestDB(t, dbDir)
+	defer func() { _ = d.Close() }()
+
+	stagingRoot := filepath.Join(base, "stage-root")
+	if err := os.MkdirAll(stagingRoot, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	var cleanupErrs []error
+	staged, cleanup, err := StageSnapshotDir(context.Background(), dbDir, StageDirOptions{
+		StagingRoot:    stagingRoot,
+		Checkpoint:     func(context.Context) error { return d.Checkpoint() },
+		OnCleanupError: func(e error) { cleanupErrs = append(cleanupErrs, e) },
+	})
+	if err != nil {
+		t.Fatalf("StageSnapshotDir: %v", err)
+	}
+	stageRootDir := filepath.Dir(staged)
+	lockPath := stageOwnerLockPath(stageRootDir)
+
+	// Simulate final rmdir failing AND an unrelated replacement dir occupying
+	// stageRootDir before move-back executes.
+	origRemove := removeStageDirAtFunc
+	rmdirErr := errors.New("transient final rmdir error")
+	replacementKeep := filepath.Join(stageRootDir, "replacement-keep.txt")
+	failFinal := true
+	removeStageDirAtFunc = func(parentFD int, base string) error {
+		if failFinal {
+			failFinal = false
+			if mkErr := os.MkdirAll(stageRootDir, 0o700); mkErr != nil {
+				return mkErr
+			}
+			if wErr := os.WriteFile(replacementKeep, []byte("stay"), 0o600); wErr != nil {
+				return wErr
+			}
+			return rmdirErr
+		}
+		return origRemove(parentFD, base)
+	}
+	t.Cleanup(func() { removeStageDirAtFunc = origRemove })
+
+	cleanup()
+	if len(cleanupErrs) != 1 || !errors.Is(cleanupErrs[0], rmdirErr) {
+		t.Fatalf("expected 1 rmdirErr, got %v", cleanupErrs)
+	}
+	// Retry cleanup: must reclaim the retained quarantine dir + wrapper + .lock
+	// while leaving the replacement dir at stageRootDir completely untouched!
+	cleanup()
+	if got, readErr := os.ReadFile(replacementKeep); readErr != nil || string(got) != "stay" {
+		t.Fatalf("replacement dir disturbed during quarantine retry: got=(%q, %v)", got, readErr)
+	}
+	if _, statErr := os.Stat(lockPath); !os.IsNotExist(statErr) {
+		t.Fatalf("expected owner .lock removed after quarantine retry, stat err=%v", statErr)
+	}
+	entries, readErr := os.ReadDir(stagingRoot)
+	if readErr != nil {
+		t.Fatal(readErr)
+	}
+	for _, entry := range entries {
+		if strings.HasPrefix(entry.Name(), ".treedb-reap-") {
+			t.Fatalf("expected quarantine wrapper %q removed after retry", entry.Name())
+		}
+	}
+
+	// Verify SweepStaleSnapshotStageDirs reclaims a stray empty .treedb-reap-* wrapper.
+	emptyReap := filepath.Join(stagingRoot, ".treedb-reap-stray-empty")
+	if err := os.MkdirAll(emptyReap, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := SweepStaleSnapshotStageDirs(stagingRoot); err != nil {
+		t.Fatalf("SweepStaleSnapshotStageDirs: %v", err)
+	}
+	if _, statErr := os.Stat(emptyReap); !os.IsNotExist(statErr) {
+		t.Fatalf("expected empty quarantine dir %q swept, stat err=%v", emptyReap, statErr)
+	}
+}

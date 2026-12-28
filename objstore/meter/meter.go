@@ -419,7 +419,7 @@ func isPrecededByCodeToken(prefix string) bool {
 }
 
 func hasThrottleHTTPStatus(lower string) bool {
-	for _, prefix := range []string{"status ", "status=", "status:", "http "} {
+	for _, prefix := range []string{"status ", "status=", "status:", "http ", "got "} {
 		if matchStatusPrefix(lower, prefix) {
 			return true
 		}
@@ -445,6 +445,10 @@ func hasThrottleHTTPStatus(lower string) bool {
 	}
 }
 
+func isASCIIAlphaNum(b byte) bool {
+	return isASCIIDigit(b) || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
 func matchStatusPrefix(lower, prefix string) bool {
 	search := 0
 	for {
@@ -452,8 +456,24 @@ func matchStatusPrefix(lower, prefix string) bool {
 		if idx < 0 {
 			return false
 		}
-		pos := search + idx + len(prefix)
+		absIdx := search + idx
+		pos := absIdx + len(prefix)
+		if prefix == "got " && absIdx > 0 && isASCIIAlphaNum(lower[absIdx-1]) {
+			search = pos
+			continue
+		}
 		if code, ok := parseStatusCodeAt(lower, pos); ok && isThrottleStatus(code) {
+			if prefix == "got " {
+				after := pos
+				for after < len(lower) && lower[after] == ' ' {
+					after++
+				}
+				after += 3
+				if strings.HasPrefix(lower[after:], " byte") {
+					search = pos
+					continue
+				}
+			}
 			return true
 		}
 		search = pos

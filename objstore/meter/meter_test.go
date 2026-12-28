@@ -861,6 +861,11 @@ func TestErrorClassification_NotFoundVsRealErrorVsThrottle(t *testing.T) {
 		{"key_contains_503_status_403", errors.New(`objstore: PUT "reports/503.json" failed with status 403`), 0, 1, 0},
 		{"key_contains_slowdown_status_403", errors.New(`objstore: PUT "reports/slowdown.json" failed with status 403`), 0, 1, 0},
 		{"etag_contains_503_status_403", errors.New(`objstore: PUT "k" (If-Match: "etag-503") status 403`), 0, 1, 0},
+		{"key_contains_got_429_status_403", errors.New(`objstore: PUT "dir/got 429/obj" failed with status 403`), 0, 1, 0},
+		{"short_read_got_429_bytes", errors.New("short read: got 429 bytes"), 0, 1, 0},
+		{"word_forgot_429", errors.New("client forgot 429 header"), 0, 1, 0},
+		{"range_expected_206_got_429", errors.New("objstore: remote snapshot stale: expected HTTP 206, got 429"), 0, 1, 1},
+		{"range_expected_206_got_503", errors.New("objstore: remote snapshot stale: expected HTTP 206, got 503"), 0, 1, 1},
 		{"structured_status_403_with_503_in_msg", stubStatusError{code: 403, msg: "PUT reports/503.json forbidden"}, 0, 1, 0},
 		{"structured_status_429", stubStatusError{code: 429, msg: "rate limited"}, 0, 1, 1},
 		{"structured_status_503", stubStatusError{code: 503, msg: "backend busy"}, 0, 1, 1},
@@ -905,6 +910,58 @@ func TestErrorClassification_NotFoundVsRealErrorVsThrottle(t *testing.T) {
 			t.Fatalf("PUT reports/503.json 403 stats = %+v, want calls=1 errors=1 throttled=0 notFound=0", st)
 		}
 	})
+
+	// End-to-end HTTPBackend regression: key containing "got 429" returning HTTP 403
+	// must NOT classify as throttled.
+	t.Run("e2e_http_403_key_got_429", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusForbidden)
+		}))
+		defer srv.Close()
+
+		hb := objstore.NewHTTPBackend(srv.URL, srv.Client(), nil)
+		wrapped, mb := WrapBackend(hb, Meta{Provider: "s3", Bucket: "b"})
+		if err := wrapped.Put(context.Background(), "dir/got 429/obj", []byte("x"), "text/plain"); err == nil {
+			t.Fatal("expected HTTP 403 error, got nil")
+		}
+		st := mb.Snapshot().Ops[OpPut]
+		if st.Calls != 1 || st.Errors != 1 || st.Throttled != 0 || st.NotFound != 0 {
+			t.Fatalf("PUT dir/got 429/obj 403 stats = %+v, want calls=1 errors=1 throttled=0 notFound=0", st)
+		}
+	})
+
+	// End-to-end HTTPBackend regression: GetRange and GetRangeVerified receiving
+	// HTTP 429 and HTTP 503 return "expected HTTP 206, got <code>" and must
+	// increment both Errors and Throttled.
+	for _, status := range []int{http.StatusTooManyRequests, http.StatusServiceUnavailable} {
+		t.Run(fmt.Sprintf("e2e_http_range_%d", status), func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(status)
+			}))
+			defer srv.Close()
+
+			hb := objstore.NewHTTPBackend(srv.URL, srv.Client(), nil)
+			wrapped, mb := WrapBackend(hb, Meta{Provider: "s3", Bucket: "b"})
+			ctx := context.Background()
+
+			if _, err := wrapped.GetRange(ctx, "seg.log", 0, 16); err == nil {
+				t.Fatalf("expected HTTP %d GetRange error, got nil", status)
+			}
+			if _, err := wrapped.(objstore.VerifiedRangeBackend).GetRangeVerified(ctx, "seg.log", 0, 16, 16, ""); err == nil {
+				t.Fatalf("expected HTTP %d GetRangeVerified error, got nil", status)
+			}
+
+			snap := mb.Snapshot()
+			gr := snap.Ops[OpGetRange]
+			if gr.Calls != 1 || gr.Errors != 1 || gr.Throttled != 1 || gr.NotFound != 0 {
+				t.Fatalf("GetRange %d stats = %+v, want calls=1 errors=1 throttled=1 notFound=0", status, gr)
+			}
+			grv := snap.Ops[OpGetRangeVerified]
+			if grv.Calls != 1 || grv.Errors != 1 || grv.Throttled != 1 || grv.NotFound != 0 {
+				t.Fatalf("GetRangeVerified %d stats = %+v, want calls=1 errors=1 throttled=1 notFound=0", status, grv)
+			}
+		})
+	}
 }
 
 func TestLatencyBuckets(t *testing.T) {

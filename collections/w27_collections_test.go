@@ -246,6 +246,117 @@ func TestW27_2_CollectBlockersInlineAndOverflow(t *testing.T) {
 			}
 		}
 	})
+
+	t.Run("enqueue_and_release_six_share_holders", func(t *testing.T) {
+		tbl := &txnRowLockTable{}
+		holders := make([]*Transaction, 6)
+		for i := range holders {
+			holders[i] = &Transaction{}
+			acquired, _, deadlock, closed := tbl.tryAcquireCoreWithWait(key, holders[i], RowLockModeShare, true, true)
+			if !acquired || deadlock || closed {
+				t.Fatalf("holder %d share acquire failed: acquired=%v deadlock=%v closed=%v", i, acquired, deadlock, closed)
+			}
+		}
+
+		waiter := &Transaction{}
+		acquired, waitCh, deadlock, closed := tbl.tryAcquireCoreWithWait(key, waiter, RowLockModeUpdate, true, true)
+		if acquired || deadlock || closed || waitCh == nil {
+			t.Fatalf("expected waiter to block: acquired=%v deadlock=%v closed=%v waitCh=%v", acquired, deadlock, closed, waitCh)
+		}
+
+		tbl.waitMu.Lock()
+		w, ok := tbl.waiting[waiter]
+		tbl.waitMu.Unlock()
+		if !ok {
+			t.Fatal("expected waiter recorded in tbl.waiting")
+		}
+		if w.numHolders() != 6 || w.holdersLen != 0 || len(w.holdersOverflow) != 6 {
+			t.Fatalf("expected 6 overflow blockers, got num=%d inlineLen=%d ovLen=%d",
+				w.numHolders(), w.holdersLen, len(w.holdersOverflow))
+		}
+		for i := range w.inlineHolders {
+			if w.inlineHolders[i] != nil {
+				t.Fatalf("expected inlineHolders[%d]=nil on overflow", i)
+			}
+		}
+		oldBacking := w.holdersOverflow
+		gotAll := make([]*Transaction, w.numHolders())
+		for i := 0; i < w.numHolders(); i++ {
+			gotAll[i] = w.holderAt(i)
+		}
+		assertSameTxSet(t, gotAll, holders)
+
+		// Release holders 0..4 and check shrink 6 -> 5 -> 4 (promoted inline) -> 3 -> 2 -> 1.
+		for i := 0; i < 5; i++ {
+			tbl.releaseOne(holders[i], key)
+			wantRem := 5 - i
+			tbl.waitMu.Lock()
+			w, ok = tbl.waiting[waiter]
+			tbl.waitMu.Unlock()
+			if !ok {
+				t.Fatalf("after releasing holder %d: waiter vanished prematurely with %d remaining", i, wantRem)
+			}
+			if w.numHolders() != wantRem {
+				t.Fatalf("after releasing holder %d: numHolders=%d want %d", i, w.numHolders(), wantRem)
+			}
+			if wantRem == 5 {
+				if len(w.holdersOverflow) != 5 || w.holdersLen != 0 {
+					t.Fatalf("at 5 remaining expected overflow len=5 inlineLen=0, got ov=%d inline=%d",
+						len(w.holdersOverflow), w.holdersLen)
+				}
+				if oldBacking[5] != nil {
+					t.Fatal("expected oldBacking[5]=nil after shrinking 6->5")
+				}
+			} else {
+				if w.holdersOverflow != nil || int(w.holdersLen) != wantRem {
+					t.Fatalf("at %d remaining expected inline, got ov=%v inlineLen=%d",
+						wantRem, w.holdersOverflow, w.holdersLen)
+				}
+				if wantRem == 4 {
+					for j := range oldBacking {
+						if oldBacking[j] != nil {
+							t.Fatalf("expected oldBacking[%d]=nil after promoting 5->4", j)
+						}
+					}
+				}
+				for j := wantRem; j < len(w.inlineHolders); j++ {
+					if w.inlineHolders[j] != nil {
+						t.Fatalf("at %d remaining expected trailing inlineHolders[%d]=nil", wantRem, j)
+					}
+				}
+			}
+			gotRem := make([]*Transaction, w.numHolders())
+			for j := 0; j < w.numHolders(); j++ {
+				gotRem[j] = w.holderAt(j)
+			}
+			assertSameTxSet(t, gotRem, holders[i+1:])
+		}
+
+		// Release final holder; waiter must be cleared from tbl.waiting, woken, and acquire cleanly.
+		tbl.releaseOne(holders[5], key)
+		select {
+		case <-waitCh:
+		default:
+			t.Fatal("expected waiter channel closed after last holder released")
+		}
+		tbl.waitMu.Lock()
+		_, stillWaiting := tbl.waiting[waiter]
+		tbl.waitMu.Unlock()
+		if stillWaiting {
+			t.Fatal("expected waiter removed from tbl.waiting after last holder released")
+		}
+		got, _, deadlock, closed := tbl.tryAcquireCoreWithWait(key, waiter, RowLockModeUpdate, true, true)
+		if !got || deadlock || closed {
+			t.Fatalf("expected waiter to acquire after all 6 holders released: got=%v deadlock=%v closed=%v", got, deadlock, closed)
+		}
+		tbl.waitMu.Lock()
+		_, stillWaiting = tbl.waiting[waiter]
+		tbl.waitMu.Unlock()
+		if stillWaiting {
+			t.Fatal("expected waiter absent from tbl.waiting after acquire")
+		}
+		tbl.releaseOne(waiter, key)
+	})
 }
 
 func TestW27_2_NativeMutationCustodyInline2Cols(t *testing.T) {

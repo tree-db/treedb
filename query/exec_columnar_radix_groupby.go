@@ -2308,6 +2308,7 @@ type radixPhase1Worker struct {
 	lastDictArenaPtr  unsafe.Pointer
 	lastDictArenaLen  int
 	lastDictRefID     uint32
+	l1PairStage       []radixRec5U64
 }
 
 func (w *radixPhase1Worker) tryRegisterImmutableDict(sc *collections.ProjectedColumnSlice, dictLen int) (uint32, bool) {
@@ -3113,6 +3114,139 @@ func (w *radixPhase1Worker) scatterDenseInt64Pair5U64RLE(
 	runSum0 := v0s[startRow]
 	runSum1 := v1s[startRow]
 	var runCount int64 = 1
+
+	// Two-pass L1/TLB-friendly 32-way super-bucket scatter when numParts >= 256:
+	// Pass 1 writes into 32 staging buckets (32 active TLB entries); Pass 2
+	// flushes each 256-record super-bucket into its <=32 destination cursors
+	// (32 active TLB entries), eliminating 1024-way L1 DTLB thrashing.
+	const (
+		l1SuperBuckets   = 32
+		l1SuperBucketCap = 256
+	)
+	useTwoPass := !checkLimit && numParts >= 256 && (endRow-startRow) >= 256
+	if useTwoPass {
+		subShift := (64 - shift) - 5
+		const totalStage = l1SuperBuckets * l1SuperBucketCap
+		if len(w.l1PairStage) < totalStage {
+			w.l1PairStage = make([]radixRec5U64, totalStage)
+		}
+		stage := w.l1PairStage
+		var stagePart [totalStage]uint16
+		var stageLen [l1SuperBuckets]uint16
+		flushSuper := func(sb int) error {
+			cnt := int(stageLen[sb])
+			if cnt == 0 {
+				return nil
+			}
+			stageLen[sb] = 0
+			baseOff := sb * l1SuperBucketCap
+			recs := stage[baseOff : baseOff+cnt]
+			parts := stagePart[baseOff : baseOff+cnt]
+			for i := range recs {
+				partIdx := int(parts[i])
+				c := (*radixVarCursor)(unsafe.Add(cursorBase, uintptr(partIdx)*unsafe.Sizeof(radixVarCursor{})))
+				off := c.off
+				if uint64(40) > uint64(c.cap-off) {
+					if err := w.refillVarCursor(partIdx, c, 40, store); err != nil {
+						return err
+					}
+					off = c.off
+				}
+				*(*radixRec5U64)(unsafe.Add(c.base, uintptr(off))) = recs[i]
+				c.off = off + 40
+				c.count++
+			}
+			return nil
+		}
+		for blk := startRow + 1; blk < endRow; blk += 4096 {
+			if blk > startRow+1 {
+				if err := ctx.Err(); err != nil {
+					w.syncVarCursors(cursors)
+					return err
+				}
+			}
+			blkEnd := min(blk+4096, endRow)
+			for r := blk; r < blkEnd; r++ {
+				k0 := k0s[r]
+				k1 := k1s[r]
+				v0 := v0s[r]
+				v1 := v1s[r]
+				if k0 == prevK0 && k1 == prevK1 {
+					s0 := runSum0 + v0
+					s1 := runSum1 + v1
+					if ((s0^runSum0)&(s0^v0))|((s1^runSum1)&(s1^v1)) >= 0 {
+						runSum0 = s0
+						runSum1 = s1
+						runCount++
+						continue
+					}
+				}
+				h := radixHashInt64Pair0(prevK0, prevK1)
+				partIdx := int(h >> shift)
+				if runCount == 1 {
+					sb := partIdx >> subShift
+					n := int(stageLen[sb])
+					slot := sb*l1SuperBucketCap + n
+					stage[slot] = radixRec5U64{
+						w0: h & radixHashPayloadMask,
+						w1: uint64(prevK0),
+						w2: uint64(prevK1),
+						w3: uint64(runSum0),
+						w4: uint64(runSum1),
+					}
+					stagePart[slot] = uint16(partIdx)
+					n++
+					stageLen[sb] = uint16(n)
+					if n == l1SuperBucketCap {
+						if err := flushSuper(sb); err != nil {
+							w.syncVarCursors(cursors)
+							return err
+						}
+					}
+				} else {
+					c := (*radixVarCursor)(unsafe.Add(cursorBase, uintptr(partIdx)*unsafe.Sizeof(radixVarCursor{})))
+					off := c.off
+					if uint64(80) > uint64(c.cap-off) {
+						if err := w.refillVarCursor(partIdx, c, 80, store); err != nil {
+							w.syncVarCursors(cursors)
+							return err
+						}
+						off = c.off
+					}
+					dst := (*[10]uint64)(unsafe.Add(c.base, uintptr(off)))
+					dst[0] = packRadixHdr(h, preFlag)
+					dst[1] = uint64(prevK0)
+					dst[2] = uint64(prevK1)
+					dst[3] = uint64(runCount)
+					dst[4] = uint64(runCount)
+					dst[5] = uint64(runSum0)
+					dst[6] = uint64(runSum0 >> 63)
+					dst[7] = uint64(runCount)
+					dst[8] = uint64(runSum1)
+					dst[9] = uint64(runSum1 >> 63)
+					c.off = off + 80
+					c.count++
+				}
+				prevK0 = k0
+				prevK1 = k1
+				runSum0 = v0
+				runSum1 = v1
+				runCount = 1
+			}
+		}
+		for sb := 0; sb < l1SuperBuckets; sb++ {
+			if err := flushSuper(sb); err != nil {
+				w.syncVarCursors(cursors)
+				return err
+			}
+		}
+		if err := emitRun(prevK0, prevK1, runCount, runSum0, runSum1); err != nil {
+			w.syncVarCursors(cursors)
+			return err
+		}
+		w.syncVarCursors(cursors)
+		return nil
+	}
 
 	for blk := startRow + 1; blk < endRow; blk += 4096 {
 		if blk > startRow+1 {

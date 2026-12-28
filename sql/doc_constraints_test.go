@@ -8,6 +8,7 @@ import (
 	"math"
 	"testing"
 
+	"go.mongodb.org/mongo-driver/v2/bson"
 	treedb "treedb.dev"
 	"treedb.dev/collections"
 	tdbsql "treedb.dev/sql"
@@ -334,6 +335,136 @@ func TestDocConstraintsMatrix(t *testing.T) {
 			if err := db.QueryRowContext(ctx, `INSERT INTO staged_s (v) VALUES ('b') RETURNING id`).Scan(&sid); err != nil || sid != 1 {
 				t.Fatalf("recreated staged_s id=%d err=%v, want 1", sid, err)
 			}
+
+			// 13. Review regressions:
+			// (a) JSON 'null' on NOT NULL JSON column (insert, update, ON CONFLICT).
+			// (b) JSON numeric values stay numeric in BSON on UPDATE (not strings).
+			// (c) Float64 int coercion & BYTEA empty/base64 handling on UPDATE/INSERT.
+			// (d) Deferred DEFAULT yielding NULL / JSON 'null' preserves SQLSTATE 23502.
+			// (e) ON CONFLICT DO UPDATE SET col = DEFAULT with no default on NOT NULL -> 23502.
+			// (f) Empty non-NULL BYTEA preserves non-NULL empty bytes.
+			if _, err := db.ExecContext(ctx, fmt.Sprintf(`CREATE TABLE review_tbl (id BIGINT PRIMARY KEY, payload JSON NOT NULL, score DOUBLE PRECISION NOT NULL, raw BYTEA NOT NULL, tag TEXT NOT NULL) ENGINE = document%s`, tc.withOpt)); err != nil {
+				t.Fatalf("CREATE review_tbl: %v", err)
+			}
+			_, err = db.ExecContext(ctx, `INSERT INTO review_tbl (id, payload, score, raw, tag) VALUES (1, 'null', 1.5, '', 'ok')`)
+			assertSQLState(t, err, "23502", "JSON 'null' on NOT NULL INSERT")
+
+			if _, err := db.ExecContext(ctx, `INSERT INTO review_tbl (id, payload, score, raw, tag) VALUES (1, '{"n":1}', 2, '', 'init')`); err != nil {
+				t.Fatalf("INSERT review_tbl valid empty bytea: %v", err)
+			}
+			var gotRaw []byte
+			var rawNotNull bool
+			var gotScore float64
+			var gotPayload string
+			if err := db.QueryRowContext(ctx, `SELECT payload, score, raw, raw IS NOT NULL FROM review_tbl WHERE id = 1`).Scan(&gotPayload, &gotScore, &gotRaw, &rawNotNull); err != nil {
+				t.Fatalf("SELECT review_tbl id=1: %v", err)
+			}
+			if !rawNotNull || len(gotRaw) != 0 {
+				t.Fatalf("empty BYTEA got rawNotNull=%v len=%d (%#v), want NOT NULL empty", rawNotNull, len(gotRaw), gotRaw)
+			}
+			if tc.format == collections.DocumentFormatBSON {
+				rCol, oErr := mgr.OpenCollection("review_tbl")
+				if oErr != nil {
+					t.Fatalf("OpenCollection review_tbl: %v", oErr)
+				}
+				pkBytes, eErr := collections.EncodeRowPrimaryKeyID(collections.RowColumnDef{Name: "id", Type: collections.RowColInt64, PrimaryKey: true}, collections.RowInt64(1))
+				if eErr != nil {
+					t.Fatalf("EncodeRowPrimaryKeyID: %v", eErr)
+				}
+				docBytes, found, gErr := rCol.GetInto(pkBytes, nil)
+				if gErr != nil || !found {
+					t.Fatalf("raw GetInto review_tbl empty: found=%v err=%v", found, gErr)
+				}
+				var m map[string]any
+				if err := bson.Unmarshal(docBytes, &m); err != nil {
+					t.Fatalf("bson.Unmarshal empty: %v", err)
+				}
+				if binVal, isBin := m["raw"].(bson.Binary); !isBin || len(binVal.Data) != 0 {
+					t.Fatalf("empty raw BSON = %T (%#v), want empty bson.Binary", m["raw"], m["raw"])
+				}
+			}
+			if gotScore != 2 {
+				t.Fatalf("score = %v, want 2", gotScore)
+			}
+
+			// UPDATE JSON 'null' on NOT NULL -> 23502.
+			_, err = db.ExecContext(ctx, `UPDATE review_tbl SET payload = 'null' WHERE id = 1`)
+			assertSQLState(t, err, "23502", "UPDATE JSON 'null' on NOT NULL")
+
+			// UPDATE JSON with numeric field + Float64 with int + BYTEA with base64.
+			if _, err := db.ExecContext(ctx, `UPDATE review_tbl SET payload = '{"n":42,"arr":[1,2]}', score = 7, raw = 'AQID' WHERE id = 1`); err != nil {
+				t.Fatalf("UPDATE review_tbl typed coercion: %v", err)
+			}
+			if tc.format == collections.DocumentFormatBSON {
+				rCol, oErr := mgr.OpenCollection("review_tbl")
+				if oErr != nil {
+					t.Fatalf("OpenCollection review_tbl: %v", oErr)
+				}
+				pkBytes, eErr := collections.EncodeRowPrimaryKeyID(collections.RowColumnDef{Name: "id", Type: collections.RowColInt64, PrimaryKey: true}, collections.RowInt64(1))
+				if eErr != nil {
+					t.Fatalf("EncodeRowPrimaryKeyID: %v", eErr)
+				}
+				docBytes, found, gErr := rCol.GetInto(pkBytes, nil)
+				if gErr != nil || !found {
+					t.Fatalf("raw Get review_tbl: found=%v err=%v", found, gErr)
+				}
+				var m map[string]any
+				if err := bson.Unmarshal(docBytes, &m); err != nil {
+					t.Fatalf("bson.Unmarshal: %v", err)
+				}
+				pm, ok := m["payload"].(bson.D)
+				if !ok {
+					t.Fatalf("payload BSON type = %T (%v), want bson.D", m["payload"], m["payload"])
+				}
+				var nVal any
+				for _, elem := range pm {
+					if elem.Key == "n" {
+						nVal = elem.Value
+					}
+				}
+				if _, isInt64 := nVal.(int64); !isInt64 {
+					t.Fatalf("payload.n BSON type = %T (%v), want int64", nVal, nVal)
+				}
+				if _, isFloat64 := m["score"].(float64); !isFloat64 {
+					t.Fatalf("score BSON type = %T (%v), want float64", m["score"], m["score"])
+				}
+				binVal, isBin := m["raw"].(bson.Binary)
+				if !isBin || string(binVal.Data) != "\x01\x02\x03" {
+					t.Fatalf("raw BSON = %T (%#v), want Binary{1,2,3}", m["raw"], m["raw"])
+				}
+			}
+
+			// UPDATE empty BYTEA via base64 '' keeps non-NULL empty bytes.
+			if _, err := db.ExecContext(ctx, `UPDATE review_tbl SET raw = '' WHERE id = 1`); err != nil {
+				t.Fatalf("UPDATE review_tbl empty raw: %v", err)
+			}
+			if err := db.QueryRowContext(ctx, `SELECT raw, raw IS NOT NULL FROM review_tbl WHERE id = 1`).Scan(&gotRaw, &rawNotNull); err != nil || !rawNotNull || len(gotRaw) != 0 {
+				t.Fatalf("SELECT empty raw after UPDATE = rawNotNull=%v len=%d (%#v) err=%v, want NOT NULL empty", rawNotNull, len(gotRaw), gotRaw, err)
+			}
+
+			// ON CONFLICT DO UPDATE SET tag = DEFAULT when tag is NOT NULL with no default -> 23502.
+			_, err = db.ExecContext(ctx, `INSERT INTO review_tbl (id, payload, score, raw, tag) VALUES (1, '{"n":1}', 1, '', 'x') ON CONFLICT (id) DO UPDATE SET tag = DEFAULT`)
+			assertSQLState(t, err, "23502", "ON CONFLICT DO UPDATE SET NOT NULL no-default = DEFAULT")
+
+			// Deferred DEFAULT evaluating to NULL / JSON 'null' preserves 23502 on UPDATE and ON CONFLICT.
+			if _, err := db.ExecContext(ctx, fmt.Sprintf(`CREATE TABLE def_null_tbl (id BIGINT PRIMARY KEY, bad_t TEXT NOT NULL DEFAULT NULL, bad_j JSON NOT NULL DEFAULT 'null') ENGINE = document%s`, tc.withOpt)); err != nil {
+				t.Fatalf("CREATE def_null_tbl: %v", err)
+			}
+			_, err = db.ExecContext(ctx, `INSERT INTO def_null_tbl (id, bad_j) VALUES (1, '{}')`)
+			assertSQLState(t, err, "23502", "INSERT omitted bad_t DEFAULT NULL")
+			_, err = db.ExecContext(ctx, `INSERT INTO def_null_tbl (id, bad_t) VALUES (1, 'ok')`)
+			assertSQLState(t, err, "23502", "INSERT omitted bad_j DEFAULT 'null'")
+			if _, err := db.ExecContext(ctx, `INSERT INTO def_null_tbl (id, bad_t, bad_j) VALUES (1, 'ok', '{}')`); err != nil {
+				t.Fatalf("INSERT def_null_tbl valid: %v", err)
+			}
+			_, err = db.ExecContext(ctx, `UPDATE def_null_tbl SET bad_t = DEFAULT WHERE id = 1`)
+			assertSQLState(t, err, "23502", "UPDATE bad_t = DEFAULT NULL")
+			_, err = db.ExecContext(ctx, `UPDATE def_null_tbl SET bad_j = DEFAULT WHERE id = 1`)
+			assertSQLState(t, err, "23502", "UPDATE bad_j = DEFAULT 'null'")
+			_, err = db.ExecContext(ctx, `INSERT INTO def_null_tbl (id, bad_t, bad_j) VALUES (1, 'x', '{}') ON CONFLICT (id) DO UPDATE SET bad_t = DEFAULT`)
+			assertSQLState(t, err, "23502", "ON CONFLICT DO UPDATE bad_t = DEFAULT NULL")
+			_, err = db.ExecContext(ctx, `INSERT INTO def_null_tbl (id, bad_t, bad_j) VALUES (1, 'x', '{}') ON CONFLICT (id) DO UPDATE SET bad_j = DEFAULT`)
+			assertSQLState(t, err, "23502", "ON CONFLICT DO UPDATE bad_j = DEFAULT 'null'")
 
 			_ = db.Close()
 			cleanup()

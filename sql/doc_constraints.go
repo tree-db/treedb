@@ -161,7 +161,9 @@ func rowValueToDocGoValue(col collections.RowColumnDef, rv collections.RowValue,
 	case collections.RowColString:
 		return rv.String, nil
 	case collections.RowColBytes:
-		return append([]byte{}, rv.Bytes...), nil
+		out := make([]byte, len(rv.Bytes))
+		copy(out, rv.Bytes)
+		return out, nil
 	case collections.RowColJSON:
 		raw := rv.Bytes
 		if len(raw) == 0 {
@@ -178,7 +180,9 @@ func rowValueToDocGoValue(col collections.RowColumnDef, rv collections.RowValue,
 		}
 		return parsed, nil
 	case collections.RowColFloat32Vector:
-		return append([]float32{}, rv.Float32Vector...), nil
+		out := make([]float32, len(rv.Float32Vector))
+		copy(out, rv.Float32Vector)
+		return out, nil
 	default:
 		return queryValueToGo(rowValueToQueryValue(col, rv)), nil
 	}
@@ -245,7 +249,7 @@ func prepareInsertDocsWithConstraints(
 		}
 		rv, err := evalColumnDefaultRowValue(getStmtCtx(), evalCol, mgr)
 		if err != nil {
-			return collections.RowValue{}, err
+			return collections.RowValue{}, wrapDocNotNullErr(err, rc.Name)
 		}
 		if isEnum {
 			if ut.Kind == UserTypeDomain {
@@ -351,6 +355,9 @@ func prepareInsertDocsWithConstraints(
 				}
 				if rv, err = evalExprToRowValueContext(evalCtx, expr, params, rc, mgr); err != nil {
 					return nil, nil, wrapDocNotNullErr(err, rc.Name)
+				}
+				if rc.Type == collections.RowColJSON && rc.ArrayElementType == "" && !rc.Nullable && !rv.IsNull && bytes.Equal(bytes.TrimSpace(rv.Bytes), []byte("null")) {
+					return nil, nil, errDocNotNullViolation(rc.Name)
 				}
 			}
 			if ut, isEnum := enumCols[rc.Name]; isEnum {

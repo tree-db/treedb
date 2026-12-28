@@ -852,7 +852,7 @@ func materializeDeferredDefaultOps(ctx context.Context, mgr *collections.Collect
 		sc := *out[i].DefaultCol
 		rv, err := evalColumnDefaultRowValue(ctx, sc, mgr)
 		if err != nil {
-			return nil, err
+			return nil, wrapDocNotNullErr(err, sc.Name)
 		}
 		out[i].Val = defaultRowValueToUpdateQueryValue(sc, rv)
 		out[i].DefaultCol = nil
@@ -863,7 +863,7 @@ func materializeDeferredDefaultOps(ctx context.Context, mgr *collections.Collect
 	for _, op := range out {
 		if op.Kind == updateOpSet && op.RowCol != nil {
 			if _, err := buildTemplateV1PatchForRowColumn(op); err != nil {
-				return nil, err
+				return nil, wrapDocNotNullErr(err, op.RowCol.Name)
 			}
 		}
 	}

@@ -1127,6 +1127,15 @@ func canUseBSONSet(ops []compiledUpdateOp) bool {
 		if strings.Contains(op.Path, ".") {
 			return false
 		}
+		if op.IsVec {
+			return false
+		}
+		if op.RowCol != nil {
+			switch op.RowCol.Type {
+			case collections.RowColJSON, collections.RowColFloat64, collections.RowColFloat32Vector, collections.RowColBytes:
+				return false
+			}
+		}
 	}
 	return len(ops) > 0
 }
@@ -1144,7 +1153,11 @@ func buildBSONSetFields(ops []compiledUpdateOp) ([]collections.BSONSetField, err
 			}
 			continue
 		}
-		t, raw, err := bson.MarshalValue(sanitizeForBSON(queryValueToGo(op.Val)))
+		converted, err := convertJSONNumbersForBSON(sanitizeForBSON(queryValueToGo(op.Val)))
+		if err != nil {
+			return nil, err
+		}
+		t, raw, err := bson.MarshalValue(converted)
 		if err != nil {
 			return nil, err
 		}
@@ -1698,7 +1711,11 @@ func patchBSONDocument(current []byte, ops []compiledUpdateOp) ([]byte, bool, er
 	if err := applyOpsToMap(m, ops); err != nil {
 		return nil, false, err
 	}
-	out, err := bson.Marshal(sanitizeForBSON(m))
+	converted, err := convertJSONNumbersForBSON(sanitizeForBSON(m))
+	if err != nil {
+		return nil, false, err
+	}
+	out, err := bson.Marshal(converted)
 	if err != nil {
 		return nil, false, err
 	}
@@ -1848,6 +1865,9 @@ func applyOpsToMap(m map[string]any, ops []compiledUpdateOp) error {
 							return err
 						}
 						if rv.IsNull {
+							if !op.RowCol.Nullable {
+								return errDocNotNullViolation(op.RowCol.Name)
+							}
 							val = nil
 						} else {
 							var parsed any
@@ -1865,13 +1885,40 @@ func applyOpsToMap(m map[string]any, ops []compiledUpdateOp) error {
 						if err := dec.Decode(&parsed); err != nil {
 							return fmt.Errorf("treedb/sql: invalid JSON for column %q: %w", op.RowCol.Name, err)
 						}
+						if parsed == nil && !op.RowCol.Nullable {
+							return errDocNotNullViolation(op.RowCol.Name)
+						}
 						val = parsed
+					}
+				case collections.RowColBytes:
+					switch op.Val.Kind {
+					case query.KindBytes:
+						out := make([]byte, len(op.Val.Bytes))
+						copy(out, op.Val.Bytes)
+						val = out
+					case query.KindString:
+						decoded, err := base64.StdEncoding.DecodeString(op.Val.AsString())
+						if err != nil {
+							return fmt.Errorf("treedb/sql: column %q requires bytes or valid base64 string: %w", op.RowCol.Name, err)
+						}
+						out := make([]byte, len(decoded))
+						copy(out, decoded)
+						val = out
 					}
 				case collections.RowColFloat32Vector:
 					if !op.IsVec && (op.Val.Kind == query.KindString || op.Val.Kind == query.KindBytes) {
-						var vec []float32
-						if err := json.Unmarshal(op.Val.Bytes, &vec); err != nil {
+						vec, err := parseFloat32VectorJSON(string(op.Val.Bytes))
+						if err != nil {
 							return fmt.Errorf("treedb/sql: invalid VECTOR for column %q: %w", op.RowCol.Name, err)
+						}
+						if len(vec) == 0 {
+							return fmt.Errorf("treedb/sql: column %q float32_vector cannot be empty", op.RowCol.Name)
+						}
+						for i, elem := range vec {
+							f := float64(elem)
+							if math.IsNaN(f) || math.IsInf(f, 0) {
+								return fmt.Errorf("treedb/sql: column %q float32_vector[%d] must be finite", op.RowCol.Name, i)
+							}
 						}
 						val = vec
 					}
@@ -2563,7 +2610,11 @@ func sanitizeForJSON(v any) (any, bool) {
 
 func encodeMapForFormat(m map[string]any, format collections.DocumentFormat) ([]byte, error) {
 	if format == collections.DocumentFormatBSON {
-		return bson.Marshal(sanitizeForBSON(m))
+		converted, err := convertJSONNumbersForBSON(sanitizeForBSON(m))
+		if err != nil {
+			return nil, err
+		}
+		return bson.Marshal(converted)
 	}
 	sanitized, _ := sanitizeForJSON(m)
 	return json.Marshal(sanitized)

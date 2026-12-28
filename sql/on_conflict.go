@@ -1452,7 +1452,7 @@ func execInsertOnConflictInTxWithTargetInner(
 						rv, dErr = evalColumnDefaultRowValue(ctx, defCol, mgr)
 						if dErr != nil {
 							rollbackStmt()
-							return 0, target, nil, dErr
+							return 0, target, nil, wrapDocNotNullErr(dErr, defCol.Name)
 						}
 						if retryCache != nil {
 							if retryCache.doUpdateDefaults == nil {
@@ -1461,6 +1461,14 @@ func execInsertOnConflictInTxWithTargetInner(
 							retryCache.doUpdateDefaults[cacheKey] = rv
 						}
 						evaluatedVals[aIdx] = defaultRowValueToUpdateQueryValue(defCol, rv)
+						continue
+					}
+					if meta.Options.RowSchema == nil && meta.Options.DocumentConstraints != nil && isDefaultKeywordExpr(assign.Value) {
+						if !sc.Nullable {
+							rollbackStmt()
+							return 0, target, nil, errDocNotNullViolation(sc.Name)
+						}
+						evaluatedVals[aIdx] = query.NullValue()
 						continue
 					}
 				}

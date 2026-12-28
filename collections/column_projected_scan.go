@@ -1946,6 +1946,7 @@ func (c *Collection) ScanProjectedColumnsParallel(
 		if hasPreFilterGranule && !opts.IncludeDocIDs && cacheable && len(preNames) > 0 && !partMissingAny {
 			preFilterGranuleFn := opts.PreFilterGranule
 			var verifyPayloadData func() error
+			var verifyPayloadCol func(idx int) error
 			if usedLazy && pview.sectionScoped && lc != nil {
 				if err := verifyColumnPartProjectedColumnSections(&ws.rc, task.typedRef.Ref, pview, parsed.image, part, lc, preNames, skipPre); err != nil {
 					setErr(fmt.Errorf("collections: columnar scan prefilter verify generation=%d part_id=%d: %w", task.typedRef.Ref.Generation, task.typedRef.Ref.PartID, err))
@@ -1953,7 +1954,6 @@ func (c *Collection) ScanProjectedColumnsParallel(
 				}
 				if len(payloadNames) > 0 || len(payloadDictModes) > 0 {
 					payloadDictsVerified := false
-					payloadDataVerified := false
 					origPreFilterGranule := opts.PreFilterGranule
 					preFilterGranuleFn = func(wID int, b *ProjectedColumnBatch) (bool, error) {
 						keep, err := origPreFilterGranule(wID, b)
@@ -1969,14 +1969,23 @@ func (c *Collection) ScanProjectedColumnsParallel(
 						return true, nil
 					}
 					if len(payloadNames) > 0 {
-						verifyPayloadData = func() error {
-							if payloadDataVerified {
+						verifiedPayloadCols := make([]bool, len(payloadNames))
+						verifyPayloadCol = func(idx int) error {
+							if idx < 0 || idx >= len(payloadNames) || verifiedPayloadCols[idx] || (len(skipPayload) > idx && skipPayload[idx]) {
 								return nil
 							}
-							if vErr := verifyColumnPartProjectedColumnSections(&ws.rc, task.typedRef.Ref, pview, parsed.image, part, lc, payloadNames, skipPayload); vErr != nil {
+							if vErr := verifyColumnPartProjectedColumnSections(&ws.rc, task.typedRef.Ref, pview, parsed.image, part, lc, payloadNames[idx:idx+1], nil); vErr != nil {
 								return fmt.Errorf("collections: columnar scan payload verify generation=%d part_id=%d: %w", task.typedRef.Ref.Generation, task.typedRef.Ref.PartID, vErr)
 							}
-							payloadDataVerified = true
+							verifiedPayloadCols[idx] = true
+							return nil
+						}
+						verifyPayloadData = func() error {
+							for i := range payloadNames {
+								if err := verifyPayloadCol(i); err != nil {
+									return err
+								}
+							}
 							return nil
 						}
 					}
@@ -2014,6 +2023,7 @@ func (c *Collection) ScanProjectedColumnsParallel(
 				opts.PartDictFilter,
 				opts.GranuleDictColFilterCols,
 				opts.GranuleDictColFilter,
+				verifyPayloadCol,
 				verifyPayloadData,
 				fn,
 			)

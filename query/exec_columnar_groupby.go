@@ -3299,6 +3299,69 @@ type sameColDictFilterCache struct {
 	filterCode     int64
 	filterHits     int
 	sameColLUT     []uint8
+	curMem         *atomic.Int64
+	maxMem         int64
+	scratch1Acc    int64
+	scratch2Acc    int64
+}
+
+func (c *sameColDictFilterCache) setMemoryBudget(cur *atomic.Int64, maxMem int64) {
+	c.curMem = cur
+	c.maxMem = maxMem
+}
+
+func (c *sameColDictFilterCache) release() {
+	if c.curMem != nil {
+		if total := c.scratch1Acc + c.scratch2Acc; total > 0 {
+			c.curMem.Add(-total)
+		}
+	}
+	c.scratch1Acc = 0
+	c.scratch2Acc = 0
+	c.sameColLUT = nil
+	c.valid = false
+}
+
+func (c *sameColDictFilterCache) ensureScratch(slot int, buf *[]uint8, want int) error {
+	if want <= 0 {
+		*buf = (*buf)[:0]
+		return nil
+	}
+	if c != nil && c.curMem != nil && c.maxMem > 0 {
+		acc := &c.scratch1Acc
+		if slot == 2 {
+			acc = &c.scratch2Acc
+		}
+		need := int64(want)
+		if delta := need - *acc; delta > 0 {
+			for {
+				cur := c.curMem.Load()
+				if cur+delta > c.maxMem {
+					return ErrMemoryLimitExceeded
+				}
+				if c.curMem.CompareAndSwap(cur, cur+delta) {
+					*acc = need
+					break
+				}
+			}
+		}
+	} else if c != nil && c.curMem != nil {
+		acc := &c.scratch1Acc
+		if slot == 2 {
+			acc = &c.scratch2Acc
+		}
+		need := int64(want)
+		if delta := need - *acc; delta > 0 {
+			c.curMem.Add(delta)
+			*acc = need
+		}
+	}
+	if cap(*buf) < want {
+		*buf = make([]uint8, want)
+	} else {
+		*buf = (*buf)[:want]
+	}
+	return nil
 }
 
 func classifyDictFilterLUT(lut []uint8, hits, dictLen int) (dictKeyFilterMode, int64) {
@@ -3339,22 +3402,22 @@ func resolveSameColDictFilter(
 	sem NullSemantics,
 	lutScratch *[]uint8,
 	lutScratch2 *[]uint8,
-) (filterMode dictKeyFilterMode, filterCode int64, filterHits int, filterLUT []uint8) {
+) (filterMode dictKeyFilterMode, filterCode int64, filterHits int, filterLUT []uint8, err error) {
 	dictLen := dictColumnLen(keyCol0)
 	if dictLen == 0 {
-		return dictFilterEmpty, 0, 0, nil
+		return dictFilterEmpty, 0, 0, nil, nil
 	}
 	if allColumnarFastPredsAlwaysTrue(batch, fastFilter, sem) {
-		return dictFilterAll, 0, dictLen, nil
+		return dictFilterAll, 0, dictLen, nil, nil
 	}
 	canCache := cache != nil && (batch.Generation != 0 || batch.PartID != 0) && len(batch.AlwaysTrueZonePreds) == 0
 	if canCache && cache.valid &&
 		cache.gen == batch.Generation && cache.partID == batch.PartID && cache.partIdx == batch.PartIdx &&
 		cache.dictLen == dictLen && cache.alwaysTrueMask == batch.AlwaysTrueZoneMask {
 		if cache.empty || cache.filterMode == dictFilterEmpty {
-			return dictFilterEmpty, 0, 0, nil
+			return dictFilterEmpty, 0, 0, nil, nil
 		}
-		return cache.filterMode, cache.filterCode, cache.filterHits, cache.sameColLUT
+		return cache.filterMode, cache.filterCode, cache.filterHits, cache.sameColLUT, nil
 	}
 
 	if cachedLuts, cachedOrder, cached := preFilter.consumeCachedActiveLUTs(workerID, batch); cached {
@@ -3369,10 +3432,8 @@ func resolveSameColDictFilter(
 			filterLUT = lut
 			filterHits = hits
 		} else {
-			if cap(*lutScratch) < dictLen {
-				*lutScratch = make([]uint8, dictLen)
-			} else {
-				*lutScratch = (*lutScratch)[:dictLen]
+			if err := cache.ensureScratch(1, lutScratch, dictLen); err != nil {
+				return dictFilterEmpty, 0, 0, nil, err
 			}
 			dst := *lutScratch
 			copy(dst, cachedLuts[cachedOrder[0]])
@@ -3399,10 +3460,8 @@ func resolveSameColDictFilter(
 				continue
 			}
 			if !built {
-				if cap(*lutScratch) < dictLen {
-					*lutScratch = make([]uint8, dictLen)
-				} else {
-					*lutScratch = (*lutScratch)[:dictLen]
+				if err := cache.ensureScratch(1, lutScratch, dictLen); err != nil {
+					return dictFilterEmpty, 0, 0, nil, err
 				}
 				filterHits = buildDictPredLUT(keyCol0, &fastFilter[fi], *lutScratch)
 				built = true
@@ -3410,10 +3469,8 @@ func resolveSameColDictFilter(
 					break
 				}
 			} else {
-				if cap(*lutScratch2) < dictLen {
-					*lutScratch2 = make([]uint8, dictLen)
-				} else {
-					*lutScratch2 = (*lutScratch2)[:dictLen]
+				if err := cache.ensureScratch(2, lutScratch2, dictLen); err != nil {
+					return dictFilterEmpty, 0, 0, nil, err
 				}
 				h2 := buildDictPredLUT(keyCol0, &fastFilter[fi], *lutScratch2)
 				if h2 == 0 {
@@ -3436,7 +3493,7 @@ func resolveSameColDictFilter(
 			}
 		}
 		if !built {
-			return dictFilterAll, 0, dictLen, nil
+			return dictFilterAll, 0, dictLen, nil, nil
 		}
 		filterLUT = *lutScratch
 	}
@@ -3447,6 +3504,10 @@ func resolveSameColDictFilter(
 		filterMode, filterCode = classifyDictFilterLUT(filterLUT, filterHits, dictLen)
 	}
 	if canCache {
+		curMem := cache.curMem
+		maxMem := cache.maxMem
+		acc1 := cache.scratch1Acc
+		acc2 := cache.scratch2Acc
 		*cache = sameColDictFilterCache{
 			valid:          true,
 			empty:          filterMode == dictFilterEmpty,
@@ -3459,11 +3520,15 @@ func resolveSameColDictFilter(
 			filterCode:     filterCode,
 			filterHits:     filterHits,
 			sameColLUT:     filterLUT,
+			curMem:         curMem,
+			maxMem:         maxMem,
+			scratch1Acc:    acc1,
+			scratch2Acc:    acc2,
 		}
 	} else if cache != nil {
 		cache.valid = false
 	}
-	return filterMode, filterCode, filterHits, filterLUT
+	return filterMode, filterCode, filterHits, filterLUT, nil
 }
 
 // execColumnarPairHashCountDistinct executes a lock-free 2-phase L2-partitioned
@@ -3877,9 +3942,25 @@ func (cp *CompiledPlan) execColumnarPairHashCountDistinct(
 	)
 	if hasFastFilter {
 		workerPartLUTs = make([]columnarPartLUTCache, workers)
+		for i := range workerPartLUTs {
+			workerPartLUTs[i].setMemoryBudget(&usedMem, maxMem)
+		}
+		defer func() {
+			for i := range workerPartLUTs {
+				workerPartLUTs[i].release()
+			}
+		}()
 		workerSelRows = make([][]int, workers)
 		if sameColDictFilter {
 			sameColCaches = make([]sameColDictFilterCache, workers)
+			for i := range sameColCaches {
+				sameColCaches[i].setMemoryBudget(&usedMem, maxMem)
+			}
+			defer func() {
+				for i := range sameColCaches {
+					sameColCaches[i].release()
+				}
+			}()
 		}
 	}
 
@@ -3969,7 +4050,8 @@ func (cp *CompiledPlan) execColumnarPairHashCountDistinct(
 				lutScratch = ws.lutScratch
 				lutScratch2 = ws.lutScratch2
 			}
-			filterMode, filterCode, filterHits, filterLUT = resolveSameColDictFilter(
+			var ferr error
+			filterMode, filterCode, filterHits, filterLUT, ferr = resolveSameColDictFilter(
 				&sameColCaches[workerID],
 				preFilter,
 				workerID,
@@ -3980,9 +4062,16 @@ func (cp *CompiledPlan) execColumnarPairHashCountDistinct(
 				&lutScratch,
 				&lutScratch2,
 			)
+			if ferr != nil {
+				return ferr
+			}
 			if ws != nil {
 				ws.lutScratch = lutScratch
 				ws.lutScratch2 = lutScratch2
+			} else if filterMode == dictFilterEmpty {
+				lutScratch = nil
+				lutScratch2 = nil
+				sameColCaches[workerID].release()
 			}
 			if filterMode == dictFilterEmpty {
 				return nil
@@ -4002,6 +4091,9 @@ func (cp *CompiledPlan) execColumnarPairHashCountDistinct(
 				activeOrder = cachedOrder
 			} else {
 				luts, order, allTrue, impossible, ok := workerPartLUTs[workerID].evalActiveLUTs(batch, fastFilter, sem)
+				if err := workerPartLUTs[workerID].takeBudgetErr(); err != nil {
+					return err
+				}
 				if !ok {
 					fallbackHit.Store(true)
 					return errUnnestEarlyStop
@@ -5828,6 +5920,18 @@ func (cp *CompiledPlan) execColumnarPairHashCountDistinct(
 	}
 	if fallbackHit.Load() {
 		return nil, false, nil
+	}
+	for _, ws := range workerStates {
+		if ws != nil {
+			ws.lutScratch = nil
+			ws.lutScratch2 = nil
+		}
+	}
+	for i := range workerPartLUTs {
+		workerPartLUTs[i].release()
+	}
+	for i := range sameColCaches {
+		sameColCaches[i].release()
 	}
 
 	totalScanned := scanCount.Load()

@@ -6477,7 +6477,11 @@ func acquireMKPhase1Worker(numCols, numKeys, aggStride int) *mkPhase1Worker {
 	ws.selRows = ws.selRows[:0]
 	ws.lutScratch = ws.lutScratch[:0]
 	ws.keyScratch = ws.keyScratch[:0]
+	ws.partLUTs.release()
+	ws.partLUTs.setMemoryBudget(nil, 0)
 	ws.partLUTs = columnarPartLUTCache{}
+	ws.lazyLike.release()
+	ws.lazyLike.setMemoryBudget(nil, nil, 0)
 	ws.lazyLike.reset()
 	return ws
 }
@@ -6496,8 +6500,11 @@ func releaseMKPhase1Worker(ws *mkPhase1Worker) {
 	if cap(ws.keyScratch) > 64<<10 {
 		ws.keyScratch = make([]byte, 0, 512)
 	}
+	ws.partLUTs.release()
+	ws.partLUTs.setMemoryBudget(nil, 0)
 	ws.partLUTs = columnarPartLUTCache{}
 	ws.lazyLike.release()
+	ws.lazyLike.setMemoryBudget(nil, nil, 0)
 	mkPhase1WorkerPool.Put(ws)
 }
 
@@ -6790,6 +6797,8 @@ func (cp *CompiledPlan) tryExecColumnarMultiKeyGroupBy(
 			return ws, nil
 		}
 		ws := acquireMKPhase1Worker(len(cp.columnarFields), len(plan.keys), plan.aggStride)
+		ws.partLUTs.setMemoryBudget(&curMem, maxMem)
+		ws.lazyLike.setMemoryBudget(&curMem, &peakMem, maxMem)
 		ws.lazyLike.setAdaptiveReorder(useAdaptiveReorder)
 		ws.dictReg = dictReg
 		for ki := range plan.keys {
@@ -6908,11 +6917,17 @@ func (cp *CompiledPlan) tryExecColumnarMultiKeyGroupBy(
 					ok = true
 				} else if useLazyDictLike {
 					matched, ok = ws.lazyLike.evalFilter(batch, fastFilter, ws.selRows[:0], semantics)
+					if err := ws.lazyLike.takeBudgetErr(); err != nil {
+						return err
+					}
 					if ok {
 						useMatched = true
 					}
 				} else if (useZeroCopyGranules || usePreFilterGranule) && fastFilterHasDictPred(fastFilter) {
 					luts, order, allTrue, impossible, valid := ws.partLUTs.evalActiveLUTs(batch, fastFilter, semantics)
+					if err := ws.partLUTs.takeBudgetErr(); err != nil {
+						return err
+					}
 					if valid {
 						if allTrue {
 							if batch.Visible == nil {
@@ -7562,6 +7577,14 @@ func (cp *CompiledPlan) tryExecColumnarMultiKeyGroupBy(
 				ws.parts[p].sealCur()
 				partCounts[p] += ws.parts[p].count
 			}
+		}
+	}
+
+	// Release scan-only LUT caches before Phase-2 budgeting begins.
+	for _, ws := range workerState {
+		if ws != nil {
+			ws.partLUTs.release()
+			ws.lazyLike.release()
 		}
 	}
 

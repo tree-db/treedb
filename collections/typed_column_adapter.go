@@ -14865,6 +14865,7 @@ func typedColumnAdapterScanZeroCopyGranulesWithPreFilter(
 	partDictFilter func(workerID int, generation, partID uint64, partIdx int, lookup func(colName string) (ProjectedColumnSlice, bool)) bool,
 	granuleDictColFilterCols []string,
 	granuleDictColFilter func(workerID int, generation, partID uint64, partIdx int, col *ProjectedColumnSlice, visible []bool) bool,
+	verifyPayloadCol func(idx int) error,
 	verifyPayloadData func() error,
 	fn func(workerID int, batch *ProjectedColumnBatch) error,
 ) (typedColumnZeroCopyPreFilterScanResult, error) {
@@ -15118,6 +15119,12 @@ func typedColumnAdapterScanZeroCopyGranulesWithPreFilter(
 		kind: columnBlockCacheKindGranule,
 	}
 	payloadReady := false
+	remainingPayloadVerified := verifyPayloadData == nil
+	deferVerifyRemaining := len(payloadDictFilterIdx) > 0 && verifyPayloadCol != nil && verifyPayloadData != nil
+	var verifiedPayloadCols []bool
+	if deferVerifyRemaining {
+		verifiedPayloadCols = make([]bool, nPayload)
+	}
 
 	for bi := 0; bi < numBlocks; bi++ {
 		if cancelFlag != nil && cancelFlag.Load() {
@@ -15278,14 +15285,15 @@ func typedColumnAdapterScanZeroCopyGranulesWithPreFilter(
 				}
 				lockPrune()
 			}
-			if verifyPayloadData != nil {
+			if verifyPayloadData != nil && !deferVerifyRemaining {
 				unlockPrune()
 				if err := verifyPayloadData(); err != nil {
 					return res, err
 				}
+				remainingPayloadVerified = true
 				lockPrune()
 			}
-			if len(payloadAdapterOpts.DictionaryModes) > 0 || verifyPayloadData != nil {
+			if len(payloadAdapterOpts.DictionaryModes) > 0 || (verifyPayloadData != nil && !deferVerifyRemaining) {
 				compactPart = cache.internPartKey(partKey)
 				partHash = hashColumnBlockPartPrefix(compactPart)
 				granuleKey.part = compactPart
@@ -15395,9 +15403,40 @@ func typedColumnAdapterScanZeroCopyGranulesWithPreFilter(
 			return nil
 		}
 
+		refreshCacheIDsAfterRelock := func(refreshPayload bool) {
+			compactPart = cache.internPartKey(partKey)
+			partHash = hashColumnBlockPartPrefix(compactPart)
+			granuleKey.part = compactPart
+			for i := 0; i < nPre; i++ {
+				if len(skipPre) > i && skipPre[i] {
+					continue
+				}
+				preScratch.zcColIDs[i] = cache.internCol(preScratch.zcCols[i].Definition.Name)
+			}
+			if refreshPayload {
+				for i := 0; i < nPayload; i++ {
+					if len(skipPayload) > i && skipPayload[i] {
+						continue
+					}
+					payloadScratch.zcColIDs[i] = cache.internCol(payloadScratch.zcCols[i].Definition.Name)
+				}
+			}
+		}
+
 		if len(payloadDictFilterIdx) > 0 {
 			granuleKept := true
 			for _, i := range payloadDictFilterIdx {
+				if verifyPayloadCol != nil && !remainingPayloadVerified && (len(verifiedPayloadCols) <= i || !verifiedPayloadCols[i]) {
+					unlockPrune()
+					if err := verifyPayloadCol(i); err != nil {
+						return res, err
+					}
+					if i < len(verifiedPayloadCols) {
+						verifiedPayloadCols[i] = true
+					}
+					lockPrune()
+					refreshCacheIDsAfterRelock(true)
+				}
 				if err := decodePayloadSlot(i); err != nil {
 					return res, err
 				}
@@ -15411,6 +15450,16 @@ func typedColumnAdapterScanZeroCopyGranulesWithPreFilter(
 				res.preFilterGranulesPruned += int64(blkGranules)
 				continue
 			}
+		}
+
+		if !remainingPayloadVerified && verifyPayloadData != nil {
+			unlockPrune()
+			if err := verifyPayloadData(); err != nil {
+				return res, err
+			}
+			remainingPayloadVerified = true
+			lockPrune()
+			refreshCacheIDsAfterRelock(true)
 		}
 
 		for i := 0; i < nPayload; i++ {

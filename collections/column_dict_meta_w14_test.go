@@ -3,6 +3,7 @@ package collections
 import (
 	"bytes"
 	"fmt"
+	"strings"
 	"sync"
 	"testing"
 
@@ -570,6 +571,7 @@ func TestProjectedDictMeta_PartAndZeroCopyScans_AllModes(t *testing.T) {
 						nil,
 						nil,
 						nil,
+						nil,
 						func(_ int, outB *ProjectedColumnBatch) error {
 							outVisited++
 							for _, ci := range []int{1, 2} {
@@ -617,6 +619,7 @@ func TestProjectedDictMeta_PartAndZeroCopyScans_AllModes(t *testing.T) {
 								dictCalls++
 								return accept
 							},
+							nil,
 							nil,
 							nil,
 							func() error {
@@ -949,6 +952,7 @@ func TestZeroCopyPreFilter_GranuleDictColFilterSkipsNonFilterPayload(t *testing.
 	var payloadCols []ProjectedColumnSlice
 	dictCalls := 0
 	outVisited := 0
+	var verifyOrder []string
 	res, err := typedColumnAdapterScanZeroCopyGranulesWithPreFilter(
 		&parsedPre,
 		payloadOpts,
@@ -974,16 +978,29 @@ func TestZeroCopyPreFilter_GranuleDictColFilterSkipsNonFilterPayload(t *testing.
 				return true
 			}
 			dictCalls++
+			verifyOrder = append(verifyOrder, fmt.Sprintf("filter:%d", dictCalls))
 			return dictCalls > 1 // reject granule 0, accept granule 1
 		},
-		nil,
+		func(idx int) error {
+			verifyOrder = append(verifyOrder, fmt.Sprintf("verifyCol:%d", idx))
+			return nil
+		},
+		func() error {
+			verifyOrder = append(verifyOrder, "verifyRemaining")
+			return nil
+		},
 		func(_ int, _ *ProjectedColumnBatch) error {
 			outVisited++
+			verifyOrder = append(verifyOrder, "out")
 			return nil
 		},
 	)
 	if err != nil {
 		t.Fatalf("scan: %v", err)
+	}
+	wantOrder := "verifyCol:0,filter:1,filter:2,verifyRemaining,out"
+	if gotOrder := strings.Join(verifyOrder, ","); gotOrder != wantOrder {
+		t.Fatalf("unexpected verify/filter order: got=%s want=%s", gotOrder, wantOrder)
 	}
 	if !res.used || !res.anyMatched || dictCalls != 2 || outVisited != 1 || res.granulesScanned != 1 || res.granulesPruned != 1 || res.preFilterGranulesPruned != 1 {
 		t.Fatalf("unexpected scan result: res=%+v dictCalls=%d outVisited=%d", res, dictCalls, outVisited)
@@ -1075,6 +1092,7 @@ func TestZeroCopyPreFilter_PartDictRejectCountsRemainingGranules(t *testing.T) {
 		nil, 0,
 		func(_ int, _ *ProjectedColumnBatch) (bool, error) { return true, nil },
 		func(_ int, _, _ uint64, _ int, _ func(string) (ProjectedColumnSlice, bool)) bool { return false },
+		nil,
 		nil,
 		nil,
 		nil,

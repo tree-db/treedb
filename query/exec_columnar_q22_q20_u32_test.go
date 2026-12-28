@@ -3,8 +3,10 @@ package query
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	treedb "treedb.dev"
@@ -1289,5 +1291,86 @@ func TestLazyDictDistinct_ZeroHitPositiveLikeDefersNotLikeZone(t *testing.T) {
 	}
 	if got := lazyDictLikeCodesTested.Load() - beforeTested; got != 0 {
 		t.Fatalf("expected 0 lazy NOT LIKE dict codes tested after zero-hit positive LIKE, got %d", got)
+	}
+}
+
+// Regression test (#1869): verify both columnarLazyDictLikeCache (including
+// seedCachedLUTs and evalPartDictLikePrefilter) and columnarPartLUTCache charge
+// retained LUT capacity to the shared query budget, release on drop, and fail
+// open on PartDictFilter instead of pruning when maxMem is exceeded.
+func TestColumnarLUTBudget_LazyAndPartCacheRespectMaxMem(t *testing.T) {
+	// 1. columnarLazyDictLikeCache
+	var cur, peak atomic.Int64
+	var lazy columnarLazyDictLikeCache
+	lazy.setMemoryBudget(&cur, &peak, 16)
+	dict32 := make([]string, 32)
+	for i := range dict32 {
+		dict32[i] = fmt.Sprintf("v-%02d", i)
+	}
+	preds := []columnarFastPred{
+		{kind: colPredDictLike, slotIdx: 0, likeFast: likeFastContains, likeNeedle: []byte("absent")},
+	}
+	batch := &collections.ProjectedColumnBatch{
+		PartIdx:    0,
+		Generation: 1,
+		PartID:     1,
+		Rows:       1,
+		Columns: []collections.ProjectedColumnSlice{
+			{Name: "Title", Kind: collections.ProjectedColumnString, Dict: dict32, DictCodes: []int64{0}},
+		},
+	}
+	// PartDictFilter MUST fail open (return true) rather than pruning when over budget.
+	if !lazy.evalPartDictLikePrefilter([]string{"Title"}, nil, preds, 1, 1, 0, func(string) (collections.ProjectedColumnSlice, bool) {
+		return batch.Columns[0], true
+	}) {
+		t.Fatal("expected lazy evalPartDictLikePrefilter to fail open on ErrMemoryLimitExceeded")
+	}
+	// seedCachedLUTs skips over-budget copy without panicking or exceeding maxMem.
+	lazy.seedCachedLUTs(batch, preds, [][]uint8{make([]uint8, 32)}, nil)
+	if lazy.slots[0].valid {
+		t.Fatal("expected seedCachedLUTs to skip slot when reservation fails")
+	}
+	// evalFilter surfaces ErrMemoryLimitExceeded cleanly via takeBudgetErr().
+	if _, ok := lazy.evalFilter(batch, preds, nil, NullSemanticsSQL); ok || !errors.Is(lazy.takeBudgetErr(), ErrMemoryLimitExceeded) {
+		t.Fatalf("expected lazy evalFilter to report ErrMemoryLimitExceeded, got ok=%v", ok)
+	}
+	if cur.Load() != 0 {
+		t.Fatalf("expected 0 bytes charged after denied reservations, got %d", cur.Load())
+	}
+	// Raise budget, allocate, verify accounting & release.
+	lazy.setMemoryBudget(&cur, &peak, 4096)
+	if _, ok := lazy.evalFilter(batch, preds, nil, NullSemanticsSQL); !ok {
+		t.Fatalf("expected lazy evalFilter to succeed with 4096B budget (err=%v)", lazy.takeBudgetErr())
+	}
+	if cur.Load() <= 0 || peak.Load() < 32 {
+		t.Fatalf("expected positive LUT charge (cur=%d peak=%d)", cur.Load(), peak.Load())
+	}
+	lazy.release()
+	if cur.Load() != 0 {
+		t.Fatalf("expected curMem=0 after lazy.release(), got %d", cur.Load())
+	}
+
+	// 2. columnarPartLUTCache
+	var pCur atomic.Int64
+	var partCache columnarPartLUTCache
+	partCache.setMemoryBudget(&pCur, 16)
+	if !partCache.evalPartDictLikePrefilter([]string{"Title"}, preds, 1, 1, 0, NullSemanticsSQL, func(string) (collections.ProjectedColumnSlice, bool) {
+		return batch.Columns[0], true
+	}) {
+		t.Fatal("expected partCache evalPartDictLikePrefilter to fail open on ErrMemoryLimitExceeded")
+	}
+	if _, _, _, _, ok := partCache.evalActiveLUTs(batch, preds, NullSemanticsSQL); ok || !errors.Is(partCache.takeBudgetErr(), ErrMemoryLimitExceeded) {
+		t.Fatalf("expected partCache evalActiveLUTs to report ErrMemoryLimitExceeded, got ok=%v", ok)
+	}
+	partCache.setMemoryBudget(&pCur, 4096)
+	if _, _, _, impossible, ok := partCache.evalActiveLUTs(batch, preds, NullSemanticsSQL); !ok || !impossible {
+		t.Fatalf("expected partCache evalActiveLUTs to succeed and detect zero hits (ok=%v impossible=%v err=%v)", ok, impossible, partCache.takeBudgetErr())
+	}
+	if pCur.Load() < 32 {
+		t.Fatalf("expected pCur >= 32, got %d", pCur.Load())
+	}
+	partCache.release()
+	if pCur.Load() != 0 {
+		t.Fatalf("expected pCur=0 after partCache.release(), got %d", pCur.Load())
 	}
 }

@@ -131,6 +131,7 @@ type lazyDictPredSlot struct {
 	impossible bool
 	evaluated  int
 	lut        []uint8
+	accounted  int64
 }
 
 func (s *lazyDictPredSlot) matchesPart(canCache bool, batch *collections.ProjectedColumnBatch, dLen int) bool {
@@ -139,21 +140,6 @@ func (s *lazyDictPredSlot) matchesPart(canCache bool, batch *collections.Project
 		s.gen == batch.Generation &&
 		s.partID == batch.PartID &&
 		s.dictLen == dLen
-}
-
-func (s *lazyDictPredSlot) ensureLUT(dLen int, zero bool) []uint8 {
-	if cap(s.lut) >= dLen {
-		s.lut = s.lut[:dLen]
-		if zero {
-			clear(s.lut)
-		}
-		return s.lut
-	}
-	if cap(s.lut) > 0 {
-		releaseLazyDictLUT(s.lut)
-	}
-	s.lut = acquireLazyDictLUT(dLen, zero)
-	return s.lut
 }
 
 // columnarLazyDictLikeCache holds per-worker, per-part cached LUTs (eager 0/1
@@ -165,6 +151,62 @@ type columnarLazyDictLikeCache struct {
 	cheapOrder []int
 	likeOrder  []int
 	orderer    columnarConjunctOrderer
+	curMem     *atomic.Int64
+	peakMem    *atomic.Int64
+	maxMem     int64
+	budgetErr  error
+}
+
+func (c *columnarLazyDictLikeCache) setMemoryBudget(cur, peak *atomic.Int64, maxMem int64) {
+	c.curMem = cur
+	c.peakMem = peak
+	c.maxMem = maxMem
+}
+
+func (c *columnarLazyDictLikeCache) takeBudgetErr() error {
+	err := c.budgetErr
+	c.budgetErr = nil
+	return err
+}
+
+func (c *columnarLazyDictLikeCache) ensureSlotLUT(slot *lazyDictPredSlot, dLen int, zero bool) ([]uint8, error) {
+	if cap(slot.lut) >= dLen {
+		slot.lut = slot.lut[:dLen]
+		if zero {
+			clear(slot.lut)
+		}
+		return slot.lut, nil
+	}
+	if cap(slot.lut) > 0 {
+		old := slot.lut
+		for j := range c.cheapLUTs {
+			if len(c.cheapLUTs[j]) > 0 && &c.cheapLUTs[j][0] == &old[0] {
+				c.cheapLUTs[j] = nil
+			}
+		}
+		slot.lut = nil
+		releaseLazyDictLUT(old)
+	}
+	if slot.accounted > 0 && c.curMem != nil {
+		c.curMem.Add(-slot.accounted)
+		slot.accounted = 0
+	}
+	need := int64(dLen)
+	if c.maxMem > 0 && c.curMem != nil && !tryReserveAtomicMem(c.curMem, c.peakMem, need, c.maxMem) {
+		return nil, ErrMemoryLimitExceeded
+	}
+	b := acquireLazyDictLUT(dLen, zero)
+	if c.maxMem > 0 && c.curMem != nil {
+		if extra := int64(cap(b)) - need; extra > 0 {
+			if !tryReserveAtomicMem(c.curMem, c.peakMem, extra, c.maxMem) {
+				releaseLazyDictLUT(b)
+				b = make([]uint8, dLen)
+			}
+		}
+		slot.accounted = int64(cap(b))
+	}
+	slot.lut = b
+	return b, nil
 }
 
 func (c *columnarLazyDictLikeCache) setAdaptiveReorder(enabled bool) {
@@ -183,18 +225,23 @@ func (c *columnarLazyDictLikeCache) reset() {
 }
 
 func (c *columnarLazyDictLikeCache) release() {
-	for i := range c.slots {
-		if cap(c.slots[i].lut) > 0 {
-			releaseLazyDictLUT(c.slots[i].lut)
-			c.slots[i].lut = nil
-		}
-		c.slots[i] = lazyDictPredSlot{}
-	}
-	c.slots = c.slots[:0]
 	clear(c.cheapLUTs)
 	c.cheapLUTs = c.cheapLUTs[:0]
 	c.cheapOrder = c.cheapOrder[:0]
 	c.likeOrder = c.likeOrder[:0]
+	for i := range c.slots {
+		acc := c.slots[i].accounted
+		old := c.slots[i].lut
+		c.slots[i] = lazyDictPredSlot{}
+		if cap(old) > 0 {
+			releaseLazyDictLUT(old)
+		}
+		if acc > 0 && c.curMem != nil {
+			c.curMem.Add(-acc)
+		}
+	}
+	c.slots = c.slots[:0]
+	c.budgetErr = nil
 	c.orderer.release()
 }
 
@@ -237,7 +284,11 @@ func (c *columnarLazyDictLikeCache) seedCachedLUTs(
 		if slot.valid && slot.eager && slot.gen == batch.Generation && slot.partID == batch.PartID && slot.partIdx == batch.PartIdx && slot.dictLen == dLen {
 			continue
 		}
-		dst := slot.ensureLUT(dLen, false)
+		dst, err := c.ensureSlotLUT(slot, dLen, false)
+		if err != nil {
+			// Leave slot unseeded so evalFilter propagates the budget error cleanly.
+			continue
+		}
 		copy(dst, lut)
 		slot.partIdx = batch.PartIdx
 		slot.gen = batch.Generation
@@ -312,7 +363,11 @@ func (c *columnarLazyDictLikeCache) evalPartDictLikePrefilter(
 			}
 			continue
 		}
-		lut := slot.ensureLUT(dLen, false)
+		lut, err := c.ensureSlotLUT(slot, dLen, false)
+		if err != nil {
+			// Fail open: do not prune part; evalFilter will propagate ErrMemoryLimitExceeded.
+			return true
+		}
 		hits := buildDictPredLUT(&col, p, lut)
 		slot.partIdx = partIdx
 		slot.gen = gen
@@ -416,6 +471,7 @@ func (c *columnarLazyDictLikeCache) evalFilter(
 	dstRows []int,
 	semantics NullSemantics,
 ) ([]int, bool) {
+	c.budgetErr = nil
 	if batch.Rows == 0 {
 		return dstRows[:0], true
 	}
@@ -465,7 +521,11 @@ func (c *columnarLazyDictLikeCache) evalFilter(
 			}
 			slot := &c.slots[pi]
 			if !slot.matchesPart(canCachePart, batch, dLen) || !slot.eager {
-				lut := slot.ensureLUT(dLen, false)
+				lut, err := c.ensureSlotLUT(slot, dLen, false)
+				if err != nil {
+					c.budgetErr = err
+					return nil, false
+				}
 				hits := buildDictPredLUT(col, p, lut)
 				slot.partIdx = batch.PartIdx
 				slot.gen = batch.Generation
@@ -510,7 +570,11 @@ func (c *columnarLazyDictLikeCache) evalFilter(
 		}
 		slot := &c.slots[pi]
 		if !slot.matchesPart(canCachePart, batch, dLen) || !slot.eager {
-			lut := slot.ensureLUT(dLen, false)
+			lut, err := c.ensureSlotLUT(slot, dLen, false)
+			if err != nil {
+				c.budgetErr = err
+				return nil, false
+			}
 			hits := buildDictPredLUT(col, p, lut)
 			slot.partIdx = batch.PartIdx
 			slot.gen = batch.Generation
@@ -628,7 +692,11 @@ func (c *columnarLazyDictLikeCache) evalFilter(
 		}
 
 		if !wantLazy {
-			lut := slot.ensureLUT(dLen, false)
+			lut, err := c.ensureSlotLUT(slot, dLen, false)
+			if err != nil {
+				c.budgetErr = err
+				return nil, false
+			}
 			hits := buildDictPredLUT(col, p, lut)
 			slot.partIdx = batch.PartIdx
 			slot.gen = batch.Generation
@@ -655,7 +723,12 @@ func (c *columnarLazyDictLikeCache) evalFilter(
 
 		var lut []uint8
 		if !samePart {
-			lut = slot.ensureLUT(dLen, true)
+			var err error
+			lut, err = c.ensureSlotLUT(slot, dLen, true)
+			if err != nil {
+				c.budgetErr = err
+				return nil, false
+			}
 			slot.partIdx = batch.PartIdx
 			slot.gen = batch.Generation
 			slot.partID = batch.PartID

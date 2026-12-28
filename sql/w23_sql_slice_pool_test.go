@@ -198,6 +198,9 @@ func TestW23_4_RCLockBatchEntries_TrackerLifecycleAndSQL(t *testing.T) {
 		t.Fatalf("retry did not reuse recordsPoolPtr")
 	}
 
+	// Constrain cap to len(batch1) so the second 64-ID call deterministically
+	// triggers :406 merge growth reallocation even if sync.Pool returned a larger slice.
+	tracker.records = tracker.records[:len(tracker.records):len(tracker.records)]
 	// Second call with interleaved 64 IDs exercises :324 pooled batch + :406 merge growth.
 	live2, _, err := tracker.lockIDsSorted(ctx, batch2)
 	if err != nil || len(live2) != len(batch2) {
@@ -228,6 +231,7 @@ func TestW23_4_RCLockBatchEntries_TrackerLifecycleAndSQL(t *testing.T) {
 		t.Fatalf("expected pooled recordsPoolPtr before fast-append")
 	}
 	appendPoolPtr := tracker.recordsPoolPtr
+	tracker.records = tracker.records[:len(tracker.records):len(tracker.records)]
 	if _, _, err := tracker.lockIDsSorted(ctx, batch3); err != nil {
 		t.Fatalf("fast-append lockIDsSorted(batch3): %v", err)
 	}

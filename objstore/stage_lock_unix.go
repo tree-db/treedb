@@ -155,6 +155,31 @@ func acquireStagingRootLock(ctx context.Context, root string, exclusive bool) (r
 	}, true, nil
 }
 
+func tryAcquireStagingRootLockShared(root string) (release func(), acquired bool, err error) {
+	if root == "" {
+		return func() {}, true, nil
+	}
+	lockPath := filepath.Join(root, stagingRootLockFileName)
+	f, err := os.OpenFile(lockPath, os.O_RDWR|os.O_CREATE|syscall.O_NOFOLLOW, 0o600)
+	if err != nil {
+		return nil, false, err
+	}
+	if err := flockRetryEINTR(int(f.Fd()), syscall.LOCK_SH|syscall.LOCK_NB); err != nil {
+		_ = f.Close()
+		if errors.Is(err, syscall.EWOULDBLOCK) || errors.Is(err, syscall.EAGAIN) {
+			return nil, false, nil
+		}
+		return nil, false, err
+	}
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+			_ = f.Close()
+		})
+	}, true, nil
+}
+
 func stageOwnerLockPath(dir string) string {
 	return dir + ".lock"
 }

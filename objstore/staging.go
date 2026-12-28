@@ -398,55 +398,94 @@ func (c *cappedReader) Read(p []byte) (int, error) {
 	return n, err
 }
 
-func skipJSONValue(dec *json.Decoder) (nonEmptyArray bool, err error) {
+const (
+	maxValidityMarkerJSONDepth = 64
+)
+
+func skipJSONValue(dec *json.Decoder, depth int) error {
 	tok, err := dec.Token()
 	if err != nil {
-		return false, err
+		return err
 	}
 	delim, ok := tok.(json.Delim)
 	if !ok {
-		return false, nil
+		return nil
+	}
+	depth++
+	if depth > maxValidityMarkerJSONDepth {
+		return fmt.Errorf("JSON nesting depth exceeds maximum %d", maxValidityMarkerJSONDepth)
 	}
 	switch delim {
 	case '[':
 		for dec.More() {
-			nonEmptyArray = true
-			if _, err := skipJSONValue(dec); err != nil {
-				return false, err
+			if err := skipJSONValue(dec, depth); err != nil {
+				return err
 			}
 		}
 		end, err := dec.Token()
 		if err != nil {
-			return false, err
+			return err
 		}
 		if end != json.Delim(']') {
-			return false, fmt.Errorf("unexpected JSON token %v, want ]", end)
+			return fmt.Errorf("unexpected JSON token %v, want ]", end)
 		}
-		return nonEmptyArray, nil
+		return nil
 	case '{':
 		for dec.More() {
 			k, err := dec.Token()
 			if err != nil {
-				return false, err
+				return err
 			}
 			if _, ok := k.(string); !ok {
-				return false, fmt.Errorf("expected JSON object key, got %T", k)
+				return fmt.Errorf("expected JSON object key, got %T", k)
 			}
-			if _, err := skipJSONValue(dec); err != nil {
-				return false, err
+			if err := skipJSONValue(dec, depth); err != nil {
+				return err
 			}
 		}
 		end, err := dec.Token()
 		if err != nil {
-			return false, err
+			return err
 		}
 		if end != json.Delim('}') {
-			return false, fmt.Errorf("unexpected JSON token %v, want }", end)
+			return fmt.Errorf("unexpected JSON token %v, want }", end)
 		}
-		return false, nil
+		return nil
 	default:
-		return false, fmt.Errorf("unexpected JSON delimiter %v", delim)
+		return fmt.Errorf("unexpected JSON delimiter %v", delim)
 	}
+}
+
+func checkRemoteMarkerArray(dec *json.Decoder, field string, depth int) (bool, error) {
+	tok, err := dec.Token()
+	if err != nil {
+		return false, err
+	}
+	if tok == nil {
+		return false, nil
+	}
+	if tok != json.Delim('[') {
+		return false, fmt.Errorf("expected JSON array or null for %s, got %v", field, tok)
+	}
+	depth++
+	if depth > maxValidityMarkerJSONDepth {
+		return false, fmt.Errorf("JSON nesting depth exceeds maximum %d", maxValidityMarkerJSONDepth)
+	}
+	nonEmpty := false
+	for dec.More() {
+		nonEmpty = true
+		if err := skipJSONValue(dec, depth); err != nil {
+			return false, err
+		}
+	}
+	end, err := dec.Token()
+	if err != nil {
+		return false, err
+	}
+	if end != json.Delim(']') {
+		return false, fmt.Errorf("unexpected JSON token %v, want ]", end)
+	}
+	return nonEmpty, nil
 }
 
 func checkValidityMarkerRemoteBacked(r io.Reader) (bool, error) {
@@ -468,8 +507,8 @@ func checkValidityMarkerRemoteBacked(r io.Reader) (bool, error) {
 		if !ok {
 			return false, fmt.Errorf("expected JSON object key, got %T", keyTok)
 		}
-		switch key {
-		case "hybrid":
+		switch {
+		case strings.EqualFold(key, "hybrid"):
 			valTok, err := dec.Token()
 			if err != nil {
 				return false, err
@@ -481,8 +520,8 @@ func checkValidityMarkerRemoteBacked(r io.Reader) (bool, error) {
 			} else if valTok != nil {
 				return false, fmt.Errorf("expected bool for hybrid, got %T", valTok)
 			}
-		case "remote_segments", "remote_column_assets":
-			nonEmpty, err := skipJSONValue(dec)
+		case strings.EqualFold(key, "remote_segments"), strings.EqualFold(key, "remote_column_assets"):
+			nonEmpty, err := checkRemoteMarkerArray(dec, key, 1)
 			if err != nil {
 				return false, err
 			}
@@ -490,7 +529,7 @@ func checkValidityMarkerRemoteBacked(r io.Reader) (bool, error) {
 				remoteBacked = true
 			}
 		default:
-			if _, err := skipJSONValue(dec); err != nil {
+			if err := skipJSONValue(dec, 1); err != nil {
 				return false, err
 			}
 		}
@@ -812,8 +851,24 @@ func StageSnapshotDir(ctx context.Context, dbDir string, opts StageDirOptions) (
 			var releaseRootCleanup func()
 			if hasSiblingLock {
 				// Coordinate quarantine wrapper creation and move against
-				// SweepStaleSnapshotStageDirs's exclusive root lock.
-				rel, _, rErr := acquireStagingRootLock(cleanCtx, lockRoot, false)
+				// SweepStaleSnapshotStageDirs's exclusive root lock. If the
+				// cleanup context is already canceled (error-path cleanup),
+				// try a single non-blocking LOCK_SH|LOCK_NB first so an
+				// uncontended stage cleans up immediately while a contended
+				// root releases the stage lock for the sweeper.
+				var (
+					rel  func()
+					acq  bool
+					rErr error
+				)
+				if cleanCtx.Err() != nil {
+					rel, acq, rErr = tryAcquireStagingRootLockShared(lockRoot)
+					if rErr == nil && !acq {
+						rErr = cleanCtx.Err()
+					}
+				} else {
+					rel, _, rErr = acquireStagingRootLock(cleanCtx, lockRoot, false)
+				}
 				if rErr != nil {
 					cleanupMu.Unlock()
 					if opts.OnCleanupError != nil {

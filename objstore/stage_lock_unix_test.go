@@ -1296,96 +1296,178 @@ func TestStageSnapshot_ValidityMarkerRejectsFIFOAndDanglingSymlink(t *testing.T)
 		t.Fatal("expected error reading dangling symlink validity marker, got nil")
 	}
 
-	// (c) Valid local marker with empty remote arrays passes; remote-backed and
-	// malformed/trailing-garbage/oversized markers fail closed.
+	// (c) Valid local marker with empty/null remote arrays passes; remote-backed
+	// (including case-insensitive field names), wrong-type, deep-nested,
+	// malformed/trailing-garbage, and oversized markers fail closed.
 	validDir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(validDir, validityMarkerFileName), []byte(`{"snapshot_id":"s1","hybrid":false,"remote_segments":[],"remote_column_assets":[]}`), 0o600); err != nil {
-		t.Fatal(err)
+	writeMarker := func(body string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(validDir, validityMarkerFileName), []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
 	}
+	writeMarker(`{"snapshot_id":"s1","hybrid":false,"remote_segments":[],"remote_column_assets":null}`)
 	if err := checkLocalMaterializedSnapshot(validDir); err != nil {
 		t.Fatalf("expected clean local validity marker to pass, got %v", err)
 	}
-	if err := os.WriteFile(filepath.Join(validDir, validityMarkerFileName), []byte(`{"snapshot_id":"s1"}{"extra":true}`), 0o600); err != nil {
-		t.Fatal(err)
+	// Mixed-case field names matching encoding/json.Unmarshal semantics.
+	for _, remoteCase := range []string{
+		`{"Hybrid":true}`,
+		`{"Remote_Segments":[{"id":"seg-1"}]}`,
+		`{"Remote_Column_Assets":[{"id":"col-1"}]}`,
+	} {
+		writeMarker(remoteCase)
+		if err := checkLocalMaterializedSnapshot(validDir); err == nil {
+			t.Fatalf("expected remote-backed marker %s to fail closed", remoteCase)
+		}
 	}
+	// Wrong JSON types for hybrid / remote_segments / remote_column_assets.
+	for _, badTypeCase := range []string{
+		`{"hybrid":"yes"}`,
+		`{"remote_segments":{}}`,
+		`{"remote_segments":"x"}`,
+		`{"remote_segments":123}`,
+		`{"remote_segments":true}`,
+		`{"remote_column_assets":{}}`,
+		`{"remote_column_assets":"x"}`,
+		`{"remote_column_assets":123}`,
+		`{"remote_column_assets":false}`,
+	} {
+		writeMarker(badTypeCase)
+		if err := checkLocalMaterializedSnapshot(validDir); err == nil {
+			t.Fatalf("expected malformed field type marker %s to fail closed", badTypeCase)
+		}
+	}
+	// Deeply nested JSON (well under maxValidityMarkerBytes) must fail depth guard.
+	deepNest := `{"unknown":` + strings.Repeat("[", maxValidityMarkerJSONDepth+1) + strings.Repeat("]", maxValidityMarkerJSONDepth+1) + `}`
+	writeMarker(deepNest)
+	if err := checkLocalMaterializedSnapshot(validDir); err == nil || !strings.Contains(err.Error(), "nesting depth") {
+		t.Fatalf("expected nesting depth error, got %v", err)
+	}
+	writeMarker(`{"snapshot_id":"s1"}{"extra":true}`)
 	if err := checkLocalMaterializedSnapshot(validDir); err == nil {
 		t.Fatal("expected trailing JSON garbage in validity marker to fail closed")
 	}
 	origCap := maxValidityMarkerBytes
 	maxValidityMarkerBytes = 32
 	t.Cleanup(func() { maxValidityMarkerBytes = origCap })
-	if err := os.WriteFile(filepath.Join(validDir, validityMarkerFileName), []byte(`{"snapshot_id":"`+strings.Repeat("x", 64)+`"}`), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	writeMarker(`{"snapshot_id":"` + strings.Repeat("x", 64) + `"}`)
 	if err := checkLocalMaterializedSnapshot(validDir); err == nil || !strings.Contains(err.Error(), "exceeds maximum size") {
 		t.Fatalf("expected oversized validity marker error, got %v", err)
 	}
 }
 
 func TestStageSnapshot_CleanupOnErrorHonorsCanceledContext(t *testing.T) {
-	base := t.TempDir()
-	dbDir := filepath.Join(base, "db")
-	d := openStagingTestDB(t, dbDir)
-	defer func() { _ = d.Close() }()
+	t.Run("contended_returns_promptly_for_sweep", func(t *testing.T) {
+		base := t.TempDir()
+		dbDir := filepath.Join(base, "db")
+		d := openStagingTestDB(t, dbDir)
+		defer func() { _ = d.Close() }()
 
-	stagingRoot := filepath.Join(base, "stage-root")
-	if err := os.MkdirAll(stagingRoot, 0o700); err != nil {
-		t.Fatal(err)
-	}
+		stagingRoot := filepath.Join(base, "stage-root")
+		if err := os.MkdirAll(stagingRoot, 0o700); err != nil {
+			t.Fatal(err)
+		}
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	var (
-		releaseEx   func()
-		cleanupErrs []error
-	)
-	verifyErr := errors.New("verify failed")
-	done := make(chan error, 1)
-	go func() {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		var (
+			releaseEx   func()
+			cleanupErrs []error
+		)
+		verifyErr := errors.New("verify failed")
+		done := make(chan error, 1)
+		go func() {
+			_, _, err := StageSnapshotDir(ctx, dbDir, StageDirOptions{
+				StagingRoot: stagingRoot,
+				Checkpoint:  func(context.Context) error { return d.Checkpoint() },
+				VerifySnapshot: func(context.Context, string) error {
+					rel, acq, rErr := acquireStagingRootLock(context.Background(), stagingRoot, true)
+					if rErr != nil || !acq {
+						t.Errorf("acquireStagingRootLock(exclusive): acq=%t err=%v", acq, rErr)
+					} else {
+						releaseEx = rel
+					}
+					cancel()
+					return verifyErr
+				},
+				OnCleanupError: func(e error) { cleanupErrs = append(cleanupErrs, e) },
+			})
+			done <- err
+		}()
+		select {
+		case err := <-done:
+			if !errors.Is(err, verifyErr) {
+				if releaseEx != nil {
+					releaseEx()
+				}
+				t.Fatalf("expected verifyErr, got %v", err)
+			}
+		case <-time.After(2 * time.Second):
+			if releaseEx != nil {
+				releaseEx()
+			}
+			t.Fatal("StageSnapshotDir cleanupOnError blocked despite canceled context")
+		}
+		if len(cleanupErrs) != 1 || !errors.Is(cleanupErrs[0], context.Canceled) {
+			if releaseEx != nil {
+				releaseEx()
+			}
+			t.Fatalf("expected context.Canceled reported to OnCleanupError, got %v", cleanupErrs)
+		}
+		if releaseEx != nil {
+			releaseEx()
+		}
+		removed, sweepErr := SweepStaleSnapshotStageDirs(stagingRoot)
+		if sweepErr != nil || removed != 1 {
+			t.Fatalf("expected sweeper to reclaim canceled-cleanup stage (1, nil), got (%d, %v)", removed, sweepErr)
+		}
+	})
+
+	t.Run("uncontended_cleans_up_immediately", func(t *testing.T) {
+		base := t.TempDir()
+		dbDir := filepath.Join(base, "db")
+		d := openStagingTestDB(t, dbDir)
+		defer func() { _ = d.Close() }()
+
+		stagingRoot := filepath.Join(base, "stage-root")
+		if err := os.MkdirAll(stagingRoot, 0o700); err != nil {
+			t.Fatal(err)
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		var cleanupErrs []error
+		verifyErr := errors.New("verify failed")
 		_, _, err := StageSnapshotDir(ctx, dbDir, StageDirOptions{
 			StagingRoot: stagingRoot,
 			Checkpoint:  func(context.Context) error { return d.Checkpoint() },
 			VerifySnapshot: func(context.Context, string) error {
-				rel, acq, rErr := acquireStagingRootLock(context.Background(), stagingRoot, true)
-				if rErr != nil || !acq {
-					t.Errorf("acquireStagingRootLock(exclusive): acq=%t err=%v", acq, rErr)
-				} else {
-					releaseEx = rel
-				}
 				cancel()
 				return verifyErr
 			},
 			OnCleanupError: func(e error) { cleanupErrs = append(cleanupErrs, e) },
 		})
-		done <- err
-	}()
-	select {
-	case err := <-done:
 		if !errors.Is(err, verifyErr) {
-			if releaseEx != nil {
-				releaseEx()
-			}
 			t.Fatalf("expected verifyErr, got %v", err)
 		}
-	case <-time.After(2 * time.Second):
-		if releaseEx != nil {
-			releaseEx()
+		if len(cleanupErrs) != 0 {
+			t.Fatalf("expected uncontended canceled cleanup to succeed without error, got %v", cleanupErrs)
 		}
-		t.Fatal("StageSnapshotDir cleanupOnError blocked despite canceled context")
-	}
-	if len(cleanupErrs) != 1 || !errors.Is(cleanupErrs[0], context.Canceled) {
-		if releaseEx != nil {
-			releaseEx()
+		entries, readErr := os.ReadDir(stagingRoot)
+		if readErr != nil {
+			t.Fatal(readErr)
 		}
-		t.Fatalf("expected context.Canceled reported to OnCleanupError, got %v", cleanupErrs)
-	}
-	if releaseEx != nil {
-		releaseEx()
-	}
-	removed, sweepErr := SweepStaleSnapshotStageDirs(stagingRoot)
-	if sweepErr != nil || removed != 1 {
-		t.Fatalf("expected sweeper to reclaim canceled-cleanup stage (1, nil), got (%d, %v)", removed, sweepErr)
-	}
+		for _, entry := range entries {
+			if strings.HasPrefix(entry.Name(), snapshotStageDirPrefix) {
+				t.Fatalf("expected stage %q removed immediately on uncontended canceled cleanup", entry.Name())
+			}
+		}
+		removed, sweepErr := SweepStaleSnapshotStageDirs(stagingRoot)
+		if sweepErr != nil || removed != 0 {
+			t.Fatalf("expected nothing left for sweeper (0, nil), got (%d, %v)", removed, sweepErr)
+		}
+	})
 }
 
 func TestSweepStaleSnapshotStageDirs_CrashAfterOwnerBeforeRenameAndOversizedOwner(t *testing.T) {

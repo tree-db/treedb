@@ -37,6 +37,10 @@ func acquireStagingRootLock(ctx context.Context, _ string, _ bool) (func(), bool
 	return func() {}, true, nil
 }
 
+func tryAcquireStagingRootLockShared(string) (func(), bool, error) {
+	return func() {}, true, nil
+}
+
 func checkStagingRootReadableForCleanup(string) error {
 	return nil
 }

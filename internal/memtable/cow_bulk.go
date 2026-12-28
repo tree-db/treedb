@@ -1215,12 +1215,13 @@ func cowBulkRunsRawInlineNormalizeCharge(runs []cowBulkRun) (uint64, bool) {
 }
 
 type cowBulkRuns struct {
-	runs       []cowBulkRun // oldest (runs[0]) to newest (runs[len-1]), tiers non-increasing
-	count      int          // sum of len(run.entries) across all runs
-	minKey     string
-	maxKey     string
-	refs       atomic.Int32
-	inlineRuns [1]cowBulkRun // avoids separate slice allocation when len(runs) == 1
+	runs         []cowBulkRun // oldest (runs[0]) to newest (runs[len-1]), tiers non-increasing
+	count        int          // sum of len(run.entries) across all runs
+	minKey       string
+	maxKey       string
+	refs         atomic.Int32
+	drainClaimed atomic.Bool
+	inlineRuns   [1]cowBulkRun // avoids separate slice allocation when len(runs) == 1
 }
 
 func (b *cowBulkRuns) retain() {
@@ -1232,15 +1233,19 @@ func (b *cowBulkRuns) retain() {
 	}
 }
 
-func (b *cowBulkRuns) release() {
+func (b *cowBulkRuns) releaseRef() bool {
 	if b == nil {
-		return
+		return false
 	}
 	n := b.refs.Add(-1)
 	if n < 0 {
 		panic("memtable: cowBulkRuns refcount underflow")
 	}
-	if n != 0 {
+	return n == 0
+}
+
+func (b *cowBulkRuns) drain() {
+	if b == nil || !b.drainClaimed.CompareAndSwap(false, true) {
 		return
 	}
 	for i := range b.runs {
@@ -1249,6 +1254,12 @@ func (b *cowBulkRuns) release() {
 	}
 	clear(b.runs)
 	b.runs = nil
+}
+
+func (b *cowBulkRuns) release() {
+	if b.releaseRef() {
+		b.drain()
+	}
 }
 
 type cowBulkAppendPlan struct {

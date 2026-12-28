@@ -67,11 +67,21 @@ type COWRetirement struct {
 	generation *cowGeneration
 	prepared   *COWPrepared
 	viewLease  *cowViewReleaseLease
+	bulk       *cowBulkRuns
+	l1         *cowDeltaL1
 }
 
 func (r *COWRetirement) Drain() {
-	generation, prepared, lease := r.generation, r.prepared, r.viewLease
-	r.generation, r.prepared, r.viewLease = nil, nil, nil
+	generation, prepared, lease, bulk, l1 := r.generation, r.prepared, r.viewLease, r.bulk, r.l1
+	r.generation, r.prepared, r.viewLease, r.bulk, r.l1 = nil, nil, nil, nil, nil
+	if bulk != nil {
+		bulk.drain()
+	}
+	bulk = nil
+	if l1 != nil {
+		l1.drain()
+	}
+	l1 = nil
 	if generation != nil {
 		generation.drain()
 	}
@@ -2703,11 +2713,17 @@ func (r *COWRoot) Release() COWRetirement {
 	if next != 0 {
 		return COWRetirement{}
 	}
-	r.bulk.release()
-	r.l1.release()
+	bulk, l1 := r.bulk, r.l1
 	generation := r.generation
 	r.tree, r.ordered, r.delta, r.l1, r.bulk, r.deltaAdded, r.generation = nil, nil, nil, nil, nil, 0, nil
-	return generation.release()
+	ret := generation.release()
+	if bulk.releaseRef() {
+		ret.bulk = bulk
+	}
+	if l1.releaseRef() {
+		ret.l1 = l1
+	}
+	return ret
 }
 func (r *COWRoot) Len() int {
 	n := r.tree.Len() + r.deltaAdded

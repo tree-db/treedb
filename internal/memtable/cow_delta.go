@@ -296,10 +296,11 @@ type cowDeltaChunk struct {
 }
 
 type cowDeltaL1 struct {
-	chunks []cowDeltaChunk
-	count  int
-	maxKey string
-	refs   atomic.Int32
+	chunks       []cowDeltaChunk
+	count        int
+	maxKey       string
+	refs         atomic.Int32
+	drainClaimed atomic.Bool
 }
 
 func (l1 *cowDeltaL1) retain() {
@@ -311,15 +312,19 @@ func (l1 *cowDeltaL1) retain() {
 	}
 }
 
-func (l1 *cowDeltaL1) release() {
+func (l1 *cowDeltaL1) releaseRef() bool {
 	if l1 == nil {
-		return
+		return false
 	}
 	n := l1.refs.Add(-1)
 	if n < 0 {
 		panic("memtable: cowDeltaL1 refcount underflow")
 	}
-	if n != 0 {
+	return n == 0
+}
+
+func (l1 *cowDeltaL1) drain() {
+	if l1 == nil || !l1.drainClaimed.CompareAndSwap(false, true) {
 		return
 	}
 	for i := range l1.chunks {
@@ -328,6 +333,12 @@ func (l1 *cowDeltaL1) release() {
 	}
 	clear(l1.chunks)
 	l1.chunks = nil
+}
+
+func (l1 *cowDeltaL1) release() {
+	if l1.releaseRef() {
+		l1.drain()
+	}
 }
 
 var cowDeltaEntrySlabCharges = [cowDeltaEntryPoolNumClasses]uint64{

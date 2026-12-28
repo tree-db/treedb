@@ -579,6 +579,87 @@ func TestVerifyExistingObjectSHA256_EdgeCases(t *testing.T) {
 			t.Fatalf("gotETag=%q, want %q", gotETag, wantMeta.ETag)
 		}
 	})
+
+	// (f) Embedded *FailoverBackend: verify against primary ONLY, never fallback mirror.
+	t.Run("embedded_failover_primary_only", func(t *testing.T) {
+		data := []byte("primary-vs-mirror-payload")
+		sha := sha256HexBytes(data)
+		primary := NewMemoryBackend()
+		mirror := NewMemoryBackend()
+		if err := primary.Put(ctx, "k", []byte("corrupted-different-bytes"), "application/octet-stream"); err != nil {
+			t.Fatalf("seed primary: %v", err)
+		}
+		if err := mirror.Put(ctx, "k", data, "application/octet-stream"); err != nil {
+			t.Fatalf("seed mirror: %v", err)
+		}
+		fb, err := NewFailoverBackend(primary, mirror, FailoverOptions{})
+		if err != nil {
+			t.Fatalf("NewFailoverBackend: %v", err)
+		}
+		wrapped := embeddedFailoverWrapper{FailoverBackend: fb}
+		// Pass mirror's matching meta as if Stat had succeeded before primary changed.
+		mirrorMeta, _ := mirror.Stat(ctx, "k")
+		if _, err := verifyExistingObjectSHA256(ctx, wrapped, "k", int64(len(data)), sha, mirrorMeta, true); !errors.Is(err, ErrPreconditionFailed) {
+			t.Fatalf("embedded failover verify err=%v, want ErrPreconditionFailed", err)
+		}
+		if st := fb.Stats(); st.FallbackReads != 0 {
+			t.Fatalf("verification must never read fallback mirror: fallbackReads=%d", st.FallbackReads)
+		}
+	})
+
+	// (g) Sticky missing-ETag state: untagged chunk 0 followed by tagged chunk 1 must return "".
+	t.Run("sticky_missing_etag_across_chunks", func(t *testing.T) {
+		data := bytes.Repeat([]byte("S"), (1<<20)+128)
+		sha := sha256HexBytes(data)
+		b := &customVerifyVRBackend{
+			MemoryBackend: NewMemoryBackend(),
+			hasStatMeta:   true,
+			statMeta:      ObjectMeta{Size: int64(len(data)), ETag: ""},
+			vrHook: func(offset int64, resp RangeResponse) RangeResponse {
+				if offset == 0 {
+					resp.ETag = ""
+				} else {
+					resp.ETag = `"chunk1-etag"`
+				}
+				return resp
+			},
+		}
+		if err := b.Put(ctx, "k", data, "application/octet-stream"); err != nil {
+			t.Fatalf("Put: %v", err)
+		}
+		gotETag, err := verifyExistingObjectSHA256(ctx, b, "k", int64(len(data)), sha, b.statMeta, true)
+		if err != nil {
+			t.Fatalf("verifyExistingObjectSHA256: %v", err)
+		}
+		if gotETag != "" {
+			t.Fatalf("gotETag=%q, want empty when chunk 0 had no ETag", gotETag)
+		}
+		if len(b.lastExpectedETs) != 2 || b.lastExpectedETs[0] != "" || b.lastExpectedETs[1] != "" {
+			t.Fatalf("expectedETs=%v, want [\"\", \"\"]", b.lastExpectedETs)
+		}
+	})
+
+	// (h) Zero-byte verification on embedded *FailoverBackend whose primary lacks GetWithETag.
+	t.Run("zero_size_embedded_failover_without_get_with_etag", func(t *testing.T) {
+		sha := sha256HexBytes(nil)
+		primary := &emptyETagPlainBackend{inner: NewMemoryBackend()}
+		if err := primary.Put(ctx, "empty", nil, "application/octet-stream"); err != nil {
+			t.Fatalf("seed primary: %v", err)
+		}
+		mirror := NewMemoryBackend()
+		fb, err := NewFailoverBackend(primary, mirror, FailoverOptions{})
+		if err != nil {
+			t.Fatalf("NewFailoverBackend: %v", err)
+		}
+		wrapped := embeddedFailoverWrapper{FailoverBackend: fb}
+		gotETag, err := verifyExistingObjectSHA256(ctx, wrapped, "empty", 0, sha, ObjectMeta{Size: 0}, true)
+		if err != nil {
+			t.Fatalf("verifyExistingObjectSHA256(empty): %v", err)
+		}
+		if gotETag != "" {
+			t.Fatalf("gotETag=%q, want empty", gotETag)
+		}
+	})
 }
 
 type concurrencySpyWrapper struct {

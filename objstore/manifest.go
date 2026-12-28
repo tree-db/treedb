@@ -154,6 +154,25 @@ func putIfAbsentWithConflictRetry(ctx context.Context, cond ConditionalBackend, 
 	return "", lastErr
 }
 
+func unwrapPrimaryForVerify(b Backend) (Backend, error) {
+	cur := b
+	for depth := 0; depth < 16; depth++ {
+		if cur == nil {
+			return nil, errors.New("objstore: backend is nil")
+		}
+		fb, ok := cur.(interface{ primaryBackend() Backend })
+		if !ok {
+			return cur, nil
+		}
+		next := fb.primaryBackend()
+		if next == nil {
+			return nil, errors.New("objstore: failover primary backend is nil")
+		}
+		cur = next
+	}
+	return nil, errors.New("objstore: failover wrapper nesting limit exceeded")
+}
+
 // verifyExistingObjectSHA256 verifies that the existing object at fullKey has
 // exact byte length expectedSize and SHA-256 digest expectedSHA, using Stat
 // first to reject known size mismatches before downloading bytes (treating
@@ -170,8 +189,17 @@ func verifyExistingObjectSHA256(ctx context.Context, b Backend, fullKey string, 
 			return "", err
 		}
 	}
+	primary, err := unwrapPrimaryForVerify(b)
+	if err != nil {
+		return "", err
+	}
+	if primary != b {
+		// Never trust Stat metadata that may have come from a failover mirror.
+		hasMeta = false
+		meta = ObjectMeta{}
+		b = primary
+	}
 	if !hasMeta {
-		var err error
 		meta, err = b.Stat(ctx, fullKey)
 		if err != nil {
 			return "", err
@@ -182,18 +210,20 @@ func verifyExistingObjectSHA256(ctx context.Context, b Backend, fullKey string, 
 	}
 	if expectedSize == 0 {
 		if gwe, ok := b.(GetWithETagBackend); ok {
-			existing, readETag, err := gwe.GetWithETag(ctx, fullKey)
-			if err != nil {
-				return "", err
+			existing, readETag, gweErr := gwe.GetWithETag(ctx, fullKey)
+			if gweErr == nil {
+				if len(existing) != 0 || !strings.EqualFold(sha256HexBytes(existing), expectedSHA) {
+					return "", fmt.Errorf("objstore: immutable object %q already exists with different content: %w", fullKey, ErrPreconditionFailed)
+				}
+				return readETag, nil
 			}
-			if len(existing) != 0 || !strings.EqualFold(sha256HexBytes(existing), expectedSHA) {
-				return "", fmt.Errorf("objstore: immutable object %q already exists with different content: %w", fullKey, ErrPreconditionFailed)
+			if !errors.Is(gweErr, errors.ErrUnsupported) {
+				return "", gweErr
 			}
-			return readETag, nil
 		}
-		existing, err := b.Get(ctx, fullKey)
-		if err != nil {
-			return "", err
+		existing, getErr := b.Get(ctx, fullKey)
+		if getErr != nil {
+			return "", getErr
 		}
 		if len(existing) != 0 || !strings.EqualFold(sha256HexBytes(existing), expectedSHA) {
 			return "", fmt.Errorf("objstore: immutable object %q already exists with different content: %w", fullKey, ErrPreconditionFailed)
@@ -203,7 +233,7 @@ func verifyExistingObjectSHA256(ctx context.Context, b Backend, fullKey string, 
 
 	vr, hasVR := b.(VerifiedRangeBackend)
 	verifiedETag := meta.ETag
-	allChunksBoundETag := verifiedETag != ""
+	anyChunkMissingETag := false
 	h := sha256.New()
 	for off := int64(0); off < expectedSize; {
 		if ctx != nil {
@@ -231,10 +261,9 @@ func verifyExistingObjectSHA256(ctx context.Context, b Backend, fullKey string, 
 				return "", fmt.Errorf("objstore: immutable object %q changed during verification (size %d != %d): %w", fullKey, resp.TotalSize, expectedSize, ErrPreconditionFailed)
 			}
 			if resp.ETag == "" {
-				allChunksBoundETag = false
+				anyChunkMissingETag = true
 			} else if verifiedETag == "" {
 				verifiedETag = resp.ETag
-				allChunksBoundETag = true
 			} else if !etagsMatch(resp.ETag, verifiedETag) {
 				return "", fmt.Errorf("objstore: immutable object %q changed during verification (etag mismatch): %w", fullKey, ErrPreconditionFailed)
 			}
@@ -270,7 +299,7 @@ func verifyExistingObjectSHA256(ctx context.Context, b Backend, fullKey string, 
 	if !strings.EqualFold(hex.EncodeToString(h.Sum(nil)), expectedSHA) {
 		return "", fmt.Errorf("objstore: immutable object %q already exists with different content: %w", fullKey, ErrPreconditionFailed)
 	}
-	if !allChunksBoundETag {
+	if anyChunkMissingETag {
 		return "", nil
 	}
 	return verifiedETag, nil

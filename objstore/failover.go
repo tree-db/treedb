@@ -217,6 +217,13 @@ func (f *FailoverBackend) supportsConditionalStreamingPut() bool {
 	return ok
 }
 
+func (f *FailoverBackend) primaryBackend() Backend {
+	if f == nil {
+		return nil
+	}
+	return f.primary
+}
+
 // List forwards prefix listing to the primary backend.
 func (f *FailoverBackend) List(ctx context.Context, prefix, cursor string, maxKeys int) (ListPage, error) {
 	if ctx == nil {

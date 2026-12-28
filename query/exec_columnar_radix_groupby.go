@@ -2309,6 +2309,7 @@ type radixPhase1Worker struct {
 	lastDictArenaLen  int
 	lastDictRefID     uint32
 	l1PairStage       []radixRec5U64
+	l1Rec4Stage       []radixRec4U64
 }
 
 func (w *radixPhase1Worker) tryRegisterImmutableDict(sc *collections.ProjectedColumnSlice, dictLen int) (uint32, bool) {
@@ -3158,6 +3159,63 @@ func (w *radixPhase1Worker) scatterDenseInt64Pair5U64RLE(
 			}
 			return nil
 		}
+
+		// Dynamic run-observability sample on the first 64 rows: when consecutive
+		// duplicate hits == 0 (e.g. Q32 WatchID), take a tight non-RLE 32-way
+		// super-bucket loop with no loop-carried prevK0/prevK1 dependency chain
+		// or per-row signed-overflow check.
+		rleSampleEnd := min(startRow+65, endRow)
+		hasConsecutiveDup := false
+		for sr := startRow + 1; sr < rleSampleEnd; sr++ {
+			if k0s[sr] == k0s[sr-1] && k1s[sr] == k1s[sr-1] {
+				hasConsecutiveDup = true
+				break
+			}
+		}
+		if !hasConsecutiveDup {
+			for blk := startRow; blk < endRow; blk += 4096 {
+				if blk > startRow {
+					if err := ctx.Err(); err != nil {
+						w.syncVarCursors(cursors)
+						return err
+					}
+				}
+				blkEnd := min(blk+4096, endRow)
+				for r := blk; r < blkEnd; r++ {
+					k0 := k0s[r]
+					k1 := k1s[r]
+					h := radixHashInt64Pair0(k0, k1)
+					partIdx := int(h >> shift)
+					sb := partIdx >> subShift
+					n := int(stageLen[sb])
+					slot := sb*l1SuperBucketCap + n
+					stage[slot] = radixRec5U64{
+						w0: h & radixHashPayloadMask,
+						w1: uint64(k0),
+						w2: uint64(k1),
+						w3: uint64(v0s[r]),
+						w4: uint64(v1s[r]),
+					}
+					stagePart[slot] = uint16(partIdx)
+					n++
+					stageLen[sb] = uint16(n)
+					if n == l1SuperBucketCap {
+						if err := flushSuper(sb); err != nil {
+							w.syncVarCursors(cursors)
+							return err
+						}
+					}
+				}
+			}
+			for sb := 0; sb < l1SuperBuckets; sb++ {
+				if err := flushSuper(sb); err != nil {
+					w.syncVarCursors(cursors)
+					return err
+				}
+			}
+			w.syncVarCursors(cursors)
+			return nil
+		}
 		for blk := startRow + 1; blk < endRow; blk += 4096 {
 			if blk > startRow+1 {
 				if err := ctx.Err(); err != nil {
@@ -3984,9 +4042,11 @@ func (lp *radixLocalPreAgg) findOrInsertI64Dict(k0 int64, code uint32, nullMask 
 }
 
 func (lp *radixLocalPreAgg) findOrInsertI64I64Dict(k0, k1 int64, code uint32, nullMask uint8) (idx int, isNew bool) {
-	h := pairHash(int64(pairHash(k0, k1)), int64(code))
+	hi0, lo0 := bits.Mul64(uint64(k0)^0x9e3779b97f4a7c15, uint64(k1)^0xbf58476d1ce4e5b9)
+	hi1, lo1 := bits.Mul64((hi0^lo0)^0x94d049bb133111eb, uint64(code)^0xd6e8feb86659fd93)
+	h := hi1 ^ lo1
 	if nullMask != 0 {
-		h ^= fmix64(uint64(nullMask) * 0x517cc1b727220a95)
+		h ^= uint64(nullMask) * 0x517cc1b727220a95
 	}
 	curGenHi := uint16(lp.gen) << 8
 	wantMeta := curGenHi | uint16(radixH2(h))
@@ -4401,6 +4461,106 @@ func (w *radixPhase1Worker) flushLocalPreAggDictPart(
 				refOffsets := sc.DictOffsets
 				emptyCode, emptyExact := findRadixDictEmptyCode(sc)
 				refBase := uint64(refID) << 32
+				numParts := len(cursors)
+				const (
+					l1SuperBuckets   = 32
+					l1SuperBucketCap = 128
+					totalStage       = l1SuperBuckets * l1SuperBucketCap
+				)
+				if numParts >= 256 && (numParts&(numParts-1)) == 0 && lp.count >= 256 {
+					subShift := bits.TrailingZeros(uint(numParts)) - 5
+					if len(w.l1PairStage) < totalStage {
+						w.l1PairStage = make([]radixRec5U64, totalStage)
+					}
+					stage := w.l1PairStage[:totalStage]
+					var stagePart [totalStage]uint16
+					var stageLen [l1SuperBuckets]uint16
+					flushSuper := func(sb int) error {
+						cnt := int(stageLen[sb])
+						if cnt == 0 {
+							return nil
+						}
+						stageLen[sb] = 0
+						baseOff := sb * l1SuperBucketCap
+						recs := stage[baseOff : baseOff+cnt]
+						parts := stagePart[baseOff : baseOff+cnt]
+						for j := range recs {
+							partIdx := int(parts[j])
+							c := (*radixVarCursor)(unsafe.Add(cursorBase, uintptr(partIdx)*unsafe.Sizeof(radixVarCursor{})))
+							off := c.off
+							if uint64(40) > uint64(c.cap-off) {
+								if err := w.refillVarCursor(partIdx, c, 40, store); err != nil {
+									return err
+								}
+								off = c.off
+							}
+							r := recs[j]
+							writeRadixRec5U64Ptr(unsafe.Add(c.base, uintptr(off)), r.w0, r.w1, r.w2, r.w3, r.w4)
+							c.off = off + 40
+							c.count++
+						}
+						return nil
+					}
+					for i := 0; i < lp.count; i++ {
+						if i&4095 == 0 {
+							if err := ctx.Err(); err != nil {
+								w.syncVarCursors(cursors)
+								return err
+							}
+						}
+						e := &lp.entI64I64Dict[i]
+						if e.nullMask&4 != 0 {
+							h := radixCombineInt64Int64StrHash(e.k0, e.k1, 0, e.nullMask, 0)
+							partIdx := int(h >> shift)
+							c := (*radixVarCursor)(unsafe.Add(cursorBase, uintptr(partIdx)*unsafe.Sizeof(radixVarCursor{})))
+							off := c.off
+							if uint64(36) > uint64(c.cap-off) {
+								if err := w.refillVarCursor(partIdx, c, 36, store); err != nil {
+									w.syncVarCursors(cursors)
+									return err
+								}
+								off = c.off
+							}
+							writeRadixVarHdr36(unsafe.Add(c.base, uintptr(off)), packRadixHdr(h, e.nullMask|preFlag), uint64(e.k0), uint64(e.k1), uint64(lp.counts[i]), 0)
+							c.off = off + 36
+							c.count++
+							continue
+						}
+						strHash := refHashes[e.code]
+						h := radixCombineInt64Int64StrHash(e.k0, e.k1, strHash, e.nullMask, 0)
+						partIdx := int(h >> shift)
+						refCode := refBase | uint64(e.code)
+						if e.code == emptyCode || (!emptyExact && strHash == radixEmptyStrHash && refOffsets[e.code] == refOffsets[e.code+1]) {
+							refCode = radixDictRefEmptyPacked
+						}
+						sb := partIdx >> subShift
+						n := int(stageLen[sb])
+						slot := sb*l1SuperBucketCap + n
+						stage[slot] = radixRec5U64{
+							w0: packRadixHdr(h, e.nullMask|preFlag|radixDictRefFlag),
+							w1: uint64(e.k0),
+							w2: uint64(e.k1),
+							w3: uint64(lp.counts[i]),
+							w4: refCode,
+						}
+						stagePart[slot] = uint16(partIdx)
+						n++
+						stageLen[sb] = uint16(n)
+						if n == l1SuperBucketCap {
+							if err := flushSuper(sb); err != nil {
+								w.syncVarCursors(cursors)
+								return err
+							}
+						}
+					}
+					for sb := 0; sb < l1SuperBuckets; sb++ {
+						if err := flushSuper(sb); err != nil {
+							w.syncVarCursors(cursors)
+							return err
+						}
+					}
+					break
+				}
 				for i := 0; i < lp.count; i++ {
 					if i&4095 == 0 {
 						if err := ctx.Err(); err != nil {
@@ -8671,16 +8831,31 @@ func (t *radixPartTable) consumeChunkI64I64Str(ctx context.Context, chunk []byte
 				}
 			}
 			rowIter++
-			// Fast path for packed non-null non-preAgg dict-ref records (Q18).
+			// Fast path for packed non-null dict-ref records (both 32B raw and 40B preAgg, e.g. Q18).
 			if packHdr && allowDictRef {
 				hdr := binary.LittleEndian.Uint64((*[8]byte)(unsafe.Add(chunkBase, uintptr(pos)))[:])
-				if hdr>>56 == uint64(radixDictRefFlag) {
-					_ = chunk[pos+31]
-					rec := (*[32]byte)(unsafe.Add(chunkBase, uintptr(pos)))
-					k0 := int64(binary.LittleEndian.Uint64(rec[8:16]))
-					k1 := int64(binary.LittleEndian.Uint64(rec[16:24]))
-					refCode := binary.LittleEndian.Uint64(rec[24:32])
-					pos += 32
+				hdrHi := uint8(hdr >> 56)
+				if hdrHi == radixDictRefFlag || (preFlag != 0 && hdrHi == (preFlag|radixDictRefFlag)) {
+					var k0, k1 int64
+					var rowCnt int64 = 1
+					var refCode uint64
+					isPreRec := hdrHi != radixDictRefFlag
+					if isPreRec {
+						_ = chunk[pos+39]
+						rec := (*[40]byte)(unsafe.Add(chunkBase, uintptr(pos)))
+						k0 = int64(binary.LittleEndian.Uint64(rec[8:16]))
+						k1 = int64(binary.LittleEndian.Uint64(rec[16:24]))
+						rowCnt = int64(binary.LittleEndian.Uint64(rec[24:32]))
+						refCode = binary.LittleEndian.Uint64(rec[32:40])
+						pos += 40
+					} else {
+						_ = chunk[pos+31]
+						rec := (*[32]byte)(unsafe.Add(chunkBase, uintptr(pos)))
+						k0 = int64(binary.LittleEndian.Uint64(rec[8:16]))
+						k1 = int64(binary.LittleEndian.Uint64(rec[16:24]))
+						refCode = binary.LittleEndian.Uint64(rec[24:32])
+						pos += 32
+					}
 
 					wantMeta := curGenHi | uint16(radixH2(hdr))
 					slot := hdr & mask
@@ -8725,7 +8900,7 @@ func (t *radixPartTable) consumeChunkI64I64Str(ctx context.Context, chunk []byte
 					}
 					if found >= 0 {
 						allSingleRow = false
-						c := counts[found] + 1
+						c := counts[found] + rowCnt
 						counts[found] = c
 						if c > maxCountStar {
 							maxCountStar = c
@@ -8738,9 +8913,17 @@ func (t *radixPartTable) consumeChunkI64I64Str(ctx context.Context, chunk []byte
 						entI64I64Str = entI64I64Str[:idx+1]
 						entI64I64Str[idx] = radixEntryI64I64Str{k0: k0, k1: k1, off: refCode, isDictRef: 1}
 						counts = counts[:idx+1]
-						counts[idx] = 1
+						counts[idx] = rowCnt
 						meta[slot] = wantMeta
 						slots[slot] = uint32(idx)
+						if isPreRec {
+							if rowCnt != 1 {
+								allSingleRow = false
+							}
+							if rowCnt > maxCountStar {
+								maxCountStar = rowCnt
+							}
+						}
 						continue
 					}
 					if count >= growAt || (budgetBytes > 0 && (count >= cap(entI64I64Str) || count >= cap(counts))) {
@@ -8768,13 +8951,21 @@ func (t *radixPartTable) consumeChunkI64I64Str(ctx context.Context, chunk []byte
 					}
 					if idx < cap(counts) {
 						counts = counts[:idx+1]
-						counts[idx] = 1
+						counts[idx] = rowCnt
 					} else {
-						counts = append(counts, 1)
+						counts = append(counts, rowCnt)
 					}
 					fastLimit = min(growAt, min(cap(entI64I64Str), cap(counts)))
 					meta[slot] = wantMeta
 					slots[slot] = uint32(idx)
+					if isPreRec {
+						if rowCnt != 1 {
+							allSingleRow = false
+						}
+						if rowCnt > maxCountStar {
+							maxCountStar = rowCnt
+						}
+					}
 					continue
 				}
 			}
@@ -12176,13 +12367,14 @@ func (w *radixPhase1Worker) handleFlatI64PreAggNewKey(
 			if ferr := w.flushLocalPreAggCrossPart(ctx, store, shift); ferr != nil {
 				return false, false, ferr
 			}
+			store.recordPreAggWindow(nearUnique, true)
 			lp.lowHitStrikes++
 			if nearUnique {
 				lp.nearUniqueStrikes++
 			} else {
 				lp.nearUniqueStrikes = 0
 			}
-			if lp.nearUniqueStrikes >= radixLocalPreAggNearUniqueStrikes || lp.lowHitStrikes >= radixLocalPreAggLowHitStrikes {
+			if lp.nearUniqueStrikes >= radixLocalPreAggNearUniqueStrikes || lp.lowHitStrikes >= radixLocalPreAggLowHitStrikes || store.isPreAggDisabled() {
 				lp.disabled = true
 			}
 			if !lp.disabled {
@@ -12190,6 +12382,9 @@ func (w *radixPhase1Worker) handleFlatI64PreAggNewKey(
 				lp.bypassStep = min(lp.bypassStep*2, radixLocalPreAggBypassMax)
 			}
 			return true, true, nil
+		}
+		if lp.windowRows*7 >= lp.count*8 {
+			store.recordPreAggWindow(false, false)
 		}
 		lp.nearUniqueStrikes = 0
 	}
@@ -12201,6 +12396,7 @@ func (w *radixPhase1Worker) handleFlatI64PreAggNewKey(
 		if ferr := w.flushLocalPreAggCrossPart(ctx, store, shift); ferr != nil {
 			return false, false, ferr
 		}
+		store.recordPreAggWindow(nearUnique, lowHitRate)
 		if lowHitRate {
 			lp.lowHitStrikes++
 			if nearUnique {
@@ -12208,7 +12404,7 @@ func (w *radixPhase1Worker) handleFlatI64PreAggNewKey(
 			} else {
 				lp.nearUniqueStrikes = 0
 			}
-			if lp.nearUniqueStrikes >= radixLocalPreAggNearUniqueStrikes || lp.lowHitStrikes >= radixLocalPreAggLowHitStrikes {
+			if lp.nearUniqueStrikes >= radixLocalPreAggNearUniqueStrikes || lp.lowHitStrikes >= radixLocalPreAggLowHitStrikes || store.isPreAggDisabled() {
 				lp.disabled = true
 			}
 			if !lp.disabled {
@@ -12619,13 +12815,14 @@ func (w *radixPhase1Worker) handleDictPreAggNewKey(
 			if ferr := w.flushLocalPreAggDictPart(ctx, sc, store, shift, perWorkerPreAggBudget); ferr != nil {
 				return false, ferr
 			}
+			store.recordPreAggWindow(nearUnique, true)
 			lp.lowHitStrikes++
 			if nearUnique {
 				lp.nearUniqueStrikes++
 			} else {
 				lp.nearUniqueStrikes = 0
 			}
-			if lp.nearUniqueStrikes >= radixLocalPreAggNearUniqueStrikes || lp.lowHitStrikes >= radixLocalPreAggLowHitStrikes {
+			if lp.nearUniqueStrikes >= radixLocalPreAggNearUniqueStrikes || lp.lowHitStrikes >= radixLocalPreAggLowHitStrikes || store.isPreAggDisabled() {
 				lp.disabled = true
 			}
 			if !lp.disabled {
@@ -12638,6 +12835,9 @@ func (w *radixPhase1Worker) handleDictPreAggNewKey(
 			}
 			return true, nil
 		}
+		if lp.windowRows*7 >= lp.count*8 {
+			store.recordPreAggWindow(false, false)
+		}
 		lp.nearUniqueStrikes = 0
 	}
 	if lp.count == lp.maxEntries {
@@ -12646,6 +12846,7 @@ func (w *radixPhase1Worker) handleDictPreAggNewKey(
 		if ferr := w.flushLocalPreAggDictPart(ctx, sc, store, shift, perWorkerPreAggBudget); ferr != nil {
 			return false, ferr
 		}
+		store.recordPreAggWindow(nearUnique, lowHitRate)
 		if lowHitRate {
 			lp.lowHitStrikes++
 			if nearUnique {
@@ -12653,7 +12854,7 @@ func (w *radixPhase1Worker) handleDictPreAggNewKey(
 			} else {
 				lp.nearUniqueStrikes = 0
 			}
-			if lp.nearUniqueStrikes >= radixLocalPreAggNearUniqueStrikes || lp.lowHitStrikes >= radixLocalPreAggLowHitStrikes {
+			if lp.nearUniqueStrikes >= radixLocalPreAggNearUniqueStrikes || lp.lowHitStrikes >= radixLocalPreAggLowHitStrikes || store.isPreAggDisabled() {
 				lp.disabled = true
 			}
 			if !lp.disabled {
@@ -12807,13 +13008,15 @@ func tryLocalPreAggDenseI64DictCountStar[C ~int64 | ~uint32](
 		return false, 0, nil, err
 	}
 	if batchCount >= 64 && batchRowsSeen*8 < batchCount*9 {
+		nearU := batchRowsSeen*20 < batchCount*21
+		store.recordPreAggWindow(nearU, true)
 		lp.lowHitStrikes++
-		if batchRowsSeen*20 < batchCount*21 {
+		if nearU {
 			lp.nearUniqueStrikes++
 		} else {
 			lp.nearUniqueStrikes = 0
 		}
-		if lp.nearUniqueStrikes >= radixLocalPreAggNearUniqueStrikes || lp.lowHitStrikes >= radixLocalPreAggLowHitStrikes {
+		if lp.nearUniqueStrikes >= radixLocalPreAggNearUniqueStrikes || lp.lowHitStrikes >= radixLocalPreAggLowHitStrikes || store.isPreAggDisabled() {
 			lp.disabled = true
 		} else {
 			if lp.partSkipStep == 0 {
@@ -12824,6 +13027,278 @@ func tryLocalPreAggDenseI64DictCountStar[C ~int64 | ~uint32](
 			lp.partSkipLeft = lp.partSkipStep
 		}
 	} else if batchCount < 64 || batchRowsSeen*7 >= batchCount*8 {
+		if batchRowsSeen >= 64 && batchRowsSeen*7 >= batchCount*8 {
+			store.recordPreAggWindow(false, false)
+		}
+		lp.nearUniqueStrikes = 0
+		lp.lowHitStrikes = 0
+		lp.partSkipStep = 0
+	}
+	return true, 0, nil, nil
+}
+
+// radixSample256Int64NearUnique performs a zero-allocation 256-row cardinality
+// probe on a leading dense int64 key column using a 2 KiB stack tag table.
+// Returning true (>= 245/256 = 95.7% distinct, calibrated to maxEntries=4096)
+// guarantees that any single or composite group key beginning with vals[0..255]
+// has >= 95.7% distinct tuples in that window, avoiding radixLocalPreAgg
+// allocation and probe/flush overhead on unique streams (e.g. Q32 WatchID).
+func radixSample256Int64NearUnique(vals []int64) bool {
+	if len(vals) < 256 {
+		return false
+	}
+	var tags [512]uint32
+	distinct := 0
+	_ = vals[255]
+	for i := 0; i < 256; i++ {
+		h := fmix64(uint64(vals[i]))
+		tag := uint32(h>>32) | 1
+		slot := h & 511
+		for {
+			cur := tags[slot]
+			if cur == 0 {
+				tags[slot] = tag
+				distinct++
+				break
+			}
+			if cur == tag {
+				break
+			}
+			slot = (slot + 1) & 511
+		}
+	}
+	return distinct >= 245
+}
+
+func tryLocalPreAggDenseI64I64DictCountStar[C1, C2 ~int64 | ~uint32](
+	ctx context.Context,
+	k0s []int64,
+	c1 *collections.ProjectedColumnSlice,
+	k1Codes []C1,
+	k1IsLUT bool,
+	lutVals []int64,
+	lutNulls []uint8,
+	strCodes []C2,
+	sc *collections.ProjectedColumnSlice,
+	uDict uint32,
+	batchRows int,
+	w *radixPhase1Worker,
+	store *radixSpillStore,
+	shift uint,
+	perWorkerPreAggBudget int64,
+	filtered bool,
+	matched []int,
+) (done bool, startRow int, remMatched []int, err error) {
+	n := batchRows
+	if filtered {
+		n = len(matched)
+	}
+	if n == 0 {
+		return true, 0, nil, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return false, 0, nil, err
+	}
+	lp := w.localPreAgg
+	uLut := uint32(len(lutVals))
+	lutHasNull := false
+	if k1IsLUT {
+		for _, nl := range lutNulls {
+			if nl != 0 {
+				lutHasNull = true
+				break
+			}
+		}
+	}
+
+	if k1IsLUT && !lutHasNull && !filtered {
+		k0s = k0s[:n]
+		k1Codes = k1Codes[:n]
+		strCodes = strCodes[:n]
+		flushRunLUT := func(pk0 int64, pC1 C1, pCode C2, runCnt int64) (bool, error) {
+			var k1 int64
+			var nm uint8
+			if uc1 := uint32(pC1); uc1 < uLut {
+				k1 = lutVals[uc1]
+			} else {
+				nm |= 2
+			}
+			var code uint32
+			if uc := uint32(pCode); uc < uDict {
+				code = uc
+			} else {
+				nm |= 4
+			}
+			idx, isNew := lp.findOrInsertI64I64Dict(pk0, k1, code, nm)
+			if isNew {
+				lp.counts[idx] = runCnt
+			} else {
+				lp.counts[idx] += runCnt
+			}
+			lp.windowRows += int(runCnt)
+			if isNew && ((!lp.earlyChecked && lp.count == lp.earlyCheck) || lp.count == lp.maxEntries) {
+				return w.handleDictPreAggNewKey(ctx, sc, store, shift, perWorkerPreAggBudget)
+			}
+			return false, nil
+		}
+
+		prevK0 := k0s[0]
+		prevC1 := k1Codes[0]
+		prevCode := strCodes[0]
+		var runCount int64 = 1
+		for blk := 1; blk < n; {
+			if blk > 1 {
+				if err := ctx.Err(); err != nil {
+					return false, 0, nil, err
+				}
+			}
+			blkEnd := min(blk+4096, n)
+			_ = k0s[blkEnd-1]
+			_ = k1Codes[blkEnd-1]
+			_ = strCodes[blkEnd-1]
+			for iter := blk; iter < blkEnd; iter++ {
+				k0 := k0s[iter]
+				c1v := k1Codes[iter]
+				cv := strCodes[iter]
+				if k0 == prevK0 && c1v == prevC1 && cv == prevCode {
+					runCount++
+					continue
+				}
+				bailed, herr := flushRunLUT(prevK0, prevC1, prevCode, runCount)
+				if herr != nil {
+					return false, 0, nil, herr
+				}
+				if bailed {
+					return false, iter, nil, nil
+				}
+				prevK0 = k0
+				prevC1 = c1v
+				prevCode = cv
+				runCount = 1
+			}
+			blk = blkEnd
+		}
+		bailed, herr := flushRunLUT(prevK0, prevC1, prevCode, runCount)
+		if herr != nil {
+			return false, 0, nil, herr
+		}
+		if bailed {
+			return true, 0, nil, nil
+		}
+	} else {
+		k1s := c1.Int64s
+		readK1 := func(r int) (int64, uint8) {
+			if !k1IsLUT {
+				return k1s[r], 0
+			}
+			uc1 := uint32(k1Codes[r])
+			if uc1 < uLut && (!lutHasNull || lutNulls[uc1] == 0) {
+				return lutVals[uc1], 0
+			}
+			return 0, 2
+		}
+		flushRunGen := func(pk0, pk1 int64, pnm1 uint8, pCode C2, runCnt int64) (bool, error) {
+			nm := pnm1
+			var code uint32
+			if uc := uint32(pCode); uc < uDict {
+				code = uc
+			} else {
+				nm |= 4
+			}
+			idx, isNew := lp.findOrInsertI64I64Dict(pk0, pk1, code, nm)
+			if isNew {
+				lp.counts[idx] = runCnt
+			} else {
+				lp.counts[idx] += runCnt
+			}
+			lp.windowRows += int(runCnt)
+			if isNew && ((!lp.earlyChecked && lp.count == lp.earlyCheck) || lp.count == lp.maxEntries) {
+				return w.handleDictPreAggNewKey(ctx, sc, store, shift, perWorkerPreAggBudget)
+			}
+			return false, nil
+		}
+		r0 := 0
+		if filtered {
+			r0 = matched[0]
+		}
+		prevK0 := k0s[r0]
+		prevK1, prevNM1 := readK1(r0)
+		prevCode := strCodes[r0]
+		var runCount int64 = 1
+		for blk := 1; blk < n; {
+			if blk > 1 {
+				if err := ctx.Err(); err != nil {
+					return false, 0, nil, err
+				}
+			}
+			blkEnd := min(blk+4096, n)
+			for iter := blk; iter < blkEnd; iter++ {
+				r := iter
+				if filtered {
+					r = matched[iter]
+				}
+				k0 := k0s[r]
+				k1, nm1 := readK1(r)
+				cv := strCodes[r]
+				if k0 == prevK0 && k1 == prevK1 && nm1 == prevNM1 && cv == prevCode {
+					runCount++
+					continue
+				}
+				bailed, herr := flushRunGen(prevK0, prevK1, prevNM1, prevCode, runCount)
+				if herr != nil {
+					return false, 0, nil, herr
+				}
+				if bailed {
+					if filtered {
+						return false, 0, matched[iter:], nil
+					}
+					return false, iter, nil, nil
+				}
+				prevK0 = k0
+				prevK1 = k1
+				prevNM1 = nm1
+				prevCode = cv
+				runCount = 1
+			}
+			blk = blkEnd
+		}
+		bailed, herr := flushRunGen(prevK0, prevK1, prevNM1, prevCode, runCount)
+		if herr != nil {
+			return false, 0, nil, herr
+		}
+		if bailed {
+			return true, 0, nil, nil
+		}
+	}
+
+	batchCount := lp.count
+	batchRowsSeen := lp.windowRows
+	if err := w.flushLocalPreAggDictPart(ctx, sc, store, shift, perWorkerPreAggBudget); err != nil {
+		return false, 0, nil, err
+	}
+	if batchCount >= 64 && batchRowsSeen*8 < batchCount*9 {
+		nearU := batchRowsSeen*20 < batchCount*21
+		store.recordPreAggWindow(nearU, true)
+		lp.lowHitStrikes++
+		if nearU {
+			lp.nearUniqueStrikes++
+		} else {
+			lp.nearUniqueStrikes = 0
+		}
+		if lp.nearUniqueStrikes >= radixLocalPreAggNearUniqueStrikes || lp.lowHitStrikes >= radixLocalPreAggLowHitStrikes || store.isPreAggDisabled() {
+			lp.disabled = true
+		} else {
+			if lp.partSkipStep == 0 {
+				lp.partSkipStep = radixLocalPreAggPartSkipInit
+			} else {
+				lp.partSkipStep = min(lp.partSkipStep*2, radixLocalPreAggPartSkipMax)
+			}
+			lp.partSkipLeft = lp.partSkipStep
+		}
+	} else if batchCount < 64 || batchRowsSeen*7 >= batchCount*8 {
+		if batchRowsSeen >= 64 && batchRowsSeen*7 >= batchCount*8 {
+			store.recordPreAggWindow(false, false)
+		}
 		lp.nearUniqueStrikes = 0
 		lp.lowHitStrikes = 0
 		lp.partSkipStep = 0
@@ -13129,7 +13604,7 @@ func (cp *CompiledPlan) tryLocalPreAggBatch(
 	filtered bool,
 	matched []int,
 ) (done bool, startRow int, remMatched []int, err error) {
-	if !plan.supportsLocalPreAgg {
+	if !plan.supportsLocalPreAgg || store.isPreAggDisabled() {
 		return false, 0, matched, nil
 	}
 	var sc *collections.ProjectedColumnSlice
@@ -13145,6 +13620,13 @@ func (cp *CompiledPlan) tryLocalPreAggBatch(
 		if dLen <= 0 {
 			return false, 0, matched, nil
 		}
+		// Part/slice dictionary cardinality metadata gate: if the part's string
+		// dictionary already has >= 93.75% as many distinct entries as rows in
+		// the batch, any group key containing sc has < 6.25% duplicate rows.
+		if !filtered && batch.Visible == nil && batch.Rows >= 64 && dLen*16 >= batch.Rows*15 {
+			store.recordPreAggWindow(dLen*21 > batch.Rows*20, true)
+			return false, 0, matched, nil
+		}
 		strCodes = sc.DictCodes
 		strCodesU32 = sc.DictCodesU32
 		scValid = sc.Valid
@@ -13154,10 +13636,22 @@ func (cp *CompiledPlan) tryLocalPreAggBatch(
 	}
 
 	if w.localPreAgg == nil {
+		// Before allocating a per-worker local pre-agg table, sample 256 rows of
+		// a non-computed dense leading int64 key on stack (2 KiB, 0 allocs).
+		if !filtered && batch.Visible == nil && batch.Rows >= 512 && plan.numIntKeys >= 1 && !plan.intKeys[0].isComputed() {
+			c0 := &batch.Columns[plan.intKeys[0].colSlot]
+			if c0.Valid == nil && c0.Missing == nil && len(c0.Int64s) >= 256 {
+				if radixSample256Int64NearUnique(c0.Int64s[:256]) {
+					store.recordPreAggWindow(true, true)
+					return false, 0, matched, nil
+				}
+			}
+		}
 		w.localPreAgg = acquireRadixLocalPreAgg(plan, cp.opts.NullSemantics, perWorkerPreAggBudget)
 	}
 	lp := w.localPreAgg
-	if lp.disabled {
+	if lp.disabled || store.isPreAggDisabled() {
+		lp.disabled = true
 		return false, 0, matched, nil
 	}
 
@@ -13204,6 +13698,29 @@ func (cp *CompiledPlan) tryLocalPreAggBatch(
 				return tryLocalPreAggDenseI64DictCountStar(ctx, c0.Int64s, strCodesU32, sc, uDict, batch.Rows, w, store, shift, perWorkerPreAggBudget, filtered, matched)
 			}
 			return tryLocalPreAggDenseI64DictCountStar(ctx, c0.Int64s, strCodes, sc, uDict, batch.Rows, w, store, shift, perWorkerPreAggBudget, filtered, matched)
+		}
+	}
+	if plan.shape == radixShapeInt64Int64String && plan.countStarOnly && !plan.intKeys[0].isComputed() &&
+		(!plan.intKeys[1].isComputed() || hasExtLUT[1]) && batch.Visible == nil && !strNullable {
+		c0 := &batch.Columns[plan.intKeys[0].colSlot]
+		c1 := &batch.Columns[plan.intKeys[1].colSlot]
+		k1IsLUT := plan.intKeys[1].isComputed()
+		c1OK := c1.Valid == nil && c1.Missing == nil &&
+			(filtered || (!k1IsLUT && len(c1.Int64s) >= batch.Rows) || (k1IsLUT && (len(c1.DictCodesU32) >= batch.Rows || len(c1.DictCodes) >= batch.Rows)))
+		if c0.Valid == nil && c0.Missing == nil && c1OK &&
+			(filtered || (len(c0.Int64s) >= batch.Rows && (len(strCodesU32) >= batch.Rows || len(strCodes) >= batch.Rows))) {
+			k1U32 := k1IsLUT && (len(c1.DictCodesU32) >= batch.Rows || (filtered && len(c1.DictCodesU32) > 0))
+			strU32 := len(strCodesU32) >= batch.Rows || (filtered && len(strCodesU32) > 0)
+			switch {
+			case k1U32 && strU32:
+				return tryLocalPreAggDenseI64I64DictCountStar(ctx, c0.Int64s, c1, c1.DictCodesU32, k1IsLUT, w.extractVals[1], w.extractNull[1], strCodesU32, sc, uDict, batch.Rows, w, store, shift, perWorkerPreAggBudget, filtered, matched)
+			case strU32:
+				return tryLocalPreAggDenseI64I64DictCountStar(ctx, c0.Int64s, c1, c1.DictCodes, k1IsLUT, w.extractVals[1], w.extractNull[1], strCodesU32, sc, uDict, batch.Rows, w, store, shift, perWorkerPreAggBudget, filtered, matched)
+			case k1U32:
+				return tryLocalPreAggDenseI64I64DictCountStar(ctx, c0.Int64s, c1, c1.DictCodesU32, k1IsLUT, w.extractVals[1], w.extractNull[1], strCodes, sc, uDict, batch.Rows, w, store, shift, perWorkerPreAggBudget, filtered, matched)
+			default:
+				return tryLocalPreAggDenseI64I64DictCountStar(ctx, c0.Int64s, c1, c1.DictCodes, k1IsLUT, w.extractVals[1], w.extractNull[1], strCodes, sc, uDict, batch.Rows, w, store, shift, perWorkerPreAggBudget, filtered, matched)
+			}
 		}
 	}
 	if plan.shape == radixShapeInt64Pair && !plan.intKeys[0].isComputed() && !plan.intKeys[1].isComputed() && batch.Visible == nil {
@@ -13409,13 +13926,14 @@ func (cp *CompiledPlan) tryLocalPreAggBatch(
 				if ferr != nil {
 					return false, 0, nil, ferr
 				}
+				store.recordPreAggWindow(nearUnique, true)
 				lp.lowHitStrikes++
 				if nearUnique {
 					lp.nearUniqueStrikes++
 				} else {
 					lp.nearUniqueStrikes = 0
 				}
-				if lp.nearUniqueStrikes >= radixLocalPreAggNearUniqueStrikes || lp.lowHitStrikes >= radixLocalPreAggLowHitStrikes {
+				if lp.nearUniqueStrikes >= radixLocalPreAggNearUniqueStrikes || lp.lowHitStrikes >= radixLocalPreAggLowHitStrikes || store.isPreAggDisabled() {
 					lp.disabled = true
 				}
 				if !lp.disabled {
@@ -13436,6 +13954,9 @@ func (cp *CompiledPlan) tryLocalPreAggBatch(
 				}
 				return false, iter + 1, nil, nil
 			}
+			if lp.windowRows*7 >= lp.count*8 {
+				store.recordPreAggWindow(false, false)
+			}
 			lp.nearUniqueStrikes = 0
 		}
 		if lp.count == lp.maxEntries {
@@ -13452,6 +13973,7 @@ func (cp *CompiledPlan) tryLocalPreAggBatch(
 			if ferr != nil {
 				return false, 0, nil, ferr
 			}
+			store.recordPreAggWindow(nearUnique, lowHitRate)
 			if lowHitRate {
 				lp.lowHitStrikes++
 				if nearUnique {
@@ -13459,7 +13981,7 @@ func (cp *CompiledPlan) tryLocalPreAggBatch(
 				} else {
 					lp.nearUniqueStrikes = 0
 				}
-				if lp.nearUniqueStrikes >= radixLocalPreAggNearUniqueStrikes || lp.lowHitStrikes >= radixLocalPreAggLowHitStrikes {
+				if lp.nearUniqueStrikes >= radixLocalPreAggNearUniqueStrikes || lp.lowHitStrikes >= radixLocalPreAggLowHitStrikes || store.isPreAggDisabled() {
 					lp.disabled = true
 				}
 				if !lp.disabled {
@@ -13497,13 +14019,15 @@ func (cp *CompiledPlan) tryLocalPreAggBatch(
 			return false, 0, nil, err
 		}
 		if batchCount >= 64 && batchRows*8 < batchCount*9 {
+			nearU := batchRows*20 < batchCount*21
+			store.recordPreAggWindow(nearU, true)
 			lp.lowHitStrikes++
-			if batchRows*20 < batchCount*21 {
+			if nearU {
 				lp.nearUniqueStrikes++
 			} else {
 				lp.nearUniqueStrikes = 0
 			}
-			if lp.nearUniqueStrikes >= radixLocalPreAggNearUniqueStrikes || lp.lowHitStrikes >= radixLocalPreAggLowHitStrikes {
+			if lp.nearUniqueStrikes >= radixLocalPreAggNearUniqueStrikes || lp.lowHitStrikes >= radixLocalPreAggLowHitStrikes || store.isPreAggDisabled() {
 				lp.disabled = true
 			} else {
 				if lp.partSkipStep == 0 {
@@ -13514,6 +14038,9 @@ func (cp *CompiledPlan) tryLocalPreAggBatch(
 				lp.partSkipLeft = lp.partSkipStep
 			}
 		} else if batchCount < 64 || batchRows*7 >= batchCount*8 {
+			if batchRows >= 64 && batchRows*7 >= batchCount*8 {
+				store.recordPreAggWindow(false, false)
+			}
 			lp.nearUniqueStrikes = 0
 			lp.lowHitStrikes = 0
 			lp.partSkipStep = 0
@@ -15903,6 +16430,146 @@ func scatterDenseI64I64StrCodes[C1, C2 ~int64 | ~uint32](
 					_ = k0s[batchRows-1]
 					_ = k1Codes[batchRows-1]
 					_ = strCodes[batchRows-1]
+				}
+				numParts := 1 << (64 - shift)
+				const (
+					l1SuperBuckets   = 32
+					l1SuperBucketCap = 128
+					totalStage       = l1SuperBuckets * l1SuperBucketCap
+				)
+				if !checkLimit && numParts >= 256 && (batchRows-startRow) >= 256 {
+					subShift := (64 - shift) - 5
+					if len(w.l1Rec4Stage) < totalStage {
+						w.l1Rec4Stage = make([]radixRec4U64, totalStage)
+					}
+					stage := w.l1Rec4Stage[:totalStage]
+					var stagePart [totalStage]uint16
+					var stageLen [l1SuperBuckets]uint16
+					flushSuper := func(sb int) error {
+						cnt := int(stageLen[sb])
+						if cnt == 0 {
+							return nil
+						}
+						stageLen[sb] = 0
+						baseOff := sb * l1SuperBucketCap
+						recs := stage[baseOff : baseOff+cnt]
+						parts := stagePart[baseOff : baseOff+cnt]
+						for j := range recs {
+							partIdx := int(parts[j])
+							cur := (*radixVarCursor)(unsafe.Add(cursorBase, uintptr(partIdx)*unsafe.Sizeof(radixVarCursor{})))
+							off := cur.off
+							if uint64(32) > uint64(cur.cap-off) {
+								if err := w.refillVarCursor(partIdx, cur, 32, store); err != nil {
+									return err
+								}
+								off = cur.off
+							}
+							r := recs[j]
+							writeRadixRec4U64Ptr(unsafe.Add(cur.base, uintptr(off)), r.w0, r.w1, r.w2, r.w3)
+							cur.off = off + 32
+							cur.count++
+						}
+						return nil
+					}
+					for blk := startRow; blk < batchRows; blk += 4096 {
+						if err := ctx.Err(); err != nil {
+							w.syncVarCursors(cursors)
+							return err
+						}
+						blkEnd := min(blk+4096, batchRows)
+						for r := blk; r < blkEnd; r++ {
+							k0 := k0s[r]
+							c1Code := uint32(k1Codes[r])
+							uc := uint32(strCodes[r])
+							if c1Code < uLut && uc < uFlat {
+								k1 := lutVals[c1Code]
+								strHash := refHashes[uc]
+								h := radixMixI64I64Str0(k0, k1, strHash)
+								partIdx := int(h >> shift)
+								refCode := refBase | uint64(uc)
+								if uc == emptyCode || (!emptyExact && strHash == radixEmptyStrHash && dictOffsets[uc] == dictOffsets[uc+1]) {
+									refCode = radixDictRefEmptyPacked
+								}
+								sb := partIdx >> subShift
+								n := int(stageLen[sb])
+								slot := sb*l1SuperBucketCap + n
+								stage[slot] = radixRec4U64{
+									w0: packRadixHdr(h, radixDictRefFlag),
+									w1: uint64(k0),
+									w2: uint64(k1),
+									w3: refCode,
+								}
+								stagePart[slot] = uint16(partIdx)
+								n++
+								stageLen[sb] = uint16(n)
+								if n == l1SuperBucketCap {
+									if err := flushSuper(sb); err != nil {
+										w.syncVarCursors(cursors)
+										return err
+									}
+								}
+								continue
+							}
+							var k1 int64
+							var keyMask uint8
+							if c1Code < uLut {
+								k1 = lutVals[c1Code]
+							} else {
+								keyMask = 2
+							}
+							if uc < uFlat {
+								strHash := refHashes[uc]
+								h := radixCombineInt64Int64StrHash(k0, k1, strHash, keyMask, 0)
+								partIdx := int(h >> shift)
+								refCode := refBase | uint64(uc)
+								if uc == emptyCode || (!emptyExact && strHash == radixEmptyStrHash && dictOffsets[uc] == dictOffsets[uc+1]) {
+									refCode = radixDictRefEmptyPacked
+								}
+								sb := partIdx >> subShift
+								n := int(stageLen[sb])
+								slot := sb*l1SuperBucketCap + n
+								stage[slot] = radixRec4U64{
+									w0: packRadixHdr(h, keyMask|radixDictRefFlag),
+									w1: uint64(k0),
+									w2: uint64(k1),
+									w3: refCode,
+								}
+								stagePart[slot] = uint16(partIdx)
+								n++
+								stageLen[sb] = uint16(n)
+								if n == l1SuperBucketCap {
+									if err := flushSuper(sb); err != nil {
+										w.syncVarCursors(cursors)
+										return err
+									}
+								}
+								continue
+							}
+							keyMask |= 4
+							h := radixCombineInt64Int64StrHash(k0, k1, 0, keyMask, 0)
+							partIdx := int(h >> shift)
+							cur := (*radixVarCursor)(unsafe.Add(cursorBase, uintptr(partIdx)*unsafe.Sizeof(radixVarCursor{})))
+							off := cur.off
+							if uint64(28) > uint64(cur.cap-off) {
+								if err := w.refillVarCursor(partIdx, cur, 28, store); err != nil {
+									w.syncVarCursors(cursors)
+									return err
+								}
+								off = cur.off
+							}
+							writeRadixVarHdr28(unsafe.Add(cur.base, uintptr(off)), packRadixHdr(h, keyMask), uint64(k0), uint64(k1), 0)
+							cur.off = off + 28
+							cur.count++
+						}
+					}
+					for sb := 0; sb < l1SuperBuckets; sb++ {
+						if err := flushSuper(sb); err != nil {
+							w.syncVarCursors(cursors)
+							return err
+						}
+					}
+					w.syncVarCursors(cursors)
+					return nil
 				}
 				for blk := startRow; blk < batchRows; blk += 4096 {
 					if err := ctx.Err(); err != nil {

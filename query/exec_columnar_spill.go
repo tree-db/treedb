@@ -160,6 +160,37 @@ type radixSpillStore struct {
 	spilledParts atomic.Int64
 	spilledBytes atomic.Int64
 	closed       atomic.Bool
+
+	// Cross-worker shared adaptive pre-aggregation observability:
+	// tracks low-hit / near-unique windows vs good compression windows across
+	// all Phase-1 workers so 16 workers do not each independently burn 3–4
+	// futile pre-agg probes & flushes on globally unique key streams (Q32).
+	preAggNearUnique  atomic.Int32
+	preAggLowHit      atomic.Int32
+	preAggGoodWindows atomic.Int32
+	preAggDisabled    atomic.Bool
+}
+
+func (s *radixSpillStore) isPreAggDisabled() bool {
+	return s != nil && s.preAggDisabled.Load()
+}
+
+func (s *radixSpillStore) recordPreAggWindow(nearUnique, lowHit bool) {
+	if s == nil {
+		return
+	}
+	if !nearUnique && !lowHit {
+		s.preAggGoodWindows.Add(1)
+		return
+	}
+	lh := s.preAggLowHit.Add(1)
+	var nu int32
+	if nearUnique {
+		nu = s.preAggNearUnique.Add(1)
+	}
+	if s.preAggGoodWindows.Load() == 0 && (nu >= 3 || lh >= 4) {
+		s.preAggDisabled.Store(true)
+	}
 }
 
 func chooseRadixPartitionLayout(workers int, maxMem int64) (numParts int, workerBufBytes int) {

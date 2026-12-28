@@ -4433,3 +4433,36 @@ func TestStageIncrementalSnapshot_MetaZstdEncodingAllowedSegmentRejected(t *test
 		t.Fatalf("StageIncrementalSnapshot(segment zstd) err=%v, want ErrRemoteSnapshotStale", err)
 	}
 }
+
+func TestStageIncrementalSnapshot_MetadataOnlyInventoryOnNonVRFailoverPrimary(t *testing.T) {
+	// PRRT_kwDOWSOVKs7JxP-O: a metadata-only inventory (no remote segments or
+	// column assets) succeeds on a *FailoverBackend whose primary does not
+	// implement VerifiedRangeBackend.
+	idxData := []byte("metadata-only-index")
+	localDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(localDir, "index.db"), idxData, 0o644); err != nil {
+		t.Fatalf("WriteFile index.db: %v", err)
+	}
+	primary := &condPlainNonVRBackend{inner: objstore.NewMemoryBackend()}
+	fb, err := objstore.NewFailoverBackend(primary, objstore.NewMemoryBackend(), objstore.FailoverOptions{})
+	if err != nil {
+		t.Fatalf("NewFailoverBackend: %v", err)
+	}
+	inv := &objstore.SnapshotInventory{
+		SchemaVersion: objstore.SnapshotManifestSchemaVersion,
+		Files: []objstore.SnapshotFile{
+			{Path: "index.db", Bytes: int64(len(idxData)), SHA256: testSHA256(idxData)},
+		},
+	}
+	m, err := objstore.StageIncrementalSnapshot(context.Background(), nil, localDir, fb, "pfx", nil, objstore.PublishOptions{
+		SnapshotID:  "snap-meta-only-non-vr-fb",
+		Inventory:   inv,
+		Concurrency: 1,
+	})
+	if err != nil {
+		t.Fatalf("StageIncrementalSnapshot(metadata-only): %v", err)
+	}
+	if len(m.RemoteSegments) != 0 || len(m.RemoteColumnAssets) != 0 {
+		t.Fatalf("expected zero remote objects, got seg=%d asset=%d", len(m.RemoteSegments), len(m.RemoteColumnAssets))
+	}
+}

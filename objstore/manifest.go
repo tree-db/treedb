@@ -1254,11 +1254,6 @@ func StageIncrementalSnapshot(ctx context.Context, d *treedb.DB, localDir string
 	}
 	_, origIsVR := backend.(VerifiedRangeBackend)
 	_, authIsVR := authBackend.(VerifiedRangeBackend)
-	if expected != nil && origIsVR {
-		if !authIsVR || !primarySupportsVerifiedRangeThroughTransparent(backend) {
-			return nil, fmt.Errorf("objstore: inventory-backed staging requires failover primary backend to implement VerifiedRangeBackend: %w", errors.ErrUnsupported)
-		}
-	}
 	conflictRequireETag := origIsVR || authIsVR
 	requireRangeETag := expected != nil && conflictRequireETag
 	authCond, hasAuthCond := authBackend.(ConditionalBackend)
@@ -1472,6 +1467,11 @@ func StageIncrementalSnapshot(ctx context.Context, d *treedb.DB, localDir string
 		}
 		metaBytes = metaBuf.Bytes()
 		break
+	}
+	if expected != nil && origIsVR && (len(segmentFiles) > 0 || len(colAssetFiles) > 0) {
+		if !authIsVR || !primarySupportsVerifiedRangeThroughTransparent(backend) {
+			return nil, fmt.Errorf("objstore: inventory-backed staging requires failover primary backend to implement VerifiedRangeBackend: %w", errors.ErrUnsupported)
+		}
 	}
 	metaSHA := sha256HexBytes(metaBytes)
 

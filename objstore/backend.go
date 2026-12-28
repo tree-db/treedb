@@ -678,22 +678,72 @@ func (b *FSBackend) objectETagFromFileCtx(ctx context.Context, cleanKey string, 
 	return etag, nil
 }
 
-// cachePublishedETag invalidates any cached ETag for cleanKey after a write
-// replaces the object under lockRootForMutation. The first subsequent read
-// populates the cache safely using pre/post fsFileIdentity verification.
-func (b *FSBackend) cachePublishedETag(cleanKey, _ string, _ os.FileInfo, _ string) {
+var testFSGetRangeHashHook func()
+
+type fsTempPublication struct {
+	path  string
+	file  *os.File // kept open across os.Rename when fsKeepTempOpenAcrossRename is true
+	preID fsFileIdentity
+	okPre bool
+	size  int64
+	etag  string
+}
+
+func (p *fsTempPublication) cleanup() {
+	if p.file != nil {
+		_ = p.file.Close()
+		p.file = nil
+	}
+	if p.path != "" {
+		_ = os.Remove(p.path)
+		p.path = ""
+	}
+}
+
+func (p *fsTempPublication) finish(b *FSBackend, cleanKey string, allowSeed bool) {
+	var (
+		postInfo os.FileInfo
+		postID   fsFileIdentity
+		okPost   bool
+	)
+	if p.file != nil {
+		if allowSeed {
+			if st, err := p.file.Stat(); err == nil {
+				postInfo = st
+				postID, okPost = fsFileIdentityOfFile(p.file, st)
+			}
+		}
+		_ = p.file.Close()
+		p.file = nil
+	}
+	p.path = ""
+	b.cachePublishedETagVerified(cleanKey, postInfo, p.preID, p.okPre, postID, okPost, p.size, p.etag, allowSeed)
+}
+
+// cachePublishedETagVerified seeds etagCache only when allowSeed is true and
+// the exact inode, size, mtime, and ctime survived os.Rename unchanged. In all
+// other cases (os.Link, identity change, or handles closed before rename) it
+// invalidates cleanKey so the first read hashes lazily.
+func (b *FSBackend) cachePublishedETagVerified(cleanKey string, postInfo os.FileInfo, preID fsFileIdentity, okPre bool, postID fsFileIdentity, okPost bool, size int64, etag string, allowSeed bool) {
 	b.mu.Lock()
+	if allowSeed && postInfo != nil && etag != "" && okPre && okPost && preID == postID {
+		if preSize, hasPreSize := preID.fileSize(); hasPreSize && preSize == size {
+			b.putCachedETagIDLocked(cleanKey, postInfo, postID, true, etag)
+			b.mu.Unlock()
+			return
+		}
+	}
 	delete(b.etagCache, cleanKey)
 	b.mu.Unlock()
 }
 
-func (b *FSBackend) writeTempFileBytes(dir string, data []byte) (string, os.FileInfo, string, error) {
+func (b *FSBackend) writeTempFileBytes(dir string, data []byte) (fsTempPublication, error) {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return "", nil, "", err
+		return fsTempPublication{}, err
 	}
 	tmp, err := os.CreateTemp(dir, ".objstore-*.tmp")
 	if err != nil {
-		return "", nil, "", err
+		return fsTempPublication{}, err
 	}
 	tmpName := tmp.Name()
 	keep := false
@@ -706,27 +756,45 @@ func (b *FSBackend) writeTempFileBytes(dir string, data []byte) (string, os.File
 	if len(data) > 0 {
 		if _, err := tmp.Write(data); err != nil {
 			_ = tmp.Close()
-			return "", nil, "", err
+			return fsTempPublication{}, err
 		}
 	}
 	if b.publicFiles {
 		if err := tmp.Chmod(0644); err != nil {
 			_ = tmp.Close()
-			return "", nil, "", err
+			return fsTempPublication{}, err
 		}
 	}
 	if err := tmp.Sync(); err != nil {
 		_ = tmp.Close()
-		return "", nil, "", err
+		return fsTempPublication{}, err
 	}
-	// Save the staged file's identity with its hash. Windows path-based
-	// FileInfo can resolve identity only later, after another replacement.
-	info, _ := tmp.Stat()
-	if err := tmp.Close(); err != nil {
-		return "", nil, "", err
+	// Capture identity while the private temp file is still unexposed. On Unix,
+	// keep the handle open across os.Rename so finish() can confirm the exact
+	// same inode, size, mtime, and ctime survived publication.
+	var (
+		preID fsFileIdentity
+		okPre bool
+	)
+	if info, statErr := tmp.Stat(); statErr == nil {
+		preID, okPre = fsFileIdentityOfFile(tmp, info)
+	}
+	pub := fsTempPublication{
+		path:  tmpName,
+		preID: preID,
+		okPre: okPre,
+		size:  int64(len(data)),
+		etag:  formatSHA256ETag(sum),
+	}
+	if fsKeepTempOpenAcrossRename {
+		pub.file = tmp
+	} else {
+		if err := tmp.Close(); err != nil {
+			return fsTempPublication{}, err
+		}
 	}
 	keep = true
-	return tmpName, info, formatSHA256ETag(sum), nil
+	return pub, nil
 }
 
 // Put atomically writes data to key using a temporary file and rename.
@@ -740,16 +808,11 @@ func (b *FSBackend) Put(ctx context.Context, key string, data []byte, _ string) 
 	if err != nil {
 		return err
 	}
-	tmpPath, info, etag, err := b.writeTempFileBytes(filepath.Dir(full), data)
+	pub, err := b.writeTempFileBytes(filepath.Dir(full), data)
 	if err != nil {
 		return err
 	}
-	cleanup := true
-	defer func() {
-		if cleanup {
-			_ = os.Remove(tmpPath)
-		}
-	}()
+	defer pub.cleanup()
 
 	unlock, err := b.lockRootForMutation(ctx)
 	if err != nil {
@@ -757,11 +820,10 @@ func (b *FSBackend) Put(ctx context.Context, key string, data []byte, _ string) 
 	}
 	defer unlock()
 
-	if err := replaceFSObject(tmpPath, full); err != nil {
+	if err := replaceFSObject(pub.path, full); err != nil {
 		return err
 	}
-	cleanup = false
-	b.cachePublishedETag(cleanKey, full, info, etag)
+	pub.finish(b, cleanKey, true)
 	return nil
 }
 
@@ -1228,6 +1290,9 @@ func (b *FSBackend) GetRangeVerified(ctx context.Context, key string, offset, le
 		}
 	} else {
 		buf = make([]byte, want)
+	}
+	if testFSGetRangeHashHook != nil {
+		testFSGetRangeHashHook()
 	}
 	h := sha256.New()
 	sr := newCtxReader(ctx, io.NewSectionReader(f, 0, size))

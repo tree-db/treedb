@@ -17,3 +17,5 @@ func fsFileIdentityOfFile(_ *os.File, info os.FileInfo) (fsFileIdentity, bool) {
 func (fsFileIdentity) fileSize() (int64, bool) {
 	return 0, false
 }
+
+const fsKeepTempOpenAcrossRename = false

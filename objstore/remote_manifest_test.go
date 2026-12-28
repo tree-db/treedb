@@ -3,6 +3,7 @@ package objstore
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -13,6 +14,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"treedb.dev/internal/rangehttp"
 	"treedb.dev/readonly/remote"
@@ -1497,5 +1499,158 @@ func TestStageIncrementalSnapshot_RespectsPublishOptionsTempDir(t *testing.T) {
 	}
 	if len(entries) != 0 {
 		t.Fatalf("leaked temp files in %q: %v", scratchDir, entries)
+	}
+}
+
+func TestFSBackend_PublishETagCacheSeedingAndInvalidation(t *testing.T) {
+	// PRRT_kwDOWSOVKs7JxP-S: on Unix, os.Rename keeps the temp file handle open
+	// across publication and seeds etagCache when pre/post fsFileIdentity match
+	// exactly, so the first small GetRangeVerified hits the cache without hashing.
+	// Hard-link publication (PutIfAbsent) always invalidates etagCache, and an
+	// in-place overwrite with restored mtime never inherits the cached ETag.
+	root := t.TempDir()
+	b, err := NewFSBackend(root)
+	if err != nil {
+		t.Fatalf("NewFSBackend: %v", err)
+	}
+	ctx := context.Background()
+
+	var hashPasses int
+	prevHook := testFSGetRangeHashHook
+	testFSGetRangeHashHook = func() { hashPasses++ }
+	t.Cleanup(func() { testFSGetRangeHashHook = prevHook })
+
+	payload := []byte("0123456789abcdef-put-seeded")
+	sum := sha256.Sum256(payload)
+	wantETag := formatSHA256ETag(sum)
+
+	// (a) Put uses os.Rename and seeds etagCache ONLY when pre/post
+	// fsFileIdentity (including ctime) match exactly. On filesystems where
+	// rename(2) bumps ctime (e.g. Linux 7.0 multigrain ext4/tmpfs) or where
+	// handles close before rename (Windows/other), Put invalidates etagCache
+	// and the first GetRangeVerified hashes lazily rather than trusting an
+	// unverified post-publication ctime.
+	if err := b.Put(ctx, "put-obj", payload, ""); err != nil {
+		t.Fatalf("Put: %v", err)
+	}
+	b.mu.Lock()
+	_, putSeeded := b.etagCache["put-obj"]
+	b.mu.Unlock()
+	hashPasses = 0
+	rr, err := b.GetRangeVerified(ctx, "put-obj", 0, int64(len(payload)), int64(len(payload)), wantETag)
+	if err != nil {
+		t.Fatalf("GetRangeVerified after Put: %v", err)
+	}
+	if string(rr.Data) != string(payload) || rr.ETag != wantETag {
+		t.Fatalf("GetRangeVerified mismatch: data=%q etag=%q", rr.Data, rr.ETag)
+	}
+	if putSeeded {
+		if hashPasses != 0 {
+			t.Fatalf("expected cache hit (0 hash passes) when Put seeded etagCache, got %d", hashPasses)
+		}
+	} else {
+		if hashPasses != 1 {
+			t.Fatalf("expected 1 lazy hash pass when Put invalidated etagCache, got %d", hashPasses)
+		}
+	}
+
+	// Deterministic check of cachePublishedETagVerified: matching pre/post
+	// identity seeds the cache (0 hash passes on GetRangeVerified), while a
+	// changed post-publication identity invalidates any existing entry.
+	full, err := b.resolvePath("put-obj")
+	if err != nil {
+		t.Fatalf("resolvePath: %v", err)
+	}
+	if f, openErr := os.Open(full); openErr == nil {
+		if st, statErr := f.Stat(); statErr == nil {
+			if id, okID := fsFileIdentityOfFile(f, st); okID {
+				b.cachePublishedETagVerified("put-obj", st, id, true, id, true, int64(len(payload)), wantETag, true)
+				hashPasses = 0
+				if _, err := b.GetRangeVerified(ctx, "put-obj", 0, int64(len(payload)), int64(len(payload)), wantETag); err != nil {
+					_ = f.Close()
+					t.Fatalf("GetRangeVerified(seeded): %v", err)
+				}
+				if hashPasses != 0 {
+					_ = f.Close()
+					t.Fatalf("expected 0 hash passes after verified seed, got %d", hashPasses)
+				}
+				// Simulated identity change (e.g. rename/overwrite bumped ctime)
+				// must invalidate the existing cached entry.
+				b.cachePublishedETagVerified("put-obj", st, fsFileIdentity{}, true, id, true, int64(len(payload)), wantETag, true)
+				b.mu.Lock()
+				_, stillCached := b.etagCache["put-obj"]
+				b.mu.Unlock()
+				if stillCached {
+					_ = f.Close()
+					t.Fatalf("expected mismatched pre/post identity to invalidate etagCache")
+				}
+			}
+		}
+		_ = f.Close()
+	}
+
+	// Re-warm the cache before testing restored-mtime overwrite.
+	if _, err := b.GetRangeVerified(ctx, "put-obj", 0, int64(len(payload)), int64(len(payload)), wantETag); err != nil {
+		t.Fatalf("GetRangeVerified(rewarm): %v", err)
+	}
+
+	// (b) Same-size in-place overwrite with restored mtime must NOT inherit the
+	// cached ETag (ctime changes on Unix / handle identity changes on Windows).
+	// Wait past coarse filesystem timestamp ticks so ctime reliably advances.
+	time.Sleep(15 * time.Millisecond)
+	origInfo, err := os.Stat(full)
+	if err != nil {
+		t.Fatalf("Stat: %v", err)
+	}
+	mutated := []byte("FEDCBA9876543210-put-seeded")
+	if len(mutated) != len(payload) {
+		t.Fatalf("length mismatch in fixture")
+	}
+	f, err := os.OpenFile(full, os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatalf("OpenFile: %v", err)
+	}
+	if _, err := f.WriteAt(mutated, 0); err != nil {
+		_ = f.Close()
+		t.Fatalf("WriteAt: %v", err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if err := os.Chtimes(full, origInfo.ModTime(), origInfo.ModTime()); err != nil {
+		t.Fatalf("Chtimes: %v", err)
+	}
+	if _, err := b.GetRangeVerified(ctx, "put-obj", 0, int64(len(mutated)), int64(len(mutated)), wantETag); !errors.Is(err, ErrRemoteSnapshotStale) {
+		t.Fatalf("GetRangeVerified after restored-mtime overwrite err=%v, want ErrRemoteSnapshotStale", err)
+	}
+	mutSum := sha256.Sum256(mutated)
+	wantMutETag := formatSHA256ETag(mutSum)
+	rrMut, err := b.GetRangeVerified(ctx, "put-obj", 0, int64(len(mutated)), int64(len(mutated)), wantMutETag)
+	if err != nil {
+		t.Fatalf("GetRangeVerified(mutated): %v", err)
+	}
+	if string(rrMut.Data) != string(mutated) || rrMut.ETag != wantMutETag {
+		t.Fatalf("mutated mismatch: data=%q etag=%q", rrMut.Data, rrMut.ETag)
+	}
+
+	// (c) PutIfAbsent uses os.Link on Unix and invalidates etagCache rather
+	// than trusting coarse-tick ctime across link+unlink, so the first read hashes.
+	if fsSupportsCrossProcessCAS {
+		iaPayload := []byte("put-if-absent-invalidates-cache")
+		iaETag, err := b.PutIfAbsent(ctx, "ia-obj", iaPayload, "")
+		if err != nil {
+			t.Fatalf("PutIfAbsent: %v", err)
+		}
+		hashPasses = 0
+		rrIA, err := b.GetRangeVerified(ctx, "ia-obj", 0, int64(len(iaPayload)), int64(len(iaPayload)), iaETag)
+		if err != nil {
+			t.Fatalf("GetRangeVerified after PutIfAbsent: %v", err)
+		}
+		if string(rrIA.Data) != string(iaPayload) || rrIA.ETag != iaETag {
+			t.Fatalf("PutIfAbsent range mismatch: data=%q etag=%q", rrIA.Data, rrIA.ETag)
+		}
+		if hashPasses != 1 {
+			t.Fatalf("expected 1 hash pass after PutIfAbsent (hard-link invalidates cache), got %d", hashPasses)
+		}
 	}
 }

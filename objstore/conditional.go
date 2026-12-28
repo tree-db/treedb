@@ -548,43 +548,48 @@ func (b *HTTPBackend) putReader(ctx context.Context, key string, r io.Reader, si
 	return "", fmt.Errorf("objstore: PUT %q failed with status %d", key, resp.StatusCode)
 }
 
-func (b *FSBackend) linkTempFileIfAbsentLocked(key, cleanKey, full, tmpPath string, info os.FileInfo, etag string) (published bool, err error) {
+func (b *FSBackend) linkTempFileIfAbsentLocked(key, cleanKey, full string, pub *fsTempPublication) error {
 	if _, statErr := os.Stat(full); statErr == nil {
-		return false, fmt.Errorf("%w: key %q already exists", ErrPreconditionFailed, key)
+		return fmt.Errorf("%w: key %q already exists", ErrPreconditionFailed, key)
 	} else if !errors.Is(statErr, os.ErrNotExist) {
-		return false, statErr
+		return statErr
 	}
 
-	if linkErr := os.Link(tmpPath, full); linkErr != nil {
+	usedLink := true
+	if linkErr := os.Link(pub.path, full); linkErr != nil {
 		if errors.Is(linkErr, os.ErrExist) {
-			return false, fmt.Errorf("%w: key %q already exists", ErrPreconditionFailed, key)
+			return fmt.Errorf("%w: key %q already exists", ErrPreconditionFailed, key)
 		}
 		// Fallback for filesystems without hard-link support (e.g. some Windows
 		// or FUSE mounts): root lock serializes writers and os.Rename publishes
 		// complete synced bytes atomically.
 		if _, statErr := os.Stat(full); statErr == nil {
-			return false, fmt.Errorf("%w: key %q already exists", ErrPreconditionFailed, key)
+			return fmt.Errorf("%w: key %q already exists", ErrPreconditionFailed, key)
 		} else if !errors.Is(statErr, os.ErrNotExist) {
-			return false, statErr
+			return statErr
 		}
-		if renameErr := os.Rename(tmpPath, full); renameErr != nil {
-			return false, renameErr
+		if renameErr := os.Rename(pub.path, full); renameErr != nil {
+			return renameErr
 		}
+		usedLink = false
 	} else {
-		_ = os.Remove(tmpPath)
+		_ = os.Remove(pub.path)
 	}
 
-	b.cachePublishedETag(cleanKey, full, info, etag)
-	return true, nil
+	// Hard-link publication bumps ctime (and unlinking bumps it again), which
+	// can fall in the same coarse filesystem timestamp tick. Only allow verified
+	// cache seeding on the direct os.Rename path.
+	pub.finish(b, cleanKey, !usedLink)
+	return nil
 }
 
-func (b *FSBackend) writeTempFileReader(ctx context.Context, dir, key string, r io.Reader, size int64) (string, os.FileInfo, string, error) {
+func (b *FSBackend) writeTempFileReader(ctx context.Context, dir, key string, r io.Reader, size int64) (fsTempPublication, error) {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return "", nil, "", err
+		return fsTempPublication{}, err
 	}
 	tmp, err := os.CreateTemp(dir, ".objstore-*.tmp")
 	if err != nil {
-		return "", nil, "", err
+		return fsTempPublication{}, err
 	}
 	tmpPath := tmp.Name()
 	keep := false
@@ -599,29 +604,46 @@ func (b *FSBackend) writeTempFileReader(ctx context.Context, dir, key string, r 
 		n, copyErr := io.Copy(io.MultiWriter(tmp, h), newCtxReader(ctx, &exactSizeReader{r: r, remaining: size}))
 		if copyErr != nil {
 			_ = tmp.Close()
-			return "", nil, "", copyErr
+			return fsTempPublication{}, copyErr
 		}
 		if n != size {
 			_ = tmp.Close()
-			return "", nil, "", fmt.Errorf("objstore: PutReader short read for %q: got %d bytes, want %d", key, n, size)
+			return fsTempPublication{}, fmt.Errorf("objstore: PutReader short read for %q: got %d bytes, want %d", key, n, size)
 		}
 	}
 	if b.publicFiles {
 		if err := tmp.Chmod(0644); err != nil {
 			_ = tmp.Close()
-			return "", nil, "", err
+			return fsTempPublication{}, err
 		}
 	}
 	if err := tmp.Sync(); err != nil {
 		_ = tmp.Close()
-		return "", nil, "", err
+		return fsTempPublication{}, err
 	}
-	info, _ := tmp.Stat()
-	if err := tmp.Close(); err != nil {
-		return "", nil, "", err
+	var (
+		preID fsFileIdentity
+		okPre bool
+	)
+	if info, statErr := tmp.Stat(); statErr == nil {
+		preID, okPre = fsFileIdentityOfFile(tmp, info)
+	}
+	pub := fsTempPublication{
+		path:  tmpPath,
+		preID: preID,
+		okPre: okPre,
+		size:  size,
+		etag:  `"` + hex.EncodeToString(h.Sum(nil)) + `"`,
+	}
+	if fsKeepTempOpenAcrossRename {
+		pub.file = tmp
+	} else {
+		if err := tmp.Close(); err != nil {
+			return fsTempPublication{}, err
+		}
 	}
 	keep = true
-	return tmpPath, info, `"` + hex.EncodeToString(h.Sum(nil)) + `"`, nil
+	return pub, nil
 }
 
 // PutIfAbsent atomically creates key on the local filesystem only if it does
@@ -639,16 +661,11 @@ func (b *FSBackend) PutIfAbsent(ctx context.Context, key string, data []byte, _ 
 	if err != nil {
 		return "", err
 	}
-	tmpPath, info, etag, err := b.writeTempFileBytes(filepath.Dir(full), data)
+	pub, err := b.writeTempFileBytes(filepath.Dir(full), data)
 	if err != nil {
 		return "", err
 	}
-	cleanup := true
-	defer func() {
-		if cleanup {
-			_ = os.Remove(tmpPath)
-		}
-	}()
+	defer pub.cleanup()
 
 	unlock, err := b.lockRootForMutation(ctx)
 	if err != nil {
@@ -656,12 +673,10 @@ func (b *FSBackend) PutIfAbsent(ctx context.Context, key string, data []byte, _ 
 	}
 	defer unlock()
 
-	published, err := b.linkTempFileIfAbsentLocked(key, cleanKey, full, tmpPath, info, etag)
-	if err != nil {
+	if err := b.linkTempFileIfAbsentLocked(key, cleanKey, full, &pub); err != nil {
 		return "", err
 	}
-	cleanup = !published
-	return etag, nil
+	return pub.etag, nil
 }
 
 // PutIfMatch atomically replaces key on the local filesystem only if key exists
@@ -683,16 +698,11 @@ func (b *FSBackend) PutIfMatch(ctx context.Context, key string, data []byte, _, 
 	if err != nil {
 		return "", err
 	}
-	tmpPath, info, etag, err := b.writeTempFileBytes(filepath.Dir(full), data)
+	pub, err := b.writeTempFileBytes(filepath.Dir(full), data)
 	if err != nil {
 		return "", err
 	}
-	cleanup := true
-	defer func() {
-		if cleanup {
-			_ = os.Remove(tmpPath)
-		}
-	}()
+	defer pub.cleanup()
 
 	unlock, err := b.lockRootForMutation(ctx)
 	if err != nil {
@@ -718,12 +728,11 @@ func (b *FSBackend) PutIfMatch(ctx context.Context, key string, data []byte, _, 
 	if !etagsMatch(curETag, expected) {
 		return "", fmt.Errorf("%w: key %q etag %s != expected %s", ErrPreconditionFailed, key, curETag, expected)
 	}
-	if err := replaceFSObject(tmpPath, full); err != nil {
+	if err := replaceFSObject(pub.path, full); err != nil {
 		return "", err
 	}
-	cleanup = false
-	b.cachePublishedETag(cleanKey, full, info, etag)
-	return etag, nil
+	pub.finish(b, cleanKey, true)
+	return pub.etag, nil
 }
 
 // PutReader streams payload bytes from r into a temporary file on disk and
@@ -745,16 +754,11 @@ func (b *FSBackend) PutReader(ctx context.Context, key string, r io.Reader, size
 	if err != nil {
 		return "", err
 	}
-	tmpPath, info, etag, err := b.writeTempFileReader(ctx, filepath.Dir(full), key, r, size)
+	pub, err := b.writeTempFileReader(ctx, filepath.Dir(full), key, r, size)
 	if err != nil {
 		return "", err
 	}
-	cleanup := true
-	defer func() {
-		if cleanup {
-			_ = os.Remove(tmpPath)
-		}
-	}()
+	defer pub.cleanup()
 
 	unlock, err := b.lockRootForMutation(ctx)
 	if err != nil {
@@ -762,12 +766,11 @@ func (b *FSBackend) PutReader(ctx context.Context, key string, r io.Reader, size
 	}
 	defer unlock()
 
-	if err := replaceFSObject(tmpPath, full); err != nil {
+	if err := replaceFSObject(pub.path, full); err != nil {
 		return "", err
 	}
-	cleanup = false
-	b.cachePublishedETag(cleanKey, full, info, etag)
-	return etag, nil
+	pub.finish(b, cleanKey, true)
+	return pub.etag, nil
 }
 
 // PutReaderIfAbsent streams payload bytes from r into a temporary file on disk
@@ -793,16 +796,11 @@ func (b *FSBackend) PutReaderIfAbsent(ctx context.Context, key string, r io.Read
 	if err != nil {
 		return "", err
 	}
-	tmpPath, info, etag, err := b.writeTempFileReader(ctx, filepath.Dir(full), key, r, size)
+	pub, err := b.writeTempFileReader(ctx, filepath.Dir(full), key, r, size)
 	if err != nil {
 		return "", err
 	}
-	cleanup := true
-	defer func() {
-		if cleanup {
-			_ = os.Remove(tmpPath)
-		}
-	}()
+	defer pub.cleanup()
 
 	unlock, err := b.lockRootForMutation(ctx)
 	if err != nil {
@@ -810,10 +808,8 @@ func (b *FSBackend) PutReaderIfAbsent(ctx context.Context, key string, r io.Read
 	}
 	defer unlock()
 
-	published, err := b.linkTempFileIfAbsentLocked(key, cleanKey, full, tmpPath, info, etag)
-	if err != nil {
+	if err := b.linkTempFileIfAbsentLocked(key, cleanKey, full, &pub); err != nil {
 		return "", err
 	}
-	cleanup = !published
-	return etag, nil
+	return pub.etag, nil
 }

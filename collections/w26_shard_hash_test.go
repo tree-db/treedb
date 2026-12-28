@@ -399,6 +399,87 @@ func TestW26_KeyVerMultiColHardEvictAndReset(t *testing.T) {
 	mgr.activeTxnCount.Add(-1)
 }
 
+func TestW26_IncrementalPruneMultiColLiveExceedsBudget(t *testing.T) {
+	cs := &txnCommitShardTable{}
+	s := &cs.shards[0]
+	liveN := txnKeyVerIncrementalPruneMaxEntries + 64
+	const staleN = 8
+	s.mu.Lock()
+	for i := 0; i < liveN; i++ {
+		s.setKeyVerLocked(txnKeyID{collection: "live_col", docID: fmt.Sprintf("live-%d", i)}, 100)
+	}
+	for i := 0; i < staleN; i++ {
+		s.setKeyVerLocked(txnKeyID{collection: "stale_col", docID: fmt.Sprintf("stale-%d", i)}, 5)
+	}
+	s.setMinVerLocked(5)
+	s.mu.Unlock()
+	cs.dirtyMask.Store(1)
+	cs.totalKeyVer.Store(int64(liveN + staleN))
+	// Ensure totalKeyVer crosses incremental prune threshold.
+	if cs.totalKeyVer.Load() < txnKeyVerIncrementalPruneThreshold {
+		cs.totalKeyVer.Store(txnKeyVerIncrementalPruneThreshold + int64(liveN+staleN))
+	}
+
+	reclaimed := 0
+	for i := 0; i < 4; i++ {
+		reclaimed += cs.pruneStaleIncremental(0, 10)
+	}
+	if reclaimed != staleN {
+		t.Fatalf("reclaimed=%d, want %d (stale collection starved behind live collection)", reclaimed, staleN)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	assertW26ShardInvariantsLocked(t, s, "after partial multi-col prune")
+	if s.pruneScannedSeq != 0 {
+		t.Fatalf("pruneScannedSeq=%d, want 0 after partial scan", s.pruneScannedSeq)
+	}
+	if _, ok := s.keyVerByCol["stale_col"]; ok {
+		t.Fatalf("stale_col should have been removed after reclaiming all stale entries")
+	}
+	if s.entryCount != liveN {
+		t.Fatalf("entryCount=%d, want %d", s.entryCount, liveN)
+	}
+}
+
+func TestW26_SmallShardResetRecyclesColMaps(t *testing.T) {
+	cs := &txnCommitShardTable{}
+	s := &cs.shards[0]
+	s.mu.Lock()
+	for i := 0; i < txnMaxFreeColMaps+2; i++ {
+		s.setKeyVerLocked(txnKeyID{collection: fmt.Sprintf("c-%d", i), docID: "k"}, uint64(i+1))
+	}
+	s.mu.Unlock()
+	cs.dirtyMask.Store(1)
+	cs.totalKeyVer.Store(int64(txnMaxFreeColMaps + 2))
+
+	cs.reset()
+	s.mu.Lock()
+	if got := len(s.freeColMaps); got != txnMaxFreeColMaps {
+		s.mu.Unlock()
+		t.Fatalf("freeColMaps len=%d, want %d after small reset", got, txnMaxFreeColMaps)
+	}
+	if len(s.keyVerByCol) != 0 || s.hotCol != "" || s.hotMap != nil || s.entryCount != 0 {
+		s.mu.Unlock()
+		t.Fatalf("small reset did not clear keyVerByCol/hot state")
+	}
+	// Next write should pop from freeColMaps.
+	s.setKeyVerLocked(txnKeyID{collection: "reused", docID: "k"}, 99)
+	if got := len(s.freeColMaps); got != txnMaxFreeColMaps-1 {
+		s.mu.Unlock()
+		t.Fatalf("freeColMaps len=%d after reuse, want %d", got, txnMaxFreeColMaps-1)
+	}
+	s.peakEntries = txnKeyVerShardMaxEntries + 1
+	s.mu.Unlock()
+	cs.dirtyMask.Store(1)
+
+	cs.reset()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.freeColMaps != nil || s.keyVerByCol != nil {
+		t.Fatalf("oversized reset must drop freeColMaps and keyVerByCol")
+	}
+}
+
 var w26BenchSink int
 var w26BenchVerSink uint64
 

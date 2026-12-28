@@ -235,9 +235,12 @@ var (
 	txnShardDocHashSeed = maphash.MakeSeed()
 )
 
+const txnMaxFreeColMaps = 4
+
 type txnKeyVerShard struct {
 	mu                    sync.Mutex
 	keyVerByCol           map[string]map[string]uint32
+	freeColMaps           []map[string]uint32
 	hotCol                string
 	hotMap                map[string]uint32
 	entryCount            int
@@ -268,17 +271,31 @@ func (s *txnKeyVerShard) keyVerMapLocked(colName string) map[string]uint32 {
 	return s.keyVerByCol[colName]
 }
 
+func (s *txnKeyVerShard) recycleColMapLocked(m map[string]uint32) {
+	if m == nil || len(s.freeColMaps) >= txnMaxFreeColMaps {
+		return
+	}
+	clear(m)
+	s.freeColMaps = append(s.freeColMaps, m)
+}
+
 func (s *txnKeyVerShard) ensureKeyVerMapLocked(colName string) map[string]uint32 {
 	if s.hotMap != nil && s.hotCol == colName {
 		return s.hotMap
 	}
 	if s.keyVerByCol == nil {
-		s.keyVerByCol = make(map[string]map[string]uint32, 4)
+		s.keyVerByCol = make(map[string]map[string]uint32)
 	}
 	m, ok := s.keyVerByCol[colName]
 	if !ok {
 		ownedCol := strings.Clone(colName)
-		m = make(map[string]uint32, 16)
+		if n := len(s.freeColMaps); n > 0 {
+			m = s.freeColMaps[n-1]
+			s.freeColMaps[n-1] = nil
+			s.freeColMaps = s.freeColMaps[:n-1]
+		} else {
+			m = make(map[string]uint32)
+		}
 		s.keyVerByCol[ownedCol] = m
 		s.hotCol = ownedCol
 		s.hotMap = m
@@ -470,6 +487,7 @@ func (cs *txnCommitShardTable) pruneStaleShardLocked(s *txnKeyVerShard, minSeq u
 			}
 		}
 		if len(m) == 0 {
+			s.recycleColMapLocked(m)
 			delete(s.keyVerByCol, col)
 			if col == s.hotCol {
 				s.hotCol = ""
@@ -533,12 +551,26 @@ func (cs *txnCommitShardTable) pruneStaleIncremental(heldMask uint64, minSeq uin
 			examined := 0
 			var minRemaining uint64
 			completed := true
+			remainingCols := len(s.keyVerByCol)
 			for col, m := range s.keyVerByCol {
+				remaining := budget - examined
+				if remaining <= 0 {
+					completed = false
+					break
+				}
+				// Share the incremental budget fairly across collections so a
+				// single large live collection cannot starve stale entries in
+				// another collection.
+				colBudget := (remaining + remainingCols - 1) / remainingCols
+				colExamined := 0
+				colCompleted := true
 				for docID, slot := range m {
-					if examined >= budget {
+					if colExamined >= colBudget {
+						colCompleted = false
 						completed = false
 						break
 					}
+					colExamined++
 					examined++
 					ver := s.keyVers[slot]
 					if ver <= minSeq {
@@ -552,16 +584,16 @@ func (cs *txnCommitShardTable) pruneStaleIncremental(heldMask uint64, minSeq uin
 						minRemaining = ver
 					}
 				}
+				remainingCols--
 				if len(m) == 0 {
+					s.recycleColMapLocked(m)
 					delete(s.keyVerByCol, col)
 					if col == s.hotCol {
 						s.hotCol = ""
 						s.hotMap = nil
 					}
 				}
-				if !completed {
-					break
-				}
+				_ = colCompleted
 			}
 			budget -= examined
 			if examined > 0 {
@@ -574,14 +606,10 @@ func (cs *txnCommitShardTable) pruneStaleIncremental(heldMask uint64, minSeq uin
 				s.setMinVerLocked(minRemaining)
 				s.setPruneScannedSeqLocked(0)
 				s.pruneEmptyScans = 0
-			} else if deleted > 0 {
-				s.pruneEmptyScans = 0
 			} else {
-				s.pruneEmptyScans++
-				if s.pruneEmptyScans >= 2 {
-					s.setPruneScannedSeqLocked(minSeq)
-					s.pruneEmptyScans = 0
-				}
+				// Never mark minSeq as scanned after a partial pass: stale
+				// entries may remain in unvisited portions of any collection.
+				s.pruneEmptyScans = 0
 			}
 			if deleted > 0 {
 				cs.totalKeyVer.Add(-int64(deleted))
@@ -669,6 +697,7 @@ func (cs *txnCommitShardTable) hardEvictShardLocked(s *txnKeyVerShard, idx int, 
 	s.keyVerByCol = nil
 	s.hotCol = ""
 	s.hotMap = nil
+	s.freeColMaps = nil
 	s.entryCount = 0
 	s.keyVers = nil
 	s.freeKeyVerSlots = nil
@@ -755,9 +784,17 @@ func (cs *txnCommitShardTable) reset() {
 		cleared := s.entryCount
 		if cleared > txnKeyVerShardMaxEntries || s.peakEntries > txnKeyVerShardMaxEntries {
 			s.keyVerByCol = nil
+			s.freeColMaps = nil
 			s.keyVers = nil
 			s.freeKeyVerSlots = nil
 		} else {
+			for col, m := range s.keyVerByCol {
+				if len(s.freeColMaps) >= txnMaxFreeColMaps {
+					break
+				}
+				s.recycleColMapLocked(m)
+				delete(s.keyVerByCol, col)
+			}
 			clear(s.keyVerByCol)
 			s.keyVers = s.keyVers[:0]
 			s.freeKeyVerSlots = s.freeKeyVerSlots[:0]

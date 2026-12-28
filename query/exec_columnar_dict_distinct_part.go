@@ -2606,6 +2606,16 @@ func (cp *CompiledPlan) execColumnarDictKeyPartitionedCountDistinct(
 			}
 		}()
 	}
+	for i := range sameColCaches {
+		sameColCaches[i].setMemoryBudget(&curMem, maxMem)
+	}
+	if len(sameColCaches) > 0 {
+		defer func() {
+			for i := range sameColCaches {
+				sameColCaches[i].release()
+			}
+		}()
+	}
 	for i := range workerLazyCaches {
 		workerLazyCaches[i].setMemoryBudget(&curMem, &peakMem, maxMem)
 	}
@@ -2982,7 +2992,8 @@ func (cp *CompiledPlan) execColumnarDictKeyPartitionedCountDistinct(
 				lutScratch = sc.lutScratch
 				lutScratch2 = sc.lutScratch2
 			}
-			filterMode, filterCode, _, filterLUT = resolveSameColDictFilter(
+			var ferr error
+			filterMode, filterCode, _, filterLUT, ferr = resolveSameColDictFilter(
 				&sameColCaches[workerID],
 				preFilter,
 				workerID,
@@ -2993,6 +3004,9 @@ func (cp *CompiledPlan) execColumnarDictKeyPartitionedCountDistinct(
 				&lutScratch,
 				&lutScratch2,
 			)
+			if ferr != nil {
+				return ferr
+			}
 			if sc != nil {
 				sc.lutScratch = lutScratch
 				sc.lutScratch2 = lutScratch2
@@ -4048,10 +4062,20 @@ func (cp *CompiledPlan) execColumnarDictKeyPartitionedCountDistinct(
 		return nil, true, ErrScanLimitExceeded
 	}
 
-	// Free Phase-1 per-batch scratches & compactors before Phase 2 starts.
+	// Free Phase-1 per-batch scratches, compactors, and scan-only LUT caches
+	// before Phase 2 budgeting starts.
 	for w := 0; w < workers; w++ {
 		releaseScratch(w)
 		releaseComp(w)
+	}
+	for w := range workerPartLUTs {
+		workerPartLUTs[w].release()
+	}
+	for w := range workerLazyCaches {
+		workerLazyCaches[w].release()
+	}
+	for w := range sameColCaches {
+		sameColCaches[w].release()
 	}
 	if !schemaReady.Load() {
 		stats.RowsExamined = totalScanned

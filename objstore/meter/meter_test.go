@@ -1659,8 +1659,8 @@ func TestNewProviderMeteredBackend_RangeRetry404To206WireAttempts(t *testing.T) 
 	if st := snap.Ops[OpGetRange]; st.Calls != 1 || st.Errors != 0 || st.BytesOut != 6 {
 		t.Fatalf("OpGetRange = %+v, want calls=1 errors=0 bytesOut=6", st)
 	}
-	if snap.HTTPGetHeadAttempts != 2 {
-		t.Fatalf("HTTPGetHeadAttempts = %d, want 2 (404 then 206)", snap.HTTPGetHeadAttempts)
+	if snap.HTTPGetHeadAttempts != 2 || snap.HTTPGetHeadBillable != 2 {
+		t.Fatalf("HTTPGetHeadAttempts/Billable = %d/%d, want 2/2 (404 then 206)", snap.HTTPGetHeadAttempts, snap.HTTPGetHeadBillable)
 	}
 	wantGetCost := (2.0 / 1000.0) * S3StandardGetHeadUSDPer1000
 	cost := EstimateCostUSD(snap, 0)
@@ -1668,10 +1668,10 @@ func TestNewProviderMeteredBackend_RangeRetry404To206WireAttempts(t *testing.T) 
 		t.Fatalf("GetHeadRequestsUSD = %.12f, want %.12f (2 wire GET attempts)", cost.GetHeadRequestsUSD, wantGetCost)
 	}
 
-	// Delta must subtract HTTP attempt counters accurately and preserve WireMetered.
+	// Delta must subtract HTTP attempt and billable counters accurately and preserve WireMetered.
 	delta := mb.Delta(snap)
-	if !delta.WireMetered || delta.HTTPGetHeadAttempts != 0 || delta.HTTPPutListAttempts != 0 || delta.HTTPThrottledAttempts != 0 || delta.HTTPTransportErrors != 0 {
-		t.Fatalf("expected WireMetered=true and zero delta HTTP attempts, got %+v", delta)
+	if !delta.WireMetered || delta.HTTPGetHeadAttempts != 0 || delta.HTTPPutListAttempts != 0 || delta.HTTPGetHeadBillable != 0 || delta.HTTPPutListBillable != 0 || delta.HTTPThrottledAttempts != 0 || delta.HTTPTransportErrors != 0 {
+		t.Fatalf("expected WireMetered=true and zero delta HTTP counters, got %+v", delta)
 	}
 }
 
@@ -1715,9 +1715,9 @@ func TestNewProviderMeteredBackend_WireBillingEdgeCases(t *testing.T) {
 		if st := snap.Ops[OpGetRange]; st.Calls != 1 || st.Errors != 0 {
 			t.Fatalf("OpGetRange = %+v, want calls=1 errors=0", st)
 		}
-		if snap.HTTPThrottledAttempts != 1 || snap.HTTPGetHeadAttempts != 1 || snap.HTTPTransportErrors != 0 {
-			t.Fatalf("wire counters = throttled:%d getHead:%d transportErr:%d, want 1/1/0",
-				snap.HTTPThrottledAttempts, snap.HTTPGetHeadAttempts, snap.HTTPTransportErrors)
+		if snap.HTTPThrottledAttempts != 1 || snap.HTTPGetHeadAttempts != 2 || snap.HTTPGetHeadBillable != 1 || snap.HTTPTransportErrors != 0 {
+			t.Fatalf("wire counters = throttled:%d attempts:%d billable:%d transportErr:%d, want 1/2/1/0",
+				snap.HTTPThrottledAttempts, snap.HTTPGetHeadAttempts, snap.HTTPGetHeadBillable, snap.HTTPTransportErrors)
 		}
 		wantGetCost := (1.0 / 1000.0) * S3StandardGetHeadUSDPer1000
 		cost := EstimateCostUSD(snap, 0)
@@ -1769,9 +1769,9 @@ func TestNewProviderMeteredBackend_WireBillingEdgeCases(t *testing.T) {
 			t.Fatal("expected transport error")
 		}
 		snap := mb.Snapshot()
-		if snap.HTTPTransportErrors != 1 || snap.HTTPGetHeadAttempts != 0 || snap.HTTPPutListAttempts != 0 {
-			t.Fatalf("wire counters = transportErr:%d getHead:%d putList:%d, want 1/0/0",
-				snap.HTTPTransportErrors, snap.HTTPGetHeadAttempts, snap.HTTPPutListAttempts)
+		if snap.HTTPTransportErrors != 1 || snap.HTTPGetHeadAttempts != 1 || snap.HTTPGetHeadBillable != 0 || snap.HTTPPutListAttempts != 0 || snap.HTTPPutListBillable != 0 {
+			t.Fatalf("wire counters = transportErr:%d getAttempts:%d getBillable:%d putAttempts:%d putBillable:%d, want 1/1/0/0/0",
+				snap.HTTPTransportErrors, snap.HTTPGetHeadAttempts, snap.HTTPGetHeadBillable, snap.HTTPPutListAttempts, snap.HTTPPutListBillable)
 		}
 		if cost := EstimateCostUSD(snap, 0); cost.TotalEstimatedUSD != 0 {
 			t.Fatalf("TotalEstimatedUSD = %.12f, want 0 for response-less transport error", cost.TotalEstimatedUSD)
@@ -1918,6 +1918,37 @@ func TestNewProviderMeteredBackend_WireBillingEdgeCases(t *testing.T) {
 		hbVHost := mbVHost.Unwrap().(*objstore.HTTPBackend)
 		if !strings.HasPrefix(hbVHost.BaseURL, "https://mybucket.") {
 			t.Fatalf("expected virtual-host R2 BaseURL starting with https://mybucket., got %q", hbVHost.BaseURL)
+		}
+
+		// EndpointURL override preserves path-style addressing when neither flag is set.
+		_, mbOverridePath, err := NewProviderMeteredBackend(ProviderOptions{
+			Provider:        "r2",
+			Bucket:          "mybucket",
+			EndpointURL:     "https://gateway.example.com",
+			AccessKeyID:     "AKIA",
+			SecretAccessKey: "SECRET",
+		})
+		if err != nil {
+			t.Fatalf("r2 override default path-style: %v", err)
+		}
+		if got := mbOverridePath.Unwrap().(*objstore.HTTPBackend).BaseURL; got != "https://gateway.example.com/mybucket" {
+			t.Fatalf("r2 override default BaseURL = %q, want %q", got, "https://gateway.example.com/mybucket")
+		}
+
+		// EndpointURL override honors explicit UseVirtualHost=true.
+		_, mbOverrideVHost, err := NewProviderMeteredBackend(ProviderOptions{
+			Provider:        "r2",
+			Bucket:          "mybucket",
+			EndpointURL:     "https://gateway.example.com",
+			AccessKeyID:     "AKIA",
+			SecretAccessKey: "SECRET",
+			UseVirtualHost:  true,
+		})
+		if err != nil {
+			t.Fatalf("r2 override virtual-host: %v", err)
+		}
+		if got := mbOverrideVHost.Unwrap().(*objstore.HTTPBackend).BaseURL; got != "https://mybucket.gateway.example.com" {
+			t.Fatalf("r2 override virtual-host BaseURL = %q, want %q", got, "https://mybucket.gateway.example.com")
 		}
 	})
 }

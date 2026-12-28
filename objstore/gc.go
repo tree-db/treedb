@@ -168,31 +168,41 @@ func unwrapAuthoritativeBackend(b Backend) (Backend, error) {
 	cur := b
 	lastPrimary := b
 	sawFailover := false
-	for depth := 0; depth < maxBackendUnwrapDepth; depth++ {
+	var seenFailover map[*FailoverBackend]struct{}
+	transparentDepth := 0
+	for {
 		if fb, ok := cur.(*FailoverBackend); ok {
 			if fb == nil || fb.primary == nil {
 				return nil, errors.New("objstore: failover primary backend is nil")
 			}
+			if seenFailover == nil {
+				seenFailover = make(map[*FailoverBackend]struct{})
+			}
+			if _, dup := seenFailover[fb]; dup {
+				return nil, errors.New("objstore: failover backend cycle detected")
+			}
+			seenFailover[fb] = struct{}{}
 			lastPrimary = fb.primary
 			cur = fb.primary
 			sawFailover = true
+			// Distinct failover links are guarded by seenFailover rather than
+			// charged against the transparent-wrapper depth limit.
+			transparentDepth = 0
 			continue
 		}
 		if uw, ok := cur.(transparentBackendUnwrapper); ok {
+			if transparentDepth >= maxBackendUnwrapDepth {
+				return nil, errors.New("objstore: backend unwrap depth exceeded")
+			}
 			inner := uw.UnwrapTransparentBackend()
 			if inner == nil {
 				return nil, errors.New("objstore: backend is nil")
 			}
+			transparentDepth++
 			cur = inner
 			continue
 		}
 		break
-	}
-	if _, stillUW := cur.(transparentBackendUnwrapper); stillUW {
-		return nil, errors.New("objstore: backend unwrap depth exceeded")
-	}
-	if _, stillFB := cur.(*FailoverBackend); stillFB {
-		return nil, errors.New("objstore: backend unwrap depth exceeded")
 	}
 	if cur == nil {
 		return nil, errors.New("objstore: backend is nil")

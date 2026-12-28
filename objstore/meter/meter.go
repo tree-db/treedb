@@ -119,25 +119,34 @@ type CostEstimate struct {
 
 // Snapshot is an immutable point-in-time view of a Meter's counters.
 type Snapshot struct {
-	Provider              string             `json:"provider,omitempty"`
-	Region                string             `json:"region,omitempty"`
-	Bucket                string             `json:"bucket,omitempty"`
-	Prefix                string             `json:"prefix,omitempty"`
-	UptimeSec             float64            `json:"uptime_sec"`
-	Ops                   map[string]OpStats `json:"ops"`
-	TotalCalls            uint64             `json:"total_calls"`
-	TotalErrors           uint64             `json:"total_errors"`
-	TotalNotFound         uint64             `json:"total_not_found"`
-	TotalThrottled        uint64             `json:"total_throttled"`
-	TotalBytesUp          uint64             `json:"total_bytes_up"`
-	TotalBytesDown        uint64             `json:"total_bytes_down"`
-	WireMetered           bool               `json:"wire_metered,omitempty"`
-	HTTPPutListAttempts   uint64             `json:"http_put_list_attempts,omitempty"`
-	HTTPGetHeadAttempts   uint64             `json:"http_get_head_attempts,omitempty"`
-	HTTPThrottledAttempts uint64             `json:"http_throttled_attempts,omitempty"`
-	HTTPTransportErrors   uint64             `json:"http_transport_errors,omitempty"`
-	HTTPBytesOut          uint64             `json:"http_bytes_out,omitempty"`
-	EstimatedCostUSD      float64            `json:"estimated_cost_usd"`
+	Provider       string             `json:"provider,omitempty"`
+	Region         string             `json:"region,omitempty"`
+	Bucket         string             `json:"bucket,omitempty"`
+	Prefix         string             `json:"prefix,omitempty"`
+	UptimeSec      float64            `json:"uptime_sec"`
+	Ops            map[string]OpStats `json:"ops"`
+	TotalCalls     uint64             `json:"total_calls"`
+	TotalErrors    uint64             `json:"total_errors"`
+	TotalNotFound  uint64             `json:"total_not_found"`
+	TotalThrottled uint64             `json:"total_throttled"`
+	TotalBytesUp   uint64             `json:"total_bytes_up"`
+	TotalBytesDown uint64             `json:"total_bytes_down"`
+	WireMetered    bool               `json:"wire_metered,omitempty"`
+	// HTTPPutListAttempts and HTTPGetHeadAttempts count delegated RoundTrip
+	// calls by request class regardless of response status or error. Retries
+	// internal to the underlying http.RoundTripper are outside this wrapper's
+	// visibility.
+	HTTPPutListAttempts uint64 `json:"http_put_list_attempts,omitempty"`
+	HTTPGetHeadAttempts uint64 `json:"http_get_head_attempts,omitempty"`
+	// HTTPPutListBillable and HTTPGetHeadBillable count provider responses
+	// billable under AWS S3 rules (HTTP status < 500) and drive
+	// EstimateCostUSD when WireMetered is true.
+	HTTPPutListBillable   uint64  `json:"http_put_list_billable,omitempty"`
+	HTTPGetHeadBillable   uint64  `json:"http_get_head_billable,omitempty"`
+	HTTPThrottledAttempts uint64  `json:"http_throttled_attempts,omitempty"`
+	HTTPTransportErrors   uint64  `json:"http_transport_errors,omitempty"`
+	HTTPBytesOut          uint64  `json:"http_bytes_out,omitempty"`
+	EstimatedCostUSD      float64 `json:"estimated_cost_usd"`
 }
 
 type opCounters struct {
@@ -154,6 +163,8 @@ type Meter struct {
 	ops                   [opCount]opCounters
 	httpPutListAttempts   atomic.Uint64
 	httpGetHeadAttempts   atomic.Uint64
+	httpPutListBillable   atomic.Uint64
+	httpGetHeadBillable   atomic.Uint64
 	httpThrottledAttempts atomic.Uint64
 	httpTransportErrors   atomic.Uint64
 	httpBytesOut          atomic.Uint64
@@ -258,6 +269,8 @@ func (m *Meter) Snapshot() Snapshot {
 	snap.WireMetered = m.wireMetered
 	snap.HTTPPutListAttempts = m.httpPutListAttempts.Load()
 	snap.HTTPGetHeadAttempts = m.httpGetHeadAttempts.Load()
+	snap.HTTPPutListBillable = m.httpPutListBillable.Load()
+	snap.HTTPGetHeadBillable = m.httpGetHeadBillable.Load()
 	snap.HTTPThrottledAttempts = m.httpThrottledAttempts.Load()
 	snap.HTTPTransportErrors = m.httpTransportErrors.Load()
 	snap.HTTPBytesOut = m.httpBytesOut.Load()
@@ -314,6 +327,8 @@ func (m *Meter) Delta(prev Snapshot) Snapshot {
 	delta.WireMetered = cur.WireMetered
 	delta.HTTPPutListAttempts = subU64(cur.HTTPPutListAttempts, prev.HTTPPutListAttempts)
 	delta.HTTPGetHeadAttempts = subU64(cur.HTTPGetHeadAttempts, prev.HTTPGetHeadAttempts)
+	delta.HTTPPutListBillable = subU64(cur.HTTPPutListBillable, prev.HTTPPutListBillable)
+	delta.HTTPGetHeadBillable = subU64(cur.HTTPGetHeadBillable, prev.HTTPGetHeadBillable)
 	delta.HTTPThrottledAttempts = subU64(cur.HTTPThrottledAttempts, prev.HTTPThrottledAttempts)
 	delta.HTTPTransportErrors = subU64(cur.HTTPTransportErrors, prev.HTTPTransportErrors)
 	delta.HTTPBytesOut = subU64(cur.HTTPBytesOut, prev.HTTPBytesOut)
@@ -333,9 +348,9 @@ func EstimateCostUSD(snap Snapshot, storedBytes int64) CostEstimate {
 
 	var putListCalls uint64
 	var getHeadCalls uint64
-	if snap.WireMetered || snap.HTTPPutListAttempts > 0 || snap.HTTPGetHeadAttempts > 0 {
-		putListCalls = snap.HTTPPutListAttempts
-		getHeadCalls = snap.HTTPGetHeadAttempts
+	if snap.WireMetered || snap.HTTPPutListBillable > 0 || snap.HTTPGetHeadBillable > 0 {
+		putListCalls = snap.HTTPPutListBillable
+		getHeadCalls = snap.HTTPGetHeadBillable
 	} else {
 		for op, st := range snap.Ops {
 			switch op {
@@ -1021,12 +1036,35 @@ func (c *countingReadCloser) Close() error {
 	return c.rc.Close()
 }
 
+// httpAttemptRoundTripper counts every delegated RoundTrip call by request
+// class, separately tracks AWS S3 billable responses (HTTP status < 500),
+// throttled responses, transport/body read errors, and response bytes. Retries
+// performed internally inside the underlying http.RoundTripper are outside this
+// wrapper's visibility.
 type httpAttemptRoundTripper struct {
 	base  http.RoundTripper
 	meter *Meter
 }
 
+func recordHTTPMethodCounter(req *http.Request, putList, getHead *atomic.Uint64) {
+	switch req.Method {
+	case http.MethodGet, http.MethodHead:
+		if req.URL != nil && req.URL.Query().Get("list-type") == "2" {
+			putList.Add(1)
+		} else {
+			getHead.Add(1)
+		}
+	case http.MethodPut, http.MethodPost:
+		putList.Add(1)
+	case http.MethodDelete:
+		// DELETE requests are free on S3.
+	}
+}
+
 func (rt *httpAttemptRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	if rt.meter != nil && req != nil {
+		recordHTTPMethodCounter(req, &rt.meter.httpPutListAttempts, &rt.meter.httpGetHeadAttempts)
+	}
 	resp, err := rt.base.RoundTrip(req)
 	if rt.meter == nil || req == nil {
 		return resp, err
@@ -1047,18 +1085,7 @@ func (rt *httpAttemptRoundTripper) RoundTrip(req *http.Request) (*http.Response,
 	}
 	// AWS S3 does not bill HTTP 5xx server error responses.
 	if resp.StatusCode < http.StatusInternalServerError {
-		switch req.Method {
-		case http.MethodGet, http.MethodHead:
-			if req.URL != nil && req.URL.Query().Get("list-type") == "2" {
-				rt.meter.httpPutListAttempts.Add(1)
-			} else {
-				rt.meter.httpGetHeadAttempts.Add(1)
-			}
-		case http.MethodPut, http.MethodPost:
-			rt.meter.httpPutListAttempts.Add(1)
-		case http.MethodDelete:
-			// DELETE requests are free on S3.
-		}
+		recordHTTPMethodCounter(req, &rt.meter.httpPutListBillable, &rt.meter.httpGetHeadBillable)
 	}
 	return resp, err
 }
@@ -1083,10 +1110,10 @@ type ProviderOptions struct {
 // NewProviderMeteredBackend constructs the requested S3-compatible objstore
 // backend and wraps it with a capability-exact MeteredBackend. It clones
 // opts.HTTPClient (never mutating the caller's client) and installs an
-// attempt-counting RoundTripper so Snapshot.HTTPPutListAttempts,
-// Snapshot.HTTPGetHeadAttempts, Snapshot.HTTPThrottledAttempts,
-// Snapshot.HTTPTransportErrors, and Snapshot.HTTPBytesOut capture wire
-// behavior across retries and redirects for accurate EstimateCostUSD billing.
+// attempt-counting RoundTripper that records delegated RoundTrip invocations
+// separately from AWS S3 billable responses (HTTP status < 500) for accurate
+// EstimateCostUSD billing. Retries performed internally inside the underlying
+// http.RoundTripper are outside this wrapper's visibility.
 func NewProviderMeteredBackend(opts ProviderOptions) (objstore.Backend, *MeteredBackend, error) {
 	if opts.UsePathStyle && opts.UseVirtualHost {
 		return nil, nil, errors.New("objstore/meter: UsePathStyle and UseVirtualHost are mutually exclusive")
@@ -1145,33 +1172,23 @@ func NewProviderMeteredBackend(opts ProviderOptions) (objstore.Backend, *Metered
 		if region == "" {
 			region = "auto"
 		}
-		if endpoint == "" {
-			var popts []objstore.ProviderOption
-			if opts.UsePathStyle {
-				popts = append(popts, objstore.WithUsePathStyle(true))
-			} else if opts.UseVirtualHost {
-				popts = append(popts, objstore.WithUsePathStyle(false))
-			}
-			if region != "" {
-				popts = append(popts, objstore.WithRegion(region))
-			}
-			if sessionToken != "" {
-				popts = append(popts, objstore.WithSessionToken(sessionToken))
-			}
-			popts = append(popts, objstore.WithHTTPClient(&clonedClient))
-			inner, err = objstore.NewR2Backend(accountID, bucket, accessKey, secretKey, popts...)
-		} else {
-			inner, err = objstore.NewS3CompatBackend(objstore.S3CompatConfig{
-				EndpointURL:     endpoint,
-				Bucket:          bucket,
-				Region:          region,
-				AccessKeyID:     accessKey,
-				SecretAccessKey: secretKey,
-				SessionToken:    sessionToken,
-				UsePathStyle:    opts.UsePathStyle,
-				HTTPClient:      &clonedClient,
-			})
+		var popts []objstore.ProviderOption
+		if endpoint != "" {
+			popts = append(popts, objstore.WithEndpointURL(endpoint))
 		}
+		if opts.UsePathStyle {
+			popts = append(popts, objstore.WithUsePathStyle(true))
+		} else if opts.UseVirtualHost {
+			popts = append(popts, objstore.WithUsePathStyle(false))
+		}
+		if region != "" {
+			popts = append(popts, objstore.WithRegion(region))
+		}
+		if sessionToken != "" {
+			popts = append(popts, objstore.WithSessionToken(sessionToken))
+		}
+		popts = append(popts, objstore.WithHTTPClient(&clonedClient))
+		inner, err = objstore.NewR2Backend(accountID, bucket, accessKey, secretKey, popts...)
 
 	case "minio", "gcs", "custom":
 		if provider == "gcs" {

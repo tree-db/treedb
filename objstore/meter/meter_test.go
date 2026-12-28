@@ -10,11 +10,15 @@ import (
 	"math"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	treedb "treedb.dev"
 	"treedb.dev/objstore"
 )
 
@@ -1303,5 +1307,199 @@ func TestMeter_ConcurrentSnapshotCoherence(t *testing.T) {
 	checkSnap(final)
 	if final.TotalCalls != writers*iters {
 		t.Fatalf("final TotalCalls = %d, want %d", final.TotalCalls, writers*iters)
+	}
+}
+
+type seekTrackingReader struct {
+	r     *bytes.Reader
+	seeks atomic.Int64
+}
+
+func (s *seekTrackingReader) Read(p []byte) (int, error) {
+	return s.r.Read(p)
+}
+
+func (s *seekTrackingReader) Seek(offset int64, whence int) (int64, error) {
+	s.seeks.Add(1)
+	return s.r.Seek(offset, whence)
+}
+
+func TestPutReader_ZeroLengthAndCanceledDoNotSeek(t *testing.T) {
+	srv := newMockS3Server(t)
+	defer srv.Close()
+
+	httpWrapped, _ := WrapBackend(objstore.NewHTTPBackend(srv.URL, srv.Client(), nil), Meta{Provider: "s3"})
+	fsBackend, err := objstore.NewFSBackend(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewFSBackend: %v", err)
+	}
+	fsWrapped, _ := WrapBackend(fsBackend, Meta{Provider: "fs"})
+
+	cancelledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	for _, b := range []struct {
+		name string
+		be   objstore.Backend
+	}{
+		{name: "http", be: httpWrapped},
+		{name: "fs", be: fsWrapped},
+	} {
+		t.Run(b.name+"_zero_length", func(t *testing.T) {
+			r1 := &seekTrackingReader{r: bytes.NewReader(nil)}
+			if _, err := b.be.(objstore.StreamingPutBackend).PutReader(context.Background(), "zero-1", r1, 0, "application/octet-stream"); err != nil {
+				t.Fatalf("PutReader(size=0): %v", err)
+			}
+			if got := r1.seeks.Load(); got != 0 {
+				t.Fatalf("PutReader(size=0) called Seek %d times, want 0", got)
+			}
+
+			r2 := &seekTrackingReader{r: bytes.NewReader(nil)}
+			if _, err := b.be.(objstore.ConditionalStreamingPutBackend).PutReaderIfAbsent(context.Background(), "zero-2", r2, 0, "application/octet-stream"); err != nil {
+				t.Fatalf("PutReaderIfAbsent(size=0): %v", err)
+			}
+			if got := r2.seeks.Load(); got != 0 {
+				t.Fatalf("PutReaderIfAbsent(size=0) called Seek %d times, want 0", got)
+			}
+		})
+
+		t.Run(b.name+"_precanceled", func(t *testing.T) {
+			payload := []byte("should-not-seek")
+			r1 := &seekTrackingReader{r: bytes.NewReader(payload)}
+			if _, err := b.be.(objstore.StreamingPutBackend).PutReader(cancelledCtx, "cancel-1", r1, int64(len(payload)), "application/octet-stream"); err == nil {
+				t.Fatal("expected error for pre-canceled PutReader")
+			}
+			r2 := &seekTrackingReader{r: bytes.NewReader(payload)}
+			if _, err := b.be.(objstore.ConditionalStreamingPutBackend).PutReaderIfAbsent(cancelledCtx, "cancel-2", r2, int64(len(payload)), "application/octet-stream"); err == nil {
+				t.Fatal("expected error for pre-canceled PutReaderIfAbsent")
+			}
+			if b.name == "fs" {
+				if got := r1.seeks.Load(); got != 0 {
+					t.Fatalf("pre-canceled FS PutReader called Seek %d times, want 0", got)
+				}
+				if got := r2.seeks.Load(); got != 0 {
+					t.Fatalf("pre-canceled FS PutReaderIfAbsent called Seek %d times, want 0", got)
+				}
+				return
+			}
+			// HTTPBackend.putReader currently seeks before checking ctx.Err();
+			// verify meter introduces ZERO additional Seek calls relative to the
+			// unwrapped backend.
+			unwrapped := objstore.NewHTTPBackend(srv.URL, srv.Client(), nil)
+			u1 := &seekTrackingReader{r: bytes.NewReader(payload)}
+			_, _ = unwrapped.PutReader(cancelledCtx, "cancel-u1", u1, int64(len(payload)), "application/octet-stream")
+			if got, want := r1.seeks.Load(), u1.seeks.Load(); got != want {
+				t.Fatalf("pre-canceled HTTP PutReader seeks = %d, want unwrapped count %d", got, want)
+			}
+			u2 := &seekTrackingReader{r: bytes.NewReader(payload)}
+			_, _ = unwrapped.PutReaderIfAbsent(cancelledCtx, "cancel-u2", u2, int64(len(payload)), "application/octet-stream")
+			if got, want := r2.seeks.Load(), u2.seeks.Load(); got != want {
+				t.Fatalf("pre-canceled HTTP PutReaderIfAbsent seeks = %d, want unwrapped count %d", got, want)
+			}
+		})
+	}
+}
+
+func TestIsThrottleError_IgnoresFSPathErrorPath(t *testing.T) {
+	pathErr := fmt.Errorf("objstore: mkdir: %w", &os.PathError{
+		Op:   "mkdir",
+		Path: "/var/data/slowdown-service-unavailable/429",
+		Err:  errors.New("permission denied"),
+	})
+	linkErr := fmt.Errorf("objstore: link: %w", &os.LinkError{
+		Op:  "link",
+		Old: "/tmp/throttled/old",
+		New: "/tmp/too many requests/new",
+		Err: errors.New("cross-device link"),
+	})
+
+	stub := &minimalStubBackend{err: pathErr}
+	wrapped, mb := WrapBackend(stub, Meta{Provider: "fs"})
+	if err := wrapped.Put(context.Background(), "k1", []byte("v"), "application/octet-stream"); err == nil {
+		t.Fatal("expected PathError")
+	}
+	stub.err = linkErr
+	if err := wrapped.Put(context.Background(), "k2", []byte("v"), "application/octet-stream"); err == nil {
+		t.Fatal("expected LinkError")
+	}
+
+	snap := mb.Snapshot()
+	if snap.TotalErrors != 2 {
+		t.Fatalf("TotalErrors = %d, want 2", snap.TotalErrors)
+	}
+	if snap.TotalThrottled != 0 {
+		t.Fatalf("TotalThrottled = %d, want 0 (FS path text must not trigger throttle classification)", snap.TotalThrottled)
+	}
+}
+
+func TestStageIncrementalSnapshot_MeteredFailoverUsesPrimaryOnly(t *testing.T) {
+	ctx := context.Background()
+	dbDir := filepath.Join(t.TempDir(), "db")
+	opts := treedb.OptionsForEmbedded(treedb.ProfileCommandWALDurable, dbDir)
+	opts.ValueLog.PointerThreshold = 64
+	d, err := treedb.Open(opts)
+	if err != nil {
+		t.Fatalf("treedb.Open: %v", err)
+	}
+	defer func() { _ = d.Close() }()
+
+	if err := d.SetSync([]byte("k1"), bytes.Repeat([]byte("primary-only-"), 128)); err != nil {
+		t.Fatalf("SetSync: %v", err)
+	}
+
+	primary := objstore.NewMemoryBackend()
+	fallback := objstore.NewMemoryBackend()
+	const prefix = "tenant/p1"
+
+	// Publish initial snapshot to primary, copy all objects to fallback, then
+	// delete one segment from primary so it exists ONLY on fallback.
+	prev, err := objstore.PublishSnapshot(ctx, d, dbDir, primary, prefix, objstore.PublishOptions{SnapshotID: "snap-1"})
+	if err != nil {
+		t.Fatalf("PublishSnapshot: %v", err)
+	}
+	if len(prev.RemoteSegments) == 0 {
+		t.Fatal("expected at least one remote segment")
+	}
+	seg := prev.RemoteSegments[0]
+	segKey := prefix + "/" + seg.ObjectKey
+	segBytes, err := primary.Get(ctx, segKey)
+	if err != nil {
+		t.Fatalf("primary.Get(%q): %v", segKey, err)
+	}
+	if err := fallback.Put(ctx, segKey, segBytes, "application/octet-stream"); err != nil {
+		t.Fatalf("fallback.Put(%q): %v", segKey, err)
+	}
+	if err := primary.Delete(ctx, segKey); err != nil {
+		t.Fatalf("primary.Delete(%q): %v", segKey, err)
+	}
+
+	fb, err := objstore.NewFailoverBackend(primary, fallback, objstore.FailoverOptions{
+		FallbackOnNotFound: true,
+	})
+	if err != nil {
+		t.Fatalf("NewFailoverBackend: %v", err)
+	}
+	wrapped, _ := WrapBackend(fb, Meta{Provider: "memory", Prefix: prefix})
+
+	if _, err := objstore.StageIncrementalSnapshot(ctx, d, dbDir, wrapped, prefix, prev, objstore.PublishOptions{
+		SnapshotID:         "snap-2",
+		VerifyPriorObjects: true,
+	}); err != nil {
+		t.Fatalf("StageIncrementalSnapshot: %v", err)
+	}
+	if _, err := primary.Stat(ctx, segKey); err != nil {
+		t.Fatalf("expected segment %q uploaded to primary instead of reusing fallback copy: %v", segKey, err)
+	}
+
+	// Non-failover metered wrapper must keep recording operations during staging.
+	meteredPrimary, mb := WrapBackend(primary, Meta{Provider: "memory", Prefix: prefix})
+	if _, err := objstore.StageIncrementalSnapshot(ctx, d, dbDir, meteredPrimary, prefix, prev, objstore.PublishOptions{
+		SnapshotID:         "snap-3",
+		VerifyPriorObjects: true,
+	}); err != nil {
+		t.Fatalf("StageIncrementalSnapshot(metered primary): %v", err)
+	}
+	if got := mb.Snapshot().TotalCalls; got == 0 {
+		t.Fatal("expected metered non-failover backend to record calls during StageIncrementalSnapshot")
 	}
 }

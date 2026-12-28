@@ -155,22 +155,58 @@ func parseManifestCreatedAt(raw string, fallback time.Time) time.Time {
 	return time.Time{}
 }
 
+const maxBackendUnwrapDepth = 16
+
+type backendUnwrapper interface {
+	Unwrap() Backend
+}
+
 func unwrapAuthoritativeBackend(b Backend) (Backend, error) {
+	if b == nil {
+		return nil, errors.New("objstore: backend is nil")
+	}
 	cur := b
-	for {
-		fb, ok := cur.(*FailoverBackend)
-		if !ok {
-			break
+	lastPrimary := b
+	sawFailover := false
+	for depth := 0; depth < maxBackendUnwrapDepth; depth++ {
+		if fb, ok := cur.(*FailoverBackend); ok {
+			if fb == nil || fb.primary == nil {
+				return nil, errors.New("objstore: failover primary backend is nil")
+			}
+			lastPrimary = fb.primary
+			cur = fb.primary
+			sawFailover = true
+			continue
 		}
-		if fb == nil || fb.primary == nil {
-			return nil, errors.New("objstore: failover primary backend is nil")
+		if uw, ok := cur.(backendUnwrapper); ok {
+			inner := uw.Unwrap()
+			if inner == nil {
+				return nil, errors.New("objstore: backend is nil")
+			}
+			cur = inner
+			continue
 		}
-		cur = fb.primary
+		break
+	}
+	if _, stillUW := cur.(backendUnwrapper); stillUW {
+		return nil, errors.New("objstore: backend unwrap depth exceeded")
+	}
+	if _, stillFB := cur.(*FailoverBackend); stillFB {
+		return nil, errors.New("objstore: backend unwrap depth exceeded")
 	}
 	if cur == nil {
 		return nil, errors.New("objstore: backend is nil")
 	}
-	return cur, nil
+	if !sawFailover {
+		// Preserve outermost wrapper (e.g. meter.MeteredBackend) when no
+		// FailoverBackend is present so metering remains active during staging.
+		return b, nil
+	}
+	// When a FailoverBackend was found inside a wrapper, return its primary so
+	// staging never deduplicates against fallback. Callers wanting metered
+	// failover should meter primary and fallback separately and keep
+	// FailoverBackend outermost.
+	return lastPrimary, nil
 }
 
 // SupportsConditional reports whether backend's authoritative write target

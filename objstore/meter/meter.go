@@ -8,7 +8,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net/http"
+	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -342,6 +344,23 @@ func isThrottleStatus(code int) bool {
 	return code == http.StatusTooManyRequests || code == http.StatusServiceUnavailable
 }
 
+func stripFSPathError(err error) error {
+	for depth := 0; depth < 16 && err != nil; depth++ {
+		var pe *fs.PathError
+		if errors.As(err, &pe) && pe.Err != nil {
+			err = pe.Err
+			continue
+		}
+		var le *os.LinkError
+		if errors.As(err, &le) && le.Err != nil {
+			err = le.Err
+			continue
+		}
+		break
+	}
+	return err
+}
+
 func isThrottleError(err error) bool {
 	if err == nil {
 		return false
@@ -355,7 +374,8 @@ func isThrottleError(err error) bool {
 		return isThrottleStatus(sc.StatusCode())
 	}
 
-	sanitized := strings.ToLower(stripQuotedValues(err.Error()))
+	textErr := stripFSPathError(err)
+	sanitized := strings.ToLower(stripQuotedValues(textErr.Error()))
 	if hasThrottleHTTPStatus(sanitized) {
 		return true
 	}
@@ -697,15 +717,8 @@ type seekSpanCounter struct {
 	maxAtEnd  int64
 }
 
-func newSeekSpanCounter(s io.Seeker) *seekSpanCounter {
-	sc := &seekSpanCounter{}
-	if pos, err := s.Seek(0, io.SeekCurrent); err == nil {
-		sc.hasBase = true
-		sc.baseOff = pos
-		sc.curOff = pos
-		sc.highWater = pos
-	}
-	return sc
+func newSeekSpanCounter() *seekSpanCounter {
+	return &seekSpanCounter{}
 }
 
 func (sc *seekSpanCounter) recordRead(n int) {
@@ -724,9 +737,19 @@ func (sc *seekSpanCounter) recordRead(n int) {
 	sc.mu.Unlock()
 }
 
-func (sc *seekSpanCounter) recordSeek(pos int64) {
+func (sc *seekSpanCounter) recordSeek(pos int64, whence int) {
 	sc.mu.Lock()
-	if sc.hasBase {
+	if !sc.hasBase {
+		// Initialize lazily from the backend's own cursor seek so WrapBackend
+		// never probes Seek on zero-length or already-canceled uploads. Ignore
+		// SeekEnd probes when establishing the base cursor offset.
+		if whence != io.SeekEnd {
+			sc.hasBase = true
+			sc.baseOff = pos
+			sc.curOff = pos
+			sc.highWater = pos
+		}
+	} else {
 		sc.curOff = pos
 	}
 	sc.mu.Unlock()
@@ -757,13 +780,12 @@ func (sc *seekSpanCounter) recordReadAt(off int64, n int) {
 func (sc *seekSpanCounter) bytesRead() uint64 {
 	sc.mu.Lock()
 	defer sc.mu.Unlock()
-	if sc.hasBase {
-		if span := sc.highWater - sc.baseOff; span > 0 {
-			return uint64(span)
-		}
-		return 0
-	}
 	best := sc.seqBytes
+	if sc.hasBase {
+		if span := sc.highWater - sc.baseOff; span > best {
+			best = span
+		}
+	}
 	if sc.hasAt {
 		if span := sc.maxAtEnd - sc.minAtOff; span > best {
 			best = span
@@ -790,7 +812,7 @@ func (c *countingReadSeeker) Read(p []byte) (int, error) {
 func (c *countingReadSeeker) Seek(offset int64, whence int) (int64, error) {
 	pos, err := c.s.Seek(offset, whence)
 	if err == nil {
-		c.sc.recordSeek(pos)
+		c.sc.recordSeek(pos, whence)
 	}
 	return pos, err
 }
@@ -843,7 +865,7 @@ func (c *countingReadAtSeeker) ReadAt(p []byte, off int64) (int, error) {
 func (c *countingReadAtSeeker) Seek(offset int64, whence int) (int64, error) {
 	pos, err := c.s.Seek(offset, whence)
 	if err == nil {
-		c.sc.recordSeek(pos)
+		c.sc.recordSeek(pos, whence)
 	}
 	return pos, err
 }
@@ -857,10 +879,10 @@ func wrapPutReader(r io.Reader) (io.Reader, byteCounter) {
 	s, hasSeek := r.(io.Seeker)
 	switch {
 	case hasRA && hasSeek:
-		w := &countingReadAtSeeker{r: r, ra: ra, s: s, sc: newSeekSpanCounter(s)}
+		w := &countingReadAtSeeker{r: r, ra: ra, s: s, sc: newSeekSpanCounter()}
 		return w, w
 	case hasSeek:
-		w := &countingReadSeeker{r: r, s: s, sc: newSeekSpanCounter(s)}
+		w := &countingReadSeeker{r: r, s: s, sc: newSeekSpanCounter()}
 		return w, w
 	case hasRA:
 		w := &countingReadAt{r: r, ra: ra}

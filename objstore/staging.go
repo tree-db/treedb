@@ -388,15 +388,18 @@ func waitRetryBackoff(ctx context.Context, d time.Duration) error {
 // physical snapshot directory (copying metadata files, .log segments, and .tca
 // column assets bounded to their captured size) so uploads never read a
 // mutating live DB directory. When opts.StagingRoot is non-empty and distinct
-// from os.TempDir(), temp wrapper directories are created inside it with a
-// sibling owner lock and per-stage nonce, and the pure "<stageRoot>/data"
-// subdirectory is returned as dir. When opts.MaxBytes > 0, total copied bytes
-// are bounded to opts.MaxBytes and the staging dir is cleaned up on overflow.
-// Any db.PrepareSnapshot lock is released before returning so no store lock is
-// held across remote network I/O. Closed encrypted stores are unsupported by
-// verified closed-store staging because db.PrepareSnapshot opens the source
-// without a key ring; missing-key errors fail closed without bypassing
-// verification.
+// from os.TempDir() on platforms with staging directory locks (unix other than
+// aix/solaris), temp wrapper directories are created inside it with a sibling
+// owner lock and per-stage nonce, and the pure "<stageRoot>/data" subdirectory
+// is returned as dir. On platforms without staging directory locks or when the
+// resolved root is os.TempDir(), no wrapper lock or nonce is created and the
+// stage directory itself is returned directly. When opts.MaxBytes > 0, total
+// copied bytes are bounded to opts.MaxBytes and the staging dir is cleaned up
+// on overflow. Any db.PrepareSnapshot lock is released before returning so no
+// store lock is held across remote network I/O. Closed encrypted stores are
+// unsupported by verified closed-store staging because db.PrepareSnapshot opens
+// the source without a key ring; missing-key errors fail closed without
+// bypassing verification.
 func StageSnapshotDir(ctx context.Context, dbDir string, opts StageDirOptions) (dir string, cleanup func(), err error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -467,11 +470,12 @@ func StageSnapshotDir(ctx context.Context, dbDir string, opts StageDirOptions) (
 	}
 	// Hold shared staging-root lock around MkdirTemp + sibling owner lock
 	// creation so sweepers (which take exclusive root lock) never observe an
-	// unowned dir. Skip both locks whenever the resolved root is the OS temp
+	// unowned dir. Skip both locks and the wrapper layout on platforms without
+	// staging directory locks or whenever the resolved root is the OS temp
 	// directory (implicit, explicit, or symlink alias), matching
 	// SweepStaleSnapshotStageDirs and avoiding cross-user 0600 root lock
 	// conflicts in shared temp directories.
-	useLocks := stagingRoot != "" && !isSameAsOSTempDir(stagingRoot)
+	useLocks := stageDirLockSupported && stagingRoot != "" && !isSameAsOSTempDir(stagingRoot)
 	lockRoot := ""
 	if useLocks {
 		lockRoot = stagingRoot

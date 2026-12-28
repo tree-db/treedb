@@ -12,7 +12,7 @@ import (
 
 func assertCowDeltaEntryFreelistInvariants(t *testing.T) {
 	t.Helper()
-	var sum int64
+	var smallSum, largeSum int64
 	for cls := 0; cls < cowDeltaEntryPoolNumClasses; cls++ {
 		p := &cowDeltaEntryPools.classes[cls]
 		p.mu.Lock()
@@ -24,14 +24,33 @@ func assertCowDeltaEntryFreelistInvariants(t *testing.T) {
 		if b != wantBytes {
 			t.Fatalf("class %d: bytes=%d != len(stack)*charge=%d (len=%d)", cls, b, wantBytes, n)
 		}
-		if b < 0 || b > cowDeltaEntryFreelistPerClassMaxBytes {
-			t.Fatalf("class %d: bytes=%d out of [0, %d]", cls, b, cowDeltaEntryFreelistPerClassMaxBytes)
+		perClassMax := cowDeltaEntryFreelistPerClassMax(cls)
+		if b < 0 || b > perClassMax {
+			t.Fatalf("class %d: bytes=%d out of [0, %d]", cls, b, perClassMax)
 		}
-		sum += b
+		if cls < cowDeltaEntryFreelistLargeClassStart {
+			smallSum += b
+		} else {
+			largeSum += b
+		}
 	}
-	total := cowDeltaEntryFreelistBytes.Load()
-	if total != sum {
-		t.Fatalf("global bytes=%d != sum(class bytes)=%d", total, sum)
+	small := cowDeltaEntryFreelistSmallBytes.Load()
+	if small != smallSum {
+		t.Fatalf("small-tier bytes=%d != sum(small class bytes)=%d", small, smallSum)
+	}
+	if small < 0 || small > cowDeltaEntryFreelistSmallMaxBytes {
+		t.Fatalf("small-tier bytes=%d out of [0, %d]", small, cowDeltaEntryFreelistSmallMaxBytes)
+	}
+	large := cowDeltaEntryFreelistLargeBytes.Load()
+	if large != largeSum {
+		t.Fatalf("large-tier bytes=%d != sum(large class bytes)=%d", large, largeSum)
+	}
+	if large < 0 || large > cowDeltaEntryFreelistLargeMaxBytes {
+		t.Fatalf("large-tier bytes=%d out of [0, %d]", large, cowDeltaEntryFreelistLargeMaxBytes)
+	}
+	total := cowDeltaEntryFreelistTotalBytes()
+	if total != smallSum+largeSum {
+		t.Fatalf("global bytes=%d != sum(class bytes)=%d", total, smallSum+largeSum)
 	}
 	if total < 0 || total > cowDeltaEntryFreelistGlobalMaxBytes {
 		t.Fatalf("global bytes=%d out of [0, %d]", total, cowDeltaEntryFreelistGlobalMaxBytes)
@@ -42,7 +61,7 @@ func TestW24_CowDeltaEntryFreelist_SurvivesGCAndLIFO(t *testing.T) {
 	drainCowDeltaEntryFreelist()
 	defer drainCowDeltaEntryFreelist()
 
-	if got := cowDeltaEntryFreelistBytes.Load(); got != 0 {
+	if got := cowDeltaEntryFreelistTotalBytes(); got != 0 {
 		t.Fatalf("after drain: global bytes=%d, want 0", got)
 	}
 
@@ -59,14 +78,14 @@ func TestW24_CowDeltaEntryFreelist_SurvivesGCAndLIFO(t *testing.T) {
 		b1.release()
 		b2.release()
 
-		if got := cowDeltaEntryFreelistBytes.Load(); got != 2*charge {
+		if got := cowDeltaEntryFreelistTotalBytes(); got != 2*charge {
 			t.Fatalf("class %d: global bytes=%d, want %d", cls, got, 2*charge)
 		}
 
 		runtime.GC()
 		runtime.GC()
 
-		if got := cowDeltaEntryFreelistBytes.Load(); got != 2*charge {
+		if got := cowDeltaEntryFreelistTotalBytes(); got != 2*charge {
 			t.Fatalf("class %d: global bytes after GC=%d, want %d", cls, got, 2*charge)
 		}
 
@@ -75,7 +94,7 @@ func TestW24_CowDeltaEntryFreelist_SurvivesGCAndLIFO(t *testing.T) {
 		if g1 != b2 || g2 != b1 {
 			t.Fatalf("class %d: expected LIFO reuse across GC (g1=%p want %p, g2=%p want %p)", cls, g1, b2, g2, b1)
 		}
-		if got := cowDeltaEntryFreelistBytes.Load(); got != 0 {
+		if got := cowDeltaEntryFreelistTotalBytes(); got != 0 {
 			t.Fatalf("class %d: global bytes after popping both=%d, want 0", cls, got)
 		}
 
@@ -111,7 +130,7 @@ func TestW24_CowDeltaEntryFreelist_ClearOnAcceptAndOverflow(t *testing.T) {
 	const cls = cowDeltaEntryPoolNumClasses - 1 // 131072 entries (~4 MiB)
 	wantCap := 1 << (cowDeltaEntryPoolMinShift + cls)
 	charge := int64(cowDeltaEntrySlabCharges[cls])
-	maxPerClass := int(cowDeltaEntryFreelistPerClassMaxBytes / charge)
+	maxPerClass := int(cowDeltaEntryFreelistPerClassMax(cls) / charge)
 	if maxPerClass < 1 {
 		t.Fatalf("class %d: maxPerClass=%d, want >= 1", cls, maxPerClass)
 	}
@@ -134,7 +153,7 @@ func TestW24_CowDeltaEntryFreelist_ClearOnAcceptAndOverflow(t *testing.T) {
 	}
 
 	assertCowDeltaEntryFreelistInvariants(t)
-	if got := cowDeltaEntryFreelistBytes.Load(); got != int64(maxPerClass)*charge {
+	if got := cowDeltaEntryFreelistTotalBytes(); got != int64(maxPerClass)*charge {
 		t.Fatalf("global bytes=%d, want %d (maxPerClass=%d)", got, int64(maxPerClass)*charge, maxPerClass)
 	}
 }
@@ -143,41 +162,42 @@ func TestW24_CowDeltaEntryFreelist_PerClassAndGlobalCapEnforcement(t *testing.T)
 	drainCowDeltaEntryFreelist()
 	defer drainCowDeltaEntryFreelist()
 
-	// 1. Per-class cap enforcement (12 MiB).
-	const testCls = 12 // 65536 entries (~2 MiB)
-	charge12 := int64(cowDeltaEntrySlabCharges[testCls])
-	wantPerClass := int(cowDeltaEntryFreelistPerClassMaxBytes / charge12)
-	wantCap12 := 1 << (cowDeltaEntryPoolMinShift + testCls)
+	// 1. Per-class cap enforcement for large tier (9 MiB) and small/medium tier (4 MiB).
+	for _, testCls := range []int{12, 8} {
+		charge := int64(cowDeltaEntrySlabCharges[testCls])
+		wantPerClass := int(cowDeltaEntryFreelistPerClassMax(testCls) / charge)
+		wantCap := 1 << (cowDeltaEntryPoolMinShift + testCls)
 
-	slabs := make([]*cowDeltaEntryBacking, wantPerClass+3)
-	for i := range slabs {
-		slabs[i] = acquireCowDeltaEntryBacking(wantCap12)
-	}
-	for _, b := range slabs {
-		b.release()
+		slabs := make([]*cowDeltaEntryBacking, wantPerClass+3)
+		for i := range slabs {
+			slabs[i] = acquireCowDeltaEntryBacking(wantCap)
+		}
+		for _, b := range slabs {
+			b.release()
+		}
+
+		p := &cowDeltaEntryPools.classes[testCls]
+		p.mu.Lock()
+		gotStack := len(p.stack)
+		gotBytes := p.bytes
+		p.mu.Unlock()
+
+		if gotStack != wantPerClass || gotBytes != int64(wantPerClass)*charge {
+			t.Fatalf("class %d: stack=%d bytes=%d, want stack=%d bytes=%d", testCls, gotStack, gotBytes, wantPerClass, int64(wantPerClass)*charge)
+		}
+		if cowDeltaEntryPools.put(testCls, allocCowDeltaEntrySlab(testCls)) {
+			t.Fatalf("class %d: put succeeded past per-class cap", testCls)
+		}
+		assertCowDeltaEntryFreelistInvariants(t)
 	}
 
-	p12 := &cowDeltaEntryPools.classes[testCls]
-	p12.mu.Lock()
-	gotStack12 := len(p12.stack)
-	gotBytes12 := p12.bytes
-	p12.mu.Unlock()
-
-	if gotStack12 != wantPerClass || gotBytes12 != int64(wantPerClass)*charge12 {
-		t.Fatalf("class %d: stack=%d bytes=%d, want stack=%d bytes=%d", testCls, gotStack12, gotBytes12, wantPerClass, int64(wantPerClass)*charge12)
-	}
-	if cowDeltaEntryPools.put(testCls, allocCowDeltaEntrySlab(testCls)) {
-		t.Fatalf("class %d: put succeeded past per-class cap", testCls)
-	}
-	assertCowDeltaEntryFreelistInvariants(t)
-
-	// 2. Global cap enforcement (32 MiB) across multiple large classes.
+	// 2. Large-tier cap enforcement (20 MiB) across multiple large classes.
 	drainCowDeltaEntryFreelist()
 	largeClasses := []int{13, 12, 11, 10}
 	for _, cls := range largeClasses {
 		charge := int64(cowDeltaEntrySlabCharges[cls])
 		wantCap := 1 << (cowDeltaEntryPoolMinShift + cls)
-		n := int(cowDeltaEntryFreelistPerClassMaxBytes/charge) + 2
+		n := int(cowDeltaEntryFreelistPerClassMax(cls)/charge) + 2
 		batch := make([]*cowDeltaEntryBacking, n)
 		for i := range batch {
 			batch[i] = acquireCowDeltaEntryBacking(wantCap)
@@ -188,18 +208,121 @@ func TestW24_CowDeltaEntryFreelist_PerClassAndGlobalCapEnforcement(t *testing.T)
 		assertCowDeltaEntryFreelistInvariants(t)
 	}
 
-	total := cowDeltaEntryFreelistBytes.Load()
-	minExpected := cowDeltaEntryFreelistGlobalMaxBytes - int64(cowDeltaEntrySlabCharges[10])
-	if total <= minExpected || total > cowDeltaEntryFreelistGlobalMaxBytes {
-		t.Fatalf("global bytes=%d, want in (%d, %d]", total, minExpected, cowDeltaEntryFreelistGlobalMaxBytes)
+	largeTotal := cowDeltaEntryFreelistLargeBytes.Load()
+	minLargeExpected := cowDeltaEntryFreelistLargeMaxBytes - int64(cowDeltaEntrySlabCharges[10])
+	if largeTotal <= minLargeExpected || largeTotal > cowDeltaEntryFreelistLargeMaxBytes {
+		t.Fatalf("large-tier bytes=%d, want in (%d, %d]", largeTotal, minLargeExpected, cowDeltaEntryFreelistLargeMaxBytes)
+	}
+	if smallTotal := cowDeltaEntryFreelistSmallBytes.Load(); smallTotal != 0 {
+		t.Fatalf("small-tier bytes=%d, want 0", smallTotal)
 	}
 
-	// Popping a large class-13 slab frees budget for a smaller class-10 slab.
+	// Popping a large class-13 slab frees large-tier budget for a smaller class-10 slab.
 	popped := acquireCowDeltaEntryBacking(1 << (cowDeltaEntryPoolMinShift + 13))
 	if !cowDeltaEntryPools.put(10, allocCowDeltaEntrySlab(10)) {
 		t.Fatalf("expected class 10 put to succeed after popping class 13 slab")
 	}
 	popped.release()
+	assertCowDeltaEntryFreelistInvariants(t)
+
+	// 3. Small/medium-tier cap enforcement (12 MiB) while large tier is full,
+	// keeping combined total strictly <= 32 MiB.
+	smallClasses := []int{8, 7, 6, 5}
+	for _, cls := range smallClasses {
+		charge := int64(cowDeltaEntrySlabCharges[cls])
+		wantCap := 1 << (cowDeltaEntryPoolMinShift + cls)
+		n := int(cowDeltaEntryFreelistPerClassMax(cls)/charge) + 2
+		batch := make([]*cowDeltaEntryBacking, n)
+		for i := range batch {
+			batch[i] = acquireCowDeltaEntryBacking(wantCap)
+		}
+		for _, b := range batch {
+			b.release()
+		}
+		assertCowDeltaEntryFreelistInvariants(t)
+	}
+
+	smallTotal := cowDeltaEntryFreelistSmallBytes.Load()
+	minSmallExpected := cowDeltaEntryFreelistSmallMaxBytes - int64(cowDeltaEntrySlabCharges[5])
+	if smallTotal <= minSmallExpected || smallTotal > cowDeltaEntryFreelistSmallMaxBytes {
+		t.Fatalf("small-tier bytes=%d, want in (%d, %d]", smallTotal, minSmallExpected, cowDeltaEntryFreelistSmallMaxBytes)
+	}
+	total := cowDeltaEntryFreelistTotalBytes()
+	if total > cowDeltaEntryFreelistGlobalMaxBytes {
+		t.Fatalf("global bytes=%d exceeded %d", total, cowDeltaEntryFreelistGlobalMaxBytes)
+	}
+	assertCowDeltaEntryFreelistInvariants(t)
+}
+
+func TestW25_4_CowDeltaEntryFreelist_LargeSlabsNeverStarveSmallMediumClasses(t *testing.T) {
+	drainCowDeltaEntryFreelist()
+	defer drainCowDeltaEntryFreelist()
+
+	// Fill large classes (13, 12, 11, then 10, 9) until the 20 MiB large tier is completely full.
+	for _, cls := range []int{13, 12, 11, 10, 9} {
+		charge := int64(cowDeltaEntrySlabCharges[cls])
+		wantCap := 1 << (cowDeltaEntryPoolMinShift + cls)
+		n := int(cowDeltaEntryFreelistPerClassMax(cls)/charge) + 2
+		batch := make([]*cowDeltaEntryBacking, n)
+		for i := range batch {
+			batch[i] = acquireCowDeltaEntryBacking(wantCap)
+		}
+		for _, b := range batch {
+			b.release()
+		}
+	}
+	assertCowDeltaEntryFreelistInvariants(t)
+
+	largeBefore := cowDeltaEntryFreelistLargeBytes.Load()
+	if largeBefore <= cowDeltaEntryFreelistLargeMaxBytes-int64(cowDeltaEntrySlabCharges[9]) {
+		t.Fatalf("large-tier bytes=%d, expected saturated near %d", largeBefore, cowDeltaEntryFreelistLargeMaxBytes)
+	}
+	if cowDeltaEntryPools.put(11, allocCowDeltaEntrySlab(11)) {
+		t.Fatalf("expected class 11 put to fail when large tier is saturated")
+	}
+	if cowDeltaEntryPools.put(9, allocCowDeltaEntrySlab(9)) {
+		t.Fatalf("expected class 9 put to fail when large tier is saturated")
+	}
+	if got := cowDeltaEntryFreelistSmallBytes.Load(); got != 0 {
+		t.Fatalf("small-tier bytes=%d before warming small/medium classes, want 0", got)
+	}
+
+	// Verify small/medium classes 5, 7, 8 are still accepted into the independent 12 MiB tier,
+	// survive runtime.GC(), and achieve 0 allocs/op on warm re-acquire/release.
+	targetClasses := []int{5, 7, 8}
+	var wantSmallBytes int64
+	for _, cls := range targetClasses {
+		wantCap := 1 << (cowDeltaEntryPoolMinShift + cls)
+		charge := int64(cowDeltaEntrySlabCharges[cls])
+		b := acquireCowDeltaEntryBacking(wantCap)
+		b.release()
+		wantSmallBytes += charge
+	}
+	if got := cowDeltaEntryFreelistSmallBytes.Load(); got != wantSmallBytes {
+		t.Fatalf("small-tier bytes=%d after warming classes %v, want %d", got, targetClasses, wantSmallBytes)
+	}
+
+	runtime.GC()
+	runtime.GC()
+
+	assertCowDeltaEntryFreelistInvariants(t)
+	if got := cowDeltaEntryFreelistSmallBytes.Load(); got != wantSmallBytes {
+		t.Fatalf("small-tier bytes after GC=%d, want %d", got, wantSmallBytes)
+	}
+	if got := cowDeltaEntryFreelistLargeBytes.Load(); got != largeBefore {
+		t.Fatalf("large-tier bytes after GC=%d, want %d", got, largeBefore)
+	}
+
+	for _, cls := range targetClasses {
+		wantCap := 1 << (cowDeltaEntryPoolMinShift + cls)
+		allocs := testing.AllocsPerRun(20, func() {
+			b := acquireCowDeltaEntryBacking(wantCap)
+			b.release()
+		})
+		if allocs != 0 {
+			t.Fatalf("class %d (cap=%d) with saturated large tier: warm acquire/release after GC allocs=%.2f, want 0", cls, wantCap, allocs)
+		}
+	}
 	assertCowDeltaEntryFreelistInvariants(t)
 }
 
@@ -220,7 +343,19 @@ func TestW24_CowDeltaEntryFreelist_ConcurrentRaceAndBounds(t *testing.T) {
 	go func() {
 		defer obsWG.Done()
 		for !stopObserver.Load() {
-			got := cowDeltaEntryFreelistBytes.Load()
+			small := cowDeltaEntryFreelistSmallBytes.Load()
+			if small < 0 || small > cowDeltaEntryFreelistSmallMaxBytes {
+				msg := fmt.Sprintf("observed small-tier bytes=%d out of [0, %d]", small, cowDeltaEntryFreelistSmallMaxBytes)
+				boundErr.CompareAndSwap(nil, &msg)
+				return
+			}
+			large := cowDeltaEntryFreelistLargeBytes.Load()
+			if large < 0 || large > cowDeltaEntryFreelistLargeMaxBytes {
+				msg := fmt.Sprintf("observed large-tier bytes=%d out of [0, %d]", large, cowDeltaEntryFreelistLargeMaxBytes)
+				boundErr.CompareAndSwap(nil, &msg)
+				return
+			}
+			got := cowDeltaEntryFreelistTotalBytes()
 			if got < 0 || got > cowDeltaEntryFreelistGlobalMaxBytes {
 				msg := fmt.Sprintf("observed global bytes=%d out of [0, %d]", got, cowDeltaEntryFreelistGlobalMaxBytes)
 				boundErr.CompareAndSwap(nil, &msg)
@@ -278,8 +413,14 @@ func TestW24_CowDeltaEntryFreelist_ConcurrentRaceAndBounds(t *testing.T) {
 	}
 	assertCowDeltaEntryFreelistInvariants(t)
 	drainCowDeltaEntryFreelist()
-	if got := cowDeltaEntryFreelistBytes.Load(); got != 0 {
+	if got := cowDeltaEntryFreelistTotalBytes(); got != 0 {
 		t.Fatalf("after final drain: global bytes=%d, want 0", got)
+	}
+	if got := cowDeltaEntryFreelistSmallBytes.Load(); got != 0 {
+		t.Fatalf("after final drain: small-tier bytes=%d, want 0", got)
+	}
+	if got := cowDeltaEntryFreelistLargeBytes.Load(); got != 0 {
+		t.Fatalf("after final drain: large-tier bytes=%d, want 0", got)
 	}
 }
 

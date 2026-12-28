@@ -113,8 +113,12 @@ type cowDeltaEntrySlab131072 struct {
 }
 
 const (
-	cowDeltaEntryFreelistGlobalMaxBytes   int64 = 32 << 20
-	cowDeltaEntryFreelistPerClassMaxBytes int64 = 12 << 20
+	cowDeltaEntryFreelistLargeClassStart        = 9                                                                      // class 9 = 8192 entries (~256 KiB) .. class 13 (~4 MiB)
+	cowDeltaEntryFreelistSmallMaxBytes    int64 = 12 << 20                                                               // classes 0..8 (576 B .. 128 KiB)
+	cowDeltaEntryFreelistSmallPerClassMax int64 = 4 << 20                                                                // per-class cap for small/medium tier
+	cowDeltaEntryFreelistLargeMaxBytes    int64 = 20 << 20                                                               // classes 9..13 (256 KiB .. 4 MiB)
+	cowDeltaEntryFreelistLargePerClassMax int64 = 9 << 20                                                                // allows 2x class-13 (4 MiB+8 KiB), 4x class-12 (2 MiB+8 KiB), 8x class-11
+	cowDeltaEntryFreelistGlobalMaxBytes   int64 = cowDeltaEntryFreelistSmallMaxBytes + cowDeltaEntryFreelistLargeMaxBytes // 32 MiB
 )
 
 type cowDeltaEntryClassPool struct {
@@ -128,17 +132,36 @@ type cowDeltaEntryFreelist struct {
 }
 
 var (
-	cowDeltaEntryPools         cowDeltaEntryFreelist
-	cowDeltaEntryFreelistBytes atomic.Int64
+	cowDeltaEntryPools              cowDeltaEntryFreelist
+	cowDeltaEntryFreelistSmallBytes atomic.Int64
+	cowDeltaEntryFreelistLargeBytes atomic.Int64
 )
 
-func reserveCowDeltaEntryFreelistBytes(charge int64) bool {
+func cowDeltaEntryFreelistTotalBytes() int64 {
+	return cowDeltaEntryFreelistSmallBytes.Load() + cowDeltaEntryFreelistLargeBytes.Load()
+}
+
+func cowDeltaEntryFreelistPerClassMax(cls int) int64 {
+	if cls >= cowDeltaEntryFreelistLargeClassStart {
+		return cowDeltaEntryFreelistLargePerClassMax
+	}
+	return cowDeltaEntryFreelistSmallPerClassMax
+}
+
+func cowDeltaEntryFreelistTier(cls int) (counter *atomic.Int64, limit int64) {
+	if cls >= cowDeltaEntryFreelistLargeClassStart {
+		return &cowDeltaEntryFreelistLargeBytes, cowDeltaEntryFreelistLargeMaxBytes
+	}
+	return &cowDeltaEntryFreelistSmallBytes, cowDeltaEntryFreelistSmallMaxBytes
+}
+
+func reserveCowDeltaEntryFreelistTierBytes(tier *atomic.Int64, limit, charge int64) bool {
 	for {
-		cur := cowDeltaEntryFreelistBytes.Load()
-		if cur+charge > cowDeltaEntryFreelistGlobalMaxBytes {
+		cur := tier.Load()
+		if cur+charge > limit {
 			return false
 		}
-		if cowDeltaEntryFreelistBytes.CompareAndSwap(cur, cur+charge) {
+		if tier.CompareAndSwap(cur, cur+charge) {
 			return true
 		}
 	}
@@ -160,7 +183,8 @@ func (f *cowDeltaEntryFreelist) get(cls int) *cowDeltaEntryBacking {
 	p.stack = p.stack[:n-1]
 	charge := int64(cowDeltaEntrySlabCharges[cls])
 	p.bytes -= charge
-	cowDeltaEntryFreelistBytes.Add(-charge)
+	tier, _ := cowDeltaEntryFreelistTier(cls)
+	tier.Add(-charge)
 	p.mu.Unlock()
 	return b
 }
@@ -174,13 +198,15 @@ func (f *cowDeltaEntryFreelist) put(cls int, b *cowDeltaEntryBacking) bool {
 		return false
 	}
 	charge := int64(cowDeltaEntrySlabCharges[cls])
+	perClassMax := cowDeltaEntryFreelistPerClassMax(cls)
+	tier, tierLimit := cowDeltaEntryFreelistTier(cls)
 	p := &f.classes[cls]
 	p.mu.Lock()
-	if p.bytes+charge > cowDeltaEntryFreelistPerClassMaxBytes {
+	if p.bytes+charge > perClassMax {
 		p.mu.Unlock()
 		return false
 	}
-	if !reserveCowDeltaEntryFreelistBytes(charge) {
+	if !reserveCowDeltaEntryFreelistTierBytes(tier, tierLimit, charge) {
 		p.mu.Unlock()
 		return false
 	}
@@ -195,7 +221,8 @@ func drainCowDeltaEntryFreelist() {
 		p := &cowDeltaEntryPools.classes[cls]
 		p.mu.Lock()
 		if p.bytes != 0 {
-			cowDeltaEntryFreelistBytes.Add(-p.bytes)
+			tier, _ := cowDeltaEntryFreelistTier(cls)
+			tier.Add(-p.bytes)
 			p.bytes = 0
 		}
 		clear(p.stack)

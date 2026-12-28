@@ -1177,6 +1177,10 @@ type BackgroundColumnCompactionController struct {
 	mu                        sync.Mutex
 	running                   bool
 	stopped                   bool
+	fgPreemptCount            int
+	activeCompactCtx          context.Context
+	activeCompactCancel       context.CancelFunc
+	activeCompactDone         chan struct{}
 	cycles                    uint64
 	compactionsPerformed      uint64
 	rowsCompacted             uint64
@@ -1600,6 +1604,103 @@ func (ctrl *BackgroundColumnCompactionController) Trigger() {
 	}
 }
 
+// beginForegroundPreempt signals an explicit foreground compaction, canceling
+// any in-flight background compaction cycle and waiting for it to unwind before
+// returning a release closure. While fgPreemptCount > 0, the background
+// controller will not start new compaction cycles.
+func (ctrl *BackgroundColumnCompactionController) beginForegroundPreempt(ctx context.Context) (func(), error) {
+	if ctrl == nil {
+		return func() {}, nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	ctrl.mu.Lock()
+	ctrl.fgPreemptCount++
+	for ctrl.activeCompactDone != nil {
+		cancel := ctrl.activeCompactCancel
+		done := ctrl.activeCompactDone
+		ctrl.mu.Unlock()
+		if cancel != nil {
+			cancel()
+		}
+		select {
+		case <-done:
+		case <-ctx.Done():
+			ctrl.mu.Lock()
+			ctrl.fgPreemptCount--
+			ctrl.mu.Unlock()
+			return nil, ctx.Err()
+		}
+		ctrl.mu.Lock()
+	}
+	ctrl.mu.Unlock()
+
+	var releaseOnce sync.Once
+	return func() {
+		releaseOnce.Do(func() {
+			ctrl.mu.Lock()
+			ctrl.fgPreemptCount--
+			ctrl.mu.Unlock()
+		})
+	}, nil
+}
+
+func (ctrl *BackgroundColumnCompactionController) isForegroundPreempted() bool {
+	if ctrl == nil {
+		return false
+	}
+	ctrl.mu.Lock()
+	preempted := ctrl.fgPreemptCount > 0
+	ctrl.mu.Unlock()
+	return preempted
+}
+
+func (ctrl *BackgroundColumnCompactionController) runBackgroundCompact(
+	summary columnCompactionScanSummary,
+	windowWorkers int,
+) (stats ColumnStoreCompactStats, preempted bool, err error) {
+	ctrl.mu.Lock()
+	if ctrl.fgPreemptCount > 0 || ctrl.ctx.Err() != nil {
+		ctrl.mu.Unlock()
+		return ColumnStoreCompactStats{}, true, nil
+	}
+	cycleCtx, cycleCancel := context.WithCancel(ctrl.ctx)
+	done := make(chan struct{})
+	ctrl.activeCompactCtx = cycleCtx
+	ctrl.activeCompactCancel = cycleCancel
+	ctrl.activeCompactDone = done
+	ctrl.mu.Unlock()
+
+	defer func() {
+		ctrl.mu.Lock()
+		ctrl.activeCompactCtx = nil
+		ctrl.activeCompactCancel = nil
+		ctrl.activeCompactDone = nil
+		ctrl.mu.Unlock()
+		cycleCancel()
+		close(done)
+	}()
+
+	effectiveTargetRows := summary.effectiveTargetRows
+	if summary.maxUncompactedRows > effectiveTargetRows {
+		effectiveTargetRows = summary.maxUncompactedRows
+	}
+	stats, err = ctrl.collection.columnStoreCompactFromBackground(cycleCtx, ColumnStoreCompactOptions{
+		ReadIntegrity:          ctrl.cfg.ReadIntegrity,
+		MergeInsertOnlyParts:   true,
+		TargetMergedPartRows:   effectiveTargetRows,
+		MaxWindowsPerCommit:    ctrl.cfg.MaxWindowsPerCommit,
+		MaxWindowWorkers:       windowWorkers,
+		TypedColumnCompression: ctrl.cfg.TypedColumnCompression,
+	})
+	return stats, false, err
+}
+
 // Stop cancels the background compaction worker and waits for it to exit.
 // Stop is idempotent and safe to call multiple times.
 func (ctrl *BackgroundColumnCompactionController) Stop() {
@@ -1672,7 +1773,60 @@ func (ctrl *BackgroundColumnCompactionController) run() {
 }
 
 func isBackgroundCompactionBenignCancelErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	if multi, ok := err.(interface{ Unwrap() []error }); ok {
+		errs := multi.Unwrap()
+		if len(errs) == 0 {
+			return false
+		}
+		hasNonNil := false
+		for _, sub := range errs {
+			if sub == nil {
+				continue
+			}
+			hasNonNil = true
+			if !isBackgroundCompactionBenignCancelErr(sub) {
+				return false
+			}
+		}
+		return hasNonNil
+	}
+	if wrapped := errors.Unwrap(err); wrapped != nil && containsJoinedError(wrapped) {
+		return isBackgroundCompactionBenignCancelErr(wrapped)
+	}
 	return errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, backenddb.ErrClosed)
+}
+
+func (ctrl *BackgroundColumnCompactionController) beginBackgroundPreemptibleOp() (context.Context, func(), bool) {
+	ctrl.mu.Lock()
+	if ctrl.fgPreemptCount > 0 || ctrl.ctx.Err() != nil {
+		ctrl.mu.Unlock()
+		return nil, nil, false
+	}
+	opCtx, opCancel := context.WithCancel(ctrl.ctx)
+	done := make(chan struct{})
+	ctrl.activeCompactCtx = opCtx
+	ctrl.activeCompactCancel = opCancel
+	ctrl.activeCompactDone = done
+	ctrl.mu.Unlock()
+
+	var once sync.Once
+	finish := func() {
+		once.Do(func() {
+			ctrl.mu.Lock()
+			if ctrl.activeCompactDone == done {
+				ctrl.activeCompactCtx = nil
+				ctrl.activeCompactCancel = nil
+				ctrl.activeCompactDone = nil
+			}
+			ctrl.mu.Unlock()
+			opCancel()
+			close(done)
+		})
+	}
+	return opCtx, finish, true
 }
 
 func isBackgroundCompactionRetryablePreApplyErr(err error) bool {
@@ -1782,30 +1936,37 @@ func (ctrl *BackgroundColumnCompactionController) runCycle(now time.Time) {
 	}
 
 	if shouldCompact {
-		effectiveTargetRows := summary.effectiveTargetRows
-		if summary.maxUncompactedRows > effectiveTargetRows {
-			effectiveTargetRows = summary.maxUncompactedRows
+		compactStats, preempted, err := ctrl.runBackgroundCompact(summary, windowWorkers)
+		if compactStats.Compacted {
+			cycle.CompactStats = compactStats
+			if !ctrl.cfg.DisableEagerGC && len(compactStats.SupersededRefs) > 0 {
+				ctrl.appendPendingSupersededRefs(compactStats.SupersededRefs)
+			}
 		}
-		compactStats, err := c.ColumnStoreCompact(ctrl.ctx, ColumnStoreCompactOptions{
-			ReadIntegrity:          ctrl.cfg.ReadIntegrity,
-			MergeInsertOnlyParts:   true,
-			TargetMergedPartRows:   effectiveTargetRows,
-			MaxWindowsPerCommit:    ctrl.cfg.MaxWindowsPerCommit,
-			MaxWindowWorkers:       windowWorkers,
-			TypedColumnCompression: ctrl.cfg.TypedColumnCompression,
-		})
 		if err != nil {
 			if isBackgroundCompactionBenignCancelErr(err) || isBackgroundCompactionRetryablePreApplyErr(err) {
+				if cycle.CompactStats.Compacted {
+					ctrl.recordCycle(cycle)
+				}
 				return
 			}
 			cycle.Err = err
 			ctrl.recordCycle(cycle)
 			return
 		}
-		cycle.CompactStats = compactStats
-		if !ctrl.cfg.DisableEagerGC && compactStats.Compacted && len(compactStats.SupersededRefs) > 0 {
-			ctrl.appendPendingSupersededRefs(compactStats.SupersededRefs)
+		if preempted {
+			if cycle.CompactStats.Compacted {
+				ctrl.recordCycle(cycle)
+			}
+			return
 		}
+	}
+
+	if ctrl.isForegroundPreempted() {
+		if cycle.CompactStats.Compacted {
+			ctrl.recordCycle(cycle)
+		}
+		return
 	}
 
 	if ctrl.cfg.AutoConsolidateRollups && summary.hasAggregateMetadata && !c.db.IsClosing() && ctrl.ctx.Err() == nil {
@@ -1847,7 +2008,15 @@ func (ctrl *BackgroundColumnCompactionController) runCycle(now time.Time) {
 		}
 
 		if runRollup {
-			rollupStats, rollupErr := c.ConsolidateColumnAggregateMetadata(ctrl.ctx)
+			rollupCtx, finishRollup, ok := ctrl.beginBackgroundPreemptibleOp()
+			if !ok {
+				if cycle.CompactStats.Compacted {
+					ctrl.recordCycle(cycle)
+				}
+				return
+			}
+			rollupStats, rollupErr := c.ConsolidateColumnAggregateMetadata(rollupCtx)
+			finishRollup()
 			if rollupErr != nil {
 				if isBackgroundCompactionBenignCancelErr(rollupErr) {
 					if cycle.CompactStats.Compacted {
@@ -1879,7 +2048,15 @@ func (ctrl *BackgroundColumnCompactionController) runCycle(now time.Time) {
 	if !ctrl.cfg.DisableEagerGC && !c.db.IsClosing() && ctrl.ctx.Err() == nil {
 		candidates := ctrl.snapshotPendingSupersededRefs()
 		if len(candidates) > 0 {
-			gcStats, remaining, gcErr := c.reclaimSupersededColumnAssetsEager(ctrl.ctx, candidates)
+			gcCtx, finishGC, ok := ctrl.beginBackgroundPreemptibleOp()
+			if !ok {
+				if cycle.CompactStats.Compacted {
+					ctrl.recordCycle(cycle)
+				}
+				return
+			}
+			gcStats, remaining, gcErr := c.reclaimSupersededColumnAssetsEager(gcCtx, candidates)
+			finishGC()
 			cycle.GCStats = gcStats
 			if gcErr != nil && !isBackgroundCompactionBenignCancelErr(gcErr) {
 				if cycle.Err == nil {

@@ -190,7 +190,19 @@ type columnStoreCompactionState struct {
 // rows. It rewrites only column assets/manifest metadata; primary document and
 // index roots are unchanged.
 func (c *Collection) ColumnStoreCompact(ctx context.Context, opts ColumnStoreCompactOptions) (ColumnStoreCompactStats, error) {
-	return c.columnStoreCompactWithLockTimeout(ctx, opts, 0)
+	return c.columnStoreCompactWithLockTimeoutAndPreempt(ctx, opts, 0, true)
+}
+
+func (c *Collection) columnStoreCompactFromBackground(ctx context.Context, opts ColumnStoreCompactOptions) (ColumnStoreCompactStats, error) {
+	return c.columnStoreCompactWithLockTimeoutAndPreempt(ctx, opts, 0, false)
+}
+
+func (c *Collection) preemptBackgroundColumnCompaction(ctx context.Context) (func(), error) {
+	ctrl := lookupBackgroundColumnCompactionController(c)
+	if ctrl == nil {
+		return func() {}, nil
+	}
+	return ctrl.beginForegroundPreempt(ctx)
 }
 
 func (c *Collection) lockMutationWithOptionalTimeout(ctx context.Context, timeout time.Duration) (collectionMutationUnlock, error) {
@@ -207,6 +219,10 @@ func (c *Collection) lockMutationWithOptionalTimeout(ctx context.Context, timeou
 }
 
 func (c *Collection) columnStoreCompactWithLockTimeout(ctx context.Context, opts ColumnStoreCompactOptions, mutationLockTimeout time.Duration) (ColumnStoreCompactStats, error) {
+	return c.columnStoreCompactWithLockTimeoutAndPreempt(ctx, opts, mutationLockTimeout, false)
+}
+
+func (c *Collection) columnStoreCompactWithLockTimeoutAndPreempt(ctx context.Context, opts ColumnStoreCompactOptions, mutationLockTimeout time.Duration, preemptBackground bool) (ColumnStoreCompactStats, error) {
 	var stats ColumnStoreCompactStats
 	if c == nil {
 		return stats, errCollectionNil
@@ -252,6 +268,13 @@ func (c *Collection) columnStoreCompactWithLockTimeout(ctx context.Context, opts
 	if err := c.db.CheckStorageMaintenanceReady(); err != nil {
 		return stats, err
 	}
+	if preemptBackground {
+		releasePreempt, err := c.preemptBackgroundColumnCompaction(ctx)
+		if err != nil {
+			return stats, err
+		}
+		defer releasePreempt()
+	}
 	defer c.beginBackgroundIndexVacuumDeferral()()
 	if err := c.waitBackgroundStorageMaintenanceIdle(ctx); err != nil {
 		return stats, err
@@ -263,6 +286,10 @@ func (c *Collection) columnStoreCompactWithLockTimeout(ctx context.Context, opts
 			flushCancel()
 		}
 		if err != nil {
+			return stats, err
+		}
+	} else if !preemptBackground {
+		if _, err := c.flushColumnarBufferWithContext(ctx); err != nil {
 			return stats, err
 		}
 	} else if _, err := c.FlushColumnarBuffer(); err != nil {

@@ -28,10 +28,6 @@ func flockRetryEINTR(fd int, how int) error {
 	}
 }
 
-func isHardlinkFallbackErr(err error) bool {
-	return errors.Is(err, syscall.EXDEV) || errors.Is(err, syscall.EMLINK)
-}
-
 // acquireStagingRootLock acquires a shared (for snapshot staging) or
 // non-blocking exclusive (for stale-directory sweeping) flock on
 // <root>/.treedb-objstore-staging.root.lock. Shared locks let concurrent

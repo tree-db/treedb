@@ -1155,7 +1155,12 @@ func (b *FSBackend) GetRangeVerified(ctx context.Context, key string, offset, le
 		spoolErr error
 	)
 	if expectedETag != "" && want > spoolRangeThreshold {
-		if tmpFile, err := os.CreateTemp("", ".objstore-fsrng-*.tmp"); err == nil {
+		if okPre {
+			// Reliable file identity is available: hash first with zero disk
+			// scratch write and zero range heap allocation, validate
+			// expectedETag, then ReadAt guarded by pre/post file identity.
+			readBack = true
+		} else if tmpFile, err := os.CreateTemp("", ".objstore-fsrng-*.tmp"); err == nil {
 			tmpPath := tmpFile.Name()
 			spool = tmpFile
 			spoolFn = func() {

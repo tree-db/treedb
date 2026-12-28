@@ -4000,9 +4000,10 @@ func TestHTTPBackend_OpenGetAndVerify_RejectNonIdentityEncoding(t *testing.T) {
 }
 
 func TestFSBackend_GetRangeVerified_ColdCacheLargeRangeSpool(t *testing.T) {
-	// PRRT_kwDOWSOVKs7JuYGY: cold-cache >1 MiB GetRangeVerified with
-	// expectedETag spools captured bytes before allocating the returned slice
-	// and cleans up the spool file on both mismatch and match.
+	// PRRT_kwDOWSOVKs7JuYGY / PRRT_kwDOWSOVKs7JwRHi: on platforms with file
+	// identity (Linux/BSD/macOS/Windows), cold-cache >1 MiB GetRangeVerified
+	// hashes first with zero scratch file writes and validates expectedETag
+	// before allocating/reading the returned slice.
 	tmpDir := t.TempDir()
 	t.Setenv("TMPDIR", tmpDir)
 	root := t.TempDir()
@@ -4016,11 +4017,12 @@ func TestFSBackend_GetRangeVerified_ColdCacheLargeRangeSpool(t *testing.T) {
 		t.Fatalf("NewFSBackend: %v", err)
 	}
 	ctx := context.Background()
-	// Mismatch on cold cache returns ErrRemoteSnapshotStale with no leaked temp files.
 	if resp, err := fsb.GetRangeVerified(ctx, "big.bin", 0, int64(len(data)), int64(len(data)), `"wrong"`); !errors.Is(err, objstore.ErrRemoteSnapshotStale) || len(resp.Data) != 0 {
 		t.Fatalf("GetRangeVerified(mismatch) = (len=%d, err=%v), want (0, ErrRemoteSnapshotStale)", len(resp.Data), err)
 	}
-	// Fresh FSBackend for cold-cache matching read.
+	if entries, err := os.ReadDir(tmpDir); err != nil || len(entries) != 0 {
+		t.Fatalf("expected zero scratch files on mismatch, got entries=%v err=%v", entries, err)
+	}
 	fsb2, err := objstore.NewFSBackend(root)
 	if err != nil {
 		t.Fatalf("NewFSBackend2: %v", err)
@@ -4032,12 +4034,8 @@ func TestFSBackend_GetRangeVerified_ColdCacheLargeRangeSpool(t *testing.T) {
 	if resp.ETag != wantETag || !bytes.Equal(resp.Data, data) {
 		t.Fatalf("GetRangeVerified(match) etag=%q len=%d, want etag=%q len=%d", resp.ETag, len(resp.Data), wantETag, len(data))
 	}
-	entries, err := os.ReadDir(tmpDir)
-	if err != nil {
-		t.Fatalf("ReadDir: %v", err)
-	}
-	if len(entries) != 0 {
-		t.Fatalf("leaked range spool files: %v", entries)
+	if entries, err := os.ReadDir(tmpDir); err != nil || len(entries) != 0 {
+		t.Fatalf("expected zero scratch files on match, got entries=%v err=%v", entries, err)
 	}
 }
 
@@ -4198,10 +4196,43 @@ func (w *racingConflictVRWrapper) Stat(ctx context.Context, key string) (objstor
 	return w.inner.Stat(ctx, key)
 }
 
+type racingConflictPlainWrapper struct {
+	inner     *objstore.MemoryBackend
+	conflict  bool
+	didInject bool
+}
+
+func (w *racingConflictPlainWrapper) Put(ctx context.Context, key string, data []byte, contentType string) error {
+	return w.inner.Put(ctx, key, data, contentType)
+}
+func (w *racingConflictPlainWrapper) PutIfAbsent(ctx context.Context, key string, data []byte, contentType string) (string, error) {
+	if w.conflict && !w.didInject && strings.Contains(key, "value-l255-000001.log") {
+		w.didInject = true
+		if _, err := w.inner.PutIfAbsent(ctx, key, data, contentType); err != nil {
+			return "", err
+		}
+		return "", objstore.ErrPreconditionFailed
+	}
+	return w.inner.PutIfAbsent(ctx, key, data, contentType)
+}
+func (w *racingConflictPlainWrapper) PutIfMatch(ctx context.Context, key string, data []byte, contentType, expectedETag string) (string, error) {
+	return w.inner.PutIfMatch(ctx, key, data, contentType, expectedETag)
+}
+func (w *racingConflictPlainWrapper) Get(ctx context.Context, key string) ([]byte, error) {
+	return w.inner.Get(ctx, key)
+}
+func (w *racingConflictPlainWrapper) GetRange(ctx context.Context, key string, offset, length int64) ([]byte, error) {
+	return w.inner.GetRange(ctx, key, offset, length)
+}
+func (w *racingConflictPlainWrapper) Stat(ctx context.Context, key string) (objstore.ObjectMeta, error) {
+	return w.inner.Stat(ctx, key)
+}
+
 func TestStageIncrementalSnapshot_NonInventoryConflictRaceWithoutRoutedETag(t *testing.T) {
-	// PRRT_kwDOWSOVKs7JvT73: non-inventory staging (expected==nil, digest-only)
-	// must allow conditional-create conflict recovery via plain Get even on a
-	// forwarding VerifiedRangeBackend wrapper without Routed*ETag interfaces.
+	// Cross-file #1861: after a segment conditional-create conflict (even
+	// without an inventory), a non-VerifiedRangeBackend wrapper succeeds via
+	// plain Get, while an unopted VerifiedRangeBackend wrapper fails clearly
+	// instead of persisting an unpinned RemoteObjectRef with empty ETag.
 	segData := []byte("non-inv-conflict-race-segment")
 	idxData := []byte("idx-non-inv-conflict")
 	localDir := t.TempDir()
@@ -4215,18 +4246,32 @@ func TestStageIncrementalSnapshot_NonInventoryConflictRaceWithoutRoutedETag(t *t
 	if err := os.WriteFile(filepath.Join(vlogDir, "value-l255-000001.log"), segData, 0o644); err != nil {
 		t.Fatalf("WriteFile seg: %v", err)
 	}
-	w := &racingConflictVRWrapper{
+	plain := &racingConflictPlainWrapper{
 		inner:    objstore.NewMemoryBackend(),
 		conflict: true,
 	}
-	if _, err := objstore.StageIncrementalSnapshot(context.Background(), nil, localDir, w, "pfx", nil, objstore.PublishOptions{
-		SnapshotID:  "snap-non-inv-race",
+	if _, err := objstore.StageIncrementalSnapshot(context.Background(), nil, localDir, plain, "pfx", nil, objstore.PublishOptions{
+		SnapshotID:  "snap-non-inv-plain-race",
 		Concurrency: 1,
 	}); err != nil {
-		t.Fatalf("StageIncrementalSnapshot(non-inventory conflict): %v", err)
+		t.Fatalf("StageIncrementalSnapshot(plain non-VR conflict): %v", err)
 	}
-	if !w.didInject {
-		t.Fatalf("expected simulated conditional create conflict")
+	if !plain.didInject {
+		t.Fatalf("expected simulated conditional create conflict on plain wrapper")
+	}
+
+	vr := &racingConflictVRWrapper{
+		inner:    objstore.NewMemoryBackend(),
+		conflict: true,
+	}
+	if _, err := objstore.StageIncrementalSnapshot(context.Background(), nil, localDir, vr, "pfx", nil, objstore.PublishOptions{
+		SnapshotID:  "snap-non-inv-vr-race",
+		Concurrency: 1,
+	}); !errors.Is(err, errors.ErrUnsupported) {
+		t.Fatalf("StageIncrementalSnapshot(unopted VR conflict) err=%v, want errors.ErrUnsupported", err)
+	}
+	if !vr.didInject {
+		t.Fatalf("expected simulated conditional create conflict on VR wrapper")
 	}
 }
 

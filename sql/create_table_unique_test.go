@@ -1,6 +1,8 @@
 package sql_test
 
 import (
+	"context"
+	stdsql "database/sql"
 	"errors"
 	"strings"
 	"sync"
@@ -285,6 +287,16 @@ func TestCreateTableUniqueConstraints(t *testing.T) {
 				t.Fatalf("duplicate doc_u.email after reopen: got %v, want ErrUniqueIndexConflict", err)
 			}
 
+			// Verify pg_catalog.pg_constraint exposes document UNIQUE constraint with backing index OID.
+			var conType string
+			var conIndID, idxOID int64
+			if err := docDB2.QueryRow(`SELECT c.contype, c.conindid, i.oid FROM pg_catalog.pg_constraint c JOIN pg_catalog.pg_class t ON t.oid = c.conrelid JOIN pg_catalog.pg_class i ON i.oid = c.conindid WHERE t.relname = 'doc_u' AND c.conname = 'doc_u_email_key'`).Scan(&conType, &conIndID, &idxOID); err != nil {
+				t.Fatalf("pg_constraint lookup for doc_u_email_key: %v", err)
+			}
+			if conType != "u" || conIndID == 0 || conIndID != idxOID {
+				t.Fatalf("unexpected pg_constraint row: contype=%q conindid=%d idx_oid=%d", conType, conIndID, idxOID)
+			}
+
 			// Non-constraint index cannot be dropped via DROP CONSTRAINT.
 			alterMustExec(t, docDB2, `CREATE INDEX doc_u_plain_idx ON doc_u (email)`)
 			if _, err := docDB2.Exec(`ALTER TABLE doc_u DROP CONSTRAINT doc_u_plain_idx`); err == nil || !strings.Contains(err.Error(), "does not exist") {
@@ -320,11 +332,30 @@ func TestCreateTableUniqueConstraints(t *testing.T) {
 
 			// ALTER TABLE DROP CONSTRAINT removes the constraint (keeping plain index) and allows duplicates.
 			alterMustExec(t, docDB2, `ALTER TABLE doc_u DROP CONSTRAINT doc_u_email_key`)
+			var remainingCon int64
+			if err := docDB2.QueryRow(`SELECT COUNT(*) FROM pg_catalog.pg_constraint c JOIN pg_catalog.pg_class t ON t.oid = c.conrelid WHERE t.relname = 'doc_u' AND c.conname = 'doc_u_email_key'`).Scan(&remainingCon); err != nil {
+				t.Fatalf("pg_constraint count after DROP CONSTRAINT: %v", err)
+			}
+			if remainingCon != 0 {
+				t.Fatalf("expected 0 pg_constraint rows after DROP CONSTRAINT, got %d", remainingCon)
+			}
 			after := createTableLikeMeta(t, docMgr2, "doc_u")
 			if len(after.Indexes) != 1 || after.Indexes[0].Name != "doc_u_plain_idx" || after.Indexes[0].Constraint {
 				t.Fatalf("expected only doc_u_plain_idx preserved after DROP CONSTRAINT, got %+v", after.Indexes)
 			}
 			alterMustExec(t, docDB2, `INSERT INTO doc_u (email) VALUES ('a@example.com')`)
+
+			// Atomic multi-constraint DROP CONSTRAINT removes both backing indexes in one call.
+			alterMustExec(t, docDB2, `CREATE TABLE doc_multi_u (a TEXT UNIQUE, b TEXT UNIQUE) ENGINE = document`+tc.withOpt)
+			alterMustExec(t, docDB2, `INSERT INTO doc_multi_u (a, b) VALUES ('a1', 'b1')`)
+			if _, err := docDB2.Exec(`INSERT INTO doc_multi_u (a, b) VALUES ('a1', 'b2')`); !errors.Is(err, collections.ErrUniqueIndexConflict) {
+				t.Fatalf("duplicate doc_multi_u.a: got %v, want ErrUniqueIndexConflict", err)
+			}
+			alterMustExec(t, docDB2, `ALTER TABLE doc_multi_u DROP CONSTRAINT doc_multi_u_a_key, DROP CONSTRAINT doc_multi_u_b_key`)
+			if mAfter := createTableLikeMeta(t, docMgr2, "doc_multi_u"); len(mAfter.Indexes) != 0 {
+				t.Fatalf("expected doc_multi_u indexes dropped, got %+v", mAfter.Indexes)
+			}
+			alterMustExec(t, docDB2, `INSERT INTO doc_multi_u (a, b) VALUES ('a1', 'b1')`)
 
 			// Row-source LIKE ... INCLUDING INDEXES -> ENGINE = document target works.
 			alterMustExec(t, docDB2, `CREATE TABLE doc_src_u (code TEXT UNIQUE)`)
@@ -386,23 +417,56 @@ func TestCreateTableUniqueConstraints(t *testing.T) {
 				t.Fatalf("duplicate after rolled-back DROP CONSTRAINT: got %v, want ErrUniqueIndexConflict", err)
 			}
 
-			txOK, err := docDB2.Begin()
+			// Two-connection regression test: a concurrent insert committed after the
+			// DDL transaction's REPEATABLE READ snapshot must survive DROP CONSTRAINT.
+			ctx := context.Background()
+			conn1, err := docDB2.Conn(ctx)
 			if err != nil {
-				t.Fatalf("BEGIN txOK: %v", err)
+				t.Fatalf("docDB2.Conn(1): %v", err)
 			}
-			if _, err := txOK.Exec(`ALTER TABLE doc_like_u DROP CONSTRAINT IF EXISTS no_such_c`); err != nil {
-				_ = txOK.Rollback()
-				t.Fatalf("txOK DROP CONSTRAINT IF EXISTS: %v", err)
+			defer func() { _ = conn1.Close() }()
+			conn2, err := docDB2.Conn(ctx)
+			if err != nil {
+				t.Fatalf("docDB2.Conn(2): %v", err)
 			}
-			if _, err := txOK.Exec(`ALTER TABLE doc_like_u DROP CONSTRAINT "` + likeIdxName + `"`); err != nil {
-				_ = txOK.Rollback()
-				t.Fatalf("txOK DROP CONSTRAINT: %v", err)
+			defer func() { _ = conn2.Close() }()
+
+			txConc, err := conn1.BeginTx(ctx, &stdsql.TxOptions{Isolation: stdsql.LevelRepeatableRead})
+			if err != nil {
+				t.Fatalf("BEGIN txConc: %v", err)
 			}
-			if err := txOK.Commit(); err != nil {
-				t.Fatalf("txOK Commit: %v", err)
+			var beforeCnt int64
+			if err := txConc.QueryRowContext(ctx, `SELECT COUNT(*) FROM doc_like_u`).Scan(&beforeCnt); err != nil {
+				_ = txConc.Rollback()
+				t.Fatalf("txConc snapshot SELECT COUNT: %v", err)
+			}
+			if _, err := conn2.ExecContext(ctx, `INSERT INTO doc_like_u (code) VALUES ('concurrent_after_snap')`); err != nil {
+				_ = txConc.Rollback()
+				t.Fatalf("conn2 concurrent INSERT: %v", err)
+			}
+			if _, err := txConc.ExecContext(ctx, `ALTER TABLE doc_like_u DROP CONSTRAINT IF EXISTS no_such_c`); err != nil {
+				_ = txConc.Rollback()
+				t.Fatalf("txConc DROP CONSTRAINT IF EXISTS: %v", err)
+			}
+			if _, err := txConc.ExecContext(ctx, `ALTER TABLE doc_like_u DROP CONSTRAINT "`+likeIdxName+`"`); err != nil {
+				_ = txConc.Rollback()
+				t.Fatalf("txConc DROP CONSTRAINT: %v", err)
+			}
+			if err := txConc.Commit(); err != nil {
+				t.Fatalf("txConc Commit: %v", err)
 			}
 			if afterLike := createTableLikeMeta(t, docMgr2, "doc_like_u"); len(afterLike.Indexes) != 0 {
 				t.Fatalf("expected doc_like_u constraint dropped after tx commit, got %+v", afterLike.Indexes)
+			}
+			var afterCnt, concRowCnt int64
+			if err := docDB2.QueryRow(`SELECT COUNT(*) FROM doc_like_u`).Scan(&afterCnt); err != nil {
+				t.Fatalf("SELECT COUNT after txConc: %v", err)
+			}
+			if err := docDB2.QueryRow(`SELECT COUNT(*) FROM doc_like_u WHERE code = 'concurrent_after_snap'`).Scan(&concRowCnt); err != nil {
+				t.Fatalf("SELECT concurrent row after txConc: %v", err)
+			}
+			if afterCnt != beforeCnt+1 || concRowCnt != 1 {
+				t.Fatalf("concurrent insert lost after DROP CONSTRAINT: before=%d after=%d concRowCnt=%d", beforeCnt, afterCnt, concRowCnt)
 			}
 			alterMustExec(t, docDB2, `INSERT INTO doc_like_u (code) VALUES ('k1')`)
 		})

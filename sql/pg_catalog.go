@@ -1514,29 +1514,40 @@ func buildPGConstraintTable(ctx context.Context, mgr *collections.CollectionMana
 	}
 	oids := buildCatalogOIDAllocator(cols, views)
 	for _, meta := range cols {
-		if meta.Options.RowSchema == nil {
-			continue
-		}
-		hasPK := false
-		for _, sc := range meta.Options.RowSchema.Columns {
-			if sc.PrimaryKey {
-				hasPK = true
-				break
+		schema, relName := splitCatalogRelationName(meta.Name)
+		if meta.Options.RowSchema != nil {
+			hasPK := false
+			for _, sc := range meta.Options.RowSchema.Columns {
+				if sc.PrimaryKey {
+					hasPK = true
+					break
+				}
+			}
+			if hasPK {
+				conName := relName + "_pkey"
+				tbl.rows = append(tbl.rows, []query.Value{
+					query.Int64Value(oids.get("constraint", meta.Name+"."+conName)),
+					query.StringValue(conName),
+					query.Int64Value(oids.get("namespace", schema)),
+					query.StringValue("p"),
+					query.Int64Value(oids.get("table", meta.Name)),
+					query.Int64Value(oids.get("pkey", meta.Name)),
+				})
 			}
 		}
-		if !hasPK {
-			continue
+		for _, idx := range meta.Indexes {
+			if !idx.Constraint || !idx.Unique {
+				continue
+			}
+			tbl.rows = append(tbl.rows, []query.Value{
+				query.Int64Value(oids.get("constraint", meta.Name+"."+idx.Name)),
+				query.StringValue(idx.Name),
+				query.Int64Value(oids.get("namespace", schema)),
+				query.StringValue("u"),
+				query.Int64Value(oids.get("table", meta.Name)),
+				query.Int64Value(oids.get("index", meta.Name+"."+idx.Name)),
+			})
 		}
-		schema, relName := splitCatalogRelationName(meta.Name)
-		conName := relName + "_pkey"
-		tbl.rows = append(tbl.rows, []query.Value{
-			query.Int64Value(oids.get("constraint", meta.Name+"."+conName)),
-			query.StringValue(conName),
-			query.Int64Value(oids.get("namespace", schema)),
-			query.StringValue("p"),
-			query.Int64Value(oids.get("table", meta.Name)),
-			query.Int64Value(oids.get("pkey", meta.Name)),
-		})
 	}
 	return tbl, nil
 }

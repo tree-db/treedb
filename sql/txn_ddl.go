@@ -21,6 +21,7 @@ type txDDLOpKind uint8
 const (
 	txDDLOpCreateIndex txDDLOpKind = iota + 1
 	txDDLOpDropIndex
+	txDDLOpDropConstraint
 	txDDLOpCreateView
 	txDDLOpDropView
 )
@@ -30,6 +31,7 @@ type txDDLOp struct {
 	table     string
 	createIdx *CreateIndexStmt
 	dropIdx   *DropIndexStmt
+	dropNames []string
 }
 
 func cloneStringBoolMap(src map[string]bool) map[string]bool {
@@ -1147,6 +1149,18 @@ func (c *sqlConn) execAlterTableInTx(ctx context.Context, stmt *AlterTableStmt) 
 	}
 	if meta.Options.RowSchema == nil {
 		if engine == collections.EngineDocument {
+			if col := openCollectionOptionalInTx(c.connector.mgr, c.activeTx, stmt.Table); col != nil {
+				policy := col.RLSPolicy()
+				if policy.Enabled {
+					p, ok := collections.PrincipalFromContext(ctx)
+					if !ok {
+						return nil, collections.ErrRLSMissingPrincipal
+					}
+					if !p.AllowBypass {
+						return nil, fmt.Errorf("%w: ALTER TABLE on RLS-enabled table %q requires an AllowBypass principal", collections.ErrRLSDenied, stmt.Table)
+					}
+				}
+			}
 			for _, act := range stmt.Actions {
 				if act.Kind != AlterActionDropConstraint {
 					return nil, fmt.Errorf("%w: ALTER TABLE DROP/ALTER COLUMN requires a strict row schema (ENGINE = row or hybrid)", ErrUnsupportedSQL)
@@ -1161,7 +1175,13 @@ func (c *sqlConn) execAlterTableInTx(ctx context.Context, stmt *AlterTableStmt) 
 					return nil, fmt.Errorf("treedb/sql: constraint %q of table %q does not exist", act.ConstraintName, stmt.Table)
 				}
 			}
-			if len(dropIdx) == 0 {
+			var dropNames []string
+			for _, ix := range meta.Indexes {
+				if ix.Constraint && dropIdx[ix.Name] {
+					dropNames = append(dropNames, ix.Name)
+				}
+			}
+			if len(dropNames) == 0 {
 				return driver.RowsAffected(0), nil
 			}
 			newMeta := meta
@@ -1171,9 +1191,14 @@ func (c *sqlConn) execAlterTableInTx(ctx context.Context, stmt *AlterTableStmt) 
 					newMeta.Indexes = append(newMeta.Indexes, ix)
 				}
 			}
-			if err := c.activeTx.StageAlterMeta(stmt.Table, newMeta); err != nil {
+			if err := c.activeTx.StageIndexMeta(stmt.Table, newMeta); err != nil {
 				return nil, err
 			}
+			c.txDDLOps = append(c.txDDLOps, txDDLOp{
+				kind:      txDDLOpDropConstraint,
+				table:     stmt.Table,
+				dropNames: dropNames,
+			})
 			return driver.RowsAffected(0), nil
 		}
 		return nil, fmt.Errorf("%w: ALTER TABLE DROP/ALTER COLUMN requires a strict row schema (ENGINE = row or hybrid)", ErrUnsupportedSQL)
@@ -1899,7 +1924,7 @@ func (c *sqlConn) commitActiveTxWithDDL(
 	}
 	hasPendingCreateIndex := false
 	for _, op := range ddlOps {
-		if op.kind == txDDLOpCreateIndex || op.kind == txDDLOpDropIndex {
+		if op.kind == txDDLOpCreateIndex || op.kind == txDDLOpDropIndex || op.kind == txDDLOpDropConstraint {
 			stagedOverlaySet[op.table] = true
 		}
 		if op.kind == txDDLOpCreateIndex && op.createIdx != nil && op.createIdx.Name != "" {
@@ -2465,6 +2490,10 @@ func (c *sqlConn) commitActiveTxWithDDL(
 			if err := execDropIndexWithBarrier(ctx, mgr, op.dropIdx, false); err != nil {
 				return err
 			}
+		case txDDLOpDropConstraint:
+			if err := execDropConstraintIndexes(ctx, mgr, op.table, op.dropNames); err != nil {
+				return err
+			}
 		}
 	}
 
@@ -2534,6 +2563,46 @@ func cloneCompressionProfiles(src map[string]collections.CompressionBalanceProfi
 // temporary collection, moves the live table to a backup name, and renames the
 // temporary collection into place. Returns the backup collection name so the
 // caller can restore it on undo or drop it on final commit.
+func execDropConstraintIndexes(ctx context.Context, mgr *collections.CollectionManager, table string, names []string) error {
+	if len(names) == 0 {
+		return nil
+	}
+	unlock, err := acquireTableWriteLock(ctx, mgr, table)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	col, err := mgr.OpenCollection(table)
+	if err != nil {
+		return err
+	}
+	policy := col.RLSPolicy()
+	if policy.Enabled {
+		p, ok := collections.PrincipalFromContext(ctx)
+		if !ok {
+			return collections.ErrRLSMissingPrincipal
+		}
+		if !p.AllowBypass {
+			return fmt.Errorf("%w: ALTER TABLE on RLS-enabled table %q requires an AllowBypass principal", collections.ErrRLSDenied, table)
+		}
+	}
+	meta := col.Meta()
+	for _, name := range names {
+		found := false
+		for _, idx := range meta.Indexes {
+			if idx.Name == name && idx.Constraint {
+				found = true
+				break
+			}
+		}
+		if !found {
+			return fmt.Errorf("%w: constraint %q of table %q does not exist", collections.ErrIndexNotFound, name, table)
+		}
+	}
+	_, err = col.DropIndexes(names)
+	return err
+}
+
 func stageAndSwapTxTable(
 	ctx context.Context,
 	mgr *collections.CollectionManager,

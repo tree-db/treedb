@@ -697,21 +697,26 @@ func TestSweepStaleSnapshotStageDirs_SymlinkStageAndFIFONonceAndBoundRetry(t *te
 		t.Fatalf("replacement dir content disturbed by clearDirContentsBound: got=(%q, %v)", got, readErr)
 	}
 
-	// (d) StageSnapshotDir with an explicit StagingRoot fails closed when
-	// os.TempDir() cannot be stated, rather than creating an unsweepable stage.
+	// (d) StageSnapshotDir with an explicit StagingRoot treats a nonexistent
+	// os.TempDir() as non-matching, while still failing closed on non-ENOENT
+	// stat errors (such as ENOTDIR when TMPDIR traverses a regular file).
 	dbDir := filepath.Join(base, "db")
 	d := openStagingTestDB(t, dbDir)
 	defer func() { _ = d.Close() }()
-	missingTmp := filepath.Join(base, "does-not-exist-tmp")
-	t.Setenv("TMPDIR", missingTmp)
-	t.Setenv("TMP", missingTmp)
-	t.Setenv("TEMP", missingTmp)
+	notDirFile := filepath.Join(base, "tmp-not-a-dir")
+	if err := os.WriteFile(notDirFile, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	badTmp := filepath.Join(notDirFile, "child")
+	t.Setenv("TMPDIR", badTmp)
+	t.Setenv("TMP", badTmp)
+	t.Setenv("TEMP", badTmp)
 	if dir, cleanup, err := StageSnapshotDir(context.Background(), dbDir, StageDirOptions{
 		StagingRoot: stagingRoot,
 		Checkpoint:  func(context.Context) error { return d.Checkpoint() },
 	}); err == nil {
 		cleanup()
-		t.Fatalf("expected error when os.TempDir() is unavailable with explicit StagingRoot, got dir=%q", dir)
+		t.Fatalf("expected error when os.TempDir() fails stat with ENOTDIR, got dir=%q", dir)
 	}
 }
 
@@ -1749,5 +1754,266 @@ func TestSweepStaleSnapshotStageDirs_PreservesReapWrapperWhileOwnerLockBusyOrUnr
 		if _, statErr := os.Stat(gone); !os.IsNotExist(statErr) {
 			t.Fatalf("expected %q removed after retry sweep, stat err=%v", gone, statErr)
 		}
+	}
+}
+
+func TestRestoreStageDirNonceFD_IncompleteWriteRemovesPartialFile(t *testing.T) {
+	dir := t.TempDir()
+	dirFD, err := openDirNoFollow(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unix.Close(dirFD)
+
+	origWriter := writeStageDirNonceFile
+	writeErr := errors.New("short nonce write")
+	writeStageDirNonceFile = func(f *os.File, body string) error {
+		_, _ = f.WriteString(body[:4])
+		return writeErr
+	}
+	t.Cleanup(func() { writeStageDirNonceFile = origWriter })
+
+	if err := restoreStageDirNonceFD(dirFD, "0123456789abcdef0123456789abcdef"); !errors.Is(err, writeErr) {
+		t.Fatalf("expected writeErr, got %v", err)
+	}
+	if _, statErr := os.Lstat(filepath.Join(dir, stageNonceFileName)); !os.IsNotExist(statErr) {
+		t.Fatalf("expected partial nonce file removed after incomplete write, stat err=%v", statErr)
+	}
+}
+
+func TestStageSnapshot_CleanupRetryPreservesReplacedQuarantineWrapper(t *testing.T) {
+	base := t.TempDir()
+	dbDir := filepath.Join(base, "db")
+	d := openStagingTestDB(t, dbDir)
+	defer func() { _ = d.Close() }()
+
+	stagingRoot := filepath.Join(base, "stage-root")
+	if err := os.MkdirAll(stagingRoot, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	staged, cleanup, err := StageSnapshotDir(context.Background(), dbDir, StageDirOptions{
+		StagingRoot: stagingRoot,
+		Checkpoint:  func(context.Context) error { return d.Checkpoint() },
+	})
+	if err != nil {
+		t.Fatalf("StageSnapshotDir: %v", err)
+	}
+	lockPath := stageOwnerLockPath(filepath.Dir(staged))
+
+	origRmLock := removeStageOwnerLockFunc
+	lockFailErr := errors.New("lock unlink transient")
+	failOnce := true
+	removeStageOwnerLockFunc = func(p string, info os.FileInfo) error {
+		if failOnce && p == lockPath {
+			failOnce = false
+			return lockFailErr
+		}
+		return origRmLock(p, info)
+	}
+	t.Cleanup(func() { removeStageOwnerLockFunc = origRmLock })
+
+	// Call 1 removes stage dir, fails to unlink .lock, retains reap wrapper + .owner.
+	cleanup()
+	var reapDir string
+	entries, err := os.ReadDir(stagingRoot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, entry := range entries {
+		if strings.HasPrefix(entry.Name(), stageReapDirPrefix) && !strings.HasSuffix(entry.Name(), stageReapOwnerSuffix) {
+			reapDir = filepath.Join(stagingRoot, entry.Name())
+		}
+	}
+	if reapDir == "" {
+		t.Fatal("expected quarantine wrapper retained after lock unlink failure")
+	}
+
+	// Replace the retained quarantine wrapper with an unrelated empty dir.
+	origWrapperMoved := reapDir + ".moved"
+	if err := os.Rename(reapDir, origWrapperMoved); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(origWrapperMoved) })
+	if err := os.Mkdir(reapDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	replInfo, err := os.Lstat(reapDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Call 2 MUST preserve the replacement wrapper, its .owner file, and the owner lock.
+	cleanup()
+	afterInfo, statErr := os.Lstat(reapDir)
+	if statErr != nil || !os.SameFile(replInfo, afterInfo) {
+		t.Fatalf("expected replacement quarantine wrapper preserved, statErr=%v same=%t", statErr, statErr == nil && os.SameFile(replInfo, afterInfo))
+	}
+	if _, statErr := os.Stat(stageReapOwnerPath(reapDir)); statErr != nil {
+		t.Fatalf("expected .owner preserved when wrapper changed, statErr=%v", statErr)
+	}
+	if _, statErr := os.Stat(lockPath); statErr != nil {
+		t.Fatalf("expected owner lock preserved when wrapper changed, statErr=%v", statErr)
+	}
+}
+
+func TestStageSnapshot_FailedLocklessStagingReturnsRetryableCleanup(t *testing.T) {
+	base := t.TempDir()
+	dbDir := filepath.Join(base, "db")
+	d := openStagingTestDB(t, dbDir)
+	defer func() { _ = d.Close() }()
+
+	tmpRoot := filepath.Join(base, "lockless-tmp")
+	if err := os.MkdirAll(tmpRoot, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("TMPDIR", tmpRoot)
+	t.Setenv("TMP", tmpRoot)
+	t.Setenv("TEMP", tmpRoot)
+
+	origRemove := removeStageDirAtFunc
+	transientErr := errors.New("transient lockless rmdir failure")
+	failOnce := true
+	removeStageDirAtFunc = func(parentFD int, base string) error {
+		if failOnce {
+			failOnce = false
+			return transientErr
+		}
+		return origRemove(parentFD, base)
+	}
+	t.Cleanup(func() { removeStageDirAtFunc = origRemove })
+
+	var cleanupErrs []error
+	verifyErr := errors.New("verify boom")
+	dir, retryCleanup, err := StageSnapshotDir(context.Background(), dbDir, StageDirOptions{
+		Checkpoint:     func(context.Context) error { return d.Checkpoint() },
+		VerifySnapshot: func(context.Context, string) error { return verifyErr },
+		OnCleanupError: func(e error) { cleanupErrs = append(cleanupErrs, e) },
+	})
+	if dir != "" || !errors.Is(err, verifyErr) {
+		if retryCleanup != nil {
+			retryCleanup()
+		}
+		t.Fatalf("expected (\"\", retryCleanup, verifyErr), got (%q, %v)", dir, err)
+	}
+	if retryCleanup == nil {
+		t.Fatal("expected non-nil retryable cleanup on failed lockless staging")
+	}
+	if len(cleanupErrs) != 1 || !errors.Is(cleanupErrs[0], transientErr) {
+		retryCleanup()
+		t.Fatalf("expected 1 transientErr, got %v", cleanupErrs)
+	}
+	// Calling retryCleanup removes the remaining quarantined stage directory.
+	retryCleanup()
+	entries, readErr := os.ReadDir(tmpRoot)
+	if readErr != nil {
+		t.Fatal(readErr)
+	}
+	for _, entry := range entries {
+		if strings.HasPrefix(entry.Name(), snapshotStageDirPrefix) || strings.HasPrefix(entry.Name(), stageReapDirPrefix) {
+			t.Fatalf("expected %q removed after retryable cleanup", entry.Name())
+		}
+	}
+}
+
+func TestStageSnapshot_ExplicitRootWorksWhenTMPDIRMissing(t *testing.T) {
+	base := t.TempDir()
+	dbDir := filepath.Join(base, "db")
+	d := openStagingTestDB(t, dbDir)
+	defer func() { _ = d.Close() }()
+
+	stagingRoot := filepath.Join(base, "explicit-stage-root")
+	if err := os.MkdirAll(stagingRoot, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	missingTmp := filepath.Join(base, "does-not-exist-tmp")
+	t.Setenv("TMPDIR", missingTmp)
+	t.Setenv("TMP", missingTmp)
+	t.Setenv("TEMP", missingTmp)
+
+	staged, cleanup, err := StageSnapshotDir(context.Background(), dbDir, StageDirOptions{
+		StagingRoot: stagingRoot,
+		Checkpoint:  func(context.Context) error { return d.Checkpoint() },
+	})
+	if err != nil {
+		t.Fatalf("StageSnapshotDir with explicit root and missing TMPDIR: %v", err)
+	}
+	defer cleanup()
+	if !strings.HasPrefix(staged, stagingRoot+string(filepath.Separator)) {
+		t.Fatalf("expected staged path under %q, got %q", stagingRoot, staged)
+	}
+	if _, err := SweepStaleSnapshotStageDirs(stagingRoot); err != nil {
+		t.Fatalf("SweepStaleSnapshotStageDirs with explicit root and missing TMPDIR: %v", err)
+	}
+}
+
+func TestStageSnapshot_VerifySnapshotPanicCleansUpAndReleasesLock(t *testing.T) {
+	base := t.TempDir()
+	dbDir := filepath.Join(base, "db")
+	d := openStagingTestDB(t, dbDir)
+	defer func() { _ = d.Close() }()
+
+	stagingRoot := filepath.Join(base, "stage-root")
+	if err := os.MkdirAll(stagingRoot, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	const panicVal = "verify panic boom"
+	var recovered any
+	func() {
+		defer func() { recovered = recover() }()
+		_, _, _ = StageSnapshotDir(context.Background(), dbDir, StageDirOptions{
+			StagingRoot: stagingRoot,
+			Checkpoint:  func(context.Context) error { return d.Checkpoint() },
+			VerifySnapshot: func(context.Context, string) error {
+				panic(panicVal)
+			},
+		})
+	}()
+	if recovered != panicVal {
+		t.Fatalf("expected panic %q propagated, got %v", panicVal, recovered)
+	}
+	entries, err := os.ReadDir(stagingRoot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, entry := range entries {
+		if strings.HasPrefix(entry.Name(), snapshotStageDirPrefix) || strings.HasPrefix(entry.Name(), stageReapDirPrefix) {
+			t.Fatalf("expected stage %q cleaned up after VerifySnapshot panic", entry.Name())
+		}
+	}
+}
+
+func TestStageSnapshot_OnCleanupErrorPanicReleasesOwnerLockForSweep(t *testing.T) {
+	base := t.TempDir()
+	dbDir := filepath.Join(base, "db")
+	d := openStagingTestDB(t, dbDir)
+	defer func() { _ = d.Close() }()
+
+	stagingRoot := filepath.Join(base, "stage-root")
+	if err := os.MkdirAll(stagingRoot, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	origRemove := removeStageDirAtFunc
+	removeStageDirAtFunc = func(int, string) error { return errors.New("transient rmdir error") }
+	t.Cleanup(func() { removeStageDirAtFunc = origRemove })
+
+	const cleanupPanic = "on-cleanup-error panic"
+	var recovered any
+	func() {
+		defer func() { recovered = recover() }()
+		_, _, _ = StageSnapshotDir(context.Background(), dbDir, StageDirOptions{
+			StagingRoot:    stagingRoot,
+			Checkpoint:     func(context.Context) error { return d.Checkpoint() },
+			VerifySnapshot: func(context.Context, string) error { return errors.New("verify failed") },
+			OnCleanupError: func(error) { panic(cleanupPanic) },
+		})
+	}()
+	if recovered != cleanupPanic {
+		t.Fatalf("expected panic %q propagated, got %v", cleanupPanic, recovered)
+	}
+	// Restore rmdir and prove the owner lock FD was released despite the panic.
+	removeStageDirAtFunc = origRemove
+	removed, sweepErr := SweepStaleSnapshotStageDirs(stagingRoot)
+	if sweepErr != nil || removed != 1 {
+		t.Fatalf("expected sweeper to reclaim stage after OnCleanupError panic (1, nil), got (%d, %v)", removed, sweepErr)
 	}
 }

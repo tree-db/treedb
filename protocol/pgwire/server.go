@@ -1527,7 +1527,12 @@ func (c *connHandler) execSimpleStatement(ctx context.Context, stmt string) (sql
 				}
 				tplBuf = c.simpleAutoTplBuf[:0]
 			}
-			parsed, autoParams, parseErr = c.srv.connector.ParseEphemeralAutoParam(execSQL, tplBuf, c.simpleAutoParams[:0])
+			var parseLease tdbsql.EphemeralParseLease
+			parsed, autoParams, parseLease, parseErr = c.srv.connector.ParseEphemeralAutoParamWithArena(execSQL, tplBuf, c.simpleAutoParams[:0])
+			if parseLease.Active() {
+				lease := parseLease
+				defer lease.Release()
+			}
 		} else {
 			parsed, parseErr = tdbsql.Parse(execSQL)
 		}

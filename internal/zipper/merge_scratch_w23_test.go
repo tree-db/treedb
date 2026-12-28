@@ -112,8 +112,8 @@ func TestMergeScratch_InternalKeyHighWaterSizing(t *testing.T) {
 	if got := internalKeyScratchHighWaterCap(mergeSplitKeyArenaInitCap + 1); got != mergeSplitKeyArenaInitCap*2 {
 		t.Fatalf("highWater(init+1) = %d, want %d", got, mergeSplitKeyArenaInitCap*2)
 	}
-	if got := internalKeyScratchHighWaterCap(mergeInternalKeyScratchPoolMaxCap + 4096); got != mergeInternalKeyScratchPoolMaxCap {
-		t.Fatalf("highWater(>max) = %d, want %d", got, mergeInternalKeyScratchPoolMaxCap)
+	if got := internalKeyScratchHighWaterCap(mergeInternalKeyScratchChunkMaxCap + 4096); got != mergeInternalKeyScratchChunkMaxCap {
+		t.Fatalf("highWater(>chunkMax) = %d, want %d", got, mergeInternalKeyScratchChunkMaxCap)
 	}
 }
 

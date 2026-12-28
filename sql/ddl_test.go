@@ -1730,6 +1730,54 @@ func TestSQLDDLDocumentConstraintsPersistAcrossReopen(t *testing.T) {
 			if trDC.Columns[3].Name != "amount" || !trDC.Columns[3].NotNull || trDC.Columns[3].DefaultExpr != "1" {
 				t.Fatalf("unexpected transfers.amount constraint: %+v", trDC.Columns[3])
 			}
+
+			// Document table PRIMARY KEY must reserve <table>_pkey in constraint name checks.
+			db2 := tdbsql.OpenDB(mgr2)
+			defer func() { _ = db2.Close() }()
+			if _, err := db2.Exec(`CREATE TABLE doc_u_rt (id BIGSERIAL PRIMARY KEY, email TEXT NOT NULL UNIQUE, amount BIGINT NOT NULL DEFAULT 1) ENGINE = document` + tc.withOpt); err != nil {
+				t.Fatalf("CREATE TABLE doc_u_rt: %v", err)
+			}
+			if _, err := db2.Exec(`CREATE TABLE doc_pk_collide (x TEXT, CONSTRAINT doc_u_rt_pkey UNIQUE (x)) ENGINE = document` + tc.withOpt); err == nil || !strings.Contains(err.Error(), "doc_u_rt_pkey") {
+				t.Fatalf("expected doc_u_rt_pkey collision error, got %v", err)
+			}
+
+			// SHOW CREATE TABLE emits faithful replayable DDL including DocumentConstraints,
+			// UNIQUE constraints, and non-default document_format.
+			var showTbl, showDDL string
+			if err := db2.QueryRow(`SHOW CREATE TABLE doc_u_rt`).Scan(&showTbl, &showDDL); err != nil {
+				t.Fatalf("SHOW CREATE TABLE doc_u_rt: %v", err)
+			}
+			if tc.docFmt == collections.DocumentFormatJSON && !strings.Contains(showDDL, `document_format = 'json'`) {
+				t.Fatalf("SHOW CREATE TABLE missing json document_format: %s", showDDL)
+			}
+			if tc.docFmt == collections.DocumentFormatBSON && !strings.Contains(showDDL, `document_format = 'bson'`) {
+				t.Fatalf("SHOW CREATE TABLE missing bson document_format: %s", showDDL)
+			}
+			if tc.docFmt == collections.DocumentFormatTemplateV1 && strings.Contains(showDDL, `document_format =`) {
+				t.Fatalf("SHOW CREATE TABLE should omit default template-v1 document_format: %s", showDDL)
+			}
+			if !strings.Contains(showDDL, `id BIGSERIAL PRIMARY KEY`) || !strings.Contains(showDDL, `email TEXT NOT NULL`) || !strings.Contains(showDDL, `amount BIGINT NOT NULL DEFAULT 1`) || !strings.Contains(showDDL, `CONSTRAINT doc_u_rt_email_key UNIQUE (email)`) {
+				t.Fatalf("SHOW CREATE TABLE doc_u_rt unexpected DDL: %s", showDDL)
+			}
+			rtDDL := strings.Replace(showDDL, "doc_u_rt", "doc_u_rt2", 1)
+			rtDDL = strings.Replace(rtDDL, "doc_u_rt_email_key", "doc_u_rt2_email_key", 1)
+			if _, err := db2.Exec(rtDDL); err != nil {
+				t.Fatalf("replay SHOW CREATE TABLE DDL %q: %v", rtDDL, err)
+			}
+			rtCol, err := mgr2.OpenCollection("doc_u_rt2")
+			if err != nil {
+				t.Fatalf("OpenCollection doc_u_rt2: %v", err)
+			}
+			if got := rtCol.StorageLayoutSummary().DocumentFormat; got != tc.docFmt {
+				t.Fatalf("replayed doc_u_rt2 document_format = %q, want %q", got, tc.docFmt)
+			}
+			rtDC := rtCol.Meta().Options.DocumentConstraints
+			if rtDC == nil || !rtDC.OrderedPrimaryKeyIDs || len(rtDC.Columns) != 3 {
+				t.Fatalf("unexpected replayed doc_u_rt2 DocumentConstraints: %+v", rtDC)
+			}
+			if len(rtCol.Meta().Indexes) != 1 || !rtCol.Meta().Indexes[0].Unique || !rtCol.Meta().Indexes[0].Constraint {
+				t.Fatalf("unexpected replayed doc_u_rt2 UNIQUE indexes: %+v", rtCol.Meta().Indexes)
+			}
 		})
 	}
 }

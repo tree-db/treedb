@@ -593,14 +593,28 @@ func TestSQLDocumentTableRejectsNotNullConstraint(t *testing.T) {
 			}
 
 			// Non-empty table must reject ALTER TABLE ADD COLUMN ... NOT NULL (autocommit and tx).
-			if tc.docFmt != collections.DocumentFormatTemplateV1 {
-				if _, err := db2.Exec(`INSERT INTO doc_nn (a, b, req, tx_req) VALUES (1, 'ok', 'r', 7)`); err != nil {
-					t.Fatalf("INSERT doc_nn: %v", err)
-				}
-			} else {
-				if _, err := db2.Exec(`INSERT INTO doc_nn (a, b, req) VALUES (1, 'ok', 'r')`); err != nil {
-					t.Fatalf("INSERT doc_nn: %v", err)
-				}
+			// Seed via raw col.Insert because D1's temporary 0A000 SQL write guard remains active until D4.
+			var seedRaw []byte
+			switch tc.docFmt {
+			case collections.DocumentFormatTemplateV1:
+				fields := []string{"a", "b", "req"}
+				vals := []any{int64(1), "ok", "r"}
+				seedRaw, err = collections.EncodeTemplateV1Document(fields, vals)
+			case collections.DocumentFormatJSON:
+				seedRaw = []byte(`{"a":1,"b":"ok","req":"r"}`)
+			case collections.DocumentFormatBSON:
+				seedRaw, err = bson.Marshal(bson.D{
+					{Key: "_id", Value: "seed1"},
+					{Key: "a", Value: int64(1)},
+					{Key: "b", Value: "ok"},
+					{Key: "req", Value: "r"},
+				})
+			}
+			if err != nil {
+				t.Fatalf("encode seed doc (%s): %v", tc.docFmt, err)
+			}
+			if _, err := col.Insert([]byte("seed1"), seedRaw); err != nil {
+				t.Fatalf("col.Insert seed doc (%s): %v", tc.docFmt, err)
 			}
 			if _, err := db2.Exec(`ALTER TABLE doc_nn ADD COLUMN late_nn INT NOT NULL`); err == nil || !strings.Contains(err.Error(), "non-empty") {
 				t.Fatalf("expected non-empty NOT NULL rejection (autocommit), got %v", err)

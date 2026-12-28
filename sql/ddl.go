@@ -1699,7 +1699,14 @@ func buildCreateTableMetaWithProfile(
 			if hasColumnFilter {
 				return fmt.Errorf("treedb/sql: CREATE TABLE option \"columns\" is not supported for ENGINE = document")
 			}
-			if len(stmt.Columns) > 0 {
+			hasDocConstraint := hasPrimaryKey
+			for _, col := range stmt.Columns {
+				if !col.Nullable || col.AutoIncrement || col.DefaultExpr != "" {
+					hasDocConstraint = true
+					break
+				}
+			}
+			if hasDocConstraint && len(stmt.Columns) > 0 {
 				cols := make([]collections.DocumentColumnConstraint, len(stmt.Columns))
 				for i, col := range stmt.Columns {
 					cols[i] = collections.DocumentColumnConstraint{
@@ -6359,18 +6366,6 @@ func defaultUserTypeSchemaFromMeta(meta collections.CollectionMeta) *collections
 		cols[i] = c.ToRowColumnDef()
 	}
 	return &collections.RowSchema{Columns: cols}
-}
-
-func documentConstraintsHasColumn(dc *collections.DocumentConstraints, colName string) bool {
-	if dc == nil {
-		return false
-	}
-	for _, col := range dc.Columns {
-		if col.Name == colName {
-			return true
-		}
-	}
-	return false
 }
 
 func appendDocumentConstraintForAlter(

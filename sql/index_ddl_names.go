@@ -229,6 +229,13 @@ func addMetaConstraintRelationNames(set map[string]struct{}, meta collections.Co
 				break
 			}
 		}
+	} else if meta.Options.DocumentConstraints != nil {
+		for _, col := range meta.Options.DocumentConstraints.Columns {
+			if col.PrimaryKey {
+				set[bareTableQualifier(meta.Name)+"_pkey"] = struct{}{}
+				break
+			}
+		}
 	}
 }
 

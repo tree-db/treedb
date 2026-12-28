@@ -14,7 +14,7 @@ import (
 	"io"
 	"math"
 	"math/bits"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -1974,6 +1974,48 @@ func extractPointIDPredicateForSchema(
 	return append([]byte(nil), v.Bytes...), true, nil
 }
 
+const (
+	pointIDSetScratchMaxIDs       = 8192
+	pointIDSetScratchMaxPKSlabCap = pointIDSetScratchMaxIDs * 16 // 128 KiB
+)
+
+type pointIDSetScratch struct {
+	ids    [][]byte
+	pkSlab []byte
+}
+
+var pointIDSetScratchPool = sync.Pool{
+	New: func() any {
+		return &pointIDSetScratch{}
+	},
+}
+
+func acquirePointIDSetScratch() *pointIDSetScratch {
+	return pointIDSetScratchPool.Get().(*pointIDSetScratch)
+}
+
+func releasePointIDSetScratch(scratch *pointIDSetScratch) {
+	if scratch == nil {
+		return
+	}
+	if cap(scratch.ids) > pointIDSetScratchMaxIDs {
+		scratch.ids = nil
+	} else if cap(scratch.ids) > 0 {
+		clear(scratch.ids[:cap(scratch.ids)])
+		scratch.ids = scratch.ids[:0]
+	} else {
+		scratch.ids = nil
+	}
+	if cap(scratch.pkSlab) > pointIDSetScratchMaxPKSlabCap {
+		scratch.pkSlab = nil
+	} else if cap(scratch.pkSlab) > 0 {
+		scratch.pkSlab = scratch.pkSlab[:0]
+	} else {
+		scratch.pkSlab = nil
+	}
+	pointIDSetScratchPool.Put(scratch)
+}
+
 // extractPointIDSetPredicateForSchema recognizes non-negated WHERE _id IN (...)
 // or WHERE <pk_col> IN (...) predicates whose list contains only literal or
 // non-vector parameter expressions. SQL NULL elements and empty non-UUID _id
@@ -1986,6 +2028,22 @@ func extractPointIDSetPredicateForSchema(
 	schema *collections.RowSchema,
 	tableName string,
 	tableAlias string,
+) (ids [][]byte, ok bool, err error) {
+	return extractPointIDSetPredicateForSchemaWithScratch(where, params, schema, tableName, tableAlias, nil)
+}
+
+// extractPointIDSetPredicateForSchemaWithScratch is the pooled-scratch variant
+// of extractPointIDSetPredicateForSchema. When scratch is non-nil and
+// len(in.List) <= pointIDSetScratchMaxIDs, it reuses scratch.ids and
+// scratch.pkSlab; callers must keep scratch alive until the returned ids are no
+// longer read, then release it via releasePointIDSetScratch.
+func extractPointIDSetPredicateForSchemaWithScratch(
+	where Expr,
+	params []ParamValue,
+	schema *collections.RowSchema,
+	tableName string,
+	tableAlias string,
+	scratch *pointIDSetScratch,
 ) (ids [][]byte, ok bool, err error) {
 	in, ok := where.(*InExpr)
 	if !ok || in.Negated || len(in.List) == 0 {
@@ -2010,7 +2068,14 @@ func extractPointIDSetPredicateForSchema(
 			uuidIDCol = true
 		}
 	}
-	ids = make([][]byte, 0, len(in.List))
+	if scratch != nil && len(in.List) <= pointIDSetScratchMaxIDs {
+		if cap(scratch.ids) < len(in.List) {
+			scratch.ids = make([][]byte, 0, len(in.List))
+		}
+		ids = scratch.ids[:0]
+	} else {
+		ids = make([][]byte, 0, len(in.List))
+	}
 	fixedHexPK := isPK && (pkCol.Type == collections.RowColInt64 || pkCol.Type == collections.RowColUint64 || pkCol.Type == collections.RowColFloat64)
 	var (
 		pkSlab    []byte
@@ -2037,12 +2102,21 @@ func extractPointIDSetPredicateForSchema(
 		if isPK {
 			if fixedHexPK {
 				if pkSlabPos+16 > len(pkSlab) {
-					rem := len(in.List) - idx
-					if rem > pointIDSetFixedPKMaxChunk {
-						rem = pointIDSetFixedPKMaxChunk
+					if scratch != nil && len(in.List) <= pointIDSetScratchMaxIDs {
+						need := (len(in.List) - idx) * 16
+						if cap(scratch.pkSlab) < need {
+							scratch.pkSlab = make([]byte, need)
+						}
+						pkSlab = scratch.pkSlab[:need]
+						pkSlabPos = 0
+					} else {
+						rem := len(in.List) - idx
+						if rem > pointIDSetFixedPKMaxChunk {
+							rem = pointIDSetFixedPKMaxChunk
+						}
+						pkSlab = make([]byte, rem*16)
+						pkSlabPos = 0
 					}
-					pkSlab = make([]byte, rem*16)
-					pkSlabPos = 0
 				}
 				dst := pkSlab[pkSlabPos : pkSlabPos+16 : pkSlabPos+16]
 				encoded, ok := encodePKQueryValueForSeekInto(pkCol, v, (*[16]byte)(dst))
@@ -2080,9 +2154,7 @@ func extractPointIDSetPredicateForSchema(
 		ids = append(ids, append([]byte(nil), v.Bytes...))
 	}
 	if len(ids) > 1 {
-		sort.Slice(ids, func(i, j int) bool {
-			return bytes.Compare(ids[i], ids[j]) < 0
-		})
+		slices.SortFunc(ids, bytes.Compare)
 		out := ids[:1]
 		for _, id := range ids[1:] {
 			if !bytes.Equal(id, out[len(out)-1]) {

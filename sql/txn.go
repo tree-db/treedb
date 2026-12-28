@@ -5607,6 +5607,8 @@ func execUpdateInTx(
 			var (
 				idsBuf  [16][]byte
 				docsBuf [16][]byte
+				idsPtr  *[][]byte
+				docsPtr *[][]byte
 				ids     [][]byte
 				docs    [][]byte
 			)
@@ -5614,8 +5616,8 @@ func execUpdateInTx(
 				ids = idsBuf[:0]
 				docs = docsBuf[:0]
 			} else {
-				ids = make([][]byte, 0, len(pending))
-				docs = make([][]byte, 0, len(pending))
+				idsPtr, ids = acquireUpdateReplaceBatchSlice(len(pending))
+				docsPtr, docs = acquireUpdateReplaceBatchSlice(len(pending))
 			}
 			for i := range pending {
 				if pending[i].changed {
@@ -5624,8 +5626,12 @@ func execUpdateInTx(
 				}
 			}
 			if len(ids) > 0 {
-				if _, err := tx.ReplaceBatch(stmt.Table, ids, docs); err != nil {
-					return err
+				_, replaceErr := tx.ReplaceBatch(stmt.Table, ids, docs)
+				releaseUpdateReplaceBatchSlice(idsPtr, ids)
+				releaseUpdateReplaceBatchSlice(docsPtr, docs)
+				idsPtr, docsPtr = nil, nil
+				if replaceErr != nil {
+					return replaceErr
 				}
 				if format == collections.DocumentFormatTemplateV1 {
 					for i := range pending {
@@ -5643,6 +5649,9 @@ func execUpdateInTx(
 						}
 					}
 				}
+			} else {
+				releaseUpdateReplaceBatchSlice(idsPtr, ids)
+				releaseUpdateReplaceBatchSlice(docsPtr, docs)
 			}
 			affected += int64(len(pending))
 		} else {
@@ -8428,6 +8437,47 @@ type selectStagedRow struct {
 
 var testBeforeSelectForUpdateRCLock atomic.Pointer[func()]
 
+const updateReplaceBatchSlicePoolMaxCap = 8192
+
+var updateReplaceBatchSlicePool = sync.Pool{
+	New: func() any {
+		s := make([][]byte, 0, 64)
+		return &s
+	},
+}
+
+func acquireUpdateReplaceBatchSlice(minCap int) (*[][]byte, [][]byte) {
+	if minCap > updateReplaceBatchSlicePoolMaxCap {
+		return nil, make([][]byte, 0, minCap)
+	}
+	sp := updateReplaceBatchSlicePool.Get().(*[][]byte)
+	s := *sp
+	if cap(s) < minCap {
+		s = make([][]byte, 0, minCap)
+		*sp = s
+	} else {
+		s = s[:0]
+		*sp = s
+	}
+	return sp, s
+}
+
+func releaseUpdateReplaceBatchSlice(sp *[][]byte, s [][]byte) {
+	if sp == nil {
+		return
+	}
+	if cap(s) <= updateReplaceBatchSlicePoolMaxCap {
+		clear(s[:cap(s)])
+		*sp = s[:0]
+		updateReplaceBatchSlicePool.Put(sp)
+		return
+	}
+	if old := *sp; cap(old) > 0 {
+		clear(old[:cap(old)])
+	}
+	*sp = nil
+}
+
 const selectStagedRowPoolMaxCap = 4096
 
 var selectStagedRowPool = sync.Pool{
@@ -9301,9 +9351,13 @@ func executeSelectInTxCoreWithMeta(
 			return nil, nil, err
 		}
 		if !hasPointID {
-			pointIDs, hasPointIDs, err = extractPointIDSetPredicateForSchema(sel.Where, params, txMeta.Options.RowSchema, sel.From.Name, sel.From.Alias)
-			if err != nil {
-				return nil, nil, err
+			if in, ok := sel.Where.(*InExpr); ok && !in.Negated && len(in.List) > 0 {
+				pkSetScratch := acquirePointIDSetScratch()
+				defer releasePointIDSetScratch(pkSetScratch)
+				pointIDs, hasPointIDs, err = extractPointIDSetPredicateForSchemaWithScratch(sel.Where, params, txMeta.Options.RowSchema, sel.From.Name, sel.From.Alias, pkSetScratch)
+				if err != nil {
+					return nil, nil, err
+				}
 			}
 		}
 	}

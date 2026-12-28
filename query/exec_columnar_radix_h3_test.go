@@ -19,6 +19,19 @@ func TestRadixHashInt64Pair0DispersionAndOrderSensitivity(t *testing.T) {
 		}
 	}
 
+	// Verify no magic key constant collapses the hash across the other key.
+	const k0Magic = int64(-7046029254386353131) // uint64(0x9e3779b97f4a7c15)
+	const k1Magic = int64(-4658895280553007687) // uint64(0xbf58476d1ce4e5b9)
+	seenK0 := make(map[uint64]struct{}, 1024)
+	seenK1 := make(map[uint64]struct{}, 1024)
+	for i := int64(0); i < 1024; i++ {
+		seenK0[radixHashInt64Pair0(k0Magic, i)] = struct{}{}
+		seenK1[radixHashInt64Pair0(i, k1Magic)] = struct{}{}
+	}
+	if len(seenK0) < 1020 || len(seenK1) < 1020 {
+		t.Fatalf("magic-key singularity collapsed hashes: len(seenK0)=%d len(seenK1)=%d", len(seenK0), len(seenK1))
+	}
+
 	// Verify top 10 partition bits (1024 partitions) have near-uniform dispersion
 	// on sequential and skewed pairs.
 	const numParts = 1024

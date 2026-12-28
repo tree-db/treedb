@@ -1626,7 +1626,7 @@ func radixHashInt64(k int64, isNull bool, seed uint64) uint64 {
 // Kept compact so the Go compiler inlines it into hot Phase-1 scatter loops.
 func radixHashInt64Pair0(k0, k1 int64) uint64 {
 	hi1, lo1 := bits.Mul64(uint64(k0)^0x9e3779b97f4a7c15, uint64(k1)^0xbf58476d1ce4e5b9)
-	hi2, lo2 := bits.Mul64(hi1^lo1^uint64(k0)^0x94d049bb133111eb, uint64(k1)^0x517cc1b727220a95)
+	hi2, lo2 := bits.Mul64(hi1^lo1^uint64(k0)^bits.RotateLeft64(uint64(k1), 17), 0x94d049bb133111eb)
 	return hi2 ^ lo2
 }
 

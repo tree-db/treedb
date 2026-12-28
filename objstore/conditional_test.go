@@ -4132,15 +4132,23 @@ func TestPrimarySupportsVerifiedRange_ChainsAndNestedOpaque(t *testing.T) {
 }
 
 func TestFSBackend_GetRangeVerified_SpoolCreateFailFallsBackToMemory(t *testing.T) {
-	// PRRT_kwDOWSOVKs7Ju327: when TMPDIR is unavailable, cold-cache >1 MiB
-	// GetRangeVerified falls back cleanly to in-memory range capture during
-	// the same single hash pass.
+	// PRRT_kwDOWSOVKs7Ju327 / PRRT_kwDOWSOVKs7JvT7z: when TMPDIR is unavailable,
+	// cold-cache >1 MiB GetRangeVerified validates expectedETag before
+	// allocating the returned slice, returning ErrRemoteSnapshotStale on
+	// mismatch and exact bytes via identity-guarded ReadAt on match.
 	t.Setenv("TMPDIR", filepath.Join(t.TempDir(), "does-not-exist"))
 	root := t.TempDir()
 	data := bytes.Repeat([]byte("M"), (1<<20)+4096)
 	wantETag := `"` + testSHA256(data) + `"`
 	if err := os.WriteFile(filepath.Join(root, "big.bin"), data, 0o644); err != nil {
 		t.Fatalf("WriteFile: %v", err)
+	}
+	fsbMismatch, err := objstore.NewFSBackend(root)
+	if err != nil {
+		t.Fatalf("NewFSBackend(mismatch): %v", err)
+	}
+	if resp, err := fsbMismatch.GetRangeVerified(context.Background(), "big.bin", 0, int64(len(data)), int64(len(data)), `"wrong"`); !errors.Is(err, objstore.ErrRemoteSnapshotStale) || len(resp.Data) != 0 {
+		t.Fatalf("GetRangeVerified(no TMPDIR, mismatch) = (len=%d, err=%v), want (0, ErrRemoteSnapshotStale)", len(resp.Data), err)
 	}
 	fsb, err := objstore.NewFSBackend(root)
 	if err != nil {
@@ -4152,5 +4160,72 @@ func TestFSBackend_GetRangeVerified_SpoolCreateFailFallsBackToMemory(t *testing.
 	}
 	if resp.ETag != wantETag || !bytes.Equal(resp.Data, data) {
 		t.Fatalf("GetRangeVerified(no TMPDIR) etag=%q len=%d, want etag=%q len=%d", resp.ETag, len(resp.Data), wantETag, len(data))
+	}
+}
+
+type racingConflictVRWrapper struct {
+	inner     *objstore.MemoryBackend
+	conflict  bool
+	didInject bool
+}
+
+func (w *racingConflictVRWrapper) Put(ctx context.Context, key string, data []byte, contentType string) error {
+	return w.inner.Put(ctx, key, data, contentType)
+}
+func (w *racingConflictVRWrapper) PutIfAbsent(ctx context.Context, key string, data []byte, contentType string) (string, error) {
+	if w.conflict && !w.didInject && strings.Contains(key, "value-l255-000001.log") {
+		w.didInject = true
+		if _, err := w.inner.PutIfAbsent(ctx, key, data, contentType); err != nil {
+			return "", err
+		}
+		return "", objstore.ErrPreconditionFailed
+	}
+	return w.inner.PutIfAbsent(ctx, key, data, contentType)
+}
+func (w *racingConflictVRWrapper) PutIfMatch(ctx context.Context, key string, data []byte, contentType, expectedETag string) (string, error) {
+	return w.inner.PutIfMatch(ctx, key, data, contentType, expectedETag)
+}
+func (w *racingConflictVRWrapper) Get(ctx context.Context, key string) ([]byte, error) {
+	return w.inner.Get(ctx, key)
+}
+func (w *racingConflictVRWrapper) GetRange(ctx context.Context, key string, offset, length int64) ([]byte, error) {
+	return w.inner.GetRange(ctx, key, offset, length)
+}
+func (w *racingConflictVRWrapper) GetRangeVerified(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.inner.GetRangeVerified(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *racingConflictVRWrapper) Stat(ctx context.Context, key string) (objstore.ObjectMeta, error) {
+	return w.inner.Stat(ctx, key)
+}
+
+func TestStageIncrementalSnapshot_NonInventoryConflictRaceWithoutRoutedETag(t *testing.T) {
+	// PRRT_kwDOWSOVKs7JvT73: non-inventory staging (expected==nil, digest-only)
+	// must allow conditional-create conflict recovery via plain Get even on a
+	// forwarding VerifiedRangeBackend wrapper without Routed*ETag interfaces.
+	segData := []byte("non-inv-conflict-race-segment")
+	idxData := []byte("idx-non-inv-conflict")
+	localDir := t.TempDir()
+	vlogDir := filepath.Join(localDir, "value_vlog")
+	if err := os.MkdirAll(vlogDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(localDir, "index.db"), idxData, 0o644); err != nil {
+		t.Fatalf("WriteFile index.db: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(vlogDir, "value-l255-000001.log"), segData, 0o644); err != nil {
+		t.Fatalf("WriteFile seg: %v", err)
+	}
+	w := &racingConflictVRWrapper{
+		inner:    objstore.NewMemoryBackend(),
+		conflict: true,
+	}
+	if _, err := objstore.StageIncrementalSnapshot(context.Background(), nil, localDir, w, "pfx", nil, objstore.PublishOptions{
+		SnapshotID:  "snap-non-inv-race",
+		Concurrency: 1,
+	}); err != nil {
+		t.Fatalf("StageIncrementalSnapshot(non-inventory conflict): %v", err)
+	}
+	if !w.didInject {
+		t.Fatalf("expected simulated conditional create conflict")
 	}
 }

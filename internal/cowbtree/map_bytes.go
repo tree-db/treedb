@@ -1,5 +1,7 @@
 package cowbtree
 
+import "encoding/binary"
+
 // SetBytes sets or replaces value for a byte-slice key in a string-keyed Map
 // in a single B-tree traversal. On replacement, the existing owned string key
 // in the tree is preserved with zero key allocation (including under
@@ -43,6 +45,188 @@ func SetBytes[V any](tr *Map[string, V], key []byte, value V) (previous V, repla
 func searchStringBytes[V any](n *mapNode[string, V], key []byte) (int, bool) {
 	items := n.items
 	lo, hi := 0, len(items)
+	if lo >= hi {
+		return 0, false
+	}
+	if len(key) >= 8 {
+		skip := 0
+		if hi >= 2 {
+			first := items[0].key
+			last := items[hi-1].key
+			if len(first) >= 8 && len(last) >= 8 {
+				fp0 := stringPrefix8At(first, 0)
+				if fp0 == stringPrefix8At(last, 0) {
+					kp0 := binary.BigEndian.Uint64(key[:8])
+					if kp0 < fp0 {
+						return 0, false
+					}
+					if kp0 > fp0 {
+						return hi, false
+					}
+					skip = 8
+					for skip+8 <= len(first) && skip+8 <= len(last) {
+						fp := stringPrefix8At(first, skip)
+						if fp != stringPrefix8At(last, skip) {
+							break
+						}
+						if len(key) < skip+8 {
+							if compareStringBytes(first, key) > 0 {
+								return 0, false
+							}
+							return hi, false
+						}
+						kp := binary.BigEndian.Uint64(key[skip : skip+8])
+						if kp < fp {
+							return 0, false
+						}
+						if kp > fp {
+							return hi, false
+						}
+						skip += 8
+					}
+				}
+			}
+		}
+		rem := key[skip:]
+		if len(rem) >= 8 {
+			kp := binary.BigEndian.Uint64(rem[:8])
+			kTail := rem[8:]
+			for lo < hi {
+				mid := int(uint(lo+hi) >> 1)
+				s := items[mid].key
+				var c int
+				if len(s)-skip >= 8 {
+					sp := stringPrefix8At(s, skip)
+					if sp < kp {
+						lo = mid + 1
+						continue
+					}
+					if sp > kp {
+						hi = mid
+						continue
+					}
+					if len(s)-skip == 8 {
+						if len(kTail) == 0 {
+							return mid, true
+						}
+						lo = mid + 1
+						continue
+					}
+					if len(kTail) == 0 {
+						hi = mid
+						continue
+					}
+					c = compareStringBytes(s[skip+8:], kTail)
+				} else {
+					c = compareStringBytes(s[skip:], rem)
+				}
+				if c < 0 {
+					lo = mid + 1
+				} else if c > 0 {
+					hi = mid
+				} else {
+					return mid, true
+				}
+			}
+			return lo, false
+		}
+		if len(rem) >= 4 {
+			kp := binary.BigEndian.Uint32(rem[:4])
+			kTail := rem[4:]
+			for lo < hi {
+				mid := int(uint(lo+hi) >> 1)
+				s := items[mid].key
+				var c int
+				if len(s)-skip >= 4 {
+					sp := stringPrefix4At(s, skip)
+					if sp < kp {
+						lo = mid + 1
+						continue
+					}
+					if sp > kp {
+						hi = mid
+						continue
+					}
+					if len(s)-skip == 4 {
+						if len(kTail) == 0 {
+							return mid, true
+						}
+						lo = mid + 1
+						continue
+					}
+					if len(kTail) == 0 {
+						hi = mid
+						continue
+					}
+					c = compareStringBytes(s[skip+4:], kTail)
+				} else {
+					c = compareStringBytes(s[skip:], rem)
+				}
+				if c < 0 {
+					lo = mid + 1
+				} else if c > 0 {
+					hi = mid
+				} else {
+					return mid, true
+				}
+			}
+			return lo, false
+		}
+		for lo < hi {
+			mid := int(uint(lo+hi) >> 1)
+			c := compareStringBytes(items[mid].key[skip:], rem)
+			if c < 0 {
+				lo = mid + 1
+			} else if c > 0 {
+				hi = mid
+			} else {
+				return mid, true
+			}
+		}
+		return lo, false
+	}
+	if len(key) >= 4 {
+		kp := binary.BigEndian.Uint32(key[:4])
+		kTail := key[4:]
+		for lo < hi {
+			mid := int(uint(lo+hi) >> 1)
+			s := items[mid].key
+			var c int
+			if len(s) >= 4 {
+				sp := stringPrefix4At(s, 0)
+				if sp < kp {
+					lo = mid + 1
+					continue
+				}
+				if sp > kp {
+					hi = mid
+					continue
+				}
+				if len(s) == 4 {
+					if len(kTail) == 0 {
+						return mid, true
+					}
+					lo = mid + 1
+					continue
+				}
+				if len(kTail) == 0 {
+					hi = mid
+					continue
+				}
+				c = compareStringBytes(s[4:], kTail)
+			} else {
+				c = compareStringBytes(s, key)
+			}
+			if c < 0 {
+				lo = mid + 1
+			} else if c > 0 {
+				hi = mid
+			} else {
+				return mid, true
+			}
+		}
+		return lo, false
+	}
 	for lo < hi {
 		mid := int(uint(lo+hi) >> 1)
 		c := compareStringBytes(items[mid].key, key)

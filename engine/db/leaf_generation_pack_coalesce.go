@@ -138,12 +138,115 @@ func releaseCoalesceEmitSlice(emits []coalescedLeafEmit) {
 	}
 }
 
+const (
+	leafPackMaxRetainedCoalesceRunCap     = 4096
+	leafPackMaxRetainedCoalesceEntriesCap = 4096
+	leafPackMaxRetainedKeySlabBytes       = 256 << 10
+	leafPackMaxPooledH1Nodes              = 64
+)
+
+type coalesceProbeRay struct {
+	start int
+	dir   int // -1 left, +1 right
+	count int
+}
+
 type prepackedHeight1Node struct {
 	id           uint64
 	entries      []internalRewriteEntry
+	keySlab      []byte
 	pendingCount int
 	planned      bool
 	changed      bool
+}
+
+func reuseZeroSlice[T any](buf []T, n int) []T {
+	if cap(buf) < n {
+		return make([]T, n)
+	}
+	buf = buf[:n]
+	clear(buf)
+	return buf
+}
+
+func reuseCapSlice[T any](buf []T, n int) []T {
+	if cap(buf) < n {
+		return make([]T, 0, n)
+	}
+	return buf[:0]
+}
+
+func trimScratchSlice[T any](buf []T, maxCap int) []T {
+	if cap(buf) > maxCap {
+		return nil
+	}
+	return buf[:0]
+}
+
+func (c *leafRefRewriteCtx) acquireCoalesceKeySlab(count int) []byte {
+	if n := len(c.coalesceKeySlabPool); n > 0 {
+		slab := c.coalesceKeySlabPool[n-1]
+		c.coalesceKeySlabPool[n-1] = nil
+		c.coalesceKeySlabPool = c.coalesceKeySlabPool[:n-1]
+		return slab[:0]
+	}
+	wantCap := count * 64
+	if wantCap < page.PageSize {
+		wantCap = page.PageSize
+	}
+	return make([]byte, 0, wantCap)
+}
+
+func (c *leafRefRewriteCtx) releaseCoalesceKeySlab(slab []byte) {
+	if cap(slab) == 0 || cap(slab) > leafPackMaxRetainedKeySlabBytes || len(c.coalesceKeySlabPool) >= leafPackMaxPooledH1Nodes {
+		return
+	}
+	c.coalesceKeySlabPool = append(c.coalesceKeySlabPool, slab[:0])
+}
+
+func (c *leafRefRewriteCtx) acquirePrepackedHeight1Node(entryCap int) *prepackedHeight1Node {
+	var h1 *prepackedHeight1Node
+	if n := len(c.coalesceH1Pool); n > 0 {
+		h1 = c.coalesceH1Pool[n-1]
+		c.coalesceH1Pool[n-1] = nil
+		c.coalesceH1Pool = c.coalesceH1Pool[:n-1]
+	} else {
+		h1 = &prepackedHeight1Node{}
+	}
+	if entryCap > 0 {
+		if n := len(c.coalesceEntriesPool); n > 0 {
+			entries := c.coalesceEntriesPool[n-1]
+			c.coalesceEntriesPool[n-1] = nil
+			c.coalesceEntriesPool = c.coalesceEntriesPool[:n-1]
+			if cap(entries) >= entryCap {
+				h1.entries = entries[:0]
+			} else {
+				h1.entries = make([]internalRewriteEntry, 0, entryCap)
+			}
+		} else {
+			h1.entries = make([]internalRewriteEntry, 0, entryCap)
+		}
+	}
+	return h1
+}
+
+func (c *leafRefRewriteCtx) releasePrepackedHeight1Node(h1 *prepackedHeight1Node) {
+	if h1 == nil {
+		return
+	}
+	if h1.entries != nil {
+		clear(h1.entries)
+		if cap(h1.entries) <= leafPackMaxRetainedCoalesceEntriesCap && len(c.coalesceEntriesPool) < leafPackMaxPooledH1Nodes {
+			c.coalesceEntriesPool = append(c.coalesceEntriesPool, h1.entries[:0])
+		}
+	}
+	if h1.keySlab != nil {
+		c.releaseCoalesceKeySlab(h1.keySlab)
+	}
+	*h1 = prepackedHeight1Node{}
+	if len(c.coalesceH1Pool) < leafPackMaxPooledH1Nodes {
+		c.coalesceH1Pool = append(c.coalesceH1Pool, h1)
+	}
 }
 
 func leafPageUsedBytes(freeSpace int) int {
@@ -853,10 +956,13 @@ func (c *leafRefRewriteCtx) planHeight1InternalCoalescing(n *node.Node, allowRec
 		return nil, false, err
 	}
 	if !needsRewrite {
-		return &prepackedHeight1Node{changed: false}, true, nil
+		return c.acquirePrepackedHeight1Node(0), true, nil
 	}
 
-	keySlab := make([]byte, 0, int(count)*24)
+	keySlab := c.acquireCoalesceKeySlab(int(count))
+	keySlabOwned := true
+	var h1 *prepackedHeight1Node
+	h1Owned := false
 	if cap(c.coalesceOrigEntries) < int(count) {
 		c.coalesceOrigEntries = make([]internalRewriteEntry, 0, int(count))
 	} else {
@@ -864,13 +970,36 @@ func (c *leafRefRewriteCtx) planHeight1InternalCoalescing(n *node.Node, allowRec
 	}
 	origEntries := c.coalesceOrigEntries
 	defer func() {
+		if h1Owned && h1 != nil && h1.pendingCount == 0 {
+			c.releasePrepackedHeight1Node(h1)
+		} else if keySlabOwned {
+			c.releaseCoalesceKeySlab(keySlab)
+		}
 		clear(origEntries)
-		c.coalesceOrigEntries = origEntries[:0]
+		c.coalesceOrigEntries = trimScratchSlice(origEntries, leafPackMaxRetainedCoalesceEntriesCap)
 		if cap(c.coalesceWaveArena) > leafPackMaxRetainedWaveArenaBytes {
 			c.coalesceWaveArena = nil
 		} else {
 			c.coalesceWaveArena = c.coalesceWaveArena[:0]
 		}
+		clear(c.coalesceRawPages)
+		c.coalesceRawPages = trimScratchSlice(c.coalesceRawPages, leafPackMaxRetainedCoalesceRunCap)
+		c.coalesceRunIsCrossGen = trimScratchSlice(c.coalesceRunIsCrossGen, leafPackMaxRetainedCoalesceRunCap)
+		c.coalesceRunPtrs = trimScratchSlice(c.coalesceRunPtrs, leafPackMaxRetainedCoalesceRunCap)
+		c.coalescePrimaryIndices = trimScratchSlice(c.coalescePrimaryIndices, leafPackMaxRetainedCoalesceRunCap)
+		c.coalesceFreeSpaces = trimScratchSlice(c.coalesceFreeSpaces, leafPackMaxRetainedCoalesceRunCap)
+		c.coalesceEntryCounts = trimScratchSlice(c.coalesceEntryCounts, leafPackMaxRetainedCoalesceRunCap)
+		c.coalesceSparse = trimScratchSlice(c.coalesceSparse, leafPackMaxRetainedCoalesceRunCap)
+		c.coalesceLoaded = trimScratchSlice(c.coalesceLoaded, leafPackMaxRetainedCoalesceRunCap)
+		c.coalesceLoadPtrs = trimScratchSlice(c.coalesceLoadPtrs, leafPackMaxRetainedCoalesceRunCap)
+		c.coalesceAllIdx = trimScratchSlice(c.coalesceAllIdx, leafPackMaxRetainedCoalesceRunCap)
+		c.coalesceFrontier = trimScratchSlice(c.coalesceFrontier, leafPackMaxRetainedCoalesceRunCap)
+		c.coalesceQueued = trimScratchSlice(c.coalesceQueued, leafPackMaxRetainedCoalesceRunCap)
+		c.coalesceLeftMergeStreak = trimScratchSlice(c.coalesceLeftMergeStreak, leafPackMaxRetainedCoalesceRunCap)
+		c.coalesceRightMergeStreak = trimScratchSlice(c.coalesceRightMergeStreak, leafPackMaxRetainedCoalesceRunCap)
+		c.coalesceInMergeGroup = trimScratchSlice(c.coalesceInMergeGroup, leafPackMaxRetainedCoalesceRunCap)
+		c.coalesceWave = trimScratchSlice(c.coalesceWave, leafPackMaxRetainedCoalesceRunCap)
+		c.coalesceRays = trimScratchSlice(c.coalesceRays, leafPackMaxRetainedCoalesceRunCap)
 	}()
 	if err := n.ForEachInternalEntryRef(func(keyView []byte, childRef page.ChildRef) error {
 		if childRef.Kind != page.ChildRefLeafLog {
@@ -895,9 +1024,10 @@ func (c *leafRefRewriteCtx) planHeight1InternalCoalescing(n *node.Node, allowRec
 		return nil, true, err
 	}
 
-	h1 := &prepackedHeight1Node{
-		entries: make([]internalRewriteEntry, 0, int(count)),
-	}
+	h1 = c.acquirePrepackedHeight1Node(int(count))
+	h1.keySlab = keySlab
+	keySlabOwned = false
+	h1Owned = true
 	var (
 		carryLeftSep   bool
 		carriedLeftSep []byte
@@ -960,7 +1090,7 @@ func (c *leafRefRewriteCtx) planHeight1InternalCoalescing(n *node.Node, allowRec
 		hasPrimary := isPrimary
 		var runIsCrossGen []bool
 		if allowCrossGen {
-			runIsCrossGen = append(runIsCrossGen, isCrossGen)
+			runIsCrossGen = append(c.coalesceRunIsCrossGen[:0], isCrossGen)
 		}
 		for runEnd < len(origEntries) {
 			nextRef := origEntries[runEnd].ref
@@ -985,6 +1115,9 @@ func (c *leafRefRewriteCtx) planHeight1InternalCoalescing(n *node.Node, allowRec
 			}
 			runEnd++
 		}
+		if allowCrossGen {
+			c.coalesceRunIsCrossGen = runIsCrossGen
+		}
 		if !hasPrimary {
 			for k := runStart; k < runEnd; k++ {
 				appendOutEntry(origEntries[k])
@@ -1002,26 +1135,38 @@ func (c *leafRefRewriteCtx) planHeight1InternalCoalescing(n *node.Node, allowRec
 		isCrossGenAt := func(idx int) bool {
 			return allowCrossGen && runIsCrossGen[idx]
 		}
-		runPtrs := make([]page.LeafLogPtr, runLen)
-		primaryIndices := make([]int, 0, runLen)
+		c.coalesceRunPtrs = reuseZeroSlice(c.coalesceRunPtrs, runLen)
+		runPtrs := c.coalesceRunPtrs
+		primaryIndices := reuseCapSlice(c.coalescePrimaryIndices, runLen)
 		for j := 0; j < runLen; j++ {
 			runPtrs[j] = origEntries[runStart+j].ref.Log
 			if !isCrossGenAt(j) {
 				primaryIndices = append(primaryIndices, j)
 			}
 		}
+		c.coalescePrimaryIndices = primaryIndices
 
-		rawPages := make([][]byte, runLen)
-		freeSpaces := make([]int, runLen)
-		entryCounts := make([]uint16, runLen)
-		sparse := make([]bool, runLen)
-		loaded := make([]bool, runLen)
+		c.coalesceRawPages = reuseZeroSlice(c.coalesceRawPages, runLen)
+		rawPages := c.coalesceRawPages
+		c.coalesceFreeSpaces = reuseZeroSlice(c.coalesceFreeSpaces, runLen)
+		freeSpaces := c.coalesceFreeSpaces
+		c.coalesceEntryCounts = reuseZeroSlice(c.coalesceEntryCounts, runLen)
+		entryCounts := c.coalesceEntryCounts
+		c.coalesceSparse = reuseZeroSlice(c.coalesceSparse, runLen)
+		sparse := c.coalesceSparse
+		c.coalesceLoaded = reuseZeroSlice(c.coalesceLoaded, runLen)
+		loaded := c.coalesceLoaded
 
 		loadIndices := func(indices []int, copyPages bool) error {
 			if len(indices) == 0 {
 				return nil
 			}
-			ptrs := make([]page.LeafLogPtr, len(indices))
+			if cap(c.coalesceLoadPtrs) < len(indices) {
+				c.coalesceLoadPtrs = make([]page.LeafLogPtr, len(indices))
+			} else {
+				c.coalesceLoadPtrs = c.coalesceLoadPtrs[:len(indices)]
+			}
+			ptrs := c.coalesceLoadPtrs
 			for k, idx := range indices {
 				ptrs[k] = runPtrs[idx]
 			}
@@ -1096,7 +1241,12 @@ func (c *leafRefRewriteCtx) planHeight1InternalCoalescing(n *node.Node, allowRec
 
 		if len(primaryIndices) == runLen {
 			// Pure primary run: read the full run in one batch.
-			allIdx := make([]int, runLen)
+			if cap(c.coalesceAllIdx) < runLen {
+				c.coalesceAllIdx = make([]int, runLen)
+			} else {
+				c.coalesceAllIdx = c.coalesceAllIdx[:runLen]
+			}
+			allIdx := c.coalesceAllIdx
 			for j := 0; j < runLen; j++ {
 				allIdx[j] = j
 			}
@@ -1113,21 +1263,25 @@ func (c *leafRefRewriteCtx) planHeight1InternalCoalescing(n *node.Node, allowRec
 			}
 			const maxMergeableDenseUsed = page.PageSize - outerLeafCoalesceMergeSlackBytes - node.NodeHeaderSize
 			const sparseCrossGenProbeChunk = 8
-			frontier := make([]int, 0, len(primaryIndices))
+			frontier := reuseCapSlice(c.coalesceFrontier, len(primaryIndices))
 			for _, j := range primaryIndices {
 				if sparse[j] || leafPageUsedBytes(freeSpaces[j]) <= maxMergeableDenseUsed {
 					frontier = append(frontier, j)
 				}
 			}
-			queued := make([]bool, runLen)
-			leftMergeStreak := make([]int, runLen)
-			rightMergeStreak := make([]int, runLen)
+			c.coalesceQueued = reuseZeroSlice(c.coalesceQueued, runLen)
+			queued := c.coalesceQueued
+			c.coalesceLeftMergeStreak = reuseZeroSlice(c.coalesceLeftMergeStreak, runLen)
+			leftMergeStreak := c.coalesceLeftMergeStreak
+			c.coalesceRightMergeStreak = reuseZeroSlice(c.coalesceRightMergeStreak, runLen)
+			rightMergeStreak := c.coalesceRightMergeStreak
 			// inMergeGroup tracks leaves already connected into a mergeable
 			// group (via pre-existing primary forward groups or inward pairwise
 			// fits) so a primary pair extends into a trailing sparse sibling
 			// tail while a lone dense primary stops at its first non-fitting
 			// sparse neighbor.
-			inMergeGroup := make([]bool, runLen)
+			c.coalesceInMergeGroup = reuseZeroSlice(c.coalesceInMergeGroup, runLen)
+			inMergeGroup := c.coalesceInMergeGroup
 			for j := 0; j+1 < runLen; {
 				if canPairMerge(j, j+1) {
 					inMergeGroup[j] = true
@@ -1142,14 +1296,9 @@ func (c *leafRefRewriteCtx) planHeight1InternalCoalescing(n *node.Node, allowRec
 				}
 				j++
 			}
-			type probeRay struct {
-				start int
-				dir   int // -1 left, +1 right
-				count int
-			}
 			for len(frontier) > 0 {
-				var wave []int
-				var rays []probeRay
+				wave := c.coalesceWave[:0]
+				rays := c.coalesceRays[:0]
 				queueNeighbor := func(idx int) bool {
 					if idx < 0 || idx >= runLen || !isCrossGenAt(idx) || loaded[idx] || queued[idx] {
 						return false
@@ -1176,7 +1325,7 @@ func (c *leafRefRewriteCtx) planHeight1InternalCoalescing(n *node.Node, allowRec
 						leftCount++
 					}
 					if leftCount > 0 {
-						rays = append(rays, probeRay{start: j, dir: -1, count: leftCount})
+						rays = append(rays, coalesceProbeRay{start: j, dir: -1, count: leftCount})
 					}
 					rightSpan := 1
 					if rightMergeStreak[j] >= 2 {
@@ -1190,9 +1339,11 @@ func (c *leafRefRewriteCtx) planHeight1InternalCoalescing(n *node.Node, allowRec
 						rightCount++
 					}
 					if rightCount > 0 {
-						rays = append(rays, probeRay{start: j, dir: +1, count: rightCount})
+						rays = append(rays, coalesceProbeRay{start: j, dir: +1, count: rightCount})
 					}
 				}
+				c.coalesceWave = wave
+				c.coalesceRays = rays
 				if len(wave) == 0 {
 					break
 				}
@@ -1308,6 +1459,7 @@ func (c *leafRefRewriteCtx) planHeight1InternalCoalescing(n *node.Node, allowRec
 				}
 				frontier = nextFrontier
 			}
+			c.coalesceFrontier = frontier
 		}
 
 		runHasNonEmptyPrimaryAfter := func(afterIdx int) bool {
@@ -1475,6 +1627,7 @@ func (c *leafRefRewriteCtx) planHeight1InternalCoalescing(n *node.Node, allowRec
 			targetSlot: idx,
 		})
 	}
+	h1Owned = false
 	return h1, true, nil
 }
 
@@ -1502,8 +1655,8 @@ func (c *leafRefRewriteCtx) prepackCoalesceRootsStream(rootIDs []uint64) error {
 		if h1 == nil {
 			return nil
 		}
+		defer c.releasePrepackedHeight1Node(h1)
 		entries := h1.entries
-		h1.entries = nil
 		c.internalVisited++
 		if !h1.changed {
 			c.storeInternalRemap(h1.id, h1.id)
@@ -1717,8 +1870,16 @@ func (c *leafRefRewriteCtx) buildRewrittenHeight1Node(n *node.Node, id uint64, o
 		c.retired = append(c.retired, id)
 	}
 	if len(outPages) == 1 {
+		outPages[0].key = nil
 		c.storeInternalRemap(id, outPages[0].ref.Page)
 	} else {
+		for i := range outPages {
+			if len(outPages[i].key) > 0 {
+				outPages[i].key = append([]byte(nil), outPages[i].key...)
+			} else {
+				outPages[i].key = nil
+			}
+		}
 		if c.internalSplitRemap == nil {
 			c.internalSplitRemap = make(map[uint64]internalSplitRewriteResult)
 		}
@@ -1739,6 +1900,7 @@ func (c *leafRefRewriteCtx) rewriteHeight1InternalCoalescing(n *node.Node, id ui
 	if err != nil || !handled {
 		return nil, node.BuilderOptions{}, false, handled, err
 	}
+	defer c.releasePrepackedHeight1Node(h1)
 	if !h1.changed {
 		if c.maxCopiedBytes == 0 && id != 0 && id < leafGenerationPackPrivatePageIDBase {
 			c.storeInternalRemap(id, id)

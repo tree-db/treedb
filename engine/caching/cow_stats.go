@@ -56,6 +56,22 @@ func (db *DB) cowStatsInto(stats map[string]string) {
 	} {
 		stats["treedb.cache.cow."+v.name] = strconv.FormatUint(v.value, 10)
 	}
+	c.semanticMu.Lock()
+	semanticEnqueued := c.semanticEnqueued
+	semanticCompleted := c.semanticCompleted
+	semanticFailed := uint64(0)
+	if c.semanticFailed != nil {
+		semanticFailed = 1
+	}
+	c.semanticMu.Unlock()
+	var semanticPending uint64
+	if semanticEnqueued > semanticCompleted {
+		semanticPending = semanticEnqueued - semanticCompleted
+	}
+	stats["treedb.cache.cow.semantic_enqueued_total"] = strconv.FormatUint(semanticEnqueued, 10)
+	stats["treedb.cache.cow.semantic_completed_total"] = strconv.FormatUint(semanticCompleted, 10)
+	stats["treedb.cache.cow.semantic_pending"] = strconv.FormatUint(semanticPending, 10)
+	stats["treedb.cache.cow.semantic_failed"] = strconv.FormatUint(semanticFailed, 10)
 	c.cutMu.Lock()
 	current, frozen := 0, 0
 	logicalSeq := uint64(0)

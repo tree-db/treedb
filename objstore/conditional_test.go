@@ -3535,3 +3535,213 @@ func TestFSBackend_OpenGetAndRangeVerified_DetectRestoredMtimeOverwrite(t *testi
 		t.Fatalf("OpenGetWithETag = (%q, %q), want (%q, %q)", gotBytes, gotETag, changed, wantETag)
 	}
 }
+
+type opaqueEmbeddedFailover struct {
+	*objstore.FailoverBackend
+}
+
+type condPlainNonVRBackend struct {
+	inner *objstore.MemoryBackend
+}
+
+func (b *condPlainNonVRBackend) Put(ctx context.Context, key string, data []byte, contentType string) error {
+	return b.inner.Put(ctx, key, data, contentType)
+}
+func (b *condPlainNonVRBackend) PutIfAbsent(ctx context.Context, key string, data []byte, contentType string) (string, error) {
+	return b.inner.PutIfAbsent(ctx, key, data, contentType)
+}
+func (b *condPlainNonVRBackend) PutIfMatch(ctx context.Context, key string, data []byte, contentType, expectedETag string) (string, error) {
+	return b.inner.PutIfMatch(ctx, key, data, contentType, expectedETag)
+}
+func (b *condPlainNonVRBackend) Get(ctx context.Context, key string) ([]byte, error) {
+	return b.inner.Get(ctx, key)
+}
+func (b *condPlainNonVRBackend) GetRange(ctx context.Context, key string, offset, length int64) ([]byte, error) {
+	return b.inner.GetRange(ctx, key, offset, length)
+}
+func (b *condPlainNonVRBackend) Stat(ctx context.Context, key string) (objstore.ObjectMeta, error) {
+	return b.inner.Stat(ctx, key)
+}
+
+func TestStageIncrementalSnapshot_OpaqueEmbeddedFailoverNonVRPrimary(t *testing.T) {
+	// PRRT_kwDOWSOVKs7JrurH: PrimarySupportsVerifiedRange promoted through an
+	// opaque embedded *FailoverBackend detects a non-VerifiedRangeBackend
+	// primary and rejects inventory-backed staging with errors.ErrUnsupported.
+	segData := []byte("opaque-fb-non-vr-segment")
+	segSHA := testSHA256(segData)
+	idxData := []byte("idx-opaque-fb")
+	localDir := t.TempDir()
+	vlogDir := filepath.Join(localDir, "value_vlog")
+	if err := os.MkdirAll(vlogDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(localDir, "index.db"), idxData, 0o644); err != nil {
+		t.Fatalf("WriteFile index.db: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(vlogDir, "value-l255-000001.log"), segData, 0o644); err != nil {
+		t.Fatalf("WriteFile seg: %v", err)
+	}
+	primary := &condPlainNonVRBackend{inner: objstore.NewMemoryBackend()}
+	fb, err := objstore.NewFailoverBackend(primary, objstore.NewMemoryBackend(), objstore.FailoverOptions{})
+	if err != nil {
+		t.Fatalf("NewFailoverBackend: %v", err)
+	}
+	wrapped := opaqueEmbeddedFailover{FailoverBackend: fb}
+	if wrapped.PrimarySupportsVerifiedRange() {
+		t.Fatalf("expected PrimarySupportsVerifiedRange() == false")
+	}
+	inv := &objstore.SnapshotInventory{
+		SchemaVersion: objstore.SnapshotManifestSchemaVersion,
+		Files: []objstore.SnapshotFile{
+			{Path: "index.db", Bytes: int64(len(idxData)), SHA256: testSHA256(idxData)},
+			{Path: "value_vlog/value-l255-000001.log", Bytes: int64(len(segData)), SHA256: segSHA},
+		},
+	}
+	if _, err := objstore.StageIncrementalSnapshot(context.Background(), nil, localDir, wrapped, "pfx", nil, objstore.PublishOptions{
+		SnapshotID:  "snap-opaque-fb-non-vr",
+		Inventory:   inv,
+		Concurrency: 1,
+	}); !errors.Is(err, errors.ErrUnsupported) {
+		t.Fatalf("StageIncrementalSnapshot err=%v, want errors.ErrUnsupported", err)
+	}
+}
+
+type noStreamHTTPWrapper struct {
+	*objstore.HTTPBackend
+}
+
+func (w noStreamHTTPWrapper) PutReaderIfAbsent(context.Context, string, io.Reader, int64, string) (string, error) {
+	return "", errors.ErrUnsupported
+}
+func (w noStreamHTTPWrapper) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.HTTPBackend.GetWithETag(ctx, key)
+}
+
+func TestStageIncrementalSnapshot_ConditionalPutMissingETagVerifiesViaGET(t *testing.T) {
+	// PRRT_kwDOWSOVKs7JrurZ: HTTP 2xx conditional PUT committing without ETag
+	// returns ErrConditionalPutMissingETag for CAS callers, while
+	// inventory-backed staging recovers by verifying stored bytes via GET and
+	// binding that read's strong ETag (on both PutReaderIfAbsent and PutIfAbsent).
+	segData := []byte("missing-etag-committed-segment")
+	segSHA := testSHA256(segData)
+	idxData := []byte("idx-missing-put-etag")
+	segKey := "pfx/objects/" + segSHA[:2] + "/" + segSHA + "/value-l255-000001.log"
+	wantETag := `"` + segSHA + `"`
+
+	localDir := t.TempDir()
+	vlogDir := filepath.Join(localDir, "value_vlog")
+	if err := os.MkdirAll(vlogDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(localDir, "index.db"), idxData, 0o644); err != nil {
+		t.Fatalf("WriteFile index.db: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(vlogDir, "value-l255-000001.log"), segData, 0o644); err != nil {
+		t.Fatalf("WriteFile seg: %v", err)
+	}
+	inv := &objstore.SnapshotInventory{
+		SchemaVersion: objstore.SnapshotManifestSchemaVersion,
+		Files: []objstore.SnapshotFile{
+			{Path: "index.db", Bytes: int64(len(idxData)), SHA256: testSHA256(idxData)},
+			{Path: "value_vlog/value-l255-000001.log", Bytes: int64(len(segData)), SHA256: segSHA},
+		},
+	}
+
+	var (
+		mu         sync.Mutex
+		objects    = make(map[string][]byte)
+		segGetSeen int
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		key := strings.TrimPrefix(r.URL.Path, "/")
+		mu.Lock()
+		defer mu.Unlock()
+		switch r.Method {
+		case http.MethodHead:
+			b, ok := objects[key]
+			if !ok {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			w.Header().Set("Content-Length", fmt.Sprintf("%d", len(b)))
+			w.Header().Set("ETag", `"`+testSHA256(b)+`"`)
+			w.WriteHeader(http.StatusOK)
+		case http.MethodPut:
+			if r.Header.Get("If-None-Match") == "*" {
+				if _, exists := objects[key]; exists {
+					w.WriteHeader(http.StatusPreconditionFailed)
+					return
+				}
+			}
+			b, err := io.ReadAll(r.Body)
+			if err != nil {
+				w.WriteHeader(http.StatusInternalServerError)
+				return
+			}
+			objects[key] = b
+			// Deliberately omit ETag on conditional segment and CAS PUTs.
+			if key != segKey && key != "cas.json" {
+				w.Header().Set("ETag", `"`+testSHA256(b)+`"`)
+			}
+			w.WriteHeader(http.StatusOK)
+		case http.MethodGet:
+			b, ok := objects[key]
+			if !ok {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			if key == segKey {
+				segGetSeen++
+			}
+			w.Header().Set("Content-Length", fmt.Sprintf("%d", len(b)))
+			w.Header().Set("ETag", `"`+testSHA256(b)+`"`)
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(b)
+		default:
+			w.WriteHeader(http.StatusMethodNotAllowed)
+		}
+	}))
+	defer srv.Close()
+
+	hb := objstore.NewHTTPBackend(srv.URL, srv.Client(), nil)
+	ctx := context.Background()
+
+	// Direct CAS caller still receives ErrConditionalPutMissingETag.
+	if _, err := hb.PutIfAbsent(ctx, "cas.json", []byte("{}"), "application/json"); !errors.Is(err, objstore.ErrConditionalPutMissingETag) {
+		t.Fatalf("PutIfAbsent missing ETag err=%v, want ErrConditionalPutMissingETag", err)
+	}
+	// Streaming PutReaderIfAbsent path in StageIncrementalSnapshot recovers via GET.
+	mStream, err := objstore.StageIncrementalSnapshot(ctx, nil, localDir, hb, "pfx", nil, objstore.PublishOptions{
+		SnapshotID:  "snap-missing-etag-stream",
+		Inventory:   inv,
+		Concurrency: 1,
+	})
+	if err != nil {
+		t.Fatalf("StageIncrementalSnapshot(stream missing ETag): %v", err)
+	}
+	if len(mStream.RemoteSegments) != 1 || mStream.RemoteSegments[0].ETag != wantETag {
+		t.Fatalf("stream RemoteSegments=%+v, want ETag %q", mStream.RemoteSegments, wantETag)
+	}
+	// Buffered PutIfAbsent fallback path also recovers via GET.
+	mu.Lock()
+	delete(objects, segKey)
+	prevGets := segGetSeen
+	mu.Unlock()
+	mBuf, err := objstore.StageIncrementalSnapshot(ctx, nil, localDir, noStreamHTTPWrapper{HTTPBackend: hb}, "pfx", nil, objstore.PublishOptions{
+		SnapshotID:  "snap-missing-etag-buf",
+		Inventory:   inv,
+		Concurrency: 1,
+	})
+	if err != nil {
+		t.Fatalf("StageIncrementalSnapshot(buf missing ETag): %v", err)
+	}
+	if len(mBuf.RemoteSegments) != 1 || mBuf.RemoteSegments[0].ETag != wantETag {
+		t.Fatalf("buf RemoteSegments=%+v, want ETag %q", mBuf.RemoteSegments, wantETag)
+	}
+	mu.Lock()
+	if segGetSeen <= prevGets {
+		mu.Unlock()
+		t.Fatalf("expected verifying GET after PutIfAbsent omitted ETag")
+	}
+	mu.Unlock()
+}

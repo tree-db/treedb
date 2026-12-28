@@ -1,6 +1,7 @@
 package objstore
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"errors"
@@ -233,6 +234,31 @@ func (b *MemoryBackend) GetWithETag(ctx context.Context, key string) ([]byte, st
 	etag := obj.etag
 	b.mu.RUnlock()
 	return cp, etag, nil
+}
+
+// OpenGetWithETag returns a streaming reader over the immutable stored bytes
+// together with its ETag atomically under a single read lock (without cloning
+// the full payload). Callers must close body.
+func (b *MemoryBackend) OpenGetWithETag(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, "", err
+		}
+	}
+	cleanKey, err := cleanObjectKey(key)
+	if err != nil {
+		return nil, "", err
+	}
+	b.mu.RLock()
+	obj, exists := b.objects[cleanKey]
+	if !exists {
+		b.mu.RUnlock()
+		return nil, "", fmt.Errorf("%w: %s", ErrNotFound, key)
+	}
+	data := obj.data
+	etag := obj.etag
+	b.mu.RUnlock()
+	return io.NopCloser(bytes.NewReader(data)), etag, nil
 }
 
 // Stat returns size and ETag metadata for key.

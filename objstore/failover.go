@@ -91,6 +91,27 @@ var (
 	_ ListBackend                    = (*FailoverBackend)(nil)
 )
 
+// PrimarySupportsVerifiedRange reports whether the underlying primary backend
+// (walking any nested *FailoverBackend wrappers) implements
+// VerifiedRangeBackend. It is intentionally exported so wrappers embedding
+// *FailoverBackend expose effective range-verification capability without
+// leaking the raw primary or bypassing wrapper routing.
+func (f *FailoverBackend) PrimarySupportsVerifiedRange() bool {
+	cur := Backend(f)
+	for depth := 0; depth < 16; depth++ {
+		if cur == nil {
+			return false
+		}
+		fb, ok := cur.(*FailoverBackend)
+		if !ok {
+			_, hasVR := cur.(VerifiedRangeBackend)
+			return hasVR
+		}
+		cur = fb.primary
+	}
+	return false
+}
+
 // NewFailoverBackend constructs a FailoverBackend routing reads to primary and
 // transparently failing over to fallback on primary errors.
 func NewFailoverBackend(primary, fallback Backend, opts FailoverOptions) (*FailoverBackend, error) {

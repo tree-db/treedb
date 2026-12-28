@@ -1146,6 +1146,9 @@ func (b *condNoGWEPlainBackend) Get(ctx context.Context, key string) ([]byte, er
 func (b *condNoGWEPlainBackend) GetRange(ctx context.Context, key string, offset, length int64) ([]byte, error) {
 	return b.inner.GetRange(ctx, key, offset, length)
 }
+func (b *condNoGWEPlainBackend) GetRangeVerified(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (RangeResponse, error) {
+	return b.inner.GetRangeVerified(ctx, key, offset, length, expectedSize, expectedETag)
+}
 func (b *condNoGWEPlainBackend) Stat(ctx context.Context, key string) (ObjectMeta, error) {
 	return b.inner.Stat(ctx, key)
 }

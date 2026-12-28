@@ -37,6 +37,10 @@ var ErrPreconditionFailed = errors.New("objstore: precondition failed")
 // assuming the target object already exists.
 var ErrConditionalRequestConflict = fmt.Errorf("%w: conditional request conflict", ErrPreconditionFailed)
 
+// ErrConditionalPutMissingETag is returned when an HTTP conditional PUT
+// (If-None-Match or If-Match) commits with a 2xx response that omits ETag.
+var ErrConditionalPutMissingETag = errors.New("objstore: conditional put committed without ETag")
+
 type precomputedSHA256ContextKey struct{}
 
 type precomputedSHA256Hint struct {
@@ -313,7 +317,7 @@ func (b *HTTPBackend) putBytes(ctx context.Context, key string, data []byte, con
 	case http.StatusOK, http.StatusCreated, http.StatusNoContent:
 		etag := normalizeETag(resp.Header.Get("ETag"))
 		if condHeader != "" && etag == "" {
-			return "", fmt.Errorf("objstore: conditional PUT %q (%s: %s) committed (status %d) without returning an ETag", key, condHeader, condValue, resp.StatusCode)
+			return "", fmt.Errorf("objstore: conditional PUT %q (%s: %s) committed (status %d) without returning an ETag: %w", key, condHeader, condValue, resp.StatusCode, ErrConditionalPutMissingETag)
 		}
 		return etag, nil
 	case http.StatusPreconditionFailed:
@@ -517,7 +521,7 @@ func (b *HTTPBackend) putReader(ctx context.Context, key string, r io.Reader, si
 	case http.StatusOK, http.StatusCreated, http.StatusNoContent:
 		etag := normalizeETag(resp.Header.Get("ETag"))
 		if condHeader != "" && etag == "" {
-			return "", fmt.Errorf("objstore: conditional PUT %q (%s: %s) committed (status %d) without returning an ETag", key, condHeader, condValue, resp.StatusCode)
+			return "", fmt.Errorf("objstore: conditional PUT %q (%s: %s) committed (status %d) without returning an ETag: %w", key, condHeader, condValue, resp.StatusCode, ErrConditionalPutMissingETag)
 		}
 		if advanceSeeker != nil {
 			if _, seekErr := advanceSeeker.Seek(advanceTo, io.SeekStart); seekErr != nil {

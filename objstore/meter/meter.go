@@ -783,8 +783,9 @@ func (b *MeteredBackend) getWithETagRouted(ctx context.Context, key string) ([]b
 // openGetWithETagRouted is invoked only by the unexported wrapper structs
 // returned by WrapBackend (never promoted when a caller embeds
 // *MeteredBackend). It independently checks RoutedStreamGetWithETagBackend and
-// streams concrete *objstore.HTTPBackend and *objstore.FSBackend via
-// OpenGetWithETag without buffering or draining on early close.
+// streams concrete *objstore.HTTPBackend, *objstore.FSBackend, and
+// *objstore.MemoryBackend via OpenGetWithETag without buffering or draining on
+// early close.
 func (b *MeteredBackend) openGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
 	if rs, ok := b.inner.(objstore.RoutedStreamGetWithETagBackend); ok {
 		start := time.Now()
@@ -815,6 +816,14 @@ func (b *MeteredBackend) openGetWithETagRouted(ctx context.Context, key string) 
 		if testOpenFSStreamHook != nil {
 			testOpenFSStreamHook()
 		}
+		start := time.Now()
+		rc, etag, err := v.OpenGetWithETag(ctx, key)
+		if err != nil {
+			b.meter.record(opGetWithETag, 0, 0, time.Since(start), err)
+			return nil, "", err
+		}
+		return &meteredGetReadCloser{rc: rc, meter: b.meter, start: start}, etag, nil
+	case *objstore.MemoryBackend:
 		start := time.Now()
 		rc, etag, err := v.OpenGetWithETag(ctx, key)
 		if err != nil {

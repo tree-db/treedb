@@ -2995,15 +2995,41 @@ func TestMeteredFS_BoundedStreamVerify(t *testing.T) {
 	}
 }
 
+type condNoStreamRoutedStub struct {
+	inner *objstore.MemoryBackend
+}
+
+func (b *condNoStreamRoutedStub) Put(ctx context.Context, key string, data []byte, contentType string) error {
+	return b.inner.Put(ctx, key, data, contentType)
+}
+func (b *condNoStreamRoutedStub) PutIfAbsent(ctx context.Context, key string, data []byte, contentType string) (string, error) {
+	return b.inner.PutIfAbsent(ctx, key, data, contentType)
+}
+func (b *condNoStreamRoutedStub) PutIfMatch(ctx context.Context, key string, data []byte, contentType, expectedETag string) (string, error) {
+	return b.inner.PutIfMatch(ctx, key, data, contentType, expectedETag)
+}
+func (b *condNoStreamRoutedStub) Get(ctx context.Context, key string) ([]byte, error) {
+	return b.inner.Get(ctx, key)
+}
+func (b *condNoStreamRoutedStub) GetRange(ctx context.Context, key string, offset, length int64) ([]byte, error) {
+	return b.inner.GetRange(ctx, key, offset, length)
+}
+func (b *condNoStreamRoutedStub) Stat(ctx context.Context, key string) (objstore.ObjectMeta, error) {
+	return b.inner.Stat(ctx, key)
+}
+func (b *condNoStreamRoutedStub) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return b.inner.GetWithETag(ctx, key)
+}
+
 func TestDoubleWrappedMeter_UnsupportedStreamDoesNotRecordError(t *testing.T) {
-	// PRRT_kwDOWSOVKs7JrlUn: double-wrapped WrapBackend around MemoryBackend
-	// must NOT record ErrUnsupported from the inner OpenGetWithETagRouted probe
-	// as a failed OpGetWithETag.
+	// PRRT_kwDOWSOVKs7JrlUn: double-wrapped WrapBackend around a non-streaming
+	// backend must NOT record ErrUnsupported from the inner OpenGetWithETagRouted
+	// probe as a failed OpGetWithETag.
 	localDir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(localDir, "index.db"), []byte("idx-double-wrap"), 0o644); err != nil {
 		t.Fatalf("WriteFile: %v", err)
 	}
-	innerWrapped, innerMB := WrapBackend(objstore.NewMemoryBackend(), Meta{Provider: "custom"})
+	innerWrapped, innerMB := WrapBackend(&condNoStreamRoutedStub{inner: objstore.NewMemoryBackend()}, Meta{Provider: "custom"})
 	outerWrapped, outerMB := WrapBackend(innerWrapped, Meta{Provider: "custom"})
 	ctx := context.Background()
 	opts := objstore.PublishOptions{SnapshotID: "snap-double-wrap", Concurrency: 1}
@@ -3023,5 +3049,59 @@ func TestDoubleWrappedMeter_UnsupportedStreamDoesNotRecordError(t *testing.T) {
 		if tc.st.Calls != 1 || tc.st.Errors != 0 {
 			t.Fatalf("%s OpGetWithETag = %+v, want Calls=1 Errors=0", tc.name, tc.st)
 		}
+	}
+}
+
+func TestMeteredMemory_BoundedStreamVerify(t *testing.T) {
+	// PRRT_kwDOWSOVKs7JrurU: metered *MemoryBackend streams verification via
+	// MemoryBackend.OpenGetWithETag without cloning the stored byte slice.
+	segData := bytes.Repeat([]byte("M"), 64<<10)
+	segSum := sha256.Sum256(segData)
+	segSHA := hex.EncodeToString(segSum[:])
+	idxData := []byte("idx-mem-stream")
+	idxSum := sha256.Sum256(idxData)
+	idxSHA := hex.EncodeToString(idxSum[:])
+	segKey := "pfx/objects/" + segSHA[:2] + "/" + segSHA + "/value-l255-000001.log"
+
+	localDir := t.TempDir()
+	vlogDir := filepath.Join(localDir, "value_vlog")
+	if err := os.MkdirAll(vlogDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(localDir, "index.db"), idxData, 0o644); err != nil {
+		t.Fatalf("WriteFile index.db: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(vlogDir, "value-l255-000001.log"), segData, 0o644); err != nil {
+		t.Fatalf("WriteFile seg: %v", err)
+	}
+
+	mem := objstore.NewMemoryBackend()
+	ctx := context.Background()
+	wantETag, err := mem.PutIfAbsent(ctx, segKey, segData, "application/octet-stream")
+	if err != nil {
+		t.Fatalf("seed mem: %v", err)
+	}
+	wrapped, mb := WrapBackend(mem, Meta{Provider: "mem"})
+	inv := &objstore.SnapshotInventory{
+		SchemaVersion: objstore.SnapshotManifestSchemaVersion,
+		Files: []objstore.SnapshotFile{
+			{Path: "index.db", Bytes: int64(len(idxData)), SHA256: idxSHA},
+			{Path: "value_vlog/value-l255-000001.log", Bytes: int64(len(segData)), SHA256: segSHA},
+		},
+	}
+	m, err := objstore.StageIncrementalSnapshot(ctx, nil, localDir, wrapped, "pfx", nil, objstore.PublishOptions{
+		SnapshotID:  "snap-mem-bounded",
+		Inventory:   inv,
+		Concurrency: 1,
+	})
+	if err != nil {
+		t.Fatalf("StageIncrementalSnapshot: %v", err)
+	}
+	if len(m.RemoteSegments) != 1 || m.RemoteSegments[0].ETag != wantETag {
+		t.Fatalf("RemoteSegments=%+v, want ETag %q", m.RemoteSegments, wantETag)
+	}
+	st := mb.Snapshot().Ops[OpGetWithETag]
+	if st.Calls != 1 || st.BytesOut != uint64(len(segData)) {
+		t.Fatalf("OpGetWithETag=%+v, want Calls=1 BytesOut=%d", st, len(segData))
 	}
 }

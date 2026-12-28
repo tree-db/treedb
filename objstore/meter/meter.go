@@ -755,18 +755,31 @@ func (r *meteredGetReadCloser) Close() error {
 
 var testOpenFSStreamHook func()
 
-// verifyObjectSHA256 is invoked only by the unexported wrapper structs
+// verifyObjectSHA256Routed is invoked only by the unexported wrapper structs
 // returned by WrapBackend (never promoted when a caller embeds
-// *MeteredBackend). It forwards objstore.SinglePassVerifier (e.g. *FSBackend)
-// so verification runs in one bounded pass with zero pre-hash TOCTOU and
-// meters the exact bytes read (0 on size mismatch).
-func (b *MeteredBackend) verifyObjectSHA256(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
-	if spv, ok := b.inner.(objstore.SinglePassVerifier); ok {
-		if _, isFS := b.inner.(*objstore.FSBackend); isFS && testOpenFSStreamHook != nil {
+// *MeteredBackend). It forwards objstore.RoutedSinglePassVerifier or concrete
+// *objstore.FSBackend (never promoted FSBackend.VerifyObjectSHA256 on custom
+// key-rewriting wrappers) so verification runs in one bounded pass with zero
+// pre-hash TOCTOU and meters exact bytes read (0 on size mismatch).
+func (b *MeteredBackend) verifyObjectSHA256Routed(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	if rspv, ok := b.inner.(objstore.RoutedSinglePassVerifier); ok {
+		start := time.Now()
+		etag, n, err := rspv.VerifyObjectSHA256Routed(ctx, key, expectedSize, expectedSHA)
+		if !errors.Is(err, errors.ErrUnsupported) {
+			var out uint64
+			if n > 0 {
+				out = uint64(n)
+			}
+			b.meter.record(opGetWithETag, 0, out, time.Since(start), err)
+		}
+		return etag, n, err
+	}
+	if fsb, ok := b.inner.(*objstore.FSBackend); ok {
+		if testOpenFSStreamHook != nil {
 			testOpenFSStreamHook()
 		}
 		start := time.Now()
-		etag, n, err := spv.VerifyObjectSHA256(ctx, key, expectedSize, expectedSHA)
+		etag, n, err := fsb.VerifyObjectSHA256(ctx, key, expectedSize, expectedSHA)
 		if !errors.Is(err, errors.ErrUnsupported) {
 			var out uint64
 			if n > 0 {

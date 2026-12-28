@@ -3080,6 +3080,79 @@ func TestMeteredOpaqueEmbeddedFailoverNonVRPrimary(t *testing.T) {
 	}
 }
 
+type keyRewriteFSMeterWrapper struct {
+	*objstore.FSBackend
+	prefix string
+}
+
+func (w keyRewriteFSMeterWrapper) PutIfAbsent(ctx context.Context, key string, data []byte, contentType string) (string, error) {
+	return w.FSBackend.PutIfAbsent(ctx, w.prefix+key, data, contentType)
+}
+func (w keyRewriteFSMeterWrapper) Stat(ctx context.Context, key string) (objstore.ObjectMeta, error) {
+	return w.FSBackend.Stat(ctx, w.prefix+key)
+}
+func (w keyRewriteFSMeterWrapper) Get(ctx context.Context, key string) ([]byte, error) {
+	return w.FSBackend.Get(ctx, w.prefix+key)
+}
+func (w keyRewriteFSMeterWrapper) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.FSBackend.GetWithETag(ctx, w.prefix+key)
+}
+
+func TestMeteredKeyRewriteFSWrapper_DoesNotPromoteSinglePass(t *testing.T) {
+	// PRRT_kwDOWSOVKs7JsdsL: meter.WrapBackend around a wrapper embedding
+	// *FSBackend must NOT promote VerifyObjectSHA256 to bypass key translation.
+	segData := []byte("metered-fs-key-rewrite-segment")
+	segSum := sha256.Sum256(segData)
+	segSHA := hex.EncodeToString(segSum[:])
+	idxData := []byte("idx-metered-fs-key-rewrite")
+	idxSum := sha256.Sum256(idxData)
+	idxSHA := hex.EncodeToString(idxSum[:])
+	segKey := "pfx/objects/" + segSHA[:2] + "/" + segSHA + "/value-l255-000001.log"
+
+	localDir := t.TempDir()
+	vlogDir := filepath.Join(localDir, "value_vlog")
+	if err := os.MkdirAll(vlogDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(localDir, "index.db"), idxData, 0o644); err != nil {
+		t.Fatalf("WriteFile index.db: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(vlogDir, "value-l255-000001.log"), segData, 0o644); err != nil {
+		t.Fatalf("WriteFile seg: %v", err)
+	}
+	fsb, err := objstore.NewFSBackend(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewFSBackend: %v", err)
+	}
+	ctx := context.Background()
+	wantETag, err := fsb.PutIfAbsent(ctx, "ns/"+segKey, segData, "application/octet-stream")
+	if err != nil {
+		t.Fatalf("seed translated key: %v", err)
+	}
+	if err := fsb.Put(ctx, segKey, bytes.Repeat([]byte("X"), len(segData)), "application/octet-stream"); err != nil {
+		t.Fatalf("seed decoy: %v", err)
+	}
+	wrapped, _ := WrapBackend(keyRewriteFSMeterWrapper{FSBackend: fsb, prefix: "ns/"}, Meta{Provider: "custom"})
+	inv := &objstore.SnapshotInventory{
+		SchemaVersion: objstore.SnapshotManifestSchemaVersion,
+		Files: []objstore.SnapshotFile{
+			{Path: "index.db", Bytes: int64(len(idxData)), SHA256: idxSHA},
+			{Path: "value_vlog/value-l255-000001.log", Bytes: int64(len(segData)), SHA256: segSHA},
+		},
+	}
+	m, err := objstore.StageIncrementalSnapshot(ctx, nil, localDir, wrapped, "pfx", nil, objstore.PublishOptions{
+		SnapshotID:  "snap-metered-fs-key-rewrite",
+		Inventory:   inv,
+		Concurrency: 1,
+	})
+	if err != nil {
+		t.Fatalf("StageIncrementalSnapshot: %v", err)
+	}
+	if len(m.RemoteSegments) != 1 || m.RemoteSegments[0].ETag != wantETag {
+		t.Fatalf("RemoteSegments=%+v, want ETag %q", m.RemoteSegments, wantETag)
+	}
+}
+
 type condNoStreamRoutedStub struct {
 	inner *objstore.MemoryBackend
 }

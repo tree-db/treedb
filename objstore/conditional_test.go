@@ -3817,3 +3817,74 @@ func TestStageIncrementalSnapshot_TransparentFailoverWrapperRetries(t *testing.T
 		t.Fatalf("ETag mismatch: %q != %q", m1.RemoteSegments[0].ETag, m2.RemoteSegments[0].ETag)
 	}
 }
+
+type keyRewriteFSWrapper struct {
+	*objstore.FSBackend
+	prefix string
+}
+
+func (w keyRewriteFSWrapper) PutIfAbsent(ctx context.Context, key string, data []byte, contentType string) (string, error) {
+	return w.FSBackend.PutIfAbsent(ctx, w.prefix+key, data, contentType)
+}
+func (w keyRewriteFSWrapper) Stat(ctx context.Context, key string) (objstore.ObjectMeta, error) {
+	return w.FSBackend.Stat(ctx, w.prefix+key)
+}
+func (w keyRewriteFSWrapper) Get(ctx context.Context, key string) ([]byte, error) {
+	return w.FSBackend.Get(ctx, w.prefix+key)
+}
+func (w keyRewriteFSWrapper) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.FSBackend.GetWithETag(ctx, w.prefix+key)
+}
+
+func TestStageIncrementalSnapshot_KeyRewriteFSWrapperDoesNotPromoteSinglePass(t *testing.T) {
+	// PRRT_kwDOWSOVKs7JsdsL: embedding *FSBackend must NOT promote
+	// VerifyObjectSHA256 to bypass key translation during staging verification.
+	segData := []byte("fs-key-rewrite-translated-segment")
+	segSHA := testSHA256(segData)
+	idxData := []byte("idx-fs-key-rewrite")
+	segKey := "pfx/objects/" + segSHA[:2] + "/" + segSHA + "/value-l255-000001.log"
+
+	localDir := t.TempDir()
+	vlogDir := filepath.Join(localDir, "value_vlog")
+	if err := os.MkdirAll(vlogDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(localDir, "index.db"), idxData, 0o644); err != nil {
+		t.Fatalf("WriteFile index.db: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(vlogDir, "value-l255-000001.log"), segData, 0o644); err != nil {
+		t.Fatalf("WriteFile seg: %v", err)
+	}
+	fsb, err := objstore.NewFSBackend(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewFSBackend: %v", err)
+	}
+	ctx := context.Background()
+	wantETag, err := fsb.PutIfAbsent(ctx, "ns/"+segKey, segData, "application/octet-stream")
+	if err != nil {
+		t.Fatalf("seed translated key: %v", err)
+	}
+	// Seed a wrong decoy at the untranslated key.
+	if err := fsb.Put(ctx, segKey, bytes.Repeat([]byte("X"), len(segData)), "application/octet-stream"); err != nil {
+		t.Fatalf("seed untranslated decoy: %v", err)
+	}
+	w := keyRewriteFSWrapper{FSBackend: fsb, prefix: "ns/"}
+	inv := &objstore.SnapshotInventory{
+		SchemaVersion: objstore.SnapshotManifestSchemaVersion,
+		Files: []objstore.SnapshotFile{
+			{Path: "index.db", Bytes: int64(len(idxData)), SHA256: testSHA256(idxData)},
+			{Path: "value_vlog/value-l255-000001.log", Bytes: int64(len(segData)), SHA256: segSHA},
+		},
+	}
+	m, err := objstore.StageIncrementalSnapshot(ctx, nil, localDir, w, "pfx", nil, objstore.PublishOptions{
+		SnapshotID:  "snap-fs-key-rewrite",
+		Inventory:   inv,
+		Concurrency: 1,
+	})
+	if err != nil {
+		t.Fatalf("StageIncrementalSnapshot: %v", err)
+	}
+	if len(m.RemoteSegments) != 1 || m.RemoteSegments[0].ETag != wantETag {
+		t.Fatalf("RemoteSegments=%+v, want ETag %q", m.RemoteSegments, wantETag)
+	}
+}

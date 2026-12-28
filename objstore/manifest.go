@@ -228,18 +228,23 @@ func verifyObjectSHA256BoundedStream(ctx context.Context, fullKey string, rc io.
 	return normalizeETag(etag), nil
 }
 
-// SinglePassVerifier is optionally implemented by backends (such as *FSBackend
-// and meter wrappers around it) that verify exact byte length and SHA-256 and
-// return the strong ETag in a single bounded read pass with zero pre-hashing
-// and zero second-pass TOCTOU.
-type SinglePassVerifier interface {
-	VerifyObjectSHA256(ctx context.Context, key string, expectedSize int64, expectedSHA string) (etag string, bytesRead int64, err error)
+// RoutedSinglePassVerifier is optionally implemented by wrapper backends whose
+// single-pass verifier applies the same key routing and coherence rules as
+// Stat and Get. It uses a distinct method name so embedding *FSBackend never
+// accidentally promotes FSBackend.VerifyObjectSHA256 to an outer key-rewriting
+// wrapper.
+type RoutedSinglePassVerifier interface {
+	VerifyObjectSHA256Routed(ctx context.Context, key string, expectedSize int64, expectedSHA string) (etag string, bytesRead int64, err error)
 }
 
 func verifyExistingStreamOrFullRead(ctx context.Context, b Backend, fullKey string, expectedSize int64, expectedSHA string, requireETag bool) (string, error) {
 	ctx = withPrimaryOnlyReads(ctx)
-	if spv, ok := b.(SinglePassVerifier); ok {
-		etag, _, err := spv.VerifyObjectSHA256(ctx, fullKey, expectedSize, expectedSHA)
+	if fsb, ok := b.(*FSBackend); ok {
+		etag, _, err := fsb.VerifyObjectSHA256(ctx, fullKey, expectedSize, expectedSHA)
+		return etag, err
+	}
+	if rspv, ok := b.(RoutedSinglePassVerifier); ok {
+		etag, _, err := rspv.VerifyObjectSHA256Routed(ctx, fullKey, expectedSize, expectedSHA)
 		if err == nil || !errors.Is(err, errors.ErrUnsupported) {
 			return etag, err
 		}
@@ -440,8 +445,12 @@ func verifyExistingObjectSHA256Mode(ctx context.Context, b Backend, fullKey stri
 	if hb, ok := b.(*HTTPBackend); ok {
 		return hb.verifyObjectSHA256BoundedGet(ctx, fullKey, expectedSize, expectedSHA)
 	}
-	if spv, ok := b.(SinglePassVerifier); ok {
-		etag, _, spvErr := spv.VerifyObjectSHA256(ctx, fullKey, expectedSize, expectedSHA)
+	if fsb, ok := b.(*FSBackend); ok {
+		etag, _, err := fsb.VerifyObjectSHA256(ctx, fullKey, expectedSize, expectedSHA)
+		return etag, err
+	}
+	if rspv, ok := b.(RoutedSinglePassVerifier); ok {
+		etag, _, spvErr := rspv.VerifyObjectSHA256Routed(ctx, fullKey, expectedSize, expectedSHA)
 		if spvErr == nil || !errors.Is(spvErr, errors.ErrUnsupported) {
 			return etag, spvErr
 		}

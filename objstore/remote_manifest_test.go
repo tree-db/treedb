@@ -391,6 +391,196 @@ func TestVerifyExistingObjectSHA256_RejectsMidVerifyGrowth(t *testing.T) {
 	}
 }
 
+type customVerifyVRBackend struct {
+	*MemoryBackend
+	getCalls        int
+	vrCalls         int
+	lastExpectedETs []string
+	vrHook          func(offset int64, resp RangeResponse) RangeResponse
+	statMeta        ObjectMeta
+	hasStatMeta     bool
+}
+
+func (b *customVerifyVRBackend) Stat(ctx context.Context, key string) (ObjectMeta, error) {
+	if b.hasStatMeta {
+		return b.statMeta, nil
+	}
+	return b.MemoryBackend.Stat(ctx, key)
+}
+
+func (b *customVerifyVRBackend) Get(ctx context.Context, key string) ([]byte, error) {
+	b.getCalls++
+	return b.MemoryBackend.Get(ctx, key)
+}
+
+func (b *customVerifyVRBackend) GetRangeVerified(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (RangeResponse, error) {
+	b.vrCalls++
+	b.lastExpectedETs = append(b.lastExpectedETs, expectedETag)
+	resp, err := b.MemoryBackend.GetRangeVerified(ctx, key, offset, length, expectedSize, expectedETag)
+	if err != nil {
+		return RangeResponse{}, err
+	}
+	if b.vrHook != nil {
+		resp = b.vrHook(offset, resp)
+	}
+	return resp, nil
+}
+
+type emptyETagPlainBackend struct {
+	inner *MemoryBackend
+}
+
+func (b *emptyETagPlainBackend) Put(ctx context.Context, key string, data []byte, contentType string) error {
+	return b.inner.Put(ctx, key, data, contentType)
+}
+func (b *emptyETagPlainBackend) Get(ctx context.Context, key string) ([]byte, error) {
+	return b.inner.Get(ctx, key)
+}
+func (b *emptyETagPlainBackend) GetRange(ctx context.Context, key string, offset, length int64) ([]byte, error) {
+	return b.inner.GetRange(ctx, key, offset, length)
+}
+func (b *emptyETagPlainBackend) Stat(ctx context.Context, key string) (ObjectMeta, error) {
+	meta, err := b.inner.Stat(ctx, key)
+	return meta, err
+}
+
+func TestVerifyExistingObjectSHA256_EdgeCases(t *testing.T) {
+	ctx := context.Background()
+
+	// (a) meta.Size == -1 (unknown Content-Length) succeeds when GetRangeVerified reports exact TotalSize.
+	t.Run("unknown_size_verified_range", func(t *testing.T) {
+		data := []byte("unknown-size-body")
+		sha := sha256HexBytes(data)
+		b := &customVerifyVRBackend{
+			MemoryBackend: NewMemoryBackend(),
+			hasStatMeta:   true,
+			statMeta:      ObjectMeta{Size: -1, ETag: ""},
+		}
+		if err := b.Put(ctx, "k", data, "application/octet-stream"); err != nil {
+			t.Fatalf("Put: %v", err)
+		}
+		gotETag, err := verifyExistingObjectSHA256(ctx, b, "k", int64(len(data)), sha, b.statMeta, true)
+		if err != nil {
+			t.Fatalf("verifyExistingObjectSHA256: %v", err)
+		}
+		if b.getCalls != 0 || b.vrCalls != 1 {
+			t.Fatalf("calls: get=%d vr=%d, want get=0 vr=1", b.getCalls, b.vrCalls)
+		}
+		if gotETag == "" {
+			t.Fatal("expected ETag bound from GetRangeVerified response")
+		}
+	})
+
+	// (b) Small object <= 1 MiB on VerifiedRangeBackend uses GetRangeVerified (0 Get calls)
+	// and adopts the read's ETag rather than Stat's ETag.
+	t.Run("small_object_binds_read_etag", func(t *testing.T) {
+		data := []byte("small-verified-body")
+		sha := sha256HexBytes(data)
+		b := &customVerifyVRBackend{
+			MemoryBackend: NewMemoryBackend(),
+			hasStatMeta:   true,
+			statMeta:      ObjectMeta{Size: int64(len(data)), ETag: `"stale-stat-etag"`},
+			vrHook: func(_ int64, resp RangeResponse) RangeResponse {
+				resp.ETag = `"read-etag"`
+				return resp
+			},
+		}
+		if err := b.Put(ctx, "k", data, "application/octet-stream"); err != nil {
+			t.Fatalf("Put: %v", err)
+		}
+		// Pass empty meta.ETag so GetRangeVerified accepts the read's ETag without mismatching Stat's stale ETag.
+		gotETag, err := verifyExistingObjectSHA256(ctx, b, "k", int64(len(data)), sha, ObjectMeta{Size: int64(len(data)), ETag: ""}, true)
+		if err != nil {
+			t.Fatalf("verifyExistingObjectSHA256: %v", err)
+		}
+		if b.getCalls != 0 || b.vrCalls != 1 {
+			t.Fatalf("calls: get=%d vr=%d, want get=0 vr=1", b.getCalls, b.vrCalls)
+		}
+		if gotETag != `"read-etag"` {
+			t.Fatalf("gotETag=%q, want %q", gotETag, `"read-etag"`)
+		}
+	})
+
+	// (c) Empty Stat ETag still calls GetRangeVerified with expectedSize and pins chunk-0 ETag.
+	t.Run("empty_stat_etag_pins_chunk0", func(t *testing.T) {
+		data := bytes.Repeat([]byte("P"), (1<<20)+128)
+		sha := sha256HexBytes(data)
+		b := &customVerifyVRBackend{
+			MemoryBackend: NewMemoryBackend(),
+			hasStatMeta:   true,
+			statMeta:      ObjectMeta{Size: int64(len(data)), ETag: ""},
+		}
+		if err := b.Put(ctx, "k", data, "application/octet-stream"); err != nil {
+			t.Fatalf("Put: %v", err)
+		}
+		gotETag, err := verifyExistingObjectSHA256(ctx, b, "k", int64(len(data)), sha, b.statMeta, true)
+		if err != nil {
+			t.Fatalf("verifyExistingObjectSHA256: %v", err)
+		}
+		if b.vrCalls != 2 || len(b.lastExpectedETs) != 2 {
+			t.Fatalf("vrCalls=%d expectedETs=%v, want 2 calls", b.vrCalls, b.lastExpectedETs)
+		}
+		if b.lastExpectedETs[0] != "" || b.lastExpectedETs[1] != gotETag || gotETag == "" {
+			t.Fatalf("chunk ETag pinning mismatch: expectedETs=%v gotETag=%q", b.lastExpectedETs, gotETag)
+		}
+
+		// Mismatched TotalSize on chunk 0 is rejected even with empty Stat ETag.
+		bBad := &customVerifyVRBackend{
+			MemoryBackend: NewMemoryBackend(),
+			hasStatMeta:   true,
+			statMeta:      ObjectMeta{Size: int64(len(data)), ETag: ""},
+			vrHook: func(_ int64, resp RangeResponse) RangeResponse {
+				resp.TotalSize = int64(len(data)) + 1
+				return resp
+			},
+		}
+		if err := bBad.Put(ctx, "k", data, "application/octet-stream"); err != nil {
+			t.Fatalf("Put bad: %v", err)
+		}
+		if _, err := verifyExistingObjectSHA256(ctx, bBad, "k", int64(len(data)), sha, bBad.statMeta, true); !errors.Is(err, ErrPreconditionFailed) {
+			t.Fatalf("bad TotalSize err=%v, want ErrPreconditionFailed", err)
+		}
+	})
+
+	// (d) Non-VerifiedRangeBackend fallback returns empty ETag (never adopts post-Stat ETag).
+	t.Run("plain_fallback_returns_empty_etag", func(t *testing.T) {
+		data := bytes.Repeat([]byte("F"), (1<<20)+64)
+		sha := sha256HexBytes(data)
+		p := &emptyETagPlainBackend{inner: NewMemoryBackend()}
+		if err := p.Put(ctx, "k", data, "application/octet-stream"); err != nil {
+			t.Fatalf("Put: %v", err)
+		}
+		gotETag, err := verifyExistingObjectSHA256(ctx, p, "k", int64(len(data)), sha, ObjectMeta{}, false)
+		if err != nil {
+			t.Fatalf("verifyExistingObjectSHA256: %v", err)
+		}
+		if gotETag != "" {
+			t.Fatalf("plain fallback returned ETag %q, want empty", gotETag)
+		}
+	})
+
+	// (e) expectedSize == 0 on GetWithETagBackend binds ETag from GetWithETag (not Stat).
+	t.Run("zero_size_get_with_etag", func(t *testing.T) {
+		sha := sha256HexBytes(nil)
+		mem := NewMemoryBackend()
+		if err := mem.Put(ctx, "empty", nil, "application/octet-stream"); err != nil {
+			t.Fatalf("Put: %v", err)
+		}
+		wantMeta, err := mem.Stat(ctx, "empty")
+		if err != nil {
+			t.Fatalf("Stat: %v", err)
+		}
+		// Pass a stale Stat ETag; GetWithETag must return the actual read's ETag.
+		gotETag, err := verifyExistingObjectSHA256(ctx, mem, "empty", 0, sha, ObjectMeta{Size: 0, ETag: `"stale-stat"`}, true)
+		if err != nil {
+			t.Fatalf("verifyExistingObjectSHA256: %v", err)
+		}
+		if gotETag != wantMeta.ETag {
+			t.Fatalf("gotETag=%q, want %q", gotETag, wantMeta.ETag)
+		}
+	})
+}
+
 type concurrencySpyWrapper struct {
 	*MemoryBackend
 	inFlight    atomic.Int64

@@ -45,3 +45,32 @@ func TestCanceledRetry(t *testing.T) {
 		t.Fatal(calls, err)
 	}
 }
+
+func TestReadMissingVsMismatchedETag(t *testing.T) {
+	// Missing ETag when expected returns ErrMissingETag (which wraps ErrStale).
+	_, err := Read(context.Background(), 0, 2, 2, `"expected"`, func(context.Context, string, bool) (*http.Response, error) {
+		return &http.Response{
+			StatusCode: 206,
+			Header:     http.Header{"Content-Range": {"bytes 0-1/2"}},
+			Body:       io.NopCloser(strings.NewReader("xy")),
+		}, nil
+	})
+	if !errors.Is(err, ErrMissingETag) || !errors.Is(err, ErrStale) {
+		t.Fatalf("missing ETag err=%v, want ErrMissingETag wrapping ErrStale", err)
+	}
+
+	// Mismatched non-empty ETag returns ErrStale and MUST NOT match ErrMissingETag.
+	_, err = Read(context.Background(), 0, 2, 2, `"expected"`, func(context.Context, string, bool) (*http.Response, error) {
+		hdr := make(http.Header)
+		hdr.Set("Content-Range", "bytes 0-1/2")
+		hdr.Set("ETag", `"other"`)
+		return &http.Response{
+			StatusCode: 206,
+			Header:     hdr,
+			Body:       io.NopCloser(strings.NewReader("xy")),
+		}, nil
+	})
+	if !errors.Is(err, ErrStale) || errors.Is(err, ErrMissingETag) {
+		t.Fatalf("mismatched ETag err=%v, want ErrStale and not ErrMissingETag", err)
+	}
+}

@@ -2963,3 +2963,70 @@ func TestStageIncrementalSnapshot_WrappedHTTP200RangeFallback(t *testing.T) {
 		t.Fatalf("RemoteSegments=%+v, want ETag=%q", manifest.RemoteSegments, segETag)
 	}
 }
+
+func TestStageIncrementalSnapshot_MetaConflictWithoutHeadSupport(t *testing.T) {
+	// Finding 3 (#5074739042): conflict verification of an existing metadata
+	// archive on a wrapped *HTTPBackend must succeed even when HEAD/Stat fails
+	// (e.g. HTTP 405 Method Not Allowed) while GET succeeds.
+	localDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(localDir, "index.db"), []byte("idx-no-head"), 0o644); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+
+	var (
+		mu      sync.Mutex
+		objects = make(map[string][]byte)
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		key := strings.TrimPrefix(r.URL.Path, "/")
+		mu.Lock()
+		defer mu.Unlock()
+		switch r.Method {
+		case http.MethodHead:
+			w.WriteHeader(http.StatusMethodNotAllowed)
+		case http.MethodPut:
+			if r.Header.Get("If-None-Match") == "*" {
+				if _, exists := objects[key]; exists {
+					w.WriteHeader(http.StatusPreconditionFailed)
+					return
+				}
+			}
+			b, err := io.ReadAll(r.Body)
+			if err != nil {
+				w.WriteHeader(http.StatusInternalServerError)
+				return
+			}
+			objects[key] = b
+			w.Header().Set("ETag", `"`+testSHA256(b)+`"`)
+			w.WriteHeader(http.StatusOK)
+		case http.MethodGet:
+			b, ok := objects[key]
+			if !ok {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			w.Header().Set("Content-Length", fmt.Sprintf("%d", len(b)))
+			w.Header().Set("ETag", `"`+testSHA256(b)+`"`)
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(b)
+		default:
+			w.WriteHeader(http.StatusMethodNotAllowed)
+		}
+	}))
+	defer srv.Close()
+
+	wrapped := &wrappedHTTPBackend{HTTPBackend: objstore.NewHTTPBackend(srv.URL, srv.Client(), nil)}
+	ctx := context.Background()
+	opts := objstore.PublishOptions{SnapshotID: "snap-meta-no-head", Concurrency: 1}
+	m1, err := objstore.StageIncrementalSnapshot(ctx, nil, localDir, wrapped, "pfx", nil, opts)
+	if err != nil {
+		t.Fatalf("first StageIncrementalSnapshot: %v", err)
+	}
+	m2, err := objstore.StageIncrementalSnapshot(ctx, nil, localDir, wrapped, "pfx", nil, opts)
+	if err != nil {
+		t.Fatalf("retry StageIncrementalSnapshot (HEAD 405, GET 200): %v", err)
+	}
+	if m1.MetaSHA256 != m2.MetaSHA256 {
+		t.Fatalf("MetaSHA256 mismatch: %s != %s", m1.MetaSHA256, m2.MetaSHA256)
+	}
+}

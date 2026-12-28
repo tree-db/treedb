@@ -25,6 +25,7 @@ import (
 	"github.com/tree-db/compress/zstd"
 	treedb "treedb.dev"
 	"treedb.dev/engine/db"
+	"treedb.dev/internal/rangehttp"
 	"treedb.dev/internal/snapshotmeta"
 )
 
@@ -197,6 +198,72 @@ func verifyExistingFullRead(ctx context.Context, b Backend, fullKey string, expe
 	return "", nil
 }
 
+func isKnownVerifiedRangeBackend(b Backend) (VerifiedRangeBackend, bool) {
+	switch v := b.(type) {
+	case *FSBackend:
+		return v, true
+	case *MemoryBackend:
+		return v, true
+	default:
+		return nil, false
+	}
+}
+
+// verifyExistingObjectWithRangeSHA256 verifies expectedSize bytes and SHA-256
+// using bounded 1 MiB VerifiedRangeBackend.GetRangeVerified chunks. If any
+// range response omits its ETag (including rangehttp.ErrMissingETag when HEAD
+// returned one) or reports HTTP 200 (ignored Range), partial verification is
+// discarded and the object is verified with verifyExistingFullRead instead.
+// Genuine validator mismatches are rejected with ErrPreconditionFailed.
+func verifyExistingObjectWithRangeSHA256(ctx context.Context, b Backend, vr VerifiedRangeBackend, fullKey string, expectedSize int64, expectedSHA string, meta ObjectMeta) (string, error) {
+	verifiedETag := meta.ETag
+	h := sha256.New()
+	for off := int64(0); off < expectedSize; {
+		if ctx != nil {
+			if err := ctx.Err(); err != nil {
+				return "", err
+			}
+		}
+		chunkLen := verifyObjectChunkBytes
+		if rem := expectedSize - off; rem < chunkLen {
+			chunkLen = rem
+		}
+		resp, vrErr := vr.GetRangeVerified(ctx, fullKey, off, chunkLen, expectedSize, verifiedETag)
+		if vrErr != nil {
+			if errors.Is(vrErr, rangehttp.ErrMissingETag) {
+				return verifyExistingFullRead(ctx, b, fullKey, expectedSize, expectedSHA)
+			}
+			if errors.Is(vrErr, ErrRemoteSnapshotStale) {
+				if strings.Contains(vrErr.Error(), "got 200") {
+					return verifyExistingFullRead(ctx, b, fullKey, expectedSize, expectedSHA)
+				}
+				return "", fmt.Errorf("objstore: immutable object %q changed during verification: %w", fullKey, ErrPreconditionFailed)
+			}
+			return "", vrErr
+		}
+		if resp.TotalSize != expectedSize {
+			return "", fmt.Errorf("objstore: immutable object %q changed during verification (size %d != %d): %w", fullKey, resp.TotalSize, expectedSize, ErrPreconditionFailed)
+		}
+		if resp.ETag == "" {
+			return verifyExistingFullRead(ctx, b, fullKey, expectedSize, expectedSHA)
+		}
+		if verifiedETag == "" {
+			verifiedETag = resp.ETag
+		} else if !etagsMatch(resp.ETag, verifiedETag) {
+			return "", fmt.Errorf("objstore: immutable object %q changed during verification (etag mismatch): %w", fullKey, ErrPreconditionFailed)
+		}
+		if int64(len(resp.Data)) != chunkLen {
+			return "", fmt.Errorf("objstore: immutable object %q short range read at offset %d (got %d, want %d): %w", fullKey, off, len(resp.Data), chunkLen, ErrPreconditionFailed)
+		}
+		_, _ = h.Write(resp.Data)
+		off += chunkLen
+	}
+	if !strings.EqualFold(hex.EncodeToString(h.Sum(nil)), expectedSHA) {
+		return "", fmt.Errorf("objstore: immutable object %q already exists with different content: %w", fullKey, ErrPreconditionFailed)
+	}
+	return verifiedETag, nil
+}
+
 // verifyExistingObjectSHA256 verifies that the existing object at fullKey has
 // exact byte length expectedSize and SHA-256 digest expectedSHA, using Stat
 // first to reject known size mismatches before downloading bytes (treating
@@ -206,13 +273,15 @@ func verifyExistingFullRead(ctx context.Context, b Backend, fullKey string, expe
 //
 //   - On *HTTPBackend, uses a single bounded streaming GET (accepting HTTP 200
 //     without requiring HTTP 206 Range support) and binds the GET response ETag.
-//   - On other VerifiedRangeBackend implementations for expectedSize > 0, uses
-//     bounded 1 MiB GetRangeVerified chunks (requiring a consistent non-empty
-//     ETag across every chunk for multi-chunk reads). If Range is ignored with
-//     HTTP 200 (e.g. a wrapped *HTTPBackend), falls back to a full read.
-//   - On plain backends without VerifiedRangeBackend (or for expectedSize == 0),
-//     performs a single complete read via GetWithETag (falling back to Get on
-//     errors.ErrUnsupported or when absent) and returns only the read's ETag.
+//   - On concrete *FSBackend and *MemoryBackend for expectedSize > 0, uses
+//     bounded 1 MiB GetRangeVerified chunks (never blindly invoking promoted
+//     GetRangeVerified methods on custom wrappers that may rewrite keys).
+//     If a range response omits its ETag or ignores Range with HTTP 200,
+//     falls back to a single full read and binds only that read's ETag.
+//   - On unknown/custom wrappers (or when Stat is unsupported on conflict
+//     verification, or for expectedSize == 0), performs a single complete read
+//     via GetWithETag (falling back to Get on errors.ErrUnsupported or when
+//     absent) and returns only the read's ETag.
 func verifyExistingObjectSHA256(ctx context.Context, b Backend, fullKey string, expectedSize int64, expectedSHA string, meta ObjectMeta, hasMeta bool) (string, error) {
 	if ctx != nil {
 		if err := ctx.Err(); err != nil {
@@ -238,68 +307,24 @@ func verifyExistingObjectSHA256(ctx context.Context, b Backend, fullKey string, 
 	if !hasMeta {
 		meta, err = b.Stat(ctx, fullKey)
 		if err != nil {
-			return "", err
+			if ctx != nil && ctx.Err() != nil {
+				return "", ctx.Err()
+			}
+			if errors.Is(err, ErrNotFound) {
+				return "", err
+			}
+			return verifyExistingFullRead(ctx, b, fullKey, expectedSize, expectedSHA)
 		}
 		if meta.Size >= 0 && meta.Size != expectedSize {
 			return "", fmt.Errorf("objstore: immutable object %q size mismatch (got %d, want %d): %w", fullKey, meta.Size, expectedSize, ErrPreconditionFailed)
 		}
 	}
 
-	vr, hasVR := b.(VerifiedRangeBackend)
+	vr, hasVR := isKnownVerifiedRangeBackend(b)
 	if expectedSize == 0 || !hasVR {
 		return verifyExistingFullRead(ctx, b, fullKey, expectedSize, expectedSHA)
 	}
-
-	multiChunk := expectedSize > verifyObjectChunkBytes
-	verifiedETag := meta.ETag
-	anyChunkMissingETag := false
-	h := sha256.New()
-	for off := int64(0); off < expectedSize; {
-		if ctx != nil {
-			if err := ctx.Err(); err != nil {
-				return "", err
-			}
-		}
-		chunkLen := verifyObjectChunkBytes
-		if rem := expectedSize - off; rem < chunkLen {
-			chunkLen = rem
-		}
-		resp, vrErr := vr.GetRangeVerified(ctx, fullKey, off, chunkLen, expectedSize, verifiedETag)
-		if vrErr != nil {
-			if errors.Is(vrErr, ErrRemoteSnapshotStale) {
-				if strings.Contains(vrErr.Error(), "got 200") {
-					return verifyExistingFullRead(ctx, b, fullKey, expectedSize, expectedSHA)
-				}
-				return "", fmt.Errorf("objstore: immutable object %q changed during verification: %w", fullKey, ErrPreconditionFailed)
-			}
-			return "", vrErr
-		}
-		if resp.TotalSize != expectedSize {
-			return "", fmt.Errorf("objstore: immutable object %q changed during verification (size %d != %d): %w", fullKey, resp.TotalSize, expectedSize, ErrPreconditionFailed)
-		}
-		if resp.ETag == "" {
-			if multiChunk {
-				return "", fmt.Errorf("objstore: immutable object %q missing ETag during multi-chunk verification: %w", fullKey, ErrPreconditionFailed)
-			}
-			anyChunkMissingETag = true
-		} else if verifiedETag == "" {
-			verifiedETag = resp.ETag
-		} else if !etagsMatch(resp.ETag, verifiedETag) {
-			return "", fmt.Errorf("objstore: immutable object %q changed during verification (etag mismatch): %w", fullKey, ErrPreconditionFailed)
-		}
-		if int64(len(resp.Data)) != chunkLen {
-			return "", fmt.Errorf("objstore: immutable object %q short range read at offset %d (got %d, want %d): %w", fullKey, off, len(resp.Data), chunkLen, ErrPreconditionFailed)
-		}
-		_, _ = h.Write(resp.Data)
-		off += chunkLen
-	}
-	if !strings.EqualFold(hex.EncodeToString(h.Sum(nil)), expectedSHA) {
-		return "", fmt.Errorf("objstore: immutable object %q already exists with different content: %w", fullKey, ErrPreconditionFailed)
-	}
-	if anyChunkMissingETag {
-		return "", nil
-	}
-	return verifiedETag, nil
+	return verifyExistingObjectWithRangeSHA256(ctx, b, vr, fullKey, expectedSize, expectedSHA, meta)
 }
 
 // hashLocalFileOnly streams absPath directly into a SHA-256 hasher without

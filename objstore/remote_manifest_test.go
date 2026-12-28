@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -13,6 +14,7 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"treedb.dev/internal/rangehttp"
 	"treedb.dev/readonly/remote"
 )
 
@@ -384,7 +386,7 @@ func TestStageIncrementalSnapshot_BoundedVerifyExistingObjects(t *testing.T) {
 	fullKey := joinPrefixKey("pfx", "objects/"+sha[:2]+"/"+sha+"/value-l255-000001.log")
 	localDir := makeStageTestDir(t, map[string][]byte{"value-l255-000001.log": segData})
 
-	// (a) Inventory verify-after-Stat branch: matching object uses chunked GetRange.
+	// (a) Direct range verification uses bounded <= 1 MiB GetRangeVerified chunks (0 Get calls).
 	b := &spyVerifyBackend{MemoryBackend: NewMemoryBackend()}
 	if err := b.Put(context.Background(), fullKey, segData, "application/octet-stream"); err != nil {
 		t.Fatalf("seed object: %v", err)
@@ -396,14 +398,27 @@ func TestStageIncrementalSnapshot_BoundedVerifyExistingObjects(t *testing.T) {
 			{Path: "leaf_vlog/value-l255-000001.log", Bytes: segSize, SHA256: sha},
 		},
 	}
-	if _, err := StageIncrementalSnapshot(context.Background(), nil, localDir, b, "pfx", nil, PublishOptions{
-		SnapshotID: "snap-inv-range",
-		Inventory:  inv,
-	}); err != nil {
-		t.Fatalf("inventory StageIncrementalSnapshot: %v", err)
+	seedMeta, err := b.Stat(context.Background(), fullKey)
+	if err != nil {
+		t.Fatalf("Stat seed: %v", err)
+	}
+	if _, err := verifyExistingObjectWithRangeSHA256(context.Background(), b, b, fullKey, segSize, sha, seedMeta); err != nil {
+		t.Fatalf("verifyExistingObjectWithRangeSHA256: %v", err)
 	}
 	if b.getCalls != 0 || b.getRangeCalls != 3 || b.maxRangeLen > verifyObjectChunkBytes {
-		t.Fatalf("inventory verify calls: get=%d getRange=%d maxRangeLen=%d", b.getCalls, b.getRangeCalls, b.maxRangeLen)
+		t.Fatalf("range verify calls: get=%d getRange=%d maxRangeLen=%d", b.getCalls, b.getRangeCalls, b.maxRangeLen)
+	}
+
+	// (a2) Concrete *MemoryBackend through StageIncrementalSnapshot succeeds via inventory verify.
+	mem := NewMemoryBackend()
+	if err := mem.Put(context.Background(), fullKey, segData, "application/octet-stream"); err != nil {
+		t.Fatalf("seed mem: %v", err)
+	}
+	if _, err := StageIncrementalSnapshot(context.Background(), nil, localDir, mem, "pfx", nil, PublishOptions{
+		SnapshotID: "snap-inv-range-mem",
+		Inventory:  inv,
+	}); err != nil {
+		t.Fatalf("inventory StageIncrementalSnapshot (MemoryBackend): %v", err)
 	}
 
 	// (b) Inventory verify-after-Stat with size mismatch rejects with 0 downloads.
@@ -421,14 +436,13 @@ func TestStageIncrementalSnapshot_BoundedVerifyExistingObjects(t *testing.T) {
 		t.Fatalf("size mismatch must not download bytes: get=%d getRange=%d", bMismatch.getCalls, bMismatch.getRangeCalls)
 	}
 
-	// (c) 412 conflict verify branch: verifyExistingObjectSHA256 with hasMeta=false
-	// uses Stat + bounded GetRange chunks (0 full-object Get calls).
+	// (c) 412 conflict verify branch on direct range verifier uses bounded chunks (0 full-object Get calls).
 	b412 := &spyVerifyBackend{MemoryBackend: NewMemoryBackend(), force412: true}
 	if err := b412.Put(context.Background(), fullKey, segData, "application/octet-stream"); err != nil {
 		t.Fatalf("seed 412: %v", err)
 	}
-	if _, err := verifyExistingObjectSHA256(context.Background(), b412, fullKey, segSize, sha, ObjectMeta{}, false); err != nil {
-		t.Fatalf("verifyExistingObjectSHA256 (412 path): %v", err)
+	if _, err := verifyExistingObjectWithRangeSHA256(context.Background(), b412, b412, fullKey, segSize, sha, ObjectMeta{Size: segSize}); err != nil {
+		t.Fatalf("verifyExistingObjectWithRangeSHA256 (412 path): %v", err)
 	}
 	if b412.getCalls != 0 || b412.getRangeCalls != 3 || b412.maxRangeLen > verifyObjectChunkBytes {
 		t.Fatalf("412 verify calls: get=%d getRange=%d maxRangeLen=%d", b412.getCalls, b412.getRangeCalls, b412.maxRangeLen)
@@ -503,7 +517,11 @@ func TestVerifyExistingObjectSHA256_RejectsMidVerifyGrowth(t *testing.T) {
 	if err := vr.Put(context.Background(), fullKey, orig, "application/octet-stream"); err != nil {
 		t.Fatalf("seed vr: %v", err)
 	}
-	if _, err := verifyExistingObjectSHA256(context.Background(), vr, fullKey, segSize, sha, ObjectMeta{}, false); !errors.Is(err, ErrPreconditionFailed) {
+	vrMeta, err := vr.Stat(context.Background(), fullKey)
+	if err != nil {
+		t.Fatalf("Stat vr: %v", err)
+	}
+	if _, err := verifyExistingObjectWithRangeSHA256(context.Background(), vr, vr, fullKey, segSize, sha, vrMeta); !errors.Is(err, ErrPreconditionFailed) {
 		t.Fatalf("VerifiedRangeBackend mid-verify growth err=%v, want ErrPreconditionFailed", err)
 	}
 
@@ -589,9 +607,9 @@ func TestVerifyExistingObjectSHA256_EdgeCases(t *testing.T) {
 		if err := b.Put(ctx, "k", data, "application/octet-stream"); err != nil {
 			t.Fatalf("Put: %v", err)
 		}
-		gotETag, err := verifyExistingObjectSHA256(ctx, b, "k", int64(len(data)), sha, b.statMeta, true)
+		gotETag, err := verifyExistingObjectWithRangeSHA256(ctx, b, b, "k", int64(len(data)), sha, b.statMeta)
 		if err != nil {
-			t.Fatalf("verifyExistingObjectSHA256: %v", err)
+			t.Fatalf("verifyExistingObjectWithRangeSHA256: %v", err)
 		}
 		if b.getCalls != 0 || b.vrCalls != 1 {
 			t.Fatalf("calls: get=%d vr=%d, want get=0 vr=1", b.getCalls, b.vrCalls)
@@ -619,9 +637,9 @@ func TestVerifyExistingObjectSHA256_EdgeCases(t *testing.T) {
 			t.Fatalf("Put: %v", err)
 		}
 		// Pass empty meta.ETag so GetRangeVerified accepts the read's ETag without mismatching Stat's stale ETag.
-		gotETag, err := verifyExistingObjectSHA256(ctx, b, "k", int64(len(data)), sha, ObjectMeta{Size: int64(len(data)), ETag: ""}, true)
+		gotETag, err := verifyExistingObjectWithRangeSHA256(ctx, b, b, "k", int64(len(data)), sha, ObjectMeta{Size: int64(len(data)), ETag: ""})
 		if err != nil {
-			t.Fatalf("verifyExistingObjectSHA256: %v", err)
+			t.Fatalf("verifyExistingObjectWithRangeSHA256: %v", err)
 		}
 		if b.getCalls != 0 || b.vrCalls != 1 {
 			t.Fatalf("calls: get=%d vr=%d, want get=0 vr=1", b.getCalls, b.vrCalls)
@@ -643,9 +661,9 @@ func TestVerifyExistingObjectSHA256_EdgeCases(t *testing.T) {
 		if err := b.Put(ctx, "k", data, "application/octet-stream"); err != nil {
 			t.Fatalf("Put: %v", err)
 		}
-		gotETag, err := verifyExistingObjectSHA256(ctx, b, "k", int64(len(data)), sha, b.statMeta, true)
+		gotETag, err := verifyExistingObjectWithRangeSHA256(ctx, b, b, "k", int64(len(data)), sha, b.statMeta)
 		if err != nil {
-			t.Fatalf("verifyExistingObjectSHA256: %v", err)
+			t.Fatalf("verifyExistingObjectWithRangeSHA256: %v", err)
 		}
 		if b.vrCalls != 2 || len(b.lastExpectedETs) != 2 {
 			t.Fatalf("vrCalls=%d expectedETs=%v, want 2 calls", b.vrCalls, b.lastExpectedETs)
@@ -667,7 +685,7 @@ func TestVerifyExistingObjectSHA256_EdgeCases(t *testing.T) {
 		if err := bBad.Put(ctx, "k", data, "application/octet-stream"); err != nil {
 			t.Fatalf("Put bad: %v", err)
 		}
-		if _, err := verifyExistingObjectSHA256(ctx, bBad, "k", int64(len(data)), sha, bBad.statMeta, true); !errors.Is(err, ErrPreconditionFailed) {
+		if _, err := verifyExistingObjectWithRangeSHA256(ctx, bBad, bBad, "k", int64(len(data)), sha, bBad.statMeta); !errors.Is(err, ErrPreconditionFailed) {
 			t.Fatalf("bad TotalSize err=%v, want ErrPreconditionFailed", err)
 		}
 	})
@@ -798,8 +816,10 @@ func TestVerifyExistingObjectSHA256_EdgeCases(t *testing.T) {
 		}
 	})
 
-	// (g) Multi-chunk untagged read fails closed; single-chunk untagged returns "".
-	t.Run("sticky_missing_etag_across_chunks", func(t *testing.T) {
+	// (g) Multi-chunk or single-chunk range response omitting ETag falls back
+	// to a single authoritative full read returning the full read's ETag;
+	// genuine ETag mismatch is still rejected.
+	t.Run("missing_range_etag_falls_back_to_full_read", func(t *testing.T) {
 		multi := bytes.Repeat([]byte("S"), (1<<20)+128)
 		multiSHA := sha256HexBytes(multi)
 		b := &customVerifyVRBackend{
@@ -809,8 +829,6 @@ func TestVerifyExistingObjectSHA256_EdgeCases(t *testing.T) {
 			vrHook: func(offset int64, resp RangeResponse) RangeResponse {
 				if offset == 0 {
 					resp.ETag = ""
-				} else {
-					resp.ETag = `"chunk1-etag"`
 				}
 				return resp
 			},
@@ -818,30 +836,69 @@ func TestVerifyExistingObjectSHA256_EdgeCases(t *testing.T) {
 		if err := b.Put(ctx, "k-multi", multi, "application/octet-stream"); err != nil {
 			t.Fatalf("Put multi: %v", err)
 		}
-		if _, err := verifyExistingObjectSHA256(ctx, b, "k-multi", int64(len(multi)), multiSHA, b.statMeta, true); !errors.Is(err, ErrPreconditionFailed) {
-			t.Fatalf("multi-chunk untagged err=%v, want ErrPreconditionFailed", err)
+		wantMeta, _ := b.MemoryBackend.Stat(ctx, "k-multi")
+		gotETag, err := verifyExistingObjectWithRangeSHA256(ctx, b, b, "k-multi", int64(len(multi)), multiSHA, b.statMeta)
+		if err != nil {
+			t.Fatalf("multi-chunk missing ETag fallback err=%v", err)
+		}
+		if gotETag != wantMeta.ETag {
+			t.Fatalf("multi-chunk fallback gotETag=%q, want full read ETag %q", gotETag, wantMeta.ETag)
 		}
 
-		single := bytes.Repeat([]byte("T"), 64<<10)
-		singleSHA := sha256HexBytes(single)
-		bSingle := &customVerifyVRBackend{
+		// Actual non-empty ETag mismatch must still fail with ErrPreconditionFailed.
+		bMismatch := &customVerifyVRBackend{
 			MemoryBackend: NewMemoryBackend(),
 			hasStatMeta:   true,
-			statMeta:      ObjectMeta{Size: int64(len(single)), ETag: ""},
+			statMeta:      ObjectMeta{Size: int64(len(multi)), ETag: `"expected"`},
 			vrHook: func(_ int64, resp RangeResponse) RangeResponse {
-				resp.ETag = ""
+				resp.ETag = `"different"`
 				return resp
 			},
 		}
-		if err := bSingle.Put(ctx, "k-single", single, "application/octet-stream"); err != nil {
-			t.Fatalf("Put single: %v", err)
+		if err := bMismatch.Put(ctx, "k-multi", multi, "application/octet-stream"); err != nil {
+			t.Fatalf("Put mismatch: %v", err)
 		}
-		gotETag, err := verifyExistingObjectSHA256(ctx, bSingle, "k-single", int64(len(single)), singleSHA, bSingle.statMeta, true)
+		if _, err := verifyExistingObjectWithRangeSHA256(ctx, bMismatch, bMismatch, "k-multi", int64(len(multi)), multiSHA, bMismatch.statMeta); !errors.Is(err, ErrPreconditionFailed) {
+			t.Fatalf("mismatched ETag err=%v, want ErrPreconditionFailed", err)
+		}
+		// HEAD returned ETag, 206 omitted ETag (rangehttp.ErrMissingETag) -> fallback to full read.
+		bMissingErr := &errOnRangeVRBackend{
+			MemoryBackend: NewMemoryBackend(),
+			rangeErr:      fmt.Errorf("%w: expected \"head-etag\"", rangehttp.ErrMissingETag),
+		}
+		if err := bMissingErr.Put(ctx, "k-missing-err", multi, "application/octet-stream"); err != nil {
+			t.Fatalf("Put missing err: %v", err)
+		}
+		wantMissingMeta, _ := bMissingErr.MemoryBackend.Stat(ctx, "k-missing-err")
+		gotMissingETag, err := verifyExistingObjectWithRangeSHA256(ctx, bMissingErr, bMissingErr, "k-missing-err", int64(len(multi)), multiSHA, ObjectMeta{Size: int64(len(multi)), ETag: `"head-etag"`})
 		if err != nil {
-			t.Fatalf("single-chunk untagged verify: %v", err)
+			t.Fatalf("ErrMissingETag fallback err=%v", err)
 		}
-		if gotETag != "" {
-			t.Fatalf("single-chunk untagged gotETag=%q, want empty", gotETag)
+		if gotMissingETag != wantMissingMeta.ETag {
+			t.Fatalf("ErrMissingETag fallback gotETag=%q, want %q", gotMissingETag, wantMissingMeta.ETag)
+		}
+	})
+
+	// (k) Wrapper inheriting promoted GetRangeVerified without overriding it
+	// must NOT bypass its key-rewriting Stat/Get/GetWithETag methods.
+	t.Run("embedded_wrapper_inherits_range_preserves_key_routing", func(t *testing.T) {
+		data := bytes.Repeat([]byte("R"), (1<<20)+64)
+		sha := sha256HexBytes(data)
+		inner := NewMemoryBackend()
+		w := keyRewriteNoRangeOverride{MemoryBackend: inner, prefix: "ns/"}
+		if _, err := w.PutIfAbsent(ctx, "k", data, "application/octet-stream"); err != nil {
+			t.Fatalf("PutIfAbsent: %v", err)
+		}
+		wantMeta, err := inner.Stat(ctx, "ns/k")
+		if err != nil {
+			t.Fatalf("inner.Stat: %v", err)
+		}
+		gotETag, err := verifyExistingObjectSHA256(ctx, w, "k", int64(len(data)), sha, ObjectMeta{}, false)
+		if err != nil {
+			t.Fatalf("verifyExistingObjectSHA256(inherited range wrapper): %v", err)
+		}
+		if gotETag != wantMeta.ETag {
+			t.Fatalf("gotETag=%q, want %q", gotETag, wantMeta.ETag)
 		}
 	})
 
@@ -866,6 +923,33 @@ func TestVerifyExistingObjectSHA256_EdgeCases(t *testing.T) {
 			t.Fatalf("gotETag=%q, want empty", gotETag)
 		}
 	})
+}
+
+type errOnRangeVRBackend struct {
+	*MemoryBackend
+	rangeErr error
+}
+
+func (b *errOnRangeVRBackend) GetRangeVerified(context.Context, string, int64, int64, int64, string) (RangeResponse, error) {
+	return RangeResponse{}, b.rangeErr
+}
+
+type keyRewriteNoRangeOverride struct {
+	*MemoryBackend
+	prefix string
+}
+
+func (w keyRewriteNoRangeOverride) PutIfAbsent(ctx context.Context, key string, data []byte, contentType string) (string, error) {
+	return w.MemoryBackend.PutIfAbsent(ctx, w.prefix+key, data, contentType)
+}
+func (w keyRewriteNoRangeOverride) Stat(ctx context.Context, key string) (ObjectMeta, error) {
+	return w.MemoryBackend.Stat(ctx, w.prefix+key)
+}
+func (w keyRewriteNoRangeOverride) Get(ctx context.Context, key string) ([]byte, error) {
+	return w.MemoryBackend.Get(ctx, w.prefix+key)
+}
+func (w keyRewriteNoRangeOverride) GetWithETag(ctx context.Context, key string) ([]byte, string, error) {
+	return w.MemoryBackend.GetWithETag(ctx, w.prefix+key)
 }
 
 type keyRewriteFailoverWrapper struct {

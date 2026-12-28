@@ -13,6 +13,7 @@ import (
 
 var (
 	ErrStale       = errors.New("objstore: remote snapshot stale")
+	ErrMissingETag = fmt.Errorf("%w: missing ETag", ErrStale)
 	ErrUnavailable = errors.New("remote range unavailable")
 )
 
@@ -76,8 +77,13 @@ func validate(resp *http.Response, offset, end, size int64, etag string) (Result
 		return Result{}, fmt.Errorf("%w: unexpected Content-Range %d-%d/%d for %d-%d size %d", ErrStale, start, last, total, offset, end, size)
 	}
 	actual := strings.TrimSpace(resp.Header.Get("ETag"))
-	if etag != "" && actual != etag {
-		return Result{}, fmt.Errorf("%w: ETag %q != expected %q", ErrStale, actual, etag)
+	if etag != "" {
+		if actual == "" {
+			return Result{}, fmt.Errorf("%w: expected %q", ErrMissingETag, etag)
+		}
+		if actual != etag {
+			return Result{}, fmt.Errorf("%w: ETag %q != expected %q", ErrStale, actual, etag)
+		}
 	}
 	n := last - start + 1
 	if n == math.MaxInt64 {

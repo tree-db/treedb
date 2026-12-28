@@ -2093,7 +2093,7 @@ func buildCreateTableMetaWithProfile(
 				Message: fmt.Sprintf("UNIQUE constraints require a row schema on table %q", stmt.Name),
 			}
 		}
-		rejectDocArrayUniqueCol := func(colIdx int) error {
+		rejectDocUnsupportedUniqueCol := func(colIdx int) error {
 			if engine != collections.EngineDocument {
 				return nil
 			}
@@ -2102,6 +2102,12 @@ func buildCreateTableMetaWithProfile(
 				return &SQLStateError{
 					Code:    "0A000",
 					Message: fmt.Sprintf("UNIQUE constraints on array column %q are not supported on ENGINE = document table %q", col.Name, stmt.Name),
+				}
+			}
+			if mappedCols[colIdx].isVector {
+				return &SQLStateError{
+					Code:    "0A000",
+					Message: fmt.Sprintf("UNIQUE constraints on VECTOR column %q are not supported on ENGINE = document table %q", col.Name, stmt.Name),
 				}
 			}
 			return nil
@@ -2114,13 +2120,13 @@ func buildCreateTableMetaWithProfile(
 				if len(idx.Components) > 0 {
 					for _, comp := range idx.Components {
 						if colIdx, ok := colIdxByName[comp.Field]; ok {
-							if err := rejectDocArrayUniqueCol(colIdx); err != nil {
+							if err := rejectDocUnsupportedUniqueCol(colIdx); err != nil {
 								return err
 							}
 						}
 					}
 				} else if colIdx, ok := colIdxByName[idx.Field]; ok {
-					if err := rejectDocArrayUniqueCol(colIdx); err != nil {
+					if err := rejectDocUnsupportedUniqueCol(colIdx); err != nil {
 						return err
 					}
 				}
@@ -2269,7 +2275,7 @@ func buildCreateTableMetaWithProfile(
 							}
 						}
 						col := stmt.Columns[resolvedIdx]
-						if err := rejectDocArrayUniqueCol(resolvedIdx); err != nil {
+						if err := rejectDocUnsupportedUniqueCol(resolvedIdx); err != nil {
 							return err
 						}
 						if col.Nullable {

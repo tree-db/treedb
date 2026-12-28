@@ -438,39 +438,96 @@ func (m *multiKeyRing) KeyByID(keyID uint32) (cipher.AEAD, error) {
 	return nil, ErrKeyNotFound
 }
 
-type dirCipherEntry struct {
-	fc      *FrameCipher
-	ciphers []*FrameCipher
+type dirCipherRegistration struct {
+	id uint64
+	fc *FrameCipher
 }
 
-func pickBestDirCipher(ciphers []*FrameCipher) *FrameCipher {
-	if len(ciphers) == 0 {
+type dirCipherEntry struct {
+	fc   *FrameCipher
+	regs []dirCipherRegistration
+}
+
+func pickBestDirCipher(regs []dirCipherRegistration) *FrameCipher {
+	if len(regs) == 0 {
 		return nil
 	}
-	if len(ciphers) == 1 {
-		return ciphers[0]
+	if len(regs) == 1 {
+		return regs[0].fc
 	}
-	rings := make([]KeyRing, 0, len(ciphers))
-	for _, c := range ciphers {
-		if c != nil && c.ring != nil {
-			rings = append(rings, c.ring)
+	rings := make([]KeyRing, 0, len(regs))
+	for _, r := range regs {
+		if r.fc != nil && r.fc.ring != nil {
+			rings = append(rings, r.fc.ring)
 		}
 	}
 	if len(rings) == 0 {
-		return ciphers[len(ciphers)-1]
+		return regs[len(regs)-1].fc
 	}
 	fc, err := NewFrameCipher(&multiKeyRing{rings: rings})
 	if err != nil {
-		return ciphers[len(ciphers)-1]
+		return regs[len(regs)-1].fc
 	}
 	return fc
 }
 
 var (
+	nextDirCipherID  atomic.Uint64
 	activeDirCiphers atomic.Int32
 	dirCipherMu      sync.RWMutex
 	dirCiphers       = make(map[string]dirCipherEntry)
 )
+
+// RegisterDirCipherHandle associates fc with dir and returns an idempotent
+// unregister function bound strictly to that registration. Closing an older
+// handle on a shared directory removes only its own registration and preserves
+// every surviving handle's key coverage.
+func RegisterDirCipherHandle(dir string, fc *FrameCipher) func() {
+	if dir == "" || fc == nil {
+		return func() {}
+	}
+	clean := filepath.Clean(dir)
+	id := nextDirCipherID.Add(1)
+	dirCipherMu.Lock()
+	entry, ok := dirCiphers[clean]
+	if !ok {
+		activeDirCiphers.Add(1)
+	}
+	entry.regs = append(entry.regs, dirCipherRegistration{id: id, fc: fc})
+	entry.fc = pickBestDirCipher(entry.regs)
+	dirCiphers[clean] = entry
+	dirCipherMu.Unlock()
+
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			dirCipherMu.Lock()
+			defer dirCipherMu.Unlock()
+			entry, ok := dirCiphers[clean]
+			if !ok {
+				return
+			}
+			idx := -1
+			for i, r := range entry.regs {
+				if r.id == id {
+					idx = i
+					break
+				}
+			}
+			if idx < 0 {
+				return
+			}
+			entry.regs = append(entry.regs[:idx], entry.regs[idx+1:]...)
+			if len(entry.regs) == 0 {
+				delete(dirCiphers, clean)
+				activeDirCiphers.Add(-1)
+			} else {
+				entry.fc = pickBestDirCipher(entry.regs)
+				dirCiphers[clean] = entry
+			}
+		})
+	}
+}
 
 // RegisterDirCipher associates an optional FrameCipher with a database root
 // directory so auxiliary segment layers (such as .tca column assets) can
@@ -478,6 +535,7 @@ var (
 // Registrations are tracked per handle so closing one read-only handle on a
 // shared directory restores the surviving handle's cipher and never strips key
 // coverage. Passing nil pops one registration and removes the entry when empty.
+// Prefer RegisterDirCipherHandle when closing handles may occur out of order.
 func RegisterDirCipher(dir string, fc *FrameCipher) {
 	if dir == "" {
 		return
@@ -487,25 +545,26 @@ func RegisterDirCipher(dir string, fc *FrameCipher) {
 	defer dirCipherMu.Unlock()
 	if fc == nil {
 		if entry, ok := dirCiphers[clean]; ok {
-			if len(entry.ciphers) > 0 {
-				entry.ciphers = entry.ciphers[:len(entry.ciphers)-1]
+			if len(entry.regs) > 0 {
+				entry.regs = entry.regs[:len(entry.regs)-1]
 			}
-			if len(entry.ciphers) == 0 {
+			if len(entry.regs) == 0 {
 				delete(dirCiphers, clean)
 				activeDirCiphers.Add(-1)
 			} else {
-				entry.fc = pickBestDirCipher(entry.ciphers)
+				entry.fc = pickBestDirCipher(entry.regs)
 				dirCiphers[clean] = entry
 			}
 		}
 		return
 	}
+	id := nextDirCipherID.Add(1)
 	entry, ok := dirCiphers[clean]
 	if !ok {
 		activeDirCiphers.Add(1)
 	}
-	entry.ciphers = append(entry.ciphers, fc)
-	entry.fc = pickBestDirCipher(entry.ciphers)
+	entry.regs = append(entry.regs, dirCipherRegistration{id: id, fc: fc})
+	entry.fc = pickBestDirCipher(entry.regs)
 	dirCiphers[clean] = entry
 }
 

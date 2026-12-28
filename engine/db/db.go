@@ -142,6 +142,7 @@ type DB struct {
 	mvccAdmission                     mvccadmission.Authority
 	valueLogManager                   *valuelog.Manager
 	frameCipher                       *crypto.FrameCipher
+	dirCipherUnregister               func()
 	valueLogIdentityPins              *rootpublication.IdentityPinRegistry
 	snapshotViewRO                    atomic.Pointer[snapshotView]
 	_                                 [120]byte
@@ -3683,16 +3684,15 @@ func openWithLock(opts Options, lock *lockfile.Lock, nativeSemanticOwner bool) (
 	if err != nil {
 		return nil, err
 	}
-	dirCipherRegistered := false
+	var dirCipherUnreg func()
 	if frameCipher != nil {
 		vm.SetCipher(frameCipher)
-		crypto.RegisterDirCipher(opts.Dir, frameCipher)
-		dirCipherRegistered = true
+		dirCipherUnreg = crypto.RegisterDirCipherHandle(opts.Dir, frameCipher)
 	}
 	dirCipherTransferred := false
 	defer func() {
-		if dirCipherRegistered && !dirCipherTransferred {
-			crypto.UnregisterDirCipher(opts.Dir)
+		if dirCipherUnreg != nil && !dirCipherTransferred {
+			dirCipherUnreg()
 		}
 	}()
 	gen.startupManager, db.valueLogManager = vm, vm
@@ -3769,6 +3769,7 @@ func openWithLock(opts Options, lock *lockfile.Lock, nativeSemanticOwner bool) (
 
 		valueLogManager:                vm,
 		frameCipher:                    frameCipher,
+		dirCipherUnregister:            dirCipherUnreg,
 		valueLogIdentityPins:           valueLogIdentityPins,
 		lock:                           lock,
 		adaptive:                       adaptiveCtrl,
@@ -4777,8 +4778,9 @@ func (db *DB) closeAfterHooks() (outcome, cleanup error) {
 		db.retainOriginalCleanupError(err)
 		cleanupFailed(err)
 	}
-	if db.frameCipher != nil {
-		crypto.UnregisterDirCipher(db.dir)
+	if db.dirCipherUnregister != nil {
+		db.dirCipherUnregister()
+		db.dirCipherUnregister = nil
 	}
 	if db.ghostManager != nil {
 		db.closeGhostManagerCompletionV6(true)

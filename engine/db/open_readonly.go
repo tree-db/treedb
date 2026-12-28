@@ -121,18 +121,9 @@ func openReadOnly(opts Options) (result *DB, retErr error) {
 	if err != nil {
 		return nil, wrapReadOnlyValueLogRecoveryError(err)
 	}
-	dirCipherRegistered := false
 	if frameCipher != nil {
 		vm.SetCipher(frameCipher)
-		crypto.RegisterDirCipher(opts.Dir, frameCipher)
-		dirCipherRegistered = true
 	}
-	dirCipherTransferred := false
-	defer func() {
-		if dirCipherRegistered && !dirCipherTransferred {
-			crypto.UnregisterDirCipher(opts.Dir)
-		}
-	}()
 	gen.startupManager, db.valueLogManager = vm, vm
 	if err := vm.AddScanDirForBoundedRecovery(layout.leafVLogDir); err != nil {
 		return nil, wrapReadOnlyValueLogRecoveryError(err)
@@ -243,7 +234,6 @@ func openReadOnly(opts Options) (result *DB, retErr error) {
 	db.initializeLeafGenerationManifestStore(layout.leafVLogDir, valueLogIdentityPins)
 	db.idx.Store(gen)
 	gen.startupConstructed = true
-	dirCipherTransferred = true
 
 	gen.zipper.SetFillTargets(opts.LeafFillTargetPPM, opts.InternalFillTargetPPM)
 	gen.zipper.SetPiggybackCompaction(!opts.DisablePiggybackCompaction)
@@ -310,9 +300,14 @@ func openReadOnly(opts Options) (result *DB, retErr error) {
 	db.publishSnapshotView(gen, initialState, vm, nil)
 
 	// No WAL replay, no background workers in read-only mode.
+	// Publish the handle's cipher into the directory-wide registry only after
+	// all startup validation completes so an in-progress or failing read-only
+	// open with conflicting keys never disrupts an active reader.
 	db.bootstrapNegativeFilter(opts.NegativeLookupFilterBytes)
+	if frameCipher != nil {
+		db.dirCipherUnregister = crypto.RegisterDirCipherHandle(opts.Dir, frameCipher)
+	}
 	remoteColTransferred = true
-	dirCipherTransferred = true
 	return db, nil
 }
 
@@ -499,18 +494,9 @@ func openReadOnlyNoLockWithRegistryV6(opts Options, valueLogIdentityPins *rootpu
 	if err != nil {
 		return nil, wrapReadOnlyValueLogRecoveryError(err)
 	}
-	dirCipherRegistered := false
 	if frameCipher != nil {
 		vm.SetCipher(frameCipher)
-		crypto.RegisterDirCipher(opts.Dir, frameCipher)
-		dirCipherRegistered = true
 	}
-	dirCipherTransferred := false
-	defer func() {
-		if dirCipherRegistered && !dirCipherTransferred {
-			crypto.UnregisterDirCipher(opts.Dir)
-		}
-	}()
 	gen.startupManager, db.valueLogManager = vm, vm
 	if err := vm.AddScanDirForBoundedRecovery(layout.leafVLogDir); err != nil {
 		return nil, wrapReadOnlyValueLogRecoveryError(err)
@@ -620,7 +606,6 @@ func openReadOnlyNoLockWithRegistryV6(opts Options, valueLogIdentityPins *rootpu
 	db.initializeLeafGenerationManifestStore(layout.leafVLogDir, valueLogIdentityPins)
 	db.idx.Store(gen)
 	gen.startupConstructed = true
-	dirCipherTransferred = true
 
 	gen.zipper.SetFillTargets(opts.LeafFillTargetPPM, opts.InternalFillTargetPPM)
 	gen.zipper.SetPiggybackCompaction(!opts.DisablePiggybackCompaction)
@@ -686,9 +671,14 @@ func openReadOnlyNoLockWithRegistryV6(opts Options, valueLogIdentityPins *rootpu
 	db.state.Store(initialState)
 	db.publishSnapshotView(gen, initialState, vm, nil)
 
+	// Publish the handle's cipher into the directory-wide registry only after
+	// all startup validation completes so an in-progress or failing read-only
+	// open with conflicting keys never disrupts an active reader.
 	db.bootstrapNegativeFilter(opts.NegativeLookupFilterBytes)
+	if frameCipher != nil {
+		db.dirCipherUnregister = crypto.RegisterDirCipherHandle(opts.Dir, frameCipher)
+	}
 	remoteColTransferred = true
-	dirCipherTransferred = true
 	return db, nil
 }
 

@@ -176,3 +176,73 @@ func BenchmarkFrameCipherSealOpen4096(b *testing.B) {
 		}
 	}
 }
+
+func TestRegisterDirCipherHandle_UnregistersExactHandleOutOfOrder(t *testing.T) {
+	dir := t.TempDir()
+	ring1, err := NewSingleKeyRing(1, testKey(0x11))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ring2, err := NewSingleKeyRing(2, testKey(0x22))
+	if err != nil {
+		t.Fatal(err)
+	}
+	fc1, err := NewFrameCipher(ring1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fc2, err := NewFrameCipher(ring2)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var aadBuf [16]byte
+	aad := AppendValueLogAAD(aadBuf[:0], 9, 128)
+	ct1, err := fc1.SealFrame(nil, []byte("from-ring-1"), aad)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ct2, err := fc2.SealFrame(nil, []byte("from-ring-2"), aad)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	unreg1 := RegisterDirCipherHandle(dir, fc1)
+	unreg2 := RegisterDirCipherHandle(dir, fc2)
+	t.Cleanup(func() {
+		unreg2()
+		unreg1()
+	})
+
+	// While both handles are open, merged cipher decrypts both keys.
+	merged := DirCipher(dir)
+	if merged == nil {
+		t.Fatal("expected merged DirCipher")
+	}
+	if pt1, err := merged.OpenFrame(nil, ct1, aad); err != nil || string(pt1) != "from-ring-1" {
+		t.Fatalf("merged OpenFrame(ct1) = (%q, %v)", pt1, err)
+	}
+	if pt2, err := merged.OpenFrame(nil, ct2, aad); err != nil || string(pt2) != "from-ring-2" {
+		t.Fatalf("merged OpenFrame(ct2) = (%q, %v)", pt2, err)
+	}
+
+	// Close OLDER handle first: newer handle's key 2 MUST remain active while
+	// closed handle's key 1 is removed. Calling unreg1 again must be a no-op.
+	unreg1()
+	unreg1()
+	after := DirCipher(dir)
+	if after == nil {
+		t.Fatal("expected surviving DirCipher after closing older handle")
+	}
+	if pt2, err := after.OpenFrame(nil, ct2, aad); err != nil || string(pt2) != "from-ring-2" {
+		t.Fatalf("surviving OpenFrame(ct2) = (%q, %v)", pt2, err)
+	}
+	if _, err := after.OpenFrame(nil, ct1, aad); !errors.Is(err, ErrKeyNotFound) {
+		t.Fatalf("expected closed handle key 1 removed (ErrKeyNotFound), got %v", err)
+	}
+
+	unreg2()
+	if got := DirCipher(dir); got != nil {
+		t.Fatalf("expected nil DirCipher after all handles closed, got %v", got)
+	}
+}

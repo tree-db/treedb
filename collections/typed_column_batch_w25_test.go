@@ -274,6 +274,161 @@ func TestW25CloneColumnDeclaredValuesIntoNoAliasingAndSelfClone(t *testing.T) {
 	}
 }
 
+func TestW25CloneColumnDeclaredValuesIntoShiftedMixedOwnerCompaction(t *testing.T) {
+	// 1. Exact Codex repro: mixed-owner compaction merging column-part-owned A
+	//    ahead of row-owned [B, C] into row.Values (cap reserved for full schema).
+	t.Run("shifted_float32_vectors", func(t *testing.T) {
+		backing := make([]columnDeclaredValue, 2, 3)
+		vecB := []float32{2, 20, 200}
+		vecC := []float32{3, 30, 300}
+		backing[0] = columnDeclaredValue{Type: ColumnStoreValueFloat32Vector, Present: true, Float32Vector: vecB}
+		backing[1] = columnDeclaredValue{Type: ColumnStoreValueFloat32Vector, Present: true, Float32Vector: vecC}
+
+		vecA := []float32{1, 10, 100}
+		fullValues := []columnDeclaredValue{
+			{Type: ColumnStoreValueFloat32Vector, Present: true, Float32Vector: vecA},
+			backing[0],
+			backing[1],
+		}
+		got := cloneColumnDeclaredValuesInto(backing, fullValues)
+		want := []columnDeclaredValue{
+			{Type: ColumnStoreValueFloat32Vector, Present: true, Float32Vector: []float32{1, 10, 100}},
+			{Type: ColumnStoreValueFloat32Vector, Present: true, Float32Vector: []float32{2, 20, 200}},
+			{Type: ColumnStoreValueFloat32Vector, Present: true, Float32Vector: []float32{3, 30, 300}},
+		}
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("shifted float32 clone corrupted data:\ngot:  %+v\nwant: %+v", got, want)
+		}
+		// Mutating inputs after clone must not mutate cloned values.
+		vecA[0], vecB[0], vecC[0] = -1, -2, -3
+		if got[0].Float32Vector[0] != 1 || got[1].Float32Vector[0] != 2 || got[2].Float32Vector[0] != 3 {
+			t.Fatalf("shifted clone retained alias to source: %+v", got)
+		}
+	})
+
+	// 2. Shifted DenseNumericVector, Bytes, Uint32List, AdjacencyList.
+	t.Run("shifted_other_slice_fields", func(t *testing.T) {
+		denseB, denseC := []byte{20, 21}, []byte{30, 31}
+		bytesB, bytesC := []byte{22, 23}, []byte{32, 33}
+		u32B, u32C := []uint32{200, 201}, []uint32{300, 301}
+		adjB, adjC := []uint32{210, 211}, []uint32{310, 311}
+		rowVals := make([]columnDeclaredValue, 2, 3)
+		rowVals[0] = columnDeclaredValue{
+			Present:            true,
+			DenseNumericVector: denseB,
+			Bytes:              bytesB,
+			Uint32List:         u32B,
+			AdjacencyList:      adjB,
+		}
+		rowVals[1] = columnDeclaredValue{
+			Present:            true,
+			DenseNumericVector: denseC,
+			Bytes:              bytesC,
+			Uint32List:         u32C,
+			AdjacencyList:      adjC,
+		}
+		fullValues := []columnDeclaredValue{
+			{
+				Present:            true,
+				DenseNumericVector: []byte{10, 11},
+				Bytes:              []byte{12, 13},
+				Uint32List:         []uint32{100, 101},
+				AdjacencyList:      []uint32{110, 111},
+			},
+			rowVals[0],
+			rowVals[1],
+		}
+		got := cloneColumnDeclaredValuesInto(rowVals, fullValues)
+		want := []columnDeclaredValue{
+			{Present: true, DenseNumericVector: []byte{10, 11}, Bytes: []byte{12, 13}, Uint32List: []uint32{100, 101}, AdjacencyList: []uint32{110, 111}},
+			{Present: true, DenseNumericVector: []byte{20, 21}, Bytes: []byte{22, 23}, Uint32List: []uint32{200, 201}, AdjacencyList: []uint32{210, 211}},
+			{Present: true, DenseNumericVector: []byte{30, 31}, Bytes: []byte{32, 33}, Uint32List: []uint32{300, 301}, AdjacencyList: []uint32{310, 311}},
+		}
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("shifted slice fields corrupted data:\ngot:  %+v\nwant: %+v", got, want)
+		}
+	})
+
+	// 3. Same-index cross-field aliasing: prev[0].Bytes overlaps values[0].StringBytes.
+	t.Run("same_index_bytes_stringbytes_overlap", func(t *testing.T) {
+		shared := []byte("hello-world")
+		rowVals := []columnDeclaredValue{
+			{Type: ColumnStoreValueBytes, Present: true, Bytes: shared},
+		}
+		fullValues := []columnDeclaredValue{
+			{Type: ColumnStoreValueString, Present: true, Bytes: []byte("NEW-BYTES!!"), StringBytes: shared},
+		}
+		got := cloneColumnDeclaredValuesInto(rowVals, fullValues)
+		if !bytes.Equal(got[0].Bytes, []byte("NEW-BYTES!!")) || got[0].String != "hello-world" {
+			t.Fatalf("Bytes/StringBytes overlap corrupted string: bytes=%q str=%q", got[0].Bytes, got[0].String)
+		}
+	})
+
+	// 4. Cross-field slab sub-slice overlap: prev[0].DenseNumericVector overlaps values[1].Bytes.
+	t.Run("cross_field_slab_subslice_overlap", func(t *testing.T) {
+		slab := []byte{1, 2, 3, 4, 5, 6}
+		rowVals := make([]columnDeclaredValue, 1, 2)
+		rowVals[0] = columnDeclaredValue{Type: ColumnStoreValueUint8Vector, Present: true, DenseNumericVector: slab[0:4]}
+		fullValues := []columnDeclaredValue{
+			{Type: ColumnStoreValueUint8Vector, Present: true, DenseNumericVector: []byte{9, 9, 9, 9}},
+			{Type: ColumnStoreValueBytes, Present: true, Bytes: slab[2:6]},
+		}
+		got := cloneColumnDeclaredValuesInto(rowVals, fullValues)
+		if !bytes.Equal(got[0].DenseNumericVector, []byte{9, 9, 9, 9}) || !bytes.Equal(got[1].Bytes, []byte{3, 4, 5, 6}) {
+			t.Fatalf("cross-field slab overlap corrupted data: got[0]=%v got[1]=%v", got[0].DenseNumericVector, got[1].Bytes)
+		}
+	})
+
+	// 5. Partial reuse where prev[0] is too small for A, while prev[1] is reusable and overlaps values[2].
+	t.Run("partial_reuse_shifted_tail", func(t *testing.T) {
+		vecB := []float32{2, 20}
+		vecC := []float32{3, 30}
+		rowVals := make([]columnDeclaredValue, 2, 3)
+		rowVals[0] = columnDeclaredValue{Type: ColumnStoreValueFloat32Vector, Present: true, Float32Vector: vecB}
+		rowVals[1] = columnDeclaredValue{Type: ColumnStoreValueFloat32Vector, Present: true, Float32Vector: vecC}
+		fullValues := []columnDeclaredValue{
+			{Type: ColumnStoreValueFloat32Vector, Present: true, Float32Vector: []float32{1, 2, 3, 4}},
+			{Type: ColumnStoreValueFloat32Vector, Present: true, Float32Vector: vecB},
+			{Type: ColumnStoreValueFloat32Vector, Present: true, Float32Vector: vecC},
+		}
+		got := cloneColumnDeclaredValuesInto(rowVals, fullValues)
+		if !reflect.DeepEqual(got[0].Float32Vector, []float32{1, 2, 3, 4}) ||
+			!reflect.DeepEqual(got[1].Float32Vector, []float32{2, 20}) ||
+			!reflect.DeepEqual(got[2].Float32Vector, []float32{3, 30}) {
+			t.Fatalf("partial reuse shifted tail corrupted data: %+v", got)
+		}
+	})
+
+	// 6. Pre-aliased destination slices (out[0].Bytes shares backing with out[1].Bytes).
+	t.Run("pre_aliased_dst_slices", func(t *testing.T) {
+		shared := []byte{0, 0, 0, 0}
+		out := []columnDeclaredValue{
+			{Type: ColumnStoreValueBytes, Present: true, Bytes: shared},
+			{Type: ColumnStoreValueBytes, Present: true, Bytes: shared},
+		}
+		src := []columnDeclaredValue{
+			{Type: ColumnStoreValueBytes, Present: true, Bytes: []byte{1, 2, 3, 4}},
+			{Type: ColumnStoreValueBytes, Present: true, Bytes: []byte{5, 6, 7, 8}},
+		}
+		got := cloneColumnDeclaredValuesInto(out, src)
+		if !bytes.Equal(got[0].Bytes, []byte{1, 2, 3, 4}) || !bytes.Equal(got[1].Bytes, []byte{5, 6, 7, 8}) {
+			t.Fatalf("pre-aliased dst slices corrupted data: got[0]=%v got[1]=%v", got[0].Bytes, got[1].Bytes)
+		}
+	})
+
+	// 7. Shifted []columnDeclaredValue slice headers (out = buf[1:3], values = buf[0:3]).
+	t.Run("shifted_outer_slice_headers", func(t *testing.T) {
+		buf := make([]columnDeclaredValue, 4)
+		buf[0] = columnDeclaredValue{Type: ColumnStoreValueInt64, Present: true, Int64: 1}
+		buf[1] = columnDeclaredValue{Type: ColumnStoreValueInt64, Present: true, Int64: 2}
+		buf[2] = columnDeclaredValue{Type: ColumnStoreValueInt64, Present: true, Int64: 3}
+		got := cloneColumnDeclaredValuesInto(buf[1:3], buf[0:3])
+		if got[0].Int64 != 1 || got[1].Int64 != 2 || got[2].Int64 != 3 {
+			t.Fatalf("shifted outer slice headers corrupted data: %+v", got)
+		}
+	})
+}
+
 func BenchmarkW25PrepareTypedColumnAdapterBatchFloat32Vector(b *testing.B) {
 	opts, allCols, rows := w25Float32VectorBatchFixture(256, 384, 128)
 	source := newTypedColumnDeclaredRowSource(allCols, rows)

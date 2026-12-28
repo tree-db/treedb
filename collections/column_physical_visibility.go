@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"sort"
+	"unsafe"
 
 	backenddb "treedb.dev/engine/db"
 )
@@ -491,6 +492,188 @@ func cloneColumnDeclaredValues(values []columnDeclaredValue) []columnDeclaredVal
 	return cloneColumnDeclaredValuesInto(make([]columnDeclaredValue, 0, len(values)), values)
 }
 
+const (
+	cloneDeclaredValueFieldFloat32 uint8 = iota + 1
+	cloneDeclaredValueFieldDenseNumeric
+	cloneDeclaredValueFieldUint32List
+	cloneDeclaredValueFieldAdjacencyList
+	cloneDeclaredValueFieldBytes
+	cloneDeclaredValueFieldStringBytes
+)
+
+type cloneDeclaredValueByteRange struct {
+	start    uintptr
+	end      uintptr
+	rowIdx   int
+	fieldTag uint8
+}
+
+func cloneDeclaredValueSliceByteRange[T any](s []T) (start, end uintptr) {
+	if len(s) == 0 {
+		return 0, 0
+	}
+	var zero T
+	start = uintptr(unsafe.Pointer(unsafe.SliceData(s)))
+	end = start + uintptr(len(s))*unsafe.Sizeof(zero)
+	return start, end
+}
+
+func cloneDeclaredValueByteRangesOverlap(aStart, aEnd, bStart, bEnd uintptr) bool {
+	return aStart < bEnd && bStart < aEnd
+}
+
+func cloneDeclaredValueHeadersShiftedOverlap(out, values []columnDeclaredValue) bool {
+	if len(out) == 0 || len(values) == 0 {
+		return false
+	}
+	outStart, outEnd := cloneDeclaredValueSliceByteRange(out)
+	valStart, valEnd := cloneDeclaredValueSliceByteRange(values)
+	return outStart != valStart && cloneDeclaredValueByteRangesOverlap(outStart, outEnd, valStart, valEnd)
+}
+
+func cloneDeclaredValueCollectSourceRanges(values []columnDeclaredValue, dst []cloneDeclaredValueByteRange) ([]cloneDeclaredValueByteRange, uintptr, uintptr) {
+	var minStart, maxEnd uintptr
+	add := func(start, end uintptr, rowIdx int, fieldTag uint8) {
+		if start == end {
+			return
+		}
+		if len(dst) == 0 {
+			minStart = start
+			maxEnd = end
+		} else {
+			if start < minStart {
+				minStart = start
+			}
+			if end > maxEnd {
+				maxEnd = end
+			}
+		}
+		dst = append(dst, cloneDeclaredValueByteRange{
+			start:    start,
+			end:      end,
+			rowIdx:   rowIdx,
+			fieldTag: fieldTag,
+		})
+	}
+	for i := range values {
+		v := &values[i]
+		s, e := cloneDeclaredValueSliceByteRange(v.Float32Vector)
+		add(s, e, i, cloneDeclaredValueFieldFloat32)
+		s, e = cloneDeclaredValueSliceByteRange(v.DenseNumericVector)
+		add(s, e, i, cloneDeclaredValueFieldDenseNumeric)
+		s, e = cloneDeclaredValueSliceByteRange(v.Uint32List)
+		add(s, e, i, cloneDeclaredValueFieldUint32List)
+		s, e = cloneDeclaredValueSliceByteRange(v.AdjacencyList)
+		add(s, e, i, cloneDeclaredValueFieldAdjacencyList)
+		s, e = cloneDeclaredValueSliceByteRange(v.Bytes)
+		add(s, e, i, cloneDeclaredValueFieldBytes)
+		s, e = cloneDeclaredValueSliceByteRange(v.StringBytes)
+		add(s, e, i, cloneDeclaredValueFieldStringBytes)
+	}
+	return dst, minStart, maxEnd
+}
+
+// cloneDeclaredValueReuseHasAlias reports whether any reusable out[i] backing
+// buffer (for i < prevLen) overlaps either:
+//   - a different source slice (j != i or field != dstField) in values, such as
+//     shifted mixed-owner compaction merging [B, C] into [A, B, C], or
+//   - another reusable out backing buffer.
+//
+// Same-index, same-field aliasing (e.g. out[i] == values[i]) remains allowed
+// because Go's copy handles single-slice overlap safely.
+func cloneDeclaredValueReuseHasAlias(out []columnDeclaredValue, prevLen int, values []columnDeclaredValue) bool {
+	if prevLen <= 0 || len(values) == 0 {
+		return false
+	}
+	limit := prevLen
+	if limit > len(values) {
+		limit = len(values)
+	}
+
+	var srcStack [32]cloneDeclaredValueByteRange
+	srcRanges, srcMin, srcMax := cloneDeclaredValueCollectSourceRanges(values, srcStack[:0])
+
+	var dstStack [32]cloneDeclaredValueByteRange
+	dstRanges := dstStack[:0]
+	var dstMin, dstMax uintptr
+
+	checkDst := func(start, end uintptr, rowIdx int, fieldTag uint8) bool {
+		if len(srcRanges) > 0 && cloneDeclaredValueByteRangesOverlap(start, end, srcMin, srcMax) {
+			for k := range srcRanges {
+				r := srcRanges[k]
+				if r.rowIdx == rowIdx && r.fieldTag == fieldTag {
+					continue
+				}
+				if cloneDeclaredValueByteRangesOverlap(start, end, r.start, r.end) {
+					return true
+				}
+			}
+		}
+		if len(dstRanges) > 0 && cloneDeclaredValueByteRangesOverlap(start, end, dstMin, dstMax) {
+			for k := range dstRanges {
+				r := dstRanges[k]
+				if cloneDeclaredValueByteRangesOverlap(start, end, r.start, r.end) {
+					return true
+				}
+			}
+		}
+		if len(dstRanges) == 0 {
+			dstMin = start
+			dstMax = end
+		} else {
+			if start < dstMin {
+				dstMin = start
+			}
+			if end > dstMax {
+				dstMax = end
+			}
+		}
+		dstRanges = append(dstRanges, cloneDeclaredValueByteRange{
+			start:    start,
+			end:      end,
+			rowIdx:   rowIdx,
+			fieldTag: fieldTag,
+		})
+		return false
+	}
+
+	for i := 0; i < limit; i++ {
+		v := &values[i]
+		prev := &out[i]
+		if n := len(v.Float32Vector); n > 0 && cloneDeclaredValueCanReuseCap(cap(prev.Float32Vector), n, cloneDeclaredValueMinRetainFloat32Cap) {
+			s, e := cloneDeclaredValueSliceByteRange(prev.Float32Vector[:n])
+			if checkDst(s, e, i, cloneDeclaredValueFieldFloat32) {
+				return true
+			}
+		}
+		if n := len(v.DenseNumericVector); n > 0 && cloneDeclaredValueCanReuseCap(cap(prev.DenseNumericVector), n, cloneDeclaredValueMinRetainByteCap) {
+			s, e := cloneDeclaredValueSliceByteRange(prev.DenseNumericVector[:n])
+			if checkDst(s, e, i, cloneDeclaredValueFieldDenseNumeric) {
+				return true
+			}
+		}
+		if n := len(v.Uint32List); n > 0 && cloneDeclaredValueCanReuseCap(cap(prev.Uint32List), n, cloneDeclaredValueMinRetainUint32Cap) {
+			s, e := cloneDeclaredValueSliceByteRange(prev.Uint32List[:n])
+			if checkDst(s, e, i, cloneDeclaredValueFieldUint32List) {
+				return true
+			}
+		}
+		if n := len(v.AdjacencyList); n > 0 && cloneDeclaredValueCanReuseCap(cap(prev.AdjacencyList), n, cloneDeclaredValueMinRetainUint32Cap) {
+			s, e := cloneDeclaredValueSliceByteRange(prev.AdjacencyList[:n])
+			if checkDst(s, e, i, cloneDeclaredValueFieldAdjacencyList) {
+				return true
+			}
+		}
+		if n := len(v.Bytes); n > 0 && cloneDeclaredValueCanReuseCap(cap(prev.Bytes), n, cloneDeclaredValueMinRetainByteCap) {
+			s, e := cloneDeclaredValueSliceByteRange(prev.Bytes[:n])
+			if checkDst(s, e, i, cloneDeclaredValueFieldBytes) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func cloneColumnDeclaredValuesInto(out []columnDeclaredValue, values []columnDeclaredValue) []columnDeclaredValue {
 	if len(values) == 0 {
 		return out[:0]
@@ -501,6 +684,12 @@ func cloneColumnDeclaredValuesInto(out []columnDeclaredValue, values []columnDec
 		prevLen = 0
 	} else {
 		out = out[:len(values)]
+		if cloneDeclaredValueHeadersShiftedOverlap(out, values) {
+			out = make([]columnDeclaredValue, len(values))
+			prevLen = 0
+		} else if prevLen > 0 && cloneDeclaredValueReuseHasAlias(out, prevLen, values) {
+			prevLen = 0
+		}
 	}
 
 	// Pass 1: count total fresh slab elements needed for fields that cannot

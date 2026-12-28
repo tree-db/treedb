@@ -110,10 +110,15 @@ func readAllWithSizeHint(r io.Reader, sizeHint int64) ([]byte, error) {
 	if sizeHint <= 0 || sizeHint > int64(math.MaxInt) {
 		return io.ReadAll(r)
 	}
+	const maxReadChunk = 1 << 20
 	buf := make([]byte, int(sizeHint))
 	n := 0
 	for n < len(buf) {
-		rn, err := r.Read(buf[n:])
+		end := n + maxReadChunk
+		if end > len(buf) {
+			end = len(buf)
+		}
+		rn, err := r.Read(buf[n:end])
 		n += rn
 		if err != nil {
 			if err == io.EOF {
@@ -360,8 +365,11 @@ func verifyExistingStreamOrFullRead(ctx context.Context, b Backend, fullKey stri
 	}
 	if rspv, ok := b.(RoutedSinglePassVerifier); ok {
 		etag, _, err := rspv.VerifyObjectSHA256Routed(ctx, fullKey, expectedSize, expectedSHA)
-		if err == nil || !errors.Is(err, errors.ErrUnsupported) {
-			return etag, err
+		if err == nil {
+			return retryVerifiedRangeIfMissingStrongETag(ctx, b, fullKey, expectedSize, expectedSHA, etag, requireETag)
+		}
+		if !errors.Is(err, errors.ErrUnsupported) {
+			return "", err
 		}
 	}
 	if rs, ok := b.(RoutedStreamGetWithETagBackend); ok {
@@ -389,7 +397,7 @@ func verifyExistingFullRead(ctx context.Context, b Backend, fullKey string, expe
 			if int64(len(existing)) != expectedSize || !strings.EqualFold(sha256HexBytes(existing), expectedSHA) {
 				return "", fmt.Errorf("objstore: immutable object %q already exists with different content: %w", fullKey, ErrPreconditionFailed)
 			}
-			return readETag, nil
+			return retryVerifiedRangeIfMissingStrongETag(ctx, b, fullKey, expectedSize, expectedSHA, readETag, requireETag)
 		}
 		if !errors.Is(gweErr, errors.ErrUnsupported) {
 			return "", gweErr
@@ -400,7 +408,7 @@ func verifyExistingFullRead(ctx context.Context, b Backend, fullKey string, expe
 			if int64(len(existing)) != expectedSize || !strings.EqualFold(sha256HexBytes(existing), expectedSHA) {
 				return "", fmt.Errorf("objstore: immutable object %q already exists with different content: %w", fullKey, ErrPreconditionFailed)
 			}
-			return readETag, nil
+			return retryVerifiedRangeIfMissingStrongETag(ctx, b, fullKey, expectedSize, expectedSHA, readETag, requireETag)
 		}
 		if !errors.Is(gweErr, errors.ErrUnsupported) {
 			return "", gweErr
@@ -612,8 +620,11 @@ func verifyExistingObjectSHA256Mode(ctx context.Context, b Backend, fullKey stri
 	}
 	if rspv, ok := b.(RoutedSinglePassVerifier); ok {
 		etag, _, spvErr := rspv.VerifyObjectSHA256Routed(ctx, fullKey, expectedSize, expectedSHA)
-		if spvErr == nil || !errors.Is(spvErr, errors.ErrUnsupported) {
-			return etag, spvErr
+		if spvErr == nil {
+			return retryVerifiedRangeIfMissingStrongETag(ctx, b, fullKey, expectedSize, expectedSHA, etag, requireETag)
+		}
+		if !errors.Is(spvErr, errors.ErrUnsupported) {
+			return "", spvErr
 		}
 	}
 	if !hasMeta {
@@ -1726,6 +1737,10 @@ func StageIncrementalSnapshot(ctx context.Context, d *treedb.DB, localDir string
 				}
 				if tried {
 					if vErr == nil {
+						vETag, vErr = retryVerifiedRangeIfMissingStrongETag(workCtx, authBackend, fullKey, size, sha, vETag, requireRangeETag)
+						if vErr != nil {
+							return RemoteObjectRef{}, vErr
+						}
 						vETag = normalizeETag(vETag)
 						if requireRangeETag && !isStrongETag(vETag) {
 							return RemoteObjectRef{}, fmt.Errorf("objstore: verified staging for range-backed object %q requires a strong nonempty ETag from the verifying read (got %q): %w", fullKey, vETag, ErrPreconditionFailed)

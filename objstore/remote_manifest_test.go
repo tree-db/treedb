@@ -1775,6 +1775,144 @@ func TestReadAllWithSizeHint(t *testing.T) {
 	if err != nil || !bytes.Equal(got, zero) {
 		t.Fatalf("zero: got=%q err=%v", got, err)
 	}
+
+	// PRRT_kwDOWSOVKs7JzSOw: large hinted reads must be bounded per Read call
+	// so ctxReader checks cancellation promptly between chunks.
+	var (
+		maxRead int
+		reads   int
+	)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	const largeHint = (2 << 20) + 123
+	chunkR := &cancelAfterReadReader{
+		remaining: largeHint,
+		onRead: func(n int) {
+			reads++
+			if n > maxRead {
+				maxRead = n
+			}
+			if reads == 1 {
+				cancel()
+			}
+		},
+	}
+	if _, err := readAllWithSizeHint(newCtxReader(ctx, chunkR), largeHint); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled large read err=%v, want context.Canceled", err)
+	}
+	if maxRead > 1<<20 {
+		t.Fatalf("maxRead=%d, want <= %d", maxRead, 1<<20)
+	}
+}
+
+type cancelAfterReadReader struct {
+	remaining int
+	onRead    func(n int)
+}
+
+func (r *cancelAfterReadReader) Read(p []byte) (int, error) {
+	if r.onRead != nil {
+		r.onRead(len(p))
+	}
+	if r.remaining <= 0 {
+		return 0, io.EOF
+	}
+	n := len(p)
+	if n > r.remaining {
+		n = r.remaining
+	}
+	r.remaining -= n
+	return n, nil
+}
+
+type weakETagRoutedRangeBackend struct {
+	*MemoryBackend
+	returnETag  string
+	rangeETag   string
+	rangeCalled int
+}
+
+func (b *weakETagRoutedRangeBackend) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	data, _, err := b.MemoryBackend.GetWithETag(ctx, key)
+	return data, b.returnETag, err
+}
+
+func (b *weakETagRoutedRangeBackend) VerifyObjectSHA256Routed(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	data, err := b.MemoryBackend.Get(ctx, key)
+	if err != nil {
+		return "", 0, err
+	}
+	if int64(len(data)) != expectedSize || !strings.EqualFold(sha256HexBytes(data), expectedSHA) {
+		return "", int64(len(data)), ErrPreconditionFailed
+	}
+	return b.returnETag, int64(len(data)), nil
+}
+
+func (b *weakETagRoutedRangeBackend) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (RangeResponse, error) {
+	b.rangeCalled++
+	rr, err := b.MemoryBackend.GetRangeVerified(ctx, key, offset, length, expectedSize, "")
+	if err != nil {
+		return RangeResponse{}, err
+	}
+	rr.ETag = b.rangeETag
+	return rr, nil
+}
+
+func TestVerifyExisting_WeakETagFallsBackToRoutedVerifiedRange(t *testing.T) {
+	// PRRT_kwDOWSOVKs7JzSOu / PRRT_kwDOWSOVKs7JzSO4: buffered GetWithETagRouted
+	// and single-pass VerifyObjectSHA256Routed returning an empty or weak ETag
+	// retry via GetRangeVerifiedRouted when requireETag is true.
+	ctx := context.Background()
+	segData := []byte("weak-etag-routed-range-fallback")
+	segSHA := sha256HexBytes(segData)
+
+	// (a) verifyExistingFullRead -> GetWithETagRouted returning weak ETag.
+	bFull := &weakETagRoutedRangeBackend{
+		MemoryBackend: NewMemoryBackend(),
+		returnETag:    `W/"weak"`,
+		rangeETag:     `"strong-full"`,
+	}
+	if err := bFull.Put(ctx, "pfx/obj", segData, ""); err != nil {
+		t.Fatalf("Put: %v", err)
+	}
+	gotETag, err := verifyExistingFullRead(ctx, bFull, "pfx/obj", int64(len(segData)), segSHA, true)
+	if err != nil || gotETag != `"strong-full"` || bFull.rangeCalled != 1 {
+		t.Fatalf("verifyExistingFullRead = (%q, %v) rangeCalled=%d, want (\"strong-full\", nil, 1)", gotETag, err, bFull.rangeCalled)
+	}
+
+	// (b) StageIncrementalSnapshot inventory-backed fast path -> VerifyObjectSHA256Routed returning empty ETag.
+	bStage := &weakETagRoutedRangeBackend{
+		MemoryBackend: NewMemoryBackend(),
+		returnETag:    "",
+		rangeETag:     `"strong-stage"`,
+	}
+	localDir := makeStageTestDir(t, map[string][]byte{"value-l255-000001.log": segData})
+	idxData, err := os.ReadFile(filepath.Join(localDir, "index.db"))
+	if err != nil {
+		t.Fatalf("ReadFile index.db: %v", err)
+	}
+	segKey := "pfx/objects/" + segSHA[:2] + "/" + segSHA + "/value-l255-000001.log"
+	if err := bStage.Put(ctx, segKey, segData, ""); err != nil {
+		t.Fatalf("seed seg: %v", err)
+	}
+	inv := &SnapshotInventory{
+		SchemaVersion: SnapshotManifestSchemaVersion,
+		Files: []SnapshotFile{
+			{Path: "index.db", Bytes: int64(len(idxData)), SHA256: sha256HexBytes(idxData)},
+			{Path: "leaf_vlog/value-l255-000001.log", Bytes: int64(len(segData)), SHA256: segSHA},
+		},
+	}
+	m, err := StageIncrementalSnapshot(ctx, nil, localDir, bStage, "pfx", nil, PublishOptions{
+		SnapshotID:  "snap-weak-spv-range-fb",
+		Inventory:   inv,
+		Concurrency: 1,
+	})
+	if err != nil {
+		t.Fatalf("StageIncrementalSnapshot: %v", err)
+	}
+	if len(m.RemoteSegments) != 1 || m.RemoteSegments[0].ETag != `"strong-stage"` || bStage.rangeCalled != 1 {
+		t.Fatalf("RemoteSegments=%+v rangeCalled=%d, want ETag \"strong-stage\" and rangeCalled=1", m.RemoteSegments, bStage.rangeCalled)
+	}
 }
 
 func TestFSBackend_ObjectETagFromFileCtx_RejectsSizeChanges(t *testing.T) {

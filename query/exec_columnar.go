@@ -1408,7 +1408,7 @@ func (cp *CompiledPlan) execColumnarGroupBy(
 	hasResidualFilter := len(residualFilter) > 0
 	hasFastFilter := hasPushedFilter && !hasResidualFilter
 	isCountOnlyFastPath := len(cp.groupKeys) == 0 && len(cp.preProject) == 0 && len(cp.groupAggs) == 1 && cp.groupAggs[0].op == AggCountStar && hasFastFilter
-	if isCountOnlyFastPath && len(zonePreds) > 0 && fastFilterHasDictPred(fastFilter) {
+	if isCountOnlyFastPath && maxScan <= 0 && len(zonePreds) > 0 && fastFilterHasDictPred(fastFilter) {
 		filteredZone := make([]collections.ColumnZonePredicate, 0, len(zonePreds))
 		for _, zp := range zonePreds {
 			if zp.Op != collections.ColumnZoneOpLike {

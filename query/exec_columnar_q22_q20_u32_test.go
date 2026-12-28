@@ -55,20 +55,24 @@ func TestQ22AndQ20_LazyLikeAndDictCodesU32(t *testing.T) {
 	wantQ22MinTitle := make(map[string]string)
 	wantQ22Cnt := make(map[string]int64)
 
-	for i := 0; i < 400; i++ {
+	// Insert >= 2,048 distinct Title and URL values in one part with mixed
+	// empty/non-empty SearchPhrase values inside each granule and < 25% surviving
+	// rows so Q22 exercises the lazy 3-state dictionary LIKE LUT.
+	const numRows = 2200
+	for i := 0; i < numRows; i++ {
 		phrase := ""
-		if i%3 != 0 {
+		if i%2 == 0 {
 			phrase = fmt.Sprintf("query-%d", i%5)
 		}
-		title := fmt.Sprintf("Page %d", i)
-		if i%4 == 0 {
-			title = fmt.Sprintf("Google News %d", i%7)
+		title := fmt.Sprintf("Page unique title %04d", i)
+		if i%6 == 0 {
+			title = fmt.Sprintf("Google News item %04d", i)
 		}
-		url := fmt.Sprintf("https://example.org/p/%d", i%11)
-		if i%10 == 0 {
-			url = fmt.Sprintf("https://www.google.com/s/%d", i%3)
-		} else if i%15 == 0 {
-			url = fmt.Sprintf("https://blog.google/post/%d", i%2)
+		url := fmt.Sprintf("https://example.org/p/%04d", i)
+		if i%12 == 0 {
+			url = fmt.Sprintf("https://www.google.com/s/%04d", i)
+		} else if i%18 == 0 {
+			url = fmt.Sprintf("https://blog.google/post/%04d", i)
 		}
 		uid := int64(1000 + (i % 13))
 
@@ -121,7 +125,7 @@ func TestQ22AndQ20_LazyLikeAndDictCodesU32(t *testing.T) {
 			Neq(Field("SearchPhrase"), Lit(StringValue(""))),
 			And(
 				Like(Field("Title"), "%Google%"),
-				Not(Like(Field("URL"), "%.google.%")),
+				&Expr{Kind: ExprLike, Child: Field("URL"), Pattern: "%.google.%", Negated: true},
 			),
 		),
 		GroupBy: &GroupBySpec{
@@ -139,9 +143,13 @@ func TestQ22AndQ20_LazyLikeAndDictCodesU32(t *testing.T) {
 	if err != nil {
 		t.Fatalf("compile q22: %v", err)
 	}
+	beforeLazy := lazyDictLikeLazyHits.Load()
 	res22, err := cp22.Execute(ctx)
 	if err != nil {
 		t.Fatalf("exec q22: %v", err)
+	}
+	if lazyDictLikeLazyHits.Load() <= beforeLazy {
+		t.Fatalf("expected Q22 to hit lazy 3-state dict LIKE LUT (before=%d after=%d)", beforeLazy, lazyDictLikeLazyHits.Load())
 	}
 	if len(res22.Rows) != len(wantQ22Groups) {
 		t.Fatalf("q22 rows=%d want=%d", len(res22.Rows), len(wantQ22Groups))
@@ -280,5 +288,101 @@ func TestDictDistinct_RebindsZonePredIdxAfterDroppingLike(t *testing.T) {
 		if gotU := row.Values[1].I64; gotU != int64(len(want[k])) {
 			t.Fatalf("key=%q distinct=%d want=%d", k, gotU, len(want[k]))
 		}
+	}
+}
+
+// Regression test: when MaxScanDocs > 0, LIKE zone pruning must stay enabled on
+// both count-only and partitioned COUNT(DISTINCT) paths so nonmatching parts are
+// rejected before scan accounting.
+func TestLikeZonePruningPreservedWithMaxScanDocs(t *testing.T) {
+	ctx := context.Background()
+	d, cleanup, err := treedb.OpenBackendWithCachedLeafLog(treedb.Options{Dir: t.TempDir()})
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	defer func() {
+		_ = d.Close()
+		cleanup()
+	}()
+	mgr := collections.NewCollectionManager(d)
+	var colOpts collections.CollectionOptions
+	if err := json.Unmarshal([]byte(`{
+		"document_format": "json",
+		"primary_layout": "column_shredded",
+		"column_store": {
+			"enabled": true,
+			"retained_payload": "non-column",
+			"profile_support": "benchmark-relaxed",
+			"columns": [
+				{"name": "SearchPhrase", "path": "SearchPhrase", "value_type": "string", "dictionary": true, "nullable": false, "owner": "typed_column_part"},
+				{"name": "URL", "path": "URL", "value_type": "string", "dictionary": true, "nullable": false, "owner": "typed_column_part"},
+				{"name": "UserID", "path": "UserID", "value_type": "int64", "nullable": false, "owner": "typed_column_part"}
+			]
+		}
+	}`), &colOpts); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if _, err := mgr.CreateCollection(&collections.CollectionMeta{Name: "like_maxscan", Options: colOpts}); err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	col, err := mgr.OpenCollection("like_maxscan")
+	if err != nil {
+		t.Fatalf("open col: %v", err)
+	}
+
+	// Part 1: 200 nonmatching rows.
+	var ids1, docs1 [][]byte
+	for i := 0; i < 200; i++ {
+		ids1 = append(ids1, []byte(fmt.Sprintf("nm-%04d", i)))
+		docs1 = append(docs1, []byte(fmt.Sprintf(`{"SearchPhrase":"p%d","URL":"https://other.example/%d","UserID":%d}`, i%3, i, i)))
+	}
+	if _, err := col.InsertBatch(ids1, docs1); err != nil {
+		t.Fatalf("InsertBatch nonmatching: %v", err)
+	}
+	// Part 2: 10 matching rows.
+	var ids2, docs2 [][]byte
+	for i := 0; i < 10; i++ {
+		ids2 = append(ids2, []byte(fmt.Sprintf("m-%04d", i)))
+		docs2 = append(docs2, []byte(fmt.Sprintf(`{"SearchPhrase":"hit%d","URL":"https://www.google.com/%d","UserID":%d}`, i%2, i, i)))
+	}
+	if _, err := col.InsertBatch(ids2, docs2); err != nil {
+		t.Fatalf("InsertBatch matching: %v", err)
+	}
+
+	// Count-only with tight MaxScanDocs=50 (must prune the 200-row nonmatching part).
+	qCount := QueryPlan{
+		Filter:  Like(Field("URL"), "%google%"),
+		GroupBy: &GroupBySpec{Aggs: []AggSpec{{Name: "c", Op: AggCountStar}}},
+	}
+	cpCount, err := Compile(col, mgr, qCount, QueryOptions{NullSemantics: NullSemanticsSQL, Workers: 1, MaxScanDocs: 50})
+	if err != nil {
+		t.Fatalf("compile count: %v", err)
+	}
+	resCount, err := cpCount.Execute(ctx)
+	if err != nil {
+		t.Fatalf("count with MaxScanDocs=50 failed: %v", err)
+	}
+	if len(resCount.Rows) != 1 || resCount.Rows[0].Values[0].I64 != 10 {
+		t.Fatalf("count got=%+v want=10", resCount.Rows)
+	}
+
+	// Partitioned COUNT(DISTINCT) with tight MaxScanDocs=50.
+	qDist := QueryPlan{
+		Filter: Like(Field("URL"), "%google%"),
+		GroupBy: &GroupBySpec{
+			Keys: []NamedExpr{{Name: "SearchPhrase", Expr: Field("SearchPhrase")}},
+			Aggs: []AggSpec{{Name: "u", Op: AggCountDistinct, Expr: Field("UserID")}},
+		},
+	}
+	cpDist, err := Compile(col, mgr, qDist, QueryOptions{NullSemantics: NullSemanticsSQL, Workers: 1, MaxScanDocs: 50})
+	if err != nil {
+		t.Fatalf("compile dist: %v", err)
+	}
+	resDist, err := cpDist.Execute(ctx)
+	if err != nil {
+		t.Fatalf("dist with MaxScanDocs=50 failed: %v", err)
+	}
+	if len(resDist.Rows) != 2 {
+		t.Fatalf("dist rows=%d want=2 got=%+v", len(resDist.Rows), resDist.Rows)
 	}
 }

@@ -2509,7 +2509,7 @@ func (cp *CompiledPlan) execColumnarDictKeyPartitionedCountDistinct(
 	pressureWatermark := (maxMem * 3) / 4
 	tinyBudget := maxMem > 0 && maxMem < 1<<20
 
-	if hasFastFilter && len(zonePreds) > 0 && fastFilterHasDictPred(fastFilter) {
+	if hasFastFilter && maxScan <= 0 && len(zonePreds) > 0 && fastFilterHasDictPred(fastFilter) {
 		filteredZone := make([]collections.ColumnZonePredicate, 0, len(zonePreds))
 		for _, zp := range zonePreds {
 			if zp.Op != collections.ColumnZoneOpLike {

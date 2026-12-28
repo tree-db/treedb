@@ -21,6 +21,14 @@ func prefetchReadBatch8(ptrs *[8]*byte) {
 // lazy 3rd-byte check on nLen>=3) when supported, or AVX2 (32 B/iter, lazy 3rd-byte
 // check on nLen>=3), falling back to bytes.Index for short tails or non-AVX2 hosts.
 func indexNeedleFast(arena, needle []byte, offA, offB int) int {
+	offC := offB
+	if len(needle) >= 3 {
+		_, _, offC = pickThreeByteOffsets(needle)
+	}
+	return indexNeedleFast3(arena, needle, offA, offB, offC)
+}
+
+func indexNeedleFast3(arena, needle []byte, offA, offB, offC int) int {
 	nLen := len(needle)
 	if nLen == 0 {
 		return 0
@@ -39,7 +47,6 @@ func indexNeedleFast(arena, needle []byte, offA, offB int) int {
 		falsePos := 0
 		const minPrefilterFalsePosBeforeCheck = 16
 		if nLen >= 3 {
-			_, _, offC := pickThreeByteOffsets(needle)
 			bC := needle[offC]
 			for pos+64 <= totalCandidates {
 				bulkLimit := (totalCandidates - pos) &^ 63
@@ -93,7 +100,6 @@ func indexNeedleFast(arena, needle []byte, offA, offB int) int {
 	falsePos := 0
 	const minPrefilterFalsePosBeforeCheck = 16
 	if nLen >= 3 {
-		_, _, offC := pickThreeByteOffsets(needle)
 		bC := needle[offC]
 		for pos+32 <= totalCandidates {
 			bulkLimit := (totalCandidates - pos) &^ 31

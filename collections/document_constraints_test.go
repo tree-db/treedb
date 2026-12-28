@@ -508,3 +508,98 @@ func TestDocumentConstraintsConflictsAndReopenPersistence(t *testing.T) {
 		})
 	}
 }
+
+func TestDocumentConstraintsMetadataVersionGuard(t *testing.T) {
+	dc := &DocumentConstraints{
+		Columns: []DocumentColumnConstraint{
+			{Name: "id", Type: RowColInt64, NotNull: true, PrimaryKey: true},
+		},
+		OrderedPrimaryKeyIDs: true,
+	}
+
+	// Unconstrained collections continue to encode as version 7.
+	unconstrainedMeta := CollectionMeta{
+		Name: "plain_doc",
+		Options: CollectionOptions{
+			Engine:         EngineDocument,
+			DocumentFormat: DocumentFormatJSON,
+		},
+	}
+	rawV7, err := encodeCollectionMeta(unconstrainedMeta)
+	if err != nil {
+		t.Fatalf("encodeCollectionMeta(plain): %v", err)
+	}
+	unwrappedV7, err := decodeCollectionMetaEnvelope(rawV7)
+	if err != nil {
+		t.Fatalf("decodeCollectionMetaEnvelope(plain): %v", err)
+	}
+	var diskV7 collectionMetaDisk
+	if err := json.Unmarshal(unwrappedV7, &diskV7); err != nil {
+		t.Fatalf("json.Unmarshal(plain): %v", err)
+	}
+	if diskV7.Version != collectionMetaVersion {
+		t.Fatalf("plain collection encoded version = %d, want %d", diskV7.Version, collectionMetaVersion)
+	}
+
+	// Constrained collections encode as version 8 so older binaries fail closed.
+	constrainedMeta := CollectionMeta{
+		Name: "constrained_doc",
+		Options: CollectionOptions{
+			Engine:              EngineDocument,
+			DocumentFormat:      DocumentFormatJSON,
+			DocumentConstraints: dc,
+		},
+	}
+	rawV8, err := encodeCollectionMeta(constrainedMeta)
+	if err != nil {
+		t.Fatalf("encodeCollectionMeta(constrained): %v", err)
+	}
+	unwrappedV8, err := decodeCollectionMetaEnvelope(rawV8)
+	if err != nil {
+		t.Fatalf("decodeCollectionMetaEnvelope(constrained): %v", err)
+	}
+	var diskV8 collectionMetaDisk
+	if err := json.Unmarshal(unwrappedV8, &diskV8); err != nil {
+		t.Fatalf("json.Unmarshal(constrained): %v", err)
+	}
+	if diskV8.Version != collectionMetaVersionV8 {
+		t.Fatalf("constrained collection encoded version = %d, want %d", diskV8.Version, collectionMetaVersionV8)
+	}
+	decoded, err := decodeCollectionMeta(rawV8)
+	if err != nil {
+		t.Fatalf("decodeCollectionMeta(v8): %v", err)
+	}
+	if !documentConstraintsEqual(decoded.Options.DocumentConstraints, dc) {
+		t.Fatalf("decoded v8 DocumentConstraints mismatch: got %+v want %+v", decoded.Options.DocumentConstraints, dc)
+	}
+
+	// Version 7 bytes carrying document_constraints must be rejected.
+	badV7JSON, err := json.Marshal(collectionMetaDisk{
+		Version: collectionMetaVersion,
+		Name:    constrainedMeta.Name,
+		Options: constrainedMeta.Options,
+	})
+	if err != nil {
+		t.Fatalf("json.Marshal(badV7): %v", err)
+	}
+	badV7Env, err := encodeCollectionMetaEnvelope(badV7JSON)
+	if err != nil {
+		t.Fatalf("encodeCollectionMetaEnvelope(badV7): %v", err)
+	}
+	if _, err := decodeCollectionMeta(badV7Env); err == nil {
+		t.Fatal("decodeCollectionMeta accepted v7 record containing document_constraints, want error")
+	}
+
+	// Wire WAL payload rejects v8 without document_constraints and accepts v8 with them.
+	wireV8, err := EncodeCatalogCreateCollectionCommandWALPayload(constrainedMeta)
+	if err != nil {
+		t.Fatalf("EncodeCatalogCreateCollectionCommandWALPayload(constrained): %v", err)
+	}
+	wireDecoded, err := DecodeCatalogCreateCollectionCommandWALPayload(wireV8, true)
+	if err != nil {
+		t.Fatalf("DecodeCatalogCreateCollectionCommandWALPayload(constrained): %v", err)
+	}
+	if !documentConstraintsEqual(wireDecoded.Options.DocumentConstraints, dc) {
+		t.Fatalf("decoded wire v8 DocumentConstraints mismatch: got %+v want %+v", wireDecoded.Options.DocumentConstraints, dc)
+	}
+}

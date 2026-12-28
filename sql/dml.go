@@ -128,6 +128,13 @@ func execInsertWithQueryOpts(
 	return n, nil
 }
 
+func rejectUnsupportedDocumentConstraintsSQLWrite(meta collections.CollectionMeta) error {
+	if meta.Options.DocumentConstraints == nil {
+		return nil
+	}
+	return schemaErr("0A000", "treedb/sql: SQL writes to collection %q with document_constraints are not supported yet", meta.Name)
+}
+
 func execInsertLocked(ctx context.Context, mgr *collections.CollectionManager, stmt *InsertStmt, selectColCount int, params []ParamValue, defaultFormat collections.DocumentFormat, qOpts query.QueryOptions) (int64, error) {
 	if _, isView, err := lookupView(ctx, mgr, stmt.Table); err != nil {
 		return 0, err
@@ -142,6 +149,9 @@ func execInsertLocked(ctx context.Context, mgr *collections.CollectionManager, s
 		return execInsertOnConflictAutocommit(ctx, mgr, stmt, params, selectColCount)
 	}
 	meta := col.Meta()
+	if err := rejectUnsupportedDocumentConstraintsSQLWrite(meta); err != nil {
+		return 0, err
+	}
 	format := normalizeDocFormat(col.StorageLayoutSummary().DocumentFormat)
 
 	effectiveStmt := stmt

@@ -1451,6 +1451,9 @@ func execInsertReturning(
 		return nil, err
 	}
 	meta := col.Meta()
+	if err := rejectUnsupportedDocumentConstraintsSQLWrite(meta); err != nil {
+		return nil, err
+	}
 	format := normalizeDocFormat(col.StorageLayoutSummary().DocumentFormat)
 	if err := prevalidateReturningProjection(meta, stmt.Table, DatabaseNameFromContext(ctx), stmt.Returning, params); err != nil {
 		return nil, err

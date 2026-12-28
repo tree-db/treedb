@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 
 	"treedb.dev/collections"
 	backenddb "treedb.dev/engine/db"
@@ -16,13 +17,48 @@ import (
 type CollectionHandle uint64
 
 const (
-	collectionMetaWireVersion          = 7
-	maxCollectionMetaIndexDefinitions  = 1 << 16
-	minEncodedIndexDefinitionLen       = 6
-	minEncodedVectorIndexDefinitionLen = 7
-	collectionRefTagName               = 1
-	collectionRefTagHandle             = 2
+	collectionMetaWireVersion            = 7
+	documentConstraintsCapabilityKey     = "document_constraints_versions"
+	documentConstraintsCapabilityVersion = "1"
+	maxCollectionMetaIndexDefinitions    = 1 << 16
+	minEncodedIndexDefinitionLen         = 6
+	minEncodedVectorIndexDefinitionLen   = 7
+	collectionRefTagName                 = 1
+	collectionRefTagHandle               = 2
 )
+
+func supportsCapabilityVersion(raw, want string) bool {
+	for _, v := range strings.Split(raw, ",") {
+		if strings.TrimSpace(v) == want {
+			return true
+		}
+	}
+	return false
+}
+
+func collectionMetaForPeer(meta collections.CollectionMeta, supportsDocumentConstraints bool) collections.CollectionMeta {
+	if supportsDocumentConstraints || meta.Options.DocumentConstraints == nil {
+		return meta
+	}
+	meta.Options.DocumentConstraints = nil
+	return meta
+}
+
+func encodeCollectionMetaForState(meta collections.CollectionMeta, state *connState) ([]byte, error) {
+	supports := state == nil || state.documentConstraints
+	return encodeCollectionMeta(collectionMetaForPeer(meta, supports))
+}
+
+func encodeCollectionMetaVectorForState(metas []collections.CollectionMeta, state *connState) ([]byte, error) {
+	if state == nil || state.documentConstraints {
+		return encodeCollectionMetaVector(metas)
+	}
+	filtered := make([]collections.CollectionMeta, len(metas))
+	for i := range metas {
+		filtered[i] = collectionMetaForPeer(metas[i], false)
+	}
+	return encodeCollectionMetaVector(filtered)
+}
 
 type metadataIdempotencyEntry struct {
 	commandID iwire.CommandID

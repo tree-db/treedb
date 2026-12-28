@@ -175,18 +175,19 @@ type serverCursor struct {
 }
 
 type connState struct {
-	id              uint64
-	ctx             context.Context
-	cancel          context.CancelFunc
-	hello           bool
-	compression     CompressionCodec
-	syncedDropEpoch uint64
-	mu              sync.Mutex
-	nextHandle      uint64
-	handles         map[CollectionHandle]string
-	handleCols      map[CollectionHandle]*collections.Collection
-	handleEpochs    map[CollectionHandle]uint64
-	collections     map[string]*collections.Collection
+	id                  uint64
+	ctx                 context.Context
+	cancel              context.CancelFunc
+	hello               bool
+	documentConstraints bool
+	compression         CompressionCodec
+	syncedDropEpoch     uint64
+	mu                  sync.Mutex
+	nextHandle          uint64
+	handles             map[CollectionHandle]string
+	handleCols          map[CollectionHandle]*collections.Collection
+	handleEpochs        map[CollectionHandle]uint64
+	collections         map[string]*collections.Collection
 
 	reader            *bufio.Reader
 	headerBuf         [iwire.FrameHeaderLenV1]byte
@@ -1019,9 +1020,9 @@ func (s *Server) handleRequest(ctx context.Context, w io.Writer, state *connStat
 		}
 		switch cmd.Header.ID {
 		case iwire.CommandCreateCollection:
-			responseSections, err = s.handleCreateCollection(cmd.Known)
+			responseSections, err = s.handleCreateCollectionForState(state, cmd.Known)
 		case iwire.CommandListCollections:
-			responseSections, err = s.handleListCollections()
+			responseSections, err = s.handleListCollectionsForState(state)
 		case iwire.CommandCreateIndex:
 			responseSections, err = s.handleCreateIndex(state, cmd.Known)
 		case iwire.CommandListIndexes:
@@ -1173,6 +1174,7 @@ func (s *Server) writeHelloOK(w io.Writer, header iwire.Header, state *connState
 	}
 	caps["max_frame_size"] = strconv.FormatUint(s.limits.MaxFrameSize, 10)
 	caps["compressions"] = supportedCompressionCapability
+	caps[documentConstraintsCapabilityKey] = documentConstraintsCapabilityVersion
 	if s.clusterSubmitter == nil && s.collections != nil {
 		if _, ok := s.registry.LookupCommand(iwire.CommandGetMany, 1); ok {
 			caps["get_many_versions"] = "1"
@@ -1221,6 +1223,7 @@ func (s *Server) writeHelloOK(w io.Writer, header iwire.Header, state *connState
 func (s *Server) validateHelloBody(body []byte, state *connState) error {
 	if state != nil {
 		state.compression = CompressionNone
+		state.documentConstraints = false
 	}
 	if len(body) == 0 {
 		return nil
@@ -1231,8 +1234,16 @@ func (s *Server) validateHelloBody(body []byte, state *connState) error {
 	}
 	for _, section := range sections {
 		switch section.ID {
-		case iwire.SectionCapabilitySet,
-			iwire.SectionTraceContext:
+		case iwire.SectionCapabilitySet:
+			caps, err := decodeStringMap(section.Bytes)
+			if err != nil {
+				return protocolError(iwire.ErrMalformedFrame, "invalid hello capability set: %v", err)
+			}
+			if state != nil && supportsCapabilityVersion(caps[documentConstraintsCapabilityKey], documentConstraintsCapabilityVersion) {
+				state.documentConstraints = true
+			}
+			continue
+		case iwire.SectionTraceContext:
 			continue
 		case iwire.SectionCompression:
 			if len(section.Bytes) != 1 {

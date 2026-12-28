@@ -1,6 +1,7 @@
 package nativewire
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"reflect"
@@ -1333,6 +1334,141 @@ func TestCollectionMetaV7DocumentConstraintsRoundTripAndMissingEngine(t *testing
 	}
 	if _, err := client.CreateCollection(ctx, missingEngineMeta); err == nil {
 		t.Fatal("CreateCollection with DocumentConstraints and omitted Engine succeeded, want error")
+	}
+}
+
+func TestCollectionMetaMixedVersionDocumentConstraintsCompatibility(t *testing.T) {
+	dc := &collections.DocumentConstraints{
+		Columns: []collections.DocumentColumnConstraint{
+			{Name: "id", Type: collections.RowColInt64, DeclaredType: "BIGSERIAL", NotNull: true, PrimaryKey: true, AutoIncrement: true},
+			{Name: "email", Type: collections.RowColString, DeclaredType: "TEXT", NotNull: true},
+		},
+		OrderedPrimaryKeyIDs: true,
+	}
+	client, server, mgr, _ := serveCollectionPipeWithServer(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	if err := client.Hello(ctx); err != nil {
+		t.Fatalf("Hello: %v", err)
+	}
+	if !client.documentConstraintsNegotiated {
+		t.Fatal("expected new client to negotiate document_constraints_versions=1")
+	}
+	created, err := client.CreateCollection(ctx, collections.CollectionMeta{
+		Name: "constrained_mixed",
+		Options: collections.CollectionOptions{
+			Engine:              collections.EngineDocument,
+			DocumentFormat:      collections.DocumentFormatJSON,
+			DocumentConstraints: dc,
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	if !reflect.DeepEqual(created.Options.DocumentConstraints, dc) {
+		t.Fatalf("created DocumentConstraints = %+v, want %+v", created.Options.DocumentConstraints, dc)
+	}
+	listedNew, err := client.ListCollections(ctx)
+	if err != nil {
+		t.Fatalf("ListCollections(new client): %v", err)
+	}
+	if len(listedNew) != 1 || !reflect.DeepEqual(listedNew[0].Options.DocumentConstraints, dc) {
+		t.Fatalf("new client ListCollections = %+v, want DocumentConstraints preserved", listedNew)
+	}
+
+	// Simulate an older client whose FrameHello omits document_constraints_versions.
+	legacyState := &connState{documentConstraints: true}
+	if err := server.validateHelloBody(nil, legacyState); err != nil {
+		t.Fatalf("validateHelloBody(legacy): %v", err)
+	}
+	if legacyState.documentConstraints {
+		t.Fatal("legacy client without capability must not negotiate document_constraints")
+	}
+
+	// Older peer decoding v7 strictly (without document_constraints field).
+	assertLegacyV7Meta := func(label string, rawMeta []byte) collections.CollectionMeta {
+		t.Helper()
+		decoded, err := decodeCollectionMeta(rawMeta)
+		if err != nil {
+			t.Fatalf("%s decodeCollectionMeta: %v", label, err)
+		}
+		if decoded.Options.DocumentConstraints != nil {
+			t.Fatalf("%s leaked DocumentConstraints to legacy peer: %+v", label, decoded.Options.DocumentConstraints)
+		}
+		// Verify the wire JSON envelope itself uses version 7 and omits document_constraints.
+		ver, off, err := readUvarint(rawMeta)
+		if err != nil || ver != 7 {
+			t.Fatalf("%s wire version=%d (err=%v), want 7", label, ver, err)
+		}
+		if bytes.Contains(rawMeta[off:], []byte(`"document_constraints"`)) {
+			t.Fatalf("%s wire payload unexpectedly contains document_constraints key", label)
+		}
+		if !bytes.Contains(rawMeta[off:], []byte(`"version":7`)) {
+			t.Fatalf("%s wire JSON payload did not encode version 7", label)
+		}
+		return decoded
+	}
+
+	// 1. ListCollections for legacy peer omits document_constraints cleanly.
+	listResp, err := server.handleListCollectionsForState(legacyState)
+	if err != nil {
+		t.Fatalf("handleListCollectionsForState(legacy): %v", err)
+	}
+	listVec, err := iwire.DecodeByteVector(listResp[0].Bytes, server.limits)
+	if err != nil || listVec.Len() != 1 {
+		t.Fatalf("DecodeByteVector(list): len=%d err=%v", listVec.Len(), err)
+	}
+	item, _ := listVec.Item(0)
+	assertLegacyV7Meta("ListCollections", item)
+
+	// 2. CreateIndex for legacy peer applies mutation, returns v7 without document_constraints,
+	//    and keeps persisted DocumentConstraints intact on server.
+	idxDef := collections.IndexDefinition{
+		Name:          "idx_email",
+		Field:         "email",
+		ValueType:     collections.IndexValueString,
+		StoragePolicy: collections.RootStorageFast,
+	}
+	encodedIdxDef, err := encodeIndexDefinition(idxDef)
+	if err != nil {
+		t.Fatalf("encodeIndexDefinition: %v", err)
+	}
+	createIdxResp, err := server.handleCreateIndex(legacyState, []iwire.Section{
+		{ID: iwire.SectionIdempotencyKey, Bytes: []byte("legacy-create-idx-1")},
+		collectionNameRef("constrained_mixed"),
+		{ID: iwire.SectionIndexDefinition, Bytes: encodedIdxDef},
+	})
+	if err != nil {
+		t.Fatalf("handleCreateIndex(legacy): %v", err)
+	}
+	createdIdxMeta := assertLegacyV7Meta("CreateIndex", createIdxResp[0].Bytes)
+	if len(createdIdxMeta.Indexes) != 1 || createdIdxMeta.Indexes[0].Name != "idx_email" {
+		t.Fatalf("CreateIndex legacy response indexes = %+v, want idx_email", createdIdxMeta.Indexes)
+	}
+	col, err := mgr.OpenCollection("constrained_mixed")
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+	if !reflect.DeepEqual(col.Meta().Options.DocumentConstraints, dc) {
+		t.Fatalf("server lost DocumentConstraints after legacy CreateIndex: %+v", col.Meta().Options.DocumentConstraints)
+	}
+
+	// 3. DropIndex for legacy peer applies mutation, returns v7 without document_constraints,
+	//    and keeps persisted DocumentConstraints intact on server.
+	dropIdxResp, err := server.handleDropIndex(legacyState, []iwire.Section{
+		{ID: iwire.SectionIdempotencyKey, Bytes: []byte("legacy-drop-idx-1")},
+		collectionNameRef("constrained_mixed"),
+		{ID: iwire.SectionIndexName, Bytes: encodeIndexName("idx_email")},
+	})
+	if err != nil {
+		t.Fatalf("handleDropIndex(legacy): %v", err)
+	}
+	droppedIdxMeta := assertLegacyV7Meta("DropIndex", dropIdxResp[0].Bytes)
+	if len(droppedIdxMeta.Indexes) != 0 {
+		t.Fatalf("DropIndex legacy response indexes = %+v, want empty", droppedIdxMeta.Indexes)
+	}
+	if !reflect.DeepEqual(col.Meta().Options.DocumentConstraints, dc) {
+		t.Fatalf("server lost DocumentConstraints after legacy DropIndex: %+v", col.Meta().Options.DocumentConstraints)
 	}
 }
 

@@ -3118,6 +3118,9 @@ func (c *sqlConn) execInsertReturningInTx(
 	if err != nil {
 		return nil, err
 	}
+	if err := rejectUnsupportedDocumentConstraintsSQLWrite(meta); err != nil {
+		return nil, err
+	}
 	col := openCollectionSharedOptionalInTx(c.connector.mgr, c.activeTx, effectiveStmt.Table)
 	format := docFormatForTx(col, meta)
 	dbName := DatabaseNameFromContext(ctx)
@@ -3918,6 +3921,9 @@ func execInsertInTx(
 	}
 	meta, err := tx.MetaView(stmt.Table)
 	if err != nil {
+		return 0, err
+	}
+	if err := rejectUnsupportedDocumentConstraintsSQLWrite(meta); err != nil {
 		return 0, err
 	}
 	col := openCollectionSharedOptionalInTx(mgr, tx, stmt.Table)

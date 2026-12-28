@@ -6,6 +6,10 @@ import (
 )
 
 func (s *Server) handleCreateCollection(sections []iwire.Section) ([]iwire.Section, error) {
+	return s.handleCreateCollectionForState(nil, sections)
+}
+
+func (s *Server) handleCreateCollectionForState(state *connState, sections []iwire.Section) ([]iwire.Section, error) {
 	if err := managerRequired(s.collections); err != nil {
 		return nil, err
 	}
@@ -57,7 +61,7 @@ func (s *Server) handleCreateCollection(sections []iwire.Section) ([]iwire.Secti
 	if debugLoggingEnabled() {
 		logDebug("handleCreateCollection: CreateCollection success")
 	}
-	encoded, err := encodeCollectionMeta(*created)
+	encoded, err := encodeCollectionMetaForState(*created, state)
 	if err != nil {
 		return nil, err
 	}
@@ -65,6 +69,10 @@ func (s *Server) handleCreateCollection(sections []iwire.Section) ([]iwire.Secti
 }
 
 func (s *Server) handleListCollections() ([]iwire.Section, error) {
+	return s.handleListCollectionsForState(nil)
+}
+
+func (s *Server) handleListCollectionsForState(state *connState) ([]iwire.Section, error) {
 	if err := managerRequired(s.collections); err != nil {
 		return nil, err
 	}
@@ -72,7 +80,7 @@ func (s *Server) handleListCollections() ([]iwire.Section, error) {
 	if err != nil {
 		return nil, metadataWrap(err)
 	}
-	encoded, err := encodeCollectionMetaVector(metas)
+	encoded, err := encodeCollectionMetaVectorForState(metas, state)
 	if err != nil {
 		return nil, err
 	}
@@ -132,7 +140,7 @@ func (s *Server) handleCreateIndex(state *connState, sections []iwire.Section) (
 	if state != nil {
 		state.cacheCollection(name, collection, s.maxCachedCollections)
 	}
-	encoded, err := encodeCollectionMeta(*meta)
+	encoded, err := encodeCollectionMetaForState(*meta, state)
 	if err != nil {
 		return nil, err
 	}
@@ -196,7 +204,7 @@ func (s *Server) handleDropIndex(state *connState, sections []iwire.Section) ([]
 	if state != nil {
 		state.cacheCollection(name, collection, s.maxCachedCollections)
 	}
-	encoded, err := encodeCollectionMeta(*meta)
+	encoded, err := encodeCollectionMetaForState(*meta, state)
 	if err != nil {
 		return nil, err
 	}
@@ -274,7 +282,7 @@ func (s *Server) handleCreateVectorIndex(state *connState, sections []iwire.Sect
 	if state != nil {
 		state.cacheCollection(name, collection, s.maxCachedCollections)
 	}
-	encoded, err := encodeCollectionMeta(*meta)
+	encoded, err := encodeCollectionMetaForState(*meta, state)
 	if err != nil {
 		return nil, err
 	}
@@ -321,7 +329,7 @@ func (s *Server) handleDropVectorIndex(state *connState, sections []iwire.Sectio
 	if state != nil {
 		state.cacheCollection(name, collection, s.maxCachedCollections)
 	}
-	encoded, err := encodeCollectionMeta(*meta)
+	encoded, err := encodeCollectionMetaForState(*meta, state)
 	if err != nil {
 		return nil, err
 	}
@@ -371,7 +379,7 @@ func (s *Server) handleCreateTextIndex(state *connState, sections []iwire.Sectio
 	if state != nil {
 		state.cacheCollection(name, collection, s.maxCachedCollections)
 	}
-	encoded, err := encodeCollectionMeta(*meta)
+	encoded, err := encodeCollectionMetaForState(*meta, state)
 	if err != nil {
 		return nil, err
 	}
@@ -421,7 +429,7 @@ func (s *Server) handleDropTextIndex(state *connState, sections []iwire.Section)
 	if state != nil {
 		state.cacheCollection(name, collection, s.maxCachedCollections)
 	}
-	encoded, err := encodeCollectionMeta(*meta)
+	encoded, err := encodeCollectionMetaForState(*meta, state)
 	if err != nil {
 		return nil, err
 	}

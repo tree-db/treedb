@@ -1,0 +1,105 @@
+package sql_test
+
+import (
+	"errors"
+	"testing"
+
+	"treedb.dev/collections"
+	tdbsql "treedb.dev/sql"
+)
+
+func assertSQLState0A000(t *testing.T, label string, err error) {
+	t.Helper()
+	if err == nil {
+		t.Fatalf("%s succeeded, want SQLSTATE 0A000", label)
+	}
+	var se *tdbsql.SQLStateError
+	if !errors.As(err, &se) || se.Code != "0A000" {
+		t.Fatalf("%s error = %v (%T), want SQLSTATE 0A000", label, err, err)
+	}
+}
+
+func TestDocumentConstraintsSQLWriteGuard(t *testing.T) {
+	mgr, cleanup := openTestManager(t)
+	defer cleanup()
+	db := tdbsql.OpenDB(mgr)
+	defer func() { _ = db.Close() }()
+
+	_, err := mgr.CreateCollection(&collections.CollectionMeta{
+		Name: "doc_guarded",
+		Options: collections.CollectionOptions{
+			Engine:         collections.EngineDocument,
+			DocumentFormat: collections.DocumentFormatJSON,
+			DocumentConstraints: &collections.DocumentConstraints{
+				Columns: []collections.DocumentColumnConstraint{
+					{Name: "id", Type: collections.RowColInt64, NotNull: true, PrimaryKey: true},
+					{Name: "name", Type: collections.RowColString, NotNull: true},
+				},
+				OrderedPrimaryKeyIDs: true,
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateCollection(doc_guarded): %v", err)
+	}
+
+	// Unconstrained JSON document collection continues to accept SQL inserts.
+	_, err = mgr.CreateCollection(&collections.CollectionMeta{
+		Name: "doc_plain",
+		Options: collections.CollectionOptions{
+			Engine:         collections.EngineDocument,
+			DocumentFormat: collections.DocumentFormatJSON,
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateCollection(doc_plain): %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO doc_plain (name) VALUES ('ok')`); err != nil {
+		t.Fatalf("INSERT into unconstrained doc_plain failed: %v", err)
+	}
+
+	// 1. Autocommit INSERT
+	_, err = db.Exec(`INSERT INTO doc_guarded (id) VALUES (1)`)
+	assertSQLState0A000(t, "autocommit INSERT", err)
+
+	// 2. Autocommit INSERT ... RETURNING
+	rows, err := db.Query(`INSERT INTO doc_guarded (id) VALUES (1) RETURNING id`)
+	if rows != nil {
+		_ = rows.Close()
+	}
+	assertSQLState0A000(t, "autocommit INSERT RETURNING", err)
+
+	// 3. Explicit transaction INSERT
+	tx, err := db.Begin()
+	if err != nil {
+		t.Fatalf("Begin: %v", err)
+	}
+	_, err = tx.Exec(`INSERT INTO doc_guarded (id) VALUES (1)`)
+	assertSQLState0A000(t, "tx INSERT", err)
+	_ = tx.Rollback()
+
+	// 4. Explicit transaction INSERT ... RETURNING
+	tx2, err := db.Begin()
+	if err != nil {
+		t.Fatalf("Begin2: %v", err)
+	}
+	rows, err = tx2.Query(`INSERT INTO doc_guarded (id) VALUES (1) RETURNING id`)
+	if rows != nil {
+		_ = rows.Close()
+	}
+	assertSQLState0A000(t, "tx INSERT RETURNING", err)
+	_ = tx2.Rollback()
+
+	// 5. Autocommit INSERT ... ON CONFLICT
+	_, err = db.Exec(`INSERT INTO doc_guarded (id) VALUES (1) ON CONFLICT (id) DO NOTHING`)
+	assertSQLState0A000(t, "autocommit INSERT ON CONFLICT", err)
+
+	// 6. Explicit transaction INSERT ... ON CONFLICT
+	tx3, err := db.Begin()
+	if err != nil {
+		t.Fatalf("Begin3: %v", err)
+	}
+	_, err = tx3.Exec(`INSERT INTO doc_guarded (id) VALUES (1) ON CONFLICT (id) DO NOTHING`)
+	assertSQLState0A000(t, "tx INSERT ON CONFLICT", err)
+	_ = tx3.Rollback()
+}

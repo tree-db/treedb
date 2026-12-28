@@ -40,6 +40,7 @@ type cowBulkRun struct {
 	entries      []cowDeltaEntry
 	entryBacking *cowDeltaEntryBacking
 	bloom        cowBulkBloom
+	sharedPrefix uint16
 	tier         uint8
 	rawInline    bool // when true, entries[i].value stores raw FlagInline payload bytes with Ptr=={}, Revision==0
 }
@@ -57,6 +58,7 @@ type COWPrebuiltBulk struct {
 	logicalDelta  cowLogicalDelta
 	consumed      atomic.Bool
 	rawInline     bool
+	sharedPrefix  uint16
 }
 
 // RawInline reports whether the prebuilt bulk run borrows caller-owned inline
@@ -1013,14 +1015,17 @@ func BuildCOWPrebuiltBulk(entries []COWMutation, payloadCharge uint64) *COWPrebu
 				runEntries[i] = cowDeltaEntry{key: string(entries[i].Key), value: cowEmptyInlineValue}
 			}
 		}
+		minKey := runEntries[0].key
+		maxKey := runEntries[len(runEntries)-1].key
 		return &COWPrebuiltBulk{
 			entries:       runEntries,
 			bloom:         cowBulkBloomBuildEntries(runEntries),
-			minKey:        runEntries[0].key,
-			maxKey:        runEntries[len(runEntries)-1].key,
+			minKey:        minKey,
+			maxKey:        maxKey,
 			payloadCharge: payloadCharge,
 			sliceCharge:   cowDeltaCharge(len(entries)) + cowBulkBloomCharge(len(entries)),
 			logicalDelta:  logicalDelta,
+			sharedPrefix:  cowSharedPrefixU16(minKey, maxKey),
 		}
 	}
 	prepackedKeys := false
@@ -1077,14 +1082,17 @@ func BuildCOWPrebuiltBulk(entries []COWMutation, payloadCharge uint64) *COWPrebu
 	} else {
 		logicalDelta = encodeRange(0, len(entries), 0, 0)
 	}
+	minKey := runEntries[0].key
+	maxKey := runEntries[len(runEntries)-1].key
 	return &COWPrebuiltBulk{
 		entries:       runEntries,
 		bloom:         cowBulkBloomBuildEntries(runEntries),
-		minKey:        runEntries[0].key,
-		maxKey:        runEntries[len(runEntries)-1].key,
+		minKey:        minKey,
+		maxKey:        maxKey,
 		payloadCharge: payloadCharge,
 		sliceCharge:   cowDeltaCharge(len(entries)) + cowBulkBloomCharge(len(entries)),
 		logicalDelta:  logicalDelta,
+		sharedPrefix:  cowSharedPrefixU16(minKey, maxKey),
 	}
 }
 
@@ -1164,15 +1172,18 @@ func BuildCOWPrebuiltBulkOwnedValues(entries []COWMutation, payloadCharge, owned
 		runEntries[i] = cowDeltaEntry{key: ownedKey, value: rawVal}
 		logicalDelta.replaceWithRaw(len(e.Key), rawVal, true, true, "", false, false)
 	}
+	minKey := runEntries[0].key
+	maxKey := runEntries[len(runEntries)-1].key
 	return &COWPrebuiltBulk{
 		entries:       runEntries,
 		bloom:         cowBulkBloomBuildEntries(runEntries),
-		minKey:        runEntries[0].key,
-		maxKey:        runEntries[len(runEntries)-1].key,
+		minKey:        minKey,
+		maxKey:        maxKey,
 		payloadCharge: payloadCharge,
 		sliceCharge:   cowDeltaCharge(len(entries)) + cowBulkBloomCharge(len(entries)),
 		logicalDelta:  logicalDelta,
 		rawInline:     true,
+		sharedPrefix:  cowSharedPrefixU16(minKey, maxKey),
 	}
 }
 
@@ -1313,7 +1324,14 @@ func (b *cowBulkRuns) get(key []byte) (cowDeltaEntry, bool, bool) {
 				continue
 			}
 		}
-		if idx, ok := cowDeltaFind(run.entries, key); ok {
+		var idx int
+		var ok bool
+		if run.sharedPrefix > 0 {
+			idx, ok = cowDeltaFindSkip(run.entries, key, int(run.sharedPrefix))
+		} else {
+			idx, ok = cowDeltaFind(run.entries, key)
+		}
+		if ok {
 			return run.entries[idx], run.rawInline, true
 		}
 	}
@@ -1537,13 +1555,18 @@ func cowBulkBuildAppend(
 				}
 				actualBloom = cowBulkBloomCharge(len(prebuilt.entries))
 			}
+			sp := prebuilt.sharedPrefix
+			if sp == 0 {
+				sp = cowSharedPrefixU16(prebuilt.minKey, prebuilt.maxKey)
+			}
 			builtRun = cowBulkRun{
-				minKey:    prebuilt.minKey,
-				maxKey:    prebuilt.maxKey,
-				entries:   prebuilt.entries,
-				bloom:     runBloom,
-				tier:      plan.outTier,
-				rawInline: prebuilt.rawInline,
+				minKey:       prebuilt.minKey,
+				maxKey:       prebuilt.maxKey,
+				entries:      prebuilt.entries,
+				bloom:        runBloom,
+				sharedPrefix: sp,
+				tier:         plan.outTier,
+				rawInline:    prebuilt.rawInline,
 			}
 		} else {
 			var runEntries []cowDeltaEntry
@@ -1567,12 +1590,15 @@ func cowBulkBuildAppend(
 				runBloom = cowBulkBloomBuildEntries(runEntries)
 				actualBloom = cowBulkBloomCharge(len(runEntries))
 			}
+			minKey := runEntries[0].key
+			maxKey := runEntries[len(runEntries)-1].key
 			builtRun = cowBulkRun{
-				minKey:       runEntries[0].key,
-				maxKey:       runEntries[len(runEntries)-1].key,
+				minKey:       minKey,
+				maxKey:       maxKey,
 				entries:      runEntries,
 				entryBacking: runBacking,
 				bloom:        runBloom,
+				sharedPrefix: cowSharedPrefixU16(minKey, maxKey),
 				tier:         plan.outTier,
 			}
 		}
@@ -1602,14 +1628,14 @@ func cowBulkBuildAppend(
 				for j, de := range tailRuns[i].entries {
 					norm[j] = cowDeltaEntry{key: de.key, value: cowEncodeRawInlineValue(de.value)}
 				}
-				mergeTail[i] = cowBulkRun{minKey: tailRuns[i].minKey, maxKey: tailRuns[i].maxKey, entries: norm, tier: tailRuns[i].tier}
+				mergeTail[i] = cowBulkRun{minKey: tailRuns[i].minKey, maxKey: tailRuns[i].maxKey, entries: norm, sharedPrefix: tailRuns[i].sharedPrefix, tier: tailRuns[i].tier}
 			}
 			if prebuilt.rawInline {
 				norm := make([]cowDeltaEntry, len(prebuilt.entries))
 				for j, de := range prebuilt.entries {
 					norm[j] = cowDeltaEntry{key: de.key, value: cowEncodeRawInlineValue(de.value)}
 				}
-				mergePB = &COWPrebuiltBulk{entries: norm, minKey: prebuilt.minKey, maxKey: prebuilt.maxKey}
+				mergePB = &COWPrebuiltBulk{entries: norm, minKey: prebuilt.minKey, maxKey: prebuilt.maxKey, sharedPrefix: prebuilt.sharedPrefix}
 			}
 		}
 		var mergedBuf []cowDeltaEntry
@@ -1627,12 +1653,15 @@ func cowBulkBuildAppend(
 			runBloom = cowBulkBloomBuildEntries(merged)
 			actualBloom = cowBulkBloomCharge(len(merged))
 		}
+		minKey := merged[0].key
+		maxKey := merged[len(merged)-1].key
 		builtRun = cowBulkRun{
-			minKey:       merged[0].key,
-			maxKey:       merged[len(merged)-1].key,
+			minKey:       minKey,
+			maxKey:       maxKey,
 			entries:      merged,
 			entryBacking: mergedBacking,
 			bloom:        runBloom,
+			sharedPrefix: cowSharedPrefixU16(minKey, maxKey),
 			tier:         plan.outTier,
 			rawInline:    allRawInline,
 		}
@@ -1858,12 +1887,15 @@ func cowBulkBuildAppend(
 			runBloom = cowBulkBloomBuildEntries(merged)
 			actualBloom = cowBulkBloomCharge(len(merged))
 		}
+		minKey := merged[0].key
+		maxKey := merged[len(merged)-1].key
 		builtRun = cowBulkRun{
-			minKey:       merged[0].key,
-			maxKey:       merged[len(merged)-1].key,
+			minKey:       minKey,
+			maxKey:       maxKey,
 			entries:      merged,
 			entryBacking: mergedBacking,
 			bloom:        runBloom,
+			sharedPrefix: cowSharedPrefixU16(minKey, maxKey),
 			tier:         plan.outTier,
 		}
 	}

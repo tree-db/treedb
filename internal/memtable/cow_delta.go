@@ -1,6 +1,8 @@
 package memtable
 
 import (
+	"encoding/binary"
+	"math"
 	"math/bits"
 	"sync"
 	"sync/atomic"
@@ -409,12 +411,24 @@ type cowDeltaChunk struct {
 	backing *cowDeltaEntryBacking
 }
 
+const cowDeltaL1DrainClaimedBit uint32 = 1
+
 type cowDeltaL1 struct {
-	chunks       []cowDeltaChunk
-	count        int
-	maxKey       string
-	refs         atomic.Int32
-	drainClaimed atomic.Bool
+	chunks []cowDeltaChunk
+	count  int
+	maxKey string
+	refs   atomic.Int32
+	// meta packs drainClaimed (bit 0) and immutable sharedPrefix (bits 16..31)
+	// so cowDeltaL1 remains 56 bytes on 64-bit platforms.
+	meta atomic.Uint32
+}
+
+func (l1 *cowDeltaL1) sharedPrefix() uint16 {
+	return uint16(l1.meta.Load() >> 16)
+}
+
+func (l1 *cowDeltaL1) setSharedPrefix(p uint16) {
+	l1.meta.Store(uint32(p) << 16)
 }
 
 func (l1 *cowDeltaL1) retain() {
@@ -438,8 +452,17 @@ func (l1 *cowDeltaL1) releaseRef() bool {
 }
 
 func (l1 *cowDeltaL1) drain() {
-	if l1 == nil || !l1.drainClaimed.CompareAndSwap(false, true) {
+	if l1 == nil {
 		return
+	}
+	for {
+		cur := l1.meta.Load()
+		if cur&cowDeltaL1DrainClaimedBit != 0 {
+			return
+		}
+		if l1.meta.CompareAndSwap(cur, cur|cowDeltaL1DrainClaimedBit) {
+			break
+		}
 	}
 	for i := range l1.chunks {
 		l1.chunks[i].backing.release()
@@ -485,6 +508,143 @@ func cowDeltaCharge(n int) uint64 {
 func cowDeltaL1HeaderCharge(chunks int) uint64 {
 	return cowAllocation(uint64(unsafe.Sizeof(cowDeltaL1{}))) +
 		cowAllocation(uint64(chunks)*uint64(unsafe.Sizeof(cowDeltaChunk{})))
+}
+
+// cowCommonPrefixLen returns the length of the longest common byte prefix of a
+// and b, comparing 8 bytes at a time when zero-copy string views are enabled
+// and falling back to byte-by-byte under treedb_safe.
+func cowCommonPrefixLen(a, b string) int {
+	n := len(a)
+	if len(b) < n {
+		n = len(b)
+	}
+	i := 0
+	if bytesToStringZeroCopy {
+		for i+8 <= n {
+			xa := binary.LittleEndian.Uint64(stringToBytesNoCopy(a[i : i+8]))
+			xb := binary.LittleEndian.Uint64(stringToBytesNoCopy(b[i : i+8]))
+			if diff := xa ^ xb; diff != 0 {
+				return i + (bits.TrailingZeros64(diff) >> 3)
+			}
+			i += 8
+		}
+	}
+	for i < n && a[i] == b[i] {
+		i++
+	}
+	return i
+}
+
+func cowSharedPrefixU16(minKey, maxKey string) uint16 {
+	n := cowCommonPrefixLen(minKey, maxKey)
+	if n > math.MaxUint16 {
+		return math.MaxUint16
+	}
+	return uint16(n)
+}
+
+// cowDeltaFindSkip returns the index of key in sorted delta if found, or its
+// sorted insertion position if absent. When skip > 0, callers must guarantee
+// that key and every delta[i].key share the same skip-byte prefix (for example
+// after verifying minKey <= key <= maxKey with skip <= lcp(minKey, maxKey)).
+// Falls back to cowDeltaFind when skip <= 0 or len(key) < skip.
+func cowDeltaFindSkip(delta []cowDeltaEntry, key []byte, skip int) (int, bool) {
+	if skip <= 0 || len(key) < skip {
+		return cowDeltaFind(delta, key)
+	}
+	rem := key[skip:]
+	if len(rem) < 8 {
+		if len(rem) >= 4 && bytesToStringZeroCopy {
+			remP4 := binary.BigEndian.Uint32(rem[:4])
+			remTail := rem[4:]
+			lo, hi := 0, len(delta)
+			for lo < hi {
+				mid := lo + (hi-lo)/2
+				k := delta[mid].key
+				if len(k)-skip >= 4 {
+					ep4 := binary.BigEndian.Uint32(stringToBytesNoCopy(k[skip : skip+4]))
+					if ep4 < remP4 {
+						lo = mid + 1
+						continue
+					}
+					if ep4 > remP4 {
+						hi = mid
+						continue
+					}
+					if len(k)-skip == 4 && len(remTail) == 0 {
+						return mid, true
+					}
+					c := cowKeyCompare(k[skip+4:], remTail)
+					if c < 0 {
+						lo = mid + 1
+					} else if c > 0 {
+						hi = mid
+					} else {
+						return mid, true
+					}
+					continue
+				}
+				c := cowKeyCompare(k[skip:], rem)
+				if c < 0 {
+					lo = mid + 1
+				} else if c > 0 {
+					hi = mid
+				} else {
+					return mid, true
+				}
+			}
+			return lo, false
+		}
+		lo, hi := 0, len(delta)
+		for lo < hi {
+			mid := lo + (hi-lo)/2
+			c := cowKeyCompare(delta[mid].key[skip:], rem)
+			if c < 0 {
+				lo = mid + 1
+			} else if c > 0 {
+				hi = mid
+			} else {
+				return mid, true
+			}
+		}
+		return lo, false
+	}
+	remP8 := binary.BigEndian.Uint64(rem[:8])
+	remTail := rem[8:]
+	lo, hi := 0, len(delta)
+	for lo < hi {
+		mid := lo + (hi-lo)/2
+		k := delta[mid].key
+		if len(k)-skip >= 8 {
+			ep8 := cowKeyPrefix8At(k, skip)
+			if ep8 < remP8 {
+				lo = mid + 1
+				continue
+			}
+			if ep8 > remP8 {
+				hi = mid
+				continue
+			}
+			c := cowKeyCompare(k[skip+8:], remTail)
+			if c < 0 {
+				lo = mid + 1
+			} else if c > 0 {
+				hi = mid
+			} else {
+				return mid, true
+			}
+			continue
+		}
+		c := cowKeyCompare(k[skip:], rem)
+		if c < 0 {
+			lo = mid + 1
+		} else if c > 0 {
+			hi = mid
+		} else {
+			return mid, true
+		}
+	}
+	return lo, false
 }
 
 // cowDeltaFind returns the index of key in sorted delta if found, or its sorted
@@ -634,7 +794,7 @@ func (l1 *cowDeltaL1) get(key []byte) (cowDeltaEntry, bool) {
 		return cowDeltaEntry{}, false
 	}
 	entries := l1.chunks[ci].entries
-	if idx, ok := cowDeltaFind(entries, key); ok {
+	if idx, ok := cowDeltaFindSkip(entries, key, int(l1.sharedPrefix())); ok {
 		return entries[idx], true
 	}
 	return cowDeltaEntry{}, false
@@ -940,11 +1100,13 @@ func cowDeltaL1BuildMerge(l1 *cowDeltaL1, l0 []cowDeltaEntry, insertIdx int, new
 			sliceCharge += cowDeltaCharge(partLen)
 		}
 		last := outChunks[len(outChunks)-1].entries
+		maxKey := last[len(last)-1].key
 		outL1 := &cowDeltaL1{
 			chunks: outChunks,
 			count:  plan.outCount,
-			maxKey: last[len(last)-1].key,
+			maxKey: maxKey,
 		}
+		outL1.setSharedPrefix(cowSharedPrefixU16(outChunks[0].minKey, maxKey))
 		outL1.refs.Store(1)
 		return outL1, cowDeltaL1HeaderCharge(len(outChunks)) + sliceCharge
 	}
@@ -1026,11 +1188,13 @@ func cowDeltaL1BuildMerge(l1 *cowDeltaL1, l0 []cowDeltaEntry, insertIdx int, new
 		}
 	}
 	last := outChunks[len(outChunks)-1].entries
+	maxKey := last[len(last)-1].key
 	outL1 := &cowDeltaL1{
 		chunks: outChunks,
 		count:  plan.outCount,
-		maxKey: last[len(last)-1].key,
+		maxKey: maxKey,
 	}
+	outL1.setSharedPrefix(cowSharedPrefixU16(outChunks[0].minKey, maxKey))
 	outL1.refs.Store(1)
 	return outL1, cowDeltaL1HeaderCharge(len(outChunks)) + sliceCharge
 }
@@ -1700,6 +1864,7 @@ func cowDeltaL1BuildMergeBatch(
 		outL1.chunks = outChunks
 		outL1.count = plan.outCount
 		outL1.maxKey = last[len(last)-1].key
+		outL1.setSharedPrefix(cowSharedPrefixU16(outChunks[0].minKey, outL1.maxKey))
 		outL1.refs.Store(1)
 		return outL1, brandNew, logicalDelta, headerCharge + sliceCharge
 	}
@@ -1797,6 +1962,7 @@ func cowDeltaL1BuildMergeBatch(
 	outL1.chunks = outChunks
 	outL1.count = plan.outCount
 	outL1.maxKey = last[len(last)-1].key
+	outL1.setSharedPrefix(cowSharedPrefixU16(outChunks[0].minKey, outL1.maxKey))
 	outL1.refs.Store(1)
 	return outL1, brandNew, logicalDelta, headerCharge + sliceCharge
 }

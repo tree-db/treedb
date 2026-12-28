@@ -104,16 +104,31 @@ func ValidateStagingRootAgainstDirs(stagingRoot string, dbDirs []string) error {
 	return nil
 }
 
+func canonicalizeStagingRoot(root string) (string, error) {
+	cleaned := filepath.Clean(root)
+	abs, err := filepath.Abs(cleaned)
+	if err != nil {
+		return "", fmt.Errorf("objstore: resolve snapshot staging root %q: %w", root, err)
+	}
+	resolved, err := filepath.EvalSymlinks(abs)
+	if err != nil {
+		return "", fmt.Errorf("objstore: resolve snapshot staging root %q: %w", root, err)
+	}
+	return resolved, nil
+}
+
 // SweepStaleSnapshotStageDirs removes orphaned treedb-snap-* directories left
 // inside an explicit dedicated stagingRoot by a prior crashed process. It is a
 // safe no-op when directory locking is unsupported on the platform, when
-// stagingRoot is empty or matches os.TempDir() (verified via os.SameFile; stat
-// errors also skip), or when the staging-root lock is busy. It only removes
-// real direct subdirectories whose sibling <dir>.lock file is unlocked and
-// contains the exact owner marker bound to both that directory's filesystem
-// identity (dev:ino) and the matching per-stage nonce stored in
-// <dir>/.treedb-stage-nonce; lock-less, unmarked, nonce-less, or mismatched
-// directories, regular files, and symlinks are never deleted.
+// stagingRoot is empty, does not exist, or matches os.TempDir() (verified via
+// os.SameFile; stat errors also skip), or when the staging-root lock is busy.
+// Explicit roots are cleaned and resolved with the same policy as
+// StageSnapshotDir before checking os.TempDir(), locking, or enumerating
+// entries. It only removes real direct subdirectories whose sibling <dir>.lock
+// file is unlocked and contains the exact owner marker bound to both that
+// directory's filesystem identity (dev:ino) and the matching per-stage nonce
+// stored in <dir>/.treedb-stage-nonce; lock-less, unmarked, nonce-less, or
+// mismatched directories, regular files, and symlinks are never deleted.
 func SweepStaleSnapshotStageDirs(stagingRoot string) (int, error) {
 	if !stageDirLockSupported {
 		return 0, nil
@@ -122,6 +137,14 @@ func SweepStaleSnapshotStageDirs(stagingRoot string) (int, error) {
 	if stagingRoot == "" {
 		return 0, nil
 	}
+	resolvedRoot, err := canonicalizeStagingRoot(stagingRoot)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return 0, nil
+		}
+		return 0, err
+	}
+	stagingRoot = resolvedRoot
 	if isSameAsOSTempDir(stagingRoot) {
 		return 0, nil
 	}
@@ -453,13 +476,9 @@ func StageSnapshotDir(ctx context.Context, dbDir string, opts StageDirOptions) (
 		if err := os.MkdirAll(stagingRoot, 0o700); err != nil {
 			return "", nil, fmt.Errorf("objstore: create snapshot staging root %q: %w", stagingRoot, err)
 		}
-		absStageRoot, err := filepath.Abs(stagingRoot)
+		resolvedStageRoot, err := canonicalizeStagingRoot(stagingRoot)
 		if err != nil {
-			return "", nil, fmt.Errorf("objstore: resolve snapshot staging root %q: %w", stagingRoot, err)
-		}
-		resolvedStageRoot, err := filepath.EvalSymlinks(absStageRoot)
-		if err != nil {
-			return "", nil, fmt.Errorf("objstore: resolve snapshot staging root %q: %w", stagingRoot, err)
+			return "", nil, err
 		}
 		if inside, relErr := isSameOrWithinDir(resolvedDir, resolvedStageRoot); relErr != nil {
 			return "", nil, fmt.Errorf("objstore: validate snapshot staging root %q: %w", stagingRoot, relErr)

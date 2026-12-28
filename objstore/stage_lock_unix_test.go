@@ -425,3 +425,55 @@ func TestSweepStaleSnapshotStageDirs_PreservesReplacementDirWithStaleMarker(t *t
 		}
 	}
 }
+
+func TestSweepStaleSnapshotStageDirs_SymlinkDotDotRootMatchesStagePolicy(t *testing.T) {
+	base := t.TempDir()
+	// linkDir/sym points to targetParent/targetChild. Passing "linkDir/sym/.."
+	// cleans lexically to linkDir (matching StageSnapshotDir), whereas an
+	// uncleaned OS lookup would traverse into targetParent.
+	linkDir := filepath.Join(base, "link-dir")
+	targetParent := filepath.Join(base, "target-parent")
+	targetChild := filepath.Join(targetParent, "target-child")
+	for _, d := range []string{linkDir, targetChild} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	symPath := filepath.Join(linkDir, "sym")
+	if err := os.Symlink(targetChild, symPath); err != nil {
+		t.Fatal(err)
+	}
+	dotDotRoot := symPath + string(filepath.Separator) + ".."
+
+	// Place a marked orphan in linkDir (the cleaned root) and a marked orphan
+	// in targetParent (the OS-traversed parent). Sweep must reclaim linkDir's
+	// orphan and leave targetParent completely untouched.
+	orphanCleaned := filepath.Join(linkDir, "treedb-snap-orphan-cleaned")
+	orphanTargetParent := filepath.Join(targetParent, "treedb-snap-orphan-target-parent")
+	for _, d := range []string{orphanCleaned, orphanTargetParent} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		writeStageOwnerMarker(t, d)
+	}
+
+	// Point TMPDIR at targetParent so an uncleaned os.Stat(dotDotRoot) would
+	// falsely treat dotDotRoot as os.TempDir() and skip sweeping linkDir.
+	t.Setenv("TMPDIR", targetParent)
+	t.Setenv("TMP", targetParent)
+	t.Setenv("TEMP", targetParent)
+
+	removed, err := SweepStaleSnapshotStageDirs(dotDotRoot)
+	if err != nil {
+		t.Fatalf("SweepStaleSnapshotStageDirs(%q): %v", dotDotRoot, err)
+	}
+	if removed != 1 {
+		t.Fatalf("SweepStaleSnapshotStageDirs(%q) removed = %d, want 1", dotDotRoot, removed)
+	}
+	if _, err := os.Stat(orphanCleaned); !os.IsNotExist(err) {
+		t.Fatalf("expected %q removed via cleaned root, stat err=%v", orphanCleaned, err)
+	}
+	if _, err := os.Stat(orphanTargetParent); err != nil {
+		t.Fatalf("expected %q in targetParent untouched, stat err=%v", orphanTargetParent, err)
+	}
+}

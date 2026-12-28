@@ -376,6 +376,9 @@ func (cp *CompiledPlan) canUseDictPreAggTopKCensus(plan *radixGroupByPlan, mode 
 	if radixTopKCensusForceDisable.Load() {
 		return false
 	}
+	if h := radixTestHooks.Load(); h != nil && h.forceL2SubParts > 0 {
+		return false
+	}
 	if plan == nil || !plan.dictPreAggStr || len(plan.origKeyRole) != 1 || mode != radixOutTopK || keep <= 0 || keep > radixTopKCensusMaxKeep {
 		return false
 	}
@@ -645,6 +648,7 @@ func (cp *CompiledPlan) execDictPreAggTopKCensus(
 	}()
 
 	sentineled := make([]bool, activeParts)
+	verifiedPart := make([]bool, activeParts)
 	for len(candHeap) > 0 {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -664,6 +668,9 @@ func (cp *CompiledPlan) execDictPreAggTopKCensus(
 		}
 		if x.isSentinel {
 			sentineled[x.partIdx] = true
+			// Replace this partition's census group count with the exact count
+			// harvested by aggregatePartition below.
+			collector.totalGroups.Add(-outs[x.partIdx].distinct)
 			// Strip any earlier individually verified candidates from this
 			// partition BEFORE running full exact harvest so duplicates from a
 			// 56-bit hash collision can never evict valid groups from topKHeap.
@@ -689,9 +696,19 @@ func (cp *CompiledPlan) execDictPreAggTopKCensus(
 			}
 			continue
 		}
-		// Batch any other currently-top same-partition candidates? Verify x directly
-		// (a single partition fits in L2 cache and takes microseconds).
-		items, err := cp.verifyCensusKeysInPartition(ctx, store, dictRefs, x.partIdx, []uint64{x.key}, &chunkScratch, scratch)
+		if verifiedPart[x.partIdx] {
+			continue
+		}
+		verifiedPart[x.partIdx] = true
+		// Batch every non-sentinel candidate in this partition into one scan
+		// so a partition supplying many winners is never rescanned up to K times.
+		wantKeys := make([]uint64, 0, len(outs[x.partIdx].cands))
+		for _, c := range outs[x.partIdx].cands {
+			if !c.isSentinel {
+				wantKeys = append(wantKeys, c.key)
+			}
+		}
+		items, err := cp.verifyCensusKeysInPartition(ctx, store, dictRefs, x.partIdx, wantKeys, &chunkScratch, scratch)
 		if err != nil {
 			return err
 		}

@@ -177,6 +177,9 @@ func TestRadixTopKCensus_Q33Q34TiesNullsAndOffsetsParity(t *testing.T) {
 				}
 
 				assertRowsExactMatch(t, tc.name, got.Rows, ref.Rows, true)
+				if got.Stats.GroupsCreated != ref.Stats.GroupsCreated {
+					t.Fatalf("%s: GroupsCreated got=%d want=%d", tc.name, got.Stats.GroupsCreated, ref.Stats.GroupsCreated)
+				}
 			})
 		}
 	}

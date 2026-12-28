@@ -259,7 +259,6 @@ func (b *HTTPBackend) verifyObjectSHA256BoundedGet(ctx context.Context, key stri
 		return "", err
 	}
 	defer func() {
-		_, _ = io.Copy(io.Discard, resp.Body)
 		_ = resp.Body.Close()
 	}()
 	if resp.StatusCode == http.StatusNotFound {

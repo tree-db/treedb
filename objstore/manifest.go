@@ -259,6 +259,10 @@ func verifyExistingObjectSHA256(ctx context.Context, b Backend, fullKey string, 
 	}
 
 	vr, hasVR := b.(VerifiedRangeBackend)
+	multiChunk := expectedSize > verifyObjectChunkBytes
+	if !hasVR && multiChunk {
+		return "", fmt.Errorf("objstore: immutable object %q cannot be safely verified across multiple unversioned range reads: %w", fullKey, ErrPreconditionFailed)
+	}
 	verifiedETag := meta.ETag
 	anyChunkMissingETag := false
 	h := sha256.New()
@@ -288,6 +292,9 @@ func verifyExistingObjectSHA256(ctx context.Context, b Backend, fullKey string, 
 				return "", fmt.Errorf("objstore: immutable object %q changed during verification (size %d != %d): %w", fullKey, resp.TotalSize, expectedSize, ErrPreconditionFailed)
 			}
 			if resp.ETag == "" {
+				if multiChunk {
+					return "", fmt.Errorf("objstore: immutable object %q missing ETag during multi-chunk verification: %w", fullKey, ErrPreconditionFailed)
+				}
 				anyChunkMissingETag = true
 			} else if verifiedETag == "" {
 				verifiedETag = resp.ETag
@@ -382,6 +389,34 @@ func hashLocalFileOnly(ctx context.Context, absPath string, initialInfo fs.FileI
 	return 0, "", nil, false, errors.New("objstore: unreachable streaming hash retry")
 }
 
+func copyAndHashToTemp(ctx context.Context, r io.Reader) (tmp *os.File, cleanup func(), size int64, sha string, err error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, nil, 0, "", err
+		}
+	}
+	tmp, err = os.CreateTemp("", "objstore-stage-*.tmp")
+	if err != nil {
+		return nil, nil, 0, "", err
+	}
+	tmpPath := tmp.Name()
+	discardTmp := func() {
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
+	}
+	h := sha256.New()
+	n, copyErr := io.Copy(io.MultiWriter(tmp, h), newCtxReader(ctx, r))
+	if copyErr != nil {
+		discardTmp()
+		return nil, nil, 0, "", copyErr
+	}
+	var once sync.Once
+	clean := func() {
+		once.Do(discardTmp)
+	}
+	return tmp, clean, n, hex.EncodeToString(h.Sum(nil)), nil
+}
+
 // spoolImmutableCopy copies absPath once into an immutable temporary file
 // while recomputing its SHA-256 digest (checking ctx cancellation between
 // chunks). It verifies the spooled bytes match expectedSize and expectedSHA so
@@ -407,25 +442,12 @@ func spoolImmutableCopy(ctx context.Context, absPath string, expectedSize int64,
 			return nil, nil, nil, false, openErr
 		}
 		openInfo, openStatErr := opened.Stat()
-		tmp, tmpErr := os.CreateTemp("", "objstore-stage-*.tmp")
-		if tmpErr != nil {
-			_ = opened.Close()
-			return nil, nil, nil, false, tmpErr
-		}
-		tmpPath := tmp.Name()
-		discardTmp := func() {
-			_ = tmp.Close()
-			_ = os.Remove(tmpPath)
-		}
-		h := sha256.New()
-		n, copyErr := io.Copy(io.MultiWriter(tmp, h), newCtxReader(ctx, opened))
+		tmp, clean, n, gotSHA, copyErr := copyAndHashToTemp(ctx, opened)
 		fdPostInfo, fdStatErr := opened.Stat()
 		_ = opened.Close()
 		if copyErr != nil {
-			discardTmp()
 			return nil, nil, nil, false, copyErr
 		}
-		gotSHA := hex.EncodeToString(h.Sum(nil))
 		postInfo, statPostErr := os.Stat(absPath)
 		isStable := openStatErr == nil &&
 			statPostErr == nil &&
@@ -440,21 +462,17 @@ func spoolImmutableCopy(ctx context.Context, absPath string, expectedSize int64,
 			os.SameFile(info, postInfo) &&
 			os.SameFile(info, fdPostInfo)
 		if n != expectedSize || !strings.EqualFold(gotSHA, expectedSHA) {
-			discardTmp()
+			clean()
 			return nil, nil, nil, false, fmt.Errorf("objstore: local file %q changed before upload (size %d->%d, sha256 mismatch): %w", absPath, expectedSize, n, ErrPreconditionFailed)
 		}
 		if isStable || readAttempt == 1 {
 			if _, seekErr := tmp.Seek(0, io.SeekStart); seekErr != nil {
-				discardTmp()
+				clean()
 				return nil, nil, nil, false, seekErr
-			}
-			var once sync.Once
-			clean := func() {
-				once.Do(discardTmp)
 			}
 			return tmp, clean, info, isStable, nil
 		}
-		discardTmp()
+		clean()
 	}
 	return nil, nil, nil, false, errors.New("objstore: unreachable streaming spool retry")
 }
@@ -1508,13 +1526,21 @@ func StageIncrementalSnapshot(ctx context.Context, d *treedb.DB, localDir string
 	}
 
 	if len(jobs) > 0 {
+		runUploadOneRecovered := func(workCtx context.Context, job uploadJob) (ref RemoteObjectRef, err error) {
+			defer func() {
+				if r := recover(); r != nil {
+					err = fmt.Errorf("objstore: upload worker panic: %v", r)
+				}
+			}()
+			return uploadOne(workCtx, job.wf, job.prevRef, job.hasPrev)
+		}
 		workers := publishConcurrency(opts, authBackend)
 		if workers > len(jobs) {
 			workers = len(jobs)
 		}
 		if workers == 1 {
 			for _, job := range jobs {
-				ref, err := uploadOne(ctx, job.wf, job.prevRef, job.hasPrev)
+				ref, err := runUploadOneRecovered(ctx, job)
 				if err != nil {
 					return nil, err
 				}
@@ -1543,11 +1569,6 @@ func StageIncrementalSnapshot(ctx context.Context, d *treedb.DB, localDir string
 			for w := 0; w < workers; w++ {
 				go func() {
 					defer wg.Done()
-					defer func() {
-						if r := recover(); r != nil {
-							setErr(fmt.Errorf("objstore: upload worker panic: %v", r))
-						}
-					}()
 					for {
 						if workCtx.Err() != nil {
 							return
@@ -1557,7 +1578,7 @@ func StageIncrementalSnapshot(ctx context.Context, d *treedb.DB, localDir string
 							return
 						}
 						job := jobs[j]
-						ref, err := uploadOne(workCtx, job.wf, job.prevRef, job.hasPrev)
+						ref, err := runUploadOneRecovered(workCtx, job)
 						if err != nil {
 							setErr(err)
 							return

@@ -206,20 +206,31 @@ func (b *panicOnStatBackend) Stat(ctx context.Context, key string) (ObjectMeta, 
 
 func TestStageIncrementalSnapshot_WorkerPanicReturnsError(t *testing.T) {
 	// Item 2 (#1860): worker panics in StageIncrementalSnapshot must be
-	// recovered and returned cleanly as errors.
+	// recovered and returned cleanly as errors on both parallel and serial paths.
 	localDir := makeStageTestDir(t, map[string][]byte{
 		"value-l255-000001.log": []byte("seg-1"),
 		"value-l255-000002.log": []byte("seg-2"),
 		"value-l255-000003.log": []byte("seg-3"),
 	})
-	b := &panicOnStatBackend{MemoryBackend: NewMemoryBackend()}
-	_, err := StageIncrementalSnapshot(context.Background(), nil, localDir, b, "pfx", nil, PublishOptions{
-		SnapshotID:  "snap-panic",
-		Concurrency: 2,
+	t.Run("parallel", func(t *testing.T) {
+		b := &panicOnStatBackend{MemoryBackend: NewMemoryBackend()}
+		_, err := StageIncrementalSnapshot(context.Background(), nil, localDir, b, "pfx", nil, PublishOptions{
+			SnapshotID:  "snap-panic-parallel",
+			Concurrency: 2,
+		})
+		if err == nil || !strings.Contains(err.Error(), "boom-worker-panic") {
+			t.Fatalf("parallel err=%v, want recovered worker panic error", err)
+		}
 	})
-	if err == nil || !strings.Contains(err.Error(), "boom-worker-panic") {
-		t.Fatalf("err=%v, want recovered worker panic error", err)
-	}
+	t.Run("serial_default", func(t *testing.T) {
+		b := &panicOnStatBackend{MemoryBackend: NewMemoryBackend()}
+		_, err := StageIncrementalSnapshot(context.Background(), nil, localDir, b, "pfx", nil, PublishOptions{
+			SnapshotID: "snap-panic-serial",
+		})
+		if err == nil || !strings.Contains(err.Error(), "boom-worker-panic") {
+			t.Fatalf("serial err=%v, want recovered worker panic error", err)
+		}
+	})
 }
 
 type embeddedFailoverWrapper struct {
@@ -616,20 +627,30 @@ func TestVerifyExistingObjectSHA256_EdgeCases(t *testing.T) {
 		}
 	})
 
-	// (d) Non-VerifiedRangeBackend fallback returns empty ETag (never adopts post-Stat ETag).
+	// (d) Non-VerifiedRangeBackend fallback: single-chunk returns empty ETag;
+	// multi-chunk fails closed because version continuity cannot be guaranteed.
 	t.Run("plain_fallback_returns_empty_etag", func(t *testing.T) {
-		data := bytes.Repeat([]byte("F"), (1<<20)+64)
-		sha := sha256HexBytes(data)
+		single := bytes.Repeat([]byte("F"), 64<<10)
+		singleSHA := sha256HexBytes(single)
 		p := &emptyETagPlainBackend{inner: NewMemoryBackend()}
-		if err := p.Put(ctx, "k", data, "application/octet-stream"); err != nil {
-			t.Fatalf("Put: %v", err)
+		if err := p.Put(ctx, "k-single", single, "application/octet-stream"); err != nil {
+			t.Fatalf("Put single: %v", err)
 		}
-		gotETag, err := verifyExistingObjectSHA256(ctx, p, "k", int64(len(data)), sha, ObjectMeta{}, false)
+		gotETag, err := verifyExistingObjectSHA256(ctx, p, "k-single", int64(len(single)), singleSHA, ObjectMeta{}, false)
 		if err != nil {
-			t.Fatalf("verifyExistingObjectSHA256: %v", err)
+			t.Fatalf("verifyExistingObjectSHA256(single): %v", err)
 		}
 		if gotETag != "" {
-			t.Fatalf("plain fallback returned ETag %q, want empty", gotETag)
+			t.Fatalf("single-chunk plain fallback returned ETag %q, want empty", gotETag)
+		}
+
+		multi := bytes.Repeat([]byte("M"), (1<<20)+64)
+		multiSHA := sha256HexBytes(multi)
+		if err := p.Put(ctx, "k-multi", multi, "application/octet-stream"); err != nil {
+			t.Fatalf("Put multi: %v", err)
+		}
+		if _, err := verifyExistingObjectSHA256(ctx, p, "k-multi", int64(len(multi)), multiSHA, ObjectMeta{}, false); !errors.Is(err, ErrPreconditionFailed) {
+			t.Fatalf("multi-chunk plain fallback err=%v, want ErrPreconditionFailed", err)
 		}
 	})
 
@@ -716,14 +737,14 @@ func TestVerifyExistingObjectSHA256_EdgeCases(t *testing.T) {
 		}
 	})
 
-	// (g) Sticky missing-ETag state: untagged chunk 0 followed by tagged chunk 1 must return "".
+	// (g) Multi-chunk untagged read fails closed; single-chunk untagged returns "".
 	t.Run("sticky_missing_etag_across_chunks", func(t *testing.T) {
-		data := bytes.Repeat([]byte("S"), (1<<20)+128)
-		sha := sha256HexBytes(data)
+		multi := bytes.Repeat([]byte("S"), (1<<20)+128)
+		multiSHA := sha256HexBytes(multi)
 		b := &customVerifyVRBackend{
 			MemoryBackend: NewMemoryBackend(),
 			hasStatMeta:   true,
-			statMeta:      ObjectMeta{Size: int64(len(data)), ETag: ""},
+			statMeta:      ObjectMeta{Size: int64(len(multi)), ETag: ""},
 			vrHook: func(offset int64, resp RangeResponse) RangeResponse {
 				if offset == 0 {
 					resp.ETag = ""
@@ -733,18 +754,33 @@ func TestVerifyExistingObjectSHA256_EdgeCases(t *testing.T) {
 				return resp
 			},
 		}
-		if err := b.Put(ctx, "k", data, "application/octet-stream"); err != nil {
-			t.Fatalf("Put: %v", err)
+		if err := b.Put(ctx, "k-multi", multi, "application/octet-stream"); err != nil {
+			t.Fatalf("Put multi: %v", err)
 		}
-		gotETag, err := verifyExistingObjectSHA256(ctx, b, "k", int64(len(data)), sha, b.statMeta, true)
+		if _, err := verifyExistingObjectSHA256(ctx, b, "k-multi", int64(len(multi)), multiSHA, b.statMeta, true); !errors.Is(err, ErrPreconditionFailed) {
+			t.Fatalf("multi-chunk untagged err=%v, want ErrPreconditionFailed", err)
+		}
+
+		single := bytes.Repeat([]byte("T"), 64<<10)
+		singleSHA := sha256HexBytes(single)
+		bSingle := &customVerifyVRBackend{
+			MemoryBackend: NewMemoryBackend(),
+			hasStatMeta:   true,
+			statMeta:      ObjectMeta{Size: int64(len(single)), ETag: ""},
+			vrHook: func(_ int64, resp RangeResponse) RangeResponse {
+				resp.ETag = ""
+				return resp
+			},
+		}
+		if err := bSingle.Put(ctx, "k-single", single, "application/octet-stream"); err != nil {
+			t.Fatalf("Put single: %v", err)
+		}
+		gotETag, err := verifyExistingObjectSHA256(ctx, bSingle, "k-single", int64(len(single)), singleSHA, bSingle.statMeta, true)
 		if err != nil {
-			t.Fatalf("verifyExistingObjectSHA256: %v", err)
+			t.Fatalf("single-chunk untagged verify: %v", err)
 		}
 		if gotETag != "" {
-			t.Fatalf("gotETag=%q, want empty when chunk 0 had no ETag", gotETag)
-		}
-		if len(b.lastExpectedETs) != 2 || b.lastExpectedETs[0] != "" || b.lastExpectedETs[1] != "" {
-			t.Fatalf("expectedETs=%v, want [\"\", \"\"]", b.lastExpectedETs)
+			t.Fatalf("single-chunk untagged gotETag=%q, want empty", gotETag)
 		}
 	})
 
@@ -837,9 +873,25 @@ func TestStageIncrementalSnapshot_CustomBackendDefaultsSerial(t *testing.T) {
 	}
 }
 
+type cancelOnSecondRead struct {
+	cancel context.CancelFunc
+	reads  int
+}
+
+func (r *cancelOnSecondRead) Read(p []byte) (int, error) {
+	if r.reads == 1 {
+		r.cancel()
+	}
+	r.reads++
+	for i := range p {
+		p[i] = byte(i)
+	}
+	return len(p), nil
+}
+
 func TestHashLocalFileStreaming_RespectsContextCancel(t *testing.T) {
 	// Item 7 (#1860): hashLocalFileOnly and spoolImmutableCopy honor canceled
-	// ctx and clean up temp files.
+	// ctx and clean up temp files both on pre-cancellation and mid-copy cancel.
 	tmpRoot := t.TempDir()
 	t.Setenv("TMPDIR", tmpRoot)
 	data := bytes.Repeat([]byte("z"), 128<<10)
@@ -859,6 +911,13 @@ func TestHashLocalFileStreaming_RespectsContextCancel(t *testing.T) {
 	}
 	if f, _, _, _, err := spoolImmutableCopy(ctx, src, int64(len(data)), sha, info); !errors.Is(err, context.Canceled) || f != nil {
 		t.Fatalf("spoolImmutableCopy(canceled) = (%v, %v), want (nil, context.Canceled)", f, err)
+	}
+
+	// Deterministic mid-copy cancel after temp file creation must clean up temp file.
+	midCtx, midCancel := context.WithCancel(context.Background())
+	defer midCancel()
+	if f, _, _, _, err := copyAndHashToTemp(midCtx, &cancelOnSecondRead{cancel: midCancel}); !errors.Is(err, context.Canceled) || f != nil {
+		t.Fatalf("copyAndHashToTemp(mid-cancel) = (%v, %v), want (nil, context.Canceled)", f, err)
 	}
 	entries, err := os.ReadDir(tmpRoot)
 	if err != nil {

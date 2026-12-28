@@ -831,8 +831,35 @@ func TestDocumentConstraintsSQLWriteGuard(t *testing.T) {
 			t.Fatalf("%s.%s type = %q, want %q", tc.name, tc.col, gotTyp, tc.typ)
 		}
 	}
+	// REAL column stored as RowColFloat64 must stay REAL in CTAS WITH NO DATA.
+	_, err = mgr.CreateCollection(&collections.CollectionMeta{
+		Name: "doc_ctas_real",
+		Options: collections.CollectionOptions{
+			Engine:         collections.EngineDocument,
+			DocumentFormat: collections.DocumentFormatJSON,
+			DocumentConstraints: &collections.DocumentConstraints{
+				Columns: []collections.DocumentColumnConstraint{
+					{Name: "id", Type: collections.RowColInt64, DeclaredType: "BIGINT", NotNull: true, PrimaryKey: true},
+					{Name: "score", Type: collections.RowColFloat64, DeclaredType: "REAL", NotNull: true},
+				},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateCollection(doc_ctas_real): %v", err)
+	}
+	if _, err := db.Exec(`CREATE TABLE ctas_real_auto AS SELECT * FROM doc_ctas_real WITH NO DATA`); err != nil {
+		t.Fatalf("ctas_real_auto: %v", err)
+	}
+	var gotRealTyp string
+	if err := db.QueryRow(`SELECT upper(data_type) FROM information_schema.columns WHERE table_name = 'ctas_real_auto' AND column_name = 'score'`).Scan(&gotRealTyp); err != nil {
+		t.Fatalf("ctas_real_auto type query: %v", err)
+	}
+	if gotRealTyp != "REAL" {
+		t.Fatalf("ctas_real_auto.score type = %q, want REAL", gotRealTyp)
+	}
 	// 24. Backslash in constrained document field name must be escaped when passed
-	//     to NewRowFieldProjector inside loadCollectionToMemTableInTx.
+	//     to NewRowFieldProjector across both autocommit and tx SELECT paths.
 	_, err = mgr.CreateCollection(&collections.CollectionMeta{
 		Name: "doc_bslash",
 		Options: collections.CollectionOptions{
@@ -854,6 +881,31 @@ func TestDocumentConstraintsSQLWriteGuard(t *testing.T) {
 	}
 	if _, err := bsCol.Insert([]byte("b1"), []byte(`{"a\\b":"escaped_ok"}`)); err != nil {
 		t.Fatalf("bsCol.Insert: %v", err)
+	}
+	// Autocommit SELECT *, explicit SELECT "a\b", and window query.
+	var autoStarVal string
+	autoStarRows, err := db.Query(`SELECT * FROM doc_bslash`)
+	if err != nil {
+		t.Fatalf("autocommit SELECT * backslash: %v", err)
+	}
+	autoStarCols, err := autoStarRows.Columns()
+	if err != nil || len(autoStarCols) != 1 || autoStarCols[0] != `a\b` {
+		_ = autoStarRows.Close()
+		t.Fatalf("autocommit SELECT * backslash cols = %v err=%v, want [a\\b]", autoStarCols, err)
+	}
+	if !autoStarRows.Next() || autoStarRows.Scan(&autoStarVal) != nil || autoStarVal != "escaped_ok" {
+		_ = autoStarRows.Close()
+		t.Fatalf("autocommit SELECT * backslash val = %q, want escaped_ok", autoStarVal)
+	}
+	_ = autoStarRows.Close()
+	var autoVal string
+	if err := db.QueryRow(`SELECT "a\b" FROM doc_bslash`).Scan(&autoVal); err != nil || autoVal != "escaped_ok" {
+		t.Fatalf("autocommit SELECT backslash = (%q, %v), want (escaped_ok, nil)", autoVal, err)
+	}
+	var autoWinVal string
+	var autoRN int64
+	if err := db.QueryRow(`SELECT "a\b", row_number() OVER () FROM doc_bslash`).Scan(&autoWinVal, &autoRN); err != nil || autoWinVal != "escaped_ok" || autoRN != 1 {
+		t.Fatalf("autocommit window SELECT backslash = (%q, %d, %v), want (escaped_ok, 1, nil)", autoWinVal, autoRN, err)
 	}
 	txBS, err := db.Begin()
 	if err != nil {
@@ -954,6 +1006,7 @@ func TestDocumentConstraintsTxCTAS(t *testing.T) {
 				Columns: []collections.DocumentColumnConstraint{
 					{Name: "id", Type: collections.RowColInt64, DeclaredType: "BIGINT", NotNull: true, PrimaryKey: true},
 					{Name: "age", Type: collections.RowColInt64, DeclaredType: "INTEGER", NotNull: true},
+					{Name: "score", Type: collections.RowColFloat64, DeclaredType: "REAL", NotNull: true},
 				},
 			},
 		},
@@ -1001,7 +1054,7 @@ func TestDocumentConstraintsTxCTAS(t *testing.T) {
 		name string
 		cols string
 	}{
-		{"ctas_star_tx", "id,age"},
+		{"ctas_star_tx", "id,age,score"},
 		{"ctas_proj_tx", "age"},
 	} {
 		gotCols := queryCols(`SELECT a.attname FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid WHERE c.relname = '` + tc.name + `' AND a.attnum > 0 ORDER BY a.attnum`)
@@ -1015,5 +1068,12 @@ func TestDocumentConstraintsTxCTAS(t *testing.T) {
 		if gotTyp != "INTEGER" {
 			t.Fatalf("%s.age type = %q, want INTEGER", tc.name, gotTyp)
 		}
+	}
+	var gotTxRealTyp string
+	if err := db.QueryRow(`SELECT upper(data_type) FROM information_schema.columns WHERE table_name = 'ctas_star_tx' AND column_name = 'score'`).Scan(&gotTxRealTyp); err != nil {
+		t.Fatalf("ctas_star_tx.score type query: %v", err)
+	}
+	if gotTxRealTyp != "REAL" {
+		t.Fatalf("ctas_star_tx.score type = %q, want REAL", gotTxRealTyp)
 	}
 }

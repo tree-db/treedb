@@ -7179,6 +7179,29 @@ func escapeRowFieldProjectorPath(name string) string {
 	return b.String()
 }
 
+func escapeRowFieldProjectorPathForMeta(meta collections.CollectionMeta, path string) string {
+	dc := meta.Options.DocumentConstraints
+	if dc == nil || len(dc.Columns) == 0 {
+		return path
+	}
+	if strings.IndexByte(path, '\\') < 0 && strings.IndexByte(path, '.') < 0 {
+		return path
+	}
+	for _, col := range dc.Columns {
+		if col.Name == path {
+			return escapeRowFieldProjectorPath(path)
+		}
+	}
+	if meta.Options.DeclaredColumns != nil {
+		for _, colName := range *meta.Options.DeclaredColumns {
+			if colName == path {
+				return escapeRowFieldProjectorPath(path)
+			}
+		}
+	}
+	return path
+}
+
 func escapeRowFieldProjectorPathsForMeta(meta collections.CollectionMeta, paths []string) []string {
 	dc := meta.Options.DocumentConstraints
 	if dc == nil || len(dc.Columns) == 0 {
@@ -7186,28 +7209,7 @@ func escapeRowFieldProjectorPathsForMeta(meta collections.CollectionMeta, paths 
 	}
 	var escaped []string
 	for i, p := range paths {
-		if strings.IndexByte(p, '\\') < 0 && strings.IndexByte(p, '.') < 0 {
-			continue
-		}
-		isLiteral := false
-		for _, col := range dc.Columns {
-			if col.Name == p {
-				isLiteral = true
-				break
-			}
-		}
-		if !isLiteral && meta.Options.DeclaredColumns != nil {
-			for _, colName := range *meta.Options.DeclaredColumns {
-				if colName == p {
-					isLiteral = true
-					break
-				}
-			}
-		}
-		if !isLiteral {
-			continue
-		}
-		e := escapeRowFieldProjectorPath(p)
+		e := escapeRowFieldProjectorPathForMeta(meta, p)
 		if e == p {
 			continue
 		}

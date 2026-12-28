@@ -3948,20 +3948,16 @@ func inferCTASProjectionSchema(
 		if dc := meta.Options.DocumentConstraints; dc != nil && len(dc.Columns) > 0 {
 			for _, cc := range dc.Columns {
 				colTypeName := rowColTypeToCTASName(cc.Type)
-				if dt := strings.ToUpper(strings.TrimSpace(cc.DeclaredType)); dt != "" {
+				if dt := strings.ToUpper(strings.TrimSpace(rowDeclaredSQLType(cc.ToRowColumnDef()))); dt != "" {
 					switch dt {
-					case "INT", "INT4", "INTEGER", "SERIAL":
-						colTypeName = "INTEGER"
-					case "INT2", "SMALLINT", "SMALLSERIAL":
+					case "SMALLSERIAL":
 						colTypeName = "SMALLINT"
-					case "INT8", "BIGINT", "BIGSERIAL":
+					case "SERIAL":
+						colTypeName = "INTEGER"
+					case "BIGSERIAL":
 						colTypeName = "BIGINT"
-					case "TEXT", "VARCHAR":
-						colTypeName = "TEXT"
-					case "BOOL", "BOOLEAN":
-						colTypeName = "BOOLEAN"
-					case "FLOAT8", "DOUBLE PRECISION":
-						colTypeName = "DOUBLE PRECISION"
+					default:
+						colTypeName = dt
 					}
 				}
 				if colTypeName != "" {

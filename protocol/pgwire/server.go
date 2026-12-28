@@ -4562,7 +4562,11 @@ func (c *connHandler) lookupScopeSource(name string, explicitSchema bool, param 
 		return schema, nil, nil
 	}
 	if meta, ok := c.lookupCollectionMeta(name); ok {
-		if dcCols := docConstraintsCols(meta); len(dcCols) > 0 {
+		mapOID := sqlTypeToWireOID
+		if param {
+			mapOID = sqlTypeToParamOID
+		}
+		if dcCols := docConstraintsColsWithMapper(meta, mapOID); len(dcCols) > 0 {
 			oids, pop := colDescOIDMap(dcCols)
 			return nil, oids, pop
 		}
@@ -4766,6 +4770,10 @@ func (c *connHandler) describeSelectASTWithParams(ast tdbsql.Stmt, paramOIDs []u
 }
 
 func docConstraintsCols(meta *collections.CollectionMeta) []colDesc {
+	return docConstraintsColsWithMapper(meta, sqlTypeToWireOID)
+}
+
+func docConstraintsColsWithMapper(meta *collections.CollectionMeta, mapOID func(tdbsql.SQLType) uint32) []colDesc {
 	if meta == nil || meta.Options.DocumentConstraints == nil || len(meta.Options.DocumentConstraints.Columns) == 0 {
 		return nil
 	}
@@ -4778,17 +4786,8 @@ func docConstraintsCols(meta *collections.CollectionMeta) []colDesc {
 	for _, name := range cols {
 		oid := OIDText
 		if cc, ok := byName[name]; ok {
-			rc := cc.ToRowColumnDef()
-			if mapped := rowColDefToOID(rc); mapped != 0 {
+			if mapped := mapOID(tdbsql.TypeFromRowColumn(cc.ToRowColumnDef())); mapped != 0 {
 				oid = mapped
-			}
-			if rc.Type == collections.RowColInt64 {
-				switch strings.ToUpper(strings.TrimSpace(rc.DeclaredType)) {
-				case "SMALLINT", "INT2", "SMALLSERIAL":
-					oid = OIDInt2
-				case "INTEGER", "INT", "INT4", "SERIAL":
-					oid = OIDInt4
-				}
 			}
 		}
 		out = append(out, colDesc{Name: name, OID: oid})
@@ -5787,6 +5786,12 @@ func (c *connHandler) inferParamOIDsWithClient(ast tdbsql.Stmt, clientOIDs []uin
 func (c *connHandler) lookupTableParamOIDMap(table string) map[string]uint32 {
 	if m := schemaParamOIDMap(c.lookupRowSchema(table)); m != nil {
 		return m
+	}
+	if meta, ok := c.lookupCollectionMeta(table); ok {
+		if dcCols := docConstraintsColsWithMapper(meta, sqlTypeToParamOID); len(dcCols) > 0 {
+			oids, _ := colDescOIDMap(dcCols)
+			return oids
+		}
 	}
 	if layout, ok := c.lookupTypedStorageLayout(table); ok {
 		m := make(map[string]uint32, len(layout.Fields))

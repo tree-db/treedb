@@ -1228,7 +1228,7 @@ func (c *selectCompiler) lowerExprWithGroup(e Expr, inPostGroup bool, groupKeyNa
 		if castTarget, needsDecode := rowSchemaArrayReadDecodeTarget(c.meta.Options.RowSchema, path); needsDecode {
 			return query.Call("CAST", query.Field(path), query.Lit(query.StringValue(castTarget))), nil
 		}
-		return query.Field(path), nil
+		return query.Field(escapeRowFieldProjectorPathForMeta(c.meta, path)), nil
 
 	case *JSONPathExpr:
 		for _, seg := range n.Path {

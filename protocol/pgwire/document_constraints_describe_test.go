@@ -1,6 +1,7 @@
 package pgwire
 
 import (
+	"encoding/binary"
 	"testing"
 
 	"treedb.dev/collections"
@@ -18,6 +19,7 @@ func TestPGWireDocumentConstraintsPreparedDescribe(t *testing.T) {
 					{Name: "id", Type: collections.RowColInt64, DeclaredType: "BIGINT", NotNull: true, PrimaryKey: true},
 					{Name: "age", Type: collections.RowColInt64, DeclaredType: "INTEGER", NotNull: true},
 					{Name: "name", Type: collections.RowColString, DeclaredType: "TEXT"},
+					{Name: "score", Type: collections.RowColFloat64, DeclaredType: "REAL"},
 				},
 			},
 		},
@@ -29,7 +31,7 @@ func TestPGWireDocumentConstraintsPreparedDescribe(t *testing.T) {
 	if err != nil {
 		t.Fatalf("OpenCollection(doc_pw): %v", err)
 	}
-	if _, err := col.Insert([]byte("p1"), []byte(`{"id":1,"age":33,"name":"ada"}`)); err != nil {
+	if _, err := col.Insert([]byte("p1"), []byte(`{"id":1,"age":33,"name":"ada","score":1.5}`)); err != nil {
 		t.Fatalf("col.Insert: %v", err)
 	}
 
@@ -54,6 +56,7 @@ func TestPGWireDocumentConstraintsPreparedDescribe(t *testing.T) {
 		{Name: "id", OID: OIDInt8},
 		{Name: "age", OID: OIDInt4},
 		{Name: "name", OID: OIDText},
+		{Name: "score", OID: OIDFloat4},
 	}
 	if len(cols) != len(want) {
 		t.Fatalf("Describe('S') cols = %+v, want %+v", cols, want)
@@ -65,7 +68,7 @@ func TestPGWireDocumentConstraintsPreparedDescribe(t *testing.T) {
 	}
 	expectReady(t, c, 'I')
 
-	// Bind + Execute must return the same 3 columns.
+	// Bind + Execute must return the same 4 columns.
 	c.writeBind("", "doc_pw_star", nil, nil, nil)
 	c.writeExecute("", 0)
 	c.writeSync()
@@ -76,8 +79,8 @@ func TestPGWireDocumentConstraintsPreparedDescribe(t *testing.T) {
 		t.Fatalf("expected DataRow, got %q err=%v", typ, err)
 	}
 	vals := parseDataRow(rowPayload)
-	if len(vals) != 3 || string(vals[0]) != "1" || string(vals[1]) != "33" || string(vals[2]) != "ada" {
-		t.Fatalf("DataRow vals = %q, want [1 33 ada]", vals)
+	if len(vals) != 4 || string(vals[0]) != "1" || string(vals[1]) != "33" || string(vals[2]) != "ada" || string(vals[3]) != "1.5" {
+		t.Fatalf("DataRow vals = %q, want [1 33 ada 1.5]", vals)
 	}
 	expectMsg(t, c, respCommandComplete)
 	expectReady(t, c, 'I')
@@ -156,5 +159,28 @@ func TestPGWireDocumentConstraintsPreparedDescribe(t *testing.T) {
 		t.Fatalf("expr DataRow vals = %q, want [1 33 3]", vals)
 	}
 	expectMsg(t, c, respCommandComplete)
+	expectReady(t, c, 'I')
+
+	// Parameter inference for REAL column: WHERE score = $1 must infer OIDFloat4 (700).
+	c.writeParse("doc_pw_real_param", "SELECT id, score FROM doc_pw WHERE score = $1", nil)
+	c.writeDescribe('S', "doc_pw_real_param")
+	c.writeSync()
+
+	expectMsg(t, c, respParseComplete)
+	typ, paramPayload, err := c.readMsg()
+	if err != nil || typ != respParamDescription {
+		t.Fatalf("expected ParameterDescription for real param, got %q err=%v", typ, err)
+	}
+	if len(paramPayload) != 6 || binary.BigEndian.Uint16(paramPayload) != 1 || binary.BigEndian.Uint32(paramPayload[2:6]) != OIDFloat4 {
+		t.Fatalf("real param ParameterDescription = %x, want 1 param of OIDFloat4 (%d)", paramPayload, OIDFloat4)
+	}
+	typ, payload, err = c.readMsg()
+	if err != nil || typ != respRowDescription {
+		t.Fatalf("expected RowDescription for real param, got %q err=%v", typ, err)
+	}
+	realCols := parseRowDescription(payload)
+	if len(realCols) != 2 || realCols[0].Name != "id" || realCols[0].OID != OIDInt8 || realCols[1].Name != "score" || realCols[1].OID != OIDFloat4 {
+		t.Fatalf("Describe('S') real cols = %+v, want [id(OIDInt8), score(OIDFloat4)]", realCols)
+	}
 	expectReady(t, c, 'I')
 }

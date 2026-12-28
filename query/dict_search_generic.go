@@ -19,3 +19,7 @@ func indexNeedleFast(arena, needle []byte, _, _ int) int {
 	}
 	return bytes.Index(arena, needle)
 }
+
+func indexNeedleFast3(arena, needle []byte, _, _, _ int) int {
+	return indexNeedleFast(arena, needle, 0, 0)
+}

@@ -566,6 +566,10 @@ func TestProjectedDictMeta_PartAndZeroCopyScans_AllModes(t *testing.T) {
 							}
 							return true, nil
 						},
+						nil,
+						nil,
+						nil,
+						nil,
 						func(_ int, outB *ProjectedColumnBatch) error {
 							outVisited++
 							for _, ci := range []int{1, 2} {
@@ -582,6 +586,57 @@ func TestProjectedDictMeta_PartAndZeroCopyScans_AllModes(t *testing.T) {
 					)
 					if err != nil || !zcPreRes.used || preVisited != 3 || outVisited != 3 {
 						t.Fatalf("ZeroCopyGranulesWithPreFilter (mode=%s): err=%v used=%v pre=%d out=%d", mode.name, err, zcPreRes.used, preVisited, outVisited)
+					}
+
+					// Verify ordering between partDictFilter and verifyPayloadData:
+					// 1) partDictFilter rejecting the part skips verifyPayloadData and output callback.
+					// 2) partDictFilter accepting the part runs verifyPayloadData before borrowing/emitting output.
+					for _, accept := range []bool{false, true} {
+						verifyCalls := 0
+						dictCalls := 0
+						ordOut := 0
+						verifyErr := fmt.Errorf("injected payload checksum error")
+						ordRes, ordErr := typedColumnAdapterScanZeroCopyGranulesWithPreFilter(
+							&parsedPre,
+							payloadOpts,
+							preNames, preFields, nil, nil,
+							payloadNames, payloadFields, nil, nil,
+							names,
+							[]int{0, 1, -1},
+							[]int{-1, -1, 0},
+							nil,
+							parsedPre.rowCount,
+							nil,
+							ProjectedColumnBatch{Rows: parsedPre.rowCount, Granules: parsedPre.granuleCount},
+							&zcPreBatch, &zcOutBatch, &payloadCols,
+							cache, pk, true,
+							&preScratch, &payloadScratch,
+							nil, 0,
+							func(_ int, _ *ProjectedColumnBatch) (bool, error) { return true, nil },
+							func(_ int, _, _ uint64, _ int, _ func(string) (ProjectedColumnSlice, bool)) bool {
+								dictCalls++
+								return accept
+							},
+							nil,
+							nil,
+							func() error {
+								verifyCalls++
+								return verifyErr
+							},
+							func(_ int, _ *ProjectedColumnBatch) error {
+								ordOut++
+								return nil
+							},
+						)
+						if !ordRes.used || dictCalls != 1 || ordOut != 0 {
+							t.Fatalf("ordering(accept=%v mode=%s): used=%v dictCalls=%d out=%d err=%v", accept, mode.name, ordRes.used, dictCalls, ordOut, ordErr)
+						}
+						if !accept && (ordErr != nil || verifyCalls != 0 || ordRes.anyMatched) {
+							t.Fatalf("ordering(reject mode=%s): expected clean prune before verifyPayloadData, got err=%v verifyCalls=%d anyMatched=%v", mode.name, ordErr, verifyCalls, ordRes.anyMatched)
+						}
+						if accept && (ordErr != verifyErr || verifyCalls != 1) {
+							t.Fatalf("ordering(accept mode=%s): expected verifyPayloadData error before output, got err=%v verifyCalls=%d", mode.name, ordErr, verifyCalls)
+						}
 					}
 				}
 			}
@@ -823,5 +878,212 @@ func TestProjectedDictMeta_SliceImmutabilityAcrossBatchesAndRace(t *testing.T) {
 	close(errCh)
 	for err := range errCh {
 		t.Fatalf("concurrent race check failed: %v", err)
+	}
+}
+
+func TestZeroCopyPreFilter_GranuleDictColFilterSkipsNonFilterPayload(t *testing.T) {
+	fields := []TypedStorageField{
+		{Name: "id", Path: "id", ValueType: ColumnStoreValueInt64, Owner: TypedStorageOwnerColumnPart},
+		{Name: "url", Path: "url", ValueType: ColumnStoreValueString, Dictionary: true, Owner: TypedStorageOwnerColumnPart},
+		{Name: "opt_tag", Path: "opt_tag", ValueType: ColumnStoreValueString, Dictionary: true, Nullable: true, Owner: TypedStorageOwnerColumnPart},
+	}
+	adapterOpts := typedColumnAdapterOptions{
+		Fields:         fields,
+		SchemaVersion:  1,
+		RowsPerGranule: 32,
+		DictionaryModes: map[string]typedColumnAdapterDictionaryMode{
+			"url":     {ValuesByCode: true},
+			"opt_tag": {ValuesByCode: true},
+		},
+	}
+	const totalRows = 64
+	rows := make([]typedColumnAdapterRow, totalRows)
+	for i := range rows {
+		title := fmt.Sprintf("plain-%02d", i)
+		if i >= 32 {
+			title = fmt.Sprintf("match-%02d", i)
+		}
+		rows[i] = typedColumnAdapterRow{
+			PrimaryID: int64(i),
+			Values: map[string]columnDeclaredValue{
+				"id":      {Type: ColumnStoreValueInt64, Present: true, Int64: int64(i)},
+				"url":     {Type: ColumnStoreValueString, Present: true, String: title},
+				"opt_tag": {Type: ColumnStoreValueString, Present: true, String: fmt.Sprintf("tag-%02d", i%10)},
+			},
+		}
+	}
+	built, err := buildTypedColumnAdapterPart(adapterOpts, rows)
+	if err != nil {
+		t.Fatalf("buildTypedColumnAdapterPart: %v", err)
+	}
+	imgOpts := built.imageOptions()
+	imgOpts.PerColumnDictionaryBlocks = true
+	img, err := typedcolumn.BuildColumnPartImage(built.Part, imgOpts)
+	if err != nil {
+		t.Fatalf("BuildColumnPartImage: %v", err)
+	}
+
+	cache := newColumnBlockCache(16 << 20)
+	defer cache.Close()
+	pk := i5BlockCachePartKey("/tmp/granule_dict_filter_w14", "ns", 7, 0)
+
+	preNames := []string{"id"}
+	preFields := []TypedStorageField{fields[0]}
+	payloadNames := []string{"url", "opt_tag"}
+	payloadFields := []TypedStorageField{fields[1], fields[2]}
+	names := []string{"id", "url", "opt_tag"}
+	preOpts := adapterOpts
+	preOpts.DictionaryModes = nil
+	payloadOpts := adapterOpts
+	payloadOpts.DictionaryModes = map[string]typedColumnAdapterDictionaryMode{
+		"url":     {ValuesByCode: true},
+		"opt_tag": {ValuesByCode: true},
+	}
+
+	parsedPre, err := typedColumnAdapterParseProjectedPartMetadata(preOpts, img.Bytes, false)
+	if err != nil {
+		t.Fatalf("parse pre: %v", err)
+	}
+	var preScratch, payloadScratch typedColumnProjectedBatchScratch
+	var zcPreBatch, zcOutBatch ProjectedColumnBatch
+	var payloadCols []ProjectedColumnSlice
+	dictCalls := 0
+	outVisited := 0
+	res, err := typedColumnAdapterScanZeroCopyGranulesWithPreFilter(
+		&parsedPre,
+		payloadOpts,
+		preNames, preFields, nil, nil,
+		payloadNames, payloadFields, nil, nil,
+		names,
+		[]int{0, -1, -1},
+		[]int{-1, 0, 1},
+		nil,
+		parsedPre.rowCount,
+		nil,
+		ProjectedColumnBatch{Rows: parsedPre.rowCount, Granules: parsedPre.granuleCount},
+		&zcPreBatch, &zcOutBatch, &payloadCols,
+		cache, pk, true,
+		&preScratch, &payloadScratch,
+		nil, 0,
+		func(_ int, _ *ProjectedColumnBatch) (bool, error) { return true, nil },
+		func(_ int, _, _ uint64, _ int, _ func(string) (ProjectedColumnSlice, bool)) bool { return true },
+		[]string{"url"},
+		func(_ int, _, _ uint64, _ int, col *ProjectedColumnSlice, _ []bool) bool {
+			if col == nil || col.Name != "url" {
+				t.Errorf("expected granule filter column url, got %+v", col)
+				return true
+			}
+			dictCalls++
+			return dictCalls > 1 // reject granule 0, accept granule 1
+		},
+		nil,
+		func(_ int, _ *ProjectedColumnBatch) error {
+			outVisited++
+			return nil
+		},
+	)
+	if err != nil {
+		t.Fatalf("scan: %v", err)
+	}
+	if !res.used || !res.anyMatched || dictCalls != 2 || outVisited != 1 || res.granulesScanned != 1 || res.granulesPruned != 1 || res.preFilterGranulesPruned != 1 {
+		t.Fatalf("unexpected scan result: res=%+v dictCalls=%d outVisited=%d", res, dictCalls, outVisited)
+	}
+
+	compactPart := cache.internPartKey(pk)
+	partHash := hashColumnBlockPartPrefix(compactPart)
+	urlColID := cache.internCol("url")
+	optColID := cache.internCol("opt_tag")
+	if _, ok := cache.getGranuleCompactWithPartHash(partHash, columnBlockCompactKey{part: compactPart, colID: urlColID, granuleIdx: 0, kind: columnBlockCacheKindGranule}); !ok {
+		t.Fatal("expected url granule 0 to be cached/decoded for granuleDictColFilter")
+	}
+	if _, ok := cache.getGranuleCompactWithPartHash(partHash, columnBlockCompactKey{part: compactPart, colID: optColID, granuleIdx: 0, kind: columnBlockCacheKindGranule}); ok {
+		t.Fatal("expected opt_tag granule 0 decode to be skipped after url granule 0 rejection")
+	}
+	if _, ok := cache.getGranuleCompactWithPartHash(partHash, columnBlockCompactKey{part: compactPart, colID: optColID, granuleIdx: 1, kind: columnBlockCacheKindGranule}); !ok {
+		t.Fatal("expected opt_tag granule 1 to be cached/decoded after url granule 1 acceptance")
+	}
+}
+
+func TestZeroCopyPreFilter_PartDictRejectCountsRemainingGranules(t *testing.T) {
+	fields := []TypedStorageField{
+		{Name: "id", Path: "id", ValueType: ColumnStoreValueInt64, Owner: TypedStorageOwnerColumnPart},
+		{Name: "url", Path: "url", ValueType: ColumnStoreValueString, Dictionary: true, Owner: TypedStorageOwnerColumnPart},
+	}
+	adapterOpts := typedColumnAdapterOptions{
+		Fields:         fields,
+		SchemaVersion:  1,
+		RowsPerGranule: 32,
+		DictionaryModes: map[string]typedColumnAdapterDictionaryMode{
+			"url": {ValuesByCode: true},
+		},
+	}
+	const totalRows = 64
+	rows := make([]typedColumnAdapterRow, totalRows)
+	for i := range rows {
+		rows[i] = typedColumnAdapterRow{
+			PrimaryID: int64(i),
+			Values: map[string]columnDeclaredValue{
+				"id":  {Type: ColumnStoreValueInt64, Present: true, Int64: int64(i)},
+				"url": {Type: ColumnStoreValueString, Present: true, String: fmt.Sprintf("u-%02d", i)},
+			},
+		}
+	}
+	built, err := buildTypedColumnAdapterPart(adapterOpts, rows)
+	if err != nil {
+		t.Fatalf("buildTypedColumnAdapterPart: %v", err)
+	}
+	imgOpts := built.imageOptions()
+	imgOpts.PerColumnDictionaryBlocks = true
+	img, err := typedcolumn.BuildColumnPartImage(built.Part, imgOpts)
+	if err != nil {
+		t.Fatalf("BuildColumnPartImage: %v", err)
+	}
+
+	cache := newColumnBlockCache(16 << 20)
+	defer cache.Close()
+	pk := i5BlockCachePartKey("/tmp/part_dict_reject_counts_w14", "ns", 9, 0)
+
+	preOpts := adapterOpts
+	preOpts.DictionaryModes = nil
+	parsedPre, err := typedColumnAdapterParseProjectedPartMetadata(preOpts, img.Bytes, false)
+	if err != nil {
+		t.Fatalf("parse pre: %v", err)
+	}
+	// Block 0 (rows 0..31) invisible, block 1 (rows 32..63) visible and rejected by partDictFilter.
+	vis := make([]bool, totalRows)
+	for i := 32; i < totalRows; i++ {
+		vis[i] = true
+	}
+	var preScratch, payloadScratch typedColumnProjectedBatchScratch
+	var zcPreBatch, zcOutBatch ProjectedColumnBatch
+	var payloadCols []ProjectedColumnSlice
+	res, err := typedColumnAdapterScanZeroCopyGranulesWithPreFilter(
+		&parsedPre,
+		adapterOpts,
+		[]string{"id"}, []TypedStorageField{fields[0]}, nil, nil,
+		[]string{"url"}, []TypedStorageField{fields[1]}, nil, nil,
+		[]string{"id", "url"},
+		[]int{0, -1},
+		[]int{-1, 0},
+		nil,
+		parsedPre.rowCount,
+		vis,
+		ProjectedColumnBatch{Rows: parsedPre.rowCount, Granules: parsedPre.granuleCount},
+		&zcPreBatch, &zcOutBatch, &payloadCols,
+		cache, pk, true,
+		&preScratch, &payloadScratch,
+		nil, 0,
+		func(_ int, _ *ProjectedColumnBatch) (bool, error) { return true, nil },
+		func(_ int, _, _ uint64, _ int, _ func(string) (ProjectedColumnSlice, bool)) bool { return false },
+		nil,
+		nil,
+		nil,
+		func(_ int, _ *ProjectedColumnBatch) error { return nil },
+	)
+	if err != nil {
+		t.Fatalf("scan: %v", err)
+	}
+	if !res.used || res.anyMatched || res.rowsScanned != 32 || res.granulesScanned != 1 || res.granulesPruned != 1 || res.preFilterGranulesPruned != 1 {
+		t.Fatalf("unexpected scan stats after block-1 partDictFilter reject: %+v", res)
 	}
 }

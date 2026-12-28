@@ -439,3 +439,103 @@ func TestRLS_CoveringIndexRejectsEmptyRangeBoundForTenantIDsOnlyPrincipal(t *tes
 		t.Fatalf("empty range bound err=%v, want ErrRLSDenied", err)
 	}
 }
+
+func TestRLS_DictCallbacksDisabledForNonBypassScans(t *testing.T) {
+	_, col := openGeneralRLSTestCol(t, "rls_dict_cb_disabled", `, "options": {
+		"column_sidecars": {
+			"columns": [
+				{"name": "tenant_id", "path": "tenant_id", "value_type": "string", "owner": "typed_column_part", "dictionary": true},
+				{"name": "secret", "path": "secret", "value_type": "string", "owner": "typed_column_part", "dictionary": true},
+				{"name": "amount", "path": "amount", "value_type": "int64", "owner": "typed_column_part"}
+			]
+		}
+	}`)
+	if _, err := col.InsertBatch(
+		[][]byte{[]byte("1"), []byte("2")},
+		[][]byte{
+			[]byte(`{"tenant_id":"t1","secret":"t1-only","amount":10}`),
+			[]byte(`{"tenant_id":"t2","secret":"t2-secret","amount":100}`),
+		},
+	); err != nil {
+		t.Fatalf("InsertBatch: %v", err)
+	}
+	if err := col.Flush(); err != nil {
+		t.Fatalf("Flush: %v", err)
+	}
+	col.SetRLSPolicy(RLSPolicy{Enabled: true, TenantField: "tenant_id"})
+
+	ctxT1 := WithPrincipal(context.Background(), Principal{TenantID: "t1"})
+	ctxBypass := WithPrincipal(context.Background(), Principal{AllowBypass: true})
+
+	for _, tc := range []struct {
+		name     string
+		preCols  []string
+		zeroCopy bool
+		preGran  bool
+	}{
+		{name: "initial_no_prefilter"},
+		{name: "deferred_part_prefilter", preCols: []string{"amount"}},
+		{name: "zero_copy_granule_prefilter", preCols: []string{"amount"}, zeroCopy: true, preGran: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			partDictCalls := 0
+			granDictCalls := 0
+			gotSum := int64(0)
+			opts := ColumnarBatchScanOptions{
+				EnforceRLS:               true,
+				Workers:                  1,
+				PreFilterColumns:         tc.preCols,
+				ZeroCopyGranules:         tc.zeroCopy,
+				GranuleDictColFilterCols: []string{"secret"},
+				PartDictFilter: func(_ int, _, _ uint64, _ int, _ func(string) (ProjectedColumnSlice, bool)) bool {
+					partDictCalls++
+					return true
+				},
+				GranuleDictColFilter: func(_ int, _, _ uint64, _ int, _ *ProjectedColumnSlice, _ []bool) bool {
+					granDictCalls++
+					return true
+				},
+			}
+			if tc.preGran {
+				opts.PreFilterGranule = func(_ int, _ *ProjectedColumnBatch) (bool, error) { return true, nil }
+			} else if len(tc.preCols) > 0 {
+				opts.PreFilter = func(_ int, _ *ProjectedColumnBatch, _ []bool) (bool, error) { return true, nil }
+			}
+			if _, err := col.ScanProjectedColumnsParallel(ctxT1, []string{"secret", "amount"}, opts, func(_ int, b *ProjectedColumnBatch) error {
+				for r := 0; r < b.Rows; r++ {
+					if b.Visible != nil && !b.Visible[r] {
+						continue
+					}
+					gotSum += b.Columns[1].Int64s[r]
+				}
+				return nil
+			}); err != nil {
+				t.Fatalf("non-bypass scan: %v", err)
+			}
+			if partDictCalls != 0 || granDictCalls != 0 {
+				t.Fatalf("expected raw dict callbacks disabled on non-bypass RLS scan, got partDictCalls=%d granDictCalls=%d", partDictCalls, granDictCalls)
+			}
+			if gotSum != 10 {
+				t.Fatalf("non-bypass gotSum=%d want 10", gotSum)
+			}
+
+			// Bypass principal retains PartDictFilter pruning hook and sees both tenants.
+			partDictCalls = 0
+			gotSum = 0
+			if _, err := col.ScanProjectedColumnsParallel(ctxBypass, []string{"secret", "amount"}, opts, func(_ int, b *ProjectedColumnBatch) error {
+				for r := 0; r < b.Rows; r++ {
+					if b.Visible != nil && !b.Visible[r] {
+						continue
+					}
+					gotSum += b.Columns[1].Int64s[r]
+				}
+				return nil
+			}); err != nil {
+				t.Fatalf("bypass scan: %v", err)
+			}
+			if partDictCalls == 0 || gotSum != 110 {
+				t.Fatalf("bypass scan expected partDictCalls>0 and sum=110, got partDictCalls=%d sum=%d", partDictCalls, gotSum)
+			}
+		})
+	}
+}

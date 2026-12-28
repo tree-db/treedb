@@ -338,12 +338,148 @@ type columnarPreFilterWorkerState struct {
 type columnarPartLUTCache struct {
 	lutBufs    [][]uint8
 	luts       [][]uint8
+	lutHits    []int
 	order      []int
 	partIdx    int
 	gen        uint64
 	partID     uint64
 	valid      bool
 	impossible bool
+}
+
+// isCheapPositiveDictLikePred reports whether p is a positive case-sensitive
+// exact, prefix, or match-all LIKE predicate that is cheaper to keep in the
+// zone-predicate phase than to defer to PartDictFilter.
+func isCheapPositiveDictLikePred(p *columnarFastPred) bool {
+	return !p.negated && p.kind == colPredDictLike && !p.caseInsensitive &&
+		(p.likeFast == likeFastExact || p.likeFast == likeFastPrefix || p.likeFast == likeFastMatchAll)
+}
+
+// allowsRawDictFilterCallbacks reports whether ScanProjectedColumnsParallel
+// will honor PartDictFilter / GranuleDictColFilter for ctx. Non-bypass RLS
+// scans disable both callbacks centrally, so callers must retain LIKE zone
+// predicates and non-deferred PREWHERE when this returns false.
+func (cp *CompiledPlan) allowsRawDictFilterCallbacks(ctx context.Context) bool {
+	if cp == nil || cp.col == nil || !cp.col.RLSEnabled() {
+		return true
+	}
+	resolved, err := cp.col.ResolveRLSRead(ctx)
+	return err == nil && resolved.Bypass
+}
+
+func isCheapPositiveLikeZonePred(zp collections.ColumnZonePredicate) bool {
+	if zp.Op != collections.ColumnZoneOpLike || zp.Negated || zp.CaseInsensitive {
+		return false
+	}
+	kind, _ := classifyLikePattern([]byte(zp.StrVal), false)
+	return kind == likeFastExact || kind == likeFastPrefix || kind == likeFastMatchAll
+}
+
+// evalPartDictLikePrefilter evaluates deferred expensive positive dict-LIKE
+// predicates first at the scanner's dictionary stage, and only evaluates
+// negated NOT LIKE predicates once all positive checks pass, caching built
+// SIMD LUTs and hit counts on c so surviving parts reuse them without
+// rescanning DictArena. Cheap positive LIKE predicates (exact/prefix/match-all)
+// stay in the zone phase and are skipped here.
+// Returns false to prune a zero-hit part before row-code or payload decoding.
+func (c *columnarPartLUTCache) evalPartDictLikePrefilter(
+	colNames []string,
+	preds []columnarFastPred,
+	gen, partID uint64,
+	partIdx int,
+	semantics NullSemantics,
+	lookup func(colName string) (collections.ProjectedColumnSlice, bool),
+) bool {
+	canCache := gen != 0 || partID != 0
+	initialized := false
+	evalOne := func(i int, p *columnarFastPred) (keep bool, handled bool) {
+		if p.slotIdx < 0 || p.slotIdx >= len(colNames) {
+			return true, false
+		}
+		col, ok := lookup(colNames[p.slotIdx])
+		if !ok {
+			return true, false
+		}
+		dLen := dictColumnLen(&col)
+		if dLen == 0 {
+			return false, true
+		}
+		if !initialized {
+			c.valid = false
+			c.impossible = false
+			if cap(c.luts) < len(preds) {
+				c.luts = make([][]uint8, len(preds))
+			} else {
+				c.luts = c.luts[:len(preds)]
+				clear(c.luts)
+			}
+			if cap(c.lutHits) < len(preds) {
+				c.lutHits = make([]int, len(preds))
+			} else {
+				c.lutHits = c.lutHits[:len(preds)]
+				clear(c.lutHits)
+			}
+			if len(c.lutBufs) < len(preds) {
+				next := make([][]uint8, len(preds))
+				copy(next, c.lutBufs)
+				c.lutBufs = next
+			}
+			initialized = true
+		}
+		buf := c.lutBufs[i]
+		if cap(buf) < dLen {
+			buf = make([]uint8, dLen)
+		} else {
+			buf = buf[:dLen]
+		}
+		c.lutBufs[i] = buf
+		hits := buildDictPredLUT(&col, p, buf)
+		if hits == 0 {
+			c.valid = canCache
+			c.impossible = true
+			c.partIdx = partIdx
+			c.gen = gen
+			c.partID = partID
+			return false, true
+		}
+		c.luts[i] = buf
+		c.lutHits[i] = hits
+		return true, true
+	}
+	// Stage 1: deferred expensive positive LIKE checks (reject zero-hit parts
+	// before touching any negated NOT LIKE dictionary).
+	for i := range preds {
+		p := &preds[i]
+		if (p.kind != colPredDictLike && p.kind != colPredDictMultiLike) || p.negated || isCheapPositiveDictLikePred(p) {
+			continue
+		}
+		if keep, _ := evalOne(i, p); !keep {
+			return false
+		}
+	}
+	// Stage 2: negated NOT LIKE checks only after all positive LIKE checks pass.
+	// Restrict dictionary-only negated LIKE pruning to SQL null semantics: under
+	// non-SQL semantics (e.g. NullSemanticsMongo), NULL/missing rows evaluate to
+	// true for negated LIKE and must be kept until validateDictFilterBatch runs.
+	if semantics == NullSemanticsSQL {
+		for i := range preds {
+			p := &preds[i]
+			if (p.kind != colPredDictLike && p.kind != colPredDictMultiLike) || !p.negated {
+				continue
+			}
+			if keep, _ := evalOne(i, p); !keep {
+				return false
+			}
+		}
+	}
+	if initialized {
+		c.valid = canCache
+		c.impossible = false
+		c.partIdx = partIdx
+		c.gen = gen
+		c.partID = partID
+	}
+	return true
 }
 
 func (c *columnarPartLUTCache) evalActiveLUTs(
@@ -367,6 +503,12 @@ func (c *columnarPartLUTCache) evalActiveLUTs(
 		} else {
 			c.luts = c.luts[:len(preds)]
 			clear(c.luts)
+		}
+		if cap(c.lutHits) < len(preds) {
+			c.lutHits = make([]int, len(preds))
+		} else {
+			c.lutHits = c.lutHits[:len(preds)]
+			clear(c.lutHits)
 		}
 		if len(c.lutBufs) < len(preds) {
 			next := make([][]uint8, len(preds))
@@ -417,12 +559,18 @@ func (c *columnarPartLUTCache) evalActiveLUTs(
 				return nil, nil, false, true, true
 			}
 			c.luts[i] = buf
-			if len(preds) > 1 {
-				ratio := float64(hits) / float64(dLen)
-				if ratio < bestDictRatio {
-					bestDictRatio = ratio
-					bestDictPos = oi
-				}
+			if len(c.lutHits) <= i {
+				next := make([]int, len(preds))
+				copy(next, c.lutHits)
+				c.lutHits = next
+			}
+			c.lutHits[i] = hits
+		}
+		if len(preds) > 1 && i < len(c.lutHits) && c.lutHits[i] > 0 {
+			ratio := float64(c.lutHits[i]) / float64(dLen)
+			if ratio < bestDictRatio {
+				bestDictRatio = ratio
+				bestDictPos = oi
 			}
 		}
 	}
@@ -620,6 +768,7 @@ func countColumnarDictFilterMatchesWithLUTs(
 type columnarPreFilterSpec struct {
 	preCols           []string
 	prePreds          []columnarFastPred
+	preToFull         []int // maps prePreds[k] -> original fullPreds index when len(prePreds) < len(fullPreds)
 	fullPreds         []columnarFastPred
 	semantics         NullSemantics
 	trackPhysGranules bool
@@ -681,6 +830,7 @@ func buildColumnarPreFilterSpecWithOptions(
 	// any LIKE predicate whose column is already decoded by a cheap predicate
 	// so PREWHERE still prunes payload columns.
 	preSource := fastFilter
+	var preToFull []int
 	if deferOtherColDictLike && !lazyDictLikeForceDisable.Load() && fastFilterHasCheapAndExpensiveDictLike(fastFilter) {
 		cheapCols := make(map[string]struct{}, len(fastFilter))
 		for i := range fastFilter {
@@ -689,11 +839,14 @@ func buildColumnarPreFilterSpecWithOptions(
 			}
 		}
 		kept := make([]columnarFastPred, 0, len(fastFilter))
+		preToFull = make([]int, 0, len(fastFilter))
 		for i := range fastFilter {
 			if !isExpensiveDictLikePred(&fastFilter[i]) {
 				kept = append(kept, fastFilter[i])
+				preToFull = append(preToFull, i)
 			} else if _, sameCol := cheapCols[scanCols[fastFilter[i].slotIdx]]; sameCol {
 				kept = append(kept, fastFilter[i])
+				preToFull = append(preToFull, i)
 			}
 		}
 		preSource = kept
@@ -739,6 +892,7 @@ func buildColumnarPreFilterSpecWithOptions(
 	return &columnarPreFilterSpec{
 		preCols:           preCols,
 		prePreds:          prePreds,
+		preToFull:         preToFull,
 		fullPreds:         fastFilter,
 		semantics:         semantics,
 		trackPhysGranules: trackPhysGranules,
@@ -1095,6 +1249,28 @@ func (pf *columnarPreFilterSpec) consumeCachedActiveLUTs(
 	return ws.luts, ws.fnOrder, true
 }
 
+// cachedLUTsForPart returns PREWHERE's already-built per-predicate dictionary
+// LUTs and the optional preToFull index map (mapping luts[k] -> original
+// fast-filter predicate index; nil means identity) for the same part.
+// Callers must verify len(lut) == dictColumnLen(col) before reusing an entry
+// and copy if retaining across parts.
+func (pf *columnarPreFilterSpec) cachedLUTsForPart(
+	workerID int,
+	batch *collections.ProjectedColumnBatch,
+) ([][]uint8, []int) {
+	if pf == nil || workerID < 0 || workerID >= len(pf.workers) {
+		return nil, nil
+	}
+	ws := &pf.workers[workerID]
+	if !ws.valid || ws.impossible || ws.partIdx != batch.PartIdx || ws.gen != batch.Generation || ws.partID != batch.PartID {
+		return nil, nil
+	}
+	if len(ws.luts) != len(pf.prePreds) {
+		return nil, nil
+	}
+	return ws.luts, pf.preToFull
+}
+
 // consumeCachedLUTs returns the per-part dictionary LUTs and selectivity order
 // computed during PreFilter for (workerID, batch), avoiding redundant O(dict)
 // string predicate scans in fn on surviving parts.
@@ -1407,6 +1583,36 @@ func (cp *CompiledPlan) execColumnarGroupBy(
 	hasPushedFilter := len(fastFilter) > 0
 	hasResidualFilter := len(residualFilter) > 0
 	hasFastFilter := hasPushedFilter && !hasResidualFilter
+	isCountOnlyFastPath := len(cp.groupKeys) == 0 && len(cp.preProject) == 0 && len(cp.groupAggs) == 1 && cp.groupAggs[0].op == AggCountStar && hasFastFilter
+	allowRawDictCallbacks := isCountOnlyFastPath && maxScan <= 0 && cp.allowsRawDictFilterCallbacks(ctx)
+	if isCountOnlyFastPath && len(zonePreds) > 0 {
+		// Stage cheap zone predicates (non-LIKE and exact/prefix/match-all
+		// positive LIKE) ahead of expensive LIKE checks. When PartDictFilter is
+		// active, defer both expensive positive LIKE and negated NOT LIKE into
+		// its staged callback so zero-hit positive LIKE rejects before scanning
+		// wide NOT LIKE dictionaries; otherwise keep all LIKE checks in zone
+		// order [cheap, expensive positive LIKE, negated NOT LIKE].
+		dropExpensiveLike := allowRawDictCallbacks && fastFilterHasDictPred(fastFilter)
+		cheapZone := make([]collections.ColumnZonePredicate, 0, len(zonePreds))
+		var posLikeZone, negLikeZone []collections.ColumnZonePredicate
+		for _, zp := range zonePreds {
+			if zp.Op != collections.ColumnZoneOpLike || isCheapPositiveLikeZonePred(zp) {
+				cheapZone = append(cheapZone, zp)
+				continue
+			}
+			if dropExpensiveLike {
+				continue
+			}
+			if zp.Negated {
+				negLikeZone = append(negLikeZone, zp)
+			} else {
+				posLikeZone = append(posLikeZone, zp)
+			}
+		}
+		cheapZone = append(cheapZone, posLikeZone...)
+		cheapZone = append(cheapZone, negLikeZone...)
+		zonePreds = cheapZone
+	}
 	if hasPushedFilter {
 		bindColumnarFastPredsToZone(fastFilter, cp.columnarFields, zonePreds)
 	}
@@ -1449,6 +1655,7 @@ func (cp *CompiledPlan) execColumnarGroupBy(
 		SkipDictBytesMaterialization:  true,
 		PopulateDictRuneLens:          hasDictEvalPlan && dictEvalPlan.hasLenAgg,
 		PopulateDictHashes:            wantPopulateDictHashes(fastSingleStrKey || dictEvalRawStrKey),
+		AcceptDictCodesU32:            isCountOnlyFastPath && wantAcceptDictCodesU32(),
 		ZeroCopyGranules:              useZeroCopyGranules,
 		PreFilterColumns:              preFilter.preFilterColumns(),
 	}
@@ -1456,6 +1663,12 @@ func (cp *CompiledPlan) execColumnarGroupBy(
 		scanOpts.PreFilterGranule = preFilter.makePreFilterGranuleFn(ctx, &scanCount, maxScan, nil)
 	} else {
 		scanOpts.PreFilter = preFilter.makePreFilterFn(ctx, &scanCount, maxScan, nil)
+	}
+	useCountOnlyPartDictFilter := isCountOnlyFastPath && maxScan <= 0 && allowRawDictCallbacks && fastFilterHasDictPred(fastFilter)
+	if useCountOnlyPartDictFilter {
+		scanOpts.PartDictFilter = func(workerID int, gen, partID uint64, partIdx int, lookup func(colName string) (collections.ProjectedColumnSlice, bool)) bool {
+			return workerPartLUTs[workerID].evalPartDictLikePrefilter(cp.columnarFields, fastFilter, gen, partID, partIdx, cp.opts.NullSemantics, lookup)
+		}
 	}
 	scanStats, err := cp.col.ScanProjectedColumnsParallel(ctx, cp.columnarFields, scanOpts, func(workerID int, batch *collections.ProjectedColumnBatch) error {
 		tbl, scratch, err := getWorkerState(workerID)
@@ -1491,7 +1704,7 @@ func (cp *CompiledPlan) execColumnarGroupBy(
 					cnt, ok = columnarBatchVisibleRows(batch), true
 				} else if luts, order, cached := preFilter.consumeCachedActiveLUTs(workerID, batch); cached {
 					cnt, ok = countColumnarDictFilterMatchesWithLUTs(batch, fastFilter, luts, order, &workerSelRows[workerID]), true
-				} else if useZeroCopyGranules && fastFilterHasDictPred(fastFilter) {
+				} else if (useZeroCopyGranules || useCountOnlyPartDictFilter) && fastFilterHasDictPred(fastFilter) {
 					luts, order, allTrue, impossible, valid := workerPartLUTs[workerID].evalActiveLUTs(batch, fastFilter, cp.opts.NullSemantics)
 					if valid {
 						if allTrue {

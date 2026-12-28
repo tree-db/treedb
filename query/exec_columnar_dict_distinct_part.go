@@ -2489,6 +2489,28 @@ func dictDistinctPartWantPopulateDictHashes(hasFastFilter bool, keySlots []int, 
 	return dictEvalPartWantPopulateDictHashes(false, keySlot, fastFilter)
 }
 
+// filterLazyDictDistinctZonePreds keeps non-LIKE zone predicates and LIKE
+// predicates on PREWHERE columns while dropping non-PREWHERE positive LIKE
+// (checked by PartDictFilter) and non-PREWHERE negated NOT LIKE (checked
+// lazily per surviving row) so the zone pass never scans a wide NOT LIKE
+// dictionary ahead of a zero-hit deferred positive LIKE.
+func filterLazyDictDistinctZonePreds(preCols []string, zonePreds []collections.ColumnZonePredicate) []collections.ColumnZonePredicate {
+	filteredZone := make([]collections.ColumnZonePredicate, 0, len(zonePreds))
+	for _, zp := range zonePreds {
+		inPreFilter := false
+		for _, pc := range preCols {
+			if pc == zp.Column {
+				inPreFilter = true
+				break
+			}
+		}
+		if inPreFilter || zp.Op != collections.ColumnZoneOpLike {
+			filteredZone = append(filteredZone, zp)
+		}
+	}
+	return filteredZone
+}
+
 func (cp *CompiledPlan) execColumnarDictKeyPartitionedCountDistinct(
 	ctx context.Context,
 	p pairHashPlan,
@@ -2509,22 +2531,48 @@ func (cp *CompiledPlan) execColumnarDictKeyPartitionedCountDistinct(
 	pressureWatermark := (maxMem * 3) / 4
 	tinyBudget := maxMem > 0 && maxMem < 1<<20
 
+	var preFilter *columnarPreFilterSpec
+	useLazyDictLike := hasFastFilter && !sameColDictFilter && !lazyDictLikeForceDisable.Load() && fastFilterHasCheapAndExpensiveDictLike(fastFilter)
+	deferLikeFromPreFilter := useLazyDictLike && maxScan <= 0 && cp.allowsRawDictFilterCallbacks(ctx)
+	if hasFastFilter {
+		if deferLikeFromPreFilter {
+			preFilter = buildColumnarPreFilterSpecWithLazyLike(cp.columnarFields, cp.filterExpr, fastFilter, cp.opts.NullSemantics, workers, false)
+		} else {
+			preFilter = buildColumnarPreFilterSpec(cp.columnarFields, cp.filterExpr, fastFilter, cp.opts.NullSemantics, workers, false)
+		}
+	}
+	if hasFastFilter && deferLikeFromPreFilter && len(zonePreds) > 0 && fastFilterHasDictPred(fastFilter) {
+		filteredZone := filterLazyDictDistinctZonePreds(preFilter.preFilterColumns(), zonePreds)
+		if len(filteredZone) != len(zonePreds) {
+			zonePreds = filteredZone
+			fastFilter = append([]columnarFastPred(nil), fastFilter...)
+			bindColumnarFastPredsToZone(fastFilter, cp.columnarFields, zonePreds)
+			if preFilter != nil {
+				preFilter = buildColumnarPreFilterSpecWithLazyLike(cp.columnarFields, cp.filterExpr, fastFilter, cp.opts.NullSemantics, workers, false)
+			}
+		}
+	}
 	var filterOnlyCols []bool
 	if hasFastFilter && len(zonePreds) > 0 {
 		filterOnlyCols = computePairHashFilterOnlyColumns(cp, p, fastFilter, zonePreds)
 	}
-	var preFilter *columnarPreFilterSpec
-	if hasFastFilter {
-		preFilter = buildColumnarPreFilterSpec(cp.columnarFields, cp.filterExpr, fastFilter, cp.opts.NullSemantics, workers, false)
-	}
 	var (
-		workerPartLUTs []columnarPartLUTCache
-		sameColCaches  []sameColDictFilterCache
-		workerSelRows  [][]int
+		workerPartLUTs   []columnarPartLUTCache
+		workerLazyCaches []columnarLazyDictLikeCache
+		sameColCaches    []sameColDictFilterCache
+		workerSelRows    [][]int
 	)
 	if hasFastFilter {
 		workerPartLUTs = make([]columnarPartLUTCache, workers)
 		workerSelRows = make([][]int, workers)
+		if useLazyDictLike {
+			workerLazyCaches = make([]columnarLazyDictLikeCache, workers)
+			defer func() {
+				for i := range workerLazyCaches {
+					workerLazyCaches[i].release()
+				}
+			}()
+		}
 		if sameColDictFilter {
 			sameColCaches = make([]sameColDictFilterCache, workers)
 		}
@@ -2807,11 +2855,52 @@ func (cp *CompiledPlan) execColumnarDictKeyPartitionedCountDistinct(
 		SkipStringDictMaterialization: true,
 		SkipDictBytesMaterialization:  true,
 		PopulateDictHashes:            populateDictHashes,
+		AcceptDictCodesU32:            wantAcceptDictCodesU32(),
 		ZeroCopyGranules:              useZeroCopyGranules,
 		PreFilterColumns:              preFilter.preFilterColumns(),
 	}
 	if usePreFilterGranule {
 		scanOpts.PreFilterGranule = preFilter.makePreFilterGranuleFn(ctx, &scanCount, maxScan, nil)
+	}
+	if deferLikeFromPreFilter {
+		preCols := preFilter.preFilterColumns()
+		scanOpts.PartDictFilter = func(workerID int, gen, partID uint64, partIdx int, lookup func(colName string) (collections.ProjectedColumnSlice, bool)) bool {
+			return workerLazyCaches[workerID].evalPartDictLikePrefilter(cp.columnarFields, preCols, fastFilter, gen, partID, partIdx, lookup)
+		}
+		var granuleDictCols []string
+		for i := range fastFilter {
+			p := &fastFilter[i]
+			if !isExpensiveDictLikePred(p) || p.negated || p.slotIdx < 0 || p.slotIdx >= len(cp.columnarFields) {
+				continue
+			}
+			colName := cp.columnarFields[p.slotIdx]
+			skip := false
+			for _, pc := range preCols {
+				if pc == colName {
+					skip = true
+					break
+				}
+			}
+			if skip {
+				continue
+			}
+			seen := false
+			for _, existing := range granuleDictCols {
+				if existing == colName {
+					seen = true
+					break
+				}
+			}
+			if !seen {
+				granuleDictCols = append(granuleDictCols, colName)
+			}
+		}
+		if len(granuleDictCols) > 0 {
+			scanOpts.GranuleDictColFilterCols = granuleDictCols
+			scanOpts.GranuleDictColFilter = func(workerID int, gen, partID uint64, partIdx int, col *collections.ProjectedColumnSlice, visible []bool) bool {
+				return workerLazyCaches[workerID].granuleMatchesCachedDictLike(cp.columnarFields, fastFilter, gen, partID, partIdx, col, visible)
+			}
+		}
 	}
 
 	// Phase 1: Parallel per-batch dict-code coalescing & hash-disjoint scatter.
@@ -2906,29 +2995,8 @@ func (cp *CompiledPlan) execColumnarDictKeyPartitionedCountDistinct(
 			} else if workerSelRows != nil {
 				selRows = workerSelRows[workerID][:0]
 			}
-			var activeLUTs [][]uint8
-			var activeOrder []int
 			if cachedLUTs, cachedOrder, cached := preFilter.consumeCachedActiveLUTs(workerID, batch); cached {
-				activeLUTs = cachedLUTs
-				activeOrder = cachedOrder
-			} else {
-				luts, order, allTrue, impossible, ok := workerPartLUTs[workerID].evalActiveLUTs(batch, fastFilter, sem)
-				if !ok {
-					fallbackHit.Store(true)
-					return errUnnestEarlyStop
-				}
-				if impossible {
-					return nil
-				}
-				if allTrue {
-					batchHasFilter = false
-				} else {
-					activeLUTs = luts
-					activeOrder = order
-				}
-			}
-			if batchHasFilter {
-				matched = evalColumnarDictFilterMaskWithLUTs(batch, fastFilter, activeLUTs, activeOrder, selRows)
+				matched = evalColumnarDictFilterMaskWithLUTs(batch, fastFilter, cachedLUTs, cachedOrder, selRows)
 				if sc != nil {
 					sc.selRows = matched[:0]
 				} else if workerSelRows != nil {
@@ -2936,6 +3004,57 @@ func (cp *CompiledPlan) execColumnarDictKeyPartitionedCountDistinct(
 				}
 				if len(matched) == 0 {
 					return nil
+				}
+			} else if useLazyDictLike {
+				if cachedLUTs, preToFull := preFilter.cachedLUTsForPart(workerID, batch); len(cachedLUTs) > 0 {
+					workerLazyCaches[workerID].seedCachedLUTs(batch, fastFilter, cachedLUTs, preToFull)
+				}
+				var ok bool
+				matched, ok = workerLazyCaches[workerID].evalFilter(batch, fastFilter, selRows, sem)
+				if !ok {
+					fallbackHit.Store(true)
+					return errUnnestEarlyStop
+				}
+				if sc != nil {
+					sc.selRows = matched[:0]
+				} else if workerSelRows != nil {
+					workerSelRows[workerID] = matched[:0]
+				}
+				if len(matched) == 0 {
+					return nil
+				}
+			} else {
+				var activeLUTs [][]uint8
+				var activeOrder []int
+				if cachedLUTs, cachedOrder, cached := preFilter.consumeCachedActiveLUTs(workerID, batch); cached {
+					activeLUTs = cachedLUTs
+					activeOrder = cachedOrder
+				} else {
+					luts, order, allTrue, impossible, ok := workerPartLUTs[workerID].evalActiveLUTs(batch, fastFilter, sem)
+					if !ok {
+						fallbackHit.Store(true)
+						return errUnnestEarlyStop
+					}
+					if impossible {
+						return nil
+					}
+					if allTrue {
+						batchHasFilter = false
+					} else {
+						activeLUTs = luts
+						activeOrder = order
+					}
+				}
+				if batchHasFilter {
+					matched = evalColumnarDictFilterMaskWithLUTs(batch, fastFilter, activeLUTs, activeOrder, selRows)
+					if sc != nil {
+						sc.selRows = matched[:0]
+					} else if workerSelRows != nil {
+						workerSelRows[workerID] = matched[:0]
+					}
+					if len(matched) == 0 {
+						return nil
+					}
 				}
 			}
 		}
@@ -3030,12 +3149,23 @@ func (cp *CompiledPlan) execColumnarDictKeyPartitionedCountDistinct(
 			curGen := sc.codeMapGen
 			activeCodes := sc.activeCodes
 			valNodes := sc.valNodes
+			dictCodesU32 := keyCol0.DictCodesU32
+			hasU32 := len(dictCodesU32) == batch.Rows
 			dictCodes := keyCol0.DictCodes
 			uDict := uint64(dictLen)
 			n := batch.Rows
-			if len(dictCodes) >= n && len(vs) >= n {
+			if hasU32 && len(vs) >= n {
+				dictCodesU32 = dictCodesU32[:n]
+				vs = vs[:n]
+			} else if len(dictCodes) >= n && len(vs) >= n {
 				dictCodes = dictCodes[:n]
 				vs = vs[:n]
+			}
+			getCode := func(r int) int64 {
+				if hasU32 {
+					return int64(dictCodesU32[r])
+				}
+				return dictCodes[r]
 			}
 			vis := batch.Visible
 
@@ -3115,7 +3245,7 @@ func (cp *CompiledPlan) execColumnarDictKeyPartitionedCountDistinct(
 						for start := 0; start < n; start += 4096 {
 							end := min(start+4096, n)
 							for r := start; r < end; r++ {
-								c := dictCodes[r]
+								c := getCode(r)
 								if c == excl || uint64(c) >= uDict {
 									continue
 								}
@@ -3163,7 +3293,7 @@ func (cp *CompiledPlan) execColumnarDictKeyPartitionedCountDistinct(
 						for start := 0; start < n; start += 4096 {
 							end := min(start+4096, n)
 							for r := start; r < end; r++ {
-								c := dictCodes[r]
+								c := getCode(r)
 								if uint64(c) >= uDict || filterLUT[c] == 0 {
 									continue
 								}
@@ -3211,7 +3341,7 @@ func (cp *CompiledPlan) execColumnarDictKeyPartitionedCountDistinct(
 						for start := 0; start < n; start += 4096 {
 							end := min(start+4096, n)
 							for r := start; r < end; r++ {
-								c := dictCodes[r]
+								c := getCode(r)
 								if uint64(c) >= uDict {
 									continue
 								}
@@ -3260,7 +3390,7 @@ func (cp *CompiledPlan) execColumnarDictKeyPartitionedCountDistinct(
 						for start := 0; start < n; start += 4096 {
 							end := min(start+4096, n)
 							for r := start; r < end; r++ {
-								c := dictCodes[r]
+								c := getCode(r)
 								if c != incl {
 									continue
 								}
@@ -3275,7 +3405,7 @@ func (cp *CompiledPlan) execColumnarDictKeyPartitionedCountDistinct(
 					for start := 0; start < n; start += 4096 {
 						end := min(start+4096, n)
 						for r := start; r < end; r++ {
-							recordCodeVal(dictCodes[r], vs[r])
+							recordCodeVal(getCode(r), vs[r])
 						}
 						if err := ctx.Err(); err != nil {
 							return err
@@ -3289,7 +3419,7 @@ func (cp *CompiledPlan) execColumnarDictKeyPartitionedCountDistinct(
 							if (vis != nil && !vis[r]) || (keyNullable && columnarRowIsNullOrMissing(keyCol0, r)) {
 								continue
 							}
-							c := dictCodes[r]
+							c := getCode(r)
 							if c == excl || uint64(c) >= uDict {
 								continue
 							}
@@ -3306,7 +3436,7 @@ func (cp *CompiledPlan) execColumnarDictKeyPartitionedCountDistinct(
 							if (vis != nil && !vis[r]) || (keyNullable && columnarRowIsNullOrMissing(keyCol0, r)) {
 								continue
 							}
-							c := dictCodes[r]
+							c := getCode(r)
 							if c != incl {
 								continue
 							}
@@ -3322,7 +3452,7 @@ func (cp *CompiledPlan) execColumnarDictKeyPartitionedCountDistinct(
 							if (vis != nil && !vis[r]) || (keyNullable && columnarRowIsNullOrMissing(keyCol0, r)) {
 								continue
 							}
-							c := dictCodes[r]
+							c := getCode(r)
 							if uint64(c) >= uDict {
 								continue
 							}
@@ -3338,7 +3468,7 @@ func (cp *CompiledPlan) execColumnarDictKeyPartitionedCountDistinct(
 							if (vis != nil && !vis[r]) || (keyNullable && columnarRowIsNullOrMissing(keyCol0, r)) {
 								continue
 							}
-							c := dictCodes[r]
+							c := getCode(r)
 							if uint64(c) >= uDict || filterLUT[c] == 0 {
 								continue
 							}
@@ -3355,7 +3485,7 @@ func (cp *CompiledPlan) execColumnarDictKeyPartitionedCountDistinct(
 						if keyNullable && columnarRowIsNullOrMissing(keyCol0, r) {
 							recordCodeVal(-1, vs[r])
 						} else {
-							recordCodeVal(dictCodes[r], vs[r])
+							recordCodeVal(getCode(r), vs[r])
 						}
 						if i&1023 == 1023 {
 							if err := ctx.Err(); err != nil {
@@ -3371,7 +3501,7 @@ func (cp *CompiledPlan) execColumnarDictKeyPartitionedCountDistinct(
 						if keyNullable && columnarRowIsNullOrMissing(keyCol0, r) {
 							recordCodeVal(-1, vs[r])
 						} else {
-							recordCodeVal(dictCodes[r], vs[r])
+							recordCodeVal(getCode(r), vs[r])
 						}
 						if r&1023 == 1023 {
 							if err := ctx.Err(); err != nil {
@@ -3388,7 +3518,7 @@ func (cp *CompiledPlan) execColumnarDictKeyPartitionedCountDistinct(
 					var rowCode uint64 = math.MaxUint64
 					kNull := keyNullable && columnarRowIsNullOrMissing(keyCol0, r)
 					if !kNull {
-						c := dictCodes[r]
+						c := getCode(r)
 						if uint64(c) >= uDict {
 							kNull = true
 						} else {
@@ -3483,7 +3613,7 @@ func (cp *CompiledPlan) execColumnarDictKeyPartitionedCountDistinct(
 							if (vis != nil && !vis[r]) || (keyNullable && columnarRowIsNullOrMissing(keyCol0, r)) {
 								continue
 							}
-							c := dictCodes[r]
+							c := getCode(r)
 							if c == excl || uint64(c) >= uDict {
 								continue
 							}
@@ -3502,7 +3632,7 @@ func (cp *CompiledPlan) execColumnarDictKeyPartitionedCountDistinct(
 							if (vis != nil && !vis[r]) || (keyNullable && columnarRowIsNullOrMissing(keyCol0, r)) {
 								continue
 							}
-							if dictCodes[r] != incl {
+							if getCode(r) != incl {
 								continue
 							}
 							if err := processRow(r); err != nil {
@@ -3519,7 +3649,7 @@ func (cp *CompiledPlan) execColumnarDictKeyPartitionedCountDistinct(
 							if (vis != nil && !vis[r]) || (keyNullable && columnarRowIsNullOrMissing(keyCol0, r)) {
 								continue
 							}
-							if uint64(dictCodes[r]) >= uDict {
+							if uint64(getCode(r)) >= uDict {
 								continue
 							}
 							if err := processRow(r); err != nil {
@@ -3536,7 +3666,7 @@ func (cp *CompiledPlan) execColumnarDictKeyPartitionedCountDistinct(
 							if (vis != nil && !vis[r]) || (keyNullable && columnarRowIsNullOrMissing(keyCol0, r)) {
 								continue
 							}
-							c := dictCodes[r]
+							c := getCode(r)
 							if uint64(c) >= uDict || filterLUT[c] == 0 {
 								continue
 							}
@@ -3771,7 +3901,13 @@ func (cp *CompiledPlan) execColumnarDictKeyPartitionedCountDistinct(
 						fallbackHit.Store(true)
 						return errUnnestEarlyStop
 					}
-					if len(keyCol0.DictHashes) > 0 && len(keyCol0.DictCodes) == batch.Rows {
+					if len(keyCol0.DictHashes) > 0 && len(keyCol0.DictCodesU32) == batch.Rows {
+						if code := keyCol0.DictCodesU32[r]; int(code) < len(keyCol0.DictHashes) {
+							kh = keyCol0.DictHashes[code]
+						} else {
+							kh = xxh3.Hash(kb)
+						}
+					} else if len(keyCol0.DictHashes) > 0 && len(keyCol0.DictCodes) == batch.Rows {
 						if code := keyCol0.DictCodes[r]; uint64(code) < uint64(len(keyCol0.DictHashes)) {
 							kh = keyCol0.DictHashes[code]
 						} else {
@@ -3813,13 +3949,20 @@ func (cp *CompiledPlan) execColumnarDictKeyPartitionedCountDistinct(
 
 		vis := batch.Visible
 		if useSameColDictPushdown {
+			dictCodesU32 := keyCol0.DictCodesU32
+			hasU32Codes := len(dictCodesU32) == batch.Rows
 			dictCodes := keyCol0.DictCodes
 			uDict := uint64(dictLen)
 			for r := 0; r < batch.Rows; r++ {
 				if (vis != nil && !vis[r]) || (keyNullable && columnarRowIsNullOrMissing(keyCol0, r)) {
 					continue
 				}
-				c := dictCodes[r]
+				var c int64
+				if hasU32Codes {
+					c = int64(dictCodesU32[r])
+				} else {
+					c = dictCodes[r]
+				}
 				if uint64(c) >= uDict {
 					continue
 				}

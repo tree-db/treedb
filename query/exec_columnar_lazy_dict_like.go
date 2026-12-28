@@ -198,6 +198,58 @@ func (c *columnarLazyDictLikeCache) release() {
 	c.orderer.release()
 }
 
+// seedCachedLUTs copies PREWHERE-built per-predicate dictionary LUTs (mapped
+// through preToFull when non-nil; otherwise indexed 1:1 with preds) into
+// c.slots when part identity and dictionary length match, leaving unevaluated
+// predicates lazy.
+func (c *columnarLazyDictLikeCache) seedCachedLUTs(
+	batch *collections.ProjectedColumnBatch,
+	preds []columnarFastPred,
+	cachedLUTs [][]uint8,
+	preToFull []int,
+) {
+	if len(cachedLUTs) == 0 || (batch.Generation == 0 && batch.PartID == 0) {
+		return
+	}
+	if len(preToFull) > 0 && len(preToFull) != len(cachedLUTs) {
+		return
+	}
+	if len(preToFull) == 0 && len(cachedLUTs) != len(preds) {
+		return
+	}
+	c.ensurePredCapacity(len(preds))
+	for k, lut := range cachedLUTs {
+		fullIdx := k
+		if len(preToFull) > 0 {
+			fullIdx = preToFull[k]
+		}
+		if fullIdx < 0 || fullIdx >= len(preds) {
+			continue
+		}
+		if len(lut) == 0 || !isExpensiveDictLikePred(&preds[fullIdx]) || preds[fullIdx].slotIdx < 0 || preds[fullIdx].slotIdx >= len(batch.Columns) {
+			continue
+		}
+		dLen := dictColumnLen(&batch.Columns[preds[fullIdx].slotIdx])
+		if len(lut) != dLen {
+			continue
+		}
+		slot := &c.slots[fullIdx]
+		if slot.valid && slot.eager && slot.gen == batch.Generation && slot.partID == batch.PartID && slot.partIdx == batch.PartIdx && slot.dictLen == dLen {
+			continue
+		}
+		dst := slot.ensureLUT(dLen, false)
+		copy(dst, lut)
+		slot.partIdx = batch.PartIdx
+		slot.gen = batch.Generation
+		slot.partID = batch.PartID
+		slot.dictLen = dLen
+		slot.valid = true
+		slot.eager = true
+		slot.impossible = false
+		slot.evaluated = dLen
+	}
+}
+
 func (c *columnarLazyDictLikeCache) ensurePredCapacity(n int) {
 	if len(c.slots) < n {
 		next := make([]lazyDictPredSlot, n)
@@ -209,6 +261,149 @@ func (c *columnarLazyDictLikeCache) ensurePredCapacity(n int) {
 	} else {
 		c.cheapLUTs = c.cheapLUTs[:n]
 	}
+}
+
+// evalPartDictLikePrefilter evaluates positive dict-LIKE predicates at the
+// scanner's dictionary stage, caching built SIMD LUTs in c.slots so surviving
+// parts reuse them without rescanning DictArena. Returns false to prune a
+// zero-hit part before row-code or payload decoding while keeping negated
+// NOT LIKE predicates lazy.
+func (c *columnarLazyDictLikeCache) evalPartDictLikePrefilter(
+	colNames []string,
+	preFilterCols []string,
+	preds []columnarFastPred,
+	gen, partID uint64,
+	partIdx int,
+	lookup func(colName string) (collections.ProjectedColumnSlice, bool),
+) bool {
+	canCache := gen != 0 || partID != 0
+	c.ensurePredCapacity(len(preds))
+	for i := range preds {
+		p := &preds[i]
+		if !isExpensiveDictLikePred(p) || p.negated {
+			continue
+		}
+		if p.slotIdx < 0 || p.slotIdx >= len(colNames) {
+			continue
+		}
+		colName := colNames[p.slotIdx]
+		skipForPreFilter := false
+		for _, pc := range preFilterCols {
+			if pc == colName {
+				skipForPreFilter = true
+				break
+			}
+		}
+		if skipForPreFilter {
+			continue
+		}
+		col, ok := lookup(colName)
+		if !ok {
+			continue
+		}
+		dLen := dictColumnLen(&col)
+		if dLen == 0 {
+			return false
+		}
+		slot := &c.slots[i]
+		if canCache && slot.valid && slot.eager && slot.gen == gen && slot.partID == partID && slot.partIdx == partIdx && slot.dictLen == dLen {
+			if slot.impossible {
+				return false
+			}
+			continue
+		}
+		lut := slot.ensureLUT(dLen, false)
+		hits := buildDictPredLUT(&col, p, lut)
+		slot.partIdx = partIdx
+		slot.gen = gen
+		slot.partID = partID
+		slot.dictLen = dLen
+		slot.valid = canCache
+		slot.eager = true
+		slot.impossible = hits == 0
+		slot.evaluated = dLen
+		if hits == 0 {
+			return false
+		}
+	}
+	return true
+}
+
+// granuleMatchesCachedDictLike checks whether any visible non-null row in col
+// matches every prebuilt eager positive dict-LIKE LUT cached in c.slots for
+// col.Name on (gen, partID, partIdx). Returns true when no cached LUT applies
+// so unevaluated or nullable/missing-safe fallbacks remain sound.
+func (c *columnarLazyDictLikeCache) granuleMatchesCachedDictLike(
+	colNames []string,
+	preds []columnarFastPred,
+	gen, partID uint64,
+	partIdx int,
+	col *collections.ProjectedColumnSlice,
+	visible []bool,
+) bool {
+	if col == nil || (gen == 0 && partID == 0) {
+		return true
+	}
+	dLen := dictColumnLen(col)
+	if dLen == 0 {
+		return true
+	}
+	nRows := len(col.DictCodesU32)
+	useU32 := nRows > 0
+	if !useU32 {
+		nRows = len(col.DictCodes)
+	}
+	if nRows == 0 {
+		return true
+	}
+	nullable := col.Valid != nil || col.Missing != nil
+	for i := range preds {
+		if i >= len(c.slots) {
+			break
+		}
+		p := &preds[i]
+		if !isExpensiveDictLikePred(p) || p.negated || p.slotIdx < 0 || p.slotIdx >= len(colNames) || colNames[p.slotIdx] != col.Name {
+			continue
+		}
+		slot := &c.slots[i]
+		if !slot.valid || !slot.eager || slot.gen != gen || slot.partID != partID || slot.partIdx != partIdx || slot.dictLen != dLen || len(slot.lut) != dLen {
+			continue
+		}
+		if slot.impossible {
+			return false
+		}
+		lut := slot.lut
+		matched := false
+		if useU32 {
+			codes := col.DictCodesU32
+			uDLen := uint32(dLen)
+			for r := 0; r < nRows; r++ {
+				if (visible != nil && r < len(visible) && !visible[r]) || (nullable && columnarRowIsNullOrMissing(col, r)) {
+					continue
+				}
+				if code := codes[r]; code < uDLen && lut[code] != 0 {
+					matched = true
+					break
+				}
+			}
+		} else {
+			codes := col.DictCodes
+			uDLen := uint64(dLen)
+			for r := 0; r < nRows; r++ {
+				if (visible != nil && r < len(visible) && !visible[r]) || (nullable && columnarRowIsNullOrMissing(col, r)) {
+					continue
+				}
+				if code := codes[r]; uint64(code) < uDLen && lut[code] != 0 {
+					matched = true
+					break
+				}
+			}
+		}
+		if !matched {
+			return false
+		}
+	}
+	return true
 }
 
 // evalFilter evaluates preds on batch using cheap-predicate-first filtering and

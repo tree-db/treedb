@@ -51,6 +51,229 @@ not_found:
 	MOVQ AX, ret+40(FP)
 	RET
 
+// func indexThreeByteAVX2(haystack *byte, limit int, offA int, offB int, offC int, bA byte, bB byte, bC byte) int
+// Requires: AVX, AVX2
+TEXT ·indexThreeByteAVX2(SB), NOSPLIT, $0-56
+	MOVQ         haystack+0(FP), AX
+	MOVQ         limit+8(FP), CX
+	MOVQ         offA+16(FP), DX
+	MOVQ         offB+24(FP), BX
+	MOVQ         offC+32(FP), SI
+	MOVBLZX      bA+40(FP), DI
+	VMOVD        DI, X0
+	VPBROADCASTB X0, Y1
+	MOVBLZX      bB+41(FP), DI
+	VMOVD        DI, X0
+	VPBROADCASTB X0, Y2
+	MOVBLZX      bC+42(FP), DI
+	VMOVD        DI, X0
+	VPBROADCASTB X0, Y0
+	MOVQ         AX, DI
+	ADDQ         DX, DI
+	MOVQ         AX, DX
+	ADDQ         BX, DX
+	ADDQ         SI, AX
+	XORQ         BX, BX
+
+loop32:
+	CMPQ      BX, CX
+	JGE       not_found
+	VMOVDQU   (DI), Y3
+	VPCMPEQB  Y1, Y3, Y3
+	VMOVDQU   (DX), Y4
+	VPCMPEQB  Y2, Y4, Y4
+	VPAND     Y4, Y3, Y3
+	VPMOVMSKB Y3, SI
+	TESTL     SI, SI
+	JZ        next32
+	VMOVDQU   (AX), Y4
+	VPCMPEQB  Y0, Y4, Y4
+	VPMOVMSKB Y4, R8
+	ANDL      R8, SI
+	JNZ       found
+
+next32:
+	ADDQ $0x00000020, DI
+	ADDQ $0x00000020, DX
+	ADDQ $0x00000020, AX
+	ADDQ $0x00000020, BX
+	JMP  loop32
+
+found:
+	BSFL SI, AX
+	ADDQ AX, BX
+	VZEROUPPER
+	MOVQ BX, ret+48(FP)
+	RET
+
+not_found:
+	MOVQ $-1, AX
+	VZEROUPPER
+	MOVQ AX, ret+48(FP)
+	RET
+
+// func indexTwoByteAVX512(haystack *byte, limit int, offA int, offB int, bA byte, bB byte) int
+// Requires: AVX, AVX512BW, BMI
+TEXT ·indexTwoByteAVX512(SB), NOSPLIT, $0-48
+	MOVQ         haystack+0(FP), AX
+	MOVQ         limit+8(FP), CX
+	MOVQ         offA+16(FP), DX
+	MOVQ         offB+24(FP), BX
+	MOVBLZX      bA+32(FP), SI
+	VPBROADCASTB SI, Z0
+	MOVBLZX      bB+33(FP), SI
+	VPBROADCASTB SI, Z1
+	MOVQ         AX, SI
+	ADDQ         DX, SI
+	ADDQ         BX, AX
+	XORQ         DX, DX
+	MOVQ         CX, BX
+	SUBQ         $0x00000080, BX
+
+loop128:
+	CMPQ     DX, BX
+	JG       tail64
+	VPCMPEQB (SI), Z0, K1
+	VPCMPEQB (AX), Z1, K2
+	KANDQ    K2, K1, K1
+	VPCMPEQB 64(SI), Z0, K2
+	VPCMPEQB 64(AX), Z1, K3
+	KANDQ    K3, K2, K2
+	KORQ     K2, K1, K3
+	KTESTQ   K3, K3
+	JNZ      found128
+	ADDQ     $0x00000080, SI
+	ADDQ     $0x00000080, AX
+	ADDQ     $0x00000080, DX
+	JMP      loop128
+
+found128:
+	KMOVQ K1, BX
+	TESTQ BX, BX
+	JNZ   found_ret
+	ADDQ  $0x00000040, DX
+	KMOVQ K2, BX
+	JMP   found_ret
+
+tail64:
+	CMPQ     DX, CX
+	JGE      not_found
+	VPCMPEQB (SI), Z0, K1
+	VPCMPEQB (AX), Z1, K2
+	KANDQ    K2, K1, K1
+	KMOVQ    K1, BX
+	TESTQ    BX, BX
+	JNZ      found_ret
+	ADDQ     $0x00000040, SI
+	ADDQ     $0x00000040, AX
+	ADDQ     $0x00000040, DX
+	JMP      tail64
+
+found_ret:
+	TZCNTQ BX, AX
+	ADDQ   AX, DX
+	VZEROUPPER
+	MOVQ   DX, ret+40(FP)
+	RET
+
+not_found:
+	MOVQ $-1, AX
+	VZEROUPPER
+	MOVQ AX, ret+40(FP)
+	RET
+
+// func indexThreeByteAVX512(haystack *byte, limit int, offA int, offB int, offC int, bA byte, bB byte, bC byte) int
+// Requires: AVX, AVX512BW, BMI
+TEXT ·indexThreeByteAVX512(SB), NOSPLIT, $0-56
+	MOVQ         haystack+0(FP), AX
+	MOVQ         limit+8(FP), CX
+	MOVQ         offA+16(FP), DX
+	MOVQ         offB+24(FP), BX
+	MOVQ         offC+32(FP), SI
+	MOVBLZX      bA+40(FP), DI
+	VPBROADCASTB DI, Z0
+	MOVBLZX      bB+41(FP), DI
+	VPBROADCASTB DI, Z1
+	MOVBLZX      bC+42(FP), DI
+	VPBROADCASTB DI, Z2
+	MOVQ         AX, DI
+	ADDQ         DX, DI
+	MOVQ         AX, DX
+	ADDQ         BX, DX
+	ADDQ         SI, AX
+	XORQ         BX, BX
+	MOVQ         CX, SI
+	SUBQ         $0x00000080, SI
+
+loop128:
+	CMPQ     BX, SI
+	JG       tail64
+	VPCMPEQB (DI), Z0, K1
+	VPCMPEQB (DX), Z1, K2
+	KANDQ    K2, K1, K1
+	VPCMPEQB 64(DI), Z0, K3
+	VPCMPEQB 64(DX), Z1, K2
+	KANDQ    K2, K3, K3
+	KORQ     K3, K1, K2
+	KTESTQ   K2, K2
+	JZ       next128
+	VPCMPEQB (AX), Z2, K2
+	KANDQ    K2, K1, K1
+	VPCMPEQB 64(AX), Z2, K2
+	KANDQ    K2, K3, K3
+	KORQ     K3, K1, K2
+	KTESTQ   K2, K2
+	JNZ      found128
+
+next128:
+	ADDQ $0x00000080, DI
+	ADDQ $0x00000080, DX
+	ADDQ $0x00000080, AX
+	ADDQ $0x00000080, BX
+	JMP  loop128
+
+found128:
+	KMOVQ K1, SI
+	TESTQ SI, SI
+	JNZ   found_ret
+	ADDQ  $0x00000040, BX
+	KMOVQ K3, SI
+	JMP   found_ret
+
+tail64:
+	CMPQ     BX, CX
+	JGE      not_found
+	VPCMPEQB (DI), Z0, K1
+	VPCMPEQB (DX), Z1, K2
+	KANDQ    K2, K1, K1
+	KTESTQ   K1, K1
+	JZ       next64
+	VPCMPEQB (AX), Z2, K2
+	KANDQ    K2, K1, K1
+	KMOVQ    K1, SI
+	TESTQ    SI, SI
+	JNZ      found_ret
+
+next64:
+	ADDQ $0x00000040, DI
+	ADDQ $0x00000040, DX
+	ADDQ $0x00000040, AX
+	ADDQ $0x00000040, BX
+	JMP  tail64
+
+found_ret:
+	TZCNTQ SI, AX
+	ADDQ   AX, BX
+	VZEROUPPER
+	MOVQ   BX, ret+48(FP)
+	RET
+
+not_found:
+	MOVQ $-1, AX
+	VZEROUPPER
+	MOVQ AX, ret+48(FP)
+	RET
+
 // func prefetchT0Batch8(ptrs *[8]*byte)
 // Requires: MMX+
 TEXT ·prefetchT0Batch8(SB), NOSPLIT, $0-8

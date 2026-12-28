@@ -14862,6 +14862,10 @@ func typedColumnAdapterScanZeroCopyGranulesWithPreFilter(
 	cancelFlag *atomic.Bool,
 	workerID int,
 	preFilterGranule func(workerID int, batch *ProjectedColumnBatch) (bool, error),
+	partDictFilter func(workerID int, generation, partID uint64, partIdx int, lookup func(colName string) (ProjectedColumnSlice, bool)) bool,
+	granuleDictColFilterCols []string,
+	granuleDictColFilter func(workerID int, generation, partID uint64, partIdx int, col *ProjectedColumnSlice, visible []bool) bool,
+	verifyPayloadData func() error,
 	fn func(workerID int, batch *ProjectedColumnBatch) error,
 ) (typedColumnZeroCopyPreFilterScanResult, error) {
 	if parsed == nil || parsed.part == nil || parsed.part.Part == nil || !cacheable || cache == nil || !cache.enabled() ||
@@ -14872,6 +14876,26 @@ func typedColumnAdapterScanZeroCopyGranulesWithPreFilter(
 	nPre := len(preNames)
 	nPayload := len(payloadNames)
 	nResolved := len(resolvedNames)
+
+	var payloadDictFilterIdx []int
+	var isPayloadDictFilter []bool
+	if granuleDictColFilter != nil && len(granuleDictColFilterCols) > 0 && nPayload > 0 {
+		for i, name := range payloadNames {
+			if payloadFields[i].ValueType != ColumnStoreValueString || (len(skipPayload) > i && skipPayload[i]) {
+				continue
+			}
+			for _, fnCol := range granuleDictColFilterCols {
+				if fnCol == name {
+					if isPayloadDictFilter == nil {
+						isPayloadDictFilter = make([]bool, nPayload)
+					}
+					isPayloadDictFilter[i] = true
+					payloadDictFilterIdx = append(payloadDictFilterIdx, i)
+					break
+				}
+			}
+		}
+	}
 
 	preScratch.ensureCols(nPre)
 	if cap(preScratch.zcCols) < nPre {
@@ -15240,7 +15264,28 @@ func typedColumnAdapterScanZeroCopyGranulesWithPreFilter(
 				if err := typedColumnAdapterDecodeProjectedPartDictionariesCached(parsed, payloadAdapterOpts, cache, partKey, cacheable); err != nil {
 					return res, err
 				}
+				if partDictFilter != nil && !runPartDictFilter(partDictFilter, workerID, baseBatch.Generation, baseBatch.PartID, baseBatch.PartIdx, part) {
+					for rbi := bi; rbi < numBlocks; rbi++ {
+						desc := firstColBlocks[rbi].Descriptor
+						rg := int64(desc.LastGranule - desc.FirstGranule + 1)
+						res.granulesPruned += rg
+						if len(keepBlock) == 0 || keepBlock[rbi] {
+							res.preFilterGranulesPruned += rg
+						}
+					}
+					res.anyMatched = false
+					return res, nil
+				}
 				lockPrune()
+			}
+			if verifyPayloadData != nil {
+				unlockPrune()
+				if err := verifyPayloadData(); err != nil {
+					return res, err
+				}
+				lockPrune()
+			}
+			if len(payloadAdapterOpts.DictionaryModes) > 0 || verifyPayloadData != nil {
 				compactPart = cache.internPartKey(partKey)
 				partHash = hashColumnBlockPartPrefix(compactPart)
 				granuleKey.part = compactPart
@@ -15286,10 +15331,7 @@ func typedColumnAdapterScanZeroCopyGranulesWithPreFilter(
 			payloadReady = true
 		}
 
-		for i := 0; i < nPayload; i++ {
-			if len(skipPayload) > i && skipPayload[i] {
-				continue
-			}
+		decodePayloadSlot := func(i int) error {
 			if pe := payloadScratch.zcPartColEntries[i]; pe != nil {
 				endRow := firstRow + blkRows
 				dst := &payloadCols[i]
@@ -15316,7 +15358,7 @@ func typedColumnAdapterScanZeroCopyGranulesWithPreFilter(
 				} else {
 					dst.Missing = nil
 				}
-				continue
+				return nil
 			}
 			granuleKey.colID = payloadScratch.zcColIDs[i]
 			entry, ok := cache.getGranuleCompactWithPartHash(partHash, granuleKey)
@@ -15324,7 +15366,7 @@ func typedColumnAdapterScanZeroCopyGranulesWithPreFilter(
 				var err error
 				entry, err = typedColumnAdapterDecodeGranuleMiss(part, cache, granuleKey, payloadScratch.zcCols[i], &payloadScratch.zcPartCols[i], bi, &payloadScratch.zcPartCols[i].Blocks[bi], payloadScratch)
 				if err != nil {
-					return res, err
+					return err
 				}
 			}
 			if entry == nil || entry.rows != blkRows {
@@ -15332,7 +15374,7 @@ func typedColumnAdapterScanZeroCopyGranulesWithPreFilter(
 				if entry != nil {
 					gotRows = entry.rows
 				}
-				return res, fmt.Errorf("collections: typed-column adapter column %q block %d decoded rows=%d want %d", payloadScratch.zcCols[i].Definition.Name, bi, gotRows, blkRows)
+				return fmt.Errorf("collections: typed-column adapter column %q block %d decoded rows=%d want %d", payloadScratch.zcCols[i].Definition.Name, bi, gotRows, blkRows)
 			}
 			dst := &payloadCols[i]
 			colScratch := &payloadScratch.cols[i]
@@ -15350,6 +15392,34 @@ func typedColumnAdapterScanZeroCopyGranulesWithPreFilter(
 			}
 			dst.Valid = entry.valid
 			dst.Missing = entry.missing
+			return nil
+		}
+
+		if len(payloadDictFilterIdx) > 0 {
+			granuleKept := true
+			for _, i := range payloadDictFilterIdx {
+				if err := decodePayloadSlot(i); err != nil {
+					return res, err
+				}
+				if !granuleDictColFilter(workerID, baseBatch.Generation, baseBatch.PartID, baseBatch.PartIdx, &payloadCols[i], gVis) {
+					granuleKept = false
+					break
+				}
+			}
+			if !granuleKept {
+				res.granulesPruned += int64(blkGranules)
+				res.preFilterGranulesPruned += int64(blkGranules)
+				continue
+			}
+		}
+
+		for i := 0; i < nPayload; i++ {
+			if (len(skipPayload) > i && skipPayload[i]) || (len(isPayloadDictFilter) > i && isPayloadDictFilter[i]) {
+				continue
+			}
+			if err := decodePayloadSlot(i); err != nil {
+				return res, err
+			}
 		}
 
 		for fi := 0; fi < nResolved; fi++ {

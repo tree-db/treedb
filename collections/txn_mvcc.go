@@ -209,10 +209,113 @@ type txnRowLockShard struct {
 	_           [64]byte // cache-line padding to prevent false sharing across shards
 }
 
+const txnRowLockWaiterInlineCap = 4
+
 type txnRowLockWaiter struct {
-	key     txnKeyID
-	mode    RowLockMode
-	holders []*Transaction
+	key             txnKeyID
+	mode            RowLockMode
+	holdersLen      uint8
+	inlineHolders   [txnRowLockWaiterInlineCap]*Transaction
+	holdersOverflow []*Transaction
+}
+
+// makeTxnRowLockWaiter copies holders into the inline array (<= 4) or into a
+// freshly allocated overflow slice (> 4). Safe when the caller may reuse or
+// mutate holders afterwards.
+func makeTxnRowLockWaiter(key txnKeyID, mode RowLockMode, holders []*Transaction) txnRowLockWaiter {
+	w := txnRowLockWaiter{key: key, mode: mode}
+	n := len(holders)
+	if n == 0 {
+		return w
+	}
+	if n <= txnRowLockWaiterInlineCap {
+		copy(w.inlineHolders[:n], holders)
+		w.holdersLen = uint8(n)
+		return w
+	}
+	ov := make([]*Transaction, n)
+	copy(ov, holders)
+	w.holdersOverflow = ov
+	return w
+}
+
+// takeTxnRowLockWaiter copies holders into the inline array (<= 4) or takes
+// direct ownership of holders as holdersOverflow (> 4) with zero second copy.
+// Callers passing > 4 holders must not reuse or mutate holders afterwards.
+func takeTxnRowLockWaiter(key txnKeyID, mode RowLockMode, holders []*Transaction) txnRowLockWaiter {
+	w := txnRowLockWaiter{key: key, mode: mode}
+	n := len(holders)
+	if n == 0 {
+		return w
+	}
+	if n <= txnRowLockWaiterInlineCap {
+		copy(w.inlineHolders[:n], holders)
+		w.holdersLen = uint8(n)
+		return w
+	}
+	w.holdersOverflow = holders
+	return w
+}
+
+func (w *txnRowLockWaiter) numHolders() int {
+	if n := len(w.holdersOverflow); n > 0 {
+		return n
+	}
+	return int(w.holdersLen)
+}
+
+func (w *txnRowLockWaiter) holderAt(i int) *Transaction {
+	if len(w.holdersOverflow) > 0 {
+		return w.holdersOverflow[i]
+	}
+	return w.inlineHolders[i]
+}
+
+// pruneHolder removes all occurrences of holder from w and clears trailing
+// pointers so GC never retains dead *Transaction references.
+func (w *txnRowLockWaiter) pruneHolder(holder *Transaction) (remaining int, changed bool) {
+	if ov := w.holdersOverflow; len(ov) > 0 {
+		n := 0
+		for _, h := range ov {
+			if h != holder {
+				ov[n] = h
+				n++
+			}
+		}
+		if n == len(ov) {
+			return n, false
+		}
+		if n == 0 {
+			clear(ov)
+			w.holdersOverflow = nil
+			return 0, true
+		}
+		if n <= txnRowLockWaiterInlineCap {
+			copy(w.inlineHolders[:n], ov[:n])
+			w.holdersLen = uint8(n)
+			clear(ov)
+			w.holdersOverflow = nil
+			return n, true
+		}
+		clear(ov[n:])
+		w.holdersOverflow = ov[:n]
+		return n, true
+	}
+	oldLen := int(w.holdersLen)
+	n := 0
+	for i := 0; i < oldLen; i++ {
+		h := w.inlineHolders[i]
+		if h != holder {
+			w.inlineHolders[n] = h
+			n++
+		}
+	}
+	if n == oldLen {
+		return n, false
+	}
+	clear(w.inlineHolders[n:oldLen])
+	w.holdersLen = uint8(n)
+	return n, true
 }
 
 const (
@@ -1287,22 +1390,68 @@ func appendUniqueTxn(dst []*Transaction, tx *Transaction) []*Transaction {
 	return append(dst, tx)
 }
 
-func (e *txnRowLockEntry) collectBlockersForNodeLocked(n *txnRowLockQueueNode, unheld bool) []*Transaction {
-	return e.collectBlockersLocked(n.tx, n.mode, n, unheld)
+func appendTxnConflictSplit(inline *[txnRowLockWaiterInlineCap]*Transaction, inlineLen *int, overflow *[]*Transaction, tx *Transaction) {
+	if ov := *overflow; ov != nil {
+		*overflow = append(ov, tx)
+		return
+	}
+	n := *inlineLen
+	if n < txnRowLockWaiterInlineCap {
+		inline[n] = tx
+		*inlineLen = n + 1
+		return
+	}
+	ov := make([]*Transaction, txnRowLockWaiterInlineCap+1, txnRowLockWaiterInlineCap*2)
+	copy(ov, inline[:])
+	ov[txnRowLockWaiterInlineCap] = tx
+	*overflow = ov
+	*inlineLen = 0
 }
 
-// collectBlockersLocked returns the minimal exact set of blocking transactions
-// (queued predecessors and/or current holders) for a waiter (tx, mode) positioned
-// at existing (or at the tail if existing == nil).
+func appendUniqueTxnSplit(inline *[txnRowLockWaiterInlineCap]*Transaction, inlineLen *int, overflow *[]*Transaction, tx *Transaction) {
+	if ov := *overflow; ov != nil {
+		for _, existing := range ov {
+			if existing == tx {
+				return
+			}
+		}
+		*overflow = append(ov, tx)
+		return
+	}
+	n := *inlineLen
+	for i := 0; i < n; i++ {
+		if inline[i] == tx {
+			return
+		}
+	}
+	if n < txnRowLockWaiterInlineCap {
+		inline[n] = tx
+		*inlineLen = n + 1
+		return
+	}
+	ov := make([]*Transaction, txnRowLockWaiterInlineCap+1, txnRowLockWaiterInlineCap*2)
+	copy(ov, inline[:])
+	ov[txnRowLockWaiterInlineCap] = tx
+	*overflow = ov
+	*inlineLen = 0
+}
+
+func (e *txnRowLockEntry) collectBlockersForNodeLocked(inline *[txnRowLockWaiterInlineCap]*Transaction, n *txnRowLockQueueNode, unheld bool) (inlineLen int, overflow []*Transaction) {
+	return e.collectBlockersSplitLocked(inline, n.tx, n.mode, n, unheld)
+}
+
+// collectBlockersSplitLocked returns the minimal exact set of blocking
+// transactions (queued predecessors and/or current holders) for a waiter
+// (tx, mode) positioned at existing (or at the tail if existing == nil).
+// Up to txnRowLockWaiterInlineCap blockers are written into inline without heap
+// allocation; 5+ blockers spill into a single owned overflow slice so callers
+// can hand ownership directly to takeTxnRowLockWaiter with no second copy.
 //
 // Walking backwards from the predecessor right before tx, any non-woken
 // checkDeadlock exclusive predecessor is a transitive barrier that already
 // depends on all earlier waiters and current holders, reducing exclusive queue
 // wait-for edges from O(N^2) to O(1) per waiter.
-func (e *txnRowLockEntry) collectBlockersLocked(tx *Transaction, mode RowLockMode, existing *txnRowLockQueueNode, unheld bool) []*Transaction {
-	var buf [4]*Transaction
-	blockers := buf[:0]
-
+func (e *txnRowLockEntry) collectBlockersSplitLocked(inline *[txnRowLockWaiterInlineCap]*Transaction, tx *Transaction, mode RowLockMode, existing *txnRowLockQueueNode, unheld bool) (inlineLen int, overflow []*Transaction) {
 	var start *txnRowLockQueueNode
 	if existing != nil {
 		start = existing.prev
@@ -1313,7 +1462,7 @@ func (e *txnRowLockEntry) collectBlockersLocked(tx *Transaction, mode RowLockMod
 	hitExclusiveBarrier := false
 	for p := start; p != nil; p = p.prev {
 		if rowLockModesConflict(p.mode, mode) || (unheld && p == e.waitHead) {
-			blockers = appendUniqueTxn(blockers, p.tx)
+			appendUniqueTxnSplit(inline, &inlineLen, &overflow, p.tx)
 			if p.mode.isExclusive() && p.checkDeadlock && !p.woken {
 				hitExclusiveBarrier = true
 				break
@@ -1324,26 +1473,38 @@ func (e *txnRowLockEntry) collectBlockersLocked(tx *Transaction, mode RowLockMod
 	if !hitExclusiveBarrier {
 		if e.holders == nil {
 			if e.owner != nil && e.owner != tx && rowLockModesConflict(e.ownerMode, mode) {
-				blockers = appendUniqueTxn(blockers, e.owner)
+				appendUniqueTxnSplit(inline, &inlineLen, &overflow, e.owner)
 			}
 		} else {
 			for other, otherMode := range e.holders {
 				if other != tx && rowLockModesConflict(otherMode, mode) {
-					blockers = appendUniqueTxn(blockers, other)
+					appendUniqueTxnSplit(inline, &inlineLen, &overflow, other)
 				}
 			}
 		}
-		if len(blockers) == 0 && e.waitHead != nil && e.waitHead != existing {
-			blockers = appendUniqueTxn(blockers, e.waitHead.tx)
+		if inlineLen == 0 && len(overflow) == 0 && e.waitHead != nil && e.waitHead != existing {
+			appendUniqueTxnSplit(inline, &inlineLen, &overflow, e.waitHead.tx)
 		}
 	}
 
-	if len(blockers) == 0 {
+	return inlineLen, overflow
+}
+
+// collectBlockersLocked returns the minimal exact set of blocking transactions
+// (queued predecessors and/or current holders) for a waiter (tx, mode) positioned
+// at existing (or at the tail if existing == nil), appending into dst[:0].
+// Callers passing a stack-backed [txnRowLockWaiterInlineCap]*Transaction slice
+// avoid heap allocation whenever there are <= txnRowLockWaiterInlineCap blockers.
+func (e *txnRowLockEntry) collectBlockersLocked(dst []*Transaction, tx *Transaction, mode RowLockMode, existing *txnRowLockQueueNode, unheld bool) []*Transaction {
+	var inline [txnRowLockWaiterInlineCap]*Transaction
+	inlineLen, overflow := e.collectBlockersSplitLocked(&inline, tx, mode, existing, unheld)
+	if len(overflow) > 0 {
+		return overflow
+	}
+	if inlineLen == 0 {
 		return nil
 	}
-	out := make([]*Transaction, len(blockers))
-	copy(out, blockers)
-	return out
+	return append(dst[:0], inline[:inlineLen]...)
 }
 
 func isDeadlockTarget(cand, self *Transaction, extraTargets *txnRowLockQueueNode) bool {
@@ -1382,14 +1543,28 @@ func (t *txnRowLockTable) detectDeadlockForTargetsLocked(self *Transaction, star
 		if !ok {
 			continue
 		}
-		for _, next := range w.holders {
-			if isDeadlockTarget(next, self, extraTargets) {
-				t.releaseDeadlockScratchLocked(visited, stack)
-				return true
+		if ov := w.holdersOverflow; len(ov) > 0 {
+			for _, next := range ov {
+				if isDeadlockTarget(next, self, extraTargets) {
+					t.releaseDeadlockScratchLocked(visited, stack)
+					return true
+				}
+				if _, seen := visited[next]; !seen {
+					visited[next] = struct{}{}
+					stack = append(stack, next)
+				}
 			}
-			if _, seen := visited[next]; !seen {
-				visited[next] = struct{}{}
-				stack = append(stack, next)
+		} else {
+			for i := 0; i < int(w.holdersLen); i++ {
+				next := w.inlineHolders[i]
+				if isDeadlockTarget(next, self, extraTargets) {
+					t.releaseDeadlockScratchLocked(visited, stack)
+					return true
+				}
+				if _, seen := visited[next]; !seen {
+					visited[next] = struct{}{}
+					stack = append(stack, next)
+				}
 			}
 		}
 	}
@@ -1407,10 +1582,17 @@ func (t *txnRowLockTable) enqueueWaiterAndUnlock(
 	existing *txnRowLockQueueNode,
 	isUpgrade bool,
 	checkDeadlock bool,
-	conflicts []*Transaction,
-	copyConflicts bool,
+	conflictsInline *[txnRowLockWaiterInlineCap]*Transaction,
+	conflictsInlineLen int,
+	conflictsOverflow []*Transaction,
 ) (acquired bool, waitCh <-chan struct{}, deadlock bool, closed bool) {
 	if checkDeadlock {
+		var conflicts []*Transaction
+		if len(conflictsOverflow) > 0 {
+			conflicts = conflictsOverflow
+		} else if conflictsInline != nil && conflictsInlineLen > 0 {
+			conflicts = conflictsInline[:conflictsInlineLen]
+		}
 		t.waitMu.Lock()
 		var upgradeTargets *txnRowLockQueueNode
 		if isUpgrade && existing == nil && entry.waitHead != nil {
@@ -1477,12 +1659,13 @@ func (t *txnRowLockTable) enqueueWaiterAndUnlock(
 		if _, exists := t.waiting[tx]; !exists {
 			t.waiterCount.Add(1)
 		}
-		holdersCopy := conflicts
-		if copyConflicts && len(conflicts) > 0 {
-			holdersCopy = make([]*Transaction, len(conflicts))
-			copy(holdersCopy, conflicts)
+		if len(conflictsOverflow) > 0 {
+			t.waiting[tx] = takeTxnRowLockWaiter(key, mode, conflictsOverflow)
+		} else if conflictsInline != nil && conflictsInlineLen > 0 {
+			t.waiting[tx] = makeTxnRowLockWaiter(key, mode, conflictsInline[:conflictsInlineLen])
+		} else {
+			t.waiting[tx] = txnRowLockWaiter{key: key, mode: mode}
 		}
-		t.waiting[tx] = txnRowLockWaiter{key: key, mode: mode, holders: holdersCopy}
 		if t.queued == nil {
 			t.queued = make(map[*Transaction]txnRowLockQueued)
 		}
@@ -1543,6 +1726,7 @@ func (t *txnRowLockTable) rewireAfterFrontInsertWhileWaitMuLocked(front *txnRowL
 		return
 	}
 	unheld := entry.isUnheld()
+	var buf [txnRowLockWaiterInlineCap]*Transaction
 	for n := front.next; n != nil; n = n.next {
 		if !n.checkDeadlock {
 			continue
@@ -1551,20 +1735,29 @@ func (t *txnRowLockTable) rewireAfterFrontInsertWhileWaitMuLocked(front *txnRowL
 		if ok && cur.key != key {
 			continue
 		}
-		blockers := entry.collectBlockersForNodeLocked(n, unheld)
-		if len(blockers) > 0 {
+		inlineLen, overflow := entry.collectBlockersForNodeLocked(&buf, n, unheld)
+		if len(overflow) > 0 {
 			if t.waiting == nil {
 				t.waiting = make(map[*Transaction]txnRowLockWaiter)
 			}
 			if !ok {
 				t.waiterCount.Add(1)
 			}
-			t.waiting[n.tx] = txnRowLockWaiter{key: key, mode: n.mode, holders: blockers}
+			t.waiting[n.tx] = takeTxnRowLockWaiter(key, n.mode, overflow)
+		} else if inlineLen > 0 {
+			if t.waiting == nil {
+				t.waiting = make(map[*Transaction]txnRowLockWaiter)
+			}
+			if !ok {
+				t.waiterCount.Add(1)
+			}
+			t.waiting[n.tx] = makeTxnRowLockWaiter(key, n.mode, buf[:inlineLen])
 		}
 		if n.mode.isExclusive() && !n.woken {
 			break
 		}
 	}
+	clear(buf[:])
 }
 
 func (t *txnRowLockTable) finishQueuedNodeLocked(tx *Transaction, key txnKeyID, grantedMode RowLockMode, entry *txnRowLockEntry) {
@@ -1603,6 +1796,7 @@ func (t *txnRowLockTable) unlinkAndRewireWhileWaitMuLocked(tx *Transaction, node
 		headCanProceed := entry.canWaitHeadProceed()
 		unheld := entry.isUnheld()
 		leadingShareOpen := headCanProceed && !entry.waitHead.mode.isExclusive() && !entry.hasExclusiveHolder()
+		var buf [txnRowLockWaiterInlineCap]*Transaction
 		for n := entry.waitHead; n != nil; n = n.next {
 			if n == entry.waitHead && headCanProceed {
 				continue
@@ -1620,20 +1814,29 @@ func (t *txnRowLockTable) unlinkAndRewireWhileWaitMuLocked(tx *Transaction, node
 			if ok && (!unlinkedBarrier || cur.key != key) {
 				continue
 			}
-			blockers := entry.collectBlockersForNodeLocked(n, unheld)
-			if len(blockers) > 0 {
+			inlineLen, overflow := entry.collectBlockersForNodeLocked(&buf, n, unheld)
+			if len(overflow) > 0 {
 				if t.waiting == nil {
 					t.waiting = make(map[*Transaction]txnRowLockWaiter)
 				}
 				if !ok {
 					t.waiterCount.Add(1)
 				}
-				t.waiting[n.tx] = txnRowLockWaiter{key: key, mode: n.mode, holders: blockers}
+				t.waiting[n.tx] = takeTxnRowLockWaiter(key, n.mode, overflow)
+			} else if inlineLen > 0 {
+				if t.waiting == nil {
+					t.waiting = make(map[*Transaction]txnRowLockWaiter)
+				}
+				if !ok {
+					t.waiterCount.Add(1)
+				}
+				t.waiting[n.tx] = makeTxnRowLockWaiter(key, n.mode, buf[:inlineLen])
 			} else if ok {
 				delete(t.waiting, n.tx)
 				t.waiterCount.Add(-1)
 			}
 		}
+		clear(buf[:])
 	}
 }
 
@@ -1692,11 +1895,13 @@ func (t *txnRowLockTable) tryAcquireCoreWithWait(key txnKeyID, tx *Transaction, 
 				s.mu.Unlock()
 				return false, nil, false, false
 			}
-			var singleBuf [1]*Transaction
+			var singleBuf [txnRowLockWaiterInlineCap]*Transaction
 			singleBuf[0] = entry.owner
-			return t.enqueueWaiterAndUnlock(s, shardIdx, key, entry, tx, mode, nil, false, checkDeadlock, singleBuf[:], true)
+			return t.enqueueWaiterAndUnlock(s, shardIdx, key, entry, tx, mode, nil, false, checkDeadlock, &singleBuf, 1, nil)
 		}
-		var conflicts []*Transaction
+		var conflictsBuf [txnRowLockWaiterInlineCap]*Transaction
+		var conflictsLen int
+		var conflictsOverflow []*Transaction
 		for other, otherMode := range entry.holders {
 			if other == tx {
 				continue
@@ -1707,16 +1912,16 @@ func (t *txnRowLockTable) tryAcquireCoreWithWait(key txnKeyID, tx *Transaction, 
 					return false, nil, false, false
 				}
 				if checkDeadlock {
-					conflicts = append(conflicts, other)
+					appendTxnConflictSplit(&conflictsBuf, &conflictsLen, &conflictsOverflow, other)
 				} else {
 					_, isUpgrade := entry.holders[tx]
-					return t.enqueueWaiterAndUnlock(s, shardIdx, key, entry, tx, mode, nil, isUpgrade, false, nil, false)
+					return t.enqueueWaiterAndUnlock(s, shardIdx, key, entry, tx, mode, nil, isUpgrade, false, nil, 0, nil)
 				}
 			}
 		}
-		if len(conflicts) > 0 {
+		if conflictsLen > 0 || len(conflictsOverflow) > 0 {
 			_, isUpgrade := entry.holders[tx]
-			return t.enqueueWaiterAndUnlock(s, shardIdx, key, entry, tx, mode, nil, isUpgrade, true, conflicts, false)
+			return t.enqueueWaiterAndUnlock(s, shardIdx, key, entry, tx, mode, nil, isUpgrade, true, &conflictsBuf, conflictsLen, conflictsOverflow)
 		}
 		if prev, ok := entry.holders[tx]; !ok || (mode.isExclusive() && !prev.isExclusive()) {
 			entry.holders[tx] = mode
@@ -1753,7 +1958,9 @@ func (t *txnRowLockTable) tryAcquireCoreWithWait(key txnKeyID, tx *Transaction, 
 			return true, nil, false, false
 		}
 		// Upgrade: tx holds Share and requests an exclusive mode.
-		var conflicts []*Transaction
+		var conflictsBuf [txnRowLockWaiterInlineCap]*Transaction
+		var conflictsLen int
+		var conflictsOverflow []*Transaction
 		blockedByHolder := false
 		if entry.holders != nil {
 			for other, otherMode := range entry.holders {
@@ -1763,7 +1970,7 @@ func (t *txnRowLockTable) tryAcquireCoreWithWait(key txnKeyID, tx *Transaction, 
 				if rowLockModesConflict(otherMode, mode) {
 					blockedByHolder = true
 					if checkDeadlock {
-						conflicts = append(conflicts, other)
+						appendTxnConflictSplit(&conflictsBuf, &conflictsLen, &conflictsOverflow, other)
 					} else {
 						break
 					}
@@ -1790,7 +1997,7 @@ func (t *txnRowLockTable) tryAcquireCoreWithWait(key txnKeyID, tx *Transaction, 
 			s.mu.Unlock()
 			return false, nil, false, false
 		}
-		return t.enqueueWaiterAndUnlock(s, shardIdx, key, entry, tx, mode, existing, true, checkDeadlock, conflicts, false)
+		return t.enqueueWaiterAndUnlock(s, shardIdx, key, entry, tx, mode, existing, true, checkDeadlock, &conflictsBuf, conflictsLen, conflictsOverflow)
 	}
 
 	// Non-holder with entry.waitHead != nil.
@@ -1868,12 +2075,14 @@ func (t *txnRowLockTable) tryAcquireCoreWithWait(key txnKeyID, tx *Transaction, 
 		return false, nil, false, false
 	}
 
-	var conflicts []*Transaction
+	var conflictsBuf [txnRowLockWaiterInlineCap]*Transaction
+	var conflictsLen int
+	var conflictsOverflow []*Transaction
 	if checkDeadlock {
-		conflicts = entry.collectBlockersLocked(tx, mode, existing, entry.isUnheld())
+		conflictsLen, conflictsOverflow = entry.collectBlockersSplitLocked(&conflictsBuf, tx, mode, existing, entry.isUnheld())
 	}
 
-	return t.enqueueWaiterAndUnlock(s, shardIdx, key, entry, tx, mode, existing, false, checkDeadlock, conflicts, false)
+	return t.enqueueWaiterAndUnlock(s, shardIdx, key, entry, tx, mode, existing, false, checkDeadlock, &conflictsBuf, conflictsLen, conflictsOverflow)
 }
 
 func (t *txnRowLockTable) detectDeadlockLocked(self *Transaction, startHolders []*Transaction) bool {
@@ -1900,14 +2109,28 @@ func (t *txnRowLockTable) detectDeadlockLocked(self *Transaction, startHolders [
 		if !ok {
 			continue
 		}
-		for _, next := range w.holders {
-			if next == self {
-				t.releaseDeadlockScratchLocked(visited, stack)
-				return true
+		if ov := w.holdersOverflow; len(ov) > 0 {
+			for _, next := range ov {
+				if next == self {
+					t.releaseDeadlockScratchLocked(visited, stack)
+					return true
+				}
+				if _, seen := visited[next]; !seen {
+					visited[next] = struct{}{}
+					stack = append(stack, next)
+				}
 			}
-			if _, seen := visited[next]; !seen {
-				visited[next] = struct{}{}
-				stack = append(stack, next)
+		} else {
+			for i := 0; i < int(w.holdersLen); i++ {
+				next := w.inlineHolders[i]
+				if next == self {
+					t.releaseDeadlockScratchLocked(visited, stack)
+					return true
+				}
+				if _, seen := visited[next]; !seen {
+					visited[next] = struct{}{}
+					stack = append(stack, next)
+				}
 			}
 		}
 	}
@@ -1991,18 +2214,11 @@ func (t *txnRowLockTable) pruneWaiterHolderWhileWaitMuLocked(holder *Transaction
 		if !ok || w.key != key || (newMode != RowLockModeNone && rowLockModesConflict(newMode, w.mode)) {
 			continue
 		}
-		n := 0
-		for _, h := range w.holders {
-			if h != holder {
-				w.holders[n] = h
-				n++
-			}
-		}
-		if n == 0 {
+		remaining, changed := w.pruneHolder(holder)
+		if remaining == 0 {
 			delete(t.waiting, node.tx)
 			t.waiterCount.Add(-1)
-		} else if n < len(w.holders) {
-			w.holders = w.holders[:n]
+		} else if changed {
 			t.waiting[node.tx] = w
 		}
 	}

@@ -1254,7 +1254,8 @@ func StageIncrementalSnapshot(ctx context.Context, d *treedb.DB, localDir string
 	}
 	_, origIsVR := backend.(VerifiedRangeBackend)
 	_, authIsVR := authBackend.(VerifiedRangeBackend)
-	conflictRequireETag := origIsVR || authIsVR
+	conflictRequireETag := (origIsVR && primarySupportsVerifiedRangeThroughTransparent(backend)) ||
+		(authIsVR && primarySupportsVerifiedRangeThroughTransparent(authBackend))
 	requireRangeETag := expected != nil && conflictRequireETag
 	authCond, hasAuthCond := authBackend.(ConditionalBackend)
 	authCondStream, hasAuthCondStream := authBackend.(ConditionalStreamingPutBackend)

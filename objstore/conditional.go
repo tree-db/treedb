@@ -595,6 +595,10 @@ func (b *FSBackend) writeTempFileReader(ctx context.Context, dir, key string, r 
 	keep := false
 	defer func() {
 		if !keep {
+			if tmp != nil {
+				_ = tmp.Close()
+				tmp = nil
+			}
 			_ = os.Remove(tmpPath)
 		}
 	}()
@@ -603,22 +607,18 @@ func (b *FSBackend) writeTempFileReader(ctx context.Context, dir, key string, r 
 	if size > 0 {
 		n, copyErr := io.Copy(io.MultiWriter(tmp, h), newCtxReader(ctx, &exactSizeReader{r: r, remaining: size}))
 		if copyErr != nil {
-			_ = tmp.Close()
 			return fsTempPublication{}, copyErr
 		}
 		if n != size {
-			_ = tmp.Close()
 			return fsTempPublication{}, fmt.Errorf("objstore: PutReader short read for %q: got %d bytes, want %d", key, n, size)
 		}
 	}
 	if b.publicFiles {
 		if err := tmp.Chmod(0644); err != nil {
-			_ = tmp.Close()
 			return fsTempPublication{}, err
 		}
 	}
 	if err := tmp.Sync(); err != nil {
-		_ = tmp.Close()
 		return fsTempPublication{}, err
 	}
 	var (
@@ -637,9 +637,12 @@ func (b *FSBackend) writeTempFileReader(ctx context.Context, dir, key string, r 
 	}
 	if fsKeepTempOpenAcrossRename {
 		pub.file = tmp
+		tmp = nil
 	} else {
-		if err := tmp.Close(); err != nil {
-			return fsTempPublication{}, err
+		closeErr := tmp.Close()
+		tmp = nil
+		if closeErr != nil {
+			return fsTempPublication{}, closeErr
 		}
 	}
 	keep = true

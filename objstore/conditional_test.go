@@ -4466,3 +4466,100 @@ func TestStageIncrementalSnapshot_MetadataOnlyInventoryOnNonVRFailoverPrimary(t 
 		t.Fatalf("expected zero remote objects, got seg=%d asset=%d", len(m.RemoteSegments), len(m.RemoteColumnAssets))
 	}
 }
+
+type condConflictNonVRBackend struct {
+	inner *objstore.MemoryBackend
+}
+
+func (b *condConflictNonVRBackend) Put(ctx context.Context, key string, data []byte, contentType string) error {
+	return b.inner.Put(ctx, key, data, contentType)
+}
+func (b *condConflictNonVRBackend) PutIfAbsent(ctx context.Context, key string, data []byte, contentType string) (string, error) {
+	if _, err := b.inner.Stat(ctx, key); err == nil {
+		return "", objstore.ErrPreconditionFailed
+	}
+	return b.inner.PutIfAbsent(ctx, key, data, contentType)
+}
+func (b *condConflictNonVRBackend) PutIfMatch(ctx context.Context, key string, data []byte, contentType, expectedETag string) (string, error) {
+	return b.inner.PutIfMatch(ctx, key, data, contentType, expectedETag)
+}
+func (b *condConflictNonVRBackend) Get(ctx context.Context, key string) ([]byte, error) {
+	return b.inner.Get(ctx, key)
+}
+func (b *condConflictNonVRBackend) GetRange(ctx context.Context, key string, offset, length int64) ([]byte, error) {
+	return b.inner.GetRange(ctx, key, offset, length)
+}
+func (b *condConflictNonVRBackend) Stat(ctx context.Context, key string) (objstore.ObjectMeta, error) {
+	meta, err := b.inner.Stat(ctx, key)
+	meta.ETag = ""
+	return meta, err
+}
+
+type panickingReader struct{}
+
+func (panickingReader) Read([]byte) (int, error) { panic("boom reader") }
+
+func TestStageIncrementalSnapshot_NonInventoryConflictOnNonVRFailoverPrimary(t *testing.T) {
+	// PRRT_kwDOWSOVKs7Jxi2_: non-inventory conflict verification over a
+	// *FailoverBackend whose primary lacks VerifiedRangeBackend must not
+	// demand a strong ETag from the verifying read.
+	segData := []byte("non-inv-conflict-non-vr-segment")
+	segSHA := testSHA256(segData)
+	idxData := []byte("idx-non-inv-conflict")
+	localDir := t.TempDir()
+	vlogDir := filepath.Join(localDir, "value_vlog")
+	if err := os.MkdirAll(vlogDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(localDir, "index.db"), idxData, 0o644); err != nil {
+		t.Fatalf("WriteFile index.db: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(vlogDir, "value-l255-000001.log"), segData, 0o644); err != nil {
+		t.Fatalf("WriteFile seg: %v", err)
+	}
+	mem := objstore.NewMemoryBackend()
+	segKey := "pfx/objects/" + segSHA[:2] + "/" + segSHA + "/value-l255-000001.log"
+	if err := mem.Put(context.Background(), segKey, segData, ""); err != nil {
+		t.Fatalf("seed seg: %v", err)
+	}
+	primary := &condConflictNonVRBackend{inner: mem}
+	fb, err := objstore.NewFailoverBackend(primary, objstore.NewMemoryBackend(), objstore.FailoverOptions{})
+	if err != nil {
+		t.Fatalf("NewFailoverBackend: %v", err)
+	}
+	m, err := objstore.StageIncrementalSnapshot(context.Background(), nil, localDir, fb, "pfx", nil, objstore.PublishOptions{
+		SnapshotID:  "snap-non-inv-conflict-non-vr-fb",
+		Concurrency: 1,
+	})
+	if err != nil {
+		t.Fatalf("StageIncrementalSnapshot: %v", err)
+	}
+	if len(m.RemoteSegments) != 1 || m.RemoteSegments[0].SHA256 != segSHA {
+		t.Fatalf("unexpected RemoteSegments: %+v", m.RemoteSegments)
+	}
+}
+
+func TestFSBackend_PutReaderPanicCleansUpTempFile(t *testing.T) {
+	root := t.TempDir()
+	b, err := objstore.NewFSBackend(root)
+	if err != nil {
+		t.Fatalf("NewFSBackend: %v", err)
+	}
+	var recovered any
+	func() {
+		defer func() { recovered = recover() }()
+		_, _ = b.PutReader(context.Background(), "panic-obj", panickingReader{}, 16, "")
+	}()
+	if recovered == nil {
+		t.Fatalf("expected panic from panickingReader")
+	}
+	entries, err := os.ReadDir(root)
+	if err != nil {
+		t.Fatalf("ReadDir: %v", err)
+	}
+	for _, entry := range entries {
+		if strings.HasPrefix(entry.Name(), ".objstore-") {
+			t.Fatalf("leaked temp file after panic: %s", entry.Name())
+		}
+	}
+}

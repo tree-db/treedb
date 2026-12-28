@@ -47,7 +47,7 @@ const (
 // cowDeltaEntryBacking owns a pooled private []cowDeltaEntry slab shared across
 // immutable cowDeltaChunk / cowBulkRun snapshots via deterministic refcounting.
 // Each concrete slab embeds cowDeltaEntryBacking inline with its fixed array so
-// a sync.Pool miss is 1 single heap allocation.
+// a freelist miss is 1 single heap allocation.
 type cowDeltaEntryBacking struct {
 	refs     atomic.Int32
 	classIdx int8
@@ -112,7 +112,97 @@ type cowDeltaEntrySlab131072 struct {
 	entries [131072]cowDeltaEntry
 }
 
-var cowDeltaEntryPools [cowDeltaEntryPoolNumClasses]sync.Pool
+const (
+	cowDeltaEntryFreelistGlobalMaxBytes   int64 = 32 << 20
+	cowDeltaEntryFreelistPerClassMaxBytes int64 = 12 << 20
+)
+
+type cowDeltaEntryClassPool struct {
+	mu    sync.Mutex
+	stack []*cowDeltaEntryBacking
+	bytes int64
+}
+
+type cowDeltaEntryFreelist struct {
+	classes [cowDeltaEntryPoolNumClasses]cowDeltaEntryClassPool
+}
+
+var (
+	cowDeltaEntryPools         cowDeltaEntryFreelist
+	cowDeltaEntryFreelistBytes atomic.Int64
+)
+
+func reserveCowDeltaEntryFreelistBytes(charge int64) bool {
+	for {
+		cur := cowDeltaEntryFreelistBytes.Load()
+		if cur+charge > cowDeltaEntryFreelistGlobalMaxBytes {
+			return false
+		}
+		if cowDeltaEntryFreelistBytes.CompareAndSwap(cur, cur+charge) {
+			return true
+		}
+	}
+}
+
+func (f *cowDeltaEntryFreelist) get(cls int) *cowDeltaEntryBacking {
+	if cls < 0 || cls >= cowDeltaEntryPoolNumClasses {
+		return nil
+	}
+	p := &f.classes[cls]
+	p.mu.Lock()
+	n := len(p.stack)
+	if n == 0 {
+		p.mu.Unlock()
+		return nil
+	}
+	b := p.stack[n-1]
+	p.stack[n-1] = nil
+	p.stack = p.stack[:n-1]
+	charge := int64(cowDeltaEntrySlabCharges[cls])
+	p.bytes -= charge
+	cowDeltaEntryFreelistBytes.Add(-charge)
+	p.mu.Unlock()
+	return b
+}
+
+func (f *cowDeltaEntryFreelist) put(cls int, b *cowDeltaEntryBacking) bool {
+	if b == nil {
+		return false
+	}
+	clear(b.buf)
+	if cls < 0 || cls >= cowDeltaEntryPoolNumClasses {
+		return false
+	}
+	charge := int64(cowDeltaEntrySlabCharges[cls])
+	p := &f.classes[cls]
+	p.mu.Lock()
+	if p.bytes+charge > cowDeltaEntryFreelistPerClassMaxBytes {
+		p.mu.Unlock()
+		return false
+	}
+	if !reserveCowDeltaEntryFreelistBytes(charge) {
+		p.mu.Unlock()
+		return false
+	}
+	p.stack = append(p.stack, b)
+	p.bytes += charge
+	p.mu.Unlock()
+	return true
+}
+
+func drainCowDeltaEntryFreelist() {
+	for cls := 0; cls < cowDeltaEntryPoolNumClasses; cls++ {
+		p := &cowDeltaEntryPools.classes[cls]
+		p.mu.Lock()
+		if p.bytes != 0 {
+			cowDeltaEntryFreelistBytes.Add(-p.bytes)
+			p.bytes = 0
+		}
+		clear(p.stack)
+		p.stack = nil
+		p.mu.Unlock()
+	}
+}
 
 func cowDeltaEntryPoolClass(minCap int) int {
 	if minCap <= 0 || minCap > cowDeltaEntryPoolMaxCap {
@@ -255,10 +345,8 @@ func acquireCowDeltaEntryBacking(minCap int) *cowDeltaEntryBacking {
 	if cls < 0 {
 		return nil
 	}
-	var b *cowDeltaEntryBacking
-	if v := cowDeltaEntryPools[cls].Get(); v != nil {
-		b = cowDeltaEntryBackingFromOwner(cls, v)
-	} else {
+	b := cowDeltaEntryPools.get(cls)
+	if b == nil {
 		b = allocCowDeltaEntrySlab(cls)
 	}
 	b.refs.Store(1)
@@ -285,8 +373,7 @@ func (b *cowDeltaEntryBacking) release() {
 	if n != 0 {
 		return
 	}
-	clear(b.buf)
-	cowDeltaEntryPools[b.classIdx].Put(b.owner)
+	cowDeltaEntryPools.put(int(b.classIdx), b)
 }
 
 type cowDeltaChunk struct {

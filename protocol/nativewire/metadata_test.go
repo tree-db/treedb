@@ -1832,6 +1832,77 @@ func TestClientCreateCollectionRequiresDocumentConstraintsCapability(t *testing.
 	}
 }
 
+func TestRejectedSecondHelloPreservesDocumentConstraintsCapability(t *testing.T) {
+	dc := &collections.DocumentConstraints{
+		Columns: []collections.DocumentColumnConstraint{
+			{Name: "id", Type: collections.RowColInt64, NotNull: true, PrimaryKey: true},
+		},
+		OrderedPrimaryKeyIDs: true,
+	}
+	_, server, mgr, _ := serveCollectionPipeWithServer(t)
+	if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+		Name: "hello_preserve_dc",
+		Options: collections.CollectionOptions{
+			Engine:              collections.EngineDocument,
+			DocumentFormat:      collections.DocumentFormatJSON,
+			DocumentConstraints: dc,
+		},
+	}); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+
+	validHello, err := iwire.AppendSection(nil, iwire.Section{
+		ID:    iwire.SectionCapabilitySet,
+		Bytes: appendStringMap(nil, map[string]string{documentConstraintsCapabilityKey: documentConstraintsCapabilityVersion}),
+	})
+	if err != nil {
+		t.Fatalf("AppendSection(validHello): %v", err)
+	}
+	state := &connState{}
+	if err := server.validateHelloBody(validHello, state); err != nil {
+		t.Fatalf("validateHelloBody(validHello): %v", err)
+	}
+	if !state.documentConstraints {
+		t.Fatal("expected state.documentConstraints=true after valid Hello")
+	}
+
+	// Rejected second Hello omitting document_constraints_versions with invalid compression codec 255.
+	badHello, err := iwire.AppendSection(nil, iwire.Section{
+		ID:    iwire.SectionCompression,
+		Bytes: []byte{255},
+	})
+	if err != nil {
+		t.Fatalf("AppendSection(badHello): %v", err)
+	}
+	if err := server.validateHelloBody(badHello, state); err == nil {
+		t.Fatal("validateHelloBody(badHello) succeeded, want error")
+	}
+	if !state.documentConstraints {
+		t.Fatal("rejected second Hello cleared state.documentConstraints")
+	}
+
+	// ListCollections must still return v8 with DocumentConstraints intact.
+	listResp, err := server.handleListCollectionsForState(state)
+	if err != nil {
+		t.Fatalf("handleListCollectionsForState: %v", err)
+	}
+	listVec, err := iwire.DecodeByteVector(listResp[0].Bytes, server.limits)
+	if err != nil || listVec.Len() != 1 {
+		t.Fatalf("DecodeByteVector: len=%d err=%v", listVec.Len(), err)
+	}
+	item, _ := listVec.Item(0)
+	if !bytes.Contains(item, []byte(`"version":8`)) {
+		t.Fatalf("expected v8 metadata payload after rejected Hello, got %q", item)
+	}
+	decoded, err := decodeCollectionMeta(item)
+	if err != nil {
+		t.Fatalf("decodeCollectionMeta: %v", err)
+	}
+	if !reflect.DeepEqual(decoded.Options.DocumentConstraints, dc) {
+		t.Fatalf("decoded DocumentConstraints = %+v, want %+v", decoded.Options.DocumentConstraints, dc)
+	}
+}
+
 func TestMetadataCommandsPreserveAllMetricsAndHalfPrecisionQuantizedCodecs(t *testing.T) {
 	client, _, _ := serveCollectionPipe(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)

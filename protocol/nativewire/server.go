@@ -1224,47 +1224,46 @@ func (s *Server) writeHelloOK(w io.Writer, header iwire.Header, state *connState
 }
 
 func (s *Server) validateHelloBody(body []byte, state *connState) error {
-	if state != nil {
-		state.compression = CompressionNone
-		state.documentConstraints = false
-	}
-	if len(body) == 0 {
-		return nil
-	}
-	sections, err := iwire.DecodeSections(body, s.limits)
-	if err != nil {
-		return err
-	}
-	for _, section := range sections {
-		switch section.ID {
-		case iwire.SectionCapabilitySet:
-			caps, err := decodeStringMap(section.Bytes)
-			if err != nil {
-				return protocolError(iwire.ErrMalformedFrame, "invalid hello capability set: %v", err)
-			}
-			if state != nil && supportsCapabilityVersion(caps[documentConstraintsCapabilityKey], documentConstraintsCapabilityVersion) {
-				state.documentConstraints = true
-			}
-			continue
-		case iwire.SectionTraceContext:
-			continue
-		case iwire.SectionCompression:
-			if len(section.Bytes) != 1 {
-				return protocolError(iwire.ErrMalformedFrame, "invalid hello compression section length %d", len(section.Bytes))
-			}
-			codec := CompressionCodec(section.Bytes[0])
-			if !validCompressionCodec(codec) {
-				return protocolError(iwire.ErrUnsupportedFeature, "unsupported hello compression codec %d", codec)
-			}
-			if state != nil {
-				state.compression = codec
-			}
-			continue
-		default:
-			if section.Critical() {
-				return protocolError(iwire.ErrUnsupportedFeature, "unknown critical hello section %d", section.ID)
+	compression := CompressionNone
+	documentConstraints := false
+	if len(body) > 0 {
+		sections, err := iwire.DecodeSections(body, s.limits)
+		if err != nil {
+			return err
+		}
+		for _, section := range sections {
+			switch section.ID {
+			case iwire.SectionCapabilitySet:
+				caps, err := decodeStringMap(section.Bytes)
+				if err != nil {
+					return protocolError(iwire.ErrMalformedFrame, "invalid hello capability set: %v", err)
+				}
+				if supportsCapabilityVersion(caps[documentConstraintsCapabilityKey], documentConstraintsCapabilityVersion) {
+					documentConstraints = true
+				}
+				continue
+			case iwire.SectionTraceContext:
+				continue
+			case iwire.SectionCompression:
+				if len(section.Bytes) != 1 {
+					return protocolError(iwire.ErrMalformedFrame, "invalid hello compression section length %d", len(section.Bytes))
+				}
+				codec := CompressionCodec(section.Bytes[0])
+				if !validCompressionCodec(codec) {
+					return protocolError(iwire.ErrUnsupportedFeature, "unsupported hello compression codec %d", codec)
+				}
+				compression = codec
+				continue
+			default:
+				if section.Critical() {
+					return protocolError(iwire.ErrUnsupportedFeature, "unknown critical hello section %d", section.ID)
+				}
 			}
 		}
+	}
+	if state != nil {
+		state.compression = compression
+		state.documentConstraints = documentConstraints
 	}
 	return nil
 }

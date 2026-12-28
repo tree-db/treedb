@@ -3894,11 +3894,109 @@ var insertSingleRowLeasePool = sync.Pool{
 	},
 }
 
+const insertMultiRowSlicePoolMaxCap = 8192
+
+var insertIDsSlicePool = sync.Pool{
+	New: func() any {
+		s := make([][]byte, 0, 64)
+		return &s
+	},
+}
+
+var insertRowValuesSlicePool = sync.Pool{
+	New: func() any {
+		s := make([][]collections.RowValue, 0, 64)
+		return &s
+	},
+}
+
+func acquireInsertIDsSlice(n int) (*[][]byte, [][]byte) {
+	if n <= 0 || n > insertMultiRowSlicePoolMaxCap {
+		return nil, make([][]byte, n)
+	}
+	sp := insertIDsSlicePool.Get().(*[][]byte)
+	s := *sp
+	if cap(s) < n {
+		allocCap := 64
+		for allocCap < n {
+			allocCap <<= 1
+		}
+		if allocCap > insertMultiRowSlicePoolMaxCap {
+			allocCap = insertMultiRowSlicePoolMaxCap
+		}
+		s = make([][]byte, n, allocCap)
+		*sp = s[:0]
+	} else {
+		s = s[:n]
+	}
+	return sp, s
+}
+
+func releaseInsertIDsSlice(sp *[][]byte) {
+	if sp == nil {
+		return
+	}
+	s := *sp
+	c := cap(s)
+	if c == 0 || c > insertMultiRowSlicePoolMaxCap {
+		if c > 0 {
+			clear(s[:c])
+		}
+		*sp = nil
+		return
+	}
+	clear(s[:c])
+	*sp = s[:0]
+	insertIDsSlicePool.Put(sp)
+}
+
+func acquireInsertRowValuesSlice(n int) (*[][]collections.RowValue, [][]collections.RowValue) {
+	if n <= 0 || n > insertMultiRowSlicePoolMaxCap {
+		return nil, make([][]collections.RowValue, n)
+	}
+	sp := insertRowValuesSlicePool.Get().(*[][]collections.RowValue)
+	s := *sp
+	if cap(s) < n {
+		allocCap := 64
+		for allocCap < n {
+			allocCap <<= 1
+		}
+		if allocCap > insertMultiRowSlicePoolMaxCap {
+			allocCap = insertMultiRowSlicePoolMaxCap
+		}
+		s = make([][]collections.RowValue, n, allocCap)
+		*sp = s[:0]
+	} else {
+		s = s[:n]
+	}
+	return sp, s
+}
+
+func releaseInsertRowValuesSlice(sp *[][]collections.RowValue) {
+	if sp == nil {
+		return
+	}
+	s := *sp
+	c := cap(s)
+	if c == 0 || c > insertMultiRowSlicePoolMaxCap {
+		if c > 0 {
+			clear(s[:c])
+		}
+		*sp = nil
+		return
+	}
+	clear(s[:c])
+	*sp = s[:0]
+	insertRowValuesSlicePool.Put(sp)
+}
+
 type insertRowValuesLease struct {
-	single *insertSingleRowLease
-	inline [8]*pooledRowValuesSlab
-	n      int
-	extra  []*pooledRowValuesSlab
+	single         *insertSingleRowLease
+	idsPoolPtr     *[][]byte
+	rowValsPoolPtr *[][]collections.RowValue
+	inline         [8]*pooledRowValuesSlab
+	n              int
+	extra          []*pooledRowValuesSlab
 }
 
 func (l *insertRowValuesLease) add(h *pooledRowValuesSlab) {
@@ -3927,6 +4025,14 @@ func (l *insertRowValuesLease) release() {
 			s.usedCells = 0
 		}
 		insertSingleRowLeasePool.Put(s)
+	}
+	if sp := l.idsPoolPtr; sp != nil {
+		l.idsPoolPtr = nil
+		releaseInsertIDsSlice(sp)
+	}
+	if sp := l.rowValsPoolPtr; sp != nil {
+		l.rowValsPoolPtr = nil
+		releaseInsertRowValuesSlice(sp)
 	}
 	for i := 0; i < l.n; i++ {
 		putPooledRowValuesSlab(l.inline[i])
@@ -4127,6 +4233,9 @@ func prepareInsertRowSchemaCore(
 		lease.single = single
 		ids = single.ids[:]
 		rowValues = single.rowValues[:]
+	} else if usePool && numRows > 1 && numRows <= insertMultiRowSlicePoolMaxCap {
+		lease.idsPoolPtr, ids = acquireInsertIDsSlice(numRows)
+		lease.rowValsPoolPtr, rowValues = acquireInsertRowValuesSlice(numRows)
 	} else {
 		ids = make([][]byte, numRows)
 		rowValues = make([][]collections.RowValue, numRows)

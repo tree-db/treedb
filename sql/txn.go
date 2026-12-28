@@ -7539,6 +7539,7 @@ func releasePooledStmtRowLockTracker(p *pooledStmtRowLockTracker) {
 	if !p.commitLocks {
 		p.tracker.restoreAll()
 	}
+	p.tracker.release()
 	var keepKeyBuf []byte
 	if cap(p.keyBuf) > pooledStmtRowLockKeyInlineCap && cap(p.keyBuf) <= pooledStmtRowLockKeyMaxCap {
 		keepKeyBuf = p.keyBuf[:0]
@@ -9918,18 +9919,37 @@ func executeSelectInTxCoreWithMeta(
 					for i := range staged {
 						ids[i] = staged[i].row.ID
 					}
-					var stackEntries [32]collections.RowLockBatchEntry
-					entries, anyRefreshed, err := tx.LockKeysForReadCommittedRefreshBatch(
+					var (
+						stackEntries [32]collections.RowLockBatchEntry
+						entriesDst   []collections.RowLockBatchEntry
+						entriesPtr   *[]collections.RowLockBatchEntry
+					)
+					if len(staged) <= len(stackEntries) {
+						entriesDst = stackEntries[:0]
+					} else {
+						entriesPtr, entriesDst = acquireRowLockBatchEntries(len(staged))
+					}
+					var entries []collections.RowLockBatchEntry
+					if entriesPtr != nil {
+						defer func() {
+							releaseRowLockBatchEntries(entriesPtr, entries)
+						}()
+					}
+					var (
+						anyRefreshed bool
+						lockErr      error
+					)
+					entries, anyRefreshed, lockErr = tx.LockKeysForReadCommittedRefreshBatch(
 						ctx,
 						sel.From.Name,
 						ids,
 						lockMode,
 						lockNoWait,
 						lockSkipLocked,
-						stackEntries[:0],
+						entriesDst,
 					)
-					if err != nil {
-						return nil, nil, err
+					if lockErr != nil {
+						return nil, nil, lockErr
 					}
 					surviving := staged[:0]
 					if !anyRefreshed {

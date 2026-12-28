@@ -8038,7 +8038,12 @@ func (ec *extendedExecCtx) evalValuesListWithOptions(stmt *SelectStmt, outer *ou
 	}
 	tbl.databaseName = dbName
 	numRows := len(stmt.Values)
-	tbl.rows = make([][]query.Value, 0, numRows)
+	var rowsHandle *[][]query.Value
+	if usePool && numRows > 0 {
+		tbl.rows, rowsHandle = getPooledMemTableRows(numRows)
+	} else {
+		tbl.rows = make([][]query.Value, 0, numRows)
+	}
 	var (
 		slab       []query.Value
 		slabHandle *pooledValuesSlab
@@ -8051,6 +8056,9 @@ func (ec *extendedExecCtx) evalValuesListWithOptions(stmt *SelectStmt, outer *ou
 	defer func() {
 		if slabHandle != nil {
 			putPooledValuesSlab(slabHandle)
+		}
+		if rowsHandle != nil {
+			putPooledMemTableRows(rowsHandle)
 		}
 	}()
 	var emptyTbl *memTable
@@ -8117,5 +8125,7 @@ func (ec *extendedExecCtx) evalValuesListWithOptions(stmt *SelectStmt, outer *ou
 	}
 	tbl.pooledSlab = slabHandle
 	slabHandle = nil
+	tbl.pooledRows = rowsHandle
+	rowsHandle = nil
 	return tbl, nil
 }

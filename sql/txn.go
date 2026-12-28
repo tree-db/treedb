@@ -232,7 +232,23 @@ func validateDomainIncOpsOnTxDoc(
 	patchedJSON []byte,
 	ops []compiledUpdateOp,
 ) error {
-	if mgr == nil || schema == nil || len(ops) == 0 {
+	return validateDomainIncOpsOnTxDocWithDC(ctx, mgr, col, schema, nil, table, id, format, repl, patchedJSON, ops)
+}
+
+func validateDomainIncOpsOnTxDocWithDC(
+	ctx context.Context,
+	mgr *collections.CollectionManager,
+	col *collections.Collection,
+	schema *collections.RowSchema,
+	dc *collections.DocumentConstraints,
+	table string,
+	id []byte,
+	format collections.DocumentFormat,
+	repl []byte,
+	patchedJSON []byte,
+	ops []compiledUpdateOp,
+) error {
+	if mgr == nil || (schema == nil && dc == nil) || len(ops) == 0 {
 		return nil
 	}
 	hasInc := false
@@ -253,7 +269,17 @@ func validateDomainIncOpsOnTxDoc(
 		idx int
 		ut  *persistedUserType
 	}
-	var checks []txDomainCheck
+	var (
+		checks    []txDomainCheck
+		effSchema = schema
+	)
+	if effSchema == nil {
+		cols := make([]collections.RowColumnDef, len(dc.Columns))
+		for i, c := range dc.Columns {
+			cols[i] = c.ToRowColumnDef()
+		}
+		effSchema = &collections.RowSchema{Columns: cols}
+	}
 	for _, op := range ops {
 		if op.Kind != updateOpInc {
 			continue
@@ -262,7 +288,7 @@ func validateDomainIncOpsOnTxDoc(
 		if !ok || ut.Kind != UserTypeDomain {
 			continue
 		}
-		for ci, sc := range schema.Columns {
+		for ci, sc := range effSchema.Columns {
 			if strings.EqualFold(sc.Name, op.Path) {
 				checks = append(checks, txDomainCheck{idx: ci, ut: ut})
 				break
@@ -272,7 +298,7 @@ func validateDomainIncOpsOnTxDoc(
 	if len(checks) == 0 {
 		return nil
 	}
-	nt, err := extractSchemaTupleFromTxDoc(col, format, repl, patchedJSON, len(patchedJSON) > 0, id, schema)
+	nt, err := extractSchemaTupleFromTxDoc(col, format, repl, patchedJSON, len(patchedJSON) > 0, id, effSchema)
 	if err != nil {
 		return err
 	}
@@ -3499,7 +3525,7 @@ func (c *sqlConn) execUpdateReturningInTx(
 			return nil, err
 		}
 		if changed {
-			if err := validateDomainIncOpsOnTxDoc(ctx, c.connector.mgr, col, meta.Options.RowSchema, stmt.Table, id, format, repl, patchedJSON, rowOps); err != nil {
+			if err := validateDomainIncOpsOnTxDocWithDC(ctx, c.connector.mgr, col, meta.Options.RowSchema, meta.Options.DocumentConstraints, stmt.Table, id, format, repl, patchedJSON, rowOps); err != nil {
 				return nil, err
 			}
 		}
@@ -5492,7 +5518,7 @@ func execUpdateInTx(
 			repl = patchSlab.finish(patchDst, repl)
 		}
 		if changed {
-			if err := validateDomainIncOpsOnTxDoc(ctx, mgr, col, meta.Options.RowSchema, stmt.Table, id, format, repl, patchedJSON, rowOps); err != nil {
+			if err := validateDomainIncOpsOnTxDocWithDC(ctx, mgr, col, meta.Options.RowSchema, meta.Options.DocumentConstraints, stmt.Table, id, format, repl, patchedJSON, rowOps); err != nil {
 				return 0, err
 			}
 		}

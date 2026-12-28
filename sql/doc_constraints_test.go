@@ -942,6 +942,98 @@ func TestDocConstraintsAutoreviewRegressions(t *testing.T) {
 	}
 }
 
+func TestDocConstraintsDomainEnumUpsertAndTxInc(t *testing.T) {
+	for _, tc := range docFormatMatrix() {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			mgr, cleanup := openDocConstraintsWALManager(t, t.TempDir())
+			defer cleanup()
+			db := tdbsql.OpenDB(mgr)
+			defer func() { _ = db.Close() }()
+
+			if _, err := db.ExecContext(ctx, `CREATE DOMAIN positive AS BIGINT CHECK (VALUE > 0)`); err != nil {
+				t.Fatalf("CREATE DOMAIN positive: %v", err)
+			}
+			if _, err := db.ExecContext(ctx, `CREATE TYPE mood AS ENUM ('ok', 'bad')`); err != nil {
+				t.Fatalf("CREATE TYPE mood: %v", err)
+			}
+			createSQL := fmt.Sprintf(`CREATE TABLE dom_enum_tbl (id BIGINT PRIMARY KEY, v positive NOT NULL, m mood NOT NULL) ENGINE = document%s`, tc.withOpt)
+			if _, err := db.ExecContext(ctx, createSQL); err != nil {
+				t.Fatalf("CREATE dom_enum_tbl: %v", err)
+			}
+			if _, err := db.ExecContext(ctx, `INSERT INTO dom_enum_tbl (id, v, m) VALUES (1, 1, 'ok')`); err != nil {
+				t.Fatalf("seed dom_enum_tbl: %v", err)
+			}
+
+			// 1. ON CONFLICT DO UPDATE rejects domain CHECK violation (literal & arithmetic).
+			if _, err := db.ExecContext(ctx, `INSERT INTO dom_enum_tbl (id, v, m) VALUES (1, 1, 'ok') ON CONFLICT (id) DO UPDATE SET v = -1`); err == nil {
+				t.Fatalf("expected domain check error on ON CONFLICT DO UPDATE SET v = -1")
+			}
+			if _, err := db.ExecContext(ctx, `INSERT INTO dom_enum_tbl (id, v, m) VALUES (1, 1, 'ok') ON CONFLICT (id) DO UPDATE SET v = v - 2`); err == nil {
+				t.Fatalf("expected domain check error on ON CONFLICT DO UPDATE SET v = v - 2")
+			}
+			// 2. ON CONFLICT DO UPDATE rejects invalid enum label.
+			if _, err := db.ExecContext(ctx, `INSERT INTO dom_enum_tbl (id, v, m) VALUES (1, 1, 'ok') ON CONFLICT (id) DO UPDATE SET m = 'nope'`); err == nil {
+				t.Fatalf("expected enum error on ON CONFLICT DO UPDATE SET m = 'nope'")
+			}
+			// 3. Valid ON CONFLICT DO UPDATE succeeds.
+			if _, err := db.ExecContext(ctx, `INSERT INTO dom_enum_tbl (id, v, m) VALUES (1, 1, 'ok') ON CONFLICT (id) DO UPDATE SET v = 5, m = 'bad'`); err != nil {
+				t.Fatalf("valid ON CONFLICT DO UPDATE: %v", err)
+			}
+			var gotV int64
+			var gotM string
+			if err := db.QueryRowContext(ctx, `SELECT v, m FROM dom_enum_tbl WHERE id = 1`).Scan(&gotV, &gotM); err != nil || gotV != 5 || gotM != "bad" {
+				t.Fatalf("after valid upsert = (%d, %q) err=%v, want (5, \"bad\")", gotV, gotM, err)
+			}
+
+			// Reset v to 1 for increment checks.
+			if _, err := db.ExecContext(ctx, `UPDATE dom_enum_tbl SET v = 1 WHERE id = 1`); err != nil {
+				t.Fatalf("reset v=1: %v", err)
+			}
+			// 4. Autocommit UPDATE domain inc violation.
+			if _, err := db.ExecContext(ctx, `UPDATE dom_enum_tbl SET v = v - 2 WHERE id = 1`); err == nil {
+				t.Fatalf("expected domain check error on autocommit UPDATE v = v - 2")
+			}
+			// 5. Transactional UPDATE domain inc violation.
+			tx, err := db.BeginTx(ctx, nil)
+			if err != nil {
+				t.Fatalf("BeginTx: %v", err)
+			}
+			if _, err := tx.ExecContext(ctx, `UPDATE dom_enum_tbl SET v = v - 2 WHERE id = 1`); err == nil {
+				_ = tx.Rollback()
+				t.Fatalf("expected domain check error on tx UPDATE v = v - 2")
+			}
+			_ = tx.Rollback()
+			// 6. Transactional UPDATE ... RETURNING domain inc violation.
+			txR, err := db.BeginTx(ctx, nil)
+			if err != nil {
+				t.Fatalf("BeginTx returning: %v", err)
+			}
+			if _, err := txR.QueryContext(ctx, `UPDATE dom_enum_tbl SET v = v - 2 WHERE id = 1 RETURNING v`); err == nil {
+				_ = txR.Rollback()
+				t.Fatalf("expected domain check error on tx UPDATE RETURNING v = v - 2")
+			}
+			_ = txR.Rollback()
+
+			// 7. Valid transactional increment succeeds and persists.
+			txOK, err := db.BeginTx(ctx, nil)
+			if err != nil {
+				t.Fatalf("BeginTx valid: %v", err)
+			}
+			if _, err := txOK.ExecContext(ctx, `UPDATE dom_enum_tbl SET v = v + 4 WHERE id = 1`); err != nil {
+				_ = txOK.Rollback()
+				t.Fatalf("valid tx UPDATE v = v + 4: %v", err)
+			}
+			if err := txOK.Commit(); err != nil {
+				t.Fatalf("Commit valid tx: %v", err)
+			}
+			if err := db.QueryRowContext(ctx, `SELECT v FROM dom_enum_tbl WHERE id = 1`).Scan(&gotV); err != nil || gotV != 5 {
+				t.Fatalf("after valid tx inc v=%d err=%v, want 5", gotV, err)
+			}
+		})
+	}
+}
+
 func mustEncodeDocForFormat(t *testing.T, format collections.DocumentFormat, rawJSON string) []byte {
 	t.Helper()
 	switch format {

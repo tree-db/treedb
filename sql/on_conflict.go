@@ -1620,9 +1620,18 @@ func execInsertOnConflictInTxWithTargetInner(
 		} else {
 			ops := make([]compiledUpdateOp, 0, len(stmt.OnConflict.Assignments))
 			dc := meta.Options.DocumentConstraints
-			var docRowCols []collections.RowColumnDef
+			var (
+				docRowCols []collections.RowColumnDef
+				enumCols   map[string]*persistedUserType
+			)
 			if dc != nil {
 				docRowCols = make([]collections.RowColumnDef, len(stmt.OnConflict.Assignments))
+				var eLoadErr error
+				enumCols, eLoadErr = loadTableEnumColumnsCtx(ctx, mgr, stmt.Table)
+				if eLoadErr != nil {
+					rollbackStmt()
+					return 0, target, nil, eLoadErr
+				}
 			}
 			for aIdx, assign := range stmt.OnConflict.Assignments {
 				if strings.EqualFold(assign.Column, "_id") {
@@ -1650,12 +1659,37 @@ func execInsertOnConflictInTxWithTargetInner(
 							rollbackStmt()
 							return 0, target, nil, errDocNotNullViolation(rc.Name)
 						}
+						if ut, isEnum := enumCols[rc.Name]; isEnum {
+							rv, rErr := evalExprToRowValueWithMgr(&LiteralExpr{Val: evaluatedVals[aIdx]}, nil, *rc, mgr)
+							if rErr != nil {
+								rollbackStmt()
+								return 0, target, nil, wrapDocNotNullErr(rErr, rc.Name)
+							}
+							if rc.Type == collections.RowColJSON && rc.ArrayElementType == "" && !rc.Nullable && !rv.IsNull && bytes.Equal(bytes.TrimSpace(rv.Bytes), []byte("null")) {
+								rollbackStmt()
+								return 0, target, nil, errDocNotNullViolation(rc.Name)
+							}
+							if ut.Kind == UserTypeDomain {
+								rv, rErr = coerceRowValueForDomainContext(ctx, ut, *rc, rv)
+							} else {
+								rErr = validateRowValueForEnumContext(ctx, ut, rv)
+							}
+							if rErr != nil {
+								rollbackStmt()
+								return 0, target, nil, wrapDocNotNullErr(rErr, rc.Name)
+							}
+							op.Val = defaultRowValueToUpdateQueryValue(*rc, rv)
+							if op.Val.IsNullOrMissing() && !rc.Nullable {
+								rollbackStmt()
+								return 0, target, nil, errDocNotNullViolation(rc.Name)
+							}
+						}
 						if err := checkDocUpdateOpIntBounds(op); err != nil {
 							rollbackStmt()
 							return 0, target, nil, err
 						}
 						if rc.PrimaryKey {
-							rv, rErr := evalExprToRowValueWithMgr(&LiteralExpr{Val: evaluatedVals[aIdx]}, nil, *rc, mgr)
+							rv, rErr := evalExprToRowValueWithMgr(&LiteralExpr{Val: op.Val}, nil, *rc, mgr)
 							if rErr != nil {
 								rollbackStmt()
 								return 0, target, nil, wrapDocNotNullErr(rErr, rc.Name)

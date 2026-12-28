@@ -1622,16 +1622,12 @@ func radixHashInt64(k int64, isNull bool, seed uint64) uint64 {
 }
 
 // radixHashInt64Pair0 computes an order-sensitive full-avalanche 64-bit hash
-// for a non-null (k0, k1) pair. Kept compact so the Go compiler inlines it into
-// hot Phase-1 scatter loops.
+// for a non-null (k0, k1) pair using a two-multiply 128-bit wyhash-style mix.
+// Kept compact so the Go compiler inlines it into hot Phase-1 scatter loops.
 func radixHashInt64Pair0(k0, k1 int64) uint64 {
-	hi, lo := bits.Mul64(uint64(k0)^0x9e3779b97f4a7c15, uint64(k1)^0xbf58476d1ce4e5b9)
-	x := hi ^ lo ^ uint64(k0) ^ (uint64(k1) * 0x9e3779b97f4a7c15)
-	x ^= x >> 30
-	x *= 0xbf58476d1ce4e5b9
-	x ^= x >> 27
-	x *= 0x94d049bb133111eb
-	return x ^ (x >> 31)
+	hi1, lo1 := bits.Mul64(uint64(k0)^0x9e3779b97f4a7c15, uint64(k1)^0xbf58476d1ce4e5b9)
+	hi2, lo2 := bits.Mul64(hi1^lo1^uint64(k0)^bits.RotateLeft64(uint64(k1), 17), 0x94d049bb133111eb)
+	return hi2 ^ lo2
 }
 
 func radixHashInt64Pair(k0, k1 int64, keyNullMask uint8, seed uint64) uint64 {
@@ -4445,6 +4441,7 @@ type radixEntryI64Pair struct {
 type radixEntryStr struct {
 	off       uint64
 	length    uint32
+	h3        uint16 // extra 16-bit hash fingerprint (bits 24..39 of h) in former padding bytes; sizeof stays 16
 	isNull    uint8
 	isDictRef uint8
 }
@@ -4509,6 +4506,14 @@ func radixH2(h uint64) uint8 {
 	// (up to top 10 bits for <= 1024 partitions) and the low bucket-index bits
 	// (up to bottom 32 bits), preserving all 8 bits of H2 entropy per partition.
 	return uint8(h >> 40)
+}
+
+func radixH3(h uint64) uint16 {
+	// Bits 24..39 provide an additional 16-bit fingerprint stored in
+	// radixEntryStr's existing 2-byte tail padding (0 extra bytes), rejecting
+	// 99.998% of 8-bit H2 false positives before resolving dictRefs or calling
+	// bytes.Equal.
+	return uint16(h >> 24)
 }
 
 type radixPartTable struct {
@@ -5642,6 +5647,7 @@ func (t *radixPartTable) findOrInsertStrExWithHash(s []byte, isNull uint8, h uin
 	meta := t.slotMeta
 	slots := t.slots
 	mask := uint64(len(meta) - 1)
+	wantH3 := radixH3(h)
 	slot := h & mask
 	for {
 		m := meta[slot]
@@ -5651,7 +5657,7 @@ func (t *radixPartTable) findOrInsertStrExWithHash(s []byte, isNull uint8, h uin
 		if m == wantMeta {
 			idx := slots[slot]
 			e := &t.entStr[idx]
-			if e.isNull == isNull {
+			if e.h3 == wantH3 && e.isNull == isNull {
 				if isNull != 0 {
 					return int(idx), false, nil
 				}
@@ -5705,7 +5711,7 @@ func (t *radixPartTable) findOrInsertStrExWithHash(s []byte, isNull uint8, h uin
 			t.strArena = append(t.strArena, s...)
 		}
 	}
-	t.entStr = append(t.entStr, radixEntryStr{off: off, length: length, isNull: isNull})
+	t.entStr = append(t.entStr, radixEntryStr{off: off, length: length, h3: wantH3, isNull: isNull})
 	t.appendNewAggSlotsNoClear()
 	meta[slot] = wantMeta
 	slots[slot] = uint32(idx)
@@ -7763,6 +7769,7 @@ func (t *radixPartTable) consumeChunkString(ctx context.Context, chunk []byte) e
 				pos += 24
 
 				wantMeta := curGenHi | uint16(radixH2(hdr))
+				wantH3 := radixH3(hdr)
 				slot := hdr & mask
 				found := -1
 				var resolved []byte
@@ -7775,7 +7782,7 @@ func (t *radixPartTable) consumeChunkString(ctx context.Context, chunk []byte) e
 					if m == wantMeta {
 						idx := slots[slot]
 						e := &entStr[idx]
-						if e.isNull == 0 {
+						if e.h3 == wantH3 && e.isNull == 0 {
 							if e.isDictRef != 0 && e.off == refCode {
 								found = int(idx)
 								break
@@ -7831,9 +7838,9 @@ func (t *radixPartTable) consumeChunkString(ctx context.Context, chunk []byte) e
 				count++
 				if idx < cap(entStr) {
 					entStr = entStr[:idx+1]
-					entStr[idx] = radixEntryStr{off: refCode, isDictRef: 1}
+					entStr[idx] = radixEntryStr{off: refCode, h3: wantH3, isDictRef: 1}
 				} else {
-					entStr = append(entStr, radixEntryStr{off: refCode, isDictRef: 1})
+					entStr = append(entStr, radixEntryStr{off: refCode, h3: wantH3, isDictRef: 1})
 				}
 				if idx < cap(counts) {
 					counts = counts[:idx+1]
@@ -7863,6 +7870,7 @@ func (t *radixPartTable) consumeChunkString(ctx context.Context, chunk []byte) e
 			s := chunk[sStart:sEnd]
 
 			wantMeta := curGenHi | uint16(radixH2(hdr))
+			wantH3 := radixH3(hdr)
 			slot := hdr & mask
 			found := -1
 			for {
@@ -7873,7 +7881,7 @@ func (t *radixPartTable) consumeChunkString(ctx context.Context, chunk []byte) e
 				if m == wantMeta {
 					idx := slots[slot]
 					e := &entStr[idx]
-					if e.isNull == isNull {
+					if e.h3 == wantH3 && e.isNull == isNull {
 						if isNull != 0 {
 							found = int(idx)
 							break
@@ -7950,9 +7958,9 @@ func (t *radixPartTable) consumeChunkString(ctx context.Context, chunk []byte) e
 			}
 			if idx < cap(entStr) {
 				entStr = entStr[:idx+1]
-				entStr[idx] = radixEntryStr{off: off, length: length, isNull: isNull}
+				entStr[idx] = radixEntryStr{off: off, length: length, h3: wantH3, isNull: isNull}
 			} else {
-				entStr = append(entStr, radixEntryStr{off: off, length: length, isNull: isNull})
+				entStr = append(entStr, radixEntryStr{off: off, length: length, h3: wantH3, isNull: isNull})
 			}
 			if idx < cap(counts) {
 				counts = counts[:idx+1]

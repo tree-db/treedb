@@ -1,0 +1,462 @@
+package sql
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"math"
+	"strings"
+
+	"treedb.dev/collections"
+)
+
+func errDocNotNullViolation(colName string) error {
+	return &SQLStateError{
+		Code:    "23502",
+		Message: fmt.Sprintf("treedb/sql: column %q is NOT NULL", colName),
+	}
+}
+
+func wrapDocNotNullErr(err error, colName string) error {
+	var sqlErr *SQLStateError
+	if err == nil || errors.As(err, &sqlErr) || !strings.Contains(err.Error(), "is NOT NULL") {
+		return err
+	}
+	return errDocNotNullViolation(colName)
+}
+
+func docConstraintsColumnIndexByName(dc *collections.DocumentConstraints, name string) int {
+	if dc == nil {
+		return -1
+	}
+	for i := range dc.Columns {
+		if dc.Columns[i].Name == name {
+			return i
+		}
+	}
+	return -1
+}
+
+func docConstraintsColumnByName(dc *collections.DocumentConstraints, name string) (collections.DocumentColumnConstraint, int, bool) {
+	if idx := docConstraintsColumnIndexByName(dc, name); idx >= 0 {
+		return dc.Columns[idx], idx, true
+	}
+	return collections.DocumentColumnConstraint{}, -1, false
+}
+
+func docConstraintsPKCol(dc *collections.DocumentConstraints) (collections.DocumentColumnConstraint, int, bool) {
+	if dc == nil {
+		return collections.DocumentColumnConstraint{}, -1, false
+	}
+	for i, c := range dc.Columns {
+		if c.PrimaryKey {
+			return c, i, true
+		}
+	}
+	return collections.DocumentColumnConstraint{}, -1, false
+}
+
+func equalDocumentConstraints(a, b *collections.DocumentConstraints) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	if a.OrderedPrimaryKeyIDs != b.OrderedPrimaryKeyIDs || len(a.Columns) != len(b.Columns) {
+		return false
+	}
+	for i := range a.Columns {
+		if a.Columns[i] != b.Columns[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func cloneDocumentConstraints(dc *collections.DocumentConstraints) *collections.DocumentConstraints {
+	if dc == nil {
+		return nil
+	}
+	cols := make([]collections.DocumentColumnConstraint, len(dc.Columns))
+	copy(cols, dc.Columns)
+	return &collections.DocumentConstraints{Columns: cols, OrderedPrimaryKeyIDs: dc.OrderedPrimaryKeyIDs}
+}
+
+func docConstraintsRejectRawDoc(meta collections.CollectionMeta, stmt *InsertStmt, docColIdx int) error {
+	if meta.Options.DocumentConstraints == nil || docColIdx < 0 {
+		return nil
+	}
+	return fmt.Errorf("%w: raw %q document insert is not supported on document-constrained table %q; insert declared columns instead", ErrUnsupportedSQL, stmt.Columns[docColIdx], stmt.Table)
+}
+
+func docConstraintsAssignmentsTouchPK(dc *collections.DocumentConstraints, assignments []Assignment) bool {
+	if dc == nil {
+		return false
+	}
+	for _, a := range assignments {
+		if a.Column == "_id" {
+			continue
+		}
+		top := a.Column
+		if dot := strings.IndexByte(a.Column, '.'); dot >= 0 {
+			top = a.Column[:dot]
+		}
+		if col, _, ok := docConstraintsColumnByName(dc, top); ok && col.PrimaryKey {
+			return true
+		}
+	}
+	return false
+}
+
+func docConstraintsRejectPKUpdate(dc *collections.DocumentConstraints, table string, assignments []Assignment) error {
+	if dc == nil || !docConstraintsAssignmentsTouchPK(dc, assignments) {
+		return nil
+	}
+	pkCol, _, ok := docConstraintsPKCol(dc)
+	if !ok {
+		return nil
+	}
+	return fmt.Errorf("%w: updating PRIMARY KEY column %q on ENGINE = document table %q is not supported", ErrUnsupportedSQL, pkCol.Name, table)
+}
+
+func docConstraintRowColDef(dc *collections.DocumentConstraints, colName string) (*collections.RowColumnDef, error) {
+	if dc == nil {
+		return nil, nil
+	}
+	if dot := strings.IndexByte(colName, '.'); dot >= 0 {
+		top := colName[:dot]
+		c, _, ok := docConstraintsColumnByName(dc, top)
+		if !ok {
+			return nil, nil
+		}
+		if c.PrimaryKey {
+			return nil, fmt.Errorf("%w: updating PRIMARY KEY column %q is not supported", ErrUnsupportedSQL, top)
+		}
+		if c.Type != collections.RowColJSON {
+			return nil, fmt.Errorf("treedb/sql: nested path %q only allowed on json columns", colName)
+		}
+		return nil, nil
+	}
+	c, _, ok := docConstraintsColumnByName(dc, colName)
+	if !ok {
+		return nil, nil
+	}
+	rc := c.ToRowColumnDef()
+	return &rc, nil
+}
+
+func rowValueToDocGoValue(col collections.RowColumnDef, rv collections.RowValue, format collections.DocumentFormat) (any, error) {
+	if rv.IsNull {
+		return nil, nil
+	}
+	switch col.Type {
+	case collections.RowColInt64:
+		return rv.Int64, nil
+	case collections.RowColUint64:
+		return rv.Uint64, nil
+	case collections.RowColFloat64:
+		return rv.Float64, nil
+	case collections.RowColBool:
+		return rv.Bool, nil
+	case collections.RowColString:
+		return rv.String, nil
+	case collections.RowColBytes:
+		return append([]byte{}, rv.Bytes...), nil
+	case collections.RowColJSON:
+		raw := rv.Bytes
+		if len(raw) == 0 {
+			raw = []byte(rv.String)
+		}
+		dec := json.NewDecoder(bytes.NewReader(raw))
+		dec.UseNumber()
+		var parsed any
+		if err := dec.Decode(&parsed); err != nil {
+			return nil, fmt.Errorf("treedb/sql: invalid JSON for column %q: %w", col.Name, err)
+		}
+		if format == collections.DocumentFormatBSON {
+			return convertJSONNumbersForBSON(parsed)
+		}
+		return parsed, nil
+	case collections.RowColFloat32Vector:
+		return append([]float32{}, rv.Float32Vector...), nil
+	default:
+		return queryValueToGo(rowValueToQueryValue(col, rv)), nil
+	}
+}
+
+func prepareInsertDocsWithMeta(
+	ctx context.Context, mgr *collections.CollectionManager, col *collections.Collection,
+	meta collections.CollectionMeta, stmt *InsertStmt, params []ParamValue,
+	format collections.DocumentFormat, idColIdx, docColIdx int,
+) ([][]byte, [][]byte, error) {
+	if meta.Options.DocumentConstraints != nil {
+		return prepareInsertDocsWithConstraints(ctx, mgr, col, meta.Options.DocumentConstraints, stmt, params, format, idColIdx)
+	}
+	return prepareInsertDocsWithMgr(ctx, mgr, stmt, params, format, idColIdx, docColIdx)
+}
+
+func prepareInsertDocsWithConstraints(
+	ctx context.Context, mgr *collections.CollectionManager, col *collections.Collection,
+	dc *collections.DocumentConstraints, stmt *InsertStmt, params []ParamValue,
+	format collections.DocumentFormat, idColIdx int,
+) ([][]byte, [][]byte, error) {
+	enumCols, err := loadTableEnumColumnsCtx(ctx, mgr, stmt.Table)
+	if err != nil {
+		return nil, nil, err
+	}
+	numCols := len(dc.Columns)
+	colDefs := make([]collections.RowColumnDef, numCols)
+	for i, c := range dc.Columns {
+		colDefs[i] = c.ToRowColumnDef()
+	}
+	pkDef, pkIdx, hasPK := docConstraintsPKCol(dc)
+	pkIsID := hasPK && pkDef.Name == "_id"
+
+	insertToDC := make([]int, len(stmt.Columns))
+	provided := make([]bool, numCols)
+	for ci, colName := range stmt.Columns {
+		di := docConstraintsColumnIndexByName(dc, colName)
+		insertToDC[ci] = di
+		if di >= 0 {
+			provided[di] = true
+		}
+	}
+	missingErr := func(name string) error {
+		return &SQLStateError{Code: "23502", Message: fmt.Sprintf("treedb/sql: missing required NOT NULL column %q in INSERT into %q", name, stmt.Table)}
+	}
+	for di, c := range dc.Columns {
+		if !provided[di] && c.NotNull && !c.AutoIncrement && c.DefaultExpr == "" && !hasEffectiveDomainDefault(enumCols, c.Name) {
+			return nil, nil, missingErr(c.Name)
+		}
+	}
+
+	var stmtCtx context.Context
+	getStmtCtx := func() context.Context {
+		if stmtCtx == nil {
+			stmtCtx = ensureColumnDefaultStatementCtx(ctx)
+		}
+		return stmtCtx
+	}
+	evalInsertDefault := func(rc collections.RowColumnDef) (collections.RowValue, error) {
+		evalCol := rc
+		ut, isEnum := enumCols[rc.Name]
+		if isEnum {
+			evalCol = resolveColumnDefaultDomainType(evalCol, ut)
+		}
+		rv, err := evalColumnDefaultRowValue(getStmtCtx(), evalCol, mgr)
+		if err != nil {
+			return collections.RowValue{}, err
+		}
+		if isEnum {
+			if ut.Kind == UserTypeDomain {
+				rv, err = coerceRowValueForDomainContext(ctx, ut, evalCol, rv)
+			} else {
+				err = validateRowValueForEnumContext(ctx, ut, rv)
+			}
+			if err != nil {
+				return collections.RowValue{}, err
+			}
+		}
+		isJSONNull := rc.Type == collections.RowColJSON && rc.ArrayElementType == "" && !rv.IsNull && bytes.Equal(bytes.TrimSpace(rv.Bytes), []byte("null"))
+		if (rv.IsNull || isJSONNull) && !rc.Nullable {
+			return collections.RowValue{}, errDocNotNullViolation(rc.Name)
+		}
+		return rv, nil
+	}
+
+	ids := make([][]byte, len(stmt.Rows))
+	docs := make([][]byte, len(stmt.Rows))
+	cells := make([]collections.RowValue, numCols)
+	assigned := make([]bool, numCols)
+	var statementTimestamp string
+
+	for ri, row := range stmt.Rows {
+		if len(row) > len(stmt.Columns) {
+			return nil, nil, fmt.Errorf("treedb/sql: INSERT into %q has more expressions (%d) than target columns (%d)", stmt.Table, len(row), len(stmt.Columns))
+		}
+		for ci := len(row); ci < len(stmt.Columns); ci++ {
+			if di := insertToDC[ci]; di >= 0 && dc.Columns[di].NotNull && !dc.Columns[di].AutoIncrement && dc.Columns[di].DefaultExpr == "" && !hasEffectiveDomainDefault(enumCols, dc.Columns[di].Name) {
+				return nil, nil, missingErr(dc.Columns[di].Name)
+			}
+		}
+		clear(assigned)
+		for di := range cells {
+			cells[di] = collections.RowNull()
+		}
+
+		docMap := make(map[string]any, len(stmt.Columns)+numCols)
+		var explicitID []byte
+		if idColIdx >= 0 && idColIdx < len(row) && !pkIsID {
+			iv, err := evalDMLExprContext(ctx, row[idColIdx], params, mgr)
+			if err != nil {
+				return nil, nil, err
+			}
+			if explicitID, err = queryValueToIDBytes(iv); err != nil {
+				return nil, nil, err
+			}
+		}
+
+		for ci, expr := range row {
+			colName, di := stmt.Columns[ci], insertToDC[ci]
+			if di < 0 {
+				if ci == idColIdx || (isDefaultKeywordExpr(expr) && enumCols[colName] != nil && enumCols[colName].Kind == UserTypeDomain) {
+					continue
+				}
+				v, err := evalDMLExprContext(ctx, expr, params, mgr)
+				if err != nil {
+					return nil, nil, err
+				}
+				if ut, isEnum := enumCols[colName]; isEnum {
+					if v, err = evalUserTypeCastValueContext(ctx, v, ut); err != nil {
+						return nil, nil, err
+					}
+				}
+				setNestedMap(docMap, colName, queryValueToGo(v))
+				continue
+			}
+
+			rc := colDefs[di]
+			if isDefaultKeywordExpr(expr) {
+				if rc.AutoIncrement || (rc.DefaultExpr == "" && enumCols[rc.Name] != nil && enumCols[rc.Name].Kind == UserTypeDomain) {
+					continue
+				}
+				if rc.DefaultExpr != "" {
+					rv, err := evalInsertDefault(rc)
+					if err != nil {
+						return nil, nil, err
+					}
+					cells[di], assigned[di] = rv, true
+					continue
+				}
+				if !rc.Nullable {
+					return nil, nil, errDocNotNullViolation(rc.Name)
+				}
+				continue
+			}
+
+			var rv collections.RowValue
+			if rc.DeclaredType == "TIMESTAMP" && rc.Type == collections.RowColString && isInsertCurrentTimestamp(expr) {
+				if statementTimestamp == "" {
+					if statementTimestamp, err = formatInsertCurrentTimestamp(getStmtCtx()); err != nil {
+						return nil, nil, err
+					}
+				}
+				rv = collections.RowString(statementTimestamp)
+			} else {
+				evalCtx := ctx
+				switch expr.(type) {
+				case *LiteralExpr, *ParamExpr:
+				default:
+					evalCtx = getStmtCtx()
+				}
+				if rv, err = evalExprToRowValueContext(evalCtx, expr, params, rc, mgr); err != nil {
+					return nil, nil, wrapDocNotNullErr(err, rc.Name)
+				}
+			}
+			if ut, isEnum := enumCols[rc.Name]; isEnum {
+				if ut.Kind == UserTypeDomain {
+					rv, err = coerceRowValueForDomainContext(ctx, ut, rc, rv)
+				} else {
+					err = validateRowValueForEnumContext(ctx, ut, rv)
+				}
+				if err != nil {
+					return nil, nil, err
+				}
+			}
+			cells[di], assigned[di] = rv, true
+			if rc.AutoIncrement && !rv.IsNull {
+				obsVal := rv.Int64
+				if rc.Type == collections.RowColUint64 {
+					if rv.Uint64 > math.MaxInt64 {
+						obsVal = math.MaxInt64
+					} else {
+						obsVal = int64(rv.Uint64)
+					}
+				}
+				if err := observeSerialValue(ctx, mgr, col, stmt.Table, rc.Name, obsVal); err != nil {
+					return nil, nil, err
+				}
+			}
+		}
+
+		for di, rc := range colDefs {
+			if rc.AutoIncrement && !assigned[di] {
+				nextVal, err := nextSerialValue(ctx, mgr, col, stmt.Table, rc.Name)
+				if err != nil {
+					return nil, nil, err
+				}
+				if rc.Type == collections.RowColUint64 {
+					cells[di] = collections.RowUint64(uint64(nextVal))
+				} else {
+					cells[di] = collections.RowInt64(nextVal)
+				}
+				assigned[di] = true
+			} else if !assigned[di] {
+				if rc.DefaultExpr != "" {
+					rv, err := evalInsertDefault(rc)
+					if err != nil {
+						return nil, nil, err
+					}
+					cells[di], assigned[di] = rv, true
+				} else if ut, ok := enumCols[rc.Name]; ok && ut.Kind == UserTypeDomain {
+					rv, err := evalDomainDefaultAndValidateContext(ctx, ut, rc, mgr)
+					if err != nil {
+						return nil, nil, err
+					}
+					cells[di], assigned[di] = rv, true
+				}
+			}
+			if rc.Name != "_id" && (assigned[di] || provided[di]) {
+				gv, err := rowValueToDocGoValue(rc, cells[di], format)
+				if err != nil {
+					return nil, nil, err
+				}
+				docMap[rc.Name] = gv
+			}
+		}
+
+		for colName, ut := range enumCols {
+			if ut.Kind != UserTypeDomain || docConstraintsColumnIndexByName(dc, colName) >= 0 {
+				continue
+			}
+			if _, ok := docMap[colName]; ok {
+				continue
+			}
+			v, err := evalDomainDefaultQueryValueAndValidateContext(ctx, ut, mgr)
+			if err != nil {
+				return nil, nil, err
+			}
+			if !v.IsNullOrMissing() {
+				setNestedMap(docMap, colName, queryValueToGo(v))
+			}
+		}
+
+		if hasPK {
+			if cells[pkIdx].IsNull {
+				return nil, nil, errDocNotNullViolation(pkDef.Name)
+			}
+			pkID, err := collections.EncodeRowPrimaryKeyID(colDefs[pkIdx], cells[pkIdx])
+			if err != nil {
+				return nil, nil, err
+			}
+			if !pkIsID && idColIdx >= 0 && idColIdx < len(row) && !bytes.Equal(explicitID, pkID) {
+				return nil, nil, fmt.Errorf("treedb/sql: explicit _id %q conflicts with PRIMARY KEY column %q value %q", string(explicitID), pkDef.Name, string(pkID))
+			}
+			ids[ri] = pkID
+		} else if len(explicitID) > 0 {
+			ids[ri] = explicitID
+		} else {
+			ids[ri] = nextAutoRowID()
+		}
+
+		if format == collections.DocumentFormatBSON && len(ids[ri]) > 0 {
+			docMap["_id"] = string(ids[ri])
+		}
+		encoded, err := encodeMapForFormat(docMap, format)
+		if err != nil {
+			return nil, nil, err
+		}
+		docs[ri] = encoded
+	}
+	return ids, docs, nil
+}

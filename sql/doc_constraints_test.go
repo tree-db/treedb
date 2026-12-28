@@ -1,0 +1,465 @@
+package sql_test
+
+import (
+	"context"
+	stdsql "database/sql"
+	"errors"
+	"fmt"
+	"math"
+	"testing"
+
+	treedb "treedb.dev"
+	"treedb.dev/collections"
+	tdbsql "treedb.dev/sql"
+)
+
+func openDocConstraintsWALManager(t *testing.T, dir string) (*collections.CollectionManager, func()) {
+	t.Helper()
+	opts := treedb.OptionsForSemantic(treedb.ProfileCommandWALDurable, dir)
+	opts.MemtableMode = "cow_btree"
+	opts.COWMemtableLimits = treedb.StandaloneCOWMemtableLimits()
+	opts.BackgroundCheckpointInterval = -1
+	opts.BackgroundCheckpointIdleDuration = -1
+	owner, err := treedb.Open(opts)
+	if err != nil {
+		t.Fatalf("open WAL owner: %v", err)
+	}
+	backend, err := owner.NativeSemanticBackend()
+	if err != nil {
+		_ = owner.Close()
+		t.Fatalf("NativeSemanticBackend: %v", err)
+	}
+	mgr := collections.NewCollectionManager(backend)
+	return mgr, func() {
+		_ = mgr.Close()
+		_ = owner.Close()
+	}
+}
+
+func assertSQLState(t *testing.T, err error, wantCode, label string) {
+	t.Helper()
+	if err == nil {
+		t.Fatalf("%s: expected SQLSTATE %s, got nil", label, wantCode)
+	}
+	var sqlErr *tdbsql.SQLStateError
+	if !errors.As(err, &sqlErr) || sqlErr.Code != wantCode {
+		t.Fatalf("%s: err=%v (%T), want SQLSTATE %s", label, err, err, wantCode)
+	}
+}
+
+func docFormatMatrix() []struct {
+	name    string
+	withOpt string
+	format  collections.DocumentFormat
+} {
+	return []struct {
+		name    string
+		withOpt string
+		format  collections.DocumentFormat
+	}{
+		{name: "template_v1", withOpt: "", format: collections.DocumentFormatTemplateV1},
+		{name: "json", withOpt: " WITH (document_format = 'json')", format: collections.DocumentFormatJSON},
+		{name: "bson", withOpt: " WITH (document_format = 'bson')", format: collections.DocumentFormatBSON},
+	}
+}
+
+func TestDocConstraintsMatrix(t *testing.T) {
+	for _, tc := range docFormatMatrix() {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			dir := t.TempDir()
+			mgr, cleanup := openDocConstraintsWALManager(t, dir)
+			db := tdbsql.OpenDB(mgr)
+
+			createStmt := fmt.Sprintf(`CREATE TABLE accounts (id BIGINT PRIMARY KEY, balance BIGINT NOT NULL DEFAULT 0, label TEXT NOT NULL DEFAULT 'std', note TEXT) ENGINE = document%s`, tc.withOpt)
+			if _, err := db.ExecContext(ctx, createStmt); err != nil {
+				_ = db.Close()
+				cleanup()
+				t.Fatalf("CREATE TABLE accounts: %v", err)
+			}
+			col, err := mgr.OpenCollection("accounts")
+			if err != nil {
+				_ = db.Close()
+				cleanup()
+				t.Fatalf("OpenCollection: %v", err)
+			}
+			if got := col.StorageLayoutSummary().DocumentFormat; got != tc.format {
+				_ = db.Close()
+				cleanup()
+				t.Fatalf("format = %q, want %q", got, tc.format)
+			}
+
+			// 1. DEFAULT on omitted column & explicit DEFAULT.
+			if _, err := db.ExecContext(ctx, `INSERT INTO accounts (id) VALUES (1)`); err != nil {
+				t.Fatalf("INSERT default omitted: %v", err)
+			}
+			if _, err := db.ExecContext(ctx, `INSERT INTO accounts (id, balance, label) VALUES (2, DEFAULT, DEFAULT)`); err != nil {
+				t.Fatalf("INSERT explicit DEFAULT: %v", err)
+			}
+			var b1, b2 int64
+			var l1, l2 string
+			var n1 stdsql.NullString
+			if err := db.QueryRowContext(ctx, `SELECT balance, label, note FROM accounts WHERE id = 1`).Scan(&b1, &l1, &n1); err != nil {
+				t.Fatalf("SELECT id=1: %v", err)
+			}
+			if b1 != 0 || l1 != "std" || n1.Valid {
+				t.Fatalf("row 1 = (%d, %q, %v), want (0, \"std\", NULL)", b1, l1, n1)
+			}
+			if err := db.QueryRowContext(ctx, `SELECT balance, label FROM accounts WHERE id = 2`).Scan(&b2, &l2); err != nil {
+				t.Fatalf("SELECT id=2: %v", err)
+			}
+			if b2 != 0 || l2 != "std" {
+				t.Fatalf("row 2 = (%d, %q), want (0, \"std\")", b2, l2)
+			}
+
+			// 2. Duplicate PK returns collections.ErrDocumentExists.
+			if _, err := db.ExecContext(ctx, `INSERT INTO accounts (id, balance) VALUES (1, 999)`); !errors.Is(err, collections.ErrDocumentExists) {
+				t.Fatalf("duplicate PK autocommit: got %v, want ErrDocumentExists", err)
+			}
+			// Duplicate PK inside tx.
+			tx, err := db.BeginTx(ctx, nil)
+			if err != nil {
+				t.Fatalf("BeginTx dup: %v", err)
+			}
+			if _, err := tx.ExecContext(ctx, `INSERT INTO accounts (id, balance) VALUES (1, 999)`); !errors.Is(err, collections.ErrDocumentExists) {
+				_ = tx.Rollback()
+				t.Fatalf("duplicate PK in tx: got %v, want ErrDocumentExists", err)
+			}
+			_ = tx.Rollback()
+
+			// 3. PK NULL, omitted PK, NOT NULL omitted/explicit NULL.
+			_, err = db.ExecContext(ctx, `INSERT INTO accounts (id, balance) VALUES (NULL, 10)`)
+			assertSQLState(t, err, "23502", "NULL PK")
+			_, err = db.ExecContext(ctx, `INSERT INTO accounts (balance) VALUES (10)`)
+			assertSQLState(t, err, "23502", "omitted PK")
+			_, err = db.ExecContext(ctx, `INSERT INTO accounts (id, balance) VALUES (3, NULL)`)
+			assertSQLState(t, err, "23502", "explicit NULL on NOT NULL")
+			_, err = db.ExecContext(ctx, `INSERT INTO accounts (id, label) VALUES (3, NULL)`)
+			assertSQLState(t, err, "23502", "explicit NULL on NOT NULL text")
+
+			// 4. NOT NULL on UPDATE, UPDATE ... FROM (VALUES ...), and DEFAULT on UPDATE.
+			_, err = db.ExecContext(ctx, `UPDATE accounts SET balance = NULL WHERE id = 1`)
+			assertSQLState(t, err, "23502", "UPDATE SET NOT NULL = NULL")
+			_, err = db.ExecContext(ctx, `UPDATE accounts AS a SET balance = v.b FROM (VALUES (1, CAST(NULL AS BIGINT))) AS v(id, b) WHERE a.id = v.id`)
+			assertSQLState(t, err, "23502", "UPDATE FROM VALUES NULL")
+			if _, err := db.ExecContext(ctx, `UPDATE accounts SET balance = 500, label = 'vip' WHERE id = 1`); err != nil {
+				t.Fatalf("UPDATE set values: %v", err)
+			}
+			if _, err := db.ExecContext(ctx, `UPDATE accounts SET balance = DEFAULT, label = DEFAULT WHERE id = 1`); err != nil {
+				t.Fatalf("UPDATE SET DEFAULT: %v", err)
+			}
+			if err := db.QueryRowContext(ctx, `SELECT balance, label FROM accounts WHERE id = 1`).Scan(&b1, &l1); err != nil {
+				t.Fatalf("SELECT after DEFAULT update: %v", err)
+			}
+			if b1 != 0 || l1 != "std" {
+				t.Fatalf("row 1 after UPDATE DEFAULT = (%d, %q), want (0, \"std\")", b1, l1)
+			}
+			// UPDATE ... FROM ... SET DEFAULT.
+			if _, err := db.ExecContext(ctx, `UPDATE accounts SET label = 'tmp' WHERE id = 1`); err != nil {
+				t.Fatalf("UPDATE label tmp: %v", err)
+			}
+			if _, err := db.ExecContext(ctx, `UPDATE accounts AS a SET label = DEFAULT FROM (VALUES (1)) AS v(id) WHERE a.id = v.id`); err != nil {
+				t.Fatalf("UPDATE FROM SET DEFAULT: %v", err)
+			}
+			if err := db.QueryRowContext(ctx, `SELECT label FROM accounts WHERE id = 1`).Scan(&l1); err != nil || l1 != "std" {
+				t.Fatalf("label after UPDATE FROM DEFAULT = %q err=%v, want \"std\"", l1, err)
+			}
+
+			// 5. PK UPDATE guard across autocommit, tx, and RETURNING.
+			if _, err := db.ExecContext(ctx, `UPDATE accounts SET id = 99 WHERE id = 1`); !errors.Is(err, tdbsql.ErrUnsupportedSQL) {
+				t.Fatalf("UPDATE PK autocommit: got %v, want ErrUnsupportedSQL", err)
+			}
+			if _, err := db.QueryContext(ctx, `UPDATE accounts SET id = 99 WHERE id = 1 RETURNING id`); !errors.Is(err, tdbsql.ErrUnsupportedSQL) {
+				t.Fatalf("UPDATE PK RETURNING autocommit: got %v, want ErrUnsupportedSQL", err)
+			}
+			tx, err = db.BeginTx(ctx, nil)
+			if err != nil {
+				t.Fatalf("BeginTx pk guard: %v", err)
+			}
+			if _, err := tx.ExecContext(ctx, `UPDATE accounts SET id = 99 WHERE id = 1`); !errors.Is(err, tdbsql.ErrUnsupportedSQL) {
+				_ = tx.Rollback()
+				t.Fatalf("UPDATE PK in tx: got %v, want ErrUnsupportedSQL", err)
+			}
+			_ = tx.Rollback()
+			tx, err = db.BeginTx(ctx, nil)
+			if err != nil {
+				t.Fatalf("BeginTx pk guard ret: %v", err)
+			}
+			if _, err := tx.QueryContext(ctx, `UPDATE accounts SET id = 99 WHERE id = 1 RETURNING id`); !errors.Is(err, tdbsql.ErrUnsupportedSQL) {
+				_ = tx.Rollback()
+				t.Fatalf("UPDATE PK RETURNING in tx: got %v, want ErrUnsupportedSQL", err)
+			}
+			_ = tx.Rollback()
+
+			// 6. RETURNING (INSERT & UPDATE, autocommit & tx).
+			var retID, retBal int64
+			if err := db.QueryRowContext(ctx, `INSERT INTO accounts (id, balance) VALUES (10, 42) RETURNING id, balance`).Scan(&retID, &retBal); err != nil {
+				t.Fatalf("INSERT RETURNING autocommit: %v", err)
+			}
+			if retID != 10 || retBal != 42 {
+				t.Fatalf("INSERT RETURNING = (%d, %d), want (10, 42)", retID, retBal)
+			}
+			if err := db.QueryRowContext(ctx, `UPDATE accounts SET balance = balance + 8 WHERE id = 10 RETURNING id, balance`).Scan(&retID, &retBal); err != nil {
+				t.Fatalf("UPDATE RETURNING autocommit: %v", err)
+			}
+			if retID != 10 || retBal != 50 {
+				t.Fatalf("UPDATE RETURNING = (%d, %d), want (10, 50)", retID, retBal)
+			}
+			tx, err = db.BeginTx(ctx, nil)
+			if err != nil {
+				t.Fatalf("BeginTx ret: %v", err)
+			}
+			if err := tx.QueryRowContext(ctx, `INSERT INTO accounts (id) VALUES (11) RETURNING id, balance`).Scan(&retID, &retBal); err != nil {
+				_ = tx.Rollback()
+				t.Fatalf("INSERT RETURNING in tx: %v", err)
+			}
+			if retID != 11 || retBal != 0 {
+				_ = tx.Rollback()
+				t.Fatalf("INSERT RETURNING in tx = (%d, %d), want (11, 0)", retID, retBal)
+			}
+			if err := tx.QueryRowContext(ctx, `UPDATE accounts SET balance = 77 WHERE id = 11 RETURNING id, balance`).Scan(&retID, &retBal); err != nil {
+				_ = tx.Rollback()
+				t.Fatalf("UPDATE RETURNING in tx: %v", err)
+			}
+			if retID != 11 || retBal != 77 {
+				_ = tx.Rollback()
+				t.Fatalf("UPDATE RETURNING in tx = (%d, %d), want (11, 77)", retID, retBal)
+			}
+			if err := tx.Commit(); err != nil {
+				t.Fatalf("Commit ret: %v", err)
+			}
+
+			// 7. ON CONFLICT (pk) DO NOTHING / DO UPDATE SET col = DEFAULT / NOT NULL / PK guard.
+			res, err := db.ExecContext(ctx, `INSERT INTO accounts (id, balance) VALUES (10, 999) ON CONFLICT (id) DO NOTHING`)
+			if err != nil {
+				t.Fatalf("ON CONFLICT DO NOTHING: %v", err)
+			}
+			if n, _ := res.RowsAffected(); n != 0 {
+				t.Fatalf("ON CONFLICT DO NOTHING rows=%d, want 0", n)
+			}
+			if _, err := db.ExecContext(ctx, `INSERT INTO accounts (id, balance, label) VALUES (10, 123, 'new') ON CONFLICT (id) DO UPDATE SET balance = EXCLUDED.balance, label = DEFAULT`); err != nil {
+				t.Fatalf("ON CONFLICT DO UPDATE DEFAULT: %v", err)
+			}
+			if err := db.QueryRowContext(ctx, `SELECT balance, label FROM accounts WHERE id = 10`).Scan(&b1, &l1); err != nil || b1 != 123 || l1 != "std" {
+				t.Fatalf("after ON CONFLICT DO UPDATE = (%d, %q) err=%v, want (123, \"std\")", b1, l1, err)
+			}
+			_, err = db.ExecContext(ctx, `INSERT INTO accounts (id, balance) VALUES (10, 1) ON CONFLICT (id) DO UPDATE SET balance = NULL`)
+			assertSQLState(t, err, "23502", "ON CONFLICT DO UPDATE NULL")
+			if _, err := db.ExecContext(ctx, `INSERT INTO accounts (id, balance) VALUES (10, 1) ON CONFLICT (id) DO UPDATE SET id = 999`); !errors.Is(err, tdbsql.ErrUnsupportedSQL) {
+				t.Fatalf("ON CONFLICT DO UPDATE PK change: got %v, want ErrUnsupportedSQL", err)
+			}
+
+			// 8. INSERT ... SELECT.
+			if _, err := db.ExecContext(ctx, `INSERT INTO accounts (id, balance) SELECT 20, 200`); err != nil {
+				t.Fatalf("INSERT SELECT: %v", err)
+			}
+			if err := db.QueryRowContext(ctx, `SELECT balance, label FROM accounts WHERE id = 20`).Scan(&b1, &l1); err != nil || b1 != 200 || l1 != "std" {
+				t.Fatalf("after INSERT SELECT = (%d, %q) err=%v, want (200, \"std\")", b1, l1, err)
+			}
+
+			// 9. Raw doc / _doc bypass rejected on all 5 insert paths.
+			if _, err := db.ExecContext(ctx, `INSERT INTO accounts (doc) VALUES ('{"id":999,"balance":1}')`); !errors.Is(err, tdbsql.ErrUnsupportedSQL) {
+				t.Fatalf("raw doc autocommit: got %v, want ErrUnsupportedSQL", err)
+			}
+			if _, err := db.QueryContext(ctx, `INSERT INTO accounts (_doc) VALUES ('{"id":999,"balance":1}') RETURNING _id`); !errors.Is(err, tdbsql.ErrUnsupportedSQL) {
+				t.Fatalf("raw _doc RETURNING autocommit: got %v, want ErrUnsupportedSQL", err)
+			}
+			if _, err := db.ExecContext(ctx, `INSERT INTO accounts (doc) VALUES ('{"id":999,"balance":1}') ON CONFLICT (id) DO NOTHING`); !errors.Is(err, tdbsql.ErrUnsupportedSQL) {
+				t.Fatalf("raw doc ON CONFLICT: got %v, want ErrUnsupportedSQL", err)
+			}
+			tx, err = db.BeginTx(ctx, nil)
+			if err != nil {
+				t.Fatalf("BeginTx raw doc: %v", err)
+			}
+			if _, err := tx.ExecContext(ctx, `INSERT INTO accounts (doc) VALUES ('{"id":999,"balance":1}')`); !errors.Is(err, tdbsql.ErrUnsupportedSQL) {
+				_ = tx.Rollback()
+				t.Fatalf("raw doc in tx: got %v, want ErrUnsupportedSQL", err)
+			}
+			_ = tx.Rollback()
+			tx, err = db.BeginTx(ctx, nil)
+			if err != nil {
+				t.Fatalf("BeginTx raw doc ret: %v", err)
+			}
+			if _, err := tx.QueryContext(ctx, `INSERT INTO accounts (_doc) VALUES ('{"id":999,"balance":1}') RETURNING _id`); !errors.Is(err, tdbsql.ErrUnsupportedSQL) {
+				_ = tx.Rollback()
+				t.Fatalf("raw _doc RETURNING in tx: got %v, want ErrUnsupportedSQL", err)
+			}
+			_ = tx.Rollback()
+
+			// 10. Declared column named `doc` IS allowed.
+			if _, err := db.ExecContext(ctx, fmt.Sprintf(`CREATE TABLE doc_col_tbl (id BIGINT PRIMARY KEY, doc TEXT NOT NULL) ENGINE = document%s`, tc.withOpt)); err != nil {
+				t.Fatalf("CREATE doc_col_tbl: %v", err)
+			}
+			if _, err := db.ExecContext(ctx, `INSERT INTO doc_col_tbl (id, doc) VALUES (1, 'payload')`); err != nil {
+				t.Fatalf("INSERT declared doc col: %v", err)
+			}
+			var gotDoc string
+			if err := db.QueryRowContext(ctx, `SELECT doc FROM doc_col_tbl WHERE id = 1`).Scan(&gotDoc); err != nil || gotDoc != "payload" {
+				t.Fatalf("SELECT declared doc col = %q err=%v, want \"payload\"", gotDoc, err)
+			}
+
+			// 11. Large int64 precision (beyond float64 2^53).
+			bigVal := int64(math.MaxInt64 - 10)
+			if _, err := db.ExecContext(ctx, `INSERT INTO accounts (id, balance) VALUES ($1, $2)`, int64(30), bigVal); err != nil {
+				t.Fatalf("INSERT big int64: %v", err)
+			}
+			if _, err := db.ExecContext(ctx, `UPDATE accounts SET balance = balance + 5 WHERE id = 30`); err != nil {
+				t.Fatalf("UPDATE big int64 +5: %v", err)
+			}
+			if err := db.QueryRowContext(ctx, `SELECT balance FROM accounts WHERE id = 30`).Scan(&b1); err != nil || b1 != bigVal+5 {
+				t.Fatalf("big int64 balance = %d err=%v, want %d", b1, err, bigVal+5)
+			}
+
+			// 12. BIGSERIAL rollback cleanup for staged-created table in tx.
+			tx, err = db.BeginTx(ctx, nil)
+			if err != nil {
+				t.Fatalf("BeginTx staged serial: %v", err)
+			}
+			if _, err := tx.ExecContext(ctx, fmt.Sprintf(`CREATE TABLE staged_s (id BIGSERIAL PRIMARY KEY, v TEXT NOT NULL) ENGINE = document%s`, tc.withOpt)); err != nil {
+				_ = tx.Rollback()
+				t.Fatalf("CREATE staged_s: %v", err)
+			}
+			var sid int64
+			if err := tx.QueryRowContext(ctx, `INSERT INTO staged_s (v) VALUES ('a') RETURNING id`).Scan(&sid); err != nil || sid != 1 {
+				_ = tx.Rollback()
+				t.Fatalf("staged_s first id=%d err=%v, want 1", sid, err)
+			}
+			if err := tx.Rollback(); err != nil {
+				t.Fatalf("Rollback staged_s: %v", err)
+			}
+			// Recreating staged_s starts cleanly at 1 again.
+			if _, err := db.ExecContext(ctx, fmt.Sprintf(`CREATE TABLE staged_s (id BIGSERIAL PRIMARY KEY, v TEXT NOT NULL) ENGINE = document%s`, tc.withOpt)); err != nil {
+				t.Fatalf("reCREATE staged_s: %v", err)
+			}
+			if err := db.QueryRowContext(ctx, `INSERT INTO staged_s (v) VALUES ('b') RETURNING id`).Scan(&sid); err != nil || sid != 1 {
+				t.Fatalf("recreated staged_s id=%d err=%v, want 1", sid, err)
+			}
+
+			_ = db.Close()
+			cleanup()
+		})
+	}
+}
+
+func TestDocConstraintsTBPerfEndToEnd(t *testing.T) {
+	for _, tc := range docFormatMatrix() {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			dir := t.TempDir()
+			mgr, cleanup := openDocConstraintsWALManager(t, dir)
+			db := tdbsql.OpenDB(mgr)
+
+			if _, err := db.ExecContext(ctx, fmt.Sprintf(`CREATE TABLE accounts (id BIGINT PRIMARY KEY, balance BIGINT NOT NULL DEFAULT 0) ENGINE = document%s`, tc.withOpt)); err != nil {
+				_ = db.Close()
+				cleanup()
+				t.Fatalf("CREATE accounts: %v", err)
+			}
+			if _, err := db.ExecContext(ctx, fmt.Sprintf(`CREATE TABLE transfers (id BIGSERIAL PRIMARY KEY, source_id BIGINT NOT NULL, dest_id BIGINT NOT NULL, amount BIGINT NOT NULL) ENGINE = document%s`, tc.withOpt)); err != nil {
+				_ = db.Close()
+				cleanup()
+				t.Fatalf("CREATE transfers: %v", err)
+			}
+
+			// Seed 4 accounts with 1000 each (total = 4000).
+			if _, err := db.ExecContext(ctx, `INSERT INTO accounts (id, balance) VALUES (1, 1000), (2, 1000), (3, 1000), (4, 1000)`); err != nil {
+				_ = db.Close()
+				cleanup()
+				t.Fatalf("seed accounts: %v", err)
+			}
+
+			// Transfer transaction with SELECT ... FOR UPDATE, UPDATE, UPDATE ... FROM (VALUES ...), multi-row INSERT transfers.
+			tx, err := db.BeginTx(ctx, nil)
+			if err != nil {
+				_ = db.Close()
+				cleanup()
+				t.Fatalf("BeginTx: %v", err)
+			}
+			var bal1, bal2 int64
+			if err := tx.QueryRowContext(ctx, `SELECT balance FROM accounts WHERE id = 1 FOR UPDATE`).Scan(&bal1); err != nil {
+				_ = tx.Rollback()
+				_ = db.Close()
+				cleanup()
+				t.Fatalf("SELECT FOR UPDATE 1: %v", err)
+			}
+			if err := tx.QueryRowContext(ctx, `SELECT balance FROM accounts WHERE id = 2 FOR UPDATE`).Scan(&bal2); err != nil {
+				_ = tx.Rollback()
+				_ = db.Close()
+				cleanup()
+				t.Fatalf("SELECT FOR UPDATE 2: %v", err)
+			}
+			if bal1 != 1000 || bal2 != 1000 {
+				_ = tx.Rollback()
+				_ = db.Close()
+				cleanup()
+				t.Fatalf("initial balances = (%d, %d), want (1000, 1000)", bal1, bal2)
+			}
+			if _, err := tx.ExecContext(ctx, `UPDATE accounts SET balance = balance - 150 WHERE id = 1`); err != nil {
+				_ = tx.Rollback()
+				_ = db.Close()
+				cleanup()
+				t.Fatalf("debit 1: %v", err)
+			}
+			if _, err := tx.ExecContext(ctx, `UPDATE accounts SET balance = balance + 150 WHERE id = 2`); err != nil {
+				_ = tx.Rollback()
+				_ = db.Close()
+				cleanup()
+				t.Fatalf("credit 2: %v", err)
+			}
+			if _, err := tx.ExecContext(ctx, `UPDATE accounts AS a SET balance = a.balance + v.delta FROM (VALUES (3, -250), (4, 250)) AS v(id, delta) WHERE a.id = v.id`); err != nil {
+				_ = tx.Rollback()
+				_ = db.Close()
+				cleanup()
+				t.Fatalf("UPDATE FROM VALUES: %v", err)
+			}
+			if _, err := tx.ExecContext(ctx, `INSERT INTO transfers (source_id, dest_id, amount) VALUES (1, 2, 150), (3, 4, 250)`); err != nil {
+				_ = tx.Rollback()
+				_ = db.Close()
+				cleanup()
+				t.Fatalf("multi-row INSERT transfers: %v", err)
+			}
+			if err := tx.Commit(); err != nil {
+				_ = db.Close()
+				cleanup()
+				t.Fatalf("Commit: %v", err)
+			}
+
+			// Explicit transfer ID advances BIGSERIAL sequence.
+			if _, err := db.ExecContext(ctx, `INSERT INTO transfers (id, source_id, dest_id, amount) VALUES (10, 2, 1, 50)`); err != nil {
+				_ = db.Close()
+				cleanup()
+				t.Fatalf("explicit transfer id=10: %v", err)
+			}
+
+			if err := db.Close(); err != nil {
+				cleanup()
+				t.Fatalf("db.Close: %v", err)
+			}
+			cleanup()
+
+			// Reopen and verify balance conservation & BIGSERIAL persistence.
+			mgr2, cleanup2 := openDocConstraintsWALManager(t, dir)
+			defer cleanup2()
+			db2 := tdbsql.OpenDB(mgr2)
+			defer func() { _ = db2.Close() }()
+
+			var sumBal int64
+			if err := db2.QueryRowContext(ctx, `SELECT SUM(balance) FROM accounts`).Scan(&sumBal); err != nil {
+				t.Fatalf("SUM(balance): %v", err)
+			}
+			if sumBal != 4000 {
+				t.Fatalf("SUM(balance) after reopen = %d, want 4000", sumBal)
+			}
+			var nextTID int64
+			if err := db2.QueryRowContext(ctx, `INSERT INTO transfers (source_id, dest_id, amount) VALUES (4, 3, 25) RETURNING id`).Scan(&nextTID); err != nil {
+				t.Fatalf("INSERT transfer after reopen: %v", err)
+			}
+			if nextTID <= 10 {
+				t.Fatalf("BIGSERIAL after reopen = %d, want > 10", nextTID)
+			}
+			var xferCount int64
+			if err := db2.QueryRowContext(ctx, `SELECT COUNT(*) FROM transfers`).Scan(&xferCount); err != nil || xferCount != 4 {
+				t.Fatalf("transfer count = %d err=%v, want 4", xferCount, err)
+			}
+		})
+	}
+}

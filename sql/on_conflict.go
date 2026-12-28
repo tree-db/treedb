@@ -141,6 +141,10 @@ func validateOnConflictTarget(meta collections.CollectionMeta, table string, oc 
 					return onConflictTarget{matchPK: true}, nil
 				}
 			}
+		} else if meta.Options.DocumentConstraints != nil {
+			if pkCol, _, ok := docConstraintsPKCol(meta.Options.DocumentConstraints); ok && strings.EqualFold(pkCol.Name, col) {
+				return onConflictTarget{matchPK: true}, nil
+			}
 		}
 	}
 	var wantFilter *collections.IndexPartialFilter
@@ -720,13 +724,15 @@ type onConflictDefaultCacheKey struct {
 }
 
 type preparedOnConflictInsert struct {
-	format       collections.DocumentFormat
-	hasRowSchema bool
-	schemaCols   []collections.RowColumnDef
-	ids          [][]byte
-	docs         [][]byte
-	rawJSONs     [][]byte
-	rowValues    [][]collections.RowValue
+	format            collections.DocumentFormat
+	hasRowSchema      bool
+	schemaCols        []collections.RowColumnDef
+	hasDocConstraints bool
+	docConstraints    *collections.DocumentConstraints
+	ids               [][]byte
+	docs              [][]byte
+	rawJSONs          [][]byte
+	rowValues         [][]collections.RowValue
 }
 
 type onConflictRetryCache struct {
@@ -1105,10 +1111,13 @@ func execInsertOnConflictInTxWithTargetInner(
 	)
 	retryCache := onConflictRetryCacheFromCtx(ctx)
 	hasRowSchema := meta.Options.RowSchema != nil
+	hasDocConstraints := meta.Options.DocumentConstraints != nil
 	if retryCache != nil && retryCache.prepared != nil &&
 		retryCache.prepared.format == format &&
 		retryCache.prepared.hasRowSchema == hasRowSchema &&
-		equalRowSchemaCols(retryCache.prepared.schemaCols, meta.Options.RowSchema) {
+		equalRowSchemaCols(retryCache.prepared.schemaCols, meta.Options.RowSchema) &&
+		retryCache.prepared.hasDocConstraints == hasDocConstraints &&
+		equalDocumentConstraints(retryCache.prepared.docConstraints, meta.Options.DocumentConstraints) {
 		ids = retryCache.prepared.ids
 		docs = retryCache.prepared.docs
 		rawJSONs = retryCache.prepared.rawJSONs
@@ -1127,7 +1136,10 @@ func execInsertOnConflictInTxWithTargetInner(
 				return 0, target, nil, err
 			}
 		} else {
-			ids, docs, err = prepareInsertDocsWithMgr(ctx, mgr, stmt, params, format, idColIdx, docColIdx)
+			if err := docConstraintsRejectRawDoc(meta, stmt, docColIdx); err != nil {
+				return 0, target, nil, err
+			}
+			ids, docs, err = prepareInsertDocsWithMeta(conn.withStagedSerialCtx(ctx, tx, stmt.Table), mgr, col, meta, stmt, params, format, idColIdx, docColIdx)
 			if err != nil {
 				return 0, target, nil, err
 			}
@@ -1155,13 +1167,15 @@ func execInsertOnConflictInTxWithTargetInner(
 				schemaCols = append([]collections.RowColumnDef(nil), meta.Options.RowSchema.Columns...)
 			}
 			retryCache.prepared = &preparedOnConflictInsert{
-				format:       format,
-				hasRowSchema: hasRowSchema,
-				schemaCols:   schemaCols,
-				ids:          ids,
-				docs:         docs,
-				rawJSONs:     rawJSONs,
-				rowValues:    rowValues,
+				format:            format,
+				hasRowSchema:      hasRowSchema,
+				schemaCols:        schemaCols,
+				hasDocConstraints: hasDocConstraints,
+				docConstraints:    cloneDocumentConstraints(meta.Options.DocumentConstraints),
+				ids:               ids,
+				docs:              docs,
+				rawJSONs:          rawJSONs,
+				rowValues:         rowValues,
 			}
 		}
 	}
@@ -1368,8 +1382,18 @@ func execInsertOnConflictInTxWithTargetInner(
 			defEnumColsLoaded bool
 		)
 		for aIdx, assign := range stmt.OnConflict.Assignments {
-			if meta.Options.RowSchema != nil {
-				if sc, ok := rowSchemaColumnByName(meta.Options.RowSchema, assign.Column); ok {
+			if meta.Options.RowSchema != nil || meta.Options.DocumentConstraints != nil {
+				var (
+					sc collections.RowColumnDef
+					ok bool
+				)
+				if meta.Options.RowSchema != nil {
+					sc, ok = rowSchemaColumnByName(meta.Options.RowSchema, assign.Column)
+				} else if dcCol, _, found := docConstraintsColumnByName(meta.Options.DocumentConstraints, assign.Column); found {
+					sc = dcCol.ToRowColumnDef()
+					ok = true
+				}
+				if ok {
 					if sc.GeneratedExpr != "" {
 						if isDefaultKeywordExpr(assign.Value) {
 							continue
@@ -1596,6 +1620,11 @@ func execInsertOnConflictInTxWithTargetInner(
 			}
 		} else {
 			ops := make([]compiledUpdateOp, 0, len(stmt.OnConflict.Assignments))
+			dc := meta.Options.DocumentConstraints
+			var docRowCols []collections.RowColumnDef
+			if dc != nil {
+				docRowCols = make([]collections.RowColumnDef, len(stmt.OnConflict.Assignments))
+			}
 			for aIdx, assign := range stmt.OnConflict.Assignments {
 				if strings.EqualFold(assign.Column, "_id") {
 					if evaluatedVals[aIdx].Kind != query.KindString || string(evaluatedVals[aIdx].Bytes) != string(conflictID) {
@@ -1604,11 +1633,46 @@ func execInsertOnConflictInTxWithTargetInner(
 					}
 					continue
 				}
-				ops = append(ops, compiledUpdateOp{
+				op := compiledUpdateOp{
 					Path: assign.Column,
 					Kind: updateOpSet,
 					Val:  evaluatedVals[aIdx],
-				})
+				}
+				if dc != nil {
+					rc, dcErr := docConstraintRowColDef(dc, assign.Column)
+					if dcErr != nil {
+						rollbackStmt()
+						return 0, target, nil, dcErr
+					}
+					if rc != nil {
+						docRowCols[aIdx] = *rc
+						op.RowCol = &docRowCols[aIdx]
+						if op.Val.IsNullOrMissing() && !rc.Nullable {
+							rollbackStmt()
+							return 0, target, nil, errDocNotNullViolation(rc.Name)
+						}
+						if rc.PrimaryKey {
+							rv, rErr := evalExprToRowValueWithMgr(&LiteralExpr{Val: evaluatedVals[aIdx]}, nil, *rc, mgr)
+							if rErr != nil {
+								rollbackStmt()
+								return 0, target, nil, wrapDocNotNullErr(rErr, rc.Name)
+							}
+							newID, idErr := collections.EncodeRowPrimaryKeyID(*rc, rv)
+							if idErr != nil {
+								rollbackStmt()
+								return 0, target, nil, idErr
+							}
+							if !bytes.Equal(newID, conflictID) {
+								rollbackStmt()
+								return 0, target, nil, fmt.Errorf("%w: updating primary key column %q in ON CONFLICT DO UPDATE is not supported", ErrUnsupportedSQL, rc.Name)
+							}
+						} else if _, pErr := buildTemplateV1PatchForRowColumn(op); pErr != nil {
+							rollbackStmt()
+							return 0, target, nil, wrapDocNotNullErr(pErr, rc.Name)
+						}
+					}
+				}
+				ops = append(ops, op)
 			}
 			var patchedJSON []byte
 			var pErr error

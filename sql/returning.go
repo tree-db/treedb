@@ -1520,8 +1520,11 @@ func execInsertReturning(
 		}
 		return rows, nil
 	}
+	if err := docConstraintsRejectRawDoc(meta, effectiveStmt, docColIdx); err != nil {
+		return nil, err
+	}
 
-	ids, docs, err := prepareInsertDocsWithMgr(ctx, mgr, effectiveStmt, params, format, idColIdx, docColIdx)
+	ids, docs, err := prepareInsertDocsWithMeta(ctx, mgr, col, meta, effectiveStmt, params, format, idColIdx, docColIdx)
 	if err != nil {
 		return nil, err
 	}
@@ -1662,6 +1665,13 @@ func applyUpdateChunkReturningIDs(
 		return matchedIDs, stats, nil
 
 	case collections.DocumentFormatBSON:
+		if hasDeferredDefaultOps(ops) {
+			var err error
+			ops, err = materializeDeferredDefaultOps(ctx, mgr, col.Meta().Name, ops)
+			if err != nil {
+				return nil, stats, err
+			}
+		}
 		if canUseBSONSet(ops) {
 			fields, err := buildBSONSetFields(ops)
 			if err != nil {
@@ -1723,6 +1733,13 @@ func applyUpdateChunkReturningIDs(
 		return matchedIDs, stats, nil
 
 	default:
+		if hasDeferredDefaultOps(ops) {
+			var err error
+			ops, err = materializeDeferredDefaultOps(ctx, mgr, col.Meta().Name, ops)
+			if err != nil {
+				return nil, stats, err
+			}
+		}
 		items := make([]collections.UpdateBatchItem, len(ids))
 		for i, id := range ids {
 			items[i] = collections.UpdateBatchItem{
@@ -1795,7 +1812,8 @@ func execUpdateReturning(
 		return nil, stats, err
 	}
 	schema := meta.Options.RowSchema
-	if updateAssignmentsTouchPrimaryKey(schema, stmt.Assignments) {
+	dc := meta.Options.DocumentConstraints
+	if updateAssignmentsTouchPrimaryKey(schema, dc, stmt.Assignments) {
 		return nil, stats, fmt.Errorf("%w: updating PRIMARY KEY column requires a transactional connection", ErrUnsupportedSQL)
 	}
 	format := normalizeDocFormat(col.StorageLayoutSummary().DocumentFormat)
@@ -1817,7 +1835,7 @@ func execUpdateReturning(
 			if err != nil {
 				return nil, stats, err
 			}
-			allOps, err = evalMultiUpdateOps(joinRes, stmt.Assignments, params, schema)
+			allOps, err = evalMultiUpdateOpsWithDocConstraints(joinRes, stmt.Assignments, params, schema, dc)
 			if err != nil {
 				return nil, stats, err
 			}
@@ -1935,7 +1953,7 @@ func execUpdateReturning(
 	}
 
 	ctx = ensureColumnDefaultStatementCtx(ctx)
-	ops, err := compileUpdateOpsWithMgr(ctx, stmt.Assignments, params, schema, mgr, stmt.Table)
+	ops, err := compileUpdateOpsWithDocConstraintsInto(nil, ctx, stmt.Assignments, params, schema, dc, mgr, stmt.Table)
 	if err != nil {
 		return nil, stats, err
 	}

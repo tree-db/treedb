@@ -206,12 +206,15 @@ func execInsertLocked(ctx context.Context, mgr *collections.CollectionManager, s
 		}
 		return execInsertRowSchema(ctx, mgr, col, meta.Options.RowSchema, effectiveStmt, params, idColIdx)
 	}
+	if err := docConstraintsRejectRawDoc(meta, effectiveStmt, docColIdx); err != nil {
+		return 0, err
+	}
 
 	if affected, handled, err := tryExecBulkVectorInsert(ctx, mgr, col, meta, format, effectiveStmt, params, idColIdx, docColIdx); handled {
 		return affected, err
 	}
 
-	ids, docs, err := prepareInsertDocsWithMgr(ctx, mgr, effectiveStmt, params, format, idColIdx, docColIdx)
+	ids, docs, err := prepareInsertDocsWithMeta(ctx, mgr, col, meta, effectiveStmt, params, format, idColIdx, docColIdx)
 	if err != nil {
 		return 0, err
 	}
@@ -327,7 +330,8 @@ func execUpdateCore(
 		return 0, stats, err
 	}
 	schema := meta.Options.RowSchema
-	if updateAssignmentsTouchPrimaryKey(schema, stmt.Assignments) {
+	dc := meta.Options.DocumentConstraints
+	if updateAssignmentsTouchPrimaryKey(schema, dc, stmt.Assignments) {
 		return 0, stats, fmt.Errorf("%w: updating PRIMARY KEY column requires a transactional connection", ErrUnsupportedSQL)
 	}
 	format := normalizeDocFormat(col.StorageLayoutSummary().DocumentFormat)
@@ -358,7 +362,7 @@ func execUpdateCore(
 			defer joinRes.releaseIDChunks()
 			defer joinRes.releaseMatchedIDs()
 			defer joinRes.releaseJoinedSlab()
-			allOps, opsLease, err = evalMultiUpdateOpsCore(joinRes, stmt.Assignments, params, schema, true)
+			allOps, opsLease, err = evalMultiUpdateOpsWithDocConstraintsCore(joinRes, stmt.Assignments, params, schema, dc, true)
 			if err != nil {
 				return 0, stats, err
 			}
@@ -390,7 +394,7 @@ func execUpdateCore(
 
 	// Compile assignments into structured patch ops.
 	var opsBuf [4]compiledUpdateOp
-	ops, err := compileUpdateOpsWithMgrInto(opsBuf[:0], ctx, stmt.Assignments, params, schema, mgr, stmt.Table)
+	ops, err := compileUpdateOpsWithDocConstraintsInto(opsBuf[:0], ctx, stmt.Assignments, params, schema, dc, mgr, stmt.Table)
 	if err != nil {
 		return 0, stats, err
 	}
@@ -632,6 +636,10 @@ func compileUpdateOpsWithMgr(ctx context.Context, assignments []Assignment, para
 }
 
 func compileUpdateOpsWithMgrInto(dst []compiledUpdateOp, ctx context.Context, assignments []Assignment, params []ParamValue, schema *collections.RowSchema, mgr *collections.CollectionManager, table string) ([]compiledUpdateOp, error) {
+	return compileUpdateOpsWithDocConstraintsInto(dst, ctx, assignments, params, schema, nil, mgr, table)
+}
+
+func compileUpdateOpsWithDocConstraintsInto(dst []compiledUpdateOp, ctx context.Context, assignments []Assignment, params []ParamValue, schema *collections.RowSchema, dc *collections.DocumentConstraints, mgr *collections.CollectionManager, table string) ([]compiledUpdateOp, error) {
 	var ops []compiledUpdateOp
 	if dst != nil && cap(dst) >= len(assignments) {
 		ops = dst[:0]
@@ -677,6 +685,12 @@ func compileUpdateOpsWithMgrInto(dst []compiledUpdateOp, ctx context.Context, as
 					return nil, errGeneratedUpdateWrite(sc.Name)
 				}
 				rowCol = sc
+			}
+		} else if dc != nil {
+			var dcErr error
+			rowCol, dcErr = docConstraintRowColDef(dc, a.Column)
+			if dcErr != nil {
+				return nil, dcErr
 			}
 		}
 		// Check for increment pattern: col = col + delta or col = col - delta.
@@ -857,12 +871,18 @@ func compileUpdateOpsWithMgrInto(dst []compiledUpdateOp, ctx context.Context, as
 	}
 	for _, op := range ops {
 		if op.Kind == updateOpSet && op.RowCol != nil && op.DefaultCol == nil {
+			if dc != nil && op.Val.IsNullOrMissing() && !op.RowCol.Nullable {
+				return nil, errDocNotNullViolation(op.RowCol.Name)
+			}
 			if !op.IsVec && !op.Val.IsNullOrMissing() &&
 				((op.RowCol.Type == collections.RowColString && op.Val.Kind == query.KindString) ||
 					(op.RowCol.Type == collections.RowColBytes && op.Val.Kind == query.KindBytes)) {
 				continue
 			}
 			if _, err := buildTemplateV1PatchForRowColumn(op); err != nil {
+				if dc != nil {
+					return nil, wrapDocNotNullErr(err, op.RowCol.Name)
+				}
 				return nil, err
 			}
 		}
@@ -1115,6 +1135,9 @@ func buildBSONSetFields(ops []compiledUpdateOp) ([]collections.BSONSetField, err
 	fields := make([]collections.BSONSetField, len(ops))
 	for i, op := range ops {
 		if op.Val.IsNullOrMissing() {
+			if op.RowCol != nil && !op.RowCol.Nullable {
+				return nil, errDocNotNullViolation(op.RowCol.Name)
+			}
 			fields[i] = collections.BSONSetField{
 				Key:   op.Path,
 				Value: bson.RawValue{Type: bson.TypeNull},
@@ -1182,6 +1205,13 @@ func applyUpdateSingle(
 		return 0, stats, nil
 
 	case collections.DocumentFormatBSON:
+		if hasDeferredDefaultOps(ops) {
+			var err error
+			ops, err = materializeDeferredDefaultOps(ctx, mgr, col.Meta().Name, ops)
+			if err != nil {
+				return 0, stats, err
+			}
+		}
 		if canUseBSONSet(ops) {
 			fields, err := buildBSONSetFields(ops)
 			if err != nil {
@@ -1209,6 +1239,13 @@ func applyUpdateSingle(
 		return 0, stats, nil
 
 	default:
+		if hasDeferredDefaultOps(ops) {
+			var err error
+			ops, err = materializeDeferredDefaultOps(ctx, mgr, col.Meta().Name, ops)
+			if err != nil {
+				return 0, stats, err
+			}
+		}
 		matched, _, err := col.Update(id, func(current []byte) ([]byte, bool, error) {
 			return patchJSONDocument(current, ops)
 		})
@@ -1347,13 +1384,21 @@ func applyUpdateMultiRowAtomic(
 				matched bool
 				uErr    error
 			)
+			rowOps := allOps[i]
+			if hasDeferredDefaultOps(rowOps) {
+				rowOps, uErr = materializeDeferredDefaultOps(ctx, mgr, colName, rowOps)
+				if uErr != nil {
+					_ = tx.Abort()
+					return 0, stats, uErr
+				}
+			}
 			if format == collections.DocumentFormatBSON {
 				matched, _, uErr = tx.Update(colName, id, func(current []byte) ([]byte, bool, error) {
-					return patchBSONDocument(current, allOps[i])
+					return patchBSONDocument(current, rowOps)
 				})
 			} else {
 				matched, _, uErr = tx.Update(colName, id, func(current []byte) ([]byte, bool, error) {
-					return patchJSONDocument(current, allOps[i])
+					return patchJSONDocument(current, rowOps)
 				})
 				if uErr == nil {
 					stats.JSONPatchUsed++
@@ -1475,6 +1520,13 @@ func applyUpdateChunk(
 		return matched, stats, nil
 
 	case collections.DocumentFormatBSON:
+		if hasDeferredDefaultOps(ops) {
+			var err error
+			ops, err = materializeDeferredDefaultOps(ctx, mgr, col.Meta().Name, ops)
+			if err != nil {
+				return 0, stats, err
+			}
+		}
 		if canUseBSONSet(ops) {
 			fields, err := buildBSONSetFields(ops)
 			if err != nil {
@@ -1536,6 +1588,13 @@ func applyUpdateChunk(
 		return matched, stats, nil
 
 	default:
+		if hasDeferredDefaultOps(ops) {
+			var err error
+			ops, err = materializeDeferredDefaultOps(ctx, mgr, col.Meta().Name, ops)
+			if err != nil {
+				return 0, stats, err
+			}
+		}
 		items := make([]collections.UpdateBatchItem, len(ids))
 		for i, id := range ids {
 			items[i] = collections.UpdateBatchItem{
@@ -1773,6 +1832,9 @@ func applyOpsToMap(m map[string]any, ops []compiledUpdateOp) error {
 	for _, op := range ops {
 		switch op.Kind {
 		case updateOpSet:
+			if op.RowCol != nil && op.Val.IsNullOrMissing() && !op.RowCol.Nullable {
+				return errDocNotNullViolation(op.RowCol.Name)
+			}
 			val := queryValueToGo(op.Val)
 			if op.IsVec {
 				val = op.Vec
@@ -2880,7 +2942,7 @@ func collectionDeclaresTypedColumn(meta collections.CollectionMeta, name string)
 			}
 		}
 	}
-	if rowSchemaHasColumn(meta.Options.RowSchema, name) {
+	if rowSchemaHasColumn(meta.Options.RowSchema, name) || documentConstraintsHasColumn(meta.Options.DocumentConstraints, name) {
 		return true
 	}
 	if layout, err := collections.ResolveTypedStorageLayout(meta); err == nil {
@@ -4831,9 +4893,9 @@ func evalExprToRowValueContext(ctx context.Context, expr Expr, params []ParamVal
 	}
 }
 
-func updateAssignmentsTouchPrimaryKey(schema *collections.RowSchema, assignments []Assignment) bool {
+func updateAssignmentsTouchPrimaryKey(schema *collections.RowSchema, dc *collections.DocumentConstraints, assignments []Assignment) bool {
 	if schema == nil {
-		return false
+		return docConstraintsAssignmentsTouchPK(dc, assignments)
 	}
 	var genPKExpr Expr
 	for _, sc := range schema.Columns {
@@ -6349,6 +6411,28 @@ func evalMultiUpdateOpsCore(
 	schema *collections.RowSchema,
 	usePool bool,
 ) (retOps [][]compiledUpdateOp, lease updateOpsLease, retErr error) {
+	return evalMultiUpdateOpsWithDocConstraintsCore(res, assignments, params, schema, nil, usePool)
+}
+
+func evalMultiUpdateOpsWithDocConstraints(
+	res *multiDMLJoinResult,
+	assignments []Assignment,
+	params []ParamValue,
+	schema *collections.RowSchema,
+	dc *collections.DocumentConstraints,
+) ([][]compiledUpdateOp, error) {
+	ops, _, err := evalMultiUpdateOpsWithDocConstraintsCore(res, assignments, params, schema, dc, false)
+	return ops, err
+}
+
+func evalMultiUpdateOpsWithDocConstraintsCore(
+	res *multiDMLJoinResult,
+	assignments []Assignment,
+	params []ParamValue,
+	schema *collections.RowSchema,
+	dc *collections.DocumentConstraints,
+	usePool bool,
+) (retOps [][]compiledUpdateOp, lease updateOpsLease, retErr error) {
 	defer func() {
 		if retErr != nil {
 			lease.release()
@@ -6388,7 +6472,7 @@ func evalMultiUpdateOpsCore(
 		vecParamIdx = make([]int, nAssign)
 		skipAssign = make([]bool, nAssign)
 	}
-	if schema != nil && nAssign > 0 {
+	if (schema != nil || dc != nil) && nAssign > 0 {
 		rowColCopies = make([]collections.RowColumnDef, nAssign)
 	}
 
@@ -6408,37 +6492,59 @@ func evalMultiUpdateOpsCore(
 		if a.Column == "_id" {
 			return nil, lease, fmt.Errorf("%w: updating _id is not supported", ErrUnsupportedSQL)
 		}
-		if schema != nil {
-			if dot := strings.IndexByte(a.Column, '.'); dot >= 0 {
-				top := a.Column[:dot]
-				sc, ok := rowSchemaColumnByName(schema, top)
-				if !ok {
-					return nil, lease, fmt.Errorf("treedb/sql: unknown column %q for row_schema table", top)
-				}
-				if sc.PrimaryKey {
-					return nil, lease, fmt.Errorf("%w: updating PRIMARY KEY column %q is not supported", ErrUnsupportedSQL, top)
-				}
-				if sc.GeneratedExpr != "" {
-					return nil, lease, errGeneratedUpdateWrite(sc.Name)
-				}
-				if sc.Type != collections.RowColJSON || sc.ArrayElementType != "" {
-					return nil, lease, fmt.Errorf("treedb/sql: nested path %q only allowed on json columns", a.Column)
+		if schema != nil || dc != nil {
+			var (
+				sc    collections.RowColumnDef
+				hasSC bool
+			)
+			if schema != nil {
+				if dot := strings.IndexByte(a.Column, '.'); dot >= 0 {
+					top := a.Column[:dot]
+					col, ok := rowSchemaColumnByName(schema, top)
+					if !ok {
+						return nil, lease, fmt.Errorf("treedb/sql: unknown column %q for row_schema table", top)
+					}
+					if col.PrimaryKey {
+						return nil, lease, fmt.Errorf("%w: updating PRIMARY KEY column %q is not supported", ErrUnsupportedSQL, top)
+					}
+					if col.GeneratedExpr != "" {
+						return nil, lease, errGeneratedUpdateWrite(col.Name)
+					}
+					if col.Type != collections.RowColJSON || col.ArrayElementType != "" {
+						return nil, lease, fmt.Errorf("treedb/sql: nested path %q only allowed on json columns", a.Column)
+					}
+				} else {
+					col, ok := rowSchemaColumnByName(schema, a.Column)
+					if !ok {
+						return nil, lease, fmt.Errorf("treedb/sql: unknown column %q for row_schema table", a.Column)
+					}
+					if col.PrimaryKey {
+						return nil, lease, fmt.Errorf("%w: updating PRIMARY KEY column %q is not supported", ErrUnsupportedSQL, a.Column)
+					}
+					if col.GeneratedExpr != "" {
+						if isDefaultKeywordExpr(a.Value) {
+							skipAssign[i] = true
+							continue
+						}
+						return nil, lease, errGeneratedUpdateWrite(col.Name)
+					}
+					sc = col
+					hasSC = true
 				}
 			} else {
-				sc, ok := rowSchemaColumnByName(schema, a.Column)
-				if !ok {
-					return nil, lease, fmt.Errorf("treedb/sql: unknown column %q for row_schema table", a.Column)
+				rc, dcErr := docConstraintRowColDef(dc, a.Column)
+				if dcErr != nil {
+					return nil, lease, dcErr
 				}
-				if sc.PrimaryKey {
-					return nil, lease, fmt.Errorf("%w: updating PRIMARY KEY column %q is not supported", ErrUnsupportedSQL, a.Column)
-				}
-				if sc.GeneratedExpr != "" {
-					if isDefaultKeywordExpr(a.Value) {
-						skipAssign[i] = true
-						continue
+				if rc != nil {
+					if rc.PrimaryKey {
+						return nil, lease, fmt.Errorf("%w: updating PRIMARY KEY column %q is not supported", ErrUnsupportedSQL, a.Column)
 					}
-					return nil, lease, errGeneratedUpdateWrite(sc.Name)
+					sc = *rc
+					hasSC = true
 				}
+			}
+			if hasSC {
 				rowColCopies[i] = sc
 				rowCols[i] = &rowColCopies[i]
 				if isDefaultKeywordExpr(a.Value) && (a.parentDefaultCol != nil || sc.DefaultExpr != "") {
@@ -6649,7 +6755,13 @@ func evalMultiUpdateOpsCore(
 				return nil, lease, err
 			}
 			if rowCols[i] != nil && op.DefaultCol == nil {
+				if dc != nil && op.Val.IsNullOrMissing() && !op.RowCol.Nullable {
+					return nil, lease, errDocNotNullViolation(op.RowCol.Name)
+				}
 				if _, err := buildTemplateV1PatchForRowColumn(op); err != nil {
+					if dc != nil {
+						return nil, lease, wrapDocNotNullErr(err, op.RowCol.Name)
+					}
 					return nil, lease, err
 				}
 			}

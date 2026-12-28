@@ -3285,7 +3285,11 @@ func (c *sqlConn) execInsertReturningInTx(
 		return rows, nil
 	}
 
-	ids, docs, err := prepareInsertDocsWithMgr(ctx, c.connector.mgr, effectiveStmt, params, format, idColIdx, docColIdx)
+	if err := docConstraintsRejectRawDoc(meta, effectiveStmt, docColIdx); err != nil {
+		return nil, err
+	}
+
+	ids, docs, err := prepareInsertDocsWithMeta(c.withStagedSerialCtx(ctx, c.activeTx, effectiveStmt.Table), c.connector.mgr, col, meta, effectiveStmt, params, format, idColIdx, docColIdx)
 	if err != nil {
 		return nil, err
 	}
@@ -3387,8 +3391,10 @@ func (c *sqlConn) execUpdateReturningInTx(
 	if err != nil {
 		return nil, err
 	}
-	if err := rejectUnsupportedDocumentConstraintsSQLWrite(meta); err != nil {
-		return nil, err
+	if meta.Options.RowSchema == nil {
+		if err := docConstraintsRejectPKUpdate(meta.Options.DocumentConstraints, stmt.Table, stmt.Assignments); err != nil {
+			return nil, err
+		}
 	}
 	col := openCollectionSharedOptionalInTx(c.connector.mgr, c.activeTx, stmt.Table)
 	format := docFormatForTx(col, meta)
@@ -3428,7 +3434,7 @@ func (c *sqlConn) execUpdateReturningInTx(
 			if err != nil {
 				return nil, err
 			}
-			perRowOps, err = evalMultiUpdateOps(joinRes, stmt.Assignments, params, meta.Options.RowSchema)
+			perRowOps, err = evalMultiUpdateOpsWithDocConstraints(joinRes, stmt.Assignments, params, meta.Options.RowSchema, meta.Options.DocumentConstraints)
 			if err != nil {
 				return nil, err
 			}
@@ -3459,7 +3465,7 @@ func (c *sqlConn) execUpdateReturningInTx(
 			ctx = ensureColumnDefaultStatementCtx(ctx)
 			var err error
 			var singleOpsStack [4]compiledUpdateOp
-			singleOps, err = compileUpdateOpsWithMgrInto(singleOpsStack[:0], ctx, stmt.Assignments, params, meta.Options.RowSchema, c.connector.mgr, stmt.Table)
+			singleOps, err = compileUpdateOpsWithDocConstraintsInto(singleOpsStack[:0], ctx, stmt.Assignments, params, meta.Options.RowSchema, meta.Options.DocumentConstraints, c.connector.mgr, stmt.Table)
 			if err != nil {
 				return nil, err
 			}
@@ -3524,7 +3530,7 @@ func (c *sqlConn) execUpdateReturningInTx(
 			}
 		}
 		newID := id
-		if updateAssignmentsTouchPrimaryKey(meta.Options.RowSchema, stmt.Assignments) && changed && meta.Options.RowSchema != nil {
+		if updateAssignmentsTouchPrimaryKey(meta.Options.RowSchema, meta.Options.DocumentConstraints, stmt.Assignments) && changed && meta.Options.RowSchema != nil {
 			schema := meta.Options.RowSchema
 			nt, err := extractSchemaTupleFromTxDoc(col, format, repl, patchedJSON, len(patchedJSON) > 0, id, schema)
 			if err != nil {
@@ -3618,7 +3624,7 @@ func (c *sqlConn) execUpdateReturningInTx(
 		return nil, err
 	}
 	hasConstraints := c.tableHasConstraintsInTx(c.activeTx, stmt.Table, true)
-	touchesPK := updateAssignmentsTouchPrimaryKey(meta.Options.RowSchema, stmt.Assignments)
+	touchesPK := updateAssignmentsTouchPrimaryKey(meta.Options.RowSchema, meta.Options.DocumentConstraints, stmt.Assignments)
 	var (
 		oldTuples [][]query.Value
 		newTuples [][]query.Value
@@ -4078,7 +4084,11 @@ func execInsertInTx(
 		return int64(len(ids)), nil
 	}
 
-	ids, docs, err := prepareInsertDocsWithMgr(ctx, mgr, stmt, params, format, idColIdx, docColIdx)
+	if err := docConstraintsRejectRawDoc(meta, stmt, docColIdx); err != nil {
+		return 0, err
+	}
+
+	ids, docs, err := prepareInsertDocsWithMeta(conn.withStagedSerialCtx(ctx, tx, stmt.Table), mgr, col, meta, stmt, params, format, idColIdx, docColIdx)
 	if err != nil {
 		return 0, err
 	}
@@ -4775,7 +4785,12 @@ func execUpdateInTx(
 	hasChecks := meta.Options.RowSchema != nil && len(meta.Options.RowSchema.CheckConstraints) > 0
 	hasFKs := conn != nil && conn.tableHasForeignKeysInTx(tx, stmt.Table)
 	hasConstraints := conn != nil && (hasChecks || hasFKs)
-	touchesPK := updateAssignmentsTouchPrimaryKey(meta.Options.RowSchema, stmt.Assignments)
+	if meta.Options.RowSchema == nil {
+		if err := docConstraintsRejectPKUpdate(meta.Options.DocumentConstraints, stmt.Table, stmt.Assignments); err != nil {
+			return 0, err
+		}
+	}
+	touchesPK := updateAssignmentsTouchPrimaryKey(meta.Options.RowSchema, meta.Options.DocumentConstraints, stmt.Assignments)
 	partGuard := childPartitionBoundsGuardFromCtx(ctx, stmt.Table)
 	hasStagedTableDDL := false
 	if tx != nil && tx.HasStagedDDL() {
@@ -5243,7 +5258,7 @@ func execUpdateInTx(
 			return 0, err
 		}
 		defer joinRes.releaseJoinedSlab()
-		perRowOps, opsLease, err = evalMultiUpdateOpsCore(joinRes, stmt.Assignments, params, meta.Options.RowSchema, true)
+		perRowOps, opsLease, err = evalMultiUpdateOpsWithDocConstraintsCore(joinRes, stmt.Assignments, params, meta.Options.RowSchema, meta.Options.DocumentConstraints, true)
 		joinRes.releaseJoinedSlab()
 		if err != nil {
 			return 0, err
@@ -5257,7 +5272,7 @@ func execUpdateInTx(
 		updScratch = acquireSQLSingleUpdateScratch()
 		defer releaseSQLSingleUpdateScratch(updScratch)
 		var err error
-		singleOps, err = compileUpdateOpsWithMgrInto(updScratch.opsBuf[:0], ctx, stmt.Assignments, params, meta.Options.RowSchema, mgr, stmt.Table)
+		singleOps, err = compileUpdateOpsWithDocConstraintsInto(updScratch.opsBuf[:0], ctx, stmt.Assignments, params, meta.Options.RowSchema, meta.Options.DocumentConstraints, mgr, stmt.Table)
 		if err != nil {
 			return 0, err
 		}

@@ -765,7 +765,8 @@ func catalogColumnsForRelation(ec *extendedExecCtx, relName string, useExtendedS
 	if ec != nil && ec.mgr != nil {
 		if meta, err := viewSourceMeta(ec.ctx, ec.mgr, relName); err == nil {
 			hasExplicitSchema := (meta.Options.RowSchema != nil && len(meta.Options.RowSchema.Columns) > 0) ||
-				meta.Options.DeclaredColumns != nil
+				meta.Options.DeclaredColumns != nil ||
+				(meta.Options.DocumentConstraints != nil && len(meta.Options.DocumentConstraints.Columns) > 0)
 			if !hasExplicitSchema && useExtendedSchemaless {
 				col, openErr := ec.mgr.OpenCollection(relName)
 				if openErr != nil {

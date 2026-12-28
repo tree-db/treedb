@@ -500,4 +500,99 @@ func TestDocumentConstraintsSQLWriteGuard(t *testing.T) {
 		}
 		t.Fatalf("doc_sidecar_prec age DatabaseTypeName() = %q, want INTEGER", got)
 	}
+
+	// 18. Extended query materialization (loadCollectionToMemTable) must preserve
+	//     declared SQL types (INTEGER vs BIGINT) for both LIMIT 0 and populated rows.
+	extEmptyRows, err := db.Query(`SELECT age, row_number() OVER () AS rn FROM doc_typed_win LIMIT 0`)
+	if err != nil {
+		t.Fatalf("extended LIMIT 0 query: %v", err)
+	}
+	extEmptyTypes, err := extEmptyRows.ColumnTypes()
+	_ = extEmptyRows.Close()
+	if err != nil {
+		t.Fatalf("extended LIMIT 0 ColumnTypes(): %v", err)
+	}
+	if len(extEmptyTypes) != 2 || extEmptyTypes[0].DatabaseTypeName() != "INTEGER" {
+		got := make([]string, len(extEmptyTypes))
+		for i, ct := range extEmptyTypes {
+			got[i] = ct.DatabaseTypeName()
+		}
+		t.Fatalf("extended LIMIT 0 types = %v, want [INTEGER ...]", got)
+	}
+
+	winCol, err := mgr.OpenCollection("doc_typed_win")
+	if err != nil {
+		t.Fatalf("OpenCollection(doc_typed_win): %v", err)
+	}
+	if _, err := winCol.Insert([]byte("r1"), []byte(`{"id":1,"age":42,"label":"hi"}`)); err != nil {
+		t.Fatalf("winCol.Insert: %v", err)
+	}
+	extPopRows, err := db.Query(`SELECT age, row_number() OVER () AS rn FROM doc_typed_win`)
+	if err != nil {
+		t.Fatalf("extended populated query: %v", err)
+	}
+	extPopTypes, err := extPopRows.ColumnTypes()
+	if err != nil {
+		_ = extPopRows.Close()
+		t.Fatalf("extended populated ColumnTypes(): %v", err)
+	}
+	if !extPopRows.Next() {
+		_ = extPopRows.Close()
+		t.Fatal("extended populated query returned 0 rows, want 1")
+	}
+	var gotAge int64
+	var gotRN int64
+	if err := extPopRows.Scan(&gotAge, &gotRN); err != nil {
+		_ = extPopRows.Close()
+		t.Fatalf("extended populated Scan: %v", err)
+	}
+	_ = extPopRows.Close()
+	if gotAge != 42 || gotRN != 1 {
+		t.Fatalf("extended populated row = (%d, %d), want (42, 1)", gotAge, gotRN)
+	}
+	if len(extPopTypes) != 2 || extPopTypes[0].DatabaseTypeName() != "INTEGER" {
+		got := make([]string, len(extPopTypes))
+		for i, ct := range extPopTypes {
+			got[i] = ct.DatabaseTypeName()
+		}
+		t.Fatalf("extended populated types = %v, want [INTEGER ...]", got)
+	}
+
+	// 19. View over a constrained document collection with nil DeclaredColumns
+	//     must inherit declared SQL type (integer / int4) and NOT NULL in both
+	//     pg_attribute and information_schema.columns.
+	_, err = mgr.CreateCollection(&collections.CollectionMeta{
+		Name: "doc_view_typed",
+		Options: collections.CollectionOptions{
+			Engine:         collections.EngineDocument,
+			DocumentFormat: collections.DocumentFormatJSON,
+			DocumentConstraints: &collections.DocumentConstraints{
+				Columns: []collections.DocumentColumnConstraint{
+					{Name: "id", Type: collections.RowColInt64, DeclaredType: "BIGINT", NotNull: true, PrimaryKey: true},
+					{Name: "age", Type: collections.RowColInt64, DeclaredType: "INTEGER", NotNull: true},
+				},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateCollection(doc_view_typed): %v", err)
+	}
+	if _, err := db.Exec(`CREATE VIEW doc_view_typed_v AS SELECT age FROM doc_view_typed`); err != nil {
+		t.Fatalf("CREATE VIEW doc_view_typed_v: %v", err)
+	}
+	var attTypID int64
+	var attNotNull bool
+	if err := db.QueryRow(`SELECT a.atttypid, a.attnotnull FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid WHERE c.relname = 'doc_view_typed_v' AND a.attname = 'age'`).Scan(&attTypID, &attNotNull); err != nil {
+		t.Fatalf("pg_attribute query for doc_view_typed_v.age: %v", err)
+	}
+	if attTypID != 23 || !attNotNull {
+		t.Fatalf("pg_attribute doc_view_typed_v.age = (atttypid=%d, attnotnull=%v), want (23, true)", attTypID, attNotNull)
+	}
+	var infoDataType, infoUDTName, infoIsNullable string
+	if err := db.QueryRow(`SELECT data_type, udt_name, is_nullable FROM information_schema.columns WHERE table_name = 'doc_view_typed_v' AND column_name = 'age'`).Scan(&infoDataType, &infoUDTName, &infoIsNullable); err != nil {
+		t.Fatalf("information_schema.columns query for doc_view_typed_v.age: %v", err)
+	}
+	if infoDataType != "integer" || infoUDTName != "int4" || infoIsNullable != "NO" {
+		t.Fatalf("information_schema.columns doc_view_typed_v.age = (%q, %q, %q), want (integer, int4, NO)", infoDataType, infoUDTName, infoIsNullable)
+	}
 }

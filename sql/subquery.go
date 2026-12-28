@@ -3062,6 +3062,16 @@ func (ec *extendedExecCtx) loadCollectionToMemTable(col *collections.Collection,
 					}
 				}
 			}
+		} else if dc := meta.Options.DocumentConstraints; dc != nil && len(dc.Columns) > 0 {
+			for _, cc := range dc.Columns {
+				if slot, ok := tbl.colIndex[cc.Name]; ok {
+					column := cc.ToRowColumnDef()
+					setMemScalarType(&tbl.scalarTypes, slot, sqlTypeToMemScalarString(TypeFromRowColumn(column)))
+					if st := canonicalRowColumnSQLType(column); st != "" {
+						setMemScalarType(&tbl.dbTypes, slot, st)
+					}
+				}
+			}
 		}
 		tbl.rows = make([][]query.Value, 0, len(res.Rows))
 		for _, r := range res.Rows {

@@ -21,8 +21,8 @@ type nativeMutationCustody struct {
 	cleanup           rootpublication.SemanticCleanup
 	domains           []*nativeDomainState
 	collections       []*nativeCollectionState
-	inlineDomains     [1]*nativeDomainState
-	inlineCollections [1]*nativeCollectionState
+	inlineDomains     [2]*nativeDomainState
+	inlineCollections [2]*nativeCollectionState
 	leaseStorage      memtable.COWExternalLease
 	refundStorage     nativeEngineRefund
 	refund            *nativeEngineRefund

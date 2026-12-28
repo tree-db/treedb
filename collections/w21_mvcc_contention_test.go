@@ -300,7 +300,7 @@ func TestW21PruneWaiterHolderSkipsWaitMuWhenUncontended(t *testing.T) {
 	tbl.waitMu.Lock()
 	w, exists := tbl.waiting[waiterHot]
 	tbl.waitMu.Unlock()
-	if !exists || len(w.holders) != 1 || w.holders[0] != holderHot {
+	if !exists || w.numHolders() != 1 || w.holderAt(0) != holderHot {
 		t.Fatalf("expected waiterHot still waiting on holderHot, got exists=%v waiter=%+v", exists, w)
 	}
 
@@ -335,9 +335,9 @@ func TestW21DetectDeadlockZeroAllocsAndNoPointerPinning(t *testing.T) {
 	txTarget := &Transaction{}
 
 	// Chain: txB -> txC -> txD -> txA (cycle when self=txA), plus branch txC -> txTarget.
-	tbl.waiting[txB] = txnRowLockWaiter{key: k1, mode: RowLockModeUpdate, holders: []*Transaction{txC}}
-	tbl.waiting[txC] = txnRowLockWaiter{key: k2, mode: RowLockModeUpdate, holders: []*Transaction{txD}}
-	tbl.waiting[txD] = txnRowLockWaiter{key: k3, mode: RowLockModeUpdate, holders: []*Transaction{txA}}
+	tbl.waiting[txB] = makeTxnRowLockWaiter(k1, RowLockModeUpdate, []*Transaction{txC})
+	tbl.waiting[txC] = makeTxnRowLockWaiter(k2, RowLockModeUpdate, []*Transaction{txD})
+	tbl.waiting[txD] = makeTxnRowLockWaiter(k3, RowLockModeUpdate, []*Transaction{txA})
 
 	startHolders := []*Transaction{txB}
 	extraNode := &txnRowLockQueueNode{tx: txTarget}
@@ -554,9 +554,9 @@ func BenchmarkW21DetectDeadlockLocked(b *testing.B) {
 	txB := &Transaction{}
 	txC := &Transaction{}
 	txD := &Transaction{}
-	tbl.waiting[txB] = txnRowLockWaiter{key: k1, mode: RowLockModeUpdate, holders: []*Transaction{txC}}
-	tbl.waiting[txC] = txnRowLockWaiter{key: k2, mode: RowLockModeUpdate, holders: []*Transaction{txD}}
-	tbl.waiting[txD] = txnRowLockWaiter{key: k3, mode: RowLockModeUpdate, holders: []*Transaction{txA}}
+	tbl.waiting[txB] = makeTxnRowLockWaiter(k1, RowLockModeUpdate, []*Transaction{txC})
+	tbl.waiting[txC] = makeTxnRowLockWaiter(k2, RowLockModeUpdate, []*Transaction{txD})
+	tbl.waiting[txD] = makeTxnRowLockWaiter(k3, RowLockModeUpdate, []*Transaction{txA})
 	startHolders := []*Transaction{txB}
 
 	// Warm scratch once.

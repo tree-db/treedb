@@ -807,3 +807,125 @@ func TestLazyDictDistinct_MixedGranulesPrunePayloadBeforeDecode(t *testing.T) {
 		t.Fatalf("expected budgeted query to keep LIKE in PREWHERE and prune miss-only granule: stats=%+v", captured)
 	}
 }
+
+// Regression test: unbounded COUNT(*) keeps cheap positive LIKE predicates
+// (exact/prefix/match-all) in the zone phase ahead of large NOT LIKE scans,
+// skips them in evalPartDictLikePrefilter, and defers only substring/suffix/
+// general/case-insensitive positive LIKE predicates to PartDictFilter.
+func TestCountOnly_CheapPositiveLikeKeptInZoneAndSkippedByPartDictFilter(t *testing.T) {
+	if !isCheapPositiveLikeZonePred(collections.ColumnZonePredicate{Op: collections.ColumnZoneOpLike, IsString: true, StrVal: "abc%"}) {
+		t.Fatal("expected prefix LIKE to be classified cheap")
+	}
+	if !isCheapPositiveLikeZonePred(collections.ColumnZonePredicate{Op: collections.ColumnZoneOpLike, IsString: true, StrVal: "exact"}) {
+		t.Fatal("expected exact LIKE to be classified cheap")
+	}
+	if !isCheapPositiveLikeZonePred(collections.ColumnZonePredicate{Op: collections.ColumnZoneOpLike, IsString: true, StrVal: "%"}) {
+		t.Fatal("expected match-all LIKE to be classified cheap")
+	}
+	for _, pat := range []string{"%mid%", "%suf", "a_b", "a%b"} {
+		if isCheapPositiveLikeZonePred(collections.ColumnZonePredicate{Op: collections.ColumnZoneOpLike, IsString: true, StrVal: pat}) {
+			t.Fatalf("expected pattern %q NOT to be classified cheap", pat)
+		}
+	}
+	if isCheapPositiveLikeZonePred(collections.ColumnZonePredicate{Op: collections.ColumnZoneOpLike, IsString: true, StrVal: "abc%", CaseInsensitive: true}) {
+		t.Fatal("expected case-insensitive prefix ILIKE NOT to be classified cheap")
+	}
+	if isCheapPositiveLikeZonePred(collections.ColumnZonePredicate{Op: collections.ColumnZoneOpLike, IsString: true, StrVal: "abc%", Negated: true}) {
+		t.Fatal("expected negated NOT LIKE NOT to be classified cheap")
+	}
+
+	// Verify evalPartDictLikePrefilter skips cheap prefix LIKE (leaving LUT nil)
+	// and only builds the deferred substring LIKE LUT.
+	colNames := []string{"Kind", "Title"}
+	preds := []columnarFastPred{
+		{kind: colPredDictLike, slotIdx: 0, likeFast: likeFastPrefix, likeNeedle: []byte("abc")},
+		{kind: colPredDictLike, slotIdx: 1, likeFast: likeFastContains, likeNeedle: []byte("hit")},
+	}
+	var cache columnarPartLUTCache
+	lookedUpKind := false
+	ok := cache.evalPartDictLikePrefilter(colNames, preds, 3, 11, 0, func(name string) (collections.ProjectedColumnSlice, bool) {
+		switch name {
+		case "Kind":
+			lookedUpKind = true
+			return collections.ProjectedColumnSlice{Name: "Kind", Kind: collections.ProjectedColumnString, Dict: []string{"other"}}, true
+		case "Title":
+			return collections.ProjectedColumnSlice{Name: "Title", Kind: collections.ProjectedColumnString, Dict: []string{"hit-item", "miss"}}, true
+		default:
+			return collections.ProjectedColumnSlice{}, false
+		}
+	})
+	if !ok {
+		t.Fatal("expected evalPartDictLikePrefilter to accept part when deferred Title LIKE matches (Kind skipped)")
+	}
+	if lookedUpKind || cache.luts[0] != nil {
+		t.Fatalf("expected cheap prefix Kind LIKE skipped by evalPartDictLikePrefilter (lookedUp=%v lut_nil=%v)", lookedUpKind, cache.luts[0] == nil)
+	}
+	if cache.luts[1] == nil || cache.lutHits[1] != 1 {
+		t.Fatalf("expected deferred substring Title LIKE LUT with 1 hit, got lut_nil=%v hits=%d", cache.luts[1] == nil, cache.lutHits[1])
+	}
+
+	// End-to-end: Kind LIKE 'rare:%' (prefix) before BigText NOT LIKE '%excluded%'
+	// rejects the part cleanly in the zone phase with 0 rows examined.
+	ctx := context.Background()
+	d, cleanup, err := treedb.OpenBackendWithCachedLeafLog(treedb.Options{Dir: t.TempDir()})
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	defer func() {
+		_ = d.Close()
+		cleanup()
+	}()
+	mgr := collections.NewCollectionManager(d)
+	var colOpts collections.CollectionOptions
+	if err := json.Unmarshal([]byte(`{
+		"document_format": "json",
+		"primary_layout": "column_shredded",
+		"column_store": {
+			"enabled": true,
+			"retained_payload": "non-column",
+			"profile_support": "benchmark-relaxed",
+			"columns": [
+				{"name": "Kind", "path": "Kind", "value_type": "string", "dictionary": true, "nullable": false, "owner": "typed_column_part"},
+				{"name": "BigText", "path": "BigText", "value_type": "string", "dictionary": true, "nullable": false, "owner": "typed_column_part"}
+			]
+		}
+	}`), &colOpts); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if _, err := mgr.CreateCollection(&collections.CollectionMeta{Name: "cheap_like_zone", Options: colOpts}); err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	col, err := mgr.OpenCollection("cheap_like_zone")
+	if err != nil {
+		t.Fatalf("open col: %v", err)
+	}
+	var ids, docs [][]byte
+	for i := 0; i < 64; i++ {
+		ids = append(ids, []byte(fmt.Sprintf("r-%03d", i)))
+		docs = append(docs, []byte(fmt.Sprintf(`{"Kind":"common-%d","BigText":"payload-%d"}`, i%4, i)))
+	}
+	if _, err := col.InsertBatch(ids, docs); err != nil {
+		t.Fatalf("InsertBatch: %v", err)
+	}
+	q := QueryPlan{
+		Filter: And(
+			Like(Field("Kind"), "rare:%"),
+			&Expr{Kind: ExprLike, Child: Field("BigText"), Pattern: "%excluded%", Negated: true},
+		),
+		GroupBy: &GroupBySpec{Aggs: []AggSpec{{Name: "c", Op: AggCountStar}}},
+	}
+	cp, err := Compile(col, mgr, q, QueryOptions{NullSemantics: NullSemanticsSQL, Workers: 1})
+	if err != nil {
+		t.Fatalf("compile: %v", err)
+	}
+	res, err := cp.Execute(ctx)
+	if err != nil {
+		t.Fatalf("execute: %v", err)
+	}
+	if len(res.Rows) != 1 || res.Rows[0].Values[0].I64 != 0 {
+		t.Fatalf("got=%+v want=0", res.Rows)
+	}
+	if res.Stats.PartsTotal == 0 || res.Stats.PartsPruned != res.Stats.PartsTotal || res.Stats.RowsExamined != 0 {
+		t.Fatalf("expected zone pruning of all parts before row decode: stats=%+v", res.Stats)
+	}
+}

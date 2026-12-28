@@ -30,6 +30,7 @@ func isClickBenchURLHostRegexp(pat string, replBytes []byte) bool {
 const (
 	swarLo01       = uint64(0x0101010101010101)
 	swarSlashMask  = uint64(0x2F2F2F2F2F2F2F2F) // '/'
+	swarNLMask     = uint64(0x0A0A0A0A0A0A0A0A) // '\n'
 	urlHTTPPrefix  = uint64('h') | uint64('t')<<8 | uint64('t')<<16 | uint64('p')<<24 | uint64(':')<<32 | uint64('/')<<40 | uint64('/')<<48
 	urlHTTPSPrefix = uint64('h') | uint64('t')<<8 | uint64('t')<<16 | uint64('p')<<24 | uint64('s')<<32 | uint64(':')<<40 | uint64('/')<<48 | uint64('/')<<56
 	urlWWWDotU32   = uint32('w') | uint32('w')<<8 | uint32('w')<<16 | uint32('.')<<24
@@ -159,8 +160,23 @@ func extractURLHostBytes(src []byte) ([]byte, bool) {
 	// RE2 '.' without (?s) matches every rune except '\n', and '$' without (?m)
 	// matches only end-of-text. Any '\n' after the first '/' prevents a match.
 	// bytes.IndexByte uses AVX2/NEON assembly for high-throughput tail scanning.
-	if slashPos+1 < n && bytes.IndexByte(src[slashPos+1:], '\n') >= 0 {
-		return nil, false
+	if slashPos+1 < n {
+		j := slashPos + 1
+		if n-j <= 32 {
+			for ; j+8 <= n; j += 8 {
+				x := binary.LittleEndian.Uint64(src[j:j+8]) ^ swarNLMask
+				if (x-swarLo01)&^x&swarHighBitMask != 0 {
+					return nil, false
+				}
+			}
+			for ; j < n; j++ {
+				if src[j] == '\n' {
+					return nil, false
+				}
+			}
+		} else if bytes.IndexByte(src[j:], '\n') >= 0 {
+			return nil, false
+		}
 	}
 	return src[pos:slashPos], true
 }

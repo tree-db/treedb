@@ -61,22 +61,35 @@ type StreamingPutBackend interface {
 	PutReader(ctx context.Context, key string, r io.Reader, size int64, contentType string) (etag string, err error)
 }
 
-var (
-	_ Backend              = (*HTTPBackend)(nil)
-	_ VerifiedRangeBackend = (*HTTPBackend)(nil)
-	_ GetWithETagBackend   = (*HTTPBackend)(nil)
-	_ ConditionalBackend   = (*HTTPBackend)(nil)
-	_ DeleteBackend        = (*HTTPBackend)(nil)
-	_ StreamingPutBackend  = (*HTTPBackend)(nil)
-	_ ListBackend          = (*HTTPBackend)(nil)
+// ConditionalStreamingPutBackend is an optional Backend extension that streams
+// conditional create uploads from an io.Reader without buffering the entire
+// payload in Go heap when size is known (size >= 0).
+type ConditionalStreamingPutBackend interface {
+	// PutReaderIfAbsent creates key only if it does not already exist,
+	// streaming payload bytes from r without buffering the full payload in
+	// heap when size >= 0. Returns the committed normalized ETag on success or
+	// ErrPreconditionFailed if key already exists.
+	PutReaderIfAbsent(ctx context.Context, key string, r io.Reader, size int64, contentType string) (etag string, err error)
+}
 
-	_ Backend              = (*FSBackend)(nil)
-	_ VerifiedRangeBackend = (*FSBackend)(nil)
-	_ GetWithETagBackend   = (*FSBackend)(nil)
-	_ ConditionalBackend   = (*FSBackend)(nil)
-	_ DeleteBackend        = (*FSBackend)(nil)
-	_ StreamingPutBackend  = (*FSBackend)(nil)
-	_ ListBackend          = (*FSBackend)(nil)
+var (
+	_ Backend                        = (*HTTPBackend)(nil)
+	_ VerifiedRangeBackend           = (*HTTPBackend)(nil)
+	_ GetWithETagBackend             = (*HTTPBackend)(nil)
+	_ ConditionalBackend             = (*HTTPBackend)(nil)
+	_ DeleteBackend                  = (*HTTPBackend)(nil)
+	_ StreamingPutBackend            = (*HTTPBackend)(nil)
+	_ ConditionalStreamingPutBackend = (*HTTPBackend)(nil)
+	_ ListBackend                    = (*HTTPBackend)(nil)
+
+	_ Backend                        = (*FSBackend)(nil)
+	_ VerifiedRangeBackend           = (*FSBackend)(nil)
+	_ GetWithETagBackend             = (*FSBackend)(nil)
+	_ ConditionalBackend             = (*FSBackend)(nil)
+	_ DeleteBackend                  = (*FSBackend)(nil)
+	_ StreamingPutBackend            = (*FSBackend)(nil)
+	_ ConditionalStreamingPutBackend = (*FSBackend)(nil)
+	_ ListBackend                    = (*FSBackend)(nil)
 )
 
 func normalizeETag(etag string) string {
@@ -276,6 +289,18 @@ func (b *HTTPBackend) PutIfMatch(ctx context.Context, key string, data []byte, c
 // size <= 16 MiB are pre-hashed for strict SigV4 payload verification, while
 // non-seekable or >16 MiB readers use X-Amz-Content-Sha256: UNSIGNED-PAYLOAD.
 func (b *HTTPBackend) PutReader(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return b.putReader(ctx, key, r, size, contentType, "", "")
+}
+
+// PutReaderIfAbsent creates key using HTTP PUT with If-None-Match: *,
+// streaming payload bytes from r without buffering the full payload in heap.
+// HTTP 412 and S3 ConditionalRequestConflict HTTP 409 responses are mapped to
+// ErrPreconditionFailed.
+func (b *HTTPBackend) PutReaderIfAbsent(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	return b.putReader(ctx, key, r, size, contentType, "If-None-Match", "*")
+}
+
+func (b *HTTPBackend) putReader(ctx context.Context, key string, r io.Reader, size int64, contentType, condHeader, condValue string) (string, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -297,6 +322,11 @@ func (b *HTTPBackend) PutReader(ctx context.Context, key string, r io.Reader, si
 	b.applyHeaders(req)
 	if contentType != "" {
 		req.Header.Set("Content-Type", contentType)
+	}
+	if condHeader != "" {
+		req.Header.Del("If-Match")
+		req.Header.Del("If-None-Match")
+		req.Header.Set(condHeader, condValue)
 	}
 	presetHash := strings.TrimSpace(req.Header.Get("X-Amz-Content-Sha256"))
 
@@ -407,15 +437,109 @@ func (b *HTTPBackend) PutReader(ctx context.Context, key string, r io.Reader, si
 	}
 	switch resp.StatusCode {
 	case http.StatusOK, http.StatusCreated, http.StatusNoContent:
+		etag := normalizeETag(resp.Header.Get("ETag"))
+		if condHeader != "" && etag == "" {
+			return "", fmt.Errorf("objstore: conditional PUT %q (%s: %s) committed (status %d) without returning an ETag", key, condHeader, condValue, resp.StatusCode)
+		}
 		if advanceSeeker != nil {
 			if _, seekErr := advanceSeeker.Seek(advanceTo, io.SeekStart); seekErr != nil {
 				return "", fmt.Errorf("objstore: advance PutReader cursor for %q: %w", key, seekErr)
 			}
 		}
-		return normalizeETag(resp.Header.Get("ETag")), nil
-	default:
-		return "", fmt.Errorf("objstore: PUT %q failed with status %d", key, resp.StatusCode)
+		return etag, nil
+	case http.StatusPreconditionFailed:
+		if condHeader != "" {
+			return "", fmt.Errorf("%w: PUT %q (%s: %s) status %d", ErrPreconditionFailed, key, condHeader, condValue, resp.StatusCode)
+		}
+	case http.StatusConflict:
+		if condHeader != "" {
+			errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+			if isS3ConditionalConflictBody(errBody) {
+				return "", fmt.Errorf("%w: PUT %q (%s: %s) status %d (ConditionalRequestConflict)", ErrPreconditionFailed, key, condHeader, condValue, resp.StatusCode)
+			}
+		}
+	case http.StatusNotFound:
+		if condHeader == "If-Match" {
+			return "", fmt.Errorf("%w: PUT %q (%s: %s) status %d", ErrPreconditionFailed, key, condHeader, condValue, resp.StatusCode)
+		}
 	}
+	return "", fmt.Errorf("objstore: PUT %q failed with status %d", key, resp.StatusCode)
+}
+
+func (b *FSBackend) linkTempFileIfAbsentLocked(key, cleanKey, full, tmpPath string, info os.FileInfo, etag string) (published bool, err error) {
+	if _, statErr := os.Stat(full); statErr == nil {
+		return false, fmt.Errorf("%w: key %q already exists", ErrPreconditionFailed, key)
+	} else if !errors.Is(statErr, os.ErrNotExist) {
+		return false, statErr
+	}
+
+	if linkErr := os.Link(tmpPath, full); linkErr != nil {
+		if errors.Is(linkErr, os.ErrExist) {
+			return false, fmt.Errorf("%w: key %q already exists", ErrPreconditionFailed, key)
+		}
+		// Fallback for filesystems without hard-link support (e.g. some Windows
+		// or FUSE mounts): root lock serializes writers and os.Rename publishes
+		// complete synced bytes atomically.
+		if _, statErr := os.Stat(full); statErr == nil {
+			return false, fmt.Errorf("%w: key %q already exists", ErrPreconditionFailed, key)
+		} else if !errors.Is(statErr, os.ErrNotExist) {
+			return false, statErr
+		}
+		if renameErr := os.Rename(tmpPath, full); renameErr != nil {
+			return false, renameErr
+		}
+	} else {
+		_ = os.Remove(tmpPath)
+	}
+
+	b.cachePublishedETag(cleanKey, info, etag)
+	return true, nil
+}
+
+func (b *FSBackend) writeTempFileReader(dir, key string, r io.Reader, size int64) (string, os.FileInfo, string, error) {
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return "", nil, "", err
+	}
+	tmp, err := os.CreateTemp(dir, ".objstore-*.tmp")
+	if err != nil {
+		return "", nil, "", err
+	}
+	tmpPath := tmp.Name()
+	keep := false
+	defer func() {
+		if !keep {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+
+	h := sha256.New()
+	if size > 0 {
+		n, copyErr := io.Copy(io.MultiWriter(tmp, h), &exactSizeReader{r: r, remaining: size})
+		if copyErr != nil {
+			_ = tmp.Close()
+			return "", nil, "", copyErr
+		}
+		if n != size {
+			_ = tmp.Close()
+			return "", nil, "", fmt.Errorf("objstore: PutReader short read for %q: got %d bytes, want %d", key, n, size)
+		}
+	}
+	if b.publicFiles {
+		if err := tmp.Chmod(0644); err != nil {
+			_ = tmp.Close()
+			return "", nil, "", err
+		}
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return "", nil, "", err
+	}
+	info, _ := tmp.Stat()
+	if err := tmp.Close(); err != nil {
+		return "", nil, "", err
+	}
+	keep = true
+	return tmpPath, info, `"` + hex.EncodeToString(h.Sum(nil)) + `"`, nil
 }
 
 // PutIfAbsent atomically creates key on the local filesystem only if it does
@@ -450,34 +574,11 @@ func (b *FSBackend) PutIfAbsent(ctx context.Context, key string, data []byte, _ 
 	}
 	defer unlock()
 
-	if _, statErr := os.Stat(full); statErr == nil {
-		return "", fmt.Errorf("%w: key %q already exists", ErrPreconditionFailed, key)
-	} else if !errors.Is(statErr, os.ErrNotExist) {
-		return "", statErr
+	published, err := b.linkTempFileIfAbsentLocked(key, cleanKey, full, tmpPath, info, etag)
+	if err != nil {
+		return "", err
 	}
-
-	if linkErr := os.Link(tmpPath, full); linkErr != nil {
-		if errors.Is(linkErr, os.ErrExist) {
-			return "", fmt.Errorf("%w: key %q already exists", ErrPreconditionFailed, key)
-		}
-		// Fallback for filesystems without hard-link support (e.g. some Windows
-		// or FUSE mounts): root lock serializes writers and os.Rename publishes
-		// complete synced bytes atomically.
-		if _, statErr := os.Stat(full); statErr == nil {
-			return "", fmt.Errorf("%w: key %q already exists", ErrPreconditionFailed, key)
-		} else if !errors.Is(statErr, os.ErrNotExist) {
-			return "", statErr
-		}
-		if renameErr := os.Rename(tmpPath, full); renameErr != nil {
-			return "", renameErr
-		}
-		cleanup = false
-	} else {
-		_ = os.Remove(tmpPath)
-		cleanup = false
-	}
-
-	b.cachePublishedETag(cleanKey, info, etag)
+	cleanup = !published
 	return etag, nil
 }
 
@@ -562,43 +663,16 @@ func (b *FSBackend) PutReader(ctx context.Context, key string, r io.Reader, size
 	if err != nil {
 		return "", err
 	}
-	dir := filepath.Dir(full)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return "", err
-	}
-	tmp, err := os.CreateTemp(dir, ".objstore-*.tmp")
+	tmpPath, info, etag, err := b.writeTempFileReader(filepath.Dir(full), key, r, size)
 	if err != nil {
 		return "", err
 	}
-	tmpPath := tmp.Name()
 	cleanup := true
 	defer func() {
 		if cleanup {
 			_ = os.Remove(tmpPath)
 		}
 	}()
-
-	h := sha256.New()
-	if size > 0 {
-		n, copyErr := io.Copy(io.MultiWriter(tmp, h), &exactSizeReader{r: r, remaining: size})
-		if copyErr != nil {
-			_ = tmp.Close()
-			return "", copyErr
-		}
-		if n != size {
-			_ = tmp.Close()
-			return "", fmt.Errorf("objstore: PutReader short read for %q: got %d bytes, want %d", key, n, size)
-		}
-	}
-	if err := tmp.Sync(); err != nil {
-		_ = tmp.Close()
-		return "", err
-	}
-	info, _ := tmp.Stat()
-	if err := tmp.Close(); err != nil {
-		return "", err
-	}
-	etag := `"` + hex.EncodeToString(h.Sum(nil)) + `"`
 
 	unlock, err := b.lockRootForMutation(ctx)
 	if err != nil {
@@ -611,5 +685,53 @@ func (b *FSBackend) PutReader(ctx context.Context, key string, r io.Reader, size
 	}
 	cleanup = false
 	b.cachePublishedETag(cleanKey, info, etag)
+	return etag, nil
+}
+
+// PutReaderIfAbsent streams payload bytes from r into a temporary file on disk
+// and atomically creates key only if it does not already exist, returning its
+// quoted SHA-256 ETag or ErrPreconditionFailed without buffering in Go heap.
+// size must be >= 0; when size == 0, r may be nil.
+func (b *FSBackend) PutReaderIfAbsent(ctx context.Context, key string, r io.Reader, size int64, _ string) (string, error) {
+	if !fsSupportsCrossProcessCAS {
+		return "", fmt.Errorf("objstore: FSBackend conditional CAS requires OS cross-process file locking: %w", errors.ErrUnsupported)
+	}
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
+	}
+	if size < 0 {
+		return "", fmt.Errorf("objstore: PutReader requires non-negative size (got %d)", size)
+	}
+	if r == nil && size > 0 {
+		return "", errors.New("objstore: PutReader reader is nil for non-zero size")
+	}
+	cleanKey, full, err := b.resolveKeyAndPath(key)
+	if err != nil {
+		return "", err
+	}
+	tmpPath, info, etag, err := b.writeTempFileReader(filepath.Dir(full), key, r, size)
+	if err != nil {
+		return "", err
+	}
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+
+	unlock, err := b.lockRootForMutation(ctx)
+	if err != nil {
+		return "", err
+	}
+	defer unlock()
+
+	published, err := b.linkTempFileIfAbsentLocked(key, cleanKey, full, tmpPath, info, etag)
+	if err != nil {
+		return "", err
+	}
+	cleanup = !published
 	return etag, nil
 }

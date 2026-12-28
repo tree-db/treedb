@@ -347,10 +347,28 @@ type columnarPartLUTCache struct {
 	impossible bool
 }
 
-// evalPartDictLikePrefilter evaluates positive dict-LIKE predicates at the
-// scanner's dictionary stage, caching built SIMD LUTs on c so surviving parts
-// reuse them without rescanning DictArena. Returns false to prune a zero-hit
-// part before row-code or payload decoding.
+// isCheapPositiveDictLikePred reports whether p is a positive case-sensitive
+// exact, prefix, or match-all LIKE predicate that is cheaper to keep in the
+// zone-predicate phase than to defer to PartDictFilter.
+func isCheapPositiveDictLikePred(p *columnarFastPred) bool {
+	return !p.negated && p.kind == colPredDictLike && !p.caseInsensitive &&
+		(p.likeFast == likeFastExact || p.likeFast == likeFastPrefix || p.likeFast == likeFastMatchAll)
+}
+
+func isCheapPositiveLikeZonePred(zp collections.ColumnZonePredicate) bool {
+	if zp.Op != collections.ColumnZoneOpLike || zp.Negated || zp.CaseInsensitive {
+		return false
+	}
+	kind, _ := classifyLikePattern([]byte(zp.StrVal), false)
+	return kind == likeFastExact || kind == likeFastPrefix || kind == likeFastMatchAll
+}
+
+// evalPartDictLikePrefilter evaluates deferred expensive positive dict-LIKE
+// predicates at the scanner's dictionary stage, caching built SIMD LUTs on c
+// so surviving parts reuse them without rescanning DictArena. Cheap positive
+// LIKE predicates (exact/prefix/match-all) stay in the zone phase and are
+// skipped here so they can reject parts ahead of large NOT LIKE scans.
+// Returns false to prune a zero-hit part before row-code or payload decoding.
 func (c *columnarPartLUTCache) evalPartDictLikePrefilter(
 	colNames []string,
 	preds []columnarFastPred,
@@ -362,7 +380,7 @@ func (c *columnarPartLUTCache) evalPartDictLikePrefilter(
 	initialized := false
 	for i := range preds {
 		p := &preds[i]
-		if (p.kind != colPredDictLike && p.kind != colPredDictMultiLike) || p.negated {
+		if (p.kind != colPredDictLike && p.kind != colPredDictMultiLike) || p.negated || isCheapPositiveDictLikePred(p) {
 			continue
 		}
 		if p.slotIdx < 0 || p.slotIdx >= len(colNames) {
@@ -1532,9 +1550,10 @@ func (cp *CompiledPlan) execColumnarGroupBy(
 	if isCountOnlyFastPath && maxScan <= 0 && len(zonePreds) > 0 && fastFilterHasDictPred(fastFilter) {
 		filteredZone := make([]collections.ColumnZonePredicate, 0, len(zonePreds))
 		for _, zp := range zonePreds {
-			if !(zp.Op == collections.ColumnZoneOpLike && !zp.Negated) {
-				filteredZone = append(filteredZone, zp)
+			if zp.Op == collections.ColumnZoneOpLike && !zp.Negated && !isCheapPositiveLikeZonePred(zp) {
+				continue
 			}
+			filteredZone = append(filteredZone, zp)
 		}
 		zonePreds = filteredZone
 	}

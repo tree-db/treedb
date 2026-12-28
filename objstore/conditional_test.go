@@ -2230,3 +2230,220 @@ func TestFSBackend_PutIfMatchRejectsStaleCacheOnInPlaceOverwriteWithRestoredMTim
 		t.Fatalf("Get after valid PutIfMatch: got=%q err=%v want CCCC", got2, err)
 	}
 }
+
+type condStreamNonSeekReader struct {
+	r io.Reader
+}
+
+func (n condStreamNonSeekReader) Read(p []byte) (int, error) { return n.r.Read(p) }
+
+func TestPutReaderIfAbsent_HTTPBackend(t *testing.T) {
+	ctx := context.Background()
+	payload := []byte("0123456789abcdef-cond-stream-payload")
+	wantETag := `"` + testSHA256(payload) + `"`
+
+	var (
+		mu             sync.Mutex
+		gotIfNoneMatch []string
+		gotPayloadSHA  []string
+		redirHits      atomic.Int32
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		gotIfNoneMatch = append(gotIfNoneMatch, r.Header.Get("If-None-Match"))
+		gotPayloadSHA = append(gotPayloadSHA, r.Header.Get("X-Amz-Content-Sha256"))
+		mu.Unlock()
+
+		switch r.URL.Path {
+		case "/ok":
+			body, _ := io.ReadAll(r.Body)
+			if !bytes.Equal(body, payload) {
+				http.Error(w, "body mismatch", http.StatusBadRequest)
+				return
+			}
+			w.Header().Set("ETag", `"`+testSHA256(body)+`"`)
+			w.WriteHeader(http.StatusOK)
+		case "/missing-etag":
+			_, _ = io.Copy(io.Discard, r.Body)
+			w.WriteHeader(http.StatusOK)
+		case "/precond-412":
+			_, _ = io.Copy(io.Discard, r.Body)
+			w.WriteHeader(http.StatusPreconditionFailed)
+		case "/conflict-409":
+			_, _ = io.Copy(io.Discard, r.Body)
+			w.Header().Set("Content-Type", "application/xml")
+			w.WriteHeader(http.StatusConflict)
+			_, _ = w.Write([]byte(`<Error><Code>ConditionalRequestConflict</Code><Message>conflict</Message></Error>`))
+		case "/empty":
+			body, _ := io.ReadAll(r.Body)
+			if len(body) != 0 || r.ContentLength != 0 {
+				http.Error(w, "expected empty body", http.StatusBadRequest)
+				return
+			}
+			w.Header().Set("ETag", `"empty-etag"`)
+			w.WriteHeader(http.StatusOK)
+		case "/nonseek":
+			body, _ := io.ReadAll(r.Body)
+			w.Header().Set("ETag", `"`+testSHA256(body)+`"`)
+			w.WriteHeader(http.StatusOK)
+		case "/redir-src":
+			redirHits.Add(1)
+			http.Redirect(w, r, "/redir-dst", http.StatusTemporaryRedirect)
+		case "/redir-dst":
+			body, _ := io.ReadAll(r.Body)
+			if !bytes.Equal(body, payload) {
+				http.Error(w, "redirect body mismatch", http.StatusBadRequest)
+				return
+			}
+			if r.Header.Get("If-None-Match") != "*" {
+				http.Error(w, "missing If-None-Match after 307", http.StatusBadRequest)
+				return
+			}
+			w.Header().Set("ETag", `"`+testSHA256(body)+`"`)
+			w.WriteHeader(http.StatusOK)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	hb := objstore.NewHTTPBackend(srv.URL, srv.Client(), nil)
+	var _ objstore.ConditionalStreamingPutBackend = hb
+
+	// 1. 200 + ETag
+	br := bytes.NewReader(payload)
+	etag, err := hb.PutReaderIfAbsent(ctx, "ok", br, int64(len(payload)), "application/octet-stream")
+	if err != nil || etag != wantETag {
+		t.Fatalf("ok: etag=%q err=%v want %q", etag, err, wantETag)
+	}
+	if pos, seekErr := br.Seek(0, io.SeekCurrent); seekErr != nil || pos != int64(len(payload)) {
+		t.Fatalf("expected seeker cursor advanced to %d, got %d err=%v", len(payload), pos, seekErr)
+	}
+
+	// 2. 200 missing ETag error
+	if _, err := hb.PutReaderIfAbsent(ctx, "missing-etag", bytes.NewReader(payload), int64(len(payload)), "application/octet-stream"); err == nil || !strings.Contains(err.Error(), "ETag") {
+		t.Fatalf("missing-etag: err=%v, want error mentioning ETag", err)
+	}
+
+	// 3. 412 -> ErrPreconditionFailed (and seeker cursor must NOT advance)
+	br412 := bytes.NewReader(payload)
+	if _, err := hb.PutReaderIfAbsent(ctx, "precond-412", br412, int64(len(payload)), "application/octet-stream"); !errors.Is(err, objstore.ErrPreconditionFailed) {
+		t.Fatalf("precond-412: err=%v, want ErrPreconditionFailed", err)
+	}
+	if pos, seekErr := br412.Seek(0, io.SeekCurrent); seekErr != nil || pos != 0 {
+		t.Fatalf("expected seeker cursor unchanged on 412, got %d err=%v", pos, seekErr)
+	}
+
+	// 4. 409 ConditionalRequestConflict -> ErrPreconditionFailed
+	if _, err := hb.PutReaderIfAbsent(ctx, "conflict-409", bytes.NewReader(payload), int64(len(payload)), "application/octet-stream"); !errors.Is(err, objstore.ErrPreconditionFailed) {
+		t.Fatalf("conflict-409: err=%v, want ErrPreconditionFailed", err)
+	}
+
+	// 5. Short reader fails cleanly
+	if _, err := hb.PutReaderIfAbsent(ctx, "ok", bytes.NewReader(payload[:5]), int64(len(payload)), "application/octet-stream"); err == nil {
+		t.Fatal("expected short reader error")
+	}
+
+	// 6. nil reader + size == 0
+	if etag, err := hb.PutReaderIfAbsent(ctx, "empty", nil, 0, "application/octet-stream"); err != nil || etag != `"empty-etag"` {
+		t.Fatalf("empty: etag=%q err=%v want %q", etag, err, `"empty-etag"`)
+	}
+
+	// 7. Non-seekable reader sends X-Amz-Content-Sha256: UNSIGNED-PAYLOAD
+	mu.Lock()
+	nonSeekIdx := len(gotPayloadSHA)
+	mu.Unlock()
+	if etag, err := hb.PutReaderIfAbsent(ctx, "nonseek", condStreamNonSeekReader{r: bytes.NewReader(payload)}, int64(len(payload)), "application/octet-stream"); err != nil || etag != wantETag {
+		t.Fatalf("nonseek: etag=%q err=%v want %q", etag, err, wantETag)
+	}
+	mu.Lock()
+	if gotPayloadSHA[nonSeekIdx] != "UNSIGNED-PAYLOAD" {
+		t.Fatalf("nonseek X-Amz-Content-Sha256=%q, want UNSIGNED-PAYLOAD", gotPayloadSHA[nonSeekIdx])
+	}
+	mu.Unlock()
+
+	// 8. ReaderAt + Seeker cursor advance & 307 replay preserving If-None-Match: *
+	prefixed := append([]byte("HEAD"), payload...)
+	rs307 := bytes.NewReader(prefixed)
+	if _, err := rs307.Seek(4, io.SeekStart); err != nil {
+		t.Fatalf("Seek(4): %v", err)
+	}
+	etag, err = hb.PutReaderIfAbsent(ctx, "redir-src", rs307, int64(len(payload)), "application/octet-stream")
+	if err != nil || etag != wantETag {
+		t.Fatalf("307 replay: etag=%q err=%v want %q", etag, err, wantETag)
+	}
+	if redirHits.Load() != 1 {
+		t.Fatalf("expected 1 redirect hit, got %d", redirHits.Load())
+	}
+	if pos, seekErr := rs307.Seek(0, io.SeekCurrent); seekErr != nil || pos != int64(len(prefixed)) {
+		t.Fatalf("307 replay seeker cursor=%d err=%v, want %d", pos, seekErr, len(prefixed))
+	}
+
+	mu.Lock()
+	for i, inm := range gotIfNoneMatch {
+		if inm != "*" {
+			t.Fatalf("request %d had If-None-Match=%q, want *", i, inm)
+		}
+	}
+	mu.Unlock()
+}
+
+func TestPutReaderIfAbsent_FSBackend(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	fb, err := objstore.NewFSBackend(root)
+	if err != nil {
+		t.Fatalf("NewFSBackend: %v", err)
+	}
+	var _ objstore.ConditionalStreamingPutBackend = fb
+
+	payload := []byte("fs-conditional-streaming-object-bytes")
+	wantETag := `"` + testSHA256(payload) + `"`
+
+	// 1. Success
+	etag, err := fb.PutReaderIfAbsent(ctx, "stream/one.bin", bytes.NewReader(payload), int64(len(payload)), "application/octet-stream")
+	if err != nil || etag != wantETag {
+		t.Fatalf("PutReaderIfAbsent: etag=%q err=%v want %q", etag, err, wantETag)
+	}
+	got, err := fb.Get(ctx, "stream/one.bin")
+	if err != nil || !bytes.Equal(got, payload) {
+		t.Fatalf("Get: got=%q err=%v want %q", got, err, payload)
+	}
+
+	// 2. Collision returns ErrPreconditionFailed and preserves original bytes
+	if _, err := fb.PutReaderIfAbsent(ctx, "stream/one.bin", bytes.NewReader([]byte("overwrite")), 9, "application/octet-stream"); !errors.Is(err, objstore.ErrPreconditionFailed) {
+		t.Fatalf("collision err=%v, want ErrPreconditionFailed", err)
+	}
+	gotAfter, err := fb.Get(ctx, "stream/one.bin")
+	if err != nil || !bytes.Equal(gotAfter, payload) {
+		t.Fatalf("collision modified existing object: got=%q err=%v", gotAfter, err)
+	}
+
+	// 3. Short reader fails without creating object
+	if _, err := fb.PutReaderIfAbsent(ctx, "stream/short.bin", bytes.NewReader([]byte("abc")), 10, "application/octet-stream"); err == nil {
+		t.Fatal("expected short reader error")
+	}
+	if _, err := fb.Stat(ctx, "stream/short.bin"); !errors.Is(err, objstore.ErrNotFound) {
+		t.Fatalf("short reader created object: err=%v", err)
+	}
+
+	// 4. nil + 0 succeeds
+	emptyETag, err := fb.PutReaderIfAbsent(ctx, "stream/empty.bin", nil, 0, "application/octet-stream")
+	if err != nil || emptyETag != `"`+testSHA256(nil)+`"` {
+		t.Fatalf("empty PutReaderIfAbsent: etag=%q err=%v", emptyETag, err)
+	}
+
+	// 5. No leaked .tmp files
+	err = filepath.WalkDir(root, func(p string, d os.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if !d.IsDir() && strings.HasSuffix(d.Name(), ".tmp") {
+			t.Fatalf("leaked temp file: %s", p)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("WalkDir: %v", err)
+	}
+}

@@ -155,22 +155,68 @@ func parseManifestCreatedAt(raw string, fallback time.Time) time.Time {
 	return time.Time{}
 }
 
+const maxBackendUnwrapDepth = 16
+
+type transparentBackendUnwrapper interface {
+	UnwrapTransparentBackend() Backend
+}
+
 func unwrapAuthoritativeBackend(b Backend) (Backend, error) {
+	if b == nil {
+		return nil, errors.New("objstore: backend is nil")
+	}
 	cur := b
+	lastPrimary := b
+	sawFailover := false
+	var seenFailover map[*FailoverBackend]struct{}
+	transparentDepth := 0
 	for {
-		fb, ok := cur.(*FailoverBackend)
-		if !ok {
-			break
+		if fb, ok := cur.(*FailoverBackend); ok {
+			if fb == nil || fb.primary == nil {
+				return nil, errors.New("objstore: failover primary backend is nil")
+			}
+			if seenFailover == nil {
+				seenFailover = make(map[*FailoverBackend]struct{})
+			}
+			if _, dup := seenFailover[fb]; dup {
+				return nil, errors.New("objstore: failover backend cycle detected")
+			}
+			seenFailover[fb] = struct{}{}
+			lastPrimary = fb.primary
+			cur = fb.primary
+			sawFailover = true
+			// Distinct failover links are guarded by seenFailover rather than
+			// charged against the transparent-wrapper depth limit.
+			transparentDepth = 0
+			continue
 		}
-		if fb == nil || fb.primary == nil {
-			return nil, errors.New("objstore: failover primary backend is nil")
+		if uw, ok := cur.(transparentBackendUnwrapper); ok {
+			if transparentDepth >= maxBackendUnwrapDepth {
+				return nil, errors.New("objstore: backend unwrap depth exceeded")
+			}
+			inner := uw.UnwrapTransparentBackend()
+			if inner == nil {
+				return nil, errors.New("objstore: backend is nil")
+			}
+			transparentDepth++
+			cur = inner
+			continue
 		}
-		cur = fb.primary
+		break
 	}
 	if cur == nil {
 		return nil, errors.New("objstore: backend is nil")
 	}
-	return cur, nil
+	if !sawFailover {
+		// Preserve outermost wrapper (e.g. meter.MeteredBackend) when no
+		// FailoverBackend is present so metering remains active during staging.
+		return b, nil
+	}
+	// When a FailoverBackend was found inside a transparent wrapper, return its
+	// primary so staging never deduplicates against fallback. Callers wanting
+	// metered failover should meter primary and fallback separately and keep
+	// FailoverBackend outermost.
+	return lastPrimary, nil
 }
 
 // SupportsConditional reports whether backend's authoritative write target

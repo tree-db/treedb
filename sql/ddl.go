@@ -2236,6 +2236,12 @@ func buildCreateTableMetaWithProfile(
 							}
 						}
 						col := stmt.Columns[resolvedIdx]
+						if engine == collections.EngineDocument && (mappedCols[resolvedIdx].arrayElemType != "" || strings.Contains(col.TypeName, "[]")) {
+							return &SQLStateError{
+								Code:    "0A000",
+								Message: fmt.Sprintf("UNIQUE constraints on array column %q are not supported on ENGINE = document table %q", col.Name, stmt.Name),
+							}
+						}
 						if col.Nullable {
 							hasNullableCol = true
 						}
@@ -6815,7 +6821,16 @@ func ExecAlterTable(ctx context.Context, mgr *collections.CollectionManager, stm
 	}
 	meta := col.Meta()
 	engine := collections.InferCollectionEngine(meta)
-	if meta.Options.ColumnSidecars != nil || len(meta.VectorIndexes) > 0 || engine == collections.EngineColumn || engine == collections.EngineVector {
+	isDocDropConstraintOnly := meta.Options.RowSchema == nil && engine == collections.EngineDocument && len(stmt.Actions) > 0
+	if isDocDropConstraintOnly {
+		for _, act := range stmt.Actions {
+			if act.Kind != AlterActionDropConstraint {
+				isDocDropConstraintOnly = false
+				break
+			}
+		}
+	}
+	if meta.Options.ColumnSidecars != nil || (!isDocDropConstraintOnly && len(meta.VectorIndexes) > 0) || engine == collections.EngineColumn || engine == collections.EngineVector {
 		return fmt.Errorf("%w: ALTER TABLE is not supported on typed column tables or tables with column sidecars or vector indexes", ErrUnsupportedSQL)
 	}
 	if meta.Options.RowSchema == nil {

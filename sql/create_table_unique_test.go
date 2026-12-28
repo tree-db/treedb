@@ -446,8 +446,72 @@ func TestCreateTableUniqueConstraints(t *testing.T) {
 			if rMeta := createTableLikeMeta(t, docMgr2, "doc_rep_u"); len(rMeta.Indexes) != 1 || rMeta.Indexes[0].Field != "alt" {
 				t.Fatalf("expected replaced constraint on 'alt' preserved, got %+v", rMeta.Indexes)
 			}
+
+			// Array-typed document UNIQUE declarations (inline and table-level) fail closed with 0A000.
+			for _, badSQL := range []string{
+				`CREATE TABLE doc_arr_inline_u (tags TEXT[] UNIQUE) ENGINE = document` + tc.withOpt,
+				`CREATE TABLE doc_arr_tbl_u (tags TEXT[], UNIQUE (tags)) ENGINE = document` + tc.withOpt,
+			} {
+				if _, err := docDB2.Exec(badSQL); err == nil {
+					t.Fatalf("expected SQLSTATE 0A000 for %s", badSQL)
+				} else {
+					var se *tdbsql.SQLStateError
+					if !errors.As(err, &se) || se.Code != "0A000" {
+						t.Fatalf("%s: got %v, want SQLSTATE 0A000", badSQL, err)
+					}
+				}
+			}
+
+			// SHOW CREATE TABLE rejects ENGINE = document tables with UNIQUE constraints
+			// rather than emitting DDL that drops the constraint.
+			alterMustExec(t, docDB2, `CREATE TABLE doc_show_u (email TEXT UNIQUE) ENGINE = document`+tc.withOpt)
+			if rows, err := docDB2.Query(`SHOW CREATE TABLE doc_show_u`); err == nil {
+				_ = rows.Close()
+				t.Fatalf("expected SQLSTATE 0A000 for SHOW CREATE TABLE on ENGINE = document with UNIQUE")
+			} else {
+				var se *tdbsql.SQLStateError
+				if !errors.As(err, &se) || se.Code != "0A000" {
+					t.Fatalf("SHOW CREATE TABLE doc_show_u: got %v, want SQLSTATE 0A000", err)
+				}
+			}
+
+			// Document DROP CONSTRAINT succeeds even when an unrelated vector index exists,
+			// leaving the vector index intact.
+			alterMustExec(t, docDB2, `CREATE TABLE doc_vec_u (email TEXT UNIQUE, emb VECTOR(3)) ENGINE = document`+tc.withOpt)
+			alterMustExec(t, docDB2, `CREATE VECTOR INDEX doc_vec_u_vidx ON doc_vec_u (emb) WITH (dimensions = 3)`)
+			alterMustExec(t, docDB2, `ALTER TABLE doc_vec_u DROP CONSTRAINT doc_vec_u_email_key`)
+			if vMeta := createTableLikeMeta(t, docMgr2, "doc_vec_u"); len(vMeta.Indexes) != 0 || len(vMeta.VectorIndexes) != 1 || vMeta.VectorIndexes[0].Name != "doc_vec_u_vidx" {
+				t.Fatalf("expected UNIQUE dropped and vector index preserved, got indexes=%+v vector=%+v", vMeta.Indexes, vMeta.VectorIndexes)
+			}
 		})
 	}
+
+	// Catalog OID keys separate table and constraint/index names unambiguously:
+	// constraint "b.x" on table "a" and constraint "x" on table "a.b" must get
+	// distinct OIDs and join cleanly to their own backing index.
+	t.Run("pg_catalog_unambiguous_constraint_index_oids", func(t *testing.T) {
+		oidDir := t.TempDir()
+		oidMgr, oidCleanup := openNonWALBackendTestManager(t, oidDir)
+		defer oidCleanup()
+		oidDB := tdbsql.OpenDB(oidMgr)
+		defer func() { _ = oidDB.Close() }()
+
+		alterMustExec(t, oidDB, `CREATE TABLE a (email TEXT, CONSTRAINT "b.x" UNIQUE (email)) ENGINE = document WITH (document_format = 'json')`)
+		alterMustExec(t, oidDB, `CREATE SCHEMA a`)
+		alterMustExec(t, oidDB, `CREATE TABLE a.b (email TEXT, CONSTRAINT "x" UNIQUE (email)) ENGINE = document WITH (document_format = 'json')`)
+
+		var conOID1, indOID1, clsOID1 int64
+		if err := oidDB.QueryRow(`SELECT c.oid, c.conindid, i.oid FROM pg_catalog.pg_constraint c JOIN pg_catalog.pg_class t ON t.oid = c.conrelid JOIN pg_catalog.pg_namespace n ON n.oid = t.relnamespace JOIN pg_catalog.pg_class i ON i.oid = c.conindid WHERE n.nspname = 'public' AND t.relname = 'a' AND c.conname = 'b.x'`).Scan(&conOID1, &indOID1, &clsOID1); err != nil {
+			t.Fatalf("pg_constraint lookup for a / b.x: %v", err)
+		}
+		var conOID2, indOID2, clsOID2 int64
+		if err := oidDB.QueryRow(`SELECT c.oid, c.conindid, i.oid FROM pg_catalog.pg_constraint c JOIN pg_catalog.pg_class t ON t.oid = c.conrelid JOIN pg_catalog.pg_namespace n ON n.oid = t.relnamespace JOIN pg_catalog.pg_class i ON i.oid = c.conindid WHERE n.nspname = 'a' AND t.relname = 'b' AND c.conname = 'x'`).Scan(&conOID2, &indOID2, &clsOID2); err != nil {
+			t.Fatalf("pg_constraint lookup for a.b / x: %v", err)
+		}
+		if conOID1 == conOID2 || indOID1 == indOID2 || indOID1 != clsOID1 || indOID2 != clsOID2 {
+			t.Fatalf("OID collision or mismatch: a/b.x=(con=%d ind=%d cls=%d) a.b/x=(con=%d ind=%d cls=%d)", conOID1, indOID1, clsOID1, conOID2, indOID2, clsOID2)
+		}
+	})
 
 	// Command-WAL backend also rejects transactional DROP CONSTRAINT on ENGINE = document with 0A000.
 	t.Run("doc_unique_command_wal_tx_reject", func(t *testing.T) {

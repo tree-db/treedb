@@ -194,6 +194,10 @@ type catalogOIDAllocator struct {
 	used map[int64]struct{}
 }
 
+func catalogTableObjectKey(table, name string) string {
+	return table + "\x00" + name
+}
+
 func buildCatalogOIDAllocator(cols []collections.CollectionMeta, views []catalogView) *catalogOIDAllocator {
 	a := &catalogOIDAllocator{
 		oids: make(map[catalogOIDKey]int64),
@@ -248,7 +252,7 @@ func buildCatalogOIDAllocator(cols []collections.CollectionMeta, views []catalog
 				if sc.PrimaryKey {
 					assign("pkey", meta.Name)
 					_, relName := splitCatalogRelationName(meta.Name)
-					assign("constraint", meta.Name+"."+relName+"_pkey")
+					assign("constraint", catalogTableObjectKey(meta.Name, relName+"_pkey"))
 					break
 				}
 			}
@@ -269,11 +273,11 @@ func buildCatalogOIDAllocator(cols []collections.CollectionMeta, views []catalog
 		}
 		sort.Strings(idxNames)
 		for _, iname := range idxNames {
-			assign("index", meta.Name+"."+iname)
+			assign("index", catalogTableObjectKey(meta.Name, iname))
 		}
 		sort.Strings(uniqConstraintNames)
 		for _, cname := range uniqConstraintNames {
-			assign("constraint", meta.Name+"."+cname)
+			assign("constraint", catalogTableObjectKey(meta.Name, cname))
 		}
 	}
 	for _, v := range views {
@@ -1325,7 +1329,7 @@ func buildPGClassTable(ec *extendedExecCtx) (*memTable, error) {
 		}
 		for _, idx := range meta.Indexes {
 			tbl.rows = append(tbl.rows, []query.Value{
-				query.Int64Value(oids.get("index", meta.Name+"."+idx.Name)),
+				query.Int64Value(oids.get("index", catalogTableObjectKey(meta.Name, idx.Name))),
 				query.StringValue(idx.Name),
 				query.Int64Value(nsOID),
 				query.StringValue("i"),
@@ -1338,7 +1342,7 @@ func buildPGClassTable(ec *extendedExecCtx) (*memTable, error) {
 		}
 		for _, idx := range meta.TextIndexes {
 			tbl.rows = append(tbl.rows, []query.Value{
-				query.Int64Value(oids.get("index", meta.Name+"."+idx.Name)),
+				query.Int64Value(oids.get("index", catalogTableObjectKey(meta.Name, idx.Name))),
 				query.StringValue(idx.Name),
 				query.Int64Value(nsOID),
 				query.StringValue("i"),
@@ -1351,7 +1355,7 @@ func buildPGClassTable(ec *extendedExecCtx) (*memTable, error) {
 		}
 		for _, idx := range meta.VectorIndexes {
 			tbl.rows = append(tbl.rows, []query.Value{
-				query.Int64Value(oids.get("index", meta.Name+"."+idx.Name)),
+				query.Int64Value(oids.get("index", catalogTableObjectKey(meta.Name, idx.Name))),
 				query.StringValue(idx.Name),
 				query.Int64Value(nsOID),
 				query.StringValue("i"),
@@ -1461,7 +1465,7 @@ func buildPGIndexTable(ctx context.Context, mgr *collections.CollectionManager) 
 		}
 		for _, idx := range meta.Indexes {
 			tbl.rows = append(tbl.rows, []query.Value{
-				query.Int64Value(oids.get("index", meta.Name+"."+idx.Name)),
+				query.Int64Value(oids.get("index", catalogTableObjectKey(meta.Name, idx.Name))),
 				query.Int64Value(relOID),
 				query.Int64Value(int64(max(1, len(idx.Components)))),
 				query.BoolValue(idx.Unique),
@@ -1471,7 +1475,7 @@ func buildPGIndexTable(ctx context.Context, mgr *collections.CollectionManager) 
 		}
 		for _, idx := range meta.TextIndexes {
 			tbl.rows = append(tbl.rows, []query.Value{
-				query.Int64Value(oids.get("index", meta.Name+"."+idx.Name)),
+				query.Int64Value(oids.get("index", catalogTableObjectKey(meta.Name, idx.Name))),
 				query.Int64Value(relOID),
 				query.Int64Value(int64(max(1, len(idx.Fields)))),
 				query.BoolValue(false),
@@ -1481,7 +1485,7 @@ func buildPGIndexTable(ctx context.Context, mgr *collections.CollectionManager) 
 		}
 		for _, idx := range meta.VectorIndexes {
 			tbl.rows = append(tbl.rows, []query.Value{
-				query.Int64Value(oids.get("index", meta.Name+"."+idx.Name)),
+				query.Int64Value(oids.get("index", catalogTableObjectKey(meta.Name, idx.Name))),
 				query.Int64Value(relOID),
 				query.Int64Value(1),
 				query.BoolValue(false),
@@ -1534,7 +1538,7 @@ func buildPGConstraintTable(ctx context.Context, mgr *collections.CollectionMana
 			if hasPK {
 				conName := relName + "_pkey"
 				tbl.rows = append(tbl.rows, []query.Value{
-					query.Int64Value(oids.get("constraint", meta.Name+"."+conName)),
+					query.Int64Value(oids.get("constraint", catalogTableObjectKey(meta.Name, conName))),
 					query.StringValue(conName),
 					query.Int64Value(oids.get("namespace", schema)),
 					query.StringValue("p"),
@@ -1548,12 +1552,12 @@ func buildPGConstraintTable(ctx context.Context, mgr *collections.CollectionMana
 				continue
 			}
 			tbl.rows = append(tbl.rows, []query.Value{
-				query.Int64Value(oids.get("constraint", meta.Name+"."+idx.Name)),
+				query.Int64Value(oids.get("constraint", catalogTableObjectKey(meta.Name, idx.Name))),
 				query.StringValue(idx.Name),
 				query.Int64Value(oids.get("namespace", schema)),
 				query.StringValue("u"),
 				query.Int64Value(oids.get("table", meta.Name)),
-				query.Int64Value(oids.get("index", meta.Name+"."+idx.Name)),
+				query.Int64Value(oids.get("index", catalogTableObjectKey(meta.Name, idx.Name))),
 			})
 		}
 	}

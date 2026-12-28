@@ -175,6 +175,17 @@ func inferCollectionOutputSQLTypes(col *collections.Collection, cols []string) [
 			}
 		}
 	}
+	if hasDocConstraints {
+		for _, cc := range meta.Options.DocumentConstraints.Columns {
+			key := strings.ToLower(cc.Name)
+			if lookup[key] != "" {
+				continue
+			}
+			if st := canonicalRowColumnSQLType(cc.ToRowColumnDef()); st != "" {
+				lookup[key] = st
+			}
+		}
+	}
 	if hasCol {
 		for _, cs := range meta.Options.ColumnStore.Columns {
 			name := cs.Name
@@ -186,17 +197,6 @@ func inferCollectionOutputSQLTypes(col *collections.Collection, cols []string) [
 				continue
 			}
 			if st, err := typedFieldValueTypeToSQLType(string(cs.ValueType)); err == nil {
-				lookup[key] = st
-			}
-		}
-	}
-	if hasDocConstraints {
-		for _, cc := range meta.Options.DocumentConstraints.Columns {
-			key := strings.ToLower(cc.Name)
-			if lookup[key] != "" {
-				continue
-			}
-			if st := canonicalRowColumnSQLType(cc.ToRowColumnDef()); st != "" {
 				lookup[key] = st
 			}
 		}
@@ -316,6 +316,17 @@ func inferSelectOutputSQLTypes(col *collections.Collection, sel *SelectStmt, out
 				}
 			}
 		}
+		if hasDocConstraints {
+			for _, cc := range meta.Options.DocumentConstraints.Columns {
+				key := strings.ToLower(cc.Name)
+				if lookup[key] != "" {
+					continue
+				}
+				if st := canonicalRowColumnSQLType(cc.ToRowColumnDef()); st != "" {
+					lookup[key] = st
+				}
+			}
+		}
 		if hasCol {
 			for _, cs := range meta.Options.ColumnStore.Columns {
 				name := cs.Name
@@ -327,17 +338,6 @@ func inferSelectOutputSQLTypes(col *collections.Collection, sel *SelectStmt, out
 					continue
 				}
 				if st, err := typedFieldValueTypeToSQLType(string(cs.ValueType)); err == nil {
-					lookup[key] = st
-				}
-			}
-		}
-		if hasDocConstraints {
-			for _, cc := range meta.Options.DocumentConstraints.Columns {
-				key := strings.ToLower(cc.Name)
-				if lookup[key] != "" {
-					continue
-				}
-				if st := canonicalRowColumnSQLType(cc.ToRowColumnDef()); st != "" {
 					lookup[key] = st
 				}
 			}

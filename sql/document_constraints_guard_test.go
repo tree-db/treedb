@@ -459,4 +459,45 @@ func TestDocumentConstraintsSQLWriteGuard(t *testing.T) {
 		}
 		t.Fatalf("SELECT * LIMIT 0 types = %v, want prefix [BIGINT INTEGER TEXT]", got)
 	}
+
+	// 17. DocumentConstraints must take precedence over ColumnStore sidecars so
+	//     an INTEGER constrained column physically stored as int64 still reports INTEGER.
+	_, err = mgr.CreateCollection(&collections.CollectionMeta{
+		Name: "doc_sidecar_prec",
+		Options: collections.CollectionOptions{
+			Engine:         collections.EngineDocument,
+			DocumentFormat: collections.DocumentFormatJSON,
+			ColumnStore: &collections.ColumnStoreConfig{
+				Enabled:         true,
+				RetainedPayload: collections.ColumnRetainedPayloadFull,
+				Columns: []collections.ColumnStoreColumn{
+					{Name: "age", Path: "age", ValueType: collections.ColumnStoreValueInt64},
+				},
+			},
+			DocumentConstraints: &collections.DocumentConstraints{
+				Columns: []collections.DocumentColumnConstraint{
+					{Name: "age", Type: collections.RowColInt64, DeclaredType: "INTEGER", NotNull: true},
+				},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateCollection(doc_sidecar_prec): %v", err)
+	}
+	scRows, err := db.Query(`SELECT age FROM doc_sidecar_prec LIMIT 0`)
+	if err != nil {
+		t.Fatalf("SELECT age FROM doc_sidecar_prec LIMIT 0: %v", err)
+	}
+	scTypes, err := scRows.ColumnTypes()
+	_ = scRows.Close()
+	if err != nil {
+		t.Fatalf("doc_sidecar_prec ColumnTypes(): %v", err)
+	}
+	if len(scTypes) != 1 || scTypes[0].DatabaseTypeName() != "INTEGER" {
+		got := ""
+		if len(scTypes) > 0 {
+			got = scTypes[0].DatabaseTypeName()
+		}
+		t.Fatalf("doc_sidecar_prec age DatabaseTypeName() = %q, want INTEGER", got)
+	}
 }

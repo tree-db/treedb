@@ -93,7 +93,7 @@ func SweepStaleSnapshotStageDirs(stagingRoot string) (int, error) {
 	if isSameAsOSTempDir(stagingRoot) {
 		return 0, nil
 	}
-	releaseRoot, rootAcquired, rootErr := acquireStagingRootLock(stagingRoot, true)
+	releaseRoot, rootAcquired, rootErr := acquireStagingRootLock(context.Background(), stagingRoot, true)
 	if rootErr != nil {
 		return 0, fmt.Errorf("objstore: lock snapshot staging root %q: %w", stagingRoot, rootErr)
 	}
@@ -136,13 +136,13 @@ func SweepStaleSnapshotStageDirs(stagingRoot string) (int, error) {
 			release()
 			continue
 		}
-		if err := os.RemoveAll(p); err != nil {
+		if err := removeStageDirContentsThenDir(p); err != nil {
 			release()
 			errs = append(errs, fmt.Errorf("objstore: remove stale stage dir %q: %w", p, err))
 			continue
 		}
-		// Release/close the LOCK fd only after RemoveAll finishes so no
-		// concurrent sweeper can grab the directory mid-removal.
+		// Release/close the LOCK fd only after payload, LOCK, and dir removal
+		// finish so no concurrent sweeper can grab the directory mid-removal.
 		release()
 		removed++
 	}
@@ -234,7 +234,11 @@ func StageSnapshotDir(ctx context.Context, dbDir string, opts StageDirOptions) (
 			return "", nil, fmt.Errorf("objstore: checkpoint: %w", err)
 		}
 	}
-	resolvedDir, err := filepath.EvalSymlinks(filepath.Clean(dbDir))
+	absDir, err := filepath.Abs(filepath.Clean(dbDir))
+	if err != nil {
+		return "", nil, fmt.Errorf("objstore: resolve snapshot source %q: %w", dbDir, err)
+	}
+	resolvedDir, err := filepath.EvalSymlinks(absDir)
 	if err != nil {
 		return "", nil, fmt.Errorf("objstore: resolve snapshot source %q: %w", dbDir, err)
 	}
@@ -249,7 +253,11 @@ func StageSnapshotDir(ctx context.Context, dbDir string, opts StageDirOptions) (
 		if err := os.MkdirAll(stagingRoot, 0o700); err != nil {
 			return "", nil, fmt.Errorf("objstore: create snapshot staging root %q: %w", stagingRoot, err)
 		}
-		resolvedStageRoot, err := filepath.EvalSymlinks(stagingRoot)
+		absStageRoot, err := filepath.Abs(stagingRoot)
+		if err != nil {
+			return "", nil, fmt.Errorf("objstore: resolve snapshot staging root %q: %w", stagingRoot, err)
+		}
+		resolvedStageRoot, err := filepath.EvalSymlinks(absStageRoot)
 		if err != nil {
 			return "", nil, fmt.Errorf("objstore: resolve snapshot staging root %q: %w", stagingRoot, err)
 		}
@@ -262,7 +270,7 @@ func StageSnapshotDir(ctx context.Context, dbDir string, opts StageDirOptions) (
 	}
 	// Hold shared staging-root lock around MkdirTemp + per-stage LOCK creation
 	// so sweepers (which take exclusive root lock) never observe an unowned dir.
-	releaseRoot, _, rootErr := acquireStagingRootLock(stagingRoot, false)
+	releaseRoot, _, rootErr := acquireStagingRootLock(ctx, stagingRoot, false)
 	if rootErr != nil {
 		return "", nil, fmt.Errorf("objstore: lock snapshot staging root %q: %w", stagingRoot, rootErr)
 	}
@@ -280,7 +288,7 @@ func StageSnapshotDir(ctx context.Context, dbDir string, opts StageDirOptions) (
 	var cleanupOnce sync.Once
 	cleanup = func() {
 		cleanupOnce.Do(func() {
-			_ = os.RemoveAll(stageDir)
+			_ = removeStageDirContentsThenDir(stageDir)
 			unlockStage()
 		})
 	}
@@ -734,13 +742,36 @@ func clearDirContents(dir string) error {
 		return err
 	}
 	for _, entry := range entries {
-		// Preserve the stage owner LOCK file across live snapshot retries.
+		// Preserve the stage owner LOCK file across live snapshot retries and
+		// until payload cleanup succeeds.
 		if entry.Name() == snapshotStageLockFileName {
 			continue
 		}
 		if err := os.RemoveAll(filepath.Join(dir, entry.Name())); err != nil {
 			return err
 		}
+	}
+	return nil
+}
+
+// removeStageDirContentsThenDir removes every payload entry inside stageDir
+// except snapshotStageLockFileName first, and removes the LOCK marker and
+// stageDir itself only after payload cleanup succeeds. If removal fails or is
+// interrupted, LOCK remains in place so the next sweep can safely reclaim the
+// directory.
+func removeStageDirContentsThenDir(stageDir string) error {
+	if err := clearDirContents(stageDir); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	lockPath := filepath.Join(stageDir, snapshotStageLockFileName)
+	if err := os.Remove(lockPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	if err := os.Remove(stageDir); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
 	}
 	return nil
 }

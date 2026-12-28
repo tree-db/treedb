@@ -3,12 +3,14 @@
 package objstore
 
 import (
+	"context"
 	"errors"
 	"io"
 	"os"
 	"path/filepath"
 	"sync"
 	"syscall"
+	"time"
 )
 
 const (
@@ -34,8 +36,15 @@ func isHardlinkFallbackErr(err error) bool {
 // non-blocking exclusive (for stale-directory sweeping) flock on
 // <root>/.treedb-objstore-staging.root.lock. Shared locks let concurrent
 // captures run in parallel while serializing MkdirTemp+LOCK creation against
-// sweepers.
-func acquireStagingRootLock(root string, exclusive bool) (release func(), acquired bool, err error) {
+// sweepers. Shared waits poll with LOCK_SH|LOCK_NB and honor ctx cancellation;
+// exclusive acquisitions are always non-blocking.
+func acquireStagingRootLock(ctx context.Context, root string, exclusive bool) (release func(), acquired bool, err error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, false, err
+	}
 	if root == "" {
 		return func() {}, true, nil
 	}
@@ -44,16 +53,41 @@ func acquireStagingRootLock(root string, exclusive bool) (release func(), acquir
 	if err != nil {
 		return nil, false, err
 	}
-	how := syscall.LOCK_SH
 	if exclusive {
-		how = syscall.LOCK_EX | syscall.LOCK_NB
-	}
-	if err := flockRetryEINTR(int(f.Fd()), how); err != nil {
-		_ = f.Close()
-		if exclusive && (errors.Is(err, syscall.EWOULDBLOCK) || errors.Is(err, syscall.EAGAIN)) {
-			return nil, false, nil
+		if err := flockRetryEINTR(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+			_ = f.Close()
+			if errors.Is(err, syscall.EWOULDBLOCK) || errors.Is(err, syscall.EAGAIN) {
+				return nil, false, nil
+			}
+			return nil, false, err
 		}
-		return nil, false, err
+	} else {
+		backoff := time.Millisecond
+		for {
+			if err := ctx.Err(); err != nil {
+				_ = f.Close()
+				return nil, false, err
+			}
+			err := flockRetryEINTR(int(f.Fd()), syscall.LOCK_SH|syscall.LOCK_NB)
+			if err == nil {
+				break
+			}
+			if !errors.Is(err, syscall.EWOULDBLOCK) && !errors.Is(err, syscall.EAGAIN) {
+				_ = f.Close()
+				return nil, false, err
+			}
+			timer := time.NewTimer(backoff)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				_ = f.Close()
+				return nil, false, ctx.Err()
+			case <-timer.C:
+			}
+			if backoff < 10*time.Millisecond {
+				backoff *= 2
+			}
+		}
 	}
 	var once sync.Once
 	return func() {

@@ -2,7 +2,10 @@
 
 package objstore
 
-import "errors"
+import (
+	"context"
+	"errors"
+)
 
 const (
 	stageDirLockSupported   = false
@@ -16,7 +19,12 @@ func isHardlinkFallbackErr(error) bool {
 	return false
 }
 
-func acquireStagingRootLock(string, bool) (func(), bool, error) {
+func acquireStagingRootLock(ctx context.Context, _ string, _ bool) (func(), bool, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, false, err
+		}
+	}
 	return func() {}, true, nil
 }
 

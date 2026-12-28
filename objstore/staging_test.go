@@ -521,7 +521,7 @@ func TestSweepStaleSnapshotStageDirs(t *testing.T) {
 	}
 
 	// Holding exclusive staging root lock causes sweeper to skip cleanly.
-	releaseRootEx, acquired, err := acquireStagingRootLock(stagingRoot, true)
+	releaseRootEx, acquired, err := acquireStagingRootLock(context.Background(), stagingRoot, true)
 	if err != nil || !acquired {
 		t.Fatalf("acquireStagingRootLock(exclusive): acquired=%t err=%v", acquired, err)
 	}
@@ -592,5 +592,148 @@ func TestSweepStaleSnapshotStageDirs(t *testing.T) {
 	}
 	if _, err := os.Stat(victim); err != nil {
 		t.Fatalf("expected os.TempDir() entry preserved across direct/symlink/relative TMPDIR checks, err=%v", err)
+	}
+}
+
+func TestStageSnapshot_RelativeDBDirWithAbsoluteDisjointStagingRoot(t *testing.T) {
+	ctx := context.Background()
+	base := t.TempDir()
+	dbDir := filepath.Join(base, "db")
+	d := openStagingTestDB(t, dbDir)
+	defer func() { _ = d.Close() }()
+
+	stagingRoot := filepath.Join(t.TempDir(), "stage-root")
+	origWD, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	relDBDir, err := filepath.Rel(origWD, dbDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if filepath.IsAbs(relDBDir) {
+		t.Skipf("cannot construct relative path from %q to %q", origWD, dbDir)
+	}
+
+	// Disjoint absolute stagingRoot must succeed with relative dbDir.
+	staged, cleanup, err := StageSnapshotDir(ctx, relDBDir, StageDirOptions{
+		StagingRoot: stagingRoot,
+		Checkpoint:  func(context.Context) error { return d.Checkpoint() },
+	})
+	if err != nil {
+		t.Fatalf("StageSnapshotDir(relDBDir=%q, absStagingRoot=%q): %v", relDBDir, stagingRoot, err)
+	}
+	defer cleanup()
+	if _, err := os.Stat(filepath.Join(staged, "index.db")); err != nil {
+		t.Fatalf("expected index.db in staged snapshot: %v", err)
+	}
+
+	// Nested absolute stagingRoot inside relative dbDir must still be rejected.
+	if err := ValidateStagingRootAgainstDirs(filepath.Join(dbDir, "nested"), []string{relDBDir}); err == nil {
+		t.Fatal("expected ValidateStagingRootAgainstDirs to reject nested absolute path inside relative dbDir")
+	}
+}
+
+func TestStageSnapshot_RootLockSharedWaitHonorsContext(t *testing.T) {
+	if !stageDirLockSupported {
+		t.Skip("stage directory locking unsupported on this platform")
+	}
+	stagingRoot := filepath.Join(t.TempDir(), "stage-root")
+	if err := os.MkdirAll(stagingRoot, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	releaseEx, acquired, err := acquireStagingRootLock(context.Background(), stagingRoot, true)
+	if err != nil || !acquired {
+		t.Fatalf("acquireStagingRootLock(exclusive): acquired=%t err=%v", acquired, err)
+	}
+
+	waitCtx, cancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	releaseSh, _, err := acquireStagingRootLock(waitCtx, stagingRoot, false)
+	if err == nil {
+		releaseSh()
+		releaseEx()
+		t.Fatal("expected shared root lock acquisition to fail on context timeout while exclusive lock is held")
+	}
+	if !errors.Is(err, context.DeadlineExceeded) {
+		releaseEx()
+		t.Fatalf("expected context.DeadlineExceeded, got %v", err)
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		releaseEx()
+		t.Fatalf("shared root lock wait ignored ctx deadline (elapsed=%v)", elapsed)
+	}
+
+	// Releasing exclusive lock asynchronously lets a waiting LOCK_SH proceed promptly.
+	done := make(chan error, 1)
+	go func() {
+		rel, _, shErr := acquireStagingRootLock(context.Background(), stagingRoot, false)
+		if rel != nil {
+			rel()
+		}
+		done <- shErr
+	}()
+	time.Sleep(15 * time.Millisecond)
+	releaseEx()
+	select {
+	case shErr := <-done:
+		if shErr != nil {
+			t.Fatalf("expected waiting LOCK_SH to succeed after exclusive release, got %v", shErr)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for LOCK_SH after exclusive lock release")
+	}
+}
+
+func TestSweepStaleSnapshotStageDirs_PreservesLockOnPayloadRemovalError(t *testing.T) {
+	if !stageDirLockSupported {
+		t.Skip("stage directory locking unsupported on this platform")
+	}
+	if os.Geteuid() == 0 {
+		t.Skip("chmod 0500 does not block unlink as root")
+	}
+	stagingRoot := filepath.Join(t.TempDir(), "stage-root")
+	staleDir := filepath.Join(stagingRoot, "treedb-snap-partial-rm")
+	roSub := filepath.Join(staleDir, "ro-sub")
+	if err := os.MkdirAll(roSub, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	lockPath := filepath.Join(staleDir, snapshotStageLockFileName)
+	if err := os.WriteFile(lockPath, []byte(stageOwnerMarker), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(roSub, "payload.log"), []byte("data"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(roSub, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = os.Chmod(roSub, 0o700)
+	})
+
+	removed, err := SweepStaleSnapshotStageDirs(stagingRoot)
+	if err == nil {
+		t.Fatalf("expected sweep error when payload directory is read-only (removed=%d)", removed)
+	}
+	if removed != 0 {
+		t.Fatalf("expected removed=0 when payload removal failed, got %d", removed)
+	}
+	gotMarker, readErr := os.ReadFile(lockPath)
+	if readErr != nil || string(gotMarker) != stageOwnerMarker {
+		t.Fatalf("expected LOCK owner marker preserved after failed payload cleanup, got (%q, %v)", gotMarker, readErr)
+	}
+
+	// Restore permissions and confirm the next sweep reclaims the directory.
+	if err := os.Chmod(roSub, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	removed, err = SweepStaleSnapshotStageDirs(stagingRoot)
+	if err != nil || removed != 1 {
+		t.Fatalf("expected retry sweep to remove directory (1, nil), got (%d, %v)", removed, err)
+	}
+	if _, statErr := os.Stat(staleDir); !os.IsNotExist(statErr) {
+		t.Fatalf("expected staleDir removed on retry sweep, stat err=%v", statErr)
 	}
 }

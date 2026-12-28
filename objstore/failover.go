@@ -318,11 +318,40 @@ func (f *FailoverBackend) shouldFallback(outerCtx context.Context, err error, is
 	return true, nil
 }
 
+type primaryOnlyReadsContextKey struct{}
+
+func withPrimaryOnlyReads(ctx context.Context) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if primaryOnlyReads(ctx) {
+		return ctx
+	}
+	return context.WithValue(ctx, primaryOnlyReadsContextKey{}, true)
+}
+
+func primaryOnlyReads(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	v, _ := ctx.Value(primaryOnlyReadsContextKey{}).(bool)
+	return v
+}
+
 // Get reads the full object from primary, failing over to fallback on primary
-// transient/AZ errors.
+// transient/AZ errors unless ctx requires primary-only reads (e.g. staging).
 func (f *FailoverBackend) Get(ctx context.Context, key string) ([]byte, error) {
 	if ctx == nil {
 		ctx = context.Background()
+	}
+	if primaryOnlyReads(ctx) {
+		pctx, cancel := f.primaryContext(ctx)
+		defer cancel()
+		data, err := f.primary.Get(pctx, key)
+		if err == nil {
+			f.primaryReads.Add(1)
+		}
+		return data, err
 	}
 	tryPrimary, isProbe := f.acquirePrimaryAttempt()
 	if tryPrimary {
@@ -354,10 +383,19 @@ func (f *FailoverBackend) tryPrimaryGet(ctx context.Context, key string, isProbe
 }
 
 // GetRange reads a byte range from primary, failing over to fallback on primary
-// transient/AZ errors.
+// transient/AZ errors unless ctx requires primary-only reads (e.g. staging).
 func (f *FailoverBackend) GetRange(ctx context.Context, key string, offset, length int64) ([]byte, error) {
 	if ctx == nil {
 		ctx = context.Background()
+	}
+	if primaryOnlyReads(ctx) {
+		pctx, cancel := f.primaryContext(ctx)
+		defer cancel()
+		data, err := f.primary.GetRange(pctx, key, offset, length)
+		if err == nil {
+			f.primaryReads.Add(1)
+		}
+		return data, err
 	}
 	tryPrimary, isProbe := f.acquirePrimaryAttempt()
 	if tryPrimary {
@@ -389,13 +427,23 @@ func (f *FailoverBackend) tryPrimaryGetRange(ctx context.Context, key string, of
 }
 
 // GetRangeVerified reads a verified byte range from primary, failing over to
-// fallback on primary transient/AZ errors. On failover, expectedSize is still
-// strictly verified while expectedETag and the returned fallback ETag are
-// cleared because mirrored objects in S3 Express and S3 Standard may carry
-// distinct ETags for identical content-addressed bytes.
+// fallback on primary transient/AZ errors unless ctx requires primary-only
+// reads (e.g. staging). On failover, expectedSize is still strictly verified
+// while expectedETag and the returned fallback ETag are cleared because
+// mirrored objects in S3 Express and S3 Standard may carry distinct ETags for
+// identical content-addressed bytes.
 func (f *FailoverBackend) GetRangeVerified(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (RangeResponse, error) {
 	if ctx == nil {
 		ctx = context.Background()
+	}
+	if primaryOnlyReads(ctx) {
+		pctx, cancel := f.primaryContext(ctx)
+		defer cancel()
+		resp, err := readRangeVerifiedBackend(pctx, f.primary, key, offset, length, expectedSize, expectedETag)
+		if err == nil {
+			f.primaryReads.Add(1)
+		}
+		return resp, err
 	}
 	tryPrimary, isProbe := f.acquirePrimaryAttempt()
 	if tryPrimary {
@@ -466,10 +514,20 @@ func readRangeVerifiedBackend(ctx context.Context, b Backend, key string, offset
 }
 
 // Stat retrieves object metadata from primary, failing over to fallback on
-// primary transient/AZ errors.
+// primary transient/AZ errors unless ctx requires primary-only reads (e.g.
+// staging).
 func (f *FailoverBackend) Stat(ctx context.Context, key string) (ObjectMeta, error) {
 	if ctx == nil {
 		ctx = context.Background()
+	}
+	if primaryOnlyReads(ctx) {
+		pctx, cancel := f.primaryContext(ctx)
+		defer cancel()
+		meta, err := f.primary.Stat(pctx, key)
+		if err == nil {
+			f.primaryReads.Add(1)
+		}
+		return meta, err
 	}
 	tryPrimary, isProbe := f.acquirePrimaryAttempt()
 	if tryPrimary {

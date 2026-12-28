@@ -315,10 +315,22 @@ type spyVerifyBackend struct {
 	getRangeCalls    int
 	maxRangeLen      int64
 	force412         bool
+	conflictCalls    int
+	statMissingOnce  bool
+	seedOn412        []byte
 	statSizeOverride int64
 }
 
 func (b *spyVerifyBackend) Stat(ctx context.Context, key string) (ObjectMeta, error) {
+	if strings.Contains(key, "value-l255-000001.log") {
+		b.mu.Lock()
+		if b.statMissingOnce {
+			b.statMissingOnce = false
+			b.mu.Unlock()
+			return ObjectMeta{}, ErrNotFound
+		}
+		b.mu.Unlock()
+	}
 	meta, err := b.MemoryBackend.Stat(ctx, key)
 	if err == nil && strings.Contains(key, "value-l255-000001.log") {
 		b.mu.Lock()
@@ -368,10 +380,16 @@ func (b *spyVerifyBackend) PutIfAbsent(ctx context.Context, key string, data []b
 	if strings.Contains(key, "value-l255-000001.log") {
 		b.mu.Lock()
 		f412 := b.force412
-		b.mu.Unlock()
 		if f412 {
+			b.conflictCalls++
+			seed := b.seedOn412
+			b.mu.Unlock()
+			if seed != nil {
+				_ = b.MemoryBackend.Put(ctx, key, seed, contentType)
+			}
 			return "", ErrPreconditionFailed
 		}
+		b.mu.Unlock()
 	}
 	return b.MemoryBackend.PutIfAbsent(ctx, key, data, contentType)
 }
@@ -436,16 +454,33 @@ func TestStageIncrementalSnapshot_BoundedVerifyExistingObjects(t *testing.T) {
 		t.Fatalf("size mismatch must not download bytes: get=%d getRange=%d", bMismatch.getCalls, bMismatch.getRangeCalls)
 	}
 
-	// (c) 412 conflict verify branch on direct range verifier uses bounded chunks (0 full-object Get calls).
-	b412 := &spyVerifyBackend{MemoryBackend: NewMemoryBackend(), force412: true}
-	if err := b412.Put(context.Background(), fullKey, segData, "application/octet-stream"); err != nil {
-		t.Fatalf("seed 412: %v", err)
+	// (c) End-to-end 412 conflict verify through StageIncrementalSnapshot:
+	// initial Stat reports ErrNotFound, PutIfAbsent seeds the object and returns
+	// ErrPreconditionFailed, and staging verifies via bounded range chunks with
+	// zero full-object Get calls.
+	b412 := &spyVerifyBackend{
+		MemoryBackend:   NewMemoryBackend(),
+		force412:        true,
+		statMissingOnce: true,
+		seedOn412:       segData,
 	}
-	if _, err := verifyExistingObjectWithRangeSHA256(context.Background(), b412, b412, fullKey, segSize, sha, ObjectMeta{Size: segSize}); err != nil {
-		t.Fatalf("verifyExistingObjectWithRangeSHA256 (412 path): %v", err)
+	prevHook := testKnownVerifiedRangeBackend
+	testKnownVerifiedRangeBackend = func(b Backend) (VerifiedRangeBackend, bool) {
+		if b == b412 {
+			return b412, true
+		}
+		return nil, false
 	}
-	if b412.getCalls != 0 || b412.getRangeCalls != 3 || b412.maxRangeLen > verifyObjectChunkBytes {
-		t.Fatalf("412 verify calls: get=%d getRange=%d maxRangeLen=%d", b412.getCalls, b412.getRangeCalls, b412.maxRangeLen)
+	t.Cleanup(func() { testKnownVerifiedRangeBackend = prevHook })
+	if _, err := StageIncrementalSnapshot(context.Background(), nil, localDir, b412, "pfx", nil, PublishOptions{
+		SnapshotID:  "snap-412-conflict",
+		Concurrency: 1,
+	}); err != nil {
+		t.Fatalf("StageIncrementalSnapshot (412 conflict): %v", err)
+	}
+	if b412.conflictCalls != 1 || b412.getCalls != 0 || b412.getRangeCalls != 3 || b412.maxRangeLen > verifyObjectChunkBytes {
+		t.Fatalf("412 verify calls: conflicts=%d get=%d getRange=%d maxRangeLen=%d",
+			b412.conflictCalls, b412.getCalls, b412.getRangeCalls, b412.maxRangeLen)
 	}
 }
 
@@ -811,8 +846,8 @@ func TestVerifyExistingObjectSHA256_EdgeCases(t *testing.T) {
 		if err != nil {
 			t.Fatalf("verifyExistingObjectSHA256(empty key-rewrite wrapper): %v", err)
 		}
-		if gotETag == "" {
-			t.Fatal("expected ETag from overridden GetWithETag on empty object")
+		if gotETag != "" {
+			t.Fatalf("gotETag=%q, want empty (wrapper uses routed Get)", gotETag)
 		}
 	})
 
@@ -841,9 +876,10 @@ func TestVerifyExistingObjectSHA256_EdgeCases(t *testing.T) {
 		if err != nil {
 			t.Fatalf("multi-chunk missing ETag fallback err=%v", err)
 		}
-		if gotETag != wantMeta.ETag {
-			t.Fatalf("multi-chunk fallback gotETag=%q, want full read ETag %q", gotETag, wantMeta.ETag)
+		if gotETag != "" {
+			t.Fatalf("multi-chunk fallback gotETag=%q, want empty ETag for wrapper using Get", gotETag)
 		}
+		_ = wantMeta
 
 		// Actual non-empty ETag mismatch must still fail with ErrPreconditionFailed.
 		bMismatch := &customVerifyVRBackend{
@@ -874,9 +910,10 @@ func TestVerifyExistingObjectSHA256_EdgeCases(t *testing.T) {
 		if err != nil {
 			t.Fatalf("ErrMissingETag fallback err=%v", err)
 		}
-		if gotMissingETag != wantMissingMeta.ETag {
-			t.Fatalf("ErrMissingETag fallback gotETag=%q, want %q", gotMissingETag, wantMissingMeta.ETag)
+		if gotMissingETag != "" {
+			t.Fatalf("ErrMissingETag fallback gotETag=%q, want empty ETag for wrapper using Get", gotMissingETag)
 		}
+		_ = wantMissingMeta
 	})
 
 	// (k) Wrapper inheriting promoted GetRangeVerified without overriding it
@@ -897,8 +934,73 @@ func TestVerifyExistingObjectSHA256_EdgeCases(t *testing.T) {
 		if err != nil {
 			t.Fatalf("verifyExistingObjectSHA256(inherited range wrapper): %v", err)
 		}
-		if gotETag != wantMeta.ETag {
-			t.Fatalf("gotETag=%q, want %q", gotETag, wantMeta.ETag)
+		if gotETag != "" {
+			t.Fatalf("gotETag=%q, want empty when falling back to wrapper's Get", gotETag)
+		}
+		_ = wantMeta
+	})
+
+	// (l) Wrapper embedding *MemoryBackend that rewrites Stat/Get (and PutIfAbsent)
+	// while inheriting promoted GetWithETag must NOT bypass key translation.
+	t.Run("embedded_wrapper_inherits_get_with_etag_preserves_key_routing", func(t *testing.T) {
+		data := []byte("rewritten-get-only")
+		sha := sha256HexBytes(data)
+		inner := NewMemoryBackend()
+		w := keyRewriteNoGWEOverride{MemoryBackend: inner, prefix: "ns/"}
+		if _, err := w.PutIfAbsent(ctx, "k", data, "application/octet-stream"); err != nil {
+			t.Fatalf("PutIfAbsent: %v", err)
+		}
+		// Seed a decoy object with different bytes at the untranslated key.
+		if err := inner.Put(ctx, "k", []byte("wrong-untranslated"), "application/octet-stream"); err != nil {
+			t.Fatalf("seed decoy: %v", err)
+		}
+		gotETag, err := verifyExistingObjectSHA256(ctx, w, "k", int64(len(data)), sha, ObjectMeta{}, false)
+		if err != nil {
+			t.Fatalf("verifyExistingObjectSHA256(inherited GetWithETag): %v", err)
+		}
+		if gotETag != "" {
+			t.Fatalf("gotETag=%q, want empty (must not read untranslated GetWithETag)", gotETag)
+		}
+	})
+
+	// (m) Embedded *FailoverBackend with FallbackOnNotFound=true whose primary
+	// lacks GetWithETag must NOT verify an inventory segment against the mirror.
+	t.Run("embedded_failover_mirror_only_segment_not_reused", func(t *testing.T) {
+		segData := []byte("mirror-only-segment-bytes")
+		segSHA := sha256HexBytes(segData)
+		idxData := []byte("idx-bytes")
+		localDir := makeStageTestDir(t, map[string][]byte{"value-l255-000001.log": segData})
+		objKey := joinPrefixKey("pfx", "objects/"+segSHA[:2]+"/"+segSHA+"/value-l255-000001.log")
+
+		primary := &condNoGWEPlainBackend{inner: NewMemoryBackend()}
+		mirror := NewMemoryBackend()
+		if err := mirror.Put(ctx, objKey, segData, "application/octet-stream"); err != nil {
+			t.Fatalf("seed mirror: %v", err)
+		}
+		fb, err := NewFailoverBackend(primary, mirror, FailoverOptions{FallbackOnNotFound: true})
+		if err != nil {
+			t.Fatalf("NewFailoverBackend: %v", err)
+		}
+		wrapped := embeddedFailoverWrapper{FailoverBackend: fb}
+		inv := &SnapshotInventory{
+			SchemaVersion: SnapshotManifestSchemaVersion,
+			Files: []SnapshotFile{
+				{Path: "index.db", Bytes: int64(len(idxData)), SHA256: sha256HexBytes(idxData)},
+				{Path: "leaf_vlog/value-l255-000001.log", Bytes: int64(len(segData)), SHA256: segSHA},
+			},
+		}
+		if _, err := StageIncrementalSnapshot(ctx, nil, localDir, wrapped, "pfx", nil, PublishOptions{
+			SnapshotID: "snap-no-mirror-verify",
+			Inventory:  inv,
+		}); err != nil {
+			t.Fatalf("StageIncrementalSnapshot: %v", err)
+		}
+		if st := fb.Stats(); st.FallbackReads != 0 {
+			t.Fatalf("staging must never read from failover mirror: fallbackReads=%d", st.FallbackReads)
+		}
+		gotPrimary, err := primary.Get(ctx, objKey)
+		if err != nil || !bytes.Equal(gotPrimary, segData) {
+			t.Fatalf("expected segment uploaded to primary, got err=%v len=%d", err, len(gotPrimary))
 		}
 	})
 
@@ -932,6 +1034,44 @@ type errOnRangeVRBackend struct {
 
 func (b *errOnRangeVRBackend) GetRangeVerified(context.Context, string, int64, int64, int64, string) (RangeResponse, error) {
 	return RangeResponse{}, b.rangeErr
+}
+
+type condNoGWEPlainBackend struct {
+	inner *MemoryBackend
+}
+
+func (b *condNoGWEPlainBackend) Put(ctx context.Context, key string, data []byte, contentType string) error {
+	return b.inner.Put(ctx, key, data, contentType)
+}
+func (b *condNoGWEPlainBackend) PutIfAbsent(ctx context.Context, key string, data []byte, contentType string) (string, error) {
+	return b.inner.PutIfAbsent(ctx, key, data, contentType)
+}
+func (b *condNoGWEPlainBackend) PutIfMatch(ctx context.Context, key string, data []byte, contentType, expectedETag string) (string, error) {
+	return b.inner.PutIfMatch(ctx, key, data, contentType, expectedETag)
+}
+func (b *condNoGWEPlainBackend) Get(ctx context.Context, key string) ([]byte, error) {
+	return b.inner.Get(ctx, key)
+}
+func (b *condNoGWEPlainBackend) GetRange(ctx context.Context, key string, offset, length int64) ([]byte, error) {
+	return b.inner.GetRange(ctx, key, offset, length)
+}
+func (b *condNoGWEPlainBackend) Stat(ctx context.Context, key string) (ObjectMeta, error) {
+	return b.inner.Stat(ctx, key)
+}
+
+type keyRewriteNoGWEOverride struct {
+	*MemoryBackend
+	prefix string
+}
+
+func (w keyRewriteNoGWEOverride) PutIfAbsent(ctx context.Context, key string, data []byte, contentType string) (string, error) {
+	return w.MemoryBackend.PutIfAbsent(ctx, w.prefix+key, data, contentType)
+}
+func (w keyRewriteNoGWEOverride) Stat(ctx context.Context, key string) (ObjectMeta, error) {
+	return w.MemoryBackend.Stat(ctx, w.prefix+key)
+}
+func (w keyRewriteNoGWEOverride) Get(ctx context.Context, key string) ([]byte, error) {
+	return w.MemoryBackend.Get(ctx, w.prefix+key)
 }
 
 type keyRewriteNoRangeOverride struct {

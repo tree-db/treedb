@@ -175,8 +175,24 @@ func unwrapPrimaryForVerify(b Backend) (Backend, bool, error) {
 	return nil, false, errors.New("objstore: failover wrapper nesting limit exceeded")
 }
 
+var testKnownVerifiedRangeBackend func(Backend) (VerifiedRangeBackend, bool)
+
+func isKnownGetWithETagBackend(b Backend) (GetWithETagBackend, bool) {
+	switch v := b.(type) {
+	case *HTTPBackend:
+		return v, true
+	case *FSBackend:
+		return v, true
+	case *MemoryBackend:
+		return v, true
+	default:
+		return nil, false
+	}
+}
+
 func verifyExistingFullRead(ctx context.Context, b Backend, fullKey string, expectedSize int64, expectedSHA string) (string, error) {
-	if gwe, ok := b.(GetWithETagBackend); ok {
+	ctx = withPrimaryOnlyReads(ctx)
+	if gwe, ok := isKnownGetWithETagBackend(b); ok {
 		existing, readETag, gweErr := gwe.GetWithETag(ctx, fullKey)
 		if gweErr == nil {
 			if int64(len(existing)) != expectedSize || !strings.EqualFold(sha256HexBytes(existing), expectedSHA) {
@@ -199,6 +215,11 @@ func verifyExistingFullRead(ctx context.Context, b Backend, fullKey string, expe
 }
 
 func isKnownVerifiedRangeBackend(b Backend) (VerifiedRangeBackend, bool) {
+	if testKnownVerifiedRangeBackend != nil {
+		if vr, ok := testKnownVerifiedRangeBackend(b); ok {
+			return vr, true
+		}
+	}
 	switch v := b.(type) {
 	case *FSBackend:
 		return v, true
@@ -288,6 +309,7 @@ func verifyExistingObjectSHA256(ctx context.Context, b Backend, fullKey string, 
 			return "", err
 		}
 	}
+	ctx = withPrimaryOnlyReads(ctx)
 	primary, didUnwrap, err := unwrapPrimaryForVerify(b)
 	if err != nil {
 		return "", err
@@ -997,6 +1019,7 @@ func StageIncrementalSnapshot(ctx context.Context, d *treedb.DB, localDir string
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	ctx = withPrimaryOnlyReads(ctx)
 	if strings.TrimSpace(localDir) == "" {
 		return nil, errors.New("objstore: localDir is empty")
 	}

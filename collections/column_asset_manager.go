@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"math/bits"
 	"os"
 	"path"
 	"path/filepath"
@@ -42,7 +43,16 @@ const (
 )
 
 const columnAssetSegmentWriteLockStripes = 64
-const columnPhysicalAssetReadScratchPoolMaxRetainBytes = 16 << 20
+const (
+	columnPhysicalAssetReadScratchMinClassShift        = 13 // 8 KiB
+	columnPhysicalAssetReadScratchMaxClassShift        = 22 // 4 MiB
+	columnPhysicalAssetReadScratchMinClassBytes        = 1 << columnPhysicalAssetReadScratchMinClassShift
+	columnPhysicalAssetReadScratchMaxClassBytes        = 1 << columnPhysicalAssetReadScratchMaxClassShift
+	columnPhysicalAssetReadScratchClassCount           = columnPhysicalAssetReadScratchMaxClassShift - columnPhysicalAssetReadScratchMinClassShift + 1
+	columnPhysicalAssetReadScratchMaxIdleBytes         = 16 << 20 // 16 MiB total idle budget
+	columnPhysicalAssetReadScratchMaxPerClassIdleBytes = 8 << 20  // 8 MiB per-class ceiling
+	columnPhysicalAssetReadScratchFairShareBytes       = columnPhysicalAssetReadScratchMaxIdleBytes / columnPhysicalAssetReadScratchClassCount
+)
 const columnAssetVerifiedChecksumCacheSlots = 65536
 const columnAssetVerifiedSectionCacheSlots = 65536
 const columnAssetVerifiedPartMetaSentinelOffset = -1
@@ -147,7 +157,7 @@ const int64ValuesDirectViewAssetAlignment = columnInt64ValuesPayloadAlignment
 // without retaining one mutex per temp dir or segment path forever.
 var columnAssetSegmentWriteLocks [columnAssetSegmentWriteLockStripes]sync.Mutex
 
-var columnPhysicalAssetReadScratchPool sync.Pool
+var columnPhysicalAssetReadScratchPool columnPhysicalAssetReadScratchFreelist
 
 // columnAssetSegmentAllocationLocks serialize same-process segment file-id
 // allocation by namespace without retaining one lock per temp dir forever.
@@ -2859,33 +2869,49 @@ func (a *columnPhysicalAssetSegmentAppender) appendKinds(items []columnPhysicalA
 	if err := a.candidateAdmission.charge(int64(totalLength), 0); err != nil {
 		return nil, err
 	}
-	payload := make([]byte, 0, totalLength)
-	cursor := a.offset
-	var zeros [typedColumnPartDirectViewAssetAlignment]byte
-	for i, item := range items {
-		padding := int(refs[i].Offset - cursor)
-		for padding > 0 {
-			chunk := padding
-			if chunk > len(zeros) {
-				chunk = len(zeros)
-			}
-			payload = append(payload, zeros[:chunk]...)
-			padding -= chunk
-		}
+	var writeBuf []byte
+	var pooledScratch bool
+	if len(items) == 1 && refs[0].Offset == a.offset {
 		if sealedItems != nil {
-			payload = append(payload, sealedItems[i]...)
+			writeBuf = sealedItems[0]
 		} else {
-			payload = append(payload, item.payload...)
+			writeBuf = items[0].payload
 		}
-		cursor = refs[i].Offset + refs[i].Length
+	} else {
+		payload := getColumnPhysicalAssetReadScratch(totalLength)
+		cursor := a.offset
+		var zeros [typedColumnPartDirectViewAssetAlignment]byte
+		for i, item := range items {
+			padding := int(refs[i].Offset - cursor)
+			for padding > 0 {
+				chunk := padding
+				if chunk > len(zeros) {
+					chunk = len(zeros)
+				}
+				payload = append(payload, zeros[:chunk]...)
+				padding -= chunk
+			}
+			if sealedItems != nil {
+				payload = append(payload, sealedItems[i]...)
+			} else {
+				payload = append(payload, item.payload...)
+			}
+			cursor = refs[i].Offset + refs[i].Length
+		}
+		writeBuf = payload
+		pooledScratch = true
 	}
-	written, err := writeColumnAssetSegmentPayload(a.file, payload)
+	expectedWritten := len(writeBuf)
+	written, err := writeColumnAssetSegmentPayload(a.file, writeBuf)
+	if pooledScratch {
+		putColumnPhysicalAssetReadScratch(writeBuf)
+	}
 	a.offset += int64(written)
 	if err != nil {
 		a.failed = true
 		return nil, err
 	}
-	if written != len(payload) {
+	if written != expectedWritten {
 		a.failed = true
 		return nil, io.ErrShortWrite
 	}
@@ -4285,23 +4311,152 @@ func mappedResourceValidationModeForColumnAssetIntegrity(integrity ColumnAssetRe
 	}
 }
 
-func getColumnPhysicalAssetReadScratch(minLen int) []byte {
-	if minLen <= columnPhysicalAssetReadScratchPoolMaxRetainBytes {
-		if pooled, ok := columnPhysicalAssetReadScratchPool.Get().([]byte); ok {
-			if cap(pooled) >= minLen {
-				return pooled[:0]
+type columnPhysicalAssetReadScratchFreelist struct {
+	mu         sync.Mutex
+	classes    [columnPhysicalAssetReadScratchClassCount][][]byte
+	classBytes [columnPhysicalAssetReadScratchClassCount]int64
+	idleBytes  int64
+}
+
+func columnPhysicalAssetReadScratchClassCap(cls int) int {
+	return 1 << (columnPhysicalAssetReadScratchMinClassShift + cls)
+}
+
+func columnPhysicalAssetReadScratchGetClass(minLen int) int {
+	if minLen <= columnPhysicalAssetReadScratchMinClassBytes {
+		return 0
+	}
+	return bits.Len(uint(minLen-1)) - columnPhysicalAssetReadScratchMinClassShift
+}
+
+func columnPhysicalAssetReadScratchPutClass(c int) int {
+	return (bits.Len(uint(c)) - 1) - columnPhysicalAssetReadScratchMinClassShift
+}
+
+func (p *columnPhysicalAssetReadScratchFreelist) get(minLen int) []byte {
+	if minLen <= 0 {
+		return make([]byte, 0)
+	}
+	if minLen > columnPhysicalAssetReadScratchMaxClassBytes {
+		return make([]byte, 0, minLen)
+	}
+	cls := columnPhysicalAssetReadScratchGetClass(minLen)
+	p.mu.Lock()
+	if b := p.classes[cls]; len(b) > 0 {
+		last := len(b) - 1
+		buf := b[last]
+		b[last] = nil
+		p.classes[cls] = b[:last]
+		sz := int64(cap(buf))
+		p.classBytes[cls] -= sz
+		p.idleBytes -= sz
+		p.mu.Unlock()
+		return buf[:0]
+	}
+	p.mu.Unlock()
+	return make([]byte, 0, columnPhysicalAssetReadScratchClassCap(cls))
+}
+
+func (p *columnPhysicalAssetReadScratchFreelist) put(scratch []byte) {
+	if scratch == nil {
+		return
+	}
+	c := cap(scratch)
+	if c < columnPhysicalAssetReadScratchMinClassBytes || c > columnPhysicalAssetReadScratchMaxClassBytes {
+		return
+	}
+	cls := columnPhysicalAssetReadScratchPutClass(c)
+	sz := int64(c)
+	p.mu.Lock()
+	if p.classBytes[cls]+sz > columnPhysicalAssetReadScratchMaxPerClassIdleBytes {
+		p.mu.Unlock()
+		return
+	}
+	if p.idleBytes+sz > columnPhysicalAssetReadScratchMaxIdleBytes {
+		need := (p.idleBytes + sz) - columnPhysicalAssetReadScratchMaxIdleBytes
+		var evictable int64
+		for other := 0; other < columnPhysicalAssetReadScratchClassCount; other++ {
+			if other == cls || p.classBytes[other] <= columnPhysicalAssetReadScratchFairShareBytes {
+				continue
 			}
-			putColumnPhysicalAssetReadScratch(pooled)
+			rem := p.classBytes[other]
+			for _, buf := range p.classes[other] {
+				if rem <= columnPhysicalAssetReadScratchFairShareBytes {
+					break
+				}
+				bufSz := int64(cap(buf))
+				rem -= bufSz
+				evictable += bufSz
+			}
+		}
+		if evictable < need {
+			p.mu.Unlock()
+			return
+		}
+		var freed int64
+		for freed < need {
+			evCls := -1
+			var evBytes int64
+			for other := 0; other < columnPhysicalAssetReadScratchClassCount; other++ {
+				if other == cls || len(p.classes[other]) == 0 || p.classBytes[other] <= columnPhysicalAssetReadScratchFairShareBytes {
+					continue
+				}
+				if evCls < 0 || p.classBytes[other] > evBytes {
+					evCls = other
+					evBytes = p.classBytes[other]
+				}
+			}
+			if evCls < 0 {
+				break
+			}
+			b := p.classes[evCls]
+			evicted := b[0]
+			copy(b, b[1:])
+			b[len(b)-1] = nil
+			p.classes[evCls] = b[:len(b)-1]
+			evSz := int64(cap(evicted))
+			p.classBytes[evCls] -= evSz
+			p.idleBytes -= evSz
+			freed += evSz
 		}
 	}
-	return make([]byte, 0, minLen)
+	p.classes[cls] = append(p.classes[cls], scratch[:0])
+	p.classBytes[cls] += sz
+	p.idleBytes += sz
+	p.mu.Unlock()
+}
+
+func (p *columnPhysicalAssetReadScratchFreelist) retainedBytes() int64 {
+	p.mu.Lock()
+	b := p.idleBytes
+	p.mu.Unlock()
+	return b
+}
+
+func (p *columnPhysicalAssetReadScratchFreelist) classRetainedBytes(cls int) int64 {
+	p.mu.Lock()
+	b := p.classBytes[cls]
+	p.mu.Unlock()
+	return b
+}
+
+func (p *columnPhysicalAssetReadScratchFreelist) drain() {
+	p.mu.Lock()
+	for cls := 0; cls < columnPhysicalAssetReadScratchClassCount; cls++ {
+		clear(p.classes[cls])
+		p.classes[cls] = nil
+		p.classBytes[cls] = 0
+	}
+	p.idleBytes = 0
+	p.mu.Unlock()
+}
+
+func getColumnPhysicalAssetReadScratch(minLen int) []byte {
+	return columnPhysicalAssetReadScratchPool.get(minLen)
 }
 
 func putColumnPhysicalAssetReadScratch(scratch []byte) {
-	if scratch == nil || cap(scratch) > columnPhysicalAssetReadScratchPoolMaxRetainBytes {
-		return
-	}
-	columnPhysicalAssetReadScratchPool.Put(scratch[:0])
+	columnPhysicalAssetReadScratchPool.put(scratch)
 }
 
 func (c *columnPhysicalAssetReadCache) isRemoteRef(ref ColumnAssetRef) bool {

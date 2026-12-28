@@ -595,7 +595,7 @@ func copyAndHashToTemp(ctx context.Context, r io.Reader, tempDir string) (tmp *o
 			return nil, nil, 0, "", err
 		}
 	}
-	tmp, err = os.CreateTemp(tempDir, "objstore-stage-*.tmp")
+	tmp, err = os.CreateTemp(tempDir, ".objstore-stage-*.tmp")
 	if err != nil {
 		return nil, nil, 0, "", err
 	}

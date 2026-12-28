@@ -853,7 +853,7 @@ func (b *FSBackend) OpenGetWithETag(ctx context.Context, key string) (io.ReadClo
 	}
 	defer func() { _ = f.Close() }()
 
-	tmp, err := os.CreateTemp("", "treedb-objstore-fsget-*")
+	tmp, err := os.CreateTemp("", ".objstore-fsget-*.tmp")
 	if err != nil {
 		return nil, "", err
 	}
@@ -1152,9 +1152,10 @@ func (b *FSBackend) GetRangeVerified(ctx context.Context, key string, offset, le
 		spool    *os.File
 		spoolFn  func()
 		readBack bool
+		spoolErr error
 	)
 	if expectedETag != "" && want > spoolRangeThreshold {
-		if tmpFile, err := os.CreateTemp("", "treedb-objstore-fsrng-*"); err == nil {
+		if tmpFile, err := os.CreateTemp("", ".objstore-fsrng-*.tmp"); err == nil {
 			tmpPath := tmpFile.Name()
 			spool = tmpFile
 			spoolFn = func() {
@@ -1163,6 +1164,7 @@ func (b *FSBackend) GetRangeVerified(ctx context.Context, key string, offset, le
 			}
 			defer spoolFn()
 		} else {
+			spoolErr = err
 			readBack = true
 		}
 	} else {
@@ -1193,6 +1195,7 @@ func (b *FSBackend) GetRangeVerified(ctx context.Context, key string, offset, le
 						if _, werr := spool.Write(tmp[srcStart:srcEnd]); werr != nil {
 							// Drop spool and fall back to post-ETag identity-guarded ReadAt
 							// without allocating a large range buffer before ETag check.
+							spoolErr = werr
 							spool = nil
 							readBack = true
 						}
@@ -1218,38 +1221,80 @@ func (b *FSBackend) GetRangeVerified(ctx context.Context, key string, offset, le
 	h.Sum(sum[:0])
 	etag := formatSHA256ETag(sum)
 	identityStable := false
+	identityAvailable := false
 	if okPre && (!hasPreSize || pos == preSize) {
 		if postInfo, serr := f.Stat(); serr == nil {
-			if postID, okPost := fsFileIdentityOfFile(f, postInfo); okPost && postID == preID {
-				identityStable = true
-				b.mu.Lock()
-				b.putCachedETagIDLocked(cleanKey, postInfo, postID, true, etag)
-				b.mu.Unlock()
+			if postID, okPost := fsFileIdentityOfFile(f, postInfo); okPost {
+				identityAvailable = true
+				if postID == preID {
+					identityStable = true
+					b.mu.Lock()
+					b.putCachedETagIDLocked(cleanKey, postInfo, postID, true, etag)
+					b.mu.Unlock()
+				}
 			}
 		}
 	}
 	if expectedETag != "" && !etagsMatch(etag, expectedETag) {
 		return RangeResponse{}, fmt.Errorf("%w: ETag %q != expected %q for %q", ErrRemoteSnapshotStale, etag, expectedETag, key)
 	}
+	const readChunkBytes = int64(1 << 20)
 	if spool != nil {
+		if ctx != nil {
+			if err := ctx.Err(); err != nil {
+				return RangeResponse{}, err
+			}
+		}
 		if _, err := spool.Seek(0, io.SeekStart); err != nil {
 			return RangeResponse{}, err
 		}
 		buf = make([]byte, want)
-		if _, err := io.ReadFull(spool, buf); err != nil {
-			return RangeResponse{}, err
+		for off := int64(0); off < want; {
+			if ctx != nil {
+				if err := ctx.Err(); err != nil {
+					return RangeResponse{}, err
+				}
+			}
+			chunk := readChunkBytes
+			if rem := want - off; rem < chunk {
+				chunk = rem
+			}
+			if _, err := io.ReadFull(spool, buf[off:off+chunk]); err != nil {
+				return RangeResponse{}, err
+			}
+			off += chunk
 		}
 	} else if readBack {
 		if !identityStable {
+			if !identityAvailable && spoolErr != nil {
+				return RangeResponse{}, spoolErr
+			}
 			return RangeResponse{}, fmt.Errorf("%w: file changed during verification for %q", ErrRemoteSnapshotStale, key)
 		}
-		buf = make([]byte, want)
-		n, rerr := f.ReadAt(buf, offset)
-		if rerr != nil && !errors.Is(rerr, io.EOF) {
-			return RangeResponse{}, rerr
+		if ctx != nil {
+			if err := ctx.Err(); err != nil {
+				return RangeResponse{}, err
+			}
 		}
-		if int64(n) != want {
-			return RangeResponse{}, fmt.Errorf("%w: short read %d != %d for %q", ErrRemoteSnapshotStale, n, want, key)
+		buf = make([]byte, want)
+		for off := int64(0); off < want; {
+			if ctx != nil {
+				if err := ctx.Err(); err != nil {
+					return RangeResponse{}, err
+				}
+			}
+			chunk := readChunkBytes
+			if rem := want - off; rem < chunk {
+				chunk = rem
+			}
+			n, rerr := f.ReadAt(buf[off:off+chunk], offset+off)
+			if rerr != nil && !errors.Is(rerr, io.EOF) {
+				return RangeResponse{}, rerr
+			}
+			if int64(n) != chunk {
+				return RangeResponse{}, fmt.Errorf("%w: short read %d != %d for %q", ErrRemoteSnapshotStale, n, chunk, key)
+			}
+			off += chunk
 		}
 		afterInfo, serr := f.Stat()
 		if serr != nil {
@@ -1257,6 +1302,11 @@ func (b *FSBackend) GetRangeVerified(ctx context.Context, key string, offset, le
 		}
 		if afterID, okAfter := fsFileIdentityOfFile(f, afterInfo); !okAfter || afterID != preID {
 			return RangeResponse{}, fmt.Errorf("%w: file changed during range read for %q", ErrRemoteSnapshotStale, key)
+		}
+	}
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return RangeResponse{}, err
 		}
 	}
 	return RangeResponse{

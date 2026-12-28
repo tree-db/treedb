@@ -4229,3 +4229,51 @@ func TestStageIncrementalSnapshot_NonInventoryConflictRaceWithoutRoutedETag(t *t
 		t.Fatalf("expected simulated conditional create conflict")
 	}
 }
+
+func TestFSBackend_ListSkipsOpenSpoolTempFiles(t *testing.T) {
+	// PRRT_kwDOWSOVKs7Jv0Xc: spool temp files created under the backend root
+	// must use the reserved .objstore-*.tmp pattern so FSBackend.List skips them.
+	root := t.TempDir()
+	t.Setenv("TMPDIR", root)
+	fsb, err := objstore.NewFSBackend(root)
+	if err != nil {
+		t.Fatalf("NewFSBackend: %v", err)
+	}
+	ctx := context.Background()
+	data := []byte("list-skip-spool-payload")
+	if err := fsb.Put(ctx, "visible.bin", data, "application/octet-stream"); err != nil {
+		t.Fatalf("Put: %v", err)
+	}
+	rc, _, err := fsb.OpenGetWithETag(ctx, "visible.bin")
+	if err != nil {
+		t.Fatalf("OpenGetWithETag: %v", err)
+	}
+	defer func() { _ = rc.Close() }()
+
+	page, err := fsb.List(ctx, "", "", 100)
+	if err != nil {
+		t.Fatalf("List: %v", err)
+	}
+	if len(page.Objects) != 1 || page.Objects[0].Key != "visible.bin" {
+		t.Fatalf("List objects = %+v, want only visible.bin (spool file must be skipped)", page.Objects)
+	}
+}
+
+func TestFSBackend_GetRangeVerified_RespectsCanceledContext(t *testing.T) {
+	// PRRT_kwDOWSOVKs7Jv0XV: canceled context must return ctx.Err().
+	root := t.TempDir()
+	data := bytes.Repeat([]byte("C"), (1<<20)+4096)
+	wantETag := `"` + testSHA256(data) + `"`
+	if err := os.WriteFile(filepath.Join(root, "big.bin"), data, 0o644); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	fsb, err := objstore.NewFSBackend(root)
+	if err != nil {
+		t.Fatalf("NewFSBackend: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := fsb.GetRangeVerified(ctx, "big.bin", 0, int64(len(data)), int64(len(data)), wantETag); !errors.Is(err, context.Canceled) {
+		t.Fatalf("GetRangeVerified(canceled) err=%v, want context.Canceled", err)
+	}
+}

@@ -1030,6 +1030,36 @@ func TestDocConstraintsDomainEnumUpsertAndTxInc(t *testing.T) {
 			if err := db.QueryRowContext(ctx, `SELECT v FROM dom_enum_tbl WHERE id = 1`).Scan(&gotV); err != nil || gotV != 5 {
 				t.Fatalf("after valid tx inc v=%d err=%v, want 5", gotV, err)
 			}
+
+			// 8. Unsigned increment overflowing signed BIGINT (v = 0 + 9223372036854775808 -> 22003).
+			if _, err := db.ExecContext(ctx, fmt.Sprintf(`CREATE TABLE big_ovf (id BIGINT PRIMARY KEY, v BIGINT NOT NULL) ENGINE = document%s`, tc.withOpt)); err != nil {
+				t.Fatalf("CREATE big_ovf: %v", err)
+			}
+			if _, err := db.ExecContext(ctx, `INSERT INTO big_ovf (id, v) VALUES (1, 0)`); err != nil {
+				t.Fatalf("INSERT big_ovf: %v", err)
+			}
+			_, err = db.ExecContext(ctx, `UPDATE big_ovf SET v = v + 9223372036854775808 WHERE id = 1`)
+			assertSQLState(t, err, "22003", "UPDATE BIGINT unsigned inc overflow")
+
+			// 9. Nested INSERT beneath JSONB domain runs domain CHECK on assembled object.
+			if _, err := db.ExecContext(ctx, `CREATE DOMAIN bad_json AS JSONB CHECK (false)`); err != nil {
+				t.Fatalf("CREATE DOMAIN bad_json: %v", err)
+			}
+			if _, err := db.ExecContext(ctx, `CREATE DOMAIN ok_json AS JSONB CHECK (VALUE IS NOT NULL)`); err != nil {
+				t.Fatalf("CREATE DOMAIN ok_json: %v", err)
+			}
+			if _, err := db.ExecContext(ctx, fmt.Sprintf(`CREATE TABLE nested_dom_bad (id BIGINT PRIMARY KEY, payload bad_json NOT NULL) ENGINE = document%s`, tc.withOpt)); err != nil {
+				t.Fatalf("CREATE nested_dom_bad: %v", err)
+			}
+			if _, err := db.ExecContext(ctx, `INSERT INTO nested_dom_bad (id, payload.x) VALUES (1, 2)`); err == nil {
+				t.Fatalf("expected domain CHECK (false) failure on nested INSERT into bad_json")
+			}
+			if _, err := db.ExecContext(ctx, fmt.Sprintf(`CREATE TABLE nested_dom_ok (id BIGINT PRIMARY KEY, payload ok_json NOT NULL) ENGINE = document%s`, tc.withOpt)); err != nil {
+				t.Fatalf("CREATE nested_dom_ok: %v", err)
+			}
+			if _, err := db.ExecContext(ctx, `INSERT INTO nested_dom_ok (id, payload.x) VALUES (1, 2)`); err != nil {
+				t.Fatalf("valid nested INSERT into ok_json: %v", err)
+			}
 		})
 	}
 }

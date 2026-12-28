@@ -1970,12 +1970,8 @@ func applyOpsToMap(m map[string]any, ops []compiledUpdateOp) error {
 				if err != nil {
 					return err
 				}
-				if op.RowCol != nil && op.RowCol.Type == collections.RowColInt64 {
-					if ni, ok := next.(int64); ok {
-						if err := checkDocIntWidthBounds(*op.RowCol, ni); err != nil {
-							return err
-						}
-					}
+				if err := checkDocSignedIncResult(op, next); err != nil {
+					return err
 				}
 				setNestedMap(m, op.Path, next)
 			case int32:
@@ -1983,12 +1979,8 @@ func applyOpsToMap(m map[string]any, ops []compiledUpdateOp) error {
 				if err != nil {
 					return err
 				}
-				if op.RowCol != nil && op.RowCol.Type == collections.RowColInt64 {
-					if ni, ok := next.(int64); ok {
-						if err := checkDocIntWidthBounds(*op.RowCol, ni); err != nil {
-							return err
-						}
-					}
+				if err := checkDocSignedIncResult(op, next); err != nil {
+					return err
 				}
 				setNestedMap(m, op.Path, next)
 			case float64:
@@ -1998,6 +1990,9 @@ func applyOpsToMap(m map[string]any, ops []compiledUpdateOp) error {
 				if err != nil {
 					return err
 				}
+				if err := checkDocSignedIncResult(op, next); err != nil {
+					return err
+				}
 				setNestedMap(m, op.Path, next)
 			case bson.Decimal128:
 				decStr := cv.String()
@@ -2005,6 +2000,9 @@ func applyOpsToMap(m map[string]any, ops []compiledUpdateOp) error {
 					if u, err := strconv.ParseUint(decStr, 10, 64); err == nil {
 						next, err := applyUint64Inc(u, op)
 						if err != nil {
+							return err
+						}
+						if err := checkDocSignedIncResult(op, next); err != nil {
 							return err
 						}
 						setNestedMap(m, op.Path, next)
@@ -2023,12 +2021,8 @@ func applyOpsToMap(m map[string]any, ops []compiledUpdateOp) error {
 						if err != nil {
 							return err
 						}
-						if op.RowCol != nil && op.RowCol.Type == collections.RowColInt64 {
-							if ni, ok := next.(int64); ok {
-								if err := checkDocIntWidthBounds(*op.RowCol, ni); err != nil {
-									return err
-								}
-							}
+						if err := checkDocSignedIncResult(op, next); err != nil {
+							return err
 						}
 						setNestedMap(m, op.Path, next)
 						continue
@@ -2036,6 +2030,9 @@ func applyOpsToMap(m map[string]any, ops []compiledUpdateOp) error {
 					if u, err := strconv.ParseUint(cv.String(), 10, 64); err == nil {
 						next, err := applyUint64Inc(u, op)
 						if err != nil {
+							return err
+						}
+						if err := checkDocSignedIncResult(op, next); err != nil {
 							return err
 						}
 						setNestedMap(m, op.Path, next)
@@ -2943,8 +2940,8 @@ func filterTemplateV1IncOpsForRawDocWithProj(
 				if err != nil {
 					return nil, err
 				}
-				if op.RowCol != nil && op.RowCol.Type == collections.RowColInt64 && nextVal.Kind == query.KindInt64 {
-					if err := checkDocIntWidthBounds(*op.RowCol, nextVal.I64); err != nil {
+				if op.RowCol != nil && op.RowCol.Type == collections.RowColInt64 {
+					if err := checkDocUpdateOpIntBounds(compiledUpdateOp{Kind: updateOpSet, RowCol: op.RowCol, Val: nextVal}); err != nil {
 						return nil, err
 					}
 				}
@@ -2966,6 +2963,11 @@ func filterTemplateV1IncOpsForRawDocWithProj(
 				nextVal, err := applyExactSignedMagInc(false, v.Uint64, op)
 				if err != nil {
 					return nil, err
+				}
+				if op.RowCol != nil && op.RowCol.Type == collections.RowColInt64 {
+					if err := checkDocUpdateOpIntBounds(compiledUpdateOp{Kind: updateOpSet, RowCol: op.RowCol, Val: nextVal}); err != nil {
+						return nil, err
+					}
 				}
 				ensureRewritten()
 				rewritten[oi] = compiledUpdateOp{Path: op.Path, Kind: updateOpSet, Val: nextVal, RowCol: op.RowCol}

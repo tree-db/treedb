@@ -27,6 +27,27 @@ func checkDocIntWidthBounds(col collections.RowColumnDef, v int64) error {
 	return nil
 }
 
+func checkDocSignedIncResult(op compiledUpdateOp, next any) error {
+	if op.RowCol == nil || op.RowCol.Type != collections.RowColInt64 {
+		return nil
+	}
+	switch v := next.(type) {
+	case int64:
+		return checkDocIntWidthBounds(*op.RowCol, v)
+	case uint64:
+		if v > math.MaxInt64 {
+			return schemaErr("22003", "bigint out of range for column %q", op.RowCol.Name)
+		}
+		return checkDocIntWidthBounds(*op.RowCol, int64(v))
+	case json.Number:
+		if i, err := v.Int64(); err == nil {
+			return checkDocIntWidthBounds(*op.RowCol, i)
+		}
+		return schemaErr("22003", "bigint out of range for column %q", op.RowCol.Name)
+	}
+	return nil
+}
+
 func checkDocUpdateOpIntBounds(op compiledUpdateOp) error {
 	if op.Kind != updateOpSet || op.RowCol == nil || op.DefaultCol != nil || op.RowCol.Type != collections.RowColInt64 {
 		return nil
@@ -487,6 +508,15 @@ func prepareInsertDocsWithConstraints(
 
 		for di, rc := range colDefs {
 			if nestedAssigned[di] {
+				if ut, ok := enumCols[rc.Name]; ok && ut.Kind == UserTypeDomain {
+					raw, mErr := json.Marshal(docMap[rc.Name])
+					if mErr != nil {
+						return nil, nil, fmt.Errorf("treedb/sql: invalid JSON for column %q: %w", rc.Name, mErr)
+					}
+					if _, err := coerceRowValueForDomainContext(ctx, ut, rc, collections.RowJSON(raw)); err != nil {
+						return nil, nil, wrapDocNotNullErr(err, rc.Name)
+					}
+				}
 				continue
 			}
 			if nestedProvided[di] && !rc.Nullable && rc.DefaultExpr == "" && !hasEffectiveDomainDefault(enumCols, rc.Name) {

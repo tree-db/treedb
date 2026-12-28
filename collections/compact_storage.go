@@ -756,6 +756,72 @@ func (c *Collection) runColumnAssetGCWithStaleRetry(ctx context.Context, opts Co
 // right before destructive rewrite inside compactTypedStorageWithOptions.
 var testBeforeCompactTypedStorageRewriteHook atomic.Pointer[func(*Collection)]
 
+func (c *Collection) beginForegroundAutoMaintainTypedCompactPreempt() func() {
+	if c == nil {
+		return func() {}
+	}
+	coord := c.collectionSchemaCoordinator()
+	if coord == nil {
+		return func() {}
+	}
+	coord.autoMaintainTypedCompactMu.Lock()
+	coord.autoMaintainTypedCompactPreempts++
+	slot := coord.autoMaintainTypedCompactActive
+	if slot != nil {
+		slot.preempted.Store(true)
+	}
+	coord.autoMaintainTypedCompactMu.Unlock()
+	if slot != nil && slot.cancel != nil {
+		slot.cancel()
+	}
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			coord.autoMaintainTypedCompactMu.Lock()
+			if coord.autoMaintainTypedCompactPreempts > 0 {
+				coord.autoMaintainTypedCompactPreempts--
+			}
+			coord.autoMaintainTypedCompactMu.Unlock()
+		})
+	}
+}
+
+func (c *Collection) enterAutoMaintainTypedCompact(ctx context.Context, cancel context.CancelFunc) (*autoMaintainTypedCompactSlot, bool) {
+	if c == nil {
+		return nil, false
+	}
+	coord := c.collectionSchemaCoordinator()
+	if coord == nil {
+		return nil, false
+	}
+	coord.autoMaintainTypedCompactMu.Lock()
+	defer coord.autoMaintainTypedCompactMu.Unlock()
+	if coord.autoMaintainTypedCompactPreempts > 0 {
+		return nil, true
+	}
+	slot := &autoMaintainTypedCompactSlot{
+		ctx:    ctx,
+		cancel: cancel,
+	}
+	coord.autoMaintainTypedCompactActive = slot
+	return slot, false
+}
+
+func (c *Collection) leaveAutoMaintainTypedCompact(slot *autoMaintainTypedCompactSlot) {
+	if c == nil || slot == nil {
+		return
+	}
+	coord := c.collectionSchemaCoordinator()
+	if coord == nil {
+		return
+	}
+	coord.autoMaintainTypedCompactMu.Lock()
+	if coord.autoMaintainTypedCompactActive == slot {
+		coord.autoMaintainTypedCompactActive = nil
+	}
+	coord.autoMaintainTypedCompactMu.Unlock()
+}
+
 func (c *Collection) compactTypedStorage(ctx context.Context, opts CompactStorageOptions) (TypedStorageCompactionStats, error) {
 	return c.compactTypedStorageWithOptions(ctx, opts, false, 0)
 }
@@ -1324,6 +1390,7 @@ func (m *CollectionManager) runCollectionStorageMaintenance(ctx context.Context)
 
 	didWork := false
 	transientDeferred := false
+	foregroundPreempted := false
 	rootResults := make([]collectionRootOverlayCompactionResult, 0, len(metas))
 	typedStorageMutatedWithoutCheckpoint := false
 	l0BufferDrainChecked := false
@@ -1418,7 +1485,21 @@ func (m *CollectionManager) runCollectionStorageMaintenance(ctx context.Context)
 			if !m.isAutoMaintainTypedBackedOff(autoMaintainTypedPhaseCompaction, meta.Name) {
 				tsTimeout := m.autoMaintainCollectionTimeout(false, meta.Name, defaultAutoMaintainColumnAssetGCMaxDuration)
 				tsCtx, tsCancel := autoMaintainBoundedSubContext(ctx, tsTimeout)
-				tsStats, err := collection.compactTypedStorageWithContexts(tsCtx, ctx, CompactStorageOptions{Mode: backenddb.CompactStorageDefault}, true, m.autoMaintainRewriteLockTimeout())
+				autoCtx, autoCancel := context.WithCancel(tsCtx)
+				autoSlot, preemptedEarly := collection.enterAutoMaintainTypedCompact(autoCtx, autoCancel)
+				if preemptedEarly {
+					autoCancel()
+					if tsCancel != nil {
+						tsCancel()
+					}
+					typedSkipVector = true
+					transientDeferred = true
+					foregroundPreempted = true
+					break
+				}
+				tsStats, err := collection.compactTypedStorageWithContexts(autoCtx, ctx, CompactStorageOptions{Mode: backenddb.CompactStorageDefault}, true, m.autoMaintainRewriteLockTimeout())
+				collection.leaveAutoMaintainTypedCompact(autoSlot)
+				autoCancel()
 				if tsCancel != nil {
 					tsCancel()
 				}
@@ -1426,6 +1507,18 @@ func (m *CollectionManager) runCollectionStorageMaintenance(ctx context.Context)
 					tsStats.VectorIndexesRebuilt > 0 ||
 					tsStats.RewriteSegmentsRewritten > 0 ||
 					tsStats.GCSegmentsDeleted > 0
+				if autoSlot != nil && autoSlot.preempted.Load() && (ctx == nil || ctx.Err() == nil) {
+					typedSkipVector = true
+					transientDeferred = true
+					foregroundPreempted = true
+					if tsStats.Enabled && tsMutated {
+						didWork = true
+						if !tsStats.DurableFallbackAdvanced && (tsStats.PartsCompacted || tsStats.VectorIndexesRebuilt > 0 || tsStats.RewriteSegmentsRewritten > 0) {
+							typedStorageMutatedWithoutCheckpoint = true
+						}
+					}
+					break
+				}
 				if err != nil {
 					if isLocalDeadlineOnlyError(ctx, err) {
 						typedSkipVector = true
@@ -1492,6 +1585,17 @@ func (m *CollectionManager) runCollectionStorageMaintenance(ctx context.Context)
 				}
 			}
 		}
+	}
+	if foregroundPreempted {
+		if err := checkpointCollectionCompactStorageFoldedRoots(m.db, rootResults...); err != nil {
+			return false, err
+		}
+		if typedStorageMutatedWithoutCheckpoint {
+			if err := checkpointBackendAllowingStaleCleanupProof(m.db); err != nil {
+				return false, err
+			}
+		}
+		return didWork, nil
 	}
 	textRewritten, _, _, textErr := m.autoMaintainTextV2Pass(
 		ctx,

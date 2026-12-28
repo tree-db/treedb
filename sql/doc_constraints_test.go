@@ -730,3 +730,53 @@ func TestDocConstraintsVolatileUpdateDefaultPerRow(t *testing.T) {
 		})
 	}
 }
+
+func TestDocConstraintsNestedInsertValidation(t *testing.T) {
+	for _, tc := range docFormatMatrix() {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			mgr, cleanup := openDocConstraintsWALManager(t, t.TempDir())
+			defer cleanup()
+			db := tdbsql.OpenDB(mgr)
+			defer func() { _ = db.Close() }()
+
+			createSQL := fmt.Sprintf(`CREATE TABLE nested_dc (id BIGINT PRIMARY KEY, label TEXT, meta JSON NOT NULL) ENGINE = document%s`, tc.withOpt)
+			if _, err := db.ExecContext(ctx, createSQL); err != nil {
+				t.Fatalf("CREATE nested_dc: %v", err)
+			}
+
+			// Nested path beneath non-JSON constrained column fails closed (matches UPDATE).
+			if _, err := db.ExecContext(ctx, `INSERT INTO nested_dc (id, label.x, meta) VALUES (1, 2, '{}')`); err == nil {
+				t.Fatalf("expected error for nested path beneath TEXT column label")
+			}
+			// Nested path beneath PRIMARY KEY column fails closed.
+			if _, err := db.ExecContext(ctx, `INSERT INTO nested_dc (id.x, meta) VALUES (1, '{}')`); !errors.Is(err, tdbsql.ErrUnsupportedSQL) {
+				t.Fatalf("nested path beneath PK: got %v, want ErrUnsupportedSQL", err)
+			}
+			// Mixing direct JSON column and nested path beneath it fails closed.
+			if _, err := db.ExecContext(ctx, `INSERT INTO nested_dc (id, meta, meta.x) VALUES (1, '{}', 'ok')`); !errors.Is(err, tdbsql.ErrSyntax) {
+				t.Fatalf("both meta and meta.x: got %v, want ErrSyntax", err)
+			}
+
+			// Nested paths beneath JSON NOT NULL column populate object cleanly.
+			if _, err := db.ExecContext(ctx, `INSERT INTO nested_dc (id, meta.x, meta.y) VALUES (1, 'ok', 42)`); err != nil {
+				t.Fatalf("INSERT nested JSON NOT NULL: %v", err)
+			}
+			var gotX string
+			var gotY int64
+			if err := db.QueryRowContext(ctx, `SELECT meta.x, meta.y FROM nested_dc WHERE id = 1`).Scan(&gotX, &gotY); err != nil {
+				t.Fatalf("SELECT meta.x, meta.y: %v", err)
+			}
+			if gotX != "ok" || gotY != 42 {
+				t.Fatalf("meta = (%q, %d), want (\"ok\", 42)", gotX, gotY)
+			}
+
+			// Mismatched value count is rejected by parser; omitted NOT NULL JSON fails with 23502.
+			if _, err := db.ExecContext(ctx, `INSERT INTO nested_dc (id, meta.x) VALUES (2)`); !errors.Is(err, tdbsql.ErrSyntax) {
+				t.Fatalf("mismatched nested column count: got %v, want ErrSyntax", err)
+			}
+			_, err := db.ExecContext(ctx, `INSERT INTO nested_dc (id) VALUES (3)`)
+			assertSQLState(t, err, "23502", "omitted NOT NULL JSON")
+		})
+	}
+}

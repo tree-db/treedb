@@ -217,19 +217,44 @@ func prepareInsertDocsWithConstraints(
 	pkIsID := hasPK && pkDef.Name == "_id"
 
 	insertToDC := make([]int, len(stmt.Columns))
+	nestedToDC := make([]int, len(stmt.Columns))
 	provided := make([]bool, numCols)
+	nestedProvided := make([]bool, numCols)
 	for ci, colName := range stmt.Columns {
+		nestedToDC[ci] = -1
 		di := docConstraintsColumnIndexByName(dc, colName)
 		insertToDC[ci] = di
 		if di >= 0 {
+			if nestedProvided[di] {
+				return nil, nil, fmt.Errorf("%w: cannot specify both %q and nested path targeting %q in INSERT", ErrSyntax, colName, colName)
+			}
 			provided[di] = true
+			continue
+		}
+		if dot := strings.IndexByte(colName, '.'); dot >= 0 {
+			top := colName[:dot]
+			topIdx := docConstraintsColumnIndexByName(dc, top)
+			if topIdx >= 0 {
+				tc := dc.Columns[topIdx]
+				if tc.PrimaryKey {
+					return nil, nil, fmt.Errorf("%w: nested path %q on PRIMARY KEY column %q is not supported", ErrUnsupportedSQL, colName, top)
+				}
+				if tc.Type != collections.RowColJSON {
+					return nil, nil, fmt.Errorf("treedb/sql: nested path %q only allowed on json columns", colName)
+				}
+				if provided[topIdx] {
+					return nil, nil, fmt.Errorf("%w: cannot specify both %q and nested path %q in INSERT", ErrSyntax, top, colName)
+				}
+				nestedToDC[ci] = topIdx
+				nestedProvided[topIdx] = true
+			}
 		}
 	}
 	missingErr := func(name string) error {
 		return &SQLStateError{Code: "23502", Message: fmt.Sprintf("treedb/sql: missing required NOT NULL column %q in INSERT into %q", name, stmt.Table)}
 	}
 	for di, c := range dc.Columns {
-		if !provided[di] && c.NotNull && !c.AutoIncrement && c.DefaultExpr == "" && !hasEffectiveDomainDefault(enumCols, c.Name) {
+		if !provided[di] && !nestedProvided[di] && c.NotNull && !c.AutoIncrement && c.DefaultExpr == "" && !hasEffectiveDomainDefault(enumCols, c.Name) {
 			return nil, nil, missingErr(c.Name)
 		}
 	}
@@ -272,6 +297,7 @@ func prepareInsertDocsWithConstraints(
 	docs := make([][]byte, len(stmt.Rows))
 	cells := make([]collections.RowValue, numCols)
 	assigned := make([]bool, numCols)
+	nestedAssigned := make([]bool, numCols)
 	var statementTimestamp string
 
 	for ri, row := range stmt.Rows {
@@ -284,6 +310,7 @@ func prepareInsertDocsWithConstraints(
 			}
 		}
 		clear(assigned)
+		clear(nestedAssigned)
 		for di := range cells {
 			cells[di] = collections.RowNull()
 		}
@@ -316,6 +343,9 @@ func prepareInsertDocsWithConstraints(
 					}
 				}
 				setNestedMap(docMap, colName, queryValueToGo(v))
+				if ndi := nestedToDC[ci]; ndi >= 0 {
+					nestedAssigned[ndi] = true
+				}
 				continue
 			}
 
@@ -387,6 +417,12 @@ func prepareInsertDocsWithConstraints(
 		}
 
 		for di, rc := range colDefs {
+			if nestedAssigned[di] {
+				continue
+			}
+			if nestedProvided[di] && !rc.Nullable && rc.DefaultExpr == "" && !hasEffectiveDomainDefault(enumCols, rc.Name) {
+				return nil, nil, missingErr(rc.Name)
+			}
 			if rc.AutoIncrement && !assigned[di] {
 				nextVal, err := nextSerialValue(ctx, mgr, col, stmt.Table, rc.Name)
 				if err != nil {

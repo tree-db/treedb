@@ -1500,6 +1500,52 @@ func (c *Collection) ScanProjectedColumnsParallel(
 			}
 		}
 
+		var (
+			visChecked      bool
+			visCount        = int64(rowCount)
+			partVisIdxSaved = -1
+			partVisBuf      []bool
+		)
+		checkPartVisibility := func() bool {
+			if visChecked {
+				return visCount > 0
+			}
+			visChecked = true
+			if visState == nil || visState.resolver == nil {
+				return true
+			}
+			partVisIdx, ok := visState.resolver.byGeneration[task.physical.Ref.Generation]
+			if !ok {
+				// Entire part was overwritten/deleted.
+				visCount = 0
+				rowsScanned.Add(int64(rowCount))
+				partsScanned.Add(1)
+				return false
+			}
+			partVisIdxSaved = partVisIdx
+			partVis := &visState.resolver.parts[partVisIdx]
+			if cap(ws.visibleBuf) < rowCount {
+				ws.visibleBuf = make([]bool, rowCount)
+			} else {
+				ws.visibleBuf = ws.visibleBuf[:rowCount]
+			}
+			partVisBuf = ws.visibleBuf
+			visCount = 0
+			for r := 0; r < rowCount; r++ {
+				v := partVis.rowVisible(r)
+				partVisBuf[r] = v
+				if v {
+					visCount++
+				}
+			}
+			if visCount == 0 {
+				rowsScanned.Add(int64(rowCount))
+				partsScanned.Add(1)
+				return false
+			}
+			return true
+		}
+
 		if len(dictModes) > 0 {
 			decodeOpts := adapterOpts
 			skipAnyDict := false
@@ -1563,6 +1609,9 @@ func (c *Collection) ScanProjectedColumnsParallel(
 				}
 			}
 			if opts.PartDictFilter != nil {
+				if !checkPartVisibility() {
+					return true
+				}
 				if !runPartDictFilter(opts.PartDictFilter, workerID, task.typedRef.Ref.Generation, task.typedRef.Ref.PartID, task.partIdx, part) {
 					partsPruned.Add(1)
 					granulesPruned.Add(int64(granuleCount))
@@ -1725,38 +1774,14 @@ func (c *Collection) ScanProjectedColumnsParallel(
 			}
 		}
 
-		visCount := int64(rowCount)
-		if visState != nil && visState.resolver != nil {
-			partVisIdx, ok := visState.resolver.byGeneration[task.physical.Ref.Generation]
-			if !ok {
-				// Entire part was overwritten/deleted.
-				rowsScanned.Add(int64(rowCount))
-				partsScanned.Add(1)
-				return true
-			}
-			partVis := &visState.resolver.parts[partVisIdx]
-			if opts.IncludeDocIDs {
-				ws.batch.DocIDs = partVis.DocumentIDs
-			}
-			if cap(ws.visibleBuf) < rowCount {
-				ws.visibleBuf = make([]bool, rowCount)
-			} else {
-				ws.visibleBuf = ws.visibleBuf[:rowCount]
-			}
-			ws.batch.Visible = ws.visibleBuf
-			visCount = 0
-			for r := 0; r < rowCount; r++ {
-				v := partVis.rowVisible(r)
-				ws.batch.Visible[r] = v
-				if v {
-					visCount++
-				}
-			}
-			if visCount == 0 {
-				rowsScanned.Add(int64(rowCount))
-				partsScanned.Add(1)
-				return true
-			}
+		if !checkPartVisibility() {
+			return true
+		}
+		if partVisBuf != nil {
+			ws.batch.Visible = partVisBuf
+		}
+		if opts.IncludeDocIDs && partVisIdxSaved >= 0 && visState != nil && visState.resolver != nil {
+			ws.batch.DocIDs = visState.resolver.parts[partVisIdxSaved].DocumentIDs
 		}
 
 		var (

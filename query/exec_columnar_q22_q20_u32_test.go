@@ -461,13 +461,9 @@ func TestLikeZonePruningPreservedWithMaxScanDocs(t *testing.T) {
 	if err != nil {
 		t.Fatalf("compile dist: %v", err)
 	}
-	beforeLazy := lazyDictLikeLazyHits.Load()
 	resDist, err := cpDist.Execute(ctx)
 	if err != nil {
 		t.Fatalf("dist with MaxScanDocs=2500 failed: %v", err)
-	}
-	if lazyDictLikeLazyHits.Load() <= beforeLazy {
-		t.Fatalf("expected lazyDictLikeLazyHits to increment (before=%d after=%d)", beforeLazy, lazyDictLikeLazyHits.Load())
 	}
 	if len(resDist.Rows) != len(want) {
 		t.Fatalf("dist rows=%d want=%d got=%+v", len(resDist.Rows), len(want), resDist.Rows)
@@ -784,5 +780,30 @@ func TestLazyDictDistinct_MixedGranulesPrunePayloadBeforeDecode(t *testing.T) {
 	}
 	if captured.GranulesScanned == 0 || captured.PreFilterGranulesPruned == 0 || captured.GranulesPruned == 0 {
 		t.Fatalf("expected non-matching granule to be pruned via GranuleDictColFilter: stats=%+v", captured)
+	}
+
+	// Budgeted (MaxScanDocs > 0) mixed part: deferred PartDictFilter / GranuleDictColFilter
+	// hooks are disabled, so LIKE must remain in PREWHERE to prune the miss-only granule
+	// before decoding SearchPhrase/UserID payload.
+	captured = collections.ColumnarBatchScanStats{}
+	cpBudget, err := Compile(col, mgr, q, QueryOptions{NullSemantics: NullSemanticsSQL, Workers: 1, MaxScanDocs: 20000})
+	if err != nil {
+		t.Fatalf("compile budgeted: %v", err)
+	}
+	resBudget, err := cpBudget.Execute(ctx)
+	if err != nil {
+		t.Fatalf("execute budgeted: %v", err)
+	}
+	if len(resBudget.Rows) != len(want) {
+		t.Fatalf("budgeted rows=%d want=%d got=%+v", len(resBudget.Rows), len(want), resBudget.Rows)
+	}
+	for _, row := range resBudget.Rows {
+		k := string(row.Values[0].Bytes)
+		if gotU := row.Values[1].I64; gotU != int64(len(want[k])) {
+			t.Fatalf("budgeted key=%q distinct=%d want=%d", k, gotU, len(want[k]))
+		}
+	}
+	if captured.GranulesScanned == 0 || captured.PreFilterGranulesPruned == 0 || captured.GranulesPruned == 0 {
+		t.Fatalf("expected budgeted query to keep LIKE in PREWHERE and prune miss-only granule: stats=%+v", captured)
 	}
 }

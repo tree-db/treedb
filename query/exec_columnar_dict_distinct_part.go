@@ -2511,14 +2511,15 @@ func (cp *CompiledPlan) execColumnarDictKeyPartitionedCountDistinct(
 
 	var preFilter *columnarPreFilterSpec
 	useLazyDictLike := hasFastFilter && !sameColDictFilter && !lazyDictLikeForceDisable.Load() && fastFilterHasCheapAndExpensiveDictLike(fastFilter)
+	deferLikeFromPreFilter := useLazyDictLike && maxScan <= 0
 	if hasFastFilter {
-		if useLazyDictLike {
+		if deferLikeFromPreFilter {
 			preFilter = buildColumnarPreFilterSpecWithLazyLike(cp.columnarFields, cp.filterExpr, fastFilter, cp.opts.NullSemantics, workers, false)
 		} else {
 			preFilter = buildColumnarPreFilterSpec(cp.columnarFields, cp.filterExpr, fastFilter, cp.opts.NullSemantics, workers, false)
 		}
 	}
-	if hasFastFilter && useLazyDictLike && maxScan <= 0 && len(zonePreds) > 0 && fastFilterHasDictPred(fastFilter) {
+	if hasFastFilter && deferLikeFromPreFilter && len(zonePreds) > 0 && fastFilterHasDictPred(fastFilter) {
 		preCols := preFilter.preFilterColumns()
 		filteredZone := make([]collections.ColumnZonePredicate, 0, len(zonePreds))
 		for _, zp := range zonePreds {

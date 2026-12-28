@@ -353,3 +353,110 @@ func TestCountDocuments_CachedLiveDocCountAppliesLimitBeforeMaxScan(t *testing.T
 		t.Fatalf("CountDocuments(Limit=1) after DB close: expected error, got nil")
 	}
 }
+
+func TestScanProjectedColumnsParallel_PartDictFilterSkipsInvisibleMutationPart(t *testing.T) {
+	ctx := context.Background()
+	d, cleanup, err := treedb.OpenBackendWithCachedLeafLog(treedb.Options{Dir: t.TempDir()})
+	if err != nil {
+		t.Fatalf("OpenBackendWithCachedLeafLog: %v", err)
+	}
+	defer func() {
+		_ = d.Close()
+		cleanup()
+	}()
+	mgr := collections.NewCollectionManager(d)
+	var colOpts collections.CollectionOptions
+	if err := json.Unmarshal([]byte(`{
+		"document_format": "json",
+		"primary_layout": "column_shredded",
+		"column_store": {
+			"enabled": true,
+			"retained_payload": "non-column",
+			"profile_support": "benchmark-relaxed",
+			"columns": [
+				{"name": "kind", "path": "kind", "value_type": "string", "dictionary": true, "nullable": false, "owner": "typed_column_part"},
+				{"name": "val", "path": "val", "value_type": "int64", "nullable": false, "owner": "typed_column_part"}
+			]
+		}
+	}`), &colOpts); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if _, err := mgr.CreateCollection(&collections.CollectionMeta{Name: "vis_part_dict", Options: colOpts}); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection("vis_part_dict")
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+
+	// Part 1: 4 rows that will all be deleted (making part 1 completely invisible).
+	ids1 := [][]byte{[]byte("d1"), []byte("d2"), []byte("d3"), []byte("d4")}
+	docs1 := [][]byte{
+		[]byte(`{"kind":"ghost","val":1}`),
+		[]byte(`{"kind":"ghost","val":2}`),
+		[]byte(`{"kind":"ghost","val":3}`),
+		[]byte(`{"kind":"ghost","val":4}`),
+	}
+	if _, err := col.InsertBatch(ids1, docs1); err != nil {
+		t.Fatalf("InsertBatch part 1: %v", err)
+	}
+	// Part 2: 2 visible rows.
+	ids2 := [][]byte{[]byte("v1"), []byte("v2")}
+	docs2 := [][]byte{
+		[]byte(`{"kind":"live","val":10}`),
+		[]byte(`{"kind":"live","val":20}`),
+	}
+	if _, err := col.InsertBatch(ids2, docs2); err != nil {
+		t.Fatalf("InsertBatch part 2: %v", err)
+	}
+	// Delete every row in part 1 so a mutation visibility resolver marks part 1 invisible.
+	for _, id := range ids1 {
+		if err := col.Delete(id); err != nil {
+			t.Fatalf("Delete(%s): %v", id, err)
+		}
+	}
+
+	var mu sync.Mutex
+	var seenDicts [][]string
+	gotSum := int64(0)
+	stats, err := col.ScanProjectedColumnsParallel(ctx, []string{"kind", "val"}, collections.ColumnarBatchScanOptions{
+		Workers: 1,
+		PartDictFilter: func(_ int, _, _ uint64, _ int, lookup func(string) (collections.ProjectedColumnSlice, bool)) bool {
+			c, ok := lookup("kind")
+			if !ok {
+				return true
+			}
+			var vals []string
+			if len(c.Dict) > 0 {
+				vals = append(vals, c.Dict...)
+			} else if len(c.DictOffsets) > 1 {
+				for i := 0; i < len(c.DictOffsets)-1; i++ {
+					vals = append(vals, string(c.DictArena[c.DictOffsets[i]:c.DictOffsets[i+1]]))
+				}
+			}
+			mu.Lock()
+			seenDicts = append(seenDicts, vals)
+			mu.Unlock()
+			return true
+		},
+	}, func(_ int, batch *collections.ProjectedColumnBatch) error {
+		mu.Lock()
+		defer mu.Unlock()
+		for r := 0; r < batch.Rows; r++ {
+			if batch.Visible != nil && !batch.Visible[r] {
+				continue
+			}
+			gotSum += batch.Columns[1].Int64s[r]
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("ScanProjectedColumnsParallel: %v", err)
+	}
+	if gotSum != 30 {
+		t.Fatalf("gotSum=%d want 30", gotSum)
+	}
+	if len(seenDicts) != 1 || len(seenDicts[0]) != 1 || seenDicts[0][0] != "live" {
+		t.Fatalf("expected PartDictFilter called only for visible 'live' part, got seenDicts=%v stats=%+v", seenDicts, stats)
+	}
+}

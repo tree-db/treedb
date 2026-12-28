@@ -502,6 +502,19 @@ func TestStageSnapshot_RejectsSymlinkedStorageDir(t *testing.T) {
 	}
 }
 
+func TestStageSnapshot_RequiresIndexDB(t *testing.T) {
+	ctx := context.Background()
+	srcDir := t.TempDir()
+	dstDir := t.TempDir()
+	// Source contains metadata files (e.g., durability profile), but no index.db.
+	if err := os.WriteFile(filepath.Join(srcDir, "manifest.json"), []byte("{}"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := populateSnapshotStageOnce(ctx, srcDir, dstDir); err == nil || !strings.Contains(err.Error(), "index.db") {
+		t.Fatalf("expected missing index.db error, got: %v", err)
+	}
+}
+
 func TestStageSnapshot_RejectsUnfinishedIndexSwap(t *testing.T) {
 	ctx := context.Background()
 	for _, artifact := range indexSwapArtifactNames {

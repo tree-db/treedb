@@ -29,6 +29,7 @@ var ErrStagingBudgetExceeded = errors.New("objstore: snapshot staging exceeded m
 var (
 	errSnapshotSymlink     = errors.New("objstore: symlink is not supported in snapshot staging")
 	errUnfinishedIndexSwap = errors.New("objstore: unfinished index swap artifact present")
+	removeStageDirFunc     = os.Remove
 
 	indexSwapArtifactNames = []string{
 		"index.db.new",
@@ -733,6 +734,16 @@ func populateSnapshotStageOnceWithHookAndSharedBudget(ctx context.Context, srcDi
 	if len(metaFiles) == 0 {
 		return errors.New("objstore: snapshot source has no metadata files")
 	}
+	hasIndex := false
+	for _, rel := range metaFiles {
+		if rel == "index.db" {
+			hasIndex = true
+			break
+		}
+	}
+	if !hasIndex {
+		return errors.New("objstore: snapshot source is missing index.db")
+	}
 
 	if budget != nil && budget.max > 0 {
 		rem := budget.remaining()
@@ -1084,41 +1095,76 @@ func clearDirContents(dir string) error {
 	return nil
 }
 
-func verifyStageDirNonce(root *os.Root, expectedNonce string) (bool, error) {
+type stageNonceStatus uint8
+
+const (
+	stageNonceMismatch stageNonceStatus = iota
+	stageNonceMatch
+	stageNonceMissing
+)
+
+func verifyStageDirNonce(root *os.Root, expectedNonce string) (stageNonceStatus, error) {
 	if expectedNonce == "" {
-		return true, nil
+		return stageNonceMatch, nil
 	}
 	lstatInfo, err := root.Lstat(stageNonceFileName)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return false, nil
+			return stageNonceMissing, nil
 		}
-		return false, err
+		return stageNonceMismatch, err
 	}
 	if !lstatInfo.Mode().IsRegular() {
-		return false, nil
+		return stageNonceMismatch, nil
 	}
 	f, err := root.Open(stageNonceFileName)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return false, nil
+			return stageNonceMissing, nil
 		}
-		return false, err
+		return stageNonceMismatch, err
 	}
 	defer f.Close()
 	fdInfo, err := f.Stat()
 	if err != nil {
-		return false, err
+		return stageNonceMismatch, err
 	}
 	if !fdInfo.Mode().IsRegular() || !os.SameFile(lstatInfo, fdInfo) {
-		return false, nil
+		return stageNonceMismatch, nil
 	}
 	want := []byte(expectedNonce + "\n")
 	buf, err := io.ReadAll(io.LimitReader(f, int64(len(want))+1))
 	if err != nil {
-		return false, err
+		return stageNonceMismatch, err
 	}
-	return subtle.ConstantTimeCompare(buf, want) == 1, nil
+	if subtle.ConstantTimeCompare(buf, want) == 1 {
+		return stageNonceMatch, nil
+	}
+	return stageNonceMismatch, nil
+}
+
+func restoreStageDirNonce(stageDir string, expectedInfo os.FileInfo, nonce string) {
+	if nonce == "" {
+		return
+	}
+	root, err := os.OpenRoot(stageDir)
+	if err != nil {
+		return
+	}
+	defer root.Close()
+	openedInfo, err := root.Stat(".")
+	if err != nil {
+		return
+	}
+	if expectedInfo != nil && !os.SameFile(openedInfo, expectedInfo) {
+		return
+	}
+	f, err := root.OpenFile(stageNonceFileName, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		return
+	}
+	_, _ = f.WriteString(nonce + "\n")
+	_ = f.Close()
 }
 
 // removeStageDirContentsThenDir opens stageDir via os.OpenRoot, verifies the
@@ -1128,9 +1174,15 @@ func verifyStageDirNonce(root *os.Root, expectedNonce string) (bool, error) {
 // itself only after payload cleanup succeeds. The sibling owner lock
 // (<stageDir>.lock) lives outside stageDir, and staged DB payloads live under
 // <stageDir>/data when locked so returned directories stay free of owner
-// metadata. If the pathname was replaced with a different directory, reused
-// inode, or symlink, the replacement is left untouched and (false, nil) is
-// returned.
+// metadata.
+//
+// If the nonce file is missing (for instance after a crash between unlinking
+// the nonce and rmdir), a strictly empty directory whose identity matches
+// expectedInfo is removed via atomic os.Remove (never RemoveAll). Any
+// non-empty directory missing its nonce, mismatched nonce/identity, or symlink
+// is left untouched and (false, nil) is returned. If the final os.Remove fails
+// after unlinking the nonce, the nonce file is best-effort restored so the
+// next sweep retains full proof.
 func removeStageDirContentsThenDir(stageDir string, expectedInfo os.FileInfo, expectedNonce string) (bool, error) {
 	root, err := os.OpenRoot(stageDir)
 	if err != nil {
@@ -1150,11 +1202,11 @@ func removeStageDirContentsThenDir(stageDir string, expectedInfo os.FileInfo, ex
 	if expectedInfo != nil && !os.SameFile(openedInfo, expectedInfo) {
 		return false, nil
 	}
-	nonceOK, err := verifyStageDirNonce(root, expectedNonce)
+	nonceStatus, err := verifyStageDirNonce(root, expectedNonce)
 	if err != nil {
 		return false, err
 	}
-	if !nonceOK {
+	if nonceStatus == stageNonceMismatch {
 		return false, nil
 	}
 	dirFile, err := root.Open(".")
@@ -1166,22 +1218,32 @@ func removeStageDirContentsThenDir(stageDir string, expectedInfo os.FileInfo, ex
 	if err != nil {
 		return false, err
 	}
-	// Remove all payload entries before deleting the per-stage nonce proof so
-	// an interrupted cleanup preserves both the nonce and sibling owner lock
-	// for the next sweep.
-	var nonceEntry string
-	for _, entry := range entries {
-		if expectedNonce != "" && entry.Name() == stageNonceFileName {
-			nonceEntry = entry.Name()
-			continue
+	removedNonce := false
+	if nonceStatus == stageNonceMissing {
+		// Only reclaim a strictly empty leftover shell with matching dev:ino
+		// via kernel-atomic rmdir(2); never delete contents without nonce proof.
+		if expectedInfo == nil || len(entries) != 0 {
+			return false, nil
 		}
-		if err := root.RemoveAll(entry.Name()); err != nil {
-			return false, err
+	} else {
+		// Remove all payload entries before deleting the per-stage nonce proof so
+		// an interrupted cleanup preserves both the nonce and sibling owner lock
+		// for the next sweep.
+		var nonceEntry string
+		for _, entry := range entries {
+			if expectedNonce != "" && entry.Name() == stageNonceFileName {
+				nonceEntry = entry.Name()
+				continue
+			}
+			if err := root.RemoveAll(entry.Name()); err != nil {
+				return false, err
+			}
 		}
-	}
-	if nonceEntry != "" {
-		if err := root.Remove(nonceEntry); err != nil {
-			return false, err
+		if nonceEntry != "" {
+			if err := root.Remove(nonceEntry); err != nil {
+				return false, err
+			}
+			removedNonce = true
 		}
 	}
 	_ = root.Close()
@@ -1197,9 +1259,12 @@ func removeStageDirContentsThenDir(stageDir string, expectedInfo os.FileInfo, ex
 			return false, nil
 		}
 	}
-	if err := os.Remove(stageDir); err != nil {
+	if err := removeStageDirFunc(stageDir); err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return false, nil
+		}
+		if removedNonce {
+			restoreStageDirNonce(stageDir, expectedInfo, expectedNonce)
 		}
 		return false, err
 	}

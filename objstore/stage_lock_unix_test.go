@@ -477,3 +477,99 @@ func TestSweepStaleSnapshotStageDirs_SymlinkDotDotRootMatchesStagePolicy(t *test
 		t.Fatalf("expected %q in targetParent untouched, stat err=%v", orphanTargetParent, err)
 	}
 }
+
+func TestSweepStaleSnapshotStageDirs_EmptyShellAndRemoveFailureRetry(t *testing.T) {
+	stagingRoot := filepath.Join(t.TempDir(), "stage-root")
+	if err := os.MkdirAll(stagingRoot, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	// (a) Injected final os.Remove failure after unlinking nonce restores the
+	// nonce proof and preserves the sibling lock so the next sweep succeeds.
+	retryDir := filepath.Join(stagingRoot, "treedb-snap-remove-fail")
+	if err := os.MkdirAll(filepath.Join(retryDir, "data"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	wantMarker := writeStageOwnerMarker(t, retryDir)
+	origRemove := removeStageDirFunc
+	injectedErr := errors.New("injected rmdir failure")
+	removeStageDirFunc = func(string) error { return injectedErr }
+	t.Cleanup(func() { removeStageDirFunc = origRemove })
+
+	removed, err := SweepStaleSnapshotStageDirs(stagingRoot)
+	if !errors.Is(err, injectedErr) || removed != 0 {
+		t.Fatalf("expected (0, injectedErr) on final remove failure, got (%d, %v)", removed, err)
+	}
+	if gotMarker, readErr := os.ReadFile(stageOwnerLockPath(retryDir)); readErr != nil || string(gotMarker) != wantMarker {
+		t.Fatalf("expected sibling lock preserved after remove failure, got (%q, %v)", gotMarker, readErr)
+	}
+	if _, statErr := os.Lstat(filepath.Join(retryDir, stageNonceFileName)); statErr != nil {
+		t.Fatalf("expected nonce file restored after final remove failure, lstat err=%v", statErr)
+	}
+
+	removeStageDirFunc = origRemove
+	removed, err = SweepStaleSnapshotStageDirs(stagingRoot)
+	if err != nil || removed != 1 {
+		t.Fatalf("expected retry sweep to reclaim retryDir (1, nil), got (%d, %v)", removed, err)
+	}
+	if _, statErr := os.Stat(retryDir); !os.IsNotExist(statErr) {
+		t.Fatalf("expected retryDir removed on retry sweep, stat err=%v", statErr)
+	}
+	if _, statErr := os.Stat(stageOwnerLockPath(retryDir)); !os.IsNotExist(statErr) {
+		t.Fatalf("expected retryDir lock removed on retry sweep, stat err=%v", statErr)
+	}
+
+	// (b) Non-empty directory with matching dev:ino and missing nonce MUST be preserved.
+	const staleNonce = "0123456789abcdef0123456789abcdef"
+	nonEmptyDir := filepath.Join(stagingRoot, "treedb-snap-nonempty-no-nonce")
+	if err := os.MkdirAll(nonEmptyDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	neInfo, err := os.Lstat(nonEmptyDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	neMarker, ok := formatStageOwnerMarker(neInfo, staleNonce)
+	if !ok {
+		t.Fatal("formatStageOwnerMarker failed")
+	}
+	if err := os.WriteFile(stageOwnerLockPath(nonEmptyDir), []byte(neMarker), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	keepFile := filepath.Join(nonEmptyDir, "precious.txt")
+	if err := os.WriteFile(keepFile, []byte("keep"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// (c) Strictly empty leftover shell with matching dev:ino and missing nonce
+	// (simulating SIGKILL between nonce unlink and rmdir) is removed atomically via os.Remove.
+	emptyShell := filepath.Join(stagingRoot, "treedb-snap-empty-shell")
+	if err := os.MkdirAll(emptyShell, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	esInfo, err := os.Lstat(emptyShell)
+	if err != nil {
+		t.Fatal(err)
+	}
+	esMarker, ok := formatStageOwnerMarker(esInfo, staleNonce)
+	if !ok {
+		t.Fatal("formatStageOwnerMarker failed")
+	}
+	if err := os.WriteFile(stageOwnerLockPath(emptyShell), []byte(esMarker), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	removed, err = SweepStaleSnapshotStageDirs(stagingRoot)
+	if err != nil || removed != 1 {
+		t.Fatalf("expected sweep to remove only empty shell (1, nil), got (%d, %v)", removed, err)
+	}
+	if _, statErr := os.Stat(emptyShell); !os.IsNotExist(statErr) {
+		t.Fatalf("expected empty shell removed, stat err=%v", statErr)
+	}
+	if _, statErr := os.Stat(stageOwnerLockPath(emptyShell)); !os.IsNotExist(statErr) {
+		t.Fatalf("expected empty shell lock removed, stat err=%v", statErr)
+	}
+	if got, readErr := os.ReadFile(keepFile); readErr != nil || string(got) != "keep" {
+		t.Fatalf("expected non-empty dir preserved, got=(%q, %v)", got, readErr)
+	}
+}

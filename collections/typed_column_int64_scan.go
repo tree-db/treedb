@@ -624,7 +624,7 @@ func (c *Collection) runTypedColumnInt64PredicateScanDirect(view columnPhysicalS
 	}
 
 	mgr := mappedresource.NewManager()
-	readCache, err := newColumnPhysicalAssetReadCacheWithIntegrity(view.ColumnAssetRootDir, view.AssetNamespace, req.ColumnAssetReadIntegrity)
+	readCache, err := newColumnPhysicalAssetReadCacheForView(view, req.ColumnAssetReadIntegrity)
 	if err != nil {
 		return TypedColumnInt64PredicateScanResult{Diagnostics: diag}, err
 	}
@@ -778,7 +778,7 @@ func (c *Collection) prepareTypedColumnInt64PredicateAggregateSessionFromView(vi
 	}
 
 	mgr := mappedresource.NewManager()
-	readCache, err := newColumnPhysicalAssetReadCacheWithIntegrity(view.ColumnAssetRootDir, view.AssetNamespace, req.ColumnAssetReadIntegrity)
+	readCache, err := newColumnPhysicalAssetReadCacheForView(view, req.ColumnAssetReadIntegrity)
 	if err != nil {
 		return nil, diag, err
 	}

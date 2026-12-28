@@ -599,4 +599,38 @@ func TestColumnAssetEncryptionReadOnlyConflictingSecondReaderIsolation(t *testin
 	if !bytes.Equal(got, plain) {
 		t.Fatalf("ro1 readCache.read = %q, want %q", got, plain)
 	}
+
+	// Verify shared row-reader constructor (used by source-directory point
+	// lookups) copies view.cipher into its read cache before buildOrdinalRanges.
+	rowCfg := cfg
+	rowCfg.Enabled = true
+	rowCfg.ActiveManifest = &ColumnManifestIdentity{Generation: 1}
+	ro1View.ColumnStoreEnabled = true
+	ro1View.Config = rowCfg
+	rowReader, err := newColumnPhysicalRowReaderFromSnapshotView(ro1View, columnPhysicalRowReaderOptions{
+		MaxDecodedBlocks: 1,
+	})
+	if err != nil {
+		t.Fatalf("newColumnPhysicalRowReaderFromSnapshotView: %v", err)
+	}
+	defer func() { _ = rowReader.Close() }()
+	if rowReader.readCache.cipher != ro1.FrameCipher() {
+		t.Fatal("expected rowReader.readCache.cipher to be bound to ro1.FrameCipher()")
+	}
+	gotRowCache, err := rowReader.readCache.read(ref, nil)
+	if err != nil || !bytes.Equal(gotRowCache, plain) {
+		t.Fatalf("rowReader.readCache.read while ro2 shadows keyID=2 = (%q, %v), want %q", gotRowCache, err, plain)
+	}
+
+	// Verify HNSW search-pack decode options prefer DecryptCipher over DirCipher.
+	decodeOpts := columnHNSWSearchPackDecodeOptions{
+		DecryptRootDir: ro1.ColumnAssetRootDir(),
+		DecryptCipher:  ro1.FrameCipher(),
+	}
+	if decodeOpts.decryptCipher() != ro1.FrameCipher() {
+		t.Fatal("expected decodeOpts.decryptCipher() to prefer DecryptCipher over DirCipher")
+	}
+	if got := (columnHNSWSearchPackDecodeOptions{DecryptRootDir: ro1.ColumnAssetRootDir()}).decryptCipher(); got == ro1.FrameCipher() {
+		t.Fatal("expected fallback without DecryptCipher to resolve the directory-wide cipher")
+	}
 }

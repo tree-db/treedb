@@ -3523,7 +3523,7 @@ func (c *Collection) openVectorPartitionLocalSearcherForPreparedAssetsWithSource
 		_ = h.Release()
 		return nil, err
 	}
-	decodeOpts := columnHNSWSearchPackDecodeOptions{DecryptRootDir: c.db.ColumnAssetRootDir(), ExpectedBaseIdentity: columnHNSWSearchPackBaseIdentity{ManifestGeneration: sourceGeneration, ManifestChecksum: sourceChecksum, SchemaHash: sourceSchemaHash}, ExpectedMembershipDigest: expectedMembershipDigest}
+	decodeOpts := columnHNSWSearchPackDecodeOptions{DecryptRootDir: c.db.ColumnAssetRootDir(), DecryptCipher: c.db.FrameCipher(), ExpectedBaseIdentity: columnHNSWSearchPackBaseIdentity{ManifestGeneration: sourceGeneration, ManifestChecksum: sourceChecksum, SchemaHash: sourceSchemaHash}, ExpectedMembershipDigest: expectedMembershipDigest}
 	var view *columnHNSWSearchPackPreparedView
 	if len(assetGroup) == 1 {
 		view, err = newColumnHNSWSearchPackPreparedViewFromHandle(manager, h, decodeOpts)
@@ -3531,7 +3531,7 @@ func (c *Collection) openVectorPartitionLocalSearcherForPreparedAssetsWithSource
 		rootRaw := h.Bytes()
 		if hasColumnAssetEncryptedEnvelope(rootRaw) {
 			hk := h.Key()
-			rootRaw, err = OpenColumnAssetBlock(columnAssetCipherForRoot(decodeOpts.DecryptRootDir), hk.FileID, hk.Offset, rootRaw)
+			rootRaw, err = OpenColumnAssetBlock(decodeOpts.decryptCipher(), hk.FileID, hk.Offset, rootRaw)
 		}
 		if err != nil {
 			// handled below

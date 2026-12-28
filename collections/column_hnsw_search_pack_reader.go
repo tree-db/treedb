@@ -238,6 +238,7 @@ func (c *Collection) openColumnHNSWSearchPackPreparedViewForReaderNoTimerWithSou
 	}
 	view, err := newColumnHNSWSearchPackPreparedViewFromHandle(manager, handle, columnHNSWSearchPackDecodeOptions{
 		DecryptRootDir: c.db.ColumnAssetRootDir(),
+		DecryptCipher:  c.db.FrameCipher(),
 		ExpectedBaseIdentity: columnHNSWSearchPackBaseIdentity{
 			ManifestGeneration: graph.BaseManifestGeneration,
 			ManifestChecksum:   graph.BaseManifestChecksum,
@@ -312,7 +313,7 @@ func newColumnHNSWSearchPackPreparedViewFromHandleWithContext(ctx context.Contex
 	decrypted := false
 	if hasColumnAssetEncryptedEnvelope(raw) {
 		key := handle.Key()
-		fc := columnAssetCipherForRoot(opts.DecryptRootDir)
+		fc := opts.decryptCipher()
 		plain, decErr := OpenColumnAssetBlock(fc, key.FileID, key.Offset, raw)
 		if decErr != nil {
 			return nil, decErr
@@ -382,7 +383,7 @@ func newColumnHNSWSearchPackPreparedViewFromSectionHandlesWithContext(ctx contex
 	decryptedRoot := false
 	if hasColumnAssetEncryptedEnvelope(raw) {
 		rk := root.Key()
-		plain, decErr := OpenColumnAssetBlock(columnAssetCipherForRoot(opts.DecryptRootDir), rk.FileID, rk.Offset, raw)
+		plain, decErr := OpenColumnAssetBlock(opts.decryptCipher(), rk.FileID, rk.Offset, raw)
 		if decErr != nil {
 			return nil, decErr
 		}
@@ -432,7 +433,7 @@ func newColumnHNSWSearchPackPreparedViewFromSectionHandlesWithContext(ctx contex
 			decryptedChunk := false
 			if hasColumnAssetEncryptedEnvelope(bytes) {
 				hk := h.Key()
-				plain, decErr := OpenColumnAssetBlock(columnAssetCipherForRoot(opts.DecryptRootDir), hk.FileID, hk.Offset, bytes)
+				plain, decErr := OpenColumnAssetBlock(opts.decryptCipher(), hk.FileID, hk.Offset, bytes)
 				if decErr != nil {
 					return nil, decErr
 				}

@@ -1277,6 +1277,7 @@ func (c *Collection) openVectorPartitionRouterManifestWithContextV1(ctx context.
 	}
 	view, err := openVectorPartitionRouterPreparedViewWithContextV1(ctx, manager, handle, columnHNSWSearchPackDecodeOptions{
 		DecryptRootDir: c.db.ColumnAssetRootDir(),
+		DecryptCipher:  c.db.FrameCipher(),
 		ExpectedBaseIdentity: columnHNSWSearchPackBaseIdentity{
 			ManifestGeneration: manifest.SourceGeneration,
 			ManifestChecksum:   manifest.SourceChecksum,

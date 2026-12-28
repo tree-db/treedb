@@ -9258,6 +9258,11 @@ func (tx *Transaction) ensureCollectionLocked(name string) (*txnCollectionState,
 		if st.stagedDropped {
 			return nil, ErrCollectionNotFound
 		}
+		if st.existedInSnap && !st.stagedCreated && st.view == nil && len(st.droppedIndexes) > 0 &&
+			tx.manager != nil && tx.manager.nativeJSON == nil &&
+			normalizedDocumentFormat(st.origMeta.Options.DocumentFormat) == DocumentFormatTemplateV1 {
+			return nil, fmt.Errorf("%w: collection %q uses template-v1 document format not supported in legacy multi-document transactions", ErrTxnUnsupportedSchema, name)
+		}
 		return st, nil
 	}
 	col, err := tx.manager.OpenCollectionShared(name)
@@ -12362,6 +12367,14 @@ func (tx *Transaction) StageDropConstraintIndexes(collectionName string, newMeta
 	st, err := tx.ensureCollectionLocked(collectionName)
 	if err != nil {
 		if errors.Is(err, ErrTxnUnsupportedSchema) {
+			if existing := tx.lookupColLocked(collectionName); existing != nil && existing.existedInSnap && !existing.stagedCreated && existing.view == nil && len(existing.droppedIndexes) > 0 {
+				existing.meta = *newMeta.copy()
+				existing.indexAltered = true
+				for _, name := range dropNames {
+					existing.droppedIndexes[name] = struct{}{}
+				}
+				return true, nil
+			}
 			col, oErr := tx.manager.OpenCollection(collectionName)
 			if oErr != nil {
 				return false, oErr

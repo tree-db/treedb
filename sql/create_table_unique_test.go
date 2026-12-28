@@ -393,6 +393,13 @@ func TestCreateTableUniqueConstraints(t *testing.T) {
 					_ = txTpl.Rollback()
 					t.Fatalf("txTpl DROP CONSTRAINT: %v", err)
 				}
+				// Row reads on the metadata-only template-v1 state must fail closed
+				// with ErrTxnUnsupportedSchema rather than returning empty results.
+				var dummyCnt int64
+				if err := txTpl.QueryRow(`SELECT COUNT(*) FROM doc_like_u`).Scan(&dummyCnt); !errors.Is(err, collections.ErrTxnUnsupportedSchema) {
+					_ = txTpl.Rollback()
+					t.Fatalf("txTpl SELECT after DROP CONSTRAINT: got %v, want ErrTxnUnsupportedSchema", err)
+				}
 				if err := txTpl.Commit(); err != nil {
 					t.Fatalf("txTpl Commit: %v", err)
 				}

@@ -13,7 +13,7 @@ const (
 	maxAutoParamLiterals           = 16
 	maxAutoParamStringLen          = 256
 	autoParamStackTplSize          = 512
-	ephemeralLargeLiteralSQLMinLen = 512
+	ephemeralLargeLiteralSQLMinLen = 256
 )
 
 var autoParamPlaceholders = [maxAutoParamLiterals]string{

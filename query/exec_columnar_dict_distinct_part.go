@@ -9,6 +9,7 @@ import (
 	"math/bits"
 	"sync"
 	"sync/atomic"
+	"unsafe"
 
 	"github.com/zeebo/xxh3"
 	"treedb.dev/collections"
@@ -55,6 +56,9 @@ const (
 	dictDistinctMaxParts             = 128 // 128 L2-resident partitions (8 KiB L1d write streams/worker)
 	dictDistinctMaxGroupsPerTbl      = 1 << 24
 	dictDistinctNullKeyLen           = math.MaxUint32
+	dictDistinctDictRefKeyFlag       = uint32(1) << 31 // marks 8-byte (refID<<32 | code) dictRef payload; low 31 bits hold byte length
+	dictDistinctMaxInlineKeyLen      = dictDistinctDictRefKeyFlag - 1
+	dictDistinctKeyArenaChunkTag     = math.MaxUint32
 	dictDistinctStrUnset             = math.MaxUint32
 	dictDistinctPartCompactMin       = 8192
 	dictDistinctPartCompactBytes     = 1 << 20
@@ -610,6 +614,143 @@ func (pb *dictDistinctPartBuf) appendCoalescedNoSibInline(
 	pb.totalBytes += recSize
 }
 
+// appendCoalescedRefNoSibInline writes a zero-copy 8-byte dictRef record for a
+// non-null, zero-sibling-agg key directly into pb.buf when room is verified.
+func (pb *dictDistinctPartBuf) appendCoalescedRefNoSibInline(
+	h uint64,
+	refCode uint64,
+	strLen uint32,
+	ac *dictDistinctActiveCode,
+	valNodes []dictDistinctValNode,
+	recSize int,
+) {
+	oldLen := len(pb.buf)
+	need := oldLen + recSize
+	pb.buf = pb.buf[:need]
+	dst := pb.buf[oldLen:need]
+	_ = dst[recSize-1]
+
+	binary.LittleEndian.PutUint64(dst[0:8], h)
+	binary.LittleEndian.PutUint32(dst[8:12], dictDistinctDictRefKeyFlag|strLen)
+	vc := ac.valCount
+	binary.LittleEndian.PutUint32(dst[12:16], vc)
+	binary.LittleEndian.PutUint64(dst[16:24], refCode)
+	off := 24
+	if vc == 1 {
+		binary.LittleEndian.PutUint64(dst[off:off+8], uint64(ac.firstVal))
+	} else if vc > 1 {
+		binary.LittleEndian.PutUint64(dst[off:off+8], uint64(ac.firstVal))
+		off += 8
+		for ni := ac.headVal; ni >= 0; {
+			nd := valNodes[ni]
+			binary.LittleEndian.PutUint64(dst[off:off+8], uint64(nd.val))
+			off += 8
+			ni = nd.next
+		}
+	}
+	pb.curRecs++
+	pb.recCount++
+	pb.valCount += int(vc)
+	pb.totalBytes += recSize
+}
+
+func (pb *dictDistinctPartBuf) appendCoalescedRefFast(
+	h uint64,
+	refCode uint64,
+	strLen uint32,
+	ac *dictDistinctActiveCode,
+	valNodes []dictDistinctValNode,
+	specs []distinctSiblingAggSpec,
+	kinds []siblingAggKind,
+	aggs []typedAggAccum,
+	aggStrArena []byte,
+	recSize int,
+	wantCap int,
+) {
+	oldLen := len(pb.buf)
+	need := oldLen + recSize
+	if cap(pb.buf) < need {
+		if wantCap < recSize {
+			wantCap = max(recSize, dictSlabTier0Size)
+		}
+		pb.sealAndAllocSlab(wantCap)
+		oldLen = 0
+		need = recSize
+	}
+	pb.buf = pb.buf[:need]
+	dst := pb.buf[oldLen:need]
+	_ = dst[recSize-1]
+
+	binary.LittleEndian.PutUint64(dst[0:8], h)
+	binary.LittleEndian.PutUint32(dst[8:12], dictDistinctDictRefKeyFlag|strLen)
+	binary.LittleEndian.PutUint32(dst[12:16], ac.valCount)
+	binary.LittleEndian.PutUint64(dst[16:24], refCode)
+	off := 24
+	if len(specs) > 0 {
+		off += encodeDictDistinctSibAggs(dst[off:], specs, kinds, aggs, aggStrArena)
+	}
+	if ac.valCount == 1 {
+		binary.LittleEndian.PutUint64(dst[off:off+8], uint64(ac.firstVal))
+	} else if ac.valCount > 1 {
+		binary.LittleEndian.PutUint64(dst[off:off+8], uint64(ac.firstVal))
+		off += 8
+		for ni := ac.headVal; ni >= 0; {
+			nd := valNodes[ni]
+			binary.LittleEndian.PutUint64(dst[off:off+8], uint64(nd.val))
+			off += 8
+			ni = nd.next
+		}
+	}
+	pb.curRecs++
+	pb.recCount++
+	pb.valCount += int(ac.valCount)
+	pb.totalBytes += recSize
+}
+
+func (pb *dictDistinctPartBuf) appendSliceValsRefChunked(
+	h uint64,
+	refCode uint64,
+	strLen uint32,
+	vals []int64,
+	specs []distinctSiblingAggSpec,
+	kinds []siblingAggKind,
+	aggs []typedAggAccum,
+	aggStrArena []byte,
+	recSize int,
+	wantCap int,
+) {
+	oldLen := len(pb.buf)
+	need := oldLen + recSize
+	if cap(pb.buf) < need {
+		if wantCap < recSize {
+			wantCap = max(recSize, dictSlabTier0Size)
+		}
+		pb.sealAndAllocSlab(wantCap)
+		oldLen = 0
+		need = recSize
+	}
+	pb.buf = pb.buf[:need]
+	dst := pb.buf[oldLen:need]
+	_ = dst[recSize-1]
+
+	binary.LittleEndian.PutUint64(dst[0:8], h)
+	binary.LittleEndian.PutUint32(dst[8:12], dictDistinctDictRefKeyFlag|strLen)
+	binary.LittleEndian.PutUint32(dst[12:16], uint32(len(vals)))
+	binary.LittleEndian.PutUint64(dst[16:24], refCode)
+	off := 24
+	if len(specs) > 0 {
+		off += encodeDictDistinctSibAggs(dst[off:], specs, kinds, aggs, aggStrArena)
+	}
+	for _, v := range vals {
+		binary.LittleEndian.PutUint64(dst[off:off+8], uint64(v))
+		off += 8
+	}
+	pb.curRecs++
+	pb.recCount++
+	pb.valCount += len(vals)
+	pb.totalBytes += recSize
+}
+
 func (pb *dictDistinctPartBuf) appendCoalescedFast(
 	h uint64,
 	keyBytes []byte,
@@ -812,9 +953,11 @@ type dictDistinctKeyMeta struct {
 type dictDistinctPhase2Table struct {
 	buckets        []uint32 // 0 = empty; (tag8<<24)|idx with tag8 = (h>>48)&0xFF (clamped 0->1)
 	keys           []dictDistinctKeyMeta
-	keyChunk       []uint32 // chunk index into zeroCopyChunks when zero-copy mode is active
+	keyChunk       []uint32 // parallel to keys: chunkIdx for zeroCopyChunks, uint32(refCode>>32) for dictRef, or dictDistinctKeyArenaChunkTag for keyArena
 	keyArena       []byte
 	zeroCopyChunks [][]byte // immutable Phase-1 slabs alive for current partition/compaction
+	dictRefs       []radixDictRef
+	dictReg        *radixDictRefRegistry
 	distinctCounts []int64
 	firstVals      []int64
 	aggs           []typedAggAccum
@@ -846,6 +989,8 @@ func releaseDictDistinctPhase2Table(t *dictDistinctPhase2Table) {
 	}
 	clear(t.zeroCopyChunks)
 	t.zeroCopyChunks = t.zeroCopyChunks[:0]
+	t.dictRefs = nil
+	t.dictReg = nil
 	t.keys = t.keys[:0]
 	t.keyChunk = t.keyChunk[:0]
 	t.keyArena = t.keyArena[:0]
@@ -893,8 +1038,128 @@ func (t *dictDistinctPhase2Table) reset() {
 	t.aggStrArena = t.aggStrArena[:0]
 }
 
+// registerDictRefCharged atomically checks (arena, offsets) bounds and reserves
+// any incremental pinned-dictionary memory against (curMem, peakMem, maxMem)
+// under r.mu BEFORE mutating r.refs or r.byKey, preventing uncharged pin leaks
+// or concurrent multi-worker double/skipped reservations.
+func registerDictRefCharged(
+	r *radixDictRefRegistry,
+	arena []byte,
+	offsets []uint32,
+	maxMem int64,
+	curMem, peakMem *atomic.Int64,
+) (uint32, bool) {
+	if r == nil || len(offsets) < 2 {
+		return 0, false
+	}
+	if int(offsets[len(offsets)-1]) > len(arena) {
+		return 0, false
+	}
+	key := radixDictRefKey{
+		offPtr:   unsafe.Pointer(unsafe.SliceData(offsets)),
+		offLen:   len(offsets),
+		arenaPtr: unsafe.Pointer(unsafe.SliceData(arena)),
+		arenaLen: len(arena),
+	}
+	entryData := int64(len(arena)) + int64(len(offsets))*4
+	const refElemBytes = int64(unsafe.Sizeof(radixDictRef{}))
+
+	r.mu.Lock()
+	if existing, ok := r.byKey[key]; ok {
+		r.mu.Unlock()
+		return existing, true
+	}
+	if len(r.refs) >= math.MaxUint32 {
+		r.mu.Unlock()
+		return 0, false
+	}
+	var prevPinned int64
+	if len(r.refs) > 1 {
+		prevPinned = r.pinnedData + int64(cap(r.refs))*refElemBytes
+	}
+	nextCap := cap(r.refs)
+	needGrow := len(r.refs)+1 > nextCap
+	if needGrow {
+		nextCap *= 2
+		if nextCap < 16 {
+			nextCap = 16
+		}
+	}
+	projected := r.pinnedData + entryData + int64(nextCap)*refElemBytes
+	if r.maxPinBytes > 0 && projected > r.maxPinBytes {
+		r.mu.Unlock()
+		return 0, false
+	}
+	delta := projected - prevPinned
+	if delta > 0 && maxMem > 0 && curMem != nil {
+		if !tryReserveAtomicMem(curMem, peakMem, delta, maxMem) {
+			r.mu.Unlock()
+			return 0, false
+		}
+	} else if delta > 0 && maxMem == 0 && curMem != nil {
+		tryReserveAtomicMem(curMem, peakMem, delta, 0)
+	}
+	if needGrow {
+		grown := make([]radixDictRef, len(r.refs), nextCap)
+		copy(grown, r.refs)
+		r.refs = grown
+	}
+	id := uint32(len(r.refs))
+	r.refs = append(r.refs, radixDictRef{
+		arena:   arena,
+		offsets: offsets,
+	})
+	r.byKey[key] = id
+	r.pinnedData += entryData
+	r.mu.Unlock()
+	return id, true
+}
+
+func resolveDictRefRegistryLocked(r *radixDictRefRegistry, refCode uint64) []byte {
+	refID := uint32(refCode >> 32)
+	if r == nil || refID == 0 {
+		return nil
+	}
+	code := uint32(refCode)
+	r.mu.Lock()
+	d := r.refs[refID]
+	r.mu.Unlock()
+	sStart := d.offsets[code]
+	sEnd := d.offsets[code+1]
+	if sStart == sEnd {
+		return nil
+	}
+	return d.arena[sStart:sEnd]
+}
+
+func (t *dictDistinctPhase2Table) resolveRef(refCode uint64) []byte {
+	if len(t.dictRefs) > 0 {
+		return resolveRadixDictRef(t.dictRefs, refCode)
+	}
+	return resolveDictRefRegistryLocked(t.dictReg, refCode)
+}
+
+func (t *dictDistinctPhase2Table) keyByteLen(km dictDistinctKeyMeta) uint32 {
+	return km.length &^ dictDistinctDictRefKeyFlag
+}
+
 func (t *dictDistinctPhase2Table) keyBytesAt(gi int, km dictDistinctKeyMeta) []byte {
-	return t.keyArena[km.off : km.off+km.length]
+	if km.length&dictDistinctDictRefKeyFlag != 0 {
+		blen := km.length &^ dictDistinctDictRefKeyFlag
+		if blen == 0 {
+			return nil
+		}
+		refCode := (uint64(t.keyChunk[gi]) << 32) | uint64(km.off)
+		return t.resolveRef(refCode)
+	}
+	if km.length == 0 {
+		return nil
+	}
+	chunkTag := t.keyChunk[gi]
+	if chunkTag == dictDistinctKeyArenaChunkTag {
+		return t.keyArena[km.off : km.off+km.length]
+	}
+	return t.zeroCopyChunks[chunkTag][km.off : km.off+km.length]
 }
 
 func (t *dictDistinctPhase2Table) ensureEmptyCap(wantCap int) {
@@ -919,9 +1184,12 @@ func (t *dictDistinctPhase2Table) ensureEmptyEntryCap(wantEntries int) {
 	if cap(t.keys) < wantEntries {
 		t.keys = make([]dictDistinctKeyMeta, 0, wantEntries)
 	}
-	if wantArena := min(wantEntries*24, 1<<20); cap(t.keyArena) < wantArena {
-		t.keyArena = make([]byte, 0, wantArena)
+	if cap(t.keyChunk) < wantEntries {
+		t.keyChunk = make([]uint32, 0, wantEntries)
 	}
+	// Phase-2 tables exclusively consume records via consumeChunkZeroCopy
+	// (borrowing from zeroCopyChunks or dictRefs), so t.keyArena is never
+	// populated in Phase 2 even when dictRefs is disabled under tight budgets.
 	if cap(t.distinctCounts) < wantEntries {
 		t.distinctCounts = make([]int64, 0, wantEntries)
 	}
@@ -962,6 +1230,10 @@ func (t *dictDistinctPhase2Table) projectedBytesAfterInsert(addKeyLen int) int64
 	if len(t.keys)+1 > cap(t.keys) {
 		kCap = max(kCap*2, int64(len(t.keys)+1))
 	}
+	kcCap := int64(cap(t.keyChunk))
+	if len(t.keyChunk)+1 > cap(t.keyChunk) {
+		kcCap = max(kcCap*2, int64(len(t.keyChunk)+1))
+	}
 	kaCap := int64(cap(t.keyArena))
 	if need := int64(len(t.keyArena)) + int64(addKeyLen); need > kaCap {
 		kaCap = max(kaCap*2, need)
@@ -978,7 +1250,7 @@ func (t *dictDistinctPhase2Table) projectedBytesAfterInsert(addKeyLen int) int64
 	if t.numSib > 0 && len(t.aggs)+t.numSib > cap(t.aggs) {
 		agCap = max(agCap*2, int64(len(t.aggs)+t.numSib))
 	}
-	return bLen*4 + kCap*16 + int64(cap(t.keyChunk))*4 + kaCap + dcCap*8 + fvCap*8 + agCap*40 + int64(cap(t.aggStrArena))
+	return bLen*4 + kCap*16 + kcCap*4 + kaCap + dcCap*8 + fvCap*8 + agCap*40 + int64(cap(t.aggStrArena))
 }
 
 func (t *dictDistinctPhase2Table) projectedBytesAfterInsertZeroCopy() int64 {
@@ -1010,14 +1282,177 @@ func (t *dictDistinctPhase2Table) projectedBytesAfterInsertZeroCopy() int64 {
 }
 
 func (t *dictDistinctPhase2Table) findOrInsertZeroCopy(
-	_ uint32,
+	chunkIdx uint32,
 	b []byte,
-	_ uint32,
+	kStart uint32,
 	h uint64,
 	maxMem int64,
 	curMem, peakMem *atomic.Int64,
 ) (int, bool, error) {
-	return t.findOrInsert(b, h, maxMem, curMem, peakMem)
+	tagHi := uint32((h>>48)&0xFF) << 24
+	if tagHi == 0 {
+		tagHi = 1 << 24
+	}
+	buckets := t.buckets
+	keys := t.keys
+	blen := uint32(len(b))
+	mask := uint64(len(buckets) - 1)
+	pos := h & mask
+	for {
+		e := buckets[pos]
+		if e == 0 {
+			break
+		}
+		if d := e ^ tagHi; d < (1 << 24) {
+			idx := int(d)
+			km := keys[idx]
+			if km.hash == h && km.length != dictDistinctNullKeyLen && (km.length&^dictDistinctDictRefKeyFlag) == blen {
+				if blen == 0 || dictEvalBytesEqualSameLen(t.keyBytesAt(idx, km), b) {
+					return idx, false, nil
+				}
+			}
+		}
+		pos = (pos + 1) & mask
+	}
+
+	if len(keys) >= dictDistinctMaxGroupsPerTbl {
+		return -1, false, ErrMemoryLimitExceeded
+	}
+	willGrow := len(keys) >= t.limit ||
+		len(keys) >= cap(keys) ||
+		len(t.keyChunk) >= cap(t.keyChunk) ||
+		len(t.distinctCounts) >= cap(t.distinctCounts) ||
+		len(t.firstVals) >= cap(t.firstVals) ||
+		(t.numSib > 0 && len(t.aggs)+t.numSib > cap(t.aggs))
+
+	if willGrow && maxMem > 0 && curMem != nil {
+		proj := t.projectedBytesAfterInsertZeroCopy()
+		if proj > t.accounted && curMem.Load()+(proj-t.accounted) > maxMem {
+			return -1, false, ErrMemoryLimitExceeded
+		}
+	}
+
+	if len(t.keys) >= t.limit {
+		t.grow()
+		buckets = t.buckets
+		mask = uint64(len(buckets) - 1)
+		pos = h & mask
+		for buckets[pos] != 0 {
+			pos = (pos + 1) & mask
+		}
+	}
+
+	idx := len(t.keys)
+	buckets[pos] = tagHi | uint32(idx)
+	t.keys = append(t.keys, dictDistinctKeyMeta{hash: h, off: kStart, length: blen})
+	t.keyChunk = append(t.keyChunk, chunkIdx)
+	t.appendGroupAux()
+
+	if willGrow && curMem != nil {
+		curBytes := t.approxBytes()
+		if curBytes > t.accounted {
+			if !tryReserveAtomicMem(curMem, peakMem, curBytes-t.accounted, maxMem) {
+				return -1, false, ErrMemoryLimitExceeded
+			}
+			t.accounted = curBytes
+		}
+	}
+	return idx, true, nil
+}
+
+func (t *dictDistinctPhase2Table) findOrInsertDictRef(
+	refCode uint64,
+	strLen uint32,
+	h uint64,
+	maxMem int64,
+	curMem, peakMem *atomic.Int64,
+) (int, bool, error) {
+	tagHi := uint32((h>>48)&0xFF) << 24
+	if tagHi == 0 {
+		tagHi = 1 << 24
+	}
+	buckets := t.buckets
+	keys := t.keys
+	keyChunk := t.keyChunk
+	refLo := uint32(refCode)
+	refHi := uint32(refCode >> 32)
+	wantLenField := dictDistinctDictRefKeyFlag | strLen
+	mask := uint64(len(buckets) - 1)
+	pos := h & mask
+	var resolved []byte
+	resolvedReady := false
+	for {
+		e := buckets[pos]
+		if e == 0 {
+			break
+		}
+		if d := e ^ tagHi; d < (1 << 24) {
+			idx := int(d)
+			km := keys[idx]
+			if km.hash == h && km.length != dictDistinctNullKeyLen {
+				if km.length == wantLenField && km.off == refLo && keyChunk[idx] == refHi {
+					return idx, false, nil
+				}
+				if (km.length &^ dictDistinctDictRefKeyFlag) == strLen {
+					if strLen == 0 {
+						return idx, false, nil
+					}
+					if !resolvedReady {
+						resolved = t.resolveRef(refCode)
+						resolvedReady = true
+					}
+					if dictEvalBytesEqualSameLen(t.keyBytesAt(idx, km), resolved) {
+						return idx, false, nil
+					}
+				}
+			}
+		}
+		pos = (pos + 1) & mask
+	}
+
+	if len(keys) >= dictDistinctMaxGroupsPerTbl {
+		return -1, false, ErrMemoryLimitExceeded
+	}
+	willGrow := len(keys) >= t.limit ||
+		len(keys) >= cap(keys) ||
+		len(t.keyChunk) >= cap(t.keyChunk) ||
+		len(t.distinctCounts) >= cap(t.distinctCounts) ||
+		len(t.firstVals) >= cap(t.firstVals) ||
+		(t.numSib > 0 && len(t.aggs)+t.numSib > cap(t.aggs))
+
+	if willGrow && maxMem > 0 && curMem != nil {
+		proj := t.projectedBytesAfterInsertZeroCopy()
+		if proj > t.accounted && curMem.Load()+(proj-t.accounted) > maxMem {
+			return -1, false, ErrMemoryLimitExceeded
+		}
+	}
+
+	if len(t.keys) >= t.limit {
+		t.grow()
+		buckets = t.buckets
+		mask = uint64(len(buckets) - 1)
+		pos = h & mask
+		for buckets[pos] != 0 {
+			pos = (pos + 1) & mask
+		}
+	}
+
+	idx := len(t.keys)
+	buckets[pos] = tagHi | uint32(idx)
+	t.keys = append(t.keys, dictDistinctKeyMeta{hash: h, off: refLo, length: wantLenField})
+	t.keyChunk = append(t.keyChunk, refHi)
+	t.appendGroupAux()
+
+	if willGrow && curMem != nil {
+		curBytes := t.approxBytes()
+		if curBytes > t.accounted {
+			if !tryReserveAtomicMem(curMem, peakMem, curBytes-t.accounted, maxMem) {
+				return -1, false, ErrMemoryLimitExceeded
+			}
+			t.accounted = curBytes
+		}
+	}
+	return idx, true, nil
 }
 
 func (t *dictDistinctPhase2Table) appendGroupAux() {
@@ -1062,8 +1497,8 @@ func (t *dictDistinctPhase2Table) findOrInsert(
 		if d := e ^ tagHi; d < (1 << 24) {
 			idx := int(d)
 			km := keys[idx]
-			if km.hash == h && km.length == blen {
-				if dictEvalBytesEqualSameLen(keyArena[km.off:km.off+blen], b) {
+			if km.hash == h && km.length != dictDistinctNullKeyLen && (km.length&^dictDistinctDictRefKeyFlag) == blen {
+				if blen == 0 || dictEvalBytesEqualSameLen(t.keyBytesAt(idx, km), b) {
 					return idx, false, nil
 				}
 			}
@@ -1076,6 +1511,7 @@ func (t *dictDistinctPhase2Table) findOrInsert(
 	}
 	willGrow := len(keys) >= t.limit ||
 		len(keys) >= cap(keys) ||
+		len(t.keyChunk) >= cap(t.keyChunk) ||
 		len(keyArena)+len(b) > cap(keyArena) ||
 		len(t.distinctCounts) >= cap(t.distinctCounts) ||
 		len(t.firstVals) >= cap(t.firstVals) ||
@@ -1103,6 +1539,7 @@ func (t *dictDistinctPhase2Table) findOrInsert(
 	off := uint32(len(t.keyArena))
 	t.keyArena = append(t.keyArena, b...)
 	t.keys = append(t.keys, dictDistinctKeyMeta{hash: h, off: off, length: blen})
+	t.keyChunk = append(t.keyChunk, dictDistinctKeyArenaChunkTag)
 	t.appendGroupAux()
 
 	if willGrow && curMem != nil {
@@ -1149,18 +1586,13 @@ func (t *dictDistinctPhase2Table) findOrInsertNull(
 	}
 	willGrow := len(keys) >= t.limit ||
 		len(keys) >= cap(keys) ||
-		(len(t.zeroCopyChunks) > 0 && len(t.keyChunk) >= cap(t.keyChunk)) ||
+		len(t.keyChunk) >= cap(t.keyChunk) ||
 		len(t.distinctCounts) >= cap(t.distinctCounts) ||
 		len(t.firstVals) >= cap(t.firstVals) ||
 		(t.numSib > 0 && len(t.aggs)+t.numSib > cap(t.aggs))
 
 	if willGrow && maxMem > 0 && curMem != nil {
-		var proj int64
-		if len(t.zeroCopyChunks) > 0 {
-			proj = t.projectedBytesAfterInsertZeroCopy()
-		} else {
-			proj = t.projectedBytesAfterInsert(0)
-		}
+		proj := t.projectedBytesAfterInsertZeroCopy()
 		if proj > t.accounted && curMem.Load()+(proj-t.accounted) > maxMem {
 			return -1, false, ErrMemoryLimitExceeded
 		}
@@ -1179,9 +1611,7 @@ func (t *dictDistinctPhase2Table) findOrInsertNull(
 	idx := len(t.keys)
 	buckets[pos] = tagHi | uint32(idx)
 	t.keys = append(t.keys, dictDistinctKeyMeta{hash: h, off: 0, length: dictDistinctNullKeyLen})
-	if len(t.zeroCopyChunks) > 0 {
-		t.keyChunk = append(t.keyChunk, 0)
-	}
+	t.keyChunk = append(t.keyChunk, 0)
 	t.appendGroupAux()
 
 	if willGrow && curMem != nil {
@@ -1297,6 +1727,10 @@ func (t *dictDistinctPhase2Table) consumeFlatBuf(
 		)
 		if kl == dictDistinctNullKeyLen {
 			gi, _, err = t.findOrInsertNull(maxMem, curMem, peakMem)
+		} else if kl&dictDistinctDictRefKeyFlag != 0 {
+			refCode := binary.LittleEndian.Uint64(buf[pos : pos+8])
+			pos += 8
+			gi, _, err = t.findOrInsertDictRef(refCode, kl&^dictDistinctDictRefKeyFlag, h, maxMem, curMem, peakMem)
 		} else {
 			kb := buf[pos : pos+int(kl)]
 			pos += int(kl)
@@ -1460,6 +1894,10 @@ func (t *dictDistinctPhase2Table) consumeChunkZeroCopy(
 			)
 			if kl == dictDistinctNullKeyLen {
 				gi, isNew, err = t.findOrInsertNull(maxMem, curMem, peakMem)
+			} else if kl&dictDistinctDictRefKeyFlag != 0 {
+				refCode := binary.LittleEndian.Uint64(buf[pos : pos+8])
+				pos += 8
+				gi, isNew, err = t.findOrInsertDictRef(refCode, kl&^dictDistinctDictRefKeyFlag, h, maxMem, curMem, peakMem)
 			} else {
 				kStart := pos
 				kb := buf[kStart : kStart+int(kl)]
@@ -1575,6 +2013,10 @@ func (t *dictDistinctPhase2Table) consumeChunkZeroCopy(
 		)
 		if kl == dictDistinctNullKeyLen {
 			gi, _, err = t.findOrInsertNull(maxMem, curMem, peakMem)
+		} else if kl&dictDistinctDictRefKeyFlag != 0 {
+			refCode := binary.LittleEndian.Uint64(buf[pos : pos+8])
+			pos += 8
+			gi, _, err = t.findOrInsertDictRef(refCode, kl&^dictDistinctDictRefKeyFlag, h, maxMem, curMem, peakMem)
 		} else {
 			kStart := pos
 			kb := buf[kStart : kStart+int(kl)]
@@ -1846,10 +2288,7 @@ func (pb *dictDistinctPartBuf) compactInPlaceBounded(
 		for gi := 0; gi < nGroups; gi++ {
 			km := compTbl.keys[gi]
 			isNull := km.length == dictDistinctNullKeyLen
-			var kb []byte
-			if !isNull {
-				kb = compTbl.keyBytesAt(gi, km)
-			}
+			isRef := !isNull && (km.length&dictDistinctDictRefKeyFlag != 0)
 			var aggs []typedAggAccum
 			sibBytes := 0
 			if numSib > 0 {
@@ -1863,6 +2302,24 @@ func (pb *dictDistinctPartBuf) compactInPlaceBounded(
 				vals = singleVal[:]
 			} else if dc >= 2 && csrOffs != nil {
 				vals = csrVals[csrOffs[gi]:csrOffs[gi+1]]
+			}
+			if isRef {
+				recSize := 16 + 8 + sibBytes + len(vals)*8
+				wantCap := 0
+				if len(pb.buf)+recSize > cap(pb.buf) {
+					var curVal int64
+					if curMem != nil {
+						curVal = curMem.Load()
+					}
+					wantCap = chooseNextDictSlabCap(len(pb.chunks), cap(pb.buf), recSize, minSlabCap, maxSlabCap, maxMem, curVal)
+				}
+				refCode := (uint64(compTbl.keyChunk[gi]) << 32) | uint64(km.off)
+				pb.appendSliceValsRefChunked(km.hash, refCode, km.length&^dictDistinctDictRefKeyFlag, vals, specs, kinds, aggs, compTbl.aggStrArena, recSize, wantCap)
+				continue
+			}
+			var kb []byte
+			if !isNull {
+				kb = compTbl.keyBytesAt(gi, km)
 			}
 			recSize := 16 + len(kb) + sibBytes + len(vals)*8
 			wantCap := 0
@@ -1898,9 +2355,14 @@ func (pb *dictDistinctPartBuf) compactInPlaceBounded(
 	for gi := 0; gi < nGroups; gi++ {
 		km := compTbl.keys[gi]
 		isNull := km.length == dictDistinctNullKeyLen
+		isRef := !isNull && (km.length&dictDistinctDictRefKeyFlag != 0)
 		var kb []byte
-		if !isNull {
+		keyBytesLen := 0
+		if isRef {
+			keyBytesLen = 8
+		} else if !isNull {
 			kb = compTbl.keyBytesAt(gi, km)
+			keyBytesLen = len(kb)
 		}
 		var aggs []typedAggAccum
 		sibBytes := 0
@@ -1916,7 +2378,7 @@ func (pb *dictDistinctPartBuf) compactInPlaceBounded(
 		} else if dc >= 2 && csrOffs != nil {
 			vals = csrVals[csrOffs[gi]:csrOffs[gi+1]]
 		}
-		recSize := 16 + len(kb) + sibBytes + len(vals)*8
+		recSize := 16 + keyBytesLen + sibBytes + len(vals)*8
 		wantCap := 0
 		if len(fresh.buf)+recSize > cap(fresh.buf) {
 			var curVal int64
@@ -1932,7 +2394,12 @@ func (pb *dictDistinctPartBuf) compactInPlaceBounded(
 				freshReserved += int64(wantCap)
 			}
 		}
-		fresh.appendSliceValsChunked(km.hash, kb, isNull, vals, specs, kinds, aggs, compTbl.aggStrArena, recSize, wantCap)
+		if isRef {
+			refCode := (uint64(compTbl.keyChunk[gi]) << 32) | uint64(km.off)
+			fresh.appendSliceValsRefChunked(km.hash, refCode, km.length&^dictDistinctDictRefKeyFlag, vals, specs, kinds, aggs, compTbl.aggStrArena, recSize, wantCap)
+		} else {
+			fresh.appendSliceValsChunked(km.hash, kb, isNull, vals, specs, kinds, aggs, compTbl.aggStrArena, recSize, wantCap)
+		}
 		if curMem != nil && fresh.capBytes != freshReserved {
 			diff := fresh.capBytes - freshReserved
 			if diff > 0 {
@@ -2085,6 +2552,15 @@ func (cp *CompiledPlan) execColumnarDictKeyPartitionedCountDistinct(
 	sem := cp.opts.NullSemantics
 	minSlabCap, maxSlabCap := chooseDictSlabBounds(workers, numParts, maxMem)
 
+	var dictReg *radixDictRefRegistry
+	if !tinyBudget && !radixDictRefForceDisable.Load() {
+		if maxMem == 0 {
+			dictReg = newRadixDictRefRegistry(0)
+		} else if maxMem >= 4<<20 {
+			dictReg = newRadixDictRefRegistry(maxMem / 4)
+		}
+	}
+
 	// A reduced slab layout grows from small buffers as partitions receive
 	// rows. Oversized warm slabs for untouched partitions would compete with
 	// batch scratch and partition growth before the scan can release them.
@@ -2171,6 +2647,7 @@ func (cp *CompiledPlan) execColumnarDictKeyPartitionedCountDistinct(
 			}
 		}
 		t.accounted = initBytes
+		t.dictReg = dictReg
 		workerCompTbls[w] = t
 		workerCompSets[w] = acquireDictDistinctPairSet(capBudget, maxMem, &curMem, &peakMem, &workerCompSetMem[w])
 		return t, workerCompSets[w], nil
@@ -3143,6 +3620,15 @@ func (cp *CompiledPlan) execColumnarDictKeyPartitionedCountDistinct(
 				dictOffsets = dictOffsets[:dictLen+1]
 			}
 
+			var batchRefBase uint64
+			useBatchDictRef := false
+			if dictReg != nil && hasFlat && keyCol0.DictImmutable && len(dictOffsets) == dictLen+1 {
+				if refID, ok := registerDictRefCharged(dictReg, dictArena, dictOffsets, maxMem, &curMem, &peakMem); ok {
+					batchRefBase = uint64(refID) << 32
+					useBatchDictRef = true
+				}
+			}
+
 			for ai := range activeCodes {
 				if ai&1023 == 1023 {
 					if err := ctx.Err(); err != nil {
@@ -3153,7 +3639,10 @@ func (cp *CompiledPlan) execColumnarDictKeyPartitionedCountDistinct(
 				var (
 					kh        uint64
 					kb        []byte
+					refCode   uint64
+					strLen    uint32
 					isNullKey bool
+					isRefKey  bool
 				)
 				if ac.code < 0 {
 					isNullKey = true
@@ -3161,15 +3650,28 @@ func (cp *CompiledPlan) execColumnarDictKeyPartitionedCountDistinct(
 				} else {
 					ci := int(ac.code)
 					if hasFlat {
-						kb = dictArena[dictOffsets[ci]:dictOffsets[ci+1]]
+						sStart := dictOffsets[ci]
+						sEnd := dictOffsets[ci+1]
+						kb = dictArena[sStart:sEnd]
+						strLen = sEnd - sStart
 					} else if dictBytes != nil {
 						kb = dictBytes[ci]
+						strLen = uint32(len(kb))
 					} else {
 						kb = stringAsReadOnlyBytes(dictStrs[ci])
+						strLen = uint32(len(kb))
 					}
-					if uint64(len(kb)) >= uint64(dictDistinctNullKeyLen) {
+					if uint64(len(kb)) > uint64(dictDistinctMaxInlineKeyLen) {
 						fallbackHit.Store(true)
 						return errUnnestEarlyStop
+					}
+					if useBatchDictRef {
+						isRefKey = true
+						if strLen == 0 {
+							refCode = radixDictRefEmptyPacked
+						} else {
+							refCode = batchRefBase | uint64(uint32(ci))
+						}
 					}
 					if hasPreHashes {
 						kh = preHashes[ci]
@@ -3193,11 +3695,23 @@ func (cp *CompiledPlan) execColumnarDictKeyPartitionedCountDistinct(
 					aggs = sc.activeAggs[ai*numSib : (ai+1)*numSib]
 					sibBytes = dictDistinctSibEncodedBytes(p.siblingAggs, lockedSibKinds, aggs)
 				}
-				recSize := 16 + len(kb) + sibBytes + int(ac.valCount)*8
+				keyRecBytes := len(kb)
+				if isRefKey {
+					keyRecBytes = 8
+				} else if isNullKey {
+					keyRecBytes = 0
+				}
+				recSize := 16 + keyRecBytes + sibBytes + int(ac.valCount)*8
 				partIdx := int(kh >> partShift)
 				pb := &wp.parts[partIdx]
 				if len(pb.buf)+recSize <= cap(pb.buf) {
-					if numSib == 0 && !isNullKey {
+					if isRefKey {
+						if numSib == 0 {
+							pb.appendCoalescedRefNoSibInline(kh, refCode, strLen, ac, valNodes, recSize)
+						} else {
+							pb.appendCoalescedRefFast(kh, refCode, strLen, ac, valNodes, p.siblingAggs, lockedSibKinds, aggs, sc.activeAggStrArena, recSize, 0)
+						}
+					} else if numSib == 0 && !isNullKey {
 						pb.appendCoalescedNoSibInline(kh, kb, ac, valNodes, recSize)
 					} else {
 						pb.appendCoalescedFast(kh, kb, isNullKey, ac, valNodes, p.siblingAggs, lockedSibKinds, aggs, sc.activeAggStrArena, recSize, 0)
@@ -3210,7 +3724,11 @@ func (cp *CompiledPlan) execColumnarDictKeyPartitionedCountDistinct(
 				if err != nil {
 					return err
 				}
-				pb.appendCoalescedFast(kh, kb, isNullKey, ac, valNodes, p.siblingAggs, lockedSibKinds, aggs, sc.activeAggStrArena, recSize, wantCap)
+				if isRefKey {
+					pb.appendCoalescedRefFast(kh, refCode, strLen, ac, valNodes, p.siblingAggs, lockedSibKinds, aggs, sc.activeAggStrArena, recSize, wantCap)
+				} else {
+					pb.appendCoalescedFast(kh, kb, isNullKey, ac, valNodes, p.siblingAggs, lockedSibKinds, aggs, sc.activeAggStrArena, recSize, wantCap)
+				}
 				if err := chargePartGrowth(workerID, wp, partIdx, pb); err != nil {
 					return err
 				}
@@ -3249,7 +3767,7 @@ func (cp *CompiledPlan) execColumnarDictKeyPartitionedCountDistinct(
 					isNullKey = true
 					kh = bytesKeyNullHash
 				} else {
-					if uint64(len(kb)) >= uint64(dictDistinctNullKeyLen) {
+					if uint64(len(kb)) > uint64(dictDistinctMaxInlineKeyLen) {
 						fallbackHit.Store(true)
 						return errUnnestEarlyStop
 					}
@@ -3525,6 +4043,7 @@ func (cp *CompiledPlan) execColumnarDictKeyPartitionedCountDistinct(
 	}
 
 	tupleCols := 1 + len(cp.groupAggs)
+	phase2DictRefs := dictReg.snapshot()
 	var (
 		nextIdx        atomic.Int64
 		totalGroups    atomic.Int64
@@ -3643,8 +4162,10 @@ func (cp *CompiledPlan) execColumnarDictKeyPartitionedCountDistinct(
 					}
 				}
 				tbl.accounted = initBytes
+				tbl.dictRefs = phase2DictRefs
 			} else {
 				tbl.reset()
+				tbl.dictRefs = phase2DictRefs
 			}
 
 			// Opportunistically pre-size buckets and entry slices for this partition
@@ -3658,14 +4179,15 @@ func (cp *CompiledPlan) execColumnarDictKeyPartitionedCountDistinct(
 				oldB := tbl.approxBytes()
 				newBucketsLen := max(len(tbl.buckets), wantCap)
 				newKeysCap := max(cap(tbl.keys), wantEntries)
-				newKeyArenaCap := max(cap(tbl.keyArena), min(wantEntries*24, 1<<20))
+				newKeyChunkCap := max(cap(tbl.keyChunk), wantEntries)
+				newKeyArenaCap := cap(tbl.keyArena)
 				newDcCap := max(cap(tbl.distinctCounts), wantEntries)
 				newFvCap := max(cap(tbl.firstVals), wantEntries)
 				newAgCap := cap(tbl.aggs)
 				if numSib > 0 {
 					newAgCap = max(newAgCap, wantEntries*numSib)
 				}
-				projB := int64(newBucketsLen)*4 + int64(newKeysCap)*16 + int64(cap(tbl.keyChunk))*4 +
+				projB := int64(newBucketsLen)*4 + int64(newKeysCap)*16 + int64(newKeyChunkCap)*4 +
 					int64(newKeyArenaCap) + int64(newDcCap)*8 + int64(newFvCap)*8 +
 					int64(newAgCap)*40 + int64(cap(tbl.aggStrArena))
 				extra := projB - oldB

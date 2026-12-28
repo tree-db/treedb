@@ -2613,6 +2613,10 @@ func (db *DB) executeNativeCOWFlatCombinerGroup(group []*cowCombinerReq) {
 	// BeforeDurableWait + CompleteNativeCommandWAL shared group-commit fdatasync).
 	for i := 0; i < m; i++ {
 		waveCompletions[i].Complete()
+		if owner := stackOwners[i]; owner != nil {
+			stackOwners[i] = nil
+			owner.releaseAfterComplete()
+		}
 	}
 	for i := 0; i < detachedOpeningCount; i++ {
 		if opening := scratch.detachedOpenings[i]; opening != nil {

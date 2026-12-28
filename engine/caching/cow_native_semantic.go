@@ -338,6 +338,10 @@ func (s *Snapshot) NativeSemanticState() backenddb.NativeSemanticState {
 
 // cowNativeOwner is independently admitted before assignment, never reused with
 // Batch storage. Accepted custody retains only sparse native plans/assets.
+// Single-owner instances acquired from cowNativeOwnerPool MUST only be returned
+// via releaseAfterComplete strictly after AcceptedCleanupCompletion.Complete()
+// has closed o.lease. Owners handed off through generic rootpublication paths
+// or parked on failure (o.failed != nil) are never recycled.
 type cowNativeOwner struct {
 	cache            *cowCache
 	plan             *backenddb.NativePreparedPublication
@@ -350,6 +354,61 @@ type cowNativeOwner struct {
 	sealReceipt      *backenddb.NativeSealReceipt
 	barrierSpareSlot *rootpublication.AcceptedTicket
 	commandWALReq    *cowNativeCommandWALRequest
+	pooled           atomic.Bool
+}
+
+var cowNativeOwnerPool = sync.Pool{
+	New: func() any {
+		return &cowNativeOwner{}
+	},
+}
+
+func acquireCOWNativeOwner(
+	cache *cowCache,
+	plan *backenddb.NativePreparedPublication,
+	custody backenddb.NativeSemanticCustody,
+	opening *cowReadCut,
+	lease memtable.COWExternalLease,
+) *cowNativeOwner {
+	o := cowNativeOwnerPool.Get().(*cowNativeOwner)
+	o.cache = cache
+	o.plan = plan
+	o.custody = custody
+	o.opening = opening
+	o.lease = lease
+	o.failed = nil
+	o.failedResult = backenddb.NativeFinalizedPublication{}
+	o.sealTarget = nil
+	o.sealReceipt = nil
+	o.barrierSpareSlot = nil
+	o.commandWALReq = nil
+	o.pooled.Store(true)
+	return o
+}
+
+// releaseAfterComplete scrubs every field of o and returns it to
+// cowNativeOwnerPool at most once. Callers MUST invoke this strictly after
+// AcceptedCleanupCompletion.Complete() has closed o.lease and when o is no
+// longer referenced by any caller, cut, or rootpublication queue slot.
+func (o *cowNativeOwner) releaseAfterComplete() {
+	if o == nil || o.failed != nil || o.opening != nil || o.plan != nil {
+		return
+	}
+	if !o.pooled.CompareAndSwap(true, false) {
+		return
+	}
+	o.cache = nil
+	o.plan = nil
+	o.custody = nil
+	o.opening = nil
+	o.lease = memtable.COWExternalLease{}
+	o.failed = nil
+	o.failedResult = backenddb.NativeFinalizedPublication{}
+	o.sealTarget = nil
+	o.sealReceipt = nil
+	o.barrierSpareSlot = nil
+	o.commandWALReq = nil
+	cowNativeOwnerPool.Put(o)
 }
 
 // The generic callback cannot carry containing-owner refunds safely. The
@@ -443,7 +502,7 @@ func (b *Batch) SetNativeSemanticPublication(owner *transactionowner.Owner, nati
 		lease.Close()
 		return err
 	}
-	b.cowState.native = &cowNativeOwner{cache: c, plan: native, custody: native.Custody, opening: opening, lease: lease}
+	b.cowState.native = acquireCOWNativeOwner(c, native, native.Custody, opening, lease)
 	native.Custody = nil
 	native.ReturnCustodyOnInstall = false // Only the canonical write path can enable this after attachment.
 	return nil
@@ -487,11 +546,12 @@ func (b *Batch) releaseNativePublication() error {
 	}
 	closeErr := cache.releaseCut(opening)
 	completion, err := owner.ReleaseAcceptedCompletion()
-	owner = nil
 	if err != nil {
 		panic(err)
 	}
 	completion.Complete()
+	owner.releaseAfterComplete()
+	owner = nil
 	return closeErr
 }
 
@@ -506,6 +566,7 @@ func (b *Batch) parkAssignedNative(p *cowBatchPreparation, err error) (*cowNativ
 	}
 	b.cowState.native = nil
 	owner.failed = err
+	owner.pooled.Store(false)
 	result := owner.failedResult
 	owner.failedResult = backenddb.NativeFinalizedPublication{}
 	if ledger, ok := owner.custody.(backenddb.NativeAssignedFailureCustody); ok {

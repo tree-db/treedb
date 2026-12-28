@@ -1628,12 +1628,17 @@ func (c *cowCache) closeWithBudget(closeBudget bool) error {
 		completion.Complete()
 	}
 	var refund *memtable.COWExternalLease
+	var wake chan struct{}
 	c.semanticMu.Lock()
 	c.closeCleanupDone = true
-	if c.flushWake == nil && c.activeCuts.Load() == 0 && c.semanticHead == nil && c.semanticFailed == nil && (c.prefix == nil || !c.prefix.AcceptedCleanupFailed()) {
+	wake = c.flushWake
+	if wake == nil && c.activeCuts.Load() == 0 && c.semanticHead == nil && c.semanticFailed == nil && (c.prefix == nil || !c.prefix.AcceptedCleanupFailed()) {
 		refund, c.lease = c.lease, nil
 	}
 	c.semanticMu.Unlock()
+	if wake != nil {
+		wakeSemanticCleanup(wake)
+	}
 	if refund != nil {
 		c.closePhysicalReader()
 		c.clearRecycledCut()

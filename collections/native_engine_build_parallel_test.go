@@ -801,7 +801,8 @@ func TestNativeEngineBuildParallelWorkerDeltasBudgetAndFloor7067(t *testing.T) {
 		prevProcs := runtime.GOMAXPROCS(4)
 		defer runtime.GOMAXPROCS(prevProcs)
 
-		const warmDocs = 400
+		const warmDocs = 600
+		const wantEntries = 512
 		owner, mgr, col := parallel7067SetupCollection(t, "warm_floor_7067", 6, 10, warmDocs, nil)
 		defer owner.Close()
 		defer mgr.Close()
@@ -852,12 +853,12 @@ func TestNativeEngineBuildParallelWorkerDeltasBudgetAndFloor7067(t *testing.T) {
 				t.Fatalf("workerDeltas[%d] is nil", i)
 			}
 		}
-		if build.workerDeltaEntries != warmDocs {
-			t.Fatalf("workerDeltaEntries=%d want %d", build.workerDeltaEntries, warmDocs)
+		if build.workerDeltaEntries != wantEntries {
+			t.Fatalf("workerDeltaEntries=%d want %d", build.workerDeltaEntries, wantEntries)
 		}
-		wantCharge, ok := nativeWorkerDeltasCharge(wantWorkers, warmDocs)
+		wantCharge, ok := nativeWorkerDeltasCharge(wantWorkers, wantEntries)
 		if !ok || wantCharge == 0 {
-			t.Fatalf("nativeWorkerDeltasCharge(%d, %d) failed", wantWorkers, warmDocs)
+			t.Fatalf("nativeWorkerDeltasCharge(%d, %d) failed", wantWorkers, wantEntries)
 		}
 		if build.workerDeltasCharge != wantCharge {
 			t.Fatalf("workerDeltasCharge=%d want %d", build.workerDeltasCharge, wantCharge)
@@ -891,7 +892,8 @@ func TestNativeEngineBuildParallelWorkerDeltasBudgetAndFloor7067(t *testing.T) {
 		prevProcs := runtime.GOMAXPROCS(4)
 		defer runtime.GOMAXPROCS(prevProcs)
 
-		const warmDocs = 400
+		const warmDocs = 600
+		const expectedEntries = 512
 		owner, mgr, col := parallel7067SetupCollection(t, "warm_fail_7067", 6, 10, warmDocs, nil)
 		defer owner.Close()
 		defer mgr.Close()
@@ -922,7 +924,7 @@ func TestNativeEngineBuildParallelWorkerDeltasBudgetAndFloor7067(t *testing.T) {
 		wantCharge := build.workerDeltasCharge
 		floorBefore := build.allocation.floor
 		parentPayloadBefore := parallel7067LeasePayloadBytes(t, build.allocation.parent)
-		if wantWorkers != 4 || wantEntries != warmDocs || wantCharge == 0 {
+		if wantWorkers != 4 || wantEntries != expectedEntries || wantCharge == 0 {
 			t.Fatalf("unexpected prepared workerDeltas: workers=%d entries=%d charge=%d", wantWorkers, wantEntries, wantCharge)
 		}
 
@@ -1013,17 +1015,25 @@ func TestNativeEngineBuildParallelOrderedRootReceivesLargeDelta7067(t *testing.T
 	if observer.concurrentDeltaReuse {
 		t.Fatal("observed concurrent reuse of the same *batch.Batch across parallel workers")
 	}
-	if len(observer.deltaLens) != deltaDomains {
-		t.Fatalf("observed %d BuildNativeOrderedRoot calls, want exactly %d (one large batch per warm domain): lens=%v",
-			len(observer.deltaLens), deltaDomains, observer.deltaLens)
+	wantEntries := bucketNativeBuildWorkerEntries(warmDocs)
+	if len(observer.deltaLens) != 2*deltaDomains {
+		t.Fatalf("observed %d BuildNativeOrderedRoot calls, want exactly %d (one bucketed batch + remainder per warm domain): lens=%v",
+			len(observer.deltaLens), 2*deltaDomains, observer.deltaLens)
 	}
-	for i, n := range observer.deltaLens {
-		if n <= nativeBuildBatchEntries {
-			t.Fatalf("call %d received %d entries (<= %d fallback); lens=%v", i, n, nativeBuildBatchEntries, observer.deltaLens)
+	fullCalls := 0
+	remCalls := 0
+	for _, n := range observer.deltaLens {
+		switch n {
+		case wantEntries:
+			fullCalls++
+		case warmDocs - wantEntries:
+			remCalls++
+		default:
+			t.Fatalf("call received %d entries, want %d or %d; lens=%v", n, wantEntries, warmDocs-wantEntries, observer.deltaLens)
 		}
-		if n != warmDocs {
-			t.Fatalf("call %d received %d entries, want %d", i, n, warmDocs)
-		}
+	}
+	if fullCalls != deltaDomains || remCalls != deltaDomains {
+		t.Fatalf("observed fullCalls=%d remCalls=%d, want (%d, %d); lens=%v", fullCalls, remCalls, deltaDomains, deltaDomains, observer.deltaLens)
 	}
 }
 
@@ -1031,7 +1041,8 @@ func TestNativeEngineBuildParallelGOMAXPROCSIncreaseFallback7067(t *testing.T) {
 	prevProcs := runtime.GOMAXPROCS(2)
 	defer runtime.GOMAXPROCS(prevProcs)
 
-	const warmDocs = 400
+	const warmDocs = 600
+	const wantEntries = 512
 	owner, mgr, col := parallel7067SetupCollection(t, "warm_procs_drift_7067", 8, 10, warmDocs, nil)
 	defer owner.Close()
 	defer mgr.Close()
@@ -1063,8 +1074,8 @@ func TestNativeEngineBuildParallelGOMAXPROCSIncreaseFallback7067(t *testing.T) {
 		}
 	}()
 
-	if len(build.workerDeltas) != 2 || build.workerDeltaEntries != warmDocs {
-		t.Fatalf("prepared workerDeltas len=%d entries=%d want (2, %d)", len(build.workerDeltas), build.workerDeltaEntries, warmDocs)
+	if len(build.workerDeltas) != 2 || build.workerDeltaEntries != wantEntries {
+		t.Fatalf("prepared workerDeltas len=%d entries=%d want (2, %d)", len(build.workerDeltas), build.workerDeltaEntries, wantEntries)
 	}
 	wantCharge := build.workerDeltasCharge
 	floorBefore := build.allocation.floor
@@ -1129,7 +1140,7 @@ func TestNativeEngineBuildParallelTightBudgetHalvingBackoff7067(t *testing.T) {
 
 		entrySize := uint64(unsafe.Sizeof(batch.Entry{}))
 		totalBudgetEntries := (captured.maintenance.Limits().MaxInFlightBytes / 8) / entrySize
-		initialEntries := int(min(uint64(warmDocs), uint64(nativeBuildMaxBatchEntries), totalBudgetEntries/4))
+		initialEntries := bucketNativeBuildWorkerEntries(min(uint64(warmDocs), uint64(nativeBuildMaxBatchEntries), totalBudgetEntries/4))
 		halvedEntries := initialEntries / 2
 		if halvedEntries <= nativeBuildBatchEntries {
 			t.Fatalf("initialEntries=%d too small to test halving backoff", initialEntries)
@@ -1223,7 +1234,7 @@ func TestNativeEngineBuildParallelTightBudgetHalvingBackoff7067(t *testing.T) {
 		defer group.Close()
 
 		baseBytes := parallel7067ComputeBaseBuildBytes(t, captured)
-		chargeMin, ok := nativeWorkerDeltasCharge(4, nativeBuildBatchEntries+1)
+		chargeMin, ok := nativeWorkerDeltasCharge(4, nativeBuildBatchEntries*2)
 		if !ok {
 			t.Fatal("failed to compute minimum worker delta charge")
 		}

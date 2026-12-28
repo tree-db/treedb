@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"math/bits"
 	"runtime"
 	"strings"
 	"sync"
@@ -120,6 +121,20 @@ func nativeEngineBuildMaxSourceEntries(captured *nativeEngineVersion, target uin
 	return maxEntries, deltaDomains
 }
 
+func bucketNativeBuildWorkerEntries(capEntries uint64) int {
+	if capEntries <= nativeBuildBatchEntries {
+		return 0
+	}
+	if capEntries > nativeBuildMaxBatchEntries {
+		capEntries = nativeBuildMaxBatchEntries
+	}
+	prevPow2 := uint64(1) << (bits.Len64(capEntries) - 1)
+	if prevPow2 <= nativeBuildBatchEntries {
+		return 0
+	}
+	return int(prevPow2)
+}
+
 func nativeWorkerDeltasCharge(workers, entries int) (uint64, bool) {
 	if workers <= 0 || entries <= 0 {
 		return 0, false
@@ -231,9 +246,7 @@ func prepareNativeEngineBuildForCompaction(captured *nativeEngineVersion, basis 
 			totalBudgetEntries := (captured.maintenance.Limits().MaxInFlightBytes / 8) / entrySize
 			budgetEntriesPerWorker := totalBudgetEntries / uint64(workerCount)
 			capEntries := min(uint64(maxSource), uint64(nativeBuildMaxBatchEntries), budgetEntriesPerWorker)
-			if capEntries > nativeBuildBatchEntries {
-				perWorkerEntries = int(capEntries)
-			}
+			perWorkerEntries = bucketNativeBuildWorkerEntries(capEntries)
 		}
 	}
 	var lease *memtable.COWExternalLease

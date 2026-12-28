@@ -11990,6 +11990,7 @@ type DB struct {
 	// private multi-chunk build still needs visibility of newly buffered leaves.
 	cowCloseReadBarrier        atomic.Bool
 	flushCh                    chan struct{}
+	semanticWakeCh             chan struct{}
 	wg                         sync.WaitGroup
 	releasePoolPressureSampler func()
 
@@ -16138,8 +16139,11 @@ func Open(dir string, backend BackendDB, opts Options) (*DB, error) {
 	// Start background flusher (unless backend-only non-COW). Retired value-log
 	// reader reconciliation spawns lazily on first NotifyRetiredValueLogSegment.
 	if db.cow != nil {
-		db.cow.flushWake = db.flushCh
+		db.semanticWakeCh = make(chan struct{}, 1)
+		db.cow.flushWake = db.semanticWakeCh
 		db.cow.ownerDB = db
+		db.wg.Add(1)
+		go db.semanticCleanupLoop()
 	}
 	if !(db.backendOnly && db.cow == nil) {
 		db.wg.Add(1)
@@ -36741,6 +36745,24 @@ func (db *DB) untrackValueLogSegmentFromLane(l *lane, path string) bool {
 }
 
 func (db *DB) flushLoop() {
+	defer db.wg.Done()
+	for {
+		select {
+		case <-db.closeCh:
+			db.flushAll(true)
+			if db.semanticWakeCh != nil {
+				wakeSemanticCleanup(db.semanticWakeCh)
+			}
+			return
+		case <-db.flushCh:
+			if db.flushRequested.Swap(false) {
+				db.flushAll(false)
+			}
+		}
+	}
+}
+
+func (db *DB) semanticCleanupLoop() {
 	// Close joins eligible work, not user-held cuts. The SAME goroutine remains
 	// cleanup-only until the final retained cut transfers its preborn work.
 	cleanupWorkerGID := backenddb.CurrentGoroutineID()
@@ -36753,13 +36775,13 @@ func (db *DB) flushLoop() {
 	for {
 		select {
 		case <-db.closeCh:
-			db.flushAll(true)
 			for {
 				db.drainSemanticCleanupWithGID(cleanupWorkerGID)
-				if db.semanticCleanupTerminal() {
+				terminal, closeReady := db.semanticCleanupTerminalState()
+				if terminal {
 					return
 				}
-				if !joined {
+				if !joined && closeReady {
 					// With no retained cut, join terminal physical-reader disposal
 					// and the cache refund before Close can return. A last cut may
 					// enqueue cleanup between the drain and terminal check above.
@@ -36771,14 +36793,10 @@ func (db *DB) flushLoop() {
 					db.wg.Done()
 					joined = true
 				}
-				<-db.flushCh
+				<-db.semanticWakeCh
 			}
-		case <-db.flushCh:
+		case <-db.semanticWakeCh:
 			db.drainSemanticCleanupWithGID(cleanupWorkerGID)
-			// Coalesced real requests survive cleanup-only wake consumption.
-			if db.flushRequested.Swap(false) {
-				db.flushAll(false)
-			}
 		}
 	}
 }

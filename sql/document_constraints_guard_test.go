@@ -3,6 +3,7 @@ package sql_test
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 
 	"treedb.dev/collections"
@@ -177,5 +178,102 @@ func TestDocumentConstraintsSQLWriteGuard(t *testing.T) {
 	}
 	if auditCount != 0 {
 		t.Fatalf("doc_guard_audit count = %d, want 0 (BEFORE trigger must not fire)", auditCount)
+	}
+
+	// 12. ADD COLUMN must treat DocumentConstraints.Columns as existing columns
+	//     in both autocommit and explicit transactions.
+	if _, err := db.Exec(`ALTER TABLE doc_guarded ADD COLUMN name TEXT`); err == nil || !strings.Contains(err.Error(), "duplicate column") {
+		t.Fatalf("autocommit ADD COLUMN duplicate constrained field = %v, want duplicate column error", err)
+	}
+	if _, err := db.Exec(`ALTER TABLE doc_guarded ADD COLUMN IF NOT EXISTS name TEXT`); err != nil {
+		t.Fatalf("autocommit ADD COLUMN IF NOT EXISTS constrained field failed: %v", err)
+	}
+	txAdd, err := db.Begin()
+	if err != nil {
+		t.Fatalf("Begin(txAdd): %v", err)
+	}
+	if _, err := txAdd.Exec(`ALTER TABLE doc_guarded ADD COLUMN name TEXT`); err == nil || !strings.Contains(err.Error(), "duplicate column") {
+		_ = txAdd.Rollback()
+		t.Fatalf("tx ADD COLUMN duplicate constrained field = %v, want duplicate column error", err)
+	}
+	if _, err := txAdd.Exec(`ALTER TABLE doc_guarded ADD COLUMN IF NOT EXISTS name TEXT`); err != nil {
+		_ = txAdd.Rollback()
+		t.Fatalf("tx ADD COLUMN IF NOT EXISTS constrained field failed: %v", err)
+	}
+	_ = txAdd.Rollback()
+
+	// 13. INSERT ... SELECT nextval(...) must fail with 0A000 BEFORE evaluating
+	//     the SELECT source (so the sequence does not advance) across autocommit,
+	//     RETURNING, and transactional exec/RETURNING paths.
+	var seqBefore int64
+	if err := db.QueryRow(`SELECT nextval('doc_guard_seq')`).Scan(&seqBefore); err != nil {
+		t.Fatalf("seed nextval: %v", err)
+	}
+	// Autocommit INSERT ... SELECT
+	_, err = db.Exec(`INSERT INTO doc_guarded (id) SELECT nextval('doc_guard_seq')`)
+	assertSQLState0A000(t, "autocommit INSERT SELECT nextval", err)
+	// Autocommit INSERT ... SELECT RETURNING
+	rows, err = db.Query(`INSERT INTO doc_guarded (id) SELECT nextval('doc_guard_seq') RETURNING id`)
+	if rows != nil {
+		_ = rows.Close()
+	}
+	assertSQLState0A000(t, "autocommit INSERT SELECT RETURNING nextval", err)
+	// Transactional INSERT ... SELECT
+	txSeq, err := db.Begin()
+	if err != nil {
+		t.Fatalf("Begin(txSeq): %v", err)
+	}
+	_, err = txSeq.Exec(`INSERT INTO doc_guarded (id) SELECT nextval('doc_guard_seq')`)
+	assertSQLState0A000(t, "tx INSERT SELECT nextval", err)
+	_ = txSeq.Rollback()
+	// Transactional INSERT ... SELECT RETURNING (Exec + Query)
+	txSeq2, err := db.Begin()
+	if err != nil {
+		t.Fatalf("Begin(txSeq2): %v", err)
+	}
+	_, err = txSeq2.Exec(`INSERT INTO doc_guarded (id) SELECT nextval('doc_guard_seq') RETURNING id`)
+	assertSQLState0A000(t, "tx Exec INSERT SELECT RETURNING nextval", err)
+	_ = txSeq2.Rollback()
+	txSeq3, err := db.Begin()
+	if err != nil {
+		t.Fatalf("Begin(txSeq3): %v", err)
+	}
+	rows, err = txSeq3.Query(`INSERT INTO doc_guarded (id) SELECT nextval('doc_guard_seq') RETURNING id`)
+	if rows != nil {
+		_ = rows.Close()
+	}
+	assertSQLState0A000(t, "tx Query INSERT SELECT RETURNING nextval", err)
+	_ = txSeq3.Rollback()
+	// Transactional UPDATE (Exec + Query RETURNING) must also reject BEFORE firing triggers.
+	txUpdTrig, err := db.Begin()
+	if err != nil {
+		t.Fatalf("Begin(txUpdTrig): %v", err)
+	}
+	_, err = txUpdTrig.Exec(`UPDATE doc_guarded SET name = NULL`)
+	assertSQLState0A000(t, "tx Exec UPDATE with BEFORE trigger", err)
+	_ = txUpdTrig.Rollback()
+	txUpdTrig2, err := db.Begin()
+	if err != nil {
+		t.Fatalf("Begin(txUpdTrig2): %v", err)
+	}
+	rows, err = txUpdTrig2.Query(`UPDATE doc_guarded SET name = NULL RETURNING id`)
+	if rows != nil {
+		_ = rows.Close()
+	}
+	assertSQLState0A000(t, "tx Query UPDATE RETURNING with BEFORE trigger", err)
+	_ = txUpdTrig2.Rollback()
+
+	var seqAfter int64
+	if err := db.QueryRow(`SELECT nextval('doc_guard_seq')`).Scan(&seqAfter); err != nil {
+		t.Fatalf("final nextval: %v", err)
+	}
+	if seqAfter != seqBefore+1 {
+		t.Fatalf("doc_guard_seq advanced during rejected INSERT ... SELECT: before=%d after=%d want %d", seqBefore, seqAfter, seqBefore+1)
+	}
+	if err := db.QueryRow(`SELECT COUNT(*) FROM doc_guard_audit`).Scan(&auditCount); err != nil {
+		t.Fatalf("SELECT COUNT(*) FROM doc_guard_audit (final): %v", err)
+	}
+	if auditCount != 0 {
+		t.Fatalf("final doc_guard_audit count = %d, want 0", auditCount)
 	}
 }

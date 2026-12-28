@@ -5794,6 +5794,20 @@ func ExecTruncateTable(ctx context.Context, mgr *collections.CollectionManager, 
 }
 
 // ExecAlterTableAddColumn executes ALTER TABLE tbl ADD [COLUMN] col type [NULL | NOT NULL].
+func documentColumnExistsInMeta(meta collections.CollectionMeta, colName string) bool {
+	if meta.Options.DeclaredColumns != nil && slices.Contains(*meta.Options.DeclaredColumns, colName) {
+		return true
+	}
+	if meta.Options.DocumentConstraints != nil {
+		for _, col := range meta.Options.DocumentConstraints.Columns {
+			if col.Name == colName {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func ExecAlterTableAddColumn(ctx context.Context, mgr *collections.CollectionManager, stmt *AlterTableAddColumnStmt) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -5863,8 +5877,11 @@ func ExecAlterTableAddColumn(ctx context.Context, mgr *collections.CollectionMan
 		if isExplicitZeroColumnTable(meta) && engine == collections.EngineRow {
 			rowSchema = &collections.RowSchema{}
 		} else {
-			if stmt.IfNotExists && meta.Options.DeclaredColumns != nil && slices.Contains(*meta.Options.DeclaredColumns, colDef.Name) {
-				return nil
+			if documentColumnExistsInMeta(meta, colDef.Name) {
+				if stmt.IfNotExists {
+					return nil
+				}
+				return fmt.Errorf("treedb/sql: duplicate column %q in table %q", colDef.Name, stmt.Table)
 			}
 			if colDef.Name == "_id" {
 				return fmt.Errorf("treedb/sql: declared column \"_id\" is only supported on tables with a strict row schema (ENGINE = row or template_v1 ENGINE = hybrid)")
@@ -6191,14 +6208,12 @@ func execAlterDocumentTableAddColumnWithDefault(
 	hasDefault bool,
 	defaultVal query.Value,
 ) error {
+	if documentColumnExistsInMeta(meta, colName) {
+		return fmt.Errorf("treedb/sql: duplicate column %q in table %q", colName, table)
+	}
 	var existingDeclared []string
 	if meta.Options.DeclaredColumns != nil {
 		existingDeclared = *meta.Options.DeclaredColumns
-	}
-	for _, existing := range existingDeclared {
-		if existing == colName {
-			return fmt.Errorf("treedb/sql: duplicate column %q in table %q", colName, table)
-		}
 	}
 
 	policy := col.RLSPolicy()

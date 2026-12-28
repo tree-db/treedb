@@ -2815,6 +2815,9 @@ func (c *sqlConn) execDMLASTInTxCore(ctx context.Context, stmt Stmt, params []Pa
 				c.lastOnConflictInserted, c.lastOnConflictUpdated = prevIns, prevUpd
 			}()
 			if len(s.Returning) > 0 {
+				if err := c.rejectUnsupportedDocumentConstraintsInTx(s.Table); err != nil {
+					return err
+				}
 				insStmt, _, mErr := c.materializeInsertSelectForTriggersInTx(ctx, s, params)
 				if mErr != nil {
 					return mErr
@@ -2840,6 +2843,9 @@ func (c *sqlConn) execDMLASTInTxCore(ctx context.Context, stmt Stmt, params []Pa
 				return fmt.Errorf("treedb/sql: cannot INSERT into reserved collection %q", s.Table)
 			}
 			if err := c.acquireTxDDLReadLock(ctx); err != nil {
+				return err
+			}
+			if err := c.rejectUnsupportedDocumentConstraintsInTx(s.Table); err != nil {
 				return err
 			}
 			insStmt, selectColCount, sErr := c.materializeInsertSelectForTriggersInTx(ctx, s, params)
@@ -2876,6 +2882,9 @@ func (c *sqlConn) execDMLASTInTxCore(ctx context.Context, stmt Stmt, params []Pa
 		}
 		var res driver.Result
 		err = c.withTriggerStmtSavepoint(s.Table, func() error {
+			if err := c.rejectUnsupportedDocumentConstraintsInTx(s.Table); err != nil {
+				return err
+			}
 			stmtCtx := ctx
 			var capPF *preflightedChildUpdate
 			var capPartMap map[string]*preflightedChildUpdate
@@ -3067,6 +3076,20 @@ func (c *sqlConn) materializeSelectForInsertInTx(
 		return 0, nil, qErr
 	}
 	return drainDriverRowsToQueryValues(rows)
+}
+
+func (c *sqlConn) rejectUnsupportedDocumentConstraintsInTx(table string) error {
+	if c == nil || c.activeTx == nil {
+		return nil
+	}
+	meta, err := c.activeTx.MetaView(table)
+	if err != nil {
+		if errors.Is(err, collections.ErrCollectionNotFound) {
+			return nil
+		}
+		return err
+	}
+	return rejectUnsupportedDocumentConstraintsSQLWrite(meta)
 }
 
 func (c *sqlConn) execInsertReturningInTx(
@@ -6873,6 +6896,9 @@ func (c *sqlConn) execQueryASTInTxCore(ctx context.Context, stmt Stmt, params []
 			defer func() {
 				c.lastOnConflictInserted, c.lastOnConflictUpdated = prevIns, prevUpd
 			}()
+			if err := c.rejectUnsupportedDocumentConstraintsInTx(s.Table); err != nil {
+				return err
+			}
 			insStmt, _, mErr := c.materializeInsertSelectForTriggersInTx(ctx, s, params)
 			if mErr != nil {
 				return mErr
@@ -6927,6 +6953,9 @@ func (c *sqlConn) execQueryASTInTxCore(ctx context.Context, stmt Stmt, params []
 		}
 		var rows driver.Rows
 		err = c.withTriggerStmtSavepoint(s.Table, func() error {
+			if err := c.rejectUnsupportedDocumentConstraintsInTx(s.Table); err != nil {
+				return err
+			}
 			stmtCtx := ctx
 			var capPF *preflightedChildUpdate
 			var capPartMap map[string]*preflightedChildUpdate

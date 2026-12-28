@@ -1631,6 +1631,128 @@ func TestCollectionMetaMixedVersionIdempotencyReplay(t *testing.T) {
 	}
 }
 
+type staticClusterCreateSubmitter struct {
+	replicated []byte
+}
+
+func (s *staticClusterCreateSubmitter) ClusterAdmissionStatus(context.Context) (ClusterAdmissionStatus, error) {
+	return ClusterLeaderAdmission(), nil
+}
+
+func (s *staticClusterCreateSubmitter) SubmitCommandEntryV1(_ context.Context, _ []byte, metadata ClusterRequestMetadata) (ClusterSubmitResult, error) {
+	return ClusterSubmitResult{
+		ActualAck:            metadata.AckPolicy,
+		CommittedRecoverable: true,
+		CommittedApplied:     true,
+		ResponseSections: []iwire.Section{
+			{ID: iwire.SectionCollectionMeta, Bytes: s.replicated},
+		},
+	}, nil
+}
+
+func TestClusteredCreateCollectionReplyCapabilityFiltering(t *testing.T) {
+	dc := &collections.DocumentConstraints{
+		Columns: []collections.DocumentColumnConstraint{
+			{Name: "id", Type: collections.RowColInt64, DeclaredType: "BIGSERIAL", NotNull: true, PrimaryKey: true, AutoIncrement: true},
+			{Name: "email", Type: collections.RowColString, DeclaredType: "TEXT", NotNull: true},
+		},
+		OrderedPrimaryKeyIDs: true,
+	}
+	colMeta := collections.CollectionMeta{
+		Name: "clustered_doc_constraints",
+		Options: collections.CollectionOptions{
+			Engine:              collections.EngineDocument,
+			DocumentFormat:      collections.DocumentFormatJSON,
+			DocumentConstraints: dc,
+		},
+	}
+	encodedV8, err := encodeCollectionMeta(colMeta)
+	if err != nil {
+		t.Fatalf("encodeCollectionMeta: %v", err)
+	}
+	submitter := &staticClusterCreateSubmitter{replicated: append([]byte(nil), encodedV8...)}
+	server := NewServer(ServerOptions{
+		ClusterSubmitter: submitter,
+	})
+	defer func() { _ = server.Close() }()
+
+	reqSections := []iwire.Section{
+		{ID: iwire.SectionCommandHeader, Bytes: iwire.AppendCommandHeader(nil, iwire.CommandHeader{ID: iwire.CommandCreateCollection, Version: 1})},
+		{ID: iwire.SectionIdempotencyKey, Bytes: []byte("cluster-create-1")},
+		{ID: iwire.SectionExpectedCatalogVersion, Bytes: binary.AppendUvarint(nil, 1)},
+		{ID: iwire.SectionCollectionMeta, Bytes: encodedV8},
+	}
+	var reqBody []byte
+	for _, sec := range reqSections {
+		reqBody, err = iwire.AppendSection(reqBody, sec)
+		if err != nil {
+			t.Fatalf("AppendSection: %v", err)
+		}
+	}
+	reqHeader := iwire.Header{
+		Version:   iwire.Version{Major: iwire.ProtocolMajorV1, Minor: iwire.ProtocolMinorV1},
+		Type:      iwire.FrameRequest,
+		StreamID:  1,
+		RequestID: 1,
+	}
+
+	callForState := func(label string, supportsDocConstraints bool) []byte {
+		t.Helper()
+		var out bytes.Buffer
+		st := &connState{hello: true, documentConstraints: supportsDocConstraints}
+		if err := server.handleFrame(context.Background(), &out, st, reqHeader, reqBody); err != nil {
+			t.Fatalf("%s handleFrame: %v", label, err)
+		}
+		respHeader, respBody, err := readFrame(&out, server.limits)
+		if err != nil {
+			t.Fatalf("%s readFrame: %v", label, err)
+		}
+		if respHeader.Type != iwire.FrameResponse {
+			t.Fatalf("%s response type=%d, want FrameResponse (body=%q)", label, respHeader.Type, respBody)
+		}
+		secs, err := iwire.DecodeSections(respBody, server.limits)
+		if err != nil {
+			t.Fatalf("%s DecodeSections: %v", label, err)
+		}
+		raw, found, err := singletonSection(secs, iwire.SectionCollectionMeta)
+		if err != nil || !found {
+			t.Fatalf("%s missing SectionCollectionMeta (found=%v err=%v)", label, found, err)
+		}
+		return raw
+	}
+
+	// Legacy peer (no document_constraints_versions capability) gets v7 without document_constraints.
+	legacyRaw := callForState("legacy", false)
+	legacyMeta, err := decodeCollectionMeta(legacyRaw)
+	if err != nil {
+		t.Fatalf("decodeCollectionMeta(legacy): %v", err)
+	}
+	if legacyMeta.Options.DocumentConstraints != nil {
+		t.Fatalf("legacy peer leaked DocumentConstraints: %+v", legacyMeta.Options.DocumentConstraints)
+	}
+	if bytes.Contains(legacyRaw, []byte(`"document_constraints"`)) || !bytes.Contains(legacyRaw, []byte(`"version":7`)) {
+		t.Fatalf("legacy peer payload must be v7 without document_constraints, got %q", legacyRaw)
+	}
+
+	// Capable peer gets full v8 with DocumentConstraints.
+	newRaw := callForState("capable", true)
+	newMeta, err := decodeCollectionMeta(newRaw)
+	if err != nil {
+		t.Fatalf("decodeCollectionMeta(capable): %v", err)
+	}
+	if !reflect.DeepEqual(newMeta.Options.DocumentConstraints, dc) {
+		t.Fatalf("capable peer DocumentConstraints = %+v, want %+v", newMeta.Options.DocumentConstraints, dc)
+	}
+	if !bytes.Contains(newRaw, []byte(`"version":8`)) {
+		t.Fatalf("capable peer payload must be v8, got %q", newRaw)
+	}
+
+	// Replicated response slice must remain untouched.
+	if !bytes.Equal(submitter.replicated, encodedV8) {
+		t.Fatal("clustered CreateCollection mutated replicated response bytes")
+	}
+}
+
 func TestMetadataCommandsPreserveAllMetricsAndHalfPrecisionQuantizedCodecs(t *testing.T) {
 	client, _, _ := serveCollectionPipe(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)

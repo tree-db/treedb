@@ -82,6 +82,12 @@ func execInsertWithQueryOpts(
 	if vwErr != nil {
 		return 0, vwErr
 	}
+	if isReservedInternalCollection(stmt.Table) {
+		return 0, fmt.Errorf("treedb/sql: cannot INSERT into reserved collection %q", stmt.Table)
+	}
+	if err := rejectUnsupportedDocumentConstraintsTarget(mgr, stmt.Table); err != nil {
+		return 0, err
+	}
 	selectColCount := -1
 	if stmt.Select != nil {
 		colCount, selRows, err := materializeSelectForInsert(ctx, mgr, stmt.Select, params, qOpts)
@@ -93,12 +99,6 @@ func execInsertWithQueryOpts(
 		copied.Select = nil
 		copied.Rows = valuesToLiteralExprRows(selRows)
 		stmt = &copied
-	}
-	if isReservedInternalCollection(stmt.Table) {
-		return 0, fmt.Errorf("treedb/sql: cannot INSERT into reserved collection %q", stmt.Table)
-	}
-	if err := rejectUnsupportedDocumentConstraintsTarget(mgr, stmt.Table); err != nil {
-		return 0, err
 	}
 	hasTrigs := tableHasTriggers(mgr, stmt.Table)
 	if hasTrigs {

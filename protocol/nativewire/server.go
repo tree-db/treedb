@@ -1010,6 +1010,9 @@ func (s *Server) handleRequest(ctx context.Context, w io.Writer, state *connStat
 		err = protocolError(iwire.ErrUnsupportedFeature, "local-only command is unavailable through cluster submission")
 	} else if s.clusterSubmitter != nil && cmd.Schema.Kind == iwire.CommandKindMutation && cmd.Header.ID != iwire.CommandVectorInsert && cmd.Header.ID != iwire.CommandVectorReplace && cmd.Header.ID != iwire.CommandVectorDelete {
 		responseSections, err = s.handleClusterMutation(ctx, header, cmd)
+		if err == nil && cmd.Header.ID == iwire.CommandCreateCollection {
+			responseSections, err = adaptCollectionMetaSectionsForState(responseSections, state)
+		}
 	} else {
 		if cmd.Schema.Kind == iwire.CommandKindRead && !coordinatedReadCommand(cmd.Header.ID) {
 			if err := rejectUnsupportedReadConsistencyPolicy(cmd); err != nil {

@@ -2902,6 +2902,7 @@ func collectionDeclaresTypedColumn(meta collections.CollectionMeta, name string)
 
 func isExplicitZeroColumnTable(meta collections.CollectionMeta) bool {
 	return meta.Options.RowSchema == nil &&
+		(meta.Options.DocumentConstraints == nil || len(meta.Options.DocumentConstraints.Columns) == 0) &&
 		meta.Options.DeclaredColumns != nil &&
 		len(*meta.Options.DeclaredColumns) == 0
 }

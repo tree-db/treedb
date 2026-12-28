@@ -4759,6 +4759,37 @@ func (c *connHandler) describeSelectASTWithParams(ast tdbsql.Stmt, paramOIDs []u
 	return c.describeSelectASTWithContext(ast, paramOIDs, false, nil, nil, nil)
 }
 
+func docConstraintsCols(meta *collections.CollectionMeta) []colDesc {
+	if meta == nil || meta.Options.DocumentConstraints == nil || len(meta.Options.DocumentConstraints.Columns) == 0 {
+		return nil
+	}
+	cols := tdbsql.DeclaredSchemaColumns(*meta)
+	byName := make(map[string]collections.DocumentColumnConstraint, len(meta.Options.DocumentConstraints.Columns))
+	for _, cc := range meta.Options.DocumentConstraints.Columns {
+		byName[cc.Name] = cc
+	}
+	out := make([]colDesc, 0, len(cols))
+	for _, name := range cols {
+		oid := OIDText
+		if cc, ok := byName[name]; ok {
+			rc := cc.ToRowColumnDef()
+			if mapped := rowColDefToOID(rc); mapped != 0 {
+				oid = mapped
+			}
+			if rc.Type == collections.RowColInt64 {
+				switch strings.ToUpper(strings.TrimSpace(rc.DeclaredType)) {
+				case "SMALLINT", "INT2", "SMALLSERIAL":
+					oid = OIDInt2
+				case "INTEGER", "INT", "INT4", "SERIAL":
+					oid = OIDInt4
+				}
+			}
+		}
+		out = append(out, colDesc{Name: name, OID: oid})
+	}
+	return out
+}
+
 func (c *connHandler) describeExtendedStarCols(table string) ([]colDesc, bool) {
 	if c.srv.mgr == nil || table == "" {
 		return nil, false
@@ -4788,6 +4819,9 @@ func (c *connHandler) describeExtendedStarCols(table string) ([]colDesc, bool) {
 			out = append(out, colDesc{Name: sc.Name, OID: oid})
 		}
 		return out, true
+	}
+	if dcCols := docConstraintsCols(&meta); len(dcCols) > 0 {
+		return dcCols, true
 	}
 	if layout, err := collections.ResolveTypedStorageLayout(meta); err == nil && layout.Enabled && len(layout.Fields) > 0 {
 		hasID := false
@@ -5095,7 +5129,7 @@ func (c *connHandler) describeSelectASTInto(dst []colDesc, ast tdbsql.Stmt, para
 				// schemaless collections.
 				name := c.resolveDescriptionRelation(s.From.Name, s.From.HasExplicitSchema(), seenViews)
 				if meta, ok := c.lookupCollectionMeta(name); ok {
-					if meta.Options.RowSchema == nil && meta.Options.DeclaredColumns != nil && len(*meta.Options.DeclaredColumns) == 0 {
+					if meta.Options.RowSchema == nil && (meta.Options.DocumentConstraints == nil || len(meta.Options.DocumentConstraints.Columns) == 0) && meta.Options.DeclaredColumns != nil && len(*meta.Options.DeclaredColumns) == 0 {
 						continue
 					}
 					if meta.Options.RowSchema != nil && len(meta.Options.RowSchema.Columns) > 0 {
@@ -5106,6 +5140,10 @@ func (c *connHandler) describeSelectASTInto(dst []colDesc, ast tdbsql.Stmt, para
 							}
 							cols = append(cols, colDesc{Name: sc.Name, OID: oid})
 						}
+						continue
+					}
+					if dcCols := docConstraintsCols(meta); len(dcCols) > 0 {
+						cols = append(cols, dcCols...)
 						continue
 					}
 				} else if !extended && matchesQual(s.From.Alias, s.From.Name, false) {

@@ -6502,7 +6502,7 @@ func newTxWhereEvaluator(
 	docFmt := docFormatForTx(col, txMeta)
 	var proj *collections.RowFieldProjector
 	if len(paths) > 0 && col != nil {
-		proj, err = col.NewRowFieldProjector(paths, collections.RowFieldProjectorOptions{})
+		proj, err = col.NewRowFieldProjector(escapeRowFieldProjectorPathsForMeta(txMeta, paths), collections.RowFieldProjectorOptions{})
 		if err != nil {
 			return nil, err
 		}
@@ -7163,6 +7163,43 @@ func (c *sqlConn) execExtendedSelectInTx(
 	})
 }
 
+func escapeRowFieldProjectorPath(name string) string {
+	if strings.IndexByte(name, '\\') < 0 && strings.IndexByte(name, '.') < 0 {
+		return name
+	}
+	var b strings.Builder
+	b.Grow(len(name) + 4)
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		if c == '\\' || c == '.' {
+			b.WriteByte('\\')
+		}
+		b.WriteByte(c)
+	}
+	return b.String()
+}
+
+func escapeRowFieldProjectorPathsForMeta(meta collections.CollectionMeta, paths []string) []string {
+	if meta.Options.DocumentConstraints == nil || len(meta.Options.DocumentConstraints.Columns) == 0 {
+		return paths
+	}
+	var escaped []string
+	for i, p := range paths {
+		e := escapeRowFieldProjectorPath(p)
+		if e == p {
+			continue
+		}
+		if escaped == nil {
+			escaped = append([]string(nil), paths...)
+		}
+		escaped[i] = e
+	}
+	if escaped != nil {
+		return escaped
+	}
+	return paths
+}
+
 func loadCollectionToMemTableInTx(
 	ctx context.Context,
 	col *collections.Collection,
@@ -7280,6 +7317,8 @@ func loadCollectionToMemTableInTx(
 		}
 
 		projPaths := make([]string, 0, len(cols))
+		projectorPaths := make([]string, 0, len(cols))
+		escapeLiteralNames := meta.Options.DocumentConstraints != nil && len(meta.Options.DocumentConstraints.Columns) > 0
 		colToProj := make([]int, len(cols))
 		for i, cn := range cols {
 			if cn == "_id" || cn == "_doc" {
@@ -7288,12 +7327,17 @@ func loadCollectionToMemTableInTx(
 			}
 			colToProj[i] = len(projPaths)
 			projPaths = append(projPaths, cn)
+			if escapeLiteralNames {
+				projectorPaths = append(projectorPaths, escapeRowFieldProjectorPath(cn))
+			} else {
+				projectorPaths = append(projectorPaths, cn)
+			}
 		}
 
 		var proj *collections.RowFieldProjector
-		if len(projPaths) > 0 && col != nil {
+		if len(projectorPaths) > 0 && col != nil {
 			var err error
-			proj, err = col.NewRowFieldProjector(projPaths, collections.RowFieldProjectorOptions{})
+			proj, err = col.NewRowFieldProjector(projectorPaths, collections.RowFieldProjectorOptions{})
 			if err != nil {
 				return nil, err
 			}
@@ -7303,9 +7347,15 @@ func loadCollectionToMemTableInTx(
 		tuple := make([]query.Value, len(projPaths))
 
 		tbl := newMemTable(cols)
-		if docColIdx >= 0 {
+		hideSyntheticID := !hasID && meta.Options.RowSchema == nil && escapeLiteralNames
+		if docColIdx >= 0 || hideSyntheticID {
 			tbl.hidden = make([]bool, len(cols))
-			tbl.hidden[docColIdx] = true
+			if docColIdx >= 0 {
+				tbl.hidden[docColIdx] = true
+			}
+			if hideSyntheticID {
+				tbl.hidden[0] = true
+			}
 		}
 		markMemTablePGArrayCols(tbl, meta.Options.RowSchema)
 		applyCollectionMemTableTypes(tbl, meta)
@@ -9459,7 +9509,7 @@ func executeSelectInTxCoreWithMeta(
 
 	var proj *collections.RowFieldProjector
 	if len(paths) > 0 && col != nil {
-		proj, err = col.NewRowFieldProjector(paths, collections.RowFieldProjectorOptions{})
+		proj, err = col.NewRowFieldProjector(escapeRowFieldProjectorPathsForMeta(txMeta, paths), collections.RowFieldProjectorOptions{})
 		if err != nil {
 			return nil, nil, err
 		}
@@ -10762,7 +10812,7 @@ func executeGroupedSelectInTx(
 	var proj *collections.RowFieldProjector
 	if len(paths) > 0 && col != nil {
 		var err error
-		proj, err = col.NewRowFieldProjector(paths, collections.RowFieldProjectorOptions{})
+		proj, err = col.NewRowFieldProjector(escapeRowFieldProjectorPathsForMeta(txMeta, paths), collections.RowFieldProjectorOptions{})
 		if err != nil {
 			return nil, err
 		}

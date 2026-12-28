@@ -3800,6 +3800,8 @@ func inferCTASProjectionSchema(
 						nativeZeroCols = true
 					} else if meta.Options.RowSchema != nil && len(meta.Options.RowSchema.Columns) > 0 {
 						nativeRowSchema = meta.Options.RowSchema
+					} else if meta.Options.DocumentConstraints != nil && len(meta.Options.DocumentConstraints.Columns) > 0 {
+						nativeStar = false
 					} else {
 						nativeStar = true
 					}
@@ -3943,13 +3945,37 @@ func inferCTASProjectionSchema(
 			return nil
 		}
 		typedByName := make(map[string]string)
+		if dc := meta.Options.DocumentConstraints; dc != nil && len(dc.Columns) > 0 {
+			for _, cc := range dc.Columns {
+				colTypeName := rowColTypeToCTASName(cc.Type)
+				if dt := strings.ToUpper(strings.TrimSpace(cc.DeclaredType)); dt != "" {
+					switch dt {
+					case "INT", "INT4", "INTEGER", "SERIAL":
+						colTypeName = "INTEGER"
+					case "INT2", "SMALLINT", "SMALLSERIAL":
+						colTypeName = "SMALLINT"
+					case "INT8", "BIGINT", "BIGSERIAL":
+						colTypeName = "BIGINT"
+					case "TEXT", "VARCHAR":
+						colTypeName = "TEXT"
+					case "BOOL", "BOOLEAN":
+						colTypeName = "BOOLEAN"
+					case "FLOAT8", "DOUBLE PRECISION":
+						colTypeName = "DOUBLE PRECISION"
+					}
+				}
+				if colTypeName != "" {
+					typedByName[cc.Name] = colTypeName
+				}
+			}
+		}
 		if layout, layoutErr := collections.ResolveTypedStorageLayout(meta); layoutErr == nil && layout.Enabled {
 			for _, f := range layout.Fields {
 				if t := typedFieldTypeToCTASName(string(f.ValueType)); t != "" {
-					if f.Name != "" {
+					if f.Name != "" && typedByName[f.Name] == "" {
 						typedByName[f.Name] = t
 					}
-					if f.Path != "" {
+					if f.Path != "" && typedByName[f.Path] == "" {
 						typedByName[f.Path] = t
 					}
 				}
@@ -3963,13 +3989,14 @@ func inferCTASProjectionSchema(
 					break
 				}
 			}
+			isDocConstraints := meta.Options.DocumentConstraints != nil && len(meta.Options.DocumentConstraints.Columns) > 0
 			extra := 0
-			if !hasID {
+			if !hasID && !isDocConstraints {
 				extra = 1
 			}
 			sCols := make([]string, 0, len(decl)+extra)
 			sTypes := make([]string, 0, len(decl)+extra)
-			if !hasID {
+			if !hasID && !isDocConstraints {
 				sCols = append(sCols, "_id")
 				sTypes = append(sTypes, "TEXT")
 			}

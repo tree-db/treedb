@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 
+	treedb "treedb.dev"
 	"treedb.dev/collections"
 	"treedb.dev/query"
 	tdbsql "treedb.dev/sql"
@@ -417,11 +418,11 @@ func TestDocumentConstraintsSQLWriteGuard(t *testing.T) {
 			t.Fatalf("%s window columns = [%s], want [%s]", label, got, wantStr)
 		}
 	}
-	assertWindowCols("empty before ADD COLUMN", []string{"_id", "id", "age", "label", "rn"})
+	assertWindowCols("empty before ADD COLUMN", []string{"id", "age", "label", "rn"})
 	if _, err := db.Exec(`ALTER TABLE doc_typed_win ADD COLUMN extra_col TEXT`); err != nil {
 		t.Fatalf("ADD COLUMN extra_col: %v", err)
 	}
-	assertWindowCols("after ADD COLUMN", []string{"_id", "id", "age", "label", "extra_col", "rn"})
+	assertWindowCols("after ADD COLUMN", []string{"id", "age", "label", "extra_col", "rn"})
 
 	// 16. LIMIT 0 ColumnTypes().DatabaseTypeName() must report exact declared SQL
 	//     types (BIGINT vs INTEGER vs TEXT) from DocumentConstraints.
@@ -654,5 +655,323 @@ func TestDocumentConstraintsSQLWriteGuard(t *testing.T) {
 	}
 	if infoDataType != "integer" || infoUDTName != "int4" || infoIsNullable != "NO" {
 		t.Fatalf("information_schema.columns doc_view_typed_v.age = (%q, %q, %q), want (integer, int4, NO)", infoDataType, infoUDTName, infoIsNullable)
+	}
+
+	// 20. Qualified wildcard (SELECT t.*) matches unqualified (SELECT *) with no synthetic _id,
+	//     while explicit SELECT _id FROM t remains accessible (both autocommit and tx).
+	for _, q := range []struct {
+		label string
+		sql   string
+		want  string
+	}{
+		{"auto_star", `SELECT * FROM doc_typed_win`, "id,age,label,extra_col"},
+		{"auto_qual_star", `SELECT doc_typed_win.* FROM doc_typed_win`, "id,age,label,extra_col"},
+		{"auto_explicit_id", `SELECT _id FROM doc_typed_win`, "_id"},
+	} {
+		qRows, err := db.Query(q.sql)
+		if err != nil {
+			t.Fatalf("%s query: %v", q.label, err)
+		}
+		qCols, err := qRows.Columns()
+		_ = qRows.Close()
+		if err != nil {
+			t.Fatalf("%s Columns(): %v", q.label, err)
+		}
+		if got := strings.Join(qCols, ","); got != q.want {
+			t.Fatalf("%s columns = [%s], want [%s]", q.label, got, q.want)
+		}
+	}
+	txQ, err := db.Begin()
+	if err != nil {
+		t.Fatalf("Begin(txQ): %v", err)
+	}
+	txQRows, err := txQ.Query(`SELECT doc_typed_win.* FROM doc_typed_win`)
+	if err != nil {
+		_ = txQ.Rollback()
+		t.Fatalf("tx qualified star: %v", err)
+	}
+	txQCols, err := txQRows.Columns()
+	_ = txQRows.Close()
+	if err != nil {
+		_ = txQ.Rollback()
+		t.Fatalf("tx qualified star Columns(): %v", err)
+	}
+	if got := strings.Join(txQCols, ","); got != "id,age,label,extra_col" {
+		_ = txQ.Rollback()
+		t.Fatalf("tx qualified star columns = [%s], want [id,age,label,extra_col]", got)
+	}
+	var gotID string
+	if err := txQ.QueryRow(`SELECT _id FROM doc_typed_win`).Scan(&gotID); err != nil {
+		_ = txQ.Rollback()
+		t.Fatalf("tx explicit _id: %v", err)
+	}
+	_ = txQ.Rollback()
+	if gotID != "r1" {
+		t.Fatalf("tx explicit _id = %q, want r1", gotID)
+	}
+
+	// 21. Non-nil empty DeclaredColumns ([]string{}) with non-empty DocumentConstraints
+	//     must NOT be treated as an explicit zero-column table.
+	emptyDecl := []string{}
+	_, err = mgr.CreateCollection(&collections.CollectionMeta{
+		Name: "doc_empty_decl",
+		Options: collections.CollectionOptions{
+			Engine:          collections.EngineDocument,
+			DocumentFormat:  collections.DocumentFormatJSON,
+			DeclaredColumns: &emptyDecl,
+			DocumentConstraints: &collections.DocumentConstraints{
+				Columns: []collections.DocumentColumnConstraint{
+					{Name: "id", Type: collections.RowColInt64, DeclaredType: "BIGINT", NotNull: true, PrimaryKey: true},
+					{Name: "age", Type: collections.RowColInt64, DeclaredType: "INTEGER", NotNull: true},
+				},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateCollection(doc_empty_decl): %v", err)
+	}
+	edRows, err := db.Query(`SELECT * FROM doc_empty_decl LIMIT 0`)
+	if err != nil {
+		t.Fatalf("SELECT * FROM doc_empty_decl LIMIT 0: %v", err)
+	}
+	edCols, _ := edRows.Columns()
+	edTypes, _ := edRows.ColumnTypes()
+	_ = edRows.Close()
+	if strings.Join(edCols, ",") != "id,age" {
+		t.Fatalf("doc_empty_decl SELECT * cols = %v, want [id age]", edCols)
+	}
+	if len(edTypes) != 2 || edTypes[0].DatabaseTypeName() != "BIGINT" || edTypes[1].DatabaseTypeName() != "INTEGER" {
+		t.Fatalf("doc_empty_decl SELECT * types mismatch: len=%d", len(edTypes))
+	}
+
+	// 22. Case-distinct constrained columns ("Foo" INTEGER NOT NULL, "foo" TEXT NULL)
+	//     must not collide in output type inference or view catalogs.
+	_, err = mgr.CreateCollection(&collections.CollectionMeta{
+		Name: "doc_case",
+		Options: collections.CollectionOptions{
+			Engine:         collections.EngineDocument,
+			DocumentFormat: collections.DocumentFormatJSON,
+			DocumentConstraints: &collections.DocumentConstraints{
+				Columns: []collections.DocumentColumnConstraint{
+					{Name: "Foo", Type: collections.RowColInt64, DeclaredType: "INTEGER", NotNull: true},
+					{Name: "foo", Type: collections.RowColString, DeclaredType: "TEXT", NotNull: false},
+				},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateCollection(doc_case): %v", err)
+	}
+	for _, q := range []string{
+		`SELECT * FROM doc_case LIMIT 0`,
+		`SELECT "Foo", "foo" FROM doc_case LIMIT 0`,
+	} {
+		cRows, err := db.Query(q)
+		if err != nil {
+			t.Fatalf("case query %s: %v", q, err)
+		}
+		cTypes, err := cRows.ColumnTypes()
+		_ = cRows.Close()
+		if err != nil {
+			t.Fatalf("case ColumnTypes %s: %v", q, err)
+		}
+		if len(cTypes) != 2 || cTypes[0].DatabaseTypeName() != "INTEGER" || cTypes[1].DatabaseTypeName() != "TEXT" {
+			got := make([]string, len(cTypes))
+			for i, ct := range cTypes {
+				got[i] = ct.DatabaseTypeName()
+			}
+			t.Fatalf("case query %s types = %v, want [INTEGER TEXT]", q, got)
+		}
+	}
+	if _, err := db.Exec(`CREATE VIEW doc_case_v AS SELECT "Foo", "foo" FROM doc_case`); err != nil {
+		t.Fatalf("CREATE VIEW doc_case_v: %v", err)
+	}
+	for _, want := range []struct {
+		col     string
+		typID   int64
+		notNull bool
+	}{
+		{"Foo", 23, true},
+		{"foo", 25, false},
+	} {
+		var gotTypID int64
+		var gotNN bool
+		if err := db.QueryRow(`SELECT a.atttypid, a.attnotnull FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid WHERE c.relname = 'doc_case_v' AND a.attname = $1`, want.col).Scan(&gotTypID, &gotNN); err != nil {
+			t.Fatalf("pg_attribute doc_case_v.%s: %v", want.col, err)
+		}
+		if gotTypID != want.typID || gotNN != want.notNull {
+			t.Fatalf("pg_attribute doc_case_v.%s = (%d, %v), want (%d, %v)", want.col, gotTypID, gotNN, want.typID, want.notNull)
+		}
+	}
+
+	// 23. CTAS WITH NO DATA (autocommit and tx) preserves constrained columns and INTEGER type.
+	ctasChecks := []struct {
+		name string
+		sql  string
+		cols string
+		typ  string
+		col  string
+	}{
+		{"ctas_star_auto", `CREATE TABLE ctas_star_auto AS SELECT * FROM doc_view_typed WITH NO DATA`, "id,age", "INTEGER", "age"},
+		{"ctas_proj_auto", `CREATE TABLE ctas_proj_auto AS SELECT age FROM doc_view_typed WITH NO DATA`, "age", "INTEGER", "age"},
+	}
+	for _, tc := range ctasChecks {
+		if _, err := db.Exec(tc.sql); err != nil {
+			t.Fatalf("%s: %v", tc.name, err)
+		}
+		gotCols := queryCols(`SELECT a.attname FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid WHERE c.relname = '` + tc.name + `' AND a.attnum > 0 ORDER BY a.attnum`)
+		if got := strings.Join(gotCols, ","); got != tc.cols {
+			t.Fatalf("%s cols = [%s], want [%s]", tc.name, got, tc.cols)
+		}
+		var gotTyp string
+		if err := db.QueryRow(`SELECT upper(data_type) FROM information_schema.columns WHERE table_name = '` + tc.name + `' AND column_name = '` + tc.col + `'`).Scan(&gotTyp); err != nil {
+			t.Fatalf("%s type query: %v", tc.name, err)
+		}
+		if gotTyp != tc.typ {
+			t.Fatalf("%s.%s type = %q, want %q", tc.name, tc.col, gotTyp, tc.typ)
+		}
+	}
+	// 24. Backslash in constrained document field name must be escaped when passed
+	//     to NewRowFieldProjector inside loadCollectionToMemTableInTx.
+	_, err = mgr.CreateCollection(&collections.CollectionMeta{
+		Name: "doc_bslash",
+		Options: collections.CollectionOptions{
+			Engine:         collections.EngineDocument,
+			DocumentFormat: collections.DocumentFormatJSON,
+			DocumentConstraints: &collections.DocumentConstraints{
+				Columns: []collections.DocumentColumnConstraint{
+					{Name: `a\b`, Type: collections.RowColString, DeclaredType: "TEXT", NotNull: true},
+				},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateCollection(doc_bslash): %v", err)
+	}
+	bsCol, err := mgr.OpenCollection("doc_bslash")
+	if err != nil {
+		t.Fatalf("OpenCollection(doc_bslash): %v", err)
+	}
+	if _, err := bsCol.Insert([]byte("b1"), []byte(`{"a\\b":"escaped_ok"}`)); err != nil {
+		t.Fatalf("bsCol.Insert: %v", err)
+	}
+	txBS, err := db.Begin()
+	if err != nil {
+		t.Fatalf("Begin(txBS): %v", err)
+	}
+	var bsVal string
+	if err := txBS.QueryRow(`SELECT "a\b" FROM doc_bslash`).Scan(&bsVal); err != nil {
+		_ = txBS.Rollback()
+		t.Fatalf("tx SELECT backslash field: %v", err)
+	}
+	if bsVal != "escaped_ok" {
+		_ = txBS.Rollback()
+		t.Fatalf("tx backslash field = %q, want escaped_ok", bsVal)
+	}
+	var bsWinVal string
+	var bsRN int64
+	if err := txBS.QueryRow(`SELECT "a\b", row_number() OVER () FROM doc_bslash`).Scan(&bsWinVal, &bsRN); err != nil {
+		_ = txBS.Rollback()
+		t.Fatalf("tx window SELECT backslash field: %v", err)
+	}
+	_ = txBS.Rollback()
+	if bsWinVal != "escaped_ok" || bsRN != 1 {
+		t.Fatalf("tx window backslash row = (%q, %d), want (escaped_ok, 1)", bsWinVal, bsRN)
+	}
+}
+
+func TestDocumentConstraintsTxCTAS(t *testing.T) {
+	opts := treedb.OptionsFor(treedb.ProfileCommandWALDurable, t.TempDir())
+	opts.MemtableMode = "cow_btree"
+	opts.COWMemtableLimits = treedb.StandaloneCOWMemtableLimits()
+	opts.BackgroundCheckpointInterval = -1
+	opts.BackgroundCheckpointIdleDuration = -1
+	opts.BackgroundIndexVacuumInterval = -1
+	opts.BackgroundStorageCompactionInterval = -1
+	opts.DisableBackgroundPrune = true
+	owner, err := treedb.Open(opts)
+	if err != nil {
+		t.Fatalf("treedb.Open: %v", err)
+	}
+	defer func() { _ = owner.Close() }()
+	backend, err := owner.NativeSemanticBackend()
+	if err != nil {
+		t.Fatalf("NativeSemanticBackend: %v", err)
+	}
+	mgr := collections.NewCollectionManager(backend)
+	defer func() { _ = mgr.Close() }()
+	db := tdbsql.OpenDB(mgr)
+	defer func() { _ = db.Close() }()
+
+	_, err = mgr.CreateCollection(&collections.CollectionMeta{
+		Name: "doc_view_typed",
+		Options: collections.CollectionOptions{
+			Engine:         collections.EngineDocument,
+			DocumentFormat: collections.DocumentFormatJSON,
+			DocumentConstraints: &collections.DocumentConstraints{
+				Columns: []collections.DocumentColumnConstraint{
+					{Name: "id", Type: collections.RowColInt64, DeclaredType: "BIGINT", NotNull: true, PrimaryKey: true},
+					{Name: "age", Type: collections.RowColInt64, DeclaredType: "INTEGER", NotNull: true},
+				},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateCollection(doc_view_typed): %v", err)
+	}
+
+	txCTAS, err := db.Begin()
+	if err != nil {
+		t.Fatalf("Begin(txCTAS): %v", err)
+	}
+	if _, err := txCTAS.Exec(`CREATE TABLE ctas_star_tx AS SELECT * FROM doc_view_typed WITH NO DATA`); err != nil {
+		_ = txCTAS.Rollback()
+		t.Fatalf("ctas_star_tx: %v", err)
+	}
+	if _, err := txCTAS.Exec(`CREATE TABLE ctas_proj_tx AS SELECT age FROM doc_view_typed WITH NO DATA`); err != nil {
+		_ = txCTAS.Rollback()
+		t.Fatalf("ctas_proj_tx: %v", err)
+	}
+	if err := txCTAS.Commit(); err != nil {
+		t.Fatalf("Commit(txCTAS): %v", err)
+	}
+	queryCols := func(querySQL string) []string {
+		t.Helper()
+		qRows, err := db.Query(querySQL)
+		if err != nil {
+			t.Fatalf("query %s: %v", querySQL, err)
+		}
+		defer func() { _ = qRows.Close() }()
+		var cols []string
+		for qRows.Next() {
+			var name string
+			if err := qRows.Scan(&name); err != nil {
+				t.Fatalf("scan %s: %v", querySQL, err)
+			}
+			cols = append(cols, name)
+		}
+		if err := qRows.Err(); err != nil {
+			t.Fatalf("rows %s: %v", querySQL, err)
+		}
+		return cols
+	}
+	for _, tc := range []struct {
+		name string
+		cols string
+	}{
+		{"ctas_star_tx", "id,age"},
+		{"ctas_proj_tx", "age"},
+	} {
+		gotCols := queryCols(`SELECT a.attname FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid WHERE c.relname = '` + tc.name + `' AND a.attnum > 0 ORDER BY a.attnum`)
+		if got := strings.Join(gotCols, ","); got != tc.cols {
+			t.Fatalf("%s cols = [%s], want [%s]", tc.name, got, tc.cols)
+		}
+		var gotTyp string
+		if err := db.QueryRow(`SELECT upper(data_type) FROM information_schema.columns WHERE table_name = '` + tc.name + `' AND column_name = 'age'`).Scan(&gotTyp); err != nil {
+			t.Fatalf("%s type query: %v", tc.name, err)
+		}
+		if gotTyp != "INTEGER" {
+			t.Fatalf("%s.age type = %q, want INTEGER", tc.name, gotTyp)
+		}
 	}
 }

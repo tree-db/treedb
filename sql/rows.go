@@ -168,22 +168,27 @@ func inferCollectionOutputSQLTypes(col *collections.Collection, cols []string) [
 		return out
 	}
 	lookup := make(map[string]string, len(cols))
+	exactLookup := make(map[string]string, len(cols))
+	setType := func(name, st string) {
+		if st == "" {
+			return
+		}
+		if exactLookup[name] == "" {
+			exactLookup[name] = st
+		}
+		key := strings.ToLower(name)
+		if lookup[key] == "" {
+			lookup[key] = st
+		}
+	}
 	if hasRow {
 		for _, rc := range meta.Options.RowSchema.Columns {
-			if st := canonicalRowColumnSQLType(rc); st != "" {
-				lookup[strings.ToLower(rc.Name)] = st
-			}
+			setType(rc.Name, canonicalRowColumnSQLType(rc))
 		}
 	}
 	if hasDocConstraints {
 		for _, cc := range meta.Options.DocumentConstraints.Columns {
-			key := strings.ToLower(cc.Name)
-			if lookup[key] != "" {
-				continue
-			}
-			if st := canonicalRowColumnSQLType(cc.ToRowColumnDef()); st != "" {
-				lookup[key] = st
-			}
+			setType(cc.Name, canonicalRowColumnSQLType(cc.ToRowColumnDef()))
 		}
 	}
 	if hasCol {
@@ -192,19 +197,19 @@ func inferCollectionOutputSQLTypes(col *collections.Collection, cols []string) [
 			if name == "" {
 				name = cs.Path
 			}
-			key := strings.ToLower(name)
-			if lookup[key] != "" {
-				continue
-			}
 			if st, err := typedFieldValueTypeToSQLType(string(cs.ValueType)); err == nil {
-				lookup[key] = st
+				setType(name, st)
 			}
 		}
 	}
 	out := make([]string, len(cols))
 	anySet := false
 	for i, name := range cols {
-		if st := lookup[strings.ToLower(name)]; st != "" {
+		st := exactLookup[name]
+		if st == "" {
+			st = lookup[strings.ToLower(name)]
+		}
+		if st != "" {
 			out[i] = st
 			anySet = true
 		}
@@ -309,22 +314,33 @@ func inferSelectOutputSQLTypes(col *collections.Collection, sel *SelectStmt, out
 		}
 	} else {
 		lookup := make(map[string]string, len(outCols))
+		exactLookup := make(map[string]string, len(outCols))
+		setType := func(name, st string) {
+			if st == "" {
+				return
+			}
+			if exactLookup[name] == "" {
+				exactLookup[name] = st
+			}
+			key := strings.ToLower(name)
+			if lookup[key] == "" {
+				lookup[key] = st
+			}
+		}
+		getType := func(name string) string {
+			if st := exactLookup[name]; st != "" {
+				return st
+			}
+			return lookup[strings.ToLower(name)]
+		}
 		if hasRow {
 			for _, rc := range meta.Options.RowSchema.Columns {
-				if st := canonicalRowColumnSQLType(rc); st != "" {
-					lookup[strings.ToLower(rc.Name)] = st
-				}
+				setType(rc.Name, canonicalRowColumnSQLType(rc))
 			}
 		}
 		if hasDocConstraints {
 			for _, cc := range meta.Options.DocumentConstraints.Columns {
-				key := strings.ToLower(cc.Name)
-				if lookup[key] != "" {
-					continue
-				}
-				if st := canonicalRowColumnSQLType(cc.ToRowColumnDef()); st != "" {
-					lookup[key] = st
-				}
+				setType(cc.Name, canonicalRowColumnSQLType(cc.ToRowColumnDef()))
 			}
 		}
 		if hasCol {
@@ -333,12 +349,8 @@ func inferSelectOutputSQLTypes(col *collections.Collection, sel *SelectStmt, out
 				if name == "" {
 					name = cs.Path
 				}
-				key := strings.ToLower(name)
-				if lookup[key] != "" {
-					continue
-				}
 				if st, err := typedFieldValueTypeToSQLType(string(cs.ValueType)); err == nil {
-					lookup[key] = st
+					setType(name, st)
 				}
 			}
 		}
@@ -366,7 +378,7 @@ func inferSelectOutputSQLTypes(col *collections.Collection, sel *SelectStmt, out
 						if outIdx >= len(outCols) {
 							break
 						}
-						if st := lookup[strings.ToLower(rc.Name)]; st != "" {
+						if st := getType(rc.Name); st != "" {
 							out[outIdx] = st
 							anySet = true
 						}
@@ -380,7 +392,7 @@ func inferSelectOutputSQLTypes(col *collections.Collection, sel *SelectStmt, out
 							if outIdx >= len(outCols) {
 								break
 							}
-							if st := lookup[strings.ToLower(colName)]; st != "" {
+							if st := getType(colName); st != "" {
 								out[outIdx] = st
 								anySet = true
 							}
@@ -395,7 +407,7 @@ func inferSelectOutputSQLTypes(col *collections.Collection, sel *SelectStmt, out
 							if name == "" {
 								name = cs.Path
 							}
-							if st := lookup[strings.ToLower(name)]; st != "" {
+							if st := getType(name); st != "" {
 								out[outIdx] = st
 								anySet = true
 							}
@@ -409,7 +421,7 @@ func inferSelectOutputSQLTypes(col *collections.Collection, sel *SelectStmt, out
 						if outIdx >= len(outCols) {
 							break
 						}
-						if st := lookup[strings.ToLower(colName)]; st != "" {
+						if st := getType(colName); st != "" {
 							out[outIdx] = st
 							anySet = true
 						}
@@ -429,14 +441,14 @@ func inferSelectOutputSQLTypes(col *collections.Collection, sel *SelectStmt, out
 			if id, ok := item.Expr.(*IdentExpr); ok && id != nil && len(id.Parts) > 0 {
 				switch len(id.Parts) {
 				case 1:
-					if st := lookup[strings.ToLower(id.Parts[0])]; st != "" {
+					if st := getType(id.Parts[0]); st != "" {
 						out[outIdx] = st
 						anySet = true
 					}
 				case 2:
 					qual := strings.ToLower(id.Parts[0])
 					if qual == primaryLower || qual == primaryShort || (aliasLower != "" && qual == aliasLower) {
-						if st := lookup[strings.ToLower(id.Parts[1])]; st != "" {
+						if st := getType(id.Parts[1]); st != "" {
 							out[outIdx] = st
 							anySet = true
 						}

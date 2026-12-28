@@ -3075,9 +3075,15 @@ func (ec *extendedExecCtx) loadCollectionToMemTable(col *collections.Collection,
 			return nil, err
 		}
 		tbl := newMemTable(cols)
-		if docColIdx >= 0 {
+		hideSyntheticID := !hasID && meta.Options.RowSchema == nil && meta.Options.DocumentConstraints != nil && len(meta.Options.DocumentConstraints.Columns) > 0
+		if docColIdx >= 0 || hideSyntheticID {
 			tbl.hidden = make([]bool, len(cols))
-			tbl.hidden[docColIdx] = true
+			if docColIdx >= 0 {
+				tbl.hidden[docColIdx] = true
+			}
+			if hideSyntheticID {
+				tbl.hidden[0] = true
+			}
 		}
 		markMemTablePGArrayCols(tbl, meta.Options.RowSchema)
 		markMemTableJSONBCols(tbl, meta.Options.RowSchema)

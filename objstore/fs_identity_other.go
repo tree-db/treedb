@@ -1,4 +1,4 @@
-//go:build !linux && !android && !darwin && !freebsd && !netbsd && !openbsd && !dragonfly && !windows
+//go:build !linux && !android && !darwin && !freebsd && !netbsd && !openbsd && !dragonfly && !aix && !solaris && !illumos && !windows
 
 package objstore
 

@@ -1,4 +1,4 @@
-//go:build linux || android || openbsd
+//go:build linux || android || openbsd || dragonfly || aix || solaris || illumos
 
 package objstore
 

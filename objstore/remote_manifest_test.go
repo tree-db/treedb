@@ -1632,6 +1632,18 @@ func TestFSBackend_PublishETagCacheSeedingAndInvalidation(t *testing.T) {
 	if string(rrMut.Data) != string(mutated) || rrMut.ETag != wantMutETag {
 		t.Fatalf("mutated mismatch: data=%q etag=%q", rrMut.Data, rrMut.ETag)
 	}
+	// Repeated Stat + GetRangeVerified on the unchanged file must reuse the
+	// cached ETag without rehashing.
+	hashPasses = 0
+	if meta, err := b.Stat(ctx, "put-obj"); err != nil || meta.ETag != wantMutETag {
+		t.Fatalf("repeated Stat = (%+v, %v), want ETag %q", meta, err, wantMutETag)
+	}
+	if rrHit, err := b.GetRangeVerified(ctx, "put-obj", 0, int64(len(mutated)), int64(len(mutated)), wantMutETag); err != nil || string(rrHit.Data) != string(mutated) {
+		t.Fatalf("repeated GetRangeVerified = (%q, %v), want %q", rrHit.Data, err, mutated)
+	}
+	if fsKeepTempOpenAcrossRename && hashPasses != 0 {
+		t.Fatalf("expected 0 hash passes on repeated GetRangeVerified cache hit, got %d", hashPasses)
+	}
 
 	// (c) PutIfAbsent uses os.Link on Unix and invalidates etagCache rather
 	// than trusting coarse-tick ctime across link+unlink, so the first read hashes.

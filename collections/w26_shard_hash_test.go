@@ -433,11 +433,14 @@ func TestW26_IncrementalPruneMultiColLiveExceedsBudget(t *testing.T) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	assertW26ShardInvariantsLocked(t, s, "after partial multi-col prune")
-	if s.pruneScannedSeq != 0 {
-		t.Fatalf("pruneScannedSeq=%d, want 0 after partial scan", s.pruneScannedSeq)
+	if s.pruneScannedSeq != 10 {
+		t.Fatalf("pruneScannedSeq=%d, want 10 after repeated empty partial scans", s.pruneScannedSeq)
 	}
 	if _, ok := s.keyVerByCol["stale_col"]; ok {
 		t.Fatalf("stale_col should have been removed after reclaiming all stale entries")
+	}
+	if len(s.freeColMaps) != 0 {
+		t.Fatalf("freeColMaps len=%d, want 0 (prune must not pool drained maps)", len(s.freeColMaps))
 	}
 	if s.entryCount != liveN {
 		t.Fatalf("entryCount=%d, want %d", s.entryCount, liveN)

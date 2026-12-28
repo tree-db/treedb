@@ -494,7 +494,6 @@ func (cs *txnCommitShardTable) pruneStaleShardLocked(s *txnKeyVerShard, minSeq u
 			}
 		}
 		if len(m) == 0 {
-			s.recycleColMapLocked(m)
 			delete(s.keyVerByCol, col)
 			if col == s.hotCol {
 				s.hotCol = ""
@@ -594,7 +593,6 @@ func (cs *txnCommitShardTable) pruneStaleIncremental(heldMask uint64, minSeq uin
 				}
 				remainingCols--
 				if len(m) == 0 {
-					s.recycleColMapLocked(m)
 					delete(s.keyVerByCol, col)
 					if col == s.hotCol {
 						s.hotCol = ""
@@ -614,10 +612,17 @@ func (cs *txnCommitShardTable) pruneStaleIncremental(heldMask uint64, minSeq uin
 				s.setMinVerLocked(minRemaining)
 				s.setPruneScannedSeqLocked(0)
 				s.pruneEmptyScans = 0
-			} else {
-				// Never mark minSeq as scanned after a partial pass: stale
-				// entries may remain in unvisited portions of any collection.
+			} else if deleted > 0 {
 				s.pruneEmptyScans = 0
+			} else if remainingCols == 0 {
+				// Every collection was sampled with zero deletions; mark minSeq
+				// scanned after two empty passes so live-only shards larger
+				// than the budget stop re-locking on every incremental sweep.
+				s.pruneEmptyScans++
+				if s.pruneEmptyScans >= 2 {
+					s.setPruneScannedSeqLocked(minSeq)
+					s.pruneEmptyScans = 0
+				}
 			}
 			if deleted > 0 {
 				cs.totalKeyVer.Add(-int64(deleted))

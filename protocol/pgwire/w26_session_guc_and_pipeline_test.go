@@ -510,6 +510,53 @@ func TestW26_PipelineSimpleQueryBatchAndPartialTrailingWire(t *testing.T) {
 	_ = c2.nc.Close()
 }
 
+func TestW26_PipelineFlushBeforeAdvisoryLockWait(t *testing.T) {
+	env := startTestServer(t, Config{})
+	holder := dialPG(t, "tcp", env.addr, false)
+	defer holder.close()
+
+	// Connection B acquires advisory lock 2.
+	if _, err := holder.nc.Write(encodeSimpleQueryMsg("SELECT pg_advisory_lock(2)")); err != nil {
+		t.Fatalf("holder lock write: %v", err)
+	}
+	if res := readOneSimpleReply(t, holder); res.err != nil {
+		t.Fatalf("holder lock failed: %v", res.err)
+	}
+
+	// Connection A pipelines SELECT 1 followed by SELECT pg_advisory_lock(2)
+	// in a single write so both frames sit buffered together.
+	waiter := dialPG(t, "tcp", env.addr, false)
+	defer waiter.close()
+	var batch []byte
+	batch = append(batch, encodeSimpleQueryMsg("SELECT 1")...)
+	batch = append(batch, encodeSimpleQueryMsg("SELECT pg_advisory_lock(2)")...)
+	if _, err := waiter.nc.Write(batch); err != nil {
+		t.Fatalf("waiter batch write: %v", err)
+	}
+
+	// SELECT 1 must flush before waiter blocks on pg_advisory_lock(2).
+	if err := waiter.nc.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		t.Fatalf("SetReadDeadline: %v", err)
+	}
+	res1 := readOneSimpleReply(t, waiter)
+	if res1.err != nil || len(res1.rows) != 1 || string(res1.rows[0][0]) != "1" {
+		t.Fatalf("waiter q1 got (%v, %v), want 1", res1.rows, res1.err)
+	}
+
+	// Release holder's lock only after confirming waiter received q1's reply.
+	if _, err := holder.nc.Write(encodeSimpleQueryMsg("SELECT pg_advisory_unlock(2)")); err != nil {
+		t.Fatalf("holder unlock write: %v", err)
+	}
+	if res := readOneSimpleReply(t, holder); res.err != nil {
+		t.Fatalf("holder unlock failed: %v", res.err)
+	}
+
+	res2 := readOneSimpleReply(t, waiter)
+	if res2.err != nil {
+		t.Fatalf("waiter q2 advisory lock failed: %v", res2.err)
+	}
+}
+
 func BenchmarkW26_LookupSessionParam(b *testing.B) {
 	c := &connHandler{
 		session: map[string]string{

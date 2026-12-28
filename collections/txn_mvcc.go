@@ -6571,6 +6571,7 @@ func (tx *Transaction) LockKey(ctx context.Context, collectionName string, id []
 				if skipLocked {
 					return false, nil
 				}
+				NotifyBeforeLockWait(ctx)
 				select {
 				case <-waitCh:
 					continue
@@ -6612,6 +6613,7 @@ func (tx *Transaction) LockKey(ctx context.Context, collectionName string, id []
 		}
 
 		waitTbl = tbl
+		NotifyBeforeLockWait(ctx)
 		select {
 		case <-waitCh:
 			// Preserve FIFO queue position across wakeup so releasing/incoming
@@ -6740,6 +6742,7 @@ func (tx *Transaction) LockKeyForReadCommittedRefresh(
 				if skipLocked {
 					return false, nil, false, false, nil
 				}
+				NotifyBeforeLockWait(ctx)
 				select {
 				case <-waitCh:
 					continue
@@ -6847,6 +6850,7 @@ func (tx *Transaction) LockKeyForReadCommittedRefresh(
 		}
 
 		waitTbl = tbl
+		NotifyBeforeLockWait(ctx)
 		select {
 		case <-waitCh:
 			// Preserve FIFO queue position across wakeup.

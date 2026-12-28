@@ -128,11 +128,12 @@ func bucketNativeBuildWorkerEntries(capEntries uint64) int {
 	if capEntries > nativeBuildMaxBatchEntries {
 		capEntries = nativeBuildMaxBatchEntries
 	}
-	prevPow2 := uint64(1) << (bits.Len64(capEntries) - 1)
-	if prevPow2 <= nativeBuildBatchEntries {
-		return 0
+	// Keep exact capacities below the strong large-entry pool threshold so
+	// smaller builds do not incur extra applies without enabling pool reuse.
+	if capEntries < uint64(batch.StrongLargeEntryBatchMinCap) {
+		return int(capEntries)
 	}
-	return int(prevPow2)
+	return int(uint64(1) << (bits.Len64(capEntries) - 1))
 }
 
 func nativeWorkerDeltasCharge(workers, entries int) (uint64, bool) {

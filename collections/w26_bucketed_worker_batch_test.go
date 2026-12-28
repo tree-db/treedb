@@ -17,15 +17,15 @@ func TestW26_BucketNativeBuildWorkerEntries(t *testing.T) {
 		{1, 0},
 		{nativeBuildBatchEntries - 1, 0},
 		{nativeBuildBatchEntries, 0},
-		{nativeBuildBatchEntries + 1, 0},
-		{400, 0},
-		{511, 0},
+		{nativeBuildBatchEntries + 1, nativeBuildBatchEntries + 1},
+		{400, 400},
+		{511, 511},
 		{512, 512},
-		{600, 512},
-		{640, 512},
-		{1023, 512},
+		{600, 600},
+		{640, 640},
+		{1023, 1023},
 		{1024, 1024},
-		{4095, 2048},
+		{4095, 4095},
 		{4096, 4096},
 		{4097, 4096},
 		{5123, 4096},
@@ -50,11 +50,17 @@ func TestW26_BucketNativeBuildWorkerEntries(t *testing.T) {
 			if uint64(got) > limit {
 				t.Fatalf("bucket %d > limit %d", got, limit)
 			}
-			if got&(got-1) != 0 {
-				t.Fatalf("bucket %d is not a power of 2", got)
-			}
-			if uint64(got)*2 <= limit {
-				t.Fatalf("bucket %d is not maximal prevPow2 for limit %d", got, limit)
+			if limit < uint64(batch.StrongLargeEntryBatchMinCap) {
+				if uint64(got) != limit {
+					t.Fatalf("below pool min: got %d, want exact %d", got, limit)
+				}
+			} else {
+				if got&(got-1) != 0 {
+					t.Fatalf("bucket %d is not a power of 2", got)
+				}
+				if uint64(got)*2 <= limit {
+					t.Fatalf("bucket %d is not maximal prevPow2 for limit %d", got, limit)
+				}
 			}
 		}
 	}

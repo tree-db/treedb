@@ -33,7 +33,6 @@ func TestNativeTypedBuildSharesWorkerPeak(t *testing.T) {
 		t.Fatal(err)
 	}
 	const rows = 640
-	const wantEntries = 512
 	ids, docs := make([][]byte, rows), make([][]byte, rows)
 	for i := range ids {
 		ids[i] = []byte(fmt.Sprintf("key-%04d", i))
@@ -56,7 +55,7 @@ func TestNativeTypedBuildSharesWorkerPeak(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	charge, ok := nativeWorkerDeltasCharge(workers, wantEntries)
+	charge, ok := nativeWorkerDeltasCharge(workers, rows)
 	if !ok || inventory.workspace < charge {
 		t.Fatalf("workspace=%d scratch=%d", inventory.workspace, charge)
 	}
@@ -103,7 +102,7 @@ func TestNativeTypedBuildSharesWorkerPeak(t *testing.T) {
 		}
 		done.Complete()
 	}()
-	if build.workerDeltaEntries != wantEntries || len(build.workerDeltas) != workers {
+	if build.workerDeltaEntries != rows || len(build.workerDeltas) != workers {
 		t.Fatalf("entries=%d workers=%d extra charge=%d", build.workerDeltaEntries, len(build.workerDeltas), build.workerDeltasCharge)
 	}
 	if err := writer.Resize(8 << 10); err != nil {

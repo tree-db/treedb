@@ -96,9 +96,14 @@ func rebindDurablePrimarySnapshotLayoutV5(ctx context.Context, dir, sideRoot str
 	}()
 	backup1, err := createSnapshotRollbackBackup(dir, ".primary-rebind-original-*", paths[1], privateStage, false)
 	if err != nil {
-		_ = backup0.restore()
+		var cleanupErr error
+		if backup0.moved {
+			cleanupErr = backup0.restore()
+		} else {
+			cleanupErr = backup0.discard()
+		}
 		backup0 = nil
-		return err
+		return errors.Join(err, cleanupErr)
 	}
 	defer func() {
 		if backup1 != nil {

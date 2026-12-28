@@ -286,19 +286,17 @@ func removeStageDirContentsThenDirState(stageDir string, expectedInfo os.FileInf
 		return stageCleanupResult{}, statErr
 	}
 	if !movedInfo.IsDir() || !os.SameFile(movedInfo, openedInfo) || (expectedInfo != nil && !os.SameFile(movedInfo, expectedInfo)) {
-		if _, dstErr := os.Lstat(stageDir); errors.Is(dstErr, os.ErrNotExist) {
-			_ = os.Rename(movedPath, stageDir)
-		}
-		_ = os.Remove(reapDir)
+		// Leave the unrelated moved entry untouched inside quarantine; never
+		// plain-rename back over a possible replacement at stageDir.
 		return stageCleanupResult{}, fmt.Errorf("objstore: stage directory %q changed before final removal", stageDir)
 	}
 	if err := os.Remove(movedPath); err != nil {
-		if _, dstErr := os.Lstat(stageDir); errors.Is(dstErr, os.ErrNotExist) {
-			if mvErr := os.Rename(movedPath, stageDir); mvErr == nil {
-				_ = os.Remove(reapDir)
-				return stageCleanupResult{}, err
-			}
+		if errors.Is(err, os.ErrNotExist) {
+			_ = os.Remove(reapDir)
+			return stageCleanupResult{}, nil
 		}
+		// Never plain-rename back over a possible replacement at stageDir;
+		// retain the quarantine location so retryable cleanup() finishes it.
 		return stageCleanupResult{reapDir: reapDir, reapEntry: reapEntry}, err
 	}
 	_ = os.Remove(reapDir)

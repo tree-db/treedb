@@ -8,6 +8,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -121,4 +122,124 @@ func TestRebindDurableRootSnapshotPrivateStage_NoHardlinkFallback(t *testing.T) 
 			}
 		})
 	}
+}
+
+func TestRebindDurablePrimarySnapshot_SecondBackupFailureCleanup(t *testing.T) {
+	newPrimarySource := func(t *testing.T) string {
+		t.Helper()
+		source := filepath.Join(t.TempDir(), "source")
+		d, err := Open(Options{
+			Dir:                   source,
+			IndexPrimaryDirectory: true,
+			ValueLog:              ValueLogOptions{PointerThreshold: 64},
+		})
+		if err != nil {
+			t.Fatalf("Open(source): %v", err)
+		}
+		want := bytes.Repeat([]byte("backup1-fail-"), 16)
+		pointers := appendPointersInNewSegment(t, source, 0, 1, 10000, 1, func(int) []byte { return want })
+		if err := d.RefreshValueLogSet(); err != nil {
+			_ = d.Close()
+			t.Fatalf("RefreshValueLogSet: %v", err)
+		}
+		b := d.NewBatch().(*Batch)
+		if err := b.SetPointer([]byte("k1"), pointers[0]); err != nil {
+			_ = b.Close()
+			_ = d.Close()
+			t.Fatalf("SetPointer: %v", err)
+		}
+		if err := b.WriteSync(); err != nil {
+			_ = b.Close()
+			_ = d.Close()
+			t.Fatalf("WriteSync: %v", err)
+		}
+		if err := b.Close(); err != nil {
+			_ = d.Close()
+			t.Fatalf("batch.Close: %v", err)
+		}
+		if err := d.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+		return source
+	}
+
+	assertNoLeakedBackup := func(t *testing.T, dir string) {
+		t.Helper()
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, e := range entries {
+			if strings.HasPrefix(e.Name(), ".primary-rebind-index-original-") {
+				t.Fatalf("leaked backup file %q in %q", e.Name(), dir)
+			}
+		}
+	}
+
+	// (a) Hard-link backup0: when backup1 fails, backup0 is discarded (not renamed) and no backup leaks.
+	t.Run("hardlink_backup0_discarded", func(t *testing.T) {
+		src := newPrimarySource(t)
+		dst := filepath.Join(t.TempDir(), "dst")
+		copySnapshotDirForRebindTest(t, src, dst)
+		origIdxInfo, err := os.Stat(filepath.Join(dst, indexFileName))
+		if err != nil {
+			t.Fatal(err)
+		}
+		secondErr := errors.New("second link boom")
+		origLink := snapshotRebindLinkFunc
+		calls := 0
+		snapshotRebindLinkFunc = func(oldname, newname string) error {
+			calls++
+			// Call 1 = format.json (optional), or index.db; fail backup1 (index.db.primary).
+			if filepath.Base(oldname) == primaryIndexFileName {
+				return secondErr
+			}
+			return origLink(oldname, newname)
+		}
+		t.Cleanup(func() { snapshotRebindLinkFunc = origLink })
+
+		if err := RebindDurableRootSnapshotV1(dst); !errors.Is(err, secondErr) {
+			t.Fatalf("expected secondErr, got %v (calls=%d)", err, calls)
+		}
+		afterIdxInfo, err := os.Stat(filepath.Join(dst, indexFileName))
+		if err != nil {
+			t.Fatalf("index.db missing after rollback: %v", err)
+		}
+		if !os.SameFile(origIdxInfo, afterIdxInfo) {
+			t.Fatal("expected original index.db inode preserved")
+		}
+		assertNoLeakedBackup(t, dst)
+	})
+
+	// (b) Moved-original backup0: when backup1 fails, backup0 is restored to index.db.
+	t.Run("moved_backup0_restored", func(t *testing.T) {
+		src := newPrimarySource(t)
+		dst := filepath.Join(t.TempDir(), "dst")
+		copySnapshotDirForRebindTest(t, src, dst)
+		origIdxInfo, err := os.Stat(filepath.Join(dst, indexFileName))
+		if err != nil {
+			t.Fatal(err)
+		}
+		secondErr := errors.New("second backup fatal boom")
+		origLink := snapshotRebindLinkFunc
+		snapshotRebindLinkFunc = func(oldname, newname string) error {
+			if filepath.Base(oldname) == primaryIndexFileName {
+				return secondErr
+			}
+			return errors.ErrUnsupported
+		}
+		t.Cleanup(func() { snapshotRebindLinkFunc = origLink })
+
+		if err := RebindDurableRootSnapshotPrivateStageV1(context.Background(), dst); !errors.Is(err, secondErr) {
+			t.Fatalf("expected secondErr, got %v", err)
+		}
+		afterIdxInfo, err := os.Stat(filepath.Join(dst, indexFileName))
+		if err != nil {
+			t.Fatalf("index.db missing after moved backup0 restore: %v", err)
+		}
+		if !os.SameFile(origIdxInfo, afterIdxInfo) {
+			t.Fatal("expected moved original index.db inode restored")
+		}
+		assertNoLeakedBackup(t, dst)
+	})
 }

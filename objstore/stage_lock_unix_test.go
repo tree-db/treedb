@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -505,20 +506,36 @@ func TestSweepStaleSnapshotStageDirs_EmptyShellAndRemoveFailureRetry(t *testing.
 	if gotMarker, readErr := os.ReadFile(stageOwnerLockPath(retryDir)); readErr != nil || string(gotMarker) != wantMarker {
 		t.Fatalf("expected sibling lock preserved after remove failure, got (%q, %v)", gotMarker, readErr)
 	}
-	if _, statErr := os.Lstat(filepath.Join(retryDir, stageNonceFileName)); statErr != nil {
-		t.Fatalf("expected nonce file restored after final remove failure, lstat err=%v", statErr)
+	rootEntries, readErr := os.ReadDir(stagingRoot)
+	if readErr != nil {
+		t.Fatal(readErr)
+	}
+	var reapDirFound string
+	for _, entry := range rootEntries {
+		if strings.HasPrefix(entry.Name(), stageReapDirPrefix) && !strings.HasSuffix(entry.Name(), stageReapOwnerSuffix) {
+			reapDirFound = filepath.Join(stagingRoot, entry.Name())
+			break
+		}
+	}
+	if reapDirFound == "" {
+		t.Fatal("expected quarantined .treedb-reap-* directory retained after final remove failure")
+	}
+	if _, statErr := os.Lstat(stageReapOwnerPath(reapDirFound)); statErr != nil {
+		t.Fatalf("expected .owner record preserved alongside quarantine dir, lstat err=%v", statErr)
+	}
+	if _, statErr := os.Lstat(filepath.Join(reapDirFound, "stage", stageNonceFileName)); statErr != nil {
+		t.Fatalf("expected nonce file restored inside quarantined stage dir after final remove failure, lstat err=%v", statErr)
 	}
 
 	removeStageDirAtFunc = origRemove
 	removed, err = SweepStaleSnapshotStageDirs(stagingRoot)
 	if err != nil || removed != 1 {
-		t.Fatalf("expected retry sweep to reclaim retryDir (1, nil), got (%d, %v)", removed, err)
+		t.Fatalf("expected retry sweep to reclaim quarantined retryDir (1, nil), got (%d, %v)", removed, err)
 	}
-	if _, statErr := os.Stat(retryDir); !os.IsNotExist(statErr) {
-		t.Fatalf("expected retryDir removed on retry sweep, stat err=%v", statErr)
-	}
-	if _, statErr := os.Stat(stageOwnerLockPath(retryDir)); !os.IsNotExist(statErr) {
-		t.Fatalf("expected retryDir lock removed on retry sweep, stat err=%v", statErr)
+	for _, gone := range []string{retryDir, reapDirFound, stageReapOwnerPath(reapDirFound), stageOwnerLockPath(retryDir)} {
+		if _, statErr := os.Stat(gone); !os.IsNotExist(statErr) {
+			t.Fatalf("expected %q removed on retry sweep, stat err=%v", gone, statErr)
+		}
 	}
 
 	// (b) Non-empty directory with matching dev:ino and missing nonce MUST be preserved.
@@ -798,13 +815,30 @@ func TestStageSnapshot_QuarantineDetectsSwapBeforeFinalRemoval(t *testing.T) {
 	if rmErr == nil || removed {
 		t.Fatalf("expected swap failure (false, non-nil), got (%t, %v)", removed, rmErr)
 	}
-	got, readErr := os.ReadFile(unrelatedKeep)
-	if readErr != nil {
-		// Unrelated dir was restored back to stageDir path when base was absent.
-		got, readErr = os.ReadFile(filepath.Join(stageDir, "keep.txt"))
+	// The unrelated entry must be preserved (either in quarantine or at original path)
+	// and never deleted; the replacement must NOT be overwritten.
+	found := false
+	if got, readErr := os.ReadFile(unrelatedKeep); readErr == nil && string(got) == "precious" {
+		found = true
 	}
-	if readErr != nil || string(got) != "precious" {
-		t.Fatalf("unrelated directory disturbed during swap race: got=(%q, %v)", got, readErr)
+	if !found {
+		if got, readErr := os.ReadFile(filepath.Join(stageDir, "keep.txt")); readErr == nil && string(got) == "precious" {
+			found = true
+		}
+	}
+	if !found {
+		entries, _ := os.ReadDir(base)
+		for _, e := range entries {
+			if strings.HasPrefix(e.Name(), stageReapDirPrefix) && !strings.HasSuffix(e.Name(), stageReapOwnerSuffix) {
+				if got, readErr := os.ReadFile(filepath.Join(base, e.Name(), "stage", "keep.txt")); readErr == nil && string(got) == "precious" {
+					found = true
+					break
+				}
+			}
+		}
+	}
+	if !found {
+		t.Fatal("unrelated directory disturbed or lost during swap race")
 	}
 }
 
@@ -1105,16 +1139,81 @@ func TestStageSnapshot_CleanupRetriesQuarantinedStageWhenOriginalOccupied(t *tes
 		}
 	}
 
-	// Verify SweepStaleSnapshotStageDirs reclaims a stray empty .treedb-reap-* wrapper.
-	emptyReap := filepath.Join(stagingRoot, ".treedb-reap-stray-empty")
-	if err := os.MkdirAll(emptyReap, 0o700); err != nil {
+	// Unmarked empty .treedb-reap-* wrapper MUST be preserved by sweeper.
+	unmarkedReap := filepath.Join(stagingRoot, ".treedb-reap-unmarked-empty")
+	if err := os.MkdirAll(unmarkedReap, 0o700); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := SweepStaleSnapshotStageDirs(stagingRoot); err != nil {
 		t.Fatalf("SweepStaleSnapshotStageDirs: %v", err)
 	}
-	if _, statErr := os.Stat(emptyReap); !os.IsNotExist(statErr) {
-		t.Fatalf("expected empty quarantine dir %q swept, stat err=%v", emptyReap, statErr)
+	if _, statErr := os.Stat(unmarkedReap); statErr != nil {
+		t.Fatalf("expected unmarked empty quarantine dir %q preserved, stat err=%v", unmarkedReap, statErr)
+	}
+
+	// Simulate SIGKILL after recording .owner and unlinking .treedb-stage-nonce
+	// inside a quarantined empty stage dir while a replacement occupies the
+	// original stage path: sweeper must reclaim stage + wrapper + .owner + .lock
+	// while leaving the replacement untouched.
+	killedBase := "treedb-snap-killed-in-reap"
+	killedOrigPath := filepath.Join(stagingRoot, killedBase)
+	killedReapDir := filepath.Join(stagingRoot, ".treedb-reap-killed-0")
+	killedStageDir := filepath.Join(killedReapDir, "stage")
+	if err := os.MkdirAll(killedStageDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	reapInfo, err := os.Lstat(killedReapDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stageInfo, err := os.Lstat(killedStageDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reapSys := reapInfo.Sys().(*syscall.Stat_t)
+	stageSys := stageInfo.Sys().(*syscall.Stat_t)
+	const killedNonce = "abcdef0123456789abcdef0123456789"
+	killedMarker, ok := formatStageOwnerMarker(stageInfo, killedNonce)
+	if !ok {
+		t.Fatal("formatStageOwnerMarker failed")
+	}
+	if err := os.WriteFile(stageOwnerLockPath(killedOrigPath), []byte(killedMarker), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	rec := stageReapOwnerRecord{
+		reapDev:   uint64(reapSys.Dev),
+		reapIno:   uint64(reapSys.Ino),
+		stageDev:  uint64(stageSys.Dev),
+		stageIno:  uint64(stageSys.Ino),
+		stageBase: killedBase,
+		nonce:     killedNonce,
+	}
+	if err := os.WriteFile(stageReapOwnerPath(killedReapDir), []byte(formatStageReapOwnerRecord(rec)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// Replacement dir now sits at killedOrigPath and must stay untouched.
+	if err := os.MkdirAll(killedOrigPath, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	killedReplKeep := filepath.Join(killedOrigPath, "repl.txt")
+	if err := os.WriteFile(killedReplKeep, []byte("keep-repl"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	swept, err := SweepStaleSnapshotStageDirs(stagingRoot)
+	if err != nil || swept != 1 {
+		t.Fatalf("expected sweeper to reclaim killed quarantined stage (1, nil), got (%d, %v)", swept, err)
+	}
+	for _, gone := range []string{killedReapDir, stageReapOwnerPath(killedReapDir), stageOwnerLockPath(killedOrigPath)} {
+		if _, statErr := os.Stat(gone); !os.IsNotExist(statErr) {
+			t.Fatalf("expected %q removed after quarantine sweep, stat err=%v", gone, statErr)
+		}
+	}
+	if got, readErr := os.ReadFile(killedReplKeep); readErr != nil || string(got) != "keep-repl" {
+		t.Fatalf("replacement dir at original path disturbed: got=(%q, %v)", got, readErr)
+	}
+	if _, statErr := os.Stat(unmarkedReap); statErr != nil {
+		t.Fatalf("expected unmarked empty quarantine dir still preserved, stat err=%v", statErr)
 	}
 }
 
@@ -1125,6 +1224,22 @@ func TestSweepStaleSnapshotStageDirs_SkipsEmptyReapWhenRootLockHeld(t *testing.T
 	}
 	emptyReap := filepath.Join(stagingRoot, ".treedb-reap-active")
 	if err := os.MkdirAll(emptyReap, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	reapInfo, err := os.Lstat(emptyReap)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reapSys := reapInfo.Sys().(*syscall.Stat_t)
+	rec := stageReapOwnerRecord{
+		reapDev:   uint64(reapSys.Dev),
+		reapIno:   uint64(reapSys.Ino),
+		stageDev:  1,
+		stageIno:  2,
+		stageBase: "treedb-snap-active-reap",
+		nonce:     "0123456789abcdef0123456789abcdef",
+	}
+	if err := os.WriteFile(stageReapOwnerPath(emptyReap), []byte(formatStageReapOwnerRecord(rec)), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	// Hold shared root lock (as StageSnapshotDir cleanup() does) so sweeper skips.
@@ -1146,6 +1261,9 @@ func TestSweepStaleSnapshotStageDirs_SkipsEmptyReapWhenRootLockHeld(t *testing.T
 	}
 	if _, statErr := os.Stat(emptyReap); !os.IsNotExist(statErr) {
 		t.Fatalf("expected %q removed after shared unlock, stat err=%v", emptyReap, statErr)
+	}
+	if _, statErr := os.Stat(stageReapOwnerPath(emptyReap)); !os.IsNotExist(statErr) {
+		t.Fatalf("expected owner file removed after shared unlock, stat err=%v", statErr)
 	}
 }
 

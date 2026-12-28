@@ -447,3 +447,167 @@ func TestColumnStoreBgPreempt_ConcurrentForegroundAndBackgroundTrigger(t *testin
 		t.Fatalf("total live rows = %d, want %d", totalRows, totalBatches*batchRows)
 	}
 }
+
+func TestColumnStoreBgPreempt_ForegroundPreemptsInFlightBgStorageMaintainTypedCompaction(t *testing.T) {
+	dir := t.TempDir()
+	d, mgr := tieredCompactOpenDB(t, dir, true)
+	defer func() {
+		_ = mgr.Close()
+		_ = d.Close()
+	}()
+
+	setupDefer := d.BeginBulkIngest()
+	col := tieredCompactCreateCollection(t, mgr, "bg_maintain_preempt", tieredCompactTypedStorageConfig(nil))
+
+	const batchRows = 50
+	numBatches := DefaultTypedStorageCompactPartThreshold + 2
+	for b := 0; b < numBatches; b++ {
+		ids, docs := tieredCompactMakeBatch(b*batchRows+1, batchRows)
+		if _, err := col.InsertBatch(ids, docs); err != nil {
+			setupDefer()
+			t.Fatalf("InsertBatch(%d): %v", b, err)
+		}
+	}
+	if _, err := col.FlushColumnarBuffer(); err != nil {
+		setupDefer()
+		t.Fatalf("FlushColumnarBuffer: %v", err)
+	}
+
+	autoEntered := make(chan struct{})
+	var hookCalls atomic.Int32
+	var autoErr atomic.Pointer[error]
+	coord := col.collectionSchemaCoordinator()
+	if coord == nil {
+		setupDefer()
+		t.Fatal("expected non-nil collectionSchemaCoordinator")
+	}
+
+	restoreHook := setColumnStoreCompactionAfterPrepareTestHook(func(_ ColumnPublishPreparedAssets) error {
+		if hookCalls.Add(1) != 1 {
+			return nil
+		}
+		coord.autoMaintainTypedCompactMu.Lock()
+		slot := coord.autoMaintainTypedCompactActive
+		coord.autoMaintainTypedCompactMu.Unlock()
+		if slot == nil || slot.ctx == nil {
+			err := errors.New("expected active autoMaintainTypedCompactSlot during autonomous maintenance")
+			autoErr.Store(&err)
+			close(autoEntered)
+			return err
+		}
+		close(autoEntered)
+		select {
+		case <-slot.ctx.Done():
+			err := slot.ctx.Err()
+			autoErr.Store(&err)
+			return err
+		case <-time.After(5 * time.Second):
+			err := errors.New("timed out waiting for foreground ColumnStoreCompact to preempt autonomous typed compaction")
+			autoErr.Store(&err)
+			return err
+		}
+	})
+	defer restoreHook()
+
+	// Run runCollectionStorageMaintenance in the background to simulate an
+	// active bgStorageMaintainWorker hook executing autonomous typed compaction.
+	setupDefer()
+	autoDone := make(chan error, 1)
+	go func() {
+		_, err := mgr.runCollectionStorageMaintenance(context.Background())
+		autoDone <- err
+	}()
+
+	select {
+	case <-autoEntered:
+	case err := <-autoDone:
+		t.Fatalf("runCollectionStorageMaintenance exited before entering compaction prepare hook: err=%v", err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for autonomous typed compaction to enter prepare hook")
+	}
+
+	fgCtx, fgCancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer fgCancel()
+	fgStats, err := col.ColumnStoreCompact(fgCtx, ColumnStoreCompactOptions{
+		MergeInsertOnlyParts: true,
+		GlobalSortMerge:      true,
+		TargetMergedPartRows: 1000,
+	})
+	if err != nil {
+		t.Fatalf("foreground ColumnStoreCompact: %v", err)
+	}
+	if !fgStats.Compacted || fgStats.RowsCompacted != numBatches*batchRows {
+		t.Fatalf("unexpected foreground compact stats: %+v", fgStats)
+	}
+
+	select {
+	case err := <-autoDone:
+		if err != nil {
+			t.Fatalf("runCollectionStorageMaintenance returned error after foreground preemption: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for preempted runCollectionStorageMaintenance to exit")
+	}
+
+	if gotErrPtr := autoErr.Load(); gotErrPtr == nil || !errors.Is(*gotErrPtr, context.Canceled) {
+		var got error
+		if gotErrPtr != nil {
+			got = *gotErrPtr
+		}
+		t.Fatalf("autonomous compaction hook err = %v, want context.Canceled", got)
+	}
+	if mgr.isAutoMaintainTypedBackedOff(autoMaintainTypedPhaseCompaction, col.Name()) {
+		t.Fatal("foreground preemption must not trigger autonomous typed-compaction backoff")
+	}
+	coord.autoMaintainTypedCompactMu.Lock()
+	gotPreempts := coord.autoMaintainTypedCompactPreempts
+	gotActive := coord.autoMaintainTypedCompactActive
+	coord.autoMaintainTypedCompactMu.Unlock()
+	if gotPreempts != 0 || gotActive != nil {
+		t.Fatalf("autoMaintainTypedCompact state after completion = (preempts=%d, active=%v), want (0, nil)", gotPreempts, gotActive)
+	}
+
+	parts, err := col.InspectTypedColumnPartMetadata(context.Background())
+	if err != nil {
+		t.Fatalf("InspectTypedColumnPartMetadata: %v", err)
+	}
+	totalRows := 0
+	for _, p := range parts {
+		totalRows += p.Rows
+	}
+	if totalRows != numBatches*batchRows {
+		t.Fatalf("total live rows = %d, want %d", totalRows, numBatches*batchRows)
+	}
+}
+
+func TestColumnStoreBgPreempt_AutoMaintainSkipsTypedCompactionWhileForegroundPreemptActive(t *testing.T) {
+	dir := t.TempDir()
+	d, mgr := tieredCompactOpenDB(t, dir, true)
+	defer func() {
+		_ = mgr.Close()
+		_ = d.Close()
+	}()
+	col := tieredCompactCreateCollection(t, mgr, "bg_maintain_preempt_skip", tieredCompactTypedStorageConfig(nil))
+
+	release1 := col.beginForegroundAutoMaintainTypedCompactPreempt()
+	release2 := col.beginForegroundAutoMaintainTypedCompactPreempt()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if slot, preempted := col.enterAutoMaintainTypedCompact(ctx, cancel); !preempted || slot != nil {
+		t.Fatalf("expected preemptedEarly=true while foreground preempt active, got slot=%v preempted=%v", slot, preempted)
+	}
+
+	release1()
+	release1() // idempotent
+	if slot, preempted := col.enterAutoMaintainTypedCompact(ctx, cancel); !preempted || slot != nil {
+		t.Fatalf("expected preemptedEarly=true while second foreground preempt still active, got slot=%v preempted=%v", slot, preempted)
+	}
+
+	release2()
+	slot, preempted := col.enterAutoMaintainTypedCompact(ctx, cancel)
+	if preempted || slot == nil {
+		t.Fatalf("expected enterAutoMaintainTypedCompact to succeed after all preempts released, got slot=%v preempted=%v", slot, preempted)
+	}
+	col.leaveAutoMaintainTypedCompact(slot)
+}

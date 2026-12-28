@@ -247,6 +247,18 @@ type collectionSchemaCoordinator struct {
 	storageBarrierRootOnce       sync.Once
 	storageBarrierRoot           string
 	storageBarrierRootErr        error
+
+	// Foreground ColumnStoreCompact preemption of autonomous bgStorageMaintain
+	// typed-storage compaction on this collection.
+	autoMaintainTypedCompactMu       sync.Mutex
+	autoMaintainTypedCompactPreempts int
+	autoMaintainTypedCompactActive   *autoMaintainTypedCompactSlot
+}
+
+type autoMaintainTypedCompactSlot struct {
+	ctx       context.Context
+	cancel    context.CancelFunc
+	preempted atomic.Bool
 }
 
 func (c *collectionSchemaCoordinator) canonicalStorageBarrierRoot(root string) (string, error) {

@@ -274,6 +274,8 @@ func (c *Collection) columnStoreCompactWithLockTimeoutAndPreempt(ctx context.Con
 			return stats, err
 		}
 		defer releasePreempt()
+		releaseAutoMaintainPreempt := c.beginForegroundAutoMaintainTypedCompactPreempt()
+		defer releaseAutoMaintainPreempt()
 	}
 	defer c.beginBackgroundIndexVacuumDeferral()()
 	if err := c.waitBackgroundStorageMaintenanceIdle(ctx); err != nil {

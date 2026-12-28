@@ -183,21 +183,18 @@ func TestW10_3_KeyVerUint64SlabNoPinAndConcurrentConflictRace(t *testing.T) {
 	for i := range cs.shards {
 		s := &cs.shards[i]
 		s.mu.Lock()
-		for k, slot := range s.keyVer {
-			if k.collection != "slab_w10_3" {
-				continue
-			}
+		for docID, slot := range s.keyVerByCol["slab_w10_3"] {
 			if s.keyVers[slot] == 0 {
 				s.mu.Unlock()
 				_ = observer.Abort()
-				t.Fatalf("zero ver recorded for %q", k.docID)
+				t.Fatalf("zero ver recorded for %q", docID)
 			}
 			seen++
-			ptr := uintptr(unsafe.Pointer(unsafe.StringData(k.docID)))
+			ptr := uintptr(unsafe.Pointer(unsafe.StringData(docID)))
 			if ptr >= slabStart && ptr < slabEnd {
 				s.mu.Unlock()
 				_ = observer.Abort()
-				t.Fatalf("keyVer key %q points inside InsertBatch idSlab [%#x,%#x): ptr=%#x", k.docID, slabStart, slabEnd, ptr)
+				t.Fatalf("keyVer key %q points inside InsertBatch idSlab [%#x,%#x): ptr=%#x", docID, slabStart, slabEnd, ptr)
 			}
 		}
 		s.mu.Unlock()
@@ -214,9 +211,9 @@ func TestW10_3_KeyVerUint64SlabNoPinAndConcurrentConflictRace(t *testing.T) {
 	for i := range cs.shards {
 		s := &cs.shards[i]
 		s.mu.Lock()
-		if len(s.keyVer) != 0 || s.keySlab != nil || s.keySlabOff != 0 {
+		if s.entryCount != 0 || len(s.keyVerByCol) != 0 || s.hotMap != nil || s.hotCol != "" || s.keySlab != nil || s.keySlabOff != 0 {
 			s.mu.Unlock()
-			t.Fatalf("shard %d not clean after idle reset: len=%d slabNil=%v off=%d", i, len(s.keyVer), s.keySlab == nil, s.keySlabOff)
+			t.Fatalf("shard %d not clean after idle reset: entryCount=%d cols=%d hotNil=%v hotCol=%q slabNil=%v off=%d", i, s.entryCount, len(s.keyVerByCol), s.hotMap == nil, s.hotCol, s.keySlab == nil, s.keySlabOff)
 		}
 		s.mu.Unlock()
 	}

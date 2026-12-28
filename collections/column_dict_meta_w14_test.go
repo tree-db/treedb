@@ -585,6 +585,55 @@ func TestProjectedDictMeta_PartAndZeroCopyScans_AllModes(t *testing.T) {
 					if err != nil || !zcPreRes.used || preVisited != 3 || outVisited != 3 {
 						t.Fatalf("ZeroCopyGranulesWithPreFilter (mode=%s): err=%v used=%v pre=%d out=%d", mode.name, err, zcPreRes.used, preVisited, outVisited)
 					}
+
+					// Verify ordering between partDictFilter and verifyPayloadData:
+					// 1) partDictFilter rejecting the part skips verifyPayloadData and output callback.
+					// 2) partDictFilter accepting the part runs verifyPayloadData before borrowing/emitting output.
+					for _, accept := range []bool{false, true} {
+						verifyCalls := 0
+						dictCalls := 0
+						ordOut := 0
+						verifyErr := fmt.Errorf("injected payload checksum error")
+						ordRes, ordErr := typedColumnAdapterScanZeroCopyGranulesWithPreFilter(
+							&parsedPre,
+							payloadOpts,
+							preNames, preFields, nil, nil,
+							payloadNames, payloadFields, nil, nil,
+							names,
+							[]int{0, 1, -1},
+							[]int{-1, -1, 0},
+							nil,
+							parsedPre.rowCount,
+							nil,
+							ProjectedColumnBatch{Rows: parsedPre.rowCount, Granules: parsedPre.granuleCount},
+							&zcPreBatch, &zcOutBatch, &payloadCols,
+							cache, pk, true,
+							&preScratch, &payloadScratch,
+							nil, 0,
+							func(_ int, _ *ProjectedColumnBatch) (bool, error) { return true, nil },
+							func(_ int, _, _ uint64, _ int, _ func(string) (ProjectedColumnSlice, bool)) bool {
+								dictCalls++
+								return accept
+							},
+							func() error {
+								verifyCalls++
+								return verifyErr
+							},
+							func(_ int, _ *ProjectedColumnBatch) error {
+								ordOut++
+								return nil
+							},
+						)
+						if !ordRes.used || dictCalls != 1 || ordOut != 0 {
+							t.Fatalf("ordering(accept=%v mode=%s): used=%v dictCalls=%d out=%d err=%v", accept, mode.name, ordRes.used, dictCalls, ordOut, ordErr)
+						}
+						if !accept && (ordErr != nil || verifyCalls != 0 || ordRes.anyMatched) {
+							t.Fatalf("ordering(reject mode=%s): expected clean prune before verifyPayloadData, got err=%v verifyCalls=%d anyMatched=%v", mode.name, ordErr, verifyCalls, ordRes.anyMatched)
+						}
+						if accept && (ordErr != verifyErr || verifyCalls != 1) {
+							t.Fatalf("ordering(accept mode=%s): expected verifyPayloadData error before output, got err=%v verifyCalls=%d", mode.name, ordErr, verifyCalls)
+						}
+					}
 				}
 			}
 		}

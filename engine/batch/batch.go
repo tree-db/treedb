@@ -158,6 +158,39 @@ func popStrongLargeEntryBatch() *Batch {
 	return b
 }
 
+func popStrongLargeEntryBatchMinCap(minCap int) *Batch {
+	strongLargeEntryBatchMu.Lock()
+	if strongLargeEntryBatchCount == 0 {
+		strongLargeEntryBatchMu.Unlock()
+		return nil
+	}
+	bestIdx := -1
+	bestCap := 0
+	for i := 0; i < strongLargeEntryBatchCount; i++ {
+		c := cap(strongLargeEntryBatches[i].entries)
+		if c < minCap {
+			continue
+		}
+		if bestIdx < 0 || c < bestCap {
+			bestIdx = i
+			bestCap = c
+		}
+	}
+	if bestIdx < 0 {
+		strongLargeEntryBatchMu.Unlock()
+		return nil
+	}
+	b := strongLargeEntryBatches[bestIdx]
+	last := strongLargeEntryBatchCount - 1
+	strongLargeEntryBatches[bestIdx] = strongLargeEntryBatches[last]
+	strongLargeEntryBatches[last] = nil
+	strongLargeEntryBatchCount = last
+	strongLargeEntryBatchEntries -= cap(b.entries)
+	strongLargeEntryBatchBytes -= batchStrongRetainedBytes(b)
+	strongLargeEntryBatchMu.Unlock()
+	return b
+}
+
 func pushStrongLargeEntryBatch(b *Batch) bool {
 	if b == nil {
 		return false
@@ -228,6 +261,30 @@ func NewBoundedRetainingLargeEntries(reader ValueReader, threshold, entries int)
 		sorted:          true,
 		compacted:       true,
 	}
+}
+
+// AcquireBoundedRetainingLargeEntries returns a Batch with at least entries
+// capacity. When entries is within [strongLargeEntryBatchMinCap,
+// maxLargeEntryBatchPoolCap], it pops the smallest-fit pooled batch from the
+// GC-surviving strongLargeEntryBatches freelist; otherwise (or on cold miss)
+// it delegates to NewBoundedRetainingLargeEntries.
+func AcquireBoundedRetainingLargeEntries(reader ValueReader, threshold, entries int) *Batch {
+	if entries >= strongLargeEntryBatchMinCap && entries <= maxLargeEntryBatchPoolCap {
+		if b := popStrongLargeEntryBatchMinCap(entries); b != nil {
+			if threshold < 0 {
+				threshold = page.DefaultInlineThreshold
+			}
+			b.reader = reader
+			b.inlineThreshold = threshold
+			b.thresholdForKey = nil
+			b.poolKind = batchPoolKindLargeEntries
+			b.maxPoolEntries = maxLargeEntryBatchPoolCap
+			b.closed = false
+			b.resetLocked()
+			return b
+		}
+	}
+	return NewBoundedRetainingLargeEntries(reader, threshold, entries)
 }
 
 // Acquire returns a reusable Batch from the pool.

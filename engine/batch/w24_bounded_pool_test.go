@@ -114,49 +114,61 @@ func TestW24_AcquireBoundedRetainingLargeEntriesSmallestFitPreservesSmaller(t *t
 		t.Fatalf("strongLargeEntryBatchCount=%d want 3", gotCount)
 	}
 
-	// Request 6000: smallest-fit among {4096, 16384, 8192} must be 8192.
-	got8k := AcquireBoundedRetainingLargeEntries(nil, page.DefaultInlineThreshold, 6000)
-	if got8k != b8k || cap(got8k.entries) != 8192 {
-		t.Fatalf("request 6000 got %p (cap=%d), want b8k %p (cap=8192)", got8k, cap(got8k.entries), b8k)
+	// Request 6000: must NOT over-borrow 8192 or 16384 (preserves exact budget
+	// accounting and leaves {4096, 16384, 8192} intact in the freelist).
+	got6k := AcquireBoundedRetainingLargeEntries(nil, page.DefaultInlineThreshold, 6000)
+	if got6k == b4k || got6k == b8k || got6k == b16k {
+		t.Fatalf("request 6000 unexpectedly borrowed mismatched pooled batch %p (cap=%d)", got6k, cap(got6k.entries))
+	}
+	if cap(got6k.entries) != 6000 {
+		t.Fatalf("request 6000 cap=%d want 6000", cap(got6k.entries))
 	}
 
-	// Request 20000: larger than remaining {4096, 16384}; must allocate fresh
+	// Seed an 8192-cap batch that carries retained arenaChunks; bounded
+	// acquisition for 8192 must skip it and select the arena-free b8k instead.
+	arenaBatch := NewBoundedRetainingLargeEntries(nil, page.DefaultInlineThreshold, 8192)
+	if err := arenaBatch.Set([]byte("k"), []byte("v")); err != nil {
+		t.Fatalf("Set(arenaBatch): %v", err)
+	}
+	if err := arenaBatch.Close(); err != nil {
+		t.Fatalf("Close(arenaBatch): %v", err)
+	}
+
+	got8k := AcquireBoundedRetainingLargeEntries(nil, page.DefaultInlineThreshold, 8192)
+	if got8k != b8k || cap(got8k.entries) != 8192 || cap(got8k.arenaChunks) != 0 {
+		t.Fatalf("request 8192 got %p (cap=%d arenaCap=%d), want arena-free b8k %p", got8k, cap(got8k.entries), cap(got8k.arenaChunks), b8k)
+	}
+
+	// Request 20000: larger than remaining pooled batches; must allocate fresh
 	// exact-cap batch without discarding or evicting smaller pooled batches.
 	got20k := AcquireBoundedRetainingLargeEntries(nil, page.DefaultInlineThreshold, 20000)
-	if got20k == b4k || got20k == b16k {
-		t.Fatalf("request 20000 unexpectedly returned undersized pooled batch %p", got20k)
+	if got20k == b4k || got20k == b16k || got20k == arenaBatch {
+		t.Fatalf("request 20000 unexpectedly returned mismatched pooled batch %p", got20k)
 	}
 	if cap(got20k.entries) != 20000 {
 		t.Fatalf("request 20000 cap=%d want 20000", cap(got20k.entries))
 	}
 
-	strongLargeEntryBatchMu.Lock()
-	gotCount = strongLargeEntryBatchCount
-	strongLargeEntryBatchMu.Unlock()
-	if gotCount != 2 {
-		t.Fatalf("strongLargeEntryBatchCount after cold miss=%d want 2", gotCount)
-	}
-
-	// Remaining batches {4096, 16384} must still be intact and selectable.
+	// Remaining arena-free batches {4096, 16384} must still be exact-selectable.
 	got4k := AcquireBoundedRetainingLargeEntries(nil, page.DefaultInlineThreshold, 4096)
 	if got4k != b4k || cap(got4k.entries) != 4096 {
 		t.Fatalf("request 4096 got %p (cap=%d), want b4k %p (cap=4096)", got4k, cap(got4k.entries), b4k)
 	}
 
-	got16k := AcquireBoundedRetainingLargeEntries(nil, page.DefaultInlineThreshold, 10000)
+	got16k := AcquireBoundedRetainingLargeEntries(nil, page.DefaultInlineThreshold, 16384)
 	if got16k != b16k || cap(got16k.entries) != 16384 {
-		t.Fatalf("request 10000 got %p (cap=%d), want b16k %p (cap=16384)", got16k, cap(got16k.entries), b16k)
+		t.Fatalf("request 16384 got %p (cap=%d), want b16k %p (cap=16384)", got16k, cap(got16k.entries), b16k)
 	}
 
+	// Only arenaBatch remains in the freelist.
 	strongLargeEntryBatchMu.Lock()
 	gotCount = strongLargeEntryBatchCount
-	gotEntries := strongLargeEntryBatchEntries
-	gotBytes := strongLargeEntryBatchBytes
 	strongLargeEntryBatchMu.Unlock()
-	if gotCount != 0 || gotEntries != 0 || gotBytes != 0 {
-		t.Fatalf("expected empty freelist accounting, got count=%d entries=%d bytes=%d", gotCount, gotEntries, gotBytes)
+	if gotCount != 1 {
+		t.Fatalf("expected only arenaBatch remaining in freelist, got count=%d", gotCount)
 	}
 
+	_ = got6k.Close()
 	_ = got8k.Close()
 	_ = got20k.Close()
 	_ = got4k.Close()

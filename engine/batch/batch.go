@@ -158,31 +158,27 @@ func popStrongLargeEntryBatch() *Batch {
 	return b
 }
 
-func popStrongLargeEntryBatchMinCap(minCap int) *Batch {
+func popStrongLargeEntryBatchExactNoArena(entries int) *Batch {
 	strongLargeEntryBatchMu.Lock()
 	if strongLargeEntryBatchCount == 0 {
 		strongLargeEntryBatchMu.Unlock()
 		return nil
 	}
-	bestIdx := -1
-	bestCap := 0
-	for i := 0; i < strongLargeEntryBatchCount; i++ {
-		c := cap(strongLargeEntryBatches[i].entries)
-		if c < minCap {
-			continue
-		}
-		if bestIdx < 0 || c < bestCap {
-			bestIdx = i
-			bestCap = c
+	matchIdx := -1
+	for i := strongLargeEntryBatchCount - 1; i >= 0; i-- {
+		cand := strongLargeEntryBatches[i]
+		if cap(cand.entries) == entries && len(cand.arenaChunks) == 0 && cap(cand.arenaChunks) == 0 {
+			matchIdx = i
+			break
 		}
 	}
-	if bestIdx < 0 {
+	if matchIdx < 0 {
 		strongLargeEntryBatchMu.Unlock()
 		return nil
 	}
-	b := strongLargeEntryBatches[bestIdx]
+	b := strongLargeEntryBatches[matchIdx]
 	last := strongLargeEntryBatchCount - 1
-	strongLargeEntryBatches[bestIdx] = strongLargeEntryBatches[last]
+	strongLargeEntryBatches[matchIdx] = strongLargeEntryBatches[last]
 	strongLargeEntryBatches[last] = nil
 	strongLargeEntryBatchCount = last
 	strongLargeEntryBatchEntries -= cap(b.entries)
@@ -263,14 +259,15 @@ func NewBoundedRetainingLargeEntries(reader ValueReader, threshold, entries int)
 	}
 }
 
-// AcquireBoundedRetainingLargeEntries returns a Batch with at least entries
-// capacity. When entries is within [strongLargeEntryBatchMinCap,
-// maxLargeEntryBatchPoolCap], it pops the smallest-fit pooled batch from the
-// GC-surviving strongLargeEntryBatches freelist; otherwise (or on cold miss)
-// it delegates to NewBoundedRetainingLargeEntries.
+// AcquireBoundedRetainingLargeEntries returns a Batch with exact entries
+// capacity and zero retained arena storage, preserving strict COW/maintenance
+// budget accounting. When entries is within [strongLargeEntryBatchMinCap,
+// maxLargeEntryBatchPoolCap], it pops an exact-capacity, arena-free pooled
+// batch from the GC-surviving strongLargeEntryBatches freelist; otherwise (or
+// on cold miss) it delegates to NewBoundedRetainingLargeEntries.
 func AcquireBoundedRetainingLargeEntries(reader ValueReader, threshold, entries int) *Batch {
 	if entries >= strongLargeEntryBatchMinCap && entries <= maxLargeEntryBatchPoolCap {
-		if b := popStrongLargeEntryBatchMinCap(entries); b != nil {
+		if b := popStrongLargeEntryBatchExactNoArena(entries); b != nil {
 			if threshold < 0 {
 				threshold = page.DefaultInlineThreshold
 			}

@@ -784,6 +784,18 @@ func TestVerifyExistingObjectSHA256_EdgeCases(t *testing.T) {
 		if _, err := verifyExistingObjectSHA256(ctx, w, "k", int64(len(data)), sha, ObjectMeta{}, false); err != nil {
 			t.Fatalf("verifyExistingObjectSHA256(key-rewrite wrapper): %v", err)
 		}
+		// Empty object stored only at the rewritten key must verify via overridden GetWithETag.
+		emptySHA := sha256HexBytes(nil)
+		if _, err := w.PutIfAbsent(ctx, "empty", nil, "application/octet-stream"); err != nil {
+			t.Fatalf("PutIfAbsent empty: %v", err)
+		}
+		gotETag, err := verifyExistingObjectSHA256(ctx, w, "empty", 0, emptySHA, ObjectMeta{}, false)
+		if err != nil {
+			t.Fatalf("verifyExistingObjectSHA256(empty key-rewrite wrapper): %v", err)
+		}
+		if gotETag == "" {
+			t.Fatal("expected ETag from overridden GetWithETag on empty object")
+		}
 	})
 
 	// (g) Multi-chunk untagged read fails closed; single-chunk untagged returns "".
@@ -869,6 +881,9 @@ func (w keyRewriteFailoverWrapper) Stat(ctx context.Context, key string) (Object
 }
 func (w keyRewriteFailoverWrapper) Get(ctx context.Context, key string) ([]byte, error) {
 	return w.FailoverBackend.Get(ctx, w.prefix+key)
+}
+func (w keyRewriteFailoverWrapper) GetWithETag(ctx context.Context, key string) ([]byte, string, error) {
+	return w.FailoverBackend.GetWithETag(ctx, w.prefix+key)
 }
 func (w keyRewriteFailoverWrapper) GetRangeVerified(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (RangeResponse, error) {
 	return w.FailoverBackend.GetRangeVerified(ctx, w.prefix+key, offset, length, expectedSize, expectedETag)

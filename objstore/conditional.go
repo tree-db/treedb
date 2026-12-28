@@ -39,25 +39,41 @@ var ErrConditionalRequestConflict = fmt.Errorf("%w: conditional request conflict
 
 type precomputedSHA256ContextKey struct{}
 
-func withPrecomputedSHA256(ctx context.Context, sha string) context.Context {
+type precomputedSHA256Hint struct {
+	reader *os.File
+	offset int64
+	size   int64
+	sha256 string
+}
+
+func withPrecomputedSHA256(ctx context.Context, r *os.File, offset, size int64, sha string) context.Context {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	if !isValidSHA256Hex(sha) {
+	if r == nil || size <= 0 || offset < 0 || !isValidSHA256Hex(sha) {
 		return ctx
 	}
-	return context.WithValue(ctx, precomputedSHA256ContextKey{}, strings.ToLower(sha))
+	return context.WithValue(ctx, precomputedSHA256ContextKey{}, precomputedSHA256Hint{
+		reader: r,
+		offset: offset,
+		size:   size,
+		sha256: strings.ToLower(sha),
+	})
 }
 
-func precomputedSHA256FromContext(ctx context.Context) string {
+func precomputedSHA256FromContext(ctx context.Context, r io.Reader, offset, size int64) string {
 	if ctx == nil {
 		return ""
 	}
-	sha, _ := ctx.Value(precomputedSHA256ContextKey{}).(string)
-	if !isValidSHA256Hex(sha) {
+	f, ok := r.(*os.File)
+	if !ok || f == nil {
 		return ""
 	}
-	return sha
+	hint, ok := ctx.Value(precomputedSHA256ContextKey{}).(precomputedSHA256Hint)
+	if !ok || hint.reader != f || hint.offset != offset || hint.size != size || !isValidSHA256Hex(hint.sha256) {
+		return ""
+	}
+	return hint.sha256
 }
 
 // ConditionalBackend is an optional Backend extension providing atomic
@@ -360,12 +376,6 @@ func (b *HTTPBackend) putReader(ctx context.Context, key string, r io.Reader, si
 		req.Header.Set(condHeader, condValue)
 	}
 	presetHash := strings.TrimSpace(req.Header.Get("X-Amz-Content-Sha256"))
-	if presetHash == "" && size > 0 {
-		if ctxSHA := precomputedSHA256FromContext(ctx); ctxSHA != "" {
-			presetHash = ctxSHA
-			req.Header.Set("X-Amz-Content-Sha256", ctxSHA)
-		}
-	}
 
 	var (
 		advanceSeeker io.Seeker
@@ -388,7 +398,14 @@ func (b *HTTPBackend) putReader(ctx context.Context, key string, r io.Reader, si
 		if ra, okRA := r.(io.ReaderAt); okRA {
 			if s, okSeek := r.(io.Seeker); okSeek {
 				if baseOff, seekErr := s.Seek(0, io.SeekCurrent); seekErr == nil {
-					if presetHash == "" {
+					effectiveHash := presetHash
+					if effectiveHash == "" && size > 0 {
+						if ctxSHA := precomputedSHA256FromContext(ctx, r, baseOff, size); ctxSHA != "" {
+							effectiveHash = ctxSHA
+							req.Header.Set("X-Amz-Content-Sha256", ctxSHA)
+						}
+					}
+					if effectiveHash == "" {
 						if size <= maxStreamingSeekHashBytes {
 							h := sha256.New()
 							n, copyErr := io.Copy(h, io.NewSectionReader(ra, baseOff, size))

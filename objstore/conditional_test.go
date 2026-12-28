@@ -2796,3 +2796,170 @@ func TestStageIncrementalSnapshot_HTTPSegmentVerifyAcceptsHTTP200NoETag(t *testi
 		t.Fatalf("RemoteSegments=%+v, want ETag=%q from GET", manifest.RemoteSegments, getETag)
 	}
 }
+
+type transformingCondStreamWrapper struct {
+	*objstore.HTTPBackend
+	transformed []byte
+}
+
+func (w *transformingCondStreamWrapper) PutReaderIfAbsent(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	// Substitute a completely different seekable reader while forwarding ctx
+	// unchanged; HTTPBackend must NOT reuse the original file's SHA-256 hint.
+	return w.HTTPBackend.PutReaderIfAbsent(ctx, key, bytes.NewReader(w.transformed), int64(len(w.transformed)), contentType)
+}
+
+func TestStageIncrementalSnapshot_PrecomputedSHA256IgnoredOnReaderSubstitution(t *testing.T) {
+	orig := bytes.Repeat([]byte("O"), 4096)
+	transformed := bytes.Repeat([]byte("T"), 4096)
+	wantTransformedSHA := testSHA256(transformed)
+
+	localDir := t.TempDir()
+	segDir := filepath.Join(localDir, "leaf_vlog")
+	if err := os.MkdirAll(segDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(localDir, "index.db"), []byte("idx"), 0o644); err != nil {
+		t.Fatalf("WriteFile index: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(segDir, "value-l255-000001.log"), orig, 0o644); err != nil {
+		t.Fatalf("WriteFile seg: %v", err)
+	}
+
+	var (
+		mu         sync.Mutex
+		gotSegSHA  string
+		bodySegSHA string
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodHead:
+			w.WriteHeader(http.StatusNotFound)
+		case http.MethodPut:
+			b, err := io.ReadAll(r.Body)
+			if err != nil {
+				w.WriteHeader(http.StatusInternalServerError)
+				return
+			}
+			sha := testSHA256(b)
+			if strings.Contains(r.URL.Path, "value-l255-000001.log") {
+				mu.Lock()
+				gotSegSHA = strings.TrimSpace(r.Header.Get("X-Amz-Content-Sha256"))
+				bodySegSHA = sha
+				mu.Unlock()
+			}
+			w.Header().Set("ETag", `"`+sha+`"`)
+			w.WriteHeader(http.StatusOK)
+		default:
+			w.WriteHeader(http.StatusMethodNotAllowed)
+		}
+	}))
+	defer srv.Close()
+
+	hb := objstore.NewHTTPBackend(srv.URL, srv.Client(), nil)
+	wrapped := &transformingCondStreamWrapper{
+		HTTPBackend: hb,
+		transformed: transformed,
+	}
+	if _, err := objstore.StageIncrementalSnapshot(context.Background(), nil, localDir, wrapped, "pfx", nil, objstore.PublishOptions{
+		SnapshotID:  "snap-hint-bound",
+		Concurrency: 1,
+	}); err != nil {
+		t.Fatalf("StageIncrementalSnapshot: %v", err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if !strings.EqualFold(gotSegSHA, wantTransformedSHA) || !strings.EqualFold(bodySegSHA, wantTransformedSHA) {
+		t.Fatalf("header SHA=%q body SHA=%q, want transformed SHA=%q", gotSegSHA, bodySegSHA, wantTransformedSHA)
+	}
+}
+
+type wrappedHTTPBackend struct {
+	*objstore.HTTPBackend
+}
+
+func TestStageIncrementalSnapshot_WrappedHTTP200RangeFallback(t *testing.T) {
+	// Item 2 / #5074529100: a wrapped *HTTPBackend (not matching direct
+	// *HTTPBackend type assertion) returning HTTP 200 to Range must fall back
+	// to a full read and succeed.
+	segData := bytes.Repeat([]byte("W"), (1<<20)+128)
+	segSHA := testSHA256(segData)
+	localDir := t.TempDir()
+	segDir := filepath.Join(localDir, "leaf_vlog")
+	if err := os.MkdirAll(segDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	idxData := []byte("idx-wrapped-http-200")
+	if err := os.WriteFile(filepath.Join(localDir, "index.db"), idxData, 0o644); err != nil {
+		t.Fatalf("WriteFile index: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(segDir, "value-l255-000001.log"), segData, 0o644); err != nil {
+		t.Fatalf("WriteFile seg: %v", err)
+	}
+
+	var (
+		mu      sync.Mutex
+		objects = map[string][]byte{
+			"pfx/objects/" + segSHA[:2] + "/" + segSHA + "/value-l255-000001.log": segData,
+		}
+		segETag = `"` + segSHA + `"`
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		key := strings.TrimPrefix(r.URL.Path, "/")
+		mu.Lock()
+		defer mu.Unlock()
+		switch r.Method {
+		case http.MethodHead:
+			b, ok := objects[key]
+			if !ok {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			w.Header().Set("Content-Length", fmt.Sprintf("%d", len(b)))
+			w.Header().Set("ETag", `"`+testSHA256(b)+`"`)
+			w.WriteHeader(http.StatusOK)
+		case http.MethodPut:
+			b, err := io.ReadAll(r.Body)
+			if err != nil {
+				w.WriteHeader(http.StatusInternalServerError)
+				return
+			}
+			objects[key] = b
+			w.Header().Set("ETag", `"`+testSHA256(b)+`"`)
+			w.WriteHeader(http.StatusOK)
+		case http.MethodGet:
+			// Ignore Range header and always return HTTP 200.
+			b, ok := objects[key]
+			if !ok {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			w.Header().Set("Content-Length", fmt.Sprintf("%d", len(b)))
+			w.Header().Set("ETag", `"`+testSHA256(b)+`"`)
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(b)
+		default:
+			w.WriteHeader(http.StatusMethodNotAllowed)
+		}
+	}))
+	defer srv.Close()
+
+	wrapped := &wrappedHTTPBackend{HTTPBackend: objstore.NewHTTPBackend(srv.URL, srv.Client(), nil)}
+	inv := &objstore.SnapshotInventory{
+		SchemaVersion: objstore.SnapshotManifestSchemaVersion,
+		Files: []objstore.SnapshotFile{
+			{Path: "index.db", Bytes: int64(len(idxData)), SHA256: testSHA256(idxData)},
+			{Path: "leaf_vlog/value-l255-000001.log", Bytes: int64(len(segData)), SHA256: segSHA},
+		},
+	}
+	manifest, err := objstore.StageIncrementalSnapshot(context.Background(), nil, localDir, wrapped, "pfx", nil, objstore.PublishOptions{
+		SnapshotID:  "snap-wrapped-http-200",
+		Inventory:   inv,
+		Concurrency: 1,
+	})
+	if err != nil {
+		t.Fatalf("StageIncrementalSnapshot: %v", err)
+	}
+	if len(manifest.RemoteSegments) != 1 || manifest.RemoteSegments[0].ETag != segETag {
+		t.Fatalf("RemoteSegments=%+v, want ETag=%q", manifest.RemoteSegments, segETag)
+	}
+}

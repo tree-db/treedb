@@ -174,6 +174,29 @@ func unwrapPrimaryForVerify(b Backend) (Backend, bool, error) {
 	return nil, false, errors.New("objstore: failover wrapper nesting limit exceeded")
 }
 
+func verifyExistingFullRead(ctx context.Context, b Backend, fullKey string, expectedSize int64, expectedSHA string) (string, error) {
+	if gwe, ok := b.(GetWithETagBackend); ok {
+		existing, readETag, gweErr := gwe.GetWithETag(ctx, fullKey)
+		if gweErr == nil {
+			if int64(len(existing)) != expectedSize || !strings.EqualFold(sha256HexBytes(existing), expectedSHA) {
+				return "", fmt.Errorf("objstore: immutable object %q already exists with different content: %w", fullKey, ErrPreconditionFailed)
+			}
+			return readETag, nil
+		}
+		if !errors.Is(gweErr, errors.ErrUnsupported) {
+			return "", gweErr
+		}
+	}
+	existing, getErr := b.Get(ctx, fullKey)
+	if getErr != nil {
+		return "", getErr
+	}
+	if int64(len(existing)) != expectedSize || !strings.EqualFold(sha256HexBytes(existing), expectedSHA) {
+		return "", fmt.Errorf("objstore: immutable object %q already exists with different content: %w", fullKey, ErrPreconditionFailed)
+	}
+	return "", nil
+}
+
 // verifyExistingObjectSHA256 verifies that the existing object at fullKey has
 // exact byte length expectedSize and SHA-256 digest expectedSHA, using Stat
 // first to reject known size mismatches before downloading bytes (treating
@@ -185,7 +208,8 @@ func unwrapPrimaryForVerify(b Backend) (Backend, bool, error) {
 //     without requiring HTTP 206 Range support) and binds the GET response ETag.
 //   - On other VerifiedRangeBackend implementations for expectedSize > 0, uses
 //     bounded 1 MiB GetRangeVerified chunks (requiring a consistent non-empty
-//     ETag across every chunk for multi-chunk reads).
+//     ETag across every chunk for multi-chunk reads). If Range is ignored with
+//     HTTP 200 (e.g. a wrapped *HTTPBackend), falls back to a full read.
 //   - On plain backends without VerifiedRangeBackend (or for expectedSize == 0),
 //     performs a single complete read via GetWithETag (falling back to Get on
 //     errors.ErrUnsupported or when absent) and returns only the read's ETag.
@@ -223,26 +247,7 @@ func verifyExistingObjectSHA256(ctx context.Context, b Backend, fullKey string, 
 
 	vr, hasVR := b.(VerifiedRangeBackend)
 	if expectedSize == 0 || !hasVR {
-		if gwe, ok := b.(GetWithETagBackend); ok {
-			existing, readETag, gweErr := gwe.GetWithETag(ctx, fullKey)
-			if gweErr == nil {
-				if int64(len(existing)) != expectedSize || !strings.EqualFold(sha256HexBytes(existing), expectedSHA) {
-					return "", fmt.Errorf("objstore: immutable object %q already exists with different content: %w", fullKey, ErrPreconditionFailed)
-				}
-				return readETag, nil
-			}
-			if !errors.Is(gweErr, errors.ErrUnsupported) {
-				return "", gweErr
-			}
-		}
-		existing, getErr := b.Get(ctx, fullKey)
-		if getErr != nil {
-			return "", getErr
-		}
-		if int64(len(existing)) != expectedSize || !strings.EqualFold(sha256HexBytes(existing), expectedSHA) {
-			return "", fmt.Errorf("objstore: immutable object %q already exists with different content: %w", fullKey, ErrPreconditionFailed)
-		}
-		return "", nil
+		return verifyExistingFullRead(ctx, b, fullKey, expectedSize, expectedSHA)
 	}
 
 	multiChunk := expectedSize > verifyObjectChunkBytes
@@ -262,6 +267,9 @@ func verifyExistingObjectSHA256(ctx context.Context, b Backend, fullKey string, 
 		resp, vrErr := vr.GetRangeVerified(ctx, fullKey, off, chunkLen, expectedSize, verifiedETag)
 		if vrErr != nil {
 			if errors.Is(vrErr, ErrRemoteSnapshotStale) {
+				if strings.Contains(vrErr.Error(), "got 200") {
+					return verifyExistingFullRead(ctx, b, fullKey, expectedSize, expectedSHA)
+				}
 				return "", fmt.Errorf("objstore: immutable object %q changed during verification: %w", fullKey, ErrPreconditionFailed)
 			}
 			return "", vrErr
@@ -953,6 +961,10 @@ func verifyDBDirMatches(d *treedb.DB, localDir string) error {
 // new content-addressed segments/assets and snapshots/<snapID>/meta.tar.zst,
 // and returns the populated SnapshotManifest WITHOUT writing
 // snapshots/<snapID>/manifest.json or <prefix>/manifest.json.
+//
+// Pass *FailoverBackend directly for authoritative primary-only verification;
+// custom structs embedding *FailoverBackend cannot safely be unwrapped without
+// risking bypassing overridden key-routing methods.
 func StageIncrementalSnapshot(ctx context.Context, d *treedb.DB, localDir string, backend Backend, prefix string, prev *SnapshotManifest, opts PublishOptions) (*SnapshotManifest, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -1265,7 +1277,6 @@ func StageIncrementalSnapshot(ctx context.Context, d *treedb.DB, localDir string
 			base := path.Base(wf.relSlash)
 			objRelKey := fmt.Sprintf("objects/%s/%s/%s", sha[:2], sha, base)
 			fullKey := joinPrefixKey(prefix, objRelKey)
-			uploadCtx := withPrecomputedSHA256(workCtx, sha)
 
 			// Content-addressed + size deduplication: skip spooling and upload when already present.
 			var etag string
@@ -1288,6 +1299,7 @@ func StageIncrementalSnapshot(ctx context.Context, d *treedb.DB, localDir string
 				defer cleanup()
 				stableInfo = spoolInfo
 				stableRef = stableRef && spoolStable
+				uploadCtx := withPrecomputedSHA256(workCtx, f, 0, size, sha)
 
 				if hasAuthCond {
 					var (

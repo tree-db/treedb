@@ -122,11 +122,37 @@ func TestW27_2_CollectBlockersInlineAndOverflow(t *testing.T) {
 						t.Fatalf("expected inlineHolders[%d]=nil on overflow", i)
 					}
 				}
-				// Verify zero aliasing with returned slice.
+				// Verify zero aliasing with returned slice on copying helper.
 				orig := w.holderAt(0)
 				got[0] = nil
 				if w.holderAt(0) != orig {
 					t.Fatal("waiter overflow aliased caller slice")
+				}
+				// Verify takeTxnRowLockWaiter transfers overflow ownership directly
+				// with zero second slice allocation/copy.
+				var ovBuf [txnRowLockWaiterInlineCap]*Transaction
+				inlineLen, ov := e.collectBlockersSplitLocked(&ovBuf, waiterTx, RowLockModeUpdate, nil, false)
+				if inlineLen != 0 || len(ov) != n {
+					t.Fatalf("collectBlockersSplitLocked n=%d: inlineLen=%d ovLen=%d", n, inlineLen, len(ov))
+				}
+				ovPtr := unsafe.SliceData(ov)
+				wTaken := takeTxnRowLockWaiter(key, RowLockModeUpdate, ov)
+				if unsafe.SliceData(wTaken.holdersOverflow) != ovPtr {
+					t.Fatalf("takeTxnRowLockWaiter copied overflow slice instead of taking ownership for n=%d", n)
+				}
+				ovAllocs := testing.AllocsPerRun(200, func() {
+					var sbuf [txnRowLockWaiterInlineCap]*Transaction
+					il, o := e.collectBlockersSplitLocked(&sbuf, waiterTx, RowLockModeUpdate, nil, false)
+					if il != 0 {
+						t.Fatalf("expected overflow for n=%d", n)
+					}
+					lw := takeTxnRowLockWaiter(key, RowLockModeUpdate, o)
+					if lw.numHolders() != n {
+						t.Fatalf("unexpected numHolders=%d", lw.numHolders())
+					}
+				})
+				if ovAllocs != 1 {
+					t.Fatalf("expected exactly 1 overflow slice alloc for n=%d with takeTxnRowLockWaiter, got %.2f", n, ovAllocs)
 				}
 			}
 
@@ -311,6 +337,33 @@ func TestW27_2_NativeMutationCustodyInline2Cols(t *testing.T) {
 				}
 			}
 
+			// Adopt concrete domain/collection descriptors so FinishSemanticCleanup
+			// genuinely exercises releasing and clearing populated inline slots.
+			for i := 0; i < tc.domains; i++ {
+				d := &nativeDomainState{}
+				d.refs.Store(1)
+				w.adoptDomain(d)
+			}
+			for i := 0; i < tc.collections; i++ {
+				c := &nativeCollectionState{}
+				c.refs.Store(1)
+				w.adoptCollection(c)
+			}
+			if !tc.wantOvDom {
+				for i := 0; i < tc.domains; i++ {
+					if w.inlineDomains[i] == nil {
+						t.Fatalf("expected inlineDomains[%d] populated before Finish", i)
+					}
+				}
+			}
+			if !tc.wantOvCol {
+				for i := 0; i < tc.collections; i++ {
+					if w.inlineCollections[i] == nil {
+						t.Fatalf("expected inlineCollections[%d] populated before Finish", i)
+					}
+				}
+			}
+
 			// Verify FinishSemanticCleanup clears all inline slots and refunds exact budget.
 			rec := w.ReleaseNativeCustody()
 			comp, err := rec.Finish()
@@ -335,7 +388,7 @@ func TestW27_2_NativeMutationCustodyInline2Cols(t *testing.T) {
 		})
 	}
 
-	// Verify 0 overflow slice allocations for (1,2) vs +2 heap slice allocations for (3,3) (domain+collection).
+	// Verify 0 overflow slice allocations for (1,2) / (2,2) vs >=1 overflow slice allocation for (2,3).
 	measureCycleAllocs := func(domains, collections int) float64 {
 		// Warm pool.
 		w, err := newNativeMutationCustody(domains, collections, alloc)

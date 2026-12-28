@@ -138,23 +138,30 @@ func TestW27_1_SearchStringBytesParity(t *testing.T) {
 			{key: "ABCDEFGHI", value: "9"},
 			{key: "ABCDEFGHIJKLMNOP", value: "16"},
 		}},
-		// Node whose items all share a 16-byte prefix (exercises skip=16 and
-		// queries shorter than skip, matching prefix, < first, and > last).
+		// Node whose items all share a 16-byte prefix and meet
+		// minSearchPrefixSkipItems (exercises skip=16 and queries shorter than
+		// skip, matching prefix, < first, and > last).
 		{items: []mapPair[string, string]{
 			{key: "ABCDEFGHIJKLMNOP", value: "16"},
 			{key: "ABCDEFGHIJKLMNOP0", value: "17"},
 			{key: "ABCDEFGHIJKLMNOP1234", value: "20"},
 			{key: "ABCDEFGHIJKLMNOP12345678", value: "24"},
+			{key: "ABCDEFGHIJKLMNOP9", value: "17b"},
+			{key: "ABCDEFGHIJKLMNOPZ", value: "17c"},
 			{key: "ABCDEFGHIJKLMNOP\x80", value: "17h"},
 			{key: "ABCDEFGHIJKLMNOP\xff\x00", value: "18h"},
 		}},
-		// Node whose items all share an 8-byte prefix with exact 8-byte min.
+		// Node whose items all share an 8-byte prefix with exact 8-byte min
+		// and meet minSearchPrefixSkipItems (exercises skip=8).
 		{items: []mapPair[string, string]{
 			{key: "ABCDEFGH", value: "8"},
 			{key: "ABCDEFGH\x00", value: "9a"},
 			{key: "ABCDEFGH\x00\x01\x02\x03", value: "12"},
 			{key: "ABCDEFGH01234567", value: "16"},
 			{key: "ABCDEFGH01234568", value: "16b"},
+			{key: "ABCDEFGH9", value: "9b"},
+			{key: "ABCDEFGH\x80", value: "9h"},
+			{key: "ABCDEFGH\xff", value: "9f"},
 		}},
 	}
 	// Chunk allKeys into slices of up to 63 items (degree-32 full leaf).

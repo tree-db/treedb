@@ -580,14 +580,61 @@ func (b *nativePrimaryBatchCore) releaseCharge(chargeSlot *uint64) bool {
 	return false
 }
 
-var nativeDualPrimaryBatchLeasePool = sync.Pool{
-	New: func() any {
+const nativeDualPrimaryBatchLeaseFreelistMax = 64
+
+type nativeDualPrimaryBatchLeaseFreelist struct {
+	mu    sync.Mutex
+	items []*nativeDualPrimaryBatchLease
+}
+
+func (f *nativeDualPrimaryBatchLeaseFreelist) get() *nativeDualPrimaryBatchLease {
+	f.mu.Lock()
+	n := len(f.items)
+	if n == 0 {
+		f.mu.Unlock()
 		return new(nativeDualPrimaryBatchLease)
-	},
+	}
+	b := f.items[n-1]
+	f.items[n-1] = nil
+	f.items = f.items[:n-1]
+	f.mu.Unlock()
+	return b
+}
+
+func (f *nativeDualPrimaryBatchLeaseFreelist) put(b *nativeDualPrimaryBatchLease) bool {
+	if b == nil {
+		return false
+	}
+	f.mu.Lock()
+	if len(f.items) >= nativeDualPrimaryBatchLeaseFreelistMax {
+		f.mu.Unlock()
+		return false
+	}
+	f.items = append(f.items, b)
+	f.mu.Unlock()
+	return true
+}
+
+func (f *nativeDualPrimaryBatchLeaseFreelist) drain() {
+	f.mu.Lock()
+	clear(f.items)
+	f.items = f.items[:0]
+	f.mu.Unlock()
+}
+
+func (f *nativeDualPrimaryBatchLeaseFreelist) len() int {
+	f.mu.Lock()
+	n := len(f.items)
+	f.mu.Unlock()
+	return n
+}
+
+var nativeDualPrimaryBatchLeasePool = nativeDualPrimaryBatchLeaseFreelist{
+	items: make([]*nativeDualPrimaryBatchLease, 0, nativeDualPrimaryBatchLeaseFreelistMax),
 }
 
 func acquireNativeDualPrimaryBatchLease(totalCharge, mapReserve uint64) *nativeDualPrimaryBatchLease {
-	b := nativeDualPrimaryBatchLeasePool.Get().(*nativeDualPrimaryBatchLease)
+	b := nativeDualPrimaryBatchLeasePool.get()
 	b.refs = 1 // preparation frame; released and trimmed by defer dualBatch.finishPrepare()
 	b.liveBytes = totalCharge
 	b.admittedBytes = totalCharge
@@ -597,6 +644,9 @@ func acquireNativeDualPrimaryBatchLease(totalCharge, mapReserve uint64) *nativeD
 }
 
 func releaseNativeDualPrimaryBatchLease(b *nativeDualPrimaryBatchLease) {
+	if b == nil {
+		return
+	}
 	b.holder = nativeDualPrimaryVersionHolder{}
 	b.engineRefund = nativeEngineRefund{}
 	b.engineSlice = nativeDualPrimaryLeaseSlice{}
@@ -608,7 +658,7 @@ func releaseNativeDualPrimaryBatchLease(b *nativeDualPrimaryBatchLease) {
 	clear(b.colSlices[:])
 	clear(b.mapSlices[:])
 	b.mapSliceCount = 0
-	nativeDualPrimaryBatchLeasePool.Put(b)
+	nativeDualPrimaryBatchLeasePool.put(b)
 }
 
 func (b *nativeDualPrimaryBatchLease) finishPrepare() {

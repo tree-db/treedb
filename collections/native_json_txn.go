@@ -1662,8 +1662,12 @@ func (t *NativeJSONTxn) growDependencies(newCap int) {
 	if next != nil {
 		dst = next[:len(t.dependencies):newCap]
 	} else {
-		next = make([]txnhistory.Dependency, len(t.dependencies), newCap)
-		dst = next
+		allocCap := newCap
+		if t.pooled && newCap >= nativeJSONTxnDepsStrongMinCap && newCap <= nativeJSONTxnDepsPoolMaxCap {
+			allocCap = nativeStrongPoolAllocCap(newCap, nativeJSONTxnDepsStrongMinCap, nativeJSONTxnDepsPoolMaxCap)
+		}
+		next = make([]txnhistory.Dependency, len(t.dependencies), allocCap)
+		dst = next[:len(t.dependencies):newCap]
 	}
 	copy(dst, t.dependencies)
 	oldDeps := t.pooledDeps
@@ -3450,6 +3454,24 @@ func (t *NativeJSONTxn) clearAndPromoteTemplateScratchLocked() {
 	}
 }
 
+func nativeStrongPoolAllocCap(n, minCap, maxCap int) int {
+	if n < minCap || n > maxCap || n <= 1 {
+		return n
+	}
+	if n&(n-1) == 0 {
+		return n
+	}
+	shift := bits.Len(uint(n - 1))
+	if shift >= bits.UintSize-1 {
+		return maxCap
+	}
+	pow2 := 1 << shift
+	if pow2 > maxCap {
+		return maxCap
+	}
+	return pow2
+}
+
 func allocPooledBatchSlice[T any](pooled bool, buf *[]T, used *int, overflow *[][]T, strongPool *nativeBatchSliceStrongPool[T], n, maxCap int, zeroReused bool) []T {
 	if !pooled || n <= 0 {
 		return make([]T, n)
@@ -3462,7 +3484,11 @@ func allocPooledBatchSlice[T any](pooled bool, buf *[]T, used *int, overflow *[]
 				next = strongPool.get(n)
 			}
 			if next == nil {
-				next = make([]T, n)
+				allocCap := n
+				if strongPool != nil {
+					allocCap = nativeStrongPoolAllocCap(n, nativeJSONTxnBatchStrongMinCap, maxCap)
+				}
+				next = make([]T, n, allocCap)
 			} else {
 				next = next[:n]
 			}

@@ -154,23 +154,50 @@ func putIfAbsentWithConflictRetry(ctx context.Context, cond ConditionalBackend, 
 	return "", lastErr
 }
 
-func unwrapPrimaryForVerify(b Backend) (Backend, error) {
+func unwrapPrimaryForVerify(b Backend) (Backend, bool, error) {
 	cur := b
+	didUnwrap := false
 	for depth := 0; depth < 16; depth++ {
 		if cur == nil {
-			return nil, errors.New("objstore: backend is nil")
+			return nil, false, errors.New("objstore: backend is nil")
 		}
-		fb, ok := cur.(interface{ primaryBackend() Backend })
+		fb, ok := cur.(*FailoverBackend)
 		if !ok {
-			return cur, nil
+			return cur, didUnwrap, nil
 		}
-		next := fb.primaryBackend()
-		if next == nil {
-			return nil, errors.New("objstore: failover primary backend is nil")
+		if fb == nil || fb.primary == nil {
+			return nil, false, errors.New("objstore: failover primary backend is nil")
 		}
-		cur = next
+		cur = fb.primary
+		didUnwrap = true
 	}
-	return nil, errors.New("objstore: failover wrapper nesting limit exceeded")
+	return nil, false, errors.New("objstore: failover wrapper nesting limit exceeded")
+}
+
+// verifyExistingMetaArchiveSHA256 verifies an existing snapshots/<id>/meta.tar.zst
+// object without requiring HTTP 206 Range support: on *HTTPBackend it uses a
+// bounded streaming GET (accepting HTTP 200), while all other backends reuse
+// verifyExistingObjectSHA256. Concrete *FailoverBackend wrappers are unwrapped
+// so verification never reads from a fallback mirror.
+func verifyExistingMetaArchiveSHA256(ctx context.Context, b Backend, fullKey string, expectedSize int64, expectedSHA string, meta ObjectMeta, hasMeta bool) (string, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
+	}
+	primary, didUnwrap, err := unwrapPrimaryForVerify(b)
+	if err != nil {
+		return "", err
+	}
+	if didUnwrap {
+		hasMeta = false
+		meta = ObjectMeta{}
+		b = primary
+	}
+	if hb, ok := b.(*HTTPBackend); ok {
+		return hb.verifyObjectSHA256BoundedGet(ctx, fullKey, expectedSize, expectedSHA)
+	}
+	return verifyExistingObjectSHA256(ctx, b, fullKey, expectedSize, expectedSHA, meta, hasMeta)
 }
 
 // verifyExistingObjectSHA256 verifies that the existing object at fullKey has
@@ -189,11 +216,11 @@ func verifyExistingObjectSHA256(ctx context.Context, b Backend, fullKey string, 
 			return "", err
 		}
 	}
-	primary, err := unwrapPrimaryForVerify(b)
+	primary, didUnwrap, err := unwrapPrimaryForVerify(b)
 	if err != nil {
 		return "", err
 	}
-	if primary != b {
+	if didUnwrap {
 		// Never trust Stat metadata that may have come from a failover mirror.
 		hasMeta = false
 		meta = ObjectMeta{}
@@ -305,16 +332,14 @@ func verifyExistingObjectSHA256(ctx context.Context, b Backend, fullKey string, 
 	return verifiedETag, nil
 }
 
-// hashLocalFileStreaming copies absPath once into an immutable temporary file
-// while computing its SHA-256 digest in the same streaming pass (checking ctx
-// cancellation between chunks). Uploaders read strictly from the returned temp
-// file so concurrent in-place mutations of absPath (including same-length
-// overwrites) can never commit bytes that disagree with the content-addressed
-// key. Callers must invoke cleanup to close and remove the temp file.
-func hashLocalFileStreaming(ctx context.Context, absPath string, initialInfo fs.FileInfo) (f *os.File, cleanup func(), size int64, sha string, info fs.FileInfo, stableRef bool, err error) {
+// hashLocalFileOnly streams absPath directly into a SHA-256 hasher without
+// creating any temporary file (checking ctx cancellation between chunks). It
+// checks pre/post stat consistency against initialInfo, retrying once on
+// concurrent modification.
+func hashLocalFileOnly(ctx context.Context, absPath string, initialInfo fs.FileInfo) (size int64, sha string, info fs.FileInfo, stableRef bool, err error) {
 	if ctx != nil {
 		if err := ctx.Err(); err != nil {
-			return nil, nil, 0, "", nil, false, err
+			return 0, "", nil, false, err
 		}
 	}
 	info = initialInfo
@@ -322,31 +347,20 @@ func hashLocalFileStreaming(ctx context.Context, absPath string, initialInfo fs.
 		if readAttempt > 0 {
 			info, err = os.Stat(absPath)
 			if err != nil {
-				return nil, nil, 0, "", nil, false, err
+				return 0, "", nil, false, err
 			}
 		}
 		opened, openErr := os.Open(absPath)
 		if openErr != nil {
-			return nil, nil, 0, "", nil, false, openErr
+			return 0, "", nil, false, openErr
 		}
 		openInfo, openStatErr := opened.Stat()
-		tmp, tmpErr := os.CreateTemp("", "objstore-stage-*.tmp")
-		if tmpErr != nil {
-			_ = opened.Close()
-			return nil, nil, 0, "", nil, false, tmpErr
-		}
-		tmpPath := tmp.Name()
-		discardTmp := func() {
-			_ = tmp.Close()
-			_ = os.Remove(tmpPath)
-		}
 		h := sha256.New()
-		n, copyErr := io.Copy(io.MultiWriter(tmp, h), newCtxReader(ctx, opened))
+		n, copyErr := io.Copy(h, newCtxReader(ctx, opened))
 		fdPostInfo, fdStatErr := opened.Stat()
 		_ = opened.Close()
 		if copyErr != nil {
-			discardTmp()
-			return nil, nil, 0, "", nil, false, copyErr
+			return 0, "", nil, false, copyErr
 		}
 		postInfo, statPostErr := os.Stat(absPath)
 		isStable := openStatErr == nil &&
@@ -362,19 +376,87 @@ func hashLocalFileStreaming(ctx context.Context, absPath string, initialInfo fs.
 			os.SameFile(info, postInfo) &&
 			os.SameFile(info, fdPostInfo)
 		if isStable || readAttempt == 1 {
+			return n, hex.EncodeToString(h.Sum(nil)), info, isStable, nil
+		}
+	}
+	return 0, "", nil, false, errors.New("objstore: unreachable streaming hash retry")
+}
+
+// spoolImmutableCopy copies absPath once into an immutable temporary file
+// while recomputing its SHA-256 digest (checking ctx cancellation between
+// chunks). It verifies the spooled bytes match expectedSize and expectedSHA so
+// concurrent in-place mutations between the dedup hash pass and upload can
+// never commit mismatched bytes under the content-addressed key. Callers must
+// invoke cleanup to close and remove the temp file.
+func spoolImmutableCopy(ctx context.Context, absPath string, expectedSize int64, expectedSHA string, initialInfo fs.FileInfo) (f *os.File, cleanup func(), info fs.FileInfo, stableRef bool, err error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, nil, nil, false, err
+		}
+	}
+	info = initialInfo
+	for readAttempt := 0; readAttempt < 2; readAttempt++ {
+		if readAttempt > 0 {
+			info, err = os.Stat(absPath)
+			if err != nil {
+				return nil, nil, nil, false, err
+			}
+		}
+		opened, openErr := os.Open(absPath)
+		if openErr != nil {
+			return nil, nil, nil, false, openErr
+		}
+		openInfo, openStatErr := opened.Stat()
+		tmp, tmpErr := os.CreateTemp("", "objstore-stage-*.tmp")
+		if tmpErr != nil {
+			_ = opened.Close()
+			return nil, nil, nil, false, tmpErr
+		}
+		tmpPath := tmp.Name()
+		discardTmp := func() {
+			_ = tmp.Close()
+			_ = os.Remove(tmpPath)
+		}
+		h := sha256.New()
+		n, copyErr := io.Copy(io.MultiWriter(tmp, h), newCtxReader(ctx, opened))
+		fdPostInfo, fdStatErr := opened.Stat()
+		_ = opened.Close()
+		if copyErr != nil {
+			discardTmp()
+			return nil, nil, nil, false, copyErr
+		}
+		gotSHA := hex.EncodeToString(h.Sum(nil))
+		postInfo, statPostErr := os.Stat(absPath)
+		isStable := openStatErr == nil &&
+			statPostErr == nil &&
+			fdStatErr == nil &&
+			n == info.Size() &&
+			openInfo.Size() == info.Size() &&
+			fdPostInfo.Size() == info.Size() &&
+			postInfo.Size() == info.Size() &&
+			postInfo.ModTime().Equal(info.ModTime()) &&
+			fdPostInfo.ModTime().Equal(info.ModTime()) &&
+			os.SameFile(info, openInfo) &&
+			os.SameFile(info, postInfo) &&
+			os.SameFile(info, fdPostInfo)
+		if n != expectedSize || !strings.EqualFold(gotSHA, expectedSHA) {
+			discardTmp()
+			return nil, nil, nil, false, fmt.Errorf("objstore: local file %q changed before upload (size %d->%d, sha256 mismatch): %w", absPath, expectedSize, n, ErrPreconditionFailed)
+		}
+		if isStable || readAttempt == 1 {
 			if _, seekErr := tmp.Seek(0, io.SeekStart); seekErr != nil {
 				discardTmp()
-				return nil, nil, 0, "", nil, false, seekErr
+				return nil, nil, nil, false, seekErr
 			}
 			var once sync.Once
 			clean := func() {
 				once.Do(discardTmp)
 			}
-			return tmp, clean, n, hex.EncodeToString(h.Sum(nil)), info, isStable, nil
+			return tmp, clean, info, isStable, nil
 		}
 		discardTmp()
 	}
-	return nil, nil, 0, "", nil, false, errors.New("objstore: unreachable streaming hash retry")
+	return nil, nil, nil, false, errors.New("objstore: unreachable streaming spool retry")
 }
 
 // SnapshotManifest is the atomic manifest published for a quiesced TreeDB
@@ -944,11 +1026,6 @@ func StageIncrementalSnapshot(ctx context.Context, d *treedb.DB, localDir string
 	}
 	authCond, hasAuthCond := authBackend.(ConditionalBackend)
 	authCondStream, hasAuthCondStream := authBackend.(ConditionalStreamingPutBackend)
-	if hasAuthCondStream {
-		if capCheck, ok := authBackend.(interface{ supportsConditionalStreamingPut() bool }); ok && !capCheck.supportsConditionalStreamingPut() {
-			hasAuthCondStream = false
-		}
-	}
 	authStream, hasAuthStream := authBackend.(StreamingPutBackend)
 	useStream := (hasAuthCond && hasAuthCondStream) || (!hasAuthCond && hasAuthStream)
 	resolvedLocalDir, err := filepath.EvalSymlinks(filepath.Clean(localDir))
@@ -1215,11 +1292,10 @@ func StageIncrementalSnapshot(ctx context.Context, d *treedb.DB, localDir string
 		}
 
 		if useStream {
-			f, cleanup, size, sha, stableInfo, stableRef, openErr := hashLocalFileStreaming(workCtx, wf.absPath, info)
-			if openErr != nil {
-				return RemoteObjectRef{}, fmt.Errorf("objstore: read remote object %q: %w", wf.relSlash, openErr)
+			size, sha, stableInfo, stableRef, hashErr := hashLocalFileOnly(workCtx, wf.absPath, info)
+			if hashErr != nil {
+				return RemoteObjectRef{}, fmt.Errorf("objstore: read remote object %q: %w", wf.relSlash, hashErr)
 			}
-			defer cleanup()
 			if err := checkExpected(wf.relSlash, size, sha); err != nil {
 				return RemoteObjectRef{}, err
 			}
@@ -1228,7 +1304,7 @@ func StageIncrementalSnapshot(ctx context.Context, d *treedb.DB, localDir string
 			fullKey := joinPrefixKey(prefix, objRelKey)
 			uploadCtx := withPrecomputedSHA256(workCtx, sha)
 
-			// Content-addressed + size deduplication: skip upload when already present.
+			// Content-addressed + size deduplication: skip spooling and upload when already present.
 			var etag string
 			meta, statErr := authBackend.Stat(workCtx, fullKey)
 			if statErr == nil && expected != nil {
@@ -1241,65 +1317,75 @@ func StageIncrementalSnapshot(ctx context.Context, d *treedb.DB, localDir string
 				etag = meta.ETag
 			} else if statErr != nil && !errors.Is(statErr, ErrNotFound) {
 				return RemoteObjectRef{}, fmt.Errorf("objstore: stat %q: %w", fullKey, statErr)
-			} else if hasAuthCond {
-				var (
-					putETag string
-					putErr  error
-				)
-				for attempt := 0; attempt <= maxConditionalConflictRetries; attempt++ {
-					if attempt > 0 {
-						if err := sleepConditionalConflictBackoff(workCtx, attempt-1); err != nil {
-							return RemoteObjectRef{}, err
+			} else {
+				f, cleanup, spoolInfo, spoolStable, spoolErr := spoolImmutableCopy(workCtx, wf.absPath, size, sha, stableInfo)
+				if spoolErr != nil {
+					return RemoteObjectRef{}, fmt.Errorf("objstore: spool remote object %q: %w", wf.relSlash, spoolErr)
+				}
+				defer cleanup()
+				stableInfo = spoolInfo
+				stableRef = stableRef && spoolStable
+
+				if hasAuthCond {
+					var (
+						putETag string
+						putErr  error
+					)
+					for attempt := 0; attempt <= maxConditionalConflictRetries; attempt++ {
+						if attempt > 0 {
+							if err := sleepConditionalConflictBackoff(workCtx, attempt-1); err != nil {
+								return RemoteObjectRef{}, err
+							}
+							if _, seekErr := f.Seek(0, io.SeekStart); seekErr != nil {
+								return RemoteObjectRef{}, fmt.Errorf("objstore: rewind staged object %q: %w", fullKey, seekErr)
+							}
 						}
+						putETag, putErr = authCondStream.PutReaderIfAbsent(uploadCtx, fullKey, f, size, "application/octet-stream")
+						if putErr == nil || !errors.Is(putErr, ErrConditionalRequestConflict) {
+							break
+						}
+					}
+					if putErr == nil {
+						etag = putETag
+					} else if errors.Is(putErr, errors.ErrUnsupported) {
 						if _, seekErr := f.Seek(0, io.SeekStart); seekErr != nil {
 							return RemoteObjectRef{}, fmt.Errorf("objstore: rewind staged object %q: %w", fullKey, seekErr)
 						}
-					}
-					putETag, putErr = authCondStream.PutReaderIfAbsent(uploadCtx, fullKey, f, size, "application/octet-stream")
-					if putErr == nil || !errors.Is(putErr, ErrConditionalRequestConflict) {
-						break
-					}
-				}
-				if putErr == nil {
-					etag = putETag
-				} else if errors.Is(putErr, errors.ErrUnsupported) {
-					if _, seekErr := f.Seek(0, io.SeekStart); seekErr != nil {
-						return RemoteObjectRef{}, fmt.Errorf("objstore: rewind staged object %q: %w", fullKey, seekErr)
-					}
-					raw, readErr := io.ReadAll(newCtxReader(workCtx, f))
-					if readErr != nil {
-						return RemoteObjectRef{}, fmt.Errorf("objstore: read staged object %q: %w", fullKey, readErr)
-					}
-					fbETag, fbErr := putIfAbsentWithConflictRetry(workCtx, authCond, fullKey, raw, "application/octet-stream")
-					if fbErr == nil {
-						etag = fbETag
-					} else if errors.Is(fbErr, ErrPreconditionFailed) && !errors.Is(fbErr, ErrConditionalRequestConflict) {
+						raw, readErr := io.ReadAll(newCtxReader(workCtx, f))
+						if readErr != nil {
+							return RemoteObjectRef{}, fmt.Errorf("objstore: read staged object %q: %w", fullKey, readErr)
+						}
+						fbETag, fbErr := putIfAbsentWithConflictRetry(workCtx, authCond, fullKey, raw, "application/octet-stream")
+						if fbErr == nil {
+							etag = fbETag
+						} else if errors.Is(fbErr, ErrPreconditionFailed) && !errors.Is(fbErr, ErrConditionalRequestConflict) {
+							verifiedETag, verifyErr := verifyExistingObjectSHA256(workCtx, authBackend, fullKey, size, sha, ObjectMeta{}, false)
+							if verifyErr != nil {
+								return RemoteObjectRef{}, fmt.Errorf("objstore: verify existing object %q after conflict: %w", fullKey, verifyErr)
+							}
+							etag = verifiedETag
+						} else {
+							return RemoteObjectRef{}, fmt.Errorf("objstore: upload %q: %w", fullKey, fbErr)
+						}
+					} else if errors.Is(putErr, ErrPreconditionFailed) && !errors.Is(putErr, ErrConditionalRequestConflict) {
 						verifiedETag, verifyErr := verifyExistingObjectSHA256(workCtx, authBackend, fullKey, size, sha, ObjectMeta{}, false)
 						if verifyErr != nil {
 							return RemoteObjectRef{}, fmt.Errorf("objstore: verify existing object %q after conflict: %w", fullKey, verifyErr)
 						}
 						etag = verifiedETag
 					} else {
-						return RemoteObjectRef{}, fmt.Errorf("objstore: upload %q: %w", fullKey, fbErr)
+						return RemoteObjectRef{}, fmt.Errorf("objstore: upload %q: %w", fullKey, putErr)
 					}
-				} else if errors.Is(putErr, ErrPreconditionFailed) && !errors.Is(putErr, ErrConditionalRequestConflict) {
-					verifiedETag, verifyErr := verifyExistingObjectSHA256(workCtx, authBackend, fullKey, size, sha, ObjectMeta{}, false)
-					if verifyErr != nil {
-						return RemoteObjectRef{}, fmt.Errorf("objstore: verify existing object %q after conflict: %w", fullKey, verifyErr)
-					}
-					etag = verifiedETag
 				} else {
-					return RemoteObjectRef{}, fmt.Errorf("objstore: upload %q: %w", fullKey, putErr)
-				}
-			} else {
-				putETag, putErr := authStream.PutReader(uploadCtx, fullKey, f, size, "application/octet-stream")
-				if putErr != nil {
-					return RemoteObjectRef{}, fmt.Errorf("objstore: upload %q: %w", fullKey, putErr)
-				}
-				if putETag != "" {
-					etag = putETag
-				} else if postMeta, err := authBackend.Stat(workCtx, fullKey); err == nil {
-					etag = postMeta.ETag
+					putETag, putErr := authStream.PutReader(uploadCtx, fullKey, f, size, "application/octet-stream")
+					if putErr != nil {
+						return RemoteObjectRef{}, fmt.Errorf("objstore: upload %q: %w", fullKey, putErr)
+					}
+					if putETag != "" {
+						etag = putETag
+					} else if postMeta, err := authBackend.Stat(workCtx, fullKey); err == nil {
+						etag = postMeta.ETag
+					}
 				}
 			}
 
@@ -1561,14 +1647,14 @@ func StageIncrementalSnapshot(ctx context.Context, d *treedb.DB, localDir string
 			if !errors.Is(putErr, ErrPreconditionFailed) || errors.Is(putErr, ErrConditionalRequestConflict) {
 				return nil, fmt.Errorf("objstore: upload metadata archive %q: %w", metaFullKey, putErr)
 			}
-			if _, verifyErr := verifyExistingObjectSHA256(ctx, authBackend, metaFullKey, int64(len(metaBytes)), metaSHA, ObjectMeta{}, false); verifyErr != nil {
+			if _, verifyErr := verifyExistingMetaArchiveSHA256(ctx, authBackend, metaFullKey, int64(len(metaBytes)), metaSHA, ObjectMeta{}, false); verifyErr != nil {
 				return nil, fmt.Errorf("objstore: verify existing metadata archive %q after conflict: %w", metaFullKey, verifyErr)
 			}
 		}
 	} else {
 		meta, statErr := authBackend.Stat(ctx, metaFullKey)
 		if statErr == nil {
-			if _, verifyErr := verifyExistingObjectSHA256(ctx, authBackend, metaFullKey, int64(len(metaBytes)), metaSHA, meta, true); verifyErr != nil {
+			if _, verifyErr := verifyExistingMetaArchiveSHA256(ctx, authBackend, metaFullKey, int64(len(metaBytes)), metaSHA, meta, true); verifyErr != nil {
 				return nil, fmt.Errorf("objstore: verify existing metadata archive %q: %w", metaFullKey, verifyErr)
 			}
 		} else if !errors.Is(statErr, ErrNotFound) {

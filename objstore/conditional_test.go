@@ -2634,3 +2634,78 @@ func TestFSBackend_CtxCancellationDuringWriteAndStat(t *testing.T) {
 		return nil
 	})
 }
+
+func TestStageIncrementalSnapshot_MetaArchiveRetryAcceptsHTTP200(t *testing.T) {
+	// P2 (#1861): same-ID retry of StageIncrementalSnapshot against an HTTP
+	// endpoint that ignores Range and returns HTTP 200 on meta.tar.zst must
+	// still succeed via bounded streaming GET verification.
+	localDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(localDir, "index.db"), []byte("idx-meta-200"), 0o644); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+
+	var (
+		mu      sync.Mutex
+		objects = make(map[string][]byte)
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		key := strings.TrimPrefix(r.URL.Path, "/")
+		mu.Lock()
+		defer mu.Unlock()
+		switch r.Method {
+		case http.MethodHead:
+			b, ok := objects[key]
+			if !ok {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			w.Header().Set("Content-Length", fmt.Sprintf("%d", len(b)))
+			w.Header().Set("ETag", `"`+testSHA256(b)+`"`)
+			w.WriteHeader(http.StatusOK)
+		case http.MethodPut:
+			if r.Header.Get("If-None-Match") == "*" {
+				if _, exists := objects[key]; exists {
+					w.WriteHeader(http.StatusPreconditionFailed)
+					return
+				}
+			}
+			b, err := io.ReadAll(r.Body)
+			if err != nil {
+				w.WriteHeader(http.StatusInternalServerError)
+				return
+			}
+			objects[key] = b
+			w.Header().Set("ETag", `"`+testSHA256(b)+`"`)
+			w.WriteHeader(http.StatusOK)
+		case http.MethodGet:
+			// Intentionally ignore Range header and always return HTTP 200.
+			b, ok := objects[key]
+			if !ok {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			w.Header().Set("Content-Length", fmt.Sprintf("%d", len(b)))
+			w.Header().Set("ETag", `"`+testSHA256(b)+`"`)
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(b)
+		default:
+			w.WriteHeader(http.StatusMethodNotAllowed)
+		}
+	}))
+	defer srv.Close()
+
+	hb := objstore.NewHTTPBackend(srv.URL, srv.Client(), nil)
+	ctx := context.Background()
+	opts := objstore.PublishOptions{SnapshotID: "snap-meta-200", Concurrency: 1}
+	m1, err := objstore.StageIncrementalSnapshot(ctx, nil, localDir, hb, "pfx", nil, opts)
+	if err != nil {
+		t.Fatalf("first StageIncrementalSnapshot: %v", err)
+	}
+	m2, err := objstore.StageIncrementalSnapshot(ctx, nil, localDir, hb, "pfx", nil, opts)
+	if err != nil {
+		t.Fatalf("retry StageIncrementalSnapshot (HTTP 200 on meta GET): %v", err)
+	}
+	if m1.MetaSHA256 != m2.MetaSHA256 {
+		t.Fatalf("MetaSHA256 mismatch: %s != %s", m1.MetaSHA256, m2.MetaSHA256)
+	}
+}

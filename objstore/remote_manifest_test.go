@@ -81,8 +81,8 @@ func (b *mutateOnStatStreamBackend) PutReaderIfAbsent(ctx context.Context, key s
 
 func TestStageIncrementalSnapshot_SameLengthMutationMatchesKey(t *testing.T) {
 	// Item 1 (#1860): an in-place same-length overwrite of the local segment
-	// after hashLocalFileStreaming must NOT cause mismatched bytes to be
-	// uploaded under the original SHA-256 key.
+	// between hashLocalFileOnly and spoolImmutableCopy must fail cleanly
+	// instead of committing mismatched bytes under the original SHA-256 key.
 	orig := bytes.Repeat([]byte("A"), 4096)
 	mutated := bytes.Repeat([]byte("B"), 4096)
 	localDir := makeStageTestDir(t, map[string][]byte{"value-l255-000001.log": orig})
@@ -95,26 +95,100 @@ func TestStageIncrementalSnapshot_SameLengthMutationMatchesKey(t *testing.T) {
 		},
 	}
 
-	manifest, err := StageIncrementalSnapshot(context.Background(), nil, localDir, b, "pfx", nil, PublishOptions{
+	if _, err := StageIncrementalSnapshot(context.Background(), nil, localDir, b, "pfx", nil, PublishOptions{
 		SnapshotID:  "snap-immutable",
+		Concurrency: 1,
+	}); !errors.Is(err, ErrPreconditionFailed) {
+		t.Fatalf("StageIncrementalSnapshot err=%v, want ErrPreconditionFailed", err)
+	}
+	if _, err := b.Stat(context.Background(), joinPrefixKey("pfx", "objects/"+sha256HexBytes(orig)[:2]+"/"+sha256HexBytes(orig)+"/value-l255-000001.log")); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("mismatched object must not have been uploaded, Stat err=%v", err)
+	}
+}
+
+func TestStageIncrementalSnapshot_MutationAfterSpoolStillUploadsOriginal(t *testing.T) {
+	// Item 1 (#1860): once spoolImmutableCopy has captured the immutable temp
+	// file, mutating the source file in-place during PutReaderIfAbsent cannot
+	// affect the uploaded bytes.
+	orig := bytes.Repeat([]byte("C"), 4096)
+	mutated := bytes.Repeat([]byte("D"), 4096)
+	localDir := makeStageTestDir(t, map[string][]byte{"value-l255-000001.log": orig})
+	segPath := filepath.Join(localDir, "leaf_vlog", "value-l255-000001.log")
+
+	var once sync.Once
+	b := &mutateOnStatStreamBackend{
+		MemoryBackend: NewMemoryBackend(),
+	}
+	// Mutate inside PutReaderIfAbsent (after spooling).
+	inner := &mutateOnPutStreamBackend{
+		MemoryBackend: b.MemoryBackend,
+		onPut: func() {
+			once.Do(func() {
+				_ = os.WriteFile(segPath, mutated, 0o644)
+			})
+		},
+	}
+	manifest, err := StageIncrementalSnapshot(context.Background(), nil, localDir, inner, "pfx", nil, PublishOptions{
+		SnapshotID:  "snap-immutable-post-spool",
 		Concurrency: 1,
 	})
 	if err != nil {
 		t.Fatalf("StageIncrementalSnapshot: %v", err)
 	}
-	if len(manifest.RemoteSegments) != 1 {
-		t.Fatalf("RemoteSegments len=%d, want 1", len(manifest.RemoteSegments))
-	}
 	ref := manifest.RemoteSegments[0]
-	uploaded, err := b.Get(context.Background(), joinPrefixKey("pfx", ref.ObjectKey))
+	uploaded, err := inner.Get(context.Background(), joinPrefixKey("pfx", ref.ObjectKey))
 	if err != nil {
 		t.Fatalf("Get uploaded object: %v", err)
 	}
-	if gotSHA := sha256HexBytes(uploaded); gotSHA != ref.SHA256 {
-		t.Fatalf("uploaded bytes SHA=%s != manifest SHA=%s", gotSHA, ref.SHA256)
+	if !bytes.Equal(uploaded, orig) || sha256HexBytes(uploaded) != ref.SHA256 {
+		t.Fatalf("uploaded bytes did not match original spooled snapshot bytes")
 	}
-	if !bytes.Equal(uploaded, orig) {
-		t.Fatal("uploaded bytes did not match original hashed snapshot bytes")
+}
+
+type mutateOnPutStreamBackend struct {
+	*MemoryBackend
+	onPut func()
+}
+
+func (b *mutateOnPutStreamBackend) PutReaderIfAbsent(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	if b.onPut != nil && strings.Contains(key, "value-l255-000001.log") {
+		b.onPut()
+	}
+	data, err := io.ReadAll(r)
+	if err != nil {
+		return "", err
+	}
+	if int64(len(data)) != size {
+		return "", errors.New("short read")
+	}
+	return b.MemoryBackend.PutIfAbsent(ctx, key, data, contentType)
+}
+
+func TestStageIncrementalSnapshot_DedupHitDoesNotSpoolTempFile(t *testing.T) {
+	// P2 (#1861): deduplication hits must NOT spool a temporary copy in TMPDIR.
+	tmpRoot := t.TempDir()
+	t.Setenv("TMPDIR", tmpRoot)
+
+	orig := bytes.Repeat([]byte("Z"), 64<<10)
+	sha := sha256HexBytes(orig)
+	localDir := makeStageTestDir(t, map[string][]byte{"value-l255-000001.log": orig})
+	b := NewMemoryBackend()
+	fullKey := joinPrefixKey("pfx", "objects/"+sha[:2]+"/"+sha+"/value-l255-000001.log")
+	if err := b.Put(context.Background(), fullKey, orig, "application/octet-stream"); err != nil {
+		t.Fatalf("seed object: %v", err)
+	}
+	if _, err := StageIncrementalSnapshot(context.Background(), nil, localDir, b, "pfx", nil, PublishOptions{
+		SnapshotID:  "snap-dedup-no-spool",
+		Concurrency: 1,
+	}); err != nil {
+		t.Fatalf("StageIncrementalSnapshot: %v", err)
+	}
+	entries, err := os.ReadDir(tmpRoot)
+	if err != nil {
+		t.Fatalf("ReadDir: %v", err)
+	}
+	if len(entries) != 0 {
+		t.Fatalf("dedup hit created temp files: %v", entries)
 	}
 }
 
@@ -580,8 +654,8 @@ func TestVerifyExistingObjectSHA256_EdgeCases(t *testing.T) {
 		}
 	})
 
-	// (f) Embedded *FailoverBackend: verify against primary ONLY, never fallback mirror.
-	t.Run("embedded_failover_primary_only", func(t *testing.T) {
+	// (f) Concrete *FailoverBackend: verify against primary ONLY, never fallback mirror.
+	t.Run("concrete_failover_primary_only", func(t *testing.T) {
 		data := []byte("primary-vs-mirror-payload")
 		sha := sha256HexBytes(data)
 		primary := NewMemoryBackend()
@@ -596,14 +670,49 @@ func TestVerifyExistingObjectSHA256_EdgeCases(t *testing.T) {
 		if err != nil {
 			t.Fatalf("NewFailoverBackend: %v", err)
 		}
-		wrapped := embeddedFailoverWrapper{FailoverBackend: fb}
 		// Pass mirror's matching meta as if Stat had succeeded before primary changed.
 		mirrorMeta, _ := mirror.Stat(ctx, "k")
-		if _, err := verifyExistingObjectSHA256(ctx, wrapped, "k", int64(len(data)), sha, mirrorMeta, true); !errors.Is(err, ErrPreconditionFailed) {
-			t.Fatalf("embedded failover verify err=%v, want ErrPreconditionFailed", err)
+		if _, err := verifyExistingObjectSHA256(ctx, fb, "k", int64(len(data)), sha, mirrorMeta, true); !errors.Is(err, ErrPreconditionFailed) {
+			t.Fatalf("concrete failover verify err=%v, want ErrPreconditionFailed", err)
 		}
 		if st := fb.Stats(); st.FallbackReads != 0 {
 			t.Fatalf("verification must never read fallback mirror: fallbackReads=%d", st.FallbackReads)
+		}
+	})
+
+	// (i) Non-comparable value-receiver backend struct containing a slice must not panic.
+	t.Run("non_comparable_backend_no_panic", func(t *testing.T) {
+		type nonComparableBackend struct {
+			*MemoryBackend
+			tags []string // makes struct non-comparable
+		}
+		data := []byte("non-comparable-payload")
+		sha := sha256HexBytes(data)
+		b := nonComparableBackend{MemoryBackend: NewMemoryBackend(), tags: []string{"a"}}
+		if err := b.Put(ctx, "k", data, "application/octet-stream"); err != nil {
+			t.Fatalf("Put: %v", err)
+		}
+		if _, err := verifyExistingObjectSHA256(ctx, b, "k", int64(len(data)), sha, ObjectMeta{}, false); err != nil {
+			t.Fatalf("verifyExistingObjectSHA256(non-comparable): %v", err)
+		}
+	})
+
+	// (j) Key-rewriting wrapper embedding *FailoverBackend preserves outer overrides.
+	t.Run("key_rewriting_wrapper_preserves_overrides", func(t *testing.T) {
+		data := []byte("translated-key-payload")
+		sha := sha256HexBytes(data)
+		primary := NewMemoryBackend()
+		mirror := NewMemoryBackend()
+		fb, err := NewFailoverBackend(primary, mirror, FailoverOptions{})
+		if err != nil {
+			t.Fatalf("NewFailoverBackend: %v", err)
+		}
+		w := keyRewriteFailoverWrapper{FailoverBackend: fb, prefix: "ns/"}
+		if _, err := w.PutIfAbsent(ctx, "k", data, "application/octet-stream"); err != nil {
+			t.Fatalf("PutIfAbsent: %v", err)
+		}
+		if _, err := verifyExistingObjectSHA256(ctx, w, "k", int64(len(data)), sha, ObjectMeta{}, false); err != nil {
+			t.Fatalf("verifyExistingObjectSHA256(key-rewrite wrapper): %v", err)
 		}
 	})
 
@@ -662,6 +771,24 @@ func TestVerifyExistingObjectSHA256_EdgeCases(t *testing.T) {
 	})
 }
 
+type keyRewriteFailoverWrapper struct {
+	*FailoverBackend
+	prefix string
+}
+
+func (w keyRewriteFailoverWrapper) PutIfAbsent(ctx context.Context, key string, data []byte, contentType string) (string, error) {
+	return w.FailoverBackend.PutIfAbsent(ctx, w.prefix+key, data, contentType)
+}
+func (w keyRewriteFailoverWrapper) Stat(ctx context.Context, key string) (ObjectMeta, error) {
+	return w.FailoverBackend.Stat(ctx, w.prefix+key)
+}
+func (w keyRewriteFailoverWrapper) Get(ctx context.Context, key string) ([]byte, error) {
+	return w.FailoverBackend.Get(ctx, w.prefix+key)
+}
+func (w keyRewriteFailoverWrapper) GetRangeVerified(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (RangeResponse, error) {
+	return w.FailoverBackend.GetRangeVerified(ctx, w.prefix+key, offset, length, expectedSize, expectedETag)
+}
+
 type concurrencySpyWrapper struct {
 	*MemoryBackend
 	inFlight    atomic.Int64
@@ -711,12 +838,14 @@ func TestStageIncrementalSnapshot_CustomBackendDefaultsSerial(t *testing.T) {
 }
 
 func TestHashLocalFileStreaming_RespectsContextCancel(t *testing.T) {
-	// Item 7 (#1860): hashLocalFileStreaming honors canceled ctx and cleans up
-	// temp files.
+	// Item 7 (#1860): hashLocalFileOnly and spoolImmutableCopy honor canceled
+	// ctx and clean up temp files.
 	tmpRoot := t.TempDir()
 	t.Setenv("TMPDIR", tmpRoot)
+	data := bytes.Repeat([]byte("z"), 128<<10)
+	sha := sha256HexBytes(data)
 	src := filepath.Join(t.TempDir(), "seg.log")
-	if err := os.WriteFile(src, bytes.Repeat([]byte("z"), 128<<10), 0o644); err != nil {
+	if err := os.WriteFile(src, data, 0o644); err != nil {
 		t.Fatalf("WriteFile: %v", err)
 	}
 	info, err := os.Stat(src)
@@ -725,8 +854,11 @@ func TestHashLocalFileStreaming_RespectsContextCancel(t *testing.T) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	if f, _, _, _, _, _, err := hashLocalFileStreaming(ctx, src, info); !errors.Is(err, context.Canceled) || f != nil {
-		t.Fatalf("hashLocalFileStreaming(canceled) = (%v, %v), want (nil, context.Canceled)", f, err)
+	if _, _, _, _, err := hashLocalFileOnly(ctx, src, info); !errors.Is(err, context.Canceled) {
+		t.Fatalf("hashLocalFileOnly(canceled) err=%v, want context.Canceled", err)
+	}
+	if f, _, _, _, err := spoolImmutableCopy(ctx, src, int64(len(data)), sha, info); !errors.Is(err, context.Canceled) || f != nil {
+		t.Fatalf("spoolImmutableCopy(canceled) = (%v, %v), want (nil, context.Canceled)", f, err)
 	}
 	entries, err := os.ReadDir(tmpRoot)
 	if err != nil {

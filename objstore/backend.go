@@ -237,6 +237,51 @@ func (b *HTTPBackend) GetWithETag(ctx context.Context, key string) ([]byte, stri
 	return data, normalizeETag(resp.Header.Get("ETag")), nil
 }
 
+// verifyObjectSHA256BoundedGet performs a plain HTTP GET (accepting HTTP 200
+// even when an endpoint ignores Range) and streams at most expectedSize+1 bytes
+// to verify exact length and SHA-256 without buffering the full body in heap.
+func (b *HTTPBackend) verifyObjectSHA256BoundedGet(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	u, err := b.resolveURL(key)
+	if err != nil {
+		return "", err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+	if err != nil {
+		return "", err
+	}
+	b.applyHeaders(req)
+	req.Header.Set("Accept-Encoding", "identity")
+	resp, err := b.httpClient().Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer func() {
+		_, _ = io.Copy(io.Discard, resp.Body)
+		_ = resp.Body.Close()
+	}()
+	if resp.StatusCode == http.StatusNotFound {
+		return "", fmt.Errorf("%w: %s", ErrNotFound, key)
+	}
+	if resp.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("objstore: GET %q failed with status %d", key, resp.StatusCode)
+	}
+	if resp.ContentLength >= 0 && resp.ContentLength != expectedSize {
+		return "", fmt.Errorf("objstore: immutable object %q size mismatch (got %d, want %d): %w", key, resp.ContentLength, expectedSize, ErrPreconditionFailed)
+	}
+	h := sha256.New()
+	n, copyErr := io.Copy(h, newCtxReader(ctx, io.LimitReader(resp.Body, expectedSize+1)))
+	if copyErr != nil {
+		return "", copyErr
+	}
+	if n != expectedSize || !strings.EqualFold(hex.EncodeToString(h.Sum(nil)), expectedSHA) {
+		return "", fmt.Errorf("objstore: immutable object %q already exists with different content: %w", key, ErrPreconditionFailed)
+	}
+	return normalizeETag(resp.Header.Get("ETag")), nil
+}
+
 // Stat queries object size and ETag via HTTP HEAD.
 func (b *HTTPBackend) Stat(ctx context.Context, key string) (ObjectMeta, error) {
 	if ctx == nil {

@@ -206,24 +206,6 @@ func (f *FailoverBackend) PutReaderIfAbsent(ctx context.Context, key string, r i
 	return csb.PutReaderIfAbsent(ctx, key, r, size, contentType)
 }
 
-func (f *FailoverBackend) supportsConditionalStreamingPut() bool {
-	if f == nil || f.primary == nil {
-		return false
-	}
-	if nested, ok := f.primary.(interface{ supportsConditionalStreamingPut() bool }); ok {
-		return nested.supportsConditionalStreamingPut()
-	}
-	_, ok := f.primary.(ConditionalStreamingPutBackend)
-	return ok
-}
-
-func (f *FailoverBackend) primaryBackend() Backend {
-	if f == nil {
-		return nil
-	}
-	return f.primary
-}
-
 // List forwards prefix listing to the primary backend.
 func (f *FailoverBackend) List(ctx context.Context, prefix, cursor string, maxKeys int) (ListPage, error) {
 	if ctx == nil {

@@ -61,12 +61,36 @@ func withPrecomputedSHA256(ctx context.Context, r *os.File, offset, size int64, 
 	})
 }
 
+// bytePreservingReaderUnwrapper is optionally implemented by unexported or
+// instrumentation reader wrappers (such as objstore/meter's
+// countingReadAtSeeker) that forward every Read/ReadAt/Seek byte-for-byte
+// without altering content or position.
+type bytePreservingReaderUnwrapper interface {
+	UnwrapBytePreservingReader() (io.Reader, bool)
+}
+
 func precomputedSHA256FromContext(ctx context.Context, r io.Reader, offset, size int64) string {
-	if ctx == nil {
+	if ctx == nil || r == nil {
 		return ""
 	}
-	f, ok := r.(*os.File)
-	if !ok || f == nil {
+	cur := r
+	var f *os.File
+	for depth := 0; depth < 4; depth++ {
+		if file, ok := cur.(*os.File); ok {
+			f = file
+			break
+		}
+		uw, ok := cur.(bytePreservingReaderUnwrapper)
+		if !ok {
+			return ""
+		}
+		next, ok := uw.UnwrapBytePreservingReader()
+		if !ok || next == nil {
+			return ""
+		}
+		cur = next
+	}
+	if f == nil {
 		return ""
 	}
 	hint, ok := ctx.Value(precomputedSHA256ContextKey{}).(precomputedSHA256Hint)

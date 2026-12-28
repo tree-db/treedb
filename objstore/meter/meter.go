@@ -710,6 +710,25 @@ func (c capGetWithETag) GetWithETag(ctx context.Context, key string) ([]byte, st
 	return data, etag, err
 }
 
+// GetWithETagRouted opts into objstore.RoutedGetWithETagBackend only when the
+// wrapped backend is a known built-in backend or itself implements
+// RoutedGetWithETagBackend, keeping metering intact without promoting
+// untranslated GetWithETag methods on custom key-rewriting wrappers.
+func (c capGetWithETag) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	if rgwe, ok := c.gwe.(objstore.RoutedGetWithETagBackend); ok {
+		start := time.Now()
+		data, etag, err := rgwe.GetWithETagRouted(ctx, key)
+		c.gweMeter.record(opGetWithETag, 0, uint64(len(data)), time.Since(start), err)
+		return data, etag, err
+	}
+	switch c.gwe.(type) {
+	case *objstore.HTTPBackend, *objstore.FSBackend, *objstore.MemoryBackend:
+		return c.GetWithETag(ctx, key)
+	default:
+		return nil, "", errors.ErrUnsupported
+	}
+}
+
 type capList struct {
 	lst      objstore.ListBackend
 	lstMeter *Meter
@@ -974,6 +993,13 @@ func (c *countingReadAtSeeker) Seek(offset int64, whence int) (int64, error) {
 
 func (c *countingReadAtSeeker) bytesRead() uint64 {
 	return c.sc.bytesRead()
+}
+
+// UnwrapBytePreservingReader exposes the wrapped reader so objstore can match
+// precomputed SHA-256 hints bound to the original *os.File without falling back
+// to UNSIGNED-PAYLOAD on metered >16 MiB uploads.
+func (c *countingReadAtSeeker) UnwrapBytePreservingReader() (io.Reader, bool) {
+	return c.r, true
 }
 
 func wrapPutReader(r io.Reader) (io.Reader, byteCounter) {

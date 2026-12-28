@@ -222,6 +222,7 @@ func TestStageIncrementalSnapshot_DedupHitDoesNotSpoolTempFile(t *testing.T) {
 	if _, err := StageIncrementalSnapshot(context.Background(), nil, localDir, b, "pfx", nil, PublishOptions{
 		SnapshotID:  "snap-dedup-no-spool",
 		Concurrency: 1,
+		TempDir:     filepath.Join(tmpRoot, "missing"),
 	}); err != nil {
 		t.Fatalf("StageIncrementalSnapshot: %v", err)
 	}

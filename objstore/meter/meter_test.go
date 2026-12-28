@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -2492,3 +2494,136 @@ func (e *errReadCloser) Read(p []byte) (int, error) {
 }
 
 func (e *errReadCloser) Close() error { return nil }
+
+type keyRewriteMeterStub struct {
+	*objstore.MemoryBackend
+	prefix string
+}
+
+func (w keyRewriteMeterStub) PutIfAbsent(ctx context.Context, key string, data []byte, contentType string) (string, error) {
+	return w.MemoryBackend.PutIfAbsent(ctx, w.prefix+key, data, contentType)
+}
+func (w keyRewriteMeterStub) Stat(ctx context.Context, key string) (objstore.ObjectMeta, error) {
+	return w.MemoryBackend.Stat(ctx, w.prefix+key)
+}
+func (w keyRewriteMeterStub) Get(ctx context.Context, key string) ([]byte, error) {
+	return w.MemoryBackend.Get(ctx, w.prefix+key)
+}
+
+func TestStageIncrementalSnapshot_MeteredMemoryRetrySameID(t *testing.T) {
+	localDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(localDir, "index.db"), []byte("idx-metered-retry"), 0o644); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	wrapped, mb := WrapBackend(objstore.NewMemoryBackend(), Meta{Provider: "custom"})
+	ctx := context.Background()
+	opts := objstore.PublishOptions{SnapshotID: "snap-metered-retry", Concurrency: 1}
+	m1, err := objstore.StageIncrementalSnapshot(ctx, nil, localDir, wrapped, "pfx", nil, opts)
+	if err != nil {
+		t.Fatalf("first StageIncrementalSnapshot: %v", err)
+	}
+	m2, err := objstore.StageIncrementalSnapshot(ctx, nil, localDir, wrapped, "pfx", nil, opts)
+	if err != nil {
+		t.Fatalf("retry StageIncrementalSnapshot: %v", err)
+	}
+	if m1.MetaSHA256 != m2.MetaSHA256 {
+		t.Fatalf("MetaSHA256 mismatch: %s != %s", m1.MetaSHA256, m2.MetaSHA256)
+	}
+	if st := mb.Snapshot().Ops[OpGetWithETag]; st.Calls == 0 {
+		t.Fatalf("expected metered OpGetWithETag call during retry verification, got %+v", st)
+	}
+
+	// Custom key-rewriting wrapper inheriting GetWithETag must NOT be promoted
+	// to RoutedGetWithETagBackend through WrapBackend.
+	inner := objstore.NewMemoryBackend()
+	kw := keyRewriteMeterStub{MemoryBackend: inner, prefix: "ns/"}
+	kwWrapped, _ := WrapBackend(kw, Meta{Provider: "custom"})
+	if _, _, err := kwWrapped.(objstore.RoutedGetWithETagBackend).GetWithETagRouted(ctx, "k"); !errors.Is(err, errors.ErrUnsupported) {
+		t.Fatalf("GetWithETagRouted on unopted wrapper err=%v, want errors.ErrUnsupported", err)
+	}
+}
+
+func TestStageIncrementalSnapshot_MeteredOver16MiBSigV4SHA256(t *testing.T) {
+	const segSize = (16 << 20) + 4096
+	segData := bytes.Repeat([]byte("M"), segSize)
+	wantSum := sha256.Sum256(segData)
+	wantSHA := hex.EncodeToString(wantSum[:])
+
+	localDir := t.TempDir()
+	vlogDir := filepath.Join(localDir, "value_vlog")
+	if err := os.MkdirAll(vlogDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(localDir, "index.db"), []byte("idx-16m"), 0o644); err != nil {
+		t.Fatalf("WriteFile index.db: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(vlogDir, "value-l255-000001.log"), segData, 0o644); err != nil {
+		t.Fatalf("WriteFile seg: %v", err)
+	}
+
+	var (
+		mu         sync.Mutex
+		sawSegPut  bool
+		gotPayload string
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodHead:
+			w.WriteHeader(http.StatusNotFound)
+		case http.MethodPut:
+			payloadHash := r.Header.Get("X-Amz-Content-Sha256")
+			if strings.Contains(r.URL.Path, "value-l255-000001.log") {
+				if payloadHash == "UNSIGNED-PAYLOAD" {
+					w.WriteHeader(http.StatusBadRequest)
+					return
+				}
+				body, err := io.ReadAll(r.Body)
+				if err != nil {
+					w.WriteHeader(http.StatusInternalServerError)
+					return
+				}
+				sum := sha256.Sum256(body)
+				if hex.EncodeToString(sum[:]) != payloadHash {
+					w.WriteHeader(http.StatusBadRequest)
+					return
+				}
+				mu.Lock()
+				sawSegPut = true
+				gotPayload = payloadHash
+				mu.Unlock()
+			} else {
+				_, _ = io.Copy(io.Discard, r.Body)
+			}
+			w.Header().Set("ETag", `"etag-ok"`)
+			w.WriteHeader(http.StatusOK)
+		default:
+			w.WriteHeader(http.StatusMethodNotAllowed)
+		}
+	}))
+	defer srv.Close()
+
+	wrapped, _, err := NewProviderMeteredBackend(ProviderOptions{
+		Provider:        "custom",
+		Bucket:          "b",
+		Region:          "us-west-2",
+		EndpointURL:     srv.URL,
+		AccessKeyID:     "AKIA",
+		SecretAccessKey: "SECRET",
+		UsePathStyle:    true,
+		HTTPClient:      srv.Client(),
+	})
+	if err != nil {
+		t.Fatalf("NewProviderMeteredBackend: %v", err)
+	}
+	if _, err := objstore.StageIncrementalSnapshot(context.Background(), nil, localDir, wrapped, "pfx", nil, objstore.PublishOptions{
+		SnapshotID:  "snap-metered-16m",
+		Concurrency: 1,
+	}); err != nil {
+		t.Fatalf("StageIncrementalSnapshot: %v", err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if !sawSegPut || gotPayload != wantSHA {
+		t.Fatalf("sawSegPut=%v gotPayload=%q wantSHA=%q", sawSegPut, gotPayload, wantSHA)
+	}
+}

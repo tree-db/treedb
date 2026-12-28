@@ -1139,31 +1139,27 @@ func (c *sqlConn) execAlterTableInTx(ctx context.Context, stmt *AlterTableStmt) 
 	}
 	meta, err := c.activeTx.Meta(stmt.Table)
 	if err != nil {
-		// Allow metadata-only ALTER TABLE ... DROP CONSTRAINT on legacy
-		// template-v1 document tables even though full row txns are unsupported.
-		if errors.Is(err, collections.ErrTxnUnsupportedSchema) && allActionsDropConstraint(stmt.Actions) {
-			foundStaged := false
-			for _, st := range c.activeTx.StagedDDLCollections() {
-				if st.Name == stmt.Table && st.Meta.Options.RowSchema == nil && collections.InferCollectionEngine(st.Meta) == collections.EngineDocument {
-					meta = st.Meta
-					err = nil
-					foundStaged = true
-					break
-				}
-			}
-			if !foundStaged {
-				if col := openCollectionOptionalInTx(c.connector.mgr, c.activeTx, stmt.Table); col != nil {
-					cm := col.Meta()
-					if cm.Options.RowSchema == nil && collections.InferCollectionEngine(cm) == collections.EngineDocument {
-						meta = cm
-						err = nil
+		if errors.Is(err, collections.ErrTxnUnsupportedSchema) {
+			if col := openCollectionOptionalInTx(c.connector.mgr, c.activeTx, stmt.Table); col != nil {
+				cm := col.Meta()
+				if cm.Options.RowSchema == nil && collections.InferCollectionEngine(cm) == collections.EngineDocument {
+					allDrop := len(stmt.Actions) > 0
+					for _, act := range stmt.Actions {
+						if act.Kind != AlterActionDropConstraint {
+							allDrop = false
+							break
+						}
+					}
+					if allDrop {
+						return nil, &SQLStateError{
+							Code:    "0A000",
+							Message: "ALTER TABLE ... DROP CONSTRAINT on ENGINE = document is not supported inside a transaction; execute outside a transaction",
+						}
 					}
 				}
 			}
 		}
-		if err != nil {
-			return nil, err
-		}
+		return nil, err
 	}
 	engine := collections.InferCollectionEngine(meta)
 	if meta.Options.ColumnSidecars != nil || len(meta.VectorIndexes) > 0 || engine == collections.EngineColumn || engine == collections.EngineVector {
@@ -1171,59 +1167,15 @@ func (c *sqlConn) execAlterTableInTx(ctx context.Context, stmt *AlterTableStmt) 
 	}
 	if meta.Options.RowSchema == nil {
 		if engine == collections.EngineDocument {
-			if col := openCollectionOptionalInTx(c.connector.mgr, c.activeTx, stmt.Table); col != nil {
-				policy := col.RLSPolicy()
-				if policy.Enabled {
-					p, ok := collections.PrincipalFromContext(ctx)
-					if !ok {
-						return nil, collections.ErrRLSMissingPrincipal
-					}
-					if !p.AllowBypass {
-						return nil, fmt.Errorf("%w: ALTER TABLE on RLS-enabled table %q requires an AllowBypass principal", collections.ErrRLSDenied, stmt.Table)
-					}
-				}
-			}
 			for _, act := range stmt.Actions {
 				if act.Kind != AlterActionDropConstraint {
 					return nil, fmt.Errorf("%w: ALTER TABLE DROP/ALTER COLUMN requires a strict row schema (ENGINE = row or hybrid)", ErrUnsupportedSQL)
 				}
 			}
-			var noChecks []collections.RowCheckConstraint
-			var noFKs []collections.RowForeignKeyConstraint
-			dropIdx := map[string]bool{}
-			for _, act := range stmt.Actions {
-				found := dropConstraintAction(act, &noChecks, &noFKs, meta.Indexes, dropIdx)
-				if !found && !act.IfExists {
-					return nil, fmt.Errorf("treedb/sql: constraint %q of table %q does not exist", act.ConstraintName, stmt.Table)
-				}
+			return nil, &SQLStateError{
+				Code:    "0A000",
+				Message: "ALTER TABLE ... DROP CONSTRAINT on ENGINE = document is not supported inside a transaction; execute outside a transaction",
 			}
-			var dropNames []string
-			for _, ix := range meta.Indexes {
-				if ix.Constraint && dropIdx[ix.Name] {
-					dropNames = append(dropNames, ix.Name)
-				}
-			}
-			if len(dropNames) == 0 {
-				return driver.RowsAffected(0), nil
-			}
-			newMeta := meta
-			newMeta.Indexes = nil
-			for _, ix := range meta.Indexes {
-				if !dropIdx[ix.Name] {
-					newMeta.Indexes = append(newMeta.Indexes, ix)
-				}
-			}
-			handledInCommit, err := c.activeTx.StageDropConstraintIndexes(stmt.Table, newMeta, dropNames)
-			if err != nil {
-				return nil, err
-			}
-			if !handledInCommit {
-				return nil, &SQLStateError{
-					Code:    "0A000",
-					Message: "ALTER TABLE ... DROP CONSTRAINT on ENGINE = document inside a transaction is not supported on this backend; execute outside a transaction",
-				}
-			}
-			return driver.RowsAffected(0), nil
 		}
 		return nil, fmt.Errorf("%w: ALTER TABLE DROP/ALTER COLUMN requires a strict row schema (ENGINE = row or hybrid)", ErrUnsupportedSQL)
 	}
@@ -1931,7 +1883,6 @@ func (c *sqlConn) commitActiveTxWithDDL(
 	// scoped to each table's schema, before publishing any table.
 	stagedCreatedSet := make(map[string]bool)
 	stagedOverlaySet := make(map[string]bool)
-	droppedConstraintOverlay := make(map[string]map[string]struct{})
 	hasStagedUniqueConstraint := false
 	for _, st := range stagedList {
 		if st.StagedCreated {
@@ -1945,15 +1896,6 @@ func (c *sqlConn) commitActiveTxWithDDL(
 			}
 		} else if st.SchemaAltered {
 			stagedOverlaySet[st.Name] = true
-		} else if st.IndexAltered && len(st.DroppedIndexes) > 0 {
-			dropSet := droppedConstraintOverlay[st.Name]
-			if dropSet == nil {
-				dropSet = make(map[string]struct{}, len(st.DroppedIndexes))
-				droppedConstraintOverlay[st.Name] = dropSet
-			}
-			for _, name := range st.DroppedIndexes {
-				dropSet[name] = struct{}{}
-			}
 		}
 	}
 	hasPendingCreateIndex := false
@@ -2003,18 +1945,6 @@ func (c *sqlConn) commitActiveTxWithDDL(
 					addLive(eff)
 					continue
 				}
-			}
-			if dropSet := droppedConstraintOverlay[m.Name]; len(dropSet) > 0 {
-				filtered := m
-				filtered.Indexes = make([]collections.IndexDefinition, 0, len(m.Indexes))
-				for _, idx := range m.Indexes {
-					if _, dropped := dropSet[idx.Name]; dropped {
-						continue
-					}
-					filtered.Indexes = append(filtered.Indexes, idx)
-				}
-				addLive(filtered)
-				continue
 			}
 			addLive(m)
 		}
@@ -2605,18 +2535,6 @@ func cloneCompressionProfiles(src map[string]collections.CompressionBalanceProfi
 // temporary collection, moves the live table to a backup name, and renames the
 // temporary collection into place. Returns the backup collection name so the
 // caller can restore it on undo or drop it on final commit.
-func allActionsDropConstraint(actions []AlterTableAction) bool {
-	if len(actions) == 0 {
-		return false
-	}
-	for _, act := range actions {
-		if act.Kind != AlterActionDropConstraint {
-			return false
-		}
-	}
-	return true
-}
-
 func stageAndSwapTxTable(
 	ctx context.Context,
 	mgr *collections.CollectionManager,

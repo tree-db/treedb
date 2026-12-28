@@ -1,8 +1,6 @@
 package sql_test
 
 import (
-	"context"
-	stdsql "database/sql"
 	"errors"
 	"strings"
 	"sync"
@@ -228,10 +226,11 @@ func TestCreateTableUniqueConstraints(t *testing.T) {
 	}
 
 	// 15. UNIQUE constraints on ENGINE = document succeed across template-v1,
-	// json, and bson (explicit UNIQUE, NULLS DISTINCT, DROP INDEX -> 2BP01,
-	// DROP CONSTRAINT, mixed DROP CONSTRAINT + DROP COLUMN fail-closed,
-	// row-source LIKE ... INCLUDING INDEXES -> doc target, transactional
-	// DROP CONSTRAINT, and reopen persistence).
+	// json, and bson (explicit UNIQUE, NULLS DISTINCT, pg_constraint OID,
+	// DROP INDEX -> 2BP01, autocommit DROP CONSTRAINT via DropConstraintIndexes,
+	// mixed DROP CONSTRAINT + DROP COLUMN fail-closed, row-source LIKE ...
+	// INCLUDING INDEXES -> doc target, reopen persistence, same-name replacement
+	// conflict, and transactional DROP CONSTRAINT failing closed with 0A000).
 	for _, tc := range []struct {
 		name    string
 		withOpt string
@@ -287,7 +286,7 @@ func TestCreateTableUniqueConstraints(t *testing.T) {
 				t.Fatalf("duplicate doc_u.email after reopen: got %v, want ErrUniqueIndexConflict", err)
 			}
 
-			// Verify pg_catalog.pg_constraint exposes document UNIQUE constraint with backing index OID.
+			// pg_catalog.pg_constraint exposes document UNIQUE constraint with backing index OID.
 			var conType string
 			var conIndID, idxOID int64
 			if err := docDB2.QueryRow(`SELECT c.contype, c.conindid, i.oid FROM pg_catalog.pg_constraint c JOIN pg_catalog.pg_class t ON t.oid = c.conrelid JOIN pg_catalog.pg_class i ON i.oid = c.conindid WHERE t.relname = 'doc_u' AND c.conname = 'doc_u_email_key'`).Scan(&conType, &conIndID, &idxOID); err != nil {
@@ -313,6 +312,25 @@ func TestCreateTableUniqueConstraints(t *testing.T) {
 				}
 			}
 
+			// Transactional DROP CONSTRAINT on ENGINE = document fails closed with 0A000.
+			txDoc, err := docDB2.Begin()
+			if err != nil {
+				t.Fatalf("BEGIN txDoc: %v", err)
+			}
+			if _, err := txDoc.Exec(`ALTER TABLE doc_u DROP CONSTRAINT doc_u_email_key`); err == nil {
+				_ = txDoc.Rollback()
+				t.Fatalf("expected SQLSTATE 0A000 for transactional DROP CONSTRAINT on ENGINE = document")
+			} else {
+				_ = txDoc.Rollback()
+				var se *tdbsql.SQLStateError
+				if !errors.As(err, &se) || se.Code != "0A000" {
+					t.Fatalf("transactional doc DROP CONSTRAINT error = %v, want SQLSTATE 0A000", err)
+				}
+			}
+			if _, err := docDB2.Exec(`INSERT INTO doc_u (email) VALUES ('a@example.com')`); !errors.Is(err, collections.ErrUniqueIndexConflict) {
+				t.Fatalf("duplicate after rejected tx DROP CONSTRAINT: got %v, want ErrUniqueIndexConflict", err)
+			}
+
 			// Mixed DROP CONSTRAINT + DROP COLUMN fails closed and leaves constraint intact.
 			if _, err := docDB2.Exec(`ALTER TABLE doc_u DROP CONSTRAINT doc_u_email_key, DROP COLUMN email`); !errors.Is(err, tdbsql.ErrUnsupportedSQL) {
 				t.Fatalf("mixed DROP CONSTRAINT + DROP COLUMN: got %v, want ErrUnsupportedSQL", err)
@@ -321,7 +339,7 @@ func TestCreateTableUniqueConstraints(t *testing.T) {
 				t.Fatalf("duplicate after rejected mixed ALTER: got %v, want ErrUniqueIndexConflict", err)
 			}
 
-			// Atomic missing-constraint check: DROP CONSTRAINT existing, missing leaves existing intact.
+			// Atomic missing-constraint check leaves existing intact; IF EXISTS succeeds.
 			if _, err := docDB2.Exec(`ALTER TABLE doc_u DROP CONSTRAINT doc_u_email_key, DROP CONSTRAINT no_such_c`); err == nil || !strings.Contains(err.Error(), "does not exist") {
 				t.Fatalf("DROP CONSTRAINT existing + missing: got %v, want does not exist", err)
 			}
@@ -330,7 +348,7 @@ func TestCreateTableUniqueConstraints(t *testing.T) {
 			}
 			alterMustExec(t, docDB2, `ALTER TABLE doc_u DROP CONSTRAINT IF EXISTS no_such_c`)
 
-			// ALTER TABLE DROP CONSTRAINT removes the constraint (keeping plain index) and allows duplicates.
+			// Autocommit DROP CONSTRAINT removes the constraint (keeping plain index) and allows duplicates.
 			alterMustExec(t, docDB2, `ALTER TABLE doc_u DROP CONSTRAINT doc_u_email_key`)
 			var remainingCon int64
 			if err := docDB2.QueryRow(`SELECT COUNT(*) FROM pg_catalog.pg_constraint c JOIN pg_catalog.pg_class t ON t.oid = c.conrelid WHERE t.relname = 'doc_u' AND c.conname = 'doc_u_email_key'`).Scan(&remainingCon); err != nil {
@@ -380,401 +398,58 @@ func TestCreateTableUniqueConstraints(t *testing.T) {
 					t.Fatalf("DROP INDEX doc_like_u error = %v, want SQLSTATE 2BP01", err)
 				}
 			}
-
-			// Transactional DROP CONSTRAINT: rollback preserves constraint, mixed fails closed, commit drops it.
-			// On legacy non-WAL template-v1, metadata-only DROP CONSTRAINT commits atomically
-			// while row writes remain unsupported (ErrTxnUnsupportedSchema).
-			if tc.name == "template_v1" {
-				// Savepoint rollback of metadata-only template-v1 DROP CONSTRAINT must
-				// remove the viewless state so subsequent SELECT returns ErrTxnUnsupportedSchema
-				// and the constraint remains intact.
-				txTplSP, err := docDB2.Begin()
-				if err != nil {
-					t.Fatalf("BEGIN txTplSP: %v", err)
-				}
-				if _, err := txTplSP.Exec(`SAVEPOINT sp_tpl`); err != nil {
-					_ = txTplSP.Rollback()
-					t.Fatalf("SAVEPOINT sp_tpl: %v", err)
-				}
-				if _, err := txTplSP.Exec(`ALTER TABLE doc_like_u DROP CONSTRAINT "` + likeIdxName + `"`); err != nil {
-					_ = txTplSP.Rollback()
-					t.Fatalf("txTplSP DROP CONSTRAINT: %v", err)
-				}
-				if _, err := txTplSP.Exec(`ROLLBACK TO SAVEPOINT sp_tpl`); err != nil {
-					_ = txTplSP.Rollback()
-					t.Fatalf("ROLLBACK TO SAVEPOINT sp_tpl: %v", err)
-				}
-				var spCnt int64
-				if err := txTplSP.QueryRow(`SELECT COUNT(*) FROM doc_like_u`).Scan(&spCnt); !errors.Is(err, collections.ErrTxnUnsupportedSchema) {
-					_ = txTplSP.Rollback()
-					t.Fatalf("txTplSP SELECT after ROLLBACK TO SAVEPOINT: got %v, want ErrTxnUnsupportedSchema", err)
-				}
-				_ = txTplSP.Rollback()
-				if _, err := docDB2.Exec(`INSERT INTO doc_like_u (code) VALUES ('k1')`); !errors.Is(err, collections.ErrUniqueIndexConflict) {
-					t.Fatalf("expected constraint intact after savepoint rollback, got %v", err)
-				}
-
-				txTpl, err := docDB2.Begin()
-				if err != nil {
-					t.Fatalf("BEGIN txTpl: %v", err)
-				}
-				if _, err := txTpl.Exec(`ALTER TABLE doc_like_u DROP CONSTRAINT "` + likeIdxName + `"`); err != nil {
-					_ = txTpl.Rollback()
-					t.Fatalf("txTpl DROP CONSTRAINT: %v", err)
-				}
-				// Row reads on the metadata-only template-v1 state must fail closed
-				// with ErrTxnUnsupportedSchema rather than returning empty results.
-				var dummyCnt int64
-				if err := txTpl.QueryRow(`SELECT COUNT(*) FROM doc_like_u`).Scan(&dummyCnt); !errors.Is(err, collections.ErrTxnUnsupportedSchema) {
-					_ = txTpl.Rollback()
-					t.Fatalf("txTpl SELECT after DROP CONSTRAINT: got %v, want ErrTxnUnsupportedSchema", err)
-				}
-				if err := txTpl.Commit(); err != nil {
-					t.Fatalf("txTpl Commit: %v", err)
-				}
-				if afterLike := createTableLikeMeta(t, docMgr2, "doc_like_u"); len(afterLike.Indexes) != 0 {
-					t.Fatalf("expected doc_like_u constraint dropped on template-v1 tx commit, got %+v", afterLike.Indexes)
-				}
-				alterMustExec(t, docDB2, `INSERT INTO doc_like_u (code) VALUES ('k1')`)
-
-				// Verify template-v1 metadata-only tx DROP CONSTRAINT persists across reopen.
-				tplDir := t.TempDir()
-				tplMgr, tplCleanup := openNonWALBackendTestManager(t, tplDir)
-				tplDB := tdbsql.OpenDB(tplMgr)
-				alterMustExec(t, tplDB, `CREATE TABLE doc_tpl_tx (code TEXT UNIQUE) ENGINE = document`)
-				alterMustExec(t, tplDB, `INSERT INTO doc_tpl_tx (code) VALUES ('t1')`)
-				txTplRe, err := tplDB.Begin()
-				if err != nil {
-					_ = tplDB.Close()
-					tplCleanup()
-					t.Fatalf("BEGIN txTplRe: %v", err)
-				}
-				if _, err := txTplRe.Exec(`ALTER TABLE doc_tpl_tx DROP CONSTRAINT doc_tpl_tx_code_key`); err != nil {
-					_ = txTplRe.Rollback()
-					_ = tplDB.Close()
-					tplCleanup()
-					t.Fatalf("txTplRe DROP CONSTRAINT: %v", err)
-				}
-				if err := txTplRe.Commit(); err != nil {
-					_ = tplDB.Close()
-					tplCleanup()
-					t.Fatalf("txTplRe Commit: %v", err)
-				}
-				if err := tplDB.Close(); err != nil {
-					tplCleanup()
-					t.Fatalf("tplDB.Close: %v", err)
-				}
-				tplCleanup()
-				tplMgr2, tplCleanup2 := openNonWALBackendTestManager(t, tplDir)
-				defer tplCleanup2()
-				tplDB2 := tdbsql.OpenDB(tplMgr2)
-				defer func() { _ = tplDB2.Close() }()
-				if afterTpl := createTableLikeMeta(t, tplMgr2, "doc_tpl_tx"); len(afterTpl.Indexes) != 0 {
-					t.Fatalf("expected doc_tpl_tx constraint absent after reopen, got %+v", afterTpl.Indexes)
-				}
-				alterMustExec(t, tplDB2, `INSERT INTO doc_tpl_tx (code) VALUES ('t1')`)
-
-				// Sequential metadata-only DROP CONSTRAINT statements in one REPEATABLE READ
-				// tx on legacy template-v1 must reuse staged metadata (not reload col.Meta()).
-				tplTwoDir := t.TempDir()
-				tplTwoMgr, tplTwoCleanup := openNonWALBackendTestManager(t, tplTwoDir)
-				tplTwoDB := tdbsql.OpenDB(tplTwoMgr)
-				alterMustExec(t, tplTwoDB, `CREATE TABLE doc_tpl_two (a TEXT UNIQUE, b TEXT UNIQUE) ENGINE = document`)
-				alterMustExec(t, tplTwoDB, `INSERT INTO doc_tpl_two (a, b) VALUES ('a1', 'b1')`)
-				ctx := context.Background()
-				txTplTwo, err := tplTwoDB.BeginTx(ctx, &stdsql.TxOptions{Isolation: stdsql.LevelRepeatableRead})
-				if err != nil {
-					_ = tplTwoDB.Close()
-					tplTwoCleanup()
-					t.Fatalf("BEGIN txTplTwo: %v", err)
-				}
-				if _, err := txTplTwo.ExecContext(ctx, `ALTER TABLE doc_tpl_two DROP CONSTRAINT doc_tpl_two_a_key`); err != nil {
-					_ = txTplTwo.Rollback()
-					_ = tplTwoDB.Close()
-					tplTwoCleanup()
-					t.Fatalf("txTplTwo DROP CONSTRAINT a: %v", err)
-				}
-				// Dropping the already-dropped first constraint must fail closed against staged metadata.
-				if _, err := txTplTwo.ExecContext(ctx, `ALTER TABLE doc_tpl_two DROP CONSTRAINT doc_tpl_two_a_key`); err == nil || !strings.Contains(err.Error(), "does not exist") {
-					_ = txTplTwo.Rollback()
-					_ = tplTwoDB.Close()
-					tplTwoCleanup()
-					t.Fatalf("txTplTwo duplicate DROP CONSTRAINT a: got %v, want does not exist", err)
-				}
-				if _, err := txTplTwo.ExecContext(ctx, `ALTER TABLE doc_tpl_two DROP CONSTRAINT doc_tpl_two_b_key`); err != nil {
-					_ = txTplTwo.Rollback()
-					_ = tplTwoDB.Close()
-					tplTwoCleanup()
-					t.Fatalf("txTplTwo DROP CONSTRAINT b: %v", err)
-				}
-				// Reusing the first dropped constraint's name in the same transaction
-				// proves the second ALTER preserved the first removal in staged metadata.
-				if _, err := txTplTwo.ExecContext(ctx, `CREATE TABLE doc_tpl_reuse (x TEXT CONSTRAINT doc_tpl_two_a_key UNIQUE) ENGINE = document WITH (document_format = 'json')`); err != nil {
-					_ = txTplTwo.Rollback()
-					_ = tplTwoDB.Close()
-					tplTwoCleanup()
-					t.Fatalf("txTplTwo CREATE TABLE doc_tpl_reuse: %v", err)
-				}
-				if err := txTplTwo.Commit(); err != nil {
-					_ = tplTwoDB.Close()
-					tplTwoCleanup()
-					t.Fatalf("txTplTwo Commit: %v", err)
-				}
-				if twoMeta := createTableLikeMeta(t, tplTwoMgr, "doc_tpl_two"); len(twoMeta.Indexes) != 0 {
-					_ = tplTwoDB.Close()
-					tplTwoCleanup()
-					t.Fatalf("expected both doc_tpl_two constraints dropped, got %+v", twoMeta.Indexes)
-				}
-				if err := tplTwoDB.Close(); err != nil {
-					tplTwoCleanup()
-					t.Fatalf("tplTwoDB.Close: %v", err)
-				}
-				tplTwoCleanup()
-				tplTwoMgr2, tplTwoCleanup2 := openNonWALBackendTestManager(t, tplTwoDir)
-				defer tplTwoCleanup2()
-				tplTwoDB2 := tdbsql.OpenDB(tplTwoMgr2)
-				defer func() { _ = tplTwoDB2.Close() }()
-				if twoMeta2 := createTableLikeMeta(t, tplTwoMgr2, "doc_tpl_two"); len(twoMeta2.Indexes) != 0 {
-					t.Fatalf("expected both doc_tpl_two constraints absent after reopen, got %+v", twoMeta2.Indexes)
-				}
-				alterMustExec(t, tplTwoDB2, `INSERT INTO doc_tpl_two (a, b) VALUES ('a1', 'b1')`)
-				return
-			}
-			txMix, err := docDB2.Begin()
-			if err != nil {
-				t.Fatalf("BEGIN txMix: %v", err)
-			}
-			if _, err := txMix.Exec(`ALTER TABLE doc_like_u DROP CONSTRAINT "` + likeIdxName + `", DROP COLUMN code`); !errors.Is(err, tdbsql.ErrUnsupportedSQL) {
-				_ = txMix.Rollback()
-				t.Fatalf("tx mixed DROP CONSTRAINT + DROP COLUMN: got %v, want ErrUnsupportedSQL", err)
-			}
-			_ = txMix.Rollback()
-
-			txRB, err := docDB2.Begin()
-			if err != nil {
-				t.Fatalf("BEGIN txRB: %v", err)
-			}
-			if _, err := txRB.Exec(`ALTER TABLE doc_like_u DROP CONSTRAINT "` + likeIdxName + `"`); err != nil {
-				_ = txRB.Rollback()
-				t.Fatalf("txRB DROP CONSTRAINT: %v", err)
-			}
-			if _, err := txRB.Exec(`INSERT INTO doc_like_u (code) VALUES ('k1')`); err != nil {
-				_ = txRB.Rollback()
-				t.Fatalf("txRB duplicate INSERT after DROP CONSTRAINT: %v", err)
-			}
-			if err := txRB.Rollback(); err != nil {
-				t.Fatalf("txRB Rollback: %v", err)
-			}
-			if _, err := docDB2.Exec(`INSERT INTO doc_like_u (code) VALUES ('k1')`); !errors.Is(err, collections.ErrUniqueIndexConflict) {
-				t.Fatalf("duplicate after rolled-back DROP CONSTRAINT: got %v, want ErrUniqueIndexConflict", err)
-			}
-
-			// Two-connection regression test: a concurrent insert committed after the
-			// DDL transaction's REPEATABLE READ snapshot must survive DROP CONSTRAINT.
-			ctx := context.Background()
-			conn1, err := docDB2.Conn(ctx)
-			if err != nil {
-				t.Fatalf("docDB2.Conn(1): %v", err)
-			}
-			defer func() { _ = conn1.Close() }()
-			conn2, err := docDB2.Conn(ctx)
-			if err != nil {
-				t.Fatalf("docDB2.Conn(2): %v", err)
-			}
-			defer func() { _ = conn2.Close() }()
-
-			txConc, err := conn1.BeginTx(ctx, &stdsql.TxOptions{Isolation: stdsql.LevelRepeatableRead})
-			if err != nil {
-				t.Fatalf("BEGIN txConc: %v", err)
-			}
-			var beforeCnt int64
-			if err := txConc.QueryRowContext(ctx, `SELECT COUNT(*) FROM doc_like_u`).Scan(&beforeCnt); err != nil {
-				_ = txConc.Rollback()
-				t.Fatalf("txConc snapshot SELECT COUNT: %v", err)
-			}
-			if _, err := conn2.ExecContext(ctx, `INSERT INTO doc_like_u (code) VALUES ('concurrent_after_snap')`); err != nil {
-				_ = txConc.Rollback()
-				t.Fatalf("conn2 concurrent INSERT: %v", err)
-			}
-			if _, err := txConc.ExecContext(ctx, `ALTER TABLE doc_like_u DROP CONSTRAINT IF EXISTS no_such_c`); err != nil {
-				_ = txConc.Rollback()
-				t.Fatalf("txConc DROP CONSTRAINT IF EXISTS: %v", err)
-			}
-			if _, err := txConc.ExecContext(ctx, `ALTER TABLE doc_like_u DROP CONSTRAINT "`+likeIdxName+`"`); err != nil {
-				_ = txConc.Rollback()
-				t.Fatalf("txConc DROP CONSTRAINT: %v", err)
-			}
-			// Same-transaction duplicate insert after DROP CONSTRAINT must commit cleanly
-			// while still preserving the concurrent insert from conn2.
-			if _, err := txConc.ExecContext(ctx, `INSERT INTO doc_like_u (code) VALUES ('k1')`); err != nil {
-				_ = txConc.Rollback()
-				t.Fatalf("txConc same-tx duplicate INSERT after DROP CONSTRAINT: %v", err)
-			}
-			if err := txConc.Commit(); err != nil {
-				t.Fatalf("txConc Commit: %v", err)
-			}
+			alterMustExec(t, docDB2, `ALTER TABLE doc_like_u DROP CONSTRAINT "`+likeIdxName+`"`)
 			if afterLike := createTableLikeMeta(t, docMgr2, "doc_like_u"); len(afterLike.Indexes) != 0 {
-				t.Fatalf("expected doc_like_u constraint dropped after tx commit, got %+v", afterLike.Indexes)
+				t.Fatalf("expected doc_like_u constraint dropped, got %+v", afterLike.Indexes)
 			}
-			var afterCnt, concRowCnt, dupRowCnt int64
-			if err := docDB2.QueryRow(`SELECT COUNT(*) FROM doc_like_u`).Scan(&afterCnt); err != nil {
-				t.Fatalf("SELECT COUNT after txConc: %v", err)
-			}
-			if err := docDB2.QueryRow(`SELECT COUNT(*) FROM doc_like_u WHERE code = 'concurrent_after_snap'`).Scan(&concRowCnt); err != nil {
-				t.Fatalf("SELECT concurrent row after txConc: %v", err)
-			}
-			if err := docDB2.QueryRow(`SELECT COUNT(*) FROM doc_like_u WHERE code = 'k1'`).Scan(&dupRowCnt); err != nil {
-				t.Fatalf("SELECT duplicate k1 rows after txConc: %v", err)
-			}
-			if afterCnt != beforeCnt+2 || concRowCnt != 1 || dupRowCnt != 2 {
-				t.Fatalf("unexpected row counts after DROP CONSTRAINT + same-tx dup insert: before=%d after=%d concRowCnt=%d dupRowCnt=%d", beforeCnt, afterCnt, concRowCnt, dupRowCnt)
-			}
+			alterMustExec(t, docDB2, `INSERT INTO doc_like_u (code) VALUES ('k1')`)
 
-			// Constraint-only transaction (zero DML writes): DROP CONSTRAINT must
-			// genuinely persist on commit and survive reopen.
-			conDir := t.TempDir()
-			coMgr, coCleanup := openNonWALBackendTestManager(t, conDir)
-			coDB := tdbsql.OpenDB(coMgr)
-			alterMustExec(t, coDB, `CREATE TABLE doc_con_only (code TEXT UNIQUE) ENGINE = document`+tc.withOpt)
-			alterMustExec(t, coDB, `INSERT INTO doc_con_only (code) VALUES ('c1')`)
-			if _, err := coDB.Exec(`INSERT INTO doc_con_only (code) VALUES ('c1')`); !errors.Is(err, collections.ErrUniqueIndexConflict) {
-				_ = coDB.Close()
-				coCleanup()
-				t.Fatalf("duplicate doc_con_only.code before tx drop: got %v, want ErrUniqueIndexConflict", err)
-			}
-			txOnly, err := coDB.Begin()
-			if err != nil {
-				_ = coDB.Close()
-				coCleanup()
-				t.Fatalf("BEGIN txOnly: %v", err)
-			}
-			if _, err := txOnly.Exec(`ALTER TABLE doc_con_only DROP CONSTRAINT doc_con_only_code_key`); err != nil {
-				_ = txOnly.Rollback()
-				_ = coDB.Close()
-				coCleanup()
-				t.Fatalf("txOnly DROP CONSTRAINT: %v", err)
-			}
-			if err := txOnly.Commit(); err != nil {
-				_ = coDB.Close()
-				coCleanup()
-				t.Fatalf("txOnly Commit: %v", err)
-			}
-			if coMeta := createTableLikeMeta(t, coMgr, "doc_con_only"); len(coMeta.Indexes) != 0 {
-				_ = coDB.Close()
-				coCleanup()
-				t.Fatalf("expected doc_con_only constraint dropped after constraint-only tx commit, got %+v", coMeta.Indexes)
-			}
-			alterMustExec(t, coDB, `INSERT INTO doc_con_only (code) VALUES ('c1')`)
-			if err := coDB.Close(); err != nil {
-				coCleanup()
-				t.Fatalf("coDB.Close: %v", err)
-			}
-			coCleanup()
-
-			coMgr2, coCleanup2 := openNonWALBackendTestManager(t, conDir)
-			defer coCleanup2()
-			coDB2 := tdbsql.OpenDB(coMgr2)
-			defer func() { _ = coDB2.Close() }()
-			if coMeta2 := createTableLikeMeta(t, coMgr2, "doc_con_only"); len(coMeta2.Indexes) != 0 {
-				t.Fatalf("expected doc_con_only constraint absent after reopen, got %+v", coMeta2.Indexes)
-			}
-			alterMustExec(t, coDB2, `INSERT INTO doc_con_only (code) VALUES ('c1')`)
-
-			// Concurrent ordinary index added after tx snapshot remains visible to
-			// commit-time constraint/index name collision validation (42P07).
-			ovlDir := t.TempDir()
-			ovlMgr, ovlCleanup := openNonWALBackendTestManager(t, ovlDir)
-			defer ovlCleanup()
-			ovlDB := tdbsql.OpenDB(ovlMgr)
-			defer func() { _ = ovlDB.Close() }()
-			alterMustExec(t, ovlDB, `CREATE TABLE doc_ovl_u (email TEXT UNIQUE) ENGINE = document`+tc.withOpt)
-			ovlC1, err := ovlDB.Conn(ctx)
-			if err != nil {
-				t.Fatalf("ovlDB.Conn(1): %v", err)
-			}
-			defer func() { _ = ovlC1.Close() }()
-			ovlC2, err := ovlDB.Conn(ctx)
-			if err != nil {
-				t.Fatalf("ovlDB.Conn(2): %v", err)
-			}
-			defer func() { _ = ovlC2.Close() }()
-			txOvl, err := ovlC1.BeginTx(ctx, &stdsql.TxOptions{Isolation: stdsql.LevelRepeatableRead})
-			if err != nil {
-				t.Fatalf("BEGIN txOvl: %v", err)
-			}
-			var ovlCnt int64
-			if err := txOvl.QueryRowContext(ctx, `SELECT COUNT(*) FROM doc_ovl_u`).Scan(&ovlCnt); err != nil {
-				_ = txOvl.Rollback()
-				t.Fatalf("txOvl snapshot SELECT: %v", err)
-			}
-			if _, err := ovlC2.ExecContext(ctx, `CREATE INDEX doc_ovl_conc_idx ON doc_ovl_u (email)`); err != nil {
-				_ = txOvl.Rollback()
-				t.Fatalf("ovlC2 concurrent CREATE INDEX: %v", err)
-			}
-			if _, err := txOvl.ExecContext(ctx, `ALTER TABLE doc_ovl_u DROP CONSTRAINT doc_ovl_u_email_key`); err != nil {
-				_ = txOvl.Rollback()
-				t.Fatalf("txOvl DROP CONSTRAINT: %v", err)
-			}
-			if _, err := txOvl.ExecContext(ctx, `CREATE TABLE doc_ovl_new (code TEXT CONSTRAINT doc_ovl_conc_idx UNIQUE) ENGINE = document`+tc.withOpt); err != nil {
-				_ = txOvl.Rollback()
-				t.Fatalf("txOvl CREATE TABLE doc_ovl_new: %v", err)
-			}
-			if err := txOvl.Commit(); err == nil {
-				t.Fatalf("expected SQLSTATE 42P07 on txOvl Commit colliding with concurrent index doc_ovl_conc_idx")
-			} else {
-				var se *tdbsql.SQLStateError
-				if !errors.As(err, &se) || se.Code != "42P07" {
-					t.Fatalf("txOvl Commit error = %v, want SQLSTATE 42P07", err)
-				}
-			}
-
-			// Concurrent replacement of a UNIQUE constraint by an ordinary index of
-			// the same name must fail closed with ErrTxnConflict in both
-			// DropConstraintIndexes and transactional commit.
-			alterMustExec(t, ovlDB, `CREATE TABLE doc_rep_u (email TEXT UNIQUE) ENGINE = document`+tc.withOpt)
-			repCol, err := ovlMgr.OpenCollection("doc_rep_u")
+			// DropConstraintIndexes rejects both ordinary replacement and same-name
+			// UNIQUE constraint replacement on a different field (ErrTxnConflict).
+			alterMustExec(t, docDB2, `CREATE TABLE doc_rep_u (email TEXT UNIQUE, alt TEXT) ENGINE = document`+tc.withOpt)
+			repCol, err := docMgr2.OpenCollection("doc_rep_u")
 			if err != nil {
 				t.Fatalf("OpenCollection(doc_rep_u): %v", err)
 			}
-			repTx, err := ovlMgr.BeginTransaction(collections.TransactionOptions{Isolation: collections.IsolationRepeatableRead})
-			if err != nil {
-				t.Fatalf("BeginTransaction(repTx): %v", err)
-			}
-			repMeta := repCol.Meta()
-			repNewMeta := repMeta
-			repNewMeta.Indexes = nil
-			if handled, err := repTx.StageDropConstraintIndexes("doc_rep_u", repNewMeta, []string{"doc_rep_u_email_key"}); err != nil || !handled {
-				_ = repTx.Abort()
-				t.Fatalf("StageDropConstraintIndexes: handled=%v err=%v", handled, err)
-			}
-			if _, err := repCol.DropIndex("doc_rep_u_email_key"); err != nil {
-				_ = repTx.Abort()
+			origDef := repCol.Meta().Indexes[0]
+			if _, err := repCol.DropIndex(origDef.Name); err != nil {
 				t.Fatalf("repCol.DropIndex: %v", err)
 			}
 			if _, err := repCol.CreateIndex(collections.IndexDefinition{
-				Name:       "doc_rep_u_email_key",
+				Name:       origDef.Name,
 				Field:      "email",
 				ValueType:  collections.IndexValueBSONOrderedV2,
 				Components: []collections.IndexComponent{{Field: "email", Direction: collections.IndexDirectionAscending}},
 			}); err != nil {
-				_ = repTx.Abort()
 				t.Fatalf("repCol.CreateIndex ordinary replacement: %v", err)
 			}
-			if _, err := repCol.DropConstraintIndexes([]string{"doc_rep_u_email_key"}); !errors.Is(err, collections.ErrTxnConflict) {
-				_ = repTx.Abort()
-				t.Fatalf("DropConstraintIndexes on replaced ordinary index: got %v, want ErrTxnConflict", err)
+			if _, err := repCol.DropConstraintIndexes([]collections.IndexDefinition{origDef}); !errors.Is(err, collections.ErrTxnConflict) {
+				t.Fatalf("DropConstraintIndexes on ordinary replacement: got %v, want ErrTxnConflict", err)
 			}
-			if err := repTx.Commit(ctx); !errors.Is(err, collections.ErrTxnConflict) {
-				_ = repTx.Abort()
-				t.Fatalf("repTx.Commit on replaced ordinary index: got %v, want ErrTxnConflict", err)
+			if _, err := repCol.DropIndex(origDef.Name); err != nil {
+				t.Fatalf("repCol.DropIndex ordinary: %v", err)
 			}
-			if rMeta := createTableLikeMeta(t, ovlMgr, "doc_rep_u"); len(rMeta.Indexes) != 1 || rMeta.Indexes[0].Name != "doc_rep_u_email_key" || rMeta.Indexes[0].Constraint {
-				t.Fatalf("expected replaced ordinary index preserved, got %+v", rMeta.Indexes)
+			if _, err := repCol.CreateIndex(collections.IndexDefinition{
+				Name:       origDef.Name,
+				Field:      "alt",
+				ValueType:  collections.IndexValueBSONOrderedV2,
+				Unique:     true,
+				Sparse:     true,
+				Constraint: true,
+				Components: []collections.IndexComponent{{Field: "alt", Direction: collections.IndexDirectionAscending}},
+			}); err != nil {
+				t.Fatalf("repCol.CreateIndex different-field UNIQUE replacement: %v", err)
+			}
+			if _, err := repCol.DropConstraintIndexes([]collections.IndexDefinition{origDef}); !errors.Is(err, collections.ErrTxnConflict) {
+				t.Fatalf("DropConstraintIndexes on different-field UNIQUE replacement: got %v, want ErrTxnConflict", err)
+			}
+			if rMeta := createTableLikeMeta(t, docMgr2, "doc_rep_u"); len(rMeta.Indexes) != 1 || rMeta.Indexes[0].Field != "alt" {
+				t.Fatalf("expected replaced constraint on 'alt' preserved, got %+v", rMeta.Indexes)
 			}
 		})
 	}
 
-	// Command-WAL backend rejects transactional DROP CONSTRAINT on ENGINE = document with 0A000.
+	// Command-WAL backend also rejects transactional DROP CONSTRAINT on ENGINE = document with 0A000.
 	t.Run("doc_unique_command_wal_tx_reject", func(t *testing.T) {
 		walDir := t.TempDir()
 		walMgr, walCleanup := openCommandWALTestManager(t, walDir)

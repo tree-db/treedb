@@ -6844,14 +6844,14 @@ func ExecAlterTable(ctx context.Context, mgr *collections.CollectionManager, stm
 					return fmt.Errorf("treedb/sql: constraint %q of table %q does not exist", act.ConstraintName, stmt.Table)
 				}
 			}
-			var dropNames []string
+			var expectedConstraints []collections.IndexDefinition
 			for _, idx := range meta.Indexes {
 				if idx.Constraint && dropIdx[idx.Name] {
-					dropNames = append(dropNames, idx.Name)
+					expectedConstraints = append(expectedConstraints, idx)
 				}
 			}
-			if len(dropNames) > 0 {
-				if _, err := col.DropConstraintIndexes(dropNames); err != nil {
+			if len(expectedConstraints) > 0 {
+				if _, err := col.DropConstraintIndexes(expectedConstraints); err != nil {
 					return err
 				}
 			}

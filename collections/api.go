@@ -7144,21 +7144,24 @@ func (c *Collection) DropIndexes(names []string) (*CollectionMeta, error) {
 }
 
 // DropConstraintIndexes atomically drops the named indexes only if every target
-// is still a UNIQUE constraint-backed index under the collections schema lock.
-// If any target was concurrently replaced by a non-constraint or non-unique
-// index, it returns ErrTxnConflict without modifying collection metadata.
-func (c *Collection) DropConstraintIndexes(names []string) (*CollectionMeta, error) {
-	if len(names) == 0 {
+// still matches its expected UNIQUE constraint-backed IndexDefinition under the
+// collections schema lock. If any target was concurrently replaced by a
+// non-constraint, non-unique, or differently defined index, it returns
+// ErrTxnConflict without modifying collection metadata.
+func (c *Collection) DropConstraintIndexes(expected []IndexDefinition) (*CollectionMeta, error) {
+	if len(expected) == 0 {
 		return nil, ErrIndexNotFound
 	}
-	nameSet := make(map[string]struct{}, len(names))
-	for _, name := range names {
-		if err := ValidateIndexName(name); err != nil {
+	nameSet := make(map[string]struct{}, len(expected))
+	expectedByName := make(map[string]IndexDefinition, len(expected))
+	for _, def := range expected {
+		if err := ValidateIndexName(def.Name); err != nil {
 			return nil, err
 		}
-		nameSet[name] = struct{}{}
+		nameSet[def.Name] = struct{}{}
+		expectedByName[def.Name] = def
 	}
-	return c.dropIndexesWithConstraintCheck(nameSet, false, nil, true)
+	return c.dropIndexesWithConstraintCheck(nameSet, false, nil, expectedByName)
 }
 
 func (c *Collection) DropAllIndexes() (*CollectionMeta, error) {
@@ -7170,10 +7173,10 @@ func (c *Collection) dropIndexes(names map[string]struct{}, all bool) (*Collecti
 }
 
 func (c *Collection) dropIndexesWithReplay(names map[string]struct{}, all bool, appliedIntent *backenddb.CommandWALIntent) (*CollectionMeta, error) {
-	return c.dropIndexesWithConstraintCheck(names, all, appliedIntent, false)
+	return c.dropIndexesWithConstraintCheck(names, all, appliedIntent, nil)
 }
 
-func (c *Collection) dropIndexesWithConstraintCheck(names map[string]struct{}, all bool, appliedIntent *backenddb.CommandWALIntent, requireConstraintUnique bool) (*CollectionMeta, error) {
+func (c *Collection) dropIndexesWithConstraintCheck(names map[string]struct{}, all bool, appliedIntent *backenddb.CommandWALIntent, expectedConstraints map[string]IndexDefinition) (*CollectionMeta, error) {
 	if c == nil {
 		return nil, errCollectionNil
 	}
@@ -7181,7 +7184,7 @@ func (c *Collection) dropIndexesWithConstraintCheck(names map[string]struct{}, a
 		if c.manager.isClosing() {
 			return nil, backenddb.ErrClosed
 		}
-		return c.nativeMutateIndexesWithConstraintCheck(nil, names, all, requireConstraintUnique)
+		return c.nativeMutateIndexesWithConstraintCheck(nil, names, all, expectedConstraints)
 	}
 	if c.db == nil {
 		return nil, errCollectionDBNil
@@ -7228,8 +7231,11 @@ func (c *Collection) dropIndexesWithConstraintCheck(names map[string]struct{}, a
 			continue
 		}
 		if _, ok := names[idx.Name]; ok {
-			if requireConstraintUnique && (!idx.Constraint || !idx.Unique) {
-				return nil, fmt.Errorf("%w: index %q is no longer a UNIQUE constraint on %q", ErrTxnConflict, idx.Name, baseMeta.Name)
+			if expectedConstraints != nil {
+				want := expectedConstraints[idx.Name]
+				if !idx.Constraint || !idx.Unique || !indexDefinitionValuesEqual(idx, want) {
+					return nil, fmt.Errorf("%w: index %q no longer matches expected UNIQUE constraint definition on %q", ErrTxnConflict, idx.Name, baseMeta.Name)
+				}
 			}
 			dropped++
 			clearedRootNames = append(clearedRootNames, collectionSecondaryRootName(baseMeta.Name, idx.Name))

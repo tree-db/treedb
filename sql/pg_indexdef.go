@@ -391,20 +391,15 @@ func (cache *pgIndexDefCache) load(ctx context.Context) (map[int64]resolvedPGInd
 				schema = ""
 				relName = meta.Name
 			}
-			if meta.Options.RowSchema != nil {
-				for _, sc := range meta.Options.RowSchema.Columns {
-					if sc.PrimaryKey {
-						putPGIndexDef(m, oids.get("pkey", meta.Name), resolvedPGIndexDef{
-							kind:   pgIndexKindBtree,
-							schema: schema,
-							table:  relName,
-							name:   relName + "_pkey",
-							unique: true,
-							cols:   []resolvedPGIndexCol{{name: sc.Name}},
-						})
-						break
-					}
-				}
+			if pkCol, ok := metaPrimaryKeyColumn(meta); ok {
+				putPGIndexDef(m, oids.get("pkey", meta.Name), resolvedPGIndexDef{
+					kind:   pgIndexKindBtree,
+					schema: schema,
+					table:  relName,
+					name:   relName + "_pkey",
+					unique: true,
+					cols:   []resolvedPGIndexCol{{name: pkCol}},
+				})
 			}
 			for _, idx := range meta.Indexes {
 				var idxCols []resolvedPGIndexCol

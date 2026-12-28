@@ -247,15 +247,10 @@ func buildCatalogOIDAllocator(cols []collections.CollectionMeta, views []catalog
 	}
 	for _, meta := range cols {
 		assign("table", meta.Name)
-		if meta.Options.RowSchema != nil {
-			for _, sc := range meta.Options.RowSchema.Columns {
-				if sc.PrimaryKey {
-					assign("pkey", meta.Name)
-					_, relName := splitCatalogRelationName(meta.Name)
-					assign("constraint", catalogTableObjectKey(meta.Name, relName+"_pkey"))
-					break
-				}
-			}
+		if _, ok := metaPrimaryKeyColumn(meta); ok {
+			assign("pkey", meta.Name)
+			_, relName := splitCatalogRelationName(meta.Name)
+			assign("constraint", catalogTableObjectKey(meta.Name, relName+"_pkey"))
 		}
 		idxNames := make([]string, 0, len(meta.Indexes)+len(meta.TextIndexes)+len(meta.VectorIndexes))
 		var uniqConstraintNames []string
@@ -1335,15 +1330,7 @@ func buildPGClassTable(ec *extendedExecCtx) (*memTable, error) {
 		schema, relName := splitCatalogRelationName(meta.Name)
 		nsOID := oids.get("namespace", schema)
 		catCols := catalogColumnsForMeta(meta)
-		hasPK := false
-		if meta.Options.RowSchema != nil {
-			for _, c := range meta.Options.RowSchema.Columns {
-				if c.PrimaryKey {
-					hasPK = true
-					break
-				}
-			}
-		}
+		_, hasPK := metaPrimaryKeyColumn(meta)
 		hasIdx := hasPK || len(meta.Indexes) > 0 || len(meta.TextIndexes) > 0 || len(meta.VectorIndexes) > 0
 		tbl.rows = append(tbl.rows, []query.Value{
 			query.Int64Value(oids.get("table", meta.Name)),
@@ -1490,20 +1477,15 @@ func buildPGIndexTable(ctx context.Context, mgr *collections.CollectionManager) 
 	oids := buildCatalogOIDAllocator(cols, views)
 	for _, meta := range cols {
 		relOID := oids.get("table", meta.Name)
-		if meta.Options.RowSchema != nil {
-			for _, sc := range meta.Options.RowSchema.Columns {
-				if sc.PrimaryKey {
-					tbl.rows = append(tbl.rows, []query.Value{
-						query.Int64Value(oids.get("pkey", meta.Name)),
-						query.Int64Value(relOID),
-						query.Int64Value(1),
-						query.BoolValue(true),
-						query.BoolValue(true),
-						query.BoolValue(true),
-					})
-					break
-				}
-			}
+		if _, ok := metaPrimaryKeyColumn(meta); ok {
+			tbl.rows = append(tbl.rows, []query.Value{
+				query.Int64Value(oids.get("pkey", meta.Name)),
+				query.Int64Value(relOID),
+				query.Int64Value(1),
+				query.BoolValue(true),
+				query.BoolValue(true),
+				query.BoolValue(true),
+			})
 		}
 		for _, idx := range meta.Indexes {
 			tbl.rows = append(tbl.rows, []query.Value{
@@ -1569,25 +1551,16 @@ func buildPGConstraintTable(ctx context.Context, mgr *collections.CollectionMana
 	oids := buildCatalogOIDAllocator(cols, views)
 	for _, meta := range cols {
 		schema, relName := splitCatalogRelationName(meta.Name)
-		if meta.Options.RowSchema != nil {
-			hasPK := false
-			for _, sc := range meta.Options.RowSchema.Columns {
-				if sc.PrimaryKey {
-					hasPK = true
-					break
-				}
-			}
-			if hasPK {
-				conName := relName + "_pkey"
-				tbl.rows = append(tbl.rows, []query.Value{
-					query.Int64Value(oids.get("constraint", catalogTableObjectKey(meta.Name, conName))),
-					query.StringValue(conName),
-					query.Int64Value(oids.get("namespace", schema)),
-					query.StringValue("p"),
-					query.Int64Value(oids.get("table", meta.Name)),
-					query.Int64Value(oids.get("pkey", meta.Name)),
-				})
-			}
+		if _, ok := metaPrimaryKeyColumn(meta); ok {
+			conName := relName + "_pkey"
+			tbl.rows = append(tbl.rows, []query.Value{
+				query.Int64Value(oids.get("constraint", catalogTableObjectKey(meta.Name, conName))),
+				query.StringValue(conName),
+				query.Int64Value(oids.get("namespace", schema)),
+				query.StringValue("p"),
+				query.Int64Value(oids.get("table", meta.Name)),
+				query.Int64Value(oids.get("pkey", meta.Name)),
+			})
 		}
 		for _, idx := range meta.Indexes {
 			if !idx.Constraint || !idx.Unique {

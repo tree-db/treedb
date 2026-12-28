@@ -220,15 +220,40 @@ func checkIndexNameNotConstraint(stmt *CreateIndexStmt, metas []collections.Coll
 	return nil
 }
 
-func addMetaConstraintRelationNames(set map[string]struct{}, meta collections.CollectionMeta) {
-	addMetaRelationNames(set, meta)
+// metaPrimaryKeyColumn returns the declared PRIMARY KEY column name for either
+// a RowSchema table or a DocumentConstraints table.
+func metaPrimaryKeyColumn(meta collections.CollectionMeta) (string, bool) {
 	if meta.Options.RowSchema != nil {
 		for _, col := range meta.Options.RowSchema.Columns {
 			if col.PrimaryKey {
-				set[bareTableQualifier(meta.Name)+"_pkey"] = struct{}{}
-				break
+				return col.Name, true
 			}
 		}
+		return "", false
+	}
+	if meta.Options.DocumentConstraints != nil {
+		for _, col := range meta.Options.DocumentConstraints.Columns {
+			if col.PrimaryKey {
+				return col.Name, true
+			}
+		}
+	}
+	return "", false
+}
+
+// metaPrimaryKeyRelationName returns bareTableQualifier(meta.Name)+"_pkey" when
+// meta declares a PRIMARY KEY column via RowSchema or DocumentConstraints.
+func metaPrimaryKeyRelationName(meta collections.CollectionMeta) (string, bool) {
+	if _, ok := metaPrimaryKeyColumn(meta); !ok {
+		return "", false
+	}
+	return bareTableQualifier(meta.Name) + "_pkey", true
+}
+
+func addMetaConstraintRelationNames(set map[string]struct{}, meta collections.CollectionMeta) {
+	addMetaRelationNames(set, meta)
+	if pkName, ok := metaPrimaryKeyRelationName(meta); ok {
+		set[pkName] = struct{}{}
 	}
 }
 

@@ -232,10 +232,10 @@ func TestPGSerialFailClosedConstraints(t *testing.T) {
 	ctx := context.Background()
 
 	badDDLs := []string{
-		"CREATE TABLE bad_doc (id SERIAL, name TEXT) ENGINE = document",
 		"CREATE TABLE bad_col (id SERIAL, name TEXT) ENGINE = column",
 		"CREATE TABLE bad_hyb (id SERIAL, name TEXT) ENGINE = hybrid WITH (document_format = 'json')",
 		"CREATE TABLE bad_null (id SERIAL NULL, name TEXT)",
+		"CREATE TABLE bad_doc_null (id SERIAL NULL, name TEXT) ENGINE = document",
 		"CREATE TABLE bad_num (x NUMERIC(0, 2))",
 		"CREATE TABLE bad_num2 (x NUMERIC(10, -1))",
 		"CREATE TABLE bad_int_param (x INT(10))",
@@ -246,14 +246,76 @@ func TestPGSerialFailClosedConstraints(t *testing.T) {
 		}
 	}
 
-	// Document table ALTER TABLE ADD COLUMN SERIAL must fail closed.
-	if _, err := db.ExecContext(ctx, "CREATE TABLE doc_t (name TEXT) ENGINE = document"); err != nil {
+	// Document table CREATE and empty-table ALTER TABLE with SERIAL/BIGSERIAL now persist DocumentConstraints.
+	dir := t.TempDir()
+	mgr1, cleanup1 := openNonWALBackendTestManager(t, dir)
+	db1 := tdbsql.OpenDB(mgr1)
+	if _, err := db1.ExecContext(ctx, "CREATE TABLE doc_ser (id BIGSERIAL PRIMARY KEY, name TEXT NOT NULL) ENGINE = document"); err != nil {
+		_ = db1.Close()
+		cleanup1()
+		t.Fatalf("CREATE TABLE doc_ser: %v", err)
+	}
+	if _, err := db1.ExecContext(ctx, "CREATE TABLE doc_t (name TEXT NOT NULL) ENGINE = document"); err != nil {
+		_ = db1.Close()
+		cleanup1()
 		t.Fatalf("CREATE TABLE doc_t: %v", err)
 	}
-	if _, err := db.ExecContext(ctx, "ALTER TABLE doc_t ADD COLUMN id SERIAL"); err == nil {
-		t.Fatalf("expected error adding SERIAL column to ENGINE = document table")
-	} else if !strings.Contains(err.Error(), "ENGINE = document") {
-		t.Fatalf("unexpected error: %v", err)
+	if _, err := db1.ExecContext(ctx, "ALTER TABLE doc_t ADD COLUMN id SERIAL"); err != nil {
+		_ = db1.Close()
+		cleanup1()
+		t.Fatalf("ALTER TABLE doc_t ADD COLUMN id SERIAL: %v", err)
+	}
+	if _, err := db1.ExecContext(ctx, "CREATE TABLE doc_s ENGINE = document"); err != nil {
+		_ = db1.Close()
+		cleanup1()
+		t.Fatalf("CREATE TABLE doc_s: %v", err)
+	}
+	if _, err := db1.ExecContext(ctx, "ALTER TABLE doc_s ADD COLUMN id SERIAL"); err != nil {
+		_ = db1.Close()
+		cleanup1()
+		t.Fatalf("ALTER TABLE doc_s ADD COLUMN id SERIAL: %v", err)
+	}
+	if _, err := db1.ExecContext(ctx, "CREATE TABLE doc_plain (name TEXT) ENGINE = document"); err != nil {
+		_ = db1.Close()
+		cleanup1()
+		t.Fatalf("CREATE TABLE doc_plain: %v", err)
+	}
+	if _, err := db1.ExecContext(ctx, "ALTER TABLE doc_plain ADD COLUMN id SERIAL"); err == nil || !strings.Contains(err.Error(), "document_constraints") {
+		_ = db1.Close()
+		cleanup1()
+		t.Fatalf("expected document_constraints rejection adding SERIAL to unconstrained doc_plain, got %v", err)
+	}
+	if err := db1.Close(); err != nil {
+		cleanup1()
+		t.Fatalf("db1.Close: %v", err)
+	}
+	cleanup1()
+
+	mgr2, cleanup2 := openNonWALBackendTestManager(t, dir)
+	defer cleanup2()
+	serCol, err := mgr2.OpenCollection("doc_ser")
+	if err != nil {
+		t.Fatalf("OpenCollection doc_ser: %v", err)
+	}
+	serDC := serCol.Meta().Options.DocumentConstraints
+	if serDC == nil || !serDC.OrderedPrimaryKeyIDs || len(serDC.Columns) != 2 || !serDC.Columns[0].AutoIncrement || !serDC.Columns[0].PrimaryKey || !serDC.Columns[0].NotNull {
+		t.Fatalf("unexpected doc_ser DocumentConstraints after reopen: %+v", serDC)
+	}
+	tCol, err := mgr2.OpenCollection("doc_t")
+	if err != nil {
+		t.Fatalf("OpenCollection doc_t: %v", err)
+	}
+	tDC := tCol.Meta().Options.DocumentConstraints
+	if tDC == nil || len(tDC.Columns) != 2 || tDC.Columns[1].Name != "id" || !tDC.Columns[1].AutoIncrement || !tDC.Columns[1].NotNull || tDC.Columns[1].Type != collections.RowColInt64 {
+		t.Fatalf("unexpected doc_t DocumentConstraints after reopen: %+v", tDC)
+	}
+	sCol, err := mgr2.OpenCollection("doc_s")
+	if err != nil {
+		t.Fatalf("OpenCollection doc_s: %v", err)
+	}
+	sDC := sCol.Meta().Options.DocumentConstraints
+	if sDC == nil || len(sDC.Columns) != 1 || sDC.Columns[0].Name != "id" || !sDC.Columns[0].AutoIncrement || !sDC.Columns[0].NotNull || sDC.Columns[0].Type != collections.RowColInt64 {
+		t.Fatalf("unexpected doc_s DocumentConstraints after reopen: %+v", sDC)
 	}
 }
 

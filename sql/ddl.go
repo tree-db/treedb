@@ -1233,7 +1233,7 @@ func execCreateTableWithCreatedLocked(ctx context.Context, mgr *collections.Coll
 	if err := recordCreateTableUserTypes(ctx, mgr, stmt); err != nil {
 		return err
 	}
-	if err := recordTableDefaultUserTypes(ctx, mgr, stmt.Name, meta.Options.RowSchema); err != nil {
+	if err := recordTableDefaultUserTypes(ctx, mgr, stmt.Name, defaultUserTypeSchemaFromMeta(meta)); err != nil {
 		return err
 	}
 	if stmt.PartitionBy != nil || stmt.PartitionOf != nil {
@@ -1692,22 +1692,47 @@ func buildCreateTableMetaWithProfile(
 		}
 
 		var initialVectorIndexes []collections.VectorIndexDefinition
+		var docConstraints *collections.DocumentConstraints
 
 		switch engine {
 		case collections.EngineDocument:
-			if hasPrimaryKey {
-				return fmt.Errorf("treedb/sql: PRIMARY KEY column %q is not supported on ENGINE = document", pkColName)
-			}
-			for _, col := range stmt.Columns {
-				if col.AutoIncrement {
-					return fmt.Errorf("treedb/sql: SERIAL/auto-increment constraint on column %q is not supported on ENGINE = document (use ENGINE = row or template_v1 ENGINE = hybrid)", col.Name)
-				}
-				if !col.Nullable {
-					return fmt.Errorf("treedb/sql: NOT NULL constraint on column %q is not supported on ENGINE = document (use ENGINE = row or template_v1 ENGINE = hybrid)", col.Name)
-				}
-			}
 			if hasColumnFilter {
 				return fmt.Errorf("treedb/sql: CREATE TABLE option \"columns\" is not supported for ENGINE = document")
+			}
+			hasDocConstraint := hasPrimaryKey
+			for _, col := range stmt.Columns {
+				if !col.Nullable || col.AutoIncrement || col.DefaultExpr != "" {
+					hasDocConstraint = true
+					break
+				}
+			}
+			if hasDocConstraint && len(stmt.Columns) > 0 {
+				cols := make([]collections.DocumentColumnConstraint, len(stmt.Columns))
+				for i, col := range stmt.Columns {
+					if mappedCols[i].arrayElemType != "" || strings.Contains(col.TypeName, "[]") {
+						return &SQLStateError{
+							Code:    "0A000",
+							Message: fmt.Sprintf("array column %q is not supported on ENGINE = document table with document_constraints", col.Name),
+						}
+					}
+					cols[i] = collections.DocumentColumnConstraint{
+						Name:          col.Name,
+						Type:          mappedCols[i].rowType,
+						DeclaredType:  declaredRowColumnType(col.TypeName, col.declaredType),
+						FoldName:      col.foldName,
+						NotNull:       !col.Nullable,
+						PrimaryKey:    col.PrimaryKey,
+						AutoIncrement: col.AutoIncrement,
+						DefaultExpr:   col.DefaultExpr,
+					}
+				}
+				docConstraints = &collections.DocumentConstraints{
+					Columns:              cols,
+					OrderedPrimaryKeyIDs: hasPrimaryKey && pkColName != "_id",
+				}
+				if err := collections.ValidateDocumentConstraints(docConstraints); err != nil {
+					return err
+				}
 			}
 
 		case collections.EngineRow:
@@ -1987,19 +2012,24 @@ func buildCreateTableMetaWithProfile(
 			if col.GeneratedExpr != "" && cfg.RowSchema == nil {
 				return fmt.Errorf("treedb/sql: GENERATED ALWAYS AS (...) STORED column %q is only supported on tables with a strict row schema (ENGINE = row or template_v1 ENGINE = hybrid)", col.Name)
 			}
-			if col.DefaultExpr != "" && cfg.RowSchema == nil {
+			if col.DefaultExpr != "" && cfg.RowSchema == nil && docConstraints == nil {
 				return fmt.Errorf("treedb/sql: DEFAULT expression on column %q is only supported on tables with a strict row schema (ENGINE = row or template_v1 ENGINE = hybrid)", col.Name)
 			}
 		}
 		if err := validateGeneratedColumnDefs(stmt.Name, stmt.Columns); err != nil {
 			return err
 		}
-		if cfg.RowSchema != nil {
+		if cfg.RowSchema != nil || docConstraints != nil {
 			for i, col := range stmt.Columns {
 				if col.DefaultExpr == "" {
 					continue
 				}
-				valCol := cfg.RowSchema.Columns[i]
+				var valCol collections.RowColumnDef
+				if cfg.RowSchema != nil {
+					valCol = cfg.RowSchema.Columns[i]
+				} else {
+					valCol = docConstraints.Columns[i].ToRowColumnDef()
+				}
 				if ut, isUT, uErr := lookupUserTypeForColumnDef(mgr, col); uErr != nil {
 					return uErr
 				} else if isUT {
@@ -2041,6 +2071,12 @@ func buildCreateTableMetaWithProfile(
 		opts, err := collections.CollectionOptionsForEngine(engine, cfg)
 		if err != nil {
 			return err
+		}
+		if docConstraints != nil {
+			if len(stmt.Columns) == 0 {
+				return errors.New("treedb/sql: document_constraints requires declared columns")
+			}
+			opts.DocumentConstraints = docConstraints
 		}
 		applyCreateTableOrderByOptions(&opts, stmt.OrderBy)
 		if (vectorRepresentation == collections.VectorIndexRepresentationCosineNormalizedF32V1 ||
@@ -5988,20 +6024,58 @@ func ExecAlterTableAddColumn(ctx context.Context, mgr *collections.CollectionMan
 			if colDef.Name == "_id" {
 				return fmt.Errorf("treedb/sql: declared column \"_id\" is only supported on tables with a strict row schema (ENGINE = row or template_v1 ENGINE = hybrid)")
 			}
+			if colDef.PrimaryKey {
+				return fmt.Errorf("treedb/sql: ALTER TABLE ADD COLUMN ... PRIMARY KEY on column %q is not supported on ENGINE = document", colDef.Name)
+			}
 			if isUUIDDeclaredType(colDef.TypeName) {
 				return &SQLStateError{
 					Code:    "0A000",
 					Message: fmt.Sprintf("UUID column %q is only supported on tables with a strict row schema (ENGINE = row or template_v1 ENGINE = hybrid)", colDef.Name),
 				}
 			}
-			if colDef.AutoIncrement {
-				return fmt.Errorf("treedb/sql: SERIAL/auto-increment constraint on column %q is not supported on ENGINE = document (use ENGINE = row or template_v1 ENGINE = hybrid)", colDef.Name)
-			}
 			if colDef.GeneratedExpr != "" {
 				return fmt.Errorf("treedb/sql: GENERATED ALWAYS AS (...) STORED column %q is not supported on ENGINE = document (use ENGINE = row or template_v1 ENGINE = hybrid)", colDef.Name)
 			}
+			existingDeclared := documentDeclaredAndConstrainedColumns(meta)
+			nextDC, dcErr := appendDocumentConstraintForAlter(meta, existingDeclared, colDef, mc)
+			if dcErr != nil {
+				return dcErr
+			}
+			docNonEmptyChecked := false
+			docNonEmpty := false
+			checkDocNonEmpty := func() (bool, error) {
+				if docNonEmptyChecked {
+					return docNonEmpty, nil
+				}
+				if col.RLSEnabled() {
+					p, ok := collections.PrincipalFromContext(ctx)
+					if !ok {
+						return false, collections.ErrRLSMissingPrincipal
+					}
+					if !p.AllowBypass {
+						return false, fmt.Errorf("%w: ALTER TABLE ADD COLUMN on RLS-enabled table %q requires an AllowBypass principal", collections.ErrRLSDenied, stmt.Table)
+					}
+				}
+				if _, sErr := col.ScanDocumentIDsFunc(1, func(_ []byte) (bool, error) {
+					docNonEmpty = true
+					return false, nil
+				}); sErr != nil {
+					return false, sErr
+				}
+				docNonEmptyChecked = true
+				return docNonEmpty, nil
+			}
 			if !colDef.Nullable {
-				return fmt.Errorf("treedb/sql: NOT NULL constraint on column %q is not supported on ENGINE = document (use ENGINE = row or template_v1 ENGINE = hybrid)", colDef.Name)
+				nonEmpty, nErr := checkDocNonEmpty()
+				if nErr != nil {
+					return nErr
+				}
+				if nonEmpty {
+					if colDef.AutoIncrement {
+						return fmt.Errorf("treedb/sql: cannot add SERIAL/auto-increment column %q to non-empty ENGINE = document table %q", colDef.Name, stmt.Table)
+					}
+					return fmt.Errorf("treedb/sql: cannot add NOT NULL column %q without default to non-empty table %q", colDef.Name, stmt.Table)
+				}
 			}
 			colUT, isUserType, uErr := lookupUserTypeForColumnDef(mgr, colDef)
 			if uErr != nil {
@@ -6010,14 +6084,11 @@ func ExecAlterTableAddColumn(ctx context.Context, mgr *collections.CollectionMan
 			var domainDefault query.Value
 			hasDomainDefault := false
 			if isUserType && colUT.Kind == UserTypeDomain {
-				docNonEmpty := false
-				if _, sErr := col.ScanDocumentIDsFunc(1, func(_ []byte) (bool, error) {
-					docNonEmpty = true
-					return false, nil
-				}); sErr != nil {
-					return sErr
+				nonEmpty, nErr := checkDocNonEmpty()
+				if nErr != nil {
+					return nErr
 				}
-				if docNonEmpty {
+				if nonEmpty {
 					dv, dErr := evalDomainDefaultQueryValueAndValidateContext(ctx, colUT, mgr)
 					if dErr != nil {
 						return dErr
@@ -6028,7 +6099,7 @@ func ExecAlterTableAddColumn(ctx context.Context, mgr *collections.CollectionMan
 					}
 				}
 			}
-			if err := execAlterDocumentTableAddColumnWithDefault(ctx, mgr, col, meta, stmt.Table, colDef.Name, hasDomainDefault, domainDefault); err != nil {
+			if err := execAlterDocumentTableAddColumnWithDefault(ctx, mgr, col, meta, stmt.Table, colDef.Name, nextDC, hasDomainDefault, domainDefault); err != nil {
 				return err
 			}
 			return addTableColumnUserType(ctx, mgr, stmt.Table, colDef)
@@ -6289,6 +6360,65 @@ func ExecAlterTableAddColumn(ctx context.Context, mgr *collections.CollectionMan
 	return nil
 }
 
+func defaultUserTypeSchemaFromMeta(meta collections.CollectionMeta) *collections.RowSchema {
+	if meta.Options.RowSchema != nil {
+		return meta.Options.RowSchema
+	}
+	if meta.Options.DocumentConstraints == nil || len(meta.Options.DocumentConstraints.Columns) == 0 {
+		return nil
+	}
+	cols := make([]collections.RowColumnDef, len(meta.Options.DocumentConstraints.Columns))
+	for i, c := range meta.Options.DocumentConstraints.Columns {
+		cols[i] = c.ToRowColumnDef()
+	}
+	return &collections.RowSchema{Columns: cols}
+}
+
+func appendDocumentConstraintForAlter(
+	meta collections.CollectionMeta,
+	existingDeclared []string,
+	colDef ColumnDef,
+	mc mappedSQLColumnType,
+) (*collections.DocumentConstraints, error) {
+	newCol := collections.DocumentColumnConstraint{
+		Name:          colDef.Name,
+		Type:          mc.rowType,
+		DeclaredType:  declaredRowColumnType(colDef.TypeName, colDef.declaredType),
+		FoldName:      colDef.foldName,
+		NotNull:       !colDef.Nullable,
+		AutoIncrement: colDef.AutoIncrement,
+	}
+	var nextDC *collections.DocumentConstraints
+	if meta.Options.DocumentConstraints != nil {
+		cols := make([]collections.DocumentColumnConstraint, len(meta.Options.DocumentConstraints.Columns)+1)
+		copy(cols, meta.Options.DocumentConstraints.Columns)
+		cols[len(meta.Options.DocumentConstraints.Columns)] = newCol
+		nextDC = &collections.DocumentConstraints{
+			Columns:              cols,
+			OrderedPrimaryKeyIDs: meta.Options.DocumentConstraints.OrderedPrimaryKeyIDs,
+		}
+	} else if !colDef.Nullable || colDef.AutoIncrement {
+		if len(existingDeclared) > 0 {
+			return nil, fmt.Errorf("treedb/sql: cannot add NOT NULL or SERIAL column %q to legacy ENGINE = document table without document_constraints metadata", colDef.Name)
+		}
+		nextDC = &collections.DocumentConstraints{
+			Columns: []collections.DocumentColumnConstraint{newCol},
+		}
+	}
+	if nextDC != nil {
+		if mc.arrayElemType != "" || strings.Contains(colDef.TypeName, "[]") {
+			return nil, &SQLStateError{
+				Code:    "0A000",
+				Message: fmt.Sprintf("array column %q is not supported on ENGINE = document table with document_constraints", colDef.Name),
+			}
+		}
+		if err := collections.ValidateDocumentConstraints(nextDC); err != nil {
+			return nil, err
+		}
+	}
+	return nextDC, nil
+}
+
 func execAlterDocumentTableAddColumn(
 	ctx context.Context,
 	mgr *collections.CollectionManager,
@@ -6297,7 +6427,7 @@ func execAlterDocumentTableAddColumn(
 	table string,
 	colName string,
 ) error {
-	return execAlterDocumentTableAddColumnWithDefault(ctx, mgr, col, meta, table, colName, false, query.NullValue())
+	return execAlterDocumentTableAddColumnWithDefault(ctx, mgr, col, meta, table, colName, meta.Options.DocumentConstraints, false, query.NullValue())
 }
 
 func execAlterDocumentTableAddColumnWithDefault(
@@ -6307,6 +6437,7 @@ func execAlterDocumentTableAddColumnWithDefault(
 	meta collections.CollectionMeta,
 	table string,
 	colName string,
+	nextDC *collections.DocumentConstraints,
 	hasDefault bool,
 	defaultVal query.Value,
 ) error {
@@ -6415,6 +6546,7 @@ func execAlterDocumentTableAddColumnWithDefault(
 		tempMeta := meta
 		tempMeta.Name = cand
 		tempMeta.Options.DeclaredColumns = &extended
+		tempMeta.Options.DocumentConstraints = nextDC
 		_, existed, cErr := mgr.CreateCollectionWithStatus(tempMeta)
 		if cErr != nil {
 			return cErr

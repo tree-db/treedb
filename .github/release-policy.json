@@ -536,7 +536,8 @@
     "examples/treedb_wasi": "wasip1/wasm reactor covered by vet-guards-and-wasm",
     "internal/browserfs": "js/wasm-only package",
     "internal/typedcolumn/simdgen": "nested avx2 code-generator module covered by nested-generators",
-    "internal/wasiport": "wasip1/wasm-only package"
+    "internal/wasiport": "wasip1/wasm-only package",
+    "query/simdgen": "nested avx2 code-generator module covered by nested-generators"
   },
   "native_packages": {
     "treedb.dev": 1,

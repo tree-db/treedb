@@ -64,3 +64,19 @@ func BenchmarkIndexNeedleFast_DotGoogleDot(b *testing.B) {
 		}
 	})
 }
+
+func TestIndexNeedleFastRepetitiveFallback(t *testing.T) {
+	// Repetitive input where both selected needle bytes match at every offset.
+	arena := bytes.Repeat([]byte{'b'}, 128<<10)
+	needle := append(bytes.Repeat([]byte{'b'}, 4095), 'a')
+	offA, offB := pickTwoByteOffsets(needle)
+	if got := indexNeedleFast(arena, needle, offA, offB); got != -1 {
+		t.Fatalf("got=%d want=-1 on non-matching repetitive arena", got)
+	}
+	// Place a real match past the false-positive fallback boundary.
+	targetPos := 100 << 10
+	copy(arena[targetPos:], needle)
+	if got := indexNeedleFast(arena, needle, offA, offB); got != targetPos {
+		t.Fatalf("got=%d want=%d on matching repetitive arena", got, targetPos)
+	}
+}

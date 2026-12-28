@@ -146,17 +146,22 @@ def linux_checks():
         )
     tracked = subprocess.check_output(["git", "ls-files", "-z"]).decode().split("\0")
     mods = [p for p in tracked if p.endswith("/go.mod")]
-    if mods != ["internal/typedcolumn/simdgen/go.mod"]:
+    expected_mods = [
+        "internal/typedcolumn/simdgen/go.mod",
+        "query/simdgen/go.mod",
+    ]
+    if mods != expected_mods:
         raise ValueError(f"review nested modules: {mods}")
-    run(
-        "go",
-        "test",
-        "-trimpath",
-        "-count=1",
-        "./...",
-        cwd=str(Path(mods[0]).parent),
-        env=pure,
-    )
+    for mod in mods:
+        run(
+            "go",
+            "test",
+            "-trimpath",
+            "-count=1",
+            "./...",
+            cwd=str(Path(mod).parent),
+            env=pure,
+        )
     files = [p for p in tracked if p.endswith(".go")]
     for offset in range(0, len(files), 100):
         bad = subprocess.check_output(

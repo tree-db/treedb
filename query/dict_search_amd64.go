@@ -30,6 +30,8 @@ func indexNeedleFast(arena, needle []byte, offA, offB int) int {
 	bA := needle[offA]
 	bB := needle[offB]
 	pos := 0
+	falsePos := 0
+	const maxPrefilterFalsePos = 8
 	totalCandidates := len(arena) - nLen + 1
 	for pos+32 <= totalCandidates {
 		bulkLimit := (totalCandidates - pos) &^ 31
@@ -42,7 +44,13 @@ func indexNeedleFast(arena, needle []byte, offA, offB int) int {
 		if bytes.Equal(arena[cand:cand+nLen], needle) {
 			return cand
 		}
+		falsePos++
 		pos = cand + 1
+		// Fall back to Go's Rabin-Karp / SIMD bytes.Index if the two-byte
+		// prefilter is non-selective on repetitive input (avoids O(N*M) scans).
+		if falsePos >= maxPrefilterFalsePos {
+			break
+		}
 	}
 	if pos < totalCandidates {
 		if rel := bytes.Index(arena[pos:], needle); rel >= 0 {

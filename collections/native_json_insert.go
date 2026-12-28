@@ -580,7 +580,11 @@ func (b *nativePrimaryBatchCore) releaseCharge(chargeSlot *uint64) bool {
 	return false
 }
 
-const nativeDualPrimaryBatchLeaseFreelistMax = 64
+// nativeDualPrimaryBatchLeaseFreelistMax bounds the strong freelist for
+// nativeDualPrimaryBatchLease structs. Sized at 512 (~768 KiB worst-case idle
+// RSS) so high-concurrency writer bursts plus queued asynchronous retirement
+// callbacks do not overflow the freelist into cold heap allocations.
+const nativeDualPrimaryBatchLeaseFreelistMax = 512
 
 type nativeDualPrimaryBatchLeaseFreelist struct {
 	mu    sync.Mutex

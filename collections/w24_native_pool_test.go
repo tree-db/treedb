@@ -11,7 +11,7 @@ import (
 	"treedb.dev/internal/txnhistory"
 )
 
-func TestW24_3_DualPrimaryBatchLeaseFreelistSurvivesGCAndCapsAt64(t *testing.T) {
+func TestW24_3_DualPrimaryBatchLeaseFreelistSurvivesGCAndCapsAtMax(t *testing.T) {
 	nativeDualPrimaryBatchLeasePool.drain()
 	defer nativeDualPrimaryBatchLeasePool.drain()
 
@@ -61,7 +61,10 @@ func TestW24_3_DualPrimaryBatchLeaseFreelistSurvivesGCAndCapsAt64(t *testing.T) 
 		t.Fatalf("dual-primary lease freelist round-trip allocated %.2f allocs/op, want 0", allocs)
 	}
 
-	// Verify hard 64-item cap and LIFO pop order.
+	// Verify hard cap (nativeDualPrimaryBatchLeaseFreelistMax = 512) and LIFO pop order.
+	if nativeDualPrimaryBatchLeaseFreelistMax != 512 {
+		t.Fatalf("nativeDualPrimaryBatchLeaseFreelistMax=%d, want 512", nativeDualPrimaryBatchLeaseFreelistMax)
+	}
 	nativeDualPrimaryBatchLeasePool.drain()
 	const extra = 16
 	held := make([]*nativeDualPrimaryBatchLease, nativeDualPrimaryBatchLeaseFreelistMax+extra)

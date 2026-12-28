@@ -5794,6 +5794,37 @@ func ExecTruncateTable(ctx context.Context, mgr *collections.CollectionManager, 
 }
 
 // ExecAlterTableAddColumn executes ALTER TABLE tbl ADD [COLUMN] col type [NULL | NOT NULL].
+func documentDeclaredAndConstrainedColumns(meta collections.CollectionMeta) []string {
+	var declared []string
+	if meta.Options.DeclaredColumns != nil {
+		declared = *meta.Options.DeclaredColumns
+	}
+	var constrained []collections.DocumentColumnConstraint
+	if meta.Options.DocumentConstraints != nil {
+		constrained = meta.Options.DocumentConstraints.Columns
+	}
+	if len(declared) == 0 && len(constrained) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(declared)+len(constrained))
+	seen := make(map[string]struct{}, len(declared)+len(constrained))
+	for _, name := range declared {
+		if _, ok := seen[name]; ok {
+			continue
+		}
+		seen[name] = struct{}{}
+		out = append(out, name)
+	}
+	for _, col := range constrained {
+		if _, ok := seen[col.Name]; ok {
+			continue
+		}
+		seen[col.Name] = struct{}{}
+		out = append(out, col.Name)
+	}
+	return out
+}
+
 func documentColumnExistsInMeta(meta collections.CollectionMeta, colName string) bool {
 	if meta.Options.DeclaredColumns != nil && slices.Contains(*meta.Options.DeclaredColumns, colName) {
 		return true
@@ -6211,10 +6242,7 @@ func execAlterDocumentTableAddColumnWithDefault(
 	if documentColumnExistsInMeta(meta, colName) {
 		return fmt.Errorf("treedb/sql: duplicate column %q in table %q", colName, table)
 	}
-	var existingDeclared []string
-	if meta.Options.DeclaredColumns != nil {
-		existingDeclared = *meta.Options.DeclaredColumns
-	}
+	existingDeclared := documentDeclaredAndConstrainedColumns(meta)
 
 	policy := col.RLSPolicy()
 	if policy.Enabled {

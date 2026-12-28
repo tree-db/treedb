@@ -587,7 +587,7 @@ func catalogColumnsForMeta(meta collections.CollectionMeta) []catalogColumnInfo 
 		}
 		return out
 	}
-	if meta.Options.DeclaredColumns != nil {
+	if meta.Options.DeclaredColumns != nil || (meta.Options.DocumentConstraints != nil && len(meta.Options.DocumentConstraints.Columns) > 0) {
 		typedByName := make(map[string]collections.ColumnStoreColumn)
 		if meta.Options.ColumnStore != nil {
 			for _, tc := range meta.Options.ColumnStore.Columns {
@@ -605,22 +605,43 @@ func catalogColumnsForMeta(meta collections.CollectionMeta) []catalogColumnInfo 
 				}
 			}
 		}
-		declared := *meta.Options.DeclaredColumns
+		constrainedByName := make(map[string]collections.DocumentColumnConstraint)
+		if meta.Options.DocumentConstraints != nil {
+			for _, cc := range meta.Options.DocumentConstraints.Columns {
+				constrainedByName[cc.Name] = cc
+			}
+		}
+		declared := documentDeclaredAndConstrainedColumns(meta)
 		out := make([]catalogColumnInfo, 0, len(declared))
 		for _, name := range declared {
 			oid, typlen, dataType, udtName := int64(25), int64(-1), "text", "text"
 			notNull := name == "_id"
-			if tc, ok := typedByName[name]; ok {
+			defaultExpr := ""
+			if cc, ok := constrainedByName[name]; ok {
+				rc := cc.ToRowColumnDef()
+				oid, typlen, dataType, udtName = rowColDefToCatalogMeta(rc)
+				if rc.Type == collections.RowColInt64 {
+					switch rowDeclaredSQLType(rc) {
+					case "SMALLINT":
+						oid, typlen, dataType, udtName = 21, 2, "smallint", "int2"
+					case "INTEGER":
+						oid, typlen, dataType, udtName = 23, 4, "integer", "int4"
+					}
+				}
+				notNull = notNull || !rc.Nullable || rc.PrimaryKey
+				defaultExpr = rc.DefaultExpr
+			} else if tc, ok := typedByName[name]; ok {
 				oid, typlen, dataType, udtName = typedColumnTypeToCatalogMeta(tc.ValueType)
 				notNull = notNull || !tc.Nullable
 			}
 			out = append(out, catalogColumnInfo{
-				name:     name,
-				oid:      oid,
-				typlen:   typlen,
-				notNull:  notNull,
-				dataType: dataType,
-				udtName:  udtName,
+				name:        name,
+				oid:         oid,
+				typlen:      typlen,
+				notNull:     notNull,
+				dataType:    dataType,
+				udtName:     udtName,
+				defaultExpr: defaultExpr,
 			})
 		}
 		return out

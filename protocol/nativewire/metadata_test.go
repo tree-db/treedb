@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"errors"
+	"net"
 	"reflect"
 	"strings"
 	"testing"
@@ -1750,6 +1752,83 @@ func TestClusteredCreateCollectionReplyCapabilityFiltering(t *testing.T) {
 	// Replicated response slice must remain untouched.
 	if !bytes.Equal(submitter.replicated, encodedV8) {
 		t.Fatal("clustered CreateCollection mutated replicated response bytes")
+	}
+}
+
+func TestClientCreateCollectionRequiresDocumentConstraintsCapability(t *testing.T) {
+	clientConn, serverConn := net.Pipe()
+	defer func() { _ = clientConn.Close() }()
+	defer func() { _ = serverConn.Close() }()
+
+	gotRequest := make(chan iwire.Header, 1)
+	serverDone := make(chan struct{})
+	go func() {
+		defer close(serverDone)
+		limits := iwire.DefaultLimits()
+		hdr, _, err := readFrame(serverConn, limits)
+		if err != nil {
+			t.Errorf("server readFrame(hello): %v", err)
+			return
+		}
+		if hdr.Type != iwire.FrameHello {
+			t.Errorf("first frame type = %d, want FrameHello", hdr.Type)
+			return
+		}
+		// Respond with FrameHelloOK omitting document_constraints_versions.
+		body, err := iwire.AppendSection(nil, iwire.Section{
+			ID:    iwire.SectionCapabilitySet,
+			Bytes: appendStringMap(nil, map[string]string{"protocol": "treedb-native-wire"}),
+		})
+		if err != nil {
+			t.Errorf("AppendSection: %v", err)
+			return
+		}
+		if err := writeFrame(serverConn, iwire.Header{Type: iwire.FrameHelloOK, StreamID: hdr.StreamID, RequestID: hdr.RequestID}, body); err != nil {
+			t.Errorf("writeFrame(HelloOK): %v", err)
+			return
+		}
+		// Wait briefly for any unexpected create frame.
+		_ = serverConn.SetReadDeadline(time.Now().Add(150 * time.Millisecond))
+		nextHdr, _, err := readFrame(serverConn, limits)
+		if err == nil {
+			gotRequest <- nextHdr
+		}
+	}()
+
+	client := NewClient(clientConn)
+	defer func() { _ = client.Close() }()
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	if err := client.Hello(ctx); err != nil {
+		t.Fatalf("Hello: %v", err)
+	}
+	if client.documentConstraintsNegotiated {
+		t.Fatal("client erroneously marked document_constraints negotiated")
+	}
+
+	_, err := client.CreateCollection(ctx, collections.CollectionMeta{
+		Name: "unnegotiated_dc",
+		Options: collections.CollectionOptions{
+			Engine:         collections.EngineDocument,
+			DocumentFormat: collections.DocumentFormatJSON,
+			DocumentConstraints: &collections.DocumentConstraints{
+				Columns: []collections.DocumentColumnConstraint{
+					{Name: "id", Type: collections.RowColInt64, NotNull: true, PrimaryKey: true},
+				},
+			},
+		},
+	})
+	if err == nil {
+		t.Fatal("CreateCollection with DocumentConstraints succeeded without negotiated capability, want ErrUnsupportedFeature")
+	}
+	var perr *iwire.ProtocolError
+	if !errors.As(err, &perr) || perr.Code != iwire.ErrUnsupportedFeature {
+		t.Fatalf("CreateCollection err = %v, want ErrUnsupportedFeature", err)
+	}
+	select {
+	case hdr := <-gotRequest:
+		t.Fatalf("unexpected frame sent to server without capability: %+v", hdr)
+	case <-serverDone:
 	}
 }
 

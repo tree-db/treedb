@@ -276,4 +276,59 @@ func TestDocumentConstraintsSQLWriteGuard(t *testing.T) {
 	if auditCount != 0 {
 		t.Fatalf("final doc_guard_audit count = %d, want 0", auditCount)
 	}
+
+	// 14. Catalog visibility: pg_attribute and information_schema.columns must
+	//     expose DocumentConstraints columns (even when DeclaredColumns is nil)
+	//     before ADD COLUMN, after autocommit ADD COLUMN, and after tx ADD COLUMN.
+	queryCols := func(querySQL string) []string {
+		t.Helper()
+		qRows, err := db.Query(querySQL)
+		if err != nil {
+			t.Fatalf("query %s: %v", querySQL, err)
+		}
+		defer func() { _ = qRows.Close() }()
+		var cols []string
+		for qRows.Next() {
+			var name string
+			if err := qRows.Scan(&name); err != nil {
+				t.Fatalf("scan %s: %v", querySQL, err)
+			}
+			cols = append(cols, name)
+		}
+		if err := qRows.Err(); err != nil {
+			t.Fatalf("rows %s: %v", querySQL, err)
+		}
+		return cols
+	}
+	assertCatalogCols := func(label string, want []string) {
+		t.Helper()
+		wantStr := strings.Join(want, ",")
+		pgCols := queryCols(`SELECT a.attname FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid WHERE c.relname = 'doc_guarded' AND a.attnum > 0 ORDER BY a.attnum`)
+		if got := strings.Join(pgCols, ","); got != wantStr {
+			t.Fatalf("%s pg_attribute columns = [%s], want [%s]", label, got, wantStr)
+		}
+		infoCols := queryCols(`SELECT column_name FROM information_schema.columns WHERE table_name = 'doc_guarded' ORDER BY ordinal_position`)
+		if got := strings.Join(infoCols, ","); got != wantStr {
+			t.Fatalf("%s information_schema.columns = [%s], want [%s]", label, got, wantStr)
+		}
+	}
+
+	assertCatalogCols("before ADD COLUMN", []string{"id", "name"})
+	if _, err := db.Exec(`ALTER TABLE doc_guarded ADD COLUMN note TEXT`); err != nil {
+		t.Fatalf("autocommit ADD COLUMN note: %v", err)
+	}
+	assertCatalogCols("after autocommit ADD COLUMN", []string{"id", "name", "note"})
+
+	txCat, err := db.Begin()
+	if err != nil {
+		t.Fatalf("Begin(txCat): %v", err)
+	}
+	if _, err := txCat.Exec(`ALTER TABLE doc_guarded ADD COLUMN extra TEXT`); err != nil {
+		_ = txCat.Rollback()
+		t.Fatalf("tx ADD COLUMN extra: %v", err)
+	}
+	if err := txCat.Commit(); err != nil {
+		t.Fatalf("Commit(txCat): %v", err)
+	}
+	assertCatalogCols("after tx ADD COLUMN", []string{"id", "name", "note", "extra"})
 }

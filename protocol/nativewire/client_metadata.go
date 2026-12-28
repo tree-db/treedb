@@ -39,6 +39,14 @@ func WithExpectedCatalogVersion(ctx context.Context, version uint64) context.Con
 }
 
 func (c *Client) CreateCollection(ctx context.Context, meta collections.CollectionMeta) (collections.CollectionMeta, error) {
+	if meta.Options.DocumentConstraints != nil {
+		c.mu.Lock()
+		negotiated := c.documentConstraintsNegotiated
+		c.mu.Unlock()
+		if !negotiated {
+			return collections.CollectionMeta{}, protocolError(iwire.ErrUnsupportedFeature, "server did not negotiate document_constraints support")
+		}
+	}
 	meta, err := normalizeClientCollectionMeta(meta)
 	if err != nil {
 		return collections.CollectionMeta{}, err

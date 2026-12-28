@@ -900,15 +900,7 @@ func (c *sqlConn) execAlterTableAddColumnInTx(ctx context.Context, stmt *AlterTa
 			if !colDef.Nullable {
 				return nil, fmt.Errorf("treedb/sql: NOT NULL constraint on column %q is not supported on ENGINE = document (use ENGINE = row or template_v1 ENGINE = hybrid)", colDef.Name)
 			}
-			var existingDeclared []string
-			if meta.Options.DeclaredColumns != nil {
-				existingDeclared = *meta.Options.DeclaredColumns
-			}
-			for _, existing := range existingDeclared {
-				if existing == colDef.Name {
-					return nil, fmt.Errorf("treedb/sql: duplicate column %q in table %q", colDef.Name, stmt.Table)
-				}
-			}
+			existingDeclared := documentDeclaredAndConstrainedColumns(meta)
 			if isUserType && colUT.Kind == UserTypeDomain {
 				docNonEmpty := false
 				if _, sErr := c.activeTx.Scan(stmt.Table, 1, func(_ collections.DocumentRecord) (bool, error) {

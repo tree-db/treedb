@@ -311,6 +311,7 @@ type columnBlockCachedDict struct {
 	allASCII      bool
 	sorted        bool
 	validUTF8     atomic.Int32             // 0=unknown, 1=valid, 2=invalid
+	hasNewline    atomic.Int32             // 0=unknown, 1=no, 2=yes
 	cacheRejected atomic.Bool              // true when an enabled cache rejected/skipped admission
 	runeLens      atomic.Pointer[[]uint32] // lazy, immutable once stored; nil unless validUTF8 && !allASCII
 	xxh3Hashes    atomic.Pointer[[]uint64] // lazy, immutable once stored; len == count(), xxh3.Hash per entry
@@ -353,6 +354,24 @@ func (d *columnBlockCachedDict) ensureValidUTF8() bool {
 		return true
 	}
 	d.validUTF8.Store(columnBlockDictUTF8Invalid)
+	return false
+}
+
+func (d *columnBlockCachedDict) ensureNoNewline() bool {
+	if d == nil {
+		return false
+	}
+	switch d.hasNewline.Load() {
+	case 1:
+		return true
+	case 2:
+		return false
+	}
+	if bytes.IndexByte(d.dictArena, '\n') < 0 {
+		d.hasNewline.Store(1)
+		return true
+	}
+	d.hasNewline.Store(2)
 	return false
 }
 

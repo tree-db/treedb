@@ -1,6 +1,7 @@
 package collections
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"errors"
@@ -60,27 +61,41 @@ func projectedColumnKindForValueType(vt ColumnStoreValueType) ProjectedColumnKin
 // without materializing a redundant Dict []string slice. Valid is nil when
 // every row in the batch is present and non-null.
 type ProjectedColumnSlice struct {
-	Name          string
-	Kind          ProjectedColumnKind
-	Int64s        []int64
-	Float64s      []float64
-	Bools         []bool
-	Strings       []string
-	Bytes         [][]byte
-	Dict          []string
-	DictBytes     [][]byte
-	DictArena     []byte   // contiguous backing bytes for DictBytes when non-nil
-	DictOffsets   []uint32 // len(DictBytes)+1 byte offsets into DictArena: DictBytes[i] == DictArena[DictOffsets[i]:DictOffsets[i+1]]
-	DictCodes     []int64
-	DictCodesU32  []uint32 // populated instead of DictCodes when AcceptDictCodesU32 is enabled and all codes fit in uint32; callers must never mutate
-	DictAllASCII  bool     // true when every byte in the dictionary values is 7-bit ASCII (< 0x80)
-	DictValidUTF8 bool     // true when every dictionary entry is known to be valid UTF-8 (always true when DictAllASCII is true; lazily validated for non-ASCII dictionaries when PopulateDictRuneLens is true)
-	DictImmutable bool     // true ONLY when DictArena and DictOffsets point directly into an immutable columnBlockCachedDict (never worker-reused scratch buffers), guaranteeing callers may retain read-only references to (DictArena, DictOffsets) across batches for the lifetime of the scan without copying string bytes
-	DictSorted    bool     // true when dictionary entries [0..N-1] are verified lexicographically non-decreasing (bytes.Compare(dict[i-1], dict[i]) <= 0 for all i)
-	DictRuneLens  []uint32 // read-only per-code UTF-8 rune lengths when PopulateDictRuneLens && DictValidUTF8 && !DictAllASCII
-	DictHashes    []uint64 // read-only per-code XXH3-64 hashes (empty string = xxh3.Hash(nil) = 0x2d06800538d394c2) when PopulateDictHashes is true
-	Valid         []bool
-	Missing       []bool // nil when no row in the batch is missing
+	Name           string
+	Kind           ProjectedColumnKind
+	Int64s         []int64
+	Float64s       []float64
+	Bools          []bool
+	Strings        []string
+	Bytes          [][]byte
+	Dict           []string
+	DictBytes      [][]byte
+	DictArena      []byte   // contiguous backing bytes for DictBytes when non-nil
+	DictOffsets    []uint32 // len(DictBytes)+1 byte offsets into DictArena: DictBytes[i] == DictArena[DictOffsets[i]:DictOffsets[i+1]]
+	DictCodes      []int64
+	DictCodesU32   []uint32               // populated instead of DictCodes when AcceptDictCodesU32 is enabled and all codes fit in uint32; callers must never mutate
+	DictAllASCII   bool                   // true when every byte in the dictionary values is 7-bit ASCII (< 0x80)
+	dictCachedDict *columnBlockCachedDict // private cached dictionary backing lazy metadata checks (DictHasNoNewline)
+	DictValidUTF8  bool                   // true when every dictionary entry is known to be valid UTF-8 (always true when DictAllASCII is true; lazily validated for non-ASCII dictionaries when PopulateDictRuneLens is true)
+	DictImmutable  bool                   // true ONLY when DictArena and DictOffsets point directly into an immutable columnBlockCachedDict (never worker-reused scratch buffers), guaranteeing callers may retain read-only references to (DictArena, DictOffsets) across batches for the lifetime of the scan without copying string bytes
+	DictSorted     bool                   // true when dictionary entries [0..N-1] are verified lexicographically non-decreasing (bytes.Compare(dict[i-1], dict[i]) <= 0 for all i)
+	DictRuneLens   []uint32               // read-only per-code UTF-8 rune lengths when PopulateDictRuneLens && DictValidUTF8 && !DictAllASCII
+	DictHashes     []uint64               // read-only per-code XXH3-64 hashes (empty string = xxh3.Hash(nil) = 0x2d06800538d394c2) when PopulateDictHashes is true
+	Valid          []bool
+	Missing        []bool // nil when no row in the batch is missing
+}
+
+// DictHasNoNewline reports whether no entry in DictArena contains '\n'.
+// For cache-backed dictionaries, the result is computed lazily on first call
+// and cached privately for reuse across subsequent scans.
+func (s *ProjectedColumnSlice) DictHasNoNewline() bool {
+	if s == nil || len(s.DictArena) == 0 {
+		return true
+	}
+	if s.dictCachedDict != nil {
+		return s.dictCachedDict.ensureNoNewline()
+	}
+	return bytes.IndexByte(s.DictArena, '\n') < 0
 }
 
 // ProjectedColumnBatch is a batch of projected columnar slices for one physical

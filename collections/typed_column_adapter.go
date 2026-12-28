@@ -14483,6 +14483,9 @@ func typedColumnAdapterScanZeroCopyGranulesWithCache(
 				dst.DictAllASCII = col.cachedProjectedDict.allASCII
 				dst.DictSorted = col.cachedProjectedDict.sorted
 				dst.DictImmutable = len(col.cachedProjectedDict.dictOffsets) > 1
+				if len(col.cachedProjectedDict.dictOffsets) > 1 {
+					dst.dictCachedDict = col.cachedProjectedDict
+				}
 				if scratch.populateDictRuneLens {
 					if !dst.DictAllASCII {
 						dst.DictRuneLens = cache.getOrBuildDictRuneLensCompact(compactPart, cachedColID, col.cachedProjectedDict)
@@ -14757,6 +14760,9 @@ func attachProjectedColumnDictForZeroCopy(
 		dst.DictAllASCII = col.cachedProjectedDict.allASCII
 		dst.DictSorted = col.cachedProjectedDict.sorted
 		dst.DictImmutable = len(col.cachedProjectedDict.dictOffsets) > 1
+		if len(col.cachedProjectedDict.dictOffsets) > 1 {
+			dst.dictCachedDict = col.cachedProjectedDict
+		}
 		if scratch.populateDictRuneLens {
 			if !dst.DictAllASCII {
 				dst.DictRuneLens = cache.getOrBuildDictRuneLensCompact(compactPart, cachedColID, col.cachedProjectedDict)
@@ -15470,6 +15476,9 @@ func typedColumnAdapterDecodeProjectedBatchWithCacheAndSkip(
 					dst.DictAllASCII = col.cachedProjectedDict.allASCII
 					dst.DictSorted = col.cachedProjectedDict.sorted
 					dst.DictImmutable = len(col.cachedProjectedDict.dictOffsets) > 1
+					if len(col.cachedProjectedDict.dictOffsets) > 1 {
+						dst.dictCachedDict = col.cachedProjectedDict
+					}
 					if scratch.populateDictRuneLens {
 						if !dst.DictAllASCII {
 							dst.DictRuneLens = cache.getOrBuildDictRuneLensCompact(compactPart, cachedColID, col.cachedProjectedDict)

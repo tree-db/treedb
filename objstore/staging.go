@@ -222,10 +222,16 @@ func StageSnapshotDir(ctx context.Context, dbDir string, opts StageDirOptions) (
 		return "", nil, fmt.Errorf("objstore: MaxBytes must be >= 0, got %d", opts.MaxBytes)
 	}
 	stagingRoot := strings.TrimSpace(opts.StagingRoot)
-	if stagingRoot != "" {
-		// Reject staging roots equal to or beneath dbDir BEFORE running
-		// Checkpoint or creating any directory inside dbDir.
-		if err := ValidateStagingRootAgainstDirs(filepath.Clean(stagingRoot), []string{dbDir}); err != nil {
+	effectiveRoot := stagingRoot
+	if effectiveRoot == "" {
+		effectiveRoot = os.TempDir()
+	}
+	if effectiveRoot != "" {
+		effectiveRoot = filepath.Clean(effectiveRoot)
+		// Reject staging roots (including the default OS temp dir) equal to or
+		// beneath dbDir BEFORE running Checkpoint or creating any directory
+		// inside dbDir.
+		if err := ValidateStagingRootAgainstDirs(effectiveRoot, []string{dbDir}); err != nil {
 			return "", nil, err
 		}
 	}
@@ -243,13 +249,15 @@ func StageSnapshotDir(ctx context.Context, dbDir string, opts StageDirOptions) (
 		return "", nil, fmt.Errorf("objstore: resolve snapshot source %q: %w", dbDir, err)
 	}
 
-	if stagingRoot != "" {
-		stagingRoot = filepath.Clean(stagingRoot)
+	if effectiveRoot != "" {
 		// Re-validate against the resolved source DB directory BEFORE creating
 		// any directory inside dbDir.
-		if err := ValidateStagingRootAgainstDirs(stagingRoot, []string{resolvedDir}); err != nil {
+		if err := ValidateStagingRootAgainstDirs(effectiveRoot, []string{resolvedDir}); err != nil {
 			return "", nil, err
 		}
+	}
+	if stagingRoot != "" {
+		stagingRoot = filepath.Clean(stagingRoot)
 		if err := os.MkdirAll(stagingRoot, 0o700); err != nil {
 			return "", nil, fmt.Errorf("objstore: create snapshot staging root %q: %w", stagingRoot, err)
 		}
@@ -274,7 +282,11 @@ func StageSnapshotDir(ctx context.Context, dbDir string, opts StageDirOptions) (
 	if rootErr != nil {
 		return "", nil, fmt.Errorf("objstore: lock snapshot staging root %q: %w", stagingRoot, rootErr)
 	}
-	stageDir, err := os.MkdirTemp(stagingRoot, snapshotStageDirPrefix+"*")
+	mktempRoot := stagingRoot
+	if mktempRoot == "" {
+		mktempRoot = effectiveRoot
+	}
+	stageDir, err := os.MkdirTemp(mktempRoot, snapshotStageDirPrefix+"*")
 	if err != nil {
 		releaseRoot()
 		return "", nil, fmt.Errorf("objstore: create snapshot stage dir: %w", err)

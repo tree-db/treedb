@@ -416,6 +416,27 @@ func TestStageSnapshot_RejectsStagingInsideDBDir(t *testing.T) {
 		cleanup()
 		t.Fatalf("expected error for symlinked nested stagingRoot, got dir=%q", dir)
 	}
+
+	// Empty StagingRoot with TMPDIR pointing inside dbDir must also be rejected
+	// without calling Checkpoint or creating any directory inside dbDir.
+	tmpInDB := filepath.Join(dbDir, "tmp")
+	t.Setenv("TMPDIR", tmpInDB)
+	tmpCheckpointCalled := false
+	if dir, cleanup, err := StageSnapshotDir(ctx, dbDir, StageDirOptions{
+		Checkpoint: func(context.Context) error {
+			tmpCheckpointCalled = true
+			return d.Checkpoint()
+		},
+	}); err == nil {
+		cleanup()
+		t.Fatalf("expected error for TMPDIR inside dbDir with empty StagingRoot, got dir=%q", dir)
+	}
+	if tmpCheckpointCalled {
+		t.Fatal("expected Checkpoint not to run when default TMPDIR is inside dbDir")
+	}
+	if _, err := os.Stat(tmpInDB); !os.IsNotExist(err) {
+		t.Fatalf("expected TMPDIR %q not created inside dbDir, stat err=%v", tmpInDB, err)
+	}
 }
 
 func TestSweepStaleSnapshotStageDirs(t *testing.T) {

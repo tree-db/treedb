@@ -12,7 +12,7 @@
     "engine": "v0.1.24",
     "mcp": "v0.5.1"
   },
-  "policy_sha256": "cf78a5a354f5d694565cb55fd235ddd4e1287dc7e896dc433034b4c85bdeae30",
+  "policy_sha256": "ca1d49d644fca0a737f329558cd4e736c2df93db0d9dda044f5a24524c0307d6",
   "release_id": "fixture-v0.1.24",
   "schema_version": 1
 }

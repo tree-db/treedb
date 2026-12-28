@@ -1507,21 +1507,36 @@ func checkFloatTypedAggSafe(acc *typedAggAccum, existing float64, hasExisting bo
 
 func readColumnStringBytes(col *collections.ProjectedColumnSlice, r int) ([]byte, bool) {
 	if col.DictBytes != nil {
-		c := col.DictCodes[r]
+		var c int64
+		if len(col.DictCodesU32) > r {
+			c = int64(col.DictCodesU32[r])
+		} else {
+			c = col.DictCodes[r]
+		}
 		if c < 0 || int(c) >= len(col.DictBytes) {
 			return nil, false
 		}
 		return col.DictBytes[c], true
 	}
 	if len(col.DictOffsets) > 1 {
-		c := col.DictCodes[r]
+		var c int64
+		if len(col.DictCodesU32) > r {
+			c = int64(col.DictCodesU32[r])
+		} else {
+			c = col.DictCodes[r]
+		}
 		if c < 0 || int(c)+1 >= len(col.DictOffsets) {
 			return nil, false
 		}
 		return col.DictArena[col.DictOffsets[c]:col.DictOffsets[c+1]], true
 	}
 	if col.Dict != nil {
-		c := col.DictCodes[r]
+		var c int64
+		if len(col.DictCodesU32) > r {
+			c = int64(col.DictCodesU32[r])
+		} else {
+			c = col.DictCodes[r]
+		}
 		if c < 0 || int(c) >= len(col.Dict) {
 			return nil, false
 		}
@@ -2422,7 +2437,7 @@ func classifyDistinctBatchSchema(
 			}
 		case collections.ProjectedColumnString:
 			if kc.DictBytes != nil || len(kc.DictOffsets) > 1 || kc.Dict != nil {
-				if len(kc.DictCodes) != n {
+				if len(kc.DictCodes) != n && len(kc.DictCodesU32) != n {
 					return nil, nil, false, false
 				}
 			} else if len(kc.Strings) != n {
@@ -2468,7 +2483,7 @@ func classifyDistinctBatchSchema(
 				return nil, nil, false, false
 			}
 			if sc.DictBytes != nil || len(sc.DictOffsets) > 1 || sc.Dict != nil {
-				if len(sc.DictCodes) != n {
+				if len(sc.DictCodes) != n && len(sc.DictCodesU32) != n {
 					return nil, nil, false, false
 				}
 			} else if len(sc.Strings) != n {
@@ -2517,7 +2532,7 @@ func validateDistinctBatchSchema(
 			}
 		case collections.ProjectedColumnString:
 			if kc.DictBytes != nil || len(kc.DictOffsets) > 1 || kc.Dict != nil {
-				if len(kc.DictCodes) != n {
+				if len(kc.DictCodes) != n && len(kc.DictCodesU32) != n {
 					return false
 				}
 			} else if len(kc.Strings) != n {
@@ -2555,7 +2570,7 @@ func validateDistinctBatchSchema(
 				return false
 			}
 			if sc.DictBytes != nil || len(sc.DictOffsets) > 1 || sc.Dict != nil {
-				if len(sc.DictCodes) != n {
+				if len(sc.DictCodes) != n && len(sc.DictCodesU32) != n {
 					return false
 				}
 			} else if len(sc.Strings) != n {

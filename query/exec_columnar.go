@@ -1407,6 +1407,16 @@ func (cp *CompiledPlan) execColumnarGroupBy(
 	hasPushedFilter := len(fastFilter) > 0
 	hasResidualFilter := len(residualFilter) > 0
 	hasFastFilter := hasPushedFilter && !hasResidualFilter
+	isCountOnlyFastPath := len(cp.groupKeys) == 0 && len(cp.preProject) == 0 && len(cp.groupAggs) == 1 && cp.groupAggs[0].op == AggCountStar && hasFastFilter
+	if isCountOnlyFastPath && len(zonePreds) > 0 && fastFilterHasDictPred(fastFilter) {
+		filteredZone := make([]collections.ColumnZonePredicate, 0, len(zonePreds))
+		for _, zp := range zonePreds {
+			if zp.Op != collections.ColumnZoneOpLike {
+				filteredZone = append(filteredZone, zp)
+			}
+		}
+		zonePreds = filteredZone
+	}
 	if hasPushedFilter {
 		bindColumnarFastPredsToZone(fastFilter, cp.columnarFields, zonePreds)
 	}
@@ -1449,6 +1459,7 @@ func (cp *CompiledPlan) execColumnarGroupBy(
 		SkipDictBytesMaterialization:  true,
 		PopulateDictRuneLens:          hasDictEvalPlan && dictEvalPlan.hasLenAgg,
 		PopulateDictHashes:            wantPopulateDictHashes(fastSingleStrKey || dictEvalRawStrKey),
+		AcceptDictCodesU32:            isCountOnlyFastPath && wantAcceptDictCodesU32(),
 		ZeroCopyGranules:              useZeroCopyGranules,
 		PreFilterColumns:              preFilter.preFilterColumns(),
 	}

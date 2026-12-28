@@ -1,0 +1,182 @@
+package query
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"strings"
+	"testing"
+
+	treedb "treedb.dev"
+	"treedb.dev/collections"
+)
+
+func TestQ22AndQ20_LazyLikeAndDictCodesU32(t *testing.T) {
+	ctx := context.Background()
+	d, cleanup, err := treedb.OpenBackendWithCachedLeafLog(treedb.Options{Dir: t.TempDir()})
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	defer func() {
+		_ = d.Close()
+		cleanup()
+	}()
+	mgr := collections.NewCollectionManager(d)
+	var colOpts collections.CollectionOptions
+	if err := json.Unmarshal([]byte(`{
+		"document_format": "json",
+		"primary_layout": "column_shredded",
+		"column_store": {
+			"enabled": true,
+			"retained_payload": "non-column",
+			"profile_support": "benchmark-relaxed",
+			"columns": [
+				{"name": "SearchPhrase", "path": "SearchPhrase", "value_type": "string", "dictionary": true, "nullable": false, "owner": "typed_column_part"},
+				{"name": "Title", "path": "Title", "value_type": "string", "dictionary": true, "nullable": false, "owner": "typed_column_part"},
+				{"name": "URL", "path": "URL", "value_type": "string", "dictionary": true, "nullable": false, "owner": "typed_column_part"},
+				{"name": "UserID", "path": "UserID", "value_type": "int64", "nullable": false, "owner": "typed_column_part"}
+			]
+		}
+	}`), &colOpts); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if _, err := mgr.CreateCollection(&collections.CollectionMeta{Name: "q22_q20", Options: colOpts}); err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	col, err := mgr.OpenCollection("q22_q20")
+	if err != nil {
+		t.Fatalf("open col: %v", err)
+	}
+
+	var ids, docs [][]byte
+	wantQ20 := int64(0)
+	wantQ22Groups := make(map[string]map[int64]struct{})
+	wantQ22MinURL := make(map[string]string)
+	wantQ22MinTitle := make(map[string]string)
+	wantQ22Cnt := make(map[string]int64)
+
+	for i := 0; i < 400; i++ {
+		phrase := ""
+		if i%3 != 0 {
+			phrase = fmt.Sprintf("query-%d", i%5)
+		}
+		title := fmt.Sprintf("Page %d", i)
+		if i%4 == 0 {
+			title = fmt.Sprintf("Google News %d", i%7)
+		}
+		url := fmt.Sprintf("https://example.org/p/%d", i%11)
+		if i%10 == 0 {
+			url = fmt.Sprintf("https://www.google.com/s/%d", i%3)
+		} else if i%15 == 0 {
+			url = fmt.Sprintf("https://blog.google/post/%d", i%2)
+		}
+		uid := int64(1000 + (i % 13))
+
+		ids = append(ids, []byte(fmt.Sprintf("r-%04d", i)))
+		docs = append(docs, []byte(fmt.Sprintf(`{"SearchPhrase":%q,"Title":%q,"URL":%q,"UserID":%d}`, phrase, title, url, uid)))
+
+		if strings.Contains(url, "google") {
+			wantQ20++
+		}
+		if phrase != "" && strings.Contains(title, "Google") && !strings.Contains(url, ".google.") {
+			if wantQ22Groups[phrase] == nil {
+				wantQ22Groups[phrase] = make(map[int64]struct{})
+				wantQ22MinURL[phrase] = url
+				wantQ22MinTitle[phrase] = title
+			}
+			wantQ22Groups[phrase][uid] = struct{}{}
+			if url < wantQ22MinURL[phrase] {
+				wantQ22MinURL[phrase] = url
+			}
+			if title < wantQ22MinTitle[phrase] {
+				wantQ22MinTitle[phrase] = title
+			}
+			wantQ22Cnt[phrase]++
+		}
+	}
+	if _, err := col.InsertBatch(ids, docs); err != nil {
+		t.Fatalf("InsertBatch: %v", err)
+	}
+
+	// Q20: COUNT(*) WHERE URL LIKE '%google%' (drops redundant LIKE zone scan + uses U32 codes).
+	q20 := QueryPlan{
+		Filter:  Like(Field("URL"), "%google%"),
+		GroupBy: &GroupBySpec{Aggs: []AggSpec{{Name: "c", Op: AggCountStar}}},
+	}
+	cp20, err := Compile(col, mgr, q20, QueryOptions{NullSemantics: NullSemanticsSQL, Workers: 2})
+	if err != nil {
+		t.Fatalf("compile q20: %v", err)
+	}
+	res20, err := cp20.Execute(ctx)
+	if err != nil {
+		t.Fatalf("exec q20: %v", err)
+	}
+	if len(res20.Rows) != 1 || res20.Rows[0].Values[0].I64 != wantQ20 {
+		t.Fatalf("q20 got=%+v want=%d", res20.Rows, wantQ20)
+	}
+
+	// Q22: lazy dict-LIKE + DictCodesU32 key and sibling string aggregates (MIN(URL), MIN(Title)).
+	q22 := QueryPlan{
+		Filter: And(
+			Neq(Field("SearchPhrase"), Lit(StringValue(""))),
+			And(
+				Like(Field("Title"), "%Google%"),
+				Not(Like(Field("URL"), "%.google.%")),
+			),
+		),
+		GroupBy: &GroupBySpec{
+			Keys: []NamedExpr{{Name: "SearchPhrase", Expr: Field("SearchPhrase")}},
+			Aggs: []AggSpec{
+				{Name: "u", Op: AggCountDistinct, Expr: Field("UserID")},
+				{Name: "mu", Op: AggMin, Expr: Field("URL")},
+				{Name: "mt", Op: AggMin, Expr: Field("Title")},
+				{Name: "c", Op: AggCountStar},
+			},
+		},
+		OrderBy: []OrderBySpec{{Expr: Field("c"), Desc: true}},
+	}
+	cp22, err := Compile(col, mgr, q22, QueryOptions{NullSemantics: NullSemanticsSQL, Workers: 2})
+	if err != nil {
+		t.Fatalf("compile q22: %v", err)
+	}
+	res22, err := cp22.Execute(ctx)
+	if err != nil {
+		t.Fatalf("exec q22: %v", err)
+	}
+	if len(res22.Rows) != len(wantQ22Groups) {
+		t.Fatalf("q22 rows=%d want=%d", len(res22.Rows), len(wantQ22Groups))
+	}
+	for _, row := range res22.Rows {
+		k := string(row.Values[0].Bytes)
+		if gotU := row.Values[1].I64; gotU != int64(len(wantQ22Groups[k])) {
+			t.Fatalf("q22 key=%q distinct=%d want=%d", k, gotU, len(wantQ22Groups[k]))
+		}
+		gotMU := string(row.Values[2].Bytes)
+		if gotMU != wantQ22MinURL[k] {
+			t.Fatalf("q22 key=%q minURL=%q want=%q", k, gotMU, wantQ22MinURL[k])
+		}
+		gotMT := string(row.Values[3].Bytes)
+		if gotMT != wantQ22MinTitle[k] {
+			t.Fatalf("q22 key=%q minTitle=%q want=%q", k, gotMT, wantQ22MinTitle[k])
+		}
+		if gotC := row.Values[4].I64; gotC != wantQ22Cnt[k] {
+			t.Fatalf("q22 key=%q count=%d want=%d", k, gotC, wantQ22Cnt[k])
+		}
+	}
+
+	// Verify readColumnStringBytes handles DictCodesU32 cleanly for all three dict forms.
+	arena := []byte("foobarbaz")
+	offsets := []uint32{0, 3, 6, 9}
+	colFlat := collections.ProjectedColumnSlice{DictArena: arena, DictOffsets: offsets, DictCodesU32: []uint32{2, 0, 1}}
+	if b, ok := readColumnStringBytes(&colFlat, 0); !ok || string(b) != "baz" {
+		t.Fatalf("readColumnStringBytes flat U32 got=(%q,%v) want=(baz,true)", b, ok)
+	}
+	colBytes := collections.ProjectedColumnSlice{DictBytes: [][]byte{[]byte("foo"), []byte("bar")}, DictCodesU32: []uint32{1, 0}}
+	if b, ok := readColumnStringBytes(&colBytes, 0); !ok || string(b) != "bar" {
+		t.Fatalf("readColumnStringBytes bytes U32 got=(%q,%v) want=(bar,true)", b, ok)
+	}
+	colStr := collections.ProjectedColumnSlice{Dict: []string{"foo", "bar"}, DictCodesU32: []uint32{1, 0}}
+	if b, ok := readColumnStringBytes(&colStr, 0); !ok || string(b) != "bar" {
+		t.Fatalf("readColumnStringBytes str U32 got=(%q,%v) want=(bar,true)", b, ok)
+	}
+}

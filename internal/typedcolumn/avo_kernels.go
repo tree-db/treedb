@@ -771,3 +771,115 @@ func unpackDeltaVarintsGeneric(out []int64, raw []byte, rows int, doubleDelta bo
 	}
 	return nil
 }
+
+// WidenInt8ToInt64 widens src into dst[:len(src)] using AVX2 VPMOVSXBQ when available.
+func WidenInt8ToInt64(dst []int64, src []int8) {
+	if len(src) == 0 {
+		return
+	}
+	_ = dst[len(src)-1]
+	widenInt8ToInt64(dst[:len(src)], src)
+}
+
+// WidenInt16ToInt64 widens src into dst[:len(src)] using AVX2 VPMOVSXWQ when available.
+func WidenInt16ToInt64(dst []int64, src []int16) {
+	if len(src) == 0 {
+		return
+	}
+	_ = dst[len(src)-1]
+	widenInt16ToInt64(dst[:len(src)], src)
+}
+
+// WidenInt32ToInt64 widens src into dst[:len(src)] using AVX2 VPMOVSXDQ when available.
+func WidenInt32ToInt64(dst []int64, src []int32) {
+	if len(src) == 0 {
+		return
+	}
+	_ = dst[len(src)-1]
+	widenInt32ToInt64(dst[:len(src)], src)
+}
+
+// WidenUint32ToInt64 zero-extends src into dst[:len(src)] using AVX2 VPMOVZXDQ when available.
+func WidenUint32ToInt64(dst []int64, src []uint32) {
+	if len(src) == 0 {
+		return
+	}
+	_ = dst[len(src)-1]
+	widenUint32ToInt64(dst[:len(src)], src)
+}
+
+func widenInt8ToInt64Generic(dst []int64, src []int8) {
+	n := len(src)
+	if n == 0 {
+		return
+	}
+	_ = dst[n-1]
+	_ = src[n-1]
+	i := 0
+	for ; i+3 < n; i += 4 {
+		dst[i] = int64(src[i])
+		dst[i+1] = int64(src[i+1])
+		dst[i+2] = int64(src[i+2])
+		dst[i+3] = int64(src[i+3])
+	}
+	for ; i < n; i++ {
+		dst[i] = int64(src[i])
+	}
+}
+
+func widenInt16ToInt64Generic(dst []int64, src []int16) {
+	n := len(src)
+	if n == 0 {
+		return
+	}
+	_ = dst[n-1]
+	_ = src[n-1]
+	i := 0
+	for ; i+3 < n; i += 4 {
+		dst[i] = int64(src[i])
+		dst[i+1] = int64(src[i+1])
+		dst[i+2] = int64(src[i+2])
+		dst[i+3] = int64(src[i+3])
+	}
+	for ; i < n; i++ {
+		dst[i] = int64(src[i])
+	}
+}
+
+func widenInt32ToInt64Generic(dst []int64, src []int32) {
+	n := len(src)
+	if n == 0 {
+		return
+	}
+	_ = dst[n-1]
+	_ = src[n-1]
+	i := 0
+	for ; i+3 < n; i += 4 {
+		dst[i] = int64(src[i])
+		dst[i+1] = int64(src[i+1])
+		dst[i+2] = int64(src[i+2])
+		dst[i+3] = int64(src[i+3])
+	}
+	for ; i < n; i++ {
+		dst[i] = int64(src[i])
+	}
+}
+
+func widenUint32ToInt64Generic(dst []int64, src []uint32) {
+	n := len(src)
+	if n == 0 {
+		return
+	}
+	_ = dst[n-1]
+	_ = src[n-1]
+	i := 0
+	for ; i+3 < n; i += 4 {
+		dst[i] = int64(src[i])
+		dst[i+1] = int64(src[i+1])
+		dst[i+2] = int64(src[i+2])
+		dst[i+3] = int64(src[i+3])
+	}
+	for ; i < n; i++ {
+		dst[i] = int64(src[i])
+	}
+}

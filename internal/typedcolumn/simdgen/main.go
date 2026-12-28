@@ -55,6 +55,12 @@ func main() {
 	genFilterUint8RangeMask()
 	genFilterUint16RangeMask()
 
+	// 8. AVX2 integer widening (int8/int16/int32/uint32 -> int64) for cached granule scans.
+	genWidenToInt64("widenInt8ToInt64AVX2", "*int8", 1, VPMOVSXBQ)
+	genWidenToInt64("widenInt16ToInt64AVX2", "*int16", 2, VPMOVSXWQ)
+	genWidenToInt64("widenInt32ToInt64AVX2", "*int32", 4, VPMOVSXDQ)
+	genWidenToInt64("widenUint32ToInt64AVX2", "*uint32", 4, VPMOVZXDQ)
+
 	Generate()
 }
 
@@ -1986,6 +1992,55 @@ func genFilterUint16RangeMask() {
 	Label("done")
 	VZEROUPPER()
 	Store(total, ReturnIndex(0))
+	RET()
+}
+
+// genWidenToInt64 emits an AVX2 widening kernel converting n elements of width
+// elemBytes (1, 2, or 4) from src into int64 lanes in dst using 4-way unrolled
+// VPMOVSXBQ / VPMOVSXWQ / VPMOVSXDQ / VPMOVZXDQ (16 elements/iter) plus a
+// 4-element tail loop. Caller guarantees len(dst) >= n and len(src) >= n and
+// handles any remaining n%4 tail elements.
+func genWidenToInt64(name, srcType string, elemBytes int, movInstr func(...Op)) {
+	TEXT(name, NOSPLIT, fmt.Sprintf("func(dst *int64, src %s, n int)", srcType))
+	Pragma("noescape")
+
+	dst := Load(Param("dst"), GP64())
+	src := Load(Param("src"), GP64())
+	n := Load(Param("n"), GP64())
+
+	y0, y1, y2, y3 := YMM(), YMM(), YMM(), YMM()
+
+	Label("loop16")
+	CMPQ(n, U32(16))
+	JL(LabelRef("loop4"))
+
+	movInstr(Mem{Base: src, Disp: 0}, y0)
+	movInstr(Mem{Base: src, Disp: 4 * elemBytes}, y1)
+	movInstr(Mem{Base: src, Disp: 8 * elemBytes}, y2)
+	movInstr(Mem{Base: src, Disp: 12 * elemBytes}, y3)
+	VMOVDQU(y0, Mem{Base: dst, Disp: 0})
+	VMOVDQU(y1, Mem{Base: dst, Disp: 32})
+	VMOVDQU(y2, Mem{Base: dst, Disp: 64})
+	VMOVDQU(y3, Mem{Base: dst, Disp: 96})
+
+	ADDQ(U32(16*elemBytes), src)
+	ADDQ(U32(128), dst)
+	SUBQ(U32(16), n)
+	JMP(LabelRef("loop16"))
+
+	Label("loop4")
+	CMPQ(n, U32(4))
+	JL(LabelRef("done"))
+
+	movInstr(Mem{Base: src}, y0)
+	VMOVDQU(y0, Mem{Base: dst})
+	ADDQ(U32(4*elemBytes), src)
+	ADDQ(U32(32), dst)
+	SUBQ(U32(4), n)
+	JMP(LabelRef("loop4"))
+
+	Label("done")
+	VZEROUPPER()
 	RET()
 }
 

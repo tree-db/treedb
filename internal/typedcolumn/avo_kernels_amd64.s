@@ -3064,3 +3064,151 @@ done:
 	VZEROUPPER
 	MOVQ DX, ret+32(FP)
 	RET
+
+// func widenInt8ToInt64AVX2(dst *int64, src *int8, n int)
+// Requires: AVX, AVX2
+TEXT ·widenInt8ToInt64AVX2(SB), NOSPLIT, $0-24
+	MOVQ dst+0(FP), AX
+	MOVQ src+8(FP), CX
+	MOVQ n+16(FP), DX
+
+loop16:
+	CMPQ      DX, $0x00000010
+	JL        loop4
+	VPMOVSXBQ (CX), Y0
+	VPMOVSXBQ 4(CX), Y1
+	VPMOVSXBQ 8(CX), Y2
+	VPMOVSXBQ 12(CX), Y3
+	VMOVDQU   Y0, (AX)
+	VMOVDQU   Y1, 32(AX)
+	VMOVDQU   Y2, 64(AX)
+	VMOVDQU   Y3, 96(AX)
+	ADDQ      $0x00000010, CX
+	ADDQ      $0x00000080, AX
+	SUBQ      $0x00000010, DX
+	JMP       loop16
+
+loop4:
+	CMPQ      DX, $0x00000004
+	JL        done
+	VPMOVSXBQ (CX), Y0
+	VMOVDQU   Y0, (AX)
+	ADDQ      $0x00000004, CX
+	ADDQ      $0x00000020, AX
+	SUBQ      $0x00000004, DX
+	JMP       loop4
+
+done:
+	VZEROUPPER
+	RET
+
+// func widenInt16ToInt64AVX2(dst *int64, src *int16, n int)
+// Requires: AVX, AVX2
+TEXT ·widenInt16ToInt64AVX2(SB), NOSPLIT, $0-24
+	MOVQ dst+0(FP), AX
+	MOVQ src+8(FP), CX
+	MOVQ n+16(FP), DX
+
+loop16:
+	CMPQ      DX, $0x00000010
+	JL        loop4
+	VPMOVSXWQ (CX), Y0
+	VPMOVSXWQ 8(CX), Y1
+	VPMOVSXWQ 16(CX), Y2
+	VPMOVSXWQ 24(CX), Y3
+	VMOVDQU   Y0, (AX)
+	VMOVDQU   Y1, 32(AX)
+	VMOVDQU   Y2, 64(AX)
+	VMOVDQU   Y3, 96(AX)
+	ADDQ      $0x00000020, CX
+	ADDQ      $0x00000080, AX
+	SUBQ      $0x00000010, DX
+	JMP       loop16
+
+loop4:
+	CMPQ      DX, $0x00000004
+	JL        done
+	VPMOVSXWQ (CX), Y0
+	VMOVDQU   Y0, (AX)
+	ADDQ      $0x00000008, CX
+	ADDQ      $0x00000020, AX
+	SUBQ      $0x00000004, DX
+	JMP       loop4
+
+done:
+	VZEROUPPER
+	RET
+
+// func widenInt32ToInt64AVX2(dst *int64, src *int32, n int)
+// Requires: AVX, AVX2
+TEXT ·widenInt32ToInt64AVX2(SB), NOSPLIT, $0-24
+	MOVQ dst+0(FP), AX
+	MOVQ src+8(FP), CX
+	MOVQ n+16(FP), DX
+
+loop16:
+	CMPQ      DX, $0x00000010
+	JL        loop4
+	VPMOVSXDQ (CX), Y0
+	VPMOVSXDQ 16(CX), Y1
+	VPMOVSXDQ 32(CX), Y2
+	VPMOVSXDQ 48(CX), Y3
+	VMOVDQU   Y0, (AX)
+	VMOVDQU   Y1, 32(AX)
+	VMOVDQU   Y2, 64(AX)
+	VMOVDQU   Y3, 96(AX)
+	ADDQ      $0x00000040, CX
+	ADDQ      $0x00000080, AX
+	SUBQ      $0x00000010, DX
+	JMP       loop16
+
+loop4:
+	CMPQ      DX, $0x00000004
+	JL        done
+	VPMOVSXDQ (CX), Y0
+	VMOVDQU   Y0, (AX)
+	ADDQ      $0x00000010, CX
+	ADDQ      $0x00000020, AX
+	SUBQ      $0x00000004, DX
+	JMP       loop4
+
+done:
+	VZEROUPPER
+	RET
+
+// func widenUint32ToInt64AVX2(dst *int64, src *uint32, n int)
+// Requires: AVX, AVX2
+TEXT ·widenUint32ToInt64AVX2(SB), NOSPLIT, $0-24
+	MOVQ dst+0(FP), AX
+	MOVQ src+8(FP), CX
+	MOVQ n+16(FP), DX
+
+loop16:
+	CMPQ      DX, $0x00000010
+	JL        loop4
+	VPMOVZXDQ (CX), Y0
+	VPMOVZXDQ 16(CX), Y1
+	VPMOVZXDQ 32(CX), Y2
+	VPMOVZXDQ 48(CX), Y3
+	VMOVDQU   Y0, (AX)
+	VMOVDQU   Y1, 32(AX)
+	VMOVDQU   Y2, 64(AX)
+	VMOVDQU   Y3, 96(AX)
+	ADDQ      $0x00000040, CX
+	ADDQ      $0x00000080, AX
+	SUBQ      $0x00000010, DX
+	JMP       loop16
+
+loop4:
+	CMPQ      DX, $0x00000004
+	JL        done
+	VPMOVZXDQ (CX), Y0
+	VMOVDQU   Y0, (AX)
+	ADDQ      $0x00000010, CX
+	ADDQ      $0x00000020, AX
+	SUBQ      $0x00000004, DX
+	JMP       loop4
+
+done:
+	VZEROUPPER
+	RET

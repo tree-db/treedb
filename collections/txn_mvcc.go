@@ -662,7 +662,7 @@ func (cs *txnCommitShardTable) pruneStaleIncremental(heldMask uint64, minSeq uin
 			completed := true
 			remainingCols := len(s.keyVerByCol)
 			for col, entry := range s.keyVerByCol {
-		m := entry.m
+				m := entry.m
 				remaining := budget - examined
 				if remaining <= 0 {
 					completed = false
@@ -908,7 +908,7 @@ func (cs *txnCommitShardTable) reset() {
 			s.freeKeyVerSlots = nil
 		} else {
 			for col, entry := range s.keyVerByCol {
-		m := entry.m
+				m := entry.m
 				if len(s.freeColMaps) >= txnMaxFreeColMaps {
 					break
 				}
@@ -3074,12 +3074,13 @@ type txnCollectionState struct {
 	hasWrites            bool
 
 	// Transactional DDL overlay state (staged in-memory until commit).
-	stagedCreated bool
-	stagedDropped bool
-	schemaAltered bool
-	indexAltered  bool
-	existedInSnap bool
-	oversizedMaps uint8
+	stagedCreated  bool
+	stagedDropped  bool
+	schemaAltered  bool
+	indexAltered   bool
+	existedInSnap  bool
+	droppedIndexes map[string]struct{}
+	oversizedMaps  uint8
 
 	// Cleared pooled maps/arena retained across transactions while keeping
 	// active staging fields lazily nil until actually needed.
@@ -3551,6 +3552,7 @@ type txnSavepointCollection struct {
 	schemaAltered      bool
 	indexAltered       bool
 	existedInSnap      bool
+	droppedIndexes     map[string]struct{}
 }
 
 // TxnStagedDDLState summarizes the staged DDL overlay state of a collection
@@ -8428,6 +8430,7 @@ func (tx *Transaction) Savepoint(name string) error {
 			schemaAltered:      st.schemaAltered,
 			indexAltered:       st.indexAltered,
 			existedInSnap:      st.existedInSnap,
+			droppedIndexes:     cloneStringSet(st.droppedIndexes),
 		}
 		return true
 	})
@@ -8550,6 +8553,7 @@ func (tx *Transaction) RollbackToSavepoint(name string) error {
 			st.schemaAltered = saved.schemaAltered
 			st.indexAltered = saved.indexAltered
 			st.existedInSnap = saved.existedInSnap
+			st.droppedIndexes = cloneStringSet(saved.droppedIndexes)
 			return true
 		} else if !st.existedInSnap {
 			cleanups = st.drainAndClearRebaseBatchesLocked(cleanups)
@@ -8573,6 +8577,7 @@ func (tx *Transaction) RollbackToSavepoint(name string) error {
 			st.stagedDropped = false
 			st.schemaAltered = false
 			st.indexAltered = false
+			st.droppedIndexes = nil
 			st.meta = st.origMeta
 			return true
 		}
@@ -11198,13 +11203,16 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 }
 
 type txnLegacyCollectionCommit struct {
-	col           *Collection
-	meta          CollectionMeta
-	catalog       *collectionCatalog
-	plan          *directBufferedInsertPlan
-	docCountDelta int64
-	startIndex    int
-	endIndex      int
+	col              *Collection
+	meta             CollectionMeta
+	catalog          *collectionCatalog
+	plan             *directBufferedInsertPlan
+	docCountDelta    int64
+	startIndex       int
+	endIndex         int
+	droppedMeta      bool
+	encodedMeta      []byte
+	clearedRootNames []string
 }
 
 func (tx *Transaction) commitLegacyLocked(ctx context.Context, replayIntent *backenddb.CommandWALIntent, validateOnly bool) (bool, error) {
@@ -11243,7 +11251,11 @@ func (tx *Transaction) commitLegacyInnerLocked(ctx context.Context, replayIntent
 		if domain == nil || domain.dropped.Load() || m.existingWriteDomainForCollection(name) != domain {
 			return ErrTxnConflict
 		}
-		schemaUnlocks = append(schemaUnlocks, st.col.lockCollectionSchemaRead())
+		if len(st.droppedIndexes) > 0 && !m.db.CommandWALEnabled() {
+			schemaUnlocks = append(schemaUnlocks, st.col.lockCollectionSchemaWrite())
+		} else {
+			schemaUnlocks = append(schemaUnlocks, st.col.lockCollectionSchemaRead())
+		}
 	}
 
 	mutationUnlocks := make([]collectionMutationUnlock, 0, len(allNames))
@@ -11465,13 +11477,53 @@ func (tx *Transaction) commitLegacyInnerLocked(ctx context.Context, replayIntent
 		}
 	}()
 
+	hasDroppedMeta := false
 	for _, colName := range allNames {
 		st := tx.lookupColLocked(colName)
-		if !st.hasWrites || len(st.writes) == 0 {
-			continue
-		}
 		cat := liveCatalogs[colName]
 		meta := cat.meta
+		var (
+			droppedMeta      bool
+			encodedMeta      []byte
+			clearedRootNames []string
+		)
+		if len(st.droppedIndexes) > 0 && !m.db.CommandWALEnabled() {
+			nextIndexes := make([]IndexDefinition, 0, len(meta.Indexes))
+			dropped := 0
+			for _, idx := range meta.Indexes {
+				if _, drop := st.droppedIndexes[idx.Name]; drop {
+					dropped++
+					clearedRootNames = append(clearedRootNames, collectionSecondaryRootName(meta.Name, idx.Name))
+					continue
+				}
+				nextIndexes = append(nextIndexes, idx)
+			}
+			if dropped != len(st.droppedIndexes) {
+				return ErrIndexNotFound
+			}
+			var nErr error
+			meta, nErr = normalizeCollectionMeta(CollectionMeta{
+				Name:          meta.Name,
+				Options:       meta.Options,
+				Indexes:       nextIndexes,
+				VectorIndexes: meta.VectorIndexes,
+				TextIndexes:   meta.TextIndexes,
+			})
+			if nErr != nil {
+				return nErr
+			}
+			if len(meta.Indexes) == 0 && persistIndexStateForDocumentFormat(cat.meta.Options.DocumentFormat) {
+				clearedRootNames = append(clearedRootNames, collectionIndexStateRootName(meta.Name))
+			}
+			encodedMeta, nErr = encodeCollectionMeta(meta)
+			if nErr != nil {
+				return nErr
+			}
+			droppedMeta = true
+		}
+		if (!st.hasWrites || len(st.writes) == 0) && !droppedMeta {
+			continue
+		}
 		planner, err := nativeJSONInsertPlanner(meta)
 		if err != nil {
 			return err
@@ -11565,7 +11617,23 @@ func (tx *Transaction) commitLegacyInnerLocked(ctx context.Context, replayIntent
 		}
 
 		if len(changed) == 0 {
+			if droppedMeta {
+				hasDroppedMeta = true
+				commits = append(commits, txnLegacyCollectionCommit{
+					col:              st.col,
+					meta:             meta,
+					catalog:          cat,
+					startIndex:       len(allOrdered),
+					endIndex:         len(allOrdered),
+					droppedMeta:      true,
+					encodedMeta:      encodedMeta,
+					clearedRootNames: clearedRootNames,
+				})
+			}
 			continue
+		}
+		if droppedMeta {
+			hasDroppedMeta = true
 		}
 		if !validateOnly && m.db.CommandWALEnabled() && replayIntent == nil {
 			var (
@@ -11657,13 +11725,16 @@ func (tx *Transaction) commitLegacyInnerLocked(ctx context.Context, replayIntent
 		}
 
 		commits = append(commits, txnLegacyCollectionCommit{
-			col:           st.col,
-			meta:          meta,
-			catalog:       cat,
-			plan:          plan,
-			docCountDelta: docCountDelta,
-			startIndex:    startIdx,
-			endIndex:      len(allOrdered),
+			col:              st.col,
+			meta:             meta,
+			catalog:          cat,
+			plan:             plan,
+			docCountDelta:    docCountDelta,
+			startIndex:       startIdx,
+			endIndex:         len(allOrdered),
+			droppedMeta:      droppedMeta,
+			encodedMeta:      encodedMeta,
+			clearedRootNames: clearedRootNames,
 		})
 	}
 
@@ -11671,7 +11742,7 @@ func (tx *Transaction) commitLegacyInnerLocked(ctx context.Context, replayIntent
 		return nil
 	}
 
-	if len(allOrdered) == 0 {
+	if len(allOrdered) == 0 && !hasDroppedMeta {
 		*legacyPublished = false
 		tx.addRebaseCommitStats(fastPathCount, rebasedCount)
 		if replayIntent != nil {
@@ -11732,8 +11803,16 @@ func (tx *Transaction) commitLegacyInnerLocked(ctx context.Context, replayIntent
 		}
 		for _, c := range commits {
 			cRootNames := allRootNames[c.startIndex:c.endIndex]
-			if err := c.col.addDocumentMutationGenerationUpdate(updates, c.meta, cRootNames); err != nil {
-				return nil, err
+			if c.droppedMeta {
+				updates[systemCollectionMetaKey(c.meta.Name)] = c.encodedMeta
+				for _, rootName := range c.clearedRootNames {
+					updates[systemCollectionRootKey(rootName)] = encodeRootID(0)
+				}
+			}
+			if len(cRootNames) > 0 {
+				if err := c.col.addDocumentMutationGenerationUpdate(updates, c.meta, cRootNames); err != nil {
+					return nil, err
+				}
 			}
 		}
 		// Only serialized Command-WAL publishes hold writeMu + commitMu
@@ -11744,7 +11823,16 @@ func (tx *Transaction) commitLegacyInnerLocked(ctx context.Context, replayIntent
 				preCommitSeq = state.CommitSeq
 			}
 		}
-		return buildSystemDeltaIterator(updates)
+		it, err := buildSystemDeltaIterator(updates)
+		if err != nil {
+			return nil, err
+		}
+		for _, c := range commits {
+			if c.droppedMeta {
+				it = clearTypedGraphBaseSchemaEntries(it, c.catalog.typedGraphBase)
+			}
+		}
+		return it, nil
 	}
 	if m.db.CommandWALEnabled() || replayIntent != nil {
 		intent = replayIntent
@@ -11783,11 +11871,20 @@ func (tx *Transaction) commitLegacyInnerLocked(ctx context.Context, replayIntent
 					return pubErr
 				})
 			})
-		} else {
+		} else if len(allOrdered) > 0 {
 			publishErr = retryOrderedRootPublishConflict(func() error {
 				var pubErr error
 				newSystemRoot, newRootIDs, pubErr = m.db.PublishOrderedRootDeltaBatchGroupWithSystemDeltaBuilder(
 					allOrdered,
+					buildSystemDelta,
+				)
+				return pubErr
+			})
+		} else {
+			publishErr = retryOrderedRootPublishConflict(func() error {
+				var pubErr error
+				newSystemRoot, newRootIDs, pubErr = m.db.PublishOrderedRootDeltaGroupWithSystemDeltaBuilder(
+					nil,
 					buildSystemDelta,
 				)
 				return pubErr
@@ -11819,7 +11916,21 @@ func (tx *Transaction) commitLegacyInnerLocked(ctx context.Context, replayIntent
 	for _, c := range commits {
 		cRootNames := allRootNames[c.startIndex:c.endIndex]
 		cRootIDs := newRootIDs[c.startIndex:c.endIndex]
-		nextCatalog := cloneCatalogWithRootUpdates(c.catalog, c.meta, cRootNames, cRootIDs)
+		var nextCatalog *collectionCatalog
+		if c.droppedMeta {
+			mergedNames := make([]string, 0, len(cRootNames)+len(c.clearedRootNames))
+			mergedIDs := make([]uint64, 0, len(cRootIDs)+len(c.clearedRootNames))
+			mergedNames = append(mergedNames, cRootNames...)
+			mergedIDs = append(mergedIDs, cRootIDs...)
+			for _, rn := range c.clearedRootNames {
+				mergedNames = append(mergedNames, rn)
+				mergedIDs = append(mergedIDs, 0)
+			}
+			c.col.setMeta(c.meta)
+			nextCatalog = cloneCatalogAfterSchemaChange(c.catalog, c.meta, mergedNames, mergedIDs)
+		} else {
+			nextCatalog = cloneCatalogWithRootUpdates(c.catalog, c.meta, cRootNames, cRootIDs)
+		}
 		c.col.rememberCatalogAtSystemRootWithCommitSeq(newSystemRoot, resolvedCommitSeq, nextCatalog)
 		if domain := c.col.writeDomain; domain != nil {
 			domain.loaded = true
@@ -12146,6 +12257,7 @@ func (tx *Transaction) StageDropCollection(name string) error {
 		st.stagedCreated = false
 		st.schemaAltered = false
 		st.indexAltered = false
+		st.droppedIndexes = nil
 		st.writes = nil
 		if st.hasAnyRebases() {
 			tx.rebaseSetSeq++
@@ -12181,6 +12293,7 @@ func (tx *Transaction) StageDropCollection(name string) error {
 	st.stagedCreated = false
 	st.schemaAltered = false
 	st.indexAltered = false
+	st.droppedIndexes = nil
 	st.writes = nil
 	if st.hasAnyRebases() {
 		tx.rebaseSetSeq++
@@ -12211,6 +12324,50 @@ func (tx *Transaction) StageIndexMeta(collectionName string, newMeta CollectionM
 	st.meta = *newMeta.copy()
 	st.indexAltered = true
 	return nil
+}
+
+// StageDropConstraintIndexes stages the removal of constraint-backed secondary
+// indexes on collectionName. On non-WAL legacy backends it returns
+// handledInCommit=true and commits the metadata update, cleared secondary root
+// pointers, and any transaction writes together atomically (without replacing
+// the table from a pinned snapshot). On Command-WAL backends it returns
+// handledInCommit=false so callers apply the drop after commit.
+func (tx *Transaction) StageDropConstraintIndexes(collectionName string, newMeta CollectionMeta, dropNames []string) (bool, error) {
+	tx.mu.Lock()
+	defer tx.mu.Unlock()
+	if tx.closed {
+		return false, ErrTxnClosed
+	}
+	if tx.opts.ReadOnly {
+		return false, ErrTxnReadOnly
+	}
+	st, err := tx.ensureCollectionLocked(collectionName)
+	if err != nil {
+		return false, err
+	}
+	st.meta = *newMeta.copy()
+	st.indexAltered = true
+	if tx.manager == nil || tx.manager.db == nil || tx.manager.db.CommandWALEnabled() || st.stagedCreated {
+		return false, nil
+	}
+	if st.droppedIndexes == nil {
+		st.droppedIndexes = make(map[string]struct{}, len(dropNames))
+	}
+	for _, name := range dropNames {
+		st.droppedIndexes[name] = struct{}{}
+	}
+	return true, nil
+}
+
+func cloneStringSet(src map[string]struct{}) map[string]struct{} {
+	if len(src) == 0 {
+		return nil
+	}
+	dst := make(map[string]struct{}, len(src))
+	for k := range src {
+		dst[k] = struct{}{}
+	}
+	return dst
 }
 
 // StageAlterMeta updates the staged CollectionMeta for collectionName within

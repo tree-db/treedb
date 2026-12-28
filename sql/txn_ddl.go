@@ -1191,14 +1191,17 @@ func (c *sqlConn) execAlterTableInTx(ctx context.Context, stmt *AlterTableStmt) 
 					newMeta.Indexes = append(newMeta.Indexes, ix)
 				}
 			}
-			if err := c.activeTx.StageIndexMeta(stmt.Table, newMeta); err != nil {
+			handledInCommit, err := c.activeTx.StageDropConstraintIndexes(stmt.Table, newMeta, dropNames)
+			if err != nil {
 				return nil, err
 			}
-			c.txDDLOps = append(c.txDDLOps, txDDLOp{
-				kind:      txDDLOpDropConstraint,
-				table:     stmt.Table,
-				dropNames: dropNames,
-			})
+			if !handledInCommit {
+				c.txDDLOps = append(c.txDDLOps, txDDLOp{
+					kind:      txDDLOpDropConstraint,
+					table:     stmt.Table,
+					dropNames: dropNames,
+				})
+			}
 			return driver.RowsAffected(0), nil
 		}
 		return nil, fmt.Errorf("%w: ALTER TABLE DROP/ALTER COLUMN requires a strict row schema (ENGINE = row or hybrid)", ErrUnsupportedSQL)
@@ -1918,7 +1921,7 @@ func (c *sqlConn) commitActiveTxWithDDL(
 					}
 				}
 			}
-		} else if st.SchemaAltered {
+		} else if st.SchemaAltered || st.IndexAltered {
 			stagedOverlaySet[st.Name] = true
 		}
 	}

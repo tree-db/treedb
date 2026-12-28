@@ -410,6 +410,10 @@ func TestCreateTableUniqueConstraints(t *testing.T) {
 				_ = txRB.Rollback()
 				t.Fatalf("txRB DROP CONSTRAINT: %v", err)
 			}
+			if _, err := txRB.Exec(`INSERT INTO doc_like_u (code) VALUES ('k1')`); err != nil {
+				_ = txRB.Rollback()
+				t.Fatalf("txRB duplicate INSERT after DROP CONSTRAINT: %v", err)
+			}
 			if err := txRB.Rollback(); err != nil {
 				t.Fatalf("txRB Rollback: %v", err)
 			}
@@ -452,23 +456,31 @@ func TestCreateTableUniqueConstraints(t *testing.T) {
 				_ = txConc.Rollback()
 				t.Fatalf("txConc DROP CONSTRAINT: %v", err)
 			}
+			// Same-transaction duplicate insert after DROP CONSTRAINT must commit cleanly
+			// while still preserving the concurrent insert from conn2.
+			if _, err := txConc.ExecContext(ctx, `INSERT INTO doc_like_u (code) VALUES ('k1')`); err != nil {
+				_ = txConc.Rollback()
+				t.Fatalf("txConc same-tx duplicate INSERT after DROP CONSTRAINT: %v", err)
+			}
 			if err := txConc.Commit(); err != nil {
 				t.Fatalf("txConc Commit: %v", err)
 			}
 			if afterLike := createTableLikeMeta(t, docMgr2, "doc_like_u"); len(afterLike.Indexes) != 0 {
 				t.Fatalf("expected doc_like_u constraint dropped after tx commit, got %+v", afterLike.Indexes)
 			}
-			var afterCnt, concRowCnt int64
+			var afterCnt, concRowCnt, dupRowCnt int64
 			if err := docDB2.QueryRow(`SELECT COUNT(*) FROM doc_like_u`).Scan(&afterCnt); err != nil {
 				t.Fatalf("SELECT COUNT after txConc: %v", err)
 			}
 			if err := docDB2.QueryRow(`SELECT COUNT(*) FROM doc_like_u WHERE code = 'concurrent_after_snap'`).Scan(&concRowCnt); err != nil {
 				t.Fatalf("SELECT concurrent row after txConc: %v", err)
 			}
-			if afterCnt != beforeCnt+1 || concRowCnt != 1 {
-				t.Fatalf("concurrent insert lost after DROP CONSTRAINT: before=%d after=%d concRowCnt=%d", beforeCnt, afterCnt, concRowCnt)
+			if err := docDB2.QueryRow(`SELECT COUNT(*) FROM doc_like_u WHERE code = 'k1'`).Scan(&dupRowCnt); err != nil {
+				t.Fatalf("SELECT duplicate k1 rows after txConc: %v", err)
 			}
-			alterMustExec(t, docDB2, `INSERT INTO doc_like_u (code) VALUES ('k1')`)
+			if afterCnt != beforeCnt+2 || concRowCnt != 1 || dupRowCnt != 2 {
+				t.Fatalf("unexpected row counts after DROP CONSTRAINT + same-tx dup insert: before=%d after=%d concRowCnt=%d dupRowCnt=%d", beforeCnt, afterCnt, concRowCnt, dupRowCnt)
+			}
 		})
 	}
 

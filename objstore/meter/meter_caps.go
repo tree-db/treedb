@@ -864,12 +864,20 @@ type (
 // an objstore.Backend whose static type implements the exact subset of optional
 // interfaces (VerifiedRangeBackend, GetWithETagBackend, ListBackend,
 // DeleteBackend, ConditionalBackend, StreamingPutBackend,
-// ConditionalStreamingPutBackend) implemented by inner.
+// ConditionalStreamingPutBackend) implemented by inner. WrapBackend counts
+// logical objstore.Backend calls; use NewProviderMeteredBackend to also track
+// wire HTTP attempts and throttled responses across retries and redirects.
 func WrapBackend(inner objstore.Backend, meta Meta) (objstore.Backend, *MeteredBackend) {
+	return wrapBackendWithMeter(inner, NewMeter(meta))
+}
+
+func wrapBackendWithMeter(inner objstore.Backend, meter *Meter) (objstore.Backend, *MeteredBackend) {
 	if inner == nil {
 		return nil, nil
 	}
-	meter := NewMeter(meta)
+	if meter == nil {
+		meter = NewMeter(Meta{})
+	}
 	base := &MeteredBackend{
 		inner: inner,
 		meter: meter,

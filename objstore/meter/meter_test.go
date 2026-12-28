@@ -518,8 +518,8 @@ func TestPutReader_PartialReadRecordsExactBytes(t *testing.T) {
 	}
 	snap := mb.Snapshot()
 	st := snap.Ops[OpPutReader]
-	if st.Calls != 1 || st.Errors != 1 || st.BytesIn != 7 || snap.TotalBytesUp != 7 {
-		t.Fatalf("unexpected PutReader stats: %+v totalUp=%d", st, snap.TotalBytesUp)
+	if st.Calls != 1 || st.Errors != 1 || st.BytesIn != 0 || snap.TotalBytesUp != 0 {
+		t.Fatalf("unexpected PutReader stats on error: %+v totalUp=%d, want calls=1 errors=1 bytesIn=0", st, snap.TotalBytesUp)
 	}
 }
 
@@ -677,8 +677,8 @@ func TestPutReaderIfAbsent_MetricsAndReplaySafety(t *testing.T) {
 		}
 		snap := mb.Snapshot()
 		st := snap.Ops[OpPutReaderIfAbsent]
-		if st.Calls != 1 || st.Errors != 1 || st.BytesIn != 7 || snap.TotalBytesUp != 7 {
-			t.Fatalf("unexpected PutReaderIfAbsent stats: %+v totalUp=%d", st, snap.TotalBytesUp)
+		if st.Calls != 1 || st.Errors != 1 || st.BytesIn != 0 || snap.TotalBytesUp != 0 {
+			t.Fatalf("unexpected PutReaderIfAbsent stats on error: %+v totalUp=%d, want calls=1 errors=1 bytesIn=0", st, snap.TotalBytesUp)
 		}
 	})
 
@@ -1501,5 +1501,176 @@ func TestStageIncrementalSnapshot_MeteredFailoverUsesPrimaryOnly(t *testing.T) {
 	}
 	if got := mb.Snapshot().TotalCalls; got == 0 {
 		t.Fatal("expected metered non-failover backend to record calls during StageIncrementalSnapshot")
+	}
+}
+
+// opaqueUnwrapWrapper implements Unwrap() objstore.Backend (like a key-scoping
+// wrapper) WITHOUT opting into UnwrapTransparentBackend().
+type opaqueUnwrapWrapper struct {
+	inner     objstore.Backend
+	statCalls atomic.Int64
+	getCalls  atomic.Int64
+	putCalls  atomic.Int64
+}
+
+func (w *opaqueUnwrapWrapper) Unwrap() objstore.Backend { return w.inner }
+
+func (w *opaqueUnwrapWrapper) Put(ctx context.Context, key string, data []byte, ct string) error {
+	w.putCalls.Add(1)
+	return w.inner.Put(ctx, key, data, ct)
+}
+
+func (w *opaqueUnwrapWrapper) Get(ctx context.Context, key string) ([]byte, error) {
+	w.getCalls.Add(1)
+	return w.inner.Get(ctx, key)
+}
+
+func (w *opaqueUnwrapWrapper) GetRange(ctx context.Context, key string, off, n int64) ([]byte, error) {
+	return w.inner.GetRange(ctx, key, off, n)
+}
+
+func (w *opaqueUnwrapWrapper) Stat(ctx context.Context, key string) (objstore.ObjectMeta, error) {
+	w.statCalls.Add(1)
+	return w.inner.Stat(ctx, key)
+}
+
+func TestStageIncrementalSnapshot_OpaqueUnwrapWrapperNotBypassed(t *testing.T) {
+	ctx := context.Background()
+	dbDir := filepath.Join(t.TempDir(), "db")
+	opts := treedb.OptionsForEmbedded(treedb.ProfileCommandWALDurable, dbDir)
+	opts.ValueLog.PointerThreshold = 64
+	d, err := treedb.Open(opts)
+	if err != nil {
+		t.Fatalf("treedb.Open: %v", err)
+	}
+	defer func() { _ = d.Close() }()
+	if err := d.SetSync([]byte("k1"), bytes.Repeat([]byte("opaque-unwrap-"), 128)); err != nil {
+		t.Fatalf("SetSync: %v", err)
+	}
+
+	primary := objstore.NewMemoryBackend()
+	fallback := objstore.NewMemoryBackend()
+	const prefix = "tenant/opaque"
+	prev, err := objstore.PublishSnapshot(ctx, d, dbDir, primary, prefix, objstore.PublishOptions{SnapshotID: "snap-1"})
+	if err != nil {
+		t.Fatalf("PublishSnapshot: %v", err)
+	}
+	fb, err := objstore.NewFailoverBackend(primary, fallback, objstore.FailoverOptions{FallbackOnNotFound: true})
+	if err != nil {
+		t.Fatalf("NewFailoverBackend: %v", err)
+	}
+	opaque := &opaqueUnwrapWrapper{inner: fb}
+	if _, err := objstore.StageIncrementalSnapshot(ctx, d, dbDir, opaque, prefix, prev, objstore.PublishOptions{
+		SnapshotID:         "snap-2",
+		VerifyPriorObjects: true,
+	}); err != nil {
+		t.Fatalf("StageIncrementalSnapshot: %v", err)
+	}
+	if opaque.putCalls.Load() == 0 && opaque.getCalls.Load() == 0 && opaque.statCalls.Load() == 0 {
+		t.Fatal("expected opaque wrapper implementing only Unwrap() (not UnwrapTransparentBackend()) NOT to be bypassed")
+	}
+}
+
+type failingRoundTripper struct {
+	err error
+}
+
+func (f failingRoundTripper) RoundTrip(*http.Request) (*http.Response, error) {
+	return nil, f.err
+}
+
+func TestPutReader_PrehashDoesNotCountOnTransportError(t *testing.T) {
+	transportErr := errors.New("dial tcp: connection refused")
+	wrapped, mb, err := NewProviderMeteredBackend(ProviderOptions{
+		Provider:        "custom",
+		Bucket:          "b",
+		Region:          "us-west-2",
+		EndpointURL:     "http://127.0.0.1:9",
+		AccessKeyID:     "AKIA",
+		SecretAccessKey: "SECRET",
+		UsePathStyle:    true,
+		HTTPClient:      &http.Client{Transport: failingRoundTripper{err: transportErr}},
+	})
+	if err != nil {
+		t.Fatalf("NewProviderMeteredBackend: %v", err)
+	}
+
+	payload := bytes.Repeat([]byte("prehash-"), 256) // 2 KiB (<= 16 MiB SigV4 pre-hash limit)
+	r1 := bytes.NewReader(payload)
+	if _, err := wrapped.(objstore.StreamingPutBackend).PutReader(context.Background(), "k1", r1, int64(len(payload)), "application/octet-stream"); err == nil {
+		t.Fatal("expected transport error from PutReader")
+	}
+	r2 := bytes.NewReader(payload)
+	if _, err := wrapped.(objstore.ConditionalStreamingPutBackend).PutReaderIfAbsent(context.Background(), "k2", r2, int64(len(payload)), "application/octet-stream"); err == nil {
+		t.Fatal("expected transport error from PutReaderIfAbsent")
+	}
+
+	snap := mb.Snapshot()
+	if st := snap.Ops[OpPutReader]; st.Calls != 1 || st.Errors != 1 || st.BytesIn != 0 {
+		t.Fatalf("PutReader stats = %+v, want calls=1 errors=1 bytesIn=0", st)
+	}
+	if st := snap.Ops[OpPutReaderIfAbsent]; st.Calls != 1 || st.Errors != 1 || st.BytesIn != 0 {
+		t.Fatalf("PutReaderIfAbsent stats = %+v, want calls=1 errors=1 bytesIn=0", st)
+	}
+	if snap.TotalBytesUp != 0 {
+		t.Fatalf("TotalBytesUp = %d, want 0 when transport fails before upload", snap.TotalBytesUp)
+	}
+}
+
+func TestNewProviderMeteredBackend_RangeRetry404To206WireAttempts(t *testing.T) {
+	payload := []byte("0123456789abcdef")
+	var attempts atomic.Int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := attempts.Add(1)
+		if r.Method == http.MethodGet && r.Header.Get("Range") != "" {
+			if n == 1 {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			w.Header().Set("ETag", `"etag-1"`)
+			w.Header().Set("Content-Range", fmt.Sprintf("bytes 0-5/%d", len(payload)))
+			w.WriteHeader(http.StatusPartialContent)
+			_, _ = w.Write(payload[:6])
+			return
+		}
+		w.WriteHeader(http.StatusBadRequest)
+	}))
+	defer srv.Close()
+
+	wrapped, mb, err := NewProviderMeteredBackend(ProviderOptions{
+		Provider:        "custom",
+		Bucket:          "b",
+		Region:          "us-west-2",
+		EndpointURL:     srv.URL,
+		AccessKeyID:     "AKIA",
+		SecretAccessKey: "SECRET",
+		UsePathStyle:    true,
+		HTTPClient:      srv.Client(),
+	})
+	if err != nil {
+		t.Fatalf("NewProviderMeteredBackend: %v", err)
+	}
+	got, err := wrapped.GetRange(context.Background(), "obj.bin", 0, 6)
+	if err != nil || string(got) != "012345" {
+		t.Fatalf("GetRange = (%q, %v), want (%q, nil)", got, err, "012345")
+	}
+
+	snap := mb.Snapshot()
+	if st := snap.Ops[OpGetRange]; st.Calls != 1 || st.Errors != 0 || st.BytesOut != 6 {
+		t.Fatalf("OpGetRange = %+v, want calls=1 errors=0 bytesOut=6", st)
+	}
+	if snap.HTTPGetHeadAttempts != 2 {
+		t.Fatalf("HTTPGetHeadAttempts = %d, want 2 (404 then 206)", snap.HTTPGetHeadAttempts)
+	}
+	wantGetCost := (2.0 / 1000.0) * S3StandardGetHeadUSDPer1000
+	cost := EstimateCostUSD(snap, 0)
+	if math.Abs(cost.GetHeadRequestsUSD-wantGetCost) > 1e-12 {
+		t.Fatalf("GetHeadRequestsUSD = %.12f, want %.12f (2 wire GET attempts)", cost.GetHeadRequestsUSD, wantGetCost)
+	}
+
+	// Delta must subtract HTTP attempt counters accurately.
+	delta := mb.Delta(snap)
+	if delta.HTTPGetHeadAttempts != 0 || delta.HTTPPutListAttempts != 0 || delta.HTTPThrottledAttempts != 0 {
+		t.Fatalf("expected zero delta HTTP attempts, got %+v", delta)
 	}
 }

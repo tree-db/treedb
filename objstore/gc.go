@@ -157,8 +157,8 @@ func parseManifestCreatedAt(raw string, fallback time.Time) time.Time {
 
 const maxBackendUnwrapDepth = 16
 
-type backendUnwrapper interface {
-	Unwrap() Backend
+type transparentBackendUnwrapper interface {
+	UnwrapTransparentBackend() Backend
 }
 
 func unwrapAuthoritativeBackend(b Backend) (Backend, error) {
@@ -178,8 +178,8 @@ func unwrapAuthoritativeBackend(b Backend) (Backend, error) {
 			sawFailover = true
 			continue
 		}
-		if uw, ok := cur.(backendUnwrapper); ok {
-			inner := uw.Unwrap()
+		if uw, ok := cur.(transparentBackendUnwrapper); ok {
+			inner := uw.UnwrapTransparentBackend()
 			if inner == nil {
 				return nil, errors.New("objstore: backend is nil")
 			}
@@ -188,7 +188,7 @@ func unwrapAuthoritativeBackend(b Backend) (Backend, error) {
 		}
 		break
 	}
-	if _, stillUW := cur.(backendUnwrapper); stillUW {
+	if _, stillUW := cur.(transparentBackendUnwrapper); stillUW {
 		return nil, errors.New("objstore: backend unwrap depth exceeded")
 	}
 	if _, stillFB := cur.(*FailoverBackend); stillFB {
@@ -202,9 +202,9 @@ func unwrapAuthoritativeBackend(b Backend) (Backend, error) {
 		// FailoverBackend is present so metering remains active during staging.
 		return b, nil
 	}
-	// When a FailoverBackend was found inside a wrapper, return its primary so
-	// staging never deduplicates against fallback. Callers wanting metered
-	// failover should meter primary and fallback separately and keep
+	// When a FailoverBackend was found inside a transparent wrapper, return its
+	// primary so staging never deduplicates against fallback. Callers wanting
+	// metered failover should meter primary and fallback separately and keep
 	// FailoverBackend outermost.
 	return lastPrimary, nil
 }

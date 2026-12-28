@@ -119,19 +119,22 @@ type CostEstimate struct {
 
 // Snapshot is an immutable point-in-time view of a Meter's counters.
 type Snapshot struct {
-	Provider         string             `json:"provider,omitempty"`
-	Region           string             `json:"region,omitempty"`
-	Bucket           string             `json:"bucket,omitempty"`
-	Prefix           string             `json:"prefix,omitempty"`
-	UptimeSec        float64            `json:"uptime_sec"`
-	Ops              map[string]OpStats `json:"ops"`
-	TotalCalls       uint64             `json:"total_calls"`
-	TotalErrors      uint64             `json:"total_errors"`
-	TotalNotFound    uint64             `json:"total_not_found"`
-	TotalThrottled   uint64             `json:"total_throttled"`
-	TotalBytesUp     uint64             `json:"total_bytes_up"`
-	TotalBytesDown   uint64             `json:"total_bytes_down"`
-	EstimatedCostUSD float64            `json:"estimated_cost_usd"`
+	Provider              string             `json:"provider,omitempty"`
+	Region                string             `json:"region,omitempty"`
+	Bucket                string             `json:"bucket,omitempty"`
+	Prefix                string             `json:"prefix,omitempty"`
+	UptimeSec             float64            `json:"uptime_sec"`
+	Ops                   map[string]OpStats `json:"ops"`
+	TotalCalls            uint64             `json:"total_calls"`
+	TotalErrors           uint64             `json:"total_errors"`
+	TotalNotFound         uint64             `json:"total_not_found"`
+	TotalThrottled        uint64             `json:"total_throttled"`
+	TotalBytesUp          uint64             `json:"total_bytes_up"`
+	TotalBytesDown        uint64             `json:"total_bytes_down"`
+	HTTPPutListAttempts   uint64             `json:"http_put_list_attempts,omitempty"`
+	HTTPGetHeadAttempts   uint64             `json:"http_get_head_attempts,omitempty"`
+	HTTPThrottledAttempts uint64             `json:"http_throttled_attempts,omitempty"`
+	EstimatedCostUSD      float64            `json:"estimated_cost_usd"`
 }
 
 type opCounters struct {
@@ -142,9 +145,12 @@ type opCounters struct {
 // Meter tracks per-operation coherent request, byte, error, throttle, and
 // latency metrics for an objstore.Backend.
 type Meter struct {
-	meta      Meta
-	startedAt time.Time
-	ops       [opCount]opCounters
+	meta                  Meta
+	startedAt             time.Time
+	ops                   [opCount]opCounters
+	httpPutListAttempts   atomic.Uint64
+	httpGetHeadAttempts   atomic.Uint64
+	httpThrottledAttempts atomic.Uint64
 }
 
 // NewMeter constructs a new Meter with the given non-secret metadata.
@@ -243,6 +249,9 @@ func (m *Meter) Snapshot() Snapshot {
 		snap.TotalBytesUp += st.BytesIn
 		snap.TotalBytesDown += st.BytesOut
 	}
+	snap.HTTPPutListAttempts = m.httpPutListAttempts.Load()
+	snap.HTTPGetHeadAttempts = m.httpGetHeadAttempts.Load()
+	snap.HTTPThrottledAttempts = m.httpThrottledAttempts.Load()
 	snap.EstimatedCostUSD = EstimateCostUSD(snap, 0).TotalEstimatedUSD
 	return snap
 }
@@ -293,12 +302,17 @@ func (m *Meter) Delta(prev Snapshot) Snapshot {
 		delta.TotalBytesUp += st.BytesIn
 		delta.TotalBytesDown += st.BytesOut
 	}
+	delta.HTTPPutListAttempts = subU64(cur.HTTPPutListAttempts, prev.HTTPPutListAttempts)
+	delta.HTTPGetHeadAttempts = subU64(cur.HTTPGetHeadAttempts, prev.HTTPGetHeadAttempts)
+	delta.HTTPThrottledAttempts = subU64(cur.HTTPThrottledAttempts, prev.HTTPThrottledAttempts)
 	delta.EstimatedCostUSD = EstimateCostUSD(delta, 0).TotalEstimatedUSD
 	return delta
 }
 
 // EstimateCostUSD computes estimated AWS S3 Standard (us-west-2) cost for the
-// request/egress volume in snap and the given storedBytes.
+// request/egress volume in snap and the given storedBytes. When wire HTTP
+// attempt counters are populated (via NewProviderMeteredBackend), billing uses
+// exact wire attempts instead of logical Backend call counts.
 func EstimateCostUSD(snap Snapshot, storedBytes int64) CostEstimate {
 	var storageUSD float64
 	if storedBytes > 0 {
@@ -307,14 +321,19 @@ func EstimateCostUSD(snap Snapshot, storedBytes int64) CostEstimate {
 
 	var putListCalls uint64
 	var getHeadCalls uint64
-	for op, st := range snap.Ops {
-		switch op {
-		case OpPut, OpPutReader, OpPutIfAbsent, OpPutIfMatch, OpPutReaderIfAbsent, OpList:
-			putListCalls += st.Calls
-		case OpGet, OpGetWithETag, OpGetRange, OpGetRangeVerified, OpStat:
-			getHeadCalls += st.Calls
-		case OpDelete:
-			// DELETE requests are free on S3.
+	if snap.HTTPPutListAttempts > 0 || snap.HTTPGetHeadAttempts > 0 {
+		putListCalls = snap.HTTPPutListAttempts
+		getHeadCalls = snap.HTTPGetHeadAttempts
+	} else {
+		for op, st := range snap.Ops {
+			switch op {
+			case OpPut, OpPutReader, OpPutIfAbsent, OpPutIfMatch, OpPutReaderIfAbsent, OpList:
+				putListCalls += st.Calls
+			case OpGet, OpGetWithETag, OpGetRange, OpGetRangeVerified, OpStat:
+				getHeadCalls += st.Calls
+			case OpDelete:
+				// DELETE requests are free on S3.
+			}
 		}
 	}
 
@@ -528,9 +547,11 @@ func isASCIIDigit(b byte) bool {
 }
 
 // MeteredBackend wraps only the 4 base objstore.Backend methods (Put, Get,
-// GetRange, Stat) plus Unwrap, Snapshot, and Delta. Call WrapBackend so the
-// returned objstore.Backend statically matches the exact optional-interface
-// subset implemented by inner.
+// GetRange, Stat) plus Unwrap, UnwrapTransparentBackend, Snapshot, and Delta.
+// Call WrapBackend so the returned objstore.Backend statically matches the
+// exact optional-interface subset implemented by inner. WrapBackend counts
+// logical objstore.Backend calls; use NewProviderMeteredBackend to also track
+// wire HTTP attempts and throttled responses across retries and redirects.
 type MeteredBackend struct {
 	inner objstore.Backend
 	meter *Meter
@@ -542,6 +563,13 @@ func (b *MeteredBackend) Unwrap() objstore.Backend {
 		return nil
 	}
 	return b.inner
+}
+
+// UnwrapTransparentBackend declares to objstore.unwrapAuthoritativeBackend that
+// MeteredBackend does not alter keys or backend semantics, allowing safe
+// detection of nested *objstore.FailoverBackend wrappers.
+func (b *MeteredBackend) UnwrapTransparentBackend() objstore.Backend {
+	return b.Unwrap()
 }
 
 // Snapshot returns a point-in-time Snapshot of the meter counters.
@@ -913,8 +941,12 @@ func (c capStreamingPut) PutReader(ctx context.Context, key string, r io.Reader,
 		etag, err = c.sp.PutReader(ctx, key, nil, size, contentType)
 	}
 	var bytesIn uint64
-	if bc != nil {
-		bytesIn = bc.bytesRead()
+	if err == nil {
+		if size >= 0 {
+			bytesIn = uint64(size)
+		} else if bc != nil {
+			bytesIn = bc.bytesRead()
+		}
 	}
 	c.spMeter.record(opPutReader, bytesIn, 0, time.Since(start), err)
 	return etag, err
@@ -940,11 +972,42 @@ func (c capConditionalStreamingPut) PutReaderIfAbsent(ctx context.Context, key s
 		etag, err = c.csp.PutReaderIfAbsent(ctx, key, nil, size, contentType)
 	}
 	var bytesIn uint64
-	if bc != nil {
-		bytesIn = bc.bytesRead()
+	if err == nil {
+		if size >= 0 {
+			bytesIn = uint64(size)
+		} else if bc != nil {
+			bytesIn = bc.bytesRead()
+		}
 	}
 	c.cspMeter.record(opPutReaderIfAbsent, bytesIn, 0, time.Since(start), err)
 	return etag, err
+}
+
+type httpAttemptRoundTripper struct {
+	base  http.RoundTripper
+	meter *Meter
+}
+
+func (rt *httpAttemptRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	resp, err := rt.base.RoundTrip(req)
+	if rt.meter != nil && req != nil {
+		switch req.Method {
+		case http.MethodGet, http.MethodHead:
+			if req.URL != nil && req.URL.Query().Get("list-type") == "2" {
+				rt.meter.httpPutListAttempts.Add(1)
+			} else {
+				rt.meter.httpGetHeadAttempts.Add(1)
+			}
+		case http.MethodPut, http.MethodPost:
+			rt.meter.httpPutListAttempts.Add(1)
+		case http.MethodDelete:
+			// DELETE requests are free on S3.
+		}
+		if resp != nil && isThrottleStatus(resp.StatusCode) {
+			rt.meter.httpThrottledAttempts.Add(1)
+		}
+	}
+	return resp, err
 }
 
 // ProviderOptions configures NewProviderMeteredBackend across supported
@@ -964,7 +1027,11 @@ type ProviderOptions struct {
 }
 
 // NewProviderMeteredBackend constructs the requested S3-compatible objstore
-// backend and wraps it with a capability-exact MeteredBackend.
+// backend and wraps it with a capability-exact MeteredBackend. It clones
+// opts.HTTPClient (never mutating the caller's client) and installs an
+// attempt-counting RoundTripper so Snapshot.HTTPPutListAttempts,
+// Snapshot.HTTPGetHeadAttempts, and Snapshot.HTTPThrottledAttempts capture
+// wire retries and redirects for accurate EstimateCostUSD billing.
 func NewProviderMeteredBackend(opts ProviderOptions) (objstore.Backend, *MeteredBackend, error) {
 	provider := strings.ToLower(strings.TrimSpace(opts.Provider))
 	bucket := strings.TrimSpace(opts.Bucket)
@@ -975,6 +1042,27 @@ func NewProviderMeteredBackend(opts ProviderOptions) (objstore.Backend, *Metered
 	secretKey := strings.TrimSpace(opts.SecretAccessKey)
 	sessionToken := strings.TrimSpace(opts.SessionToken)
 	prefix := strings.TrimSpace(opts.Prefix)
+
+	meta := Meta{
+		Provider: provider,
+		Region:   region,
+		Bucket:   bucket,
+		Prefix:   prefix,
+	}
+	m := NewMeter(meta)
+
+	var clonedClient http.Client
+	if opts.HTTPClient != nil {
+		clonedClient = *opts.HTTPClient
+	}
+	baseRT := clonedClient.Transport
+	if baseRT == nil {
+		baseRT = http.DefaultTransport
+	}
+	if baseRT == nil {
+		baseRT = &http.Transport{}
+	}
+	clonedClient.Transport = &httpAttemptRoundTripper{base: baseRT, meter: m}
 
 	var (
 		inner objstore.Backend
@@ -991,9 +1079,7 @@ func NewProviderMeteredBackend(opts ProviderOptions) (objstore.Backend, *Metered
 		if sessionToken != "" {
 			popts = append(popts, objstore.WithSessionToken(sessionToken))
 		}
-		if opts.HTTPClient != nil {
-			popts = append(popts, objstore.WithHTTPClient(opts.HTTPClient))
-		}
+		popts = append(popts, objstore.WithHTTPClient(&clonedClient))
 		inner, err = objstore.NewS3Backend(region, bucket, accessKey, secretKey, popts...)
 
 	case "r2":
@@ -1011,9 +1097,7 @@ func NewProviderMeteredBackend(opts ProviderOptions) (objstore.Backend, *Metered
 			if sessionToken != "" {
 				popts = append(popts, objstore.WithSessionToken(sessionToken))
 			}
-			if opts.HTTPClient != nil {
-				popts = append(popts, objstore.WithHTTPClient(opts.HTTPClient))
-			}
+			popts = append(popts, objstore.WithHTTPClient(&clonedClient))
 			inner, err = objstore.NewR2Backend(accountID, bucket, accessKey, secretKey, popts...)
 		} else {
 			inner, err = objstore.NewS3CompatBackend(objstore.S3CompatConfig{
@@ -1024,7 +1108,7 @@ func NewProviderMeteredBackend(opts ProviderOptions) (objstore.Backend, *Metered
 				SecretAccessKey: secretKey,
 				SessionToken:    sessionToken,
 				UsePathStyle:    opts.UsePathStyle,
-				HTTPClient:      opts.HTTPClient,
+				HTTPClient:      &clonedClient,
 			})
 		}
 
@@ -1045,7 +1129,7 @@ func NewProviderMeteredBackend(opts ProviderOptions) (objstore.Backend, *Metered
 			SecretAccessKey: secretKey,
 			SessionToken:    sessionToken,
 			UsePathStyle:    opts.UsePathStyle,
-			HTTPClient:      opts.HTTPClient,
+			HTTPClient:      &clonedClient,
 		})
 
 	default:
@@ -1055,12 +1139,8 @@ func NewProviderMeteredBackend(opts ProviderOptions) (objstore.Backend, *Metered
 	if err != nil {
 		return nil, nil, err
 	}
-	meta := Meta{
-		Provider: provider,
-		Region:   region,
-		Bucket:   bucket,
-		Prefix:   prefix,
-	}
-	wrapped, mb := WrapBackend(inner, meta)
+	// Apply defaulted provider region (e.g. "auto" for r2/gcs) before exposing m.
+	m.meta.Region = region
+	wrapped, mb := wrapBackendWithMeter(inner, m)
 	return wrapped, mb, nil
 }

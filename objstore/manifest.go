@@ -444,6 +444,11 @@ func verifyExistingObjectWithRangeSHA256(ctx context.Context, b Backend, vr Veri
 //     implement VerifiedRangeBackend; VerifiedRangeBackend wrappers must opt
 //     into RoutedGetWithETagBackend or RoutedStreamGetWithETagBackend so an
 //     empty ETag cannot allow a subsequent range read to latch a replacement).
+//     Full-read fallback is intentionally retained for non-streaming custom
+//     Backend wrappers on non-inventory / metadata paths to preserve
+//     objstore.Backend compatibility; built-in backends (*HTTPBackend,
+//     *FSBackend, *MemoryBackend) and meter.WrapBackend always verify via
+//     bounded streaming or single-pass reads (<= expectedSize+1 bytes).
 func verifyExistingObjectSHA256(ctx context.Context, b Backend, fullKey string, expectedSize int64, expectedSHA string, meta ObjectMeta, hasMeta bool) (string, error) {
 	return verifyExistingObjectSHA256Mode(ctx, b, fullKey, expectedSize, expectedSHA, meta, hasMeta, true)
 }
@@ -455,6 +460,7 @@ func verifyExistingObjectSHA256Mode(ctx context.Context, b Backend, fullKey stri
 		}
 	}
 	ctx = withPrimaryOnlyReads(ctx)
+	ctx = withRawNonIdentityEncoding(ctx, !requireETag)
 	primary, didUnwrap, err := unwrapPrimaryForVerify(b)
 	if err != nil {
 		return "", err

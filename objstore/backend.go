@@ -237,6 +237,23 @@ func (b *HTTPBackend) GetWithETag(ctx context.Context, key string) ([]byte, stri
 	return data, normalizeETag(resp.Header.Get("ETag")), nil
 }
 
+type rawNonIdentityContextKey struct{}
+
+func withRawNonIdentityEncoding(ctx context.Context, allow bool) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, rawNonIdentityContextKey{}, allow)
+}
+
+func rawNonIdentityEncodingAllowed(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	allow, _ := ctx.Value(rawNonIdentityContextKey{}).(bool)
+	return allow
+}
+
 func (b *HTTPBackend) openGetHTTP(ctx context.Context, key string) (*http.Response, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -264,7 +281,7 @@ func (b *HTTPBackend) openGetHTTP(ctx context.Context, key string) (*http.Respon
 		return nil, fmt.Errorf("objstore: GET %q failed with status %d", key, resp.StatusCode)
 	}
 	enc := strings.ToLower(strings.TrimSpace(resp.Header.Get("Content-Encoding")))
-	if resp.Uncompressed || (enc != "" && enc != "identity") {
+	if resp.Uncompressed || (!rawNonIdentityEncodingAllowed(ctx) && enc != "" && enc != "identity") {
 		_ = resp.Body.Close()
 		return nil, fmt.Errorf("%w: unexpected Content-Encoding %q (uncompressed=%v) for %q", ErrRemoteSnapshotStale, enc, resp.Uncompressed, key)
 	}
@@ -1058,6 +1075,36 @@ func (b *FSBackend) Delete(ctx context.Context, key string) error {
 	return nil
 }
 
+func readAtChunksCtx(ctx context.Context, f *os.File, buf []byte, offset int64) error {
+	const readChunkBytes = int64(1 << 20)
+	want := int64(len(buf))
+	for off := int64(0); off < want; {
+		if ctx != nil {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+		}
+		chunk := readChunkBytes
+		if rem := want - off; rem < chunk {
+			chunk = rem
+		}
+		n, rerr := f.ReadAt(buf[off:off+chunk], offset+off)
+		if rerr != nil && !errors.Is(rerr, io.EOF) {
+			return rerr
+		}
+		if int64(n) != chunk {
+			return fmt.Errorf("%w: short read %d != %d", ErrRemoteSnapshotStale, n, chunk)
+		}
+		off += chunk
+	}
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // GetRangeVerified reads [offset, offset+length) from key and verifies size
 // and ETag consistency before returning.
 func (b *FSBackend) GetRangeVerified(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (RangeResponse, error) {
@@ -1119,20 +1166,27 @@ func (b *FSBackend) GetRangeVerified(ctx context.Context, key string, offset, le
 			if expectedETag != "" && !etagsMatch(cachedETag, expectedETag) {
 				return RangeResponse{}, fmt.Errorf("%w: ETag %q != expected %q for %q", ErrRemoteSnapshotStale, cachedETag, expectedETag, key)
 			}
-			buf := make([]byte, want)
-			n, rerr := f.ReadAt(buf, offset)
-			if rerr != nil && !errors.Is(rerr, io.EOF) {
-				return RangeResponse{}, rerr
+			if ctx != nil {
+				if err := ctx.Err(); err != nil {
+					return RangeResponse{}, err
+				}
 			}
-			if int64(n) == want {
-				if postInfo, serr := f.Stat(); serr == nil {
-					if postID, okPost := fsFileIdentityOfFile(f, postInfo); okPost && postID == preID {
-						return RangeResponse{
-							Data:      buf,
-							TotalSize: size,
-							ETag:      cachedETag,
-						}, nil
-					}
+			buf := make([]byte, want)
+			rerr := readAtChunksCtx(ctx, f, buf, offset)
+			if rerr != nil {
+				if errors.Is(rerr, context.Canceled) || errors.Is(rerr, context.DeadlineExceeded) {
+					return RangeResponse{}, rerr
+				}
+				if !errors.Is(rerr, ErrRemoteSnapshotStale) {
+					return RangeResponse{}, rerr
+				}
+			} else if postInfo, serr := f.Stat(); serr == nil {
+				if postID, okPost := fsFileIdentityOfFile(f, postInfo); okPost && postID == preID {
+					return RangeResponse{
+						Data:      buf,
+						TotalSize: size,
+						ETag:      cachedETag,
+					}, nil
 				}
 			}
 		}
@@ -1282,24 +1336,11 @@ func (b *FSBackend) GetRangeVerified(ctx context.Context, key string, offset, le
 			}
 		}
 		buf = make([]byte, want)
-		for off := int64(0); off < want; {
-			if ctx != nil {
-				if err := ctx.Err(); err != nil {
-					return RangeResponse{}, err
-				}
+		if rerr := readAtChunksCtx(ctx, f, buf, offset); rerr != nil {
+			if errors.Is(rerr, ErrRemoteSnapshotStale) {
+				return RangeResponse{}, fmt.Errorf("%w for %q", rerr, key)
 			}
-			chunk := readChunkBytes
-			if rem := want - off; rem < chunk {
-				chunk = rem
-			}
-			n, rerr := f.ReadAt(buf[off:off+chunk], offset+off)
-			if rerr != nil && !errors.Is(rerr, io.EOF) {
-				return RangeResponse{}, rerr
-			}
-			if int64(n) != chunk {
-				return RangeResponse{}, fmt.Errorf("%w: short read %d != %d for %q", ErrRemoteSnapshotStale, n, chunk, key)
-			}
-			off += chunk
+			return RangeResponse{}, rerr
 		}
 		afterInfo, serr := f.Stat()
 		if serr != nil {

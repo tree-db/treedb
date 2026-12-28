@@ -336,38 +336,39 @@ type pendingLeafPagePersist struct {
 const (
 	mergeSplitKeyArenaInitCap             = page.PageSize
 	mergeSplitKeyArenaKeepCap             = 1 << 20
+	mergeInternalKeyScratchChunkMaxCap    = 2 << 20
 	mergeInternalKeyScratchPoolMaxCap     = 8 << 20
 	mergeInternalKeyScratchPoolMaxBytes   = 16 << 20
-	mergeInternalKeyScratchPoolMaxEntries = 16
-	mergeSplitArenaInitCap            = 64
-	mergeSplitArenaKeepCap            = 1 << 15
-	mergeOuterLeafPageInitCap         = 16
-	mergeOuterLeafPageKeepCap         = 128
-	mergeLeafPageScratchInit          = 16
-	mergeLeafPageScratchKeep          = 128
-	mergeNodeKeyScratchInit           = 16
-	mergeNodeKeyScratchKeep           = 128
-	mergeNodeKeyScratchMaxCap         = 1 << 20
-	mergePendingLeafPersistInit       = 8
-	mergePendingLeafPersistKeep       = 64
-	mergePendingLeafPersistFlushChunk = 64
-	mergePendingLeafPersistMaxCap     = 512
-	mergeLeafPageBatchInit            = 8
-	mergeLeafPageBatchKeep            = 64
-	mergeLeafPageBatchMaxCap          = 512
-	mergeLeafRefCachePageInit         = 16
-	mergeLeafRefCachePageKeep         = 4096
-	mergeLeafRefCachePagesPerChunk    = 64
-	mergeLeafRefCacheGlobalPageKeep   = 16 * 1024
-	mergeChildRefBatchInit            = 8
-	mergeChildRefBatchKeep            = 64
-	mergeChildRefBatchMaxCap          = 512
-	mergeSpanNativeRangeScratchMaxCap = 4096
-	mergeSpanNativeRootRefMaxCap      = 4096
-	mergeSpanNativeOutputKeepCap      = 1 << 20
-	mergeSpanNativeOutputLogKeepBytes = mergeSpanNativeOutputKeepCap * page.LogRecordRefSize
-	mergeSpanNativeOutputPageKeepCap  = mergeSpanNativeOutputKeepCap
-	applyScratchKeep                  = 8
+	mergeInternalKeyScratchPoolMaxEntries = 64
+	mergeSplitArenaInitCap                = 64
+	mergeSplitArenaKeepCap                = 1 << 15
+	mergeOuterLeafPageInitCap             = 16
+	mergeOuterLeafPageKeepCap             = 128
+	mergeLeafPageScratchInit              = 16
+	mergeLeafPageScratchKeep              = 128
+	mergeNodeKeyScratchInit               = 16
+	mergeNodeKeyScratchKeep               = 128
+	mergeNodeKeyScratchMaxCap             = 1 << 20
+	mergePendingLeafPersistInit           = 8
+	mergePendingLeafPersistKeep           = 64
+	mergePendingLeafPersistFlushChunk     = 64
+	mergePendingLeafPersistMaxCap         = 512
+	mergeLeafPageBatchInit                = 8
+	mergeLeafPageBatchKeep                = 64
+	mergeLeafPageBatchMaxCap              = 512
+	mergeLeafRefCachePageInit             = 16
+	mergeLeafRefCachePageKeep             = 4096
+	mergeLeafRefCachePagesPerChunk        = 64
+	mergeLeafRefCacheGlobalPageKeep       = 16 * 1024
+	mergeChildRefBatchInit                = 8
+	mergeChildRefBatchKeep                = 64
+	mergeChildRefBatchMaxCap              = 512
+	mergeSpanNativeRangeScratchMaxCap     = 4096
+	mergeSpanNativeRootRefMaxCap          = 4096
+	mergeSpanNativeOutputKeepCap          = 1 << 20
+	mergeSpanNativeOutputLogKeepBytes     = mergeSpanNativeOutputKeepCap * page.LogRecordRefSize
+	mergeSpanNativeOutputPageKeepCap      = mergeSpanNativeOutputKeepCap
+	applyScratchKeep                      = 8
 
 	mergeInternalMinParallelChildren         = 8
 	mergeInternalMinParallelOps              = 4096
@@ -520,12 +521,12 @@ func internalKeyScratchHighWaterCap(used int) int {
 	if used <= mergeSplitKeyArenaInitCap {
 		return mergeSplitKeyArenaInitCap
 	}
-	if used >= mergeInternalKeyScratchPoolMaxCap {
-		return mergeInternalKeyScratchPoolMaxCap
+	if used >= mergeInternalKeyScratchChunkMaxCap {
+		return mergeInternalKeyScratchChunkMaxCap
 	}
 	pow2 := 1 << bits.Len(uint(used-1))
-	if pow2 > mergeInternalKeyScratchPoolMaxCap {
-		return mergeInternalKeyScratchPoolMaxCap
+	if pow2 > mergeInternalKeyScratchChunkMaxCap {
+		return mergeInternalKeyScratchChunkMaxCap
 	}
 	return pow2
 }
@@ -536,6 +537,7 @@ type mergeScratch struct {
 	mu                        sync.Mutex
 	splitKeyArena             []byte
 	internalKeyScratch        []byte
+	internalKeyChunks         [][]byte
 	internalKeyHighWaterCap   int
 	splitArena                []Split
 	outerLeafBuildPages       []*outerLeafBuildPage
@@ -586,20 +588,38 @@ func (s *mergeScratch) cloneSplitKey(src []byte) []byte {
 	return out
 }
 
-func (s *mergeScratch) ensureInternalKeyScratchLocked(minCap int) {
+func (s *mergeScratch) acquireInternalKeyChunkLocked(minCap, hintCap int) []byte {
 	baseMinCap := max(minCap, mergeSplitKeyArenaInitCap)
-	wantCap := max(baseMinCap, s.internalKeyHighWaterCap)
+	wantCap := max(baseMinCap, max(hintCap, s.internalKeyHighWaterCap))
 	if buf, ok := mergeInternalKeyScratchPool.get(wantCap); ok {
-		s.internalKeyScratch = buf
-		return
+		return buf
 	}
 	if wantCap > baseMinCap {
 		if buf, ok := mergeInternalKeyScratchPool.getLargest(baseMinCap); ok {
-			s.internalKeyScratch = buf
-			return
+			return buf
 		}
 	}
-	s.internalKeyScratch = make([]byte, 0, wantCap)
+	return make([]byte, 0, wantCap)
+}
+
+func (s *mergeScratch) ensureInternalKeyScratchLocked(minCap int) {
+	s.internalKeyScratch = s.acquireInternalKeyChunkLocked(minCap, 0)
+}
+
+func (s *mergeScratch) advanceInternalKeyChunkLocked(minCap int) {
+	prevCap := cap(s.internalKeyScratch)
+	if len(s.internalKeyScratch) > 0 {
+		s.internalKeyChunks = append(s.internalKeyChunks, s.internalKeyScratch)
+		s.internalKeyScratch = nil
+	} else if prevCap > mergeSplitKeyArenaKeepCap {
+		s.putInternalKeyScratchLocked()
+		s.internalKeyScratch = nil
+	}
+	nextCap := mergeInternalKeyScratchChunkMaxCap
+	if prevCap < mergeInternalKeyScratchChunkMaxCap/2 {
+		nextCap = prevCap * 2
+	}
+	s.internalKeyScratch = s.acquireInternalKeyChunkLocked(minCap, nextCap)
 }
 
 func (s *mergeScratch) putInternalKeyScratchLocked() {
@@ -610,9 +630,26 @@ func (s *mergeScratch) putInternalKeyScratchLocked() {
 }
 
 func (s *mergeScratch) resetInternalKeyScratchLocked() {
-	if used := len(s.internalKeyScratch); used > 0 {
+	used := len(s.internalKeyScratch)
+	for _, chunk := range s.internalKeyChunks {
+		used += len(chunk)
+	}
+	if used > 0 {
 		if hw := internalKeyScratchHighWaterCap(used); hw > s.internalKeyHighWaterCap {
 			s.internalKeyHighWaterCap = hw
+		}
+	}
+	if len(s.internalKeyChunks) > 0 {
+		for _, chunk := range s.internalKeyChunks {
+			if cap(chunk) > mergeSplitKeyArenaKeepCap && cap(chunk) <= mergeInternalKeyScratchPoolMaxCap {
+				mergeInternalKeyScratchPool.put(chunk[:0])
+			}
+		}
+		clear(s.internalKeyChunks)
+		if cap(s.internalKeyChunks) > mergeInternalKeyScratchPoolMaxEntries {
+			s.internalKeyChunks = nil
+		} else {
+			s.internalKeyChunks = s.internalKeyChunks[:0]
 		}
 	}
 	if cap(s.internalKeyScratch) > mergeSplitKeyArenaKeepCap {
@@ -633,10 +670,14 @@ func (s *mergeScratch) cloneInternalKey(src []byte) []byte {
 	s.mu.Lock()
 	if cap(s.internalKeyScratch) == 0 {
 		s.ensureInternalKeyScratchLocked(len(src))
+	} else if len(s.internalKeyScratch)+len(src) > cap(s.internalKeyScratch) {
+		s.advanceInternalKeyChunkLocked(len(src))
 	}
 	start := len(s.internalKeyScratch)
-	s.internalKeyScratch = append(s.internalKeyScratch, src...)
-	out := s.internalKeyScratch[start : start+len(src) : start+len(src)]
+	end := start + len(src)
+	s.internalKeyScratch = s.internalKeyScratch[:end]
+	copy(s.internalKeyScratch[start:end], src)
+	out := s.internalKeyScratch[start:end:end]
 	s.mu.Unlock()
 	return out
 }

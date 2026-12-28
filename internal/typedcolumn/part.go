@@ -261,6 +261,51 @@ type RowLocator struct {
 	RowInGranule   int
 }
 
+const (
+	// maxFloat32ScratchCapElems caps a single pooled []float32 scratch buffer at 4 MiB.
+	maxFloat32ScratchCapElems = 1 << 20
+	// maxFloat32ScratchTotalElems caps total idle pooled []float32 scratch elements at 16 MiB.
+	maxFloat32ScratchTotalElems = 4 << 20
+	// maxPayloadArenaChunkBytes caps a single speculative chunk allocated when packing
+	// block payloads for a multi-block column in (*ColumnPartBuilder).buildColumn.
+	maxPayloadArenaChunkBytes = 4 << 20
+)
+
+var float32ScratchPool struct {
+	mu         sync.Mutex
+	bufs       [][]float32
+	totalElems int
+}
+
+func getFloat32Scratch() []float32 {
+	float32ScratchPool.mu.Lock()
+	n := len(float32ScratchPool.bufs)
+	if n == 0 {
+		float32ScratchPool.mu.Unlock()
+		return nil
+	}
+	buf := float32ScratchPool.bufs[n-1]
+	float32ScratchPool.bufs[n-1] = nil
+	float32ScratchPool.bufs = float32ScratchPool.bufs[:n-1]
+	float32ScratchPool.totalElems -= cap(buf)
+	float32ScratchPool.mu.Unlock()
+	return buf[:0]
+}
+
+func putFloat32Scratch(buf []float32) {
+	c := cap(buf)
+	if c == 0 || c > maxFloat32ScratchCapElems {
+		return
+	}
+	buf = buf[:0]
+	float32ScratchPool.mu.Lock()
+	if float32ScratchPool.totalElems+c <= maxFloat32ScratchTotalElems {
+		float32ScratchPool.bufs = append(float32ScratchPool.bufs, buf)
+		float32ScratchPool.totalElems += c
+	}
+	float32ScratchPool.mu.Unlock()
+}
+
 type ColumnPartBuilder struct {
 	opts                Options
 	order               []int
@@ -411,8 +456,21 @@ func (b *ColumnPartBuilder) Build(partID uint64, batch Batch) (*ColumnPart, erro
 						autoEncodingColumns: b.autoEncodingColumns,
 						builder:             NewGranuleBuilder(Config{}),
 					}
+					acquiredFloat32 := false
+					if !b.identityOrder {
+						defer func() {
+							if acquiredFloat32 {
+								putFloat32Scratch(local.float32s)
+							}
+						}()
+					}
 					for idx := range colCh {
-						builtCols[idx], builtDescs[idx], builtErrs[idx] = local.buildColumn(batch, b.opts.Columns[idx])
+						def := b.opts.Columns[idx]
+						if !b.identityOrder && !acquiredFloat32 && (def.Type == ColumnTypeFloat32 || def.Type == ColumnTypeFloat32Vector) {
+							local.float32s = getFloat32Scratch()
+							acquiredFloat32 = true
+						}
+						builtCols[idx], builtDescs[idx], builtErrs[idx] = local.buildColumn(batch, def)
 					}
 				}()
 			}
@@ -2732,6 +2790,8 @@ func (b *ColumnPartBuilder) buildColumn(batch Batch, def ColumnDefinition) (Colu
 	column := ColumnPartColumn{Definition: def}
 	descriptor := ColumnPartColumnDescriptor{Name: def.Name, Type: def.Type, FixedWidthElements: def.FixedWidthElements, BitsPerElement: def.BitsPerElement}
 	totalRows := b.rowCount()
+	var payloadArena []byte
+	var payloadArenaOff int
 	for start := 0; start < totalRows; start += blockRows {
 		end := min(start+blockRows, totalRows)
 		var g EncodedGranule
@@ -2812,7 +2872,31 @@ func (b *ColumnPartBuilder) buildColumn(batch Batch, def ColumnDefinition) (Colu
 			}
 		}
 		owned := g
-		owned.Payload = append([]byte(nil), g.Payload...)
+		if n := len(g.Payload); n == 0 {
+			owned.Payload = nil
+		} else if n <= len(payloadArena)-payloadArenaOff {
+			dst := payloadArena[payloadArenaOff : payloadArenaOff+n : payloadArenaOff+n]
+			copy(dst, g.Payload)
+			payloadArenaOff += n
+			owned.Payload = dst
+		} else {
+			remainingBlocks := (totalRows - start + blockRows - 1) / blockRows
+			if remainingBlocks <= 1 || n >= maxPayloadArenaChunkBytes {
+				dst := make([]byte, n)
+				copy(dst, g.Payload)
+				owned.Payload = dst
+			} else {
+				chunkLen := maxPayloadArenaChunkBytes
+				if n <= maxPayloadArenaChunkBytes/remainingBlocks {
+					chunkLen = n * remainingBlocks
+				}
+				payloadArena = make([]byte, chunkLen)
+				dst := payloadArena[0:n:n]
+				copy(dst, g.Payload)
+				payloadArenaOff = n
+				owned.Payload = dst
+			}
+		}
 		// Sync column.Definition with Block 0 so addColumnDataSections records
 		// section.Encoding == block0.Encoding and section.Compression == block0.Compression
 		// matching CP3's decodeColumnPartDescriptorSection contract.

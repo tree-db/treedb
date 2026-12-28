@@ -30,6 +30,26 @@ func denseRowsForValues(values int, elementsPerRow int, name string) (int, error
 }
 
 func (b *ColumnPartBuilder) gatherFloat32Dense(source []float32, elementsPerRow int, start int, end int) ([]float32, error) {
+	if b.identityOrder {
+		if start < 0 || end < start {
+			return nil, fmt.Errorf("typedcolumn: float32_vector invalid row range [%d,%d)", start, end)
+		}
+		if elementsPerRow <= 0 {
+			return nil, fmt.Errorf("typedcolumn: float32_vector requires positive fixed-width elements")
+		}
+		srcStart, err := checkedMulInt(start, elementsPerRow, "float32_vector source start")
+		if err != nil {
+			return nil, err
+		}
+		srcEnd, err := checkedMulInt(end, elementsPerRow, "float32_vector source end")
+		if err != nil {
+			return nil, err
+		}
+		if srcEnd > len(source) {
+			return nil, fmt.Errorf("typedcolumn: float32_vector range [%d,%d) outside source elements=%d", srcStart, srcEnd, len(source))
+		}
+		return source[srcStart:srcEnd], nil
+	}
 	count, err := checkedMulInt(end-start, elementsPerRow, "float32_vector block elements")
 	if err != nil {
 		return nil, err

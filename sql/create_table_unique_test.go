@@ -447,10 +447,13 @@ func TestCreateTableUniqueConstraints(t *testing.T) {
 				t.Fatalf("expected replaced constraint on 'alt' preserved, got %+v", rMeta.Indexes)
 			}
 
-			// Array-typed document UNIQUE declarations (inline and table-level) fail closed with 0A000.
+			// Array-typed document UNIQUE declarations (inline, table-level, and copied
+			// via LIKE ... INCLUDING INDEXES) fail closed with 0A000.
+			alterMustExec(t, docDB2, `CREATE TABLE src_arr_u (tags TEXT[] UNIQUE)`)
 			for _, badSQL := range []string{
 				`CREATE TABLE doc_arr_inline_u (tags TEXT[] UNIQUE) ENGINE = document` + tc.withOpt,
 				`CREATE TABLE doc_arr_tbl_u (tags TEXT[], UNIQUE (tags)) ENGINE = document` + tc.withOpt,
+				`CREATE TABLE doc_like_arr_u (LIKE src_arr_u INCLUDING INDEXES) ENGINE = document` + tc.withOpt,
 			} {
 				if _, err := docDB2.Exec(badSQL); err == nil {
 					t.Fatalf("expected SQLSTATE 0A000 for %s", badSQL)

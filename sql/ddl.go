@@ -2093,6 +2093,39 @@ func buildCreateTableMetaWithProfile(
 				Message: fmt.Sprintf("UNIQUE constraints require a row schema on table %q", stmt.Name),
 			}
 		}
+		rejectDocArrayUniqueCol := func(colIdx int) error {
+			if engine != collections.EngineDocument {
+				return nil
+			}
+			col := stmt.Columns[colIdx]
+			if mappedCols[colIdx].arrayElemType != "" || strings.Contains(col.TypeName, "[]") {
+				return &SQLStateError{
+					Code:    "0A000",
+					Message: fmt.Sprintf("UNIQUE constraints on array column %q are not supported on ENGINE = document table %q", col.Name, stmt.Name),
+				}
+			}
+			return nil
+		}
+		if engine == collections.EngineDocument && hasCopiedUniqueConstraint {
+			for _, idx := range outMeta.Indexes {
+				if !idx.Constraint || !idx.Unique {
+					continue
+				}
+				if len(idx.Components) > 0 {
+					for _, comp := range idx.Components {
+						if colIdx, ok := colIdxByName[comp.Field]; ok {
+							if err := rejectDocArrayUniqueCol(colIdx); err != nil {
+								return err
+							}
+						}
+					}
+				} else if colIdx, ok := colIdxByName[idx.Field]; ok {
+					if err := rejectDocArrayUniqueCol(colIdx); err != nil {
+						return err
+					}
+				}
+			}
+		}
 		if len(uniqueConstraints) > 0 || stmt.Name != reservedViewsCollection {
 			var (
 				metas []collections.CollectionMeta
@@ -2236,11 +2269,8 @@ func buildCreateTableMetaWithProfile(
 							}
 						}
 						col := stmt.Columns[resolvedIdx]
-						if engine == collections.EngineDocument && (mappedCols[resolvedIdx].arrayElemType != "" || strings.Contains(col.TypeName, "[]")) {
-							return &SQLStateError{
-								Code:    "0A000",
-								Message: fmt.Sprintf("UNIQUE constraints on array column %q are not supported on ENGINE = document table %q", col.Name, stmt.Name),
-							}
+						if err := rejectDocArrayUniqueCol(resolvedIdx); err != nil {
+							return err
 						}
 						if col.Nullable {
 							hasNullableCol = true

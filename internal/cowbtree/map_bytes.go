@@ -42,6 +42,14 @@ func SetBytes[V any](tr *Map[string, V], key []byte, value V) (previous V, repla
 	return tr.empty.value, false
 }
 
+const (
+	// Skip the endpoint LCP scan on small nodes (<= 7 items, <= 3 binary-search
+	// steps) and cap it at 8 x 8-byte blocks so sparse or long-shared-prefix
+	// nodes never pay an unbounded linear scan before binary search.
+	minSearchPrefixSkipItems = 8
+	maxSearchPrefixSkip      = 64
+)
+
 func searchStringBytes[V any](n *mapNode[string, V], key []byte) (int, bool) {
 	items := n.items
 	lo, hi := 0, len(items)
@@ -50,7 +58,7 @@ func searchStringBytes[V any](n *mapNode[string, V], key []byte) (int, bool) {
 	}
 	if len(key) >= 8 {
 		skip := 0
-		if hi >= 2 {
+		if hi >= minSearchPrefixSkipItems {
 			first := items[0].key
 			last := items[hi-1].key
 			if len(first) >= 8 && len(last) >= 8 {
@@ -64,7 +72,7 @@ func searchStringBytes[V any](n *mapNode[string, V], key []byte) (int, bool) {
 						return hi, false
 					}
 					skip = 8
-					for skip+8 <= len(first) && skip+8 <= len(last) {
+					for skip < maxSearchPrefixSkip && skip+8 <= len(first) && skip+8 <= len(last) {
 						fp := stringPrefix8At(first, skip)
 						if fp != stringPrefix8At(last, skip) {
 							break

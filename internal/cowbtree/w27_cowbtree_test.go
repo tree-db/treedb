@@ -178,6 +178,59 @@ func TestW27_1_SearchStringBytesParity(t *testing.T) {
 		}
 	}
 
+	// 3. Long shared prefixes (64B boundary, 72B > cap, and 4 KiB on sparse
+	// 2-item and 16-item nodes) verify bounded LCP scan correctness.
+	for _, tc := range []struct {
+		nItems    int
+		prefixLen int
+	}{
+		{nItems: 2, prefixLen: 4096},
+		{nItems: 16, prefixLen: 64},
+		{nItems: 16, prefixLen: 72},
+		{nItems: 16, prefixLen: 4096},
+	} {
+		pfx := bytes.Repeat([]byte{'P'}, tc.prefixLen)
+		items := make([]mapPair[string, string], tc.nItems)
+		for i := 0; i < tc.nItems; i++ {
+			k := make([]byte, tc.prefixLen+2)
+			copy(k, pfx)
+			k[tc.prefixLen] = byte(i * 2)
+			k[tc.prefixLen+1] = 0x55
+			items[i] = mapPair[string, string]{key: string(k), value: fmt.Sprintf("long-%d", i)}
+		}
+		longNode := &mapNode[string, string]{items: items}
+		longQueries := [][]byte{
+			nil,
+			{},
+			pfx[:7],
+			pfx[:8],
+			pfx[:32],
+			pfx[:63],
+			pfx[:min(64, len(pfx))],
+			pfx[:min(72, len(pfx))],
+			pfx,
+			append(append([]byte(nil), pfx...), 0x00, 0x00),
+			append(append([]byte(nil), pfx...), 0xff, 0xff),
+			append(bytes.Repeat([]byte{'A'}, 32), 'Z'),
+			append(bytes.Repeat([]byte{'Z'}, 32), 'Z'),
+		}
+		for i := 0; i < tc.nItems; i++ {
+			kb := []byte(items[i].key)
+			longQueries = append(longQueries, kb)
+			miss := append([]byte(nil), kb...)
+			miss[tc.prefixLen] = byte(i*2 + 1)
+			longQueries = append(longQueries, miss)
+		}
+		for _, q := range longQueries {
+			wantIdx, wantFound := refSearchStringBytes(longNode.items, q)
+			gotIdx, gotFound := searchStringBytes(longNode, q)
+			if gotIdx != wantIdx || gotFound != wantFound {
+				t.Fatalf("long n=%d pfx=%d len(q)=%d: got (%d,%v), want (%d,%v)",
+					tc.nItems, tc.prefixLen, len(q), gotIdx, gotFound, wantIdx, wantFound)
+			}
+		}
+	}
+
 	// 2. End-to-end Map GetEntryBytes / SetBytes parity and zero-alloc lookup check.
 	m := NewMap[string, string](32)
 	for i, k := range allKeys {
@@ -283,6 +336,61 @@ func BenchmarkW27_1_SearchStringBytes(b *testing.B) {
 				idx, found := searchStringBytes(leaf, probes[i&255])
 				if !found {
 					b.Fatalf("missing key %x", probes[i&255])
+				}
+				sink += idx
+			}
+			_ = sink
+		})
+	}
+
+	// Sparse (2-item) and 16-item nodes with a 4 KiB shared prefix verify that
+	// the endpoint LCP scan is bypassed on small nodes and capped elsewhere.
+	for _, sc := range []struct {
+		name   string
+		nItems int
+	}{
+		{name: "Sparse2_4KiB_p4096", nItems: 2},
+		{name: "Node16_4KiB_p4096", nItems: 16},
+	} {
+		const pfxLen = 4096
+		pfx := bytes.Repeat([]byte{'P'}, pfxLen)
+		items := make([]mapPair[string, string], sc.nItems)
+		keys := make([][]byte, sc.nItems)
+		for i := 0; i < sc.nItems; i++ {
+			k := make([]byte, pfxLen+2)
+			copy(k, pfx)
+			k[pfxLen] = byte(i * 2)
+			k[pfxLen+1] = 0x55
+			keys[i] = k
+			items[i] = mapPair[string, string]{key: string(k), value: "v"}
+		}
+		node := &mapNode[string, string]{items: items}
+		// Match the review scenario: probe hits (including second key) and misses.
+		hitKey := keys[sc.nItems-1]
+		missKey := make([]byte, pfxLen+2)
+		copy(missKey, pfx)
+		missKey[pfxLen] = byte(sc.nItems*2 - 1)
+		missKey[pfxLen+1] = 0x55
+
+		b.Run(sc.name+"_hit", func(b *testing.B) {
+			b.ReportAllocs()
+			var sink int
+			for i := 0; i < b.N; i++ {
+				idx, found := searchStringBytes(node, hitKey)
+				if !found {
+					b.Fatal("expected hit")
+				}
+				sink += idx
+			}
+			_ = sink
+		})
+		b.Run(sc.name+"_miss", func(b *testing.B) {
+			b.ReportAllocs()
+			var sink int
+			for i := 0; i < b.N; i++ {
+				idx, found := searchStringBytes(node, missKey)
+				if found {
+					b.Fatal("expected miss")
 				}
 				sink += idx
 			}

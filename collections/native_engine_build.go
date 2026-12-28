@@ -392,7 +392,7 @@ func prepareNativeEngineBuildForCompaction(captured *nativeEngineVersion, basis 
 		b.workerDeltaEntries = perWorkerEntries
 		b.workerDeltasCharge = workerDeltasCharge
 		for i := range b.workerDeltas {
-			b.workerDeltas[i] = batch.NewBoundedRetainingLargeEntries(nil, int(^uint(0)>>1), perWorkerEntries)
+			b.workerDeltas[i] = batch.AcquireBoundedRetainingLargeEntries(nil, int(^uint(0)>>1), perWorkerEntries)
 		}
 	}
 	return b, b.failure
@@ -544,7 +544,7 @@ func (b *nativeEngineBuild) materializeDomains(group nativeOrderedRootBuilder, n
 	if len(b.workerDeltas) != 0 {
 		for _, delta := range b.workerDeltas {
 			if delta != nil {
-				delta.CloseWithoutPooling()
+				delta.Close()
 			}
 		}
 		clear(b.workerDeltas)
@@ -768,7 +768,7 @@ func (b *nativeEngineBuild) finish() (done cowbtree.OwnedMapCompletion, err erro
 	if len(b.workerDeltas) != 0 {
 		for _, delta := range b.workerDeltas {
 			if delta != nil {
-				delta.CloseWithoutPooling()
+				delta.Close()
 			}
 		}
 		clear(b.workerDeltas)

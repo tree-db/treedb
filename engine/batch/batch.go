@@ -158,6 +158,35 @@ func popStrongLargeEntryBatch() *Batch {
 	return b
 }
 
+func popStrongLargeEntryBatchExactNoArena(entries int) *Batch {
+	strongLargeEntryBatchMu.Lock()
+	if strongLargeEntryBatchCount == 0 {
+		strongLargeEntryBatchMu.Unlock()
+		return nil
+	}
+	matchIdx := -1
+	for i := strongLargeEntryBatchCount - 1; i >= 0; i-- {
+		cand := strongLargeEntryBatches[i]
+		if cap(cand.entries) == entries && len(cand.arenaChunks) == 0 && cap(cand.arenaChunks) == 0 {
+			matchIdx = i
+			break
+		}
+	}
+	if matchIdx < 0 {
+		strongLargeEntryBatchMu.Unlock()
+		return nil
+	}
+	b := strongLargeEntryBatches[matchIdx]
+	last := strongLargeEntryBatchCount - 1
+	strongLargeEntryBatches[matchIdx] = strongLargeEntryBatches[last]
+	strongLargeEntryBatches[last] = nil
+	strongLargeEntryBatchCount = last
+	strongLargeEntryBatchEntries -= cap(b.entries)
+	strongLargeEntryBatchBytes -= batchStrongRetainedBytes(b)
+	strongLargeEntryBatchMu.Unlock()
+	return b
+}
+
 func pushStrongLargeEntryBatch(b *Batch) bool {
 	if b == nil {
 		return false
@@ -228,6 +257,31 @@ func NewBoundedRetainingLargeEntries(reader ValueReader, threshold, entries int)
 		sorted:          true,
 		compacted:       true,
 	}
+}
+
+// AcquireBoundedRetainingLargeEntries returns a Batch with exact entries
+// capacity and zero retained arena storage, preserving strict COW/maintenance
+// budget accounting. When entries is within [strongLargeEntryBatchMinCap,
+// maxLargeEntryBatchPoolCap], it pops an exact-capacity, arena-free pooled
+// batch from the GC-surviving strongLargeEntryBatches freelist; otherwise (or
+// on cold miss) it delegates to NewBoundedRetainingLargeEntries.
+func AcquireBoundedRetainingLargeEntries(reader ValueReader, threshold, entries int) *Batch {
+	if entries >= strongLargeEntryBatchMinCap && entries <= maxLargeEntryBatchPoolCap {
+		if b := popStrongLargeEntryBatchExactNoArena(entries); b != nil {
+			if threshold < 0 {
+				threshold = page.DefaultInlineThreshold
+			}
+			b.reader = reader
+			b.inlineThreshold = threshold
+			b.thresholdForKey = nil
+			b.poolKind = batchPoolKindLargeEntries
+			b.maxPoolEntries = maxLargeEntryBatchPoolCap
+			b.closed = false
+			b.resetLocked()
+			return b
+		}
+	}
+	return NewBoundedRetainingLargeEntries(reader, threshold, entries)
 }
 
 // Acquire returns a reusable Batch from the pool.

@@ -5,15 +5,20 @@ package objstore
 import (
 	"context"
 	"errors"
+	"os"
 )
 
 const (
 	stageDirLockSupported   = false
 	stagingRootLockFileName = ".treedb-objstore-staging.root.lock"
-	stageOwnerMarker        = "treedb-objstore-stage-v1\n"
+	stageOwnerMarkerPrefix  = "treedb-objstore-stage-v1\n"
 )
 
 var errStageDirLockUnsupported = errors.New("objstore: stage directory flock is unsupported on this platform")
+
+func formatStageOwnerMarker(os.FileInfo) (string, bool) {
+	return "", false
+}
 
 func acquireStagingRootLock(ctx context.Context, _ string, _ bool) (func(), bool, error) {
 	if ctx != nil {
@@ -32,6 +37,6 @@ func acquireStageDirLock(string) (func(), error) {
 	return func() {}, nil
 }
 
-func tryLockExistingStageDirForSweep(string) (func(), bool, error) {
+func tryLockExistingStageDirForSweep(string, os.FileInfo) (func(), bool, error) {
 	return nil, false, errStageDirLockUnsupported
 }

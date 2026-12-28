@@ -850,6 +850,22 @@ func TestStageSnapshot_RejectsStagingInsideDBDir(t *testing.T) {
 	}
 }
 
+func writeStageOwnerMarker(t *testing.T, dir string) string {
+	t.Helper()
+	info, err := os.Lstat(dir)
+	if err != nil {
+		t.Fatalf("Lstat(%q): %v", dir, err)
+	}
+	marker, ok := formatStageOwnerMarker(info)
+	if !ok {
+		t.Fatalf("formatStageOwnerMarker(%q) failed", dir)
+	}
+	if err := os.WriteFile(stageOwnerLockPath(dir), []byte(marker), 0o600); err != nil {
+		t.Fatalf("WriteFile(%q): %v", stageOwnerLockPath(dir), err)
+	}
+	return marker
+}
+
 func TestSweepStaleSnapshotStageDirs(t *testing.T) {
 	if !stageDirLockSupported {
 		t.Skip("stage directory locking unsupported on this platform")
@@ -907,9 +923,7 @@ func TestSweepStaleSnapshotStageDirs(t *testing.T) {
 		if err := os.MkdirAll(d, 0o700); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.WriteFile(stageOwnerLockPath(d), []byte(stageOwnerMarker), 0o600); err != nil {
-			t.Fatal(err)
-		}
+		writeStageOwnerMarker(t, d)
 	}
 	if err := os.WriteFile(filepath.Join(orphaned1, "partial.log"), []byte("stale"), 0o600); err != nil {
 		t.Fatal(err)
@@ -989,9 +1003,7 @@ func TestSweepStaleSnapshotStageDirs(t *testing.T) {
 	if err := os.MkdirAll(victim, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(stageOwnerLockPath(victim), []byte(stageOwnerMarker), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	writeStageOwnerMarker(t, victim)
 	symToTmp := filepath.Join(t.TempDir(), "tmp-symlink")
 	if err := os.Symlink(tmpRoot, symToTmp); err != nil {
 		t.Fatal(err)
@@ -1037,9 +1049,7 @@ func TestSweepStaleSnapshotStageDirs(t *testing.T) {
 	if err := os.MkdirAll(spaceVictim, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(stageOwnerLockPath(spaceVictim), []byte(stageOwnerMarker), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	writeStageOwnerMarker(t, spaceVictim)
 	spaceSym := filepath.Join(t.TempDir(), "space-tmp-link")
 	if err := os.Symlink(trailingSpaceTmp, spaceSym); err != nil {
 		t.Fatal(err)
@@ -1160,9 +1170,7 @@ func TestSweepStaleSnapshotStageDirs_PreservesLockOnPayloadRemovalError(t *testi
 		t.Fatal(err)
 	}
 	lockPath := stageOwnerLockPath(staleDir)
-	if err := os.WriteFile(lockPath, []byte(stageOwnerMarker), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	wantMarker := writeStageOwnerMarker(t, staleDir)
 	if err := os.WriteFile(filepath.Join(roSub, "payload.log"), []byte("data"), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -1181,8 +1189,8 @@ func TestSweepStaleSnapshotStageDirs_PreservesLockOnPayloadRemovalError(t *testi
 		t.Fatalf("expected removed=0 when payload removal failed, got %d", removed)
 	}
 	gotMarker, readErr := os.ReadFile(lockPath)
-	if readErr != nil || string(gotMarker) != stageOwnerMarker {
-		t.Fatalf("expected LOCK owner marker preserved after failed payload cleanup, got (%q, %v)", gotMarker, readErr)
+	if readErr != nil || string(gotMarker) != wantMarker {
+		t.Fatalf("expected LOCK owner marker preserved after failed payload cleanup, got (%q, %v), want %q", gotMarker, readErr, wantMarker)
 	}
 
 	// Restore permissions and confirm the next sweep reclaims the directory.
@@ -1195,5 +1203,123 @@ func TestSweepStaleSnapshotStageDirs_PreservesLockOnPayloadRemovalError(t *testi
 	}
 	if _, statErr := os.Stat(staleDir); !os.IsNotExist(statErr) {
 		t.Fatalf("expected staleDir removed on retry sweep, stat err=%v", statErr)
+	}
+}
+
+func TestSweepStaleSnapshotStageDirs_PreservesReplacementDirWithStaleMarker(t *testing.T) {
+	if !stageDirLockSupported {
+		t.Skip("stage directory locking unsupported on this platform")
+	}
+	stagingRoot := filepath.Join(t.TempDir(), "stage-root")
+	if err := os.MkdirAll(stagingRoot, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate an orphaned marked lock outliving its original directory, after
+	// which a brand-new directory is created at the exact same pathname.
+	reusedPath := filepath.Join(stagingRoot, "treedb-snap-reused")
+	if err := os.MkdirAll(reusedPath, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	origInfo, err := os.Lstat(reusedPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	unlockOrig, err := acquireStageDirLock(reusedPath)
+	if err != nil {
+		t.Fatalf("acquireStageDirLock: %v", err)
+	}
+	unlockOrig()
+	if err := os.Remove(reusedPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(reusedPath, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	replacementInfo, err := os.Lstat(reusedPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if os.SameFile(origInfo, replacementInfo) {
+		t.Skip("filesystem reused inode immediately for replacement directory")
+	}
+	keepFile := filepath.Join(reusedPath, "precious.txt")
+	if err := os.WriteFile(keepFile, []byte("do-not-delete"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Also verify a legacy bare marker without directory identity is rejected.
+	legacyDir := filepath.Join(stagingRoot, "treedb-snap-legacy-marker")
+	if err := os.MkdirAll(legacyDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(stageOwnerLockPath(legacyDir), []byte(stageOwnerMarkerPrefix), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	removed, err := SweepStaleSnapshotStageDirs(stagingRoot)
+	if err != nil {
+		t.Fatalf("SweepStaleSnapshotStageDirs: %v", err)
+	}
+	if removed != 0 {
+		t.Fatalf("expected removed=0 for replacement and legacy-marked dirs, got %d", removed)
+	}
+	got, readErr := os.ReadFile(keepFile)
+	if readErr != nil || string(got) != "do-not-delete" {
+		t.Fatalf("replacement dir content disturbed: got=(%q, %v), want (\"do-not-delete\", nil)", got, readErr)
+	}
+	if _, statErr := os.Stat(legacyDir); statErr != nil {
+		t.Fatalf("expected legacy-marked dir preserved, stat err=%v", statErr)
+	}
+}
+
+func TestStageSnapshot_SkipsLocksWhenExplicitRootIsOSTempDir(t *testing.T) {
+	ctx := context.Background()
+	dbDir := filepath.Join(t.TempDir(), "db")
+	d := openStagingTestDB(t, dbDir)
+	defer func() { _ = d.Close() }()
+
+	fakeTmp := filepath.Join(t.TempDir(), "os-tmp")
+	if err := os.MkdirAll(fakeTmp, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	symTmp := filepath.Join(t.TempDir(), "os-tmp-link")
+	if err := os.Symlink(fakeTmp, symTmp); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("TMPDIR", fakeTmp)
+	t.Setenv("TMP", fakeTmp)
+	t.Setenv("TEMP", fakeTmp)
+
+	for _, tc := range []struct {
+		name string
+		root string
+	}{
+		{name: "direct_os_temp_dir", root: fakeTmp},
+		{name: "symlink_to_os_temp_dir", root: symTmp},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			staged, cleanup, err := StageSnapshotDir(ctx, dbDir, StageDirOptions{
+				StagingRoot: tc.root,
+				Checkpoint:  func(context.Context) error { return d.Checkpoint() },
+			})
+			if err != nil {
+				t.Fatalf("StageSnapshotDir(%q): %v", tc.root, err)
+			}
+			defer cleanup()
+
+			parentInfo, pErr := os.Stat(filepath.Dir(staged))
+			tmpInfo, tErr := os.Stat(fakeTmp)
+			if pErr != nil || tErr != nil || !os.SameFile(parentInfo, tmpInfo) {
+				t.Fatalf("staged dir %q not created inside fakeTmp %q (pErr=%v tErr=%v)", staged, fakeTmp, pErr, tErr)
+			}
+			rootLock := filepath.Join(fakeTmp, stagingRootLockFileName)
+			if _, err := os.Lstat(rootLock); !os.IsNotExist(err) {
+				t.Fatalf("expected no staging root lock %q when explicit root resolves to os.TempDir(), stat err=%v", rootLock, err)
+			}
+			if _, err := os.Lstat(stageOwnerLockPath(staged)); !os.IsNotExist(err) {
+				t.Fatalf("expected no sibling owner lock %q when explicit root resolves to os.TempDir(), stat err=%v", stageOwnerLockPath(staged), err)
+			}
+		})
 	}
 }

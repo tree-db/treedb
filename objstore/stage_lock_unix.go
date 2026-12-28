@@ -5,6 +5,7 @@ package objstore
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -16,8 +17,19 @@ import (
 const (
 	stageDirLockSupported   = true
 	stagingRootLockFileName = ".treedb-objstore-staging.root.lock"
-	stageOwnerMarker        = "treedb-objstore-stage-v1\n"
+	stageOwnerMarkerPrefix  = "treedb-objstore-stage-v1\n"
 )
+
+func formatStageOwnerMarker(info os.FileInfo) (string, bool) {
+	if info == nil || !info.IsDir() {
+		return "", false
+	}
+	st, ok := info.Sys().(*syscall.Stat_t)
+	if !ok || st == nil {
+		return "", false
+	}
+	return fmt.Sprintf("%sdir=%d:%d\n", stageOwnerMarkerPrefix, uint64(st.Dev), uint64(st.Ino)), true
+}
 
 func flockRetryEINTR(fd int, how int) error {
 	for {
@@ -99,6 +111,14 @@ func stageOwnerLockPath(dir string) string {
 }
 
 func acquireStageDirLock(dir string) (func(), error) {
+	dirInfo, err := os.Lstat(dir)
+	if err != nil {
+		return nil, err
+	}
+	marker, ok := formatStageOwnerMarker(dirInfo)
+	if !ok {
+		return nil, fmt.Errorf("objstore: cannot read directory identity for %q", dir)
+	}
 	lockPath := stageOwnerLockPath(dir)
 	f, err := os.OpenFile(lockPath, os.O_RDWR|os.O_CREATE|syscall.O_NOFOLLOW, 0o600)
 	if err != nil {
@@ -118,7 +138,7 @@ func acquireStageDirLock(dir string) (func(), error) {
 		_ = f.Close()
 		return nil, err
 	}
-	if _, err := f.WriteString(stageOwnerMarker); err != nil {
+	if _, err := f.WriteString(marker); err != nil {
 		_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
 		_ = f.Close()
 		return nil, err
@@ -134,11 +154,18 @@ func acquireStageDirLock(dir string) (func(), error) {
 
 // tryLockExistingStageDirForSweep attempts a non-blocking exclusive flock on an
 // existing sibling <dir>.lock without creating it, and verifies the file
-// content matches stageOwnerMarker exactly. Keeping the owner lock outside
-// stageDir keeps staged snapshots pure for engine/readonly opens. Callers MUST
-// keep release open until payload, directory, and lock-file removal finish so
-// no concurrent owner can race mid-removal.
-func tryLockExistingStageDirForSweep(dir string) (release func(), locked bool, err error) {
+// content matches the exact owner marker bound to expectedInfo's filesystem
+// identity (dev:ino). Keeping the owner lock outside stageDir keeps staged
+// snapshots pure for engine/readonly opens, while binding the marker to the
+// directory identity prevents a stale lock from authorizing deletion of a
+// replacement directory that later reuses the same pathname. Callers MUST keep
+// release open until payload, directory, and lock-file removal finish so no
+// concurrent owner can race mid-removal.
+func tryLockExistingStageDirForSweep(dir string, expectedInfo os.FileInfo) (release func(), locked bool, err error) {
+	expectedMarker, ok := formatStageOwnerMarker(expectedInfo)
+	if !ok {
+		return nil, false, nil
+	}
 	lockPath := stageOwnerLockPath(dir)
 	f, err := os.OpenFile(lockPath, os.O_RDWR|syscall.O_NOFOLLOW, 0)
 	if err != nil {
@@ -177,12 +204,12 @@ func tryLockExistingStageDirForSweep(dir string) (release func(), locked bool, e
 		unlockAndClose()
 		return nil, false, err
 	}
-	buf, err := io.ReadAll(io.LimitReader(f, int64(len(stageOwnerMarker))+1))
+	buf, err := io.ReadAll(io.LimitReader(f, int64(len(expectedMarker))+1))
 	if err != nil {
 		unlockAndClose()
 		return nil, false, err
 	}
-	if string(buf) != stageOwnerMarker {
+	if string(buf) != expectedMarker {
 		unlockAndClose()
 		return nil, false, nil
 	}

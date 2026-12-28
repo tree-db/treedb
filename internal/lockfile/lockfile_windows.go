@@ -9,6 +9,8 @@ import (
 	"golang.org/x/sys/windows"
 )
 
+const platformReuseSharedLock = false
+
 func lockFile(f *os.File) error {
 	h := windows.Handle(f.Fd())
 	var ol windows.Overlapped

@@ -105,8 +105,9 @@ func ValidateStagingRootAgainstDirs(stagingRoot string, dbDirs []string) error {
 // stagingRoot is empty or matches os.TempDir() (verified via os.SameFile; stat
 // errors also skip), or when the staging-root lock is busy. It only removes
 // real direct subdirectories whose sibling <dir>.lock file is unlocked and
-// contains the exact owner marker ("treedb-objstore-stage-v1\n"); lock-less or
-// unmarked directories, regular files, and symlinks are never deleted.
+// contains the exact owner marker bound to that directory's filesystem identity;
+// lock-less, unmarked, or mismatched directories, regular files, and symlinks
+// are never deleted.
 func SweepStaleSnapshotStageDirs(stagingRoot string) (int, error) {
 	if !stageDirLockSupported {
 		return 0, nil
@@ -147,7 +148,7 @@ func SweepStaleSnapshotStageDirs(stagingRoot string) (int, error) {
 		if err != nil {
 			continue
 		}
-		release, locked, lockErr := tryLockExistingStageDirForSweep(p)
+		release, locked, lockErr := tryLockExistingStageDirForSweep(p, preInfo)
 		if lockErr != nil {
 			errs = append(errs, fmt.Errorf("objstore: lock stale stage dir %q: %w", p, lockErr))
 			continue
@@ -453,9 +454,18 @@ func StageSnapshotDir(ctx context.Context, dbDir string, opts StageDirOptions) (
 		}
 		stagingRoot = resolvedStageRoot
 	}
-	// Hold shared staging-root lock around MkdirTemp + per-stage LOCK creation
-	// so sweepers (which take exclusive root lock) never observe an unowned dir.
-	releaseRoot, _, rootErr := acquireStagingRootLock(ctx, stagingRoot, false)
+	// Hold shared staging-root lock around MkdirTemp + sibling owner lock
+	// creation so sweepers (which take exclusive root lock) never observe an
+	// unowned dir. Skip both locks whenever the resolved root is the OS temp
+	// directory (implicit, explicit, or symlink alias), matching
+	// SweepStaleSnapshotStageDirs and avoiding cross-user 0600 root lock
+	// conflicts in shared temp directories.
+	useLocks := stagingRoot != "" && !isSameAsOSTempDir(stagingRoot)
+	lockRoot := ""
+	if useLocks {
+		lockRoot = stagingRoot
+	}
+	releaseRoot, _, rootErr := acquireStagingRootLock(ctx, lockRoot, false)
 	if rootErr != nil {
 		return "", nil, fmt.Errorf("objstore: lock snapshot staging root %q: %w", stagingRoot, rootErr)
 	}
@@ -469,8 +479,9 @@ func StageSnapshotDir(ctx context.Context, dbDir string, opts StageDirOptions) (
 		return "", nil, fmt.Errorf("objstore: create snapshot stage dir: %w", err)
 	}
 	// Only create a sibling owner lock (<stageDir>.lock) inside an explicit
-	// dedicated staging root; never drop lockfiles into the shared OS temp dir.
-	hasSiblingLock := stagingRoot != ""
+	// dedicated staging root distinct from os.TempDir(); never drop lockfiles
+	// into the shared OS temp dir.
+	hasSiblingLock := useLocks
 	unlockStage := func() {}
 	if hasSiblingLock {
 		var lockErr error

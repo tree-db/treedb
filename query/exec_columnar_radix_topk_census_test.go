@@ -180,6 +180,9 @@ func TestRadixTopKCensus_Q33Q34TiesNullsAndOffsetsParity(t *testing.T) {
 				if got.Stats.GroupsCreated != ref.Stats.GroupsCreated {
 					t.Fatalf("%s: GroupsCreated got=%d want=%d", tc.name, got.Stats.GroupsCreated, ref.Stats.GroupsCreated)
 				}
+				if got.Stats.MemoryBytesUsed <= 0 {
+					t.Fatalf("%s: expected MemoryBytesUsed > 0", tc.name)
+				}
 			})
 		}
 	}

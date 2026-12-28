@@ -514,9 +514,17 @@ func (cp *CompiledPlan) verifyCensusKeysInPartition(
 // execDictPreAggTopKCensus executes exact Phase-2a (pure-integer 8-byte key
 // census, zero DictArena reads) + Phase-2b (certified max-heap verification)
 // for eligible dictPreAggStr Top-K queries.
+func (t *radixPartCensusTable) memBytes() int64 {
+	if t == nil {
+		return 0
+	}
+	return int64(cap(t.slots)) * 16
+}
+
 func (cp *CompiledPlan) execDictPreAggTopKCensus(
 	ctx context.Context,
 	store *radixSpillStore,
+	pinnedDictMem int64,
 	dictRefs []radixDictRef,
 	activeParts int,
 	p2Workers int,
@@ -573,7 +581,18 @@ func (cp *CompiledPlan) execDictPreAggTopKCensus(
 			defer wg.Done()
 			var chunkScratch []byte
 			var tbl *radixPartCensusTable
+			var accountedHT int64
+			updateHTMem := func(next int64) {
+				if delta := next - accountedHT; delta != 0 {
+					collector.activeHTMem.Add(delta)
+					accountedHT = next
+					if delta > 0 {
+						collector.observePeakMem(store.LiveMemBytes() + pinnedDictMem)
+					}
+				}
+			}
 			defer func() {
+				updateHTMem(0)
 				if tbl != nil {
 					releaseRadixPartCensusTable(tbl)
 				}
@@ -592,9 +611,11 @@ func (cp *CompiledPlan) execDictPreAggTopKCensus(
 				} else {
 					tbl.reset(int(rc), partBudget)
 				}
+				updateHTMem(tbl.memBytes())
 				err := store.ForEachChunk(p, &chunkScratch, func(ch []byte) error {
 					return tbl.consumeChunk(p2Ctx, ch, partBudget)
 				})
+				updateHTMem(tbl.memBytes())
 				if err != nil {
 					setErr(err)
 					return

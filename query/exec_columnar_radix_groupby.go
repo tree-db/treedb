@@ -18649,7 +18649,7 @@ func (cp *CompiledPlan) execRadixGroupByPass(
 		if dictReg != nil {
 			dictRefsSlice = dictReg.snapshot()
 		}
-		if err := cp.execDictPreAggTopKCensus(ctx, store, dictRefsSlice, activeParts, p2Workers, partBudget, keep, collector, aggregatePartition); err != nil {
+		if err := cp.execDictPreAggTopKCensus(ctx, store, pinnedDictMem, dictRefsSlice, activeParts, p2Workers, partBudget, keep, collector, aggregatePartition); err != nil {
 			return nil, true, false, err
 		}
 		stats.RowsExamined = scanCount.Load()

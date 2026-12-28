@@ -36,7 +36,7 @@ func (l *w16Lease) Close() {
 }
 
 func TestW16_OwnedMapSingleEntrySlab_SizeAndChargeUnchanged(t *testing.T) {
-	// Tail padding holds singleEntryPooled without growing OwnedMapRefund.
+	// Tail padding holds poolKind without growing OwnedMapRefund.
 	wantRefundSize := uintptr(32)
 	if unsafe.Sizeof(uintptr(0)) == 4 {
 		wantRefundSize = 16
@@ -136,7 +136,7 @@ func TestW16_OwnedMapSingleEntrySlab_RecycledStrictlyAfterLeaseClose(t *testing.
 				t.Fatal("missing captured refund")
 			}
 			sawUsedDuringClose = capturedRefund.used
-			sawPooledDuringClose = capturedRefund.singleEntryPooled
+			sawPooledDuringClose = capturedRefund.poolKind == ownedMapPoolSingleEntry
 		},
 	}
 
@@ -148,8 +148,8 @@ func TestW16_OwnedMapSingleEntrySlab_RecycledStrictlyAfterLeaseClose(t *testing.
 		t.Fatal(err)
 	}
 	capturedRefund = &m.allocation.refund
-	if !capturedRefund.singleEntryPooled {
-		t.Fatal("expected singleEntryPooled=true on len==1 slab")
+	if capturedRefund.poolKind != ownedMapPoolSingleEntry {
+		t.Fatalf("expected poolKind=%d on len==1 slab, got %d", ownedMapPoolSingleEntry, capturedRefund.poolKind)
 	}
 
 	if !m.Release() {
@@ -163,8 +163,8 @@ func TestW16_OwnedMapSingleEntrySlab_RecycledStrictlyAfterLeaseClose(t *testing.
 	if lease.closed.Load() != 0 {
 		t.Fatalf("lease closed before Complete(): %d", lease.closed.Load())
 	}
-	if !capturedRefund.used || !capturedRefund.singleEntryPooled {
-		t.Fatalf("slab scrubbed before Complete(): used=%v pooled=%v", capturedRefund.used, capturedRefund.singleEntryPooled)
+	if !capturedRefund.used || capturedRefund.poolKind != ownedMapPoolSingleEntry {
+		t.Fatalf("slab scrubbed before Complete(): used=%v poolKind=%d", capturedRefund.used, capturedRefund.poolKind)
 	}
 	comp.Complete()
 	if lease.closed.Load() != 1 {
@@ -174,7 +174,7 @@ func TestW16_OwnedMapSingleEntrySlab_RecycledStrictlyAfterLeaseClose(t *testing.
 		t.Fatalf("slab was recycled before lease.Close() finished: used=%v pooled=%v", sawUsedDuringClose, sawPooledDuringClose)
 	}
 	// Single-threaded test: no concurrent SetSingle can pop the slab yet.
-	if capturedRefund.used || capturedRefund.singleEntryPooled || capturedRefund.lease != nil || capturedRefund.next != nil {
+	if capturedRefund.used || capturedRefund.poolKind != ownedMapPoolNone || capturedRefund.lease != nil || capturedRefund.next != nil {
 		t.Fatalf("refund not scrubbed after Complete(): %+v", capturedRefund)
 	}
 }
@@ -485,7 +485,7 @@ func TestW16_OwnedMapSingleEntrySlab_MultiAppendAndNestedFinish(t *testing.T) {
 		if vals[i].refs != 0 || vals[i].destroys != 1 {
 			t.Fatalf("slab %d val lifecycle: refs=%d destroys=%d", i, vals[i].refs, vals[i].destroys)
 		}
-		if refunds[i].used || refunds[i].singleEntryPooled || refunds[i].lease != nil || refunds[i].next != nil {
+		if refunds[i].used || refunds[i].poolKind != ownedMapPoolNone || refunds[i].lease != nil || refunds[i].next != nil {
 			t.Fatalf("slab %d refund not scrubbed after Complete(): %+v", i, refunds[i])
 		}
 	}
@@ -604,7 +604,7 @@ func TestW16_OwnedMapSingleEntrySlab_MultiAppendAndNestedFinish(t *testing.T) {
 	if outerLease.closed.Load() != 1 || innerLease.closed.Load() != 1 || !outerSawUsed || !innerSawUsed {
 		t.Fatalf("nested lease/order mismatch: outer=(%d,%v) inner=(%d,%v)", outerLease.closed.Load(), outerSawUsed, innerLease.closed.Load(), innerSawUsed)
 	}
-	if outerRefund.used || outerRefund.singleEntryPooled || innerRefund.used || innerRefund.singleEntryPooled {
+	if outerRefund.used || outerRefund.poolKind != ownedMapPoolNone || innerRefund.used || innerRefund.poolKind != ownedMapPoolNone {
 		t.Fatalf("nested refunds not scrubbed after Complete(): outer=%+v inner=%+v", outerRefund, innerRefund)
 	}
 	if innerVal.refs != 0 || innerVal.destroys != 1 {

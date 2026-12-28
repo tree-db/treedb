@@ -871,3 +871,59 @@ func TestStageSnapshot_CleanupRetryableOnLocklessStage(t *testing.T) {
 		t.Fatalf("expected no additional cleanup errors after success, got %d", len(cleanupErrs))
 	}
 }
+
+func TestStageSnapshot_FailedStagingReleasesLockForSweep(t *testing.T) {
+	base := t.TempDir()
+	dbDir := filepath.Join(base, "db")
+	d := openStagingTestDB(t, dbDir)
+	defer func() { _ = d.Close() }()
+
+	stagingRoot := filepath.Join(base, "stage-root")
+	if err := os.MkdirAll(stagingRoot, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate verification failing AND cleanup encountering a transient rmdir error.
+	origRemove := removeStageDirAtFunc
+	transientErr := errors.New("transient rmdir failure")
+	removeStageDirAtFunc = func(int, string) error { return transientErr }
+	t.Cleanup(func() { removeStageDirAtFunc = origRemove })
+
+	var cleanupErrs []error
+	verifySentinel := errors.New("verify boom")
+	dir, cleanup, err := StageSnapshotDir(context.Background(), dbDir, StageDirOptions{
+		StagingRoot:    stagingRoot,
+		Checkpoint:     func(context.Context) error { return d.Checkpoint() },
+		VerifySnapshot: func(context.Context, string) error { return verifySentinel },
+		OnCleanupError: func(e error) { cleanupErrs = append(cleanupErrs, e) },
+	})
+	if err == nil || cleanup != nil || dir != "" {
+		if cleanup != nil {
+			cleanup()
+		}
+		t.Fatalf("expected failed staging return (\"\", nil, err), got (%q, cleanup!=nil:%t, %v)", dir, cleanup != nil, err)
+	}
+	if !errors.Is(err, verifySentinel) {
+		t.Fatalf("expected verifySentinel, got %v", err)
+	}
+	if len(cleanupErrs) != 1 || !errors.Is(cleanupErrs[0], transientErr) {
+		t.Fatalf("expected 1 transient cleanup error reported, got %v", cleanupErrs)
+	}
+
+	// Restore rmdir and confirm SweepStaleSnapshotStageDirs immediately reclaims
+	// the failed stage (proving StageSnapshotDir released the owner lock fd).
+	removeStageDirAtFunc = origRemove
+	removed, sweepErr := SweepStaleSnapshotStageDirs(stagingRoot)
+	if sweepErr != nil || removed != 1 {
+		t.Fatalf("expected sweeper to reclaim failed stage (1, nil), got (%d, %v)", removed, sweepErr)
+	}
+	entries, readErr := os.ReadDir(stagingRoot)
+	if readErr != nil {
+		t.Fatal(readErr)
+	}
+	for _, entry := range entries {
+		if strings.HasPrefix(entry.Name(), snapshotStageDirPrefix) {
+			t.Fatalf("stagingRoot still contains %q after sweep", entry.Name())
+		}
+	}
+}

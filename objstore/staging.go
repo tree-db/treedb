@@ -676,8 +676,22 @@ func StageSnapshotDir(ctx context.Context, dbDir string, opts StageDirOptions) (
 		cleaned = true
 	}
 
-	if err := checkLocalMaterializedSnapshot(resolvedDir); err != nil {
+	// On error returns, StageSnapshotDir does not return cleanup to the caller.
+	// If removal fails transiently, release the stage owner lock fd while
+	// leaving the .lock marker and nonce intact so SweepStaleSnapshotStageDirs
+	// can reclaim the directory immediately.
+	cleanupOnError := func() {
 		cleanup()
+		cleanupMu.Lock()
+		stillDirty := !cleaned
+		cleanupMu.Unlock()
+		if stillDirty {
+			unlockStage()
+		}
+	}
+
+	if err := checkLocalMaterializedSnapshot(resolvedDir); err != nil {
+		cleanupOnError()
 		return "", nil, err
 	}
 
@@ -691,7 +705,7 @@ func StageSnapshotDir(ctx context.Context, dbDir string, opts StageDirOptions) (
 	for prepAttempt := 0; prepAttempt < maxLiveSnapshotStageAttempts; prepAttempt++ {
 		if prepAttempt > 0 {
 			if err := clearDirContentsBound(stageDir, stageDirInfo); err != nil {
-				cleanup()
+				cleanupOnError()
 				return "", nil, err
 			}
 		}
@@ -704,7 +718,7 @@ func StageSnapshotDir(ctx context.Context, dbDir string, opts StageDirOptions) (
 		})
 		if prepErr == nil {
 			if err := verifyPrivateStagedCopy(ctx, stageDir, budget, "closed snapshot", opts.VerifySnapshot); err != nil {
-				cleanup()
+				cleanupOnError()
 				return "", nil, err
 			}
 			return stageDir, cleanup, nil
@@ -712,7 +726,7 @@ func StageSnapshotDir(ctx context.Context, dbDir string, opts StageDirOptions) (
 		if opts.Checkpoint != nil && isMissingCanonicalIndexErr(prepErr) && !errors.Is(checkNoUnfinishedIndexSwap(resolvedDir), errUnfinishedIndexSwap) {
 			if _, idxErr := os.Stat(filepath.Join(resolvedDir, "index.db")); idxErr == nil && prepAttempt+1 < maxLiveSnapshotStageAttempts {
 				if sleepErr := waitRetryBackoff(ctx, time.Duration(prepAttempt+1)*25*time.Millisecond); sleepErr != nil {
-					cleanup()
+					cleanupOnError()
 					return "", nil, sleepErr
 				}
 				continue
@@ -721,37 +735,37 @@ func StageSnapshotDir(ctx context.Context, dbDir string, opts StageDirOptions) (
 		break
 	}
 	if errors.Is(prepErr, crypto.ErrMissingKeyRing) {
-		cleanup()
+		cleanupOnError()
 		return "", nil, fmt.Errorf("objstore: closed encrypted snapshots are not supported by verified staging (open the store with its encryption key ring and pass StageDirOptions.Checkpoint for live staging): %w", prepErr)
 	}
 	if opts.PrivateClosed && isMissingLockErr(prepErr) {
 		if err := checkNoUnfinishedIndexSwap(resolvedDir); err != nil {
-			cleanup()
+			cleanupOnError()
 			return "", nil, err
 		}
 		if err := checkNoUnrecoveredWAL(resolvedDir); err != nil {
-			cleanup()
+			cleanupOnError()
 			return "", nil, err
 		}
 		if err := populateSnapshotStageOnceWithHookAndSharedBudget(ctx, resolvedDir, stageDir, budget, nil); err != nil {
-			cleanup()
+			cleanupOnError()
 			return "", nil, err
 		}
 		if err := verifyPrivateStagedCopy(ctx, stageDir, budget, "private closed snapshot", opts.VerifySnapshot); err != nil {
-			cleanup()
+			cleanupOnError()
 			return "", nil, err
 		}
 		return stageDir, cleanup, nil
 	}
 	missingDuringLiveSwap := opts.Checkpoint != nil && isMissingCanonicalIndexDuringSwap(resolvedDir, prepErr)
 	if !errors.Is(prepErr, db.ErrLocked) && !missingDuringLiveSwap {
-		cleanup()
+		cleanupOnError()
 		return "", nil, prepErr
 	}
 	// Require Checkpoint on the live exclusive-writer fallback so
 	// uncheckpointed cached writes in wal/ are never silently omitted.
 	if opts.Checkpoint == nil {
-		cleanup()
+		cleanupOnError()
 		return "", nil, fmt.Errorf("objstore: live locked database %q requires StageDirOptions.Checkpoint: %w", resolvedDir, db.ErrLocked)
 	}
 
@@ -762,12 +776,12 @@ func StageSnapshotDir(ctx context.Context, dbDir string, opts StageDirOptions) (
 	var lastErr error
 	for attempt := 0; attempt < maxLiveSnapshotStageAttempts; attempt++ {
 		if err := ctx.Err(); err != nil {
-			cleanup()
+			cleanupOnError()
 			return "", nil, err
 		}
 		if attempt > 0 {
 			if err := clearDirContentsBound(stageDir, stageDirInfo); err != nil {
-				cleanup()
+				cleanupOnError()
 				return "", nil, err
 			}
 		}
@@ -778,29 +792,29 @@ func StageSnapshotDir(ctx context.Context, dbDir string, opts StageDirOptions) (
 			}
 			var cbErr *verifierCallbackError
 			if errors.As(verifyErr, &cbErr) {
-				cleanup()
+				cleanupOnError()
 				return "", nil, fmt.Errorf("objstore: verify live snapshot copy: %w", cbErr.err)
 			}
 			if !errors.Is(verifyErr, errUnfinishedIndexSwap) && !errors.Is(verifyErr, os.ErrNotExist) {
-				cleanup()
+				cleanupOnError()
 				return "", nil, verifyErr
 			}
 			lastErr = verifyErr
 		} else {
 			if errors.Is(err, ErrStagingBudgetExceeded) || errors.Is(err, errSnapshotSymlink) {
-				cleanup()
+				cleanupOnError()
 				return "", nil, err
 			}
 			lastErr = err
 			if errors.Is(err, errUnfinishedIndexSwap) && attempt+1 < maxLiveSnapshotStageAttempts {
 				if sleepErr := waitRetryBackoff(ctx, time.Duration(attempt+1)*25*time.Millisecond); sleepErr != nil {
-					cleanup()
+					cleanupOnError()
 					return "", nil, sleepErr
 				}
 			}
 		}
 	}
-	cleanup()
+	cleanupOnError()
 	return "", nil, fmt.Errorf("objstore: stage live snapshot after %d attempts: %w", maxLiveSnapshotStageAttempts, lastErr)
 }
 

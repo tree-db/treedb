@@ -339,12 +339,82 @@ type columnarPartLUTCache struct {
 	lutBufs    [][]uint8
 	luts       [][]uint8
 	lutHits    []int
+	accounted  []int64
 	order      []int
 	partIdx    int
 	gen        uint64
 	partID     uint64
 	valid      bool
 	impossible bool
+	curMem     *atomic.Int64
+	maxMem     int64
+	budgetErr  error
+}
+
+func (c *columnarPartLUTCache) setMemoryBudget(cur *atomic.Int64, maxMem int64) {
+	c.curMem = cur
+	c.maxMem = maxMem
+}
+
+func (c *columnarPartLUTCache) takeBudgetErr() error {
+	err := c.budgetErr
+	c.budgetErr = nil
+	return err
+}
+
+func (c *columnarPartLUTCache) ensureLUTBuf(i, dLen int) ([]uint8, error) {
+	if len(c.accounted) < len(c.lutBufs) {
+		next := make([]int64, len(c.lutBufs))
+		copy(next, c.accounted)
+		c.accounted = next
+	}
+	if cap(c.lutBufs[i]) >= dLen {
+		return c.lutBufs[i][:dLen], nil
+	}
+	if c.accounted[i] > 0 && c.curMem != nil {
+		c.curMem.Add(-c.accounted[i])
+		c.accounted[i] = 0
+	}
+	c.lutBufs[i] = nil
+	need := int64(dLen)
+	if c.maxMem > 0 && c.curMem != nil && !tryReserveAtomicMem(c.curMem, nil, need, c.maxMem) {
+		return nil, ErrMemoryLimitExceeded
+	}
+	buf := make([]uint8, dLen)
+	c.lutBufs[i] = buf
+	if c.maxMem > 0 && c.curMem != nil {
+		c.accounted[i] = int64(cap(buf))
+		if extra := int64(cap(buf)) - need; extra > 0 {
+			if !tryReserveAtomicMem(c.curMem, nil, extra, c.maxMem) {
+				c.curMem.Add(-need)
+				c.accounted[i] = 0
+				c.lutBufs[i] = nil
+				return nil, ErrMemoryLimitExceeded
+			}
+		}
+	}
+	return buf, nil
+}
+
+func (c *columnarPartLUTCache) release() {
+	if c.curMem != nil {
+		for i := range c.accounted {
+			if c.accounted[i] > 0 {
+				c.curMem.Add(-c.accounted[i])
+				c.accounted[i] = 0
+			}
+		}
+	}
+	clear(c.lutBufs)
+	clear(c.luts)
+	c.lutBufs = c.lutBufs[:0]
+	c.luts = c.luts[:0]
+	c.lutHits = c.lutHits[:0]
+	c.accounted = c.accounted[:0]
+	c.order = c.order[:0]
+	c.valid = false
+	c.impossible = false
+	c.budgetErr = nil
 }
 
 // isCheapPositiveDictLikePred reports whether p is a positive case-sensitive
@@ -426,13 +496,11 @@ func (c *columnarPartLUTCache) evalPartDictLikePrefilter(
 			}
 			initialized = true
 		}
-		buf := c.lutBufs[i]
-		if cap(buf) < dLen {
-			buf = make([]uint8, dLen)
-		} else {
-			buf = buf[:dLen]
+		buf, err := c.ensureLUTBuf(i, dLen)
+		if err != nil {
+			// Fail open: do not prune part; evalActiveLUTs will propagate ErrMemoryLimitExceeded.
+			return true, false
 		}
-		c.lutBufs[i] = buf
 		hits := buildDictPredLUT(&col, p, buf)
 		if hits == 0 {
 			c.valid = canCache
@@ -487,6 +555,7 @@ func (c *columnarPartLUTCache) evalActiveLUTs(
 	preds []columnarFastPred,
 	semantics NullSemantics,
 ) (luts [][]uint8, order []int, allAlwaysTrue bool, impossible bool, ok bool) {
+	c.budgetErr = nil
 	if !validateDictFilterBatch(batch, preds, semantics) {
 		return nil, nil, false, false, false
 	}
@@ -542,13 +611,11 @@ func (c *columnarPartLUTCache) evalActiveLUTs(
 		}
 		lut := c.luts[i]
 		if lut == nil || len(lut) != dLen {
-			buf := c.lutBufs[i]
-			if cap(buf) < dLen {
-				buf = make([]uint8, dLen)
-			} else {
-				buf = buf[:dLen]
+			buf, err := c.ensureLUTBuf(i, dLen)
+			if err != nil {
+				c.budgetErr = err
+				return nil, nil, false, false, false
 			}
-			c.lutBufs[i] = buf
 			hits := buildDictPredLUT(col, p, buf)
 			if hits == 0 {
 				c.valid = batch.Generation != 0 || batch.PartID != 0
@@ -1537,7 +1604,13 @@ func (cp *CompiledPlan) execColumnarGroupBy(
 		workerLutScratch = make([][]uint8, workers)
 		workerPartLUTs   = make([]columnarPartLUTCache, workers)
 	)
+	for i := range workerPartLUTs {
+		workerPartLUTs[i].setMemoryBudget(&totalMem, maxMem)
+	}
 	defer func() {
+		for i := range workerPartLUTs {
+			workerPartLUTs[i].release()
+		}
 		for i, t := range workerTbl {
 			if t != nil {
 				t.releaseMemory()
@@ -1706,6 +1779,9 @@ func (cp *CompiledPlan) execColumnarGroupBy(
 					cnt, ok = countColumnarDictFilterMatchesWithLUTs(batch, fastFilter, luts, order, &workerSelRows[workerID]), true
 				} else if (useZeroCopyGranules || useCountOnlyPartDictFilter) && fastFilterHasDictPred(fastFilter) {
 					luts, order, allTrue, impossible, valid := workerPartLUTs[workerID].evalActiveLUTs(batch, fastFilter, cp.opts.NullSemantics)
+					if err := workerPartLUTs[workerID].takeBudgetErr(); err != nil {
+						return err
+					}
 					if valid {
 						if allTrue {
 							cnt = columnarBatchVisibleRows(batch)
@@ -1749,6 +1825,9 @@ func (cp *CompiledPlan) execColumnarGroupBy(
 				}
 				if useZeroCopyGranules && fastFilterHasDictPred(fastFilter) {
 					luts, order, allTrue, impossible, valid := workerPartLUTs[workerID].evalActiveLUTs(batch, fastFilter, cp.opts.NullSemantics)
+					if err := workerPartLUTs[workerID].takeBudgetErr(); err != nil {
+						return err
+					}
 					if valid {
 						if allTrue {
 							matched = fillAllVisibleRowIndices(batch, workerSelRows[workerID][:0])
@@ -2019,7 +2098,13 @@ func (cp *CompiledPlan) execColumnarRows(
 		workerLutScratch = make([][]uint8, workers)
 		workerPartLUTs   = make([]columnarPartLUTCache, workers)
 	)
+	for i := range workerPartLUTs {
+		workerPartLUTs[i].setMemoryBudget(&totalMem, maxMem)
+	}
 	defer func() {
+		for i := range workerPartLUTs {
+			workerPartLUTs[i].release()
+		}
 		for i, s := range workerScr {
 			if s != nil {
 				s.Release()

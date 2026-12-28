@@ -2596,6 +2596,9 @@ func (cp *CompiledPlan) execColumnarDictKeyPartitionedCountDistinct(
 		workerCompSets   = make([]*pairFlatSet, workers)
 		workerCompSetMem = make([]int64, workers)
 	)
+	for i := range workerLazyCaches {
+		workerLazyCaches[i].setMemoryBudget(&curMem, &peakMem, maxMem)
+	}
 	numSib := len(p.siblingAggs)
 	sem := cp.opts.NullSemantics
 	minSlabCap, maxSlabCap := chooseDictSlabBounds(workers, numParts, maxMem)
@@ -3012,6 +3015,9 @@ func (cp *CompiledPlan) execColumnarDictKeyPartitionedCountDistinct(
 				var ok bool
 				matched, ok = workerLazyCaches[workerID].evalFilter(batch, fastFilter, selRows, sem)
 				if !ok {
+					if err := workerLazyCaches[workerID].takeBudgetErr(); err != nil {
+						return err
+					}
 					fallbackHit.Store(true)
 					return errUnnestEarlyStop
 				}

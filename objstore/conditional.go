@@ -29,6 +29,37 @@ const (
 // or its ETag does not match expectedETag.
 var ErrPreconditionFailed = errors.New("objstore: precondition failed")
 
+// ErrConditionalRequestConflict is returned when an S3-compatible server
+// responds with HTTP 409 ConditionalRequestConflict during a conditional PUT.
+// It wraps ErrPreconditionFailed for backwards compatibility with callers that
+// check errors.Is(err, ErrPreconditionFailed), while allowing callers such as
+// StageIncrementalSnapshot to retry concurrent-write conflicts rather than
+// assuming the target object already exists.
+var ErrConditionalRequestConflict = fmt.Errorf("%w: conditional request conflict", ErrPreconditionFailed)
+
+type precomputedSHA256ContextKey struct{}
+
+func withPrecomputedSHA256(ctx context.Context, sha string) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if !isValidSHA256Hex(sha) {
+		return ctx
+	}
+	return context.WithValue(ctx, precomputedSHA256ContextKey{}, strings.ToLower(sha))
+}
+
+func precomputedSHA256FromContext(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	sha, _ := ctx.Value(precomputedSHA256ContextKey{}).(string)
+	if !isValidSHA256Hex(sha) {
+		return ""
+	}
+	return sha
+}
+
 // ConditionalBackend is an optional Backend extension providing atomic
 // compare-and-swap (CAS) object writes using S3/HTTP conditional headers
 // (If-None-Match: * and If-Match: <etag>) or local atomic primitives.
@@ -253,7 +284,7 @@ func (b *HTTPBackend) putBytes(ctx context.Context, key string, data []byte, con
 		if condHeader != "" {
 			errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
 			if isS3ConditionalConflictBody(errBody) {
-				return "", fmt.Errorf("%w: PUT %q (%s: %s) status %d (ConditionalRequestConflict)", ErrPreconditionFailed, key, condHeader, condValue, resp.StatusCode)
+				return "", fmt.Errorf("%w: PUT %q (%s: %s) status %d", ErrConditionalRequestConflict, key, condHeader, condValue, resp.StatusCode)
 			}
 		}
 	case http.StatusNotFound:
@@ -329,6 +360,12 @@ func (b *HTTPBackend) putReader(ctx context.Context, key string, r io.Reader, si
 		req.Header.Set(condHeader, condValue)
 	}
 	presetHash := strings.TrimSpace(req.Header.Get("X-Amz-Content-Sha256"))
+	if presetHash == "" && size > 0 {
+		if ctxSHA := precomputedSHA256FromContext(ctx); ctxSHA != "" {
+			presetHash = ctxSHA
+			req.Header.Set("X-Amz-Content-Sha256", ctxSHA)
+		}
+	}
 
 	var (
 		advanceSeeker io.Seeker
@@ -455,7 +492,7 @@ func (b *HTTPBackend) putReader(ctx context.Context, key string, r io.Reader, si
 		if condHeader != "" {
 			errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
 			if isS3ConditionalConflictBody(errBody) {
-				return "", fmt.Errorf("%w: PUT %q (%s: %s) status %d (ConditionalRequestConflict)", ErrPreconditionFailed, key, condHeader, condValue, resp.StatusCode)
+				return "", fmt.Errorf("%w: PUT %q (%s: %s) status %d", ErrConditionalRequestConflict, key, condHeader, condValue, resp.StatusCode)
 			}
 		}
 	case http.StatusNotFound:
@@ -496,7 +533,7 @@ func (b *FSBackend) linkTempFileIfAbsentLocked(key, cleanKey, full, tmpPath stri
 	return true, nil
 }
 
-func (b *FSBackend) writeTempFileReader(dir, key string, r io.Reader, size int64) (string, os.FileInfo, string, error) {
+func (b *FSBackend) writeTempFileReader(ctx context.Context, dir, key string, r io.Reader, size int64) (string, os.FileInfo, string, error) {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return "", nil, "", err
 	}
@@ -514,7 +551,7 @@ func (b *FSBackend) writeTempFileReader(dir, key string, r io.Reader, size int64
 
 	h := sha256.New()
 	if size > 0 {
-		n, copyErr := io.Copy(io.MultiWriter(tmp, h), &exactSizeReader{r: r, remaining: size})
+		n, copyErr := io.Copy(io.MultiWriter(tmp, h), newCtxReader(ctx, &exactSizeReader{r: r, remaining: size}))
 		if copyErr != nil {
 			_ = tmp.Close()
 			return "", nil, "", copyErr
@@ -628,7 +665,7 @@ func (b *FSBackend) PutIfMatch(ctx context.Context, key string, data []byte, _, 
 	// Hash the open regular file directly under the root mutation lock rather
 	// than trusting the (inode, size, mtime) ETag cache, so an external
 	// in-place overwrite with preserved/restored mtime can never pass CAS.
-	curETag, etagErr := hashOpenFileETag(curFile)
+	curETag, etagErr := hashOpenFileETagCtx(ctx, curFile)
 	_ = curFile.Close()
 	if etagErr != nil {
 		return "", etagErr
@@ -663,7 +700,7 @@ func (b *FSBackend) PutReader(ctx context.Context, key string, r io.Reader, size
 	if err != nil {
 		return "", err
 	}
-	tmpPath, info, etag, err := b.writeTempFileReader(filepath.Dir(full), key, r, size)
+	tmpPath, info, etag, err := b.writeTempFileReader(ctx, filepath.Dir(full), key, r, size)
 	if err != nil {
 		return "", err
 	}
@@ -711,7 +748,7 @@ func (b *FSBackend) PutReaderIfAbsent(ctx context.Context, key string, r io.Read
 	if err != nil {
 		return "", err
 	}
-	tmpPath, info, etag, err := b.writeTempFileReader(filepath.Dir(full), key, r, size)
+	tmpPath, info, etag, err := b.writeTempFileReader(ctx, filepath.Dir(full), key, r, size)
 	if err != nil {
 		return "", err
 	}

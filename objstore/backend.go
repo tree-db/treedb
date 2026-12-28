@@ -500,21 +500,49 @@ func (b *FSBackend) putCachedETagLocked(cleanKey string, info os.FileInfo, etag 
 	}
 }
 
-func hashReaderSHA256ETag(r io.Reader) (string, int64, error) {
+type ctxReader struct {
+	ctx context.Context
+	r   io.Reader
+}
+
+func newCtxReader(ctx context.Context, r io.Reader) io.Reader {
+	if ctx == nil || r == nil {
+		return r
+	}
+	return &ctxReader{ctx: ctx, r: r}
+}
+
+func (cr *ctxReader) Read(p []byte) (int, error) {
+	if err := cr.ctx.Err(); err != nil {
+		return 0, err
+	}
+	return cr.r.Read(p)
+}
+
+func hashReaderSHA256ETagCtx(ctx context.Context, r io.Reader) (string, int64, error) {
 	h := sha256.New()
-	n, err := io.Copy(h, r)
+	n, err := io.Copy(h, newCtxReader(ctx, r))
 	if err != nil {
 		return "", n, err
 	}
 	return `"` + hex.EncodeToString(h.Sum(nil)) + `"`, n, nil
 }
 
-func hashOpenFileETag(f *os.File) (string, error) {
-	etag, _, err := hashReaderSHA256ETag(f)
+func hashOpenFileETagCtx(ctx context.Context, f *os.File) (string, error) {
+	etag, _, err := hashReaderSHA256ETagCtx(ctx, f)
 	return etag, err
 }
 
 func (b *FSBackend) objectETagFromFile(cleanKey string, f *os.File, info os.FileInfo) (string, error) {
+	return b.objectETagFromFileCtx(context.Background(), cleanKey, f, info)
+}
+
+func (b *FSBackend) objectETagFromFileCtx(ctx context.Context, cleanKey string, f *os.File, info os.FileInfo) (string, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
+	}
 	b.mu.Lock()
 	etag, ok := b.getCachedETagLocked(cleanKey, info)
 	b.mu.Unlock()
@@ -522,7 +550,7 @@ func (b *FSBackend) objectETagFromFile(cleanKey string, f *os.File, info os.File
 		return etag, nil
 	}
 	sr := io.NewSectionReader(f, 0, info.Size())
-	etag, _, err := hashReaderSHA256ETag(sr)
+	etag, _, err := hashReaderSHA256ETagCtx(ctx, sr)
 	if err != nil {
 		return "", err
 	}
@@ -695,7 +723,7 @@ func (b *FSBackend) Stat(ctx context.Context, key string) (ObjectMeta, error) {
 	}
 	defer func() { _ = f.Close() }()
 
-	etag, err := b.objectETagFromFile(cleanKey, f, info)
+	etag, err := b.objectETagFromFileCtx(ctx, cleanKey, f, info)
 	if err != nil {
 		return ObjectMeta{}, err
 	}
@@ -808,7 +836,7 @@ func (b *FSBackend) GetRangeVerified(ctx context.Context, key string, offset, le
 	if offset >= size {
 		return RangeResponse{}, fmt.Errorf("%w: offset %d >= size %d for %q", ErrRemoteSnapshotStale, offset, size, key)
 	}
-	etag, err := b.objectETagFromFile(cleanKey, f, info)
+	etag, err := b.objectETagFromFileCtx(ctx, cleanKey, f, info)
 	if err != nil {
 		return RangeResponse{}, err
 	}

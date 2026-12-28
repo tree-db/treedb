@@ -2447,3 +2447,190 @@ func TestPutReaderIfAbsent_FSBackend(t *testing.T) {
 		t.Fatalf("WalkDir: %v", err)
 	}
 }
+
+func TestStageIncrementalSnapshot_LargeStreamPreservesSigV4Hash(t *testing.T) {
+	// Item 3 (#1860): >16 MiB streamed snapshot uploads must send the exact
+	// precomputed SHA-256 digest in X-Amz-Content-Sha256 (never UNSIGNED-PAYLOAD).
+	const largeSize = (17 << 20) + 123
+	localDir := t.TempDir()
+	segDir := filepath.Join(localDir, "leaf_vlog")
+	if err := os.MkdirAll(segDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	segData := make([]byte, largeSize)
+	for i := range segData {
+		segData[i] = byte((i*31 + 7) & 0xff)
+	}
+	wantSegSHA := testSHA256(segData)
+	if err := os.WriteFile(filepath.Join(segDir, "value-l255-000001.log"), segData, 0o644); err != nil {
+		t.Fatalf("WriteFile segment: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(localDir, "index.db"), []byte("idx"), 0o644); err != nil {
+		t.Fatalf("WriteFile index: %v", err)
+	}
+
+	var (
+		mu             sync.Mutex
+		sawLargeUpload bool
+		largeHeaderSHA string
+		largeBodySHA   string
+		rejectReason   string
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodHead:
+			w.WriteHeader(http.StatusNotFound)
+		case http.MethodPut:
+			hdrSHA := strings.TrimSpace(r.Header.Get("X-Amz-Content-Sha256"))
+			if strings.EqualFold(hdrSHA, "UNSIGNED-PAYLOAD") {
+				mu.Lock()
+				rejectReason = "rejected UNSIGNED-PAYLOAD for " + r.URL.Path
+				mu.Unlock()
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			h := sha256.New()
+			n, err := io.Copy(h, r.Body)
+			if err != nil {
+				w.WriteHeader(http.StatusInternalServerError)
+				return
+			}
+			bodySHA := hex.EncodeToString(h.Sum(nil))
+			if strings.Contains(r.URL.Path, "value-l255-000001.log") {
+				mu.Lock()
+				sawLargeUpload = true
+				largeHeaderSHA = hdrSHA
+				largeBodySHA = bodySHA
+				mu.Unlock()
+			}
+			if n != r.ContentLength || !strings.EqualFold(hdrSHA, bodySHA) {
+				mu.Lock()
+				rejectReason = fmt.Sprintf("digest mismatch path=%s hdr=%q body=%q", r.URL.Path, hdrSHA, bodySHA)
+				mu.Unlock()
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			w.Header().Set("ETag", `"`+bodySHA+`"`)
+			w.WriteHeader(http.StatusOK)
+		default:
+			w.WriteHeader(http.StatusMethodNotAllowed)
+		}
+	}))
+	defer srv.Close()
+
+	hb, err := objstore.NewS3SigV4Backend(srv.URL+"/bucket", objstore.SigV4Config{
+		AccessKeyID:     "AKIAEXAMPLE",
+		SecretAccessKey: "SECRETEXAMPLE",
+		Region:          "us-east-1",
+		Service:         "s3",
+	}, srv.Client(), nil)
+	if err != nil {
+		t.Fatalf("NewS3SigV4Backend: %v", err)
+	}
+
+	manifest, err := objstore.StageIncrementalSnapshot(context.Background(), nil, localDir, hb, "pfx", nil, objstore.PublishOptions{
+		SnapshotID:  "snap-large-sigv4",
+		Concurrency: 1,
+	})
+	if err != nil {
+		t.Fatalf("StageIncrementalSnapshot: %v", err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if rejectReason != "" {
+		t.Fatalf("server rejected request: %s", rejectReason)
+	}
+	if !sawLargeUpload {
+		t.Fatal("expected large segment upload")
+	}
+	if !strings.EqualFold(largeHeaderSHA, wantSegSHA) || !strings.EqualFold(largeBodySHA, wantSegSHA) {
+		t.Fatalf("large SHA mismatch hdr=%q body=%q want=%q", largeHeaderSHA, largeBodySHA, wantSegSHA)
+	}
+	if len(manifest.RemoteSegments) != 1 || manifest.RemoteSegments[0].Bytes != largeSize {
+		t.Fatalf("unexpected manifest RemoteSegments: %+v", manifest.RemoteSegments)
+	}
+}
+
+func TestHTTPBackend_ConditionalRequestConflictWrapsPreconditionFailed(t *testing.T) {
+	// Item 8 (#1860): 409 ConditionalRequestConflict must wrap both
+	// ErrConditionalRequestConflict and ErrPreconditionFailed; 412 must NOT
+	// match ErrConditionalRequestConflict.
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "conflict-409") {
+			w.WriteHeader(http.StatusConflict)
+			_, _ = w.Write([]byte(`<Error><Code>ConditionalRequestConflict</Code></Error>`))
+			return
+		}
+		w.WriteHeader(http.StatusPreconditionFailed)
+	}))
+	defer srv.Close()
+
+	hb := objstore.NewHTTPBackend(srv.URL, srv.Client(), nil)
+	ctx := context.Background()
+
+	_, err409 := hb.PutReaderIfAbsent(ctx, "conflict-409", bytes.NewReader([]byte("x")), 1, "application/octet-stream")
+	if !errors.Is(err409, objstore.ErrConditionalRequestConflict) {
+		t.Fatalf("409 PutReaderIfAbsent err=%v, want ErrConditionalRequestConflict", err409)
+	}
+	if !errors.Is(err409, objstore.ErrPreconditionFailed) {
+		t.Fatalf("409 PutReaderIfAbsent err=%v, must also wrap ErrPreconditionFailed", err409)
+	}
+
+	_, err409b := hb.PutIfAbsent(ctx, "conflict-409", []byte("x"), "application/octet-stream")
+	if !errors.Is(err409b, objstore.ErrConditionalRequestConflict) || !errors.Is(err409b, objstore.ErrPreconditionFailed) {
+		t.Fatalf("409 PutIfAbsent err=%v, want ErrConditionalRequestConflict wrapping ErrPreconditionFailed", err409b)
+	}
+
+	_, err412 := hb.PutReaderIfAbsent(ctx, "precond-412", bytes.NewReader([]byte("x")), 1, "application/octet-stream")
+	if !errors.Is(err412, objstore.ErrPreconditionFailed) {
+		t.Fatalf("412 PutReaderIfAbsent err=%v, want ErrPreconditionFailed", err412)
+	}
+	if errors.Is(err412, objstore.ErrConditionalRequestConflict) {
+		t.Fatalf("412 PutReaderIfAbsent err=%v must not match ErrConditionalRequestConflict", err412)
+	}
+}
+
+type cancelAfterOneRead struct {
+	cancel context.CancelFunc
+	reads  int
+}
+
+func (r *cancelAfterOneRead) Read(p []byte) (int, error) {
+	if r.reads == 1 {
+		r.cancel()
+	}
+	r.reads++
+	for i := range p {
+		p[i] = byte(i)
+	}
+	return len(p), nil
+}
+
+func TestFSBackend_CtxCancellationDuringWriteAndStat(t *testing.T) {
+	// Item 7 (#1860): writeTempFileReader stops promptly when ctx is canceled
+	// between chunks and leaves no leaked .tmp files.
+	root := t.TempDir()
+	fb, err := objstore.NewFSBackend(root)
+	if err != nil {
+		t.Fatalf("NewFSBackend: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	r := &cancelAfterOneRead{cancel: cancel}
+	if _, err := fb.PutReader(ctx, "big.bin", r, 10<<20, "application/octet-stream"); !errors.Is(err, context.Canceled) {
+		t.Fatalf("PutReader err=%v, want context.Canceled", err)
+	}
+	if r.reads > 4 {
+		t.Fatalf("PutReader read too many chunks after cancel: %d", r.reads)
+	}
+	// Pre-canceled Stat returns context.Canceled immediately.
+	if _, err := fb.Stat(ctx, "big.bin"); !errors.Is(err, context.Canceled) {
+		t.Fatalf("Stat err=%v, want context.Canceled", err)
+	}
+	_ = filepath.WalkDir(root, func(p string, d os.DirEntry, walkErr error) error {
+		if walkErr == nil && !d.IsDir() && strings.HasSuffix(d.Name(), ".tmp") {
+			t.Fatalf("leaked temp file: %s", p)
+		}
+		return nil
+	})
+}

@@ -311,13 +311,61 @@ func TestDocumentConstraintsSQLWriteGuard(t *testing.T) {
 		if got := strings.Join(infoCols, ","); got != wantStr {
 			t.Fatalf("%s information_schema.columns = [%s], want [%s]", label, got, wantStr)
 		}
+		starRows, err := db.Query(`SELECT * FROM doc_guarded`)
+		if err != nil {
+			t.Fatalf("%s SELECT * FROM doc_guarded: %v", label, err)
+		}
+		starCols, err := starRows.Columns()
+		_ = starRows.Close()
+		if err != nil {
+			t.Fatalf("%s SELECT * Columns(): %v", label, err)
+		}
+		if got := strings.Join(starCols, ","); got != wantStr {
+			t.Fatalf("%s SELECT * columns = [%s], want [%s]", label, got, wantStr)
+		}
+	}
+
+	assertViewStarCols := func(label, viewName string, want []string) {
+		t.Helper()
+		if _, err := db.Exec(`CREATE VIEW ` + viewName + ` AS SELECT * FROM doc_guarded`); err != nil {
+			t.Fatalf("%s CREATE VIEW %s: %v", label, viewName, err)
+		}
+		vRows, err := db.Query(`SELECT * FROM ` + viewName)
+		if err != nil {
+			t.Fatalf("%s SELECT * FROM %s: %v", label, viewName, err)
+		}
+		vCols, err := vRows.Columns()
+		_ = vRows.Close()
+		if err != nil {
+			t.Fatalf("%s view Columns(): %v", label, err)
+		}
+		// View execution in sql/ddl.go prepends implicit "_id" when StarColumns omits it.
+		wantExec := append([]string{"_id"}, want...)
+		wantExecStr := strings.Join(wantExec, ",")
+		if got := strings.Join(vCols, ","); got != wantExecStr {
+			t.Fatalf("%s view %s columns = [%s], want [%s]", label, viewName, got, wantExecStr)
+		}
+		var viewDef string
+		if err := db.QueryRow(`SELECT pg_get_viewdef('` + viewName + `')`).Scan(&viewDef); err != nil {
+			t.Fatalf("%s pg_get_viewdef(%s): %v", label, viewName, err)
+		}
+		for _, col := range want {
+			if !strings.Contains(viewDef, col) {
+				t.Fatalf("%s pg_get_viewdef(%s) = %q missing column %q", label, viewName, viewDef, col)
+			}
+		}
+		if strings.Contains(viewDef, "_doc") {
+			t.Fatalf("%s pg_get_viewdef(%s) = %q unexpectedly contains _doc", label, viewName, viewDef)
+		}
 	}
 
 	assertCatalogCols("before ADD COLUMN", []string{"id", "name"})
+	assertViewStarCols("before ADD COLUMN", "doc_guarded_v_before", []string{"id", "name"})
 	if _, err := db.Exec(`ALTER TABLE doc_guarded ADD COLUMN note TEXT`); err != nil {
 		t.Fatalf("autocommit ADD COLUMN note: %v", err)
 	}
 	assertCatalogCols("after autocommit ADD COLUMN", []string{"id", "name", "note"})
+	assertViewStarCols("after autocommit ADD COLUMN", "doc_guarded_v_after_auto", []string{"id", "name", "note"})
 
 	txCat, err := db.Begin()
 	if err != nil {
@@ -331,4 +379,5 @@ func TestDocumentConstraintsSQLWriteGuard(t *testing.T) {
 		t.Fatalf("Commit(txCat): %v", err)
 	}
 	assertCatalogCols("after tx ADD COLUMN", []string{"id", "name", "note", "extra"})
+	assertViewStarCols("after tx ADD COLUMN", "doc_guarded_v_after_tx", []string{"id", "name", "note", "extra"})
 }

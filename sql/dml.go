@@ -3102,8 +3102,8 @@ func nextAutoUUID() ([]byte, error) {
 // DeclaredSchemaColumns returns the ordered declared column names for a
 // collection, matching positional INSERT column resolution order.
 func DeclaredSchemaColumns(meta collections.CollectionMeta) []string {
-	if meta.Options.DeclaredColumns != nil && len(*meta.Options.DeclaredColumns) > 0 {
-		return append([]string(nil), (*meta.Options.DeclaredColumns)...)
+	if cols := documentDeclaredAndConstrainedColumns(meta); len(cols) > 0 {
+		return cols
 	}
 	if meta.Options.RowSchema != nil && len(meta.Options.RowSchema.Columns) > 0 {
 		cols := make([]string, len(meta.Options.RowSchema.Columns))

@@ -77,15 +77,6 @@ func TestDocumentConstraintsValidation(t *testing.T) {
 			},
 		},
 		{
-			name: "pk_named_underscore_id_unordered",
-			dc: &DocumentConstraints{
-				Columns: []DocumentColumnConstraint{
-					{Name: "_id", Type: RowColString, NotNull: true, PrimaryKey: true},
-				},
-				OrderedPrimaryKeyIDs: false,
-			},
-		},
-		{
 			name: "ordered_pk_uint64",
 			dc: &DocumentConstraints{
 				Columns:              []DocumentColumnConstraint{{Name: "k", Type: RowColUint64, NotNull: true, PrimaryKey: true}},
@@ -170,6 +161,15 @@ func TestDocumentConstraintsValidation(t *testing.T) {
 		{name: "ordered_pk_without_pk", dc: &DocumentConstraints{
 			Columns:              []DocumentColumnConstraint{{Name: "a", Type: RowColInt64, NotNull: true}},
 			OrderedPrimaryKeyIDs: true,
+		}},
+		{name: "reserved_col_id", dc: &DocumentConstraints{
+			Columns: []DocumentColumnConstraint{{Name: "_id", Type: RowColString, NotNull: true, PrimaryKey: true}},
+		}},
+		{name: "reserved_col_doc", dc: &DocumentConstraints{
+			Columns: []DocumentColumnConstraint{{Name: "_doc", Type: RowColInt64, NotNull: true}},
+		}},
+		{name: "reserved_col_score", dc: &DocumentConstraints{
+			Columns: []DocumentColumnConstraint{{Name: "_score", Type: RowColFloat64}},
 		}},
 		{name: "ordered_pk_named_underscore_id", dc: &DocumentConstraints{
 			Columns:              []DocumentColumnConstraint{{Name: "_id", Type: RowColInt64, NotNull: true, PrimaryKey: true}},

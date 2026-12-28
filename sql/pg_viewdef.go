@@ -515,7 +515,7 @@ func renderView(ctx context.Context, mgr *collections.CollectionManager, path []
 			if err != nil {
 				return "", err
 			}
-			if meta.Options.RowSchema == nil && meta.Options.DeclaredColumns == nil {
+			if meta.Options.RowSchema == nil && meta.Options.DeclaredColumns == nil && (meta.Options.DocumentConstraints == nil || len(meta.Options.DocumentConstraints.Columns) == 0) {
 				return "", schemaErr("0A000", "view star requires a declared schema")
 			}
 			cols := catalogColumnsForMeta(meta)
@@ -615,7 +615,7 @@ func encodeViewRecord(ctx context.Context, mgr *collections.CollectionManager, s
 			if err != nil && !errors.Is(err, collections.ErrCollectionNotFound) {
 				return nil, err
 			}
-			if err == nil && (meta.Options.RowSchema != nil || meta.Options.DeclaredColumns != nil) {
+			if err == nil && (meta.Options.RowSchema != nil || meta.Options.DeclaredColumns != nil || (meta.Options.DocumentConstraints != nil && len(meta.Options.DocumentConstraints.Columns) > 0)) {
 				for _, c := range catalogColumnsForMeta(meta) {
 					rec.StarColumns = append(rec.StarColumns, c.name)
 				}

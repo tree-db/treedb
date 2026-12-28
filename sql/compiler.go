@@ -496,9 +496,9 @@ func (c *selectCompiler) buildPlan() (query.QueryPlan, error) {
 					}
 				}
 				var expanded []starCol
-				if c.meta.Options.DeclaredColumns != nil && len(*c.meta.Options.DeclaredColumns) > 0 {
-					expanded = make([]starCol, 0, len(*c.meta.Options.DeclaredColumns))
-					for _, colName := range *c.meta.Options.DeclaredColumns {
+				if declared := documentDeclaredAndConstrainedColumns(c.meta); len(declared) > 0 {
+					expanded = make([]starCol, 0, len(declared))
+					for _, colName := range declared {
 						p := pathByName[colName]
 						if p == "" {
 							p = colName
@@ -532,6 +532,32 @@ func (c *selectCompiler) buildPlan() (query.QueryPlan, error) {
 						Expr: qe,
 					})
 					c.outColumns = append(c.outColumns, sc.label)
+					c.outColExprs = append(c.outColExprs, qe)
+					c.outColIsVecDist = append(c.outColIsVecDist, false)
+					if outIdx != srcIdx {
+						c.joinExtracts = append(c.joinExtracts, joinFieldExtract{
+							OutColIdx:    outIdx,
+							SourceColIdx: srcIdx,
+							Field:        "",
+						})
+					}
+				}
+				continue
+			}
+			if c.meta.Options.DocumentConstraints != nil && len(c.meta.Options.DocumentConstraints.Columns) > 0 {
+				for _, colName := range documentDeclaredAndConstrainedColumns(c.meta) {
+					ident := &IdentExpr{Parts: []string{colName}}
+					qe, err := c.lowerExprWithGroup(ident, c.hasAgg, groupKeyNames)
+					if err != nil {
+						return plan, err
+					}
+					outIdx := len(c.outColumns)
+					srcIdx := len(postProject)
+					postProject = append(postProject, query.NamedExpr{
+						Name: colName,
+						Expr: qe,
+					})
+					c.outColumns = append(c.outColumns, colName)
 					c.outColExprs = append(c.outColExprs, qe)
 					c.outColIsVecDist = append(c.outColIsVecDist, false)
 					if outIdx != srcIdx {

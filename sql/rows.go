@@ -351,8 +351,8 @@ func inferSelectOutputSQLTypes(col *collections.Collection, sel *SelectStmt, out
 					continue
 				}
 				if hasTypedStar {
-					if meta.Options.DeclaredColumns != nil && len(*meta.Options.DeclaredColumns) > 0 {
-						for _, colName := range *meta.Options.DeclaredColumns {
+					if declared := documentDeclaredAndConstrainedColumns(meta); len(declared) > 0 {
+						for _, colName := range declared {
 							if outIdx >= len(outCols) {
 								break
 							}
@@ -377,6 +377,19 @@ func inferSelectOutputSQLTypes(col *collections.Collection, sel *SelectStmt, out
 							}
 							outIdx++
 						}
+					}
+					continue
+				}
+				if meta.Options.DocumentConstraints != nil && len(meta.Options.DocumentConstraints.Columns) > 0 {
+					for _, colName := range documentDeclaredAndConstrainedColumns(meta) {
+						if outIdx >= len(outCols) {
+							break
+						}
+						if st := lookup[strings.ToLower(colName)]; st != "" {
+							out[outIdx] = st
+							anySet = true
+						}
+						outIdx++
 					}
 					continue
 				}

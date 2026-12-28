@@ -73,6 +73,10 @@ func ValidateDocumentConstraints(dc *DocumentConstraints) error {
 		if err := validateTemplateV1FieldName(col.Name); err != nil {
 			return fmt.Errorf("collections: document_constraints column %q: %w", col.Name, err)
 		}
+		switch col.Name {
+		case "_id", "_doc", "_score":
+			return fmt.Errorf("collections: document_constraints column %q is reserved", col.Name)
+		}
 		if !utf8.ValidString(col.DeclaredType) {
 			return fmt.Errorf("collections: document_constraints column %q declared_type must be valid UTF-8", col.Name)
 		}
@@ -118,9 +122,6 @@ func ValidateDocumentConstraints(dc *DocumentConstraints) error {
 			return errors.New("collections: document_constraints ordered_primary_key_ids requires a primary_key column")
 		}
 		pkCol := dc.Columns[pkIdx]
-		if pkCol.Name == "_id" {
-			return errors.New("collections: document_constraints ordered_primary_key_ids cannot be set when primary_key column is \"_id\"")
-		}
 		switch pkCol.Type {
 		case RowColInt64, RowColUint64, RowColFloat64, RowColBool, RowColString, RowColBytes:
 		default:

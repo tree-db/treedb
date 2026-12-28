@@ -661,14 +661,28 @@ func (b *FSBackend) objectETagFromFileCtx(ctx context.Context, cleanKey string, 
 	return etag, nil
 }
 
-func (b *FSBackend) cachePublishedETag(cleanKey string, info os.FileInfo, etag string) {
+func (b *FSBackend) cachePublishedETag(cleanKey, full string, info os.FileInfo, etag string) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if info == nil {
+	if info == nil || etag == "" || full == "" {
 		delete(b.etagCache, cleanKey)
 		return
 	}
-	b.putCachedETagLocked(cleanKey, info, etag)
+	// Stat the published path after rename/link so the cached identity records
+	// the post-publication ctime (never the pre-rename temp ctime). If identity
+	// cannot be established (e.g. Windows where os.FileInfo lacks ChangeTime)
+	// or does not match the published temp file, drop any stale entry instead.
+	postInfo, err := os.Stat(full)
+	if err != nil || !os.SameFile(info, postInfo) || postInfo.Size() != info.Size() || !postInfo.ModTime().Equal(info.ModTime()) {
+		delete(b.etagCache, cleanKey)
+		return
+	}
+	id, hasID := fsFileIdentityOf(postInfo)
+	if !hasID {
+		delete(b.etagCache, cleanKey)
+		return
+	}
+	b.putCachedETagIDLocked(cleanKey, postInfo, id, true, etag)
 }
 
 func (b *FSBackend) writeTempFileBytes(dir string, data []byte) (string, os.FileInfo, string, error) {
@@ -745,7 +759,7 @@ func (b *FSBackend) Put(ctx context.Context, key string, data []byte, _ string) 
 		return err
 	}
 	cleanup = false
-	b.cachePublishedETag(cleanKey, info, etag)
+	b.cachePublishedETag(cleanKey, full, info, etag)
 	return nil
 }
 
@@ -1151,17 +1165,17 @@ func (b *FSBackend) GetRangeVerified(ctx context.Context, key string, offset, le
 		spoolFn func()
 	)
 	if expectedETag != "" && want > spoolRangeThreshold {
-		tmpFile, err := os.CreateTemp("", "treedb-objstore-fsrng-*")
-		if err != nil {
-			return RangeResponse{}, err
+		if tmpFile, err := os.CreateTemp("", "treedb-objstore-fsrng-*"); err == nil {
+			tmpPath := tmpFile.Name()
+			spool = tmpFile
+			spoolFn = func() {
+				_ = tmpFile.Close()
+				_ = os.Remove(tmpPath)
+			}
+			defer spoolFn()
+		} else {
+			buf = make([]byte, want)
 		}
-		tmpPath := tmpFile.Name()
-		spool = tmpFile
-		spoolFn = func() {
-			_ = tmpFile.Close()
-			_ = os.Remove(tmpPath)
-		}
-		defer spoolFn()
 	} else {
 		buf = make([]byte, want)
 	}
@@ -1169,6 +1183,7 @@ func (b *FSBackend) GetRangeVerified(ctx context.Context, key string, offset, le
 	sr := newCtxReader(ctx, io.NewSectionReader(f, 0, size))
 	tmp := make([]byte, 32<<10)
 	var pos int64
+	var spooledBytes int64
 	rangeEnd := offset + want
 	for {
 		n, rerr := sr.Read(tmp)
@@ -1185,12 +1200,26 @@ func (b *FSBackend) GetRangeVerified(ctx context.Context, key string, offset, le
 				if rangeEnd < chunkEnd {
 					srcEnd = rangeEnd - chunkStart
 				}
+				dstStart := (chunkStart + srcStart) - offset
 				if spool != nil {
 					if _, werr := spool.Write(tmp[srcStart:srcEnd]); werr != nil {
-						return RangeResponse{}, werr
+						// Fall back to in-memory range capture on spool write error.
+						fallback := make([]byte, want)
+						if spooledBytes > 0 {
+							if _, serr := spool.Seek(0, io.SeekStart); serr != nil {
+								return RangeResponse{}, werr
+							}
+							if _, rbackErr := io.ReadFull(spool, fallback[:spooledBytes]); rbackErr != nil {
+								return RangeResponse{}, werr
+							}
+						}
+						copy(fallback[dstStart:], tmp[srcStart:srcEnd])
+						buf = fallback
+						spool = nil
+					} else {
+						spooledBytes += srcEnd - srcStart
 					}
 				} else {
-					dstStart := (chunkStart + srcStart) - offset
 					copy(buf[dstStart:], tmp[srcStart:srcEnd])
 				}
 			}

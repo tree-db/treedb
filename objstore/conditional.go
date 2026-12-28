@@ -574,7 +574,7 @@ func (b *FSBackend) linkTempFileIfAbsentLocked(key, cleanKey, full, tmpPath stri
 		_ = os.Remove(tmpPath)
 	}
 
-	b.cachePublishedETag(cleanKey, info, etag)
+	b.cachePublishedETag(cleanKey, full, info, etag)
 	return true, nil
 }
 
@@ -722,7 +722,7 @@ func (b *FSBackend) PutIfMatch(ctx context.Context, key string, data []byte, _, 
 		return "", err
 	}
 	cleanup = false
-	b.cachePublishedETag(cleanKey, info, etag)
+	b.cachePublishedETag(cleanKey, full, info, etag)
 	return etag, nil
 }
 
@@ -766,7 +766,7 @@ func (b *FSBackend) PutReader(ctx context.Context, key string, r io.Reader, size
 		return "", err
 	}
 	cleanup = false
-	b.cachePublishedETag(cleanKey, info, etag)
+	b.cachePublishedETag(cleanKey, full, info, etag)
 	return etag, nil
 }
 

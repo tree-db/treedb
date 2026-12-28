@@ -4040,3 +4040,117 @@ func TestFSBackend_GetRangeVerified_ColdCacheLargeRangeSpool(t *testing.T) {
 		t.Fatalf("leaked range spool files: %v", entries)
 	}
 }
+
+type transparentSimpleWrapper struct {
+	inner objstore.Backend
+}
+
+func (w transparentSimpleWrapper) Put(ctx context.Context, key string, data []byte, contentType string) error {
+	return w.inner.Put(ctx, key, data, contentType)
+}
+func (w transparentSimpleWrapper) Get(ctx context.Context, key string) ([]byte, error) {
+	return w.inner.Get(ctx, key)
+}
+func (w transparentSimpleWrapper) GetRange(ctx context.Context, key string, offset, length int64) ([]byte, error) {
+	return w.inner.GetRange(ctx, key, offset, length)
+}
+func (w transparentSimpleWrapper) Stat(ctx context.Context, key string) (objstore.ObjectMeta, error) {
+	return w.inner.Stat(ctx, key)
+}
+func (w transparentSimpleWrapper) UnwrapTransparentBackend() objstore.Backend {
+	return w.inner
+}
+
+func TestPrimarySupportsVerifiedRange_ChainsAndNestedOpaque(t *testing.T) {
+	// PRRT_kwDOWSOVKs7Ju320 / PRRT_kwDOWSOVKs7Ju32_:
+	// (a) 17-link concrete failover chain over verified-range leaf -> true.
+	var chain objstore.Backend = objstore.NewMemoryBackend()
+	for range 17 {
+		fb, err := objstore.NewFailoverBackend(chain, objstore.NewMemoryBackend(), objstore.FailoverOptions{})
+		if err != nil {
+			t.Fatalf("NewFailoverBackend(chain): %v", err)
+		}
+		chain = fb
+	}
+	if !chain.(*objstore.FailoverBackend).PrimarySupportsVerifiedRange() {
+		t.Fatalf("17-link concrete failover chain over MemoryBackend returned false")
+	}
+
+	// (b) 16 transparent wrappers over verified-range leaf -> true.
+	var tw objstore.Backend = objstore.NewMemoryBackend()
+	for range 16 {
+		tw = transparentSimpleWrapper{inner: tw}
+	}
+	fbTW, err := objstore.NewFailoverBackend(tw, objstore.NewMemoryBackend(), objstore.FailoverOptions{})
+	if err != nil {
+		t.Fatalf("NewFailoverBackend(tw): %v", err)
+	}
+	if !fbTW.PrimarySupportsVerifiedRange() {
+		t.Fatalf("16 transparent wrappers over MemoryBackend returned false")
+	}
+
+	// (c) Concrete failover whose primary embeds a failover over a non-VR primary -> false / ErrUnsupported.
+	innerFB, err := objstore.NewFailoverBackend(&condPlainNonVRBackend{inner: objstore.NewMemoryBackend()}, objstore.NewMemoryBackend(), objstore.FailoverOptions{})
+	if err != nil {
+		t.Fatalf("NewFailoverBackend(inner): %v", err)
+	}
+	outerFB, err := objstore.NewFailoverBackend(opaqueEmbeddedFailover{FailoverBackend: innerFB}, objstore.NewMemoryBackend(), objstore.FailoverOptions{})
+	if err != nil {
+		t.Fatalf("NewFailoverBackend(outer): %v", err)
+	}
+	if outerFB.PrimarySupportsVerifiedRange() {
+		t.Fatalf("nested opaque embedded failover over non-VR primary returned true")
+	}
+	segData := []byte("nested-opaque-fb-seg")
+	segSHA := testSHA256(segData)
+	idxData := []byte("idx-nested-opaque-fb")
+	localDir := t.TempDir()
+	vlogDir := filepath.Join(localDir, "value_vlog")
+	if err := os.MkdirAll(vlogDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(localDir, "index.db"), idxData, 0o644); err != nil {
+		t.Fatalf("WriteFile index.db: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(vlogDir, "value-l255-000001.log"), segData, 0o644); err != nil {
+		t.Fatalf("WriteFile seg: %v", err)
+	}
+	inv := &objstore.SnapshotInventory{
+		SchemaVersion: objstore.SnapshotManifestSchemaVersion,
+		Files: []objstore.SnapshotFile{
+			{Path: "index.db", Bytes: int64(len(idxData)), SHA256: testSHA256(idxData)},
+			{Path: "value_vlog/value-l255-000001.log", Bytes: int64(len(segData)), SHA256: segSHA},
+		},
+	}
+	if _, err := objstore.StageIncrementalSnapshot(context.Background(), nil, localDir, outerFB, "pfx", nil, objstore.PublishOptions{
+		SnapshotID:  "snap-nested-opaque-fb",
+		Inventory:   inv,
+		Concurrency: 1,
+	}); !errors.Is(err, errors.ErrUnsupported) {
+		t.Fatalf("StageIncrementalSnapshot err=%v, want errors.ErrUnsupported", err)
+	}
+}
+
+func TestFSBackend_GetRangeVerified_SpoolCreateFailFallsBackToMemory(t *testing.T) {
+	// PRRT_kwDOWSOVKs7Ju327: when TMPDIR is unavailable, cold-cache >1 MiB
+	// GetRangeVerified falls back cleanly to in-memory range capture during
+	// the same single hash pass.
+	t.Setenv("TMPDIR", filepath.Join(t.TempDir(), "does-not-exist"))
+	root := t.TempDir()
+	data := bytes.Repeat([]byte("M"), (1<<20)+4096)
+	wantETag := `"` + testSHA256(data) + `"`
+	if err := os.WriteFile(filepath.Join(root, "big.bin"), data, 0o644); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	fsb, err := objstore.NewFSBackend(root)
+	if err != nil {
+		t.Fatalf("NewFSBackend: %v", err)
+	}
+	resp, err := fsb.GetRangeVerified(context.Background(), "big.bin", 0, int64(len(data)), int64(len(data)), wantETag)
+	if err != nil {
+		t.Fatalf("GetRangeVerified(no TMPDIR): %v", err)
+	}
+	if resp.ETag != wantETag || !bytes.Equal(resp.Data, data) {
+		t.Fatalf("GetRangeVerified(no TMPDIR) etag=%q len=%d, want etag=%q len=%d", resp.ETag, len(resp.Data), wantETag, len(data))
+	}
+}

@@ -2976,6 +2976,9 @@ func TestMeteredFS_BoundedStreamVerify(t *testing.T) {
 	if st.Calls != 1 || st.BytesOut != uint64(len(segData)) {
 		t.Fatalf("OpGetWithETag=%+v, want Calls=1 BytesOut=%d", st, len(segData))
 	}
+	if statSt := mb.Snapshot().Ops[OpStat]; statSt.Calls != 0 {
+		t.Fatalf("expected 0 redundant OpStat calls for FS single-pass verify, got %+v", statSt)
+	}
 
 	// Verify OpenGetWithETagRouted returns a stream that reports ErrPreconditionFailed
 	// on content mismatch without buffering past expectedSize.

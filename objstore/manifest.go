@@ -303,26 +303,52 @@ func verifyExistingFullRead(ctx context.Context, b Backend, fullKey string, expe
 }
 
 func primarySupportsVerifiedRangeThroughTransparent(b Backend) bool {
+	if b == nil {
+		return false
+	}
 	cur := b
-	for depth := 0; depth < maxBackendUnwrapDepth; depth++ {
-		if cur == nil {
-			return false
+	var seenFailover map[*FailoverBackend]struct{}
+	transparentDepth := 0
+	for {
+		if fb, ok := cur.(*FailoverBackend); ok {
+			if fb == nil || fb.primary == nil {
+				return false
+			}
+			if seenFailover == nil {
+				seenFailover = make(map[*FailoverBackend]struct{})
+			}
+			if _, dup := seenFailover[fb]; dup {
+				return false
+			}
+			seenFailover[fb] = struct{}{}
+			cur = fb.primary
+			// Distinct failover links are guarded by seenFailover rather than
+			// charged against the transparent-wrapper depth limit (matching
+			// unwrapAuthoritativeBackend).
+			transparentDepth = 0
+			continue
 		}
+		if uw, ok := cur.(transparentBackendUnwrapper); ok {
+			if transparentDepth >= maxBackendUnwrapDepth {
+				return false
+			}
+			next := uw.UnwrapTransparentBackend()
+			if next == nil {
+				return false
+			}
+			transparentDepth++
+			cur = next
+			continue
+		}
+		// Consult PrimarySupportsVerifiedRange before falling back to
+		// VerifiedRangeBackend so nested embedded failovers are inspected
+		// without bypassing opaque wrappers for I/O.
 		if pvr, ok := cur.(interface{ PrimarySupportsVerifiedRange() bool }); ok {
 			return pvr.PrimarySupportsVerifiedRange()
 		}
-		uw, ok := cur.(transparentBackendUnwrapper)
-		if !ok {
-			_, hasVR := cur.(VerifiedRangeBackend)
-			return hasVR
-		}
-		next := uw.UnwrapTransparentBackend()
-		if next == nil {
-			return false
-		}
-		cur = next
+		_, hasVR := cur.(VerifiedRangeBackend)
+		return hasVR
 	}
-	return false
 }
 
 func isKnownVerifiedRangeBackend(b Backend) (VerifiedRangeBackend, bool) {
@@ -1504,19 +1530,63 @@ func StageIncrementalSnapshot(ctx context.Context, d *treedb.DB, localDir string
 			fullKey := joinPrefixKey(prefix, objRelKey)
 
 			// Content-addressed + size deduplication: skip spooling and upload when already present.
-			var etag string
-			meta, statErr := authBackend.Stat(workCtx, fullKey)
-			if statErr == nil && expected != nil {
-				verifiedETag, verifyErr := verifyExistingRemoteObjectSHA256(workCtx, authBackend, fullKey, size, sha, meta, true, requireRangeETag)
-				if verifyErr != nil {
-					return RemoteObjectRef{}, verifyErr
+			// For inventory-backed single-pass verifiers (*FSBackend or opt-in
+			// RoutedSinglePassVerifier), verify directly before calling Stat so
+			// dedup hits are hashed once and size mismatches read zero bytes.
+			var (
+				etag            string
+				needUpload      bool
+				alreadyVerified bool
+			)
+			if expected != nil {
+				var (
+					vETag string
+					vErr  error
+					tried bool
+				)
+				if fsb, ok := authBackend.(*FSBackend); ok {
+					tried = true
+					vETag, _, vErr = fsb.VerifyObjectSHA256(workCtx, fullKey, size, sha)
+				} else if rspv, ok := authBackend.(RoutedSinglePassVerifier); ok {
+					vETag, _, vErr = rspv.VerifyObjectSHA256Routed(workCtx, fullKey, size, sha)
+					if !errors.Is(vErr, errors.ErrUnsupported) {
+						tried = true
+					}
 				}
-				etag = verifiedETag
-			} else if statErr == nil && meta.Size == size {
-				etag = meta.ETag
-			} else if statErr != nil && !errors.Is(statErr, ErrNotFound) {
-				return RemoteObjectRef{}, fmt.Errorf("objstore: stat %q: %w", fullKey, statErr)
-			} else {
+				if tried {
+					if vErr == nil {
+						vETag = normalizeETag(vETag)
+						if requireRangeETag && !isStrongETag(vETag) {
+							return RemoteObjectRef{}, fmt.Errorf("objstore: verified staging for range-backed object %q requires a strong nonempty ETag from the verifying read (got %q): %w", fullKey, vETag, ErrPreconditionFailed)
+						}
+						etag = vETag
+						alreadyVerified = true
+					} else if errors.Is(vErr, ErrNotFound) {
+						needUpload = true
+					} else {
+						return RemoteObjectRef{}, vErr
+					}
+				}
+			}
+			if !alreadyVerified && !needUpload {
+				meta, statErr := authBackend.Stat(workCtx, fullKey)
+				if statErr == nil && expected != nil {
+					verifiedETag, verifyErr := verifyExistingRemoteObjectSHA256(workCtx, authBackend, fullKey, size, sha, meta, true, requireRangeETag)
+					if verifyErr != nil {
+						return RemoteObjectRef{}, verifyErr
+					}
+					etag = verifiedETag
+					alreadyVerified = true
+				} else if statErr == nil && meta.Size == size {
+					etag = meta.ETag
+					alreadyVerified = true
+				} else if statErr != nil && !errors.Is(statErr, ErrNotFound) {
+					return RemoteObjectRef{}, fmt.Errorf("objstore: stat %q: %w", fullKey, statErr)
+				} else {
+					needUpload = true
+				}
+			}
+			if needUpload {
 				f, cleanup, spoolInfo, spoolStable, spoolErr := spoolImmutableCopy(workCtx, wf.absPath, size, sha, stableInfo, opts.TempDir)
 				if spoolErr != nil {
 					return RemoteObjectRef{}, fmt.Errorf("objstore: spool remote object %q: %w", wf.relSlash, spoolErr)

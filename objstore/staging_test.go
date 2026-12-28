@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -13,6 +14,7 @@ import (
 	treedb "treedb.dev"
 	"treedb.dev/engine/db"
 	"treedb.dev/internal/crypto"
+	"treedb.dev/internal/lockfile"
 )
 
 func openStagingTestDB(t *testing.T, dir string) *treedb.DB {
@@ -709,6 +711,183 @@ func TestStageSnapshot_PrivateClosedRejectsCorruptIndex(t *testing.T) {
 		if strings.HasPrefix(entry.Name(), snapshotStageDirPrefix) {
 			t.Fatalf("stagingRoot leaked %q after corrupt PrivateClosed verification failure", entry.Name())
 		}
+	}
+}
+
+func TestStageSnapshot_PrivateClosedRebindBudget(t *testing.T) {
+	ctx := context.Background()
+	srcDir := filepath.Join(t.TempDir(), "src")
+	d := openStagingTestDB(t, srcDir)
+	backend := NewMemoryBackend()
+	if _, err := PublishSnapshot(ctx, d, srcDir, backend, "portable/rebind-budget", PublishOptions{SnapshotID: "snap-rb-1"}); err != nil {
+		_ = d.Close()
+		t.Fatalf("PublishSnapshot: %v", err)
+	}
+	if err := d.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	restoredDir := filepath.Join(t.TempDir(), "restored")
+	if _, _, err := RestoreSnapshot(ctx, backend, "portable/rebind-budget", restoredDir); err != nil {
+		t.Fatalf("RestoreSnapshot: %v", err)
+	}
+
+	// Calculate total initial copy bytes (matching walkSnapshotFiles) and index.db size.
+	var copyTotal int64
+	if err := filepath.WalkDir(restoredDir, func(p string, entry fs.DirEntry, wErr error) error {
+		if wErr != nil || entry.IsDir() {
+			return wErr
+		}
+		info, err := entry.Info()
+		if err != nil {
+			return err
+		}
+		copyTotal += info.Size()
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	idxInfo, err := os.Stat(filepath.Join(restoredDir, "index.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Initial copy fits comfortably, but durable-root rebind (second index.db
+	// copy + margin) pushes past MaxBytes and must fail cleanly without leaking.
+	maxBytes := copyTotal + idxInfo.Size()/2
+	stagingRoot := filepath.Join(t.TempDir(), "stage-root")
+	if err := os.MkdirAll(stagingRoot, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if staged, cleanup, err := StageSnapshotDir(ctx, restoredDir, StageDirOptions{
+		StagingRoot:   stagingRoot,
+		PrivateClosed: true,
+		MaxBytes:      maxBytes,
+	}); err == nil {
+		cleanup()
+		t.Fatalf("expected ErrStagingBudgetExceeded when rebind exceeds MaxBytes (%d), got dir=%q", maxBytes, staged)
+	} else if !errors.Is(err, ErrStagingBudgetExceeded) {
+		t.Fatalf("expected ErrStagingBudgetExceeded, got %v", err)
+	}
+	entries, err := os.ReadDir(stagingRoot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, entry := range entries {
+		if strings.HasPrefix(entry.Name(), snapshotStageDirPrefix) {
+			t.Fatalf("stagingRoot leaked %q after rebind budget overflow", entry.Name())
+		}
+	}
+}
+
+func TestStageSnapshot_LiveFallbackVerificationAndEncryptedVerifier(t *testing.T) {
+	ctx := context.Background()
+
+	// (a) Live locked source with corrupt/truncated index.db must fail verification.
+	corruptDir := filepath.Join(t.TempDir(), "live-corrupt")
+	if err := os.MkdirAll(corruptDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(corruptDir, "index.db"), []byte("corrupt-index"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	lk, err := lockfile.Acquire(filepath.Join(corruptDir, snapshotStageLockFileName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	stagingRoot := filepath.Join(t.TempDir(), "stage-root")
+	if err := os.MkdirAll(stagingRoot, 0o700); err != nil {
+		_ = lk.Close()
+		t.Fatal(err)
+	}
+	staged, cleanup, err := StageSnapshotDir(ctx, corruptDir, StageDirOptions{
+		StagingRoot: stagingRoot,
+		Checkpoint:  func(context.Context) error { return nil },
+	})
+	_ = lk.Close()
+	if err == nil {
+		cleanup()
+		t.Fatalf("expected live fallback with corrupt index.db to fail verification, got dir=%q", staged)
+	}
+	if !strings.Contains(err.Error(), "verify live snapshot") {
+		t.Fatalf("expected verify live snapshot error, got %v", err)
+	}
+	entries, err := os.ReadDir(stagingRoot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, entry := range entries {
+		if strings.HasPrefix(entry.Name(), snapshotStageDirPrefix) {
+			t.Fatalf("stagingRoot leaked %q after corrupt live verification failure", entry.Name())
+		}
+	}
+
+	// (b) Live encrypted store: without VerifySnapshot it fails closed on
+	// crypto.ErrMissingKeyRing; with VerifySnapshot using the key ring it succeeds.
+	encDir := filepath.Join(t.TempDir(), "live-enc")
+	var key [crypto.AES256KeySize]byte
+	for i := range key {
+		key[i] = byte(0x66 ^ i)
+	}
+	kr, err := crypto.NewSingleKeyRing(1, key[:])
+	if err != nil {
+		t.Fatalf("NewSingleKeyRing: %v", err)
+	}
+	encOpts := treedb.OptionsForEmbedded(treedb.ProfileCommandWALDurable, encDir)
+	encOpts.EncryptionKeyRing = kr
+	encOpts.ValueLog.PointerThreshold = 64
+	d, err := treedb.Open(encOpts)
+	if err != nil {
+		t.Fatalf("treedb.Open(encrypted): %v", err)
+	}
+	defer func() { _ = d.Close() }()
+	wantVal := bytes.Repeat([]byte("live-secret-"), 32)
+	if err := d.SetSync([]byte("secret-key"), wantVal); err != nil {
+		t.Fatalf("SetSync: %v", err)
+	}
+
+	if badDir, badCleanup, err := StageSnapshotDir(ctx, encDir, StageDirOptions{
+		StagingRoot: stagingRoot,
+		Checkpoint:  func(context.Context) error { return d.Checkpoint() },
+	}); err == nil {
+		badCleanup()
+		t.Fatalf("expected live encrypted store without VerifySnapshot to fail closed, got dir=%q", badDir)
+	} else if !errors.Is(err, crypto.ErrMissingKeyRing) {
+		t.Fatalf("expected wrapped crypto.ErrMissingKeyRing, got %v", err)
+	}
+
+	verified := false
+	okDir, okCleanup, err := StageSnapshotDir(ctx, encDir, StageDirOptions{
+		StagingRoot: stagingRoot,
+		Checkpoint:  func(context.Context) error { return d.Checkpoint() },
+		VerifySnapshot: func(_ context.Context, stageDir string) error {
+			roOpts := treedb.OptionsForEmbedded(treedb.ProfileCommandWALDurable, stageDir)
+			roOpts.ReadOnly = true
+			roOpts.EncryptionKeyRing = kr
+			ro, openErr := treedb.Open(roOpts)
+			if openErr != nil {
+				return openErr
+			}
+			defer func() { _ = ro.Close() }()
+			got, getErr := ro.Get([]byte("secret-key"))
+			if getErr != nil {
+				return getErr
+			}
+			if !bytes.Equal(got, wantVal) {
+				return errors.New("unexpected decrypted value in staged copy")
+			}
+			verified = true
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("StageSnapshotDir(live encrypted with VerifySnapshot): %v", err)
+	}
+	defer okCleanup()
+	if !verified {
+		t.Fatal("expected VerifySnapshot callback to execute")
+	}
+	if _, err := os.Stat(filepath.Join(okDir, "index.db")); err != nil {
+		t.Fatalf("expected index.db in verified encrypted stage: %v", err)
 	}
 }
 

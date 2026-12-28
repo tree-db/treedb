@@ -79,10 +79,13 @@ func precomputedSHA256FromContext(ctx context.Context, r io.Reader, offset, size
 	}
 	cur := r
 	var f *os.File
-	for depth := 0; depth < 4; depth++ {
+	for depth := 0; depth <= maxBackendUnwrapDepth; depth++ {
 		if file, ok := cur.(*os.File); ok {
 			f = file
 			break
+		}
+		if depth == maxBackendUnwrapDepth {
+			return ""
 		}
 		uw, ok := cur.(bytePreservingReaderUnwrapper)
 		if !ok {

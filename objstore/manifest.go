@@ -332,6 +332,12 @@ func primarySupportsVerifiedRangeThroughTransparent(b Backend) bool {
 			if transparentDepth >= maxBackendUnwrapDepth {
 				return false
 			}
+			// Match failover.go's dispatch: if a transparent wrapper does not
+			// itself implement VerifiedRangeBackend, failover.go will not call
+			// GetRangeVerified through it.
+			if _, hasVR := cur.(VerifiedRangeBackend); !hasVR {
+				return false
+			}
 			next := uw.UnwrapTransparentBackend()
 			if next == nil {
 				return false

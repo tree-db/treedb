@@ -678,7 +678,10 @@ func (b *FSBackend) objectETagFromFileCtx(ctx context.Context, cleanKey string, 
 	return etag, nil
 }
 
-var testFSGetRangeHashHook func()
+var (
+	testFSGetRangeHashHook    func()
+	testDisableFSFileIdentity bool
+)
 
 type fsTempPublication struct {
 	path  string
@@ -1212,7 +1215,13 @@ func (b *FSBackend) GetRangeVerified(ctx context.Context, key string, offset, le
 	// live-handle queries compare pre-hash and post-hash identities. Defer
 	// allocating buf until after the ETag check passes so stale requests do
 	// not allocate a large range buffer.
-	preID, okPre := fsFileIdentityOfFile(f, info)
+	var (
+		preID fsFileIdentity
+		okPre bool
+	)
+	if !testDisableFSFileIdentity {
+		preID, okPre = fsFileIdentityOfFile(f, info)
+	}
 	preSize, hasPreSize := int64(0), false
 	if okPre {
 		preSize, hasPreSize = preID.fileSize()
@@ -1389,6 +1398,68 @@ func (b *FSBackend) GetRangeVerified(ctx context.Context, key string, offset, le
 			off += chunk
 		}
 	} else if readBack {
+		if !okPre && spoolErr != nil {
+			// File identity is unavailable and temp spooling failed: pass 1
+			// already validated expectedETag with zero range heap allocation.
+			// Re-read the file from offset 0 in a single pass that computes
+			// SHA-256 and captures [offset, offset+want) together, returning
+			// buf only if pass 2 matches expectedSize and expectedETag.
+			if ctx != nil {
+				if err := ctx.Err(); err != nil {
+					return RangeResponse{}, err
+				}
+			}
+			buf = make([]byte, want)
+			h2 := sha256.New()
+			sr2 := newCtxReader(ctx, io.NewSectionReader(f, 0, size))
+			var pos2 int64
+			for {
+				n, rerr := sr2.Read(tmp)
+				if n > 0 {
+					_, _ = h2.Write(tmp[:n])
+					chunkStart := pos2
+					chunkEnd := pos2 + int64(n)
+					if chunkEnd > offset && chunkStart < rangeEnd {
+						srcStart := int64(0)
+						if offset > chunkStart {
+							srcStart = offset - chunkStart
+						}
+						srcEnd := int64(n)
+						if rangeEnd < chunkEnd {
+							srcEnd = rangeEnd - chunkStart
+						}
+						dstStart := (chunkStart + srcStart) - offset
+						copy(buf[dstStart:], tmp[srcStart:srcEnd])
+					}
+					pos2 += int64(n)
+				}
+				if rerr == io.EOF {
+					break
+				}
+				if rerr != nil {
+					return RangeResponse{}, rerr
+				}
+			}
+			if pos2 != size {
+				return RangeResponse{}, fmt.Errorf("%w: short read %d != %d for %q", ErrRemoteSnapshotStale, pos2, size, key)
+			}
+			var sum2 [sha256.Size]byte
+			h2.Sum(sum2[:0])
+			pass2ETag := formatSHA256ETag(sum2)
+			if expectedETag != "" && !etagsMatch(pass2ETag, expectedETag) {
+				return RangeResponse{}, fmt.Errorf("%w: ETag %q != expected %q for %q", ErrRemoteSnapshotStale, pass2ETag, expectedETag, key)
+			}
+			if ctx != nil {
+				if err := ctx.Err(); err != nil {
+					return RangeResponse{}, err
+				}
+			}
+			return RangeResponse{
+				Data:      buf,
+				TotalSize: size,
+				ETag:      pass2ETag,
+			}, nil
+		}
 		if !identityStable {
 			if !identityAvailable && spoolErr != nil {
 				return RangeResponse{}, spoolErr

@@ -4043,6 +4043,14 @@ type transparentSimpleWrapper struct {
 	inner objstore.Backend
 }
 
+type transparentVRWrapper struct {
+	transparentSimpleWrapper
+}
+
+func (w transparentVRWrapper) GetRangeVerified(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.inner.(objstore.VerifiedRangeBackend).GetRangeVerified(ctx, key, offset, length, expectedSize, expectedETag)
+}
+
 func (w transparentSimpleWrapper) Put(ctx context.Context, key string, data []byte, contentType string) error {
 	return w.inner.Put(ctx, key, data, contentType)
 }
@@ -4074,17 +4082,28 @@ func TestPrimarySupportsVerifiedRange_ChainsAndNestedOpaque(t *testing.T) {
 		t.Fatalf("17-link concrete failover chain over MemoryBackend returned false")
 	}
 
-	// (b) 16 transparent wrappers over verified-range leaf -> true.
+	// (b) 16 transparent VR wrappers over verified-range leaf -> true.
 	var tw objstore.Backend = objstore.NewMemoryBackend()
 	for range 16 {
-		tw = transparentSimpleWrapper{inner: tw}
+		tw = transparentVRWrapper{transparentSimpleWrapper: transparentSimpleWrapper{inner: tw}}
 	}
 	fbTW, err := objstore.NewFailoverBackend(tw, objstore.NewMemoryBackend(), objstore.FailoverOptions{})
 	if err != nil {
 		t.Fatalf("NewFailoverBackend(tw): %v", err)
 	}
 	if !fbTW.PrimarySupportsVerifiedRange() {
-		t.Fatalf("16 transparent wrappers over MemoryBackend returned false")
+		t.Fatalf("16 transparent VR wrappers over MemoryBackend returned false")
+	}
+
+	// (d) PRRT_kwDOWSOVKs7Jx1Xi: a transparent wrapper that does NOT itself
+	// implement VerifiedRangeBackend over MemoryBackend must return false so
+	// capability checks match failover.go's actual dispatch.
+	fbNonVRWrap, err := objstore.NewFailoverBackend(transparentSimpleWrapper{inner: objstore.NewMemoryBackend()}, objstore.NewMemoryBackend(), objstore.FailoverOptions{})
+	if err != nil {
+		t.Fatalf("NewFailoverBackend(nonVRWrap): %v", err)
+	}
+	if fbNonVRWrap.PrimarySupportsVerifiedRange() {
+		t.Fatalf("transparent wrapper without VerifiedRangeBackend over MemoryBackend returned true")
 	}
 
 	// (c) Concrete failover whose primary embeds a failover over a non-VR primary -> false / ErrUnsupported.

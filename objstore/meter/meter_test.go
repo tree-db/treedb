@@ -2659,7 +2659,11 @@ func TestStageIncrementalSnapshot_MeteredOver16MiBSigV4SHA256(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewProviderMeteredBackend: %v", err)
 	}
-	if _, err := objstore.StageIncrementalSnapshot(context.Background(), nil, localDir, wrapped, "pfx", nil, objstore.PublishOptions{
+	var nested objstore.Backend = wrapped
+	for range 3 {
+		nested, _ = WrapBackend(nested, Meta{})
+	}
+	if _, err := objstore.StageIncrementalSnapshot(context.Background(), nil, localDir, nested, "pfx", nil, objstore.PublishOptions{
 		SnapshotID:  "snap-metered-16m",
 		Concurrency: 1,
 	}); err != nil {

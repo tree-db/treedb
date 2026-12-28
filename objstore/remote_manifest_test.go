@@ -1654,3 +1654,37 @@ func TestFSBackend_PublishETagCacheSeedingAndInvalidation(t *testing.T) {
 		}
 	}
 }
+
+func TestFSBackend_GetRangeVerified_NoIdentityAndSpoolFailRehashes(t *testing.T) {
+	// PRRT_kwDOWSOVKs7Jx1Xe: when fsFileIdentity is unavailable (!okPre) and
+	// temp spool creation fails on a cold-cache >1 MiB read with expectedETag,
+	// GetRangeVerified validates expectedETag in pass 1 (zero range alloc) and
+	// on match runs a single pass-2 hash+capture read, returning buf only if
+	// pass 2 still matches expectedETag.
+	prevDisable := testDisableFSFileIdentity
+	testDisableFSFileIdentity = true
+	t.Cleanup(func() { testDisableFSFileIdentity = prevDisable })
+	t.Setenv("TMPDIR", filepath.Join(t.TempDir(), "does-not-exist"))
+
+	root := t.TempDir()
+	data := bytes.Repeat([]byte("R"), (1<<20)+4096)
+	sum := sha256.Sum256(data)
+	wantETag := formatSHA256ETag(sum)
+	if err := os.WriteFile(filepath.Join(root, "big.bin"), data, 0o644); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	b, err := NewFSBackend(root)
+	if err != nil {
+		t.Fatalf("NewFSBackend: %v", err)
+	}
+	if resp, err := b.GetRangeVerified(context.Background(), "big.bin", 0, int64(len(data)), int64(len(data)), `"wrong"`); !errors.Is(err, ErrRemoteSnapshotStale) || len(resp.Data) != 0 {
+		t.Fatalf("mismatch got (len=%d, err=%v), want (0, ErrRemoteSnapshotStale)", len(resp.Data), err)
+	}
+	resp, err := b.GetRangeVerified(context.Background(), "big.bin", 0, int64(len(data)), int64(len(data)), wantETag)
+	if err != nil {
+		t.Fatalf("match err=%v", err)
+	}
+	if resp.ETag != wantETag || resp.TotalSize != int64(len(data)) || !bytes.Equal(resp.Data, data) {
+		t.Fatalf("match unexpected response: len=%d total=%d etag=%q", len(resp.Data), resp.TotalSize, resp.ETag)
+	}
+}

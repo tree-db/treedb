@@ -1146,6 +1146,36 @@ func (c *sqlConn) execAlterTableInTx(ctx context.Context, stmt *AlterTableStmt) 
 		return nil, fmt.Errorf("%w: ALTER TABLE is not supported on typed column tables or tables with column sidecars or vector indexes", ErrUnsupportedSQL)
 	}
 	if meta.Options.RowSchema == nil {
+		if engine == collections.EngineDocument {
+			for _, act := range stmt.Actions {
+				if act.Kind != AlterActionDropConstraint {
+					return nil, fmt.Errorf("%w: ALTER TABLE DROP/ALTER COLUMN requires a strict row schema (ENGINE = row or hybrid)", ErrUnsupportedSQL)
+				}
+			}
+			var noChecks []collections.RowCheckConstraint
+			var noFKs []collections.RowForeignKeyConstraint
+			dropIdx := map[string]bool{}
+			for _, act := range stmt.Actions {
+				found := dropConstraintAction(act, &noChecks, &noFKs, meta.Indexes, dropIdx)
+				if !found && !act.IfExists {
+					return nil, fmt.Errorf("treedb/sql: constraint %q of table %q does not exist", act.ConstraintName, stmt.Table)
+				}
+			}
+			if len(dropIdx) == 0 {
+				return driver.RowsAffected(0), nil
+			}
+			newMeta := meta
+			newMeta.Indexes = nil
+			for _, ix := range meta.Indexes {
+				if !dropIdx[ix.Name] {
+					newMeta.Indexes = append(newMeta.Indexes, ix)
+				}
+			}
+			if err := c.activeTx.StageAlterMeta(stmt.Table, newMeta); err != nil {
+				return nil, err
+			}
+			return driver.RowsAffected(0), nil
+		}
 		return nil, fmt.Errorf("%w: ALTER TABLE DROP/ALTER COLUMN requires a strict row schema (ENGINE = row or hybrid)", ErrUnsupportedSQL)
 	}
 

@@ -2087,13 +2087,7 @@ func buildCreateTableMetaWithProfile(
 				Message: fmt.Sprintf("UNIQUE constraints are not supported on partitioned table %q", stmt.Name),
 			}
 		}
-		if engine == collections.EngineDocument && (len(uniqueConstraints) > 0 || hasCopiedUniqueConstraint) {
-			return &SQLStateError{
-				Code:    "0A000",
-				Message: fmt.Sprintf("UNIQUE constraints are not supported on ENGINE = document table %q", stmt.Name),
-			}
-		}
-		if outMeta.Options.RowSchema == nil && (len(uniqueConstraints) > 0 || hasCopiedUniqueConstraint) {
+		if outMeta.Options.RowSchema == nil && engine != collections.EngineDocument && (len(uniqueConstraints) > 0 || hasCopiedUniqueConstraint) {
 			return &SQLStateError{
 				Code:    "0A000",
 				Message: fmt.Sprintf("UNIQUE constraints require a row schema on table %q", stmt.Name),
@@ -6825,6 +6819,40 @@ func ExecAlterTable(ctx context.Context, mgr *collections.CollectionManager, stm
 		return fmt.Errorf("%w: ALTER TABLE is not supported on typed column tables or tables with column sidecars or vector indexes", ErrUnsupportedSQL)
 	}
 	if meta.Options.RowSchema == nil {
+		if engine == collections.EngineDocument {
+			policy := col.RLSPolicy()
+			if policy.Enabled {
+				p, ok := collections.PrincipalFromContext(ctx)
+				if !ok {
+					return collections.ErrRLSMissingPrincipal
+				}
+				if !p.AllowBypass {
+					return fmt.Errorf("%w: ALTER TABLE on RLS-enabled table %q requires an AllowBypass principal", collections.ErrRLSDenied, stmt.Table)
+				}
+			}
+			for _, act := range stmt.Actions {
+				if act.Kind != AlterActionDropConstraint {
+					return fmt.Errorf("%w: ALTER TABLE DROP/ALTER COLUMN requires a strict row schema (ENGINE = row or hybrid)", ErrUnsupportedSQL)
+				}
+			}
+			var noChecks []collections.RowCheckConstraint
+			var noFKs []collections.RowForeignKeyConstraint
+			dropIdx := map[string]bool{}
+			for _, act := range stmt.Actions {
+				found := dropConstraintAction(act, &noChecks, &noFKs, meta.Indexes, dropIdx)
+				if !found && !act.IfExists {
+					return fmt.Errorf("treedb/sql: constraint %q of table %q does not exist", act.ConstraintName, stmt.Table)
+				}
+			}
+			for _, idx := range meta.Indexes {
+				if idx.Constraint && dropIdx[idx.Name] {
+					if _, err := col.DropIndex(idx.Name); err != nil {
+						return err
+					}
+				}
+			}
+			return nil
+		}
 		return fmt.Errorf("%w: ALTER TABLE DROP/ALTER COLUMN requires a strict row schema (ENGINE = row or hybrid)", ErrUnsupportedSQL)
 	}
 	policy := col.RLSPolicy()

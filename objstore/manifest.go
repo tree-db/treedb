@@ -200,8 +200,51 @@ type RoutedGetWithETagBackend interface {
 	GetWithETagRouted(ctx context.Context, key string) (data []byte, etag string, err error)
 }
 
+// RoutedStreamGetWithETagBackend is optionally implemented by wrapper backends
+// whose streaming read applies the same key routing and coherence rules as
+// Stat and Get and returns the response ETag from the same object version
+// (empty if the server omits one). It uses a distinct method name so embedding
+// built-in backends never accidentally promotes it to an outer key-rewriting
+// wrapper.
+type RoutedStreamGetWithETagBackend interface {
+	OpenGetWithETagRouted(ctx context.Context, key string) (body io.ReadCloser, etag string, err error)
+}
+
+func verifyObjectSHA256BoundedStream(ctx context.Context, fullKey string, rc io.ReadCloser, etag string, expectedSize int64, expectedSHA string) (string, error) {
+	if rc == nil {
+		return "", errors.New("objstore: streaming verification reader is nil")
+	}
+	defer func() {
+		_ = rc.Close()
+	}()
+	h := sha256.New()
+	n, copyErr := io.Copy(h, newCtxReader(ctx, io.LimitReader(rc, expectedSize+1)))
+	if copyErr != nil {
+		return "", copyErr
+	}
+	if n != expectedSize || !strings.EqualFold(hex.EncodeToString(h.Sum(nil)), expectedSHA) {
+		return "", fmt.Errorf("objstore: immutable object %q already exists with different content: %w", fullKey, ErrPreconditionFailed)
+	}
+	return normalizeETag(etag), nil
+}
+
+func verifyExistingStreamOrFullRead(ctx context.Context, b Backend, fullKey string, expectedSize int64, expectedSHA string) (string, error) {
+	ctx = withPrimaryOnlyReads(ctx)
+	if rs, ok := b.(RoutedStreamGetWithETagBackend); ok {
+		rc, readETag, streamErr := rs.OpenGetWithETagRouted(ctx, fullKey)
+		if streamErr == nil {
+			return verifyObjectSHA256BoundedStream(ctx, fullKey, rc, readETag, expectedSize, expectedSHA)
+		}
+		if !errors.Is(streamErr, errors.ErrUnsupported) {
+			return "", streamErr
+		}
+	}
+	return verifyExistingFullRead(ctx, b, fullKey, expectedSize, expectedSHA)
+}
+
 func verifyExistingFullRead(ctx context.Context, b Backend, fullKey string, expectedSize int64, expectedSHA string) (string, error) {
 	ctx = withPrimaryOnlyReads(ctx)
+	_, isBuiltin := isKnownGetWithETagBackend(b)
 	if rgwe, ok := b.(RoutedGetWithETagBackend); ok {
 		existing, readETag, gweErr := rgwe.GetWithETagRouted(ctx, fullKey)
 		if gweErr == nil {
@@ -223,6 +266,11 @@ func verifyExistingFullRead(ctx context.Context, b Backend, fullKey string, expe
 		}
 		if !errors.Is(gweErr, errors.ErrUnsupported) {
 			return "", gweErr
+		}
+	}
+	if !isBuiltin {
+		if _, hasVR := b.(VerifiedRangeBackend); hasVR {
+			return "", fmt.Errorf("objstore: verified staging for %q on a VerifiedRangeBackend wrapper requires RoutedGetWithETagBackend or RoutedStreamGetWithETagBackend to preserve the object version ETag: %w", fullKey, errors.ErrUnsupported)
 		}
 	}
 	existing, getErr := b.Get(ctx, fullKey)
@@ -313,8 +361,9 @@ func verifyExistingObjectWithRangeSHA256(ctx context.Context, b Backend, vr Veri
 // Content-Length). Concrete *FailoverBackend wrappers are unwrapped so
 // verification never reads from a fallback mirror.
 //
-//   - On *HTTPBackend, uses a single bounded streaming GET (accepting HTTP 200
-//     without requiring HTTP 206 Range support) and binds the GET response ETag.
+//   - On *HTTPBackend (or wrappers implementing RoutedStreamGetWithETagBackend),
+//     uses a single bounded streaming GET (accepting HTTP 200 without requiring
+//     HTTP 206 Range support) and binds the GET response ETag.
 //   - On concrete *FSBackend and *MemoryBackend for expectedSize > 0, uses
 //     bounded 1 MiB GetRangeVerified chunks (never blindly invoking promoted
 //     GetRangeVerified methods on custom wrappers that may rewrite keys).
@@ -323,8 +372,10 @@ func verifyExistingObjectWithRangeSHA256(ctx context.Context, b Backend, vr Veri
 //   - On unknown/custom wrappers (or when Stat fails on conflict verification,
 //     or for expectedSize == 0), performs a single complete read via
 //     RoutedGetWithETagBackend (when implemented) or GetWithETag on built-in
-//     backends (falling back to Get on errors.ErrUnsupported or when absent)
-//     and returns only the read's ETag.
+//     backends (falling back to Get returning "" only when the wrapper does not
+//     implement VerifiedRangeBackend; VerifiedRangeBackend wrappers must opt
+//     into RoutedGetWithETagBackend or RoutedStreamGetWithETagBackend so an
+//     empty ETag cannot allow a subsequent range read to latch a replacement).
 func verifyExistingObjectSHA256(ctx context.Context, b Backend, fullKey string, expectedSize int64, expectedSHA string, meta ObjectMeta, hasMeta bool) (string, error) {
 	if ctx != nil {
 		if err := ctx.Err(); err != nil {
@@ -354,16 +405,26 @@ func verifyExistingObjectSHA256(ctx context.Context, b Backend, fullKey string, 
 			if ctx != nil && ctx.Err() != nil {
 				return "", ctx.Err()
 			}
-			// After a conditional create conflict, fall through to a full read
-			// even if Stat returns ErrNotFound (e.g. HEAD returns 404 while GET
-			// serves the object). If GET also returns ErrNotFound, propagate it.
-			return verifyExistingFullRead(ctx, b, fullKey, expectedSize, expectedSHA)
+			// After a conditional create conflict, fall through to a streaming
+			// or full read even if Stat returns ErrNotFound (e.g. HEAD returns
+			// 404 while GET serves the object). If GET also returns ErrNotFound,
+			// propagate it.
+			return verifyExistingStreamOrFullRead(ctx, b, fullKey, expectedSize, expectedSHA)
 		}
 		if meta.Size >= 0 && meta.Size != expectedSize {
 			return "", fmt.Errorf("objstore: immutable object %q size mismatch (got %d, want %d): %w", fullKey, meta.Size, expectedSize, ErrPreconditionFailed)
 		}
 	}
 
+	if rs, ok := b.(RoutedStreamGetWithETagBackend); ok {
+		rc, readETag, streamErr := rs.OpenGetWithETagRouted(ctx, fullKey)
+		if streamErr == nil {
+			return verifyObjectSHA256BoundedStream(ctx, fullKey, rc, readETag, expectedSize, expectedSHA)
+		}
+		if !errors.Is(streamErr, errors.ErrUnsupported) {
+			return "", streamErr
+		}
+	}
 	vr, hasVR := isKnownVerifiedRangeBackend(b)
 	if expectedSize == 0 || !hasVR {
 		return verifyExistingFullRead(ctx, b, fullKey, expectedSize, expectedSHA)

@@ -596,6 +596,11 @@ func (b *customVerifyVRBackend) Get(ctx context.Context, key string) ([]byte, er
 	return b.MemoryBackend.Get(ctx, key)
 }
 
+func (b *customVerifyVRBackend) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	b.getCalls++
+	return b.MemoryBackend.GetWithETag(ctx, key)
+}
+
 func (b *customVerifyVRBackend) GetRangeVerified(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (RangeResponse, error) {
 	b.vrCalls++
 	b.lastExpectedETs = append(b.lastExpectedETs, expectedETag)
@@ -815,8 +820,8 @@ func TestVerifyExistingObjectSHA256_EdgeCases(t *testing.T) {
 		if err := b.Put(ctx, "k", data, "application/octet-stream"); err != nil {
 			t.Fatalf("Put: %v", err)
 		}
-		if _, err := verifyExistingObjectSHA256(ctx, b, "k", int64(len(data)), sha, ObjectMeta{}, false); err != nil {
-			t.Fatalf("verifyExistingObjectSHA256(non-comparable): %v", err)
+		if _, err := verifyExistingObjectSHA256(ctx, b, "k", int64(len(data)), sha, ObjectMeta{}, false); !errors.Is(err, errors.ErrUnsupported) {
+			t.Fatalf("verifyExistingObjectSHA256(non-comparable VerifiedRangeBackend wrapper) err=%v, want errors.ErrUnsupported", err)
 		}
 	})
 
@@ -834,20 +839,32 @@ func TestVerifyExistingObjectSHA256_EdgeCases(t *testing.T) {
 		if _, err := w.PutIfAbsent(ctx, "k", data, "application/octet-stream"); err != nil {
 			t.Fatalf("PutIfAbsent: %v", err)
 		}
-		if _, err := verifyExistingObjectSHA256(ctx, w, "k", int64(len(data)), sha, ObjectMeta{}, false); err != nil {
+		wantMeta, err := primary.Stat(ctx, "ns/k")
+		if err != nil {
+			t.Fatalf("primary.Stat(ns/k): %v", err)
+		}
+		gotETag, err := verifyExistingObjectSHA256(ctx, w, "k", int64(len(data)), sha, ObjectMeta{}, false)
+		if err != nil {
 			t.Fatalf("verifyExistingObjectSHA256(key-rewrite wrapper): %v", err)
 		}
-		// Empty object stored only at the rewritten key must verify via overridden GetWithETag.
+		if gotETag != wantMeta.ETag {
+			t.Fatalf("gotETag=%q, want %q", gotETag, wantMeta.ETag)
+		}
+		// Empty object stored only at the rewritten key must verify via GetWithETagRouted.
 		emptySHA := sha256HexBytes(nil)
 		if _, err := w.PutIfAbsent(ctx, "empty", nil, "application/octet-stream"); err != nil {
 			t.Fatalf("PutIfAbsent empty: %v", err)
 		}
-		gotETag, err := verifyExistingObjectSHA256(ctx, w, "empty", 0, emptySHA, ObjectMeta{}, false)
+		emptyMeta, err := primary.Stat(ctx, "ns/empty")
+		if err != nil {
+			t.Fatalf("primary.Stat(ns/empty): %v", err)
+		}
+		gotETag, err = verifyExistingObjectSHA256(ctx, w, "empty", 0, emptySHA, ObjectMeta{}, false)
 		if err != nil {
 			t.Fatalf("verifyExistingObjectSHA256(empty key-rewrite wrapper): %v", err)
 		}
-		if gotETag != "" {
-			t.Fatalf("gotETag=%q, want empty (wrapper uses routed Get)", gotETag)
+		if gotETag != emptyMeta.ETag {
+			t.Fatalf("gotETag=%q, want %q", gotETag, emptyMeta.ETag)
 		}
 	})
 
@@ -876,10 +893,9 @@ func TestVerifyExistingObjectSHA256_EdgeCases(t *testing.T) {
 		if err != nil {
 			t.Fatalf("multi-chunk missing ETag fallback err=%v", err)
 		}
-		if gotETag != "" {
-			t.Fatalf("multi-chunk fallback gotETag=%q, want empty ETag for wrapper using Get", gotETag)
+		if gotETag != wantMeta.ETag {
+			t.Fatalf("multi-chunk fallback gotETag=%q, want %q", gotETag, wantMeta.ETag)
 		}
-		_ = wantMeta
 
 		// Actual non-empty ETag mismatch must still fail with ErrPreconditionFailed.
 		bMismatch := &customVerifyVRBackend{
@@ -910,14 +926,14 @@ func TestVerifyExistingObjectSHA256_EdgeCases(t *testing.T) {
 		if err != nil {
 			t.Fatalf("ErrMissingETag fallback err=%v", err)
 		}
-		if gotMissingETag != "" {
-			t.Fatalf("ErrMissingETag fallback gotETag=%q, want empty ETag for wrapper using Get", gotMissingETag)
+		if gotMissingETag != wantMissingMeta.ETag {
+			t.Fatalf("ErrMissingETag fallback gotETag=%q, want %q", gotMissingETag, wantMissingMeta.ETag)
 		}
-		_ = wantMissingMeta
 	})
 
-	// (k) Wrapper inheriting promoted GetRangeVerified without overriding it
-	// must NOT bypass its key-rewriting Stat/Get/GetWithETag methods.
+	// (k) Wrapper inheriting promoted GetRangeVerified without opting into
+	// routed ETag reads fails clearly instead of bypassing key routing or
+	// returning an empty ETag that lets a future range read latch a replacement.
 	t.Run("embedded_wrapper_inherits_range_preserves_key_routing", func(t *testing.T) {
 		data := bytes.Repeat([]byte("R"), (1<<20)+64)
 		sha := sha256HexBytes(data)
@@ -926,24 +942,15 @@ func TestVerifyExistingObjectSHA256_EdgeCases(t *testing.T) {
 		if _, err := w.PutIfAbsent(ctx, "k", data, "application/octet-stream"); err != nil {
 			t.Fatalf("PutIfAbsent: %v", err)
 		}
-		wantMeta, err := inner.Stat(ctx, "ns/k")
-		if err != nil {
-			t.Fatalf("inner.Stat: %v", err)
+		if _, err := verifyExistingObjectSHA256(ctx, w, "k", int64(len(data)), sha, ObjectMeta{}, false); !errors.Is(err, errors.ErrUnsupported) {
+			t.Fatalf("verifyExistingObjectSHA256(inherited range wrapper) err=%v, want errors.ErrUnsupported", err)
 		}
-		gotETag, err := verifyExistingObjectSHA256(ctx, w, "k", int64(len(data)), sha, ObjectMeta{}, false)
-		if err != nil {
-			t.Fatalf("verifyExistingObjectSHA256(inherited range wrapper): %v", err)
-		}
-		if gotETag != "" {
-			t.Fatalf("gotETag=%q, want empty when falling back to wrapper's Get", gotETag)
-		}
-		_ = wantMeta
 	})
 
 	// (l) Wrapper embedding *MemoryBackend that rewrites Stat/Get (and PutIfAbsent)
-	// while inheriting promoted GetWithETag must NOT bypass key translation,
-	// whereas a wrapper explicitly implementing RoutedGetWithETagBackend
-	// preserves its verified ETag.
+	// while inheriting promoted GetWithETag fails closed rather than bypassing
+	// key translation or returning an empty ETag, whereas a wrapper explicitly
+	// implementing RoutedGetWithETagBackend preserves its verified ETag.
 	t.Run("embedded_wrapper_inherits_get_with_etag_preserves_key_routing", func(t *testing.T) {
 		data := []byte("rewritten-get-only")
 		sha := sha256HexBytes(data)
@@ -956,12 +963,8 @@ func TestVerifyExistingObjectSHA256_EdgeCases(t *testing.T) {
 		if err := inner.Put(ctx, "k", []byte("wrong-untranslated"), "application/octet-stream"); err != nil {
 			t.Fatalf("seed decoy: %v", err)
 		}
-		gotETag, err := verifyExistingObjectSHA256(ctx, w, "k", int64(len(data)), sha, ObjectMeta{}, false)
-		if err != nil {
-			t.Fatalf("verifyExistingObjectSHA256(inherited GetWithETag): %v", err)
-		}
-		if gotETag != "" {
-			t.Fatalf("gotETag=%q, want empty (must not read untranslated GetWithETag)", gotETag)
+		if _, err := verifyExistingObjectSHA256(ctx, w, "k", int64(len(data)), sha, ObjectMeta{}, false); !errors.Is(err, errors.ErrUnsupported) {
+			t.Fatalf("verifyExistingObjectSHA256(inherited GetWithETag) err=%v, want errors.ErrUnsupported", err)
 		}
 
 		// Wrapper opting into RoutedGetWithETagBackend preserves the exact verified ETag.
@@ -970,12 +973,60 @@ func TestVerifyExistingObjectSHA256_EdgeCases(t *testing.T) {
 			t.Fatalf("inner.Stat(ns/k) = (%+v, %v), want non-empty ETag", wantMeta, err)
 		}
 		routed := routedGWEWrapper{keyRewriteNoGWEOverride: w}
-		gotETag, err = verifyExistingObjectSHA256(ctx, routed, "k", int64(len(data)), sha, ObjectMeta{}, false)
+		gotETag, err := verifyExistingObjectSHA256(ctx, routed, "k", int64(len(data)), sha, ObjectMeta{}, false)
 		if err != nil {
 			t.Fatalf("verifyExistingObjectSHA256(RoutedGetWithETagBackend): %v", err)
 		}
 		if gotETag != wantMeta.ETag {
 			t.Fatalf("gotETag=%q, want %q", gotETag, wantMeta.ETag)
+		}
+	})
+
+	// (o) Wrapper opting into RoutedStreamGetWithETagBackend verifies with
+	// bounded streaming reads (zero full Get), binds the exact ETag, and
+	// rejects oversized bodies without unbounded draining.
+	t.Run("routed_stream_get_with_etag_bounded_verify", func(t *testing.T) {
+		data := bytes.Repeat([]byte("Q"), (1<<20)+256)
+		sha := sha256HexBytes(data)
+		inner := NewMemoryBackend()
+		w := &routedStreamGWEWrapper{
+			MemoryBackend: inner,
+			prefix:        "ns/",
+		}
+		if _, err := inner.PutIfAbsent(ctx, "ns/k", data, "application/octet-stream"); err != nil {
+			t.Fatalf("seed ns/k: %v", err)
+		}
+		wantMeta, err := inner.Stat(ctx, "ns/k")
+		if err != nil || wantMeta.ETag == "" {
+			t.Fatalf("inner.Stat(ns/k) = (%+v, %v), want non-empty ETag", wantMeta, err)
+		}
+		gotETag, err := verifyExistingObjectSHA256(ctx, w, "k", int64(len(data)), sha, ObjectMeta{}, false)
+		if err != nil {
+			t.Fatalf("verifyExistingObjectSHA256(RoutedStreamGetWithETagBackend): %v", err)
+		}
+		if gotETag != wantMeta.ETag {
+			t.Fatalf("gotETag=%q, want %q", gotETag, wantMeta.ETag)
+		}
+		if w.streamCalls != 1 || w.getCalls != 0 {
+			t.Fatalf("calls: stream=%d get=%d, want stream=1 get=0", w.streamCalls, w.getCalls)
+		}
+
+		// Oversized body must fail closed without draining past expectedSize+1.
+		trk := &countingCloseReader{data: make([]byte, len(data)+64)}
+		wOver := &routedStreamGWEWrapper{
+			MemoryBackend: inner,
+			prefix:        "ns/",
+			overrideRC:    trk,
+			overrideETag:  `"oversized"`,
+		}
+		if _, err := verifyExistingObjectSHA256(ctx, wOver, "k", int64(len(data)), sha, ObjectMeta{Size: -1}, true); !errors.Is(err, ErrPreconditionFailed) {
+			t.Fatalf("oversized stream err=%v, want ErrPreconditionFailed", err)
+		}
+		if !trk.closed {
+			t.Fatalf("expected oversized stream reader to be closed")
+		}
+		if trk.readBytes > int64(len(data))+1 {
+			t.Fatalf("oversized stream drained %d bytes, want <= %d", trk.readBytes, int64(len(data))+1)
 		}
 	})
 
@@ -989,7 +1040,7 @@ func TestVerifyExistingObjectSHA256_EdgeCases(t *testing.T) {
 		if err := inner.Put(ctx, "k", data, "application/octet-stream"); err != nil {
 			t.Fatalf("Put: %v", err)
 		}
-		w := statNotFoundWrapper{MemoryBackend: inner}
+		w := statNotFoundWrapper{inner: inner}
 		gotETag, err := verifyExistingObjectSHA256(ctx, w, "k", int64(len(data)), sha, ObjectMeta{}, false)
 		if err != nil {
 			t.Fatalf("verifyExistingObjectSHA256(stat ErrNotFound, get 200): %v", err)
@@ -1056,12 +1107,8 @@ func TestVerifyExistingObjectSHA256_EdgeCases(t *testing.T) {
 			t.Fatalf("NewFailoverBackend: %v", err)
 		}
 		wrapped := embeddedFailoverWrapper{FailoverBackend: fb}
-		gotETag, err := verifyExistingObjectSHA256(ctx, wrapped, "empty", 0, sha, ObjectMeta{Size: 0}, true)
-		if err != nil {
-			t.Fatalf("verifyExistingObjectSHA256(empty): %v", err)
-		}
-		if gotETag != "" {
-			t.Fatalf("gotETag=%q, want empty", gotETag)
+		if _, err := verifyExistingObjectSHA256(ctx, wrapped, "empty", 0, sha, ObjectMeta{Size: 0}, true); !errors.Is(err, errors.ErrUnsupported) {
+			t.Fatalf("verifyExistingObjectSHA256(empty embedded failover without routed ETag) err=%v, want errors.ErrUnsupported", err)
 		}
 	})
 }
@@ -1073,6 +1120,10 @@ type errOnRangeVRBackend struct {
 
 func (b *errOnRangeVRBackend) GetRangeVerified(context.Context, string, int64, int64, int64, string) (RangeResponse, error) {
 	return RangeResponse{}, b.rangeErr
+}
+
+func (b *errOnRangeVRBackend) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return b.MemoryBackend.GetWithETag(ctx, key)
 }
 
 type condNoGWEPlainBackend struct {
@@ -1122,11 +1173,70 @@ func (w routedGWEWrapper) GetWithETagRouted(ctx context.Context, key string) ([]
 }
 
 type statNotFoundWrapper struct {
-	*MemoryBackend
+	inner *MemoryBackend
 }
 
+func (w statNotFoundWrapper) Put(ctx context.Context, key string, data []byte, contentType string) error {
+	return w.inner.Put(ctx, key, data, contentType)
+}
+func (w statNotFoundWrapper) Get(ctx context.Context, key string) ([]byte, error) {
+	return w.inner.Get(ctx, key)
+}
+func (w statNotFoundWrapper) GetRange(ctx context.Context, key string, offset, length int64) ([]byte, error) {
+	return w.inner.GetRange(ctx, key, offset, length)
+}
 func (w statNotFoundWrapper) Stat(context.Context, string) (ObjectMeta, error) {
 	return ObjectMeta{}, ErrNotFound
+}
+
+type countingCloseReader struct {
+	data      []byte
+	off       int
+	readBytes int64
+	closed    bool
+}
+
+func (r *countingCloseReader) Read(p []byte) (int, error) {
+	if r.off >= len(r.data) {
+		return 0, io.EOF
+	}
+	n := copy(p, r.data[r.off:])
+	r.off += n
+	r.readBytes += int64(n)
+	return n, nil
+}
+
+func (r *countingCloseReader) Close() error {
+	r.closed = true
+	return nil
+}
+
+type routedStreamGWEWrapper struct {
+	*MemoryBackend
+	prefix       string
+	streamCalls  int
+	getCalls     int
+	overrideRC   io.ReadCloser
+	overrideETag string
+}
+
+func (w *routedStreamGWEWrapper) Stat(ctx context.Context, key string) (ObjectMeta, error) {
+	return w.MemoryBackend.Stat(ctx, w.prefix+key)
+}
+func (w *routedStreamGWEWrapper) Get(ctx context.Context, key string) ([]byte, error) {
+	w.getCalls++
+	return w.MemoryBackend.Get(ctx, w.prefix+key)
+}
+func (w *routedStreamGWEWrapper) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	w.streamCalls++
+	if w.overrideRC != nil {
+		return w.overrideRC, w.overrideETag, nil
+	}
+	data, etag, err := w.MemoryBackend.GetWithETag(ctx, w.prefix+key)
+	if err != nil {
+		return nil, "", err
+	}
+	return io.NopCloser(bytes.NewReader(data)), etag, nil
 }
 
 type keyRewriteNoRangeOverride struct {
@@ -1162,6 +1272,9 @@ func (w keyRewriteFailoverWrapper) Get(ctx context.Context, key string) ([]byte,
 	return w.FailoverBackend.Get(ctx, w.prefix+key)
 }
 func (w keyRewriteFailoverWrapper) GetWithETag(ctx context.Context, key string) ([]byte, string, error) {
+	return w.FailoverBackend.GetWithETag(ctx, w.prefix+key)
+}
+func (w keyRewriteFailoverWrapper) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
 	return w.FailoverBackend.GetWithETag(ctx, w.prefix+key)
 }
 func (w keyRewriteFailoverWrapper) GetRangeVerified(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (RangeResponse, error) {

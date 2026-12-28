@@ -2877,6 +2877,10 @@ type wrappedHTTPBackend struct {
 	*objstore.HTTPBackend
 }
 
+func (w *wrappedHTTPBackend) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.HTTPBackend.GetWithETag(ctx, key)
+}
+
 func TestStageIncrementalSnapshot_WrappedHTTP200RangeFallback(t *testing.T) {
 	// Item 2 / #5074529100: a wrapped *HTTPBackend (not matching direct
 	// *HTTPBackend type assertion) returning HTTP 200 to Range must fall back
@@ -2959,10 +2963,9 @@ func TestStageIncrementalSnapshot_WrappedHTTP200RangeFallback(t *testing.T) {
 	if err != nil {
 		t.Fatalf("StageIncrementalSnapshot: %v", err)
 	}
-	if len(manifest.RemoteSegments) != 1 || manifest.RemoteSegments[0].ETag != "" {
-		t.Fatalf("RemoteSegments=%+v, want empty ETag when verifying wrapped HTTPBackend via Get", manifest.RemoteSegments)
+	if len(manifest.RemoteSegments) != 1 || manifest.RemoteSegments[0].ETag != segETag {
+		t.Fatalf("RemoteSegments=%+v, want ETag %q from GetWithETagRouted", manifest.RemoteSegments, segETag)
 	}
-	_ = segETag
 }
 
 func TestStageIncrementalSnapshot_MetaConflictWithoutHeadSupport(t *testing.T) {

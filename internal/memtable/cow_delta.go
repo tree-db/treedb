@@ -2,6 +2,8 @@ package memtable
 
 import (
 	"math/bits"
+	"sync"
+	"sync/atomic"
 	"unsafe"
 
 	btree "treedb.dev/internal/cowbtree"
@@ -35,20 +37,333 @@ type cowDeltaEntry struct {
 	value cowValue
 }
 
+const (
+	cowDeltaEntryPoolMinShift   = 4  // 16 entries
+	cowDeltaEntryPoolMaxShift   = 17 // 131072 entries
+	cowDeltaEntryPoolNumClasses = cowDeltaEntryPoolMaxShift - cowDeltaEntryPoolMinShift + 1
+	cowDeltaEntryPoolMaxCap     = 1 << cowDeltaEntryPoolMaxShift
+)
+
+// cowDeltaEntryBacking owns a pooled private []cowDeltaEntry slab shared across
+// immutable cowDeltaChunk / cowBulkRun snapshots via deterministic refcounting.
+// Each concrete slab embeds cowDeltaEntryBacking inline with its fixed array so
+// a sync.Pool miss is 1 single heap allocation.
+type cowDeltaEntryBacking struct {
+	refs     atomic.Int32
+	classIdx int8
+	buf      []cowDeltaEntry
+	owner    any
+}
+
+type cowDeltaEntrySlab16 struct {
+	backing cowDeltaEntryBacking
+	entries [16]cowDeltaEntry
+}
+type cowDeltaEntrySlab32 struct {
+	backing cowDeltaEntryBacking
+	entries [32]cowDeltaEntry
+}
+type cowDeltaEntrySlab64 struct {
+	backing cowDeltaEntryBacking
+	entries [64]cowDeltaEntry
+}
+type cowDeltaEntrySlab128 struct {
+	backing cowDeltaEntryBacking
+	entries [128]cowDeltaEntry
+}
+type cowDeltaEntrySlab256 struct {
+	backing cowDeltaEntryBacking
+	entries [256]cowDeltaEntry
+}
+type cowDeltaEntrySlab512 struct {
+	backing cowDeltaEntryBacking
+	entries [512]cowDeltaEntry
+}
+type cowDeltaEntrySlab1024 struct {
+	backing cowDeltaEntryBacking
+	entries [1024]cowDeltaEntry
+}
+type cowDeltaEntrySlab2048 struct {
+	backing cowDeltaEntryBacking
+	entries [2048]cowDeltaEntry
+}
+type cowDeltaEntrySlab4096 struct {
+	backing cowDeltaEntryBacking
+	entries [4096]cowDeltaEntry
+}
+type cowDeltaEntrySlab8192 struct {
+	backing cowDeltaEntryBacking
+	entries [8192]cowDeltaEntry
+}
+type cowDeltaEntrySlab16384 struct {
+	backing cowDeltaEntryBacking
+	entries [16384]cowDeltaEntry
+}
+type cowDeltaEntrySlab32768 struct {
+	backing cowDeltaEntryBacking
+	entries [32768]cowDeltaEntry
+}
+type cowDeltaEntrySlab65536 struct {
+	backing cowDeltaEntryBacking
+	entries [65536]cowDeltaEntry
+}
+type cowDeltaEntrySlab131072 struct {
+	backing cowDeltaEntryBacking
+	entries [131072]cowDeltaEntry
+}
+
+var cowDeltaEntryPools [cowDeltaEntryPoolNumClasses]sync.Pool
+
+func cowDeltaEntryPoolClass(minCap int) int {
+	if minCap <= 0 || minCap > cowDeltaEntryPoolMaxCap {
+		return -1
+	}
+	if minCap <= 1<<cowDeltaEntryPoolMinShift {
+		return 0
+	}
+	return bits.Len(uint(minCap-1)) - cowDeltaEntryPoolMinShift
+}
+
+func allocCowDeltaEntrySlab(cls int) *cowDeltaEntryBacking {
+	switch cls {
+	case 0:
+		s := new(cowDeltaEntrySlab16)
+		s.backing.classIdx = 0
+		s.backing.buf = s.entries[:]
+		s.backing.owner = s
+		return &s.backing
+	case 1:
+		s := new(cowDeltaEntrySlab32)
+		s.backing.classIdx = 1
+		s.backing.buf = s.entries[:]
+		s.backing.owner = s
+		return &s.backing
+	case 2:
+		s := new(cowDeltaEntrySlab64)
+		s.backing.classIdx = 2
+		s.backing.buf = s.entries[:]
+		s.backing.owner = s
+		return &s.backing
+	case 3:
+		s := new(cowDeltaEntrySlab128)
+		s.backing.classIdx = 3
+		s.backing.buf = s.entries[:]
+		s.backing.owner = s
+		return &s.backing
+	case 4:
+		s := new(cowDeltaEntrySlab256)
+		s.backing.classIdx = 4
+		s.backing.buf = s.entries[:]
+		s.backing.owner = s
+		return &s.backing
+	case 5:
+		s := new(cowDeltaEntrySlab512)
+		s.backing.classIdx = 5
+		s.backing.buf = s.entries[:]
+		s.backing.owner = s
+		return &s.backing
+	case 6:
+		s := new(cowDeltaEntrySlab1024)
+		s.backing.classIdx = 6
+		s.backing.buf = s.entries[:]
+		s.backing.owner = s
+		return &s.backing
+	case 7:
+		s := new(cowDeltaEntrySlab2048)
+		s.backing.classIdx = 7
+		s.backing.buf = s.entries[:]
+		s.backing.owner = s
+		return &s.backing
+	case 8:
+		s := new(cowDeltaEntrySlab4096)
+		s.backing.classIdx = 8
+		s.backing.buf = s.entries[:]
+		s.backing.owner = s
+		return &s.backing
+	case 9:
+		s := new(cowDeltaEntrySlab8192)
+		s.backing.classIdx = 9
+		s.backing.buf = s.entries[:]
+		s.backing.owner = s
+		return &s.backing
+	case 10:
+		s := new(cowDeltaEntrySlab16384)
+		s.backing.classIdx = 10
+		s.backing.buf = s.entries[:]
+		s.backing.owner = s
+		return &s.backing
+	case 11:
+		s := new(cowDeltaEntrySlab32768)
+		s.backing.classIdx = 11
+		s.backing.buf = s.entries[:]
+		s.backing.owner = s
+		return &s.backing
+	case 12:
+		s := new(cowDeltaEntrySlab65536)
+		s.backing.classIdx = 12
+		s.backing.buf = s.entries[:]
+		s.backing.owner = s
+		return &s.backing
+	case 13:
+		s := new(cowDeltaEntrySlab131072)
+		s.backing.classIdx = 13
+		s.backing.buf = s.entries[:]
+		s.backing.owner = s
+		return &s.backing
+	default:
+		panic("memtable: invalid cowDeltaEntry pool class")
+	}
+}
+
+func cowDeltaEntryBackingFromOwner(cls int, v any) *cowDeltaEntryBacking {
+	switch cls {
+	case 0:
+		return &v.(*cowDeltaEntrySlab16).backing
+	case 1:
+		return &v.(*cowDeltaEntrySlab32).backing
+	case 2:
+		return &v.(*cowDeltaEntrySlab64).backing
+	case 3:
+		return &v.(*cowDeltaEntrySlab128).backing
+	case 4:
+		return &v.(*cowDeltaEntrySlab256).backing
+	case 5:
+		return &v.(*cowDeltaEntrySlab512).backing
+	case 6:
+		return &v.(*cowDeltaEntrySlab1024).backing
+	case 7:
+		return &v.(*cowDeltaEntrySlab2048).backing
+	case 8:
+		return &v.(*cowDeltaEntrySlab4096).backing
+	case 9:
+		return &v.(*cowDeltaEntrySlab8192).backing
+	case 10:
+		return &v.(*cowDeltaEntrySlab16384).backing
+	case 11:
+		return &v.(*cowDeltaEntrySlab32768).backing
+	case 12:
+		return &v.(*cowDeltaEntrySlab65536).backing
+	case 13:
+		return &v.(*cowDeltaEntrySlab131072).backing
+	default:
+		panic("memtable: invalid cowDeltaEntry pool class")
+	}
+}
+
+func acquireCowDeltaEntryBacking(minCap int) *cowDeltaEntryBacking {
+	cls := cowDeltaEntryPoolClass(minCap)
+	if cls < 0 {
+		return nil
+	}
+	var b *cowDeltaEntryBacking
+	if v := cowDeltaEntryPools[cls].Get(); v != nil {
+		b = cowDeltaEntryBackingFromOwner(cls, v)
+	} else {
+		b = allocCowDeltaEntrySlab(cls)
+	}
+	b.refs.Store(1)
+	return b
+}
+
+func (b *cowDeltaEntryBacking) retain() {
+	if b == nil {
+		return
+	}
+	if b.refs.Add(1) <= 1 {
+		panic("memtable: retained released cowDeltaEntryBacking")
+	}
+}
+
+func (b *cowDeltaEntryBacking) release() {
+	if b == nil {
+		return
+	}
+	n := b.refs.Add(-1)
+	if n < 0 {
+		panic("memtable: cowDeltaEntryBacking refcount underflow")
+	}
+	if n != 0 {
+		return
+	}
+	clear(b.buf)
+	cowDeltaEntryPools[b.classIdx].Put(b.owner)
+}
+
 type cowDeltaChunk struct {
 	minKey  string
 	entries []cowDeltaEntry
+	backing *cowDeltaEntryBacking
 }
 
 type cowDeltaL1 struct {
-	chunks []cowDeltaChunk
-	count  int
-	maxKey string
+	chunks       []cowDeltaChunk
+	count        int
+	maxKey       string
+	refs         atomic.Int32
+	drainClaimed atomic.Bool
+}
+
+func (l1 *cowDeltaL1) retain() {
+	if l1 == nil {
+		return
+	}
+	if l1.refs.Add(1) <= 1 {
+		panic("memtable: retained released cowDeltaL1")
+	}
+}
+
+func (l1 *cowDeltaL1) releaseRef() bool {
+	if l1 == nil {
+		return false
+	}
+	n := l1.refs.Add(-1)
+	if n < 0 {
+		panic("memtable: cowDeltaL1 refcount underflow")
+	}
+	return n == 0
+}
+
+func (l1 *cowDeltaL1) drain() {
+	if l1 == nil || !l1.drainClaimed.CompareAndSwap(false, true) {
+		return
+	}
+	for i := range l1.chunks {
+		l1.chunks[i].backing.release()
+		l1.chunks[i].backing = nil
+	}
+	clear(l1.chunks)
+	l1.chunks = nil
+}
+
+func (l1 *cowDeltaL1) release() {
+	if l1.releaseRef() {
+		l1.drain()
+	}
+}
+
+var cowDeltaEntrySlabCharges = [cowDeltaEntryPoolNumClasses]uint64{
+	cowAllocation(uint64(unsafe.Sizeof(cowDeltaEntrySlab16{}))),
+	cowAllocation(uint64(unsafe.Sizeof(cowDeltaEntrySlab32{}))),
+	cowAllocation(uint64(unsafe.Sizeof(cowDeltaEntrySlab64{}))),
+	cowAllocation(uint64(unsafe.Sizeof(cowDeltaEntrySlab128{}))),
+	cowAllocation(uint64(unsafe.Sizeof(cowDeltaEntrySlab256{}))),
+	cowAllocation(uint64(unsafe.Sizeof(cowDeltaEntrySlab512{}))),
+	cowAllocation(uint64(unsafe.Sizeof(cowDeltaEntrySlab1024{}))),
+	cowAllocation(uint64(unsafe.Sizeof(cowDeltaEntrySlab2048{}))),
+	cowAllocation(uint64(unsafe.Sizeof(cowDeltaEntrySlab4096{}))),
+	cowAllocation(uint64(unsafe.Sizeof(cowDeltaEntrySlab8192{}))),
+	cowAllocation(uint64(unsafe.Sizeof(cowDeltaEntrySlab16384{}))),
+	cowAllocation(uint64(unsafe.Sizeof(cowDeltaEntrySlab32768{}))),
+	cowAllocation(uint64(unsafe.Sizeof(cowDeltaEntrySlab65536{}))),
+	cowAllocation(uint64(unsafe.Sizeof(cowDeltaEntrySlab131072{}))),
 }
 
 func cowDeltaCharge(n int) uint64 {
 	if n <= 0 {
 		return 0
+	}
+	if cls := cowDeltaEntryPoolClass(n); cls >= 0 {
+		return cowDeltaEntrySlabCharges[cls]
 	}
 	return cowAllocation(uint64(n) * uint64(unsafe.Sizeof(cowDeltaEntry{})))
 }
@@ -496,20 +811,28 @@ func cowDeltaL1BuildMerge(l1 *cowDeltaL1, l0 []cowDeltaEntry, insertIdx int, new
 			if p < rem {
 				partLen++
 			}
-			entries := make([]cowDeltaEntry, partLen)
+			var entries []cowDeltaEntry
+			b := acquireCowDeltaEntryBacking(partLen)
+			if b != nil {
+				entries = b.buf[:partLen:partLen]
+			} else {
+				entries = make([]cowDeltaEntry, partLen)
+			}
 			for i := 0; i < partLen; i++ {
 				entries[i] = stream.at(pos)
 				pos++
 			}
-			outChunks = append(outChunks, cowDeltaChunk{minKey: entries[0].key, entries: entries})
+			outChunks = append(outChunks, cowDeltaChunk{minKey: entries[0].key, entries: entries, backing: b})
 			sliceCharge += cowDeltaCharge(partLen)
 		}
 		last := outChunks[len(outChunks)-1].entries
-		return &cowDeltaL1{
+		outL1 := &cowDeltaL1{
 			chunks: outChunks,
 			count:  plan.outCount,
 			maxKey: last[len(last)-1].key,
-		}, cowDeltaL1HeaderCharge(len(outChunks)) + sliceCharge
+		}
+		outL1.refs.Store(1)
+		return outL1, cowDeltaL1HeaderCharge(len(outChunks)) + sliceCharge
 	}
 
 	chunks := l1.chunks
@@ -525,6 +848,7 @@ func cowDeltaL1BuildMerge(l1 *cowDeltaL1, l0 []cowDeltaEntry, insertIdx int, new
 			sIdx = m
 		}
 		if sIdx == sStart {
+			chunks[ci].backing.retain()
 			outChunks = append(outChunks, chunks[ci])
 			continue
 		}
@@ -553,7 +877,13 @@ func cowDeltaL1BuildMerge(l1 *cowDeltaL1, l0 []cowDeltaEntry, insertIdx int, new
 			if p < rem {
 				partLen++
 			}
-			entries := make([]cowDeltaEntry, partLen)
+			var entries []cowDeltaEntry
+			b := acquireCowDeltaEntryBacking(partLen)
+			if b != nil {
+				entries = b.buf[:partLen:partLen]
+			} else {
+				entries = make([]cowDeltaEntry, partLen)
+			}
 			for out := 0; out < partLen; out++ {
 				if ei < len(ce) && si < sIdx {
 					se := stream.at(si)
@@ -577,16 +907,18 @@ func cowDeltaL1BuildMerge(l1 *cowDeltaL1, l0 []cowDeltaEntry, insertIdx int, new
 					ei++
 				}
 			}
-			outChunks = append(outChunks, cowDeltaChunk{minKey: entries[0].key, entries: entries})
+			outChunks = append(outChunks, cowDeltaChunk{minKey: entries[0].key, entries: entries, backing: b})
 			sliceCharge += cowDeltaCharge(partLen)
 		}
 	}
 	last := outChunks[len(outChunks)-1].entries
-	return &cowDeltaL1{
+	outL1 := &cowDeltaL1{
 		chunks: outChunks,
 		count:  plan.outCount,
 		maxKey: last[len(last)-1].key,
-	}, cowDeltaL1HeaderCharge(len(outChunks)) + sliceCharge
+	}
+	outL1.refs.Store(1)
+	return outL1, cowDeltaL1HeaderCharge(len(outChunks)) + sliceCharge
 }
 
 // --- Zero-alloc small-batch (2..cowDeltaBatchMaxEntries) L0/L1 merge ---
@@ -1221,9 +1553,20 @@ func cowDeltaL1BuildMergeBatch(
 		pos := 0
 		for p := 0; p < numParts; {
 			end, groupLen, groupCharge := cowDeltaGroupPlan(numParts, base, rem, p)
-			backing := make([]cowDeltaEntry, groupLen)
+			var backing []cowDeltaEntry
+			b := acquireCowDeltaEntryBacking(groupLen)
+			if b != nil {
+				backing = b.buf[:groupLen:groupLen]
+			} else {
+				backing = make([]cowDeltaEntry, groupLen)
+			}
 			off := 0
+			first := true
 			for ; p < end; p++ {
+				if !first {
+					b.retain()
+				}
+				first = false
 				partLen := base
 				if p < rem {
 					partLen++
@@ -1235,7 +1578,7 @@ func cowDeltaL1BuildMergeBatch(
 					accountEntry(pos, false, "")
 					pos++
 				}
-				outChunks = append(outChunks, cowDeltaChunk{minKey: chunkEntries[0].key, entries: chunkEntries})
+				outChunks = append(outChunks, cowDeltaChunk{minKey: chunkEntries[0].key, entries: chunkEntries, backing: b})
 			}
 			sliceCharge += groupCharge
 		}
@@ -1243,6 +1586,7 @@ func cowDeltaL1BuildMergeBatch(
 		outL1.chunks = outChunks
 		outL1.count = plan.outCount
 		outL1.maxKey = last[len(last)-1].key
+		outL1.refs.Store(1)
 		return outL1, brandNew, logicalDelta, headerCharge + sliceCharge
 	}
 
@@ -1259,6 +1603,7 @@ func cowDeltaL1BuildMergeBatch(
 			sIdx = m
 		}
 		if sIdx == sStart {
+			chunks[ci].backing.retain()
 			outChunks = append(outChunks, chunks[ci])
 			continue
 		}
@@ -1284,9 +1629,20 @@ func cowDeltaL1BuildMergeBatch(
 		cei, si = 0, sStart
 		for p := 0; p < numParts; {
 			end, groupLen, groupCharge := cowDeltaGroupPlan(numParts, base, rem, p)
-			backing := make([]cowDeltaEntry, groupLen)
+			var backing []cowDeltaEntry
+			b := acquireCowDeltaEntryBacking(groupLen)
+			if b != nil {
+				backing = b.buf[:groupLen:groupLen]
+			} else {
+				backing = make([]cowDeltaEntry, groupLen)
+			}
 			off := 0
+			first := true
 			for ; p < end; p++ {
+				if !first {
+					b.retain()
+				}
+				first = false
 				partLen := base
 				if p < rem {
 					partLen++
@@ -1318,7 +1674,7 @@ func cowDeltaL1BuildMergeBatch(
 						cei++
 					}
 				}
-				outChunks = append(outChunks, cowDeltaChunk{minKey: chunkEntries[0].key, entries: chunkEntries})
+				outChunks = append(outChunks, cowDeltaChunk{minKey: chunkEntries[0].key, entries: chunkEntries, backing: b})
 			}
 			sliceCharge += groupCharge
 		}
@@ -1327,6 +1683,7 @@ func cowDeltaL1BuildMergeBatch(
 	outL1.chunks = outChunks
 	outL1.count = plan.outCount
 	outL1.maxKey = last[len(last)-1].key
+	outL1.refs.Store(1)
 	return outL1, brandNew, logicalDelta, headerCharge + sliceCharge
 }
 

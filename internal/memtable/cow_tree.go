@@ -67,11 +67,21 @@ type COWRetirement struct {
 	generation *cowGeneration
 	prepared   *COWPrepared
 	viewLease  *cowViewReleaseLease
+	bulk       *cowBulkRuns
+	l1         *cowDeltaL1
 }
 
 func (r *COWRetirement) Drain() {
-	generation, prepared, lease := r.generation, r.prepared, r.viewLease
-	r.generation, r.prepared, r.viewLease = nil, nil, nil
+	generation, prepared, lease, bulk, l1 := r.generation, r.prepared, r.viewLease, r.bulk, r.l1
+	r.generation, r.prepared, r.viewLease, r.bulk, r.l1 = nil, nil, nil, nil, nil
+	if bulk != nil {
+		bulk.drain()
+	}
+	bulk = nil
+	if l1 != nil {
+		l1.drain()
+	}
+	l1 = nil
 	if generation != nil {
 		generation.drain()
 	}
@@ -175,6 +185,8 @@ func forkCOWWriter(root *COWRoot, staged bool) (*COWWriter, uint64, error) {
 	b.updateFastHeadroomLocked()
 	b.mu.Unlock()
 	w := &COWWriter{private: root.tree.ForkImmutable().SealOwned(), delta: root.delta[:len(root.delta):len(root.delta)], l1: root.l1, bulk: root.bulk, deltaAdded: root.deltaAdded, hasTombstones: root.hasTombstones, generation: g, maxEntries: root.Len()}
+	w.l1.retain()
+	w.bulk.retain()
 	w.privateMaxKey, _, w.hasPrivateMax = w.private.Max()
 	if root.ordered != nil {
 		w.ordered = root.ordered.fork()
@@ -2038,6 +2050,12 @@ func (w *COWWriter) prepare(dst *COWPrepared, entries []COWMutation, opts COWPre
 			clear(p.deltaTail[p.deltaTailOldLen:])
 			w.deltaTail = nil
 		}
+		if p.l1 != w.l1 {
+			p.l1.release()
+		}
+		if p.bulk != w.bulk {
+			p.bulk.release()
+		}
 		p.private, p.ordered, p.delta, p.deltaTail, p.deltaTailOldLen, p.l1, p.bulk, p.deltaAdded, p.privateMaxKey, p.hasPrivateMax, p.root, p.ids, p.owners, p.writer = nil, nil, nil, nil, 0, nil, nil, 0, "", false, nil, nil, nil, nil
 		b.mu.Lock()
 		g.subPendingLocked(total)
@@ -2264,11 +2282,31 @@ func (p *COWPrepared) Publish() *COWRoot {
 			p.root.delta = p.deltaTail
 		}
 		w.deltaTail = nil
+		if p.l1 == w.l1 {
+			p.l1.retain()
+		}
+		if p.bulk == w.bulk {
+			p.bulk.retain()
+		}
+		w.l1 = nil
+		w.bulk = nil
 	} else {
 		w.deltaTail = p.deltaTail
+		if p.l1 != w.l1 {
+			p.l1.retain()
+			w.l1.release()
+			w.l1 = p.l1
+		} else {
+			p.l1.retain()
+		}
+		if p.bulk != w.bulk {
+			p.bulk.retain()
+			w.bulk.release()
+			w.bulk = p.bulk
+		} else {
+			p.bulk.retain()
+		}
 	}
-	w.l1 = p.l1
-	w.bulk = p.bulk
 	w.deltaAdded = p.deltaAdded
 	w.privateMaxKey = p.privateMaxKey
 	w.hasPrivateMax = p.hasPrivateMax
@@ -2341,6 +2379,12 @@ func (p *COWPrepared) Cancel() COWRetirement {
 		r.prepared = p
 	} else {
 		p.owners = nil
+	}
+	if p.l1 != w.l1 {
+		p.l1.release()
+	}
+	if p.bulk != w.bulk {
+		p.bulk.release()
 	}
 	p.writer = nil
 	p.private = nil
@@ -2473,6 +2517,8 @@ func (w *COWWriter) Close() COWRetirement {
 	w.ordered = nil
 	w.delta = nil
 	w.deltaTail = nil
+	w.l1.release()
+	w.bulk.release()
 	w.l1 = nil
 	w.bulk = nil
 	w.deltaAdded = 0
@@ -2667,9 +2713,17 @@ func (r *COWRoot) Release() COWRetirement {
 	if next != 0 {
 		return COWRetirement{}
 	}
+	bulk, l1 := r.bulk, r.l1
 	generation := r.generation
 	r.tree, r.ordered, r.delta, r.l1, r.bulk, r.deltaAdded, r.generation = nil, nil, nil, nil, nil, 0, nil
-	return generation.release()
+	ret := generation.release()
+	if bulk.releaseRef() {
+		ret.bulk = bulk
+	}
+	if l1.releaseRef() {
+		ret.l1 = l1
+	}
+	return ret
 }
 func (r *COWRoot) Len() int {
 	n := r.tree.Len() + r.deltaAdded

@@ -860,6 +860,16 @@ func (c *sqlConn) execAlterTableAddColumnInTx(ctx context.Context, stmt *AlterTa
 		return nil, fmt.Errorf("treedb/sql: declared column %q must have type TEXT (got %s)", colDef.Name, colDef.TypeName)
 	}
 
+	if col := openCollectionOptionalInTx(c.connector.mgr, c.activeTx, stmt.Table); col != nil && col.RLSEnabled() {
+		p, ok := collections.PrincipalFromContext(ctx)
+		if !ok {
+			return nil, collections.ErrRLSMissingPrincipal
+		}
+		if !p.AllowBypass {
+			return nil, fmt.Errorf("%w: ALTER TABLE ADD COLUMN on RLS-enabled table %q requires an AllowBypass principal", collections.ErrRLSDenied, stmt.Table)
+		}
+	}
+
 	meta, err := c.activeTx.Meta(stmt.Table)
 	if err != nil {
 		return nil, err
@@ -1890,7 +1900,7 @@ func (c *sqlConn) commitActiveTxWithDDL(
 		if st.StagedDropped || (!st.StagedCreated && !st.SchemaAltered) {
 			continue
 		}
-		if err := validateSchemaDefaultUserTypesExist(mgr, st.Meta.Options.RowSchema); err != nil {
+		if err := validateSchemaDefaultUserTypesExist(mgr, defaultUserTypeSchemaFromMeta(st.Meta)); err != nil {
 			releaseStagedRefs()
 			cleanupRolledBackSerialSequencesLocked(mgr, tx)
 			_ = tx.Abort()
@@ -2523,7 +2533,7 @@ func (c *sqlConn) commitActiveTxWithDDL(
 		if st.StagedDropped || (!st.StagedCreated && !st.SchemaAltered) {
 			continue
 		}
-		if err := recordTableDefaultUserTypes(ctx, mgr, st.Name, st.Meta.Options.RowSchema); err != nil {
+		if err := recordTableDefaultUserTypes(ctx, mgr, st.Name, defaultUserTypeSchemaFromMeta(st.Meta)); err != nil {
 			return err
 		}
 	}

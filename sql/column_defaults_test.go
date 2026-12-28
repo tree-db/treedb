@@ -270,6 +270,34 @@ func TestColumnDefaultsRejectionsAndNonRowEngines(t *testing.T) {
 	if _, err := db.ExecContext(ctx, `ALTER TABLE doc_default_ok ADD COLUMN extra INT DEFAULT 1`); err == nil || !strings.Contains(err.Error(), "DEFAULT") {
 		t.Fatalf("expected ALTER TABLE ADD COLUMN DEFAULT rejection on ENGINE = document, got %v", err)
 	}
+	// Document-table DEFAULT cast referencing a user type must record dependency and block DROP TYPE.
+	if _, err := db.ExecContext(ctx, `CREATE TYPE doc_mood AS ENUM ('happy', 'sad')`); err != nil {
+		t.Fatalf("CREATE TYPE doc_mood: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `CREATE TABLE doc_default_enum (m TEXT DEFAULT 'happy'::doc_mood) ENGINE = document`); err != nil {
+		t.Fatalf("CREATE TABLE doc_default_enum: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `DROP TYPE doc_mood`); err == nil {
+		t.Fatalf("expected DROP TYPE doc_mood to fail while referenced by doc_default_enum DEFAULT")
+	}
+	// Transactional CREATE TABLE with DEFAULT cast referencing a user type must also validate and track dependency.
+	if _, err := db.ExecContext(ctx, `CREATE TYPE doc_tx_mood AS ENUM ('ok', 'err')`); err != nil {
+		t.Fatalf("CREATE TYPE doc_tx_mood: %v", err)
+	}
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatalf("BeginTx: %v", err)
+	}
+	if _, err := tx.ExecContext(ctx, `CREATE TABLE doc_tx_default_enum (m TEXT DEFAULT 'ok'::doc_tx_mood) ENGINE = document WITH (document_format = 'json')`); err != nil {
+		_ = tx.Rollback()
+		t.Fatalf("tx CREATE TABLE doc_tx_default_enum: %v", err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatalf("tx.Commit: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `DROP TYPE doc_tx_mood`); err == nil {
+		t.Fatalf("expected DROP TYPE doc_tx_mood to fail while referenced by doc_tx_default_enum DEFAULT")
+	}
 }
 
 func TestColumnDefaultsPersistAcrossReopen(t *testing.T) {

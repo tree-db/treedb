@@ -1233,7 +1233,7 @@ func execCreateTableWithCreatedLocked(ctx context.Context, mgr *collections.Coll
 	if err := recordCreateTableUserTypes(ctx, mgr, stmt); err != nil {
 		return err
 	}
-	if err := recordTableDefaultUserTypes(ctx, mgr, stmt.Name, meta.Options.RowSchema); err != nil {
+	if err := recordTableDefaultUserTypes(ctx, mgr, stmt.Name, defaultUserTypeSchemaFromMeta(meta)); err != nil {
 		return err
 	}
 	if stmt.PartitionBy != nil || stmt.PartitionOf != nil {
@@ -6347,6 +6347,20 @@ func ExecAlterTableAddColumn(ctx context.Context, mgr *collections.CollectionMan
 	return nil
 }
 
+func defaultUserTypeSchemaFromMeta(meta collections.CollectionMeta) *collections.RowSchema {
+	if meta.Options.RowSchema != nil {
+		return meta.Options.RowSchema
+	}
+	if meta.Options.DocumentConstraints == nil || len(meta.Options.DocumentConstraints.Columns) == 0 {
+		return nil
+	}
+	cols := make([]collections.RowColumnDef, len(meta.Options.DocumentConstraints.Columns))
+	for i, c := range meta.Options.DocumentConstraints.Columns {
+		cols[i] = c.ToRowColumnDef()
+	}
+	return &collections.RowSchema{Columns: cols}
+}
+
 func documentConstraintsHasColumn(dc *collections.DocumentConstraints, colName string) bool {
 	if dc == nil {
 		return false
@@ -6383,15 +6397,12 @@ func appendDocumentConstraintForAlter(
 			OrderedPrimaryKeyIDs: meta.Options.DocumentConstraints.OrderedPrimaryKeyIDs,
 		}
 	} else if !colDef.Nullable || colDef.AutoIncrement {
-		cols := make([]collections.DocumentColumnConstraint, 0, len(existingDeclared)+1)
-		for _, name := range existingDeclared {
-			cols = append(cols, collections.DocumentColumnConstraint{
-				Name: name,
-				Type: collections.RowColJSON,
-			})
+		if len(existingDeclared) > 0 {
+			return nil, fmt.Errorf("treedb/sql: cannot add NOT NULL or SERIAL column %q to legacy ENGINE = document table without document_constraints metadata", colDef.Name)
 		}
-		cols = append(cols, newCol)
-		nextDC = &collections.DocumentConstraints{Columns: cols}
+		nextDC = &collections.DocumentConstraints{
+			Columns: []collections.DocumentColumnConstraint{newCol},
+		}
 	}
 	if nextDC != nil {
 		if err := collections.ValidateDocumentConstraints(nextDC); err != nil {

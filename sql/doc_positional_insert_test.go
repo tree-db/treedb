@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	stdsql "database/sql"
+	"errors"
 	"strings"
 	"testing"
 
@@ -400,9 +401,10 @@ func TestSQLDocumentTableAlterWithRLSEnabledNonEmpty(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
 		withOpt string
+		docFmt  collections.DocumentFormat
 	}{
-		{name: "template_v1", withOpt: ""},
-		{name: "bson", withOpt: " WITH (document_format = 'bson')"},
+		{name: "template_v1", withOpt: "", docFmt: collections.DocumentFormatTemplateV1},
+		{name: "bson", withOpt: " WITH (document_format = 'bson')", docFmt: collections.DocumentFormatBSON},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			mgr, cleanup := openNonWALBackendTestManager(t, t.TempDir())
@@ -429,15 +431,55 @@ func TestSQLDocumentTableAlterWithRLSEnabledNonEmpty(t *testing.T) {
 			}
 			col.SetRLSPolicy(policy)
 
-			// Without AllowBypass principal, ALTER TABLE must fail closed.
+			// Without AllowBypass principal, ALTER TABLE must fail closed (autocommit and tx).
 			if _, err := db.Exec(`ALTER TABLE rls_doc ADD COLUMN note TEXT`); err == nil {
 				t.Fatalf("expected RLS error without AllowBypass principal")
 			}
+			if tc.docFmt != collections.DocumentFormatTemplateV1 {
+				txNoBypass, err := db.Begin()
+				if err != nil {
+					t.Fatalf("Begin txNoBypass: %v", err)
+				}
+				if _, err := txNoBypass.Exec(`ALTER TABLE rls_doc ADD COLUMN note TEXT`); !errors.Is(err, collections.ErrRLSMissingPrincipal) {
+					_ = txNoBypass.Rollback()
+					t.Fatalf("expected ErrRLSMissingPrincipal on tx ALTER TABLE without principal, got %v", err)
+				}
+				_ = txNoBypass.Rollback()
 
-			// With AllowBypass principal, ALTER TABLE succeeds on non-empty table and preserves rows + RLS policy.
+				nonBypassCtx := collections.WithPrincipal(context.Background(), collections.Principal{TenantID: "t1"})
+				txNonBypass, err := db.BeginTx(nonBypassCtx, nil)
+				if err != nil {
+					t.Fatalf("BeginTx txNonBypass: %v", err)
+				}
+				if _, err := txNonBypass.ExecContext(nonBypassCtx, `ALTER TABLE rls_doc ADD COLUMN note TEXT`); !errors.Is(err, collections.ErrRLSDenied) {
+					_ = txNonBypass.Rollback()
+					t.Fatalf("expected ErrRLSDenied on tx ALTER TABLE with non-bypass principal, got %v", err)
+				}
+				_ = txNonBypass.Rollback()
+			}
+
+			// With AllowBypass principal, autocommit ALTER TABLE succeeds on non-empty table and preserves rows + RLS policy.
 			bypassCtx := collections.WithPrincipal(context.Background(), collections.Principal{AllowBypass: true})
 			if _, err := db.ExecContext(bypassCtx, `ALTER TABLE rls_doc ADD COLUMN note TEXT`); err != nil {
 				t.Fatalf("ALTER TABLE rls_doc with AllowBypass: %v", err)
+			}
+			if tc.docFmt != collections.DocumentFormatTemplateV1 {
+				colBypass, oErr := mgr.OpenCollection("rls_doc")
+				if oErr != nil {
+					t.Fatalf("OpenCollection rls_doc: %v", oErr)
+				}
+				colBypass.SetRLSPolicy(policy)
+				// collections.Transaction.ensureCollectionLocked unconditionally rejects
+				// RLS-enabled collections until Transaction carries a Principal context.
+				txBypass, err := db.BeginTx(bypassCtx, nil)
+				if err != nil {
+					t.Fatalf("BeginTx txBypass: %v", err)
+				}
+				if _, err := txBypass.ExecContext(bypassCtx, `ALTER TABLE rls_doc ADD COLUMN tx_note TEXT`); !errors.Is(err, collections.ErrRLSMissingPrincipal) {
+					_ = txBypass.Rollback()
+					t.Fatalf("expected ErrRLSMissingPrincipal from Transaction on RLS-enabled table, got %v", err)
+				}
+				_ = txBypass.Rollback()
 			}
 
 			colAfter, err := mgr.OpenCollection("rls_doc")
@@ -597,18 +639,24 @@ func TestSQLDocumentTableRejectsNotNullConstraint(t *testing.T) {
 			if _, err := db2.Exec(`ALTER TABLE legacy_doc ADD COLUMN old_b TEXT`); err != nil {
 				t.Fatalf("ALTER TABLE legacy_doc ADD COLUMN old_b: %v", err)
 			}
-			if _, err := db2.Exec(`ALTER TABLE legacy_doc ADD COLUMN old_c INT NOT NULL`); err != nil {
-				t.Fatalf("ALTER TABLE legacy_doc ADD COLUMN old_c NOT NULL (empty): %v", err)
+			if _, err := db2.Exec(`ALTER TABLE legacy_doc ADD COLUMN old_c INT NOT NULL`); err == nil || !strings.Contains(err.Error(), "document_constraints") {
+				t.Fatalf("expected document_constraints rejection adding NOT NULL to legacy_doc, got %v", err)
+			}
+			if _, err := db2.Exec(`ALTER TABLE legacy_doc ADD COLUMN old_s SERIAL`); err == nil || !strings.Contains(err.Error(), "document_constraints") {
+				t.Fatalf("expected document_constraints rejection adding SERIAL to legacy_doc, got %v", err)
+			}
+			if _, err := db2.Exec(`INSERT INTO legacy_doc (old_a, old_b) VALUES ('hello', 'world')`); err != nil {
+				t.Fatalf("INSERT plain strings into legacy_doc: %v", err)
 			}
 			legacyCol, err := mgr2.OpenCollection("legacy_doc")
 			if err != nil {
 				t.Fatalf("OpenCollection legacy_doc: %v", err)
 			}
-			if got := tdbsql.DeclaredSchemaColumns(legacyCol.Meta()); len(got) != 3 || got[0] != "old_a" || got[1] != "old_b" || got[2] != "old_c" {
-				t.Fatalf("legacy_doc DeclaredSchemaColumns = %v, want [old_a old_b old_c]", got)
+			if got := tdbsql.DeclaredSchemaColumns(legacyCol.Meta()); len(got) != 2 || got[0] != "old_a" || got[1] != "old_b" {
+				t.Fatalf("legacy_doc DeclaredSchemaColumns = %v, want [old_a old_b]", got)
 			}
-			if ldc := legacyCol.Meta().Options.DocumentConstraints; ldc == nil || len(ldc.Columns) != 3 || !ldc.Columns[2].NotNull {
-				t.Fatalf("legacy_doc DocumentConstraints unexpected: %+v", ldc)
+			if ldc := legacyCol.Meta().Options.DocumentConstraints; ldc != nil {
+				t.Fatalf("expected legacy_doc DocumentConstraints to stay nil after nullable ALTER, got %+v", ldc)
 			}
 		})
 	}

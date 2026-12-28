@@ -1168,6 +1168,27 @@ func (pf *columnarPreFilterSpec) consumeCachedActiveLUTs(
 	return ws.luts, ws.fnOrder, true
 }
 
+// cachedLUTsForPart returns PREWHERE's already-built per-predicate dictionary
+// LUTs indexed by original fast-filter predicate index for the same part, or
+// nil when unavailable. Callers must verify len(lut) == dictColumnLen(col)
+// before reusing an entry and copy if retaining across parts.
+func (pf *columnarPreFilterSpec) cachedLUTsForPart(
+	workerID int,
+	batch *collections.ProjectedColumnBatch,
+) [][]uint8 {
+	if pf == nil || workerID < 0 || workerID >= len(pf.workers) {
+		return nil
+	}
+	ws := &pf.workers[workerID]
+	if !ws.valid || ws.impossible || ws.partIdx != batch.PartIdx || ws.gen != batch.Generation || ws.partID != batch.PartID {
+		return nil
+	}
+	if len(ws.luts) != len(pf.fullPreds) {
+		return nil
+	}
+	return ws.luts
+}
+
 // consumeCachedLUTs returns the per-part dictionary LUTs and selectivity order
 // computed during PreFilter for (workerID, batch), avoiding redundant O(dict)
 // string predicate scans in fn on surviving parts.

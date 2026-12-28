@@ -198,6 +198,43 @@ func (c *columnarLazyDictLikeCache) release() {
 	c.orderer.release()
 }
 
+// seedCachedLUTs copies PREWHERE-built per-predicate dictionary LUTs (indexed
+// by original fast-filter predicate index) into c.slots when part identity and
+// dictionary length match, leaving unevaluated predicates lazy.
+func (c *columnarLazyDictLikeCache) seedCachedLUTs(
+	batch *collections.ProjectedColumnBatch,
+	preds []columnarFastPred,
+	cachedLUTs [][]uint8,
+) {
+	if len(cachedLUTs) != len(preds) || (batch.Generation == 0 && batch.PartID == 0) {
+		return
+	}
+	c.ensurePredCapacity(len(preds))
+	for i, lut := range cachedLUTs {
+		if len(lut) == 0 || !isExpensiveDictLikePred(&preds[i]) || preds[i].slotIdx < 0 || preds[i].slotIdx >= len(batch.Columns) {
+			continue
+		}
+		dLen := dictColumnLen(&batch.Columns[preds[i].slotIdx])
+		if len(lut) != dLen {
+			continue
+		}
+		slot := &c.slots[i]
+		if slot.valid && slot.eager && slot.gen == batch.Generation && slot.partID == batch.PartID && slot.partIdx == batch.PartIdx && slot.dictLen == dLen {
+			continue
+		}
+		dst := slot.ensureLUT(dLen, false)
+		copy(dst, lut)
+		slot.partIdx = batch.PartIdx
+		slot.gen = batch.Generation
+		slot.partID = batch.PartID
+		slot.dictLen = dLen
+		slot.valid = true
+		slot.eager = true
+		slot.impossible = false
+		slot.evaluated = dLen
+	}
+}
+
 func (c *columnarLazyDictLikeCache) ensurePredCapacity(n int) {
 	if len(c.slots) < n {
 		next := make([]lazyDictPredSlot, n)

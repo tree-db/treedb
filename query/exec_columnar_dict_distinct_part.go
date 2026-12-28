@@ -2941,6 +2941,9 @@ func (cp *CompiledPlan) execColumnarDictKeyPartitionedCountDistinct(
 				selRows = workerSelRows[workerID][:0]
 			}
 			if useLazyDictLike {
+				if cachedLUTs := preFilter.cachedLUTsForPart(workerID, batch); len(cachedLUTs) > 0 {
+					workerLazyCaches[workerID].seedCachedLUTs(batch, fastFilter, cachedLUTs)
+				}
 				var ok bool
 				matched, ok = workerLazyCaches[workerID].evalFilter(batch, fastFilter, selRows, sem)
 				if !ok {

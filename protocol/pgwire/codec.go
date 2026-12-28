@@ -842,6 +842,11 @@ func (wc *wireConn) readStartupPacket() (startupPacket, error) {
 // The returned payload slice is valid only until the next readMessage call.
 func (wc *wireConn) readMessage() (byte, []byte, error) {
 	wc.shrinkReadBufIfHuge()
+	if wc.w != nil && wc.w.Buffered() > 0 && wc.r.Buffered() < 5 {
+		if err := wc.flush(); err != nil {
+			return 0, nil, err
+		}
+	}
 	if _, err := io.ReadFull(wc.r, wc.hdr[:5]); err != nil {
 		return 0, nil, err
 	}
@@ -856,6 +861,11 @@ func (wc *wireConn) readMessage() (byte, []byte, error) {
 	payloadLen := length - 4
 	if payloadLen == 0 {
 		return msgType, nil, nil
+	}
+	if wc.w != nil && wc.w.Buffered() > 0 && wc.r.Buffered() < payloadLen {
+		if err := wc.flush(); err != nil {
+			return 0, nil, err
+		}
 	}
 	buf := wc.ensureReadBuf(payloadLen)
 	if _, err := io.ReadFull(wc.r, buf); err != nil {

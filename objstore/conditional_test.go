@@ -2709,3 +2709,90 @@ func TestStageIncrementalSnapshot_MetaArchiveRetryAcceptsHTTP200(t *testing.T) {
 		t.Fatalf("MetaSHA256 mismatch: %s != %s", m1.MetaSHA256, m2.MetaSHA256)
 	}
 }
+
+func TestStageIncrementalSnapshot_HTTPSegmentVerifyAcceptsHTTP200NoETag(t *testing.T) {
+	// Item 2 / #5074287536: HTTPBackend staging verification for segments must
+	// accept HTTP 200 (ignoring Range) and missing HEAD ETag via bounded
+	// streaming GET, binding the GET response ETag directly.
+	segData := bytes.Repeat([]byte("H"), (1<<20)+256)
+	segSHA := testSHA256(segData)
+	localDir := t.TempDir()
+	segDir := filepath.Join(localDir, "leaf_vlog")
+	if err := os.MkdirAll(segDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	idxData := []byte("idx-http-seg-200")
+	if err := os.WriteFile(filepath.Join(localDir, "index.db"), idxData, 0o644); err != nil {
+		t.Fatalf("WriteFile index: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(segDir, "value-l255-000001.log"), segData, 0o644); err != nil {
+		t.Fatalf("WriteFile seg: %v", err)
+	}
+
+	var (
+		mu      sync.Mutex
+		objects = map[string][]byte{
+			"pfx/objects/" + segSHA[:2] + "/" + segSHA + "/value-l255-000001.log": segData,
+		}
+		getETag = `"` + segSHA + `"`
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		key := strings.TrimPrefix(r.URL.Path, "/")
+		mu.Lock()
+		defer mu.Unlock()
+		switch r.Method {
+		case http.MethodHead:
+			b, ok := objects[key]
+			if !ok {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			// Omit ETag on HEAD intentionally.
+			w.Header().Set("Content-Length", fmt.Sprintf("%d", len(b)))
+			w.WriteHeader(http.StatusOK)
+		case http.MethodPut:
+			b, err := io.ReadAll(r.Body)
+			if err != nil {
+				w.WriteHeader(http.StatusInternalServerError)
+				return
+			}
+			objects[key] = b
+			w.Header().Set("ETag", `"`+testSHA256(b)+`"`)
+			w.WriteHeader(http.StatusOK)
+		case http.MethodGet:
+			// Always return HTTP 200 ignoring Range.
+			b, ok := objects[key]
+			if !ok {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			w.Header().Set("Content-Length", fmt.Sprintf("%d", len(b)))
+			w.Header().Set("ETag", getETag)
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(b)
+		default:
+			w.WriteHeader(http.StatusMethodNotAllowed)
+		}
+	}))
+	defer srv.Close()
+
+	hb := objstore.NewHTTPBackend(srv.URL, srv.Client(), nil)
+	inv := &objstore.SnapshotInventory{
+		SchemaVersion: objstore.SnapshotManifestSchemaVersion,
+		Files: []objstore.SnapshotFile{
+			{Path: "index.db", Bytes: int64(len(idxData)), SHA256: testSHA256(idxData)},
+			{Path: "leaf_vlog/value-l255-000001.log", Bytes: int64(len(segData)), SHA256: segSHA},
+		},
+	}
+	manifest, err := objstore.StageIncrementalSnapshot(context.Background(), nil, localDir, hb, "pfx", nil, objstore.PublishOptions{
+		SnapshotID:  "snap-http-seg-200",
+		Inventory:   inv,
+		Concurrency: 1,
+	})
+	if err != nil {
+		t.Fatalf("StageIncrementalSnapshot: %v", err)
+	}
+	if len(manifest.RemoteSegments) != 1 || manifest.RemoteSegments[0].ETag != getETag {
+		t.Fatalf("RemoteSegments=%+v, want ETag=%q from GET", manifest.RemoteSegments, getETag)
+	}
+}

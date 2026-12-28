@@ -106,6 +106,46 @@ func TestStageIncrementalSnapshot_SameLengthMutationMatchesKey(t *testing.T) {
 	}
 }
 
+func TestStageIncrementalSnapshot_AppendBetweenHashAndSpoolSucceedsUnstable(t *testing.T) {
+	// Item 1 / #5074287511: if bytes are appended between hashLocalFileOnly and
+	// spoolImmutableCopy while the hashed prefix is unchanged, staging uploads
+	// the exact hashed prefix and marks the ref unstable (cannot be reused as a
+	// whole-file match later).
+	orig := bytes.Repeat([]byte("A"), 4096)
+	appended := append(append([]byte(nil), orig...), []byte("APPENDED-TAIL")...)
+	localDir := makeStageTestDir(t, map[string][]byte{"value-l255-000001.log": orig})
+	segPath := filepath.Join(localDir, "leaf_vlog", "value-l255-000001.log")
+
+	b := &mutateOnStatStreamBackend{
+		MemoryBackend: NewMemoryBackend(),
+		mutateFn: func() {
+			_ = os.WriteFile(segPath, appended, 0o644)
+		},
+	}
+
+	manifest, err := StageIncrementalSnapshot(context.Background(), nil, localDir, b, "pfx", nil, PublishOptions{
+		SnapshotID:  "snap-append-prefix",
+		Concurrency: 1,
+	})
+	if err != nil {
+		t.Fatalf("StageIncrementalSnapshot: %v", err)
+	}
+	if len(manifest.RemoteSegments) != 1 {
+		t.Fatalf("RemoteSegments len=%d, want 1", len(manifest.RemoteSegments))
+	}
+	ref := manifest.RemoteSegments[0]
+	if ref.Bytes != int64(len(orig)) || ref.SHA256 != sha256HexBytes(orig) {
+		t.Fatalf("ref mismatch: %+v", ref)
+	}
+	if ref.ModTimeUnixNano != 0 || ref.localInfo != nil {
+		t.Fatalf("appended file ref must be marked unstable: modTime=%d localInfo=%v", ref.ModTimeUnixNano, ref.localInfo)
+	}
+	uploaded, err := b.Get(context.Background(), joinPrefixKey("pfx", ref.ObjectKey))
+	if err != nil || !bytes.Equal(uploaded, orig) {
+		t.Fatalf("uploaded = (len=%d, err=%v), want exact orig prefix len=%d", len(uploaded), err, len(orig))
+	}
+}
+
 func TestStageIncrementalSnapshot_MutationAfterSpoolStillUploadsOriginal(t *testing.T) {
 	// Item 1 (#1860): once spoolImmutableCopy has captured the immutable temp
 	// file, mutating the source file in-place during PutReaderIfAbsent cannot
@@ -423,6 +463,11 @@ func (b *growDuringVerifyPlainBackend) Put(ctx context.Context, key string, data
 }
 
 func (b *growDuringVerifyPlainBackend) Get(ctx context.Context, key string) ([]byte, error) {
+	if key == b.targetKey {
+		b.once.Do(func() {
+			_ = b.inner.Put(ctx, key, b.growTo, "application/octet-stream")
+		})
+	}
 	return b.inner.Get(ctx, key)
 }
 
@@ -627,8 +672,8 @@ func TestVerifyExistingObjectSHA256_EdgeCases(t *testing.T) {
 		}
 	})
 
-	// (d) Non-VerifiedRangeBackend fallback: single-chunk returns empty ETag;
-	// multi-chunk fails closed because version continuity cannot be guaranteed.
+	// (d) Non-VerifiedRangeBackend fallback verifies with a single full-object
+	// read at any size (both <= 1 MiB and > 1 MiB) and returns empty ETag for plain Get.
 	t.Run("plain_fallback_returns_empty_etag", func(t *testing.T) {
 		single := bytes.Repeat([]byte("F"), 64<<10)
 		singleSHA := sha256HexBytes(single)
@@ -649,8 +694,12 @@ func TestVerifyExistingObjectSHA256_EdgeCases(t *testing.T) {
 		if err := p.Put(ctx, "k-multi", multi, "application/octet-stream"); err != nil {
 			t.Fatalf("Put multi: %v", err)
 		}
-		if _, err := verifyExistingObjectSHA256(ctx, p, "k-multi", int64(len(multi)), multiSHA, ObjectMeta{}, false); !errors.Is(err, ErrPreconditionFailed) {
-			t.Fatalf("multi-chunk plain fallback err=%v, want ErrPreconditionFailed", err)
+		gotMultiETag, err := verifyExistingObjectSHA256(ctx, p, "k-multi", int64(len(multi)), multiSHA, ObjectMeta{}, false)
+		if err != nil {
+			t.Fatalf("verifyExistingObjectSHA256(multi plain): %v", err)
+		}
+		if gotMultiETag != "" {
+			t.Fatalf("multi-chunk plain fallback returned ETag %q, want empty", gotMultiETag)
 		}
 	})
 

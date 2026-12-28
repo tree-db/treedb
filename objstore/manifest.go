@@ -174,42 +174,21 @@ func unwrapPrimaryForVerify(b Backend) (Backend, bool, error) {
 	return nil, false, errors.New("objstore: failover wrapper nesting limit exceeded")
 }
 
-// verifyExistingMetaArchiveSHA256 verifies an existing snapshots/<id>/meta.tar.zst
-// object without requiring HTTP 206 Range support: on *HTTPBackend it uses a
-// bounded streaming GET (accepting HTTP 200), while all other backends reuse
-// verifyExistingObjectSHA256. Concrete *FailoverBackend wrappers are unwrapped
-// so verification never reads from a fallback mirror.
-func verifyExistingMetaArchiveSHA256(ctx context.Context, b Backend, fullKey string, expectedSize int64, expectedSHA string, meta ObjectMeta, hasMeta bool) (string, error) {
-	if ctx != nil {
-		if err := ctx.Err(); err != nil {
-			return "", err
-		}
-	}
-	primary, didUnwrap, err := unwrapPrimaryForVerify(b)
-	if err != nil {
-		return "", err
-	}
-	if didUnwrap {
-		hasMeta = false
-		meta = ObjectMeta{}
-		b = primary
-	}
-	if hb, ok := b.(*HTTPBackend); ok {
-		return hb.verifyObjectSHA256BoundedGet(ctx, fullKey, expectedSize, expectedSHA)
-	}
-	return verifyExistingObjectSHA256(ctx, b, fullKey, expectedSize, expectedSHA, meta, hasMeta)
-}
-
 // verifyExistingObjectSHA256 verifies that the existing object at fullKey has
 // exact byte length expectedSize and SHA-256 digest expectedSHA, using Stat
 // first to reject known size mismatches before downloading bytes (treating
 // negative sizes as unknown, such as HTTP HEAD responses without
-// Content-Length). For expectedSize > 0, it uses bounded 1 MiB
-// VerifiedRangeBackend.GetRangeVerified chunks whenever supported (even when
-// Stat returned no ETag), binding the returned ETag strictly to the verified
-// reads. For plain backends without VerifiedRangeBackend, it reads bounded
-// GetRange chunks, re-Stats to require exact total size, and returns an empty
-// ETag rather than adopting an unbound Stat ETag.
+// Content-Length). Concrete *FailoverBackend wrappers are unwrapped so
+// verification never reads from a fallback mirror.
+//
+//   - On *HTTPBackend, uses a single bounded streaming GET (accepting HTTP 200
+//     without requiring HTTP 206 Range support) and binds the GET response ETag.
+//   - On other VerifiedRangeBackend implementations for expectedSize > 0, uses
+//     bounded 1 MiB GetRangeVerified chunks (requiring a consistent non-empty
+//     ETag across every chunk for multi-chunk reads).
+//   - On plain backends without VerifiedRangeBackend (or for expectedSize == 0),
+//     performs a single complete read via GetWithETag (falling back to Get on
+//     errors.ErrUnsupported or when absent) and returns only the read's ETag.
 func verifyExistingObjectSHA256(ctx context.Context, b Backend, fullKey string, expectedSize int64, expectedSHA string, meta ObjectMeta, hasMeta bool) (string, error) {
 	if ctx != nil {
 		if err := ctx.Err(); err != nil {
@@ -226,20 +205,28 @@ func verifyExistingObjectSHA256(ctx context.Context, b Backend, fullKey string, 
 		meta = ObjectMeta{}
 		b = primary
 	}
+	if hasMeta && meta.Size >= 0 && meta.Size != expectedSize {
+		return "", fmt.Errorf("objstore: immutable object %q size mismatch (got %d, want %d): %w", fullKey, meta.Size, expectedSize, ErrPreconditionFailed)
+	}
+	if hb, ok := b.(*HTTPBackend); ok {
+		return hb.verifyObjectSHA256BoundedGet(ctx, fullKey, expectedSize, expectedSHA)
+	}
 	if !hasMeta {
 		meta, err = b.Stat(ctx, fullKey)
 		if err != nil {
 			return "", err
 		}
+		if meta.Size >= 0 && meta.Size != expectedSize {
+			return "", fmt.Errorf("objstore: immutable object %q size mismatch (got %d, want %d): %w", fullKey, meta.Size, expectedSize, ErrPreconditionFailed)
+		}
 	}
-	if meta.Size >= 0 && meta.Size != expectedSize {
-		return "", fmt.Errorf("objstore: immutable object %q size mismatch (got %d, want %d): %w", fullKey, meta.Size, expectedSize, ErrPreconditionFailed)
-	}
-	if expectedSize == 0 {
+
+	vr, hasVR := b.(VerifiedRangeBackend)
+	if expectedSize == 0 || !hasVR {
 		if gwe, ok := b.(GetWithETagBackend); ok {
 			existing, readETag, gweErr := gwe.GetWithETag(ctx, fullKey)
 			if gweErr == nil {
-				if len(existing) != 0 || !strings.EqualFold(sha256HexBytes(existing), expectedSHA) {
+				if int64(len(existing)) != expectedSize || !strings.EqualFold(sha256HexBytes(existing), expectedSHA) {
 					return "", fmt.Errorf("objstore: immutable object %q already exists with different content: %w", fullKey, ErrPreconditionFailed)
 				}
 				return readETag, nil
@@ -252,17 +239,13 @@ func verifyExistingObjectSHA256(ctx context.Context, b Backend, fullKey string, 
 		if getErr != nil {
 			return "", getErr
 		}
-		if len(existing) != 0 || !strings.EqualFold(sha256HexBytes(existing), expectedSHA) {
+		if int64(len(existing)) != expectedSize || !strings.EqualFold(sha256HexBytes(existing), expectedSHA) {
 			return "", fmt.Errorf("objstore: immutable object %q already exists with different content: %w", fullKey, ErrPreconditionFailed)
 		}
 		return "", nil
 	}
 
-	vr, hasVR := b.(VerifiedRangeBackend)
 	multiChunk := expectedSize > verifyObjectChunkBytes
-	if !hasVR && multiChunk {
-		return "", fmt.Errorf("objstore: immutable object %q cannot be safely verified across multiple unversioned range reads: %w", fullKey, ErrPreconditionFailed)
-	}
 	verifiedETag := meta.ETag
 	anyChunkMissingETag := false
 	h := sha256.New()
@@ -276,59 +259,31 @@ func verifyExistingObjectSHA256(ctx context.Context, b Backend, fullKey string, 
 		if rem := expectedSize - off; rem < chunkLen {
 			chunkLen = rem
 		}
-		var (
-			chunk []byte
-			err   error
-		)
-		if hasVR {
-			resp, vrErr := vr.GetRangeVerified(ctx, fullKey, off, chunkLen, expectedSize, verifiedETag)
-			if vrErr != nil {
-				if errors.Is(vrErr, ErrRemoteSnapshotStale) {
-					return "", fmt.Errorf("objstore: immutable object %q changed during verification: %w", fullKey, ErrPreconditionFailed)
-				}
-				return "", vrErr
+		resp, vrErr := vr.GetRangeVerified(ctx, fullKey, off, chunkLen, expectedSize, verifiedETag)
+		if vrErr != nil {
+			if errors.Is(vrErr, ErrRemoteSnapshotStale) {
+				return "", fmt.Errorf("objstore: immutable object %q changed during verification: %w", fullKey, ErrPreconditionFailed)
 			}
-			if resp.TotalSize != expectedSize {
-				return "", fmt.Errorf("objstore: immutable object %q changed during verification (size %d != %d): %w", fullKey, resp.TotalSize, expectedSize, ErrPreconditionFailed)
-			}
-			if resp.ETag == "" {
-				if multiChunk {
-					return "", fmt.Errorf("objstore: immutable object %q missing ETag during multi-chunk verification: %w", fullKey, ErrPreconditionFailed)
-				}
-				anyChunkMissingETag = true
-			} else if verifiedETag == "" {
-				verifiedETag = resp.ETag
-			} else if !etagsMatch(resp.ETag, verifiedETag) {
-				return "", fmt.Errorf("objstore: immutable object %q changed during verification (etag mismatch): %w", fullKey, ErrPreconditionFailed)
-			}
-			chunk = resp.Data
-		} else {
-			chunk, err = b.GetRange(ctx, fullKey, off, chunkLen)
-			if err != nil {
-				return "", err
-			}
+			return "", vrErr
 		}
-		if int64(len(chunk)) != chunkLen {
-			return "", fmt.Errorf("objstore: immutable object %q short range read at offset %d (got %d, want %d): %w", fullKey, off, len(chunk), chunkLen, ErrPreconditionFailed)
+		if resp.TotalSize != expectedSize {
+			return "", fmt.Errorf("objstore: immutable object %q changed during verification (size %d != %d): %w", fullKey, resp.TotalSize, expectedSize, ErrPreconditionFailed)
 		}
-		_, _ = h.Write(chunk)
+		if resp.ETag == "" {
+			if multiChunk {
+				return "", fmt.Errorf("objstore: immutable object %q missing ETag during multi-chunk verification: %w", fullKey, ErrPreconditionFailed)
+			}
+			anyChunkMissingETag = true
+		} else if verifiedETag == "" {
+			verifiedETag = resp.ETag
+		} else if !etagsMatch(resp.ETag, verifiedETag) {
+			return "", fmt.Errorf("objstore: immutable object %q changed during verification (etag mismatch): %w", fullKey, ErrPreconditionFailed)
+		}
+		if int64(len(resp.Data)) != chunkLen {
+			return "", fmt.Errorf("objstore: immutable object %q short range read at offset %d (got %d, want %d): %w", fullKey, off, len(resp.Data), chunkLen, ErrPreconditionFailed)
+		}
+		_, _ = h.Write(resp.Data)
 		off += chunkLen
-	}
-	if !hasVR {
-		postMeta, err := b.Stat(ctx, fullKey)
-		if err != nil {
-			return "", err
-		}
-		if postMeta.Size < 0 {
-			return "", fmt.Errorf("objstore: immutable object %q size could not be verified: %w", fullKey, ErrPreconditionFailed)
-		}
-		if postMeta.Size != expectedSize || (meta.ETag != "" && postMeta.ETag != "" && !etagsMatch(postMeta.ETag, meta.ETag)) {
-			return "", fmt.Errorf("objstore: immutable object %q changed during verification (size %d != %d): %w", fullKey, postMeta.Size, expectedSize, ErrPreconditionFailed)
-		}
-		if !strings.EqualFold(hex.EncodeToString(h.Sum(nil)), expectedSHA) {
-			return "", fmt.Errorf("objstore: immutable object %q already exists with different content: %w", fullKey, ErrPreconditionFailed)
-		}
-		return "", nil
 	}
 	if !strings.EqualFold(hex.EncodeToString(h.Sum(nil)), expectedSHA) {
 		return "", fmt.Errorf("objstore: immutable object %q already exists with different content: %w", fullKey, ErrPreconditionFailed)
@@ -417,12 +372,14 @@ func copyAndHashToTemp(ctx context.Context, r io.Reader) (tmp *os.File, cleanup 
 	return tmp, clean, n, hex.EncodeToString(h.Sum(nil)), nil
 }
 
-// spoolImmutableCopy copies absPath once into an immutable temporary file
-// while recomputing its SHA-256 digest (checking ctx cancellation between
-// chunks). It verifies the spooled bytes match expectedSize and expectedSHA so
-// concurrent in-place mutations between the dedup hash pass and upload can
-// never commit mismatched bytes under the content-addressed key. Callers must
-// invoke cleanup to close and remove the temp file.
+// spoolImmutableCopy copies up to expectedSize bytes from absPath into an
+// immutable temporary file while recomputing its SHA-256 digest (checking ctx
+// cancellation between chunks). It verifies the spooled prefix matches
+// expectedSize and expectedSHA so concurrent in-place mutations between the
+// dedup hash pass and upload can never commit mismatched bytes under the
+// content-addressed key; if absPath grew past expectedSize (append), staging
+// still succeeds with stableRef=false so the ref cannot be reused as a
+// whole-file match. Callers must invoke cleanup to close and remove the temp file.
 func spoolImmutableCopy(ctx context.Context, absPath string, expectedSize int64, expectedSHA string, initialInfo fs.FileInfo) (f *os.File, cleanup func(), info fs.FileInfo, stableRef bool, err error) {
 	if ctx != nil {
 		if err := ctx.Err(); err != nil {
@@ -430,51 +387,39 @@ func spoolImmutableCopy(ctx context.Context, absPath string, expectedSize int64,
 		}
 	}
 	info = initialInfo
-	for readAttempt := 0; readAttempt < 2; readAttempt++ {
-		if readAttempt > 0 {
-			info, err = os.Stat(absPath)
-			if err != nil {
-				return nil, nil, nil, false, err
-			}
-		}
-		opened, openErr := os.Open(absPath)
-		if openErr != nil {
-			return nil, nil, nil, false, openErr
-		}
-		openInfo, openStatErr := opened.Stat()
-		tmp, clean, n, gotSHA, copyErr := copyAndHashToTemp(ctx, opened)
-		fdPostInfo, fdStatErr := opened.Stat()
-		_ = opened.Close()
-		if copyErr != nil {
-			return nil, nil, nil, false, copyErr
-		}
-		postInfo, statPostErr := os.Stat(absPath)
-		isStable := openStatErr == nil &&
-			statPostErr == nil &&
-			fdStatErr == nil &&
-			n == info.Size() &&
-			openInfo.Size() == info.Size() &&
-			fdPostInfo.Size() == info.Size() &&
-			postInfo.Size() == info.Size() &&
-			postInfo.ModTime().Equal(info.ModTime()) &&
-			fdPostInfo.ModTime().Equal(info.ModTime()) &&
-			os.SameFile(info, openInfo) &&
-			os.SameFile(info, postInfo) &&
-			os.SameFile(info, fdPostInfo)
-		if n != expectedSize || !strings.EqualFold(gotSHA, expectedSHA) {
-			clean()
-			return nil, nil, nil, false, fmt.Errorf("objstore: local file %q changed before upload (size %d->%d, sha256 mismatch): %w", absPath, expectedSize, n, ErrPreconditionFailed)
-		}
-		if isStable || readAttempt == 1 {
-			if _, seekErr := tmp.Seek(0, io.SeekStart); seekErr != nil {
-				clean()
-				return nil, nil, nil, false, seekErr
-			}
-			return tmp, clean, info, isStable, nil
-		}
-		clean()
+	opened, openErr := os.Open(absPath)
+	if openErr != nil {
+		return nil, nil, nil, false, openErr
 	}
-	return nil, nil, nil, false, errors.New("objstore: unreachable streaming spool retry")
+	openInfo, openStatErr := opened.Stat()
+	tmp, clean, n, gotSHA, copyErr := copyAndHashToTemp(ctx, io.LimitReader(opened, expectedSize))
+	fdPostInfo, fdStatErr := opened.Stat()
+	_ = opened.Close()
+	if copyErr != nil {
+		return nil, nil, nil, false, copyErr
+	}
+	if n != expectedSize || !strings.EqualFold(gotSHA, expectedSHA) {
+		clean()
+		return nil, nil, nil, false, fmt.Errorf("objstore: local file %q changed before upload (size %d->%d, sha256 mismatch): %w", absPath, expectedSize, n, ErrPreconditionFailed)
+	}
+	postInfo, statPostErr := os.Stat(absPath)
+	isStable := openStatErr == nil &&
+		statPostErr == nil &&
+		fdStatErr == nil &&
+		n == info.Size() &&
+		openInfo.Size() == info.Size() &&
+		fdPostInfo.Size() == info.Size() &&
+		postInfo.Size() == info.Size() &&
+		postInfo.ModTime().Equal(info.ModTime()) &&
+		fdPostInfo.ModTime().Equal(info.ModTime()) &&
+		os.SameFile(info, openInfo) &&
+		os.SameFile(info, postInfo) &&
+		os.SameFile(info, fdPostInfo)
+	if _, seekErr := tmp.Seek(0, io.SeekStart); seekErr != nil {
+		clean()
+		return nil, nil, nil, false, seekErr
+	}
+	return tmp, clean, info, isStable, nil
 }
 
 // SnapshotManifest is the atomic manifest published for a quiesced TreeDB
@@ -1668,14 +1613,14 @@ func StageIncrementalSnapshot(ctx context.Context, d *treedb.DB, localDir string
 			if !errors.Is(putErr, ErrPreconditionFailed) || errors.Is(putErr, ErrConditionalRequestConflict) {
 				return nil, fmt.Errorf("objstore: upload metadata archive %q: %w", metaFullKey, putErr)
 			}
-			if _, verifyErr := verifyExistingMetaArchiveSHA256(ctx, authBackend, metaFullKey, int64(len(metaBytes)), metaSHA, ObjectMeta{}, false); verifyErr != nil {
+			if _, verifyErr := verifyExistingObjectSHA256(ctx, authBackend, metaFullKey, int64(len(metaBytes)), metaSHA, ObjectMeta{}, false); verifyErr != nil {
 				return nil, fmt.Errorf("objstore: verify existing metadata archive %q after conflict: %w", metaFullKey, verifyErr)
 			}
 		}
 	} else {
 		meta, statErr := authBackend.Stat(ctx, metaFullKey)
 		if statErr == nil {
-			if _, verifyErr := verifyExistingMetaArchiveSHA256(ctx, authBackend, metaFullKey, int64(len(metaBytes)), metaSHA, meta, true); verifyErr != nil {
+			if _, verifyErr := verifyExistingObjectSHA256(ctx, authBackend, metaFullKey, int64(len(metaBytes)), metaSHA, meta, true); verifyErr != nil {
 				return nil, fmt.Errorf("objstore: verify existing metadata archive %q: %w", metaFullKey, verifyErr)
 			}
 		} else if !errors.Is(statErr, ErrNotFound) {

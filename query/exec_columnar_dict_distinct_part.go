@@ -2516,7 +2516,11 @@ func (cp *CompiledPlan) execColumnarDictKeyPartitionedCountDistinct(
 				filteredZone = append(filteredZone, zp)
 			}
 		}
-		zonePreds = filteredZone
+		if len(filteredZone) != len(zonePreds) {
+			zonePreds = filteredZone
+			fastFilter = append([]columnarFastPred(nil), fastFilter...)
+			bindColumnarFastPredsToZone(fastFilter, cp.columnarFields, zonePreds)
+		}
 	}
 	var filterOnlyCols []bool
 	if hasFastFilter && len(zonePreds) > 0 {

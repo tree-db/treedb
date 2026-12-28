@@ -180,3 +180,105 @@ func TestQ22AndQ20_LazyLikeAndDictCodesU32(t *testing.T) {
 		t.Fatalf("readColumnStringBytes str U32 got=(%q,%v) want=(bar,true)", b, ok)
 	}
 }
+
+// Regression test: dropping ColumnZoneOpLike in execColumnarDictKeyPartitionedCountDistinct
+// must rebind fastFilter zonePredIdx so subsequent numeric conjuncts do not read shifted
+// AlwaysTrueZoneMask bits from a later predicate.
+func TestDictDistinct_RebindsZonePredIdxAfterDroppingLike(t *testing.T) {
+	ctx := context.Background()
+	d, cleanup, err := treedb.OpenBackendWithCachedLeafLog(treedb.Options{Dir: t.TempDir()})
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	defer func() {
+		_ = d.Close()
+		cleanup()
+	}()
+	mgr := collections.NewCollectionManager(d)
+	var colOpts collections.CollectionOptions
+	if err := json.Unmarshal([]byte(`{
+		"document_format": "json",
+		"primary_layout": "column_shredded",
+		"column_store": {
+			"enabled": true,
+			"retained_payload": "non-column",
+			"profile_support": "benchmark-relaxed",
+			"columns": [
+				{"name": "SearchPhrase", "path": "SearchPhrase", "value_type": "string", "dictionary": true, "nullable": false, "owner": "typed_column_part"},
+				{"name": "Title", "path": "Title", "value_type": "string", "dictionary": true, "nullable": false, "owner": "typed_column_part"},
+				{"name": "UserID", "path": "UserID", "value_type": "int64", "nullable": false, "owner": "typed_column_part"},
+				{"name": "A", "path": "A", "value_type": "int64", "nullable": false, "owner": "typed_column_part"},
+				{"name": "B", "path": "B", "value_type": "int64", "nullable": false, "owner": "typed_column_part"}
+			]
+		}
+	}`), &colOpts); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if _, err := mgr.CreateCollection(&collections.CollectionMeta{Name: "rebind_zone", Options: colOpts}); err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	col, err := mgr.OpenCollection("rebind_zone")
+	if err != nil {
+		t.Fatalf("open col: %v", err)
+	}
+
+	// Title LIKE '%x%' precedes two numeric conjuncts (A > 0, B > 0).
+	// Every row satisfies B > 0 (always-true for the granule), while half fail A > 0.
+	var ids, docs [][]byte
+	want := make(map[string]map[int64]struct{})
+	for i := 0; i < 64; i++ {
+		title := "hit-x-page"
+		if i%5 == 0 {
+			title = "other"
+		}
+		a := int64(-1)
+		if i%2 == 0 {
+			a = 10
+		}
+		b := int64(100)
+		phrase := fmt.Sprintf("p%d", i%3)
+		uid := int64(i % 7)
+		ids = append(ids, []byte(fmt.Sprintf("r-%03d", i)))
+		docs = append(docs, []byte(fmt.Sprintf(`{"SearchPhrase":%q,"Title":%q,"UserID":%d,"A":%d,"B":%d}`, phrase, title, uid, a, b)))
+		if strings.Contains(title, "x") && a > 0 && b > 0 {
+			if want[phrase] == nil {
+				want[phrase] = make(map[int64]struct{})
+			}
+			want[phrase][uid] = struct{}{}
+		}
+	}
+	if _, err := col.InsertBatch(ids, docs); err != nil {
+		t.Fatalf("InsertBatch: %v", err)
+	}
+
+	plan := QueryPlan{
+		Filter: And(
+			Like(Field("Title"), "%x%"),
+			And(
+				Gt(Field("A"), Lit(Int64Value(0))),
+				Gt(Field("B"), Lit(Int64Value(0))),
+			),
+		),
+		GroupBy: &GroupBySpec{
+			Keys: []NamedExpr{{Name: "SearchPhrase", Expr: Field("SearchPhrase")}},
+			Aggs: []AggSpec{{Name: "u", Op: AggCountDistinct, Expr: Field("UserID")}},
+		},
+	}
+	cp, err := Compile(col, mgr, plan, QueryOptions{NullSemantics: NullSemanticsSQL, Workers: 2})
+	if err != nil {
+		t.Fatalf("compile: %v", err)
+	}
+	res, err := cp.Execute(ctx)
+	if err != nil {
+		t.Fatalf("execute: %v", err)
+	}
+	if len(res.Rows) != len(want) {
+		t.Fatalf("rows=%d want=%d got=%+v", len(res.Rows), len(want), res.Rows)
+	}
+	for _, row := range res.Rows {
+		k := string(row.Values[0].Bytes)
+		if gotU := row.Values[1].I64; gotU != int64(len(want[k])) {
+			t.Fatalf("key=%q distinct=%d want=%d", k, gotU, len(want[k]))
+		}
+	}
+}

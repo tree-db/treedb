@@ -60,28 +60,28 @@ func projectedColumnKindForValueType(vt ColumnStoreValueType) ProjectedColumnKin
 // without materializing a redundant Dict []string slice. Valid is nil when
 // every row in the batch is present and non-null.
 type ProjectedColumnSlice struct {
-	Name          string
-	Kind          ProjectedColumnKind
-	Int64s        []int64
-	Float64s      []float64
-	Bools         []bool
-	Strings       []string
-	Bytes         [][]byte
-	Dict          []string
-	DictBytes     [][]byte
-	DictArena     []byte   // contiguous backing bytes for DictBytes when non-nil
-	DictOffsets   []uint32 // len(DictBytes)+1 byte offsets into DictArena: DictBytes[i] == DictArena[DictOffsets[i]:DictOffsets[i+1]]
-	DictCodes     []int64
-	DictCodesU32  []uint32 // populated instead of DictCodes when AcceptDictCodesU32 is enabled and all codes fit in uint32; callers must never mutate
-	DictAllASCII  bool     // true when every byte in the dictionary values is 7-bit ASCII (< 0x80)
-	DictNoNewline int8     // 0=unknown, 1=no '\n' in dictionary arena, 2=contains '\n'
-	DictValidUTF8 bool     // true when every dictionary entry is known to be valid UTF-8 (always true when DictAllASCII is true; lazily validated for non-ASCII dictionaries when PopulateDictRuneLens is true)
-	DictImmutable bool     // true ONLY when DictArena and DictOffsets point directly into an immutable columnBlockCachedDict (never worker-reused scratch buffers), guaranteeing callers may retain read-only references to (DictArena, DictOffsets) across batches for the lifetime of the scan without copying string bytes
-	DictSorted    bool     // true when dictionary entries [0..N-1] are verified lexicographically non-decreasing (bytes.Compare(dict[i-1], dict[i]) <= 0 for all i)
-	DictRuneLens  []uint32 // read-only per-code UTF-8 rune lengths when PopulateDictRuneLens && DictValidUTF8 && !DictAllASCII
-	DictHashes    []uint64 // read-only per-code XXH3-64 hashes (empty string = xxh3.Hash(nil) = 0x2d06800538d394c2) when PopulateDictHashes is true
-	Valid         []bool
-	Missing       []bool // nil when no row in the batch is missing
+	Name               string
+	Kind               ProjectedColumnKind
+	Int64s             []int64
+	Float64s           []float64
+	Bools              []bool
+	Strings            []string
+	Bytes              [][]byte
+	Dict               []string
+	DictBytes          [][]byte
+	DictArena          []byte   // contiguous backing bytes for DictBytes when non-nil
+	DictOffsets        []uint32 // len(DictBytes)+1 byte offsets into DictArena: DictBytes[i] == DictArena[DictOffsets[i]:DictOffsets[i+1]]
+	DictCodes          []int64
+	DictCodesU32       []uint32      // populated instead of DictCodes when AcceptDictCodesU32 is enabled and all codes fit in uint32; callers must never mutate
+	DictAllASCII       bool          // true when every byte in the dictionary values is 7-bit ASCII (< 0x80)
+	DictNoNewlineCache *atomic.Int32 // optional lazy tri-state cache on cached dictionary arena: 0=unknown, 1=no '\n', 2=contains '\n'
+	DictValidUTF8      bool          // true when every dictionary entry is known to be valid UTF-8 (always true when DictAllASCII is true; lazily validated for non-ASCII dictionaries when PopulateDictRuneLens is true)
+	DictImmutable      bool          // true ONLY when DictArena and DictOffsets point directly into an immutable columnBlockCachedDict (never worker-reused scratch buffers), guaranteeing callers may retain read-only references to (DictArena, DictOffsets) across batches for the lifetime of the scan without copying string bytes
+	DictSorted         bool          // true when dictionary entries [0..N-1] are verified lexicographically non-decreasing (bytes.Compare(dict[i-1], dict[i]) <= 0 for all i)
+	DictRuneLens       []uint32      // read-only per-code UTF-8 rune lengths when PopulateDictRuneLens && DictValidUTF8 && !DictAllASCII
+	DictHashes         []uint64      // read-only per-code XXH3-64 hashes (empty string = xxh3.Hash(nil) = 0x2d06800538d394c2) when PopulateDictHashes is true
+	Valid              []bool
+	Missing            []bool // nil when no row in the batch is missing
 }
 
 // ProjectedColumnBatch is a batch of projected columnar slices for one physical
@@ -177,8 +177,7 @@ type ColumnarBatchScanOptions struct {
 	// DictRuneLens nil because byte length equals rune length in O(1). When the
 	// column block cache is active, DictRuneLens is built once per cached
 	// dictionary block and reused lock-free across subsequent queries.
-	PopulateDictRuneLens  bool
-	PopulateDictNoNewline bool
+	PopulateDictRuneLens bool
 	// PopulateDictHashes lazily computes and attaches per-code XXH3-64 hashes
 	// (ProjectedColumnSlice.DictHashes) for dictionary-encoded string columns
 	// using github.com/zeebo/xxh3.Hash (empty string hashes to xxh3.Hash(nil) =
@@ -1240,7 +1239,6 @@ func (c *Collection) ScanProjectedColumnsParallel(
 			opts.SkipStringDictMaterialization,
 			opts.SkipDictBytesMaterialization,
 			opts.PopulateDictRuneLens,
-			opts.PopulateDictNoNewline,
 			opts.PopulateDictHashes,
 			opts.AcceptDictCodesU32,
 		)
@@ -2908,7 +2906,6 @@ func resetPooledBatchScratch(s *typedColumnProjectedBatchScratch) {
 	s.skipStringDict = false
 	s.skipDictBytes = false
 	s.populateDictRuneLens = false
-	s.populateDictNoNewline = false
 	s.populateDictHashes = false
 	s.acceptDictCodesU32 = false
 	s.batchHasBorrowedSlices = false
@@ -2926,7 +2923,6 @@ func acquireProjectedWorkerState(
 	skipStringDict bool,
 	skipDictBytes bool,
 	populateDictRuneLens bool,
-	populateDictNoNewline bool,
 	populateDictHashes bool,
 	acceptDictCodesU32 bool,
 ) *projectedWorkerState {
@@ -2944,7 +2940,6 @@ func acquireProjectedWorkerState(
 	ws.batchScratch.skipStringDict = skipStringDict
 	ws.batchScratch.skipDictBytes = skipDictBytes
 	ws.batchScratch.populateDictRuneLens = populateDictRuneLens
-	ws.batchScratch.populateDictNoNewline = populateDictNoNewline
 	ws.batchScratch.populateDictHashes = populateDictHashes
 	ws.batchScratch.acceptDictCodesU32 = acceptDictCodesU32
 	ws.batchScratch.batchHasBorrowedSlices = false
@@ -2960,7 +2955,6 @@ func acquireProjectedWorkerState(
 		ws.preBatchScratch.skipStringDict = skipStringDict
 		ws.preBatchScratch.skipDictBytes = skipDictBytes
 		ws.preBatchScratch.populateDictRuneLens = populateDictRuneLens
-		ws.preBatchScratch.populateDictNoNewline = populateDictNoNewline
 		ws.preBatchScratch.populateDictHashes = populateDictHashes
 		ws.preBatchScratch.acceptDictCodesU32 = acceptDictCodesU32
 		ws.preBatchScratch.batchHasBorrowedSlices = false

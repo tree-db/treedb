@@ -88,12 +88,16 @@ func TestQ28_CachedDictNoNewlineAndMRUHostParity(t *testing.T) {
 	wantMax := make(map[string]string)
 	re := regexp.MustCompile(clickBenchURLHostPattern)
 
-	insertPart := func(prefix string, includeNL bool) {
+	insertPart := func(prefix string, includeNL bool, includeNonASCII bool) {
 		var ids [][]byte
 		var docs [][]byte
 		for hi, h := range hosts {
 			for j := 0; j < 20; j++ {
-				ref := fmt.Sprintf("https://www.%s/path/%d/item?x=%d", h, j, hi)
+				path := fmt.Sprintf("path/%d/item?x=%d", j, hi)
+				if includeNonASCII && j%5 == 0 {
+					path = fmt.Sprintf("путь/%d/тест?x=%d", j, hi)
+				}
+				ref := fmt.Sprintf("https://www.%s/%s", h, path)
 				if includeNL && j == 5 && hi == 1 {
 					ref = fmt.Sprintf("https://www.%s/bad\nline/%d", h, j)
 				}
@@ -115,8 +119,12 @@ func TestQ28_CachedDictNoNewlineAndMRUHostParity(t *testing.T) {
 			t.Fatalf("InsertBatch(%s): %v", prefix, err)
 		}
 	}
-	insertPart("clean", false)
-	insertPart("nl", true)
+	// Part 1: clean ASCII (exercises allASCII hoisted MRU loop).
+	insertPart("clean-ascii", false, false)
+	// Part 2: clean non-ASCII (exercises DictRuneLens hoisted MRU loop).
+	insertPart("clean-utf8", false, true)
+	// Part 3: newline-bearing non-ASCII (exercises newline-bearing hoisted MRU loop).
+	insertPart("nl-utf8", true, true)
 
 	// Q28-shaped plan: GROUP BY REGEXP_REPLACE(Referer, ...) with COUNT(*), AVG(length), MAX(Referer).
 	plan := QueryPlan{
@@ -155,6 +163,15 @@ func TestQ28_CachedDictNoNewlineAndMRUHostParity(t *testing.T) {
 			gotC := row.Values[1].I64
 			if gotC != wantCount[k] {
 				t.Fatalf("run %d key=%q count=%d want=%d", run, k, gotC, wantCount[k])
+			}
+			wantAvg := float64(wantSum[k]) / float64(wantCount[k])
+			gotAvg := row.Values[2].F64
+			diff := gotAvg - wantAvg
+			if diff < 0 {
+				diff = -diff
+			}
+			if diff > 1e-9 {
+				t.Fatalf("run %d key=%q avg=%v want=%v (sum=%d cnt=%d)", run, k, gotAvg, wantAvg, wantSum[k], wantCount[k])
 			}
 			gotM := string(row.Values[3].Bytes)
 			if gotM != wantMax[k] {

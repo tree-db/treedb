@@ -2365,7 +2365,6 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitioned(
 		SkipStringDictMaterialization: true,
 		SkipDictBytesMaterialization:  true,
 		PopulateDictRuneLens:          plan.hasLenAgg,
-		PopulateDictNoNewline:         plan.keyKind == dictEvalKeyRegexpReplace && plan.keyExpr.fastURLHostExtract,
 		PopulateDictHashes:            wantPopulateDictHashes(dictEvalPartWantPopulateDictHashes(isRegexp, plan.keySlot, fastFilter)),
 		AcceptDictCodesU32:            wantAcceptDictCodesU32(),
 		PreFilterColumns:              preFilter.preFilterColumns(),
@@ -2698,12 +2697,21 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitioned(
 		// skips per-string path/query scanning entirely.
 		dictNoNewline := false
 		if isFastURLHost && hasFlat && len(dictArena) > 0 && (!filtered || len(matched) >= batch.Rows/4) {
-			switch keyCol.DictNoNewline {
-			case 1:
-				dictNoNewline = true
-			case 2:
-				dictNoNewline = false
-			default:
+			if st := keyCol.DictNoNewlineCache; st != nil {
+				switch st.Load() {
+				case 1:
+					dictNoNewline = true
+				case 2:
+					dictNoNewline = false
+				default:
+					if bytes.IndexByte(dictArena, '\n') < 0 {
+						st.Store(1)
+						dictNoNewline = true
+					} else {
+						st.Store(2)
+					}
+				}
+			} else {
 				dictNoNewline = bytes.IndexByte(dictArena, '\n') < 0
 			}
 		}
@@ -2906,8 +2914,9 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitioned(
 				}
 			}
 			workerCodeCountsDirtyLen[workerID] = 0
-		} else if isFastURLHost && hasFlat && numStr == 1 && layout.fastKind == dictEvalLayoutSumAvgAndCount1Str && (!plan.hasLenAgg || hasRuneLens) {
-			// Hoisted Q28 hot loop (both clean and newline-bearing parts):
+		} else if isFastURLHost && hasFlat && numStr == 1 && layout.fastKind == dictEvalLayoutSumAvgAndCount1Str && (!plan.hasLenAgg || hasRuneLens || allASCII) {
+			// Hoisted Q28 hot loop (both clean and newline-bearing parts, and
+			// both rune-length-cached non-ASCII and byte-length-exact ASCII dicts):
 			// eliminates per-code closure dispatch and adds a 1-entry MRU host
 			// cache (~82.6% consecutive hit rate on sorted Referer dicts),
 			// bypassing xxh3.Hash and local hash-table probes on runs of one host.
@@ -2939,7 +2948,11 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitioned(
 				}
 				var runeLen int64
 				if hasLen {
-					runeLen = int64(dictRuneLens[ci])
+					if hasRuneLens {
+						runeLen = int64(dictRuneLens[ci])
+					} else {
+						runeLen = int64(len(rawBytes))
+					}
 				}
 				var (
 					gi    int

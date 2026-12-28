@@ -13461,7 +13461,6 @@ type typedColumnProjectedBatchScratch struct {
 	skipStringDict         bool
 	skipDictBytes          bool
 	populateDictRuneLens   bool
-	populateDictNoNewline  bool
 	populateDictHashes     bool
 	acceptDictCodesU32     bool
 	batchHasBorrowedSlices bool
@@ -14484,12 +14483,8 @@ func typedColumnAdapterScanZeroCopyGranulesWithCache(
 				dst.DictAllASCII = col.cachedProjectedDict.allASCII
 				dst.DictSorted = col.cachedProjectedDict.sorted
 				dst.DictImmutable = len(col.cachedProjectedDict.dictOffsets) > 1
-				if scratch.populateDictNoNewline {
-					if col.cachedProjectedDict.ensureNoNewline() {
-						dst.DictNoNewline = 1
-					} else {
-						dst.DictNoNewline = 2
-					}
+				if len(col.cachedProjectedDict.dictOffsets) > 1 {
+					dst.DictNoNewlineCache = &col.cachedProjectedDict.hasNewline
 				}
 				if scratch.populateDictRuneLens {
 					if !dst.DictAllASCII {
@@ -14765,12 +14760,8 @@ func attachProjectedColumnDictForZeroCopy(
 		dst.DictAllASCII = col.cachedProjectedDict.allASCII
 		dst.DictSorted = col.cachedProjectedDict.sorted
 		dst.DictImmutable = len(col.cachedProjectedDict.dictOffsets) > 1
-		if scratch.populateDictNoNewline {
-			if col.cachedProjectedDict.ensureNoNewline() {
-				dst.DictNoNewline = 1
-			} else {
-				dst.DictNoNewline = 2
-			}
+		if len(col.cachedProjectedDict.dictOffsets) > 1 {
+			dst.DictNoNewlineCache = &col.cachedProjectedDict.hasNewline
 		}
 		if scratch.populateDictRuneLens {
 			if !dst.DictAllASCII {
@@ -15485,12 +15476,8 @@ func typedColumnAdapterDecodeProjectedBatchWithCacheAndSkip(
 					dst.DictAllASCII = col.cachedProjectedDict.allASCII
 					dst.DictSorted = col.cachedProjectedDict.sorted
 					dst.DictImmutable = len(col.cachedProjectedDict.dictOffsets) > 1
-					if scratch.populateDictNoNewline {
-						if col.cachedProjectedDict.ensureNoNewline() {
-							dst.DictNoNewline = 1
-						} else {
-							dst.DictNoNewline = 2
-						}
+					if len(col.cachedProjectedDict.dictOffsets) > 1 {
+						dst.DictNoNewlineCache = &col.cachedProjectedDict.hasNewline
 					}
 					if scratch.populateDictRuneLens {
 						if !dst.DictAllASCII {

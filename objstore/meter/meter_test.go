@@ -1777,4 +1777,49 @@ func TestNewProviderMeteredBackend_WireBillingEdgeCases(t *testing.T) {
 			t.Fatalf("TotalEstimatedUSD = %.12f, want 0 for response-less transport error", cost.TotalEstimatedUSD)
 		}
 	})
+
+	t.Run("list_xml_egress_billed_from_http_bytes_out", func(t *testing.T) {
+		xmlBody := `<?xml version="1.0" encoding="UTF-8"?><ListBucketResult><IsTruncated>false</IsTruncated><Contents><Key>a.bin</Key><Size>12</Size><ETag>"e1"</ETag></Contents></ListBucketResult>`
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/xml")
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, xmlBody)
+		}))
+		defer srv.Close()
+
+		wrapped, mb, err := NewProviderMeteredBackend(ProviderOptions{
+			Provider:        "custom",
+			Bucket:          "b",
+			Region:          "us-west-2",
+			EndpointURL:     srv.URL,
+			AccessKeyID:     "AKIA",
+			SecretAccessKey: "SECRET",
+			UsePathStyle:    true,
+			HTTPClient:      srv.Client(),
+		})
+		if err != nil {
+			t.Fatalf("NewProviderMeteredBackend: %v", err)
+		}
+		if _, err := wrapped.(objstore.ListBackend).List(context.Background(), "", "", 10); err != nil {
+			t.Fatalf("List: %v", err)
+		}
+		snap := mb.Snapshot()
+		if st := snap.Ops[OpList]; st.Calls != 1 || st.BytesOut != 0 {
+			t.Fatalf("OpList = %+v, want calls=1 bytesOut=0", st)
+		}
+		if snap.HTTPBytesOut != uint64(len(xmlBody)) {
+			t.Fatalf("HTTPBytesOut = %d, want %d", snap.HTTPBytesOut, len(xmlBody))
+		}
+		if snap.HTTPPutListAttempts != 1 || snap.HTTPGetHeadAttempts != 0 {
+			t.Fatalf("wire attempts = putList:%d getHead:%d, want 1/0", snap.HTTPPutListAttempts, snap.HTTPGetHeadAttempts)
+		}
+		wantEgress := (float64(len(xmlBody)) / bytesPerGiB) * S3StandardEgressUSDPerGiB
+		cost := EstimateCostUSD(snap, 0)
+		if math.Abs(cost.EgressUSD-wantEgress) > 1e-18 || cost.EgressUSD <= 0 {
+			t.Fatalf("EgressUSD = %.18f, want %.18f (> 0)", cost.EgressUSD, wantEgress)
+		}
+		if delta := mb.Delta(snap); delta.HTTPBytesOut != 0 {
+			t.Fatalf("expected zero delta HTTPBytesOut, got %d", delta.HTTPBytesOut)
+		}
+	})
 }

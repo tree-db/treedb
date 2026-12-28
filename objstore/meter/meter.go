@@ -136,6 +136,7 @@ type Snapshot struct {
 	HTTPGetHeadAttempts   uint64             `json:"http_get_head_attempts,omitempty"`
 	HTTPThrottledAttempts uint64             `json:"http_throttled_attempts,omitempty"`
 	HTTPTransportErrors   uint64             `json:"http_transport_errors,omitempty"`
+	HTTPBytesOut          uint64             `json:"http_bytes_out,omitempty"`
 	EstimatedCostUSD      float64            `json:"estimated_cost_usd"`
 }
 
@@ -155,6 +156,7 @@ type Meter struct {
 	httpGetHeadAttempts   atomic.Uint64
 	httpThrottledAttempts atomic.Uint64
 	httpTransportErrors   atomic.Uint64
+	httpBytesOut          atomic.Uint64
 }
 
 // NewMeter constructs a new Meter with the given non-secret metadata.
@@ -258,6 +260,7 @@ func (m *Meter) Snapshot() Snapshot {
 	snap.HTTPGetHeadAttempts = m.httpGetHeadAttempts.Load()
 	snap.HTTPThrottledAttempts = m.httpThrottledAttempts.Load()
 	snap.HTTPTransportErrors = m.httpTransportErrors.Load()
+	snap.HTTPBytesOut = m.httpBytesOut.Load()
 	snap.EstimatedCostUSD = EstimateCostUSD(snap, 0).TotalEstimatedUSD
 	return snap
 }
@@ -313,6 +316,7 @@ func (m *Meter) Delta(prev Snapshot) Snapshot {
 	delta.HTTPGetHeadAttempts = subU64(cur.HTTPGetHeadAttempts, prev.HTTPGetHeadAttempts)
 	delta.HTTPThrottledAttempts = subU64(cur.HTTPThrottledAttempts, prev.HTTPThrottledAttempts)
 	delta.HTTPTransportErrors = subU64(cur.HTTPTransportErrors, prev.HTTPTransportErrors)
+	delta.HTTPBytesOut = subU64(cur.HTTPBytesOut, prev.HTTPBytesOut)
 	delta.EstimatedCostUSD = EstimateCostUSD(delta, 0).TotalEstimatedUSD
 	return delta
 }
@@ -347,7 +351,11 @@ func EstimateCostUSD(snap Snapshot, storedBytes int64) CostEstimate {
 
 	putListUSD := (float64(putListCalls) / 1000.0) * S3StandardPutListUSDPer1000
 	getHeadUSD := (float64(getHeadCalls) / 1000.0) * S3StandardGetHeadUSDPer1000
-	egressUSD := (float64(snap.TotalBytesDown) / bytesPerGiB) * S3StandardEgressUSDPerGiB
+	egressBytes := snap.TotalBytesDown
+	if snap.WireMetered {
+		egressBytes = snap.HTTPBytesOut
+	}
+	egressUSD := (float64(egressBytes) / bytesPerGiB) * S3StandardEgressUSDPerGiB
 
 	return CostEstimate{
 		StorageMonthlyPerGB: S3StandardStorageUSDPerGiBMonth,
@@ -991,6 +999,23 @@ func (c capConditionalStreamingPut) PutReaderIfAbsent(ctx context.Context, key s
 	return etag, err
 }
 
+type countingReadCloser struct {
+	rc  io.ReadCloser
+	out *atomic.Uint64
+}
+
+func (c *countingReadCloser) Read(p []byte) (int, error) {
+	n, err := c.rc.Read(p)
+	if n > 0 {
+		c.out.Add(uint64(n))
+	}
+	return n, err
+}
+
+func (c *countingReadCloser) Close() error {
+	return c.rc.Close()
+}
+
 type httpAttemptRoundTripper struct {
 	base  http.RoundTripper
 	meter *Meter
@@ -1004,6 +1029,9 @@ func (rt *httpAttemptRoundTripper) RoundTrip(req *http.Request) (*http.Response,
 	if resp == nil {
 		rt.meter.httpTransportErrors.Add(1)
 		return nil, err
+	}
+	if resp.Body != nil {
+		resp.Body = &countingReadCloser{rc: resp.Body, out: &rt.meter.httpBytesOut}
 	}
 	if isThrottleStatus(resp.StatusCode) {
 		rt.meter.httpThrottledAttempts.Add(1)

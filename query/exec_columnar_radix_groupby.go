@@ -18644,6 +18644,46 @@ func (cp *CompiledPlan) execRadixGroupByPass(
 		return nil
 	}
 
+	if cp.canUseDictPreAggTopKCensus(plan, mode, keep) && !isSampled {
+		var dictRefsSlice []radixDictRef
+		if dictReg != nil {
+			dictRefsSlice = dictReg.snapshot()
+		}
+		if err := cp.execDictPreAggTopKCensus(ctx, store, dictRefsSlice, activeParts, p2Workers, partBudget, keep, collector, aggregatePartition); err != nil {
+			return nil, true, false, err
+		}
+		stats.RowsExamined = scanCount.Load()
+		stats.PrimaryDocsRead = 0
+		stats.FullDocsMaterialized = 0
+		recordColumnarScanStats(stats, scanStats)
+		notifyColumnarPreFilterStatsHook(scanStats)
+		stats.GroupsCreated = collector.totalGroups.Load()
+		if pm := collector.peakMem.Load(); pm > stats.MemoryBytesUsed {
+			stats.MemoryBytesUsed = pm
+		}
+		recordRadixTelemetry(numParts, store, collector.recSplits.Load(), collector.l2SubSplits.Load(), false, false, isFallbackFromSample)
+		h := collector.topKHeap
+		if len(h) == 0 {
+			return nil, true, true, nil
+		}
+		sort.Slice(h, func(i, j int) bool {
+			return collector.compareTopK(h[i].orderKeys, h[i].partSeq, h[i].entryIdx, h[j].orderKeys, h[j].partSeq, h[j].entryIdx) < 0
+		})
+		if offset >= len(h) {
+			return nil, true, true, nil
+		}
+		h = h[offset:]
+		if len(h) > cp.plan.Limit {
+			h = h[:cp.plan.Limit]
+		}
+		selected := make([][]Value, len(h))
+		for i, item := range h {
+			selected[i] = item.row
+		}
+		rows, err := cp.emitGroupedRows(ctx, selected, stats)
+		return rows, true, true, err
+	}
+
 	for wi := 0; wi < p2Workers; wi++ {
 		wg.Add(1)
 		go func() {

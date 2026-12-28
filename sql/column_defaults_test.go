@@ -244,7 +244,8 @@ func TestColumnDefaultsRejectionsAndNonRowEngines(t *testing.T) {
 		{"int_default_now", `CREATE TABLE e4 (a INT DEFAULT NOW())`, "DEFAULT"},
 		{"bigint_default_current_timestamp", `CREATE TABLE e5 (a BIGINT DEFAULT CURRENT_TIMESTAMP)`, "DEFAULT"},
 		{"int_default_current_date", `CREATE TABLE e6 (a INT DEFAULT CURRENT_DATE)`, "DEFAULT"},
-		{"engine_document", `CREATE TABLE e7 (a TEXT DEFAULT 'x') ENGINE = document`, "row schema"},
+		{"engine_document_bad_default_ident", `CREATE TABLE e7_ident (a INT DEFAULT foo) ENGINE = document`, "DEFAULT"},
+		{"engine_document_bad_default_now", `CREATE TABLE e7_now (a INT DEFAULT NOW()) ENGINE = document`, "DEFAULT"},
 		{"engine_column", `CREATE TABLE e8 (a INT DEFAULT 1) ENGINE = column`, "row schema"},
 		{"engine_vector", `CREATE TABLE e9 (a VECTOR(2), b TEXT DEFAULT 'x') ENGINE = vector`, "row schema"},
 		{"engine_hybrid_non_row", `CREATE TABLE e10 (a TEXT DEFAULT 'x') ENGINE = hybrid WITH (document_format = 'json')`, "row schema"},
@@ -262,6 +263,12 @@ func TestColumnDefaultsRejectionsAndNonRowEngines(t *testing.T) {
 				t.Fatalf("error %q missing substring %q", err.Error(), tc.wantSubstr)
 			}
 		})
+	}
+	if _, err := db.ExecContext(ctx, `CREATE TABLE doc_default_ok (a TEXT DEFAULT 'x', n BIGINT NOT NULL DEFAULT 0) ENGINE = document`); err != nil {
+		t.Fatalf("expected valid DEFAULT on ENGINE = document to succeed, got %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `ALTER TABLE doc_default_ok ADD COLUMN extra INT DEFAULT 1`); err == nil || !strings.Contains(err.Error(), "DEFAULT") {
+		t.Fatalf("expected ALTER TABLE ADD COLUMN DEFAULT rejection on ENGINE = document, got %v", err)
 	}
 }
 

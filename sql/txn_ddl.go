@@ -885,31 +885,56 @@ func (c *sqlConn) execAlterTableAddColumnInTx(ctx context.Context, stmt *AlterTa
 			if colDef.Name == "_id" {
 				return nil, fmt.Errorf("treedb/sql: declared column \"_id\" is only supported on tables with a strict row schema (ENGINE = row or template_v1 ENGINE = hybrid)")
 			}
+			if colDef.PrimaryKey {
+				return nil, fmt.Errorf("treedb/sql: ALTER TABLE ADD COLUMN ... PRIMARY KEY on column %q is not supported on ENGINE = document", colDef.Name)
+			}
 			if isUUIDDeclaredType(colDef.TypeName) {
 				return nil, &SQLStateError{
 					Code:    "0A000",
 					Message: fmt.Sprintf("UUID column %q is only supported on tables with a strict row schema (ENGINE = row or template_v1 ENGINE = hybrid)", colDef.Name),
 				}
 			}
-			if colDef.AutoIncrement {
-				return nil, fmt.Errorf("treedb/sql: SERIAL/auto-increment constraint on column %q is not supported on ENGINE = document (use ENGINE = row or template_v1 ENGINE = hybrid)", colDef.Name)
-			}
 			if colDef.GeneratedExpr != "" {
 				return nil, fmt.Errorf("treedb/sql: GENERATED ALWAYS AS (...) STORED column %q is not supported on ENGINE = document (use ENGINE = row or template_v1 ENGINE = hybrid)", colDef.Name)
 			}
-			if !colDef.Nullable {
-				return nil, fmt.Errorf("treedb/sql: NOT NULL constraint on column %q is not supported on ENGINE = document (use ENGINE = row or template_v1 ENGINE = hybrid)", colDef.Name)
-			}
 			existingDeclared := documentDeclaredAndConstrainedColumns(meta)
-			if isUserType && colUT.Kind == UserTypeDomain {
-				docNonEmpty := false
+			nextDC, dcErr := appendDocumentConstraintForAlter(meta, existingDeclared, colDef, mc)
+			if dcErr != nil {
+				return nil, dcErr
+			}
+			docNonEmptyChecked := false
+			docNonEmpty := false
+			checkDocNonEmpty := func() (bool, error) {
+				if docNonEmptyChecked {
+					return docNonEmpty, nil
+				}
 				if _, sErr := c.activeTx.Scan(stmt.Table, 1, func(_ collections.DocumentRecord) (bool, error) {
 					docNonEmpty = true
 					return false, nil
 				}); sErr != nil {
-					return nil, sErr
+					return false, sErr
 				}
-				if docNonEmpty {
+				docNonEmptyChecked = true
+				return docNonEmpty, nil
+			}
+			if !colDef.Nullable {
+				nonEmpty, nErr := checkDocNonEmpty()
+				if nErr != nil {
+					return nil, nErr
+				}
+				if nonEmpty {
+					if colDef.AutoIncrement {
+						return nil, fmt.Errorf("treedb/sql: cannot add SERIAL/auto-increment column %q to non-empty ENGINE = document table %q", colDef.Name, stmt.Table)
+					}
+					return nil, fmt.Errorf("treedb/sql: cannot add NOT NULL column %q without default to non-empty table %q", colDef.Name, stmt.Table)
+				}
+			}
+			if isUserType && colUT.Kind == UserTypeDomain {
+				nonEmpty, nErr := checkDocNonEmpty()
+				if nErr != nil {
+					return nil, nErr
+				}
+				if nonEmpty {
 					if _, dErr := evalDomainDefaultQueryValueAndValidateContext(ctx, colUT, c.connector.mgr); dErr != nil {
 						return nil, dErr
 					}
@@ -920,6 +945,7 @@ func (c *sqlConn) execAlterTableAddColumnInTx(ctx context.Context, stmt *AlterTa
 			extended[len(existingDeclared)] = colDef.Name
 			newMeta := meta
 			newMeta.Options.DeclaredColumns = &extended
+			newMeta.Options.DocumentConstraints = nextDC
 			if err := c.activeTx.StageAlterMeta(stmt.Table, newMeta); err != nil {
 				return nil, err
 			}

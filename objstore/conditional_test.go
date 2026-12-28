@@ -3679,10 +3679,7 @@ func TestStageIncrementalSnapshot_ConditionalPutMissingETagVerifiesViaGET(t *tes
 				return
 			}
 			objects[key] = b
-			// Deliberately omit ETag on conditional segment and CAS PUTs.
-			if key != segKey && key != "cas.json" {
-				w.Header().Set("ETag", `"`+testSHA256(b)+`"`)
-			}
+			// Deliberately omit ETag on ALL conditional PUTs (segments, meta.tar.zst, and CAS).
 			w.WriteHeader(http.StatusOK)
 		case http.MethodGet:
 			b, ok := objects[key]
@@ -3744,4 +3741,79 @@ func TestStageIncrementalSnapshot_ConditionalPutMissingETagVerifiesViaGET(t *tes
 		t.Fatalf("expected verifying GET after PutIfAbsent omitted ETag")
 	}
 	mu.Unlock()
+}
+
+type transparentFailoverWrapper struct {
+	*objstore.FailoverBackend
+}
+
+func (w transparentFailoverWrapper) UnwrapTransparentBackend() objstore.Backend {
+	return w.FailoverBackend
+}
+
+func TestFSBackend_VerifyObjectSHA256_SizeMismatchReadsZeroBytes(t *testing.T) {
+	root := t.TempDir()
+	fsb, err := objstore.NewFSBackend(root)
+	if err != nil {
+		t.Fatalf("NewFSBackend: %v", err)
+	}
+	ctx := context.Background()
+	data := bytes.Repeat([]byte("A"), 64<<10)
+	sha := testSHA256(data)
+	if _, err := fsb.PutIfAbsent(ctx, "seg.log", data, "application/octet-stream"); err != nil {
+		t.Fatalf("PutIfAbsent: %v", err)
+	}
+	// Wrong expected size must fail with 0 bytes read.
+	if _, n, err := fsb.VerifyObjectSHA256(ctx, "seg.log", int64(len(data))-1, sha); !errors.Is(err, objstore.ErrPreconditionFailed) || n != 0 {
+		t.Fatalf("VerifyObjectSHA256(size mismatch) = (n=%d, err=%v), want (0, ErrPreconditionFailed)", n, err)
+	}
+	// Exact size + SHA succeeds and returns strong ETag in one pass.
+	etag, n, err := fsb.VerifyObjectSHA256(ctx, "seg.log", int64(len(data)), sha)
+	if err != nil || n != int64(len(data)) || etag != `"`+sha+`"` {
+		t.Fatalf("VerifyObjectSHA256 = (%q, %d, %v), want (%q, %d, nil)", etag, n, err, `"`+sha+`"`, len(data))
+	}
+}
+
+func TestStageIncrementalSnapshot_TransparentFailoverWrapperRetries(t *testing.T) {
+	// PRRT_kwDOWSOVKs7JsVe2: a transparent wrapper implementing
+	// UnwrapTransparentBackend() around *FailoverBackend retries the same
+	// inventory cleanly, while opaque wrappers must opt into Routed*ETag reads.
+	segData := []byte("transparent-fb-segment")
+	segSHA := testSHA256(segData)
+	idxData := []byte("idx-transparent-fb")
+	localDir := t.TempDir()
+	vlogDir := filepath.Join(localDir, "value_vlog")
+	if err := os.MkdirAll(vlogDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(localDir, "index.db"), idxData, 0o644); err != nil {
+		t.Fatalf("WriteFile index.db: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(vlogDir, "value-l255-000001.log"), segData, 0o644); err != nil {
+		t.Fatalf("WriteFile seg: %v", err)
+	}
+	fb, err := objstore.NewFailoverBackend(objstore.NewMemoryBackend(), objstore.NewMemoryBackend(), objstore.FailoverOptions{})
+	if err != nil {
+		t.Fatalf("NewFailoverBackend: %v", err)
+	}
+	wrapped := transparentFailoverWrapper{FailoverBackend: fb}
+	inv := &objstore.SnapshotInventory{
+		SchemaVersion: objstore.SnapshotManifestSchemaVersion,
+		Files: []objstore.SnapshotFile{
+			{Path: "index.db", Bytes: int64(len(idxData)), SHA256: testSHA256(idxData)},
+			{Path: "value_vlog/value-l255-000001.log", Bytes: int64(len(segData)), SHA256: segSHA},
+		},
+	}
+	opts := objstore.PublishOptions{SnapshotID: "snap-transparent-fb", Inventory: inv, Concurrency: 1}
+	m1, err := objstore.StageIncrementalSnapshot(context.Background(), nil, localDir, wrapped, "pfx", nil, opts)
+	if err != nil {
+		t.Fatalf("first StageIncrementalSnapshot: %v", err)
+	}
+	m2, err := objstore.StageIncrementalSnapshot(context.Background(), nil, localDir, wrapped, "pfx", nil, opts)
+	if err != nil {
+		t.Fatalf("retry StageIncrementalSnapshot: %v", err)
+	}
+	if m1.RemoteSegments[0].ETag != m2.RemoteSegments[0].ETag {
+		t.Fatalf("ETag mismatch: %q != %q", m1.RemoteSegments[0].ETag, m2.RemoteSegments[0].ETag)
+	}
 }

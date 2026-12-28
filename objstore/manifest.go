@@ -228,8 +228,22 @@ func verifyObjectSHA256BoundedStream(ctx context.Context, fullKey string, rc io.
 	return normalizeETag(etag), nil
 }
 
+// SinglePassVerifier is optionally implemented by backends (such as *FSBackend
+// and meter wrappers around it) that verify exact byte length and SHA-256 and
+// return the strong ETag in a single bounded read pass with zero pre-hashing
+// and zero second-pass TOCTOU.
+type SinglePassVerifier interface {
+	VerifyObjectSHA256(ctx context.Context, key string, expectedSize int64, expectedSHA string) (etag string, bytesRead int64, err error)
+}
+
 func verifyExistingStreamOrFullRead(ctx context.Context, b Backend, fullKey string, expectedSize int64, expectedSHA string, requireETag bool) (string, error) {
 	ctx = withPrimaryOnlyReads(ctx)
+	if spv, ok := b.(SinglePassVerifier); ok {
+		etag, _, err := spv.VerifyObjectSHA256(ctx, fullKey, expectedSize, expectedSHA)
+		if err == nil || !errors.Is(err, errors.ErrUnsupported) {
+			return etag, err
+		}
+	}
 	if rs, ok := b.(RoutedStreamGetWithETagBackend); ok {
 		rc, readETag, streamErr := rs.OpenGetWithETagRouted(ctx, fullKey)
 		if streamErr == nil {
@@ -281,6 +295,29 @@ func verifyExistingFullRead(ctx context.Context, b Backend, fullKey string, expe
 		return "", fmt.Errorf("objstore: immutable object %q already exists with different content: %w", fullKey, ErrPreconditionFailed)
 	}
 	return "", nil
+}
+
+func primarySupportsVerifiedRangeThroughTransparent(b Backend) bool {
+	cur := b
+	for depth := 0; depth < maxBackendUnwrapDepth; depth++ {
+		if cur == nil {
+			return false
+		}
+		if pvr, ok := cur.(interface{ PrimarySupportsVerifiedRange() bool }); ok {
+			return pvr.PrimarySupportsVerifiedRange()
+		}
+		uw, ok := cur.(transparentBackendUnwrapper)
+		if !ok {
+			_, hasVR := cur.(VerifiedRangeBackend)
+			return hasVR
+		}
+		next := uw.UnwrapTransparentBackend()
+		if next == nil {
+			return false
+		}
+		cur = next
+	}
+	return false
 }
 
 func isKnownVerifiedRangeBackend(b Backend) (VerifiedRangeBackend, bool) {
@@ -403,12 +440,11 @@ func verifyExistingObjectSHA256Mode(ctx context.Context, b Backend, fullKey stri
 	if hb, ok := b.(*HTTPBackend); ok {
 		return hb.verifyObjectSHA256BoundedGet(ctx, fullKey, expectedSize, expectedSHA)
 	}
-	if fsb, ok := b.(*FSBackend); ok {
-		rc, readETag, streamErr := fsb.OpenGetWithETag(ctx, fullKey)
-		if streamErr != nil {
-			return "", streamErr
+	if spv, ok := b.(SinglePassVerifier); ok {
+		etag, _, spvErr := spv.VerifyObjectSHA256(ctx, fullKey, expectedSize, expectedSHA)
+		if spvErr == nil || !errors.Is(spvErr, errors.ErrUnsupported) {
+			return etag, spvErr
 		}
-		return verifyObjectSHA256BoundedStream(ctx, fullKey, rc, readETag, expectedSize, expectedSHA)
 	}
 	if !hasMeta {
 		meta, err = b.Stat(ctx, fullKey)
@@ -1174,10 +1210,7 @@ func StageIncrementalSnapshot(ctx context.Context, d *treedb.DB, localDir string
 	_, origIsVR := backend.(VerifiedRangeBackend)
 	_, authIsVR := authBackend.(VerifiedRangeBackend)
 	if expected != nil && origIsVR {
-		if !authIsVR {
-			return nil, fmt.Errorf("objstore: inventory-backed staging requires authoritative primary backend to implement VerifiedRangeBackend: %w", errors.ErrUnsupported)
-		}
-		if pvr, ok := backend.(interface{ PrimarySupportsVerifiedRange() bool }); ok && !pvr.PrimarySupportsVerifiedRange() {
+		if !authIsVR || !primarySupportsVerifiedRangeThroughTransparent(backend) {
 			return nil, fmt.Errorf("objstore: inventory-backed staging requires failover primary backend to implement VerifiedRangeBackend: %w", errors.ErrUnsupported)
 		}
 	}
@@ -1844,7 +1877,8 @@ func StageIncrementalSnapshot(ctx context.Context, d *treedb.DB, localDir string
 	metaFullKey := joinPrefixKey(prefix, metaRelKey)
 	if hasAuthCond {
 		if _, putErr := putIfAbsentWithConflictRetry(ctx, authCond, metaFullKey, metaBytes, "application/zstd"); putErr != nil {
-			if !errors.Is(putErr, ErrPreconditionFailed) || errors.Is(putErr, ErrConditionalRequestConflict) {
+			isConflict := errors.Is(putErr, ErrPreconditionFailed) && !errors.Is(putErr, ErrConditionalRequestConflict)
+			if !isConflict && !errors.Is(putErr, ErrConditionalPutMissingETag) {
 				return nil, fmt.Errorf("objstore: upload metadata archive %q: %w", metaFullKey, putErr)
 			}
 			if _, verifyErr := verifyExistingObjectSHA256Mode(ctx, authBackend, metaFullKey, int64(len(metaBytes)), metaSHA, ObjectMeta{}, false, false); verifyErr != nil {

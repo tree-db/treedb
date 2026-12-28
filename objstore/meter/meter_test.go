@@ -2991,7 +2991,92 @@ func TestMeteredFS_BoundedStreamVerify(t *testing.T) {
 		t.Fatalf("mismatch StageIncrementalSnapshot err=%v, want ErrPreconditionFailed", err)
 	}
 	if got := fsStreamCalls.Load(); got != 2 {
-		t.Fatalf("expected FSBackend.OpenGetWithETag streaming path on mismatch verify, got %d calls", got)
+		t.Fatalf("expected FSBackend single-pass verify path on mismatch verify, got %d calls", got)
+	}
+
+	// Oversized file must fail before reading a single byte (BytesOut delta == 0).
+	beforeOver := mb.Snapshot().Ops[OpGetWithETag].BytesOut
+	if err := fsb.Put(ctx, segKey, bytes.Repeat([]byte("X"), len(segData)+4096), "application/octet-stream"); err != nil {
+		t.Fatalf("overwrite oversized fsb: %v", err)
+	}
+	if _, err := objstore.StageIncrementalSnapshot(ctx, nil, localDir, wrapped, "pfx", nil, objstore.PublishOptions{
+		SnapshotID:  "snap-fs-bounded-over",
+		Inventory:   inv,
+		Concurrency: 1,
+	}); !errors.Is(err, objstore.ErrPreconditionFailed) {
+		t.Fatalf("oversized StageIncrementalSnapshot err=%v, want ErrPreconditionFailed", err)
+	}
+	if delta := mb.Snapshot().Ops[OpGetWithETag].BytesOut - beforeOver; delta != 0 {
+		t.Fatalf("oversized FS verify read %d bytes, want 0", delta)
+	}
+}
+
+type opaqueFailoverNonVR struct {
+	*objstore.FailoverBackend
+}
+
+type nonVRMeterPrimary struct {
+	inner *objstore.MemoryBackend
+}
+
+func (b *nonVRMeterPrimary) Put(ctx context.Context, key string, data []byte, contentType string) error {
+	return b.inner.Put(ctx, key, data, contentType)
+}
+func (b *nonVRMeterPrimary) PutIfAbsent(ctx context.Context, key string, data []byte, contentType string) (string, error) {
+	return b.inner.PutIfAbsent(ctx, key, data, contentType)
+}
+func (b *nonVRMeterPrimary) PutIfMatch(ctx context.Context, key string, data []byte, contentType, expectedETag string) (string, error) {
+	return b.inner.PutIfMatch(ctx, key, data, contentType, expectedETag)
+}
+func (b *nonVRMeterPrimary) Get(ctx context.Context, key string) ([]byte, error) {
+	return b.inner.Get(ctx, key)
+}
+func (b *nonVRMeterPrimary) GetRange(ctx context.Context, key string, offset, length int64) ([]byte, error) {
+	return b.inner.GetRange(ctx, key, offset, length)
+}
+func (b *nonVRMeterPrimary) Stat(ctx context.Context, key string) (objstore.ObjectMeta, error) {
+	return b.inner.Stat(ctx, key)
+}
+
+func TestMeteredOpaqueEmbeddedFailoverNonVRPrimary(t *testing.T) {
+	// PRRT_kwDOWSOVKs7JsVfF: meter.WrapBackend around an opaque wrapper
+	// embedding *FailoverBackend over a non-VerifiedRangeBackend primary must
+	// still detect PrimarySupportsVerifiedRange()==false and return ErrUnsupported.
+	segData := []byte("metered-opaque-fb-non-vr")
+	segSum := sha256.Sum256(segData)
+	segSHA := hex.EncodeToString(segSum[:])
+	idxData := []byte("idx-metered-opaque-fb")
+	idxSum := sha256.Sum256(idxData)
+	idxSHA := hex.EncodeToString(idxSum[:])
+	localDir := t.TempDir()
+	vlogDir := filepath.Join(localDir, "value_vlog")
+	if err := os.MkdirAll(vlogDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(localDir, "index.db"), idxData, 0o644); err != nil {
+		t.Fatalf("WriteFile index.db: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(vlogDir, "value-l255-000001.log"), segData, 0o644); err != nil {
+		t.Fatalf("WriteFile seg: %v", err)
+	}
+	fb, err := objstore.NewFailoverBackend(&nonVRMeterPrimary{inner: objstore.NewMemoryBackend()}, objstore.NewMemoryBackend(), objstore.FailoverOptions{})
+	if err != nil {
+		t.Fatalf("NewFailoverBackend: %v", err)
+	}
+	wrapped, _ := WrapBackend(opaqueFailoverNonVR{FailoverBackend: fb}, Meta{Provider: "custom"})
+	inv := &objstore.SnapshotInventory{
+		SchemaVersion: objstore.SnapshotManifestSchemaVersion,
+		Files: []objstore.SnapshotFile{
+			{Path: "index.db", Bytes: int64(len(idxData)), SHA256: idxSHA},
+			{Path: "value_vlog/value-l255-000001.log", Bytes: int64(len(segData)), SHA256: segSHA},
+		},
+	}
+	if _, err := objstore.StageIncrementalSnapshot(context.Background(), nil, localDir, wrapped, "pfx", nil, objstore.PublishOptions{
+		SnapshotID:  "snap-metered-opaque-fb",
+		Inventory:   inv,
+		Concurrency: 1,
+	}); !errors.Is(err, errors.ErrUnsupported) {
+		t.Fatalf("StageIncrementalSnapshot err=%v, want errors.ErrUnsupported", err)
 	}
 }
 

@@ -2100,3 +2100,388 @@ func (w *wrap126) GetWithETagRouted(ctx context.Context, key string) ([]byte, st
 func (w *wrap126) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
 	return w.openGetWithETagRouted(ctx, key)
 }
+
+func (w *fullMeteredBackend) VerifyObjectSHA256(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap000) VerifyObjectSHA256(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap001) VerifyObjectSHA256(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap002) VerifyObjectSHA256(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap003) VerifyObjectSHA256(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap004) VerifyObjectSHA256(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap005) VerifyObjectSHA256(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap006) VerifyObjectSHA256(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap007) VerifyObjectSHA256(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap008) VerifyObjectSHA256(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap009) VerifyObjectSHA256(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap010) VerifyObjectSHA256(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap011) VerifyObjectSHA256(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap012) VerifyObjectSHA256(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap013) VerifyObjectSHA256(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap014) VerifyObjectSHA256(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap015) VerifyObjectSHA256(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap016) VerifyObjectSHA256(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap017) VerifyObjectSHA256(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap018) VerifyObjectSHA256(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap019) VerifyObjectSHA256(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap020) VerifyObjectSHA256(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap021) VerifyObjectSHA256(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap022) VerifyObjectSHA256(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap023) VerifyObjectSHA256(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap024) VerifyObjectSHA256(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap025) VerifyObjectSHA256(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap026) VerifyObjectSHA256(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap027) VerifyObjectSHA256(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap028) VerifyObjectSHA256(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap029) VerifyObjectSHA256(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap030) VerifyObjectSHA256(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap031) VerifyObjectSHA256(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap032) VerifyObjectSHA256(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap033) VerifyObjectSHA256(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap034) VerifyObjectSHA256(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap035) VerifyObjectSHA256(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap036) VerifyObjectSHA256(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap037) VerifyObjectSHA256(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap038) VerifyObjectSHA256(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap039) VerifyObjectSHA256(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap040) VerifyObjectSHA256(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap041) VerifyObjectSHA256(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap042) VerifyObjectSHA256(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap043) VerifyObjectSHA256(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap044) VerifyObjectSHA256(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap045) VerifyObjectSHA256(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap046) VerifyObjectSHA256(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap047) VerifyObjectSHA256(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap048) VerifyObjectSHA256(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap049) VerifyObjectSHA256(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap050) VerifyObjectSHA256(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap051) VerifyObjectSHA256(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap052) VerifyObjectSHA256(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap053) VerifyObjectSHA256(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap054) VerifyObjectSHA256(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap055) VerifyObjectSHA256(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap056) VerifyObjectSHA256(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap057) VerifyObjectSHA256(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap058) VerifyObjectSHA256(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap059) VerifyObjectSHA256(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap060) VerifyObjectSHA256(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap061) VerifyObjectSHA256(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap062) VerifyObjectSHA256(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap063) VerifyObjectSHA256(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap064) VerifyObjectSHA256(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap065) VerifyObjectSHA256(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap066) VerifyObjectSHA256(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap067) VerifyObjectSHA256(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap068) VerifyObjectSHA256(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap069) VerifyObjectSHA256(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap070) VerifyObjectSHA256(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap071) VerifyObjectSHA256(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap072) VerifyObjectSHA256(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap073) VerifyObjectSHA256(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap074) VerifyObjectSHA256(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap075) VerifyObjectSHA256(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap076) VerifyObjectSHA256(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap077) VerifyObjectSHA256(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap078) VerifyObjectSHA256(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap079) VerifyObjectSHA256(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap080) VerifyObjectSHA256(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap081) VerifyObjectSHA256(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap082) VerifyObjectSHA256(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap083) VerifyObjectSHA256(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap084) VerifyObjectSHA256(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap085) VerifyObjectSHA256(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap086) VerifyObjectSHA256(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap087) VerifyObjectSHA256(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap088) VerifyObjectSHA256(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap089) VerifyObjectSHA256(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap090) VerifyObjectSHA256(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap091) VerifyObjectSHA256(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap092) VerifyObjectSHA256(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap093) VerifyObjectSHA256(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap094) VerifyObjectSHA256(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap095) VerifyObjectSHA256(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap096) VerifyObjectSHA256(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap097) VerifyObjectSHA256(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap098) VerifyObjectSHA256(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap099) VerifyObjectSHA256(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap100) VerifyObjectSHA256(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap101) VerifyObjectSHA256(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap102) VerifyObjectSHA256(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap103) VerifyObjectSHA256(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap104) VerifyObjectSHA256(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap105) VerifyObjectSHA256(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap106) VerifyObjectSHA256(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap107) VerifyObjectSHA256(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap108) VerifyObjectSHA256(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap109) VerifyObjectSHA256(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap110) VerifyObjectSHA256(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap111) VerifyObjectSHA256(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap112) VerifyObjectSHA256(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap113) VerifyObjectSHA256(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap114) VerifyObjectSHA256(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap115) VerifyObjectSHA256(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap116) VerifyObjectSHA256(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap117) VerifyObjectSHA256(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap118) VerifyObjectSHA256(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap119) VerifyObjectSHA256(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap120) VerifyObjectSHA256(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap121) VerifyObjectSHA256(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap122) VerifyObjectSHA256(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap123) VerifyObjectSHA256(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap124) VerifyObjectSHA256(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap125) VerifyObjectSHA256(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256(ctx, key, expectedSize, expectedSHA)
+}
+func (w *wrap126) VerifyObjectSHA256(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	return w.verifyObjectSHA256(ctx, key, expectedSize, expectedSHA)
+}

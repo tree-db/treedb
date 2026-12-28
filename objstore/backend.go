@@ -398,8 +398,10 @@ type FSBackend struct {
 }
 
 type fsETagCacheEntry struct {
-	info os.FileInfo
-	etag string
+	info  os.FileInfo
+	id    fsFileIdentity
+	hasID bool
+	etag  string
 }
 
 const maxFSETagCacheEntries = 65536
@@ -540,19 +542,22 @@ func (b *FSBackend) getCachedETagLocked(cleanKey string, info os.FileInfo) (stri
 		return "", false
 	}
 	entry, ok := b.etagCache[cleanKey]
-	if !ok || entry.info == nil {
+	if !ok || !entry.hasID {
 		return "", false
 	}
-	if entry.info.Size() == info.Size() &&
-		entry.info.ModTime().Equal(info.ModTime()) &&
-		os.SameFile(entry.info, info) {
-		return entry.etag, true
+	curID, ok := fsFileIdentityOf(info)
+	if !ok || entry.id != curID {
+		return "", false
 	}
-	return "", false
+	return entry.etag, true
 }
 
 func (b *FSBackend) putCachedETagLocked(cleanKey string, info os.FileInfo, etag string) {
 	if info == nil || etag == "" {
+		return
+	}
+	id, hasID := fsFileIdentityOf(info)
+	if !hasID {
 		return
 	}
 	if b.etagCache == nil {
@@ -563,8 +568,10 @@ func (b *FSBackend) putCachedETagLocked(cleanKey string, info os.FileInfo, etag 
 		}
 	}
 	b.etagCache[cleanKey] = fsETagCacheEntry{
-		info: info,
-		etag: etag,
+		info:  info,
+		id:    id,
+		hasID: true,
+		etag:  etag,
 	}
 }
 
@@ -805,6 +812,55 @@ func (b *FSBackend) OpenGetWithETag(ctx context.Context, key string) (io.ReadClo
 	return f, etag, nil
 }
 
+// VerifyObjectSHA256 verifies that key contains exactly expectedSize bytes
+// matching expectedSHA in a single bounded pass over one open file descriptor
+// and returns the quoted strong SHA-256 ETag derived from those exact bytes
+// along with the number of bytes read. Size mismatches from f.Stat() fail with
+// 0 bytes read.
+func (b *FSBackend) VerifyObjectSHA256(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return "", 0, err
+		}
+	}
+	cleanKey, full, err := b.resolveKeyAndPath(key)
+	if err != nil {
+		return "", 0, err
+	}
+	f, info, err := openRegularNoBlock(full)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) || errors.Is(err, errFSNonRegular) {
+			return "", 0, fmt.Errorf("%w: %s", ErrNotFound, key)
+		}
+		return "", 0, err
+	}
+	defer func() { _ = f.Close() }()
+	if info.Size() != expectedSize {
+		return "", 0, fmt.Errorf("objstore: immutable object %q size mismatch (got %d, want %d): %w", key, info.Size(), expectedSize, ErrPreconditionFailed)
+	}
+	h := sha256.New()
+	n, copyErr := io.Copy(h, newCtxReader(ctx, io.LimitReader(f, expectedSize+1)))
+	if copyErr != nil {
+		return "", n, copyErr
+	}
+	var sum [sha256.Size]byte
+	h.Sum(sum[:0])
+	if n != expectedSize || !strings.EqualFold(hex.EncodeToString(sum[:]), expectedSHA) {
+		return "", n, fmt.Errorf("objstore: immutable object %q already exists with different content: %w", key, ErrPreconditionFailed)
+	}
+	etag := formatSHA256ETag(sum)
+	if postInfo, statErr := f.Stat(); statErr == nil {
+		if preID, okPre := fsFileIdentityOf(info); okPre {
+			if postID, okPost := fsFileIdentityOf(postInfo); okPost && preID == postID {
+				b.mu.Lock()
+				b.putCachedETagLocked(cleanKey, postInfo, etag)
+				b.mu.Unlock()
+			}
+		}
+	}
+	return etag, n, nil
+}
+
 // Stat returns size and ETag metadata for key, mapping os.ErrNotExist to ErrNotFound.
 // Both size and ETag are derived from the same open file descriptor so concurrent
 // updates cannot mix metadata and content hash across versions.
@@ -940,31 +996,93 @@ func (b *FSBackend) GetRangeVerified(ctx context.Context, key string, offset, le
 	if offset >= size {
 		return RangeResponse{}, fmt.Errorf("%w: offset %d >= size %d for %q", ErrRemoteSnapshotStale, offset, size, key)
 	}
-	// Compute a fresh SHA-256 ETag from the open FD so same-size in-place
-	// overwrites with restored mtime cannot return changed bytes under a
-	// stale cached validator.
-	etag, _, err := hashReaderSHA256ETagCtx(ctx, io.NewSectionReader(f, 0, size))
-	if err != nil {
-		return RangeResponse{}, err
-	}
-	b.mu.Lock()
-	b.putCachedETagLocked(cleanKey, info, etag)
-	b.mu.Unlock()
-	if expectedETag != "" && !etagsMatch(etag, expectedETag) {
-		return RangeResponse{}, fmt.Errorf("%w: ETag %q != expected %q for %q", ErrRemoteSnapshotStale, etag, expectedETag, key)
-	}
 	avail := size - offset
 	want := length
 	if want > avail {
 		want = avail
 	}
 	buf := make([]byte, want)
-	n, err := f.ReadAt(buf, offset)
-	if err != nil && !errors.Is(err, io.EOF) {
-		return RangeResponse{}, err
+
+	// Fast path: when (dev, ino, size, mtime, ctime) hits the cache and stays
+	// identical across ReadAt, serve O(range) without re-hashing the whole file.
+	if preID, okPre := fsFileIdentityOf(info); okPre {
+		b.mu.Lock()
+		cachedETag, hit := b.getCachedETagLocked(cleanKey, info)
+		b.mu.Unlock()
+		if hit {
+			if expectedETag != "" && !etagsMatch(cachedETag, expectedETag) {
+				return RangeResponse{}, fmt.Errorf("%w: ETag %q != expected %q for %q", ErrRemoteSnapshotStale, cachedETag, expectedETag, key)
+			}
+			n, rerr := f.ReadAt(buf, offset)
+			if rerr != nil && !errors.Is(rerr, io.EOF) {
+				return RangeResponse{}, rerr
+			}
+			if int64(n) == want {
+				if postInfo, serr := f.Stat(); serr == nil {
+					if postID, okPost := fsFileIdentityOf(postInfo); okPost && postID == preID {
+						return RangeResponse{
+							Data:      buf,
+							TotalSize: size,
+							ETag:      cachedETag,
+						}, nil
+					}
+				}
+			}
+		}
 	}
-	if int64(n) != want {
-		return RangeResponse{}, fmt.Errorf("%w: short read %d != %d for %q", ErrRemoteSnapshotStale, n, want, key)
+
+	// Single-pass hash + range capture: hash [0, size) and copy the requested
+	// [offset, offset+want) slice during the exact same streaming pass so a
+	// concurrent overwrite can never split validator and bytes.
+	h := sha256.New()
+	sr := newCtxReader(ctx, io.NewSectionReader(f, 0, size))
+	tmp := make([]byte, 32<<10)
+	var pos int64
+	rangeEnd := offset + want
+	for {
+		n, rerr := sr.Read(tmp)
+		if n > 0 {
+			_, _ = h.Write(tmp[:n])
+			chunkStart := pos
+			chunkEnd := pos + int64(n)
+			if chunkEnd > offset && chunkStart < rangeEnd {
+				srcStart := int64(0)
+				if offset > chunkStart {
+					srcStart = offset - chunkStart
+				}
+				srcEnd := int64(n)
+				if rangeEnd < chunkEnd {
+					srcEnd = rangeEnd - chunkStart
+				}
+				dstStart := (chunkStart + srcStart) - offset
+				copy(buf[dstStart:], tmp[srcStart:srcEnd])
+			}
+			pos = chunkEnd
+		}
+		if rerr == io.EOF {
+			break
+		}
+		if rerr != nil {
+			return RangeResponse{}, rerr
+		}
+	}
+	if pos != size {
+		return RangeResponse{}, fmt.Errorf("%w: short read %d != %d for %q", ErrRemoteSnapshotStale, pos, size, key)
+	}
+	var sum [sha256.Size]byte
+	h.Sum(sum[:0])
+	etag := formatSHA256ETag(sum)
+	if postInfo, serr := f.Stat(); serr == nil {
+		if preID, okPre := fsFileIdentityOf(info); okPre {
+			if postID, okPost := fsFileIdentityOf(postInfo); okPost && postID == preID {
+				b.mu.Lock()
+				b.putCachedETagLocked(cleanKey, postInfo, etag)
+				b.mu.Unlock()
+			}
+		}
+	}
+	if expectedETag != "" && !etagsMatch(etag, expectedETag) {
+		return RangeResponse{}, fmt.Errorf("%w: ETag %q != expected %q for %q", ErrRemoteSnapshotStale, etag, expectedETag, key)
 	}
 	return RangeResponse{
 		Data:      buf,

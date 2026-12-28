@@ -1197,3 +1197,97 @@ func TestCountOnly_NonSQLNullSemanticsPreservesNotLikeNullRows(t *testing.T) {
 		}
 	}
 }
+
+// Regression test: when partitioned COUNT(DISTINCT) defers non-PREWHERE LIKE
+// predicates to PartDictFilter / lazy row evaluation, non-PREWHERE NOT LIKE
+// zone predicates are also dropped so the zone pass cannot scan a wide NOT LIKE
+// dictionary ahead of a zero-hit positive LIKE.
+func TestLazyDictDistinct_ZeroHitPositiveLikeDefersNotLikeZone(t *testing.T) {
+	in := []collections.ColumnZonePredicate{
+		{Column: "SearchPhrase", Op: collections.ColumnZoneOpNeq, IsString: true, StrVal: ""},
+		{Column: "SearchPhrase", Op: collections.ColumnZoneOpLike, IsString: true, StrVal: "%pre%"},
+		{Column: "URL", Op: collections.ColumnZoneOpLike, IsString: true, StrVal: "%.google.%", Negated: true},
+		{Column: "Title", Op: collections.ColumnZoneOpLike, IsString: true, StrVal: "%Google%"},
+	}
+	got := filterLazyDictDistinctZonePreds([]string{"SearchPhrase"}, in)
+	if len(got) != 2 || got[0].Column != "SearchPhrase" || got[0].Op != collections.ColumnZoneOpNeq || got[1].Column != "SearchPhrase" || got[1].Op != collections.ColumnZoneOpLike {
+		t.Fatalf("unexpected retained zone preds: %+v", got)
+	}
+
+	ctx := context.Background()
+	d, cleanup, err := treedb.OpenBackendWithCachedLeafLog(treedb.Options{Dir: t.TempDir()})
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	defer func() {
+		_ = d.Close()
+		cleanup()
+	}()
+	mgr := collections.NewCollectionManager(d)
+	var colOpts collections.CollectionOptions
+	if err := json.Unmarshal([]byte(`{
+		"document_format": "json",
+		"primary_layout": "column_shredded",
+		"column_store": {
+			"enabled": true,
+			"retained_payload": "non-column",
+			"profile_support": "benchmark-relaxed",
+			"columns": [
+				{"name": "SearchPhrase", "path": "SearchPhrase", "value_type": "string", "dictionary": true, "nullable": false, "owner": "typed_column_part"},
+				{"name": "URL", "path": "URL", "value_type": "string", "dictionary": true, "nullable": false, "owner": "typed_column_part"},
+				{"name": "Title", "path": "Title", "value_type": "string", "dictionary": true, "nullable": false, "owner": "typed_column_part"},
+				{"name": "UserID", "path": "UserID", "value_type": "int64", "nullable": false, "owner": "typed_column_part"}
+			]
+		}
+	}`), &colOpts); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if _, err := mgr.CreateCollection(&collections.CollectionMeta{Name: "defer_not_like_zone", Options: colOpts}); err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	col, err := mgr.OpenCollection("defer_not_like_zone")
+	if err != nil {
+		t.Fatalf("open col: %v", err)
+	}
+	const numRows = 2200
+	ids := make([][]byte, 0, numRows)
+	docs := make([][]byte, 0, numRows)
+	for i := 0; i < numRows; i++ {
+		ids = append(ids, []byte(fmt.Sprintf("r-%04d", i)))
+		docs = append(docs, []byte(fmt.Sprintf(`{"SearchPhrase":"q%d","URL":"https://host/%04d","Title":"plain-%04d","UserID":%d}`, i%3, i, i, i)))
+	}
+	if _, err := col.InsertBatch(ids, docs); err != nil {
+		t.Fatalf("InsertBatch: %v", err)
+	}
+	q := QueryPlan{
+		Filter: And(
+			Neq(Field("SearchPhrase"), Lit(StringValue(""))),
+			And(
+				&Expr{Kind: ExprLike, Child: Field("URL"), Pattern: "%.google.%", Negated: true},
+				Like(Field("Title"), "%never_present_title%"),
+			),
+		),
+		GroupBy: &GroupBySpec{
+			Keys: []NamedExpr{{Name: "SearchPhrase", Expr: Field("SearchPhrase")}},
+			Aggs: []AggSpec{{Name: "u", Op: AggCountDistinct, Expr: Field("UserID")}},
+		},
+	}
+	cp, err := Compile(col, mgr, q, QueryOptions{NullSemantics: NullSemanticsSQL, Workers: 1})
+	if err != nil {
+		t.Fatalf("compile: %v", err)
+	}
+	beforeTested := lazyDictLikeCodesTested.Load()
+	res, err := cp.Execute(ctx)
+	if err != nil {
+		t.Fatalf("execute: %v", err)
+	}
+	if len(res.Rows) != 0 {
+		t.Fatalf("expected 0 rows, got %+v", res.Rows)
+	}
+	if res.Stats.PartsTotal == 0 || res.Stats.PartsPruned != res.Stats.PartsTotal {
+		t.Fatalf("expected PartDictFilter to prune all parts: stats=%+v", res.Stats)
+	}
+	if got := lazyDictLikeCodesTested.Load() - beforeTested; got != 0 {
+		t.Fatalf("expected 0 lazy NOT LIKE dict codes tested after zero-hit positive LIKE, got %d", got)
+	}
+}

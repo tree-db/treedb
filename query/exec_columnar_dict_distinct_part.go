@@ -2489,6 +2489,28 @@ func dictDistinctPartWantPopulateDictHashes(hasFastFilter bool, keySlots []int, 
 	return dictEvalPartWantPopulateDictHashes(false, keySlot, fastFilter)
 }
 
+// filterLazyDictDistinctZonePreds keeps non-LIKE zone predicates and LIKE
+// predicates on PREWHERE columns while dropping non-PREWHERE positive LIKE
+// (checked by PartDictFilter) and non-PREWHERE negated NOT LIKE (checked
+// lazily per surviving row) so the zone pass never scans a wide NOT LIKE
+// dictionary ahead of a zero-hit deferred positive LIKE.
+func filterLazyDictDistinctZonePreds(preCols []string, zonePreds []collections.ColumnZonePredicate) []collections.ColumnZonePredicate {
+	filteredZone := make([]collections.ColumnZonePredicate, 0, len(zonePreds))
+	for _, zp := range zonePreds {
+		inPreFilter := false
+		for _, pc := range preCols {
+			if pc == zp.Column {
+				inPreFilter = true
+				break
+			}
+		}
+		if inPreFilter || zp.Op != collections.ColumnZoneOpLike {
+			filteredZone = append(filteredZone, zp)
+		}
+	}
+	return filteredZone
+}
+
 func (cp *CompiledPlan) execColumnarDictKeyPartitionedCountDistinct(
 	ctx context.Context,
 	p pairHashPlan,
@@ -2520,22 +2542,7 @@ func (cp *CompiledPlan) execColumnarDictKeyPartitionedCountDistinct(
 		}
 	}
 	if hasFastFilter && deferLikeFromPreFilter && len(zonePreds) > 0 && fastFilterHasDictPred(fastFilter) {
-		preCols := preFilter.preFilterColumns()
-		filteredZone := make([]collections.ColumnZonePredicate, 0, len(zonePreds))
-		for _, zp := range zonePreds {
-			inPreFilter := false
-			for _, pc := range preCols {
-				if pc == zp.Column {
-					inPreFilter = true
-					break
-				}
-			}
-			// Only drop non-negated LIKE zone predicates actually handled by PartDictFilter.
-			// Keep negated NOT LIKE predicates and positive LIKE predicates on PREWHERE columns.
-			if inPreFilter || !(zp.Op == collections.ColumnZoneOpLike && !zp.Negated) {
-				filteredZone = append(filteredZone, zp)
-			}
-		}
+		filteredZone := filterLazyDictDistinctZonePreds(preFilter.preFilterColumns(), zonePreds)
 		if len(filteredZone) != len(zonePreds) {
 			zonePreds = filteredZone
 			fastFilter = append([]columnarFastPred(nil), fastFilter...)

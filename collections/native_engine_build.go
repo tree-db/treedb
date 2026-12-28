@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"math/bits"
 	"runtime"
 	"strings"
 	"sync"
@@ -120,6 +121,21 @@ func nativeEngineBuildMaxSourceEntries(captured *nativeEngineVersion, target uin
 	return maxEntries, deltaDomains
 }
 
+func bucketNativeBuildWorkerEntries(capEntries uint64) int {
+	if capEntries <= nativeBuildBatchEntries {
+		return 0
+	}
+	if capEntries > nativeBuildMaxBatchEntries {
+		capEntries = nativeBuildMaxBatchEntries
+	}
+	// Keep exact capacities below the strong large-entry pool threshold so
+	// smaller builds do not incur extra applies without enabling pool reuse.
+	if capEntries < uint64(batch.StrongLargeEntryBatchMinCap) {
+		return int(capEntries)
+	}
+	return int(uint64(1) << (bits.Len64(capEntries) - 1))
+}
+
 func nativeWorkerDeltasCharge(workers, entries int) (uint64, bool) {
 	if workers <= 0 || entries <= 0 {
 		return 0, false
@@ -231,9 +247,7 @@ func prepareNativeEngineBuildForCompaction(captured *nativeEngineVersion, basis 
 			totalBudgetEntries := (captured.maintenance.Limits().MaxInFlightBytes / 8) / entrySize
 			budgetEntriesPerWorker := totalBudgetEntries / uint64(workerCount)
 			capEntries := min(uint64(maxSource), uint64(nativeBuildMaxBatchEntries), budgetEntriesPerWorker)
-			if capEntries > nativeBuildBatchEntries {
-				perWorkerEntries = int(capEntries)
-			}
+			perWorkerEntries = bucketNativeBuildWorkerEntries(capEntries)
 		}
 	}
 	var lease *memtable.COWExternalLease

@@ -8,8 +8,8 @@ import (
 )
 
 // Queue metadata is part of the original admitted cowCache control. Only the
-// existing flushLoop consumes it. The same latch serializes enqueue, active-cut
-// withdrawal and the cleanup-only worker's terminal decision.
+// dedicated semanticCleanupLoop consumes it. The same latch serializes enqueue,
+// active-cut withdrawal and the cleanup-only worker's terminal decision.
 func (c *cowCache) enqueueSemanticLocked(record *rootpublication.SemanticCleanup) {
 	if record == nil {
 		return
@@ -127,8 +127,8 @@ func (db *DB) drainSemanticCleanupWithGID(workerGID uint64) {
 		return
 	}
 	// One synchronous drain keeps the same caller identity. Scope the original
-	// marker to this invocation, including completion refunds, never flushLoop:
-	// the same worker may publish again after this function returns.
+	// marker to this invocation, including completion refunds, never the worker
+	// loop: the same worker may publish again after this function returns.
 	guard := db.ownedCloseGuard
 	entered := false
 	defer func() {
@@ -221,8 +221,8 @@ func (db *DB) drainSemanticCleanupWithGID(workerGID uint64) {
 }
 
 // Join only work already transferred after the producer's checkpoint. The
-// existing FIFO flush worker remains the sole destructor; retained cuts and
-// cleanup queued by later producers are outside this fixed frontier.
+// dedicated FIFO semanticCleanupLoop remains the sole destructor; retained cuts
+// and cleanup queued by later producers are outside this fixed frontier.
 func (c *cowCache) hasPendingSemanticCleanup() bool {
 	if c == nil {
 		return false
@@ -278,14 +278,20 @@ func (db *DB) joinSemanticCleanupFrontierContext(ctx context.Context) error {
 }
 
 func (db *DB) semanticCleanupTerminal() bool {
+	terminal, _ := db.semanticCleanupTerminalState()
+	return terminal
+}
+
+func (db *DB) semanticCleanupTerminalState() (terminal, closeReady bool) {
 	c := db.cow
 	if c == nil {
-		return true
+		return true, true
 	}
 	c.semanticMu.Lock()
-	if !c.readClosed.Load() || !c.closeCleanupDone || c.activeCuts.Load() != 0 || c.semanticHead != nil || c.semanticRunning {
+	closeReady = c.readClosed.Load() && c.closeCleanupDone
+	if !closeReady || c.activeCuts.Load() != 0 || c.semanticHead != nil || c.semanticRunning {
 		c.semanticMu.Unlock()
-		return false
+		return false, closeReady
 	}
 	c.semanticStopped = true
 	c.semanticCond.Broadcast()
@@ -301,7 +307,7 @@ func (db *DB) semanticCleanupTerminal() bool {
 		c.clearRecycledCut()
 	}
 	refund.Close()
-	return true
+	return true, true
 }
 
 // A private successor has no activeCuts edge. Its opening retained cut remains

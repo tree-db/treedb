@@ -6,7 +6,11 @@ import (
 )
 
 func TestWidenToInt64Parity(t *testing.T) {
-	lengths := []int{0, 1, 2, 3, 4, 5, 7, 8, 15, 16, 17, 19, 20, 31, 32, 33, 63, 64, 65, 127, 128, 129, 255, 257, 8192}
+	lengths := make([]int, 0, 259)
+	for n := 0; n <= 257; n++ {
+		lengths = append(lengths, n)
+	}
+	lengths = append(lengths, 8192)
 	for _, n := range lengths {
 		s8 := make([]int8, n+3)
 		s16 := make([]int16, n+3)
@@ -33,7 +37,7 @@ func TestWidenToInt64Parity(t *testing.T) {
 				s8[i] = int8(i*13 - 64)
 				s16[i] = int16(i*257 - 16000)
 				s32[i] = int32(i*100003 - 50000000)
-				u32[i] = uint32(i*2654435761) + 7
+				u32[i] = uint32(i)*2654435761 + 7
 			}
 		}
 

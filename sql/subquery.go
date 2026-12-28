@@ -1305,6 +1305,9 @@ func collectionDeclaredColumnNames(meta collections.CollectionMeta) []string {
 		}
 		return out
 	}
+	if meta.Options.DocumentConstraints != nil && len(meta.Options.DocumentConstraints.Columns) > 0 {
+		return documentDeclaredAndConstrainedColumns(meta)
+	}
 	if layout, err := collections.ResolveTypedStorageLayout(meta); err == nil && layout.Enabled && len(layout.Fields) > 0 {
 		out := make([]string, len(layout.Fields))
 		for i, f := range layout.Fields {

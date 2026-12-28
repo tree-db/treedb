@@ -148,10 +148,11 @@ func inferCollectionOutputSQLTypes(col *collections.Collection, cols []string) [
 	}
 	hasRow := meta.Options.RowSchema != nil && len(meta.Options.RowSchema.Columns) > 0
 	hasCol := meta.Options.ColumnStore != nil && meta.Options.ColumnStore.Enabled && len(meta.Options.ColumnStore.Columns) > 0
-	if !hasRow && !hasCol {
+	hasDocConstraints := meta.Options.DocumentConstraints != nil && len(meta.Options.DocumentConstraints.Columns) > 0
+	if !hasRow && !hasCol && !hasDocConstraints {
 		return nil
 	}
-	if hasRow && !hasCol && len(meta.Options.RowSchema.Columns) <= smallRowSchemaLinearScanLimit {
+	if hasRow && !hasCol && !hasDocConstraints && len(meta.Options.RowSchema.Columns) <= smallRowSchemaLinearScanLimit {
 		rowCols := meta.Options.RowSchema.Columns
 		out := make([]string, len(cols))
 		anySet := false
@@ -185,6 +186,17 @@ func inferCollectionOutputSQLTypes(col *collections.Collection, cols []string) [
 				continue
 			}
 			if st, err := typedFieldValueTypeToSQLType(string(cs.ValueType)); err == nil {
+				lookup[key] = st
+			}
+		}
+	}
+	if hasDocConstraints {
+		for _, cc := range meta.Options.DocumentConstraints.Columns {
+			key := strings.ToLower(cc.Name)
+			if lookup[key] != "" {
+				continue
+			}
+			if st := canonicalRowColumnSQLType(cc.ToRowColumnDef()); st != "" {
 				lookup[key] = st
 			}
 		}
@@ -231,7 +243,8 @@ func inferSelectOutputSQLTypes(col *collections.Collection, sel *SelectStmt, out
 	meta := *metaPtr
 	hasRow := meta.Options.RowSchema != nil && len(meta.Options.RowSchema.Columns) > 0
 	hasCol := meta.Options.ColumnStore != nil && meta.Options.ColumnStore.Enabled && len(meta.Options.ColumnStore.Columns) > 0
-	if !hasRow && !hasCol {
+	hasDocConstraints := meta.Options.DocumentConstraints != nil && len(meta.Options.DocumentConstraints.Columns) > 0
+	if !hasRow && !hasCol && !hasDocConstraints {
 		if useCache {
 			selectOutputTypesCacheTable[slot].Store(&selectOutputTypesCacheEntry{
 				sel:       sel,
@@ -247,7 +260,7 @@ func inferSelectOutputSQLTypes(col *collections.Collection, sel *SelectStmt, out
 
 	var out []string
 	anySet := false
-	if hasRow && !hasCol && len(meta.Options.RowSchema.Columns) <= smallRowSchemaLinearScanLimit {
+	if hasRow && !hasCol && !hasDocConstraints && len(meta.Options.RowSchema.Columns) <= smallRowSchemaLinearScanLimit {
 		rowCols := meta.Options.RowSchema.Columns
 		primaryShort := sel.From.Name
 		if dot := strings.LastIndexByte(primaryShort, '.'); dot >= 0 {
@@ -314,6 +327,17 @@ func inferSelectOutputSQLTypes(col *collections.Collection, sel *SelectStmt, out
 					continue
 				}
 				if st, err := typedFieldValueTypeToSQLType(string(cs.ValueType)); err == nil {
+					lookup[key] = st
+				}
+			}
+		}
+		if hasDocConstraints {
+			for _, cc := range meta.Options.DocumentConstraints.Columns {
+				key := strings.ToLower(cc.Name)
+				if lookup[key] != "" {
+					continue
+				}
+				if st := canonicalRowColumnSQLType(cc.ToRowColumnDef()); st != "" {
 					lookup[key] = st
 				}
 			}

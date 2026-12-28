@@ -380,4 +380,83 @@ func TestDocumentConstraintsSQLWriteGuard(t *testing.T) {
 	}
 	assertCatalogCols("after tx ADD COLUMN", []string{"id", "name", "note", "extra"})
 	assertViewStarCols("after tx ADD COLUMN", "doc_guarded_v_after_tx", []string{"id", "name", "note", "extra"})
+
+	// 15. Extended SELECT execution (window function forces loadCollectionToMemTable)
+	//     must preserve constrained columns on empty collections and after ADD COLUMN.
+	_, err = mgr.CreateCollection(&collections.CollectionMeta{
+		Name: "doc_typed_win",
+		Options: collections.CollectionOptions{
+			Engine:         collections.EngineDocument,
+			DocumentFormat: collections.DocumentFormatJSON,
+			DocumentConstraints: &collections.DocumentConstraints{
+				Columns: []collections.DocumentColumnConstraint{
+					{Name: "id", Type: collections.RowColInt64, DeclaredType: "BIGINT", NotNull: true, PrimaryKey: true},
+					{Name: "age", Type: collections.RowColInt64, DeclaredType: "INTEGER", NotNull: true},
+					{Name: "label", Type: collections.RowColString, DeclaredType: "TEXT"},
+				},
+				OrderedPrimaryKeyIDs: true,
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateCollection(doc_typed_win): %v", err)
+	}
+	assertWindowCols := func(label string, want []string) {
+		t.Helper()
+		wRows, err := db.Query(`SELECT *, row_number() OVER () AS rn FROM doc_typed_win`)
+		if err != nil {
+			t.Fatalf("%s extended window query: %v", label, err)
+		}
+		wCols, err := wRows.Columns()
+		_ = wRows.Close()
+		if err != nil {
+			t.Fatalf("%s window Columns(): %v", label, err)
+		}
+		wantStr := strings.Join(want, ",")
+		if got := strings.Join(wCols, ","); got != wantStr {
+			t.Fatalf("%s window columns = [%s], want [%s]", label, got, wantStr)
+		}
+	}
+	assertWindowCols("empty before ADD COLUMN", []string{"_id", "id", "age", "label", "rn"})
+	if _, err := db.Exec(`ALTER TABLE doc_typed_win ADD COLUMN extra_col TEXT`); err != nil {
+		t.Fatalf("ADD COLUMN extra_col: %v", err)
+	}
+	assertWindowCols("after ADD COLUMN", []string{"_id", "id", "age", "label", "extra_col", "rn"})
+
+	// 16. LIMIT 0 ColumnTypes().DatabaseTypeName() must report exact declared SQL
+	//     types (BIGINT vs INTEGER vs TEXT) from DocumentConstraints.
+	limRows, err := db.Query(`SELECT id, age, label FROM doc_typed_win LIMIT 0`)
+	if err != nil {
+		t.Fatalf("LIMIT 0 query: %v", err)
+	}
+	colTypes, err := limRows.ColumnTypes()
+	_ = limRows.Close()
+	if err != nil {
+		t.Fatalf("ColumnTypes(): %v", err)
+	}
+	wantTypes := []string{"BIGINT", "INTEGER", "TEXT"}
+	if len(colTypes) != len(wantTypes) {
+		t.Fatalf("len(ColumnTypes) = %d, want %d", len(colTypes), len(wantTypes))
+	}
+	for i, wantType := range wantTypes {
+		if got := colTypes[i].DatabaseTypeName(); got != wantType {
+			t.Fatalf("col[%d] DatabaseTypeName() = %q, want %q", i, got, wantType)
+		}
+	}
+	starLimRows, err := db.Query(`SELECT * FROM doc_typed_win LIMIT 0`)
+	if err != nil {
+		t.Fatalf("SELECT * LIMIT 0 query: %v", err)
+	}
+	starColTypes, err := starLimRows.ColumnTypes()
+	_ = starLimRows.Close()
+	if err != nil {
+		t.Fatalf("SELECT * ColumnTypes(): %v", err)
+	}
+	if len(starColTypes) < 3 || starColTypes[0].DatabaseTypeName() != "BIGINT" || starColTypes[1].DatabaseTypeName() != "INTEGER" || starColTypes[2].DatabaseTypeName() != "TEXT" {
+		got := make([]string, len(starColTypes))
+		for i, ct := range starColTypes {
+			got[i] = ct.DatabaseTypeName()
+		}
+		t.Fatalf("SELECT * LIMIT 0 types = %v, want prefix [BIGINT INTEGER TEXT]", got)
+	}
 }

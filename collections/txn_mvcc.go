@@ -8566,7 +8566,9 @@ func (tx *Transaction) RollbackToSavepoint(name string) error {
 			return false
 		} else {
 			cleanups = st.drainAndClearRebaseBatchesLocked(cleanups)
-			if st.view == nil && st.nativeIncarnation == 0 && st.legacyDomain == nil {
+			if st.view == nil && st.nativeIncarnation == 0 && (st.legacyDomain == nil ||
+				(tx.manager != nil && tx.manager.nativeJSON == nil &&
+					normalizedDocumentFormat(st.origMeta.Options.DocumentFormat) == DocumentFormatTemplateV1)) {
 				putTxnCollectionState(st)
 				return false
 			}

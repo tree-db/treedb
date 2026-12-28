@@ -385,6 +385,35 @@ func TestCreateTableUniqueConstraints(t *testing.T) {
 			// On legacy non-WAL template-v1, metadata-only DROP CONSTRAINT commits atomically
 			// while row writes remain unsupported (ErrTxnUnsupportedSchema).
 			if tc.name == "template_v1" {
+				// Savepoint rollback of metadata-only template-v1 DROP CONSTRAINT must
+				// remove the viewless state so subsequent SELECT returns ErrTxnUnsupportedSchema
+				// and the constraint remains intact.
+				txTplSP, err := docDB2.Begin()
+				if err != nil {
+					t.Fatalf("BEGIN txTplSP: %v", err)
+				}
+				if _, err := txTplSP.Exec(`SAVEPOINT sp_tpl`); err != nil {
+					_ = txTplSP.Rollback()
+					t.Fatalf("SAVEPOINT sp_tpl: %v", err)
+				}
+				if _, err := txTplSP.Exec(`ALTER TABLE doc_like_u DROP CONSTRAINT "` + likeIdxName + `"`); err != nil {
+					_ = txTplSP.Rollback()
+					t.Fatalf("txTplSP DROP CONSTRAINT: %v", err)
+				}
+				if _, err := txTplSP.Exec(`ROLLBACK TO SAVEPOINT sp_tpl`); err != nil {
+					_ = txTplSP.Rollback()
+					t.Fatalf("ROLLBACK TO SAVEPOINT sp_tpl: %v", err)
+				}
+				var spCnt int64
+				if err := txTplSP.QueryRow(`SELECT COUNT(*) FROM doc_like_u`).Scan(&spCnt); !errors.Is(err, collections.ErrTxnUnsupportedSchema) {
+					_ = txTplSP.Rollback()
+					t.Fatalf("txTplSP SELECT after ROLLBACK TO SAVEPOINT: got %v, want ErrTxnUnsupportedSchema", err)
+				}
+				_ = txTplSP.Rollback()
+				if _, err := docDB2.Exec(`INSERT INTO doc_like_u (code) VALUES ('k1')`); !errors.Is(err, collections.ErrUniqueIndexConflict) {
+					t.Fatalf("expected constraint intact after savepoint rollback, got %v", err)
+				}
+
 				txTpl, err := docDB2.Begin()
 				if err != nil {
 					t.Fatalf("BEGIN txTpl: %v", err)

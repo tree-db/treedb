@@ -376,10 +376,11 @@ func isCheapPositiveLikeZonePred(zp collections.ColumnZonePredicate) bool {
 }
 
 // evalPartDictLikePrefilter evaluates deferred expensive positive dict-LIKE
-// predicates at the scanner's dictionary stage, caching built SIMD LUTs on c
-// so surviving parts reuse them without rescanning DictArena. Cheap positive
-// LIKE predicates (exact/prefix/match-all) stay in the zone phase and are
-// skipped here so they can reject parts ahead of large NOT LIKE scans.
+// predicates first at the scanner's dictionary stage, and only evaluates
+// negated NOT LIKE predicates once all positive checks pass, caching built
+// SIMD LUTs and hit counts on c so surviving parts reuse them without
+// rescanning DictArena. Cheap positive LIKE predicates (exact/prefix/match-all)
+// stay in the zone phase and are skipped here.
 // Returns false to prune a zero-hit part before row-code or payload decoding.
 func (c *columnarPartLUTCache) evalPartDictLikePrefilter(
 	colNames []string,
@@ -390,21 +391,17 @@ func (c *columnarPartLUTCache) evalPartDictLikePrefilter(
 ) bool {
 	canCache := gen != 0 || partID != 0
 	initialized := false
-	for i := range preds {
-		p := &preds[i]
-		if (p.kind != colPredDictLike && p.kind != colPredDictMultiLike) || p.negated || isCheapPositiveDictLikePred(p) {
-			continue
-		}
+	evalOne := func(i int, p *columnarFastPred) (keep bool, handled bool) {
 		if p.slotIdx < 0 || p.slotIdx >= len(colNames) {
-			continue
+			return true, false
 		}
 		col, ok := lookup(colNames[p.slotIdx])
 		if !ok {
-			continue
+			return true, false
 		}
 		dLen := dictColumnLen(&col)
 		if dLen == 0 {
-			return false
+			return false, true
 		}
 		if !initialized {
 			c.valid = false
@@ -442,10 +439,32 @@ func (c *columnarPartLUTCache) evalPartDictLikePrefilter(
 			c.partIdx = partIdx
 			c.gen = gen
 			c.partID = partID
-			return false
+			return false, true
 		}
 		c.luts[i] = buf
 		c.lutHits[i] = hits
+		return true, true
+	}
+	// Stage 1: deferred expensive positive LIKE checks (reject zero-hit parts
+	// before touching any negated NOT LIKE dictionary).
+	for i := range preds {
+		p := &preds[i]
+		if (p.kind != colPredDictLike && p.kind != colPredDictMultiLike) || p.negated || isCheapPositiveDictLikePred(p) {
+			continue
+		}
+		if keep, _ := evalOne(i, p); !keep {
+			return false
+		}
+	}
+	// Stage 2: negated NOT LIKE checks only after all positive LIKE checks pass.
+	for i := range preds {
+		p := &preds[i]
+		if (p.kind != colPredDictLike && p.kind != colPredDictMultiLike) || !p.negated {
+			continue
+		}
+		if keep, _ := evalOne(i, p); !keep {
+			return false
+		}
 	}
 	if initialized {
 		c.valid = canCache
@@ -1560,15 +1579,33 @@ func (cp *CompiledPlan) execColumnarGroupBy(
 	hasFastFilter := hasPushedFilter && !hasResidualFilter
 	isCountOnlyFastPath := len(cp.groupKeys) == 0 && len(cp.preProject) == 0 && len(cp.groupAggs) == 1 && cp.groupAggs[0].op == AggCountStar && hasFastFilter
 	allowRawDictCallbacks := isCountOnlyFastPath && maxScan <= 0 && cp.allowsRawDictFilterCallbacks(ctx)
-	if isCountOnlyFastPath && maxScan <= 0 && allowRawDictCallbacks && len(zonePreds) > 0 && fastFilterHasDictPred(fastFilter) {
-		filteredZone := make([]collections.ColumnZonePredicate, 0, len(zonePreds))
+	if isCountOnlyFastPath && len(zonePreds) > 0 {
+		// Stage cheap zone predicates (non-LIKE and exact/prefix/match-all
+		// positive LIKE) ahead of expensive LIKE checks. When PartDictFilter is
+		// active, defer both expensive positive LIKE and negated NOT LIKE into
+		// its staged callback so zero-hit positive LIKE rejects before scanning
+		// wide NOT LIKE dictionaries; otherwise keep all LIKE checks in zone
+		// order [cheap, expensive positive LIKE, negated NOT LIKE].
+		dropExpensiveLike := allowRawDictCallbacks && fastFilterHasDictPred(fastFilter)
+		cheapZone := make([]collections.ColumnZonePredicate, 0, len(zonePreds))
+		var posLikeZone, negLikeZone []collections.ColumnZonePredicate
 		for _, zp := range zonePreds {
-			if zp.Op == collections.ColumnZoneOpLike && !zp.Negated && !isCheapPositiveLikeZonePred(zp) {
+			if zp.Op != collections.ColumnZoneOpLike || isCheapPositiveLikeZonePred(zp) {
+				cheapZone = append(cheapZone, zp)
 				continue
 			}
-			filteredZone = append(filteredZone, zp)
+			if dropExpensiveLike {
+				continue
+			}
+			if zp.Negated {
+				negLikeZone = append(negLikeZone, zp)
+			} else {
+				posLikeZone = append(posLikeZone, zp)
+			}
 		}
-		zonePreds = filteredZone
+		cheapZone = append(cheapZone, posLikeZone...)
+		cheapZone = append(cheapZone, negLikeZone...)
+		zonePreds = cheapZone
 	}
 	if hasPushedFilter {
 		bindColumnarFastPredsToZone(fastFilter, cp.columnarFields, zonePreds)

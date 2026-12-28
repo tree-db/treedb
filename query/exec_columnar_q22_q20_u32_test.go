@@ -864,6 +864,29 @@ func TestCountOnly_CheapPositiveLikeKeptInZoneAndSkippedByPartDictFilter(t *test
 		t.Fatalf("expected deferred substring Title LIKE LUT with 1 hit, got lut_nil=%v hits=%d", cache.luts[1] == nil, cache.lutHits[1])
 	}
 
+	// Verify Stage 1 (deferred positive LIKE) rejects before Stage 2 (negated
+	// NOT LIKE) even when the negated predicate appears first in preds.
+	predsOrdered := []columnarFastPred{
+		{kind: colPredDictLike, slotIdx: 0, negated: true, likeFast: likeFastContains, likeNeedle: []byte("excl")},
+		{kind: colPredDictLike, slotIdx: 1, likeFast: likeFastContains, likeNeedle: []byte("absent")},
+	}
+	var stageCache columnarPartLUTCache
+	lookedUpNeg := false
+	okStage := stageCache.evalPartDictLikePrefilter([]string{"Big", "Title"}, predsOrdered, 5, 13, 0, func(name string) (collections.ProjectedColumnSlice, bool) {
+		switch name {
+		case "Big":
+			lookedUpNeg = true
+			return collections.ProjectedColumnSlice{Name: "Big", Kind: collections.ProjectedColumnString, Dict: []string{"ok", "excl"}}, true
+		case "Title":
+			return collections.ProjectedColumnSlice{Name: "Title", Kind: collections.ProjectedColumnString, Dict: []string{"other"}}, true
+		default:
+			return collections.ProjectedColumnSlice{}, false
+		}
+	})
+	if okStage || lookedUpNeg {
+		t.Fatalf("expected zero-hit positive LIKE to reject before looking up negated NOT LIKE dict (ok=%v lookedUpNeg=%v)", okStage, lookedUpNeg)
+	}
+
 	// End-to-end: Kind LIKE 'rare:%' (prefix) before BigText NOT LIKE '%excluded%'
 	// rejects the part cleanly in the zone phase with 0 rows examined.
 	ctx := context.Background()

@@ -2988,7 +2988,17 @@ func (cp *CompiledPlan) execColumnarDictKeyPartitionedCountDistinct(
 			} else if workerSelRows != nil {
 				selRows = workerSelRows[workerID][:0]
 			}
-			if useLazyDictLike {
+			if cachedLUTs, cachedOrder, cached := preFilter.consumeCachedActiveLUTs(workerID, batch); cached {
+				matched = evalColumnarDictFilterMaskWithLUTs(batch, fastFilter, cachedLUTs, cachedOrder, selRows)
+				if sc != nil {
+					sc.selRows = matched[:0]
+				} else if workerSelRows != nil {
+					workerSelRows[workerID] = matched[:0]
+				}
+				if len(matched) == 0 {
+					return nil
+				}
+			} else if useLazyDictLike {
 				if cachedLUTs, preToFull := preFilter.cachedLUTsForPart(workerID, batch); len(cachedLUTs) > 0 {
 					workerLazyCaches[workerID].seedCachedLUTs(batch, fastFilter, cachedLUTs, preToFull)
 				}

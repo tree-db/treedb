@@ -14484,7 +14484,7 @@ func typedColumnAdapterScanZeroCopyGranulesWithCache(
 				dst.DictSorted = col.cachedProjectedDict.sorted
 				dst.DictImmutable = len(col.cachedProjectedDict.dictOffsets) > 1
 				if len(col.cachedProjectedDict.dictOffsets) > 1 {
-					dst.DictNoNewlineCache = &col.cachedProjectedDict.hasNewline
+					dst.dictCachedDict = col.cachedProjectedDict
 				}
 				if scratch.populateDictRuneLens {
 					if !dst.DictAllASCII {
@@ -14761,7 +14761,7 @@ func attachProjectedColumnDictForZeroCopy(
 		dst.DictSorted = col.cachedProjectedDict.sorted
 		dst.DictImmutable = len(col.cachedProjectedDict.dictOffsets) > 1
 		if len(col.cachedProjectedDict.dictOffsets) > 1 {
-			dst.DictNoNewlineCache = &col.cachedProjectedDict.hasNewline
+			dst.dictCachedDict = col.cachedProjectedDict
 		}
 		if scratch.populateDictRuneLens {
 			if !dst.DictAllASCII {
@@ -15477,7 +15477,7 @@ func typedColumnAdapterDecodeProjectedBatchWithCacheAndSkip(
 					dst.DictSorted = col.cachedProjectedDict.sorted
 					dst.DictImmutable = len(col.cachedProjectedDict.dictOffsets) > 1
 					if len(col.cachedProjectedDict.dictOffsets) > 1 {
-						dst.DictNoNewlineCache = &col.cachedProjectedDict.hasNewline
+						dst.dictCachedDict = col.cachedProjectedDict
 					}
 					if scratch.populateDictRuneLens {
 						if !dst.DictAllASCII {

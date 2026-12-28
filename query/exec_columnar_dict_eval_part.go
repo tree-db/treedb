@@ -2697,23 +2697,7 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitioned(
 		// skips per-string path/query scanning entirely.
 		dictNoNewline := false
 		if isFastURLHost && hasFlat && len(dictArena) > 0 && (!filtered || len(matched) >= batch.Rows/4) {
-			if st := keyCol.DictNoNewlineCache; st != nil {
-				switch st.Load() {
-				case 1:
-					dictNoNewline = true
-				case 2:
-					dictNoNewline = false
-				default:
-					if bytes.IndexByte(dictArena, '\n') < 0 {
-						st.Store(1)
-						dictNoNewline = true
-					} else {
-						st.Store(2)
-					}
-				}
-			} else {
-				dictNoNewline = bytes.IndexByte(dictArena, '\n') < 0
-			}
+			dictNoNewline = keyCol.DictHasNoNewline()
 		}
 
 		rowArena := &workerRowArenas[workerID]

@@ -46,4 +46,39 @@ func TestColumnBlockCachedDict_EnsureNoNewline(t *testing.T) {
 	if got := empty.hasNewline.Load(); got != 1 {
 		t.Fatalf("empty dict hasNewline=%d want 1", got)
 	}
+
+	// Verify ProjectedColumnSlice.DictHasNoNewline() lazily populates and reuses
+	// the private cached dictionary state, and falls back to scanning uncached arenas.
+	cachedClean := &columnBlockCachedDict{dictArena: []byte("https://example.com/a")}
+	sClean := ProjectedColumnSlice{DictArena: cachedClean.dictArena, dictCachedDict: cachedClean}
+	if cachedClean.hasNewline.Load() != 0 {
+		t.Fatalf("expected unknown initial state, got %d", cachedClean.hasNewline.Load())
+	}
+	if !sClean.DictHasNoNewline() || cachedClean.hasNewline.Load() != 1 {
+		t.Fatalf("first cached clean call failed: state=%d", cachedClean.hasNewline.Load())
+	}
+	// Mutating a second slice sharing the same cached dictionary must reuse cached state 1.
+	sClean2 := ProjectedColumnSlice{DictArena: cachedClean.dictArena, dictCachedDict: cachedClean}
+	if !sClean2.DictHasNoNewline() || cachedClean.hasNewline.Load() != 1 {
+		t.Fatalf("second cached clean call failed: state=%d", cachedClean.hasNewline.Load())
+	}
+
+	cachedNL := &columnBlockCachedDict{dictArena: []byte("https://example.com/a\nb")}
+	sNL := ProjectedColumnSlice{DictArena: cachedNL.dictArena, dictCachedDict: cachedNL}
+	if sNL.DictHasNoNewline() || cachedNL.hasNewline.Load() != 2 {
+		t.Fatalf("first cached newline call failed: state=%d", cachedNL.hasNewline.Load())
+	}
+	if sNL.DictHasNoNewline() || cachedNL.hasNewline.Load() != 2 {
+		t.Fatalf("second cached newline call failed: state=%d", cachedNL.hasNewline.Load())
+	}
+
+	// Uncached fallback.
+	uncachedClean := ProjectedColumnSlice{DictArena: []byte("https://example.com/x")}
+	if !uncachedClean.DictHasNoNewline() {
+		t.Fatal("uncached clean slice expected true")
+	}
+	uncachedNL := ProjectedColumnSlice{DictArena: []byte("https://example.com/x\ny")}
+	if uncachedNL.DictHasNoNewline() {
+		t.Fatal("uncached newline slice expected false")
+	}
 }

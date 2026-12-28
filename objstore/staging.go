@@ -93,14 +93,24 @@ type StageDirOptions struct {
 // Callers passing an explicit option should trim it at the API boundary; this
 // helper preserves trailing spaces so os.TempDir() values are validated verbatim.
 func ValidateStagingRootAgainstDirs(stagingRoot string, dbDirs []string) error {
+	return validateStagingRootAgainstDirsCtx(context.Background(), stagingRoot, dbDirs)
+}
+
+func validateStagingRootAgainstDirsCtx(ctx context.Context, stagingRoot string, dbDirs []string) error {
 	if stagingRoot == "" {
 		return nil
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	resolvedStage, err := resolvePathWithMissingTail(stagingRoot)
 	if err != nil {
 		return fmt.Errorf("objstore: resolve snapshot staging root %q: %w", stagingRoot, err)
 	}
 	for _, dbDir := range dbDirs {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if dbDir == "" {
 			continue
 		}
@@ -108,7 +118,7 @@ func ValidateStagingRootAgainstDirs(stagingRoot string, dbDirs []string) error {
 		if err != nil {
 			return fmt.Errorf("objstore: resolve database directory %q: %w", dbDir, err)
 		}
-		inside, relErr := isSameOrWithinDir(resolvedDB, resolvedStage)
+		inside, relErr := isSameOrWithinDirCtx(ctx, resolvedDB, resolvedStage)
 		if relErr != nil {
 			return fmt.Errorf("objstore: validate snapshot staging root %q against %q: %w", stagingRoot, dbDir, relErr)
 		}
@@ -293,6 +303,13 @@ func hasDistinctWindowsVolumes(baseVol, targetVol string) bool {
 }
 
 func isSameOrWithinDir(baseDir, targetDir string) (bool, error) {
+	return isSameOrWithinDirCtx(context.Background(), baseDir, targetDir)
+}
+
+func isSameOrWithinDirCtx(ctx context.Context, baseDir, targetDir string) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
 	baseClean := filepath.Clean(baseDir)
 	targetClean := filepath.Clean(targetDir)
 	if !hasDistinctWindowsVolumes(filepath.VolumeName(baseClean), filepath.VolumeName(targetClean)) {
@@ -316,6 +333,9 @@ func isSameOrWithinDir(baseDir, targetDir string) (bool, error) {
 	var targetAncestors []os.FileInfo
 	cur := targetClean
 	for {
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
 		curInfo, statErr := os.Stat(cur)
 		if statErr == nil {
 			if sameFileFunc(curInfo, baseInfo) {
@@ -336,6 +356,9 @@ func isSameOrWithinDir(baseDir, targetDir string) (bool, error) {
 	}
 	matched := false
 	walkErr := filepath.WalkDir(baseClean, func(p string, entry fs.DirEntry, wErr error) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if wErr != nil {
 			if errors.Is(wErr, os.ErrNotExist) {
 				return nil
@@ -693,9 +716,12 @@ func StageSnapshotDir(ctx context.Context, dbDir string, opts StageDirOptions) (
 		// Reject staging roots (including the default OS temp dir) equal to or
 		// beneath dbDir BEFORE running Checkpoint or creating any directory
 		// inside dbDir.
-		if err := ValidateStagingRootAgainstDirs(effectiveRoot, []string{dbDir}); err != nil {
+		if err := validateStagingRootAgainstDirsCtx(ctx, effectiveRoot, []string{dbDir}); err != nil {
 			return "", nil, err
 		}
+	}
+	if err := ctx.Err(); err != nil {
+		return "", nil, err
 	}
 	if opts.Checkpoint != nil {
 		if err := opts.Checkpoint(ctx); err != nil {
@@ -714,7 +740,7 @@ func StageSnapshotDir(ctx context.Context, dbDir string, opts StageDirOptions) (
 	if effectiveRoot != "" {
 		// Re-validate against the resolved source DB directory BEFORE creating
 		// any directory inside dbDir.
-		if err := ValidateStagingRootAgainstDirs(effectiveRoot, []string{resolvedDir}); err != nil {
+		if err := validateStagingRootAgainstDirsCtx(ctx, effectiveRoot, []string{resolvedDir}); err != nil {
 			return "", nil, err
 		}
 	}
@@ -727,7 +753,7 @@ func StageSnapshotDir(ctx context.Context, dbDir string, opts StageDirOptions) (
 		if err != nil {
 			return "", nil, err
 		}
-		if inside, relErr := isSameOrWithinDir(resolvedDir, resolvedStageRoot); relErr != nil {
+		if inside, relErr := isSameOrWithinDirCtx(ctx, resolvedDir, resolvedStageRoot); relErr != nil {
 			return "", nil, fmt.Errorf("objstore: validate snapshot staging root %q: %w", stagingRoot, relErr)
 		} else if inside {
 			return "", nil, fmt.Errorf("objstore: snapshot staging root %q must not be equal to or inside source database directory %q", stagingRoot, resolvedDir)
@@ -740,7 +766,7 @@ func StageSnapshotDir(ctx context.Context, dbDir string, opts StageDirOptions) (
 		if err != nil {
 			return "", nil, err
 		}
-		if inside, relErr := isSameOrWithinDir(resolvedDir, resolvedTmp); relErr != nil {
+		if inside, relErr := isSameOrWithinDirCtx(ctx, resolvedDir, resolvedTmp); relErr != nil {
 			return "", nil, fmt.Errorf("objstore: validate snapshot staging root %q: %w", effectiveRoot, relErr)
 		} else if inside {
 			return "", nil, fmt.Errorf("objstore: snapshot staging root %q must not be equal to or inside source database directory %q", effectiveRoot, resolvedDir)

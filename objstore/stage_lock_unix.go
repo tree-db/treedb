@@ -861,7 +861,7 @@ func removeStageDirContentsThenDir(stageDir string, expectedInfo os.FileInfo, ex
 // nonce/identity, FIFO, or symlink is left untouched and (false, nil) is
 // returned. Once the nonce file is unlinked, a defer restores it on the pinned
 // dirFD on every unsuccessful return path.
-func removeStageDirContentsThenDirState(stageDir string, expectedInfo os.FileInfo, expectedNonce, existingReapDir, existingReapEntry string, existingReapDirInfo os.FileInfo, removeOwnerLock func() error) (stageCleanupResult, error) {
+func removeStageDirContentsThenDirState(stageDir string, expectedInfo os.FileInfo, expectedNonce, existingReapDir, existingReapEntry string, existingReapDirInfo os.FileInfo, removeOwnerLock func() error) (res stageCleanupResult, retErr error) {
 	if existingReapDir != "" && existingReapEntry != "" {
 		return finishQuarantinedStageRemovalUnix(existingReapDir, existingReapEntry, existingReapDirInfo, expectedInfo, expectedNonce, false, removeOwnerLock)
 	}
@@ -894,7 +894,9 @@ func removeStageDirContentsThenDirState(stageDir string, expectedInfo os.FileInf
 	// quarantine errors).
 	defer func() {
 		if removedNonce && !removed {
-			_ = restoreStageDirNonceFD(dirFD, expectedNonce)
+			if restoreErr := restoreStageDirNonceFD(dirFD, expectedNonce); restoreErr != nil {
+				retErr = errors.Join(retErr, restoreErr)
+			}
 		}
 	}()
 
@@ -1110,7 +1112,7 @@ func removeStageDirContentsThenDirState(stageDir string, expectedInfo os.FileInf
 	return stageCleanupResult{removed: true, lockRemoved: true}, nil
 }
 
-func finishQuarantinedStageRemovalUnix(reapDir, reapEntry string, expectedReapInfo, expectedInfo os.FileInfo, expectedNonce string, verifiedByOwnerRecord bool, removeOwnerLock func() error) (stageCleanupResult, error) {
+func finishQuarantinedStageRemovalUnix(reapDir, reapEntry string, expectedReapInfo, expectedInfo os.FileInfo, expectedNonce string, verifiedByOwnerRecord bool, removeOwnerLock func() error) (res stageCleanupResult, retErr error) {
 	parentPath := filepath.Dir(reapDir)
 	reapBase := filepath.Base(reapDir)
 	parentFD, err := openDirNoFollow(parentPath)
@@ -1171,7 +1173,9 @@ func finishQuarantinedStageRemovalUnix(reapDir, reapEntry string, expectedReapIn
 	)
 	defer func() {
 		if removedNonce && !removed {
-			_ = restoreStageDirNonceFD(dirFD, expectedNonce)
+			if restoreErr := restoreStageDirNonceFD(dirFD, expectedNonce); restoreErr != nil {
+				retErr = errors.Join(retErr, restoreErr)
+			}
 		}
 	}()
 
@@ -1189,9 +1193,26 @@ func finishQuarantinedStageRemovalUnix(reapDir, reapEntry string, expectedReapIn
 	if err != nil {
 		return stageCleanupResult{reapDir: reapDir, reapEntry: reapEntry, reapDirInfo: expectedReapInfo}, err
 	}
+	if nonceStatus == stageNonceMissing && !verifiedByOwnerRecord && expectedNonce != "" {
+		// On in-process retry after a failed final rmdir and failed nonce
+		// restore, accept the missing nonce only if the sibling .owner record
+		// binds this exact wrapper, stage identity, and expected nonce.
+		rawOwner, exists, ownerErr := readOptionalRegularFile(stageReapOwnerPath(reapDir), maxStageOwnerRecordBytes)
+		if ownerErr == nil && exists {
+			if rec, ok := parseStageReapOwnerRecord(string(rawOwner)); ok &&
+				uint64(reapSt.Dev) == rec.reapDev &&
+				uint64(reapSt.Ino) == rec.reapIno &&
+				uint64(st.Dev) == rec.stageDev &&
+				uint64(st.Ino) == rec.stageIno &&
+				rec.nonce == expectedNonce {
+				verifiedByOwnerRecord = true
+			}
+		}
+	}
 	// Accept a missing nonce inside quarantine ONLY when the restart-safe
 	// sibling .owner record already binds reap_dev:reap_ino, stage_dev:stage_ino,
-	// stage_base, and nonce (covering SIGKILL between nonce unlink and rmdir).
+	// stage_base, and nonce (covering SIGKILL or failed nonce restore between
+	// nonce unlink and rmdir).
 	if nonceStatus == stageNonceMismatch || (nonceStatus == stageNonceMissing && !verifiedByOwnerRecord) {
 		return stageCleanupResult{}, nil
 	}

@@ -2017,3 +2017,108 @@ func TestStageSnapshot_OnCleanupErrorPanicReleasesOwnerLockForSweep(t *testing.T
 		t.Fatalf("expected sweeper to reclaim stage after OnCleanupError panic (1, nil), got (%d, %v)", removed, sweepErr)
 	}
 }
+
+func TestStageSnapshot_RetryQuarantinedStageWithMissingNonceViaOwnerRecord(t *testing.T) {
+	base := t.TempDir()
+	dbDir := filepath.Join(base, "db")
+	d := openStagingTestDB(t, dbDir)
+	defer func() { _ = d.Close() }()
+
+	stagingRoot := filepath.Join(base, "stage-root")
+	if err := os.MkdirAll(stagingRoot, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	var cleanupErrs []error
+	staged, cleanup, err := StageSnapshotDir(context.Background(), dbDir, StageDirOptions{
+		StagingRoot:    stagingRoot,
+		Checkpoint:     func(context.Context) error { return d.Checkpoint() },
+		OnCleanupError: func(e error) { cleanupErrs = append(cleanupErrs, e) },
+	})
+	if err != nil {
+		t.Fatalf("StageSnapshotDir: %v", err)
+	}
+	lockPath := stageOwnerLockPath(filepath.Dir(staged))
+
+	origRemove := removeStageDirAtFunc
+	origWriter := writeStageDirNonceFile
+	rmdirErr := errors.New("final rmdir transient")
+	restoreErr := errors.New("nonce restore transient")
+	failOnce := true
+	removeStageDirAtFunc = func(parentFD int, base string) error {
+		if failOnce {
+			failOnce = false
+			return rmdirErr
+		}
+		return origRemove(parentFD, base)
+	}
+	writeStageDirNonceFile = func(*os.File, string) error { return restoreErr }
+	t.Cleanup(func() {
+		removeStageDirAtFunc = origRemove
+		writeStageDirNonceFile = origWriter
+	})
+
+	// Call 1: final rmdir fails AND nonce restore fails; both errors are joined
+	// and reported, leaving the quarantined stage without .treedb-stage-nonce
+	// but with its validated sibling .owner record intact.
+	cleanup()
+	if len(cleanupErrs) != 1 || !errors.Is(cleanupErrs[0], rmdirErr) || !errors.Is(cleanupErrs[0], restoreErr) {
+		t.Fatalf("expected joined (rmdirErr, restoreErr), got %v", cleanupErrs)
+	}
+
+	// Call 2: in-process retry MUST validate .owner and finish removing the
+	// quarantined stage, wrapper, .owner, and .lock.
+	cleanup()
+	if _, statErr := os.Stat(lockPath); !os.IsNotExist(statErr) {
+		t.Fatalf("expected owner lock removed after retry via .owner, statErr=%v", statErr)
+	}
+	entries, readErr := os.ReadDir(stagingRoot)
+	if readErr != nil {
+		t.Fatal(readErr)
+	}
+	for _, entry := range entries {
+		if strings.HasPrefix(entry.Name(), snapshotStageDirPrefix) || strings.HasPrefix(entry.Name(), stageReapDirPrefix) {
+			t.Fatalf("expected %q removed after retry via .owner", entry.Name())
+		}
+	}
+}
+
+func TestStageSnapshot_CanceledContextSkipsCheckpoint(t *testing.T) {
+	base := t.TempDir()
+	dbDir := filepath.Join(base, "db")
+	if err := os.MkdirAll(filepath.Join(dbDir, "value_vlog"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	stagingRoot := filepath.Join(base, "stage-root")
+	if err := os.MkdirAll(stagingRoot, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	// (a) Pre-canceled context never invokes Checkpoint.
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	called := false
+	if _, _, err := StageSnapshotDir(ctx, dbDir, StageDirOptions{
+		StagingRoot: stagingRoot,
+		Checkpoint: func(context.Context) error {
+			called = true
+			return nil
+		},
+	}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got %v", err)
+	}
+	if called {
+		t.Fatal("expected Checkpoint not to be called on canceled context")
+	}
+
+	// (b) Canceling ctx inside identity walk stops validation promptly.
+	ctx2, cancel2 := context.WithCancel(context.Background())
+	origSame := sameFileFunc
+	sameFileFunc = func(a, b os.FileInfo) bool {
+		cancel2()
+		return origSame(a, b)
+	}
+	t.Cleanup(func() { sameFileFunc = origSame })
+	if _, err := isSameOrWithinDirCtx(ctx2, dbDir, stagingRoot); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected isSameOrWithinDirCtx to abort with context.Canceled, got %v", err)
+	}
+}

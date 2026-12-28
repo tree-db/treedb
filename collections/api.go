@@ -7143,6 +7143,24 @@ func (c *Collection) DropIndexes(names []string) (*CollectionMeta, error) {
 	return c.dropIndexes(nameSet, false)
 }
 
+// DropConstraintIndexes atomically drops the named indexes only if every target
+// is still a UNIQUE constraint-backed index under the collections schema lock.
+// If any target was concurrently replaced by a non-constraint or non-unique
+// index, it returns ErrTxnConflict without modifying collection metadata.
+func (c *Collection) DropConstraintIndexes(names []string) (*CollectionMeta, error) {
+	if len(names) == 0 {
+		return nil, ErrIndexNotFound
+	}
+	nameSet := make(map[string]struct{}, len(names))
+	for _, name := range names {
+		if err := ValidateIndexName(name); err != nil {
+			return nil, err
+		}
+		nameSet[name] = struct{}{}
+	}
+	return c.dropIndexesWithConstraintCheck(nameSet, false, nil, true)
+}
+
 func (c *Collection) DropAllIndexes() (*CollectionMeta, error) {
 	return c.dropIndexes(nil, true)
 }
@@ -7152,6 +7170,10 @@ func (c *Collection) dropIndexes(names map[string]struct{}, all bool) (*Collecti
 }
 
 func (c *Collection) dropIndexesWithReplay(names map[string]struct{}, all bool, appliedIntent *backenddb.CommandWALIntent) (*CollectionMeta, error) {
+	return c.dropIndexesWithConstraintCheck(names, all, appliedIntent, false)
+}
+
+func (c *Collection) dropIndexesWithConstraintCheck(names map[string]struct{}, all bool, appliedIntent *backenddb.CommandWALIntent, requireConstraintUnique bool) (*CollectionMeta, error) {
 	if c == nil {
 		return nil, errCollectionNil
 	}
@@ -7159,7 +7181,7 @@ func (c *Collection) dropIndexesWithReplay(names map[string]struct{}, all bool, 
 		if c.manager.isClosing() {
 			return nil, backenddb.ErrClosed
 		}
-		return c.nativeMutateIndexes(nil, names, all)
+		return c.nativeMutateIndexesWithConstraintCheck(nil, names, all, requireConstraintUnique)
 	}
 	if c.db == nil {
 		return nil, errCollectionDBNil
@@ -7206,6 +7228,9 @@ func (c *Collection) dropIndexesWithReplay(names map[string]struct{}, all bool, 
 			continue
 		}
 		if _, ok := names[idx.Name]; ok {
+			if requireConstraintUnique && (!idx.Constraint || !idx.Unique) {
+				return nil, fmt.Errorf("%w: index %q is no longer a UNIQUE constraint on %q", ErrTxnConflict, idx.Name, baseMeta.Name)
+			}
 			dropped++
 			clearedRootNames = append(clearedRootNames, collectionSecondaryRootName(baseMeta.Name, idx.Name))
 			continue

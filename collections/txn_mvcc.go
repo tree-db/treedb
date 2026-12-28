@@ -3558,15 +3558,16 @@ type txnSavepointCollection struct {
 // TxnStagedDDLState summarizes the staged DDL overlay state of a collection
 // inside an active Transaction.
 type TxnStagedDDLState struct {
-	Name          string
-	Meta          CollectionMeta
-	OrigMeta      CollectionMeta
-	StagedCreated bool
-	StagedDropped bool
-	SchemaAltered bool
-	IndexAltered  bool
-	ExistedInSnap bool
-	HasWrites     bool
+	Name           string
+	Meta           CollectionMeta
+	OrigMeta       CollectionMeta
+	StagedCreated  bool
+	StagedDropped  bool
+	SchemaAltered  bool
+	IndexAltered   bool
+	ExistedInSnap  bool
+	HasWrites      bool
+	DroppedIndexes []string
 }
 
 type txnSavepoint struct {
@@ -11363,7 +11364,8 @@ func (tx *Transaction) commitLegacyInnerLocked(ctx context.Context, replayIntent
 		if cat == nil {
 			return ErrTxnConflict
 		}
-		if normalizedDocumentFormat(cat.meta.Options.DocumentFormat) == DocumentFormatTemplateV1 {
+		if normalizedDocumentFormat(cat.meta.Options.DocumentFormat) == DocumentFormatTemplateV1 &&
+			((st.hasWrites && len(st.writes) > 0) || len(st.droppedIndexes) == 0) {
 			return fmt.Errorf("%w: collection %q uses template-v1 document format not supported in legacy multi-document transactions", ErrTxnUnsupportedSchema, colName)
 		}
 		if columnStoreWriteEnabled(cat.meta) || cat.meta.Options.ColumnSidecars != nil {
@@ -11492,6 +11494,9 @@ func (tx *Transaction) commitLegacyInnerLocked(ctx context.Context, replayIntent
 			dropped := 0
 			for _, idx := range meta.Indexes {
 				if _, drop := st.droppedIndexes[idx.Name]; drop {
+					if !idx.Constraint || !idx.Unique {
+						return fmt.Errorf("%w: index %q is no longer a UNIQUE constraint on %q", ErrTxnConflict, idx.Name, meta.Name)
+					}
 					dropped++
 					clearedRootNames = append(clearedRootNames, collectionSecondaryRootName(meta.Name, idx.Name))
 					continue
@@ -12341,15 +12346,53 @@ func (tx *Transaction) StageDropConstraintIndexes(collectionName string, newMeta
 	if tx.opts.ReadOnly {
 		return false, ErrTxnReadOnly
 	}
+	// If the table was created inside this same transaction, Phase 1 publishes
+	// it from st.meta with the constraint already removed.
+	if st := tx.lookupColLocked(collectionName); st != nil && st.stagedCreated {
+		st.meta = *newMeta.copy()
+		st.indexAltered = true
+		return true, nil
+	}
+	// Existing collections can only drop constraints atomically with DML on
+	// non-WAL legacy backends. Fail closed without mutating staged state on
+	// Command-WAL or native backends.
+	if tx.manager == nil || tx.manager.db == nil || tx.manager.db.CommandWALEnabled() || tx.manager.nativeJSON != nil {
+		return false, nil
+	}
 	st, err := tx.ensureCollectionLocked(collectionName)
 	if err != nil {
+		if errors.Is(err, ErrTxnUnsupportedSchema) {
+			col, oErr := tx.manager.OpenCollection(collectionName)
+			if oErr != nil {
+				return false, oErr
+			}
+			origMeta := col.Meta()
+			if normalizedDocumentFormat(origMeta.Options.DocumentFormat) != DocumentFormatTemplateV1 {
+				return false, err
+			}
+			legacyDomain := col.writeDomain
+			if legacyDomain == nil || legacyDomain.dropped.Load() {
+				return false, ErrTxnConflict
+			}
+			st = getTxnCollectionState()
+			st.name = collectionName
+			st.col = col
+			st.meta = *newMeta.copy()
+			st.origMeta = origMeta
+			st.legacyDomain = legacyDomain
+			st.existedInSnap = true
+			st.indexAltered = true
+			st.droppedIndexes = make(map[string]struct{}, len(dropNames))
+			for _, name := range dropNames {
+				st.droppedIndexes[name] = struct{}{}
+			}
+			tx.setColLocked(collectionName, st)
+			return true, nil
+		}
 		return false, err
 	}
 	st.meta = *newMeta.copy()
 	st.indexAltered = true
-	if tx.manager == nil || tx.manager.db == nil || tx.manager.db.CommandWALEnabled() || st.stagedCreated {
-		return false, nil
-	}
 	if st.droppedIndexes == nil {
 		st.droppedIndexes = make(map[string]struct{}, len(dropNames))
 	}
@@ -12501,16 +12544,25 @@ func (tx *Transaction) StagedDDLCollections() []TxnStagedDDLState {
 		if !st.hasStagedDDL() {
 			return true
 		}
+		var droppedList []string
+		if len(st.droppedIndexes) > 0 {
+			droppedList = make([]string, 0, len(st.droppedIndexes))
+			for name := range st.droppedIndexes {
+				droppedList = append(droppedList, name)
+			}
+			sort.Strings(droppedList)
+		}
 		out = append(out, TxnStagedDDLState{
-			Name:          st.name,
-			Meta:          *st.meta.copy(),
-			OrigMeta:      *st.origMeta.copy(),
-			StagedCreated: st.stagedCreated,
-			StagedDropped: st.stagedDropped,
-			SchemaAltered: st.schemaAltered,
-			IndexAltered:  st.indexAltered,
-			ExistedInSnap: st.existedInSnap,
-			HasWrites:     st.hasWrites && len(st.writes) > 0,
+			Name:           st.name,
+			Meta:           *st.meta.copy(),
+			OrigMeta:       *st.origMeta.copy(),
+			StagedCreated:  st.stagedCreated,
+			StagedDropped:  st.stagedDropped,
+			SchemaAltered:  st.schemaAltered,
+			IndexAltered:   st.indexAltered,
+			ExistedInSnap:  st.existedInSnap,
+			HasWrites:      st.hasWrites && len(st.writes) > 0,
+			DroppedIndexes: droppedList,
 		})
 		return true
 	})

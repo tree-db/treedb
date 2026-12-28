@@ -382,14 +382,61 @@ func TestCreateTableUniqueConstraints(t *testing.T) {
 			}
 
 			// Transactional DROP CONSTRAINT: rollback preserves constraint, mixed fails closed, commit drops it.
-			// Note: legacy non-WAL backend (openNonWALBackendTestManager) rejects template-v1
-			// document tables in multi-document transactions (ErrTxnUnsupportedSchema).
+			// On legacy non-WAL template-v1, metadata-only DROP CONSTRAINT commits atomically
+			// while row writes remain unsupported (ErrTxnUnsupportedSchema).
 			if tc.name == "template_v1" {
-				alterMustExec(t, docDB2, `ALTER TABLE doc_like_u DROP CONSTRAINT "`+likeIdxName+`"`)
+				txTpl, err := docDB2.Begin()
+				if err != nil {
+					t.Fatalf("BEGIN txTpl: %v", err)
+				}
+				if _, err := txTpl.Exec(`ALTER TABLE doc_like_u DROP CONSTRAINT "` + likeIdxName + `"`); err != nil {
+					_ = txTpl.Rollback()
+					t.Fatalf("txTpl DROP CONSTRAINT: %v", err)
+				}
+				if err := txTpl.Commit(); err != nil {
+					t.Fatalf("txTpl Commit: %v", err)
+				}
 				if afterLike := createTableLikeMeta(t, docMgr2, "doc_like_u"); len(afterLike.Indexes) != 0 {
-					t.Fatalf("expected doc_like_u constraint dropped, got %+v", afterLike.Indexes)
+					t.Fatalf("expected doc_like_u constraint dropped on template-v1 tx commit, got %+v", afterLike.Indexes)
 				}
 				alterMustExec(t, docDB2, `INSERT INTO doc_like_u (code) VALUES ('k1')`)
+
+				// Verify template-v1 metadata-only tx DROP CONSTRAINT persists across reopen.
+				tplDir := t.TempDir()
+				tplMgr, tplCleanup := openNonWALBackendTestManager(t, tplDir)
+				tplDB := tdbsql.OpenDB(tplMgr)
+				alterMustExec(t, tplDB, `CREATE TABLE doc_tpl_tx (code TEXT UNIQUE) ENGINE = document`)
+				alterMustExec(t, tplDB, `INSERT INTO doc_tpl_tx (code) VALUES ('t1')`)
+				txTplRe, err := tplDB.Begin()
+				if err != nil {
+					_ = tplDB.Close()
+					tplCleanup()
+					t.Fatalf("BEGIN txTplRe: %v", err)
+				}
+				if _, err := txTplRe.Exec(`ALTER TABLE doc_tpl_tx DROP CONSTRAINT doc_tpl_tx_code_key`); err != nil {
+					_ = txTplRe.Rollback()
+					_ = tplDB.Close()
+					tplCleanup()
+					t.Fatalf("txTplRe DROP CONSTRAINT: %v", err)
+				}
+				if err := txTplRe.Commit(); err != nil {
+					_ = tplDB.Close()
+					tplCleanup()
+					t.Fatalf("txTplRe Commit: %v", err)
+				}
+				if err := tplDB.Close(); err != nil {
+					tplCleanup()
+					t.Fatalf("tplDB.Close: %v", err)
+				}
+				tplCleanup()
+				tplMgr2, tplCleanup2 := openNonWALBackendTestManager(t, tplDir)
+				defer tplCleanup2()
+				tplDB2 := tdbsql.OpenDB(tplMgr2)
+				defer func() { _ = tplDB2.Close() }()
+				if afterTpl := createTableLikeMeta(t, tplMgr2, "doc_tpl_tx"); len(afterTpl.Indexes) != 0 {
+					t.Fatalf("expected doc_tpl_tx constraint absent after reopen, got %+v", afterTpl.Indexes)
+				}
+				alterMustExec(t, tplDB2, `INSERT INTO doc_tpl_tx (code) VALUES ('t1')`)
 				return
 			}
 			txMix, err := docDB2.Begin()
@@ -531,8 +578,127 @@ func TestCreateTableUniqueConstraints(t *testing.T) {
 				t.Fatalf("expected doc_con_only constraint absent after reopen, got %+v", coMeta2.Indexes)
 			}
 			alterMustExec(t, coDB2, `INSERT INTO doc_con_only (code) VALUES ('c1')`)
+
+			// Concurrent ordinary index added after tx snapshot remains visible to
+			// commit-time constraint/index name collision validation (42P07).
+			ovlDir := t.TempDir()
+			ovlMgr, ovlCleanup := openNonWALBackendTestManager(t, ovlDir)
+			defer ovlCleanup()
+			ovlDB := tdbsql.OpenDB(ovlMgr)
+			defer func() { _ = ovlDB.Close() }()
+			alterMustExec(t, ovlDB, `CREATE TABLE doc_ovl_u (email TEXT UNIQUE) ENGINE = document`+tc.withOpt)
+			ovlC1, err := ovlDB.Conn(ctx)
+			if err != nil {
+				t.Fatalf("ovlDB.Conn(1): %v", err)
+			}
+			defer func() { _ = ovlC1.Close() }()
+			ovlC2, err := ovlDB.Conn(ctx)
+			if err != nil {
+				t.Fatalf("ovlDB.Conn(2): %v", err)
+			}
+			defer func() { _ = ovlC2.Close() }()
+			txOvl, err := ovlC1.BeginTx(ctx, &stdsql.TxOptions{Isolation: stdsql.LevelRepeatableRead})
+			if err != nil {
+				t.Fatalf("BEGIN txOvl: %v", err)
+			}
+			var ovlCnt int64
+			if err := txOvl.QueryRowContext(ctx, `SELECT COUNT(*) FROM doc_ovl_u`).Scan(&ovlCnt); err != nil {
+				_ = txOvl.Rollback()
+				t.Fatalf("txOvl snapshot SELECT: %v", err)
+			}
+			if _, err := ovlC2.ExecContext(ctx, `CREATE INDEX doc_ovl_conc_idx ON doc_ovl_u (email)`); err != nil {
+				_ = txOvl.Rollback()
+				t.Fatalf("ovlC2 concurrent CREATE INDEX: %v", err)
+			}
+			if _, err := txOvl.ExecContext(ctx, `ALTER TABLE doc_ovl_u DROP CONSTRAINT doc_ovl_u_email_key`); err != nil {
+				_ = txOvl.Rollback()
+				t.Fatalf("txOvl DROP CONSTRAINT: %v", err)
+			}
+			if _, err := txOvl.ExecContext(ctx, `CREATE TABLE doc_ovl_new (code TEXT CONSTRAINT doc_ovl_conc_idx UNIQUE) ENGINE = document`+tc.withOpt); err != nil {
+				_ = txOvl.Rollback()
+				t.Fatalf("txOvl CREATE TABLE doc_ovl_new: %v", err)
+			}
+			if err := txOvl.Commit(); err == nil {
+				t.Fatalf("expected SQLSTATE 42P07 on txOvl Commit colliding with concurrent index doc_ovl_conc_idx")
+			} else {
+				var se *tdbsql.SQLStateError
+				if !errors.As(err, &se) || se.Code != "42P07" {
+					t.Fatalf("txOvl Commit error = %v, want SQLSTATE 42P07", err)
+				}
+			}
+
+			// Concurrent replacement of a UNIQUE constraint by an ordinary index of
+			// the same name must fail closed with ErrTxnConflict in both
+			// DropConstraintIndexes and transactional commit.
+			alterMustExec(t, ovlDB, `CREATE TABLE doc_rep_u (email TEXT UNIQUE) ENGINE = document`+tc.withOpt)
+			repCol, err := ovlMgr.OpenCollection("doc_rep_u")
+			if err != nil {
+				t.Fatalf("OpenCollection(doc_rep_u): %v", err)
+			}
+			repTx, err := ovlMgr.BeginTransaction(collections.TransactionOptions{Isolation: collections.IsolationRepeatableRead})
+			if err != nil {
+				t.Fatalf("BeginTransaction(repTx): %v", err)
+			}
+			repMeta := repCol.Meta()
+			repNewMeta := repMeta
+			repNewMeta.Indexes = nil
+			if handled, err := repTx.StageDropConstraintIndexes("doc_rep_u", repNewMeta, []string{"doc_rep_u_email_key"}); err != nil || !handled {
+				_ = repTx.Abort()
+				t.Fatalf("StageDropConstraintIndexes: handled=%v err=%v", handled, err)
+			}
+			if _, err := repCol.DropIndex("doc_rep_u_email_key"); err != nil {
+				_ = repTx.Abort()
+				t.Fatalf("repCol.DropIndex: %v", err)
+			}
+			if _, err := repCol.CreateIndex(collections.IndexDefinition{
+				Name:       "doc_rep_u_email_key",
+				Field:      "email",
+				ValueType:  collections.IndexValueBSONOrderedV2,
+				Components: []collections.IndexComponent{{Field: "email", Direction: collections.IndexDirectionAscending}},
+			}); err != nil {
+				_ = repTx.Abort()
+				t.Fatalf("repCol.CreateIndex ordinary replacement: %v", err)
+			}
+			if _, err := repCol.DropConstraintIndexes([]string{"doc_rep_u_email_key"}); !errors.Is(err, collections.ErrTxnConflict) {
+				_ = repTx.Abort()
+				t.Fatalf("DropConstraintIndexes on replaced ordinary index: got %v, want ErrTxnConflict", err)
+			}
+			if err := repTx.Commit(ctx); !errors.Is(err, collections.ErrTxnConflict) {
+				_ = repTx.Abort()
+				t.Fatalf("repTx.Commit on replaced ordinary index: got %v, want ErrTxnConflict", err)
+			}
+			if rMeta := createTableLikeMeta(t, ovlMgr, "doc_rep_u"); len(rMeta.Indexes) != 1 || rMeta.Indexes[0].Name != "doc_rep_u_email_key" || rMeta.Indexes[0].Constraint {
+				t.Fatalf("expected replaced ordinary index preserved, got %+v", rMeta.Indexes)
+			}
 		})
 	}
+
+	// Command-WAL backend rejects transactional DROP CONSTRAINT on ENGINE = document with 0A000.
+	t.Run("doc_unique_command_wal_tx_reject", func(t *testing.T) {
+		walDir := t.TempDir()
+		walMgr, walCleanup := openCommandWALTestManager(t, walDir)
+		defer walCleanup()
+		walDB := tdbsql.OpenDB(walMgr)
+		defer func() { _ = walDB.Close() }()
+		alterMustExec(t, walDB, `CREATE TABLE doc_wal_u (email TEXT UNIQUE) ENGINE = document WITH (document_format = 'json')`)
+		txWal, err := walDB.Begin()
+		if err != nil {
+			t.Fatalf("BEGIN txWal: %v", err)
+		}
+		if _, err := txWal.Exec(`ALTER TABLE doc_wal_u DROP CONSTRAINT doc_wal_u_email_key`); err == nil {
+			_ = txWal.Rollback()
+			t.Fatalf("expected SQLSTATE 0A000 for transactional DROP CONSTRAINT on Command-WAL ENGINE = document")
+		} else {
+			_ = txWal.Rollback()
+			var se *tdbsql.SQLStateError
+			if !errors.As(err, &se) || se.Code != "0A000" {
+				t.Fatalf("Command-WAL tx DROP CONSTRAINT error = %v, want SQLSTATE 0A000", err)
+			}
+		}
+		if wMeta := createTableLikeMeta(t, walMgr, "doc_wal_u"); len(wMeta.Indexes) != 1 || !wMeta.Indexes[0].Constraint {
+			t.Fatalf("expected constraint intact after rejected Command-WAL tx drop, got %+v", wMeta.Indexes)
+		}
+	})
 
 	// 16. Unquoted UNIQUE(A) targets unquoted `a`, not quoted `"A"`.
 	alterMustExec(t, db, `CREATE TABLE fold_pref (id INT PRIMARY KEY, "A" INT, a INT, UNIQUE(A))`)

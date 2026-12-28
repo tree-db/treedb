@@ -6851,7 +6851,7 @@ func ExecAlterTable(ctx context.Context, mgr *collections.CollectionManager, stm
 				}
 			}
 			if len(dropNames) > 0 {
-				if _, err := col.DropIndexes(dropNames); err != nil {
+				if _, err := col.DropConstraintIndexes(dropNames); err != nil {
 					return err
 				}
 			}

@@ -254,8 +254,12 @@ func buildCatalogOIDAllocator(cols []collections.CollectionMeta, views []catalog
 			}
 		}
 		idxNames := make([]string, 0, len(meta.Indexes)+len(meta.TextIndexes)+len(meta.VectorIndexes))
+		var uniqConstraintNames []string
 		for _, idx := range meta.Indexes {
 			idxNames = append(idxNames, idx.Name)
+			if idx.Constraint && idx.Unique {
+				uniqConstraintNames = append(uniqConstraintNames, idx.Name)
+			}
 		}
 		for _, idx := range meta.TextIndexes {
 			idxNames = append(idxNames, idx.Name)
@@ -266,6 +270,10 @@ func buildCatalogOIDAllocator(cols []collections.CollectionMeta, views []catalog
 		sort.Strings(idxNames)
 		for _, iname := range idxNames {
 			assign("index", meta.Name+"."+iname)
+		}
+		sort.Strings(uniqConstraintNames)
+		for _, cname := range uniqConstraintNames {
+			assign("constraint", meta.Name+"."+cname)
 		}
 	}
 	for _, v := range views {

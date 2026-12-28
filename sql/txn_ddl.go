@@ -21,7 +21,6 @@ type txDDLOpKind uint8
 const (
 	txDDLOpCreateIndex txDDLOpKind = iota + 1
 	txDDLOpDropIndex
-	txDDLOpDropConstraint
 	txDDLOpCreateView
 	txDDLOpDropView
 )
@@ -31,7 +30,6 @@ type txDDLOp struct {
 	table     string
 	createIdx *CreateIndexStmt
 	dropIdx   *DropIndexStmt
-	dropNames []string
 }
 
 func cloneStringBoolMap(src map[string]bool) map[string]bool {
@@ -1141,7 +1139,20 @@ func (c *sqlConn) execAlterTableInTx(ctx context.Context, stmt *AlterTableStmt) 
 	}
 	meta, err := c.activeTx.Meta(stmt.Table)
 	if err != nil {
-		return nil, err
+		// Allow metadata-only ALTER TABLE ... DROP CONSTRAINT on legacy
+		// template-v1 document tables even though full row txns are unsupported.
+		if errors.Is(err, collections.ErrTxnUnsupportedSchema) && allActionsDropConstraint(stmt.Actions) {
+			if col := openCollectionOptionalInTx(c.connector.mgr, c.activeTx, stmt.Table); col != nil {
+				cm := col.Meta()
+				if cm.Options.RowSchema == nil && collections.InferCollectionEngine(cm) == collections.EngineDocument {
+					meta = cm
+					err = nil
+				}
+			}
+		}
+		if err != nil {
+			return nil, err
+		}
 	}
 	engine := collections.InferCollectionEngine(meta)
 	if meta.Options.ColumnSidecars != nil || len(meta.VectorIndexes) > 0 || engine == collections.EngineColumn || engine == collections.EngineVector {
@@ -1196,11 +1207,10 @@ func (c *sqlConn) execAlterTableInTx(ctx context.Context, stmt *AlterTableStmt) 
 				return nil, err
 			}
 			if !handledInCommit {
-				c.txDDLOps = append(c.txDDLOps, txDDLOp{
-					kind:      txDDLOpDropConstraint,
-					table:     stmt.Table,
-					dropNames: dropNames,
-				})
+				return nil, &SQLStateError{
+					Code:    "0A000",
+					Message: "ALTER TABLE ... DROP CONSTRAINT on ENGINE = document inside a transaction is not supported on this backend; execute outside a transaction",
+				}
 			}
 			return driver.RowsAffected(0), nil
 		}
@@ -1910,6 +1920,7 @@ func (c *sqlConn) commitActiveTxWithDDL(
 	// scoped to each table's schema, before publishing any table.
 	stagedCreatedSet := make(map[string]bool)
 	stagedOverlaySet := make(map[string]bool)
+	droppedConstraintOverlay := make(map[string]map[string]struct{})
 	hasStagedUniqueConstraint := false
 	for _, st := range stagedList {
 		if st.StagedCreated {
@@ -1921,13 +1932,22 @@ func (c *sqlConn) commitActiveTxWithDDL(
 					}
 				}
 			}
-		} else if st.SchemaAltered || st.IndexAltered {
+		} else if st.SchemaAltered {
 			stagedOverlaySet[st.Name] = true
+		} else if st.IndexAltered && len(st.DroppedIndexes) > 0 {
+			dropSet := droppedConstraintOverlay[st.Name]
+			if dropSet == nil {
+				dropSet = make(map[string]struct{}, len(st.DroppedIndexes))
+				droppedConstraintOverlay[st.Name] = dropSet
+			}
+			for _, name := range st.DroppedIndexes {
+				dropSet[name] = struct{}{}
+			}
 		}
 	}
 	hasPendingCreateIndex := false
 	for _, op := range ddlOps {
-		if op.kind == txDDLOpCreateIndex || op.kind == txDDLOpDropIndex || op.kind == txDDLOpDropConstraint {
+		if op.kind == txDDLOpCreateIndex || op.kind == txDDLOpDropIndex {
 			stagedOverlaySet[op.table] = true
 		}
 		if op.kind == txDDLOpCreateIndex && op.createIdx != nil && op.createIdx.Name != "" {
@@ -1972,6 +1992,18 @@ func (c *sqlConn) commitActiveTxWithDDL(
 					addLive(eff)
 					continue
 				}
+			}
+			if dropSet := droppedConstraintOverlay[m.Name]; len(dropSet) > 0 {
+				filtered := m
+				filtered.Indexes = make([]collections.IndexDefinition, 0, len(m.Indexes))
+				for _, idx := range m.Indexes {
+					if _, dropped := dropSet[idx.Name]; dropped {
+						continue
+					}
+					filtered.Indexes = append(filtered.Indexes, idx)
+				}
+				addLive(filtered)
+				continue
 			}
 			addLive(m)
 		}
@@ -2493,10 +2525,6 @@ func (c *sqlConn) commitActiveTxWithDDL(
 			if err := execDropIndexWithBarrier(ctx, mgr, op.dropIdx, false); err != nil {
 				return err
 			}
-		case txDDLOpDropConstraint:
-			if err := execDropConstraintIndexes(ctx, mgr, op.table, op.dropNames); err != nil {
-				return err
-			}
 		}
 	}
 
@@ -2566,44 +2594,16 @@ func cloneCompressionProfiles(src map[string]collections.CompressionBalanceProfi
 // temporary collection, moves the live table to a backup name, and renames the
 // temporary collection into place. Returns the backup collection name so the
 // caller can restore it on undo or drop it on final commit.
-func execDropConstraintIndexes(ctx context.Context, mgr *collections.CollectionManager, table string, names []string) error {
-	if len(names) == 0 {
-		return nil
+func allActionsDropConstraint(actions []AlterTableAction) bool {
+	if len(actions) == 0 {
+		return false
 	}
-	unlock, err := acquireTableWriteLock(ctx, mgr, table)
-	if err != nil {
-		return err
-	}
-	defer unlock()
-	col, err := mgr.OpenCollection(table)
-	if err != nil {
-		return err
-	}
-	policy := col.RLSPolicy()
-	if policy.Enabled {
-		p, ok := collections.PrincipalFromContext(ctx)
-		if !ok {
-			return collections.ErrRLSMissingPrincipal
-		}
-		if !p.AllowBypass {
-			return fmt.Errorf("%w: ALTER TABLE on RLS-enabled table %q requires an AllowBypass principal", collections.ErrRLSDenied, table)
+	for _, act := range actions {
+		if act.Kind != AlterActionDropConstraint {
+			return false
 		}
 	}
-	meta := col.Meta()
-	for _, name := range names {
-		found := false
-		for _, idx := range meta.Indexes {
-			if idx.Name == name && idx.Constraint {
-				found = true
-				break
-			}
-		}
-		if !found {
-			return fmt.Errorf("%w: constraint %q of table %q does not exist", collections.ErrIndexNotFound, name, table)
-		}
-	}
-	_, err = col.DropIndexes(names)
-	return err
+	return true
 }
 
 func stageAndSwapTxTable(

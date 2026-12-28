@@ -2596,6 +2596,16 @@ func (cp *CompiledPlan) execColumnarDictKeyPartitionedCountDistinct(
 		workerCompSets   = make([]*pairFlatSet, workers)
 		workerCompSetMem = make([]int64, workers)
 	)
+	for i := range workerPartLUTs {
+		workerPartLUTs[i].setMemoryBudget(&curMem, maxMem)
+	}
+	if len(workerPartLUTs) > 0 {
+		defer func() {
+			for i := range workerPartLUTs {
+				workerPartLUTs[i].release()
+			}
+		}()
+	}
 	for i := range workerLazyCaches {
 		workerLazyCaches[i].setMemoryBudget(&curMem, &peakMem, maxMem)
 	}
@@ -3037,6 +3047,9 @@ func (cp *CompiledPlan) execColumnarDictKeyPartitionedCountDistinct(
 					activeOrder = cachedOrder
 				} else {
 					luts, order, allTrue, impossible, ok := workerPartLUTs[workerID].evalActiveLUTs(batch, fastFilter, sem)
+					if err := workerPartLUTs[workerID].takeBudgetErr(); err != nil {
+						return err
+					}
 					if !ok {
 						fallbackHit.Store(true)
 						return errUnnestEarlyStop

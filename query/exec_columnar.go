@@ -1885,6 +1885,9 @@ func (cp *CompiledPlan) execColumnarGroupBy(
 				ok = true
 			} else if useZeroCopyGranules && fastFilterHasDictPred(fastFilter) {
 				luts, order, allTrue, impossible, valid := workerPartLUTs[workerID].evalActiveLUTs(batch, fastFilter, cp.opts.NullSemantics)
+				if err := workerPartLUTs[workerID].takeBudgetErr(); err != nil {
+					return err
+				}
 				if valid {
 					if allTrue {
 						matched = fillAllVisibleRowIndices(batch, workerSelRows[workerID][:0])
@@ -2370,6 +2373,9 @@ func (cp *CompiledPlan) execColumnarRows(
 				ok = true
 			} else if useZeroCopyGranules && fastFilterHasDictPred(fastFilter) {
 				luts, order, allTrue, impossible, valid := workerPartLUTs[workerID].evalActiveLUTs(batch, fastFilter, cp.opts.NullSemantics)
+				if err := workerPartLUTs[workerID].takeBudgetErr(); err != nil {
+					return err
+				}
 				if valid {
 					if allTrue {
 						if batch.Visible == nil {

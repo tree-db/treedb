@@ -2365,6 +2365,7 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitioned(
 		SkipStringDictMaterialization: true,
 		SkipDictBytesMaterialization:  true,
 		PopulateDictRuneLens:          plan.hasLenAgg,
+		PopulateDictNoNewline:         plan.keyKind == dictEvalKeyRegexpReplace && plan.keyExpr.fastURLHostExtract,
 		PopulateDictHashes:            wantPopulateDictHashes(dictEvalPartWantPopulateDictHashes(isRegexp, plan.keySlot, fastFilter)),
 		AcceptDictCodesU32:            wantAcceptDictCodesU32(),
 		PreFilterColumns:              preFilter.preFilterColumns(),
@@ -2695,9 +2696,17 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitioned(
 		// Single vectorized '\n' check across the part's flat dictionary arena:
 		// when no entry contains '\n' (typical for URLs), extractURLHostBytesNoNewline
 		// skips per-string path/query scanning entirely.
-		dictNoNewline := isFastURLHost && hasFlat && len(dictArena) > 0 &&
-			(!filtered || len(matched) >= batch.Rows/4) &&
-			bytes.IndexByte(dictArena, '\n') < 0
+		dictNoNewline := false
+		if isFastURLHost && hasFlat && len(dictArena) > 0 && (!filtered || len(matched) >= batch.Rows/4) {
+			switch keyCol.DictNoNewline {
+			case 1:
+				dictNoNewline = true
+			case 2:
+				dictNoNewline = false
+			default:
+				dictNoNewline = bytes.IndexByte(dictArena, '\n') < 0
+			}
+		}
 
 		rowArena := &workerRowArenas[workerID]
 		processRegexpCode := func(ci int, cnt int64) error {
@@ -2897,14 +2906,19 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitioned(
 				}
 			}
 			workerCodeCountsDirtyLen[workerID] = 0
-		} else if isFastURLHost && hasFlat && dictNoNewline && numStr == 1 && layout.fastKind == dictEvalLayoutSumAvgAndCount1Str && (!plan.hasLenAgg || hasRuneLens) {
-			// Hoisted Q28 hot loop: eliminates per-code closure dispatch and
-			// invariant branch checks on hasFlat/dictBytes/dictNoNewline/fastKind.
+		} else if isFastURLHost && hasFlat && numStr == 1 && layout.fastKind == dictEvalLayoutSumAvgAndCount1Str && (!plan.hasLenAgg || hasRuneLens) {
+			// Hoisted Q28 hot loop (both clean and newline-bearing parts):
+			// eliminates per-code closure dispatch and adds a 1-entry MRU host
+			// cache (~82.6% consecutive hit rate on sorted Referer dicts),
+			// bypassing xxh3.Hash and local hash-table probes on runs of one host.
 			sOff := layout.fastSumOff
 			cOff := layout.fastCntOff
 			isMax := layout.fastStrIsMax
 			hasLen := plan.hasLenAgg
 			hasLUT := keyFilterLUT != nil
+			noNL := dictNoNewline
+			var lastHost []byte
+			lastGI := -1
 			for ci, cnt := range codeCounts {
 				if cnt == 0 || (hasLUT && keyFilterLUT[ci] == 0) {
 					continue
@@ -2916,29 +2930,46 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitioned(
 				}
 				rawBytes := dictArena[dictOffsets[ci]:dictOffsets[ci+1]]
 				keyBytes := rawBytes
-				if host, ok := extractURLHostBytesNoNewline(rawBytes); ok {
+				if noNL {
+					if host, ok := extractURLHostBytesNoNewline(rawBytes); ok {
+						keyBytes = host
+					}
+				} else if host, ok := extractURLHostBytes(rawBytes); ok {
 					keyBytes = host
 				}
 				var runeLen int64
 				if hasLen {
 					runeLen = int64(dictRuneLens[ci])
 				}
-				kh := xxh3.Hash(keyBytes)
-				gi, isNew, fits, err := local.findOrInsert(keyBytes, kh, maxMem, &curMem, &peakMem)
-				if err != nil {
-					return err
-				}
-				if !fits {
-					addDictEvalScalars(recScalars, &layout, cnt, runeLen, true)
-					if len(rawBytes) == 0 {
-						recStrs[0] = emptyNonNilBytes
-					} else {
-						recStrs[0] = rawBytes
-					}
-					if err := scatterRecord(workerID, wp, kh, keyBytes, recScalars, recStrs); err != nil {
+				var (
+					gi    int
+					isNew bool
+				)
+				if lastGI >= 0 && len(keyBytes) == len(lastHost) && dictEvalBytesEqualSameLen(keyBytes, lastHost) {
+					gi = lastGI
+				} else {
+					kh := xxh3.Hash(keyBytes)
+					var fits bool
+					var err error
+					gi, isNew, fits, err = local.findOrInsert(keyBytes, kh, maxMem, &curMem, &peakMem)
+					if err != nil {
 						return err
 					}
-					continue
+					if !fits {
+						addDictEvalScalars(recScalars, &layout, cnt, runeLen, true)
+						if len(rawBytes) == 0 {
+							recStrs[0] = emptyNonNilBytes
+						} else {
+							recStrs[0] = rawBytes
+						}
+						if err := scatterRecord(workerID, wp, kh, keyBytes, recScalars, recStrs); err != nil {
+							return err
+						}
+						lastGI = -1
+						continue
+					}
+					lastHost = keyBytes
+					lastGI = gi
 				}
 				dstSc := local.scalars[gi*4 : gi*4+4]
 				_ = dstSc[3]

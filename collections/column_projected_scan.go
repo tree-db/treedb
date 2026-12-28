@@ -74,6 +74,7 @@ type ProjectedColumnSlice struct {
 	DictCodes     []int64
 	DictCodesU32  []uint32 // populated instead of DictCodes when AcceptDictCodesU32 is enabled and all codes fit in uint32; callers must never mutate
 	DictAllASCII  bool     // true when every byte in the dictionary values is 7-bit ASCII (< 0x80)
+	DictNoNewline int8     // 0=unknown, 1=no '\n' in dictionary arena, 2=contains '\n'
 	DictValidUTF8 bool     // true when every dictionary entry is known to be valid UTF-8 (always true when DictAllASCII is true; lazily validated for non-ASCII dictionaries when PopulateDictRuneLens is true)
 	DictImmutable bool     // true ONLY when DictArena and DictOffsets point directly into an immutable columnBlockCachedDict (never worker-reused scratch buffers), guaranteeing callers may retain read-only references to (DictArena, DictOffsets) across batches for the lifetime of the scan without copying string bytes
 	DictSorted    bool     // true when dictionary entries [0..N-1] are verified lexicographically non-decreasing (bytes.Compare(dict[i-1], dict[i]) <= 0 for all i)
@@ -176,7 +177,8 @@ type ColumnarBatchScanOptions struct {
 	// DictRuneLens nil because byte length equals rune length in O(1). When the
 	// column block cache is active, DictRuneLens is built once per cached
 	// dictionary block and reused lock-free across subsequent queries.
-	PopulateDictRuneLens bool
+	PopulateDictRuneLens  bool
+	PopulateDictNoNewline bool
 	// PopulateDictHashes lazily computes and attaches per-code XXH3-64 hashes
 	// (ProjectedColumnSlice.DictHashes) for dictionary-encoded string columns
 	// using github.com/zeebo/xxh3.Hash (empty string hashes to xxh3.Hash(nil) =
@@ -1238,6 +1240,7 @@ func (c *Collection) ScanProjectedColumnsParallel(
 			opts.SkipStringDictMaterialization,
 			opts.SkipDictBytesMaterialization,
 			opts.PopulateDictRuneLens,
+			opts.PopulateDictNoNewline,
 			opts.PopulateDictHashes,
 			opts.AcceptDictCodesU32,
 		)
@@ -2905,6 +2908,7 @@ func resetPooledBatchScratch(s *typedColumnProjectedBatchScratch) {
 	s.skipStringDict = false
 	s.skipDictBytes = false
 	s.populateDictRuneLens = false
+	s.populateDictNoNewline = false
 	s.populateDictHashes = false
 	s.acceptDictCodesU32 = false
 	s.batchHasBorrowedSlices = false
@@ -2922,6 +2926,7 @@ func acquireProjectedWorkerState(
 	skipStringDict bool,
 	skipDictBytes bool,
 	populateDictRuneLens bool,
+	populateDictNoNewline bool,
 	populateDictHashes bool,
 	acceptDictCodesU32 bool,
 ) *projectedWorkerState {
@@ -2939,6 +2944,7 @@ func acquireProjectedWorkerState(
 	ws.batchScratch.skipStringDict = skipStringDict
 	ws.batchScratch.skipDictBytes = skipDictBytes
 	ws.batchScratch.populateDictRuneLens = populateDictRuneLens
+	ws.batchScratch.populateDictNoNewline = populateDictNoNewline
 	ws.batchScratch.populateDictHashes = populateDictHashes
 	ws.batchScratch.acceptDictCodesU32 = acceptDictCodesU32
 	ws.batchScratch.batchHasBorrowedSlices = false
@@ -2954,6 +2960,7 @@ func acquireProjectedWorkerState(
 		ws.preBatchScratch.skipStringDict = skipStringDict
 		ws.preBatchScratch.skipDictBytes = skipDictBytes
 		ws.preBatchScratch.populateDictRuneLens = populateDictRuneLens
+		ws.preBatchScratch.populateDictNoNewline = populateDictNoNewline
 		ws.preBatchScratch.populateDictHashes = populateDictHashes
 		ws.preBatchScratch.acceptDictCodesU32 = acceptDictCodesU32
 		ws.preBatchScratch.batchHasBorrowedSlices = false

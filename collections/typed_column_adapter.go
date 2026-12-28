@@ -13461,6 +13461,7 @@ type typedColumnProjectedBatchScratch struct {
 	skipStringDict         bool
 	skipDictBytes          bool
 	populateDictRuneLens   bool
+	populateDictNoNewline  bool
 	populateDictHashes     bool
 	acceptDictCodesU32     bool
 	batchHasBorrowedSlices bool
@@ -14483,6 +14484,13 @@ func typedColumnAdapterScanZeroCopyGranulesWithCache(
 				dst.DictAllASCII = col.cachedProjectedDict.allASCII
 				dst.DictSorted = col.cachedProjectedDict.sorted
 				dst.DictImmutable = len(col.cachedProjectedDict.dictOffsets) > 1
+				if scratch.populateDictNoNewline {
+					if col.cachedProjectedDict.ensureNoNewline() {
+						dst.DictNoNewline = 1
+					} else {
+						dst.DictNoNewline = 2
+					}
+				}
 				if scratch.populateDictRuneLens {
 					if !dst.DictAllASCII {
 						dst.DictRuneLens = cache.getOrBuildDictRuneLensCompact(compactPart, cachedColID, col.cachedProjectedDict)
@@ -14757,6 +14765,13 @@ func attachProjectedColumnDictForZeroCopy(
 		dst.DictAllASCII = col.cachedProjectedDict.allASCII
 		dst.DictSorted = col.cachedProjectedDict.sorted
 		dst.DictImmutable = len(col.cachedProjectedDict.dictOffsets) > 1
+		if scratch.populateDictNoNewline {
+			if col.cachedProjectedDict.ensureNoNewline() {
+				dst.DictNoNewline = 1
+			} else {
+				dst.DictNoNewline = 2
+			}
+		}
 		if scratch.populateDictRuneLens {
 			if !dst.DictAllASCII {
 				dst.DictRuneLens = cache.getOrBuildDictRuneLensCompact(compactPart, cachedColID, col.cachedProjectedDict)
@@ -15470,6 +15485,13 @@ func typedColumnAdapterDecodeProjectedBatchWithCacheAndSkip(
 					dst.DictAllASCII = col.cachedProjectedDict.allASCII
 					dst.DictSorted = col.cachedProjectedDict.sorted
 					dst.DictImmutable = len(col.cachedProjectedDict.dictOffsets) > 1
+					if scratch.populateDictNoNewline {
+						if col.cachedProjectedDict.ensureNoNewline() {
+							dst.DictNoNewline = 1
+						} else {
+							dst.DictNoNewline = 2
+						}
+					}
 					if scratch.populateDictRuneLens {
 						if !dst.DictAllASCII {
 							dst.DictRuneLens = cache.getOrBuildDictRuneLensCompact(compactPart, cachedColID, col.cachedProjectedDict)

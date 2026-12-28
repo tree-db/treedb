@@ -15241,6 +15241,15 @@ func typedColumnAdapterScanZeroCopyGranulesWithPreFilter(
 					return res, nil
 				}
 				lockPrune()
+			}
+			if verifyPayloadData != nil {
+				unlockPrune()
+				if err := verifyPayloadData(); err != nil {
+					return res, err
+				}
+				lockPrune()
+			}
+			if len(payloadAdapterOpts.DictionaryModes) > 0 || verifyPayloadData != nil {
 				compactPart = cache.internPartKey(partKey)
 				partHash = hashColumnBlockPartPrefix(compactPart)
 				granuleKey.part = compactPart
@@ -15250,13 +15259,6 @@ func typedColumnAdapterScanZeroCopyGranulesWithPreFilter(
 					}
 					preScratch.zcColIDs[i] = cache.internCol(preScratch.zcCols[i].Definition.Name)
 				}
-			}
-			if verifyPayloadData != nil {
-				unlockPrune()
-				if err := verifyPayloadData(); err != nil {
-					return res, err
-				}
-				lockPrune()
 			}
 			for i, name := range payloadNames {
 				if len(skipPayload) > i && skipPayload[i] {

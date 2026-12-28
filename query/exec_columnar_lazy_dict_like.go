@@ -218,6 +218,7 @@ func (c *columnarLazyDictLikeCache) ensurePredCapacity(n int) {
 // NOT LIKE predicates lazy.
 func (c *columnarLazyDictLikeCache) evalPartDictLikePrefilter(
 	colNames []string,
+	preFilterCols []string,
 	preds []columnarFastPred,
 	gen, partID uint64,
 	partIdx int,
@@ -233,7 +234,18 @@ func (c *columnarLazyDictLikeCache) evalPartDictLikePrefilter(
 		if p.slotIdx < 0 || p.slotIdx >= len(colNames) {
 			continue
 		}
-		col, ok := lookup(colNames[p.slotIdx])
+		colName := colNames[p.slotIdx]
+		skipForPreFilter := false
+		for _, pc := range preFilterCols {
+			if pc == colName {
+				skipForPreFilter = true
+				break
+			}
+		}
+		if skipForPreFilter {
+			continue
+		}
+		col, ok := lookup(colName)
 		if !ok {
 			continue
 		}

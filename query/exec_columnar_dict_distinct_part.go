@@ -2509,11 +2509,29 @@ func (cp *CompiledPlan) execColumnarDictKeyPartitionedCountDistinct(
 	pressureWatermark := (maxMem * 3) / 4
 	tinyBudget := maxMem > 0 && maxMem < 1<<20
 
+	var preFilter *columnarPreFilterSpec
 	useLazyDictLike := hasFastFilter && !sameColDictFilter && !lazyDictLikeForceDisable.Load() && fastFilterHasCheapAndExpensiveDictLike(fastFilter)
+	if hasFastFilter {
+		if useLazyDictLike {
+			preFilter = buildColumnarPreFilterSpecWithLazyLike(cp.columnarFields, cp.filterExpr, fastFilter, cp.opts.NullSemantics, workers, false)
+		} else {
+			preFilter = buildColumnarPreFilterSpec(cp.columnarFields, cp.filterExpr, fastFilter, cp.opts.NullSemantics, workers, false)
+		}
+	}
 	if hasFastFilter && useLazyDictLike && maxScan <= 0 && len(zonePreds) > 0 && fastFilterHasDictPred(fastFilter) {
+		preCols := preFilter.preFilterColumns()
 		filteredZone := make([]collections.ColumnZonePredicate, 0, len(zonePreds))
 		for _, zp := range zonePreds {
-			if !(zp.Op == collections.ColumnZoneOpLike && !zp.Negated) {
+			inPreFilter := false
+			for _, pc := range preCols {
+				if pc == zp.Column {
+					inPreFilter = true
+					break
+				}
+			}
+			// Only drop non-negated LIKE zone predicates actually handled by PartDictFilter.
+			// Keep negated NOT LIKE predicates and positive LIKE predicates on PREWHERE columns.
+			if inPreFilter || !(zp.Op == collections.ColumnZoneOpLike && !zp.Negated) {
 				filteredZone = append(filteredZone, zp)
 			}
 		}
@@ -2521,19 +2539,14 @@ func (cp *CompiledPlan) execColumnarDictKeyPartitionedCountDistinct(
 			zonePreds = filteredZone
 			fastFilter = append([]columnarFastPred(nil), fastFilter...)
 			bindColumnarFastPredsToZone(fastFilter, cp.columnarFields, zonePreds)
+			if preFilter != nil {
+				preFilter = buildColumnarPreFilterSpecWithLazyLike(cp.columnarFields, cp.filterExpr, fastFilter, cp.opts.NullSemantics, workers, false)
+			}
 		}
 	}
 	var filterOnlyCols []bool
 	if hasFastFilter && len(zonePreds) > 0 {
 		filterOnlyCols = computePairHashFilterOnlyColumns(cp, p, fastFilter, zonePreds)
-	}
-	var preFilter *columnarPreFilterSpec
-	if hasFastFilter {
-		if useLazyDictLike {
-			preFilter = buildColumnarPreFilterSpecWithLazyLike(cp.columnarFields, cp.filterExpr, fastFilter, cp.opts.NullSemantics, workers, false)
-		} else {
-			preFilter = buildColumnarPreFilterSpec(cp.columnarFields, cp.filterExpr, fastFilter, cp.opts.NullSemantics, workers, false)
-		}
 	}
 	var (
 		workerPartLUTs   []columnarPartLUTCache
@@ -2941,8 +2954,8 @@ func (cp *CompiledPlan) execColumnarDictKeyPartitionedCountDistinct(
 				selRows = workerSelRows[workerID][:0]
 			}
 			if useLazyDictLike {
-				if cachedLUTs := preFilter.cachedLUTsForPart(workerID, batch); len(cachedLUTs) > 0 {
-					workerLazyCaches[workerID].seedCachedLUTs(batch, fastFilter, cachedLUTs)
+				if cachedLUTs, preToFull := preFilter.cachedLUTsForPart(workerID, batch); len(cachedLUTs) > 0 {
+					workerLazyCaches[workerID].seedCachedLUTs(batch, fastFilter, cachedLUTs, preToFull)
 				}
 				var ok bool
 				matched, ok = workerLazyCaches[workerID].evalFilter(batch, fastFilter, selRows, sem)

@@ -479,3 +479,129 @@ func TestLikeZonePruningPreservedWithMaxScanDocs(t *testing.T) {
 		}
 	}
 }
+
+// Regression test: when a positive LIKE shares a column with a cheap predicate
+// (e.g. Title <> ” AND Title LIKE '%needle%' AND URL NOT LIKE '%example%'),
+// PREWHERE retains Title LIKE and defers URL NOT LIKE. Verify preToFull maps
+// retained LUTs back to original fast-filter indices and zero-hit parts prune
+// via the retained Title LIKE zone predicate before row-code decode.
+func TestLazyDictDistinct_RetainedPreWhereLikeReusesLUTAndPrunesZeroHit(t *testing.T) {
+	ctx := context.Background()
+	d, cleanup, err := treedb.OpenBackendWithCachedLeafLog(treedb.Options{Dir: t.TempDir()})
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	defer func() {
+		_ = d.Close()
+		cleanup()
+	}()
+	mgr := collections.NewCollectionManager(d)
+	var colOpts collections.CollectionOptions
+	if err := json.Unmarshal([]byte(`{
+		"document_format": "json",
+		"primary_layout": "column_shredded",
+		"column_store": {
+			"enabled": true,
+			"retained_payload": "non-column",
+			"profile_support": "benchmark-relaxed",
+			"columns": [
+				{"name": "SearchPhrase", "path": "SearchPhrase", "value_type": "string", "dictionary": true, "nullable": false, "owner": "typed_column_part"},
+				{"name": "Title", "path": "Title", "value_type": "string", "dictionary": true, "nullable": false, "owner": "typed_column_part"},
+				{"name": "URL", "path": "URL", "value_type": "string", "dictionary": true, "nullable": false, "owner": "typed_column_part"},
+				{"name": "UserID", "path": "UserID", "value_type": "int64", "nullable": false, "owner": "typed_column_part"}
+			]
+		}
+	}`), &colOpts); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if _, err := mgr.CreateCollection(&collections.CollectionMeta{Name: "retained_like_reuse", Options: colOpts}); err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	col, err := mgr.OpenCollection("retained_like_reuse")
+	if err != nil {
+		t.Fatalf("open col: %v", err)
+	}
+
+	// Verify preToFull mapping directly on buildColumnarPreFilterSpecWithLazyLike.
+	scanCols := []string{"SearchPhrase", "Title", "URL", "UserID"}
+	fastPreds := []columnarFastPred{
+		{kind: colPredDictNeq, slotIdx: 1},
+		{kind: colPredDictLike, slotIdx: 2, negated: true, likeFast: likeFastContains, likeNeedle: []byte("example")},
+		{kind: colPredDictLike, slotIdx: 1, likeFast: likeFastContains, likeNeedle: []byte("needle")},
+	}
+	// Build a minimal non-nil CompiledExpr accepted by isInfallibleTopNExpr.
+	ce := &CompiledExpr{kind: ExprFieldRef, slotIdx: 1}
+	pf := buildColumnarPreFilterSpecWithLazyLike(scanCols, ce, fastPreds, NullSemanticsSQL, 1, false)
+	if pf == nil {
+		t.Fatal("expected non-nil preFilter spec")
+	}
+	if len(pf.prePreds) != 2 || len(pf.preToFull) != 2 || pf.preToFull[0] != 0 || pf.preToFull[1] != 2 {
+		t.Fatalf("unexpected preToFull=%v (prePreds=%d)", pf.preToFull, len(pf.prePreds))
+	}
+	batch := &collections.ProjectedColumnBatch{
+		PartIdx:    0,
+		Generation: 1,
+		PartID:     1,
+		Columns: []collections.ProjectedColumnSlice{
+			{},
+			{Dict: []string{"", "needle-a", "other"}},
+			{Dict: []string{"a", "example", "b"}},
+			{},
+		},
+	}
+	pf.workers[0].valid = true
+	pf.workers[0].partIdx = 0
+	pf.workers[0].gen = 1
+	pf.workers[0].partID = 1
+	pf.workers[0].luts = [][]uint8{{0, 1, 1}, {0, 1, 0}}
+	luts, preToFull := pf.cachedLUTsForPart(0, batch)
+	if len(luts) != 2 || len(preToFull) != 2 {
+		t.Fatalf("expected cachedLUTsForPart to return reduced LUTs with preToFull, got luts=%d map=%v", len(luts), preToFull)
+	}
+	var lazyCache columnarLazyDictLikeCache
+	defer lazyCache.release()
+	lazyCache.seedCachedLUTs(batch, fastPreds, luts, preToFull)
+	if !lazyCache.slots[2].valid || !lazyCache.slots[2].eager || len(lazyCache.slots[2].lut) != 3 || lazyCache.slots[2].lut[1] != 1 {
+		t.Fatalf("expected retained Title LIKE LUT seeded at original index 2, got %+v", lazyCache.slots[2])
+	}
+	if lazyCache.slots[1].valid {
+		t.Fatalf("expected deferred URL NOT LIKE at index 1 to remain unseeded/lazy")
+	}
+
+	// End-to-end: zero-hit Title LIKE on same column as cheap Title <> '' must prune all parts.
+	var ids, docs [][]byte
+	for i := 0; i < 64; i++ {
+		ids = append(ids, []byte(fmt.Sprintf("r-%03d", i)))
+		docs = append(docs, []byte(fmt.Sprintf(`{"SearchPhrase":"p%d","Title":"plain-%d","URL":"https://host/%d","UserID":%d}`, i%3, i, i, i)))
+	}
+	if _, err := col.InsertBatch(ids, docs); err != nil {
+		t.Fatalf("InsertBatch: %v", err)
+	}
+	q := QueryPlan{
+		Filter: And(
+			Neq(Field("Title"), Lit(StringValue(""))),
+			And(
+				Like(Field("Title"), "%needle%"),
+				&Expr{Kind: ExprLike, Child: Field("URL"), Pattern: "%example%", Negated: true},
+			),
+		),
+		GroupBy: &GroupBySpec{
+			Keys: []NamedExpr{{Name: "SearchPhrase", Expr: Field("SearchPhrase")}},
+			Aggs: []AggSpec{{Name: "u", Op: AggCountDistinct, Expr: Field("UserID")}},
+		},
+	}
+	cp, err := Compile(col, mgr, q, QueryOptions{NullSemantics: NullSemanticsSQL, Workers: 1})
+	if err != nil {
+		t.Fatalf("compile: %v", err)
+	}
+	res, err := cp.Execute(ctx)
+	if err != nil {
+		t.Fatalf("execute: %v", err)
+	}
+	if len(res.Rows) != 0 {
+		t.Fatalf("expected 0 rows, got %+v", res.Rows)
+	}
+	if res.Stats.PartsTotal == 0 || res.Stats.PartsPruned != res.Stats.PartsTotal || res.Stats.RowsExamined != 0 {
+		t.Fatalf("expected same-column Title LIKE zone pruning of all parts: stats=%+v", res.Stats)
+	}
+}

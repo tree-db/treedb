@@ -693,6 +693,7 @@ func countColumnarDictFilterMatchesWithLUTs(
 type columnarPreFilterSpec struct {
 	preCols           []string
 	prePreds          []columnarFastPred
+	preToFull         []int // maps prePreds[k] -> original fullPreds index when len(prePreds) < len(fullPreds)
 	fullPreds         []columnarFastPred
 	semantics         NullSemantics
 	trackPhysGranules bool
@@ -754,6 +755,7 @@ func buildColumnarPreFilterSpecWithOptions(
 	// any LIKE predicate whose column is already decoded by a cheap predicate
 	// so PREWHERE still prunes payload columns.
 	preSource := fastFilter
+	var preToFull []int
 	if deferOtherColDictLike && !lazyDictLikeForceDisable.Load() && fastFilterHasCheapAndExpensiveDictLike(fastFilter) {
 		cheapCols := make(map[string]struct{}, len(fastFilter))
 		for i := range fastFilter {
@@ -762,11 +764,14 @@ func buildColumnarPreFilterSpecWithOptions(
 			}
 		}
 		kept := make([]columnarFastPred, 0, len(fastFilter))
+		preToFull = make([]int, 0, len(fastFilter))
 		for i := range fastFilter {
 			if !isExpensiveDictLikePred(&fastFilter[i]) {
 				kept = append(kept, fastFilter[i])
+				preToFull = append(preToFull, i)
 			} else if _, sameCol := cheapCols[scanCols[fastFilter[i].slotIdx]]; sameCol {
 				kept = append(kept, fastFilter[i])
+				preToFull = append(preToFull, i)
 			}
 		}
 		preSource = kept
@@ -812,6 +817,7 @@ func buildColumnarPreFilterSpecWithOptions(
 	return &columnarPreFilterSpec{
 		preCols:           preCols,
 		prePreds:          prePreds,
+		preToFull:         preToFull,
 		fullPreds:         fastFilter,
 		semantics:         semantics,
 		trackPhysGranules: trackPhysGranules,
@@ -1169,24 +1175,25 @@ func (pf *columnarPreFilterSpec) consumeCachedActiveLUTs(
 }
 
 // cachedLUTsForPart returns PREWHERE's already-built per-predicate dictionary
-// LUTs indexed by original fast-filter predicate index for the same part, or
-// nil when unavailable. Callers must verify len(lut) == dictColumnLen(col)
-// before reusing an entry and copy if retaining across parts.
+// LUTs and the optional preToFull index map (mapping luts[k] -> original
+// fast-filter predicate index; nil means identity) for the same part.
+// Callers must verify len(lut) == dictColumnLen(col) before reusing an entry
+// and copy if retaining across parts.
 func (pf *columnarPreFilterSpec) cachedLUTsForPart(
 	workerID int,
 	batch *collections.ProjectedColumnBatch,
-) [][]uint8 {
+) ([][]uint8, []int) {
 	if pf == nil || workerID < 0 || workerID >= len(pf.workers) {
-		return nil
+		return nil, nil
 	}
 	ws := &pf.workers[workerID]
 	if !ws.valid || ws.impossible || ws.partIdx != batch.PartIdx || ws.gen != batch.Generation || ws.partID != batch.PartID {
-		return nil
+		return nil, nil
 	}
-	if len(ws.luts) != len(pf.fullPreds) {
-		return nil
+	if len(ws.luts) != len(pf.prePreds) {
+		return nil, nil
 	}
-	return ws.luts
+	return ws.luts, pf.preToFull
 }
 
 // consumeCachedLUTs returns the per-part dictionary LUTs and selectivity order

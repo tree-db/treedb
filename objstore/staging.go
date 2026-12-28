@@ -70,8 +70,9 @@ type StageDirOptions struct {
 // nested beneath any directory in dbDirs. It resolves existing symlink prefixes
 // even when stagingRoot (or its tail components) do not yet exist. An empty
 // stagingRoot is treated as the default OS temp directory and returns nil.
+// Callers passing an explicit option should trim it at the API boundary; this
+// helper preserves trailing spaces so os.TempDir() values are validated verbatim.
 func ValidateStagingRootAgainstDirs(stagingRoot string, dbDirs []string) error {
-	stagingRoot = strings.TrimSpace(stagingRoot)
 	if stagingRoot == "" {
 		return nil
 	}
@@ -80,7 +81,7 @@ func ValidateStagingRootAgainstDirs(stagingRoot string, dbDirs []string) error {
 		return fmt.Errorf("objstore: resolve snapshot staging root %q: %w", stagingRoot, err)
 	}
 	for _, dbDir := range dbDirs {
-		if strings.TrimSpace(dbDir) == "" {
+		if dbDir == "" {
 			continue
 		}
 		resolvedDB, err := resolvePathWithMissingTail(dbDir)
@@ -103,9 +104,9 @@ func ValidateStagingRootAgainstDirs(stagingRoot string, dbDirs []string) error {
 // safe no-op when directory locking is unsupported on the platform, when
 // stagingRoot is empty or matches os.TempDir() (verified via os.SameFile; stat
 // errors also skip), or when the staging-root lock is busy. It only removes
-// real direct subdirectories whose LOCK file is unlocked and contains the exact
-// owner marker ("treedb-objstore-stage-v1\n"); LOCK-less or unmarked
-// directories, regular files, and symlinks are never deleted.
+// real direct subdirectories whose sibling <dir>.lock file is unlocked and
+// contains the exact owner marker ("treedb-objstore-stage-v1\n"); lock-less or
+// unmarked directories, regular files, and symlinks are never deleted.
 func SweepStaleSnapshotStageDirs(stagingRoot string) (int, error) {
 	if !stageDirLockSupported {
 		return 0, nil
@@ -134,7 +135,7 @@ func SweepStaleSnapshotStageDirs(stagingRoot string) (int, error) {
 	var errs []error
 	for _, entry := range entries {
 		name := entry.Name()
-		if !strings.HasPrefix(name, snapshotStageDirPrefix) {
+		if !strings.HasPrefix(name, snapshotStageDirPrefix) || strings.HasSuffix(name, ".lock") {
 			continue
 		}
 		// Only remove real direct subdirectories; skip regular files and symlinks.
@@ -152,7 +153,7 @@ func SweepStaleSnapshotStageDirs(stagingRoot string) (int, error) {
 			continue
 		}
 		if !locked {
-			// Missing LOCK, actively owned by another capture, or unmarked LOCK.
+			// Missing sibling .lock, actively owned by another capture, or unmarked .lock.
 			continue
 		}
 		curInfo, statErr := os.Lstat(p)
@@ -161,8 +162,12 @@ func SweepStaleSnapshotStageDirs(stagingRoot string) (int, error) {
 			continue
 		}
 		removedDir, rmErr := removeStageDirContentsThenDir(p, preInfo)
-		// Release/close the LOCK fd only after payload, LOCK, and dir removal
-		// finish so no concurrent sweeper can grab the directory mid-removal.
+		if rmErr == nil && removedDir {
+			// Remove sibling owner lock only after payload and directory removal succeed.
+			_ = os.Remove(stageOwnerLockPath(p))
+		}
+		// Release/close the lock fd only after removal completes so no
+		// concurrent sweeper can grab the directory mid-removal.
 		release()
 		if rmErr != nil {
 			errs = append(errs, fmt.Errorf("objstore: remove stale stage dir %q: %w", p, rmErr))
@@ -176,8 +181,8 @@ func SweepStaleSnapshotStageDirs(stagingRoot string) (int, error) {
 }
 
 func isSameAsOSTempDir(dir string) bool {
-	tmp := strings.TrimSpace(os.TempDir())
-	if tmp == "" || strings.TrimSpace(dir) == "" {
+	tmp := os.TempDir()
+	if tmp == "" || dir == "" {
 		return true
 	}
 	dirInfo, errDir := os.Stat(dir)
@@ -463,12 +468,20 @@ func StageSnapshotDir(ctx context.Context, dbDir string, opts StageDirOptions) (
 		releaseRoot()
 		return "", nil, fmt.Errorf("objstore: create snapshot stage dir: %w", err)
 	}
-	unlockStage, lockErr := acquireStageDirLock(stageDir)
-	releaseRoot()
-	if lockErr != nil {
-		_ = os.RemoveAll(stageDir)
-		return "", nil, fmt.Errorf("objstore: lock snapshot stage dir %q: %w", stageDir, lockErr)
+	// Only create a sibling owner lock (<stageDir>.lock) inside an explicit
+	// dedicated staging root; never drop lockfiles into the shared OS temp dir.
+	hasSiblingLock := stagingRoot != ""
+	unlockStage := func() {}
+	if hasSiblingLock {
+		var lockErr error
+		unlockStage, lockErr = acquireStageDirLock(stageDir)
+		if lockErr != nil {
+			releaseRoot()
+			_ = os.RemoveAll(stageDir)
+			return "", nil, fmt.Errorf("objstore: lock snapshot stage dir %q: %w", stageDir, lockErr)
+		}
 	}
+	releaseRoot()
 	stageDirInfo, statErr := os.Lstat(stageDir)
 	if statErr != nil {
 		unlockStage()
@@ -477,7 +490,10 @@ func StageSnapshotDir(ctx context.Context, dbDir string, opts StageDirOptions) (
 	var cleanupOnce sync.Once
 	cleanup = func() {
 		cleanupOnce.Do(func() {
-			_, _ = removeStageDirContentsThenDir(stageDir, stageDirInfo)
+			removedDir, rmErr := removeStageDirContentsThenDir(stageDir, stageDirInfo)
+			if hasSiblingLock && rmErr == nil && removedDir {
+				_ = os.Remove(stageOwnerLockPath(stageDir))
+			}
 			unlockStage()
 		})
 	}
@@ -1000,11 +1016,6 @@ func clearDirContents(dir string) error {
 		return err
 	}
 	for _, entry := range entries {
-		// Preserve the stage owner LOCK file across live snapshot retries and
-		// until payload cleanup succeeds.
-		if entry.Name() == snapshotStageLockFileName {
-			continue
-		}
 		if err := os.RemoveAll(filepath.Join(dir, entry.Name())); err != nil {
 			return err
 		}
@@ -1014,10 +1025,11 @@ func clearDirContents(dir string) error {
 
 // removeStageDirContentsThenDir opens stageDir via os.OpenRoot, verifies the
 // opened directory identity matches expectedInfo (when non-nil), removes every
-// payload entry inside the root except snapshotStageLockFileName first, and
-// removes the LOCK marker and stageDir itself only after payload cleanup
-// succeeds. If the pathname was replaced with a different directory or symlink,
-// the replacement is left untouched and (false, nil) is returned.
+// entry inside the root, and removes stageDir itself only after payload cleanup
+// succeeds. The sibling owner lock (<stageDir>.lock) lives outside stageDir so
+// staged directories stay pure for engine/readonly opens. If the pathname was
+// replaced with a different directory or symlink, the replacement is left
+// untouched and (false, nil) is returned.
 func removeStageDirContentsThenDir(stageDir string, expectedInfo os.FileInfo) (bool, error) {
 	root, err := os.OpenRoot(stageDir)
 	if err != nil {
@@ -1047,16 +1059,9 @@ func removeStageDirContentsThenDir(stageDir string, expectedInfo os.FileInfo) (b
 		return false, err
 	}
 	for _, entry := range entries {
-		// Preserve the stage owner LOCK file until payload cleanup succeeds.
-		if entry.Name() == snapshotStageLockFileName {
-			continue
-		}
 		if err := root.RemoveAll(entry.Name()); err != nil {
 			return false, err
 		}
-	}
-	if err := root.Remove(snapshotStageLockFileName); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return false, err
 	}
 	_ = root.Close()
 	if expectedInfo != nil {

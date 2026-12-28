@@ -24,6 +24,10 @@ func acquireStagingRootLock(ctx context.Context, _ string, _ bool) (func(), bool
 	return func() {}, true, nil
 }
 
+func stageOwnerLockPath(dir string) string {
+	return dir + ".lock"
+}
+
 func acquireStageDirLock(string) (func(), error) {
 	return func() {}, nil
 }

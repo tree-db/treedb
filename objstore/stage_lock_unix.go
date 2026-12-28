@@ -94,8 +94,12 @@ func acquireStagingRootLock(ctx context.Context, root string, exclusive bool) (r
 	}, true, nil
 }
 
+func stageOwnerLockPath(dir string) string {
+	return dir + ".lock"
+}
+
 func acquireStageDirLock(dir string) (func(), error) {
-	lockPath := filepath.Join(dir, snapshotStageLockFileName)
+	lockPath := stageOwnerLockPath(dir)
 	f, err := os.OpenFile(lockPath, os.O_RDWR|os.O_CREATE|syscall.O_NOFOLLOW, 0o600)
 	if err != nil {
 		return nil, err
@@ -129,11 +133,13 @@ func acquireStageDirLock(dir string) (func(), error) {
 }
 
 // tryLockExistingStageDirForSweep attempts a non-blocking exclusive flock on an
-// existing <dir>/LOCK without creating it, and verifies the file content
-// matches stageOwnerMarker exactly. Callers MUST keep release open until
-// os.RemoveAll(dir) finishes so no concurrent owner can race mid-removal.
+// existing sibling <dir>.lock without creating it, and verifies the file
+// content matches stageOwnerMarker exactly. Keeping the owner lock outside
+// stageDir keeps staged snapshots pure for engine/readonly opens. Callers MUST
+// keep release open until payload, directory, and lock-file removal finish so
+// no concurrent owner can race mid-removal.
 func tryLockExistingStageDirForSweep(dir string) (release func(), locked bool, err error) {
-	lockPath := filepath.Join(dir, snapshotStageLockFileName)
+	lockPath := stageOwnerLockPath(dir)
 	f, err := os.OpenFile(lockPath, os.O_RDWR|syscall.O_NOFOLLOW, 0)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {

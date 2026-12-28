@@ -269,6 +269,17 @@ func TestStageSnapshot_BudgetAndOptions(t *testing.T) {
 	if !checkpointCalled {
 		t.Fatal("expected Checkpoint callback to run")
 	}
+	// Staged directory itself must stay pure (no owner LOCK inside stageDir).
+	if _, err := os.Stat(filepath.Join(staged, snapshotStageLockFileName)); !os.IsNotExist(err) {
+		cleanup()
+		t.Fatalf("expected no owner LOCK inside staged dir %q, stat err=%v", staged, err)
+	}
+	if stageDirLockSupported {
+		if _, err := os.Stat(stageOwnerLockPath(staged)); err != nil {
+			cleanup()
+			t.Fatalf("expected sibling owner lock %q while active, stat err=%v", stageOwnerLockPath(staged), err)
+		}
+	}
 	parentInfo, pErr := os.Stat(filepath.Dir(staged))
 	rootInfo, rErr := os.Stat(stagingRoot)
 	if pErr != nil || rErr != nil || !os.SameFile(parentInfo, rootInfo) {
@@ -282,6 +293,9 @@ func TestStageSnapshot_BudgetAndOptions(t *testing.T) {
 	cleanup()
 	if _, err := os.Stat(staged); !os.IsNotExist(err) {
 		t.Fatalf("expected staged dir %q removed on cleanup, err=%v", staged, err)
+	}
+	if _, err := os.Stat(stageOwnerLockPath(staged)); !os.IsNotExist(err) {
+		t.Fatalf("expected sibling owner lock %q removed on cleanup, err=%v", stageOwnerLockPath(staged), err)
 	}
 
 	// Enforce MaxBytes: tiny budget must fail with ErrStagingBudgetExceeded and clean up.
@@ -886,14 +900,14 @@ func TestSweepStaleSnapshotStageDirs(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// (b) Unlocked orphaned dirs with exact owner marker MUST be deleted.
+	// (b) Unlocked orphaned dirs with exact sibling owner marker MUST be deleted.
 	orphaned1 := filepath.Join(stagingRoot, "treedb-snap-orphaned-1")
 	orphaned2 := filepath.Join(stagingRoot, "treedb-snap-orphaned-2")
 	for _, d := range []string{orphaned1, orphaned2} {
 		if err := os.MkdirAll(d, 0o700); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.WriteFile(filepath.Join(d, snapshotStageLockFileName), []byte(stageOwnerMarker), 0o600); err != nil {
+		if err := os.WriteFile(stageOwnerLockPath(d), []byte(stageOwnerMarker), 0o600); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -901,16 +915,16 @@ func TestSweepStaleSnapshotStageDirs(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// (c) Unlocked dir with UNMARKED LOCK file must NOT be deleted.
+	// (c) Unlocked dir with UNMARKED sibling lock file must NOT be deleted.
 	unmarkedLockDir := filepath.Join(stagingRoot, "treedb-snap-unmarked-lock")
 	if err := os.MkdirAll(unmarkedLockDir, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(unmarkedLockDir, snapshotStageLockFileName), []byte("other-owner\n"), 0o600); err != nil {
+	if err := os.WriteFile(stageOwnerLockPath(unmarkedLockDir), []byte("other-owner\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 
-	// (d) LOCK-less dir (even aged far into the past) must NEVER be deleted.
+	// (d) Lock-less dir (even aged far into the past) must NEVER be deleted.
 	oldTime := time.Now().Add(-24 * time.Hour)
 	agedNoLock := filepath.Join(stagingRoot, "treedb-snap-aged-nolock")
 	if err := os.MkdirAll(agedNoLock, 0o700); err != nil {
@@ -920,19 +934,13 @@ func TestSweepStaleSnapshotStageDirs(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Verify clearDirContents preserves the owner LOCK file.
+	// Verify clearDirContents removes staged entries cleanly (owner lock is a sibling).
 	tmpClear := t.TempDir()
-	if err := os.WriteFile(filepath.Join(tmpClear, snapshotStageLockFileName), []byte(stageOwnerMarker), 0o600); err != nil {
-		t.Fatal(err)
-	}
 	if err := os.WriteFile(filepath.Join(tmpClear, "index.db"), []byte("x"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if err := clearDirContents(tmpClear); err != nil {
 		t.Fatalf("clearDirContents: %v", err)
-	}
-	if _, err := os.Stat(filepath.Join(tmpClear, snapshotStageLockFileName)); err != nil {
-		t.Fatalf("expected clearDirContents to preserve LOCK: %v", err)
 	}
 	if _, err := os.Stat(filepath.Join(tmpClear, "index.db")); !os.IsNotExist(err) {
 		t.Fatalf("expected clearDirContents to remove index.db, err=%v", err)
@@ -981,7 +989,7 @@ func TestSweepStaleSnapshotStageDirs(t *testing.T) {
 	if err := os.MkdirAll(victim, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(victim, snapshotStageLockFileName), []byte(stageOwnerMarker), 0o600); err != nil {
+	if err := os.WriteFile(stageOwnerLockPath(victim), []byte(stageOwnerMarker), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	symToTmp := filepath.Join(t.TempDir(), "tmp-symlink")
@@ -989,6 +997,8 @@ func TestSweepStaleSnapshotStageDirs(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Setenv("TMPDIR", tmpRoot)
+	t.Setenv("TMP", tmpRoot)
+	t.Setenv("TEMP", tmpRoot)
 	if removed, err := SweepStaleSnapshotStageDirs(tmpRoot); err != nil || removed != 0 {
 		t.Fatalf("SweepStaleSnapshotStageDirs(tmpRoot) = (%d, %v), want (0, nil)", removed, err)
 	}
@@ -1005,11 +1015,43 @@ func TestSweepStaleSnapshotStageDirs(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Setenv("TMPDIR", relTmp)
+	t.Setenv("TMP", relTmp)
+	t.Setenv("TEMP", relTmp)
 	if removed, err := SweepStaleSnapshotStageDirs(tmpRoot); err != nil || removed != 0 {
 		t.Fatalf("SweepStaleSnapshotStageDirs(relTmp) = (%d, %v), want (0, nil)", removed, err)
 	}
 	if _, err := os.Stat(victim); err != nil {
 		t.Fatalf("expected os.TempDir() entry preserved across direct/symlink/relative TMPDIR checks, err=%v", err)
+	}
+
+	// Trailing-space TMPDIR must not be trimmed when comparing against os.TempDir().
+	spaceBase := t.TempDir()
+	trimmedSibling := filepath.Join(spaceBase, "tmp-space")
+	trailingSpaceTmp := trimmedSibling + " "
+	for _, d := range []string{trimmedSibling, trailingSpaceTmp} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	spaceVictim := filepath.Join(trailingSpaceTmp, "treedb-snap-space-victim")
+	if err := os.MkdirAll(spaceVictim, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(stageOwnerLockPath(spaceVictim), []byte(stageOwnerMarker), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	spaceSym := filepath.Join(t.TempDir(), "space-tmp-link")
+	if err := os.Symlink(trailingSpaceTmp, spaceSym); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("TMPDIR", trailingSpaceTmp)
+	t.Setenv("TMP", trailingSpaceTmp)
+	t.Setenv("TEMP", trailingSpaceTmp)
+	if removed, err := SweepStaleSnapshotStageDirs(spaceSym); err != nil || removed != 0 {
+		t.Fatalf("expected trailing-space TMPDIR symlink alias not swept, got (%d, %v)", removed, err)
+	}
+	if _, err := os.Stat(spaceVictim); err != nil {
+		t.Fatalf("expected victim inside trailing-space TMPDIR preserved, err=%v", err)
 	}
 }
 
@@ -1117,7 +1159,7 @@ func TestSweepStaleSnapshotStageDirs_PreservesLockOnPayloadRemovalError(t *testi
 	if err := os.MkdirAll(roSub, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	lockPath := filepath.Join(staleDir, snapshotStageLockFileName)
+	lockPath := stageOwnerLockPath(staleDir)
 	if err := os.WriteFile(lockPath, []byte(stageOwnerMarker), 0o600); err != nil {
 		t.Fatal(err)
 	}

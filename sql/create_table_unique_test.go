@@ -481,6 +481,56 @@ func TestCreateTableUniqueConstraints(t *testing.T) {
 			if afterCnt != beforeCnt+2 || concRowCnt != 1 || dupRowCnt != 2 {
 				t.Fatalf("unexpected row counts after DROP CONSTRAINT + same-tx dup insert: before=%d after=%d concRowCnt=%d dupRowCnt=%d", beforeCnt, afterCnt, concRowCnt, dupRowCnt)
 			}
+
+			// Constraint-only transaction (zero DML writes): DROP CONSTRAINT must
+			// genuinely persist on commit and survive reopen.
+			conDir := t.TempDir()
+			coMgr, coCleanup := openNonWALBackendTestManager(t, conDir)
+			coDB := tdbsql.OpenDB(coMgr)
+			alterMustExec(t, coDB, `CREATE TABLE doc_con_only (code TEXT UNIQUE) ENGINE = document`+tc.withOpt)
+			alterMustExec(t, coDB, `INSERT INTO doc_con_only (code) VALUES ('c1')`)
+			if _, err := coDB.Exec(`INSERT INTO doc_con_only (code) VALUES ('c1')`); !errors.Is(err, collections.ErrUniqueIndexConflict) {
+				_ = coDB.Close()
+				coCleanup()
+				t.Fatalf("duplicate doc_con_only.code before tx drop: got %v, want ErrUniqueIndexConflict", err)
+			}
+			txOnly, err := coDB.Begin()
+			if err != nil {
+				_ = coDB.Close()
+				coCleanup()
+				t.Fatalf("BEGIN txOnly: %v", err)
+			}
+			if _, err := txOnly.Exec(`ALTER TABLE doc_con_only DROP CONSTRAINT doc_con_only_code_key`); err != nil {
+				_ = txOnly.Rollback()
+				_ = coDB.Close()
+				coCleanup()
+				t.Fatalf("txOnly DROP CONSTRAINT: %v", err)
+			}
+			if err := txOnly.Commit(); err != nil {
+				_ = coDB.Close()
+				coCleanup()
+				t.Fatalf("txOnly Commit: %v", err)
+			}
+			if coMeta := createTableLikeMeta(t, coMgr, "doc_con_only"); len(coMeta.Indexes) != 0 {
+				_ = coDB.Close()
+				coCleanup()
+				t.Fatalf("expected doc_con_only constraint dropped after constraint-only tx commit, got %+v", coMeta.Indexes)
+			}
+			alterMustExec(t, coDB, `INSERT INTO doc_con_only (code) VALUES ('c1')`)
+			if err := coDB.Close(); err != nil {
+				coCleanup()
+				t.Fatalf("coDB.Close: %v", err)
+			}
+			coCleanup()
+
+			coMgr2, coCleanup2 := openNonWALBackendTestManager(t, conDir)
+			defer coCleanup2()
+			coDB2 := tdbsql.OpenDB(coMgr2)
+			defer func() { _ = coDB2.Close() }()
+			if coMeta2 := createTableLikeMeta(t, coMgr2, "doc_con_only"); len(coMeta2.Indexes) != 0 {
+				t.Fatalf("expected doc_con_only constraint absent after reopen, got %+v", coMeta2.Indexes)
+			}
+			alterMustExec(t, coDB2, `INSERT INTO doc_con_only (code) VALUES ('c1')`)
 		})
 	}
 

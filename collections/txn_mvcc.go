@@ -7931,7 +7931,7 @@ func (tx *Transaction) Validate(ctx context.Context) error {
 		if st.stagedCreated || st.stagedDropped || st.schemaAltered {
 			return true
 		}
-		if st.hasWrites && len(st.writes) > 0 {
+		if (st.hasWrites && len(st.writes) > 0) || len(st.droppedIndexes) > 0 {
 			hasAnyWrites = true
 			return false
 		}
@@ -8760,7 +8760,7 @@ func (tx *Transaction) commitWithCommandWALIntent(ctx context.Context, replayInt
 		if st.stagedCreated || st.stagedDropped || st.schemaAltered {
 			return true
 		}
-		if st.hasWrites && len(st.writes) > 0 {
+		if (st.hasWrites && len(st.writes) > 0) || len(st.droppedIndexes) > 0 {
 			hasAnyWrites = true
 			return false
 		}

@@ -12,11 +12,14 @@ const (
 	stageDirLockSupported   = false
 	stagingRootLockFileName = ".treedb-objstore-staging.root.lock"
 	stageOwnerMarkerPrefix  = "treedb-objstore-stage-v1\n"
+	stageNonceFileName      = ".treedb-stage-nonce"
+	stageNonceBytes         = 16
+	stageNonceHexLen        = stageNonceBytes * 2
 )
 
 var errStageDirLockUnsupported = errors.New("objstore: stage directory flock is unsupported on this platform")
 
-func formatStageOwnerMarker(os.FileInfo) (string, bool) {
+func formatStageOwnerMarker(os.FileInfo, string) (string, bool) {
 	return "", false
 }
 
@@ -33,10 +36,10 @@ func stageOwnerLockPath(dir string) string {
 	return dir + ".lock"
 }
 
-func acquireStageDirLock(string) (func(), error) {
-	return func() {}, nil
+func acquireStageDirLock(string) (string, func(), error) {
+	return "", func() {}, nil
 }
 
-func tryLockExistingStageDirForSweep(string, os.FileInfo) (func(), bool, error) {
-	return nil, false, errStageDirLockUnsupported
+func tryLockExistingStageDirForSweep(string, os.FileInfo) (string, func(), bool, error) {
+	return "", nil, false, errStageDirLockUnsupported
 }

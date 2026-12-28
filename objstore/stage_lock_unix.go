@@ -4,11 +4,14 @@ package objstore
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -18,9 +21,12 @@ const (
 	stageDirLockSupported   = true
 	stagingRootLockFileName = ".treedb-objstore-staging.root.lock"
 	stageOwnerMarkerPrefix  = "treedb-objstore-stage-v1\n"
+	stageNonceFileName      = ".treedb-stage-nonce"
+	stageNonceBytes         = 16
+	stageNonceHexLen        = stageNonceBytes * 2
 )
 
-func formatStageOwnerMarker(info os.FileInfo) (string, bool) {
+func formatStageOwnerMarkerHeader(info os.FileInfo) (string, bool) {
 	if info == nil || !info.IsDir() {
 		return "", false
 	}
@@ -28,7 +34,39 @@ func formatStageOwnerMarker(info os.FileInfo) (string, bool) {
 	if !ok || st == nil {
 		return "", false
 	}
-	return fmt.Sprintf("%sdir=%d:%d\n", stageOwnerMarkerPrefix, uint64(st.Dev), uint64(st.Ino)), true
+	return fmt.Sprintf("%sdir=%d:%d\nnonce=", stageOwnerMarkerPrefix, uint64(st.Dev), uint64(st.Ino)), true
+}
+
+func formatStageOwnerMarker(info os.FileInfo, nonce string) (string, bool) {
+	if !isValidStageNonce(nonce) {
+		return "", false
+	}
+	header, ok := formatStageOwnerMarkerHeader(info)
+	if !ok {
+		return "", false
+	}
+	return header + nonce + "\n", true
+}
+
+func isValidStageNonce(nonce string) bool {
+	if len(nonce) != stageNonceHexLen {
+		return false
+	}
+	for i := 0; i < len(nonce); i++ {
+		c := nonce[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return true
+}
+
+func newStageNonce() (string, error) {
+	var raw [stageNonceBytes]byte
+	if _, err := rand.Read(raw[:]); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(raw[:]), nil
 }
 
 func flockRetryEINTR(fd int, how int) error {
@@ -110,41 +148,69 @@ func stageOwnerLockPath(dir string) string {
 	return dir + ".lock"
 }
 
-func acquireStageDirLock(dir string) (func(), error) {
+// acquireStageDirLock writes a per-stage cryptographic nonce into
+// <dir>/.treedb-stage-nonce and locks sibling <dir>.lock recording both the
+// directory's filesystem identity (dev:ino) and that nonce. Callers return
+// <dir>/data to consumers so the staged database directory itself contains no
+// dotfiles or lockfiles.
+func acquireStageDirLock(dir string) (string, func(), error) {
 	dirInfo, err := os.Lstat(dir)
 	if err != nil {
-		return nil, err
+		return "", nil, err
 	}
-	marker, ok := formatStageOwnerMarker(dirInfo)
+	nonce, err := newStageNonce()
+	if err != nil {
+		return "", nil, err
+	}
+	marker, ok := formatStageOwnerMarker(dirInfo, nonce)
 	if !ok {
-		return nil, fmt.Errorf("objstore: cannot read directory identity for %q", dir)
+		return "", nil, fmt.Errorf("objstore: cannot read directory identity for %q", dir)
 	}
+	noncePath := filepath.Join(dir, stageNonceFileName)
+	nf, err := os.OpenFile(noncePath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC|syscall.O_NOFOLLOW, 0o600)
+	if err != nil {
+		return "", nil, err
+	}
+	if _, err := nf.WriteString(nonce + "\n"); err != nil {
+		_ = nf.Close()
+		_ = os.Remove(noncePath)
+		return "", nil, err
+	}
+	if err := nf.Close(); err != nil {
+		_ = os.Remove(noncePath)
+		return "", nil, err
+	}
+
 	lockPath := stageOwnerLockPath(dir)
 	f, err := os.OpenFile(lockPath, os.O_RDWR|os.O_CREATE|syscall.O_NOFOLLOW, 0o600)
 	if err != nil {
-		return nil, err
+		_ = os.Remove(noncePath)
+		return "", nil, err
 	}
 	if err := flockRetryEINTR(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
 		_ = f.Close()
-		return nil, err
+		_ = os.Remove(noncePath)
+		return "", nil, err
+	}
+	cleanupFail := func() {
+		_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+		_ = f.Close()
+		_ = os.Remove(noncePath)
 	}
 	if err := f.Truncate(0); err != nil {
-		_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
-		_ = f.Close()
-		return nil, err
+		cleanupFail()
+		return "", nil, err
 	}
 	if _, err := f.Seek(0, io.SeekStart); err != nil {
-		_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
-		_ = f.Close()
-		return nil, err
+		cleanupFail()
+		return "", nil, err
 	}
 	if _, err := f.WriteString(marker); err != nil {
-		_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
-		_ = f.Close()
-		return nil, err
+		cleanupFail()
+		return "", nil, err
 	}
 	var once sync.Once
-	return func() {
+	return nonce, func() {
 		once.Do(func() {
 			_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
 			_ = f.Close()
@@ -153,26 +219,26 @@ func acquireStageDirLock(dir string) (func(), error) {
 }
 
 // tryLockExistingStageDirForSweep attempts a non-blocking exclusive flock on an
-// existing sibling <dir>.lock without creating it, and verifies the file
-// content matches the exact owner marker bound to expectedInfo's filesystem
-// identity (dev:ino). Keeping the owner lock outside stageDir keeps staged
-// snapshots pure for engine/readonly opens, while binding the marker to the
-// directory identity prevents a stale lock from authorizing deletion of a
-// replacement directory that later reuses the same pathname. Callers MUST keep
-// release open until payload, directory, and lock-file removal finish so no
-// concurrent owner can race mid-removal.
-func tryLockExistingStageDirForSweep(dir string, expectedInfo os.FileInfo) (release func(), locked bool, err error) {
-	expectedMarker, ok := formatStageOwnerMarker(expectedInfo)
+// existing sibling <dir>.lock without creating it, verifies the file content
+// matches the exact header bound to expectedInfo's filesystem identity (dev:ino),
+// and extracts the per-stage nonce that callers MUST also verify inside
+// <dir>/.treedb-stage-nonce via os.OpenRoot before removing any contents. This
+// defends against inode reuse where an orphaned sidecar outlives its original
+// directory and a replacement later reuses the same path and inode. Callers
+// MUST keep release open until payload, directory, and lock-file removal finish.
+func tryLockExistingStageDirForSweep(dir string, expectedInfo os.FileInfo) (nonce string, release func(), locked bool, err error) {
+	header, ok := formatStageOwnerMarkerHeader(expectedInfo)
 	if !ok {
-		return nil, false, nil
+		return "", nil, false, nil
 	}
+	expectedLen := len(header) + stageNonceHexLen + 1
 	lockPath := stageOwnerLockPath(dir)
 	f, err := os.OpenFile(lockPath, os.O_RDWR|syscall.O_NOFOLLOW, 0)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return nil, false, nil
+			return "", nil, false, nil
 		}
-		return nil, false, err
+		return "", nil, false, err
 	}
 	unlockAndClose := func() {
 		_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
@@ -181,40 +247,46 @@ func tryLockExistingStageDirForSweep(dir string, expectedInfo os.FileInfo) (rele
 	if err := flockRetryEINTR(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
 		_ = f.Close()
 		if errors.Is(err, syscall.EWOULDBLOCK) || errors.Is(err, syscall.EAGAIN) {
-			return nil, false, nil
+			return "", nil, false, nil
 		}
-		return nil, false, err
+		return "", nil, false, err
 	}
 	fdInfo, fdErr := f.Stat()
 	pathInfo, pathErr := os.Lstat(lockPath)
 	if fdErr != nil || pathErr != nil || !fdInfo.Mode().IsRegular() || !pathInfo.Mode().IsRegular() || !os.SameFile(fdInfo, pathInfo) {
 		unlockAndClose()
 		if fdErr != nil {
-			return nil, false, fdErr
+			return "", nil, false, fdErr
 		}
 		if pathErr != nil {
 			if errors.Is(pathErr, os.ErrNotExist) {
-				return nil, false, nil
+				return "", nil, false, nil
 			}
-			return nil, false, pathErr
+			return "", nil, false, pathErr
 		}
-		return nil, false, errors.New("objstore: stage lock file changed during open")
+		return "", nil, false, errors.New("objstore: stage lock file changed during open")
 	}
 	if _, err := f.Seek(0, io.SeekStart); err != nil {
 		unlockAndClose()
-		return nil, false, err
+		return "", nil, false, err
 	}
-	buf, err := io.ReadAll(io.LimitReader(f, int64(len(expectedMarker))+1))
+	buf, err := io.ReadAll(io.LimitReader(f, int64(expectedLen)+1))
 	if err != nil {
 		unlockAndClose()
-		return nil, false, err
+		return "", nil, false, err
 	}
-	if string(buf) != expectedMarker {
+	raw := string(buf)
+	if len(raw) != expectedLen || !strings.HasPrefix(raw, header) || !strings.HasSuffix(raw, "\n") {
 		unlockAndClose()
-		return nil, false, nil
+		return "", nil, false, nil
+	}
+	nonce = raw[len(header) : len(header)+stageNonceHexLen]
+	if !isValidStageNonce(nonce) {
+		unlockAndClose()
+		return "", nil, false, nil
 	}
 	var once sync.Once
-	return func() {
+	return nonce, func() {
 		once.Do(unlockAndClose)
 	}, true, nil
 }

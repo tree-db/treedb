@@ -3,6 +3,7 @@ package objstore
 import (
 	"context"
 	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -19,6 +20,7 @@ import (
 
 	"treedb.dev/engine/db"
 	"treedb.dev/internal/collectionwal"
+	"treedb.dev/internal/crypto"
 )
 
 // ErrStagingBudgetExceeded indicates snapshot staging exceeded StageDirOptions.MaxBytes.
@@ -55,7 +57,10 @@ type StageDirOptions struct {
 	// Checkpoint is an optional pre-stage callback run before resolving and
 	// staging dbDir. Required when dbDir is held exclusively by a live RW store
 	// (so acknowledged writes are flushed out of wal/ before staging); closed or
-	// read-only stores verified via db.PrepareSnapshot may leave it nil.
+	// read-only unencrypted stores verified via db.PrepareSnapshot may leave it
+	// nil. Closed encrypted stores are not supported by verified closed-store
+	// staging because db.PrepareSnapshot opens the source without a key ring;
+	// open encrypted stores with their key ring and pass Checkpoint instead.
 	Checkpoint func(context.Context) error
 	// PrivateClosed asserts that dbDir is an exclusively owned, closed directory
 	// (such as a portable snapshot installed by RestoreSnapshot, which has no
@@ -105,9 +110,10 @@ func ValidateStagingRootAgainstDirs(stagingRoot string, dbDirs []string) error {
 // stagingRoot is empty or matches os.TempDir() (verified via os.SameFile; stat
 // errors also skip), or when the staging-root lock is busy. It only removes
 // real direct subdirectories whose sibling <dir>.lock file is unlocked and
-// contains the exact owner marker bound to that directory's filesystem identity;
-// lock-less, unmarked, or mismatched directories, regular files, and symlinks
-// are never deleted.
+// contains the exact owner marker bound to both that directory's filesystem
+// identity (dev:ino) and the matching per-stage nonce stored in
+// <dir>/.treedb-stage-nonce; lock-less, unmarked, nonce-less, or mismatched
+// directories, regular files, and symlinks are never deleted.
 func SweepStaleSnapshotStageDirs(stagingRoot string) (int, error) {
 	if !stageDirLockSupported {
 		return 0, nil
@@ -148,13 +154,13 @@ func SweepStaleSnapshotStageDirs(stagingRoot string) (int, error) {
 		if err != nil {
 			continue
 		}
-		release, locked, lockErr := tryLockExistingStageDirForSweep(p, preInfo)
+		nonce, release, locked, lockErr := tryLockExistingStageDirForSweep(p, preInfo)
 		if lockErr != nil {
 			errs = append(errs, fmt.Errorf("objstore: lock stale stage dir %q: %w", p, lockErr))
 			continue
 		}
 		if !locked {
-			// Missing sibling .lock, actively owned by another capture, or unmarked .lock.
+			// Missing sibling .lock, actively owned by another capture, or invalid/mismatched marker.
 			continue
 		}
 		curInfo, statErr := os.Lstat(p)
@@ -162,7 +168,7 @@ func SweepStaleSnapshotStageDirs(stagingRoot string) (int, error) {
 			release()
 			continue
 		}
-		removedDir, rmErr := removeStageDirContentsThenDir(p, preInfo)
+		removedDir, rmErr := removeStageDirContentsThenDir(p, preInfo, nonce)
 		if rmErr == nil && removedDir {
 			// Remove sibling owner lock only after payload and directory removal succeed.
 			_ = os.Remove(stageOwnerLockPath(p))
@@ -381,11 +387,16 @@ func waitRetryBackoff(ctx context.Context, d time.Duration) error {
 // StageSnapshotDir optionally checkpoints dbDir and materializes an isolated
 // physical snapshot directory (copying metadata files, .log segments, and .tca
 // column assets bounded to their captured size) so uploads never read a
-// mutating live DB directory. When opts.StagingRoot is non-empty, temp
-// subdirectories are created inside it instead of the OS temp dir. When
-// opts.MaxBytes > 0, total copied bytes are bounded to opts.MaxBytes and the
-// staging dir is cleaned up on overflow. Any db.PrepareSnapshot lock is
-// released before returning so no store lock is held across remote network I/O.
+// mutating live DB directory. When opts.StagingRoot is non-empty and distinct
+// from os.TempDir(), temp wrapper directories are created inside it with a
+// sibling owner lock and per-stage nonce, and the pure "<stageRoot>/data"
+// subdirectory is returned as dir. When opts.MaxBytes > 0, total copied bytes
+// are bounded to opts.MaxBytes and the staging dir is cleaned up on overflow.
+// Any db.PrepareSnapshot lock is released before returning so no store lock is
+// held across remote network I/O. Closed encrypted stores are unsupported by
+// verified closed-store staging because db.PrepareSnapshot opens the source
+// without a key ring; missing-key errors fail closed without bypassing
+// verification.
 func StageSnapshotDir(ctx context.Context, dbDir string, opts StageDirOptions) (dir string, cleanup func(), err error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -473,37 +484,49 @@ func StageSnapshotDir(ctx context.Context, dbDir string, opts StageDirOptions) (
 	if mktempRoot == "" {
 		mktempRoot = effectiveRoot
 	}
-	stageDir, err := os.MkdirTemp(mktempRoot, snapshotStageDirPrefix+"*")
+	stageRootDir, err := os.MkdirTemp(mktempRoot, snapshotStageDirPrefix+"*")
 	if err != nil {
 		releaseRoot()
 		return "", nil, fmt.Errorf("objstore: create snapshot stage dir: %w", err)
 	}
-	// Only create a sibling owner lock (<stageDir>.lock) inside an explicit
-	// dedicated staging root distinct from os.TempDir(); never drop lockfiles
-	// into the shared OS temp dir.
+	// Only create a sibling owner lock (<stageRootDir>.lock) and per-stage
+	// nonce inside an explicit dedicated staging root distinct from
+	// os.TempDir(); never drop lockfiles into the shared OS temp dir. When
+	// locked, stage snapshot payload into <stageRootDir>/data so the returned
+	// directory stays completely free of owner metadata dotfiles.
 	hasSiblingLock := useLocks
+	stageDir := stageRootDir
+	stageNonce := ""
 	unlockStage := func() {}
 	if hasSiblingLock {
 		var lockErr error
-		unlockStage, lockErr = acquireStageDirLock(stageDir)
+		stageNonce, unlockStage, lockErr = acquireStageDirLock(stageRootDir)
 		if lockErr != nil {
 			releaseRoot()
-			_ = os.RemoveAll(stageDir)
-			return "", nil, fmt.Errorf("objstore: lock snapshot stage dir %q: %w", stageDir, lockErr)
+			_ = os.RemoveAll(stageRootDir)
+			return "", nil, fmt.Errorf("objstore: lock snapshot stage dir %q: %w", stageRootDir, lockErr)
+		}
+		stageDir = filepath.Join(stageRootDir, "data")
+		if err := os.Mkdir(stageDir, 0o700); err != nil {
+			releaseRoot()
+			_ = os.RemoveAll(stageRootDir)
+			_ = os.Remove(stageOwnerLockPath(stageRootDir))
+			unlockStage()
+			return "", nil, fmt.Errorf("objstore: create snapshot stage data dir %q: %w", stageDir, err)
 		}
 	}
 	releaseRoot()
-	stageDirInfo, statErr := os.Lstat(stageDir)
+	stageRootInfo, statErr := os.Lstat(stageRootDir)
 	if statErr != nil {
 		unlockStage()
-		return "", nil, fmt.Errorf("objstore: stat snapshot stage dir %q: %w", stageDir, statErr)
+		return "", nil, fmt.Errorf("objstore: stat snapshot stage dir %q: %w", stageRootDir, statErr)
 	}
 	var cleanupOnce sync.Once
 	cleanup = func() {
 		cleanupOnce.Do(func() {
-			removedDir, rmErr := removeStageDirContentsThenDir(stageDir, stageDirInfo)
+			removedDir, rmErr := removeStageDirContentsThenDir(stageRootDir, stageRootInfo, stageNonce)
 			if hasSiblingLock && rmErr == nil && removedDir {
-				_ = os.Remove(stageOwnerLockPath(stageDir))
+				_ = os.Remove(stageOwnerLockPath(stageRootDir))
 			}
 			unlockStage()
 		})
@@ -548,6 +571,10 @@ func StageSnapshotDir(ctx context.Context, dbDir string, opts StageDirOptions) (
 			}
 		}
 		break
+	}
+	if errors.Is(prepErr, crypto.ErrMissingKeyRing) {
+		cleanup()
+		return "", nil, fmt.Errorf("objstore: closed encrypted snapshots are not supported by verified staging (open the store with its encryption key ring and pass StageDirOptions.Checkpoint for live staging): %w", prepErr)
 	}
 	if opts.PrivateClosed && isMissingLockErr(prepErr) {
 		if err := checkNoUnfinishedIndexSwap(resolvedDir); err != nil {
@@ -1034,14 +1061,54 @@ func clearDirContents(dir string) error {
 	return nil
 }
 
+func verifyStageDirNonce(root *os.Root, expectedNonce string) (bool, error) {
+	if expectedNonce == "" {
+		return true, nil
+	}
+	lstatInfo, err := root.Lstat(stageNonceFileName)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return false, nil
+		}
+		return false, err
+	}
+	if !lstatInfo.Mode().IsRegular() {
+		return false, nil
+	}
+	f, err := root.Open(stageNonceFileName)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return false, nil
+		}
+		return false, err
+	}
+	defer f.Close()
+	fdInfo, err := f.Stat()
+	if err != nil {
+		return false, err
+	}
+	if !fdInfo.Mode().IsRegular() || !os.SameFile(lstatInfo, fdInfo) {
+		return false, nil
+	}
+	want := []byte(expectedNonce + "\n")
+	buf, err := io.ReadAll(io.LimitReader(f, int64(len(want))+1))
+	if err != nil {
+		return false, err
+	}
+	return subtle.ConstantTimeCompare(buf, want) == 1, nil
+}
+
 // removeStageDirContentsThenDir opens stageDir via os.OpenRoot, verifies the
-// opened directory identity matches expectedInfo (when non-nil), removes every
-// entry inside the root, and removes stageDir itself only after payload cleanup
-// succeeds. The sibling owner lock (<stageDir>.lock) lives outside stageDir so
-// staged directories stay pure for engine/readonly opens. If the pathname was
-// replaced with a different directory or symlink, the replacement is left
-// untouched and (false, nil) is returned.
-func removeStageDirContentsThenDir(stageDir string, expectedInfo os.FileInfo) (bool, error) {
+// opened directory identity matches expectedInfo (when non-nil) and the
+// per-stage nonce inside <stageDir>/.treedb-stage-nonce matches expectedNonce
+// (when non-empty), removes every entry inside the root, and removes stageDir
+// itself only after payload cleanup succeeds. The sibling owner lock
+// (<stageDir>.lock) lives outside stageDir, and staged DB payloads live under
+// <stageDir>/data when locked so returned directories stay free of owner
+// metadata. If the pathname was replaced with a different directory, reused
+// inode, or symlink, the replacement is left untouched and (false, nil) is
+// returned.
+func removeStageDirContentsThenDir(stageDir string, expectedInfo os.FileInfo, expectedNonce string) (bool, error) {
 	root, err := os.OpenRoot(stageDir)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
@@ -1060,6 +1127,13 @@ func removeStageDirContentsThenDir(stageDir string, expectedInfo os.FileInfo) (b
 	if expectedInfo != nil && !os.SameFile(openedInfo, expectedInfo) {
 		return false, nil
 	}
+	nonceOK, err := verifyStageDirNonce(root, expectedNonce)
+	if err != nil {
+		return false, err
+	}
+	if !nonceOK {
+		return false, nil
+	}
 	dirFile, err := root.Open(".")
 	if err != nil {
 		return false, err
@@ -1069,8 +1143,21 @@ func removeStageDirContentsThenDir(stageDir string, expectedInfo os.FileInfo) (b
 	if err != nil {
 		return false, err
 	}
+	// Remove all payload entries before deleting the per-stage nonce proof so
+	// an interrupted cleanup preserves both the nonce and sibling owner lock
+	// for the next sweep.
+	var nonceEntry string
 	for _, entry := range entries {
+		if expectedNonce != "" && entry.Name() == stageNonceFileName {
+			nonceEntry = entry.Name()
+			continue
+		}
 		if err := root.RemoveAll(entry.Name()); err != nil {
+			return false, err
+		}
+	}
+	if nonceEntry != "" {
+		if err := root.Remove(nonceEntry); err != nil {
 			return false, err
 		}
 	}

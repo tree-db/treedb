@@ -13,6 +13,7 @@ import (
 
 	treedb "treedb.dev"
 	"treedb.dev/engine/db"
+	"treedb.dev/internal/crypto"
 )
 
 func openStagingTestDB(t *testing.T, dir string) *treedb.DB {
@@ -269,33 +270,50 @@ func TestStageSnapshot_BudgetAndOptions(t *testing.T) {
 	if !checkpointCalled {
 		t.Fatal("expected Checkpoint callback to run")
 	}
-	// Staged directory itself must stay pure (no owner LOCK inside stageDir).
+	// Staged directory itself must stay pure (no owner LOCK or nonce dotfile inside staged).
 	if _, err := os.Stat(filepath.Join(staged, snapshotStageLockFileName)); !os.IsNotExist(err) {
 		cleanup()
 		t.Fatalf("expected no owner LOCK inside staged dir %q, stat err=%v", staged, err)
 	}
+	if _, err := os.Stat(filepath.Join(staged, stageNonceFileName)); !os.IsNotExist(err) {
+		cleanup()
+		t.Fatalf("expected no nonce file inside staged dir %q, stat err=%v", staged, err)
+	}
+	stageRootDir := staged
 	if stageDirLockSupported {
-		if _, err := os.Stat(stageOwnerLockPath(staged)); err != nil {
+		if filepath.Base(staged) != "data" {
 			cleanup()
-			t.Fatalf("expected sibling owner lock %q while active, stat err=%v", stageOwnerLockPath(staged), err)
+			t.Fatalf("expected pure data subdir when locked, got %q", staged)
+		}
+		stageRootDir = filepath.Dir(staged)
+		if _, err := os.Stat(stageOwnerLockPath(stageRootDir)); err != nil {
+			cleanup()
+			t.Fatalf("expected sibling owner lock %q while active, stat err=%v", stageOwnerLockPath(stageRootDir), err)
+		}
+		if _, err := os.Stat(filepath.Join(stageRootDir, stageNonceFileName)); err != nil {
+			cleanup()
+			t.Fatalf("expected per-stage nonce file in %q while active, stat err=%v", stageRootDir, err)
 		}
 	}
-	parentInfo, pErr := os.Stat(filepath.Dir(staged))
+	parentInfo, pErr := os.Stat(filepath.Dir(stageRootDir))
 	rootInfo, rErr := os.Stat(stagingRoot)
 	if pErr != nil || rErr != nil || !os.SameFile(parentInfo, rootInfo) {
 		cleanup()
-		t.Fatalf("staged dir %q not created inside stagingRoot %q (parentErr=%v rootErr=%v)", staged, stagingRoot, pErr, rErr)
+		t.Fatalf("stage root dir %q not created inside stagingRoot %q (parentErr=%v rootErr=%v)", stageRootDir, stagingRoot, pErr, rErr)
 	}
-	if !strings.HasPrefix(filepath.Base(staged), snapshotStageDirPrefix) {
+	if !strings.HasPrefix(filepath.Base(stageRootDir), snapshotStageDirPrefix) {
 		cleanup()
-		t.Fatalf("staged dir %q missing prefix %q", staged, snapshotStageDirPrefix)
+		t.Fatalf("stage root dir %q missing prefix %q", stageRootDir, snapshotStageDirPrefix)
 	}
 	cleanup()
 	if _, err := os.Stat(staged); !os.IsNotExist(err) {
 		t.Fatalf("expected staged dir %q removed on cleanup, err=%v", staged, err)
 	}
-	if _, err := os.Stat(stageOwnerLockPath(staged)); !os.IsNotExist(err) {
-		t.Fatalf("expected sibling owner lock %q removed on cleanup, err=%v", stageOwnerLockPath(staged), err)
+	if _, err := os.Stat(stageRootDir); !os.IsNotExist(err) {
+		t.Fatalf("expected stage root dir %q removed on cleanup, err=%v", stageRootDir, err)
+	}
+	if _, err := os.Stat(stageOwnerLockPath(stageRootDir)); !os.IsNotExist(err) {
+		t.Fatalf("expected sibling owner lock %q removed on cleanup, err=%v", stageOwnerLockPath(stageRootDir), err)
 	}
 
 	// Enforce MaxBytes: tiny budget must fail with ErrStagingBudgetExceeded and clean up.
@@ -663,15 +681,19 @@ func TestStageSnapshot_CleanupPreservesReplacedDecoyDir(t *testing.T) {
 	if err != nil {
 		t.Fatalf("StageSnapshotDir: %v", err)
 	}
-	movedOriginal := staged + ".orig"
-	if err := os.Rename(staged, movedOriginal); err != nil {
+	stageRootDir := staged
+	if stageDirLockSupported {
+		stageRootDir = filepath.Dir(staged)
+	}
+	movedOriginal := stageRootDir + ".orig"
+	if err := os.Rename(stageRootDir, movedOriginal); err != nil {
 		cleanup()
 		t.Fatal(err)
 	}
 	defer func() { _ = os.RemoveAll(movedOriginal) }()
 
-	decoyFile := filepath.Join(staged, "keep-decoy.txt")
-	if err := os.MkdirAll(staged, 0o700); err != nil {
+	decoyFile := filepath.Join(stageRootDir, "keep-decoy.txt")
+	if err := os.MkdirAll(stageRootDir, 0o700); err != nil {
 		cleanup()
 		t.Fatal(err)
 	}
@@ -852,18 +874,16 @@ func TestStageSnapshot_RejectsStagingInsideDBDir(t *testing.T) {
 
 func writeStageOwnerMarker(t *testing.T, dir string) string {
 	t.Helper()
-	info, err := os.Lstat(dir)
+	_, unlock, err := acquireStageDirLock(dir)
 	if err != nil {
-		t.Fatalf("Lstat(%q): %v", dir, err)
+		t.Fatalf("acquireStageDirLock(%q): %v", dir, err)
 	}
-	marker, ok := formatStageOwnerMarker(info)
-	if !ok {
-		t.Fatalf("formatStageOwnerMarker(%q) failed", dir)
+	unlock()
+	raw, err := os.ReadFile(stageOwnerLockPath(dir))
+	if err != nil {
+		t.Fatalf("ReadFile(%q): %v", stageOwnerLockPath(dir), err)
 	}
-	if err := os.WriteFile(stageOwnerLockPath(dir), []byte(marker), 0o600); err != nil {
-		t.Fatalf("WriteFile(%q): %v", stageOwnerLockPath(dir), err)
-	}
-	return marker
+	return string(raw)
 }
 
 func TestSweepStaleSnapshotStageDirs(t *testing.T) {
@@ -907,7 +927,7 @@ func TestSweepStaleSnapshotStageDirs(t *testing.T) {
 	if err := os.MkdirAll(activeDir, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	unlockActive, err := acquireStageDirLock(activeDir)
+	_, unlockActive, err := acquireStageDirLock(activeDir)
 	if err != nil {
 		t.Fatalf("acquireStageDirLock: %v", err)
 	}
@@ -1221,39 +1241,82 @@ func TestSweepStaleSnapshotStageDirs_PreservesReplacementDirWithStaleMarker(t *t
 	if err := os.MkdirAll(reusedPath, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	origInfo, err := os.Lstat(reusedPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	unlockOrig, err := acquireStageDirLock(reusedPath)
+	_, unlockOrig, err := acquireStageDirLock(reusedPath)
 	if err != nil {
 		t.Fatalf("acquireStageDirLock: %v", err)
 	}
 	unlockOrig()
-	if err := os.Remove(reusedPath); err != nil {
+	if err := os.RemoveAll(reusedPath); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.MkdirAll(reusedPath, 0o700); err != nil {
 		t.Fatal(err)
-	}
-	replacementInfo, err := os.Lstat(reusedPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if os.SameFile(origInfo, replacementInfo) {
-		t.Skip("filesystem reused inode immediately for replacement directory")
 	}
 	keepFile := filepath.Join(reusedPath, "precious.txt")
 	if err := os.WriteFile(keepFile, []byte("do-not-delete"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 
-	// Also verify a legacy bare marker without directory identity is rejected.
-	legacyDir := filepath.Join(stagingRoot, "treedb-snap-legacy-marker")
-	if err := os.MkdirAll(legacyDir, 0o700); err != nil {
+	// Directly simulate inode reuse: sibling lock matches exact current dev:ino
+	// of each directory below, but per-stage nonce proof is missing, wrong, or symlinked.
+	const staleNonce = "0123456789abcdef0123456789abcdef"
+	const wrongNonce = "fedcba9876543210fedcba9876543210"
+	makeInodeReuseCase := func(name string) string {
+		d := filepath.Join(stagingRoot, name)
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		info, err := os.Lstat(d)
+		if err != nil {
+			t.Fatal(err)
+		}
+		marker, ok := formatStageOwnerMarker(info, staleNonce)
+		if !ok {
+			t.Fatalf("formatStageOwnerMarker(%q) failed", d)
+		}
+		if err := os.WriteFile(stageOwnerLockPath(d), []byte(marker), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(d, "keep.txt"), []byte("keep"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return d
+	}
+	missingNonceDir := makeInodeReuseCase("treedb-snap-same-ino-missing-nonce")
+	mismatchNonceDir := makeInodeReuseCase("treedb-snap-same-ino-wrong-nonce")
+	if err := os.WriteFile(filepath.Join(mismatchNonceDir, stageNonceFileName), []byte(wrongNonce+"\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(stageOwnerLockPath(legacyDir), []byte(stageOwnerMarkerPrefix), 0o600); err != nil {
+	symlinkNonceDir := makeInodeReuseCase("treedb-snap-same-ino-symlink-nonce")
+	nonceTarget := filepath.Join(symlinkNonceDir, "real-nonce")
+	if err := os.WriteFile(nonceTarget, []byte(staleNonce+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(nonceTarget, filepath.Join(symlinkNonceDir, stageNonceFileName)); err != nil {
+		t.Fatal(err)
+	}
+
+	// Also verify legacy markers without nonce (bare and dev:ino-only) are rejected.
+	legacyBareDir := filepath.Join(stagingRoot, "treedb-snap-legacy-bare")
+	if err := os.MkdirAll(legacyBareDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(stageOwnerLockPath(legacyBareDir), []byte(stageOwnerMarkerPrefix), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	legacyDevInoDir := filepath.Join(stagingRoot, "treedb-snap-legacy-devino")
+	if err := os.MkdirAll(legacyDevInoDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	devInoInfo, err := os.Lstat(legacyDevInoDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	devInoHeader, ok := formatStageOwnerMarkerHeader(devInoInfo)
+	if !ok {
+		t.Fatal("formatStageOwnerMarkerHeader failed")
+	}
+	if err := os.WriteFile(stageOwnerLockPath(legacyDevInoDir), []byte(strings.TrimSuffix(devInoHeader, "nonce=")), 0o600); err != nil {
 		t.Fatal(err)
 	}
 
@@ -1262,14 +1325,72 @@ func TestSweepStaleSnapshotStageDirs_PreservesReplacementDirWithStaleMarker(t *t
 		t.Fatalf("SweepStaleSnapshotStageDirs: %v", err)
 	}
 	if removed != 0 {
-		t.Fatalf("expected removed=0 for replacement and legacy-marked dirs, got %d", removed)
+		t.Fatalf("expected removed=0 for replacement, inode-reuse, and legacy-marked dirs, got %d", removed)
 	}
 	got, readErr := os.ReadFile(keepFile)
 	if readErr != nil || string(got) != "do-not-delete" {
 		t.Fatalf("replacement dir content disturbed: got=(%q, %v), want (\"do-not-delete\", nil)", got, readErr)
 	}
-	if _, statErr := os.Stat(legacyDir); statErr != nil {
-		t.Fatalf("expected legacy-marked dir preserved, stat err=%v", statErr)
+	for _, kept := range []string{missingNonceDir, mismatchNonceDir, symlinkNonceDir, legacyBareDir, legacyDevInoDir} {
+		if _, statErr := os.Stat(kept); statErr != nil {
+			t.Fatalf("expected %q preserved, stat err=%v", kept, statErr)
+		}
+	}
+}
+
+func TestStageSnapshot_RejectsClosedEncryptedStore(t *testing.T) {
+	ctx := context.Background()
+	dbDir := filepath.Join(t.TempDir(), "enc-db")
+	var key [crypto.AES256KeySize]byte
+	for i := range key {
+		key[i] = byte(0x55 ^ i)
+	}
+	kr, err := crypto.NewSingleKeyRing(1, key[:])
+	if err != nil {
+		t.Fatalf("NewSingleKeyRing: %v", err)
+	}
+	opts := treedb.OptionsForEmbedded(treedb.ProfileCommandWALDurable, dbDir)
+	opts.EncryptionKeyRing = kr
+	opts.ValueLog.PointerThreshold = 64
+	d, err := treedb.Open(opts)
+	if err != nil {
+		t.Fatalf("treedb.Open(encrypted): %v", err)
+	}
+	if err := d.SetSync([]byte("secret-key"), bytes.Repeat([]byte("encrypted-payload-"), 32)); err != nil {
+		_ = d.Close()
+		t.Fatalf("SetSync: %v", err)
+	}
+	if err := d.Checkpoint(); err != nil {
+		_ = d.Close()
+		t.Fatalf("Checkpoint: %v", err)
+	}
+	if err := d.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	stagingRoot := filepath.Join(t.TempDir(), "stage-root")
+	if err := os.MkdirAll(stagingRoot, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	staged, cleanup, err := StageSnapshotDir(ctx, dbDir, StageDirOptions{StagingRoot: stagingRoot})
+	if err == nil {
+		cleanup()
+		t.Fatalf("expected closed encrypted store staging to fail closed, got dir=%q", staged)
+	}
+	if !errors.Is(err, crypto.ErrMissingKeyRing) {
+		t.Fatalf("expected wrapped crypto.ErrMissingKeyRing, got %v", err)
+	}
+	if !strings.Contains(err.Error(), "encrypted") {
+		t.Fatalf("expected error mentioning encrypted snapshots, got %v", err)
+	}
+	entries, readErr := os.ReadDir(stagingRoot)
+	if readErr != nil {
+		t.Fatal(readErr)
+	}
+	for _, entry := range entries {
+		if strings.HasPrefix(entry.Name(), snapshotStageDirPrefix) {
+			t.Fatalf("stagingRoot leaked stage artifact %q after rejecting closed encrypted store", entry.Name())
+		}
 	}
 }
 

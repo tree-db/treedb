@@ -1,5 +1,7 @@
 package query
 
+//go:generate sh -c "cd simdgen && go run . -pkg query -out ../dict_search_amd64.s -stubs ../dict_search_stubs_amd64.go"
+
 import (
 	"bytes"
 )
@@ -189,6 +191,58 @@ func fillBytesOne(dst []uint8) {
 	}
 }
 
+// urlByteFreqRank ranks ASCII bytes by typical URL/HTML/English frequency
+// (higher = more common). Used by pickTwoByteOffsets to select two rare,
+// distinct needle positions for AVX2 two-byte prefiltering so common bytes
+// like '.', '/', 'e', 't' never stall scans (e.g. ".google." picks 'g' and 'l').
+var urlByteFreqRank = [256]uint8{
+	'/': 250, '.': 248, 'e': 245, 'a': 240, 't': 238, 'o': 236, 'i': 234, 'n': 232,
+	's': 230, 'r': 228, 'h': 225, 'c': 220, 'p': 218, 'd': 215, 'm': 212, 'l': 210,
+	'-': 208, '_': 206, '=': 205, '&': 204, '?': 203, ':': 202, ' ': 200,
+	'0': 195, '1': 194, '2': 193, '3': 192, '4': 191, '5': 190, '6': 189, '7': 188, '8': 187, '9': 186,
+	'u': 180, 'w': 175, 'b': 170, 'f': 168, 'g': 165, 'y': 162, 'v': 155, 'k': 150,
+	'j': 130, 'x': 125, 'q': 120, 'z': 115,
+}
+
+func pickTwoByteOffsets(needle []byte) (int, int) {
+	n := len(needle)
+	if n < 2 {
+		return 0, 0
+	}
+	bestA := 0
+	rankA := urlByteFreqRank[needle[0]]
+	for i := 1; i < n; i++ {
+		if r := urlByteFreqRank[needle[i]]; r < rankA {
+			rankA = r
+			bestA = i
+		}
+	}
+	bestB := -1
+	rankB := uint8(255)
+	for i := 0; i < n; i++ {
+		if i == bestA {
+			continue
+		}
+		// Prefer a distinct byte value when possible; break ties by max distance from bestA.
+		r := urlByteFreqRank[needle[i]]
+		if needle[i] == needle[bestA] {
+			if r < 245 {
+				r += 10
+			} else {
+				r = 255
+			}
+		}
+		if bestB < 0 || r < rankB {
+			rankB = r
+			bestB = i
+		}
+	}
+	if bestB < 0 {
+		bestB = n - 1
+	}
+	return bestA, bestB
+}
+
 func firstIndexInArena(arena, needle []byte) int {
 	nLen := len(needle)
 	if nLen == 0 || nLen > len(arena) {
@@ -197,7 +251,8 @@ func firstIndexInArena(arena, needle []byte) int {
 	if nLen == 1 {
 		return bytes.IndexByte(arena, needle[0])
 	}
-	return bytes.Index(arena, needle)
+	offA, offB := pickTwoByteOffsets(needle)
+	return indexNeedleFast(arena, needle, offA, offB)
 }
 
 // markDictContainsContiguous scans the contiguous DictArena in a single
@@ -275,6 +330,7 @@ func markDictContainsContiguousFrom(
 		}
 		return marked
 	}
+	offA, offB := pickTwoByteOffsets(needle)
 	for {
 		pos := cursor + rel
 		code := dictCodeForOffsetFrom(offsets, minCode, uint32(pos))
@@ -305,7 +361,7 @@ func markDictContainsContiguousFrom(
 		if cursor+nLen > arenaLen {
 			break
 		}
-		rel = bytes.Index(arena[cursor:], needle)
+		rel = indexNeedleFast(arena[cursor:], needle, offA, offB)
 		if rel < 0 {
 			break
 		}

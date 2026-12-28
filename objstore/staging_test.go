@@ -367,7 +367,7 @@ func TestStageSnapshot_BudgetAndOptions(t *testing.T) {
 	}
 	budget := &stagingByteBudget{max: 32}
 	buf := make([]byte, 16)
-	if _, err := copyFileWithDigest(ctx, "index.db", filepath.Join(streamSrc, "index.db"), filepath.Join(streamDst, "index.db"), buf, budget); !errors.Is(err, ErrStagingBudgetExceeded) {
+	if _, err := copyFileWithDigest(ctx, streamSrc, "index.db", filepath.Join(streamDst, "index.db"), buf, budget); !errors.Is(err, ErrStagingBudgetExceeded) {
 		t.Fatalf("expected streaming copy ErrStagingBudgetExceeded, got %v", err)
 	}
 	if _, err := os.Stat(filepath.Join(streamDst, "index.db")); !os.IsNotExist(err) {

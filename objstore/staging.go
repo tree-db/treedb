@@ -29,7 +29,7 @@ var (
 	errSnapshotSymlink       = errors.New("objstore: symlink is not supported in snapshot staging")
 	errUnfinishedIndexSwap   = errors.New("objstore: unfinished index swap artifact present")
 	sameFileFunc             = os.SameFile
-	removeStageOwnerLockFunc = os.Remove
+	removeStageOwnerLockFunc = removeStageOwnerLockBound
 	maxValidityMarkerBytes   = int64(64 << 20)
 
 	indexSwapArtifactNames = []string{
@@ -206,7 +206,7 @@ func SweepStaleSnapshotStageDirs(stagingRoot string) (int, error) {
 		if err != nil {
 			continue
 		}
-		nonce, release, locked, lockErr := tryLockExistingStageDirForSweep(p, preInfo)
+		nonce, lockInfo, release, locked, lockErr := tryLockExistingStageDirForSweep(p, preInfo)
 		if lockErr != nil {
 			errs = append(errs, fmt.Errorf("objstore: lock stale stage dir %q: %w", p, lockErr))
 			continue
@@ -220,11 +220,10 @@ func SweepStaleSnapshotStageDirs(stagingRoot string) (int, error) {
 			release()
 			continue
 		}
-		removedDir, rmErr := removeStageDirContentsThenDir(p, preInfo, nonce)
-		if rmErr == nil && removedDir {
-			// Remove sibling owner lock only after payload and directory removal succeed.
-			_ = os.Remove(stageOwnerLockPath(p))
-		}
+		lockPath := stageOwnerLockPath(p)
+		removedDir, rmErr := removeStageDirContentsThenDir(p, preInfo, nonce, func() error {
+			return removeStageOwnerLockFunc(lockPath, lockInfo)
+		})
 		// Release/close the lock fd only after removal completes so no
 		// concurrent sweeper can grab the directory mid-removal.
 		release()
@@ -777,6 +776,7 @@ func StageSnapshotDir(ctx context.Context, dbDir string, opts StageDirOptions) (
 		stageRootDir string
 		stageDir     string
 		stageNonce   string
+		stageLockInf os.FileInfo
 		unlockStage  = func() {}
 	)
 	for allocAttempt := 0; allocAttempt < maxStageDirAllocAttempts; allocAttempt++ {
@@ -790,7 +790,7 @@ func StageSnapshotDir(ctx context.Context, dbDir string, opts StageDirOptions) (
 			stageDir = candRootDir
 			break
 		}
-		nonce, unlock, lockErr := acquireStageDirLock(candRootDir)
+		nonce, lockInfo, unlock, lockErr := acquireStageDirLock(candRootDir)
 		if lockErr != nil {
 			_ = os.RemoveAll(candRootDir)
 			if errors.Is(lockErr, os.ErrExist) {
@@ -804,13 +804,14 @@ func StageSnapshotDir(ctx context.Context, dbDir string, opts StageDirOptions) (
 		if mkDataErr := os.Mkdir(dataDir, 0o700); mkDataErr != nil {
 			releaseRoot()
 			_ = os.RemoveAll(candRootDir)
-			_ = os.Remove(stageOwnerLockPath(candRootDir))
+			_ = removeStageOwnerLockBound(stageOwnerLockPath(candRootDir), lockInfo)
 			unlock()
 			return "", nil, fmt.Errorf("objstore: create snapshot stage data dir %q: %w", dataDir, mkDataErr)
 		}
 		stageRootDir = candRootDir
 		stageDir = dataDir
 		stageNonce = nonce
+		stageLockInf = lockInfo
 		unlockStage = unlock
 		break
 	}
@@ -878,28 +879,41 @@ func StageSnapshotDir(ctx context.Context, dbDir string, opts StageDirOptions) (
 				}
 				releaseRootCleanup = rel
 			}
-			res, rmErr := removeStageDirContentsThenDirState(stageRootDir, stageRootInfo, stageNonce, reapDir, reapEntry)
+			var rmOwnerLock func() error
+			if hasSiblingLock {
+				rmOwnerLock = func() error {
+					return removeStageOwnerLockFunc(lockPath, stageLockInf)
+				}
+			}
+			res, rmErr := removeStageDirContentsThenDirState(stageRootDir, stageRootInfo, stageNonce, reapDir, reapEntry, rmOwnerLock)
 			if releaseRootCleanup != nil {
 				releaseRootCleanup()
 			}
 			reapDir = res.reapDir
 			reapEntry = res.reapEntry
 			if rmErr != nil {
+				if res.removed && hasSiblingLock && !res.lockRemoved {
+					// Stage directory is gone, owner lock unlink failed; keep
+					// reapDir + .owner until lock removal succeeds.
+					dirRemoved = true
+				}
 				reportErr = rmErr
 			} else {
 				dirRemoved = true
-				if !res.removed {
-					// Directory no longer matched our identity (replaced/gone);
-					// do not delete sibling owner lock for a different dir.
+				if !hasSiblingLock || !res.removed || res.lockRemoved {
 					lockRemoved = true
 				}
 			}
-		}
-		if dirRemoved && !lockRemoved {
-			if rmLockErr := removeStageOwnerLockFunc(lockPath); rmLockErr != nil && !errors.Is(rmLockErr, os.ErrNotExist) {
+		} else if !lockRemoved {
+			if rmLockErr := removeStageOwnerLockFunc(lockPath, stageLockInf); rmLockErr != nil && !errors.Is(rmLockErr, os.ErrNotExist) {
 				reportErr = rmLockErr
 			} else {
 				lockRemoved = true
+				if reapDir != "" {
+					removeQuarantineWrapperAndOwner(reapDir)
+					reapDir = ""
+					reapEntry = ""
+				}
 			}
 		}
 		done := dirRemoved && lockRemoved
@@ -1241,7 +1255,7 @@ func populateSnapshotStageOnceWithHookAndSharedBudget(ctx context.Context, srcDi
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		d, err := copyFileWithDigest(ctx, rel, filepath.Join(srcDir, filepath.FromSlash(rel)), filepath.Join(dstDir, filepath.FromSlash(rel)), buf, budget)
+		d, err := copyFileWithDigest(ctx, srcDir, rel, filepath.Join(dstDir, filepath.FromSlash(rel)), buf, budget)
 		if err != nil {
 			return fmt.Errorf("objstore: copy metadata %q: %w", rel, err)
 		}
@@ -1253,9 +1267,8 @@ func populateSnapshotStageOnceWithHookAndSharedBudget(ctx context.Context, srcDi
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		src := filepath.Join(srcDir, filepath.FromSlash(rel))
 		dst := filepath.Join(dstDir, filepath.FromSlash(rel))
-		info, err := stageImmutableFile(ctx, rel, src, dst, buf, budget)
+		info, err := stageImmutableFile(ctx, srcDir, rel, dst, buf, budget)
 		if err != nil {
 			return fmt.Errorf("objstore: stage immutable %q: %w", rel, err)
 		}
@@ -1281,7 +1294,7 @@ func populateSnapshotStageOnceWithHookAndSharedBudget(ctx context.Context, srcDi
 		if !ok {
 			return fmt.Errorf("objstore: metadata file %q appeared during snapshot staging", rel)
 		}
-		got, err := digestFile(ctx, filepath.Join(srcDir, filepath.FromSlash(rel)), buf)
+		got, err := digestFile(ctx, srcDir, rel, buf)
 		if err != nil {
 			return fmt.Errorf("objstore: re-hash metadata %q: %w", rel, err)
 		}
@@ -1297,10 +1310,11 @@ func populateSnapshotStageOnceWithHookAndSharedBudget(ctx context.Context, srcDi
 		if !ok {
 			return fmt.Errorf("objstore: immutable file %q appeared during snapshot staging", rel)
 		}
-		got, err := os.Stat(filepath.Join(srcDir, filepath.FromSlash(rel)))
+		f, got, err := openSourceRegularNoFollow(srcDir, rel)
 		if err != nil {
 			return fmt.Errorf("objstore: re-stat immutable %q: %w", rel, err)
 		}
+		_ = f.Close()
 		if got.Size() != want.Size() || !got.ModTime().Equal(want.ModTime()) || !os.SameFile(got, want) {
 			return fmt.Errorf("objstore: immutable file %q changed during snapshot staging", rel)
 		}
@@ -1368,16 +1382,12 @@ func isSnapshotImmutableRelPath(relSlash string) bool {
 	return false
 }
 
-func copyFileWithDigest(ctx context.Context, rel, src, dst string, buf []byte, budget *stagingByteBudget) (metaDigest, error) {
-	in, err := os.Open(src)
+func copyFileWithDigest(ctx context.Context, srcDir, rel, dst string, buf []byte, budget *stagingByteBudget) (metaDigest, error) {
+	in, info, err := openSourceRegularNoFollow(srcDir, rel)
 	if err != nil {
 		return metaDigest{}, err
 	}
 	defer in.Close()
-	info, err := in.Stat()
-	if err != nil {
-		return metaDigest{}, err
-	}
 	if err := os.MkdirAll(filepath.Dir(dst), 0o700); err != nil {
 		return metaDigest{}, err
 	}
@@ -1425,8 +1435,8 @@ func copyFileWithDigest(ctx context.Context, rel, src, dst string, buf []byte, b
 	return metaDigest{size: size, sha256: hex.EncodeToString(h.Sum(nil))}, nil
 }
 
-func digestFile(ctx context.Context, src string, buf []byte) (metaDigest, error) {
-	in, err := os.Open(src)
+func digestFile(ctx context.Context, srcDir, rel string, buf []byte) (metaDigest, error) {
+	in, _, err := openSourceRegularNoFollow(srcDir, rel)
 	if err != nil {
 		return metaDigest{}, err
 	}
@@ -1452,26 +1462,31 @@ func digestFile(ctx context.Context, src string, buf []byte) (metaDigest, error)
 	return metaDigest{size: size, sha256: hex.EncodeToString(h.Sum(nil))}, nil
 }
 
-func stageImmutableFile(ctx context.Context, rel, src, dst string, buf []byte, budget *stagingByteBudget) (os.FileInfo, error) {
-	preInfo, err := os.Stat(src)
+func stageImmutableFile(ctx context.Context, srcDir, rel, dst string, buf []byte, budget *stagingByteBudget) (os.FileInfo, error) {
+	in, preInfo, err := openSourceRegularNoFollow(srcDir, rel)
 	if err != nil {
 		return nil, err
 	}
 	if err := os.MkdirAll(filepath.Dir(dst), 0o700); err != nil {
+		_ = in.Close()
 		return nil, err
 	}
 	// Always copy both .log segments and .tca column assets bounded to their
-	// captured size. Live stores can append to owned .log and .tca files after
-	// staging returns, so hardlinking would defeat snapshot isolation.
-	if err := copyFileBounded(ctx, rel, src, dst, preInfo, buf, budget); err != nil {
+	// captured size from the verified regular-file descriptor. Live stores can
+	// append to owned .log and .tca files after staging returns, so hardlinking
+	// would defeat snapshot isolation.
+	cpErr := copyFileBounded(ctx, in, rel, dst, preInfo, buf, budget)
+	_ = in.Close()
+	if cpErr != nil {
 		_ = os.Remove(dst)
-		return nil, err
+		return nil, cpErr
 	}
-	postInfo, err := os.Stat(src)
+	postF, postInfo, err := openSourceRegularNoFollow(srcDir, rel)
 	if err != nil {
 		_ = os.Remove(dst)
 		return nil, err
 	}
+	_ = postF.Close()
 	if postInfo.Size() != preInfo.Size() || !postInfo.ModTime().Equal(preInfo.ModTime()) || !os.SameFile(postInfo, preInfo) {
 		_ = os.Remove(dst)
 		return nil, fmt.Errorf("immutable segment changed during copy staging (%d -> %d)", preInfo.Size(), postInfo.Size())
@@ -1479,16 +1494,11 @@ func stageImmutableFile(ctx context.Context, rel, src, dst string, buf []byte, b
 	return preInfo, nil
 }
 
-func copyFileBounded(ctx context.Context, rel, src, dst string, preInfo os.FileInfo, buf []byte, budget *stagingByteBudget) error {
+func copyFileBounded(ctx context.Context, in *os.File, rel, dst string, preInfo os.FileInfo, buf []byte, budget *stagingByteBudget) error {
 	expected := preInfo.Size()
 	if err := budget.checkRemaining(expected, rel); err != nil {
 		return err
 	}
-	in, err := os.Open(src)
-	if err != nil {
-		return err
-	}
-	defer in.Close()
 	out, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
 	if err != nil {
 		return err

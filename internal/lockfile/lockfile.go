@@ -135,7 +135,7 @@ func AcquireShared(path string) (*Lock, error) {
 		processLocks[path] = entry
 		processMu.Unlock()
 
-		f, err := os.Open(path)
+		f, err := openSharedLockFile(path)
 		if err != nil {
 			finishSharedInit(path, initDone, nil, true)
 			return nil, err
@@ -163,7 +163,7 @@ func sameFileAtPath(lockedFile *os.File, path string) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	candidateFile, err := os.Open(path)
+	candidateFile, err := openSharedLockFile(path)
 	if err != nil {
 		return false, err
 	}

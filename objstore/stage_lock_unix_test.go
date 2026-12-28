@@ -17,7 +17,7 @@ import (
 
 func writeStageOwnerMarker(t *testing.T, dir string) string {
 	t.Helper()
-	_, unlock, err := acquireStageDirLock(dir)
+	_, _, unlock, err := acquireStageDirLock(dir)
 	if err != nil {
 		t.Fatalf("acquireStageDirLock(%q): %v", dir, err)
 	}
@@ -66,7 +66,7 @@ func TestSweepStaleSnapshotStageDirs(t *testing.T) {
 	if err := os.MkdirAll(activeDir, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	_, unlockActive, err := acquireStageDirLock(activeDir)
+	_, _, unlockActive, err := acquireStageDirLock(activeDir)
 	if err != nil {
 		t.Fatalf("acquireStageDirLock: %v", err)
 	}
@@ -332,7 +332,7 @@ func TestSweepStaleSnapshotStageDirs_PreservesReplacementDirWithStaleMarker(t *t
 	if err := os.MkdirAll(reusedPath, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	_, unlockOrig, err := acquireStageDirLock(reusedPath)
+	_, _, unlockOrig, err := acquireStageDirLock(reusedPath)
 	if err != nil {
 		t.Fatalf("acquireStageDirLock: %v", err)
 	}
@@ -610,7 +610,7 @@ func TestSweepStaleSnapshotStageDirs_SymlinkStageAndFIFONonceAndBoundRetry(t *te
 	if err != nil {
 		t.Fatal(err)
 	}
-	nonce, unlock, err := acquireStageDirLock(realTarget)
+	nonce, _, unlock, err := acquireStageDirLock(realTarget)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -623,7 +623,7 @@ func TestSweepStaleSnapshotStageDirs_SymlinkStageAndFIFONonceAndBoundRetry(t *te
 	if err := os.Symlink(realTarget, symStage); err != nil {
 		t.Fatal(err)
 	}
-	removed, err := removeStageDirContentsThenDir(symStage, targetInfo, nonce)
+	removed, err := removeStageDirContentsThenDir(symStage, targetInfo, nonce, nil)
 	if err != nil || removed {
 		t.Fatalf("expected symlink stage untouched (false, nil), got (%t, %v)", removed, err)
 	}
@@ -764,7 +764,7 @@ func TestStageSnapshot_LockCollisionDoesNotOverwriteExistingOwnerFile(t *testing
 	if err := os.WriteFile(lockPath, []byte(existing), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if _, unlock, err := acquireStageDirLock(stageDir); err == nil {
+	if _, _, unlock, err := acquireStageDirLock(stageDir); err == nil {
 		unlock()
 		t.Fatal("expected acquireStageDirLock to fail on pre-existing sibling lock file")
 	} else if !errors.Is(err, os.ErrExist) {
@@ -786,7 +786,7 @@ func TestStageSnapshot_QuarantineDetectsSwapBeforeFinalRemoval(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	nonce, unlock, err := acquireStageDirLock(stageDir)
+	nonce, _, unlock, err := acquireStageDirLock(stageDir)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -811,7 +811,7 @@ func TestStageSnapshot_QuarantineDetectsSwapBeforeFinalRemoval(t *testing.T) {
 		_ = os.RemoveAll(stageDir + ".orig")
 	})
 
-	removed, rmErr := removeStageDirContentsThenDir(stageDir, stageInfo, nonce)
+	removed, rmErr := removeStageDirContentsThenDir(stageDir, stageInfo, nonce, nil)
 	if rmErr == nil || removed {
 		t.Fatalf("expected swap failure (false, non-nil), got (%t, %v)", removed, rmErr)
 	}
@@ -987,16 +987,17 @@ func TestStageSnapshot_CleanupRetriesOwnerLockRemoval(t *testing.T) {
 	origRmLock := removeStageOwnerLockFunc
 	lockFailErr := errors.New("transient lock unlink failure")
 	failOnce := true
-	removeStageOwnerLockFunc = func(p string) error {
+	removeStageOwnerLockFunc = func(p string, info os.FileInfo) error {
 		if failOnce && p == lockPath {
 			failOnce = false
 			return lockFailErr
 		}
-		return origRmLock(p)
+		return origRmLock(p, info)
 	}
 	t.Cleanup(func() { removeStageOwnerLockFunc = origRmLock })
 
-	// Call 1 removes stageRootDir but fails to unlink .lock.
+	// Call 1 removes stageRootDir, fails to unlink .lock, and retains the
+	// quarantine wrapper + .owner until .lock removal succeeds.
 	cleanup()
 	if _, statErr := os.Stat(stageRootDir); !os.IsNotExist(statErr) {
 		t.Fatalf("expected stageRootDir removed on call 1, stat err=%v", statErr)
@@ -1007,11 +1008,32 @@ func TestStageSnapshot_CleanupRetriesOwnerLockRemoval(t *testing.T) {
 	if len(cleanupErrs) != 1 || !errors.Is(cleanupErrs[0], lockFailErr) {
 		t.Fatalf("expected 1 lockFailErr, got %v", cleanupErrs)
 	}
+	var retainedReap string
+	entriesAfter1, readErr := os.ReadDir(stagingRoot)
+	if readErr != nil {
+		t.Fatal(readErr)
+	}
+	for _, entry := range entriesAfter1 {
+		if strings.HasPrefix(entry.Name(), stageReapDirPrefix) && !strings.HasSuffix(entry.Name(), stageReapOwnerSuffix) {
+			retainedReap = filepath.Join(stagingRoot, entry.Name())
+		}
+	}
+	if retainedReap == "" {
+		t.Fatal("expected quarantine wrapper retained while .lock unlink failed")
+	}
+	if _, statErr := os.Stat(stageReapOwnerPath(retainedReap)); statErr != nil {
+		t.Fatalf("expected .owner retained while .lock unlink failed, stat err=%v", statErr)
+	}
 
-	// Call 2 retries unlinking .lock and finishes cleanly.
+	// Call 2 retries unlinking .lock and then removes the wrapper + .owner.
 	cleanup()
 	if _, statErr := os.Stat(lockPath); !os.IsNotExist(statErr) {
 		t.Fatalf("expected .lock removed on retry cleanup, stat err=%v", statErr)
+	}
+	for _, gone := range []string{retainedReap, stageReapOwnerPath(retainedReap)} {
+		if _, statErr := os.Stat(gone); !os.IsNotExist(statErr) {
+			t.Fatalf("expected %q removed after retry cleanup, stat err=%v", gone, statErr)
+		}
 	}
 }
 
@@ -1483,7 +1505,7 @@ func TestSweepStaleSnapshotStageDirs_CrashAfterOwnerBeforeRenameAndOversizedOwne
 	if err := os.MkdirAll(origStage, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	nonce, unlock, err := acquireStageDirLock(origStage)
+	nonce, _, unlock, err := acquireStageDirLock(origStage)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1545,5 +1567,187 @@ func TestSweepStaleSnapshotStageDirs_CrashAfterOwnerBeforeRenameAndOversizedOwne
 	}
 	if _, statErr := os.Stat(bigReap); statErr != nil {
 		t.Fatalf("expected wrapper with oversized .owner preserved, stat err=%v", statErr)
+	}
+}
+
+func TestOpenSourceRegularNoFollow_RejectsFIFOAndSymlink(t *testing.T) {
+	srcRoot := t.TempDir()
+	dstRoot := t.TempDir()
+
+	// (a) FIFO at source file must fail promptly without blocking.
+	fifoRel := "value_vlog/fifo.log"
+	if err := os.MkdirAll(filepath.Join(srcRoot, "value_vlog"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := unix.Mkfifo(filepath.Join(srcRoot, filepath.FromSlash(fifoRel)), 0o600); err != nil {
+		t.Fatalf("Mkfifo: %v", err)
+	}
+	done := make(chan error, 1)
+	go func() {
+		_, err := digestFile(context.Background(), srcRoot, fifoRel, make([]byte, 128))
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("expected digestFile on FIFO to fail")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("digestFile blocked on FIFO")
+	}
+
+	// (b) Symlink leaf and symlink intermediate directory must fail closed.
+	outsideFile := filepath.Join(t.TempDir(), "outside.bin")
+	if err := os.WriteFile(outsideFile, []byte("secret"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	symLeafRel := "leaf.bin"
+	if err := os.Symlink(outsideFile, filepath.Join(srcRoot, symLeafRel)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := copyFileWithDigest(context.Background(), srcRoot, symLeafRel, filepath.Join(dstRoot, symLeafRel), make([]byte, 128), nil); !errors.Is(err, errSnapshotSymlink) {
+		t.Fatalf("expected errSnapshotSymlink for symlink leaf, got %v", err)
+	}
+	outsideDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(outsideDir, "seg.log"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outsideDir, filepath.Join(srcRoot, "leaf_vlog")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := stageImmutableFile(context.Background(), srcRoot, "leaf_vlog/seg.log", filepath.Join(dstRoot, "leaf_vlog/seg.log"), make([]byte, 128), nil); err == nil {
+		t.Fatal("expected stageImmutableFile through symlink directory to fail")
+	}
+}
+
+func TestStageSnapshot_CleanupPreservesReplacedOwnerLock(t *testing.T) {
+	base := t.TempDir()
+	dbDir := filepath.Join(base, "db")
+	d := openStagingTestDB(t, dbDir)
+	defer func() { _ = d.Close() }()
+
+	stagingRoot := filepath.Join(base, "stage-root")
+	if err := os.MkdirAll(stagingRoot, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	staged, cleanup, err := StageSnapshotDir(context.Background(), dbDir, StageDirOptions{
+		StagingRoot: stagingRoot,
+		Checkpoint:  func(context.Context) error { return d.Checkpoint() },
+	})
+	if err != nil {
+		t.Fatalf("StageSnapshotDir: %v", err)
+	}
+	lockPath := stageOwnerLockPath(filepath.Dir(staged))
+	// Atomically replace <stageRoot>.lock with a distinct regular file.
+	tmpRepl := lockPath + ".repl"
+	const replBody = "replacement-owner-lock\n"
+	if err := os.WriteFile(tmpRepl, []byte(replBody), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(tmpRepl, lockPath); err != nil {
+		t.Fatal(err)
+	}
+	cleanup()
+	got, readErr := os.ReadFile(lockPath)
+	if readErr != nil || string(got) != replBody {
+		t.Fatalf("expected replaced owner lock preserved: got=(%q, %v), want %q", got, readErr, replBody)
+	}
+}
+
+func TestSweepStaleSnapshotStageDirs_PreservesReapWrapperWhileOwnerLockBusyOrUnremovable(t *testing.T) {
+	stagingRoot := filepath.Join(t.TempDir(), "stage-root")
+	if err := os.MkdirAll(stagingRoot, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	origBase := "treedb-snap-empty-reap-lock"
+	origStage := filepath.Join(stagingRoot, origBase)
+	if err := os.MkdirAll(origStage, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	nonce, _, unlock, err := acquireStageDirLock(origStage)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stageInfo, err := os.Lstat(origStage)
+	if err != nil {
+		unlock()
+		t.Fatal(err)
+	}
+	stageSys := stageInfo.Sys().(*syscall.Stat_t)
+	if err := os.RemoveAll(origStage); err != nil {
+		unlock()
+		t.Fatal(err)
+	}
+	reapBase := ".treedb-reap-lockorder-0"
+	reapDir := filepath.Join(stagingRoot, reapBase)
+	if err := os.MkdirAll(reapDir, 0o700); err != nil {
+		unlock()
+		t.Fatal(err)
+	}
+	reapInfo, err := os.Lstat(reapDir)
+	if err != nil {
+		unlock()
+		t.Fatal(err)
+	}
+	reapSys := reapInfo.Sys().(*syscall.Stat_t)
+	rec := stageReapOwnerRecord{
+		reapDev:   uint64(reapSys.Dev),
+		reapIno:   uint64(reapSys.Ino),
+		stageDev:  uint64(stageSys.Dev),
+		stageIno:  uint64(stageSys.Ino),
+		stageBase: origBase,
+		nonce:     nonce,
+	}
+	ownerPath := stageReapOwnerPath(reapDir)
+	if err := os.WriteFile(ownerPath, []byte(formatStageReapOwnerRecord(rec)), 0o600); err != nil {
+		unlock()
+		t.Fatal(err)
+	}
+	lockPath := stageOwnerLockPath(origStage)
+
+	// (a) While <base>.lock is still held (busy), sweeper must preserve both
+	// <reapDir> and <reapDir>.owner.
+	if _, err := SweepStaleSnapshotStageDirs(stagingRoot); err != nil {
+		unlock()
+		t.Fatalf("SweepStaleSnapshotStageDirs (busy lock): %v", err)
+	}
+	for _, kept := range []string{lockPath, reapDir, ownerPath} {
+		if _, statErr := os.Stat(kept); statErr != nil {
+			unlock()
+			t.Fatalf("expected %q preserved while owner lock is busy, stat err=%v", kept, statErr)
+		}
+	}
+	unlock()
+
+	// (b) When unlinking <base>.lock fails transiently, sweeper must still
+	// preserve <reapDir> and <reapDir>.owner for the next sweep.
+	origRmLock := removeStageOwnerLockFunc
+	unlinkErr := errors.New("lock unlink busy")
+	failOnce := true
+	removeStageOwnerLockFunc = func(p string, info os.FileInfo) error {
+		if failOnce && p == lockPath {
+			failOnce = false
+			return unlinkErr
+		}
+		return origRmLock(p, info)
+	}
+	t.Cleanup(func() { removeStageOwnerLockFunc = origRmLock })
+	if _, err := SweepStaleSnapshotStageDirs(stagingRoot); !errors.Is(err, unlinkErr) {
+		t.Fatalf("expected unlinkErr from sweep, got %v", err)
+	}
+	for _, kept := range []string{lockPath, reapDir, ownerPath} {
+		if _, statErr := os.Stat(kept); statErr != nil {
+			t.Fatalf("expected %q preserved after failed lock unlink, stat err=%v", kept, statErr)
+		}
+	}
+
+	// (c) Next sweep removes <base>.lock first, then <reapDir> and <reapDir>.owner.
+	if _, err := SweepStaleSnapshotStageDirs(stagingRoot); err != nil {
+		t.Fatalf("SweepStaleSnapshotStageDirs (retry): %v", err)
+	}
+	for _, gone := range []string{lockPath, reapDir, ownerPath} {
+		if _, statErr := os.Stat(gone); !os.IsNotExist(statErr) {
+			t.Fatalf("expected %q removed after retry sweep, stat err=%v", gone, statErr)
+		}
 	}
 }

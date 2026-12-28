@@ -45,6 +45,62 @@ func checkStagingRootReadableForCleanup(string) error {
 	return nil
 }
 
+func removeStageOwnerLockBound(lockPath string, expectedInfo os.FileInfo) error {
+	curInfo, err := os.Lstat(lockPath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	if !curInfo.Mode().IsRegular() {
+		return nil
+	}
+	if expectedInfo != nil && !os.SameFile(curInfo, expectedInfo) {
+		return nil
+	}
+	if err := os.Remove(lockPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return nil
+}
+
+func openSourceRegularNoFollow(srcRoot, relSlash string) (*os.File, os.FileInfo, error) {
+	if relSlash == "" || relSlash[0] == '/' {
+		return nil, nil, fmt.Errorf("objstore: invalid snapshot relative path %q", relSlash)
+	}
+	root, err := os.OpenRoot(srcRoot)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer root.Close()
+	relOS := filepath.FromSlash(relSlash)
+	linfo, err := root.Lstat(relOS)
+	if err != nil {
+		return nil, nil, err
+	}
+	if linfo.Mode()&os.ModeSymlink != 0 {
+		return nil, nil, fmt.Errorf("%w: %q", errSnapshotSymlink, relSlash)
+	}
+	if !linfo.Mode().IsRegular() {
+		return nil, nil, fmt.Errorf("objstore: snapshot source %q is not a regular file", relSlash)
+	}
+	f, err := root.Open(relOS)
+	if err != nil {
+		return nil, nil, err
+	}
+	finfo, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		return nil, nil, err
+	}
+	if !finfo.Mode().IsRegular() || !os.SameFile(linfo, finfo) {
+		_ = f.Close()
+		return nil, nil, fmt.Errorf("objstore: snapshot source %q changed during open", relSlash)
+	}
+	return f, finfo, nil
+}
+
 func openOptionalRegularFile(path string) (*os.File, bool, error) {
 	linfo, err := os.Lstat(path)
 	if err != nil {
@@ -105,12 +161,12 @@ func stageOwnerLockPath(dir string) string {
 	return dir + ".lock"
 }
 
-func acquireStageDirLock(string) (string, func(), error) {
-	return "", func() {}, nil
+func acquireStageDirLock(string) (string, os.FileInfo, func(), error) {
+	return "", nil, func() {}, nil
 }
 
-func tryLockExistingStageDirForSweep(string, os.FileInfo) (string, func(), bool, error) {
-	return "", nil, false, errStageDirLockUnsupported
+func tryLockExistingStageDirForSweep(string, os.FileInfo) (string, os.FileInfo, func(), bool, error) {
+	return "", nil, nil, false, errStageDirLockUnsupported
 }
 
 func clearDirContentsBound(dir string, expectedInfo os.FileInfo) error {
@@ -186,21 +242,29 @@ func verifyStageDirNonceRoot(root *os.Root, expectedNonce string) (stageNonceSta
 }
 
 type stageCleanupResult struct {
-	removed   bool
-	reapDir   string
-	reapEntry string
+	removed     bool
+	lockRemoved bool
+	reapDir     string
+	reapEntry   string
+}
+
+func removeQuarantineWrapperAndOwner(reapDir string) {
+	if reapDir == "" {
+		return
+	}
+	_ = os.Remove(reapDir)
 }
 
 func sweepQuarantineDirUnix(string, string) (bool, error) {
 	return false, nil
 }
 
-func removeStageDirContentsThenDir(stageDir string, expectedInfo os.FileInfo, expectedNonce string) (bool, error) {
-	res, err := removeStageDirContentsThenDirState(stageDir, expectedInfo, expectedNonce, "", "")
+func removeStageDirContentsThenDir(stageDir string, expectedInfo os.FileInfo, expectedNonce string, removeOwnerLock func() error) (bool, error) {
+	res, err := removeStageDirContentsThenDirState(stageDir, expectedInfo, expectedNonce, "", "", removeOwnerLock)
 	return res.removed, err
 }
 
-func removeStageDirContentsThenDirState(stageDir string, expectedInfo os.FileInfo, expectedNonce, existingReapDir, existingReapEntry string) (stageCleanupResult, error) {
+func removeStageDirContentsThenDirState(stageDir string, expectedInfo os.FileInfo, expectedNonce, existingReapDir, existingReapEntry string, removeOwnerLock func() error) (stageCleanupResult, error) {
 	targetDir := stageDir
 	reapDir := existingReapDir
 	reapEntry := existingReapEntry
@@ -210,9 +274,14 @@ func removeStageDirContentsThenDirState(stageDir string, expectedInfo os.FileInf
 	if linfo, err := os.Lstat(targetDir); err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			if existingReapDir != "" {
+				if removeOwnerLock != nil {
+					if lockErr := removeOwnerLock(); lockErr != nil && !errors.Is(lockErr, os.ErrNotExist) {
+						return stageCleanupResult{removed: true, lockRemoved: false, reapDir: reapDir, reapEntry: reapEntry}, lockErr
+					}
+				}
 				_ = os.Remove(existingReapDir)
 			}
-			return stageCleanupResult{}, nil
+			return stageCleanupResult{lockRemoved: true}, nil
 		}
 		return stageCleanupResult{reapDir: reapDir, reapEntry: reapEntry}, err
 	} else if !linfo.IsDir() || (expectedInfo != nil && !os.SameFile(linfo, expectedInfo)) {
@@ -222,9 +291,14 @@ func removeStageDirContentsThenDirState(stageDir string, expectedInfo os.FileInf
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			if existingReapDir != "" {
+				if removeOwnerLock != nil {
+					if lockErr := removeOwnerLock(); lockErr != nil && !errors.Is(lockErr, os.ErrNotExist) {
+						return stageCleanupResult{removed: true, lockRemoved: false, reapDir: reapDir, reapEntry: reapEntry}, lockErr
+					}
+				}
 				_ = os.Remove(existingReapDir)
 			}
-			return stageCleanupResult{}, nil
+			return stageCleanupResult{lockRemoved: true}, nil
 		}
 		return stageCleanupResult{reapDir: reapDir, reapEntry: reapEntry}, err
 	}
@@ -264,8 +338,13 @@ func removeStageDirContentsThenDirState(stageDir string, expectedInfo os.FileInf
 	if existingReapDir != "" && existingReapEntry != "" {
 		if curInfo, statErr := os.Lstat(targetDir); statErr != nil {
 			if errors.Is(statErr, os.ErrNotExist) {
+				if removeOwnerLock != nil {
+					if lockErr := removeOwnerLock(); lockErr != nil && !errors.Is(lockErr, os.ErrNotExist) {
+						return stageCleanupResult{removed: true, lockRemoved: false, reapDir: reapDir, reapEntry: reapEntry}, lockErr
+					}
+				}
 				_ = os.Remove(existingReapDir)
-				return stageCleanupResult{}, nil
+				return stageCleanupResult{lockRemoved: true}, nil
 			}
 			return stageCleanupResult{reapDir: reapDir, reapEntry: reapEntry}, statErr
 		} else if !curInfo.IsDir() || !os.SameFile(curInfo, openedInfo) || (expectedInfo != nil && !os.SameFile(curInfo, expectedInfo)) {
@@ -273,13 +352,23 @@ func removeStageDirContentsThenDirState(stageDir string, expectedInfo os.FileInf
 		}
 		if err := os.Remove(targetDir); err != nil {
 			if errors.Is(err, os.ErrNotExist) {
+				if removeOwnerLock != nil {
+					if lockErr := removeOwnerLock(); lockErr != nil && !errors.Is(lockErr, os.ErrNotExist) {
+						return stageCleanupResult{removed: true, lockRemoved: false, reapDir: reapDir, reapEntry: reapEntry}, lockErr
+					}
+				}
 				_ = os.Remove(existingReapDir)
-				return stageCleanupResult{}, nil
+				return stageCleanupResult{lockRemoved: true}, nil
 			}
 			return stageCleanupResult{reapDir: reapDir, reapEntry: reapEntry}, err
 		}
+		if removeOwnerLock != nil {
+			if lockErr := removeOwnerLock(); lockErr != nil && !errors.Is(lockErr, os.ErrNotExist) {
+				return stageCleanupResult{removed: true, lockRemoved: false, reapDir: reapDir, reapEntry: reapEntry}, lockErr
+			}
+		}
 		_ = os.Remove(existingReapDir)
-		return stageCleanupResult{removed: true}, nil
+		return stageCleanupResult{removed: true, lockRemoved: true}, nil
 	}
 	if expectedInfo != nil {
 		curInfo, statErr := os.Lstat(stageDir)
@@ -320,13 +409,23 @@ func removeStageDirContentsThenDirState(stageDir string, expectedInfo os.FileInf
 	}
 	if err := os.Remove(movedPath); err != nil {
 		if errors.Is(err, os.ErrNotExist) {
+			if removeOwnerLock != nil {
+				if lockErr := removeOwnerLock(); lockErr != nil && !errors.Is(lockErr, os.ErrNotExist) {
+					return stageCleanupResult{removed: true, lockRemoved: false, reapDir: reapDir, reapEntry: reapEntry}, lockErr
+				}
+			}
 			_ = os.Remove(reapDir)
-			return stageCleanupResult{}, nil
+			return stageCleanupResult{lockRemoved: true}, nil
 		}
 		// Never plain-rename back over a possible replacement at stageDir;
 		// retain the quarantine location so retryable cleanup() finishes it.
 		return stageCleanupResult{reapDir: reapDir, reapEntry: reapEntry}, err
 	}
+	if removeOwnerLock != nil {
+		if lockErr := removeOwnerLock(); lockErr != nil && !errors.Is(lockErr, os.ErrNotExist) {
+			return stageCleanupResult{removed: true, lockRemoved: false, reapDir: reapDir, reapEntry: reapEntry}, lockErr
+		}
+	}
 	_ = os.Remove(reapDir)
-	return stageCleanupResult{removed: true}, nil
+	return stageCleanupResult{removed: true, lockRemoved: true}, nil
 }

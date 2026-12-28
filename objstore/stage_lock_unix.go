@@ -302,6 +302,15 @@ func openDirNoFollow(dir string) (int, error) {
 	return unix.Open(dir, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
 }
 
+func checkStagingRootReadableForCleanup(dir string) error {
+	fd, err := openDirNoFollow(dir)
+	if err != nil {
+		return fmt.Errorf("objstore: staging root %q must be readable for cleanup: %w", dir, err)
+	}
+	_ = unix.Close(fd)
+	return nil
+}
+
 func openDirAtNoFollow(parentFD int, name string) (int, error) {
 	return unix.Openat(parentFD, name, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
 }

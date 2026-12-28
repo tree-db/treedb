@@ -697,3 +697,41 @@ func TestSweepStaleSnapshotStageDirs_SymlinkStageAndFIFONonceAndBoundRetry(t *te
 		t.Fatalf("expected error when os.TempDir() is unavailable with explicit StagingRoot, got dir=%q", dir)
 	}
 }
+
+func TestStageSnapshot_RejectsWriteOnlyMode0300Root(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("chmod 0300 does not block O_RDONLY open as root")
+	}
+	base := t.TempDir()
+	dbDir := filepath.Join(base, "db")
+	d := openStagingTestDB(t, dbDir)
+	defer func() { _ = d.Close() }()
+
+	root0300 := filepath.Join(base, "write-only-root")
+	if err := os.MkdirAll(root0300, 0o300); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = os.Chmod(root0300, 0o700)
+	})
+
+	if dir, cleanup, err := StageSnapshotDir(context.Background(), dbDir, StageDirOptions{
+		StagingRoot: root0300,
+		Checkpoint:  func(context.Context) error { return d.Checkpoint() },
+	}); err == nil {
+		cleanup()
+		t.Fatalf("expected error for mode-0300 staging root, got dir=%q", dir)
+	} else if !strings.Contains(err.Error(), "readable for cleanup") {
+		t.Fatalf("expected readable-for-cleanup error, got %v", err)
+	}
+	if err := os.Chmod(root0300, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	entries, err := os.ReadDir(root0300)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 0 {
+		t.Fatalf("expected no lockfiles or stage dirs created under mode-0300 root, got %d entries", len(entries))
+	}
+}

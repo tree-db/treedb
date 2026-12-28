@@ -415,6 +415,22 @@ func TestStageSnapshot_ClosedDBFastPath(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(staged, "index.db")); err != nil {
 		t.Fatalf("expected index.db in staged closed snapshot: %v", err)
 	}
+	// Verify the returned copy is rebound and directly openable without touching dbDir.
+	roOpts := treedb.OptionsForEmbedded(treedb.ProfileCommandWALDurable, staged)
+	roOpts.ReadOnly = true
+	ro, err := treedb.Open(roOpts)
+	if err != nil {
+		t.Fatalf("treedb.Open(staged closed snapshot): %v", err)
+	}
+	defer func() { _ = ro.Close() }()
+	got, err := ro.Get([]byte("seed"))
+	if err != nil {
+		t.Fatalf("ro.Get(seed) on staged closed snapshot: %v", err)
+	}
+	want := bytes.Repeat([]byte("staging-"), 32)
+	if !bytes.Equal(got, want) {
+		t.Fatalf("staged closed snapshot value mismatch: got len=%d want len=%d", len(got), len(want))
+	}
 }
 
 func TestStageSnapshot_LiveLockedDBRequiresCheckpoint(t *testing.T) {
@@ -585,6 +601,37 @@ func TestStageSnapshot_DistinctVolumesAndSameFileAncestors(t *testing.T) {
 	}
 	if !inside {
 		t.Fatalf("expected ancestor os.SameFile check to detect %q as inside %q", filepath.Join(alias, "nested", "nonexistent"), realBase)
+	}
+
+	// Simulate a bind mount of a database descendant directory at a disjoint path:
+	// neither baseDir nor its identity appears in target's ancestor chain, only
+	// the descendant directory value_vlog shares identity with disjointMount.
+	dbBase := filepath.Join(t.TempDir(), "db-root")
+	descDir := filepath.Join(dbBase, "value_vlog")
+	disjointMount := filepath.Join(t.TempDir(), "disjoint-mount")
+	for _, d := range []string{descDir, disjointMount} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	descInfo, err := os.Stat(descDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mountInfo, err := os.Stat(disjointMount)
+	if err != nil {
+		t.Fatal(err)
+	}
+	origSameFile := sameFileFunc
+	sameFileFunc = func(a, b os.FileInfo) bool {
+		if (origSameFile(a, descInfo) && origSameFile(b, mountInfo)) || (origSameFile(a, mountInfo) && origSameFile(b, descInfo)) {
+			return true
+		}
+		return origSameFile(a, b)
+	}
+	t.Cleanup(func() { sameFileFunc = origSameFile })
+	if err := ValidateStagingRootAgainstDirs(filepath.Join(disjointMount, "sub"), []string{dbBase}); err == nil {
+		t.Fatalf("expected ValidateStagingRootAgainstDirs to reject staging root aliasing DB descendant %q", descDir)
 	}
 }
 

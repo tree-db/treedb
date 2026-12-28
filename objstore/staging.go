@@ -29,6 +29,7 @@ var ErrStagingBudgetExceeded = errors.New("objstore: snapshot staging exceeded m
 var (
 	errSnapshotSymlink     = errors.New("objstore: symlink is not supported in snapshot staging")
 	errUnfinishedIndexSwap = errors.New("objstore: unfinished index swap artifact present")
+	sameFileFunc           = os.SameFile
 
 	indexSwapArtifactNames = []string{
 		"index.db.new",
@@ -281,20 +282,24 @@ func isSameOrWithinDir(baseDir, targetDir string) (bool, error) {
 			return true, nil
 		}
 	}
-	// Always compare directory identities across existing ancestors so
-	// case-insensitive aliases (e.g. /data/Store vs /data/store/staging) and
-	// Windows SUBST drive aliases are rejected even when lexical paths differ.
+	// Always compare directory identities across existing ancestors AND
+	// database descendant directories so case-insensitive aliases (e.g.
+	// /data/Store vs /data/store/staging), Windows SUBST drive aliases, and
+	// bind mounts of database child directories at disjoint paths are all
+	// rejected even when lexical paths differ.
 	baseInfo, err := os.Stat(baseClean)
 	if err != nil {
 		return false, nil
 	}
+	var targetAncestors []os.FileInfo
 	cur := targetClean
 	for {
 		curInfo, statErr := os.Stat(cur)
 		if statErr == nil {
-			if os.SameFile(curInfo, baseInfo) {
+			if sameFileFunc(curInfo, baseInfo) {
 				return true, nil
 			}
+			targetAncestors = append(targetAncestors, curInfo)
 		} else if !errors.Is(statErr, os.ErrNotExist) {
 			return false, statErr
 		}
@@ -304,7 +309,39 @@ func isSameOrWithinDir(baseDir, targetDir string) (bool, error) {
 		}
 		cur = parent
 	}
-	return false, nil
+	if len(targetAncestors) == 0 || !baseInfo.IsDir() {
+		return false, nil
+	}
+	matched := false
+	walkErr := filepath.WalkDir(baseClean, func(p string, entry fs.DirEntry, wErr error) error {
+		if wErr != nil {
+			if errors.Is(wErr, os.ErrNotExist) {
+				return nil
+			}
+			return wErr
+		}
+		if p == baseClean || !entry.IsDir() {
+			return nil
+		}
+		info, infoErr := entry.Info()
+		if infoErr != nil {
+			if errors.Is(infoErr, os.ErrNotExist) {
+				return nil
+			}
+			return infoErr
+		}
+		for _, anc := range targetAncestors {
+			if sameFileFunc(anc, info) {
+				matched = true
+				return fs.SkipAll
+			}
+		}
+		return nil
+	})
+	if walkErr != nil {
+		return false, walkErr
+	}
+	return matched, nil
 }
 
 func checkNoUnfinishedIndexSwap(dir string) error {
@@ -501,6 +538,25 @@ func StageSnapshotDir(ctx context.Context, dbDir string, opts StageDirOptions) (
 		}
 		stagingRoot = resolvedStageRoot
 	}
+	mktempRoot := stagingRoot
+	if mktempRoot == "" {
+		resolvedTmp, err := canonicalizeStagingRoot(effectiveRoot)
+		if err != nil {
+			return "", nil, err
+		}
+		if inside, relErr := isSameOrWithinDir(resolvedDir, resolvedTmp); relErr != nil {
+			return "", nil, fmt.Errorf("objstore: validate snapshot staging root %q: %w", effectiveRoot, relErr)
+		} else if inside {
+			return "", nil, fmt.Errorf("objstore: snapshot staging root %q must not be equal to or inside source database directory %q", effectiveRoot, resolvedDir)
+		}
+		mktempRoot = resolvedTmp
+	}
+	// Verify the staging root can be opened with cleanup's exact flags
+	// (O_RDONLY|O_DIRECTORY|O_NOFOLLOW on Unix) before creating any lockfile
+	// or stage directory (e.g., reject owned mode-0300 roots early).
+	if err := checkStagingRootReadableForCleanup(mktempRoot); err != nil {
+		return "", nil, err
+	}
 	// Hold shared staging-root lock around MkdirTemp + sibling owner lock
 	// creation so sweepers (which take exclusive root lock) never observe an
 	// unowned dir. Skip both locks and the wrapper layout on platforms without
@@ -525,19 +581,6 @@ func StageSnapshotDir(ctx context.Context, dbDir string, opts StageDirOptions) (
 	releaseRoot, _, rootErr := acquireStagingRootLock(ctx, lockRoot, false)
 	if rootErr != nil {
 		return "", nil, fmt.Errorf("objstore: lock snapshot staging root %q: %w", stagingRoot, rootErr)
-	}
-	mktempRoot := stagingRoot
-	if mktempRoot == "" {
-		resolvedTmp, err := canonicalizeStagingRoot(effectiveRoot)
-		if err != nil {
-			return "", nil, err
-		}
-		if inside, relErr := isSameOrWithinDir(resolvedDir, resolvedTmp); relErr != nil {
-			return "", nil, fmt.Errorf("objstore: validate snapshot staging root %q: %w", effectiveRoot, relErr)
-		} else if inside {
-			return "", nil, fmt.Errorf("objstore: snapshot staging root %q must not be equal to or inside source database directory %q", effectiveRoot, resolvedDir)
-		}
-		mktempRoot = resolvedTmp
 	}
 	stageRootDir, err := os.MkdirTemp(mktempRoot, snapshotStageDirPrefix+"*")
 	if err != nil {
@@ -622,6 +665,10 @@ func StageSnapshotDir(ctx context.Context, dbDir string, opts StageDirOptions) (
 			},
 		})
 		if prepErr == nil {
+			if err := verifyPrivateStagedCopy(ctx, stageDir, budget, "closed snapshot", opts.VerifySnapshot); err != nil {
+				cleanup()
+				return "", nil, err
+			}
 			return stageDir, cleanup, nil
 		}
 		if opts.Checkpoint != nil && isMissingCanonicalIndexErr(prepErr) && !errors.Is(checkNoUnfinishedIndexSwap(resolvedDir), errUnfinishedIndexSwap) {

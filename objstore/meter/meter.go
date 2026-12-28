@@ -1000,14 +1000,19 @@ func (c capConditionalStreamingPut) PutReaderIfAbsent(ctx context.Context, key s
 }
 
 type countingReadCloser struct {
-	rc  io.ReadCloser
-	out *atomic.Uint64
+	rc          io.ReadCloser
+	out         *atomic.Uint64
+	errOut      *atomic.Uint64
+	errRecorded atomic.Bool
 }
 
 func (c *countingReadCloser) Read(p []byte) (int, error) {
 	n, err := c.rc.Read(p)
 	if n > 0 {
 		c.out.Add(uint64(n))
+	}
+	if err != nil && err != io.EOF && c.errOut != nil && c.errRecorded.CompareAndSwap(false, true) {
+		c.errOut.Add(1)
 	}
 	return n, err
 }
@@ -1031,7 +1036,11 @@ func (rt *httpAttemptRoundTripper) RoundTrip(req *http.Request) (*http.Response,
 		return nil, err
 	}
 	if resp.Body != nil {
-		resp.Body = &countingReadCloser{rc: resp.Body, out: &rt.meter.httpBytesOut}
+		resp.Body = &countingReadCloser{
+			rc:     resp.Body,
+			out:    &rt.meter.httpBytesOut,
+			errOut: &rt.meter.httpTransportErrors,
+		}
 	}
 	if isThrottleStatus(resp.StatusCode) {
 		rt.meter.httpThrottledAttempts.Add(1)
@@ -1066,6 +1075,7 @@ type ProviderOptions struct {
 	SecretAccessKey string
 	SessionToken    string
 	UsePathStyle    bool
+	UseVirtualHost  bool
 	Prefix          string
 	HTTPClient      *http.Client
 }
@@ -1074,9 +1084,13 @@ type ProviderOptions struct {
 // backend and wraps it with a capability-exact MeteredBackend. It clones
 // opts.HTTPClient (never mutating the caller's client) and installs an
 // attempt-counting RoundTripper so Snapshot.HTTPPutListAttempts,
-// Snapshot.HTTPGetHeadAttempts, and Snapshot.HTTPThrottledAttempts capture
-// wire retries and redirects for accurate EstimateCostUSD billing.
+// Snapshot.HTTPGetHeadAttempts, Snapshot.HTTPThrottledAttempts,
+// Snapshot.HTTPTransportErrors, and Snapshot.HTTPBytesOut capture wire
+// behavior across retries and redirects for accurate EstimateCostUSD billing.
 func NewProviderMeteredBackend(opts ProviderOptions) (objstore.Backend, *MeteredBackend, error) {
+	if opts.UsePathStyle && opts.UseVirtualHost {
+		return nil, nil, errors.New("objstore/meter: UsePathStyle and UseVirtualHost are mutually exclusive")
+	}
 	provider := strings.ToLower(strings.TrimSpace(opts.Provider))
 	bucket := strings.TrimSpace(opts.Bucket)
 	region := strings.TrimSpace(opts.Region)
@@ -1135,6 +1149,8 @@ func NewProviderMeteredBackend(opts ProviderOptions) (objstore.Backend, *Metered
 			var popts []objstore.ProviderOption
 			if opts.UsePathStyle {
 				popts = append(popts, objstore.WithUsePathStyle(true))
+			} else if opts.UseVirtualHost {
+				popts = append(popts, objstore.WithUsePathStyle(false))
 			}
 			if region != "" {
 				popts = append(popts, objstore.WithRegion(region))

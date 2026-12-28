@@ -1822,4 +1822,124 @@ func TestNewProviderMeteredBackend_WireBillingEdgeCases(t *testing.T) {
 			t.Fatalf("expected zero delta HTTPBytesOut, got %d", delta.HTTPBytesOut)
 		}
 	})
+
+	t.Run("body_read_error_records_transport_error_once", func(t *testing.T) {
+		bodyErr := errors.New("unexpected reset mid-body")
+		rt := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"ETag": []string{`"e1"`}},
+				Body:       &errReadCloser{prefix: []byte("abc"), err: bodyErr},
+				Request:    req,
+			}, nil
+		})
+		wrapped, mb, err := NewProviderMeteredBackend(ProviderOptions{
+			Provider:        "custom",
+			Bucket:          "b",
+			Region:          "us-west-2",
+			EndpointURL:     "http://example.invalid",
+			AccessKeyID:     "AKIA",
+			SecretAccessKey: "SECRET",
+			UsePathStyle:    true,
+			HTTPClient:      &http.Client{Transport: rt},
+		})
+		if err != nil {
+			t.Fatalf("NewProviderMeteredBackend: %v", err)
+		}
+		// (a) Truncated GET body read error.
+		if _, err := wrapped.Get(context.Background(), "a.bin"); err == nil {
+			t.Fatal("expected GET body read error")
+		}
+		snap := mb.Snapshot()
+		if snap.HTTPTransportErrors != 1 || snap.HTTPGetHeadAttempts != 1 || snap.HTTPBytesOut != 3 {
+			t.Fatalf("after GET body err: transportErr:%d getHead:%d bytesOut:%d, want 1/1/3",
+				snap.HTTPTransportErrors, snap.HTTPGetHeadAttempts, snap.HTTPBytesOut)
+		}
+
+		// (b) PUT/DELETE whose response body drain returns an error.
+		if err := wrapped.Put(context.Background(), "b.bin", []byte("hi"), "application/octet-stream"); err != nil {
+			// Put may succeed or surface the drain error depending on backend;
+			// either way the body read error must be recorded exactly once.
+			t.Logf("Put returned drain error: %v", err)
+		}
+		snap2 := mb.Snapshot()
+		if snap2.HTTPTransportErrors != 2 || snap2.HTTPPutListAttempts != 1 {
+			t.Fatalf("after PUT drain err: transportErr:%d putList:%d, want 2/1",
+				snap2.HTTPTransportErrors, snap2.HTTPPutListAttempts)
+		}
+		if err := wrapped.(objstore.DeleteBackend).Delete(context.Background(), "b.bin"); err != nil {
+			t.Logf("Delete returned drain error: %v", err)
+		}
+		snap3 := mb.Snapshot()
+		if snap3.HTTPTransportErrors != 3 {
+			t.Fatalf("after DELETE drain err: transportErr:%d, want 3", snap3.HTTPTransportErrors)
+		}
+	})
+
+	t.Run("r2_virtual_host_and_conflicting_flags", func(t *testing.T) {
+		if _, _, err := NewProviderMeteredBackend(ProviderOptions{
+			Provider:        "r2",
+			AccountID:       "acct123",
+			Bucket:          "mybucket",
+			AccessKeyID:     "AKIA",
+			SecretAccessKey: "SECRET",
+			UsePathStyle:    true,
+			UseVirtualHost:  true,
+		}); err == nil {
+			t.Fatal("expected error when both UsePathStyle and UseVirtualHost are true")
+		}
+
+		_, mbPath, err := NewProviderMeteredBackend(ProviderOptions{
+			Provider:        "r2",
+			AccountID:       "acct123",
+			Bucket:          "mybucket",
+			AccessKeyID:     "AKIA",
+			SecretAccessKey: "SECRET",
+		})
+		if err != nil {
+			t.Fatalf("r2 default path-style: %v", err)
+		}
+		hbPath := mbPath.Unwrap().(*objstore.HTTPBackend)
+		if !strings.Contains(hbPath.BaseURL, "/mybucket") {
+			t.Fatalf("expected path-style R2 BaseURL containing /mybucket, got %q", hbPath.BaseURL)
+		}
+
+		_, mbVHost, err := NewProviderMeteredBackend(ProviderOptions{
+			Provider:        "r2",
+			AccountID:       "acct123",
+			Bucket:          "mybucket",
+			AccessKeyID:     "AKIA",
+			SecretAccessKey: "SECRET",
+			UseVirtualHost:  true,
+		})
+		if err != nil {
+			t.Fatalf("r2 virtual-host: %v", err)
+		}
+		hbVHost := mbVHost.Unwrap().(*objstore.HTTPBackend)
+		if !strings.HasPrefix(hbVHost.BaseURL, "https://mybucket.") {
+			t.Fatalf("expected virtual-host R2 BaseURL starting with https://mybucket., got %q", hbVHost.BaseURL)
+		}
+	})
 }
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+type errReadCloser struct {
+	prefix []byte
+	sent   bool
+	err    error
+}
+
+func (e *errReadCloser) Read(p []byte) (int, error) {
+	if !e.sent && len(e.prefix) > 0 {
+		n := copy(p, e.prefix)
+		e.prefix = e.prefix[n:]
+		e.sent = true
+		return n, e.err
+	}
+	return 0, e.err
+}
+
+func (e *errReadCloser) Close() error { return nil }

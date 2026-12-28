@@ -172,7 +172,8 @@ func TestStageSnapshot_CopiesLogSegmentsAndResolvesSymlinkedDBDir(t *testing.T) 
 		t.Fatalf("staged .log mutated after live append: got=%q err=%v", gotLog, err)
 	}
 
-	// Write-once .tca column asset stays hardlinked.
+	// Live .tca column assets must also be copied (not hardlinked) so later
+	// appends to owned segments cannot mutate staged snapshot bytes.
 	tcaDst := filepath.Join(stageDir, "column_assets", "part-000001.tca")
 	srcTCAInfo, err := os.Stat(tcaSrc)
 	if err != nil {
@@ -182,14 +183,36 @@ func TestStageSnapshot_CopiesLogSegmentsAndResolvesSymlinkedDBDir(t *testing.T) 
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !os.SameFile(srcTCAInfo, dstTCAInfo) {
-		t.Fatal("expected write-once .tca asset to be hardlinked")
+	if os.SameFile(srcTCAInfo, dstTCAInfo) {
+		t.Fatal("expected .tca asset to be copied, not hardlinked")
+	}
+	tcaF, err := os.OpenFile(tcaSrc, os.O_WRONLY|os.O_APPEND, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tcaF.WriteString("-appended"); err != nil {
+		_ = tcaF.Close()
+		t.Fatal(err)
+	}
+	_ = tcaF.Close()
+	gotTCA, err := os.ReadFile(tcaDst)
+	if err != nil || string(gotTCA) != "asset-1" {
+		t.Fatalf("staged .tca mutated after live append: got=%q err=%v", gotTCA, err)
 	}
 
-	// Exercise StageSnapshotDir end-to-end on a live symlinked TreeDB directory.
+	// Exercise StageSnapshotDir end-to-end on a live symlinked TreeDB directory
+	// and verify a post-stage append to a .tca asset does not alter the stage.
 	realDBDir := filepath.Join(t.TempDir(), "real-db")
 	d := openStagingTestDB(t, realDBDir)
 	defer func() { _ = d.Close() }()
+	liveColDir := filepath.Join(realDBDir, "column_assets")
+	if err := os.MkdirAll(liveColDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	liveTCASrc := filepath.Join(liveColDir, "live-000001.tca")
+	if err := os.WriteFile(liveTCASrc, []byte("live-asset-v1"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	symDBDir := filepath.Join(t.TempDir(), "db-link")
 	if err := os.Symlink(realDBDir, symDBDir); err != nil {
 		t.Fatalf("symlink db dir: %v", err)
@@ -203,6 +226,19 @@ func TestStageSnapshot_CopiesLogSegmentsAndResolvesSymlinkedDBDir(t *testing.T) 
 	defer cleanup()
 	if _, err := os.Stat(filepath.Join(staged, "index.db")); err != nil {
 		t.Fatalf("expected index.db in staged symlink snapshot: %v", err)
+	}
+	tf, err := os.OpenFile(liveTCASrc, os.O_WRONLY|os.O_APPEND, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tf.WriteString("-mutated"); err != nil {
+		_ = tf.Close()
+		t.Fatal(err)
+	}
+	_ = tf.Close()
+	gotLiveTCA, err := os.ReadFile(filepath.Join(staged, "column_assets", "live-000001.tca"))
+	if err != nil || string(gotLiveTCA) != "live-asset-v1" {
+		t.Fatalf("StageSnapshotDir staged .tca mutated after live append: got=%q err=%v", gotLiveTCA, err)
 	}
 }
 
@@ -269,7 +305,7 @@ func TestStageSnapshot_BudgetAndOptions(t *testing.T) {
 		t.Fatalf("stagingRoot leaked temp dir on budget failure: before=%d after=%d", len(beforeEntries), len(afterEntries))
 	}
 
-	// Verify hardlinked .tca assets consume 0 copied bytes in MaxBytes estimate.
+	// Verify copied .tca assets count toward MaxBytes estimate and fail cleanly when over budget.
 	srcDir := t.TempDir()
 	dstDir := t.TempDir()
 	if err := os.MkdirAll(filepath.Join(srcDir, "column_assets"), 0o755); err != nil {
@@ -281,8 +317,11 @@ func TestStageSnapshot_BudgetAndOptions(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(srcDir, "column_assets", "big.tca"), bytes.Repeat([]byte("t"), 1024), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := populateSnapshotStageOnceWithHookAndBudget(ctx, srcDir, dstDir, 16, nil); err != nil {
-		t.Fatalf("expected hardlinked .tca to consume 0 copied bytes, got err=%v", err)
+	if err := populateSnapshotStageOnceWithHookAndBudget(ctx, srcDir, dstDir, 16, nil); !errors.Is(err, ErrStagingBudgetExceeded) {
+		t.Fatalf("expected copied .tca to count toward MaxBytes and return ErrStagingBudgetExceeded, got err=%v", err)
+	}
+	if err := populateSnapshotStageOnceWithHookAndBudget(ctx, srcDir, dstDir, 3+1024, nil); err != nil {
+		t.Fatalf("expected exact MaxBytes (index.db + .tca) to succeed, got err=%v", err)
 	}
 
 	// Verify streaming byte budget also fails cleanly during copyFileWithDigest.

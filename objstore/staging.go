@@ -34,8 +34,8 @@ type StageDirOptions struct {
 	// temp directory is used.
 	StagingRoot string
 	// MaxBytes optionally bounds the total copied bytes during staging
-	// (metadata files, .log segments, and any .tca copy fallback). Zero means
-	// unbounded. Hardlinked write-once .tca assets consume 0 copied bytes.
+	// (metadata files, .log segments, and .tca column assets). Zero means
+	// unbounded.
 	MaxBytes int64
 	// Checkpoint is an optional pre-stage callback run before resolving and
 	// staging dbDir.
@@ -199,15 +199,13 @@ func isSameOrWithinDir(baseDir, targetDir string) (bool, error) {
 }
 
 // StageSnapshotDir optionally checkpoints dbDir and materializes an isolated
-// physical snapshot directory (copying mutable metadata files and
-// live-appendable .log segments bounded to their initial size, and hardlinking
-// write-once .tca assets with copy fallback on EXDEV/EMLINK) so uploads never
-// read a mutating live DB directory. When opts.StagingRoot is non-empty, temp
+// physical snapshot directory (copying metadata files, .log segments, and .tca
+// column assets bounded to their captured size) so uploads never read a
+// mutating live DB directory. When opts.StagingRoot is non-empty, temp
 // subdirectories are created inside it instead of the OS temp dir. When
-// opts.MaxBytes > 0, copied metadata and .log bytes (plus any .tca copy
-// fallback) are bounded to opts.MaxBytes and the staging dir is cleaned up on
-// overflow. Any db.PrepareSnapshot lock is released before returning so no
-// store lock is held across remote network I/O.
+// opts.MaxBytes > 0, total copied bytes are bounded to opts.MaxBytes and the
+// staging dir is cleaned up on overflow. Any db.PrepareSnapshot lock is
+// released before returning so no store lock is held across remote network I/O.
 func StageSnapshotDir(ctx context.Context, dbDir string, opts StageDirOptions) (dir string, cleanup func(), err error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -414,10 +412,6 @@ func populateSnapshotStageOnceWithHookAndBudget(ctx context.Context, srcDir, dst
 			estimated += sz
 		}
 		for _, rel := range immutableFiles {
-			if strings.HasSuffix(rel, ".tca") {
-				// Write-once .tca assets are hardlinked when possible (0 copied bytes).
-				continue
-			}
 			info, err := os.Stat(filepath.Join(srcDir, filepath.FromSlash(rel)))
 			if err != nil {
 				return fmt.Errorf("objstore: stat immutable %q: %w", rel, err)
@@ -661,26 +655,9 @@ func stageImmutableFile(ctx context.Context, rel, src, dst string, buf []byte, b
 	if err := os.MkdirAll(filepath.Dir(dst), 0o700); err != nil {
 		return nil, err
 	}
-	// Only write-once .tca column assets may be hardlinked. Live .log segments
-	// may still be appended to by active writers after os.Link, so always copy
-	// them bounded to their initial size so subsequent appends cannot alter
-	// the staged snapshot bytes.
-	if strings.HasSuffix(rel, ".tca") {
-		if linkErr := os.Link(src, dst); linkErr == nil {
-			postInfo, err := os.Stat(src)
-			if err != nil {
-				_ = os.Remove(dst)
-				return nil, err
-			}
-			if postInfo.Size() != preInfo.Size() || !postInfo.ModTime().Equal(preInfo.ModTime()) || !os.SameFile(postInfo, preInfo) {
-				_ = os.Remove(dst)
-				return nil, fmt.Errorf("immutable asset changed during staging (%d -> %d)", preInfo.Size(), postInfo.Size())
-			}
-			return preInfo, nil
-		} else if !isHardlinkFallbackErr(linkErr) {
-			return nil, linkErr
-		}
-	}
+	// Always copy both .log segments and .tca column assets bounded to their
+	// captured size. Live stores can append to owned .log and .tca files after
+	// staging returns, so hardlinking would defeat snapshot isolation.
 	if err := copyFileBounded(ctx, rel, src, dst, preInfo, buf, budget); err != nil {
 		_ = os.Remove(dst)
 		return nil, err

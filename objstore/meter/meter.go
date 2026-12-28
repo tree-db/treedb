@@ -817,6 +817,32 @@ func (b *MeteredBackend) getWithETagRouted(ctx context.Context, key string) ([]b
 	}
 }
 
+// getRangeVerifiedRouted is invoked only by the unexported wrapper structs
+// returned by WrapBackend (never promoted when a caller embeds
+// *MeteredBackend). It forwards objstore.RoutedVerifiedRangeBackend or
+// built-in *HTTPBackend/*FSBackend/*MemoryBackend verified range reads so
+// staging can pin a strong ETag from 206 responses when a full GET omits one.
+func (b *MeteredBackend) getRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	if rvr, ok := b.inner.(objstore.RoutedVerifiedRangeBackend); ok {
+		start := time.Now()
+		rr, err := rvr.GetRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+		if !errors.Is(err, errors.ErrUnsupported) {
+			b.meter.record(opGetRangeVerified, 0, uint64(len(rr.Data)), time.Since(start), err)
+		}
+		return rr, err
+	}
+	switch v := b.inner.(type) {
+	case *objstore.HTTPBackend, *objstore.FSBackend, *objstore.MemoryBackend:
+		vr := v.(objstore.VerifiedRangeBackend)
+		start := time.Now()
+		rr, err := vr.GetRangeVerified(ctx, key, offset, length, expectedSize, expectedETag)
+		b.meter.record(opGetRangeVerified, 0, uint64(len(rr.Data)), time.Since(start), err)
+		return rr, err
+	default:
+		return objstore.RangeResponse{}, errors.ErrUnsupported
+	}
+}
+
 // openGetWithETagRouted is invoked only by the unexported wrapper structs
 // returned by WrapBackend (never promoted when a caller embeds
 // *MeteredBackend). It independently checks RoutedStreamGetWithETagBackend and

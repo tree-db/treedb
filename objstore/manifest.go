@@ -245,6 +245,86 @@ type RoutedStreamGetWithETagBackend interface {
 	OpenGetWithETagRouted(ctx context.Context, key string) (body io.ReadCloser, etag string, err error)
 }
 
+// RoutedVerifiedRangeBackend is optionally implemented by wrapper backends
+// whose verified range read is explicitly known to apply the same key routing
+// and coherence rules as Stat and Get. It uses a distinct method name so
+// embedding built-in backends never accidentally promotes it to an outer
+// key-rewriting wrapper.
+type RoutedVerifiedRangeBackend interface {
+	GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (RangeResponse, error)
+}
+
+func verifyExistingObjectWithStrictStrongRangeSHA256(ctx context.Context, fullKey string, expectedSize int64, expectedSHA string, rangeFn func(ctx context.Context, offset, length, expectedSize int64, expectedETag string) (RangeResponse, error)) (string, error) {
+	var verifiedETag string
+	h := sha256.New()
+	for off := int64(0); off < expectedSize; {
+		if ctx != nil {
+			if err := ctx.Err(); err != nil {
+				return "", err
+			}
+		}
+		chunkLen := verifyObjectChunkBytes
+		if rem := expectedSize - off; rem < chunkLen {
+			chunkLen = rem
+		}
+		resp, vrErr := rangeFn(ctx, off, chunkLen, expectedSize, verifiedETag)
+		if vrErr != nil {
+			if errors.Is(vrErr, rangehttp.ErrMissingETag) || errors.Is(vrErr, ErrRemoteSnapshotStale) {
+				return "", fmt.Errorf("objstore: immutable object %q range verification failed: %v: %w", fullKey, vrErr, ErrPreconditionFailed)
+			}
+			return "", vrErr
+		}
+		if resp.TotalSize != expectedSize {
+			return "", fmt.Errorf("objstore: immutable object %q changed during verification (size %d != %d): %w", fullKey, resp.TotalSize, expectedSize, ErrPreconditionFailed)
+		}
+		respETag := normalizeETag(resp.ETag)
+		if !isStrongETag(respETag) {
+			return "", fmt.Errorf("objstore: immutable object %q range response missing strong ETag (got %q): %w", fullKey, respETag, ErrPreconditionFailed)
+		}
+		if verifiedETag == "" {
+			verifiedETag = respETag
+		} else if !etagsMatch(respETag, verifiedETag) {
+			return "", fmt.Errorf("objstore: immutable object %q changed during verification (etag mismatch %q != %q): %w", fullKey, respETag, verifiedETag, ErrPreconditionFailed)
+		}
+		if int64(len(resp.Data)) != chunkLen {
+			return "", fmt.Errorf("objstore: immutable object %q short range read at offset %d (got %d, want %d): %w", fullKey, off, len(resp.Data), chunkLen, ErrPreconditionFailed)
+		}
+		_, _ = h.Write(resp.Data)
+		off += chunkLen
+	}
+	if !strings.EqualFold(hex.EncodeToString(h.Sum(nil)), expectedSHA) {
+		return "", fmt.Errorf("objstore: immutable object %q already exists with different content: %w", fullKey, ErrPreconditionFailed)
+	}
+	return verifiedETag, nil
+}
+
+// retryVerifiedRangeIfMissingStrongETag keeps full GET as the fast path. Only
+// when requireETag is true for a nonempty object and the full GET verified the
+// exact bytes without returning a strong ETag, it retries with bounded verified
+// ranges through the same authoritative backend and key routing.
+func retryVerifiedRangeIfMissingStrongETag(ctx context.Context, b Backend, fullKey string, expectedSize int64, expectedSHA, etag string, requireETag bool) (string, error) {
+	etag = normalizeETag(etag)
+	if !requireETag || expectedSize <= 0 || isStrongETag(etag) {
+		return etag, nil
+	}
+	switch v := b.(type) {
+	case *HTTPBackend:
+		return verifyExistingObjectWithStrictStrongRangeSHA256(ctx, fullKey, expectedSize, expectedSHA, func(c context.Context, off, n, total int64, wantETag string) (RangeResponse, error) {
+			return v.GetRangeVerified(c, fullKey, off, n, total, wantETag)
+		})
+	case RoutedVerifiedRangeBackend:
+		rETag, rErr := verifyExistingObjectWithStrictStrongRangeSHA256(ctx, fullKey, expectedSize, expectedSHA, func(c context.Context, off, n, total int64, wantETag string) (RangeResponse, error) {
+			return v.GetRangeVerifiedRouted(c, fullKey, off, n, total, wantETag)
+		})
+		if errors.Is(rErr, errors.ErrUnsupported) {
+			return etag, nil
+		}
+		return rETag, rErr
+	default:
+		return etag, nil
+	}
+}
+
 func verifyObjectSHA256BoundedStream(ctx context.Context, fullKey string, rc io.ReadCloser, etag string, expectedSize int64, expectedSHA string) (string, error) {
 	if rc == nil {
 		return "", errors.New("objstore: streaming verification reader is nil")
@@ -287,7 +367,11 @@ func verifyExistingStreamOrFullRead(ctx context.Context, b Backend, fullKey stri
 	if rs, ok := b.(RoutedStreamGetWithETagBackend); ok {
 		rc, readETag, streamErr := rs.OpenGetWithETagRouted(ctx, fullKey)
 		if streamErr == nil {
-			return verifyObjectSHA256BoundedStream(ctx, fullKey, rc, readETag, expectedSize, expectedSHA)
+			etag, err := verifyObjectSHA256BoundedStream(ctx, fullKey, rc, readETag, expectedSize, expectedSHA)
+			if err != nil {
+				return "", err
+			}
+			return retryVerifiedRangeIfMissingStrongETag(ctx, b, fullKey, expectedSize, expectedSHA, etag, requireETag)
 		}
 		if !errors.Is(streamErr, errors.ErrUnsupported) {
 			return "", streamErr
@@ -516,7 +600,11 @@ func verifyExistingObjectSHA256Mode(ctx context.Context, b Backend, fullKey stri
 		return "", fmt.Errorf("objstore: immutable object %q size mismatch (got %d, want %d): %w", fullKey, meta.Size, expectedSize, ErrPreconditionFailed)
 	}
 	if hb, ok := b.(*HTTPBackend); ok {
-		return hb.verifyObjectSHA256BoundedGet(ctx, fullKey, expectedSize, expectedSHA)
+		etag, err := hb.verifyObjectSHA256BoundedGet(ctx, fullKey, expectedSize, expectedSHA)
+		if err != nil {
+			return "", err
+		}
+		return retryVerifiedRangeIfMissingStrongETag(ctx, b, fullKey, expectedSize, expectedSHA, etag, requireETag)
 	}
 	if fsb, ok := b.(*FSBackend); ok {
 		etag, _, err := fsb.VerifyObjectSHA256(ctx, fullKey, expectedSize, expectedSHA)
@@ -548,7 +636,11 @@ func verifyExistingObjectSHA256Mode(ctx context.Context, b Backend, fullKey stri
 	if rs, ok := b.(RoutedStreamGetWithETagBackend); ok {
 		rc, readETag, streamErr := rs.OpenGetWithETagRouted(ctx, fullKey)
 		if streamErr == nil {
-			return verifyObjectSHA256BoundedStream(ctx, fullKey, rc, readETag, expectedSize, expectedSHA)
+			etag, err := verifyObjectSHA256BoundedStream(ctx, fullKey, rc, readETag, expectedSize, expectedSHA)
+			if err != nil {
+				return "", err
+			}
+			return retryVerifiedRangeIfMissingStrongETag(ctx, b, fullKey, expectedSize, expectedSHA, etag, requireETag)
 		}
 		if !errors.Is(streamErr, errors.ErrUnsupported) {
 			return "", streamErr

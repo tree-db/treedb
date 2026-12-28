@@ -2485,3 +2485,388 @@ func (w *wrap125) VerifyObjectSHA256Routed(ctx context.Context, key string, expe
 func (w *wrap126) VerifyObjectSHA256Routed(ctx context.Context, key string, expectedSize int64, expectedSHA string) (string, int64, error) {
 	return w.verifyObjectSHA256Routed(ctx, key, expectedSize, expectedSHA)
 }
+
+func (w *fullMeteredBackend) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap000) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap001) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap002) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap003) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap004) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap005) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap006) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap007) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap008) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap009) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap010) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap011) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap012) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap013) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap014) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap015) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap016) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap017) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap018) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap019) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap020) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap021) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap022) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap023) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap024) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap025) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap026) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap027) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap028) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap029) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap030) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap031) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap032) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap033) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap034) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap035) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap036) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap037) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap038) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap039) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap040) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap041) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap042) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap043) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap044) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap045) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap046) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap047) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap048) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap049) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap050) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap051) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap052) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap053) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap054) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap055) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap056) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap057) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap058) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap059) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap060) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap061) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap062) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap063) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap064) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap065) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap066) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap067) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap068) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap069) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap070) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap071) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap072) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap073) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap074) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap075) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap076) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap077) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap078) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap079) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap080) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap081) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap082) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap083) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap084) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap085) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap086) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap087) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap088) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap089) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap090) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap091) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap092) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap093) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap094) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap095) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap096) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap097) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap098) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap099) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap100) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap101) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap102) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap103) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap104) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap105) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap106) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap107) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap108) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap109) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap110) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap111) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap112) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap113) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap114) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap115) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap116) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap117) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap118) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap119) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap120) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap121) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap122) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap123) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap124) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap125) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (w *wrap126) GetRangeVerifiedRouted(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return w.getRangeVerifiedRouted(ctx, key, offset, length, expectedSize, expectedETag)
+}

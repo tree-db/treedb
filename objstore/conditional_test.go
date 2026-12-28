@@ -4582,3 +4582,208 @@ func TestFSBackend_PutReaderPanicCleansUpTempFile(t *testing.T) {
 		}
 	}
 }
+
+func TestStageIncrementalSnapshot_HTTPFullGETOmitsETagFallsBackToVerifiedRange(t *testing.T) {
+	// PRRT_kwDOWSOVKs7Jy-_5: when a full GET verifies size+SHA-256 but omits a
+	// required strong ETag, staging retries with bounded verified ranges on the
+	// same authoritative backend and pins the strong ETag shared by every 206.
+	// Metadata (requireETag=false) must NOT trigger a range retry.
+	serveCase := func(t *testing.T, segData []byte, rangeETagFn func(call int) string) (*objstore.SnapshotManifest, int, int, error) {
+		t.Helper()
+		segSHA := testSHA256(segData)
+		idxData := []byte("idx-http-range-fallback")
+		localDir := t.TempDir()
+		vlogDir := filepath.Join(localDir, "value_vlog")
+		if err := os.MkdirAll(vlogDir, 0o755); err != nil {
+			t.Fatalf("MkdirAll: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(localDir, "index.db"), idxData, 0o644); err != nil {
+			t.Fatalf("WriteFile index.db: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(vlogDir, "value-l255-000001.log"), segData, 0o644); err != nil {
+			t.Fatalf("WriteFile seg: %v", err)
+		}
+		segKey := "/pfx/objects/" + segSHA[:2] + "/" + segSHA + "/value-l255-000001.log"
+
+		var (
+			mu            sync.Mutex
+			objects       = map[string][]byte{segKey: segData}
+			segRangeCalls int
+			metaRangeCall int
+		)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			mu.Lock()
+			defer mu.Unlock()
+			switch r.Method {
+			case http.MethodHead:
+				data, ok := objects[r.URL.Path]
+				if !ok {
+					w.WriteHeader(http.StatusNotFound)
+					return
+				}
+				w.Header().Set("Content-Length", fmt.Sprintf("%d", len(data)))
+				w.Header().Set("ETag", `"head-etag-must-not-be-used"`)
+				w.WriteHeader(http.StatusOK)
+			case http.MethodPut:
+				body, _ := io.ReadAll(r.Body)
+				objects[r.URL.Path] = body
+				w.Header().Set("ETag", `"meta-put-etag"`)
+				w.WriteHeader(http.StatusOK)
+			case http.MethodGet:
+				data, ok := objects[r.URL.Path]
+				if !ok {
+					w.WriteHeader(http.StatusNotFound)
+					return
+				}
+				rng := r.Header.Get("Range")
+				if rng != "" {
+					if r.URL.Path == segKey {
+						segRangeCalls++
+						etag := rangeETagFn(segRangeCalls)
+						if etag != "" {
+							w.Header().Set("ETag", etag)
+						}
+					} else {
+						metaRangeCall++
+					}
+					var start, end int64
+					_, _ = fmt.Sscanf(rng, "bytes=%d-%d", &start, &end)
+					if end >= int64(len(data)) {
+						end = int64(len(data)) - 1
+					}
+					w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, len(data)))
+					w.Header().Set("Content-Length", fmt.Sprintf("%d", end-start+1))
+					w.WriteHeader(http.StatusPartialContent)
+					_, _ = w.Write(data[start : end+1])
+					return
+				}
+				// Full GET intentionally omits ETag.
+				w.Header().Set("Content-Length", fmt.Sprintf("%d", len(data)))
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write(data)
+			default:
+				w.WriteHeader(http.StatusMethodNotAllowed)
+			}
+		}))
+		t.Cleanup(srv.Close)
+
+		hb := objstore.NewHTTPBackend(srv.URL, srv.Client(), nil)
+		inv := &objstore.SnapshotInventory{
+			SchemaVersion: objstore.SnapshotManifestSchemaVersion,
+			Files: []objstore.SnapshotFile{
+				{Path: "index.db", Bytes: int64(len(idxData)), SHA256: testSHA256(idxData)},
+				{Path: "value_vlog/value-l255-000001.log", Bytes: int64(len(segData)), SHA256: segSHA},
+			},
+		}
+		m, stageErr := objstore.StageIncrementalSnapshot(context.Background(), nil, localDir, hb, "pfx", nil, objstore.PublishOptions{
+			SnapshotID:  "snap-http-range-fb",
+			Inventory:   inv,
+			Concurrency: 1,
+		})
+		mu.Lock()
+		sc, mc := segRangeCalls, metaRangeCall
+		mu.Unlock()
+		return m, sc, mc, stageErr
+	}
+
+	t.Run("range_provides_strong_etag", func(t *testing.T) {
+		m, sc, mc, err := serveCase(t, []byte("range-strong-etag-seg"), func(int) string { return `"strong-seg"` })
+		if err != nil {
+			t.Fatalf("StageIncrementalSnapshot: %v", err)
+		}
+		if len(m.RemoteSegments) != 1 || m.RemoteSegments[0].ETag != `"strong-seg"` {
+			t.Fatalf("RemoteSegments=%+v, want ETag \"strong-seg\"", m.RemoteSegments)
+		}
+		if sc == 0 || mc != 0 {
+			t.Fatalf("rangeCalls seg=%d meta=%d, want seg>0 meta=0", sc, mc)
+		}
+	})
+
+	t.Run("range_changes_etag_mid_stream", func(t *testing.T) {
+		big := bytes.Repeat([]byte("X"), (1<<20)+16)
+		_, sc, _, err := serveCase(t, big, func(call int) string {
+			if call == 1 {
+				return `"strong-v1"`
+			}
+			return `"strong-v2"`
+		})
+		if !errors.Is(err, objstore.ErrPreconditionFailed) {
+			t.Fatalf("err=%v, want ErrPreconditionFailed", err)
+		}
+		if sc < 2 {
+			t.Fatalf("expected >=2 range calls, got %d", sc)
+		}
+	})
+
+	t.Run("range_also_omits_etag", func(t *testing.T) {
+		_, sc, _, err := serveCase(t, []byte("no-etag-anywhere-seg"), func(int) string { return "" })
+		if !errors.Is(err, objstore.ErrPreconditionFailed) {
+			t.Fatalf("err=%v, want ErrPreconditionFailed", err)
+		}
+		if sc == 0 {
+			t.Fatalf("expected range retry attempt, got 0")
+		}
+	})
+
+	t.Run("metadata_omits_etag_skips_range_retry", func(t *testing.T) {
+		idxData := []byte("meta-only-no-etag")
+		localDir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(localDir, "index.db"), idxData, 0o644); err != nil {
+			t.Fatalf("WriteFile: %v", err)
+		}
+		var (
+			mu         sync.Mutex
+			objects    = map[string][]byte{}
+			rangeCalls int
+		)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			mu.Lock()
+			defer mu.Unlock()
+			switch r.Method {
+			case http.MethodPut:
+				body, _ := io.ReadAll(r.Body)
+				objects[r.URL.Path] = body
+				w.WriteHeader(http.StatusPreconditionFailed)
+			case http.MethodGet:
+				if r.Header.Get("Range") != "" {
+					rangeCalls++
+				}
+				data, ok := objects[r.URL.Path]
+				if !ok {
+					w.WriteHeader(http.StatusNotFound)
+					return
+				}
+				w.Header().Set("Content-Length", fmt.Sprintf("%d", len(data)))
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write(data)
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		defer srv.Close()
+		hb := objstore.NewHTTPBackend(srv.URL, srv.Client(), nil)
+		// Seed meta.tar.zst using a local dry run on a MemoryBackend.
+		mb := objstore.NewMemoryBackend()
+		mSeed, err := objstore.StageIncrementalSnapshot(context.Background(), nil, localDir, mb, "pfx", nil, objstore.PublishOptions{
+			SnapshotID:  "snap-meta-no-etag",
+			Concurrency: 1,
+		})
+		if err != nil {
+			t.Fatalf("seed meta: %v", err)
+		}
+		metaBytes, err := mb.Get(context.Background(), "pfx/"+mSeed.MetaFile)
+		if err != nil {
+			t.Fatalf("get seed meta: %v", err)
+		}
+		objects["/pfx/"+mSeed.MetaFile] = metaBytes
+		if _, err := objstore.StageIncrementalSnapshot(context.Background(), nil, localDir, hb, "pfx", nil, objstore.PublishOptions{
+			SnapshotID:  "snap-meta-no-etag",
+			Concurrency: 1,
+		}); err != nil {
+			t.Fatalf("metadata retry without ETag err=%v", err)
+		}
+		if rangeCalls != 0 {
+			t.Fatalf("expected 0 range calls for metadata requireETag=false, got %d", rangeCalls)
+		}
+	})
+}

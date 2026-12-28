@@ -264,6 +264,8 @@ type ColumnarBatchScanOptions struct {
 	// lookup returns a read-only dictionary-only ProjectedColumnSlice
 	// (DictArena/DictOffsets or Dict) for colName, or ok=false if unavailable.
 	// Returning false prunes the part immediately without decoding payload rows.
+	// Disabled centrally on non-bypass RLS scans so raw whole-part dictionaries
+	// are never exposed across tenant boundaries.
 	PartDictFilter func(workerID int, generation, partID uint64, partIdx int, lookup func(colName string) (ProjectedColumnSlice, bool)) bool
 	// GranuleDictColFilterCols and GranuleDictColFilter enable granule-level
 	// pruning on surviving zero-copy PREWHERE granules using dictionaries
@@ -271,6 +273,7 @@ type ColumnarBatchScanOptions struct {
 	// only non-skipped payload string columns listed in GranuleDictColFilterCols
 	// are decoded first and passed to GranuleDictColFilter; returning false
 	// skips decoding all remaining payload columns for that granule.
+	// Disabled centrally on non-bypass RLS scans.
 	GranuleDictColFilterCols []string
 	GranuleDictColFilter     func(workerID int, generation, partID uint64, partIdx int, col *ProjectedColumnSlice, visible []bool) bool
 	// FilterOnlyColumns, when non-empty (len == len(columnNames)), marks columns
@@ -400,6 +403,14 @@ func (c *Collection) ScanProjectedColumnsParallel(
 			}
 			rlsEnforcePushdown = true
 		}
+	}
+	if rlsEnforcePushdown {
+		// PartDictFilter and GranuleDictColFilter inspect raw whole-part
+		// dictionaries (or payload codes before RLS-filtered output), so
+		// disable both callbacks centrally for non-bypass RLS scans.
+		opts.PartDictFilter = nil
+		opts.GranuleDictColFilterCols = nil
+		opts.GranuleDictColFilter = nil
 	}
 
 	if err := c.flushBufferedWrites(); err != nil {

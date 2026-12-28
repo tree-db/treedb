@@ -138,6 +138,19 @@ func TestPGWire_DocConstraints(t *testing.T) {
 			if xferRes.err != nil || len(xferRes.rows) != 1 || string(xferRes.rows[0][0]) != "1" || string(xferRes.rows[0][3]) != "200" {
 				t.Fatalf("transfers: rows=%q err=%+v, want [(1, 2, 3, 200)]", xferRes.rows, xferRes.err)
 			}
+
+			// Combined DocumentConstraints + secondary UNIQUE on ENGINE = document.
+			mustTag(fmt.Sprintf(`CREATE TABLE users_dc (id BIGSERIAL PRIMARY KEY, email TEXT NOT NULL UNIQUE, note TEXT NOT NULL DEFAULT 'new') ENGINE = document%s`, tc.withOpt), "CREATE TABLE")
+			mustTag(`INSERT INTO users_dc (email) VALUES ('a@example.com')`, "INSERT 0 1")
+			mustTag(`INSERT INTO users_dc (email, note) VALUES ('b@example.com', 'orig')`, "INSERT 0 1")
+			mustTag(`INSERT INTO users_dc (email, note) VALUES ('a@example.com', 'skip') ON CONFLICT (email) DO NOTHING`, "INSERT 0 0")
+			mustTag(`INSERT INTO users_dc (email, note) VALUES ('a@example.com', 'up') ON CONFLICT (email) DO UPDATE SET note = EXCLUDED.note`, "INSERT 0 1")
+			mustCode(`UPDATE users_dc SET email = 'b@example.com' WHERE email = 'a@example.com'`, SQLStateUniqueViolation)
+			mustCode(`INSERT INTO users_dc (id, email, note) VALUES (1, 'c@example.com', 'tmp') ON CONFLICT (id) DO UPDATE SET email = 'b@example.com'`, SQLStateUniqueViolation)
+			uRes := c.simpleQuery(`SELECT id, email, note FROM users_dc WHERE email = 'a@example.com'`)
+			if uRes.err != nil || len(uRes.rows) != 1 || string(uRes.rows[0][0]) != "1" || string(uRes.rows[0][2]) != "up" {
+				t.Fatalf("users_dc a: rows=%q err=%+v, want [(1, a@example.com, up)]", uRes.rows, uRes.err)
+			}
 		})
 	}
 }

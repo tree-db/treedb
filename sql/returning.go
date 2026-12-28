@@ -1415,9 +1415,6 @@ func execInsertReturning(
 	if isReservedInternalCollection(stmt.Table) {
 		return nil, fmt.Errorf("treedb/sql: cannot INSERT into reserved collection %q", stmt.Table)
 	}
-	if err := rejectUnsupportedDocumentConstraintsTarget(mgr, stmt.Table); err != nil {
-		return nil, err
-	}
 	selectColCount := -1
 	if stmt.Select != nil {
 		colCount, selRows, err := materializeSelectForInsert(ctx, mgr, stmt.Select, params, qOpts)
@@ -1454,9 +1451,6 @@ func execInsertReturning(
 		return nil, err
 	}
 	meta := col.Meta()
-	if err := rejectUnsupportedDocumentConstraintsSQLWrite(meta); err != nil {
-		return nil, err
-	}
 	format := normalizeDocFormat(col.StorageLayoutSummary().DocumentFormat)
 	if err := prevalidateReturningProjection(meta, stmt.Table, DatabaseNameFromContext(ctx), stmt.Returning, params); err != nil {
 		return nil, err
@@ -1808,9 +1802,6 @@ func execUpdateReturning(
 		return nil, stats, err
 	}
 	meta := col.Meta()
-	if err := rejectUnsupportedDocumentConstraintsSQLWrite(meta); err != nil {
-		return nil, stats, err
-	}
 	schema := meta.Options.RowSchema
 	dc := meta.Options.DocumentConstraints
 	if updateAssignmentsTouchPrimaryKey(schema, dc, stmt.Assignments) {

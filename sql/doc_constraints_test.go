@@ -594,3 +594,66 @@ func TestDocConstraintsTBPerfEndToEnd(t *testing.T) {
 		})
 	}
 }
+
+func TestDocConstraintsWithUnique(t *testing.T) {
+	for _, tc := range docFormatMatrix() {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			dir := t.TempDir()
+			mgr, cleanup := openDocConstraintsWALManager(t, dir)
+			defer cleanup()
+			db := tdbsql.OpenDB(mgr)
+			defer func() { _ = db.Close() }()
+
+			createSQL := fmt.Sprintf(`CREATE TABLE users_dc (id BIGSERIAL PRIMARY KEY, email TEXT NOT NULL UNIQUE, note TEXT NOT NULL DEFAULT 'new') ENGINE = document%s`, tc.withOpt)
+			if _, err := db.ExecContext(ctx, createSQL); err != nil {
+				t.Fatalf("CREATE users_dc: %v", err)
+			}
+			var id1, id2 int64
+			if err := db.QueryRowContext(ctx, `INSERT INTO users_dc (email) VALUES ('a@example.com') RETURNING id`).Scan(&id1); err != nil {
+				t.Fatalf("INSERT a: %v", err)
+			}
+			if err := db.QueryRowContext(ctx, `INSERT INTO users_dc (email, note) VALUES ('b@example.com', 'orig') RETURNING id`).Scan(&id2); err != nil {
+				t.Fatalf("INSERT b: %v", err)
+			}
+			if id1 == id2 {
+				t.Fatalf("BIGSERIAL ids collided: id1=%d id2=%d", id1, id2)
+			}
+
+			// ON CONFLICT (unique_col) DO NOTHING.
+			res, err := db.ExecContext(ctx, `INSERT INTO users_dc (email, note) VALUES ('a@example.com', 'ignored') ON CONFLICT (email) DO NOTHING`)
+			if err != nil {
+				t.Fatalf("ON CONFLICT (email) DO NOTHING: %v", err)
+			}
+			if n, _ := res.RowsAffected(); n != 0 {
+				t.Fatalf("ON CONFLICT (email) DO NOTHING rows=%d, want 0", n)
+			}
+
+			// ON CONFLICT (unique_col) DO UPDATE.
+			if _, err := db.ExecContext(ctx, `INSERT INTO users_dc (email, note) VALUES ('a@example.com', 'updated') ON CONFLICT (email) DO UPDATE SET note = EXCLUDED.note`); err != nil {
+				t.Fatalf("ON CONFLICT (email) DO UPDATE: %v", err)
+			}
+			var gotID int64
+			var gotNote string
+			if err := db.QueryRowContext(ctx, `SELECT id, note FROM users_dc WHERE email = 'a@example.com'`).Scan(&gotID, &gotNote); err != nil || gotID != id1 || gotNote != "updated" {
+				t.Fatalf("after ON CONFLICT (email) DO UPDATE = (%d, %q) err=%v, want (%d, \"updated\")", gotID, gotNote, err, id1)
+			}
+
+			// UPDATE colliding on unique_col returns ErrUniqueIndexConflict.
+			if _, err := db.ExecContext(ctx, `UPDATE users_dc SET email = 'b@example.com' WHERE id = $1`, id1); !errors.Is(err, collections.ErrUniqueIndexConflict) {
+				t.Fatalf("UPDATE unique collision: got %v, want ErrUniqueIndexConflict", err)
+			}
+
+			// ON CONFLICT (pk) DO UPDATE SET unique_col = <existing_dup> returns ErrUniqueIndexConflict.
+			if _, err := db.ExecContext(ctx, `INSERT INTO users_dc (id, email, note) VALUES ($1, 'c@example.com', 'tmp') ON CONFLICT (id) DO UPDATE SET email = 'b@example.com'`, id1); !errors.Is(err, collections.ErrUniqueIndexConflict) {
+				t.Fatalf("ON CONFLICT (pk) DO UPDATE unique collision: got %v, want ErrUniqueIndexConflict", err)
+			}
+
+			// Verify row a remained intact after both failed conflicts.
+			var gotEmail string
+			if err := db.QueryRowContext(ctx, `SELECT email, note FROM users_dc WHERE id = $1`, id1).Scan(&gotEmail, &gotNote); err != nil || gotEmail != "a@example.com" || gotNote != "updated" {
+				t.Fatalf("row %d after failed conflicts = (%q, %q) err=%v, want (\"a@example.com\", \"updated\")", id1, gotEmail, gotNote, err)
+			}
+		})
+	}
+}

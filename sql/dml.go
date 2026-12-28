@@ -85,9 +85,6 @@ func execInsertWithQueryOpts(
 	if isReservedInternalCollection(stmt.Table) {
 		return 0, fmt.Errorf("treedb/sql: cannot INSERT into reserved collection %q", stmt.Table)
 	}
-	if err := rejectUnsupportedDocumentConstraintsTarget(mgr, stmt.Table); err != nil {
-		return 0, err
-	}
 	selectColCount := -1
 	if stmt.Select != nil {
 		colCount, selRows, err := materializeSelectForInsert(ctx, mgr, stmt.Select, params, qOpts)
@@ -131,24 +128,6 @@ func execInsertWithQueryOpts(
 	return n, nil
 }
 
-func rejectUnsupportedDocumentConstraintsSQLWrite(meta collections.CollectionMeta) error {
-	if meta.Options.DocumentConstraints == nil {
-		return nil
-	}
-	return schemaErr("0A000", "treedb/sql: SQL writes to collection %q with document_constraints are not supported yet", meta.Name)
-}
-
-func rejectUnsupportedDocumentConstraintsTarget(mgr *collections.CollectionManager, table string) error {
-	col, err := mgr.OpenCollection(table)
-	if err != nil {
-		if errors.Is(err, collections.ErrCollectionNotFound) {
-			return nil
-		}
-		return err
-	}
-	return rejectUnsupportedDocumentConstraintsSQLWrite(col.Meta())
-}
-
 func execInsertLocked(ctx context.Context, mgr *collections.CollectionManager, stmt *InsertStmt, selectColCount int, params []ParamValue, defaultFormat collections.DocumentFormat, qOpts query.QueryOptions) (int64, error) {
 	if _, isView, err := lookupView(ctx, mgr, stmt.Table); err != nil {
 		return 0, err
@@ -163,9 +142,6 @@ func execInsertLocked(ctx context.Context, mgr *collections.CollectionManager, s
 		return execInsertOnConflictAutocommit(ctx, mgr, stmt, params, selectColCount)
 	}
 	meta := col.Meta()
-	if err := rejectUnsupportedDocumentConstraintsSQLWrite(meta); err != nil {
-		return 0, err
-	}
 	format := normalizeDocFormat(col.StorageLayoutSummary().DocumentFormat)
 
 	effectiveStmt := stmt
@@ -277,9 +253,6 @@ func ExecUpdate(
 	if isReservedInternalCollection(stmt.Table) {
 		return 0, stats, fmt.Errorf("treedb/sql: cannot UPDATE reserved collection %q", stmt.Table)
 	}
-	if err := rejectUnsupportedDocumentConstraintsTarget(mgr, stmt.Table); err != nil {
-		return 0, stats, err
-	}
 	hasTrigs := tableHasTriggers(mgr, stmt.Table)
 	var updCols []string
 	if hasTrigs {
@@ -326,9 +299,6 @@ func execUpdateCore(
 		return 0, stats, err
 	}
 	meta := col.Meta()
-	if err := rejectUnsupportedDocumentConstraintsSQLWrite(meta); err != nil {
-		return 0, stats, err
-	}
 	schema := meta.Options.RowSchema
 	dc := meta.Options.DocumentConstraints
 	if updateAssignmentsTouchPrimaryKey(schema, dc, stmt.Assignments) {
@@ -2993,7 +2963,7 @@ func collectionDeclaresTypedColumn(meta collections.CollectionMeta, name string)
 			}
 		}
 	}
-	if rowSchemaHasColumn(meta.Options.RowSchema, name) || documentConstraintsHasColumn(meta.Options.DocumentConstraints, name) {
+	if rowSchemaHasColumn(meta.Options.RowSchema, name) || docConstraintsColumnIndexByName(meta.Options.DocumentConstraints, name) >= 0 {
 		return true
 	}
 	if layout, err := collections.ResolveTypedStorageLayout(meta); err == nil {

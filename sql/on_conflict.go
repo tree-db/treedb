@@ -1047,9 +1047,6 @@ func execInsertOnConflictInTxWithTargetInner(
 	if err != nil {
 		return 0, onConflictTarget{}, nil, err
 	}
-	if err := rejectUnsupportedDocumentConstraintsSQLWrite(meta); err != nil {
-		return 0, onConflictTarget{}, nil, err
-	}
 	if wantReturning {
 		if err := prevalidateReturningProjection(meta, stmt.Table, DatabaseNameFromContext(ctx), stmt.Returning, params); err != nil {
 			return 0, onConflictTarget{}, nil, err
@@ -1699,10 +1696,27 @@ func execInsertOnConflictInTxWithTargetInner(
 		}
 
 		if len(target.uniqueIndexNames) > 0 {
-			oldKeys, okErr := collections.ExtractIndexKeysForDocument(meta, target.uniqueIndexNames, existingDoc, stagedRaw)
-			newKeys, nkErr := collections.ExtractIndexKeysForDocument(meta, target.uniqueIndexNames, replDoc, replRawJSON)
+			oldRaw := stagedRaw
+			newRaw := replRawJSON
+			if format == collections.DocumentFormatTemplateV1 && col != nil && (len(oldRaw) == 0 || len(newRaw) == 0) {
+				if mat, mErr := col.NewStoredDocumentJSONMaterializer(); mErr == nil {
+					if len(oldRaw) == 0 {
+						if b, bErr := mat.MaterializeJSONInto(nil, existingDoc); bErr == nil {
+							oldRaw = b
+						}
+					}
+					if len(newRaw) == 0 {
+						if b, bErr := mat.MaterializeJSONInto(nil, replDoc); bErr == nil {
+							newRaw = b
+						}
+					}
+					_ = mat.Close()
+				}
+			}
+			oldKeys, okErr := collections.ExtractIndexKeysForDocument(meta, target.uniqueIndexNames, existingDoc, oldRaw)
+			newKeys, nkErr := collections.ExtractIndexKeysForDocument(meta, target.uniqueIndexNames, replDoc, newRaw)
 			if okErr != nil || nkErr != nil || !equalExtractedIndexKeys(oldKeys, newKeys) {
-				dupID, _, dupFound, dErr := findUniqueIndexConflictInTx(col, meta, format, tx, *stagedTemplateJSON, stmt.Table, target.uniqueIndexNames, replDoc, replRawJSON)
+				dupID, _, dupFound, dErr := findUniqueIndexConflictInTx(col, meta, format, tx, *stagedTemplateJSON, stmt.Table, target.uniqueIndexNames, replDoc, newRaw)
 				if dErr != nil {
 					rollbackStmt()
 					return 0, target, nil, dErr
@@ -1900,6 +1914,24 @@ func findUniqueIndexConflictInTx(
 	proposedDoc []byte,
 	proposedRawJSON []byte,
 ) ([]byte, []byte, bool, error) {
+	var (
+		mat    *collections.StoredDocumentJSONMaterializer
+		matBuf []byte
+		err    error
+	)
+	if format == collections.DocumentFormatTemplateV1 && col != nil {
+		mat, err = col.NewStoredDocumentJSONMaterializer()
+		if err != nil {
+			return nil, nil, false, err
+		}
+		defer func() { _ = mat.Close() }()
+		if len(proposedRawJSON) == 0 {
+			proposedRawJSON, err = mat.MaterializeJSONInto(nil, proposedDoc)
+			if err != nil {
+				return nil, nil, false, err
+			}
+		}
+	}
 	proposedKeys, err := collections.ExtractIndexKeysForDocument(meta, uniqueIndexNames, proposedDoc, proposedRawJSON)
 	if err != nil {
 		return nil, nil, false, err
@@ -1921,20 +1953,10 @@ func findUniqueIndexConflictInTx(
 		return nil, nil, false, nil
 	}
 
-	var mat *collections.StoredDocumentJSONMaterializer
-	if format == collections.DocumentFormatTemplateV1 && col != nil {
-		mat, err = col.NewStoredDocumentJSONMaterializer()
-		if err != nil {
-			return nil, nil, false, err
-		}
-		defer func() { _ = mat.Close() }()
-	}
-
 	var (
 		conflictID  []byte
 		conflictDoc []byte
 		found       bool
-		matBuf      []byte
 	)
 	_, err = tx.Scan(table, math.MaxInt, func(rec collections.DocumentRecord) (bool, error) {
 		var existingRawJSON []byte

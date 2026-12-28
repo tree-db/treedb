@@ -130,22 +130,24 @@ func TestW20ValScratchByteBudgetAndEntryCap(t *testing.T) {
 	drainDecodeScratchPoolsForTest()
 	t.Cleanup(drainDecodeScratchPoolsForTest)
 
-	// 1. Small pool exact byte budget: mixed classes totaling exactly 8 MiB.
+	// 1. Small pool exact byte budget: mixed classes totaling exactly smallDecodeScratchPoolMaxBytes.
 	const (
 		cap256K = 256 << 10
 		cap128K = 128 << 10
 	)
-	for i := 0; i < 31; i++ {
+	seed256K := smallDecodeScratchPoolMaxBytes/cap256K - 1
+	for i := 0; i < seed256K; i++ {
 		putDecodeScratch(make([]byte, 0, cap256K))
 	}
 	putDecodeScratch(make([]byte, 0, cap128K))
 	putDecodeScratch(make([]byte, 0, cap128K))
 
+	wantInitialEntries := seed256K + 2
 	smallDecodeScratchPool.mu.Lock()
 	sEntries, sBytes := smallDecodeScratchPool.entries, smallDecodeScratchPool.bytes
 	smallDecodeScratchPool.mu.Unlock()
-	if sBytes != smallDecodeScratchPoolMaxBytes || sEntries != 33 {
-		t.Fatalf("small mixed exact budget=(entries=%d bytes=%d) want=(33 %d)", sEntries, sBytes, smallDecodeScratchPoolMaxBytes)
+	if sBytes != smallDecodeScratchPoolMaxBytes || sEntries != wantInitialEntries {
+		t.Fatalf("small mixed exact budget=(entries=%d bytes=%d) want=(%d %d)", sEntries, sBytes, wantInitialEntries, smallDecodeScratchPoolMaxBytes)
 	}
 	// Putting an empty-class 8 KiB+32 B buffer evicts one bloated 256 KiB entry
 	// instead of dropping the empty class, while keeping hard byte/entry caps.
@@ -158,9 +160,9 @@ func TestW20ValScratchByteBudgetAndEntryCap(t *testing.T) {
 	sC5 := len(smallDecodeScratchPool.buckets[smallDecodeScratchClassCount-1])
 	smallDecodeScratchPool.mu.Unlock()
 	wantSmallBytesAfterEvict := smallDecodeScratchPoolMaxBytes - cap256K + smallDecodeScratchClassCaps[0]
-	if sC0 != 1 || sC5 != 30 || sEntries != 33 || sBytes != wantSmallBytesAfterEvict || sBytes > smallDecodeScratchPoolMaxBytes {
-		t.Fatalf("small cross-class evict=(entries=%d bytes=%d c0=%d c5=%d) want=(33 %d 1 30)",
-			sEntries, sBytes, sC0, sC5, wantSmallBytesAfterEvict)
+	if sC0 != 1 || sC5 != seed256K-1 || sEntries != wantInitialEntries || sBytes != wantSmallBytesAfterEvict || sBytes > smallDecodeScratchPoolMaxBytes {
+		t.Fatalf("small cross-class evict=(entries=%d bytes=%d c0=%d c5=%d) want=(%d %d 1 %d)",
+			sEntries, sBytes, sC0, sC5, wantInitialEntries, wantSmallBytesAfterEvict, seed256K-1)
 	}
 	if HotPathStatsCompiledIn {
 		if got := smallAfter.SmallPoolDropsTotal - smallBefore.SmallPoolDropsTotal; got != 1 {

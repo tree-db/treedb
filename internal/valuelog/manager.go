@@ -1187,20 +1187,40 @@ func (f *File) takeDecodeScratch(minCap int) []byte {
 	if !f.scratchMu.TryLock() {
 		return getDecodeScratch(minCap)
 	}
-	if cap(f.decodeScratch) >= minCap {
+	maxCap := math.MaxInt
+	if minCap <= math.MaxInt/2 {
+		maxCap = minCap * 2
+	}
+	if maxCap < smallDecodeScratchClassCaps[0] {
+		maxCap = smallDecodeScratchClassCaps[0]
+	}
+	bestIdx := -2
+	bestCap := 0
+	if c := cap(f.decodeScratch); c >= minCap && c <= maxCap {
+		bestIdx = -1
+		bestCap = c
+	}
+	for i := len(f.decodeScratchSpare) - 1; i >= 0; i-- {
+		c := cap(f.decodeScratchSpare[i])
+		if c < minCap || c > maxCap {
+			continue
+		}
+		if bestIdx == -2 || c < bestCap {
+			bestIdx = i
+			bestCap = c
+		}
+	}
+	if bestIdx == -1 {
 		scratch := f.decodeScratch
 		f.decodeScratch = nil
 		f.scratchMu.Unlock()
 		releaseFileDecodeScratchGlobal(int64(cap(scratch)))
 		return scratch[:0]
 	}
-	for i := len(f.decodeScratchSpare) - 1; i >= 0; i-- {
-		if cap(f.decodeScratchSpare[i]) < minCap {
-			continue
-		}
-		scratch := f.decodeScratchSpare[i]
+	if bestIdx >= 0 {
+		scratch := f.decodeScratchSpare[bestIdx]
 		last := len(f.decodeScratchSpare) - 1
-		f.decodeScratchSpare[i] = f.decodeScratchSpare[last]
+		f.decodeScratchSpare[bestIdx] = f.decodeScratchSpare[last]
 		f.decodeScratchSpare[last] = nil
 		f.decodeScratchSpare = f.decodeScratchSpare[:last]
 		f.scratchMu.Unlock()

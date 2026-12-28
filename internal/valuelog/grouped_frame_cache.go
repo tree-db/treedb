@@ -525,6 +525,38 @@ func groupedFrameRawChargeBytes(raw []byte, pooled bool) int {
 	return len(raw)
 }
 
+func planOversizedPooledShrink(raw []byte, pooled bool) (needsShrink bool, usePooledShrink bool, targetCap int, chargeBytes int) {
+	if pooled && len(raw) > 0 && cap(raw) > len(raw)*2 {
+		needsShrink = true
+		if len(raw) <= maxLargeDecodeScratchKeep {
+			targetCap = roundUpDecodeScratchCap(len(raw))
+			if targetCap > 0 && targetCap <= len(raw)*2 {
+				return true, true, targetCap, targetCap
+			}
+		}
+		return true, false, 0, len(raw)
+	}
+	return false, false, 0, groupedFrameRawChargeBytes(raw, pooled)
+}
+
+func (c *groupedFrameCache) commitOversizedPooledShrink(raw []byte, usePooledShrink bool, targetCap int, chargeBytes int) (shrunkRaw []byte, shrunkPooled bool, origRaw []byte) {
+	origRaw = raw
+	if usePooledShrink {
+		shrunk := getDecodeScratch(len(raw))
+		if cap(shrunk) == targetCap {
+			shrunk = shrunk[:len(raw)]
+			copy(shrunk, raw)
+			return shrunk, true, origRaw
+		}
+		putDecodeScratch(shrunk)
+	}
+	shrunk := append([]byte(nil), raw...)
+	if delta := chargeBytes - len(shrunk); delta > 0 {
+		c.releaseRetained(delta)
+	}
+	return shrunk, false, origRaw
+}
+
 func slotReclaimableBytes(slot *groupedFrameCacheSlot) int {
 	if slot == nil || !slot.valid {
 		return 0
@@ -1925,18 +1957,7 @@ func (c *groupedFrameCache) storeEntryWithPin(start int64, verifyCRC bool, expec
 	var sk *groupedFrameTinyLFU
 	var candEst uint8
 
-	var releaseOversizedPooled []byte
-	if pooled && len(raw) > 0 && cap(raw) > len(raw)*2 {
-		releaseOversizedPooled = raw
-		raw = append([]byte(nil), raw...)
-		pooled = false
-		defer func() {
-			if stored {
-				putDecodeScratch(releaseOversizedPooled)
-			}
-		}()
-	}
-	chargeBytes := groupedFrameRawChargeBytes(raw, pooled)
+	needsShrink, usePooledShrink, targetCap, chargeBytes := planOversizedPooledShrink(raw, pooled)
 	if !s.allocated.Load() {
 		if !c.reserveWithPeerEvict(chargeBytes) {
 			c.skippedBudget.Add(1)
@@ -2155,6 +2176,11 @@ func (c *groupedFrameCache) storeEntryWithPin(start int64, verifyCRC bool, expec
 		return false
 	}
 
+	var releaseOversizedPooled []byte
+	if needsShrink {
+		raw, pooled, releaseOversizedPooled = c.commitOversizedPooledShrink(raw, usePooledShrink, targetCap, chargeBytes)
+	}
+
 	var releaseZeroPooled []byte
 	if len(raw) == 0 {
 		if pooled && cap(raw) > 0 {
@@ -2222,6 +2248,9 @@ func (c *groupedFrameCache) storeEntryWithPin(start int64, verifyCRC bool, expec
 			}
 		}
 	}
+	if releaseOversizedPooled != nil {
+		putDecodeScratch(releaseOversizedPooled)
+	}
 	if releaseZeroPooled != nil {
 		c.releaseRaw(releaseZeroPooled, true)
 	}
@@ -2245,18 +2274,7 @@ func (c *groupedFrameCache) storeScanWindowWithPin(start int64, verifyCRC bool, 
 	if !c.shouldAdmitScanWindow(wantFP) {
 		return false
 	}
-	var releaseOversizedPooled []byte
-	if pooled && len(raw) > 0 && cap(raw) > len(raw)*2 {
-		releaseOversizedPooled = raw
-		raw = append([]byte(nil), raw...)
-		pooled = false
-		defer func() {
-			if stored {
-				putDecodeScratch(releaseOversizedPooled)
-			}
-		}()
-	}
-	chargeBytes := groupedFrameRawChargeBytes(raw, pooled)
+	needsShrink, usePooledShrink, targetCap, chargeBytes := planOversizedPooledShrink(raw, pooled)
 	if c.maxBytes > 0 && int64(chargeBytes) > c.maxBytes {
 		return false
 	}
@@ -2327,6 +2345,11 @@ func (c *groupedFrameCache) storeScanWindowWithPin(start int64, verifyCRC bool, 
 		break
 	}
 
+	var releaseOversizedPooled []byte
+	if needsShrink {
+		raw, pooled, releaseOversizedPooled = c.commitOversizedPooledShrink(raw, usePooledShrink, targetCap, chargeBytes)
+	}
+
 	var releaseZeroPooled []byte
 	if len(raw) == 0 {
 		if pooled && cap(raw) > 0 {
@@ -2391,6 +2414,9 @@ func (c *groupedFrameCache) storeScanWindowWithPin(start int64, verifyCRC bool, 
 		if !c.evictOldestFromScanWindow() {
 			break
 		}
+	}
+	if releaseOversizedPooled != nil {
+		putDecodeScratch(releaseOversizedPooled)
 	}
 	if releaseZeroPooled != nil {
 		c.releaseRaw(releaseZeroPooled, true)

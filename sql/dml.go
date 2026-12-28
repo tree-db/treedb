@@ -97,6 +97,9 @@ func execInsertWithQueryOpts(
 	if isReservedInternalCollection(stmt.Table) {
 		return 0, fmt.Errorf("treedb/sql: cannot INSERT into reserved collection %q", stmt.Table)
 	}
+	if err := rejectUnsupportedDocumentConstraintsTarget(mgr, stmt.Table); err != nil {
+		return 0, err
+	}
 	hasTrigs := tableHasTriggers(mgr, stmt.Table)
 	if hasTrigs {
 		if err := fireTriggersDirect(ctx, mgr, stmt.Table, triggerTimingBefore, triggerEventInsert, nil, int64(len(stmt.Rows)), defaultFormat, qOpts, defaultDMLChunkSize); err != nil {
@@ -133,6 +136,17 @@ func rejectUnsupportedDocumentConstraintsSQLWrite(meta collections.CollectionMet
 		return nil
 	}
 	return schemaErr("0A000", "treedb/sql: SQL writes to collection %q with document_constraints are not supported yet", meta.Name)
+}
+
+func rejectUnsupportedDocumentConstraintsTarget(mgr *collections.CollectionManager, table string) error {
+	col, err := mgr.OpenCollection(table)
+	if err != nil {
+		if errors.Is(err, collections.ErrCollectionNotFound) {
+			return nil
+		}
+		return err
+	}
+	return rejectUnsupportedDocumentConstraintsSQLWrite(col.Meta())
 }
 
 func execInsertLocked(ctx context.Context, mgr *collections.CollectionManager, stmt *InsertStmt, selectColCount int, params []ParamValue, defaultFormat collections.DocumentFormat, qOpts query.QueryOptions) (int64, error) {
@@ -259,6 +273,9 @@ func ExecUpdate(
 	}
 	if isReservedInternalCollection(stmt.Table) {
 		return 0, stats, fmt.Errorf("treedb/sql: cannot UPDATE reserved collection %q", stmt.Table)
+	}
+	if err := rejectUnsupportedDocumentConstraintsTarget(mgr, stmt.Table); err != nil {
+		return 0, stats, err
 	}
 	hasTrigs := tableHasTriggers(mgr, stmt.Table)
 	var updCols []string

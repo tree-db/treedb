@@ -1,10 +1,12 @@
 package sql_test
 
 import (
+	"context"
 	"errors"
 	"testing"
 
 	"treedb.dev/collections"
+	"treedb.dev/query"
 	tdbsql "treedb.dev/sql"
 )
 
@@ -139,4 +141,41 @@ func TestDocumentConstraintsSQLWriteGuard(t *testing.T) {
 	}
 	assertSQLState0A000(t, "tx UPDATE RETURNING", err)
 	_ = tx5.Rollback()
+
+	// 11. Direct exported ExecInsert / ExecUpdate must reject constrained targets
+	//     BEFORE running BEFORE triggers so audit tables stay empty.
+	if _, err := db.Exec(`CREATE TABLE doc_guard_audit (msg TEXT NOT NULL)`); err != nil {
+		t.Fatalf("CREATE TABLE doc_guard_audit: %v", err)
+	}
+	if _, err := db.Exec(`CREATE FUNCTION doc_guard_audit_fn() RETURNS TRIGGER AS $$ INSERT INTO doc_guard_audit (msg) VALUES ('fired'); $$ LANGUAGE SQL`); err != nil {
+		t.Fatalf("CREATE FUNCTION doc_guard_audit_fn: %v", err)
+	}
+	if _, err := db.Exec(`CREATE TRIGGER doc_guard_bi BEFORE INSERT ON doc_guarded FOR EACH ROW EXECUTE FUNCTION doc_guard_audit_fn()`); err != nil {
+		t.Fatalf("CREATE TRIGGER doc_guard_bi: %v", err)
+	}
+	if _, err := db.Exec(`CREATE TRIGGER doc_guard_bu BEFORE UPDATE ON doc_guarded FOR EACH ROW EXECUTE FUNCTION doc_guard_audit_fn()`); err != nil {
+		t.Fatalf("CREATE TRIGGER doc_guard_bu: %v", err)
+	}
+
+	insParsed, err := tdbsql.Parse(`INSERT INTO doc_guarded (id) VALUES (1)`)
+	if err != nil {
+		t.Fatalf("Parse(INSERT): %v", err)
+	}
+	_, err = tdbsql.ExecInsert(context.Background(), mgr, insParsed.(*tdbsql.InsertStmt), nil, collections.DocumentFormatJSON)
+	assertSQLState0A000(t, "direct ExecInsert with BEFORE trigger", err)
+
+	updParsed, err := tdbsql.Parse(`UPDATE doc_guarded SET name = NULL`)
+	if err != nil {
+		t.Fatalf("Parse(UPDATE): %v", err)
+	}
+	_, _, err = tdbsql.ExecUpdate(context.Background(), mgr, updParsed.(*tdbsql.UpdateStmt), nil, query.QueryOptions{}, 0)
+	assertSQLState0A000(t, "direct ExecUpdate with BEFORE trigger", err)
+
+	var auditCount int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM doc_guard_audit`).Scan(&auditCount); err != nil {
+		t.Fatalf("SELECT COUNT(*) FROM doc_guard_audit: %v", err)
+	}
+	if auditCount != 0 {
+		t.Fatalf("doc_guard_audit count = %d, want 0 (BEFORE trigger must not fire)", auditCount)
+	}
 }

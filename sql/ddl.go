@@ -380,6 +380,13 @@ func (m *ctxRWMutex) lock(ctx context.Context) error {
 		}
 		ch := m.ensureNotifyLocked()
 		m.mu.Unlock()
+		if err := collections.NotifyBeforeLockWait(ctx); err != nil {
+			m.mu.Lock()
+			m.waitingWriters--
+			m.broadcastLocked()
+			m.mu.Unlock()
+			return err
+		}
 		select {
 		case <-ctx.Done():
 			m.mu.Lock()
@@ -419,6 +426,9 @@ func (m *ctxRWMutex) rlock(ctx context.Context) error {
 		}
 		ch := m.ensureNotifyLocked()
 		m.mu.Unlock()
+		if err := collections.NotifyBeforeLockWait(ctx); err != nil {
+			return err
+		}
 		select {
 		case <-ctx.Done():
 			return ctx.Err()

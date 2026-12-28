@@ -1210,6 +1210,13 @@ func releaseTxDDLUnlock(u func()) {
 }
 
 func (t *sqlTx) Commit() error {
+	return t.CommitContext(context.Background())
+}
+
+func (t *sqlTx) CommitContext(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if t == nil || t.done || t.tx == nil {
 		return fmt.Errorf("treedb/sql: transaction already closed")
 	}
@@ -1223,9 +1230,9 @@ func (t *sqlTx) Commit() error {
 			t.conn.txManagedByDriver = false
 			return schemaErr("25P02", "current transaction is aborted due to deadlock, commands ignored until end of transaction block")
 		}
-		return t.conn.commitActiveTx(context.Background(), tx)
+		return t.conn.commitActiveTx(ctx, tx)
 	}
-	if err := tx.Commit(context.Background()); err != nil {
+	if err := tx.Commit(ctx); err != nil {
 		_ = tx.Abort()
 		return err
 	}

@@ -414,8 +414,8 @@ func (s *Server) serveConn(nc net.Conn) {
 			"server_encoding":             "UTF8",
 			"standard_conforming_strings": "on",
 			"integer_datetimes":           "on",
-			"DateStyle":                   "ISO, MDY",
-			"TimeZone":                    "UTC",
+			"datestyle":                   "ISO, MDY",
+			"timezone":                    "UTC",
 			"bytea_output":                "hex",
 			"fsync":                       "on",
 			"synchronous_commit":          "on",
@@ -725,6 +725,7 @@ type connHandler struct {
 	// avoid per-statement closure and context.WithValue allocations on hot paths.
 	lookupSessionParamFn     func(string) (string, bool)
 	setSessionParamFn        func(name, value string, isLocal, reset bool) (string, error)
+	flushBufferedRepliesFn   func() error
 	activeCtx                context.Context
 	activeCtxDB              string
 	activeCtxImplicit        bool
@@ -790,6 +791,16 @@ func (c *connHandler) ensureSessionParamFns() {
 	if c.setSessionParamFn == nil {
 		c.setSessionParamFn = c.setSessionParam
 	}
+	if c.flushBufferedRepliesFn == nil {
+		c.flushBufferedRepliesFn = c.flushBufferedReplies
+	}
+}
+
+func (c *connHandler) flushBufferedReplies() error {
+	if c == nil || c.wc == nil || c.wc.w == nil || c.wc.w.Buffered() == 0 {
+		return nil
+	}
+	return c.wc.flush()
 }
 
 func (c *connHandler) baseDatabaseCtx() context.Context {
@@ -812,6 +823,7 @@ func (c *connHandler) baseDatabaseCtx() context.Context {
 	ctx := tdbsql.WithDatabaseName(base, dbName)
 	ctx = tdbsql.WithSessionParamLookup(ctx, c.lookupSessionParamFn)
 	ctx = tdbsql.WithSessionParamSetter(ctx, c.setSessionParamFn)
+	ctx = collections.WithBeforeLockWait(ctx, c.flushBufferedRepliesFn)
 	c.dbCtx = ctx
 	c.dbCtxName = dbName
 	c.dbBatchCtx = tdbsql.WithImplicitBatch(ctx)
@@ -1237,6 +1249,9 @@ func (c *connHandler) runLoop() {
 		}
 
 		if msgType == msgTerminate {
+			if c.wc.w.Buffered() > 0 {
+				_ = c.wc.flush()
+			}
 			return
 		}
 
@@ -1318,7 +1333,7 @@ func (c *connHandler) runLoop() {
 			if err := c.wc.writeReadyForQuery(c.txState); err != nil {
 				return
 			}
-			if err := c.wc.flush(); err != nil {
+			if err := c.flushIfPipelineDrained(); err != nil {
 				return
 			}
 		default:
@@ -1379,6 +1394,18 @@ func (c *connHandler) failSimple(err error) error {
 	return c.wc.flush()
 }
 
+const pipelineFlushThreshold = 16 << 10
+
+func (c *connHandler) flushIfPipelineDrained() error {
+	if c.wc == nil || c.wc.w == nil {
+		return nil
+	}
+	if c.wc.r == nil || c.wc.r.Buffered() == 0 || c.wc.w.Buffered() >= pipelineFlushThreshold {
+		return c.wc.flush()
+	}
+	return nil
+}
+
 func (c *connHandler) handleSimpleQuery(payload []byte) error {
 	queryBytes, _, err := readCStringBytes(payload, 0)
 	if err != nil {
@@ -1423,7 +1450,7 @@ func (c *connHandler) handleSimpleQuery(payload []byte) error {
 		if err := c.wc.writeReadyForQuery(c.txState); err != nil {
 			return err
 		}
-		return c.wc.flush()
+		return c.flushIfPipelineDrained()
 	}
 	prevBatch := c.inImplicitBatch
 	if !c.hasExplicitTx() {
@@ -1453,7 +1480,7 @@ func (c *connHandler) handleSimpleQuery(payload []byte) error {
 	if err := c.wc.writeReadyForQuery(c.txState); err != nil {
 		return err
 	}
-	return c.wc.flush()
+	return c.flushIfPipelineDrained()
 }
 
 func (c *connHandler) execSimpleStatement(ctx context.Context, stmt string) (sqlErr error, wireErr error) {
@@ -2583,11 +2610,15 @@ func (c *connHandler) commitImplicitTx() error {
 	var err error
 	if c.directImplicit {
 		c.directImplicit = false
-		err = c.directSess.Commit()
+		err = c.directSess.CommitContext(c.baseDatabaseCtx())
 	} else {
 		tx := c.implicitTx
 		c.implicitTx = nil
-		err = tx.Commit()
+		if err = c.flushBufferedReplies(); err != nil {
+			_ = tx.Rollback()
+		} else {
+			err = tx.Commit()
+		}
 	}
 	c.finishIsolation(err == nil)
 	if err != nil {
@@ -3760,6 +3791,25 @@ func (c *connHandler) queryContext(ctx context.Context) context.Context {
 }
 
 func canonicalPGSessionParamKey(key string) string {
+	if key == "" {
+		return ""
+	}
+	if key[0] > ' ' && key[len(key)-1] > ' ' {
+		canon := true
+		for i := 0; i < len(key); i++ {
+			b := key[i]
+			if (b >= 'A' && b <= 'Z') || b >= 0x80 {
+				canon = false
+				break
+			}
+		}
+		if canon {
+			if key == "treedb.max_memory_bytes" {
+				return "max_memory_bytes"
+			}
+			return key
+		}
+	}
 	lower := strings.ToLower(strings.TrimSpace(key))
 	if lower == "treedb.max_memory_bytes" {
 		return "max_memory_bytes"
@@ -3823,39 +3873,25 @@ func (c *connHandler) setSessionParam(name, value string, isLocal, reset bool) (
 
 func (c *connHandler) lookupSessionParam(param string) (string, bool) {
 	param = canonicalPGSessionParamKey(param)
-	if strings.EqualFold(param, "default_transaction_isolation") {
+	switch param {
+	case "default_transaction_isolation":
 		return isolationName(c.defaultIsolation()), true
-	}
-	if strings.EqualFold(param, "transaction_isolation") {
+	case "transaction_isolation":
 		return isolationName(c.chainOptionsActiveValue().Isolation), true
-	}
-	if strings.EqualFold(param, "transaction_read_only") {
+	case "transaction_read_only":
 		if c.hasExplicitTx() && c.txOpts != nil && c.txOpts.ReadOnly {
 			return "on", true
 		}
 		return "off", true
 	}
-	if v, ok := c.session[param]; ok {
-		return v, true
-	}
-	for k, v := range c.session {
-		if strings.EqualFold(k, param) {
-			return v, true
-		}
-	}
-	return "", false
+	v, ok := c.session[param]
+	return v, ok
 }
 
 func (c *connHandler) findSessionKey(key string) (actualKey, val string, found bool) {
-	if v, ok := c.session[key]; ok {
-		return key, v, true
-	}
-	for k, v := range c.session {
-		if strings.EqualFold(k, key) {
-			return k, v, true
-		}
-	}
-	return key, "", false
+	canon := canonicalPGSessionParamKey(key)
+	v, ok := c.session[canon]
+	return canon, v, ok
 }
 
 func (c *connHandler) recordSearchPathSetting(rawSQL, val string, isLocal bool) {
@@ -3906,7 +3942,7 @@ func (c *connHandler) setLocalSessionParam(key, val string) {
 }
 
 func (c *connHandler) recordSessionParam(key, val string, isLocal bool) {
-	actualKey, prevVal, hadPrev := c.findSessionKey(canonicalPGSessionParamKey(key))
+	actualKey, prevVal, hadPrev := c.findSessionKey(key)
 	c.localSessionUndo = append(c.localSessionUndo, localSessionUndoEntry{
 		savepointDepth: len(c.savepointNames),
 		key:            actualKey,

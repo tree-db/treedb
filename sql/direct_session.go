@@ -95,6 +95,13 @@ func (s *DirectSession) BeginTx(ctx context.Context, opts driver.TxOptions) erro
 
 // Commit commits the active transaction started via BeginTx.
 func (s *DirectSession) Commit() error {
+	return s.CommitContext(context.Background())
+}
+
+// CommitContext commits the active transaction using ctx for lock-wait
+// cancellation and pre-wait callbacks (such as pgwire reply flushing before DDL
+// barrier waits).
+func (s *DirectSession) CommitContext(ctx context.Context) error {
 	if s == nil || s.closed || s.conn == nil {
 		return driver.ErrBadConn
 	}
@@ -106,7 +113,7 @@ func (s *DirectSession) Commit() error {
 		s.hasTx = false
 		s.inlineTx = sqlTx{}
 	}()
-	return s.inlineTx.Commit()
+	return s.inlineTx.CommitContext(ctx)
 }
 
 // Rollback aborts the active transaction started via BeginTx.

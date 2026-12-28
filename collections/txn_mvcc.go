@@ -6571,6 +6571,9 @@ func (tx *Transaction) LockKey(ctx context.Context, collectionName string, id []
 				if skipLocked {
 					return false, nil
 				}
+				if err := NotifyBeforeLockWait(ctx); err != nil {
+					return false, err
+				}
 				select {
 				case <-waitCh:
 					continue
@@ -6612,6 +6615,10 @@ func (tx *Transaction) LockKey(ctx context.Context, collectionName string, id []
 		}
 
 		waitTbl = tbl
+		if err := NotifyBeforeLockWait(ctx); err != nil {
+			waitTbl.clearWait(tx)
+			return false, err
+		}
 		select {
 		case <-waitCh:
 			// Preserve FIFO queue position across wakeup so releasing/incoming
@@ -6740,6 +6747,9 @@ func (tx *Transaction) LockKeyForReadCommittedRefresh(
 				if skipLocked {
 					return false, nil, false, false, nil
 				}
+				if err := NotifyBeforeLockWait(ctx); err != nil {
+					return false, nil, false, false, err
+				}
 				select {
 				case <-waitCh:
 					continue
@@ -6847,6 +6857,10 @@ func (tx *Transaction) LockKeyForReadCommittedRefresh(
 		}
 
 		waitTbl = tbl
+		if err := NotifyBeforeLockWait(ctx); err != nil {
+			waitTbl.clearWait(tx)
+			return false, nil, false, false, err
+		}
 		select {
 		case <-waitCh:
 			// Preserve FIFO queue position across wakeup.
@@ -7119,6 +7133,12 @@ func (tx *Transaction) LockKeysForReadCommittedRefreshBatch(
 					}
 					tx.mu.Unlock()
 					locked = false
+					if err := NotifyBeforeLockWait(ctx); err != nil {
+						tx.mu.Lock()
+						rollbackLocked()
+						tx.mu.Unlock()
+						return dst[:0], anyRefreshed, err
+					}
 					select {
 					case <-conflictWaitCh:
 						continue
@@ -7273,7 +7293,13 @@ func (tx *Transaction) LockKeysForReadCommittedRefreshBatch(
 			tx.mu.Unlock()
 			locked = false
 			waitTbl = tbl
-
+			if err := NotifyBeforeLockWait(ctx); err != nil {
+				waitTbl.clearWait(tx)
+				tx.mu.Lock()
+				rollbackLocked()
+				tx.mu.Unlock()
+				return dst[:0], anyRefreshed, err
+			}
 			select {
 			case <-waitCh:
 				// Preserve FIFO queue position across wakeup.

@@ -470,6 +470,16 @@ func preparedTypedBatchBackingBytes(prepared *typedColumnAdapterPreparedBatch) i
 			owned += tail
 		}
 	}
+	var chargedFloat32s int64
+	for _, values := range prepared.Batch.Float32Vectors {
+		chargedFloat32s += int64(cap(values))
+		owned += int64(cap(values))*4 + mapEntryCharge
+	}
+	if prepared.pooledFloat32Holder != nil {
+		if tail := int64(cap(prepared.pooledFloat32Holder.buf)) - chargedFloat32s; tail > 0 {
+			owned += tail * 4
+		}
+	}
 	for _, column := range prepared.Columns {
 		owned += int64(len(column.Dictionary)+len(column.ReverseDictionary))*mapEntryCharge +
 			int64(cap(column.DictionaryValuesByCode))*int64(unsafe.Sizeof(""))

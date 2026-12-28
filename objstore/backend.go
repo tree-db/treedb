@@ -645,14 +645,13 @@ func (b *FSBackend) objectETagFromFileCtx(ctx context.Context, cleanKey string, 
 			return "", err
 		}
 	}
+	size := info.Size()
 	preID, okPre := fsFileIdentityOfFile(f, info)
 	preSize, hasPreSize := int64(0), false
 	if okPre {
 		preSize, hasPreSize = preID.fileSize()
-		if hasPreSize && preSize != info.Size() {
-			// File size changed between f.Stat() and live-handle identity query;
-			// skip cache lookup and insertion so a stale prefix is never cached.
-			okPre = false
+		if hasPreSize && preSize != size {
+			return "", fmt.Errorf("%w: size changed (%d != %d) for %q", ErrRemoteSnapshotStale, preSize, size, cleanKey)
 		}
 	}
 	b.mu.Lock()
@@ -661,14 +660,30 @@ func (b *FSBackend) objectETagFromFileCtx(ctx context.Context, cleanKey string, 
 	if ok {
 		return etag, nil
 	}
-	sr := io.NewSectionReader(f, 0, info.Size())
+	sr := io.NewSectionReader(f, 0, size)
 	etag, hashedBytes, err := hashReaderSHA256ETagCtx(ctx, sr)
 	if err != nil {
 		return "", err
 	}
-	if okPre && (!hasPreSize || hashedBytes == preSize) {
-		if postInfo, statErr := f.Stat(); statErr == nil {
-			if postID, okPost := fsFileIdentityOfFile(f, postInfo); okPost && postID == preID {
+	if testFSAfterETagHashHook != nil {
+		testFSAfterETagHashHook()
+	}
+	if hashedBytes != size || (hasPreSize && hashedBytes != preSize) {
+		return "", fmt.Errorf("%w: size changed during ETag hash for %q (hashed %d, want %d)", ErrRemoteSnapshotStale, cleanKey, hashedBytes, size)
+	}
+	postInfo, statErr := f.Stat()
+	if statErr != nil {
+		return "", fmt.Errorf("%w: stat failed after ETag hash for %q: %v", ErrRemoteSnapshotStale, cleanKey, statErr)
+	}
+	if postInfo.Size() != size {
+		return "", fmt.Errorf("%w: size changed during ETag hash for %q (%d -> %d)", ErrRemoteSnapshotStale, cleanKey, size, postInfo.Size())
+	}
+	if okPre {
+		if postID, okPost := fsFileIdentityOfFile(f, postInfo); okPost {
+			if postSize, hasPostSize := postID.fileSize(); hasPostSize && postSize != size {
+				return "", fmt.Errorf("%w: size changed during ETag hash for %q (%d -> %d)", ErrRemoteSnapshotStale, cleanKey, size, postSize)
+			}
+			if postID == preID {
 				b.mu.Lock()
 				b.putCachedETagIDLocked(cleanKey, postInfo, postID, true, etag)
 				b.mu.Unlock()
@@ -680,6 +695,8 @@ func (b *FSBackend) objectETagFromFileCtx(ctx context.Context, cleanKey string, 
 
 var (
 	testFSGetRangeHashHook    func()
+	testFSAfterETagHashHook   func()
+	testFSAfterRangeHashHook  func(pass int)
 	testDisableFSFileIdentity bool
 )
 
@@ -1347,8 +1364,18 @@ func (b *FSBackend) GetRangeVerified(ctx context.Context, key string, offset, le
 			return RangeResponse{}, rerr
 		}
 	}
+	if testFSAfterRangeHashHook != nil {
+		testFSAfterRangeHashHook(1)
+	}
 	if pos != size {
 		return RangeResponse{}, fmt.Errorf("%w: short read %d != %d for %q", ErrRemoteSnapshotStale, pos, size, key)
+	}
+	postInfo, serr := f.Stat()
+	if serr != nil {
+		return RangeResponse{}, fmt.Errorf("%w: stat failed after verification for %q: %v", ErrRemoteSnapshotStale, key, serr)
+	}
+	if postInfo.Size() != size {
+		return RangeResponse{}, fmt.Errorf("%w: size changed %d -> %d for %q", ErrRemoteSnapshotStale, size, postInfo.Size(), key)
 	}
 	var sum [sha256.Size]byte
 	h.Sum(sum[:0])
@@ -1356,15 +1383,16 @@ func (b *FSBackend) GetRangeVerified(ctx context.Context, key string, offset, le
 	identityStable := false
 	identityAvailable := false
 	if okPre && (!hasPreSize || pos == preSize) {
-		if postInfo, serr := f.Stat(); serr == nil {
-			if postID, okPost := fsFileIdentityOfFile(f, postInfo); okPost {
-				identityAvailable = true
-				if postID == preID {
-					identityStable = true
-					b.mu.Lock()
-					b.putCachedETagIDLocked(cleanKey, postInfo, postID, true, etag)
-					b.mu.Unlock()
-				}
+		if postID, okPost := fsFileIdentityOfFile(f, postInfo); okPost {
+			identityAvailable = true
+			if postSize, hasPostSize := postID.fileSize(); hasPostSize && postSize != size {
+				return RangeResponse{}, fmt.Errorf("%w: size changed %d -> %d for %q", ErrRemoteSnapshotStale, size, postSize, key)
+			}
+			if postID == preID {
+				identityStable = true
+				b.mu.Lock()
+				b.putCachedETagIDLocked(cleanKey, postInfo, postID, true, etag)
+				b.mu.Unlock()
 			}
 		}
 	}
@@ -1440,8 +1468,18 @@ func (b *FSBackend) GetRangeVerified(ctx context.Context, key string, offset, le
 					return RangeResponse{}, rerr
 				}
 			}
+			if testFSAfterRangeHashHook != nil {
+				testFSAfterRangeHashHook(2)
+			}
 			if pos2 != size {
 				return RangeResponse{}, fmt.Errorf("%w: short read %d != %d for %q", ErrRemoteSnapshotStale, pos2, size, key)
+			}
+			postInfo2, serr2 := f.Stat()
+			if serr2 != nil {
+				return RangeResponse{}, fmt.Errorf("%w: stat failed after pass-2 verification for %q: %v", ErrRemoteSnapshotStale, key, serr2)
+			}
+			if postInfo2.Size() != size {
+				return RangeResponse{}, fmt.Errorf("%w: size changed %d -> %d for %q", ErrRemoteSnapshotStale, size, postInfo2.Size(), key)
 			}
 			var sum2 [sha256.Size]byte
 			h2.Sum(sum2[:0])

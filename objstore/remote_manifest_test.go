@@ -1745,3 +1745,155 @@ func TestStageIncrementalSnapshot_ReplacedPathnameAfterHashUsesOriginalFD(t *tes
 		t.Fatalf("uploaded = (len=%d, err=%v), want exact orig bytes", len(uploaded), err)
 	}
 }
+
+func TestReadAllWithSizeHint(t *testing.T) {
+	// PRRT_kwDOWSOVKs7Jyt-i: exact size hint must allocate once with zero
+	// doubling copy, while still handling shorter, longer, and zero hints.
+	exact := bytes.Repeat([]byte("E"), 4096)
+	got, err := readAllWithSizeHint(bytes.NewReader(exact), int64(len(exact)))
+	if err != nil || !bytes.Equal(got, exact) {
+		t.Fatalf("exact: len=%d err=%v", len(got), err)
+	}
+	if cap(got) != len(exact) {
+		t.Fatalf("exact: cap(got)=%d, want %d (no doubling)", cap(got), len(exact))
+	}
+
+	shorter := []byte("short")
+	got, err = readAllWithSizeHint(bytes.NewReader(shorter), 1024)
+	if err != nil || !bytes.Equal(got, shorter) {
+		t.Fatalf("shorter: got=%q err=%v", got, err)
+	}
+
+	longer := bytes.Repeat([]byte("L"), 2048)
+	got, err = readAllWithSizeHint(bytes.NewReader(longer), 100)
+	if err != nil || !bytes.Equal(got, longer) {
+		t.Fatalf("longer: len=%d err=%v", len(got), err)
+	}
+
+	zero := []byte("zero-hint")
+	got, err = readAllWithSizeHint(bytes.NewReader(zero), 0)
+	if err != nil || !bytes.Equal(got, zero) {
+		t.Fatalf("zero: got=%q err=%v", got, err)
+	}
+}
+
+func TestFSBackend_ObjectETagFromFileCtx_RejectsSizeChanges(t *testing.T) {
+	root := t.TempDir()
+	b, err := NewFSBackend(root)
+	if err != nil {
+		t.Fatalf("NewFSBackend: %v", err)
+	}
+	path := filepath.Join(root, "obj.bin")
+	orig := bytes.Repeat([]byte("A"), 1024)
+	if err := os.WriteFile(path, orig, 0o644); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+
+	// Truncation after initial Stat must fail with ErrRemoteSnapshotStale.
+	f, err := os.Open(path)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	info, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		t.Fatalf("Stat: %v", err)
+	}
+	if err := os.Truncate(path, 512); err != nil {
+		_ = f.Close()
+		t.Fatalf("Truncate: %v", err)
+	}
+	if _, err := b.objectETagFromFileCtx(context.Background(), "obj.bin", f, info); !errors.Is(err, ErrRemoteSnapshotStale) {
+		_ = f.Close()
+		t.Fatalf("truncated objectETagFromFileCtx err=%v, want ErrRemoteSnapshotStale", err)
+	}
+	_ = f.Close()
+
+	// Growth right after hashing (before post-hash Stat) must fail too.
+	if err := os.WriteFile(path, orig, 0o644); err != nil {
+		t.Fatalf("WriteFile(grow): %v", err)
+	}
+	prevHook := testFSAfterETagHashHook
+	testFSAfterETagHashHook = func() {
+		fGrow, err := os.OpenFile(path, os.O_WRONLY|os.O_APPEND, 0)
+		if err == nil {
+			_, _ = fGrow.Write([]byte("extra"))
+			_ = fGrow.Close()
+		}
+	}
+	t.Cleanup(func() { testFSAfterETagHashHook = prevHook })
+	if _, err := b.Stat(context.Background(), "obj.bin"); !errors.Is(err, ErrRemoteSnapshotStale) {
+		t.Fatalf("growth Stat err=%v, want ErrRemoteSnapshotStale", err)
+	}
+}
+
+func TestFSBackend_GetRangeVerified_RejectsGrowth(t *testing.T) {
+	// PRRT_kwDOWSOVKs7Jyt-q: growth after initial Stat must be rejected with
+	// ErrRemoteSnapshotStale both with identity enabled and with identity
+	// disabled (pass 1 and pass 2).
+	for _, disableID := range []bool{false, true} {
+		name := "identity_enabled"
+		if disableID {
+			name = "identity_disabled"
+		}
+		t.Run(name, func(t *testing.T) {
+			root := t.TempDir()
+			path := filepath.Join(root, "grow.bin")
+			data := bytes.Repeat([]byte("G"), 4096)
+			if err := os.WriteFile(path, data, 0o644); err != nil {
+				t.Fatalf("WriteFile: %v", err)
+			}
+			b, err := NewFSBackend(root)
+			if err != nil {
+				t.Fatalf("NewFSBackend: %v", err)
+			}
+			prevDisable := testDisableFSFileIdentity
+			testDisableFSFileIdentity = disableID
+			t.Cleanup(func() { testDisableFSFileIdentity = prevDisable })
+			prevHook := testFSAfterRangeHashHook
+			testFSAfterRangeHashHook = func(pass int) {
+				if pass == 1 {
+					if fGrow, err := os.OpenFile(path, os.O_WRONLY|os.O_APPEND, 0); err == nil {
+						_, _ = fGrow.Write([]byte("TAIL"))
+						_ = fGrow.Close()
+					}
+				}
+			}
+			t.Cleanup(func() { testFSAfterRangeHashHook = prevHook })
+			wantETag := formatSHA256ETag(sha256.Sum256(data))
+			if _, err := b.GetRangeVerified(context.Background(), "grow.bin", 0, int64(len(data)), int64(len(data)), wantETag); !errors.Is(err, ErrRemoteSnapshotStale) {
+				t.Fatalf("GetRangeVerified(growth) err=%v, want ErrRemoteSnapshotStale", err)
+			}
+		})
+	}
+	t.Run("identity_disabled_pass2", func(t *testing.T) {
+		root := t.TempDir()
+		path := filepath.Join(root, "grow2.bin")
+		data := bytes.Repeat([]byte("H"), (1<<20)+4096)
+		if err := os.WriteFile(path, data, 0o644); err != nil {
+			t.Fatalf("WriteFile: %v", err)
+		}
+		b, err := NewFSBackend(root)
+		if err != nil {
+			t.Fatalf("NewFSBackend: %v", err)
+		}
+		t.Setenv("TMPDIR", filepath.Join(t.TempDir(), "does-not-exist"))
+		prevDisable := testDisableFSFileIdentity
+		testDisableFSFileIdentity = true
+		t.Cleanup(func() { testDisableFSFileIdentity = prevDisable })
+		prevHook := testFSAfterRangeHashHook
+		testFSAfterRangeHashHook = func(pass int) {
+			if pass == 2 {
+				if fGrow, err := os.OpenFile(path, os.O_WRONLY|os.O_APPEND, 0); err == nil {
+					_, _ = fGrow.Write([]byte("TAIL"))
+					_ = fGrow.Close()
+				}
+			}
+		}
+		t.Cleanup(func() { testFSAfterRangeHashHook = prevHook })
+		wantETag := formatSHA256ETag(sha256.Sum256(data))
+		if _, err := b.GetRangeVerified(context.Background(), "grow2.bin", 0, int64(len(data)), int64(len(data)), wantETag); !errors.Is(err, ErrRemoteSnapshotStale) {
+			t.Fatalf("GetRangeVerified(pass2 growth) err=%v, want ErrRemoteSnapshotStale", err)
+		}
+	})
+}

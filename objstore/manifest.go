@@ -107,14 +107,34 @@ func publishConcurrency(opts PublishOptions, authBackend Backend) int {
 }
 
 func readAllWithSizeHint(r io.Reader, sizeHint int64) ([]byte, error) {
-	if sizeHint <= 0 || sizeHint >= int64(math.MaxInt)-1 {
+	if sizeHint <= 0 || sizeHint > int64(math.MaxInt) {
 		return io.ReadAll(r)
 	}
-	buf := bytes.NewBuffer(make([]byte, 0, int(sizeHint)+1))
-	if _, err := buf.ReadFrom(r); err != nil {
-		return nil, err
+	buf := make([]byte, int(sizeHint))
+	n := 0
+	for n < len(buf) {
+		rn, err := r.Read(buf[n:])
+		n += rn
+		if err != nil {
+			if err == io.EOF {
+				return buf[:n], nil
+			}
+			return nil, err
+		}
 	}
-	return buf.Bytes(), nil
+	var probe [512]byte
+	for {
+		pn, err := r.Read(probe[:])
+		if pn > 0 {
+			buf = append(buf, probe[:pn]...)
+		}
+		if err != nil {
+			if err == io.EOF {
+				return buf, nil
+			}
+			return nil, err
+		}
+	}
 }
 
 func readFileWithCtx(ctx context.Context, absPath string) ([]byte, error) {

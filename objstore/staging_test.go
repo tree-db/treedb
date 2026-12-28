@@ -11,6 +11,7 @@ import (
 	"time"
 
 	treedb "treedb.dev"
+	"treedb.dev/engine/db"
 )
 
 func openStagingTestDB(t *testing.T, dir string) *treedb.DB {
@@ -379,6 +380,33 @@ func TestStageSnapshot_ClosedDBFastPath(t *testing.T) {
 	defer cleanup()
 	if _, err := os.Stat(filepath.Join(staged, "index.db")); err != nil {
 		t.Fatalf("expected index.db in staged closed snapshot: %v", err)
+	}
+}
+
+func TestStageSnapshot_LiveLockedDBRequiresCheckpoint(t *testing.T) {
+	ctx := context.Background()
+	dbDir := filepath.Join(t.TempDir(), "live-no-checkpoint")
+	d := openStagingTestDB(t, dbDir)
+	defer func() { _ = d.Close() }()
+
+	stagingRoot := filepath.Join(t.TempDir(), "stage")
+	if err := os.MkdirAll(stagingRoot, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if dir, cleanup, err := StageSnapshotDir(ctx, dbDir, StageDirOptions{StagingRoot: stagingRoot}); err == nil {
+		cleanup()
+		t.Fatalf("expected error for live locked DB without Checkpoint, got dir=%q", dir)
+	} else if !errors.Is(err, db.ErrLocked) {
+		t.Fatalf("expected wrapped db.ErrLocked, got %v", err)
+	}
+	after, err := os.ReadDir(stagingRoot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, entry := range after {
+		if strings.HasPrefix(entry.Name(), snapshotStageDirPrefix) {
+			t.Fatalf("stagingRoot leaked temp dir %q when live DB lacked Checkpoint", entry.Name())
+		}
 	}
 }
 

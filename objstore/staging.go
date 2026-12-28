@@ -38,7 +38,9 @@ type StageDirOptions struct {
 	// unbounded.
 	MaxBytes int64
 	// Checkpoint is an optional pre-stage callback run before resolving and
-	// staging dbDir.
+	// staging dbDir. Required when dbDir is held exclusively by a live RW store
+	// (so acknowledged writes are flushed out of wal/ before staging); closed or
+	// read-only stores verified via db.PrepareSnapshot may leave it nil.
 	Checkpoint func(context.Context) error
 }
 
@@ -318,6 +320,10 @@ func StageSnapshotDir(ctx context.Context, dbDir string, opts StageDirOptions) (
 	if !errors.Is(prepErr, db.ErrLocked) {
 		cleanup()
 		return "", nil, prepErr
+	}
+	if opts.Checkpoint == nil {
+		cleanup()
+		return "", nil, fmt.Errorf("objstore: live locked database %q requires StageDirOptions.Checkpoint: %w", resolvedDir, db.ErrLocked)
 	}
 
 	// Live RW stores hold LOCK_EX via flock, so retry metadata-verified staging

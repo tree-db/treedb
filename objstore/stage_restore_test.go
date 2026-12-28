@@ -3,11 +3,16 @@ package objstore_test
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -658,5 +663,382 @@ func TestStageSnapshotFailoverNonConditionalPrimaryAndAuthoritativeConflictCheck
 		SnapshotID: "snap-auth-1",
 	}); !errors.Is(err, objstore.ErrPreconditionFailed) {
 		t.Fatalf("StageSnapshot(failover primary mismatch) err=%v, want ErrPreconditionFailed", err)
+	}
+}
+
+type stageCondStreamSpyBackend struct {
+	inner             *objstore.MemoryBackend
+	putIfAbsentCalls  atomic.Int64
+	putReaderIfAbsent atomic.Int64
+	inFlight          atomic.Int64
+	maxInFlight       atomic.Int64
+	delay             time.Duration
+	discardPayload    bool
+	hook              func(ctx context.Context, key string, r io.Reader, size int64) (string, bool, error)
+}
+
+func (b *stageCondStreamSpyBackend) Put(ctx context.Context, key string, data []byte, contentType string) error {
+	return b.inner.Put(ctx, key, data, contentType)
+}
+
+func (b *stageCondStreamSpyBackend) Get(ctx context.Context, key string) ([]byte, error) {
+	return b.inner.Get(ctx, key)
+}
+
+func (b *stageCondStreamSpyBackend) GetRange(ctx context.Context, key string, offset, length int64) ([]byte, error) {
+	return b.inner.GetRange(ctx, key, offset, length)
+}
+
+func (b *stageCondStreamSpyBackend) Stat(ctx context.Context, key string) (objstore.ObjectMeta, error) {
+	return b.inner.Stat(ctx, key)
+}
+
+func (b *stageCondStreamSpyBackend) GetWithETag(ctx context.Context, key string) ([]byte, string, error) {
+	return b.inner.GetWithETag(ctx, key)
+}
+
+func (b *stageCondStreamSpyBackend) PutIfAbsent(ctx context.Context, key string, data []byte, contentType string) (string, error) {
+	b.putIfAbsentCalls.Add(1)
+	return b.inner.PutIfAbsent(ctx, key, data, contentType)
+}
+
+func (b *stageCondStreamSpyBackend) PutIfMatch(ctx context.Context, key string, data []byte, contentType, expectedETag string) (string, error) {
+	return b.inner.PutIfMatch(ctx, key, data, contentType, expectedETag)
+}
+
+func (b *stageCondStreamSpyBackend) PutReaderIfAbsent(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	b.putReaderIfAbsent.Add(1)
+	cur := b.inFlight.Add(1)
+	for {
+		prev := b.maxInFlight.Load()
+		if cur <= prev || b.maxInFlight.CompareAndSwap(prev, cur) {
+			break
+		}
+	}
+	defer b.inFlight.Add(-1)
+
+	if b.hook != nil {
+		if etag, handled, err := b.hook(ctx, key, r, size); handled {
+			return etag, err
+		}
+	}
+	if b.delay > 0 {
+		select {
+		case <-time.After(b.delay):
+		case <-ctx.Done():
+			return "", ctx.Err()
+		}
+	}
+	if b.discardPayload {
+		h := sha256.New()
+		if size > 0 && r != nil {
+			if _, err := io.CopyN(h, r, size); err != nil {
+				return "", err
+			}
+		}
+		return `"` + hex.EncodeToString(h.Sum(nil)) + `"`, nil
+	}
+	data := make([]byte, size)
+	if size > 0 && r != nil {
+		if _, err := io.ReadFull(r, data); err != nil {
+			return "", err
+		}
+	}
+	return b.inner.PutIfAbsent(ctx, key, data, contentType)
+}
+
+type stageNonCondStreamSpyBackend struct {
+	inner          *objstore.MemoryBackend
+	putCalls       atomic.Int64
+	putReaderCalls atomic.Int64
+}
+
+func (b *stageNonCondStreamSpyBackend) Put(ctx context.Context, key string, data []byte, contentType string) error {
+	b.putCalls.Add(1)
+	return b.inner.Put(ctx, key, data, contentType)
+}
+
+func (b *stageNonCondStreamSpyBackend) Get(ctx context.Context, key string) ([]byte, error) {
+	return b.inner.Get(ctx, key)
+}
+
+func (b *stageNonCondStreamSpyBackend) GetRange(ctx context.Context, key string, offset, length int64) ([]byte, error) {
+	return b.inner.GetRange(ctx, key, offset, length)
+}
+
+func (b *stageNonCondStreamSpyBackend) Stat(ctx context.Context, key string) (objstore.ObjectMeta, error) {
+	return b.inner.Stat(ctx, key)
+}
+
+func (b *stageNonCondStreamSpyBackend) PutReader(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	b.putReaderCalls.Add(1)
+	return b.inner.PutReader(ctx, key, r, size, contentType)
+}
+
+func createStageTestLayout(t *testing.T, segCount, assetCount, fileSize int) (string, []string, []string) {
+	t.Helper()
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "index.db"), []byte("idx"), 0o644); err != nil {
+		t.Fatalf("write index.db: %v", err)
+	}
+	if err := os.MkdirAll(filepath.Join(dir, "value_vlog"), 0o755); err != nil {
+		t.Fatalf("mkdir value_vlog: %v", err)
+	}
+	if err := os.MkdirAll(filepath.Join(dir, "column_assets", "tbl"), 0o755); err != nil {
+		t.Fatalf("mkdir column_assets: %v", err)
+	}
+	wantSegs := make([]string, 0, segCount)
+	for i := 0; i < segCount; i++ {
+		rel := fmt.Sprintf("value_vlog/value-l0-%06d.log", i+1)
+		data := bytes.Repeat([]byte{byte('A' + i)}, fileSize)
+		if err := os.WriteFile(filepath.Join(dir, filepath.FromSlash(rel)), data, 0o644); err != nil {
+			t.Fatalf("write %s: %v", rel, err)
+		}
+		wantSegs = append(wantSegs, rel)
+	}
+	wantAssets := make([]string, 0, assetCount)
+	for i := 0; i < assetCount; i++ {
+		rel := fmt.Sprintf("column_assets/tbl/%06d.tca", i+1)
+		data := bytes.Repeat([]byte{byte('a' + i)}, fileSize)
+		if err := os.WriteFile(filepath.Join(dir, filepath.FromSlash(rel)), data, 0o644); err != nil {
+			t.Fatalf("write %s: %v", rel, err)
+		}
+		wantAssets = append(wantAssets, rel)
+	}
+	return dir, wantSegs, wantAssets
+}
+
+func TestStageIncrementalSnapshot_StreamingParallelAndCancellation(t *testing.T) {
+	ctx := context.Background()
+	srcDir, wantSegs, wantAssets := createStageTestLayout(t, 4, 2, 16<<10)
+
+	// 1. Concurrency: 4 uses PutReaderIfAbsent (never PutIfAbsent for segments/assets),
+	//    runs in parallel (maxInFlight > 1), and preserves deterministic sorted order.
+	spy := &stageCondStreamSpyBackend{
+		inner: objstore.NewMemoryBackend(),
+		delay: 40 * time.Millisecond,
+	}
+	m, err := objstore.StageIncrementalSnapshot(ctx, nil, srcDir, spy, "tenant/stream-par", nil, objstore.PublishOptions{
+		SnapshotID:  "snap-par-1",
+		Concurrency: 4,
+	})
+	if err != nil {
+		t.Fatalf("StageIncrementalSnapshot parallel: %v", err)
+	}
+	if got := spy.putReaderIfAbsent.Load(); got != int64(len(wantSegs)+len(wantAssets)) {
+		t.Fatalf("PutReaderIfAbsent calls=%d, want %d", got, len(wantSegs)+len(wantAssets))
+	}
+	// Only meta.tar.zst should use PutIfAbsent.
+	if got := spy.putIfAbsentCalls.Load(); got != 1 {
+		t.Fatalf("PutIfAbsent calls=%d, want 1 (meta.tar.zst only)", got)
+	}
+	if got := spy.maxInFlight.Load(); got < 2 {
+		t.Fatalf("expected parallel uploads (maxInFlight >= 2), got %d", got)
+	}
+	for i, seg := range m.RemoteSegments {
+		if seg.Path != wantSegs[i] {
+			t.Fatalf("RemoteSegments[%d].Path=%q, want %q", i, seg.Path, wantSegs[i])
+		}
+	}
+	for i, asset := range m.RemoteColumnAssets {
+		if asset.Path != wantAssets[i] {
+			t.Fatalf("RemoteColumnAssets[%d].Path=%q, want %q", i, asset.Path, wantAssets[i])
+		}
+	}
+
+	// 2. Concurrency: 1 runs strictly sequentially.
+	spySeq := &stageCondStreamSpyBackend{
+		inner: objstore.NewMemoryBackend(),
+		delay: 10 * time.Millisecond,
+	}
+	if _, err := objstore.StageIncrementalSnapshot(ctx, nil, srcDir, spySeq, "tenant/stream-seq", nil, objstore.PublishOptions{
+		SnapshotID:  "snap-seq-1",
+		Concurrency: 1,
+	}); err != nil {
+		t.Fatalf("StageIncrementalSnapshot sequential: %v", err)
+	}
+	if got := spySeq.maxInFlight.Load(); got != 1 {
+		t.Fatalf("expected sequential uploads (maxInFlight == 1), got %d", got)
+	}
+
+	// 3. Conflict with mismatched remote bytes MUST fail with ErrPreconditionFailed.
+	conflictInner := objstore.NewMemoryBackend()
+	conflictSpy := &stageCondStreamSpyBackend{
+		inner: conflictInner,
+		hook: func(ctx context.Context, key string, r io.Reader, size int64) (string, bool, error) {
+			if strings.Contains(key, "value-l0-000001.log") {
+				_ = conflictInner.Put(ctx, key, []byte("corrupted-remote-bytes"), "application/octet-stream")
+				return "", true, objstore.ErrPreconditionFailed
+			}
+			return "", false, nil
+		},
+	}
+	if _, err := objstore.StageIncrementalSnapshot(ctx, nil, srcDir, conflictSpy, "tenant/stream-conflict", nil, objstore.PublishOptions{
+		SnapshotID:  "snap-conflict-1",
+		Concurrency: 4,
+	}); !errors.Is(err, objstore.ErrPreconditionFailed) {
+		t.Fatalf("conflict mismatch err=%v, want ErrPreconditionFailed", err)
+	}
+
+	// 4. Conflict with identical remote bytes succeeds idempotently.
+	idemInner := objstore.NewMemoryBackend()
+	idemSpy := &stageCondStreamSpyBackend{
+		inner: idemInner,
+		hook: func(ctx context.Context, key string, r io.Reader, size int64) (string, bool, error) {
+			if strings.Contains(key, "value-l0-000001.log") {
+				raw, err := io.ReadAll(r)
+				if err != nil {
+					return "", true, err
+				}
+				_ = idemInner.Put(ctx, key, raw, "application/octet-stream")
+				return "", true, objstore.ErrPreconditionFailed
+			}
+			return "", false, nil
+		},
+	}
+	if _, err := objstore.StageIncrementalSnapshot(ctx, nil, srcDir, idemSpy, "tenant/stream-idem", nil, objstore.PublishOptions{
+		SnapshotID:  "snap-idem-1",
+		Concurrency: 4,
+	}); err != nil {
+		t.Fatalf("idempotent conflict err=%v, want nil", err)
+	}
+
+	// 5. Error cancels sibling workers and waits for all workers before returning.
+	var (
+		workersExited atomic.Int64
+		siblingSawCtx atomic.Bool
+		boomErr       = errors.New("boom upload failure")
+	)
+	cancelSpy := &stageCondStreamSpyBackend{
+		inner: objstore.NewMemoryBackend(),
+		hook: func(workCtx context.Context, key string, r io.Reader, size int64) (string, bool, error) {
+			defer workersExited.Add(1)
+			if strings.Contains(key, "value-l0-000001.log") {
+				time.Sleep(15 * time.Millisecond)
+				return "", true, boomErr
+			}
+			select {
+			case <-workCtx.Done():
+				siblingSawCtx.Store(true)
+				return "", true, workCtx.Err()
+			case <-time.After(5 * time.Second):
+				return "", true, errors.New("sibling context was not canceled")
+			}
+		},
+	}
+	_, err = objstore.StageIncrementalSnapshot(ctx, nil, srcDir, cancelSpy, "tenant/stream-cancel", nil, objstore.PublishOptions{
+		SnapshotID:  "snap-cancel-1",
+		Concurrency: 4,
+	})
+	if !errors.Is(err, boomErr) {
+		t.Fatalf("cancel err=%v, want %v", err, boomErr)
+	}
+	if !siblingSawCtx.Load() {
+		t.Fatal("expected sibling worker context to be canceled on first error")
+	}
+	if gotEntered, gotExited := cancelSpy.putReaderIfAbsent.Load(), workersExited.Load(); gotExited != gotEntered {
+		t.Fatalf("returned before all workers exited: entered=%d exited=%d", gotEntered, gotExited)
+	}
+
+	// 6. Non-conditional backend implementing StreamingPutBackend uses PutReader.
+	nonCondSpy := &stageNonCondStreamSpyBackend{inner: objstore.NewMemoryBackend()}
+	if _, err := objstore.StageIncrementalSnapshot(ctx, nil, srcDir, nonCondSpy, "tenant/noncond-stream", nil, objstore.PublishOptions{
+		SnapshotID:  "snap-noncond-stream-1",
+		Concurrency: 4,
+	}); err != nil {
+		t.Fatalf("StageIncrementalSnapshot non-cond streaming: %v", err)
+	}
+	if got := nonCondSpy.putReaderCalls.Load(); got != int64(len(wantSegs)+len(wantAssets)) {
+		t.Fatalf("PutReader calls=%d, want %d", got, len(wantSegs)+len(wantAssets))
+	}
+	if got := nonCondSpy.putCalls.Load(); got != 1 {
+		t.Fatalf("Put calls=%d, want 1 (meta.tar.zst only)", got)
+	}
+}
+
+type stageCondOnlySpyBackend struct {
+	inner            *objstore.MemoryBackend
+	putIfAbsentCalls atomic.Int64
+	discardPayload   bool
+}
+
+func (b *stageCondOnlySpyBackend) Put(ctx context.Context, key string, data []byte, contentType string) error {
+	return b.inner.Put(ctx, key, data, contentType)
+}
+
+func (b *stageCondOnlySpyBackend) Get(ctx context.Context, key string) ([]byte, error) {
+	return b.inner.Get(ctx, key)
+}
+
+func (b *stageCondOnlySpyBackend) GetRange(ctx context.Context, key string, offset, length int64) ([]byte, error) {
+	return b.inner.GetRange(ctx, key, offset, length)
+}
+
+func (b *stageCondOnlySpyBackend) Stat(ctx context.Context, key string) (objstore.ObjectMeta, error) {
+	return b.inner.Stat(ctx, key)
+}
+
+func (b *stageCondOnlySpyBackend) PutIfAbsent(ctx context.Context, key string, data []byte, contentType string) (string, error) {
+	b.putIfAbsentCalls.Add(1)
+	if b.discardPayload {
+		sum := sha256.Sum256(data)
+		return `"` + hex.EncodeToString(sum[:]) + `"`, nil
+	}
+	return b.inner.PutIfAbsent(ctx, key, data, contentType)
+}
+
+func (b *stageCondOnlySpyBackend) PutIfMatch(ctx context.Context, key string, data []byte, contentType, expectedETag string) (string, error) {
+	return b.inner.PutIfMatch(ctx, key, data, contentType, expectedETag)
+}
+
+func TestStageIncrementalSnapshot_StreamingHeapAlloc(t *testing.T) {
+	const (
+		segCount = 4
+		segSize  = 4 << 20 // 4 MiB each -> 16 MiB total
+	)
+	srcDir, _, _ := createStageTestLayout(t, segCount, 0, segSize)
+
+	// Baseline: ConditionalBackend without ConditionalStreamingPutBackend uses os.ReadFile.
+	nonStream := &stageCondOnlySpyBackend{
+		inner:          objstore.NewMemoryBackend(),
+		discardPayload: true,
+	}
+	runtime.GC()
+	var nsBefore, nsAfter runtime.MemStats
+	runtime.ReadMemStats(&nsBefore)
+	if _, err := objstore.StageIncrementalSnapshot(context.Background(), nil, srcDir, nonStream, "tenant/alloc-base", nil, objstore.PublishOptions{
+		SnapshotID:  "snap-alloc-base",
+		Concurrency: 4,
+	}); err != nil {
+		t.Fatalf("StageIncrementalSnapshot non-streaming baseline: %v", err)
+	}
+	runtime.ReadMemStats(&nsAfter)
+	baseAlloc := nsAfter.TotalAlloc - nsBefore.TotalAlloc
+
+	// Streaming: ConditionalStreamingPutBackend streams via PutReaderIfAbsent.
+	stream := &stageCondStreamSpyBackend{
+		inner:          objstore.NewMemoryBackend(),
+		discardPayload: true,
+	}
+	runtime.GC()
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	if _, err := objstore.StageIncrementalSnapshot(context.Background(), nil, srcDir, stream, "tenant/alloc-stream", nil, objstore.PublishOptions{
+		SnapshotID:  "snap-alloc-stream",
+		Concurrency: 4,
+	}); err != nil {
+		t.Fatalf("StageIncrementalSnapshot streaming alloc check: %v", err)
+	}
+	runtime.ReadMemStats(&after)
+	streamAlloc := after.TotalAlloc - before.TotalAlloc
+
+	t.Logf("StageIncrementalSnapshot 4x4MiB (16 MiB total): non-streaming TotalAlloc=%d bytes (%.2f MiB), streaming TotalAlloc=%d bytes (%.2f KiB)",
+		baseAlloc, float64(baseAlloc)/(1<<20), streamAlloc, float64(streamAlloc)/1024)
+	if baseAlloc < segCount*segSize {
+		t.Fatalf("expected non-streaming baseline TotalAlloc >= %d bytes, got %d bytes", segCount*segSize, baseAlloc)
+	}
+	// Must allocate well under a single 4 MiB segment (no full-file []byte buffer per segment).
+	if streamAlloc >= segSize {
+		t.Fatalf("expected streaming TotalAlloc delta < %d bytes (1 segment), got %d bytes", segSize, streamAlloc)
 	}
 }

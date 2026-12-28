@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"io"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -344,5 +345,84 @@ func TestFailoverBackend_CachedRangeReaderAtDistinctETags(t *testing.T) {
 	}
 	if st := fb.Stats(); st.CircuitOpen {
 		t.Fatalf("expected circuit closed after primary recovery: %+v", st)
+	}
+}
+
+type condStreamSpyBackend struct {
+	*faultBackend
+	calls        atomic.Int64
+	returnErr    error
+	returnETag   string
+	lastReceived []byte
+}
+
+func (s *condStreamSpyBackend) PutReaderIfAbsent(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	s.calls.Add(1)
+	if s.returnErr != nil {
+		return "", s.returnErr
+	}
+	var data []byte
+	if size > 0 && r != nil {
+		data = make([]byte, size)
+		if _, err := io.ReadFull(r, data); err != nil {
+			return "", err
+		}
+	}
+	s.mu.Lock()
+	s.lastReceived = data
+	s.objects[key] = data
+	s.etags[key] = s.returnETag
+	s.mu.Unlock()
+	return s.returnETag, nil
+}
+
+func TestFailoverBackend_PutReaderIfAbsent(t *testing.T) {
+	ctx := context.Background()
+	primary := &condStreamSpyBackend{
+		faultBackend: newFaultBackend(),
+		returnETag:   `"primary-stream-etag"`,
+	}
+	fallback := &condStreamSpyBackend{
+		faultBackend: newFaultBackend(),
+		returnETag:   `"fallback-stream-etag"`,
+	}
+	fb, err := NewFailoverBackend(primary, fallback, FailoverOptions{})
+	if err != nil {
+		t.Fatalf("NewFailoverBackend: %v", err)
+	}
+	var _ ConditionalStreamingPutBackend = fb
+
+	payload := []byte("failover-cond-stream")
+	etag, err := fb.PutReaderIfAbsent(ctx, "k1", bytes.NewReader(payload), int64(len(payload)), "application/octet-stream")
+	if err != nil || etag != `"primary-stream-etag"` {
+		t.Fatalf("PutReaderIfAbsent: etag=%q err=%v", etag, err)
+	}
+	if primary.calls.Load() != 1 || fallback.calls.Load() != 0 {
+		t.Fatalf("unexpected calls primary=%d fallback=%d", primary.calls.Load(), fallback.calls.Load())
+	}
+
+	// Errors (including ErrPreconditionFailed) must never fail over to fallback or trip circuit.
+	primary.returnErr = ErrPreconditionFailed
+	if _, err := fb.PutReaderIfAbsent(ctx, "k2", bytes.NewReader(payload), int64(len(payload)), "application/octet-stream"); !errors.Is(err, ErrPreconditionFailed) {
+		t.Fatalf("expected ErrPreconditionFailed, got %v", err)
+	}
+	if fallback.calls.Load() != 0 {
+		t.Fatalf("fallback must never be called on PutReaderIfAbsent error, got %d", fallback.calls.Load())
+	}
+	if st := fb.Stats(); st.CircuitOpen || st.CircuitTrips != 0 {
+		t.Fatalf("PutReaderIfAbsent ErrPreconditionFailed must not trip circuit: %+v", st)
+	}
+
+	// Primary lacking ConditionalStreamingPutBackend returns ErrUnsupported even if fallback supports it.
+	unsupportedPrimary := newFaultBackend()
+	fbUnsupported, err := NewFailoverBackend(unsupportedPrimary, fallback, FailoverOptions{})
+	if err != nil {
+		t.Fatalf("NewFailoverBackend unsupported: %v", err)
+	}
+	if _, err := fbUnsupported.PutReaderIfAbsent(ctx, "k3", bytes.NewReader(payload), int64(len(payload)), "application/octet-stream"); !errors.Is(err, errors.ErrUnsupported) {
+		t.Fatalf("unsupported primary err=%v, want errors.ErrUnsupported", err)
+	}
+	if fallback.calls.Load() != 0 {
+		t.Fatalf("fallback must not be called when primary lacks ConditionalStreamingPutBackend, got %d", fallback.calls.Load())
 	}
 }

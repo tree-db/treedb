@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"hash/maphash"
 	"math"
 	"math/bits"
 	"slices"
@@ -229,9 +230,25 @@ const (
 	txnKeyVerShardKeySlabMaxKeySize     = 256
 )
 
+var (
+	txnShardHashSeed    = maphash.MakeSeed()
+	txnShardDocHashSeed = maphash.MakeSeed()
+)
+
+const txnMaxFreeColMaps = 4
+
+type txnKeyVerColEntry struct {
+	name string
+	m    map[string]uint32
+}
+
 type txnKeyVerShard struct {
 	mu                    sync.Mutex
-	keyVer                map[txnKeyID]uint32
+	keyVerByCol           map[string]txnKeyVerColEntry
+	freeColMaps           []map[string]uint32
+	hotCol                string
+	hotMap                map[string]uint32
+	entryCount            int
 	keyVers               []uint64
 	freeKeyVerSlots       []uint32
 	keySlab               []byte
@@ -249,11 +266,58 @@ type txnKeyVerShard struct {
 	_                     [64]byte // cache-line padding to prevent false sharing across shards
 }
 
+func (s *txnKeyVerShard) keyVerMapLocked(colName string) map[string]uint32 {
+	if s.hotMap != nil && s.hotCol == colName {
+		return s.hotMap
+	}
+	if s.keyVerByCol == nil {
+		return nil
+	}
+	return s.keyVerByCol[colName].m
+}
+
+func (s *txnKeyVerShard) recycleColMapLocked(m map[string]uint32) {
+	if m == nil || s.peakEntries > txnKeyVerShardMaxEntries || len(s.freeColMaps) >= txnMaxFreeColMaps {
+		return
+	}
+	clear(m)
+	s.freeColMaps = append(s.freeColMaps, m)
+}
+
+func (s *txnKeyVerShard) ensureKeyVerMapLocked(colName string) map[string]uint32 {
+	if s.hotMap != nil && s.hotCol == colName {
+		return s.hotMap
+	}
+	if s.keyVerByCol == nil {
+		s.keyVerByCol = make(map[string]txnKeyVerColEntry)
+	}
+	entry, ok := s.keyVerByCol[colName]
+	if !ok {
+		ownedCol := strings.Clone(colName)
+		var m map[string]uint32
+		if n := len(s.freeColMaps); n > 0 {
+			m = s.freeColMaps[n-1]
+			s.freeColMaps[n-1] = nil
+			s.freeColMaps = s.freeColMaps[:n-1]
+		} else {
+			m = make(map[string]uint32)
+		}
+		s.keyVerByCol[ownedCol] = txnKeyVerColEntry{name: ownedCol, m: m}
+		s.hotCol = ownedCol
+		s.hotMap = m
+		return m
+	}
+	s.hotCol = entry.name
+	s.hotMap = entry.m
+	return entry.m
+}
+
 func (s *txnKeyVerShard) getKeyVerLocked(k txnKeyID) (uint64, bool) {
-	if s.keyVer == nil {
+	m := s.keyVerMapLocked(k.collection)
+	if m == nil {
 		return 0, false
 	}
-	slot, ok := s.keyVer[k]
+	slot, ok := m[k.docID]
 	if !ok {
 		return 0, false
 	}
@@ -261,10 +325,8 @@ func (s *txnKeyVerShard) getKeyVerLocked(k txnKeyID) (uint64, bool) {
 }
 
 func (s *txnKeyVerShard) setKeyVerLocked(k txnKeyID, ver uint64) {
-	if s.keyVer == nil {
-		s.keyVer = make(map[txnKeyID]uint32, 16)
-	}
-	if slot, ok := s.keyVer[k]; ok {
+	m := s.ensureKeyVerMapLocked(k.collection)
+	if slot, ok := m[k.docID]; ok {
 		s.keyVers[slot] = ver
 		return
 	}
@@ -277,10 +339,14 @@ func (s *txnKeyVerShard) setKeyVerLocked(k txnKeyID, ver uint64) {
 		slot = uint32(len(s.keyVers))
 		s.keyVers = append(s.keyVers, ver)
 	}
-	s.keyVer[k] = slot
+	m[k.docID] = slot
+	s.entryCount++
 }
 
 func (s *txnKeyVerShard) resetEmptyKeyVerBackingLocked() {
+	s.entryCount = 0
+	s.hotCol = ""
+	s.hotMap = nil
 	s.keySlab = nil
 	s.keySlabOff = 0
 	if cap(s.keyVers) > txnKeyVerShardMaxEntries {
@@ -356,22 +422,9 @@ type txnCommitShardTable struct {
 }
 
 func txnKeyShardIndex(colName, docKey string) int {
-	const (
-		offset64 = 14695981039346656037
-		prime64  = 1099511628211
-	)
-	h := uint64(offset64)
-	for i := 0; i < len(colName); i++ {
-		h ^= uint64(colName[i])
-		h *= prime64
-	}
-	h ^= 0xff
-	h *= prime64
-	for i := 0; i < len(docKey); i++ {
-		h ^= uint64(docKey[i])
-		h *= prime64
-	}
-	return int(h & (txnKeyVerShards - 1))
+	h1 := maphash.String(txnShardHashSeed, colName)
+	h2 := maphash.String(txnShardDocHashSeed, docKey)
+	return int((h1 ^ h2) & (txnKeyVerShards - 1))
 }
 
 func (cs *txnCommitShardTable) hasCommitInFlight() bool {
@@ -425,20 +478,33 @@ func (cs *txnCommitShardTable) tryReserveKeyVerSlot() bool {
 func (cs *txnCommitShardTable) pruneStaleShardLocked(s *txnKeyVerShard, minSeq uint64) int {
 	deleted := 0
 	var minRemaining uint64
-	for k, slot := range s.keyVer {
-		ver := s.keyVers[slot]
-		if ver <= minSeq {
-			delete(s.keyVer, k)
-			s.keyVers[slot] = 0
-			s.freeKeyVerSlots = append(s.freeKeyVerSlots, slot)
-			deleted++
-			continue
+	for col, entry := range s.keyVerByCol {
+		m := entry.m
+		for docID, slot := range m {
+			ver := s.keyVers[slot]
+			if ver <= minSeq {
+				delete(m, docID)
+				s.keyVers[slot] = 0
+				s.freeKeyVerSlots = append(s.freeKeyVerSlots, slot)
+				deleted++
+				continue
+			}
+			if minRemaining == 0 || ver < minRemaining {
+				minRemaining = ver
+			}
 		}
-		if minRemaining == 0 || ver < minRemaining {
-			minRemaining = ver
+		if len(m) == 0 {
+			delete(s.keyVerByCol, col)
+			if col == s.hotCol {
+				s.hotCol = ""
+				s.hotMap = nil
+			}
 		}
 	}
-	if len(s.keyVer) == 0 {
+	if deleted > 0 {
+		s.entryCount -= deleted
+	}
+	if s.entryCount == 0 {
 		s.resetEmptyKeyVerBackingLocked()
 	}
 	s.setMinVerLocked(minRemaining)
@@ -486,32 +552,61 @@ func (cs *txnCommitShardTable) pruneStaleIncremental(heldMask uint64, minSeq uin
 		}
 		cs.incrementalPruneLocks.Add(1)
 		probed++
-		if len(s.keyVer) > 0 && s.minVer != 0 && minSeq >= s.minVer && minSeq > s.pruneScannedSeq {
+		if s.entryCount > 0 && s.minVer != 0 && minSeq >= s.minVer && minSeq > s.pruneScannedSeq {
 			deleted := 0
 			examined := 0
 			var minRemaining uint64
 			completed := true
-			for k, slot := range s.keyVer {
-				if examined >= budget {
+			remainingCols := len(s.keyVerByCol)
+			for col, entry := range s.keyVerByCol {
+		m := entry.m
+				remaining := budget - examined
+				if remaining <= 0 {
 					completed = false
 					break
 				}
-				examined++
-				ver := s.keyVers[slot]
-				if ver <= minSeq {
-					delete(s.keyVer, k)
-					s.keyVers[slot] = 0
-					s.freeKeyVerSlots = append(s.freeKeyVerSlots, slot)
-					deleted++
-					continue
+				// Share the incremental budget fairly across collections so a
+				// single large live collection cannot starve stale entries in
+				// another collection.
+				colBudget := (remaining + remainingCols - 1) / remainingCols
+				colExamined := 0
+				colCompleted := true
+				for docID, slot := range m {
+					if colExamined >= colBudget {
+						colCompleted = false
+						completed = false
+						break
+					}
+					colExamined++
+					examined++
+					ver := s.keyVers[slot]
+					if ver <= minSeq {
+						delete(m, docID)
+						s.keyVers[slot] = 0
+						s.freeKeyVerSlots = append(s.freeKeyVerSlots, slot)
+						deleted++
+						continue
+					}
+					if minRemaining == 0 || ver < minRemaining {
+						minRemaining = ver
+					}
 				}
-				if minRemaining == 0 || ver < minRemaining {
-					minRemaining = ver
+				remainingCols--
+				if len(m) == 0 {
+					delete(s.keyVerByCol, col)
+					if col == s.hotCol {
+						s.hotCol = ""
+						s.hotMap = nil
+					}
 				}
+				_ = colCompleted
 			}
 			budget -= examined
 			if examined > 0 {
 				cs.incrementalPruneEntries.Add(uint64(examined))
+			}
+			if deleted > 0 {
+				s.entryCount -= deleted
 			}
 			if completed {
 				s.setMinVerLocked(minRemaining)
@@ -519,7 +614,10 @@ func (cs *txnCommitShardTable) pruneStaleIncremental(heldMask uint64, minSeq uin
 				s.pruneEmptyScans = 0
 			} else if deleted > 0 {
 				s.pruneEmptyScans = 0
-			} else {
+			} else if remainingCols == 0 {
+				// Every collection was sampled with zero deletions; mark minSeq
+				// scanned after two empty passes so live-only shards larger
+				// than the budget stop re-locking on every incremental sweep.
 				s.pruneEmptyScans++
 				if s.pruneEmptyScans >= 2 {
 					s.setPruneScannedSeqLocked(minSeq)
@@ -530,16 +628,21 @@ func (cs *txnCommitShardTable) pruneStaleIncremental(heldMask uint64, minSeq uin
 				cs.totalKeyVer.Add(-int64(deleted))
 				reclaimed += deleted
 				updateShardPruneAtLocked(s)
-				if len(s.keyVer) == 0 {
+				if s.entryCount == 0 {
 					s.resetEmptyKeyVerBackingLocked()
 					if s.peakEntries > txnKeyVerShardMaxEntries {
-						s.keyVer = nil
+						s.keyVerByCol = nil
+						s.freeColMaps = nil
 						s.peakEntries = 0
 					}
 				}
 			}
-		} else if len(s.keyVer) == 0 && (s.minVer != 0 || s.keySlab != nil || len(s.keyVers) > 0) {
+		} else if s.entryCount == 0 && (s.minVer != 0 || s.keySlab != nil || len(s.keyVers) > 0 || len(s.keyVerByCol) > 0 || s.hotMap != nil) {
 			s.resetEmptyKeyVerBackingLocked()
+			if s.peakEntries > txnKeyVerShardMaxEntries || len(s.keyVerByCol) > 0 {
+				s.keyVerByCol = nil
+				s.freeColMaps = nil
+			}
 			s.setMinVerLocked(0)
 			s.setPruneScannedSeqLocked(0)
 			s.pruneEmptyScans = 0
@@ -556,7 +659,7 @@ func (cs *txnCommitShardTable) reclaimStaleAcrossShards(heldMask uint64, curIdx 
 		idx := bits.TrailingZeros64(m)
 		*scannedMask |= uint64(1) << uint(idx)
 		other := &cs.shards[idx]
-		if len(other.keyVer) == 0 {
+		if other.entryCount == 0 {
 			continue
 		}
 		cs.reclaimShardScans.Add(1)
@@ -578,7 +681,7 @@ func (cs *txnCommitShardTable) reclaimStaleAcrossShards(heldMask uint64, curIdx 
 		}
 		*scannedMask |= uint64(1) << uint(idx)
 		var deleted int
-		if len(other.keyVer) > 0 {
+		if other.entryCount > 0 {
 			cs.reclaimShardScans.Add(1)
 			deleted = cs.pruneStaleShardLocked(other, minSeq)
 			if deleted > 0 {
@@ -596,15 +699,22 @@ func (cs *txnCommitShardTable) reclaimStaleAcrossShards(heldMask uint64, curIdx 
 func (cs *txnCommitShardTable) hardEvictShardLocked(s *txnKeyVerShard, idx int, newSeq uint64, retainOne bool) (int, bool) {
 	cs.markShardDirty(idx)
 	evictSeq := newSeq
-	for _, slot := range s.keyVer {
-		if ver := s.keyVers[slot]; ver > evictSeq {
-			evictSeq = ver
+	for _, entry := range s.keyVerByCol {
+		m := entry.m
+		for _, slot := range m {
+			if ver := s.keyVers[slot]; ver > evictSeq {
+				evictSeq = ver
+			}
 		}
 	}
-	freed := len(s.keyVer)
+	freed := s.entryCount
 	// Replace map with nil (rather than clear) so any multi-million-entry map
 	// bucket backing is released promptly to GC.
-	s.keyVer = nil
+	s.keyVerByCol = nil
+	s.hotCol = ""
+	s.hotMap = nil
+	s.freeColMaps = nil
+	s.entryCount = 0
 	s.keyVers = nil
 	s.freeKeyVerSlots = nil
 	s.keySlab = nil
@@ -640,7 +750,7 @@ func (cs *txnCommitShardTable) hardEvictOtherShard(heldMask uint64, curIdx int, 
 	for m := otherHeld; m != 0; m &= m - 1 {
 		idx := bits.TrailingZeros64(m)
 		other := &cs.shards[idx]
-		if len(other.keyVer) > 0 {
+		if other.entryCount > 0 {
 			return cs.hardEvictShardLocked(other, idx, newSeq, retainOne)
 		}
 	}
@@ -657,7 +767,7 @@ func (cs *txnCommitShardTable) hardEvictOtherShard(heldMask uint64, curIdx int, 
 			freed    int
 			retained bool
 		)
-		if len(other.keyVer) > 0 {
+		if other.entryCount > 0 {
 			freed, retained = cs.hardEvictShardLocked(other, idx, newSeq, retainOne)
 		}
 		other.mu.Unlock()
@@ -669,8 +779,8 @@ func (cs *txnCommitShardTable) hardEvictOtherShard(heldMask uint64, curIdx int, 
 }
 
 func updateShardPruneAtLocked(s *txnKeyVerShard) {
-	if len(s.keyVer) >= txnKeyVerShardMaxEntries {
-		next := len(s.keyVer) * 2
+	if s.entryCount >= txnKeyVerShardMaxEntries {
+		next := s.entryCount * 2
 		if next > txnKeyVerHardMaxEntries {
 			next = txnKeyVerHardMaxEntries
 		}
@@ -687,16 +797,28 @@ func (cs *txnCommitShardTable) reset() {
 		idx := bits.TrailingZeros64(m)
 		s := &cs.shards[idx]
 		s.mu.Lock()
-		cleared := len(s.keyVer)
+		cleared := s.entryCount
 		if cleared > txnKeyVerShardMaxEntries || s.peakEntries > txnKeyVerShardMaxEntries {
-			s.keyVer = nil
+			s.keyVerByCol = nil
+			s.freeColMaps = nil
 			s.keyVers = nil
 			s.freeKeyVerSlots = nil
 		} else {
-			clear(s.keyVer)
+			for col, entry := range s.keyVerByCol {
+		m := entry.m
+				if len(s.freeColMaps) >= txnMaxFreeColMaps {
+					break
+				}
+				s.recycleColMapLocked(m)
+				delete(s.keyVerByCol, col)
+			}
+			clear(s.keyVerByCol)
 			s.keyVers = s.keyVers[:0]
 			s.freeKeyVerSlots = s.freeKeyVerSlots[:0]
 		}
+		s.hotCol = ""
+		s.hotMap = nil
+		s.entryCount = 0
 		s.keySlab = nil
 		s.keySlabOff = 0
 		if cleared > 0 {
@@ -947,22 +1069,9 @@ func resolveELRWaitError(commitErr, depErr error, canceled bool) error {
 }
 
 func txnRowLockShardIndex(key txnKeyID) uint64 {
-	const (
-		offset64 = 14695981039346656037
-		prime64  = 1099511628211
-	)
-	h := uint64(offset64)
-	for i := 0; i < len(key.collection); i++ {
-		h ^= uint64(key.collection[i])
-		h *= prime64
-	}
-	h ^= 0xff
-	h *= prime64
-	for i := 0; i < len(key.docID); i++ {
-		h ^= uint64(key.docID[i])
-		h *= prime64
-	}
-	return h & (txnRowLockShards - 1)
+	h1 := maphash.String(txnShardHashSeed, key.collection)
+	h2 := maphash.String(txnShardDocHashSeed, key.docID)
+	return (h1 ^ h2) & (txnRowLockShards - 1)
 }
 
 func getRowLockTable(m *CollectionManager) *txnRowLockTable {
@@ -9333,8 +9442,8 @@ func (tx *Transaction) checkKeyVersionConflictShardLocked(s *txnKeyVerShard, col
 	if s.evictedSeq > baseSeq {
 		return true
 	}
-	if s.keyVer != nil {
-		if slot, ok := s.keyVer[txnKeyID{collection: colName, docID: docKey}]; ok && s.keyVers[slot] > baseSeq {
+	if m := s.keyVerMapLocked(colName); m != nil {
+		if slot, ok := m[docKey]; ok && s.keyVers[slot] > baseSeq {
 			return true
 		}
 	}
@@ -9370,7 +9479,7 @@ func (tx *Transaction) pruneOrEvictTxnKeyVerLocked(newSeq uint64) {
 		s := &cs.shards[i]
 		s.mu.Lock()
 		cs.pruneStaleShardLocked(s, minSeq)
-		if cs.totalKeyVer.Load() >= txnKeyVerHardMaxEntries && len(s.keyVer) > 0 {
+		if cs.totalKeyVer.Load() >= txnKeyVerHardMaxEntries && s.entryCount > 0 {
 			cs.hardEvictShardLocked(s, i, newSeq, false)
 		} else {
 			updateShardPruneAtLocked(s)
@@ -9421,8 +9530,8 @@ func (tx *Transaction) recordCommittedKeysIntoLockedShards(cs *txnCommitShardTab
 			}
 			shardIdx := txnKeyShardIndex(colName, docKey)
 			s := &cs.shards[shardIdx]
-			if s.keyVer != nil {
-				if slot, exists := s.keyVer[k]; exists {
+			if m := s.keyVerMapLocked(colName); m != nil {
+				if slot, exists := m[docKey]; exists {
 					// Mutate the flat uint64 version slot in place so Go 1.26
 					// SwissMap never replaces the stored owned key string with
 					// an InsertBatch idSlab slice (and skip a second map hash).
@@ -9436,7 +9545,7 @@ func (tx *Transaction) recordCommittedKeysIntoLockedShards(cs *txnCommitShardTab
 			if s.pruneAt == 0 {
 				s.pruneAt = txnKeyVerShardMaxEntries
 			}
-			if len(s.keyVer) >= s.pruneAt {
+			if s.entryCount >= s.pruneAt {
 				minSeq = tx.manager.minActiveTxnSeq(tx)
 				cs.pruneStaleShardLocked(s, minSeq)
 				updateShardPruneAtLocked(s)
@@ -9462,7 +9571,7 @@ func (tx *Transaction) recordCommittedKeysIntoLockedShards(cs *txnCommitShardTab
 				}
 			}
 			if !reserved {
-				if len(s.keyVer) > 0 {
+				if s.entryCount > 0 {
 					_, reserved = cs.hardEvictShardLocked(s, shardIdx, newSeq, true)
 				} else {
 					// Destination shard is empty so local eviction cannot free a
@@ -9484,13 +9593,11 @@ func (tx *Transaction) recordCommittedKeysIntoLockedShards(cs *txnCommitShardTab
 				// unbudgeted entry.
 				continue
 			}
-			if s.keyVer == nil {
-				s.keyVer = make(map[txnKeyID]uint32, 16)
-			}
+			m := s.ensureKeyVerMapLocked(colName)
 			// Intern docID into the shard's own bounded chunked key slab (or
 			// strings.Clone for keys > 256 B) so a surviving keyVer entry
 			// cannot retain an InsertBatch idSlab after tx closes.
-			ownedKey := txnKeyID{collection: k.collection, docID: s.internDocIDLocked(k.docID)}
+			ownedDocID := s.internDocIDLocked(docKey)
 			var slot uint32
 			if nf := len(s.freeKeyVerSlots); nf > 0 {
 				slot = s.freeKeyVerSlots[nf-1]
@@ -9500,12 +9607,13 @@ func (tx *Transaction) recordCommittedKeysIntoLockedShards(cs *txnCommitShardTab
 				slot = uint32(len(s.keyVers))
 				s.keyVers = append(s.keyVers, newSeq)
 			}
-			s.keyVer[ownedKey] = slot
+			m[ownedDocID] = slot
+			s.entryCount++
 			if newSeq > 0 && (s.minVer == 0 || newSeq < s.minVer) {
 				s.setMinVerLocked(newSeq)
 			}
-			if n := len(s.keyVer); n > s.peakEntries {
-				s.peakEntries = n
+			if s.entryCount > s.peakEntries {
+				s.peakEntries = s.entryCount
 			}
 		}
 		return true

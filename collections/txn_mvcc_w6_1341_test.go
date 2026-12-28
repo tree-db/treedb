@@ -25,7 +25,7 @@ func w6c4TxnKeyVerLen(m *CollectionManager) int {
 	for i := range cs.shards {
 		s := &cs.shards[i]
 		s.mu.Lock()
-		total += len(s.keyVer)
+		total += s.entryCount
 		s.mu.Unlock()
 	}
 	return total
@@ -35,7 +35,7 @@ func w6c4TxnKeyVerHas(m *CollectionManager, k txnKeyID) bool {
 	cs := getTxnCommitState(m)
 	s := &cs.shards[txnKeyShardIndex(k.collection, k.docID)]
 	s.mu.Lock()
-	_, ok := s.keyVer[k]
+	_, ok := s.getKeyVerLocked(k)
 	s.mu.Unlock()
 	return ok
 }
@@ -1200,7 +1200,7 @@ func TestTxnKeyVerSkewedHotShardNoPrematureEvictionW6C4(t *testing.T) {
 
 	cs := getTxnCommitState(mgr)
 	cs.shards[0].mu.Lock()
-	shard0Len := len(cs.shards[0].keyVer)
+	shard0Len := cs.shards[0].entryCount
 	shard0Evicted := cs.shards[0].evictedSeq
 	cs.shards[0].mu.Unlock()
 
@@ -1387,7 +1387,7 @@ func TestTxnKeyVerBelowThresholdShardAtGlobalCapW6C4(t *testing.T) {
 		}
 		s := &cs.shards[shardIdx]
 		s.mu.Lock()
-		shardLen := len(s.keyVer)
+		shardLen := s.entryCount
 		shardEvicted := s.evictedSeq
 		s.mu.Unlock()
 		if shardLen != 0 {
@@ -1438,7 +1438,7 @@ func TestTxnKeyVerBelowThresholdShardAtGlobalCapW6C4(t *testing.T) {
 		s.mu.Lock()
 		s.setKeyVerLocked(txnKeyID{collection: "col", docID: k0}, 2)
 		s.setKeyVerLocked(txnKeyID{collection: "col", docID: k1}, 2)
-		s.pruneAt = txnKeyVerShardMaxEntries // 1024 >> len(s.keyVer)=2 (below threshold!)
+		s.pruneAt = txnKeyVerShardMaxEntries // 1024 >> s.entryCount=2 (below threshold!)
 		s.peakEntries = 2
 		cs.markShardDirty(targetShard)
 		s.mu.Unlock()
@@ -1470,7 +1470,7 @@ func TestTxnKeyVerBelowThresholdShardAtGlobalCapW6C4(t *testing.T) {
 			t.Fatalf("totalKeyVer exceeded hard cap: got %d > %d", got, txnKeyVerHardMaxEntries)
 		}
 		s.mu.Lock()
-		shardLen := len(s.keyVer)
+		shardLen := s.entryCount
 		shardEvicted := s.evictedSeq
 		vK2, hasK2 := s.getKeyVerLocked(txnKeyID{collection: "col", docID: k2})
 		s.mu.Unlock()
@@ -1608,7 +1608,7 @@ func TestTxnKeyVerPeakEntriesResetAndCloseClearsRefsW6C4(t *testing.T) {
 	cs.markShardDirty(0)
 	cs.totalKeyVer.Store(1)
 	cs.reset()
-	if s.keyVer != nil {
+	if s.keyVerByCol != nil || s.hotMap != nil || s.entryCount != 0 {
 		t.Fatalf("expected oversized-peak shard map to be replaced with nil on reset")
 	}
 	if s.peakEntries != 0 || cs.totalKeyVer.Load() != 0 {
@@ -1656,7 +1656,7 @@ func TestTxnKeyVerInsertBatchDoesNotPinIDSlabW6C4(t *testing.T) {
 	ctx := context.Background()
 	_, mgr := w6c4OpenFastNativeDB(t, "slab_pin")
 
-	// Keep an observer open so committed keys are retained in s.keyVer.
+	// Keep an observer open so committed keys are retained in s.keyVerByCol.
 	observer, err := mgr.BeginTransaction(TransactionOptions{ReadOnly: true})
 	if err != nil {
 		t.Fatalf("begin observer: %v", err)
@@ -1708,15 +1708,12 @@ func TestTxnKeyVerInsertBatchDoesNotPinIDSlabW6C4(t *testing.T) {
 	for i := range cs.shards {
 		s := &cs.shards[i]
 		s.mu.Lock()
-		for k := range s.keyVer {
-			if k.collection != "slab_pin" {
-				continue
-			}
+		for docID := range s.keyVerByCol["slab_pin"].m {
 			seen++
-			ptr := uintptr(unsafe.Pointer(unsafe.StringData(k.docID)))
+			ptr := uintptr(unsafe.Pointer(unsafe.StringData(docID)))
 			if ptr >= slabStart && ptr < slabEnd {
 				s.mu.Unlock()
-				t.Fatalf("retained keyVer docID %q points inside InsertBatch idSlab [%#x, %#x): ptr=%#x", k.docID, slabStart, slabEnd, ptr)
+				t.Fatalf("retained keyVer docID %q points inside InsertBatch idSlab [%#x, %#x): ptr=%#x", docID, slabStart, slabEnd, ptr)
 			}
 		}
 		s.mu.Unlock()
@@ -1725,7 +1722,7 @@ func TestTxnKeyVerInsertBatchDoesNotPinIDSlabW6C4(t *testing.T) {
 		t.Fatalf("retained keyVer count for slab_pin = %d, want %d", seen, nRows)
 	}
 
-	// Now update EXISTING keys in s.keyVer via a second InsertBatch (delete then
+	// Now update EXISTING keys in s.keyVerByCol via a second InsertBatch (delete then
 	// InsertBatch re-inserting the same IDs so the staged keys live in a brand-new
 	// idSlab and hit the exists == true branch in recordCommittedKeysIntoLockedShards).
 	delTx, err := mgr.BeginTransaction()
@@ -1772,15 +1769,12 @@ func TestTxnKeyVerInsertBatchDoesNotPinIDSlabW6C4(t *testing.T) {
 	for i := range cs.shards {
 		s := &cs.shards[i]
 		s.mu.Lock()
-		for k := range s.keyVer {
-			if k.collection != "slab_pin" {
-				continue
-			}
+		for docID := range s.keyVerByCol["slab_pin"].m {
 			seen2++
-			ptr := uintptr(unsafe.Pointer(unsafe.StringData(k.docID)))
+			ptr := uintptr(unsafe.Pointer(unsafe.StringData(docID)))
 			if (ptr >= slabStart && ptr < slabEnd) || (ptr >= slab2Start && ptr < slab2End) {
 				s.mu.Unlock()
-				t.Fatalf("existing-key update replaced keyVer docID %q with slab pointer %#x", k.docID, ptr)
+				t.Fatalf("existing-key update replaced keyVer docID %q with slab pointer %#x", docID, ptr)
 			}
 		}
 		s.mu.Unlock()
@@ -1986,7 +1980,7 @@ func TestTxnKeyVerCrossShardStaleReclaimAtGlobalCapW6C4(t *testing.T) {
 	}
 
 	cs.shards[staleShard].mu.Lock()
-	staleRemaining := len(cs.shards[staleShard].keyVer)
+	staleRemaining := cs.shards[staleShard].entryCount
 	cs.shards[staleShard].mu.Unlock()
 	if staleRemaining != 0 {
 		t.Fatalf("stale shard entries not reclaimed: remaining=%d", staleRemaining)
@@ -2069,7 +2063,7 @@ func TestTxnIdleResetSkipsCleanShardsW6C4(t *testing.T) {
 	}
 
 	cs.shards[3].mu.Lock()
-	kv3Nil := cs.shards[3].keyVer == nil
+	kv3Nil := cs.shards[3].keyVerByCol == nil && cs.shards[3].hotMap == nil && cs.shards[3].entryCount == 0
 	if3Nil := cs.shards[3].inFlight == nil
 	ev3 := cs.shards[3].evictedSeq
 	peak3 := cs.shards[3].peakEntries
@@ -2184,7 +2178,7 @@ func TestTxnKeyVerBoundedCrossShardReclaimLivePinnedW6C4(t *testing.T) {
 		k := fmt.Sprintf("live-%d", i)
 		idx := txnKeyShardIndex("pin", k)
 		cs.shards[idx].mu.Lock()
-		if len(cs.shards[idx].keyVer) == 0 {
+		if cs.shards[idx].entryCount == 0 {
 			cs.shards[idx].setKeyVerLocked(txnKeyID{collection: "pin", docID: k}, 2)
 			cs.shards[idx].pruneAt = txnKeyVerShardMaxEntries
 			cs.markShardDirty(idx)
@@ -2384,7 +2378,7 @@ func TestTxnKeyVerEmptyDstShardRecoversFromPopulatedShardAtCapW6C4(t *testing.T)
 	// Shard A should have been evicted to recover capacity, while shard B recorded
 	// kB cleanly WITHOUT bumping shard B's eviction watermark.
 	cs.shards[shardA].mu.Lock()
-	aLen := len(cs.shards[shardA].keyVer)
+	aLen := cs.shards[shardA].entryCount
 	aEvicted := cs.shards[shardA].evictedSeq
 	cs.shards[shardA].mu.Unlock()
 	if aLen != 0 || aEvicted != seq3 {
@@ -3229,7 +3223,7 @@ func TestTxnKeyVerIncrementalPrunePinnedSkipAndBoundedBudgetW6C4(t *testing.T) {
 			t.Fatalf("expected shard 0 minVerAtomic to advance to 50 after completing prune, got %d", got)
 		}
 		s0.mu.Lock()
-		rem := len(s0.keyVer)
+		rem := s0.entryCount
 		s0.mu.Unlock()
 		if rem != liveOnZero {
 			t.Fatalf("expected %d live entries remaining on shard 0, got %d", liveOnZero, rem)
@@ -3518,7 +3512,7 @@ func TestTxnKeyVerHardEvictDirectSlotTransferSingleAttemptW6C4(t *testing.T) {
 	}
 	sA.mu.Lock()
 	evA := sA.evictedSeq
-	lenA := len(sA.keyVer)
+	lenA := sA.entryCount
 	sA.mu.Unlock()
 	if evA != seq4 || lenA != 0 {
 		t.Fatalf("expected fallback watermark seq=%d and empty shardA, got evA=%d lenA=%d", seq4, evA, lenA)

@@ -57,6 +57,9 @@ func (s *nativeColumnPhysicalQuery) close() error {
 
 func newColumnPhysicalAssetReadCacheForView(view columnPhysicalScanSnapshotView, integrity ColumnAssetReadIntegrity) (columnPhysicalAssetReadCache, error) {
 	cache, err := newColumnPhysicalAssetReadCacheWithIntegrity(view.ColumnAssetRootDir, view.AssetNamespace, integrity)
+	if err == nil {
+		cache.cipher = view.cipher
+	}
 	if err == nil && view.nativePhysical != nil {
 		// The existing mmap reader discards a failed unmap. An admitted
 		// operation uses its maintained ReadAt path so no mapping can outlive

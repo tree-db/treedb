@@ -246,3 +246,64 @@ func TestRegisterDirCipherHandle_UnregistersExactHandleOutOfOrder(t *testing.T) 
 		t.Fatalf("expected nil DirCipher after all handles closed, got %v", got)
 	}
 }
+
+func TestRegisterDirCipher_LegacyUnregisterSkipsHandleRegistrations(t *testing.T) {
+	dir := t.TempDir()
+	ring1, err := NewSingleKeyRing(1, testKey(0x31))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ring2, err := NewSingleKeyRing(2, testKey(0x42))
+	if err != nil {
+		t.Fatal(err)
+	}
+	fc1, err := NewFrameCipher(ring1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fc2, err := NewFrameCipher(ring2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var aadBuf [16]byte
+	aad := AppendValueLogAAD(aadBuf[:0], 3, 64)
+	ct1, err := fc1.SealFrame(nil, []byte("legacy"), aad)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ct2, err := fc2.SealFrame(nil, []byte("handle"), aad)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Register legacy first, then handle.
+	RegisterDirCipher(dir, fc1)
+	unregHandle := RegisterDirCipherHandle(dir, fc2)
+	t.Cleanup(func() {
+		unregHandle()
+		UnregisterDirCipher(dir)
+	})
+
+	// Legacy unregister MUST pop only legacy fc1 and preserve handle fc2.
+	UnregisterDirCipher(dir)
+	got := DirCipher(dir)
+	if got == nil {
+		t.Fatal("expected handle registration preserved after legacy UnregisterDirCipher")
+	}
+	if pt2, err := got.OpenFrame(nil, ct2, aad); err != nil || string(pt2) != "handle" {
+		t.Fatalf("handle OpenFrame(ct2) = (%q, %v)", pt2, err)
+	}
+	if _, err := got.OpenFrame(nil, ct1, aad); !errors.Is(err, ErrKeyNotFound) {
+		t.Fatalf("expected legacy key 1 removed (ErrKeyNotFound), got %v", err)
+	}
+
+	// Calling legacy UnregisterDirCipher again with no legacy entries must be a no-op.
+	UnregisterDirCipher(dir)
+	if got := DirCipher(dir); got == nil {
+		t.Fatal("expected extra legacy UnregisterDirCipher not to pop handle registration")
+	}
+	unregHandle()
+	if got := DirCipher(dir); got != nil {
+		t.Fatalf("expected nil DirCipher after handle unregister, got %v", got)
+	}
+}

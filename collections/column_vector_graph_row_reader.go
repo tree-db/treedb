@@ -591,6 +591,7 @@ func (c *Collection) columnVectorGraphPhysicalRowReaderViewFromRecords(def Vecto
 		},
 		ColumnAssetRootDir: c.db.ColumnAssetRootDir(),
 		AssetNamespace:     graphCfg.AssetManager.Namespace,
+		cipher:             c.db.FrameCipher(),
 	}
 	if owner != nil {
 		*owner, err = c.acquireTypedGraphOwnerPin(records, cfg.ActiveManifest.Generation, cfg.AssetManager.Namespace, graph, vectorState)

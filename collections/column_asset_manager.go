@@ -3561,6 +3561,7 @@ type columnPhysicalAssetReadCache struct {
 	segmentDir             string
 	readIntegrity          ColumnAssetReadIntegrity
 	verifyChecksum         bool
+	cipher                 *crypto.FrameCipher
 	fileID                 uint32
 	file                   *columnPhysicalAssetSegmentReader
 	files                  map[uint32]*columnPhysicalAssetSegmentReader
@@ -3638,6 +3639,13 @@ func (r *columnPhysicalAssetSegmentReader) readerAt() io.ReaderAt {
 		return columnAssetMmapBytesReaderAt(r.mmap)
 	}
 	return nil
+}
+
+func (c *columnPhysicalAssetReadCache) effectiveCipher() *crypto.FrameCipher {
+	if c != nil && c.cipher != nil {
+		return c.cipher
+	}
+	return columnAssetCipherForRoot(c.rootDir)
 }
 
 func newColumnPhysicalAssetReadCache(rootDir string, namespace string) (columnPhysicalAssetReadCache, error) {
@@ -3865,7 +3873,7 @@ func (c *columnPhysicalAssetReadCache) read(ref ColumnAssetRef, dst []byte) ([]b
 				return nil, err
 			}
 			if hasColumnAssetEncryptedEnvelope(raw) {
-				plain, openErr := OpenColumnAssetBlock(columnAssetCipherForRoot(c.rootDir), ref.FileID, ref.Offset, raw)
+				plain, openErr := OpenColumnAssetBlock(c.effectiveCipher(), ref.FileID, ref.Offset, raw)
 				if openErr != nil {
 					return nil, openErr
 				}
@@ -3908,7 +3916,7 @@ func (c *columnPhysicalAssetReadCache) read(ref ColumnAssetRef, dst []byte) ([]b
 	}
 	physRaw := raw
 	if hasColumnAssetEncryptedEnvelope(raw) {
-		plain, openErr := OpenColumnAssetBlock(columnAssetCipherForRoot(c.rootDir), ref.FileID, ref.Offset, raw)
+		plain, openErr := OpenColumnAssetBlock(c.effectiveCipher(), ref.FileID, ref.Offset, raw)
 		if openErr != nil {
 			return nil, openErr
 		}
@@ -3951,7 +3959,7 @@ func (c *columnPhysicalAssetReadCache) readServingAsset(ref ColumnAssetRef, dst 
 				return err
 			}
 			if hasColumnAssetEncryptedEnvelope(raw) {
-				plain, openErr := OpenColumnAssetBlock(columnAssetCipherForRoot(c.rootDir), ref.FileID, ref.Offset, raw)
+				plain, openErr := OpenColumnAssetBlock(c.effectiveCipher(), ref.FileID, ref.Offset, raw)
 				if openErr != nil {
 					return openErr
 				}
@@ -3994,7 +4002,7 @@ func (c *columnPhysicalAssetReadCache) readServingAsset(ref ColumnAssetRef, dst 
 		}
 		physRaw := raw
 		if hasColumnAssetEncryptedEnvelope(raw) {
-			plain, openErr := OpenColumnAssetBlock(columnAssetCipherForRoot(c.rootDir), ref.FileID, ref.Offset, raw)
+			plain, openErr := OpenColumnAssetBlock(c.effectiveCipher(), ref.FileID, ref.Offset, raw)
 			if openErr != nil {
 				return openErr
 			}
@@ -4081,7 +4089,7 @@ func (c *columnPhysicalAssetReadCache) readRangeHandle(ref ColumnAssetRef, relat
 	if end < relativeOffset || end > ref.Length {
 		return nil, nil, fmt.Errorf("collections: column physical asset range offset=%d length=%d outside ref length=%d", relativeOffset, length, ref.Length)
 	}
-	if columnAssetCipherForRoot(c.rootDir) != nil {
+	if c.effectiveCipher() != nil {
 		plain, err := c.read(ref, nil)
 		if err != nil {
 			return nil, nil, err
@@ -4463,7 +4471,7 @@ func (c *columnPhysicalAssetReadCache) isRemoteRef(ref ColumnAssetRef) bool {
 	if c == nil || c.servingSourceAccess != nil || ref.Namespace != c.namespace || ref.FileID == 0 {
 		return false
 	}
-	if columnAssetCipherForRoot(c.rootDir) != nil {
+	if c.effectiveCipher() != nil {
 		return false
 	}
 	if c.file != nil && c.fileID == ref.FileID {
@@ -5436,7 +5444,7 @@ func (c *columnPhysicalAssetReadCache) isVerifiedInPersistentPool(ref ColumnAsse
 	if ref.Namespace != c.namespace {
 		return false, fmt.Errorf("collections: column physical asset ref namespace=%q want %q", ref.Namespace, c.namespace)
 	}
-	if columnAssetCipherForRoot(c.rootDir) != nil {
+	if c.effectiveCipher() != nil {
 		return false, nil
 	}
 	if borrow, err := c.shouldBorrowServingAsset(ref); err != nil {
@@ -5489,7 +5497,7 @@ func (c *columnPhysicalAssetReadCache) isVerifiedOrSectionMetaVerifiedInPersiste
 	if ref.Namespace != c.namespace {
 		return false, fmt.Errorf("collections: column physical asset ref namespace=%q want %q", ref.Namespace, c.namespace)
 	}
-	if columnAssetCipherForRoot(c.rootDir) != nil {
+	if c.effectiveCipher() != nil {
 		return false, nil
 	}
 	if borrow, err := c.shouldBorrowServingAsset(ref); err != nil {
@@ -5553,7 +5561,7 @@ func (c *columnPhysicalAssetReadCache) acquireProjectedMappedView(ref ColumnAsse
 	if ref.Namespace != c.namespace {
 		return columnPhysicalAssetProjectedView{}, false, fmt.Errorf("collections: column physical asset ref namespace=%q want %q", ref.Namespace, c.namespace)
 	}
-	if columnAssetCipherForRoot(c.rootDir) != nil {
+	if c.effectiveCipher() != nil {
 		return columnPhysicalAssetProjectedView{}, false, nil
 	}
 	if borrow, err := c.shouldBorrowServingAsset(ref); err != nil {

@@ -10,6 +10,7 @@ import (
 
 	"github.com/cespare/xxhash/v2"
 	backenddb "treedb.dev/engine/db"
+	"treedb.dev/internal/crypto"
 	"treedb.dev/internal/iterator"
 	"treedb.dev/internal/node"
 	"treedb.dev/internal/tree"
@@ -239,6 +240,7 @@ type columnPhysicalScanSnapshotView struct {
 	ColumnAssetRootDir    string
 	AssetNamespace        string
 	ManifestCatalogBytes  int64
+	cipher                *crypto.FrameCipher
 	snapshot              *backenddb.Snapshot
 	nativePhysical        *nativeColumnPhysicalQuery
 	rlsEnforced           bool
@@ -486,6 +488,7 @@ func (c *Collection) prepareColumnPhysicalScanSnapshotViewAtSnapshotWithSidecars
 		Diagnostics:        diag,
 		ColumnAssetRootDir: c.db.ColumnAssetRootDir(),
 		AssetNamespace:     cfg.AssetManager.Namespace,
+		cipher:             c.db.FrameCipher(),
 	}
 
 	if err := validateColumnManifestIdentityAtRoot(snap, rootID, *cfg.ActiveManifest); err != nil {

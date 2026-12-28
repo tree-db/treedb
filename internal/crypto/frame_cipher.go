@@ -532,10 +532,9 @@ func RegisterDirCipherHandle(dir string, fc *FrameCipher) func() {
 // RegisterDirCipher associates an optional FrameCipher with a database root
 // directory so auxiliary segment layers (such as .tca column assets) can
 // resolve the active cipher without widening persisted authority structs.
-// Registrations are tracked per handle so closing one read-only handle on a
-// shared directory restores the surviving handle's cipher and never strips key
-// coverage. Passing nil pops one registration and removes the entry when empty.
-// Prefer RegisterDirCipherHandle when closing handles may occur out of order.
+// Legacy registrations are tagged with id == 0; passing nil removes only the
+// newest legacy registration and never pops a handle-bound registration created
+// via RegisterDirCipherHandle.
 func RegisterDirCipher(dir string, fc *FrameCipher) {
 	if dir == "" {
 		return
@@ -545,9 +544,17 @@ func RegisterDirCipher(dir string, fc *FrameCipher) {
 	defer dirCipherMu.Unlock()
 	if fc == nil {
 		if entry, ok := dirCiphers[clean]; ok {
-			if len(entry.regs) > 0 {
-				entry.regs = entry.regs[:len(entry.regs)-1]
+			idx := -1
+			for i := len(entry.regs) - 1; i >= 0; i-- {
+				if entry.regs[i].id == 0 {
+					idx = i
+					break
+				}
 			}
+			if idx < 0 {
+				return
+			}
+			entry.regs = append(entry.regs[:idx], entry.regs[idx+1:]...)
 			if len(entry.regs) == 0 {
 				delete(dirCiphers, clean)
 				activeDirCiphers.Add(-1)
@@ -558,12 +565,11 @@ func RegisterDirCipher(dir string, fc *FrameCipher) {
 		}
 		return
 	}
-	id := nextDirCipherID.Add(1)
 	entry, ok := dirCiphers[clean]
 	if !ok {
 		activeDirCiphers.Add(1)
 	}
-	entry.regs = append(entry.regs, dirCipherRegistration{id: id, fc: fc})
+	entry.regs = append(entry.regs, dirCipherRegistration{id: 0, fc: fc})
 	entry.fc = pickBestDirCipher(entry.regs)
 	dirCiphers[clean] = entry
 }

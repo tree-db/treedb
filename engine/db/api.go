@@ -10,6 +10,7 @@ import (
 
 	publiciterator "treedb.dev/engine/iterator"
 	"treedb.dev/engine/page"
+	"treedb.dev/internal/crypto"
 	"treedb.dev/internal/iterator"
 	"treedb.dev/internal/tree"
 	"treedb.dev/internal/valuelog"
@@ -588,6 +589,17 @@ func (db *DB) ColumnAssetRootDir() string {
 		return db.columnAssetRootDir
 	}
 	return ColumnAssetRootDirPath(db.dir)
+}
+
+// FrameCipher returns the FrameCipher owned by this DB handle, or nil when
+// encryption is not configured. Callers that hold a *DB handle should prefer
+// this over the directory-wide crypto.DirCipher registry so conflicting key
+// material registered by another handle cannot shadow this handle's keys.
+func (db *DB) FrameCipher() *crypto.FrameCipher {
+	if db == nil {
+		return nil
+	}
+	return db.frameCipher
 }
 
 // CheckStorageMaintenanceReady verifies this handle may run destructive storage

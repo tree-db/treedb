@@ -482,3 +482,121 @@ func TestColumnAssetEncryptionRewrite(t *testing.T) {
 		t.Fatalf("expected at least one .tca file under %s", dir)
 	}
 }
+
+func TestColumnAssetEncryptionReadOnlyConflictingSecondReaderIsolation(t *testing.T) {
+	makeKey := func(seed byte) []byte {
+		k := make([]byte, crypto.AES256KeySize)
+		for i := range k {
+			k[i] = seed + byte(i)
+		}
+		return k
+	}
+	dir := t.TempDir()
+	ring1, err := crypto.NewStaticKeyRing(1, map[uint32][]byte{
+		1: makeKey(0x41),
+		2: makeKey(0x52),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Conflicting key ring: shares valid keyID=1 (so WAL/value-log startup
+	// succeeds) while supplying DIFFERENT key material for column-asset-only keyID=2.
+	ring2Conflicting, err := crypto.NewStaticKeyRing(1, map[uint32][]byte{
+		1: makeKey(0x41),
+		2: makeKey(0x99),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	colAssetRing := testTCAKeyRing(t, 2, 0x52)
+	colAssetCipher, err := crypto.NewFrameCipher(colAssetRing)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	rw, err := backenddb.Open(backenddb.Options{
+		Dir:               dir,
+		EncryptionKeyRing: ring1,
+	})
+	if err != nil {
+		t.Fatalf("Open(rw): %v", err)
+	}
+	if err := rw.SetSync([]byte("k"), []byte("v")); err != nil {
+		_ = rw.Close()
+		t.Fatalf("SetSync: %v", err)
+	}
+	rootDir := rw.ColumnAssetRootDir()
+	cfg := *testTypedStorageCompatibilityConfig(ColumnRetainedPayloadNone)
+	cfg.AssetManager = testTCAAssetManagerConfig("enc_ro_conflict_ns")
+
+	// Write an encrypted .tca block sealed exclusively with keyID=2 (0x52).
+	RegisterColumnAssetCipher(rootDir, colAssetCipher)
+	plain := []byte("column-asset-only-key2-secret-payload")
+	appender, appErr := newColumnPhysicalAssetSegmentAppender(rootDir, cfg, columnAssetM12ASegmentFileID)
+	if appErr != nil {
+		UnregisterColumnAssetCipher(rootDir)
+		_ = rw.Close()
+		t.Fatalf("newColumnPhysicalAssetSegmentAppender: %v", appErr)
+	}
+	refs, err := appender.appendKinds([]columnPhysicalAssetAppendItem{
+		{payload: plain, kind: ColumnAssetKindTCS1PartImage, generation: 1, partID: 1},
+	})
+	closeErr := appender.close()
+	UnregisterColumnAssetCipher(rootDir)
+	if err != nil || closeErr != nil || len(refs) != 1 {
+		_ = rw.Close()
+		t.Fatalf("append encrypted col asset: err=%v closeErr=%v refs=%d", err, closeErr, len(refs))
+	}
+	ref := refs[0]
+	if err := rw.Close(); err != nil {
+		t.Fatalf("Close(rw): %v", err)
+	}
+
+	// Open first valid read-only reader.
+	ro1, err := backenddb.Open(backenddb.Options{
+		Dir:               dir,
+		ReadOnly:          true,
+		EncryptionKeyRing: ring1,
+	})
+	if err != nil {
+		t.Fatalf("Open(ro1): %v", err)
+	}
+	defer func() { _ = ro1.Close() }()
+
+	// Open second read-only reader with conflicting keyID=2; startup succeeds
+	// because startup does not read the column asset.
+	ro2, err := backenddb.Open(backenddb.Options{
+		Dir:               dir,
+		ReadOnly:          true,
+		EncryptionKeyRing: ring2Conflicting,
+	})
+	if err != nil {
+		t.Fatalf("Open(ro2, conflicting col-asset key): %v", err)
+	}
+	defer func() { _ = ro2.Close() }()
+
+	// Confirm the shared directory-wide cipher is now shadowed by ro2's bad keyID=2.
+	if _, err := readColumnPhysicalAssetFromManager(ro1.ColumnAssetRootDir(), ref); err == nil {
+		t.Fatal("expected directory-wide DirCipher read to fail once ro2 shadows keyID=2")
+	}
+
+	// Handle-bound read cache carrying ro1.FrameCipher() MUST still read and
+	// authenticate the column asset cleanly.
+	ro1View := columnPhysicalScanSnapshotView{
+		ColumnAssetRootDir: ro1.ColumnAssetRootDir(),
+		AssetNamespace:     cfg.AssetManager.Namespace,
+		cipher:             ro1.FrameCipher(),
+	}
+	readCache, err := newColumnPhysicalAssetReadCacheForView(ro1View, ColumnAssetReadIntegrityVerify)
+	if err != nil {
+		t.Fatalf("newColumnPhysicalAssetReadCacheForView: %v", err)
+	}
+	defer readCache.close()
+	got, err := readCache.read(ref, nil)
+	if err != nil {
+		t.Fatalf("ro1 handle-bound readCache.read failed while ro2 shadows keyID=2: %v", err)
+	}
+	if !bytes.Equal(got, plain) {
+		t.Fatalf("ro1 readCache.read = %q, want %q", got, plain)
+	}
+}

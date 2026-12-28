@@ -450,7 +450,7 @@ func (c *Collection) sourceDirectoryVisibleRowAtSnapshotV2(snap *backenddb.Snaps
 	if err != nil {
 		return zero, diag, false, err
 	}
-	view := columnPhysicalScanSnapshotView{CollectionName: catalog.meta.Name, Catalog: catalog, Config: columnStoreRowAssetConfig(cfg), FullConfig: cfg, ColumnStoreEnabled: true, AssetRefs: []columnManifestAssetRefForScan{part}, ColumnAssetRootDir: c.db.ColumnAssetRootDir(), AssetNamespace: cfg.AssetManager.Namespace}
+	view := columnPhysicalScanSnapshotView{CollectionName: catalog.meta.Name, Catalog: catalog, Config: columnStoreRowAssetConfig(cfg), FullConfig: cfg, ColumnStoreEnabled: true, AssetRefs: []columnManifestAssetRefForScan{part}, ColumnAssetRootDir: c.db.ColumnAssetRootDir(), AssetNamespace: cfg.AssetManager.Namespace, cipher: c.db.FrameCipher()}
 	reader, err := newColumnPhysicalRowReaderFromSnapshotView(view, columnPhysicalRowReaderOptions{ProjectedColumns: projected, RequireInsertOnly: true, MaxDecodedBlocks: 1, operationLocal: c.nativeOperationLocalReads})
 	if err != nil {
 		return zero, diag, false, err

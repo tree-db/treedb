@@ -679,12 +679,16 @@ func ValidateStoreIDGate(dir string, rootStoreID uint64) error {
 }
 
 func updateFormatConfigStoreID(dir string, newStoreID uint64) error {
+	return updateFormatConfigStoreIDWithCharge(dir, newStoreID, nil)
+}
+
+func updateFormatConfigStoreIDWithCharge(dir string, newStoreID uint64, charge func(int64) error) error {
 	cfg, ok, err := LoadFormatConfig(dir)
 	if err != nil || !ok {
 		return err
 	}
 	cfg.StoreID = newStoreID
-	return writeFormatConfig(dir, cfg)
+	return writeFormatConfigWithCharge(dir, cfg, charge)
 }
 
 // ValidateFormatRequiredFeatureGate checks only the required-feature gate in
@@ -853,6 +857,10 @@ func SaveFormatConfig(dir string, cfg FormatConfig) error {
 }
 
 func writeFormatConfig(dir string, cfg FormatConfig) error {
+	return writeFormatConfigWithCharge(dir, cfg, nil)
+}
+
+func writeFormatConfigWithCharge(dir string, cfg FormatConfig, charge func(int64) error) error {
 	path := formatConfigPath(dir)
 	if path == "" {
 		return errors.New("missing db dir")
@@ -874,6 +882,11 @@ func writeFormatConfig(dir string, cfg FormatConfig) error {
 	data, err := marshalFormatConfigWithIntegrity(cfg)
 	if err != nil {
 		return err
+	}
+	if charge != nil {
+		if err := charge(int64(len(data))); err != nil {
+			return err
+		}
 	}
 	return writeFileAtomic(path, data, 0o600)
 }

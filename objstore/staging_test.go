@@ -977,7 +977,7 @@ func TestStageSnapshot_LivePermanentVerifySnapshotErrorNotRetried(t *testing.T) 
 		t.Fatal(err)
 	}
 	// Budget allows exactly one copy + rebind; a second attempt would hit ErrStagingBudgetExceeded.
-	oneAttemptBudget := copyTotal + idxInfo.Size() + rebindMetadataMarginBytes + 1024
+	oneAttemptBudget := copyTotal + idxInfo.Size() + (4 << 10) + 1024
 	stagingRoot := filepath.Join(t.TempDir(), "stage-root")
 	if err := os.MkdirAll(stagingRoot, 0o700); err != nil {
 		t.Fatal(err)

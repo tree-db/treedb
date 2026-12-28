@@ -28,12 +28,13 @@ var (
 )
 
 const (
-	stageDirLockSupported   = true
-	stagingRootLockFileName = ".treedb-objstore-staging.root.lock"
-	stageOwnerMarkerPrefix  = "treedb-objstore-stage-v1\n"
-	stageNonceFileName      = ".treedb-stage-nonce"
-	stageNonceBytes         = 16
-	stageNonceHexLen        = stageNonceBytes * 2
+	stageDirLockSupported    = true
+	stagingRootLockFileName  = ".treedb-objstore-staging.root.lock"
+	stageOwnerMarkerPrefix   = "treedb-objstore-stage-v1\n"
+	stageNonceFileName       = ".treedb-stage-nonce"
+	stageNonceBytes          = 16
+	stageNonceHexLen         = stageNonceBytes * 2
+	maxStageOwnerRecordBytes = 4096
 )
 
 func formatStageOwnerMarkerHeader(info os.FileInfo) (string, bool) {
@@ -435,7 +436,7 @@ func parseStageReapOwnerRecord(raw string) (stageReapOwnerRecord, bool) {
 	return rec, true
 }
 
-func readOptionalRegularFile(path string) ([]byte, bool, error) {
+func openOptionalRegularFile(path string) (*os.File, bool, error) {
 	fd, err := unix.Open(path, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
 	if err != nil {
 		if errors.Is(err, unix.ENOENT) {
@@ -444,13 +445,36 @@ func readOptionalRegularFile(path string) ([]byte, bool, error) {
 		return nil, false, err
 	}
 	f := os.NewFile(uintptr(fd), path)
-	defer f.Close()
 	var st unix.Stat_t
 	if err := unix.Fstat(fd, &st); err != nil {
+		_ = f.Close()
 		return nil, false, err
 	}
 	if st.Mode&unix.S_IFMT != unix.S_IFREG {
+		_ = f.Close()
 		return nil, false, fmt.Errorf("objstore: %q is not a regular file", path)
+	}
+	return f, true, nil
+}
+
+func readOptionalRegularFile(path string, maxBytes int64) ([]byte, bool, error) {
+	f, exists, err := openOptionalRegularFile(path)
+	if err != nil || !exists {
+		return nil, exists, err
+	}
+	defer f.Close()
+	if maxBytes > 0 {
+		if info, statErr := f.Stat(); statErr == nil && info.Size() > maxBytes {
+			return nil, false, fmt.Errorf("objstore: %q exceeds maximum size %d bytes", path, maxBytes)
+		}
+		data, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
+		if err != nil {
+			return nil, false, err
+		}
+		if int64(len(data)) > maxBytes {
+			return nil, false, fmt.Errorf("objstore: %q exceeds maximum size %d bytes", path, maxBytes)
+		}
+		return data, true, nil
 	}
 	data, err := io.ReadAll(f)
 	if err != nil {
@@ -769,11 +793,33 @@ func removeStageDirContentsThenDirState(stageDir string, expectedInfo os.FileInf
 		_ = unix.Unlinkat(parentFD, reapDirName, unix.AT_REMOVEDIR)
 	}
 	reapDirPath := filepath.Join(parentPath, reapDirName)
+	// Establish the restart-safe quarantine ownership record BEFORE renaming
+	// the stage into quarantine or unlinking .treedb-stage-nonce. If writing
+	// fails, the original stage remains untouched at base.
+	ownerWritten := false
+	if expectedNonce != "" {
+		rec := stageReapOwnerRecord{
+			reapDev:   uint64(reapSt.Dev),
+			reapIno:   uint64(reapSt.Ino),
+			stageDev:  uint64(st.Dev),
+			stageIno:  uint64(st.Ino),
+			stageBase: base,
+			nonce:     expectedNonce,
+		}
+		if err := writeStageReapOwnerAt(parentFD, reapDirName, rec); err != nil {
+			cleanupReapDir()
+			return stageCleanupResult{}, err
+		}
+		ownerWritten = true
+	}
 	if beforeFinalReapMove != nil {
 		beforeFinalReapMove(parentFD, base)
 	}
 	if err := unix.Renameat(parentFD, base, reapFD, "stage"); err != nil {
 		cleanupReapDir()
+		if ownerWritten {
+			_ = unix.Unlinkat(parentFD, reapDirName+stageReapOwnerSuffix, 0)
+		}
 		if errors.Is(err, unix.ENOENT) {
 			// Distinguish the stage disappearing from the quarantine wrapper vanishing.
 			var srcSt unix.Stat_t
@@ -794,28 +840,6 @@ func removeStageDirContentsThenDirState(stageDir string, expectedInfo os.FileInf
 		// a possible replacement at base, and never delete it) and fail closed.
 		_ = unix.Close(reapFD)
 		return stageCleanupResult{}, fmt.Errorf("objstore: stage directory %q changed before final removal", stageDir)
-	}
-	// Establish the restart-safe quarantine ownership record BEFORE unlinking
-	// .treedb-stage-nonce so a SIGKILL between unlink and rmdir stays sweepable.
-	ownerWritten := false
-	if expectedNonce != "" {
-		rec := stageReapOwnerRecord{
-			reapDev:   uint64(reapSt.Dev),
-			reapIno:   uint64(reapSt.Ino),
-			stageDev:  uint64(st.Dev),
-			stageIno:  uint64(st.Ino),
-			stageBase: base,
-			nonce:     expectedNonce,
-		}
-		if err := writeStageReapOwnerAt(parentFD, reapDirName, rec); err != nil {
-			_ = unix.Close(reapFD)
-			return stageCleanupResult{
-				removed:   false,
-				reapDir:   reapDirPath,
-				reapEntry: "stage",
-			}, err
-		}
-		ownerWritten = true
 	}
 	if nonceEntry != "" {
 		if err := unix.Unlinkat(dirFD, nonceEntry, 0); err != nil && !errors.Is(err, unix.ENOENT) {
@@ -987,7 +1011,7 @@ func sweepQuarantineDirUnix(stagingRoot, reapBase string) (bool, error) {
 	}
 	reapDirPath := filepath.Join(stagingRoot, reapBase)
 	ownerPath := stageReapOwnerPath(reapDirPath)
-	rawOwner, exists, err := readOptionalRegularFile(ownerPath)
+	rawOwner, exists, err := readOptionalRegularFile(ownerPath, maxStageOwnerRecordBytes)
 	if err != nil || !exists {
 		return false, nil
 	}
@@ -1031,12 +1055,17 @@ func sweepQuarantineDirUnix(stagingRoot, reapBase string) (bool, error) {
 			return false, rmErr
 		}
 		_ = unix.Unlinkat(parentFD, reapBase+stageReapOwnerSuffix, 0)
-		// Best-effort remove the matching unlocked sibling .lock if still present.
-		if lockNonce, release, locked, lockErr := tryLockExistingStageDirForSweepWithID(candStagePath, rec.stageDev, rec.stageIno); lockErr == nil && locked && lockNonce == rec.nonce {
-			_ = os.Remove(stageOwnerLockPath(candStagePath))
-			release()
-		} else if release != nil {
-			release()
+		// Only unlink <base>.lock when the original stage path is absent; if a
+		// crash happened after writing .owner and before Renameat, the original
+		// stage and its .lock must stay intact for normal sweep.
+		var origSt unix.Stat_t
+		if errors.Is(unix.Fstatat(parentFD, rec.stageBase, &origSt, unix.AT_SYMLINK_NOFOLLOW), unix.ENOENT) {
+			if lockNonce, release, locked, lockErr := tryLockExistingStageDirForSweepWithID(candStagePath, rec.stageDev, rec.stageIno); lockErr == nil && locked && lockNonce == rec.nonce {
+				_ = os.Remove(stageOwnerLockPath(candStagePath))
+				release()
+			} else if release != nil {
+				release()
+			}
 		}
 		return false, nil
 	}

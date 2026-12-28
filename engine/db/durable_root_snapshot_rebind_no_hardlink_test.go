@@ -243,3 +243,80 @@ func TestRebindDurablePrimarySnapshot_SecondBackupFailureCleanup(t *testing.T) {
 		assertNoLeakedBackup(t, dst)
 	})
 }
+
+func TestRebindDurableRootSnapshotPrivateStageWithBudget_LargeFormatJSON(t *testing.T) {
+	source := filepath.Join(t.TempDir(), "source")
+	d, err := Open(Options{
+		Dir:      source,
+		ValueLog: ValueLogOptions{PointerThreshold: 64},
+	})
+	if err != nil {
+		t.Fatalf("Open(source): %v", err)
+	}
+	want := bytes.Repeat([]byte("budget-fmt-"), 16)
+	pointers := appendPointersInNewSegment(t, source, 0, 1, 10000, 1, func(int) []byte { return want })
+	if err := d.RefreshValueLogSet(); err != nil {
+		_ = d.Close()
+		t.Fatalf("RefreshValueLogSet: %v", err)
+	}
+	b := d.NewBatch().(*Batch)
+	if err := b.SetPointer([]byte("k1"), pointers[0]); err != nil {
+		_ = b.Close()
+		_ = d.Close()
+		t.Fatalf("SetPointer: %v", err)
+	}
+	if err := b.WriteSync(); err != nil {
+		_ = b.Close()
+		_ = d.Close()
+		t.Fatalf("WriteSync: %v", err)
+	}
+	if err := b.Close(); err != nil {
+		_ = d.Close()
+		t.Fatalf("batch.Close: %v", err)
+	}
+	if err := d.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	copyDir := filepath.Join(t.TempDir(), "copy")
+	copySnapshotDirForRebindTest(t, source, copyDir)
+
+	// Pad format.json with valid trailing JSON whitespace so it exceeds 4 KiB
+	// and still parses cleanly via LoadFormatConfig.
+	fmtPath := formatConfigPath(copyDir)
+	origFmt, err := os.ReadFile(fmtPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	paddedFmt := append(bytes.TrimSpace(origFmt), bytes.Repeat([]byte(" "), 5000)...)
+	paddedFmt = append(paddedFmt, '\n')
+	if err := os.WriteFile(fmtPath, paddedFmt, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	idxInfo, err := os.Stat(filepath.Join(copyDir, indexFileName))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	origLink := snapshotRebindLinkFunc
+	snapshotRebindLinkFunc = func(string, string) error { return errors.ErrUnsupported }
+	t.Cleanup(func() { snapshotRebindLinkFunc = origLink })
+
+	// Budget covers index.db rebind copy + format.json backup copy, NOT the
+	// serialized replacement format.json write (actually test backup copy charged
+	// first and replacement charged second -> fails cleanly with budgetErr).
+	budgetErr := errors.New("rebind budget exceeded")
+	maxBytes := idxInfo.Size() + int64(len(paddedFmt)) + 10
+	var used int64
+	charge := func(n int64) error {
+		if n > maxBytes-used {
+			return budgetErr
+		}
+		used += n
+		return nil
+	}
+	err = RebindDurableRootSnapshotPrivateStageWithBudgetV1(context.Background(), copyDir, charge)
+	if !errors.Is(err, budgetErr) {
+		t.Fatalf("expected budgetErr when format.json backup + rewrite exceed budget, got %v (used=%d max=%d)", err, used, maxBytes)
+	}
+}

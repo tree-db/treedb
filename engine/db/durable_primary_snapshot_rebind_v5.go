@@ -23,7 +23,7 @@ import (
 // privately, flushed and validated before installation. No live DB may use this
 // operation. A process crash between the two renames leaves a fail-closed staged
 // directory; the snapshot installer never publishes it without successful rebind.
-func rebindDurablePrimarySnapshotLayoutV5(ctx context.Context, dir, sideRoot string, remotePaths map[string]struct{}, fc *crypto.FrameCipher, privateStage bool) error {
+func rebindDurablePrimarySnapshotLayoutV5(ctx context.Context, dir, sideRoot string, remotePaths map[string]struct{}, fc *crypto.FrameCipher, privateStage bool, charge func(int64) error) error {
 	paths := [2]string{filepath.Join(dir, indexFileName), filepath.Join(dir, primaryIndexFileName)}
 	var copies [2]string
 	var sizes [2]int64
@@ -35,6 +35,13 @@ func rebindDurablePrimarySnapshotLayoutV5(ctx context.Context, dir, sideRoot str
 		}
 	}()
 	for i, path := range paths {
+		if charge != nil {
+			if info, statErr := os.Stat(path); statErr == nil {
+				if err := charge(info.Size()); err != nil {
+					return err
+				}
+			}
+		}
 		name, size, err := copyPrimarySnapshotIndexV5(ctx, dir, path)
 		if err != nil {
 			return err
@@ -76,7 +83,7 @@ func rebindDurablePrimarySnapshotLayoutV5(ctx context.Context, dir, sideRoot str
 	// succeed. This is rollback custody, not a third recovery namespace or a
 	// live publication path.
 	formatPath := formatConfigPath(dir)
-	formatBackup, err := createOptionalSnapshotRollbackBackup(dir, ".primary-rebind-format-original-*", formatPath, privateStage, true)
+	formatBackup, err := createOptionalSnapshotRollbackBackup(dir, ".primary-rebind-format-original-*", formatPath, privateStage, true, charge)
 	if err != nil {
 		return err
 	}
@@ -85,7 +92,7 @@ func rebindDurablePrimarySnapshotLayoutV5(ctx context.Context, dir, sideRoot str
 			_ = formatBackup.discard()
 		}
 	}()
-	backup0, err := createSnapshotRollbackBackup(dir, ".primary-rebind-index-original-*", paths[0], privateStage, false)
+	backup0, err := createSnapshotRollbackBackup(dir, ".primary-rebind-index-original-*", paths[0], privateStage, false, charge)
 	if err != nil {
 		return err
 	}
@@ -94,7 +101,7 @@ func rebindDurablePrimarySnapshotLayoutV5(ctx context.Context, dir, sideRoot str
 			_ = backup0.discard()
 		}
 	}()
-	backup1, err := createSnapshotRollbackBackup(dir, ".primary-rebind-original-*", paths[1], privateStage, false)
+	backup1, err := createSnapshotRollbackBackup(dir, ".primary-rebind-original-*", paths[1], privateStage, false, charge)
 	if err != nil {
 		var cleanupErr error
 		if backup0.moved {
@@ -146,7 +153,7 @@ func rebindDurablePrimarySnapshotLayoutV5(ctx context.Context, dir, sideRoot str
 		return errors.Join(walErr, rollback)
 	}
 	if newStoreID != 0 {
-		if err = updateFormatConfigStoreID(dir, newStoreID); err != nil {
+		if err = updateFormatConfigStoreIDWithCharge(dir, newStoreID, charge); err != nil {
 			var formatRollbackErr error
 			if formatBackup != nil && atomicfile.ReplacementMayHaveCommitted(err) {
 				formatRollbackErr = formatBackup.restore()

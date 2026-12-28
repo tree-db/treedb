@@ -1276,8 +1276,7 @@ func TestStageSnapshot_ValidityMarkerRejectsFIFOAndDanglingSymlink(t *testing.T)
 	}
 	done := make(chan error, 1)
 	go func() {
-		_, err := readValidityMarkerStrict(fifoDir)
-		done <- err
+		done <- checkLocalMaterializedSnapshot(fifoDir)
 	}()
 	select {
 	case err := <-done:
@@ -1285,7 +1284,7 @@ func TestStageSnapshot_ValidityMarkerRejectsFIFOAndDanglingSymlink(t *testing.T)
 			t.Fatal("expected error reading FIFO validity marker, got nil")
 		}
 	case <-time.After(2 * time.Second):
-		t.Fatal("readValidityMarkerStrict blocked on FIFO validity marker")
+		t.Fatal("checkLocalMaterializedSnapshot blocked on FIFO validity marker")
 	}
 
 	// (b) Dangling symlink at .objstore_valid.json must fail closed (not treated as absent).
@@ -1293,7 +1292,176 @@ func TestStageSnapshot_ValidityMarkerRejectsFIFOAndDanglingSymlink(t *testing.T)
 	if err := os.Symlink(filepath.Join(symDir, "missing-target"), filepath.Join(symDir, validityMarkerFileName)); err != nil {
 		t.Fatal(err)
 	}
-	if marker, err := readValidityMarkerStrict(symDir); err == nil {
-		t.Fatalf("expected error reading dangling symlink validity marker, got marker=%+v", marker)
+	if err := checkLocalMaterializedSnapshot(symDir); err == nil {
+		t.Fatal("expected error reading dangling symlink validity marker, got nil")
+	}
+
+	// (c) Valid local marker with empty remote arrays passes; remote-backed and
+	// malformed/trailing-garbage/oversized markers fail closed.
+	validDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(validDir, validityMarkerFileName), []byte(`{"snapshot_id":"s1","hybrid":false,"remote_segments":[],"remote_column_assets":[]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := checkLocalMaterializedSnapshot(validDir); err != nil {
+		t.Fatalf("expected clean local validity marker to pass, got %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(validDir, validityMarkerFileName), []byte(`{"snapshot_id":"s1"}{"extra":true}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := checkLocalMaterializedSnapshot(validDir); err == nil {
+		t.Fatal("expected trailing JSON garbage in validity marker to fail closed")
+	}
+	origCap := maxValidityMarkerBytes
+	maxValidityMarkerBytes = 32
+	t.Cleanup(func() { maxValidityMarkerBytes = origCap })
+	if err := os.WriteFile(filepath.Join(validDir, validityMarkerFileName), []byte(`{"snapshot_id":"`+strings.Repeat("x", 64)+`"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := checkLocalMaterializedSnapshot(validDir); err == nil || !strings.Contains(err.Error(), "exceeds maximum size") {
+		t.Fatalf("expected oversized validity marker error, got %v", err)
+	}
+}
+
+func TestStageSnapshot_CleanupOnErrorHonorsCanceledContext(t *testing.T) {
+	base := t.TempDir()
+	dbDir := filepath.Join(base, "db")
+	d := openStagingTestDB(t, dbDir)
+	defer func() { _ = d.Close() }()
+
+	stagingRoot := filepath.Join(base, "stage-root")
+	if err := os.MkdirAll(stagingRoot, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var (
+		releaseEx   func()
+		cleanupErrs []error
+	)
+	verifyErr := errors.New("verify failed")
+	done := make(chan error, 1)
+	go func() {
+		_, _, err := StageSnapshotDir(ctx, dbDir, StageDirOptions{
+			StagingRoot: stagingRoot,
+			Checkpoint:  func(context.Context) error { return d.Checkpoint() },
+			VerifySnapshot: func(context.Context, string) error {
+				rel, acq, rErr := acquireStagingRootLock(context.Background(), stagingRoot, true)
+				if rErr != nil || !acq {
+					t.Errorf("acquireStagingRootLock(exclusive): acq=%t err=%v", acq, rErr)
+				} else {
+					releaseEx = rel
+				}
+				cancel()
+				return verifyErr
+			},
+			OnCleanupError: func(e error) { cleanupErrs = append(cleanupErrs, e) },
+		})
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if !errors.Is(err, verifyErr) {
+			if releaseEx != nil {
+				releaseEx()
+			}
+			t.Fatalf("expected verifyErr, got %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		if releaseEx != nil {
+			releaseEx()
+		}
+		t.Fatal("StageSnapshotDir cleanupOnError blocked despite canceled context")
+	}
+	if len(cleanupErrs) != 1 || !errors.Is(cleanupErrs[0], context.Canceled) {
+		if releaseEx != nil {
+			releaseEx()
+		}
+		t.Fatalf("expected context.Canceled reported to OnCleanupError, got %v", cleanupErrs)
+	}
+	if releaseEx != nil {
+		releaseEx()
+	}
+	removed, sweepErr := SweepStaleSnapshotStageDirs(stagingRoot)
+	if sweepErr != nil || removed != 1 {
+		t.Fatalf("expected sweeper to reclaim canceled-cleanup stage (1, nil), got (%d, %v)", removed, sweepErr)
+	}
+}
+
+func TestSweepStaleSnapshotStageDirs_CrashAfterOwnerBeforeRenameAndOversizedOwner(t *testing.T) {
+	stagingRoot := filepath.Join(t.TempDir(), "stage-root")
+	if err := os.MkdirAll(stagingRoot, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	// (a) Simulate crash after writing .owner BEFORE Renameat: empty wrapper + .owner
+	// are removed, while the original stage and its .lock remain intact.
+	origBase := "treedb-snap-prerename"
+	origStage := filepath.Join(stagingRoot, origBase)
+	if err := os.MkdirAll(origStage, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	nonce, unlock, err := acquireStageDirLock(origStage)
+	if err != nil {
+		t.Fatal(err)
+	}
+	unlock()
+	reapBase := ".treedb-reap-prerename-0"
+	reapDir := filepath.Join(stagingRoot, reapBase)
+	if err := os.MkdirAll(reapDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	reapInfo, err := os.Lstat(reapDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stageInfo, err := os.Lstat(origStage)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reapSys := reapInfo.Sys().(*syscall.Stat_t)
+	stageSys := stageInfo.Sys().(*syscall.Stat_t)
+	rec := stageReapOwnerRecord{
+		reapDev:   uint64(reapSys.Dev),
+		reapIno:   uint64(reapSys.Ino),
+		stageDev:  uint64(stageSys.Dev),
+		stageIno:  uint64(stageSys.Ino),
+		stageBase: origBase,
+		nonce:     nonce,
+	}
+	if err := os.WriteFile(stageReapOwnerPath(reapDir), []byte(formatStageReapOwnerRecord(rec)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if swept, err := sweepQuarantineDirUnix(stagingRoot, reapBase); err != nil || swept {
+		t.Fatalf("sweepQuarantineDirUnix = (%t, %v), want (false, nil)", swept, err)
+	}
+	for _, gone := range []string{reapDir, stageReapOwnerPath(reapDir)} {
+		if _, statErr := os.Stat(gone); !os.IsNotExist(statErr) {
+			t.Fatalf("expected %q removed, stat err=%v", gone, statErr)
+		}
+	}
+	for _, kept := range []string{origStage, stageOwnerLockPath(origStage)} {
+		if _, statErr := os.Stat(kept); statErr != nil {
+			t.Fatalf("expected original %q preserved after pre-rename crash recovery, stat err=%v", kept, statErr)
+		}
+	}
+
+	// (b) Oversized .owner file (> maxStageOwnerRecordBytes) is rejected without unbounded read.
+	bigReap := filepath.Join(stagingRoot, ".treedb-reap-oversized-0")
+	if err := os.MkdirAll(bigReap, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	bigOwner := stageReapOwnerPath(bigReap)
+	if err := os.WriteFile(bigOwner, []byte(strings.Repeat("a", maxStageOwnerRecordBytes+128)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := readOptionalRegularFile(bigOwner, maxStageOwnerRecordBytes); err == nil || !strings.Contains(err.Error(), "exceeds maximum size") {
+		t.Fatalf("expected oversized .owner error, got %v", err)
+	}
+	if swept, err := sweepQuarantineDirUnix(stagingRoot, filepath.Base(bigReap)); err != nil || swept {
+		t.Fatalf("expected oversized .owner wrapper skipped (false, nil), got (%t, %v)", swept, err)
+	}
+	if _, statErr := os.Stat(bigReap); statErr != nil {
+		t.Fatalf("expected wrapper with oversized .owner preserved, stat err=%v", statErr)
 	}
 }

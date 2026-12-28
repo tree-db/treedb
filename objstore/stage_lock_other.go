@@ -13,12 +13,13 @@ import (
 )
 
 const (
-	stageDirLockSupported   = false
-	stagingRootLockFileName = ".treedb-objstore-staging.root.lock"
-	stageOwnerMarkerPrefix  = "treedb-objstore-stage-v1\n"
-	stageNonceFileName      = ".treedb-stage-nonce"
-	stageNonceBytes         = 16
-	stageNonceHexLen        = stageNonceBytes * 2
+	stageDirLockSupported    = false
+	stagingRootLockFileName  = ".treedb-objstore-staging.root.lock"
+	stageOwnerMarkerPrefix   = "treedb-objstore-stage-v1\n"
+	stageNonceFileName       = ".treedb-stage-nonce"
+	stageNonceBytes          = 16
+	stageNonceHexLen         = stageNonceBytes * 2
+	maxStageOwnerRecordBytes = 4096
 )
 
 var errStageDirLockUnsupported = errors.New("objstore: stage directory flock is unsupported on this platform")
@@ -40,7 +41,7 @@ func checkStagingRootReadableForCleanup(string) error {
 	return nil
 }
 
-func readOptionalRegularFile(path string) ([]byte, bool, error) {
+func openOptionalRegularFile(path string) (*os.File, bool, error) {
 	linfo, err := os.Lstat(path)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
@@ -58,13 +59,36 @@ func readOptionalRegularFile(path string) ([]byte, bool, error) {
 		}
 		return nil, false, err
 	}
-	defer f.Close()
 	finfo, err := f.Stat()
 	if err != nil {
+		_ = f.Close()
 		return nil, false, err
 	}
 	if !finfo.Mode().IsRegular() || !os.SameFile(linfo, finfo) {
+		_ = f.Close()
 		return nil, false, fmt.Errorf("objstore: %q changed during read", path)
+	}
+	return f, true, nil
+}
+
+func readOptionalRegularFile(path string, maxBytes int64) ([]byte, bool, error) {
+	f, exists, err := openOptionalRegularFile(path)
+	if err != nil || !exists {
+		return nil, exists, err
+	}
+	defer f.Close()
+	if maxBytes > 0 {
+		if info, statErr := f.Stat(); statErr == nil && info.Size() > maxBytes {
+			return nil, false, fmt.Errorf("objstore: %q exceeds maximum size %d bytes", path, maxBytes)
+		}
+		data, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
+		if err != nil {
+			return nil, false, err
+		}
+		if int64(len(data)) > maxBytes {
+			return nil, false, fmt.Errorf("objstore: %q exceeds maximum size %d bytes", path, maxBytes)
+		}
+		return data, true, nil
 	}
 	data, err := io.ReadAll(f)
 	if err != nil {

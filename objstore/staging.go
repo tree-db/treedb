@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
-	"math"
 	"os"
 	"path"
 	"path/filepath"
@@ -31,6 +30,7 @@ var (
 	errUnfinishedIndexSwap   = errors.New("objstore: unfinished index swap artifact present")
 	sameFileFunc             = os.SameFile
 	removeStageOwnerLockFunc = os.Remove
+	maxValidityMarkerBytes   = int64(64 << 20)
 
 	indexSwapArtifactNames = []string{
 		"index.db.new",
@@ -375,30 +375,161 @@ func checkNoUnfinishedIndexSwap(dir string) error {
 	return nil
 }
 
-func readValidityMarkerStrict(dir string) (*localValidityMarker, error) {
-	raw, exists, err := readOptionalRegularFile(filepath.Join(dir, validityMarkerFileName))
+type cappedReader struct {
+	r     io.Reader
+	limit int64
+	read  int64
+}
+
+func (c *cappedReader) Read(p []byte) (int, error) {
+	if c.limit > 0 && c.read >= c.limit {
+		var probe [1]byte
+		n, err := c.r.Read(probe[:])
+		if n > 0 {
+			return 0, fmt.Errorf("objstore: validity marker exceeds maximum size %d bytes", c.limit)
+		}
+		return 0, err
+	}
+	if c.limit > 0 && int64(len(p)) > c.limit-c.read {
+		p = p[:c.limit-c.read]
+	}
+	n, err := c.r.Read(p)
+	c.read += int64(n)
+	return n, err
+}
+
+func skipJSONValue(dec *json.Decoder) (nonEmptyArray bool, err error) {
+	tok, err := dec.Token()
 	if err != nil {
-		return nil, fmt.Errorf("objstore: read validity marker in %q: %w", dir, err)
+		return false, err
 	}
-	if !exists {
-		return nil, nil
+	delim, ok := tok.(json.Delim)
+	if !ok {
+		return false, nil
 	}
-	var marker localValidityMarker
-	if err := json.Unmarshal(raw, &marker); err != nil {
-		return nil, fmt.Errorf("objstore: decode validity marker in %q: %w", dir, err)
+	switch delim {
+	case '[':
+		for dec.More() {
+			nonEmptyArray = true
+			if _, err := skipJSONValue(dec); err != nil {
+				return false, err
+			}
+		}
+		end, err := dec.Token()
+		if err != nil {
+			return false, err
+		}
+		if end != json.Delim(']') {
+			return false, fmt.Errorf("unexpected JSON token %v, want ]", end)
+		}
+		return nonEmptyArray, nil
+	case '{':
+		for dec.More() {
+			k, err := dec.Token()
+			if err != nil {
+				return false, err
+			}
+			if _, ok := k.(string); !ok {
+				return false, fmt.Errorf("expected JSON object key, got %T", k)
+			}
+			if _, err := skipJSONValue(dec); err != nil {
+				return false, err
+			}
+		}
+		end, err := dec.Token()
+		if err != nil {
+			return false, err
+		}
+		if end != json.Delim('}') {
+			return false, fmt.Errorf("unexpected JSON token %v, want }", end)
+		}
+		return false, nil
+	default:
+		return false, fmt.Errorf("unexpected JSON delimiter %v", delim)
 	}
-	return &marker, nil
+}
+
+func checkValidityMarkerRemoteBacked(r io.Reader) (bool, error) {
+	dec := json.NewDecoder(&cappedReader{r: r, limit: maxValidityMarkerBytes})
+	tok, err := dec.Token()
+	if err != nil {
+		return false, err
+	}
+	if tok != json.Delim('{') {
+		return false, fmt.Errorf("expected JSON object, got %v", tok)
+	}
+	remoteBacked := false
+	for dec.More() {
+		keyTok, err := dec.Token()
+		if err != nil {
+			return false, err
+		}
+		key, ok := keyTok.(string)
+		if !ok {
+			return false, fmt.Errorf("expected JSON object key, got %T", keyTok)
+		}
+		switch key {
+		case "hybrid":
+			valTok, err := dec.Token()
+			if err != nil {
+				return false, err
+			}
+			if b, ok := valTok.(bool); ok {
+				if b {
+					remoteBacked = true
+				}
+			} else if valTok != nil {
+				return false, fmt.Errorf("expected bool for hybrid, got %T", valTok)
+			}
+		case "remote_segments", "remote_column_assets":
+			nonEmpty, err := skipJSONValue(dec)
+			if err != nil {
+				return false, err
+			}
+			if nonEmpty {
+				remoteBacked = true
+			}
+		default:
+			if _, err := skipJSONValue(dec); err != nil {
+				return false, err
+			}
+		}
+	}
+	end, err := dec.Token()
+	if err != nil {
+		return false, err
+	}
+	if end != json.Delim('}') {
+		return false, fmt.Errorf("expected }, got %v", end)
+	}
+	if trailing, err := dec.Token(); err != io.EOF {
+		if err != nil {
+			return false, err
+		}
+		return false, fmt.Errorf("unexpected trailing JSON token %v", trailing)
+	}
+	return remoteBacked, nil
 }
 
 func checkLocalMaterializedSnapshot(dir string) error {
-	marker, err := readValidityMarkerStrict(dir)
+	f, exists, err := openOptionalRegularFile(filepath.Join(dir, validityMarkerFileName))
 	if err != nil {
-		return err
+		return fmt.Errorf("objstore: read validity marker in %q: %w", dir, err)
 	}
-	if marker == nil {
+	if !exists {
 		return nil
 	}
-	if marker.Hybrid || len(marker.RemoteSegments) > 0 || len(marker.RemoteColumnAssets) > 0 {
+	defer f.Close()
+	if maxValidityMarkerBytes > 0 {
+		if info, statErr := f.Stat(); statErr == nil && info.Size() > maxValidityMarkerBytes {
+			return fmt.Errorf("objstore: read validity marker in %q: exceeds maximum size %d bytes", dir, maxValidityMarkerBytes)
+		}
+	}
+	remoteBacked, err := checkValidityMarkerRemoteBacked(f)
+	if err != nil {
+		return fmt.Errorf("objstore: decode validity marker in %q: %w", dir, err)
+	}
+	if remoteBacked {
 		return fmt.Errorf("objstore: snapshot source %q is remote-backed; materialize locally via RestoreSnapshot before staging", dir)
 	}
 	return nil
@@ -670,7 +801,7 @@ func StageSnapshotDir(ctx context.Context, dbDir string, opts StageDirOptions) (
 		reapEntry   string
 	)
 	lockPath := stageOwnerLockPath(stageRootDir)
-	cleanup = func() {
+	cleanupWithCtx := func(cleanCtx context.Context) {
 		var reportErr error
 		cleanupMu.Lock()
 		if dirRemoved && lockRemoved {
@@ -682,7 +813,7 @@ func StageSnapshotDir(ctx context.Context, dbDir string, opts StageDirOptions) (
 			if hasSiblingLock {
 				// Coordinate quarantine wrapper creation and move against
 				// SweepStaleSnapshotStageDirs's exclusive root lock.
-				rel, _, rErr := acquireStagingRootLock(context.Background(), lockRoot, false)
+				rel, _, rErr := acquireStagingRootLock(cleanCtx, lockRoot, false)
 				if rErr != nil {
 					cleanupMu.Unlock()
 					if opts.OnCleanupError != nil {
@@ -725,13 +856,15 @@ func StageSnapshotDir(ctx context.Context, dbDir string, opts StageDirOptions) (
 			opts.OnCleanupError(reportErr)
 		}
 	}
+	cleanup = func() { cleanupWithCtx(context.Background()) }
 
 	// On error returns, StageSnapshotDir does not return cleanup to the caller.
-	// If removal fails transiently, release the stage owner lock fd while
-	// leaving the .lock marker and nonce intact so SweepStaleSnapshotStageDirs
-	// can reclaim the directory immediately.
+	// Pass StageSnapshotDir's context so waiting for the shared root lock
+	// honors cancellation; if removal fails transiently, release the stage owner
+	// lock fd while leaving the .lock marker and nonce intact so
+	// SweepStaleSnapshotStageDirs can reclaim the directory immediately.
 	cleanupOnError := func() {
-		cleanup()
+		cleanupWithCtx(ctx)
 		cleanupMu.Lock()
 		stillDirty := !(dirRemoved && lockRemoved)
 		cleanupMu.Unlock()
@@ -868,36 +1001,6 @@ func StageSnapshotDir(ctx context.Context, dbDir string, opts StageDirOptions) (
 	return "", nil, fmt.Errorf("objstore: stage live snapshot after %d attempts: %w", maxLiveSnapshotStageAttempts, lastErr)
 }
 
-const rebindMetadataMarginBytes int64 = 4 << 10
-
-func reserveRebindBudget(stageDir string, budget *stagingByteBudget) error {
-	if budget == nil || budget.max <= 0 {
-		return nil
-	}
-	var total int64
-	for _, rel := range []string{"index.db", "index.db.primary", "format.json"} {
-		info, err := os.Stat(filepath.Join(stageDir, rel))
-		if err != nil {
-			if errors.Is(err, os.ErrNotExist) {
-				continue
-			}
-			return fmt.Errorf("objstore: stat %q for rebind budget: %w", rel, err)
-		}
-		if info.Mode().IsRegular() {
-			sz := info.Size()
-			if sz > math.MaxInt64-total {
-				return fmt.Errorf("%w: rebind budget overflow for %q", ErrStagingBudgetExceeded, rel)
-			}
-			total += sz
-		}
-	}
-	if total > math.MaxInt64-rebindMetadataMarginBytes {
-		return fmt.Errorf("%w: rebind budget overflow", ErrStagingBudgetExceeded)
-	}
-	total += rebindMetadataMarginBytes
-	return budget.add(total, "durable-root-rebind")
-}
-
 type verifierCallbackError struct {
 	err error
 }
@@ -906,18 +1009,20 @@ func (e *verifierCallbackError) Error() string { return e.err.Error() }
 func (e *verifierCallbackError) Unwrap() error { return e.err }
 
 func verifyPrivateStagedCopy(ctx context.Context, stageDir string, budget *stagingByteBudget, label string, verifyFn func(context.Context, string) error) error {
-	// Charge the durable-root rebind upper bound against the shared byte budget
-	// before rebinding creates a second copy of index.db/index.db.primary and
-	// potentially rewrites format.json.
-	if err := reserveRebindBudget(stageDir, budget); err != nil {
-		return err
+	// Charge exact bytes before each rebind copy, format.json backup copy, and
+	// serialized replacement format.json write against the shared byte budget.
+	var charge func(int64) error
+	if budget != nil && budget.max > 0 {
+		charge = func(n int64) error {
+			return budget.add(n, "durable-root-rebind")
+		}
 	}
 	// Rebind durable-root physical identities inside the private stageDir copy
 	// so engine verification opens the copied files rather than rejecting them
 	// for differing from the source directory's inodes. Never touch the source.
 	// Uses inode-preserving move fallback (and copy fallback for format.json)
 	// if the staging filesystem rejects hard links.
-	if err := db.RebindDurableRootSnapshotPrivateStageV1(ctx, stageDir); err != nil {
+	if err := db.RebindDurableRootSnapshotPrivateStageWithBudgetV1(ctx, stageDir, charge); err != nil {
 		return fmt.Errorf("objstore: verify %s copy: %w", label, err)
 	}
 	if verifyFn != nil {

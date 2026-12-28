@@ -567,6 +567,7 @@ func TestProjectedDictMeta_PartAndZeroCopyScans_AllModes(t *testing.T) {
 							return true, nil
 						},
 						nil,
+						nil,
 						func(_ int, outB *ProjectedColumnBatch) error {
 							outVisited++
 							for _, ci := range []int{1, 2} {

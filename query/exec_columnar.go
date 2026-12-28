@@ -1484,7 +1484,7 @@ func (cp *CompiledPlan) execColumnarGroupBy(
 	if isCountOnlyFastPath && maxScan <= 0 && len(zonePreds) > 0 && fastFilterHasDictPred(fastFilter) {
 		filteredZone := make([]collections.ColumnZonePredicate, 0, len(zonePreds))
 		for _, zp := range zonePreds {
-			if zp.Op != collections.ColumnZoneOpLike {
+			if !(zp.Op == collections.ColumnZoneOpLike && !zp.Negated) {
 				filteredZone = append(filteredZone, zp)
 			}
 		}

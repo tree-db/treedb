@@ -14857,6 +14857,7 @@ func typedColumnAdapterScanZeroCopyGranulesWithPreFilter(
 	workerID int,
 	preFilterGranule func(workerID int, batch *ProjectedColumnBatch) (bool, error),
 	partDictFilter func(workerID int, generation, partID uint64, partIdx int, lookup func(colName string) (ProjectedColumnSlice, bool)) bool,
+	verifyPayloadData func() error,
 	fn func(workerID int, batch *ProjectedColumnBatch) error,
 ) (typedColumnZeroCopyPreFilterScanResult, error) {
 	if parsed == nil || parsed.part == nil || parsed.part.Part == nil || !cacheable || cache == nil || !cache.enabled() ||
@@ -15249,6 +15250,13 @@ func typedColumnAdapterScanZeroCopyGranulesWithPreFilter(
 					}
 					preScratch.zcColIDs[i] = cache.internCol(preScratch.zcCols[i].Definition.Name)
 				}
+			}
+			if verifyPayloadData != nil {
+				unlockPrune()
+				if err := verifyPayloadData(); err != nil {
+					return res, err
+				}
+				lockPrune()
 			}
 			for i, name := range payloadNames {
 				if len(skipPayload) > i && skipPayload[i] {

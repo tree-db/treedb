@@ -242,11 +242,13 @@ type ColumnarBatchScanOptions struct {
 	// borrowing is unavailable, ScanProjectedColumnsParallel transparently falls
 	// back to the part-level PREWHERE path while preserving exact row parity.
 	PreFilterGranule func(workerID int, batch *ProjectedColumnBatch) (keep bool, err error)
-	// PartDictFilter, when non-nil, is invoked once per surviving part after
-	// string dictionaries are decoded (and before row codes or payload blocks
-	// are decoded). lookup returns a read-only dictionary-only ProjectedColumnSlice
+	// PartDictFilter, when non-nil, is invoked after string dictionaries are
+	// decoded (and again after payload dictionary decode on PREWHERE paths that
+	// decode additional payload dictionaries), before borrowing payload row
+	// codes or blocks. Implementations must be idempotent per (partIdx, colName).
+	// lookup returns a read-only dictionary-only ProjectedColumnSlice
 	// (DictArena/DictOffsets or Dict) for colName, or ok=false if unavailable.
-	// Returning false prunes the part immediately without decoding row codes.
+	// Returning false prunes the part immediately without decoding payload rows.
 	PartDictFilter func(workerID int, generation, partID uint64, partIdx int, lookup func(colName string) (ProjectedColumnSlice, bool)) bool
 	// FilterOnlyColumns, when non-empty (len == len(columnNames)), marks columns
 	// projected solely for evaluating ZonePredicates (never read by fn for output,
@@ -1884,17 +1886,19 @@ func (c *Collection) ScanProjectedColumnsParallel(
 
 		if hasPreFilterGranule && !opts.IncludeDocIDs && cacheable && len(preNames) > 0 && !partMissingAny {
 			preFilterGranuleFn := opts.PreFilterGranule
+			var verifyPayloadData func() error
 			if usedLazy && pview.sectionScoped && lc != nil {
 				if err := verifyColumnPartProjectedColumnSections(&ws.rc, task.typedRef.Ref, pview, parsed.image, part, lc, preNames, skipPre); err != nil {
 					setErr(fmt.Errorf("collections: columnar scan prefilter verify generation=%d part_id=%d: %w", task.typedRef.Ref.Generation, task.typedRef.Ref.PartID, err))
 					return false
 				}
 				if len(payloadNames) > 0 || len(payloadDictModes) > 0 {
-					payloadVerified := false
+					payloadDictsVerified := false
+					payloadDataVerified := false
 					origPreFilterGranule := opts.PreFilterGranule
 					preFilterGranuleFn = func(wID int, b *ProjectedColumnBatch) (bool, error) {
 						keep, err := origPreFilterGranule(wID, b)
-						if err != nil || !keep || payloadVerified {
+						if err != nil || !keep || payloadDictsVerified {
 							return keep, err
 						}
 						if len(payloadDictModes) > 0 {
@@ -1902,13 +1906,20 @@ func (c *Collection) ScanProjectedColumnsParallel(
 								return false, fmt.Errorf("collections: columnar scan payload dictionaries verify generation=%d part_id=%d: %w", task.typedRef.Ref.Generation, task.typedRef.Ref.PartID, vErr)
 							}
 						}
-						if len(payloadNames) > 0 {
-							if vErr := verifyColumnPartProjectedColumnSections(&ws.rc, task.typedRef.Ref, pview, parsed.image, part, lc, payloadNames, skipPayload); vErr != nil {
-								return false, fmt.Errorf("collections: columnar scan payload verify generation=%d part_id=%d: %w", task.typedRef.Ref.Generation, task.typedRef.Ref.PartID, vErr)
-							}
-						}
-						payloadVerified = true
+						payloadDictsVerified = true
 						return true, nil
+					}
+					if len(payloadNames) > 0 {
+						verifyPayloadData = func() error {
+							if payloadDataVerified {
+								return nil
+							}
+							if vErr := verifyColumnPartProjectedColumnSections(&ws.rc, task.typedRef.Ref, pview, parsed.image, part, lc, payloadNames, skipPayload); vErr != nil {
+								return fmt.Errorf("collections: columnar scan payload verify generation=%d part_id=%d: %w", task.typedRef.Ref.Generation, task.typedRef.Ref.PartID, vErr)
+							}
+							payloadDataVerified = true
+							return nil
+						}
 					}
 				}
 			}
@@ -1942,6 +1953,7 @@ func (c *Collection) ScanProjectedColumnsParallel(
 				workerID,
 				preFilterGranuleFn,
 				opts.PartDictFilter,
+				verifyPayloadData,
 				fn,
 			)
 			if zcPreRes.used {

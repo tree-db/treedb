@@ -1709,6 +1709,12 @@ func buildCreateTableMetaWithProfile(
 			if hasDocConstraint && len(stmt.Columns) > 0 {
 				cols := make([]collections.DocumentColumnConstraint, len(stmt.Columns))
 				for i, col := range stmt.Columns {
+					if mappedCols[i].arrayElemType != "" || strings.Contains(col.TypeName, "[]") {
+						return &SQLStateError{
+							Code:    "0A000",
+							Message: fmt.Sprintf("array column %q is not supported on ENGINE = document table with document_constraints", col.Name),
+						}
+					}
 					cols[i] = collections.DocumentColumnConstraint{
 						Name:          col.Name,
 						Type:          mappedCols[i].rowType,
@@ -6400,6 +6406,12 @@ func appendDocumentConstraintForAlter(
 		}
 	}
 	if nextDC != nil {
+		if mc.arrayElemType != "" || strings.Contains(colDef.TypeName, "[]") {
+			return nil, &SQLStateError{
+				Code:    "0A000",
+				Message: fmt.Sprintf("array column %q is not supported on ENGINE = document table with document_constraints", colDef.Name),
+			}
+		}
 		if err := collections.ValidateDocumentConstraints(nextDC); err != nil {
 			return nil, err
 		}

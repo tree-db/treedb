@@ -307,6 +307,53 @@ func TestSQLDocumentTableRejectsPrimaryKey(t *testing.T) {
 				cleanup()
 				t.Fatalf("expected PRIMARY KEY rejection on ALTER TABLE ENGINE = document, got %v", err)
 			}
+			// Array columns cannot be represented faithfully in DocumentConstraints yet and must fail closed with 0A000.
+			if _, err := db.Exec(`CREATE TABLE bad_arr_doc (id INT PRIMARY KEY, tags INT[]) ENGINE = document` + tc.withOpt); err == nil {
+				_ = db.Close()
+				cleanup()
+				t.Fatalf("expected 0A000 error for array column on constrained ENGINE = document CREATE TABLE")
+			} else {
+				var se *tdbsql.SQLStateError
+				if !errors.As(err, &se) || se.Code != "0A000" {
+					_ = db.Close()
+					cleanup()
+					t.Fatalf("expected SQLSTATE 0A000 for array column on CREATE TABLE, got %v", err)
+				}
+			}
+			if _, err := db.Exec(`ALTER TABLE doc_pk ADD COLUMN tags INT[]`); err == nil {
+				_ = db.Close()
+				cleanup()
+				t.Fatalf("expected 0A000 error for array column on constrained ENGINE = document ALTER TABLE")
+			} else {
+				var se *tdbsql.SQLStateError
+				if !errors.As(err, &se) || se.Code != "0A000" {
+					_ = db.Close()
+					cleanup()
+					t.Fatalf("expected SQLSTATE 0A000 for array column on ALTER TABLE, got %v", err)
+				}
+			}
+			if tc.name != "template_v1" {
+				txArr, err := db.Begin()
+				if err != nil {
+					_ = db.Close()
+					cleanup()
+					t.Fatalf("Begin txArr: %v", err)
+				}
+				if _, err := txArr.Exec(`ALTER TABLE doc_pk ADD COLUMN tags INT[]`); err == nil {
+					_ = txArr.Rollback()
+					_ = db.Close()
+					cleanup()
+					t.Fatalf("expected 0A000 error for array column on constrained ENGINE = document tx ALTER TABLE")
+				} else {
+					var se *tdbsql.SQLStateError
+					_ = txArr.Rollback()
+					if !errors.As(err, &se) || se.Code != "0A000" {
+						_ = db.Close()
+						cleanup()
+						t.Fatalf("expected SQLSTATE 0A000 for array column on tx ALTER TABLE, got %v", err)
+					}
+				}
+			}
 
 			if err := db.Close(); err != nil {
 				cleanup()

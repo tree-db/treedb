@@ -3392,11 +3392,19 @@ func readColumnPhysicalAssetFromManager(rootDir string, ref ColumnAssetRef) ([]b
 	return readColumnPhysicalAssetFromManagerInto(rootDir, ref, nil)
 }
 
+func readColumnPhysicalAssetFromManagerWithCipher(rootDir string, ref ColumnAssetRef, cipher *crypto.FrameCipher) ([]byte, error) {
+	return readColumnPhysicalAssetFromManagerIntoWithIntegrityAndCipher(rootDir, ref, nil, ColumnAssetReadIntegrityVerify, cipher)
+}
+
 func readColumnPhysicalAssetFromManagerInto(rootDir string, ref ColumnAssetRef, dst []byte) ([]byte, error) {
 	return readColumnPhysicalAssetFromManagerIntoWithIntegrity(rootDir, ref, dst, ColumnAssetReadIntegrityVerify)
 }
 
 func readColumnPhysicalAssetFromManagerIntoWithIntegrity(rootDir string, ref ColumnAssetRef, dst []byte, integrity ColumnAssetReadIntegrity) ([]byte, error) {
+	return readColumnPhysicalAssetFromManagerIntoWithIntegrityAndCipher(rootDir, ref, dst, integrity, nil)
+}
+
+func readColumnPhysicalAssetFromManagerIntoWithIntegrityAndCipher(rootDir string, ref ColumnAssetRef, dst []byte, integrity ColumnAssetReadIntegrity, cipher *crypto.FrameCipher) ([]byte, error) {
 	if err := validateColumnAssetRefForPlan(ref); err != nil {
 		return nil, err
 	}
@@ -3433,7 +3441,7 @@ func readColumnPhysicalAssetFromManagerIntoWithIntegrity(rootDir string, ref Col
 			return nil, err
 		}
 		if hasColumnAssetEncryptedEnvelope(raw) {
-			return OpenColumnAssetBlock(columnAssetCipherForRoot(rootDir), ref.FileID, ref.Offset, raw)
+			return OpenColumnAssetBlock(columnAssetCipherOrRoot(cipher, rootDir), ref.FileID, ref.Offset, raw)
 		}
 		return raw, nil
 	}
@@ -3457,7 +3465,7 @@ func readColumnPhysicalAssetFromManagerIntoWithIntegrity(rootDir string, ref Col
 		return nil, err
 	}
 	if hasColumnAssetEncryptedEnvelope(raw) {
-		return OpenColumnAssetBlock(columnAssetCipherForRoot(rootDir), ref.FileID, ref.Offset, raw)
+		return OpenColumnAssetBlock(columnAssetCipherOrRoot(cipher, rootDir), ref.FileID, ref.Offset, raw)
 	}
 	return raw, nil
 }

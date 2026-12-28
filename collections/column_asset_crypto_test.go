@@ -633,4 +633,25 @@ func TestColumnAssetEncryptionReadOnlyConflictingSecondReaderIsolation(t *testin
 	if got := (columnHNSWSearchPackDecodeOptions{DecryptRootDir: ro1.ColumnAssetRootDir()}).decryptCipher(); got == ro1.FrameCipher() {
 		t.Fatal("expected fallback without DecryptCipher to resolve the directory-wide cipher")
 	}
+
+	// Verify direct manager read, quantized-asset resource read, and vector
+	// partition directory asset read all honor ro1.FrameCipher() while ro2
+	// shadows keyID=2.
+	if gotMgr, err := readColumnPhysicalAssetFromManagerWithCipher(ro1.ColumnAssetRootDir(), ref, ro1.FrameCipher()); err != nil || !bytes.Equal(gotMgr, plain) {
+		t.Fatalf("readColumnPhysicalAssetFromManagerWithCipher = (%q, %v), want %q", gotMgr, err, plain)
+	}
+	qRaw, qRes, _, err := readColumnVectorGraphQuantizedAssetResourceBytesWithSourceAccessAndCipher(context.Background(), ro1.ColumnAssetRootDir(), ref, nil, ro1.FrameCipher())
+	if err != nil {
+		t.Fatalf("readColumnVectorGraphQuantizedAssetResourceBytesWithSourceAccessAndCipher: %v", err)
+	}
+	if !bytes.Equal(qRaw, plain) {
+		_ = qRes.close()
+		t.Fatalf("quantized resource read = %q, want %q", qRaw, plain)
+	}
+	if closeErr := qRes.close(); closeErr != nil {
+		t.Fatalf("qRes.close: %v", closeErr)
+	}
+	if gotDir, err := readVectorPartitionDirectoryAssetWithCipherV2(ro1.ColumnAssetRootDir(), VectorPartitionAssetV1{Ref: ref}, ro1.FrameCipher()); err != nil || !bytes.Equal(gotDir, plain) {
+		t.Fatalf("readVectorPartitionDirectoryAssetWithCipherV2 = (%q, %v), want %q", gotDir, err, plain)
+	}
 }

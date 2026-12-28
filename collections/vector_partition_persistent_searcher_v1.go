@@ -1931,7 +1931,7 @@ func (c *Collection) validateVectorPartitionAssetMembershipBindingsForGraphVaria
 			}
 			continue
 		}
-		raw, err := readColumnPhysicalAssetFromManager(c.db.ColumnAssetRootDir(), asset.Ref)
+		raw, err := readColumnPhysicalAssetFromManagerWithCipher(c.db.ColumnAssetRootDir(), asset.Ref, c.db.FrameCipher())
 		if err != nil {
 			return fmt.Errorf("%w: native membership asset partition=%d: %v", ErrVectorPartitionSearchUnavailable, asset.PartitionID, err)
 		}

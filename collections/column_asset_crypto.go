@@ -33,6 +33,13 @@ func columnAssetCipherForRoot(rootDir string) *crypto.FrameCipher {
 	return crypto.DirCipher(rootDir)
 }
 
+func columnAssetCipherOrRoot(cipher *crypto.FrameCipher, rootDir string) *crypto.FrameCipher {
+	if cipher != nil {
+		return cipher
+	}
+	return columnAssetCipherForRoot(rootDir)
+}
+
 func hasColumnAssetEncryptedMagic(raw []byte) bool {
 	return len(raw) >= columnAssetEncryptedHeaderLen &&
 		raw[0] == columnAssetEncryptedMagic[0] &&

@@ -725,7 +725,7 @@ func (c *Collection) columnGraphVectorIndexStatusAndOptionalPackAtSnapshot(name 
 			return stOut, nil, nil, openedGen, fmt.Errorf("%w: column_graph %q quantized online search requires inv_norm state for metric %q: %v", ErrVectorIndexSearchUnavailable, def.Name, def.Metric, invErr)
 		}
 	}
-	quantizedStatus := loadColumnVectorGraphQuantizedAssetsForReader(c.db.ColumnAssetRootDir(), catalog.meta.Name, *cfg, def, graph, state, true)
+	quantizedStatus := loadColumnVectorGraphQuantizedAssetsForReaderWithCipher(c.db.ColumnAssetRootDir(), catalog.meta.Name, *cfg, def, graph, state, true, c.db.FrameCipher())
 	reader := &columnVectorGraphPhysicalRowReader{
 		def:                        def,
 		graph:                      graph,

@@ -7,6 +7,7 @@ import (
 	"math"
 
 	"treedb.dev/engine/page"
+	"treedb.dev/internal/crypto"
 	"treedb.dev/internal/mappedresource"
 	"treedb.dev/internal/typedcolumn"
 	"treedb.dev/internal/typeddecode"
@@ -418,10 +419,14 @@ func (c *Collection) loadColumnVectorGraphTypedColumnVectorPart(collection strin
 }
 
 func (c *Collection) loadColumnVectorGraphTypedColumnVectorPartWithSourceAccess(collection string, cfg ColumnStoreConfig, typedRef columnManifestAssetRefForScan, physicalRows int, field TypedStorageField, adapterColumn typedColumnAdapterColumn, manager *mappedresource.Manager, access *columnVectorGraphSourceAccess) (*columnVectorGraphTypedColumnVectorPart, uint64, error) {
-	return loadColumnVectorGraphTypedColumnVectorPartAtRoot(c.db.ColumnAssetRootDir(), collection, cfg, typedRef, physicalRows, field, adapterColumn, manager, access)
+	return loadColumnVectorGraphTypedColumnVectorPartAtRootWithCipher(c.db.ColumnAssetRootDir(), collection, cfg, typedRef, physicalRows, field, adapterColumn, manager, access, c.db.FrameCipher())
 }
 
 func loadColumnVectorGraphTypedColumnVectorPartAtRoot(rootDir string, collection string, cfg ColumnStoreConfig, typedRef columnManifestAssetRefForScan, physicalRows int, field TypedStorageField, adapterColumn typedColumnAdapterColumn, manager *mappedresource.Manager, access *columnVectorGraphSourceAccess) (*columnVectorGraphTypedColumnVectorPart, uint64, error) {
+	return loadColumnVectorGraphTypedColumnVectorPartAtRootWithCipher(rootDir, collection, cfg, typedRef, physicalRows, field, adapterColumn, manager, access, nil)
+}
+
+func loadColumnVectorGraphTypedColumnVectorPartAtRootWithCipher(rootDir string, collection string, cfg ColumnStoreConfig, typedRef columnManifestAssetRefForScan, physicalRows int, field TypedStorageField, adapterColumn typedColumnAdapterColumn, manager *mappedresource.Manager, access *columnVectorGraphSourceAccess, cipher *crypto.FrameCipher) (*columnVectorGraphTypedColumnVectorPart, uint64, error) {
 	if typedRef.Ref.Kind != ColumnAssetKindTCS1TypedColumnPart {
 		return nil, 0, fmt.Errorf("typed ref kind=%q want %q", typedRef.Ref.Kind, ColumnAssetKindTCS1TypedColumnPart)
 	}
@@ -445,6 +450,7 @@ func loadColumnVectorGraphTypedColumnVectorPartAtRoot(rootDir string, collection
 	if err != nil {
 		return nil, 0, err
 	}
+	readCache.cipher = cipher
 	// Parsing consumes this image before the cache closes; the vector section is
 	// acquired separately below and remains owned by the source manager.
 	readCache.returnViews = true

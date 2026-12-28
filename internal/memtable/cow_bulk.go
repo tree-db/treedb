@@ -35,12 +35,13 @@ const (
 )
 
 type cowBulkRun struct {
-	minKey    string
-	maxKey    string
-	entries   []cowDeltaEntry
-	bloom     cowBulkBloom
-	tier      uint8
-	rawInline bool // when true, entries[i].value stores raw FlagInline payload bytes with Ptr=={}, Revision==0
+	minKey       string
+	maxKey       string
+	entries      []cowDeltaEntry
+	entryBacking *cowDeltaEntryBacking
+	bloom        cowBulkBloom
+	tier         uint8
+	rawInline    bool // when true, entries[i].value stores raw FlagInline payload bytes with Ptr=={}, Revision==0
 }
 
 // COWPrebuiltBulk holds an off-gate pre-encoded sorted non-delete bulk run
@@ -1218,7 +1219,36 @@ type cowBulkRuns struct {
 	count      int          // sum of len(run.entries) across all runs
 	minKey     string
 	maxKey     string
+	refs       atomic.Int32
 	inlineRuns [1]cowBulkRun // avoids separate slice allocation when len(runs) == 1
+}
+
+func (b *cowBulkRuns) retain() {
+	if b == nil {
+		return
+	}
+	if b.refs.Add(1) <= 1 {
+		panic("memtable: retained released cowBulkRuns")
+	}
+}
+
+func (b *cowBulkRuns) release() {
+	if b == nil {
+		return
+	}
+	n := b.refs.Add(-1)
+	if n < 0 {
+		panic("memtable: cowBulkRuns refcount underflow")
+	}
+	if n != 0 {
+		return
+	}
+	for i := range b.runs {
+		b.runs[i].entryBacking.release()
+		b.runs[i].entryBacking = nil
+	}
+	clear(b.runs)
+	b.runs = nil
 }
 
 type cowBulkAppendPlan struct {
@@ -1505,7 +1535,13 @@ func cowBulkBuildAppend(
 				rawInline: prebuilt.rawInline,
 			}
 		} else {
-			runEntries := make([]cowDeltaEntry, len(entries))
+			var runEntries []cowDeltaEntry
+			runBacking := acquireCowDeltaEntryBacking(len(entries))
+			if runBacking != nil {
+				runEntries = runBacking.buf[:len(entries):len(entries)]
+			} else {
+				runEntries = make([]cowDeltaEntry, len(entries))
+			}
 			for i, e := range entries {
 				de := enc.encode(i, e)
 				runEntries[i] = de
@@ -1521,11 +1557,12 @@ func cowBulkBuildAppend(
 				actualBloom = cowBulkBloomCharge(len(runEntries))
 			}
 			builtRun = cowBulkRun{
-				minKey:  runEntries[0].key,
-				maxKey:  runEntries[len(runEntries)-1].key,
-				entries: runEntries,
-				bloom:   runBloom,
-				tier:    plan.outTier,
+				minKey:       runEntries[0].key,
+				maxKey:       runEntries[len(runEntries)-1].key,
+				entries:      runEntries,
+				entryBacking: runBacking,
+				bloom:        runBloom,
+				tier:         plan.outTier,
 			}
 		}
 	} else if prebuilt != nil && disjointStrictlyGreater {
@@ -1564,7 +1601,14 @@ func cowBulkBuildAppend(
 				mergePB = &COWPrebuiltBulk{entries: norm, minKey: prebuilt.minKey, maxKey: prebuilt.maxKey}
 			}
 		}
-		merged := cowBulkMergePrebuiltDisjoint(mergeTail, mergePB, plan.mergeMaxLen)
+		var mergedBuf []cowDeltaEntry
+		mergedBacking := acquireCowDeltaEntryBacking(plan.mergeMaxLen)
+		if mergedBacking != nil {
+			mergedBuf = mergedBacking.buf[:plan.mergeMaxLen:plan.mergeMaxLen]
+		} else {
+			mergedBuf = make([]cowDeltaEntry, plan.mergeMaxLen)
+		}
+		merged := cowBulkMergePrebuiltDisjointInto(mergeTail, mergePB, mergedBuf)
 		added = len(prebuilt.entries)
 		logicalDelta = prebuilt.logicalDelta
 		var runBloom cowBulkBloom
@@ -1573,12 +1617,13 @@ func cowBulkBuildAppend(
 			actualBloom = cowBulkBloomCharge(len(merged))
 		}
 		builtRun = cowBulkRun{
-			minKey:    merged[0].key,
-			maxKey:    merged[len(merged)-1].key,
-			entries:   merged,
-			bloom:     runBloom,
-			tier:      plan.outTier,
-			rawInline: allRawInline,
+			minKey:       merged[0].key,
+			maxKey:       merged[len(merged)-1].key,
+			entries:      merged,
+			entryBacking: mergedBacking,
+			bloom:        runBloom,
+			tier:         plan.outTier,
+			rawInline:    allRawInline,
 		}
 	} else {
 		// K-way merge oldRuns[plan.mergeStart:] + entries (newest) into one
@@ -1684,7 +1729,13 @@ func cowBulkBuildAppend(
 		}
 
 		newIdx := 0
-		merged := make([]cowDeltaEntry, 0, plan.mergeMaxLen)
+		var merged []cowDeltaEntry
+		mergedBacking := acquireCowDeltaEntryBacking(plan.mergeMaxLen)
+		if mergedBacking != nil {
+			merged = mergedBacking.buf[:0:plan.mergeMaxLen]
+		} else {
+			merged = make([]cowDeltaEntry, 0, plan.mergeMaxLen)
+		}
 
 		for {
 			hasNew := newIdx < len(entries)
@@ -1797,11 +1848,12 @@ func cowBulkBuildAppend(
 			actualBloom = cowBulkBloomCharge(len(merged))
 		}
 		builtRun = cowBulkRun{
-			minKey:  merged[0].key,
-			maxKey:  merged[len(merged)-1].key,
-			entries: merged,
-			bloom:   runBloom,
-			tier:    plan.outTier,
+			minKey:       merged[0].key,
+			maxKey:       merged[len(merged)-1].key,
+			entries:      merged,
+			entryBacking: mergedBacking,
+			bloom:        runBloom,
+			tier:         plan.outTier,
 		}
 	}
 
@@ -1817,6 +1869,9 @@ func cowBulkBuildAppend(
 	} else {
 		outRuns := make([]cowBulkRun, plan.outRuns)
 		copy(outRuns, oldRuns[:plan.mergeStart])
+		for i := 0; i < plan.mergeStart; i++ {
+			outRuns[i].entryBacking.retain()
+		}
 		outRuns[plan.mergeStart] = builtRun
 
 		totalCount := 0
@@ -1838,6 +1893,7 @@ func cowBulkBuildAppend(
 			maxKey: maxKey,
 		}
 	}
+	next.refs.Store(1)
 	actualCharge := plan.nodeCharge
 	if plan.bloomCharge > 0 {
 		actualCharge = plan.nodeCharge - plan.bloomCharge + actualBloom
@@ -1945,6 +2001,14 @@ func cowBulkMergePrebuiltDisjoint(
 	prebuilt *COWPrebuiltBulk,
 	mergeMaxLen int,
 ) []cowDeltaEntry {
+	return cowBulkMergePrebuiltDisjointInto(tailRuns, prebuilt, make([]cowDeltaEntry, mergeMaxLen))
+}
+
+func cowBulkMergePrebuiltDisjointInto(
+	tailRuns []cowBulkRun,
+	prebuilt *COWPrebuiltBulk,
+	merged []cowDeltaEntry,
+) []cowDeltaEntry {
 	numTail := len(tailRuns)
 	numRuns := numTail + 1
 
@@ -1970,7 +2034,6 @@ func cowBulkMergePrebuiltDisjoint(
 		}
 	}
 	if alreadyDisjoint {
-		merged := make([]cowDeltaEntry, mergeMaxLen)
 		off := 0
 		for i := 0; i < numRuns; i++ {
 			off += copy(merged[off:], entries[i])
@@ -2002,7 +2065,6 @@ func cowBulkMergePrebuiltDisjoint(
 		}
 	}
 	if sortedDisjoint {
-		merged := make([]cowDeltaEntry, mergeMaxLen)
 		off := 0
 		for i := 0; i < numRuns; i++ {
 			off += copy(merged[off:], entries[order[i]])
@@ -2010,7 +2072,6 @@ func cowBulkMergePrebuiltDisjoint(
 		return merged[:off]
 	}
 
-	merged := make([]cowDeltaEntry, mergeMaxLen)
 	outLen := 0
 
 	// Partial disjoint prefix & suffix bulk-copy fast paths: peel off any

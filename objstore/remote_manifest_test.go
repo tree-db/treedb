@@ -1676,7 +1676,18 @@ func TestFSBackend_GetRangeVerified_NoIdentityAndSpoolFailRehashes(t *testing.T)
 	prevDisable := testDisableFSFileIdentity
 	testDisableFSFileIdentity = true
 	t.Cleanup(func() { testDisableFSFileIdentity = prevDisable })
-	t.Setenv("TMPDIR", filepath.Join(t.TempDir(), "does-not-exist"))
+	prevSpoolErr := testFSGetRangeSpoolErr
+	testFSGetRangeSpoolErr = errors.New("injected spool failure")
+	t.Cleanup(func() { testFSGetRangeSpoolErr = prevSpoolErr })
+
+	var pass2Ran int
+	prevHook := testFSAfterRangeHashHook
+	testFSAfterRangeHashHook = func(pass int) {
+		if pass == 2 {
+			pass2Ran++
+		}
+	}
+	t.Cleanup(func() { testFSAfterRangeHashHook = prevHook })
 
 	root := t.TempDir()
 	data := bytes.Repeat([]byte("R"), (1<<20)+4096)
@@ -1692,9 +1703,15 @@ func TestFSBackend_GetRangeVerified_NoIdentityAndSpoolFailRehashes(t *testing.T)
 	if resp, err := b.GetRangeVerified(context.Background(), "big.bin", 0, int64(len(data)), int64(len(data)), `"wrong"`); !errors.Is(err, ErrRemoteSnapshotStale) || len(resp.Data) != 0 {
 		t.Fatalf("mismatch got (len=%d, err=%v), want (0, ErrRemoteSnapshotStale)", len(resp.Data), err)
 	}
+	if pass2Ran != 0 {
+		t.Fatalf("expected pass 2 skipped on ETag mismatch, ran %d times", pass2Ran)
+	}
 	resp, err := b.GetRangeVerified(context.Background(), "big.bin", 0, int64(len(data)), int64(len(data)), wantETag)
 	if err != nil {
 		t.Fatalf("match err=%v", err)
+	}
+	if pass2Ran != 1 {
+		t.Fatalf("expected pass 2 to run exactly once on matching read, got %d", pass2Ran)
 	}
 	if resp.ETag != wantETag || resp.TotalSize != int64(len(data)) || !bytes.Equal(resp.Data, data) {
 		t.Fatalf("match unexpected response: len=%d total=%d etag=%q", len(resp.Data), resp.TotalSize, resp.ETag)
@@ -2015,13 +2032,17 @@ func TestFSBackend_GetRangeVerified_RejectsGrowth(t *testing.T) {
 		if err != nil {
 			t.Fatalf("NewFSBackend: %v", err)
 		}
-		t.Setenv("TMPDIR", filepath.Join(t.TempDir(), "does-not-exist"))
+		prevSpoolErr := testFSGetRangeSpoolErr
+		testFSGetRangeSpoolErr = errors.New("injected spool failure")
+		t.Cleanup(func() { testFSGetRangeSpoolErr = prevSpoolErr })
 		prevDisable := testDisableFSFileIdentity
 		testDisableFSFileIdentity = true
 		t.Cleanup(func() { testDisableFSFileIdentity = prevDisable })
+		var pass2GrowthFired bool
 		prevHook := testFSAfterRangeHashHook
 		testFSAfterRangeHashHook = func(pass int) {
 			if pass == 2 {
+				pass2GrowthFired = true
 				if fGrow, err := os.OpenFile(path, os.O_WRONLY|os.O_APPEND, 0); err == nil {
 					_, _ = fGrow.Write([]byte("TAIL"))
 					_ = fGrow.Close()
@@ -2032,6 +2053,95 @@ func TestFSBackend_GetRangeVerified_RejectsGrowth(t *testing.T) {
 		wantETag := formatSHA256ETag(sha256.Sum256(data))
 		if _, err := b.GetRangeVerified(context.Background(), "grow2.bin", 0, int64(len(data)), int64(len(data)), wantETag); !errors.Is(err, ErrRemoteSnapshotStale) {
 			t.Fatalf("GetRangeVerified(pass2 growth) err=%v, want ErrRemoteSnapshotStale", err)
+		}
+		if !pass2GrowthFired {
+			t.Fatalf("expected pass-2 growth hook to fire")
+		}
+	})
+}
+
+func TestFSBackend_SameSizeIdentityChangeRejected(t *testing.T) {
+	// PRRT_kwDOWSOVKs7JzoHH / PRRT_kwDOWSOVKs7JzoHM: same-size overwrite with
+	// restored mtime during hashing (changing ctime / ChangeTime) must be
+	// rejected with ErrRemoteSnapshotStale in both objectETagFromFileCtx and
+	// unpinned GetRangeVerified via CachedRangeReaderAt, without caching or
+	// latching an ETag.
+	if !fsKeepTempOpenAcrossRename {
+		t.Skip("requires Unix ctime identity")
+	}
+	orig := bytes.Repeat([]byte("A"), 4096)
+	mutated := bytes.Repeat([]byte("B"), 4096)
+	origSHA := sha256HexBytes(orig)
+	overwriteSameSize := func(path string) {
+		info, err := os.Stat(path)
+		if err != nil {
+			return
+		}
+		time.Sleep(15 * time.Millisecond)
+		if f, err := os.OpenFile(path, os.O_WRONLY, 0); err == nil {
+			_, _ = f.WriteAt(mutated, 0)
+			_ = f.Close()
+		}
+		_ = os.Chtimes(path, info.ModTime(), info.ModTime())
+	}
+
+	t.Run("objectETagFromFileCtx", func(t *testing.T) {
+		root := t.TempDir()
+		path := filepath.Join(root, "same.bin")
+		if err := os.WriteFile(path, orig, 0o644); err != nil {
+			t.Fatalf("WriteFile: %v", err)
+		}
+		b, err := NewFSBackend(root)
+		if err != nil {
+			t.Fatalf("NewFSBackend: %v", err)
+		}
+		prevHook := testFSAfterETagHashHook
+		testFSAfterETagHashHook = func() { overwriteSameSize(path) }
+		t.Cleanup(func() { testFSAfterETagHashHook = prevHook })
+		if _, err := b.Stat(context.Background(), "same.bin"); !errors.Is(err, ErrRemoteSnapshotStale) {
+			t.Fatalf("Stat err=%v, want ErrRemoteSnapshotStale", err)
+		}
+		b.mu.Lock()
+		_, cached := b.etagCache["same.bin"]
+		b.mu.Unlock()
+		if cached {
+			t.Fatalf("stale identity change must not populate etagCache")
+		}
+	})
+
+	t.Run("unpinned_CachedRangeReaderAt", func(t *testing.T) {
+		root := t.TempDir()
+		path := filepath.Join(root, "same-range.bin")
+		if err := os.WriteFile(path, orig, 0o644); err != nil {
+			t.Fatalf("WriteFile: %v", err)
+		}
+		b, err := NewFSBackend(root)
+		if err != nil {
+			t.Fatalf("NewFSBackend: %v", err)
+		}
+		reader, err := NewCachedRangeReaderAt(b, "same-range.bin", origSHA, int64(len(orig)), RangeReaderOptions{
+			DisableDataCache: true,
+		})
+		if err != nil {
+			t.Fatalf("NewCachedRangeReaderAt: %v", err)
+		}
+		defer func() { _ = reader.Close() }()
+		prevHook := testFSAfterRangeHashHook
+		testFSAfterRangeHashHook = func(pass int) {
+			if pass == 1 {
+				overwriteSameSize(path)
+			}
+		}
+		t.Cleanup(func() { testFSAfterRangeHashHook = prevHook })
+		buf := make([]byte, 128)
+		if _, err := reader.ReadAt(buf, 0); !errors.Is(err, ErrRemoteSnapshotStale) {
+			t.Fatalf("ReadAt err=%v, want ErrRemoteSnapshotStale", err)
+		}
+		b.mu.Lock()
+		_, cached := b.etagCache["same-range.bin"]
+		b.mu.Unlock()
+		if cached {
+			t.Fatalf("stale identity change must not populate etagCache")
 		}
 	})
 }

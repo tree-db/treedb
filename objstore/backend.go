@@ -683,11 +683,12 @@ func (b *FSBackend) objectETagFromFileCtx(ctx context.Context, cleanKey string, 
 			if postSize, hasPostSize := postID.fileSize(); hasPostSize && postSize != size {
 				return "", fmt.Errorf("%w: size changed during ETag hash for %q (%d -> %d)", ErrRemoteSnapshotStale, cleanKey, size, postSize)
 			}
-			if postID == preID {
-				b.mu.Lock()
-				b.putCachedETagIDLocked(cleanKey, postInfo, postID, true, etag)
-				b.mu.Unlock()
+			if postID != preID {
+				return "", fmt.Errorf("%w: file identity changed for %q", ErrRemoteSnapshotStale, cleanKey)
 			}
+			b.mu.Lock()
+			b.putCachedETagIDLocked(cleanKey, postInfo, postID, true, etag)
+			b.mu.Unlock()
 		}
 	}
 	return etag, nil
@@ -698,6 +699,7 @@ var (
 	testFSAfterETagHashHook   func()
 	testFSAfterRangeHashHook  func(pass int)
 	testDisableFSFileIdentity bool
+	testFSGetRangeSpoolErr    error
 )
 
 type fsTempPublication struct {
@@ -1302,6 +1304,9 @@ func (b *FSBackend) GetRangeVerified(ctx context.Context, key string, offset, le
 			// scratch write and zero range heap allocation, validate
 			// expectedETag, then ReadAt guarded by pre/post file identity.
 			readBack = true
+		} else if testFSGetRangeSpoolErr != nil {
+			spoolErr = testFSGetRangeSpoolErr
+			readBack = true
 		} else if tmpFile, err := os.CreateTemp("", ".objstore-fsrng-*.tmp"); err == nil {
 			tmpPath := tmpFile.Name()
 			spool = tmpFile
@@ -1395,6 +1400,9 @@ func (b *FSBackend) GetRangeVerified(ctx context.Context, key string, offset, le
 				b.mu.Unlock()
 			}
 		}
+	}
+	if okPre && identityAvailable && !identityStable {
+		return RangeResponse{}, fmt.Errorf("%w: file identity changed for %q", ErrRemoteSnapshotStale, key)
 	}
 	if expectedETag != "" && !etagsMatch(etag, expectedETag) {
 		return RangeResponse{}, fmt.Errorf("%w: ETag %q != expected %q for %q", ErrRemoteSnapshotStale, etag, expectedETag, key)

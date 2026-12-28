@@ -338,15 +338,14 @@ func TestW19TextPostConcurrentRace(t *testing.T) {
 }
 
 func TestW19TextPostPoolBoundsAndClear(t *testing.T) {
-	// Normal call must leave any pooled entry slice cleared and within cap.
+	// Normal unsorted call must leave any pooled entry slice cleared and within cap.
 	small := w19TextPostMakeEntries(32, 2, true)
 	if _, err := buildTextV2PostingBlockKVs("pool-clear", small, 2, textV2PostingBlockBuildOptions{
 		Kind: textV2PostingBlockKindSealed,
 	}); err != nil {
 		t.Fatalf("small build: %v", err)
 	}
-	if pooled, _ := textV2PostingBlockEntryPool.Get().(*[]textV2PostingBlockEntry); pooled != nil {
-		s := *pooled
+	if s, ok := textV2PostingBlockEntryPool.pop(); ok {
 		if len(s) != 0 {
 			t.Fatalf("pooled entry slice len=%d want 0", len(s))
 		}
@@ -358,7 +357,9 @@ func TestW19TextPostPoolBoundsAndClear(t *testing.T) {
 				t.Fatalf("pooled entry[%d] not cleared: %+v", i, entry)
 			}
 		}
-		textV2PostingBlockEntryPool.Put(pooled)
+		textV2PostingBlockEntryPool.put(s)
+	} else {
+		t.Fatalf("expected unsorted small build to populate bounded entry freelist")
 	}
 	if pooled, _ := textV2PostingBlockEncScratchPool.Get().(*[]byte); pooled != nil {
 		b := *pooled
@@ -371,10 +372,10 @@ func TestW19TextPostPoolBoundsAndClear(t *testing.T) {
 		textV2PostingBlockEncScratchPool.Put(pooled)
 	}
 
-	// Oversized input (> textV2PostingBlockEntryPoolMaxCap) must succeed without
-	// returning an oversized slice into textV2PostingBlockEntryPool.
+	// Oversized unsorted input (> textV2PostingBlockEntryPoolMaxCap) must succeed
+	// without returning an oversized slice into textV2PostingBlockEntryPool.
 	oversizedCount := textV2PostingBlockEntryPoolMaxCap + 1
-	oversized := w19TextPostMakeEntries(oversizedCount, 1, false)
+	oversized := w19TextPostMakeEntries(oversizedCount, 1, true)
 	kvs, err := buildTextV2PostingBlockKVs("pool-oversized", oversized, 1, textV2PostingBlockBuildOptions{
 		Kind:           textV2PostingBlockKindSealed,
 		TargetPostings: 128,
@@ -388,21 +389,36 @@ func TestW19TextPostPoolBoundsAndClear(t *testing.T) {
 	if cap(kvs[0].Value) != len(kvs[0].Value) {
 		t.Fatalf("oversized kvs[0] cap=%d want exact len=%d", cap(kvs[0].Value), len(kvs[0].Value))
 	}
-	var popped []*[]textV2PostingBlockEntry
+	var popped [][]textV2PostingBlockEntry
 	defer func() {
 		for _, p := range popped {
-			textV2PostingBlockEntryPool.Put(p)
+			textV2PostingBlockEntryPool.put(p)
 		}
 	}()
-	for i := 0; i < 4; i++ {
-		pooled, _ := textV2PostingBlockEntryPool.Get().(*[]textV2PostingBlockEntry)
-		if pooled == nil {
+	for {
+		s, ok := textV2PostingBlockEntryPool.pop()
+		if !ok {
 			break
 		}
-		if cap(*pooled) > textV2PostingBlockEntryPoolMaxCap {
-			t.Fatalf("oversized entry slice retained in pool: cap=%d > max=%d", cap(*pooled), textV2PostingBlockEntryPoolMaxCap)
+		if cap(s) > textV2PostingBlockEntryPoolMaxCap {
+			t.Fatalf("oversized entry slice retained in pool: cap=%d > max=%d", cap(s), textV2PostingBlockEntryPoolMaxCap)
 		}
-		popped = append(popped, pooled)
+		popped = append(popped, s)
+	}
+	if items, idleBytes := textV2PostingBlockEntryPool.stats(); items != 0 || idleBytes != 0 {
+		t.Fatalf("drained pool stats=(%d, %d) want (0, 0)", items, idleBytes)
+	}
+	// Verify idle-byte bound holds under repeated max-sized puts.
+	for i := 0; i < 6; i++ {
+		textV2PostingBlockEntryPool.put(make([]textV2PostingBlockEntry, textV2PostingBlockEntryPoolMaxCap))
+	}
+	if _, idleBytes := textV2PostingBlockEntryPool.stats(); idleBytes > textV2PostingBlockEntryPoolMaxIdleBytes {
+		t.Fatalf("idleBytes=%d exceeds max %d", idleBytes, textV2PostingBlockEntryPoolMaxIdleBytes)
+	}
+	for {
+		if _, ok := textV2PostingBlockEntryPool.pop(); !ok {
+			break
+		}
 	}
 }
 

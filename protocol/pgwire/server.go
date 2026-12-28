@@ -1385,7 +1385,10 @@ func (c *connHandler) failSimple(err error) error {
 const pipelineFlushThreshold = 16 << 10
 
 func (c *connHandler) flushIfPipelineDrained() error {
-	if c.wc.r.Buffered() == 0 || c.wc.w.Buffered() >= pipelineFlushThreshold {
+	if c.wc == nil || c.wc.w == nil {
+		return nil
+	}
+	if c.wc.r == nil || c.wc.r.Buffered() == 0 || c.wc.w.Buffered() >= pipelineFlushThreshold {
 		return c.wc.flush()
 	}
 	return nil

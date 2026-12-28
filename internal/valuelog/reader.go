@@ -82,8 +82,8 @@ func decodeScratchCapForFrame(frame FrameHeader, rawLen uint32) int {
 }
 
 const (
-	smallDecodeScratchPoolMaxBytes = 8 << 20  // 8MiB shared across small classes (same ceiling as 32*256KiB)
-	smallDecodeScratchPoolEntries  = 1024     // 32x concurrency headroom for 8KiB frames
+	smallDecodeScratchPoolMaxBytes = 16 << 20 // 16MiB shared across small classes (same ceiling as 64*256KiB)
+	smallDecodeScratchPoolEntries  = 2048     // 64x concurrency headroom for 8KiB frames
 	largeDecodeScratchPoolMaxBytes = 16 << 20 // 16MiB shared across large classes (same ceiling as 4*4MiB)
 	largeDecodeScratchPoolEntries  = 32       // 8x concurrency headroom for 512KiB frames
 

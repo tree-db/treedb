@@ -272,38 +272,39 @@ func TestW21DecodeScratch_StopsEvictingDonorAtFairShare(t *testing.T) {
 	drainDecodeScratchPoolsForTest()
 	t.Cleanup(drainDecodeScratchPoolsForTest)
 
-	// Put 4 classes in small pool:
-	// class 0 (8K+32): 170 entries (~1,398,080 B <= 1,398,101 B fair share)
-	// class 1 (16K+32): 85 entries (~1,395,360 B <= fair share)
-	// class 2 (32K+32): 42 entries (~1,377,600 B <= fair share)
-	// class 3 (64K+32): 21 entries (~1,376,928 B <= fair share)
-	// class 4 (128K):   11 entries (1,441,792 B > fair share by 43,691 B)
-	// class 5 (256K):   empty, then fill remaining headroom with 5x256K (1,310,720 B)
-	for i := 0; i < 170; i++ {
-		putDecodeScratch(make([]byte, 0, smallDecodeScratchClassCaps[0]))
+	// Fill classes 0..3 up to <= smallDecodeScratchByteFairShare, put class 4
+	// over fair share by exactly one 128 KiB buffer (with its remaining bytes
+	// right at fair share), and fill class 5 with remaining whole 256 KiB
+	// buffers (< fair share).
+	fairShare := smallDecodeScratchByteFairShare
+	for cls := 0; cls < 4; cls++ {
+		c := smallDecodeScratchClassCaps[cls]
+		for i := 0; i < fairShare/c; i++ {
+			putDecodeScratch(make([]byte, 0, c))
+		}
 	}
-	for i := 0; i < 85; i++ {
-		putDecodeScratch(make([]byte, 0, smallDecodeScratchClassCaps[1]))
+	cap128K := smallDecodeScratchClassCaps[4]
+	baseC4 := fairShare / cap128K
+	for i := 0; i < baseC4-1; i++ {
+		putDecodeScratch(make([]byte, 0, cap128K))
 	}
-	for i := 0; i < 42; i++ {
-		putDecodeScratch(make([]byte, 0, smallDecodeScratchClassCaps[2]))
-	}
-	for i := 0; i < 21; i++ {
-		putDecodeScratch(make([]byte, 0, smallDecodeScratchClassCaps[3]))
-	}
-	for i := 0; i < 11; i++ {
-		putDecodeScratch(make([]byte, 0, smallDecodeScratchClassCaps[4]))
-	}
-	for i := 0; i < 5; i++ {
-		putDecodeScratch(make([]byte, 0, smallDecodeScratchClassCaps[5]))
+	padC4 := fairShare - (baseC4-1)*cap128K
+	putDecodeScratch(make([]byte, 0, padC4))
+	putDecodeScratch(make([]byte, 0, cap128K))
+
+	smallDecodeScratchPool.mu.Lock()
+	usedBytes := smallDecodeScratchPool.bytes
+	smallDecodeScratchPool.mu.Unlock()
+	cap256K := smallDecodeScratchClassCaps[5]
+	for i := 0; i < (smallDecodeScratchPoolMaxBytes-usedBytes)/cap256K; i++ {
+		putDecodeScratch(make([]byte, 0, cap256K))
 	}
 	assertSmallPoolInvariants(t)
 
-	// Total bytes = 8,300,480 (88,128 B headroom). Class 4 is over fair share by
-	// only 1 buffer (128K). Putting a 256K buffer into class 5 (already at 5 < 1.33M)
-	// needs 174,016 B, which cannot be satisfied without draining class 4 below
-	// its fair share (evicting 1x128K leaves class 4 at 1,310,720 <= 1,398,101).
-	// It must NOT drain class 4 or any healthy class.
+	// Class 4 is over fair share by only 1 buffer (128 KiB). Putting a 256 KiB
+	// buffer into class 5 (currently < fair share) needs more than 128 KiB of
+	// eviction, which cannot be satisfied without draining class 4 below its
+	// fair share. It must NOT drain class 4 or any healthy class.
 	smallDecodeScratchPool.mu.Lock()
 	beforeBytes := smallDecodeScratchPool.bytes
 	beforeC4 := len(smallDecodeScratchPool.buckets[4])

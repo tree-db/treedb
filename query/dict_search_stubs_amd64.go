@@ -6,3 +6,6 @@ package query
 
 //go:noescape
 func indexTwoByteAVX2(haystack *byte, limit int, offA int, offB int, bA byte, bB byte) int
+
+//go:noescape
+func prefetchT0Batch8(ptrs *[8]*byte)

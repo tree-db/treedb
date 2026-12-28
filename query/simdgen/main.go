@@ -14,7 +14,24 @@ import (
 func main() {
 	ConstraintExpr("amd64,!purego,!noasm")
 	genIndexTwoByteAVX2()
+	genPrefetchT0Batch8()
 	Generate()
+}
+
+// genPrefetchT0Batch8 issues 8 PREFETCHT0 cache-line hints in a single leaf
+// assembly call (~0.2 ns/pointer amortized overhead) to overlap L2/L3/DRAM
+// latency across 8 in-flight hash probes or cold dictionary string slices.
+func genPrefetchT0Batch8() {
+	TEXT("prefetchT0Batch8", NOSPLIT, "func(ptrs *[8]*byte)")
+	Pragma("noescape")
+
+	base := Load(Param("ptrs"), GP64())
+	for i := 0; i < 8; i++ {
+		p := GP64()
+		MOVQ(Mem{Base: base, Disp: i * 8}, p)
+		PREFETCHT0(Mem{Base: p})
+	}
+	RET()
 }
 
 // genIndexTwoByteAVX2 emits an AVX2 two-byte substring prefilter scanning

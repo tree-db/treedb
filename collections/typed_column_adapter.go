@@ -410,12 +410,13 @@ func (p *typedColumnAdapterPart) hasPhysicalColumn(name string) bool {
 // typedColumnAdapterPreparedBatch contains only schema-bound row values and
 // dictionary codes. Part construction and its durable identity stay ordered.
 type typedColumnAdapterPreparedBatch struct {
-	Options           typedColumnAdapterOptions
-	Columns           []typedColumnAdapterColumn
-	Batch             typedcolumn.Batch
-	Metrics           typedColumnAdapterBuildMetrics
-	pooledInt64Holder *typedColumnInt64SlabHolder
-	pooledBoolHolder  *typedColumnBoolSlabHolder
+	Options             typedColumnAdapterOptions
+	Columns             []typedColumnAdapterColumn
+	Batch               typedcolumn.Batch
+	Metrics             typedColumnAdapterBuildMetrics
+	pooledInt64Holder   *typedColumnInt64SlabHolder
+	pooledBoolHolder    *typedColumnBoolSlabHolder
+	pooledFloat32Holder *typedColumnFloat32SlabHolder
 }
 
 func (p *typedColumnAdapterPreparedBatch) release() {
@@ -430,6 +431,10 @@ func (p *typedColumnAdapterPreparedBatch) release() {
 		releaseTypedColumnBatchBoolSlab(p.pooledBoolHolder)
 		p.pooledBoolHolder = nil
 	}
+	if p.pooledFloat32Holder != nil {
+		releaseTypedColumnBatchFloat32Slab(p.pooledFloat32Holder)
+		p.pooledFloat32Holder = nil
+	}
 	p.Batch = typedcolumn.Batch{}
 }
 
@@ -441,13 +446,34 @@ type typedColumnBoolSlabHolder struct {
 	buf []bool
 }
 
+type typedColumnFloat32SlabHolder struct {
+	buf      []float32
+	classIdx int
+}
+
+const (
+	maxPooledTypedColumnBatchFloat32SlabLen     = 1 << 20  // 4 MiB (1,048,576 float32s)
+	maxTypedColumnBatchFloat32FreelistIdleBytes = 16 << 20 // 16 MiB total idle cap
+)
+
 var (
 	typedColumnBatchInt64SlabSizes = [...]int{1024, 4096, 16384, 65536, 262144, 524288}
 	typedColumnBatchInt64SlabPools [len(typedColumnBatchInt64SlabSizes)]sync.Pool
 
 	typedColumnBatchBoolSlabSizes = [...]int{1024, 4096, 16384, 65536, 262144}
 	typedColumnBatchBoolSlabPools [len(typedColumnBatchBoolSlabSizes)]sync.Pool
+
+	typedColumnBatchFloat32SlabSizes = [...]int{
+		1024, 2048, 4096, 8192, 16384, 32768, 65536, 131072, 262144, 524288, maxPooledTypedColumnBatchFloat32SlabLen,
+	}
+	typedColumnBatchFloat32Slabs typedColumnBatchFloat32Freelist
 )
+
+type typedColumnBatchFloat32Freelist struct {
+	mu        sync.Mutex
+	buckets   [len(typedColumnBatchFloat32SlabSizes)][]*typedColumnFloat32SlabHolder
+	idleBytes int64
+}
 
 const minPooledTypedColumnBatchSlabLen = 256
 
@@ -521,6 +547,69 @@ func releaseTypedColumnBatchBoolSlab(holder *typedColumnBoolSlabHolder) {
 			return
 		}
 	}
+}
+
+func acquireTypedColumnBatchFloat32Slab(needed int) ([]float32, *typedColumnFloat32SlabHolder) {
+	if needed <= 0 {
+		return nil, nil
+	}
+	if needed < minPooledTypedColumnBatchSlabLen || needed > maxPooledTypedColumnBatchFloat32SlabLen {
+		return make([]float32, needed), nil
+	}
+	for idx, size := range typedColumnBatchFloat32SlabSizes {
+		if needed <= size {
+			typedColumnBatchFloat32Slabs.mu.Lock()
+			if b := typedColumnBatchFloat32Slabs.buckets[idx]; len(b) > 0 {
+				holder := b[len(b)-1]
+				b[len(b)-1] = nil
+				typedColumnBatchFloat32Slabs.buckets[idx] = b[:len(b)-1]
+				typedColumnBatchFloat32Slabs.idleBytes -= int64(cap(holder.buf)) * 4
+				typedColumnBatchFloat32Slabs.mu.Unlock()
+				slab := holder.buf[:needed]
+				clear(slab)
+				return slab, holder
+			}
+			typedColumnBatchFloat32Slabs.mu.Unlock()
+			buf := make([]float32, size)
+			holder := &typedColumnFloat32SlabHolder{buf: buf, classIdx: idx}
+			return buf[:needed], holder
+		}
+	}
+	return make([]float32, needed), nil
+}
+
+func releaseTypedColumnBatchFloat32Slab(holder *typedColumnFloat32SlabHolder) {
+	if holder == nil {
+		return
+	}
+	idx := holder.classIdx
+	c := cap(holder.buf)
+	if idx < 0 || idx >= len(typedColumnBatchFloat32SlabSizes) || c != typedColumnBatchFloat32SlabSizes[idx] {
+		return
+	}
+	bytes := int64(c) * 4
+	typedColumnBatchFloat32Slabs.mu.Lock()
+	if typedColumnBatchFloat32Slabs.idleBytes+bytes <= maxTypedColumnBatchFloat32FreelistIdleBytes {
+		typedColumnBatchFloat32Slabs.buckets[idx] = append(typedColumnBatchFloat32Slabs.buckets[idx], holder)
+		typedColumnBatchFloat32Slabs.idleBytes += bytes
+	}
+	typedColumnBatchFloat32Slabs.mu.Unlock()
+}
+
+func typedColumnBatchFloat32FreelistIdleBytes() int64 {
+	typedColumnBatchFloat32Slabs.mu.Lock()
+	defer typedColumnBatchFloat32Slabs.mu.Unlock()
+	return typedColumnBatchFloat32Slabs.idleBytes
+}
+
+func drainTypedColumnBatchFloat32Freelist() {
+	typedColumnBatchFloat32Slabs.mu.Lock()
+	for i := range typedColumnBatchFloat32Slabs.buckets {
+		clear(typedColumnBatchFloat32Slabs.buckets[i])
+		typedColumnBatchFloat32Slabs.buckets[i] = nil
+	}
+	typedColumnBatchFloat32Slabs.idleBytes = 0
+	typedColumnBatchFloat32Slabs.mu.Unlock()
 }
 
 type typedColumnAdapterBuildMetrics struct {
@@ -1077,11 +1166,22 @@ func prepareTypedColumnAdapterBatchFromSource(opts typedColumnAdapterOptions, ro
 	batchAllocStart := time.Now()
 	int64Cols := 1 // primaryIDs
 	nullableBoolCols := 0
+	float32VecCols := 0
+	totalFloat32VecElems := 0
 	for _, column := range columns {
 		switch column.Definition.Type {
+		case typedcolumn.ColumnTypeFloat32Vector:
+			elements, err := typedColumnAdapterDenseElements(rowCount, column.Definition.FixedWidthElements)
+			if err != nil {
+				return nil, err
+			}
+			if elements > int(^uint(0)>>1)-totalFloat32VecElems {
+				return nil, fmt.Errorf("float32 vector batch elements overflow total=%d add=%d", totalFloat32VecElems, elements)
+			}
+			totalFloat32VecElems += elements
+			float32VecCols++
 		case typedcolumn.ColumnTypeFloat32,
 			typedcolumn.ColumnTypeFloat64,
-			typedcolumn.ColumnTypeFloat32Vector,
 			typedcolumn.ColumnTypeUint8Vector, typedcolumn.ColumnTypeInt8Vector,
 			typedcolumn.ColumnTypeUint16Vector, typedcolumn.ColumnTypeInt16Vector,
 			typedcolumn.ColumnTypeUint32Vector, typedcolumn.ColumnTypeInt32Vector,
@@ -1112,11 +1212,13 @@ func prepareTypedColumnAdapterBatchFromSource(opts typedColumnAdapterOptions, ro
 	}
 	int64Slab, int64Holder := acquireTypedColumnBatchInt64Slab(int64Cols * rowCount)
 	boolSlab, boolHolder := acquireTypedColumnBatchBoolSlab(nullableBoolCols * rowCount)
+	float32Slab, float32Holder := acquireTypedColumnBatchFloat32Slab(totalFloat32VecElems)
 	slabsOwned := false
 	defer func() {
 		if !slabsOwned {
 			releaseTypedColumnBatchInt64Slab(int64Holder)
 			releaseTypedColumnBatchBoolSlab(boolHolder)
+			releaseTypedColumnBatchFloat32Slab(float32Holder)
 		}
 	}()
 	nullableCount := nullableBoolCols / 2
@@ -1128,6 +1230,7 @@ func prepareTypedColumnAdapterBatchFromSource(opts typedColumnAdapterOptions, ro
 	}
 	int64Off := 0
 	boolOff := 0
+	float32Off := 0
 	nextInt64Slice := func() []int64 {
 		if rowCount == 0 {
 			return []int64{}
@@ -1160,13 +1263,15 @@ func prepareTypedColumnAdapterBatchFromSource(opts typedColumnAdapterOptions, ro
 			batch.Float64Columns[column.Definition.Name] = make([]float64, rowCount)
 		case typedcolumn.ColumnTypeFloat32Vector:
 			if batch.Float32Vectors == nil {
-				batch.Float32Vectors = make(map[string][]float32)
+				batch.Float32Vectors = make(map[string][]float32, float32VecCols)
 			}
-			elements, err := typedColumnAdapterDenseElements(rowCount, column.Definition.FixedWidthElements)
-			if err != nil {
-				return nil, err
+			elements := rowCount * column.Definition.FixedWidthElements
+			if elements == 0 {
+				batch.Float32Vectors[column.Definition.Name] = []float32{}
+			} else {
+				batch.Float32Vectors[column.Definition.Name] = float32Slab[float32Off : float32Off+elements : float32Off+elements]
+				float32Off += elements
 			}
-			batch.Float32Vectors[column.Definition.Name] = make([]float32, elements)
 		case typedcolumn.ColumnTypeUint8Vector, typedcolumn.ColumnTypeInt8Vector,
 			typedcolumn.ColumnTypeUint16Vector, typedcolumn.ColumnTypeInt16Vector,
 			typedcolumn.ColumnTypeUint32Vector, typedcolumn.ColumnTypeInt32Vector,
@@ -1278,12 +1383,13 @@ func prepareTypedColumnAdapterBatchFromSource(opts typedColumnAdapterOptions, ro
 	opts.PartID = 0
 	slabsOwned = true
 	return &typedColumnAdapterPreparedBatch{
-		Options:           opts,
-		Columns:           columns,
-		Batch:             batch,
-		Metrics:           metrics,
-		pooledInt64Holder: int64Holder,
-		pooledBoolHolder:  boolHolder,
+		Options:             opts,
+		Columns:             columns,
+		Batch:               batch,
+		Metrics:             metrics,
+		pooledInt64Holder:   int64Holder,
+		pooledBoolHolder:    boolHolder,
+		pooledFloat32Holder: float32Holder,
 	}, nil
 }
 

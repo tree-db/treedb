@@ -710,23 +710,102 @@ func (c capGetWithETag) GetWithETag(ctx context.Context, key string) ([]byte, st
 	return data, etag, err
 }
 
-// GetWithETagRouted opts into objstore.RoutedGetWithETagBackend only when the
-// wrapped backend is a known built-in backend or itself implements
-// RoutedGetWithETagBackend, keeping metering intact without promoting
-// untranslated GetWithETag methods on custom key-rewriting wrappers.
-func (c capGetWithETag) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
-	if rgwe, ok := c.gwe.(objstore.RoutedGetWithETagBackend); ok {
+type meteredGetReadCloser struct {
+	rc    io.ReadCloser
+	meter *Meter
+	start time.Time
+	n     atomic.Int64
+	mu    sync.Mutex
+	err   error
+	once  sync.Once
+}
+
+func (r *meteredGetReadCloser) Read(p []byte) (int, error) {
+	n, err := r.rc.Read(p)
+	if n > 0 {
+		r.n.Add(int64(n))
+	}
+	if err != nil && err != io.EOF {
+		r.mu.Lock()
+		if r.err == nil {
+			r.err = err
+		}
+		r.mu.Unlock()
+	}
+	return n, err
+}
+
+func (r *meteredGetReadCloser) Close() error {
+	closeErr := r.rc.Close()
+	r.once.Do(func() {
+		r.mu.Lock()
+		recErr := r.err
+		r.mu.Unlock()
+		if recErr == nil {
+			recErr = closeErr
+		}
+		var out uint64
+		if n := r.n.Load(); n > 0 {
+			out = uint64(n)
+		}
+		r.meter.record(opGetWithETag, 0, out, time.Since(r.start), recErr)
+	})
+	return closeErr
+}
+
+// getWithETagRouted is invoked only by the unexported wrapper structs returned
+// by WrapBackend (never promoted when a caller embeds *MeteredBackend). It
+// independently checks RoutedGetWithETagBackend even when inner does not
+// implement GetWithETagBackend, and falls back to built-in GetWithETag.
+func (b *MeteredBackend) getWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	if rgwe, ok := b.inner.(objstore.RoutedGetWithETagBackend); ok {
 		start := time.Now()
 		data, etag, err := rgwe.GetWithETagRouted(ctx, key)
-		c.gweMeter.record(opGetWithETag, 0, uint64(len(data)), time.Since(start), err)
+		b.meter.record(opGetWithETag, 0, uint64(len(data)), time.Since(start), err)
 		return data, etag, err
 	}
-	switch c.gwe.(type) {
+	switch v := b.inner.(type) {
 	case *objstore.HTTPBackend, *objstore.FSBackend, *objstore.MemoryBackend:
-		return c.GetWithETag(ctx, key)
+		gwe := v.(objstore.GetWithETagBackend)
+		start := time.Now()
+		data, etag, err := gwe.GetWithETag(ctx, key)
+		b.meter.record(opGetWithETag, 0, uint64(len(data)), time.Since(start), err)
+		return data, etag, err
 	default:
 		return nil, "", errors.ErrUnsupported
 	}
+}
+
+// openGetWithETagRouted is invoked only by the unexported wrapper structs
+// returned by WrapBackend (never promoted when a caller embeds
+// *MeteredBackend). It independently checks RoutedStreamGetWithETagBackend and
+// streams concrete *objstore.HTTPBackend via OpenGetWithETag without buffering
+// or draining on early close.
+func (b *MeteredBackend) openGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	if rs, ok := b.inner.(objstore.RoutedStreamGetWithETagBackend); ok {
+		start := time.Now()
+		rc, etag, err := rs.OpenGetWithETagRouted(ctx, key)
+		if err != nil {
+			b.meter.record(opGetWithETag, 0, 0, time.Since(start), err)
+			return nil, "", err
+		}
+		if rc == nil {
+			err := errors.New("objstore/meter: streaming verification reader is nil")
+			b.meter.record(opGetWithETag, 0, 0, time.Since(start), err)
+			return nil, "", err
+		}
+		return &meteredGetReadCloser{rc: rc, meter: b.meter, start: start}, etag, nil
+	}
+	if hb, ok := b.inner.(*objstore.HTTPBackend); ok {
+		start := time.Now()
+		rc, etag, err := hb.OpenGetWithETag(ctx, key)
+		if err != nil {
+			b.meter.record(opGetWithETag, 0, 0, time.Since(start), err)
+			return nil, "", err
+		}
+		return &meteredGetReadCloser{rc: rc, meter: b.meter, start: start}, etag, nil
+	}
+	return nil, "", errors.ErrUnsupported
 }
 
 type capList struct {

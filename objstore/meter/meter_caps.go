@@ -1,6 +1,11 @@
 package meter
 
-import "treedb.dev/objstore"
+import (
+	"context"
+	"io"
+
+	"treedb.dev/objstore"
+)
 
 type fullMeteredBackend struct {
 	*MeteredBackend
@@ -1322,3 +1327,776 @@ func (w *wrap123) UnwrapTransparentBackend() objstore.Backend { return w.Unwrap(
 func (w *wrap124) UnwrapTransparentBackend() objstore.Backend { return w.Unwrap() }
 func (w *wrap125) UnwrapTransparentBackend() objstore.Backend { return w.Unwrap() }
 func (w *wrap126) UnwrapTransparentBackend() objstore.Backend { return w.Unwrap() }
+
+// Routed ETag read forwarding lives on each unexported wrapper struct (never
+// on exported *MeteredBackend) so embedding *MeteredBackend cannot promote
+// them while independent Routed* interfaces work even when inner omits
+// GetWithETagBackend.
+func (w *fullMeteredBackend) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *fullMeteredBackend) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap000) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap000) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap001) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap001) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap002) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap002) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap003) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap003) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap004) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap004) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap005) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap005) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap006) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap006) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap007) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap007) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap008) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap008) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap009) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap009) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap010) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap010) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap011) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap011) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap012) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap012) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap013) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap013) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap014) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap014) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap015) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap015) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap016) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap016) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap017) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap017) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap018) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap018) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap019) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap019) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap020) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap020) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap021) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap021) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap022) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap022) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap023) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap023) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap024) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap024) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap025) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap025) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap026) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap026) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap027) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap027) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap028) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap028) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap029) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap029) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap030) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap030) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap031) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap031) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap032) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap032) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap033) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap033) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap034) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap034) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap035) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap035) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap036) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap036) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap037) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap037) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap038) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap038) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap039) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap039) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap040) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap040) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap041) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap041) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap042) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap042) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap043) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap043) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap044) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap044) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap045) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap045) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap046) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap046) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap047) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap047) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap048) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap048) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap049) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap049) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap050) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap050) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap051) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap051) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap052) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap052) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap053) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap053) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap054) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap054) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap055) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap055) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap056) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap056) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap057) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap057) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap058) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap058) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap059) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap059) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap060) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap060) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap061) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap061) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap062) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap062) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap063) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap063) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap064) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap064) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap065) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap065) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap066) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap066) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap067) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap067) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap068) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap068) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap069) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap069) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap070) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap070) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap071) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap071) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap072) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap072) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap073) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap073) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap074) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap074) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap075) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap075) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap076) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap076) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap077) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap077) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap078) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap078) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap079) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap079) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap080) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap080) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap081) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap081) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap082) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap082) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap083) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap083) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap084) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap084) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap085) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap085) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap086) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap086) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap087) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap087) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap088) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap088) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap089) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap089) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap090) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap090) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap091) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap091) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap092) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap092) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap093) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap093) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap094) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap094) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap095) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap095) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap096) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap096) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap097) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap097) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap098) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap098) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap099) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap099) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap100) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap100) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap101) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap101) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap102) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap102) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap103) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap103) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap104) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap104) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap105) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap105) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap106) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap106) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap107) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap107) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap108) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap108) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap109) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap109) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap110) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap110) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap111) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap111) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap112) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap112) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap113) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap113) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap114) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap114) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap115) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap115) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap116) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap116) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap117) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap117) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap118) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap118) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap119) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap119) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap120) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap120) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap121) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap121) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap122) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap122) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap123) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap123) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap124) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap124) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap125) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap125) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}
+func (w *wrap126) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	return w.getWithETagRouted(ctx, key)
+}
+func (w *wrap126) OpenGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return w.openGetWithETagRouted(ctx, key)
+}

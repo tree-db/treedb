@@ -228,7 +228,7 @@ func verifyObjectSHA256BoundedStream(ctx context.Context, fullKey string, rc io.
 	return normalizeETag(etag), nil
 }
 
-func verifyExistingStreamOrFullRead(ctx context.Context, b Backend, fullKey string, expectedSize int64, expectedSHA string) (string, error) {
+func verifyExistingStreamOrFullRead(ctx context.Context, b Backend, fullKey string, expectedSize int64, expectedSHA string, requireETag bool) (string, error) {
 	ctx = withPrimaryOnlyReads(ctx)
 	if rs, ok := b.(RoutedStreamGetWithETagBackend); ok {
 		rc, readETag, streamErr := rs.OpenGetWithETagRouted(ctx, fullKey)
@@ -239,10 +239,10 @@ func verifyExistingStreamOrFullRead(ctx context.Context, b Backend, fullKey stri
 			return "", streamErr
 		}
 	}
-	return verifyExistingFullRead(ctx, b, fullKey, expectedSize, expectedSHA)
+	return verifyExistingFullRead(ctx, b, fullKey, expectedSize, expectedSHA, requireETag)
 }
 
-func verifyExistingFullRead(ctx context.Context, b Backend, fullKey string, expectedSize int64, expectedSHA string) (string, error) {
+func verifyExistingFullRead(ctx context.Context, b Backend, fullKey string, expectedSize int64, expectedSHA string, requireETag bool) (string, error) {
 	ctx = withPrimaryOnlyReads(ctx)
 	_, isBuiltin := isKnownGetWithETagBackend(b)
 	if rgwe, ok := b.(RoutedGetWithETagBackend); ok {
@@ -268,7 +268,7 @@ func verifyExistingFullRead(ctx context.Context, b Backend, fullKey string, expe
 			return "", gweErr
 		}
 	}
-	if !isBuiltin {
+	if requireETag && !isBuiltin {
 		if _, hasVR := b.(VerifiedRangeBackend); hasVR {
 			return "", fmt.Errorf("objstore: verified staging for %q on a VerifiedRangeBackend wrapper requires RoutedGetWithETagBackend or RoutedStreamGetWithETagBackend to preserve the object version ETag: %w", fullKey, errors.ErrUnsupported)
 		}
@@ -321,11 +321,11 @@ func verifyExistingObjectWithRangeSHA256(ctx context.Context, b Backend, vr Veri
 		resp, vrErr := vr.GetRangeVerified(ctx, fullKey, off, chunkLen, expectedSize, verifiedETag)
 		if vrErr != nil {
 			if errors.Is(vrErr, rangehttp.ErrMissingETag) {
-				return verifyExistingFullRead(ctx, b, fullKey, expectedSize, expectedSHA)
+				return verifyExistingFullRead(ctx, b, fullKey, expectedSize, expectedSHA, true)
 			}
 			if errors.Is(vrErr, ErrRemoteSnapshotStale) {
 				if strings.Contains(vrErr.Error(), "got 200") {
-					return verifyExistingFullRead(ctx, b, fullKey, expectedSize, expectedSHA)
+					return verifyExistingFullRead(ctx, b, fullKey, expectedSize, expectedSHA, true)
 				}
 				return "", fmt.Errorf("objstore: immutable object %q changed during verification: %w", fullKey, ErrPreconditionFailed)
 			}
@@ -335,7 +335,7 @@ func verifyExistingObjectWithRangeSHA256(ctx context.Context, b Backend, vr Veri
 			return "", fmt.Errorf("objstore: immutable object %q changed during verification (size %d != %d): %w", fullKey, resp.TotalSize, expectedSize, ErrPreconditionFailed)
 		}
 		if resp.ETag == "" {
-			return verifyExistingFullRead(ctx, b, fullKey, expectedSize, expectedSHA)
+			return verifyExistingFullRead(ctx, b, fullKey, expectedSize, expectedSHA, true)
 		}
 		if verifiedETag == "" {
 			verifiedETag = resp.ETag
@@ -377,6 +377,10 @@ func verifyExistingObjectWithRangeSHA256(ctx context.Context, b Backend, vr Veri
 //     into RoutedGetWithETagBackend or RoutedStreamGetWithETagBackend so an
 //     empty ETag cannot allow a subsequent range read to latch a replacement).
 func verifyExistingObjectSHA256(ctx context.Context, b Backend, fullKey string, expectedSize int64, expectedSHA string, meta ObjectMeta, hasMeta bool) (string, error) {
+	return verifyExistingObjectSHA256Mode(ctx, b, fullKey, expectedSize, expectedSHA, meta, hasMeta, true)
+}
+
+func verifyExistingObjectSHA256Mode(ctx context.Context, b Backend, fullKey string, expectedSize int64, expectedSHA string, meta ObjectMeta, hasMeta, requireETag bool) (string, error) {
 	if ctx != nil {
 		if err := ctx.Err(); err != nil {
 			return "", err
@@ -409,7 +413,7 @@ func verifyExistingObjectSHA256(ctx context.Context, b Backend, fullKey string, 
 			// or full read even if Stat returns ErrNotFound (e.g. HEAD returns
 			// 404 while GET serves the object). If GET also returns ErrNotFound,
 			// propagate it.
-			return verifyExistingStreamOrFullRead(ctx, b, fullKey, expectedSize, expectedSHA)
+			return verifyExistingStreamOrFullRead(ctx, b, fullKey, expectedSize, expectedSHA, requireETag)
 		}
 		if meta.Size >= 0 && meta.Size != expectedSize {
 			return "", fmt.Errorf("objstore: immutable object %q size mismatch (got %d, want %d): %w", fullKey, meta.Size, expectedSize, ErrPreconditionFailed)
@@ -427,30 +431,25 @@ func verifyExistingObjectSHA256(ctx context.Context, b Backend, fullKey string, 
 	}
 	vr, hasVR := isKnownVerifiedRangeBackend(b)
 	if expectedSize == 0 || !hasVR {
-		return verifyExistingFullRead(ctx, b, fullKey, expectedSize, expectedSHA)
+		return verifyExistingFullRead(ctx, b, fullKey, expectedSize, expectedSHA, requireETag)
 	}
 	return verifyExistingObjectWithRangeSHA256(ctx, b, vr, fullKey, expectedSize, expectedSHA, meta)
 }
 
 // verifyExistingRemoteObjectSHA256 verifies a range-backed object reference
-// (segment or column asset) via verifyExistingObjectSHA256 and requires a
-// nonempty ETag from the verifying read whenever the backend supports
-// VerifiedRangeBackend, preventing an unpinned RemoteObjectRef from letting a
-// later range reader latch a same-size replacement. Metadata archive
-// verification calls verifyExistingObjectSHA256 directly.
-func verifyExistingRemoteObjectSHA256(ctx context.Context, b Backend, fullKey string, expectedSize int64, expectedSHA string, meta ObjectMeta, hasMeta bool) (string, error) {
-	verifiedETag, err := verifyExistingObjectSHA256(ctx, b, fullKey, expectedSize, expectedSHA, meta, hasMeta)
+// (segment or column asset) via verifyExistingObjectSHA256Mode. When
+// requireETag is true (the original un-unwrapped serving backend implements
+// VerifiedRangeBackend), a nonempty ETag from the verifying read is required,
+// preventing an unpinned RemoteObjectRef from letting a later range reader
+// latch a same-size replacement. Metadata archive verification calls
+// verifyExistingObjectSHA256Mode directly with requireETag=false.
+func verifyExistingRemoteObjectSHA256(ctx context.Context, b Backend, fullKey string, expectedSize int64, expectedSHA string, meta ObjectMeta, hasMeta, requireETag bool) (string, error) {
+	verifiedETag, err := verifyExistingObjectSHA256Mode(ctx, b, fullKey, expectedSize, expectedSHA, meta, hasMeta, requireETag)
 	if err != nil {
 		return "", err
 	}
-	if verifiedETag == "" {
-		check := b
-		if primary, didUnwrap, uerr := unwrapPrimaryForVerify(b); uerr == nil && didUnwrap {
-			check = primary
-		}
-		if _, hasVR := check.(VerifiedRangeBackend); hasVR {
-			return "", fmt.Errorf("objstore: verified staging for range-backed object %q requires a nonempty ETag from the verifying read: %w", fullKey, ErrPreconditionFailed)
-		}
+	if requireETag && verifiedETag == "" {
+		return "", fmt.Errorf("objstore: verified staging for range-backed object %q requires a nonempty ETag from the verifying read: %w", fullKey, ErrPreconditionFailed)
 	}
 	return verifiedETag, nil
 }
@@ -1158,6 +1157,9 @@ func StageIncrementalSnapshot(ctx context.Context, d *treedb.DB, localDir string
 	if err != nil {
 		return nil, err
 	}
+	_, origIsVR := backend.(VerifiedRangeBackend)
+	_, authIsVR := authBackend.(VerifiedRangeBackend)
+	requireRangeETag := origIsVR || authIsVR
 	authCond, hasAuthCond := authBackend.(ConditionalBackend)
 	authCondStream, hasAuthCondStream := authBackend.(ConditionalStreamingPutBackend)
 	authStream, hasAuthStream := authBackend.(StreamingPutBackend)
@@ -1441,7 +1443,7 @@ func StageIncrementalSnapshot(ctx context.Context, d *treedb.DB, localDir string
 			var etag string
 			meta, statErr := authBackend.Stat(workCtx, fullKey)
 			if statErr == nil && expected != nil {
-				verifiedETag, verifyErr := verifyExistingRemoteObjectSHA256(workCtx, authBackend, fullKey, size, sha, meta, true)
+				verifiedETag, verifyErr := verifyExistingRemoteObjectSHA256(workCtx, authBackend, fullKey, size, sha, meta, true, requireRangeETag)
 				if verifyErr != nil {
 					return RemoteObjectRef{}, verifyErr
 				}
@@ -1493,7 +1495,7 @@ func StageIncrementalSnapshot(ctx context.Context, d *treedb.DB, localDir string
 						if fbErr == nil {
 							etag = fbETag
 						} else if errors.Is(fbErr, ErrPreconditionFailed) && !errors.Is(fbErr, ErrConditionalRequestConflict) {
-							verifiedETag, verifyErr := verifyExistingRemoteObjectSHA256(workCtx, authBackend, fullKey, size, sha, ObjectMeta{}, false)
+							verifiedETag, verifyErr := verifyExistingRemoteObjectSHA256(workCtx, authBackend, fullKey, size, sha, ObjectMeta{}, false, requireRangeETag)
 							if verifyErr != nil {
 								return RemoteObjectRef{}, fmt.Errorf("objstore: verify existing object %q after conflict: %w", fullKey, verifyErr)
 							}
@@ -1502,7 +1504,7 @@ func StageIncrementalSnapshot(ctx context.Context, d *treedb.DB, localDir string
 							return RemoteObjectRef{}, fmt.Errorf("objstore: upload %q: %w", fullKey, fbErr)
 						}
 					} else if errors.Is(putErr, ErrPreconditionFailed) && !errors.Is(putErr, ErrConditionalRequestConflict) {
-						verifiedETag, verifyErr := verifyExistingRemoteObjectSHA256(workCtx, authBackend, fullKey, size, sha, ObjectMeta{}, false)
+						verifiedETag, verifyErr := verifyExistingRemoteObjectSHA256(workCtx, authBackend, fullKey, size, sha, ObjectMeta{}, false, requireRangeETag)
 						if verifyErr != nil {
 							return RemoteObjectRef{}, fmt.Errorf("objstore: verify existing object %q after conflict: %w", fullKey, verifyErr)
 						}
@@ -1577,7 +1579,7 @@ func StageIncrementalSnapshot(ctx context.Context, d *treedb.DB, localDir string
 		var etag string
 		meta, statErr := authBackend.Stat(workCtx, fullKey)
 		if statErr == nil && expected != nil {
-			verifiedETag, verifyErr := verifyExistingRemoteObjectSHA256(workCtx, authBackend, fullKey, int64(len(raw)), sha, meta, true)
+			verifiedETag, verifyErr := verifyExistingRemoteObjectSHA256(workCtx, authBackend, fullKey, int64(len(raw)), sha, meta, true, requireRangeETag)
 			if verifyErr != nil {
 				return RemoteObjectRef{}, verifyErr
 			}
@@ -1591,7 +1593,7 @@ func StageIncrementalSnapshot(ctx context.Context, d *treedb.DB, localDir string
 			if putErr == nil {
 				etag = putETag
 			} else if errors.Is(putErr, ErrPreconditionFailed) && !errors.Is(putErr, ErrConditionalRequestConflict) {
-				verifiedETag, verifyErr := verifyExistingRemoteObjectSHA256(workCtx, authBackend, fullKey, int64(len(raw)), sha, ObjectMeta{}, false)
+				verifiedETag, verifyErr := verifyExistingRemoteObjectSHA256(workCtx, authBackend, fullKey, int64(len(raw)), sha, ObjectMeta{}, false, requireRangeETag)
 				if verifyErr != nil {
 					return RemoteObjectRef{}, fmt.Errorf("objstore: verify existing object %q after conflict: %w", fullKey, verifyErr)
 				}
@@ -1784,14 +1786,14 @@ func StageIncrementalSnapshot(ctx context.Context, d *treedb.DB, localDir string
 			if !errors.Is(putErr, ErrPreconditionFailed) || errors.Is(putErr, ErrConditionalRequestConflict) {
 				return nil, fmt.Errorf("objstore: upload metadata archive %q: %w", metaFullKey, putErr)
 			}
-			if _, verifyErr := verifyExistingObjectSHA256(ctx, authBackend, metaFullKey, int64(len(metaBytes)), metaSHA, ObjectMeta{}, false); verifyErr != nil {
+			if _, verifyErr := verifyExistingObjectSHA256Mode(ctx, authBackend, metaFullKey, int64(len(metaBytes)), metaSHA, ObjectMeta{}, false, false); verifyErr != nil {
 				return nil, fmt.Errorf("objstore: verify existing metadata archive %q after conflict: %w", metaFullKey, verifyErr)
 			}
 		}
 	} else {
 		meta, statErr := authBackend.Stat(ctx, metaFullKey)
 		if statErr == nil {
-			if _, verifyErr := verifyExistingObjectSHA256(ctx, authBackend, metaFullKey, int64(len(metaBytes)), metaSHA, meta, true); verifyErr != nil {
+			if _, verifyErr := verifyExistingObjectSHA256Mode(ctx, authBackend, metaFullKey, int64(len(metaBytes)), metaSHA, meta, true, false); verifyErr != nil {
 				return nil, fmt.Errorf("objstore: verify existing metadata archive %q: %w", metaFullKey, verifyErr)
 			}
 		} else if !errors.Is(statErr, ErrNotFound) {

@@ -237,6 +237,46 @@ func (b *HTTPBackend) GetWithETag(ctx context.Context, key string) ([]byte, stri
 	return data, normalizeETag(resp.Header.Get("ETag")), nil
 }
 
+func (b *HTTPBackend) openGetHTTP(ctx context.Context, key string) (*http.Response, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	u, err := b.resolveURL(key)
+	if err != nil {
+		return nil, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+	if err != nil {
+		return nil, err
+	}
+	b.applyHeaders(req)
+	req.Header.Set("Accept-Encoding", "identity")
+	resp, err := b.httpClient().Do(req)
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode == http.StatusNotFound {
+		_ = resp.Body.Close()
+		return nil, fmt.Errorf("%w: %s", ErrNotFound, key)
+	}
+	if resp.StatusCode != http.StatusOK {
+		_ = resp.Body.Close()
+		return nil, fmt.Errorf("objstore: GET %q failed with status %d", key, resp.StatusCode)
+	}
+	return resp, nil
+}
+
+// OpenGetWithETag issues a streaming HTTP GET with Accept-Encoding: identity
+// and returns the unread response body together with the normalized ETag from
+// that same response (empty if omitted). Callers must close body.
+func (b *HTTPBackend) OpenGetWithETag(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	resp, err := b.openGetHTTP(ctx, key)
+	if err != nil {
+		return nil, "", err
+	}
+	return resp.Body, normalizeETag(resp.Header.Get("ETag")), nil
+}
+
 // verifyObjectSHA256BoundedGet performs a plain HTTP GET (accepting HTTP 200
 // even when an endpoint ignores Range) and streams at most expectedSize+1 bytes
 // to verify exact length and SHA-256 without buffering the full body in heap.
@@ -244,29 +284,13 @@ func (b *HTTPBackend) verifyObjectSHA256BoundedGet(ctx context.Context, key stri
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	u, err := b.resolveURL(key)
-	if err != nil {
-		return "", err
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
-	if err != nil {
-		return "", err
-	}
-	b.applyHeaders(req)
-	req.Header.Set("Accept-Encoding", "identity")
-	resp, err := b.httpClient().Do(req)
+	resp, err := b.openGetHTTP(ctx, key)
 	if err != nil {
 		return "", err
 	}
 	defer func() {
 		_ = resp.Body.Close()
 	}()
-	if resp.StatusCode == http.StatusNotFound {
-		return "", fmt.Errorf("%w: %s", ErrNotFound, key)
-	}
-	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("objstore: GET %q failed with status %d", key, resp.StatusCode)
-	}
 	if resp.ContentLength >= 0 && resp.ContentLength != expectedSize {
 		return "", fmt.Errorf("objstore: immutable object %q size mismatch (got %d, want %d): %w", key, resp.ContentLength, expectedSize, ErrPreconditionFailed)
 	}

@@ -3144,3 +3144,146 @@ func TestStageIncrementalSnapshot_RejectsUnpinnedSegmentETagOnRangeBackend(t *te
 		t.Fatalf("MetaSHA256 mismatch: %s != %s", m1.MetaSHA256, m2.MetaSHA256)
 	}
 }
+
+type plainBackendNoETag struct {
+	inner *objstore.MemoryBackend
+}
+
+func (b *plainBackendNoETag) Put(ctx context.Context, key string, data []byte, contentType string) error {
+	return b.inner.Put(ctx, key, data, contentType)
+}
+func (b *plainBackendNoETag) Get(ctx context.Context, key string) ([]byte, error) {
+	return b.inner.Get(ctx, key)
+}
+func (b *plainBackendNoETag) GetRange(ctx context.Context, key string, offset, length int64) ([]byte, error) {
+	return b.inner.GetRange(ctx, key, offset, length)
+}
+func (b *plainBackendNoETag) Stat(ctx context.Context, key string) (objstore.ObjectMeta, error) {
+	m, err := b.inner.Stat(ctx, key)
+	m.ETag = ""
+	return m, err
+}
+
+func TestStageIncrementalSnapshot_FailoverPlainPrimaryRejectsEmptyETag(t *testing.T) {
+	// PRRT_kwDOWSOVKs7Jqlqd: when the original serving backend is a
+	// *FailoverBackend (VerifiedRangeBackend), a plain primary returning no
+	// ETag must fail clearly instead of persisting an unpinned RemoteObjectRef.
+	segData := []byte("failover-plain-primary-segment")
+	segSHA := testSHA256(segData)
+	idxData := []byte("idx-failover-plain")
+	localDir := t.TempDir()
+	vlogDir := filepath.Join(localDir, "value_vlog")
+	if err := os.MkdirAll(vlogDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(localDir, "index.db"), idxData, 0o644); err != nil {
+		t.Fatalf("WriteFile index.db: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(vlogDir, "value-l255-000001.log"), segData, 0o644); err != nil {
+		t.Fatalf("WriteFile seg: %v", err)
+	}
+
+	primary := &plainBackendNoETag{inner: objstore.NewMemoryBackend()}
+	segKey := "pfx/objects/" + segSHA[:2] + "/" + segSHA + "/value-l255-000001.log"
+	if err := primary.Put(context.Background(), segKey, segData, "application/octet-stream"); err != nil {
+		t.Fatalf("seed primary: %v", err)
+	}
+	fb, err := objstore.NewFailoverBackend(primary, objstore.NewMemoryBackend(), objstore.FailoverOptions{})
+	if err != nil {
+		t.Fatalf("NewFailoverBackend: %v", err)
+	}
+	inv := &objstore.SnapshotInventory{
+		SchemaVersion: objstore.SnapshotManifestSchemaVersion,
+		Files: []objstore.SnapshotFile{
+			{Path: "index.db", Bytes: int64(len(idxData)), SHA256: testSHA256(idxData)},
+			{Path: "value_vlog/value-l255-000001.log", Bytes: int64(len(segData)), SHA256: segSHA},
+		},
+	}
+	if _, err := objstore.StageIncrementalSnapshot(context.Background(), nil, localDir, fb, "pfx", nil, objstore.PublishOptions{
+		SnapshotID:  "snap-fb-plain-primary",
+		Inventory:   inv,
+		Concurrency: 1,
+	}); !errors.Is(err, objstore.ErrPreconditionFailed) {
+		t.Fatalf("StageIncrementalSnapshot err=%v, want ErrPreconditionFailed", err)
+	}
+}
+
+type customVRNoRoutedETag struct {
+	inner *objstore.MemoryBackend
+}
+
+func (b *customVRNoRoutedETag) Put(ctx context.Context, key string, data []byte, contentType string) error {
+	return b.inner.Put(ctx, key, data, contentType)
+}
+func (b *customVRNoRoutedETag) PutIfAbsent(ctx context.Context, key string, data []byte, contentType string) (string, error) {
+	return b.inner.PutIfAbsent(ctx, key, data, contentType)
+}
+func (b *customVRNoRoutedETag) PutIfMatch(ctx context.Context, key string, data []byte, contentType, expectedETag string) (string, error) {
+	return b.inner.PutIfMatch(ctx, key, data, contentType, expectedETag)
+}
+func (b *customVRNoRoutedETag) Get(ctx context.Context, key string) ([]byte, error) {
+	return b.inner.Get(ctx, key)
+}
+func (b *customVRNoRoutedETag) GetRange(ctx context.Context, key string, offset, length int64) ([]byte, error) {
+	return b.inner.GetRange(ctx, key, offset, length)
+}
+func (b *customVRNoRoutedETag) GetRangeVerified(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return b.inner.GetRangeVerified(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (b *customVRNoRoutedETag) Stat(ctx context.Context, key string) (objstore.ObjectMeta, error) {
+	return b.inner.Stat(ctx, key)
+}
+
+func TestStageIncrementalSnapshot_MetaRetryAllowsCustomVRWithoutRoutedETag(t *testing.T) {
+	// PRRT_kwDOWSOVKs7Jqlqh: digest-only metadata archive retries must succeed
+	// via plain Get on a custom VerifiedRangeBackend wrapper lacking routed
+	// ETag reads, while segment verification still fails closed.
+	idxData := []byte("idx-meta-plain-vr")
+	localDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(localDir, "index.db"), idxData, 0o644); err != nil {
+		t.Fatalf("WriteFile index.db: %v", err)
+	}
+	b := &customVRNoRoutedETag{inner: objstore.NewMemoryBackend()}
+	ctx := context.Background()
+	opts := objstore.PublishOptions{SnapshotID: "snap-meta-vr-no-routed", Concurrency: 1}
+	m1, err := objstore.StageIncrementalSnapshot(ctx, nil, localDir, b, "pfx", nil, opts)
+	if err != nil {
+		t.Fatalf("first meta StageIncrementalSnapshot: %v", err)
+	}
+	m2, err := objstore.StageIncrementalSnapshot(ctx, nil, localDir, b, "pfx", nil, opts)
+	if err != nil {
+		t.Fatalf("retry meta StageIncrementalSnapshot: %v", err)
+	}
+	if m1.MetaSHA256 != m2.MetaSHA256 {
+		t.Fatalf("MetaSHA256 mismatch: %s != %s", m1.MetaSHA256, m2.MetaSHA256)
+	}
+
+	// Segment verification on the same wrapper must still fail closed.
+	segData := []byte("seg-vr-no-routed")
+	segSHA := testSHA256(segData)
+	vlogDir := filepath.Join(localDir, "value_vlog")
+	if err := os.MkdirAll(vlogDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(vlogDir, "value-l255-000001.log"), segData, 0o644); err != nil {
+		t.Fatalf("WriteFile seg: %v", err)
+	}
+	segKey := "pfx/objects/" + segSHA[:2] + "/" + segSHA + "/value-l255-000001.log"
+	if err := b.Put(ctx, segKey, segData, "application/octet-stream"); err != nil {
+		t.Fatalf("seed seg: %v", err)
+	}
+	inv := &objstore.SnapshotInventory{
+		SchemaVersion: objstore.SnapshotManifestSchemaVersion,
+		Files: []objstore.SnapshotFile{
+			{Path: "index.db", Bytes: int64(len(idxData)), SHA256: testSHA256(idxData)},
+			{Path: "value_vlog/value-l255-000001.log", Bytes: int64(len(segData)), SHA256: segSHA},
+		},
+	}
+	if _, err := objstore.StageIncrementalSnapshot(ctx, nil, localDir, b, "pfx", nil, objstore.PublishOptions{
+		SnapshotID:  "snap-seg-vr-no-routed",
+		Inventory:   inv,
+		Concurrency: 1,
+	}); !errors.Is(err, errors.ErrUnsupported) {
+		t.Fatalf("StageIncrementalSnapshot(segment) err=%v, want errors.ErrUnsupported", err)
+	}
+}

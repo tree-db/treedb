@@ -2914,3 +2914,74 @@ func TestMeteredCustomVR_IndependentRoutedETagInterfaces(t *testing.T) {
 		t.Fatalf("vrOnlyRoutedStreamGWE OpGetWithETag=%+v, want Calls=1 BytesOut=%d", st, len(segData))
 	}
 }
+
+func TestMeteredFS_BoundedStreamVerify(t *testing.T) {
+	// PRRT_kwDOWSOVKs7JrKea: metered *FSBackend streams verification via
+	// FSBackend.OpenGetWithETag without buffering the full file in memory.
+	segData := bytes.Repeat([]byte("F"), 64<<10)
+	segSum := sha256.Sum256(segData)
+	segSHA := hex.EncodeToString(segSum[:])
+	idxData := []byte("idx-fs-stream")
+	idxSum := sha256.Sum256(idxData)
+	idxSHA := hex.EncodeToString(idxSum[:])
+	segKey := "pfx/objects/" + segSHA[:2] + "/" + segSHA + "/value-l255-000001.log"
+
+	localDir := t.TempDir()
+	vlogDir := filepath.Join(localDir, "value_vlog")
+	if err := os.MkdirAll(vlogDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(localDir, "index.db"), idxData, 0o644); err != nil {
+		t.Fatalf("WriteFile index.db: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(vlogDir, "value-l255-000001.log"), segData, 0o644); err != nil {
+		t.Fatalf("WriteFile seg: %v", err)
+	}
+
+	fsb, err := objstore.NewFSBackend(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewFSBackend: %v", err)
+	}
+	ctx := context.Background()
+	wantETag, err := fsb.PutIfAbsent(ctx, segKey, segData, "application/octet-stream")
+	if err != nil {
+		t.Fatalf("seed fsb: %v", err)
+	}
+	wrapped, mb := WrapBackend(fsb, Meta{Provider: "fs"})
+	inv := &objstore.SnapshotInventory{
+		SchemaVersion: objstore.SnapshotManifestSchemaVersion,
+		Files: []objstore.SnapshotFile{
+			{Path: "index.db", Bytes: int64(len(idxData)), SHA256: idxSHA},
+			{Path: "value_vlog/value-l255-000001.log", Bytes: int64(len(segData)), SHA256: segSHA},
+		},
+	}
+	m, err := objstore.StageIncrementalSnapshot(ctx, nil, localDir, wrapped, "pfx", nil, objstore.PublishOptions{
+		SnapshotID:  "snap-fs-bounded",
+		Inventory:   inv,
+		Concurrency: 1,
+	})
+	if err != nil {
+		t.Fatalf("StageIncrementalSnapshot: %v", err)
+	}
+	if len(m.RemoteSegments) != 1 || m.RemoteSegments[0].ETag != wantETag {
+		t.Fatalf("RemoteSegments=%+v, want ETag %q", m.RemoteSegments, wantETag)
+	}
+	st := mb.Snapshot().Ops[OpGetWithETag]
+	if st.Calls != 1 || st.BytesOut != uint64(len(segData)) {
+		t.Fatalf("OpGetWithETag=%+v, want Calls=1 BytesOut=%d", st, len(segData))
+	}
+
+	// Verify OpenGetWithETagRouted returns a stream that reports ErrPreconditionFailed
+	// on content mismatch without buffering past expectedSize.
+	badData := bytes.Repeat([]byte("B"), len(segData))
+	if err := fsb.Put(ctx, segKey, badData, "application/octet-stream"); err != nil {
+		t.Fatalf("overwrite fsb: %v", err)
+	}
+	if _, err := objstore.StageIncrementalSnapshot(ctx, nil, localDir, wrapped, "pfx", nil, objstore.PublishOptions{
+		SnapshotID:  "snap-fs-bounded-bad",
+		Inventory:   inv,
+		Concurrency: 1,
+	}); !errors.Is(err, objstore.ErrPreconditionFailed) {
+		t.Fatalf("mismatch StageIncrementalSnapshot err=%v, want ErrPreconditionFailed", err)
+	}
+}

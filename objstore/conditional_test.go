@@ -3165,9 +3165,11 @@ func (b *plainBackendNoETag) Stat(ctx context.Context, key string) (objstore.Obj
 }
 
 func TestStageIncrementalSnapshot_FailoverPlainPrimaryRejectsEmptyETag(t *testing.T) {
-	// PRRT_kwDOWSOVKs7Jqlqd: when the original serving backend is a
-	// *FailoverBackend (VerifiedRangeBackend), a plain primary returning no
-	// ETag must fail clearly instead of persisting an unpinned RemoteObjectRef.
+	// PRRT_kwDOWSOVKs7Jqlqd / PRRT_kwDOWSOVKs7JrKeu: when the original serving
+	// backend is a *FailoverBackend (VerifiedRangeBackend) whose unwrapped
+	// primary does NOT implement VerifiedRangeBackend, inventory-backed
+	// staging must fail clearly with errors.ErrUnsupported (whether the
+	// primary omits ETag or returns a strong ETag).
 	segData := []byte("failover-plain-primary-segment")
 	segSHA := testSHA256(segData)
 	idxData := []byte("idx-failover-plain")
@@ -3182,15 +3184,87 @@ func TestStageIncrementalSnapshot_FailoverPlainPrimaryRejectsEmptyETag(t *testin
 	if err := os.WriteFile(filepath.Join(vlogDir, "value-l255-000001.log"), segData, 0o644); err != nil {
 		t.Fatalf("WriteFile seg: %v", err)
 	}
-
-	primary := &plainBackendNoETag{inner: objstore.NewMemoryBackend()}
 	segKey := "pfx/objects/" + segSHA[:2] + "/" + segSHA + "/value-l255-000001.log"
+	inv := &objstore.SnapshotInventory{
+		SchemaVersion: objstore.SnapshotManifestSchemaVersion,
+		Files: []objstore.SnapshotFile{
+			{Path: "index.db", Bytes: int64(len(idxData)), SHA256: testSHA256(idxData)},
+			{Path: "value_vlog/value-l255-000001.log", Bytes: int64(len(segData)), SHA256: segSHA},
+		},
+	}
+
+	// (a) Plain Backend-only primary omitting ETag.
+	primary := &plainBackendNoETag{inner: objstore.NewMemoryBackend()}
 	if err := primary.Put(context.Background(), segKey, segData, "application/octet-stream"); err != nil {
 		t.Fatalf("seed primary: %v", err)
 	}
 	fb, err := objstore.NewFailoverBackend(primary, objstore.NewMemoryBackend(), objstore.FailoverOptions{})
 	if err != nil {
 		t.Fatalf("NewFailoverBackend: %v", err)
+	}
+	if _, err := objstore.StageIncrementalSnapshot(context.Background(), nil, localDir, fb, "pfx", nil, objstore.PublishOptions{
+		SnapshotID:  "snap-fb-plain-primary",
+		Inventory:   inv,
+		Concurrency: 1,
+	}); !errors.Is(err, errors.ErrUnsupported) {
+		t.Fatalf("StageIncrementalSnapshot(no-ETag plain primary) err=%v, want errors.ErrUnsupported", err)
+	}
+
+	// (b) Plain Backend-only primary returning a strong ETag.
+	strongPrimary := &plainBackendStrongETag{inner: objstore.NewMemoryBackend()}
+	if err := strongPrimary.Put(context.Background(), segKey, segData, "application/octet-stream"); err != nil {
+		t.Fatalf("seed strongPrimary: %v", err)
+	}
+	fbStrong, err := objstore.NewFailoverBackend(strongPrimary, objstore.NewMemoryBackend(), objstore.FailoverOptions{})
+	if err != nil {
+		t.Fatalf("NewFailoverBackend(strong): %v", err)
+	}
+	if _, err := objstore.StageIncrementalSnapshot(context.Background(), nil, localDir, fbStrong, "pfx", nil, objstore.PublishOptions{
+		SnapshotID:  "snap-fb-strong-plain-primary",
+		Inventory:   inv,
+		Concurrency: 1,
+	}); !errors.Is(err, errors.ErrUnsupported) {
+		t.Fatalf("StageIncrementalSnapshot(strong-ETag plain primary) err=%v, want errors.ErrUnsupported", err)
+	}
+}
+
+type plainBackendStrongETag struct {
+	inner *objstore.MemoryBackend
+}
+
+func (b *plainBackendStrongETag) Put(ctx context.Context, key string, data []byte, contentType string) error {
+	return b.inner.Put(ctx, key, data, contentType)
+}
+func (b *plainBackendStrongETag) Get(ctx context.Context, key string) ([]byte, error) {
+	return b.inner.Get(ctx, key)
+}
+func (b *plainBackendStrongETag) GetRange(ctx context.Context, key string, offset, length int64) ([]byte, error) {
+	return b.inner.GetRange(ctx, key, offset, length)
+}
+func (b *plainBackendStrongETag) Stat(ctx context.Context, key string) (objstore.ObjectMeta, error) {
+	return b.inner.Stat(ctx, key)
+}
+
+func TestStageIncrementalSnapshot_WeakETagRules(t *testing.T) {
+	// PRRT_kwDOWSOVKs7JrKeN / PRRT_kwDOWSOVKs7JrKeh: weak ETags must be rejected
+	// for range-backed segment references (on verify or conditional PUT),
+	// falling back to a verifying read after weak conditional PUT, while
+	// digest-only metadata archive retries remain exempt.
+	segData := []byte("weak-etag-segment-payload")
+	segSHA := testSHA256(segData)
+	idxData := []byte("idx-weak-etag")
+	segKey := "pfx/objects/" + segSHA[:2] + "/" + segSHA + "/value-l255-000001.log"
+
+	localDir := t.TempDir()
+	vlogDir := filepath.Join(localDir, "value_vlog")
+	if err := os.MkdirAll(vlogDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(localDir, "index.db"), idxData, 0o644); err != nil {
+		t.Fatalf("WriteFile index.db: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(vlogDir, "value-l255-000001.log"), segData, 0o644); err != nil {
+		t.Fatalf("WriteFile seg: %v", err)
 	}
 	inv := &objstore.SnapshotInventory{
 		SchemaVersion: objstore.SnapshotManifestSchemaVersion,
@@ -3199,12 +3273,125 @@ func TestStageIncrementalSnapshot_FailoverPlainPrimaryRejectsEmptyETag(t *testin
 			{Path: "value_vlog/value-l255-000001.log", Bytes: int64(len(segData)), SHA256: segSHA},
 		},
 	}
-	if _, err := objstore.StageIncrementalSnapshot(context.Background(), nil, localDir, fb, "pfx", nil, objstore.PublishOptions{
-		SnapshotID:  "snap-fb-plain-primary",
+
+	var (
+		mu         sync.Mutex
+		objects    = make(map[string][]byte)
+		putETag    = `W/"put-weak"`
+		getETag    = `W/"get-weak"`
+		segGetSeen int
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		key := strings.TrimPrefix(r.URL.Path, "/")
+		mu.Lock()
+		defer mu.Unlock()
+		switch r.Method {
+		case http.MethodHead:
+			b, ok := objects[key]
+			if !ok {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			w.Header().Set("Content-Length", fmt.Sprintf("%d", len(b)))
+			w.Header().Set("ETag", `"`+testSHA256(b)+`"`)
+			w.WriteHeader(http.StatusOK)
+		case http.MethodPut:
+			if r.Header.Get("If-None-Match") == "*" {
+				if _, exists := objects[key]; exists {
+					w.WriteHeader(http.StatusPreconditionFailed)
+					return
+				}
+			}
+			b, err := io.ReadAll(r.Body)
+			if err != nil {
+				w.WriteHeader(http.StatusInternalServerError)
+				return
+			}
+			objects[key] = b
+			w.Header().Set("ETag", putETag)
+			w.WriteHeader(http.StatusOK)
+		case http.MethodGet:
+			b, ok := objects[key]
+			if !ok {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			if key == segKey {
+				segGetSeen++
+			}
+			w.Header().Set("Content-Length", fmt.Sprintf("%d", len(b)))
+			w.Header().Set("ETag", getETag)
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(b)
+		default:
+			w.WriteHeader(http.StatusMethodNotAllowed)
+		}
+	}))
+	defer srv.Close()
+
+	hb := objstore.NewHTTPBackend(srv.URL, srv.Client(), nil)
+	ctx := context.Background()
+
+	// (a) Weak PUT ETag + weak GET ETag -> fails with ErrPreconditionFailed.
+	if _, err := objstore.StageIncrementalSnapshot(ctx, nil, localDir, hb, "pfx", nil, objstore.PublishOptions{
+		SnapshotID:  "snap-weak-both",
 		Inventory:   inv,
 		Concurrency: 1,
 	}); !errors.Is(err, objstore.ErrPreconditionFailed) {
-		t.Fatalf("StageIncrementalSnapshot err=%v, want ErrPreconditionFailed", err)
+		t.Fatalf("weak PUT + weak GET err=%v, want ErrPreconditionFailed", err)
+	}
+	mu.Lock()
+	if segGetSeen == 0 {
+		mu.Unlock()
+		t.Fatalf("expected verifying GET after weak conditional PUT")
+	}
+	// (b) Existing object whose verifying GET returns weak ETag -> fails.
+	objects[segKey] = segData
+	mu.Unlock()
+	if _, err := objstore.StageIncrementalSnapshot(ctx, nil, localDir, hb, "pfx", nil, objstore.PublishOptions{
+		SnapshotID:  "snap-weak-get",
+		Inventory:   inv,
+		Concurrency: 1,
+	}); !errors.Is(err, objstore.ErrPreconditionFailed) {
+		t.Fatalf("existing weak GET err=%v, want ErrPreconditionFailed", err)
+	}
+
+	// (c) Weak conditional PUT + strong verifying GET -> succeeds and binds GET's strong ETag.
+	mu.Lock()
+	delete(objects, segKey)
+	getETag = `"` + segSHA + `"`
+	mu.Unlock()
+	m, err := objstore.StageIncrementalSnapshot(ctx, nil, localDir, hb, "pfx", nil, objstore.PublishOptions{
+		SnapshotID:  "snap-weak-put-strong-get",
+		Inventory:   inv,
+		Concurrency: 1,
+	})
+	if err != nil {
+		t.Fatalf("weak PUT + strong GET err=%v, want nil", err)
+	}
+	if len(m.RemoteSegments) != 1 || m.RemoteSegments[0].ETag != `"`+segSHA+`"` {
+		t.Fatalf("RemoteSegments=%+v, want strong ETag %q", m.RemoteSegments, `"`+segSHA+`"`)
+	}
+
+	// (d) Digest-only metadata archive retry with weak GET ETag still succeeds.
+	metaOnlyDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(metaOnlyDir, "index.db"), idxData, 0o644); err != nil {
+		t.Fatalf("WriteFile metaOnly: %v", err)
+	}
+	mu.Lock()
+	getETag = `W/"meta-weak"`
+	mu.Unlock()
+	metaOpts := objstore.PublishOptions{SnapshotID: "snap-meta-weak-etag", Concurrency: 1}
+	m1, err := objstore.StageIncrementalSnapshot(ctx, nil, metaOnlyDir, hb, "pfx", nil, metaOpts)
+	if err != nil {
+		t.Fatalf("first meta StageIncrementalSnapshot: %v", err)
+	}
+	m2, err := objstore.StageIncrementalSnapshot(ctx, nil, metaOnlyDir, hb, "pfx", nil, metaOpts)
+	if err != nil {
+		t.Fatalf("retry meta StageIncrementalSnapshot (weak GET ETag): %v", err)
+	}
+	if m1.MetaSHA256 != m2.MetaSHA256 {
+		t.Fatalf("MetaSHA256 mismatch: %s != %s", m1.MetaSHA256, m2.MetaSHA256)
 	}
 }
 

@@ -796,9 +796,18 @@ func (b *MeteredBackend) openGetWithETagRouted(ctx context.Context, key string) 
 		}
 		return &meteredGetReadCloser{rc: rc, meter: b.meter, start: start}, etag, nil
 	}
-	if hb, ok := b.inner.(*objstore.HTTPBackend); ok {
+	switch v := b.inner.(type) {
+	case *objstore.HTTPBackend:
 		start := time.Now()
-		rc, etag, err := hb.OpenGetWithETag(ctx, key)
+		rc, etag, err := v.OpenGetWithETag(ctx, key)
+		if err != nil {
+			b.meter.record(opGetWithETag, 0, 0, time.Since(start), err)
+			return nil, "", err
+		}
+		return &meteredGetReadCloser{rc: rc, meter: b.meter, start: start}, etag, nil
+	case *objstore.FSBackend:
+		start := time.Now()
+		rc, etag, err := v.OpenGetWithETag(ctx, key)
 		if err != nil {
 			b.meter.record(opGetWithETag, 0, 0, time.Since(start), err)
 			return nil, "", err

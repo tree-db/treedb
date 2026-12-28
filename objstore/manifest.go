@@ -436,20 +436,27 @@ func verifyExistingObjectSHA256Mode(ctx context.Context, b Backend, fullKey stri
 	return verifyExistingObjectWithRangeSHA256(ctx, b, vr, fullKey, expectedSize, expectedSHA, meta)
 }
 
+func isStrongETag(etag string) bool {
+	trimmed := normalizeETag(etag)
+	return trimmed != "" && !isWeakETag(trimmed)
+}
+
 // verifyExistingRemoteObjectSHA256 verifies a range-backed object reference
 // (segment or column asset) via verifyExistingObjectSHA256Mode. When
 // requireETag is true (the original un-unwrapped serving backend implements
-// VerifiedRangeBackend), a nonempty ETag from the verifying read is required,
-// preventing an unpinned RemoteObjectRef from letting a later range reader
-// latch a same-size replacement. Metadata archive verification calls
-// verifyExistingObjectSHA256Mode directly with requireETag=false.
+// VerifiedRangeBackend), a strong nonempty ETag from the verifying read is
+// required, preventing an unpinned or weak RemoteObjectRef from letting a
+// later range reader accept a same-size replacement. Metadata archive
+// verification calls verifyExistingObjectSHA256Mode directly with
+// requireETag=false.
 func verifyExistingRemoteObjectSHA256(ctx context.Context, b Backend, fullKey string, expectedSize int64, expectedSHA string, meta ObjectMeta, hasMeta, requireETag bool) (string, error) {
 	verifiedETag, err := verifyExistingObjectSHA256Mode(ctx, b, fullKey, expectedSize, expectedSHA, meta, hasMeta, requireETag)
 	if err != nil {
 		return "", err
 	}
-	if requireETag && verifiedETag == "" {
-		return "", fmt.Errorf("objstore: verified staging for range-backed object %q requires a nonempty ETag from the verifying read: %w", fullKey, ErrPreconditionFailed)
+	verifiedETag = normalizeETag(verifiedETag)
+	if requireETag && !isStrongETag(verifiedETag) {
+		return "", fmt.Errorf("objstore: verified staging for range-backed object %q requires a strong nonempty ETag from the verifying read (got %q): %w", fullKey, verifiedETag, ErrPreconditionFailed)
 	}
 	return verifiedETag, nil
 }
@@ -1159,6 +1166,9 @@ func StageIncrementalSnapshot(ctx context.Context, d *treedb.DB, localDir string
 	}
 	_, origIsVR := backend.(VerifiedRangeBackend)
 	_, authIsVR := authBackend.(VerifiedRangeBackend)
+	if expected != nil && origIsVR && !authIsVR {
+		return nil, fmt.Errorf("objstore: inventory-backed staging requires authoritative primary backend to implement VerifiedRangeBackend: %w", errors.ErrUnsupported)
+	}
 	requireRangeETag := origIsVR || authIsVR
 	authCond, hasAuthCond := authBackend.(ConditionalBackend)
 	authCondStream, hasAuthCondStream := authBackend.(ConditionalStreamingPutBackend)
@@ -1482,7 +1492,16 @@ func StageIncrementalSnapshot(ctx context.Context, d *treedb.DB, localDir string
 						}
 					}
 					if putErr == nil {
-						etag = putETag
+						putETag = normalizeETag(putETag)
+						if expected != nil && requireRangeETag && !isStrongETag(putETag) {
+							verifiedETag, verifyErr := verifyExistingRemoteObjectSHA256(workCtx, authBackend, fullKey, size, sha, ObjectMeta{}, false, true)
+							if verifyErr != nil {
+								return RemoteObjectRef{}, fmt.Errorf("objstore: verify uploaded object %q after missing/weak ETag: %w", fullKey, verifyErr)
+							}
+							etag = verifiedETag
+						} else {
+							etag = putETag
+						}
 					} else if errors.Is(putErr, errors.ErrUnsupported) {
 						if _, seekErr := f.Seek(0, io.SeekStart); seekErr != nil {
 							return RemoteObjectRef{}, fmt.Errorf("objstore: rewind staged object %q: %w", fullKey, seekErr)
@@ -1493,7 +1512,16 @@ func StageIncrementalSnapshot(ctx context.Context, d *treedb.DB, localDir string
 						}
 						fbETag, fbErr := putIfAbsentWithConflictRetry(workCtx, authCond, fullKey, raw, "application/octet-stream")
 						if fbErr == nil {
-							etag = fbETag
+							fbETag = normalizeETag(fbETag)
+							if expected != nil && requireRangeETag && !isStrongETag(fbETag) {
+								verifiedETag, verifyErr := verifyExistingRemoteObjectSHA256(workCtx, authBackend, fullKey, size, sha, ObjectMeta{}, false, true)
+								if verifyErr != nil {
+									return RemoteObjectRef{}, fmt.Errorf("objstore: verify uploaded object %q after missing/weak ETag: %w", fullKey, verifyErr)
+								}
+								etag = verifiedETag
+							} else {
+								etag = fbETag
+							}
 						} else if errors.Is(fbErr, ErrPreconditionFailed) && !errors.Is(fbErr, ErrConditionalRequestConflict) {
 							verifiedETag, verifyErr := verifyExistingRemoteObjectSHA256(workCtx, authBackend, fullKey, size, sha, ObjectMeta{}, false, requireRangeETag)
 							if verifyErr != nil {
@@ -1517,7 +1545,13 @@ func StageIncrementalSnapshot(ctx context.Context, d *treedb.DB, localDir string
 					if putErr != nil {
 						return RemoteObjectRef{}, fmt.Errorf("objstore: upload %q: %w", fullKey, putErr)
 					}
-					if putETag != "" {
+					if expected != nil && requireRangeETag {
+						verifiedETag, verifyErr := verifyExistingRemoteObjectSHA256(workCtx, authBackend, fullKey, size, sha, ObjectMeta{}, false, true)
+						if verifyErr != nil {
+							return RemoteObjectRef{}, fmt.Errorf("objstore: verify uploaded object %q: %w", fullKey, verifyErr)
+						}
+						etag = verifiedETag
+					} else if putETag != "" {
 						etag = putETag
 					} else if postMeta, err := authBackend.Stat(workCtx, fullKey); err == nil {
 						etag = postMeta.ETag
@@ -1591,7 +1625,16 @@ func StageIncrementalSnapshot(ctx context.Context, d *treedb.DB, localDir string
 		} else if hasAuthCond {
 			putETag, putErr := putIfAbsentWithConflictRetry(workCtx, authCond, fullKey, raw, "application/octet-stream")
 			if putErr == nil {
-				etag = putETag
+				putETag = normalizeETag(putETag)
+				if expected != nil && requireRangeETag && !isStrongETag(putETag) {
+					verifiedETag, verifyErr := verifyExistingRemoteObjectSHA256(workCtx, authBackend, fullKey, int64(len(raw)), sha, ObjectMeta{}, false, true)
+					if verifyErr != nil {
+						return RemoteObjectRef{}, fmt.Errorf("objstore: verify uploaded object %q after missing/weak ETag: %w", fullKey, verifyErr)
+					}
+					etag = verifiedETag
+				} else {
+					etag = putETag
+				}
 			} else if errors.Is(putErr, ErrPreconditionFailed) && !errors.Is(putErr, ErrConditionalRequestConflict) {
 				verifiedETag, verifyErr := verifyExistingRemoteObjectSHA256(workCtx, authBackend, fullKey, int64(len(raw)), sha, ObjectMeta{}, false, requireRangeETag)
 				if verifyErr != nil {
@@ -1605,7 +1648,13 @@ func StageIncrementalSnapshot(ctx context.Context, d *treedb.DB, localDir string
 			if err := authBackend.Put(workCtx, fullKey, raw, "application/octet-stream"); err != nil {
 				return RemoteObjectRef{}, fmt.Errorf("objstore: upload %q: %w", fullKey, err)
 			}
-			if postMeta, err := authBackend.Stat(workCtx, fullKey); err == nil {
+			if expected != nil && requireRangeETag {
+				verifiedETag, verifyErr := verifyExistingRemoteObjectSHA256(workCtx, authBackend, fullKey, int64(len(raw)), sha, ObjectMeta{}, false, true)
+				if verifyErr != nil {
+					return RemoteObjectRef{}, fmt.Errorf("objstore: verify uploaded object %q: %w", fullKey, verifyErr)
+				}
+				etag = verifiedETag
+			} else if postMeta, err := authBackend.Stat(workCtx, fullKey); err == nil {
 				etag = postMeta.ETag
 			}
 		}

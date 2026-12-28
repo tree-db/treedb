@@ -769,6 +769,38 @@ func (b *FSBackend) GetWithETag(ctx context.Context, key string) ([]byte, string
 	return data, etag, nil
 }
 
+// OpenGetWithETag opens key read-only and returns a streaming reader together
+// with the ETag derived from that exact open file descriptor (without buffering
+// the full file in memory). Callers must close body.
+func (b *FSBackend) OpenGetWithETag(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, "", err
+		}
+	}
+	cleanKey, full, err := b.resolveKeyAndPath(key)
+	if err != nil {
+		return nil, "", err
+	}
+	f, info, err := openRegularNoBlock(full)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) || errors.Is(err, errFSNonRegular) {
+			return nil, "", fmt.Errorf("%w: %s", ErrNotFound, key)
+		}
+		return nil, "", err
+	}
+	etag, err := b.objectETagFromFileCtx(ctx, cleanKey, f, info)
+	if err != nil {
+		_ = f.Close()
+		return nil, "", err
+	}
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		_ = f.Close()
+		return nil, "", err
+	}
+	return f, etag, nil
+}
+
 // Stat returns size and ETag metadata for key, mapping os.ErrNotExist to ErrNotFound.
 // Both size and ETag are derived from the same open file descriptor so concurrent
 // updates cannot mix metadata and content hash across versions.

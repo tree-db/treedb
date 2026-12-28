@@ -1,0 +1,53 @@
+//go:build amd64 && !purego && !noasm
+
+package query
+
+import (
+	"bytes"
+
+	"github.com/klauspost/cpuid/v2"
+)
+
+var hasDictSearchAVX2 = cpuid.CPU.Supports(cpuid.AVX2)
+
+// indexNeedleFast searches arena for needle using an AVX2 two-byte (rarest-pair)
+// prefilter when AVX2 is available and len(arena) >= len(needle)+31, falling
+// back to bytes.Index for short tails or non-AVX2 hosts.
+func indexNeedleFast(arena, needle []byte, offA, offB int) int {
+	nLen := len(needle)
+	if nLen == 0 {
+		return 0
+	}
+	if nLen > len(arena) {
+		return -1
+	}
+	if nLen == 1 {
+		return bytes.IndexByte(arena, needle[0])
+	}
+	if !hasDictSearchAVX2 || len(arena)-nLen+1 < 32 {
+		return bytes.Index(arena, needle)
+	}
+	bA := needle[offA]
+	bB := needle[offB]
+	pos := 0
+	totalCandidates := len(arena) - nLen + 1
+	for pos+32 <= totalCandidates {
+		bulkLimit := (totalCandidates - pos) &^ 31
+		rel := indexTwoByteAVX2(&arena[pos], bulkLimit, offA, offB, bA, bB)
+		if rel < 0 {
+			pos += bulkLimit
+			break
+		}
+		cand := pos + rel
+		if bytes.Equal(arena[cand:cand+nLen], needle) {
+			return cand
+		}
+		pos = cand + 1
+	}
+	if pos < totalCandidates {
+		if rel := bytes.Index(arena[pos:], needle); rel >= 0 {
+			return pos + rel
+		}
+	}
+	return -1
+}

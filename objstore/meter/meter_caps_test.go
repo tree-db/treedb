@@ -908,14 +908,24 @@ func TestWrapBackend_All128SubsetsExactParity(t *testing.T) {
 		{name: "ConditionalStreamingPutBackend", bit: bitConditionalStreamingPut, check: func(b objstore.Backend) bool { _, ok := b.(objstore.ConditionalStreamingPutBackend); return ok }},
 	}
 
+	type transparentUnwrapper interface {
+		UnwrapTransparentBackend() objstore.Backend
+	}
 	for mask, inner := range stubs {
 		wrapped, mb := WrapBackend(inner, Meta{Provider: "subset"})
 		if mb.Unwrap() != inner {
 			t.Fatalf("mask=%d: Unwrap() mismatch", mask)
 		}
+		if _, ok := any(mb).(transparentUnwrapper); ok {
+			t.Fatalf("mask=%d: *MeteredBackend must not implement UnwrapTransparentBackend", mask)
+		}
+		uw, ok := wrapped.(transparentUnwrapper)
+		if !ok || uw.UnwrapTransparentBackend() != inner {
+			t.Fatalf("mask=%d: wrapped (%T) must implement UnwrapTransparentBackend returning inner", mask, wrapped)
+		}
 		if mask == 0 {
-			if _, ok := wrapped.(*MeteredBackend); !ok {
-				t.Fatalf("mask=0: got %T, want *MeteredBackend", wrapped)
+			if _, ok := wrapped.(*wrap000); !ok {
+				t.Fatalf("mask=0: got %T, want *wrap000", wrapped)
 			}
 		}
 		if mask == bitAllCaps {

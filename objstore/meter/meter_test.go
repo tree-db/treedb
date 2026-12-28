@@ -163,8 +163,11 @@ func TestWrapBackend_MinimalStubFailsAllOptionalAssertions(t *testing.T) {
 	if _, ok := wrapped.(objstore.ConditionalStreamingPutBackend); ok {
 		t.Fatal("minimal stub must not satisfy ConditionalStreamingPutBackend")
 	}
-	if _, ok := wrapped.(*MeteredBackend); !ok {
-		t.Fatalf("expected *MeteredBackend for 4-method stub, got %T", wrapped)
+	if _, ok := wrapped.(*wrap000); !ok {
+		t.Fatalf("expected *wrap000 for 4-method stub, got %T", wrapped)
+	}
+	if _, ok := any(mb).(interface{ UnwrapTransparentBackend() objstore.Backend }); ok {
+		t.Fatal("*MeteredBackend must not expose UnwrapTransparentBackend")
 	}
 }
 
@@ -1310,6 +1313,20 @@ func TestMeter_ConcurrentSnapshotCoherence(t *testing.T) {
 	}
 }
 
+type readSpyClose struct {
+	onRead func()
+	body   io.Reader
+}
+
+func (r *readSpyClose) Read(p []byte) (int, error) {
+	if r.onRead != nil {
+		r.onRead()
+	}
+	return r.body.Read(p)
+}
+
+func (r *readSpyClose) Close() error { return nil }
+
 type seekTrackingReader struct {
 	r     *bytes.Reader
 	seeks atomic.Int64
@@ -1571,6 +1588,71 @@ func TestStageIncrementalSnapshot_OpaqueUnwrapWrapperNotBypassed(t *testing.T) {
 	}
 }
 
+// keyScopedEmbeddedMeter simulates an outer key-scoping wrapper that embeds
+// *MeteredBackend. It must NOT inherit UnwrapTransparentBackend() and bypass
+// into the wrapped failover primary.
+type keyScopedEmbeddedMeter struct {
+	*MeteredBackend
+	prefix   string
+	getCalls atomic.Int64
+	putCalls atomic.Int64
+	stCalls  atomic.Int64
+}
+
+func (w *keyScopedEmbeddedMeter) Put(ctx context.Context, key string, data []byte, ct string) error {
+	w.putCalls.Add(1)
+	return w.MeteredBackend.Put(ctx, w.prefix+key, data, ct)
+}
+func (w *keyScopedEmbeddedMeter) Get(ctx context.Context, key string) ([]byte, error) {
+	w.getCalls.Add(1)
+	return w.MeteredBackend.Get(ctx, w.prefix+key)
+}
+func (w *keyScopedEmbeddedMeter) GetRange(ctx context.Context, key string, off, n int64) ([]byte, error) {
+	return w.MeteredBackend.GetRange(ctx, w.prefix+key, off, n)
+}
+func (w *keyScopedEmbeddedMeter) Stat(ctx context.Context, key string) (objstore.ObjectMeta, error) {
+	w.stCalls.Add(1)
+	return w.MeteredBackend.Stat(ctx, w.prefix+key)
+}
+
+func TestEmbeddedMeteredBackend_NotBypassedByAuthoritativeUnwrap(t *testing.T) {
+	ctx := context.Background()
+	primary := objstore.NewMemoryBackend()
+	fallback := objstore.NewMemoryBackend()
+	fb, err := objstore.NewFailoverBackend(primary, fallback, objstore.FailoverOptions{FallbackOnNotFound: true})
+	if err != nil {
+		t.Fatalf("NewFailoverBackend: %v", err)
+	}
+	_, mb := WrapBackend(fb, Meta{Provider: "custom"})
+	if _, ok := any(mb).(interface{ UnwrapTransparentBackend() objstore.Backend }); ok {
+		t.Fatal("*MeteredBackend must not implement UnwrapTransparentBackend")
+	}
+	scoped := &keyScopedEmbeddedMeter{MeteredBackend: mb, prefix: "tenant-a/"}
+	if _, ok := any(scoped).(interface{ UnwrapTransparentBackend() objstore.Backend }); ok {
+		t.Fatal("wrapper embedding *MeteredBackend must not inherit UnwrapTransparentBackend")
+	}
+
+	// Stage a snapshot through scoped; verify outer key-scoping wrapper was
+	// used rather than bypassing to raw primary.
+	dbDir := filepath.Join(t.TempDir(), "db")
+	opts := treedb.OptionsForEmbedded(treedb.ProfileCommandWALDurable, dbDir)
+	opts.ValueLog.PointerThreshold = 64
+	d, err := treedb.Open(opts)
+	if err != nil {
+		t.Fatalf("treedb.Open: %v", err)
+	}
+	defer func() { _ = d.Close() }()
+	if err := d.SetSync([]byte("k1"), bytes.Repeat([]byte("scoped-embed-"), 128)); err != nil {
+		t.Fatalf("SetSync: %v", err)
+	}
+	if _, err := objstore.StageIncrementalSnapshot(ctx, d, dbDir, scoped, "snap", nil, objstore.PublishOptions{SnapshotID: "snap-1"}); err != nil {
+		t.Fatalf("StageIncrementalSnapshot: %v", err)
+	}
+	if scoped.putCalls.Load() == 0 && scoped.stCalls.Load() == 0 {
+		t.Fatal("expected key-scoping wrapper embedding *MeteredBackend NOT to be bypassed")
+	}
+}
+
 type failingRoundTripper struct {
 	err error
 }
@@ -1820,6 +1902,99 @@ func TestNewProviderMeteredBackend_WireBillingEdgeCases(t *testing.T) {
 		}
 		if delta := mb.Delta(snap); delta.HTTPBytesOut != 0 {
 			t.Fatalf("expected zero delta HTTPBytesOut, got %d", delta.HTTPBytesOut)
+		}
+		if snap.HTTPBodyBytesRead != uint64(len(xmlBody)) || snap.HTTPBytesOutIncomplete != 0 || snap.EgressEstimateIncomplete {
+			t.Fatalf("identity List response expected complete egress: bodyRead=%d incomplete=%d flag=%v",
+				snap.HTTPBodyBytesRead, snap.HTTPBytesOutIncomplete, snap.EgressEstimateIncomplete)
+		}
+	})
+
+	t.Run("gzip_encoded_response_not_billed_and_marks_incomplete", func(t *testing.T) {
+		decompressed := bytes.Repeat([]byte("decompressed-payload-"), 100)
+		rt := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode:   http.StatusOK,
+				Header:       http.Header{"ETag": []string{`"gz-etag"`}, "Content-Encoding": []string{"gzip"}},
+				Uncompressed: true,
+				Body:         io.NopCloser(bytes.NewReader(decompressed)),
+				Request:      req,
+			}, nil
+		})
+		wrapped, mb, err := NewProviderMeteredBackend(ProviderOptions{
+			Provider:        "custom",
+			Bucket:          "b",
+			Region:          "us-west-2",
+			EndpointURL:     "http://example.invalid",
+			AccessKeyID:     "AKIA",
+			SecretAccessKey: "SECRET",
+			UsePathStyle:    true,
+			HTTPClient:      &http.Client{Transport: rt},
+		})
+		if err != nil {
+			t.Fatalf("NewProviderMeteredBackend: %v", err)
+		}
+		got, err := wrapped.Get(context.Background(), "gz.bin")
+		if err != nil || !bytes.Equal(got, decompressed) {
+			t.Fatalf("Get: len=%d err=%v", len(got), err)
+		}
+		snap := mb.Snapshot()
+		if snap.HTTPBytesOut != 0 {
+			t.Fatalf("gzip-decoded bytes must NOT be billed as HTTPBytesOut, got %d", snap.HTTPBytesOut)
+		}
+		if snap.HTTPBodyBytesRead != uint64(len(decompressed)) {
+			t.Fatalf("HTTPBodyBytesRead = %d, want %d", snap.HTTPBodyBytesRead, len(decompressed))
+		}
+		if snap.HTTPBytesOutIncomplete != 1 || !snap.EgressEstimateIncomplete {
+			t.Fatalf("expected incomplete egress=1/true, got %d/%v", snap.HTTPBytesOutIncomplete, snap.EgressEstimateIncomplete)
+		}
+		if cost := EstimateCostUSD(snap, 0); cost.EgressUSD != 0 {
+			t.Fatalf("expected EgressUSD=0 for encoded body, got %v", cost.EgressUSD)
+		}
+	})
+
+	t.Run("early_closed_unread_response_marks_incomplete_without_draining", func(t *testing.T) {
+		var reads atomic.Int64
+		var seenAcceptEnc string
+		rt := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			seenAcceptEnc = req.Header.Get("Accept-Encoding")
+			return &http.Response{
+				StatusCode:    http.StatusOK,
+				ContentLength: 1 << 20,
+				Header:        http.Header{"ETag": []string{`"e200"`}},
+				Body: &readSpyClose{
+					onRead: func() { reads.Add(1) },
+					body:   bytes.NewReader(bytes.Repeat([]byte("X"), 1<<20)),
+				},
+				Request: req,
+			}, nil
+		})
+		wrapped, mb, err := NewProviderMeteredBackend(ProviderOptions{
+			Provider:        "custom",
+			Bucket:          "b",
+			Region:          "us-west-2",
+			EndpointURL:     "http://example.invalid",
+			AccessKeyID:     "AKIA",
+			SecretAccessKey: "SECRET",
+			UsePathStyle:    true,
+			HTTPClient:      &http.Client{Transport: rt},
+		})
+		if err != nil {
+			t.Fatalf("NewProviderMeteredBackend: %v", err)
+		}
+		// GetRange receives HTTP 200 ignoring Range and closes without draining.
+		if _, err := wrapped.GetRange(context.Background(), "seg.bin", 0, 16); err == nil {
+			t.Fatal("expected GetRange error on HTTP 200")
+		}
+		if seenAcceptEnc != "identity" {
+			t.Fatalf("expected Accept-Encoding: identity on outbound request, got %q", seenAcceptEnc)
+		}
+		if reads.Load() != 0 {
+			t.Fatalf("early-closed response must not be drained, reads=%d", reads.Load())
+		}
+		snap := mb.Snapshot()
+		if snap.HTTPBytesOut != 0 || snap.HTTPBytesOutIncomplete != 1 || !snap.EgressEstimateIncomplete {
+			t.Fatalf("expected HTTPBytesOut=0 incomplete=1/true, got out=%d inc=%d flag=%v",
+				snap.HTTPBytesOut, snap.HTTPBytesOutIncomplete, snap.EgressEstimateIncomplete)
 		}
 	})
 

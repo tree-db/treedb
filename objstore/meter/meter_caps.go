@@ -13,6 +13,18 @@ type fullMeteredBackend struct {
 	capConditionalStreamingPut
 }
 
+func (w *fullMeteredBackend) UnwrapTransparentBackend() objstore.Backend {
+	return w.Unwrap()
+}
+
+type wrap000 struct {
+	*MeteredBackend
+}
+
+func (w *wrap000) UnwrapTransparentBackend() objstore.Backend {
+	return w.Unwrap()
+}
+
 var (
 	_ objstore.Backend                        = (*MeteredBackend)(nil)
 	_ objstore.Backend                        = (*fullMeteredBackend)(nil)
@@ -924,7 +936,7 @@ func wrapBackendWithMeter(inner objstore.Backend, meter *Meter) (objstore.Backen
 
 	switch mask {
 	case 0:
-		return base, base
+		return &wrap000{base}, base
 	case bitAllCaps:
 		return &fullMeteredBackend{base, vr, gwe, lst, del, cond, sp, csp}, base
 	case 1:
@@ -1180,6 +1192,133 @@ func wrapBackendWithMeter(inner objstore.Backend, meter *Meter) (objstore.Backen
 	case 126:
 		return &wrap126{base, gwe, lst, del, cond, sp, csp}, base
 	default:
-		return base, base
+		return &wrap000{base}, base
 	}
 }
+
+func (w *wrap001) UnwrapTransparentBackend() objstore.Backend { return w.Unwrap() }
+func (w *wrap002) UnwrapTransparentBackend() objstore.Backend { return w.Unwrap() }
+func (w *wrap003) UnwrapTransparentBackend() objstore.Backend { return w.Unwrap() }
+func (w *wrap004) UnwrapTransparentBackend() objstore.Backend { return w.Unwrap() }
+func (w *wrap005) UnwrapTransparentBackend() objstore.Backend { return w.Unwrap() }
+func (w *wrap006) UnwrapTransparentBackend() objstore.Backend { return w.Unwrap() }
+func (w *wrap007) UnwrapTransparentBackend() objstore.Backend { return w.Unwrap() }
+func (w *wrap008) UnwrapTransparentBackend() objstore.Backend { return w.Unwrap() }
+func (w *wrap009) UnwrapTransparentBackend() objstore.Backend { return w.Unwrap() }
+func (w *wrap010) UnwrapTransparentBackend() objstore.Backend { return w.Unwrap() }
+func (w *wrap011) UnwrapTransparentBackend() objstore.Backend { return w.Unwrap() }
+func (w *wrap012) UnwrapTransparentBackend() objstore.Backend { return w.Unwrap() }
+func (w *wrap013) UnwrapTransparentBackend() objstore.Backend { return w.Unwrap() }
+func (w *wrap014) UnwrapTransparentBackend() objstore.Backend { return w.Unwrap() }
+func (w *wrap015) UnwrapTransparentBackend() objstore.Backend { return w.Unwrap() }
+func (w *wrap016) UnwrapTransparentBackend() objstore.Backend { return w.Unwrap() }
+func (w *wrap017) UnwrapTransparentBackend() objstore.Backend { return w.Unwrap() }
+func (w *wrap018) UnwrapTransparentBackend() objstore.Backend { return w.Unwrap() }
+func (w *wrap019) UnwrapTransparentBackend() objstore.Backend { return w.Unwrap() }
+func (w *wrap020) UnwrapTransparentBackend() objstore.Backend { return w.Unwrap() }
+func (w *wrap021) UnwrapTransparentBackend() objstore.Backend { return w.Unwrap() }
+func (w *wrap022) UnwrapTransparentBackend() objstore.Backend { return w.Unwrap() }
+func (w *wrap023) UnwrapTransparentBackend() objstore.Backend { return w.Unwrap() }
+func (w *wrap024) UnwrapTransparentBackend() objstore.Backend { return w.Unwrap() }
+func (w *wrap025) UnwrapTransparentBackend() objstore.Backend { return w.Unwrap() }
+func (w *wrap026) UnwrapTransparentBackend() objstore.Backend { return w.Unwrap() }
+func (w *wrap027) UnwrapTransparentBackend() objstore.Backend { return w.Unwrap() }
+func (w *wrap028) UnwrapTransparentBackend() objstore.Backend { return w.Unwrap() }
+func (w *wrap029) UnwrapTransparentBackend() objstore.Backend { return w.Unwrap() }
+func (w *wrap030) UnwrapTransparentBackend() objstore.Backend { return w.Unwrap() }
+func (w *wrap031) UnwrapTransparentBackend() objstore.Backend { return w.Unwrap() }
+func (w *wrap032) UnwrapTransparentBackend() objstore.Backend { return w.Unwrap() }
+func (w *wrap033) UnwrapTransparentBackend() objstore.Backend { return w.Unwrap() }
+func (w *wrap034) UnwrapTransparentBackend() objstore.Backend { return w.Unwrap() }
+func (w *wrap035) UnwrapTransparentBackend() objstore.Backend { return w.Unwrap() }
+func (w *wrap036) UnwrapTransparentBackend() objstore.Backend { return w.Unwrap() }
+func (w *wrap037) UnwrapTransparentBackend() objstore.Backend { return w.Unwrap() }
+func (w *wrap038) UnwrapTransparentBackend() objstore.Backend { return w.Unwrap() }
+func (w *wrap039) UnwrapTransparentBackend() objstore.Backend { return w.Unwrap() }
+func (w *wrap040) UnwrapTransparentBackend() objstore.Backend { return w.Unwrap() }
+func (w *wrap041) UnwrapTransparentBackend() objstore.Backend { return w.Unwrap() }
+func (w *wrap042) UnwrapTransparentBackend() objstore.Backend { return w.Unwrap() }
+func (w *wrap043) UnwrapTransparentBackend() objstore.Backend { return w.Unwrap() }
+func (w *wrap044) UnwrapTransparentBackend() objstore.Backend { return w.Unwrap() }
+func (w *wrap045) UnwrapTransparentBackend() objstore.Backend { return w.Unwrap() }
+func (w *wrap046) UnwrapTransparentBackend() objstore.Backend { return w.Unwrap() }
+func (w *wrap047) UnwrapTransparentBackend() objstore.Backend { return w.Unwrap() }
+func (w *wrap048) UnwrapTransparentBackend() objstore.Backend { return w.Unwrap() }
+func (w *wrap049) UnwrapTransparentBackend() objstore.Backend { return w.Unwrap() }
+func (w *wrap050) UnwrapTransparentBackend() objstore.Backend { return w.Unwrap() }
+func (w *wrap051) UnwrapTransparentBackend() objstore.Backend { return w.Unwrap() }
+func (w *wrap052) UnwrapTransparentBackend() objstore.Backend { return w.Unwrap() }
+func (w *wrap053) UnwrapTransparentBackend() objstore.Backend { return w.Unwrap() }
+func (w *wrap054) UnwrapTransparentBackend() objstore.Backend { return w.Unwrap() }
+func (w *wrap055) UnwrapTransparentBackend() objstore.Backend { return w.Unwrap() }
+func (w *wrap056) UnwrapTransparentBackend() objstore.Backend { return w.Unwrap() }
+func (w *wrap057) UnwrapTransparentBackend() objstore.Backend { return w.Unwrap() }
+func (w *wrap058) UnwrapTransparentBackend() objstore.Backend { return w.Unwrap() }
+func (w *wrap059) UnwrapTransparentBackend() objstore.Backend { return w.Unwrap() }
+func (w *wrap060) UnwrapTransparentBackend() objstore.Backend { return w.Unwrap() }
+func (w *wrap061) UnwrapTransparentBackend() objstore.Backend { return w.Unwrap() }
+func (w *wrap062) UnwrapTransparentBackend() objstore.Backend { return w.Unwrap() }
+func (w *wrap063) UnwrapTransparentBackend() objstore.Backend { return w.Unwrap() }
+func (w *wrap064) UnwrapTransparentBackend() objstore.Backend { return w.Unwrap() }
+func (w *wrap065) UnwrapTransparentBackend() objstore.Backend { return w.Unwrap() }
+func (w *wrap066) UnwrapTransparentBackend() objstore.Backend { return w.Unwrap() }
+func (w *wrap067) UnwrapTransparentBackend() objstore.Backend { return w.Unwrap() }
+func (w *wrap068) UnwrapTransparentBackend() objstore.Backend { return w.Unwrap() }
+func (w *wrap069) UnwrapTransparentBackend() objstore.Backend { return w.Unwrap() }
+func (w *wrap070) UnwrapTransparentBackend() objstore.Backend { return w.Unwrap() }
+func (w *wrap071) UnwrapTransparentBackend() objstore.Backend { return w.Unwrap() }
+func (w *wrap072) UnwrapTransparentBackend() objstore.Backend { return w.Unwrap() }
+func (w *wrap073) UnwrapTransparentBackend() objstore.Backend { return w.Unwrap() }
+func (w *wrap074) UnwrapTransparentBackend() objstore.Backend { return w.Unwrap() }
+func (w *wrap075) UnwrapTransparentBackend() objstore.Backend { return w.Unwrap() }
+func (w *wrap076) UnwrapTransparentBackend() objstore.Backend { return w.Unwrap() }
+func (w *wrap077) UnwrapTransparentBackend() objstore.Backend { return w.Unwrap() }
+func (w *wrap078) UnwrapTransparentBackend() objstore.Backend { return w.Unwrap() }
+func (w *wrap079) UnwrapTransparentBackend() objstore.Backend { return w.Unwrap() }
+func (w *wrap080) UnwrapTransparentBackend() objstore.Backend { return w.Unwrap() }
+func (w *wrap081) UnwrapTransparentBackend() objstore.Backend { return w.Unwrap() }
+func (w *wrap082) UnwrapTransparentBackend() objstore.Backend { return w.Unwrap() }
+func (w *wrap083) UnwrapTransparentBackend() objstore.Backend { return w.Unwrap() }
+func (w *wrap084) UnwrapTransparentBackend() objstore.Backend { return w.Unwrap() }
+func (w *wrap085) UnwrapTransparentBackend() objstore.Backend { return w.Unwrap() }
+func (w *wrap086) UnwrapTransparentBackend() objstore.Backend { return w.Unwrap() }
+func (w *wrap087) UnwrapTransparentBackend() objstore.Backend { return w.Unwrap() }
+func (w *wrap088) UnwrapTransparentBackend() objstore.Backend { return w.Unwrap() }
+func (w *wrap089) UnwrapTransparentBackend() objstore.Backend { return w.Unwrap() }
+func (w *wrap090) UnwrapTransparentBackend() objstore.Backend { return w.Unwrap() }
+func (w *wrap091) UnwrapTransparentBackend() objstore.Backend { return w.Unwrap() }
+func (w *wrap092) UnwrapTransparentBackend() objstore.Backend { return w.Unwrap() }
+func (w *wrap093) UnwrapTransparentBackend() objstore.Backend { return w.Unwrap() }
+func (w *wrap094) UnwrapTransparentBackend() objstore.Backend { return w.Unwrap() }
+func (w *wrap095) UnwrapTransparentBackend() objstore.Backend { return w.Unwrap() }
+func (w *wrap096) UnwrapTransparentBackend() objstore.Backend { return w.Unwrap() }
+func (w *wrap097) UnwrapTransparentBackend() objstore.Backend { return w.Unwrap() }
+func (w *wrap098) UnwrapTransparentBackend() objstore.Backend { return w.Unwrap() }
+func (w *wrap099) UnwrapTransparentBackend() objstore.Backend { return w.Unwrap() }
+func (w *wrap100) UnwrapTransparentBackend() objstore.Backend { return w.Unwrap() }
+func (w *wrap101) UnwrapTransparentBackend() objstore.Backend { return w.Unwrap() }
+func (w *wrap102) UnwrapTransparentBackend() objstore.Backend { return w.Unwrap() }
+func (w *wrap103) UnwrapTransparentBackend() objstore.Backend { return w.Unwrap() }
+func (w *wrap104) UnwrapTransparentBackend() objstore.Backend { return w.Unwrap() }
+func (w *wrap105) UnwrapTransparentBackend() objstore.Backend { return w.Unwrap() }
+func (w *wrap106) UnwrapTransparentBackend() objstore.Backend { return w.Unwrap() }
+func (w *wrap107) UnwrapTransparentBackend() objstore.Backend { return w.Unwrap() }
+func (w *wrap108) UnwrapTransparentBackend() objstore.Backend { return w.Unwrap() }
+func (w *wrap109) UnwrapTransparentBackend() objstore.Backend { return w.Unwrap() }
+func (w *wrap110) UnwrapTransparentBackend() objstore.Backend { return w.Unwrap() }
+func (w *wrap111) UnwrapTransparentBackend() objstore.Backend { return w.Unwrap() }
+func (w *wrap112) UnwrapTransparentBackend() objstore.Backend { return w.Unwrap() }
+func (w *wrap113) UnwrapTransparentBackend() objstore.Backend { return w.Unwrap() }
+func (w *wrap114) UnwrapTransparentBackend() objstore.Backend { return w.Unwrap() }
+func (w *wrap115) UnwrapTransparentBackend() objstore.Backend { return w.Unwrap() }
+func (w *wrap116) UnwrapTransparentBackend() objstore.Backend { return w.Unwrap() }
+func (w *wrap117) UnwrapTransparentBackend() objstore.Backend { return w.Unwrap() }
+func (w *wrap118) UnwrapTransparentBackend() objstore.Backend { return w.Unwrap() }
+func (w *wrap119) UnwrapTransparentBackend() objstore.Backend { return w.Unwrap() }
+func (w *wrap120) UnwrapTransparentBackend() objstore.Backend { return w.Unwrap() }
+func (w *wrap121) UnwrapTransparentBackend() objstore.Backend { return w.Unwrap() }
+func (w *wrap122) UnwrapTransparentBackend() objstore.Backend { return w.Unwrap() }
+func (w *wrap123) UnwrapTransparentBackend() objstore.Backend { return w.Unwrap() }
+func (w *wrap124) UnwrapTransparentBackend() objstore.Backend { return w.Unwrap() }
+func (w *wrap125) UnwrapTransparentBackend() objstore.Backend { return w.Unwrap() }
+func (w *wrap126) UnwrapTransparentBackend() objstore.Backend { return w.Unwrap() }

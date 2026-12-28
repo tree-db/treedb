@@ -141,12 +141,20 @@ type Snapshot struct {
 	// HTTPPutListBillable and HTTPGetHeadBillable count provider responses
 	// billable under AWS S3 rules (HTTP status < 500) and drive
 	// EstimateCostUSD when WireMetered is true.
-	HTTPPutListBillable   uint64  `json:"http_put_list_billable,omitempty"`
-	HTTPGetHeadBillable   uint64  `json:"http_get_head_billable,omitempty"`
-	HTTPThrottledAttempts uint64  `json:"http_throttled_attempts,omitempty"`
-	HTTPTransportErrors   uint64  `json:"http_transport_errors,omitempty"`
-	HTTPBytesOut          uint64  `json:"http_bytes_out,omitempty"`
-	EstimatedCostUSD      float64 `json:"estimated_cost_usd"`
+	HTTPPutListBillable   uint64 `json:"http_put_list_billable,omitempty"`
+	HTTPGetHeadBillable   uint64 `json:"http_get_head_billable,omitempty"`
+	HTTPThrottledAttempts uint64 `json:"http_throttled_attempts,omitempty"`
+	HTTPTransportErrors   uint64 `json:"http_transport_errors,omitempty"`
+	HTTPBytesOut          uint64 `json:"http_bytes_out,omitempty"`
+	// HTTPBodyBytesRead counts decoded response body bytes read after transport
+	// processing (including bodies with Content-Encoding != identity).
+	HTTPBodyBytesRead uint64 `json:"http_body_bytes_read,omitempty"`
+	// HTTPBytesOutIncomplete counts responses whose wire egress could not be
+	// measured completely (e.g. non-identity/auto-decompressed Content-Encoding,
+	// body read error, or closed before EOF such as ignored Range responses).
+	HTTPBytesOutIncomplete   uint64  `json:"http_bytes_out_incomplete,omitempty"`
+	EgressEstimateIncomplete bool    `json:"egress_estimate_incomplete,omitempty"`
+	EstimatedCostUSD         float64 `json:"estimated_cost_usd"`
 }
 
 type opCounters struct {
@@ -157,17 +165,19 @@ type opCounters struct {
 // Meter tracks per-operation coherent request, byte, error, throttle, and
 // latency metrics for an objstore.Backend.
 type Meter struct {
-	meta                  Meta
-	startedAt             time.Time
-	wireMetered           bool
-	ops                   [opCount]opCounters
-	httpPutListAttempts   atomic.Uint64
-	httpGetHeadAttempts   atomic.Uint64
-	httpPutListBillable   atomic.Uint64
-	httpGetHeadBillable   atomic.Uint64
-	httpThrottledAttempts atomic.Uint64
-	httpTransportErrors   atomic.Uint64
-	httpBytesOut          atomic.Uint64
+	meta                   Meta
+	startedAt              time.Time
+	wireMetered            bool
+	ops                    [opCount]opCounters
+	httpPutListAttempts    atomic.Uint64
+	httpGetHeadAttempts    atomic.Uint64
+	httpPutListBillable    atomic.Uint64
+	httpGetHeadBillable    atomic.Uint64
+	httpThrottledAttempts  atomic.Uint64
+	httpTransportErrors    atomic.Uint64
+	httpBytesOut           atomic.Uint64
+	httpBodyBytesRead      atomic.Uint64
+	httpBytesOutIncomplete atomic.Uint64
 }
 
 // NewMeter constructs a new Meter with the given non-secret metadata.
@@ -274,6 +284,9 @@ func (m *Meter) Snapshot() Snapshot {
 	snap.HTTPThrottledAttempts = m.httpThrottledAttempts.Load()
 	snap.HTTPTransportErrors = m.httpTransportErrors.Load()
 	snap.HTTPBytesOut = m.httpBytesOut.Load()
+	snap.HTTPBodyBytesRead = m.httpBodyBytesRead.Load()
+	snap.HTTPBytesOutIncomplete = m.httpBytesOutIncomplete.Load()
+	snap.EgressEstimateIncomplete = snap.HTTPBytesOutIncomplete > 0
 	snap.EstimatedCostUSD = EstimateCostUSD(snap, 0).TotalEstimatedUSD
 	return snap
 }
@@ -332,6 +345,9 @@ func (m *Meter) Delta(prev Snapshot) Snapshot {
 	delta.HTTPThrottledAttempts = subU64(cur.HTTPThrottledAttempts, prev.HTTPThrottledAttempts)
 	delta.HTTPTransportErrors = subU64(cur.HTTPTransportErrors, prev.HTTPTransportErrors)
 	delta.HTTPBytesOut = subU64(cur.HTTPBytesOut, prev.HTTPBytesOut)
+	delta.HTTPBodyBytesRead = subU64(cur.HTTPBodyBytesRead, prev.HTTPBodyBytesRead)
+	delta.HTTPBytesOutIncomplete = subU64(cur.HTTPBytesOutIncomplete, prev.HTTPBytesOutIncomplete)
+	delta.EgressEstimateIncomplete = delta.HTTPBytesOutIncomplete > 0
 	delta.EstimatedCostUSD = EstimateCostUSD(delta, 0).TotalEstimatedUSD
 	return delta
 }
@@ -578,11 +594,13 @@ func isASCIIDigit(b byte) bool {
 }
 
 // MeteredBackend wraps only the 4 base objstore.Backend methods (Put, Get,
-// GetRange, Stat) plus Unwrap, UnwrapTransparentBackend, Snapshot, and Delta.
-// Call WrapBackend so the returned objstore.Backend statically matches the
-// exact optional-interface subset implemented by inner. WrapBackend counts
-// logical objstore.Backend calls; use NewProviderMeteredBackend to also track
-// wire HTTP attempts and throttled responses across retries and redirects.
+// GetRange, Stat) plus Unwrap, Snapshot, and Delta. Call WrapBackend so the
+// returned objstore.Backend statically matches the exact optional-interface
+// subset implemented by inner and carries transparent-unwrap opt-in without
+// exposing UnwrapTransparentBackend to outer types that embed *MeteredBackend.
+// WrapBackend counts logical objstore.Backend calls; use
+// NewProviderMeteredBackend to also track wire HTTP attempts and throttled
+// responses across retries and redirects.
 type MeteredBackend struct {
 	inner objstore.Backend
 	meter *Meter
@@ -594,13 +612,6 @@ func (b *MeteredBackend) Unwrap() objstore.Backend {
 		return nil
 	}
 	return b.inner
-}
-
-// UnwrapTransparentBackend declares to objstore.unwrapAuthoritativeBackend that
-// MeteredBackend does not alter keys or backend semantics, allowing safe
-// detection of nested *objstore.FailoverBackend wrappers.
-func (b *MeteredBackend) UnwrapTransparentBackend() objstore.Backend {
-	return b.Unwrap()
 }
 
 // Snapshot returns a point-in-time Snapshot of the meter counters.
@@ -1016,31 +1027,59 @@ func (c capConditionalStreamingPut) PutReaderIfAbsent(ctx context.Context, key s
 
 type countingReadCloser struct {
 	rc          io.ReadCloser
-	out         *atomic.Uint64
+	encoded     bool
+	zeroLen     bool
+	wireOut     *atomic.Uint64
+	bodyOut     *atomic.Uint64
 	errOut      *atomic.Uint64
+	incomplete  *atomic.Uint64
 	errRecorded atomic.Bool
+	incRecorded atomic.Bool
+	eofSeen     atomic.Bool
+}
+
+func (c *countingReadCloser) markIncomplete() {
+	if c.incomplete != nil && c.incRecorded.CompareAndSwap(false, true) {
+		c.incomplete.Add(1)
+	}
 }
 
 func (c *countingReadCloser) Read(p []byte) (int, error) {
 	n, err := c.rc.Read(p)
 	if n > 0 {
-		c.out.Add(uint64(n))
+		if c.bodyOut != nil {
+			c.bodyOut.Add(uint64(n))
+		}
+		if !c.encoded && c.wireOut != nil {
+			c.wireOut.Add(uint64(n))
+		}
 	}
-	if err != nil && err != io.EOF && c.errOut != nil && c.errRecorded.CompareAndSwap(false, true) {
-		c.errOut.Add(1)
+	if err == io.EOF {
+		c.eofSeen.Store(true)
+	} else if err != nil {
+		if c.errOut != nil && c.errRecorded.CompareAndSwap(false, true) {
+			c.errOut.Add(1)
+		}
+		c.markIncomplete()
 	}
 	return n, err
 }
 
 func (c *countingReadCloser) Close() error {
+	if !c.eofSeen.Load() && !c.zeroLen {
+		c.markIncomplete()
+	}
 	return c.rc.Close()
 }
 
 // httpAttemptRoundTripper counts every delegated RoundTrip call by request
 // class, separately tracks AWS S3 billable responses (HTTP status < 500),
-// throttled responses, transport/body read errors, and response bytes. Retries
-// performed internally inside the underlying http.RoundTripper are outside this
-// wrapper's visibility.
+// throttled responses, transport/body read errors, and response bytes. It sets
+// Accept-Encoding: identity (on a cloned request) when absent so Go's transport
+// does not silently gzip-decompress PUT/DELETE response bodies, and marks
+// egress incomplete (without draining) for non-identity/decompressed bodies or
+// bodies closed before EOF. Retries performed internally inside the underlying
+// http.RoundTripper are outside this wrapper's visibility.
 type httpAttemptRoundTripper struct {
 	base  http.RoundTripper
 	meter *Meter
@@ -1062,6 +1101,10 @@ func recordHTTPMethodCounter(req *http.Request, putList, getHead *atomic.Uint64)
 }
 
 func (rt *httpAttemptRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	if req != nil && req.Header.Get("Accept-Encoding") == "" {
+		req = req.Clone(req.Context())
+		req.Header.Set("Accept-Encoding", "identity")
+	}
 	if rt.meter != nil && req != nil {
 		recordHTTPMethodCounter(req, &rt.meter.httpPutListAttempts, &rt.meter.httpGetHeadAttempts)
 	}
@@ -1073,12 +1116,24 @@ func (rt *httpAttemptRoundTripper) RoundTrip(req *http.Request) (*http.Response,
 		rt.meter.httpTransportErrors.Add(1)
 		return nil, err
 	}
-	if resp.Body != nil {
-		resp.Body = &countingReadCloser{
-			rc:     resp.Body,
-			out:    &rt.meter.httpBytesOut,
-			errOut: &rt.meter.httpTransportErrors,
+	enc := strings.TrimSpace(resp.Header.Get("Content-Encoding"))
+	isEncoded := resp.Uncompressed || (enc != "" && !strings.EqualFold(enc, "identity"))
+	if resp.Body != nil && resp.Body != http.NoBody && req.Method != http.MethodHead && resp.StatusCode != http.StatusNoContent {
+		crc := &countingReadCloser{
+			rc:         resp.Body,
+			encoded:    isEncoded,
+			zeroLen:    resp.ContentLength == 0 && !isEncoded,
+			wireOut:    &rt.meter.httpBytesOut,
+			bodyOut:    &rt.meter.httpBodyBytesRead,
+			errOut:     &rt.meter.httpTransportErrors,
+			incomplete: &rt.meter.httpBytesOutIncomplete,
 		}
+		if isEncoded {
+			crc.markIncomplete()
+		}
+		resp.Body = crc
+	} else if isEncoded {
+		rt.meter.httpBytesOutIncomplete.Add(1)
 	}
 	if isThrottleStatus(resp.StatusCode) {
 		rt.meter.httpThrottledAttempts.Add(1)

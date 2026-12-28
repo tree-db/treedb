@@ -217,6 +217,11 @@ func TestColumnStoreBgPreempt_ForegroundCtxCancelCleansPreemptCount(t *testing.T
 
 	bgEnteredPrepare := make(chan struct{})
 	releaseBg := make(chan struct{})
+	var releaseBgOnce sync.Once
+	closeReleaseBg := func() {
+		releaseBgOnce.Do(func() { close(releaseBg) })
+	}
+	defer closeReleaseBg()
 	var hookCalls atomic.Int32
 
 	restoreHook := setColumnStoreCompactionAfterPrepareTestHook(func(_ ColumnPublishPreparedAssets) error {
@@ -250,7 +255,7 @@ func TestColumnStoreBgPreempt_ForegroundCtxCancelCleansPreemptCount(t *testing.T
 		TargetMergedPartRows: 1000,
 	})
 	if !errors.Is(err, context.DeadlineExceeded) {
-		close(releaseBg)
+		closeReleaseBg()
 		t.Fatalf("foreground ColumnStoreCompact err = %v, want context.DeadlineExceeded", err)
 	}
 
@@ -259,11 +264,11 @@ func TestColumnStoreBgPreempt_ForegroundCtxCancelCleansPreemptCount(t *testing.T
 	gotPreemptCount := ctrl.fgPreemptCount
 	ctrl.mu.Unlock()
 	if gotPreemptCount != 0 {
-		close(releaseBg)
+		closeReleaseBg()
 		t.Fatalf("fgPreemptCount = %d after canceled foreground wait, want 0", gotPreemptCount)
 	}
 
-	close(releaseBg)
+	closeReleaseBg()
 
 	// Wait for the canceled background cycle to finish unwinding.
 	unwindDeadline := time.Now().Add(5 * time.Second)

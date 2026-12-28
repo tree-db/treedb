@@ -288,6 +288,10 @@ func (c *Collection) columnStoreCompactWithLockTimeoutAndPreempt(ctx context.Con
 		if err != nil {
 			return stats, err
 		}
+	} else if !preemptBackground {
+		if _, err := c.flushColumnarBufferWithContext(ctx); err != nil {
+			return stats, err
+		}
 	} else if _, err := c.FlushColumnarBuffer(); err != nil {
 		return stats, err
 	}

@@ -1773,7 +1773,60 @@ func (ctrl *BackgroundColumnCompactionController) run() {
 }
 
 func isBackgroundCompactionBenignCancelErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	if multi, ok := err.(interface{ Unwrap() []error }); ok {
+		errs := multi.Unwrap()
+		if len(errs) == 0 {
+			return false
+		}
+		hasNonNil := false
+		for _, sub := range errs {
+			if sub == nil {
+				continue
+			}
+			hasNonNil = true
+			if !isBackgroundCompactionBenignCancelErr(sub) {
+				return false
+			}
+		}
+		return hasNonNil
+	}
+	if wrapped := errors.Unwrap(err); wrapped != nil && containsJoinedError(wrapped) {
+		return isBackgroundCompactionBenignCancelErr(wrapped)
+	}
 	return errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, backenddb.ErrClosed)
+}
+
+func (ctrl *BackgroundColumnCompactionController) beginBackgroundPreemptibleOp() (context.Context, func(), bool) {
+	ctrl.mu.Lock()
+	if ctrl.fgPreemptCount > 0 || ctrl.ctx.Err() != nil {
+		ctrl.mu.Unlock()
+		return nil, nil, false
+	}
+	opCtx, opCancel := context.WithCancel(ctrl.ctx)
+	done := make(chan struct{})
+	ctrl.activeCompactCtx = opCtx
+	ctrl.activeCompactCancel = opCancel
+	ctrl.activeCompactDone = done
+	ctrl.mu.Unlock()
+
+	var once sync.Once
+	finish := func() {
+		once.Do(func() {
+			ctrl.mu.Lock()
+			if ctrl.activeCompactDone == done {
+				ctrl.activeCompactCtx = nil
+				ctrl.activeCompactCancel = nil
+				ctrl.activeCompactDone = nil
+			}
+			ctrl.mu.Unlock()
+			opCancel()
+			close(done)
+		})
+	}
+	return opCtx, finish, true
 }
 
 func isBackgroundCompactionRetryablePreApplyErr(err error) bool {
@@ -1955,7 +2008,15 @@ func (ctrl *BackgroundColumnCompactionController) runCycle(now time.Time) {
 		}
 
 		if runRollup {
-			rollupStats, rollupErr := c.ConsolidateColumnAggregateMetadata(ctrl.ctx)
+			rollupCtx, finishRollup, ok := ctrl.beginBackgroundPreemptibleOp()
+			if !ok {
+				if cycle.CompactStats.Compacted {
+					ctrl.recordCycle(cycle)
+				}
+				return
+			}
+			rollupStats, rollupErr := c.ConsolidateColumnAggregateMetadata(rollupCtx)
+			finishRollup()
 			if rollupErr != nil {
 				if isBackgroundCompactionBenignCancelErr(rollupErr) {
 					if cycle.CompactStats.Compacted {
@@ -1984,10 +2045,18 @@ func (ctrl *BackgroundColumnCompactionController) runCycle(now time.Time) {
 		}
 	}
 
-	if !ctrl.cfg.DisableEagerGC && !c.db.IsClosing() && ctrl.ctx.Err() == nil && !ctrl.isForegroundPreempted() {
+	if !ctrl.cfg.DisableEagerGC && !c.db.IsClosing() && ctrl.ctx.Err() == nil {
 		candidates := ctrl.snapshotPendingSupersededRefs()
 		if len(candidates) > 0 {
-			gcStats, remaining, gcErr := c.reclaimSupersededColumnAssetsEager(ctrl.ctx, candidates)
+			gcCtx, finishGC, ok := ctrl.beginBackgroundPreemptibleOp()
+			if !ok {
+				if cycle.CompactStats.Compacted {
+					ctrl.recordCycle(cycle)
+				}
+				return
+			}
+			gcStats, remaining, gcErr := c.reclaimSupersededColumnAssetsEager(gcCtx, candidates)
+			finishGC()
 			cycle.GCStats = gcStats
 			if gcErr != nil && !isBackgroundCompactionBenignCancelErr(gcErr) {
 				if cycle.Err == nil {

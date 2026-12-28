@@ -19,7 +19,6 @@ import (
 	"unsafe"
 
 	"github.com/zeebo/xxh3"
-	"treedb.dev/internal/typedcolumn"
 )
 
 const (
@@ -1736,13 +1735,13 @@ func (g *columnBlockCachedGranule) copyInt64Range(dst []int64, start, end int) {
 	case g.int64s != nil:
 		copy(dst, g.int64s[start:end])
 	case g.int8s != nil:
-		typedcolumn.WidenInt8ToInt64(dst, g.int8s[start:end])
+		widenCachedInt8ToInt64(dst, g.int8s[start:end])
 	case g.int16s != nil:
-		typedcolumn.WidenInt16ToInt64(dst, g.int16s[start:end])
+		widenCachedInt16ToInt64(dst, g.int16s[start:end])
 	case g.int32s != nil:
-		typedcolumn.WidenInt32ToInt64(dst, g.int32s[start:end])
+		widenCachedInt32ToInt64(dst, g.int32s[start:end])
 	case g.uint32s != nil:
-		typedcolumn.WidenUint32ToInt64(dst, g.uint32s[start:end])
+		widenCachedUint32ToInt64(dst, g.uint32s[start:end])
 	}
 }
 

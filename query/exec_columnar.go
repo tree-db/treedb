@@ -387,6 +387,7 @@ func (c *columnarPartLUTCache) evalPartDictLikePrefilter(
 	preds []columnarFastPred,
 	gen, partID uint64,
 	partIdx int,
+	semantics NullSemantics,
 	lookup func(colName string) (collections.ProjectedColumnSlice, bool),
 ) bool {
 	canCache := gen != 0 || partID != 0
@@ -457,13 +458,18 @@ func (c *columnarPartLUTCache) evalPartDictLikePrefilter(
 		}
 	}
 	// Stage 2: negated NOT LIKE checks only after all positive LIKE checks pass.
-	for i := range preds {
-		p := &preds[i]
-		if (p.kind != colPredDictLike && p.kind != colPredDictMultiLike) || !p.negated {
-			continue
-		}
-		if keep, _ := evalOne(i, p); !keep {
-			return false
+	// Restrict dictionary-only negated LIKE pruning to SQL null semantics: under
+	// non-SQL semantics (e.g. NullSemanticsMongo), NULL/missing rows evaluate to
+	// true for negated LIKE and must be kept until validateDictFilterBatch runs.
+	if semantics == NullSemanticsSQL {
+		for i := range preds {
+			p := &preds[i]
+			if (p.kind != colPredDictLike && p.kind != colPredDictMultiLike) || !p.negated {
+				continue
+			}
+			if keep, _ := evalOne(i, p); !keep {
+				return false
+			}
 		}
 	}
 	if initialized {
@@ -1661,7 +1667,7 @@ func (cp *CompiledPlan) execColumnarGroupBy(
 	useCountOnlyPartDictFilter := isCountOnlyFastPath && maxScan <= 0 && allowRawDictCallbacks && fastFilterHasDictPred(fastFilter)
 	if useCountOnlyPartDictFilter {
 		scanOpts.PartDictFilter = func(workerID int, gen, partID uint64, partIdx int, lookup func(colName string) (collections.ProjectedColumnSlice, bool)) bool {
-			return workerPartLUTs[workerID].evalPartDictLikePrefilter(cp.columnarFields, fastFilter, gen, partID, partIdx, lookup)
+			return workerPartLUTs[workerID].evalPartDictLikePrefilter(cp.columnarFields, fastFilter, gen, partID, partIdx, cp.opts.NullSemantics, lookup)
 		}
 	}
 	scanStats, err := cp.col.ScanProjectedColumnsParallel(ctx, cp.columnarFields, scanOpts, func(workerID int, batch *collections.ProjectedColumnBatch) error {

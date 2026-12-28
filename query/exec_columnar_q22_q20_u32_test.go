@@ -641,7 +641,7 @@ func TestColumnarPartLUTCache_RanksPrebuiltSelectiveLikeFirst(t *testing.T) {
 	}
 
 	var cache columnarPartLUTCache
-	ok := cache.evalPartDictLikePrefilter(colNames, preds, batch.Generation, batch.PartID, batch.PartIdx, func(name string) (collections.ProjectedColumnSlice, bool) {
+	ok := cache.evalPartDictLikePrefilter(colNames, preds, batch.Generation, batch.PartID, batch.PartIdx, NullSemanticsSQL, func(name string) (collections.ProjectedColumnSlice, bool) {
 		if name == "Title" {
 			return batch.Columns[1], true
 		}
@@ -843,7 +843,7 @@ func TestCountOnly_CheapPositiveLikeKeptInZoneAndSkippedByPartDictFilter(t *test
 	}
 	var cache columnarPartLUTCache
 	lookedUpKind := false
-	ok := cache.evalPartDictLikePrefilter(colNames, preds, 3, 11, 0, func(name string) (collections.ProjectedColumnSlice, bool) {
+	ok := cache.evalPartDictLikePrefilter(colNames, preds, 3, 11, 0, NullSemanticsSQL, func(name string) (collections.ProjectedColumnSlice, bool) {
 		switch name {
 		case "Kind":
 			lookedUpKind = true
@@ -872,7 +872,7 @@ func TestCountOnly_CheapPositiveLikeKeptInZoneAndSkippedByPartDictFilter(t *test
 	}
 	var stageCache columnarPartLUTCache
 	lookedUpNeg := false
-	okStage := stageCache.evalPartDictLikePrefilter([]string{"Big", "Title"}, predsOrdered, 5, 13, 0, func(name string) (collections.ProjectedColumnSlice, bool) {
+	okStage := stageCache.evalPartDictLikePrefilter([]string{"Big", "Title"}, predsOrdered, 5, 13, 0, NullSemanticsSQL, func(name string) (collections.ProjectedColumnSlice, bool) {
 		switch name {
 		case "Big":
 			lookedUpNeg = true
@@ -1112,5 +1112,88 @@ func TestRLS_NonBypassRetainsLikeZoneAndPreWherePruning(t *testing.T) {
 	}
 	if captured.PartsPruned == 0 || captured.PreFilterGranulesPruned == 0 || captured.GranulesScanned == 0 {
 		t.Fatalf("rls dist expected part + granule pruning via zone/PREWHERE: stats=%+v", captured)
+	}
+}
+
+// Regression test: under non-SQL null semantics (e.g. NullSemanticsMongo),
+// dictionary-only negated NOT LIKE pruning must not drop nullable parts whose
+// NULL/missing rows evaluate to true for NOT LIKE.
+func TestCountOnly_NonSQLNullSemanticsPreservesNotLikeNullRows(t *testing.T) {
+	// Direct unit check: Mongo semantics skips Stage 2 negated NOT LIKE pruning.
+	preds := []columnarFastPred{
+		{kind: colPredDictLike, slotIdx: 0, negated: true, likeFast: likeFastContains, likeNeedle: []byte("foo")},
+	}
+	var sqlCache, mongoCache columnarPartLUTCache
+	lookup := func(name string) (collections.ProjectedColumnSlice, bool) {
+		return collections.ProjectedColumnSlice{Name: name, Kind: collections.ProjectedColumnString, Dict: []string{"foo"}}, true
+	}
+	if sqlCache.evalPartDictLikePrefilter([]string{"S"}, preds, 1, 1, 0, NullSemanticsSQL, lookup) {
+		t.Fatal("expected SQL semantics to prune all-matching negated NOT LIKE dict")
+	}
+	if !mongoCache.evalPartDictLikePrefilter([]string{"S"}, preds, 1, 1, 0, NullSemanticsMongo, lookup) {
+		t.Fatal("expected non-SQL semantics to skip negated NOT LIKE dict pruning")
+	}
+
+	// End-to-end: ["foo", NULL] yields COUNT(*) == 1 under Mongo semantics and 0 under SQL semantics.
+	ctx := context.Background()
+	d, cleanup, err := treedb.OpenBackendWithCachedLeafLog(treedb.Options{Dir: t.TempDir()})
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	defer func() {
+		_ = d.Close()
+		cleanup()
+	}()
+	mgr := collections.NewCollectionManager(d)
+	var colOpts collections.CollectionOptions
+	if err := json.Unmarshal([]byte(`{
+		"document_format": "json",
+		"primary_layout": "column_shredded",
+		"column_store": {
+			"enabled": true,
+			"retained_payload": "non-column",
+			"profile_support": "benchmark-relaxed",
+			"columns": [
+				{"name": "S", "path": "S", "value_type": "string", "dictionary": true, "nullable": true, "owner": "typed_column_part"}
+			]
+		}
+	}`), &colOpts); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if _, err := mgr.CreateCollection(&collections.CollectionMeta{Name: "nonsql_not_like", Options: colOpts}); err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	col, err := mgr.OpenCollection("nonsql_not_like")
+	if err != nil {
+		t.Fatalf("open col: %v", err)
+	}
+	if _, err := col.InsertBatch(
+		[][]byte{[]byte("1"), []byte("2")},
+		[][]byte{[]byte(`{"S":"foo"}`), []byte(`{"S":null}`)},
+	); err != nil {
+		t.Fatalf("InsertBatch: %v", err)
+	}
+	q := QueryPlan{
+		Filter:  &Expr{Kind: ExprLike, Child: Field("S"), Pattern: "%foo%", Negated: true},
+		GroupBy: &GroupBySpec{Aggs: []AggSpec{{Name: "c", Op: AggCountStar}}},
+	}
+	for _, tc := range []struct {
+		sem  NullSemantics
+		want int64
+	}{
+		{sem: NullSemanticsSQL, want: 0},
+		{sem: NullSemanticsMongo, want: 1},
+	} {
+		cp, err := Compile(col, mgr, q, QueryOptions{NullSemantics: tc.sem, Workers: 1})
+		if err != nil {
+			t.Fatalf("compile(sem=%v): %v", tc.sem, err)
+		}
+		res, err := cp.Execute(ctx)
+		if err != nil {
+			t.Fatalf("execute(sem=%v): %v", tc.sem, err)
+		}
+		if len(res.Rows) != 1 || res.Rows[0].Values[0].I64 != tc.want {
+			t.Fatalf("sem=%v got=%+v want=%d", tc.sem, res.Rows, tc.want)
+		}
 	}
 }

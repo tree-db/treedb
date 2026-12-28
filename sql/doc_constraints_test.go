@@ -657,3 +657,76 @@ func TestDocConstraintsWithUnique(t *testing.T) {
 		})
 	}
 }
+
+func TestDocConstraintsVolatileUpdateDefaultPerRow(t *testing.T) {
+	for _, tc := range docFormatMatrix() {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			mgr, cleanup := openDocConstraintsWALManager(t, t.TempDir())
+			defer cleanup()
+			db := tdbsql.OpenDB(mgr)
+			defer func() { _ = db.Close() }()
+
+			seqName := fmt.Sprintf("upd_def_seq_%s", tc.name)
+			createSQL := fmt.Sprintf(`CREATE TABLE vol_upd (id BIGINT PRIMARY KEY, seq_val BIGINT NOT NULL DEFAULT nextval('%s')) ENGINE = document%s`, seqName, tc.withOpt)
+			if _, err := db.ExecContext(ctx, createSQL); err != nil {
+				t.Fatalf("CREATE vol_upd: %v", err)
+			}
+			if _, err := db.ExecContext(ctx, `INSERT INTO vol_upd (id, seq_val) VALUES (1, 100), (2, 100), (3, 100)`); err != nil {
+				t.Fatalf("seed vol_upd: %v", err)
+			}
+
+			// Autocommit UPDATE across multiple rows (via ExecUpdate) must evaluate nextval() per row.
+			res, err := db.ExecContext(ctx, `UPDATE vol_upd SET seq_val = DEFAULT`)
+			if err != nil {
+				t.Fatalf("UPDATE DEFAULT: %v", err)
+			}
+			if n, _ := res.RowsAffected(); n != 3 {
+				t.Fatalf("UPDATE DEFAULT rows=%d, want 3", n)
+			}
+			checkDistinctSeq := func(label string, wantStart, wantEnd int64) {
+				t.Helper()
+				rows, err := db.QueryContext(ctx, `SELECT seq_val FROM vol_upd ORDER BY seq_val`)
+				if err != nil {
+					t.Fatalf("%s SELECT: %v", label, err)
+				}
+				defer func() { _ = rows.Close() }()
+				var got []int64
+				for rows.Next() {
+					var v int64
+					if err := rows.Scan(&v); err != nil {
+						t.Fatalf("%s Scan: %v", label, err)
+					}
+					got = append(got, v)
+				}
+				if err := rows.Err(); err != nil {
+					t.Fatalf("%s rows.Err: %v", label, err)
+				}
+				if len(got) != 3 || got[0] != wantStart || got[1] != wantStart+1 || got[2] != wantEnd {
+					t.Fatalf("%s seq_vals = %v, want [%d %d %d]", label, got, wantStart, wantStart+1, wantEnd)
+				}
+			}
+			checkDistinctSeq("ExecUpdate", 1, 3)
+
+			// UPDATE ... RETURNING path across multiple rows must also advance per row.
+			retRows, err := db.QueryContext(ctx, `UPDATE vol_upd SET seq_val = DEFAULT RETURNING seq_val`)
+			if err != nil {
+				t.Fatalf("UPDATE RETURNING: %v", err)
+			}
+			var retVals []int64
+			for retRows.Next() {
+				var v int64
+				if err := retRows.Scan(&v); err != nil {
+					_ = retRows.Close()
+					t.Fatalf("UPDATE RETURNING Scan: %v", err)
+				}
+				retVals = append(retVals, v)
+			}
+			_ = retRows.Close()
+			if len(retVals) != 3 {
+				t.Fatalf("UPDATE RETURNING count = %d, want 3", len(retVals))
+			}
+			checkDistinctSeq("UPDATE RETURNING", 4, 6)
+		})
+	}
+}

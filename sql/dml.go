@@ -1503,14 +1503,16 @@ func applyUpdateChunk(
 		return matched, stats, nil
 
 	case collections.DocumentFormatBSON:
-		if hasDeferredDefaultOps(ops) {
+		colName := col.Meta().Name
+		volatile := hasVolatileDefaultOps(ops)
+		if !volatile && hasDeferredDefaultOps(ops) {
 			var err error
-			ops, err = materializeDeferredDefaultOps(ctx, mgr, col.Meta().Name, ops)
+			ops, err = materializeDeferredDefaultOps(ctx, mgr, colName, ops)
 			if err != nil {
 				return 0, stats, err
 			}
 		}
-		if canUseBSONSet(ops) {
+		if !volatile && canUseBSONSet(ops) {
 			fields, err := buildBSONSetFields(ops)
 			if err != nil {
 				return 0, stats, err
@@ -1554,7 +1556,15 @@ func applyUpdateChunk(
 			items[i] = collections.UpdateBatchItem{
 				DocumentID: id,
 				Update: func(current []byte) ([]byte, bool, error) {
-					return patchBSONDocument(current, ops)
+					rowOps := ops
+					if volatile {
+						var err error
+						rowOps, err = materializeDeferredDefaultOps(ctx, mgr, colName, ops)
+						if err != nil {
+							return nil, false, err
+						}
+					}
+					return patchBSONDocument(current, rowOps)
 				},
 			}
 		}
@@ -1571,9 +1581,11 @@ func applyUpdateChunk(
 		return matched, stats, nil
 
 	default:
-		if hasDeferredDefaultOps(ops) {
+		colName := col.Meta().Name
+		volatile := hasVolatileDefaultOps(ops)
+		if !volatile && hasDeferredDefaultOps(ops) {
 			var err error
-			ops, err = materializeDeferredDefaultOps(ctx, mgr, col.Meta().Name, ops)
+			ops, err = materializeDeferredDefaultOps(ctx, mgr, colName, ops)
 			if err != nil {
 				return 0, stats, err
 			}
@@ -1583,7 +1595,15 @@ func applyUpdateChunk(
 			items[i] = collections.UpdateBatchItem{
 				DocumentID: id,
 				Update: func(current []byte) ([]byte, bool, error) {
-					return patchJSONDocument(current, ops)
+					rowOps := ops
+					if volatile {
+						var err error
+						rowOps, err = materializeDeferredDefaultOps(ctx, mgr, colName, ops)
+						if err != nil {
+							return nil, false, err
+						}
+					}
+					return patchJSONDocument(current, rowOps)
 				},
 			}
 		}

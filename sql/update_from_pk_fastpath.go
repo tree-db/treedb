@@ -88,23 +88,119 @@ func shouldRCLockDML(ctx context.Context, tx *collections.Transaction, table str
 		!multiDMLSkipRCLockFromCtx(ctx)
 }
 
+const rowLockBatchEntriesPoolMaxCap = 8192
+
+var rowLockBatchEntriesPool = sync.Pool{
+	New: func() any {
+		s := make([]collections.RowLockBatchEntry, 0, 64)
+		return &s
+	},
+}
+
+func acquireRowLockBatchEntries(minCap int) (*[]collections.RowLockBatchEntry, []collections.RowLockBatchEntry) {
+	if minCap <= 0 {
+		return nil, nil
+	}
+	if minCap > rowLockBatchEntriesPoolMaxCap {
+		return nil, make([]collections.RowLockBatchEntry, 0, minCap)
+	}
+	ptr := rowLockBatchEntriesPool.Get().(*[]collections.RowLockBatchEntry)
+	s := *ptr
+	if cap(s) < minCap {
+		allocCap := 64
+		for allocCap < minCap {
+			allocCap <<= 1
+		}
+		if allocCap > rowLockBatchEntriesPoolMaxCap {
+			allocCap = rowLockBatchEntriesPoolMaxCap
+		}
+		s = make([]collections.RowLockBatchEntry, 0, allocCap)
+		*ptr = s[:0]
+	} else {
+		s = s[:0]
+	}
+	return ptr, s
+}
+
+func releaseRowLockBatchEntries(ptr *[]collections.RowLockBatchEntry, s []collections.RowLockBatchEntry) {
+	if ptr == nil {
+		if cap(s) > 0 {
+			clear(s[:cap(s)])
+		}
+		return
+	}
+	old := *ptr
+	if cap(old) > 0 {
+		clear(old[:cap(old)])
+	}
+	if cap(s) > 0 {
+		clear(s[:cap(s)])
+	}
+	if cap(s) > 0 && cap(s) <= rowLockBatchEntriesPoolMaxCap {
+		*ptr = s[:0]
+		rowLockBatchEntriesPool.Put(ptr)
+		return
+	}
+	if cap(old) > 0 && cap(old) <= rowLockBatchEntriesPoolMaxCap {
+		*ptr = old[:0]
+		rowLockBatchEntriesPool.Put(ptr)
+		return
+	}
+	*ptr = nil
+}
+
 // stmtRowLockTracker records row locks newly touched by a single SQL DML
 // statement under READ COMMITTED so mid-statement errors, predicate re-checks,
 // and deadlock-free join restarts restore only locks acquired by this statement
 // while preserving locks held from earlier statements in the same transaction.
 type stmtRowLockTracker struct {
-	tx      *collections.Transaction
-	table   string
-	records []collections.RowLockBatchEntry
-	buf     [8]collections.RowLockBatchEntry
-	seen    map[string]int
-	sorted  bool
+	tx             *collections.Transaction
+	table          string
+	records        []collections.RowLockBatchEntry
+	recordsPoolPtr *[]collections.RowLockBatchEntry
+	buf            [8]collections.RowLockBatchEntry
+	seen           map[string]int
+	sorted         bool
 }
 
 func (t *stmtRowLockTracker) init(tx *collections.Transaction, table string) {
+	if t.recordsPoolPtr != nil {
+		t.release()
+	}
 	t.tx = tx
 	t.table = table
 	t.records = t.buf[:0]
+	t.recordsPoolPtr = nil
+	t.seen = nil
+	t.sorted = true
+}
+
+func (t *stmtRowLockTracker) releasePooledRecordsIfDetached() {
+	if t.recordsPoolPtr == nil {
+		return
+	}
+	old := *t.recordsPoolPtr
+	if cap(t.records) != cap(old) {
+		ptr := t.recordsPoolPtr
+		t.recordsPoolPtr = nil
+		releaseRowLockBatchEntries(ptr, old)
+	}
+}
+
+func (t *stmtRowLockTracker) release() {
+	if t == nil {
+		return
+	}
+	if t.recordsPoolPtr != nil {
+		ptr := t.recordsPoolPtr
+		rec := t.records
+		t.recordsPoolPtr = nil
+		t.records = t.buf[:0]
+		releaseRowLockBatchEntries(ptr, rec)
+	} else if len(t.records) > 0 {
+		clear(t.records)
+		t.records = t.buf[:0]
+	}
 	t.seen = nil
 	t.sorted = true
 }
@@ -169,6 +265,7 @@ func (t *stmtRowLockTracker) record(id []byte, prevMode collections.RowLockMode,
 			HadLock:  hadLock,
 			Acquired: true,
 		})
+		t.releasePooledRecordsIfDetached()
 		t.sorted = true
 		t.seen = nil
 		return
@@ -182,6 +279,7 @@ func (t *stmtRowLockTracker) record(id []byte, prevMode collections.RowLockMode,
 				HadLock:  hadLock,
 				Acquired: true,
 			})
+			t.releasePooledRecordsIfDetached()
 			return
 		}
 		if cmp == 0 || t.indexOf(id) >= 0 {
@@ -193,6 +291,7 @@ func (t *stmtRowLockTracker) record(id []byte, prevMode collections.RowLockMode,
 			HadLock:  hadLock,
 			Acquired: true,
 		})
+		t.releasePooledRecordsIfDetached()
 		t.sorted = false
 		return
 	}
@@ -206,6 +305,7 @@ func (t *stmtRowLockTracker) record(id []byte, prevMode collections.RowLockMode,
 		HadLock:  hadLock,
 		Acquired: true,
 	})
+	t.releasePooledRecordsIfDetached()
 	if t.seen != nil {
 		t.seen[string(id)] = idx
 	}
@@ -269,6 +369,18 @@ func (t *stmtRowLockTracker) lockIDsSorted(ctx context.Context, ids [][]byte) (s
 	}
 
 	if len(t.records) == 0 {
+		dst := t.records[:0]
+		var pooledPtr *[]collections.RowLockBatchEntry
+		if cap(dst) < len(uniqueIDs) && len(uniqueIDs) > 32 {
+			if t.recordsPoolPtr != nil {
+				oldPtr := t.recordsPoolPtr
+				oldRec := t.records
+				t.recordsPoolPtr = nil
+				t.records = t.buf[:0]
+				releaseRowLockBatchEntries(oldPtr, oldRec)
+			}
+			pooledPtr, dst = acquireRowLockBatchEntries(len(uniqueIDs))
+		}
 		entries, refreshed, lErr := t.tx.LockKeysForReadCommittedRefreshBatch(
 			ctx,
 			t.table,
@@ -276,10 +388,24 @@ func (t *stmtRowLockTracker) lockIDsSorted(ctx context.Context, ids [][]byte) (s
 			collections.RowLockModeUpdate,
 			false,
 			false,
-			t.records[:0],
+			dst,
 		)
 		if lErr != nil {
+			if pooledPtr != nil {
+				releaseRowLockBatchEntries(pooledPtr, entries)
+			}
 			return nil, false, lErr
+		}
+		if pooledPtr != nil {
+			if cap(entries) == cap(*pooledPtr) {
+				t.recordsPoolPtr = pooledPtr
+			} else {
+				releaseRowLockBatchEntries(pooledPtr, *pooledPtr)
+			}
+		} else if t.recordsPoolPtr != nil && cap(entries) != cap(*t.recordsPoolPtr) {
+			oldPtr := t.recordsPoolPtr
+			t.recordsPoolPtr = nil
+			releaseRowLockBatchEntries(oldPtr, *oldPtr)
 		}
 		allAcquired := true
 		acquiredCount := 0
@@ -320,15 +446,32 @@ func (t *stmtRowLockTracker) lockIDsSorted(ctx context.Context, ids [][]byte) (s
 		return live, refreshed, nil
 	}
 
-	var stackEntries [16]collections.RowLockBatchEntry
-	entries, refreshed, lErr := t.tx.LockKeysForReadCommittedRefreshBatch(
+	var (
+		stackEntries [16]collections.RowLockBatchEntry
+		entriesDst   []collections.RowLockBatchEntry
+		entriesPtr   *[]collections.RowLockBatchEntry
+	)
+	if len(uniqueIDs) <= len(stackEntries) {
+		entriesDst = stackEntries[:0]
+	} else {
+		entriesPtr, entriesDst = acquireRowLockBatchEntries(len(uniqueIDs))
+	}
+	var entries []collections.RowLockBatchEntry
+	if entriesPtr != nil {
+		defer func() {
+			releaseRowLockBatchEntries(entriesPtr, entries)
+		}()
+	}
+	var refreshed bool
+	var lErr error
+	entries, refreshed, lErr = t.tx.LockKeysForReadCommittedRefreshBatch(
 		ctx,
 		t.table,
 		uniqueIDs,
 		collections.RowLockModeUpdate,
 		false,
 		false,
-		stackEntries[:0],
+		entriesDst,
 	)
 	if lErr != nil {
 		return nil, false, lErr
@@ -380,6 +523,7 @@ func (t *stmtRowLockTracker) lockIDsSorted(ctx context.Context, ids [][]byte) (s
 				t.records = append(t.records, entries[i])
 			}
 		}
+		t.releasePooledRecordsIfDetached()
 		return live, refreshed, nil
 	}
 
@@ -415,6 +559,12 @@ func (t *stmtRowLockTracker) lockIDsSorted(ctx context.Context, ids [][]byte) (s
 		}
 		grown := make([]collections.RowLockBatchEntry, oldLen+newCount, newCap)
 		copy(grown, t.records)
+		if t.recordsPoolPtr != nil {
+			oldPtr := t.recordsPoolPtr
+			oldRec := t.records
+			t.recordsPoolPtr = nil
+			releaseRowLockBatchEntries(oldPtr, oldRec)
+		}
 		t.records = grown
 	}
 	i = oldLen - 1
@@ -479,9 +629,15 @@ func (t *stmtRowLockTracker) restoreAll() {
 		t.tx.RestoreRowLockBatch(t.table, t.records)
 		clear(t.records)
 	}
-	if cap(t.records) > 0 && cap(t.records) <= 4096 {
+	if cap(t.records) > 0 && cap(t.records) <= rowLockBatchEntriesPoolMaxCap {
 		t.records = t.records[:0]
 	} else {
+		if t.recordsPoolPtr != nil {
+			oldPtr := t.recordsPoolPtr
+			oldRec := t.records
+			t.recordsPoolPtr = nil
+			releaseRowLockBatchEntries(oldPtr, oldRec)
+		}
 		t.records = t.buf[:0]
 	}
 	t.seen = nil
@@ -583,7 +739,13 @@ func (t *stmtRowLockTracker) restoreUnmatched(keepIDs [][]byte) {
 	if len(t.records) <= 1 {
 		t.sorted = true
 		t.seen = nil
-		if len(t.records) == 0 && cap(t.records) > 4096 {
+		if len(t.records) == 0 && cap(t.records) > rowLockBatchEntriesPoolMaxCap {
+			if t.recordsPoolPtr != nil {
+				oldPtr := t.recordsPoolPtr
+				oldRec := t.records
+				t.recordsPoolPtr = nil
+				releaseRowLockBatchEntries(oldPtr, oldRec)
+			}
 			t.records = t.buf[:0]
 		}
 	}

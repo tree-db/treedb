@@ -3,6 +3,7 @@ package objstore
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -576,6 +577,111 @@ func TestStageSnapshot_PrivateClosedRestoredSnapshotWithoutLock(t *testing.T) {
 	defer cleanup()
 	if _, err := os.Stat(filepath.Join(staged, "index.db")); err != nil {
 		t.Fatalf("expected index.db in staged portable snapshot: %v", err)
+	}
+
+	// Dirty PrivateClosed source with unrecovered WAL file must be rejected.
+	walDir := filepath.Join(restoredDir, "wal")
+	if err := os.MkdirAll(walDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(walDir, "000001.log"), []byte("unrecovered"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if dir, cleanup, err := StageSnapshotDir(ctx, restoredDir, StageDirOptions{PrivateClosed: true}); err == nil {
+		cleanup()
+		t.Fatalf("expected dirty PrivateClosed dir with WAL file to fail, got dir=%q", dir)
+	} else if !strings.Contains(err.Error(), "unrecovered WAL") {
+		t.Fatalf("expected unrecovered WAL error, got %v", err)
+	}
+}
+
+func TestStageSnapshot_RejectsRemoteBackedSource(t *testing.T) {
+	ctx := context.Background()
+	dir := filepath.Join(t.TempDir(), "remote-meta")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "index.db"), []byte("meta"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	markerBytes, err := json.Marshal(localValidityMarker{
+		SnapshotID: "snap-remote-1",
+		RemoteSegments: []RemoteObjectRef{
+			{Path: "value_vlog/value-l0-000001.log", ObjectKey: "segments/abc.log", Bytes: 128},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, validityMarkerFileName), markerBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if staged, cleanup, err := StageSnapshotDir(ctx, dir, StageDirOptions{PrivateClosed: true}); err == nil {
+		cleanup()
+		t.Fatalf("expected remote-backed source to be rejected, got dir=%q", staged)
+	} else if !strings.Contains(err.Error(), "RestoreSnapshot") {
+		t.Fatalf("expected error directing caller to RestoreSnapshot, got %v", err)
+	}
+}
+
+func TestStageSnapshot_SharedBudgetAcrossLiveRetries(t *testing.T) {
+	ctx := context.Background()
+	srcDir := t.TempDir()
+	dstDir := t.TempDir()
+	payload := bytes.Repeat([]byte("b"), 100)
+	if err := os.WriteFile(filepath.Join(srcDir, "index.db"), payload, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// Total budget allows one copy (100 bytes) plus a little slack (150 bytes),
+	// NOT a full second copy (200 bytes).
+	budget := newStagingByteBudget(150)
+	// First attempt mutates index.db right before post-walk verification so it
+	// copies 100 bytes and then fails verification.
+	err := populateSnapshotStageOnceWithHookAndSharedBudget(ctx, srcDir, dstDir, budget, func() {})
+	if err != nil {
+		t.Fatalf("unexpected initial copy error: %v", err)
+	}
+	if budget.used != 100 {
+		t.Fatalf("budget.used = %d, want 100", budget.used)
+	}
+	if err := clearDirContents(dstDir); err != nil {
+		t.Fatal(err)
+	}
+	// Second attempt sharing the same budget must fail with ErrStagingBudgetExceeded.
+	if err := populateSnapshotStageOnceWithHookAndSharedBudget(ctx, srcDir, dstDir, budget, nil); !errors.Is(err, ErrStagingBudgetExceeded) {
+		t.Fatalf("expected ErrStagingBudgetExceeded on retry with exhausted shared budget, got %v", err)
+	}
+}
+
+func TestStageSnapshot_SameProcessReadOnlyHandleWithoutCheckpoint(t *testing.T) {
+	ctx := context.Background()
+	dbDir := filepath.Join(t.TempDir(), "ro-db")
+	rw := openStagingTestDB(t, dbDir)
+	if err := rw.Checkpoint(); err != nil {
+		_ = rw.Close()
+		t.Fatal(err)
+	}
+	if err := rw.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	roOpts := treedb.OptionsForEmbedded(treedb.ProfileCommandWALDurable, dbDir)
+	roOpts.ReadOnly = true
+	ro, err := treedb.Open(roOpts)
+	if err != nil {
+		t.Fatalf("treedb.Open(ReadOnly): %v", err)
+	}
+	defer func() { _ = ro.Close() }()
+
+	// StageSnapshotDir must succeed with Checkpoint == nil alongside an open
+	// read-only handle in the same process.
+	staged, cleanup, err := StageSnapshotDir(ctx, dbDir, StageDirOptions{})
+	if err != nil {
+		t.Fatalf("StageSnapshotDir(same-process ReadOnly, nil Checkpoint): %v", err)
+	}
+	defer cleanup()
+	if _, err := os.Stat(filepath.Join(staged, "index.db")); err != nil {
+		t.Fatalf("expected index.db in staged RO snapshot: %v", err)
 	}
 }
 

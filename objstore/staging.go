@@ -16,6 +16,7 @@ import (
 	"sync"
 
 	"treedb.dev/engine/db"
+	"treedb.dev/internal/collectionwal"
 )
 
 // ErrStagingBudgetExceeded indicates snapshot staging exceeded StageDirOptions.MaxBytes.
@@ -265,6 +266,60 @@ func checkNoUnfinishedIndexSwap(dir string) error {
 	return nil
 }
 
+func checkLocalMaterializedSnapshot(dir string) error {
+	marker, ok := readValidityMarker(dir)
+	if !ok {
+		return nil
+	}
+	if marker.Hybrid || len(marker.RemoteSegments) > 0 || len(marker.RemoteColumnAssets) > 0 {
+		return fmt.Errorf("objstore: snapshot source %q is remote-backed; materialize locally via RestoreSnapshot before staging", dir)
+	}
+	return nil
+}
+
+func checkNoUnrecoveredWAL(dir string) error {
+	if err := collectionwal.RequireCleanForOfflineMaintenance(dir); err != nil {
+		return fmt.Errorf("objstore: private closed snapshot source %q contains unrecovered WAL files: %w", dir, err)
+	}
+	walDir := filepath.Join(dir, "wal")
+	info, err := os.Lstat(walDir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	if info.Mode()&fs.ModeSymlink != 0 {
+		return fmt.Errorf("%w: %q", errSnapshotSymlink, "wal")
+	}
+	if !info.IsDir() {
+		return fmt.Errorf("objstore: private closed snapshot source %q contains unrecovered WAL files (wal)", dir)
+	}
+	var found string
+	walkErr := filepath.WalkDir(walDir, func(p string, entry fs.DirEntry, wErr error) error {
+		if wErr != nil {
+			return wErr
+		}
+		if p == walDir || entry.IsDir() {
+			return nil
+		}
+		rel, rErr := filepath.Rel(dir, p)
+		if rErr != nil {
+			found = filepath.Base(p)
+		} else {
+			found = filepath.ToSlash(rel)
+		}
+		return fs.SkipAll
+	})
+	if walkErr != nil {
+		return walkErr
+	}
+	if found != "" {
+		return fmt.Errorf("objstore: private closed snapshot source %q contains unrecovered WAL files (%s)", dir, found)
+	}
+	return nil
+}
+
 func isMissingLockErr(err error) bool {
 	var pe *fs.PathError
 	return errors.As(err, &pe) && errors.Is(pe.Err, os.ErrNotExist) && filepath.Base(pe.Path) == snapshotStageLockFileName
@@ -383,13 +438,20 @@ func StageSnapshotDir(ctx context.Context, dbDir string, opts StageDirOptions) (
 		})
 	}
 
-	// Fast/verified path when the source LOCK can be acquired shared (closed or
-	// externally read-only stores).
+	if err := checkLocalMaterializedSnapshot(resolvedDir); err != nil {
+		cleanup()
+		return "", nil, err
+	}
+
+	budget := newStagingByteBudget(opts.MaxBytes)
+
+	// Fast/verified path when the source LOCK can be acquired shared (closed,
+	// externally read-only, or in-process read-only stores).
 	_, prepErr := db.PrepareSnapshot(ctx, resolvedDir, db.SnapshotPolicy{
 		VerifyOnly:     true,
 		ReadOnlySource: true,
 		Stage: func(stageCtx context.Context, _ db.SnapshotPreparation) error {
-			return populateSnapshotStageOnceWithHookAndBudget(stageCtx, resolvedDir, stageDir, opts.MaxBytes, nil)
+			return populateSnapshotStageOnceWithHookAndSharedBudget(stageCtx, resolvedDir, stageDir, budget, nil)
 		},
 	})
 	if prepErr == nil {
@@ -400,7 +462,11 @@ func StageSnapshotDir(ctx context.Context, dbDir string, opts StageDirOptions) (
 			cleanup()
 			return "", nil, err
 		}
-		if err := populateSnapshotStageOnceWithHookAndBudget(ctx, resolvedDir, stageDir, opts.MaxBytes, nil); err != nil {
+		if err := checkNoUnrecoveredWAL(resolvedDir); err != nil {
+			cleanup()
+			return "", nil, err
+		}
+		if err := populateSnapshotStageOnceWithHookAndSharedBudget(ctx, resolvedDir, stageDir, budget, nil); err != nil {
 			cleanup()
 			return "", nil, err
 		}
@@ -411,10 +477,8 @@ func StageSnapshotDir(ctx context.Context, dbDir string, opts StageDirOptions) (
 		cleanup()
 		return "", nil, prepErr
 	}
-	// Note: internal/lockfile.AcquireShared uses a mode-less processLocks map,
-	// so in-process shared/read-only handles also surface as db.ErrLocked.
-	// Require Checkpoint on the live fallback so uncheckpointed cached writes
-	// in wal/ are never silently omitted.
+	// Require Checkpoint on the live exclusive-writer fallback so
+	// uncheckpointed cached writes in wal/ are never silently omitted.
 	if opts.Checkpoint == nil {
 		cleanup()
 		return "", nil, fmt.Errorf("objstore: live locked database %q requires StageDirOptions.Checkpoint: %w", resolvedDir, db.ErrLocked)
@@ -422,7 +486,8 @@ func StageSnapshotDir(ctx context.Context, dbDir string, opts StageDirOptions) (
 
 	// Live RW stores hold LOCK_EX via flock, so retry metadata-verified staging
 	// until all metadata files (including index.db) and immutable inventories
-	// match before and after staging.
+	// match before and after staging. Share one byte budget across all retries
+	// so cumulative copied bytes never exceed opts.MaxBytes.
 	var lastErr error
 	for attempt := 0; attempt < maxLiveSnapshotStageAttempts; attempt++ {
 		if err := ctx.Err(); err != nil {
@@ -435,7 +500,7 @@ func StageSnapshotDir(ctx context.Context, dbDir string, opts StageDirOptions) (
 				return "", nil, err
 			}
 		}
-		if err := populateSnapshotStageOnceWithHookAndBudget(ctx, resolvedDir, stageDir, opts.MaxBytes, nil); err == nil {
+		if err := populateSnapshotStageOnceWithHookAndSharedBudget(ctx, resolvedDir, stageDir, budget, nil); err == nil {
 			return stageDir, cleanup, nil
 		} else {
 			if errors.Is(err, ErrStagingBudgetExceeded) || errors.Is(err, errSnapshotSymlink) {
@@ -457,6 +522,23 @@ type metaDigest struct {
 type stagingByteBudget struct {
 	max  int64
 	used int64
+}
+
+func newStagingByteBudget(maxBytes int64) *stagingByteBudget {
+	if maxBytes <= 0 {
+		return nil
+	}
+	return &stagingByteBudget{max: maxBytes}
+}
+
+func (b *stagingByteBudget) remaining() int64 {
+	if b == nil || b.max <= 0 {
+		return 0
+	}
+	if b.used >= b.max {
+		return 0
+	}
+	return b.max - b.used
 }
 
 func (b *stagingByteBudget) checkRemaining(n int64, rel string) error {
@@ -481,14 +563,18 @@ func (b *stagingByteBudget) add(n int64, rel string) error {
 }
 
 func populateSnapshotStageOnce(ctx context.Context, srcDir, dstDir string) error {
-	return populateSnapshotStageOnceWithHookAndBudget(ctx, srcDir, dstDir, 0, nil)
+	return populateSnapshotStageOnceWithHookAndSharedBudget(ctx, srcDir, dstDir, nil, nil)
 }
 
 func populateSnapshotStageOnceWithHook(ctx context.Context, srcDir, dstDir string, beforeCopyMeta func()) error {
-	return populateSnapshotStageOnceWithHookAndBudget(ctx, srcDir, dstDir, 0, beforeCopyMeta)
+	return populateSnapshotStageOnceWithHookAndSharedBudget(ctx, srcDir, dstDir, nil, beforeCopyMeta)
 }
 
 func populateSnapshotStageOnceWithHookAndBudget(ctx context.Context, srcDir, dstDir string, maxBytes int64, beforeCopyMeta func()) error {
+	return populateSnapshotStageOnceWithHookAndSharedBudget(ctx, srcDir, dstDir, newStagingByteBudget(maxBytes), beforeCopyMeta)
+}
+
+func populateSnapshotStageOnceWithHookAndSharedBudget(ctx context.Context, srcDir, dstDir string, budget *stagingByteBudget, beforeCopyMeta func()) error {
 	if err := checkNoUnfinishedIndexSwap(srcDir); err != nil {
 		return err
 	}
@@ -500,8 +586,8 @@ func populateSnapshotStageOnceWithHookAndBudget(ctx context.Context, srcDir, dst
 		return errors.New("objstore: snapshot source has no metadata files")
 	}
 
-	var budget *stagingByteBudget
-	if maxBytes > 0 {
+	if budget != nil && budget.max > 0 {
+		rem := budget.remaining()
 		var estimated int64
 		for _, rel := range metaFiles {
 			info, err := os.Stat(filepath.Join(srcDir, filepath.FromSlash(rel)))
@@ -509,8 +595,8 @@ func populateSnapshotStageOnceWithHookAndBudget(ctx context.Context, srcDir, dst
 				return fmt.Errorf("objstore: stat metadata %q: %w", rel, err)
 			}
 			sz := info.Size()
-			if sz > maxBytes-estimated {
-				return fmt.Errorf("%w: estimated >= %d bytes exceeds limit %d bytes (at %q)", ErrStagingBudgetExceeded, estimated+sz, maxBytes, rel)
+			if sz > rem-estimated {
+				return fmt.Errorf("%w: estimated >= %d bytes exceeds remaining limit %d of %d bytes (at %q)", ErrStagingBudgetExceeded, estimated+sz, rem, budget.max, rel)
 			}
 			estimated += sz
 		}
@@ -520,12 +606,11 @@ func populateSnapshotStageOnceWithHookAndBudget(ctx context.Context, srcDir, dst
 				return fmt.Errorf("objstore: stat immutable %q: %w", rel, err)
 			}
 			sz := info.Size()
-			if sz > maxBytes-estimated {
-				return fmt.Errorf("%w: estimated >= %d bytes exceeds limit %d bytes (at %q)", ErrStagingBudgetExceeded, estimated+sz, maxBytes, rel)
+			if sz > rem-estimated {
+				return fmt.Errorf("%w: estimated >= %d bytes exceeds remaining limit %d of %d bytes (at %q)", ErrStagingBudgetExceeded, estimated+sz, rem, budget.max, rel)
 			}
 			estimated += sz
 		}
-		budget = &stagingByteBudget{max: maxBytes}
 	}
 
 	if beforeCopyMeta != nil {

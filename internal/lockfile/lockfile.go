@@ -23,11 +23,17 @@ type lockState struct {
 	f      *os.File
 	path   string
 	owners uint64
+	shared bool
+}
+
+type processLockEntry struct {
+	exclusive   bool
+	sharedCount int
 }
 
 var (
 	processMu    sync.Mutex
-	processLocks = map[string]struct{}{}
+	processLocks = map[string]processLockEntry{}
 )
 
 func Acquire(path string) (*Lock, error) {
@@ -41,7 +47,7 @@ func Acquire(path string) (*Lock, error) {
 		processMu.Unlock()
 		return nil, fmt.Errorf("%w: %s", ErrLocked, path)
 	}
-	processLocks[path] = struct{}{}
+	processLocks[path] = processLockEntry{exclusive: true}
 	processMu.Unlock()
 
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
@@ -72,41 +78,53 @@ func Acquire(path string) (*Lock, error) {
 }
 
 // AcquireShared attempts to take a shared (read) lock on an existing lock file.
-// It never creates or writes to the lock file.
+// Multiple compatible shared locks may be held concurrently within the same
+// process; exclusive Acquire still conflicts with any shared holder. It never
+// creates or writes to the lock file.
 func AcquireShared(path string) (*Lock, error) {
 	path = filepath.Clean(path)
 	if abs, err := filepath.Abs(path); err == nil {
 		path = abs
 	}
 
+	releaseSharedReg := func() {
+		processMu.Lock()
+		entry := processLocks[path]
+		entry.sharedCount--
+		if entry.sharedCount <= 0 && !entry.exclusive {
+			delete(processLocks, path)
+		} else {
+			processLocks[path] = entry
+		}
+		processMu.Unlock()
+	}
+
 	processMu.Lock()
-	if _, ok := processLocks[path]; ok {
+	entry := processLocks[path]
+	if entry.exclusive {
 		processMu.Unlock()
 		return nil, fmt.Errorf("%w: %s", ErrLocked, path)
 	}
-	processLocks[path] = struct{}{}
+	entry.sharedCount++
+	processLocks[path] = entry
 	processMu.Unlock()
 
 	f, err := os.Open(path)
 	if err != nil {
-		processMu.Lock()
-		delete(processLocks, path)
-		processMu.Unlock()
+		releaseSharedReg()
 		return nil, err
 	}
 
 	if err := lockFileShared(f); err != nil {
 		_ = f.Close()
-		processMu.Lock()
-		delete(processLocks, path)
-		processMu.Unlock()
+		releaseSharedReg()
 		if errors.Is(err, ErrLocked) {
 			return nil, fmt.Errorf("%w: %s", ErrLocked, path)
 		}
 		return nil, err
 	}
 
-	return &Lock{state: &lockState{f: f, path: path, owners: 1}}, nil
+	return &Lock{state: &lockState{f: f, path: path, owners: 1, shared: true}}, nil
 }
 
 // Retain preserves both the OS lock and process-local registration until this
@@ -137,7 +155,17 @@ func (l *Lock) Close() error {
 	// No export writer or other caller work executes under this mutex.
 	unlockErr := unlockFile(state.f)
 	closeErr := state.f.Close()
-	delete(processLocks, state.path)
+	if state.shared {
+		entry := processLocks[state.path]
+		entry.sharedCount--
+		if entry.sharedCount <= 0 && !entry.exclusive {
+			delete(processLocks, state.path)
+		} else {
+			processLocks[state.path] = entry
+		}
+	} else {
+		delete(processLocks, state.path)
+	}
 	return errors.Join(unlockErr, closeErr)
 }
 

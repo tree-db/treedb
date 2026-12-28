@@ -120,3 +120,57 @@ func TestRetainedLockConcurrentRelease(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestAcquireSharedCompatibleWithLocalReader(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "LOCK")
+	writer, err := Acquire(path)
+	if errors.Is(err, ErrUnsupported) {
+		t.Skip(err)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	r1, err := AcquireShared(path)
+	if err != nil {
+		t.Fatalf("first AcquireShared: %v", err)
+	}
+	r2, err := AcquireShared(path)
+	if err != nil {
+		_ = r1.Close()
+		t.Fatalf("second compatible AcquireShared: %v", err)
+	}
+	if unexpected, err := Acquire(path); !errors.Is(err, ErrLocked) {
+		if unexpected != nil {
+			_ = unexpected.Close()
+		}
+		_ = r1.Close()
+		_ = r2.Close()
+		t.Fatalf("Acquire while shared locks held = %v, want ErrLocked", err)
+	}
+	if err := r1.Close(); err != nil {
+		_ = r2.Close()
+		t.Fatal(err)
+	}
+	// Second reader still blocks exclusive Acquire until closed.
+	if unexpected, err := Acquire(path); !errors.Is(err, ErrLocked) {
+		if unexpected != nil {
+			_ = unexpected.Close()
+		}
+		_ = r2.Close()
+		t.Fatalf("Acquire while second shared lock held = %v, want ErrLocked", err)
+	}
+	if err := r2.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := Acquire(path)
+	if err != nil {
+		t.Fatalf("Acquire after all shared locks closed: %v", err)
+	}
+	if err := reopened.Close(); err != nil {
+		t.Fatal(err)
+	}
+}

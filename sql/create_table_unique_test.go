@@ -447,18 +447,31 @@ func TestCreateTableUniqueConstraints(t *testing.T) {
 				t.Fatalf("expected replaced constraint on 'alt' preserved, got %+v", rMeta.Indexes)
 			}
 
-			// Array- and VECTOR-typed document UNIQUE declarations (inline, table-level,
-			// and copied via LIKE ... INCLUDING INDEXES) fail closed with 0A000.
+			// Array-, VECTOR-, and JSON-typed document UNIQUE declarations (inline,
+			// table-level, and copied via LIKE ... INCLUDING INDEXES) fail closed with 0A000.
+			// On BSON document tables, BYTEA UNIQUE is also rejected with 0A000 because
+			// BSON binary values are unsupported by the ordered v2 index key codec.
 			alterMustExec(t, docDB2, `CREATE TABLE src_arr_u (tags TEXT[] UNIQUE)`)
 			alterMustExec(t, docDB2, `CREATE TABLE src_vec_u (emb VECTOR UNIQUE)`)
-			for _, badSQL := range []string{
+			badUniqueSQLs := []string{
 				`CREATE TABLE doc_arr_inline_u (tags TEXT[] UNIQUE) ENGINE = document` + tc.withOpt,
 				`CREATE TABLE doc_arr_tbl_u (tags TEXT[], UNIQUE (tags)) ENGINE = document` + tc.withOpt,
 				`CREATE TABLE doc_like_arr_u (LIKE src_arr_u INCLUDING INDEXES) ENGINE = document` + tc.withOpt,
 				`CREATE TABLE doc_v (emb VECTOR(3) UNIQUE) ENGINE = document` + tc.withOpt,
 				`CREATE TABLE doc_v_tbl (emb VECTOR(3), UNIQUE (emb)) ENGINE = document` + tc.withOpt,
 				`CREATE TABLE doc_like_vec_u (LIKE src_vec_u INCLUDING INDEXES) ENGINE = document` + tc.withOpt,
-			} {
+				`CREATE TABLE doc_json_u (payload JSONB UNIQUE) ENGINE = document` + tc.withOpt,
+				`CREATE TABLE doc_json_tbl_u (payload JSON, UNIQUE (payload)) ENGINE = document` + tc.withOpt,
+			}
+			if tc.name == "bson" {
+				alterMustExec(t, docDB2, `CREATE TABLE src_bytes_u (raw BYTEA UNIQUE)`)
+				badUniqueSQLs = append(badUniqueSQLs,
+					`CREATE TABLE doc_bytes_u (raw BYTEA UNIQUE) ENGINE = document`+tc.withOpt,
+					`CREATE TABLE doc_bytes_tbl_u (raw BYTEA, UNIQUE (raw)) ENGINE = document`+tc.withOpt,
+					`CREATE TABLE doc_like_bytes_u (LIKE src_bytes_u INCLUDING INDEXES) ENGINE = document`+tc.withOpt,
+				)
+			}
+			for _, badSQL := range badUniqueSQLs {
 				if _, err := docDB2.Exec(badSQL); err == nil {
 					t.Fatalf("expected SQLSTATE 0A000 for %s", badSQL)
 				} else {

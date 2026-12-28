@@ -2110,6 +2110,18 @@ func buildCreateTableMetaWithProfile(
 					Message: fmt.Sprintf("UNIQUE constraints on VECTOR column %q are not supported on ENGINE = document table %q", col.Name, stmt.Name),
 				}
 			}
+			if mappedCols[colIdx].isJSON {
+				return &SQLStateError{
+					Code:    "0A000",
+					Message: fmt.Sprintf("UNIQUE constraints on JSON column %q are not supported on ENGINE = document table %q", col.Name, stmt.Name),
+				}
+			}
+			if mappedCols[colIdx].rowType == collections.RowColBytes && outMeta.Options.DocumentFormat == collections.DocumentFormatBSON {
+				return &SQLStateError{
+					Code:    "0A000",
+					Message: fmt.Sprintf("UNIQUE constraints on BYTEA column %q are not supported on BSON ENGINE = document table %q", col.Name, stmt.Name),
+				}
+			}
 			return nil
 		}
 		if engine == collections.EngineDocument && hasCopiedUniqueConstraint {

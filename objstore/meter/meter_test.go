@@ -1998,6 +1998,95 @@ func TestNewProviderMeteredBackend_WireBillingEdgeCases(t *testing.T) {
 		}
 	})
 
+	t.Run("intact_gzip_body_counts_compressed_wire_bytes", func(t *testing.T) {
+		gzBytes := []byte("\x1f\x8b\x08\x00\x00\x00\x00\x00\x00\xffcompressed-wire-bytes")
+		rt := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode:    http.StatusOK,
+				ContentLength: int64(len(gzBytes)),
+				Header:        http.Header{"ETag": []string{`"gz-raw"`}, "Content-Encoding": []string{"gzip"}},
+				Uncompressed:  false,
+				Body:          io.NopCloser(bytes.NewReader(gzBytes)),
+				Request:       req,
+			}, nil
+		})
+		wrapped, mb, err := NewProviderMeteredBackend(ProviderOptions{
+			Provider:        "custom",
+			Bucket:          "b",
+			Region:          "us-west-2",
+			EndpointURL:     "http://example.invalid",
+			AccessKeyID:     "AKIA",
+			SecretAccessKey: "SECRET",
+			UsePathStyle:    true,
+			HTTPClient:      &http.Client{Transport: rt},
+		})
+		if err != nil {
+			t.Fatalf("NewProviderMeteredBackend: %v", err)
+		}
+		got, err := wrapped.Get(context.Background(), "raw.gz")
+		if err != nil || !bytes.Equal(got, gzBytes) {
+			t.Fatalf("Get: len=%d err=%v", len(got), err)
+		}
+		snap := mb.Snapshot()
+		if snap.HTTPBytesOut != uint64(len(gzBytes)) || snap.HTTPBodyBytesRead != uint64(len(gzBytes)) {
+			t.Fatalf("expected intact gzip bytes counted: out=%d body=%d want=%d",
+				snap.HTTPBytesOut, snap.HTTPBodyBytesRead, len(gzBytes))
+		}
+		if snap.HTTPUnmeteredBodyBytesRead != 0 || snap.HTTPBytesOutIncomplete != 0 || snap.EgressEstimateIncomplete {
+			t.Fatalf("expected complete egress for intact gzip body: unmetered=%d inc=%d flag=%v",
+				snap.HTTPUnmeteredBodyBytesRead, snap.HTTPBytesOutIncomplete, snap.EgressEstimateIncomplete)
+		}
+		wantEgress := (float64(len(gzBytes)) / bytesPerGiB) * S3StandardEgressUSDPerGiB
+		if cost := EstimateCostUSD(snap, 0); math.Abs(cost.EgressUSD-wantEgress) > 1e-18 || cost.EgressUSD <= 0 {
+			t.Fatalf("EgressUSD = %.18f, want %.18f", cost.EgressUSD, wantEgress)
+		}
+	})
+
+	t.Run("delta_incomplete_when_unmetered_body_read_spans_snapshots", func(t *testing.T) {
+		decompressed := bytes.Repeat([]byte("unmetered-span-"), 64)
+		m := NewMeter(Meta{Provider: "custom"})
+		m.wireMetered = true
+		rt := &httpAttemptRoundTripper{
+			base: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				return &http.Response{
+					StatusCode:   http.StatusOK,
+					Header:       http.Header{"Content-Encoding": []string{"gzip"}},
+					Uncompressed: true,
+					Body:         io.NopCloser(bytes.NewReader(decompressed)),
+					Request:      req,
+				}, nil
+			}),
+			meter: m,
+		}
+		req, err := http.NewRequest(http.MethodGet, "http://example.invalid/obj", nil)
+		if err != nil {
+			t.Fatalf("NewRequest: %v", err)
+		}
+		resp, err := rt.RoundTrip(req)
+		if err != nil {
+			t.Fatalf("RoundTrip: %v", err)
+		}
+		// Capture baseline AFTER RoundTrip marked HTTPBytesOutIncomplete=1,
+		// but BEFORE reading the decoded body.
+		baseline := m.Snapshot()
+		if _, err := io.ReadAll(resp.Body); err != nil {
+			t.Fatalf("ReadAll: %v", err)
+		}
+		_ = resp.Body.Close()
+
+		delta := m.Delta(baseline)
+		if delta.HTTPBytesOut != 0 || delta.HTTPBytesOutIncomplete != 0 {
+			t.Fatalf("expected delta out=0 inc=0, got out=%d inc=%d", delta.HTTPBytesOut, delta.HTTPBytesOutIncomplete)
+		}
+		if delta.HTTPUnmeteredBodyBytesRead != uint64(len(decompressed)) || delta.HTTPBodyBytesRead != uint64(len(decompressed)) {
+			t.Fatalf("expected unmetered/body=%d, got unmetered=%d body=%d",
+				len(decompressed), delta.HTTPUnmeteredBodyBytesRead, delta.HTTPBodyBytesRead)
+		}
+		if !delta.EgressEstimateIncomplete {
+			t.Fatal("expected Delta.EgressEstimateIncomplete=true when unmetered body bytes were read in the interval")
+		}
+	})
+
 	t.Run("body_read_error_records_transport_error_once", func(t *testing.T) {
 		bodyErr := errors.New("unexpected reset mid-body")
 		rt := roundTripFunc(func(req *http.Request) (*http.Response, error) {

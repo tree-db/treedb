@@ -145,13 +145,22 @@ type Snapshot struct {
 	HTTPGetHeadBillable   uint64 `json:"http_get_head_billable,omitempty"`
 	HTTPThrottledAttempts uint64 `json:"http_throttled_attempts,omitempty"`
 	HTTPTransportErrors   uint64 `json:"http_transport_errors,omitempty"`
-	HTTPBytesOut          uint64 `json:"http_bytes_out,omitempty"`
-	// HTTPBodyBytesRead counts decoded response body bytes read after transport
-	// processing (including bodies with Content-Encoding != identity).
+	// HTTPBytesOut counts wire response body bytes read directly from the
+	// transport (excluding responses flagged resp.Uncompressed as already
+	// decompressed by the transport). Custom http.RoundTrippers that perform
+	// transparent decompression must set resp.Uncompressed = true.
+	HTTPBytesOut uint64 `json:"http_bytes_out,omitempty"`
+	// HTTPBodyBytesRead counts all response body bytes read after transport
+	// processing (including bodies with resp.Uncompressed == true).
 	HTTPBodyBytesRead uint64 `json:"http_body_bytes_read,omitempty"`
+	// HTTPUnmeteredBodyBytesRead counts body bytes read without a matching
+	// wire-byte measurement (resp.Uncompressed == true), keeping Delta
+	// completeness accurate even when a baseline snapshot is taken after
+	// RoundTrip returned and before the decoded body is read.
+	HTTPUnmeteredBodyBytesRead uint64 `json:"http_unmetered_body_bytes_read,omitempty"`
 	// HTTPBytesOutIncomplete counts responses whose wire egress could not be
-	// measured completely (e.g. non-identity/auto-decompressed Content-Encoding,
-	// body read error, or closed before EOF such as ignored Range responses).
+	// measured completely (e.g. resp.Uncompressed == true, body read error, or
+	// closed before EOF such as ignored Range responses).
 	HTTPBytesOutIncomplete   uint64  `json:"http_bytes_out_incomplete,omitempty"`
 	EgressEstimateIncomplete bool    `json:"egress_estimate_incomplete,omitempty"`
 	EstimatedCostUSD         float64 `json:"estimated_cost_usd"`
@@ -165,19 +174,20 @@ type opCounters struct {
 // Meter tracks per-operation coherent request, byte, error, throttle, and
 // latency metrics for an objstore.Backend.
 type Meter struct {
-	meta                   Meta
-	startedAt              time.Time
-	wireMetered            bool
-	ops                    [opCount]opCounters
-	httpPutListAttempts    atomic.Uint64
-	httpGetHeadAttempts    atomic.Uint64
-	httpPutListBillable    atomic.Uint64
-	httpGetHeadBillable    atomic.Uint64
-	httpThrottledAttempts  atomic.Uint64
-	httpTransportErrors    atomic.Uint64
-	httpBytesOut           atomic.Uint64
-	httpBodyBytesRead      atomic.Uint64
-	httpBytesOutIncomplete atomic.Uint64
+	meta                       Meta
+	startedAt                  time.Time
+	wireMetered                bool
+	ops                        [opCount]opCounters
+	httpPutListAttempts        atomic.Uint64
+	httpGetHeadAttempts        atomic.Uint64
+	httpPutListBillable        atomic.Uint64
+	httpGetHeadBillable        atomic.Uint64
+	httpThrottledAttempts      atomic.Uint64
+	httpTransportErrors        atomic.Uint64
+	httpBytesOut               atomic.Uint64
+	httpBodyBytesRead          atomic.Uint64
+	httpUnmeteredBodyBytesRead atomic.Uint64
+	httpBytesOutIncomplete     atomic.Uint64
 }
 
 // NewMeter constructs a new Meter with the given non-secret metadata.
@@ -285,8 +295,9 @@ func (m *Meter) Snapshot() Snapshot {
 	snap.HTTPTransportErrors = m.httpTransportErrors.Load()
 	snap.HTTPBytesOut = m.httpBytesOut.Load()
 	snap.HTTPBodyBytesRead = m.httpBodyBytesRead.Load()
+	snap.HTTPUnmeteredBodyBytesRead = m.httpUnmeteredBodyBytesRead.Load()
 	snap.HTTPBytesOutIncomplete = m.httpBytesOutIncomplete.Load()
-	snap.EgressEstimateIncomplete = snap.HTTPBytesOutIncomplete > 0
+	snap.EgressEstimateIncomplete = snap.HTTPBytesOutIncomplete > 0 || snap.HTTPUnmeteredBodyBytesRead > 0
 	snap.EstimatedCostUSD = EstimateCostUSD(snap, 0).TotalEstimatedUSD
 	return snap
 }
@@ -346,8 +357,9 @@ func (m *Meter) Delta(prev Snapshot) Snapshot {
 	delta.HTTPTransportErrors = subU64(cur.HTTPTransportErrors, prev.HTTPTransportErrors)
 	delta.HTTPBytesOut = subU64(cur.HTTPBytesOut, prev.HTTPBytesOut)
 	delta.HTTPBodyBytesRead = subU64(cur.HTTPBodyBytesRead, prev.HTTPBodyBytesRead)
+	delta.HTTPUnmeteredBodyBytesRead = subU64(cur.HTTPUnmeteredBodyBytesRead, prev.HTTPUnmeteredBodyBytesRead)
 	delta.HTTPBytesOutIncomplete = subU64(cur.HTTPBytesOutIncomplete, prev.HTTPBytesOutIncomplete)
-	delta.EgressEstimateIncomplete = delta.HTTPBytesOutIncomplete > 0
+	delta.EgressEstimateIncomplete = delta.HTTPBytesOutIncomplete > 0 || delta.HTTPUnmeteredBodyBytesRead > 0
 	delta.EstimatedCostUSD = EstimateCostUSD(delta, 0).TotalEstimatedUSD
 	return delta
 }
@@ -1026,16 +1038,17 @@ func (c capConditionalStreamingPut) PutReaderIfAbsent(ctx context.Context, key s
 }
 
 type countingReadCloser struct {
-	rc          io.ReadCloser
-	encoded     bool
-	zeroLen     bool
-	wireOut     *atomic.Uint64
-	bodyOut     *atomic.Uint64
-	errOut      *atomic.Uint64
-	incomplete  *atomic.Uint64
-	errRecorded atomic.Bool
-	incRecorded atomic.Bool
-	eofSeen     atomic.Bool
+	rc           io.ReadCloser
+	encoded      bool
+	zeroLen      bool
+	wireOut      *atomic.Uint64
+	bodyOut      *atomic.Uint64
+	unmeteredOut *atomic.Uint64
+	errOut       *atomic.Uint64
+	incomplete   *atomic.Uint64
+	errRecorded  atomic.Bool
+	incRecorded  atomic.Bool
+	eofSeen      atomic.Bool
 }
 
 func (c *countingReadCloser) markIncomplete() {
@@ -1050,7 +1063,11 @@ func (c *countingReadCloser) Read(p []byte) (int, error) {
 		if c.bodyOut != nil {
 			c.bodyOut.Add(uint64(n))
 		}
-		if !c.encoded && c.wireOut != nil {
+		if c.encoded {
+			if c.unmeteredOut != nil {
+				c.unmeteredOut.Add(uint64(n))
+			}
+		} else if c.wireOut != nil {
 			c.wireOut.Add(uint64(n))
 		}
 	}
@@ -1076,10 +1093,14 @@ func (c *countingReadCloser) Close() error {
 // class, separately tracks AWS S3 billable responses (HTTP status < 500),
 // throttled responses, transport/body read errors, and response bytes. It sets
 // Accept-Encoding: identity (on a cloned request) when absent so Go's transport
-// does not silently gzip-decompress PUT/DELETE response bodies, and marks
-// egress incomplete (without draining) for non-identity/decompressed bodies or
-// bodies closed before EOF. Retries performed internally inside the underlying
-// http.RoundTripper are outside this wrapper's visibility.
+// does not silently gzip-decompress PUT/DELETE response bodies, excludes
+// resp.Uncompressed decoded bytes from HTTPBytesOut (tracking them in
+// HTTPUnmeteredBodyBytesRead and marking egress incomplete without draining),
+// and still counts intact compressed bodies when the transport leaves them
+// compressed on the wire. Custom http.RoundTrippers performing transparent
+// decompression must set resp.Uncompressed = true. Retries performed internally
+// inside the underlying http.RoundTripper are outside this wrapper's
+// visibility.
 type httpAttemptRoundTripper struct {
 	base  http.RoundTripper
 	meter *Meter
@@ -1116,17 +1137,17 @@ func (rt *httpAttemptRoundTripper) RoundTrip(req *http.Request) (*http.Response,
 		rt.meter.httpTransportErrors.Add(1)
 		return nil, err
 	}
-	enc := strings.TrimSpace(resp.Header.Get("Content-Encoding"))
-	isEncoded := resp.Uncompressed || (enc != "" && !strings.EqualFold(enc, "identity"))
+	isEncoded := resp.Uncompressed
 	if resp.Body != nil && resp.Body != http.NoBody && req.Method != http.MethodHead && resp.StatusCode != http.StatusNoContent {
 		crc := &countingReadCloser{
-			rc:         resp.Body,
-			encoded:    isEncoded,
-			zeroLen:    resp.ContentLength == 0 && !isEncoded,
-			wireOut:    &rt.meter.httpBytesOut,
-			bodyOut:    &rt.meter.httpBodyBytesRead,
-			errOut:     &rt.meter.httpTransportErrors,
-			incomplete: &rt.meter.httpBytesOutIncomplete,
+			rc:           resp.Body,
+			encoded:      isEncoded,
+			zeroLen:      resp.ContentLength == 0 && !isEncoded,
+			wireOut:      &rt.meter.httpBytesOut,
+			bodyOut:      &rt.meter.httpBodyBytesRead,
+			unmeteredOut: &rt.meter.httpUnmeteredBodyBytesRead,
+			errOut:       &rt.meter.httpTransportErrors,
+			incomplete:   &rt.meter.httpBytesOutIncomplete,
 		}
 		if isEncoded {
 			crc.markIncomplete()

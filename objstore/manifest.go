@@ -106,6 +106,17 @@ func publishConcurrency(opts PublishOptions, authBackend Backend) int {
 	return c
 }
 
+func readAllWithSizeHint(r io.Reader, sizeHint int64) ([]byte, error) {
+	if sizeHint <= 0 || sizeHint >= int64(math.MaxInt)-1 {
+		return io.ReadAll(r)
+	}
+	buf := bytes.NewBuffer(make([]byte, 0, int(sizeHint)+1))
+	if _, err := buf.ReadFrom(r); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
+}
+
 func readFileWithCtx(ctx context.Context, absPath string) ([]byte, error) {
 	if ctx != nil {
 		if err := ctx.Err(); err != nil {
@@ -117,7 +128,11 @@ func readFileWithCtx(ctx context.Context, absPath string) ([]byte, error) {
 		return nil, err
 	}
 	defer func() { _ = f.Close() }()
-	return io.ReadAll(newCtxReader(ctx, f))
+	var sizeHint int64
+	if info, statErr := f.Stat(); statErr == nil {
+		sizeHint = info.Size()
+	}
+	return readAllWithSizeHint(newCtxReader(ctx, f), sizeHint)
 }
 
 func sleepConditionalConflictBackoff(ctx context.Context, attempt int) error {
@@ -556,9 +571,17 @@ func verifyExistingRemoteObjectSHA256(ctx context.Context, b Backend, fullKey st
 // checks pre/post stat consistency against initialInfo, retrying once on
 // concurrent modification.
 func hashLocalFileOnly(ctx context.Context, absPath string, initialInfo fs.FileInfo) (size int64, sha string, info fs.FileInfo, stableRef bool, err error) {
+	opened, size, sha, info, stableRef, err := hashLocalFileOnlyKeepOpen(ctx, absPath, initialInfo)
+	if opened != nil {
+		_ = opened.Close()
+	}
+	return size, sha, info, stableRef, err
+}
+
+func hashLocalFileOnlyKeepOpen(ctx context.Context, absPath string, initialInfo fs.FileInfo) (srcFile *os.File, size int64, sha string, info fs.FileInfo, stableRef bool, err error) {
 	if ctx != nil {
 		if err := ctx.Err(); err != nil {
-			return 0, "", nil, false, err
+			return nil, 0, "", nil, false, err
 		}
 	}
 	info = initialInfo
@@ -566,20 +589,20 @@ func hashLocalFileOnly(ctx context.Context, absPath string, initialInfo fs.FileI
 		if readAttempt > 0 {
 			info, err = os.Stat(absPath)
 			if err != nil {
-				return 0, "", nil, false, err
+				return nil, 0, "", nil, false, err
 			}
 		}
 		opened, openErr := os.Open(absPath)
 		if openErr != nil {
-			return 0, "", nil, false, openErr
+			return nil, 0, "", nil, false, openErr
 		}
 		openInfo, openStatErr := opened.Stat()
 		h := sha256.New()
 		n, copyErr := io.Copy(h, newCtxReader(ctx, opened))
 		fdPostInfo, fdStatErr := opened.Stat()
-		_ = opened.Close()
 		if copyErr != nil {
-			return 0, "", nil, false, copyErr
+			_ = opened.Close()
+			return nil, 0, "", nil, false, copyErr
 		}
 		postInfo, statPostErr := os.Stat(absPath)
 		isStable := openStatErr == nil &&
@@ -595,10 +618,11 @@ func hashLocalFileOnly(ctx context.Context, absPath string, initialInfo fs.FileI
 			os.SameFile(info, postInfo) &&
 			os.SameFile(info, fdPostInfo)
 		if isStable || readAttempt == 1 {
-			return n, hex.EncodeToString(h.Sum(nil)), info, isStable, nil
+			return opened, n, hex.EncodeToString(h.Sum(nil)), info, isStable, nil
 		}
+		_ = opened.Close()
 	}
-	return 0, "", nil, false, errors.New("objstore: unreachable streaming hash retry")
+	return nil, 0, "", nil, false, errors.New("objstore: unreachable streaming hash retry")
 }
 
 func copyAndHashToTemp(ctx context.Context, r io.Reader, tempDir string) (tmp *os.File, cleanup func(), size int64, sha string, err error) {
@@ -644,15 +668,27 @@ func spoolImmutableCopy(ctx context.Context, absPath string, expectedSize int64,
 			return nil, nil, nil, false, err
 		}
 	}
-	info = initialInfo
 	opened, openErr := os.Open(absPath)
 	if openErr != nil {
 		return nil, nil, nil, false, openErr
 	}
+	defer func() { _ = opened.Close() }()
+	return spoolImmutableCopyFromFile(ctx, opened, absPath, expectedSize, expectedSHA, initialInfo, tempDir)
+}
+
+func spoolImmutableCopyFromFile(ctx context.Context, opened *os.File, absPath string, expectedSize int64, expectedSHA string, initialInfo fs.FileInfo, tempDir string) (f *os.File, cleanup func(), info fs.FileInfo, stableRef bool, err error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, nil, nil, false, err
+		}
+	}
+	info = initialInfo
+	if _, seekErr := opened.Seek(0, io.SeekStart); seekErr != nil {
+		return nil, nil, nil, false, seekErr
+	}
 	openInfo, openStatErr := opened.Stat()
 	tmp, clean, n, gotSHA, copyErr := copyAndHashToTemp(ctx, io.LimitReader(opened, expectedSize), tempDir)
 	fdPostInfo, fdStatErr := opened.Stat()
-	_ = opened.Close()
 	if copyErr != nil {
 		return nil, nil, nil, false, copyErr
 	}
@@ -1536,10 +1572,15 @@ func StageIncrementalSnapshot(ctx context.Context, d *treedb.DB, localDir string
 		}
 
 		if useStream {
-			size, sha, stableInfo, stableRef, hashErr := hashLocalFileOnly(workCtx, wf.absPath, info)
+			srcFile, size, sha, stableInfo, stableRef, hashErr := hashLocalFileOnlyKeepOpen(workCtx, wf.absPath, info)
 			if hashErr != nil {
 				return RemoteObjectRef{}, fmt.Errorf("objstore: read remote object %q: %w", wf.relSlash, hashErr)
 			}
+			defer func() {
+				if srcFile != nil {
+					_ = srcFile.Close()
+				}
+			}()
 			if err := checkExpected(wf.relSlash, size, sha); err != nil {
 				return RemoteObjectRef{}, err
 			}
@@ -1605,7 +1646,9 @@ func StageIncrementalSnapshot(ctx context.Context, d *treedb.DB, localDir string
 				}
 			}
 			if needUpload {
-				f, cleanup, spoolInfo, spoolStable, spoolErr := spoolImmutableCopy(workCtx, wf.absPath, size, sha, stableInfo, opts.TempDir)
+				f, cleanup, spoolInfo, spoolStable, spoolErr := spoolImmutableCopyFromFile(workCtx, srcFile, wf.absPath, size, sha, stableInfo, opts.TempDir)
+				_ = srcFile.Close()
+				srcFile = nil
 				if spoolErr != nil {
 					return RemoteObjectRef{}, fmt.Errorf("objstore: spool remote object %q: %w", wf.relSlash, spoolErr)
 				}
@@ -1648,7 +1691,7 @@ func StageIncrementalSnapshot(ctx context.Context, d *treedb.DB, localDir string
 						if _, seekErr := f.Seek(0, io.SeekStart); seekErr != nil {
 							return RemoteObjectRef{}, fmt.Errorf("objstore: rewind staged object %q: %w", fullKey, seekErr)
 						}
-						raw, readErr := io.ReadAll(newCtxReader(workCtx, f))
+						raw, readErr := readAllWithSizeHint(newCtxReader(workCtx, f), size)
 						if readErr != nil {
 							return RemoteObjectRef{}, fmt.Errorf("objstore: read staged object %q: %w", fullKey, readErr)
 						}

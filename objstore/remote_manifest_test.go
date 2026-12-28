@@ -1688,3 +1688,48 @@ func TestFSBackend_GetRangeVerified_NoIdentityAndSpoolFailRehashes(t *testing.T)
 		t.Fatalf("match unexpected response: len=%d total=%d etag=%q", len(resp.Data), resp.TotalSize, resp.ETag)
 	}
 }
+
+func TestStageIncrementalSnapshot_ReplacedPathnameAfterHashUsesOriginalFD(t *testing.T) {
+	// PRRT_kwDOWSOVKs7JyN4f: when the pathname is replaced (unlinked/renamed to
+	// a new inode) between hashing and spool preparation, StageIncrementalSnapshot
+	// rewinds the already-open file descriptor from the hash pass and stages
+	// the exact original bytes cleanly (marked unstable because the pathname
+	// changed).
+	orig := bytes.Repeat([]byte("O"), 4096)
+	replacement := bytes.Repeat([]byte("N"), 4096)
+	localDir := makeStageTestDir(t, map[string][]byte{"value-l255-000001.log": orig})
+	segPath := filepath.Join(localDir, "leaf_vlog", "value-l255-000001.log")
+	newPath := filepath.Join(localDir, "leaf_vlog", "replacement.tmp")
+
+	b := &mutateOnStatStreamBackend{
+		MemoryBackend: NewMemoryBackend(),
+		mutateFn: func() {
+			if err := os.WriteFile(newPath, replacement, 0o644); err != nil {
+				return
+			}
+			_ = os.Rename(newPath, segPath)
+		},
+	}
+
+	manifest, err := StageIncrementalSnapshot(context.Background(), nil, localDir, b, "pfx", nil, PublishOptions{
+		SnapshotID:  "snap-replaced-pathname",
+		Concurrency: 1,
+	})
+	if err != nil {
+		t.Fatalf("StageIncrementalSnapshot: %v", err)
+	}
+	if len(manifest.RemoteSegments) != 1 {
+		t.Fatalf("RemoteSegments len=%d, want 1", len(manifest.RemoteSegments))
+	}
+	ref := manifest.RemoteSegments[0]
+	if ref.Bytes != int64(len(orig)) || ref.SHA256 != sha256HexBytes(orig) {
+		t.Fatalf("ref mismatch: %+v", ref)
+	}
+	if ref.ModTimeUnixNano != 0 || ref.localInfo != nil {
+		t.Fatalf("replaced pathname ref must be marked unstable: modTime=%d localInfo=%v", ref.ModTimeUnixNano, ref.localInfo)
+	}
+	uploaded, err := b.Get(context.Background(), joinPrefixKey("pfx", ref.ObjectKey))
+	if err != nil || !bytes.Equal(uploaded, orig) {
+		t.Fatalf("uploaded = (len=%d, err=%v), want exact orig bytes", len(uploaded), err)
+	}
+}

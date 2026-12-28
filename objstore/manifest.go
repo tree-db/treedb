@@ -191,6 +191,8 @@ func verifyExistingObjectSHA256(ctx context.Context, b Backend, fullKey string, 
 		}
 		return meta.ETag, nil
 	}
+	vr, hasVR := b.(VerifiedRangeBackend)
+	useVerified := hasVR && meta.ETag != ""
 	h := sha256.New()
 	for off := int64(0); off < expectedSize; {
 		if ctx != nil {
@@ -202,15 +204,45 @@ func verifyExistingObjectSHA256(ctx context.Context, b Backend, fullKey string, 
 		if rem := expectedSize - off; rem < chunkLen {
 			chunkLen = rem
 		}
-		chunk, err := b.GetRange(ctx, fullKey, off, chunkLen)
-		if err != nil {
-			return "", err
+		var (
+			chunk []byte
+			err   error
+		)
+		if useVerified {
+			resp, vrErr := vr.GetRangeVerified(ctx, fullKey, off, chunkLen, meta.Size, meta.ETag)
+			if vrErr != nil {
+				if errors.Is(vrErr, ErrRemoteSnapshotStale) {
+					return "", fmt.Errorf("objstore: immutable object %q changed during verification: %w", fullKey, ErrPreconditionFailed)
+				}
+				return "", vrErr
+			}
+			if resp.TotalSize != expectedSize || (resp.ETag != "" && !etagsMatch(resp.ETag, meta.ETag)) {
+				return "", fmt.Errorf("objstore: immutable object %q changed during verification (size %d != %d): %w", fullKey, resp.TotalSize, expectedSize, ErrPreconditionFailed)
+			}
+			chunk = resp.Data
+		} else {
+			chunk, err = b.GetRange(ctx, fullKey, off, chunkLen)
+			if err != nil {
+				return "", err
+			}
 		}
 		if int64(len(chunk)) != chunkLen {
 			return "", fmt.Errorf("objstore: immutable object %q short range read at offset %d (got %d, want %d): %w", fullKey, off, len(chunk), chunkLen, ErrPreconditionFailed)
 		}
 		_, _ = h.Write(chunk)
 		off += chunkLen
+	}
+	if !useVerified {
+		postMeta, err := b.Stat(ctx, fullKey)
+		if err != nil {
+			return "", err
+		}
+		if postMeta.Size != expectedSize || (meta.ETag != "" && !etagsMatch(postMeta.ETag, meta.ETag)) {
+			return "", fmt.Errorf("objstore: immutable object %q changed during verification (size %d != %d): %w", fullKey, postMeta.Size, expectedSize, ErrPreconditionFailed)
+		}
+		if meta.ETag == "" {
+			meta.ETag = postMeta.ETag
+		}
 	}
 	if !strings.EqualFold(hex.EncodeToString(h.Sum(nil)), expectedSHA) {
 		return "", fmt.Errorf("objstore: immutable object %q already exists with different content: %w", fullKey, ErrPreconditionFailed)

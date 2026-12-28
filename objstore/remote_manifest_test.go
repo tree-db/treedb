@@ -225,6 +225,18 @@ func (b *spyVerifyBackend) GetRange(ctx context.Context, key string, offset, len
 	return b.MemoryBackend.GetRange(ctx, key, offset, length)
 }
 
+func (b *spyVerifyBackend) GetRangeVerified(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (RangeResponse, error) {
+	if strings.Contains(key, "value-l255-000001.log") {
+		b.mu.Lock()
+		b.getRangeCalls++
+		if length > b.maxRangeLen {
+			b.maxRangeLen = length
+		}
+		b.mu.Unlock()
+	}
+	return b.MemoryBackend.GetRangeVerified(ctx, key, offset, length, expectedSize, expectedETag)
+}
+
 func (b *spyVerifyBackend) PutIfAbsent(ctx context.Context, key string, data []byte, contentType string) (string, error) {
 	if strings.Contains(key, "value-l255-000001.log") {
 		b.mu.Lock()
@@ -295,6 +307,87 @@ func TestStageIncrementalSnapshot_BoundedVerifyExistingObjects(t *testing.T) {
 	}
 	if b412.getCalls != 0 || b412.getRangeCalls != 3 || b412.maxRangeLen > verifyObjectChunkBytes {
 		t.Fatalf("412 verify calls: get=%d getRange=%d maxRangeLen=%d", b412.getCalls, b412.getRangeCalls, b412.maxRangeLen)
+	}
+}
+
+type growDuringVerifyVRBackend struct {
+	*MemoryBackend
+	once   sync.Once
+	growTo []byte
+	key    string
+}
+
+func (b *growDuringVerifyVRBackend) GetRangeVerified(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (RangeResponse, error) {
+	if key == b.key {
+		b.once.Do(func() {
+			_ = b.MemoryBackend.Put(ctx, key, b.growTo, "application/octet-stream")
+		})
+	}
+	return b.MemoryBackend.GetRangeVerified(ctx, key, offset, length, expectedSize, expectedETag)
+}
+
+type growDuringVerifyPlainBackend struct {
+	inner     *MemoryBackend
+	once      sync.Once
+	growTo    []byte
+	targetKey string
+}
+
+func (b *growDuringVerifyPlainBackend) Put(ctx context.Context, key string, data []byte, contentType string) error {
+	return b.inner.Put(ctx, key, data, contentType)
+}
+
+func (b *growDuringVerifyPlainBackend) Get(ctx context.Context, key string) ([]byte, error) {
+	return b.inner.Get(ctx, key)
+}
+
+func (b *growDuringVerifyPlainBackend) GetRange(ctx context.Context, key string, offset, length int64) ([]byte, error) {
+	if key == b.targetKey {
+		b.once.Do(func() {
+			_ = b.inner.Put(ctx, key, b.growTo, "application/octet-stream")
+		})
+	}
+	return b.inner.GetRange(ctx, key, offset, length)
+}
+
+func (b *growDuringVerifyPlainBackend) Stat(ctx context.Context, key string) (ObjectMeta, error) {
+	return b.inner.Stat(ctx, key)
+}
+
+func TestVerifyExistingObjectSHA256_RejectsMidVerifyGrowth(t *testing.T) {
+	// P2 (#1861): if a >1 MiB object grows (expected prefix + extra bytes)
+	// between Stat and chunked range reads, verification MUST reject it for
+	// both VerifiedRangeBackend and plain Backend (via post-read Stat).
+	const segSize = (2 << 20) + 512
+	orig := bytes.Repeat([]byte("V"), segSize)
+	grown := append(append([]byte(nil), orig...), []byte("EXTRA")...)
+	sha := sha256HexBytes(orig)
+	fullKey := joinPrefixKey("pfx", "objects/"+sha[:2]+"/"+sha+"/value-l255-000001.log")
+
+	// (a) VerifiedRangeBackend path: GetRangeVerified detects growth immediately.
+	vr := &growDuringVerifyVRBackend{
+		MemoryBackend: NewMemoryBackend(),
+		growTo:        grown,
+		key:           fullKey,
+	}
+	if err := vr.Put(context.Background(), fullKey, orig, "application/octet-stream"); err != nil {
+		t.Fatalf("seed vr: %v", err)
+	}
+	if _, err := verifyExistingObjectSHA256(context.Background(), vr, fullKey, segSize, sha, ObjectMeta{}, false); !errors.Is(err, ErrPreconditionFailed) {
+		t.Fatalf("VerifiedRangeBackend mid-verify growth err=%v, want ErrPreconditionFailed", err)
+	}
+
+	// (b) Plain Backend path (no VerifiedRangeBackend): post-read Stat detects growth.
+	plain := &growDuringVerifyPlainBackend{
+		inner:     NewMemoryBackend(),
+		growTo:    grown,
+		targetKey: fullKey,
+	}
+	if err := plain.Put(context.Background(), fullKey, orig, "application/octet-stream"); err != nil {
+		t.Fatalf("seed plain: %v", err)
+	}
+	if _, err := verifyExistingObjectSHA256(context.Background(), plain, fullKey, segSize, sha, ObjectMeta{}, false); !errors.Is(err, ErrPreconditionFailed) {
+		t.Fatalf("plain Backend mid-verify growth err=%v, want ErrPreconditionFailed", err)
 	}
 }
 

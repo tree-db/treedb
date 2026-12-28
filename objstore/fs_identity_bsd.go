@@ -1,4 +1,4 @@
-//go:build darwin || freebsd || netbsd || openbsd || dragonfly
+//go:build darwin || freebsd || netbsd || dragonfly
 
 package objstore
 
@@ -32,4 +32,8 @@ func fsFileIdentityOf(info os.FileInfo) (fsFileIdentity, bool) {
 		ctimeSec: int64(st.Ctimespec.Sec),
 		ctimeNS:  int64(st.Ctimespec.Nsec),
 	}, true
+}
+
+func fsFileIdentityOfFile(_ *os.File, info os.FileInfo) (fsFileIdentity, bool) {
+	return fsFileIdentityOf(info)
 }

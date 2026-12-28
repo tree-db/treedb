@@ -3888,3 +3888,113 @@ func TestStageIncrementalSnapshot_KeyRewriteFSWrapperDoesNotPromoteSinglePass(t 
 		t.Fatalf("RemoteSegments=%+v, want ETag %q", m.RemoteSegments, wantETag)
 	}
 }
+
+func TestFSBackend_OpenGetWithETag_ImmutableAfterSourceMutation(t *testing.T) {
+	// PRRT_kwDOWSOVKs7JtL1W: OpenGetWithETag returns an immutable spool file
+	// so mutating the source file after OpenGetWithETag cannot disagree with
+	// the returned ETag.
+	tmpDir := t.TempDir()
+	t.Setenv("TMPDIR", tmpDir)
+	fsb, err := objstore.NewFSBackend(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewFSBackend: %v", err)
+	}
+	ctx := context.Background()
+	orig := []byte("original-immutable-bytes")
+	mutated := []byte("mutated--different-bytes")
+	wantETag, err := fsb.PutIfAbsent(ctx, "seg.log", orig, "application/octet-stream")
+	if err != nil {
+		t.Fatalf("PutIfAbsent: %v", err)
+	}
+	rc, gotETag, err := fsb.OpenGetWithETag(ctx, "seg.log")
+	if err != nil {
+		t.Fatalf("OpenGetWithETag: %v", err)
+	}
+	if gotETag != wantETag {
+		_ = rc.Close()
+		t.Fatalf("gotETag=%q, want %q", gotETag, wantETag)
+	}
+	if err := fsb.Put(ctx, "seg.log", mutated, "application/octet-stream"); err != nil {
+		_ = rc.Close()
+		t.Fatalf("overwrite source: %v", err)
+	}
+	got, err := io.ReadAll(rc)
+	if err != nil {
+		_ = rc.Close()
+		t.Fatalf("ReadAll: %v", err)
+	}
+	if err := rc.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if !bytes.Equal(got, orig) {
+		t.Fatalf("got=%q, want original %q matching ETag %q", got, orig, gotETag)
+	}
+	entries, err := os.ReadDir(tmpDir)
+	if err != nil {
+		t.Fatalf("ReadDir: %v", err)
+	}
+	if len(entries) != 0 {
+		t.Fatalf("leaked spool temp files: %v", entries)
+	}
+}
+
+func TestHTTPBackend_OpenGetAndVerify_RejectNonIdentityEncoding(t *testing.T) {
+	// PRRT_kwDOWSOVKs7JtL1c: origin ignoring Accept-Encoding: identity and
+	// serving Content-Encoding: gzip must be rejected with ErrRemoteSnapshotStale.
+	segData := []byte("identity-only-segment-bytes")
+	segSHA := testSHA256(segData)
+	idxData := []byte("idx-non-identity")
+	segKey := "pfx/objects/" + segSHA[:2] + "/" + segSHA + "/value-l255-000001.log"
+
+	localDir := t.TempDir()
+	vlogDir := filepath.Join(localDir, "value_vlog")
+	if err := os.MkdirAll(vlogDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(localDir, "index.db"), idxData, 0o644); err != nil {
+		t.Fatalf("WriteFile index.db: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(vlogDir, "value-l255-000001.log"), segData, 0o644); err != nil {
+		t.Fatalf("WriteFile seg: %v", err)
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodHead:
+			w.Header().Set("Content-Length", fmt.Sprintf("%d", len(segData)))
+			w.Header().Set("ETag", `"`+segSHA+`"`)
+			w.WriteHeader(http.StatusOK)
+		case http.MethodGet:
+			w.Header().Set("Content-Encoding", "gzip")
+			w.Header().Set("ETag", `"`+segSHA+`"`)
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("not-identity-bytes"))
+		default:
+			w.WriteHeader(http.StatusMethodNotAllowed)
+		}
+	}))
+	defer srv.Close()
+
+	hb := objstore.NewHTTPBackend(srv.URL, srv.Client(), nil)
+	ctx := context.Background()
+	if rc, _, err := hb.OpenGetWithETag(ctx, segKey); !errors.Is(err, objstore.ErrRemoteSnapshotStale) || rc != nil {
+		if rc != nil {
+			_ = rc.Close()
+		}
+		t.Fatalf("OpenGetWithETag(gzip) = (%v, %v), want (nil, ErrRemoteSnapshotStale)", rc, err)
+	}
+	inv := &objstore.SnapshotInventory{
+		SchemaVersion: objstore.SnapshotManifestSchemaVersion,
+		Files: []objstore.SnapshotFile{
+			{Path: "index.db", Bytes: int64(len(idxData)), SHA256: testSHA256(idxData)},
+			{Path: "value_vlog/value-l255-000001.log", Bytes: int64(len(segData)), SHA256: segSHA},
+		},
+	}
+	if _, err := objstore.StageIncrementalSnapshot(ctx, nil, localDir, hb, "pfx", nil, objstore.PublishOptions{
+		SnapshotID:  "snap-gzip-reject",
+		Inventory:   inv,
+		Concurrency: 1,
+	}); !errors.Is(err, objstore.ErrRemoteSnapshotStale) {
+		t.Fatalf("StageIncrementalSnapshot(gzip GET) err=%v, want ErrRemoteSnapshotStale", err)
+	}
+}

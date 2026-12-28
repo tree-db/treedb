@@ -1,4 +1,4 @@
-//go:build linux || android
+//go:build linux || android || openbsd
 
 package objstore
 
@@ -32,4 +32,8 @@ func fsFileIdentityOf(info os.FileInfo) (fsFileIdentity, bool) {
 		ctimeSec: int64(st.Ctim.Sec),
 		ctimeNS:  int64(st.Ctim.Nsec),
 	}, true
+}
+
+func fsFileIdentityOfFile(_ *os.File, info os.FileInfo) (fsFileIdentity, bool) {
+	return fsFileIdentityOf(info)
 }

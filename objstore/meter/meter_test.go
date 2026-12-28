@@ -3153,6 +3153,43 @@ func TestMeteredKeyRewriteFSWrapper_DoesNotPromoteSinglePass(t *testing.T) {
 	}
 }
 
+func TestMeteredFS_OpenGetWithETag_ImmutableAfterSourceMutation(t *testing.T) {
+	tmpDir := t.TempDir()
+	t.Setenv("TMPDIR", tmpDir)
+	fsb, err := objstore.NewFSBackend(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewFSBackend: %v", err)
+	}
+	ctx := context.Background()
+	orig := []byte("metered-orig-immutable-bytes")
+	mutated := []byte("metered-mutated-other--bytes")
+	wantETag, err := fsb.PutIfAbsent(ctx, "seg.log", orig, "application/octet-stream")
+	if err != nil {
+		t.Fatalf("PutIfAbsent: %v", err)
+	}
+	wrapped, _ := WrapBackend(fsb, Meta{Provider: "fs"})
+	rc, gotETag, err := wrapped.(objstore.RoutedStreamGetWithETagBackend).OpenGetWithETagRouted(ctx, "seg.log")
+	if err != nil {
+		t.Fatalf("OpenGetWithETagRouted: %v", err)
+	}
+	if gotETag != wantETag {
+		_ = rc.Close()
+		t.Fatalf("gotETag=%q, want %q", gotETag, wantETag)
+	}
+	if err := fsb.Put(ctx, "seg.log", mutated, "application/octet-stream"); err != nil {
+		_ = rc.Close()
+		t.Fatalf("overwrite source: %v", err)
+	}
+	got, err := io.ReadAll(rc)
+	_ = rc.Close()
+	if err != nil {
+		t.Fatalf("ReadAll: %v", err)
+	}
+	if !bytes.Equal(got, orig) {
+		t.Fatalf("got=%q, want original %q", got, orig)
+	}
+}
+
 type condNoStreamRoutedStub struct {
 	inner *objstore.MemoryBackend
 }

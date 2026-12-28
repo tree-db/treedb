@@ -679,6 +679,94 @@ func TestStageSnapshot_RejectsRemoteBackedSource(t *testing.T) {
 	}
 }
 
+func TestStageSnapshot_PrivateClosedRejectsCorruptIndex(t *testing.T) {
+	ctx := context.Background()
+	dir := filepath.Join(t.TempDir(), "corrupt-portable")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "index.db"), []byte("not-a-valid-index"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	stagingRoot := filepath.Join(t.TempDir(), "stage-root")
+	if err := os.MkdirAll(stagingRoot, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if staged, cleanup, err := StageSnapshotDir(ctx, dir, StageDirOptions{
+		StagingRoot:   stagingRoot,
+		PrivateClosed: true,
+	}); err == nil {
+		cleanup()
+		t.Fatalf("expected lockless PrivateClosed store with corrupt index.db to fail verification, got dir=%q", staged)
+	} else if !strings.Contains(err.Error(), "verify private closed snapshot") {
+		t.Fatalf("expected private closed verification error, got %v", err)
+	}
+	entries, err := os.ReadDir(stagingRoot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, entry := range entries {
+		if strings.HasPrefix(entry.Name(), snapshotStageDirPrefix) {
+			t.Fatalf("stagingRoot leaked %q after corrupt PrivateClosed verification failure", entry.Name())
+		}
+	}
+}
+
+func TestStageSnapshot_RelativeTMPDIRReturnsAbsoluteAndCleansUpAfterChdir(t *testing.T) {
+	ctx := context.Background()
+	base := t.TempDir()
+	dbDir := filepath.Join(base, "db")
+	d := openStagingTestDB(t, dbDir)
+	defer func() { _ = d.Close() }()
+
+	tmpAbs := filepath.Join(base, "rel-tmp")
+	if err := os.MkdirAll(tmpAbs, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	otherWD := filepath.Join(base, "other-wd")
+	if err := os.MkdirAll(otherWD, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	origWD, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chdir(base); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chdir(origWD) })
+
+	relTmp := "." + string(filepath.Separator) + "rel-tmp"
+	t.Setenv("TMPDIR", relTmp)
+	t.Setenv("TMP", relTmp)
+	t.Setenv("TEMP", relTmp)
+
+	staged, cleanup, err := StageSnapshotDir(ctx, dbDir, StageDirOptions{
+		Checkpoint: func(context.Context) error { return d.Checkpoint() },
+	})
+	if err != nil {
+		t.Fatalf("StageSnapshotDir(relative TMPDIR=%q): %v", relTmp, err)
+	}
+	if !filepath.IsAbs(staged) {
+		cleanup()
+		t.Fatalf("expected absolute staged path for relative TMPDIR, got %q", staged)
+	}
+	parentInfo, pErr := os.Stat(filepath.Dir(staged))
+	tmpInfo, tErr := os.Stat(tmpAbs)
+	if pErr != nil || tErr != nil || !os.SameFile(parentInfo, tmpInfo) {
+		cleanup()
+		t.Fatalf("staged dir %q not created inside resolved TMPDIR %q (pErr=%v tErr=%v)", staged, tmpAbs, pErr, tErr)
+	}
+	if err := os.Chdir(otherWD); err != nil {
+		cleanup()
+		t.Fatal(err)
+	}
+	cleanup()
+	if _, err := os.Stat(staged); !os.IsNotExist(err) {
+		t.Fatalf("expected staged dir %q removed after chdir, stat err=%v", staged, err)
+	}
+}
+
 func TestStageSnapshot_CleanupPreservesReplacedDecoyDir(t *testing.T) {
 	ctx := context.Background()
 	dbDir := filepath.Join(t.TempDir(), "db")

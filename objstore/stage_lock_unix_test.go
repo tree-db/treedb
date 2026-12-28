@@ -543,8 +543,9 @@ func TestSweepStaleSnapshotStageDirs_EmptyShellAndRemoveFailureRetry(t *testing.
 		t.Fatal(err)
 	}
 
-	// (c) Strictly empty leftover shell with matching dev:ino and missing nonce
-	// (simulating SIGKILL between nonce unlink and rmdir) is removed atomically via os.Remove.
+	// (c) Even a strictly empty directory with matching dev:ino and missing
+	// nonce MUST be preserved because SweepStaleSnapshotStageDirs requires
+	// matching nonce proof before removing any directory.
 	emptyShell := filepath.Join(stagingRoot, "treedb-snap-empty-shell")
 	if err := os.MkdirAll(emptyShell, 0o700); err != nil {
 		t.Fatal(err)
@@ -562,14 +563,14 @@ func TestSweepStaleSnapshotStageDirs_EmptyShellAndRemoveFailureRetry(t *testing.
 	}
 
 	removed, err = SweepStaleSnapshotStageDirs(stagingRoot)
-	if err != nil || removed != 1 {
-		t.Fatalf("expected sweep to remove only empty shell (1, nil), got (%d, %v)", removed, err)
+	if err != nil || removed != 0 {
+		t.Fatalf("expected sweep to preserve nonce-less empty and non-empty dirs (0, nil), got (%d, %v)", removed, err)
 	}
-	if _, statErr := os.Stat(emptyShell); !os.IsNotExist(statErr) {
-		t.Fatalf("expected empty shell removed, stat err=%v", statErr)
+	if _, statErr := os.Stat(emptyShell); statErr != nil {
+		t.Fatalf("expected nonce-less empty shell preserved, stat err=%v", statErr)
 	}
-	if _, statErr := os.Stat(stageOwnerLockPath(emptyShell)); !os.IsNotExist(statErr) {
-		t.Fatalf("expected empty shell lock removed, stat err=%v", statErr)
+	if _, statErr := os.Stat(stageOwnerLockPath(emptyShell)); statErr != nil {
+		t.Fatalf("expected nonce-less empty shell lock preserved, stat err=%v", statErr)
 	}
 	if got, readErr := os.ReadFile(keepFile); readErr != nil || string(got) != "keep" {
 		t.Fatalf("expected non-empty dir preserved, got=(%q, %v)", got, readErr)

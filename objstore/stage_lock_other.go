@@ -150,7 +150,7 @@ func removeStageDirContentsThenDir(stageDir string, expectedInfo os.FileInfo, ex
 	if err != nil {
 		return false, err
 	}
-	if nonceStatus == stageNonceMismatch {
+	if nonceStatus != stageNonceMatch {
 		return false, nil
 	}
 	dirFile, err := root.Open(".")
@@ -162,15 +162,9 @@ func removeStageDirContentsThenDir(stageDir string, expectedInfo os.FileInfo, ex
 	if err != nil {
 		return false, err
 	}
-	if nonceStatus == stageNonceMissing {
-		if expectedInfo == nil || len(entries) != 0 {
-			return false, nil
-		}
-	} else {
-		for _, entry := range entries {
-			if err := root.RemoveAll(entry.Name()); err != nil {
-				return false, err
-			}
+	for _, entry := range entries {
+		if err := root.RemoveAll(entry.Name()); err != nil {
+			return false, err
 		}
 	}
 	_ = root.Close()

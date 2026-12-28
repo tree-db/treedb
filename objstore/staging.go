@@ -519,7 +519,16 @@ func StageSnapshotDir(ctx context.Context, dbDir string, opts StageDirOptions) (
 	}
 	mktempRoot := stagingRoot
 	if mktempRoot == "" {
-		mktempRoot = effectiveRoot
+		resolvedTmp, err := canonicalizeStagingRoot(effectiveRoot)
+		if err != nil {
+			return "", nil, err
+		}
+		if inside, relErr := isSameOrWithinDir(resolvedDir, resolvedTmp); relErr != nil {
+			return "", nil, fmt.Errorf("objstore: validate snapshot staging root %q: %w", effectiveRoot, relErr)
+		} else if inside {
+			return "", nil, fmt.Errorf("objstore: snapshot staging root %q must not be equal to or inside source database directory %q", effectiveRoot, resolvedDir)
+		}
+		mktempRoot = resolvedTmp
 	}
 	stageRootDir, err := os.MkdirTemp(mktempRoot, snapshotStageDirPrefix+"*")
 	if err != nil {
@@ -633,6 +642,39 @@ func StageSnapshotDir(ctx context.Context, dbDir string, opts StageDirOptions) (
 		if err := populateSnapshotStageOnceWithHookAndSharedBudget(ctx, resolvedDir, stageDir, budget, nil); err != nil {
 			cleanup()
 			return "", nil, err
+		}
+		// Rebind durable-root physical identities inside the private stageDir
+		// copy so engine verification opens the copied files rather than
+		// rejecting them for differing from the source directory's inodes.
+		// Never touch the source directory.
+		if err := db.RebindDurableRootSnapshotLayoutWithRemotePathsV1(ctx, stageDir, "", nil); err != nil {
+			cleanup()
+			return "", nil, fmt.Errorf("objstore: verify private closed snapshot copy: %w", err)
+		}
+		// Verify the staged copy is openable by the engine using a temporary
+		// LOCK strictly inside the private stageDir (never touching the source).
+		tempLockPath := filepath.Join(stageDir, snapshotStageLockFileName)
+		lockFile, lockErr := os.OpenFile(tempLockPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+		if lockErr != nil {
+			cleanup()
+			return "", nil, fmt.Errorf("objstore: create temporary verification lock in private stage dir: %w", lockErr)
+		}
+		_ = lockFile.Close()
+		_, verifyErr := db.PrepareSnapshot(ctx, stageDir, db.SnapshotPolicy{
+			VerifyOnly:     true,
+			ReadOnlySource: true,
+		})
+		rmLockErr := os.Remove(tempLockPath)
+		if verifyErr != nil {
+			cleanup()
+			if errors.Is(verifyErr, crypto.ErrMissingKeyRing) {
+				return "", nil, fmt.Errorf("objstore: closed encrypted snapshots are not supported by verified staging (open the store with its encryption key ring and pass StageDirOptions.Checkpoint for live staging): %w", verifyErr)
+			}
+			return "", nil, fmt.Errorf("objstore: verify private closed snapshot copy: %w", verifyErr)
+		}
+		if rmLockErr != nil && !errors.Is(rmLockErr, os.ErrNotExist) {
+			cleanup()
+			return "", nil, fmt.Errorf("objstore: remove temporary verification lock in private stage dir: %w", rmLockErr)
 		}
 		return stageDir, cleanup, nil
 	}

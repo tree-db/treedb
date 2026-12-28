@@ -450,13 +450,11 @@ func restoreStageDirNonceFD(dirFD int, nonce string) {
 // removes every entry via unlinkat relative to the pinned dirFD, and removes
 // stageDir itself via atomic unlinkat(AT_REMOVEDIR).
 //
-// If the nonce file is missing (for instance after a crash between unlinking
-// the nonce and rmdir), a strictly empty directory whose identity matches
-// expectedInfo is removed via atomic unlinkat(AT_REMOVEDIR). Any non-empty
-// directory missing its nonce, mismatched nonce/identity, FIFO, or symlink is
-// left untouched and (false, nil) is returned. If the final rmdir fails after
-// unlinking the nonce, the nonce file is best-effort restored on the pinned
-// dirFD so the next sweep retains full proof.
+// Any directory (empty or non-empty) missing its nonce, mismatched
+// nonce/identity, FIFO, or symlink is left untouched and (false, nil) is
+// returned. If the final rmdir fails after unlinking the nonce, the nonce file
+// is best-effort restored on the pinned dirFD so the next sweep retains full
+// proof.
 func removeStageDirContentsThenDir(stageDir string, expectedInfo os.FileInfo, expectedNonce string) (bool, error) {
 	parentPath := filepath.Dir(stageDir)
 	base := filepath.Base(stageDir)
@@ -492,7 +490,7 @@ func removeStageDirContentsThenDir(stageDir string, expectedInfo os.FileInfo, ex
 	if err != nil {
 		return false, err
 	}
-	if nonceStatus == stageNonceMismatch {
+	if nonceStatus != stageNonceMatch {
 		return false, nil
 	}
 	entries, err := readDirNamesFromFD(dirFD)
@@ -500,32 +498,24 @@ func removeStageDirContentsThenDir(stageDir string, expectedInfo os.FileInfo, ex
 		return false, err
 	}
 	removedNonce := false
-	if nonceStatus == stageNonceMissing {
-		// Only reclaim a strictly empty leftover shell with matching dev:ino
-		// via kernel-atomic rmdir(2); never delete contents without nonce proof.
-		if expectedInfo == nil || len(entries) != 0 {
-			return false, nil
+	// Remove all payload entries before deleting the per-stage nonce proof so
+	// an interrupted cleanup preserves both the nonce and sibling owner lock
+	// for the next sweep.
+	var nonceEntry string
+	for _, name := range entries {
+		if expectedNonce != "" && name == stageNonceFileName {
+			nonceEntry = name
+			continue
 		}
-	} else {
-		// Remove all payload entries before deleting the per-stage nonce proof so
-		// an interrupted cleanup preserves both the nonce and sibling owner lock
-		// for the next sweep.
-		var nonceEntry string
-		for _, name := range entries {
-			if expectedNonce != "" && name == stageNonceFileName {
-				nonceEntry = name
-				continue
-			}
-			if err := removeEntryTreeAt(dirFD, name); err != nil {
-				return false, err
-			}
+		if err := removeEntryTreeAt(dirFD, name); err != nil {
+			return false, err
 		}
-		if nonceEntry != "" {
-			if err := unix.Unlinkat(dirFD, nonceEntry, 0); err != nil && !errors.Is(err, unix.ENOENT) {
-				return false, err
-			}
-			removedNonce = true
+	}
+	if nonceEntry != "" {
+		if err := unix.Unlinkat(dirFD, nonceEntry, 0); err != nil && !errors.Is(err, unix.ENOENT) {
+			return false, err
 		}
+		removedNonce = true
 	}
 	if expectedInfo != nil {
 		var curSt unix.Stat_t

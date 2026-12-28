@@ -1668,9 +1668,113 @@ func TestNewProviderMeteredBackend_RangeRetry404To206WireAttempts(t *testing.T) 
 		t.Fatalf("GetHeadRequestsUSD = %.12f, want %.12f (2 wire GET attempts)", cost.GetHeadRequestsUSD, wantGetCost)
 	}
 
-	// Delta must subtract HTTP attempt counters accurately.
+	// Delta must subtract HTTP attempt counters accurately and preserve WireMetered.
 	delta := mb.Delta(snap)
-	if delta.HTTPGetHeadAttempts != 0 || delta.HTTPPutListAttempts != 0 || delta.HTTPThrottledAttempts != 0 {
-		t.Fatalf("expected zero delta HTTP attempts, got %+v", delta)
+	if !delta.WireMetered || delta.HTTPGetHeadAttempts != 0 || delta.HTTPPutListAttempts != 0 || delta.HTTPThrottledAttempts != 0 || delta.HTTPTransportErrors != 0 {
+		t.Fatalf("expected WireMetered=true and zero delta HTTP attempts, got %+v", delta)
 	}
+}
+
+func TestNewProviderMeteredBackend_WireBillingEdgeCases(t *testing.T) {
+	t.Run("503_to_206_excludes_5xx_from_billable_count", func(t *testing.T) {
+		payload := []byte("0123456789abcdef")
+		var attempts atomic.Int64
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if attempts.Add(1) == 1 {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+			w.Header().Set("ETag", `"etag-1"`)
+			w.Header().Set("Content-Range", fmt.Sprintf("bytes 0-5/%d", len(payload)))
+			w.WriteHeader(http.StatusPartialContent)
+			_, _ = w.Write(payload[:6])
+		}))
+		defer srv.Close()
+
+		wrapped, mb, err := NewProviderMeteredBackend(ProviderOptions{
+			Provider:        "custom",
+			Bucket:          "b",
+			Region:          "us-west-2",
+			EndpointURL:     srv.URL,
+			AccessKeyID:     "AKIA",
+			SecretAccessKey: "SECRET",
+			UsePathStyle:    true,
+			HTTPClient:      srv.Client(),
+		})
+		if err != nil {
+			t.Fatalf("NewProviderMeteredBackend: %v", err)
+		}
+		got, err := wrapped.GetRange(context.Background(), "obj.bin", 0, 6)
+		if err != nil || string(got) != "012345" {
+			t.Fatalf("GetRange = (%q, %v), want (%q, nil)", got, err, "012345")
+		}
+		snap := mb.Snapshot()
+		if !snap.WireMetered {
+			t.Fatal("expected WireMetered=true")
+		}
+		if st := snap.Ops[OpGetRange]; st.Calls != 1 || st.Errors != 0 {
+			t.Fatalf("OpGetRange = %+v, want calls=1 errors=0", st)
+		}
+		if snap.HTTPThrottledAttempts != 1 || snap.HTTPGetHeadAttempts != 1 || snap.HTTPTransportErrors != 0 {
+			t.Fatalf("wire counters = throttled:%d getHead:%d transportErr:%d, want 1/1/0",
+				snap.HTTPThrottledAttempts, snap.HTTPGetHeadAttempts, snap.HTTPTransportErrors)
+		}
+		wantGetCost := (1.0 / 1000.0) * S3StandardGetHeadUSDPer1000
+		cost := EstimateCostUSD(snap, 0)
+		if math.Abs(cost.GetHeadRequestsUSD-wantGetCost) > 1e-12 {
+			t.Fatalf("GetHeadRequestsUSD = %.12f, want %.12f (1 billable GET; 503 excluded)", cost.GetHeadRequestsUSD, wantGetCost)
+		}
+	})
+
+	t.Run("local_rejected_zero_length_range_bills_zero", func(t *testing.T) {
+		wrapped, mb, err := NewProviderMeteredBackend(ProviderOptions{
+			Provider:        "custom",
+			Bucket:          "b",
+			Region:          "us-west-2",
+			EndpointURL:     "http://127.0.0.1:9",
+			AccessKeyID:     "AKIA",
+			SecretAccessKey: "SECRET",
+			UsePathStyle:    true,
+		})
+		if err != nil {
+			t.Fatalf("NewProviderMeteredBackend: %v", err)
+		}
+		if _, err := wrapped.GetRange(context.Background(), "obj.bin", 0, 0); err == nil {
+			t.Fatal("expected error for zero-length GetRange")
+		}
+		snap := mb.Snapshot()
+		if !snap.WireMetered || snap.HTTPGetHeadAttempts != 0 || snap.HTTPPutListAttempts != 0 {
+			t.Fatalf("unexpected wire counters: %+v", snap)
+		}
+		if cost := EstimateCostUSD(snap, 0); cost.TotalEstimatedUSD != 0 {
+			t.Fatalf("TotalEstimatedUSD = %.12f, want 0 for locally rejected call", cost.TotalEstimatedUSD)
+		}
+	})
+
+	t.Run("responseless_transport_error_not_billed", func(t *testing.T) {
+		wrapped, mb, err := NewProviderMeteredBackend(ProviderOptions{
+			Provider:        "custom",
+			Bucket:          "b",
+			Region:          "us-west-2",
+			EndpointURL:     "http://127.0.0.1:9",
+			AccessKeyID:     "AKIA",
+			SecretAccessKey: "SECRET",
+			UsePathStyle:    true,
+			HTTPClient:      &http.Client{Transport: failingRoundTripper{err: errors.New("dns lookup failed")}},
+		})
+		if err != nil {
+			t.Fatalf("NewProviderMeteredBackend: %v", err)
+		}
+		if _, err := wrapped.GetRange(context.Background(), "obj.bin", 0, 6); err == nil {
+			t.Fatal("expected transport error")
+		}
+		snap := mb.Snapshot()
+		if snap.HTTPTransportErrors != 1 || snap.HTTPGetHeadAttempts != 0 || snap.HTTPPutListAttempts != 0 {
+			t.Fatalf("wire counters = transportErr:%d getHead:%d putList:%d, want 1/0/0",
+				snap.HTTPTransportErrors, snap.HTTPGetHeadAttempts, snap.HTTPPutListAttempts)
+		}
+		if cost := EstimateCostUSD(snap, 0); cost.TotalEstimatedUSD != 0 {
+			t.Fatalf("TotalEstimatedUSD = %.12f, want 0 for response-less transport error", cost.TotalEstimatedUSD)
+		}
+	})
 }

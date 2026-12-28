@@ -131,9 +131,11 @@ type Snapshot struct {
 	TotalThrottled        uint64             `json:"total_throttled"`
 	TotalBytesUp          uint64             `json:"total_bytes_up"`
 	TotalBytesDown        uint64             `json:"total_bytes_down"`
+	WireMetered           bool               `json:"wire_metered,omitempty"`
 	HTTPPutListAttempts   uint64             `json:"http_put_list_attempts,omitempty"`
 	HTTPGetHeadAttempts   uint64             `json:"http_get_head_attempts,omitempty"`
 	HTTPThrottledAttempts uint64             `json:"http_throttled_attempts,omitempty"`
+	HTTPTransportErrors   uint64             `json:"http_transport_errors,omitempty"`
 	EstimatedCostUSD      float64            `json:"estimated_cost_usd"`
 }
 
@@ -147,10 +149,12 @@ type opCounters struct {
 type Meter struct {
 	meta                  Meta
 	startedAt             time.Time
+	wireMetered           bool
 	ops                   [opCount]opCounters
 	httpPutListAttempts   atomic.Uint64
 	httpGetHeadAttempts   atomic.Uint64
 	httpThrottledAttempts atomic.Uint64
+	httpTransportErrors   atomic.Uint64
 }
 
 // NewMeter constructs a new Meter with the given non-secret metadata.
@@ -249,9 +253,11 @@ func (m *Meter) Snapshot() Snapshot {
 		snap.TotalBytesUp += st.BytesIn
 		snap.TotalBytesDown += st.BytesOut
 	}
+	snap.WireMetered = m.wireMetered
 	snap.HTTPPutListAttempts = m.httpPutListAttempts.Load()
 	snap.HTTPGetHeadAttempts = m.httpGetHeadAttempts.Load()
 	snap.HTTPThrottledAttempts = m.httpThrottledAttempts.Load()
+	snap.HTTPTransportErrors = m.httpTransportErrors.Load()
 	snap.EstimatedCostUSD = EstimateCostUSD(snap, 0).TotalEstimatedUSD
 	return snap
 }
@@ -302,9 +308,11 @@ func (m *Meter) Delta(prev Snapshot) Snapshot {
 		delta.TotalBytesUp += st.BytesIn
 		delta.TotalBytesDown += st.BytesOut
 	}
+	delta.WireMetered = cur.WireMetered
 	delta.HTTPPutListAttempts = subU64(cur.HTTPPutListAttempts, prev.HTTPPutListAttempts)
 	delta.HTTPGetHeadAttempts = subU64(cur.HTTPGetHeadAttempts, prev.HTTPGetHeadAttempts)
 	delta.HTTPThrottledAttempts = subU64(cur.HTTPThrottledAttempts, prev.HTTPThrottledAttempts)
+	delta.HTTPTransportErrors = subU64(cur.HTTPTransportErrors, prev.HTTPTransportErrors)
 	delta.EstimatedCostUSD = EstimateCostUSD(delta, 0).TotalEstimatedUSD
 	return delta
 }
@@ -321,7 +329,7 @@ func EstimateCostUSD(snap Snapshot, storedBytes int64) CostEstimate {
 
 	var putListCalls uint64
 	var getHeadCalls uint64
-	if snap.HTTPPutListAttempts > 0 || snap.HTTPGetHeadAttempts > 0 {
+	if snap.WireMetered || snap.HTTPPutListAttempts > 0 || snap.HTTPGetHeadAttempts > 0 {
 		putListCalls = snap.HTTPPutListAttempts
 		getHeadCalls = snap.HTTPGetHeadAttempts
 	} else {
@@ -990,7 +998,18 @@ type httpAttemptRoundTripper struct {
 
 func (rt *httpAttemptRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
 	resp, err := rt.base.RoundTrip(req)
-	if rt.meter != nil && req != nil {
+	if rt.meter == nil || req == nil {
+		return resp, err
+	}
+	if resp == nil {
+		rt.meter.httpTransportErrors.Add(1)
+		return nil, err
+	}
+	if isThrottleStatus(resp.StatusCode) {
+		rt.meter.httpThrottledAttempts.Add(1)
+	}
+	// AWS S3 does not bill HTTP 5xx server error responses.
+	if resp.StatusCode < http.StatusInternalServerError {
 		switch req.Method {
 		case http.MethodGet, http.MethodHead:
 			if req.URL != nil && req.URL.Query().Get("list-type") == "2" {
@@ -1002,9 +1021,6 @@ func (rt *httpAttemptRoundTripper) RoundTrip(req *http.Request) (*http.Response,
 			rt.meter.httpPutListAttempts.Add(1)
 		case http.MethodDelete:
 			// DELETE requests are free on S3.
-		}
-		if resp != nil && isThrottleStatus(resp.StatusCode) {
-			rt.meter.httpThrottledAttempts.Add(1)
 		}
 	}
 	return resp, err
@@ -1050,6 +1066,7 @@ func NewProviderMeteredBackend(opts ProviderOptions) (objstore.Backend, *Metered
 		Prefix:   prefix,
 	}
 	m := NewMeter(meta)
+	m.wireMetered = true
 
 	var clonedClient http.Client
 	if opts.HTTPClient != nil {

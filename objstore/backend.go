@@ -1059,7 +1059,10 @@ func (b *FSBackend) VerifyObjectSHA256(ctx context.Context, key string, expected
 
 // Stat returns size and ETag metadata for key, mapping os.ErrNotExist to ErrNotFound.
 // Both size and ETag are derived from the same open file descriptor so concurrent
-// updates cannot mix metadata and content hash across versions.
+// updates cannot mix metadata and content hash across versions. If a concurrent
+// atomic rename or mutation changes the open inode's identity (e.g. st_nlink
+// decrement bumping st_ctime on unlink), Stat retries a bounded number of times
+// so readers observe a coherent (size, ETag) pair for the replacement version.
 func (b *FSBackend) Stat(ctx context.Context, key string) (ObjectMeta, error) {
 	if ctx != nil {
 		if err := ctx.Err(); err != nil {
@@ -1070,23 +1073,35 @@ func (b *FSBackend) Stat(ctx context.Context, key string) (ObjectMeta, error) {
 	if err != nil {
 		return ObjectMeta{}, err
 	}
-	f, info, err := openRegularNoBlock(full)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) || errors.Is(err, errFSNonRegular) {
-			return ObjectMeta{}, fmt.Errorf("%w: %s", ErrNotFound, key)
+	const maxFSStatAttempts = 8
+	var lastErr error
+	for attempt := 0; attempt < maxFSStatAttempts; attempt++ {
+		if ctx != nil {
+			if err := ctx.Err(); err != nil {
+				return ObjectMeta{}, err
+			}
 		}
-		return ObjectMeta{}, err
+		f, info, openErr := openRegularNoBlock(full)
+		if openErr != nil {
+			if errors.Is(openErr, os.ErrNotExist) || errors.Is(openErr, errFSNonRegular) {
+				return ObjectMeta{}, fmt.Errorf("%w: %s", ErrNotFound, key)
+			}
+			return ObjectMeta{}, openErr
+		}
+		etag, etagErr := b.objectETagFromFileCtx(ctx, cleanKey, f, info)
+		_ = f.Close()
+		if etagErr == nil {
+			return ObjectMeta{
+				Size: info.Size(),
+				ETag: etag,
+			}, nil
+		}
+		if !errors.Is(etagErr, ErrRemoteSnapshotStale) {
+			return ObjectMeta{}, etagErr
+		}
+		lastErr = etagErr
 	}
-	defer func() { _ = f.Close() }()
-
-	etag, err := b.objectETagFromFileCtx(ctx, cleanKey, f, info)
-	if err != nil {
-		return ObjectMeta{}, err
-	}
-	return ObjectMeta{
-		Size: info.Size(),
-		ETag: etag,
-	}, nil
+	return ObjectMeta{}, lastErr
 }
 
 // GetRange reads [offset, offset+length) directly from key without computing

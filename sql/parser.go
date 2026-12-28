@@ -257,13 +257,15 @@ const (
 	parserLitArenaInValInitCap   = 256
 	parserLitArenaInValMaxCap    = 4096
 	parserLitArenaMaxInValSlices = 8
+
+	parserLitArenaFreelistMax = 16
 )
 
 // parserLitArena is a pooled chunked bump allocator for LiteralExpr nodes,
 // Expr row slabs, top-level [][]Expr row buffers, IN-list []Expr buffers, and
 // compiled IN-list []query.Value buffers used during single-use execution of
 // oversized statements. A single goroutine owns an acquired arena until release
-// clears every used slot and returns the bounded storage to parserLitArenaPool.
+// clears every used slot and returns the bounded storage to parserLitArenaFreelist.
 type parserLitArena struct {
 	chunks        [][]LiteralExpr
 	cur           int
@@ -277,14 +279,32 @@ type parserLitArena struct {
 	inValSliceCur int
 }
 
-var parserLitArenaPool = sync.Pool{
-	New: func() any {
-		return &parserLitArena{}
-	},
+var parserLitArenaFreelist struct {
+	mu    sync.Mutex
+	items [parserLitArenaFreelistMax]*parserLitArena
+	n     int
 }
 
 func acquireParserLitArena() *parserLitArena {
-	return parserLitArenaPool.Get().(*parserLitArena)
+	parserLitArenaFreelist.mu.Lock()
+	if parserLitArenaFreelist.n > 0 {
+		parserLitArenaFreelist.n--
+		a := parserLitArenaFreelist.items[parserLitArenaFreelist.n]
+		parserLitArenaFreelist.items[parserLitArenaFreelist.n] = nil
+		parserLitArenaFreelist.mu.Unlock()
+		return a
+	}
+	parserLitArenaFreelist.mu.Unlock()
+	return &parserLitArena{}
+}
+
+func drainParserLitArenaFreelist() {
+	parserLitArenaFreelist.mu.Lock()
+	for i := 0; i < parserLitArenaFreelist.n; i++ {
+		parserLitArenaFreelist.items[i] = nil
+	}
+	parserLitArenaFreelist.n = 0
+	parserLitArenaFreelist.mu.Unlock()
 }
 
 func (a *parserLitArena) alloc(v query.Value) *LiteralExpr {
@@ -541,7 +561,12 @@ func (a *parserLitArena) release() {
 	}
 	a.inValSliceCur = 0
 
-	parserLitArenaPool.Put(a)
+	parserLitArenaFreelist.mu.Lock()
+	if parserLitArenaFreelist.n < parserLitArenaFreelistMax {
+		parserLitArenaFreelist.items[parserLitArenaFreelist.n] = a
+		parserLitArenaFreelist.n++
+	}
+	parserLitArenaFreelist.mu.Unlock()
 }
 
 type parser struct {

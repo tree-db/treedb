@@ -1398,75 +1398,69 @@ func execInsertOnConflictInTxWithTargetInner(
 						rollbackStmt()
 						return 0, target, nil, errGeneratedUpdateWrite(sc.Name)
 					}
-					if sc.DefaultExpr != "" && isDefaultKeywordExpr(assign.Value) {
-						defCol := sc
-						if !defEnumColsLoaded {
-							var eErr error
-							defEnumCols, eErr = loadTableEnumColumnsCtx(ctx, mgr, stmt.Table)
-							if eErr != nil {
-								rollbackStmt()
-								return 0, target, nil, eErr
-							}
-							defEnumColsLoaded = true
-						}
-						if ut, isUT := defEnumCols[defCol.Name]; isUT {
-							defCol = resolveColumnDefaultDomainType(defCol, ut)
-						}
-						expr, pErr := parseColumnDefaultExprCached(defCol.DefaultExpr)
-						if pErr != nil {
-							rollbackStmt()
-							return 0, target, nil, pErr
-						}
-						if vErr := validateColumnDefaultExprASTWithMgr(defCol, expr, mgr); vErr != nil {
-							rollbackStmt()
-							return 0, target, nil, vErr
-						}
-						if columnDefaultIsVolatile(expr) {
-							if inferred, ok := inferVolatileDefaultType(expr); ok && !volatileDefaultExprCompatible(inferred, defCol) {
-								targetType := rowDeclaredSQLType(defCol)
-								if targetType == "" {
-									targetType = string(defCol.Type)
-								}
-								rollbackStmt()
-								return 0, target, nil, fmt.Errorf("treedb/sql: default for column %q produces %s which is incompatible with %s", defCol.Name, inferred, targetType)
-							}
-						}
-						var rv collections.RowValue
-						cacheKey := onConflictDefaultCacheKey{
-							rowIdx:      i,
-							assignIdx:   aIdx,
-							colName:     defCol.Name,
-							defaultExpr: defCol.DefaultExpr,
-						}
-						if retryCache != nil && retryCache.doUpdateDefaults != nil {
-							if cached, ok := retryCache.doUpdateDefaults[cacheKey]; ok {
-								rv = cached
-								evaluatedVals[aIdx] = defaultRowValueToUpdateQueryValue(defCol, rv)
-								continue
-							}
-						}
-						var dErr error
-						rv, dErr = evalColumnDefaultRowValue(ctx, defCol, mgr)
+					if isDefaultKeywordExpr(assign.Value) {
+						defCol, hasDefault, dErr := resolveEffectiveColumnDefault(ctx, mgr, stmt.Table, sc, &defEnumCols, &defEnumColsLoaded)
 						if dErr != nil {
 							rollbackStmt()
-							return 0, target, nil, wrapDocNotNullErr(dErr, defCol.Name)
+							return 0, target, nil, dErr
 						}
-						if retryCache != nil {
-							if retryCache.doUpdateDefaults == nil {
-								retryCache.doUpdateDefaults = make(map[onConflictDefaultCacheKey]collections.RowValue)
+						if hasDefault {
+							expr, pErr := parseColumnDefaultExprCached(defCol.DefaultExpr)
+							if pErr != nil {
+								rollbackStmt()
+								return 0, target, nil, pErr
 							}
-							retryCache.doUpdateDefaults[cacheKey] = rv
+							if vErr := validateColumnDefaultExprASTWithMgr(defCol, expr, mgr); vErr != nil {
+								rollbackStmt()
+								return 0, target, nil, vErr
+							}
+							if columnDefaultIsVolatile(expr) {
+								if inferred, ok := inferVolatileDefaultType(expr); ok && !volatileDefaultExprCompatible(inferred, defCol) {
+									targetType := rowDeclaredSQLType(defCol)
+									if targetType == "" {
+										targetType = string(defCol.Type)
+									}
+									rollbackStmt()
+									return 0, target, nil, fmt.Errorf("treedb/sql: default for column %q produces %s which is incompatible with %s", defCol.Name, inferred, targetType)
+								}
+							}
+							var rv collections.RowValue
+							cacheKey := onConflictDefaultCacheKey{
+								rowIdx:      i,
+								assignIdx:   aIdx,
+								colName:     defCol.Name,
+								defaultExpr: defCol.DefaultExpr,
+							}
+							if retryCache != nil && retryCache.doUpdateDefaults != nil {
+								if cached, ok := retryCache.doUpdateDefaults[cacheKey]; ok {
+									rv = cached
+									evaluatedVals[aIdx] = defaultRowValueToUpdateQueryValue(defCol, rv)
+									continue
+								}
+							}
+							var evalErr error
+							rv, evalErr = evalColumnDefaultRowValue(ctx, defCol, mgr)
+							if evalErr != nil {
+								rollbackStmt()
+								return 0, target, nil, wrapDocNotNullErr(evalErr, defCol.Name)
+							}
+							if retryCache != nil {
+								if retryCache.doUpdateDefaults == nil {
+									retryCache.doUpdateDefaults = make(map[onConflictDefaultCacheKey]collections.RowValue)
+								}
+								retryCache.doUpdateDefaults[cacheKey] = rv
+							}
+							evaluatedVals[aIdx] = defaultRowValueToUpdateQueryValue(defCol, rv)
+							continue
 						}
-						evaluatedVals[aIdx] = defaultRowValueToUpdateQueryValue(defCol, rv)
-						continue
-					}
-					if meta.Options.RowSchema == nil && meta.Options.DocumentConstraints != nil && isDefaultKeywordExpr(assign.Value) {
-						if !sc.Nullable {
-							rollbackStmt()
-							return 0, target, nil, errDocNotNullViolation(sc.Name)
+						if meta.Options.RowSchema == nil && meta.Options.DocumentConstraints != nil {
+							if !sc.Nullable {
+								rollbackStmt()
+								return 0, target, nil, errDocNotNullViolation(sc.Name)
+							}
+							evaluatedVals[aIdx] = query.NullValue()
+							continue
 						}
-						evaluatedVals[aIdx] = query.NullValue()
-						continue
 					}
 				}
 			}
@@ -1655,6 +1649,10 @@ func execInsertOnConflictInTxWithTargetInner(
 						if op.Val.IsNullOrMissing() && !rc.Nullable {
 							rollbackStmt()
 							return 0, target, nil, errDocNotNullViolation(rc.Name)
+						}
+						if err := checkDocUpdateOpIntBounds(op); err != nil {
+							rollbackStmt()
+							return 0, target, nil, err
 						}
 						if rc.PrimaryKey {
 							rv, rErr := evalExprToRowValueWithMgr(&LiteralExpr{Val: evaluatedVals[aIdx]}, nil, *rc, mgr)

@@ -3,9 +3,11 @@ package sql_test
 import (
 	"context"
 	stdsql "database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
+	"strings"
 	"testing"
 
 	"go.mongodb.org/mongo-driver/v2/bson"
@@ -778,5 +780,189 @@ func TestDocConstraintsNestedInsertValidation(t *testing.T) {
 			_, err := db.ExecContext(ctx, `INSERT INTO nested_dc (id) VALUES (3)`)
 			assertSQLState(t, err, "23502", "omitted NOT NULL JSON")
 		})
+	}
+}
+
+func TestDocConstraintsAutoreviewRegressions(t *testing.T) {
+	for _, tc := range docFormatMatrix() {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			mgr, cleanup := openDocConstraintsWALManager(t, t.TempDir())
+			defer cleanup()
+			db := tdbsql.OpenDB(mgr)
+			defer func() { _ = db.Close() }()
+
+			// 1. Nullable domain with no default on NOT NULL column -> SQLSTATE 23502.
+			if _, err := db.ExecContext(ctx, `CREATE DOMAIN opt_txt AS TEXT`); err != nil {
+				t.Fatalf("CREATE DOMAIN opt_txt: %v", err)
+			}
+			if _, err := db.ExecContext(ctx, fmt.Sprintf(`CREATE TABLE dom_nn (id BIGINT PRIMARY KEY, v opt_txt NOT NULL) ENGINE = document%s`, tc.withOpt)); err != nil {
+				t.Fatalf("CREATE dom_nn: %v", err)
+			}
+			_, err := db.ExecContext(ctx, `INSERT INTO dom_nn (id) VALUES (1)`)
+			assertSQLState(t, err, "23502", "omitted NOT NULL over nullable domain with no default")
+			_, err = db.ExecContext(ctx, `INSERT INTO dom_nn (id, v) VALUES (1, DEFAULT)`)
+			assertSQLState(t, err, "23502", "explicit DEFAULT NOT NULL over nullable domain with no default")
+
+			// 2. Missing-row point UPDATE ... SET seq = DEFAULT must not consume nextval.
+			seqName := fmt.Sprintf("miss_upd_seq_%s", tc.name)
+			if _, err := db.ExecContext(ctx, fmt.Sprintf(`CREATE TABLE miss_upd (id BIGINT PRIMARY KEY, s BIGINT NOT NULL DEFAULT nextval('%s')) ENGINE = document%s`, seqName, tc.withOpt)); err != nil {
+				t.Fatalf("CREATE miss_upd: %v", err)
+			}
+			if _, err := db.ExecContext(ctx, `UPDATE miss_upd SET s = DEFAULT WHERE _id = 'nonexistent'`); err != nil {
+				t.Fatalf("UPDATE missing _id: %v", err)
+			}
+			var firstSeq int64
+			if err := db.QueryRowContext(ctx, fmt.Sprintf(`SELECT nextval('%s')`, seqName)).Scan(&firstSeq); err != nil {
+				t.Fatalf("SELECT nextval: %v", err)
+			}
+			if firstSeq != 1 {
+				t.Fatalf("missing-row UPDATE consumed sequence: nextval = %d, want 1", firstSeq)
+			}
+
+			// 3. SMALLINT / INTEGER range bounds -> SQLSTATE 22003 across INSERT, UPDATE, UPDATE...FROM, inc, ON CONFLICT.
+			if _, err := db.ExecContext(ctx, fmt.Sprintf(`CREATE TABLE int_bounds (id BIGINT PRIMARY KEY, s SMALLINT NOT NULL, i INTEGER NOT NULL) ENGINE = document%s`, tc.withOpt)); err != nil {
+				t.Fatalf("CREATE int_bounds: %v", err)
+			}
+			_, err = db.ExecContext(ctx, `INSERT INTO int_bounds (id, s, i) VALUES (1, 32768, 1)`)
+			assertSQLState(t, err, "22003", "INSERT SMALLINT 32768")
+			_, err = db.ExecContext(ctx, `INSERT INTO int_bounds (id, s, i) VALUES (1, 1, 2147483648)`)
+			assertSQLState(t, err, "22003", "INSERT INTEGER 2147483648")
+			if _, err := db.ExecContext(ctx, `INSERT INTO int_bounds (id, s, i) VALUES (1, 32767, 2147483647)`); err != nil {
+				t.Fatalf("INSERT int_bounds max valid: %v", err)
+			}
+			_, err = db.ExecContext(ctx, `UPDATE int_bounds SET s = 32768 WHERE id = 1`)
+			assertSQLState(t, err, "22003", "UPDATE SMALLINT 32768")
+			_, err = db.ExecContext(ctx, `UPDATE int_bounds SET i = 2147483648 WHERE id = 1`)
+			assertSQLState(t, err, "22003", "UPDATE INTEGER 2147483648")
+			_, err = db.ExecContext(ctx, `UPDATE int_bounds AS b SET s = v.s FROM (VALUES (1, 32768)) AS v(id, s) WHERE b.id = v.id`)
+			assertSQLState(t, err, "22003", "UPDATE FROM SMALLINT 32768")
+			_, err = db.ExecContext(ctx, `UPDATE int_bounds SET s = s + 1 WHERE id = 1`)
+			assertSQLState(t, err, "22003", "UPDATE SMALLINT inc overflow")
+			_, err = db.ExecContext(ctx, `INSERT INTO int_bounds (id, s, i) VALUES (1, 1, 1) ON CONFLICT (id) DO UPDATE SET i = 2147483648`)
+			assertSQLState(t, err, "22003", "ON CONFLICT DO UPDATE INTEGER 2147483648")
+
+			// 4. BEFORE UPDATE row trigger + SET v = NULL on NOT NULL doc column in tx and tx RETURNING -> 23502.
+			if _, err := db.ExecContext(ctx, fmt.Sprintf(`CREATE TABLE trig_nn (id BIGINT PRIMARY KEY, v BIGINT NOT NULL) ENGINE = document%s`, tc.withOpt)); err != nil {
+				t.Fatalf("CREATE trig_nn: %v", err)
+			}
+			if _, err := db.ExecContext(ctx, `INSERT INTO trig_nn (id, v) VALUES (1, 10)`); err != nil {
+				t.Fatalf("INSERT trig_nn: %v", err)
+			}
+			if _, err := db.ExecContext(ctx, `CREATE FUNCTION trig_nn_fn() RETURNS TRIGGER AS $$ SELECT 1; $$ LANGUAGE SQL`); err != nil {
+				t.Fatalf("CREATE FUNCTION trig_nn_fn: %v", err)
+			}
+			if _, err := db.ExecContext(ctx, `CREATE TRIGGER trig_nn_bu BEFORE UPDATE ON trig_nn FOR EACH ROW EXECUTE FUNCTION trig_nn_fn()`); err != nil {
+				t.Fatalf("CREATE TRIGGER trig_nn_bu: %v", err)
+			}
+			txT, err := db.BeginTx(ctx, nil)
+			if err != nil {
+				t.Fatalf("BeginTx trig_nn: %v", err)
+			}
+			_, err = txT.ExecContext(ctx, `UPDATE trig_nn SET v = NULL WHERE id = 1`)
+			_ = txT.Rollback()
+			assertSQLState(t, err, "23502", "tx UPDATE with BEFORE trigger setting NOT NULL to NULL")
+
+			txTR, err := db.BeginTx(ctx, nil)
+			if err != nil {
+				t.Fatalf("BeginTx trig_nn ret: %v", err)
+			}
+			_, err = txTR.QueryContext(ctx, `UPDATE trig_nn SET v = NULL WHERE id = 1 RETURNING id`)
+			_ = txTR.Rollback()
+			assertSQLState(t, err, "23502", "tx UPDATE RETURNING with BEFORE trigger setting NOT NULL to NULL")
+
+			// 5. Inherited domain DEFAULT 7 on UPDATE, UPDATE ... FROM, and ON CONFLICT ... DO UPDATE SET v = DEFAULT.
+			if _, err := db.ExecContext(ctx, `CREATE DOMAIN seven_int AS BIGINT DEFAULT 7`); err != nil {
+				t.Fatalf("CREATE DOMAIN seven_int: %v", err)
+			}
+			if _, err := db.ExecContext(ctx, fmt.Sprintf(`CREATE TABLE dom_def (id BIGINT PRIMARY KEY, v seven_int NOT NULL) ENGINE = document%s`, tc.withOpt)); err != nil {
+				t.Fatalf("CREATE dom_def: %v", err)
+			}
+			if _, err := db.ExecContext(ctx, `INSERT INTO dom_def (id, v) VALUES (1, 100)`); err != nil {
+				t.Fatalf("INSERT dom_def: %v", err)
+			}
+			if _, err := db.ExecContext(ctx, `UPDATE dom_def SET v = DEFAULT WHERE id = 1`); err != nil {
+				t.Fatalf("UPDATE dom_def DEFAULT: %v", err)
+			}
+			var dv int64
+			if err := db.QueryRowContext(ctx, `SELECT v FROM dom_def WHERE id = 1`).Scan(&dv); err != nil || dv != 7 {
+				t.Fatalf("after UPDATE domain DEFAULT v=%d err=%v, want 7", dv, err)
+			}
+			if _, err := db.ExecContext(ctx, `UPDATE dom_def SET v = 50 WHERE id = 1`); err != nil {
+				t.Fatalf("UPDATE dom_def 50: %v", err)
+			}
+			if _, err := db.ExecContext(ctx, `UPDATE dom_def AS d SET v = DEFAULT FROM (VALUES (1)) AS s(id) WHERE d.id = s.id`); err != nil {
+				t.Fatalf("UPDATE FROM dom_def DEFAULT: %v", err)
+			}
+			if err := db.QueryRowContext(ctx, `SELECT v FROM dom_def WHERE id = 1`).Scan(&dv); err != nil || dv != 7 {
+				t.Fatalf("after UPDATE FROM domain DEFAULT v=%d err=%v, want 7", dv, err)
+			}
+			if _, err := db.ExecContext(ctx, `UPDATE dom_def SET v = 99 WHERE id = 1`); err != nil {
+				t.Fatalf("UPDATE dom_def 99: %v", err)
+			}
+			if _, err := db.ExecContext(ctx, `INSERT INTO dom_def (id, v) VALUES (1, 1) ON CONFLICT (id) DO UPDATE SET v = DEFAULT`); err != nil {
+				t.Fatalf("ON CONFLICT DO UPDATE domain DEFAULT: %v", err)
+			}
+			if err := db.QueryRowContext(ctx, `SELECT v FROM dom_def WHERE id = 1`).Scan(&dv); err != nil || dv != 7 {
+				t.Fatalf("after ON CONFLICT domain DEFAULT v=%d err=%v, want 7", dv, err)
+			}
+
+			// 6. Autocommit ALTER TABLE ADD COLUMN ... NOT NULL on empty and populated RLS-enabled doc tables.
+			_, err = mgr.CreateCollection(&collections.CollectionMeta{
+				Name: "rls_doc_alt",
+				Options: collections.CollectionOptions{
+					Engine:         collections.EngineDocument,
+					DocumentFormat: tc.format,
+				},
+			})
+			if err != nil {
+				t.Fatalf("CreateCollection rls_doc_alt: %v", err)
+			}
+			rlsCol, err := mgr.OpenCollection("rls_doc_alt")
+			if err != nil {
+				t.Fatalf("OpenCollection rls_doc_alt: %v", err)
+			}
+			rlsCol.SetRLSPolicy(collections.RLSPolicy{Enabled: true, TenantField: "tenant_id"})
+			bypassCtx := collections.WithPrincipal(ctx, collections.Principal{SubjectID: "admin", AllowBypass: true})
+			if _, err := db.ExecContext(bypassCtx, `ALTER TABLE rls_doc_alt ADD COLUMN req_a TEXT NOT NULL`); err != nil {
+				t.Fatalf("ALTER empty RLS doc table with AllowBypass: %v", err)
+			}
+			rlsCol, err = mgr.OpenCollection("rls_doc_alt")
+			if err != nil {
+				t.Fatalf("reOpenCollection rls_doc_alt: %v", err)
+			}
+			rlsCol.SetRLSPolicy(collections.RLSPolicy{Enabled: true, TenantField: "tenant_id"})
+			if _, err := rlsCol.InsertContext(bypassCtx, []byte("r1"), mustEncodeDocForFormat(t, tc.format, `{"_id":"r1","tenant_id":"t1","req_a":"ok"}`)); err != nil {
+				t.Fatalf("InsertContext rls_doc_alt: %v", err)
+			}
+			if _, err := db.ExecContext(bypassCtx, `ALTER TABLE rls_doc_alt ADD COLUMN req_b TEXT NOT NULL`); err == nil || !strings.Contains(err.Error(), "non-empty") {
+				t.Fatalf("ALTER populated RLS doc table NOT NULL: got %v, want non-empty error", err)
+			}
+		})
+	}
+}
+
+func mustEncodeDocForFormat(t *testing.T, format collections.DocumentFormat, rawJSON string) []byte {
+	t.Helper()
+	switch format {
+	case collections.DocumentFormatBSON:
+		var m map[string]any
+		if err := json.Unmarshal([]byte(rawJSON), &m); err != nil {
+			t.Fatalf("json.Unmarshal: %v", err)
+		}
+		b, err := bson.Marshal(m)
+		if err != nil {
+			t.Fatalf("bson.Marshal: %v", err)
+		}
+		return b
+	case collections.DocumentFormatTemplateV1:
+		var enc collections.TemplateV1Encoder
+		b, err := enc.EncodeDocumentJSON([]byte(rawJSON))
+		if err != nil {
+			t.Fatalf("EncodeDocumentJSON: %v", err)
+		}
+		return b
+	default:
+		return []byte(rawJSON)
 	}
 }

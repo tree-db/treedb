@@ -1860,7 +1860,7 @@ func captureChildUpdateForBeforeTriggers(
 		if err != nil {
 			return nil, err
 		}
-		perRowOps, err := evalMultiUpdateOps(joinRes, childStmt.Assignments, params, schema)
+		perRowOps, err := evalMultiUpdateOpsWithDocConstraints(joinRes, childStmt.Assignments, params, schema, meta.Options.DocumentConstraints)
 		if err != nil {
 			return nil, err
 		}
@@ -1886,7 +1886,7 @@ func captureChildUpdateForBeforeTriggers(
 			return nil, err
 		}
 	}
-	ops, err := compileUpdateOpsWithMgr(ctx, childStmt.Assignments, params, schema, mgr, childStmt.Table)
+	ops, err := compileUpdateOpsWithDocConstraintsInto(nil, ctx, childStmt.Assignments, params, schema, meta.Options.DocumentConstraints, mgr, childStmt.Table)
 	if err != nil {
 		return nil, err
 	}
@@ -2014,7 +2014,7 @@ func capturePartitionedUpdateForParentBeforeTriggers(
 			if err != nil {
 				return nil, 0, err
 			}
-			perRowOps, err := evalMultiUpdateOps(joinRes, childStmt.Assignments, params, schema)
+			perRowOps, err := evalMultiUpdateOpsWithDocConstraints(joinRes, childStmt.Assignments, params, schema, meta.Options.DocumentConstraints)
 			if err != nil {
 				return nil, 0, err
 			}
@@ -2041,7 +2041,7 @@ func capturePartitionedUpdateForParentBeforeTriggers(
 					return nil, 0, err
 				}
 			}
-			ops, err := compileUpdateOpsWithMgr(ctx, childStmt.Assignments, params, schema, mgr, child.Name)
+			ops, err := compileUpdateOpsWithDocConstraintsInto(nil, ctx, childStmt.Assignments, params, schema, meta.Options.DocumentConstraints, mgr, child.Name)
 			if err != nil {
 				return nil, 0, err
 			}

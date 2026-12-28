@@ -769,55 +769,51 @@ func compileUpdateOpsWithDocConstraintsInto(dst []compiledUpdateOp, ctx context.
 				defCopy := *a.parentDefaultCol
 				op.DefaultCol = &defCopy
 				op.DefaultVolatile = true
-			} else if rowCol != nil && rowCol.DefaultExpr != "" {
-				defCol := *rowCol
-				if !enumColsLoaded {
-					var err error
-					enumCols, err = loadTableEnumColumnsCtx(ctx, mgr, table)
-					if err != nil {
-						return nil, err
-					}
-					enumColsLoaded = true
-				}
-				if ut, isUT := enumCols[defCol.Name]; isUT {
-					defCol = resolveColumnDefaultDomainType(defCol, ut)
-				}
-				expr, err := parseColumnDefaultExprCached(defCol.DefaultExpr)
+			} else if rowCol != nil {
+				defCol, hasDefault, err := resolveEffectiveColumnDefault(ctx, mgr, table, *rowCol, &enumCols, &enumColsLoaded)
 				if err != nil {
 					return nil, err
 				}
-				if err := validateColumnDefaultExprASTWithMgr(defCol, expr, mgr); err != nil {
-					return nil, err
-				}
-				if columnDefaultIsVolatile(expr) {
-					if inferred, ok := inferVolatileDefaultType(expr); ok && !volatileDefaultExprCompatible(inferred, defCol) {
-						targetType := rowDeclaredSQLType(defCol)
-						if targetType == "" {
-							targetType = string(defCol.Type)
-						}
-						return nil, fmt.Errorf("treedb/sql: default for column %q produces %s which is incompatible with %s", defCol.Name, inferred, targetType)
-					}
-					defCopy := defCol
-					op.DefaultCol = &defCopy
-					op.DefaultVolatile = true
-				} else {
-					if !defaultStmtTimeInit {
-						defaultCtx = ensureColumnDefaultStatementCtx(ctx)
-						defaultStmtTimeInit = true
-					}
-					valCol := defCol
-					valCol.Nullable = true
-					rv, err := evalColumnDefaultRowValue(defaultCtx, valCol, mgr)
+				if hasDefault {
+					expr, err := parseColumnDefaultExprCached(defCol.DefaultExpr)
 					if err != nil {
 						return nil, err
 					}
-					isJSONNull := defCol.Type == collections.RowColJSON && defCol.ArrayElementType == "" && !rv.IsNull && bytes.Equal(bytes.TrimSpace(rv.Bytes), []byte("null"))
-					if (rv.IsNull || isJSONNull) && !rowCol.Nullable {
+					if err := validateColumnDefaultExprASTWithMgr(defCol, expr, mgr); err != nil {
+						return nil, err
+					}
+					if columnDefaultIsVolatile(expr) {
+						if inferred, ok := inferVolatileDefaultType(expr); ok && !volatileDefaultExprCompatible(inferred, defCol) {
+							targetType := rowDeclaredSQLType(defCol)
+							if targetType == "" {
+								targetType = string(defCol.Type)
+							}
+							return nil, fmt.Errorf("treedb/sql: default for column %q produces %s which is incompatible with %s", defCol.Name, inferred, targetType)
+						}
 						defCopy := defCol
 						op.DefaultCol = &defCopy
+						op.DefaultVolatile = true
 					} else {
-						op.Val = defaultRowValueToUpdateQueryValue(defCol, rv)
+						if !defaultStmtTimeInit {
+							defaultCtx = ensureColumnDefaultStatementCtx(ctx)
+							defaultStmtTimeInit = true
+						}
+						valCol := defCol
+						valCol.Nullable = true
+						rv, err := evalColumnDefaultRowValue(defaultCtx, valCol, mgr)
+						if err != nil {
+							return nil, err
+						}
+						isJSONNull := defCol.Type == collections.RowColJSON && defCol.ArrayElementType == "" && !rv.IsNull && bytes.Equal(bytes.TrimSpace(rv.Bytes), []byte("null"))
+						if (rv.IsNull || isJSONNull) && !rowCol.Nullable {
+							defCopy := defCol
+							op.DefaultCol = &defCopy
+						} else {
+							op.Val = defaultRowValueToUpdateQueryValue(defCol, rv)
+						}
 					}
+				} else {
+					op.Val = query.NullValue()
 				}
 			} else {
 				op.Val = query.NullValue()
@@ -843,6 +839,11 @@ func compileUpdateOpsWithDocConstraintsInto(dst []compiledUpdateOp, ctx context.
 		if op.Kind == updateOpSet && op.RowCol != nil && op.DefaultCol == nil {
 			if dc != nil && op.Val.IsNullOrMissing() && !op.RowCol.Nullable {
 				return nil, errDocNotNullViolation(op.RowCol.Name)
+			}
+			if dc != nil {
+				if err := checkDocUpdateOpIntBounds(op); err != nil {
+					return nil, err
+				}
 			}
 			if !op.IsVec && !op.Val.IsNullOrMissing() &&
 				((op.RowCol.Type == collections.RowColString && op.Val.Kind == query.KindString) ||
@@ -1189,6 +1190,11 @@ func applyUpdateSingle(
 
 	case collections.DocumentFormatBSON:
 		if hasDeferredDefaultOps(ops) {
+			if _, found, err := col.GetInto(id, nil); err != nil {
+				return 0, stats, err
+			} else if !found {
+				return 0, stats, nil
+			}
 			var err error
 			ops, err = materializeDeferredDefaultOps(ctx, mgr, col.Meta().Name, ops)
 			if err != nil {
@@ -1223,6 +1229,11 @@ func applyUpdateSingle(
 
 	default:
 		if hasDeferredDefaultOps(ops) {
+			if _, found, err := col.GetInto(id, nil); err != nil {
+				return 0, stats, err
+			} else if !found {
+				return 0, stats, nil
+			}
 			var err error
 			ops, err = materializeDeferredDefaultOps(ctx, mgr, col.Meta().Name, ops)
 			if err != nil {
@@ -1959,11 +1970,25 @@ func applyOpsToMap(m map[string]any, ops []compiledUpdateOp) error {
 				if err != nil {
 					return err
 				}
+				if op.RowCol != nil && op.RowCol.Type == collections.RowColInt64 {
+					if ni, ok := next.(int64); ok {
+						if err := checkDocIntWidthBounds(*op.RowCol, ni); err != nil {
+							return err
+						}
+					}
+				}
 				setNestedMap(m, op.Path, next)
 			case int32:
 				next, err := applyInt64Inc(int64(cv), op)
 				if err != nil {
 					return err
+				}
+				if op.RowCol != nil && op.RowCol.Type == collections.RowColInt64 {
+					if ni, ok := next.(int64); ok {
+						if err := checkDocIntWidthBounds(*op.RowCol, ni); err != nil {
+							return err
+						}
+					}
 				}
 				setNestedMap(m, op.Path, next)
 			case float64:
@@ -1997,6 +2022,13 @@ func applyOpsToMap(m map[string]any, ops []compiledUpdateOp) error {
 						next, err := applyInt64Inc(i, op)
 						if err != nil {
 							return err
+						}
+						if op.RowCol != nil && op.RowCol.Type == collections.RowColInt64 {
+							if ni, ok := next.(int64); ok {
+								if err := checkDocIntWidthBounds(*op.RowCol, ni); err != nil {
+									return err
+								}
+							}
 						}
 						setNestedMap(m, op.Path, next)
 						continue
@@ -2911,11 +2943,22 @@ func filterTemplateV1IncOpsForRawDocWithProj(
 				if err != nil {
 					return nil, err
 				}
+				if op.RowCol != nil && op.RowCol.Type == collections.RowColInt64 && nextVal.Kind == query.KindInt64 {
+					if err := checkDocIntWidthBounds(*op.RowCol, nextVal.I64); err != nil {
+						return nil, err
+					}
+				}
 				ensureRewritten()
 				rewritten[oi] = compiledUpdateOp{Path: op.Path, Kind: updateOpSet, Val: nextVal, RowCol: op.RowCol}
 			} else if !op.IsFloat {
-				if _, err := checkedAddInt64(v.Int64, op.DeltaI64, op.Path); err != nil {
+				next, err := checkedAddInt64(v.Int64, op.DeltaI64, op.Path)
+				if err != nil {
 					return nil, err
+				}
+				if op.RowCol != nil && op.RowCol.Type == collections.RowColInt64 {
+					if err := checkDocIntWidthBounds(*op.RowCol, next); err != nil {
+						return nil, err
+					}
 				}
 			}
 		case collections.ProjectedScalarUint64:
@@ -6588,7 +6631,7 @@ func evalMultiUpdateOpsWithDocConstraintsCore(
 			if hasSC {
 				rowColCopies[i] = sc
 				rowCols[i] = &rowColCopies[i]
-				if isDefaultKeywordExpr(a.Value) && (a.parentDefaultCol != nil || sc.DefaultExpr != "") {
+				if isDefaultKeywordExpr(a.Value) {
 					if a.parentDefaultCol != nil {
 						if defaultCols == nil {
 							defaultCols = make([]*collections.RowColumnDef, len(assignments))
@@ -6601,63 +6644,63 @@ func evalMultiUpdateOpsWithDocConstraintsCore(
 						defaultVolatile[i] = true
 						continue
 					}
-					defCol := sc
-					if !enumColsLoaded && res.ec != nil && res.ec.mgr != nil && res.targetTable != "" {
-						var eErr error
-						enumCols, eErr = loadTableEnumColumnsCtx(res.ec.ctx, res.ec.mgr, res.targetTable)
-						if eErr != nil {
-							return nil, lease, eErr
-						}
-						enumColsLoaded = true
+					var targetMgr *collections.CollectionManager
+					var targetTable string
+					if res.ec != nil {
+						targetMgr = res.ec.mgr
+						targetTable = res.targetTable
 					}
-					if ut, isUT := enumCols[defCol.Name]; isUT {
-						defCol = resolveColumnDefaultDomainType(defCol, ut)
+					defCol, hasDefault, dErr := resolveEffectiveColumnDefault(res.ec.ctx, targetMgr, targetTable, sc, &enumCols, &enumColsLoaded)
+					if dErr != nil {
+						return nil, lease, dErr
 					}
-					expr, err := parseColumnDefaultExprCached(defCol.DefaultExpr)
-					if err != nil {
-						return nil, lease, err
-					}
-					if err := validateColumnDefaultExprASTWithMgr(defCol, expr, res.ec.mgr); err != nil {
-						return nil, lease, err
-					}
-					if defaultCols == nil {
-						defaultCols = make([]*collections.RowColumnDef, len(assignments))
-						defaultVolatile = make([]bool, len(assignments))
-						defaultVals = make([]query.Value, len(assignments))
-						hasDefaultVal = make([]bool, len(assignments))
-					}
-					if columnDefaultIsVolatile(expr) {
-						if inferred, ok := inferVolatileDefaultType(expr); ok && !volatileDefaultExprCompatible(inferred, defCol) {
-							targetType := rowDeclaredSQLType(defCol)
-							if targetType == "" {
-								targetType = string(defCol.Type)
-							}
-							return nil, lease, fmt.Errorf("treedb/sql: default for column %q produces %s which is incompatible with %s", defCol.Name, inferred, targetType)
-						}
-						defCopy := defCol
-						defaultCols[i] = &defCopy
-						defaultVolatile[i] = true
-					} else {
-						if !defaultStmtTimeInit {
-							defaultCtx = ensureColumnDefaultStatementCtx(res.ec.ctx)
-							defaultStmtTimeInit = true
-						}
-						valCol := defCol
-						valCol.Nullable = true
-						rv, err := evalColumnDefaultRowValue(defaultCtx, valCol, res.ec.mgr)
+					if hasDefault {
+						expr, err := parseColumnDefaultExprCached(defCol.DefaultExpr)
 						if err != nil {
 							return nil, lease, err
 						}
-						isJSONNull := defCol.Type == collections.RowColJSON && defCol.ArrayElementType == "" && !rv.IsNull && bytes.Equal(bytes.TrimSpace(rv.Bytes), []byte("null"))
-						if (rv.IsNull || isJSONNull) && !sc.Nullable {
+						if err := validateColumnDefaultExprASTWithMgr(defCol, expr, targetMgr); err != nil {
+							return nil, lease, err
+						}
+						if defaultCols == nil {
+							defaultCols = make([]*collections.RowColumnDef, len(assignments))
+							defaultVolatile = make([]bool, len(assignments))
+							defaultVals = make([]query.Value, len(assignments))
+							hasDefaultVal = make([]bool, len(assignments))
+						}
+						if columnDefaultIsVolatile(expr) {
+							if inferred, ok := inferVolatileDefaultType(expr); ok && !volatileDefaultExprCompatible(inferred, defCol) {
+								targetType := rowDeclaredSQLType(defCol)
+								if targetType == "" {
+									targetType = string(defCol.Type)
+								}
+								return nil, lease, fmt.Errorf("treedb/sql: default for column %q produces %s which is incompatible with %s", defCol.Name, inferred, targetType)
+							}
 							defCopy := defCol
 							defaultCols[i] = &defCopy
+							defaultVolatile[i] = true
 						} else {
-							defaultVals[i] = defaultRowValueToUpdateQueryValue(defCol, rv)
-							hasDefaultVal[i] = true
+							if !defaultStmtTimeInit {
+								defaultCtx = ensureColumnDefaultStatementCtx(res.ec.ctx)
+								defaultStmtTimeInit = true
+							}
+							valCol := defCol
+							valCol.Nullable = true
+							rv, err := evalColumnDefaultRowValue(defaultCtx, valCol, targetMgr)
+							if err != nil {
+								return nil, lease, err
+							}
+							isJSONNull := defCol.Type == collections.RowColJSON && defCol.ArrayElementType == "" && !rv.IsNull && bytes.Equal(bytes.TrimSpace(rv.Bytes), []byte("null"))
+							if (rv.IsNull || isJSONNull) && !sc.Nullable {
+								defCopy := defCol
+								defaultCols[i] = &defCopy
+							} else {
+								defaultVals[i] = defaultRowValueToUpdateQueryValue(defCol, rv)
+								hasDefaultVal[i] = true
+							}
 						}
+						continue
 					}
-					continue
 				}
 			}
 		}
@@ -6798,6 +6841,11 @@ func evalMultiUpdateOpsWithDocConstraintsCore(
 			if rowCols[i] != nil && op.DefaultCol == nil {
 				if dc != nil && op.Val.IsNullOrMissing() && !op.RowCol.Nullable {
 					return nil, lease, errDocNotNullViolation(op.RowCol.Name)
+				}
+				if dc != nil {
+					if err := checkDocUpdateOpIntBounds(op); err != nil {
+						return nil, lease, err
+					}
 				}
 				if _, err := buildTemplateV1PatchForRowColumn(op); err != nil {
 					if dc != nil {

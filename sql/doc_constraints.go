@@ -10,7 +10,71 @@ import (
 	"strings"
 
 	"treedb.dev/collections"
+	"treedb.dev/query"
 )
+
+func checkDocIntWidthBounds(col collections.RowColumnDef, v int64) error {
+	switch TypeFromRowColumn(col).Kind {
+	case SQLTypeInt2:
+		if v < math.MinInt16 || v > math.MaxInt16 {
+			return schemaErr("22003", "smallint out of range for column %q", col.Name)
+		}
+	case SQLTypeInt4:
+		if v < math.MinInt32 || v > math.MaxInt32 {
+			return schemaErr("22003", "integer out of range for column %q", col.Name)
+		}
+	}
+	return nil
+}
+
+func checkDocUpdateOpIntBounds(op compiledUpdateOp) error {
+	if op.Kind != updateOpSet || op.RowCol == nil || op.DefaultCol != nil || op.RowCol.Type != collections.RowColInt64 {
+		return nil
+	}
+	switch op.Val.Kind {
+	case query.KindInt64:
+		return checkDocIntWidthBounds(*op.RowCol, op.Val.I64)
+	case query.KindUint64:
+		if op.Val.U64 > math.MaxInt64 {
+			return schemaErr("22003", "treedb/sql: column %q int64 overflow", op.RowCol.Name)
+		}
+		return checkDocIntWidthBounds(*op.RowCol, int64(op.Val.U64))
+	}
+	return nil
+}
+
+func resolveEffectiveColumnDefault(
+	ctx context.Context,
+	mgr *collections.CollectionManager,
+	table string,
+	rowCol collections.RowColumnDef,
+	enumCols *map[string]*persistedUserType,
+	enumColsLoaded *bool,
+) (collections.RowColumnDef, bool, error) {
+	if !*enumColsLoaded && mgr != nil && table != "" {
+		loaded, err := loadTableEnumColumnsCtx(ctx, mgr, table)
+		if err != nil {
+			return rowCol, false, err
+		}
+		*enumCols = loaded
+		*enumColsLoaded = true
+	}
+	ut, isUT := (*enumCols)[rowCol.Name]
+	if rowCol.DefaultExpr != "" {
+		if isUT {
+			return resolveColumnDefaultDomainType(rowCol, ut), true, nil
+		}
+		return rowCol, true, nil
+	}
+	if isUT && ut.Kind == UserTypeDomain {
+		if defExpr := effectiveDomainDefaultExpr(ut); defExpr != "" {
+			defCol := resolveColumnDefaultDomainType(rowCol, ut)
+			defCol.DefaultExpr = defExpr
+			return defCol, true, nil
+		}
+	}
+	return rowCol, false, nil
+}
 
 func errDocNotNullViolation(colName string) error {
 	return &SQLStateError{
@@ -400,6 +464,11 @@ func prepareInsertDocsWithConstraints(
 					return nil, nil, err
 				}
 			}
+			if rc.Type == collections.RowColInt64 && !rv.IsNull {
+				if err := checkDocIntWidthBounds(rc, rv.Int64); err != nil {
+					return nil, nil, err
+				}
+			}
 			cells[di], assigned[di] = rv, true
 			if rc.AutoIncrement && !rv.IsNull {
 				obsVal := rv.Int64
@@ -444,9 +513,18 @@ func prepareInsertDocsWithConstraints(
 				} else if ut, ok := enumCols[rc.Name]; ok && ut.Kind == UserTypeDomain {
 					rv, err := evalDomainDefaultAndValidateContext(ctx, ut, rc, mgr)
 					if err != nil {
-						return nil, nil, err
+						return nil, nil, wrapDocNotNullErr(err, rc.Name)
+					}
+					isJSONNull := rc.Type == collections.RowColJSON && rc.ArrayElementType == "" && !rv.IsNull && bytes.Equal(bytes.TrimSpace(rv.Bytes), []byte("null"))
+					if (rv.IsNull || isJSONNull) && !rc.Nullable {
+						return nil, nil, errDocNotNullViolation(rc.Name)
 					}
 					cells[di], assigned[di] = rv, true
+				}
+			}
+			if rc.Type == collections.RowColInt64 && assigned[di] && !cells[di].IsNull {
+				if err := checkDocIntWidthBounds(rc, cells[di].Int64); err != nil {
+					return nil, nil, err
 				}
 			}
 			if rc.Name != "_id" && (assigned[di] || provided[di]) {

@@ -862,6 +862,9 @@ func materializeDeferredDefaultOps(ctx context.Context, mgr *collections.Collect
 	}
 	for _, op := range out {
 		if op.Kind == updateOpSet && op.RowCol != nil {
+			if err := checkDocUpdateOpIntBounds(op); err != nil {
+				return nil, err
+			}
 			if _, err := buildTemplateV1PatchForRowColumn(op); err != nil {
 				return nil, wrapDocNotNullErr(err, op.RowCol.Name)
 			}

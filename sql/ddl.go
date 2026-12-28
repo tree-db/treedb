@@ -6055,12 +6055,26 @@ func ExecAlterTableAddColumn(ctx context.Context, mgr *collections.CollectionMan
 					if !p.AllowBypass {
 						return false, fmt.Errorf("%w: ALTER TABLE ADD COLUMN on RLS-enabled table %q requires an AllowBypass principal", collections.ErrRLSDenied, stmt.Table)
 					}
-				}
-				if _, sErr := col.ScanDocumentIDsFunc(1, func(_ []byte) (bool, error) {
-					docNonEmpty = true
-					return false, nil
-				}); sErr != nil {
-					return false, sErr
+					cp, cErr := query.Compile(col, mgr, query.QueryPlan{
+						CollectionName: stmt.Table,
+						PostProject:    []query.NamedExpr{{Name: "_id", Expr: query.Field("_id")}},
+						Limit:          1,
+					}, query.QueryOptions{NullSemantics: query.NullSemanticsSQL})
+					if cErr != nil {
+						return false, cErr
+					}
+					res, eErr := cp.Execute(ctx)
+					if eErr != nil {
+						return false, eErr
+					}
+					docNonEmpty = len(res.Rows) > 0
+				} else {
+					if _, sErr := col.ScanDocumentIDsFunc(1, func(_ []byte) (bool, error) {
+						docNonEmpty = true
+						return false, nil
+					}); sErr != nil {
+						return false, sErr
+					}
 				}
 				docNonEmptyChecked = true
 				return docNonEmpty, nil

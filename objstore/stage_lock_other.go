@@ -40,6 +40,39 @@ func checkStagingRootReadableForCleanup(string) error {
 	return nil
 }
 
+func readOptionalRegularFile(path string) ([]byte, bool, error) {
+	linfo, err := os.Lstat(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, false, nil
+		}
+		return nil, false, err
+	}
+	if !linfo.Mode().IsRegular() {
+		return nil, false, fmt.Errorf("objstore: %q is not a regular file", path)
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, false, nil
+		}
+		return nil, false, err
+	}
+	defer f.Close()
+	finfo, err := f.Stat()
+	if err != nil {
+		return nil, false, err
+	}
+	if !finfo.Mode().IsRegular() || !os.SameFile(linfo, finfo) {
+		return nil, false, fmt.Errorf("objstore: %q changed during read", path)
+	}
+	data, err := io.ReadAll(f)
+	if err != nil {
+		return nil, false, err
+	}
+	return data, true, nil
+}
+
 func stageOwnerLockPath(dir string) string {
 	return dir + ".lock"
 }

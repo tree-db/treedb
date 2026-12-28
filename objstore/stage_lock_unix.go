@@ -297,6 +297,30 @@ func tryLockExistingStageDirForSweep(dir string, expectedInfo os.FileInfo) (nonc
 	}, true, nil
 }
 
+func readOptionalRegularFile(path string) ([]byte, bool, error) {
+	fd, err := unix.Open(path, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
+	if err != nil {
+		if errors.Is(err, unix.ENOENT) {
+			return nil, false, nil
+		}
+		return nil, false, err
+	}
+	f := os.NewFile(uintptr(fd), path)
+	defer f.Close()
+	var st unix.Stat_t
+	if err := unix.Fstat(fd, &st); err != nil {
+		return nil, false, err
+	}
+	if st.Mode&unix.S_IFMT != unix.S_IFREG {
+		return nil, false, fmt.Errorf("objstore: %q is not a regular file", path)
+	}
+	data, err := io.ReadAll(f)
+	if err != nil {
+		return nil, false, err
+	}
+	return data, true, nil
+}
+
 func openDirNoFollow(dir string) (int, error) {
 	return unix.Open(dir, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
 }
@@ -609,7 +633,11 @@ func removeStageDirContentsThenDirState(stageDir string, expectedInfo os.FileInf
 	if err := unix.Renameat(parentFD, base, reapFD, "stage"); err != nil {
 		cleanupReapDir()
 		if errors.Is(err, unix.ENOENT) {
-			return stageCleanupResult{}, nil
+			// Distinguish the stage disappearing from the quarantine wrapper vanishing.
+			var srcSt unix.Stat_t
+			if errors.Is(unix.Fstatat(parentFD, base, &srcSt, unix.AT_SYMLINK_NOFOLLOW), unix.ENOENT) {
+				return stageCleanupResult{}, nil
+			}
 		}
 		return stageCleanupResult{}, err
 	}

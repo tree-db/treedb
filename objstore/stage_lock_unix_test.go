@@ -1117,3 +1117,65 @@ func TestStageSnapshot_CleanupRetriesQuarantinedStageWhenOriginalOccupied(t *tes
 		t.Fatalf("expected empty quarantine dir %q swept, stat err=%v", emptyReap, statErr)
 	}
 }
+
+func TestSweepStaleSnapshotStageDirs_SkipsEmptyReapWhenRootLockHeld(t *testing.T) {
+	stagingRoot := filepath.Join(t.TempDir(), "stage-root")
+	if err := os.MkdirAll(stagingRoot, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	emptyReap := filepath.Join(stagingRoot, ".treedb-reap-active")
+	if err := os.MkdirAll(emptyReap, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	// Hold shared root lock (as StageSnapshotDir cleanup() does) so sweeper skips.
+	releaseSh, acquired, err := acquireStagingRootLock(context.Background(), stagingRoot, false)
+	if err != nil || !acquired {
+		t.Fatalf("acquireStagingRootLock(shared): acquired=%t err=%v", acquired, err)
+	}
+	if removed, err := SweepStaleSnapshotStageDirs(stagingRoot); err != nil || removed != 0 {
+		releaseSh()
+		t.Fatalf("expected sweep skip while shared root lock held, got (%d, %v)", removed, err)
+	}
+	if _, statErr := os.Stat(emptyReap); statErr != nil {
+		releaseSh()
+		t.Fatalf("expected %q preserved while shared root lock held, stat err=%v", emptyReap, statErr)
+	}
+	releaseSh()
+	if _, err := SweepStaleSnapshotStageDirs(stagingRoot); err != nil {
+		t.Fatalf("SweepStaleSnapshotStageDirs after shared unlock: %v", err)
+	}
+	if _, statErr := os.Stat(emptyReap); !os.IsNotExist(statErr) {
+		t.Fatalf("expected %q removed after shared unlock, stat err=%v", emptyReap, statErr)
+	}
+}
+
+func TestStageSnapshot_ValidityMarkerRejectsFIFOAndDanglingSymlink(t *testing.T) {
+	// (a) FIFO at .objstore_valid.json must not block and must fail closed.
+	fifoDir := t.TempDir()
+	markerFIFO := filepath.Join(fifoDir, validityMarkerFileName)
+	if err := unix.Mkfifo(markerFIFO, 0o600); err != nil {
+		t.Fatalf("Mkfifo: %v", err)
+	}
+	done := make(chan error, 1)
+	go func() {
+		_, err := readValidityMarkerStrict(fifoDir)
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("expected error reading FIFO validity marker, got nil")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("readValidityMarkerStrict blocked on FIFO validity marker")
+	}
+
+	// (b) Dangling symlink at .objstore_valid.json must fail closed (not treated as absent).
+	symDir := t.TempDir()
+	if err := os.Symlink(filepath.Join(symDir, "missing-target"), filepath.Join(symDir, validityMarkerFileName)); err != nil {
+		t.Fatal(err)
+	}
+	if marker, err := readValidityMarkerStrict(symDir); err == nil {
+		t.Fatalf("expected error reading dangling symlink validity marker, got marker=%+v", marker)
+	}
+}

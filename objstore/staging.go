@@ -376,12 +376,12 @@ func checkNoUnfinishedIndexSwap(dir string) error {
 }
 
 func readValidityMarkerStrict(dir string) (*localValidityMarker, error) {
-	raw, err := os.ReadFile(filepath.Join(dir, validityMarkerFileName))
+	raw, exists, err := readOptionalRegularFile(filepath.Join(dir, validityMarkerFileName))
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return nil, nil
-		}
 		return nil, fmt.Errorf("objstore: read validity marker in %q: %w", dir, err)
+	}
+	if !exists {
+		return nil, nil
 	}
 	var marker localValidityMarker
 	if err := json.Unmarshal(raw, &marker); err != nil {
@@ -678,7 +678,24 @@ func StageSnapshotDir(ctx context.Context, dbDir string, opts StageDirOptions) (
 			return
 		}
 		if !dirRemoved {
+			var releaseRootCleanup func()
+			if hasSiblingLock {
+				// Coordinate quarantine wrapper creation and move against
+				// SweepStaleSnapshotStageDirs's exclusive root lock.
+				rel, _, rErr := acquireStagingRootLock(context.Background(), lockRoot, false)
+				if rErr != nil {
+					cleanupMu.Unlock()
+					if opts.OnCleanupError != nil {
+						opts.OnCleanupError(rErr)
+					}
+					return
+				}
+				releaseRootCleanup = rel
+			}
 			res, rmErr := removeStageDirContentsThenDirState(stageRootDir, stageRootInfo, stageNonce, reapDir, reapEntry)
+			if releaseRootCleanup != nil {
+				releaseRootCleanup()
+			}
 			reapDir = res.reapDir
 			reapEntry = res.reapEntry
 			if rmErr != nil {

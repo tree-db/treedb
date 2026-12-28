@@ -338,6 +338,7 @@ type columnarPreFilterWorkerState struct {
 type columnarPartLUTCache struct {
 	lutBufs    [][]uint8
 	luts       [][]uint8
+	lutHits    []int
 	order      []int
 	partIdx    int
 	gen        uint64
@@ -384,6 +385,12 @@ func (c *columnarPartLUTCache) evalPartDictLikePrefilter(
 				c.luts = c.luts[:len(preds)]
 				clear(c.luts)
 			}
+			if cap(c.lutHits) < len(preds) {
+				c.lutHits = make([]int, len(preds))
+			} else {
+				c.lutHits = c.lutHits[:len(preds)]
+				clear(c.lutHits)
+			}
 			if len(c.lutBufs) < len(preds) {
 				next := make([][]uint8, len(preds))
 				copy(next, c.lutBufs)
@@ -408,6 +415,7 @@ func (c *columnarPartLUTCache) evalPartDictLikePrefilter(
 			return false
 		}
 		c.luts[i] = buf
+		c.lutHits[i] = hits
 	}
 	if initialized {
 		c.valid = canCache
@@ -440,6 +448,12 @@ func (c *columnarPartLUTCache) evalActiveLUTs(
 		} else {
 			c.luts = c.luts[:len(preds)]
 			clear(c.luts)
+		}
+		if cap(c.lutHits) < len(preds) {
+			c.lutHits = make([]int, len(preds))
+		} else {
+			c.lutHits = c.lutHits[:len(preds)]
+			clear(c.lutHits)
 		}
 		if len(c.lutBufs) < len(preds) {
 			next := make([][]uint8, len(preds))
@@ -490,12 +504,18 @@ func (c *columnarPartLUTCache) evalActiveLUTs(
 				return nil, nil, false, true, true
 			}
 			c.luts[i] = buf
-			if len(preds) > 1 {
-				ratio := float64(hits) / float64(dLen)
-				if ratio < bestDictRatio {
-					bestDictRatio = ratio
-					bestDictPos = oi
-				}
+			if len(c.lutHits) <= i {
+				next := make([]int, len(preds))
+				copy(next, c.lutHits)
+				c.lutHits = next
+			}
+			c.lutHits[i] = hits
+		}
+		if len(preds) > 1 && i < len(c.lutHits) && c.lutHits[i] > 0 {
+			ratio := float64(c.lutHits[i]) / float64(dLen)
+			if ratio < bestDictRatio {
+				bestDictRatio = ratio
+				bestDictPos = oi
 			}
 		}
 	}

@@ -2859,6 +2859,40 @@ func (cp *CompiledPlan) execColumnarDictKeyPartitionedCountDistinct(
 		scanOpts.PartDictFilter = func(workerID int, gen, partID uint64, partIdx int, lookup func(colName string) (collections.ProjectedColumnSlice, bool)) bool {
 			return workerLazyCaches[workerID].evalPartDictLikePrefilter(cp.columnarFields, preCols, fastFilter, gen, partID, partIdx, lookup)
 		}
+		var granuleDictCols []string
+		for i := range fastFilter {
+			p := &fastFilter[i]
+			if !isExpensiveDictLikePred(p) || p.negated || p.slotIdx < 0 || p.slotIdx >= len(cp.columnarFields) {
+				continue
+			}
+			colName := cp.columnarFields[p.slotIdx]
+			skip := false
+			for _, pc := range preCols {
+				if pc == colName {
+					skip = true
+					break
+				}
+			}
+			if skip {
+				continue
+			}
+			seen := false
+			for _, existing := range granuleDictCols {
+				if existing == colName {
+					seen = true
+					break
+				}
+			}
+			if !seen {
+				granuleDictCols = append(granuleDictCols, colName)
+			}
+		}
+		if len(granuleDictCols) > 0 {
+			scanOpts.GranuleDictColFilterCols = granuleDictCols
+			scanOpts.GranuleDictColFilter = func(workerID int, gen, partID uint64, partIdx int, col *collections.ProjectedColumnSlice, visible []bool) bool {
+				return workerLazyCaches[workerID].granuleMatchesCachedDictLike(cp.columnarFields, fastFilter, gen, partID, partIdx, col, visible)
+			}
+		}
 	}
 
 	// Phase 1: Parallel per-batch dict-code coalescing & hash-disjoint scatter.

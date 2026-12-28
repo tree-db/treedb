@@ -329,6 +329,83 @@ func (c *columnarLazyDictLikeCache) evalPartDictLikePrefilter(
 	return true
 }
 
+// granuleMatchesCachedDictLike checks whether any visible non-null row in col
+// matches every prebuilt eager positive dict-LIKE LUT cached in c.slots for
+// col.Name on (gen, partID, partIdx). Returns true when no cached LUT applies
+// so unevaluated or nullable/missing-safe fallbacks remain sound.
+func (c *columnarLazyDictLikeCache) granuleMatchesCachedDictLike(
+	colNames []string,
+	preds []columnarFastPred,
+	gen, partID uint64,
+	partIdx int,
+	col *collections.ProjectedColumnSlice,
+	visible []bool,
+) bool {
+	if col == nil || (gen == 0 && partID == 0) {
+		return true
+	}
+	dLen := dictColumnLen(col)
+	if dLen == 0 {
+		return true
+	}
+	nRows := len(col.DictCodesU32)
+	useU32 := nRows > 0
+	if !useU32 {
+		nRows = len(col.DictCodes)
+	}
+	if nRows == 0 {
+		return true
+	}
+	nullable := col.Valid != nil || col.Missing != nil
+	for i := range preds {
+		if i >= len(c.slots) {
+			break
+		}
+		p := &preds[i]
+		if !isExpensiveDictLikePred(p) || p.negated || p.slotIdx < 0 || p.slotIdx >= len(colNames) || colNames[p.slotIdx] != col.Name {
+			continue
+		}
+		slot := &c.slots[i]
+		if !slot.valid || !slot.eager || slot.gen != gen || slot.partID != partID || slot.partIdx != partIdx || slot.dictLen != dLen || len(slot.lut) != dLen {
+			continue
+		}
+		if slot.impossible {
+			return false
+		}
+		lut := slot.lut
+		matched := false
+		if useU32 {
+			codes := col.DictCodesU32
+			uDLen := uint32(dLen)
+			for r := 0; r < nRows; r++ {
+				if (visible != nil && r < len(visible) && !visible[r]) || (nullable && columnarRowIsNullOrMissing(col, r)) {
+					continue
+				}
+				if code := codes[r]; code < uDLen && lut[code] != 0 {
+					matched = true
+					break
+				}
+			}
+		} else {
+			codes := col.DictCodes
+			uDLen := uint64(dLen)
+			for r := 0; r < nRows; r++ {
+				if (visible != nil && r < len(visible) && !visible[r]) || (nullable && columnarRowIsNullOrMissing(col, r)) {
+					continue
+				}
+				if code := codes[r]; uint64(code) < uDLen && lut[code] != 0 {
+					matched = true
+					break
+				}
+			}
+		}
+		if !matched {
+			return false
+		}
+	}
+	return true
+}
+
 // evalFilter evaluates preds on batch using cheap-predicate-first filtering and
 // per-part 3-state lazy dict-LIKE evaluation on surviving rows. Returns
 // (matched, true) on success, or (nil, false) when batch fails fast-filter

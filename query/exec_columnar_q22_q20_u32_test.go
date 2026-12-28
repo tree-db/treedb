@@ -605,3 +605,184 @@ func TestLazyDictDistinct_RetainedPreWhereLikeReusesLUTAndPrunesZeroHit(t *testi
 		t.Fatalf("expected same-column Title LIKE zone pruning of all parts: stats=%+v", res.Stats)
 	}
 }
+
+// Regression test: when evalPartDictLikePrefilter caches a selective positive
+// LIKE LUT before evalActiveLUTs runs, evalActiveLUTs must still rank that
+// prebuilt LUT first via cached lutHits ahead of a broad leading conjunct.
+func TestColumnarPartLUTCache_RanksPrebuiltSelectiveLikeFirst(t *testing.T) {
+	// Col 0: broad leading dict predicate (matches 90% of dict entries).
+	broadDict := make([]string, 100)
+	for i := range broadDict {
+		if i < 10 {
+			broadDict[i] = ""
+		} else {
+			broadDict[i] = fmt.Sprintf("p%02d", i)
+		}
+	}
+	// Col 1: selective dict-LIKE predicate prebuilt by evalPartDictLikePrefilter (matches 2% of dict entries).
+	selDict := make([]string, 100)
+	for i := range selDict {
+		if i < 2 {
+			selDict[i] = fmt.Sprintf("rare-needle-%d", i)
+		} else {
+			selDict[i] = fmt.Sprintf("common-title-%02d", i)
+		}
+	}
+	colNames := []string{"SearchPhrase", "Title"}
+	preds := []columnarFastPred{
+		{kind: colPredDictNeq, slotIdx: 0},
+		{kind: colPredDictLike, slotIdx: 1, likeFast: likeFastContains, likeNeedle: []byte("rare-needle")},
+	}
+	batch := &collections.ProjectedColumnBatch{
+		PartIdx:    0,
+		Generation: 7,
+		PartID:     19,
+		Rows:       1,
+		Columns: []collections.ProjectedColumnSlice{
+			{Name: "SearchPhrase", Kind: collections.ProjectedColumnString, Dict: broadDict, DictCodes: []int64{10}},
+			{Name: "Title", Kind: collections.ProjectedColumnString, Dict: selDict, DictCodes: []int64{0}},
+		},
+	}
+
+	var cache columnarPartLUTCache
+	ok := cache.evalPartDictLikePrefilter(colNames, preds, batch.Generation, batch.PartID, batch.PartIdx, func(name string) (collections.ProjectedColumnSlice, bool) {
+		if name == "Title" {
+			return batch.Columns[1], true
+		}
+		return collections.ProjectedColumnSlice{}, false
+	})
+	if !ok {
+		t.Fatal("expected evalPartDictLikePrefilter to accept part")
+	}
+	if cache.luts[1] == nil || cache.lutHits[1] != 2 {
+		t.Fatalf("expected prebuilt Title LUT with 2 hits, got lut_nil=%v hits=%d", cache.luts[1] == nil, cache.lutHits[1])
+	}
+
+	luts, order, allAlwaysTrue, impossible, valid := cache.evalActiveLUTs(batch, preds, NullSemanticsSQL)
+	if !valid || allAlwaysTrue || impossible || len(luts) < 2 || len(order) != 2 {
+		t.Fatalf("evalActiveLUTs unexpected state: valid=%v allAlwaysTrue=%v impossible=%v len(luts)=%d order=%v",
+			valid, allAlwaysTrue, impossible, len(luts), order)
+	}
+	if order[0] != 1 {
+		t.Fatalf("expected prebuilt selective LIKE (pred 1, 2/100 hits) ranked first ahead of broad pred 0 (90/100 hits), got order=%v lutHits=%v",
+			order, cache.lutHits)
+	}
+}
+
+// Regression test: in a single part spanning multiple granules, a granule that
+// passes the cheap PREWHERE filter with zero positive dict-LIKE hits must be
+// pruned before payload decoding, while matching granules produce exact results.
+func TestLazyDictDistinct_MixedGranulesPrunePayloadBeforeDecode(t *testing.T) {
+	ctx := context.Background()
+	d, cleanup, err := treedb.OpenBackendWithCachedLeafLog(treedb.Options{Dir: t.TempDir()})
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	defer func() {
+		_ = d.Close()
+		cleanup()
+	}()
+	mgr := collections.NewCollectionManager(d)
+	var colOpts collections.CollectionOptions
+	if err := json.Unmarshal([]byte(`{
+		"document_format": "json",
+		"primary_layout": "column_shredded",
+		"column_store": {
+			"enabled": true,
+			"retained_payload": "non-column",
+			"profile_support": "benchmark-relaxed",
+			"columns": [
+				{"name": "SearchPhrase", "path": "SearchPhrase", "value_type": "string", "dictionary": true, "nullable": false, "owner": "typed_column_part"},
+				{"name": "Title", "path": "Title", "value_type": "string", "dictionary": true, "nullable": false, "owner": "typed_column_part"},
+				{"name": "URL", "path": "URL", "value_type": "string", "dictionary": true, "nullable": false, "owner": "typed_column_part"},
+				{"name": "UserID", "path": "UserID", "value_type": "int64", "nullable": false, "owner": "typed_column_part"}
+			]
+		}
+	}`), &colOpts); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if _, err := mgr.CreateCollection(&collections.CollectionMeta{Name: "mixed_granule_prune", Options: colOpts}); err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	col, err := mgr.OpenCollection("mixed_granule_prune")
+	if err != nil {
+		t.Fatalf("open col: %v", err)
+	}
+
+	// Build a single part of 16,384 rows (2 granules at DefaultRowsPerGranule=8192):
+	// - Granule 0 (rows 0..8191) passes SearchPhrase <> '' with zero Title LIKE '%Google%' hits.
+	// - Granule 1 (rows 8192..16383) has >= 2,048 distinct Title/URL entries with mixed matches.
+	const granuleRows = 8192
+	const numRows = 2 * granuleRows
+	ids := make([][]byte, 0, numRows)
+	docs := make([][]byte, 0, numRows)
+	want := make(map[string]map[int64]struct{})
+	for i := 0; i < numRows; i++ {
+		phrase := fmt.Sprintf("q%d", i%4)
+		title := fmt.Sprintf("plain item %05d", i)
+		if i >= granuleRows && i%6 == 0 {
+			title = fmt.Sprintf("Google news %05d", i)
+		}
+		url := fmt.Sprintf("https://example.org/%05d", i)
+		if i >= granuleRows && i%12 == 0 {
+			url = fmt.Sprintf("https://www.google.com/%05d", i)
+		}
+		uid := int64(500 + (i % 9))
+		ids = append(ids, []byte(fmt.Sprintf("r-%05d", i)))
+		docs = append(docs, []byte(fmt.Sprintf(`{"SearchPhrase":%q,"Title":%q,"URL":%q,"UserID":%d}`, phrase, title, url, uid)))
+		if phrase != "" && strings.Contains(title, "Google") && !strings.Contains(url, ".google.") {
+			if want[phrase] == nil {
+				want[phrase] = make(map[int64]struct{})
+			}
+			want[phrase][uid] = struct{}{}
+		}
+	}
+	if _, err := col.InsertBatch(ids, docs); err != nil {
+		t.Fatalf("InsertBatch: %v", err)
+	}
+
+	var captured collections.ColumnarBatchScanStats
+	hook := func(s collections.ColumnarBatchScanStats) {
+		captured.PartsScanned += s.PartsScanned
+		captured.PartsPruned += s.PartsPruned
+		captured.GranulesScanned += s.GranulesScanned
+		captured.GranulesPruned += s.GranulesPruned
+		captured.PreFilterGranulesPruned += s.PreFilterGranulesPruned
+	}
+	prev := columnarPreFilterStatsHook.Swap(&hook)
+	defer columnarPreFilterStatsHook.Store(prev)
+
+	q := QueryPlan{
+		Filter: And(
+			Neq(Field("SearchPhrase"), Lit(StringValue(""))),
+			And(
+				Like(Field("Title"), "%Google%"),
+				&Expr{Kind: ExprLike, Child: Field("URL"), Pattern: "%.google.%", Negated: true},
+			),
+		),
+		GroupBy: &GroupBySpec{
+			Keys: []NamedExpr{{Name: "SearchPhrase", Expr: Field("SearchPhrase")}},
+			Aggs: []AggSpec{{Name: "u", Op: AggCountDistinct, Expr: Field("UserID")}},
+		},
+	}
+	cp, err := Compile(col, mgr, q, QueryOptions{NullSemantics: NullSemanticsSQL, Workers: 1})
+	if err != nil {
+		t.Fatalf("compile: %v", err)
+	}
+	res, err := cp.Execute(ctx)
+	if err != nil {
+		t.Fatalf("execute: %v", err)
+	}
+	if len(res.Rows) != len(want) {
+		t.Fatalf("rows=%d want=%d got=%+v", len(res.Rows), len(want), res.Rows)
+	}
+	for _, row := range res.Rows {
+		k := string(row.Values[0].Bytes)
+		if gotU := row.Values[1].I64; gotU != int64(len(want[k])) {
+			t.Fatalf("key=%q distinct=%d want=%d", k, gotU, len(want[k]))
+		}
+	}
+	if captured.GranulesScanned == 0 || captured.PreFilterGranulesPruned == 0 || captured.GranulesPruned == 0 {
+		t.Fatalf("expected non-matching granule to be pruned via GranuleDictColFilter: stats=%+v", captured)
+	}
+}

@@ -250,6 +250,14 @@ type ColumnarBatchScanOptions struct {
 	// (DictArena/DictOffsets or Dict) for colName, or ok=false if unavailable.
 	// Returning false prunes the part immediately without decoding payload rows.
 	PartDictFilter func(workerID int, generation, partID uint64, partIdx int, lookup func(colName string) (ProjectedColumnSlice, bool)) bool
+	// GranuleDictColFilterCols and GranuleDictColFilter enable granule-level
+	// pruning on surviving zero-copy PREWHERE granules using dictionaries
+	// already checked by PartDictFilter. On each granule passing PreFilter,
+	// only non-skipped payload string columns listed in GranuleDictColFilterCols
+	// are decoded first and passed to GranuleDictColFilter; returning false
+	// skips decoding all remaining payload columns for that granule.
+	GranuleDictColFilterCols []string
+	GranuleDictColFilter     func(workerID int, generation, partID uint64, partIdx int, col *ProjectedColumnSlice, visible []bool) bool
 	// FilterOnlyColumns, when non-empty (len == len(columnNames)), marks columns
 	// projected solely for evaluating ZonePredicates (never read by fn for output,
 	// GROUP BY, ORDER BY, or aggregates). On any part (or granule) where every
@@ -1953,6 +1961,8 @@ func (c *Collection) ScanProjectedColumnsParallel(
 				workerID,
 				preFilterGranuleFn,
 				opts.PartDictFilter,
+				opts.GranuleDictColFilterCols,
+				opts.GranuleDictColFilter,
 				verifyPayloadData,
 				fn,
 			)

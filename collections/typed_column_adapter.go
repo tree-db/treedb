@@ -15399,6 +15399,26 @@ func typedColumnAdapterScanZeroCopyGranulesWithPreFilter(
 			return nil
 		}
 
+		refreshCacheIDsAfterRelock := func(refreshPayload bool) {
+			compactPart = cache.internPartKey(partKey)
+			partHash = hashColumnBlockPartPrefix(compactPart)
+			granuleKey.part = compactPart
+			for i := 0; i < nPre; i++ {
+				if len(skipPre) > i && skipPre[i] {
+					continue
+				}
+				preScratch.zcColIDs[i] = cache.internCol(preScratch.zcCols[i].Definition.Name)
+			}
+			if refreshPayload {
+				for i := 0; i < nPayload; i++ {
+					if len(skipPayload) > i && skipPayload[i] {
+						continue
+					}
+					payloadScratch.zcColIDs[i] = cache.internCol(payloadScratch.zcCols[i].Definition.Name)
+				}
+			}
+		}
+
 		if len(payloadDictFilterIdx) > 0 {
 			granuleKept := true
 			for _, i := range payloadDictFilterIdx {
@@ -15408,9 +15428,7 @@ func typedColumnAdapterScanZeroCopyGranulesWithPreFilter(
 						return res, err
 					}
 					lockPrune()
-					compactPart = cache.internPartKey(partKey)
-					partHash = hashColumnBlockPartPrefix(compactPart)
-					granuleKey.part = compactPart
+					refreshCacheIDsAfterRelock(true)
 				}
 				if err := decodePayloadSlot(i); err != nil {
 					return res, err
@@ -15434,9 +15452,7 @@ func typedColumnAdapterScanZeroCopyGranulesWithPreFilter(
 			}
 			remainingPayloadVerified = true
 			lockPrune()
-			compactPart = cache.internPartKey(partKey)
-			partHash = hashColumnBlockPartPrefix(compactPart)
-			granuleKey.part = compactPart
+			refreshCacheIDsAfterRelock(true)
 		}
 
 		for i := 0; i < nPayload; i++ {

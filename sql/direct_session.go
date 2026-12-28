@@ -281,15 +281,18 @@ func (s *DirectSession) execDirectCore(ctx context.Context, queryStr string, pre
 		return directResultRowsAffected(res, err)
 	}
 
+	autoParamTooManyLiterals := false
 	if (!useParams && len(args) == 0) || (useParams && len(params) == 0) {
 		tplBuf, paramsBuf := s.leaseAutoParamScratch(len(queryStr))
-		if stmt, autoParams, autoOK := parseAutoParameterizedWithCache(c.connector.cfg.parseCache, queryStr, tplBuf, paramsBuf); autoOK {
+		stmt, autoParams, autoOK, tooMany := parseAutoParameterizedWithCacheInfo(c.connector.cfg.parseCache, queryStr, tplBuf, paramsBuf)
+		if autoOK {
 			undoActive, prevInStmt, undoStart := c.beginAutocommitSessionUndo(ctx)
 			res, err := c.execDMLASTParams(ctx, stmt, autoParams)
 			c.finishAutocommitSessionUndo(undoActive, prevInStmt, undoStart, err)
 			s.releaseAutoParamScratch(tplBuf, autoParams)
 			return directResultRowsAffected(res, err)
 		}
+		autoParamTooManyLiterals = tooMany
 		s.releaseAutoParamScratch(tplBuf, paramsBuf)
 	}
 
@@ -303,7 +306,7 @@ func (s *DirectSession) execDirectCore(ctx context.Context, queryStr string, pre
 	)
 	if cached, ok := cache.Get(queryStr); ok {
 		stmt = cached
-	} else if len(queryStr) > maxAutoParamSQLLen {
+	} else if len(queryStr) > maxAutoParamSQLLen || (autoParamTooManyLiterals && len(queryStr) >= ephemeralLargeLiteralSQLMinLen) {
 		cloned := strings.Clone(queryStr)
 		arena := acquireParserLitArena()
 		stmt, err = parseSQLWithLitArena(cloned, true, arena)
@@ -386,9 +389,11 @@ func (s *DirectSession) openDriverRowsCore(ctx context.Context, queryStr string,
 			}
 			return c.querySessionShow(ctx, showKind, rawArgs)
 		}
+		autoParamTooManyLiterals := false
 		if (!useParams && len(args) == 0) || (useParams && len(params) == 0) {
 			tplBuf, paramsBuf := s.leaseAutoParamScratch(len(queryStr))
-			if autoStmt, autoParams, autoOK := parseAutoParameterizedWithCache(c.connector.cfg.parseCache, queryStr, tplBuf, paramsBuf); autoOK {
+			autoStmt, autoParams, autoOK, tooMany := parseAutoParameterizedWithCacheInfo(c.connector.cfg.parseCache, queryStr, tplBuf, paramsBuf)
+			if autoOK {
 				undoActive, prevInStmt, undoStart := c.beginAutocommitSessionUndo(ctx)
 				prevPool := c.sessionSettingsCache.poolQueryRows
 				c.sessionSettingsCache.poolQueryRows = true
@@ -398,6 +403,7 @@ func (s *DirectSession) openDriverRowsCore(ctx context.Context, queryStr string,
 				s.releaseAutoParamScratch(tplBuf, autoParams)
 				return rows, err
 			}
+			autoParamTooManyLiterals = tooMany
 			s.releaseAutoParamScratch(tplBuf, paramsBuf)
 		}
 		cache := c.connector.cfg.parseCache
@@ -407,7 +413,7 @@ func (s *DirectSession) openDriverRowsCore(ctx context.Context, queryStr string,
 		var err error
 		if cached, ok := cache.Get(queryStr); ok {
 			stmt = cached
-		} else if len(queryStr) > maxAutoParamSQLLen {
+		} else if len(queryStr) > maxAutoParamSQLLen || (autoParamTooManyLiterals && len(queryStr) >= ephemeralLargeLiteralSQLMinLen) {
 			cloned := strings.Clone(queryStr)
 			arena := acquireParserLitArena()
 			stmt, err = parseSQLWithLitArena(cloned, true, arena)

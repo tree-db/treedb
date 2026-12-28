@@ -9,10 +9,11 @@ import (
 )
 
 const (
-	maxAutoParamSQLLen    = 4096
-	maxAutoParamLiterals  = 16
-	maxAutoParamStringLen = 256
-	autoParamStackTplSize = 512
+	maxAutoParamSQLLen             = 4096
+	maxAutoParamLiterals           = 16
+	maxAutoParamStringLen          = 256
+	autoParamStackTplSize          = 512
+	ephemeralLargeLiteralSQLMinLen = 512
 )
 
 var autoParamPlaceholders = [maxAutoParamLiterals]string{
@@ -217,9 +218,14 @@ func scanFloatToken(s string, pos int) (int, bool) {
 // ok = false so the caller falls back to the exact SQL parser with identical
 // semantics and error messages.
 func normalizeSimpleSQLTemplate(sqlStr string, tplBuf []byte, paramsBuf []ParamValue) (tpl []byte, params []ParamValue, ok bool) {
+	tpl, params, ok, _ = normalizeSimpleSQLTemplateInfo(sqlStr, tplBuf, paramsBuf)
+	return tpl, params, ok
+}
+
+func normalizeSimpleSQLTemplateInfo(sqlStr string, tplBuf []byte, paramsBuf []ParamValue) (tpl []byte, params []ParamValue, ok bool, tooManyLiterals bool) {
 	n := len(sqlStr)
 	if n == 0 || n > maxAutoParamSQLLen || !isTriviallySingleStatement(sqlStr) {
-		return tplBuf[:0], paramsBuf[:0], false
+		return tplBuf[:0], paramsBuf[:0], false, false
 	}
 
 	i := 0
@@ -227,7 +233,7 @@ func normalizeSimpleSQLTemplate(sqlStr string, tplBuf []byte, paramsBuf []ParamV
 		i++
 	}
 	if i >= n || !isASCIIIdentStart(sqlStr[i]) {
-		return tplBuf[:0], paramsBuf[:0], false
+		return tplBuf[:0], paramsBuf[:0], false, false
 	}
 	kwStart := i
 	for i < n && isASCIIIdentChar(sqlStr[i]) {
@@ -247,10 +253,10 @@ func normalizeSimpleSQLTemplate(sqlStr string, tplBuf []byte, paramsBuf []ParamV
 		case eqUpperASCII(firstWord, "DELETE"):
 			stmtKind = autoParamStmtDelete
 		default:
-			return tplBuf[:0], paramsBuf[:0], false
+			return tplBuf[:0], paramsBuf[:0], false, false
 		}
 	default:
-		return tplBuf[:0], paramsBuf[:0], false
+		return tplBuf[:0], paramsBuf[:0], false, false
 	}
 
 	tpl = tplBuf[:0]
@@ -305,7 +311,11 @@ func normalizeSimpleSQLTemplate(sqlStr string, tplBuf []byte, paramsBuf []ParamV
 					goto bail
 				}
 				rawStr := sqlStr[strStart:j]
-				if len(rawStr) > maxAutoParamStringLen || len(params) >= maxAutoParamLiterals {
+				if len(params) >= maxAutoParamLiterals {
+					tooManyLiterals = true
+					goto bail
+				}
+				if len(rawStr) > maxAutoParamStringLen {
 					goto bail
 				}
 				tpl = append(tpl, sqlStr[copyFrom:i]...)
@@ -466,6 +476,7 @@ func normalizeSimpleSQLTemplate(sqlStr string, tplBuf []byte, paramsBuf []ParamV
 					goto bail
 				}
 				if len(params) >= maxAutoParamLiterals {
+					tooManyLiterals = true
 					goto bail
 				}
 				tpl = append(tpl, sqlStr[copyFrom:dStart]...)
@@ -526,6 +537,7 @@ func normalizeSimpleSQLTemplate(sqlStr string, tplBuf []byte, paramsBuf []ParamV
 						goto bail
 					}
 					if len(params) >= maxAutoParamLiterals {
+						tooManyLiterals = true
 						goto bail
 					}
 					tpl = append(tpl, sqlStr[copyFrom:i]...)
@@ -597,13 +609,13 @@ func normalizeSimpleSQLTemplate(sqlStr string, tplBuf []byte, paramsBuf []ParamV
 	if copyFrom < n {
 		tpl = append(tpl, sqlStr[copyFrom:]...)
 	}
-	return tpl, params, true
+	return tpl, params, true, false
 
 bail:
 	if len(params) > 0 {
 		clear(params)
 	}
-	return tplBuf[:0], params[:0], false
+	return tplBuf[:0], params[:0], false, tooManyLiterals
 }
 
 // parseAutoParameterizedWithCache attempts to normalize scalar literals in
@@ -618,6 +630,16 @@ func parseAutoParameterizedWithCache(
 	tplBuf []byte,
 	paramsBuf []ParamValue,
 ) (Stmt, []ParamValue, bool) {
+	stmt, params, ok, _ := parseAutoParameterizedWithCacheInfo(cache, ephemeral, tplBuf, paramsBuf)
+	return stmt, params, ok
+}
+
+func parseAutoParameterizedWithCacheInfo(
+	cache *ParseCache,
+	ephemeral string,
+	tplBuf []byte,
+	paramsBuf []ParamValue,
+) (Stmt, []ParamValue, bool, bool) {
 	if cache == nil {
 		cache = defaultParseCache
 	}
@@ -625,23 +647,23 @@ func parseAutoParameterizedWithCache(
 	if cap(tplBuf) < len(ephemeral)+32 && len(ephemeral)+32 <= len(stackTpl) {
 		tplBuf = stackTpl[:0]
 	}
-	tpl, params, ok := normalizeSimpleSQLTemplate(ephemeral, tplBuf, paramsBuf)
+	tpl, params, ok, tooManyLiterals := normalizeSimpleSQLTemplateInfo(ephemeral, tplBuf, paramsBuf)
 	if !ok || len(tpl) == 0 {
 		clear(params)
-		return nil, params[:0], false
+		return nil, params[:0], false, tooManyLiterals
 	}
 	tplStr := unsafe.String(unsafe.SliceData(tpl), len(tpl))
 	if stmt, hit := cache.Get(tplStr); hit {
-		return stmt, params, true
+		return stmt, params, true, false
 	}
 	ownedTpl := string(tpl)
 	stmt, err := parseSQL(ownedTpl, true)
 	if err != nil || stmtNumParams(stmt) != len(params) {
 		clear(params)
-		return nil, params[:0], false
+		return nil, params[:0], false, false
 	}
 	cache.putOwned(ownedTpl, stmt)
-	return stmt, params, true
+	return stmt, params, true, false
 }
 
 // ParseEphemeralAutoParam parses an ephemeral SQL string using this Connector's

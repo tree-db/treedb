@@ -1,0 +1,596 @@
+package objstore
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	treedb "treedb.dev"
+)
+
+func openStagingTestDB(t *testing.T, dir string) *treedb.DB {
+	t.Helper()
+	opts := treedb.OptionsForEmbedded(treedb.ProfileCommandWALDurable, dir)
+	opts.ValueLog.PointerThreshold = 64
+	d, err := treedb.Open(opts)
+	if err != nil {
+		t.Fatalf("treedb.Open(%q): %v", dir, err)
+	}
+	if err := d.SetSync([]byte("seed"), bytes.Repeat([]byte("staging-"), 32)); err != nil {
+		_ = d.Close()
+		t.Fatalf("SetSync: %v", err)
+	}
+	return d
+}
+
+func TestStageSnapshot_DetectsNewImmutableSegmentBeforeIndexCopy(t *testing.T) {
+	ctx := context.Background()
+	srcDir := t.TempDir()
+	dstDir := t.TempDir()
+	vlogDir := filepath.Join(srcDir, "value_vlog")
+	if err := os.MkdirAll(vlogDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(srcDir, "index.db"), []byte("root-v1"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(vlogDir, "value-l0-000001.log"), []byte("seg-1"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Create a new immutable .log segment and publish a new index.db referencing
+	// it after the initial walkSnapshotFiles but before index.db is copied.
+	injected := false
+	err := populateSnapshotStageOnceWithHook(ctx, srcDir, dstDir, func() {
+		injected = true
+		if err := os.WriteFile(filepath.Join(vlogDir, "value-l0-000002.log"), []byte("seg-2"), 0o600); err != nil {
+			t.Errorf("write seg-2: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(srcDir, "index.db"), []byte("root-v2-refs-seg-2"), 0o600); err != nil {
+			t.Errorf("update index.db: %v", err)
+		}
+	})
+	if !injected {
+		t.Fatal("expected hook to execute")
+	}
+	if err == nil || !strings.Contains(err.Error(), "immutable") {
+		t.Fatalf("expected immutable file inventory change error, got: %v", err)
+	}
+
+	// Retry (without interleaving) must succeed and include the new segment + root-v2.
+	if err := clearDirContents(dstDir); err != nil {
+		t.Fatal(err)
+	}
+	if err := populateSnapshotStageOnceWithHook(ctx, srcDir, dstDir, nil); err != nil {
+		t.Fatalf("retry populateSnapshotStageOnceWithHook: %v", err)
+	}
+	gotIdx, err := os.ReadFile(filepath.Join(dstDir, "index.db"))
+	if err != nil || string(gotIdx) != "root-v2-refs-seg-2" {
+		t.Fatalf("staged index.db = (%q, %v), want root-v2-refs-seg-2", gotIdx, err)
+	}
+	gotSeg2, err := os.ReadFile(filepath.Join(dstDir, "value_vlog", "value-l0-000002.log"))
+	if err != nil || string(gotSeg2) != "seg-2" {
+		t.Fatalf("staged seg-2 = (%q, %v), want seg-2", gotSeg2, err)
+	}
+}
+
+func TestStageSnapshot_DetectsImmutableSegmentGrowth(t *testing.T) {
+	ctx := context.Background()
+	srcDir := t.TempDir()
+	dstDir := t.TempDir()
+	vlogDir := filepath.Join(srcDir, "value_vlog")
+	if err := os.MkdirAll(vlogDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(srcDir, "index.db"), []byte("root-v1"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	segPath := filepath.Join(vlogDir, "value-l0-000001.log")
+	if err := os.WriteFile(segPath, []byte("seg-1"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	err := populateSnapshotStageOnceWithHook(ctx, srcDir, dstDir, func() {
+		if err := os.WriteFile(segPath, []byte("seg-1-appended-bytes"), 0o600); err != nil {
+			t.Errorf("grow seg-1: %v", err)
+		}
+	})
+	if err != nil {
+		return
+	}
+	got, rErr := os.ReadFile(filepath.Join(dstDir, "value_vlog", "value-l0-000001.log"))
+	if rErr != nil || string(got) != "seg-1-appended-bytes" {
+		t.Fatalf("staged seg-1 = (%q, %v), want seg-1-appended-bytes", got, rErr)
+	}
+}
+
+func TestStageSnapshot_CopiesLogSegmentsAndResolvesSymlinkedDBDir(t *testing.T) {
+	ctx := context.Background()
+	realDir := t.TempDir()
+	vlogDir := filepath.Join(realDir, "value_vlog")
+	colDir := filepath.Join(realDir, "column_assets")
+	if err := os.MkdirAll(vlogDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(colDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(realDir, "index.db"), []byte("root-v1"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	logSrc := filepath.Join(vlogDir, "value-l0-000001.log")
+	if err := os.WriteFile(logSrc, []byte("seg-1"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	tcaSrc := filepath.Join(colDir, "part-000001.tca")
+	if err := os.WriteFile(tcaSrc, []byte("asset-1"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	linkDir := filepath.Join(t.TempDir(), "db-symlink")
+	if err := os.Symlink(realDir, linkDir); err != nil {
+		t.Fatalf("symlink: %v", err)
+	}
+	stageDir := t.TempDir()
+	resolved, err := filepath.EvalSymlinks(filepath.Clean(linkDir))
+	if err != nil {
+		t.Fatalf("EvalSymlinks: %v", err)
+	}
+	if err := populateSnapshotStageOnce(ctx, resolved, stageDir); err != nil {
+		t.Fatalf("populateSnapshotStageOnce: %v", err)
+	}
+
+	// .log must be copied (not hardlinked) so later live appends cannot mutate staged bytes.
+	logDst := filepath.Join(stageDir, "value_vlog", "value-l0-000001.log")
+	srcLogInfo, err := os.Stat(logSrc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dstLogInfo, err := os.Stat(logDst)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if os.SameFile(srcLogInfo, dstLogInfo) {
+		t.Fatal("expected .log segment to be copied, not hardlinked")
+	}
+	f, err := os.OpenFile(logSrc, os.O_WRONLY|os.O_APPEND, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteString("-appended"); err != nil {
+		_ = f.Close()
+		t.Fatal(err)
+	}
+	_ = f.Close()
+	gotLog, err := os.ReadFile(logDst)
+	if err != nil || string(gotLog) != "seg-1" {
+		t.Fatalf("staged .log mutated after live append: got=%q err=%v", gotLog, err)
+	}
+
+	// Write-once .tca column asset stays hardlinked.
+	tcaDst := filepath.Join(stageDir, "column_assets", "part-000001.tca")
+	srcTCAInfo, err := os.Stat(tcaSrc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dstTCAInfo, err := os.Stat(tcaDst)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !os.SameFile(srcTCAInfo, dstTCAInfo) {
+		t.Fatal("expected write-once .tca asset to be hardlinked")
+	}
+
+	// Exercise StageSnapshotDir end-to-end on a live symlinked TreeDB directory.
+	realDBDir := filepath.Join(t.TempDir(), "real-db")
+	d := openStagingTestDB(t, realDBDir)
+	defer func() { _ = d.Close() }()
+	symDBDir := filepath.Join(t.TempDir(), "db-link")
+	if err := os.Symlink(realDBDir, symDBDir); err != nil {
+		t.Fatalf("symlink db dir: %v", err)
+	}
+	staged, cleanup, err := StageSnapshotDir(ctx, symDBDir, StageDirOptions{
+		Checkpoint: func(context.Context) error { return d.Checkpoint() },
+	})
+	if err != nil {
+		t.Fatalf("StageSnapshotDir on symlinked dbDir: %v", err)
+	}
+	defer cleanup()
+	if _, err := os.Stat(filepath.Join(staged, "index.db")); err != nil {
+		t.Fatalf("expected index.db in staged symlink snapshot: %v", err)
+	}
+}
+
+func TestStageSnapshot_BudgetAndOptions(t *testing.T) {
+	ctx := context.Background()
+	stagingRoot := filepath.Join(t.TempDir(), "stage-root")
+	if err := os.MkdirAll(stagingRoot, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	dbDir := filepath.Join(t.TempDir(), "live-db")
+	d := openStagingTestDB(t, dbDir)
+	defer func() { _ = d.Close() }()
+
+	// Explicit StagingRoot placement, prefix, and cleanup.
+	checkpointCalled := false
+	staged, cleanup, err := StageSnapshotDir(ctx, dbDir, StageDirOptions{
+		StagingRoot: stagingRoot,
+		Checkpoint: func(context.Context) error {
+			checkpointCalled = true
+			return d.Checkpoint()
+		},
+	})
+	if err != nil {
+		t.Fatalf("StageSnapshotDir: %v", err)
+	}
+	if !checkpointCalled {
+		t.Fatal("expected Checkpoint callback to run")
+	}
+	parentInfo, pErr := os.Stat(filepath.Dir(staged))
+	rootInfo, rErr := os.Stat(stagingRoot)
+	if pErr != nil || rErr != nil || !os.SameFile(parentInfo, rootInfo) {
+		cleanup()
+		t.Fatalf("staged dir %q not created inside stagingRoot %q (parentErr=%v rootErr=%v)", staged, stagingRoot, pErr, rErr)
+	}
+	if !strings.HasPrefix(filepath.Base(staged), snapshotStageDirPrefix) {
+		cleanup()
+		t.Fatalf("staged dir %q missing prefix %q", staged, snapshotStageDirPrefix)
+	}
+	cleanup()
+	if _, err := os.Stat(staged); !os.IsNotExist(err) {
+		t.Fatalf("expected staged dir %q removed on cleanup, err=%v", staged, err)
+	}
+
+	// Enforce MaxBytes: tiny budget must fail with ErrStagingBudgetExceeded and clean up.
+	beforeEntries, err := os.ReadDir(stagingRoot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stagedOver, cleanupOver, err := StageSnapshotDir(ctx, dbDir, StageDirOptions{
+		StagingRoot: stagingRoot,
+		MaxBytes:    8,
+		Checkpoint:  func(context.Context) error { return d.Checkpoint() },
+	}); err == nil {
+		cleanupOver()
+		t.Fatalf("expected ErrStagingBudgetExceeded for 8-byte cap, got dir=%q", stagedOver)
+	} else if !errors.Is(err, ErrStagingBudgetExceeded) {
+		t.Fatalf("expected ErrStagingBudgetExceeded, got %v", err)
+	}
+	afterEntries, err := os.ReadDir(stagingRoot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(afterEntries) != len(beforeEntries) {
+		t.Fatalf("stagingRoot leaked temp dir on budget failure: before=%d after=%d", len(beforeEntries), len(afterEntries))
+	}
+
+	// Verify hardlinked .tca assets consume 0 copied bytes in MaxBytes estimate.
+	srcDir := t.TempDir()
+	dstDir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(srcDir, "column_assets"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(srcDir, "index.db"), []byte("idx"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(srcDir, "column_assets", "big.tca"), bytes.Repeat([]byte("t"), 1024), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := populateSnapshotStageOnceWithHookAndBudget(ctx, srcDir, dstDir, 16, nil); err != nil {
+		t.Fatalf("expected hardlinked .tca to consume 0 copied bytes, got err=%v", err)
+	}
+
+	// Verify streaming byte budget also fails cleanly during copyFileWithDigest.
+	streamSrc := t.TempDir()
+	streamDst := t.TempDir()
+	if err := os.WriteFile(filepath.Join(streamSrc, "index.db"), bytes.Repeat([]byte("a"), 64), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	budget := &stagingByteBudget{max: 32}
+	buf := make([]byte, 16)
+	if _, err := copyFileWithDigest(ctx, "index.db", filepath.Join(streamSrc, "index.db"), filepath.Join(streamDst, "index.db"), buf, budget); !errors.Is(err, ErrStagingBudgetExceeded) {
+		t.Fatalf("expected streaming copy ErrStagingBudgetExceeded, got %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(streamDst, "index.db")); !os.IsNotExist(err) {
+		t.Fatalf("expected partial dst file removed on budget error, stat err=%v", err)
+	}
+
+	// Error cases: empty dbDir, negative MaxBytes, checkpoint error, cancelled ctx.
+	if _, _, err := StageSnapshotDir(ctx, "  ", StageDirOptions{}); err == nil {
+		t.Fatal("expected error for empty dbDir")
+	}
+	if _, _, err := StageSnapshotDir(ctx, dbDir, StageDirOptions{MaxBytes: -1}); err == nil {
+		t.Fatal("expected error for negative MaxBytes")
+	}
+	sentinel := errors.New("checkpoint boom")
+	if _, _, err := StageSnapshotDir(ctx, dbDir, StageDirOptions{
+		Checkpoint: func(context.Context) error { return sentinel },
+	}); !errors.Is(err, sentinel) {
+		t.Fatalf("expected checkpoint error %v, got %v", sentinel, err)
+	}
+	cancelledCtx, cancel := context.WithCancel(ctx)
+	cancel()
+	if _, _, err := StageSnapshotDir(cancelledCtx, dbDir, StageDirOptions{}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got %v", err)
+	}
+}
+
+func TestStageSnapshot_ClosedDBFastPath(t *testing.T) {
+	ctx := context.Background()
+	dbDir := filepath.Join(t.TempDir(), "closed-db")
+	d := openStagingTestDB(t, dbDir)
+	if err := d.Checkpoint(); err != nil {
+		_ = d.Close()
+		t.Fatal(err)
+	}
+	if err := d.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	stagingRoot := filepath.Join(t.TempDir(), "stage")
+	staged, cleanup, err := StageSnapshotDir(ctx, dbDir, StageDirOptions{StagingRoot: stagingRoot})
+	if err != nil {
+		t.Fatalf("StageSnapshotDir(closed): %v", err)
+	}
+	defer cleanup()
+	if _, err := os.Stat(filepath.Join(staged, "index.db")); err != nil {
+		t.Fatalf("expected index.db in staged closed snapshot: %v", err)
+	}
+}
+
+func TestStageSnapshot_RejectsStagingInsideDBDir(t *testing.T) {
+	ctx := context.Background()
+	dbDir := filepath.Join(t.TempDir(), "db")
+	d := openStagingTestDB(t, dbDir)
+	defer func() { _ = d.Close() }()
+
+	if err := ValidateStagingRootAgainstDirs("", []string{dbDir}); err != nil {
+		t.Fatalf("empty stagingRoot should be valid: %v", err)
+	}
+	otherDB := filepath.Join(t.TempDir(), "other-db")
+	if err := ValidateStagingRootAgainstDirs(filepath.Join(otherDB, "nested"), []string{dbDir, otherDB}); err == nil {
+		t.Fatal("expected ValidateStagingRootAgainstDirs to reject nested path under second dbDir")
+	}
+
+	// stagingRoot == dbDir must be rejected without running Checkpoint or creating temp dirs inside dbDir.
+	before, err := os.ReadDir(dbDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkpointCalled := false
+	if dir, cleanup, err := StageSnapshotDir(ctx, dbDir, StageDirOptions{
+		StagingRoot: dbDir,
+		Checkpoint: func(context.Context) error {
+			checkpointCalled = true
+			return d.Checkpoint()
+		},
+	}); err == nil {
+		cleanup()
+		t.Fatalf("expected error for stagingRoot == dbDir, got dir=%q", dir)
+	}
+	if checkpointCalled {
+		t.Fatal("expected Checkpoint not to run when stagingRoot is rejected")
+	}
+	after, err := os.ReadDir(dbDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(after) != len(before) {
+		t.Fatalf("unexpected entries created in dbDir: before=%d after=%d", len(before), len(after))
+	}
+
+	// stagingRoot == <dbDir>/sub (non-existent) must be rejected without creating sub.
+	nested := filepath.Join(dbDir, "staging-sub")
+	if dir, cleanup, err := StageSnapshotDir(ctx, dbDir, StageDirOptions{
+		StagingRoot: nested,
+		Checkpoint:  func(context.Context) error { return d.Checkpoint() },
+	}); err == nil {
+		cleanup()
+		t.Fatalf("expected error for nested stagingRoot %q, got dir=%q", nested, dir)
+	}
+	if _, err := os.Stat(nested); !os.IsNotExist(err) {
+		t.Fatalf("expected nested stagingRoot %q not created inside dbDir, stat err=%v", nested, err)
+	}
+
+	// Symlink resolving to dbDir (or beneath it) must also be rejected.
+	symToDB := filepath.Join(t.TempDir(), "db-link")
+	if err := os.Symlink(dbDir, symToDB); err != nil {
+		t.Fatal(err)
+	}
+	if dir, cleanup, err := StageSnapshotDir(ctx, dbDir, StageDirOptions{
+		StagingRoot: symToDB,
+		Checkpoint:  func(context.Context) error { return d.Checkpoint() },
+	}); err == nil {
+		cleanup()
+		t.Fatalf("expected error for symlinked stagingRoot == dbDir, got dir=%q", dir)
+	}
+	if dir, cleanup, err := StageSnapshotDir(ctx, dbDir, StageDirOptions{
+		StagingRoot: filepath.Join(symToDB, "sub"),
+		Checkpoint:  func(context.Context) error { return d.Checkpoint() },
+	}); err == nil {
+		cleanup()
+		t.Fatalf("expected error for symlinked nested stagingRoot, got dir=%q", dir)
+	}
+}
+
+func TestSweepStaleSnapshotStageDirs(t *testing.T) {
+	if !stageDirLockSupported {
+		t.Skip("stage directory locking unsupported on this platform")
+	}
+
+	// Empty stagingRoot is a safe no-op (must never touch OS temp dir).
+	if removed, err := SweepStaleSnapshotStageDirs(""); err != nil || removed != 0 {
+		t.Fatalf("SweepStaleSnapshotStageDirs(\"\") = (%d, %v), want (0, nil)", removed, err)
+	}
+
+	stagingRoot := filepath.Join(t.TempDir(), "stage-root")
+	if err := os.MkdirAll(stagingRoot, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	// Unrelated entries, prefixed regular file, and prefixed symlink must be preserved.
+	unrelatedDir := filepath.Join(stagingRoot, "keep-dir")
+	unrelatedFile := filepath.Join(stagingRoot, "keep.txt")
+	prefixedFile := filepath.Join(stagingRoot, "treedb-snap-file")
+	targetOutside := filepath.Join(t.TempDir(), "outside-dir")
+	symlinkSnap := filepath.Join(stagingRoot, "treedb-snap-symlink")
+	for _, d := range []string{unrelatedDir, targetOutside} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(unrelatedFile, []byte("keep"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(prefixedFile, []byte("keep-file"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(targetOutside, symlinkSnap); err != nil {
+		t.Fatal(err)
+	}
+
+	// (a) Actively locked marked dir must NOT be deleted.
+	activeDir := filepath.Join(stagingRoot, "treedb-snap-active")
+	if err := os.MkdirAll(activeDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	unlockActive, err := acquireStageDirLock(activeDir)
+	if err != nil {
+		t.Fatalf("acquireStageDirLock: %v", err)
+	}
+	defer unlockActive()
+	if err := os.WriteFile(filepath.Join(activeDir, "index.db"), []byte("live"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// (b) Unlocked orphaned dirs with exact owner marker MUST be deleted.
+	orphaned1 := filepath.Join(stagingRoot, "treedb-snap-orphaned-1")
+	orphaned2 := filepath.Join(stagingRoot, "treedb-snap-orphaned-2")
+	for _, d := range []string{orphaned1, orphaned2} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(d, snapshotStageLockFileName), []byte(stageOwnerMarker), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(orphaned1, "partial.log"), []byte("stale"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// (c) Unlocked dir with UNMARKED LOCK file must NOT be deleted.
+	unmarkedLockDir := filepath.Join(stagingRoot, "treedb-snap-unmarked-lock")
+	if err := os.MkdirAll(unmarkedLockDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(unmarkedLockDir, snapshotStageLockFileName), []byte("other-owner\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// (d) LOCK-less dir (even aged far into the past) must NEVER be deleted.
+	oldTime := time.Now().Add(-24 * time.Hour)
+	agedNoLock := filepath.Join(stagingRoot, "treedb-snap-aged-nolock")
+	if err := os.MkdirAll(agedNoLock, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(agedNoLock, oldTime, oldTime); err != nil {
+		t.Fatal(err)
+	}
+
+	// Verify clearDirContents preserves the owner LOCK file.
+	tmpClear := t.TempDir()
+	if err := os.WriteFile(filepath.Join(tmpClear, snapshotStageLockFileName), []byte(stageOwnerMarker), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(tmpClear, "index.db"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := clearDirContents(tmpClear); err != nil {
+		t.Fatalf("clearDirContents: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(tmpClear, snapshotStageLockFileName)); err != nil {
+		t.Fatalf("expected clearDirContents to preserve LOCK: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(tmpClear, "index.db")); !os.IsNotExist(err) {
+		t.Fatalf("expected clearDirContents to remove index.db, err=%v", err)
+	}
+
+	// Holding exclusive staging root lock causes sweeper to skip cleanly.
+	releaseRootEx, acquired, err := acquireStagingRootLock(stagingRoot, true)
+	if err != nil || !acquired {
+		t.Fatalf("acquireStagingRootLock(exclusive): acquired=%t err=%v", acquired, err)
+	}
+	if removed, err := SweepStaleSnapshotStageDirs(stagingRoot); err != nil || removed != 0 {
+		releaseRootEx()
+		t.Fatalf("expected sweeper skip while root lock held, got (%d, %v)", removed, err)
+	}
+	releaseRootEx()
+	if _, err := os.Stat(orphaned1); err != nil {
+		t.Fatalf("expected sweeper to skip while exclusive root lock is held, err=%v", err)
+	}
+
+	// Now sweep with free root lock.
+	removed, err := SweepStaleSnapshotStageDirs(stagingRoot)
+	if err != nil {
+		t.Fatalf("SweepStaleSnapshotStageDirs: %v", err)
+	}
+	if removed != 2 {
+		t.Fatalf("SweepStaleSnapshotStageDirs removed = %d, want 2", removed)
+	}
+
+	for _, kept := range []string{unrelatedDir, unrelatedFile, prefixedFile, targetOutside, symlinkSnap, activeDir, unmarkedLockDir, agedNoLock} {
+		if _, err := os.Lstat(kept); err != nil {
+			t.Fatalf("expected %q preserved, lstat err=%v", kept, err)
+		}
+	}
+	for _, gone := range []string{orphaned1, orphaned2} {
+		if _, err := os.Stat(gone); !os.IsNotExist(err) {
+			t.Fatalf("expected marked unlocked orphaned dir %q removed, stat err=%v", gone, err)
+		}
+	}
+
+	// (e) Explicit os.TempDir() (direct, symlinked, or relative TMPDIR) must NOT be swept.
+	tmpRoot := filepath.Join(t.TempDir(), "fake-os-tmp")
+	if err := os.MkdirAll(tmpRoot, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	victim := filepath.Join(tmpRoot, "treedb-snap-other-proc")
+	if err := os.MkdirAll(victim, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(victim, snapshotStageLockFileName), []byte(stageOwnerMarker), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	symToTmp := filepath.Join(t.TempDir(), "tmp-symlink")
+	if err := os.Symlink(tmpRoot, symToTmp); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("TMPDIR", tmpRoot)
+	if removed, err := SweepStaleSnapshotStageDirs(tmpRoot); err != nil || removed != 0 {
+		t.Fatalf("SweepStaleSnapshotStageDirs(tmpRoot) = (%d, %v), want (0, nil)", removed, err)
+	}
+	if removed, err := SweepStaleSnapshotStageDirs(symToTmp); err != nil || removed != 0 {
+		t.Fatalf("SweepStaleSnapshotStageDirs(symToTmp) = (%d, %v), want (0, nil)", removed, err)
+	}
+
+	origWD, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	relTmp, err := filepath.Rel(origWD, tmpRoot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("TMPDIR", relTmp)
+	if removed, err := SweepStaleSnapshotStageDirs(tmpRoot); err != nil || removed != 0 {
+		t.Fatalf("SweepStaleSnapshotStageDirs(relTmp) = (%d, %v), want (0, nil)", removed, err)
+	}
+	if _, err := os.Stat(victim); err != nil {
+		t.Fatalf("expected os.TempDir() entry preserved across direct/symlink/relative TMPDIR checks, err=%v", err)
+	}
+}

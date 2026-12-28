@@ -558,6 +558,66 @@ func TestDocumentConstraintsSQLWriteGuard(t *testing.T) {
 		t.Fatalf("extended populated types = %v, want [INTEGER ...]", got)
 	}
 
+	// Also verify the transactional loader (loadCollectionToMemTableInTx) preserves
+	// declared SQL types for both LIMIT 0 and populated rows.
+	txExt, err := db.Begin()
+	if err != nil {
+		t.Fatalf("Begin(txExt): %v", err)
+	}
+	txEmptyRows, err := txExt.Query(`SELECT age, row_number() OVER () AS rn FROM doc_typed_win LIMIT 0`)
+	if err != nil {
+		_ = txExt.Rollback()
+		t.Fatalf("tx extended LIMIT 0 query: %v", err)
+	}
+	txEmptyTypes, err := txEmptyRows.ColumnTypes()
+	_ = txEmptyRows.Close()
+	if err != nil {
+		_ = txExt.Rollback()
+		t.Fatalf("tx extended LIMIT 0 ColumnTypes(): %v", err)
+	}
+	if len(txEmptyTypes) != 2 || txEmptyTypes[0].DatabaseTypeName() != "INTEGER" {
+		_ = txExt.Rollback()
+		got := make([]string, len(txEmptyTypes))
+		for i, ct := range txEmptyTypes {
+			got[i] = ct.DatabaseTypeName()
+		}
+		t.Fatalf("tx extended LIMIT 0 types = %v, want [INTEGER ...]", got)
+	}
+	txPopRows, err := txExt.Query(`SELECT age, row_number() OVER () AS rn FROM doc_typed_win`)
+	if err != nil {
+		_ = txExt.Rollback()
+		t.Fatalf("tx extended populated query: %v", err)
+	}
+	txPopTypes, err := txPopRows.ColumnTypes()
+	if err != nil {
+		_ = txPopRows.Close()
+		_ = txExt.Rollback()
+		t.Fatalf("tx extended populated ColumnTypes(): %v", err)
+	}
+	if !txPopRows.Next() {
+		_ = txPopRows.Close()
+		_ = txExt.Rollback()
+		t.Fatal("tx extended populated query returned 0 rows, want 1")
+	}
+	var txAge, txRN int64
+	if err := txPopRows.Scan(&txAge, &txRN); err != nil {
+		_ = txPopRows.Close()
+		_ = txExt.Rollback()
+		t.Fatalf("tx extended populated Scan: %v", err)
+	}
+	_ = txPopRows.Close()
+	_ = txExt.Rollback()
+	if txAge != 42 || txRN != 1 {
+		t.Fatalf("tx extended populated row = (%d, %d), want (42, 1)", txAge, txRN)
+	}
+	if len(txPopTypes) != 2 || txPopTypes[0].DatabaseTypeName() != "INTEGER" {
+		got := make([]string, len(txPopTypes))
+		for i, ct := range txPopTypes {
+			got[i] = ct.DatabaseTypeName()
+		}
+		t.Fatalf("tx extended populated types = %v, want [INTEGER ...]", got)
+	}
+
 	// 19. View over a constrained document collection with nil DeclaredColumns
 	//     must inherit declared SQL type (integer / int4) and NOT NULL in both
 	//     pg_attribute and information_schema.columns.

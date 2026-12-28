@@ -7308,6 +7308,7 @@ func loadCollectionToMemTableInTx(
 			tbl.hidden[docColIdx] = true
 		}
 		markMemTablePGArrayCols(tbl, meta.Options.RowSchema)
+		applyCollectionMemTableTypes(tbl, meta)
 
 		var scanned int64
 		truncated, err := tx.Scan(name, scanLimit, func(rec collections.DocumentRecord) (bool, error) {

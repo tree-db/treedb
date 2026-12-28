@@ -2978,6 +2978,34 @@ func navigateNestedValue(v query.Value, subPath string) query.Value {
 	return cur
 }
 
+func applyCollectionMemTableTypes(tbl *memTable, meta collections.CollectionMeta) {
+	if tbl == nil {
+		return
+	}
+	if schema := meta.Options.RowSchema; schema != nil {
+		for _, column := range schema.Columns {
+			if slot, ok := tbl.colIndex[column.Name]; ok {
+				setMemScalarType(&tbl.scalarTypes, slot, sqlTypeToMemScalarString(TypeFromRowColumn(column)))
+				if st := canonicalRowColumnSQLType(column); st != "" {
+					setMemScalarType(&tbl.dbTypes, slot, st)
+				}
+			}
+		}
+		return
+	}
+	if dc := meta.Options.DocumentConstraints; dc != nil && len(dc.Columns) > 0 {
+		for _, cc := range dc.Columns {
+			if slot, ok := tbl.colIndex[cc.Name]; ok {
+				column := cc.ToRowColumnDef()
+				setMemScalarType(&tbl.scalarTypes, slot, sqlTypeToMemScalarString(TypeFromRowColumn(column)))
+				if st := canonicalRowColumnSQLType(column); st != "" {
+					setMemScalarType(&tbl.dbTypes, slot, st)
+				}
+			}
+		}
+	}
+}
+
 func (ec *extendedExecCtx) loadCollectionToMemTable(col *collections.Collection, name, alias string) (*memTable, error) {
 	meta := col.Meta()
 	if isExplicitZeroColumnTable(meta) {
@@ -3053,26 +3081,7 @@ func (ec *extendedExecCtx) loadCollectionToMemTable(col *collections.Collection,
 		}
 		markMemTablePGArrayCols(tbl, meta.Options.RowSchema)
 		markMemTableJSONBCols(tbl, meta.Options.RowSchema)
-		if schema := meta.Options.RowSchema; schema != nil {
-			for _, column := range schema.Columns {
-				if slot, ok := tbl.colIndex[column.Name]; ok {
-					setMemScalarType(&tbl.scalarTypes, slot, sqlTypeToMemScalarString(TypeFromRowColumn(column)))
-					if st := canonicalRowColumnSQLType(column); st != "" {
-						setMemScalarType(&tbl.dbTypes, slot, st)
-					}
-				}
-			}
-		} else if dc := meta.Options.DocumentConstraints; dc != nil && len(dc.Columns) > 0 {
-			for _, cc := range dc.Columns {
-				if slot, ok := tbl.colIndex[cc.Name]; ok {
-					column := cc.ToRowColumnDef()
-					setMemScalarType(&tbl.scalarTypes, slot, sqlTypeToMemScalarString(TypeFromRowColumn(column)))
-					if st := canonicalRowColumnSQLType(column); st != "" {
-						setMemScalarType(&tbl.dbTypes, slot, st)
-					}
-				}
-			}
-		}
+		applyCollectionMemTableTypes(tbl, meta)
 		tbl.rows = make([][]query.Value, 0, len(res.Rows))
 		for _, r := range res.Rows {
 			row := make([]query.Value, len(cols))

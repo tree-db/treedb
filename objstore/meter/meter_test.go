@@ -2,6 +2,7 @@ package meter
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"encoding/json"
 	"errors"
@@ -1326,6 +1327,259 @@ func (r *readSpyClose) Read(p []byte) (int, error) {
 }
 
 func (r *readSpyClose) Close() error { return nil }
+
+func TestPutReader_ReadBeforeFirstSeekCurrent(t *testing.T) {
+	// Finding 1 (#1858 / PRRT_kwDOWSOVKs7Joc4t): reads issued before the first
+	// Seek(0, io.SeekCurrent) must not be dropped from BytesIn on either
+	// PutReader or PutReaderIfAbsent.
+	readThenSeek := func(ctx context.Context, key string, r io.Reader, size int64, ct string) (string, error) {
+		head := make([]byte, 2)
+		if _, err := io.ReadFull(r, head); err != nil {
+			return "", err
+		}
+		if _, err := r.(io.Seeker).Seek(0, io.SeekCurrent); err != nil {
+			return "", err
+		}
+		rest, err := io.ReadAll(r)
+		if err != nil {
+			return "", err
+		}
+		if got := string(head) + string(rest); got != "12345678" {
+			return "", fmt.Errorf("got %q, want 12345678", got)
+		}
+		return `"etag-8"`, nil
+	}
+
+	readSeekRewind := func(ctx context.Context, key string, r io.Reader, size int64, ct string) (string, error) {
+		rs := r.(io.ReadSeeker)
+		head := make([]byte, 2)
+		if _, err := io.ReadFull(rs, head); err != nil {
+			return "", err
+		}
+		if _, err := rs.Seek(0, io.SeekCurrent); err != nil {
+			return "", err
+		}
+		if _, err := rs.Seek(4, io.SeekStart); err != nil {
+			return "", err
+		}
+		all, err := io.ReadAll(rs)
+		if err != nil {
+			return "", err
+		}
+		if string(all) != "45678901" {
+			return "", fmt.Errorf("got %q, want 45678901", all)
+		}
+		return `"etag-rw"`, nil
+	}
+
+	t.Run("PutReader", func(t *testing.T) {
+		stub := &deleteAndStreamStub{
+			minimalStubBackend: &minimalStubBackend{},
+			putReaderFn:        readThenSeek,
+		}
+		w, mb := WrapBackend(stub, Meta{})
+		if _, err := w.(objstore.StreamingPutBackend).PutReader(context.Background(), "k", strings.NewReader("12345678"), -1, "text/plain"); err != nil {
+			t.Fatalf("PutReader: %v", err)
+		}
+		if st := mb.Snapshot().Ops[OpPutReader]; st.BytesIn != 8 {
+			t.Fatalf("PutReader BytesIn = %d, want 8", st.BytesIn)
+		}
+
+		stubRW := &deleteAndStreamStub{
+			minimalStubBackend: &minimalStubBackend{},
+			putReaderFn:        readSeekRewind,
+		}
+		wRW, mbRW := WrapBackend(stubRW, Meta{})
+		sr := strings.NewReader("XXXX45678901")
+		if _, err := sr.Seek(4, io.SeekStart); err != nil {
+			t.Fatalf("Seek: %v", err)
+		}
+		if _, err := wRW.(objstore.StreamingPutBackend).PutReader(context.Background(), "k2", sr, -1, "text/plain"); err != nil {
+			t.Fatalf("PutReader rewind: %v", err)
+		}
+		if st := mbRW.Snapshot().Ops[OpPutReader]; st.BytesIn != 8 {
+			t.Fatalf("PutReader rewind BytesIn = %d, want 8", st.BytesIn)
+		}
+	})
+
+	t.Run("PutReaderIfAbsent", func(t *testing.T) {
+		stub := &capStubCSP{
+			minimalStubBackend: &minimalStubBackend{},
+			fn:                 readThenSeek,
+		}
+		w, mb := WrapBackend(stub, Meta{})
+		if _, err := w.(objstore.ConditionalStreamingPutBackend).PutReaderIfAbsent(context.Background(), "k", strings.NewReader("12345678"), -1, "text/plain"); err != nil {
+			t.Fatalf("PutReaderIfAbsent: %v", err)
+		}
+		if st := mb.Snapshot().Ops[OpPutReaderIfAbsent]; st.BytesIn != 8 {
+			t.Fatalf("PutReaderIfAbsent BytesIn = %d, want 8", st.BytesIn)
+		}
+	})
+}
+
+func TestNewProviderMeteredBackend_Gzip409ConditionalRequestConflict(t *testing.T) {
+	// Finding 2 (#1858 / PRRT_kwDOWSOVKs7JogFB): conditional PUTs must leave
+	// Accept-Encoding untouched so Go's transport decodes gzip-coded 409 XML
+	// ConditionalRequestConflict responses into ErrPreconditionFailed while
+	// marking wire egress incomplete.
+	const xmlBody = `<Error><Code>ConditionalRequestConflict</Code><Message>conflict</Message></Error>`
+	var gzBuf bytes.Buffer
+	gw := gzip.NewWriter(&gzBuf)
+	if _, err := gw.Write([]byte(xmlBody)); err != nil {
+		t.Fatalf("gzip write: %v", err)
+	}
+	if err := gw.Close(); err != nil {
+		t.Fatalf("gzip close: %v", err)
+	}
+	gzBytes := gzBuf.Bytes()
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.Contains(r.Header.Get("Accept-Encoding"), "gzip") {
+			t.Errorf("expected conditional PUT to preserve gzip Accept-Encoding negotiation, got %q", r.Header.Get("Accept-Encoding"))
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Encoding", "gzip")
+		w.Header().Set("Content-Type", "application/xml")
+		w.WriteHeader(http.StatusConflict)
+		_, _ = w.Write(gzBytes)
+	}))
+	defer srv.Close()
+
+	wrapped, mb, err := NewProviderMeteredBackend(ProviderOptions{
+		Provider:        "custom",
+		Bucket:          "b",
+		Region:          "us-west-2",
+		EndpointURL:     srv.URL,
+		AccessKeyID:     "AKIA",
+		SecretAccessKey: "SECRET",
+		UsePathStyle:    true,
+		HTTPClient:      srv.Client(),
+	})
+	if err != nil {
+		t.Fatalf("NewProviderMeteredBackend: %v", err)
+	}
+
+	ctx := context.Background()
+	if _, err := wrapped.(objstore.ConditionalBackend).PutIfAbsent(ctx, "m.json", []byte("{}"), "application/json"); !errors.Is(err, objstore.ErrPreconditionFailed) {
+		t.Fatalf("PutIfAbsent gzip 409 err=%v, want ErrPreconditionFailed", err)
+	}
+	if _, err := wrapped.(objstore.ConditionalStreamingPutBackend).PutReaderIfAbsent(ctx, "s.bin", bytes.NewReader([]byte("x")), 1, "application/octet-stream"); !errors.Is(err, objstore.ErrPreconditionFailed) {
+		t.Fatalf("PutReaderIfAbsent gzip 409 err=%v, want ErrPreconditionFailed", err)
+	}
+	snap := mb.Snapshot()
+	if snap.HTTPBytesOut != 0 {
+		t.Fatalf("gzip-decoded 409 body must not be billed as HTTPBytesOut, got %d", snap.HTTPBytesOut)
+	}
+	if snap.HTTPBodyBytesRead != uint64(2*len(xmlBody)) {
+		t.Fatalf("HTTPBodyBytesRead = %d, want %d", snap.HTTPBodyBytesRead, 2*len(xmlBody))
+	}
+	if snap.HTTPBytesOutIncomplete != 2 || !snap.EgressEstimateIncomplete {
+		t.Fatalf("expected incomplete=2/true, got %d/%v", snap.HTTPBytesOutIncomplete, snap.EgressEstimateIncomplete)
+	}
+}
+
+func TestHTTPAttemptRoundTripper_ConcurrentSnapshotCoherence(t *testing.T) {
+	// Finding 3 (#1858 / PRRT_kwDOWSOVKs7JogFK): related HTTP counters must be
+	// captured atomically under httpMu so billable counts never exceed attempts
+	// in Snapshot or Delta.
+	m := NewMeter(Meta{Provider: "custom"})
+	m.wireMetered = true
+	rt := &httpAttemptRoundTripper{
+		base: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Body:       http.NoBody,
+				Request:    req,
+			}, nil
+		}),
+		meter: m,
+	}
+
+	const (
+		writers = 8
+		readers = 4
+		iters   = 1000
+	)
+	stop := make(chan struct{})
+	var writerWG, readerWG sync.WaitGroup
+
+	check := func(label string, s Snapshot) {
+		if s.HTTPPutListBillable > s.HTTPPutListAttempts {
+			t.Errorf("%s incoherent put/list: billable=%d > attempts=%d", label, s.HTTPPutListBillable, s.HTTPPutListAttempts)
+		}
+		if s.HTTPGetHeadBillable > s.HTTPGetHeadAttempts {
+			t.Errorf("%s incoherent get/head: billable=%d > attempts=%d", label, s.HTTPGetHeadBillable, s.HTTPGetHeadAttempts)
+		}
+	}
+
+	baseline := m.Snapshot()
+	readerWG.Add(readers)
+	for range readers {
+		go func() {
+			defer readerWG.Done()
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+					cur := m.Snapshot()
+					check("snapshot", cur)
+				}
+			}
+		}()
+	}
+
+	writerWG.Add(writers)
+	for w := range writers {
+		go func(id int) {
+			defer writerWG.Done()
+			for i := range iters {
+				method := http.MethodGet
+				if (id+i)%2 == 0 {
+					method = http.MethodPut
+				}
+				req, err := http.NewRequest(method, "http://example.invalid/k", nil)
+				if err != nil {
+					t.Errorf("NewRequest: %v", err)
+					return
+				}
+				resp, err := rt.RoundTrip(req)
+				if err != nil {
+					t.Errorf("RoundTrip: %v", err)
+					return
+				}
+				_ = resp.Body.Close()
+			}
+		}(w)
+	}
+	writerWG.Wait()
+	close(stop)
+	readerWG.Wait()
+
+	final := m.Snapshot()
+	check("final", final)
+	if final.HTTPPutListAttempts+final.HTTPGetHeadAttempts != writers*iters {
+		t.Fatalf("total attempts = %d, want %d", final.HTTPPutListAttempts+final.HTTPGetHeadAttempts, writers*iters)
+	}
+	if final.HTTPPutListBillable != final.HTTPPutListAttempts || final.HTTPGetHeadBillable != final.HTTPGetHeadAttempts {
+		t.Fatalf("final billable mismatch: put/list=%d/%d get/head=%d/%d",
+			final.HTTPPutListBillable, final.HTTPPutListAttempts,
+			final.HTTPGetHeadBillable, final.HTTPGetHeadAttempts)
+	}
+	waveDelta := m.Delta(baseline)
+	check("wave_delta", waveDelta)
+	if waveDelta.HTTPPutListBillable != waveDelta.HTTPPutListAttempts || waveDelta.HTTPGetHeadBillable != waveDelta.HTTPGetHeadAttempts {
+		t.Fatalf("wave delta billable mismatch: put/list=%d/%d get/head=%d/%d",
+			waveDelta.HTTPPutListBillable, waveDelta.HTTPPutListAttempts,
+			waveDelta.HTTPGetHeadBillable, waveDelta.HTTPGetHeadAttempts)
+	}
+	idleDelta := m.Delta(final)
+	if idleDelta.HTTPPutListAttempts != 0 || idleDelta.HTTPPutListBillable != 0 ||
+		idleDelta.HTTPGetHeadAttempts != 0 || idleDelta.HTTPGetHeadBillable != 0 {
+		t.Fatalf("expected zero idle delta after completed requests, got %+v", idleDelta)
+	}
+}
 
 type seekTrackingReader struct {
 	r     *bytes.Reader

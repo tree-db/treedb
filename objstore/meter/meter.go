@@ -171,23 +171,28 @@ type opCounters struct {
 	stats OpStats
 }
 
+type httpCounters struct {
+	putListAttempts    uint64
+	getHeadAttempts    uint64
+	putListBillable    uint64
+	getHeadBillable    uint64
+	throttledAttempts  uint64
+	transportErrors    uint64
+	bytesOut           uint64
+	bodyBytesRead      uint64
+	unmeteredBodyBytes uint64
+	bytesOutIncomplete uint64
+}
+
 // Meter tracks per-operation coherent request, byte, error, throttle, and
 // latency metrics for an objstore.Backend.
 type Meter struct {
-	meta                       Meta
-	startedAt                  time.Time
-	wireMetered                bool
-	ops                        [opCount]opCounters
-	httpPutListAttempts        atomic.Uint64
-	httpGetHeadAttempts        atomic.Uint64
-	httpPutListBillable        atomic.Uint64
-	httpGetHeadBillable        atomic.Uint64
-	httpThrottledAttempts      atomic.Uint64
-	httpTransportErrors        atomic.Uint64
-	httpBytesOut               atomic.Uint64
-	httpBodyBytesRead          atomic.Uint64
-	httpUnmeteredBodyBytesRead atomic.Uint64
-	httpBytesOutIncomplete     atomic.Uint64
+	meta        Meta
+	startedAt   time.Time
+	wireMetered bool
+	ops         [opCount]opCounters
+	httpMu      sync.Mutex
+	http        httpCounters
 }
 
 // NewMeter constructs a new Meter with the given non-secret metadata.
@@ -286,17 +291,20 @@ func (m *Meter) Snapshot() Snapshot {
 		snap.TotalBytesUp += st.BytesIn
 		snap.TotalBytesDown += st.BytesOut
 	}
+	m.httpMu.Lock()
+	hc := m.http
+	m.httpMu.Unlock()
 	snap.WireMetered = m.wireMetered
-	snap.HTTPPutListAttempts = m.httpPutListAttempts.Load()
-	snap.HTTPGetHeadAttempts = m.httpGetHeadAttempts.Load()
-	snap.HTTPPutListBillable = m.httpPutListBillable.Load()
-	snap.HTTPGetHeadBillable = m.httpGetHeadBillable.Load()
-	snap.HTTPThrottledAttempts = m.httpThrottledAttempts.Load()
-	snap.HTTPTransportErrors = m.httpTransportErrors.Load()
-	snap.HTTPBytesOut = m.httpBytesOut.Load()
-	snap.HTTPBodyBytesRead = m.httpBodyBytesRead.Load()
-	snap.HTTPUnmeteredBodyBytesRead = m.httpUnmeteredBodyBytesRead.Load()
-	snap.HTTPBytesOutIncomplete = m.httpBytesOutIncomplete.Load()
+	snap.HTTPPutListAttempts = hc.putListAttempts
+	snap.HTTPGetHeadAttempts = hc.getHeadAttempts
+	snap.HTTPPutListBillable = hc.putListBillable
+	snap.HTTPGetHeadBillable = hc.getHeadBillable
+	snap.HTTPThrottledAttempts = hc.throttledAttempts
+	snap.HTTPTransportErrors = hc.transportErrors
+	snap.HTTPBytesOut = hc.bytesOut
+	snap.HTTPBodyBytesRead = hc.bodyBytesRead
+	snap.HTTPUnmeteredBodyBytesRead = hc.unmeteredBodyBytes
+	snap.HTTPBytesOutIncomplete = hc.bytesOutIncomplete
 	snap.EgressEstimateIncomplete = snap.HTTPBytesOutIncomplete > 0 || snap.HTTPUnmeteredBodyBytesRead > 0
 	snap.EstimatedCostUSD = EstimateCostUSD(snap, 0).TotalEstimatedUSD
 	return snap
@@ -819,17 +827,29 @@ func (sc *seekSpanCounter) recordRead(n int) {
 	sc.mu.Unlock()
 }
 
-func (sc *seekSpanCounter) recordSeek(pos int64, whence int) {
+func (sc *seekSpanCounter) recordSeek(offset, pos int64, whence int) {
 	sc.mu.Lock()
 	if !sc.hasBase {
 		// Initialize lazily from the backend's own cursor seek so WrapBackend
 		// never probes Seek on zero-length or already-canceled uploads. Ignore
 		// SeekEnd probes when establishing the base cursor offset.
 		if whence != io.SeekEnd {
+			base := pos
+			if whence == io.SeekCurrent {
+				// Account for reads issued before the first Seek(offset, SeekCurrent)
+				// so baseOff reflects the initial reader position.
+				base = pos - offset - sc.seqBytes
+				if base < 0 {
+					base = 0
+				}
+			}
 			sc.hasBase = true
-			sc.baseOff = pos
+			sc.baseOff = base
 			sc.curOff = pos
 			sc.highWater = pos
+			if candidate := base + sc.seqBytes; candidate > sc.highWater {
+				sc.highWater = candidate
+			}
 		}
 	} else {
 		sc.curOff = pos
@@ -894,7 +914,7 @@ func (c *countingReadSeeker) Read(p []byte) (int, error) {
 func (c *countingReadSeeker) Seek(offset int64, whence int) (int64, error) {
 	pos, err := c.s.Seek(offset, whence)
 	if err == nil {
-		c.sc.recordSeek(pos, whence)
+		c.sc.recordSeek(offset, pos, whence)
 	}
 	return pos, err
 }
@@ -947,7 +967,7 @@ func (c *countingReadAtSeeker) ReadAt(p []byte, off int64) (int, error) {
 func (c *countingReadAtSeeker) Seek(offset int64, whence int) (int64, error) {
 	pos, err := c.s.Seek(offset, whence)
 	if err == nil {
-		c.sc.recordSeek(pos, whence)
+		c.sc.recordSeek(offset, pos, whence)
 	}
 	return pos, err
 }
@@ -1038,130 +1058,138 @@ func (c capConditionalStreamingPut) PutReaderIfAbsent(ctx context.Context, key s
 }
 
 type countingReadCloser struct {
-	rc           io.ReadCloser
-	encoded      bool
-	zeroLen      bool
-	wireOut      *atomic.Uint64
-	bodyOut      *atomic.Uint64
-	unmeteredOut *atomic.Uint64
-	errOut       *atomic.Uint64
-	incomplete   *atomic.Uint64
-	errRecorded  atomic.Bool
-	incRecorded  atomic.Bool
-	eofSeen      atomic.Bool
+	rc          io.ReadCloser
+	meter       *Meter
+	encoded     bool
+	zeroLen     bool
+	errRecorded bool
+	incRecorded bool
+	eofSeen     atomic.Bool
 }
 
-func (c *countingReadCloser) markIncomplete() {
-	if c.incomplete != nil && c.incRecorded.CompareAndSwap(false, true) {
-		c.incomplete.Add(1)
+func (c *countingReadCloser) markIncompleteLocked() {
+	if !c.incRecorded {
+		c.incRecorded = true
+		c.meter.http.bytesOutIncomplete++
 	}
 }
 
 func (c *countingReadCloser) Read(p []byte) (int, error) {
 	n, err := c.rc.Read(p)
-	if n > 0 {
-		if c.bodyOut != nil {
-			c.bodyOut.Add(uint64(n))
-		}
-		if c.encoded {
-			if c.unmeteredOut != nil {
-				c.unmeteredOut.Add(uint64(n))
-			}
-		} else if c.wireOut != nil {
-			c.wireOut.Add(uint64(n))
-		}
-	}
 	if err == io.EOF {
 		c.eofSeen.Store(true)
-	} else if err != nil {
-		if c.errOut != nil && c.errRecorded.CompareAndSwap(false, true) {
-			c.errOut.Add(1)
+	}
+	if n > 0 || (err != nil && err != io.EOF) {
+		c.meter.httpMu.Lock()
+		if n > 0 {
+			c.meter.http.bodyBytesRead += uint64(n)
+			if c.encoded {
+				c.meter.http.unmeteredBodyBytes += uint64(n)
+			} else {
+				c.meter.http.bytesOut += uint64(n)
+			}
 		}
-		c.markIncomplete()
+		if err != nil && err != io.EOF {
+			if !c.errRecorded {
+				c.errRecorded = true
+				c.meter.http.transportErrors++
+			}
+			c.markIncompleteLocked()
+		}
+		c.meter.httpMu.Unlock()
 	}
 	return n, err
 }
 
 func (c *countingReadCloser) Close() error {
 	if !c.eofSeen.Load() && !c.zeroLen {
-		c.markIncomplete()
+		c.meter.httpMu.Lock()
+		c.markIncompleteLocked()
+		c.meter.httpMu.Unlock()
 	}
 	return c.rc.Close()
 }
 
 // httpAttemptRoundTripper counts every delegated RoundTrip call by request
 // class, separately tracks AWS S3 billable responses (HTTP status < 500),
-// throttled responses, transport/body read errors, and response bytes. It sets
-// Accept-Encoding: identity (on a cloned request) when absent so Go's transport
-// does not silently gzip-decompress PUT/DELETE response bodies, excludes
-// resp.Uncompressed decoded bytes from HTTPBytesOut (tracking them in
-// HTTPUnmeteredBodyBytesRead and marking egress incomplete without draining),
-// and still counts intact compressed bodies when the transport leaves them
-// compressed on the wire. Custom http.RoundTrippers performing transparent
-// decompression must set resp.Uncompressed = true. Retries performed internally
-// inside the underlying http.RoundTripper are outside this wrapper's
-// visibility.
+// throttled responses, transport/body read errors, and response bytes under
+// Meter.httpMu so Snapshot and Delta observe coherent attempt/billable totals.
+// It sets Accept-Encoding: identity (on a cloned request) when absent on
+// requests other than conditional PUTs so Go's transport does not silently
+// gzip-decompress PUT/DELETE response bodies while conditional PUTs keep
+// automatic gzip decoding for XML 409 ConditionalRequestConflict error bodies.
+// Decoded (resp.Uncompressed) bytes are excluded from HTTPBytesOut, tracked in
+// HTTPUnmeteredBodyBytesRead, and mark egress incomplete without draining;
+// intact compressed bodies are still counted in HTTPBytesOut. Custom
+// http.RoundTrippers performing transparent decompression must set
+// resp.Uncompressed = true. Retries performed internally inside the underlying
+// http.RoundTripper are outside this wrapper's visibility.
 type httpAttemptRoundTripper struct {
 	base  http.RoundTripper
 	meter *Meter
 }
 
-func recordHTTPMethodCounter(req *http.Request, putList, getHead *atomic.Uint64) {
+func recordHTTPMethodCounterLocked(req *http.Request, putList, getHead *uint64) {
 	switch req.Method {
 	case http.MethodGet, http.MethodHead:
 		if req.URL != nil && req.URL.Query().Get("list-type") == "2" {
-			putList.Add(1)
+			*putList++
 		} else {
-			getHead.Add(1)
+			*getHead++
 		}
 	case http.MethodPut, http.MethodPost:
-		putList.Add(1)
+		*putList++
 	case http.MethodDelete:
 		// DELETE requests are free on S3.
 	}
 }
 
 func (rt *httpAttemptRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
-	if req != nil && req.Header.Get("Accept-Encoding") == "" {
+	isConditionalPut := req != nil && req.Method == http.MethodPut &&
+		(req.Header.Get("If-None-Match") != "" || req.Header.Get("If-Match") != "")
+	if req != nil && !isConditionalPut && req.Header.Get("Accept-Encoding") == "" {
 		req = req.Clone(req.Context())
 		req.Header.Set("Accept-Encoding", "identity")
 	}
 	if rt.meter != nil && req != nil {
-		recordHTTPMethodCounter(req, &rt.meter.httpPutListAttempts, &rt.meter.httpGetHeadAttempts)
+		rt.meter.httpMu.Lock()
+		recordHTTPMethodCounterLocked(req, &rt.meter.http.putListAttempts, &rt.meter.http.getHeadAttempts)
+		rt.meter.httpMu.Unlock()
 	}
 	resp, err := rt.base.RoundTrip(req)
 	if rt.meter == nil || req == nil {
 		return resp, err
 	}
 	if resp == nil {
-		rt.meter.httpTransportErrors.Add(1)
+		rt.meter.httpMu.Lock()
+		rt.meter.http.transportErrors++
+		rt.meter.httpMu.Unlock()
 		return nil, err
 	}
 	isEncoded := resp.Uncompressed
-	if resp.Body != nil && resp.Body != http.NoBody && req.Method != http.MethodHead && resp.StatusCode != http.StatusNoContent {
-		crc := &countingReadCloser{
-			rc:           resp.Body,
-			encoded:      isEncoded,
-			zeroLen:      resp.ContentLength == 0 && !isEncoded,
-			wireOut:      &rt.meter.httpBytesOut,
-			bodyOut:      &rt.meter.httpBodyBytesRead,
-			unmeteredOut: &rt.meter.httpUnmeteredBodyBytesRead,
-			errOut:       &rt.meter.httpTransportErrors,
-			incomplete:   &rt.meter.httpBytesOutIncomplete,
-		}
-		if isEncoded {
-			crc.markIncomplete()
-		}
-		resp.Body = crc
-	} else if isEncoded {
-		rt.meter.httpBytesOutIncomplete.Add(1)
+	hasBody := resp.Body != nil && resp.Body != http.NoBody && req.Method != http.MethodHead && resp.StatusCode != http.StatusNoContent
+	rt.meter.httpMu.Lock()
+	var incAlreadyRecorded bool
+	if isEncoded {
+		rt.meter.http.bytesOutIncomplete++
+		incAlreadyRecorded = true
 	}
 	if isThrottleStatus(resp.StatusCode) {
-		rt.meter.httpThrottledAttempts.Add(1)
+		rt.meter.http.throttledAttempts++
 	}
 	// AWS S3 does not bill HTTP 5xx server error responses.
 	if resp.StatusCode < http.StatusInternalServerError {
-		recordHTTPMethodCounter(req, &rt.meter.httpPutListBillable, &rt.meter.httpGetHeadBillable)
+		recordHTTPMethodCounterLocked(req, &rt.meter.http.putListBillable, &rt.meter.http.getHeadBillable)
+	}
+	rt.meter.httpMu.Unlock()
+	if hasBody {
+		resp.Body = &countingReadCloser{
+			rc:          resp.Body,
+			meter:       rt.meter,
+			encoded:     isEncoded,
+			zeroLen:     resp.ContentLength == 0 && !isEncoded,
+			incRecorded: incAlreadyRecorded,
+		}
 	}
 	return resp, err
 }

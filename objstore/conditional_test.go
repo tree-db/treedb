@@ -3998,3 +3998,45 @@ func TestHTTPBackend_OpenGetAndVerify_RejectNonIdentityEncoding(t *testing.T) {
 		t.Fatalf("StageIncrementalSnapshot(gzip GET) err=%v, want ErrRemoteSnapshotStale", err)
 	}
 }
+
+func TestFSBackend_GetRangeVerified_ColdCacheLargeRangeSpool(t *testing.T) {
+	// PRRT_kwDOWSOVKs7JuYGY: cold-cache >1 MiB GetRangeVerified with
+	// expectedETag spools captured bytes before allocating the returned slice
+	// and cleans up the spool file on both mismatch and match.
+	tmpDir := t.TempDir()
+	t.Setenv("TMPDIR", tmpDir)
+	root := t.TempDir()
+	data := bytes.Repeat([]byte("R"), (1<<20)+4096)
+	wantETag := `"` + testSHA256(data) + `"`
+	if err := os.WriteFile(filepath.Join(root, "big.bin"), data, 0o644); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	fsb, err := objstore.NewFSBackend(root)
+	if err != nil {
+		t.Fatalf("NewFSBackend: %v", err)
+	}
+	ctx := context.Background()
+	// Mismatch on cold cache returns ErrRemoteSnapshotStale with no leaked temp files.
+	if resp, err := fsb.GetRangeVerified(ctx, "big.bin", 0, int64(len(data)), int64(len(data)), `"wrong"`); !errors.Is(err, objstore.ErrRemoteSnapshotStale) || len(resp.Data) != 0 {
+		t.Fatalf("GetRangeVerified(mismatch) = (len=%d, err=%v), want (0, ErrRemoteSnapshotStale)", len(resp.Data), err)
+	}
+	// Fresh FSBackend for cold-cache matching read.
+	fsb2, err := objstore.NewFSBackend(root)
+	if err != nil {
+		t.Fatalf("NewFSBackend2: %v", err)
+	}
+	resp, err := fsb2.GetRangeVerified(ctx, "big.bin", 0, int64(len(data)), int64(len(data)), wantETag)
+	if err != nil {
+		t.Fatalf("GetRangeVerified(match): %v", err)
+	}
+	if resp.ETag != wantETag || !bytes.Equal(resp.Data, data) {
+		t.Fatalf("GetRangeVerified(match) etag=%q len=%d, want etag=%q len=%d", resp.ETag, len(resp.Data), wantETag, len(data))
+	}
+	entries, err := os.ReadDir(tmpDir)
+	if err != nil {
+		t.Fatalf("ReadDir: %v", err)
+	}
+	if len(entries) != 0 {
+		t.Fatalf("leaked range spool files: %v", entries)
+	}
+}

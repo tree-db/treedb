@@ -629,6 +629,15 @@ func (b *FSBackend) objectETagFromFileCtx(ctx context.Context, cleanKey string, 
 		}
 	}
 	preID, okPre := fsFileIdentityOfFile(f, info)
+	preSize, hasPreSize := int64(0), false
+	if okPre {
+		preSize, hasPreSize = preID.fileSize()
+		if hasPreSize && preSize != info.Size() {
+			// File size changed between f.Stat() and live-handle identity query;
+			// skip cache lookup and insertion so a stale prefix is never cached.
+			okPre = false
+		}
+	}
 	b.mu.Lock()
 	etag, ok := b.getCachedETagIDLocked(cleanKey, preID, okPre)
 	b.mu.Unlock()
@@ -636,11 +645,11 @@ func (b *FSBackend) objectETagFromFileCtx(ctx context.Context, cleanKey string, 
 		return etag, nil
 	}
 	sr := io.NewSectionReader(f, 0, info.Size())
-	etag, _, err := hashReaderSHA256ETagCtx(ctx, sr)
+	etag, hashedBytes, err := hashReaderSHA256ETagCtx(ctx, sr)
 	if err != nil {
 		return "", err
 	}
-	if okPre {
+	if okPre && (!hasPreSize || hashedBytes == preSize) {
 		if postInfo, statErr := f.Stat(); statErr == nil {
 			if postID, okPost := fsFileIdentityOfFile(f, postInfo); okPost && postID == preID {
 				b.mu.Lock()
@@ -783,12 +792,19 @@ func (b *FSBackend) GetWithETag(ctx context.Context, key string) ([]byte, string
 	}
 	defer func() { _ = f.Close() }()
 	preID, okPre := fsFileIdentityOfFile(f, info)
+	preSize, hasPreSize := int64(0), false
+	if okPre {
+		preSize, hasPreSize = preID.fileSize()
+		if hasPreSize && preSize != info.Size() {
+			okPre = false
+		}
+	}
 	data, err := io.ReadAll(f)
 	if err != nil {
 		return nil, "", err
 	}
 	etag := formatSHA256ETag(sha256.Sum256(data))
-	if okPre {
+	if okPre && (!hasPreSize || int64(len(data)) == preSize) {
 		if postInfo, statErr := f.Stat(); statErr == nil {
 			if postID, okPost := fsFileIdentityOfFile(f, postInfo); okPost && postID == preID {
 				b.mu.Lock()
@@ -850,8 +866,16 @@ func (b *FSBackend) OpenGetWithETag(ctx context.Context, key string) (io.ReadClo
 	// Capture file identity before reading so Windows live-handle queries
 	// compare pre-hash and post-hash identities rather than two post-hash snapshots.
 	preID, okPre := fsFileIdentityOfFile(f, info)
+	preSize, hasPreSize := int64(0), false
+	if okPre {
+		preSize, hasPreSize = preID.fileSize()
+		if hasPreSize && preSize != info.Size() {
+			okPre = false
+		}
+	}
 	h := sha256.New()
-	if _, err := io.Copy(io.MultiWriter(tmp, h), newCtxReader(ctx, f)); err != nil {
+	written, err := io.Copy(io.MultiWriter(tmp, h), newCtxReader(ctx, f))
+	if err != nil {
 		cleanupTmp()
 		return nil, "", err
 	}
@@ -862,7 +886,7 @@ func (b *FSBackend) OpenGetWithETag(ctx context.Context, key string) (io.ReadClo
 	var sum [sha256.Size]byte
 	h.Sum(sum[:0])
 	etag := formatSHA256ETag(sum)
-	if okPre {
+	if okPre && (!hasPreSize || written == preSize) {
 		if postInfo, statErr := f.Stat(); statErr == nil {
 			if postID, okPost := fsFileIdentityOfFile(f, postInfo); okPost && preID == postID {
 				b.mu.Lock()
@@ -903,6 +927,13 @@ func (b *FSBackend) VerifyObjectSHA256(ctx context.Context, key string, expected
 	// Capture file identity before reading so Windows live-handle queries
 	// compare pre-hash and post-hash identities rather than two post-hash snapshots.
 	preID, okPre := fsFileIdentityOfFile(f, info)
+	preSize, hasPreSize := int64(0), false
+	if okPre {
+		preSize, hasPreSize = preID.fileSize()
+		if hasPreSize && preSize != expectedSize {
+			okPre = false
+		}
+	}
 	h := sha256.New()
 	n, copyErr := io.Copy(h, newCtxReader(ctx, io.LimitReader(f, expectedSize+1)))
 	if copyErr != nil {
@@ -914,7 +945,7 @@ func (b *FSBackend) VerifyObjectSHA256(ctx context.Context, key string, expected
 		return "", n, fmt.Errorf("objstore: immutable object %q already exists with different content: %w", key, ErrPreconditionFailed)
 	}
 	etag := formatSHA256ETag(sum)
-	if okPre {
+	if okPre && (!hasPreSize || n == preSize) {
 		if postInfo, statErr := f.Stat(); statErr == nil {
 			if postID, okPost := fsFileIdentityOfFile(f, postInfo); okPost && preID == postID {
 				b.mu.Lock()
@@ -1074,6 +1105,13 @@ func (b *FSBackend) GetRangeVerified(ctx context.Context, key string, offset, le
 	// allocating buf until after the ETag check passes so stale requests do
 	// not allocate a large range buffer.
 	preID, okPre := fsFileIdentityOfFile(f, info)
+	preSize, hasPreSize := int64(0), false
+	if okPre {
+		preSize, hasPreSize = preID.fileSize()
+		if hasPreSize && preSize != size {
+			return RangeResponse{}, fmt.Errorf("%w: size changed (%d != %d) for %q", ErrRemoteSnapshotStale, preSize, size, key)
+		}
+	}
 	if okPre {
 		b.mu.Lock()
 		cachedETag, hit := b.getCachedETagIDLocked(cleanKey, preID, true)
@@ -1103,8 +1141,30 @@ func (b *FSBackend) GetRangeVerified(ctx context.Context, key string, offset, le
 
 	// Single-pass hash + range capture: hash [0, size) and copy the requested
 	// [offset, offset+want) slice during the exact same streaming pass so a
-	// concurrent overwrite can never split validator and bytes.
-	buf := make([]byte, want)
+	// concurrent overwrite can never split validator and bytes. For cold-cache
+	// reads >1 MiB with an expectedETag, spool captured bytes to a temp file
+	// and allocate the returned buffer only after the ETag matches.
+	const spoolRangeThreshold = 1 << 20
+	var (
+		buf     []byte
+		spool   *os.File
+		spoolFn func()
+	)
+	if expectedETag != "" && want > spoolRangeThreshold {
+		tmpFile, err := os.CreateTemp("", "treedb-objstore-fsrng-*")
+		if err != nil {
+			return RangeResponse{}, err
+		}
+		tmpPath := tmpFile.Name()
+		spool = tmpFile
+		spoolFn = func() {
+			_ = tmpFile.Close()
+			_ = os.Remove(tmpPath)
+		}
+		defer spoolFn()
+	} else {
+		buf = make([]byte, want)
+	}
 	h := sha256.New()
 	sr := newCtxReader(ctx, io.NewSectionReader(f, 0, size))
 	tmp := make([]byte, 32<<10)
@@ -1125,8 +1185,14 @@ func (b *FSBackend) GetRangeVerified(ctx context.Context, key string, offset, le
 				if rangeEnd < chunkEnd {
 					srcEnd = rangeEnd - chunkStart
 				}
-				dstStart := (chunkStart + srcStart) - offset
-				copy(buf[dstStart:], tmp[srcStart:srcEnd])
+				if spool != nil {
+					if _, werr := spool.Write(tmp[srcStart:srcEnd]); werr != nil {
+						return RangeResponse{}, werr
+					}
+				} else {
+					dstStart := (chunkStart + srcStart) - offset
+					copy(buf[dstStart:], tmp[srcStart:srcEnd])
+				}
 			}
 			pos = chunkEnd
 		}
@@ -1143,7 +1209,7 @@ func (b *FSBackend) GetRangeVerified(ctx context.Context, key string, offset, le
 	var sum [sha256.Size]byte
 	h.Sum(sum[:0])
 	etag := formatSHA256ETag(sum)
-	if okPre {
+	if okPre && (!hasPreSize || pos == preSize) {
 		if postInfo, serr := f.Stat(); serr == nil {
 			if postID, okPost := fsFileIdentityOfFile(f, postInfo); okPost && postID == preID {
 				b.mu.Lock()
@@ -1154,6 +1220,15 @@ func (b *FSBackend) GetRangeVerified(ctx context.Context, key string, offset, le
 	}
 	if expectedETag != "" && !etagsMatch(etag, expectedETag) {
 		return RangeResponse{}, fmt.Errorf("%w: ETag %q != expected %q for %q", ErrRemoteSnapshotStale, etag, expectedETag, key)
+	}
+	if spool != nil {
+		if _, err := spool.Seek(0, io.SeekStart); err != nil {
+			return RangeResponse{}, err
+		}
+		buf = make([]byte, want)
+		if _, err := io.ReadFull(spool, buf); err != nil {
+			return RangeResponse{}, err
+		}
 	}
 	return RangeResponse{
 		Data:      buf,

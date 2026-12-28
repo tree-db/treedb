@@ -13,3 +13,7 @@ func fsFileIdentityOf(os.FileInfo) (fsFileIdentity, bool) {
 func fsFileIdentityOfFile(_ *os.File, info os.FileInfo) (fsFileIdentity, bool) {
 	return fsFileIdentityOf(info)
 }
+
+func (fsFileIdentity) fileSize() (int64, bool) {
+	return 0, false
+}

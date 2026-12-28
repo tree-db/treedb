@@ -57,60 +57,86 @@ type radixExecTelemetry struct {
 
 var radixTestHooks atomic.Pointer[radixSpillTestHooks]
 
+// Bounded, GC-surviving LIFO freelists for radix spill chunk slabs.
+// Using bounded mutex-guarded freelists instead of sync.Pool avoids GC-driven
+// slab churn (~1.18 GiB alloc_space across repeated ClickBench queries) while
+// capping total idle memory at 32 MiB across all 4 size classes.
+const (
+	radixSpillChunk4KMaxRetain  = 1024 //  4 MiB max
+	radixSpillChunk8KMaxRetain  = 512  //  4 MiB max
+	radixSpillChunk16KMaxRetain = 512  //  8 MiB max
+	radixSpillChunk64KMaxRetain = 256  // 16 MiB max (32 MiB total ceiling)
+)
+
+type radixSpillChunkFreelist[T any] struct {
+	mu      sync.Mutex
+	maxLen  int
+	entries []*T
+}
+
+func (f *radixSpillChunkFreelist[T]) get() *T {
+	f.mu.Lock()
+	n := len(f.entries)
+	if n == 0 {
+		f.mu.Unlock()
+		return new(T)
+	}
+	v := f.entries[n-1]
+	f.entries[n-1] = nil
+	f.entries = f.entries[:n-1]
+	f.mu.Unlock()
+	return v
+}
+
+func (f *radixSpillChunkFreelist[T]) put(v *T) {
+	if v == nil {
+		return
+	}
+	f.mu.Lock()
+	if len(f.entries) < f.maxLen {
+		f.entries = append(f.entries, v)
+	}
+	f.mu.Unlock()
+}
+
 var (
-	radixSpillChunk4KPool  sync.Pool
-	radixSpillChunk8KPool  sync.Pool
-	radixSpillChunk16KPool sync.Pool
-	radixSpillChunk64KPool sync.Pool
+	radixSpillChunk4KPool  = radixSpillChunkFreelist[[radixMemSlabTinyBytes]byte]{maxLen: radixSpillChunk4KMaxRetain}
+	radixSpillChunk8KPool  = radixSpillChunkFreelist[[radixMemSlabSmallBytes]byte]{maxLen: radixSpillChunk8KMaxRetain}
+	radixSpillChunk16KPool = radixSpillChunkFreelist[[radixMemSlabMedBytes]byte]{maxLen: radixSpillChunk16KMaxRetain}
+	radixSpillChunk64KPool = radixSpillChunkFreelist[[radixMemSlabBytes]byte]{maxLen: radixSpillChunk64KMaxRetain}
 )
 
 func acquireRadixSpillChunk(slabCap int) []byte {
 	switch slabCap {
 	case radixMemSlabTinyBytes:
-		if v := radixSpillChunk4KPool.Get(); v != nil {
-			arr := v.(*[radixMemSlabTinyBytes]byte)
-			return arr[:0:radixMemSlabTinyBytes]
-		}
-		return new([radixMemSlabTinyBytes]byte)[:0:radixMemSlabTinyBytes]
+		return radixSpillChunk4KPool.get()[:0:radixMemSlabTinyBytes]
 	case radixMemSlabSmallBytes:
-		if v := radixSpillChunk8KPool.Get(); v != nil {
-			arr := v.(*[radixMemSlabSmallBytes]byte)
-			return arr[:0:radixMemSlabSmallBytes]
-		}
-		return new([radixMemSlabSmallBytes]byte)[:0:radixMemSlabSmallBytes]
+		return radixSpillChunk8KPool.get()[:0:radixMemSlabSmallBytes]
 	case radixMemSlabMedBytes:
-		if v := radixSpillChunk16KPool.Get(); v != nil {
-			arr := v.(*[radixMemSlabMedBytes]byte)
-			return arr[:0:radixMemSlabMedBytes]
-		}
-		return new([radixMemSlabMedBytes]byte)[:0:radixMemSlabMedBytes]
+		return radixSpillChunk16KPool.get()[:0:radixMemSlabMedBytes]
 	case radixMemSlabBytes:
-		if v := radixSpillChunk64KPool.Get(); v != nil {
-			arr := v.(*[radixMemSlabBytes]byte)
-			return arr[:0:radixMemSlabBytes]
-		}
-		return new([radixMemSlabBytes]byte)[:0:radixMemSlabBytes]
+		return radixSpillChunk64KPool.get()[:0:radixMemSlabBytes]
 	}
 	return make([]byte, 0, slabCap)
 }
 
 // releaseRadixSpillChunk returns a standalone owned chunk (allocated via
 // acquireRadixSpillChunk or make([]byte, ...), never a sub-slice of a larger
-// slab) back to the matching size-class pool.
+// slab) back to the matching size-class freelist.
 func releaseRadixSpillChunk(ch []byte) {
 	switch cap(ch) {
 	case radixMemSlabTinyBytes:
 		arr := (*[radixMemSlabTinyBytes]byte)(ch[:radixMemSlabTinyBytes])
-		radixSpillChunk4KPool.Put(arr)
+		radixSpillChunk4KPool.put(arr)
 	case radixMemSlabSmallBytes:
 		arr := (*[radixMemSlabSmallBytes]byte)(ch[:radixMemSlabSmallBytes])
-		radixSpillChunk8KPool.Put(arr)
+		radixSpillChunk8KPool.put(arr)
 	case radixMemSlabMedBytes:
 		arr := (*[radixMemSlabMedBytes]byte)(ch[:radixMemSlabMedBytes])
-		radixSpillChunk16KPool.Put(arr)
+		radixSpillChunk16KPool.put(arr)
 	case radixMemSlabBytes:
 		arr := (*[radixMemSlabBytes]byte)(ch[:radixMemSlabBytes])
-		radixSpillChunk64KPool.Put(arr)
+		radixSpillChunk64KPool.put(arr)
 	}
 }
 

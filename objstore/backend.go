@@ -770,8 +770,9 @@ func (b *FSBackend) GetWithETag(ctx context.Context, key string) ([]byte, string
 }
 
 // OpenGetWithETag opens key read-only and returns a streaming reader together
-// with the ETag derived from that exact open file descriptor (without buffering
-// the full file in memory). Callers must close body.
+// with a freshly computed SHA-256 ETag derived from that exact open file
+// descriptor (bypassing the inode/size/mtime cache and without buffering the
+// full file in memory). Callers must close body.
 func (b *FSBackend) OpenGetWithETag(ctx context.Context, key string) (io.ReadCloser, string, error) {
 	if ctx != nil {
 		if err := ctx.Err(); err != nil {
@@ -789,11 +790,14 @@ func (b *FSBackend) OpenGetWithETag(ctx context.Context, key string) (io.ReadClo
 		}
 		return nil, "", err
 	}
-	etag, err := b.objectETagFromFileCtx(ctx, cleanKey, f, info)
+	etag, _, err := hashReaderSHA256ETagCtx(ctx, io.NewSectionReader(f, 0, info.Size()))
 	if err != nil {
 		_ = f.Close()
 		return nil, "", err
 	}
+	b.mu.Lock()
+	b.putCachedETagLocked(cleanKey, info, etag)
+	b.mu.Unlock()
 	if _, err := f.Seek(0, io.SeekStart); err != nil {
 		_ = f.Close()
 		return nil, "", err
@@ -936,10 +940,16 @@ func (b *FSBackend) GetRangeVerified(ctx context.Context, key string, offset, le
 	if offset >= size {
 		return RangeResponse{}, fmt.Errorf("%w: offset %d >= size %d for %q", ErrRemoteSnapshotStale, offset, size, key)
 	}
-	etag, err := b.objectETagFromFileCtx(ctx, cleanKey, f, info)
+	// Compute a fresh SHA-256 ETag from the open FD so same-size in-place
+	// overwrites with restored mtime cannot return changed bytes under a
+	// stale cached validator.
+	etag, _, err := hashReaderSHA256ETagCtx(ctx, io.NewSectionReader(f, 0, size))
 	if err != nil {
 		return RangeResponse{}, err
 	}
+	b.mu.Lock()
+	b.putCachedETagLocked(cleanKey, info, etag)
+	b.mu.Unlock()
 	if expectedETag != "" && !etagsMatch(etag, expectedETag) {
 		return RangeResponse{}, fmt.Errorf("%w: ETag %q != expected %q for %q", ErrRemoteSnapshotStale, etag, expectedETag, key)
 	}

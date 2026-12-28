@@ -2948,6 +2948,9 @@ func TestMeteredFS_BoundedStreamVerify(t *testing.T) {
 		t.Fatalf("seed fsb: %v", err)
 	}
 	wrapped, mb := WrapBackend(fsb, Meta{Provider: "fs"})
+	var fsStreamCalls atomic.Int64
+	testOpenFSStreamHook = func() { fsStreamCalls.Add(1) }
+	defer func() { testOpenFSStreamHook = nil }()
 	inv := &objstore.SnapshotInventory{
 		SchemaVersion: objstore.SnapshotManifestSchemaVersion,
 		Files: []objstore.SnapshotFile{
@@ -2966,6 +2969,9 @@ func TestMeteredFS_BoundedStreamVerify(t *testing.T) {
 	if len(m.RemoteSegments) != 1 || m.RemoteSegments[0].ETag != wantETag {
 		t.Fatalf("RemoteSegments=%+v, want ETag %q", m.RemoteSegments, wantETag)
 	}
+	if got := fsStreamCalls.Load(); got != 1 {
+		t.Fatalf("expected FSBackend.OpenGetWithETag streaming path to execute once, got %d", got)
+	}
 	st := mb.Snapshot().Ops[OpGetWithETag]
 	if st.Calls != 1 || st.BytesOut != uint64(len(segData)) {
 		t.Fatalf("OpGetWithETag=%+v, want Calls=1 BytesOut=%d", st, len(segData))
@@ -2983,5 +2989,39 @@ func TestMeteredFS_BoundedStreamVerify(t *testing.T) {
 		Concurrency: 1,
 	}); !errors.Is(err, objstore.ErrPreconditionFailed) {
 		t.Fatalf("mismatch StageIncrementalSnapshot err=%v, want ErrPreconditionFailed", err)
+	}
+	if got := fsStreamCalls.Load(); got != 2 {
+		t.Fatalf("expected FSBackend.OpenGetWithETag streaming path on mismatch verify, got %d calls", got)
+	}
+}
+
+func TestDoubleWrappedMeter_UnsupportedStreamDoesNotRecordError(t *testing.T) {
+	// PRRT_kwDOWSOVKs7JrlUn: double-wrapped WrapBackend around MemoryBackend
+	// must NOT record ErrUnsupported from the inner OpenGetWithETagRouted probe
+	// as a failed OpGetWithETag.
+	localDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(localDir, "index.db"), []byte("idx-double-wrap"), 0o644); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	innerWrapped, innerMB := WrapBackend(objstore.NewMemoryBackend(), Meta{Provider: "custom"})
+	outerWrapped, outerMB := WrapBackend(innerWrapped, Meta{Provider: "custom"})
+	ctx := context.Background()
+	opts := objstore.PublishOptions{SnapshotID: "snap-double-wrap", Concurrency: 1}
+	if _, err := objstore.StageIncrementalSnapshot(ctx, nil, localDir, outerWrapped, "pfx", nil, opts); err != nil {
+		t.Fatalf("first StageIncrementalSnapshot: %v", err)
+	}
+	if _, err := objstore.StageIncrementalSnapshot(ctx, nil, localDir, outerWrapped, "pfx", nil, opts); err != nil {
+		t.Fatalf("retry StageIncrementalSnapshot: %v", err)
+	}
+	for _, tc := range []struct {
+		name string
+		st   OpStats
+	}{
+		{"inner", innerMB.Snapshot().Ops[OpGetWithETag]},
+		{"outer", outerMB.Snapshot().Ops[OpGetWithETag]},
+	} {
+		if tc.st.Calls != 1 || tc.st.Errors != 0 {
+			t.Fatalf("%s OpGetWithETag = %+v, want Calls=1 Errors=0", tc.name, tc.st)
+		}
 	}
 }

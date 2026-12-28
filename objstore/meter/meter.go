@@ -753,6 +753,8 @@ func (r *meteredGetReadCloser) Close() error {
 	return closeErr
 }
 
+var testOpenFSStreamHook func()
+
 // getWithETagRouted is invoked only by the unexported wrapper structs returned
 // by WrapBackend (never promoted when a caller embeds *MeteredBackend). It
 // independently checks RoutedGetWithETagBackend even when inner does not
@@ -761,7 +763,9 @@ func (b *MeteredBackend) getWithETagRouted(ctx context.Context, key string) ([]b
 	if rgwe, ok := b.inner.(objstore.RoutedGetWithETagBackend); ok {
 		start := time.Now()
 		data, etag, err := rgwe.GetWithETagRouted(ctx, key)
-		b.meter.record(opGetWithETag, 0, uint64(len(data)), time.Since(start), err)
+		if !errors.Is(err, errors.ErrUnsupported) {
+			b.meter.record(opGetWithETag, 0, uint64(len(data)), time.Since(start), err)
+		}
 		return data, etag, err
 	}
 	switch v := b.inner.(type) {
@@ -779,14 +783,16 @@ func (b *MeteredBackend) getWithETagRouted(ctx context.Context, key string) ([]b
 // openGetWithETagRouted is invoked only by the unexported wrapper structs
 // returned by WrapBackend (never promoted when a caller embeds
 // *MeteredBackend). It independently checks RoutedStreamGetWithETagBackend and
-// streams concrete *objstore.HTTPBackend via OpenGetWithETag without buffering
-// or draining on early close.
+// streams concrete *objstore.HTTPBackend and *objstore.FSBackend via
+// OpenGetWithETag without buffering or draining on early close.
 func (b *MeteredBackend) openGetWithETagRouted(ctx context.Context, key string) (io.ReadCloser, string, error) {
 	if rs, ok := b.inner.(objstore.RoutedStreamGetWithETagBackend); ok {
 		start := time.Now()
 		rc, etag, err := rs.OpenGetWithETagRouted(ctx, key)
 		if err != nil {
-			b.meter.record(opGetWithETag, 0, 0, time.Since(start), err)
+			if !errors.Is(err, errors.ErrUnsupported) {
+				b.meter.record(opGetWithETag, 0, 0, time.Since(start), err)
+			}
 			return nil, "", err
 		}
 		if rc == nil {
@@ -806,6 +812,9 @@ func (b *MeteredBackend) openGetWithETagRouted(ctx context.Context, key string) 
 		}
 		return &meteredGetReadCloser{rc: rc, meter: b.meter, start: start}, etag, nil
 	case *objstore.FSBackend:
+		if testOpenFSStreamHook != nil {
+			testOpenFSStreamHook()
+		}
 		start := time.Now()
 		rc, etag, err := v.OpenGetWithETag(ctx, key)
 		if err != nil {

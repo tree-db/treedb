@@ -3474,3 +3474,64 @@ func TestStageIncrementalSnapshot_MetaRetryAllowsCustomVRWithoutRoutedETag(t *te
 		t.Fatalf("StageIncrementalSnapshot(segment) err=%v, want errors.ErrUnsupported", err)
 	}
 }
+
+func TestFSBackend_OpenGetAndRangeVerified_DetectRestoredMtimeOverwrite(t *testing.T) {
+	// PRRT_kwDOWSOVKs7JrlUY: same-size in-place overwrite with restored mtime
+	// must NOT return changed bytes under a stale cached ETag.
+	root := t.TempDir()
+	fsb, err := objstore.NewFSBackend(root)
+	if err != nil {
+		t.Fatalf("NewFSBackend: %v", err)
+	}
+	ctx := context.Background()
+	orig := []byte("0123456789abcdef")
+	changed := []byte("fedcba9876543210")
+	oldETag, err := fsb.PutIfAbsent(ctx, "seg.log", orig, "application/octet-stream")
+	if err != nil {
+		t.Fatalf("PutIfAbsent: %v", err)
+	}
+	// Prime the ETag cache via Stat.
+	meta, err := fsb.Stat(ctx, "seg.log")
+	if err != nil || meta.ETag != oldETag {
+		t.Fatalf("Stat = (%+v, %v), want ETag %q", meta, err, oldETag)
+	}
+	fullPath := filepath.Join(root, "seg.log")
+	origInfo, err := os.Stat(fullPath)
+	if err != nil {
+		t.Fatalf("os.Stat: %v", err)
+	}
+	// Same-size in-place overwrite (preserving inode) with restored mtime.
+	f, err := os.OpenFile(fullPath, os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatalf("OpenFile: %v", err)
+	}
+	if _, err := f.WriteAt(changed, 0); err != nil {
+		_ = f.Close()
+		t.Fatalf("WriteAt: %v", err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if err := os.Chtimes(fullPath, origInfo.ModTime(), origInfo.ModTime()); err != nil {
+		t.Fatalf("Chtimes: %v", err)
+	}
+
+	// GetRangeVerified must reject the changed bytes against oldETag.
+	if _, err := fsb.GetRangeVerified(ctx, "seg.log", 0, int64(len(orig)), int64(len(orig)), oldETag); !errors.Is(err, objstore.ErrRemoteSnapshotStale) {
+		t.Fatalf("GetRangeVerified(oldETag) err=%v, want ErrRemoteSnapshotStale", err)
+	}
+	// OpenGetWithETag must return the new ETag matching the changed bytes.
+	rc, gotETag, err := fsb.OpenGetWithETag(ctx, "seg.log")
+	if err != nil {
+		t.Fatalf("OpenGetWithETag: %v", err)
+	}
+	gotBytes, err := io.ReadAll(rc)
+	_ = rc.Close()
+	if err != nil {
+		t.Fatalf("ReadAll: %v", err)
+	}
+	wantETag := `"` + testSHA256(changed) + `"`
+	if !bytes.Equal(gotBytes, changed) || gotETag != wantETag {
+		t.Fatalf("OpenGetWithETag = (%q, %q), want (%q, %q)", gotBytes, gotETag, changed, wantETag)
+	}
+}

@@ -291,9 +291,12 @@ func TestDictDistinct_RebindsZonePredIdxAfterDroppingLike(t *testing.T) {
 	}
 }
 
-// Regression test: when MaxScanDocs > 0, LIKE zone pruning must stay enabled on
-// both count-only and partitioned COUNT(DISTINCT) paths so nonmatching parts are
-// rejected before scan accounting.
+// Regression test:
+//  1. When MaxScanDocs > 0, LIKE zone pruning must stay enabled on both
+//     count-only and lazy partitioned COUNT(DISTINCT) paths so nonmatching parts
+//     are rejected before scan accounting.
+//  2. When MaxScanDocs == 0, PartDictFilter still prunes zero-hit LIKE parts at
+//     the dictionary stage before decoding row codes.
 func TestLikeZonePruningPreservedWithMaxScanDocs(t *testing.T) {
 	ctx := context.Background()
 	d, cleanup, err := treedb.OpenBackendWithCachedLeafLog(treedb.Options{Dir: t.TempDir()})
@@ -315,6 +318,7 @@ func TestLikeZonePruningPreservedWithMaxScanDocs(t *testing.T) {
 			"profile_support": "benchmark-relaxed",
 			"columns": [
 				{"name": "SearchPhrase", "path": "SearchPhrase", "value_type": "string", "dictionary": true, "nullable": false, "owner": "typed_column_part"},
+				{"name": "Title", "path": "Title", "value_type": "string", "dictionary": true, "nullable": false, "owner": "typed_column_part"},
 				{"name": "URL", "path": "URL", "value_type": "string", "dictionary": true, "nullable": false, "owner": "typed_column_part"},
 				{"name": "UserID", "path": "UserID", "value_type": "int64", "nullable": false, "owner": "typed_column_part"}
 			]
@@ -330,59 +334,148 @@ func TestLikeZonePruningPreservedWithMaxScanDocs(t *testing.T) {
 		t.Fatalf("open col: %v", err)
 	}
 
-	// Part 1: 200 nonmatching rows.
+	// Part 1: 3,000 nonmatching rows (larger than MaxScanDocs=2,500).
 	var ids1, docs1 [][]byte
-	for i := 0; i < 200; i++ {
+	for i := 0; i < 3000; i++ {
 		ids1 = append(ids1, []byte(fmt.Sprintf("nm-%04d", i)))
-		docs1 = append(docs1, []byte(fmt.Sprintf(`{"SearchPhrase":"p%d","URL":"https://other.example/%d","UserID":%d}`, i%3, i, i)))
+		docs1 = append(docs1, []byte(fmt.Sprintf(`{"SearchPhrase":"p%d","Title":"Other %d","URL":"https://other.example/%d","UserID":%d}`, i%3, i, i, i)))
 	}
 	if _, err := col.InsertBatch(ids1, docs1); err != nil {
 		t.Fatalf("InsertBatch nonmatching: %v", err)
 	}
-	// Part 2: 10 matching rows.
+	// Part 2: 2,200 rows with >= 2,048 distinct URL/Title values, mixed empty/non-empty
+	// SearchPhrase, and < 25% surviving rows (367 rows matching Title LIKE '%Google%').
 	var ids2, docs2 [][]byte
-	for i := 0; i < 10; i++ {
+	want := make(map[string]map[int64]struct{})
+	wantCount := int64(0)
+	for i := 0; i < 2200; i++ {
+		phrase := ""
+		if i%2 == 0 {
+			phrase = fmt.Sprintf("hit%d", i%3)
+		}
+		title := fmt.Sprintf("Page %04d", i)
+		if i%6 == 0 {
+			title = fmt.Sprintf("Google %04d", i)
+		}
+		url := fmt.Sprintf("https://example.org/p/%04d", i)
+		if i%12 == 0 {
+			url = fmt.Sprintf("https://www.google.com/%04d", i)
+			wantCount++
+		}
+		uid := int64(i % 11)
 		ids2 = append(ids2, []byte(fmt.Sprintf("m-%04d", i)))
-		docs2 = append(docs2, []byte(fmt.Sprintf(`{"SearchPhrase":"hit%d","URL":"https://www.google.com/%d","UserID":%d}`, i%2, i, i)))
+		docs2 = append(docs2, []byte(fmt.Sprintf(`{"SearchPhrase":%q,"Title":%q,"URL":%q,"UserID":%d}`, phrase, title, url, uid)))
+		if phrase != "" && strings.Contains(title, "Google") && !strings.Contains(url, ".google.") {
+			if want[phrase] == nil {
+				want[phrase] = make(map[int64]struct{})
+			}
+			want[phrase][uid] = struct{}{}
+		}
 	}
 	if _, err := col.InsertBatch(ids2, docs2); err != nil {
 		t.Fatalf("InsertBatch matching: %v", err)
 	}
 
-	// Count-only with tight MaxScanDocs=50 (must prune the 200-row nonmatching part).
+	// Count-only with tight MaxScanDocs=2,500 (must prune the 3,000-row nonmatching part).
 	qCount := QueryPlan{
 		Filter:  Like(Field("URL"), "%google%"),
 		GroupBy: &GroupBySpec{Aggs: []AggSpec{{Name: "c", Op: AggCountStar}}},
 	}
-	cpCount, err := Compile(col, mgr, qCount, QueryOptions{NullSemantics: NullSemanticsSQL, Workers: 1, MaxScanDocs: 50})
+	cpCount, err := Compile(col, mgr, qCount, QueryOptions{NullSemantics: NullSemanticsSQL, Workers: 1, MaxScanDocs: 2500})
 	if err != nil {
 		t.Fatalf("compile count: %v", err)
 	}
 	resCount, err := cpCount.Execute(ctx)
 	if err != nil {
-		t.Fatalf("count with MaxScanDocs=50 failed: %v", err)
+		t.Fatalf("count with MaxScanDocs=2500 failed: %v", err)
 	}
-	if len(resCount.Rows) != 1 || resCount.Rows[0].Values[0].I64 != 10 {
-		t.Fatalf("count got=%+v want=10", resCount.Rows)
+	if len(resCount.Rows) != 1 || resCount.Rows[0].Values[0].I64 != wantCount {
+		t.Fatalf("count got=%+v want=%d", resCount.Rows, wantCount)
 	}
 
-	// Partitioned COUNT(DISTINCT) with tight MaxScanDocs=50.
-	qDist := QueryPlan{
-		Filter: Like(Field("URL"), "%google%"),
+	// Unlimited count-only miss: PartDictFilter must prune both parts at dictionary stage.
+	qMiss := QueryPlan{
+		Filter:  Like(Field("URL"), "%never_present_token%"),
+		GroupBy: &GroupBySpec{Aggs: []AggSpec{{Name: "c", Op: AggCountStar}}},
+	}
+	cpMiss, err := Compile(col, mgr, qMiss, QueryOptions{NullSemantics: NullSemanticsSQL, Workers: 1})
+	if err != nil {
+		t.Fatalf("compile miss: %v", err)
+	}
+	resMiss, err := cpMiss.Execute(ctx)
+	if err != nil {
+		t.Fatalf("miss exec: %v", err)
+	}
+	if len(resMiss.Rows) != 1 || resMiss.Rows[0].Values[0].I64 != 0 {
+		t.Fatalf("miss got=%+v want=0", resMiss.Rows)
+	}
+	if resMiss.Stats.PartsTotal == 0 || resMiss.Stats.PartsPruned != resMiss.Stats.PartsTotal || resMiss.Stats.RowsExamined != 0 {
+		t.Fatalf("miss expected dictionary-stage pruning of all parts: stats=%+v", resMiss.Stats)
+	}
+
+	// Unlimited mixed-filter miss (cheap predicate passes all rows, positive LIKE misses all):
+	// PartDictFilter must prune the nonmatching part before decoding row codes or payload.
+	qMixedMiss := QueryPlan{
+		Filter: And(
+			Neq(Field("SearchPhrase"), Lit(StringValue(""))),
+			And(
+				Like(Field("Title"), "%never_present_title%"),
+				&Expr{Kind: ExprLike, Child: Field("URL"), Pattern: "%.google.%", Negated: true},
+			),
+		),
 		GroupBy: &GroupBySpec{
 			Keys: []NamedExpr{{Name: "SearchPhrase", Expr: Field("SearchPhrase")}},
 			Aggs: []AggSpec{{Name: "u", Op: AggCountDistinct, Expr: Field("UserID")}},
 		},
 	}
-	cpDist, err := Compile(col, mgr, qDist, QueryOptions{NullSemantics: NullSemanticsSQL, Workers: 1, MaxScanDocs: 50})
+	cpMixedMiss, err := Compile(col, mgr, qMixedMiss, QueryOptions{NullSemantics: NullSemanticsSQL, Workers: 1})
+	if err != nil {
+		t.Fatalf("compile mixed miss: %v", err)
+	}
+	resMixedMiss, err := cpMixedMiss.Execute(ctx)
+	if err != nil {
+		t.Fatalf("mixed miss exec: %v", err)
+	}
+	if len(resMixedMiss.Rows) != 0 {
+		t.Fatalf("mixed miss rows=%+v want empty", resMixedMiss.Rows)
+	}
+	if resMixedMiss.Stats.PartsTotal == 0 || resMixedMiss.Stats.PartsPruned != resMixedMiss.Stats.PartsTotal {
+		t.Fatalf("mixed miss expected dictionary-stage pruning of all parts: stats=%+v", resMixedMiss.Stats)
+	}
+
+	// Partitioned COUNT(DISTINCT) with cheap conjunct + LIKE + NOT LIKE under MaxScanDocs=2,500.
+	qDist := QueryPlan{
+		Filter: And(
+			Neq(Field("SearchPhrase"), Lit(StringValue(""))),
+			And(
+				Like(Field("Title"), "%Google%"),
+				&Expr{Kind: ExprLike, Child: Field("URL"), Pattern: "%.google.%", Negated: true},
+			),
+		),
+		GroupBy: &GroupBySpec{
+			Keys: []NamedExpr{{Name: "SearchPhrase", Expr: Field("SearchPhrase")}},
+			Aggs: []AggSpec{{Name: "u", Op: AggCountDistinct, Expr: Field("UserID")}},
+		},
+	}
+	cpDist, err := Compile(col, mgr, qDist, QueryOptions{NullSemantics: NullSemanticsSQL, Workers: 1, MaxScanDocs: 2500})
 	if err != nil {
 		t.Fatalf("compile dist: %v", err)
 	}
+	beforeLazy := lazyDictLikeLazyHits.Load()
 	resDist, err := cpDist.Execute(ctx)
 	if err != nil {
-		t.Fatalf("dist with MaxScanDocs=50 failed: %v", err)
+		t.Fatalf("dist with MaxScanDocs=2500 failed: %v", err)
 	}
-	if len(resDist.Rows) != 2 {
-		t.Fatalf("dist rows=%d want=2 got=%+v", len(resDist.Rows), resDist.Rows)
+	if lazyDictLikeLazyHits.Load() <= beforeLazy {
+		t.Fatalf("expected lazyDictLikeLazyHits to increment (before=%d after=%d)", beforeLazy, lazyDictLikeLazyHits.Load())
+	}
+	if len(resDist.Rows) != len(want) {
+		t.Fatalf("dist rows=%d want=%d got=%+v", len(resDist.Rows), len(want), resDist.Rows)
+	}
+	for _, row := range resDist.Rows {
+		k := string(row.Values[0].Bytes)
+		if gotU := row.Values[1].I64; gotU != int64(len(want[k])) {
+			t.Fatalf("dist key=%q distinct=%d want=%d", k, gotU, len(want[k]))
+		}
 	}
 }

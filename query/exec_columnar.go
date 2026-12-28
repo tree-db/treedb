@@ -346,6 +346,79 @@ type columnarPartLUTCache struct {
 	impossible bool
 }
 
+// evalPartDictLikePrefilter evaluates positive dict-LIKE predicates at the
+// scanner's dictionary stage, caching built SIMD LUTs on c so surviving parts
+// reuse them without rescanning DictArena. Returns false to prune a zero-hit
+// part before row-code or payload decoding.
+func (c *columnarPartLUTCache) evalPartDictLikePrefilter(
+	colNames []string,
+	preds []columnarFastPred,
+	gen, partID uint64,
+	partIdx int,
+	lookup func(colName string) (collections.ProjectedColumnSlice, bool),
+) bool {
+	canCache := gen != 0 || partID != 0
+	initialized := false
+	for i := range preds {
+		p := &preds[i]
+		if (p.kind != colPredDictLike && p.kind != colPredDictMultiLike) || p.negated {
+			continue
+		}
+		if p.slotIdx < 0 || p.slotIdx >= len(colNames) {
+			continue
+		}
+		col, ok := lookup(colNames[p.slotIdx])
+		if !ok {
+			continue
+		}
+		dLen := dictColumnLen(&col)
+		if dLen == 0 {
+			return false
+		}
+		if !initialized {
+			c.valid = false
+			c.impossible = false
+			if cap(c.luts) < len(preds) {
+				c.luts = make([][]uint8, len(preds))
+			} else {
+				c.luts = c.luts[:len(preds)]
+				clear(c.luts)
+			}
+			if len(c.lutBufs) < len(preds) {
+				next := make([][]uint8, len(preds))
+				copy(next, c.lutBufs)
+				c.lutBufs = next
+			}
+			initialized = true
+		}
+		buf := c.lutBufs[i]
+		if cap(buf) < dLen {
+			buf = make([]uint8, dLen)
+		} else {
+			buf = buf[:dLen]
+		}
+		c.lutBufs[i] = buf
+		hits := buildDictPredLUT(&col, p, buf)
+		if hits == 0 {
+			c.valid = canCache
+			c.impossible = true
+			c.partIdx = partIdx
+			c.gen = gen
+			c.partID = partID
+			return false
+		}
+		c.luts[i] = buf
+	}
+	if initialized {
+		c.valid = canCache
+		c.impossible = false
+		c.partIdx = partIdx
+		c.gen = gen
+		c.partID = partID
+	}
+	return true
+}
+
 func (c *columnarPartLUTCache) evalActiveLUTs(
 	batch *collections.ProjectedColumnBatch,
 	preds []columnarFastPred,
@@ -1468,6 +1541,12 @@ func (cp *CompiledPlan) execColumnarGroupBy(
 	} else {
 		scanOpts.PreFilter = preFilter.makePreFilterFn(ctx, &scanCount, maxScan, nil)
 	}
+	useCountOnlyPartDictFilter := isCountOnlyFastPath && maxScan <= 0 && fastFilterHasDictPred(fastFilter)
+	if useCountOnlyPartDictFilter {
+		scanOpts.PartDictFilter = func(workerID int, gen, partID uint64, partIdx int, lookup func(colName string) (collections.ProjectedColumnSlice, bool)) bool {
+			return workerPartLUTs[workerID].evalPartDictLikePrefilter(cp.columnarFields, fastFilter, gen, partID, partIdx, lookup)
+		}
+	}
 	scanStats, err := cp.col.ScanProjectedColumnsParallel(ctx, cp.columnarFields, scanOpts, func(workerID int, batch *collections.ProjectedColumnBatch) error {
 		tbl, scratch, err := getWorkerState(workerID)
 		if err != nil {
@@ -1502,7 +1581,7 @@ func (cp *CompiledPlan) execColumnarGroupBy(
 					cnt, ok = columnarBatchVisibleRows(batch), true
 				} else if luts, order, cached := preFilter.consumeCachedActiveLUTs(workerID, batch); cached {
 					cnt, ok = countColumnarDictFilterMatchesWithLUTs(batch, fastFilter, luts, order, &workerSelRows[workerID]), true
-				} else if useZeroCopyGranules && fastFilterHasDictPred(fastFilter) {
+				} else if (useZeroCopyGranules || useCountOnlyPartDictFilter) && fastFilterHasDictPred(fastFilter) {
 					luts, order, allTrue, impossible, valid := workerPartLUTs[workerID].evalActiveLUTs(batch, fastFilter, cp.opts.NullSemantics)
 					if valid {
 						if allTrue {

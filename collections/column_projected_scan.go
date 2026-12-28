@@ -242,6 +242,12 @@ type ColumnarBatchScanOptions struct {
 	// borrowing is unavailable, ScanProjectedColumnsParallel transparently falls
 	// back to the part-level PREWHERE path while preserving exact row parity.
 	PreFilterGranule func(workerID int, batch *ProjectedColumnBatch) (keep bool, err error)
+	// PartDictFilter, when non-nil, is invoked once per surviving part after
+	// string dictionaries are decoded (and before row codes or payload blocks
+	// are decoded). lookup returns a read-only dictionary-only ProjectedColumnSlice
+	// (DictArena/DictOffsets or Dict) for colName, or ok=false if unavailable.
+	// Returning false prunes the part immediately without decoding row codes.
+	PartDictFilter func(workerID int, generation, partID uint64, partIdx int, lookup func(colName string) (ProjectedColumnSlice, bool)) bool
 	// FilterOnlyColumns, when non-empty (len == len(columnNames)), marks columns
 	// projected solely for evaluating ZonePredicates (never read by fn for output,
 	// GROUP BY, ORDER BY, or aggregates). On any part (or granule) where every
@@ -1546,6 +1552,13 @@ func (c *Collection) ScanProjectedColumnsParallel(
 					return true
 				}
 			}
+			if opts.PartDictFilter != nil {
+				if !runPartDictFilter(opts.PartDictFilter, workerID, task.typedRef.Ref.Generation, task.typedRef.Ref.PartID, task.partIdx, part) {
+					partsPruned.Add(1)
+					granulesPruned.Add(int64(granuleCount))
+					return true
+				}
+			}
 			if hasStringZonePred && !allStrTrue {
 				allStrTrue = true
 				var headerCacheKey columnPartHeaderCacheKey
@@ -1928,6 +1941,7 @@ func (c *Collection) ScanProjectedColumnsParallel(
 				&cancelFlag,
 				workerID,
 				preFilterGranuleFn,
+				opts.PartDictFilter,
 				fn,
 			)
 			if zcPreRes.used {
@@ -2319,6 +2333,13 @@ func (c *Collection) ScanProjectedColumnsParallel(
 					if err := typedColumnAdapterDecodeProjectedPartDictionariesCached(&parsed, partPayloadOpts, blockCache, partKey, cacheable); err != nil {
 						setErr(fmt.Errorf("collections: columnar scan payload dictionaries generation=%d part_id=%d: %w", task.typedRef.Ref.Generation, task.typedRef.Ref.PartID, err))
 						return false
+					}
+				}
+				if opts.PartDictFilter != nil {
+					if !runPartDictFilter(opts.PartDictFilter, workerID, task.typedRef.Ref.Generation, task.typedRef.Ref.PartID, task.partIdx, part) {
+						partsPruned.Add(1)
+						granulesPruned.Add(int64(granuleCount))
+						return true
 					}
 				}
 			}
@@ -4725,4 +4746,41 @@ func (c *Collection) applyMissingStringListRLSPredicatesForPart(
 		kept++
 	}
 	return kept, fetchedRows, nil
+}
+
+func runPartDictFilter(
+	fn func(workerID int, generation, partID uint64, partIdx int, lookup func(colName string) (ProjectedColumnSlice, bool)) bool,
+	workerID int,
+	gen, partID uint64,
+	partIdx int,
+	part *typedColumnAdapterPart,
+) bool {
+	if part == nil || part.Part == nil {
+		return true
+	}
+	return fn(workerID, gen, partID, partIdx, func(colName string) (ProjectedColumnSlice, bool) {
+		col, ok := part.columnByName(colName)
+		if !ok || !col.Field.Dictionary || !typedColumnAdapterHasDecodedStringDict(&col) {
+			return ProjectedColumnSlice{}, false
+		}
+		if col.cachedProjectedDict.count() > 0 && len(col.cachedProjectedDict.dictOffsets) > 1 {
+			return ProjectedColumnSlice{
+				Name:          colName,
+				Kind:          ProjectedColumnString,
+				DictArena:     col.cachedProjectedDict.dictArena,
+				DictOffsets:   col.cachedProjectedDict.dictOffsets,
+				DictAllASCII:  col.cachedProjectedDict.allASCII,
+				DictSorted:    col.cachedProjectedDict.sorted,
+				DictImmutable: true,
+			}, true
+		}
+		if len(col.DictionaryValuesByCode) > 0 {
+			return ProjectedColumnSlice{
+				Name: colName,
+				Kind: ProjectedColumnString,
+				Dict: col.DictionaryValuesByCode,
+			}, true
+		}
+		return ProjectedColumnSlice{}, false
+	})
 }

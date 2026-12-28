@@ -211,6 +211,60 @@ func (c *columnarLazyDictLikeCache) ensurePredCapacity(n int) {
 	}
 }
 
+// evalPartDictLikePrefilter evaluates positive dict-LIKE predicates at the
+// scanner's dictionary stage, caching built SIMD LUTs in c.slots so surviving
+// parts reuse them without rescanning DictArena. Returns false to prune a
+// zero-hit part before row-code or payload decoding while keeping negated
+// NOT LIKE predicates lazy.
+func (c *columnarLazyDictLikeCache) evalPartDictLikePrefilter(
+	colNames []string,
+	preds []columnarFastPred,
+	gen, partID uint64,
+	partIdx int,
+	lookup func(colName string) (collections.ProjectedColumnSlice, bool),
+) bool {
+	canCache := gen != 0 || partID != 0
+	c.ensurePredCapacity(len(preds))
+	for i := range preds {
+		p := &preds[i]
+		if !isExpensiveDictLikePred(p) || p.negated {
+			continue
+		}
+		if p.slotIdx < 0 || p.slotIdx >= len(colNames) {
+			continue
+		}
+		col, ok := lookup(colNames[p.slotIdx])
+		if !ok {
+			continue
+		}
+		dLen := dictColumnLen(&col)
+		if dLen == 0 {
+			return false
+		}
+		slot := &c.slots[i]
+		if canCache && slot.valid && slot.eager && slot.gen == gen && slot.partID == partID && slot.partIdx == partIdx && slot.dictLen == dLen {
+			if slot.impossible {
+				return false
+			}
+			continue
+		}
+		lut := slot.ensureLUT(dLen, false)
+		hits := buildDictPredLUT(&col, p, lut)
+		slot.partIdx = partIdx
+		slot.gen = gen
+		slot.partID = partID
+		slot.dictLen = dLen
+		slot.valid = canCache
+		slot.eager = true
+		slot.impossible = hits == 0
+		slot.evaluated = dLen
+		if hits == 0 {
+			return false
+		}
+	}
+	return true
+}
+
 // evalFilter evaluates preds on batch using cheap-predicate-first filtering and
 // per-part 3-state lazy dict-LIKE evaluation on surviving rows. Returns
 // (matched, true) on success, or (nil, false) when batch fails fast-filter

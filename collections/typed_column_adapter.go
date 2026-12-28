@@ -14856,6 +14856,7 @@ func typedColumnAdapterScanZeroCopyGranulesWithPreFilter(
 	cancelFlag *atomic.Bool,
 	workerID int,
 	preFilterGranule func(workerID int, batch *ProjectedColumnBatch) (bool, error),
+	partDictFilter func(workerID int, generation, partID uint64, partIdx int, lookup func(colName string) (ProjectedColumnSlice, bool)) bool,
 	fn func(workerID int, batch *ProjectedColumnBatch) error,
 ) (typedColumnZeroCopyPreFilterScanResult, error) {
 	if parsed == nil || parsed.part == nil || parsed.part.Part == nil || !cacheable || cache == nil || !cache.enabled() ||
@@ -15233,6 +15234,10 @@ func typedColumnAdapterScanZeroCopyGranulesWithPreFilter(
 				unlockPrune()
 				if err := typedColumnAdapterDecodeProjectedPartDictionariesCached(parsed, payloadAdapterOpts, cache, partKey, cacheable); err != nil {
 					return res, err
+				}
+				if partDictFilter != nil && !runPartDictFilter(partDictFilter, workerID, baseBatch.Generation, baseBatch.PartID, baseBatch.PartIdx, part) {
+					res.anyMatched = false
+					return res, nil
 				}
 				lockPrune()
 				compactPart = cache.internPartKey(partKey)

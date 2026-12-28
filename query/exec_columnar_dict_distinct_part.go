@@ -2841,6 +2841,11 @@ func (cp *CompiledPlan) execColumnarDictKeyPartitionedCountDistinct(
 	if usePreFilterGranule {
 		scanOpts.PreFilterGranule = preFilter.makePreFilterGranuleFn(ctx, &scanCount, maxScan, nil)
 	}
+	if useLazyDictLike && maxScan <= 0 {
+		scanOpts.PartDictFilter = func(workerID int, gen, partID uint64, partIdx int, lookup func(colName string) (collections.ProjectedColumnSlice, bool)) bool {
+			return workerLazyCaches[workerID].evalPartDictLikePrefilter(cp.columnarFields, fastFilter, gen, partID, partIdx, lookup)
+		}
+	}
 
 	// Phase 1: Parallel per-batch dict-code coalescing & hash-disjoint scatter.
 	scanStats, err := cp.col.ScanProjectedColumnsParallel(ctx, cp.columnarFields, scanOpts, func(workerID int, batch *collections.ProjectedColumnBatch) error {

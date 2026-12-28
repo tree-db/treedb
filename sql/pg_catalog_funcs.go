@@ -565,12 +565,8 @@ func evalToRegClass(ctx context.Context, sessionLookup func(string) (string, boo
 			if rel == wantRel {
 				return oids.get("table", meta.Name), true
 			}
-			if meta.Options.RowSchema != nil {
-				for _, c := range meta.Options.RowSchema.Columns {
-					if c.PrimaryKey && rel+"_pkey" == wantRel {
-						return oids.get("pkey", meta.Name), true
-					}
-				}
+			if _, ok := metaPrimaryKeyColumn(meta); ok && rel+"_pkey" == wantRel {
+				return oids.get("pkey", meta.Name), true
 			}
 			for _, idx := range meta.Indexes {
 				if idx.Name == wantRel {

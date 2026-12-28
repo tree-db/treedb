@@ -1995,17 +1995,13 @@ func (c *sqlConn) commitActiveTxWithDDL(
 					_ = tx.Abort()
 					return schemaErr("42P07", "relation %q already exists", bare)
 				}
-				if stMeta, mErr := tx.Meta(st.Name); mErr == nil && stMeta.Options.RowSchema != nil {
-					for _, col := range stMeta.Options.RowSchema.Columns {
-						if col.PrimaryKey {
-							pkName := bare + "_pkey"
-							if _, dup := cset[pkName]; dup {
-								releaseStagedRefs()
-								cleanupRolledBackSerialSequencesLocked(mgr, tx)
-								_ = tx.Abort()
-								return schemaErr("42P07", "relation %q already exists", pkName)
-							}
-							break
+				if stMeta, mErr := tx.Meta(st.Name); mErr == nil {
+					if pkName, ok := metaPrimaryKeyRelationName(stMeta); ok {
+						if _, dup := cset[pkName]; dup {
+							releaseStagedRefs()
+							cleanupRolledBackSerialSequencesLocked(mgr, tx)
+							_ = tx.Abort()
+							return schemaErr("42P07", "relation %q already exists", pkName)
 						}
 					}
 				}
@@ -2034,13 +2030,8 @@ func (c *sqlConn) commitActiveTxWithDDL(
 				liveTakenBySchema[sc] = taken
 			}
 			taken[bareTableQualifier(stMeta.Name)] = struct{}{}
-			if stMeta.Options.RowSchema != nil {
-				for _, col := range stMeta.Options.RowSchema.Columns {
-					if col.PrimaryKey {
-						taken[bareTableQualifier(stMeta.Name)+"_pkey"] = struct{}{}
-						break
-					}
-				}
+			if pkName, ok := metaPrimaryKeyRelationName(stMeta); ok {
+				taken[pkName] = struct{}{}
 			}
 			for _, idx := range stMeta.Indexes {
 				if !idx.Constraint {

@@ -1778,6 +1778,30 @@ func TestSQLDDLDocumentConstraintsPersistAcrossReopen(t *testing.T) {
 			if len(rtCol.Meta().Indexes) != 1 || !rtCol.Meta().Indexes[0].Unique || !rtCol.Meta().Indexes[0].Constraint {
 				t.Fatalf("unexpected replayed doc_u_rt2 UNIQUE indexes: %+v", rtCol.Meta().Indexes)
 			}
+			// Commit-time collision check: tx stages CREATE TABLE doc_tx_pk (... PRIMARY KEY) ENGINE = document
+			// while another connection commits a conflicting UNIQUE constraint named doc_tx_pk_pkey.
+			if tc.docFmt != collections.DocumentFormatTemplateV1 {
+				tx1, err := db2.Begin()
+				if err != nil {
+					t.Fatalf("Begin tx1: %v", err)
+				}
+				if _, err := tx1.Exec(`CREATE TABLE doc_tx_pk (id INT PRIMARY KEY) ENGINE = document` + tc.withOpt); err != nil {
+					_ = tx1.Rollback()
+					t.Fatalf("tx1 CREATE TABLE doc_tx_pk: %v", err)
+				}
+				if _, err := db2.Exec(`CREATE TABLE doc_tx_other (x TEXT, CONSTRAINT doc_tx_pk_pkey UNIQUE (x)) ENGINE = document` + tc.withOpt); err != nil {
+					_ = tx1.Rollback()
+					t.Fatalf("db2 CREATE TABLE doc_tx_other: %v", err)
+				}
+				if err := tx1.Commit(); err == nil {
+					t.Fatalf("expected commit-time 42P07 collision for doc_tx_pk_pkey, got nil")
+				} else {
+					var se *tdbsql.SQLStateError
+					if !errors.As(err, &se) || se.Code != "42P07" {
+						t.Fatalf("expected SQLSTATE 42P07 on commit-time pkey collision, got %v", err)
+					}
+				}
+			}
 		})
 	}
 }

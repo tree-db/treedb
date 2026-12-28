@@ -2509,7 +2509,8 @@ func (cp *CompiledPlan) execColumnarDictKeyPartitionedCountDistinct(
 	pressureWatermark := (maxMem * 3) / 4
 	tinyBudget := maxMem > 0 && maxMem < 1<<20
 
-	if hasFastFilter && maxScan <= 0 && len(zonePreds) > 0 && fastFilterHasDictPred(fastFilter) {
+	useLazyDictLike := hasFastFilter && !sameColDictFilter && !lazyDictLikeForceDisable.Load() && fastFilterHasCheapAndExpensiveDictLike(fastFilter)
+	if hasFastFilter && useLazyDictLike && maxScan <= 0 && len(zonePreds) > 0 && fastFilterHasDictPred(fastFilter) {
 		filteredZone := make([]collections.ColumnZonePredicate, 0, len(zonePreds))
 		for _, zp := range zonePreds {
 			if zp.Op != collections.ColumnZoneOpLike {
@@ -2527,7 +2528,6 @@ func (cp *CompiledPlan) execColumnarDictKeyPartitionedCountDistinct(
 		filterOnlyCols = computePairHashFilterOnlyColumns(cp, p, fastFilter, zonePreds)
 	}
 	var preFilter *columnarPreFilterSpec
-	useLazyDictLike := hasFastFilter && !sameColDictFilter && !lazyDictLikeForceDisable.Load() && fastFilterHasCheapAndExpensiveDictLike(fastFilter)
 	if hasFastFilter {
 		if useLazyDictLike {
 			preFilter = buildColumnarPreFilterSpecWithLazyLike(cp.columnarFields, cp.filterExpr, fastFilter, cp.opts.NullSemantics, workers, false)

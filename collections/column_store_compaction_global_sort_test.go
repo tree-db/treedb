@@ -1979,20 +1979,39 @@ func TestGlobalSortMergePhase1InMemFallbackPayloadBudgetSpill(t *testing.T) {
 
 func TestGlobalSortInMemScatterTotalBudgetAndSpillStreamRoundTrip(t *testing.T) {
 	// Explicit budget is honored verbatim as the total Phase 1 scatter budget
-	// (not divided by worker count).
+	// (not divided by worker count), even on 384 GiB hosts.
 	if got := resolveGlobalSortInMemScatterTotalBudget(512 << 20); got != 512<<20 {
 		t.Fatalf("explicit budget: got %d want %d", got, 512<<20)
 	}
-	// Auto budget is deterministic for <= 32 GiB hosts (capped at 4 GiB) and scales
-	// smoothly up to 48 GiB on high-RAM hosts regardless of CI runner RAM.
-	if got := resolveGlobalSortInMemScatterTotalBudgetWithInputs(0, 8<<30); got <= 0 || got > maxGlobalSortInMemAutoTotalBudgetBytes {
-		t.Fatalf("<=32GiB auto budget out of bounds: got %d (max %d)", got, maxGlobalSortInMemAutoTotalBudgetBytes)
+	if got := resolveGlobalSortInMemScatterTotalBudgetWithInputs(512<<20, 96<<30); got != 512<<20 {
+		t.Fatalf("explicit budget on 384GiB host: got %d want %d", got, 512<<20)
+	}
+	// Auto budget is deterministic for <= 32 GiB hosts (capped at 4 GiB), halves
+	// on mid-tier hosts (64 GiB -> 8 GiB, 96 GiB -> 12 GiB), and scales up to
+	// RAM/4 (capped at 96 GiB) on >= 128 GiB hosts regardless of CI runner RAM.
+	if got := resolveGlobalSortInMemScatterTotalBudgetWithInputs(0, 4<<30); got != maxGlobalSortInMemAutoTotalBudgetBytes {
+		t.Fatalf("16GiB host auto budget: got %d want %d", got, maxGlobalSortInMemAutoTotalBudgetBytes)
+	}
+	if got := resolveGlobalSortInMemScatterTotalBudgetWithInputs(0, 8<<30); got != maxGlobalSortInMemAutoTotalBudgetBytes {
+		t.Fatalf("32GiB host auto budget: got %d want %d", got, maxGlobalSortInMemAutoTotalBudgetBytes)
 	}
 	if got := resolveGlobalSortInMemScatterTotalBudgetWithInputs(0, 16<<30); got != 8<<30 {
 		t.Fatalf("64GiB host auto budget: got %d want %d", got, int64(8<<30))
 	}
+	if got := resolveGlobalSortInMemScatterTotalBudgetWithInputs(0, 24<<30); got != 12<<30 {
+		t.Fatalf("96GiB host auto budget: got %d want %d", got, int64(12<<30))
+	}
+	if got := resolveGlobalSortInMemScatterTotalBudgetWithInputs(0, 32<<30); got != 32<<30 {
+		t.Fatalf("128GiB host auto budget: got %d want %d", got, int64(32<<30))
+	}
+	if got := resolveGlobalSortInMemScatterTotalBudgetWithInputs(0, 64<<30); got != 64<<30 {
+		t.Fatalf("256GiB host auto budget: got %d want %d", got, int64(64<<30))
+	}
 	if got := resolveGlobalSortInMemScatterTotalBudgetWithInputs(0, 96<<30); got != maxGlobalSortInMemHighRAMAutoTotalBudgetBytes {
 		t.Fatalf("384GiB host auto budget: got %d want %d", got, maxGlobalSortInMemHighRAMAutoTotalBudgetBytes)
+	}
+	if got := resolveGlobalSortInMemScatterTotalBudgetWithInputs(0, 128<<30); got != maxGlobalSortInMemHighRAMAutoTotalBudgetBytes {
+		t.Fatalf("512GiB host auto budget cap: got %d want %d", got, maxGlobalSortInMemHighRAMAutoTotalBudgetBytes)
 	}
 	auto := resolveGlobalSortInMemScatterTotalBudget(0)
 	if auto <= 0 || auto > maxGlobalSortInMemHighRAMAutoTotalBudgetBytes {
@@ -2013,9 +2032,9 @@ func TestGlobalSortInMemScatterTotalBudgetAndSpillStreamRoundTrip(t *testing.T) 
 		t.Fatalf("estimateGlobalSortSpillChunkBytes: got %d want >= %d", got, wantMin)
 	}
 
-	// Verify uncompressed spill frame round-trips through globalSortSpillStream
-	// with pre-sized buffers.
-	t.Run("uncompressed", func(t *testing.T) {
+	// Verify both S2-compressed and uncompressed fallback spill frames
+	// round-trip through globalSortSpillStream with pre-sized buffers.
+	t.Run("compressed_and_uncompressed", func(t *testing.T) {
 		path := filepath.Join(t.TempDir(), "chunk.spill")
 		f, err := os.Create(path)
 		if err != nil {
@@ -2023,13 +2042,17 @@ func TestGlobalSortInMemScatterTotalBudgetAndSpillStreamRoundTrip(t *testing.T) 
 		}
 		bw := bufio.NewWriterSize(f, 4096)
 		var compBuf []byte
-		p1 := bytes.Repeat([]byte("alpha-beta-gamma-"), 64)
-		p2 := bytes.Repeat([]byte("delta-epsilon-zeta-"), 128)
+		p1 := bytes.Repeat([]byte("alpha-beta-gamma-"), 64)    // 1088 B, compressible
+		p2 := bytes.Repeat([]byte("delta-epsilon-zeta-"), 128) // 2432 B, compressible
+		p3 := []byte("small-uncompressed-frame")               // < 1024 B, uncompressed
 		if err := writeGlobalSortSpillFrame(bw, p1, &compBuf); err != nil {
 			t.Fatalf("write frame 1: %v", err)
 		}
 		if err := writeGlobalSortSpillFrame(bw, p2, &compBuf); err != nil {
 			t.Fatalf("write frame 2: %v", err)
+		}
+		if err := writeGlobalSortSpillFrame(bw, p3, &compBuf); err != nil {
+			t.Fatalf("write frame 3: %v", err)
 		}
 		if err := bw.Flush(); err != nil {
 			t.Fatalf("flush: %v", err)
@@ -2038,19 +2061,27 @@ func TestGlobalSortInMemScatterTotalBudgetAndSpillStreamRoundTrip(t *testing.T) 
 			t.Fatalf("close writer: %v", err)
 		}
 
+		// Verify on-disk file shrunk substantially due to S2 compression of p1+p2.
+		info, err := os.Stat(path)
+		if err != nil {
+			t.Fatalf("stat spill file: %v", err)
+		}
+		rawTotal := int64(len(p1) + len(p2) + len(p3) + 12)
+		if info.Size() >= rawTotal/3 {
+			t.Fatalf("expected compressed spill file << raw (%d bytes vs raw %d bytes)", info.Size(), rawTotal)
+		}
+
 		stream, err := openGlobalSortSpillStream(path)
 		if err != nil {
 			t.Fatalf("openGlobalSortSpillStream: %v", err)
 		}
 		defer func() { _ = stream.close() }()
 
-		got1, ok, err := stream.nextChunk()
-		if err != nil || !ok || !bytes.Equal(got1, p1) {
-			t.Fatalf("frame 1 mismatch: ok=%v err=%v len=%d want=%d", ok, err, len(got1), len(p1))
-		}
-		got2, ok, err := stream.nextChunk()
-		if err != nil || !ok || !bytes.Equal(got2, p2) {
-			t.Fatalf("frame 2 mismatch: ok=%v err=%v len=%d want=%d", ok, err, len(got2), len(p2))
+		for idx, want := range [][]byte{p1, p2, p3} {
+			got, ok, err := stream.nextChunk()
+			if err != nil || !ok || !bytes.Equal(got, want) {
+				t.Fatalf("frame %d mismatch: ok=%v err=%v len=%d want=%d", idx+1, ok, err, len(got), len(want))
+			}
 		}
 		if _, ok, err := stream.nextChunk(); err != nil || ok {
 			t.Fatalf("expected EOF: ok=%v err=%v", ok, err)
@@ -2251,21 +2282,33 @@ func TestGlobalSortPhase3AutoBudgetCapAndScratchTrim(t *testing.T) {
 			lowWorkers, lowPerWorker, 341<<20)
 	}
 
-	// 2. globalSortSpillStream.close() releases oversized rawBuf (> 4 MiB)
-	// while retaining modest buffers.
-	bigStream := &globalSortSpillStream{rawBuf: make([]byte, 0, globalSortSpillStreamMaxRetainRawBufBytes+1024)}
+	// 2. globalSortSpillStream.close() releases oversized rawBuf and compBuf
+	// (> 4 MiB) while retaining modest buffers.
+	bigStream := &globalSortSpillStream{
+		rawBuf:  make([]byte, 0, globalSortSpillStreamMaxRetainRawBufBytes+1024),
+		compBuf: make([]byte, 0, globalSortSpillStreamMaxRetainRawBufBytes+2048),
+	}
 	if err := bigStream.close(); err != nil {
 		t.Fatalf("bigStream.close(): %v", err)
 	}
 	if bigStream.rawBuf != nil {
 		t.Fatalf("expected oversized rawBuf to be released on close, got cap=%d", cap(bigStream.rawBuf))
 	}
-	smallStream := &globalSortSpillStream{rawBuf: make([]byte, 0, 64<<10)}
+	if bigStream.compBuf != nil {
+		t.Fatalf("expected oversized compBuf to be released on close, got cap=%d", cap(bigStream.compBuf))
+	}
+	smallStream := &globalSortSpillStream{
+		rawBuf:  make([]byte, 0, 64<<10),
+		compBuf: make([]byte, 0, 32<<10),
+	}
 	if err := smallStream.close(); err != nil {
 		t.Fatalf("smallStream.close(): %v", err)
 	}
 	if cap(smallStream.rawBuf) != (64 << 10) {
 		t.Fatalf("expected small rawBuf to stay retained, got cap=%d", cap(smallStream.rawBuf))
+	}
+	if cap(smallStream.compBuf) != (32 << 10) {
+		t.Fatalf("expected small compBuf to stay retained, got cap=%d", cap(smallStream.compBuf))
 	}
 
 	// 3. compactBucketBatchScratch.trimOversized() releases oversized string

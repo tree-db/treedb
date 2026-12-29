@@ -2685,6 +2685,20 @@ func (c *selectCompiler) resolveIdentProjectorPath(id *IdentExpr) string {
 	if id == nil || len(id.Parts) == 0 {
 		return ""
 	}
+	// Single-segment helper: declared columns always escape `.` and `\`;
+	// undeclared dotted identifiers on schemaless collections (e.g. JSONBench
+	// `"commit.collection"`, Parquet `"meta.ts"`, `"user.country"`) intentionally
+	// preserve `.` as a nested JSON path separator per TreeDB's SQL contract,
+	// while a quoted single segment containing `\` (without `.`) escapes `\`.
+	resolveSingle := func(name string, quoted bool) string {
+		if metaHasDeclaredColumn(c.meta, name) {
+			return escapeRowFieldProjectorPath(name)
+		}
+		if quoted && strings.IndexByte(name, '\\') >= 0 && strings.IndexByte(name, '.') < 0 {
+			return escapeRowFieldProjectorPath(name)
+		}
+		return escapeRowFieldProjectorPathForMeta(c.meta, name)
+	}
 	// Bare foreign table/alias or unnest alias reference (e.g. SELECT rhs FROM l JOIN rhs AS r):
 	// resolve directly to the join/unnest alias before primary column escaping.
 	if len(id.Parts) == 1 {
@@ -2694,10 +2708,7 @@ func (c *selectCompiler) resolveIdentProjectorPath(id *IdentExpr) string {
 		if c.unnestAlias != "" && id.Parts[0] == c.unnestAlias {
 			return c.unnestAlias
 		}
-		if (len(id.quotedParts) > 0 && id.quotedParts[0]) || metaHasDeclaredColumn(c.meta, id.Parts[0]) {
-			return escapeRowFieldProjectorPath(id.Parts[0])
-		}
-		return escapeRowFieldProjectorPathForMeta(c.meta, id.Parts[0])
+		return resolveSingle(id.Parts[0], len(id.quotedParts) > 0 && id.quotedParts[0])
 	}
 	// Multi-part identifier: resolve table qualification BEFORE stripping the
 	// primary prefix so an explicitly primary-qualified path like l.rhs."a.b"
@@ -2711,10 +2722,7 @@ func (c *selectCompiler) resolveIdentProjectorPath(id *IdentExpr) string {
 	parts := c.stripPrimaryParts(id.Parts)
 	if len(parts) == 1 {
 		colIdx := len(id.Parts) - 1
-		if (len(id.quotedParts) > colIdx && id.quotedParts[colIdx]) || metaHasDeclaredColumn(c.meta, parts[0]) {
-			return escapeRowFieldProjectorPath(parts[0])
-		}
-		return escapeRowFieldProjectorPathForMeta(c.meta, parts[0])
+		return resolveSingle(parts[0], len(id.quotedParts) > colIdx && id.quotedParts[colIdx])
 	}
 	return encodeProjectorSegments(parts)
 }

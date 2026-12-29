@@ -2336,8 +2336,11 @@ func TestDocLiteralPath_AutoreviewRound3Regressions(t *testing.T) {
 		}
 	})
 
-	// 2. Quoted schemaless identifiers `"a.b"`, `t."a.b"`, and `"a\b"` must resolve
-	//    to literal top-level keys rather than splitting on `.` or interpreting `\`.
+	// 2. Quoted backslash identifiers (`"a\b"`, `t."a\b"`) escape `\` even on
+	//    schemaless collections, while undeclared dotted quoted identifiers
+	//    (`"a.b"`) preserve TreeDB's schemaless nested-path contract (used by
+	//    JSONBench `"commit.collection"`, Parquet `"meta.ts"`, etc.) and
+	//    declared dotted columns resolve to the literal top-level column.
 	t.Run("quoted_schemaless_identifiers_escape_literal_keys", func(t *testing.T) {
 		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
 			Name: "schemaless_lit",
@@ -2355,12 +2358,38 @@ func TestDocLiteralPath_AutoreviewRound3Regressions(t *testing.T) {
 		if _, err := col.Insert([]byte("s1"), []byte(`{"id":1,"a.b":"lit_dot","a":{"b":"nested_dot"},"a\\b":"lit_bslash"}`)); err != nil {
 			t.Fatalf("Insert s1: %v", err)
 		}
-		var bareDot, qualDot, bareBslash, qualBslash, unquotedNested string
-		if err := db.QueryRow(`SELECT "a.b", t."a.b", "a\b", t."a\b", a.b FROM schemaless_lit AS t`).Scan(&bareDot, &qualDot, &bareBslash, &qualBslash, &unquotedNested); err != nil {
+		var bareBslash, qualBslash, quotedNested, unquotedNested string
+		if err := db.QueryRow(`SELECT "a\b", t."a\b", "a.b", a.b FROM schemaless_lit AS t`).Scan(&bareBslash, &qualBslash, &quotedNested, &unquotedNested); err != nil {
 			t.Fatalf("SELECT schemaless quoted keys: %v", err)
 		}
-		if bareDot != "lit_dot" || qualDot != "lit_dot" || bareBslash != "lit_bslash" || qualBslash != "lit_bslash" || unquotedNested != "nested_dot" {
-			t.Fatalf("schemaless quoted keys = (%q, %q, %q, %q, %q), want (lit_dot, lit_dot, lit_bslash, lit_bslash, nested_dot)", bareDot, qualDot, bareBslash, qualBslash, unquotedNested)
+		if bareBslash != "lit_bslash" || qualBslash != "lit_bslash" || quotedNested != "nested_dot" || unquotedNested != "nested_dot" {
+			t.Fatalf("schemaless quoted keys = (%q, %q, %q, %q), want (lit_bslash, lit_bslash, nested_dot, nested_dot)", bareBslash, qualBslash, quotedNested, unquotedNested)
+		}
+
+		declCols := []string{"id", "a.b", `a\b`}
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+			Name: "declared_lit",
+			Options: collections.CollectionOptions{
+				Engine:          collections.EngineDocument,
+				DocumentFormat:  collections.DocumentFormatJSON,
+				DeclaredColumns: &declCols,
+			},
+		}); err != nil {
+			t.Fatalf("CreateCollection declared_lit: %v", err)
+		}
+		dCol, err := mgr.OpenCollection("declared_lit")
+		if err != nil {
+			t.Fatalf("OpenCollection declared_lit: %v", err)
+		}
+		if _, err := dCol.Insert([]byte("d1"), []byte(`{"id":1,"a.b":"decl_dot","a":{"b":"wrong_nested"},"a\\b":"decl_bslash"}`)); err != nil {
+			t.Fatalf("Insert declared_lit: %v", err)
+		}
+		var declBareDot, declQualDot, declBareBslash, declQualBslash string
+		if err := db.QueryRow(`SELECT "a.b", t."a.b", "a\b", t."a\b" FROM declared_lit AS t`).Scan(&declBareDot, &declQualDot, &declBareBslash, &declQualBslash); err != nil {
+			t.Fatalf("SELECT declared_lit: %v", err)
+		}
+		if declBareDot != "decl_dot" || declQualDot != "decl_dot" || declBareBslash != "decl_bslash" || declQualBslash != "decl_bslash" {
+			t.Fatalf("declared_lit got (%q, %q, %q, %q), want (decl_dot, decl_dot, decl_bslash, decl_bslash)", declBareDot, declQualDot, declBareBslash, declQualBslash)
 		}
 	})
 

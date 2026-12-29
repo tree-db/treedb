@@ -11490,14 +11490,6 @@ type DB struct {
 	flushApplyCoordinatorBlockingFallbacks                       atomic.Uint64
 	flushApplyCoordinatorHardOverloadFallbacks                   atomic.Uint64
 	lastForegroundWriteUnixNano                                  atomic.Int64
-	lastForegroundWriteSampledUnixNano                           atomic.Int64
-	foregroundWriteBurstStreak                                   atomic.Uint32
-	foregroundWriteBurstFresh                                    atomic.Bool
-	foregroundWriteBurstMu                                       sync.Mutex
-	foregroundWriteBurstTimer                                    *time.Timer
-	foregroundWriteBurstArmed                                    bool
-	foregroundWriteBurstClosed                                   bool
-	foregroundWriteBurstWG                                       sync.WaitGroup
 	_                                                            [56]byte
 	activeForegroundWrites                                       atomic.Int64
 	_                                                            [56]byte
@@ -17106,47 +17098,6 @@ func (db *DB) endForegroundWrite() {
 	}
 }
 
-func (db *DB) armForegroundWriteBurstFreshness(sampled int64, rem time.Duration) {
-	if rem <= 0 || db == nil || db.closing.Load() {
-		return
-	}
-	db.foregroundWriteBurstMu.Lock()
-	if db.foregroundWriteBurstClosed || db.foregroundWriteBurstArmed || db.lastForegroundWriteUnixNano.Load() != sampled {
-		db.foregroundWriteBurstMu.Unlock()
-		return
-	}
-	db.lastForegroundWriteSampledUnixNano.Store(sampled)
-	db.foregroundWriteBurstFresh.Store(true)
-	db.foregroundWriteBurstArmed = true
-	db.foregroundWriteBurstWG.Add(1)
-	db.foregroundWriteBurstTimer = time.AfterFunc(rem, func() {
-		defer db.foregroundWriteBurstWG.Done()
-		db.foregroundWriteBurstMu.Lock()
-		db.foregroundWriteBurstFresh.Store(false)
-		db.foregroundWriteBurstArmed = false
-		db.foregroundWriteBurstTimer = nil
-		db.foregroundWriteBurstMu.Unlock()
-	})
-	db.foregroundWriteBurstMu.Unlock()
-}
-
-func (db *DB) stopForegroundWriteBurstTimer() {
-	if db == nil {
-		return
-	}
-	db.foregroundWriteBurstMu.Lock()
-	db.foregroundWriteBurstClosed = true
-	db.foregroundWriteBurstFresh.Store(false)
-	timer := db.foregroundWriteBurstTimer
-	if timer != nil && timer.Stop() {
-		db.foregroundWriteBurstArmed = false
-		db.foregroundWriteBurstTimer = nil
-		db.foregroundWriteBurstWG.Done()
-	}
-	db.foregroundWriteBurstMu.Unlock()
-	db.foregroundWriteBurstWG.Wait()
-}
-
 func (db *DB) noteWrite() {
 	if db == nil {
 		return
@@ -17156,28 +17107,16 @@ func (db *DB) noteWrite() {
 			(*fnPtr)()
 		}
 	}
+	now := time.Now().UnixNano()
+	if last := db.lastForegroundWriteUnixNano.Load(); last <= 0 || now-last >= int64(foregroundWriteStampMinAge) || now < last {
+		db.lastForegroundWriteUnixNano.Store(now)
+	}
 	wasClean := false
-	dirty := db.autoCheckpointDirtySinceUnixNano.Load() != 0
-	graceActive := db.foregroundMaintenanceGraceState.Load() != 0
-	last := db.lastForegroundWriteUnixNano.Load()
-	if !(dirty && !graceActive && db.foregroundWriteBurstFresh.Load() && last > 0 && last == db.lastForegroundWriteSampledUnixNano.Load()) {
-		now := time.Now().UnixNano()
-		if last <= 0 || now-last >= int64(foregroundWriteStampMinAge) || now < last {
-			db.foregroundWriteBurstStreak.Store(0)
-			db.lastForegroundWriteUnixNano.Store(now)
-		} else if dirty && !graceActive && !db.closing.Load() {
-			if db.foregroundWriteBurstStreak.Add(1) >= foregroundWriteBurstMinStreak {
-				if rem := foregroundWriteStampMinAge - time.Duration(now-last); rem > 0 {
-					db.armForegroundWriteBurstFreshness(last, rem)
-				}
-			}
-		}
-		if !dirty || db.autoCheckpointDirtySinceUnixNano.Load() == 0 {
-			wasClean = db.autoCheckpointDirtySinceUnixNano.CompareAndSwap(0, now)
-		}
-		if graceActive || db.foregroundMaintenanceGraceState.Load() != 0 {
-			db.noteForegroundMaintenanceGraceActivity(now)
-		}
+	if db.autoCheckpointDirtySinceUnixNano.Load() == 0 {
+		wasClean = db.autoCheckpointDirtySinceUnixNano.CompareAndSwap(0, now)
+	}
+	if db.foregroundMaintenanceGraceState.Load() != 0 {
+		db.noteForegroundMaintenanceGraceActivity(now)
 	}
 	if !db.autoCheckpointOn.Load() {
 		return
@@ -17335,8 +17274,7 @@ const (
 	autoCheckpointMinIdleInterval          = 10 * time.Second
 	// Coalesce foreground write timestamp stores so high-frequency writes avoid
 	// cross-core cache-line invalidation while keeping quiet-window detection accurate.
-	foregroundWriteStampMinAge    = time.Millisecond
-	foregroundWriteBurstMinStreak = 4
+	foregroundWriteStampMinAge = time.Millisecond
 	// Sample every 64 foreground reads per cache-line-padded stripe to amortize
 	// lastForegroundReadUnixNano store invalidations while keeping activity updates responsive.
 	foregroundReadStampStride = 64
@@ -33161,7 +33099,6 @@ func (db *DB) Close() error {
 	if err := db.ownedCloseGuard.CheckClose(); err != nil {
 		return err
 	}
-	defer db.stopForegroundWriteBurstTimer()
 	defer func() {
 		db.conditionalOracle.mu.Lock()
 		defer db.conditionalOracle.mu.Unlock()
@@ -33280,7 +33217,6 @@ func (db *DB) Close() error {
 	}
 	db.flushMu.Unlock()
 	db.wg.Wait()
-	db.stopForegroundWriteBurstTimer()
 	if waitRetiredVlogReconcile && db.retiredVlogReconcileDone != nil {
 		<-db.retiredVlogReconcileDone
 	}

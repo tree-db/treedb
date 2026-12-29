@@ -4098,12 +4098,10 @@ func TestLockUpdateKeyWithHashSingleShardAndMVCCAffinityParity(t *testing.T) {
 }
 
 func TestNoteWriteBurstFreshnessPreservesTrickleBoundsIdleAndStoreOverrides(t *testing.T) {
-	t.Run("trickle_and_burst_invariants", func(t *testing.T) {
+	t.Run("synchronous_elapsed_coalescing_and_store_overrides", func(t *testing.T) {
 		cdb := &DB{closeCh: make(chan struct{})}
-		defer cdb.stopForegroundWriteBurstTimer()
 
-		// 1. Trickle writes spaced >= 1ms always sample synchronously within [start, end]
-		// and never arm the burst timer.
+		// 1. Trickle writes spaced >= 1ms always sample synchronously within [start, end].
 		for i := 0; i < 4; i++ {
 			if i > 0 {
 				time.Sleep(2 * foregroundWriteStampMinAge)
@@ -4115,69 +4113,44 @@ func TestNoteWriteBurstFreshnessPreservesTrickleBoundsIdleAndStoreOverrides(t *t
 			if stamp < start || stamp > end {
 				t.Fatalf("trickle write %d stamp=%d outside [%d, %d]", i, stamp, start, end)
 			}
-			cdb.foregroundWriteBurstMu.Lock()
-			armed := cdb.foregroundWriteBurstArmed
-			cdb.foregroundWriteBurstMu.Unlock()
-			if armed || cdb.foregroundWriteBurstFresh.Load() {
-				t.Fatalf("trickle write %d unexpectedly armed burst timer", i)
-			}
 		}
 
-		// 2. Tight burst (>= 4 consecutive sub-1ms writes) arms one-shot freshness;
-		// retry at most 16 attempts in case OS scheduling preempts across a 1ms boundary.
-		armBurst := func() {
-			t.Helper()
-			for attempt := 0; attempt < 16; attempt++ {
-				for j := 0; j < 32; j++ {
-					cdb.noteWrite()
-				}
-				if cdb.foregroundWriteBurstFresh.Load() {
-					return
-				}
-			}
-			t.Fatal("tight write burst did not arm foregroundWriteBurstFresh")
+		// 2. Synchronous elapsed-time check guarantees stamp is never older than
+		// foregroundWriteStampMinAge relative to the write's completion time, even
+		// without any background timer callback running.
+		for j := 0; j < 64; j++ {
+			cdb.noteWrite()
 		}
-		armBurst()
-		if got, sampled := cdb.lastForegroundWriteUnixNano.Load(), cdb.lastForegroundWriteSampledUnixNano.Load(); got <= 0 || got != sampled {
-			t.Fatalf("armed burst mismatch: last=%d sampled=%d", got, sampled)
+		afterBurst := time.Now().UnixNano()
+		if age := afterBurst - cdb.lastForegroundWriteUnixNano.Load(); age < 0 || age > int64(50*time.Millisecond) {
+			t.Fatalf("unexpected stamp age after synchronous burst: age=%dns", age)
 		}
-
-		// 3. One-shot timer expires automatically when writes stop (no periodic re-arm).
-		deadline := time.Now().Add(200 * time.Millisecond)
-		for {
-			cdb.foregroundWriteBurstMu.Lock()
-			armed := cdb.foregroundWriteBurstArmed
-			cdb.foregroundWriteBurstMu.Unlock()
-			if !armed && !cdb.foregroundWriteBurstFresh.Load() {
-				break
-			}
-			if time.Now().After(deadline) {
-				t.Fatal("burst freshness timer did not expire after writes stopped")
-			}
-			time.Sleep(foregroundWriteStampMinAge)
+		time.Sleep(2 * foregroundWriteStampMinAge)
+		startRefresh := time.Now().UnixNano()
+		cdb.noteWrite()
+		endRefresh := time.Now().UnixNano()
+		if got := cdb.lastForegroundWriteUnixNano.Load(); got < startRefresh || got > endRefresh {
+			t.Fatalf("post-window write did not refresh synchronously: got=%d want in [%d, %d]", got, startRefresh, endRefresh)
 		}
 
-		// 4. External .Store(...) override during active burst is never masked.
-		armBurst()
+		// 3. External .Store(...) override is never masked.
 		oldOverride := time.Now().Add(-time.Second).UnixNano()
 		cdb.lastForegroundWriteUnixNano.Store(oldOverride)
 		start := time.Now().UnixNano()
 		cdb.noteWrite()
 		end := time.Now().UnixNano()
 		if got := cdb.lastForegroundWriteUnixNano.Load(); got < start || got > end {
-			t.Fatalf("Store override masked by burst cache: got=%d want in [%d, %d]", got, start, end)
+			t.Fatalf("Store override masked: got=%d want in [%d, %d]", got, start, end)
 		}
 
-		// 5. Dirty-since reset to 0 during active burst forces synchronous timestamp sample.
-		armBurst()
+		// 4. Dirty-since reset to 0 repopulates synchronously on noteWrite.
 		cdb.autoCheckpointDirtySinceUnixNano.Store(0)
 		cdb.noteWrite()
 		if cdb.autoCheckpointDirtySinceUnixNano.Load() == 0 {
-			t.Fatal("noteWrite failed to repopulate autoCheckpointDirtySinceUnixNano during burst")
+			t.Fatal("noteWrite failed to repopulate autoCheckpointDirtySinceUnixNano")
 		}
 
-		// 6. Active foregroundMaintenanceGraceState forces synchronous grace notification.
-		armBurst()
+		// 5. Active foregroundMaintenanceGraceState notifies synchronously.
 		cdb.foregroundMaintenanceGraceState.Store(2)
 		cdb.foregroundMaintenanceGraceDeadlineUnixNano.Store(time.Now().Add(-time.Second).UnixNano())
 		beforeGrace := cdb.foregroundMaintenanceGraceActivity.Load()
@@ -4265,14 +4238,6 @@ func TestNoteWriteBurstFreshnessPreservesTrickleBoundsIdleAndStoreOverrides(t *t
 		closed = true
 		if err := cdb.Close(); err != nil {
 			t.Fatalf("Close: %v", err)
-		}
-		cdb.foregroundWriteBurstMu.Lock()
-		timerClosed := cdb.foregroundWriteBurstClosed
-		timerArmed := cdb.foregroundWriteBurstArmed
-		cdb.foregroundWriteBurstMu.Unlock()
-		if !timerClosed || timerArmed || cdb.foregroundWriteBurstFresh.Load() {
-			t.Fatalf("burst timer not cleanly stopped on Close: closed=%v armed=%v fresh=%v",
-				timerClosed, timerArmed, cdb.foregroundWriteBurstFresh.Load())
 		}
 
 		// Verify newly allocated mutable memtable via newMutableMemtableWithCapacityMode also enables lazyLatest.

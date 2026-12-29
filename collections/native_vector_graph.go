@@ -302,10 +302,14 @@ func nativeVectorGraphHeader(meta CollectionMeta, snap *backenddb.Snapshot, root
 // constructor promise additionally covers coexisting HNSW maps, up to 33 layers
 // of 2*M adjacency, all row/ref/ID/output views and both input/decode images.
 func nativeVectorGraphCapacity(meta CollectionMeta, snap *backenddb.Snapshot, root uint64, rootDir string, def VectorIndexDefinition, h columnSourceDirectoryHeaderV2, admit func(uint64) error) (uint64, error) {
-	return nativeVectorGraphCapacityWithCipher(meta, snap, root, rootDir, nil, def, h, admit)
+	return nativeVectorGraphCapacityWithCipherBound(meta, snap, root, rootDir, nil, false, def, h, admit)
 }
 
 func nativeVectorGraphCapacityWithCipher(meta CollectionMeta, snap *backenddb.Snapshot, root uint64, rootDir string, cipher *crypto.FrameCipher, def VectorIndexDefinition, h columnSourceDirectoryHeaderV2, admit func(uint64) error) (uint64, error) {
+	return nativeVectorGraphCapacityWithCipherBound(meta, snap, root, rootDir, cipher, true, def, h, admit)
+}
+
+func nativeVectorGraphCapacityWithCipherBound(meta CollectionMeta, snap *backenddb.Snapshot, root uint64, rootDir string, cipher *crypto.FrameCipher, cipherBound bool, def VectorIndexDefinition, h columnSourceDirectoryHeaderV2, admit func(uint64) error) (uint64, error) {
 	total, err := nativeVectorGraphRowCapacity(meta, def, h.Rows)
 	if err != nil {
 		return 0, err
@@ -346,7 +350,7 @@ func nativeVectorGraphCapacityWithCipher(meta CollectionMeta, snap *backenddb.Sn
 				return 0, e
 			}
 			if bytes.HasPrefix(r.key, columnManifestPartRecordPrefixBytes) {
-				extra, _, e := nativeTypedFamilyReadCapacityWithCipher(meta, snap, root, rootDir, cipher, nil, admit, r)
+				extra, _, e := nativeTypedFamilyReadCapacityWithCipherBound(meta, snap, root, rootDir, cipher, cipherBound, nil, admit, r)
 				if e != nil {
 					return 0, e
 				}
@@ -476,7 +480,8 @@ func (c *Collection) nativeRebuildVectorGraphOnce(name string) (out VectorIndexS
 			}
 		}
 		if err == nil {
-			capacity, err = nativeVectorGraphCapacityWithCipher(g.probe.meta, snap, manifest.baseRoot, tx.db.ColumnAssetRootDir(), tx.db.FrameCipher(), def, h, func(n uint64) error { return tx.admitStage(g, n) })
+			capCipher, capCipherBound := resolveHandleColumnAssetCipher(tx.db)
+			capacity, err = nativeVectorGraphCapacityWithCipherBound(g.probe.meta, snap, manifest.baseRoot, tx.db.ColumnAssetRootDir(), capCipher, capCipherBound, def, h, func(n uint64) error { return tx.admitStage(g, n) })
 		}
 	}
 	if err != nil {
@@ -991,7 +996,8 @@ func nativeOrdinaryVectorGraphCapacity(tx *NativeJSONTxn, g *nativeJSONTxnBindin
 						}
 						var shape nativeTypedFamilyReadShape
 						var extra uint64
-						extra, _, e = nativeTypedFamilyReadCapacityWithCipher(g.probe.meta, snap, root, rootDir, tx.db.FrameCipher(), &shape, admit, columnManifestRecord{key: key, value: raw})
+						capCipher, capCipherBound := resolveHandleColumnAssetCipher(tx.db)
+						extra, _, e = nativeTypedFamilyReadCapacityWithCipherBound(g.probe.meta, snap, root, rootDir, capCipher, capCipherBound, &shape, admit, columnManifestRecord{key: key, value: raw})
 						if e != nil {
 							break
 						}
@@ -1172,7 +1178,8 @@ func nativeOrdinaryVectorGraphConservativeCapacity(tx *NativeJSONTxn, g *nativeJ
 		if err = validateColumnManifestIdentityAtRoot(tx.core.Snapshot(), root, *identity); err != nil {
 			return 0, 0, err
 		}
-		total, err = nativeVectorGraphCapacityWithCipher(g.probe.meta, tx.core.Snapshot(), root, tx.db.ColumnAssetRootDir(), tx.db.FrameCipher(), def, columnSourceDirectoryHeaderV2{Rows: physical, Generation: identity.Generation}, func(n uint64) error { return tx.admitStage(g, n) })
+		capCipher, capCipherBound := resolveHandleColumnAssetCipher(tx.db)
+		total, err = nativeVectorGraphCapacityWithCipherBound(g.probe.meta, tx.core.Snapshot(), root, tx.db.ColumnAssetRootDir(), capCipher, capCipherBound, def, columnSourceDirectoryHeaderV2{Rows: physical, Generation: identity.Generation}, func(n uint64) error { return tx.admitStage(g, n) })
 	}
 	if err != nil {
 		return 0, 0, err

@@ -197,7 +197,8 @@ func (c *Collection) openNativeColumnGraphPreparedSearch(opts VectorIndexSearchO
 		if asset.Role != columnVectorIndexStateAssetRoleDocumentIDs {
 			continue
 		}
-		n, e := nativeColumnGraphAssetReadCapacityWithCipher(read.database.ColumnAssetRootDir(), read.database.FrameCipher(), asset, func(n uint64) error {
+		assetCipher, assetCipherBound := resolveHandleColumnAssetCipher(read.database)
+		n, e := nativeColumnGraphAssetReadCapacityWithCipherBound(read.database.ColumnAssetRootDir(), assetCipher, assetCipherBound, asset, func(n uint64) error {
 			if e := nativeTypedCheckedAdd(&n, charge); e != nil {
 				return e
 			}
@@ -391,10 +392,14 @@ func nativeColumnGraphFlatPackRetainedCharge(p *collectionVectorIndexPreparedSea
 // when selected data is raw. Keep the original full compressed-section envelope
 // and malformed dictionary census; entirely raw images need no decoder.
 func nativeColumnGraphAssetReadCapacity(root string, asset columnVectorIndexStateAssetSnapshot, admit func(uint64) error) (uint64, error) {
-	return nativeColumnGraphAssetReadCapacityWithCipher(root, nil, asset, admit)
+	return nativeColumnGraphAssetReadCapacityWithCipherBound(root, nil, false, asset, admit)
 }
 
 func nativeColumnGraphAssetReadCapacityWithCipher(root string, cipher *crypto.FrameCipher, asset columnVectorIndexStateAssetSnapshot, admit func(uint64) error) (uint64, error) {
+	return nativeColumnGraphAssetReadCapacityWithCipherBound(root, cipher, true, asset, admit)
+}
+
+func nativeColumnGraphAssetReadCapacityWithCipherBound(root string, cipher *crypto.FrameCipher, cipherBound bool, asset columnVectorIndexStateAssetSnapshot, admit func(uint64) error) (uint64, error) {
 	if asset.Ref.Length <= 0 {
 		return 0, ErrVectorIndexSearchUnavailable
 	}
@@ -405,7 +410,7 @@ func nativeColumnGraphAssetReadCapacityWithCipher(root string, cipher *crypto.Fr
 	if err = admit(total); err != nil {
 		return 0, err
 	}
-	raw, err := readColumnPhysicalAssetFromManagerWithCipher(root, asset.Ref, cipher)
+	raw, err := readColumnPhysicalAssetFromManagerIntoWithIntegrityAndCipherBound(root, asset.Ref, nil, ColumnAssetReadIntegrityVerify, cipher, cipherBound)
 	if err != nil {
 		return 0, err
 	}

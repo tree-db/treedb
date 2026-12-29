@@ -1090,25 +1090,43 @@ func TestColumnAssetEncryptionUnkeyedHandleDoesNotInheritKeyedCipher(t *testing.
 		t.Fatalf("expected bound-nil read after warm cache to return ErrMissingKeyRing, got %v", err)
 	}
 
-	// 7. Explicit RegisterColumnAssetCipher on an unkeyed DB permits reading its own
-	// encrypted assets via resolveHandleColumnAssetCipher while keeping DB-handle-keyed
-	// dirs isolated from unkeyed handles.
+	// 7. Explicit RegisterColumnAssetCipher returns strictly bound explicit cipher
+	// (never falling back to crypto.DirCipher's merged sibling-handle keys), on
+	// both asset root and parent dbDir.
 	unkeyedDir := t.TempDir()
 	unkeyedDB, err := backenddb.Open(backenddb.Options{Dir: unkeyedDir})
 	if err != nil {
 		t.Fatalf("Open(unkeyedDB): %v", err)
 	}
 	defer func() { _ = unkeyedDB.Close() }()
-	if _, bound := resolveHandleColumnAssetCipher(unkeyedDB); !bound {
-		t.Fatal("expected unkeyed handle without RegisterColumnAssetCipher to be strictly bound-nil")
+	if gotCipher, bound := resolveHandleColumnAssetCipher(unkeyedDB); !bound || gotCipher != nil {
+		t.Fatalf("expected unkeyed handle without RegisterColumnAssetCipher to return (nil, true), got (%v, %t)", gotCipher, bound)
 	}
-	if _, bound := resolveHandleColumnAssetCipher(rw); !bound {
-		t.Fatal("expected keyed handle to be strictly bound")
+	if gotCipher, bound := resolveHandleColumnAssetCipher(rw); !bound || gotCipher != rw.FrameCipher() {
+		t.Fatalf("expected keyed handle to return (rw.FrameCipher(), true), got (%v, %t)", gotCipher, bound)
 	}
+
+	// (a) Explicit registration on dbDir (parent of ColumnAssetRootDir).
+	RegisterColumnAssetCipher(unkeyedDB.Dir(), fc)
+	if gotCipher, bound := resolveHandleColumnAssetCipher(unkeyedDB); !bound || gotCipher != fc {
+		UnregisterColumnAssetCipher(unkeyedDB.Dir())
+		t.Fatalf("expected RegisterColumnAssetCipher(dbDir) to return (fc, true), got (%v, %t)", gotCipher, bound)
+	}
+	UnregisterColumnAssetCipher(unkeyedDB.Dir())
+
+	// (b) Explicit registration on asset root alongside a keyed sibling handle
+	// MUST return ONLY the explicit cipher and MUST NOT inherit the sibling's key.
+	siblingRing := testTCAKeyRing(t, 99, 0x77)
+	siblingFC, err := crypto.NewFrameCipher(siblingRing)
+	if err != nil {
+		t.Fatal(err)
+	}
+	unregSibling := crypto.RegisterDirCipherHandle(unkeyedDB.ColumnAssetRootDir(), siblingFC)
+	defer unregSibling()
 	RegisterColumnAssetCipher(unkeyedDB.ColumnAssetRootDir(), fc)
 	defer UnregisterColumnAssetCipher(unkeyedDB.ColumnAssetRootDir())
-	if gotCipher, bound := resolveHandleColumnAssetCipher(unkeyedDB); bound || gotCipher != nil {
-		t.Fatalf("expected unkeyed handle with explicit RegisterColumnAssetCipher to return (nil, false), got (%v, %t)", gotCipher, bound)
+	if gotCipher, bound := resolveHandleColumnAssetCipher(unkeyedDB); !bound || gotCipher != fc {
+		t.Fatalf("expected unkeyed handle with explicit RegisterColumnAssetCipher to return (fc, true), got (%v, %t)", gotCipher, bound)
 	}
 
 	// Verify InspectTypedColumnPartMetadata on an unkeyed DB with explicit

@@ -15,8 +15,8 @@ import (
 	"treedb.dev/engine/batch"
 	backenddb "treedb.dev/engine/db"
 	"treedb.dev/internal/cowbtree"
-	"treedb.dev/internal/iterator"
 	"treedb.dev/internal/crypto"
+	"treedb.dev/internal/iterator"
 	"treedb.dev/internal/memtable"
 	"treedb.dev/internal/node"
 	"treedb.dev/internal/rootpublication"
@@ -1636,10 +1636,14 @@ type nativeTypedFamilyReadShape struct {
 }
 
 func nativeTypedFamilyReadCapacity(meta CollectionMeta, snapshot *backenddb.Snapshot, root uint64, rootDir string, shape *nativeTypedFamilyReadShape, admit func(uint64) error, selected ...columnManifestRecord) (extra, typedJSON uint64, err error) {
-	return nativeTypedFamilyReadCapacityWithCipher(meta, snapshot, root, rootDir, nil, shape, admit, selected...)
+	return nativeTypedFamilyReadCapacityWithCipherBound(meta, snapshot, root, rootDir, nil, false, shape, admit, selected...)
 }
 
 func nativeTypedFamilyReadCapacityWithCipher(meta CollectionMeta, snapshot *backenddb.Snapshot, root uint64, rootDir string, cipher *crypto.FrameCipher, shape *nativeTypedFamilyReadShape, admit func(uint64) error, selected ...columnManifestRecord) (extra, typedJSON uint64, err error) {
+	return nativeTypedFamilyReadCapacityWithCipherBound(meta, snapshot, root, rootDir, cipher, true, shape, admit, selected...)
+}
+
+func nativeTypedFamilyReadCapacityWithCipherBound(meta CollectionMeta, snapshot *backenddb.Snapshot, root uint64, rootDir string, cipher *crypto.FrameCipher, cipherBound bool, shape *nativeTypedFamilyReadShape, admit func(uint64) error, selected ...columnManifestRecord) (extra, typedJSON uint64, err error) {
 	if !nativeTypedMeta(meta) {
 		return 0, 0, backenddb.ErrNativeSemanticUnsupported
 	}
@@ -1736,7 +1740,7 @@ func nativeTypedFamilyReadCapacityWithCipher(meta CollectionMeta, snapshot *back
 			if e = admit(scratch); e != nil {
 				return e
 			}
-			asset, e := readColumnPhysicalAssetFromManagerWithCipher(rootDir, part.AssetRef, cipher)
+			asset, e := readColumnPhysicalAssetFromManagerIntoWithIntegrityAndCipherBound(rootDir, part.AssetRef, nil, ColumnAssetReadIntegrityVerify, cipher, cipherBound)
 			if e != nil {
 				return e
 			}

@@ -5480,7 +5480,7 @@ func (c *columnPhysicalAssetReadCache) isVerifiedInPersistentPool(ref ColumnAsse
 	if ref.Namespace != c.namespace {
 		return false, fmt.Errorf("collections: column physical asset ref namespace=%q want %q", ref.Namespace, c.namespace)
 	}
-	if c.cipherBound || c.effectiveCipher() != nil {
+	if c.effectiveCipher() != nil {
 		return false, nil
 	}
 	if borrow, err := c.shouldBorrowServingAsset(ref); err != nil {
@@ -5508,6 +5508,9 @@ func (c *columnPhysicalAssetReadCache) isVerifiedInPersistentPool(ref ColumnAsse
 	}
 	end := ref.Offset + ref.Length
 	if end < ref.Offset || end > int64(len(reader.mmap)) {
+		return false, nil
+	}
+	if hasColumnAssetEncryptedEnvelope(reader.mmap[ref.Offset:end]) {
 		return false, nil
 	}
 	return columnAssetVerifiedChecksumCacheContains(c.rootDir, ref, reader.identity), nil
@@ -5533,7 +5536,7 @@ func (c *columnPhysicalAssetReadCache) isVerifiedOrSectionMetaVerifiedInPersiste
 	if ref.Namespace != c.namespace {
 		return false, fmt.Errorf("collections: column physical asset ref namespace=%q want %q", ref.Namespace, c.namespace)
 	}
-	if c.cipherBound || c.effectiveCipher() != nil {
+	if c.effectiveCipher() != nil {
 		return false, nil
 	}
 	if borrow, err := c.shouldBorrowServingAsset(ref); err != nil {
@@ -5561,6 +5564,9 @@ func (c *columnPhysicalAssetReadCache) isVerifiedOrSectionMetaVerifiedInPersiste
 	}
 	end := ref.Offset + ref.Length
 	if end < ref.Offset || end > int64(len(reader.mmap)) {
+		return false, nil
+	}
+	if hasColumnAssetEncryptedEnvelope(reader.mmap[ref.Offset:end]) {
 		return false, nil
 	}
 	return columnAssetVerifiedChecksumCacheContains(c.rootDir, ref, reader.identity) ||
@@ -5597,7 +5603,7 @@ func (c *columnPhysicalAssetReadCache) acquireProjectedMappedView(ref ColumnAsse
 	if ref.Namespace != c.namespace {
 		return columnPhysicalAssetProjectedView{}, false, fmt.Errorf("collections: column physical asset ref namespace=%q want %q", ref.Namespace, c.namespace)
 	}
-	if c.cipherBound || c.effectiveCipher() != nil {
+	if c.effectiveCipher() != nil {
 		return columnPhysicalAssetProjectedView{}, false, nil
 	}
 	if borrow, err := c.shouldBorrowServingAsset(ref); err != nil {

@@ -399,7 +399,8 @@ func (c *Collection) captureNativeColumnPhysicalQuery(req ColumnPhysicalQueryReq
 		return nil, fmt.Errorf("native physical query captured view reserve %d bytes: %w", physical, err)
 	}
 	var shape nativeTypedFamilyReadShape
-	extra, _, err := nativeTypedFamilyReadCapacityWithCipher(read.meta, read.capture.Snapshot(), manifest.baseRoot, read.database.ColumnAssetRootDir(), read.database.FrameCipher(), &shape, func(n uint64) error {
+	capCipher, capCipherBound := resolveHandleColumnAssetCipher(read.database)
+	extra, _, err := nativeTypedFamilyReadCapacityWithCipherBound(read.meta, read.capture.Snapshot(), manifest.baseRoot, read.database.ColumnAssetRootDir(), capCipher, capCipherBound, &shape, func(n uint64) error {
 		if e := nativeTypedCheckedAdd(&n, header); e != nil {
 			return e
 		}

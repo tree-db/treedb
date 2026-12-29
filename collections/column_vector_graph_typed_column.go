@@ -419,7 +419,8 @@ func (c *Collection) loadColumnVectorGraphTypedColumnVectorPart(collection strin
 }
 
 func (c *Collection) loadColumnVectorGraphTypedColumnVectorPartWithSourceAccess(collection string, cfg ColumnStoreConfig, typedRef columnManifestAssetRefForScan, physicalRows int, field TypedStorageField, adapterColumn typedColumnAdapterColumn, manager *mappedresource.Manager, access *columnVectorGraphSourceAccess) (*columnVectorGraphTypedColumnVectorPart, uint64, error) {
-	return loadColumnVectorGraphTypedColumnVectorPartAtRootWithCipher(c.db.ColumnAssetRootDir(), collection, cfg, typedRef, physicalRows, field, adapterColumn, manager, access, c.db.FrameCipher())
+	cipher, bound := resolveHandleColumnAssetCipher(c.db)
+	return loadColumnVectorGraphTypedColumnVectorPartAtRootWithCipherBound(c.db.ColumnAssetRootDir(), collection, cfg, typedRef, physicalRows, field, adapterColumn, manager, access, cipher, bound)
 }
 
 func loadColumnVectorGraphTypedColumnVectorPartAtRoot(rootDir string, collection string, cfg ColumnStoreConfig, typedRef columnManifestAssetRefForScan, physicalRows int, field TypedStorageField, adapterColumn typedColumnAdapterColumn, manager *mappedresource.Manager, access *columnVectorGraphSourceAccess) (*columnVectorGraphTypedColumnVectorPart, uint64, error) {
@@ -469,7 +470,8 @@ func loadColumnVectorGraphTypedColumnVectorPartAtRootWithCipherBound(rootDir str
 }
 
 func (c *Collection) loadColumnVectorGraphTypedColumnVectorPartFromRaw(collection string, cfg ColumnStoreConfig, typedRef columnManifestAssetRefForScan, field TypedStorageField, adapterColumn typedColumnAdapterColumn, manager *mappedresource.Manager, raw []byte, access *columnVectorGraphSourceAccess) (*columnVectorGraphTypedColumnVectorPart, uint64, error) {
-	return loadColumnVectorGraphTypedColumnVectorPartFromRawAtRootWithCipherBound(c.db.ColumnAssetRootDir(), collection, cfg, typedRef, field, adapterColumn, manager, raw, access, c.db.FrameCipher(), true)
+	cipher, bound := resolveHandleColumnAssetCipher(c.db)
+	return loadColumnVectorGraphTypedColumnVectorPartFromRawAtRootWithCipherBound(c.db.ColumnAssetRootDir(), collection, cfg, typedRef, field, adapterColumn, manager, raw, access, cipher, bound)
 }
 
 func loadColumnVectorGraphTypedColumnVectorPartFromRawAtRoot(rootDir string, collection string, cfg ColumnStoreConfig, typedRef columnManifestAssetRefForScan, field TypedStorageField, adapterColumn typedColumnAdapterColumn, manager *mappedresource.Manager, raw []byte, access *columnVectorGraphSourceAccess) (*columnVectorGraphTypedColumnVectorPart, uint64, error) {
@@ -681,7 +683,8 @@ func (c *Collection) acquireColumnVectorGraphTypedColumnDenseVectorValues(collec
 }
 
 func (c *Collection) acquireColumnVectorGraphTypedColumnDenseVectorValuesWithSourceAccess(collection string, ref ColumnAssetRef, imageVersion uint16, section typedcolumn.ColumnPartImageSection, certColumn typedcolumn.ColumnPartLayoutContractColumn, sectionChecksum uint32, rows, dims int, field TypedStorageField, manager *mappedresource.Manager, access *columnVectorGraphSourceAccess) ([]float32, *mappedresource.Handle, columnVectorGraphTypedColumnVectorOutcome, typeddecode.Reason, error) {
-	return acquireColumnVectorGraphTypedColumnDenseVectorValuesAtRootWithCipherBound(c.db.ColumnAssetRootDir(), collection, ref, imageVersion, section, certColumn, sectionChecksum, rows, dims, field, manager, access, c.db.FrameCipher(), true)
+	cipher, bound := resolveHandleColumnAssetCipher(c.db)
+	return acquireColumnVectorGraphTypedColumnDenseVectorValuesAtRootWithCipherBound(c.db.ColumnAssetRootDir(), collection, ref, imageVersion, section, certColumn, sectionChecksum, rows, dims, field, manager, access, cipher, bound)
 }
 
 func acquireColumnVectorGraphTypedColumnDenseVectorValuesAtRoot(rootDir string, collection string, ref ColumnAssetRef, imageVersion uint16, section typedcolumn.ColumnPartImageSection, certColumn typedcolumn.ColumnPartLayoutContractColumn, sectionChecksum uint32, rows, dims int, field TypedStorageField, manager *mappedresource.Manager, access *columnVectorGraphSourceAccess) ([]float32, *mappedresource.Handle, columnVectorGraphTypedColumnVectorOutcome, typeddecode.Reason, error) {

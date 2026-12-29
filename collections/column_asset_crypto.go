@@ -22,20 +22,20 @@ var columnAssetEncryptedMagic = [4]byte{'T', 'C', 'A', 'E'}
 
 var (
 	explicitColumnAssetCiphersMu sync.RWMutex
-	explicitColumnAssetCiphers   = make(map[string]int)
+	explicitColumnAssetCiphers   = make(map[string][]*crypto.FrameCipher)
 )
 
 // RegisterColumnAssetCipher associates an optional FrameCipher with rootDir for
 // transparent encrypt-after-compress .tca column-asset block writes and reads.
-// Passing nil unregisters any cipher for rootDir.
+// Passing nil unregisters the newest explicit cipher for rootDir.
 func RegisterColumnAssetCipher(rootDir string, fc *crypto.FrameCipher) {
 	if rootDir != "" {
 		clean := filepath.Clean(rootDir)
 		explicitColumnAssetCiphersMu.Lock()
 		if fc != nil {
-			explicitColumnAssetCiphers[clean]++
-		} else if n := explicitColumnAssetCiphers[clean]; n > 1 {
-			explicitColumnAssetCiphers[clean] = n - 1
+			explicitColumnAssetCiphers[clean] = append(explicitColumnAssetCiphers[clean], fc)
+		} else if stack := explicitColumnAssetCiphers[clean]; len(stack) > 1 {
+			explicitColumnAssetCiphers[clean] = stack[:len(stack)-1]
 		} else {
 			delete(explicitColumnAssetCiphers, clean)
 		}
@@ -49,23 +49,31 @@ func UnregisterColumnAssetCipher(rootDir string) {
 	RegisterColumnAssetCipher(rootDir, nil)
 }
 
-func hasExplicitColumnAssetCipher(rootDir string) bool {
-	if rootDir == "" {
-		return false
+func explicitColumnAssetCipherForDir(dir string) *crypto.FrameCipher {
+	if dir == "" {
+		return nil
 	}
-	clean := filepath.Clean(rootDir)
+	clean := filepath.Clean(dir)
 	explicitColumnAssetCiphersMu.RLock()
-	n := explicitColumnAssetCiphers[clean]
-	explicitColumnAssetCiphersMu.RUnlock()
-	return n > 0
+	defer explicitColumnAssetCiphersMu.RUnlock()
+	if stack := explicitColumnAssetCiphers[clean]; len(stack) > 0 {
+		return stack[len(stack)-1]
+	}
+	parent := filepath.Dir(clean)
+	if parent != clean {
+		if stack := explicitColumnAssetCiphers[parent]; len(stack) > 0 {
+			return stack[len(stack)-1]
+		}
+	}
+	return nil
 }
 
 // resolveHandleColumnAssetCipher returns the cipher and binding flag for a
-// database handle. Keyed handles are always strictly bound to their own
-// FrameCipher. Unkeyed handles remain strictly bound to nil (so they never
-// inherit another handle's RegisterDirCipherHandle key), unless the caller
-// explicitly registered a column-asset-only cipher via RegisterColumnAssetCipher
-// for the handle's asset root.
+// database handle. Always returns bound=true so handle reads never fall back
+// to crypto.DirCipher (which merges sibling handles' keys). Keyed handles bind
+// strictly to db.FrameCipher(). Unkeyed handles bind strictly to the explicit
+// RegisterColumnAssetCipher registration on the handle's asset root (or parent
+// / db.Dir()), or nil when none exists.
 func resolveHandleColumnAssetCipher(db *backenddb.DB) (cipher *crypto.FrameCipher, bound bool) {
 	if db == nil {
 		return nil, true
@@ -73,8 +81,11 @@ func resolveHandleColumnAssetCipher(db *backenddb.DB) (cipher *crypto.FrameCiphe
 	if fc := db.FrameCipher(); fc != nil {
 		return fc, true
 	}
-	if hasExplicitColumnAssetCipher(db.ColumnAssetRootDir()) {
-		return nil, false
+	if fc := explicitColumnAssetCipherForDir(db.ColumnAssetRootDir()); fc != nil {
+		return fc, true
+	}
+	if fc := explicitColumnAssetCipherForDir(db.Dir()); fc != nil {
+		return fc, true
 	}
 	return nil, true
 }

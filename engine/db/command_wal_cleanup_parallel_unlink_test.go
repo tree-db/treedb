@@ -498,3 +498,143 @@ func TestCommandWALCleanupRecyclePostRenameSyncFailureRetiresClosedBytesOnce(t *
 		t.Fatalf("expected commandWALClosedBytes=0 after retry (no leaked or double-subtracted logical bytes), got %d (before=%d afterFail=%d)", got, closedBefore, closedAfterFail)
 	}
 }
+
+func TestCommandWALCleanupInterWaveBarrierSyncCountsAttemptsAndFailures(t *testing.T) {
+	t.Run("success_counts_barrier_and_final_syncs", func(t *testing.T) {
+		dir := t.TempDir()
+		d, err := Open(Options{
+			Dir:                             dir,
+			Durability:                      DurabilityWALOnRelaxed,
+			CommandWAL:                      true,
+			WALMaxSegmentBytes:              64 << 10,
+			FreshRelaxedStandaloneWALStream: true,
+			IndexOuterLeavesInValueLog:      true,
+			DisableBackgroundPrune:          true,
+			ValueLog: ValueLogOptions{
+				PointerThreshold: 1 << 20,
+			},
+		})
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		defer func() { _ = d.Close() }()
+
+		for batchIdx := 0; batchIdx < 12; batchIdx++ {
+			b := d.NewBatch()
+			for i := 0; i < 16; i++ {
+				var k [8]byte
+				binary.BigEndian.PutUint64(k[:], uint64(batchIdx*16+i))
+				if err := b.Set(k[:], relaxedRotatedCommandWALTestValue('b', batchIdx*16+i)); err != nil {
+					t.Fatalf("Set: %v", err)
+				}
+			}
+			if err := b.Write(); err != nil {
+				t.Fatalf("Write: %v", err)
+			}
+			if err := b.Close(); err != nil {
+				t.Fatalf("Close batch: %v", err)
+			}
+		}
+		if err := d.CheckpointWithoutCommandWALCleanup(); err != nil {
+			t.Fatalf("CheckpointWithoutCommandWALCleanup: %v", err)
+		}
+		if got := waitForDurableRootThroughVisible7055(t, d); got < d.CommandWALNextLSN()-1 {
+			t.Fatalf("durableRootAppliedCommandLSN=%d want >= %d", got, d.CommandWALNextLSN()-1)
+		}
+
+		syncsBefore := d.commandWALCleanupNamespaceSyncs.Load()
+		errsBefore := d.commandWALCleanupNamespaceErrors.Load()
+		complete, err := d.CleanupCommandWALCoveredPrefix()
+		if err != nil || !complete {
+			t.Fatalf("CleanupCommandWALCoveredPrefix: complete=%v err=%v", complete, err)
+		}
+		syncDelta := d.commandWALCleanupNamespaceSyncs.Load() - syncsBefore
+		if syncDelta < 2 {
+			t.Fatalf("expected >= 2 namespace dir syncs (inter-wave barrier + final cleanup sync), got %d", syncDelta)
+		}
+		if gotErrs := d.commandWALCleanupNamespaceErrors.Load() - errsBefore; gotErrs != 0 {
+			t.Fatalf("expected 0 namespace dir sync errors, got %d", gotErrs)
+		}
+	})
+
+	t.Run("barrier_failure_counts_attempt_and_error_without_clearing_debt", func(t *testing.T) {
+		dir := t.TempDir()
+		d, err := Open(Options{
+			Dir:                             dir,
+			Durability:                      DurabilityWALOnRelaxed,
+			CommandWAL:                      true,
+			WALMaxSegmentBytes:              64 << 10,
+			FreshRelaxedStandaloneWALStream: true,
+			IndexOuterLeavesInValueLog:      true,
+			DisableBackgroundPrune:          true,
+			ValueLog: ValueLogOptions{
+				PointerThreshold: 1 << 20,
+			},
+		})
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		defer func() { _ = d.Close() }()
+
+		for batchIdx := 0; batchIdx < 12; batchIdx++ {
+			b := d.NewBatch()
+			for i := 0; i < 16; i++ {
+				var k [8]byte
+				binary.BigEndian.PutUint64(k[:], uint64(batchIdx*16+i))
+				if err := b.Set(k[:], relaxedRotatedCommandWALTestValue('c', batchIdx*16+i)); err != nil {
+					t.Fatalf("Set: %v", err)
+				}
+			}
+			if err := b.Write(); err != nil {
+				t.Fatalf("Write: %v", err)
+			}
+			if err := b.Close(); err != nil {
+				t.Fatalf("Close batch: %v", err)
+			}
+		}
+		if err := d.CheckpointWithoutCommandWALCleanup(); err != nil {
+			t.Fatalf("CheckpointWithoutCommandWALCleanup: %v", err)
+		}
+		if got := waitForDurableRootThroughVisible7055(t, d); got < d.CommandWALNextLSN()-1 {
+			t.Fatalf("durableRootAppliedCommandLSN=%d want >= %d", got, d.CommandWALNextLSN()-1)
+		}
+
+		walDir := WALDirPath(dir)
+		origSyncDir := syncDirFn
+		injected := errors.New("injected inter-wave barrier sync failure")
+		var failedOnce atomic.Bool
+		syncDirFn = func(syncPath string) error {
+			if syncPath == walDir && failedOnce.CompareAndSwap(false, true) {
+				return injected
+			}
+			return origSyncDir(syncPath)
+		}
+		defer func() { syncDirFn = origSyncDir }()
+
+		syncsBefore := d.commandWALCleanupNamespaceSyncs.Load()
+		errsBefore := d.commandWALCleanupNamespaceErrors.Load()
+		removedBefore := d.commandWALCleanupRemoved.Load()
+
+		complete, err := d.CleanupCommandWALCoveredPrefix()
+		if !failedOnce.Load() {
+			t.Fatalf("expected injected inter-wave barrier sync failure to trigger")
+		}
+		if err == nil || !errors.Is(err, injected) || !errors.Is(err, ErrRecoveryRequired) {
+			t.Fatalf("expected ErrRecoveryRequired wrapping injected barrier sync error, got complete=%v err=%v", complete, err)
+		}
+		if gotSyncs := d.commandWALCleanupNamespaceSyncs.Load() - syncsBefore; gotSyncs < 1 {
+			t.Fatalf("expected inter-wave barrier sync attempt counted, got delta=%d", gotSyncs)
+		}
+		if gotErrs := d.commandWALCleanupNamespaceErrors.Load() - errsBefore; gotErrs < 1 {
+			t.Fatalf("expected inter-wave barrier sync failure counted, got delta=%d", gotErrs)
+		}
+		if d.commandWALCleanupNamespaceDirty.Load() {
+			// Expected if final sync also failed or still dirty; when final sync
+			// succeeds on retry, debt clears. Verify barrier itself didn't credit
+			// removals before the final sync completed.
+			if gotRemoved := d.commandWALCleanupRemoved.Load() - removedBefore; gotRemoved != 0 {
+				t.Fatalf("expected barrier failure not to credit removals while dirty, got +%d", gotRemoved)
+			}
+		}
+	})
+}

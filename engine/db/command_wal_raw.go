@@ -1563,7 +1563,7 @@ func (db *DB) cleanupCommandWALCoveredSegmentsWithPreScanV1(scanSealedPrefix, al
 						return false, retainErr
 					}
 					var removeErr error
-					proof.segments, removeErr = removeCoveredCommandWALSegmentsWithRegistriesAndPreSync(proof.segments, registries, db.syncCommandWALCleanupNamespaceIfDirty)
+					proof.segments, removeErr = removeCoveredCommandWALSegmentsWithRegistriesAndPreSync(proof.segments, registries, db.syncCommandWALCleanupNamespaceIfDirty, db.syncCommandWALCleanupBarrierDir)
 					for i := range proof.segments {
 						if proof.segments[i].Removed || proof.segments[i].namespaceMutated {
 							return true, removeErr
@@ -1584,7 +1584,7 @@ func (db *DB) cleanupCommandWALCoveredSegmentsWithPreScanV1(scanSealedPrefix, al
 					if registry != nil {
 						registries = []*rootpublication.IdentityPinRegistry{registry}
 					}
-					proof.segments, removeErr = removeCoveredCommandWALSegmentsWithRegistriesAndPreSync(proof.segments, registries, db.syncCommandWALCleanupNamespaceIfDirty)
+					proof.segments, removeErr = removeCoveredCommandWALSegmentsWithRegistriesAndPreSync(proof.segments, registries, db.syncCommandWALCleanupNamespaceIfDirty, db.syncCommandWALCleanupBarrierDir)
 					for i := range proof.segments {
 						if proof.segments[i].Removed || proof.segments[i].namespaceMutated {
 							return true, removeErr
@@ -1765,6 +1765,26 @@ func (db *DB) syncCommandWALCleanupNamespaceIfDirty() error {
 	}
 	if removedBytes := db.commandWALCleanupBytesPending.Swap(0); removedBytes > 0 {
 		db.commandWALCleanupBytes.Add(removedBytes)
+	}
+	return nil
+}
+
+func (db *DB) syncCommandWALCleanupBarrierDir(dir string) error {
+	if db == nil {
+		return syncDeletionNamespaceDirectory(dir, durabilitycut.ResourceCommandWAL)
+	}
+	db.commandWALCleanupNamespaceSyncs.Add(1)
+	if err := durabilitycut.EmitPath(durabilitycut.BeforeDeletionDirectorySync, durabilitycut.ResourceCommandWAL, db.dir, dir); err != nil {
+		db.commandWALCleanupNamespaceErrors.Add(1)
+		return errors.Join(err, ErrRecoveryRequired)
+	}
+	if err := syncDirFn(dir); err != nil {
+		db.commandWALCleanupNamespaceErrors.Add(1)
+		return errors.Join(err, ErrRecoveryRequired)
+	}
+	if err := durabilitycut.EmitPath(durabilitycut.AfterDeletionDirectorySync, durabilitycut.ResourceCommandWAL, db.dir, dir); err != nil {
+		db.commandWALCleanupNamespaceErrors.Add(1)
+		return errors.Join(err, ErrRecoveryRequired)
 	}
 	return nil
 }

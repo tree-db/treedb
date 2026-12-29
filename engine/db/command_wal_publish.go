@@ -1641,10 +1641,10 @@ func removeCoveredCommandWALSegmentsWithRegistry(decisions []commandWALSegmentCl
 }
 
 func removeCoveredCommandWALSegmentsWithRegistries(decisions []commandWALSegmentCleanupDecision, registries []*rootpublication.IdentityPinRegistry) (_ []commandWALSegmentCleanupDecision, retErr error) {
-	return removeCoveredCommandWALSegmentsWithRegistriesAndPreSync(decisions, registries, nil)
+	return removeCoveredCommandWALSegmentsWithRegistriesAndPreSync(decisions, registries, nil, nil)
 }
 
-func removeCoveredCommandWALSegmentsWithRegistriesAndPreSync(decisions []commandWALSegmentCleanupDecision, registries []*rootpublication.IdentityPinRegistry, flushPriorDeletionDebt func() error) (_ []commandWALSegmentCleanupDecision, retErr error) {
+func removeCoveredCommandWALSegmentsWithRegistriesAndPreSync(decisions []commandWALSegmentCleanupDecision, registries []*rootpublication.IdentityPinRegistry, flushPriorDeletionDebt func() error, syncBarrierDir func(string) error) (_ []commandWALSegmentCleanupDecision, retErr error) {
 	defer func() {
 		if closeErr := closeCommandWALCleanupDecisions(decisions); closeErr != nil {
 			retErr = errors.Join(retErr, closeErr)
@@ -2067,12 +2067,18 @@ func removeCoveredCommandWALSegmentsWithRegistriesAndPreSync(decisions []command
 		}
 		sort.Strings(dirs)
 		for _, dir := range dirs {
-			if err := syncDeletionNamespaceDirectory(dir, durabilitycut.ResourceCommandWAL); err != nil {
+			var syncErr error
+			if syncBarrierDir != nil {
+				syncErr = syncBarrierDir(dir)
+			} else {
+				syncErr = syncDeletionNamespaceDirectory(dir, durabilitycut.ResourceCommandWAL)
+			}
+			if syncErr != nil {
 				for i := range anchorWave {
 					abortEntry(anchorWave[i])
 					anchorWave[i].leases = nil
 				}
-				return decisions, err
+				return decisions, syncErr
 			}
 		}
 	}

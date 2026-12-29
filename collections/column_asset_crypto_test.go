@@ -11,7 +11,10 @@ import (
 	"testing"
 
 	backenddb "treedb.dev/engine/db"
+	"treedb.dev/engine/page"
 	"treedb.dev/internal/crypto"
+	"treedb.dev/internal/mappedresource"
+	"treedb.dev/internal/typeddecode"
 )
 
 func testTCAKeyRing(t *testing.T, keyID uint32, seed byte) *crypto.StaticKeyRing {
@@ -653,5 +656,55 @@ func TestColumnAssetEncryptionReadOnlyConflictingSecondReaderIsolation(t *testin
 	}
 	if gotDir, err := readVectorPartitionDirectoryAssetWithCipherV2(ro1.ColumnAssetRootDir(), VectorPartitionAssetV1{Ref: ref}, ro1.FrameCipher()); err != nil || !bytes.Equal(gotDir, plain) {
 		t.Fatalf("readVectorPartitionDirectoryAssetWithCipherV2 = (%q, %v), want %q", gotDir, err, plain)
+	}
+
+	// Verify retained section acquisition honors ro1.FrameCipher() while ro2
+	// shadows keyID=2 (and nil cipher fails via DirCipher).
+	secMgr := mappedresource.NewManager()
+	secKey := mappedresource.Key{
+		Class:      mappedresource.ClassTypedColumnAsset,
+		Namespace:  ref.Namespace,
+		Kind:       string(ref.Kind),
+		Generation: ref.Generation,
+		PartID:     ref.PartID,
+		FileID:     ref.FileID,
+		Offset:     ref.Offset + 4,
+		Length:     12,
+		Checksum:   uint64(page.Checksum(plain[4:16])),
+	}
+	secScope := mappedresource.Scope{Kind: mappedresource.ScopeColumnPartReader, ID: "enc-ro-section-test", Namespace: ref.Namespace, Generation: ref.Generation, Reason: "enc ro section test"}
+	secOpts := mappedresource.AcquireOptions{Reason: "enc ro section test", ValidationMode: mappedresource.ValidationVerify, PreferMapped: true, AllowHeapCopy: true, ResourceRoot: ro1.ColumnAssetRootDir()}
+	if badHandle, err := acquireColumnVectorGraphSectionHandle(ro1.ColumnAssetRootDir(), ref, secKey.Offset, secKey.Length, secMgr, secKey, secScope, secOpts, nil); err == nil {
+		_ = badHandle.Release()
+		t.Fatal("expected acquireColumnVectorGraphSectionHandle without handle cipher to fail while ro2 shadows keyID=2")
+	}
+	secHandle, err := acquireColumnVectorGraphSectionHandleWithCipher(ro1.ColumnAssetRootDir(), ref, secKey.Offset, secKey.Length, secMgr, secKey, secScope, secOpts, nil, ro1.FrameCipher())
+	if err != nil {
+		t.Fatalf("acquireColumnVectorGraphSectionHandleWithCipher failed while ro2 shadows keyID=2: %v", err)
+	}
+	if !bytes.Equal(secHandle.Bytes(), plain[4:16]) {
+		_ = secHandle.Release()
+		t.Fatalf("section bytes = %q, want %q", secHandle.Bytes(), plain[4:16])
+	}
+	if err := secHandle.Release(); err != nil {
+		t.Fatalf("secHandle.Release: %v", err)
+	}
+
+	// Verify pooled/raw encrypted setup helpers decrypt with ro1.FrameCipher()
+	// BEFORE checking logical length or parsing the image.
+	sealedRaw, err := SealColumnAssetBlock(colAssetCipher, ref.FileID, ref.Offset, plain)
+	if err != nil {
+		t.Fatalf("SealColumnAssetBlock: %v", err)
+	}
+	if _, reason, err := newColumnVectorGraphAdjacencyStateDirectSourceFromRawWithCipher(
+		ro1.ColumnAssetRootDir(), "docs", VectorIndexDefinition{Name: "v"}, columnVectorIndexStateSnapshot{},
+		columnVectorIndexStateAssetSnapshot{AssetBytes: int64(len(plain)), Ref: ref}, 0, cfg, typedColumnAdapterColumn{}, sealedRaw, nil, ro1.FrameCipher(),
+	); err == nil || errors.Is(err, crypto.ErrAuthFailed) || reason == typeddecode.ReasonPayloadLengthMismatch {
+		t.Fatalf("expected image parse error after decrypting with ro1.FrameCipher(), got reason=%s err=%v", reason, err)
+	}
+	if _, _, err := loadColumnVectorGraphTypedColumnVectorPartFromRawAtRootWithCipher(
+		ro1.ColumnAssetRootDir(), "docs", cfg, columnManifestAssetRefForScan{Ref: ref}, TypedStorageField{}, typedColumnAdapterColumn{}, secMgr, sealedRaw, nil, ro1.FrameCipher(),
+	); errors.Is(err, crypto.ErrAuthFailed) {
+		t.Fatalf("typed-column vector setup failed auth with ro1.FrameCipher(): %v", err)
 	}
 }

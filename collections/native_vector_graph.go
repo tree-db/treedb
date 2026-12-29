@@ -634,7 +634,7 @@ func (c *Collection) nativeVectorGraphStatus(name string) (out VectorIndexStatus
 	// Existing record/state/schema charges retain the complete metadata controls.
 	// This narrower bound applies only to the ordinary unquantized lane. Other
 	// shapes retain their existing allowance, including quantized row metadata.
-	return columnGraphVectorIndexStatusForRecordsWithAdmission(r.database.ColumnAssetRootDir(), r.meta.Name, r.meta.Options.ColumnStore, def, records, checksum, true, func(state columnVectorIndexStateSnapshot) error {
+	return columnGraphVectorIndexStatusForRecordsWithAdmissionAndCipher(r.database.ColumnAssetRootDir(), r.meta.Name, r.meta.Options.ColumnStore, def, records, checksum, true, func(state columnVectorIndexStateSnapshot) error {
 		for _, asset := range state.Assets {
 			if asset.Ref.Length <= 0 {
 				return backenddb.ErrNativeSemanticUnsupported
@@ -651,7 +651,7 @@ func (c *Collection) nativeVectorGraphStatus(name string) (out VectorIndexStatus
 			}
 		}
 		return lease.Resize(charge)
-	})
+	}, r.database.FrameCipher())
 }
 
 func nativeVectorGraphRecordCapacity(snap *backenddb.Snapshot, root uint64, ordinary bool) (uint64, error) {

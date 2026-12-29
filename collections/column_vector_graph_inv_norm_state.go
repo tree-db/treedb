@@ -6,6 +6,7 @@ import (
 	"math"
 
 	"treedb.dev/engine/page"
+	"treedb.dev/internal/crypto"
 	"treedb.dev/internal/mappedresource"
 	"treedb.dev/internal/typedcolumn"
 	"treedb.dev/internal/typeddecode"
@@ -257,10 +258,14 @@ func findColumnVectorGraphInvNormStateAsset(state columnVectorIndexStateSnapshot
 }
 
 func validateColumnVectorGraphInvNormStateAssetIfPresent(rootDir, collection string, cfg ColumnStoreConfig, def VectorIndexDefinition, graph columnVectorGraphManifestSnapshot, state columnVectorIndexStateSnapshot) error {
+	return validateColumnVectorGraphInvNormStateAssetIfPresentWithCipher(rootDir, collection, cfg, def, graph, state, nil)
+}
+
+func validateColumnVectorGraphInvNormStateAssetIfPresentWithCipher(rootDir, collection string, cfg ColumnStoreConfig, def VectorIndexDefinition, graph columnVectorGraphManifestSnapshot, state columnVectorIndexStateSnapshot, cipher *crypto.FrameCipher) error {
 	if _, ok := findColumnVectorGraphInvNormStateAsset(state); !ok {
 		return nil
 	}
-	source, _, err := newColumnVectorGraphInvNormStateSourceFromRoot(rootDir, collection, cfg, def, graph, state)
+	source, _, err := newColumnVectorGraphInvNormStateSourceFromRootWithSourceAccessAndCipher(rootDir, collection, cfg, def, graph, state, nil, cipher)
 	if source != nil {
 		_ = source.Close()
 	}
@@ -278,7 +283,7 @@ func (c *Collection) openColumnVectorGraphInvNormStateSourceForReaderWithSourceA
 	if c.db == nil {
 		return nil, typeddecode.ReasonValidationFailed, errCollectionDBNil
 	}
-	return newColumnVectorGraphInvNormStateSourceFromRootWithSourceAccess(c.db.ColumnAssetRootDir(), collection, cfg, def, graph, state, access)
+	return newColumnVectorGraphInvNormStateSourceFromRootWithSourceAccessAndCipher(c.db.ColumnAssetRootDir(), collection, cfg, def, graph, state, access, c.db.FrameCipher())
 }
 
 func newColumnVectorGraphInvNormStateSourceFromRoot(rootDir, collection string, cfg ColumnStoreConfig, def VectorIndexDefinition, graph columnVectorGraphManifestSnapshot, state columnVectorIndexStateSnapshot) (*columnVectorGraphInvNormStateSource, typeddecode.Reason, error) {
@@ -286,6 +291,10 @@ func newColumnVectorGraphInvNormStateSourceFromRoot(rootDir, collection string, 
 }
 
 func newColumnVectorGraphInvNormStateSourceFromRootWithSourceAccess(rootDir, collection string, cfg ColumnStoreConfig, def VectorIndexDefinition, graph columnVectorGraphManifestSnapshot, state columnVectorIndexStateSnapshot, access *columnVectorGraphSourceAccess) (*columnVectorGraphInvNormStateSource, typeddecode.Reason, error) {
+	return newColumnVectorGraphInvNormStateSourceFromRootWithSourceAccessAndCipher(rootDir, collection, cfg, def, graph, state, access, nil)
+}
+
+func newColumnVectorGraphInvNormStateSourceFromRootWithSourceAccessAndCipher(rootDir, collection string, cfg ColumnStoreConfig, def VectorIndexDefinition, graph columnVectorGraphManifestSnapshot, state columnVectorIndexStateSnapshot, access *columnVectorGraphSourceAccess, cipher *crypto.FrameCipher) (*columnVectorGraphInvNormStateSource, typeddecode.Reason, error) {
 	asset, ok := findColumnVectorGraphInvNormStateAsset(state)
 	if !ok {
 		return nil, "", nil
@@ -313,9 +322,9 @@ func newColumnVectorGraphInvNormStateSourceFromRootWithSourceAccess(rootDir, col
 	}
 	var source *columnVectorGraphInvNormStateSource
 	var reason typeddecode.Reason
-	err = withColumnVectorGraphSourceAsset(access, nil, rootDir, asset.Ref, "column_graph inv_norm state setup", func(raw []byte) error {
+	err = withColumnVectorGraphSourceAssetWithCipher(access, nil, rootDir, asset.Ref, "column_graph inv_norm state setup", cipher, func(raw []byte) error {
 		var buildErr error
-		source, reason, buildErr = newColumnVectorGraphInvNormStateSourceFromRaw(rootDir, collection, def, state, asset, sourceCfg, adapterColumn, raw, access)
+		source, reason, buildErr = newColumnVectorGraphInvNormStateSourceFromRawWithCipher(rootDir, collection, def, state, asset, sourceCfg, adapterColumn, raw, access, cipher)
 		return buildErr
 	})
 	if err != nil {
@@ -328,8 +337,12 @@ func newColumnVectorGraphInvNormStateSourceFromRootWithSourceAccess(rootDir, col
 }
 
 func newColumnVectorGraphInvNormStateSourceFromRaw(rootDir, collection string, def VectorIndexDefinition, state columnVectorIndexStateSnapshot, asset columnVectorIndexStateAssetSnapshot, sourceCfg ColumnStoreConfig, adapterColumn typedColumnAdapterColumn, raw []byte, access *columnVectorGraphSourceAccess) (*columnVectorGraphInvNormStateSource, typeddecode.Reason, error) {
+	return newColumnVectorGraphInvNormStateSourceFromRawWithCipher(rootDir, collection, def, state, asset, sourceCfg, adapterColumn, raw, access, nil)
+}
+
+func newColumnVectorGraphInvNormStateSourceFromRawWithCipher(rootDir, collection string, def VectorIndexDefinition, state columnVectorIndexStateSnapshot, asset columnVectorIndexStateAssetSnapshot, sourceCfg ColumnStoreConfig, adapterColumn typedColumnAdapterColumn, raw []byte, access *columnVectorGraphSourceAccess, cipher *crypto.FrameCipher) (*columnVectorGraphInvNormStateSource, typeddecode.Reason, error) {
 	if hasColumnAssetEncryptedEnvelope(raw) {
-		plain, decErr := OpenColumnAssetBlock(columnAssetCipherForRoot(rootDir), asset.Ref.FileID, asset.Ref.Offset, raw)
+		plain, decErr := OpenColumnAssetBlock(columnAssetCipherOrRoot(cipher, rootDir), asset.Ref.FileID, asset.Ref.Offset, raw)
 		if decErr != nil {
 			return nil, typeddecode.ReasonValidationFailed, decErr
 		}
@@ -374,7 +387,7 @@ func newColumnVectorGraphInvNormStateSourceFromRaw(rootDir, collection string, d
 		return nil, typeddecode.ReasonValidationFailed, err
 	}
 	manager := mappedresource.NewManager()
-	handle, err := acquireColumnVectorGraphInvNormStateSectionWithSourceAccess(access, rootDir, collection, asset.Ref, image.Version, section, page.Checksum(sectionBytes), manager)
+	handle, err := acquireColumnVectorGraphInvNormStateSectionWithSourceAccessAndCipher(access, rootDir, collection, asset.Ref, image.Version, section, page.Checksum(sectionBytes), manager, cipher)
 	if err != nil {
 		return nil, typeddecode.ReasonValidationFailed, err
 	}
@@ -502,6 +515,10 @@ func acquireColumnVectorGraphInvNormStateSection(rootDir, collection string, ref
 }
 
 func acquireColumnVectorGraphInvNormStateSectionWithSourceAccess(access *columnVectorGraphSourceAccess, rootDir, collection string, ref ColumnAssetRef, imageVersion uint16, section typedcolumn.ColumnPartImageSection, checksum uint32, manager *mappedresource.Manager) (*mappedresource.Handle, error) {
+	return acquireColumnVectorGraphInvNormStateSectionWithSourceAccessAndCipher(access, rootDir, collection, ref, imageVersion, section, checksum, manager, nil)
+}
+
+func acquireColumnVectorGraphInvNormStateSectionWithSourceAccessAndCipher(access *columnVectorGraphSourceAccess, rootDir, collection string, ref ColumnAssetRef, imageVersion uint16, section typedcolumn.ColumnPartImageSection, checksum uint32, manager *mappedresource.Manager, cipher *crypto.FrameCipher) (*mappedresource.Handle, error) {
 	if manager == nil {
 		return nil, errors.New("collections: column_graph inv_norm state requires mappedresource manager")
 	}
@@ -536,7 +553,7 @@ func acquireColumnVectorGraphInvNormStateSectionWithSourceAccess(access *columnV
 		AllowHeapCopy:  true,
 		ResourceRoot:   rootDir,
 	}
-	handle, err := acquireColumnVectorGraphSectionHandle(rootDir, ref, key.Offset, key.Length, manager, key, scope, opts, access)
+	handle, err := acquireColumnVectorGraphSectionHandleWithCipher(rootDir, ref, key.Offset, key.Length, manager, key, scope, opts, access, cipher)
 	if err != nil {
 		return nil, err
 	}

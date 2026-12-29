@@ -441,7 +441,7 @@ func loadColumnVectorGraphTypedColumnVectorPartAtRootWithCipher(rootDir string, 
 		var decodedBytes uint64
 		err := access.withAsset(nil, rootDir, typedRef.Ref, "column_graph typed-column vector part setup", func(raw []byte) error {
 			var buildErr error
-			part, decodedBytes, buildErr = loadColumnVectorGraphTypedColumnVectorPartFromRawAtRoot(rootDir, collection, cfg, typedRef, field, adapterColumn, manager, raw, access)
+			part, decodedBytes, buildErr = loadColumnVectorGraphTypedColumnVectorPartFromRawAtRootWithCipher(rootDir, collection, cfg, typedRef, field, adapterColumn, manager, raw, access, cipher)
 			return buildErr
 		})
 		return part, decodedBytes, err
@@ -459,14 +459,25 @@ func loadColumnVectorGraphTypedColumnVectorPartAtRootWithCipher(rootDir string, 
 	if err != nil {
 		return nil, 0, err
 	}
-	return loadColumnVectorGraphTypedColumnVectorPartFromRawAtRoot(rootDir, collection, cfg, typedRef, field, adapterColumn, manager, raw, nil)
+	return loadColumnVectorGraphTypedColumnVectorPartFromRawAtRootWithCipher(rootDir, collection, cfg, typedRef, field, adapterColumn, manager, raw, nil, cipher)
 }
 
 func (c *Collection) loadColumnVectorGraphTypedColumnVectorPartFromRaw(collection string, cfg ColumnStoreConfig, typedRef columnManifestAssetRefForScan, field TypedStorageField, adapterColumn typedColumnAdapterColumn, manager *mappedresource.Manager, raw []byte, access *columnVectorGraphSourceAccess) (*columnVectorGraphTypedColumnVectorPart, uint64, error) {
-	return loadColumnVectorGraphTypedColumnVectorPartFromRawAtRoot(c.db.ColumnAssetRootDir(), collection, cfg, typedRef, field, adapterColumn, manager, raw, access)
+	return loadColumnVectorGraphTypedColumnVectorPartFromRawAtRootWithCipher(c.db.ColumnAssetRootDir(), collection, cfg, typedRef, field, adapterColumn, manager, raw, access, c.db.FrameCipher())
 }
 
 func loadColumnVectorGraphTypedColumnVectorPartFromRawAtRoot(rootDir string, collection string, cfg ColumnStoreConfig, typedRef columnManifestAssetRefForScan, field TypedStorageField, adapterColumn typedColumnAdapterColumn, manager *mappedresource.Manager, raw []byte, access *columnVectorGraphSourceAccess) (*columnVectorGraphTypedColumnVectorPart, uint64, error) {
+	return loadColumnVectorGraphTypedColumnVectorPartFromRawAtRootWithCipher(rootDir, collection, cfg, typedRef, field, adapterColumn, manager, raw, access, nil)
+}
+
+func loadColumnVectorGraphTypedColumnVectorPartFromRawAtRootWithCipher(rootDir string, collection string, cfg ColumnStoreConfig, typedRef columnManifestAssetRefForScan, field TypedStorageField, adapterColumn typedColumnAdapterColumn, manager *mappedresource.Manager, raw []byte, access *columnVectorGraphSourceAccess, cipher *crypto.FrameCipher) (*columnVectorGraphTypedColumnVectorPart, uint64, error) {
+	if hasColumnAssetEncryptedEnvelope(raw) {
+		plain, decErr := OpenColumnAssetBlock(columnAssetCipherOrRoot(cipher, rootDir), typedRef.Ref.FileID, typedRef.Ref.Offset, raw)
+		if decErr != nil {
+			return nil, 0, decErr
+		}
+		raw = plain
+	}
 	image, err := typedcolumn.ParseColumnPartImage(raw)
 	if err != nil {
 		return nil, 0, err
@@ -504,7 +515,7 @@ func loadColumnVectorGraphTypedColumnVectorPartFromRawAtRoot(rootDir string, col
 		return nil, 0, err
 	}
 	sectionChecksum := page.Checksum(sectionBytes)
-	values, handle, outcome, fallbackReason, err := acquireColumnVectorGraphTypedColumnDenseVectorValuesAtRoot(rootDir, collection, typedRef.Ref, image.Version, section, certColumn, sectionChecksum, typedRef.Rows, adapterColumn.Definition.FixedWidthElements, field, manager, access)
+	values, handle, outcome, fallbackReason, err := acquireColumnVectorGraphTypedColumnDenseVectorValuesAtRootWithCipher(rootDir, collection, typedRef.Ref, image.Version, section, certColumn, sectionChecksum, typedRef.Rows, adapterColumn.Definition.FixedWidthElements, field, manager, access, cipher)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -656,10 +667,14 @@ func (c *Collection) acquireColumnVectorGraphTypedColumnDenseVectorValues(collec
 }
 
 func (c *Collection) acquireColumnVectorGraphTypedColumnDenseVectorValuesWithSourceAccess(collection string, ref ColumnAssetRef, imageVersion uint16, section typedcolumn.ColumnPartImageSection, certColumn typedcolumn.ColumnPartLayoutContractColumn, sectionChecksum uint32, rows, dims int, field TypedStorageField, manager *mappedresource.Manager, access *columnVectorGraphSourceAccess) ([]float32, *mappedresource.Handle, columnVectorGraphTypedColumnVectorOutcome, typeddecode.Reason, error) {
-	return acquireColumnVectorGraphTypedColumnDenseVectorValuesAtRoot(c.db.ColumnAssetRootDir(), collection, ref, imageVersion, section, certColumn, sectionChecksum, rows, dims, field, manager, access)
+	return acquireColumnVectorGraphTypedColumnDenseVectorValuesAtRootWithCipher(c.db.ColumnAssetRootDir(), collection, ref, imageVersion, section, certColumn, sectionChecksum, rows, dims, field, manager, access, c.db.FrameCipher())
 }
 
 func acquireColumnVectorGraphTypedColumnDenseVectorValuesAtRoot(rootDir string, collection string, ref ColumnAssetRef, imageVersion uint16, section typedcolumn.ColumnPartImageSection, certColumn typedcolumn.ColumnPartLayoutContractColumn, sectionChecksum uint32, rows, dims int, field TypedStorageField, manager *mappedresource.Manager, access *columnVectorGraphSourceAccess) ([]float32, *mappedresource.Handle, columnVectorGraphTypedColumnVectorOutcome, typeddecode.Reason, error) {
+	return acquireColumnVectorGraphTypedColumnDenseVectorValuesAtRootWithCipher(rootDir, collection, ref, imageVersion, section, certColumn, sectionChecksum, rows, dims, field, manager, access, nil)
+}
+
+func acquireColumnVectorGraphTypedColumnDenseVectorValuesAtRootWithCipher(rootDir string, collection string, ref ColumnAssetRef, imageVersion uint16, section typedcolumn.ColumnPartImageSection, certColumn typedcolumn.ColumnPartLayoutContractColumn, sectionChecksum uint32, rows, dims int, field TypedStorageField, manager *mappedresource.Manager, access *columnVectorGraphSourceAccess, cipher *crypto.FrameCipher) ([]float32, *mappedresource.Handle, columnVectorGraphTypedColumnVectorOutcome, typeddecode.Reason, error) {
 	if manager == nil {
 		return nil, nil, columnVectorGraphTypedColumnVectorOutcomeUnknown, "", errors.New("nil mappedresource manager")
 	}
@@ -687,7 +702,7 @@ func acquireColumnVectorGraphTypedColumnDenseVectorValuesAtRoot(rootDir string, 
 	}
 	scope := mappedresource.Scope{Kind: mappedresource.ScopeColumnPartReader, ID: columnVectorGraphTypedColumnVectorScopeID, Collection: collection, Namespace: ref.Namespace, Generation: ref.Generation, Reason: "column_graph typed-column vector source"}
 	opts := mappedresource.AcquireOptions{Reason: "column_graph typed-column dense vector section", ValidationMode: mappedresource.ValidationVerify, PreferMapped: true, AllowHeapCopy: true}
-	handle, err := acquireColumnVectorGraphSectionHandle(rootDir, ref, key.Offset, key.Length, manager, key, scope, opts, access)
+	handle, err := acquireColumnVectorGraphSectionHandleWithCipher(rootDir, ref, key.Offset, key.Length, manager, key, scope, opts, access, cipher)
 	if err != nil {
 		return nil, nil, columnVectorGraphTypedColumnVectorOutcomeUnknown, "", err
 	}

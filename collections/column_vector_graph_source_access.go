@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 
+	"treedb.dev/internal/crypto"
 	"treedb.dev/internal/mappedresource"
 )
 
@@ -146,10 +147,14 @@ func (a *columnVectorGraphSourceAccess) withAsset(ctx context.Context, rootDir s
 }
 
 func withColumnVectorGraphSourceAsset(access *columnVectorGraphSourceAccess, ctx context.Context, rootDir string, ref ColumnAssetRef, reason string, fn func([]byte) error) error {
+	return withColumnVectorGraphSourceAssetWithCipher(access, ctx, rootDir, ref, reason, nil, fn)
+}
+
+func withColumnVectorGraphSourceAssetWithCipher(access *columnVectorGraphSourceAccess, ctx context.Context, rootDir string, ref ColumnAssetRef, reason string, cipher *crypto.FrameCipher, fn func([]byte) error) error {
 	if access != nil {
 		return access.withAsset(ctx, rootDir, ref, reason, fn)
 	}
-	raw, err := readColumnPhysicalAssetFromManager(rootDir, ref)
+	raw, err := readColumnPhysicalAssetFromManagerWithCipher(rootDir, ref, cipher)
 	if err != nil {
 		return err
 	}

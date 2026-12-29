@@ -5,6 +5,7 @@ import (
 	"fmt"
 
 	"treedb.dev/engine/page"
+	"treedb.dev/internal/crypto"
 	"treedb.dev/internal/mappedresource"
 	"treedb.dev/internal/typedcolumn"
 	"treedb.dev/internal/typeddecode"
@@ -30,6 +31,10 @@ func acquireColumnVectorGraphPreparedStateSection(rootDir, collection, scopeID, 
 }
 
 func acquireColumnVectorGraphPreparedStateSectionWithSourceAccess(access *columnVectorGraphSourceAccess, rootDir, collection, scopeID, scopeReason, acquireReason string, ref ColumnAssetRef, imageVersion uint16, section typedcolumn.ColumnPartImageSection, checksum uint32, manager *mappedresource.Manager) (*mappedresource.Handle, mappedresource.Key, error) {
+	return acquireColumnVectorGraphPreparedStateSectionWithSourceAccessAndCipher(access, rootDir, collection, scopeID, scopeReason, acquireReason, ref, imageVersion, section, checksum, manager, nil)
+}
+
+func acquireColumnVectorGraphPreparedStateSectionWithSourceAccessAndCipher(access *columnVectorGraphSourceAccess, rootDir, collection, scopeID, scopeReason, acquireReason string, ref ColumnAssetRef, imageVersion uint16, section typedcolumn.ColumnPartImageSection, checksum uint32, manager *mappedresource.Manager, cipher *crypto.FrameCipher) (*mappedresource.Handle, mappedresource.Key, error) {
 	if manager == nil {
 		return nil, mappedresource.Key{}, errors.New("collections: column_graph prepared state requires mappedresource manager")
 	}
@@ -64,7 +69,7 @@ func acquireColumnVectorGraphPreparedStateSectionWithSourceAccess(access *column
 		AllowHeapCopy:  true,
 		ResourceRoot:   rootDir,
 	}
-	handle, err := acquireColumnVectorGraphSectionHandle(rootDir, ref, key.Offset, key.Length, manager, key, scope, opts, access)
+	handle, err := acquireColumnVectorGraphSectionHandleWithCipher(rootDir, ref, key.Offset, key.Length, manager, key, scope, opts, access, cipher)
 	if err != nil {
 		return nil, key, err
 	}

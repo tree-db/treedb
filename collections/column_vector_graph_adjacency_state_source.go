@@ -5,6 +5,7 @@ import (
 	"fmt"
 
 	"treedb.dev/engine/page"
+	"treedb.dev/internal/crypto"
 	"treedb.dev/internal/mappedresource"
 	"treedb.dev/internal/typedcolumn"
 	"treedb.dev/internal/typeddecode"
@@ -23,7 +24,7 @@ func (c *Collection) openColumnVectorGraphAdjacencyStateSourcesForReaderWithSour
 	if c.db == nil {
 		return nil, typeddecode.ReasonValidationFailed, errCollectionDBNil
 	}
-	return openColumnVectorGraphAdjacencyStateSourcesFromRootWithSourceAccess(c.db.ColumnAssetRootDir(), collection, cfg, def, graph, state, access)
+	return openColumnVectorGraphAdjacencyStateSourcesFromRootWithSourceAccessAndCipher(c.db.ColumnAssetRootDir(), collection, cfg, def, graph, state, access, c.db.FrameCipher())
 }
 
 func openColumnVectorGraphAdjacencyStateSourcesFromRoot(rootDir, collection string, cfg ColumnStoreConfig, def VectorIndexDefinition, graph columnVectorGraphManifestSnapshot, state columnVectorIndexStateSnapshot) (*columnVectorGraphAdjacencyDirectSources, typeddecode.Reason, error) {
@@ -31,6 +32,10 @@ func openColumnVectorGraphAdjacencyStateSourcesFromRoot(rootDir, collection stri
 }
 
 func openColumnVectorGraphAdjacencyStateSourcesFromRootWithSourceAccess(rootDir, collection string, cfg ColumnStoreConfig, def VectorIndexDefinition, graph columnVectorGraphManifestSnapshot, state columnVectorIndexStateSnapshot, access *columnVectorGraphSourceAccess) (*columnVectorGraphAdjacencyDirectSources, typeddecode.Reason, error) {
+	return openColumnVectorGraphAdjacencyStateSourcesFromRootWithSourceAccessAndCipher(rootDir, collection, cfg, def, graph, state, access, nil)
+}
+
+func openColumnVectorGraphAdjacencyStateSourcesFromRootWithSourceAccessAndCipher(rootDir, collection string, cfg ColumnStoreConfig, def VectorIndexDefinition, graph columnVectorGraphManifestSnapshot, state columnVectorIndexStateSnapshot, access *columnVectorGraphSourceAccess, cipher *crypto.FrameCipher) (*columnVectorGraphAdjacencyDirectSources, typeddecode.Reason, error) {
 	if !columnVectorIndexStateDefinitionParametersMatch(&state, &def) || !columnVectorIndexStateMatchesGraph(state, graph) {
 		return nil, typeddecode.ReasonValidationFailed, fmt.Errorf("collections: column_graph %q adjacency state identity mismatch", def.Name)
 	}
@@ -43,7 +48,7 @@ func openColumnVectorGraphAdjacencyStateSourcesFromRootWithSourceAccess(rootDir,
 	}
 	group := &columnVectorGraphAdjacencyDirectSources{sources: make([]*columnVectorGraphLayer0AdjacencyDirectSource, 0, len(assets)), allLayers: true}
 	for layer, asset := range assets {
-		source, sourceReason, sourceErr := newColumnVectorGraphAdjacencyStateDirectSourceFromRootWithSourceAccess(rootDir, collection, cfg, def, graph, state, asset, layer, access)
+		source, sourceReason, sourceErr := newColumnVectorGraphAdjacencyStateDirectSourceFromRootWithSourceAccessAndCipher(rootDir, collection, cfg, def, graph, state, asset, layer, access, cipher)
 		if sourceErr != nil {
 			_ = group.Close()
 			if sourceReason == "" {
@@ -115,6 +120,10 @@ func newColumnVectorGraphAdjacencyStateDirectSourceFromRoot(rootDir, collection 
 }
 
 func newColumnVectorGraphAdjacencyStateDirectSourceFromRootWithSourceAccess(rootDir, collection string, cfg ColumnStoreConfig, def VectorIndexDefinition, graph columnVectorGraphManifestSnapshot, state columnVectorIndexStateSnapshot, asset columnVectorIndexStateAssetSnapshot, layer int, access *columnVectorGraphSourceAccess) (*columnVectorGraphLayer0AdjacencyDirectSource, typeddecode.Reason, error) {
+	return newColumnVectorGraphAdjacencyStateDirectSourceFromRootWithSourceAccessAndCipher(rootDir, collection, cfg, def, graph, state, asset, layer, access, nil)
+}
+
+func newColumnVectorGraphAdjacencyStateDirectSourceFromRootWithSourceAccessAndCipher(rootDir, collection string, cfg ColumnStoreConfig, def VectorIndexDefinition, graph columnVectorGraphManifestSnapshot, state columnVectorIndexStateSnapshot, asset columnVectorIndexStateAssetSnapshot, layer int, access *columnVectorGraphSourceAccess, cipher *crypto.FrameCipher) (*columnVectorGraphLayer0AdjacencyDirectSource, typeddecode.Reason, error) {
 	if asset.Role != columnVectorIndexStateAssetRoleAdjacency || asset.AssetID != columnVectorIndexStateAdjacencyAssetID(layer) || asset.LogicalType != columnVectorIndexStateLogicalTypeUint32List || asset.PhysicalEncoding != columnVectorIndexStateEncodingRawUint32List {
 		return nil, typeddecode.ReasonValidationFailed, fmt.Errorf("collections: column_graph %q adjacency state layer %d asset contract mismatch role=%q id=%q logical=%q physical=%q", def.Name, layer, asset.Role, asset.AssetID, asset.LogicalType, asset.PhysicalEncoding)
 	}
@@ -135,9 +144,9 @@ func newColumnVectorGraphAdjacencyStateDirectSourceFromRootWithSourceAccess(root
 	}
 	var source *columnVectorGraphLayer0AdjacencyDirectSource
 	var reason typeddecode.Reason
-	err = withColumnVectorGraphSourceAsset(access, nil, rootDir, asset.Ref, fmt.Sprintf("column_graph adjacency state layer %d setup", layer), func(raw []byte) error {
+	err = withColumnVectorGraphSourceAssetWithCipher(access, nil, rootDir, asset.Ref, fmt.Sprintf("column_graph adjacency state layer %d setup", layer), cipher, func(raw []byte) error {
 		var buildErr error
-		source, reason, buildErr = newColumnVectorGraphAdjacencyStateDirectSourceFromRaw(rootDir, collection, def, state, asset, layer, sourceCfg, adapterColumn, raw, access)
+		source, reason, buildErr = newColumnVectorGraphAdjacencyStateDirectSourceFromRawWithCipher(rootDir, collection, def, state, asset, layer, sourceCfg, adapterColumn, raw, access, cipher)
 		return buildErr
 	})
 	if err != nil {
@@ -150,7 +159,18 @@ func newColumnVectorGraphAdjacencyStateDirectSourceFromRootWithSourceAccess(root
 }
 
 func newColumnVectorGraphAdjacencyStateDirectSourceFromRaw(rootDir, collection string, def VectorIndexDefinition, state columnVectorIndexStateSnapshot, asset columnVectorIndexStateAssetSnapshot, layer int, sourceCfg ColumnStoreConfig, adapterColumn typedColumnAdapterColumn, raw []byte, access *columnVectorGraphSourceAccess) (*columnVectorGraphLayer0AdjacencyDirectSource, typeddecode.Reason, error) {
-	if int64(len(raw)) != asset.AssetBytes || int64(len(raw)) != asset.Ref.Length {
+	return newColumnVectorGraphAdjacencyStateDirectSourceFromRawWithCipher(rootDir, collection, def, state, asset, layer, sourceCfg, adapterColumn, raw, access, nil)
+}
+
+func newColumnVectorGraphAdjacencyStateDirectSourceFromRawWithCipher(rootDir, collection string, def VectorIndexDefinition, state columnVectorIndexStateSnapshot, asset columnVectorIndexStateAssetSnapshot, layer int, sourceCfg ColumnStoreConfig, adapterColumn typedColumnAdapterColumn, raw []byte, access *columnVectorGraphSourceAccess, cipher *crypto.FrameCipher) (*columnVectorGraphLayer0AdjacencyDirectSource, typeddecode.Reason, error) {
+	if hasColumnAssetEncryptedEnvelope(raw) {
+		plain, decErr := OpenColumnAssetBlock(columnAssetCipherOrRoot(cipher, rootDir), asset.Ref.FileID, asset.Ref.Offset, raw)
+		if decErr != nil {
+			return nil, typeddecode.ReasonValidationFailed, decErr
+		}
+		raw = plain
+	}
+	if !columnAssetMatchesLogicalBytes(int64(len(raw)), asset.AssetBytes, asset.Ref) {
 		return nil, typeddecode.ReasonPayloadLengthMismatch, fmt.Errorf("collections: column_graph %q adjacency state layer %d bytes=%d manifest=%d ref=%d", def.Name, layer, len(raw), asset.AssetBytes, asset.Ref.Length)
 	}
 	image, err := typedcolumn.ParseColumnPartImage(raw)
@@ -222,11 +242,11 @@ func newColumnVectorGraphAdjacencyStateDirectSourceFromRaw(rootDir, collection s
 	if err != nil {
 		return nil, typeddecode.ReasonValidationFailed, err
 	}
-	offsetsHandle, err := acquireColumnVectorGraphAdjacencyStateSectionWithSourceAccess(access, rootDir, collection, asset.Ref, image.Version, offsetsSection, offsetsChecksum, manager, fmt.Sprintf("layer %d offsets", layer))
+	offsetsHandle, err := acquireColumnVectorGraphAdjacencyStateSectionWithSourceAccessAndCipher(access, rootDir, collection, asset.Ref, image.Version, offsetsSection, offsetsChecksum, manager, fmt.Sprintf("layer %d offsets", layer), cipher)
 	if err != nil {
 		return nil, typeddecode.ReasonValidationFailed, err
 	}
-	valuesHandle, err := acquireColumnVectorGraphAdjacencyStateSectionWithSourceAccess(access, rootDir, collection, asset.Ref, image.Version, valuesSection, valuesChecksum, manager, fmt.Sprintf("layer %d values", layer))
+	valuesHandle, err := acquireColumnVectorGraphAdjacencyStateSectionWithSourceAccessAndCipher(access, rootDir, collection, asset.Ref, image.Version, valuesSection, valuesChecksum, manager, fmt.Sprintf("layer %d values", layer), cipher)
 	if err != nil {
 		releaseErr := offsetsHandle.Release()
 		return nil, typeddecode.ReasonValidationFailed, errors.Join(err, releaseErr)
@@ -291,6 +311,10 @@ func acquireColumnVectorGraphAdjacencyStateSection(rootDir, collection string, r
 }
 
 func acquireColumnVectorGraphAdjacencyStateSectionWithSourceAccess(access *columnVectorGraphSourceAccess, rootDir, collection string, ref ColumnAssetRef, imageVersion uint16, section typedcolumn.ColumnPartImageSection, checksum uint32, manager *mappedresource.Manager, label string) (*mappedresource.Handle, error) {
+	return acquireColumnVectorGraphAdjacencyStateSectionWithSourceAccessAndCipher(access, rootDir, collection, ref, imageVersion, section, checksum, manager, label, nil)
+}
+
+func acquireColumnVectorGraphAdjacencyStateSectionWithSourceAccessAndCipher(access *columnVectorGraphSourceAccess, rootDir, collection string, ref ColumnAssetRef, imageVersion uint16, section typedcolumn.ColumnPartImageSection, checksum uint32, manager *mappedresource.Manager, label string, cipher *crypto.FrameCipher) (*mappedresource.Handle, error) {
 	if manager == nil {
 		return nil, errors.New("collections: column_graph adjacency state requires mappedresource manager")
 	}
@@ -306,7 +330,7 @@ func acquireColumnVectorGraphAdjacencyStateSectionWithSourceAccess(access *colum
 		AllowHeapCopy:  true,
 		ResourceRoot:   rootDir,
 	}
-	handle, err := acquireColumnVectorGraphSectionHandle(rootDir, ref, key.Offset, key.Length, manager, key, scope, opts, access)
+	handle, err := acquireColumnVectorGraphSectionHandleWithCipher(rootDir, ref, key.Offset, key.Length, manager, key, scope, opts, access, cipher)
 	if err != nil {
 		return nil, err
 	}

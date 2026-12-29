@@ -76,13 +76,29 @@ func acquireColumnVectorGraphSectionHandle(
 	opts mappedresource.AcquireOptions,
 	access *columnVectorGraphSourceAccess,
 ) (*mappedresource.Handle, error) {
-	if columnAssetCipherForRoot(rootDir) != nil || columnAssetIsEncryptedOnDisk(rootDir, ref) {
+	return acquireColumnVectorGraphSectionHandleWithCipher(rootDir, ref, sectionOffset, sectionLength, manager, key, scope, opts, access, nil)
+}
+
+func acquireColumnVectorGraphSectionHandleWithCipher(
+	rootDir string,
+	ref ColumnAssetRef,
+	sectionOffset int64,
+	sectionLength int64,
+	manager *mappedresource.Manager,
+	key mappedresource.Key,
+	scope mappedresource.Scope,
+	opts mappedresource.AcquireOptions,
+	access *columnVectorGraphSourceAccess,
+	cipher *crypto.FrameCipher,
+) (*mappedresource.Handle, error) {
+	effectiveCipher := columnAssetCipherOrRoot(cipher, rootDir)
+	if effectiveCipher != nil || columnAssetIsEncryptedOnDisk(rootDir, ref) {
 		var sectionBytes []byte
-		if err := withColumnVectorGraphSourceAsset(access, nil, rootDir, ref, opts.Reason, func(raw []byte) error {
+		if err := withColumnVectorGraphSourceAssetWithCipher(access, nil, rootDir, ref, opts.Reason, cipher, func(raw []byte) error {
 			plain := raw
 			if hasColumnAssetEncryptedEnvelope(raw) {
 				var decErr error
-				plain, decErr = OpenColumnAssetBlock(columnAssetCipherForRoot(rootDir), ref.FileID, ref.Offset, raw)
+				plain, decErr = OpenColumnAssetBlock(effectiveCipher, ref.FileID, ref.Offset, raw)
 				if decErr != nil {
 					return decErr
 				}

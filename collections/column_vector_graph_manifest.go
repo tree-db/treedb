@@ -9,6 +9,7 @@ import (
 	"time"
 
 	backenddb "treedb.dev/engine/db"
+	"treedb.dev/internal/crypto"
 	"treedb.dev/internal/remotecolumn"
 	"treedb.dev/internal/rootpublication"
 )
@@ -535,7 +536,7 @@ func (c *Collection) columnGraphVectorIndexStatusAndOptionalPackAtSnapshot(name 
 		baseChecksum = computed
 		baseChecksumOK = true
 	}
-	stOut, rErr := columnGraphVectorIndexStatusForRecords(c.db.ColumnAssetRootDir(), catalog.meta.Name, cfg, def, records, baseChecksum, baseChecksumOK)
+	stOut, rErr := columnGraphVectorIndexStatusForRecordsWithAdmissionAndCipher(c.db.ColumnAssetRootDir(), catalog.meta.Name, cfg, def, records, baseChecksum, baseChecksumOK, nil, c.db.FrameCipher())
 	if rErr != nil {
 		if openQuantized && !errors.Is(rErr, ErrVectorIndexSearchUnavailable) {
 			return stOut, nil, nil, 0, fmt.Errorf("%w: %v", ErrVectorIndexSearchUnavailable, rErr)
@@ -611,7 +612,7 @@ func (c *Collection) columnGraphVectorIndexStatusAndOptionalPackAtSnapshot(name 
 	if err := validateColumnVectorIndexStateAssetsForStatus(c.db.ColumnAssetRootDir(), catalog.meta.Name, *cfg, def, state, graph); err != nil {
 		return stOut, nil, nil, 0, fmt.Errorf("%w: column_graph %q vector-index state assets invalid: %v", ErrVectorIndexSearchUnavailable, def.Name, err)
 	}
-	if err := validateColumnVectorGraphInvNormStateAssetIfPresent(c.db.ColumnAssetRootDir(), catalog.meta.Name, *cfg, def, graph, state); err != nil {
+	if err := validateColumnVectorGraphInvNormStateAssetIfPresentWithCipher(c.db.ColumnAssetRootDir(), catalog.meta.Name, *cfg, def, graph, state, c.db.FrameCipher()); err != nil {
 		return stOut, nil, nil, 0, fmt.Errorf("%w: column_graph %q inverse-norm state asset invalid: %v", ErrVectorIndexSearchUnavailable, def.Name, err)
 	}
 	openedGen := graph.BaseManifestGeneration
@@ -775,6 +776,10 @@ func columnGraphVectorIndexStatusForRecords(rootDir, collection string, cfg *Col
 }
 
 func columnGraphVectorIndexStatusForRecordsWithAdmission(rootDir, collection string, cfg *ColumnStoreConfig, def VectorIndexDefinition, records []columnManifestRecord, baseChecksum uint64, baseChecksumOK bool, beforeAssets func(columnVectorIndexStateSnapshot) error) (VectorIndexStatus, error) {
+	return columnGraphVectorIndexStatusForRecordsWithAdmissionAndCipher(rootDir, collection, cfg, def, records, baseChecksum, baseChecksumOK, beforeAssets, nil)
+}
+
+func columnGraphVectorIndexStatusForRecordsWithAdmissionAndCipher(rootDir, collection string, cfg *ColumnStoreConfig, def VectorIndexDefinition, records []columnManifestRecord, baseChecksum uint64, baseChecksumOK bool, beforeAssets func(columnVectorIndexStateSnapshot) error, cipher *crypto.FrameCipher) (VectorIndexStatus, error) {
 	status := VectorIndexStatus{Name: def.Name, Strategy: def.Strategy}
 	graphRecord, ok := findColumnVectorGraphManifestRecord(records, def.Name)
 	if !ok {
@@ -822,7 +827,7 @@ func columnGraphVectorIndexStatusForRecordsWithAdmission(rootDir, collection str
 				status.RebuildNeeded = true
 				return columnGraphVectorIndexStatusError(status, err)
 			}
-			if err := validateColumnVectorGraphInvNormStateAssetIfPresent(rootDir, collection, *cfg, def, graph, state); err != nil {
+			if err := validateColumnVectorGraphInvNormStateAssetIfPresentWithCipher(rootDir, collection, *cfg, def, graph, state, cipher); err != nil {
 				status.State = VectorIndexStateColumnGraphUnavailable
 				status.Reason = VectorIndexReasonColumnGraphCorrupt
 				status.RebuildNeeded = true

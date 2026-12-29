@@ -6,6 +6,7 @@ import (
 	"math"
 
 	"treedb.dev/engine/page"
+	"treedb.dev/internal/crypto"
 	"treedb.dev/internal/mappedresource"
 	"treedb.dev/internal/typedcolumn"
 	"treedb.dev/internal/typeddecode"
@@ -313,7 +314,7 @@ func (c *Collection) openColumnVectorGraphDocumentIDStateSourceForReaderWithSour
 	if c.db == nil {
 		return nil, typeddecode.ReasonValidationFailed, errCollectionDBNil
 	}
-	return newColumnVectorGraphDocumentIDStateSourceFromRootWithSourceAccess(c.db.ColumnAssetRootDir(), collection, cfg, def, graph, state, access)
+	return newColumnVectorGraphDocumentIDStateSourceFromRootWithSourceAccessAndCipher(c.db.ColumnAssetRootDir(), collection, cfg, def, graph, state, access, c.db.FrameCipher())
 }
 
 func newColumnVectorGraphDocumentIDStateSourceFromRoot(rootDir, collection string, cfg ColumnStoreConfig, def VectorIndexDefinition, graph columnVectorGraphManifestSnapshot, state columnVectorIndexStateSnapshot) (*columnVectorGraphDocumentIDStateSource, typeddecode.Reason, error) {
@@ -321,6 +322,10 @@ func newColumnVectorGraphDocumentIDStateSourceFromRoot(rootDir, collection strin
 }
 
 func newColumnVectorGraphDocumentIDStateSourceFromRootWithSourceAccess(rootDir, collection string, cfg ColumnStoreConfig, def VectorIndexDefinition, graph columnVectorGraphManifestSnapshot, state columnVectorIndexStateSnapshot, access *columnVectorGraphSourceAccess) (*columnVectorGraphDocumentIDStateSource, typeddecode.Reason, error) {
+	return newColumnVectorGraphDocumentIDStateSourceFromRootWithSourceAccessAndCipher(rootDir, collection, cfg, def, graph, state, access, nil)
+}
+
+func newColumnVectorGraphDocumentIDStateSourceFromRootWithSourceAccessAndCipher(rootDir, collection string, cfg ColumnStoreConfig, def VectorIndexDefinition, graph columnVectorGraphManifestSnapshot, state columnVectorIndexStateSnapshot, access *columnVectorGraphSourceAccess, cipher *crypto.FrameCipher) (*columnVectorGraphDocumentIDStateSource, typeddecode.Reason, error) {
 	asset, found, err := findColumnVectorGraphDocumentIDStateAsset(state)
 	if err != nil {
 		return nil, typeddecode.ReasonValidationFailed, err
@@ -351,9 +356,9 @@ func newColumnVectorGraphDocumentIDStateSourceFromRootWithSourceAccess(rootDir, 
 	}
 	var source *columnVectorGraphDocumentIDStateSource
 	var reason typeddecode.Reason
-	err = withColumnVectorGraphSourceAsset(access, nil, rootDir, asset.Ref, "column_graph document-id state setup", func(raw []byte) error {
+	err = withColumnVectorGraphSourceAssetWithCipher(access, nil, rootDir, asset.Ref, "column_graph document-id state setup", cipher, func(raw []byte) error {
 		var buildErr error
-		source, reason, buildErr = newColumnVectorGraphDocumentIDStateSourceFromRawImageWithSourceAccess(rootDir, collection, def, sourceCfg, adapterColumn, state, asset, raw, access)
+		source, reason, buildErr = newColumnVectorGraphDocumentIDStateSourceFromRawImageWithSourceAccessAndCipher(rootDir, collection, def, sourceCfg, adapterColumn, state, asset, raw, access, cipher)
 		return buildErr
 	})
 	if err != nil {
@@ -370,8 +375,12 @@ func newColumnVectorGraphDocumentIDStateSourceFromRawImage(rootDir, collection s
 }
 
 func newColumnVectorGraphDocumentIDStateSourceFromRawImageWithSourceAccess(rootDir, collection string, def VectorIndexDefinition, sourceCfg ColumnStoreConfig, adapterColumn typedColumnAdapterColumn, state columnVectorIndexStateSnapshot, asset columnVectorIndexStateAssetSnapshot, raw []byte, access *columnVectorGraphSourceAccess) (*columnVectorGraphDocumentIDStateSource, typeddecode.Reason, error) {
+	return newColumnVectorGraphDocumentIDStateSourceFromRawImageWithSourceAccessAndCipher(rootDir, collection, def, sourceCfg, adapterColumn, state, asset, raw, access, nil)
+}
+
+func newColumnVectorGraphDocumentIDStateSourceFromRawImageWithSourceAccessAndCipher(rootDir, collection string, def VectorIndexDefinition, sourceCfg ColumnStoreConfig, adapterColumn typedColumnAdapterColumn, state columnVectorIndexStateSnapshot, asset columnVectorIndexStateAssetSnapshot, raw []byte, access *columnVectorGraphSourceAccess, cipher *crypto.FrameCipher) (*columnVectorGraphDocumentIDStateSource, typeddecode.Reason, error) {
 	if hasColumnAssetEncryptedEnvelope(raw) {
-		plain, decErr := OpenColumnAssetBlock(columnAssetCipherForRoot(rootDir), asset.Ref.FileID, asset.Ref.Offset, raw)
+		plain, decErr := OpenColumnAssetBlock(columnAssetCipherOrRoot(cipher, rootDir), asset.Ref.FileID, asset.Ref.Offset, raw)
 		if decErr != nil {
 			return nil, typeddecode.ReasonValidationFailed, decErr
 		}
@@ -422,11 +431,11 @@ func newColumnVectorGraphDocumentIDStateSourceFromRawImageWithSourceAccess(rootD
 		return nil, typeddecode.ReasonValidationFailed, fmt.Errorf("collections: column_graph %q document-id state logical/type/encoding=(%q,%s,%s) want (%q,%s,%s)", def.Name, certColumn.LogicalType, certColumn.Type, certColumn.Encoding, columnVectorIndexStateLogicalTypeBytes, typedcolumn.ColumnTypeBytes, typedcolumn.EncodingRawBytesOffsets)
 	}
 	manager := mappedresource.NewManager()
-	offsetsHandle, offsetsKey, err := acquireColumnVectorGraphPreparedStateSectionWithSourceAccess(access, rootDir, collection, columnVectorGraphDocumentIDStateScopeID, "column_graph document-id state", "column_graph document-id state offsets", asset.Ref, image.Version, offsetsSection, page.Checksum(offsetsRaw), manager)
+	offsetsHandle, offsetsKey, err := acquireColumnVectorGraphPreparedStateSectionWithSourceAccessAndCipher(access, rootDir, collection, columnVectorGraphDocumentIDStateScopeID, "column_graph document-id state", "column_graph document-id state offsets", asset.Ref, image.Version, offsetsSection, page.Checksum(offsetsRaw), manager, cipher)
 	if err != nil {
 		return nil, typeddecode.ReasonValidationFailed, err
 	}
-	valuesHandle, valuesKey, err := acquireColumnVectorGraphPreparedStateSectionWithSourceAccess(access, rootDir, collection, columnVectorGraphDocumentIDStateScopeID, "column_graph document-id state", "column_graph document-id state values", asset.Ref, image.Version, valuesSection, page.Checksum(valuesRaw), manager)
+	valuesHandle, valuesKey, err := acquireColumnVectorGraphPreparedStateSectionWithSourceAccessAndCipher(access, rootDir, collection, columnVectorGraphDocumentIDStateScopeID, "column_graph document-id state", "column_graph document-id state values", asset.Ref, image.Version, valuesSection, page.Checksum(valuesRaw), manager, cipher)
 	if err != nil {
 		releaseErr := offsetsHandle.Release()
 		return nil, typeddecode.ReasonValidationFailed, errors.Join(err, releaseErr)

@@ -12282,6 +12282,16 @@ func (c *radixPhase2Collector) releaseSpillReadMem(delta int64) {
 	c.releaseActiveMemHolder(delta)
 }
 
+func (c *radixPhase2Collector) currentHeadroomBytes() int64 {
+	if c == nil || c.maxMem <= 0 {
+		return 0
+	}
+	c.memWaitMu.Lock()
+	rem := c.maxMem - c.liveStoreBytes() - c.activeHTMem.Load() - c.topKMem - c.collectedMem
+	c.memWaitMu.Unlock()
+	return rem
+}
+
 func (c *radixPhase2Collector) releaseActiveMemHolder(delta int64) {
 	c.releaseActiveMemHolders(delta, 1)
 }
@@ -12498,8 +12508,19 @@ func encodeRadixSpillValue(w io.Writer, v Value) error {
 	}
 }
 
-func decodeRadixSpillValue(r *bufio.Reader) (Value, error) {
-	k, err := r.ReadByte()
+func readOneByte(r io.Reader) (byte, error) {
+	if br, ok := r.(io.ByteReader); ok {
+		return br.ReadByte()
+	}
+	var b [1]byte
+	if _, err := io.ReadFull(r, b[:]); err != nil {
+		return 0, err
+	}
+	return b[0], nil
+}
+
+func decodeRadixSpillValue(r io.Reader) (Value, error) {
+	k, err := readOneByte(r)
 	if err != nil {
 		return Value{}, err
 	}
@@ -12511,13 +12532,13 @@ func decodeRadixSpillValue(r *bufio.Reader) (Value, error) {
 	case KindMissing:
 		return MissingValue(), nil
 	case KindBool:
-		b, err := r.ReadByte()
+		b, err := readOneByte(r)
 		if err != nil {
 			return Value{}, err
 		}
 		return BoolValue(b != 0), nil
 	case KindInt64:
-		unit, err := r.ReadByte()
+		unit, err := readOneByte(r)
 		if err != nil {
 			return Value{}, err
 		}
@@ -12553,7 +12574,7 @@ func decodeRadixSpillValue(r *bufio.Reader) (Value, error) {
 		}
 		return Value{Kind: kind, Bytes: data}, nil
 	case KindBytes:
-		sub, err := r.ReadByte()
+		sub, err := readOneByte(r)
 		if err != nil {
 			return Value{}, err
 		}
@@ -12675,7 +12696,7 @@ type radixTopKItemHeader struct {
 	rowEncodedBytes int64
 }
 
-func readRadixTopKItemHeader(r *bufio.Reader) (radixTopKItemHeader, error) {
+func readRadixTopKItemHeader(r io.Reader) (radixTopKItemHeader, error) {
 	var hdr [52]byte
 	if _, err := io.ReadFull(r, hdr[:]); err != nil {
 		return radixTopKItemHeader{}, err
@@ -12691,7 +12712,7 @@ func readRadixTopKItemHeader(r *bufio.Reader) (radixTopKItemHeader, error) {
 	}, nil
 }
 
-func readRadixTopKKeyHeader(r *bufio.Reader) (encLen, memBytes int64, err error) {
+func readRadixTopKKeyHeader(r io.Reader) (encLen, memBytes int64, err error) {
 	var hdr [16]byte
 	if _, err = io.ReadFull(r, hdr[:]); err != nil {
 		return 0, 0, err
@@ -12699,7 +12720,7 @@ func readRadixTopKKeyHeader(r *bufio.Reader) (encLen, memBytes int64, err error)
 	return int64(binary.LittleEndian.Uint64(hdr[0:8])), int64(binary.LittleEndian.Uint64(hdr[8:16])), nil
 }
 
-func decodeRadixTopKItemKeys(r *bufio.Reader, nKeys uint32) ([]Value, error) {
+func decodeRadixTopKItemKeys(r io.Reader, nKeys uint32) ([]Value, error) {
 	if nKeys == 0 {
 		return nil, nil
 	}
@@ -12717,7 +12738,7 @@ func decodeRadixTopKItemKeys(r *bufio.Reader, nKeys uint32) ([]Value, error) {
 	return keys, nil
 }
 
-func decodeRadixTopKItemRow(r *bufio.Reader) ([]Value, error) {
+func decodeRadixTopKItemRow(r io.Reader) ([]Value, error) {
 	var rowLen [4]byte
 	if _, err := io.ReadFull(r, rowLen[:]); err != nil {
 		return nil, err
@@ -13044,17 +13065,69 @@ func (c *radixPhase2Collector) replaySpilledTopKWinners(
 	if c.maxMem > 0 && c.maxMem <= 256<<10 {
 		spillWinnerReaderBytes = 512
 	}
-	if !c.acquireActiveMemWait(ctx, spillWinnerReaderBytes, curSelfHolders, curSelfHeldBytes) {
-		if err := ctx.Err(); err != nil {
+	var (
+		br                  *bufio.Reader
+		reader              io.Reader = rf
+		readerBufHeld       int64
+		readerSelfHolders   = curSelfHolders
+		readerSelfHeldBytes = curSelfHeldBytes
+	)
+	if c.maxMem <= 0 || c.tryReserveActiveMemHeld(spillWinnerReaderBytes) {
+		if c.maxMem > 0 {
+			readerBufHeld = spillWinnerReaderBytes
+			readerSelfHolders++
+			readerSelfHeldBytes += spillWinnerReaderBytes
+		}
+		br = bufio.NewReaderSize(rf, int(spillWinnerReaderBytes))
+		reader = br
+	}
+	shedReaderBuf := func() bool {
+		if br == nil {
+			return false
+		}
+		if buffered := br.Buffered(); buffered > 0 {
+			if _, err := rf.Seek(-int64(buffered), io.SeekCurrent); err != nil {
+				return false
+			}
+		}
+		br = nil
+		reader = rf
+		if readerBufHeld > 0 {
+			c.releaseActiveMemHolder(readerBufHeld)
+			readerSelfHolders--
+			readerSelfHeldBytes -= readerBufHeld
+			readerBufHeld = 0
+		}
+		return true
+	}
+	defer func() {
+		if readerBufHeld > 0 {
+			c.releaseActiveMemHolder(readerBufHeld)
+			readerBufHeld = 0
+		}
+	}()
+	acquireReplayMem := func(delta int64, extraHolders int32, extraHeld int64) bool {
+		if c.acquireActiveMemWait(ctx, delta, readerSelfHolders+extraHolders, readerSelfHeldBytes+extraHeld) {
+			return true
+		}
+		if shedReaderBuf() {
+			return c.acquireActiveMemWait(ctx, delta, readerSelfHolders+extraHolders, readerSelfHeldBytes+extraHeld)
+		}
+		return false
+	}
+	skipSpillBytesCtx := func(n int64) error {
+		if br == nil {
+			if n <= 0 {
+				return nil
+			}
+			if ctx != nil {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+			}
+			_, err := rf.Seek(n, io.SeekCurrent)
 			return err
 		}
-		return ErrMemoryLimitExceeded
-	}
-	defer c.releaseActiveMemHolder(spillWinnerReaderBytes)
-	readerSelfHolders := curSelfHolders + 1
-	readerSelfHeldBytes := curSelfHeldBytes + spillWinnerReaderBytes
-	br := bufio.NewReaderSize(rf, int(spillWinnerReaderBytes))
-	skipSpillBytesCtx := func(n int64) error {
 		const maxStep = int64(64 << 10)
 		for n > 0 {
 			if ctx != nil {
@@ -13137,9 +13210,9 @@ func (c *radixPhase2Collector) replaySpilledTopKWinners(
 			nextCap = wantLen
 		}
 		newCapBytes := int64(nextCap) * pass1CandidateStructBytes
-		if !c.acquireActiveMemWait(ctx, newCapBytes,
-			readerSelfHolders+pass1Holders+pass1CapHolders+extraHolders,
-			readerSelfHeldBytes+pass1HeldBytes+pass1CapMem+extraHeld) {
+		if !acquireReplayMem(newCapBytes,
+			pass1Holders+pass1CapHolders+extraHolders,
+			pass1HeldBytes+pass1CapMem+extraHeld) {
 			if err := ctx.Err(); err != nil {
 				return err
 			}
@@ -13217,8 +13290,8 @@ func (c *radixPhase2Collector) replaySpilledTopKWinners(
 		cutKeys []Value,
 		cutPart int64,
 		cutEntry int,
-		baseHolders int32,
-		baseHeld int64,
+		extraBaseHolders int32,
+		extraBaseHeld int64,
 	) (keys []Value, keyHeld int64, keyHolders int32, lost bool, err error) {
 		remKeyBytes := hdr.keyEncodedBytes
 		var keyStack [8]Value
@@ -13228,7 +13301,7 @@ func (c *radixPhase2Collector) replaySpilledTopKWinners(
 				keys = keyStack[:0]
 			} else {
 				sliceMem := int64(hdr.nKeys) * valueElemSize
-				if !c.acquireActiveMemWait(ctx, sliceMem, baseHolders, baseHeld) {
+				if !acquireReplayMem(sliceMem, extraBaseHolders, extraBaseHeld) {
 					if cErr := ctx.Err(); cErr != nil {
 						return nil, 0, 0, false, cErr
 					}
@@ -13241,7 +13314,7 @@ func (c *radixPhase2Collector) replaySpilledTopKWinners(
 		}
 		cmpState := 0
 		for ki := uint32(0); ki < hdr.nKeys; ki++ {
-			kEncLen, kMemBytes, khErr := readRadixTopKKeyHeader(br)
+			kEncLen, kMemBytes, khErr := readRadixTopKKeyHeader(reader)
 			if khErr != nil {
 				if keyHolders > 0 {
 					c.releaseActiveMemHolders(keyHeld, keyHolders)
@@ -13256,7 +13329,7 @@ func (c *radixPhase2Collector) replaySpilledTopKWinners(
 				kPayloadMem = 0
 			}
 			if kPayloadMem > 0 {
-				if !c.acquireActiveMemWait(ctx, kPayloadMem, baseHolders+keyHolders, baseHeld+keyHeld) {
+				if !acquireReplayMem(kPayloadMem, extraBaseHolders+keyHolders, extraBaseHeld+keyHeld) {
 					if keyHolders > 0 {
 						c.releaseActiveMemHolders(keyHeld, keyHolders)
 					}
@@ -13268,7 +13341,7 @@ func (c *radixPhase2Collector) replaySpilledTopKWinners(
 				keyHeld += kPayloadMem
 				keyHolders++
 			}
-			kv, kvErr := decodeRadixSpillValue(br)
+			kv, kvErr := decodeRadixSpillValue(reader)
 			if kvErr != nil {
 				if keyHolders > 0 {
 					c.releaseActiveMemHolders(keyHeld, keyHolders)
@@ -13307,7 +13380,7 @@ func (c *radixPhase2Collector) replaySpilledTopKWinners(
 		}
 		if useStack && len(keys) > 0 {
 			sliceMem := int64(len(keys)) * valueElemSize
-			if !c.acquireActiveMemWait(ctx, sliceMem, baseHolders+keyHolders, baseHeld+keyHeld) {
+			if !acquireReplayMem(sliceMem, extraBaseHolders+keyHolders, extraBaseHeld+keyHeld) {
 				if keyHolders > 0 {
 					c.releaseActiveMemHolders(keyHeld, keyHolders)
 				}
@@ -13378,7 +13451,7 @@ func (c *radixPhase2Collector) replaySpilledTopKWinners(
 				return err
 			}
 		}
-		hdr, hdrErr := readRadixTopKItemHeader(br)
+		hdr, hdrErr := readRadixTopKItemHeader(reader)
 		if errors.Is(hdrErr, io.EOF) {
 			if ctx != nil {
 				if err := ctx.Err(); err != nil {
@@ -13393,8 +13466,8 @@ func (c *radixPhase2Collector) replaySpilledTopKWinners(
 		hasCutoff, cutKeys, cutPart, cutEntry, cutPin := snapshotCutoff(true)
 		candKeys, candKeyHeld, candHolders, lost, decErr := decodeKeysIncremental(
 			hdr, hasCutoff, cutKeys, cutPart, cutEntry,
-			readerSelfHolders+pass1Holders+pass1CapHolders,
-			readerSelfHeldBytes+pass1HeldBytes+pass1CapMem,
+			pass1Holders+pass1CapHolders,
+			pass1HeldBytes+pass1CapMem,
 		)
 		c.unpinTopKKey(cutPin)
 		if decErr != nil {
@@ -13448,9 +13521,9 @@ func (c *radixPhase2Collector) replaySpilledTopKWinners(
 		return nil
 	}
 	selectedBytes := int64(nSelected) * selectedIdxElemBytes
-	if !c.acquireActiveMemWait(ctx, selectedBytes,
-		readerSelfHolders+pass1Holders+pass1CapHolders,
-		readerSelfHeldBytes+pass1HeldBytes+pass1CapMem) {
+	if !acquireReplayMem(selectedBytes,
+		pass1Holders+pass1CapHolders,
+		pass1HeldBytes+pass1CapMem) {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -13467,8 +13540,6 @@ func (c *radixPhase2Collector) replaySpilledTopKWinners(
 	// key snapshots before Pass 2 reserves row payloads.
 	releasePass1()
 	sort.Ints(selectedIdx)
-	pass2SelfHolders := readerSelfHolders + 1
-	pass2SelfHeldBytes := readerSelfHeldBytes + selectedBytes
 
 	// Pass 2: seek to start and decode ONLY the selected winners' payloads,
 	// reusing Pass 1's incremental key comparison against the pinned live
@@ -13477,7 +13548,9 @@ func (c *radixPhase2Collector) replaySpilledTopKWinners(
 	if _, err := rf.Seek(0, io.SeekStart); err != nil {
 		return err
 	}
-	br.Reset(rf)
+	if br != nil {
+		br.Reset(rf)
+	}
 	selPos := 0
 	for itemIdx := 0; selPos < len(selectedIdx); itemIdx++ {
 		if ctx != nil {
@@ -13485,7 +13558,7 @@ func (c *radixPhase2Collector) replaySpilledTopKWinners(
 				return err
 			}
 		}
-		hdr, hdrErr := readRadixTopKItemHeader(br)
+		hdr, hdrErr := readRadixTopKItemHeader(reader)
 		if errors.Is(hdrErr, io.EOF) {
 			if ctx != nil {
 				if err := ctx.Err(); err != nil {
@@ -13509,7 +13582,7 @@ func (c *radixPhase2Collector) replaySpilledTopKWinners(
 		hasCutoff, cutKeys, cutPart, cutEntry, cutPin := snapshotCutoff(false)
 		orderKeys, keyHeld, itemHolders, lost, keyErr := decodeKeysIncremental(
 			hdr, hasCutoff, cutKeys, cutPart, cutEntry,
-			pass2SelfHolders, pass2SelfHeldBytes,
+			1, selectedBytes,
 		)
 		c.unpinTopKKey(cutPin)
 		if keyErr != nil {
@@ -13544,7 +13617,7 @@ func (c *radixPhase2Collector) replaySpilledTopKWinners(
 			if needExtra <= 0 {
 				break
 			}
-			if c.acquireActiveMemWait(ctx, needExtra, pass2SelfHolders+itemHolders, pass2SelfHeldBytes+keyHeld) {
+			if acquireReplayMem(needExtra, 1+itemHolders, selectedBytes+keyHeld) {
 				extraHeld = needExtra
 				itemHolders++
 				break
@@ -13584,7 +13657,7 @@ func (c *radixPhase2Collector) replaySpilledTopKWinners(
 			}
 			continue
 		}
-		rowVals, rowErr := decodeRadixTopKItemRow(br)
+		rowVals, rowErr := decodeRadixTopKItemRow(reader)
 		if rowErr != nil {
 			if itemHolders > 0 {
 				c.releaseActiveMemHolders(keyHeld+extraHeld, itemHolders)
@@ -13624,7 +13697,7 @@ func (c *radixPhase2Collector) replaySpilledTopKWinners(
 			if missing <= 0 {
 				break
 			}
-			if !c.acquireActiveMemWait(ctx, missing, pass2SelfHolders+itemHolders, pass2SelfHeldBytes+held) {
+			if !acquireReplayMem(missing, 1+itemHolders, selectedBytes+held) {
 				if err := ctx.Err(); err != nil {
 					pErr = err
 				}
@@ -22841,6 +22914,7 @@ func (cp *CompiledPlan) execRadixGroupByPass(
 
 		var tbl *radixPartTable
 		var err error
+		forceDirectRead := false
 		for tryShared := 0; tryShared < 2; tryShared++ {
 			if tryShared == 0 && collector.maxMem <= 0 && reusableTbl != nil && *reusableTbl != nil && (tblBudget <= 0 || (*reusableTbl).memBytes() <= tblBudget) {
 				tbl = *reusableTbl
@@ -22863,7 +22937,7 @@ func (cp *CompiledPlan) execRadixGroupByPass(
 					tblHolders = 1
 					tblHeldBytes += tbl.sharedReserved
 				}
-				err = st.ForEachChunkWithHeld(wCtx, partIdx, chunkScratch, tblHolders, tblHeldBytes, func(ch []byte) error {
+				err = st.ForEachChunkWithHeldOpts(wCtx, partIdx, chunkScratch, tblHolders, tblHeldBytes, forceDirectRead, func(ch []byte) error {
 					return tbl.consumeChunk(wCtx, ch)
 				})
 			}
@@ -22873,14 +22947,16 @@ func (cp *CompiledPlan) execRadixGroupByPass(
 			releaseRadixPartTable(tbl)
 			tbl = nil
 			// Before recursively re-splitting a spilled partition (which cannot
-			// shrink a single wide inline string record), retry once with a table
-			// cap sized to the collector's current shared headroom after
-			// accounting for the spill reader. Collector reservations remain the
-			// hard limit.
+			// shrink a single wide inline string record), retry once with an
+			// explicitly unbuffered direct spill read and a table cap sized to
+			// current shared headroom after subtracting only the largest frame
+			// and collected output memory.
 			if tryShared == 0 && st.parts[partIdx].spilled && errors.Is(err, errRadixPartitionTooLarge) && collector.maxMem > 0 {
-				sharedCap := collector.maxMem - collector.liveStoreBytes() - collector.activeHTMem.Load() - collector.topKMemAtomic.Load() - spillReadNeed
-				if sharedCap > tblBudget && sharedCap >= 4096 {
+				minReadNeed := st.PartitionSpillMinReadMemBytes(partIdx)
+				sharedCap := collector.currentHeadroomBytes() - minReadNeed
+				if sharedCap >= 4096 && (sharedCap > tblBudget || spillReadNeed > minReadNeed) {
 					tblBudget = sharedCap
+					forceDirectRead = true
 					continue
 				}
 			}

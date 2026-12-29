@@ -1428,6 +1428,13 @@ func forEachCensusChunk(
 	if preferred < 16 {
 		preferred = 16
 	}
+	// Budget any additional scratch needed for the largest spilled frame
+	// alongside the reader buffer so a buffered reader never crowds out frame
+	// scratch and forces an unnecessary census fallback when direct reads fit.
+	extraScratch := p.maxSpillChunkBytes - scratch.reserved
+	if extraScratch < 0 {
+		extraScratch = 0
+	}
 	candidates := [...]int{preferred, 4096, 1024, 0}
 	readerBufBytes := 0
 	reservedReader := false
@@ -1442,7 +1449,10 @@ func forEachCensusChunk(
 			reservedReader = true
 			break
 		}
-		if mem.tryReserve(int64(cand)) {
+		if mem.tryReserve(int64(cand) + extraScratch) {
+			if extraScratch > 0 {
+				mem.release(extraScratch)
+			}
 			readerBufBytes = cand
 			reservedReader = true
 			break

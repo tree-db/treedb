@@ -1017,6 +1017,10 @@ func (s *radixSpillStore) ForEachChunk(partIdx int, scratchBuf *[]byte, fn func(
 }
 
 func (s *radixSpillStore) ForEachChunkWithHeld(ctx context.Context, partIdx int, scratchBuf *[]byte, selfHolders int32, selfHeldBytes int64, fn func(chunk []byte) error) error {
+	return s.ForEachChunkWithHeldOpts(ctx, partIdx, scratchBuf, selfHolders, selfHeldBytes, false, fn)
+}
+
+func (s *radixSpillStore) ForEachChunkWithHeldOpts(ctx context.Context, partIdx int, scratchBuf *[]byte, selfHolders int32, selfHeldBytes int64, forceDirect bool, fn func(chunk []byte) error) error {
 	p := &s.parts[partIdx]
 	if p.rowCount == 0 {
 		return nil
@@ -1037,6 +1041,9 @@ func (s *radixSpillStore) ForEachChunkWithHeld(ctx context.Context, partIdx int,
 	if readerBufBytes < 16 {
 		readerBufBytes = 16
 	}
+	if forceDirect {
+		readerBufBytes = 0
+	}
 	if s.readBudget != nil && s.readBudget.maxMem > 0 {
 		// Drop any previously retained scratch before reserving so concurrent
 		// fallback workers and recursive substores never hold uncharged buffers.
@@ -1047,6 +1054,9 @@ func (s *radixSpillStore) ForEachChunkWithHeld(ctx context.Context, partIdx int,
 		// bytes) when headroom is tight so tight budgets can still stream
 		// spilled partitions without exceeding maxMem.
 		candidates := [...]int{readerBufBytes, 4096, 1024, 0}
+		if forceDirect {
+			candidates = [...]int{0, 0, 0, 0}
+		}
 		var reservedBytes int64
 		acquired := false
 		lastTried := -1
@@ -1062,7 +1072,7 @@ func (s *radixSpillStore) ForEachChunkWithHeld(ctx context.Context, partIdx int,
 			} else if i == 0 && need <= s.readBudget.maxMem-s.readBudget.liveStoreBytes()-s.readBudget.topKMemAtomic.Load()-selfHeldBytes {
 				ok = s.readBudget.acquireActiveMemWait(ctx, need, selfHolders, selfHeldBytes)
 			} else {
-				ok = s.readBudget.tryReserveActiveMem(need)
+				ok = s.readBudget.tryReserveActiveMemHeld(need)
 			}
 			if ok {
 				readerBufBytes = cand
@@ -1082,7 +1092,9 @@ func (s *radixSpillStore) ForEachChunkWithHeld(ctx context.Context, partIdx int,
 		}
 		defer func() {
 			*scratchBuf = nil
-			s.readBudget.releaseSpillReadMem(reservedBytes)
+			if reservedBytes > 0 {
+				s.readBudget.releaseSpillReadMem(reservedBytes)
+			}
 		}()
 	}
 

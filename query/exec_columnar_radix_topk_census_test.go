@@ -1661,8 +1661,35 @@ func TestRadixTopKCensus_SpillReaderAndScratchBudgetCharging(t *testing.T) {
 			t.Fatalf("EnsureMaxLiveBytes: %v", err)
 		}
 
-		// Fits reader (4096) + ch1 (1024) = 5120, but NOT reader (4096) + ch2 (12288) = 16384.
-		const tightMax = 12 << 10
+		// With tightMax = 12 KiB and ch2 = 12288 B, reader+frame co-budgeting
+		// selects direct reads (0B reader) so ch1 (1024 B) and ch2 (12288 B)
+		// both succeed strictly within 12 KiB.
+		const exactFrameMax = 12 << 10
+		fitCollector := &radixPhase2Collector{maxMem: exactFrameMax}
+		fitMem := &radixCensusMemTracker{collector: fitCollector, store: store}
+		var fitScratch radixCensusChunkScratch
+		defer fitScratch.release(fitMem)
+		fitSeen := 0
+		if err := forEachCensusChunk(store, 0, &fitScratch, fitMem, func(ch []byte) error {
+			fitSeen++
+			return nil
+		}); err != nil {
+			t.Fatalf("forEachCensusChunk under exact frame budget (12 KiB) failed: %v", err)
+		}
+		if fitSeen != 2 {
+			t.Fatalf("fitSeen=%d want 2", fitSeen)
+		}
+		fitScratch.release(fitMem)
+		if got := fitCollector.activeHTMem.Load(); got != 0 {
+			t.Fatalf("fit activeHTMem leaked %d bytes", got)
+		}
+		if peak := fitCollector.peakMem.Load(); peak > exactFrameMax {
+			t.Fatalf("fit peakMem=%d exceeded exactFrameMax=%d", peak, exactFrameMax)
+		}
+
+		// With tightMax = 8 KiB, ch1 (1024 B) fits via direct read, but ch2
+		// (12288 B) exceeds tightMax and must reject BEFORE allocating.
+		const tightMax = 8 << 10
 		collector := &radixPhase2Collector{maxMem: tightMax}
 		mem := &radixCensusMemTracker{collector: collector, store: store}
 		var scratch radixCensusChunkScratch
@@ -2418,6 +2445,29 @@ func TestRadixSpillStore_IncreasingChunkSizesAndReadBudgetEnforcement(t *testing
 	}
 	if fitCollector.activeHTMem.Load() != 0 || scratch != nil {
 		t.Fatalf("fit budget leaked state: activeHTMem=%d scratch=%v", fitCollector.activeHTMem.Load(), scratch != nil)
+	}
+	if fitCollector.memHolders.Load() != 0 {
+		t.Fatalf("fit budget leaked memHolders=%d, want 0", fitCollector.memHolders.Load())
+	}
+
+	// Budget fitting the 1024-byte degraded buffered reader (1024 + maxFrame)
+	// must balance memHolders symmetrically (leaving memHolders == 0 on return).
+	midBudget := int64(1024) + wantMinReadMem
+	midCollector := &radixPhase2Collector{maxMem: midBudget, store: store}
+	store.readBudget = midCollector
+	var midGotSizes []int
+	if err := store.ForEachChunk(0, &scratch, func(ch []byte) error {
+		midGotSizes = append(midGotSizes, len(ch))
+		return nil
+	}); err != nil {
+		t.Fatalf("ForEachChunk under degraded 1024B reader budget: %v", err)
+	}
+	if len(midGotSizes) != len(sizes) {
+		t.Fatalf("degraded 1024B reader got %d chunks, want %d", len(midGotSizes), len(sizes))
+	}
+	if midCollector.activeHTMem.Load() != 0 || midCollector.memHolders.Load() != 0 || scratch != nil {
+		t.Fatalf("degraded 1024B reader leaked state: activeHTMem=%d memHolders=%d scratch=%v",
+			midCollector.activeHTMem.Load(), midCollector.memHolders.Load(), scratch != nil)
 	}
 }
 

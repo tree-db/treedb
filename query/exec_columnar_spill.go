@@ -995,6 +995,18 @@ func (s *radixSpillStore) PartitionSpillReadMemBytes(partIdx int) int64 {
 	return readerBytes + p.maxSpillChunkBytes
 }
 
+// PartitionSpillMinReadMemBytes returns the minimum transient memory required
+// by ForEachChunk to stream spilled partition partIdx using an unbuffered
+// direct reader (only the scratch slice for the largest framed chunk on disk).
+// Returns 0 for in-memory partitions.
+func (s *radixSpillStore) PartitionSpillMinReadMemBytes(partIdx int) int64 {
+	p := &s.parts[partIdx]
+	if !p.spilled {
+		return 0
+	}
+	return p.maxSpillChunkBytes
+}
+
 // ForEachChunk streams every packed tuple chunk belonging to partition partIdx
 // (from memory or from its sealed spill file) to fn. Because it does not delete
 // the partition's backing data, the caller may invoke ForEachChunk a second
@@ -1021,12 +1033,48 @@ func (s *radixSpillStore) ForEachChunkWithHeld(ctx context.Context, partIdx int,
 		return nil
 	}
 
+	readerBufBytes := s.spillReaderBufBytes
+	if readerBufBytes < 16 {
+		readerBufBytes = 16
+	}
 	if s.readBudget != nil && s.readBudget.maxMem > 0 {
 		// Drop any previously retained scratch before reserving so concurrent
 		// fallback workers and recursive substores never hold uncharged buffers.
 		*scratchBuf = nil
-		needRead := s.PartitionSpillReadMemBytes(partIdx)
-		if !s.readBudget.acquireActiveMemWait(ctx, needRead, selfHolders, selfHeldBytes) {
+		maxFrame := p.maxSpillChunkBytes
+		// Try the preferred reader buffer first, then gracefully degrade to
+		// smaller buffers and finally an unbuffered direct reader (0 reader
+		// bytes) when headroom is tight so tight budgets can still stream
+		// spilled partitions without exceeding maxMem.
+		candidates := [...]int{readerBufBytes, 4096, 1024, 0}
+		var reservedBytes int64
+		acquired := false
+		lastTried := -1
+		for i, cand := range candidates {
+			if cand > readerBufBytes || cand == lastTried {
+				continue
+			}
+			lastTried = cand
+			need := int64(cand) + maxFrame
+			var ok bool
+			if cand == 0 {
+				ok = s.readBudget.acquireActiveMemWait(ctx, need, selfHolders, selfHeldBytes)
+			} else if i == 0 && need <= s.readBudget.maxMem-s.readBudget.liveStoreBytes()-s.readBudget.topKMemAtomic.Load()-selfHeldBytes {
+				ok = s.readBudget.acquireActiveMemWait(ctx, need, selfHolders, selfHeldBytes)
+			} else {
+				ok = s.readBudget.tryReserveActiveMem(need)
+			}
+			if ok {
+				readerBufBytes = cand
+				reservedBytes = need
+				acquired = true
+				break
+			}
+			if ctx != nil && ctx.Err() != nil {
+				return ctx.Err()
+			}
+		}
+		if !acquired {
 			if ctx != nil && ctx.Err() != nil {
 				return ctx.Err()
 			}
@@ -1034,7 +1082,7 @@ func (s *radixSpillStore) ForEachChunkWithHeld(ctx context.Context, partIdx int,
 		}
 		defer func() {
 			*scratchBuf = nil
-			s.readBudget.releaseSpillReadMem(needRead)
+			s.readBudget.releaseSpillReadMem(reservedBytes)
 		}()
 	}
 
@@ -1044,10 +1092,13 @@ func (s *radixSpillStore) ForEachChunkWithHeld(ctx context.Context, partIdx int,
 	}
 	defer func() { _ = f.Close() }()
 
-	br := bufio.NewReaderSize(f, s.spillReaderBufBytes)
+	var r io.Reader = f
+	if readerBufBytes > 0 {
+		r = bufio.NewReaderSize(f, readerBufBytes)
+	}
 	var hdr [4]byte
 	for {
-		_, err := io.ReadFull(br, hdr[:])
+		_, err := io.ReadFull(r, hdr[:])
 		if errors.Is(err, io.EOF) {
 			return nil
 		}
@@ -1070,7 +1121,7 @@ func (s *radixSpillStore) ForEachChunkWithHeld(ctx context.Context, partIdx int,
 			buf = buf[:n]
 			*scratchBuf = buf
 		}
-		if _, err := io.ReadFull(br, buf); err != nil {
+		if _, err := io.ReadFull(r, buf); err != nil {
 			return fmt.Errorf("query: read spill chunk body: %w", err)
 		}
 		if err := fn(buf); err != nil {

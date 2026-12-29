@@ -1569,7 +1569,7 @@ func BenchmarkRadixTopKCensus_AllEqualCount(b *testing.B) {
 }
 
 func TestRadixTopKCensus_SpillReaderAndScratchBudgetCharging(t *testing.T) {
-	t.Run("ReaderBufferExceedsBudgetRejectsBeforeRead", func(t *testing.T) {
+	t.Run("ReaderBufferDegradesUnderTightBudgetAndRejectsOversizedChunk", func(t *testing.T) {
 		store := newRadixSpillStore(1, 0, t.TempDir()) // spillReaderBufBytes = 64 KiB
 		defer store.Close()
 		ch := makeCensusInlineStrChunk(1, 1, 1, 32)
@@ -1583,6 +1583,8 @@ func TestRadixTopKCensus_SpillReaderAndScratchBudgetCharging(t *testing.T) {
 			t.Fatalf("EnsureMaxLiveBytes: %v", err)
 		}
 
+		// Tight budget below preferred 64 KiB reader but above chunk size must
+		// degrade reader size and succeed while staying strictly within tightMax.
 		const tightMax = 8 << 10
 		collector := &radixPhase2Collector{maxMem: tightMax}
 		mem := &radixCensusMemTracker{collector: collector, store: store}
@@ -1590,24 +1592,52 @@ func TestRadixTopKCensus_SpillReaderAndScratchBudgetCharging(t *testing.T) {
 		defer scratch.release(mem)
 
 		called := false
-		err := forEachCensusChunk(store, 0, &scratch, mem, func([]byte) error {
+		if err := forEachCensusChunk(store, 0, &scratch, mem, func(got []byte) error {
 			called = true
+			if len(got) != len(ch) {
+				t.Fatalf("chunk len=%d, want %d", len(got), len(ch))
+			}
 			return nil
-		})
-		if !errors.Is(err, errCensusMemExceeded) {
-			t.Fatalf("got err=%v, want errCensusMemExceeded", err)
+		}); err != nil {
+			t.Fatalf("tight budget degraded reader failed: %v", err)
 		}
-		if called {
-			t.Fatal("callback must not run when spill reader buffer exceeds budget")
+		if !called {
+			t.Fatal("expected callback under degraded reader fallback")
 		}
-		if scratch.buf != nil || scratch.reserved != 0 {
-			t.Fatalf("expected unallocated scratch on reader reject, got cap=%d reserved=%d", cap(scratch.buf), scratch.reserved)
-		}
+		scratch.release(mem)
 		if got := collector.activeHTMem.Load(); got != 0 {
 			t.Fatalf("activeHTMem leaked %d bytes", got)
 		}
 		if peak := collector.peakMem.Load(); peak > tightMax {
 			t.Fatalf("peakMem=%d exceeded tightMax=%d", peak, tightMax)
+		}
+
+		// Budget strictly below chunk size must reject before allocating scratch.
+		tooSmallMax := int64(len(ch) - 1)
+		tooSmallCollector := &radixPhase2Collector{maxMem: tooSmallMax}
+		tooSmallMem := &radixCensusMemTracker{collector: tooSmallCollector, store: store}
+		var scratch2 radixCensusChunkScratch
+		defer scratch2.release(tooSmallMem)
+
+		called2 := false
+		err := forEachCensusChunk(store, 0, &scratch2, tooSmallMem, func([]byte) error {
+			called2 = true
+			return nil
+		})
+		if !errors.Is(err, errCensusMemExceeded) {
+			t.Fatalf("got err=%v, want errCensusMemExceeded", err)
+		}
+		if called2 {
+			t.Fatal("callback must not run when chunk exceeds budget even with unbuffered reader")
+		}
+		if scratch2.buf != nil || scratch2.reserved != 0 {
+			t.Fatalf("expected unallocated scratch on chunk reject, got cap=%d reserved=%d", cap(scratch2.buf), scratch2.reserved)
+		}
+		if got := tooSmallCollector.activeHTMem.Load(); got != 0 {
+			t.Fatalf("activeHTMem leaked %d bytes", got)
+		}
+		if peak := tooSmallCollector.peakMem.Load(); peak > tooSmallMax {
+			t.Fatalf("peakMem=%d exceeded tooSmallMax=%d", peak, tooSmallMax)
 		}
 	})
 
@@ -2321,9 +2351,14 @@ func TestRadixSpillStore_IncreasingChunkSizesAndReadBudgetEnforcement(t *testing
 	if got := store.PartitionSpillReadMemBytes(0); got != wantReadMem {
 		t.Fatalf("PartitionSpillReadMemBytes(0) = %d, want %d", got, wantReadMem)
 	}
+	wantMinReadMem := int64(24576)
+	if got := store.PartitionSpillMinReadMemBytes(0); got != wantMinReadMem {
+		t.Fatalf("PartitionSpillMinReadMemBytes(0) = %d, want %d", got, wantMinReadMem)
+	}
 
-	// Budget 1 byte below wantReadMem must reject BEFORE reading/allocating.
-	tightCollector := &radixPhase2Collector{maxMem: wantReadMem - 1, store: store}
+	// Budget 1 byte below the minimum unbuffered read requirement (maxFrame)
+	// must reject BEFORE reading/allocating.
+	tightCollector := &radixPhase2Collector{maxMem: wantMinReadMem - 1, store: store}
 	store.readBudget = tightCollector
 	var scratch []byte
 	if err := store.ForEachChunk(0, &scratch, func(ch []byte) error {
@@ -2336,8 +2371,33 @@ func TestRadixSpillStore_IncreasingChunkSizesAndReadBudgetEnforcement(t *testing
 		t.Fatalf("tight budget leaked state: activeHTMem=%d scratchLen=%d", tightCollector.activeHTMem.Load(), len(scratch))
 	}
 
-	// Exact wantReadMem must succeed across all increasing chunks and release
-	// both activeHTMem and scratch on return.
+	// Budget at exact maxFrame (below preferred 64 KiB reader + maxFrame) must
+	// still succeed via the unbuffered reader fallback without exceeding maxMem.
+	minFitCollector := &radixPhase2Collector{maxMem: wantMinReadMem, store: store}
+	store.readBudget = minFitCollector
+	var minGotSizes []int
+	if err := store.ForEachChunk(0, &scratch, func(ch []byte) error {
+		idx := len(minGotSizes)
+		if len(ch) != sizes[idx] || ch[0] != byte((idx*31)&0xff) || ch[len(ch)-1] != byte((idx*31+len(ch)-1)&0xff) {
+			t.Fatalf("unbuffered fallback chunk %d corrupt: len=%d", idx, len(ch))
+		}
+		if cur := minFitCollector.activeHTMem.Load(); cur > wantMinReadMem {
+			t.Fatalf("unbuffered fallback exceeded maxMem: activeHTMem=%d > %d", cur, wantMinReadMem)
+		}
+		minGotSizes = append(minGotSizes, len(ch))
+		return nil
+	}); err != nil {
+		t.Fatalf("ForEachChunk under min unbuffered budget: %v", err)
+	}
+	if len(minGotSizes) != len(sizes) {
+		t.Fatalf("unbuffered fallback got %d chunks, want %d", len(minGotSizes), len(sizes))
+	}
+	if minFitCollector.activeHTMem.Load() != 0 || scratch != nil {
+		t.Fatalf("min fit budget leaked state: activeHTMem=%d scratch=%v", minFitCollector.activeHTMem.Load(), scratch != nil)
+	}
+
+	// Exact preferred wantReadMem must succeed across all increasing chunks and
+	// release both activeHTMem and scratch on return.
 	fitCollector := &radixPhase2Collector{maxMem: wantReadMem, store: store}
 	store.readBudget = fitCollector
 	var gotSizes []int
@@ -2356,6 +2416,51 @@ func TestRadixSpillStore_IncreasingChunkSizesAndReadBudgetEnforcement(t *testing
 	}
 	if fitCollector.activeHTMem.Load() != 0 || scratch != nil {
 		t.Fatalf("fit budget leaked state: activeHTMem=%d scratch=%v", fitCollector.activeHTMem.Load(), scratch != nil)
+	}
+}
+
+func TestRadixPartTable_ZeroCopyChunkRefsBudgetCharged(t *testing.T) {
+	plan := &radixGroupByPlan{
+		shape:         radixShapeString,
+		hasStrKey:     true,
+		countStarOnly: true,
+	}
+	tbl, err := newRadixPartTableWithOpts(plan, 1, 16, 128, 0, NullSemanticsSQL, false, true)
+	if err != nil {
+		t.Fatalf("newRadixPartTableWithOpts: %v", err)
+	}
+	baseMem := tbl.memBytes()
+	// Allow only the initial 8-slot chunkRefs backing array (8*24B), denying growth to 16 slots.
+	maxMem := baseMem + 8*radixChunkRefBytes
+	collector := &radixPhase2Collector{maxMem: maxMem}
+	tbl.budgetBytes = maxMem
+	tbl.sharedBudget = collector
+	if err := tbl.ensureSharedBudget(baseMem); err != nil {
+		t.Fatalf("ensureSharedBudget(baseMem): %v", err)
+	}
+	defer tbl.releaseSharedBudget()
+
+	for i := 0; i < 8; i++ {
+		idx, err := tbl.appendZeroCopyChunkRef([]byte("k"))
+		if err != nil {
+			t.Fatalf("appendZeroCopyChunkRef(%d) failed unexpectedly: %v", i, err)
+		}
+		if idx != i {
+			t.Fatalf("appendZeroCopyChunkRef(%d) idx=%d", i, idx)
+		}
+	}
+	if got := tbl.memBytes(); got != maxMem {
+		t.Fatalf("memBytes() after 8 chunkRefs = %d, want %d", got, maxMem)
+	}
+	if got := collector.activeHTMem.Load(); got != maxMem {
+		t.Fatalf("collector.activeHTMem after 8 chunkRefs = %d, want %d", got, maxMem)
+	}
+	// 9th chunkRef would grow backing array to 16 slots (requiring 8+16 slots transient) and must fail cleanly.
+	if _, err := tbl.appendZeroCopyChunkRef([]byte("k")); !errors.Is(err, errRadixPartitionTooLarge) {
+		t.Fatalf("9th appendZeroCopyChunkRef: got %v, want errRadixPartitionTooLarge", err)
+	}
+	if len(tbl.chunkRefs) != 8 {
+		t.Fatalf("len(chunkRefs) after denied growth = %d, want 8", len(tbl.chunkRefs))
 	}
 }
 

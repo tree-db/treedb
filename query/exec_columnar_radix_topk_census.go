@@ -1424,14 +1424,36 @@ func forEachCensusChunk(
 		return nil
 	}
 
-	readerBufBytes := int64(store.spillReaderBufBytes)
-	if readerBufBytes < 16 {
-		readerBufBytes = 16
+	preferred := store.spillReaderBufBytes
+	if preferred < 16 {
+		preferred = 16
 	}
-	if !mem.tryReserve(readerBufBytes) {
+	candidates := [...]int{preferred, 4096, 1024, 0}
+	readerBufBytes := 0
+	reservedReader := false
+	lastTried := -1
+	for _, cand := range candidates {
+		if cand > preferred || cand == lastTried {
+			continue
+		}
+		lastTried = cand
+		if cand == 0 {
+			readerBufBytes = 0
+			reservedReader = true
+			break
+		}
+		if mem.tryReserve(int64(cand)) {
+			readerBufBytes = cand
+			reservedReader = true
+			break
+		}
+	}
+	if !reservedReader {
 		return errCensusMemExceeded
 	}
-	defer mem.release(readerBufBytes)
+	if readerBufBytes > 0 {
+		defer mem.release(int64(readerBufBytes))
+	}
 
 	f, err := os.Open(p.spillPath)
 	if err != nil {
@@ -1439,10 +1461,13 @@ func forEachCensusChunk(
 	}
 	defer func() { _ = f.Close() }()
 
-	br := bufio.NewReaderSize(f, store.spillReaderBufBytes)
+	var r io.Reader = f
+	if readerBufBytes > 0 {
+		r = bufio.NewReaderSize(f, readerBufBytes)
+	}
 	var hdr [4]byte
 	for {
-		_, err := io.ReadFull(br, hdr[:])
+		_, err := io.ReadFull(r, hdr[:])
 		if errors.Is(err, io.EOF) {
 			return nil
 		}
@@ -1457,7 +1482,7 @@ func forEachCensusChunk(
 		if err != nil {
 			return err
 		}
-		if _, err := io.ReadFull(br, buf); err != nil {
+		if _, err := io.ReadFull(r, buf); err != nil {
 			return fmt.Errorf("query: read spill chunk body: %w", err)
 		}
 		if err := fn(buf); err != nil {
@@ -3434,12 +3459,15 @@ func (cp *CompiledPlan) execDictPreAggTopKCensus(
 			// back when it cannot fit (so a 1-worker query whose partBudget equals
 			// all remaining memory does not abandon census on an in-memory sentinel).
 			// ForEachChunk reserves spillIOBytes at the actual read boundary.
-			spillIOBytes := store.PartitionSpillReadMemBytes(x.partIdx)
+			spillIOBytes := store.PartitionSpillMinReadMemBytes(x.partIdx)
 			if collector.maxMem > 0 {
 				rc := store.PartitionRowCount(x.partIdx)
 				tb := store.PartitionTotalBytes(x.partIdx)
 				canZC := (plan.hasStrKey || plan.dictPreAggStr) && !store.parts[x.partIdx].spilled && uint64(tb) <= math.MaxUint32
 				worstAgg := plan.worstCasePhase2TableBytes(rc, tb, canZC)
+				if canZC {
+					worstAgg += radixChunkRefsWorstCaseBytes(len(store.parts[x.partIdx].chunks))
+				}
 				if !plan.hasStrKey && plan.dictPreAggStr && !canZC {
 					worstAgg += max(tb*2, 4096)
 				}

@@ -5824,9 +5824,13 @@ func releaseRadixPartTable(t *radixPartTable) {
 		int64(cap(t.entStr))*radixEntryStrBytes +
 		int64(cap(t.entI64Str))*radixEntryI64StrBytes +
 		int64(cap(t.entI64I64Str))*radixEntryPairStrBytes +
-		int64(cap(t.wordsScratch))*8
+		int64(cap(t.wordsScratch))*8 +
+		int64(cap(t.chunkRefs))*radixChunkRefBytes
 	if totalCap > radixMaxPooledPartTableBytes {
 		return
+	}
+	if cap(t.chunkRefs) > 256 {
+		t.chunkRefs = nil
 	}
 	t.plan = nil
 	t.count = 0
@@ -5959,6 +5963,45 @@ func (t *radixPartTable) resetForNextPartitionInternal(seed uint64, estRows, est
 	t.preSizeSlicesMode(len(t.slotMeta), estRows, estTotalBytes, budgetBytes, exactPreSize)
 }
 
+const radixChunkRefBytes = int64(unsafe.Sizeof([]byte{}))
+
+func radixChunkRefsWorstCaseBytes(numChunks int) int64 {
+	if numChunks <= 0 {
+		return 0
+	}
+	c := 8
+	for c < numChunks {
+		c <<= 1
+	}
+	if c > 8 {
+		return int64(c+c/2) * radixChunkRefBytes
+	}
+	return int64(c) * radixChunkRefBytes
+}
+
+func (t *radixPartTable) appendZeroCopyChunkRef(chunk []byte) (int, error) {
+	if len(t.chunkRefs) == cap(t.chunkRefs) && (t.budgetBytes > 0 || (t.sharedBudget != nil && t.sharedBudget.maxMem > 0)) {
+		newCap := cap(t.chunkRefs) * 2
+		if newCap < 8 {
+			newCap = 8
+		}
+		if len(t.chunkRefs) == 0 && cap(t.chunkRefs) > 0 {
+			t.chunkRefs = nil
+			t.shrinkSharedBudget(t.memBytes())
+		}
+		if err := t.checkBudget(int64(newCap) * radixChunkRefBytes); err != nil {
+			return 0, err
+		}
+		next := make([][]byte, len(t.chunkRefs), newCap)
+		copy(next, t.chunkRefs)
+		t.chunkRefs = next
+		t.shrinkSharedBudget(t.memBytes())
+	}
+	idx := len(t.chunkRefs)
+	t.chunkRefs = append(t.chunkRefs, chunk)
+	return idx, nil
+}
+
 func (t *radixPartTable) memBytes() int64 {
 	n := int64(cap(t.slotMeta))*2 +
 		int64(cap(t.slots))*4 +
@@ -5966,7 +6009,8 @@ func (t *radixPartTable) memBytes() int64 {
 		int64(cap(t.counts))*8 +
 		int64(cap(t.aggs))*radixAggStateBytes +
 		int64(cap(t.strArena)) +
-		int64(cap(t.wordsScratch))*8
+		int64(cap(t.wordsScratch))*8 +
+		int64(cap(t.chunkRefs))*radixChunkRefBytes
 	switch t.plan.shape {
 	case radixShapeInt64:
 		n += int64(cap(t.entI64)) * radixEntryI64Bytes
@@ -8655,19 +8699,21 @@ func (t *radixPartTable) consumeChunkInt64Pair(ctx context.Context, chunk []byte
 
 func (t *radixPartTable) consumeChunkString(ctx context.Context, chunk []byte) error {
 	p := t.plan
-	useZC := t.zeroCopyChunks
-	var chunkHi uint64
-	if useZC {
-		chunkIdx := len(t.chunkRefs)
-		t.chunkRefs = append(t.chunkRefs, chunk)
-		chunkHi = uint64(chunkIdx) << 32
-	}
-	chunkRefs := t.chunkRefs
-	pos := 0
 	n := len(chunk)
 	if n == 0 {
 		return nil
 	}
+	useZC := t.zeroCopyChunks
+	var chunkHi uint64
+	if useZC {
+		chunkIdx, err := t.appendZeroCopyChunkRef(chunk)
+		if err != nil {
+			return err
+		}
+		chunkHi = uint64(chunkIdx) << 32
+	}
+	chunkRefs := t.chunkRefs
+	pos := 0
 	chunkBase := unsafe.Pointer(unsafe.SliceData(chunk))
 	rowIter := 0
 
@@ -9201,11 +9247,17 @@ func (t *radixPartTable) consumeChunkString(ctx context.Context, chunk []byte) e
 
 func (t *radixPartTable) consumeChunkI64Str(ctx context.Context, chunk []byte) error {
 	p := t.plan
+	n := len(chunk)
+	if n == 0 {
+		return nil
+	}
 	useZC := t.zeroCopyChunks
 	var chunkHi uint64
 	if useZC {
-		chunkIdx := len(t.chunkRefs)
-		t.chunkRefs = append(t.chunkRefs, chunk)
+		chunkIdx, err := t.appendZeroCopyChunkRef(chunk)
+		if err != nil {
+			return err
+		}
 		chunkHi = uint64(chunkIdx) << 32
 	}
 	chunkRefs := t.chunkRefs
@@ -9215,10 +9267,6 @@ func (t *radixPartTable) consumeChunkI64Str(ctx context.Context, chunk []byte) e
 	preFixed := p.preAggFixedBytes
 	fixed := p.fixedBytes
 	pos := 0
-	n := len(chunk)
-	if n == 0 {
-		return nil
-	}
 	chunkBase := unsafe.Pointer(unsafe.SliceData(chunk))
 	rowIter := 0
 
@@ -9593,11 +9641,17 @@ func (t *radixPartTable) consumeChunkI64Str(ctx context.Context, chunk []byte) e
 
 func (t *radixPartTable) consumeChunkI64I64Str(ctx context.Context, chunk []byte) error {
 	p := t.plan
+	n := len(chunk)
+	if n == 0 {
+		return nil
+	}
 	useZC := t.zeroCopyChunks
 	var chunkHi uint64
 	if useZC {
-		chunkIdx := len(t.chunkRefs)
-		t.chunkRefs = append(t.chunkRefs, chunk)
+		chunkIdx, err := t.appendZeroCopyChunkRef(chunk)
+		if err != nil {
+			return err
+		}
 		chunkHi = uint64(chunkIdx) << 32
 	}
 	chunkRefs := t.chunkRefs
@@ -9607,10 +9661,6 @@ func (t *radixPartTable) consumeChunkI64I64Str(ctx context.Context, chunk []byte
 	preFixed := p.preAggFixedBytes
 	fixed := p.fixedBytes
 	pos := 0
-	n := len(chunk)
-	if n == 0 {
-		return nil
-	}
 	chunkBase := unsafe.Pointer(unsafe.SliceData(chunk))
 	rowIter := 0
 
@@ -10629,12 +10679,16 @@ func (p *radixGroupByPlan) worstCasePhase2TableBytes(rows, totalBytes int64, zer
 	} else if len(p.aggs) > 0 {
 		n += alignGoAllocBytes(entCap * int64(len(p.aggs)) * radixAggStateBytes)
 	}
-	if p.hasStrKey && !zeroCopyChunks {
-		strCap := totalBytes * 2
-		if strCap < 4096 {
-			strCap = 4096
+	if p.hasStrKey {
+		if zeroCopyChunks {
+			n += radixChunkRefsWorstCaseBytes(1)
+		} else {
+			strCap := totalBytes * 2
+			if strCap < 4096 {
+				strCap = 4096
+			}
+			n += strCap
 		}
-		n += strCap
 	}
 	return n
 }
@@ -10680,10 +10734,12 @@ func reusableTableFitsBudget(t *radixPartTable, plan *radixGroupByPlan, rows, to
 	}
 	if plan.hasStrKey {
 		if zeroCopyChunks {
-			n += int64(cap(t.strArena))
+			n += int64(cap(t.strArena)) + max(int64(cap(t.chunkRefs))*radixChunkRefBytes, radixChunkRefsWorstCaseBytes(1))
 		} else {
-			n += max(int64(cap(t.strArena)), max(int64(4096), totalBytes*2))
+			n += max(int64(cap(t.strArena)), max(int64(4096), totalBytes*2)) + int64(cap(t.chunkRefs))*radixChunkRefBytes
 		}
+	} else {
+		n += int64(cap(t.chunkRefs)) * radixChunkRefBytes
 	}
 	return n <= budget
 }
@@ -22197,7 +22253,11 @@ func (cp *CompiledPlan) execRadixGroupByPass(
 				maxPartRows = rc
 			}
 			canZC := plan.hasStrKey && !store.parts[p].spilled && uint64(tb) <= math.MaxUint32
-			if tblEst := plan.worstCasePhase2TableBytes(rc, tb, canZC); tblEst > maxPartTblEst {
+			tblEst := plan.worstCasePhase2TableBytes(rc, tb, canZC)
+			if canZC {
+				tblEst += radixChunkRefsWorstCaseBytes(len(store.parts[p].chunks))
+			}
+			if tblEst > maxPartTblEst {
 				maxPartTblEst = tblEst
 			}
 		}
@@ -22752,6 +22812,13 @@ func (cp *CompiledPlan) execRadixGroupByPass(
 		spillReadNeed := int64(0)
 		if st.parts[partIdx].spilled && st.readBudget != nil && st.readBudget.maxMem > 0 {
 			spillReadNeed = st.PartitionSpillReadMemBytes(partIdx)
+			minReadNeed := st.PartitionSpillMinReadMemBytes(partIdx)
+			if collector.maxMem > 0 {
+				remAvail := collector.maxMem - collector.liveStoreBytes() - collector.activeHTMem.Load() - collector.topKMemAtomic.Load()
+				if spillReadNeed+4096 > remAvail {
+					spillReadNeed = minReadNeed
+				}
+			}
 		}
 		tblBudget := effBudget
 		if spillReadNeed > 0 {

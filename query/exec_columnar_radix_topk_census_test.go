@@ -2795,3 +2795,106 @@ func TestRadixTopK_EntryOwnedBytesBoundDictAndSpillSkipLoser(t *testing.T) {
 		t.Fatalf("decode row2 = (%v, %v), want [winner, 999]", row2, err)
 	}
 }
+
+func TestRadixNonTopK_ReservesRowAndSlabBeforeMaterializing(t *testing.T) {
+	// Verify both radixOutAll and radixOutUnorderedLimit size and reserve
+	// owned payload + slab memory BEFORE cloning string keys or allocating
+	// valSlab, and succeed cleanly when concurrent headroom is released.
+	payload := strings.Repeat("P", 16<<10) // 16 KiB string group key
+	plan := &radixGroupByPlan{
+		shape:         radixShapeString,
+		origKeyRole:   []uint8{radixKeyRoleStr},
+		aggs:          []radixAggSpec{{op: AggCountStar}},
+		countStarOnly: true,
+	}
+	makeTable := func(rows int) *radixPartTable {
+		tbl := &radixPartTable{
+			plan:     plan,
+			count:    rows,
+			counts:   make([]int64, rows),
+			entStr:   make([]radixEntryStr, rows),
+			strArena: make([]byte, 0, rows*len(payload)),
+		}
+		for i := 0; i < rows; i++ {
+			off := uint64(len(tbl.strArena))
+			tbl.strArena = append(tbl.strArena, payload...)
+			tbl.entStr[i] = radixEntryStr{off: off, length: uint32(len(payload))}
+			tbl.counts[i] = int64(i + 1)
+		}
+		return tbl
+	}
+
+	cp := &CompiledPlan{opts: QueryOptions{NullSemantics: NullSemanticsSQL}}
+
+	for _, mode := range []struct {
+		name string
+		out  radixOutputMode
+		keep int
+	}{
+		{name: "radixOutAll", out: radixOutAll, keep: 0},
+		{name: "radixOutUnorderedLimit", out: radixOutUnorderedLimit, keep: 2},
+	} {
+		t.Run(mode.name, func(t *testing.T) {
+			tbl := makeTable(2)
+			rowBound := tbl.entryOwnedBytesBound(0)
+
+			// 1. Over-budget row fails before materialization with zero leaked
+			// activeHTMem, collectedMem, or memHolders.
+			cTight := &radixPhase2Collector{
+				cp:     cp,
+				mode:   mode.out,
+				keep:   mode.keep,
+				maxMem: rowBound / 2,
+			}
+			var scratch ExecutorScratch
+			err := cTight.harvestTable(context.Background(), tbl, 0, &scratch)
+			if !errors.Is(err, ErrMemoryLimitExceeded) {
+				t.Fatalf("tight maxMem harvest err = %v, want ErrMemoryLimitExceeded", err)
+			}
+			if cTight.activeHTMem.Load() != 0 || cTight.collectedMemAtomic.Load() != 0 || cTight.memHolders.Load() != 0 {
+				t.Fatalf("leaked budget on OOM: active=%d collected=%d holders=%d",
+					cTight.activeHTMem.Load(), cTight.collectedMemAtomic.Load(), cTight.memHolders.Load())
+			}
+
+			// 2. When another holder temporarily occupies headroom, harvest
+			// blocks in reserveLocal BEFORE cloning/allocating and completes
+			// cleanly once the peer releases, never exceeding maxMem.
+			maxMem := 2*(rowBound+64) + 1024
+			cWait := &radixPhase2Collector{
+				cp:     cp,
+				mode:   mode.out,
+				keep:   mode.keep,
+				maxMem: maxMem,
+			}
+			peerHold := maxMem - 512
+			if !cWait.tryReserveActiveMemHeld(peerHold) {
+				t.Fatalf("failed to reserve peerHold=%d", peerHold)
+			}
+			doneCh := make(chan error, 1)
+			go func() {
+				var s ExecutorScratch
+				doneCh <- cWait.harvestTable(context.Background(), tbl, 0, &s)
+			}()
+			time.Sleep(15 * time.Millisecond)
+			select {
+			case err := <-doneCh:
+				t.Fatalf("harvest returned early while peer held headroom: err=%v", err)
+			default:
+			}
+			cWait.releaseActiveMemHolder(peerHold)
+			if err := <-doneCh; err != nil {
+				t.Fatalf("harvest after peer release: %v", err)
+			}
+			if cWait.activeHTMem.Load() != 0 || cWait.memHolders.Load() != 0 {
+				t.Fatalf("residual active=%d holders=%d after commit",
+					cWait.activeHTMem.Load(), cWait.memHolders.Load())
+			}
+			if got := cWait.collectedMemAtomic.Load(); got <= 0 || got > maxMem {
+				t.Fatalf("collectedMem=%d out of (0, %d]", got, maxMem)
+			}
+			if gotPeak := cWait.peakMem.Load(); gotPeak > maxMem {
+				t.Fatalf("peakMem=%d exceeded maxMem=%d", gotPeak, maxMem)
+			}
+		})
+	}
+}

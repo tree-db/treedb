@@ -12750,6 +12750,16 @@ func (c *radixPhase2Collector) harvestTableWithRelease(
 			}
 			return false
 		}
+		refundLocal := func(delta int64) {
+			if c.maxMem <= 0 || delta <= 0 || localReserved <= 0 {
+				return
+			}
+			rel := min(delta, localReserved)
+			localReserved -= rel
+			c.releaseActiveMem(rel)
+			c.broadcastMemReleased()
+		}
+		needsDynamicRowSizing := tbl.plan.hasDerivedKeys || tbl.plan.hasDateTruncKey || tbl.exactSumStr
 		keep64 := int64(c.keep)
 		for i := 0; i < scanEnd; i++ {
 			if i&1023 == 0 {
@@ -12778,16 +12788,44 @@ func (c *radixPhase2Collector) harvestTableWithRelease(
 					continue
 				}
 			}
+			var estRowBytes int64
+			if c.maxMem > 0 {
+				if needsDynamicRowSizing {
+					if err := tbl.fillTuple(i, tupScratch, false, &scratch.RowArena); err != nil {
+						scratch.RowArena.Reset()
+						return err
+					}
+					estRowBytes = tupleOwnedBytes(tupScratch) + rowSliceHdrBytes
+					scratch.RowArena.Reset()
+				} else {
+					estRowBytes = tbl.entryOwnedBytesBound(i) + rowSliceHdrBytes
+				}
+				if !reserveLocal(estRowBytes) {
+					if ctx != nil && ctx.Err() != nil {
+						return ctx.Err()
+					}
+					return ErrMemoryLimitExceeded
+				}
+			}
 			row, err := tbl.materializeEntryOwned(i, &scratch.RowArena)
 			if err != nil {
+				if estRowBytes > 0 {
+					refundLocal(estRowBytes)
+				}
 				return err
 			}
 			rowBytes := tupleOwnedBytes(row) + rowSliceHdrBytes
-			if !reserveLocal(rowBytes) {
-				if ctx != nil && ctx.Err() != nil {
-					return ctx.Err()
+			if c.maxMem > 0 {
+				if estRowBytes > rowBytes {
+					refundLocal(estRowBytes - rowBytes)
+				} else if rowBytes > estRowBytes {
+					if !reserveLocal(rowBytes - estRowBytes) {
+						if ctx != nil && ctx.Err() != nil {
+							return ctx.Err()
+						}
+						return ErrMemoryLimitExceeded
+					}
 				}
-				return ErrMemoryLimitExceeded
 			}
 			localMem += rowBytes
 			local = append(local, row)
@@ -14330,6 +14368,17 @@ func (c *radixPhase2Collector) harvestTableWithRelease(
 			}
 			return false
 		}
+		refundLocal := func(delta int64) {
+			if c.maxMem <= 0 || delta <= 0 || localReserved <= 0 {
+				return
+			}
+			rel := min(delta, localReserved)
+			localReserved -= rel
+			c.releaseActiveMem(rel)
+			c.broadcastMemReleased()
+		}
+		needsDynamicRowSizing := tbl.plan.hasDerivedKeys || tbl.plan.hasDateTruncKey || tbl.exactSumStr
+		rowSlotBytes := int64(numCols) * valueElemSize
 		var valSlab []Value
 		slabPos := 0
 		emitted := 0
@@ -14361,35 +14410,103 @@ func (c *radixPhase2Collector) harvestTableWithRelease(
 					continue
 				}
 			}
-			if slabPos+numCols > len(valSlab) {
-				rem := n - emitted
-				if rem < 1 {
-					rem = 1
+			needNewSlab := slabPos+numCols > len(valSlab)
+			var (
+				slabRows    int
+				slabBytes   int64
+				estExtra    int64
+				preReserved int64
+			)
+			if needNewSlab {
+				slabRows = n - emitted
+				if slabRows < 1 {
+					slabRows = 1
 				}
-				if rem > maxSlabRows {
-					rem = maxSlabRows
+				if slabRows > maxSlabRows {
+					slabRows = maxSlabRows
 				}
-				valSlab = make([]Value, rem*numCols)
+			}
+			if c.maxMem > 0 {
+				var estRowTotal int64
+				if needsDynamicRowSizing {
+					if err := tbl.fillTuple(i, tupScratch, false, &scratch.RowArena); err != nil {
+						scratch.RowArena.Reset()
+						return err
+					}
+					estRowTotal = tupleOwnedBytes(tupScratch)
+					scratch.RowArena.Reset()
+				} else {
+					estRowTotal = tbl.entryOwnedBytesBound(i)
+				}
+				estExtra = (estRowTotal - rowSlotBytes) + rowSliceHdrBytes
+				if estExtra < rowSliceHdrBytes {
+					estExtra = rowSliceHdrBytes
+				}
+				if needNewSlab {
+					// When headroom is tight, shrink slabRows down to fit the
+					// remaining budget (at least 1 row) so unused tail slots
+					// cannot cause a spurious OOM.
+					if slabRows > 1 && rowSlotBytes > 0 {
+						used := c.liveStoreBytes() + c.pinnedDictMem + c.activeHTMem.Load() + c.collectedMemAtomic.Load()
+						avail := c.maxMem - used
+						if int64(slabRows)*rowSlotBytes+estExtra > avail {
+							fit := int((avail - estExtra) / rowSlotBytes)
+							if fit < 1 {
+								fit = 1
+							}
+							if fit < slabRows {
+								slabRows = fit
+							}
+						}
+					}
+					slabBytes = int64(slabRows) * rowSlotBytes
+				}
+				preReserved = slabBytes + estExtra
+				if !reserveLocal(preReserved) {
+					if ctx != nil && ctx.Err() != nil {
+						return ctx.Err()
+					}
+					return ErrMemoryLimitExceeded
+				}
+			}
+			if needNewSlab {
+				valSlab = make([]Value, slabRows*numCols)
 				slabPos = 0
+				localMem += slabBytes
 			}
 			emitted++
 			row := valSlab[slabPos : slabPos+numCols : slabPos+numCols]
 			slabPos += numCols
 			if err := tbl.fillTuple(i, row, true, &scratch.RowArena); err != nil {
 				scratch.RowArena.Reset()
+				if preReserved > 0 {
+					refundLocal(preReserved)
+				}
 				return err
 			}
-			if tbl.plan.hasDerivedKeys {
+			if tbl.plan.hasDerivedKeys || tbl.plan.hasDateTruncKey {
 				scratch.RowArena.Reset()
 			}
-			rowBytes := tupleOwnedBytes(row) + rowSliceHdrBytes
-			if !reserveLocal(rowBytes) {
-				if ctx != nil && ctx.Err() != nil {
-					return ctx.Err()
+			actualRowBytes := tupleOwnedBytes(row)
+			if c.maxMem > 0 {
+				actualExtra := (actualRowBytes - rowSlotBytes) + rowSliceHdrBytes
+				if actualExtra < rowSliceHdrBytes {
+					actualExtra = rowSliceHdrBytes
 				}
-				return ErrMemoryLimitExceeded
+				if estExtra > actualExtra {
+					refundLocal(estExtra - actualExtra)
+				} else if actualExtra > estExtra {
+					if !reserveLocal(actualExtra - estExtra) {
+						if ctx != nil && ctx.Err() != nil {
+							return ctx.Err()
+						}
+						return ErrMemoryLimitExceeded
+					}
+				}
+				localMem += actualExtra
+			} else {
+				localMem += actualRowBytes + rowSliceHdrBytes
 			}
-			localMem += rowBytes
 			local = append(local, row)
 		}
 		if len(local) > 0 {

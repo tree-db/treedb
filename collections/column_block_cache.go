@@ -2499,6 +2499,7 @@ type columnBlockCache struct {
 	hasTrimmed            atomic.Bool
 	memLimitFn            func() int64                 // optional test hook; nil -> debug.SetMemoryLimit(-1)
 	memUsageFn            func() (int64, uint64, bool) // optional test hook; nil -> runtime/metrics
+	memTrimFloorCap       int64                        // optional test hook; <= 0 -> columnBlockCacheMemTrimFloorMaxBytes
 	testEvictColdPassHook func(pass int)               // optional test hook called after each evictColdBytes pass
 }
 
@@ -2506,16 +2507,24 @@ const (
 	columnBlockCacheMemCheckIntervalNS   int64 = int64(50 * time.Millisecond)
 	columnBlockCacheMemHighWaterPct      int64 = 78
 	columnBlockCacheMemTargetPct         int64 = 65
-	columnBlockCacheMemTrimFloorLimitDiv int64 = 16 // emergency trim retention cap: 6.25% of GOMEMLIMIT
+	columnBlockCacheMemTrimFloorLimitDiv int64 = 16                                    // emergency trim retention cap: 6.25% of GOMEMLIMIT
+	columnBlockCacheMemTrimFloorMaxBytes int64 = defaultColumnBlockCacheMaxBytes64 / 4 // 384 MiB emergency retention ceiling
 )
 
 func (c *columnBlockCache) memTrimFloorBytes(limit int64) int64 {
 	minFloor := c.maxBytes / 4
-	// Keep emergency retention capped at GOMEMLIMIT/16 (the legacy
-	// (GOMEMLIMIT/4)/4 bound) so raising normal cache budgets up to
-	// GOMEMLIMIT/2 does not raise the memory-pressure shedding floor.
+	// Keep emergency retention capped at min(GOMEMLIMIT/16, 384 MiB) so raising
+	// normal cache budgets above the 1.5 GiB baseline or up to GOMEMLIMIT/2
+	// never raises the memory-pressure shedding floor above the pre-scaling bound.
 	if q := limit / columnBlockCacheMemTrimFloorLimitDiv; q < minFloor {
 		minFloor = q
+	}
+	floorCap := c.memTrimFloorCap
+	if floorCap <= 0 {
+		floorCap = columnBlockCacheMemTrimFloorMaxBytes
+	}
+	if minFloor > floorCap {
+		minFloor = floorCap
 	}
 	return minFloor
 }

@@ -2030,70 +2030,181 @@ func TestColumnBlockCache_EmergencyTrimFloorIndependentOfLargerBudget(t *testing
 		t.Skip("64-bit emergency trim floor scaling test")
 	}
 
-	// Verify 64 GiB host + 16 GiB GOMEMLIMIT: normal budget doubles from 4 GiB
-	// to 8 GiB, while the emergency trim floor stays capped at GOMEMLIMIT/16 = 1 GiB
-	// (rather than rising to maxBytes/4 = 2 GiB).
-	const (
-		host64GiB  int64 = 64 << 30
-		limit16GiB int64 = 16 << 30
-	)
-	budget := resolveDefaultColumnBlockCacheMaxBytesWithInputs(host64GiB, limit16GiB)
-	if budget != 8<<30 {
-		t.Fatalf("resolveDefaultColumnBlockCacheMaxBytesWithInputs(64GiB, 16GiB)=%d, want 8 GiB", budget)
-	}
-	c64 := newColumnBlockCache(budget)
-	defer c64.Close()
-	if gotFloor := c64.memTrimFloorBytes(limit16GiB); gotFloor != 1<<30 {
-		t.Fatalf("memTrimFloorBytes(16GiB)=%d (%d MiB), want 1 GiB (GOMEMLIMIT/16)", gotFloor, gotFloor>>20)
-	}
-
-	// Regression test with runtime memory usage above 78% high-water and cache
-	// occupancy strictly between the independent floor (limit/16 = 2 MiB) and
-	// the naive maxBytes/4 floor (4 MiB): emergency trimming must actively shed
-	// down toward 2 MiB without dropping below the 2 MiB floor.
-	const (
-		simLimit int64 = 32 << 20
-		maxBytes int64 = simLimit / 2  // 16 MiB (GOMEMLIMIT/2)
-		wantMin  int64 = simLimit / 16 // 2 MiB (GOMEMLIMIT/16)
-		naiveMin int64 = maxBytes / 4  // 4 MiB
-	)
-	cache := newColumnBlockCache(maxBytes)
-	defer cache.Close()
-
-	var (
-		usedBytes atomic.Int64
-		gcCycle   atomic.Uint64
-	)
-	cache.memLimitFn = func() int64 { return simLimit }
-	cache.memUsageFn = func() (int64, uint64, bool) { return usedBytes.Load(), gcCycle.Load(), true }
-
-	for i := 0; i < 28; i++ {
-		vals := make([]int64, 16384) // ~128 KiB each -> ~3.5 MiB total
-		vals[0] = (int64(1) << 40) + int64(i)
-		pk := i5BlockCachePartKey("/tmp/emerg_trim_floor", "ns", uint32(i+1), 0)
-		if !cache.putGranule(pk, "c", 0, newColumnBlockCachedInt64Granule(vals, nil, nil)) {
-			t.Fatalf("putGranule %d failed", i)
+	// Pre-change default budget and emergency trim floor for regression comparison.
+	legacyFloor := func(hostMemBytes, goMemLimitBytes int64) int64 {
+		budget := defaultColumnBlockCacheMaxBytes64
+		if hostMemBytes > 32<<30 {
+			scaled := hostMemBytes / 8
+			if scaled > 16<<30 {
+				scaled = 16 << 30
+			}
+			if scaled > budget {
+				budget = scaled
+			}
+		} else if hostMemBytes > 0 {
+			hostCap := hostMemBytes / 4
+			if hostCap < defaultColumnBlockCacheMinBytes {
+				hostCap = defaultColumnBlockCacheMinBytes
+			}
+			if budget > hostCap {
+				budget = hostCap
+			}
 		}
-	}
-	before := cache.Stats().UsedBytes
-	if before <= 3<<20 || before >= naiveMin {
-		t.Fatalf("expected occupancy strictly in (3 MiB, 4 MiB), got %d", before)
+		if goMemLimitBytes > 0 && goMemLimitBytes < math.MaxInt64 {
+			memCap := goMemLimitBytes / 4
+			if memCap < defaultColumnBlockCacheMinBytes {
+				memCap = defaultColumnBlockCacheMinBytes
+			}
+			if budget > memCap {
+				budget = memCap
+			}
+		}
+		floor := budget / 4
+		if q := goMemLimitBytes / 4; q < floor {
+			floor = q
+		}
+		return floor
 	}
 
-	usedBytes.Store(28 << 20) // 87.5% > 78% high-water
-	gcCycle.Store(1)
-	cache.maybeTrimForMemoryLimit()
+	const (
+		c8g4xlMemTotal int64 = int64(32239168) << 10 // AWS c8g.4xlarge Linux MemTotal (~30.74 GiB)
+		c8g4xlLimit    int64 = (184 * (1 << 30)) / 10
+		floorCap384MiB int64 = 384 << 20
+	)
+	floorCases := []struct {
+		name       string
+		hostMem    int64
+		goMemLimit int64
+		wantFloor  int64 // > 0 asserts exact floor in addition to <= legacyFloor
+	}{
+		{name: "unknown_host_4GiB_limit", hostMem: 0, goMemLimit: 4 << 30, wantFloor: 256 << 20},
+		{name: "2GiB_container", hostMem: 2 << 30, goMemLimit: (12 * (1 << 30)) / 10},
+		{name: "4GiB_container", hostMem: 4 << 30, goMemLimit: (24 * (1 << 30)) / 10},
+		{name: "6GiB_container", hostMem: 6 << 30, goMemLimit: (36 * (1 << 30)) / 10},
+		{name: "8GiB_host", hostMem: 8 << 30, goMemLimit: (48 * (1 << 30)) / 10},
+		{name: "16GiB_host", hostMem: 16 << 30, goMemLimit: (96 * (1 << 30)) / 10, wantFloor: floorCap384MiB},
+		{name: "c8g_4xlarge_30.74GiB_18.4GiB_limit", hostMem: c8g4xlMemTotal, goMemLimit: c8g4xlLimit, wantFloor: floorCap384MiB},
+		{name: "32GiB_host_19.2GiB_limit", hostMem: 32 << 30, goMemLimit: (192 * (1 << 30)) / 10, wantFloor: floorCap384MiB},
+		{name: "64GiB_host_16GiB_limit", hostMem: 64 << 30, goMemLimit: 16 << 30, wantFloor: floorCap384MiB},
+		{name: "384GiB_host_230GiB_limit", hostMem: 384 << 30, goMemLimit: 230 << 30, wantFloor: floorCap384MiB},
+		{name: "tiny_128MiB_limit", hostMem: 16 << 30, goMemLimit: 128 << 20, wantFloor: 8 << 20},
+	}
+	for _, tc := range floorCases {
+		t.Run(tc.name, func(t *testing.T) {
+			budget := resolveDefaultColumnBlockCacheMaxBytesWithInputs(tc.hostMem, tc.goMemLimit)
+			c := newColumnBlockCache(budget)
+			defer c.Close()
+			gotFloor := c.memTrimFloorBytes(tc.goMemLimit)
+			oldFloor := legacyFloor(tc.hostMem, tc.goMemLimit)
+			if gotFloor > oldFloor {
+				t.Fatalf("new emergency trim floor %d (%d MiB) exceeds legacy floor %d (%d MiB) for host=%d limit=%d budget=%d",
+					gotFloor, gotFloor>>20, oldFloor, oldFloor>>20, tc.hostMem, tc.goMemLimit, budget)
+			}
+			if tc.wantFloor > 0 && gotFloor != tc.wantFloor {
+				t.Fatalf("memTrimFloorBytes(%d)=%d (%d MiB), want %d (%d MiB)",
+					tc.goMemLimit, gotFloor, gotFloor>>20, tc.wantFloor, tc.wantFloor>>20)
+			}
+		})
+	}
 
-	after := cache.Stats().UsedBytes
-	if after >= before {
-		t.Fatalf("expected emergency trim to evict entries between limit/16 and maxBytes/4: before=%d after=%d", before, after)
-	}
-	if after < wantMin {
-		t.Fatalf("emergency trim violated GOMEMLIMIT/16 floor: after=%d < floor=%d", after, wantMin)
-	}
-	if after > wantMin+(256<<10) {
-		t.Fatalf("expected trim down toward %d MiB floor, got after=%d (before=%d)", wantMin>>20, after, before)
-	}
+	// Regression 1: occupancy strictly between limit/16 (2 MiB) and naive maxBytes/4
+	// (4 MiB) must actively shed down toward 2 MiB without dropping below 2 MiB.
+	t.Run("sheds_between_limit_div_16_and_quarter_budget", func(t *testing.T) {
+		const (
+			simLimit int64 = 32 << 20
+			maxBytes int64 = simLimit / 2  // 16 MiB (GOMEMLIMIT/2)
+			wantMin  int64 = simLimit / 16 // 2 MiB (GOMEMLIMIT/16)
+			naiveMin int64 = maxBytes / 4  // 4 MiB
+		)
+		cache := newColumnBlockCache(maxBytes)
+		defer cache.Close()
+
+		var (
+			usedBytes atomic.Int64
+			gcCycle   atomic.Uint64
+		)
+		cache.memLimitFn = func() int64 { return simLimit }
+		cache.memUsageFn = func() (int64, uint64, bool) { return usedBytes.Load(), gcCycle.Load(), true }
+
+		for i := 0; i < 28; i++ {
+			vals := make([]int64, 16384) // ~128 KiB each -> ~3.5 MiB total
+			vals[0] = (int64(1) << 40) + int64(i)
+			pk := i5BlockCachePartKey("/tmp/emerg_trim_floor", "ns", uint32(i+1), 0)
+			if !cache.putGranule(pk, "c", 0, newColumnBlockCachedInt64Granule(vals, nil, nil)) {
+				t.Fatalf("putGranule %d failed", i)
+			}
+		}
+		before := cache.Stats().UsedBytes
+		if before <= 3<<20 || before >= naiveMin {
+			t.Fatalf("expected occupancy strictly in (3 MiB, 4 MiB), got %d", before)
+		}
+
+		usedBytes.Store(28 << 20) // 87.5% > 78% high-water
+		gcCycle.Store(1)
+		cache.maybeTrimForMemoryLimit()
+
+		after := cache.Stats().UsedBytes
+		if after >= before {
+			t.Fatalf("expected emergency trim to evict entries between limit/16 and maxBytes/4: before=%d after=%d", before, after)
+		}
+		if after < wantMin {
+			t.Fatalf("emergency trim violated GOMEMLIMIT/16 floor: after=%d < floor=%d", after, wantMin)
+		}
+		if after > wantMin+(256<<10) {
+			t.Fatalf("expected trim down toward %d MiB floor, got after=%d (before=%d)", wantMin>>20, after, before)
+		}
+	})
+
+	// Regression 2: scaled simulation of a 30.74 GiB host with 18.4 GiB GOMEMLIMIT
+	// where maxBytes/4 (6 MiB) > limit/16 (3 MiB) > floorCap (2 MiB, representing
+	// the 384 MiB cap): occupancy strictly between floorCap and limit/16 (~2.75 MiB)
+	// must actively shed down toward floorCap rather than stopping at limit/16.
+	t.Run("sheds_between_floor_cap_and_limit_div_16", func(t *testing.T) {
+		const (
+			simLimit int64 = 48 << 20
+			maxBytes int64 = simLimit / 2  // 24 MiB (GOMEMLIMIT/2)
+			limitDiv int64 = simLimit / 16 // 3 MiB (GOMEMLIMIT/16)
+			floorCap int64 = 2 << 20       // scaled 384 MiB cap (< limit/16)
+		)
+		cache := newColumnBlockCache(maxBytes)
+		defer cache.Close()
+		cache.memTrimFloorCap = floorCap
+
+		var (
+			usedBytes atomic.Int64
+			gcCycle   atomic.Uint64
+		)
+		cache.memLimitFn = func() int64 { return simLimit }
+		cache.memUsageFn = func() (int64, uint64, bool) { return usedBytes.Load(), gcCycle.Load(), true }
+
+		for i := 0; i < 22; i++ {
+			vals := make([]int64, 16384) // ~128 KiB each -> ~2.75 MiB total
+			vals[0] = (int64(1) << 40) + int64(i)
+			pk := i5BlockCachePartKey("/tmp/emerg_trim_floor_cap", "ns", uint32(i+1), 0)
+			if !cache.putGranule(pk, "c", 0, newColumnBlockCachedInt64Granule(vals, nil, nil)) {
+				t.Fatalf("putGranule %d failed", i)
+			}
+		}
+		before := cache.Stats().UsedBytes
+		if before <= floorCap+(512<<10) || before >= limitDiv {
+			t.Fatalf("expected occupancy strictly in (2.5 MiB, 3 MiB), got %d", before)
+		}
+
+		usedBytes.Store(42 << 20) // 87.5% > 78% high-water
+		gcCycle.Store(1)
+		cache.maybeTrimForMemoryLimit()
+
+		after := cache.Stats().UsedBytes
+		if after >= before {
+			t.Fatalf("expected emergency trim to evict entries between floorCap and limit/16: before=%d after=%d", before, after)
+		}
+		if after < floorCap {
+			t.Fatalf("emergency trim violated floorCap: after=%d < floor=%d", after, floorCap)
+		}
+		if after > floorCap+(256<<10) {
+			t.Fatalf("expected trim down toward %d MiB floorCap, got after=%d (before=%d)", floorCap>>20, after, before)
+		}
+	})
 }
 
 func TestColumnBlockCache_CgroupContainerMemoryLimitScaling(t *testing.T) {

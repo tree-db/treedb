@@ -1977,7 +1977,7 @@ func execUpdateReturning(
 	}
 	if hasVolatileDefaultOps(ops) {
 		var ids [][]byte
-		if pointID, ok, err := extractPointIDPredicateForSchema(stmt.Where, params, schema, stmt.Table, dmlTargetAlias(stmt.Table, stmt.Alias)); err != nil {
+		if pointID, ok, err := extractPointIDPredicateForMeta(stmt.Where, params, meta, stmt.Table, dmlTargetAlias(stmt.Table, stmt.Alias)); err != nil {
 			return nil, stats, err
 		} else if ok {
 			ids = [][]byte{pointID}
@@ -2046,7 +2046,7 @@ func execUpdateReturning(
 		return rows, stats, nil
 	}
 
-	if pointID, ok, err := extractPointIDPredicateForSchema(stmt.Where, params, schema, stmt.Table, dmlTargetAlias(stmt.Table, stmt.Alias)); err != nil {
+	if pointID, ok, err := extractPointIDPredicateForMeta(stmt.Where, params, meta, stmt.Table, dmlTargetAlias(stmt.Table, stmt.Alias)); err != nil {
 		return nil, stats, err
 	} else if ok {
 		if err := validateDomainIncOpsOnRows(ctx, mgr, col, stmt.Table, [][]byte{pointID}, ops); err != nil {
@@ -2231,7 +2231,7 @@ func execDeleteReturning(
 		return nil, err
 	}
 
-	if pointID, ok, err := extractPointIDPredicateForSchema(stmt.Where, params, meta.Options.RowSchema, stmt.Table, dmlTargetAlias(stmt.Table, stmt.Alias)); err != nil {
+	if pointID, ok, err := extractPointIDPredicateForMeta(stmt.Where, params, meta, stmt.Table, dmlTargetAlias(stmt.Table, stmt.Alias)); err != nil {
 		return nil, err
 	} else if ok {
 		pre, err := loadReturningMemTableByIDs(ctx, col, mgr, stmt.Table, [][]byte{pointID}, qOpts, budget)

@@ -369,7 +369,7 @@ func execUpdateCore(
 	}
 
 	// Fast path: WHERE _id = ? or WHERE <pk_col> = ? (point update, no scan).
-	if pointID, ok, err := extractPointIDPredicateForSchema(stmt.Where, params, schema, stmt.Table, dmlTargetAlias(stmt.Table, stmt.Alias)); err != nil {
+	if pointID, ok, err := extractPointIDPredicateForMeta(stmt.Where, params, meta, stmt.Table, dmlTargetAlias(stmt.Table, stmt.Alias)); err != nil {
 		return 0, stats, err
 	} else if ok {
 		if err := validateDomainIncOpsOnRows(ctx, mgr, col, stmt.Table, [][]byte{pointID}, ops); err != nil {
@@ -537,7 +537,7 @@ func execDeleteCore(
 	}
 
 	// Fast path: WHERE _id = ? or WHERE <pk_col> = ?
-	if pointID, ok, err := extractPointIDPredicateForSchema(stmt.Where, params, col.Meta().Options.RowSchema, stmt.Table, dmlTargetAlias(stmt.Table, stmt.Alias)); err != nil {
+	if pointID, ok, err := extractPointIDPredicateForMeta(stmt.Where, params, col.Meta(), stmt.Table, dmlTargetAlias(stmt.Table, stmt.Alias)); err != nil {
 		return 0, err
 	} else if ok {
 		deleted, err := col.DeleteDocument(pointID)
@@ -2275,11 +2275,46 @@ func extractPointIDPredicateForSchema(
 	tableName string,
 	tableAlias string,
 ) ([]byte, bool, error) {
+	pkCol, hasPK := rowSchemaPrimaryKeyColumn(schema)
+	hasUUIDID := false
+	if schema != nil {
+		if idCol, ok := rowSchemaColumnByName(schema, "_id"); ok && isUUIDDeclaredType(idCol.DeclaredType) {
+			hasUUIDID = true
+		}
+	}
+	return extractPointIDPredicateForPK(where, params, pkCol, hasPK, hasUUIDID, tableName, tableAlias)
+}
+
+func extractPointIDPredicateForMeta(
+	where Expr,
+	params []ParamValue,
+	meta collections.CollectionMeta,
+	tableName string,
+	tableAlias string,
+) ([]byte, bool, error) {
+	pkCol, hasPK := orderedPrimaryKeyColumn(meta)
+	hasUUIDID := false
+	if schema := meta.Options.RowSchema; schema != nil {
+		if idCol, ok := rowSchemaColumnByName(schema, "_id"); ok && isUUIDDeclaredType(idCol.DeclaredType) {
+			hasUUIDID = true
+		}
+	}
+	return extractPointIDPredicateForPK(where, params, pkCol, hasPK, hasUUIDID, tableName, tableAlias)
+}
+
+func extractPointIDPredicateForPK(
+	where Expr,
+	params []ParamValue,
+	pkCol collections.RowColumnDef,
+	hasPK bool,
+	hasUUIDID bool,
+	tableName string,
+	tableAlias string,
+) ([]byte, bool, error) {
 	bin, ok := where.(*BinaryExpr)
 	if !ok || bin.Op != query.OpEq {
 		return nil, false, nil
 	}
-	pkCol, hasPK := rowSchemaPrimaryKeyColumn(schema)
 	var (
 		valExpr Expr
 		isPK    bool
@@ -2329,17 +2364,15 @@ func extractPointIDPredicateForSchema(
 		// Only string values match string-typed _id metadata in query evaluation.
 		return nil, false, nil
 	}
-	if schema != nil {
-		if idCol, ok := rowSchemaColumnByName(schema, "_id"); ok && isUUIDDeclaredType(idCol.DeclaredType) {
-			norm, ok := query.NormalizeUUID(v.AsString())
-			if !ok {
-				return nil, false, &SQLStateError{
-					Code:    sqlStateInvalidTextRepr,
-					Message: fmt.Sprintf("invalid input syntax for type uuid: %q", v.AsString()),
-				}
+	if hasUUIDID {
+		norm, ok := query.NormalizeUUID(v.AsString())
+		if !ok {
+			return nil, false, &SQLStateError{
+				Code:    sqlStateInvalidTextRepr,
+				Message: fmt.Sprintf("invalid input syntax for type uuid: %q", v.AsString()),
 			}
-			return []byte(norm), true, nil
 		}
+		return []byte(norm), true, nil
 	}
 	return append([]byte(nil), v.Bytes...), true, nil
 }
@@ -2415,6 +2448,44 @@ func extractPointIDSetPredicateForSchemaWithScratch(
 	tableAlias string,
 	scratch *pointIDSetScratch,
 ) (ids [][]byte, ok bool, err error) {
+	pkCol, hasPK := rowSchemaPrimaryKeyColumn(schema)
+	hasUUIDID := false
+	if schema != nil {
+		if idCol, ok := rowSchemaColumnByName(schema, "_id"); ok && isUUIDDeclaredType(idCol.DeclaredType) {
+			hasUUIDID = true
+		}
+	}
+	return extractPointIDSetPredicateForPKWithScratch(where, params, pkCol, hasPK, hasUUIDID, tableName, tableAlias, scratch)
+}
+
+func extractPointIDSetPredicateForMetaWithScratch(
+	where Expr,
+	params []ParamValue,
+	meta collections.CollectionMeta,
+	tableName string,
+	tableAlias string,
+	scratch *pointIDSetScratch,
+) (ids [][]byte, ok bool, err error) {
+	pkCol, hasPK := orderedPrimaryKeyColumn(meta)
+	hasUUIDID := false
+	if schema := meta.Options.RowSchema; schema != nil {
+		if idCol, ok := rowSchemaColumnByName(schema, "_id"); ok && isUUIDDeclaredType(idCol.DeclaredType) {
+			hasUUIDID = true
+		}
+	}
+	return extractPointIDSetPredicateForPKWithScratch(where, params, pkCol, hasPK, hasUUIDID, tableName, tableAlias, scratch)
+}
+
+func extractPointIDSetPredicateForPKWithScratch(
+	where Expr,
+	params []ParamValue,
+	pkCol collections.RowColumnDef,
+	hasPK bool,
+	uuidIDCol bool,
+	tableName string,
+	tableAlias string,
+	scratch *pointIDSetScratch,
+) (ids [][]byte, ok bool, err error) {
 	in, ok := where.(*InExpr)
 	if !ok || in.Negated || len(in.List) == 0 {
 		return nil, false, nil
@@ -2423,7 +2494,6 @@ func extractPointIDSetPredicateForSchemaWithScratch(
 	if !ok {
 		return nil, false, nil
 	}
-	pkCol, hasPK := rowSchemaPrimaryKeyColumn(schema)
 	var isPK bool
 	if identMatchesColumn(idExpr, "_id", tableName, tableAlias) {
 		isPK = false
@@ -2431,12 +2501,6 @@ func extractPointIDSetPredicateForSchemaWithScratch(
 		isPK = true
 	} else {
 		return nil, false, nil
-	}
-	var uuidIDCol bool
-	if !isPK && schema != nil {
-		if idCol, ok := rowSchemaColumnByName(schema, "_id"); ok && isUUIDDeclaredType(idCol.DeclaredType) {
-			uuidIDCol = true
-		}
 	}
 	if scratch != nil && len(in.List) <= pointIDSetScratchMaxIDs {
 		if cap(scratch.ids) < len(in.List) {

@@ -5308,7 +5308,7 @@ func execUpdateInTx(
 
 		// Fast path: WHERE _id = ? or WHERE <pk_col> = ?
 		if (!hasConstraints || deltaRebaseBaseEligible) && !touchesPK {
-			if pointID, ok, err := extractPointIDPredicateForSchemaInto(stmt.Where, params, meta.Options.RowSchema, stmt.Table, dmlTargetAlias(stmt.Table, stmt.Alias), &updScratch.pkBuf); err != nil {
+			if pointID, ok, err := extractPointIDPredicateForMetaInto(stmt.Where, params, meta, stmt.Table, dmlTargetAlias(stmt.Table, stmt.Alias), &updScratch.pkBuf); err != nil {
 				return 0, err
 			} else if ok {
 				if len(pointID) == 0 {
@@ -6092,7 +6092,7 @@ func execDeleteInTx(
 		if !hasConstraints {
 			pointPKBuf := txPointPKBufPool.Get().(*[16]byte)
 			defer txPointPKBufPool.Put(pointPKBuf)
-			if pointID, ok, err := extractPointIDPredicateForSchemaInto(stmt.Where, params, meta.Options.RowSchema, stmt.Table, dmlTargetAlias(stmt.Table, stmt.Alias), pointPKBuf); err != nil {
+			if pointID, ok, err := extractPointIDPredicateForMetaInto(stmt.Where, params, meta, stmt.Table, dmlTargetAlias(stmt.Table, stmt.Alias), pointPKBuf); err != nil {
 				return 0, err
 			} else if ok {
 				if len(pointID) == 0 {
@@ -6251,7 +6251,7 @@ func resolveAndLockDMLIDsInTx(
 		ids [][]byte
 		err error
 	)
-	if pointID, ok, pErr := extractPointIDPredicateForSchema(where, params, meta.Options.RowSchema, table, dmlTargetAlias(table, alias)); pErr != nil {
+	if pointID, ok, pErr := extractPointIDPredicateForMeta(where, params, meta, table, dmlTargetAlias(table, alias)); pErr != nil {
 		return nil, pErr
 	} else if ok {
 		if len(pointID) == 0 {
@@ -7613,6 +7613,33 @@ func canElideExactPKFilter(
 	hasPointID bool,
 	hasPointIDs bool,
 ) bool {
+	pkCol, hasPK := rowSchemaPrimaryKeyColumn(schema)
+	return canElideExactPKFilterForPK(sel, plan, col, mgr, pkCol, hasPK, hasPointID, hasPointIDs)
+}
+
+func canElideExactPKFilterForMeta(
+	sel *SelectStmt,
+	plan query.QueryPlan,
+	col *collections.Collection,
+	mgr *collections.CollectionManager,
+	meta collections.CollectionMeta,
+	hasPointID bool,
+	hasPointIDs bool,
+) bool {
+	pkCol, hasPK := orderedPrimaryKeyColumn(meta)
+	return canElideExactPKFilterForPK(sel, plan, col, mgr, pkCol, hasPK, hasPointID, hasPointIDs)
+}
+
+func canElideExactPKFilterForPK(
+	sel *SelectStmt,
+	plan query.QueryPlan,
+	col *collections.Collection,
+	mgr *collections.CollectionManager,
+	pkCol collections.RowColumnDef,
+	hasPK bool,
+	hasPointID bool,
+	hasPointIDs bool,
+) bool {
 	if !hasPointID && !hasPointIDs {
 		return false
 	}
@@ -7628,7 +7655,6 @@ func canElideExactPKFilter(
 	if sel.Where == nil || plan.Filter == nil {
 		return false
 	}
-	pkCol, hasPK := rowSchemaPrimaryKeyColumn(schema)
 	matchesExactField := func(field *query.Expr) bool {
 		if field == nil || field.Kind != query.ExprFieldRef {
 			return false
@@ -9507,7 +9533,7 @@ func executeSelectInTxCoreWithMeta(
 		hasPointIDs bool
 	)
 	if sel.Join == nil && sel.Unnest == nil && plan.Lookup == nil && plan.Unnest == nil {
-		pointID, hasPointID, err = extractPointIDPredicateForSchemaInto(sel.Where, params, txMeta.Options.RowSchema, sel.From.Name, sel.From.Alias, &pointPKBuf)
+		pointID, hasPointID, err = extractPointIDPredicateForMetaInto(sel.Where, params, txMeta, sel.From.Name, sel.From.Alias, &pointPKBuf)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -9515,7 +9541,7 @@ func executeSelectInTxCoreWithMeta(
 			if in, ok := sel.Where.(*InExpr); ok && !in.Negated && len(in.List) > 0 {
 				pkSetScratch := acquirePointIDSetScratch()
 				defer releasePointIDSetScratch(pkSetScratch)
-				pointIDs, hasPointIDs, err = extractPointIDSetPredicateForSchemaWithScratch(sel.Where, params, txMeta.Options.RowSchema, sel.From.Name, sel.From.Alias, pkSetScratch)
+				pointIDs, hasPointIDs, err = extractPointIDSetPredicateForMetaWithScratch(sel.Where, params, txMeta, sel.From.Name, sel.From.Alias, pkSetScratch)
 				if err != nil {
 					return nil, nil, err
 				}
@@ -9525,7 +9551,7 @@ func executeSelectInTxCoreWithMeta(
 
 	var compiledFilter *query.CompiledExpr
 	if plan.Filter != nil {
-		if canElideExactPKFilter(sel, plan, col, mgr, txMeta.Options.RowSchema, hasPointID, hasPointIDs) {
+		if canElideExactPKFilterForMeta(sel, plan, col, mgr, txMeta, hasPointID, hasPointIDs) {
 			txPKFilterElidedHits.Add(1)
 		} else {
 			compiledFilter, err = query.CompileExpr(plan.Filter, resolveDocSlot, qParams)

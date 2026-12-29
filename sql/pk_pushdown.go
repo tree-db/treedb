@@ -73,6 +73,25 @@ func rowSchemaPrimaryKeyColumn(schema *collections.RowSchema) (collections.RowCo
 	return collections.RowColumnDef{}, false
 }
 
+func docConstraintsPrimaryKeyColumn(dc *collections.DocumentConstraints) (collections.RowColumnDef, bool) {
+	if dc == nil || !dc.OrderedPrimaryKeyIDs {
+		return collections.RowColumnDef{}, false
+	}
+	for _, col := range dc.Columns {
+		if col.PrimaryKey && col.Name != "" && col.Name != "_id" {
+			return col.ToRowColumnDef(), true
+		}
+	}
+	return collections.RowColumnDef{}, false
+}
+
+func orderedPrimaryKeyColumn(meta collections.CollectionMeta) (collections.RowColumnDef, bool) {
+	if meta.Options.RowSchema != nil {
+		return rowSchemaPrimaryKeyColumn(meta.Options.RowSchema)
+	}
+	return docConstraintsPrimaryKeyColumn(meta.Options.DocumentConstraints)
+}
+
 // encodePKQueryValueForSeek converts a literal/bound query.Value into the exact
 // canonical _id byte representation for pkCol when the value has an exact
 // order-preserving representation in pkCol's domain. When it returns ok=false
@@ -279,11 +298,48 @@ func extractPointIDPredicateForSchemaInto(
 	tableAlias string,
 	pkBuf *[16]byte,
 ) ([]byte, bool, error) {
+	pkCol, hasPK := rowSchemaPrimaryKeyColumn(schema)
+	hasUUIDID := false
+	if schema != nil {
+		if idCol, ok := rowSchemaColumnByName(schema, "_id"); ok && isUUIDDeclaredType(idCol.DeclaredType) {
+			hasUUIDID = true
+		}
+	}
+	return extractPointIDPredicateForPKInto(where, params, pkCol, hasPK, hasUUIDID, tableName, tableAlias, pkBuf)
+}
+
+func extractPointIDPredicateForMetaInto(
+	where Expr,
+	params []ParamValue,
+	meta collections.CollectionMeta,
+	tableName string,
+	tableAlias string,
+	pkBuf *[16]byte,
+) ([]byte, bool, error) {
+	pkCol, hasPK := orderedPrimaryKeyColumn(meta)
+	hasUUIDID := false
+	if schema := meta.Options.RowSchema; schema != nil {
+		if idCol, ok := rowSchemaColumnByName(schema, "_id"); ok && isUUIDDeclaredType(idCol.DeclaredType) {
+			hasUUIDID = true
+		}
+	}
+	return extractPointIDPredicateForPKInto(where, params, pkCol, hasPK, hasUUIDID, tableName, tableAlias, pkBuf)
+}
+
+func extractPointIDPredicateForPKInto(
+	where Expr,
+	params []ParamValue,
+	pkCol collections.RowColumnDef,
+	hasPK bool,
+	hasUUIDID bool,
+	tableName string,
+	tableAlias string,
+	pkBuf *[16]byte,
+) ([]byte, bool, error) {
 	bin, ok := where.(*BinaryExpr)
 	if !ok || bin.Op != query.OpEq {
 		return nil, false, nil
 	}
-	pkCol, hasPK := rowSchemaPrimaryKeyColumn(schema)
 	var (
 		valExpr Expr
 		isPK    bool
@@ -332,17 +388,15 @@ func extractPointIDPredicateForSchemaInto(
 	if v.Kind != query.KindString {
 		return nil, false, nil
 	}
-	if schema != nil {
-		if idCol, ok := rowSchemaColumnByName(schema, "_id"); ok && isUUIDDeclaredType(idCol.DeclaredType) {
-			norm, ok := query.NormalizeUUID(v.AsString())
-			if !ok {
-				return nil, false, &SQLStateError{
-					Code:    sqlStateInvalidTextRepr,
-					Message: fmt.Sprintf("invalid input syntax for type uuid: %q", v.AsString()),
-				}
+	if hasUUIDID {
+		norm, ok := query.NormalizeUUID(v.AsString())
+		if !ok {
+			return nil, false, &SQLStateError{
+				Code:    sqlStateInvalidTextRepr,
+				Message: fmt.Sprintf("invalid input syntax for type uuid: %q", v.AsString()),
 			}
-			return []byte(norm), true, nil
 		}
+		return []byte(norm), true, nil
 	}
 	return v.Bytes, true, nil
 }
@@ -469,7 +523,7 @@ func rewritePlanPrimaryKeyPredicates(plan *query.QueryPlan, meta collections.Col
 	if plan.Unnest != nil || plan.TextSearch != nil || plan.VectorSearch != nil || plan.HybridSearch != nil {
 		return
 	}
-	pkCol, ok := rowSchemaPrimaryKeyColumn(meta.Options.RowSchema)
+	pkCol, ok := orderedPrimaryKeyColumn(meta)
 	if !ok {
 		return
 	}

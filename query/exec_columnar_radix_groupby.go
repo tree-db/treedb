@@ -10901,6 +10901,30 @@ func (s *radixL2SubSplitter) refund(delta int64) {
 	}
 }
 
+func (s *radixL2SubSplitter) releaseSubBuf(sp int) {
+	if s == nil || sp < 0 || sp >= len(s.bufs) {
+		return
+	}
+	bufCap := int64(cap(s.bufs[sp]))
+	s.bufs[sp] = nil
+	if bufCap <= 0 {
+		return
+	}
+	if bufCap > s.chargedBytes {
+		bufCap = s.chargedBytes
+	}
+	s.chargedBytes -= bufCap
+	if s.budget != nil && s.budget.maxMem > 0 {
+		if s.heldHolder && s.chargedBytes == 0 {
+			s.heldHolder = false
+			s.budget.releaseActiveMemHolder(bufCap)
+		} else {
+			s.budget.releaseActiveMem(bufCap)
+			s.budget.broadcastMemReleased()
+		}
+	}
+}
+
 func (s *radixL2SubSplitter) releaseBudget() {
 	if s == nil {
 		return
@@ -13266,13 +13290,7 @@ func (c *radixPhase2Collector) tryPinTopKItemLocked(item *radixTopKItem) (*radix
 // keyPin charges and atomically transferring up to wantCredit of the freed
 // topKMem directly into activeHTMem so the caller can decode the replacement
 // row without exceeding maxMem or racing with concurrent workers.
-func (c *radixPhase2Collector) reclaimTopKRootForReplayLocked(orderKeys []Value, partSeq int64, entryIdx int, wantCredit int64) (canWin bool, credited int64) {
-	if c.keep <= 0 || len(c.topKHeap) < c.keep {
-		return true, 0
-	}
-	if c.compareTopK(orderKeys, partSeq, entryIdx, c.topKHeap[0].orderKeys, c.topKHeap[0].partSeq, c.topKHeap[0].entryIdx) >= 0 {
-		return false, 0
-	}
+func (c *radixPhase2Collector) popTopKRootForReplayLocked(wantCredit int64) (credited int64) {
 	evicted := c.topKHeap[0]
 	evictedRetained := int64(0)
 	if evicted.keyPin != nil && evicted.keyPin.refs > 0 {
@@ -13330,7 +13348,17 @@ func (c *radixPhase2Collector) reclaimTopKRootForReplayLocked(orderKeys []Value,
 		c.memWaitMu.Unlock()
 		credited = credit
 	}
-	return true, credited
+	return credited
+}
+
+func (c *radixPhase2Collector) reclaimTopKRootForReplayLocked(orderKeys []Value, partSeq int64, entryIdx int, wantCredit int64) (canWin bool, credited int64) {
+	if c.keep <= 0 || len(c.topKHeap) < c.keep {
+		return true, 0
+	}
+	if c.compareTopK(orderKeys, partSeq, entryIdx, c.topKHeap[0].orderKeys, c.topKHeap[0].partSeq, c.topKHeap[0].entryIdx) >= 0 {
+		return false, 0
+	}
+	return true, c.popTopKRootForReplayLocked(wantCredit)
 }
 
 func (c *radixPhase2Collector) unpinTopKKey(pin *radixTopKKeyPin) {
@@ -14815,7 +14843,9 @@ func (c *radixPhase2Collector) replaySpilledTopKWinners(
 			}
 			continue
 		}
+		cand := pass1Heap[selPos]
 		selPos++
+		reclaimedRoot := false
 		hasCutoff, cutKeys, cutPart, cutEntry, cutPin := snapshotCutoff(false)
 		orderKeys, keyHeld, itemHolders, lost, _, keyErr := decodeKeysIncremental(
 			hdr, hasCutoff, cutKeys, cutPart, cutEntry,
@@ -14823,6 +14853,89 @@ func (c *radixPhase2Collector) replaySpilledTopKWinners(
 			false,
 		)
 		c.unpinTopKKey(cutPin)
+		if errors.Is(keyErr, ErrMemoryLimitExceeded) && c.keep > 0 {
+			// Revalidate disk-backed candidate against live c.topKHeap[0] and
+			// reclaim the displaced outgoing winner before decoding wide
+			// replacement keys when either winner fits alone but not together.
+			var (
+				reclaimPreRes        int64
+				reclaimPreResHolders int32
+				skipCand             bool
+				didReclaim           bool
+			)
+			releaseReclaimPreRes := func() {
+				if reclaimPreResHolders > 0 {
+					c.releaseActiveMemHolders(reclaimPreRes, reclaimPreResHolders)
+					reclaimPreRes = 0
+					reclaimPreResHolders = 0
+				}
+			}
+			for {
+				c.mu.Lock()
+				if len(c.topKHeap) < c.keep {
+					c.mu.Unlock()
+					break
+				}
+				gr := &c.topKHeap[0]
+				cmp, cmpErr := compareOnDiskToKeys(cand, gr.orderKeys, gr.partSeq, gr.entryIdx, pass1CapHolders+reclaimPreResHolders, pass1CapMem+reclaimPreRes, true, reclaimPreRes)
+				if errors.Is(cmpErr, errOnDiskCmpNeedWait) {
+					want := onDiskCmpWaitNeed
+					c.mu.Unlock()
+					releaseReclaimPreRes()
+					if !acquireReplayMem(want, pass1CapHolders, pass1CapMem) {
+						if cErr := ctx.Err(); cErr != nil {
+							return cErr
+						}
+						break
+					}
+					reclaimPreRes = want
+					reclaimPreResHolders = 1
+					continue
+				}
+				if cmpErr != nil {
+					c.mu.Unlock()
+					releaseReclaimPreRes()
+					return cmpErr
+				}
+				if cmp >= 0 {
+					c.mu.Unlock()
+					releaseReclaimPreRes()
+					skipCand = true
+					break
+				}
+				c.popTopKRootForReplayLocked(0)
+				c.mu.Unlock()
+				releaseReclaimPreRes()
+				didReclaim = true
+				reclaimedRoot = true
+				break
+			}
+			releaseReclaimPreRes()
+			if skipCand {
+				if _, seekErr := rf.Seek(cand.keysOffset+hdr.keyEncodedBytes+hdr.rowEncodedBytes, io.SeekStart); seekErr != nil {
+					return seekErr
+				}
+				if br != nil {
+					br.Reset(rf)
+				}
+				continue
+			}
+			if didReclaim {
+				if _, seekErr := rf.Seek(cand.keysOffset, io.SeekStart); seekErr != nil {
+					return seekErr
+				}
+				if br != nil {
+					br.Reset(rf)
+				}
+				hasCutoff, cutKeys, cutPart, cutEntry, cutPin = snapshotCutoff(false)
+				orderKeys, keyHeld, itemHolders, lost, _, keyErr = decodeKeysIncremental(
+					hdr, hasCutoff, cutKeys, cutPart, cutEntry,
+					pass1CapHolders, pass1CapMem,
+					false,
+				)
+				c.unpinTopKKey(cutPin)
+			}
+		}
 		if keyErr != nil {
 			return keyErr
 		}
@@ -14850,7 +14963,6 @@ func (c *radixPhase2Collector) replaySpilledTopKWinners(
 			rowMem = 0
 		}
 		extraHeld := int64(0)
-		reclaimedRoot := false
 		for {
 			needExtra := rowMem + growBytes - extraHeld
 			if needExtra <= 0 {
@@ -15111,6 +15223,10 @@ func (c *radixPhase2Collector) harvestTableWithRelease(
 					if ctx != nil && ctx.Err() != nil {
 						return ctx.Err()
 					}
+					if c.foundGroups.Load() >= keep64 {
+						c.earlyStop.Store(true)
+						break
+					}
 					return ErrMemoryLimitExceeded
 				}
 			}
@@ -15129,6 +15245,13 @@ func (c *radixPhase2Collector) harvestTableWithRelease(
 					if !reserveLocal(rowBytes - estRowBytes) {
 						if ctx != nil && ctx.Err() != nil {
 							return ctx.Err()
+						}
+						if estRowBytes > 0 {
+							refundLocal(estRowBytes)
+						}
+						if c.foundGroups.Load() >= keep64 {
+							c.earlyStop.Store(true)
+							break
 						}
 						return ErrMemoryLimitExceeded
 					}
@@ -24109,8 +24232,13 @@ func (cp *CompiledPlan) execRadixGroupByPass(
 									releaseRadixPartTable(subTbl)
 									subTbl = nil
 									releaseSubTblCharge()
+									splitter.releaseSubBuf(sp)
 								}
-								return splitterHolders, splitter.chargedBytes + curHeldBytes()
+								remSplitterHolders := int32(0)
+								if splitter.heldHolder {
+									remSplitterHolders = 1
+								}
+								return remSplitterHolders, splitter.chargedBytes + curHeldBytes()
 							}
 						}
 						harvestErr := collector.harvestTableWithRelease(wCtx, subTbl, partSeq+int64(sp), scratch, onSubTblDone, l2SelfHolders, splitter.chargedBytes+subTblReserved+curHeldBytes())

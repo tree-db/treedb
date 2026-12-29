@@ -4311,5 +4311,57 @@ func TestRadixTopKReplay_TwoPassSkipsWideEarlyLoserAndLargeTrailingSortKey(t *te
 		if leaked := cReclaim.activeHTMem.Load(); leaked != 0 {
 			t.Fatalf("pass2 reclaim leaked activeHTMem=%d", leaked)
 		}
+
+		// 10g. Codex P2 regression: Pass-2 displaced winner reclaim before decoding
+		//      wide replacement ORDER BY keys (either wide-key winner fits alone,
+		//      not both simultaneously).
+		outgoingWideKey := radixTopKItem{
+			orderKeys: []Value{StringValue("z" + strings.Repeat("o", 4096))},
+			row:       []Value{StringValue("out_wide_key")},
+			partSeq:   0,
+			entryIdx:  0,
+		}
+		outgoingWideKey.memBytes = tupleOwnedBytes(outgoingWideKey.orderKeys) + tupleOwnedBytes(outgoingWideKey.row)
+		incomingWideKey := radixTopKItem{
+			orderKeys: []Value{StringValue("a" + strings.Repeat("i", 4096))},
+			row:       []Value{StringValue("in_wide_key")},
+			partSeq:   1,
+			entryIdx:  0,
+		}
+		incomingWideKey.memBytes = tupleOwnedBytes(incomingWideKey.orderKeys) + tupleOwnedBytes(incomingWideKey.row)
+		spillReclaimKey := filepath.Join(t.TempDir(), "pass2_reclaim_key.spill")
+		fk, err := os.Create(spillReclaimKey)
+		if err != nil {
+			t.Fatalf("create pass2_reclaim_key.spill: %v", err)
+		}
+		if err := encodeRadixTopKItem(fk, incomingWideKey); err != nil {
+			_ = fk.Close()
+			t.Fatalf("encode incomingWideKey: %v", err)
+		}
+		if err := fk.Close(); err != nil {
+			t.Fatalf("close pass2_reclaim_key.spill: %v", err)
+		}
+		// Budget fits outgoingWideKey + pass1 slot metadata (~1 KiB), NOT both 4 KiB keys together.
+		cReclaimKey := &radixPhase2Collector{
+			cp:       wideSlotCP,
+			mode:     radixOutTopK,
+			keep:     1,
+			topKHeap: []radixTopKItem{outgoingWideKey},
+			topKMem:  outgoingWideKey.memBytes,
+			maxMem:   outgoingWideKey.memBytes + 1024,
+		}
+		cReclaimKey.topKMemAtomic.Store(outgoingWideKey.memBytes)
+		if err := cReclaimKey.replaySpilledTopKWinners(context.Background(), spillReclaimKey, 0, 0); err != nil {
+			t.Fatalf("replaySpilledTopKWinners reclaim displaced winner before wide replacement key: %v", err)
+		}
+		if len(cReclaimKey.topKHeap) != 1 || cReclaimKey.topKHeap[0].row[0].AsString() != "in_wide_key" {
+			t.Fatalf("pass2 wide-key reclaim wrong winner: got %+v", cReclaimKey.topKHeap)
+		}
+		if peak := cReclaimKey.peakMem.Load(); peak > cReclaimKey.maxMem {
+			t.Fatalf("pass2 wide-key reclaim peakMem=%d exceeded maxMem=%d", peak, cReclaimKey.maxMem)
+		}
+		if leaked := cReclaimKey.activeHTMem.Load(); leaked != 0 {
+			t.Fatalf("pass2 wide-key reclaim leaked activeHTMem=%d", leaked)
+		}
 	})
 }

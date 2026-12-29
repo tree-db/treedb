@@ -1098,7 +1098,8 @@ func TestDocConstraintsReviewBatch(t *testing.T) {
 			db := tdbsql.OpenDB(mgr)
 			defer func() { _ = db.Close() }()
 
-			// #2: Point UPDATE WHERE _id = '8000000000000001' enforces domain check on tx increment.
+			// #2: Point UPDATE WHERE _id = '8000000000000001' enforces domain check on tx increment,
+			// plus autocommit RETURNING and non-RETURNING (point + scan) domain increments.
 			if _, err := db.ExecContext(ctx, `CREATE DOMAIN pos_b AS BIGINT CHECK (VALUE > 0)`); err != nil {
 				t.Fatalf("CREATE DOMAIN pos_b: %v", err)
 			}
@@ -1117,6 +1118,27 @@ func TestDocConstraintsReviewBatch(t *testing.T) {
 				t.Fatalf("expected domain check error on point UPDATE WHERE _id = '8000000000000001'")
 			}
 			_ = txPt.Rollback()
+			for _, q := range []string{
+				`UPDATE dom_pt SET v = v - 2 WHERE _id = '8000000000000001'`,
+				`UPDATE dom_pt SET v = v - 2 WHERE id = 1`,
+			} {
+				if _, uErr := db.ExecContext(ctx, q); uErr == nil {
+					t.Fatalf("expected domain check error on autocommit %s", q)
+				}
+			}
+			for _, q := range []string{
+				`UPDATE dom_pt SET v = v - 2 WHERE _id = '8000000000000001' RETURNING v`,
+				`UPDATE dom_pt SET v = v - 2 WHERE id = 1 RETURNING v`,
+			} {
+				var retV int64
+				if rErr := db.QueryRowContext(ctx, q).Scan(&retV); rErr == nil {
+					t.Fatalf("expected domain check error on autocommit %s, got v=%d", q, retV)
+				}
+			}
+			var gotDomV int64
+			if err := db.QueryRowContext(ctx, `SELECT v FROM dom_pt WHERE id = 1`).Scan(&gotDomV); err != nil || gotDomV != 1 {
+				t.Fatalf("dom_pt.v after rejected increments = %d err=%v, want 1", gotDomV, err)
+			}
 
 			// #3: INSERT 9223372036854775808 into BIGINT -> SQLSTATE 22003.
 			_, err = db.ExecContext(ctx, `INSERT INTO dom_pt (id, v) VALUES (2, 9223372036854775808)`)
@@ -1214,6 +1236,23 @@ func TestDocConstraintsReviewBatch(t *testing.T) {
 			}
 			if _, gotRawJ := readBinJSON(1); gotRawJ != `"hello"` {
 				t.Fatalf("after ON CONFLICT hello rawJ=%s, want \"hello\"", gotRawJ)
+			}
+			if _, err := db.ExecContext(ctx, `INSERT INTO bin_json (id, b, j) VALUES (1, '\x0a0b', '{"a":1,"arr":[{"k":"v"}]}') ON CONFLICT (id) DO UPDATE SET j = EXCLUDED.j`); err != nil {
+				t.Fatalf("ON CONFLICT DO UPDATE json nested object: %v", err)
+			}
+			if _, gotRawJ := readBinJSON(1); gotRawJ != `{"a":1,"arr":[{"k":"v"}]}` {
+				var gotObj map[string]any
+				if uErr := json.Unmarshal([]byte(gotRawJ), &gotObj); uErr != nil {
+					t.Fatalf("after ON CONFLICT nested object rawJ=%s (unmarshal err=%v), want object {\"a\":1,\"arr\":[{\"k\":\"v\"}]}", gotRawJ, uErr)
+				}
+				arr, ok := gotObj["arr"].([]any)
+				if !ok || len(arr) != 1 {
+					t.Fatalf("after ON CONFLICT nested object rawJ=%s, unexpected arr", gotRawJ)
+				}
+				elem, ok := arr[0].(map[string]any)
+				if !ok || elem["k"] != "v" {
+					t.Fatalf("after ON CONFLICT nested object rawJ=%s, unexpected arr[0]", gotRawJ)
+				}
 			}
 			if tc.format != collections.DocumentFormatBSON {
 				if _, err := db.ExecContext(ctx, `INSERT INTO bin_json (id, b, j) VALUES (1, '\x0a0b', '1.00000000000000001') ON CONFLICT (id) DO UPDATE SET j = EXCLUDED.j`); err != nil {

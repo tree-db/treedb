@@ -11,7 +11,6 @@ import (
 	"math"
 	"strings"
 
-	"go.mongodb.org/mongo-driver/v2/bson"
 	"treedb.dev/collections"
 	"treedb.dev/query"
 )
@@ -73,8 +72,8 @@ func extractRawJSONFieldBytes(
 	var rawJSON []byte
 	switch format {
 	case collections.DocumentFormatBSON:
-		var m map[string]any
-		if err := bson.Unmarshal(doc, &m); err != nil {
+		m, err := unmarshalBSONToMap(doc)
+		if err != nil {
 			return nil, false, err
 		}
 		v, ok := m[fieldName]

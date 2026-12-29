@@ -2042,6 +2042,9 @@ func execUpdateReturning(
 	if pointID, ok, err := extractPointIDPredicateForSchema(stmt.Where, params, schema, stmt.Table, dmlTargetAlias(stmt.Table, stmt.Alias)); err != nil {
 		return nil, stats, err
 	} else if ok {
+		if err := validateDomainIncOpsOnRows(ctx, mgr, col, stmt.Table, [][]byte{pointID}, ops); err != nil {
+			return nil, stats, err
+		}
 		preRows, err := preflightUpdateReturningBudget(ctx, col, mgr, stmt.Table, stmt.Alias, [][]byte{pointID}, ops, stmt.Returning, params, qOpts)
 		if err != nil {
 			return nil, stats, err
@@ -2070,6 +2073,11 @@ func execUpdateReturning(
 	ids, err := resolveMatchingIDs(ctx, col, mgr, stmt.Table, stmt.Alias, stmt.Where, params, qOpts)
 	if err != nil {
 		return nil, stats, err
+	}
+	if len(ids) > 0 {
+		if err := validateDomainIncOpsOnRows(ctx, mgr, col, stmt.Table, ids, ops); err != nil {
+			return nil, stats, err
+		}
 	}
 	preRows, err := preflightUpdateReturningBudget(ctx, col, mgr, stmt.Table, stmt.Alias, ids, ops, stmt.Returning, params, qOpts)
 	if err != nil {

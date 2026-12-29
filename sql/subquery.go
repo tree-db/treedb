@@ -8273,6 +8273,19 @@ func (ec *extendedExecCtx) evalValuesListWithOptions(stmt *SelectStmt, outer *ou
 			putPooledMemTableRows(rowsHandle)
 		}
 	}()
+	const (
+		valuesColDecodedJSON     uint8 = 1
+		valuesColSerializedJSONB uint8 = 2
+		valuesColOther           uint8 = 4
+	)
+	var colMaskBuf [8]uint8
+	var colMask []uint8
+	if numCols <= len(colMaskBuf) {
+		colMask = colMaskBuf[:numCols]
+	} else {
+		colMask = make([]uint8, numCols)
+	}
+	var decodedStringRows [][]int
 	var emptyTbl *memTable
 	for rIdx, row := range stmt.Values {
 		if len(row) != numCols {
@@ -8288,6 +8301,9 @@ func (ec *extendedExecCtx) evalValuesListWithOptions(stmt *SelectStmt, outer *ou
 		for i, e := range row {
 			if val, ok := evalSimpleValuesScalar(e, ec.params); ok {
 				out[i] = val
+				if !val.IsNullOrMissing() {
+					colMask[i] |= valuesColOther
+				}
 				continue
 			}
 			if emptyTbl == nil {
@@ -8302,12 +8318,50 @@ func (ec *extendedExecCtx) evalValuesListWithOptions(stmt *SelectStmt, outer *ou
 			if exprHasIdent(re) {
 				return nil, fmt.Errorf("%w: VALUES expressions cannot reference columns", ErrUnsupportedSQL)
 			}
+			if exprHasMixedJSON(re, nil) {
+				evalSub := func(sub Expr) (query.Value, error) {
+					subCE, sErr := compileMemExpr(sub, emptyTbl, ec.params)
+					if sErr != nil {
+						return query.Value{}, sErr
+					}
+					return subCE.eval(nil)
+				}
+				v, isDec, err := evalExprWithJSONProvenance(re, nil, evalSub)
+				if err != nil {
+					return nil, err
+				}
+				if v.Kind == query.KindString && isDec {
+					if quoted, mErr := json.Marshal(v.AsString()); mErr == nil {
+						v = query.StringValue(string(quoted))
+					}
+				}
+				out[i] = v
+				if !v.IsNullOrMissing() {
+					colMask[i] |= valuesColSerializedJSONB
+				}
+				continue
+			}
 			ce, err := compileMemExpr(re, emptyTbl, ec.params)
 			if err != nil {
 				return nil, err
 			}
 			if out[i], err = ce.eval(nil); err != nil {
 				return nil, err
+			}
+			if !out[i].IsNullOrMissing() {
+				if exprIsJSON(re, nil) {
+					colMask[i] |= valuesColDecodedJSON
+					if out[i].Kind == query.KindString {
+						if decodedStringRows == nil {
+							decodedStringRows = make([][]int, numCols)
+						}
+						decodedStringRows[i] = append(decodedStringRows[i], rIdx)
+					}
+				} else if classifySQLJSONBExpr(re, nil) == sqlJSONBYes {
+					colMask[i] |= valuesColSerializedJSONB
+				} else {
+					colMask[i] |= valuesColOther
+				}
 			}
 		}
 		if ec.budget != nil {
@@ -8335,9 +8389,49 @@ func (ec *extendedExecCtx) evalValuesListWithOptions(stmt *SelectStmt, outer *ou
 		}
 		tbl.rows = append(tbl.rows, out)
 	}
+	rowsDetached := false
+	for i, mask := range colMask {
+		switch {
+		case mask == valuesColDecodedJSON:
+			markAsPGArrayCol(&tbl.decodedJSONCols, i)
+			markAsPGArrayCol(&tbl.asJSONBCols, i)
+		case mask == valuesColSerializedJSONB:
+			markAsPGArrayCol(&tbl.asJSONBCols, i)
+		case mask == (valuesColDecodedJSON | valuesColSerializedJSONB):
+			if i < len(decodedStringRows) && len(decodedStringRows[i]) > 0 {
+				var nextRows [][]query.Value
+				for _, ri := range decodedStringRows[i] {
+					if ri < 0 || ri >= len(tbl.rows) || i >= len(tbl.rows[ri]) || tbl.rows[ri][i].Kind != query.KindString {
+						continue
+					}
+					quoted, mErr := json.Marshal(tbl.rows[ri][i].AsString())
+					if mErr != nil {
+						continue
+					}
+					if nextRows == nil {
+						nextRows = make([][]query.Value, len(tbl.rows))
+						copy(nextRows, tbl.rows)
+						rowsDetached = true
+					}
+					rowCopy := slices.Clone(tbl.rows[ri])
+					rowCopy[i] = query.StringValue(string(quoted))
+					nextRows[ri] = rowCopy
+				}
+				if nextRows != nil {
+					tbl.rows = nextRows
+				}
+			}
+			markAsPGArrayCol(&tbl.asJSONBCols, i)
+		}
+	}
 	tbl.pooledSlab = slabHandle
 	slabHandle = nil
-	tbl.pooledRows = rowsHandle
-	rowsHandle = nil
+	if rowsDetached && rowsHandle != nil {
+		putPooledMemTableRows(rowsHandle)
+		rowsHandle = nil
+	} else {
+		tbl.pooledRows = rowsHandle
+		rowsHandle = nil
+	}
 	return tbl, nil
 }

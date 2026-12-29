@@ -2793,6 +2793,37 @@ func TestDocConstraintsReviewRound2(t *testing.T) {
 			if got := readColPayload("def_json_lit", 1); got != `{"a":1}` {
 				t.Fatalf("def_json_lit(1).payload = %s, want {\"a\":1}", got)
 			}
+
+			// #54 (Codex P2 PRRT_kwDOWSOVKs7J4aXo): Preserve decoded/mixed JSON provenance from VALUES relations.
+			for _, ins := range []string{
+				`INSERT INTO json_sel_dst (id, payload) SELECT * FROM (VALUES (200, JSON_EXTRACT('{"x":"123"}', '$.x'))) AS s(id, payload)`,
+				`INSERT INTO json_sel_dst (id, payload) SELECT * FROM (VALUES (201, JSON_EXTRACT('{"x":"hello"}', '$.x'))) AS s(id, payload)`,
+				`INSERT INTO json_sel_dst (id, payload) SELECT * FROM (VALUES (202, JSON_EXTRACT('{"x":"123"}', '$.x')), (203, NULL), (204, CAST('{"a":1}' AS JSONB))) AS s(id, payload)`,
+				`INSERT INTO json_sel_dst (id, payload) SELECT * FROM (VALUES (205, COALESCE(JSON_EXTRACT('{"x":"123"}', '$.x'), CAST('{}' AS JSONB)))) AS s(id, payload)`,
+				`INSERT INTO json_sel_dst (id, payload) SELECT * FROM (VALUES (206, '{"a":1}')) AS s(id, payload)`,
+			} {
+				if _, err := db.ExecContext(ctx, ins); err != nil {
+					t.Fatalf("VALUES relation %s: %v", ins, err)
+				}
+			}
+			for _, check := range []struct {
+				id   int64
+				want string
+			}{
+				{200, `"123"`},
+				{201, `"hello"`},
+				{202, `"123"`},
+				{204, `{"a":1}`},
+				{205, `"123"`},
+				{206, `{"a":1}`},
+			} {
+				if got, ok := readDstPayload(check.id); !ok || got != check.want {
+					t.Fatalf("json_sel_dst(%d).payload from VALUES rel = (%q, ok=%v), want %s", check.id, got, ok, check.want)
+				}
+			}
+			if got, ok := readDstPayload(203); ok {
+				t.Fatalf("json_sel_dst(203).payload from VALUES rel = %q, want NULL", got)
+			}
 		})
 	}
 }

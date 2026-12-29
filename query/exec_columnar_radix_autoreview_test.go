@@ -3,6 +3,7 @@ package query
 import (
 	"context"
 	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"sync/atomic"
@@ -1280,15 +1281,20 @@ func TestRadixChunkedDictPreAgg_BatchLevelDedupAndParity(t *testing.T) {
 		mgr := collections.NewCollectionManager(d)
 		defer func() { _ = mgr.Close() }()
 
-		colOpts, err := collections.NewColumnCollectionOptions(collections.EnginePresetConfig{
-			Columns: []collections.ColumnStoreColumn{
-				{Name: "grp", Path: "grp", ValueType: collections.ColumnStoreValueString, Dictionary: true},
-				{Name: "flag", Path: "flag", ValueType: collections.ColumnStoreValueInt64},
-				{Name: "val", Path: "val", ValueType: collections.ColumnStoreValueInt64},
-			},
-		})
-		if err != nil {
-			t.Fatalf("NewColumnCollectionOptions: %v", err)
+		var colOpts collections.CollectionOptions
+		if err := json.Unmarshal([]byte(`{
+			"document_format": "json",
+			"primary_layout": "row",
+			"column_sidecars": {
+				"profile_support": "benchmark-relaxed",
+				"columns": [
+					{"name": "grp", "path": "grp", "value_type": "string", "dictionary": true, "nullable": true, "owner": "typed_column_part"},
+					{"name": "flag", "path": "flag", "value_type": "int64", "nullable": true, "owner": "typed_column_part"},
+					{"name": "val", "path": "val", "value_type": "int64", "nullable": true, "owner": "typed_column_part"}
+				]
+			}
+		}`), &colOpts); err != nil {
+			t.Fatalf("unmarshal colOpts: %v", err)
 		}
 		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
 			Name:    "chunk_dict_parity",
@@ -1338,9 +1344,15 @@ func TestRadixChunkedDictPreAgg_BatchLevelDedupAndParity(t *testing.T) {
 					t.Fatalf("Execute unbounded: %v", err)
 				}
 
+				var tel radixExecTelemetry
+				radixTestHooks.Store(&radixSpillTestHooks{
+					onComplete: func(s radixExecTelemetry) { tel = s },
+				})
+				defer radixTestHooks.Store(nil)
+
 				cpTight, err := Compile(col, mgr, qPlan, QueryOptions{
 					NullSemantics:  NullSemanticsSQL,
-					MaxMemoryBytes: 512 << 10,
+					MaxMemoryBytes: 64 << 10,
 					Workers:        2,
 				})
 				if err != nil {
@@ -1349,6 +1361,9 @@ func TestRadixChunkedDictPreAgg_BatchLevelDedupAndParity(t *testing.T) {
 				resTight, err := cpTight.Execute(ctx)
 				if err != nil {
 					t.Fatalf("Execute tight: %v", err)
+				}
+				if !tel.usedRadix {
+					t.Fatalf("expected radix executor path for %s", tc.name)
 				}
 				if len(resTight.Rows) != len(resUnbounded.Rows) {
 					t.Fatalf("row count tight=%d unbounded=%d", len(resTight.Rows), len(resUnbounded.Rows))
@@ -1363,4 +1378,259 @@ func TestRadixChunkedDictPreAgg_BatchLevelDedupAndParity(t *testing.T) {
 			})
 		}
 	})
+}
+
+func TestRadixChunkedComputedKeyLUTsBuiltOncePerBatchAndFallback(t *testing.T) {
+	ctx := context.Background()
+	d, cleanup, err := treedb.OpenBackendWithCachedLeafLog(treedb.Options{Dir: t.TempDir()})
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	defer func() {
+		_ = d.Close()
+		cleanup()
+	}()
+	mgr := collections.NewCollectionManager(d)
+	defer func() { _ = mgr.Close() }()
+
+	var colOpts collections.CollectionOptions
+	if err := json.Unmarshal([]byte(`{
+		"document_format": "json",
+		"primary_layout": "row",
+		"column_sidecars": {
+			"profile_support": "benchmark-relaxed",
+			"columns": [
+				{"name": "ts", "path": "ts", "value_type": "string", "dictionary": true, "nullable": true, "owner": "typed_column_part"},
+				{"name": "flag", "path": "flag", "value_type": "int64", "nullable": true, "owner": "typed_column_part"}
+			]
+		}
+	}`), &colOpts); err != nil {
+		t.Fatalf("unmarshal colOpts: %v", err)
+	}
+	if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+		Name:    "chunk_computed_lut",
+		Options: colOpts,
+	}); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection("chunk_computed_lut")
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+	const total = 4096
+	ids := make([][]byte, total)
+	docs := make([][]byte, total)
+	for i := 0; i < total; i++ {
+		ids[i] = []byte(fmt.Sprintf("ts-%05d", i))
+		docs[i] = []byte(fmt.Sprintf(`{"ts":"2026-01-%02d %02d:%02d:00","flag":%d}`, (i%28)+1, i%24, i%60, i%4))
+	}
+	if _, err := col.InsertBatch(ids, docs); err != nil {
+		t.Fatalf("InsertBatch: %v", err)
+	}
+
+	qPlan := QueryPlan{
+		CollectionName: "chunk_computed_lut",
+		Filter:         Neq(Field("flag"), Lit(Int64Value(0))),
+		GroupBy: &GroupBySpec{
+			Keys: []NamedExpr{
+				{Name: "yr", Expr: Call("EXTRACT", Lit(StringValue("hour")), Field("ts"))},
+			},
+			Aggs: []AggSpec{{Name: "cnt", Op: AggCountStar}},
+		},
+		OrderBy: []OrderBySpec{{Field: "yr"}},
+	}
+	cpUnbounded, err := Compile(col, mgr, qPlan, QueryOptions{NullSemantics: NullSemanticsSQL})
+	if err != nil {
+		t.Fatalf("Compile unbounded: %v", err)
+	}
+	resUnbounded, err := cpUnbounded.Execute(ctx)
+	if err != nil {
+		t.Fatalf("Execute unbounded: %v", err)
+	}
+
+	var lutBuilds atomic.Int64
+	var tel radixExecTelemetry
+	radixTestHooks.Store(&radixSpillTestHooks{
+		onComputedLUTBuild: func() { lutBuilds.Add(1) },
+		onComplete:         func(s radixExecTelemetry) { tel = s },
+	})
+	defer radixTestHooks.Store(nil)
+
+	// Tight memory forces selChunkCap=512 (6 nonempty chunks across 3072 matched
+	// rows in a single 4096-row batch).
+	cpTight, err := Compile(col, mgr, qPlan, QueryOptions{
+		NullSemantics:  NullSemanticsSQL,
+		MaxMemoryBytes: 64 << 10,
+		Workers:        2,
+	})
+	if err != nil {
+		t.Fatalf("Compile tight: %v", err)
+	}
+	resTight, err := cpTight.Execute(ctx)
+	if err != nil {
+		t.Fatalf("Execute tight: %v", err)
+	}
+	if !tel.usedRadix {
+		t.Fatalf("expected radix executor path")
+	}
+	if len(resTight.Rows) != len(resUnbounded.Rows) {
+		t.Fatalf("row count tight=%d unbounded=%d", len(resTight.Rows), len(resUnbounded.Rows))
+	}
+	for ri := range resUnbounded.Rows {
+		for ci := range resUnbounded.Rows[ri].Values {
+			if cmp, _ := CompareValues(resTight.Rows[ri].Values[ci], resUnbounded.Rows[ri].Values[ci], NullSemanticsSQL); cmp != 0 {
+				t.Fatalf("row %d col %d mismatch: tight=%v unbounded=%v", ri, ci, resTight.Rows[ri].Values[ci], resUnbounded.Rows[ri].Values[ci])
+			}
+		}
+	}
+	// A single 4096-row columnar batch split into 6 selection chunks must build
+	// the computed-key dict LUT once per batch (1), not once per chunk (6).
+	if builds := lutBuilds.Load(); builds != 1 {
+		t.Fatalf("computed LUT builds = %d, want 1 (once per batch, not once per chunk)", builds)
+	}
+
+	// Verify DATE_TRUNC fallback is preserved when an unparseable timestamp enters
+	// prepareRadixBatchComputedLUTs.
+	badBatch := &collections.ProjectedColumnBatch{
+		Rows: 4,
+		Columns: []collections.ProjectedColumnSlice{
+			{
+				Kind:      collections.ProjectedColumnString,
+				Dict:      []string{"not-a-timestamp"},
+				DictCodes: []int64{0, 0, 0, 0},
+			},
+		},
+	}
+	dtPlan := &radixGroupByPlan{
+		shape:      radixShapeInt64,
+		numIntKeys: 1,
+		intKeys: [2]radixIntKeySource{
+			{colSlot: 0, isDateTrunc: true, isStrDateTrunc: true, dateTruncUnit: dateUnitDay},
+		},
+	}
+	w := &radixPhase1Worker{}
+	if _, fbErr := prepareRadixBatchComputedLUTs(dtPlan, badBatch, w, true); !errors.Is(fbErr, errRadixFallback) {
+		t.Fatalf("prepareRadixBatchComputedLUTs bad DATE_TRUNC err=%v, want errRadixFallback", fbErr)
+	}
+}
+
+func TestRadixCombinedDictLUTFallbackEndToEnd(t *testing.T) {
+	ctx := context.Background()
+	d, cleanup, err := treedb.OpenBackendWithCachedLeafLog(treedb.Options{Dir: t.TempDir()})
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	defer func() {
+		_ = d.Close()
+		cleanup()
+	}()
+	mgr := collections.NewCollectionManager(d)
+	defer func() { _ = mgr.Close() }()
+
+	var colOpts collections.CollectionOptions
+	if err := json.Unmarshal([]byte(`{
+		"document_format": "json",
+		"primary_layout": "row",
+		"column_sidecars": {
+			"profile_support": "benchmark-relaxed",
+			"columns": [
+				{"name": "grp", "path": "grp", "value_type": "string", "dictionary": true, "nullable": true, "owner": "typed_column_part"}
+			]
+		}
+	}`), &colOpts); err != nil {
+		t.Fatalf("unmarshal colOpts: %v", err)
+	}
+	if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+		Name:    "combined_lut_fb",
+		Options: colOpts,
+	}); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection("combined_lut_fb")
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+	// 3800 distinct dictionary entries across 4000 rows:
+	// With MaxMemoryBytes=256KiB and Workers=1:
+	//   perWorkerPreAggBudget = 32768B (3800*8=30400B <= 32768B -> fitsPreAgg=true)
+	//   lutMemCap             = 32768B
+	//   8 active dict preds   = 8*3800B = 30400B <= 32768B (individual LUTs fit!)
+	//   9th combined LUT      = 9*3800B = 34200B >  32768B (exceeds lutMemCap -> fetched-LUT fallback!)
+	const dictLen = 3800
+	const total = 4000
+	ids := make([][]byte, total)
+	docs := make([][]byte, total)
+	for i := 0; i < total; i++ {
+		ids[i] = []byte(fmt.Sprintf("r-%05d", i))
+		docs[i] = []byte(fmt.Sprintf(`{"grp":"g-%04d"}`, i%dictLen))
+	}
+	if _, err := col.InsertBatch(ids, docs); err != nil {
+		t.Fatalf("InsertBatch: %v", err)
+	}
+
+	var filterExpr *Expr
+	for i := 0; i < 8; i++ {
+		p := Neq(Field("grp"), Lit(StringValue(fmt.Sprintf("g-%04d", i))))
+		if filterExpr == nil {
+			filterExpr = p
+		} else {
+			filterExpr = And(filterExpr, p)
+		}
+	}
+	qPlan := QueryPlan{
+		CollectionName: "combined_lut_fb",
+		Filter:         filterExpr,
+		GroupBy: &GroupBySpec{
+			Keys: []NamedExpr{{Name: "grp", Expr: Field("grp")}},
+			Aggs: []AggSpec{{Name: "cnt", Op: AggCountStar}},
+		},
+		OrderBy: []OrderBySpec{{Field: "grp"}},
+		Limit:   50,
+	}
+
+	cpUnbounded, err := Compile(col, mgr, qPlan, QueryOptions{NullSemantics: NullSemanticsSQL})
+	if err != nil {
+		t.Fatalf("Compile unbounded: %v", err)
+	}
+	resUnbounded, err := cpUnbounded.Execute(ctx)
+	if err != nil {
+		t.Fatalf("Execute unbounded: %v", err)
+	}
+
+	var combinedFallbacks atomic.Int64
+	var tel radixExecTelemetry
+	radixTestHooks.Store(&radixSpillTestHooks{
+		onCombinedLUTFallback: func() { combinedFallbacks.Add(1) },
+		onComplete:            func(s radixExecTelemetry) { tel = s },
+	})
+	defer radixTestHooks.Store(nil)
+
+	cpTight, err := Compile(col, mgr, qPlan, QueryOptions{
+		NullSemantics:  NullSemanticsSQL,
+		MaxMemoryBytes: 256 << 10,
+		Workers:        1,
+	})
+	if err != nil {
+		t.Fatalf("Compile tight: %v", err)
+	}
+	resTight, err := cpTight.Execute(ctx)
+	if err != nil {
+		t.Fatalf("Execute tight: %v", err)
+	}
+	if !tel.usedRadix {
+		t.Fatalf("expected radix executor path")
+	}
+	if combinedFallbacks.Load() == 0 {
+		t.Fatalf("expected combined-LUT budget fallback to trigger inside execRadixGroupByPass")
+	}
+	if len(resTight.Rows) != len(resUnbounded.Rows) {
+		t.Fatalf("row count tight=%d unbounded=%d", len(resTight.Rows), len(resUnbounded.Rows))
+	}
+	for ri := range resUnbounded.Rows {
+		for ci := range resUnbounded.Rows[ri].Values {
+			if cmp, _ := CompareValues(resTight.Rows[ri].Values[ci], resUnbounded.Rows[ri].Values[ci], NullSemanticsSQL); cmp != 0 {
+				t.Fatalf("row %d col %d mismatch: tight=%v unbounded=%v", ri, ci, resTight.Rows[ri].Values[ci], resUnbounded.Rows[ri].Values[ci])
+			}
+		}
+	}
 }

@@ -41,8 +41,10 @@ type radixSpillTestHooks struct {
 	forceSampleParts int // if > 0, override sampled-partition count M for unordered LIMIT
 	forceL2SubParts  int // if > 0 and power-of-two, force Phase-2 L2 sub-partition count; if < 0, disable L2 sub-split
 	forceDisable     bool
-	onSpillDir       func(dir string)
-	onComplete       func(stats radixExecTelemetry)
+	onSpillDir            func(dir string)
+	onComplete            func(stats radixExecTelemetry)
+	onCombinedLUTFallback func()
+	onComputedLUTBuild    func()
 }
 
 type radixExecTelemetry struct {

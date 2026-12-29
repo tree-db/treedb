@@ -16254,6 +16254,75 @@ func (cp *CompiledPlan) emitRadixDictPreAggDistinct(
 	return nil
 }
 
+type radixBatchComputedLUTs struct {
+	prepared  bool
+	hasExtLUT [2]bool
+}
+
+func prepareRadixBatchComputedLUTs(
+	plan *radixGroupByPlan,
+	batch *collections.ProjectedColumnBatch,
+	w *radixPhase1Worker,
+	filtered bool,
+) (radixBatchComputedLUTs, error) {
+	out := radixBatchComputedLUTs{prepared: true}
+	builtAny := false
+	for i := 0; i < plan.numIntKeys; i++ {
+		w.extractValsI8[i] = w.extractValsI8[i][:0]
+		w.extractI8HasNull[i] = false
+		src := plan.intKeys[i]
+		if src.isExtract && src.isStrExtract {
+			builtAny = true
+			if i == 1 && !filtered && batch.Visible == nil &&
+				plan.shape == radixShapeInt64Int64String && plan.countStarOnly && plan.packHashMask &&
+				src.extractField >= extractFieldMonth && src.extractField <= extractFieldSecond {
+				sc := &batch.Columns[plan.strKeySlot]
+				c0 := &batch.Columns[plan.intKeys[0].colSlot]
+				c1 := &batch.Columns[src.colSlot]
+				if !plan.intKeys[0].isComputed() &&
+					c0.Valid == nil && c0.Missing == nil && len(c0.Int64s) >= batch.Rows &&
+					c1.Valid == nil && c1.Missing == nil && (len(c1.DictCodesU32) >= batch.Rows || len(c1.DictCodes) >= batch.Rows) &&
+					sc.Valid == nil && sc.Missing == nil && radixDictLen(sc) > 0 && (len(sc.DictCodesU32) >= batch.Rows || len(sc.DictCodes) >= batch.Rows) {
+					okI8, hn := prepareExtractLUTI8(c1, src.extractField, &w.extractValsI8[i])
+					if okI8 && !hn {
+						w.extractI8HasNull[i] = false
+						w.extractVals[i] = w.extractVals[i][:0]
+						w.extractNull[i] = w.extractNull[i][:0]
+						out.hasExtLUT[i] = true
+						continue
+					}
+					w.extractValsI8[i] = w.extractValsI8[i][:0]
+					w.extractI8HasNull[i] = false
+				}
+			}
+			out.hasExtLUT[i] = prepareExtractLUT(
+				&batch.Columns[src.colSlot],
+				src.extractField,
+				&w.extractVals[i],
+				&w.extractNull[i],
+			)
+		} else if src.isDateTrunc && src.isStrDateTrunc {
+			builtAny = true
+			hasLUT, ok := prepareDateTruncLUT(
+				&batch.Columns[src.colSlot],
+				src.dateTruncUnit,
+				&w.extractVals[i],
+				&w.extractNull[i],
+			)
+			if !ok {
+				return radixBatchComputedLUTs{}, errRadixFallback
+			}
+			out.hasExtLUT[i] = hasLUT
+		}
+	}
+	if builtAny {
+		if hooks := radixTestHooks.Load(); hooks != nil && hooks.onComputedLUTBuild != nil {
+			hooks.onComputedLUTBuild()
+		}
+	}
+	return out, nil
+}
+
 func (cp *CompiledPlan) partitionBatchRadix(
 	ctx context.Context,
 	plan *radixGroupByPlan,
@@ -16267,6 +16336,24 @@ func (cp *CompiledPlan) partitionBatchRadix(
 	filtered bool,
 	matched []int,
 	dictFilterLUT []uint8, // non-nil when all filter preds are dict preds on plan.strKeySlot
+) error {
+	return cp.partitionBatchRadixWithLUTs(ctx, plan, batch, w, store, shift, partLimit, isSampled, perWorkerPreAggBudget, filtered, matched, dictFilterLUT, nil)
+}
+
+func (cp *CompiledPlan) partitionBatchRadixWithLUTs(
+	ctx context.Context,
+	plan *radixGroupByPlan,
+	batch *collections.ProjectedColumnBatch,
+	w *radixPhase1Worker,
+	store *radixSpillStore,
+	shift uint,
+	partLimit int, // == numParts in full pass, or sampleParts < numParts in sampled LIMIT pass
+	isSampled bool,
+	perWorkerPreAggBudget int64, // < 0 means unbounded; >= 0 caps per-worker dict pre-agg bytes
+	filtered bool,
+	matched []int,
+	dictFilterLUT []uint8, // non-nil when all filter preds are dict preds on plan.strKeySlot
+	preparedLUTs *radixBatchComputedLUTs, // optional batch-scoped computed-key dict LUT cache
 ) error {
 	// Ultra-fast path 1: single dictionary-encoded string key + COUNT(*)-only.
 	// Aggregate per-part dictionary counts in O(dictLen) with zero hashing per
@@ -16415,52 +16502,19 @@ func (cp *CompiledPlan) partitionBatchRadix(
 		}
 	}
 
-	// Precompute extract/DATE_TRUNC LUTs for dictionary-encoded timestamp columns (e.g. Q18, Q42).
+	// Precompute extract/DATE_TRUNC LUTs once per batch for dictionary-encoded
+	// timestamp columns (e.g. Q18, Q42), reusing preparedLUTs across chunks.
 	var hasExtLUT [2]bool
-	for i := 0; i < plan.numIntKeys; i++ {
-		w.extractValsI8[i] = w.extractValsI8[i][:0]
-		w.extractI8HasNull[i] = false
-		src := plan.intKeys[i]
-		if src.isExtract && src.isStrExtract {
-			if i == 1 && !filtered && batch.Visible == nil &&
-				plan.shape == radixShapeInt64Int64String && plan.countStarOnly && plan.packHashMask &&
-				src.extractField >= extractFieldMonth && src.extractField <= extractFieldSecond {
-				sc := &batch.Columns[plan.strKeySlot]
-				c0 := &batch.Columns[plan.intKeys[0].colSlot]
-				c1 := &batch.Columns[src.colSlot]
-				if !plan.intKeys[0].isComputed() &&
-					c0.Valid == nil && c0.Missing == nil && len(c0.Int64s) >= batch.Rows &&
-					c1.Valid == nil && c1.Missing == nil && (len(c1.DictCodesU32) >= batch.Rows || len(c1.DictCodes) >= batch.Rows) &&
-					sc.Valid == nil && sc.Missing == nil && radixDictLen(sc) > 0 && (len(sc.DictCodesU32) >= batch.Rows || len(sc.DictCodes) >= batch.Rows) {
-					okI8, hn := prepareExtractLUTI8(c1, src.extractField, &w.extractValsI8[i])
-					if okI8 && !hn {
-						w.extractI8HasNull[i] = false
-						w.extractVals[i] = w.extractVals[i][:0]
-						w.extractNull[i] = w.extractNull[i][:0]
-						hasExtLUT[i] = true
-						continue
-					}
-					w.extractValsI8[i] = w.extractValsI8[i][:0]
-					w.extractI8HasNull[i] = false
-				}
-			}
-			hasExtLUT[i] = prepareExtractLUT(
-				&batch.Columns[src.colSlot],
-				src.extractField,
-				&w.extractVals[i],
-				&w.extractNull[i],
-			)
-		} else if src.isDateTrunc && src.isStrDateTrunc {
-			hasLUT, ok := prepareDateTruncLUT(
-				&batch.Columns[src.colSlot],
-				src.dateTruncUnit,
-				&w.extractVals[i],
-				&w.extractNull[i],
-			)
-			if !ok {
-				return errRadixFallback
-			}
-			hasExtLUT[i] = hasLUT
+	if preparedLUTs != nil && preparedLUTs.prepared {
+		hasExtLUT = preparedLUTs.hasExtLUT
+	} else {
+		built, lutErr := prepareRadixBatchComputedLUTs(plan, batch, w, filtered)
+		if lutErr != nil {
+			return lutErr
+		}
+		hasExtLUT = built.hasExtLUT
+		if preparedLUTs != nil {
+			*preparedLUTs = built
 		}
 	}
 
@@ -19609,6 +19663,9 @@ func (cp *CompiledPlan) execRadixGroupByPass(
 								fetchedLUTs = luts
 								fetchedOrder = order
 								haveFetchedLUTs = true
+								if hooks := radixTestHooks.Load(); hooks != nil && hooks.onCombinedLUTFallback != nil {
+									hooks.onCombinedLUTFallback()
+								}
 							} else {
 								copy(lut, src0)
 								anyCombined := true
@@ -19647,6 +19704,7 @@ func (cp *CompiledPlan) execRadixGroupByPass(
 					return ws.selRows[:0:selChunkCap]
 				}
 				var dictAcc radixChunkedDictPreAgg
+				var batchComputedLUTs radixBatchComputedLUTs
 				if selChunkCap > 0 {
 					dictAcc = initRadixChunkedDictPreAgg(plan, batch, ws, perWorkerPreAggBudget)
 				}
@@ -19677,7 +19735,7 @@ func (cp *CompiledPlan) execRadixGroupByPass(
 					if dictAcc.enabled() {
 						return dictAcc.consumeChunk(ctx, chunk, cp.opts.NullSemantics)
 					}
-					return cp.partitionBatchRadix(ctx, plan, batch, ws, store, scatterShift, activeParts, isSampled, perWorkerPreAggBudget, true, chunk, nil)
+					return cp.partitionBatchRadixWithLUTs(ctx, plan, batch, ws, store, scatterShift, activeParts, isSampled, perWorkerPreAggBudget, true, chunk, nil, &batchComputedLUTs)
 				}
 				// dispatchPushedChunk evaluates any residual conjuncts on rows
 				// selected by pushed predicates before dispatching to partition.

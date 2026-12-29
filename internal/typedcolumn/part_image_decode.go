@@ -273,6 +273,13 @@ type ColumnPartImageReadOptions struct {
 	IncludeAggregateMetadata bool
 	IncludeColumnStats       bool
 	IncludePruningMetadata   bool
+	// DeferPayloadShapeValidation skips payload-byte-dereferencing shape checks
+	// (uncompressed low-cardinality granule header cardinality and packed-uint
+	// trailing padding-bit scans) during metadata attach while preserving all
+	// section/block slice bounds and descriptor-only min/max checks. Callers
+	// enabling this rely on fail-closed validation when projected granules are
+	// decoded (e.g. GranuleReader.DecodeLowCardinalityCodesInto / NewPackedUintRows).
+	DeferPayloadShapeValidation bool
 }
 
 func ColumnPartFromImage(image ColumnPartImage) (*ColumnPart, error) {
@@ -333,7 +340,7 @@ func ColumnPartFromImageWithOptions(image ColumnPartImage, opts ColumnPartImageR
 			}
 		}
 	}
-	if err := attachColumnPayloadsFromImage(image, columns); err != nil {
+	if err := attachColumnPayloadsFromImageWithOptions(image, columns, opts.DeferPayloadShapeValidation); err != nil {
 		return nil, err
 	}
 	if err := restoreColumnDefinitionCompressionFromImageSections(image, columns); err != nil {
@@ -2150,6 +2157,10 @@ func validateDecodedRowLocatorsPrimaryKey(desc ColumnPartDescriptor, columns map
 }
 
 func attachColumnPayloadsFromImage(image ColumnPartImage, columns map[string]ColumnPartColumn) error {
+	return attachColumnPayloadsFromImageWithOptions(image, columns, false)
+}
+
+func attachColumnPayloadsFromImageWithOptions(image ColumnPartImage, columns map[string]ColumnPartColumn, deferPayloadShape bool) error {
 	if err := validateColumnDataSectionsForColumns(image, columns); err != nil {
 		return err
 	}
@@ -2181,7 +2192,7 @@ func attachColumnPayloadsFromImage(image ColumnPartImage, columns map[string]Col
 			block.Granule.Payload = image.Bytes[offset : offset+length]
 			// The payload slice is already narrowed to the block bytes; keep inline refs normalized for granule validation.
 			block.Granule.PayloadRef = PayloadRef{Kind: PayloadRefInline, Length: length}
-			if err := validateAttachedColumnPayloadShape(name, column.Definition, *block); err != nil {
+			if err := validateAttachedColumnPayloadShape(name, column.Definition, *block, deferPayloadShape); err != nil {
 				return err
 			}
 			offset += length
@@ -2194,9 +2205,17 @@ func attachColumnPayloadsFromImage(image ColumnPartImage, columns map[string]Col
 	return nil
 }
 
-func validateAttachedColumnPayloadShape(name string, def ColumnDefinition, block ColumnBlock) error {
+// DecodeLowCardinalityCodesInto decodes a low-cardinality uint32 code granule
+// into dst while enforcing column-level cardinality bounds (granule min/max,
+// header cardinality <= def.Cardinality, and every decoded code < def.Cardinality).
+func (r *GranuleReader) DecodeLowCardinalityCodesInto(dst []uint32, def ColumnDefinition, g EncodedGranule) ([]uint32, error) {
+	return decodeLowCardinalityBlockCodes(r, dst, def, g)
+}
+
+func validateAttachedColumnPayloadShape(name string, def ColumnDefinition, block ColumnBlock, deferPayloadShape bool) error {
 	switch def.Type {
 	case ColumnTypeFixedBytes:
+		// NewFixedBytesRows only checks rows/width/slice length and does not dereference payload bytes.
 		if _, err := NewFixedBytesRows(block.Descriptor.RowCount, def.FixedWidthElements, block.Granule.Payload); err != nil {
 			return fmt.Errorf("typedcolumn: image column %s block %d fixed_bytes payload: %w", name, block.Descriptor.CodecBlockOrdinal, err)
 		}
@@ -2205,8 +2224,18 @@ func validateAttachedColumnPayloadShape(name string, def ColumnDefinition, block
 		if !ok || def.BitsPerElement != bitsPerElement {
 			return fmt.Errorf("typedcolumn: image column %s block %d packed_uint bits_per_element=%d", name, block.Descriptor.CodecBlockOrdinal, def.BitsPerElement)
 		}
-		if _, err := NewPackedUintRows(block.Descriptor.RowCount, def.FixedWidthElements, bitsPerElement, block.Granule.Payload); err != nil {
-			return fmt.Errorf("typedcolumn: image column %s block %d packed_uint payload: %w", name, block.Descriptor.CodecBlockOrdinal, err)
+		if deferPayloadShape {
+			want, err := PackedUintPayloadBytes(block.Descriptor.RowCount, def.FixedWidthElements, bitsPerElement)
+			if err != nil {
+				return fmt.Errorf("typedcolumn: image column %s block %d packed_uint payload: %w", name, block.Descriptor.CodecBlockOrdinal, err)
+			}
+			if len(block.Granule.Payload) != want {
+				return fmt.Errorf("typedcolumn: image column %s block %d packed_uint payload: typedcolumn: packed_uint values bytes=%d want %d", name, block.Descriptor.CodecBlockOrdinal, len(block.Granule.Payload), want)
+			}
+		} else {
+			if _, err := NewPackedUintRows(block.Descriptor.RowCount, def.FixedWidthElements, bitsPerElement, block.Granule.Payload); err != nil {
+				return fmt.Errorf("typedcolumn: image column %s block %d packed_uint payload: %w", name, block.Descriptor.CodecBlockOrdinal, err)
+			}
 		}
 	case ColumnTypeLowCardinalityCode:
 		if def.Cardinality > 0 && def.Cardinality <= maxCodeCardinality {
@@ -2216,7 +2245,7 @@ func validateAttachedColumnPayloadShape(name string, def ColumnDefinition, block
 				if err := validateLowCardinalityGranuleMinMax(name, def.Cardinality, g); err != nil {
 					return fmt.Errorf("typedcolumn: image column %s block %d: %w", name, block.Descriptor.CodecBlockOrdinal, err)
 				}
-				if g.Compression == CompressionNone {
+				if !deferPayloadShape && g.Compression == CompressionNone {
 					headerCardinality, err := parseLowCardinalityHeaderCardinality(g.Encoding, g.Payload, g.Rows)
 					if err != nil {
 						return fmt.Errorf("typedcolumn: image column %s block %d low-cardinality payload: %w", name, block.Descriptor.CodecBlockOrdinal, err)

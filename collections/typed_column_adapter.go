@@ -13643,7 +13643,7 @@ func typedColumnAdapterDecodeGranuleMiss(
 			entry = newColumnBlockCachedInt64GranuleWithPolicy(vals, nil, nil, cache.shouldCompact32Bit())
 
 		case ColumnStoreValueString:
-			codes, err := scratch.reader.DecodeUint32CodesInto(scratch.u32Scratch[:0], granule)
+			codes, err := scratch.reader.DecodeLowCardinalityCodesInto(scratch.u32Scratch[:0], partCol.Definition, granule)
 			if err != nil {
 				return nil, err
 			}
@@ -13904,7 +13904,7 @@ func typedColumnAdapterDecodePartColMiss(
 				if err != nil {
 					return nil, err
 				}
-				codes, err := scratch.reader.DecodeUint32CodesInto(owned[start:start:start+n], granule)
+				codes, err := scratch.reader.DecodeLowCardinalityCodesInto(owned[start:start:start+n], partCol.Definition, granule)
 				if err != nil {
 					return nil, err
 				}

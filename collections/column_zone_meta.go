@@ -3768,9 +3768,10 @@ func lookupOrParseColumnPartMetaInCache(
 		}
 	}
 	cp, err := typedcolumn.ColumnPartFromImageWithOptions(image, typedcolumn.ColumnPartImageReadOptions{
-		IncludeRowLocators:       false,
-		ValidateRowLocators:      false,
-		IncludeAggregateMetadata: false,
+		IncludeRowLocators:          false,
+		ValidateRowLocators:         false,
+		IncludeAggregateMetadata:    false,
+		DeferPayloadShapeValidation: true,
 	})
 	if err != nil {
 		return typedcolumn.ColumnPartImage{}, nil, false, err

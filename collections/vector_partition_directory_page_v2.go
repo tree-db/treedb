@@ -309,15 +309,21 @@ func walkVectorPartitionDirectoryV2(ctx context.Context, root VectorPartitionAss
 // Reading one asset per cache lifetime avoids retaining segment maps for the
 // whole owner corpus. The caller's snapshot/producer pins cover the traversal.
 func readVectorPartitionDirectoryAssetV2(root string, ref VectorPartitionAssetV1) ([]byte, error) {
-	return readVectorPartitionDirectoryAssetWithCipherV2(root, ref, nil)
+	return readVectorPartitionDirectoryAssetWithCipherBoundV2(root, ref, nil, false)
 }
 
 func readVectorPartitionDirectoryAssetWithCipherV2(root string, ref VectorPartitionAssetV1, cipher *crypto.FrameCipher) ([]byte, error) {
+	return readVectorPartitionDirectoryAssetWithCipherBoundV2(root, ref, cipher, true)
+}
+
+func readVectorPartitionDirectoryAssetWithCipherBoundV2(root string, ref VectorPartitionAssetV1, cipher *crypto.FrameCipher, cipherBound bool) ([]byte, error) {
 	cache, err := newColumnPhysicalAssetReadCache(root, ref.Ref.Namespace)
 	if err != nil {
 		return nil, err
 	}
-	cache.setCipher(cipher)
+	if cipherBound {
+		cache.setCipher(cipher)
+	}
 	raw, err := cache.read(ref.Ref, nil)
 	// cache.read can return a mapped view; detach before closing its handle.
 	if err == nil {

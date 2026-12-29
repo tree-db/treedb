@@ -1330,7 +1330,7 @@ func columnVectorGraphRowsFromTypedColumnSnapshotWithRoots(c *Collection, rootDi
 				return nil, nil, false, fmt.Errorf("collections: column_graph rebuild missing typed_column_part generation=%d", location.generation)
 			}
 			var loadErr error
-			part, _, loadErr = loadColumnVectorGraphTypedColumnVectorPartAtRoot(rootDir, catalog.meta.Name, cfg, typedRef, physicalRowsByGeneration[location.generation], field, adapterColumn, source.manager, nil)
+			part, _, loadErr = loadColumnVectorGraphTypedColumnVectorPartAtRootWithCipher(rootDir, catalog.meta.Name, cfg, typedRef, physicalRowsByGeneration[location.generation], field, adapterColumn, source.manager, nil, c.db.FrameCipher())
 			if loadErr != nil {
 				return nil, nil, false, loadErr
 			}

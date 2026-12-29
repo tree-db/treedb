@@ -3016,10 +3016,14 @@ func readColumnVectorGraphQuantizedAssetResourceBytes(rootDir string, ref Column
 }
 
 func readColumnVectorGraphQuantizedAssetResourceBytesWithSourceAccess(ctx context.Context, rootDir string, ref ColumnAssetRef, access *columnVectorGraphSourceAccess) ([]byte, *columnVectorGraphQuantizedAssetResource, mappedresource.Source, error) {
-	return readColumnVectorGraphQuantizedAssetResourceBytesWithSourceAccessAndCipher(ctx, rootDir, ref, access, nil)
+	return readColumnVectorGraphQuantizedAssetResourceBytesWithSourceAccessAndCipherBound(ctx, rootDir, ref, access, nil, false)
 }
 
 func readColumnVectorGraphQuantizedAssetResourceBytesWithSourceAccessAndCipher(ctx context.Context, rootDir string, ref ColumnAssetRef, access *columnVectorGraphSourceAccess, cipher *crypto.FrameCipher) ([]byte, *columnVectorGraphQuantizedAssetResource, mappedresource.Source, error) {
+	return readColumnVectorGraphQuantizedAssetResourceBytesWithSourceAccessAndCipherBound(ctx, rootDir, ref, access, cipher, true)
+}
+
+func readColumnVectorGraphQuantizedAssetResourceBytesWithSourceAccessAndCipherBound(ctx context.Context, rootDir string, ref ColumnAssetRef, access *columnVectorGraphSourceAccess, cipher *crypto.FrameCipher, cipherBound bool) ([]byte, *columnVectorGraphQuantizedAssetResource, mappedresource.Source, error) {
 	manager := mappedresource.NewManager()
 	scope := mappedresource.Scope{Kind: mappedresource.ScopePreparedSearch, ID: fmt.Sprintf("column-graph-quantized-%s-%d-%d-%d", ref.Namespace, ref.Generation, ref.PartID, ref.FileID), Namespace: ref.Namespace, Generation: ref.Generation, Reason: "column_graph quantized asset"}
 	key := mappedResourceKeyForColumnAssetRef(ref)
@@ -3041,7 +3045,11 @@ func readColumnVectorGraphQuantizedAssetResourceBytesWithSourceAccessAndCipher(c
 			}
 		}
 		if hasColumnAssetEncryptedEnvelope(raw) {
-			plain, openErr := OpenColumnAssetBlock(columnAssetCipherOrRoot(cipher, rootDir), ref.FileID, ref.Offset, raw)
+			decryptCipher := cipher
+			if !cipherBound {
+				decryptCipher = columnAssetCipherOrRoot(cipher, rootDir)
+			}
+			plain, openErr := OpenColumnAssetBlock(decryptCipher, ref.FileID, ref.Offset, raw)
 			if openErr != nil {
 				_ = handle.Release()
 				return nil, nil, "", openErr
@@ -3054,7 +3062,9 @@ func readColumnVectorGraphQuantizedAssetResourceBytesWithSourceAccessAndCipher(c
 	if err != nil {
 		return nil, nil, "", err
 	}
-	readCache.setCipher(cipher)
+	if cipherBound {
+		readCache.setCipher(cipher)
+	}
 	readCache.returnViews = true
 	readCache.forceReadAtFallback = columnVectorGraphQuantizedAssetForceReadAtFallbackForTest.Load()
 	reader, err := readCache.fileForRef(ref)
@@ -3076,7 +3086,11 @@ func readColumnVectorGraphQuantizedAssetResourceBytesWithSourceAccessAndCipher(c
 			return nil, nil, "", err
 		}
 		if hasColumnAssetEncryptedEnvelope(raw) {
-			plain, openErr := OpenColumnAssetBlock(columnAssetCipherOrRoot(cipher, rootDir), ref.FileID, ref.Offset, raw)
+			decryptCipher := cipher
+			if !cipherBound {
+				decryptCipher = columnAssetCipherOrRoot(cipher, rootDir)
+			}
+			plain, openErr := OpenColumnAssetBlock(decryptCipher, ref.FileID, ref.Offset, raw)
 			if openErr != nil {
 				_ = handle.Release()
 				_ = readCache.close()
@@ -3103,7 +3117,11 @@ func readColumnVectorGraphQuantizedAssetResourceBytesWithSourceAccessAndCipher(c
 		return nil, nil, "", err
 	}
 	if hasColumnAssetEncryptedEnvelope(raw) {
-		plain, openErr := OpenColumnAssetBlock(columnAssetCipherOrRoot(cipher, rootDir), ref.FileID, ref.Offset, raw)
+		decryptCipher := cipher
+		if !cipherBound {
+			decryptCipher = columnAssetCipherOrRoot(cipher, rootDir)
+		}
+		plain, openErr := OpenColumnAssetBlock(decryptCipher, ref.FileID, ref.Offset, raw)
 		if openErr != nil {
 			_ = handle.Release()
 			return nil, nil, "", openErr

@@ -423,10 +423,14 @@ func (c *Collection) loadColumnVectorGraphTypedColumnVectorPartWithSourceAccess(
 }
 
 func loadColumnVectorGraphTypedColumnVectorPartAtRoot(rootDir string, collection string, cfg ColumnStoreConfig, typedRef columnManifestAssetRefForScan, physicalRows int, field TypedStorageField, adapterColumn typedColumnAdapterColumn, manager *mappedresource.Manager, access *columnVectorGraphSourceAccess) (*columnVectorGraphTypedColumnVectorPart, uint64, error) {
-	return loadColumnVectorGraphTypedColumnVectorPartAtRootWithCipher(rootDir, collection, cfg, typedRef, physicalRows, field, adapterColumn, manager, access, nil)
+	return loadColumnVectorGraphTypedColumnVectorPartAtRootWithCipherBound(rootDir, collection, cfg, typedRef, physicalRows, field, adapterColumn, manager, access, nil, false)
 }
 
 func loadColumnVectorGraphTypedColumnVectorPartAtRootWithCipher(rootDir string, collection string, cfg ColumnStoreConfig, typedRef columnManifestAssetRefForScan, physicalRows int, field TypedStorageField, adapterColumn typedColumnAdapterColumn, manager *mappedresource.Manager, access *columnVectorGraphSourceAccess, cipher *crypto.FrameCipher) (*columnVectorGraphTypedColumnVectorPart, uint64, error) {
+	return loadColumnVectorGraphTypedColumnVectorPartAtRootWithCipherBound(rootDir, collection, cfg, typedRef, physicalRows, field, adapterColumn, manager, access, cipher, true)
+}
+
+func loadColumnVectorGraphTypedColumnVectorPartAtRootWithCipherBound(rootDir string, collection string, cfg ColumnStoreConfig, typedRef columnManifestAssetRefForScan, physicalRows int, field TypedStorageField, adapterColumn typedColumnAdapterColumn, manager *mappedresource.Manager, access *columnVectorGraphSourceAccess, cipher *crypto.FrameCipher, cipherBound bool) (*columnVectorGraphTypedColumnVectorPart, uint64, error) {
 	if typedRef.Ref.Kind != ColumnAssetKindTCS1TypedColumnPart {
 		return nil, 0, fmt.Errorf("typed ref kind=%q want %q", typedRef.Ref.Kind, ColumnAssetKindTCS1TypedColumnPart)
 	}
@@ -450,7 +454,9 @@ func loadColumnVectorGraphTypedColumnVectorPartAtRootWithCipher(rootDir string, 
 	if err != nil {
 		return nil, 0, err
 	}
-	readCache.setCipher(cipher)
+	if cipherBound {
+		readCache.setCipher(cipher)
+	}
 	// Parsing consumes this image before the cache closes; the vector section is
 	// acquired separately below and remains owned by the source manager.
 	readCache.returnViews = true

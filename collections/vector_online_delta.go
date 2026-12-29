@@ -1943,7 +1943,7 @@ func (c *Collection) rehydrateOnlineVectorEntriesFromTypedColumnSnapshot(
 		if onPartLoad != nil {
 			onPartLoad(gen)
 		}
-		part, _, loadErr := loadColumnVectorGraphTypedColumnVectorPartAtRoot(
+		part, _, loadErr := loadColumnVectorGraphTypedColumnVectorPartAtRootWithCipher(
 			rootDir,
 			catalog.meta.Name,
 			*cfg,
@@ -1953,6 +1953,7 @@ func (c *Collection) rehydrateOnlineVectorEntriesFromTypedColumnSnapshot(
 			adapterColumn,
 			manager,
 			nil,
+			c.db.FrameCipher(),
 		)
 		release := func() {
 			if part != nil && part.handle != nil {

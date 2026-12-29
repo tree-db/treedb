@@ -980,4 +980,41 @@ func TestColumnAssetEncryptionUnkeyedHandleDoesNotInheritKeyedCipher(t *testing.
 	if got, err := OpenColumnAssetBlock(keyedPackOpts.decryptCipher(), ref.FileID, ref.Offset, sealedRaw); err != nil || !bytes.Equal(got, plain) {
 		t.Fatalf("keyed HNSW OpenColumnAssetBlock = (%q, %v), want %q", got, err, plain)
 	}
+
+	// 4. Root-only wrappers MUST preserve unbound semantics (resolving DirCipher(rootDir)),
+	// while WithCipher(..., nil) stays handle-bound and fails with ErrMissingKeyRing.
+	typedRef := columnManifestAssetRefForScan{
+		Ref:    ref,
+		Rows:   1,
+		Reason: ColumnPublishOperationInsert,
+	}
+	typedRef.Ref.Kind = ColumnAssetKindTCS1TypedColumnPart
+	if _, _, err := loadColumnVectorGraphTypedColumnVectorPartAtRoot(rootDir, "docs", cfg, typedRef, 1, TypedStorageField{}, typedColumnAdapterColumn{}, mappedresource.NewManager(), nil); errors.Is(err, crypto.ErrMissingKeyRing) {
+		t.Fatalf("expected unbound loadColumnVectorGraphTypedColumnVectorPartAtRoot to resolve DirCipher, got %v", err)
+	}
+	if _, _, err := loadColumnVectorGraphTypedColumnVectorPartAtRootWithCipher(rootDir, "docs", cfg, typedRef, 1, TypedStorageField{}, typedColumnAdapterColumn{}, mappedresource.NewManager(), nil, nil); !errors.Is(err, crypto.ErrMissingKeyRing) {
+		t.Fatalf("expected bound-nil loadColumnVectorGraphTypedColumnVectorPartAtRootWithCipher to return ErrMissingKeyRing, got %v", err)
+	}
+	if got, err := readVectorPartitionDirectoryAssetV2(rootDir, VectorPartitionAssetV1{Ref: ref}); err != nil || !bytes.Equal(got, plain) {
+		t.Fatalf("expected unbound readVectorPartitionDirectoryAssetV2 to resolve DirCipher, got (%q, %v)", got, err)
+	}
+	if _, err := readVectorPartitionDirectoryAssetWithCipherV2(rootDir, VectorPartitionAssetV1{Ref: ref}, nil); !errors.Is(err, crypto.ErrMissingKeyRing) {
+		t.Fatalf("expected bound-nil readVectorPartitionDirectoryAssetWithCipherV2 to return ErrMissingKeyRing, got %v", err)
+	}
+	qRaw, qRes, _, err := readColumnVectorGraphQuantizedAssetResourceBytesWithSourceAccess(context.Background(), rootDir, ref, nil)
+	if err != nil || !bytes.Equal(qRaw, plain) {
+		if qRes != nil {
+			_ = qRes.close()
+		}
+		t.Fatalf("expected unbound readColumnVectorGraphQuantizedAssetResourceBytesWithSourceAccess to resolve DirCipher, got (%q, %v)", qRaw, err)
+	}
+	if err := qRes.close(); err != nil {
+		t.Fatalf("qRes.close: %v", err)
+	}
+	if _, badRes, _, err := readColumnVectorGraphQuantizedAssetResourceBytesWithSourceAccessAndCipher(context.Background(), rootDir, ref, nil, nil); !errors.Is(err, crypto.ErrMissingKeyRing) {
+		if badRes != nil {
+			_ = badRes.close()
+		}
+		t.Fatalf("expected bound-nil readColumnVectorGraphQuantizedAssetResourceBytesWithSourceAccessAndCipher to return ErrMissingKeyRing, got %v", err)
+	}
 }

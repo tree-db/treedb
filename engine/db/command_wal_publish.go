@@ -1756,6 +1756,7 @@ func removeCoveredCommandWALSegmentsWithRegistriesAndPreSync(decisions []command
 			type unlinkResult struct {
 				err                error
 				removed            bool
+				deletionSynced     bool
 				namespaceMutated   bool
 				journalNameRemoved bool
 				staged             *commitlog.RecycledFixedWALStage
@@ -1818,6 +1819,9 @@ func removeCoveredCommandWALSegmentsWithRegistriesAndPreSync(decisions []command
 							if ok {
 								results[leaseIndex].staged = staged
 								results[leaseIndex].removed = true
+								// StageRecycledFixedWALSegment syncs the parent
+								// directory before returning success.
+								results[leaseIndex].deletionSynced = true
 								continue
 							}
 						}
@@ -1869,6 +1873,9 @@ func removeCoveredCommandWALSegmentsWithRegistriesAndPreSync(decisions []command
 					}
 				}
 				decision.Removed = res.removed
+				if res.deletionSynced {
+					decision.deletionSynced = true
+				}
 			}
 			if recoveryErr != nil {
 				firstErr = errors.Join(firstErr, recoveryErr)
@@ -1970,6 +1977,11 @@ func removeCoveredCommandWALSegmentsWithRegistriesAndPreSync(decisions []command
 			// Preserve the completed namespace mutation in the returned decisions
 			// even when the post-unlink observer reports a simulated crash cut.
 			decision.Removed = true
+			if recycled {
+				// StageRecycledFixedWALSegment already synced the parent
+				// directory before returning success.
+				decision.deletionSynced = true
+			}
 			if err := durabilitycut.Emit(after); err != nil {
 				decision.Error = err.Error()
 				for i := leaseIndex + 1; i < len(wave); i++ {
@@ -2052,12 +2064,13 @@ func removeCoveredCommandWALSegmentsWithRegistriesAndPreSync(decisions []command
 		}
 		return decisions, err
 	}
-	// Sync every WAL directory mutated by Wave 1 before unlinking Wave 2
-	// per-lane recovery anchors.
+	// Sync every WAL directory with unsynced Wave 1 mutations before unlinking
+	// Wave 2 per-lane recovery anchors. Recycled segments already synced their
+	// parent directory inside StageRecycledFixedWALSegment.
 	dirSet := make(map[string]struct{}, 1)
 	for _, entry := range earlierWave {
 		d := &decisions[entry.decision]
-		if d.Removed || d.namespaceMutated {
+		if (d.Removed || d.namespaceMutated) && !d.deletionSynced {
 			dirSet[filepath.Dir(d.Path)] = struct{}{}
 		}
 	}

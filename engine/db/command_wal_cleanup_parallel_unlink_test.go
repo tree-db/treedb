@@ -637,4 +637,95 @@ func TestCommandWALCleanupInterWaveBarrierSyncCountsAttemptsAndFailures(t *testi
 			}
 		}
 	})
+
+	t.Run("recycled_only_skips_redundant_directory_syncs", func(t *testing.T) {
+		if !commitlog.FixedWALCreationSupported() {
+			t.Skip("fixed WAL recycling not supported on this platform")
+		}
+		dir := t.TempDir()
+		d, err := Open(Options{
+			Dir:                             dir,
+			Durability:                      DurabilityWALOnRelaxed,
+			CommandWAL:                      true,
+			WALMaxSegmentBytes:              64 << 10,
+			FreshRelaxedStandaloneWALStream: true,
+			IndexOuterLeavesInValueLog:      true,
+			DisableBackgroundPrune:          true,
+			ValueLog: ValueLogOptions{
+				PointerThreshold: 1 << 20,
+			},
+		})
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		defer func() { _ = d.Close() }()
+
+		for batchIdx := 0; batchIdx < 10; batchIdx++ {
+			b := d.NewBatch()
+			for i := 0; i < 16; i++ {
+				var k [8]byte
+				binary.BigEndian.PutUint64(k[:], uint64(batchIdx*16+i))
+				if err := b.Set(k[:], relaxedRotatedCommandWALTestValue('r', batchIdx*16+i)); err != nil {
+					t.Fatalf("Set: %v", err)
+				}
+			}
+			if err := b.Write(); err != nil {
+				t.Fatalf("Write: %v", err)
+			}
+			if err := b.Close(); err != nil {
+				t.Fatalf("Close batch: %v", err)
+			}
+		}
+		if err := d.CheckpointWithoutCommandWALCleanup(); err != nil {
+			t.Fatalf("CheckpointWithoutCommandWALCleanup: %v", err)
+		}
+		if got := waitForDurableRootThroughVisible7055(t, d); got < d.CommandWALNextLSN()-1 {
+			t.Fatalf("durableRootAppliedCommandLSN=%d want >= %d", got, d.CommandWALNextLSN()-1)
+		}
+
+		// Simulate every covered segment being cleanly recycled (parent dir
+		// already synced inside StageRecycledFixedWALSegment) and verify neither
+		// the inter-wave barrier nor the final cleanup triggers a redundant
+		// directory sync.
+		origStage := stageRecycledFixedWALSegmentFn
+		var recycledCount atomic.Int64
+		stageRecycledFixedWALSegmentFn = func(path string, expectedIdentity rootpublication.StableIdentity, size int64) (*commitlog.RecycledFixedWALStage, bool, error) {
+			if err := os.Remove(path); err != nil {
+				return nil, false, err
+			}
+			recycledCount.Add(1)
+			return nil, true, nil
+		}
+		defer func() { stageRecycledFixedWALSegmentFn = origStage }()
+
+		origSyncDir := syncDirFn
+		var redundantSyncs atomic.Int64
+		walDir := WALDirPath(dir)
+		syncDirFn = func(syncPath string) error {
+			if syncPath == walDir {
+				redundantSyncs.Add(1)
+			}
+			return origSyncDir(syncPath)
+		}
+		defer func() { syncDirFn = origSyncDir }()
+
+		syncsBefore := d.commandWALCleanupNamespaceSyncs.Load()
+		removedBefore := d.commandWALCleanupRemoved.Load()
+		complete, err := d.CleanupCommandWALCoveredPrefix()
+		if err != nil || !complete {
+			t.Fatalf("CleanupCommandWALCoveredPrefix(recycled_only): complete=%v err=%v", complete, err)
+		}
+		if recycledCount.Load() < 2 {
+			t.Fatalf("expected >= 2 recycled segments (multi-wave), got %d", recycledCount.Load())
+		}
+		if redundantSyncs.Load() != 0 {
+			t.Fatalf("expected 0 redundant WAL directory syncs when all segments were recycled, got %d", redundantSyncs.Load())
+		}
+		if gotSyncs := d.commandWALCleanupNamespaceSyncs.Load() - syncsBefore; gotSyncs != 0 {
+			t.Fatalf("expected 0 cleanup namespace sync counter increments for recycled-only cleanup, got %d", gotSyncs)
+		}
+		if gotRemoved := d.commandWALCleanupRemoved.Load() - removedBefore; gotRemoved < uint64(recycledCount.Load()) {
+			t.Fatalf("expected recycled removals credited immediately, got +%d < %d", gotRemoved, recycledCount.Load())
+		}
+	})
 }

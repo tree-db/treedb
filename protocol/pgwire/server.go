@@ -4168,12 +4168,21 @@ func (c *connHandler) rewriteCreateTableDefaultEngine(sqlStr string) string {
 }
 
 func shouldInjectDocumentDefaultEngine(ct *tdbsql.CreateTableStmt) bool {
+	if len(ct.Likes) > 0 || len(ct.Checks) > 0 || len(ct.ForeignKeys) > 0 {
+		return false
+	}
 	if len(ct.Columns) == 0 {
 		return true
 	}
 	hasDocConstraint := ct.TablePrimaryKey != ""
 	for _, col := range ct.Columns {
+		if len(col.Checks) > 0 || len(col.ForeignKeys) > 0 {
+			return false
+		}
 		if col.GeneratedExpr != "" {
+			return false
+		}
+		if col.Name == "_id" || col.Name == "_doc" || col.Name == "_score" {
 			return false
 		}
 		if strings.EqualFold(strings.TrimSpace(col.TypeName), "UUID") {

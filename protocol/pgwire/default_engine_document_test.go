@@ -313,6 +313,36 @@ func TestPGWire_RewriteCreateTableDefaultEngineDocument(t *testing.T) {
 			in:        `CREATE TABLE t (id BIGINT PRIMARY KEY, tags TEXT[])`,
 			wantExact: `CREATE TABLE t (id BIGINT PRIMARY KEY, tags TEXT[])`,
 		},
+		{
+			name:      "inline_check_stays_row",
+			in:        `CREATE TABLE t (id BIGINT PRIMARY KEY, x BIGINT CHECK (x > 0))`,
+			wantExact: `CREATE TABLE t (id BIGINT PRIMARY KEY, x BIGINT CHECK (x > 0))`,
+		},
+		{
+			name:      "table_check_stays_row",
+			in:        `CREATE TABLE t (id BIGINT PRIMARY KEY, x BIGINT, CHECK (x > 0))`,
+			wantExact: `CREATE TABLE t (id BIGINT PRIMARY KEY, x BIGINT, CHECK (x > 0))`,
+		},
+		{
+			name:      "inline_fk_stays_row",
+			in:        `CREATE TABLE c (id BIGINT PRIMARY KEY, pid BIGINT REFERENCES p(id))`,
+			wantExact: `CREATE TABLE c (id BIGINT PRIMARY KEY, pid BIGINT REFERENCES p(id))`,
+		},
+		{
+			name:      "table_fk_stays_row",
+			in:        `CREATE TABLE c (id BIGINT PRIMARY KEY, pid BIGINT, FOREIGN KEY (pid) REFERENCES p(id))`,
+			wantExact: `CREATE TABLE c (id BIGINT PRIMARY KEY, pid BIGINT, FOREIGN KEY (pid) REFERENCES p(id))`,
+		},
+		{
+			name:      "like_stays_row",
+			in:        `CREATE TABLE copy (LIKE source)`,
+			wantExact: `CREATE TABLE copy (LIKE source)`,
+		},
+		{
+			name:      "declared_id_stays_row",
+			in:        `CREATE TABLE t (_id TEXT PRIMARY KEY, value BIGINT)`,
+			wantExact: `CREATE TABLE t (_id TEXT PRIMARY KEY, value BIGINT)`,
+		},
 	}
 	for _, tc := range fmtCases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -504,6 +534,44 @@ func TestPGWire_DefaultEngineDocument_ReviewRegressions(t *testing.T) {
 		}
 		if res := c.simpleQuery(`SELECT COUNT(*) FROM s2.shadow_t`); res.err != nil || len(res.rows) != 1 || string(res.rows[0][0]) != "0" {
 			t.Fatalf("expected s2.shadow_t to have 0 rows, got %+v", res)
+		}
+	})
+
+	t.Run("check_fk_like_and_declared_id_stay_row", func(t *testing.T) {
+		env := startTestServer(t, Config{DefaultEngine: "document", DefaultFormat: collections.DocumentFormatTemplateV1})
+		c := dialPG(t, "tcp", env.addr, false)
+		defer c.close()
+
+		if res := c.simpleQuery(`CREATE TABLE chk_inline_t (id BIGINT PRIMARY KEY, x BIGINT CHECK (x > 0))`); res.err != nil {
+			t.Fatalf("CREATE TABLE chk_inline_t: %v", res.err)
+		}
+		if res := c.simpleQuery(`CREATE TABLE chk_table_t (id BIGINT PRIMARY KEY, x BIGINT, CHECK (x > 0))`); res.err != nil {
+			t.Fatalf("CREATE TABLE chk_table_t: %v", res.err)
+		}
+		if res := c.simpleQuery(`CREATE TABLE fk_parent (id BIGINT PRIMARY KEY) ENGINE = row`); res.err != nil {
+			t.Fatalf("CREATE TABLE fk_parent: %v", res.err)
+		}
+		if res := c.simpleQuery(`CREATE TABLE fk_inline_t (id BIGINT PRIMARY KEY, pid BIGINT REFERENCES fk_parent(id))`); res.err != nil {
+			t.Fatalf("CREATE TABLE fk_inline_t: %v", res.err)
+		}
+		if res := c.simpleQuery(`CREATE TABLE fk_table_t (id BIGINT PRIMARY KEY, pid BIGINT, FOREIGN KEY (pid) REFERENCES fk_parent(id))`); res.err != nil {
+			t.Fatalf("CREATE TABLE fk_table_t: %v", res.err)
+		}
+		if res := c.simpleQuery(`CREATE TABLE like_copy (LIKE fk_parent)`); res.err != nil {
+			t.Fatalf("CREATE TABLE like_copy: %v", res.err)
+		}
+		if res := c.simpleQuery(`CREATE TABLE declared_id_t (_id TEXT PRIMARY KEY, value BIGINT)`); res.err != nil {
+			t.Fatalf("CREATE TABLE declared_id_t: %v", res.err)
+		}
+
+		for _, name := range []string{"chk_inline_t", "chk_table_t", "fk_inline_t", "fk_table_t", "like_copy", "declared_id_t"} {
+			col, err := env.mgr.OpenCollection(name)
+			if err != nil {
+				t.Fatalf("OpenCollection(%s): %v", name, err)
+			}
+			if got := col.Meta().Options.Engine; got != collections.EngineRow {
+				t.Fatalf("%s Engine = %q, want %q", name, got, collections.EngineRow)
+			}
 		}
 	})
 }

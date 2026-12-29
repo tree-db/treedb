@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"sync/atomic"
 	"testing"
+	"unsafe"
 
 	"treedb.dev/collections"
 )
@@ -818,4 +819,188 @@ func TestPreFilterReclaimLUTShrinkRespectsMaxMemAndGranuleFallbackCachesPerPart(
 			t.Fatalf("expected makePreFilterGranuleFn to release prior-part LUT buffers on new-part fail-open, got pfMem=%d", pfMem.Load())
 		}
 	})
+}
+
+func TestColumnarFastFilterMaskNoLUTChunked_BoundsSelectionMemoryAndMatchesFull(t *testing.T) {
+	// Verify radixSelChunkCap bounds per-worker selection memory well below
+	// MaxMemoryBytes even for a 32,768-row batch across multiple workers.
+	const maxMem = 64 << 10
+	const workers = 4
+	chunkCap := radixSelChunkCap(maxMem, workers)
+	if chunkCap < 16 || int64(chunkCap)*int64(unsafe.Sizeof(int(0)))*workers > maxMem/2 {
+		t.Fatalf("radixSelChunkCap(%d, %d) = %d exceeds bounded selection budget", maxMem, workers, chunkCap)
+	}
+	if uncapped := radixSelChunkCap(0, workers); uncapped != 0 {
+		t.Fatalf("radixSelChunkCap(0, %d) = %d, want 0", workers, uncapped)
+	}
+
+	const nRows = 32768
+	var arena []byte
+	offs := make([]uint32, 5)
+	entries := []string{"miss", "match-a", "match-b", "match-c"}
+	for i, s := range entries {
+		offs[i] = uint32(len(arena))
+		arena = append(arena, s...)
+	}
+	offs[len(entries)] = uint32(len(arena))
+	codes := make([]uint32, nRows)
+	for i := 0; i < nRows; i++ {
+		if i%5 == 0 {
+			codes[i] = 0
+		} else {
+			codes[i] = uint32(1 + (i % 3))
+		}
+	}
+	batch := &collections.ProjectedColumnBatch{
+		Rows: nRows,
+		Columns: []collections.ProjectedColumnSlice{
+			{
+				Name:         "URL",
+				Kind:         collections.ProjectedColumnString,
+				DictArena:    arena,
+				DictOffsets:  offs,
+				DictCodesU32: codes,
+			},
+		},
+	}
+	preds := []columnarFastPred{
+		{slotIdx: 0, kind: colPredDictLike, likeFast: likeFastContains, likeNeedle: []byte("match-")},
+	}
+
+	want, ok, err := evalColumnarFastFilterMaskNoLUT(context.Background(), batch, preds, nil, NullSemanticsSQL)
+	if err != nil || !ok {
+		t.Fatalf("evalColumnarFastFilterMaskNoLUT: ok=%v err=%v", ok, err)
+	}
+
+	buf := make([]int, 0, chunkCap)
+	var got []int
+	chunkCount := 0
+	ok, err = evalColumnarFastFilterMaskNoLUTChunked(context.Background(), batch, preds, buf, chunkCap, NullSemanticsSQL, func(chunk []int) error {
+		chunkCount++
+		if len(chunk) == 0 || len(chunk) > chunkCap {
+			t.Fatalf("chunk %d len=%d outside (0, %d]", chunkCount, len(chunk), chunkCap)
+		}
+		if cap(chunk) > chunkCap {
+			t.Fatalf("chunk %d cap=%d exceeded chunkCap=%d", chunkCount, cap(chunk), chunkCap)
+		}
+		got = append(got, chunk...)
+		return nil
+	})
+	if err != nil || !ok {
+		t.Fatalf("evalColumnarFastFilterMaskNoLUTChunked: ok=%v err=%v", ok, err)
+	}
+	if chunkCount < 2 {
+		t.Fatalf("expected multiple chunks for %d matches with chunkCap=%d, got %d", len(want), chunkCap, chunkCount)
+	}
+	if len(got) != len(want) {
+		t.Fatalf("chunked len=%d, want %d", len(got), len(want))
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("row[%d] = %d, want %d", i, got[i], want[i])
+		}
+	}
+
+	// Verify all-zone-proven-true (len(active)==0) also chunks without growing cap.
+	zoneBatch := &collections.ProjectedColumnBatch{
+		Rows:               2048,
+		AlwaysTrueZoneMask: 1,
+		Columns: []collections.ProjectedColumnSlice{
+			{Name: "flag", Kind: collections.ProjectedColumnInt64},
+		},
+	}
+	zonePreds := []columnarFastPred{
+		{slotIdx: 0, kind: colPredIntEq, intVal: 1, zonePredIdx: 1},
+	}
+	zoneSeen := 0
+	ok, err = evalColumnarFastFilterMaskNoLUTChunked(context.Background(), zoneBatch, zonePreds, buf, chunkCap, NullSemanticsSQL, func(chunk []int) error {
+		if len(chunk) == 0 || len(chunk) > chunkCap || cap(chunk) > chunkCap {
+			t.Fatalf("zone chunk len=%d cap=%d exceeded chunkCap=%d", len(chunk), cap(chunk), chunkCap)
+		}
+		zoneSeen += len(chunk)
+		return nil
+	})
+	if err != nil || !ok || zoneSeen != 2048 {
+		t.Fatalf("zone chunked: ok=%v err=%v seen=%d, want 2048", ok, err, zoneSeen)
+	}
+}
+
+func TestRadixGroupBy_ReusesFetchedPreFilterLUTsWhenCombinedLUTExceedsBudget(t *testing.T) {
+	// Two individual LUTs (2 * 16 = 32B) fit inside a 40B shared LUT budget,
+	// while a 3rd combined LUT (+16B = 48B) exceeds it. Verify that once
+	// consumeCachedActiveLUTs invalidates the part-level cache entry, the
+	// already-fetched LUTs still evaluate matching rows cleanly.
+	var arena []byte
+	const dictLen = 16
+	offs := make([]uint32, dictLen+1)
+	for i := 0; i < dictLen; i++ {
+		offs[i] = uint32(len(arena))
+		if i%2 == 0 {
+			arena = append(arena, fmt.Sprintf("alpha-beta-%02d", i)...)
+		} else {
+			arena = append(arena, fmt.Sprintf("alpha-only-%02d", i)...)
+		}
+	}
+	offs[dictLen] = uint32(len(arena))
+
+	batch := &collections.ProjectedColumnBatch{
+		Rows:       6,
+		PartIdx:    0,
+		Generation: 3,
+		PartID:     99,
+		Columns: []collections.ProjectedColumnSlice{
+			{
+				Name:         "URL",
+				Kind:         collections.ProjectedColumnString,
+				DictArena:    arena,
+				DictOffsets:  offs,
+				DictCodesU32: []uint32{0, 1, 2, 3, 4, 5},
+			},
+		},
+	}
+	preds := []columnarFastPred{
+		{slotIdx: 0, kind: colPredDictLike, likeFast: likeFastContains, likeNeedle: []byte("alpha")},
+		{slotIdx: 0, kind: colPredDictLike, likeFast: likeFastContains, likeNeedle: []byte("beta")},
+	}
+
+	var sharedLUTMem atomic.Int64
+	const sharedCap = 40 // fits 2*16B=32B, rejects 3rd 16B combined LUT (48B > 40B)
+	pf := &columnarPreFilterSpec{
+		preCols:   []string{"URL"},
+		prePreds:  preds,
+		fullPreds: preds,
+		semantics: NullSemanticsSQL,
+		workers:   make([]columnarPreFilterWorkerState, 1),
+	}
+	pf.setMemoryBudget(&sharedLUTMem, sharedCap)
+	pf.setFailOpenOnBudget(true)
+	defer pf.release()
+
+	var partLUTs columnarPartLUTCache
+	partLUTs.setMemoryBudget(&sharedLUTMem, sharedCap)
+	defer partLUTs.release()
+
+	preFn := pf.makePreFilterFn(context.Background(), nil, 0, nil)
+	if keep, err := preFn(0, batch, nil); err != nil || !keep {
+		t.Fatalf("preFn: keep=%v err=%v", keep, err)
+	}
+	fetchedLUTs, fetchedOrder, cached := pf.consumeCachedActiveLUTs(0, batch)
+	if !cached || len(fetchedOrder) != 2 {
+		t.Fatalf("expected 2 cached active LUTs, cached=%v order=%v", cached, fetchedOrder)
+	}
+	// Part-level consume invalidated the cache entry.
+	if _, _, cachedAgain := pf.consumeCachedActiveLUTs(0, batch); cachedAgain {
+		t.Fatalf("expected second consumeCachedActiveLUTs on same part to return false")
+	}
+	// Allocating the combined LUT hits the shared 40B budget.
+	if _, err := partLUTs.ensureLUTBuf(len(preds), dictLen); !errors.Is(err, ErrMemoryLimitExceeded) {
+		t.Fatalf("expected combined LUT allocation to hit ErrMemoryLimitExceeded, got %v", err)
+	}
+	// Passing the already-fetched LUTs directly to evalColumnarDictFilterMaskWithLUTs
+	// evaluates all matching rows accurately without rebuilding LUTs.
+	got := evalColumnarDictFilterMaskWithLUTs(batch, preds, fetchedLUTs, fetchedOrder, nil)
+	want := []int{0, 2, 4}
+	if len(got) != len(want) || got[0] != want[0] || got[1] != want[1] || got[2] != want[2] {
+		t.Fatalf("evalColumnarDictFilterMaskWithLUTs = %v, want %v", got, want)
+	}
 }

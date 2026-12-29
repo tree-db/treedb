@@ -1853,6 +1853,28 @@ func copyShortPtr(dst, src unsafe.Pointer, n int) {
 	copy(unsafe.Slice((*byte)(dst), n), unsafe.Slice((*byte)(src), n))
 }
 
+// radixSelChunkCap returns the per-worker row-selection chunk capacity used by
+// bounded no-LUT/generic filter fallbacks when a query memory budget is active.
+// Returning 0 indicates an unbounded query (no MaxMemoryBytes configured).
+func radixSelChunkCap(maxMem int64, workers int) int {
+	if maxMem <= 0 {
+		return 0
+	}
+	if workers < 1 {
+		workers = 1
+	}
+	const intBytes = int64(unsafe.Sizeof(int(0)))
+	perWorkerSelBytes := maxMem / int64(8*workers)
+	capRows := int(perWorkerSelBytes / intBytes)
+	if capRows < 16 {
+		return 16
+	}
+	if capRows > 4096 {
+		return 4096
+	}
+	return capRows
+}
+
 // evalColumnarFastFilterMaskNoLUT evaluates preds directly row-by-row without
 // allocating per-dictionary LUT buffers. Unlike a generic cp.filterExpr.EvalBool
 // fallback, it honors fastPredAlwaysTrue so FilterOnlyColumns whose value slices
@@ -1863,6 +1885,35 @@ func evalColumnarFastFilterMaskNoLUT(
 	preds []columnarFastPred,
 	dstRows []int,
 	semantics NullSemantics,
+) ([]int, bool, error) {
+	return evalColumnarFastFilterMaskNoLUTCore(ctx, batch, preds, dstRows, 0, semantics, nil)
+}
+
+// evalColumnarFastFilterMaskNoLUTChunked evaluates preds row-by-row without
+// allocating LUTs, emitting matching row indices in bounded chunks of at most
+// chunkCap entries so selection memory never grows with batch size under tight
+// MaxMemoryBytes budgets.
+func evalColumnarFastFilterMaskNoLUTChunked(
+	ctx context.Context,
+	batch *collections.ProjectedColumnBatch,
+	preds []columnarFastPred,
+	chunkBuf []int,
+	chunkCap int,
+	semantics NullSemantics,
+	flush func([]int) error,
+) (bool, error) {
+	_, ok, err := evalColumnarFastFilterMaskNoLUTCore(ctx, batch, preds, chunkBuf, chunkCap, semantics, flush)
+	return ok, err
+}
+
+func evalColumnarFastFilterMaskNoLUTCore(
+	ctx context.Context,
+	batch *collections.ProjectedColumnBatch,
+	preds []columnarFastPred,
+	dstRows []int,
+	chunkCap int,
+	semantics NullSemantics,
+	flush func([]int) error,
 ) ([]int, bool, error) {
 	if ctx != nil {
 		if err := ctx.Err(); err != nil {
@@ -1910,12 +1961,49 @@ func evalColumnarFastFilterMaskNoLUT(
 		}
 		active = append(active, i)
 	}
-	if len(active) == 0 {
-		return fillAllVisibleRowIndices(batch, dstRows), true, nil
+
+	var out []int
+	if flush != nil && chunkCap > 0 {
+		if cap(dstRows) < chunkCap {
+			out = make([]int, 0, chunkCap)
+		} else {
+			out = dstRows[:0:chunkCap]
+		}
+	} else {
+		out = dstRows[:0]
 	}
 
-	out := dstRows[:0]
 	vis := batch.Visible
+	if len(active) == 0 {
+		if flush == nil || chunkCap <= 0 {
+			return fillAllVisibleRowIndices(batch, out), true, nil
+		}
+		for r := 0; r < n; r++ {
+			if r&1023 == 0 && ctx != nil {
+				if err := ctx.Err(); err != nil {
+					return nil, false, err
+				}
+			}
+			if vis != nil && !vis[r] {
+				continue
+			}
+			out = append(out, r)
+			if len(out) >= chunkCap {
+				if err := flush(out); err != nil {
+					return nil, false, err
+				}
+				out = out[:0]
+			}
+		}
+		if len(out) > 0 {
+			if err := flush(out); err != nil {
+				return nil, false, err
+			}
+			out = out[:0]
+		}
+		return out, true, nil
+	}
+
 	for r := 0; r < n; r++ {
 		if r&1023 == 0 && ctx != nil {
 			if err := ctx.Err(); err != nil {
@@ -1985,7 +2073,19 @@ func evalColumnarFastFilterMaskNoLUT(
 		}
 		if keep {
 			out = append(out, r)
+			if flush != nil && chunkCap > 0 && len(out) >= chunkCap {
+				if err := flush(out); err != nil {
+					return nil, false, err
+				}
+				out = out[:0]
+			}
 		}
+	}
+	if flush != nil && len(out) > 0 {
+		if err := flush(out); err != nil {
+			return nil, false, err
+		}
+		out = out[:0]
 	}
 	return out, true, nil
 }
@@ -18916,6 +19016,7 @@ func (cp *CompiledPlan) execRadixGroupByPass(
 		if maxMem > 0 {
 			perWorkerPreAggBudget = maxMem / int64(8*workers)
 		}
+		selChunkCap := radixSelChunkCap(maxMem, workers)
 
 		allPredsTrue := hasFastFilter && allColumnarFastPredsAlwaysTrue(batch, fastFilter, cp.opts.NullSemantics)
 		filtered := false
@@ -18924,6 +19025,11 @@ func (cp *CompiledPlan) execRadixGroupByPass(
 		if cp.filterExpr != nil && !allPredsTrue {
 			pushedDictFilter := false
 			partLUTsBudgetFailed := false
+			var (
+				fetchedLUTs     [][]uint8
+				fetchedOrder    []int
+				haveFetchedLUTs bool
+			)
 			if sameColDictFilter && validateDictFilterBatch(batch, fastFilter, cp.opts.NullSemantics) {
 				sc := &batch.Columns[plan.strKeySlot]
 				dictLen := radixDictLen(sc)
@@ -18981,6 +19087,13 @@ func (cp *CompiledPlan) execRadixGroupByPass(
 								if !(errors.Is(lutErr, ErrMemoryLimitExceeded) && lutMemCap > 0 && lutMemCap < maxMem) {
 									return lutErr
 								}
+								// Retain the already-fetched individual LUTs so the
+								// row-mask fallback below reuses them directly instead
+								// of re-consuming the invalidated PREWHERE cache or
+								// falling back to per-row string evaluation.
+								fetchedLUTs = luts
+								fetchedOrder = order
+								haveFetchedLUTs = true
 							} else {
 								copy(lut, src0)
 								anyCombined := true
@@ -19012,8 +19125,54 @@ func (cp *CompiledPlan) execRadixGroupByPass(
 			if !pushedDictFilter {
 				filtered = true
 				fastMatched := false
+				dispatchFilteredChunk := func(chunk []int) error {
+					if len(chunk) == 0 {
+						return nil
+					}
+					if hasResidualFilter {
+						if ws.scratch == nil {
+							ws.scratch = AcquireExecutorScratch(maxMem)
+							ws.scratch.EnsureTuple(cp.totalRowSlots)
+						}
+						w := 0
+						for i, r := range chunk {
+							if i&1023 == 0 {
+								if err := ctx.Err(); err != nil {
+									return err
+								}
+							}
+							fillTupleFromColumnBatch(ws.scratch.Tuple, batch.Columns, r)
+							pass, evalErr := evalResidualExprs(residualFilter, ws.scratch.Tuple, emptyMeta, &ws.scratch.RowArena, cp.opts.NullSemantics)
+							ws.scratch.RowArena.Reset()
+							if evalErr != nil {
+								return evalErr
+							}
+							if pass {
+								chunk[w] = r
+								w++
+							}
+						}
+						chunk = chunk[:w]
+						if len(chunk) == 0 {
+							return nil
+						}
+					}
+					if useLeadingKeySample {
+						chunk = filterRowsByLeadingKeySample(batch, plan.intKeys[0].colSlot, leadShift, leadSampleLimit, true, chunk, chunk[:0])
+						if len(chunk) == 0 {
+							return nil
+						}
+					} else if isSampled {
+						matchedRows.Add(int64(len(chunk)))
+					}
+					return cp.partitionBatchRadix(ctx, plan, batch, ws, store, scatterShift, activeParts, isSampled, perWorkerPreAggBudget, true, chunk, nil)
+				}
 				if hasPushedFilter {
-					if cachedLuts, cachedOrder, cached := preFilter.consumeCachedActiveLUTs(workerID, batch); cached {
+					if haveFetchedLUTs {
+						matched = evalColumnarDictFilterMaskWithLUTs(batch, fastFilter, fetchedLUTs, fetchedOrder, ws.selRows[:0])
+						ws.selRows = matched[:0]
+						fastMatched = true
+					} else if cachedLuts, cachedOrder, cached := preFilter.consumeCachedActiveLUTs(workerID, batch); cached {
 						matched = evalColumnarDictFilterMaskWithLUTs(batch, fastFilter, cachedLuts, cachedOrder, ws.selRows[:0])
 						ws.selRows = matched[:0]
 						fastMatched = true
@@ -19041,14 +19200,27 @@ func (cp *CompiledPlan) execRadixGroupByPass(
 						}
 					}
 					if !fastMatched {
-						rows, ok, err := evalColumnarFastFilterMaskNoLUT(ctx, batch, fastFilter, ws.selRows[:0], cp.opts.NullSemantics)
-						if err != nil {
-							return err
-						}
-						if ok {
-							matched = rows
-							ws.selRows = matched[:0]
-							fastMatched = true
+						if selChunkCap > 0 {
+							if cap(ws.selRows) < selChunkCap || cap(ws.selRows) > selChunkCap {
+								ws.selRows = make([]int, 0, selChunkCap)
+							}
+							ok, err := evalColumnarFastFilterMaskNoLUTChunked(ctx, batch, fastFilter, ws.selRows[:0:selChunkCap], selChunkCap, cp.opts.NullSemantics, dispatchFilteredChunk)
+							if err != nil {
+								return err
+							}
+							if ok {
+								return nil
+							}
+						} else {
+							rows, ok, err := evalColumnarFastFilterMaskNoLUT(ctx, batch, fastFilter, ws.selRows[:0], cp.opts.NullSemantics)
+							if err != nil {
+								return err
+							}
+							if ok {
+								matched = rows
+								ws.selRows = matched[:0]
+								fastMatched = true
+							}
 						}
 					}
 				}
@@ -19083,8 +19255,45 @@ func (cp *CompiledPlan) execRadixGroupByPass(
 						ws.scratch = AcquireExecutorScratch(maxMem)
 						ws.scratch.EnsureTuple(cp.totalRowSlots)
 					}
-					sel := ws.selRows[:0]
 					vis := batch.Visible
+					if selChunkCap > 0 {
+						if cap(ws.selRows) < selChunkCap || cap(ws.selRows) > selChunkCap {
+							ws.selRows = make([]int, 0, selChunkCap)
+						}
+						sel := ws.selRows[:0:selChunkCap]
+						for r := 0; r < batch.Rows; r++ {
+							if r&1023 == 0 {
+								if err := ctx.Err(); err != nil {
+									return err
+								}
+							}
+							if vis != nil && !vis[r] {
+								continue
+							}
+							fillTupleFromColumnBatch(ws.scratch.Tuple, batch.Columns, r)
+							pass, evalErr := cp.filterExpr.EvalBool(ws.scratch.Tuple, emptyMeta, &ws.scratch.RowArena, cp.opts.NullSemantics)
+							ws.scratch.RowArena.Reset()
+							if evalErr != nil {
+								return evalErr
+							}
+							if pass {
+								sel = append(sel, r)
+								if len(sel) >= selChunkCap {
+									if err := dispatchFilteredChunk(sel); err != nil {
+										return err
+									}
+									sel = sel[:0]
+								}
+							}
+						}
+						if len(sel) > 0 {
+							if err := dispatchFilteredChunk(sel); err != nil {
+								return err
+							}
+						}
+						return nil
+					}
+					sel := ws.selRows[:0]
 					for r := 0; r < batch.Rows; r++ {
 						if r&1023 == 0 {
 							if err := ctx.Err(); err != nil {
@@ -19131,7 +19340,11 @@ func (cp *CompiledPlan) execRadixGroupByPass(
 			}
 		}
 
-		return cp.partitionBatchRadix(ctx, plan, batch, ws, store, scatterShift, activeParts, isSampled, perWorkerPreAggBudget, filtered, matched, dictFilterLUT)
+		err = cp.partitionBatchRadix(ctx, plan, batch, ws, store, scatterShift, activeParts, isSampled, perWorkerPreAggBudget, filtered, matched, dictFilterLUT)
+		if selChunkCap > 0 && cap(ws.selRows) > selChunkCap {
+			ws.selRows = nil
+		}
+		return err
 	})
 	preFilter.release()
 	for _, ws := range wStates {

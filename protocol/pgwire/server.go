@@ -2708,6 +2708,13 @@ func (c *connHandler) uniquePKCol(table string) string {
 			}
 		}
 	}
+	if dc := c.lookupDocConstraints(table); dc != nil && dc.OrderedPrimaryKeyIDs {
+		for _, col := range dc.Columns {
+			if col.PrimaryKey {
+				return col.Name
+			}
+		}
+	}
 	return pkCol
 }
 
@@ -4072,8 +4079,15 @@ func (c *connHandler) promoteLocalSessionForRelease(targetDepth int) {
 
 func (c *connHandler) rewriteCreateTableDefaultEngine(sqlStr string) string {
 	eng := c.srv.cfg.DefaultEngine
-	if eng == "" || eng == "document" {
+	if eng == "" {
 		return sqlStr
+	}
+	var docFmt string
+	if eng == "document" {
+		switch f := strings.ToLower(strings.TrimSpace(string(c.srv.cfg.DefaultFormat))); f {
+		case "template-v1", "template_v1", "json", "bson":
+			docFmt = f
+		}
 	}
 	lex := tdbsql.NewLexer(sqlStr)
 	t1 := lex.Next()
@@ -4090,10 +4104,46 @@ func (c *connHandler) rewriteCreateTableDefaultEngine(sqlStr string) string {
 
 	depth := 0
 	insertPos := len(sqlStr)
+	withLParenPos := -1
+	expectWithLParen := false
+	inWithBody := false
+	expectWithKey := false
+	hasWithOpts := false
+	hasDocFormat := false
 	for {
 		tok := lex.Next()
 		if tok.Kind == tdbsql.TokError || tok.Kind == tdbsql.TokEOF {
 			break
+		}
+		if expectWithLParen {
+			expectWithLParen = false
+			if depth == 0 && tok.Kind == tdbsql.TokLParen {
+				withLParenPos = tok.Pos
+				inWithBody = true
+				expectWithKey = true
+				depth++
+				continue
+			}
+		}
+		if inWithBody && depth == 1 {
+			if tok.Kind == tdbsql.TokRParen {
+				inWithBody = false
+				depth--
+				continue
+			}
+			hasWithOpts = true
+			if expectWithKey {
+				if strings.EqualFold(strings.Trim(tok.Raw, `"`), "document_format") {
+					hasDocFormat = true
+				}
+				expectWithKey = false
+			} else if tok.Kind == tdbsql.TokComma {
+				expectWithKey = true
+			}
+			if tok.Kind == tdbsql.TokLParen {
+				depth++
+			}
+			continue
 		}
 		switch tok.Kind {
 		case tdbsql.TokLParen:
@@ -4106,9 +4156,15 @@ func (c *connHandler) rewriteCreateTableDefaultEngine(sqlStr string) string {
 			if depth == 0 && tok.Pos < insertPos {
 				insertPos = tok.Pos
 			}
+			if depth == 0 {
+				goto done
+			}
 		case tdbsql.TokWith:
 			if depth == 0 && tok.Pos < insertPos {
 				insertPos = tok.Pos
+			}
+			if depth == 0 {
+				expectWithLParen = true
 			}
 		case tdbsql.TokAs:
 			if depth == 0 && tok.Pos < insertPos {
@@ -4127,6 +4183,18 @@ func (c *connHandler) rewriteCreateTableDefaultEngine(sqlStr string) string {
 done:
 	// Prepend a newline before ENGINE so any trailing "-- ..." line comment
 	// preceding insertPos is terminated instead of swallowing the injected clause.
+	if docFmt != "" {
+		if withLParenPos >= insertPos && !hasDocFormat {
+			docFmtAssign := "document_format = '" + docFmt + "'"
+			if hasWithOpts {
+				docFmtAssign += ", "
+			}
+			return sqlStr[:insertPos] + "\n ENGINE = " + eng + " " + sqlStr[insertPos:withLParenPos+1] + docFmtAssign + sqlStr[withLParenPos+1:]
+		}
+		if withLParenPos < 0 {
+			return sqlStr[:insertPos] + "\n ENGINE = " + eng + " WITH (document_format = '" + docFmt + "') " + sqlStr[insertPos:]
+		}
+	}
 	return sqlStr[:insertPos] + "\n ENGINE = " + eng + " " + sqlStr[insertPos:]
 }
 
@@ -4388,6 +4456,14 @@ func (c *connHandler) lookupRowSchema(table string) *collections.RowSchema {
 		return nil
 	}
 	return meta.Options.RowSchema
+}
+
+func (c *connHandler) lookupDocConstraints(table string) *collections.DocumentConstraints {
+	meta, ok := c.lookupCollectionMeta(table)
+	if !ok || meta == nil {
+		return nil
+	}
+	return meta.Options.DocumentConstraints
 }
 
 func schemaOIDMap(schema *collections.RowSchema) map[string]uint32 {

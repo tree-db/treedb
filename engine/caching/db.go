@@ -12040,8 +12040,12 @@ type DB struct {
 	commandWALCleanupCoalesced         atomic.Uint64
 	commandWALCleanupCompletions       atomic.Uint64
 	commandWALCleanupRetries           atomic.Uint64
-	commandWALCleanupDeferredSince     atomic.Pointer[time.Time]
-	commandWALCleanupDeferTimeoutNanos atomic.Int64 // optional test override; 0 uses defaultCommandWALCleanupMaxDeferAge
+	commandWALCleanupDeferredSince         atomic.Pointer[time.Time]
+	commandWALCleanupDeferTimeoutNanos     atomic.Int64 // optional test override; 0 uses defaultCommandWALCleanupMaxDeferAge
+	commandWALCleanupBackoffUntilUnixNano  atomic.Int64
+	commandWALCleanupBackoffNanos          atomic.Int64
+	commandWALCleanupBackoffMinNanos       atomic.Int64 // optional test override; 0 uses commandWALCleanupRetryInterval
+	commandWALCleanupBackoffMaxNanos       atomic.Int64 // optional test override; 0 uses defaultCommandWALCleanupMaxBackoff
 
 	checkpointCutoverLastNanos    atomic.Int64
 	checkpointCutoverMaxNanos     atomic.Int64
@@ -23221,11 +23225,25 @@ func (db *DB) autoCheckpointLoop(interval time.Duration, maxWALBytes int64, idle
 	const commandWALCleanupRetryInterval = 250 * time.Millisecond
 	var cleanupRetryTimer *time.Timer
 	cleanupRetryCh := (<-chan time.Time)(nil)
-	armCleanupRetry := func() {
+	cleanupRetryDelay := func(deferred bool) time.Duration {
+		if deferred {
+			return commandWALCleanupRetryInterval
+		}
+		if until := db.commandWALCleanupBackoffUntilUnixNano.Load(); until > 0 {
+			if rem := time.Until(time.Unix(0, until)); rem > 0 {
+				return rem
+			}
+		}
+		return commandWALCleanupRetryInterval
+	}
+	armCleanupRetry := func(delay time.Duration) {
+		if delay <= 0 {
+			delay = commandWALCleanupRetryInterval
+		}
 		if cleanupRetryTimer == nil {
-			cleanupRetryTimer = time.NewTimer(commandWALCleanupRetryInterval)
+			cleanupRetryTimer = time.NewTimer(delay)
 		} else {
-			resetTimer(cleanupRetryTimer, commandWALCleanupRetryInterval)
+			resetTimer(cleanupRetryTimer, delay)
 		}
 		cleanupRetryCh = cleanupRetryTimer.C
 	}
@@ -23260,7 +23278,7 @@ func (db *DB) autoCheckpointLoop(interval time.Duration, maxWALBytes int64, idle
 			}
 			if hasCleanup {
 				if cleanupRetryCh == nil {
-					armCleanupRetry()
+					armCleanupRetry(cleanupRetryDelay(false))
 				}
 			} else {
 				disarmCleanupRetry()
@@ -23279,7 +23297,7 @@ func (db *DB) autoCheckpointLoop(interval time.Duration, maxWALBytes int64, idle
 
 	ensureDeferredCleanupRetry := func(deferred bool) {
 		if (deferred || db.commandWALCleanupPending.Load()) && cleanupRetryCh == nil {
-			armCleanupRetry()
+			armCleanupRetry(cleanupRetryDelay(deferred))
 			db.autoCheckpointTimersArmed.Store(true)
 		}
 	}
@@ -31959,12 +31977,50 @@ const defaultCommandWALCleanupMaxDeferAge = 5 * time.Second
 // are active (without consuming the pending bit). Deferral is bounded by age
 // (default 5s) and retained WAL bytes (maxWALBytes/2) so sustained overlapping
 // foreground iterators cannot starve covered WAL reclamation indefinitely.
+const (
+	defaultCommandWALCleanupBackoffMin = 250 * time.Millisecond
+	defaultCommandWALCleanupBackoffMax = 30 * time.Second
+)
+
+func (db *DB) noteCommandWALCleanupBackoff() {
+	minBackoff := time.Duration(db.commandWALCleanupBackoffMinNanos.Load())
+	if minBackoff <= 0 {
+		minBackoff = defaultCommandWALCleanupBackoffMin
+	}
+	maxBackoff := time.Duration(db.commandWALCleanupBackoffMaxNanos.Load())
+	if maxBackoff <= 0 {
+		maxBackoff = defaultCommandWALCleanupBackoffMax
+	}
+	if maxBackoff < minBackoff {
+		maxBackoff = minBackoff
+	}
+	prev := time.Duration(db.commandWALCleanupBackoffNanos.Load())
+	next := prev * 2
+	if next < minBackoff {
+		next = minBackoff
+	}
+	if next > maxBackoff {
+		next = maxBackoff
+	}
+	db.commandWALCleanupBackoffNanos.Store(int64(next))
+	db.commandWALCleanupBackoffUntilUnixNano.Store(time.Now().Add(next).UnixNano())
+}
+
+func (db *DB) resetCommandWALCleanupBackoff() {
+	db.commandWALCleanupBackoffNanos.Store(0)
+	db.commandWALCleanupBackoffUntilUnixNano.Store(0)
+}
+
 func (db *DB) runPendingCommandWALCleanup() bool {
 	if db == nil {
 		return false
 	}
 	if !db.commandWALCleanupPending.Load() {
 		db.commandWALCleanupDeferredSince.Store(nil)
+		db.resetCommandWALCleanupBackoff()
+		return false
+	}
+	if until := db.commandWALCleanupBackoffUntilUnixNano.Load(); until > 0 && time.Now().UnixNano() < until {
 		return false
 	}
 	if db.activeForegroundIterators.Load() > 0 {
@@ -31993,6 +32049,7 @@ func (db *DB) runPendingCommandWALCleanup() bool {
 	}
 	maintainer, ok := db.backend.(backendDeferredCoveredPrefixMaintainer)
 	if !ok {
+		db.noteCommandWALCleanupBackoff()
 		db.commandWALCleanupPending.Store(true)
 		db.commandWALCleanupRetries.Add(1)
 		return false
@@ -32004,6 +32061,7 @@ func (db *DB) runPendingCommandWALCleanup() bool {
 	db.checkpointStageCommandWALPostReleaseCleanup.record(time.Since(start))
 	db.commandWALCleanupActive.Store(false)
 	if err != nil || !complete {
+		db.noteCommandWALCleanupBackoff()
 		db.commandWALCleanupPending.Store(true)
 		db.commandWALCleanupRetries.Add(1)
 		if err != nil {
@@ -32012,6 +32070,7 @@ func (db *DB) runPendingCommandWALCleanup() bool {
 		return false
 	}
 	db.commandWALCleanupDeferredSince.Store(nil)
+	db.resetCommandWALCleanupBackoff()
 	db.commandWALCleanupCompletions.Add(1)
 	return false
 }

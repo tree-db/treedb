@@ -586,4 +586,75 @@ func TestAutoCheckpointLoop_CommandWALCleanupDeferralBoundedUnderSustainedIterat
 			t.Fatalf("expected retained WAL bytes >= maxWALBytes/2 to override iterator deferral")
 		}
 	})
+
+	t.Run("incomplete_backend_applies_capped_backoff_and_resets_on_success", func(t *testing.T) {
+		backend := &deferredCleanupTestBackend{MockBackend: NewMockBackend()}
+		backend.incompleteFirstN.Store(1000) // persistently incomplete while pinned
+		db, err := Open(t.TempDir(), backend, Options{
+			AllowUnsafe:        true,
+			ExternalCommandWAL: true,
+		})
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		defer func() {
+			if err := db.Close(); err != nil {
+				t.Fatalf("Close: %v", err)
+			}
+		}()
+
+		db.SetAutoCheckpointWALBytesHooks(func() int64 { return 0 }, nil)
+		db.commandWALCleanupBackoffMinNanos.Store(int64(80 * time.Millisecond))
+		db.commandWALCleanupBackoffMaxNanos.Store(int64(320 * time.Millisecond))
+		db.StartAutoCheckpoint(0, 64<<20, 0)
+
+		db.requestCommandWALCleanup()
+		// Wait for attempt 1 (immediate -> sets 80ms backoff).
+		deadline := time.Now().Add(time.Second)
+		for time.Now().Before(deadline) && backend.cleanupCalls.Load() < 1 {
+			time.Sleep(5 * time.Millisecond)
+		}
+		if got := backend.cleanupCalls.Load(); got != 1 {
+			t.Fatalf("expected attempt 1 immediately, got %d", got)
+		}
+		// Repeated worker wakeups during the active backoff window must NOT
+		// invoke the backend cleanup lock.
+		for i := 0; i < 5; i++ {
+			db.wakeAutoCheckpointWorker()
+			time.Sleep(5 * time.Millisecond)
+		}
+		if got := backend.cleanupCalls.Load(); got != 1 {
+			t.Fatalf("expected wakeups during backoff to skip backend cleanup, got %d calls", got)
+		}
+
+		// Wait through attempt 2 (after 80ms -> sets 160ms backoff) and verify
+		// backoff grew and stays bounded by 320ms.
+		deadline = time.Now().Add(time.Second)
+		for time.Now().Before(deadline) && backend.cleanupCalls.Load() < 2 {
+			time.Sleep(10 * time.Millisecond)
+		}
+		if got := backend.cleanupCalls.Load(); got < 2 {
+			t.Fatalf("expected attempt 2 after initial backoff, got %d", got)
+		}
+		if gotBackoff := time.Duration(db.commandWALCleanupBackoffNanos.Load()); gotBackoff < 160*time.Millisecond || gotBackoff > 320*time.Millisecond {
+			t.Fatalf("expected doubled capped backoff in [160ms, 320ms], got %v", gotBackoff)
+		}
+
+		// Clear the persistent blocker; the next retry completes and resets backoff to 0.
+		backend.incompleteFirstN.Store(0)
+		beforeCompletions := db.commandWALCleanupCompletions.Load()
+		deadline = time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) && db.commandWALCleanupCompletions.Load() <= beforeCompletions {
+			time.Sleep(15 * time.Millisecond)
+		}
+		if db.commandWALCleanupCompletions.Load() <= beforeCompletions {
+			t.Fatalf("expected cleanup completion after blocker cleared; calls=%d pending=%v", backend.cleanupCalls.Load(), db.commandWALCleanupPending.Load())
+		}
+		if got := db.commandWALCleanupBackoffNanos.Load(); got != 0 {
+			t.Fatalf("expected backoff reset to 0 after successful cleanup, got %v", time.Duration(got))
+		}
+		if got := db.commandWALCleanupBackoffUntilUnixNano.Load(); got != 0 {
+			t.Fatalf("expected backoff deadline reset to 0 after successful cleanup, got %d", got)
+		}
+	})
 }

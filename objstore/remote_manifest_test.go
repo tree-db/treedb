@@ -2527,6 +2527,212 @@ func TestPublishManifestConditional_VersionedMissingETagRecovers(t *testing.T) {
 	}
 }
 
+type missingETagVRBackend struct {
+	inner           *MemoryBackend
+	returnWeakETag  bool
+	returnEmptyETag bool
+	missingPutMatch func(op, key string) bool
+	putIfMatchCount int
+}
+
+func (b *missingETagVRBackend) Put(ctx context.Context, key string, data []byte, ct string) error {
+	return b.inner.Put(ctx, key, data, ct)
+}
+func (b *missingETagVRBackend) Get(ctx context.Context, key string) ([]byte, error) {
+	return b.inner.Get(ctx, key)
+}
+func (b *missingETagVRBackend) GetRange(ctx context.Context, key string, off, n int64) ([]byte, error) {
+	return b.inner.GetRange(ctx, key, off, n)
+}
+func (b *missingETagVRBackend) Stat(ctx context.Context, key string) (ObjectMeta, error) {
+	meta, err := b.inner.Stat(ctx, key)
+	if err == nil {
+		if b.returnEmptyETag {
+			meta.ETag = ""
+		} else if b.returnWeakETag {
+			meta.ETag = `W/"weak-etag"`
+		}
+	}
+	return meta, err
+}
+func (b *missingETagVRBackend) List(ctx context.Context, prefix, cursor string, limit int) (ListPage, error) {
+	return b.inner.List(ctx, prefix, cursor, limit)
+}
+func (b *missingETagVRBackend) Delete(ctx context.Context, key string) error {
+	return b.inner.Delete(ctx, key)
+}
+func (b *missingETagVRBackend) PutIfAbsent(ctx context.Context, key string, data []byte, ct string) (string, error) {
+	etag, err := b.inner.PutIfAbsent(ctx, key, data, ct)
+	if err != nil {
+		return "", err
+	}
+	if b.missingPutMatch != nil && b.missingPutMatch("PutIfAbsent", key) {
+		return "", ErrConditionalPutMissingETag
+	}
+	return etag, nil
+}
+func (b *missingETagVRBackend) PutIfMatch(ctx context.Context, key string, data []byte, ct, expectedETag string) (string, error) {
+	etag, err := b.inner.PutIfMatch(ctx, key, data, ct, expectedETag)
+	if err != nil {
+		return "", err
+	}
+	b.putIfMatchCount++
+	if b.missingPutMatch != nil && b.missingPutMatch("PutIfMatch", key) {
+		return "", ErrConditionalPutMissingETag
+	}
+	return etag, nil
+}
+func (b *missingETagVRBackend) SelfVerifiesRange() bool { return true }
+func (b *missingETagVRBackend) GetRangeVerified(ctx context.Context, key string, off, n, expectedSize int64, expectedETag string) (RangeResponse, error) {
+	rr, err := b.inner.GetRangeVerified(ctx, key, off, n, expectedSize, expectedETag)
+	if err == nil {
+		if b.returnEmptyETag {
+			rr.ETag = ""
+		} else if b.returnWeakETag {
+			rr.ETag = `W/"weak-etag"`
+		}
+	}
+	return rr, err
+}
+func (b *missingETagVRBackend) GetWithETag(ctx context.Context, key string) ([]byte, string, error) {
+	return b.GetWithETagRouted(ctx, key)
+}
+func (b *missingETagVRBackend) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	data, etag, err := b.inner.GetWithETag(ctx, key)
+	if err == nil {
+		if b.returnEmptyETag {
+			etag = ""
+		} else if b.returnWeakETag {
+			etag = `W/"weak-etag"`
+		}
+	}
+	return data, etag, err
+}
+
+func TestPublishSnapshot_OrdinaryMissingETagVRRequiresStrongETag(t *testing.T) {
+	// PRRT_kwDOWSOVKs7J35i6: ordinary staging on a VerifiedRangeBackend after
+	// ErrConditionalPutMissingETag rejects empty/weak recovery ETags and
+	// accepts a strong recovery ETag.
+	ctx := context.Background()
+	localDir := t.TempDir()
+	vlogDir := filepath.Join(localDir, "value_vlog")
+	if err := os.MkdirAll(vlogDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(localDir, "index.db"), []byte("idx-vr-missing"), 0o644); err != nil {
+		t.Fatalf("WriteFile index.db: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(vlogDir, "value-l255-000001.log"), []byte("seg-vr-missing"), 0o644); err != nil {
+		t.Fatalf("WriteFile seg: %v", err)
+	}
+	missingSeg := func(op, key string) bool {
+		return op == "PutIfAbsent" && strings.Contains(key, "value-l255-000001.log")
+	}
+	for _, tc := range []struct {
+		name      string
+		weak      bool
+		empty     bool
+		wantError bool
+	}{
+		{name: "empty_fails", empty: true, wantError: true},
+		{name: "weak_fails", weak: true, wantError: true},
+		{name: "strong_succeeds", wantError: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b := &missingETagVRBackend{
+				inner:           NewMemoryBackend(),
+				returnWeakETag:  tc.weak,
+				returnEmptyETag: tc.empty,
+				missingPutMatch: missingSeg,
+			}
+			m, err := StageIncrementalSnapshot(ctx, nil, localDir, b, "pfx", nil, PublishOptions{
+				SnapshotID:  "snap-vr-missing-" + tc.name,
+				Concurrency: 1,
+			})
+			if tc.wantError {
+				if err == nil || !errors.Is(err, ErrPreconditionFailed) {
+					t.Fatalf("err=%v, want ErrPreconditionFailed", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("StageIncrementalSnapshot: %v", err)
+			}
+			if len(m.RemoteSegments) != 1 || !isStrongETag(m.RemoteSegments[0].ETag) {
+				t.Fatalf("RemoteSegments=%+v, want 1 segment with strong ETag", m.RemoteSegments)
+			}
+		})
+	}
+}
+
+func TestPublishManifestConditional_PointerAndLeaseMissingETagRecovers(t *testing.T) {
+	// Cross-file manifest.go:2629/2695/2741/2776: recover strong ETag on
+	// initial pointer PutIfAbsent, fenced lease acquire PutIfMatch, and final
+	// pointer PutIfMatch without triggering deferred lease rollback.
+	ctx := context.Background()
+	b := &missingETagVRBackend{
+		inner: NewMemoryBackend(),
+		missingPutMatch: func(op, key string) bool {
+			return strings.HasSuffix(key, "/"+DefaultManifestFileName)
+		},
+	}
+	m1 := &SnapshotManifest{
+		SchemaVersion: SnapshotManifestSchemaVersion,
+		SnapshotID:    "snap-ptr-missing-1",
+		MetaFile:      "snapshots/snap-ptr-missing-1/meta.tar.zst",
+		MetaSHA256:    sha256HexBytes([]byte("meta-ptr-1")),
+		MetaBytes:     int64(len("meta-ptr-1")),
+	}
+	etag1, err := PublishManifestConditional(ctx, b, "pfx", m1, "")
+	if err != nil || !isStrongETag(etag1) {
+		t.Fatalf("initial PublishManifestConditional got=(%q, %v), want strong ETag", etag1, err)
+	}
+	m2 := &SnapshotManifest{
+		SchemaVersion: SnapshotManifestSchemaVersion,
+		SnapshotID:    "snap-ptr-missing-2",
+		MetaFile:      "snapshots/snap-ptr-missing-2/meta.tar.zst",
+		MetaSHA256:    sha256HexBytes([]byte("meta-ptr-2")),
+		MetaBytes:     int64(len("meta-ptr-2")),
+	}
+	etag2, err := PublishManifestConditional(ctx, b, "pfx", m2, etag1)
+	if err != nil || !isStrongETag(etag2) {
+		t.Fatalf("fenced PublishManifestConditional got=(%q, %v), want strong ETag", etag2, err)
+	}
+	// Exactly 2 PutIfMatch calls: lease acquire + final commit (NO rollback!).
+	if b.putIfMatchCount != 2 {
+		t.Fatalf("putIfMatchCount=%d, want 2 (lease acquire + final commit, no rollback)", b.putIfMatchCount)
+	}
+}
+
+func TestGarbageCollectRemote_LeaseAcquireAndReleaseMissingETagRecovers(t *testing.T) {
+	// Cross-file gc.go:627-644: GC lease acquire recovers strong ETag via
+	// recoverCommittedPointerETag and release treats ErrConditionalPutMissingETag
+	// as committed success.
+	ctx := context.Background()
+	b := &missingETagVRBackend{
+		inner: NewMemoryBackend(),
+		missingPutMatch: func(op, key string) bool {
+			return op == "PutIfMatch" && strings.HasSuffix(key, "/"+DefaultManifestFileName)
+		},
+	}
+	m := &SnapshotManifest{
+		SchemaVersion: SnapshotManifestSchemaVersion,
+		SnapshotID:    "snap-gc-missing-1",
+		MetaFile:      "snapshots/snap-gc-missing-1/meta.tar.zst",
+		MetaSHA256:    sha256HexBytes([]byte("meta-gc-1")),
+		MetaBytes:     int64(len("meta-gc-1")),
+	}
+	if _, err := PublishManifestConditional(ctx, b, "pfx", m, ""); err != nil {
+		t.Fatalf("PublishManifestConditional: %v", err)
+	}
+	if _, err := GarbageCollectRemote(ctx, b, "pfx", GCOptions{KeepRecentSnapshots: 1}); err != nil {
+		t.Fatalf("GarbageCollectRemote: %v", err)
+	}
+	if b.putIfMatchCount != 2 {
+		t.Fatalf("putIfMatchCount=%d, want 2 (acquire + release)", b.putIfMatchCount)
+	}
+}
+
 func TestFSBackend_ObjectETagFromFileCtx_RejectsSizeChanges(t *testing.T) {
 	root := t.TempDir()
 	b, err := NewFSBackend(root)

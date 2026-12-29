@@ -2021,9 +2021,9 @@ func StageIncrementalSnapshot(ctx context.Context, d *treedb.DB, localDir string
 					}
 					if putErr == nil || errors.Is(putErr, ErrConditionalPutMissingETag) {
 						putETag = normalizeETag(putETag)
-						needStrong := expected != nil && requireRangeETag
-						if (needStrong && !isStrongETag(putETag)) || errors.Is(putErr, ErrConditionalPutMissingETag) {
-							verifiedETag, verifyErr := verifyExistingRemoteObjectSHA256(workCtx, authBackend, fullKey, size, sha, ObjectMeta{}, false, needStrong)
+						missingETag := errors.Is(putErr, ErrConditionalPutMissingETag)
+						if missingETag || (expected != nil && requireRangeETag && !isStrongETag(putETag)) {
+							verifiedETag, verifyErr := verifyExistingRemoteObjectSHA256(workCtx, authBackend, fullKey, size, sha, ObjectMeta{}, false, conflictRequireETag)
 							if verifyErr != nil {
 								return RemoteObjectRef{}, fmt.Errorf("objstore: verify uploaded object %q after missing/weak ETag: %w", fullKey, verifyErr)
 							}
@@ -2042,9 +2042,9 @@ func StageIncrementalSnapshot(ctx context.Context, d *treedb.DB, localDir string
 						fbETag, fbErr := putIfAbsentWithConflictRetry(workCtx, authCond, fullKey, raw, "application/octet-stream")
 						if fbErr == nil || errors.Is(fbErr, ErrConditionalPutMissingETag) {
 							fbETag = normalizeETag(fbETag)
-							needStrong := expected != nil && requireRangeETag
-							if (needStrong && !isStrongETag(fbETag)) || errors.Is(fbErr, ErrConditionalPutMissingETag) {
-								verifiedETag, verifyErr := verifyExistingRemoteObjectSHA256(workCtx, authBackend, fullKey, size, sha, ObjectMeta{}, false, needStrong)
+							missingETag := errors.Is(fbErr, ErrConditionalPutMissingETag)
+							if missingETag || (expected != nil && requireRangeETag && !isStrongETag(fbETag)) {
+								verifiedETag, verifyErr := verifyExistingRemoteObjectSHA256(workCtx, authBackend, fullKey, size, sha, ObjectMeta{}, false, conflictRequireETag)
 								if verifyErr != nil {
 									return RemoteObjectRef{}, fmt.Errorf("objstore: verify uploaded object %q after missing/weak ETag: %w", fullKey, verifyErr)
 								}
@@ -2156,9 +2156,9 @@ func StageIncrementalSnapshot(ctx context.Context, d *treedb.DB, localDir string
 			putETag, putErr := putIfAbsentWithConflictRetry(workCtx, authCond, fullKey, raw, "application/octet-stream")
 			if putErr == nil || errors.Is(putErr, ErrConditionalPutMissingETag) {
 				putETag = normalizeETag(putETag)
-				needStrong := expected != nil && requireRangeETag
-				if (needStrong && !isStrongETag(putETag)) || errors.Is(putErr, ErrConditionalPutMissingETag) {
-					verifiedETag, verifyErr := verifyExistingRemoteObjectSHA256(workCtx, authBackend, fullKey, int64(len(raw)), sha, ObjectMeta{}, false, needStrong)
+				missingETag := errors.Is(putErr, ErrConditionalPutMissingETag)
+				if missingETag || (expected != nil && requireRangeETag && !isStrongETag(putETag)) {
+					verifiedETag, verifyErr := verifyExistingRemoteObjectSHA256(workCtx, authBackend, fullKey, int64(len(raw)), sha, ObjectMeta{}, false, conflictRequireETag)
 					if verifyErr != nil {
 						return RemoteObjectRef{}, fmt.Errorf("objstore: verify uploaded object %q after missing/weak ETag: %w", fullKey, verifyErr)
 					}
@@ -2627,6 +2627,10 @@ func PublishManifestConditional(ctx context.Context, backend ConditionalBackend,
 			}
 		}
 		newETag, err = backend.PutIfAbsent(ctx, pointerKey, versionedJSON, "application/json")
+		if errors.Is(err, ErrConditionalPutMissingETag) {
+			b, _ := backend.(Backend)
+			newETag, err = recoverCommittedPointerETag(ctx, b, pointerKey, versionedJSON)
+		}
 		if err != nil {
 			return "", fmt.Errorf("objstore: publish pointer manifest %q: %w", pointerKey, err)
 		}
@@ -2692,6 +2696,10 @@ func PublishManifestConditional(ctx context.Context, backend ConditionalBackend,
 		// Commit pointerKey directly via PutIfMatch without calling
 		// PutIfAbsent(versionedKey), so any intervening GC fails this CAS cleanly.
 		newETag, err = backend.PutIfMatch(ctx, pointerKey, pointerJSON, "application/json", expected)
+		if errors.Is(err, ErrConditionalPutMissingETag) {
+			b, _ := backend.(Backend)
+			newETag, err = recoverCommittedPointerETag(ctx, b, pointerKey, pointerJSON)
+		}
 		if err != nil {
 			return "", fmt.Errorf("objstore: publish pointer manifest %q: %w", pointerKey, err)
 		}
@@ -2739,6 +2747,10 @@ func PublishManifestConditional(ctx context.Context, backend ConditionalBackend,
 	}
 
 	pubFenceETag, err := backend.PutIfMatch(ctx, pointerKey, fencedCurJSON, "application/json", expected)
+	if errors.Is(err, ErrConditionalPutMissingETag) {
+		b, _ := backend.(Backend)
+		pubFenceETag, err = recoverCommittedPointerETag(ctx, b, pointerKey, fencedCurJSON)
+	}
 	if err != nil {
 		return "", fmt.Errorf("objstore: acquire publish lease on %q: %w", pointerKey, err)
 	}
@@ -2754,7 +2766,7 @@ func PublishManifestConditional(ctx context.Context, backend ConditionalBackend,
 		}
 		releaseCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 		defer cancel()
-		if _, relErr := backend.PutIfMatch(releaseCtx, pointerKey, unfencedCurJSON, "application/json", pubFenceETag); relErr != nil && retErr == nil {
+		if _, relErr := backend.PutIfMatch(releaseCtx, pointerKey, unfencedCurJSON, "application/json", pubFenceETag); relErr != nil && !errors.Is(relErr, ErrConditionalPutMissingETag) && retErr == nil {
 			retErr = fmt.Errorf("objstore: release publish lease on %q: %w", pointerKey, relErr)
 		}
 	}()
@@ -2781,11 +2793,102 @@ func PublishManifestConditional(ctx context.Context, backend ConditionalBackend,
 		return "", fmt.Errorf("objstore: publish lease %q expired at %s before committing %q: %w", pubLeaseID, pubLeaseExpires.Format(time.RFC3339Nano), pointerKey, ErrPreconditionFailed)
 	}
 	newETag, err = backend.PutIfMatch(ctx, pointerKey, pointerJSON, "application/json", pubFenceETag)
+	if errors.Is(err, ErrConditionalPutMissingETag) {
+		committed = true
+		b, _ := backend.(Backend)
+		newETag, err = recoverCommittedPointerETag(ctx, b, pointerKey, pointerJSON)
+		if err != nil {
+			return "", fmt.Errorf("objstore: publish pointer manifest %q: %w", pointerKey, err)
+		}
+		return newETag, nil
+	}
 	if err != nil {
 		return "", fmt.Errorf("objstore: publish pointer manifest %q: %w", pointerKey, err)
 	}
 	committed = true
 	return newETag, nil
+}
+
+// recoverCommittedPointerETag recovers a strong ETag after a conditional PUT
+// committed (2xx) without returning an ETag header. It always reads from the
+// authoritative primary backend (never a failover mirror), verifies exact byte
+// equality against expectedBytes, and requires a strong ETag.
+func recoverCommittedPointerETag(ctx context.Context, b Backend, key string, expectedBytes []byte) (string, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
+	}
+	if b == nil {
+		return "", fmt.Errorf("objstore: recover ETag for %q: nil backend: %w", key, ErrConditionalPutMissingETag)
+	}
+	ctx = withPrimaryOnlyReads(ctx)
+	primary, didUnwrap, err := unwrapPrimaryForVerify(b)
+	if err != nil {
+		return "", fmt.Errorf("objstore: recover ETag for %q: %w", key, err)
+	}
+	if didUnwrap {
+		b = primary
+	}
+	var (
+		got     []byte
+		etag    string
+		readErr error
+	)
+	wantLen := int64(len(expectedBytes))
+	readBounded := func(rc io.ReadCloser) ([]byte, error) {
+		defer func() { _ = rc.Close() }()
+		return readAllWithSizeHint(io.LimitReader(newCtxReader(ctx, rc), wantLen+1), wantLen)
+	}
+	resolved := false
+	if hb, ok := b.(*HTTPBackend); ok {
+		var rc io.ReadCloser
+		rc, etag, readErr = hb.OpenGetWithETag(ctx, key)
+		if readErr == nil {
+			got, readErr = readBounded(rc)
+		}
+		resolved = true
+	}
+	if !resolved {
+		if rs, ok := b.(RoutedStreamGetWithETagBackend); ok {
+			var rc io.ReadCloser
+			rc, etag, readErr = rs.OpenGetWithETagRouted(ctx, key)
+			if readErr == nil {
+				got, readErr = readBounded(rc)
+				resolved = true
+			} else if !errors.Is(readErr, errors.ErrUnsupported) {
+				resolved = true
+			}
+		}
+	}
+	if !resolved {
+		if rgwe, ok := b.(RoutedGetWithETagBackend); ok {
+			got, etag, readErr = rgwe.GetWithETagRouted(ctx, key)
+			if !errors.Is(readErr, errors.ErrUnsupported) {
+				resolved = true
+			}
+		}
+	}
+	if !resolved {
+		if gwe, ok := isKnownGetWithETagBackend(b); ok {
+			got, etag, readErr = gwe.GetWithETag(ctx, key)
+			resolved = true
+		}
+	}
+	if !resolved {
+		return "", fmt.Errorf("objstore: recover ETag for %q requires an authoritative ETag-bearing read: %w", key, ErrConditionalPutMissingETag)
+	}
+	if readErr != nil {
+		return "", fmt.Errorf("objstore: recover ETag for %q: %w", key, readErr)
+	}
+	if !bytes.Equal(got, expectedBytes) {
+		return "", fmt.Errorf("objstore: committed object %q changed before ETag recovery: %w", key, ErrPreconditionFailed)
+	}
+	etag = normalizeETag(etag)
+	if !isStrongETag(etag) {
+		return "", fmt.Errorf("objstore: recover ETag for %q returned non-strong ETag %q: %w", key, etag, ErrConditionalPutMissingETag)
+	}
+	return etag, nil
 }
 
 func validateManifest(m *SnapshotManifest) error {

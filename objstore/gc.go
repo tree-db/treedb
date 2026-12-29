@@ -625,6 +625,9 @@ func GarbageCollectRemote(ctx context.Context, backend Backend, prefix string, o
 		}
 
 		fencedETag, fenceErr := cb.PutIfMatch(ctx, liveManifestKey, fencedJSON, "application/json", liveETag)
+		if errors.Is(fenceErr, ErrConditionalPutMissingETag) {
+			fencedETag, fenceErr = recoverCommittedPointerETag(ctx, authBackend, liveManifestKey, fencedJSON)
+		}
 		if fenceErr != nil {
 			return GCStats{}, fmt.Errorf("objstore: gc acquire lease on %q: %w", liveManifestKey, fenceErr)
 		}
@@ -639,7 +642,7 @@ func GarbageCollectRemote(ctx context.Context, backend Backend, prefix string, o
 			}
 			releaseCtx, cancel := dst.WithTimeout(world, context.WithoutCancel(ctx), 10*time.Second)
 			defer cancel()
-			if _, relErr := cb.PutIfMatch(releaseCtx, liveManifestKey, unfencedJSON, "application/json", fencedETag); relErr != nil && retErr == nil {
+			if _, relErr := cb.PutIfMatch(releaseCtx, liveManifestKey, unfencedJSON, "application/json", fencedETag); relErr != nil && !errors.Is(relErr, ErrConditionalPutMissingETag) && retErr == nil {
 				retErr = fmt.Errorf("objstore: gc release lease on %q: %w", liveManifestKey, relErr)
 			}
 		}()

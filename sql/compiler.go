@@ -1372,7 +1372,7 @@ func (c *selectCompiler) lowerExprWithGroup(e Expr, inPostGroup bool, groupKeyNa
 				}
 			}
 			if needsLiteralExtract {
-				baseExpr = makeJSONExtractKeysExpr(query.Field(c.joinAlias), fParts)
+				baseExpr = makeJSONExtractKeysStrictExpr(query.Field(c.joinAlias), fParts)
 			} else {
 				baseExpr = query.Field(c.joinAlias + "." + strings.Join(fParts, "."))
 			}
@@ -1394,7 +1394,7 @@ func (c *selectCompiler) lowerExprWithGroup(e Expr, inPostGroup bool, groupKeyNa
 		// from the primary document "_doc" with literal key segments instead.
 		if len(parts) > 0 && c.matchesPrimaryQualifier(n.Parts) &&
 			((c.joinAlias != "" && parts[0] == c.joinAlias) || (c.unnestAlias != "" && parts[0] == c.unnestAlias)) {
-			baseExpr := makeJSONExtractKeysExpr(query.Field("_doc"), parts)
+			baseExpr := makeJSONExtractKeysStrictExpr(query.Field("_doc"), parts)
 			if len(parts) == 1 {
 				if castTarget, needsDecode := rowSchemaArrayReadDecodeTarget(c.meta.Options.RowSchema, parts[0]); needsDecode {
 					return query.Call("CAST", baseExpr, query.Lit(query.StringValue(castTarget))), nil
@@ -2691,10 +2691,11 @@ func (c *selectCompiler) resolveIdentProjectorPath(id *IdentExpr) string {
 		}
 		return escapeRowFieldProjectorPathForMeta(c.meta, name)
 	}
-	// Bare foreign table/alias or unnest alias reference (e.g. SELECT rhs FROM l JOIN rhs AS r):
-	// resolve directly to the join/unnest alias before primary column escaping.
+	// Bare foreign table/alias or unnest alias reference (e.g. SELECT r FROM l JOIN rhs AS r):
+	// resolve directly to the join/unnest alias before primary column escaping,
+	// without letting an aliased join's physical table name shadow a declared primary column.
 	if len(id.Parts) == 1 {
-		if (c.joinAlias != "" && id.Parts[0] == c.joinAlias) || c.isForeignPrefix(id.Parts[0]) {
+		if c.isBareForeignRef(id.Parts[0]) {
 			return c.joinAlias
 		}
 		if c.unnestAlias != "" && id.Parts[0] == c.unnestAlias {
@@ -3527,6 +3528,19 @@ func (c *selectCompiler) resolveUnnestBinding() (isJoin bool, fieldParts []strin
 	return false, []string{stripped}, false
 }
 
+func (c *selectCompiler) isBareForeignRef(name string) bool {
+	if name == "" {
+		return false
+	}
+	if c.joinAlias != "" && name == c.joinAlias {
+		return true
+	}
+	if metaHasDeclaredColumn(c.meta, name) {
+		return false
+	}
+	return c.isForeignPrefix(name)
+}
+
 func (c *selectCompiler) exprReferencesForeign(e Expr) bool {
 	if e == nil || (c.joinAlias == "" && c.joinTable == "") {
 		return false
@@ -3537,7 +3551,7 @@ func (c *selectCompiler) exprReferencesForeign(e Expr) bool {
 			return false
 		}
 		if len(n.Parts) == 1 {
-			return c.isForeignPrefix(n.Parts[0])
+			return c.isBareForeignRef(n.Parts[0])
 		}
 		_, isForeign := c.matchJoinFieldSegments(n)
 		return isForeign
@@ -3602,7 +3616,7 @@ func (c *selectCompiler) collectForeignFields(e Expr) {
 	case *IdentExpr:
 		if fParts, ok := c.matchJoinFieldSegments(n); ok {
 			c.recordJoinFieldSegments(fParts)
-		} else if len(n.Parts) == 1 && ((c.joinAlias != "" && n.Parts[0] == c.joinAlias) || c.isForeignPrefix(n.Parts[0])) {
+		} else if len(n.Parts) == 1 && c.isBareForeignRef(n.Parts[0]) {
 			c.joinNeedsFullObj = true
 		}
 	case *JSONPathExpr:
@@ -3619,7 +3633,7 @@ func (c *selectCompiler) collectForeignFields(e Expr) {
 				}
 				return
 			}
-			if len(id.Parts) == 1 && ((c.joinAlias != "" && id.Parts[0] == c.joinAlias) || c.isForeignPrefix(id.Parts[0])) {
+			if len(id.Parts) == 1 && c.isBareForeignRef(id.Parts[0]) {
 				if len(n.Path) == 0 {
 					c.joinNeedsFullObj = true
 				} else {

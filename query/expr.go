@@ -3079,6 +3079,9 @@ func (ce *CompiledExpr) evalFunc(tuple []Value, meta RowMeta, arena *ByteArena, 
 			return res, nil
 		}
 		if !reparseStrings {
+			if src.Kind == KindBytes {
+				return extractLiteralJSONKeys(src.Bytes, keys, arena, false)
+			}
 			return NullValue(), nil
 		}
 		if src.Kind != KindString && src.Kind != KindBytes {

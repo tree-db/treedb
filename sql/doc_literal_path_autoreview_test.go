@@ -2578,6 +2578,13 @@ func TestDocLiteralPath_AutoreviewRound3Regressions(t *testing.T) {
 	//    joined explicit `AS doc` not shadowed by left physical table `doc`, extended JOIN ON
 	//    `l.payload."a.b"`, and lateral join preserving qualIndex.
 	t.Run("round4_postjoin_unnest_returning_doc_and_lateral_qual", func(t *testing.T) {
+		// Ensure `doc` table exists even when this subtest is executed standalone.
+		if _, err := db.Exec(`CREATE TABLE IF NOT EXISTS doc (id INT PRIMARY KEY, city TEXT, doc JSONB) ENGINE = document WITH (document_format = 'json')`); err != nil {
+			t.Fatalf("CREATE TABLE IF NOT EXISTS doc: %v", err)
+		}
+		if _, err := db.Exec(`INSERT INTO doc (id, city, doc) VALUES (1, 'row1', '{"city":"col1"}') ON CONFLICT DO NOTHING`); err != nil {
+			t.Fatalf("INSERT doc row 1: %v", err)
+		}
 		// 7a. Physical table `doc` (with declared `doc` col) aliased `l` joined with
 		//     `other AS doc`: `doc->>'city'` must read `other`'s row, NOT `l`'s `doc` column.
 		if _, err := db.Exec(`CREATE TABLE other_doc_rhs (id INT PRIMARY KEY, city TEXT)`); err != nil {
@@ -3215,6 +3222,140 @@ func TestDocLiteralPath_Autoreview6551485427(t *testing.T) {
 		}
 		if gotLit != "literal" || gotTag != "ok" {
 			t.Fatalf("got (lit=%q, tag=%q), want (literal, ok)", gotLit, gotTag)
+		}
+	})
+
+	// 8. Strict traversal for literal joined-field identifiers (no intermediate string reparse).
+	t.Run("strict_joined_field_no_string_reparse", func(t *testing.T) {
+		if _, err := db.Exec(`CREATE TABLE sj_lhs (id INT PRIMARY KEY)`); err != nil {
+			t.Fatalf("CREATE sj_lhs: %v", err)
+		}
+		if _, err := db.Exec(`INSERT INTO sj_lhs VALUES (1)`); err != nil {
+			t.Fatalf("INSERT sj_lhs: %v", err)
+		}
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+			Name: "sj_rhs",
+			Options: collections.CollectionOptions{
+				Engine:         collections.EngineDocument,
+				DocumentFormat: collections.DocumentFormatJSON,
+			},
+		}); err != nil {
+			t.Fatalf("CreateCollection sj_rhs: %v", err)
+		}
+		rc, _ := mgr.OpenCollection("sj_rhs")
+		if _, err := rc.Insert([]byte("r1"), []byte(`{"id":1,"a\\b":"{\"c\":7}"}`)); err != nil {
+			t.Fatalf("Insert sj_rhs: %v", err)
+		}
+		var vNative, vExt stdsql.NullInt64
+		var rn int64
+		if err := db.QueryRow(`SELECT r."a\b".c + 0 FROM sj_lhs AS l JOIN sj_rhs AS r ON l.id = r.id`).Scan(&vNative); err != nil {
+			t.Fatalf("native joined literal ident: %v", err)
+		}
+		if err := db.QueryRow(`SELECT r."a\b".c + 0, row_number() OVER () FROM sj_lhs AS l JOIN sj_rhs AS r ON l.id = r.id`).Scan(&vExt, &rn); err != nil {
+			t.Fatalf("extended joined literal ident: %v", err)
+		}
+		if vNative.Valid || vExt.Valid {
+			t.Fatalf("expected NULL on both native and extended for intermediate string, got native=%+v ext=%+v", vNative, vExt)
+		}
+	})
+
+	// 9. Schemaless quoted dotted-path fallback in extended/window executor matches native.
+	t.Run("schemaless_quoted_dotted_path_window_parity", func(t *testing.T) {
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+			Name: "sl_dot_items",
+			Options: collections.CollectionOptions{
+				Engine:         collections.EngineDocument,
+				DocumentFormat: collections.DocumentFormatJSON,
+			},
+		}); err != nil {
+			t.Fatalf("CreateCollection sl_dot_items: %v", err)
+		}
+		ic, _ := mgr.OpenCollection("sl_dot_items")
+		if _, err := ic.Insert([]byte("s1"), []byte(`{"a":{"b":"nested"}}`)); err != nil {
+			t.Fatalf("Insert sl_dot_items: %v", err)
+		}
+		var nativeGot, extGot string
+		var rn int64
+		if err := db.QueryRow(`SELECT "a.b" FROM sl_dot_items`).Scan(&nativeGot); err != nil {
+			t.Fatalf("native SELECT \"a.b\": %v", err)
+		}
+		if err := db.QueryRow(`SELECT "a.b", ROW_NUMBER() OVER () FROM sl_dot_items`).Scan(&extGot, &rn); err != nil {
+			t.Fatalf("extended SELECT \"a.b\": %v", err)
+		}
+		if nativeGot != "nested" || extGot != "nested" {
+			t.Fatalf("schemaless \"a.b\" got (native=%q, ext=%q), want (nested, nested)", nativeGot, extGot)
+		}
+	})
+
+	// 10. Declared primary column named after an aliased join's physical table wins in SELECT & WHERE.
+	t.Run("primary_column_beats_aliased_join_physical_name", func(t *testing.T) {
+		if _, err := db.Exec(`CREATE TABLE bf_lhs (id INT PRIMARY KEY, bf_rhs TEXT)`); err != nil {
+			t.Fatalf("CREATE bf_lhs: %v", err)
+		}
+		if _, err := db.Exec(`CREATE TABLE bf_rhs (id INT PRIMARY KEY, label TEXT)`); err != nil {
+			t.Fatalf("CREATE bf_rhs: %v", err)
+		}
+		if _, err := db.Exec(`INSERT INTO bf_lhs VALUES (1, 'primary_val')`); err != nil {
+			t.Fatalf("INSERT bf_lhs: %v", err)
+		}
+		if _, err := db.Exec(`INSERT INTO bf_rhs VALUES (1, 'rhs_label')`); err != nil {
+			t.Fatalf("INSERT bf_rhs: %v", err)
+		}
+		var got string
+		if err := db.QueryRow(`SELECT bf_rhs FROM bf_lhs JOIN bf_rhs AS r ON bf_lhs.id = r.id WHERE bf_rhs = 'primary_val'`).Scan(&got); err != nil {
+			t.Fatalf("SELECT bf_rhs with aliased join: %v", err)
+		}
+		if got != "primary_val" {
+			t.Fatalf("got %q, want primary_val", got)
+		}
+	})
+
+	// 11. Explicit FROM / USING alias `AS doc` takes precedence in UPDATE/DELETE WHERE, SET, and RETURNING
+	//     even when the source declares both `city` and `doc`.
+	t.Run("dml_from_using_as_doc_precedence_where_set_returning", func(t *testing.T) {
+		if _, err := db.Exec(`CREATE TABLE dml_doc_tgt (id INT PRIMARY KEY, city TEXT, doc JSONB)`); err != nil {
+			t.Fatalf("CREATE dml_doc_tgt: %v", err)
+		}
+		if _, err := db.Exec(`CREATE TABLE dml_doc_src (id INT PRIMARY KEY, city TEXT, doc JSONB)`); err != nil {
+			t.Fatalf("CREATE dml_doc_src: %v", err)
+		}
+		if _, err := db.Exec(`INSERT INTO dml_doc_tgt VALUES (1, 'init', '{"city":"tgt_col"}'), (2, 'init2', '{"city":"tgt_col2"}')`); err != nil {
+			t.Fatalf("INSERT dml_doc_tgt: %v", err)
+		}
+		if _, err := db.Exec(`INSERT INTO dml_doc_src VALUES (1, 'src_row_city', '{"city":"src_col_city"}'), (2, 'src_row_city2', '{"city":"src_col_city2"}')`); err != nil {
+			t.Fatalf("INSERT dml_doc_src: %v", err)
+		}
+		var retCity, retExtract string
+		if err := db.QueryRow(`
+			UPDATE dml_doc_tgt AS t
+			SET city = doc->>'city'
+			FROM dml_doc_src AS doc
+			WHERE t.id = doc.id AND doc->>'city' = 'src_row_city'
+			RETURNING doc->>'city', JSON_EXTRACT(doc, '$.city')
+		`).Scan(&retCity, &retExtract); err != nil {
+			t.Fatalf("UPDATE FROM AS doc RETURNING: %v", err)
+		}
+		if retCity != "src_row_city" || retExtract != "src_row_city" {
+			t.Fatalf("UPDATE RETURNING got (%q, %q), want (src_row_city, src_row_city)", retCity, retExtract)
+		}
+		var storedCity string
+		if err := db.QueryRow(`SELECT city FROM dml_doc_tgt WHERE id = 1`).Scan(&storedCity); err != nil {
+			t.Fatalf("SELECT updated city: %v", err)
+		}
+		if storedCity != "src_row_city" {
+			t.Fatalf("UPDATE SET city = %q, want src_row_city", storedCity)
+		}
+		var delRetCity string
+		if err := db.QueryRow(`
+			DELETE FROM dml_doc_tgt AS t
+			USING dml_doc_src AS doc
+			WHERE t.id = doc.id AND doc->>'city' = 'src_row_city2'
+			RETURNING doc->>'city'
+		`).Scan(&delRetCity); err != nil {
+			t.Fatalf("DELETE USING AS doc RETURNING: %v", err)
+		}
+		if delRetCity != "src_row_city2" {
+			t.Fatalf("DELETE RETURNING got %q, want src_row_city2", delRetCity)
 		}
 	})
 }

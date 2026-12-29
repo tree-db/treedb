@@ -6454,6 +6454,11 @@ func evalMultiDMLJoin(
 		}
 	}
 
+	explicitForeignDoc := targetTbl.explicitDocRootAlias || fromTbl.explicitDocRootAlias ||
+		(targetAlias == "doc" && !targetTbl.isDeclaredDocColumn()) ||
+		fromTbl.rootAliases["doc"]
+	docRootDeclared := !explicitForeignDoc && (targetTbl.docRootIsDeclaredCol || fromTbl.docRootIsDeclaredCol)
+
 	joinedTbl := &memTable{
 		columns:              outCols,
 		scalarTypes:          joinColumnMetadata(targetTbl.scalarTypes, fromTbl.scalarTypes, nTarget, nFrom),
@@ -6465,7 +6470,8 @@ func evalMultiDMLJoin(
 		colIndex:             colIdx,
 		rootAliases:          outRoots,
 		hasDeclaredDocCol:    targetTbl.hasDeclaredDocCol || fromTbl.hasDeclaredDocCol,
-		docRootIsDeclaredCol: targetTbl.docRootIsDeclaredCol || fromTbl.docRootIsDeclaredCol,
+		docRootIsDeclaredCol: docRootDeclared,
+		explicitDocRootAlias: explicitForeignDoc,
 		databaseName:         DatabaseNameFromContext(ctx),
 		sessionLookup:        SessionParamLookupFromContext(ctx),
 		catalogCtx:           ctx,

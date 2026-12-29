@@ -415,38 +415,42 @@ func TestLookupSpec_RawDocFieldsLiteralKeysDecimal128AndEscapedForeignFields(t *
 	if err != nil {
 		t.Fatalf("Execute base tightPlan: %v", err)
 	}
-	// Binary-search the minimal budget where tightPlan succeeds and verify it
-	// is strictly smaller than the budget needed when RawDocAs is enabled.
-	fitsBudget := func(plan query.QueryPlan, budget int64) bool {
+	runBudget := func(plan query.QueryPlan, budget int64) error {
 		c, err := query.Compile(lj, mgr, plan, query.QueryOptions{
 			NullSemantics:  query.NullSemanticsSQL,
 			MaxMemoryBytes: budget,
 		})
 		if err != nil {
-			return false
+			return err
 		}
 		_, err = c.Execute(ctx)
-		return err == nil
+		return err
 	}
 	lo, hi := int64(1), max(baseRes.Stats.MemoryBytesUsed*2, int64(4096))
 	for lo < hi {
 		mid := lo + (hi-lo)/2
-		if fitsBudget(tightPlan, mid) {
+		err := runBudget(tightPlan, mid)
+		if err == nil {
 			hi = mid
-		} else {
+		} else if errors.Is(err, query.ErrMemoryLimitExceeded) {
 			lo = mid + 1
+		} else {
+			t.Fatalf("unexpected non-budget error on tightPlan(budget=%d): %v", mid, err)
 		}
 	}
 	minNoRaw := lo
-	if !fitsBudget(tightPlan, minNoRaw) {
-		t.Fatalf("tightPlan failed at computed min budget %d", minNoRaw)
+	if err := runBudget(tightPlan, minNoRaw); err != nil {
+		t.Fatalf("tightPlan failed at computed min budget %d: %v", minNoRaw, err)
 	}
 	withRawPlan := tightPlan
 	lCopy := *tightPlan.Lookup
 	lCopy.RawDocAs = "raw"
 	lCopy.RawDocFields = []string{"a.b"}
 	withRawPlan.Lookup = &lCopy
-	if fitsBudget(withRawPlan, minNoRaw) {
-		t.Fatalf("expected lookup with RawDocAs to exceed tight no-RawDocAs budget %d", minNoRaw)
+	if err := runBudget(withRawPlan, minNoRaw); !errors.Is(err, query.ErrMemoryLimitExceeded) {
+		t.Fatalf("expected ErrMemoryLimitExceeded for RawDocAs at tight no-RawDocAs budget %d, got %v", minNoRaw, err)
+	}
+	if err := runBudget(withRawPlan, minNoRaw*4+4096); err != nil {
+		t.Fatalf("expected withRawPlan to succeed with sufficient memory, got %v", err)
 	}
 }

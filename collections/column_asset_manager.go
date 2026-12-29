@@ -4910,6 +4910,7 @@ func (s *columnPhysicalAssetAppendSession) existingOwnedAppender(marker columnMa
 	}
 	appender.stableRecoveryRetainer = s.stableRecoveryRetainer
 	appender.candidateAdmission = s.candidateAdmission
+	appender.setCipherBound(s.cipher, s.cipherBound)
 	s.active, s.activeFile = appender, marker.Ref.FileID
 	return appender, nil
 }

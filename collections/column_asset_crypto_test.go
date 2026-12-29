@@ -19,6 +19,7 @@ import (
 	"treedb.dev/engine/page"
 	"treedb.dev/internal/crypto"
 	"treedb.dev/internal/mappedresource"
+	"treedb.dev/internal/rootpublication"
 	"treedb.dev/internal/typedcolumn"
 	"treedb.dev/internal/typeddecode"
 )
@@ -3567,5 +3568,288 @@ func TestLegacyGraphRebuildDoesNotInheritSiblingDirCipher(t *testing.T) {
 	}
 	if columnAssetIsEncryptedOnDisk(dir, ref) {
 		t.Fatal("expected legacy graph rebuild appender with bound nil cipher not to inherit sibling DirCipher")
+	}
+}
+
+func TestExistingOwnedAppenderPropagatesBoundCipher(t *testing.T) {
+	if !rootpublication.StableRelativeNamespaceSupported() {
+		t.Skip("existingOwnedAppender requires stable relative namespace support")
+	}
+	t.Run("explicit_cipher_over_sibling", func(t *testing.T) {
+		root := t.TempDir()
+		explicitFC := testTCAFrameCipher(t, 181, 0x15)
+		siblingFC := testTCAFrameCipher(t, 182, 0x25)
+		cfg := *testTypedStorageCompatibilityConfig(ColumnRetainedPayloadNone)
+		cfg.AssetManager = testTCAAssetManagerConfig("existing_owned_explicit")
+		registry := rootpublication.NewIdentityPinRegistry()
+
+		s1 := newColumnPhysicalAssetAppendSessionWithStableResources(root, cfg, registry)
+		s1.setCipherBound(explicitFC, true)
+		a1, err := s1.freshAppender()
+		if err != nil {
+			t.Fatalf("freshAppender: %v", err)
+		}
+		ref1, err := a1.append([]byte("first-block"), 1, 1)
+		if err != nil {
+			_ = s1.abort()
+			t.Fatalf("a1.append: %v", err)
+		}
+		_, resources, err := s1.closeWithStableResources()
+		if err != nil {
+			t.Fatalf("s1.closeWithStableResources: %v", err)
+		}
+		defer resources.Release()
+
+		unregSibling := crypto.RegisterDirCipherHandle(root, siblingFC)
+		defer unregSibling()
+
+		marker := columnManifestSegmentOwnership{
+			Ref:      ref1,
+			Frontier: uint64(ref1.Offset + ref1.Length),
+		}
+		s2 := newColumnPhysicalAssetAppendSessionWithStableResources(root, cfg, registry)
+		s2.setCipherBound(explicitFC, true)
+		a2, err := s2.existingOwnedAppender(marker, resources)
+		if err != nil {
+			_ = s2.abort()
+			t.Fatalf("existingOwnedAppender: %v", err)
+		}
+		ref2, err := a2.append([]byte("second-block-explicit"), 1, 2)
+		if err != nil {
+			_ = s2.abort()
+			t.Fatalf("a2.append: %v", err)
+		}
+		if _, err := s2.close(); err != nil {
+			t.Fatalf("s2.close: %v", err)
+		}
+		if !columnAssetIsEncryptedOnDisk(root, ref2) {
+			t.Fatal("expected reused owned segment block to be encrypted")
+		}
+		got, err := readColumnPhysicalAssetFromManagerIntoWithIntegrityAndCipherBound(root, ref2, nil, ColumnAssetReadIntegrityVerify, explicitFC, true)
+		if err != nil || string(got) != "second-block-explicit" {
+			t.Fatalf("expected explicit cipher to decrypt reused block: got=%q err=%v", got, err)
+		}
+		if _, err := readColumnPhysicalAssetFromManagerIntoWithIntegrityAndCipherBound(root, ref2, nil, ColumnAssetReadIntegrityVerify, siblingFC, true); err == nil {
+			t.Fatal("expected sibling DirCipher not to decrypt reused block")
+		}
+	})
+
+	t.Run("bound_nil_does_not_inherit_sibling", func(t *testing.T) {
+		root := t.TempDir()
+		siblingFC := testTCAFrameCipher(t, 183, 0x35)
+		cfg := *testTypedStorageCompatibilityConfig(ColumnRetainedPayloadNone)
+		cfg.AssetManager = testTCAAssetManagerConfig("existing_owned_nil")
+		registry := rootpublication.NewIdentityPinRegistry()
+
+		s1 := newColumnPhysicalAssetAppendSessionWithStableResources(root, cfg, registry)
+		s1.setCipherBound(nil, true)
+		a1, err := s1.freshAppender()
+		if err != nil {
+			t.Fatalf("freshAppender: %v", err)
+		}
+		ref1, err := a1.append([]byte("first-plain"), 1, 1)
+		if err != nil {
+			_ = s1.abort()
+			t.Fatalf("a1.append: %v", err)
+		}
+		_, resources, err := s1.closeWithStableResources()
+		if err != nil {
+			t.Fatalf("s1.closeWithStableResources: %v", err)
+		}
+		defer resources.Release()
+
+		unregSibling := crypto.RegisterDirCipherHandle(root, siblingFC)
+		defer unregSibling()
+
+		marker := columnManifestSegmentOwnership{
+			Ref:      ref1,
+			Frontier: uint64(ref1.Offset + ref1.Length),
+		}
+		s2 := newColumnPhysicalAssetAppendSessionWithStableResources(root, cfg, registry)
+		s2.setCipherBound(nil, true)
+		a2, err := s2.existingOwnedAppender(marker, resources)
+		if err != nil {
+			_ = s2.abort()
+			t.Fatalf("existingOwnedAppender: %v", err)
+		}
+		plain := []byte("second-block-must-stay-plaintext")
+		ref2, err := a2.append(plain, 1, 2)
+		if err != nil {
+			_ = s2.abort()
+			t.Fatalf("a2.append: %v", err)
+		}
+		if _, err := s2.close(); err != nil {
+			t.Fatalf("s2.close: %v", err)
+		}
+		if columnAssetIsEncryptedOnDisk(root, ref2) {
+			t.Fatal("expected reused owned segment with bound nil cipher to stay plaintext despite sibling DirCipher")
+		}
+		if ref2.Length != int64(len(plain)) {
+			t.Fatalf("expected plaintext length %d, got %d", len(plain), ref2.Length)
+		}
+	})
+}
+
+func TestTypedGraphFoldUsesWriteCipher(t *testing.T) {
+	dir := t.TempDir()
+	dbRing := testTCAKeyRing(t, 184, 0x41)
+	explicitFC := testTCAFrameCipher(t, 185, 0x51)
+	if err := backenddb.SaveFormatConfig(dir, backenddb.FormatConfig{
+		RequiredFeatures: []string{backenddb.RequiredFeatureCommandWALV1},
+	}); err != nil {
+		t.Fatalf("SaveFormatConfig: %v", err)
+	}
+	d, err := backenddb.Open(backenddb.Options{
+		Dir:               dir,
+		EncryptionKeyRing: dbRing,
+	})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = d.Close() }()
+
+	meta := typedMinimaCollectionMeta()
+	meta.VectorIndexes[0].M = 16
+	mgr := NewCollectionManager(d)
+	if _, err := mgr.CreateCollection(&meta); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection(meta.Name)
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+	const n = 4
+	ids, retained := make([][]byte, n), make([][]byte, n)
+	columns := []TypedColumnBatch{{Name: "embedding"}, {Name: "content"}, {Name: "user"}, {Name: "path"}}
+	for i := range n {
+		ids[i] = []byte(fmt.Sprintf("row-%05d", i))
+		retained[i] = []byte(fmt.Sprintf(`{"id":%q}`, ids[i]))
+		columns[0].Float32Vectors = append(columns[0].Float32Vectors, vectorBenchmarkEmbedding(i, 8))
+		columns[1].Strings = append(columns[1].Strings, "content")
+		columns[2].Strings = append(columns[2].Strings, fmt.Sprintf("%05d", i))
+		columns[3].Strings = append(columns[3].Strings, "source")
+	}
+	if _, _, err := col.InsertTypedBatchWithStats(ids, retained, columns); err != nil {
+		t.Fatalf("InsertTypedBatchWithStats: %v", err)
+	}
+	if _, err := col.RebuildVectorIndex("embedding_graph"); err != nil {
+		t.Fatalf("RebuildVectorIndex: %v", err)
+	}
+
+	RegisterColumnAssetCipher(d.ColumnAssetRootDir(), explicitFC)
+	defer UnregisterColumnAssetCipher(d.ColumnAssetRootDir())
+
+	limits := typedGraphOverlapLimits()
+	if err := col.foldTypedGraph(context.Background(), limits.Cold, 128, typedGraphFoldTestAssetLimits(), nil); err != nil {
+		t.Fatalf("foldTypedGraph: %v", err)
+	}
+
+	snap := d.AcquireSnapshot()
+	defer snap.Close()
+	catalog, err := loadCollectionCatalog(snap, meta.Name)
+	if err != nil {
+		t.Fatalf("loadCollectionCatalog: %v", err)
+	}
+	rootID := catalog.rootID(collectionColumnManifestRootName(meta.Name))
+	records, err := loadColumnManifestRecordsFromRoot(snap, rootID)
+	if err != nil {
+		t.Fatalf("loadColumnManifestRecordsFromRoot: %v", err)
+	}
+	state := columnVectorIndexStateFromRecords1987(t, records, catalog.meta.VectorIndexes[0])
+	if len(state.Assets) == 0 {
+		t.Fatal("expected folded vector index state to contain assets")
+	}
+	checked := 0
+	for _, asset := range state.Assets {
+		if asset.Ref.Length <= 0 {
+			continue
+		}
+		checked++
+		if !columnAssetIsEncryptedOnDisk(d.ColumnAssetRootDir(), asset.Ref) {
+			t.Fatalf("expected folded asset %q to be encrypted on disk", asset.Role)
+		}
+		if _, err := readColumnPhysicalAssetFromManagerIntoWithIntegrityAndCipherBound(d.ColumnAssetRootDir(), asset.Ref, nil, ColumnAssetReadIntegrityVerify, explicitFC, true); err != nil {
+			t.Fatalf("expected explicit write cipher to decrypt folded asset %q: %v", asset.Role, err)
+		}
+		if _, err := readColumnPhysicalAssetFromManagerIntoWithIntegrityAndCipherBound(d.ColumnAssetRootDir(), asset.Ref, nil, ColumnAssetReadIntegrityVerify, d.FrameCipher(), true); err == nil {
+			t.Fatalf("expected DB key alone not to decrypt folded asset %q encrypted with explicit write cipher", asset.Role)
+		}
+	}
+	if checked == 0 {
+		t.Fatal("expected at least one non-empty folded asset to verify")
+	}
+}
+
+func TestTypedGraphServingBaseMetadataOpenPhysicalReaderRebindsCipher(t *testing.T) {
+	dir := t.TempDir()
+	if err := backenddb.SaveFormatConfig(dir, backenddb.FormatConfig{
+		RequiredFeatures: []string{backenddb.RequiredFeatureCommandWALV1},
+	}); err != nil {
+		t.Fatalf("SaveFormatConfig: %v", err)
+	}
+	d := openCollectionCommandWALDB(t, dir)
+	defer func() { _ = d.Close() }()
+
+	meta := typedMinimaCollectionMeta()
+	meta.VectorIndexes[0].M = 16
+	mgr := NewCollectionManager(d)
+	if _, err := mgr.CreateCollection(&meta); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection(meta.Name)
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+	if _, err := col.RebuildVectorIndex("embedding_graph"); err != nil {
+		t.Fatalf("RebuildVectorIndex(empty): %v", err)
+	}
+	limits := typedGraphOverlapLimits()
+	installTypedGraphServingStateForInternalTest(t, col, "embedding_graph", limits)
+	state := col.collectionSchemaCoordinator().typedPublication.Load()
+	if state == nil || state.servingBase == nil || state.servingBase.preparedKey != "" {
+		t.Fatalf("expected empty-base serving metadata with empty preparedKey, got %+v", state)
+	}
+	b := state.servingBase
+	origCipher, origBound, origStamp := b.view.cipher, b.view.cipherBound, b.view.cipherStamp
+
+	explicitFC := testTCAFrameCipher(t, 186, 0x61)
+	sealed, err := SealColumnAssetBlock(explicitFC, 1, 0, []byte("serving-rebind-check"))
+	if err != nil {
+		t.Fatalf("SealColumnAssetBlock: %v", err)
+	}
+	RegisterColumnAssetCipher(d.ColumnAssetRootDir(), explicitFC)
+	registered := true
+	defer func() {
+		if registered {
+			UnregisterColumnAssetCipher(d.ColumnAssetRootDir())
+		}
+	}()
+
+	snap := d.AcquireSnapshot()
+	defer snap.Close()
+	reader1, err := b.openPhysicalReader(col, snap, columnVectorGraphPhysicalRowReaderOptions{SkipQuantizedAssets: true})
+	if err != nil {
+		t.Fatalf("openPhysicalReader(with explicit cipher): %v", err)
+	}
+	defer func() { _ = reader1.Close() }()
+	if !reader1.cipherBound || reader1.cipher == nil {
+		t.Fatalf("expected newly opened reader1 to bind registered explicit cipher, got bound=%t cipher=%v", reader1.cipherBound, reader1.cipher)
+	}
+	if got, err := OpenColumnAssetBlock(reader1.cipher, 1, 0, sealed); err != nil || string(got) != "serving-rebind-check" {
+		t.Fatalf("expected reader1 cipher to decrypt newly registered explicit key: got=%q err=%v", got, err)
+	}
+	if b.view.cipher != origCipher || b.view.cipherBound != origBound || b.view.cipherStamp != origStamp {
+		t.Fatal("openPhysicalReader must not mutate installed servingBase metadata")
+	}
+
+	UnregisterColumnAssetCipher(d.ColumnAssetRootDir())
+	registered = false
+	reader2, err := b.openPhysicalReader(col, snap, columnVectorGraphPhysicalRowReaderOptions{SkipQuantizedAssets: true})
+	if err != nil {
+		t.Fatalf("openPhysicalReader(after unregister): %v", err)
+	}
+	defer func() { _ = reader2.Close() }()
+	if !reader2.cipherBound || reader2.cipher != nil {
+		t.Fatalf("expected reader2 after unregister to have bound nil cipher, got bound=%t cipher=%v", reader2.cipherBound, reader2.cipher)
 	}
 }

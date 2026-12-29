@@ -36,6 +36,7 @@ func (b *typedGraphServingBaseMetadata) openPhysicalReader(c *Collection, snap *
 	}
 	view := b.view
 	view.snapshot = snap
+	view.cipher, view.cipherBound, view.cipherStamp = resolveHandleColumnAssetCipherWithStamp(c.db)
 	reader, err := c.openColumnVectorGraphPhysicalRowReaderWithBoundKey(snap, view.Catalog.meta.VectorIndexes[0], b.graph, view, opts, b.preparedKey)
 	if err != nil {
 		return nil, err

@@ -509,17 +509,6 @@ func (c *Collection) openTypedGraphReadOwnerWithContext(ctx context.Context, lim
 		if c.db.IsClosing() {
 			return nil, backenddb.ErrClosed
 		}
-		// Retire stale cache-owned cipher keepers outside the storage barrier
-		// before logical owner admission so a 1-owner budget can replace an
-		// idle sibling or local keeper.
-		if state := coord.typedPublication.Load(); state != nil && !state.invalid && state.servingBase != nil && state.servingBase.preparedKey != "" {
-			if preKey, keyErr := state.servingBase.servingPreparedSearchKey(c); keyErr == nil {
-				_, _, preKey.cipherStamp = resolveHandleColumnAssetCipherWithStamp(c.db)
-				if err := c.retireTypedGraphStaleCipherKeepers(ctx, preKey); err != nil {
-					return nil, err
-				}
-			}
-		}
 		exclusive := drain
 		drain = false
 		var unlockSchema func()
@@ -587,6 +576,17 @@ func (c *Collection) openTypedGraphReadOwnerWithContext(ctx context.Context, lim
 		}
 		if errors.Is(err, errTypedGraphOwnerBudget) && !retiredStaleForOwnerBudget {
 			retiredStaleForOwnerBudget = true
+			// Retire stale cache-owned cipher keepers outside the storage barrier
+			// before retrying logical owner admission so a 1-owner budget can
+			// replace an idle sibling or local keeper without blocking warm paths.
+			if state := coord.typedPublication.Load(); state != nil && !state.invalid && state.servingBase != nil && state.servingBase.preparedKey != "" {
+				if preKey, keyErr := state.servingBase.servingPreparedSearchKey(c); keyErr == nil {
+					_, _, preKey.cipherStamp = resolveHandleColumnAssetCipherWithStamp(c.db)
+					if retireErr := c.retireTypedGraphStaleCipherKeepers(ctx, preKey); retireErr != nil {
+						return nil, retireErr
+					}
+				}
+			}
 			retry = true
 		}
 		if !retry {

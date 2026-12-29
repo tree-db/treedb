@@ -11726,12 +11726,12 @@ func (c *radixPhase2Collector) pushGlobalTopKLocked(item radixTopKItem) error {
 }
 
 // columnarMixedFilterHasFallibleResidual reports whether a split filter
-// (fastFilter + residualFilter) contains any residual conjunct that may
-// return a runtime evaluation error. Pushing fastFilter or zone predicates
-// ahead of a fallible residual could skip rows that must error under
-// left-to-right evaluation of the original WHERE expression.
-func columnarMixedFilterHasFallibleResidual(fastFilter []columnarFastPred, residualFilter []*CompiledExpr) bool {
-	if len(fastFilter) == 0 || len(residualFilter) == 0 {
+// contains any residual conjunct that may return a runtime evaluation error.
+// Pushing fastFilter or zone predicates (including zone-only predicates when
+// fastFilter is empty) ahead of a fallible residual could skip rows that must
+// error under left-to-right evaluation of the original WHERE expression.
+func columnarMixedFilterHasFallibleResidual(_ []columnarFastPred, residualFilter []*CompiledExpr) bool {
+	if len(residualFilter) == 0 {
 		return false
 	}
 	for _, r := range residualFilter {
@@ -19533,26 +19533,6 @@ func (cp *CompiledPlan) execRadixGroupByPass(
 		}
 	}
 
-	var lutMem atomic.Int64
-	lutMemCap := computeRadixLUTMemCap(hasPushedFilter, fastFilter, maxMem)
-	hasDictFilterPred := hasPushedFilter && fastFilterHasDictPred(fastFilter)
-	if lutMemCap > 0 {
-		// Reserve a monotonic bounded slice of the Phase-1 budget for PREWHERE
-		// and worker dictionary-filter LUTs and deduct it from store.spillTrigger
-		// so live spill chunks, pinned dictionaries, and LUTs stay within maxMem.
-		// Non-dictionary (e.g. integer-only) filters never allocate LUTs and
-		// leave store.spillTrigger unchanged.
-		if store.spillTrigger > 0 {
-			if reduced := store.spillTrigger - lutMemCap; reduced >= 4096 {
-				store.spillTrigger = reduced
-			} else if maxMem/4 >= 1024 {
-				store.spillTrigger = maxMem / 4
-			} else {
-				store.spillTrigger = 1024
-			}
-		}
-	}
-
 	needsSelection := cp.filterExpr != nil || useLeadingKeySample
 	var selChunkCap int
 	var selMemCap int64
@@ -19567,6 +19547,35 @@ func (cp *CompiledPlan) execRadixGroupByPass(
 			store.spillTrigger = maxMem / 4
 		} else {
 			store.spillTrigger = 1024
+		}
+	}
+
+	var lutMem atomic.Int64
+	lutMemCap := computeRadixLUTMemCap(hasPushedFilter, fastFilter, maxMem)
+	if maxMem > 0 && lutMemCap > 0 {
+		remForLUT := maxMem - dictPinCap - selMemCap
+		if remForLUT < 0 {
+			remForLUT = 0
+		}
+		if lutMemCap > remForLUT {
+			lutMemCap = remForLUT
+		}
+	}
+	hasDictFilterPred := hasPushedFilter && fastFilterHasDictPred(fastFilter)
+	if lutMemCap > 0 {
+		// Reserve a monotonic bounded slice of the Phase-1 budget for PREWHERE
+		// and worker dictionary-filter LUTs and deduct it from store.spillTrigger
+		// so live spill chunks, pinned dictionaries, selection buffers, and LUTs
+		// stay strictly within maxMem. Non-dictionary (e.g. integer-only) filters
+		// never allocate LUTs and leave store.spillTrigger unchanged.
+		if store.spillTrigger > 0 {
+			if reduced := store.spillTrigger - lutMemCap; reduced >= 4096 {
+				store.spillTrigger = reduced
+			} else if maxMem/4 >= 1024 {
+				store.spillTrigger = maxMem / 4
+			} else {
+				store.spillTrigger = 1024
+			}
 		}
 	}
 

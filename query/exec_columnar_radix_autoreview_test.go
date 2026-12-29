@@ -2657,4 +2657,127 @@ func TestColumnarMixedFilter_InfallibleInListKeepsPruningAndGroupByLimitEarlyExi
 			t.Fatalf("expected arithmetic overflow error from Part 1 row rather than zone-pruning Part 1 on GROUP BY LIMIT early-exit path")
 		}
 	})
+
+	// 3. Zone-only pushdown (MatchArrayElem integer IN produces a zone predicate
+	// without a compiled fastFilter predicate under SQL null semantics) combined
+	// with an overflowing first conjunct `(x * x > 0) AND grp IN (999)`: zone
+	// pruning MUST still be disabled across row scan and GROUP BY paths.
+	t.Run("zone_only_pushdown_fallible_residual_guard", func(t *testing.T) {
+		zoneOnlyIn := &Expr{
+			Kind:           ExprInList,
+			Child:          Field("grp"),
+			List:           []Value{Int64Value(999)},
+			MatchArrayElem: true,
+		}
+		fallibleZoneOnly := And(
+			Gt(Bin(OpMul, Field("x"), Field("x")), Lit(Int64Value(0))),
+			zoneOnlyIn,
+		)
+		for _, tc := range []struct {
+			name string
+			plan QueryPlan
+		}{
+			{
+				name: "row_scan",
+				plan: QueryPlan{
+					Filter:      fallibleZoneOnly,
+					PostProject: []NamedExpr{{Name: "grp", Expr: Field("grp")}},
+				},
+			},
+			{
+				name: "groupby",
+				plan: QueryPlan{
+					Filter: fallibleZoneOnly,
+					GroupBy: &GroupBySpec{
+						Keys: []NamedExpr{{Name: "grp", Expr: Field("grp")}},
+						Aggs: []AggSpec{{Name: "c", Op: AggCountStar}},
+					},
+				},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				cp, err := Compile(col, mgr, tc.plan, opts)
+				if err != nil {
+					t.Fatalf("Compile: %v", err)
+				}
+				if _, err := cp.Execute(ctx); err == nil {
+					t.Fatalf("%s: expected arithmetic overflow error rather than zone-pruning Part 1 via zone-only MatchArrayElem IN", tc.name)
+				}
+			})
+		}
+	})
+}
+
+func TestResolveSameColDictFilter_DoesNotRetainBorrowedPreFilterLUT(t *testing.T) {
+	// Build a single-predicate PREWHERE spec with a cached LUT for part 1 and
+	// verify resolveSameColDictFilter uses it for the current callback without
+	// retaining the borrowed slice in cache.sameColLUT across parts.
+	dictVals := []string{"hit-a", "miss-b", "hit-c", "miss-d"}
+	var arena []byte
+	offs := make([]uint32, len(dictVals)+1)
+	for i, s := range dictVals {
+		offs[i] = uint32(len(arena))
+		arena = append(arena, s...)
+	}
+	offs[len(dictVals)] = uint32(len(arena))
+	keyCol := collections.ProjectedColumnSlice{
+		Name:         "k",
+		Kind:         collections.ProjectedColumnString,
+		DictArena:    arena,
+		DictOffsets:  offs,
+		DictCodesU32: []uint32{0, 1, 2, 3},
+	}
+	batch := &collections.ProjectedColumnBatch{
+		Rows:       4,
+		Generation: 1,
+		PartID:     1,
+		PartIdx:    0,
+		Columns:    []collections.ProjectedColumnSlice{keyCol},
+	}
+	preds := []columnarFastPred{
+		{slotIdx: 0, kind: colPredDictLike, likeFast: likeFastPrefix, likeNeedle: []byte("hit-")},
+	}
+	borrowedLUT := []uint8{1, 0, 1, 0}
+	preFilter := &columnarPreFilterSpec{
+		fullPreds: preds,
+		semantics: NullSemanticsSQL,
+		workers: []columnarPreFilterWorkerState{
+			{
+				valid:       true,
+				granuleMode: true,
+				gen:         1,
+				partID:      1,
+				partIdx:     0,
+				luts:        [][]uint8{borrowedLUT},
+				order:       []int{0},
+			},
+		},
+	}
+	var cache sameColDictFilterCache
+	var sc1, sc2 []uint8
+	mode, _, hits, lut, err := resolveSameColDictFilter(&cache, preFilter, 0, batch, &keyCol, preds, NullSemanticsSQL, &sc1, &sc2)
+	if err != nil {
+		t.Fatalf("resolveSameColDictFilter: %v", err)
+	}
+	if mode != dictFilterLUTMode || hits != 2 || len(lut) != 4 {
+		t.Fatalf("got (mode=%v, hits=%d, len=%d), want (dictFilterLUTMode, 2, 4)", mode, hits, len(lut))
+	}
+	if &lut[0] != &borrowedLUT[0] {
+		t.Fatalf("expected resolveSameColDictFilter to borrow PREWHERE LUT for current callback")
+	}
+	if cache.valid || cache.sameColLUT != nil {
+		t.Fatalf("resolveSameColDictFilter retained borrowed PREWHERE LUT in cache (valid=%v, sameColLUT=%v)", cache.valid, cache.sameColLUT)
+	}
+
+	// Simulate PREWHERE releasing/reusing borrowedLUT on a subsequent budget retry:
+	// the next callback must rebuild into its own scratch rather than reading stale memory.
+	copy(borrowedLUT, []uint8{0, 0, 0, 0})
+	preFilter.workers[0].valid = false
+	mode2, _, hits2, lut2, err := resolveSameColDictFilter(&cache, preFilter, 0, batch, &keyCol, preds, NullSemanticsSQL, &sc1, &sc2)
+	if err != nil {
+		t.Fatalf("resolveSameColDictFilter(retry): %v", err)
+	}
+	if mode2 != dictFilterLUTMode || hits2 != 2 || len(lut2) != 4 || lut2[0] != 1 || lut2[1] != 0 || lut2[2] != 1 || lut2[3] != 0 {
+		t.Fatalf("retry got (mode=%v, hits=%d, lut=%v), want (dictFilterLUTMode, 2, [1 0 1 0])", mode2, hits2, lut2)
+	}
 }

@@ -700,12 +700,13 @@ func (b *FSBackend) objectETagFromFileCtx(ctx context.Context, cleanKey string, 
 }
 
 var (
-	testFSGetRangeHashHook    func()
-	testFSAfterETagHashHook   func()
-	testFSAfterVerifyHashHook func()
-	testFSAfterRangeHashHook  func(pass int)
-	testDisableFSFileIdentity bool
-	testFSGetRangeSpoolErr    error
+	testFSGetRangeHashHook       func()
+	testFSAfterETagHashHook      func()
+	testFSAfterVerifyHashHook    func()
+	testFSAfterRangeHashHook     func(pass int)
+	testFSAfterRangeReadBackHook func()
+	testDisableFSFileIdentity    bool
+	testFSGetRangeSpoolErr       error
 )
 
 type fsTempPublication struct {
@@ -1228,6 +1229,15 @@ func readAtChunksCtx(ctx context.Context, f *os.File, buf []byte, offset int64) 
 
 var errFSObjectReplaced = errors.New("objstore: filesystem object replaced")
 
+func staleOrReplacedError(full string, info os.FileInfo, key, msg string, allowReplaceRetry bool) error {
+	if allowReplaceRetry {
+		if pathInfo, pathErr := os.Stat(full); pathErr == nil && !os.SameFile(info, pathInfo) {
+			return errFSObjectReplaced
+		}
+	}
+	return fmt.Errorf("%w: %s for %q", ErrRemoteSnapshotStale, msg, key)
+}
+
 // GetRangeVerified reads [offset, offset+length) from key and verifies size
 // and ETag consistency before returning. If a concurrent atomic rename replaces
 // the directory entry with a different inode during verification, it retries
@@ -1459,12 +1469,7 @@ func (b *FSBackend) getRangeVerifiedOnce(ctx context.Context, key, cleanKey, ful
 		}
 	}
 	if okPre && identityAvailable && !identityStable {
-		if allowReplaceRetry {
-			if pathInfo, pathErr := os.Stat(full); pathErr == nil && !os.SameFile(info, pathInfo) {
-				return RangeResponse{}, errFSObjectReplaced
-			}
-		}
-		return RangeResponse{}, fmt.Errorf("%w: file identity changed for %q", ErrRemoteSnapshotStale, key)
+		return RangeResponse{}, staleOrReplacedError(full, info, key, "file identity changed", allowReplaceRetry)
 	}
 	if expectedETag != "" && !etagsMatch(etag, expectedETag) {
 		return RangeResponse{}, fmt.Errorf("%w: ETag %q != expected %q for %q", ErrRemoteSnapshotStale, etag, expectedETag, key)
@@ -1586,11 +1591,17 @@ func (b *FSBackend) getRangeVerifiedOnce(ctx context.Context, key, cleanKey, ful
 			}
 			return RangeResponse{}, rerr
 		}
+		if testFSAfterRangeReadBackHook != nil {
+			testFSAfterRangeReadBackHook()
+		}
 		afterInfo, serr := f.Stat()
 		if serr != nil {
 			return RangeResponse{}, fmt.Errorf("%w: stat failed after read for %q: %v", ErrRemoteSnapshotStale, key, serr)
 		}
 		if afterID, okAfter := fsFileIdentityOfFile(f, afterInfo); !okAfter || afterID != preID {
+			if okAfter {
+				return RangeResponse{}, staleOrReplacedError(full, info, key, "file changed during range read", allowReplaceRetry)
+			}
 			return RangeResponse{}, fmt.Errorf("%w: file changed during range read for %q", ErrRemoteSnapshotStale, key)
 		}
 	}

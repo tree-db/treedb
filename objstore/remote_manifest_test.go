@@ -2245,6 +2245,48 @@ func TestFSBackend_GetRangeVerified_RetriesOnceOnIdenticalAtomicPut(t *testing.T
 	}
 }
 
+func TestFSBackend_GetRangeVerified_RetriesOnceOnReadBackAtomicPut(t *testing.T) {
+	// PRRT_kwDOWSOVKs7J2TrX: replacing a >1 MiB cold-cache file with identical
+	// bytes via atomic Put after the post-hash check (during read-back) retries
+	// once from a fresh descriptor and succeeds.
+	ctx := context.Background()
+	root := t.TempDir()
+	b, err := NewFSBackend(root)
+	if err != nil {
+		t.Fatalf("NewFSBackend: %v", err)
+	}
+	data := bytes.Repeat([]byte("Q"), (1<<20)+4096)
+	wantETag := formatSHA256ETag(sha256.Sum256(data))
+	if err := b.Put(ctx, "big-rb.bin", data, ""); err != nil {
+		t.Fatalf("initial Put: %v", err)
+	}
+	var readBackHookCalls int
+	prevRB := testFSAfterRangeReadBackHook
+	testFSAfterRangeReadBackHook = func() {
+		readBackHookCalls++
+		if readBackHookCalls == 1 {
+			time.Sleep(15 * time.Millisecond)
+			_ = b.Put(ctx, "big-rb.bin", data, "")
+		}
+	}
+	t.Cleanup(func() { testFSAfterRangeReadBackHook = prevRB })
+	var hashPasses int
+	prevHash := testFSGetRangeHashHook
+	testFSGetRangeHashHook = func() { hashPasses++ }
+	t.Cleanup(func() { testFSGetRangeHashHook = prevHash })
+
+	rr, err := b.GetRangeVerified(ctx, "big-rb.bin", 0, int64(len(data)), int64(len(data)), wantETag)
+	if err != nil {
+		t.Fatalf("GetRangeVerified after read-back identical atomic Put: %v", err)
+	}
+	if !bytes.Equal(rr.Data, data) || rr.ETag != wantETag || rr.TotalSize != int64(len(data)) {
+		t.Fatalf("unexpected response: len=%d total=%d etag=%q", len(rr.Data), rr.TotalSize, rr.ETag)
+	}
+	if readBackHookCalls != 2 || hashPasses != 2 {
+		t.Fatalf("expected 1 retry (readBackHookCalls=2, hashPasses=2), got readBack=%d hash=%d", readBackHookCalls, hashPasses)
+	}
+}
+
 func TestFSBackend_ObjectETagFromFileCtx_RejectsSizeChanges(t *testing.T) {
 	root := t.TempDir()
 	b, err := NewFSBackend(root)

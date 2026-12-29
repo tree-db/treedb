@@ -4121,6 +4121,7 @@ func (c *columnPhysicalAssetReadCache) readRangeHandle(ref ColumnAssetRef, relat
 			if relativeOffset == 0 && hasColumnAssetEncryptedMagic(raw) {
 				return nil, nil, crypto.ErrMissingKeyRing
 			}
+			madviseColumnAssetWillNeed(reader.mmap, rangeRef.Offset, rangeRef.Length)
 			handle, err := c.trackResourceRead(rangeRef, raw, mappedresource.SourceMapped, "")
 			if err != nil {
 				return nil, nil, err
@@ -4171,6 +4172,11 @@ func (c *columnPhysicalAssetReadCache) verifyReadChecksum(raw []byte, ref Column
 					_ = reader.poolLease.pool.InvalidateSegment(reader.poolLease.entry.key)
 				}
 			}
+		}
+	}
+	if c.verifyChecksum && reader != nil && len(reader.mmap) > 0 {
+		if !(c.readIntegrity == ColumnAssetReadIntegrityCachedVerify && columnAssetVerifiedChecksumCacheContains(c.rootDir, ref, fileIdentity)) {
+			madviseColumnAssetWillNeed(reader.mmap, ref.Offset, ref.Length)
 		}
 	}
 	return c.verifyReadChecksumWithIdentity(raw, ref, fileIdentity)
@@ -5514,6 +5520,31 @@ func (p *columnAssetMmapSegmentPool) Close() error {
 		err = errors.Join(err, munmapColumnPhysicalAssetFile(m))
 	}
 	return err
+}
+
+func (p *columnAssetMmapSegmentPool) refreshMaxBytes(maxBytes int64) {
+	if p == nil || maxBytes <= 0 {
+		return
+	}
+	var toUnmap [][]byte
+	p.mu.Lock()
+	if !p.closed.Load() {
+		p.maxBytes = maxBytes
+		toUnmap = p.evictLocked(nil)
+	}
+	p.mu.Unlock()
+	for _, m := range toUnmap {
+		_ = munmapColumnPhysicalAssetFile(m)
+	}
+}
+
+// RefreshMemoryLimitDefaults recomputes process-global column cache budgets
+// that depend on debug.SetMemoryLimit(-1). Call this after updating Go's soft
+// memory limit at process startup before opening stores so global caches
+// observe the configured GOMEMLIMIT.
+func RefreshMemoryLimitDefaults() {
+	refreshGlobalColumnBlockCacheForMemoryLimit()
+	globalColumnAssetMmapPool.refreshMaxBytes(defaultColumnAssetMmapPoolMaxBytes())
 }
 
 func (p *columnAssetMmapSegmentPool) stats() columnAssetMmapPoolStats {

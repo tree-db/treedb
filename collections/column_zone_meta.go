@@ -4162,6 +4162,9 @@ func verifyColumnPartSectionChecksum(
 	if columnAssetVerifiedSectionCacheContains(rc.rootDir, ref, pview.fileIdentity, sec.Offset, sec.Length, sec.Checksum) {
 		return nil
 	}
+	if pview.reader != nil && len(pview.reader.mmap) > 0 {
+		madviseColumnAssetWillNeed(pview.reader.mmap, ref.Offset+int64(sec.Offset), int64(sec.Length))
+	}
 	secBytes := pview.raw[sec.Offset : sec.Offset+sec.Length]
 	columnAssetSectionChecksumBytes.Add(int64(len(secBytes)))
 	if got := crc.Checksum(secBytes); got != sec.Checksum {

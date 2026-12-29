@@ -20,3 +20,5 @@ func mmapColumnPhysicalAssetFilePrefix(_ *os.File, _ int64) ([]byte, error) {
 func munmapColumnPhysicalAssetFile(_ []byte) error {
 	return nil
 }
+
+func madviseColumnAssetWillNeed(_ []byte, _, _ int64) {}

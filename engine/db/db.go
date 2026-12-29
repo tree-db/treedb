@@ -6612,7 +6612,16 @@ func (db *DB) checkpointTeardownPinned(maintenanceAlreadyHeld, cleanupCommandWAL
 			return err
 		}
 		unlockCommandWALPublish = db.lockCommandWALRawPublish()
-		rotatedCommandWAL, commandWALPrefixAdvanced, err := db.closeCommandWALCheckpointPrefixWithDurableApplied(commitlog.SealedRotationDebt{}, visibleAppliedLSN, deferCoveredRelaxedRotationSync)
+		skipAppliedLSN := visibleAppliedLSN
+		if deferCoveredRelaxedRotationSync {
+			// Cap the skip frontier by the minimum AppliedCommandLSN across all
+			// recovery-selectable durable root slots so rotated segments still
+			// needed by the older fallback slot never skip their sync barrier.
+			if recoverableAppliedLSN := db.durableRootAppliedCommandLSN(); recoverableAppliedLSN < skipAppliedLSN {
+				skipAppliedLSN = recoverableAppliedLSN
+			}
+		}
+		rotatedCommandWAL, commandWALPrefixAdvanced, err := db.closeCommandWALCheckpointPrefixWithDurableApplied(commitlog.SealedRotationDebt{}, skipAppliedLSN, deferCoveredRelaxedRotationSync)
 		if err != nil {
 			return err
 		}
@@ -6733,7 +6742,11 @@ func (db *DB) closeCommandWALCheckpointPrefix(sealed commitlog.SealedRotationDeb
 }
 
 func (db *DB) closeCommandWALCheckpointPrefixWithDurableApplied(sealed commitlog.SealedRotationDebt, durableAppliedLSN uint64, deferCoveredRelaxedRotationSync bool) (rotated, advanced bool, err error) {
-	return db.closeCommandWALCheckpointPrefixWithMode(sealed, durableAppliedLSN, deferCoveredRelaxedRotationSync, false)
+	// Immediate-cleanup checkpoints drop raw-publish before cleanup runs, so
+	// cleanup may decline (e.g. pinned segments) or crash before unlinking.
+	// Always keep one synced same-lane recovery anchor while still skipping
+	// earlier superseded relaxed rotation syncs on single-lane journals.
+	return db.closeCommandWALCheckpointPrefixWithMode(sealed, durableAppliedLSN, deferCoveredRelaxedRotationSync, true)
 }
 
 func (db *DB) closeCommandWALCheckpointPrefixWithMode(sealed commitlog.SealedRotationDebt, durableAppliedLSN uint64, deferCoveredRelaxedRotationSync, requireDurableAnchor bool) (rotated, advanced bool, err error) {
@@ -6755,13 +6768,20 @@ func (db *DB) closeCommandWALCheckpointPrefixWithMode(sealed commitlog.SealedRot
 	// establish that recovery baseline; an explicit durable append/barrier may
 	// independently advance commandWALDurableLSN through its own contract.
 	advanced = durableWALLSN >= db.commandWALSessionAppliedLSN && durableWALLSN < frontier
+	deletionBarrierSupported := commandWALDeletionBarrierSupportedFn()
 	coveredByDurableRoot := (db.durability == DurabilityWALOnRelaxed || db.durability == DurabilityDurable) &&
 		!durabilitycut.Enabled() &&
 		!db.testFailCommandWALFlush.Load() &&
 		durableAppliedLSN >= frontier
-	skipActiveSync := coveredByDurableRoot && !requireDurableAnchor
+	durableActiveAlreadyProven := db.durability == DurabilityDurable &&
+		durableWALLSN >= frontier &&
+		durableWALLSN >= db.commandWALSessionAppliedLSN
+	skipActiveSync := coveredByDurableRoot &&
+		(!requireDurableAnchor || durableActiveAlreadyProven) &&
+		(db.durability != DurabilityWALOnRelaxed || deletionBarrierSupported)
 	var skipCoveredRotationThroughLSN uint64
 	if deferCoveredRelaxedRotationSync &&
+		deletionBarrierSupported &&
 		db.durability == DurabilityWALOnRelaxed &&
 		!durabilitycut.Enabled() &&
 		!db.testFailCommandWALFlush.Load() &&

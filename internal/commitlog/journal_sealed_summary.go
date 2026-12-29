@@ -31,6 +31,7 @@ type SealedCommandWALSegmentSummary struct {
 
 type activeSegmentSummaryTracker struct {
 	inProcess      bool
+	allRelaxed     bool
 	minLSN         uint64
 	maxLSN         uint64
 	lastLSN        uint64
@@ -41,11 +42,15 @@ type activeSegmentSummaryTracker struct {
 func (t *activeSegmentSummaryTracker) reset(inProcess bool) {
 	*t = activeSegmentSummaryTracker{
 		inProcess:      inProcess,
+		allRelaxed:     inProcess,
 		contiguousLSNs: true,
 	}
 }
 
-func (t *activeSegmentSummaryTracker) recordLSN(lsn uint64) {
+func (t *activeSegmentSummaryTracker) recordLSN(lsn uint64, relaxed bool) {
+	if !relaxed {
+		t.allRelaxed = false
+	}
 	if !t.inProcess || lsn == 0 {
 		return
 	}

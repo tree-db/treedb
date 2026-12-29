@@ -2908,6 +2908,36 @@ func TestColumnarMixedFilter_UnaryNegPreservesPruningAndLateMatTopNPreservesOrde
 			t.Fatalf("expected arithmetic overflow error in late-materialized Top-N rather than skipping x=MaxInt64 via fastPreds")
 		}
 	})
+
+	// 4. Columnar late Top-N (with explicit ORDER BY + LIMIT + projected payload on
+	//    a columnar store so buildColumnarLateTopNSpec handles Phase 1) must also
+	//    preserve left-to-right fallible WHERE evaluation order.
+	t.Run("columnar_late_topn_preserves_fallible_eval_order", func(t *testing.T) {
+		plan := QueryPlan{
+			Filter: And(
+				Gt(Bin(OpMul, Field("x"), Field("x")), Lit(Int64Value(0))),
+				Eq(Field("tag"), Lit(StringValue("keep"))),
+			),
+			PostProject: []NamedExpr{
+				{Name: "tag", Expr: Field("tag")},
+				{Name: "payload", Expr: Field("payload")},
+			},
+			OrderBy: []OrderBySpec{{Field: "ord", Desc: false}},
+			Limit:   2,
+		}
+		cp, err := Compile(col, mgr, plan, opts)
+		if err != nil {
+			t.Fatalf("Compile: %v", err)
+		}
+		if cp.colTopN != nil {
+			if len(cp.colTopN.phase1FastFilter) != 0 {
+				t.Fatalf("expected phase1FastFilter cleared for fallible residual, got %d fast preds", len(cp.colTopN.phase1FastFilter))
+			}
+		}
+		if _, err := cp.Execute(ctx); err == nil {
+			t.Fatalf("expected arithmetic overflow error in columnar late Top-N")
+		}
+	})
 }
 
 func TestFitRadixCompactPhase1Budget_RespectsRemainingUpperBoundAndNeverDisablesSpill(t *testing.T) {

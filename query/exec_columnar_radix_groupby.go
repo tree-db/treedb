@@ -2878,6 +2878,16 @@ func (w *radixPhase1Worker) flushOtherOversizeParts(skipPart int, store *radixSp
 	return nil
 }
 
+// errRadixOversizeAdmission marks a Phase-1 compact-mode oversize-record
+// admission failure so execRadixGroupByPass can retry once without optional
+// dictionary pinning/LUT reservations before failing closed.
+type radixOversizeAdmissionErr struct{}
+
+func (radixOversizeAdmissionErr) Error() string { return ErrMemoryLimitExceeded.Error() }
+func (radixOversizeAdmissionErr) Unwrap() error { return ErrMemoryLimitExceeded }
+
+var errRadixOversizeAdmission error = radixOversizeAdmissionErr{}
+
 func (w *radixPhase1Worker) reserveOversizeBuf(partIdx, need int, store *radixSpillStore) error {
 	if w == nil || w.oversizeCap <= 0 || w.oversizeMem == nil {
 		return nil
@@ -2958,7 +2968,7 @@ func (w *radixPhase1Worker) reserveOversizeBuf(partIdx, need int, store *radixSp
 				if needEvict {
 					continue
 				}
-				return ErrMemoryLimitExceeded
+				return errRadixOversizeAdmission
 			}
 			if store.phase1BudgetCond == nil {
 				store.phase1BudgetCond = sync.NewCond(&store.phase1BudgetMu)
@@ -19900,6 +19910,38 @@ func (cp *CompiledPlan) execRadixGroupByPass(
 	isFallbackFromSample bool,
 	stats *ExecutionStats,
 ) ([]Row, bool, bool, error) {
+	rows, used, enough, err := cp.execRadixGroupByPassWithDictReserve(
+		ctx, plan, workers, maxMem, maxScan, numParts, workerBufBytes,
+		sampleParts, mode, keep, offset, isFallbackFromSample, true, stats,
+	)
+	if errors.Is(err, errRadixOversizeAdmission) {
+		rows, used, enough, err = cp.execRadixGroupByPassWithDictReserve(
+			ctx, plan, workers, maxMem, maxScan, numParts, workerBufBytes,
+			sampleParts, mode, keep, offset, isFallbackFromSample, false, stats,
+		)
+	}
+	if errors.Is(err, errRadixOversizeAdmission) {
+		return rows, used, enough, ErrMemoryLimitExceeded
+	}
+	return rows, used, enough, err
+}
+
+func (cp *CompiledPlan) execRadixGroupByPassWithDictReserve(
+	ctx context.Context,
+	plan *radixGroupByPlan,
+	workers int,
+	maxMem int64,
+	maxScan int64,
+	numParts int,
+	workerBufBytes int,
+	sampleParts int, // > 0: only materialize partitions [0, sampleParts)
+	mode radixOutputMode,
+	keep int,
+	offset int,
+	isFallbackFromSample bool,
+	allowOptionalDictReserve bool,
+	stats *ExecutionStats,
+) ([]Row, bool, bool, error) {
 	isSampled := sampleParts > 0
 	zonePreds := cp.extractColumnarZonePredicates()
 	fastFilter, residualFilter := compileColumnarFastFilterSplit(cp.filterExpr)
@@ -19959,7 +20001,7 @@ func (cp *CompiledPlan) execRadixGroupByPass(
 
 	var dictReg *radixDictRefRegistry
 	var dictPinCap int64
-	if plan.supportsDictRef() {
+	if plan.supportsDictRef() && (allowOptionalDictReserve || maxMem == 0) {
 		if maxMem == 0 {
 			dictReg = newRadixDictRefRegistry(0)
 		} else if maxMem >= 4096 {
@@ -19998,7 +20040,10 @@ func (cp *CompiledPlan) execRadixGroupByPass(
 	}
 
 	var lutMem atomic.Int64
-	lutMemCap := computeRadixLUTMemCap(hasPushedFilter, fastFilter, maxMem)
+	var lutMemCap int64
+	if allowOptionalDictReserve || maxMem == 0 {
+		lutMemCap = computeRadixLUTMemCap(hasPushedFilter, fastFilter, maxMem)
+	}
 	if maxMem > 0 && lutMemCap > 0 {
 		remForLUT := maxMem - dictPinCap - selMemCap
 		if remForLUT < 0 {
@@ -20028,7 +20073,7 @@ func (cp *CompiledPlan) execRadixGroupByPass(
 
 	// Phase 1: Parallel scan & radix partitioning into hash-disjoint partitions.
 	var (
-		disableDictLUTs bool
+		disableDictLUTs = !allowOptionalDictReserve && maxMem > 0
 		oversizeMem     atomic.Int64
 		oversizeCap     int64
 	)
@@ -20712,6 +20757,9 @@ func (cp *CompiledPlan) execRadixGroupByPass(
 	if err != nil {
 		if errors.Is(err, errRadixFallback) {
 			return nil, false, false, nil
+		}
+		if errors.Is(err, errRadixOversizeAdmission) && !(allowOptionalDictReserve && maxMem > 0 && zeroCopyMaxSlab == 0 && (dictPinCap > 0 || lutMemCap > 0)) {
+			return nil, true, false, ErrMemoryLimitExceeded
 		}
 		return nil, true, false, err
 	}

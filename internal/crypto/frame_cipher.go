@@ -141,6 +141,12 @@ type FrameCipher struct {
 	retainedScratchCount int
 }
 
+func newFrameCipherNoCheck(ring KeyRing) *FrameCipher {
+	c := &FrameCipher{ring: ring}
+	c.scratchPool.New = func() any { return &cipherScratch{} }
+	return c
+}
+
 // NewFrameCipher creates a FrameCipher backed by ring.
 func NewFrameCipher(ring KeyRing) (*FrameCipher, error) {
 	if ring == nil {
@@ -150,9 +156,7 @@ func NewFrameCipher(ring KeyRing) (*FrameCipher, error) {
 	if aead == nil {
 		return nil, ErrMissingKeyRing
 	}
-	c := &FrameCipher{ring: ring}
-	c.scratchPool.New = func() any { return &cipherScratch{} }
-	return c, nil
+	return newFrameCipherNoCheck(ring), nil
 }
 
 // Ring returns the underlying KeyRing.
@@ -464,11 +468,7 @@ func pickBestDirCipher(regs []dirCipherRegistration) *FrameCipher {
 	if len(rings) == 0 {
 		return regs[len(regs)-1].fc
 	}
-	fc, err := NewFrameCipher(&multiKeyRing{rings: rings})
-	if err != nil {
-		return regs[len(regs)-1].fc
-	}
-	return fc
+	return newFrameCipherNoCheck(&multiKeyRing{rings: rings})
 }
 
 var (

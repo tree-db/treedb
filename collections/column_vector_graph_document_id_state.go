@@ -296,7 +296,11 @@ func validateColumnVectorGraphDocumentIDStateManifestAsset(collection string, cf
 }
 
 func validateColumnVectorGraphDocumentIDStateAssetPayload(rootDir, collection string, cfg ColumnStoreConfig, def VectorIndexDefinition, graph columnVectorGraphManifestSnapshot, state columnVectorIndexStateSnapshot) error {
-	source, _, err := newColumnVectorGraphDocumentIDStateSourceFromRoot(rootDir, collection, cfg, def, graph, state)
+	return validateColumnVectorGraphDocumentIDStateAssetPayloadWithCipher(rootDir, collection, cfg, def, graph, state, nil)
+}
+
+func validateColumnVectorGraphDocumentIDStateAssetPayloadWithCipher(rootDir, collection string, cfg ColumnStoreConfig, def VectorIndexDefinition, graph columnVectorGraphManifestSnapshot, state columnVectorIndexStateSnapshot, cipher *crypto.FrameCipher) error {
+	source, _, err := newColumnVectorGraphDocumentIDStateSourceFromRootWithSourceAccessAndCipher(rootDir, collection, cfg, def, graph, state, nil, cipher)
 	if source != nil {
 		_ = source.Close()
 	}

@@ -112,7 +112,7 @@ func (w *nativeTypedMaterialization) prepareCompactionRows(admit func(uint64) er
 		return err
 	}
 	rootDir := operation.collection.nativeJSON.db.ColumnAssetRootDir()
-	extra, _, err := nativeTypedFamilyReadCapacity(w.meta, w.input.snapshot, w.input.baseManifestRoot, rootDir, nil, admit)
+	extra, _, err := nativeTypedFamilyReadCapacityWithCipher(w.meta, w.input.snapshot, w.input.baseManifestRoot, rootDir, operation.collection.nativeJSON.db.FrameCipher(), nil, admit)
 	if err != nil {
 		return err
 	}

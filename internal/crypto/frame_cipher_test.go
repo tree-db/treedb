@@ -2,8 +2,10 @@ package crypto
 
 import (
 	"bytes"
+	"crypto/cipher"
 	"encoding/binary"
 	"errors"
+	"sync/atomic"
 	"testing"
 )
 
@@ -305,5 +307,59 @@ func TestRegisterDirCipher_LegacyUnregisterSkipsHandleRegistrations(t *testing.T
 	unregHandle()
 	if got := DirCipher(dir); got != nil {
 		t.Fatalf("expected nil DirCipher after handle unregister, got %v", got)
+	}
+}
+
+type reentrantKeyRing struct {
+	inner KeyRing
+	dir   string
+	calls atomic.Int64
+}
+
+func (r *reentrantKeyRing) ActiveKey() (uint32, cipher.AEAD) {
+	r.calls.Add(1)
+	_ = DirCipher(r.dir)
+	return r.inner.ActiveKey()
+}
+
+func (r *reentrantKeyRing) KeyByID(keyID uint32) (cipher.AEAD, error) {
+	return r.inner.KeyByID(keyID)
+}
+
+func TestDirCipherRegistrationNoActiveKeyCallbackUnderLock(t *testing.T) {
+	dir := t.TempDir()
+	base1, err := NewSingleKeyRing(1, testKey(0x61))
+	if err != nil {
+		t.Fatal(err)
+	}
+	base2, err := NewSingleKeyRing(2, testKey(0x72))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ring1 := &reentrantKeyRing{inner: base1, dir: dir}
+	ring2 := &reentrantKeyRing{inner: base2, dir: dir}
+	fc1 := newFrameCipherNoCheck(ring1)
+	fc2 := newFrameCipherNoCheck(ring2)
+
+	RegisterDirCipher(dir, fc1)
+	unreg := RegisterDirCipherHandle(dir, fc2)
+	if calls := ring1.calls.Load() + ring2.calls.Load(); calls != 0 {
+		unreg()
+		UnregisterDirCipher(dir)
+		t.Fatalf("expected 0 ActiveKey callbacks during registration, got %d", calls)
+	}
+
+	// Unregistering while multiple entries exist also rebuilds without calling ActiveKey.
+	unregExtra := RegisterDirCipherHandle(dir, fc1)
+	unreg()
+	if calls := ring1.calls.Load() + ring2.calls.Load(); calls != 0 {
+		unregExtra()
+		UnregisterDirCipher(dir)
+		t.Fatalf("expected 0 ActiveKey callbacks during handle unregister, got %d", calls)
+	}
+	UnregisterDirCipher(dir)
+	unregExtra()
+	if got := DirCipher(dir); got != nil {
+		t.Fatalf("expected nil DirCipher after all unregisters, got %v", got)
 	}
 }

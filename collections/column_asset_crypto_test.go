@@ -778,4 +778,94 @@ func TestColumnAssetEncryptionReadOnlyConflictingSecondReaderIsolation(t *testin
 	if len(summaries) != 1 || summaries[0].Generation != srcRow.Ref.Generation || summaries[0].Rows != srcRow.Rows || summaries[0].TypedPartBytes != encTypedRefs[0].Length {
 		t.Fatalf("unexpected metadata summaries: %+v (want gen=%d rows=%d bytes=%d)", summaries, srcRow.Ref.Generation, srcRow.Rows, encTypedRefs[0].Length)
 	}
+
+	// Verify native typed read capacity preflight honors handle-bound cipher
+	// while ro2 shadows keyID=2.
+	nativeTypedCfg := typedCfg.copy()
+	nativeTypedCfg.RetainedPayload = ColumnRetainedPayloadFull
+	nativeTypedCfg.RetainedPayloadEncoding = ColumnRetainedPayloadEncodingJSON
+	nativeTypedCfg.AggregateMetadata = nil
+	nativeTypedCfg.Columns = []ColumnStoreColumn{
+		{Name: "tag", Path: "tag", ValueType: ColumnStoreValueString, Owner: TypedStorageOwnerColumnPart},
+	}
+	nativeMeta := CollectionMeta{
+		Name: "enc_native_typed_preflight",
+		Options: CollectionOptions{
+			DocumentFormat: DocumentFormatJSON,
+			ColumnStore:    &nativeTypedCfg,
+		},
+	}
+	if _, _, err := nativeTypedFamilyReadCapacityWithCipher(nativeMeta, nil, 1, ro1.ColumnAssetRootDir(), ro2.FrameCipher(), nil, func(uint64) error { return nil }, recs[1]); err == nil {
+		t.Fatal("expected nativeTypedFamilyReadCapacityWithCipher with conflicting ro2 to fail")
+	}
+	if _, _, err := nativeTypedFamilyReadCapacityWithCipher(nativeMeta, nil, 1, ro1.ColumnAssetRootDir(), ro1.FrameCipher(), nil, func(uint64) error { return nil }, recs[1]); err != nil {
+		t.Fatalf("nativeTypedFamilyReadCapacityWithCipher with ro1 failed while ro2 shadows keyID=2: %v", err)
+	}
+
+	// Verify native column-graph asset sizing honors handle-bound cipher while
+	// ro2 shadows keyID=2.
+	docAsset := columnVectorIndexStateAssetSnapshot{
+		Role: columnVectorIndexStateAssetRoleDocumentIDs,
+		Ref:  encTypedRefs[0],
+	}
+	if _, err := nativeColumnGraphAssetReadCapacityWithCipher(ro1.ColumnAssetRootDir(), ro2.FrameCipher(), docAsset, func(uint64) error { return nil }); err == nil {
+		t.Fatal("expected nativeColumnGraphAssetReadCapacityWithCipher with conflicting ro2 to fail")
+	}
+	if _, err := nativeColumnGraphAssetReadCapacityWithCipher(ro1.ColumnAssetRootDir(), ro1.FrameCipher(), docAsset, func(uint64) error { return nil }); err != nil {
+		t.Fatalf("nativeColumnGraphAssetReadCapacityWithCipher with ro1 failed while ro2 shadows keyID=2: %v", err)
+	}
+
+	// Verify prepared-search document-ID state payload validation honors
+	// handle-bound cipher while ro2 shadows keyID=2.
+	docDef, err := normalizeVectorIndexDefinition(VectorIndexDefinition{
+		Name:       "vec",
+		Field:      "embedding",
+		Dimensions: 2,
+		Metric:     VectorMetricCosine,
+		Strategy:   VectorIndexStrategyColumnGraph,
+	})
+	if err != nil {
+		t.Fatalf("normalizeVectorIndexDefinition: %v", err)
+	}
+	docSourceCfg, _, err := columnVectorGraphDocumentIDStateColumnStoreConfig(nativeMeta.Name, typedCfg, docDef)
+	if err != nil {
+		t.Fatalf("columnVectorGraphDocumentIDStateColumnStoreConfig: %v", err)
+	}
+	docAsset.AssetID = columnVectorGraphDocumentIDStateAssetID
+	docAsset.LogicalType = columnVectorIndexStateLogicalTypeBytes
+	docAsset.PhysicalEncoding = columnVectorIndexStateEncodingRawBytesOffsets
+	docAsset.RowCount = srcTyped.Rows
+	docAsset.AssetBytes = encTypedRefs[0].Length
+	docAsset.SourceSchemaHash = docSourceCfg.SchemaHash
+	docGraph := columnVectorGraphManifestSnapshot{
+		IndexName:              docDef.Name,
+		Field:                  docDef.Field,
+		Metric:                 docDef.Metric,
+		Encoding:               docDef.Encoding,
+		Dimensions:             docDef.Dimensions,
+		M:                      docDef.M,
+		EfConstruction:         docDef.EfConstruction,
+		EfSearch:               docDef.EfSearch,
+		RowCount:               srcTyped.Rows,
+		BaseManifestGeneration: encTypedRefs[0].Generation,
+	}
+	docState := columnVectorIndexStateSnapshot{
+		IndexName:              docDef.Name,
+		Field:                  docDef.Field,
+		Metric:                 docDef.Metric,
+		Encoding:               docDef.Encoding,
+		Dimensions:             docDef.Dimensions,
+		M:                      docDef.M,
+		EfConstruction:         docDef.EfConstruction,
+		EfSearch:               docDef.EfSearch,
+		RowCount:               srcTyped.Rows,
+		BaseManifestGeneration: encTypedRefs[0].Generation,
+		Assets:                 []columnVectorIndexStateAssetSnapshot{docAsset},
+	}
+	if err := validateColumnVectorGraphDocumentIDStateAssetPayloadWithCipher(ro1.ColumnAssetRootDir(), nativeMeta.Name, typedCfg, docDef, docGraph, docState, ro2.FrameCipher()); !errors.Is(err, crypto.ErrAuthFailed) {
+		t.Fatalf("expected ErrAuthFailed for validateColumnVectorGraphDocumentIDStateAssetPayloadWithCipher with ro2, got %v", err)
+	}
+	if err := validateColumnVectorGraphDocumentIDStateAssetPayloadWithCipher(ro1.ColumnAssetRootDir(), nativeMeta.Name, typedCfg, docDef, docGraph, docState, ro1.FrameCipher()); errors.Is(err, crypto.ErrAuthFailed) {
+		t.Fatalf("validateColumnVectorGraphDocumentIDStateAssetPayloadWithCipher with ro1 failed auth while ro2 shadows keyID=2: %v", err)
+	}
 }

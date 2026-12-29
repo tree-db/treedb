@@ -1486,6 +1486,36 @@ func TestStageSnapshot_LiveDBDirMismatchRejected(t *testing.T) {
 		t.Fatal("expected empty-dir LiveDB.Checkpoint() not to be called")
 	}
 
+	// Trailing-whitespace sibling directories ("db" vs "db ") must NOT be
+	// trimmed into matching each other.
+	wsBase := t.TempDir()
+	wsDir := filepath.Join(wsBase, "db")
+	wsDirSpace := wsDir + " "
+	dbWS := openStagingTestDB(t, wsDir)
+	defer func() { _ = dbWS.Close() }()
+	dbWSSpace := openStagingTestDB(t, wsDirSpace)
+	defer func() { _ = dbWSSpace.Close() }()
+
+	calledWS := false
+	if dir, cleanup, err := StageSnapshotDir(ctx, wsDir, StageDirOptions{
+		StagingRoot: stagingRoot,
+		LiveDB: checkpointHookDB{
+			dir: dbWSSpace.Dir(),
+			checkpoint: func() error {
+				calledWS = true
+				return dbWSSpace.Checkpoint()
+			},
+		},
+	}); err == nil {
+		cleanup()
+		t.Fatalf("expected mismatch error for trailing-whitespace sibling dir, got dir=%q", dir)
+	} else if !strings.Contains(err.Error(), "does not match open DB directory") {
+		t.Fatalf("expected mismatch error for trailing-whitespace sibling dir, got %v", err)
+	}
+	if calledWS {
+		t.Fatal("expected mismatched trailing-whitespace LiveDB.Checkpoint() not to be called")
+	}
+
 	entries, err := os.ReadDir(stagingRoot)
 	if err != nil {
 		t.Fatal(err)

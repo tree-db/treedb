@@ -16,6 +16,7 @@ import (
 	backenddb "treedb.dev/engine/db"
 	"treedb.dev/internal/cowbtree"
 	"treedb.dev/internal/iterator"
+	"treedb.dev/internal/crypto"
 	"treedb.dev/internal/memtable"
 	"treedb.dev/internal/node"
 	"treedb.dev/internal/rootpublication"
@@ -1635,6 +1636,10 @@ type nativeTypedFamilyReadShape struct {
 }
 
 func nativeTypedFamilyReadCapacity(meta CollectionMeta, snapshot *backenddb.Snapshot, root uint64, rootDir string, shape *nativeTypedFamilyReadShape, admit func(uint64) error, selected ...columnManifestRecord) (extra, typedJSON uint64, err error) {
+	return nativeTypedFamilyReadCapacityWithCipher(meta, snapshot, root, rootDir, nil, shape, admit, selected...)
+}
+
+func nativeTypedFamilyReadCapacityWithCipher(meta CollectionMeta, snapshot *backenddb.Snapshot, root uint64, rootDir string, cipher *crypto.FrameCipher, shape *nativeTypedFamilyReadShape, admit func(uint64) error, selected ...columnManifestRecord) (extra, typedJSON uint64, err error) {
 	if !nativeTypedMeta(meta) {
 		return 0, 0, backenddb.ErrNativeSemanticUnsupported
 	}
@@ -1731,7 +1736,7 @@ func nativeTypedFamilyReadCapacity(meta CollectionMeta, snapshot *backenddb.Snap
 			if e = admit(scratch); e != nil {
 				return e
 			}
-			asset, e := readColumnPhysicalAssetFromManager(rootDir, part.AssetRef)
+			asset, e := readColumnPhysicalAssetFromManagerWithCipher(rootDir, part.AssetRef, cipher)
 			if e != nil {
 				return e
 			}

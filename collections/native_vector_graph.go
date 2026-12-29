@@ -15,6 +15,7 @@ import (
 	"treedb.dev/internal/commandwalapply"
 	"treedb.dev/internal/commitlog"
 	"treedb.dev/internal/cowbtree"
+	"treedb.dev/internal/crypto"
 	"treedb.dev/internal/iterator"
 	"treedb.dev/internal/memtable"
 	"treedb.dev/internal/node"
@@ -301,6 +302,10 @@ func nativeVectorGraphHeader(meta CollectionMeta, snap *backenddb.Snapshot, root
 // constructor promise additionally covers coexisting HNSW maps, up to 33 layers
 // of 2*M adjacency, all row/ref/ID/output views and both input/decode images.
 func nativeVectorGraphCapacity(meta CollectionMeta, snap *backenddb.Snapshot, root uint64, rootDir string, def VectorIndexDefinition, h columnSourceDirectoryHeaderV2, admit func(uint64) error) (uint64, error) {
+	return nativeVectorGraphCapacityWithCipher(meta, snap, root, rootDir, nil, def, h, admit)
+}
+
+func nativeVectorGraphCapacityWithCipher(meta CollectionMeta, snap *backenddb.Snapshot, root uint64, rootDir string, cipher *crypto.FrameCipher, def VectorIndexDefinition, h columnSourceDirectoryHeaderV2, admit func(uint64) error) (uint64, error) {
 	total, err := nativeVectorGraphRowCapacity(meta, def, h.Rows)
 	if err != nil {
 		return 0, err
@@ -341,7 +346,7 @@ func nativeVectorGraphCapacity(meta CollectionMeta, snap *backenddb.Snapshot, ro
 				return 0, e
 			}
 			if bytes.HasPrefix(r.key, columnManifestPartRecordPrefixBytes) {
-				extra, _, e := nativeTypedFamilyReadCapacity(meta, snap, root, rootDir, nil, admit, r)
+				extra, _, e := nativeTypedFamilyReadCapacityWithCipher(meta, snap, root, rootDir, cipher, nil, admit, r)
 				if e != nil {
 					return 0, e
 				}
@@ -471,7 +476,7 @@ func (c *Collection) nativeRebuildVectorGraphOnce(name string) (out VectorIndexS
 			}
 		}
 		if err == nil {
-			capacity, err = nativeVectorGraphCapacity(g.probe.meta, snap, manifest.baseRoot, tx.db.ColumnAssetRootDir(), def, h, func(n uint64) error { return tx.admitStage(g, n) })
+			capacity, err = nativeVectorGraphCapacityWithCipher(g.probe.meta, snap, manifest.baseRoot, tx.db.ColumnAssetRootDir(), tx.db.FrameCipher(), def, h, func(n uint64) error { return tx.admitStage(g, n) })
 		}
 	}
 	if err != nil {
@@ -986,7 +991,7 @@ func nativeOrdinaryVectorGraphCapacity(tx *NativeJSONTxn, g *nativeJSONTxnBindin
 						}
 						var shape nativeTypedFamilyReadShape
 						var extra uint64
-						extra, _, e = nativeTypedFamilyReadCapacity(g.probe.meta, snap, root, rootDir, &shape, admit, columnManifestRecord{key: key, value: raw})
+						extra, _, e = nativeTypedFamilyReadCapacityWithCipher(g.probe.meta, snap, root, rootDir, tx.db.FrameCipher(), &shape, admit, columnManifestRecord{key: key, value: raw})
 						if e != nil {
 							break
 						}
@@ -1167,7 +1172,7 @@ func nativeOrdinaryVectorGraphConservativeCapacity(tx *NativeJSONTxn, g *nativeJ
 		if err = validateColumnManifestIdentityAtRoot(tx.core.Snapshot(), root, *identity); err != nil {
 			return 0, 0, err
 		}
-		total, err = nativeVectorGraphCapacity(g.probe.meta, tx.core.Snapshot(), root, tx.db.ColumnAssetRootDir(), def, columnSourceDirectoryHeaderV2{Rows: physical, Generation: identity.Generation}, func(n uint64) error { return tx.admitStage(g, n) })
+		total, err = nativeVectorGraphCapacityWithCipher(g.probe.meta, tx.core.Snapshot(), root, tx.db.ColumnAssetRootDir(), tx.db.FrameCipher(), def, columnSourceDirectoryHeaderV2{Rows: physical, Generation: identity.Generation}, func(n uint64) error { return tx.admitStage(g, n) })
 	}
 	if err != nil {
 		return 0, 0, err

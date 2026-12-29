@@ -9,6 +9,7 @@ import (
 	"unsafe"
 
 	backenddb "treedb.dev/engine/db"
+	"treedb.dev/internal/crypto"
 	"treedb.dev/internal/memtable"
 	"treedb.dev/internal/typedcolumn"
 )
@@ -196,7 +197,7 @@ func (c *Collection) openNativeColumnGraphPreparedSearch(opts VectorIndexSearchO
 		if asset.Role != columnVectorIndexStateAssetRoleDocumentIDs {
 			continue
 		}
-		n, e := nativeColumnGraphAssetReadCapacity(read.database.ColumnAssetRootDir(), asset, func(n uint64) error {
+		n, e := nativeColumnGraphAssetReadCapacityWithCipher(read.database.ColumnAssetRootDir(), read.database.FrameCipher(), asset, func(n uint64) error {
 			if e := nativeTypedCheckedAdd(&n, charge); e != nil {
 				return e
 			}
@@ -390,6 +391,10 @@ func nativeColumnGraphFlatPackRetainedCharge(p *collectionVectorIndexPreparedSea
 // when selected data is raw. Keep the original full compressed-section envelope
 // and malformed dictionary census; entirely raw images need no decoder.
 func nativeColumnGraphAssetReadCapacity(root string, asset columnVectorIndexStateAssetSnapshot, admit func(uint64) error) (uint64, error) {
+	return nativeColumnGraphAssetReadCapacityWithCipher(root, nil, asset, admit)
+}
+
+func nativeColumnGraphAssetReadCapacityWithCipher(root string, cipher *crypto.FrameCipher, asset columnVectorIndexStateAssetSnapshot, admit func(uint64) error) (uint64, error) {
 	if asset.Ref.Length <= 0 {
 		return 0, ErrVectorIndexSearchUnavailable
 	}
@@ -400,7 +405,7 @@ func nativeColumnGraphAssetReadCapacity(root string, asset columnVectorIndexStat
 	if err = admit(total); err != nil {
 		return 0, err
 	}
-	raw, err := readColumnPhysicalAssetFromManager(root, asset.Ref)
+	raw, err := readColumnPhysicalAssetFromManagerWithCipher(root, asset.Ref, cipher)
 	if err != nil {
 		return 0, err
 	}

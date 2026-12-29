@@ -685,7 +685,7 @@ func verifyLiveDBDirMatches(d CheckpointDB, localDir string) error {
 	if d == nil {
 		return nil
 	}
-	dbDir := strings.TrimSpace(d.Dir())
+	dbDir := d.Dir()
 	if dbDir == "" {
 		return errors.New("objstore: open DB has empty directory")
 	}

@@ -1335,18 +1335,26 @@ func TestRadixChunkedDictPreAgg_BatchLevelDedupAndParity(t *testing.T) {
 					},
 					OrderBy: []OrderBySpec{{Field: "grp"}},
 				}
-				cpUnbounded, err := Compile(col, mgr, qPlan, QueryOptions{NullSemantics: NullSemanticsSQL})
+				// Compare against an independent non-radix execution baseline
+				// (forceDisable=true) rather than default MaxMemoryBytes=0,
+				// which still selects the 64 MiB chunked radix path.
+				radixTestHooks.Store(&radixSpillTestHooks{forceDisable: true})
+				cpRef, err := Compile(col, mgr, qPlan, QueryOptions{NullSemantics: NullSemanticsSQL})
 				if err != nil {
-					t.Fatalf("Compile unbounded: %v", err)
+					radixTestHooks.Store(nil)
+					t.Fatalf("Compile reference: %v", err)
 				}
-				resUnbounded, err := cpUnbounded.Execute(ctx)
+				resRef, err := cpRef.Execute(ctx)
+				radixTestHooks.Store(nil)
 				if err != nil {
-					t.Fatalf("Execute unbounded: %v", err)
+					t.Fatalf("Execute reference: %v", err)
 				}
 
 				var tel radixExecTelemetry
+				var chunkCount atomic.Int64
 				radixTestHooks.Store(&radixSpillTestHooks{
-					onComplete: func(s radixExecTelemetry) { tel = s },
+					onComplete:       func(s radixExecTelemetry) { tel = s },
+					onSelectionChunk: func() { chunkCount.Add(1) },
 				})
 				defer radixTestHooks.Store(nil)
 
@@ -1365,13 +1373,16 @@ func TestRadixChunkedDictPreAgg_BatchLevelDedupAndParity(t *testing.T) {
 				if !tel.usedRadix {
 					t.Fatalf("expected radix executor path for %s", tc.name)
 				}
-				if len(resTight.Rows) != len(resUnbounded.Rows) {
-					t.Fatalf("row count tight=%d unbounded=%d", len(resTight.Rows), len(resUnbounded.Rows))
+				if chunkCount.Load() < 2 {
+					t.Fatalf("expected tight-budget radix run to emit >= 2 selection chunks for %s, got %d", tc.name, chunkCount.Load())
 				}
-				for ri := range resUnbounded.Rows {
-					for ci := range resUnbounded.Rows[ri].Values {
-						if cmp, _ := CompareValues(resTight.Rows[ri].Values[ci], resUnbounded.Rows[ri].Values[ci], NullSemanticsSQL); cmp != 0 {
-							t.Fatalf("row %d col %d mismatch: tight=%v unbounded=%v", ri, ci, resTight.Rows[ri].Values[ci], resUnbounded.Rows[ri].Values[ci])
+				if len(resTight.Rows) != len(resRef.Rows) {
+					t.Fatalf("row count tight=%d ref=%d", len(resTight.Rows), len(resRef.Rows))
+				}
+				for ri := range resRef.Rows {
+					for ci := range resRef.Rows[ri].Values {
+						if cmp, _ := CompareValues(resTight.Rows[ri].Values[ci], resRef.Rows[ri].Values[ci], NullSemanticsSQL); cmp != 0 {
+							t.Fatalf("row %d col %d mismatch: tight=%v ref=%v", ri, ci, resTight.Rows[ri].Values[ci], resRef.Rows[ri].Values[ci])
 						}
 					}
 				}

@@ -45,6 +45,7 @@ type radixSpillTestHooks struct {
 	onComplete            func(stats radixExecTelemetry)
 	onCombinedLUTFallback func()
 	onComputedLUTBuild    func()
+	onSelectionChunk      func()
 }
 
 type radixExecTelemetry struct {

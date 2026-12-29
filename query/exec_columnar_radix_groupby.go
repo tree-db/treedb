@@ -1969,85 +1969,39 @@ func evalColumnarDictFilterMaskWithLUTsChunked(
 	}
 
 	var out []int
+	step := n
 	if chunkCap > 0 {
 		if cap(chunkBuf) < chunkCap {
 			out = make([]int, 0, chunkCap)
 		} else {
 			out = chunkBuf[:0:chunkCap]
 		}
+		step = chunkCap
 	} else {
 		out = chunkBuf[:0]
 	}
 
-	vis := batch.Visible
-	for r := 0; r < n; r++ {
-		if r&1023 == 0 && ctx != nil {
+	// Evaluate bounded row windows using evalColumnarDictFilterMaskWithLUTsRange
+	// so the default chunked path preserves specialized typed dictionary-code
+	// loops, hoisted null checks, and selectivity-ordered refinement while
+	// strictly bounding each emitted selection chunk to <= chunkCap rows.
+	for winStart := 0; winStart < n; winStart += step {
+		if ctx != nil {
 			if err := ctx.Err(); err != nil {
 				return err
 			}
 		}
-		if vis != nil && !vis[r] {
-			continue
+		winEnd := winStart + step
+		if winEnd > n {
+			winEnd = n
 		}
-		keep := true
-		for _, pi := range order {
-			p := &preds[pi]
-			col := &batch.Columns[p.slotIdx]
-			nullable := col.Valid != nil || col.Missing != nil
-			switch p.kind {
-			case colPredIsNull, colPredIsNotNull:
-				isNotNull := p.kind == colPredIsNotNull
-				if columnarColumnHasNoNulls(col, n) {
-					keep = isNotNull
-				} else {
-					keep = columnarNullPredRowMatches(col, r, isNotNull, columnarColumnNeedsFullNullCheck(col, n))
-				}
-			case colPredIntEq:
-				keep = (!nullable || !columnarRowIsNullOrMissing(col, r)) && col.Int64s[r] == p.intVal
-			case colPredIntNeq:
-				keep = (!nullable || !columnarRowIsNullOrMissing(col, r)) && col.Int64s[r] != p.intVal
-			case colPredIntLt:
-				keep = (!nullable || !columnarRowIsNullOrMissing(col, r)) && col.Int64s[r] < p.intVal
-			case colPredIntLte:
-				keep = (!nullable || !columnarRowIsNullOrMissing(col, r)) && col.Int64s[r] <= p.intVal
-			case colPredIntGt:
-				keep = (!nullable || !columnarRowIsNullOrMissing(col, r)) && col.Int64s[r] > p.intVal
-			case colPredIntGte:
-				keep = (!nullable || !columnarRowIsNullOrMissing(col, r)) && col.Int64s[r] >= p.intVal
-			case colPredIntIn:
-				if nullable && columnarRowIsNullOrMissing(col, r) {
-					keep = false
-				} else {
-					_, ok := p.intSet[col.Int64s[r]]
-					keep = ok != p.negated
-				}
-			case colPredDictLike, colPredDictMultiLike, colPredDictEq, colPredDictNeq, colPredDictLt, colPredDictLte, colPredDictGt, colPredDictGte, colPredDictIn:
-				if nullable && columnarRowIsNullOrMissing(col, r) {
-					keep = false
-					break
-				}
-				lut := luts[pi]
-				code, ok := colDictCodeAt(col, r)
-				keep = ok && code >= 0 && int(code) < len(lut) && lut[code] != 0
-			default:
-				keep = false
-			}
-			if !keep {
-				break
+		matched := evalColumnarDictFilterMaskWithLUTsRange(batch, preds, luts, order, winStart, winEnd, semantics, out[:0])
+		if len(matched) > 0 {
+			if err := flush(matched); err != nil {
+				return err
 			}
 		}
-		if keep {
-			out = append(out, r)
-			if chunkCap > 0 && len(out) >= chunkCap {
-				if err := flush(out); err != nil {
-					return err
-				}
-				out = out[:0]
-			}
-		}
-	}
-	if len(out) > 0 {
-		return flush(out)
+		out = matched[:0]
 	}
 	return nil
 }
@@ -2289,10 +2243,22 @@ func evalDictPredBytes(b []byte, p *columnarFastPred) bool {
 		return m
 	case colPredDictMultiLike:
 		m := false
-		for _, needle := range p.acNeedles {
-			if bytes.Contains(b, needle) {
-				m = true
-				break
+		if p.ac != nil && len(p.ac.nodes) > 0 {
+			nodes := p.ac.nodes
+			state := int32(0)
+			m = nodes[0].match
+			for i := 0; i < len(b) && !m; i++ {
+				state = nodes[state].next[b[i]]
+				if nodes[state].match {
+					m = true
+				}
+			}
+		} else {
+			for _, needle := range p.acNeedles {
+				if bytes.Contains(b, needle) {
+					m = true
+					break
+				}
 			}
 		}
 		if p.negated {
@@ -19827,6 +19793,9 @@ func (cp *CompiledPlan) execRadixGroupByPass(
 				dispatchPartitionChunk := func(chunk []int) error {
 					if len(chunk) == 0 {
 						return nil
+					}
+					if hooks := radixTestHooks.Load(); hooks != nil && hooks.onSelectionChunk != nil {
+						hooks.onSelectionChunk()
 					}
 					if useLeadingKeySample {
 						chunk = filterRowsByLeadingKeySample(batch, plan.intKeys[0].colSlot, leadShift, leadSampleLimit, true, chunk, chunk[:0])

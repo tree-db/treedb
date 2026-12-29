@@ -941,9 +941,27 @@ func evalColumnarDictFilterMaskWithLUTs(
 	order []int,
 	dstRows []int,
 ) []int {
+	return evalColumnarDictFilterMaskWithLUTsRange(batch, preds, luts, order, 0, batch.Rows, NullSemanticsSQL, dstRows)
+}
+
+func evalColumnarDictFilterMaskWithLUTsRange(
+	batch *collections.ProjectedColumnBatch,
+	preds []columnarFastPred,
+	luts [][]uint8,
+	order []int,
+	start, end int,
+	semantics NullSemantics,
+	dstRows []int,
+) []int {
 	n := batch.Rows
-	if n == 0 {
+	if n == 0 || start >= end {
 		return dstRows[:0]
+	}
+	if start < 0 {
+		start = 0
+	}
+	if end > n {
+		end = n
 	}
 	var activeStack [16]int
 	if batch.AlwaysTrueZoneMask != 0 || len(batch.AlwaysTrueZonePreds) > 0 {
@@ -954,12 +972,25 @@ func evalColumnarDictFilterMaskWithLUTs(
 			active = make([]int, 0, len(order))
 		}
 		for _, pi := range order {
-			if !fastPredAlwaysTrue(batch, &preds[pi], NullSemanticsSQL) {
+			if !fastPredAlwaysTrue(batch, &preds[pi], semantics) {
 				active = append(active, pi)
 			}
 		}
-		if len(active) == 0 && (len(order) > 0 || allColumnarFastPredsAlwaysTrue(batch, preds, NullSemanticsSQL)) {
-			return fillAllVisibleRowIndices(batch, dstRows)
+		if len(active) == 0 && (len(order) > 0 || allColumnarFastPredsAlwaysTrue(batch, preds, semantics)) {
+			out := dstRows[:0]
+			vis := batch.Visible
+			if vis == nil {
+				for r := start; r < end; r++ {
+					out = append(out, r)
+				}
+			} else {
+				for r := start; r < end; r++ {
+					if vis[r] {
+						out = append(out, r)
+					}
+				}
+			}
+			return out
 		}
 		order = active
 	}
@@ -979,12 +1010,22 @@ func evalColumnarDictFilterMaskWithLUTs(
 		isNotNull := p0.kind == colPredIsNotNull
 		if columnarColumnHasNoNulls(col0, n) {
 			if isNotNull {
-				out = fillAllVisibleRowIndices(batch, out)
+				if vis == nil {
+					for r := start; r < end; r++ {
+						out = append(out, r)
+					}
+				} else {
+					for r := start; r < end; r++ {
+						if vis[r] {
+							out = append(out, r)
+						}
+					}
+				}
 			}
 			break
 		}
 		fullCheck := columnarColumnNeedsFullNullCheck(col0, n)
-		for r := 0; r < n; r++ {
+		for r := start; r < end; r++ {
 			if (vis == nil || vis[r]) && columnarNullPredRowMatches(col0, r, isNotNull, fullCheck) {
 				out = append(out, r)
 			}
@@ -992,13 +1033,13 @@ func evalColumnarDictFilterMaskWithLUTs(
 	case colPredIntEq:
 		v, vals := p0.intVal, col0.Int64s
 		if !nullable0 {
-			for r := 0; r < n; r++ {
+			for r := start; r < end; r++ {
 				if (vis == nil || vis[r]) && vals[r] == v {
 					out = append(out, r)
 				}
 			}
 		} else {
-			for r := 0; r < n; r++ {
+			for r := start; r < end; r++ {
 				if (vis == nil || vis[r]) && !columnarRowIsNullOrMissing(col0, r) && vals[r] == v {
 					out = append(out, r)
 				}
@@ -1007,13 +1048,13 @@ func evalColumnarDictFilterMaskWithLUTs(
 	case colPredIntNeq:
 		v, vals := p0.intVal, col0.Int64s
 		if !nullable0 {
-			for r := 0; r < n; r++ {
+			for r := start; r < end; r++ {
 				if (vis == nil || vis[r]) && vals[r] != v {
 					out = append(out, r)
 				}
 			}
 		} else {
-			for r := 0; r < n; r++ {
+			for r := start; r < end; r++ {
 				if (vis == nil || vis[r]) && !columnarRowIsNullOrMissing(col0, r) && vals[r] != v {
 					out = append(out, r)
 				}
@@ -1022,13 +1063,13 @@ func evalColumnarDictFilterMaskWithLUTs(
 	case colPredIntLt:
 		v, vals := p0.intVal, col0.Int64s
 		if !nullable0 {
-			for r := 0; r < n; r++ {
+			for r := start; r < end; r++ {
 				if (vis == nil || vis[r]) && vals[r] < v {
 					out = append(out, r)
 				}
 			}
 		} else {
-			for r := 0; r < n; r++ {
+			for r := start; r < end; r++ {
 				if (vis == nil || vis[r]) && !columnarRowIsNullOrMissing(col0, r) && vals[r] < v {
 					out = append(out, r)
 				}
@@ -1037,13 +1078,13 @@ func evalColumnarDictFilterMaskWithLUTs(
 	case colPredIntLte:
 		v, vals := p0.intVal, col0.Int64s
 		if !nullable0 {
-			for r := 0; r < n; r++ {
+			for r := start; r < end; r++ {
 				if (vis == nil || vis[r]) && vals[r] <= v {
 					out = append(out, r)
 				}
 			}
 		} else {
-			for r := 0; r < n; r++ {
+			for r := start; r < end; r++ {
 				if (vis == nil || vis[r]) && !columnarRowIsNullOrMissing(col0, r) && vals[r] <= v {
 					out = append(out, r)
 				}
@@ -1052,13 +1093,13 @@ func evalColumnarDictFilterMaskWithLUTs(
 	case colPredIntGt:
 		v, vals := p0.intVal, col0.Int64s
 		if !nullable0 {
-			for r := 0; r < n; r++ {
+			for r := start; r < end; r++ {
 				if (vis == nil || vis[r]) && vals[r] > v {
 					out = append(out, r)
 				}
 			}
 		} else {
-			for r := 0; r < n; r++ {
+			for r := start; r < end; r++ {
 				if (vis == nil || vis[r]) && !columnarRowIsNullOrMissing(col0, r) && vals[r] > v {
 					out = append(out, r)
 				}
@@ -1067,13 +1108,13 @@ func evalColumnarDictFilterMaskWithLUTs(
 	case colPredIntGte:
 		v, vals := p0.intVal, col0.Int64s
 		if !nullable0 {
-			for r := 0; r < n; r++ {
+			for r := start; r < end; r++ {
 				if (vis == nil || vis[r]) && vals[r] >= v {
 					out = append(out, r)
 				}
 			}
 		} else {
-			for r := 0; r < n; r++ {
+			for r := start; r < end; r++ {
 				if (vis == nil || vis[r]) && !columnarRowIsNullOrMissing(col0, r) && vals[r] >= v {
 					out = append(out, r)
 				}
@@ -1081,7 +1122,7 @@ func evalColumnarDictFilterMaskWithLUTs(
 		}
 	case colPredIntIn:
 		set, neg, vals := p0.intSet, p0.negated, col0.Int64s
-		for r := 0; r < n; r++ {
+		for r := start; r < end; r++ {
 			if (vis != nil && !vis[r]) || (nullable0 && columnarRowIsNullOrMissing(col0, r)) {
 				continue
 			}
@@ -1093,9 +1134,9 @@ func evalColumnarDictFilterMaskWithLUTs(
 	case colPredDictLike, colPredDictMultiLike, colPredDictEq, colPredDictNeq, colPredDictLt, colPredDictLte, colPredDictGt, colPredDictGte, colPredDictIn:
 		lut := luts[p0Idx]
 		if codesU32 := col0.DictCodesU32; len(codesU32) == n {
-			out = evalDictPredFirst(codesU32, col0, lut, vis, nullable0, n, out)
+			out = evalDictPredFirstRange(codesU32, col0, lut, vis, nullable0, start, end, out)
 		} else {
-			out = evalDictPredFirst(col0.DictCodes, col0, lut, vis, nullable0, n, out)
+			out = evalDictPredFirstRange(col0.DictCodes, col0, lut, vis, nullable0, start, end, out)
 		}
 	}
 
@@ -8211,9 +8252,22 @@ func evalDictPredFirst[C ~int64 | ~uint32](
 	n int,
 	out []int,
 ) []int {
+	return evalDictPredFirstRange(codes, col0, lut, vis, nullable0, 0, n, out)
+}
+
+func evalDictPredFirstRange[C ~int64 | ~uint32](
+	codes []C,
+	col0 *collections.ProjectedColumnSlice,
+	lut []uint8,
+	vis []bool,
+	nullable0 bool,
+	start, end int,
+	out []int,
+) []int {
 	uLutLen := uint64(len(lut))
 	if !nullable0 && vis == nil {
-		for r, c := range codes {
+		for r := start; r < end; r++ {
+			c := codes[r]
 			if uint64(c) < uLutLen && lut[c] != 0 {
 				out = append(out, r)
 			}
@@ -8221,7 +8275,7 @@ func evalDictPredFirst[C ~int64 | ~uint32](
 		return out
 	}
 	if !nullable0 {
-		for r := 0; r < n; r++ {
+		for r := start; r < end; r++ {
 			if !vis[r] {
 				continue
 			}
@@ -8232,7 +8286,7 @@ func evalDictPredFirst[C ~int64 | ~uint32](
 		}
 		return out
 	}
-	for r := 0; r < n; r++ {
+	for r := start; r < end; r++ {
 		if (vis != nil && !vis[r]) || columnarRowIsNullOrMissing(col0, r) {
 			continue
 		}

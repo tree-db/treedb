@@ -2914,6 +2914,37 @@ func TestDocConstraintsReviewRound2(t *testing.T) {
 			if got, ok := readDstPayload(241); ok {
 				t.Fatalf("json_sel_dst(241).payload from LAG = %q, want NULL", got)
 			}
+
+			// #58 (Codex P2 PRRT_kwDOWSOVKs7J5S9i): Normalize mixed JSON arguments in MIN/MAX, GROUP BY keys, and window functions.
+			for _, ins := range []string{
+				`INSERT INTO json_sel_dst (id, payload) SELECT 250, MIN(COALESCE(payload, CAST('{}' AS JSONB))) FROM json_sel_src_v WHERE id = 2`,
+				`INSERT INTO json_sel_dst (id, payload) SELECT 251, MAX(COALESCE(payload, CAST('{}' AS JSONB))) FROM json_sel_src_v WHERE id = 1`,
+				`INSERT INTO json_sel_dst (id, payload) SELECT 252, MIN(COALESCE(payload, CAST('{}' AS JSONB))) FROM json_sel_src_v WHERE id = 3`,
+				`INSERT INTO json_sel_dst (id, payload) SELECT id + 255, FIRST_VALUE(COALESCE(payload, CAST('{}' AS JSONB))) OVER (ORDER BY id) FROM json_sel_src_v WHERE id = 2`,
+				`INSERT INTO json_sel_dst (id, payload) SELECT id + 253, FIRST_VALUE(COALESCE(payload, CAST('{}' AS JSONB))) OVER (ORDER BY id) FROM json_sel_src_v WHERE id = 3`,
+				`INSERT INTO json_sel_dst (id, payload) SELECT MIN(id) + 260, COALESCE(payload, CAST('{}' AS JSONB)) FROM json_sel_src_v WHERE id IN (1, 2, 3) GROUP BY COALESCE(payload, CAST('{}' AS JSONB))`,
+			} {
+				if _, err := db.ExecContext(ctx, ins); err != nil {
+					t.Fatalf("mixed agg/window/groupby JSON %s: %v", ins, err)
+				}
+			}
+			for _, check := range []struct {
+				id   int64
+				want string
+			}{
+				{250, `"123"`},
+				{251, `"hello"`},
+				{252, `{}`},
+				{256, `{}`},
+				{257, `"123"`},
+				{261, `"hello"`},
+				{262, `"123"`},
+				{263, `{}`},
+			} {
+				if got, ok := readDstPayload(check.id); !ok || got != check.want {
+					t.Fatalf("json_sel_dst(%d).payload from mixed agg/window/groupby = (%q, ok=%v), want %s", check.id, got, ok, check.want)
+				}
+			}
 		})
 	}
 }

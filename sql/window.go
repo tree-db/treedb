@@ -480,10 +480,24 @@ func evalSingleWindow(tbl *memTable, we *WindowExpr, params []ParamValue, budget
 		orderExprs[i] = ce
 	}
 	argExprs := make([]*compiledMemExpr, len(fn.Args))
+	fnUpper := strings.ToUpper(fn.Name)
+	normWinMixed := false
+	switch fnUpper {
+	case "FIRST_VALUE", "LAST_VALUE", "NTH_VALUE", "MIN", "MAX":
+		normWinMixed = len(fn.Args) >= 1 && exprHasMixedJSON(fn.Args[0], tbl.isDecodedJSONIdent)
+	case "LAG", "LEAD":
+		normWinMixed = (len(fn.Args) >= 1 && exprHasMixedJSON(fn.Args[0], tbl.isDecodedJSONIdent)) ||
+			(len(fn.Args) >= 3 && exprHasMixedJSON(fn.Args[2], tbl.isDecodedJSONIdent))
+	}
 	for i, ae := range fn.Args {
 		ce, err := compileMemExpr(ae, tbl, params)
 		if err != nil {
 			return nil, err
+		}
+		if normWinMixed && (i == 0 || (i == 2 && (fnUpper == "LAG" || fnUpper == "LEAD"))) {
+			if exprHasMixedJSON(ae, tbl.isDecodedJSONIdent) || exprIsJSON(ae, tbl.isDecodedJSONIdent) {
+				ce = compileMixedJSONNormalizedExpr(ae, tbl, params)
+			}
 		}
 		argExprs[i] = ce
 	}

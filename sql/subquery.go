@@ -2098,11 +2098,16 @@ func (ec *extendedExecCtx) evalSelectWithMode(stmt *SelectStmt, outer *outerScop
 			if we != nil && we.Func != nil && len(we.Func.Args) >= 1 {
 				switch strings.ToUpper(we.Func.Name) {
 				case "FIRST_VALUE", "LAST_VALUE", "NTH_VALUE", "MIN", "MAX":
-					if exprIsJSON(we.Func.Args[0], src.isDecodedJSONIdent) {
+					if exprHasMixedJSON(we.Func.Args[0], src.isDecodedJSONIdent) {
+						markAsPGArrayCol(&src.asJSONBCols, colIdx)
+					} else if exprIsJSON(we.Func.Args[0], src.isDecodedJSONIdent) {
 						markAsPGArrayCol(&src.decodedJSONCols, colIdx)
 					}
 				case "LAG", "LEAD":
-					if exprIsJSON(we.Func.Args[0], src.isDecodedJSONIdent) &&
+					if exprHasMixedJSON(we.Func.Args[0], src.isDecodedJSONIdent) ||
+						(len(we.Func.Args) >= 3 && exprHasMixedJSON(we.Func.Args[2], src.isDecodedJSONIdent)) {
+						markAsPGArrayCol(&src.asJSONBCols, colIdx)
+					} else if exprIsJSON(we.Func.Args[0], src.isDecodedJSONIdent) &&
 						(len(we.Func.Args) < 3 || exprIsJSON(we.Func.Args[2], src.isDecodedJSONIdent)) {
 						markAsPGArrayCol(&src.decodedJSONCols, colIdx)
 					}
@@ -2209,28 +2214,7 @@ func (ec *extendedExecCtx) evalSelectWithMode(stmt *SelectStmt, outer *outerScop
 			markAsPGArrayCol(&outAsJSONBCols, outIdx)
 		}
 		if exprHasMixedJSON(item.Expr, src.isDecodedJSONIdent) {
-			projItemExpr := item.Expr
-			projExprs[outIdx] = &compiledMemExpr{
-				custom: func(row []query.Value) (query.Value, error) {
-					evalSub := func(sub Expr) (query.Value, error) {
-						subCE, sErr := compileMemExpr(sub, src, ec.params)
-						if sErr != nil {
-							return query.Value{}, sErr
-						}
-						return subCE.eval(row)
-					}
-					v, isDec, eErr := evalExprWithJSONProvenance(projItemExpr, src.isDecodedJSONIdent, evalSub)
-					if eErr != nil {
-						return query.Value{}, eErr
-					}
-					if v.Kind == query.KindString && isDec {
-						if quoted, mErr := json.Marshal(v.AsString()); mErr == nil {
-							return query.StringValue(string(quoted)), nil
-						}
-					}
-					return v, nil
-				},
-			}
+			projExprs[outIdx] = compileMixedJSONNormalizedExpr(item.Expr, src, ec.params)
 			markAsPGArrayCol(&outAsJSONBCols, outIdx)
 		} else {
 			isDecJSON := (ce.slotOnly && src.isDecodedJSON(ce.slotIdx)) || exprIsJSON(item.Expr, src.isDecodedJSONIdent)
@@ -6298,6 +6282,9 @@ func (ec *extendedExecCtx) execMemGroupBy(
 					if err != nil {
 						return nil, err
 					}
+					if (n.Name == "MIN" || n.Name == "MAX") && exprHasMixedJSON(n.Args[0], src.isDecodedJSONIdent) {
+						argCE = compileMixedJSONNormalizedExpr(n.Args[0], src, ec.params)
+					}
 				}
 				aName := fmt.Sprintf("__agg_%d", len(aggs))
 				aggs = append(aggs, memAggSpec{
@@ -6607,6 +6594,9 @@ func (ec *extendedExecCtx) execMemGroupBy(
 		if err != nil {
 			return nil, nil, nil, err
 		}
+		if !key.compiled.slotOnly && exprHasMixedJSON(expr, src.isDecodedJSONIdent) {
+			key.compiled = compileMixedJSONNormalizedExpr(expr, src, ec.params)
+		}
 	}
 
 	// Build groups.
@@ -6897,7 +6887,9 @@ func (ec *extendedExecCtx) execMemGroupBy(
 			}
 		} else {
 			setMemScalarType(&grpTbl.scalarTypes, i, sqlTypeToMemScalarString(InferExprType(key.expr, src.exprTypeScope())))
-			if exprIsJSON(key.expr, src.isDecodedJSONIdent) {
+			if exprHasMixedJSON(key.expr, src.isDecodedJSONIdent) {
+				markAsPGArrayCol(&grpTbl.asJSONBCols, i)
+			} else if exprIsJSON(key.expr, src.isDecodedJSONIdent) {
 				markAsPGArrayCol(&grpTbl.decodedJSONCols, i)
 			}
 		}
@@ -6938,9 +6930,12 @@ func (ec *extendedExecCtx) execMemGroupBy(
 		if t.IsJSONScalar() {
 			markAsPGArrayCol(&grpTbl.asJSONBCols, len(grpKeys)+i)
 		}
-		if (strings.EqualFold(a.fn.Name, "MIN") || strings.EqualFold(a.fn.Name, "MAX")) &&
-			len(a.fn.Args) == 1 && exprIsJSON(a.fn.Args[0], src.isDecodedJSONIdent) {
-			markAsPGArrayCol(&grpTbl.decodedJSONCols, len(grpKeys)+i)
+		if (strings.EqualFold(a.fn.Name, "MIN") || strings.EqualFold(a.fn.Name, "MAX")) && len(a.fn.Args) == 1 {
+			if exprHasMixedJSON(a.fn.Args[0], src.isDecodedJSONIdent) {
+				markAsPGArrayCol(&grpTbl.asJSONBCols, len(grpKeys)+i)
+			} else if exprIsJSON(a.fn.Args[0], src.isDecodedJSONIdent) {
+				markAsPGArrayCol(&grpTbl.decodedJSONCols, len(grpKeys)+i)
+			}
 		}
 		if exprProducesPGArray(a.fn, func(id *IdentExpr) bool {
 			if slot, subPath, ok := src.resolveIdent(id); ok && subPath == "" {
@@ -7117,6 +7112,30 @@ func exprHasCustomNode(e Expr) bool {
 		return exprHasCustomNode(n.Target)
 	default:
 		return false
+	}
+}
+
+func compileMixedJSONNormalizedExpr(expr Expr, tbl *memTable, params []ParamValue) *compiledMemExpr {
+	return &compiledMemExpr{
+		custom: func(row []query.Value) (query.Value, error) {
+			evalSub := func(sub Expr) (query.Value, error) {
+				subCE, sErr := compileMemExpr(sub, tbl, params)
+				if sErr != nil {
+					return query.Value{}, sErr
+				}
+				return subCE.eval(row)
+			}
+			v, isDec, eErr := evalExprWithJSONProvenance(expr, tbl.isDecodedJSONIdent, evalSub)
+			if eErr != nil {
+				return query.Value{}, eErr
+			}
+			if v.Kind == query.KindString && isDec {
+				if quoted, mErr := json.Marshal(v.AsString()); mErr == nil {
+					return query.StringValue(string(quoted)), nil
+				}
+			}
+			return v, nil
+		},
 	}
 }
 

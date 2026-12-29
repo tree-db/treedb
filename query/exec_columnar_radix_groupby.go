@@ -11389,7 +11389,7 @@ func repartitionRadixChunkWithBudget(
 				}
 			}
 			if subStore != nil && subStore.LiveMemBytes() > 0 {
-				if err := subStore.EnsureMaxLiveBytes(0); err != nil {
+				if err := subStore.evictToTarget(0); err != nil {
 					return err
 				}
 			}

@@ -1056,8 +1056,10 @@ func (b *FSBackend) VerifyObjectSHA256(ctx context.Context, key string, expected
 		return "", n, fmt.Errorf("objstore: immutable object %q size changed during verification (%d -> %d): %w", key, expectedSize, postInfo.Size(), ErrPreconditionFailed)
 	}
 	etag := formatSHA256ETag(sum)
+	okPost := false
 	if okPre && (!hasPreSize || n == preSize) {
-		if postID, okPost := fsFileIdentityOfFile(f, postInfo); okPost {
+		if postID, ok := fsFileIdentityOfFile(f, postInfo); ok {
+			okPost = true
 			if postID != preID {
 				return "", n, fmt.Errorf("objstore: immutable object %q changed during verification: %w", key, ErrPreconditionFailed)
 			}
@@ -1065,6 +1067,9 @@ func (b *FSBackend) VerifyObjectSHA256(ctx context.Context, key string, expected
 			b.putCachedETagIDLocked(cleanKey, postInfo, postID, true, etag)
 			b.mu.Unlock()
 		}
+	}
+	if !(okPre && okPost) && !postInfo.ModTime().Equal(info.ModTime()) {
+		return "", n, fmt.Errorf("objstore: immutable object %q mtime changed during verification: %w", key, ErrPreconditionFailed)
 	}
 	return etag, n, nil
 }

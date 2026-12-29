@@ -641,7 +641,7 @@ func isVerifiedRangeBackendForVerify(b Backend) (VerifiedRangeBackend, bool) {
 	return nil, false
 }
 
-func verifyExistingObjectWithRangeSHA256(ctx context.Context, b Backend, vr VerifiedRangeBackend, fullKey string, expectedSize int64, expectedSHA string, meta ObjectMeta) (string, error) {
+func verifyExistingObjectWithRangeSHA256(ctx context.Context, b Backend, vr VerifiedRangeBackend, fullKey string, expectedSize int64, expectedSHA string, meta ObjectMeta, requireETag bool) (string, error) {
 	verifiedETag := meta.ETag
 	h := sha256.New()
 	for off := int64(0); off < expectedSize; {
@@ -657,11 +657,11 @@ func verifyExistingObjectWithRangeSHA256(ctx context.Context, b Backend, vr Veri
 		resp, vrErr := vr.GetRangeVerified(ctx, fullKey, off, chunkLen, expectedSize, verifiedETag)
 		if vrErr != nil {
 			if errors.Is(vrErr, rangehttp.ErrMissingETag) {
-				return verifyExistingFullRead(ctx, b, fullKey, expectedSize, expectedSHA, true)
+				return verifyExistingFullRead(ctx, b, fullKey, expectedSize, expectedSHA, requireETag)
 			}
 			if errors.Is(vrErr, ErrRemoteSnapshotStale) {
 				if strings.Contains(vrErr.Error(), "got 200") {
-					return verifyExistingFullRead(ctx, b, fullKey, expectedSize, expectedSHA, true)
+					return verifyExistingFullRead(ctx, b, fullKey, expectedSize, expectedSHA, requireETag)
 				}
 				return "", fmt.Errorf("objstore: immutable object %q changed during verification: %w", fullKey, ErrPreconditionFailed)
 			}
@@ -671,7 +671,7 @@ func verifyExistingObjectWithRangeSHA256(ctx context.Context, b Backend, vr Veri
 			return "", fmt.Errorf("objstore: immutable object %q changed during verification (size %d != %d): %w", fullKey, resp.TotalSize, expectedSize, ErrPreconditionFailed)
 		}
 		if resp.ETag == "" {
-			return verifyExistingFullRead(ctx, b, fullKey, expectedSize, expectedSHA, true)
+			return verifyExistingFullRead(ctx, b, fullKey, expectedSize, expectedSHA, requireETag)
 		}
 		if verifiedETag == "" {
 			verifiedETag = resp.ETag
@@ -771,8 +771,15 @@ func verifyExistingObjectSHA256Mode(ctx context.Context, b Backend, fullKey stri
 			// After a conditional create conflict, fall through to a streaming
 			// or full read even if Stat returns ErrNotFound (e.g. HEAD returns
 			// 404 while GET serves the object). If GET also returns ErrNotFound,
-			// propagate it.
-			return verifyExistingStreamOrFullRead(ctx, b, fullKey, expectedSize, expectedSHA, requireETag)
+			// propagate it. When a self-verifying or built-in range backend
+			// lacks a routed full read, fall back to verified ranges.
+			etag, streamErr := verifyExistingStreamOrFullRead(ctx, b, fullKey, expectedSize, expectedSHA, requireETag)
+			if errors.Is(streamErr, errors.ErrUnsupported) && expectedSize > 0 {
+				if vr, hasVR := isVerifiedRangeBackendForVerify(b); hasVR {
+					return verifyExistingObjectWithRangeSHA256(ctx, b, vr, fullKey, expectedSize, expectedSHA, ObjectMeta{}, requireETag)
+				}
+			}
+			return etag, streamErr
 		}
 		if meta.Size >= 0 && meta.Size != expectedSize {
 			return "", fmt.Errorf("objstore: immutable object %q size mismatch (got %d, want %d): %w", fullKey, meta.Size, expectedSize, ErrPreconditionFailed)
@@ -796,7 +803,7 @@ func verifyExistingObjectSHA256Mode(ctx context.Context, b Backend, fullKey stri
 	if expectedSize == 0 || !hasVR {
 		return verifyExistingFullRead(ctx, b, fullKey, expectedSize, expectedSHA, requireETag)
 	}
-	return verifyExistingObjectWithRangeSHA256(ctx, b, vr, fullKey, expectedSize, expectedSHA, meta)
+	return verifyExistingObjectWithRangeSHA256(ctx, b, vr, fullKey, expectedSize, expectedSHA, meta, requireETag)
 }
 
 func isStrongETag(etag string) bool {

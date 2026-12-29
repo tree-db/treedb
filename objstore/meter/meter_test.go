@@ -3556,3 +3556,87 @@ func TestStageIncrementalSnapshot_MeteredFailoverNonVRPrimaryRejected(t *testing
 		t.Fatalf("StageIncrementalSnapshot err=%v, want errors.ErrUnsupported", err)
 	}
 }
+
+type selfVerifyingWeakFullMeterInner struct {
+	inner      *objstore.MemoryBackend
+	rangeCalls int
+}
+
+func (b *selfVerifyingWeakFullMeterInner) Put(ctx context.Context, key string, data []byte, contentType string) error {
+	return b.inner.Put(ctx, key, data, contentType)
+}
+func (b *selfVerifyingWeakFullMeterInner) Get(ctx context.Context, key string) ([]byte, error) {
+	return b.inner.Get(ctx, key)
+}
+func (b *selfVerifyingWeakFullMeterInner) GetRange(ctx context.Context, key string, offset, length int64) ([]byte, error) {
+	return b.inner.GetRange(ctx, key, offset, length)
+}
+func (b *selfVerifyingWeakFullMeterInner) Stat(ctx context.Context, key string) (objstore.ObjectMeta, error) {
+	meta, err := b.inner.Stat(ctx, key)
+	meta.ETag = ""
+	return meta, err
+}
+func (b *selfVerifyingWeakFullMeterInner) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	data, _, err := b.inner.GetWithETag(ctx, key)
+	return data, `W/"weak"`, err
+}
+func (b *selfVerifyingWeakFullMeterInner) SelfVerifiesRange() bool { return true }
+func (b *selfVerifyingWeakFullMeterInner) GetRangeVerified(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	b.rangeCalls++
+	rr, err := b.inner.GetRangeVerified(ctx, key, offset, length, expectedSize, expectedETag)
+	if err == nil {
+		rr.ETag = `"strong-metered-sv"`
+	}
+	return rr, err
+}
+
+func TestStageIncrementalSnapshot_MeteredSelfVerifyingWeakFullUsesRange(t *testing.T) {
+	// PRRT_kwDOWSOVKs7J07Xq: meter.WrapBackend over a SelfVerifyingRangeBackend
+	// whose routed full read returns a weak ETag must forward
+	// getRangeVerifiedRouted to GetRangeVerified and match unmetered staging.
+	ctx := context.Background()
+	segData := []byte("metered-self-verifying-weak-full")
+	sum := sha256.Sum256(segData)
+	segSHA := hex.EncodeToString(sum[:])
+	idxData := []byte("idx-metered-sv-weak")
+	idxSum := sha256.Sum256(idxData)
+	idxSHA := hex.EncodeToString(idxSum[:])
+	localDir := t.TempDir()
+	vlogDir := filepath.Join(localDir, "value_vlog")
+	if err := os.MkdirAll(vlogDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(localDir, "index.db"), idxData, 0o644); err != nil {
+		t.Fatalf("WriteFile index.db: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(vlogDir, "value-l255-000001.log"), segData, 0o644); err != nil {
+		t.Fatalf("WriteFile seg: %v", err)
+	}
+	inner := &selfVerifyingWeakFullMeterInner{inner: objstore.NewMemoryBackend()}
+	segKey := "pfx/objects/" + segSHA[:2] + "/" + segSHA + "/value-l255-000001.log"
+	if err := inner.Put(ctx, segKey, segData, ""); err != nil {
+		t.Fatalf("seed seg: %v", err)
+	}
+	wrapped, mb := WrapBackend(inner, Meta{Provider: "custom"})
+	inv := &objstore.SnapshotInventory{
+		SchemaVersion: objstore.SnapshotManifestSchemaVersion,
+		Files: []objstore.SnapshotFile{
+			{Path: "index.db", Bytes: int64(len(idxData)), SHA256: idxSHA},
+			{Path: "value_vlog/value-l255-000001.log", Bytes: int64(len(segData)), SHA256: segSHA},
+		},
+	}
+	m, err := objstore.StageIncrementalSnapshot(ctx, nil, localDir, wrapped, "pfx", nil, objstore.PublishOptions{
+		SnapshotID:  "snap-metered-sv-weak",
+		Inventory:   inv,
+		Concurrency: 1,
+	})
+	if err != nil {
+		t.Fatalf("StageIncrementalSnapshot: %v", err)
+	}
+	if len(m.RemoteSegments) != 1 || m.RemoteSegments[0].ETag != `"strong-metered-sv"` || inner.rangeCalls != 1 {
+		t.Fatalf("RemoteSegments=%+v rangeCalls=%d, want ETag \"strong-metered-sv\" and rangeCalls=1", m.RemoteSegments, inner.rangeCalls)
+	}
+	if got := mb.Snapshot().Ops[OpGetRangeVerified]; got.Calls != 1 || got.BytesOut != uint64(len(segData)) {
+		t.Fatalf("OpGetRangeVerified=%+v, want Calls=1 BytesOut=%d", got, len(segData))
+	}
+}

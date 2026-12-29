@@ -835,6 +835,14 @@ func (b *MeteredBackend) getRangeVerifiedRouted(ctx context.Context, key string,
 		}
 		return rr, err
 	}
+	if sv, ok := b.inner.(objstore.SelfVerifyingRangeBackend); ok && sv.SelfVerifiesRange() {
+		if vr, hasVR := b.inner.(objstore.VerifiedRangeBackend); hasVR {
+			start := time.Now()
+			rr, err := vr.GetRangeVerified(ctx, key, offset, length, expectedSize, expectedETag)
+			b.meter.record(opGetRangeVerified, 0, uint64(len(rr.Data)), time.Since(start), err)
+			return rr, err
+		}
+	}
 	switch v := b.inner.(type) {
 	case *objstore.HTTPBackend, *objstore.FSBackend, *objstore.MemoryBackend:
 		vr := v.(objstore.VerifiedRangeBackend)

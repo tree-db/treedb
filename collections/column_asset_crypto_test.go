@@ -10,6 +10,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	treedb "treedb.dev"
@@ -2594,5 +2595,88 @@ func TestQueryReadyAutoCacheInvalidatesOnCipherStampChange(t *testing.T) {
 	state.mu.Unlock()
 	if baseAfterRereg == base1 || stampAfterRereg == stamp1 {
 		t.Fatalf("expected re-registered cipher to rebuild base under new stamp: base1=%p base2=%p stamp1=%+v stamp2=%+v", base1, baseAfterRereg, stamp1, stampAfterRereg)
+	}
+}
+
+func TestRegisterColumnAssetCipherUnregisterClearsBackingArray(t *testing.T) {
+	dir := t.TempDir()
+	fc1, err := crypto.NewFrameCipher(testTCAKeyRing(t, 161, 0x71))
+	if err != nil {
+		t.Fatal(err)
+	}
+	fc2, err := crypto.NewFrameCipher(testTCAKeyRing(t, 162, 0x72))
+	if err != nil {
+		t.Fatal(err)
+	}
+	RegisterColumnAssetCipher(dir, fc1)
+	RegisterColumnAssetCipher(dir, fc2)
+	UnregisterColumnAssetCipher(dir)
+	clean := filepath.Clean(dir)
+	explicitColumnAssetCiphersMu.RLock()
+	stack := explicitColumnAssetCiphers[clean]
+	if len(stack) != 1 || cap(stack) < 2 {
+		explicitColumnAssetCiphersMu.RUnlock()
+		t.Fatalf("unexpected stack len=%d cap=%d", len(stack), cap(stack))
+	}
+	tail := stack[:cap(stack)][1]
+	explicitColumnAssetCiphersMu.RUnlock()
+	if tail != (explicitColumnAssetCipherEntry{}) {
+		t.Fatalf("expected cleared tail slot after UnregisterColumnAssetCipher, got %+v", tail)
+	}
+	UnregisterColumnAssetCipher(dir)
+}
+
+func TestQueryReadyDecryptFileRangeBoundsAndMissingCipher(t *testing.T) {
+	dir := t.TempDir()
+	segPath := filepath.Join(dir, fmt.Sprintf("%s%06d%s", columnAssetSegmentFilePrefix, 1, columnAssetSegmentFileSuffix))
+	fc, err := crypto.NewFrameCipher(testTCAKeyRing(t, 163, 0x73))
+	if err != nil {
+		t.Fatal(err)
+	}
+	plain := bytes.Repeat([]byte("query-ready-payload-"), 16)
+	sealed, err := SealColumnAssetBlock(fc, 1, 0, plain)
+	if err != nil {
+		t.Fatalf("SealColumnAssetBlock: %v", err)
+	}
+	if err := os.WriteFile(segPath, sealed, 0o600); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+
+	// Plaintext range returns (nil, false, nil).
+	plainPath := filepath.Join(dir, fmt.Sprintf("%s%06d%s", columnAssetSegmentFilePrefix, 2, columnAssetSegmentFileSuffix))
+	if err := os.WriteFile(plainPath, plain, 0o600); err != nil {
+		t.Fatalf("WriteFile plain: %v", err)
+	}
+	if data, enc, err := queryReadyDecryptFileRangeFunc(nil, true)(plainPath, 0, int64(len(plain))); err != nil || enc || data != nil {
+		t.Fatalf("plaintext range=(%v, %t, %v), want (nil, false, nil)", data, enc, err)
+	}
+
+	// Missing cipher rejects before checking size/allocating payload.
+	oldRange, oldTotal := queryReadyMaxEncryptedOpenRangeBytes, queryReadyMaxEncryptedOpenTotalBytes
+	queryReadyMaxEncryptedOpenRangeBytes = int64(len(sealed) - 1)
+	queryReadyMaxEncryptedOpenTotalBytes = int64(len(sealed))
+	defer func() {
+		queryReadyMaxEncryptedOpenRangeBytes = oldRange
+		queryReadyMaxEncryptedOpenTotalBytes = oldTotal
+	}()
+	if _, enc, err := queryReadyDecryptFileRangeFunc(nil, true)(segPath, 0, int64(len(sealed))); !enc || !errors.Is(err, crypto.ErrMissingKeyRing) {
+		t.Fatalf("missing cipher=(enc=%t, err=%v), want enc=true ErrMissingKeyRing", enc, err)
+	}
+
+	// Per-range limit rejects before allocating payload.
+	if _, enc, err := queryReadyDecryptFileRangeFunc(fc, true)(segPath, 0, int64(len(sealed))); !enc || err == nil || !strings.Contains(err.Error(), "per-range limit") {
+		t.Fatalf("per-range cap=(enc=%t, err=%v), want per-range limit error", enc, err)
+	}
+
+	// Cumulative limit allows the first read and rejects the second before allocating.
+	queryReadyMaxEncryptedOpenRangeBytes = int64(len(sealed))
+	queryReadyMaxEncryptedOpenTotalBytes = int64(len(sealed))
+	decFn := queryReadyDecryptFileRangeFunc(fc, true)
+	got, enc, err := decFn(segPath, 0, int64(len(sealed)))
+	if err != nil || !enc || !bytes.Equal(got, plain) {
+		t.Fatalf("first encrypted read=(enc=%t, len=%d, err=%v), want plain", enc, len(got), err)
+	}
+	if _, enc2, err2 := decFn(segPath, 0, int64(len(sealed))); !enc2 || err2 == nil || !strings.Contains(err2.Error(), "cumulative bytes") {
+		t.Fatalf("second encrypted read=(enc=%t, err=%v), want cumulative bytes error", enc2, err2)
 	}
 }

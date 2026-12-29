@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	backenddb "treedb.dev/engine/db"
 	"treedb.dev/internal/crypto"
@@ -219,7 +220,13 @@ func parseColumnAssetSegmentFileIDFromPath(path string) (uint32, error) {
 	return uint32(id), nil
 }
 
+var (
+	queryReadyMaxEncryptedOpenRangeBytes = int64(256 << 20)
+	queryReadyMaxEncryptedOpenTotalBytes = int64(1 << 30)
+)
+
 func queryReadyDecryptFileRangeFunc(cipher *crypto.FrameCipher, cipherBound bool) func(path string, offset, length int64) ([]byte, bool, error) {
+	var totalRead atomic.Int64
 	return func(path string, offset, length int64) ([]byte, bool, error) {
 		if length <= 0 || offset < 0 {
 			return nil, false, nil
@@ -239,6 +246,17 @@ func queryReadyDecryptFileRangeFunc(cipher *crypto.FrameCipher, cipherBound bool
 		if !hasColumnAssetEncryptedMagic(hdr[:]) {
 			return nil, false, nil
 		}
+		effectiveCipher := cipher
+		if !cipherBound {
+			effectiveCipher = nil
+		}
+		if effectiveCipher == nil {
+			return nil, true, crypto.ErrMissingKeyRing
+		}
+		maxRange := queryReadyMaxEncryptedOpenRangeBytes
+		if maxRange > 0 && length > maxRange {
+			return nil, true, fmt.Errorf("collections: encrypted query-ready range length=%d exceeds per-range limit=%d", length, maxRange)
+		}
 		info, err := f.Stat()
 		if err != nil {
 			return nil, false, err
@@ -250,13 +268,21 @@ func queryReadyDecryptFileRangeFunc(cipher *crypto.FrameCipher, cipherBound bool
 		if err != nil {
 			return nil, false, err
 		}
+		maxTotal := queryReadyMaxEncryptedOpenTotalBytes
+		if maxTotal > 0 {
+			for {
+				cur := totalRead.Load()
+				if length > maxTotal-cur {
+					return nil, true, fmt.Errorf("collections: encrypted query-ready cumulative bytes=%d+%d exceeds limit=%d", cur, length, maxTotal)
+				}
+				if totalRead.CompareAndSwap(cur, cur+length) {
+					break
+				}
+			}
+		}
 		raw := make([]byte, length)
 		if _, err := f.ReadAt(raw, offset); err != nil {
 			return nil, false, err
-		}
-		effectiveCipher := cipher
-		if !cipherBound {
-			effectiveCipher = nil
 		}
 		plain, decErr := OpenColumnAssetBlock(effectiveCipher, fileID, offset, raw)
 		if decErr != nil {

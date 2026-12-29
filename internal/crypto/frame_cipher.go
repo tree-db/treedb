@@ -575,7 +575,9 @@ func RegisterDirCipherHandle(dir string, fc *FrameCipher) func() {
 			if idx < 0 {
 				return
 			}
-			entry.regs = append(entry.regs[:idx], entry.regs[idx+1:]...)
+			copy(entry.regs[idx:], entry.regs[idx+1:])
+			entry.regs[len(entry.regs)-1] = dirCipherRegistration{}
+			entry.regs = entry.regs[:len(entry.regs)-1]
 			if len(entry.regs) == 0 {
 				delete(dirCiphers, clean)
 				activeDirCiphers.Add(-1)
@@ -612,7 +614,9 @@ func RegisterDirCipher(dir string, fc *FrameCipher) {
 			if idx < 0 {
 				return
 			}
-			entry.regs = append(entry.regs[:idx], entry.regs[idx+1:]...)
+			copy(entry.regs[idx:], entry.regs[idx+1:])
+			entry.regs[len(entry.regs)-1] = dirCipherRegistration{}
+			entry.regs = entry.regs[:len(entry.regs)-1]
 			if len(entry.regs) == 0 {
 				delete(dirCiphers, clean)
 				activeDirCiphers.Add(-1)

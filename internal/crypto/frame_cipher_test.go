@@ -5,6 +5,7 @@ import (
 	"crypto/cipher"
 	"encoding/binary"
 	"errors"
+	"path/filepath"
 	"sync/atomic"
 	"testing"
 )
@@ -362,4 +363,52 @@ func TestDirCipherRegistrationNoActiveKeyCallbackUnderLock(t *testing.T) {
 	if got := DirCipher(dir); got != nil {
 		t.Fatalf("expected nil DirCipher after all unregisters, got %v", got)
 	}
+}
+
+func TestDirCipherUnregisterClearsBackingArray(t *testing.T) {
+	dir := t.TempDir()
+	r1, err := NewSingleKeyRing(1, testKey(0x11))
+	if err != nil {
+		t.Fatal(err)
+	}
+	r2, err := NewSingleKeyRing(2, testKey(0x22))
+	if err != nil {
+		t.Fatal(err)
+	}
+	fc1 := newFrameCipherNoCheck(r1)
+	fc2 := newFrameCipherNoCheck(r2)
+
+	// Legacy unregister clears the popped tail slot in the retained backing array.
+	RegisterDirCipher(dir, fc1)
+	RegisterDirCipher(dir, fc2)
+	UnregisterDirCipher(dir)
+	dirCipherMu.RLock()
+	entry := dirCiphers[filepath.Clean(dir)]
+	if len(entry.regs) != 1 || cap(entry.regs) < 2 {
+		dirCipherMu.RUnlock()
+		t.Fatalf("unexpected legacy regs len=%d cap=%d", len(entry.regs), cap(entry.regs))
+	}
+	tail := entry.regs[:cap(entry.regs)][1]
+	dirCipherMu.RUnlock()
+	if tail != (dirCipherRegistration{}) {
+		t.Fatalf("expected cleared tail slot after UnregisterDirCipher, got %+v", tail)
+	}
+	UnregisterDirCipher(dir)
+
+	// Handle-bound unregister clears the removed tail slot in the retained backing array.
+	unreg1 := RegisterDirCipherHandle(dir, fc1)
+	unreg2 := RegisterDirCipherHandle(dir, fc2)
+	unreg1()
+	dirCipherMu.RLock()
+	entry = dirCiphers[filepath.Clean(dir)]
+	if len(entry.regs) != 1 || cap(entry.regs) < 2 {
+		dirCipherMu.RUnlock()
+		t.Fatalf("unexpected handle regs len=%d cap=%d", len(entry.regs), cap(entry.regs))
+	}
+	tail = entry.regs[:cap(entry.regs)][1]
+	dirCipherMu.RUnlock()
+	if tail != (dirCipherRegistration{}) {
+		t.Fatalf("expected cleared tail slot after handle unregister, got %+v", tail)
+	}
+	unreg2()
 }

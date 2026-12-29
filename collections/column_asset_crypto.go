@@ -78,6 +78,7 @@ func RegisterColumnAssetCipher(rootDir string, fc *crypto.FrameCipher) {
 			regID := nextExplicitCipherRegID.Add(1)
 			explicitColumnAssetCiphers[clean] = append(explicitColumnAssetCiphers[clean], explicitColumnAssetCipherEntry{regID: regID, fc: fc})
 		} else if stack := explicitColumnAssetCiphers[clean]; len(stack) > 1 {
+			stack[len(stack)-1] = explicitColumnAssetCipherEntry{}
 			explicitColumnAssetCiphers[clean] = stack[:len(stack)-1]
 		} else {
 			delete(explicitColumnAssetCiphers, clean)

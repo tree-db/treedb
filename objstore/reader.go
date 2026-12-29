@@ -82,7 +82,11 @@ func NewCachedRangeReaderAt(backend Backend, key, segmentSHA256 string, size int
 		rvr = v
 	}
 	vr, _ = unroutedVerifiedRangeBackend(backend)
-	hasVerifier := vr != nil || primarySupportsVerifiedRangeThroughTransparent(backend)
+	hasVerifier := backendSupportsVerifiedRangeForReader(backend, !primaryOnlyReads(opts.Context), nil, 0)
+	if !hasVerifier {
+		rvr = nil
+		vr = nil
+	}
 	source := rangeSource{backend: backend, routedVerified: rvr, verified: vr, hasVerifier: hasVerifier, key: cleanedKey, size: size, etag: opts.ETag}
 	cfg := remotereader.Options{
 		BlockSize:           opts.BlockSize,
@@ -147,6 +151,53 @@ func (r *CachedRangeReaderAt) ReadRanges(ctx context.Context, offsets, lengths [
 // PrefetchRange warms the configured block caches with bounded parallel reads.
 func (r *CachedRangeReaderAt) PrefetchRange(ctx context.Context, offset, length int64) error {
 	return (*remotereader.Reader)(r).PrefetchRange(ctx, offset, length)
+}
+
+// backendSupportsVerifiedRangeForReader reports whether b exposes a usable
+// routing-safe verified-range capability for CachedRangeReaderAt. Unlike
+// staging checks, a *FailoverBackend counts as having a verifier when either
+// primary or (unless primaryOnlyReads is set) fallback supports verified range
+// reads; a base-only failover backend returns false so legacy GetRange reads
+// continue to work even with a nonempty manifest ETag.
+func backendSupportsVerifiedRangeForReader(b Backend, allowFallback bool, seenFailover map[*FailoverBackend]struct{}, transparentDepth int) bool {
+	if b == nil {
+		return false
+	}
+	if fb, ok := b.(*FailoverBackend); ok {
+		if fb == nil {
+			return false
+		}
+		if seenFailover == nil {
+			seenFailover = make(map[*FailoverBackend]struct{})
+		}
+		if _, dup := seenFailover[fb]; dup {
+			return false
+		}
+		seenFailover[fb] = struct{}{}
+		if backendSupportsVerifiedRangeForReader(fb.primary, allowFallback, seenFailover, 0) {
+			return true
+		}
+		if allowFallback && fb.fallback != nil && backendSupportsVerifiedRangeForReader(fb.fallback, allowFallback, seenFailover, 0) {
+			return true
+		}
+		return false
+	}
+	if uw, ok := b.(transparentBackendUnwrapper); ok {
+		if transparentDepth >= maxBackendUnwrapDepth {
+			return false
+		}
+		if fwd, ok := b.(interface{ ForwardsVerifiedRange() bool }); ok && fwd.ForwardsVerifiedRange() {
+			next := uw.UnwrapTransparentBackend()
+			if next == nil {
+				return false
+			}
+			return backendSupportsVerifiedRangeForReader(next, allowFallback, seenFailover, transparentDepth+1)
+		}
+	}
+	if vr, ok := unroutedVerifiedRangeBackend(b); ok && vr != nil {
+		return true
+	}
+	return primarySupportsVerifiedRangeThroughTransparent(b)
 }
 
 type rangeReadMode uint8

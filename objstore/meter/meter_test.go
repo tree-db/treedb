@@ -4742,3 +4742,48 @@ func TestStageIncrementalSnapshot_RoutedOnlyVerifiedRangePinsETag(t *testing.T) 
 		}
 	})
 }
+
+func TestCachedRangeReaderAt_BaseOnlyFailoverDirectAndMetered(t *testing.T) {
+	ctx := context.Background()
+	data := []byte("base-only-failover-cached-reader-data")
+	sum := sha256.Sum256(data)
+	sha := hex.EncodeToString(sum[:])
+
+	primary := &plainNoVRStageBackend{data: map[string][]byte{"seg.log": data}}
+	mirror := &plainNoVRStageBackend{data: map[string][]byte{"seg.log": data}}
+	fb, err := objstore.NewFailoverBackend(primary, mirror, objstore.FailoverOptions{})
+	if err != nil {
+		t.Fatalf("NewFailoverBackend: %v", err)
+	}
+	// Direct GetRangeVerified on a base-only FailoverBackend remains fail-closed.
+	if _, err := fb.GetRangeVerified(ctx, "seg.log", 0, int64(len(data)), int64(len(data)), `"manifest-etag"`); !errors.Is(err, errors.ErrUnsupported) {
+		t.Fatalf("direct GetRangeVerified err=%v, want ErrUnsupported", err)
+	}
+
+	wrapped, _ := WrapBackend(fb, Meta{Provider: "custom"})
+	for _, tc := range []struct {
+		name string
+		b    objstore.Backend
+	}{
+		{"direct", fb},
+		{"metered", wrapped},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r, err := objstore.NewCachedRangeReaderAt(tc.b, "seg.log", sha, int64(len(data)), objstore.RangeReaderOptions{
+				ETag:    `"manifest-etag"`,
+				Context: ctx,
+			})
+			if err != nil {
+				t.Fatalf("NewCachedRangeReaderAt: %v", err)
+			}
+			defer func() { _ = r.Close() }()
+			got := make([]byte, len(data))
+			if _, err := r.ReadAt(got, 0); err != nil {
+				t.Fatalf("ReadAt: %v", err)
+			}
+			if !bytes.Equal(got, data) {
+				t.Fatalf("got=%q, want %q", got, data)
+			}
+		})
+	}
+}

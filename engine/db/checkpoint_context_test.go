@@ -5,6 +5,8 @@ import (
 	"errors"
 	"testing"
 	"time"
+
+	"treedb.dev/internal/rootpublication"
 )
 
 func TestCheckpointContextCancelsWhileLockHeld(t *testing.T) {
@@ -257,4 +259,196 @@ func TestStartCommandWALClosedSegmentPreScanOpportunisticOnContendedLocks(t *tes
 		t.Fatal("StartCommandWALClosedSegmentPreScan blocked on contended durablePublishMu")
 	}
 	d.durablePublishMu.Unlock()
+}
+
+func TestFallbackPublishCancelsOnBuilderWriteMuAndDurablePublishMu(t *testing.T) {
+	dir := t.TempDir()
+	if err := SaveFormatConfig(dir, FormatConfig{
+		RequiredFeatures: []string{RequiredFeatureCommandWALV1},
+	}); err != nil {
+		t.Fatalf("SaveFormatConfig: %v", err)
+	}
+	d, err := Open(Options{Dir: dir})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = d.Close() }()
+
+	if err := d.Set([]byte("k"), []byte("v")); err != nil {
+		t.Fatalf("Set: %v", err)
+	}
+	d.mu.RLock()
+	wantLSN := d.meta.AppliedCommandLSN
+	d.mu.RUnlock()
+
+	// Subcase 1: fallback refresh pre-publication durablePublishMu wait cancels promptly.
+	d.durablePublishMu.Lock()
+	ctx1, cancel1 := context.WithTimeout(context.Background(), 40*time.Millisecond)
+	defer cancel1()
+	done1 := make(chan error, 1)
+	go func() { done1 <- d.RefreshCommandWALCheckpointFallbackContext(ctx1) }()
+	select {
+	case err := <-done1:
+		if !errors.Is(err, context.DeadlineExceeded) {
+			d.durablePublishMu.Unlock()
+			t.Fatalf("expected DeadlineExceeded on pre-pub durablePublishMu, got %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		d.durablePublishMu.Unlock()
+		t.Fatal("RefreshCommandWALCheckpointFallbackContext blocked on durablePublishMu after deadline")
+	}
+	d.durablePublishMu.Unlock()
+	if !d.writeMu.TryLock() {
+		t.Fatal("writeMu read lock leaked after pre-pub durablePublishMu cancellation")
+	}
+	d.writeMu.Unlock()
+
+	// Subcase 2: inner publisher cancels while blocked on Coordinator.AcquireBuilder.
+	pub := &blockingPreparePublisher{
+		entered: make(chan struct{}),
+		release: make(chan struct{}),
+	}
+	stubCoord, cErr := rootpublication.New(rootpublication.Options{
+		Publisher: pub,
+	})
+	if cErr != nil {
+		t.Fatalf("rootpublication.New: %v", cErr)
+	}
+	seedBuilder, bErr := stubCoord.AcquireBuilder(context.Background())
+	if bErr != nil {
+		t.Fatalf("AcquireBuilder(seed): %v", bErr)
+	}
+	cand, candErr := rootpublication.NewPreparedRootCandidate(rootpublication.CandidateSpec{
+		Frontier: rootpublication.NewFrontier(1, 1, 1, 1, 1),
+	})
+	if candErr != nil {
+		seedBuilder.Release()
+		t.Fatalf("NewPreparedRootCandidate: %v", candErr)
+	}
+	if _, eErr := stubCoord.EnqueueBuilt(cand, seedBuilder); eErr != nil {
+		seedBuilder.Release()
+		t.Fatalf("EnqueueBuilt: %v", eErr)
+	}
+	seedBuilder.Release()
+	// Wait for the coordinator to enter Prepare (which blocks new AcquireBuilder calls).
+	waitCtx, waitCancel := context.WithCancel(context.Background())
+	go func() { _ = stubCoord.WaitThrough(waitCtx, 1) }()
+	select {
+	case <-pub.entered:
+	case <-time.After(2 * time.Second):
+		waitCancel()
+		close(pub.release)
+		_ = stubCoord.Stop(context.Background())
+		t.Fatal("blockingPreparePublisher did not enter Prepare")
+	}
+
+	rt, origCoord := d.loadRootPublicationRuntimeV1()
+	if rt != nil {
+		rt.mu.Lock()
+		rt.coordinator = stubCoord
+		rt.mu.Unlock()
+		ctx2, cancel2 := context.WithTimeout(context.Background(), 40*time.Millisecond)
+		defer cancel2()
+		done2 := make(chan error, 1)
+		go func() {
+			done2 <- d.publishCommandWALRootsWithConvergenceContext(ctx2, 0, 0, wantLSN, nil, true, true, true, false, true, nil, false)
+		}()
+		select {
+		case err := <-done2:
+			if !errors.Is(err, context.DeadlineExceeded) {
+				rt.mu.Lock()
+				rt.coordinator = origCoord
+				rt.mu.Unlock()
+				waitCancel()
+				close(pub.release)
+				_ = stubCoord.Stop(context.Background())
+				t.Fatalf("expected DeadlineExceeded on AcquireBuilder, got %v", err)
+			}
+		case <-time.After(2 * time.Second):
+			rt.mu.Lock()
+			rt.coordinator = origCoord
+			rt.mu.Unlock()
+			waitCancel()
+			close(pub.release)
+			_ = stubCoord.Stop(context.Background())
+			t.Fatal("publishCommandWALRootsWithConvergenceContext blocked on AcquireBuilder after deadline")
+		}
+		rt.mu.Lock()
+		rt.coordinator = origCoord
+		rt.mu.Unlock()
+	}
+	waitCancel()
+	close(pub.release)
+	_ = stubCoord.Stop(context.Background())
+	coord := origCoord
+
+	// Subcase 3: inner publisher cancels while blocked on writeMu.
+	d.writeMu.Lock()
+	ctx3, cancel3 := context.WithTimeout(context.Background(), 40*time.Millisecond)
+	defer cancel3()
+	done3 := make(chan error, 1)
+	go func() {
+		done3 <- d.publishCommandWALRootsWithConvergenceContext(ctx3, 0, 0, wantLSN, nil, true, true, true, false, true, nil, false)
+	}()
+	select {
+	case err := <-done3:
+		if !errors.Is(err, context.DeadlineExceeded) {
+			d.writeMu.Unlock()
+			t.Fatalf("expected DeadlineExceeded on writeMu, got %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		d.writeMu.Unlock()
+		t.Fatal("publishCommandWALRootsWithConvergenceContext blocked on writeMu after deadline")
+	}
+	d.writeMu.Unlock()
+
+	// Subcase 4: inner publisher cancels while blocked on durablePublishMu and releases writeMu & builder.
+	d.durablePublishMu.Lock()
+	ctx4, cancel4 := context.WithTimeout(context.Background(), 40*time.Millisecond)
+	defer cancel4()
+	done4 := make(chan error, 1)
+	go func() {
+		done4 <- d.publishCommandWALRootsWithConvergenceContext(ctx4, 0, 0, wantLSN, nil, true, true, true, false, true, nil, false)
+	}()
+	select {
+	case err := <-done4:
+		if !errors.Is(err, context.DeadlineExceeded) {
+			d.durablePublishMu.Unlock()
+			t.Fatalf("expected DeadlineExceeded on durablePublishMu, got %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		d.durablePublishMu.Unlock()
+		t.Fatal("publishCommandWALRootsWithConvergenceContext blocked on durablePublishMu after deadline")
+	}
+	d.durablePublishMu.Unlock()
+
+	// Verify writeMu and builder slot were cleanly released.
+	if !d.writeMu.TryLock() {
+		t.Fatal("writeMu leaked after inner publisher durablePublishMu cancellation")
+	}
+	d.writeMu.Unlock()
+	if coord != nil {
+		checkCtx, checkCancel := context.WithTimeout(context.Background(), time.Second)
+		defer checkCancel()
+		b, err := coord.AcquireBuilder(checkCtx)
+		if err != nil {
+			t.Fatalf("builder token leaked after inner publisher cancellation: %v", err)
+		}
+		b.Release()
+	}
+}
+
+type blockingPreparePublisher struct {
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (p *blockingPreparePublisher) Prepare(_ context.Context, _ *rootpublication.PreparedRootCandidate) error {
+	close(p.entered)
+	<-p.release
+	return nil
+}
+
+func (p *blockingPreparePublisher) Publish(_ context.Context, _ *rootpublication.PreparedRootCandidate) rootpublication.PublishResult {
+	return rootpublication.PublishResult{Outcome: rootpublication.PublishSucceeded}
 }

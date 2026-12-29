@@ -192,6 +192,9 @@ func lockRWMutexContext(ctx context.Context, mu *sync.RWMutex) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	if mu.TryLock() {
+		return nil
+	}
 	ticker := time.NewTicker(time.Millisecond)
 	defer ticker.Stop()
 	for {
@@ -213,6 +216,9 @@ func rlockRWMutexContext(ctx context.Context, mu *sync.RWMutex) error {
 	}
 	if err := ctx.Err(); err != nil {
 		return err
+	}
+	if mu.TryRLock() {
+		return nil
 	}
 	ticker := time.NewTicker(time.Millisecond)
 	defer ticker.Stop()

@@ -231,17 +231,29 @@ func (db *DB) publishCommandWALRootsWithMode(newRootID uint64, sysRootID uint64,
 }
 
 func (db *DB) publishCommandWALRootsWithConvergence(newRootID uint64, sysRootID uint64, appliedLSN uint64, covered []CommandWALLSNRange, sync bool, currentRoots bool, teardownPinned bool, forceExactDependencyScan bool, maintenanceCommit bool, owner *transactionowner.Owner, requireConvergedSlots bool) error {
+	return db.publishCommandWALRootsWithConvergenceContext(context.Background(), newRootID, sysRootID, appliedLSN, covered, sync, currentRoots, teardownPinned, forceExactDependencyScan, maintenanceCommit, owner, requireConvergedSlots)
+}
+
+func (db *DB) publishCommandWALRootsWithConvergenceContext(ctx context.Context, newRootID uint64, sysRootID uint64, appliedLSN uint64, covered []CommandWALLSNRange, sync bool, currentRoots bool, teardownPinned bool, forceExactDependencyScan bool, maintenanceCommit bool, owner *transactionowner.Owner, requireConvergedSlots bool) error {
 	if db == nil {
 		return ErrClosed
 	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if !teardownPinned {
-		db.teardownMu.RLock()
+		if err := rlockRWMutexContext(ctx, &db.teardownMu); err != nil {
+			return err
+		}
 		defer db.teardownMu.RUnlock()
 	}
 	if !maintenanceCommit {
 		db.publishPrepareMu.WaitWhileWriterWaiting()
 	}
-	builder, err := db.acquireCommandWALPublicationBuilderV1()
+	builder, err := db.acquireCommandWALPublicationBuilderContextV1(ctx)
 	if err != nil {
 		return err
 	}
@@ -278,6 +290,9 @@ func (db *DB) publishCommandWALRootsWithConvergence(newRootID uint64, sysRootID 
 	if hook := db.testCommandWALBeforeDurablePublishLockHook; hook != nil {
 		hook()
 	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	// Acquire publishPrepareMu.RLockNested before durablePublishMu.Lock so
 	// holding writeMu never blocks behind a waiting GC writer and never inverts
 	// against optimistic/rewrite publishers.
@@ -286,8 +301,16 @@ func (db *DB) publishCommandWALRootsWithConvergence(newRootID uint64, sysRootID 
 		return err
 	}
 	defer publishPrepareGuard.Release()
-	db.durablePublishMu.Lock()
+	if !db.durablePublishMu.LockContext(ctx) {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		return context.Canceled
+	}
 	durablePublishLocked = true
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	idx := db.idx.Load()
 	if currentRoots {
 		// Applied-LSN-only publications carry no constructed root candidate.
@@ -761,7 +784,13 @@ func (db *DB) refreshDurableRootFallbackWithOwnerAndHookContext(ctx context.Cont
 				return publicRootPublicationErrorV1(err)
 			}
 		}
-		db.durablePublishMu.Lock()
+		if !db.durablePublishMu.LockContext(ctx) {
+			db.writeMu.RUnlock()
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			return context.Canceled
+		}
 		if db.durableRoot.slot > 1 {
 			db.durablePublishMu.Unlock()
 			db.writeMu.RUnlock()
@@ -784,7 +813,7 @@ func (db *DB) refreshDurableRootFallbackWithOwnerAndHookContext(ctx context.Cont
 		// Call the inner publisher while retaining the raw-publish guard above;
 		// PublishCommandWALAppliedLSN would otherwise reacquire it. This remains a
 		// same-root, same-LSN metadata publication and cannot append a WAL frame.
-		if err := db.publishCommandWALRootsWithMode(0, 0, want, nil, true, true, true, false, true, owner); err != nil {
+		if err := db.publishCommandWALRootsWithConvergenceContext(ctx, 0, 0, want, nil, true, true, true, false, true, owner, false); err != nil {
 			return err
 		}
 		if afterPublish != nil {
@@ -813,7 +842,13 @@ func (db *DB) refreshDurableRootFallbackWithOwnerAndHookContext(ctx context.Cont
 				return publicRootPublicationErrorV1(err)
 			}
 		}
-		db.durablePublishMu.Lock()
+		if !db.durablePublishMu.LockContext(ctx) {
+			db.writeMu.RUnlock()
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			return context.Canceled
+		}
 		if db.durableRoot.slot > 1 {
 			slot := db.durableRoot.slot
 			db.durablePublishMu.Unlock()

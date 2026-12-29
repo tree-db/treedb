@@ -7321,18 +7321,39 @@ func (db *DB) endVacuumCutoverGateLocked() {
 // vacuum syncs a replacement pager without writeMu. The caller must hold
 // writeMu exclusively; it returns with writeMu held exclusively.
 func (db *DB) waitForVacuumCutoverWriteLocked() {
+	_ = db.waitForVacuumCutoverWriteLockedContext(context.Background())
+}
+
+// waitForVacuumCutoverWriteLockedContext is waitForVacuumCutoverWriteLocked
+// with cooperative cancellation. On nil error, db.writeMu remains write-locked.
+// On non-nil error, db.writeMu has been released and the caller must not unlock it.
+func (db *DB) waitForVacuumCutoverWriteLockedContext(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	for db != nil && db.vacuumCutoverInProgress.Load() {
 		db.vacuumCutoverGateMu.Lock()
 		done := db.vacuumCutoverDone
 		active := db.vacuumCutoverInProgress.Load() && done != nil
 		db.vacuumCutoverGateMu.Unlock()
 		if !active {
-			return
+			return nil
 		}
 		db.writeMu.Unlock()
-		<-done
-		db.writeMu.Lock()
+		if ctx.Done() == nil {
+			<-done
+		} else {
+			select {
+			case <-done:
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
+		if err := lockRWMutexContext(ctx, &db.writeMu); err != nil {
+			return err
+		}
 	}
+	return nil
 }
 
 var testOnWaitForVacuumCutoverReadParked atomic.Pointer[func()]
@@ -7396,6 +7417,30 @@ func (db *DB) checkWriteAdmissionLocked() error {
 		return ErrClosed
 	}
 	if err := db.publicationPoisonedError(); err != nil {
+		return err
+	}
+	return nil
+}
+
+// acquireWriteAdmissionContext acquires db.writeMu exclusively and checks write
+// admission with cooperative cancellation. On nil error, db.writeMu is held
+// exclusively; on any error, db.writeMu is not held.
+func (db *DB) acquireWriteAdmissionContext(ctx context.Context) error {
+	if db == nil {
+		return ErrClosed
+	}
+	if err := lockRWMutexContext(ctx, &db.writeMu); err != nil {
+		return err
+	}
+	if err := db.waitForVacuumCutoverWriteLockedContext(ctx); err != nil {
+		return err
+	}
+	if db.closing.Load() {
+		db.writeMu.Unlock()
+		return ErrClosed
+	}
+	if err := db.publicationPoisonedError(); err != nil {
+		db.writeMu.Unlock()
 		return err
 	}
 	return nil

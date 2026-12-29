@@ -1684,7 +1684,12 @@ func TestOpenSourceRegularNoFollow_RejectsFIFOAndSymlink(t *testing.T) {
 	if err := os.Symlink(outsideFile, filepath.Join(srcRoot, symLeafRel)); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := copyFileWithDigest(context.Background(), srcRoot, symLeafRel, filepath.Join(dstRoot, symLeafRel), make([]byte, 128), nil); !errors.Is(err, errSnapshotSymlink) {
+	dstRootHandle, err := os.OpenRoot(dstRoot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dstRootHandle.Close()
+	if _, err := copyFileWithDigestInRoot(context.Background(), srcRoot, symLeafRel, dstRootHandle, make([]byte, 128), nil); !errors.Is(err, errSnapshotSymlink) {
 		t.Fatalf("expected errSnapshotSymlink for symlink leaf, got %v", err)
 	}
 	outsideDir := t.TempDir()
@@ -1694,8 +1699,8 @@ func TestOpenSourceRegularNoFollow_RejectsFIFOAndSymlink(t *testing.T) {
 	if err := os.Symlink(outsideDir, filepath.Join(srcRoot, "leaf_vlog")); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := stageImmutableFile(context.Background(), srcRoot, "leaf_vlog/seg.log", filepath.Join(dstRoot, "leaf_vlog/seg.log"), make([]byte, 128), nil); err == nil {
-		t.Fatal("expected stageImmutableFile through symlink directory to fail")
+	if _, err := stageImmutableFileInRoot(context.Background(), srcRoot, "leaf_vlog/seg.log", dstRootHandle, make([]byte, 128), nil); err == nil {
+		t.Fatal("expected stageImmutableFileInRoot through symlink directory to fail")
 	}
 }
 
@@ -2410,4 +2415,191 @@ func TestStageSnapshot_CleanupRemovesOwnerLockWhenReturnedWrapperAlreadyGone(t *
 	if _, statErr := os.Stat(lockPath); !os.IsNotExist(statErr) {
 		t.Fatalf("expected owner lock removed on retry after absent wrapper, statErr=%v", statErr)
 	}
+}
+
+func TestStageSnapshot_OwnerLockFailureDoesNotRemoveReplacedDir(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		injectErr error
+		wantOK    bool
+	}{
+		{name: "hard_lock_error", injectErr: errors.New("injected owner lock failure"), wantOK: false},
+		{name: "lock_exists_retry", injectErr: os.ErrExist, wantOK: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			base := t.TempDir()
+			dbDir := filepath.Join(base, "db")
+			d := openStagingTestDB(t, dbDir)
+			defer func() { _ = d.Close() }()
+
+			stagingRoot := filepath.Join(base, "stage-root")
+			if err := os.MkdirAll(stagingRoot, 0o700); err != nil {
+				t.Fatal(err)
+			}
+
+			origAcquire := acquireStageDirLockFunc
+			var replacedPath string
+			var renamedAside string
+			injectedOnce := false
+			acquireStageDirLockFunc = func(dir string) (string, os.FileInfo, os.FileInfo, func(), error) {
+				if !injectedOnce {
+					injectedOnce = true
+					replacedPath = dir
+					renamedAside = dir + ".aside"
+					if err := os.Rename(dir, renamedAside); err != nil {
+						return "", nil, nil, nil, err
+					}
+					if err := os.Mkdir(dir, 0o700); err != nil {
+						return "", nil, nil, nil, err
+					}
+					if err := os.WriteFile(filepath.Join(dir, "sentinel.txt"), []byte("keep-replacement"), 0o600); err != nil {
+						return "", nil, nil, nil, err
+					}
+					return "", nil, nil, nil, tc.injectErr
+				}
+				return origAcquire(dir)
+			}
+			t.Cleanup(func() {
+				acquireStageDirLockFunc = origAcquire
+				if renamedAside != "" {
+					_ = os.RemoveAll(renamedAside)
+				}
+			})
+
+			staged, cleanup, err := StageSnapshotDir(context.Background(), dbDir, StageDirOptions{
+				StagingRoot: stagingRoot,
+				LiveDB:      d,
+			})
+			if tc.wantOK {
+				if err != nil {
+					t.Fatalf("expected retry to succeed after os.ErrExist, got %v", err)
+				}
+				if cleanup != nil {
+					cleanup()
+				}
+				if filepath.Dir(staged) == replacedPath {
+					t.Fatalf("expected retry to allocate new stage dir, reused %q", replacedPath)
+				}
+			} else {
+				if err == nil {
+					if cleanup != nil {
+						cleanup()
+					}
+					t.Fatal("expected StageSnapshotDir to fail on hard owner-lock error")
+				}
+			}
+			got, readErr := os.ReadFile(filepath.Join(replacedPath, "sentinel.txt"))
+			if readErr != nil || string(got) != "keep-replacement" {
+				t.Fatalf("replacement directory was damaged on owner-lock rollback: got=%q err=%v", got, readErr)
+			}
+		})
+	}
+}
+
+func TestStageSnapshot_BoundWritesRefuseSymlinkAndDetectReplacedStageDuringVerify(t *testing.T) {
+	t.Run("symlink_destination_refused", func(t *testing.T) {
+		base := t.TempDir()
+		srcDir := filepath.Join(base, "src")
+		dstDir := filepath.Join(base, "dst")
+		outsideFile := filepath.Join(base, "outside.txt")
+		if err := os.MkdirAll(filepath.Join(srcDir, "value_vlog"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(dstDir, "value_vlog"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(srcDir, "index.db"), []byte("source-index"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(srcDir, "value_vlog", "000001.log"), []byte("source-log"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(outsideFile, []byte("do-not-overwrite"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(outsideFile, filepath.Join(dstDir, "index.db")); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(outsideFile, filepath.Join(dstDir, "value_vlog", "000001.log")); err != nil {
+			t.Fatal(err)
+		}
+
+		dstRoot, err := os.OpenRoot(dstDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer dstRoot.Close()
+
+		buf := make([]byte, 4096)
+		if _, err := copyFileWithDigestInRoot(context.Background(), srcDir, "index.db", dstRoot, buf, nil); err == nil {
+			t.Fatal("expected copyFileWithDigestInRoot to reject symlink destination")
+		}
+		if _, err := stageImmutableFileInRoot(context.Background(), srcDir, "value_vlog/000001.log", dstRoot, buf, nil); err == nil {
+			t.Fatal("expected stageImmutableFileInRoot to reject symlink destination")
+		}
+		got, readErr := os.ReadFile(outsideFile)
+		if readErr != nil || string(got) != "do-not-overwrite" {
+			t.Fatalf("outside symlink target was modified: got=%q err=%v", got, readErr)
+		}
+	})
+
+	t.Run("replaced_stage_before_verify_fails_handoff", func(t *testing.T) {
+		base := t.TempDir()
+		dbDir := filepath.Join(base, "db")
+		d := openStagingTestDB(t, dbDir)
+		defer func() { _ = d.Close() }()
+
+		stagingRoot := filepath.Join(base, "stage-root")
+		if err := os.MkdirAll(stagingRoot, 0o700); err != nil {
+			t.Fatal(err)
+		}
+
+		origHook := beforeVerifyPrivateStageHook
+		var replacedRoot string
+		var renamedAside string
+		swapped := false
+		beforeVerifyPrivateStageHook = func(stageRootDir, stageDir string) {
+			if swapped {
+				return
+			}
+			swapped = true
+			replacedRoot = stageRootDir
+			renamedAside = stageRootDir + ".aside"
+			if err := os.Rename(stageRootDir, renamedAside); err != nil {
+				t.Errorf("rename stageRootDir aside: %v", err)
+				return
+			}
+			if err := os.MkdirAll(filepath.Join(stageRootDir, "data"), 0o700); err != nil {
+				t.Errorf("mkdir replacement: %v", err)
+				return
+			}
+			if err := os.WriteFile(filepath.Join(stageRootDir, "data", "sentinel.txt"), []byte("do-not-touch"), 0o600); err != nil {
+				t.Errorf("write sentinel: %v", err)
+			}
+		}
+		t.Cleanup(func() {
+			beforeVerifyPrivateStageHook = origHook
+			if renamedAside != "" {
+				_ = os.RemoveAll(renamedAside)
+			}
+		})
+
+		staged, cleanup, err := StageSnapshotDir(context.Background(), dbDir, StageDirOptions{
+			StagingRoot: stagingRoot,
+			LiveDB:      d,
+		})
+		if err == nil {
+			if cleanup != nil {
+				cleanup()
+			}
+			t.Fatalf("expected StageSnapshotDir to fail handoff after stage replacement, got staged=%q", staged)
+		}
+		if !errors.Is(err, errSnapshotStageDirChanged) {
+			t.Fatalf("expected errSnapshotStageDirChanged, got %v", err)
+		}
+		got, readErr := os.ReadFile(filepath.Join(replacedRoot, "data", "sentinel.txt"))
+		if readErr != nil || string(got) != "do-not-touch" {
+			t.Fatalf("replacement directory was modified or deleted during verify/rollback: got=%q err=%v", got, readErr)
+		}
+	})
 }

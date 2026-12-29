@@ -2357,6 +2357,10 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitioned(
 			}
 		}
 	}
+	if preFilter != nil {
+		preFilter.setMemoryBudget(&curMem, maxMem)
+		defer preFilter.release()
+	}
 	scanOpts := collections.ColumnarBatchScanOptions{
 		EnforceRLS:                    true,
 		Workers:                       workers,
@@ -3115,6 +3119,7 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitioned(
 		}
 		return nil
 	})
+	preFilter.release()
 	if err != nil {
 		if errors.Is(err, collections.ErrColumnQueryPlanUnsupported) || fallbackNeeded.Load() {
 			return nil, false, nil

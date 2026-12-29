@@ -3934,6 +3934,8 @@ func (cp *CompiledPlan) execColumnarPairHashCountDistinct(
 	var preFilter *columnarPreFilterSpec
 	if hasFastFilter {
 		preFilter = buildColumnarPreFilterSpec(cp.columnarFields, cp.filterExpr, fastFilter, sem, workers, false)
+		preFilter.setMemoryBudget(&usedMem, maxMem)
+		defer preFilter.release()
 	}
 	var (
 		workerPartLUTs []columnarPartLUTCache
@@ -5933,6 +5935,7 @@ func (cp *CompiledPlan) execColumnarPairHashCountDistinct(
 	for i := range sameColCaches {
 		sameColCaches[i].release()
 	}
+	preFilter.release()
 
 	totalScanned := scanCount.Load()
 	if maxScan > 0 && totalScanned > maxScan {

@@ -6730,6 +6730,10 @@ func (cp *CompiledPlan) tryExecColumnarMultiKeyGroupBy(
 		anyWordFallback atomic.Bool
 		workerState     = make([]*mkPhase1Worker, workers)
 	)
+	if preFilter != nil {
+		preFilter.setMemoryBudget(&curMem, maxMem)
+		defer preFilter.release()
+	}
 
 	var dictReg *mkDictRefRegistry
 	if plan.hasStrColKey && plan.dictRefBytes > 0 && !mkDictRefForceDisable.Load() {
@@ -7581,6 +7585,7 @@ func (cp *CompiledPlan) tryExecColumnarMultiKeyGroupBy(
 	}
 
 	// Release scan-only LUT caches before Phase-2 budgeting begins.
+	preFilter.release()
 	for _, ws := range workerState {
 		if ws != nil {
 			ws.partLUTs.release()

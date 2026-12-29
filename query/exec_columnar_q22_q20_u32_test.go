@@ -1374,3 +1374,155 @@ func TestColumnarLUTBudget_LazyAndPartCacheRespectMaxMem(t *testing.T) {
 		t.Fatalf("expected pCur=0 after partCache.release(), got %d", pCur.Load())
 	}
 }
+
+// Regression test (#1875): verify both shared PREWHERE LUT builders
+// (makePreFilterGranuleFn and makePreFilterFn) and doc-ID execColumnarRows
+// (zero-copy disabled, PREWHERE unavailable) charge dictionary LUTs to
+// MaxMemoryBytes and propagate ErrMemoryLimitExceeded.
+func TestColumnarPreFilterAndDocIDRowsLUTBudget_1875(t *testing.T) {
+	ctx := context.Background()
+	dict := make([]string, 256)
+	for i := range dict {
+		dict[i] = fmt.Sprintf("item-%04d", i)
+	}
+	preBatch := &collections.ProjectedColumnBatch{
+		Rows:       4,
+		Generation: 1,
+		PartID:     1,
+		PartIdx:    0,
+		Columns: []collections.ProjectedColumnSlice{
+			{
+				Name:         "Title",
+				Kind:         collections.ProjectedColumnString,
+				Dict:         dict,
+				DictCodesU32: []uint32{0, 1, 2, 3},
+			},
+		},
+	}
+	filterExpr := Like(Field("Title"), "%no-such-match%")
+	slotByName := map[string]int{"Title": 0, "Payload": 1}
+	compiled, err := CompileExpr(filterExpr, func(p string) int { return slotByName[p] }, nil)
+	if err != nil {
+		t.Fatalf("CompileExpr: %v", err)
+	}
+	fastFilter, ok := compileColumnarFastFilter(compiled)
+	if !ok || len(fastFilter) == 0 {
+		t.Fatalf("expected pushed dict LIKE predicate")
+	}
+
+	// 1. Granule PREWHERE callback (makePreFilterGranuleFn)
+	pfGran := buildColumnarPreFilterSpec([]string{"Title", "Payload"}, compiled, fastFilter, NullSemanticsSQL, 1, false)
+	if pfGran == nil {
+		t.Fatal("expected non-nil columnarPreFilterSpec")
+	}
+	var granMem atomic.Int64
+	pfGran.setMemoryBudget(&granMem, 32)
+	granFn := pfGran.makePreFilterGranuleFn(ctx, nil, 0, nil)
+	if keep, err := granFn(0, preBatch); keep || !errors.Is(err, ErrMemoryLimitExceeded) {
+		t.Fatalf("makePreFilterGranuleFn tight budget: keep=%v err=%v, want ErrMemoryLimitExceeded", keep, err)
+	}
+	pfGran.setMemoryBudget(&granMem, 4096)
+	if keep, err := granFn(0, preBatch); err != nil || keep {
+		t.Fatalf("makePreFilterGranuleFn 4096B budget: keep=%v err=%v, want (false, nil)", keep, err)
+	}
+	if granMem.Load() < 256 {
+		t.Fatalf("expected granMem >= 256, got %d", granMem.Load())
+	}
+	pfGran.release()
+	if granMem.Load() != 0 {
+		t.Fatalf("expected granMem=0 after release, got %d", granMem.Load())
+	}
+
+	// 2. Part-level PREWHERE callback (makePreFilterFn)
+	pfPart := buildColumnarPreFilterSpec([]string{"Title", "Payload"}, compiled, fastFilter, NullSemanticsSQL, 1, false)
+	var partMem atomic.Int64
+	pfPart.setMemoryBudget(&partMem, 32)
+	partFn := pfPart.makePreFilterFn(ctx, nil, 0, nil)
+	if keep, err := partFn(0, preBatch, nil); keep || !errors.Is(err, ErrMemoryLimitExceeded) {
+		t.Fatalf("makePreFilterFn tight budget: keep=%v err=%v, want ErrMemoryLimitExceeded", keep, err)
+	}
+	pfPart.setMemoryBudget(&partMem, 4096)
+	if keep, err := partFn(0, preBatch, nil); err != nil || keep {
+		t.Fatalf("makePreFilterFn 4096B budget: keep=%v err=%v, want (false, nil)", keep, err)
+	}
+	if partMem.Load() < 256 {
+		t.Fatalf("expected partMem >= 256, got %d", partMem.Load())
+	}
+	pfPart.release()
+	if partMem.Load() != 0 {
+		t.Fatalf("expected partMem=0 after release, got %d", partMem.Load())
+	}
+
+	// 3. End-to-end doc-ID execColumnarRows (OmitRowID: false, single dict col -> no PREWHERE)
+	d, cleanup, err := treedb.OpenBackendWithCachedLeafLog(treedb.Options{Dir: t.TempDir()})
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	defer func() {
+		_ = d.Close()
+		cleanup()
+	}()
+	mgr := collections.NewCollectionManager(d)
+	var colOpts collections.CollectionOptions
+	if err := json.Unmarshal([]byte(`{
+		"document_format": "json",
+		"primary_layout": "column_shredded",
+		"column_store": {
+			"enabled": true,
+			"retained_payload": "non-column",
+			"profile_support": "benchmark-relaxed",
+			"columns": [
+				{"name": "Title", "path": "Title", "value_type": "string", "dictionary": true, "nullable": false, "owner": "typed_column_part"}
+			]
+		}
+	}`), &colOpts); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if _, err := mgr.CreateCollection(&collections.CollectionMeta{Name: "docid_lut_budget", Options: colOpts}); err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	col, err := mgr.OpenCollection("docid_lut_budget")
+	if err != nil {
+		t.Fatalf("open col: %v", err)
+	}
+	ids := make([][]byte, 512)
+	docs := make([][]byte, 512)
+	for i := range ids {
+		ids[i] = []byte(fmt.Sprintf("id-%04d", i))
+		docs[i] = []byte(fmt.Sprintf(`{"Title":"unique-title-%04d"}`, i))
+	}
+	if _, err := col.InsertBatch(ids, docs); err != nil {
+		t.Fatalf("InsertBatch: %v", err)
+	}
+	plan := QueryPlan{
+		Filter: Like(Field("Title"), "%unique-title-0000%"),
+		PostProject: []NamedExpr{
+			{Name: "Title", Expr: Field("Title")},
+		},
+	}
+	cpTight, err := Compile(col, mgr, plan, QueryOptions{
+		NullSemantics:  NullSemanticsSQL,
+		Workers:        1,
+		OmitRowID:      false,
+		MaxMemoryBytes: 64,
+	})
+	if err != nil {
+		t.Fatalf("compile tight: %v", err)
+	}
+	if _, err := cpTight.Execute(ctx); !errors.Is(err, ErrMemoryLimitExceeded) {
+		t.Fatalf("doc-ID execColumnarRows tight budget err=%v, want ErrMemoryLimitExceeded", err)
+	}
+	cpOK, err := Compile(col, mgr, plan, QueryOptions{
+		NullSemantics:  NullSemanticsSQL,
+		Workers:        1,
+		OmitRowID:      false,
+		MaxMemoryBytes: 1 << 20,
+	})
+	if err != nil {
+		t.Fatalf("compile ok: %v", err)
+	}
+	res, err := cpOK.Execute(ctx)
+	if err != nil || len(res.Rows) != 1 {
+		t.Fatalf("doc-ID execColumnarRows 1MiB budget: rows=%d err=%v, want (1, nil)", len(res.Rows), err)
+	}
+}

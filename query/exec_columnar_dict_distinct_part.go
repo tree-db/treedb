@@ -2596,6 +2596,10 @@ func (cp *CompiledPlan) execColumnarDictKeyPartitionedCountDistinct(
 		workerCompSets   = make([]*pairFlatSet, workers)
 		workerCompSetMem = make([]int64, workers)
 	)
+	if preFilter != nil {
+		preFilter.setMemoryBudget(&curMem, maxMem)
+		defer preFilter.release()
+	}
 	for i := range workerPartLUTs {
 		workerPartLUTs[i].setMemoryBudget(&curMem, maxMem)
 	}
@@ -4084,6 +4088,7 @@ func (cp *CompiledPlan) execColumnarDictKeyPartitionedCountDistinct(
 	for w := range sameColCaches {
 		sameColCaches[w].release()
 	}
+	preFilter.release()
 	if !schemaReady.Load() {
 		stats.RowsExamined = totalScanned
 		stats.PrimaryDocsRead = 0

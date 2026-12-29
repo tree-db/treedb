@@ -17811,8 +17811,11 @@ func (cp *CompiledPlan) execRadixGroupByPass(
 		filterOnlyCols = computeColumnarFilterOnlyColumns(cp.col.MetaView(), cp.projectedFields, cp.columnarFields, fastFilter, zonePreds, cp.opts.NullSemantics, nonFilterSlots)
 	}
 	var preFilter *columnarPreFilterSpec
+	var preFilterMem atomic.Int64
 	if hasPushedFilter {
 		preFilter = buildColumnarPreFilterSpec(cp.columnarFields, cp.filterExpr, fastFilter, cp.opts.NullSemantics, workers, false)
+		preFilter.setMemoryBudget(&preFilterMem, maxMem)
+		defer preFilter.release()
 	}
 	sameColDictFilter := false
 	if hasFastFilter && len(fastFilter) > 0 &&
@@ -18105,6 +18108,7 @@ func (cp *CompiledPlan) execRadixGroupByPass(
 
 		return cp.partitionBatchRadix(ctx, plan, batch, ws, store, scatterShift, activeParts, isSampled, perWorkerPreAggBudget, filtered, matched, dictFilterLUT)
 	})
+	preFilter.release()
 	if err != nil {
 		if errors.Is(err, errRadixFallback) {
 			return nil, false, false, nil

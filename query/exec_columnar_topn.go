@@ -1340,6 +1340,8 @@ func (cp *CompiledPlan) execColumnarLateTopN(
 		workerSeedScratch = make([]topKProgressiveSeedScratch, workers)
 	} else if len(phase1FastFilter) > 0 {
 		preFilter = buildColumnarPreFilterSpec(spec.phase1Cols, spec.phase1Filter, phase1FastFilter, cp.opts.NullSemantics, workers, true)
+		preFilter.setMemoryBudget(&totalMem, maxMem)
+		defer preFilter.release()
 	}
 
 	// Enable granule-level Top-K and zone pruning in Phase 1. Whenever granules
@@ -2538,7 +2540,7 @@ func (cp *CompiledPlan) execColumnarLateTopN(
 			} else if luts, order, cached := preFilter.consumeCachedActiveLUTs(workerID, batch); cached {
 				matched = evalColumnarDictFilterMaskWithLUTs(batch, phase1FastFilter, luts, order, workerMatch[workerID][:0])
 				ok = true
-			} else if (useZeroCopyGranules || orderFirstPF != nil) && fastFilterHasDictPred(phase1FastFilter) {
+			} else if fastFilterHasDictPred(phase1FastFilter) {
 				luts, order, allTrue, impossible, valid := workerPartLUTs[workerID].evalActiveLUTs(batch, phase1FastFilter, cp.opts.NullSemantics)
 				if err := workerPartLUTs[workerID].takeBudgetErr(); err != nil {
 					return recordFatal(err)
@@ -2764,6 +2766,7 @@ func (cp *CompiledPlan) execColumnarLateTopN(
 	merged.entries = nil
 	winners = surviving
 	workerHeaps = nil
+	preFilter.release()
 	for i := range workerPartLUTs {
 		workerPartLUTs[i].release()
 	}

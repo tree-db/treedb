@@ -7045,6 +7045,8 @@ func (cp *CompiledPlan) tryExecColumnarGlobalStringCountDistinct(
 	var preFilter *columnarPreFilterSpec
 	if hasFastFilter {
 		preFilter = buildColumnarPreFilterSpec(cp.columnarFields, cp.filterExpr, fastFilter, cp.opts.NullSemantics, workers, false)
+		preFilter.setMemoryBudget(&curMem, maxMem)
+		defer preFilter.release()
 	}
 	scanOpts := collections.ColumnarBatchScanOptions{
 		EnforceRLS:                    true,
@@ -7714,6 +7716,7 @@ func (cp *CompiledPlan) tryExecColumnarGlobalStringCountDistinct(
 		}
 		return nil
 	})
+	preFilter.release()
 	if err != nil {
 		if errors.Is(err, collections.ErrColumnQueryPlanUnsupported) || fallbackNeeded.Load() {
 			return nil, false, nil

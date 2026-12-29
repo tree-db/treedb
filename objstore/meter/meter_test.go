@@ -4768,9 +4768,8 @@ func TestCachedRangeReaderAt_BaseOnlyFailoverDirectAndMetered(t *testing.T) {
 		{"direct", fb},
 		{"metered", wrapped},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
+		t.Run(tc.name+"_unpinned_uses_getrange", func(t *testing.T) {
 			r, err := objstore.NewCachedRangeReaderAt(tc.b, "seg.log", sha, int64(len(data)), objstore.RangeReaderOptions{
-				ETag:    `"manifest-etag"`,
 				Context: ctx,
 			})
 			if err != nil {
@@ -4779,11 +4778,120 @@ func TestCachedRangeReaderAt_BaseOnlyFailoverDirectAndMetered(t *testing.T) {
 			defer func() { _ = r.Close() }()
 			got := make([]byte, len(data))
 			if _, err := r.ReadAt(got, 0); err != nil {
-				t.Fatalf("ReadAt: %v", err)
+				t.Fatalf("ReadAt unpinned: %v", err)
 			}
 			if !bytes.Equal(got, data) {
 				t.Fatalf("got=%q, want %q", got, data)
 			}
 		})
+		t.Run(tc.name+"_pinned_fails_closed", func(t *testing.T) {
+			r, err := objstore.NewCachedRangeReaderAt(tc.b, "seg.log", sha, int64(len(data)), objstore.RangeReaderOptions{
+				ETag:    `"manifest-etag"`,
+				Context: ctx,
+			})
+			if err != nil {
+				t.Fatalf("NewCachedRangeReaderAt: %v", err)
+			}
+			defer func() { _ = r.Close() }()
+			if _, err := r.ReadAt(make([]byte, len(data)), 0); !errors.Is(err, errors.ErrUnsupported) {
+				t.Fatalf("ReadAt pinned err=%v, want ErrUnsupported", err)
+			}
+		})
+	}
+}
+
+type byteOnlyCondStageBackend struct {
+	mu              sync.Mutex
+	data            map[string][]byte
+	putIfAbsentHits atomic.Int64
+}
+
+func (b *byteOnlyCondStageBackend) Put(_ context.Context, key string, data []byte, _ string) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.data[key] = append([]byte(nil), data...)
+	return nil
+}
+func (b *byteOnlyCondStageBackend) Get(_ context.Context, key string) ([]byte, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	v, ok := b.data[key]
+	if !ok {
+		return nil, objstore.ErrNotFound
+	}
+	return append([]byte(nil), v...), nil
+}
+func (b *byteOnlyCondStageBackend) GetRange(_ context.Context, key string, offset, length int64) ([]byte, error) {
+	v, err := b.Get(context.Background(), key)
+	if err != nil {
+		return nil, err
+	}
+	return append([]byte(nil), v[offset:offset+length]...), nil
+}
+func (b *byteOnlyCondStageBackend) Stat(_ context.Context, key string) (objstore.ObjectMeta, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	v, ok := b.data[key]
+	if !ok {
+		return objstore.ObjectMeta{}, objstore.ErrNotFound
+	}
+	sum := sha256.Sum256(v)
+	return objstore.ObjectMeta{Size: int64(len(v)), ETag: `"` + hex.EncodeToString(sum[:]) + `"`}, nil
+}
+func (b *byteOnlyCondStageBackend) PutIfAbsent(_ context.Context, key string, data []byte, _ string) (string, error) {
+	b.putIfAbsentHits.Add(1)
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if _, exists := b.data[key]; exists {
+		return "", objstore.ErrPreconditionFailed
+	}
+	b.data[key] = append([]byte(nil), data...)
+	sum := sha256.Sum256(data)
+	return `"` + hex.EncodeToString(sum[:]) + `"`, nil
+}
+func (b *byteOnlyCondStageBackend) PutIfMatch(context.Context, string, []byte, string, string) (string, error) {
+	return "", errors.ErrUnsupported
+}
+
+func TestStageIncrementalSnapshot_MeteredByteOnlyCondNoSpool(t *testing.T) {
+	ctx := context.Background()
+	raw := &byteOnlyCondStageBackend{data: map[string][]byte{}}
+	wrapped, _ := WrapBackend(raw, Meta{Provider: "custom"})
+
+	segData := []byte("byte-only-metered-no-spool-segment")
+	localDir := t.TempDir()
+	vlogDir := filepath.Join(localDir, "value_vlog")
+	if err := os.MkdirAll(vlogDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(localDir, "index.db"), []byte("idx-no-spool"), 0o644); err != nil {
+		t.Fatalf("WriteFile index.db: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(vlogDir, "value-l255-000001.log"), segData, 0o644); err != nil {
+		t.Fatalf("WriteFile seg: %v", err)
+	}
+
+	// Point TempDir to a regular file so any spool temp file creation fails
+	// deterministically (even when running as root).
+	badTempDir := filepath.Join(t.TempDir(), "not-a-dir")
+	if err := os.WriteFile(badTempDir, []byte("blocker"), 0o644); err != nil {
+		t.Fatalf("WriteFile badTempDir: %v", err)
+	}
+
+	m, err := objstore.StageIncrementalSnapshot(ctx, nil, localDir, wrapped, "pfx", nil, objstore.PublishOptions{
+		SnapshotID:  "snap-no-spool",
+		TempDir:     badTempDir,
+		Concurrency: 1,
+	})
+	if err != nil {
+		t.Fatalf("StageIncrementalSnapshot: %v", err)
+	}
+	if len(m.RemoteSegments) != 1 || m.RemoteSegments[0].Bytes != int64(len(segData)) {
+		t.Fatalf("unexpected RemoteSegments=%+v", m.RemoteSegments)
+	}
+	// Both the segment and meta.tar.zst upload via buffered PutIfAbsent without
+	// ever touching the unusable TempDir for streaming spool files.
+	if raw.putIfAbsentHits.Load() != 2 {
+		t.Fatalf("putIfAbsentHits=%d, want 2", raw.putIfAbsentHits.Load())
 	}
 }

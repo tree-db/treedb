@@ -490,7 +490,7 @@ func (f *FailoverBackend) tryPrimaryGetRangeVerified(ctx context.Context, key st
 	if errors.Is(err, errors.ErrUnsupported) {
 		f.releaseProbe(isProbe)
 		probeHandled = true
-		return RangeResponse{}, true, err
+		return RangeResponse{}, f.fallbackOnNotFound, err
 	}
 	useFallback, retErr := f.shouldFallback(ctx, err, isProbe)
 	probeHandled = true

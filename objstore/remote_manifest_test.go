@@ -5141,12 +5141,13 @@ func TestFailoverBackend_ReadRangeVerifiedPreservesKeyRouting(t *testing.T) {
 			t.Fatalf("seed mirror: %v", err)
 		}
 		plainPrimary := &plainNoVRFOBackend{inner: NewMemoryBackend()}
-		fb, err := NewFailoverBackend(plainPrimary, mirror, FailoverOptions{})
+		fb, err := NewFailoverBackend(plainPrimary, mirror, FailoverOptions{FallbackOnNotFound: true})
 		if err != nil {
 			t.Fatalf("NewFailoverBackend: %v", err)
 		}
-		// Normal read falls back to verified mirror without stripping safety,
-		// returns empty ETag, and does not trip the circuit breaker.
+		// Normal read with FallbackOnNotFound falls back to verified mirror
+		// without stripping safety, returns empty ETag, and does not trip the
+		// circuit breaker.
 		resp, err := fb.GetRangeVerified(ctx, "obj.bin", 0, int64(len(mirrorBytes)), int64(len(mirrorBytes)), `"v1"`)
 		if err != nil {
 			t.Fatalf("GetRangeVerified via verified mirror: %v", err)
@@ -5160,6 +5161,25 @@ func TestFailoverBackend_ReadRangeVerifiedPreservesKeyRouting(t *testing.T) {
 		// Primary-only read must still return ErrUnsupported without hitting mirror.
 		if _, err := fb.GetRangeVerified(withPrimaryOnlyReads(ctx), "obj.bin", 0, int64(len(mirrorBytes)), int64(len(mirrorBytes)), `"v1"`); !errors.Is(err, errors.ErrUnsupported) {
 			t.Fatalf("primary-only GetRangeVerified err=%v, want ErrUnsupported", err)
+		}
+	})
+
+	t.Run("plain_primary_respects_no_fallback_on_not_found", func(t *testing.T) {
+		mirrorBytes := []byte("mirror-only-object-bytes!")
+		mirror := NewMemoryBackend()
+		if err := mirror.Put(ctx, "mirror-only.bin", mirrorBytes, "application/octet-stream"); err != nil {
+			t.Fatalf("seed mirror: %v", err)
+		}
+		plainPrimary := &plainNoVRFOBackend{inner: NewMemoryBackend()}
+		fb, err := NewFailoverBackend(plainPrimary, mirror, FailoverOptions{FallbackOnNotFound: false})
+		if err != nil {
+			t.Fatalf("NewFailoverBackend: %v", err)
+		}
+		if _, err := fb.GetRangeVerified(ctx, "mirror-only.bin", 0, int64(len(mirrorBytes)), int64(len(mirrorBytes)), `"v1"`); !errors.Is(err, errors.ErrUnsupported) {
+			t.Fatalf("GetRangeVerified err=%v, want ErrUnsupported", err)
+		}
+		if got := fb.Stats().FallbackReads; got != 0 || fb.consecutiveFailures != 0 {
+			t.Fatalf("FallbackReads=%d consecutiveFailures=%d, want (0, 0)", got, fb.consecutiveFailures)
 		}
 	})
 

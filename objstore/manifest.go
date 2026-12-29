@@ -1789,6 +1789,13 @@ func StageIncrementalSnapshot(ctx context.Context, d *treedb.DB, localDir string
 	authCondStream, hasAuthCondStream := authBackend.(ConditionalStreamingPutBackend)
 	authCondStreamRouted, hasAuthCondStreamRouted := authBackend.(RoutedConditionalStreamingPutBackend)
 	authStream, hasAuthStream := authBackend.(StreamingPutBackend)
+	if hasAuthCondStreamRouted && !supportsConditionalStreamingPutThroughTransparent(authBackend) {
+		// Transparent wrappers such as meter.WrapBackend advertise
+		// RoutedConditionalStreamingPutBackend uniformly; inspect the inner
+		// backend before creating a spool temp file for byte-only backends.
+		authCondStreamRouted = nil
+		hasAuthCondStreamRouted = false
+	}
 	if hasAuthCondStream && !canUseUnroutedOptionalMethod(authBackend, condStreamPutBackendType) {
 		// An opaque wrapper embedding a backend that implements
 		// ConditionalStreamingPutBackend can inherit PutReaderIfAbsent while
@@ -3134,6 +3141,34 @@ func canUseUnroutedOptionalMethod(b Backend, ifaceType reflect.Type) bool {
 		return true
 	}
 	return !hasEmbeddedMethod(v.Type(), ifaceType, nil)
+}
+
+func supportsConditionalStreamingPutThroughTransparent(b Backend) bool {
+	cur := b
+	for depth := 0; depth < maxBackendUnwrapDepth; depth++ {
+		if cur == nil {
+			return false
+		}
+		uw, ok := cur.(transparentBackendUnwrapper)
+		if !ok {
+			break
+		}
+		next := uw.UnwrapTransparentBackend()
+		if next == nil {
+			return false
+		}
+		cur = next
+	}
+	if _, stillTransparent := cur.(transparentBackendUnwrapper); stillTransparent {
+		return false
+	}
+	if _, ok := cur.(RoutedConditionalStreamingPutBackend); ok {
+		return true
+	}
+	if _, ok := cur.(ConditionalStreamingPutBackend); ok && canUseUnroutedOptionalMethod(cur, condStreamPutBackendType) {
+		return true
+	}
+	return false
 }
 
 func canUseUnroutedFallbackGetter(g GetWithETagBackend) bool {

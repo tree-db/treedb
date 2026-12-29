@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"math"
 	"math/bits"
+	"runtime/debug"
 	"strings"
 	"sync"
 	"testing"
@@ -428,9 +429,9 @@ func TestRadixZeroCopyHighCore_LayoutAndSlabScaling(t *testing.T) {
 			{"192w_512p_3GiB_trigger", 192, 512, 3 << 30, 2560 << 20, radixMemSlabTinyBytes},
 			{"192w_1024p_6GiB_trigger", 192, 1024, 6 << 30, 5376 << 20, radixMemSlabTinyBytes},
 		} {
-			got := chooseRadixZeroCopyMaxSlab(tc.workers, tc.activeParts, tc.maxMem, tc.spillTrigger)
+			got := chooseRadixZeroCopyMaxSlabWithInputs(tc.workers, tc.activeParts, tc.maxMem, tc.spillTrigger, 0, math.MaxInt64)
 			if got < tc.wantMin {
-				t.Errorf("%s: chooseRadixZeroCopyMaxSlab(%d, %d, %d, %d) = %d, want >= %d",
+				t.Errorf("%s: chooseRadixZeroCopyMaxSlabWithInputs(%d, %d, %d, %d, 0, unbounded) = %d, want >= %d",
 					tc.name, tc.workers, tc.activeParts, tc.maxMem, tc.spillTrigger, got, tc.wantMin)
 			}
 		}
@@ -473,11 +474,11 @@ func TestRadixZeroCopyHighCore_LayoutAndSlabScaling(t *testing.T) {
 			}
 		}
 
-		// Preserve spillTrigger / (activeParts*2) clamp.
-		if got := chooseRadixZeroCopyMaxSlab(192, 512, 0, 4<<20); got != radixMemSlabTinyBytes {
+		// Preserve spillTrigger / (activeParts*2) clamp (independent of GOMEMLIMIT).
+		if got := chooseRadixZeroCopyMaxSlabWithInputs(192, 512, 0, 4<<20, 0, math.MaxInt64); got != radixMemSlabTinyBytes {
 			t.Fatalf("spillTrigger perPartCap 4KiB: got=%d want=%d", got, radixMemSlabTinyBytes)
 		}
-		if got := chooseRadixZeroCopyMaxSlab(192, 512, 0, 2<<20); got != 0 {
+		if got := chooseRadixZeroCopyMaxSlabWithInputs(192, 512, 0, 2<<20, 0, math.MaxInt64); got != 0 {
 			t.Fatalf("spillTrigger perPartCap 2KiB: got=%d want=0", got)
 		}
 	})
@@ -500,7 +501,7 @@ func TestRadixZeroCopyHighCore_LayoutAndSlabScaling(t *testing.T) {
 			{"16w_1024p_64GiB", 16, 1024, 64 << 30, 56 << 30, radixMemSlabMedBytes},
 			{"16w_512p_16MiB", 16, 512, 16 << 20, 8 << 20, 0},
 		} {
-			got := chooseRadixZeroCopyMaxSlab(tc.workers, tc.activeParts, tc.maxMem, tc.spillTrigger)
+			got := chooseRadixZeroCopyMaxSlabWithInputs(tc.workers, tc.activeParts, tc.maxMem, tc.spillTrigger, 0, math.MaxInt64)
 			if got != tc.want {
 				t.Errorf("%s: got=%d want=%d", tc.name, got, tc.want)
 			}
@@ -540,6 +541,29 @@ func TestRadixZeroCopyHighCore_LayoutAndSlabScaling(t *testing.T) {
 			got := chooseRadixZeroCopyMaxSlabWithInputs(tc.workers, tc.activeParts, tc.maxMem, tc.spillTrigger, 0, tc.goMemLimit)
 			if got != tc.want {
 				t.Errorf("%s: got=%d want=%d", tc.name, got, tc.want)
+			}
+		}
+
+		// Verify chooseRadixZeroCopyMaxSlab delegates using the live runtime GOMEMLIMIT.
+		liveLimit := debug.SetMemoryLimit(-1)
+		for _, tc := range []struct {
+			workers      int
+			activeParts  int
+			maxMem       int64
+			spillTrigger int64
+		}{
+			{16, 512, 0, 0},
+			{65, 512, 0, 0},
+			{128, 1024, 0, 0},
+			{192, 512, 0, 0},
+			{192, 1024, 0, 0},
+			{192, 1024, 64 << 30, 56 << 30},
+		} {
+			got := chooseRadixZeroCopyMaxSlab(tc.workers, tc.activeParts, tc.maxMem, tc.spillTrigger)
+			want := chooseRadixZeroCopyMaxSlabWithInputs(tc.workers, tc.activeParts, tc.maxMem, tc.spillTrigger, 0, liveLimit)
+			if got != want {
+				t.Errorf("wrapper(%d, %d, %d, %d) = %d, want %d (liveLimit=%d)",
+					tc.workers, tc.activeParts, tc.maxMem, tc.spillTrigger, got, want, liveLimit)
 			}
 		}
 	})

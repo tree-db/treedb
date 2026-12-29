@@ -2501,10 +2501,11 @@ type columnBlockCache struct {
 	memSamples            [3]metrics.Sample
 	lastTrimGCCycle       atomic.Uint64
 	hasTrimmed            atomic.Bool
-	memLimitFn            func() int64                 // optional test hook; nil -> debug.SetMemoryLimit(-1)
-	memUsageFn            func() (int64, uint64, bool) // optional test hook; nil -> runtime/metrics
-	memTrimFloorCap       int64                        // optional test hook; <= 0 -> columnBlockCacheMemTrimFloorMaxBytes
-	testEvictColdPassHook func(pass int)               // optional test hook called after each evictColdBytesChunk pass
+	memLimitFn            func() int64                                         // optional test hook; nil -> debug.SetMemoryLimit(-1)
+	memUsageFn            func() (int64, uint64, bool)                         // optional test hook; nil -> runtime/metrics
+	memTrimFloorCap       int64                                                // optional test hook; <= 0 -> columnBlockCacheMemTrimFloorMaxBytes
+	testEvictColdPassHook func(pass int)                                       // optional test hook called after each evictColdBytesChunk pass
+	testEvictColdChunkFn  func(freed int64, inspected, locks int, incomp bool) // optional test hook called at end of each evictColdBytesChunk
 }
 
 const (
@@ -2515,10 +2516,14 @@ const (
 	columnBlockCacheMemTrimFloorMaxBytes     int64 = defaultColumnBlockCacheMaxBytes64 / 4 // 384 MiB emergency retention ceiling
 	columnBlockCacheForegroundMaxPasses            = 64                                    // max watermark passes on foreground query path
 	columnBlockCacheForegroundMaxEvicts            = 512                                   // max entries evicted synchronously on foreground query path
+	columnBlockCacheForegroundMaxInspections       = 512                                   // max candidate slots inspected synchronously on foreground query path
+	columnBlockCacheForegroundMaxShardLocks        = 64                                    // max shard mutex acquisitions synchronously on foreground query path
+	columnBlockCacheBackgroundMaxInspections       = 4096                                  // max candidate slots inspected per background chunk before yielding/rechecking
+	columnBlockCacheBackgroundMaxShardLocks        = 256                                   // max shard mutex acquisitions per background chunk before yielding/rechecking
 	columnBlockCacheMaxEvictsPerShardLock          = 64                                    // max entries evicted per shard mutex acquisition
-	columnBlockCacheMaxOversizedSkipsPerLock       = 64                                    // max oversized entries skipped per shard mutex acquisition
-	columnBlockCacheMaxNoProgressPasses            = 64                                    // max non-paused passes without freeing any bytes
-	columnBlockCacheMaxPausedPassesNoFree          = 1024                                  // max paused passes without freeing any bytes
+	columnBlockCacheMaxOversizedSkipsPerLock       = 64                                    // max oversized/floor-blocked entries skipped per shard mutex acquisition
+	columnBlockCacheMaxNoProgressPasses            = 64                                    // max non-advancing watermark passes without freeing any bytes
+	columnBlockCacheMaxCursorResetsNoFree          = 64                                    // safety bound if concurrent mutations repeatedly invalidate resume cursors
 )
 
 func (c *columnBlockCache) memTrimFloorBytes(limit int64) int64 {
@@ -4204,6 +4209,81 @@ func (c *columnBlockCache) tryDebitResidentForTrim(victimBytes, minFloor int64) 
 	}
 }
 
+type evictColdScanCursor struct {
+	tailsStack         [columnBlockCacheMaxShards]uint64
+	resumeIdxStack     [columnBlockCacheMaxShards]int32
+	resumeKeyStack     [columnBlockCacheMaxShards]columnBlockCompactKey
+	resumeAccessStack  [columnBlockCacheMaxShards]uint64
+	resumeMoveSeqStack [columnBlockCacheMaxShards]uint64
+	shardDoneStack     [columnBlockCacheMaxShards]bool
+
+	tails         []uint64
+	resumeIdx     []int32
+	resumeKey     []columnBlockCompactKey
+	resumeAccess  []uint64
+	resumeMoveSeq []uint64
+	shardDone     []bool
+	minWatermark  uint64
+	unbounded     bool
+	cursorResets  int
+}
+
+func (cur *evictColdScanCursor) initSlices(n int) {
+	if n <= len(cur.tailsStack) {
+		cur.tails = cur.tailsStack[:n]
+		cur.resumeIdx = cur.resumeIdxStack[:n]
+		cur.resumeKey = cur.resumeKeyStack[:n]
+		cur.resumeAccess = cur.resumeAccessStack[:n]
+		cur.resumeMoveSeq = cur.resumeMoveSeqStack[:n]
+		cur.shardDone = cur.shardDoneStack[:n]
+	} else {
+		cur.tails = make([]uint64, n)
+		cur.resumeIdx = make([]int32, n)
+		cur.resumeKey = make([]columnBlockCompactKey, n)
+		cur.resumeAccess = make([]uint64, n)
+		cur.resumeMoveSeq = make([]uint64, n)
+		cur.shardDone = make([]bool, n)
+	}
+}
+
+func (cur *evictColdScanCursor) init(n int, drainAll bool) {
+	cur.initSlices(n)
+	cur.reset(drainAll)
+}
+
+func (cur *evictColdScanCursor) reset(drainAll bool) {
+	for i := range cur.resumeIdx {
+		cur.resumeIdx[i] = columnBlockCacheNoIdx
+	}
+	clear(cur.shardDone)
+	cur.minWatermark = 0
+	cur.unbounded = drainAll
+	cur.cursorResets = 0
+}
+
+func (cur *evictColdScanCursor) clone() *evictColdScanCursor {
+	n := len(cur.resumeIdx)
+	cp := &evictColdScanCursor{
+		minWatermark: cur.minWatermark,
+		unbounded:    cur.unbounded,
+		cursorResets: cur.cursorResets,
+	}
+	cp.initSlices(n)
+	copy(cp.resumeIdx, cur.resumeIdx)
+	copy(cp.resumeKey, cur.resumeKey)
+	copy(cp.resumeAccess, cur.resumeAccess)
+	copy(cp.resumeMoveSeq, cur.resumeMoveSeq)
+	copy(cp.shardDone, cur.shardDone)
+	return cp
+}
+
+func (cur *evictColdScanCursor) saveResume(shardIdx int, shard *columnBlockCacheShard, slotIdx int32) {
+	cur.resumeIdx[shardIdx] = slotIdx
+	cur.resumeKey[shardIdx] = shard.slots[slotIdx].key
+	cur.resumeAccess[shardIdx] = shard.slots[slotIdx].lastAccess
+	cur.resumeMoveSeq[shardIdx] = shard.slots[slotIdx].moveSeq
+}
+
 // maybeTrimForMemoryLimit sheds the globally coldest LRU entries when an
 // explicit GOMEMLIMIT is active and Go's runtime memory footprint approaches
 // the soft limit, preventing GC thrashing during memory-intensive query phases
@@ -4267,77 +4347,156 @@ func (c *columnBlockCache) maybeTrimForMemoryLimit() {
 		excess = avail
 	}
 	drainAll := limit == 0 && excess >= curCache
+
+	var cursor evictColdScanCursor
+	cursor.init(len(c.shards), drainAll)
 	freed, incomplete := c.evictColdBytesChunk(
 		excess,
 		avail,
 		minFloor,
-		drainAll,
+		&cursor,
 		columnBlockCacheForegroundMaxPasses,
 		columnBlockCacheForegroundMaxEvicts,
+		columnBlockCacheForegroundMaxInspections,
+		columnBlockCacheForegroundMaxShardLocks,
 	)
+	activeCycle := gcCycle
+	unlinkedInCycle := freed
+	checkHighWater := false
 	if freed > 0 {
-		c.lastTrimGCCycle.Store(gcCycle)
+		postCycle := gcCycle
+		if _, sampledCycle, ok := c.readRuntimeMemUsageLocked(); ok {
+			postCycle = sampledCycle
+		}
+		c.lastTrimGCCycle.Store(postCycle)
 		c.hasTrimmed.Store(true)
+		if postCycle > activeCycle {
+			activeCycle = postCycle
+			unlinkedInCycle = 0
+			checkHighWater = true
+		}
 	}
 	if incomplete && !c.closed.Load() {
-		remTarget := excess - freed
-		remMax := avail - freed
-		if remTarget > 0 && remMax > 0 {
-			c.trimLifeMu.Lock()
-			if !c.closed.Load() {
-				c.trimWG.Add(1)
-				handedOff = true
-			}
-			c.trimLifeMu.Unlock()
-			if handedOff {
-				go c.finishMemoryLimitTrimBackground(remTarget, remMax, limit, drainAll, gcCycle)
-			}
+		c.trimLifeMu.Lock()
+		if !c.closed.Load() {
+			c.trimWG.Add(1)
+			handedOff = true
+		}
+		c.trimLifeMu.Unlock()
+		if handedOff {
+			bgCursor := cursor.clone()
+			go c.finishMemoryLimitTrimBackground(bgCursor, limit, minFloor, activeCycle, unlinkedInCycle, checkHighWater)
 		}
 	}
 }
 
 // finishMemoryLimitTrimBackground completes a memory-pressure trim whose
-// foreground query-path chunk hit its bounded pass or eviction budget. It runs
-// single-flight (holding trimRunning until exit), re-clamps each bounded chunk
-// against the current resident cache floor so concurrent invalidations or
-// admission reservations never over-shed, and exits promptly on Close().
-func (c *columnBlockCache) finishMemoryLimitTrimBackground(remTarget, remMax, limit int64, drainAll bool, gcCycle uint64) {
+// foreground query-path chunk hit its bounded pass, eviction, inspection, or
+// shard-lock budget. It runs single-flight (holding trimRunning until exit),
+// carries the scan cursor across chunks, rechecks live GOMEMLIMIT and runtime
+// memory pressure between chunks, records post-eviction GC cycles, and exits
+// promptly on Close().
+func (c *columnBlockCache) finishMemoryLimitTrimBackground(
+	cursor *evictColdScanCursor,
+	prevLimit int64,
+	prevMinFloor int64,
+	activeCycle uint64,
+	unlinkedInCycle int64,
+	checkHighWater bool,
+) {
 	defer func() {
 		c.trimRunning.Store(false)
 		c.trimWG.Done()
 	}()
-	minFloor := c.memTrimFloorBytes(limit)
-	for remTarget > 0 && remMax > 0 && !c.closed.Load() {
-		avail := c.residentBytes.Load() - minFloor
+	for !c.closed.Load() {
+		limit := c.currentMemLimit()
+		if limit < 0 || limit == math.MaxInt64 {
+			return
+		}
+		runtimeUsed, gcCycle, ok := c.readRuntimeMemUsageLocked()
+		if !ok {
+			return
+		}
+		highWater := (limit/100)*columnBlockCacheMemHighWaterPct + ((limit%100)*columnBlockCacheMemHighWaterPct)/100
+		if gcCycle > activeCycle {
+			// A GC cycle completed since the previous chunk, so runtimeUsed
+			// now reflects reclaimed memory; stop if pressure is relieved.
+			activeCycle = gcCycle
+			unlinkedInCycle = 0
+			checkHighWater = false
+			if limit > 0 && runtimeUsed <= highWater {
+				return
+			}
+		} else if checkHighWater || limit != prevLimit {
+			checkHighWater = false
+			if limit > 0 && runtimeUsed <= highWater {
+				return
+			}
+		}
+		minFloor := c.memTrimFloorBytes(limit)
+		curCache := c.residentBytes.Load()
+		avail := curCache - minFloor
 		if avail <= 0 {
 			return
 		}
-		chunkMax := remMax
-		if avail < chunkMax {
-			chunkMax = avail
+		targetUsed := (limit/100)*columnBlockCacheMemTargetPct + ((limit%100)*columnBlockCacheMemTargetPct)/100
+		effectiveUsed := runtimeUsed - unlinkedInCycle
+		if effectiveUsed < 0 {
+			effectiveUsed = 0
 		}
-		chunkTarget := remTarget
-		if chunkTarget > chunkMax {
-			chunkTarget = chunkMax
+		var remTarget int64
+		if limit == 0 {
+			if runtimeUsed <= 0 || effectiveUsed <= 0 {
+				return
+			}
+			remTarget = effectiveUsed
+		} else {
+			if effectiveUsed <= targetUsed {
+				return
+			}
+			remTarget = effectiveUsed - targetUsed
 		}
-		if chunkTarget <= 0 {
+		if remTarget > avail {
+			remTarget = avail
+		}
+		if remTarget <= 0 {
 			return
 		}
+		drainAll := limit == 0 && remTarget >= curCache
+		if minFloor < prevMinFloor || (drainAll && !cursor.unbounded) || (!drainAll && prevLimit == 0) {
+			// Floor relaxed or drain mode changed; reset cursor skips so
+			// previously ineligible victims are reconsidered cleanly.
+			cursor.reset(drainAll)
+		}
+		prevLimit = limit
+		prevMinFloor = minFloor
+
 		freed, incomplete := c.evictColdBytesChunk(
-			chunkTarget,
-			chunkMax,
+			remTarget,
+			avail,
 			minFloor,
-			drainAll,
+			cursor,
 			0,
 			columnBlockCacheForegroundMaxEvicts,
+			columnBlockCacheBackgroundMaxInspections,
+			columnBlockCacheBackgroundMaxShardLocks,
 		)
 		if freed > 0 {
-			c.lastTrimGCCycle.Store(gcCycle)
+			postCycle := gcCycle
+			if _, sampledCycle, ok := c.readRuntimeMemUsageLocked(); ok {
+				postCycle = sampledCycle
+			}
+			c.lastTrimGCCycle.Store(postCycle)
 			c.hasTrimmed.Store(true)
-			remTarget -= freed
-			remMax -= freed
+			if postCycle > activeCycle {
+				activeCycle = postCycle
+				unlinkedInCycle = 0
+				checkHighWater = true
+			} else {
+				unlinkedInCycle += freed
+			}
 		}
-		if !incomplete || freed <= 0 {
+		if !incomplete {
 			return
 		}
 		runtime.Gosched()
@@ -4352,54 +4511,44 @@ func (c *columnBlockCache) finishMemoryLimitTrimBackground(remTarget, remMax, li
 // preserving the caller's cache floor. Must never be called with any shard
 // lock held.
 func (c *columnBlockCache) evictColdBytes(targetBytes, maxFreed int64) int64 {
-	freed, _ := c.evictColdBytesChunk(targetBytes, maxFreed, 0, false, 0, 0)
+	var cursor evictColdScanCursor
+	cursor.init(len(c.shards), false)
+	freed, _ := c.evictColdBytesChunk(targetBytes, maxFreed, 0, &cursor, 0, 0, 0, 0)
 	return freed
 }
 
-func (c *columnBlockCache) evictColdBytesChunk(targetBytes, maxFreed, minFloor int64, drainAll bool, maxPasses, maxEvicts int) (int64, bool) {
+func (c *columnBlockCache) evictColdBytesChunk(
+	targetBytes, maxFreed, minFloor int64,
+	cursor *evictColdScanCursor,
+	maxPasses, maxEvicts, maxInspections, maxShardLocks int,
+) (int64, bool) {
 	if targetBytes <= 0 || c.closed.Load() {
+		return 0, false
+	}
+	if minFloor > 0 && c.residentBytes.Load() <= minFloor {
+		if c.testEvictColdChunkFn != nil {
+			c.testEvictColdChunkFn(0, 0, 0, false)
+		}
 		return 0, false
 	}
 	n := len(c.shards)
 	var totalFreed int64
 	totalEvicts := 0
-	var (
-		tailsStack         [columnBlockCacheMaxShards]uint64
-		resumeIdxStack     [columnBlockCacheMaxShards]int32
-		resumeKeyStack     [columnBlockCacheMaxShards]columnBlockCompactKey
-		resumeAccessStack  [columnBlockCacheMaxShards]uint64
-		resumeMoveSeqStack [columnBlockCacheMaxShards]uint64
-	)
-	var (
-		tails         []uint64
-		resumeIdx     []int32
-		resumeKey     []columnBlockCompactKey
-		resumeAccess  []uint64
-		resumeMoveSeq []uint64
-	)
-	if n <= len(tailsStack) {
-		tails = tailsStack[:n]
-		resumeIdx = resumeIdxStack[:n]
-		resumeKey = resumeKeyStack[:n]
-		resumeAccess = resumeAccessStack[:n]
-		resumeMoveSeq = resumeMoveSeqStack[:n]
-	} else {
-		tails = make([]uint64, n)
-		resumeIdx = make([]int32, n)
-		resumeKey = make([]columnBlockCompactKey, n)
-		resumeAccess = make([]uint64, n)
-		resumeMoveSeq = make([]uint64, n)
-	}
-	for i := range resumeIdx {
-		resumeIdx[i] = columnBlockCacheNoIdx
-	}
-	var minWatermark uint64
-	unbounded := drainAll
+	totalInspected := 0
+	totalShardLocks := 0
 	noProgressPasses := 0
-	pausedPassesWithoutFree := 0
 	exhausted := false
+	floorReached := false
 	hitChunkCap := false
+	chunkCursorAdvanced := false
 	for pass := 0; totalFreed < targetBytes && (maxFreed <= 0 || totalFreed < maxFreed); pass++ {
+		if c.closed.Load() {
+			break
+		}
+		if minFloor > 0 && c.residentBytes.Load() <= minFloor {
+			floorReached = true
+			break
+		}
 		if maxPasses > 0 && pass >= maxPasses {
 			hitChunkCap = true
 			break
@@ -4408,23 +4557,33 @@ func (c *columnBlockCache) evictColdBytesChunk(targetBytes, maxFreed, minFloor i
 			hitChunkCap = true
 			break
 		}
-		if c.closed.Load() {
+		if maxInspections > 0 && totalInspected >= maxInspections {
+			hitChunkCap = true
+			break
+		}
+		if maxShardLocks > 0 && totalShardLocks >= maxShardLocks {
+			hitChunkCap = true
 			break
 		}
 		var watermark uint64
-		if unbounded {
+		if cursor.unbounded {
 			watermark = ^uint64(0)
 		} else {
 			nonEmpty := 0
 			for i := 0; i < n; i++ {
-				ta := c.shards[i].tailAccess.Load()
-				if ta == 0 {
+				if cursor.shardDone[i] {
 					continue
 				}
-				if resumeIdx[i] != columnBlockCacheNoIdx {
-					ta = resumeAccess[i]
+				ta := c.shards[i].tailAccess.Load()
+				if ta == 0 {
+					cursor.resumeIdx[i] = columnBlockCacheNoIdx
+					cursor.shardDone[i] = true
+					continue
 				}
-				tails[nonEmpty] = ta
+				if cursor.resumeIdx[i] != columnBlockCacheNoIdx {
+					ta = cursor.resumeAccess[i]
+				}
+				cursor.tails[nonEmpty] = ta
 				nonEmpty++
 			}
 			if nonEmpty == 0 {
@@ -4437,37 +4596,60 @@ func (c *columnBlockCache) evictColdBytesChunk(targetBytes, maxFreed, minFloor i
 				watermark = ^uint64(0)
 			} else {
 				// Sort non-empty tail timestamps in place (0 allocs).
-				slices.Sort(tails[:nonEmpty])
+				slices.Sort(cursor.tails[:nonEmpty])
 				// Use the lower median tail timestamp as the watermark so the colder
 				// half of shards sheds cold entries first without touching a strictly
 				// hotter shard (e.g., when nonEmpty == 2, tails[0] protects tails[1]).
 				mid := (nonEmpty - 1) / 2
-				watermark = tails[mid]
-				if nonEmpty == 2 && tails[1] > watermark {
+				watermark = cursor.tails[mid]
+				if nonEmpty == 2 && cursor.tails[1] > watermark {
 					// With exactly two non-empty shards, mid == 0 so tails[0] only admits
 					// one entry from the colder shard per pass; every entry strictly older
 					// than tails[1] is strictly older than every entry in the other shard
 					// and can be drained in a single pass without violating global order.
-					watermark = tails[1] - 1
+					watermark = cursor.tails[1] - 1
 				}
-				if watermark < minWatermark {
-					watermark = minWatermark
+				if watermark < cursor.minWatermark {
+					watermark = cursor.minWatermark
 				}
 			}
 		}
 
 		var passFreed int64
 		var nextHigherAccess uint64
-		shardPaused := false
-		for i := 0; i < n && totalFreed < targetBytes && (maxFreed <= 0 || totalFreed < maxFreed) && (maxEvicts <= 0 || totalEvicts < maxEvicts); i++ {
+		passCursorAdvanced := false
+		for i := 0; i < n && totalFreed < targetBytes && (maxFreed <= 0 || totalFreed < maxFreed); i++ {
+			if c.closed.Load() {
+				break
+			}
+			if minFloor > 0 && c.residentBytes.Load() <= minFloor {
+				floorReached = true
+				break
+			}
+			if maxEvicts > 0 && totalEvicts >= maxEvicts {
+				hitChunkCap = true
+				break
+			}
+			if maxInspections > 0 && totalInspected >= maxInspections {
+				hitChunkCap = true
+				break
+			}
+			if maxShardLocks > 0 && totalShardLocks >= maxShardLocks {
+				hitChunkCap = true
+				break
+			}
+			if cursor.shardDone[i] {
+				continue
+			}
 			ta := c.shards[i].tailAccess.Load()
 			if ta == 0 {
-				resumeIdx[i] = columnBlockCacheNoIdx
+				cursor.resumeIdx[i] = columnBlockCacheNoIdx
+				cursor.shardDone[i] = true
 				continue
 			}
 			effectiveTA := ta
-			if resumeIdx[i] != columnBlockCacheNoIdx {
-				effectiveTA = resumeAccess[i]
+			if cursor.resumeIdx[i] != columnBlockCacheNoIdx {
+				effectiveTA = cursor.resumeAccess[i]
 			}
 			if effectiveTA > watermark {
 				if nextHigherAccess == 0 || effectiveTA < nextHigherAccess {
@@ -4478,18 +4660,25 @@ func (c *columnBlockCache) evictColdBytesChunk(targetBytes, maxFreed, minFloor i
 			remaining := targetBytes - totalFreed
 			shard := &c.shards[i]
 			shard.mu.Lock()
+			totalShardLocks++
+			hadResume := cursor.resumeIdx[i] != columnBlockCacheNoIdx
+			resumedValid := false
 			victimIdx := shard.tail
-			if resumeIdx[i] != columnBlockCacheNoIdx {
-				ri := resumeIdx[i]
+			if hadResume {
+				ri := cursor.resumeIdx[i]
 				if ri >= 0 && int(ri) < len(shard.slots) &&
 					shard.slots[ri].inUse &&
-					shard.slots[ri].key == resumeKey[i] &&
-					shard.slots[ri].lastAccess == resumeAccess[i] &&
-					shard.slots[ri].moveSeq == resumeMoveSeq[i] {
+					shard.slots[ri].key == cursor.resumeKey[i] &&
+					shard.slots[ri].lastAccess == cursor.resumeAccess[i] &&
+					shard.slots[ri].moveSeq == cursor.resumeMoveSeq[i] {
 					victimIdx = ri
+					resumedValid = true
+				} else {
+					cursor.cursorResets++
 				}
-				resumeIdx[i] = columnBlockCacheNoIdx
+				cursor.resumeIdx[i] = columnBlockCacheNoIdx
 			}
+			canCountAdvance := !hadResume || resumedValid || cursor.cursorResets < columnBlockCacheMaxCursorResetsNoFree
 			var shardFreed int64
 			var shardEvicts uint64
 			var shardDictEvicts int32
@@ -4501,23 +4690,41 @@ func (c *columnBlockCache) evictColdBytesChunk(targetBytes, maxFreed, minFloor i
 					if nextHigherAccess == 0 || va < nextHigherAccess {
 						nextHigherAccess = va
 					}
+					if oversizedSkips > 0 {
+						cursor.saveResume(i, shard, victimIdx)
+						if canCountAdvance {
+							passCursorAdvanced = true
+						}
+					}
 					break
 				}
+				totalInspected++
 				victimBytes := shard.slots[victimIdx].bytes
 				prev := shard.slots[victimIdx].prev
-				if (maxFreed > 0 && totalFreed+shardFreed+victimBytes > maxFreed) || !c.tryDebitResidentForTrim(victimBytes, minFloor) {
+				tooBigForMax := maxFreed > 0 && totalFreed+shardFreed+victimBytes > maxFreed
+				if tooBigForMax || !c.tryDebitResidentForTrim(victimBytes, minFloor) {
+					if !tooBigForMax && minFloor > 0 && c.residentBytes.Load() <= minFloor {
+						floorReached = true
+						break
+					}
 					oversizedSkips++
-					if oversizedSkips >= columnBlockCacheMaxOversizedSkipsPerLock {
-						if prev != columnBlockCacheNoIdx {
-							resumeIdx[i] = prev
-							resumeKey[i] = shard.slots[prev].key
-							resumeAccess[i] = shard.slots[prev].lastAccess
-							resumeMoveSeq[i] = shard.slots[prev].moveSeq
-							shardPaused = true
+					victimIdx = prev
+					hitSkipCap := oversizedSkips >= columnBlockCacheMaxOversizedSkipsPerLock
+					hitInspectCap := maxInspections > 0 && totalInspected >= maxInspections
+					if hitSkipCap || hitInspectCap {
+						if victimIdx != columnBlockCacheNoIdx {
+							cursor.saveResume(i, shard, victimIdx)
+						} else {
+							cursor.shardDone[i] = true
+						}
+						if canCountAdvance {
+							passCursorAdvanced = true
+						}
+						if hitInspectCap {
+							hitChunkCap = true
 						}
 						break
 					}
-					victimIdx = prev
 					continue
 				}
 				victimKey := shard.slots[victimIdx].key
@@ -4532,18 +4739,29 @@ func (c *columnBlockCache) evictColdBytesChunk(targetBytes, maxFreed, minFloor i
 					c.adjustColDictStateUsage(c.lookupColDictState(victimKey.colID), -victimBytes, -1)
 				}
 				victimIdx = prev
-				if shardEvicts >= columnBlockCacheMaxEvictsPerShardLock || (maxEvicts > 0 && totalEvicts+int(shardEvicts) >= maxEvicts) {
-					if shardEvicts >= columnBlockCacheMaxEvictsPerShardLock && victimIdx != columnBlockCacheNoIdx && shardFreed < remaining && shard.slots[victimIdx].lastAccess <= watermark {
+				hitLockEvictCap := shardEvicts >= columnBlockCacheMaxEvictsPerShardLock
+				hitEvictBudget := maxEvicts > 0 && totalEvicts+int(shardEvicts) >= maxEvicts
+				hitInspectBudget := maxInspections > 0 && totalInspected >= maxInspections
+				if hitLockEvictCap || hitEvictBudget || hitInspectBudget {
+					if hitLockEvictCap && victimIdx != columnBlockCacheNoIdx && shardFreed < remaining && shard.slots[victimIdx].lastAccess <= watermark {
 						shardHitEvictCap = true
 					}
 					if oversizedSkips > 0 && victimIdx != columnBlockCacheNoIdx {
-						resumeIdx[i] = victimIdx
-						resumeKey[i] = shard.slots[victimIdx].key
-						resumeAccess[i] = shard.slots[victimIdx].lastAccess
-						resumeMoveSeq[i] = shard.slots[victimIdx].moveSeq
-						shardPaused = true
+						cursor.saveResume(i, shard, victimIdx)
+						if canCountAdvance {
+							passCursorAdvanced = true
+						}
+					}
+					if hitEvictBudget || hitInspectBudget {
+						hitChunkCap = true
 					}
 					break
+				}
+			}
+			if !floorReached && victimIdx == columnBlockCacheNoIdx && shardFreed < remaining {
+				cursor.shardDone[i] = true
+				if oversizedSkips > 0 && canCountAdvance {
+					passCursorAdvanced = true
 				}
 			}
 			if shardEvicts > 0 {
@@ -4560,7 +4778,10 @@ func (c *columnBlockCache) evictColdBytesChunk(targetBytes, maxFreed, minFloor i
 				totalEvicts += int(shardEvicts)
 				passFreed += shardFreed
 			}
-			if shardHitEvictCap && !unbounded {
+			if floorReached || hitChunkCap {
+				break
+			}
+			if shardHitEvictCap && !cursor.unbounded {
 				// Re-sort live shard tails on the next pass so remaining colder
 				// entries in this shard are evicted before warmer shards.
 				break
@@ -4569,20 +4790,26 @@ func (c *columnBlockCache) evictColdBytesChunk(targetBytes, maxFreed, minFloor i
 		if c.testEvictColdPassHook != nil {
 			c.testEvictColdPassHook(pass)
 		}
+		if passCursorAdvanced {
+			chunkCursorAdvanced = true
+		}
+		if floorReached || hitChunkCap {
+			break
+		}
 		if passFreed > 0 {
+			cursor.cursorResets = 0
 			noProgressPasses = 0
-			pausedPassesWithoutFree = 0
 			continue
 		}
-		if shardPaused {
-			pausedPassesWithoutFree++
-			if pausedPassesWithoutFree >= columnBlockCacheMaxPausedPassesNoFree {
-				exhausted = true
-				break
-			}
+		if passCursorAdvanced {
+			noProgressPasses = 0
 			continue
 		}
-		if unbounded {
+		if cursor.cursorResets >= columnBlockCacheMaxCursorResetsNoFree {
+			exhausted = true
+			break
+		}
+		if cursor.unbounded {
 			exhausted = true
 			break
 		}
@@ -4592,9 +4819,9 @@ func (c *columnBlockCache) evictColdBytesChunk(targetBytes, maxFreed, minFloor i
 			break
 		}
 		if nextHigherAccess > watermark {
-			minWatermark = nextHigherAccess
+			cursor.minWatermark = nextHigherAccess
 		} else {
-			unbounded = true
+			cursor.unbounded = true
 		}
 	}
 	if totalFreed > 0 && (c.roots.count.Load() > columnBlockCacheInternPruneThresh ||
@@ -4602,8 +4829,12 @@ func (c *columnBlockCache) evictColdBytesChunk(targetBytes, maxFreed, minFloor i
 		c.cols.count.Load() > columnBlockCacheInternPruneThresh) {
 		c.pruneNeeded.Store(true)
 	}
-	incomplete := hitChunkCap && !exhausted && !c.closed.Load() &&
-		totalFreed < targetBytes && (maxFreed <= 0 || totalFreed < maxFreed)
+	incomplete := hitChunkCap && !exhausted && !floorReached && !c.closed.Load() &&
+		totalFreed < targetBytes && (maxFreed <= 0 || totalFreed < maxFreed) &&
+		(totalFreed > 0 || chunkCursorAdvanced)
+	if c.testEvictColdChunkFn != nil {
+		c.testEvictColdChunkFn(totalFreed, totalInspected, totalShardLocks, incomplete)
+	}
 	return totalFreed, incomplete
 }
 

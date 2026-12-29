@@ -2832,6 +2832,434 @@ func TestColumnBlockCache_TrimFloorHoldsUnderConcurrentInvalidationAndReservatio
 	})
 }
 
+func TestColumnBlockCache_ForegroundInspectionCapHandsOffCursorToBackground(t *testing.T) {
+	// Place 2,000 oversized granules ahead of 1 fitting smaller granule in shard 0.
+	// The foreground maybeTrimForMemoryLimit() call must cap inspections at
+	// columnBlockCacheForegroundMaxInspections (512) and hand off its scan cursor
+	// to the background worker, which advances to and evicts the fitting granule.
+	const (
+		oversizedCount = 2000
+		maxBytes       = int64(64 << 20)  // maxBytes/4 = 16 MiB > ~8.4 MiB resident
+		simLimit       = int64(256 << 20) // limit/16 = 16 MiB > ~8.4 MiB resident
+	)
+	cache := newColumnBlockCacheWithShardCount(maxBytes, 4)
+	defer cache.Close()
+
+	makeBig := func(seed int64) *columnBlockCachedGranule {
+		vals := make([]int64, 512) // ~4 KiB
+		vals[0] = (int64(1) << 40) + seed
+		return newColumnBlockCachedInt64Granule(vals, nil, nil)
+	}
+	makeSmall := func(seed int64) *columnBlockCachedGranule {
+		vals := make([]int64, 4) // small fitting victim
+		vals[0] = (int64(1) << 40) + seed
+		return newColumnBlockCachedInt64Granule(vals, nil, nil)
+	}
+
+	cid := cache.internCol("fg_inspect_cap")
+	pk := i5BlockCachePartKey("/tmp/fg_inspect_cap", "ns", 1, 0)
+	cp := cache.internPartKey(pk)
+
+	placed := 0
+	var gidx int32
+	for placed < oversizedCount && gidx < 200000 {
+		ck := columnBlockCompactKey{part: cp, colID: cid, granuleIdx: gidx, kind: columnBlockCacheKindGranule}
+		gidx++
+		if cache.shardIndexCompact(ck) != 0 {
+			continue
+		}
+		if !cache.putGranuleCompact(ck, makeBig(int64(placed+1))) {
+			t.Fatalf("put big granule %d failed", placed)
+		}
+		placed++
+	}
+	if placed != oversizedCount {
+		t.Fatalf("placed only %d/%d oversized granules", placed, oversizedCount)
+	}
+
+	var smallKey columnBlockCompactKey
+	smallGran := makeSmall(999999)
+	smallBytes := smallGran.approxBytes
+	foundSmall := false
+	for gidx < 250000 {
+		ck := columnBlockCompactKey{part: cp, colID: cid, granuleIdx: gidx, kind: columnBlockCacheKindGranule}
+		gidx++
+		if cache.shardIndexCompact(ck) != 0 {
+			continue
+		}
+		if !cache.putGranuleCompact(ck, smallGran) {
+			t.Fatal("put small fitting granule failed")
+		}
+		smallKey = ck
+		foundSmall = true
+		break
+	}
+	if !foundSmall {
+		t.Fatal("failed to place small granule in shard 0")
+	}
+
+	before := cache.residentBytes.Load()
+	bigBytes := makeBig(0).approxBytes
+	if smallBytes+64 >= bigBytes {
+		t.Fatalf("expected smallBytes (%d) + 64 < bigBytes (%d)", smallBytes, bigBytes)
+	}
+	// Set floor so avail = smallBytes + 64: big granules do not fit, small granule fits.
+	cache.memTrimFloorCap = before - (smallBytes + 64)
+	if gotFloor := cache.memTrimFloorBytes(simLimit); gotFloor != cache.memTrimFloorCap {
+		t.Fatalf("memTrimFloorBytes=%d want %d", gotFloor, cache.memTrimFloorCap)
+	}
+
+	type chunkStat struct {
+		freed     int64
+		inspected int
+		locks     int
+		incomp    bool
+	}
+	var mu sync.Mutex
+	var chunks []chunkStat
+	cache.testEvictColdChunkFn = func(freed int64, inspected, locks int, incomp bool) {
+		mu.Lock()
+		chunks = append(chunks, chunkStat{freed: freed, inspected: inspected, locks: locks, incomp: incomp})
+		mu.Unlock()
+	}
+	cache.memLimitFn = func() int64 { return simLimit }
+	cache.memUsageFn = func() (int64, uint64, bool) { return simLimit - (1 << 20), 1, true }
+
+	cache.maybeTrimForMemoryLimit()
+	cache.trimWG.Wait()
+
+	mu.Lock()
+	gotChunks := append([]chunkStat(nil), chunks...)
+	mu.Unlock()
+	if len(gotChunks) < 2 {
+		t.Fatalf("expected foreground handoff + background chunk (>=2 chunks), got %d: %+v", len(gotChunks), gotChunks)
+	}
+	fg := gotChunks[0]
+	if fg.inspected > columnBlockCacheForegroundMaxInspections {
+		t.Fatalf("foreground inspected=%d exceeded cap %d", fg.inspected, columnBlockCacheForegroundMaxInspections)
+	}
+	if fg.locks > columnBlockCacheForegroundMaxShardLocks {
+		t.Fatalf("foreground shard locks=%d exceeded cap %d", fg.locks, columnBlockCacheForegroundMaxShardLocks)
+	}
+	if !fg.incomp {
+		t.Fatalf("expected foreground chunk to yield incomplete=true, got %+v", fg)
+	}
+	if _, ok := cache.getGranuleCompact(smallKey); ok {
+		t.Fatal("expected background continuation to evict fitting small granule")
+	}
+	if st := cache.Stats(); st.ActiveEntries != oversizedCount {
+		t.Fatalf("expected %d oversized entries retained, got %d", oversizedCount, st.ActiveEntries)
+	}
+	assertColumnBlockCacheInvariants(t, cache)
+}
+
+func TestColumnBlockCache_BackgroundCursorAdvancesPast65536OversizedEntries(t *testing.T) {
+	// Place 66,000 oversized entries (> 1,024 * 64 = 65,536) ahead of 1 fitting
+	// entry in a single shard. Background chunks must treat the per-chunk
+	// inspection cap as a yield while the cursor is advancing rather than
+	// falsely reporting exhaustion, and must evict the fitting entry.
+	const (
+		oversizedCount = 66000
+		maxBytes       = int64(256 << 20) // maxBytes/4 = 64 MiB > ~35 MiB resident
+		simLimit       = int64(1 << 30)   // limit/16 = 64 MiB > ~35 MiB resident
+	)
+	cache := newColumnBlockCacheWithShardCount(maxBytes, 4)
+	defer cache.Close()
+
+	// Share one backing slice across oversized granules (read-only) to keep test
+	// memory tiny while preserving distinct approxBytes per entry.
+	bigVals := make([]int64, 32)
+	bigVals[0] = int64(1) << 40
+	smallVals := []int64{int64(1) << 40}
+
+	cid := cache.internCol("past_65536")
+	pk := i5BlockCachePartKey("/tmp/past_65536", "ns", 1, 0)
+	cp := cache.internPartKey(pk)
+
+	var bigBytes int64
+	placed := 0
+	var gidx int32
+	for placed < oversizedCount && gidx < 1000000 {
+		ck := columnBlockCompactKey{part: cp, colID: cid, granuleIdx: gidx, kind: columnBlockCacheKindGranule}
+		gidx++
+		if cache.shardIndexCompact(ck) != 0 {
+			continue
+		}
+		g := newColumnBlockCachedInt64Granule(bigVals, nil, nil)
+		bigBytes = g.approxBytes
+		if !cache.putGranuleCompact(ck, g) {
+			t.Fatalf("put oversized entry %d failed", placed)
+		}
+		placed++
+	}
+	if placed != oversizedCount {
+		t.Fatalf("placed only %d/%d oversized entries", placed, oversizedCount)
+	}
+
+	smallGran := newColumnBlockCachedInt64Granule(smallVals, nil, nil)
+	smallBytes := smallGran.approxBytes
+	if smallBytes+16 >= bigBytes {
+		t.Fatalf("expected smallBytes (%d) + 16 < bigBytes (%d)", smallBytes, bigBytes)
+	}
+	var smallKey columnBlockCompactKey
+	foundSmall := false
+	for gidx < 1050000 {
+		ck := columnBlockCompactKey{part: cp, colID: cid, granuleIdx: gidx, kind: columnBlockCacheKindGranule}
+		gidx++
+		if cache.shardIndexCompact(ck) != 0 {
+			continue
+		}
+		if !cache.putGranuleCompact(ck, smallGran) {
+			t.Fatal("put small fitting entry failed")
+		}
+		smallKey = ck
+		foundSmall = true
+		break
+	}
+	if !foundSmall {
+		t.Fatal("failed to place small entry in shard 0")
+	}
+
+	before := cache.residentBytes.Load()
+	cache.memTrimFloorCap = before - (smallBytes + 16)
+	if gotFloor := cache.memTrimFloorBytes(simLimit); gotFloor != cache.memTrimFloorCap {
+		t.Fatalf("memTrimFloorBytes=%d want %d (maxBytes/4=%d limit/16=%d)",
+			gotFloor, cache.memTrimFloorCap, maxBytes/4, simLimit/16)
+	}
+
+	var chunkCount atomic.Int32
+	cache.testEvictColdChunkFn = func(int64, int, int, bool) {
+		chunkCount.Add(1)
+	}
+	cache.memLimitFn = func() int64 { return simLimit }
+	cache.memUsageFn = func() (int64, uint64, bool) { return simLimit - (1 << 20), 1, true }
+
+	cache.maybeTrimForMemoryLimit()
+	cache.trimWG.Wait()
+
+	if got := chunkCount.Load(); got < 16 {
+		t.Fatalf("expected >=16 bounded chunks to traverse %d oversized entries, got %d", oversizedCount, got)
+	}
+	if _, ok := cache.getGranuleCompact(smallKey); ok {
+		t.Fatal("background scan falsely exhausted before reaching fitting entry past 65,536 oversized entries")
+	}
+	if st := cache.Stats(); st.ActiveEntries != oversizedCount {
+		t.Fatalf("expected %d oversized entries retained, got %d", oversizedCount, st.ActiveEntries)
+	}
+	assertColumnBlockCacheInvariants(t, cache)
+}
+
+func TestColumnBlockCache_FloorReachedShortCircuitsRemainingShardsAndEntries(t *testing.T) {
+	// Populate 64 shards with 1,001 equal-sized entries and configure minFloor
+	// to exactly 1,000 entries. Once the 1 oldest entry is evicted and
+	// residentBytes == minFloor, the chunk must stop immediately without
+	// scanning the remaining 1,000 entries or locking the remaining shards.
+	const (
+		totalEntries = 1001
+		maxBytes     = int64(32 << 20)
+		simLimit     = int64(128 << 20)
+	)
+	cache := newColumnBlockCacheWithShardCount(maxBytes, 64)
+	defer cache.Close()
+
+	vals := make([]int64, 128) // ~1 KiB
+	vals[0] = int64(1) << 40
+	cid := cache.internCol("floor_shortcircuit")
+	pk := i5BlockCachePartKey("/tmp/floor_shortcircuit", "ns", 1, 0)
+	cp := cache.internPartKey(pk)
+
+	var entryBytes int64
+	for gidx := int32(0); gidx < totalEntries; gidx++ {
+		ck := columnBlockCompactKey{part: cp, colID: cid, granuleIdx: gidx, kind: columnBlockCacheKindGranule}
+		g := newColumnBlockCachedInt64Granule(vals, nil, nil)
+		entryBytes = g.approxBytes
+		if !cache.putGranuleCompact(ck, g) {
+			t.Fatalf("put granule %d failed", gidx)
+		}
+	}
+
+	minFloor := int64(totalEntries-1) * entryBytes
+	cache.memTrimFloorCap = minFloor
+	if got := cache.memTrimFloorBytes(simLimit); got != minFloor {
+		t.Fatalf("memTrimFloorBytes=%d want %d", got, minFloor)
+	}
+
+	var chunks int
+	var lastInspected, lastLocks int
+	var lastIncomp bool
+	cache.testEvictColdChunkFn = func(_ int64, inspected, locks int, incomp bool) {
+		chunks++
+		lastInspected = inspected
+		lastLocks = locks
+		lastIncomp = incomp
+	}
+	cache.memLimitFn = func() int64 { return simLimit }
+	cache.memUsageFn = func() (int64, uint64, bool) { return simLimit - (1 << 20), 1, true }
+
+	cache.maybeTrimForMemoryLimit()
+	cache.trimWG.Wait()
+
+	if chunks != 1 {
+		t.Fatalf("expected 1 synchronous chunk, got %d", chunks)
+	}
+	if lastIncomp {
+		t.Fatal("expected incomplete=false when residentBytes hits minFloor")
+	}
+	if lastInspected > 2 || lastLocks > 2 {
+		t.Fatalf("trim did not short-circuit at floor: inspected=%d locks=%d (want <=2)", lastInspected, lastLocks)
+	}
+	if got := cache.residentBytes.Load(); got != minFloor {
+		t.Fatalf("residentBytes=%d want exact minFloor=%d", got, minFloor)
+	}
+	assertColumnBlockCacheInvariants(t, cache)
+}
+
+func TestColumnBlockCache_BackgroundTrimRechecksPressureLimitAndPostEvictionGCCycle(t *testing.T) {
+	const granInt64s = 2048 // ~16 KiB
+	makeGran := func(seed int64) *columnBlockCachedGranule {
+		vals := make([]int64, granInt64s)
+		vals[0] = (int64(1) << 40) + seed
+		return newColumnBlockCachedInt64Granule(vals, nil, nil)
+	}
+	populate720 := func(t *testing.T, cache *columnBlockCache) int64 {
+		t.Helper()
+		cid := cache.internCol("bg_recheck")
+		pk := i5BlockCachePartKey("/tmp/bg_recheck", "ns", 1, 0)
+		cp := cache.internPartKey(pk)
+		var entryBytes int64
+		for gidx := int32(0); gidx < 720; gidx++ {
+			ck := columnBlockCompactKey{part: cp, colID: cid, granuleIdx: gidx, kind: columnBlockCacheKindGranule}
+			g := makeGran(int64(gidx + 1))
+			entryBytes = g.approxBytes
+			if !cache.putGranuleCompact(ck, g) {
+				t.Fatalf("put granule %d failed", gidx)
+			}
+		}
+		return entryBytes
+	}
+
+	t.Run("stops_when_gc_relieves_pressure_between_chunks", func(t *testing.T) {
+		const (
+			maxBytes = int64(32 << 20)
+			simLimit = int64(20 << 20) // highWater = 15.6 MiB, targetUsed = 13 MiB, floor = 1.25 MiB
+		)
+		cache := newColumnBlockCacheWithShardCount(maxBytes, 4)
+		defer cache.Close()
+		populate720(t, cache)
+
+		var memLimit atomic.Int64
+		var memUsed atomic.Int64
+		var gcCycle atomic.Uint64
+		memLimit.Store(simLimit)
+		memUsed.Store(19 << 20)
+		gcCycle.Store(1)
+
+		var chunkCalls atomic.Int32
+		cache.testEvictColdChunkFn = func(int64, int, int, bool) {
+			if chunkCalls.Add(1) == 1 {
+				// Simulate a GC cycle completing right after the foreground chunk,
+				// relieving memory pressure below high-water (15.6 MiB).
+				gcCycle.Store(2)
+				memUsed.Store(14 << 20)
+			}
+		}
+		cache.memLimitFn = func() int64 { return memLimit.Load() }
+		cache.memUsageFn = func() (int64, uint64, bool) { return memUsed.Load(), gcCycle.Load(), true }
+
+		cache.maybeTrimForMemoryLimit()
+		cache.trimWG.Wait()
+
+		if got := chunkCalls.Load(); got != 1 {
+			t.Fatalf("expected background worker to stop without running chunk 2 after GC relief, got %d chunks", got)
+		}
+		if active := cache.Stats().ActiveEntries; active < 150 {
+			t.Fatalf("expected remaining entries to survive after GC relief, got active=%d", active)
+		}
+		assertColumnBlockCacheInvariants(t, cache)
+	})
+
+	t.Run("stops_when_memlimit_raised_or_disabled_between_chunks", func(t *testing.T) {
+		for _, tc := range []struct {
+			name     string
+			newLimit int64
+		}{
+			{name: "raised_above_usage", newLimit: 40 << 20},
+			{name: "disabled_maxint64", newLimit: math.MaxInt64},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				const (
+					maxBytes = int64(32 << 20)
+					simLimit = int64(20 << 20)
+				)
+				cache := newColumnBlockCacheWithShardCount(maxBytes, 4)
+				defer cache.Close()
+				populate720(t, cache)
+
+				var memLimit atomic.Int64
+				memLimit.Store(simLimit)
+				var chunkCalls atomic.Int32
+				cache.testEvictColdChunkFn = func(int64, int, int, bool) {
+					if chunkCalls.Add(1) == 1 {
+						memLimit.Store(tc.newLimit)
+					}
+				}
+				cache.memLimitFn = func() int64 { return memLimit.Load() }
+				cache.memUsageFn = func() (int64, uint64, bool) { return 19 << 20, 1, true }
+
+				cache.maybeTrimForMemoryLimit()
+				cache.trimWG.Wait()
+
+				if got := chunkCalls.Load(); got != 1 {
+					t.Fatalf("expected background worker to stop after limit change (%s), got %d chunks", tc.name, got)
+				}
+				if active := cache.Stats().ActiveEntries; active < 150 {
+					t.Fatalf("expected remaining entries to survive after limit change, got active=%d", active)
+				}
+				assertColumnBlockCacheInvariants(t, cache)
+			})
+		}
+	})
+
+	t.Run("records_post_eviction_gc_cycle_for_gc_guard", func(t *testing.T) {
+		const (
+			maxBytes = int64(32 << 20)
+			simLimit = int64(20 << 20)
+		)
+		cache := newColumnBlockCacheWithShardCount(maxBytes, 4)
+		defer cache.Close()
+		populate720(t, cache)
+
+		var gcCycle atomic.Uint64
+		gcCycle.Store(1)
+		var bumped sync.Once
+		// Simulate GC advancing from cycle 1 -> 5 while eviction is in progress.
+		cache.testEvictColdPassHook = func(pass int) {
+			if pass == 0 {
+				bumped.Do(func() {
+					gcCycle.Store(5)
+				})
+			}
+		}
+		cache.memLimitFn = func() int64 { return simLimit }
+		cache.memUsageFn = func() (int64, uint64, bool) { return 17 << 20, gcCycle.Load(), true }
+
+		cache.maybeTrimForMemoryLimit()
+		cache.trimWG.Wait()
+
+		if got := cache.lastTrimGCCycle.Load(); got != 5 {
+			t.Fatalf("lastTrimGCCycle=%d want post-eviction cycle 5", got)
+		}
+		// Another call in cycle 5 must be blocked by the GC guard (zero over-eviction).
+		after := cache.residentBytes.Load()
+		cache.maybeTrimForMemoryLimit()
+		cache.trimWG.Wait()
+		if got := cache.residentBytes.Load(); got != after {
+			t.Fatalf("post-eviction GC guard failed to block re-trim in cycle 5: before=%d after=%d", after, got)
+		}
+		assertColumnBlockCacheInvariants(t, cache)
+	})
+}
+
 func TestColumnBlockCache_CgroupContainerMemoryLimitScaling(t *testing.T) {
 	if strconv.IntSize < 64 {
 		t.Skip("64-bit container memory limit test")

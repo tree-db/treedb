@@ -292,7 +292,12 @@ func TestAddedOnMainAfterBranch(t *testing.T) {}
 
         def fake_run(cmd: list[str], cwd: str, env: dict[str, str], **kwargs):
             if cmd[:2] == ["go", "list"]:
-                return subprocess.CompletedProcess(cmd, 0, stdout="1:0\n", stderr="")
+                return subprocess.CompletedProcess(
+                    cmd,
+                    0,
+                    stdout=json.dumps({"TestGoFiles": ["a_test.go", "helper_test.go"]}),
+                    stderr="",
+                )
             recorded_cmds.append((list(cmd), cwd, env.get("CGO_ENABLED", "")))
             if "-o" in cmd:
                 out_path = cmd[cmd.index("-o") + 1]
@@ -331,14 +336,24 @@ func TestAddedOnMainAfterBranch(t *testing.T) {}
 
     def test_preflight_passes_race_build_flag_for_race_tagged_packages(self) -> None:
         list_cmds: list[list[str]] = []
+        test_cmds: list[list[str]] = []
 
         def fake_run(cmd: list[str], cwd: str, env: dict[str, str], **kwargs):
             if cmd[:2] == ["go", "list"]:
                 list_cmds.append(list(cmd))
-                # Simulate a package whose only test files have `//go:build race`.
+                # Simulate a package where only_race_test.go is active under -race,
+                # while excluded_norace_test.go is NOT active under -race.
                 if "-race" in cmd:
-                    return subprocess.CompletedProcess(cmd, 0, stdout="1:0\n", stderr="")
-                return subprocess.CompletedProcess(cmd, 0, stdout="0:0\n", stderr="")
+                    return subprocess.CompletedProcess(
+                        cmd,
+                        0,
+                        stdout=json.dumps({"TestGoFiles": ["only_race_test.go", "other_active_test.go"]}),
+                        stderr="",
+                    )
+                return subprocess.CompletedProcess(
+                    cmd, 0, stdout=json.dumps({"TestGoFiles": []}), stderr=""
+                )
+            test_cmds.append(list(cmd))
             return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -346,15 +361,76 @@ func TestAddedOnMainAfterBranch(t *testing.T) {}
                 run_touched_go_tests.PackagePlan(
                     module_dir=".",
                     package="./raceonly",
-                    touched_files=["raceonly/only_race_test.go"],
-                    tests=["TestRaceOnly"],
+                    touched_files=["raceonly/only_race_test.go", "raceonly/excluded_norace_test.go"],
+                    tests=["TestExcludedNoRace", "TestRaceOnly"],
+                    file_tests={
+                        "raceonly/only_race_test.go": ["TestRaceOnly"],
+                        "raceonly/excluded_norace_test.go": ["TestExcludedNoRace"],
+                    },
+                ),
+                run_touched_go_tests.PackagePlan(
+                    module_dir=".",
+                    package="./noraceonly",
+                    touched_files=["noraceonly/excluded_norace_test.go"],
+                    tests=["TestExcludedNoRace"],
+                    file_tests={"noraceonly/excluded_norace_test.go": ["TestExcludedNoRace"]},
                 ),
             ]
             with mock.patch.object(subprocess, "run", side_effect=fake_run):
                 rc = run_touched_go_tests.execute_plans(tmp, plans, timeout="5m")
             self.assertEqual(rc, 0)
-            self.assertEqual(len(list_cmds), 1)
+            self.assertEqual(len(list_cmds), 2)
             self.assertIn("-race", list_cmds[0])
+            # Only raceonly's active TestRaceOnly runs; excluded_norace_test.go is
+            # filtered out and noraceonly is skipped despite other_active_test.go.
+            self.assertEqual(len(test_cmds), 1)
+            self.assertIn("^(TestRaceOnly)$", test_cmds[0])
+
+    def test_rename_aware_diff_compile_only_same_pkg_and_runs_changed_or_moved(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            _init_repo(tmp)
+            _write(tmp, "go.mod", "module example.com/root\n\ngo 1.26.0\n")
+            _write(
+                tmp,
+                "pkg/pure_old_test.go",
+                'package pkg\n\nimport "testing"\n\nfunc TestPureMoved(t *testing.T) {\n\tt.Log("same")\n}\n',
+            )
+            _write(
+                tmp,
+                "pkg/mod_old_test.go",
+                'package pkg\n\nimport "testing"\n\nfunc TestKeep(t *testing.T) {\n\tt.Log("a")\n\tt.Log("b")\n\tt.Log("c")\n\tt.Log("d")\n}\n\nfunc TestChangedAfterRename(t *testing.T) {\n\tv := 1\n\t_ = v\n}\n',
+            )
+            _write(
+                tmp,
+                "pkg/os_old_test.go",
+                'package pkg\n\nimport "testing"\n\nfunc TestBecomesLinux(t *testing.T) {\n\tt.Log("os")\n}\n',
+            )
+            _git(tmp, "add", "-A")
+            _git(tmp, "commit", "-m", "init")
+            base_sha = _git(tmp, "rev-parse", "HEAD")
+
+            _git(tmp, "checkout", "-b", "feat/renames")
+            _git(tmp, "mv", "pkg/pure_old_test.go", "pkg/pure_new_test.go")
+            _git(tmp, "mv", "pkg/mod_old_test.go", "pkg/mod_new_test.go")
+            _write(
+                tmp,
+                "pkg/mod_new_test.go",
+                'package pkg\n\nimport "testing"\n\nfunc TestKeep(t *testing.T) {\n\tt.Log("a")\n\tt.Log("b")\n\tt.Log("c")\n\tt.Log("d")\n}\n\nfunc TestChangedAfterRename(t *testing.T) {\n\tv := 2\n\t_ = v\n}\n',
+            )
+            _git(tmp, "mv", "pkg/os_old_test.go", "pkg/os_linux_test.go")
+            _git(tmp, "add", "-A")
+            _git(tmp, "commit", "-m", "renames")
+            pr_head = _git(tmp, "rev-parse", "HEAD")
+
+            _, _, plans = run_touched_go_tests.build_execution_plan(tmp, base_sha, pr_head)
+            self.assertEqual(len(plans), 1)
+            # pure_new_test.go is R100 same-pkg -> [] (compile-only coverage)
+            # mod_new_test.go runs ONLY TestChangedAfterRename (not TestKeep)
+            # os_linux_test.go changed GOOS suffix -> runs TestBecomesLinux
+            self.assertEqual(plans[0].file_tests["pkg/pure_new_test.go"], [])
+            self.assertEqual(plans[0].file_tests["pkg/mod_new_test.go"], ["TestChangedAfterRename"])
+            self.assertEqual(plans[0].file_tests["pkg/os_linux_test.go"], ["TestBecomesLinux"])
+            self.assertEqual(plans[0].tests, ["TestBecomesLinux", "TestChangedAfterRename"])
 
     def test_aliased_and_dot_testing_imports_recognized(self) -> None:
         aliased_src = '''package sample

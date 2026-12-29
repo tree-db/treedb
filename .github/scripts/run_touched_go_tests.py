@@ -45,6 +45,7 @@ class PackagePlan:
     package: str     # "./..." relative to module_dir ("." for module root package)
     touched_files: list[str]
     tests: list[str]
+    file_tests: dict[str, list[str]] = dataclasses.field(default_factory=dict)
 
     def to_dict(self) -> dict[str, object]:
         mode = "run_tests" if self.tests else "compile_only"
@@ -55,6 +56,7 @@ class PackagePlan:
             "mode": mode,
             "touched_files": list(self.touched_files),
             "tests": list(self.tests),
+            "file_tests": {k: list(v) for k, v in sorted(self.file_tests.items())},
             "run_regex": run_regex,
         }
 
@@ -433,73 +435,152 @@ def _resolve_module_and_package(repo_root: str, commit: str, rel_posix: str) -> 
     return mod_str, pkg_arg
 
 
+_KNOWN_GOOS = frozenset({
+    "aix", "android", "darwin", "dragonfly", "freebsd", "hurd", "illumos",
+    "ios", "js", "linux", "nacl", "netbsd", "openbsd", "plan9", "solaris",
+    "wasip1", "windows", "zos",
+})
+_KNOWN_GOARCH = frozenset({
+    "386", "amd64", "amd64p32", "arm", "armbe", "arm64", "arm64be",
+    "loong64", "mips", "mipsle", "mips64", "mips64le", "mips64p32",
+    "mips64p32le", "ppc", "ppc64", "ppc64le", "riscv", "riscv64",
+    "s390", "s390x", "sparc", "sparc64", "wasm",
+})
+
+
+def _go_filename_constraint_suffix(rel_posix: str) -> tuple[str, ...]:
+    """Return any implicit Go _GOOS / _GOARCH build-constraint tokens on a *_test.go filename."""
+    base = pathlib.PurePosixPath(rel_posix).name
+    if not base.endswith("_test.go"):
+        return ()
+    stem = base[: -len("_test.go")]
+    parts = stem.split("_")
+    if len(parts) >= 3 and parts[-2] in _KNOWN_GOOS and parts[-1] in _KNOWN_GOARCH:
+        return (parts[-2], parts[-1])
+    if len(parts) >= 2 and (parts[-1] in _KNOWN_GOOS or parts[-1] in _KNOWN_GOARCH):
+        return (parts[-1],)
+    return ()
+
+
+def _parse_name_status_z(raw: bytes) -> list[tuple[str, str | None, str]]:
+    """Parse `git diff --name-status -M -z` into (status, old_path_or_none, new_path)."""
+    tokens = raw.split(b"\x00")
+    entries: list[tuple[str, str | None, str]] = []
+    i = 0
+    n = len(tokens)
+    while i < n:
+        if not tokens[i]:
+            i += 1
+            continue
+        status = os.fsdecode(tokens[i])
+        i += 1
+        if status.startswith(("R", "C")):
+            if i + 1 >= n:
+                break
+            old_p = os.fsdecode(tokens[i])
+            new_p = os.fsdecode(tokens[i + 1])
+            i += 2
+            entries.append((status, old_p, new_p))
+        else:
+            if i >= n:
+                break
+            new_p = os.fsdecode(tokens[i])
+            i += 1
+            entries.append((status, None, new_p))
+    return entries
+
+
 def build_execution_plan(repo_root: str, base_ref: str, head_ref: str) -> tuple[str, str, list[PackagePlan]]:
     head_sha = _run_git(repo_root, ["rev-parse", "--verify", f"{head_ref}^{{commit}}"]).stdout.strip()
     base_sha = _run_git(repo_root, ["rev-parse", "--verify", f"{base_ref}^{{commit}}"]).stdout.strip()
     merge_base = _run_git(repo_root, ["merge-base", base_sha, head_sha]).stdout.strip()
 
-    names_bytes = _run_git_bytes(
+    status_bytes = _run_git_bytes(
         repo_root,
-        ["diff", "--name-only", "-z", "--no-renames", "--diff-filter=AM", f"{merge_base}..{head_sha}"],
+        ["diff", "--name-status", "-M", "-z", "--diff-filter=AMR", f"{merge_base}..{head_sha}"],
     ).stdout
-    touched_test_files = sorted(
-        rel
-        for raw in names_bytes.split(b"\x00")
-        if raw and not _is_excluded_test_path(rel := os.fsdecode(raw))
-    )
+    entries = _parse_name_status_z(status_bytes)
 
-    grouped: dict[tuple[str, str], tuple[list[str], set[str]]] = {}
-    for rel_posix in touched_test_files:
-        diff_out = _run_git(
-            repo_root,
-            [
-                "diff",
-                "-U0",
-                "--no-renames",
-                f"{merge_base}..{head_sha}",
-                "--",
-                f":(literal){rel_posix}",
-            ],
-        ).stdout
-        hunks = parse_diff_hunks(diff_out)
-        if not hunks:
+    grouped: dict[tuple[str, str], tuple[list[str], dict[str, set[str]]]] = {}
+    for status, old_posix, rel_posix in sorted(entries, key=lambda e: e[2]):
+        if _is_excluded_test_path(rel_posix):
             continue
         src = _run_git(repo_root, ["show", f"{head_sha}:{rel_posix}"]).stdout
         funcs = parse_go_test_functions(src)
-        matched = {
-            fn.name
-            for fn in funcs
-            if any(h.intersects(fn) for h in hunks)
-        }
+
+        if status.startswith("R") and old_posix is not None:
+            same_pkg = pathlib.PurePosixPath(old_posix).parent == pathlib.PurePosixPath(rel_posix).parent
+            same_suffix = _go_filename_constraint_suffix(old_posix) == _go_filename_constraint_suffix(rel_posix)
+            if same_pkg and same_suffix and old_posix.endswith("_test.go"):
+                if status == "R100":
+                    matched: set[str] = set()
+                else:
+                    diff_out = _run_git(
+                        repo_root,
+                        [
+                            "diff",
+                            "-U0",
+                            "-M",
+                            f"{merge_base}..{head_sha}",
+                            "--",
+                            f":(literal){old_posix}",
+                            f":(literal){rel_posix}",
+                        ],
+                    ).stdout
+                    hunks = parse_diff_hunks(diff_out)
+                    matched = {fn.name for fn in funcs if any(h.intersects(fn) for h in hunks)}
+            else:
+                # Moved into a new package, renamed from non-test file, or filename
+                # GOOS/GOARCH constraint changed -> run all runnable tests in file.
+                matched = {fn.name for fn in funcs}
+        else:
+            diff_out = _run_git(
+                repo_root,
+                [
+                    "diff",
+                    "-U0",
+                    "--no-renames",
+                    f"{merge_base}..{head_sha}",
+                    "--",
+                    f":(literal){rel_posix}",
+                ],
+            ).stdout
+            hunks = parse_diff_hunks(diff_out)
+            if not hunks:
+                continue
+            matched = {fn.name for fn in funcs if any(h.intersects(fn) for h in hunks)}
+
         key = _resolve_module_and_package(repo_root, head_sha, rel_posix)
         if key not in grouped:
-            grouped[key] = ([], set())
+            grouped[key] = ([], {})
         grouped[key][0].append(rel_posix)
-        grouped[key][1].update(matched)
+        grouped[key][1][rel_posix] = matched
 
     plans: list[PackagePlan] = []
     for (mod_dir, pkg_arg) in sorted(grouped.keys()):
-        files, tests = grouped[(mod_dir, pkg_arg)]
+        files, by_file = grouped[(mod_dir, pkg_arg)]
+        all_tests = sorted({t for ts in by_file.values() for t in ts})
         plans.append(
             PackagePlan(
                 module_dir=mod_dir,
                 package=pkg_arg,
                 touched_files=sorted(files),
-                tests=sorted(tests),
+                tests=all_tests,
+                file_tests={f: sorted(ts) for f, ts in sorted(by_file.items())},
             )
         )
     return merge_base, head_sha, plans
 
 
-def _package_has_active_test_files(mod_cwd: str, pkg_arg: str, env: dict[str, str]) -> tuple[bool, str]:
+def _active_package_test_files(mod_cwd: str, pkg_arg: str, env: dict[str, str]) -> tuple[set[str] | None, str]:
+    """Return active test filenames (TestGoFiles + XTestGoFiles) under `go list -race`, or None to let `go test` surface compile errors."""
     proc = subprocess.run(
         [
             "go",
             "list",
             "-race",
             "-e",
-            "-f",
-            "{{if .Error}}ERR:{{.Error.Err}}{{else}}{{len .TestGoFiles}}:{{len .XTestGoFiles}}{{end}}",
+            "-json",
             pkg_arg,
         ],
         cwd=mod_cwd,
@@ -509,19 +590,31 @@ def _package_has_active_test_files(mod_cwd: str, pkg_arg: str, env: dict[str, st
         check=False,
     )
     out = proc.stdout.strip()
-    if proc.returncode != 0 or out.startswith("ERR:"):
-        err_msg = out[4:] if out.startswith("ERR:") else (proc.stderr.strip() or out)
+    if not out:
+        err_msg = proc.stderr.strip()
         lower = err_msg.lower()
         if "build constraints exclude all go files" in lower or "no go files" in lower:
-            return False, err_msg
+            return set(), err_msg
+        return None, ""
+    try:
+        info = json.loads(out)
+    except json.JSONDecodeError:
+        return None, ""
+    err_obj = info.get("Error") or {}
+    err_msg = str(err_obj.get("Err") or "").strip()
+    if err_msg:
+        lower = err_msg.lower()
+        if "build constraints exclude all go files" in lower or "no go files" in lower:
+            return set(), err_msg
         # Surface genuine syntax/type/import errors via `go test` so the step fails loudly.
-        return True, ""
-    parts = out.split(":")
-    if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
-        total = int(parts[0]) + int(parts[1])
-        if total == 0:
-            return False, "0 active *_test.go files for current GOOS/GOARCH/tags"
-    return True, ""
+        return None, ""
+    active: set[str] = set()
+    for key in ("TestGoFiles", "XTestGoFiles"):
+        for fname in info.get(key) or []:
+            active.add(str(fname))
+    if not active:
+        return set(), "0 active *_test.go files for current GOOS/GOARCH/tags"
+    return active, ""
 
 
 def execute_plans(
@@ -540,16 +633,38 @@ def execute_plans(
 
     for plan in plan_list:
         mod_cwd = repo_root if plan.module_dir == "." else os.path.join(repo_root, *plan.module_dir.split("/"))
-        active, skip_reason = _package_has_active_test_files(mod_cwd, plan.package, env)
-        if not active:
-            print(
-                f"[skip] module={plan.module_dir} pkg={plan.package}: {skip_reason}",
-                flush=True,
-            )
-            continue
+        active_files, skip_reason = _active_package_test_files(mod_cwd, plan.package, env)
+        if active_files is not None:
+            if not active_files:
+                print(
+                    f"[skip] module={plan.module_dir} pkg={plan.package}: {skip_reason}",
+                    flush=True,
+                )
+                continue
+            active_touched = [
+                rel for rel in plan.touched_files if pathlib.PurePosixPath(rel).name in active_files
+            ]
+            if not active_touched:
+                print(
+                    f"[skip] module={plan.module_dir} pkg={plan.package}: touched *_test.go files excluded by -race build constraints",
+                    flush=True,
+                )
+                continue
+            if plan.file_tests:
+                selected_tests = sorted(
+                    {
+                        t
+                        for rel in active_touched
+                        for t in plan.file_tests.get(rel, [])
+                    }
+                )
+            else:
+                selected_tests = list(plan.tests)
+        else:
+            selected_tests = list(plan.tests)
 
-        if plan.tests:
-            run_regex = f"^({'|'.join(plan.tests)})$"
+        if selected_tests:
+            run_regex = f"^({'|'.join(selected_tests)})$"
             cmd = [
                 "go",
                 "test",

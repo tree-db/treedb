@@ -335,8 +335,41 @@ jobs:
         run: |
           umask 0022
           go test -trimpath -race -short -timeout 20m ./engine/batch ./internal/crc ./internal/freelist ./internal/node ./objstore ./objstore/meter ./replication ./engine/page ./internal/pager ./readonly ./internal/schemaadvisor ./internal/template ./internal/tree ./collections/vectorpartition ./internal/zipper ./internal/authorityinventory ./internal/typedcolumn
+      - name: Prune unused Go build cache entries (main only)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        run: python3 -B .github/scripts/gocache_prune.py prune ~/.cache/go-build
+      - name: Save Go build cache (main only)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.cache/go-build
+          key: gobuild-v2-${{ runner.os }}-${{ runner.arch }}-go1.26.0-${{ github.job }}-${{ github.sha }}
+
+  touched-tests-race:
+    if: github.event_name == 'pull_request' && github.event.pull_request.draft == false
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.26.0"
+          cache: false
+      - name: Cache Go modules
+        uses: actions/cache@v4
+        with:
+          path: ~/go/pkg/mod
+          key: gomod-${{ runner.os }}-${{ runner.arch }}-go1.26.0-${{ hashFiles('**/go.sum') }}
+          restore-keys: |
+            gomod-${{ runner.os }}-${{ runner.arch }}-go1.26.0-
+      - name: Restore Go build cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.cache/go-build
+          key: gobuild-v2-${{ runner.os }}-${{ runner.arch }}-go1.26.0-race-smoke-${{ github.sha }}
+          restore-keys: |
+            gobuild-v2-${{ runner.os }}-${{ runner.arch }}-go1.26.0-race-smoke-
       - name: Run Newly Added or Modified Go Tests (-race)
-        if: github.event_name == 'pull_request'
         env:
           MERGE_COMMIT_SHA: ${{ github.sha }}
           BASE_REF: ${{ github.base_ref }}
@@ -364,15 +397,6 @@ jobs:
               --base "refs/remotes/origin/${BASE_REF}" \
               --head HEAD
           fi
-      - name: Prune unused Go build cache entries (main only)
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-        run: python3 -B .github/scripts/gocache_prune.py prune ~/.cache/go-build
-      - name: Save Go build cache (main only)
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-        uses: actions/cache/save@v4
-        with:
-          path: ~/.cache/go-build
-          key: gobuild-v2-${{ runner.os }}-${{ runner.arch }}-go1.26.0-${{ github.job }}-${{ github.sha }}
 
   lean-proofs-build:
     if: github.event_name != 'pull_request' || github.event.pull_request.draft == false

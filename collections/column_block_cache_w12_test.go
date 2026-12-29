@@ -169,14 +169,24 @@ func TestColumnBlockCache_W12_MemoryLimitAdaptiveShedding(t *testing.T) {
 		t.Fatalf("double-trimmed within same GC cycle: afterTrim1=%d afterSecondCall=%d", afterTrim1, got)
 	}
 
-	// 5. Next GC cycle with persistent pressure trims down to minFloor (min(maxBytes/4, limit/16))
-	// and never violates budget or drops below 0.
+	// 5. Potentially overlapping GC cycle (postCycle+1 = 11) must STILL be guarded
+	// because Go's GC cycle counter counts completions, so cycle 11 may already
+	// have been concurrently marking when trim 1 unlinked victims.
 	simGCCycle.Store(11)
 	simUsed.Store(19 << 20)
 	cache.maybeTrimForMemoryLimit()
+	if got := cache.Stats().UsedBytes; got != afterTrim1 {
+		t.Fatalf("double-trimmed on potentially overlapping cycle postCycle+1: afterTrim1=%d got=%d", afterTrim1, got)
+	}
+
+	// 6. Full post-eviction GC cycle (postCycle+2 = 12) with persistent pressure
+	// trims down toward minFloor (min(maxBytes/4, limit/16)) and never violates
+	// budget or drops below 0.
+	simGCCycle.Store(12)
+	cache.maybeTrimForMemoryLimit()
 	afterTrim2 := cache.Stats().UsedBytes
 	if afterTrim2 >= afterTrim1 {
-		t.Fatalf("expected further trim on next GC cycle: afterTrim1=%d afterTrim2=%d", afterTrim1, afterTrim2)
+		t.Fatalf("expected further trim after full post-eviction GC cycle (postCycle+2): afterTrim1=%d afterTrim2=%d", afterTrim1, afterTrim2)
 	}
 	if afterTrim2 < 0 || afterTrim2 > maxBytes {
 		t.Fatalf("invalid UsedBytes after trim: %d", afterTrim2)

@@ -3259,21 +3259,33 @@ func TestColumnBlockCache_BackgroundTrimRechecksPressureLimitAndPostEvictionGCCy
 		assertColumnBlockCacheInvariants(t, cache)
 	})
 
-	t.Run("overlapping_gc_inside_chunk_defers_without_double_trimming", func(t *testing.T) {
+	t.Run("overlapping_gc_inside_chunk_preserves_credit_and_guards_plus2", func(t *testing.T) {
 		const (
 			maxBytes = int64(32 << 20)
 			simLimit = int64(20 << 20) // highWater = 15.6 MiB, targetUsed = 13 MiB, floor = 1.25 MiB
 		)
 		cache := newColumnBlockCacheWithShardCount(maxBytes, 4)
 		defer cache.Close()
-		populate720(t, cache)
+
+		// Populate 1,000 entries (~16.6 MiB) so an excess of 10 MiB (~610 entries)
+		// leaves ~390 entries if credit is preserved, vs draining to floor if double-trimmed.
+		cid := cache.internCol("overlap_gc")
+		pk := i5BlockCachePartKey("/tmp/overlap_gc", "ns", 1, 0)
+		cp := cache.internPartKey(pk)
+		var entryBytes int64
+		for gidx := int32(0); gidx < 1000; gidx++ {
+			ck := columnBlockCompactKey{part: cp, colID: cid, granuleIdx: gidx, kind: columnBlockCacheKindGranule}
+			g := makeGran(int64(gidx + 1))
+			entryBytes = g.approxBytes
+			if !cache.putGranuleCompact(ck, g) {
+				t.Fatalf("put granule %d failed", gidx)
+			}
+		}
 
 		var gcCycle atomic.Uint64
 		gcCycle.Store(1)
-		var chunks atomic.Int32
 		var bumped sync.Once
-		// Keep runtimeUsed well above highWater so foreground hits maxEvicts=512
-		// (incomplete=true), while advancing gcCycle 1 -> 2 *inside* chunk 0.
+		// Advance gcCycle 1 -> 2 *inside* chunk 0 while runtimeUsed stays 23 MiB (excess = 10 MiB).
 		cache.testEvictColdPassHook = func(pass int) {
 			if pass == 0 {
 				bumped.Do(func() {
@@ -3281,33 +3293,154 @@ func TestColumnBlockCache_BackgroundTrimRechecksPressureLimitAndPostEvictionGCCy
 				})
 			}
 		}
-		cache.testEvictColdChunkFn = func(int64, int, int, bool) {
-			chunks.Add(1)
-		}
+		before := cache.residentBytes.Load()
 		cache.memLimitFn = func() int64 { return simLimit }
-		cache.memUsageFn = func() (int64, uint64, bool) { return 25 << 20, gcCycle.Load(), true }
+		cache.memUsageFn = func() (int64, uint64, bool) { return 23 << 20, gcCycle.Load(), true }
 
 		cache.maybeTrimForMemoryLimit()
 		cache.trimWG.Wait()
 
-		// Because GC cycle 2 overlapped chunk 0, chunk 0's unlinked victims may
-		// still be counted in runtimeUsed; trim must defer after chunk 0 instead
-		// of zeroing unlinkedInCycle and launching chunk 1 to double-trim.
-		if got := chunks.Load(); got != 1 {
-			t.Fatalf("expected trim to defer after overlapping-GC chunk 0 (1 chunk), got %d chunks", got)
+		// Background chunk 1 must preserve foreground's estimatedReclaimed credit
+		// (since gcCycle=2 < postCycle+2=4) and shed only the remaining ~1.6 MiB,
+		// NOT double-trim 10 MiB again.
+		after := cache.residentBytes.Load()
+		freed := before - after
+		if freed < (10<<20) || freed > (11<<20) {
+			t.Fatalf("overlapping GC caused double-trim or shortfall: freed=%d (want ~10 MiB, entryBytes=%d)", freed, entryBytes)
 		}
 		if got := cache.lastTrimGCCycle.Load(); got != 2 {
 			t.Fatalf("lastTrimGCCycle=%d want 2", got)
 		}
-		after := cache.residentBytes.Load()
-		if active := cache.Stats().ActiveEntries; active < 150 {
-			t.Fatalf("overlapping-GC trim over-evicted: active=%d want >=150", active)
+		if got := cache.minNextTrimGCCycle.Load(); got != 4 {
+			t.Fatalf("minNextTrimGCCycle=%d want 4 (postCycle+2)", got)
 		}
-		// Another call in cycle 2 must stay blocked until cycle > 2.
+		// Calls at cycle 2 and potentially overlapping cycle 3 (postCycle+1) must be blocked.
+		for _, blockedCycle := range []uint64{2, 3} {
+			gcCycle.Store(blockedCycle)
+			cache.maybeTrimForMemoryLimit()
+			cache.trimWG.Wait()
+			if got := cache.residentBytes.Load(); got != after {
+				t.Fatalf("call at guarded cycle %d evicted more bytes: before=%d after=%d", blockedCycle, after, got)
+			}
+		}
+		// Full post-eviction cycle 4 (postCycle+2) is allowed to trim again.
+		gcCycle.Store(4)
 		cache.maybeTrimForMemoryLimit()
 		cache.trimWG.Wait()
-		if got := cache.residentBytes.Load(); got != after {
-			t.Fatalf("same-cycle call after overlapping-GC defer evicted more bytes: before=%d after=%d", after, got)
+		if got := cache.residentBytes.Load(); got >= after {
+			t.Fatalf("expected trim to proceed at cycle 4 (postCycle+2): before=%d after=%d", after, got)
+		}
+		assertColumnBlockCacheInvariants(t, cache)
+	})
+
+	t.Run("between_chunks_plus1_preserves_credit_and_plus2_rechecks_borrowed_payloads", func(t *testing.T) {
+		for _, tc := range []struct {
+			name        string
+			nextCycle   uint64
+			wantMaxFree int64
+			wantMinFree int64
+		}{
+			{
+				name:        "postCycle_plus1_preserves_credit",
+				nextCycle:   2, // 1 + 1 < 3: credit preserved, sheds ~10 MiB total (no double-trim)
+				wantMinFree: 10 << 20,
+				wantMaxFree: 11 << 20,
+			},
+			{
+				name:        "postCycle_plus2_discards_unreclaimed_borrowed_credit",
+				nextCycle:   3, // 1 + 2 >= 3: full GC completed with memUsed unchanged -> sheds remaining entries down toward floor
+				wantMinFree: 14 << 20,
+				wantMaxFree: 16 << 20,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				const (
+					maxBytes = int64(32 << 20)
+					simLimit = int64(20 << 20) // targetUsed = 13 MiB, floor = 1.25 MiB
+				)
+				cache := newColumnBlockCacheWithShardCount(maxBytes, 4)
+				defer cache.Close()
+
+				cid := cache.internCol("borrowed_gc")
+				pk := i5BlockCachePartKey("/tmp/borrowed_gc", "ns", 1, 0)
+				cp := cache.internPartKey(pk)
+				placed := 0
+				for gidx := int32(0); placed < 1000; gidx++ {
+					ck := columnBlockCompactKey{part: cp, colID: cid, granuleIdx: gidx, kind: columnBlockCacheKindGranule}
+					if cache.shardIndexCompact(ck) != 0 {
+						continue
+					}
+					if !cache.putGranuleCompact(ck, makeGran(int64(placed+1))) {
+						t.Fatalf("put granule %d failed", placed)
+					}
+					placed++
+				}
+				before := cache.residentBytes.Load()
+
+				// Call 1 (fg pre-chunk) and Call 2 (fg postCycle) return cycle 1 so
+				// reclaimReadyCycle = 1 + 2 = 3. Call 3+ (bg chunk 1+) returns tc.nextCycle.
+				var sampleCalls atomic.Int32
+				cache.memLimitFn = func() int64 { return simLimit }
+				cache.memUsageFn = func() (int64, uint64, bool) {
+					if sampleCalls.Add(1) <= 2 {
+						return 23 << 20, 1, true
+					}
+					return 23 << 20, tc.nextCycle, true
+				}
+
+				cache.maybeTrimForMemoryLimit()
+				cache.trimWG.Wait()
+
+				freed := before - cache.residentBytes.Load()
+				if freed < tc.wantMinFree || freed > tc.wantMaxFree {
+					t.Fatalf("%s: freed=%d want in [%d, %d]", tc.name, freed, tc.wantMinFree, tc.wantMaxFree)
+				}
+				assertColumnBlockCacheInvariants(t, cache)
+			})
+		}
+	})
+
+	t.Run("reclaimable_payload_excludes_retained_entry_overhead", func(t *testing.T) {
+		const (
+			maxBytes = int64(16 << 20)
+			simLimit = int64(2 << 20) // highWater = 1.56 MiB, targetUsed = 1.30 MiB, floor = 128 KiB
+		)
+		cache := newColumnBlockCacheWithShardCount(maxBytes, 4)
+		defer cache.Close()
+
+		// Tiny granules: ~296 B approxBytes where 128 B is retained shard overhead
+		// and only ~168 B is reclaimable payload (~43% overhead).
+		cid := cache.internCol("small_overhead")
+		pk := i5BlockCachePartKey("/tmp/small_overhead", "ns", 1, 0)
+		cp := cache.internPartKey(pk)
+		var entryBytes int64
+		for gidx := int32(0); gidx < 3000; gidx++ {
+			ck := columnBlockCompactKey{part: cp, colID: cid, granuleIdx: gidx, kind: columnBlockCacheKindGranule}
+			g := newColumnBlockCachedInt64Granule([]int64{(int64(1) << 40) + int64(gidx)}, nil, nil)
+			entryBytes = g.approxBytes
+			if !cache.putGranuleCompact(ck, g) {
+				t.Fatalf("put tiny granule %d failed", gidx)
+			}
+		}
+		reclaimablePerEntry := entryBytes - columnBlockCacheEntryOverheadBytes
+		if reclaimablePerEntry <= 0 || reclaimablePerEntry >= entryBytes {
+			t.Fatalf("unexpected entryBytes=%d overhead=%d", entryBytes, columnBlockCacheEntryOverheadBytes)
+		}
+
+		// Request excess = 300 KiB (runtimeUsed = targetUsed + 300 KiB > highWater).
+		targetUsed := (simLimit / 100) * columnBlockCacheMemTargetPct
+		wantExcess := int64(300 << 10)
+		cache.memLimitFn = func() int64 { return simLimit }
+		cache.memUsageFn = func() (int64, uint64, bool) { return targetUsed + wantExcess, 1, true }
+
+		cache.maybeTrimForMemoryLimit()
+		cache.trimWG.Wait()
+
+		evicted := int64(3000 - cache.Stats().ActiveEntries)
+		evictedReclaimable := evicted * reclaimablePerEntry
+		if evictedReclaimable < wantExcess {
+			t.Fatalf("trim credited retained entry overhead: evicted=%d reclaimable=%d want>=%d (entryBytes=%d)",
+				evicted, evictedReclaimable, wantExcess, entryBytes)
 		}
 		assertColumnBlockCacheInvariants(t, cache)
 	})
@@ -3357,6 +3490,7 @@ func TestColumnBlockCache_BackgroundTrimRechecksPressureLimitAndPostEvictionGCCy
 		}
 
 		wantEvict := int64(800)
+		reclaimableBytes := entryBytes - columnBlockCacheEntryOverheadBytes
 		var chunks atomic.Int32
 		var totalInspected atomic.Int64
 		cache.testEvictColdChunkFn = func(_ int64, inspected, _ int, _ bool) {
@@ -3364,7 +3498,7 @@ func TestColumnBlockCache_BackgroundTrimRechecksPressureLimitAndPostEvictionGCCy
 			totalInspected.Add(int64(inspected))
 		}
 		cache.memLimitFn = func() int64 { return 0 }
-		cache.memUsageFn = func() (int64, uint64, bool) { return wantEvict * entryBytes, 1, true }
+		cache.memUsageFn = func() (int64, uint64, bool) { return wantEvict * reclaimableBytes, 1, true }
 
 		cache.maybeTrimForMemoryLimit()
 		cache.trimWG.Wait()
@@ -3615,7 +3749,7 @@ func TestColumnBlockCache_SweepPreservesWatermarkAcrossShardLockCapAndChunkBound
 		var cur evictColdScanCursor
 		cur.init(len(cache.shards), false)
 
-		freed1, incomp1 := cache.evictColdBytesChunk(want, want, 0, &cur, 64, 65, 512, 64)
+		freed1, _, incomp1 := cache.evictColdBytesChunk(want, want, 0, false, &cur, 64, 65, 512, 64)
 		if freed1 != 65*entryBytes || !incomp1 {
 			t.Fatalf("chunk 1 freed=%d (want %d) incomp=%v (want true)", freed1, 65*entryBytes, incomp1)
 		}
@@ -3623,7 +3757,7 @@ func TestColumnBlockCache_SweepPreservesWatermarkAcrossShardLockCapAndChunkBound
 			t.Fatalf("expected saved sweep at shard 1, got hasSweep=%v nextShard=%d", cur.hasSweep, cur.sweepNextShard)
 		}
 		bgCur := cur.clone()
-		freed2, incomp2 := cache.evictColdBytesChunk(want-freed1, want-freed1, 0, bgCur, 0, 512, 4096, 256)
+		freed2, _, incomp2 := cache.evictColdBytesChunk(want-freed1, want-freed1, 0, false, bgCur, 0, 512, 4096, 256)
 		if freed2 != entryBytes || incomp2 {
 			t.Fatalf("chunk 2 freed=%d (want %d) incomp=%v (want false)", freed2, entryBytes, incomp2)
 		}
@@ -3639,7 +3773,7 @@ func TestColumnBlockCache_SweepPreservesWatermarkAcrossShardLockCapAndChunkBound
 		cur.init(len(cache.shards), false)
 
 		// Lock 1: shard 0 (evicts 1). Lock 2: shard 1 (evicts 2..65, hits 64 cap -> i-- -> maxShardLocks=2 fires at shard 1).
-		freed1, incomp1 := cache.evictColdBytesChunk(want, want, 0, &cur, 64, 512, 512, 2)
+		freed1, _, incomp1 := cache.evictColdBytesChunk(want, want, 0, false, &cur, 64, 512, 512, 2)
 		if freed1 != 65*entryBytes || !incomp1 {
 			t.Fatalf("chunk 1 freed=%d (want %d) incomp=%v (want true)", freed1, 65*entryBytes, incomp1)
 		}
@@ -3647,7 +3781,7 @@ func TestColumnBlockCache_SweepPreservesWatermarkAcrossShardLockCapAndChunkBound
 			t.Fatalf("expected saved sweep at shard 1, got hasSweep=%v nextShard=%d", cur.hasSweep, cur.sweepNextShard)
 		}
 		bgCur := cur.clone()
-		freed2, incomp2 := cache.evictColdBytesChunk(want-freed1, want-freed1, 0, bgCur, 0, 512, 4096, 256)
+		freed2, _, incomp2 := cache.evictColdBytesChunk(want-freed1, want-freed1, 0, false, bgCur, 0, 512, 4096, 256)
 		if freed2 != entryBytes || incomp2 {
 			t.Fatalf("chunk 2 freed=%d (want %d) incomp=%v (want false)", freed2, entryBytes, incomp2)
 		}
@@ -4177,6 +4311,76 @@ func TestColumnBlockCache_BackgroundRevisitsShardGainingEntriesDuringTrim(t *tes
 		}
 		assertColumnBlockCacheInvariants(t, cache)
 	})
+}
+
+func TestColumnBlockCache_BackgroundZeroEvictChunksBoundedUnderReplacementChurn(t *testing.T) {
+	// Shard 0 holds 5,000 oversized entries (> avail headroom). On every chunk
+	// completion, an equal-size replacement in shard 0 bumps shard.admitSeq
+	// without changing residentBytes. Background trimming must still terminate
+	// within columnBlockCacheMaxBackgroundZeroEvictChunks rather than looping.
+	const (
+		oversizedCount = 5000
+		maxBytes       = int64(128 << 20)
+		simLimit       = int64(512 << 20)
+	)
+	cache := newColumnBlockCacheWithShardCount(maxBytes, 4)
+	defer cache.Close()
+
+	bigVals := make([]int64, 512) // ~4 KiB shared read-only payload
+	bigVals[0] = int64(1) << 40
+	cid := cache.internCol("replace_churn")
+	pk := i5BlockCachePartKey("/tmp/replace_churn", "ns", 1, 0)
+	cp := cache.internPartKey(pk)
+
+	var replaceKey columnBlockCompactKey
+	placed := 0
+	for gidx := int32(0); placed < oversizedCount && gidx < 200000; gidx++ {
+		ck := columnBlockCompactKey{part: cp, colID: cid, granuleIdx: gidx, kind: columnBlockCacheKindGranule}
+		if cache.shardIndexCompact(ck) != 0 {
+			continue
+		}
+		if !cache.putGranuleCompact(ck, newColumnBlockCachedInt64Granule(bigVals, nil, nil)) {
+			t.Fatalf("put oversized entry %d failed", placed)
+		}
+		if placed == 0 {
+			replaceKey = ck
+		}
+		placed++
+	}
+	if placed != oversizedCount {
+		t.Fatalf("placed only %d/%d oversized entries", placed, oversizedCount)
+	}
+
+	// Headroom = 256 B (< ~4 KiB entries), so every entry is oversized.
+	before := cache.residentBytes.Load()
+	cache.memTrimFloorCap = before - 256
+	if got := cache.memTrimFloorBytes(simLimit); got != cache.memTrimFloorCap {
+		t.Fatalf("memTrimFloorBytes=%d want %d", got, cache.memTrimFloorCap)
+	}
+
+	var chunks atomic.Int32
+	cache.testEvictColdChunkFn = func(int64, int, int, bool) {
+		chunks.Add(1)
+		// Equal-size replacement bumps shard 0's admitSeq with zero byte change.
+		if !cache.putGranuleCompact(replaceKey, newColumnBlockCachedInt64Granule(bigVals, nil, nil)) {
+			t.Errorf("equal-size replacement failed")
+		}
+	}
+	cache.memLimitFn = func() int64 { return simLimit }
+	cache.memUsageFn = func() (int64, uint64, bool) { return simLimit - (1 << 20), 1, true }
+
+	cache.maybeTrimForMemoryLimit()
+	cache.trimWG.Wait()
+
+	// 1 foreground chunk + at most columnBlockCacheMaxBackgroundZeroEvictChunks background chunks.
+	if got := chunks.Load(); got == 0 || got > columnBlockCacheMaxBackgroundZeroEvictChunks+1 {
+		t.Fatalf("expected bounded termination in 1..%d chunks under equal-size replacement churn, got %d",
+			columnBlockCacheMaxBackgroundZeroEvictChunks+1, got)
+	}
+	if got := cache.residentBytes.Load(); got != before {
+		t.Fatalf("expected 0 bytes evicted when all entries are oversized: before=%d after=%d", before, got)
+	}
+	assertColumnBlockCacheInvariants(t, cache)
 }
 
 func TestColumnBlockCache_CgroupContainerMemoryLimitScaling(t *testing.T) {

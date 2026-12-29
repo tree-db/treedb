@@ -2501,6 +2501,7 @@ type columnBlockCache struct {
 	trimRunning            atomic.Bool // single-flight gate serializing memSamples/hasTrimmed/lastTrimGCCycle and bg trim
 	memSamples             [3]metrics.Sample
 	lastTrimGCCycle        atomic.Uint64
+	minNextTrimGCCycle     atomic.Uint64
 	hasTrimmed             atomic.Bool
 	memLimitFn             func() int64                                         // optional test hook; nil -> debug.SetMemoryLimit(-1)
 	memUsageFn             func() (int64, uint64, bool)                         // optional test hook; nil -> runtime/metrics
@@ -2511,23 +2512,24 @@ type columnBlockCache struct {
 }
 
 const (
-	columnBlockCacheMemCheckIntervalNS       int64 = int64(50 * time.Millisecond)
-	columnBlockCacheMemHighWaterPct          int64 = 78
-	columnBlockCacheMemTargetPct             int64 = 65
-	columnBlockCacheMemTrimFloorLimitDiv     int64 = 16                                    // emergency trim retention cap: 6.25% of GOMEMLIMIT
-	columnBlockCacheMemTrimFloorMaxBytes     int64 = defaultColumnBlockCacheMaxBytes64 / 4 // 384 MiB emergency retention ceiling
-	columnBlockCacheForegroundMaxPasses            = 64                                    // max watermark passes on foreground query path
-	columnBlockCacheForegroundMaxEvicts            = 512                                   // max entries evicted synchronously on foreground query path
-	columnBlockCacheForegroundMaxInspections       = 512                                   // max candidate slots inspected synchronously on foreground query path
-	columnBlockCacheForegroundMaxShardLocks        = 64                                    // max shard mutex acquisitions synchronously on foreground query path
-	columnBlockCacheBackgroundMaxInspections       = 4096                                  // max candidate slots inspected per background chunk before yielding/rechecking
-	columnBlockCacheBackgroundMaxShardLocks        = 256                                   // max shard mutex acquisitions per background chunk before yielding/rechecking
-	columnBlockCacheMaxEvictsPerShardLock          = 64                                    // max entries evicted per shard mutex acquisition
-	columnBlockCacheMaxOversizedSkipsPerLock       = 64                                    // max oversized/floor-blocked entries skipped per shard mutex acquisition
-	columnBlockCacheMaxNoProgressPasses            = 64                                    // max non-advancing watermark passes without freeing any bytes
-	columnBlockCacheMaxCursorResetsNoFree          = 64                                    // safety bound if concurrent mutations repeatedly invalidate resume cursors
-	columnBlockCacheMaxTrimCASRetries              = 8                                     // max residentBytes CAS retries while holding a shard mutex
-	columnBlockCacheMaxContendedNoFreeChunks       = 16                                    // safety bound if continuous CAS contention prevents progress across chunks
+	columnBlockCacheMemCheckIntervalNS           int64 = int64(50 * time.Millisecond)
+	columnBlockCacheMemHighWaterPct              int64 = 78
+	columnBlockCacheMemTargetPct                 int64 = 65
+	columnBlockCacheMemTrimFloorLimitDiv         int64 = 16                                    // emergency trim retention cap: 6.25% of GOMEMLIMIT
+	columnBlockCacheMemTrimFloorMaxBytes         int64 = defaultColumnBlockCacheMaxBytes64 / 4 // 384 MiB emergency retention ceiling
+	columnBlockCacheForegroundMaxPasses                = 64                                    // max watermark passes on foreground query path
+	columnBlockCacheForegroundMaxEvicts                = 512                                   // max entries evicted synchronously on foreground query path
+	columnBlockCacheForegroundMaxInspections           = 512                                   // max candidate slots inspected synchronously on foreground query path
+	columnBlockCacheForegroundMaxShardLocks            = 64                                    // max shard mutex acquisitions synchronously on foreground query path
+	columnBlockCacheBackgroundMaxInspections           = 4096                                  // max candidate slots inspected per background chunk before yielding/rechecking
+	columnBlockCacheBackgroundMaxShardLocks            = 256                                   // max shard mutex acquisitions per background chunk before yielding/rechecking
+	columnBlockCacheMaxEvictsPerShardLock              = 64                                    // max entries evicted per shard mutex acquisition
+	columnBlockCacheMaxOversizedSkipsPerLock           = 64                                    // max oversized/floor-blocked entries skipped per shard mutex acquisition
+	columnBlockCacheMaxNoProgressPasses                = 64                                    // max non-advancing watermark passes without freeing any bytes
+	columnBlockCacheMaxCursorResetsNoFree              = 64                                    // safety bound if concurrent mutations repeatedly invalidate resume cursors
+	columnBlockCacheMaxTrimCASRetries                  = 8                                     // max residentBytes CAS retries while holding a shard mutex
+	columnBlockCacheMaxContendedNoFreeChunks           = 16                                    // safety bound if continuous CAS contention or zero-free sweeps prevent progress across chunks
+	columnBlockCacheMaxBackgroundZeroEvictChunks       = 64                                    // hard ceiling on consecutive zero-eviction background chunks (e.g. under equal-size replacement churn)
 )
 
 func (c *columnBlockCache) memTrimFloorBytes(limit int64) int64 {
@@ -4334,6 +4336,17 @@ func (cur *evictColdScanCursor) recordSkippedBytes(shardIdx int, victimBytes int
 	}
 }
 
+func reclaimablePayloadBytes(victimBytes int64, payload columnBlockCachePayload) int64 {
+	if payload.dict == nil && payload.granule == nil {
+		return 0
+	}
+	reclaimable := victimBytes - columnBlockCacheEntryOverheadBytes
+	if reclaimable < 0 {
+		return 0
+	}
+	return reclaimable
+}
+
 func (cur *evictColdScanCursor) reopenShardsEligibleForHeadroom(avail int64, drainAll bool) bool {
 	if avail <= 0 {
 		return false
@@ -4352,7 +4365,6 @@ func (cur *evictColdScanCursor) reopenShardsEligibleForHeadroom(avail int64, dra
 		cur.minWatermark = 0
 		cur.unbounded = drainAll
 		cur.cursorResets = 0
-		cur.noFreeChunks = 0
 		cur.clearSweep()
 	}
 	return reopened
@@ -4373,7 +4385,6 @@ func (cur *evictColdScanCursor) reopenShardsWithNewAdmissions(shards []columnBlo
 		cur.minWatermark = 0
 		cur.unbounded = drainAll
 		cur.cursorResets = 0
-		cur.noFreeChunks = 0
 		cur.clearSweep()
 	}
 	return reopened
@@ -4449,9 +4460,10 @@ func (c *columnBlockCache) maybeTrimForMemoryLimit() {
 	if !ok {
 		return
 	}
-	// Wait for at least one GC cycle to complete after a trim so unlinked
-	// cache memory is reclaimed before deciding whether another trim is needed.
-	if c.hasTrimmed.Load() && gcCycle <= c.lastTrimGCCycle.Load() {
+	// Wait for both any potentially overlapping concurrent GC cycle (postCycle+1)
+	// and the following full post-eviction GC cycle (postCycle+2) to complete
+	// before deciding whether another trim is needed.
+	if c.hasTrimmed.Load() && gcCycle < c.minNextTrimGCCycle.Load() {
 		return
 	}
 	highWater := (limit/100)*columnBlockCacheMemHighWaterPct + ((limit%100)*columnBlockCacheMemHighWaterPct)/100
@@ -4469,36 +4481,33 @@ func (c *columnBlockCache) maybeTrimForMemoryLimit() {
 	if avail <= 0 {
 		return
 	}
-	if excess > avail {
-		excess = avail
-	}
 	drainAll := limit == 0 && excess >= curCache
 
 	var cursor evictColdScanCursor
 	cursor.init(len(c.shards), drainAll)
-	freed, incomplete := c.evictColdBytesChunk(
+	freedCap, freedReclaimable, incomplete := c.evictColdBytesChunk(
 		excess,
 		avail,
 		minFloor,
+		true,
 		&cursor,
 		columnBlockCacheForegroundMaxPasses,
 		columnBlockCacheForegroundMaxEvicts,
 		columnBlockCacheForegroundMaxInspections,
 		columnBlockCacheForegroundMaxShardLocks,
 	)
-	if freed > 0 {
+	hasUnlinked := false
+	var reclaimReadyCycle uint64
+	if freedCap > 0 {
 		postCycle := gcCycle
 		if _, sampledCycle, ok := c.readRuntimeMemUsageLocked(); ok {
 			postCycle = sampledCycle
 		}
+		reclaimReadyCycle = postCycle + 2
 		c.lastTrimGCCycle.Store(postCycle)
+		c.minNextTrimGCCycle.Store(reclaimReadyCycle)
 		c.hasTrimmed.Store(true)
-		if postCycle > gcCycle {
-			// A GC cycle overlapped this chunk, so its unlinked victims may
-			// still be counted in runtimeUsed until a subsequent GC completes.
-			// Defer further trimming until gcCycle > postCycle.
-			return
-		}
+		hasUnlinked = true
 	}
 	if incomplete && !c.closed.Load() {
 		c.trimLifeMu.Lock()
@@ -4509,7 +4518,16 @@ func (c *columnBlockCache) maybeTrimForMemoryLimit() {
 		c.trimLifeMu.Unlock()
 		if handedOff {
 			bgCursor := cursor.clone()
-			go c.finishMemoryLimitTrimBackground(bgCursor, limit, minFloor, drainAll, gcCycle, freed)
+			go c.finishMemoryLimitTrimBackground(
+				bgCursor,
+				limit,
+				minFloor,
+				drainAll,
+				runtimeUsed,
+				freedReclaimable,
+				hasUnlinked,
+				reclaimReadyCycle,
+			)
 		}
 	}
 }
@@ -4518,20 +4536,25 @@ func (c *columnBlockCache) maybeTrimForMemoryLimit() {
 // foreground query-path chunk hit its bounded pass, eviction, inspection, or
 // shard-lock budget. It runs single-flight (holding trimRunning until exit),
 // carries the scan cursor across chunks, rechecks live GOMEMLIMIT and runtime
-// memory pressure between chunks, records post-eviction GC cycles, and exits
+// memory pressure between chunks, tracks estimated reclaimable payload bytes
+// separately from retained shard overhead, waits for postCycle+2 before
+// discarding reclamation credit, bounds zero-eviction chunks, and exits
 // promptly on Close().
 func (c *columnBlockCache) finishMemoryLimitTrimBackground(
 	cursor *evictColdScanCursor,
 	prevLimit int64,
 	prevMinFloor int64,
 	prevDrainAll bool,
-	activeCycle uint64,
-	unlinkedInCycle int64,
+	windowPeakUsed int64,
+	estimatedReclaimed int64,
+	hasUnlinked bool,
+	reclaimReadyCycle uint64,
 ) {
 	defer func() {
 		c.trimRunning.Store(false)
 		c.trimWG.Done()
 	}()
+	bgZeroEvictChunks := 0
 	for !c.closed.Load() {
 		limit := c.currentMemLimit()
 		if limit < 0 || limit == math.MaxInt64 {
@@ -4542,17 +4565,21 @@ func (c *columnBlockCache) finishMemoryLimitTrimBackground(
 			return
 		}
 		highWater := (limit/100)*columnBlockCacheMemHighWaterPct + ((limit%100)*columnBlockCacheMemHighWaterPct)/100
-		if gcCycle > activeCycle {
-			// A GC cycle completed strictly between chunks, so runtimeUsed now
-			// reflects reclaimed memory; stop if pressure is relieved.
-			activeCycle = gcCycle
-			unlinkedInCycle = 0
-			if limit > 0 && runtimeUsed <= highWater {
-				return
-			}
-		} else if limit != prevLimit && limit > 0 && runtimeUsed <= highWater {
+		if limit > 0 && runtimeUsed <= highWater {
 			return
 		}
+		if hasUnlinked && gcCycle >= reclaimReadyCycle {
+			// A full GC cycle started strictly after the latest eviction chunk
+			// has completed; discard estimated reclamation credit and re-evaluate
+			// from the fresh runtime measurement.
+			estimatedReclaimed = 0
+			hasUnlinked = false
+			reclaimReadyCycle = 0
+			windowPeakUsed = runtimeUsed
+		} else if runtimeUsed > windowPeakUsed {
+			windowPeakUsed = runtimeUsed
+		}
+
 		minFloor := c.memTrimFloorBytes(limit)
 		curCache := c.residentBytes.Load()
 		avail := curCache - minFloor
@@ -4560,28 +4587,61 @@ func (c *columnBlockCache) finishMemoryLimitTrimBackground(
 			return
 		}
 		targetUsed := (limit/100)*columnBlockCacheMemTargetPct + ((limit%100)*columnBlockCacheMemTargetPct)/100
-		effectiveUsed := runtimeUsed - unlinkedInCycle
+		observedDrop := windowPeakUsed - runtimeUsed
+		if observedDrop < 0 {
+			observedDrop = 0
+		}
+		pendingCredit := estimatedReclaimed - observedDrop
+		if pendingCredit < 0 {
+			pendingCredit = 0
+		}
+		effectiveUsed := runtimeUsed - pendingCredit
 		if effectiveUsed < 0 {
 			effectiveUsed = 0
 		}
+
 		var remTarget int64
+		needFreshCheck := false
 		if limit == 0 {
-			if runtimeUsed <= 0 || effectiveUsed <= 0 {
+			if runtimeUsed <= 0 {
 				return
 			}
-			remTarget = effectiveUsed
+			if effectiveUsed <= 0 {
+				needFreshCheck = pendingCredit > 0
+			} else {
+				remTarget = effectiveUsed
+			}
 		} else {
 			if effectiveUsed <= targetUsed {
-				return
+				needFreshCheck = pendingCredit > 0 && runtimeUsed > highWater
+			} else {
+				remTarget = effectiveUsed - targetUsed
 			}
-			remTarget = effectiveUsed - targetUsed
 		}
-		if remTarget > avail {
-			remTarget = avail
+		if needFreshCheck {
+			// Before stopping solely on unverified estimated reclamation credit,
+			// take a fresh runtime sample: if a full post-eviction GC cycle has
+			// now completed and pressure remains high (e.g. borrowed payloads
+			// survived GC), discard the credit and continue trimming cleanly.
+			freshUsed, freshCycle, ok := c.readRuntimeMemUsageLocked()
+			if ok && hasUnlinked && freshCycle >= reclaimReadyCycle {
+				estimatedReclaimed = 0
+				hasUnlinked = false
+				reclaimReadyCycle = 0
+				windowPeakUsed = freshUsed
+				drainAll := limit == 0 && freshUsed >= curCache
+				cursor.reset(drainAll)
+				prevLimit = limit
+				prevMinFloor = minFloor
+				prevDrainAll = drainAll
+				continue
+			}
+			return
 		}
 		if remTarget <= 0 {
 			return
 		}
+
 		drainAll := limit == 0 && remTarget >= curCache
 		if minFloor < prevMinFloor || drainAll != prevDrainAll {
 			// Floor relaxed or drain mode changed; reset cursor skips so
@@ -4597,29 +4657,34 @@ func (c *columnBlockCache) finishMemoryLimitTrimBackground(
 		prevMinFloor = minFloor
 		prevDrainAll = drainAll
 
-		freed, incomplete := c.evictColdBytesChunk(
+		freedCap, freedReclaimable, incomplete := c.evictColdBytesChunk(
 			remTarget,
 			avail,
 			minFloor,
+			true,
 			cursor,
 			0,
 			columnBlockCacheForegroundMaxEvicts,
 			columnBlockCacheBackgroundMaxInspections,
 			columnBlockCacheBackgroundMaxShardLocks,
 		)
-		if freed > 0 {
+		if freedCap > 0 {
+			bgZeroEvictChunks = 0
 			postCycle := gcCycle
 			if _, sampledCycle, ok := c.readRuntimeMemUsageLocked(); ok {
 				postCycle = sampledCycle
 			}
+			reclaimReadyCycle = postCycle + 2
 			c.lastTrimGCCycle.Store(postCycle)
+			c.minNextTrimGCCycle.Store(reclaimReadyCycle)
 			c.hasTrimmed.Store(true)
-			if postCycle > activeCycle {
-				// A GC cycle overlapped this chunk, so its unlinked victims may
-				// still be counted in runtimeUsed until the next GC completes.
+			hasUnlinked = true
+			estimatedReclaimed += freedReclaimable
+		} else {
+			bgZeroEvictChunks++
+			if bgZeroEvictChunks >= columnBlockCacheMaxBackgroundZeroEvictChunks {
 				return
 			}
-			unlinkedInCycle += freed
 		}
 		if !incomplete {
 			return
@@ -4638,26 +4703,29 @@ func (c *columnBlockCache) finishMemoryLimitTrimBackground(
 func (c *columnBlockCache) evictColdBytes(targetBytes, maxFreed int64) int64 {
 	var cursor evictColdScanCursor
 	cursor.init(len(c.shards), false)
-	freed, _ := c.evictColdBytesChunk(targetBytes, maxFreed, 0, &cursor, 0, 0, 0, 0)
+	freed, _, _ := c.evictColdBytesChunk(targetBytes, maxFreed, 0, false, &cursor, 0, 0, 0, 0)
 	return freed
 }
 
 func (c *columnBlockCache) evictColdBytesChunk(
 	targetBytes, maxFreed, minFloor int64,
+	targetIsReclaimable bool,
 	cursor *evictColdScanCursor,
 	maxPasses, maxEvicts, maxInspections, maxShardLocks int,
-) (int64, bool) {
+) (int64, int64, bool) {
 	if targetBytes <= 0 || c.closed.Load() {
-		return 0, false
+		return 0, 0, false
 	}
 	if minFloor > 0 && c.residentBytes.Load() <= minFloor {
 		if c.testEvictColdChunkFn != nil {
 			c.testEvictColdChunkFn(0, 0, 0, false)
 		}
-		return 0, false
+		return 0, 0, false
 	}
 	n := len(c.shards)
 	var totalFreed int64
+	var totalReclaimable int64
+	var totalProgress int64
 	totalEvicts := 0
 	totalInspected := 0
 	totalShardLocks := 0
@@ -4669,7 +4737,7 @@ func (c *columnBlockCache) evictColdBytesChunk(
 	chunkCursorAdvanced := false
 	chunkSweepAdvanced := false
 	chunkContendedYields := 0
-	for pass := 0; totalFreed < targetBytes && (maxFreed <= 0 || totalFreed < maxFreed); pass++ {
+	for pass := 0; totalProgress < targetBytes && (maxFreed <= 0 || totalFreed < maxFreed); pass++ {
 		if c.closed.Load() {
 			break
 		}
@@ -4758,7 +4826,7 @@ func (c *columnBlockCache) evictColdBytesChunk(
 
 		var passFreed int64
 		passCursorAdvanced := false
-		for i := startShard; i < n && totalFreed < targetBytes && (maxFreed <= 0 || totalFreed < maxFreed); i++ {
+		for i := startShard; i < n && totalProgress < targetBytes && (maxFreed <= 0 || totalFreed < maxFreed); i++ {
 			if c.closed.Load() {
 				break
 			}
@@ -4792,7 +4860,7 @@ func (c *columnBlockCache) evictColdBytesChunk(
 				}
 				continue
 			}
-			remaining := targetBytes - totalFreed
+			remaining := targetBytes - totalProgress
 			shard := &c.shards[i]
 			shard.mu.Lock()
 			totalShardLocks++
@@ -4815,12 +4883,14 @@ func (c *columnBlockCache) evictColdBytesChunk(
 			}
 			canCountAdvance := !hadResume || resumedValid || cursor.cursorResets < columnBlockCacheMaxCursorResetsNoFree
 			var shardFreed int64
+			var shardReclaimable int64
+			var shardProgress int64
 			var shardEvicts uint64
 			var shardDictEvicts int32
 			oversizedSkips := 0
 			shardHitEvictCap := false
 			shardYieldRetry := false
-			for victimIdx != columnBlockCacheNoIdx && shardFreed < remaining {
+			for victimIdx != columnBlockCacheNoIdx && shardProgress < remaining {
 				va := shard.slots[victimIdx].lastAccess
 				if va > watermark {
 					if nextHigherAccess == 0 || va < nextHigherAccess {
@@ -4880,11 +4950,18 @@ func (c *columnBlockCache) evictColdBytesChunk(
 					continue
 				}
 				victimKey := shard.slots[victimIdx].key
+				victimReclaimable := reclaimablePayloadBytes(victimBytes, shard.payloads[victimIdx])
 				shard.removeLockedNoTailUpdate(victimIdx)
 				delete(shard.entries, victimKey)
 				shard.freeSlotLocked(victimIdx)
 				shard.usedBytes -= victimBytes
 				shardFreed += victimBytes
+				shardReclaimable += victimReclaimable
+				if targetIsReclaimable {
+					shardProgress += victimReclaimable
+				} else {
+					shardProgress += victimBytes
+				}
 				shardEvicts++
 				if victimKey.kind == columnBlockCacheKindDict {
 					shardDictEvicts++
@@ -4895,7 +4972,7 @@ func (c *columnBlockCache) evictColdBytesChunk(
 				hitEvictBudget := maxEvicts > 0 && totalEvicts+int(shardEvicts) >= maxEvicts
 				hitInspectBudget := maxInspections > 0 && totalInspected >= maxInspections
 				if hitLockEvictCap || hitEvictBudget || hitInspectBudget {
-					if hitLockEvictCap && victimIdx != columnBlockCacheNoIdx && shardFreed < remaining && shard.slots[victimIdx].lastAccess <= watermark {
+					if hitLockEvictCap && victimIdx != columnBlockCacheNoIdx && shardProgress < remaining && shard.slots[victimIdx].lastAccess <= watermark {
 						shardHitEvictCap = true
 					}
 					if victimIdx != columnBlockCacheNoIdx && victimIdx != shard.tail {
@@ -4911,8 +4988,8 @@ func (c *columnBlockCache) evictColdBytesChunk(
 				}
 			}
 			shardHasMoreUnderWatermark := shardYieldRetry ||
-				(victimIdx != columnBlockCacheNoIdx && shardFreed < remaining && shard.slots[victimIdx].lastAccess <= watermark)
-			if !floorReached && !shardYieldRetry && victimIdx == columnBlockCacheNoIdx && shardFreed < remaining {
+				(victimIdx != columnBlockCacheNoIdx && shardProgress < remaining && shard.slots[victimIdx].lastAccess <= watermark)
+			if !floorReached && !shardYieldRetry && victimIdx == columnBlockCacheNoIdx && shardProgress < remaining {
 				cursor.markShardDone(i, shard)
 				if oversizedSkips > 0 && canCountAdvance {
 					passCursorAdvanced = true
@@ -4929,6 +5006,8 @@ func (c *columnBlockCache) evictColdBytesChunk(
 				c.usedBytes.Add(-shardFreed)
 				c.evictions.Add(shardEvicts)
 				totalFreed += shardFreed
+				totalReclaimable += shardReclaimable
+				totalProgress += shardProgress
 				totalEvicts += int(shardEvicts)
 				passFreed += shardFreed
 				cursor.cursorResets = 0
@@ -4941,7 +5020,7 @@ func (c *columnBlockCache) evictColdBytesChunk(
 				break
 			}
 			if hitChunkCap {
-				if totalFreed < targetBytes && (maxFreed <= 0 || totalFreed < maxFreed) {
+				if totalProgress < targetBytes && (maxFreed <= 0 || totalFreed < maxFreed) {
 					resumeShard := i + 1
 					if shardHasMoreUnderWatermark {
 						resumeShard = i
@@ -5027,12 +5106,12 @@ func (c *columnBlockCache) evictColdBytesChunk(
 	}
 	canContinueNoFree := (chunkContendedYields > 0 || chunkSweepAdvanced) && cursor.noFreeChunks < columnBlockCacheMaxContendedNoFreeChunks
 	incomplete := hitChunkCap && !exhausted && !floorReached && !c.closed.Load() &&
-		totalFreed < targetBytes && (maxFreed <= 0 || totalFreed < maxFreed) &&
+		totalProgress < targetBytes && (maxFreed <= 0 || totalFreed < maxFreed) &&
 		(totalFreed > 0 || chunkCursorAdvanced || canContinueNoFree)
 	if c.testEvictColdChunkFn != nil {
 		c.testEvictColdChunkFn(totalFreed, totalInspected, totalShardLocks, incomplete)
 	}
-	return totalFreed, incomplete
+	return totalFreed, totalReclaimable, incomplete
 }
 
 // maybePruneUnusedInterners opportunistically prunes unreferenced interned
@@ -5219,6 +5298,7 @@ func (c *columnBlockCache) Clear() {
 	c.pruneColDictStates(nil)
 	c.hasTrimmed.Store(false)
 	c.lastTrimGCCycle.Store(0)
+	c.minNextTrimGCCycle.Store(0)
 }
 
 func (c *columnBlockCache) Close() {

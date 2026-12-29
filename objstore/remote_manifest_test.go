@@ -3671,3 +3671,187 @@ func TestVerifyExisting_RoutedRangePreferredOverFullRead(t *testing.T) {
 		})
 	}
 }
+
+type review6545460978Backend struct {
+	inner            *MemoryBackend
+	getCalls         int
+	routedFullCalls  int
+	svRangeCalls     int
+	routedRangeCalls int
+	svRangeErr       error
+	routedRangeErr   error
+	routedRangeETag  string
+	routedFullETag   string
+}
+
+func (b *review6545460978Backend) Put(ctx context.Context, key string, data []byte, ct string) error {
+	return b.inner.Put(ctx, key, data, ct)
+}
+func (b *review6545460978Backend) Get(ctx context.Context, key string) ([]byte, error) {
+	b.getCalls++
+	return b.inner.Get(ctx, key)
+}
+func (b *review6545460978Backend) GetRange(ctx context.Context, key string, off, n int64) ([]byte, error) {
+	return b.inner.GetRange(ctx, key, off, n)
+}
+func (b *review6545460978Backend) Stat(ctx context.Context, key string) (ObjectMeta, error) {
+	return b.inner.Stat(ctx, key)
+}
+func (b *review6545460978Backend) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	b.routedFullCalls++
+	data, etag, err := b.inner.GetWithETag(ctx, key)
+	if err == nil && b.routedFullETag != "" {
+		etag = b.routedFullETag
+	}
+	return data, etag, err
+}
+func (b *review6545460978Backend) GetRangeVerifiedRouted(ctx context.Context, key string, off, n, expectedSize int64, expectedETag string) (RangeResponse, error) {
+	b.routedRangeCalls++
+	if b.routedRangeErr != nil {
+		return RangeResponse{}, b.routedRangeErr
+	}
+	rr, err := b.inner.GetRangeVerified(ctx, key, off, n, expectedSize, expectedETag)
+	if err == nil && b.routedRangeETag != "" {
+		rr.ETag = b.routedRangeETag
+	}
+	return rr, err
+}
+
+type svUnsupRoutedRangeBackend struct {
+	*review6545460978Backend
+}
+
+func (b *svUnsupRoutedRangeBackend) SelfVerifiesRange() bool { return true }
+func (b *svUnsupRoutedRangeBackend) GetRangeVerified(ctx context.Context, key string, off, n, expectedSize int64, expectedETag string) (RangeResponse, error) {
+	b.svRangeCalls++
+	if b.svRangeErr != nil {
+		return RangeResponse{}, b.svRangeErr
+	}
+	return b.inner.GetRangeVerified(ctx, key, off, n, expectedSize, expectedETag)
+}
+
+type plainUnboundedBackend struct {
+	inner           *MemoryBackend
+	getCalls        int
+	routedFullCalls int
+}
+
+func (b *plainUnboundedBackend) Put(ctx context.Context, key string, data []byte, ct string) error {
+	return b.inner.Put(ctx, key, data, ct)
+}
+func (b *plainUnboundedBackend) Get(ctx context.Context, key string) ([]byte, error) {
+	b.getCalls++
+	return b.inner.Get(ctx, key)
+}
+func (b *plainUnboundedBackend) GetRange(ctx context.Context, key string, off, n int64) ([]byte, error) {
+	return b.inner.GetRange(ctx, key, off, n)
+}
+func (b *plainUnboundedBackend) Stat(ctx context.Context, key string) (ObjectMeta, error) {
+	return b.inner.Stat(ctx, key)
+}
+func (b *plainUnboundedBackend) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	b.routedFullCalls++
+	return b.inner.GetWithETag(ctx, key)
+}
+
+func TestReview6545460978_EdgeCases(t *testing.T) {
+	ctx := context.Background()
+	data := []byte("review-6545460978-payload-bytes")
+	sha := sha256HexBytes(data)
+
+	// 1. PRRT_kwDOWSOVKs7KBz4D: inventory verification exceeding buffered cap
+	// rejects without calling Get or GetWithETagRouted; non-inventory callers
+	// stay allowed.
+	t.Run("inventory_buffered_cap_rejects_without_full_read", func(t *testing.T) {
+		origCap := maxBufferedInventoryVerifyBytes
+		maxBufferedInventoryVerifyBytes = int64(len(data)) - 1
+		t.Cleanup(func() { maxBufferedInventoryVerifyBytes = origCap })
+
+		mem := NewMemoryBackend()
+		if err := mem.Put(ctx, "seg", data, "application/octet-stream"); err != nil {
+			t.Fatalf("Put: %v", err)
+		}
+		b := &plainUnboundedBackend{inner: mem}
+		if _, err := verifyExistingObjectSHA256Mode(withInventoryBoundedVerify(ctx, true), b, "seg", int64(len(data)), sha, ObjectMeta{Size: int64(len(data))}, true, false); !errors.Is(err, errors.ErrUnsupported) {
+			t.Fatalf("err=%v, want ErrUnsupported", err)
+		}
+		if b.getCalls != 0 || b.routedFullCalls != 0 {
+			t.Fatalf("expected 0 buffered reads, got getCalls=%d routedFullCalls=%d", b.getCalls, b.routedFullCalls)
+		}
+		if _, err := verifyExistingObjectSHA256Mode(ctx, b, "seg", int64(len(data)), sha, ObjectMeta{Size: int64(len(data))}, true, false); err != nil {
+			t.Fatalf("non-inventory verify should succeed: %v", err)
+		}
+		if b.routedFullCalls != 1 {
+			t.Fatalf("expected 1 non-inventory routed full read, got %d", b.routedFullCalls)
+		}
+	})
+
+	// 2. PRRT_kwDOWSOVKs7KBz4M: weak/empty/ErrMissingETag from routed range
+	// falls through to GetWithETagRouted with a strong ETag; genuine mismatch
+	// fails closed without calling GetWithETagRouted; weak full read does NOT
+	// loop back to range.
+	t.Run("routed_range_missing_validator_falls_through_to_routed_full_read", func(t *testing.T) {
+		for _, tc := range []struct {
+			name        string
+			rangeErr    error
+			rangeETag   string
+			fullETag    string
+			wantErr     error
+			wantFull    int
+			wantRange   int
+			wantSuccess bool
+		}{
+			{name: "weak_range_recovers_full", rangeETag: `W/"weak"`, fullETag: `"strong-full"`, wantFull: 1, wantRange: 1, wantSuccess: true},
+			{name: "missing_etag_err_recovers_full", rangeErr: rangehttp.ErrMissingETag, fullETag: `"strong-full"`, wantFull: 1, wantRange: 1, wantSuccess: true},
+			{name: "weak_full_does_not_retry_range", rangeETag: `W/"weak"`, fullETag: `W/"weak-full"`, wantErr: ErrPreconditionFailed, wantFull: 1, wantRange: 1},
+			{name: "stale_mismatch_does_not_call_full", rangeErr: ErrRemoteSnapshotStale, wantErr: ErrPreconditionFailed, wantFull: 0, wantRange: 1},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				mem := NewMemoryBackend()
+				if err := mem.Put(ctx, "seg", data, "application/octet-stream"); err != nil {
+					t.Fatalf("Put: %v", err)
+				}
+				b := &review6545460978Backend{
+					inner:           mem,
+					routedRangeErr:  tc.rangeErr,
+					routedRangeETag: tc.rangeETag,
+					routedFullETag:  tc.fullETag,
+				}
+				got, err := verifyExistingObjectSHA256Mode(ctx, b, "seg", int64(len(data)), sha, ObjectMeta{Size: int64(len(data))}, true, true)
+				if tc.wantSuccess {
+					if err != nil || got != tc.fullETag {
+						t.Fatalf("got=(%q, %v), want (%q, nil)", got, err, tc.fullETag)
+					}
+				} else if !errors.Is(err, tc.wantErr) {
+					t.Fatalf("err=%v, want %v", err, tc.wantErr)
+				}
+				if b.routedFullCalls != tc.wantFull || b.routedRangeCalls != tc.wantRange {
+					t.Fatalf("fullCalls=%d rangeCalls=%d, want (%d, %d)", b.routedFullCalls, b.routedRangeCalls, tc.wantFull, tc.wantRange)
+				}
+			})
+		}
+	})
+
+	// 3. PRRT_kwDOWSOVKs7KBz4P: self-verifying GetRangeVerified returning
+	// ErrUnsupported after successful Stat falls through to GetRangeVerifiedRouted.
+	t.Run("sv_range_unsupported_after_stat_falls_through_to_routed_range", func(t *testing.T) {
+		mem := NewMemoryBackend()
+		wantETag, err := mem.PutIfAbsent(ctx, "seg", data, "application/octet-stream")
+		if err != nil {
+			t.Fatalf("PutIfAbsent: %v", err)
+		}
+		b := &svUnsupRoutedRangeBackend{
+			review6545460978Backend: &review6545460978Backend{
+				inner:      mem,
+				svRangeErr: errors.ErrUnsupported,
+			},
+		}
+		got, err := verifyExistingObjectSHA256Mode(ctx, b, "seg", int64(len(data)), sha, ObjectMeta{}, false, true)
+		if err != nil || got != wantETag {
+			t.Fatalf("got=(%q, %v), want (%q, nil)", got, err, wantETag)
+		}
+		if b.svRangeCalls != 1 || b.routedRangeCalls != 1 || b.routedFullCalls != 0 {
+			t.Fatalf("sv=%d routedRange=%d routedFull=%d, want (1, 1, 0)", b.svRangeCalls, b.routedRangeCalls, b.routedFullCalls)
+		}
+	})
+}

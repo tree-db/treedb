@@ -251,6 +251,52 @@ type RoutedStreamGetWithETagBackend interface {
 	OpenGetWithETagRouted(ctx context.Context, key string) (body io.ReadCloser, etag string, err error)
 }
 
+// maxBufferedInventoryVerifyBytes caps buffered full-read fallback during
+// inventory-backed verification when no bounded streaming or range verifier is
+// usable.
+var maxBufferedInventoryVerifyBytes int64 = 64 << 20
+
+type (
+	inventoryBoundedVerifyKey struct{}
+	skipRangeRetryKey         struct{}
+)
+
+func withInventoryBoundedVerify(ctx context.Context, bounded bool) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, inventoryBoundedVerifyKey{}, bounded)
+}
+
+func isInventoryBoundedVerify(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	v, _ := ctx.Value(inventoryBoundedVerifyKey{}).(bool)
+	return v
+}
+
+func withSkipRangeRetry(ctx context.Context) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, skipRangeRetryKey{}, true)
+}
+
+func shouldSkipRangeRetry(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	v, _ := ctx.Value(skipRangeRetryKey{}).(bool)
+	return v
+}
+
+// errRangeValidatorUnavailable marks a strict strong-ETag range verification
+// failure caused solely by an unavailable validator (ErrMissingETag, empty, or
+// weak response ETag), as distinct from a genuine validator, size, or digest
+// mismatch.
+var errRangeValidatorUnavailable = errors.New("objstore: range response missing strong ETag")
+
 // RoutedVerifiedRangeBackend is optionally implemented by wrapper backends
 // whose verified range read is explicitly known to apply the same key routing
 // and coherence rules as Stat and Get. It uses a distinct method name so
@@ -275,7 +321,10 @@ func verifyExistingObjectWithStrictStrongRangeSHA256(ctx context.Context, fullKe
 		}
 		resp, vrErr := rangeFn(ctx, off, chunkLen, expectedSize, verifiedETag)
 		if vrErr != nil {
-			if errors.Is(vrErr, rangehttp.ErrMissingETag) || errors.Is(vrErr, ErrRemoteSnapshotStale) {
+			if errors.Is(vrErr, rangehttp.ErrMissingETag) {
+				return "", fmt.Errorf("objstore: immutable object %q range verification failed: %v: %w: %w", fullKey, vrErr, errRangeValidatorUnavailable, ErrPreconditionFailed)
+			}
+			if errors.Is(vrErr, ErrRemoteSnapshotStale) {
 				return "", fmt.Errorf("objstore: immutable object %q range verification failed: %v: %w", fullKey, vrErr, ErrPreconditionFailed)
 			}
 			return "", vrErr
@@ -285,7 +334,7 @@ func verifyExistingObjectWithStrictStrongRangeSHA256(ctx context.Context, fullKe
 		}
 		respETag := normalizeETag(resp.ETag)
 		if !isStrongETag(respETag) {
-			return "", fmt.Errorf("objstore: immutable object %q range response missing strong ETag (got %q): %w", fullKey, respETag, ErrPreconditionFailed)
+			return "", fmt.Errorf("objstore: immutable object %q range response missing strong ETag (got %q): %w: %w", fullKey, respETag, errRangeValidatorUnavailable, ErrPreconditionFailed)
 		}
 		if verifiedETag == "" {
 			verifiedETag = respETag
@@ -313,7 +362,7 @@ func verifyExistingObjectWithStrictStrongRangeSHA256(ctx context.Context, fullKe
 // mount time (or belongs in an explicit opt-in option if ever needed).
 func retryVerifiedRangeIfMissingStrongETag(ctx context.Context, b Backend, fullKey string, expectedSize int64, expectedSHA, etag string, requireETag bool) (string, error) {
 	etag = normalizeETag(etag)
-	if !requireETag || expectedSize <= 0 || isStrongETag(etag) {
+	if !requireETag || expectedSize <= 0 || isStrongETag(etag) || shouldSkipRangeRetry(ctx) {
 		return etag, nil
 	}
 	if hb, ok := b.(*HTTPBackend); ok {
@@ -409,6 +458,9 @@ func verifyExistingStreamOrFullRead(ctx context.Context, b Backend, fullKey stri
 
 func verifyExistingFullRead(ctx context.Context, b Backend, fullKey string, expectedSize int64, expectedSHA string, requireETag bool) (string, error) {
 	ctx = withPrimaryOnlyReads(ctx)
+	if isInventoryBoundedVerify(ctx) && maxBufferedInventoryVerifyBytes >= 0 && expectedSize > maxBufferedInventoryVerifyBytes {
+		return "", fmt.Errorf("objstore: inventory verification for %q (%d bytes) exceeds buffered fallback limit (%d bytes); backend must implement a bounded streaming or verified range verifier: %w", fullKey, expectedSize, maxBufferedInventoryVerifyBytes, errors.ErrUnsupported)
+	}
 	_, isBuiltin := isKnownGetWithETagBackend(b)
 	if rgwe, ok := b.(RoutedGetWithETagBackend); ok {
 		existing, readETag, gweErr := rgwe.GetWithETagRouted(ctx, fullKey)
@@ -791,6 +843,17 @@ func tryRoutedVerifiedRangeFallback(ctx context.Context, b Backend, fullKey stri
 	if errors.Is(err, errors.ErrUnsupported) {
 		return "", false, nil
 	}
+	if requireETag && errors.Is(err, errRangeValidatorUnavailable) {
+		if _, hasRGWE := b.(RoutedGetWithETagBackend); hasRGWE {
+			fullETag, fullErr := verifyExistingFullRead(withSkipRangeRetry(ctx), b, fullKey, expectedSize, expectedSHA, requireETag)
+			if fullErr == nil && isStrongETag(normalizeETag(fullETag)) {
+				return fullETag, true, nil
+			}
+			if fullErr != nil && !errors.Is(fullErr, errors.ErrUnsupported) {
+				return "", true, fullErr
+			}
+		}
+	}
 	return etag, true, err
 }
 
@@ -877,7 +940,9 @@ func verifyExistingObjectSHA256Mode(ctx context.Context, b Backend, fullKey stri
 
 	vr, hasVR := isVerifiedRangeBackendForVerify(b)
 	if expectedSize > 0 && hasVR {
-		return verifyExistingObjectWithRangeSHA256(ctx, b, vr, fullKey, expectedSize, expectedSHA, meta, requireETag)
+		if rETag, rErr := verifyExistingObjectWithRangeSHA256(ctx, b, vr, fullKey, expectedSize, expectedSHA, meta, requireETag); !errors.Is(rErr, errors.ErrUnsupported) {
+			return rETag, rErr
+		}
 	}
 	if rETag, handled, rErr := tryRoutedVerifiedRangeFallback(ctx, b, fullKey, expectedSize, expectedSHA, meta, requireETag); handled {
 		return rETag, rErr
@@ -1886,6 +1951,9 @@ func StageIncrementalSnapshot(ctx context.Context, d *treedb.DB, localDir string
 		if err := workCtx.Err(); err != nil {
 			return RemoteObjectRef{}, err
 		}
+		if expected != nil {
+			workCtx = withInventoryBoundedVerify(workCtx, true)
+		}
 		// Stat AFTER meta.tar.zst capture so any append-only growth
 		// referenced by the captured metadata is guaranteed to be reflected
 		// in info.Size() and info.ModTime().
@@ -2386,7 +2454,11 @@ func StageIncrementalSnapshot(ctx context.Context, d *treedb.DB, localDir string
 						return nil, fmt.Errorf("objstore: hybrid remote %s %q size mismatch: got %d want %d", kind, fullPrevKey, meta.Size, prevRef.Bytes)
 					}
 					if conflictRequireETag && !isStrongETag(meta.ETag) {
-						verifiedETag, verifyErr := verifyExistingRemoteObjectSHA256(ctx, authBackend, fullPrevKey, prevRef.Bytes, prevRef.SHA256, meta, true, true)
+						verifyCtx := ctx
+						if expected != nil {
+							verifyCtx = withInventoryBoundedVerify(ctx, true)
+						}
+						verifiedETag, verifyErr := verifyExistingRemoteObjectSHA256(verifyCtx, authBackend, fullPrevKey, prevRef.Bytes, prevRef.SHA256, meta, true, true)
 						if verifyErr != nil {
 							return nil, fmt.Errorf("objstore: verify hybrid remote %s %q: %w", kind, fullPrevKey, verifyErr)
 						}

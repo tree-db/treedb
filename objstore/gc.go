@@ -505,7 +505,7 @@ func GarbageCollectRemote(ctx context.Context, backend Backend, prefix string, o
 		return GCStats{}, errors.New("objstore: GarbageCollectRemote requires a backend implementing both ListBackend and DeleteBackend")
 	}
 	cb, okCond := authBackend.(ConditionalBackend)
-	_, okGetWithETag := authBackend.(GetWithETagBackend)
+	gwe, okGetWithETag := authBackend.(GetWithETagBackend)
 	if !opts.DryRun && !opts.AllowUnfenced {
 		if !okCond {
 			return GCStats{}, errors.New("objstore: GarbageCollectRemote requires ConditionalBackend for CAS manifest fencing (or set GCOptions.AllowUnfenced=true when publishers are serialized externally)")
@@ -626,7 +626,7 @@ func GarbageCollectRemote(ctx context.Context, backend Backend, prefix string, o
 
 		fencedETag, fenceErr := cb.PutIfMatch(ctx, liveManifestKey, fencedJSON, "application/json", liveETag)
 		if errors.Is(fenceErr, ErrConditionalPutMissingETag) {
-			fencedETag, fenceErr = recoverCommittedPointerETag(ctx, authBackend, liveManifestKey, fencedJSON)
+			fencedETag, fenceErr = recoverCommittedPointerETagWithGetter(ctx, authBackend, gwe, liveManifestKey, fencedJSON)
 		}
 		if fenceErr != nil {
 			return GCStats{}, fmt.Errorf("objstore: gc acquire lease on %q: %w", liveManifestKey, fenceErr)

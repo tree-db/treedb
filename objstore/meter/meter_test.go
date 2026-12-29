@@ -3789,3 +3789,95 @@ func TestStageIncrementalSnapshot_MeteredHTTPStaleHeadUsesStreamGET(t *testing.T
 		t.Fatalf("expected only pre-upload HEAD (1) and conflict recovery via streaming GET, got headCalls=%d", headCalls.Load())
 	}
 }
+
+func TestPublishManifestConditional_MeteredFailoverHTTPMissingETagRecovers(t *testing.T) {
+	// PRRT_kwDOWSOVKs7J4q7m: meter.WrapBackend(&FailoverBackend{Primary: hb})
+	// passes resolved authBackend into recoverCommittedPointerETag so a primary
+	// HTTP conditional PUT committing without an ETag recovers cleanly.
+	ctx := context.Background()
+	var mu sync.Mutex
+	objs := map[string][]byte{}
+	etags := map[string]string{}
+	seq := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		key := strings.TrimPrefix(r.URL.Path, "/")
+		switch r.Method {
+		case http.MethodPut:
+			body, err := io.ReadAll(r.Body)
+			if err != nil {
+				w.WriteHeader(http.StatusInternalServerError)
+				return
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			if r.Header.Get("If-None-Match") == "*" {
+				if _, exists := objs[key]; exists {
+					w.WriteHeader(http.StatusPreconditionFailed)
+					return
+				}
+			}
+			if want := r.Header.Get("If-Match"); want != "" {
+				if cur, exists := etags[key]; !exists || cur != want {
+					w.WriteHeader(http.StatusPreconditionFailed)
+					return
+				}
+			}
+			seq++
+			objs[key] = body
+			etags[key] = fmt.Sprintf(`"strong-http-%d"`, seq)
+			// Deliberately omit ETag on successful conditional PUT.
+			w.WriteHeader(http.StatusCreated)
+		case http.MethodGet:
+			mu.Lock()
+			data, exists := objs[key]
+			etag := etags[key]
+			mu.Unlock()
+			if !exists {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			w.Header().Set("Content-Length", strconv.Itoa(len(data)))
+			w.Header().Set("ETag", etag)
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(data)
+		default:
+			w.WriteHeader(http.StatusMethodNotAllowed)
+		}
+	}))
+	defer srv.Close()
+
+	hb := objstore.NewHTTPBackend(srv.URL, srv.Client(), nil)
+	fb, err := objstore.NewFailoverBackend(hb, objstore.NewMemoryBackend(), objstore.FailoverOptions{})
+	if err != nil {
+		t.Fatalf("NewFailoverBackend: %v", err)
+	}
+	wrapped, _ := WrapBackend(fb, Meta{Provider: "custom"})
+	cond, ok := wrapped.(objstore.ConditionalBackend)
+	if !ok {
+		t.Fatalf("wrapped metered failover does not implement ConditionalBackend")
+	}
+	sum1 := sha256.Sum256([]byte("mf-meta-1"))
+	m1 := &objstore.SnapshotManifest{
+		SchemaVersion: objstore.SnapshotManifestSchemaVersion,
+		SnapshotID:    "snap-mf-http-1",
+		MetaFile:      "snapshots/snap-mf-http-1/meta.tar.zst",
+		MetaSHA256:    hex.EncodeToString(sum1[:]),
+		MetaBytes:     int64(len("mf-meta-1")),
+	}
+	etag1, err := objstore.PublishManifestConditional(ctx, cond, "pfx", m1, "")
+	if err != nil || etag1 == "" || strings.HasPrefix(etag1, "W/") {
+		t.Fatalf("initial PublishManifestConditional got=(%q, %v), want strong ETag", etag1, err)
+	}
+	sum2 := sha256.Sum256([]byte("mf-meta-2"))
+	m2 := &objstore.SnapshotManifest{
+		SchemaVersion: objstore.SnapshotManifestSchemaVersion,
+		SnapshotID:    "snap-mf-http-2",
+		MetaFile:      "snapshots/snap-mf-http-2/meta.tar.zst",
+		MetaSHA256:    hex.EncodeToString(sum2[:]),
+		MetaBytes:     int64(len("mf-meta-2")),
+	}
+	etag2, err := objstore.PublishManifestConditional(ctx, cond, "pfx", m2, etag1)
+	if err != nil || etag2 == "" || strings.HasPrefix(etag2, "W/") {
+		t.Fatalf("fenced PublishManifestConditional got=(%q, %v), want strong ETag", etag2, err)
+	}
+}

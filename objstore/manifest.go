@@ -2583,6 +2583,7 @@ func PublishManifestConditional(ctx context.Context, backend ConditionalBackend,
 		}
 		authAny = unwrapped
 	}
+	authBackend, _ := authAny.(Backend)
 	if _, ok := authAny.(ConditionalBackend); !ok {
 		return "", fmt.Errorf("objstore: authoritative primary backend does not support ConditionalBackend: %w", errors.ErrUnsupported)
 	}
@@ -2628,8 +2629,7 @@ func PublishManifestConditional(ctx context.Context, backend ConditionalBackend,
 		}
 		newETag, err = backend.PutIfAbsent(ctx, pointerKey, versionedJSON, "application/json")
 		if errors.Is(err, ErrConditionalPutMissingETag) {
-			b, _ := backend.(Backend)
-			newETag, err = recoverCommittedPointerETag(ctx, b, pointerKey, versionedJSON)
+			newETag, err = recoverCommittedPointerETag(ctx, authBackend, pointerKey, versionedJSON)
 		}
 		if err != nil {
 			return "", fmt.Errorf("objstore: publish pointer manifest %q: %w", pointerKey, err)
@@ -2697,8 +2697,7 @@ func PublishManifestConditional(ctx context.Context, backend ConditionalBackend,
 		// PutIfAbsent(versionedKey), so any intervening GC fails this CAS cleanly.
 		newETag, err = backend.PutIfMatch(ctx, pointerKey, pointerJSON, "application/json", expected)
 		if errors.Is(err, ErrConditionalPutMissingETag) {
-			b, _ := backend.(Backend)
-			newETag, err = recoverCommittedPointerETag(ctx, b, pointerKey, pointerJSON)
+			newETag, err = recoverCommittedPointerETag(ctx, authBackend, pointerKey, pointerJSON)
 		}
 		if err != nil {
 			return "", fmt.Errorf("objstore: publish pointer manifest %q: %w", pointerKey, err)
@@ -2748,8 +2747,7 @@ func PublishManifestConditional(ctx context.Context, backend ConditionalBackend,
 
 	pubFenceETag, err := backend.PutIfMatch(ctx, pointerKey, fencedCurJSON, "application/json", expected)
 	if errors.Is(err, ErrConditionalPutMissingETag) {
-		b, _ := backend.(Backend)
-		pubFenceETag, err = recoverCommittedPointerETag(ctx, b, pointerKey, fencedCurJSON)
+		pubFenceETag, err = recoverCommittedPointerETag(ctx, authBackend, pointerKey, fencedCurJSON)
 	}
 	if err != nil {
 		return "", fmt.Errorf("objstore: acquire publish lease on %q: %w", pointerKey, err)
@@ -2795,8 +2793,7 @@ func PublishManifestConditional(ctx context.Context, backend ConditionalBackend,
 	newETag, err = backend.PutIfMatch(ctx, pointerKey, pointerJSON, "application/json", pubFenceETag)
 	if errors.Is(err, ErrConditionalPutMissingETag) {
 		committed = true
-		b, _ := backend.(Backend)
-		newETag, err = recoverCommittedPointerETag(ctx, b, pointerKey, pointerJSON)
+		newETag, err = recoverCommittedPointerETag(ctx, authBackend, pointerKey, pointerJSON)
 		if err != nil {
 			return "", fmt.Errorf("objstore: publish pointer manifest %q: %w", pointerKey, err)
 		}
@@ -2814,6 +2811,10 @@ func PublishManifestConditional(ctx context.Context, backend ConditionalBackend,
 // authoritative primary backend (never a failover mirror), verifies exact byte
 // equality against expectedBytes, and requires a strong ETag.
 func recoverCommittedPointerETag(ctx context.Context, b Backend, key string, expectedBytes []byte) (string, error) {
+	return recoverCommittedPointerETagWithGetter(ctx, b, nil, key, expectedBytes)
+}
+
+func recoverCommittedPointerETagWithGetter(ctx context.Context, b Backend, fallbackGetter GetWithETagBackend, key string, expectedBytes []byte) (string, error) {
 	if ctx != nil {
 		if err := ctx.Err(); err != nil {
 			return "", err
@@ -2874,6 +2875,10 @@ func recoverCommittedPointerETag(ctx context.Context, b Backend, key string, exp
 			got, etag, readErr = gwe.GetWithETag(ctx, key)
 			resolved = true
 		}
+	}
+	if !resolved && fallbackGetter != nil {
+		got, etag, readErr = fallbackGetter.GetWithETag(ctx, key)
+		resolved = true
 	}
 	if !resolved {
 		return "", fmt.Errorf("objstore: recover ETag for %q requires an authoritative ETag-bearing read: %w", key, ErrConditionalPutMissingETag)

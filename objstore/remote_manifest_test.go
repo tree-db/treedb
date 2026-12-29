@@ -2983,3 +2983,64 @@ func TestFSBackend_SameSizeIdentityChangeRejected(t *testing.T) {
 		}
 	})
 }
+
+type gcGetWithETagOnlyMissingETagBackend struct {
+	inner           *MemoryBackend
+	putIfMatchCount int
+}
+
+func (b *gcGetWithETagOnlyMissingETagBackend) Put(ctx context.Context, key string, data []byte, ct string) error {
+	return b.inner.Put(ctx, key, data, ct)
+}
+func (b *gcGetWithETagOnlyMissingETagBackend) Get(ctx context.Context, key string) ([]byte, error) {
+	return b.inner.Get(ctx, key)
+}
+func (b *gcGetWithETagOnlyMissingETagBackend) GetRange(ctx context.Context, key string, off, n int64) ([]byte, error) {
+	return b.inner.GetRange(ctx, key, off, n)
+}
+func (b *gcGetWithETagOnlyMissingETagBackend) Stat(ctx context.Context, key string) (ObjectMeta, error) {
+	return b.inner.Stat(ctx, key)
+}
+func (b *gcGetWithETagOnlyMissingETagBackend) List(ctx context.Context, prefix, cursor string, limit int) (ListPage, error) {
+	return b.inner.List(ctx, prefix, cursor, limit)
+}
+func (b *gcGetWithETagOnlyMissingETagBackend) Delete(ctx context.Context, key string) error {
+	return b.inner.Delete(ctx, key)
+}
+func (b *gcGetWithETagOnlyMissingETagBackend) GetWithETag(ctx context.Context, key string) ([]byte, string, error) {
+	return b.inner.GetWithETag(ctx, key)
+}
+func (b *gcGetWithETagOnlyMissingETagBackend) PutIfAbsent(ctx context.Context, key string, data []byte, ct string) (string, error) {
+	return b.inner.PutIfAbsent(ctx, key, data, ct)
+}
+func (b *gcGetWithETagOnlyMissingETagBackend) PutIfMatch(ctx context.Context, key string, data []byte, ct, expectedETag string) (string, error) {
+	if _, err := b.inner.PutIfMatch(ctx, key, data, ct, expectedETag); err != nil {
+		return "", err
+	}
+	b.putIfMatchCount++
+	return "", ErrConditionalPutMissingETag
+}
+
+func TestGarbageCollectRemote_CustomGetWithETagNoRoutedMissingETagRecovers(t *testing.T) {
+	// Cross-file gc.go:627-632: custom backend implementing GetWithETagBackend
+	// (no routed read interface) recovers lease acquire ETag when PutIfMatch
+	// returns ErrConditionalPutMissingETag.
+	ctx := context.Background()
+	b := &gcGetWithETagOnlyMissingETagBackend{inner: NewMemoryBackend()}
+	m := &SnapshotManifest{
+		SchemaVersion: SnapshotManifestSchemaVersion,
+		SnapshotID:    "snap-gc-gwe-only-1",
+		MetaFile:      "snapshots/snap-gc-gwe-only-1/meta.tar.zst",
+		MetaSHA256:    sha256HexBytes([]byte("meta-gc-gwe-only-1")),
+		MetaBytes:     int64(len("meta-gc-gwe-only-1")),
+	}
+	if _, err := PublishManifestConditional(ctx, b, "pfx", m, ""); err != nil {
+		t.Fatalf("PublishManifestConditional: %v", err)
+	}
+	if _, err := GarbageCollectRemote(ctx, b, "pfx", GCOptions{KeepRecentSnapshots: 1}); err != nil {
+		t.Fatalf("GarbageCollectRemote: %v", err)
+	}
+	if b.putIfMatchCount != 2 {
+		t.Fatalf("putIfMatchCount=%d, want 2 (acquire + release)", b.putIfMatchCount)
+	}
+}

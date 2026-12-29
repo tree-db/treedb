@@ -3737,5 +3737,15 @@ func TestDocLiteralPath_Autoreview6551485427(t *testing.T) {
 		if nativeSum != 33 || extSum != 33 || litSum != 300 {
 			t.Fatalf("BSON UNNEST sums = (native=%d, ext=%d, lit=%d), want (33, 33, 300)", nativeSum, extSum, litSum)
 		}
+
+		// 14c. Codex P2 (PRRT_kwDOWSOVKs7KO-Og): derived table with ordinary `_doc` column
+		//      must still resolve nested `JSON_EXTRACT(d, '$.x.y')` from projected column `x`.
+		var gotDerivedNested int64
+		if err := db.QueryRow(`SELECT JSON_EXTRACT(d, '$.x.y') FROM (SELECT CAST('{"y":7}' AS JSONB) AS x, 'not_json' AS _doc) AS d`).Scan(&gotDerivedNested); err != nil {
+			t.Fatalf("JSON_EXTRACT on derived table with non-synthetic _doc column: %v", err)
+		}
+		if gotDerivedNested != 7 {
+			t.Fatalf("derived nested JSON_EXTRACT = %d, want 7", gotDerivedNested)
+		}
 	})
 }

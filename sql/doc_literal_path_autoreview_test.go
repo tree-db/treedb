@@ -2276,4 +2276,28 @@ func TestDocLiteralPath_JoinDirectProjOnKeyQualifierPrecedenceAndBareForeign(t *
 	if selfLeftTag != "lhs_1" || selfRightTag != "lhs_2" {
 		t.Fatalf("self-join got (left=%q, right=%q), want (lhs_1, lhs_2)", selfLeftTag, selfRightTag)
 	}
+
+	// 6. Extended mem-table executor: schema-qualified `public.items.id` must
+	//    resolve to the table's `id` column even when a literal `"public.items"`
+	//    object column also exists on the table.
+	if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+		Name: "pub_qual_items",
+		Options: collections.CollectionOptions{
+			Engine:         collections.EngineDocument,
+			DocumentFormat: collections.DocumentFormatJSON,
+		},
+	}); err != nil {
+		t.Fatalf("CreateCollection pub_qual_items: %v", err)
+	}
+	pqCol, _ := mgr.OpenCollection("pub_qual_items")
+	if _, err := pqCol.Insert([]byte("pq1"), []byte(`{"id":1,"public.pub_qual_items":{"id":9}}`)); err != nil {
+		t.Fatalf("Insert pq1: %v", err)
+	}
+	var pqID, pqRN int64
+	if err := db.QueryRow(`SELECT public.pub_qual_items.id, ROW_NUMBER() OVER () FROM public.pub_qual_items`).Scan(&pqID, &pqRN); err != nil {
+		t.Fatalf("SELECT public.pub_qual_items.id with literal column: %v", err)
+	}
+	if pqID != 1 || pqRN != 1 {
+		t.Fatalf("SELECT public.pub_qual_items.id got (id=%d, rn=%d), want (1, 1)", pqID, pqRN)
+	}
 }

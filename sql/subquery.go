@@ -770,6 +770,16 @@ func (t *memTable) resolveIdent(id *IdentExpr) (int, string, bool) {
 				}
 			}
 		} else if len(id.Parts) > 2 {
+			// Preserve exact-match and schema-qualified (`public.<table.col>`)
+			// precedence before taking the dotted-column nested-field shortcut.
+			if slot, exists := t.colIndex[id.Path()]; exists {
+				return slot, "", true
+			}
+			if strings.EqualFold(id.Parts[0], "public") && !t.rootAliases[id.Parts[0]] && !t.rootAliases["public"] {
+				if slot, subPath, ok := t.resolveIdent(&IdentExpr{Parts: id.Parts[1:]}); ok {
+					return slot, subPath, true
+				}
+			}
 			if slot, exists := t.colIndex[id.Parts[0]+"."+id.Parts[1]]; exists {
 				return slot, strings.Join(id.Parts[2:], "."), true
 			}

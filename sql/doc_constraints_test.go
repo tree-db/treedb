@@ -2599,6 +2599,40 @@ func TestDocConstraintsReviewRound2(t *testing.T) {
 					t.Fatalf("json_sel_dst(%d).payload = %q, want NULL", nullID, got)
 				}
 			}
+
+			// #50 (Codex P2 PRRT_kwDOWSOVKs7J3Vtj + PRRT_kwDOWSOVKs7J3Vtm):
+			// (a) Mixed-JSON COALESCE(payload, CAST('{}' AS JSONB)) in INSERT ... SELECT from view and base table.
+			if _, err := db.ExecContext(ctx, `INSERT INTO json_sel_dst (id, payload) SELECT id + 120, COALESCE(payload, CAST('{}' AS JSONB)) FROM json_sel_src_v WHERE id IN (1, 2, 3)`); err != nil {
+				t.Fatalf("INSERT ... SELECT mixed COALESCE from view: %v", err)
+			}
+			if _, err := db.ExecContext(ctx, `INSERT INTO json_sel_dst (id, payload) SELECT id + 130, COALESCE(payload, CAST('{}' AS JSONB)) FROM json_sel_src WHERE id IN (1, 2, 3)`); err != nil {
+				t.Fatalf("INSERT ... SELECT mixed COALESCE from table: %v", err)
+			}
+			// (b) UPDATE ... FROM with scalar subquery inside mixed-JSON COALESCE.
+			if _, err := db.ExecContext(ctx, `INSERT INTO json_sel_dst (id, payload) VALUES (141, '"old"'), (142, '"old"'), (143, '"old"')`); err != nil {
+				t.Fatalf("seed json_sel_dst 141-143: %v", err)
+			}
+			if _, err := db.ExecContext(ctx, `UPDATE json_sel_dst AS dst SET payload = COALESCE(src.payload, (SELECT CAST('{}' AS JSONB))) FROM json_sel_src AS src WHERE dst.id = src.id + 140 AND src.id IN (1, 2, 3)`); err != nil {
+				t.Fatalf("UPDATE FROM mixed COALESCE scalar subquery: %v", err)
+			}
+			for _, check := range []struct {
+				id   int64
+				want string
+			}{
+				{121, `"hello"`},
+				{122, `"123"`},
+				{123, `{}`},
+				{131, `"hello"`},
+				{132, `"123"`},
+				{133, `{}`},
+				{141, `"hello"`},
+				{142, `"123"`},
+				{143, `{}`},
+			} {
+				if got, ok := readDstPayload(check.id); !ok || got != check.want {
+					t.Fatalf("json_sel_dst(%d).payload = (%q, ok=%v), want %s", check.id, got, ok, check.want)
+				}
+			}
 		})
 	}
 }

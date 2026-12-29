@@ -611,6 +611,50 @@ func (t *memTable) isDecodedJSONIdent(id *IdentExpr) bool {
 	return ok && t.isDecodedJSON(slot)
 }
 
+func selectHasMixedJSON(sel *SelectStmt, meta collections.CollectionMeta) bool {
+	if sel == nil || len(sel.Select) == 0 {
+		return false
+	}
+	schema := meta.Options.RowSchema
+	dc := meta.Options.DocumentConstraints
+	if schema == nil && dc == nil {
+		return false
+	}
+	fromName := sel.From.Name
+	fromAlias := sel.From.Alias
+	bareFrom := bareTableQualifier(fromName)
+	identIsJSON := func(id *IdentExpr) bool {
+		if id == nil || len(id.Parts) == 0 {
+			return false
+		}
+		colIdx := 0
+		if len(id.Parts) >= 2 && (strings.EqualFold(id.Parts[0], fromName) ||
+			strings.EqualFold(id.Parts[0], bareFrom) ||
+			(fromAlias != "" && strings.EqualFold(id.Parts[0], fromAlias))) {
+			colIdx = 1
+		}
+		if schema != nil {
+			if col, ok := rowSchemaColumnByName(schema, id.Parts[colIdx]); ok {
+				return col.Type == collections.RowColJSON && col.ArrayElementType == ""
+			}
+		}
+		if dc != nil {
+			quoted := len(id.quotedParts) > colIdx && id.quotedParts[colIdx]
+			field := resolveDocAssignmentColumn(dc, id.Parts[colIdx], quoted)
+			if col, _, ok := docConstraintsColumnByName(dc, field); ok {
+				return col.Type == collections.RowColJSON && col.ToRowColumnDef().ArrayElementType == ""
+			}
+		}
+		return false
+	}
+	for _, item := range sel.Select {
+		if !item.Star && exprHasMixedJSON(item.Expr, identIsJSON) {
+			return true
+		}
+	}
+	return false
+}
+
 func (t *memTable) isPopulateCol(slot int) bool {
 	return slot >= 0 && slot < len(t.populateCols) && t.populateCols[slot]
 }
@@ -1448,7 +1492,7 @@ func (ec *extendedExecCtx) evalSelectWithMode(stmt *SelectStmt, outer *outerScop
 				if err == nil {
 					meta := col.Meta()
 					fromHasRowSchema := len(collectionDeclaredColumnNames(meta)) > 0
-					if !hasStar || (!fromHasRowSchema && !joinHasRowSchema) {
+					if (!hasStar || (!fromHasRowSchema && !joinHasRowSchema)) && !selectHasMixedJSON(stmt, meta) {
 						return ec.evalNativeSelect(col, stmt, meta.Options.RowSchema)
 					}
 				} else if !errors.Is(err, collections.ErrCollectionNotFound) {
@@ -2084,18 +2128,44 @@ func (ec *extendedExecCtx) evalSelectWithMode(stmt *SelectStmt, outer *outerScop
 		} else if (ce.slotOnly && src.isJSONB(ce.slotIdx)) || classifySQLJSONBExpr(item.Expr, src.lookupColumnType) == sqlJSONBYes {
 			markAsPGArrayCol(&outAsJSONBCols, outIdx)
 		}
-		isDecJSON := (ce.slotOnly && src.isDecodedJSON(ce.slotIdx)) || exprIsJSON(item.Expr, src.isDecodedJSONIdent)
-		if isDecJSON {
-			if jp, ok := item.Expr.(*JSONPathExpr); ok && !jp.AsText && len(jp.Path) == 1 {
-				if id, ok := jp.Target.(*IdentExpr); ok && len(id.Parts) == 1 && src.rootAliases[id.Parts[0]] {
-					if slot, exists := src.colIndex[id.Parts[0]+"."+jp.Path[0]]; exists && !src.isDecodedJSON(slot) {
-						isDecJSON = false
+		if exprHasMixedJSON(item.Expr, src.isDecodedJSONIdent) {
+			projItemExpr := item.Expr
+			projExprs[outIdx] = &compiledMemExpr{
+				custom: func(row []query.Value) (query.Value, error) {
+					evalSub := func(sub Expr) (query.Value, error) {
+						subCE, sErr := compileMemExpr(sub, src, ec.params)
+						if sErr != nil {
+							return query.Value{}, sErr
+						}
+						return subCE.eval(row)
+					}
+					v, isDec, eErr := evalExprWithJSONProvenance(projItemExpr, src.isDecodedJSONIdent, evalSub)
+					if eErr != nil {
+						return query.Value{}, eErr
+					}
+					if v.Kind == query.KindString && isDec {
+						if quoted, mErr := json.Marshal(v.AsString()); mErr == nil {
+							return query.StringValue(string(quoted)), nil
+						}
+					}
+					return v, nil
+				},
+			}
+			markAsPGArrayCol(&outAsJSONBCols, outIdx)
+		} else {
+			isDecJSON := (ce.slotOnly && src.isDecodedJSON(ce.slotIdx)) || exprIsJSON(item.Expr, src.isDecodedJSONIdent)
+			if isDecJSON {
+				if jp, ok := item.Expr.(*JSONPathExpr); ok && !jp.AsText && len(jp.Path) == 1 {
+					if id, ok := jp.Target.(*IdentExpr); ok && len(id.Parts) == 1 && src.rootAliases[id.Parts[0]] {
+						if slot, exists := src.colIndex[id.Parts[0]+"."+jp.Path[0]]; exists && !src.isDecodedJSON(slot) {
+							isDecJSON = false
+						}
 					}
 				}
 			}
-		}
-		if isDecJSON {
-			markAsPGArrayCol(&outDecodedJSONCols, outIdx)
+			if isDecJSON {
+				markAsPGArrayCol(&outDecodedJSONCols, outIdx)
+			}
 		}
 		if item.Alias != "" {
 			aliasToOutIdx[item.Alias] = outIdx

@@ -3076,7 +3076,7 @@ func (c *sqlConn) materializeSelectForInsertInTxWithJSONCols(
 		(sel.Join != nil && resolvesToVirtualCatalog(ctx, c.connector.mgr, sel.Join.Table)) {
 		rows, qErr = c.execExtendedSelectInTx(ctx, sel, params)
 	} else {
-		if _, metaErr := c.activeTx.MetaView(sel.From.Name); metaErr != nil {
+		if meta, metaErr := c.activeTx.MetaView(sel.From.Name); metaErr != nil {
 			if errors.Is(metaErr, collections.ErrCollectionNotFound) {
 				if _, isView, vErr := lookupView(ctx, c.connector.mgr, sel.From.Name); vErr == nil && isView {
 					rows, qErr = c.execExtendedSelectInTx(ctx, sel, params)
@@ -3086,6 +3086,8 @@ func (c *sqlConn) materializeSelectForInsertInTxWithJSONCols(
 			} else {
 				return 0, nil, nil, metaErr
 			}
+		} else if selectHasMixedJSON(sel, meta) {
+			rows, qErr = c.execExtendedSelectInTx(ctx, sel, params)
 		} else {
 			col := openCollectionSharedOptionalInTx(c.connector.mgr, c.activeTx, sel.From.Name)
 			cs, res, releaseValues, err := executeSelectInTxWithPool(ctx, col, c.connector.mgr, c.activeTx, c.stagedTemplateJSON, sel, params, c.effectiveQueryOptsWithCtx(ctx), true)

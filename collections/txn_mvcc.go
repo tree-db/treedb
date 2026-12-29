@@ -13833,56 +13833,59 @@ func (tx *Transaction) captureFreshnessExpectationLocked(expectedMgr *Collection
 		viewSchemaHashValid = true
 	}
 	var pointReads []txnPointReadExpectation
-	if identityOnly && tx.shouldValidateReadsLocked() {
-		if tx.opts.Isolation == IsolationSerializable && st.scanned {
+	if tx.shouldValidateReadsLocked() {
+		if identityOnly && tx.opts.Isolation == IsolationSerializable && st.scanned {
 			// A serializable scan over the swap target requires whole-collection
 			// freshness even when RequireSnapshotFresh is unset.
 			identityOnly = false
-		} else {
-			var keys []string
-			var seen map[string]struct{}
-			if len(st.reads) > 0 {
-				keys = make([]string, 0, len(st.reads))
-				for docKey := range st.reads {
-					keys = append(keys, docKey)
-				}
+		}
+		// Always capture retained TrackReadSet / row-lock baselines even when
+		// RequireSnapshotFresh (!identityOnly) is set: a READ COMMITTED refresh
+		// can advance whole-collection freshness while retaining older
+		// TrackReadSet key baselines that must still be validated at swap time.
+		var keys []string
+		var seen map[string]struct{}
+		if len(st.reads) > 0 {
+			keys = make([]string, 0, len(st.reads))
+			for docKey := range st.reads {
+				keys = append(keys, docKey)
 			}
-			if len(tx.rowLocks) > 0 {
-				for lk := range tx.rowLocks {
-					if lk.collection != name {
+		}
+		if len(tx.rowLocks) > 0 {
+			for lk := range tx.rowLocks {
+				if lk.collection != name {
+					continue
+				}
+				if st.reads != nil {
+					if _, ok := st.reads[lk.docID]; ok {
 						continue
 					}
-					if st.reads != nil {
-						if _, ok := st.reads[lk.docID]; ok {
-							continue
-						}
-					}
-					if seen == nil {
-						seen = make(map[string]struct{})
-					}
-					if _, dup := seen[lk.docID]; dup {
-						continue
-					}
-					seen[lk.docID] = struct{}{}
-					keys = append(keys, lk.docID)
 				}
+				if seen == nil {
+					seen = make(map[string]struct{})
+				}
+				if _, dup := seen[lk.docID]; dup {
+					continue
+				}
+				seen[lk.docID] = struct{}{}
+				keys = append(keys, lk.docID)
 			}
-			if len(keys) > 0 {
-				sort.Strings(keys)
-				pointReads = make([]txnPointReadExpectation, 0, len(keys))
-				for _, docKey := range keys {
-					b := st.snapBaseline[docKey]
-					var docCopy []byte
-					if b.existed {
-						docCopy = append([]byte(nil), b.doc...)
-					}
-					pointReads = append(pointReads, txnPointReadExpectation{
-						docKey:  docKey,
-						baseSeq: tx.keyBaseSeqLocked(st, docKey),
-						existed: b.existed,
-						doc:     docCopy,
-					})
+		}
+		if len(keys) > 0 {
+			sort.Strings(keys)
+			pointReads = make([]txnPointReadExpectation, 0, len(keys))
+			for _, docKey := range keys {
+				b := st.snapBaseline[docKey]
+				var docCopy []byte
+				if b.existed {
+					docCopy = append([]byte(nil), b.doc...)
 				}
+				pointReads = append(pointReads, txnPointReadExpectation{
+					docKey:  docKey,
+					baseSeq: tx.keyBaseSeqLocked(st, docKey),
+					existed: b.existed,
+					doc:     docCopy,
+				})
 			}
 		}
 	}
@@ -14120,10 +14123,7 @@ func (e txnCollectionFreshnessExpectation) checkLegacyCatalog(m *CollectionManag
 	if err := e.checkLegacyIncarnation(snap, name); err != nil {
 		return err
 	}
-	if e.identityOnly {
-		if len(e.pointReads) == 0 {
-			return nil
-		}
+	if len(e.pointReads) > 0 {
 		if err := e.checkPointReadKeyVerConflicts(); err != nil {
 			return err
 		}
@@ -14143,6 +14143,8 @@ func (e txnCollectionFreshnessExpectation) checkLegacyCatalog(m *CollectionManag
 				return ErrTxnConflict
 			}
 		}
+	}
+	if e.identityOnly {
 		return nil
 	}
 	if err := e.checkColVerConflict(); err != nil {

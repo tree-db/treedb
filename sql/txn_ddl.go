@@ -2598,18 +2598,17 @@ func (c *sqlConn) commitActiveTxWithDDL(
 			}
 		}
 		if swapErr != nil {
-			if backenddb.CommitPublicationAccepted(swapErr) {
-				// Storage publication already succeeded; preserve committed
-				// DDL/DML and continue post-commit cleanup rather than running
-				// destructive undo, while surfacing the durability error.
+			if backenddb.CommitPublicationAccepted(swapErr) || (hasOtherCommittedWork && swapRes.Published) {
+				// Storage publication is confirmed: preserve committed DDL/DML
+				// and run the full post-commit finalization (incarnation-guarded
+				// backup cleanup, staged SERIAL merges, temp-table ownership,
+				// and sidecar persistence) while surfacing the original error.
 				phase4FinalizationErr = swapErr
-			} else if hasOtherCommittedWork && (swapRes.Published || swapRes.Ambiguous || errors.Is(swapErr, collections.ErrCommitAmbiguous)) {
-				// Combined swap + DML/CREATE commit may already be logically
-				// installed atomically: preserve the entire possibly-published
-				// transaction without running destructive undo, and only
-				// persist schema sidecars when installation is confirmed
-				// (swapRes.Published), never for unconfirmed Ambiguous outcomes.
-				return errors.Join(swapErr, finalizePossiblyPublishedMeta(swapRes.Published))
+			} else if hasOtherCommittedWork && (swapRes.Ambiguous || errors.Is(swapErr, collections.ErrCommitAmbiguous)) {
+				// Combined swap + DML/CREATE commit outcome is still ambiguous:
+				// preserve potentially published work without running
+				// destructive undo and without persisting unconfirmed sidecars.
+				return errors.Join(swapErr, finalizePossiblyPublishedMeta(false))
 			} else {
 				var recErr error
 				ambiguousSwap := swapRes.Published || swapRes.Ambiguous || errors.Is(swapErr, collections.ErrCommitAmbiguous)

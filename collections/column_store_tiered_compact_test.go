@@ -1789,6 +1789,14 @@ func TestInspectTypedColumnPartMetadataNativeTypedCollection(t *testing.T) {
 	if err := owner.Checkpoint(); err != nil {
 		t.Fatalf("Checkpoint: %v", err)
 	}
+	ids2 := [][]byte{[]byte("d5"), []byte("d6")}
+	docs2 := [][]byte{[]byte(`{"ts":50}`), []byte(`{"ts":60}`)}
+	if _, err := col.InsertBatch(ids2, docs2); err != nil {
+		t.Fatalf("InsertBatch(2): %v", err)
+	}
+	if err := owner.Checkpoint(); err != nil {
+		t.Fatalf("Checkpoint(2): %v", err)
+	}
 	captureBudget := func() memtable.COWStats {
 		t.Helper()
 		r, capErr := col.nativeJSON.Capture(col.name)
@@ -1804,18 +1812,27 @@ func TestInspectTypedColumnPartMetadataNativeTypedCollection(t *testing.T) {
 	if err != nil {
 		t.Fatalf("InspectTypedColumnPartMetadata(native): %v", err)
 	}
-	if len(parts) == 0 {
-		t.Fatal("expected at least one typed-column part metadata summary")
+	if len(parts) < 2 {
+		t.Fatalf("expected at least two typed-column part metadata summaries, got %d (%+v)", len(parts), parts)
 	}
 	var totalRows int
 	for _, part := range parts {
 		totalRows += part.Rows
 	}
-	if totalRows != len(ids) {
-		t.Fatalf("total rows=%d want %d (parts=%+v)", totalRows, len(ids), parts)
+	if totalRows != len(ids)+len(ids2) {
+		t.Fatalf("total rows=%d want %d (parts=%+v)", totalRows, len(ids)+len(ids2), parts)
 	}
 	if afterStats := captureBudget(); afterStats.ExternalLeases != beforeStats.ExternalLeases || afterStats.ReservedBytes != beforeStats.ReservedBytes {
 		t.Fatalf("expected native allocator leases/reserved restored after InspectTypedColumnPartMetadata: before=%+v after=%+v", beforeStats, afterStats)
+	}
+	// Verify close() clears active single-slot reader state so FileID switches
+	// do not leave stale fileID or open segment handles behind.
+	rc := columnPhysicalAssetReadCache{fileID: 42}
+	if err := rc.close(); err != nil {
+		t.Fatalf("readCache.close: %v", err)
+	}
+	if rc.fileID != 0 || rc.file != nil || len(rc.files) != 0 {
+		t.Fatalf("expected close() to clear fileID/file/files, got fileID=%d file=%v files=%d", rc.fileID, rc.file, len(rc.files))
 	}
 }
 

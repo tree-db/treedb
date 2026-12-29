@@ -873,6 +873,11 @@ func (w *nativeTypedMaterialization) materialize() (resultErr error) {
 	if err != nil {
 		return err
 	}
+	cipherRootDir, dbDir, frameCipher, err := w.input.group.NativeColumnAssetCipherContext()
+	if err != nil {
+		return err
+	}
+	assetCipher, assetCipherBound := resolveHandleColumnAssetCipherFromIdentity(frameCipher, cipherRootDir, dbDir)
 	if cfg := w.meta.Options.ColumnStore; cfg != nil && cfg.AssetManager != nil {
 		if releaseBuild := enterActiveColumnAssetBuild(rootDir, cfg.AssetManager.Namespace); releaseBuild != nil {
 			defer releaseBuild()
@@ -883,7 +888,7 @@ func (w *nativeTypedMaterialization) materialize() (resultErr error) {
 	if err != nil {
 		return err
 	}
-	context := columnPhysicalAssetBuildContext{rootDir: rootDir, registry: registry, recovery: w.input.capture, codec: &w.codec, singleOutput: true, typedColumnOptionsValidator: validateOptions}
+	context := columnPhysicalAssetBuildContext{rootDir: rootDir, registry: registry, recovery: w.input.capture, codec: &w.codec, singleOutput: true, typedColumnOptionsValidator: validateOptions, cipher: assetCipher, cipherBound: assetCipherBound}
 	// Graph recipes are barriers: later mutations must not shadow the source
 	// visible to an earlier recipe. Reuse the original row selector per segment.
 	for first := 0; first < len(w.input.deltas); {

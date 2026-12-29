@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	treedb "treedb.dev"
 	backenddb "treedb.dev/engine/db"
 	"treedb.dev/engine/page"
 	"treedb.dev/internal/crypto"
@@ -1370,4 +1371,83 @@ func TestColumnAssetEncryptionCombinedExplicitRegistrations(t *testing.T) {
 			t.Fatalf("expected ErrKeyNotFound for sibling-only key on unkeyed handle, got %v", err)
 		}
 	})
+}
+
+func TestColumnAssetEncryptionNativeTypedIgnoresSiblingDirCipher(t *testing.T) {
+	if !ordinaryColumnStableAuthorityEnabled() {
+		t.Skip("stable relative namespace unavailable")
+	}
+	opts := nativeTypedGroupOptions(t.TempDir())
+	owner, err := treedb.Open(opts)
+	if err != nil {
+		t.Fatalf("treedb.Open: %v", err)
+	}
+	defer func() {
+		if closeErr := owner.Close(); closeErr != nil {
+			t.Errorf("owner.Close: %v", closeErr)
+		}
+	}()
+	siblingRing := testTCAKeyRing(t, 91, 0x5A)
+	siblingFC, err := crypto.NewFrameCipher(siblingRing)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Register an unrelated sibling cipher directly in crypto.DirCipher.
+	// Unkeyed native typed materialization MUST NOT pick it up when writing parts.
+	unregSibling := crypto.RegisterDirCipherHandle(owner.Dir(), siblingFC)
+	defer unregSibling()
+
+	backend, err := owner.NativeSemanticBackend()
+	if err != nil {
+		t.Fatalf("NativeSemanticBackend: %v", err)
+	}
+	mgr := NewCollectionManager(backend)
+	defer func() {
+		if closeErr := mgr.Close(); closeErr != nil {
+			t.Errorf("mgr.Close: %v", closeErr)
+		}
+	}()
+	if _, err := mgr.CreateCollection(&CollectionMeta{
+		Name: "native_no_sibling_cipher",
+		Options: CollectionOptions{
+			DocumentFormat: DocumentFormatJSON,
+			ColumnStore: &ColumnStoreConfig{
+				Enabled:                 true,
+				RetainedPayload:         ColumnRetainedPayloadFull,
+				RetainedPayloadEncoding: ColumnRetainedPayloadEncodingJSON,
+				Columns: []ColumnStoreColumn{
+					{Name: "ts", Path: "ts", ValueType: ColumnStoreValueInt64, Owner: TypedStorageOwnerColumnPart},
+				},
+			},
+		},
+	}); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection("native_no_sibling_cipher")
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+	if _, err := col.InsertBatch(
+		[][]byte{[]byte("d1"), []byte("d2")},
+		[][]byte{[]byte(`{"ts":1}`), []byte(`{"ts":2}`)},
+	); err != nil {
+		t.Fatalf("InsertBatch: %v", err)
+	}
+	if err := owner.Checkpoint(); err != nil {
+		t.Fatalf("Checkpoint: %v", err)
+	}
+	// If materialization erroneously picked up siblingFC, handle-bound inspection
+	// (which excludes DirCipher) fails with crypto.ErrMissingKeyRing.
+	parts, err := col.InspectTypedColumnPartMetadata(context.Background())
+	if err != nil {
+		t.Fatalf("InspectTypedColumnPartMetadata(native) failed with sibling DirCipher registered: %v", err)
+	}
+	if len(parts) == 0 {
+		t.Fatal("expected at least one typed-column part")
+	}
+	// Unregister sibling and re-verify the written segments remain readable.
+	unregSibling()
+	if _, err := col.InspectTypedColumnPartMetadata(context.Background()); err != nil {
+		t.Fatalf("InspectTypedColumnPartMetadata(native) failed after unregistering sibling DirCipher: %v", err)
+	}
 }

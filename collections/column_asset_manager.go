@@ -3901,6 +3901,7 @@ func (c *columnPhysicalAssetReadCache) close() error {
 		}
 		c.file = nil
 	}
+	c.fileID = 0
 	for fileID, reader := range c.files {
 		if reader == nil {
 			continue

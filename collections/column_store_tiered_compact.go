@@ -286,6 +286,7 @@ func inspectTypedColumnPartMetadataFromRecords(
 
 	summaries := make([]CompactedPartMetadataSummary, 0, len(gens))
 	var rawScratch []byte
+	var activeFileID uint32
 	for _, gen := range gens {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -301,10 +302,17 @@ func inspectTypedColumnPartMetadataFromRecords(
 		if ref, ok := typedPartRefByGen[gen]; ok {
 			summary.FileID = ref.FileID
 			summary.TypedPartBytes = ref.Length
+			if activeFileID != 0 && activeFileID != ref.FileID {
+				if err := readCache.close(); err != nil {
+					return nil, err
+				}
+				activeFileID = 0
+			}
 			raw, err := readCache.read(ref, rawScratch)
 			if err != nil {
 				return nil, err
 			}
+			activeFileID = ref.FileID
 			rawScratch = raw
 
 			logicalLen := len(raw)

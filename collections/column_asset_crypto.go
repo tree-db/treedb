@@ -60,12 +60,14 @@ func resolveHandleColumnAssetCipher(db *backenddb.DB) (cipher *crypto.FrameCiphe
 	if db == nil {
 		return nil, true
 	}
+	return resolveHandleColumnAssetCipherFromIdentity(db.FrameCipher(), db.ColumnAssetRootDir(), db.Dir())
+}
+
+func resolveHandleColumnAssetCipherFromIdentity(frameCipher *crypto.FrameCipher, assetRoot, dbDir string) (cipher *crypto.FrameCipher, bound bool) {
 	var ciphers []*crypto.FrameCipher
-	if fc := db.FrameCipher(); fc != nil {
-		ciphers = append(ciphers, fc)
+	if frameCipher != nil {
+		ciphers = append(ciphers, frameCipher)
 	}
-	assetRoot := db.ColumnAssetRootDir()
-	dbDir := db.Dir()
 	var seen [4]string
 	seenN := 0
 	explicitColumnAssetCiphersMu.RLock()

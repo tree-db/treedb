@@ -1082,12 +1082,20 @@ func (c *Collection) columnVectorGraphRowsFromTypedColumnCatalogSnapshot(snap *b
 // The native captured builder supplies the original asset directory directly;
 // only legacy callers may use the historical no-locator fallback.
 func columnVectorGraphRowsFromTypedColumnSnapshot(c *Collection, rootDir string, snap *backenddb.Snapshot, catalog *collectionCatalog, cfg ColumnStoreConfig, records []columnManifestRecord, manifest columnManifestSnapshot, def VectorIndexDefinition) ([]columnVectorGraphAssetRow, *columnVectorGraphTypedColumnVectorSource, bool, error) {
-	return columnVectorGraphRowsFromTypedColumnSnapshotWithRoots(c, rootDir, snap, catalog, cfg, records, manifest, def, nil, nil, false, 0)
+	return columnVectorGraphRowsFromTypedColumnSnapshotWithRootsAndCipherBound(c, rootDir, snap, catalog, cfg, records, manifest, def, nil, nil, false, 0, nil, false)
+}
+
+func columnVectorGraphRowsFromTypedColumnSnapshotWithCipherBound(c *Collection, rootDir string, snap *backenddb.Snapshot, catalog *collectionCatalog, cfg ColumnStoreConfig, records []columnManifestRecord, manifest columnManifestSnapshot, def VectorIndexDefinition, cipher *crypto.FrameCipher, cipherBound bool) ([]columnVectorGraphAssetRow, *columnVectorGraphTypedColumnVectorSource, bool, error) {
+	return columnVectorGraphRowsFromTypedColumnSnapshotWithRootsAndCipherBound(c, rootDir, snap, catalog, cfg, records, manifest, def, nil, nil, false, 0, cipher, cipherBound)
 }
 
 // Supplied iterators borrow the original build group only for this synchronous
 // call; the returned source owns asset mappings, never these iterator borrows.
 func columnVectorGraphRowsFromTypedColumnSnapshotWithRoots(c *Collection, rootDir string, snap *backenddb.Snapshot, catalog *collectionCatalog, cfg ColumnStoreConfig, records []columnManifestRecord, manifest columnManifestSnapshot, def VectorIndexDefinition, primary, suppliedLocator iterator.UnsafeIterator, supplied bool, rowCapacity int) ([]columnVectorGraphAssetRow, *columnVectorGraphTypedColumnVectorSource, bool, error) {
+	return columnVectorGraphRowsFromTypedColumnSnapshotWithRootsAndCipherBound(c, rootDir, snap, catalog, cfg, records, manifest, def, primary, suppliedLocator, supplied, rowCapacity, nil, false)
+}
+
+func columnVectorGraphRowsFromTypedColumnSnapshotWithRootsAndCipherBound(c *Collection, rootDir string, snap *backenddb.Snapshot, catalog *collectionCatalog, cfg ColumnStoreConfig, records []columnManifestRecord, manifest columnManifestSnapshot, def VectorIndexDefinition, primary, suppliedLocator iterator.UnsafeIterator, supplied bool, rowCapacity int, cipher *crypto.FrameCipher, cipherBound bool) ([]columnVectorGraphAssetRow, *columnVectorGraphTypedColumnVectorSource, bool, error) {
 	if snap == nil {
 		return nil, nil, false, backenddb.ErrClosed
 	}
@@ -1333,14 +1341,14 @@ func columnVectorGraphRowsFromTypedColumnSnapshotWithRoots(c *Collection, rootDi
 				return nil, nil, false, fmt.Errorf("collections: column_graph rebuild missing typed_column_part generation=%d", location.generation)
 			}
 			var (
-				handleCipher *crypto.FrameCipher
-				cipherBound  bool
+				handleCipher      = cipher
+				handleCipherBound = cipherBound
 			)
-			if c != nil && c.db != nil {
-				handleCipher, cipherBound = resolveHandleColumnAssetCipher(c.db)
+			if !handleCipherBound && c != nil && c.db != nil {
+				handleCipher, handleCipherBound = resolveHandleColumnAssetCipher(c.db)
 			}
 			var loadErr error
-			part, _, loadErr = loadColumnVectorGraphTypedColumnVectorPartAtRootWithCipherBound(rootDir, catalog.meta.Name, cfg, typedRef, physicalRowsByGeneration[location.generation], field, adapterColumn, source.manager, nil, handleCipher, cipherBound)
+			part, _, loadErr = loadColumnVectorGraphTypedColumnVectorPartAtRootWithCipherBound(rootDir, catalog.meta.Name, cfg, typedRef, physicalRowsByGeneration[location.generation], field, adapterColumn, source.manager, nil, handleCipher, handleCipherBound)
 			if loadErr != nil {
 				return nil, nil, false, loadErr
 			}

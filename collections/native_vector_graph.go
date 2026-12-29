@@ -730,6 +730,11 @@ func (w *nativeTypedMaterialization) materializeVectorGraph(d *nativeTypedDelta)
 	if err != nil {
 		return err
 	}
+	cipherRootDir, dbDir, frameCipher, err := w.input.group.NativeColumnAssetCipherContext()
+	if err != nil {
+		return err
+	}
+	assetCipher, assetCipherBound := resolveHandleColumnAssetCipherFromIdentity(frameCipher, cipherRootDir, dbDir)
 	records, err := nativeVectorGraphRecords(w.input.snapshot, w.input.baseManifestRoot, false)
 	if err != nil {
 		return err
@@ -739,7 +744,7 @@ func (w *nativeTypedMaterialization) materializeVectorGraph(d *nativeTypedDelta)
 		roots[w.meta.Name+"/"+root.name] = root.root
 	}
 	catalog := newCollectionCatalog(w.meta, roots)
-	rows, source, used, err := columnVectorGraphRowsFromTypedColumnSnapshot(nil, rootDir, w.input.snapshot, catalog, cfg, records, columnManifestSnapshot{Collection: w.meta.Name, Generation: h.Generation, RowCount: int(h.Rows), AppliedCommandLSN: h.AppliedCommandLSN}, recipe.def)
+	rows, source, used, err := columnVectorGraphRowsFromTypedColumnSnapshotWithCipherBound(nil, rootDir, w.input.snapshot, catalog, cfg, records, columnManifestSnapshot{Collection: w.meta.Name, Generation: h.Generation, RowCount: int(h.Rows), AppliedCommandLSN: h.AppliedCommandLSN}, recipe.def, assetCipher, assetCipherBound)
 	w.graphSource = source // Original work owns even a partial reader until cleanup.
 	defer func() { clear(rows) }()
 	if err != nil {
@@ -755,6 +760,8 @@ func (w *nativeTypedMaterialization) materializeVectorGraph(d *nativeTypedDelta)
 	if err != nil {
 		return err
 	}
+	authority.cipher = assetCipher
+	authority.cipherBound = assetCipherBound
 	w.graphAuthority = authority
 	capture, err := typedGraphBaseCaptureAdmission(w.meta)
 	if err != nil {
@@ -1227,6 +1234,11 @@ func (w *nativeTypedMaterialization) materializeOrdinaryVectorGraph(d *nativeTyp
 	if err != nil {
 		return err
 	}
+	cipherRootDir, dbDir, frameCipher, err := w.input.group.NativeColumnAssetCipherContext()
+	if err != nil {
+		return err
+	}
+	assetCipher, assetCipherBound := resolveHandleColumnAssetCipherFromIdentity(frameCipher, cipherRootDir, dbDir)
 	roots := make(map[string]uint64, len(w.roots))
 	for _, root := range w.roots {
 		roots[w.meta.Name+"/"+root.name] = root.root
@@ -1265,11 +1277,11 @@ func (w *nativeTypedMaterialization) materializeOrdinaryVectorGraph(d *nativeTyp
 		}
 	}
 	if base[0] == w.roots[0].root && base[1] == w.roots[2].root {
-		rows, source, used, err = columnVectorGraphRowsFromTypedColumnSnapshotWithRoots(nil, rootDir, w.input.snapshot, catalog, cfg, w.records, manifest, def, nil, nil, false, int(recipe.rows))
+		rows, source, used, err = columnVectorGraphRowsFromTypedColumnSnapshotWithRootsAndCipherBound(nil, rootDir, w.input.snapshot, catalog, cfg, w.records, manifest, def, nil, nil, false, int(recipe.rows), assetCipher, assetCipherBound)
 	} else {
 		err = w.input.group.WithNativeConstructionRoots([]uint64{w.roots[0].root, w.roots[2].root}, func(it []iterator.UnsafeIterator) error {
 			var e error
-			rows, source, used, e = columnVectorGraphRowsFromTypedColumnSnapshotWithRoots(nil, rootDir, w.input.snapshot, catalog, cfg, w.records, manifest, def, it[0], it[1], true, int(recipe.rows))
+			rows, source, used, e = columnVectorGraphRowsFromTypedColumnSnapshotWithRootsAndCipherBound(nil, rootDir, w.input.snapshot, catalog, cfg, w.records, manifest, def, it[0], it[1], true, int(recipe.rows), assetCipher, assetCipherBound)
 			return e
 		})
 	}
@@ -1293,6 +1305,8 @@ func (w *nativeTypedMaterialization) materializeOrdinaryVectorGraph(d *nativeTyp
 	if err != nil {
 		return err
 	}
+	authority.cipher = assetCipher
+	authority.cipherBound = assetCipherBound
 	w.graphAuthority = authority
 	capture, err := typedGraphBaseCaptureAdmission(w.meta)
 	if err != nil {

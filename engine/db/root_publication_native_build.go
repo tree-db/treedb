@@ -10,6 +10,7 @@ import (
 	"treedb.dev/engine/page"
 	"treedb.dev/internal/adaptive"
 	"treedb.dev/internal/bulk"
+	"treedb.dev/internal/crypto"
 	"treedb.dev/internal/durabilitycut"
 	"treedb.dev/internal/iterator"
 	"treedb.dev/internal/node"
@@ -1226,6 +1227,21 @@ func (group *RootPublicationBuildGroup) NativeColumnAssetBuildContext() (string,
 		return "", nil, ErrNativeSemanticUnsupported
 	}
 	return root, registry, nil
+}
+
+// NativeColumnAssetCipherContext borrows the original build group's handle
+// encryption identity (column asset root, DB directory, and handle FrameCipher)
+// for synchronous captured typed and vector-graph materialization.
+func (group *RootPublicationBuildGroup) NativeColumnAssetCipherContext() (rootDir, dbDir string, frameCipher *crypto.FrameCipher, err error) {
+	if group == nil {
+		return "", "", nil, ErrNativeSemanticUnsupported
+	}
+	group.mu.Lock()
+	defer group.mu.Unlock()
+	if group.db == nil || group.closed || group.failed || !group.writeLocked || !group.durablePublishLocked || group.tracker == nil || group.db.publicationPoisoned.Load() {
+		return "", "", nil, ErrNativeSemanticUnsupported
+	}
+	return group.db.ColumnAssetRootDir(), group.db.Dir(), group.db.FrameCipher(), nil
 }
 
 // NativeInlineThresholdForKey returns the maintained physical value placement

@@ -2556,4 +2556,126 @@ func TestDocAlter_AutocommitAndTxDomainDefaultNotNullParity(t *testing.T) {
 			}
 		})
 	}
+
+	// Autocommit domain-default backfill across BSON, template-v1 (preserving
+	// native byte fields), and raw JSON (preserving untouched bytes/escapes).
+	t.Run("autocommit_bson_templatev1_rawjson_preservation", func(t *testing.T) {
+		mgr, db2, cleanup2 := openDocAlterTestDB(t, false)
+		defer cleanup2()
+		if _, err := db2.ExecContext(ctx, `CREATE DOMAIN st_dom AS TEXT DEFAULT 'ready'`); err != nil {
+			t.Fatalf("CREATE DOMAIN st_dom: %v", err)
+		}
+
+		// 1. BSON table: backfills NOT NULL domain default and preserves unrelated BSON types.
+		if _, err := db2.ExecContext(ctx, `CREATE TABLE doc_dom_bson (id INT NOT NULL) ENGINE = document WITH (document_format = 'bson')`); err != nil {
+			t.Fatalf("CREATE doc_dom_bson: %v", err)
+		}
+		bsonCol, err := mgr.OpenCollection("doc_dom_bson")
+		if err != nil {
+			t.Fatalf("OpenCollection doc_dom_bson: %v", err)
+		}
+		origBSON, err := bson.Marshal(bson.D{
+			{Key: "id", Value: int64(1)},
+			{Key: "raw_bin", Value: []byte{0xDE, 0xAD, 0xBE, 0xEF}},
+		})
+		if err != nil {
+			t.Fatalf("bson.Marshal: %v", err)
+		}
+		if _, err := bsonCol.Insert([]byte("b1"), origBSON); err != nil {
+			t.Fatalf("Insert doc_dom_bson: %v", err)
+		}
+		if _, err := db2.ExecContext(ctx, `ALTER TABLE doc_dom_bson ADD COLUMN st st_dom NOT NULL`); err != nil {
+			t.Fatalf("autocommit BSON ALTER ADD COLUMN st_dom NOT NULL: %v", err)
+		}
+		var bsonSt string
+		if err := db2.QueryRowContext(ctx, `SELECT st FROM doc_dom_bson WHERE id = 1`).Scan(&bsonSt); err != nil || bsonSt != "ready" {
+			t.Fatalf("BSON backfilled st = (%q, %v), want ready", bsonSt, err)
+		}
+		reopenBSON, err := mgr.OpenCollection("doc_dom_bson")
+		if err != nil {
+			t.Fatalf("reopen doc_dom_bson: %v", err)
+		}
+		afterBSON, err := reopenBSON.Get([]byte("b1"))
+		if err != nil {
+			t.Fatalf("Get doc_dom_bson: %v", err)
+		}
+		sub, binVal, ok := bson.Raw(afterBSON).Lookup("raw_bin").BinaryOK()
+		if !ok || sub != 0 {
+			t.Fatalf("BSON raw_bin lost binary type after autocommit ALTER (ok=%v sub=%d)", ok, sub)
+		}
+		if !bytes.Equal(binVal, []byte{0xDE, 0xAD, 0xBE, 0xEF}) {
+			t.Fatalf("BSON raw_bin bytes = %x, want deadbeef", binVal)
+		}
+
+		// 2. Template-v1 table: preserves native byte field type (not coerced to base64 string).
+		if _, err := db2.ExecContext(ctx, `CREATE TABLE doc_dom_tv1 (id INT NOT NULL) ENGINE = document WITH (document_format = 'template-v1')`); err != nil {
+			t.Fatalf("CREATE doc_dom_tv1: %v", err)
+		}
+		tv1Col, err := mgr.OpenCollection("doc_dom_tv1")
+		if err != nil {
+			t.Fatalf("OpenCollection doc_dom_tv1: %v", err)
+		}
+		var enc collections.TemplateV1Encoder
+		tv1Doc, err := enc.EncodeDocument([]string{"id", "payload"}, []any{int64(1), []byte{0x01, 0x02, 0xFF}})
+		if err != nil {
+			t.Fatalf("EncodeDocument tv1: %v", err)
+		}
+		if _, err := tv1Col.InsertBatchWithTemplateV1Encoder([][]byte{[]byte("t1")}, [][]byte{tv1Doc}, &enc); err != nil {
+			t.Fatalf("InsertBatchWithTemplateV1Encoder: %v", err)
+		}
+		if _, err := db2.ExecContext(ctx, `ALTER TABLE doc_dom_tv1 ADD COLUMN st st_dom NOT NULL`); err != nil {
+			t.Fatalf("autocommit template-v1 ALTER ADD COLUMN st_dom NOT NULL: %v", err)
+		}
+		var tv1St string
+		if err := db2.QueryRowContext(ctx, `SELECT st FROM doc_dom_tv1 WHERE id = 1`).Scan(&tv1St); err != nil || tv1St != "ready" {
+			t.Fatalf("template-v1 backfilled st = (%q, %v), want ready", tv1St, err)
+		}
+		reopenTV1, err := mgr.OpenCollection("doc_dom_tv1")
+		if err != nil {
+			t.Fatalf("reopen doc_dom_tv1: %v", err)
+		}
+		afterTV1, err := reopenTV1.Get([]byte("t1"))
+		if err != nil {
+			t.Fatalf("Get doc_dom_tv1: %v", err)
+		}
+		proj, err := reopenTV1.NewRowFieldProjector([]string{"payload"}, collections.RowFieldProjectorOptions{})
+		if err != nil {
+			t.Fatalf("NewRowFieldProjector: %v", err)
+		}
+		defer func() { _ = proj.Close() }()
+		vals := make([]collections.ProjectedScalar, 1)
+		if _, err := proj.Extract(afterTV1, vals); err != nil {
+			t.Fatalf("Extract: %v", err)
+		}
+		if vals[0].Kind != collections.ProjectedScalarBytes || !bytes.Equal(vals[0].Bytes, []byte{0x01, 0x02, 0xFF}) {
+			t.Fatalf("template-v1 payload lost native bytes after autocommit ALTER: got %+v", vals)
+		}
+
+		// 3. Raw JSON table: preserves untouched raw JSON fields (duplicate keys & unpaired escapes).
+		if _, err := db2.ExecContext(ctx, `CREATE TABLE doc_dom_rawjson (id INT NOT NULL) ENGINE = document WITH (document_format = 'json')`); err != nil {
+			t.Fatalf("CREATE doc_dom_rawjson: %v", err)
+		}
+		rjCol, err := mgr.OpenCollection("doc_dom_rawjson")
+		if err != nil {
+			t.Fatalf("OpenCollection doc_dom_rawjson: %v", err)
+		}
+		rawOrig := []byte(`{"id":1,"dup":1,"dup":2,"esc":"\ud800"}`)
+		if _, err := rjCol.Insert([]byte("j1"), rawOrig); err != nil {
+			t.Fatalf("Insert doc_dom_rawjson: %v", err)
+		}
+		if _, err := db2.ExecContext(ctx, `ALTER TABLE doc_dom_rawjson ADD COLUMN st st_dom NOT NULL`); err != nil {
+			t.Fatalf("autocommit JSON ALTER ADD COLUMN st_dom NOT NULL: %v", err)
+		}
+		reopenRJ, err := mgr.OpenCollection("doc_dom_rawjson")
+		if err != nil {
+			t.Fatalf("reopen doc_dom_rawjson: %v", err)
+		}
+		afterRJ, err := reopenRJ.Get([]byte("j1"))
+		if err != nil {
+			t.Fatalf("Get doc_dom_rawjson: %v", err)
+		}
+		if !bytes.Contains(afterRJ, []byte(`"dup":1,"dup":2,"esc":"\ud800"`)) || !bytes.Contains(afterRJ, []byte(`"st":"ready"`)) {
+			t.Fatalf("autocommit JSON ALTER rewrote untouched fields: got %s", string(afterRJ))
+		}
+	})
 }

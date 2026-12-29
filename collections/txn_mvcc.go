@@ -12971,7 +12971,7 @@ func (tx *Transaction) collectionExistsInSnapshotLocked(collectionName string) (
 	if err != nil {
 		return false, err
 	}
-	return cat != nil, nil
+	return cat != nil && !cat.meta.PrivateStaging, nil
 }
 
 // CollectionExistsInTx reports whether collectionName currently exists within

@@ -3799,6 +3799,21 @@ func TestPrivateStaging_Autoreview6551437990(t *testing.T) {
 			}}); !errors.Is(err, ErrTxnConflict) {
 				t.Fatalf("default SwapCollectionsIfTxFresh on stale target = %v, want ErrTxnConflict", err)
 			}
+
+			// 2d. CollectionExistsInTx must hide persisted private staging entries
+			//     present in the transaction's snapshot on both native and legacy backends.
+			txPriv, err := mgr.BeginTransaction(TransactionOptions{})
+			if err != nil {
+				t.Fatalf("BeginTransaction txPriv: %v", err)
+			}
+			defer func() { _ = txPriv.Abort() }()
+			exists, err := txPriv.CollectionExistsInTx("stage_default_fresh")
+			if err != nil {
+				t.Fatalf("CollectionExistsInTx(stage_default_fresh): %v", err)
+			}
+			if exists {
+				t.Fatalf("CollectionExistsInTx reported private staging collection as existing in %s mode", mode)
+			}
 		})
 	}
 }

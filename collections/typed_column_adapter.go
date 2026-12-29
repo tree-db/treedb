@@ -7405,6 +7405,9 @@ func (p *typedColumnAdapterPart) scanColumnValues(columnName string) ([]columnDe
 		return nil, errors.New("collections: nil typed-column adapter part")
 	}
 	if p.detachedPayloads {
+		if column, ok := p.columnByName(columnName); ok && !column.Field.Nullable && typedColumnAdapterPrimitiveScalarColumnType(column.Definition.Type) {
+			return p.scanPrimitiveScalarColumnValues(column)
+		}
 		if err := p.ensureAttachedColumnPart(); err != nil {
 			return nil, err
 		}
@@ -8193,7 +8196,15 @@ func (p *typedColumnAdapterPart) ensureAttachedColumnPart() error {
 
 func (p *typedColumnAdapterPart) resolveBlockGranule(colName string, blockIdx int, block *typedcolumn.ColumnBlock) (typedcolumn.EncodedGranule, error) {
 	g := block.Granule
-	if p == nil || !p.detachedPayloads || len(g.Payload) > 0 || block.Descriptor.StoredBytes <= 0 {
+	if p == nil || len(g.Payload) > 0 || block.Descriptor.StoredBytes <= 0 {
+		return g, nil
+	}
+	if !p.detachedPayloads {
+		if p.Part != nil {
+			if pc, ok := p.Part.Columns[colName]; ok && blockIdx >= 0 && blockIdx < len(pc.Blocks) {
+				return pc.Blocks[blockIdx].Granule, nil
+			}
+		}
 		return g, nil
 	}
 	if p.cachedMeta != nil {
@@ -16412,8 +16423,13 @@ func typedColumnAdapterDecodeProjectedBatchWithCacheAndSkip(
 
 		// Non-granule-cached paths (raw bytes offsets, bytes, narrow integer types, etc.):
 		// always use worker scratch buffers, never aliasing cached slices.
-		if err := part.ensureAttachedColumnPart(); err != nil {
-			return 0, false, err
+		// Non-nullable primitive scalars resolve only their own block payloads
+		// lazily via scanPrimitiveScalarColumnValues, avoiding full-part
+		// payload-shape validation of unprojected columns.
+		if part.detachedPayloads && (field.Nullable || !typedColumnAdapterPrimitiveScalarColumnType(col.Definition.Type)) {
+			if err := part.ensureAttachedColumnPart(); err != nil {
+				return 0, false, err
+			}
 		}
 		if !field.Nullable && field.ValueType == ColumnStoreValueString && col.Definition.Encoding == typedcolumn.EncodingRawBytesOffsets {
 			bc, err := part.Part.BytesColumn(col.Definition.Name, nil, nil)

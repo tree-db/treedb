@@ -6,7 +6,7 @@ import (
 	"io"
 	"math"
 	"os"
-	"path/filepath"
+	"path"
 	"runtime/debug"
 	"strconv"
 	"strings"
@@ -111,20 +111,20 @@ func detectCgroupMemoryLimitBytesWithReader(readFile func(string) ([]byte, error
 				continue
 			}
 			if parts[0] == "0" && ctrl == "" {
-				cur := filepath.Clean("/" + rel)
+				cur := path.Clean("/" + rel)
 				for cur != "/" && cur != "." {
-					consider(filepath.Join("/sys/fs/cgroup", cur, "memory.max"))
-					next := filepath.Dir(cur)
+					consider(path.Join("/sys/fs/cgroup", cur, "memory.max"))
+					next := path.Dir(cur)
 					if next == cur {
 						break
 					}
 					cur = next
 				}
 			} else if ctrl == "memory" || strings.Contains(","+ctrl+",", ",memory,") {
-				cur := filepath.Clean("/" + rel)
+				cur := path.Clean("/" + rel)
 				for cur != "/" && cur != "." {
-					consider(filepath.Join("/sys/fs/cgroup/memory", cur, "memory.limit_in_bytes"))
-					next := filepath.Dir(cur)
+					consider(path.Join("/sys/fs/cgroup/memory", cur, "memory.limit_in_bytes"))
+					next := path.Dir(cur)
 					if next == cur {
 						break
 					}

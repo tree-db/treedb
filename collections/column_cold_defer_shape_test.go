@@ -616,3 +616,90 @@ func TestDeferPayloadShapeValidation_PackedUintPaddingHandoff(t *testing.T) {
 		})
 	}
 }
+
+func TestScanPrimitiveScalarColumnValues_DetachedMultiBlockFallback(t *testing.T) {
+	col, d, cleanup := buildColdRangeIOWideCollection(t, 1, 16384, 2)
+	defer cleanup()
+	ctx := context.Background()
+
+	view, closeView, err := col.prepareColumnPhysicalScanSnapshotViewWithContextAndSidecars(ctx, columnManifestScanNoSidecars())
+	if err != nil {
+		t.Fatalf("prepare view: %v", err)
+	}
+	defer closeView()
+	if len(view.TypedColumnPartRefs) != 1 {
+		t.Fatalf("typed parts=%d want 1", len(view.TypedColumnPartRefs))
+	}
+	ref := view.TypedColumnPartRefs[0].Ref
+	raw, err := readColumnPhysicalAssetFromManagerIntoWithIntegrity(d.ColumnAssetRootDir(), ref, nil, ColumnAssetReadIntegrityVerify)
+	if err != nil {
+		t.Fatalf("read part: %v", err)
+	}
+	adapterOpts := typedColumnAdapterOptions{
+		Fields:        columnStoreTypedColumnPartFields(view.FullConfig),
+		SchemaVersion: uint32(view.FullConfig.SchemaHash),
+	}
+	// Build a ground-truth attached baseline for adv_engine_id.
+	basePart, err := typedColumnAdapterParseProjectedPartMetadataCachedWithSchema(adapterOpts, nil, d.ColumnAssetRootDir(), ref, raw, false, false, nil)
+	if err != nil {
+		t.Fatalf("parse baseline: %v", err)
+	}
+	colDef, ok := basePart.part.columnByName("adv_engine_id")
+	if !ok {
+		t.Fatalf("missing adv_engine_id column")
+	}
+	wantVals, err := basePart.part.scanPrimitiveScalarColumnValues(colDef)
+	if err != nil {
+		t.Fatalf("baseline scanPrimitiveScalarColumnValues: %v", err)
+	}
+
+	for _, tc := range []struct {
+		name           string
+		clearMeta      bool
+		dropOffsetOnly bool
+	}{
+		{name: "nil_cached_meta", clearMeta: true},
+		{name: "missing_block_offsets", dropOffsetOnly: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			resetAllColdColumnCachesForRoot(d.ColumnAssetRootDir())
+			parsed, err := typedColumnAdapterParseProjectedPartMetadataCachedWithSchema(adapterOpts, nil, d.ColumnAssetRootDir(), ref, raw, false, true, nil)
+			if err != nil {
+				t.Fatalf("parse detached: %v", err)
+			}
+			if !parsed.part.detachedPayloads {
+				t.Fatalf("expected detachedPayloads=true")
+			}
+			pc := parsed.part.Part.Columns[colDef.Definition.Name]
+			if len(pc.Blocks) < 2 {
+				t.Fatalf("expected multi-block part for fallback regression, got %d blocks", len(pc.Blocks))
+			}
+			// Mutate a local copy so the shared global header cache is untouched.
+			partCopy := *parsed.part
+			if tc.clearMeta {
+				partCopy.cachedMeta = nil
+			} else if tc.dropOffsetOnly && partCopy.cachedMeta != nil {
+				partCopy.cachedMeta = &cachedColumnPartMeta{
+					part:             partCopy.cachedMeta.part,
+					hasNonRawColumns: partCopy.cachedMeta.hasNonRawColumns,
+					approxBytes:      partCopy.cachedMeta.approxBytes,
+				}
+			}
+			gotVals, err := partCopy.scanColumnValues("adv_engine_id")
+			if err != nil {
+				t.Fatalf("scanColumnValues fallback: %v", err)
+			}
+			if len(gotVals) != len(wantVals) {
+				t.Fatalf("len=%d want %d", len(gotVals), len(wantVals))
+			}
+			for i := range wantVals {
+				if gotVals[i].Int16 != wantVals[i].Int16 || gotVals[i].Present != wantVals[i].Present {
+					t.Fatalf("row %d: got=%+v want=%+v", i, gotVals[i], wantVals[i])
+				}
+			}
+			if partCopy.detachedPayloads {
+				t.Fatalf("expected fallback to attach part and clear detachedPayloads")
+			}
+		})
+	}
+}

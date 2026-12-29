@@ -671,3 +671,281 @@ func TestColumnPartLayoutContractStoredBytesFieldFailsClosed(t *testing.T) {
 		t.Fatalf("stored bytes corruption err=%v want raw/stored mismatch", err)
 	}
 }
+
+func mustLayoutContractMixedInt64Image(t *testing.T, specs []struct {
+	enc  Encoding
+	comp Compression
+	base int64
+}) ColumnPartImage {
+	t.Helper()
+	const blockRows = 1024
+	totalRows := len(specs) * blockRows
+	blocks := make([]ColumnBlock, 0, len(specs))
+	blockDescs := make([]ColumnBlockDescriptor, 0, len(specs))
+	granules := make([]GranuleDescriptor, 0, len(specs))
+	marks := make([]SortKeyMark, 0, len(specs))
+
+	for i, sp := range specs {
+		vals := make([]int64, blockRows)
+		for j := range vals {
+			if sp.enc == EncodingInt64RLE {
+				vals[j] = sp.base + int64(j/256)*100
+			} else {
+				vals[j] = sp.base + int64(j)*7
+			}
+		}
+		g, err := NewGranuleBuilder(Config{Encoding: sp.enc, Compression: sp.comp}).BuildInt64(vals)
+		if err != nil {
+			t.Fatalf("block %d BuildInt64(%s,%s): %v", i, sp.enc, sp.comp, err)
+		}
+		if g.Encoding != sp.enc || g.Compression != sp.comp {
+			t.Fatalf("block %d got (%s,%s) want (%s,%s)", i, g.Encoding, g.Compression, sp.enc, sp.comp)
+		}
+		firstRow := i * blockRows
+		bd := ColumnBlockDescriptor{
+			FirstRow:     firstRow,
+			RowCount:     blockRows,
+			FirstGranule: i,
+			LastGranule:  i,
+			Encoding:     g.Encoding,
+			Compression:  g.Compression,
+			RawBytes:     g.RawBytes,
+			StoredBytes:  g.StoredBytes,
+		}
+		blocks = append(blocks, ColumnBlock{Descriptor: bd, Granule: g})
+		blockDescs = append(blockDescs, bd)
+		granules = append(granules, GranuleDescriptor{
+			Ordinal:     i,
+			FirstRow:    firstRow,
+			RowCount:    blockRows,
+			VisibleRows: blockRows,
+			MarkOrdinal: i,
+		})
+		marks = append(marks, SortKeyMark{
+			Rows:    blockRows,
+			Columns: []string{"v"},
+			Prefixes: []SortKeyPrefixSummary{{
+				Columns:        []string{"v"},
+				Lower:          SortKeyBound{Values: []int64{int64(firstRow)}},
+				UpperExclusive: SortKeyBound{Exclusive: true, Values: []int64{int64(firstRow + blockRows)}},
+			}},
+		})
+	}
+
+	locators := make(map[int64]RowLocator, totalRows)
+	for i := 0; i < totalRows; i++ {
+		locators[int64(i)] = RowLocator{
+			PrimaryID:      int64(i),
+			PartID:         190301,
+			PartRow:        i,
+			GranuleOrdinal: i / blockRows,
+			RowInGranule:   i % blockRows,
+		}
+	}
+
+	firstDef := ColumnDefinition{
+		Name:        "v",
+		Type:        ColumnTypeInt64,
+		Encoding:    specs[0].enc,
+		Compression: specs[0].comp,
+	}
+	part := &ColumnPart{
+		Locators: locators,
+		Marks:    marks,
+		Options: Options{
+			SchemaVersion:     1,
+			SchemaMode:        ColumnSchemaFixed,
+			Columns:           []ColumnDefinition{firstDef},
+			LogicalPrimaryKey: LogicalPrimaryKey{Columns: []string{"v"}},
+			SortKey:           SortKey{Columns: []SortKeyColumn{{Column: "v", Direction: SortKeyAsc, Nulls: SortKeyNullsLast}}},
+			PartPolicy:        ColumnPartPolicy{RowsPerGranule: blockRows, DefaultCodecBlockRows: blockRows},
+		},
+		Descriptor: ColumnPartDescriptor{
+			Version:           columnPartDescriptorVersion,
+			PartID:            190301,
+			SchemaVersion:     1,
+			RowCount:          totalRows,
+			VisibleRowCount:   totalRows,
+			LogicalPrimaryKey: []string{"v"},
+			SortKey:           []SortKeyColumn{{Column: "v", Direction: SortKeyAsc, Nulls: SortKeyNullsLast}},
+			Granules:          granules,
+			Columns: []ColumnPartColumnDescriptor{{
+				Name:   "v",
+				Type:   ColumnTypeInt64,
+				Blocks: blockDescs,
+			}},
+		},
+		Columns: map[string]ColumnPartColumn{
+			"v": {
+				Definition: firstDef,
+				Blocks:     blocks,
+			},
+		},
+	}
+	img, err := BuildColumnPartImage(part, ColumnPartImageOptions{
+		LayoutLogicalTypes: map[string]string{"v": "int64"},
+	})
+	if err != nil {
+		t.Fatalf("BuildColumnPartImage mixed int64: %v", err)
+	}
+	return img
+}
+
+func TestColumnPartLayoutContractLegacyV2MixedScalarInt64StreamingNormalized(t *testing.T) {
+	type blockSpec = struct {
+		enc  Encoding
+		comp Compression
+		base int64
+	}
+
+	// 1. Legacy v2 mixed scalar Int64 layouts where pre-#1746 writers persisted
+	// StreamingCertified=false must reopen cleanly and normalize effective
+	// StreamingCertified=true in cert.Contract.Columns and certification tallies.
+	legacyCases := []struct {
+		name  string
+		specs []blockSpec
+	}{
+		{
+			name: "raw_first_with_delta_and_pco",
+			specs: []blockSpec{
+				{enc: EncodingRawInt64, comp: CompressionNone, base: 0},
+				{enc: EncodingDeltaVarint, comp: CompressionNone, base: 10000},
+				{enc: EncodingPCO, comp: CompressionNone, base: 20000},
+			},
+		},
+		{
+			name: "raw_first_with_rle",
+			specs: []blockSpec{
+				{enc: EncodingRawInt64, comp: CompressionNone, base: 0},
+				{enc: EncodingInt64RLE, comp: CompressionNone, base: 10000},
+			},
+		},
+		{
+			name: "raw_first_with_compressed_raw",
+			specs: []blockSpec{
+				{enc: EncodingRawInt64, comp: CompressionNone, base: 0},
+				{enc: EncodingRawInt64, comp: CompressionZSTD, base: 10000},
+			},
+		},
+		{
+			name: "rle_first_with_uncompressed_raw",
+			specs: []blockSpec{
+				{enc: EncodingInt64RLE, comp: CompressionNone, base: 0},
+				{enc: EncodingRawInt64, comp: CompressionNone, base: 10000},
+			},
+		},
+		{
+			name: "delta_first_with_uncompressed_raw",
+			specs: []blockSpec{
+				{enc: EncodingDeltaVarint, comp: CompressionNone, base: 0},
+				{enc: EncodingRawInt64, comp: CompressionNone, base: 10000},
+			},
+		},
+	}
+
+	for _, tc := range legacyCases {
+		t.Run("accept_"+tc.name, func(t *testing.T) {
+			image := mustLayoutContractMixedInt64Image(t, tc.specs)
+			legacy := cloneColumnPartImageBytes(image)
+			contract := mustLayoutContractFromImage(t, legacy)
+			if contract.Version != 2 {
+				t.Fatalf("contract version=%d want 2", contract.Version)
+			}
+			col := mustLayoutContractColumnPtr(t, &contract, "v")
+			if col.DirectViewCertified || !col.StreamingCertified {
+				t.Fatalf("new writer flags direct=%v streaming=%v want (false,true)", col.DirectViewCertified, col.StreamingCertified)
+			}
+			col.StreamingCertified = false
+			replaceLayoutContract(t, &legacy, contract)
+
+			// Verify persisted bytes actually carry StreamingCertified=false.
+			decodedBefore := mustLayoutContractFromImage(t, legacy)
+			rawCol, ok := decodedBefore.Column("v")
+			if !ok || rawCol.StreamingCertified {
+				t.Fatalf("expected persisted legacy v2 contract StreamingCertified=false, got ok=%v streaming=%v", ok, rawCol.StreamingCertified)
+			}
+
+			cert, err := CertifyColumnPartLayoutContractFromImage(legacy)
+			if err != nil {
+				t.Fatalf("CertifyColumnPartLayoutContractFromImage(legacy v2 %s): %v", tc.name, err)
+			}
+			certCol, ok := cert.Column("v")
+			if !ok {
+				t.Fatalf("missing certified column v")
+			}
+			if certCol.DirectViewCertified {
+				t.Fatalf("expected DirectViewCertified=false")
+			}
+			if !certCol.StreamingCertified {
+				t.Fatalf("expected normalized StreamingCertified=true in cert.Contract.Columns")
+			}
+			if cert.StreamingCertified != 1 {
+				t.Fatalf("cert.StreamingCertified=%d want 1", cert.StreamingCertified)
+			}
+			if len(cert.CertificationFallback) != 0 {
+				t.Fatalf("cert.CertificationFallback=%v want empty", cert.CertificationFallback)
+			}
+
+			// Tampered other capability flags on the exact same legacy layout MUST still fail.
+			for _, bad := range []struct {
+				name string
+				edit func(*ColumnPartLayoutContractColumn)
+			}{
+				{"direct_true", func(c *ColumnPartLayoutContractColumn) { c.DirectViewCertified = true }},
+				{"stats_false", func(c *ColumnPartLayoutContractColumn) { c.StatsCertified = false }},
+				{"pruning_false", func(c *ColumnPartLayoutContractColumn) { c.PruningCertified = false }},
+			} {
+				corrupt := cloneColumnPartImageBytes(legacy)
+				c := mustLayoutContractFromImage(t, corrupt)
+				bad.edit(mustLayoutContractColumnPtr(t, &c, "v"))
+				replaceLayoutContract(t, &corrupt, c)
+				if _, err := CertifyColumnPartLayoutContractFromImage(corrupt); err == nil || !strings.Contains(err.Error(), "capability flags") {
+					t.Fatalf("%s tamper err=%v want capability flags error", bad.name, err)
+				}
+			}
+		})
+	}
+
+	// 2. Non-legacy layouts where pre-#1746 writers ALREADY stored StreamingCertified=true
+	// MUST continue to reject StreamingCertified=false fail-closed.
+	rejectCases := []struct {
+		name  string
+		specs []blockSpec
+	}{
+		{
+			name: "compressed_raw_first_with_uncompressed_raw",
+			specs: []blockSpec{
+				{enc: EncodingRawInt64, comp: CompressionZSTD, base: 0},
+				{enc: EncodingRawInt64, comp: CompressionNone, base: 10000},
+			},
+		},
+		{
+			name: "homogeneous_delta_and_pco_no_raw_block",
+			specs: []blockSpec{
+				{enc: EncodingDeltaVarint, comp: CompressionNone, base: 0},
+				{enc: EncodingPCO, comp: CompressionNone, base: 10000},
+			},
+		},
+		{
+			name: "all_rle_blocks",
+			specs: []blockSpec{
+				{enc: EncodingInt64RLE, comp: CompressionNone, base: 0},
+				{enc: EncodingInt64RLE, comp: CompressionNone, base: 10000},
+			},
+		},
+	}
+
+	for _, tc := range rejectCases {
+		t.Run("reject_"+tc.name, func(t *testing.T) {
+			image := mustLayoutContractMixedInt64Image(t, tc.specs)
+			corrupt := cloneColumnPartImageBytes(image)
+			contract := mustLayoutContractFromImage(t, corrupt)
+			col := mustLayoutContractColumnPtr(t, &contract, "v")
+			col.StreamingCertified = false
+			replaceLayoutContract(t, &corrupt, contract)
+			if _, err := CertifyColumnPartLayoutContractFromImage(corrupt); err == nil || !strings.Contains(err.Error(), "capability flags") {
+				t.Fatalf("reject %s err=%v want capability flags error", tc.name, err)
+			}
+		})
+	}
+}

@@ -641,3 +641,369 @@ func BenchmarkFilteredGroupedCount_RLEFilter(b *testing.B) {
 		})
 	}
 }
+
+func TestPFORCardinalityInferenceRejectsMalformedFraming(t *testing.T) {
+	makeGranule := func(rows int, payload []byte) EncodedGranule {
+		p := slices.Clone(payload)
+		return EncodedGranule{
+			Encoding:    EncodingUint32PFOR,
+			Compression: CompressionNone,
+			Rows:        rows,
+			RawBytes:    len(p),
+			StoredBytes: len(p),
+			PayloadRef:  PayloadRef{Kind: PayloadRefInline, Length: len(p)},
+			Payload:     p,
+		}
+	}
+	makeHeader := func(card uint32) []byte {
+		b := make([]byte, uint32PFORHeaderBytes)
+		b[0] = uint32PFORVersion
+		binary.LittleEndian.PutUint32(b[1:5], card)
+		return b
+	}
+	// Valid patched 3-row granule (b=3, maxBW=6, 2 patches).
+	buildValidPatched3 := func() []byte {
+		raw := makeHeader(64)
+		raw = append(raw, 3, 6)
+		raw = binary.LittleEndian.AppendUint16(raw, 2)
+		raw = append(raw, 0xD1, 0x00) // low 3-bit values [1,2,3], 7 zero pad bits
+		raw = binary.LittleEndian.AppendUint16(raw, 0)
+		raw = append(raw, 2)
+		raw = binary.LittleEndian.AppendUint16(raw, 2)
+		raw = append(raw, 5)
+		return raw
+	}
+
+	// Valid multi-chunk granule (rows=1030 => 2 chunks: 1024 + 6).
+	multiCodes := makeSkewedDictCodes(1030, 512, 1903)
+	multiValidRaw, err := EncodeUint32PFOR(multiCodes, 512)
+	if err != nil {
+		t.Fatalf("EncodeUint32PFOR multi: %v", err)
+	}
+
+	// Positive sanity: valid payloads parse exact cardinality (including rows=0 directly).
+	if got, err := parseUint32PFORCardinality(makeHeader(16), 0); err != nil || got != 16 {
+		t.Fatalf("parseUint32PFORCardinality(rows=0)=(%d,%v) want (16,nil)", got, err)
+	}
+	if _, err := parseUint32PFORCardinality(append(makeHeader(16), 0x00), 0); err == nil || !strings.Contains(err.Error(), "trailing bytes") {
+		t.Fatalf("parseUint32PFORCardinality(rows=0, trailing) err=%v want trailing bytes", err)
+	}
+	for _, valid := range []struct {
+		name     string
+		g        EncodedGranule
+		wantCard uint32
+	}{
+		{"patched_3_rows", makeGranule(3, buildValidPatched3()), 64},
+		{"multi_chunk_1030_rows", makeGranule(1030, multiValidRaw), 512},
+	} {
+		got, err := inferCodeCardinality([]EncodedGranule{valid.g}, 0)
+		if err != nil || got != valid.wantCard {
+			t.Fatalf("inferCodeCardinality(%s)=(%d,%v) want (%d,nil)", valid.name, got, err, valid.wantCard)
+		}
+	}
+
+	// Malformed PFOR framing cases: every one must fail deterministically in
+	// inferCodeCardinality AND in FilteredGroupedCountCodes(card=0) even when
+	// the filter granule is pruned by min/max metadata.
+	badCases := []struct {
+		name      string
+		g         EncodedGranule
+		errSubstr string
+	}{
+		{
+			name:      "header_only_missing_chunks",
+			g:         makeGranule(8, makeHeader(16)),
+			errSubstr: "truncated payload",
+		},
+		{
+			name:      "truncated_chunk_header",
+			g:         makeGranule(8, append(makeHeader(16), 3)),
+			errSubstr: "truncated payload",
+		},
+		{
+			name:      "truncated_packed_body",
+			g:         makeGranule(8, append(makeHeader(16), 4, 4, 0x00, 0x00)), // needs 4 packed bytes
+			errSubstr: "truncated payload",
+		},
+		{
+			name:      "truncated_second_chunk",
+			g:         makeGranule(1030, multiValidRaw[:len(multiValidRaw)-1]),
+			errSubstr: "truncated payload",
+		},
+		{
+			name:      "invalid_bitwidth_b_gt_maxBW",
+			g:         makeGranule(4, append(makeHeader(16), 5, 4, 0, 0, 0)),
+			errSubstr: "invalid bit widths",
+		},
+		{
+			name:      "invalid_bitwidth_gt_32",
+			g:         makeGranule(4, append(makeHeader(16), 33, 33)),
+			errSubstr: "invalid bit widths",
+		},
+		{
+			name:      "invalid_patch_count_zero",
+			g:         makeGranule(4, append(makeHeader(64), 2, 6, 0, 0, 0)),
+			errSubstr: "invalid patch count",
+		},
+		{
+			name:      "invalid_patch_count_gt_chunkLen",
+			g:         makeGranule(3, append(makeHeader(64), 2, 6, 4, 0, 0)),
+			errSubstr: "invalid patch count",
+		},
+		{
+			name: "patch_index_out_of_order",
+			g: func() EncodedGranule {
+				raw := buildValidPatched3()
+				// Swap patch indices so patch 0 has idx=2 and patch 1 has idx=0.
+				binary.LittleEndian.PutUint16(raw[11:13], 2)
+				binary.LittleEndian.PutUint16(raw[14:16], 0)
+				return makeGranule(3, raw)
+			}(),
+			errSubstr: "invalid patch index",
+		},
+		{
+			name: "patch_index_out_of_bounds",
+			g: func() EncodedGranule {
+				raw := buildValidPatched3()
+				binary.LittleEndian.PutUint16(raw[14:16], 3) // chunkLen=3
+				return makeGranule(3, raw)
+			}(),
+			errSubstr: "invalid patch index",
+		},
+		{
+			name: "zero_patch_residual",
+			g: func() EncodedGranule {
+				raw := buildValidPatched3()
+				raw[13] = 0
+				return makeGranule(3, raw)
+			}(),
+			errSubstr: "zero patch residual",
+		},
+		{
+			name: "nonzero_packed_padding",
+			g: func() EncodedGranule {
+				raw := buildValidPatched3()
+				raw[10] |= 0x80 // top padding bit in 9-bit packed stream
+				return makeGranule(3, raw)
+			}(),
+			errSubstr: "non-zero padding",
+		},
+		{
+			name: "residual_exceeds_resBits",
+			g: func() EncodedGranule {
+				raw := buildValidPatched3()
+				raw[13] = 8 // resBits=3 => max residual is 7
+				return makeGranule(3, raw)
+			}(),
+			errSubstr: "non-zero padding",
+		},
+		{
+			name: "patch_residual_exceeds_cardinality",
+			g: func() EncodedGranule {
+				raw := buildValidPatched3()
+				// Shrink cardinality to 20 while patch 1 has res=5, b=3 => 5<<3 = 40 >= 20.
+				binary.LittleEndian.PutUint32(raw[1:5], 20)
+				return makeGranule(3, raw)
+			}(),
+			errSubstr: "outside cardinality",
+		},
+		{
+			name:      "trailing_bytes_nonempty",
+			g:         makeGranule(3, append(buildValidPatched3(), 0x00)),
+			errSubstr: "trailing bytes",
+		},
+	}
+
+	var arena AggregateArena
+	for _, tc := range badCases {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := inferCodeCardinality([]EncodedGranule{tc.g}, 0); err == nil || !strings.Contains(err.Error(), tc.errSubstr) {
+				t.Fatalf("inferCodeCardinality(%s) err=%v want substring %q", tc.name, err, tc.errSubstr)
+			}
+			// Also test FilteredGroupedCountCodes with cardinality=0 and a
+			// filter granule pruned by min/max metadata (all 100s vs [1,2]).
+			filterVals := make([]int64, tc.g.Rows)
+			for i := range filterVals {
+				filterVals[i] = 100
+			}
+			filterG := buildInt64GranuleForTest(t, EncodingRawInt64, CompressionNone, filterVals)
+			if _, _, err := arena.FilteredGroupedCountCodes([]EncodedGranule{tc.g}, []EncodedGranule{filterG}, Int64RangePredicate{Low: 1, High: 2}, 0); err == nil || !strings.Contains(err.Error(), tc.errSubstr) {
+				t.Fatalf("FilteredGroupedCountCodes(pruned, card=0, %s) err=%v want substring %q", tc.name, err, tc.errSubstr)
+			}
+		})
+	}
+}
+
+func TestPFORCodeSelectionPreservesAliasingReaderScratch(t *testing.T) {
+	queryGranuleLow := buildCodeGranuleForTest(t, EncodingLowCardinalityUint32, CompressionNone, []uint32{1, 1, 3, 1}, 8)
+	queryGranulePFOR := buildCodeGranuleForTest(t, EncodingUint32PFOR, CompressionNone, []uint32{1, 1, 3, 1}, 8)
+
+	targetNone := buildCodeGranuleForTest(t, EncodingUint32PFOR, CompressionNone, []uint32{2, 2, 0, 2}, 8)
+	targetPartial := buildCodeGranuleForTest(t, EncodingUint32PFOR, CompressionNone, []uint32{1, 2, 0, 3}, 8)
+	targetZSTD := buildCodeGranuleForTest(t, EncodingUint32PFOR, CompressionZSTD, []uint32{1, 2, 0, 3}, 8)
+
+	allSel, err := NewAllRowSelection(4)
+	if err != nil {
+		t.Fatalf("NewAllRowSelection: %v", err)
+	}
+
+	cases := []struct {
+		name      string
+		queryG    EncodedGranule
+		targetG   EncodedGranule
+		wantCount int
+		wantRows  []int
+	}{
+		{"low_query_vs_disjoint_pfor", queryGranuleLow, targetNone, 0, nil},
+		{"pfor_query_vs_disjoint_pfor", queryGranulePFOR, targetNone, 0, nil},
+		{"low_query_vs_partial_pfor", queryGranuleLow, targetPartial, 2, []int{0, 3}},
+		{"pfor_query_vs_partial_pfor", queryGranulePFOR, targetPartial, 2, []int{0, 3}},
+		{"pfor_query_vs_compressed_pfor", queryGranulePFOR, targetZSTD, 2, []int{0, 3}},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var gr GranuleReader
+			var scratch Uint32CodeSelectionScratch
+
+			// CountUint32CodesIn with codes aliasing gr.codes.
+			queryCodes, err := gr.DecodeUint32Codes(tc.queryG)
+			if err != nil {
+				t.Fatalf("DecodeUint32Codes: %v", err)
+			}
+			gotCount, err := gr.CountUint32CodesIn(tc.targetG, allSel, queryCodes, &scratch)
+			if err != nil {
+				t.Fatalf("CountUint32CodesIn: %v", err)
+			}
+			if gotCount != tc.wantCount {
+				t.Fatalf("CountUint32CodesIn(aliasing)=%d want %d", gotCount, tc.wantCount)
+			}
+
+			// SelectUint32CodesIn with codes aliasing gr.codes.
+			queryCodes, err = gr.DecodeUint32Codes(tc.queryG)
+			if err != nil {
+				t.Fatalf("DecodeUint32Codes: %v", err)
+			}
+			gotSel, err := gr.SelectUint32CodesIn(tc.targetG, allSel, queryCodes, &scratch)
+			if err != nil {
+				t.Fatalf("SelectUint32CodesIn: %v", err)
+			}
+			var gotRows []int
+			for row := 0; row < 4; row++ {
+				if gotSel.Contains(row) {
+					gotRows = append(gotRows, row)
+				}
+			}
+			if !slices.Equal(gotRows, tc.wantRows) {
+				t.Fatalf("SelectUint32CodesIn(aliasing) rows=%v want %v", gotRows, tc.wantRows)
+			}
+		})
+	}
+
+	// Verify 0 heap allocations on the warmed non-aliasing hot path for both IN predicates.
+	t.Run("zero_allocs_non_aliasing_hot_path", func(t *testing.T) {
+		pforCodes := makeSkewedDictCodes(1024, 64, 42)
+		pforG := buildCodeGranuleForTest(t, EncodingUint32PFOR, CompressionNone, pforCodes, 64)
+		selAll, err := NewAllRowSelection(len(pforCodes))
+		if err != nil {
+			t.Fatalf("NewAllRowSelection: %v", err)
+		}
+		query := []uint32{1, 3, 7, 15}
+		var gr GranuleReader
+		var scratch Uint32CodeSelectionScratch
+		if _, err := gr.CountUint32CodesIn(pforG, selAll, query, &scratch); err != nil {
+			t.Fatalf("warm CountUint32CodesIn: %v", err)
+		}
+		if _, err := gr.SelectUint32CodesIn(pforG, selAll, query, &scratch); err != nil {
+			t.Fatalf("warm SelectUint32CodesIn: %v", err)
+		}
+		if allocs := testing.AllocsPerRun(100, func() {
+			if _, err := gr.CountUint32CodesIn(pforG, selAll, query, &scratch); err != nil {
+				t.Fatalf("CountUint32CodesIn: %v", err)
+			}
+		}); allocs != 0 {
+			t.Fatalf("CountUint32CodesIn allocs/run=%v want 0", allocs)
+		}
+		if allocs := testing.AllocsPerRun(100, func() {
+			if _, err := gr.SelectUint32CodesIn(pforG, selAll, query, &scratch); err != nil {
+				t.Fatalf("SelectUint32CodesIn: %v", err)
+			}
+		}); allocs != 0 {
+			t.Fatalf("SelectUint32CodesIn allocs/run=%v want 0", allocs)
+		}
+	})
+}
+
+func TestPFORCardinalityInferenceRejectsOutOfRangeCodesWhenGranulePruned(t *testing.T) {
+	// Filter granule whose MinMax [100, 100] is pruned by predicate [1, 10],
+	// ensuring FilteredGroupedCountCodes relies on cardinality inference to
+	// fail closed on corrupt PFOR codes.
+	prunedFilter := buildInt64GranuleForTest(t, EncodingRawInt64, CompressionNone, []int64{100, 100, 100, 100})
+	prunedPred := Int64RangePredicate{Low: 1, High: 10}
+
+	makePFORGranule := func(payload []byte) EncodedGranule {
+		return EncodedGranule{
+			Encoding:    EncodingUint32PFOR,
+			Compression: CompressionNone,
+			Rows:        4,
+			RawBytes:    len(payload),
+			StoredBytes: len(payload),
+			Payload:     payload,
+		}
+	}
+
+	// Case 1: unpatched chunk (b=3, maxBW=3, cardinality=6) with row 1 = 6 >= cardinality.
+	unpatched := make([]byte, 0, 16)
+	unpatched = append(unpatched, uint32PFORVersion)
+	unpatched = binary.LittleEndian.AppendUint32(unpatched, 6)
+	unpatched = append(unpatched, 3, 3) // b=3, maxBW=3
+	unpatched = packUint32Bits(unpatched, []uint32{0, 6, 1, 2}, 3)
+
+	// Case 2: patched chunk (b=2, maxBW=3, cardinality=6) where row 2 has lowBits=2
+	// and patch residual=1: shifted (1<<2=4) < 6, but reconstructed (2 | 4 = 6) >= 6.
+	patched := make([]byte, 0, 16)
+	patched = append(patched, uint32PFORVersion)
+	patched = binary.LittleEndian.AppendUint32(patched, 6)
+	patched = append(patched, 2, 3)       // b=2, maxBW=3
+	patched = append(patched, 1, 0)       // patchCount=1
+	patched = packUint32Bits(patched, []uint32{0, 1, 2, 3}, 2)
+	patched = append(patched, 2, 0, 1)    // idx=2, residual=1 (resBytes=1)
+
+	for _, tc := range []struct {
+		name    string
+		payload []byte
+	}{
+		{"unpatched_code_out_of_range", unpatched},
+		{"patched_reconstructed_code_out_of_range", patched},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := parseUint32PFORCardinality(tc.payload, 4); err == nil {
+				t.Fatalf("parseUint32PFORCardinality(%s) = nil, want out-of-range error", tc.name)
+			}
+			var arena AggregateArena
+			g := makePFORGranule(tc.payload)
+			if _, _, err := arena.FilteredGroupedCountCodes([]EncodedGranule{g}, []EncodedGranule{prunedFilter}, prunedPred, 0); err == nil {
+				t.Fatalf("FilteredGroupedCountCodes(%s, pruned) = nil, want out-of-range error", tc.name)
+			}
+		})
+	}
+
+	// Sanity: valid patched chunk with reconstructed code 5 < cardinality 6 passes with 0 allocs.
+	validPatched := make([]byte, 0, 16)
+	validPatched = append(validPatched, uint32PFORVersion)
+	validPatched = binary.LittleEndian.AppendUint32(validPatched, 6)
+	validPatched = append(validPatched, 2, 3)
+	validPatched = append(validPatched, 1, 0)
+	validPatched = packUint32Bits(validPatched, []uint32{0, 1, 1, 3}, 2) // idx=2 has low=1, res=1 => 5 < 6
+	validPatched = append(validPatched, 2, 0, 1)
+	if card, err := parseUint32PFORCardinality(validPatched, 4); err != nil || card != 6 {
+		t.Fatalf("parseUint32PFORCardinality(valid) = (%d, %v), want (6, nil)", card, err)
+	}
+	if allocs := testing.AllocsPerRun(100, func() {
+		if _, err := parseUint32PFORCardinality(validPatched, 4); err != nil {
+			t.Fatalf("parseUint32PFORCardinality(valid): %v", err)
+		}
+	}); allocs != 0 {
+		t.Fatalf("parseUint32PFORCardinality allocs/run=%v want 0", allocs)
+	}
+}

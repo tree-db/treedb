@@ -158,6 +158,7 @@ func execInsertLocked(ctx context.Context, mgr *collections.CollectionManager, s
 		}
 		copied := *stmt
 		copied.Columns = schemaCols
+		copied.ColumnsQuoted = allTrueSlice(len(schemaCols))
 		effectiveStmt = &copied
 	} else if selectColCount >= 0 && selectColCount != len(stmt.Columns) {
 		return 0, fmt.Errorf("%w: INSERT SELECT column count %d does not match target column count %d", ErrSyntax, selectColCount, len(stmt.Columns))

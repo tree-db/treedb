@@ -697,6 +697,7 @@ func planPartitionedInsert(
 		}
 		copied := *stmt
 		copied.Columns = schemaCols
+		copied.ColumnsQuoted = allTrueSlice(len(schemaCols))
 		effectiveStmt = &copied
 	} else if selectColCount >= 0 && selectColCount != len(stmt.Columns) {
 		return nil, parentMeta, nil, nil, nil, fmt.Errorf("%w: INSERT SELECT column count %d does not match target column count %d", ErrSyntax, selectColCount, len(stmt.Columns))

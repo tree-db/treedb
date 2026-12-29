@@ -398,6 +398,14 @@ func resolveDocAssignmentColumn(dc *collections.DocumentConstraints, colName str
 	return colName
 }
 
+func allTrueSlice(n int) []bool {
+	out := make([]bool, n)
+	for i := range out {
+		out[i] = true
+	}
+	return out
+}
+
 func hasUint64DocIncOp(ops []compiledUpdateOp) bool {
 	for _, op := range ops {
 		if op.Kind == updateOpInc && op.RowCol != nil && op.RowCol.Type == collections.RowColUint64 {
@@ -454,23 +462,42 @@ func applyTemplateV1JSONUpdateBatch(
 				if m == nil {
 					m = make(map[string]any)
 				}
+				origPresent := make([]bool, len(rowOps))
+				for i, op := range rowOps {
+					if op.Kind != updateOpInc {
+						origPresent[i] = true
+						continue
+					}
+					if ov, ok := getNestedMap(m, op.Path); ok && ov != nil {
+						origPresent[i] = true
+					}
+				}
 				if aErr := applyOpsToMap(m, rowOps); aErr != nil {
 					return nil, false, aErr
 				}
 				patches := make([]collections.TemplateV1FieldPatch, 0, len(rowOps))
-				for _, op := range rowOps {
-					if op.Kind == updateOpInc && op.RowCol != nil && op.RowCol.Type == collections.RowColUint64 {
+				for i, op := range rowOps {
+					if op.Kind == updateOpInc {
+						if !origPresent[i] {
+							continue
+						}
 						val, found := getNestedMap(m, op.Path)
-						if !found {
+						if !found || val == nil {
 							continue
 						}
 						switch v := val.(type) {
 						case uint64:
 							patches = append(patches, collections.PatchSetUint64(op.Path, v))
 						case int64:
-							patches = append(patches, collections.PatchSetUint64(op.Path, uint64(v)))
+							if op.RowCol != nil && op.RowCol.Type == collections.RowColUint64 {
+								patches = append(patches, collections.PatchSetUint64(op.Path, uint64(v)))
+							} else {
+								patches = append(patches, collections.PatchSetInt64(op.Path, v))
+							}
 						case float64:
 							patches = append(patches, collections.PatchSetFloat64(op.Path, v))
+						case json.Number:
+							patches = append(patches, collections.PatchSetJSONNumber(op.Path, v.String()))
 						}
 						continue
 					}

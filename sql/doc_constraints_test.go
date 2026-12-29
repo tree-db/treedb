@@ -1786,6 +1786,69 @@ func TestDocConstraintsReviewRound2(t *testing.T) {
 					t.Fatalf("ub_mid after %d concurrent +1 = %d err=%v, want %d", nWorkers, gotU, err, wantU)
 				}
 			}
+
+			// #20 (PRRT_kwDOWSOVKs7J0oIr): Positional INSERT preserves quoted column case (ordinary, tx, RETURNING, ON CONFLICT).
+			if _, err := db.ExecContext(ctx, fmt.Sprintf(`CREATE TABLE pos_case (id BIGINT PRIMARY KEY, a BIGINT NOT NULL DEFAULT 1, "A" BIGINT NOT NULL DEFAULT 2) ENGINE = document%s`, tc.withOpt)); err != nil {
+				t.Fatalf("CREATE pos_case: %v", err)
+			}
+			if _, err := db.ExecContext(ctx, `INSERT INTO pos_case VALUES (1, 7, 8)`); err != nil {
+				t.Fatalf("positional INSERT ordinary: %v", err)
+			}
+			var pa, pA int64
+			if err := db.QueryRowContext(ctx, `SELECT a, "A" FROM pos_case WHERE id = 1`).Scan(&pa, &pA); err != nil || pa != 7 || pA != 8 {
+				t.Fatalf("pos_case(1) = (%d, %d) err=%v, want (7, 8)", pa, pA, err)
+			}
+			txPos, err := db.BeginTx(ctx, nil)
+			if err != nil {
+				t.Fatalf("BeginTx pos_case: %v", err)
+			}
+			if _, err := txPos.ExecContext(ctx, `INSERT INTO pos_case VALUES (2, 17, 18)`); err != nil {
+				_ = txPos.Rollback()
+				t.Fatalf("positional INSERT in tx: %v", err)
+			}
+			if err := txPos.Commit(); err != nil {
+				t.Fatalf("Commit pos_case: %v", err)
+			}
+			if err := db.QueryRowContext(ctx, `SELECT a, "A" FROM pos_case WHERE id = 2`).Scan(&pa, &pA); err != nil || pa != 17 || pA != 18 {
+				t.Fatalf("pos_case(2) = (%d, %d) err=%v, want (17, 18)", pa, pA, err)
+			}
+			if err := db.QueryRowContext(ctx, `INSERT INTO pos_case VALUES (3, 27, 28) RETURNING a, "A"`).Scan(&pa, &pA); err != nil || pa != 27 || pA != 28 {
+				t.Fatalf("positional INSERT RETURNING = (%d, %d) err=%v, want (27, 28)", pa, pA, err)
+			}
+			if _, err := db.ExecContext(ctx, `INSERT INTO pos_case VALUES (4, 37, 38) ON CONFLICT (id) DO NOTHING`); err != nil {
+				t.Fatalf("positional INSERT ON CONFLICT: %v", err)
+			}
+			if err := db.QueryRowContext(ctx, `SELECT a, "A" FROM pos_case WHERE id = 4`).Scan(&pa, &pA); err != nil || pa != 37 || pA != 38 {
+				t.Fatalf("pos_case(4) = (%d, %d) err=%v, want (37, 38)", pa, pA, err)
+			}
+
+			// #21 (PRRT_kwDOWSOVKs7J0oIv): template-v1 UBIGINT inc alongside missing/NULL sibling inc leaves sibling missing/NULL.
+			if tc.format == collections.DocumentFormatTemplateV1 {
+				if _, err := db.ExecContext(ctx, fmt.Sprintf(`CREATE TABLE ub_sib (id BIGINT PRIMARY KEY, u UBIGINT NOT NULL, s BIGINT) ENGINE = document%s`, tc.withOpt)); err != nil {
+					t.Fatalf("CREATE ub_sib: %v", err)
+				}
+				if _, err := db.ExecContext(ctx, `INSERT INTO ub_sib (id, u) VALUES (1, 9223372036854775807)`); err != nil {
+					t.Fatalf("INSERT ub_sib(1): %v", err)
+				}
+				if _, err := db.ExecContext(ctx, `INSERT INTO ub_sib (id, u, s) VALUES (2, 9223372036854775807, NULL)`); err != nil {
+					t.Fatalf("INSERT ub_sib(2): %v", err)
+				}
+				if _, err := db.ExecContext(ctx, `UPDATE ub_sib SET u = u + 1, s = s + 1`); err != nil {
+					t.Fatalf("UPDATE ub_sib: %v", err)
+				}
+				for _, id := range []int64{1, 2} {
+					var (
+						uVal uint64
+						sVal stdsql.NullInt64
+					)
+					if err := db.QueryRowContext(ctx, fmt.Sprintf(`SELECT u, s FROM ub_sib WHERE id = %d`, id)).Scan(&uVal, &sVal); err != nil {
+						t.Fatalf("SELECT ub_sib(%d): %v", id, err)
+					}
+					if uVal != uint64(math.MaxInt64)+1 || sVal.Valid {
+						t.Fatalf("ub_sib(%d) = (u=%d, s=%+v), want (u=%d, s=NULL/missing)", id, uVal, sVal, uint64(math.MaxInt64)+1)
+					}
+				}
+			}
 		})
 	}
 }

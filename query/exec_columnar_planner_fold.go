@@ -693,6 +693,9 @@ func (cp *CompiledPlan) tryExecColumnarGroupByLimitEarlyExit(
 
 	zonePreds := cp.extractColumnarZonePredicates()
 	fastFilter, hasFastFilter := compileColumnarFastFilter(cp.filterExpr)
+	if cp.filterExpr != nil && !hasFastFilter && !isInfallibleRadixExpr(cp.filterExpr) {
+		zonePreds = nil
+	}
 	singleKeySlot := -1
 	if len(cp.groupKeys) == 1 && len(cp.preProject) == 0 {
 		singleKeySlot = cp.groupKeys[0].fastSlot

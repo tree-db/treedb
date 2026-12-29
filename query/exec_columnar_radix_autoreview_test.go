@@ -2505,3 +2505,148 @@ func TestRadixChunkedPair5Scatter_ReusesOpenCursorsAcrossChunks(t *testing.T) {
 		})
 	}
 }
+
+func TestColumnarMixedFilter_InfallibleInListKeepsPruningAndGroupByLimitEarlyExitGuardsFallibleZonePruning(t *testing.T) {
+	ctx := context.Background()
+	d, cleanup, err := treedb.OpenBackendWithCachedLeafLog(treedb.Options{Dir: t.TempDir()})
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	defer func() {
+		_ = d.Close()
+		cleanup()
+	}()
+	mgr := collections.NewCollectionManager(d)
+	var colOpts collections.CollectionOptions
+	if err := json.Unmarshal([]byte(`{
+		"document_format": "json",
+		"primary_layout": "column_shredded",
+		"column_store": {
+			"enabled": true,
+			"retained_payload": "non-column",
+			"profile_support": "benchmark-relaxed",
+			"columns": [
+				{"name": "tag", "path": "tag", "value_type": "string", "dictionary": true, "nullable": false, "owner": "typed_column_part"},
+				{"name": "grp", "path": "grp", "value_type": "int64", "nullable": false, "owner": "typed_column_part"},
+				{"name": "x", "path": "x", "value_type": "int64", "nullable": false, "owner": "typed_column_part"}
+			]
+		}
+	}`), &colOpts); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if _, err := mgr.CreateCollection(&collections.CollectionMeta{Name: "mixed_filter_guard", Options: colOpts}); err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	col, err := mgr.OpenCollection("mixed_filter_guard")
+	if err != nil {
+		t.Fatalf("open col: %v", err)
+	}
+
+	// Part 1: all rows have tag="skip", with an overflowing x=9223372036854775807
+	// so any fallible arithmetic predicate (x * x > 0) MUST visit this part rather
+	// than pruning it via tag="keep".
+	var ids1, docs1 [][]byte
+	for i := 0; i < 64; i++ {
+		x := int64(i + 1)
+		if i == 10 {
+			x = int64(1<<63 - 1)
+		}
+		ids1 = append(ids1, []byte(fmt.Sprintf("p1-%03d", i)))
+		docs1 = append(docs1, []byte(fmt.Sprintf(`{"tag":"skip","grp":%d,"x":%d}`, i%5, x)))
+	}
+	if _, err := col.InsertBatch(ids1, docs1); err != nil {
+		t.Fatalf("InsertBatch part1: %v", err)
+	}
+	// Part 2: all rows have tag="keep" with small safe x values.
+	var ids2, docs2 [][]byte
+	for i := 0; i < 64; i++ {
+		ids2 = append(ids2, []byte(fmt.Sprintf("p2-%03d", i)))
+		docs2 = append(docs2, []byte(fmt.Sprintf(`{"tag":"keep","grp":%d,"x":%d}`, i%4, i%3)))
+	}
+	if _, err := col.InsertBatch(ids2, docs2); err != nil {
+		t.Fatalf("InsertBatch part2: %v", err)
+	}
+
+	opts := QueryOptions{NullSemantics: NullSemanticsSQL, Workers: 2}
+
+	// 1. Mixed filter with NULL-containing IN list (`tag = 'keep' AND x IN (1, NULL)`):
+	// IN with direct column child is infallible, so zone pruning on `tag = 'keep'`
+	// MUST remain active while preserving exact SQL result parity.
+	inNullFilter := And(
+		Eq(Field("tag"), Lit(StringValue("keep"))),
+		In(Field("x"), Int64Value(1), NullValue()),
+	)
+	for _, tc := range []struct {
+		name string
+		plan QueryPlan
+	}{
+		{
+			name: "row_scan",
+			plan: QueryPlan{
+				Filter:      inNullFilter,
+				PostProject: []NamedExpr{{Name: "grp", Expr: Field("grp")}},
+			},
+		},
+		{
+			name: "groupby_count",
+			plan: QueryPlan{
+				Filter: inNullFilter,
+				GroupBy: &GroupBySpec{
+					Keys: []NamedExpr{{Name: "grp", Expr: Field("grp")}},
+					Aggs: []AggSpec{{Name: "c", Op: AggCountStar}},
+				},
+			},
+		},
+	} {
+		t.Run("infallible_in_null_"+tc.name, func(t *testing.T) {
+			cp, err := Compile(col, mgr, tc.plan, opts)
+			if err != nil {
+				t.Fatalf("Compile: %v", err)
+			}
+			res, err := cp.Execute(ctx)
+			if err != nil {
+				t.Fatalf("Execute: %v", err)
+			}
+			if res.Stats.PartsPruned == 0 {
+				t.Fatalf("expected tag='keep' zone pruning to stay active with infallible IN (1, NULL) residual, got PartsPruned=0 (PartsTotal=%d)", res.Stats.PartsTotal)
+			}
+			if tc.name == "row_scan" {
+				// Part 2 has 64 rows with x = i%3 -> 21 rows have x == 1.
+				if len(res.Rows) != 21 {
+					t.Fatalf("row_scan len=%d, want 21", len(res.Rows))
+				}
+			} else {
+				var total int64
+				for _, r := range res.Rows {
+					total += r.Values[1].I64
+				}
+				if total != 21 {
+					t.Fatalf("groupby_count total=%d, want 21", total)
+				}
+			}
+		})
+	}
+
+	// 2. GROUP BY grp LIMIT 10 (no aggs -> early-exit path in exec_columnar_planner_fold.go)
+	// with fallible `x * x > 0 AND tag = 'keep'`: zone pruning MUST be disabled so the
+	// overflowing row in Part 1 (`tag = 'skip'`) still triggers an arithmetic overflow error.
+	t.Run("groupby_limit_early_exit_fallible_zone_guard", func(t *testing.T) {
+		falliblePlan := QueryPlan{
+			Filter: And(
+				Gt(Bin(OpMul, Field("x"), Field("x")), Lit(Int64Value(0))),
+				Eq(Field("tag"), Lit(StringValue("keep"))),
+			),
+			GroupBy: &GroupBySpec{
+				Keys: []NamedExpr{{Name: "grp", Expr: Field("grp")}},
+			},
+			Limit: 10,
+		}
+		cp, err := Compile(col, mgr, falliblePlan, opts)
+		if err != nil {
+			t.Fatalf("Compile: %v", err)
+		}
+		if _, err := cp.Execute(ctx); err == nil {
+			t.Fatalf("expected arithmetic overflow error from Part 1 row rather than zone-pruning Part 1 on GROUP BY LIMIT early-exit path")
+		}
+	})
+}

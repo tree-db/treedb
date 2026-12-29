@@ -11761,6 +11761,8 @@ func isInfallibleRadixExpr(e *CompiledExpr) bool {
 		default:
 			return false
 		}
+	case ExprInList, ExprLike:
+		return isInfallibleRadixExpr(e.child)
 	case ExprBinary:
 		switch e.binOp {
 		case OpEq, OpNeq, OpLt, OpLte, OpGt, OpGte,

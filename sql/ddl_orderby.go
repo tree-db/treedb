@@ -303,13 +303,56 @@ func formatShowCreateTableWithProfile(meta collections.CollectionMeta, profile c
 	return formatShowCreateTableWithProfileAndDefault(meta, profile, collections.CompressionBalanceAuto)
 }
 
+func formatPreservedShowCreateDeclaredType(raw string) (string, bool) {
+	d := strings.ToUpper(strings.Join(strings.Fields(raw), " "))
+	if d == "" {
+		return "", false
+	}
+	switch d {
+	case "INTEGER", "INT", "SMALLINT", "BIGINT",
+		"REAL", "FLOAT4", "DOUBLE PRECISION",
+		"BOOLEAN", "TEXT", "VARCHAR", "CHAR",
+		"JSON", "JSONB", "DATE", "UUID",
+		"TIMESTAMP", "TIMESTAMPTZ":
+		return d, true
+	}
+	if strings.HasSuffix(d, ")") {
+		for _, prefix := range []string{"VARCHAR(", "CHAR(", "TIMESTAMP(", "TIMESTAMPTZ("} {
+			if strings.HasPrefix(d, prefix) {
+				inner := strings.TrimSpace(d[len(prefix) : len(d)-1])
+				if inner != "" {
+					allDigits := true
+					for i := 0; i < len(inner); i++ {
+						if inner[i] < '0' || inner[i] > '9' {
+							allDigits = false
+							break
+						}
+					}
+					if allDigits {
+						return prefix + inner + ")", true
+					}
+				}
+			}
+		}
+	}
+	return "", false
+}
+
 func formatShowCreateRowColumnDef(col collections.RowColumnDef, vectorDimsByCol map[string]int) string {
+	return formatShowCreateRowColumnDefWithOptions(col, vectorDimsByCol, false)
+}
+
+func formatShowCreateRowColumnDefWithOptions(col collections.RowColumnDef, vectorDimsByCol map[string]int, preserveDeclaredType bool) string {
 	typeStr := formatSQLColumnTypeForShowCreate(col.Type, col.ArrayElementType)
 	if col.AutoIncrement && col.Type == collections.RowColInt64 {
 		typeStr = "BIGSERIAL"
 	} else if col.Type == collections.RowColFloat32Vector {
 		if dim := vectorDimsByCol[col.Name]; dim > 0 {
 			typeStr = fmt.Sprintf("VECTOR(%d)", dim)
+		}
+	} else if preserveDeclaredType && col.ArrayElementType == "" && col.DeclaredType != "" {
+		if preserved, ok := formatPreservedShowCreateDeclaredType(col.DeclaredType); ok {
+			typeStr = preserved
 		}
 	} else if col.Type == collections.RowColString && col.ArrayElementType == "" && col.DeclaredType != "" {
 		d := strings.ToUpper(strings.TrimSpace(col.DeclaredType))
@@ -437,7 +480,7 @@ func formatShowCreateTableWithProfileAndDefault(meta collections.CollectionMeta,
 		colDefs = append(colDefs, formatShowCreateUniqueConstraints(meta.Indexes)...)
 	} else if meta.Options.DocumentConstraints != nil && len(meta.Options.DocumentConstraints.Columns) > 0 {
 		for _, cc := range meta.Options.DocumentConstraints.Columns {
-			colDefs = append(colDefs, formatShowCreateRowColumnDef(cc.ToRowColumnDef(), vectorDimsByCol))
+			colDefs = append(colDefs, formatShowCreateRowColumnDefWithOptions(cc.ToRowColumnDef(), vectorDimsByCol, true))
 		}
 		colDefs = append(colDefs, formatShowCreateUniqueConstraints(meta.Indexes)...)
 	} else if layoutErr == nil && len(layout.Fields) > 0 {

@@ -1,6 +1,7 @@
 package sql
 
 import (
+	"bytes"
 	"context"
 	"database/sql/driver"
 	"encoding/json"
@@ -12,6 +13,7 @@ import (
 	"time"
 
 	"go.mongodb.org/mongo-driver/v2/bson"
+	"go.mongodb.org/mongo-driver/v2/x/bsonx/bsoncore"
 	"treedb.dev/collections"
 	"treedb.dev/query"
 )
@@ -927,27 +929,39 @@ func (c *sqlConn) execAlterTableAddColumnInTx(ctx context.Context, stmt *AlterTa
 				docNonEmptyChecked = true
 				return docNonEmpty, nil
 			}
-			if !colDef.Nullable {
-				nonEmpty, nErr := checkDocNonEmpty()
-				if nErr != nil {
-					return nil, nErr
-				}
-				if nonEmpty {
-					if colDef.AutoIncrement {
-						return nil, fmt.Errorf("treedb/sql: cannot add SERIAL/auto-increment column %q to non-empty ENGINE = document table %q", colDef.Name, stmt.Table)
-					}
-					return nil, fmt.Errorf("treedb/sql: cannot add NOT NULL column %q without default to non-empty table %q", colDef.Name, stmt.Table)
-				}
-			}
+			var domainDefault query.Value
+			hasDomainDefault := false
 			if isUserType && colUT.Kind == UserTypeDomain {
 				nonEmpty, nErr := checkDocNonEmpty()
 				if nErr != nil {
 					return nil, nErr
 				}
 				if nonEmpty {
-					if _, dErr := evalDomainDefaultQueryValueAndValidateContext(ctx, colUT, c.connector.mgr); dErr != nil {
+					dv, dErr := evalDomainDefaultQueryValueAndValidateContext(ctx, colUT, c.connector.mgr)
+					if dErr != nil {
 						return nil, dErr
 					}
+					if !dv.IsNullOrMissing() {
+						domainDefault = dv
+						hasDomainDefault = true
+					}
+				}
+			}
+			if !colDef.Nullable {
+				nonEmpty, nErr := checkDocNonEmpty()
+				if nErr != nil {
+					return nil, nErr
+				}
+				if nonEmpty && !hasDomainDefault {
+					if colDef.AutoIncrement {
+						return nil, fmt.Errorf("treedb/sql: cannot add SERIAL/auto-increment column %q to non-empty ENGINE = document table %q", colDef.Name, stmt.Table)
+					}
+					return nil, fmt.Errorf("treedb/sql: cannot add NOT NULL column %q without default to non-empty table %q", colDef.Name, stmt.Table)
+				}
+			}
+			if hasDomainDefault {
+				if err := c.stageDocumentColumnDefaultBackfillInTx(ctx, stmt.Table, meta, colDef.Name, domainDefault); err != nil {
+					return nil, err
 				}
 			}
 			extended := make([]string, len(existingDeclared)+1)
@@ -1869,11 +1883,17 @@ func (c *sqlConn) commitActiveTxWithDDL(
 				return schemaErr("42P07", "relation %q already exists", st.Name)
 			}
 		} else if st.ExistedInSnap {
-			if err := tx.CheckCollectionUnchanged(st.Name); err != nil {
+			var chkErr error
+			if st.SchemaAltered && !st.StagedDropped {
+				chkErr = tx.CheckCollectionSnapshotFresh(st.Name)
+			} else {
+				chkErr = tx.CheckCollectionUnchanged(st.Name)
+			}
+			if chkErr != nil {
 				releaseStagedRefs()
 				cleanupRolledBackSerialSequencesLocked(mgr, tx)
 				_ = tx.Abort()
-				return err
+				return chkErr
 			}
 		}
 	}
@@ -2717,6 +2737,8 @@ func lockRelationCreates(ctx context.Context, mgr *collections.CollectionManager
 		} else if st.StagedCreated {
 			tables[st.Name] = true
 			names = append(names, st.Name)
+		} else if st.SchemaAltered && st.ExistedInSnap {
+			names = append(names, st.Name)
 		}
 	}
 	// Physical table DDL and view documents publish separately. Reject a
@@ -2748,11 +2770,13 @@ func lockRelationCreates(ctx context.Context, mgr *collections.CollectionManager
 			if !staged {
 				taken, err = tableExists(mgr, name)
 			}
-		} else if _, dropped := views[name]; !dropped {
-			var rec []byte
-			// Do not consult the transaction snapshot for the competing name.
-			rec, err = readViewRecord(nil, mgr, name)
-			taken = len(rec) > 0
+		} else if tables[name] {
+			if _, dropped := views[name]; !dropped {
+				var rec []byte
+				// Do not consult the transaction snapshot for the competing name.
+				rec, err = readViewRecord(nil, mgr, name)
+				taken = len(rec) > 0
+			}
 		}
 		if err != nil {
 			release()
@@ -2764,4 +2788,149 @@ func lockRelationCreates(ctx context.Context, mgr *collections.CollectionManager
 		}
 	}
 	return release, nil
+}
+
+// stageDocumentColumnDefaultBackfillInTx backfills colName with defaultVal on
+// every snapshot+RYOW-visible document in table and stages the rewritten
+// documents into c.activeTx (and c.stagedTemplateJSON for template-v1) so both
+// in-tx reads before commit and commit-time stageAndSwapTxTable observe the
+// default while ROLLBACK leaves committed rows untouched.
+func (c *sqlConn) stageDocumentColumnDefaultBackfillInTx(
+	ctx context.Context,
+	table string,
+	meta collections.CollectionMeta,
+	colName string,
+	defaultVal query.Value,
+) error {
+	col := openCollectionOptionalInTx(c.connector.mgr, c.activeTx, table)
+	format := docFormatForTx(col, meta)
+
+	var mat *collections.StoredDocumentJSONMaterializer
+	if format == collections.DocumentFormatTemplateV1 && col != nil {
+		var err error
+		mat, err = col.NewStoredDocumentJSONMaterializer()
+		if err != nil {
+			return err
+		}
+		defer func() { _ = mat.Close() }()
+	}
+
+	goDefault := queryValueToGo(defaultVal)
+	var defCoreVal bsoncore.Value
+	if format == collections.DocumentFormatBSON {
+		defDocBytes, err := bson.Marshal(bson.D{{Key: colName, Value: goDefault}})
+		if err != nil {
+			return err
+		}
+		defElems, err := bson.Raw(defDocBytes).Elements()
+		if err != nil || len(defElems) != 1 {
+			if err == nil {
+				err = fmt.Errorf("treedb/sql: failed to encode BSON default for column %q", colName)
+			}
+			return err
+		}
+		dv := defElems[0].Value()
+		defCoreVal = bsoncore.Value{Type: bsoncore.Type(dv.Type), Data: dv.Value}
+	}
+
+	var (
+		recs     []collections.DocumentRecord
+		rawJSONs [][]byte
+		tplEnc   collections.TemplateV1Encoder
+	)
+	_, err := c.activeTx.Scan(table, math.MaxInt, func(rec collections.DocumentRecord) (bool, error) {
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
+		idCopy := append([]byte(nil), rec.ID...)
+		switch format {
+		case collections.DocumentFormatBSON:
+			raw := bson.Raw(rec.Document)
+			if err := raw.Validate(); err != nil {
+				return false, err
+			}
+			elems, err := raw.Elements()
+			if err != nil {
+				return false, err
+			}
+			idx, out := bsoncore.AppendDocumentStart(make([]byte, 0, len(rec.Document)+len(colName)+len(defCoreVal.Data)+16))
+			for _, el := range elems {
+				k := el.Key()
+				if k == colName {
+					continue
+				}
+				rv := el.Value()
+				out = bsoncore.AppendValueElement(out, k, bsoncore.Value{Type: bsoncore.Type(rv.Type), Data: rv.Value})
+			}
+			out = bsoncore.AppendValueElement(out, colName, defCoreVal)
+			out, err = bsoncore.AppendDocumentEnd(out, idx)
+			if err != nil {
+				return false, err
+			}
+			recs = append(recs, collections.DocumentRecord{ID: idCopy, Document: out})
+		case collections.DocumentFormatTemplateV1:
+			var jsonDoc []byte
+			if stagedRaw, ok := lookupStagedTemplateJSON(c.stagedTemplateJSON, table, rec.ID); ok {
+				jsonDoc = stagedRaw
+			} else if mat != nil {
+				var mErr error
+				jsonDoc, mErr = mat.MaterializeJSONInto(nil, rec.Document)
+				if mErr != nil {
+					return false, mErr
+				}
+			} else {
+				jsonDoc = rec.Document
+			}
+			dec := json.NewDecoder(bytes.NewReader(jsonDoc))
+			dec.UseNumber()
+			var docMap map[string]any
+			if err := dec.Decode(&docMap); err != nil {
+				return false, err
+			}
+			if docMap == nil {
+				docMap = make(map[string]any)
+			}
+			setNestedMap(docMap, colName, goDefault)
+			newJSON, err := json.Marshal(docMap)
+			if err != nil {
+				return false, err
+			}
+			encoded, err := tplEnc.EncodeDocumentJSON(newJSON)
+			if err != nil {
+				return false, err
+			}
+			recs = append(recs, collections.DocumentRecord{ID: idCopy, Document: encoded})
+			rawJSONs = append(rawJSONs, newJSON)
+		default:
+			dec := json.NewDecoder(bytes.NewReader(rec.Document))
+			dec.UseNumber()
+			var docMap map[string]any
+			if err := dec.Decode(&docMap); err != nil {
+				return false, err
+			}
+			if docMap == nil {
+				docMap = make(map[string]any)
+			}
+			setNestedMap(docMap, colName, goDefault)
+			newJSON, err := json.Marshal(docMap)
+			if err != nil {
+				return false, err
+			}
+			recs = append(recs, collections.DocumentRecord{ID: idCopy, Document: newJSON})
+		}
+		return true, nil
+	})
+	if err != nil {
+		return err
+	}
+	if err := c.activeTx.StageReplaceAllDocuments(table, recs); err != nil {
+		return err
+	}
+	if format == collections.DocumentFormatTemplateV1 {
+		delete(c.stagedTemplateJSON, table)
+		for i := range recs {
+			setStagedTemplateJSON(&c.stagedTemplateJSON, table, recs[i].ID, rawJSONs[i])
+		}
+	}
+	return nil
 }

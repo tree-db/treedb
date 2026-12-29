@@ -168,6 +168,11 @@ type LookupSpec struct {
 	// ForeignFields optionally restricts which fields are projected from matched
 	// foreign documents. Empty projects the full foreign document as an object.
 	ForeignFields []string
+	// RawDocAs optionally names an additional virtual slot populated with the
+	// literal foreign document members (without injecting a synthetic storage
+	// "_id" key) so JSON arrow/extract operations on reserved metadata names
+	// read only real document keys while ordinary alias._id stays intact.
+	RawDocAs string
 }
 
 // NamedExpr pairs an output alias with an expression.

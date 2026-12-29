@@ -277,7 +277,8 @@ func bsonCoreValueToQueryValueOpts(rv bsoncore.Value, arena *ByteArena, mongoMod
 	}
 }
 
-// decodeDocumentAsObject decodes a stored document into a KindObject Value.
+// decodeDocumentAsObject decodes a stored document into a KindObject Value,
+// injecting the storage document ID as "_id" when absent.
 func decodeDocumentAsObject(
 	format collections.DocumentFormat,
 	id []byte,
@@ -285,6 +286,18 @@ func decodeDocumentAsObject(
 	mat *collections.StoredDocumentJSONMaterializer,
 	scratch *ExecutorScratch,
 	decodeExtJSON bool,
+) (Value, error) {
+	return decodeDocumentAsObjectOpts(format, id, doc, mat, scratch, decodeExtJSON, true)
+}
+
+func decodeDocumentAsObjectOpts(
+	format collections.DocumentFormat,
+	id []byte,
+	doc []byte,
+	mat *collections.StoredDocumentJSONMaterializer,
+	scratch *ExecutorScratch,
+	decodeExtJSON bool,
+	includeSyntheticID bool,
 ) (Value, error) {
 	switch format {
 	case collections.DocumentFormatBSON:
@@ -305,7 +318,7 @@ func decodeDocumentAsObject(
 			}
 			kv = append(kv, StringValue(k), qv)
 		}
-		if !hasID && len(id) > 0 {
+		if includeSyntheticID && !hasID && len(id) > 0 {
 			kv = append(kv, StringValue("_id"), StringValue(string(id)))
 		}
 		return ObjectValue(kv), nil
@@ -319,14 +332,18 @@ func decodeDocumentAsObject(
 		if err != nil {
 			return NullValue(), err
 		}
-		return decodeJSONBytesAsObject(id, scratch.JSONBuf, decodeExtJSON)
+		return decodeJSONBytesAsObjectOpts(id, scratch.JSONBuf, decodeExtJSON, includeSyntheticID)
 
 	default:
-		return decodeJSONBytesAsObject(id, doc, decodeExtJSON)
+		return decodeJSONBytesAsObjectOpts(id, doc, decodeExtJSON, includeSyntheticID)
 	}
 }
 
 func decodeJSONBytesAsObject(id, jsonDoc []byte, decodeExtJSON bool) (Value, error) {
+	return decodeJSONBytesAsObjectOpts(id, jsonDoc, decodeExtJSON, true)
+}
+
+func decodeJSONBytesAsObjectOpts(id, jsonDoc []byte, decodeExtJSON, includeSyntheticID bool) (Value, error) {
 	var kv []Value
 	hasID := false
 	err := jsonparser.ObjectEach(jsonDoc, func(key, val []byte, dt jsonparser.ValueType, _ int) error {
@@ -343,7 +360,7 @@ func decodeJSONBytesAsObject(id, jsonDoc []byte, decodeExtJSON bool) (Value, err
 	if err != nil {
 		return NullValue(), err
 	}
-	if !hasID && len(id) > 0 {
+	if includeSyntheticID && !hasID && len(id) > 0 {
 		kv = append(kv, StringValue("_id"), StringValue(string(id)))
 	}
 	return ObjectValue(kv), nil
@@ -376,6 +393,9 @@ func (cp *CompiledPlan) applyLookup(
 		if errors.Is(err, collections.ErrCollectionNotFound) && spec.JoinKind == JoinLeftArray {
 			for i := range rows {
 				rows[i].tuple[cp.lookupAsIdx] = ArrayValue([]Value{})
+				if cp.lookupRawDocIdx >= 0 {
+					rows[i].tuple[cp.lookupRawDocIdx] = NullValue()
+				}
 			}
 			return rows, nil
 		}
@@ -450,11 +470,13 @@ func (cp *CompiledPlan) applyLookup(
 		}
 	}
 
-	// Build join match index: hash -> list of (foreignKey, foreignObject).
+	// Build join match index: hash -> list of (foreignKey, foreignObject[, rawDocObject]).
+	needRawDoc := cp.lookupRawDocIdx >= 0
 	type foreignMatch struct {
 		docSeq int
 		key    Value
 		obj    Value
+		raw    Value
 	}
 	foreignMap := make(map[uint64][]foreignMatch, len(uniqueKeys))
 	nextForeignSeq := 0
@@ -466,7 +488,7 @@ func (cp *CompiledPlan) applyLookup(
 		}
 	}
 
-	addForeignMatch := func(k, obj Value) error {
+	addForeignMatch := func(k, obj, raw Value) error {
 		nextForeignSeq++
 		seq := nextForeignSeq
 		if cp.opts.NullSemantics == NullSemanticsMongo && k.Kind == KindArray {
@@ -502,15 +524,15 @@ func (cp *CompiledPlan) applyLookup(
 				if maxMem > 0 && memUsed > maxMem {
 					return ErrMemoryLimitExceeded
 				}
-				foreignMap[h] = append(foreignMap[h], foreignMatch{docSeq: seq, key: elem, obj: obj})
+				foreignMap[h] = append(foreignMap[h], foreignMatch{docSeq: seq, key: elem, obj: obj, raw: raw})
 			}
 		}
-		memUsed += ValueApproxBytes(k) + ValueApproxBytes(obj) + 32
+		memUsed += ValueApproxBytes(k) + ValueApproxBytes(obj) + ValueApproxBytes(raw) + 32
 		if maxMem > 0 && memUsed > maxMem {
 			return ErrMemoryLimitExceeded
 		}
 		h := HashValue(k)
-		foreignMap[h] = append(foreignMap[h], foreignMatch{docSeq: seq, key: k, obj: obj})
+		foreignMap[h] = append(foreignMap[h], foreignMatch{docSeq: seq, key: k, obj: obj, raw: raw})
 		return nil
 	}
 
@@ -600,6 +622,7 @@ func (cp *CompiledPlan) applyLookup(
 				}
 			}
 			var obj Value
+			var rawObj Value
 			if proj != nil {
 				_, err = proj.Extract(scratch.DocBuf, scratch.Projected)
 				if err != nil {
@@ -625,8 +648,14 @@ func (cp *CompiledPlan) applyLookup(
 					return nil, err
 				}
 			}
+			if needRawDoc {
+				rawObj, err = decodeDocumentAsObjectOpts(docFmt, nil, scratch.DocBuf, mat, scratch, cp.opts.NullSemantics == NullSemanticsMongo, false)
+				if err != nil {
+					return nil, err
+				}
+			}
 			stats.FullDocsMaterialized++
-			if err := addForeignMatch(CloneValueOwned(k), obj); err != nil {
+			if err := addForeignMatch(CloneValueOwned(k), obj, rawObj); err != nil {
 				return nil, err
 			}
 			scratch.RowArena.Reset()
@@ -638,7 +667,7 @@ func (cp *CompiledPlan) applyLookup(
 		// foreignRLSRes.Predicates conjunct on every fetched row (never trust the
 		// join-key index match alone).
 		projFields := spec.ForeignFields
-		needFullObj := len(projFields) == 0
+		needFullObj := len(projFields) == 0 || needRawDoc
 		var reqFields []string
 		if !needFullObj {
 			reqFields = append([]string{spec.ForeignField}, projFields...)
@@ -707,6 +736,7 @@ func (cp *CompiledPlan) applyLookup(
 			for _, r := range res.Rows {
 				fk := CloneValueOwned(ValueFromProjectedScalar(r.Values[0]))
 				var obj Value
+				var rawObj Value
 				if !needFullObj {
 					var docLoaded, docFound bool
 					var rowFmt collections.DocumentFormat
@@ -822,9 +852,15 @@ func (cp *CompiledPlan) applyLookup(
 					if err != nil {
 						return nil, err
 					}
+					if needRawDoc {
+						rawObj, err = decodeDocumentAsObjectOpts(docFmt, nil, scratch.DocBuf, mat, scratch, cp.opts.NullSemantics == NullSemanticsMongo, false)
+						if err != nil {
+							return nil, err
+						}
+					}
 					stats.FullDocsMaterialized++
 				}
-				if err := addForeignMatch(fk, obj); err != nil {
+				if err := addForeignMatch(fk, obj, rawObj); err != nil {
 					return nil, err
 				}
 				scratch.RowArena.Reset()
@@ -867,7 +903,7 @@ func (cp *CompiledPlan) applyLookup(
 				return colMatches[i].rowIdx < colMatches[j].rowIdx
 			})
 			for _, m := range colMatches {
-				if err := addForeignMatch(m.key, m.obj); err != nil {
+				if err := addForeignMatch(m.key, m.obj, Value{}); err != nil {
 					return nil, err
 				}
 			}
@@ -881,6 +917,7 @@ func (cp *CompiledPlan) applyLookup(
 				docID []byte
 				key   Value
 				obj   Value
+				raw   Value
 			}
 			var (
 				mergeMu       sync.Mutex
@@ -1010,9 +1047,16 @@ func (cp *CompiledPlan) applyLookup(
 						}
 						localFullMats++
 					}
+					var rawObj Value
+					if needRawDoc {
+						rawObj, err = decodeDocumentAsObjectOpts(foreignFmt, nil, rec.Document, mat, scratch, cp.opts.NullSemantics == NullSemanticsMongo, false)
+						if err != nil {
+							return err
+						}
+					}
 					fkOwned := CloneValueOwned(fk)
 					idCopy := bytes.Clone(rec.ID)
-					delta := ValueApproxBytes(fkOwned) + ValueApproxBytes(obj) + int64(len(idCopy)) + 32
+					delta := ValueApproxBytes(fkOwned) + ValueApproxBytes(obj) + ValueApproxBytes(rawObj) + int64(len(idCopy)) + 32
 					if maxMem > 0 && totalMem.Add(delta) > maxMem {
 						return ErrMemoryLimitExceeded
 					}
@@ -1020,6 +1064,7 @@ func (cp *CompiledPlan) applyLookup(
 						docID: idCopy,
 						key:   fkOwned,
 						obj:   obj,
+						raw:   rawObj,
 					})
 					scratch.RowArena.Reset()
 				}
@@ -1046,7 +1091,7 @@ func (cp *CompiledPlan) applyLookup(
 				return bytes.Compare(mergedMatches[i].docID, mergedMatches[j].docID) < 0
 			})
 			for _, m := range mergedMatches {
-				if err := addForeignMatch(m.key, m.obj); err != nil {
+				if err := addForeignMatch(m.key, m.obj, m.raw); err != nil {
 					return nil, err
 				}
 			}
@@ -1059,7 +1104,11 @@ func (cp *CompiledPlan) applyLookup(
 
 	// Probe foreignMap for each local row and emit joined rows according to JoinKind.
 	out := make([]stagedRow, 0, len(rows))
-	var matchScratch []Value
+	type matchPair struct {
+		obj Value
+		raw Value
+	}
+	var matchScratch []matchPair
 	outMem := memUsed
 	for i := range rows {
 		if i&1023 == 0 {
@@ -1117,7 +1166,7 @@ func (cp *CompiledPlan) applyLookup(
 						if seenSeqSet != nil {
 							if _, ok := seenSeqSet[m.docSeq]; !ok {
 								seenSeqSet[m.docSeq] = struct{}{}
-								matchScratch = append(matchScratch, m.obj)
+								matchScratch = append(matchScratch, matchPair{obj: m.obj, raw: m.raw})
 							}
 						} else {
 							already := false
@@ -1135,7 +1184,7 @@ func (cp *CompiledPlan) applyLookup(
 										seenSeqSet[s] = struct{}{}
 									}
 								}
-								matchScratch = append(matchScratch, m.obj)
+								matchScratch = append(matchScratch, matchPair{obj: m.obj, raw: m.raw})
 							}
 						}
 					}
@@ -1145,7 +1194,7 @@ func (cp *CompiledPlan) applyLookup(
 			h := HashValue(lv)
 			for _, m := range foreignMap[h] {
 				if ValuesEqualForGroup(m.key, lv, cp.opts.NullSemantics) {
-					matchScratch = append(matchScratch, m.obj)
+					matchScratch = append(matchScratch, matchPair{obj: m.obj, raw: m.raw})
 				}
 			}
 		}
@@ -1159,8 +1208,13 @@ func (cp *CompiledPlan) applyLookup(
 				}
 			}
 			arr := make([]Value, len(matchScratch))
-			copy(arr, matchScratch)
+			for mi, mp := range matchScratch {
+				arr[mi] = mp.obj
+			}
 			r.tuple[cp.lookupAsIdx] = ArrayValue(arr)
+			if needRawDoc {
+				r.tuple[cp.lookupRawDocIdx] = NullValue()
+			}
 			out = append(out, r)
 
 		case JoinInner:
@@ -1176,7 +1230,10 @@ func (cp *CompiledPlan) applyLookup(
 				}
 				tup := make([]Value, len(r.tuple))
 				copy(tup, r.tuple)
-				tup[cp.lookupAsIdx] = m
+				tup[cp.lookupAsIdx] = m.obj
+				if needRawDoc {
+					tup[cp.lookupRawDocIdx] = m.raw
+				}
 				out = append(out, stagedRow{
 					id:       r.id,
 					tuple:    tup,
@@ -1189,6 +1246,9 @@ func (cp *CompiledPlan) applyLookup(
 		case JoinLeft:
 			if len(matchScratch) == 0 {
 				r.tuple[cp.lookupAsIdx] = NullValue()
+				if needRawDoc {
+					r.tuple[cp.lookupRawDocIdx] = NullValue()
+				}
 				out = append(out, r)
 			} else {
 				for mi, m := range matchScratch {
@@ -1203,7 +1263,10 @@ func (cp *CompiledPlan) applyLookup(
 					}
 					tup := make([]Value, len(r.tuple))
 					copy(tup, r.tuple)
-					tup[cp.lookupAsIdx] = m
+					tup[cp.lookupAsIdx] = m.obj
+					if needRawDoc {
+						tup[cp.lookupRawDocIdx] = m.raw
+					}
 					out = append(out, stagedRow{
 						id:       r.id,
 						tuple:    tup,
@@ -1309,7 +1372,7 @@ func (cp *CompiledPlan) tryLookupColumnarSemiJoin(
 	maxMem int64,
 	stats *ExecutionStats,
 ) ([]columnarLookupMatch, bool, error) {
-	if cp.opts.NullSemantics == NullSemanticsMongo || len(spec.ForeignFields) == 0 {
+	if cp.opts.NullSemantics == NullSemanticsMongo || len(spec.ForeignFields) == 0 || spec.RawDocAs != "" {
 		return nil, false, nil
 	}
 	if len(uniqueKeys) == 0 || len(uniqueKeys) > 64 {

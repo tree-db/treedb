@@ -1348,6 +1348,17 @@ func traverseObjectPath(v Value, parts []string) Value {
 func traverseLiteralObjectKeys(v Value, keys []string) Value {
 	cur := v
 	for _, k := range keys {
+		if cur.Kind == KindArray {
+			if len(k) >= 3 && k[0] == '[' && k[len(k)-1] == ']' {
+				idx, err := strconv.Atoi(k[1 : len(k)-1])
+				if err != nil || idx < 0 || idx >= len(cur.Elems) {
+					return MissingValue()
+				}
+				cur = cur.Elems[idx]
+				continue
+			}
+			return MissingValue()
+		}
 		if cur.Kind != KindObject {
 			return MissingValue()
 		}
@@ -1370,9 +1381,36 @@ func extractLiteralJSONKeys(doc []byte, keys []string, arena *ByteArena) (Value,
 	if len(keys) == 0 {
 		return NullValue(), nil
 	}
-	cur := doc
-	dt := jsonparser.Object
+	cur := bytes.TrimLeft(doc, " \t\r\n")
+	if len(cur) == 0 {
+		return NullValue(), nil
+	}
+	var dt jsonparser.ValueType
+	switch cur[0] {
+	case '{':
+		dt = jsonparser.Object
+	case '[':
+		dt = jsonparser.Array
+	default:
+		return NullValue(), nil
+	}
 	for _, k := range keys {
+		if dt == jsonparser.Array {
+			if len(k) < 3 || k[0] != '[' || k[len(k)-1] != ']' {
+				return NullValue(), nil
+			}
+			idx, err := strconv.Atoi(k[1 : len(k)-1])
+			if err != nil || idx < 0 {
+				return NullValue(), nil
+			}
+			nextRaw, nextType, _, err := jsonparser.Get(cur, k)
+			if err != nil {
+				return NullValue(), nil
+			}
+			cur = nextRaw
+			dt = nextType
+			continue
+		}
 		if dt != jsonparser.Object {
 			return NullValue(), nil
 		}
@@ -2999,7 +3037,7 @@ func (ce *CompiledExpr) evalFunc(tuple []Value, meta RowMeta, arena *ByteArena, 
 				keys = append(keys, kv.AsString())
 			}
 		}
-		if src.Kind == KindObject {
+		if src.Kind == KindObject || src.Kind == KindArray {
 			res := traverseLiteralObjectKeys(src, keys)
 			if res.Kind == KindMissing {
 				return NullValue(), nil

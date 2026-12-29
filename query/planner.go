@@ -31,6 +31,7 @@ type CompiledPlan struct {
 	lookupLocalIdx     int
 	lookupLocalSubPath []string
 	lookupAsIdx        int
+	lookupRawDocIdx    int
 
 	// Compiled GroupBy (input exprs over row tuple; Having/PostProject/OrderBy over group tuple if GroupBy != nil).
 	hasGroupBy   bool
@@ -249,6 +250,7 @@ func compileInternal(col *collections.Collection, resolver CollectionResolver, p
 		unnestIndexIdx:  -1,
 		lookupLocalIdx:  -1,
 		lookupAsIdx:     -1,
+		lookupRawDocIdx: -1,
 		indexCombinator: collections.IndexedPredicateAnd,
 		rlsReadCheck:    rlsReadCheck,
 		scanNeedsRawDoc: rlsReadCheck != nil,
@@ -434,6 +436,9 @@ func compileInternal(col *collections.Collection, resolver CollectionResolver, p
 	}
 	if plan.Lookup != nil {
 		cp.lookupAsIdx = assignVirtualSlot(plan.Lookup.As)
+		if plan.Lookup.RawDocAs != "" {
+			cp.lookupRawDocIdx = assignVirtualSlot(plan.Lookup.RawDocAs)
+		}
 	}
 	cp.totalRowSlots = nextSlot
 

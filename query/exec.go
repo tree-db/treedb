@@ -2204,7 +2204,7 @@ func (cp *CompiledPlan) orderByMatchesPrimaryKeyAsc() bool {
 			return false
 		}
 	}
-	if ob.expr.slotIdx == cp.unnestAliasIdx || ob.expr.slotIdx == cp.unnestIndexIdx || ob.expr.slotIdx == cp.lookupAsIdx {
+	if ob.expr.slotIdx == cp.unnestAliasIdx || ob.expr.slotIdx == cp.unnestIndexIdx || ob.expr.slotIdx == cp.lookupAsIdx || ob.expr.slotIdx == cp.lookupRawDocIdx {
 		return false
 	}
 	if cp.col == nil {

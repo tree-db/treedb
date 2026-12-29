@@ -251,6 +251,7 @@ type selectCompiler struct {
 	postLimit            int
 	postOffset           int
 	joinNeedsFullObj     bool
+	joinNeedsRawDoc      bool
 	joinFieldsNeeded     []string
 	joinFieldsSeen       map[string]struct{}
 	joinExtracts         []joinFieldExtract
@@ -782,6 +783,9 @@ func (c *selectCompiler) buildPlan() (query.QueryPlan, error) {
 	if plan.GroupBy != nil {
 		plan.GroupBy.Aggs = c.aggs
 	}
+	if plan.Lookup != nil && c.joinNeedsRawDoc {
+		plan.Lookup.RawDocAs = c.joinRawDocAlias()
+	}
 	plan.PostProject = postProject
 	if plan.Distinct && len(c.asTextCols) > 0 {
 		c.postDistinct = true
@@ -1245,16 +1249,40 @@ func (c *selectCompiler) lowerExprWithGroup(e Expr, inPostGroup bool, groupKeyNa
 		return query.Field(c.resolveIdentProjectorPath(n)), nil
 
 	case *JSONPathExpr:
-		for _, seg := range n.Path {
-			if seg == "" || strings.Contains(seg, ".") {
-				return nil, fmt.Errorf("%w: JSON path key %q containing '.' or empty segment is not supported", ErrUnsupportedSQL, seg)
+		// Collect the contiguous JSON arrow chain once from outermost n inward
+		// (stopping below n at any intermediate ->> operator) so lowering an
+		// n-link chain runs in O(n) rather than re-walking every prefix.
+		links := []*JSONPathExpr{n}
+		baseNode := n.Target
+		for {
+			inner, ok := baseNode.(*JSONPathExpr)
+			if !ok || inner.AsText {
+				break
+			}
+			links = append(links, inner)
+			baseNode = inner.Target
+		}
+		for l, r := 0, len(links)-1; l < r; l, r = l+1, r-1 {
+			links[l], links[r] = links[r], links[l]
+		}
+		for _, link := range links {
+			for _, seg := range link.Path {
+				if seg == "" || strings.Contains(seg, ".") {
+					return nil, fmt.Errorf("%w: JSON path key %q containing '.' or empty segment is not supported", ErrUnsupportedSQL, seg)
+				}
 			}
 		}
-		// Lower doc->'user'->>'country' or field->'a'->>'b' directly onto dotted Field path
-		// when target is _doc, doc, table alias, or an identifier path.
-		encodedChildPath := encodeProjectorSegments(n.Path)
-		var out *query.Expr
-		if id, ok := n.Target.(*IdentExpr); ok {
+
+		// Resolve the base once and determine whether direct projected field
+		// paths can be incrementally extended along the chain.
+		var curExpr *query.Expr
+		var directPrefix string
+		directEligible := false
+		startLink := 0
+
+		if id, ok := baseNode.(*IdentExpr); ok {
+			firstLink := links[0]
+			firstEnc := encodeProjectorSegments(firstLink.Path)
 			if inPostGroup && groupKeyNames != nil {
 				for k := len(id.Parts); k >= 1; k-- {
 					prefix := &IdentExpr{Parts: id.Parts[:k]}
@@ -1263,56 +1291,79 @@ func (c *selectCompiler) lowerExprWithGroup(e Expr, inPostGroup bool, groupKeyNa
 						if k < len(id.Parts) {
 							base += "." + encodeProjectorSegments(id.Parts[k:])
 						}
-						out = query.Call("COALESCE", query.Field(base+"."+encodedChildPath), makeJSONExtractKeysExpr(query.Field(base), n.Path))
+						curExpr = query.Field(base)
+						directPrefix = base
+						directEligible = len(links) == 1
 						break
 					}
 				}
 			}
-			if out == nil && inPostGroup && len(id.Parts) >= 1 && c.aliasToExpr != nil && !c.ambiguousSelectAlias[id.Parts[0]] {
+			if curExpr == nil && inPostGroup && len(id.Parts) >= 1 && c.aliasToExpr != nil && !c.ambiguousSelectAlias[id.Parts[0]] {
 				if aliased, found := c.aliasToExpr[id.Parts[0]]; found {
-					suffix := append(append([]string(nil), id.Parts[1:]...), n.Path...)
+					suffix := append(append([]string(nil), id.Parts[1:]...), firstLink.Path...)
 					if aliased.Kind == query.ExprFieldRef && !c.isJoinAliasPath(aliased.Path) {
-						out = query.Call("COALESCE", query.Field(aliased.Path+"."+encodeProjectorSegments(suffix)), makeJSONExtractKeysExpr(query.Field(aliased.Path), suffix))
+						curExpr = query.Call("COALESCE", query.Field(aliased.Path+"."+encodeProjectorSegments(suffix)), makeJSONExtractKeysExpr(query.Field(aliased.Path), suffix))
 					} else {
-						out = makeJSONExtractKeysExpr(aliased, suffix)
+						curExpr = makeJSONExtractKeysExpr(aliased, suffix)
 					}
+					startLink = 1
 				}
 			}
-			if out == nil {
+			if curExpr == nil {
 				if c.isWholeDocumentIdent(id.Path()) {
-					if len(n.Path) > 0 && isReservedJSONMetadataName(n.Path[0]) {
-						out = makeJSONExtractKeysExpr(query.Field("_doc"), n.Path)
+					if len(firstLink.Path) > 0 && isReservedJSONMetadataName(firstLink.Path[0]) {
+						curExpr = makeJSONExtractKeysExpr(query.Field("_doc"), firstLink.Path)
 					} else {
-						out = query.Field(encodedChildPath)
+						curExpr = query.Field(firstEnc)
+						directPrefix = firstEnc
+						directEligible = !(inPostGroup && (groupKeyNames != nil || c.aliasToExpr != nil))
 					}
+					startLink = 1
 				} else {
-					baseExpr, err := c.lowerExprWithGroup(n.Target, inPostGroup, groupKeyNames)
+					baseExpr, err := c.lowerExprWithGroup(baseNode, inPostGroup, groupKeyNames)
 					if err != nil {
 						return nil, err
 					}
-					if baseExpr.Kind == query.ExprFieldRef && !c.isJoinAliasPath(baseExpr.Path) {
-						out = query.Call("COALESCE", query.Field(baseExpr.Path+"."+encodedChildPath), makeJSONExtractKeysExpr(baseExpr, n.Path))
+					if baseExpr.Kind == query.ExprFieldRef && c.joinAlias != "" && baseExpr.Path == c.joinAlias && len(firstLink.Path) > 0 && isReservedJSONMetadataName(firstLink.Path[0]) {
+						c.joinNeedsRawDoc = true
+						curExpr = query.Field(c.joinRawDocAlias())
 					} else {
-						out = makeJSONExtractKeysExpr(baseExpr, n.Path)
+						curExpr = baseExpr
+						if baseExpr.Kind == query.ExprFieldRef && !c.isJoinAliasPath(baseExpr.Path) &&
+							!(len(links) > 1 && inPostGroup && (groupKeyNames != nil || c.aliasToExpr != nil)) {
+							directPrefix = baseExpr.Path
+							directEligible = true
+						}
 					}
 				}
 			}
 		} else {
-			targetExpr, err := c.lowerExprWithGroup(n.Target, inPostGroup, groupKeyNames)
+			baseExpr, err := c.lowerExprWithGroup(baseNode, inPostGroup, groupKeyNames)
 			if err != nil {
 				return nil, err
 			}
-			fallback := makeJSONExtractKeysExpr(targetExpr, n.Path)
-			if directPath, ok := c.tryChainedJSONFieldPath(n, inPostGroup, groupKeyNames); ok {
-				out = query.Call("COALESCE", query.Field(directPath), fallback)
+			curExpr = baseExpr
+		}
+
+		for i := startLink; i < len(links); i++ {
+			link := links[i]
+			fallback := makeJSONExtractKeysExpr(curExpr, link.Path)
+			if directEligible {
+				enc := encodeProjectorSegments(link.Path)
+				if directPrefix == "" {
+					directPrefix = enc
+				} else {
+					directPrefix += "." + enc
+				}
+				curExpr = query.Call("COALESCE", query.Field(directPrefix), fallback)
 			} else {
-				out = fallback
+				curExpr = fallback
 			}
 		}
 		if n.AsText {
-			return query.Call("JSON_TEXT", out), nil
+			return query.Call("JSON_TEXT", curExpr), nil
 		}
-		return out, nil
+		return curExpr, nil
 
 	case *BinaryExpr:
 		l, err := c.lowerExprWithGroup(n.Left, inPostGroup, groupKeyNames)
@@ -1676,6 +1727,10 @@ func (c *selectCompiler) lowerFunc(fn *FuncExpr, inPostGroup bool, groupKeyNames
 				if err != nil {
 					return nil, err
 				}
+				if a0.Kind == query.ExprFieldRef && c.joinAlias != "" && a0.Path == c.joinAlias && isReservedJSONMetadataName(segs[0]) {
+					c.joinNeedsRawDoc = true
+					return query.Call("JSON_EXTRACT", query.Field(c.joinRawDocAlias()), a1), nil
+				}
 				if a0.Kind == query.ExprFieldRef && !c.isJoinAliasPath(a0.Path) {
 					return query.Call("COALESCE", query.Field(a0.Path+"."+encodedChildPath), query.Call("JSON_EXTRACT", a0, a1)), nil
 				}
@@ -1704,6 +1759,10 @@ func (c *selectCompiler) lowerFunc(fn *FuncExpr, inPostGroup bool, groupKeyNames
 			if err != nil {
 				return nil, err
 			}
+		}
+		if a0.Kind == query.ExprFieldRef && c.joinAlias != "" && a0.Path == c.joinAlias {
+			c.joinNeedsRawDoc = true
+			a0 = query.Field(c.joinRawDocAlias())
 		}
 		a1, err := c.lowerExprWithGroup(fn.Args[1], inPostGroup, groupKeyNames)
 		if err != nil {
@@ -2388,55 +2447,8 @@ func (c *selectCompiler) resolveIdentProjectorPath(id *IdentExpr) string {
 	return escapeRowFieldProjectorPathForMeta(c.meta, path)
 }
 
-func (c *selectCompiler) tryChainedJSONFieldPath(n *JSONPathExpr, inPostGroup bool, groupKeyNames map[string]query.NamedExpr) (string, bool) {
-	if c == nil || n == nil {
-		return "", false
-	}
-	target := n.Target
-	pathSegs := n.Path
-	chained := false
-	for {
-		inner, ok := target.(*JSONPathExpr)
-		if !ok || inner.AsText {
-			break
-		}
-		chained = true
-		merged := make([]string, 0, len(inner.Path)+len(pathSegs))
-		merged = append(merged, inner.Path...)
-		merged = append(merged, pathSegs...)
-		pathSegs = merged
-		target = inner.Target
-	}
-	if !chained || len(pathSegs) == 0 {
-		return "", false
-	}
-	for _, seg := range pathSegs {
-		if seg == "" || strings.Contains(seg, ".") {
-			return "", false
-		}
-	}
-	id, ok := target.(*IdentExpr)
-	if !ok {
-		return "", false
-	}
-	if inPostGroup && (groupKeyNames != nil || c.aliasToExpr != nil) {
-		return "", false
-	}
-	encodedChild := encodeProjectorSegments(pathSegs)
-	if c.isWholeDocumentIdent(id.Path()) {
-		if isReservedJSONMetadataName(pathSegs[0]) {
-			return "", false
-		}
-		return encodedChild, true
-	}
-	baseExpr, err := c.lowerExprWithGroup(id, inPostGroup, groupKeyNames)
-	if err != nil || baseExpr == nil || baseExpr.Kind != query.ExprFieldRef {
-		return "", false
-	}
-	if c.isJoinAliasPath(baseExpr.Path) {
-		return "", false
-	}
-	return baseExpr.Path + "." + encodedChild, true
+func (c *selectCompiler) joinRawDocAlias() string {
+	return "__join_raw_doc_" + c.joinAlias
 }
 
 func (c *selectCompiler) isJoinAliasPath(path string) bool {

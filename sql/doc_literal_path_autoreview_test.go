@@ -865,3 +865,170 @@ func TestDocLiteralPath_LookupJoinBackslashArrowKey(t *testing.T) {
 		t.Fatalf("JOIN r->>'a\\b' = %q, want bslash_val", got)
 	}
 }
+
+func TestDocLiteralPath_BracketIndexOnArrayAndObjectTargets(t *testing.T) {
+	mgr, cleanup := openTestManager(t)
+	defer cleanup()
+	db := tdbsql.OpenDB(mgr)
+	defer func() { _ = db.Close() }()
+
+	// Direct literal SELECT on JSON array and JSON object.
+	var litArr, litObj string
+	if err := db.QueryRow(`SELECT '["first","second"]'->>'[0]', '{"[0]":"obj_zero"}'->>'[0]'`).Scan(&litArr, &litObj); err != nil {
+		t.Fatalf("literal array/object '[0]': %v", err)
+	}
+	if litArr != "first" || litObj != "obj_zero" {
+		t.Fatalf("literal '[0]' got (arr=%q, obj=%q), want (first, obj_zero)", litArr, litObj)
+	}
+
+	if _, err := db.Exec(`CREATE TABLE bracket_mix (id INT PRIMARY KEY, arr_json JSONB, obj_json JSONB, arr_txt TEXT, obj_txt TEXT)`); err != nil {
+		t.Fatalf("CREATE TABLE: %v", err)
+	}
+	if _, err := db.Exec(`
+		INSERT INTO bracket_mix (id, arr_json, obj_json, arr_txt, obj_txt)
+		VALUES (1, '["first","second"]', '{"[0]":"obj_zero"}', '["txt_first"]', '{"[0]":"txt_obj"}')
+	`); err != nil {
+		t.Fatalf("INSERT: %v", err)
+	}
+
+	// Direct SELECT.
+	var a1, o1, a2, o2 string
+	if err := db.QueryRow(`
+		SELECT arr_json->>'[0]', obj_json->>'[0]', arr_txt->>'[0]', obj_txt->>'[0]'
+		FROM bracket_mix
+	`).Scan(&a1, &o1, &a2, &o2); err != nil {
+		t.Fatalf("direct bracket_mix: %v", err)
+	}
+	if a1 != "first" || o1 != "obj_zero" || a2 != "txt_first" || o2 != "txt_obj" {
+		t.Fatalf("direct bracket_mix got (%q, %q, %q, %q)", a1, o1, a2, o2)
+	}
+
+	// In-memory / window SELECT.
+	var rn int64
+	if err := db.QueryRow(`
+		SELECT arr_json->>'[0]', obj_json->>'[0]', arr_txt->>'[0]', obj_txt->>'[0]', row_number() OVER ()
+		FROM bracket_mix
+	`).Scan(&a1, &o1, &a2, &o2, &rn); err != nil {
+		t.Fatalf("window bracket_mix: %v", err)
+	}
+	if a1 != "first" || o1 != "obj_zero" || a2 != "txt_first" || o2 != "txt_obj" || rn != 1 {
+		t.Fatalf("window bracket_mix got (%q, %q, %q, %q, rn=%d)", a1, o1, a2, o2, rn)
+	}
+}
+
+func TestDocLiteralPath_DeepChainedArrowsAndIntermediateAsText(t *testing.T) {
+	mgr, cleanup := openTestManager(t)
+	defer cleanup()
+	db := tdbsql.OpenDB(mgr)
+	defer func() { _ = db.Close() }()
+
+	if _, err := db.Exec(`CREATE TABLE deep_chain (id INT PRIMARY KEY, payload TEXT)`); err != nil {
+		t.Fatalf("CREATE TABLE: %v", err)
+	}
+	if _, err := db.Exec(`
+		INSERT INTO deep_chain (id, payload)
+		VALUES (1, '{"a":{"b":{"c":{"d":{"e":{"f":"leaf"}}}}},"wrapped":"{\"inner\":\"ok\"}"}')
+	`); err != nil {
+		t.Fatalf("INSERT: %v", err)
+	}
+
+	var leaf, unwrapped string
+	if err := db.QueryRow(`
+		SELECT payload->'a'->'b'->'c'->'d'->'e'->>'f',
+		       (payload->>'wrapped')->>'inner'
+		FROM deep_chain
+	`).Scan(&leaf, &unwrapped); err != nil {
+		t.Fatalf("deep chain query: %v", err)
+	}
+	if leaf != "leaf" || unwrapped != "ok" {
+		t.Fatalf("deep chain got (leaf=%q, unwrapped=%q), want (leaf, ok)", leaf, unwrapped)
+	}
+}
+
+func TestDocLiteralPath_LookupJoinReservedArrowDoesNotLeakSyntheticID(t *testing.T) {
+	mgr, cleanup := openTestManager(t)
+	defer cleanup()
+	db := tdbsql.OpenDB(mgr)
+	defer func() { _ = db.Close() }()
+
+	if _, err := db.Exec(`CREATE TABLE join_id_left (id INT PRIMARY KEY)`); err != nil {
+		t.Fatalf("CREATE left: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO join_id_left (id) VALUES (1), (2)`); err != nil {
+		t.Fatalf("INSERT left: %v", err)
+	}
+	if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+		Name: "join_id_right",
+		Options: collections.CollectionOptions{
+			Engine:         collections.EngineDocument,
+			DocumentFormat: collections.DocumentFormatJSON,
+		},
+	}); err != nil {
+		t.Fatalf("CreateCollection right: %v", err)
+	}
+	rCol, err := mgr.OpenCollection("join_id_right")
+	if err != nil {
+		t.Fatalf("OpenCollection right: %v", err)
+	}
+	// Row 1 has NO literal _id member in its JSON document (only storage key "store_1").
+	// Row 2 HAS an explicit literal _id member ("literal_2") plus storage key "store_2".
+	if _, err := rCol.Insert([]byte("store_1"), []byte(`{"id":1,"name":"no_lit_id"}`)); err != nil {
+		t.Fatalf("Insert store_1: %v", err)
+	}
+	if _, err := rCol.Insert([]byte("store_2"), []byte(`{"id":2,"_id":"literal_2","name":"has_lit_id"}`)); err != nil {
+		t.Fatalf("Insert store_2: %v", err)
+	}
+
+	checkJoin := func(label, q string) {
+		t.Helper()
+		rows, err := db.Query(q)
+		if err != nil {
+			t.Fatalf("%s query: %v", label, err)
+		}
+		defer func() { _ = rows.Close() }()
+		count := 0
+		for rows.Next() {
+			var id int
+			var colID, arrowID, extractID stdsql.NullString
+			if err := rows.Scan(&id, &colID, &arrowID, &extractID); err != nil {
+				t.Fatalf("%s scan: %v", label, err)
+			}
+			count++
+			if id == 1 {
+				if !colID.Valid || colID.String != "store_1" {
+					t.Fatalf("%s row 1 r._id = %v, want store_1", label, colID)
+				}
+				if arrowID.Valid || extractID.Valid {
+					t.Fatalf("%s row 1 (no literal _id) got arrow=%v extract=%v, want NULL", label, arrowID, extractID)
+				}
+			} else if id == 2 {
+				if !arrowID.Valid || arrowID.String != "literal_2" || !extractID.Valid || extractID.String != "literal_2" {
+					t.Fatalf("%s row 2 (literal _id) got arrow=%v extract=%v, want literal_2", label, arrowID, extractID)
+				}
+			}
+		}
+		if err := rows.Err(); err != nil {
+			t.Fatalf("%s rows.Err: %v", label, err)
+		}
+		if count != 2 {
+			t.Fatalf("%s row count = %d, want 2", label, count)
+		}
+	}
+
+	// Direct lookup join path.
+	checkJoin("lookup_join", `
+		SELECT l.id, r._id, r->>'_id', JSON_EXTRACT(r, '$._id')
+		FROM join_id_left AS l
+		JOIN join_id_right AS r ON l.id = r.id
+		ORDER BY l.id
+	`)
+	// In-memory join path (forced by window expression).
+	checkJoin("window_join", `
+		SELECT id, col_id, arr_id, ext_id FROM (
+			SELECT l.id AS id, r._id AS col_id, r->>'_id' AS arr_id, JSON_EXTRACT(r, '$._id') AS ext_id,
+			       row_number() OVER (ORDER BY l.id) AS rn
+			FROM join_id_left AS l
+			JOIN join_id_right AS r ON l.id = r.id
+		) sub ORDER BY id
+	`)
+}

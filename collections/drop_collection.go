@@ -20,7 +20,15 @@ import (
 // in-memory write domain state. It returns (false, nil) when the collection does
 // not exist.
 func (m *CollectionManager) DropCollection(name string) (bool, error) {
-	return m.dropCollectionWithCommandWALIntent(name, nil)
+	return m.dropCollectionWithCommandWALIntentAndIncarnation(name, nil, 0)
+}
+
+// DropCollectionIfIncarnation atomically drops name ONLY if it exists and its
+// persisted catalog incarnation matches expectedIncarnation (when non-zero).
+// If name does not exist, it returns (false, nil). If name was rebound to a
+// different incarnation, it refuses to drop and returns (false, ErrTxnConflict).
+func (m *CollectionManager) DropCollectionIfIncarnation(name string, expectedIncarnation uint64) (bool, error) {
+	return m.dropCollectionWithCommandWALIntentAndIncarnation(name, nil, expectedIncarnation)
 }
 
 // DropCollectionsByPrefix drops every collection whose name starts with prefix
@@ -61,6 +69,10 @@ func (m *CollectionManager) DropCollectionsByPrefix(prefix string) ([]string, er
 }
 
 func (m *CollectionManager) dropCollectionWithCommandWALIntent(name string, replay *backenddb.CommandWALIntent) (bool, error) {
+	return m.dropCollectionWithCommandWALIntentAndIncarnation(name, replay, 0)
+}
+
+func (m *CollectionManager) dropCollectionWithCommandWALIntentAndIncarnation(name string, replay *backenddb.CommandWALIntent, expectedIncarnation uint64) (bool, error) {
 	if m == nil {
 		return false, fmt.Errorf("collections: nil manager")
 	}
@@ -73,7 +85,7 @@ func (m *CollectionManager) dropCollectionWithCommandWALIntent(name string, repl
 	if m.nativeJSON != nil && replay == nil {
 		csCaptured, csExclusive := m.enterChangeStreamCommit()
 		defer m.exitChangeStreamCommit(csExclusive)
-		dropped, err := m.nativeJSON.DropCollection(name)
+		dropped, err := m.nativeJSON.dropCollectionWithIncarnation(name, expectedIncarnation)
 		if err == nil && dropped && csCaptured {
 			m.emitDropCollectionChangeEvent(name)
 		}
@@ -179,9 +191,17 @@ func (m *CollectionManager) dropCollectionWithCommandWALIntent(name string, repl
 		return false, fmt.Errorf("collections: database is closed")
 	}
 	catalog, err := loadCollectionCatalog(snap, name)
+	var liveInc uint64
+	var incErr error
+	if err == nil && catalog != nil && expectedIncarnation != 0 {
+		liveInc, incErr = loadLegacyCatalogIncarnation(snap, name)
+	}
 	_ = snap.Close()
 	if err != nil {
 		return false, err
+	}
+	if incErr != nil {
+		return false, incErr
 	}
 	if catalog == nil {
 		if replay != nil {
@@ -190,6 +210,9 @@ func (m *CollectionManager) dropCollectionWithCommandWALIntent(name string, repl
 			}
 		}
 		return false, nil
+	}
+	if expectedIncarnation != 0 && liveInc != expectedIncarnation {
+		return false, fmt.Errorf("%w: collection %q incarnation changed (%d != %d)", ErrTxnConflict, name, liveInc, expectedIncarnation)
 	}
 
 	if replay == nil {
@@ -492,6 +515,10 @@ func isPrePublicationNativeCOWCapacity(err error) bool {
 // DropCollection removes a collection from the native COW catalog state and
 // persists the tombstones through the native publication pipeline.
 func (m *NativeJSONManager) DropCollection(name string) (dropped bool, resultErr error) {
+	return m.dropCollectionWithIncarnation(name, 0)
+}
+
+func (m *NativeJSONManager) dropCollectionWithIncarnation(name string, expectedIncarnation uint64) (dropped bool, resultErr error) {
 	if m == nil || m.db == nil {
 		return false, backenddb.ErrClosed
 	}
@@ -515,7 +542,7 @@ func (m *NativeJSONManager) DropCollection(name string) (dropped bool, resultErr
 			}
 			return false, err
 		}
-		dropped, retry, capacityRetry, detachedBgWorker, err := m.dropCollectionOnce(name)
+		dropped, retry, capacityRetry, detachedBgWorker, err := m.dropCollectionOnce(name, expectedIncarnation)
 		detachedBgWorker.Stop()
 		if err == nil {
 			return dropped, nil
@@ -538,7 +565,7 @@ func (m *NativeJSONManager) DropCollection(name string) (dropped bool, resultErr
 	return false, ErrConcurrentMutation
 }
 
-func (m *NativeJSONManager) dropCollectionOnce(name string) (dropped, retry, capacityRetry bool, detachedBgWorker *BackgroundColumnCompactionController, resultErr error) {
+func (m *NativeJSONManager) dropCollectionOnce(name string, expectedIncarnation uint64) (dropped, retry, capacityRetry bool, detachedBgWorker *BackgroundColumnCompactionController, resultErr error) {
 	coord := collectionDBSchemaCoordinatorForDB(m.db)
 	if coord == nil {
 		return false, false, false, nil, backenddb.ErrClosed
@@ -583,6 +610,9 @@ func (m *NativeJSONManager) dropCollectionOnce(name string) (dropped, retry, cap
 	existing, found := base.names.Get(name)
 	if !found || existing == nil {
 		return false, false, false, nil, nil
+	}
+	if expectedIncarnation != 0 && existing.incarnation != expectedIncarnation {
+		return false, false, false, nil, fmt.Errorf("%w: collection %q incarnation changed (%d != %d)", ErrTxnConflict, name, existing.incarnation, expectedIncarnation)
 	}
 
 	counter, err := nativeCatalogIdentityRecord(base.nextIncarnation, true)

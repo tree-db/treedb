@@ -3089,6 +3089,7 @@ type txnCollectionState struct {
 	schemaAltered bool
 	indexAltered  bool
 	existedInSnap bool
+	boundCreated  bool
 	oversizedMaps uint8
 
 	// Cleared pooled maps/arena retained across transactions while keeping
@@ -12699,6 +12700,14 @@ func (tx *Transaction) BindCreatedCollection(name string) error {
 		if liveRead != nil {
 			if liveRead.collection != nil {
 				st.nativeIncarnation = liveRead.collection.incarnation
+				st.snapNativeIncarnation = liveRead.collection.incarnation
+				st.nativeDocGen = liveRead.collection.documentGeneration
+				if liveRead.collection.schema != nil {
+					if fp, fpErr := liveRead.collection.schema.schemaFingerprint(); fpErr == nil {
+						st.nativeSchemaHash = fp
+						st.nativeSchemaHashValid = true
+					}
+				}
 			}
 			_ = liveRead.Close()
 		}
@@ -12711,6 +12720,19 @@ func (tx *Transaction) BindCreatedCollection(name string) error {
 			return ErrTxnConflict
 		}
 		st.legacyDomain = domain
+		if liveSnap := tx.manager.db.AcquireSnapshot(); liveSnap != nil {
+			if inc, incErr := loadLegacyCatalogIncarnation(liveSnap, name); incErr == nil && inc != 0 {
+				st.snapLegacyIncarnation = inc
+			}
+			if liveCat, catErr := loadCollectionCatalog(liveSnap, name); catErr == nil && liveCat != nil {
+				st.legacyPrimaryRoot = liveCat.rootID(liveCat.primaryRootName)
+				if fp, fpErr := legacyCatalogFingerprint(liveCat); fpErr == nil {
+					st.legacyCatalogHash = fp
+					st.legacyCatalogHashValid = true
+				}
+			}
+			_ = liveSnap.Close()
+		}
 	}
 	st.col = col
 	if st.view != nil {
@@ -12721,6 +12743,7 @@ func (tx *Transaction) BindCreatedCollection(name string) error {
 	st.stagedCreated = false
 	st.schemaAltered = false
 	st.existedInSnap = false
+	st.boundCreated = true
 	if len(st.writes) > 0 {
 		st.snapBaseline = make(map[string]txnSnapBaseline, len(st.writes))
 		st.pooledSnapBaseline = nil
@@ -12737,6 +12760,28 @@ func (tx *Transaction) BindCreatedCollection(name string) error {
 		}
 	}
 	return nil
+}
+
+// PendingWriteCollections returns the sorted names of collections that still
+// have buffered DML writes pending in tx (excluding staged-dropped collections).
+func (tx *Transaction) PendingWriteCollections() []string {
+	if tx == nil {
+		return nil
+	}
+	tx.mu.Lock()
+	defer tx.mu.Unlock()
+	if tx.closed {
+		return nil
+	}
+	var names []string
+	tx.forEachColLocked(func(name string, st *txnCollectionState) bool {
+		if st != nil && st.hasWrites && !st.stagedDropped {
+			names = append(names, name)
+		}
+		return true
+	})
+	sort.Strings(names)
+	return names
 }
 
 // ClearCollectionForCommit removes collectionName from the transaction's commit
@@ -12964,7 +13009,7 @@ func (tx *Transaction) captureFreshnessExpectationForManager(expectedMgr *Collec
 		return txnCollectionFreshnessExpectation{}, nil, fmt.Errorf("%w: transaction belongs to a different database", ErrTxnConflict)
 	}
 	st := tx.lookupColLocked(name)
-	if st == nil || !st.existedInSnap {
+	if st == nil || (!st.existedInSnap && !st.boundCreated) {
 		return txnCollectionFreshnessExpectation{}, nil, nil
 	}
 	if tx.manager.nativeJSON != nil {

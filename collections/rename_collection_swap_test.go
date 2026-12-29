@@ -1167,8 +1167,8 @@ func TestSwapCollections_AssignedWithoutLogicalInstallIsAmbiguousAndEmitsNoChang
 		t.Fatalf("unexpected change-stream event on ambiguous pre-install failure: ev=%+v ok=%v err=%v", ev, ok, evErr)
 	}
 	// RollbackSwappedCollections must be a clean no-op when the swap never installed.
-	if rbErr := mgr.RollbackSwappedCollections(res.Installed); rbErr != nil {
-		t.Fatalf("RollbackSwappedCollections on uninstalled swap: %v", rbErr)
+	if rbRes, rbErr := mgr.RollbackSwappedCollections(res.Installed, false); rbErr != nil || rbRes.Published {
+		t.Fatalf("RollbackSwappedCollections on uninstalled swap: res=%+v err=%v", rbRes, rbErr)
 	}
 	origCol, err := mgr.OpenCollection("amb_t")
 	if err != nil {
@@ -1275,7 +1275,7 @@ func TestRollbackSwappedCollections_RefusesOverwriteAfterDirectWrite(t *testing.
 
 			// Conditional rollback must refuse to discard the acknowledged write
 			// and must retain the backup collection.
-			if rbErr := mgr.RollbackSwappedCollections(res.Installed); !errors.Is(rbErr, ErrTxnConflict) {
+			if _, rbErr := mgr.RollbackSwappedCollections(res.Installed, true); !errors.Is(rbErr, ErrTxnConflict) {
 				t.Fatalf("RollbackSwappedCollections after direct write = %v, want ErrTxnConflict", rbErr)
 			}
 			checkCol, err := mgr.OpenCollection("rb_t")
@@ -1288,6 +1288,320 @@ func TestRollbackSwappedCollections_RefusesOverwriteAfterDirectWrite(t *testing.
 			}
 			if _, err := mgr.OpenCollection("rb_bak"); err != nil {
 				t.Fatalf("expected backup rb_bak retained after refused rollback: %v", err)
+			}
+		})
+	}
+}
+
+func TestRollbackSwappedCollections_RefusesMutatedOrReboundBackup(t *testing.T) {
+	for _, legacy := range []bool{false, true} {
+		mode := "native"
+		if legacy {
+			mode = "legacy"
+		}
+		t.Run(mode, func(t *testing.T) {
+			t.Run("mutated_backup", func(t *testing.T) {
+				mgr, _, cleanup := openSwapTestManager(t, legacy)
+				defer cleanup()
+
+				for _, name := range []string{"rb_bak_mut_t", "rb_bak_mut_r"} {
+					if _, err := mgr.CreateCollection(&CollectionMeta{
+						Name:    name,
+						Options: CollectionOptions{DocumentFormat: DocumentFormatJSON},
+					}); err != nil {
+						t.Fatalf("CreateCollection %s: %v", name, err)
+					}
+				}
+				tCol, _ := mgr.OpenCollection("rb_bak_mut_t")
+				rCol, _ := mgr.OpenCollection("rb_bak_mut_r")
+				if _, err := tCol.Insert([]byte("k1"), []byte(`{"state":"orig"}`)); err != nil {
+					t.Fatalf("insert orig: %v", err)
+				}
+				if _, err := rCol.Insert([]byte("k1"), []byte(`{"state":"repl"}`)); err != nil {
+					t.Fatalf("insert repl: %v", err)
+				}
+
+				res, err := mgr.SwapCollections([]CollectionSwapSpec{{
+					Target:      "rb_bak_mut_t",
+					Replacement: "rb_bak_mut_r",
+					Backup:      "rb_bak_mut_bak",
+				}})
+				if err != nil || !res.Published {
+					t.Fatalf("SwapCollections: res=%+v err=%v", res, err)
+				}
+
+				// Mutate the backup collection directly before rollback.
+				bakCol, err := mgr.OpenCollection("rb_bak_mut_bak")
+				if err != nil {
+					t.Fatalf("OpenCollection backup: %v", err)
+				}
+				if _, err := bakCol.Insert([]byte("k2"), []byte(`{"state":"mutated_backup"}`)); err != nil {
+					t.Fatalf("insert backup: %v", err)
+				}
+
+				rbRes, rbErr := mgr.RollbackSwappedCollections(res.Installed, true)
+				if !errors.Is(rbErr, ErrTxnConflict) {
+					t.Fatalf("RollbackSwappedCollections on mutated backup = (%+v, %v), want ErrTxnConflict", rbRes, rbErr)
+				}
+				if rbRes.Published {
+					t.Fatalf("mutated backup rollback must not publish: %+v", rbRes)
+				}
+				liveCol, err := mgr.OpenCollection("rb_bak_mut_t")
+				if err != nil {
+					t.Fatalf("OpenCollection target: %v", err)
+				}
+				got, err := liveCol.Get([]byte("k1"))
+				if err != nil || !bytes.Contains(got, []byte(`"repl"`)) {
+					t.Fatalf("target unexpectedly overwritten: (%q, %v)", got, err)
+				}
+			})
+
+			t.Run("rebound_backup", func(t *testing.T) {
+				mgr, _, cleanup := openSwapTestManager(t, legacy)
+				defer cleanup()
+
+				for _, name := range []string{"rb_bak_reb_t", "rb_bak_reb_r"} {
+					if _, err := mgr.CreateCollection(&CollectionMeta{
+						Name:    name,
+						Options: CollectionOptions{DocumentFormat: DocumentFormatJSON},
+					}); err != nil {
+						t.Fatalf("CreateCollection %s: %v", name, err)
+					}
+				}
+				tCol, _ := mgr.OpenCollection("rb_bak_reb_t")
+				rCol, _ := mgr.OpenCollection("rb_bak_reb_r")
+				if _, err := tCol.Insert([]byte("k1"), []byte(`{"state":"orig"}`)); err != nil {
+					t.Fatalf("insert orig: %v", err)
+				}
+				if _, err := rCol.Insert([]byte("k1"), []byte(`{"state":"repl"}`)); err != nil {
+					t.Fatalf("insert repl: %v", err)
+				}
+
+				res, err := mgr.SwapCollections([]CollectionSwapSpec{{
+					Target:      "rb_bak_reb_t",
+					Replacement: "rb_bak_reb_r",
+					Backup:      "rb_bak_reb_bak",
+				}})
+				if err != nil || !res.Published {
+					t.Fatalf("SwapCollections: res=%+v err=%v", res, err)
+				}
+
+				// Drop and recreate backup under the same name (different incarnation).
+				if dropped, err := mgr.DropCollection("rb_bak_reb_bak"); err != nil || !dropped {
+					t.Fatalf("DropCollection backup: dropped=%v err=%v", dropped, err)
+				}
+				if _, err := mgr.CreateCollection(&CollectionMeta{
+					Name:    "rb_bak_reb_bak",
+					Options: CollectionOptions{DocumentFormat: DocumentFormatJSON},
+				}); err != nil {
+					t.Fatalf("recreate backup: %v", err)
+				}
+				reboundCol, _ := mgr.OpenCollection("rb_bak_reb_bak")
+				if _, err := reboundCol.Insert([]byte("k1"), []byte(`{"state":"rebound_impostor"}`)); err != nil {
+					t.Fatalf("insert rebound: %v", err)
+				}
+
+				rbRes, rbErr := mgr.RollbackSwappedCollections(res.Installed, true)
+				if !errors.Is(rbErr, ErrTxnConflict) {
+					t.Fatalf("RollbackSwappedCollections on rebound backup = (%+v, %v), want ErrTxnConflict", rbRes, rbErr)
+				}
+				if rbRes.Published {
+					t.Fatalf("rebound backup rollback must not publish: %+v", rbRes)
+				}
+				liveCol, err := mgr.OpenCollection("rb_bak_reb_t")
+				if err != nil {
+					t.Fatalf("OpenCollection target: %v", err)
+				}
+				got, err := liveCol.Get([]byte("k1"))
+				if err != nil || !bytes.Contains(got, []byte(`"repl"`)) {
+					t.Fatalf("target unexpectedly replaced by rebound impostor: (%q, %v)", got, err)
+				}
+			})
+		})
+	}
+}
+
+func TestRollbackSwappedCollections_ZeroBackupsRefusesWhenPublishedOrInstalled(t *testing.T) {
+	for _, legacy := range []bool{false, true} {
+		mode := "native"
+		if legacy {
+			mode = "legacy"
+		}
+		t.Run(mode, func(t *testing.T) {
+			mgr, _, cleanup := openSwapTestManager(t, legacy)
+			defer cleanup()
+
+			for _, name := range []string{"rb_zero_t", "rb_zero_r"} {
+				if _, err := mgr.CreateCollection(&CollectionMeta{
+					Name:    name,
+					Options: CollectionOptions{DocumentFormat: DocumentFormatJSON},
+				}); err != nil {
+					t.Fatalf("CreateCollection %s: %v", name, err)
+				}
+			}
+			res, err := mgr.SwapCollections([]CollectionSwapSpec{{
+				Target:      "rb_zero_t",
+				Replacement: "rb_zero_r",
+				Backup:      "rb_zero_bak",
+			}})
+			if err != nil || !res.Published {
+				t.Fatalf("SwapCollections: res=%+v err=%v", res, err)
+			}
+			// Remove the backup externally.
+			if dropped, err := mgr.DropCollection("rb_zero_bak"); err != nil || !dropped {
+				t.Fatalf("DropCollection backup: dropped=%v err=%v", dropped, err)
+			}
+
+			// Both forwardPublished=true AND forwardPublished=false (since Target
+			// actually reflects the installed swap!) MUST fail with ErrTxnConflict.
+			if _, rbErr := mgr.RollbackSwappedCollections(res.Installed, true); !errors.Is(rbErr, ErrTxnConflict) {
+				t.Fatalf("RollbackSwappedCollections(0 backups, forwardPublished=true) = %v, want ErrTxnConflict", rbErr)
+			}
+			if _, rbErr := mgr.RollbackSwappedCollections(res.Installed, false); !errors.Is(rbErr, ErrTxnConflict) {
+				t.Fatalf("RollbackSwappedCollections(0 backups, forwardPublished=false, installed) = %v, want ErrTxnConflict", rbErr)
+			}
+		})
+	}
+}
+
+func TestRollbackSwappedCollections_PreservesPublishedOutcomeOnDurabilityError(t *testing.T) {
+	for _, legacy := range []bool{false, true} {
+		mode := "native"
+		if legacy {
+			mode = "legacy"
+		}
+		t.Run(mode, func(t *testing.T) {
+			mgr, _, cleanup := openSwapTestManager(t, legacy)
+			defer cleanup()
+
+			for _, name := range []string{"rb_dur_t", "rb_dur_r"} {
+				if _, err := mgr.CreateCollection(&CollectionMeta{
+					Name:    name,
+					Options: CollectionOptions{DocumentFormat: DocumentFormatJSON},
+				}); err != nil {
+					t.Fatalf("CreateCollection %s: %v", name, err)
+				}
+			}
+			tCol, _ := mgr.OpenCollection("rb_dur_t")
+			rCol, _ := mgr.OpenCollection("rb_dur_r")
+			if _, err := tCol.Insert([]byte("k1"), []byte(`{"state":"orig"}`)); err != nil {
+				t.Fatalf("insert orig: %v", err)
+			}
+			if _, err := rCol.Insert([]byte("k1"), []byte(`{"state":"repl"}`)); err != nil {
+				t.Fatalf("insert repl: %v", err)
+			}
+
+			res, err := mgr.SwapCollections([]CollectionSwapSpec{{
+				Target:      "rb_dur_t",
+				Replacement: "rb_dur_r",
+				Backup:      "rb_dur_bak",
+			}})
+			if err != nil || !res.Published {
+				t.Fatalf("SwapCollections: res=%+v err=%v", res, err)
+			}
+
+			simErr := errors.New("simulated reverse swap post-publish durability error")
+			var fired atomic.Bool
+			testSwapAfterPublishErrHook.mu.Lock()
+			prev := testSwapAfterPublishErrHook.fn
+			testSwapAfterPublishErrHook.fn = func(native bool, swaps []CollectionSwapSpec) (SwapCollectionsResult, error) {
+				if fired.CompareAndSwap(false, true) {
+					return SwapCollectionsResult{Published: true}, simErr
+				}
+				return SwapCollectionsResult{Published: true}, nil
+			}
+			testSwapAfterPublishErrHook.mu.Unlock()
+			defer func() {
+				testSwapAfterPublishErrHook.mu.Lock()
+				testSwapAfterPublishErrHook.fn = prev
+				testSwapAfterPublishErrHook.mu.Unlock()
+			}()
+
+			rbRes, rbErr := mgr.RollbackSwappedCollections(res.Installed, true)
+			if !fired.Load() {
+				t.Fatalf("expected fault hook to fire on reverse swap")
+			}
+			if !errors.Is(rbErr, simErr) {
+				t.Fatalf("rbErr = %v, want %v", rbErr, simErr)
+			}
+			if !rbRes.Published {
+				t.Fatalf("expected rbRes.Published=true to be preserved, got %+v", rbRes)
+			}
+			// Original data was restored and backup consumed.
+			liveCol, err := mgr.OpenCollection("rb_dur_t")
+			if err != nil {
+				t.Fatalf("OpenCollection restored target: %v", err)
+			}
+			got, err := liveCol.Get([]byte("k1"))
+			if err != nil || !bytes.Contains(got, []byte(`"orig"`)) {
+				t.Fatalf("restored target doc = (%q, %v), want orig", got, err)
+			}
+			if _, err := mgr.OpenCollection("rb_dur_bak"); !errors.Is(err, ErrCollectionNotFound) {
+				t.Fatalf("expected backup consumed after published reverse swap, err=%v", err)
+			}
+		})
+	}
+}
+
+func TestDropCollectionIfIncarnation_RefusesReboundCollection(t *testing.T) {
+	for _, legacy := range []bool{false, true} {
+		mode := "native"
+		if legacy {
+			mode = "legacy"
+		}
+		t.Run(mode, func(t *testing.T) {
+			mgr, _, cleanup := openSwapTestManager(t, legacy)
+			defer cleanup()
+
+			for _, name := range []string{"drop_inc_t", "drop_inc_r"} {
+				if _, err := mgr.CreateCollection(&CollectionMeta{
+					Name:    name,
+					Options: CollectionOptions{DocumentFormat: DocumentFormatJSON},
+				}); err != nil {
+					t.Fatalf("CreateCollection %s: %v", name, err)
+				}
+			}
+			res, err := mgr.SwapCollections([]CollectionSwapSpec{{
+				Target:      "drop_inc_t",
+				Replacement: "drop_inc_r",
+				Backup:      "drop_inc_bak",
+			}})
+			if err != nil || !res.Published || len(res.Installed) != 1 {
+				t.Fatalf("SwapCollections: res=%+v err=%v", res, err)
+			}
+			bakInc := res.Installed[0].BackupIncarnation()
+			if bakInc == 0 {
+				t.Fatalf("expected non-zero BackupIncarnation, got 0")
+			}
+
+			// Rebind backup name to a brand new collection incarnation.
+			if dropped, err := mgr.DropCollection("drop_inc_bak"); err != nil || !dropped {
+				t.Fatalf("DropCollection: dropped=%v err=%v", dropped, err)
+			}
+			if _, err := mgr.CreateCollection(&CollectionMeta{
+				Name:    "drop_inc_bak",
+				Options: CollectionOptions{DocumentFormat: DocumentFormatJSON},
+			}); err != nil {
+				t.Fatalf("recreate drop_inc_bak: %v", err)
+			}
+			rebound, _ := mgr.OpenCollection("drop_inc_bak")
+			if _, err := rebound.Insert([]byte("k1"), []byte(`{"owner":"new_incarnation"}`)); err != nil {
+				t.Fatalf("insert rebound: %v", err)
+			}
+
+			// DropCollectionIfIncarnation with stale bakInc must refuse!
+			dropped, dropErr := mgr.DropCollectionIfIncarnation("drop_inc_bak", bakInc)
+			if dropped || !errors.Is(dropErr, ErrTxnConflict) {
+				t.Fatalf("DropCollectionIfIncarnation(stale) = (%v, %v), want (false, ErrTxnConflict)", dropped, dropErr)
+			}
+			// Rebound collection must still exist with its data intact.
+			checkCol, err := mgr.OpenCollection("drop_inc_bak")
+			if err != nil {
+				t.Fatalf("rebound collection missing after refused drop: %v", err)
+			}
+			got, err := checkCol.Get([]byte("k1"))
+			if err != nil || !bytes.Contains(got, []byte("new_incarnation")) {
+				t.Fatalf("rebound doc = (%q, %v), want new_incarnation", got, err)
 			}
 		})
 	}

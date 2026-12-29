@@ -1672,3 +1672,335 @@ func TestDocAlter_BackupEnforcesRLSPolicyAndDirectWriteRefusesRollbackOverwrite(
 		t.Fatalf("retained backup %q lost its RLS policy", backupName)
 	}
 }
+
+type simulatedAcceptedCommitErr struct {
+	msg string
+}
+
+func (e simulatedAcceptedCommitErr) Error() string { return e.msg }
+func (e simulatedAcceptedCommitErr) CommitPublicationAccepted() bool {
+	return true
+}
+
+func TestDocAlter_MixedAlterAndOtherTableDMLCommitAtomicallyInSingleSwap(t *testing.T) {
+	backends := []struct {
+		name   string
+		legacy bool
+	}{
+		{name: "native_json", legacy: false},
+		{name: "legacy_json", legacy: true},
+	}
+
+	for _, bk := range backends {
+		t.Run(bk.name, func(t *testing.T) {
+			t.Run("conflict_on_dml_table_prevents_alter_publication", func(t *testing.T) {
+				mgr, db, cleanup := openDocAlterTestDB(t, bk.legacy)
+				defer cleanup()
+				ctx := context.Background()
+
+				if _, err := db.ExecContext(ctx, `CREATE TABLE mix_alter_t1 (id INT, name TEXT) ENGINE = document WITH (document_format = 'json')`); err != nil {
+					t.Fatalf("CREATE t1: %v", err)
+				}
+				if _, err := db.ExecContext(ctx, `CREATE TABLE mix_dml_t2 (id INT, val TEXT) ENGINE = document WITH (document_format = 'json')`); err != nil {
+					t.Fatalf("CREATE t2: %v", err)
+				}
+				if _, err := db.ExecContext(ctx, `INSERT INTO mix_alter_t1 (id, name) VALUES (1, 'seed1')`); err != nil {
+					t.Fatalf("seed t1: %v", err)
+				}
+				if _, err := db.ExecContext(ctx, `INSERT INTO mix_dml_t2 (id, val) VALUES (1, 'seed2')`); err != nil {
+					t.Fatalf("seed t2: %v", err)
+				}
+
+				tx, err := db.BeginTx(ctx, nil)
+				if err != nil {
+					t.Fatalf("BeginTx: %v", err)
+				}
+				if _, err := tx.ExecContext(ctx, `ALTER TABLE mix_alter_t1 ADD COLUMN extra TEXT`); err != nil {
+					_ = tx.Rollback()
+					t.Fatalf("ALTER t1: %v", err)
+				}
+				if _, err := tx.ExecContext(ctx, `INSERT INTO mix_dml_t2 (id, val) VALUES (2, 'tx_row')`); err != nil {
+					_ = tx.Rollback()
+					t.Fatalf("INSERT t2: %v", err)
+				}
+
+				// Inject a concurrent direct write on mix_dml_t2 right before
+				// the unified SwapCollectionsIfTxFresh call runs. Because t2 is
+				// swept into the SAME atomic swap batch as t1, the conflict on
+				// t2 must reject the entire batch before t1 is ever published!
+				var sawT2InSwap atomic.Bool
+				var directErr error
+				restore := tdbsql.SetStageAndSwapBeforeBackupRenameHookForTest(func(table string) {
+					if table == "mix_dml_t2" && sawT2InSwap.CompareAndSwap(false, true) {
+						c2, oErr := mgr.OpenCollection("mix_dml_t2")
+						if oErr != nil {
+							directErr = oErr
+							return
+						}
+						_, directErr = c2.Insert([]byte("direct_99"), []byte(`{"id":99,"val":"concurrent_direct"}`))
+					}
+				})
+				defer restore()
+
+				commitErr := tx.Commit()
+				if !sawT2InSwap.Load() {
+					t.Fatalf("expected mix_dml_t2 to be swept into the unified atomic swap batch")
+				}
+				if directErr != nil {
+					t.Fatalf("injected direct insert failed: %v", directErr)
+				}
+				if !errors.Is(commitErr, collections.ErrTxnConflict) {
+					t.Fatalf("commitErr = %v, want ErrTxnConflict", commitErr)
+				}
+
+				// t1 must NOT have been altered.
+				c1, err := mgr.OpenCollection("mix_alter_t1")
+				if err != nil {
+					t.Fatalf("OpenCollection t1: %v", err)
+				}
+				if c1.Meta().Options.DeclaredColumns != nil {
+					for _, colName := range *c1.Meta().Options.DeclaredColumns {
+						if colName == "extra" {
+							t.Fatalf("t1 was partially altered despite t2 conflict")
+						}
+					}
+				}
+				// t2 must preserve concurrent direct write and NOT contain tx_row.
+				var gotVal string
+				if err := db.QueryRowContext(ctx, `SELECT val FROM mix_dml_t2 WHERE id = 99`).Scan(&gotVal); err != nil || gotVal != "concurrent_direct" {
+					t.Fatalf("t2 direct row = (%q, %v), want concurrent_direct", gotVal, err)
+				}
+				var txRowCount int
+				if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM mix_dml_t2 WHERE id = 2`).Scan(&txRowCount); err != nil || txRowCount != 0 {
+					t.Fatalf("t2 uncommitted tx_row count = (%d, %v), want 0", txRowCount, err)
+				}
+			})
+
+			t.Run("happy_path_commits_both_atomically", func(t *testing.T) {
+				_, db, cleanup := openDocAlterTestDB(t, bk.legacy)
+				defer cleanup()
+				ctx := context.Background()
+
+				if _, err := db.ExecContext(ctx, `CREATE TABLE mix_ok_t1 (id INT, name TEXT) ENGINE = document WITH (document_format = 'json')`); err != nil {
+					t.Fatalf("CREATE t1: %v", err)
+				}
+				if _, err := db.ExecContext(ctx, `CREATE TABLE mix_ok_t2 (id INT, val TEXT) ENGINE = document WITH (document_format = 'json')`); err != nil {
+					t.Fatalf("CREATE t2: %v", err)
+				}
+				if _, err := db.ExecContext(ctx, `INSERT INTO mix_ok_t1 (id, name) VALUES (1, 'seed1')`); err != nil {
+					t.Fatalf("seed t1: %v", err)
+				}
+				if _, err := db.ExecContext(ctx, `INSERT INTO mix_ok_t2 (id, val) VALUES (1, 'seed2')`); err != nil {
+					t.Fatalf("seed t2: %v", err)
+				}
+
+				tx, err := db.BeginTx(ctx, nil)
+				if err != nil {
+					t.Fatalf("BeginTx: %v", err)
+				}
+				if _, err := tx.ExecContext(ctx, `ALTER TABLE mix_ok_t1 ADD COLUMN extra TEXT`); err != nil {
+					_ = tx.Rollback()
+					t.Fatalf("ALTER t1: %v", err)
+				}
+				if _, err := tx.ExecContext(ctx, `INSERT INTO mix_ok_t1 (id, name, extra) VALUES (2, 'new1', 'ext')`); err != nil {
+					_ = tx.Rollback()
+					t.Fatalf("INSERT t1: %v", err)
+				}
+				if _, err := tx.ExecContext(ctx, `INSERT INTO mix_ok_t2 (id, val) VALUES (2, 'new2')`); err != nil {
+					_ = tx.Rollback()
+					t.Fatalf("INSERT t2: %v", err)
+				}
+				if err := tx.Commit(); err != nil {
+					t.Fatalf("Commit: %v", err)
+				}
+
+				var ext string
+				if err := db.QueryRowContext(ctx, `SELECT extra FROM mix_ok_t1 WHERE id = 2`).Scan(&ext); err != nil || ext != "ext" {
+					t.Fatalf("t1 row 2 extra = (%q, %v), want ext", ext, err)
+				}
+				var val string
+				if err := db.QueryRowContext(ctx, `SELECT val FROM mix_ok_t2 WHERE id = 2`).Scan(&val); err != nil || val != "new2" {
+					t.Fatalf("t2 row 2 val = (%q, %v), want new2", val, err)
+				}
+			})
+		})
+	}
+}
+
+func TestDocAlter_Phase4CommitPublicationAcceptedAndAmbiguousSkipUndo(t *testing.T) {
+	t.Run("commit_publication_accepted_preserves_state_and_cleans_backup", func(t *testing.T) {
+		mgr, db, cleanup := openDocAlterTestDB(t, false)
+		defer cleanup()
+		ctx := context.Background()
+
+		if _, err := db.ExecContext(ctx, `CREATE TABLE p4_acc_tbl (id INT, name TEXT) ENGINE = document WITH (document_format = 'json')`); err != nil {
+			t.Fatalf("CREATE TABLE: %v", err)
+		}
+		if _, err := db.ExecContext(ctx, `INSERT INTO p4_acc_tbl (id, name) VALUES (1, 'seed')`); err != nil {
+			t.Fatalf("INSERT: %v", err)
+		}
+
+		tx, err := db.BeginTx(ctx, nil)
+		if err != nil {
+			t.Fatalf("BeginTx: %v", err)
+		}
+		if _, err := tx.ExecContext(ctx, `ALTER TABLE p4_acc_tbl ADD COLUMN extra TEXT`); err != nil {
+			_ = tx.Rollback()
+			t.Fatalf("ALTER TABLE: %v", err)
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO p4_acc_tbl (id, name, extra) VALUES (2, 'committed', 'yes')`); err != nil {
+			_ = tx.Rollback()
+			t.Fatalf("INSERT row 2: %v", err)
+		}
+
+		simErr := simulatedAcceptedCommitErr{msg: "simulated post-publish durability error"}
+		restore := tdbsql.SetPhase4CommitHookForTest(func(ctx context.Context, innerTx *collections.Transaction) error {
+			if cErr := innerTx.Commit(ctx); cErr != nil {
+				return cErr
+			}
+			return simErr
+		})
+		defer restore()
+
+		commitErr := tx.Commit()
+		if !backenddb.CommitPublicationAccepted(commitErr) {
+			t.Fatalf("commitErr = %v, want CommitPublicationAccepted error", commitErr)
+		}
+
+		// Committed DDL/DML must be preserved (NOT undone by runUndo).
+		var extra string
+		if err := db.QueryRowContext(ctx, `SELECT extra FROM p4_acc_tbl WHERE id = 2`).Scan(&extra); err != nil || extra != "yes" {
+			t.Fatalf("row 2 extra after CommitPublicationAccepted = (%q, %v), want yes", extra, err)
+		}
+		// Backup collections must have been cleaned up.
+		metas, err := mgr.ListCollections()
+		if err != nil {
+			t.Fatalf("ListCollections: %v", err)
+		}
+		for _, m := range metas {
+			if strings.HasPrefix(m.Name, "__treedb_sql_alter_") {
+				t.Fatalf("stranded backup/temp collection %q after CommitPublicationAccepted", m.Name)
+			}
+		}
+	})
+
+	t.Run("commit_ambiguous_skips_destructive_undo", func(t *testing.T) {
+		_, db, cleanup := openDocAlterTestDB(t, false)
+		defer cleanup()
+		ctx := context.Background()
+
+		if _, err := db.ExecContext(ctx, `CREATE TABLE p4_amb_tbl (id INT, name TEXT) ENGINE = document WITH (document_format = 'json')`); err != nil {
+			t.Fatalf("CREATE TABLE: %v", err)
+		}
+		if _, err := db.ExecContext(ctx, `INSERT INTO p4_amb_tbl (id, name) VALUES (1, 'seed')`); err != nil {
+			t.Fatalf("INSERT: %v", err)
+		}
+
+		tx, err := db.BeginTx(ctx, nil)
+		if err != nil {
+			t.Fatalf("BeginTx: %v", err)
+		}
+		if _, err := tx.ExecContext(ctx, `ALTER TABLE p4_amb_tbl ADD COLUMN extra TEXT`); err != nil {
+			_ = tx.Rollback()
+			t.Fatalf("ALTER TABLE: %v", err)
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO p4_amb_tbl (id, name, extra) VALUES (2, 'published_maybe', 'ok')`); err != nil {
+			_ = tx.Rollback()
+			t.Fatalf("INSERT row 2: %v", err)
+		}
+
+		restore := tdbsql.SetPhase4CommitHookForTest(func(ctx context.Context, innerTx *collections.Transaction) error {
+			_ = innerTx.Commit(ctx)
+			return collections.ErrCommitAmbiguous
+		})
+		defer restore()
+
+		commitErr := tx.Commit()
+		if !errors.Is(commitErr, collections.ErrCommitAmbiguous) {
+			t.Fatalf("commitErr = %v, want ErrCommitAmbiguous", commitErr)
+		}
+		// Destructive undo must NOT have reverted the already-published swap.
+		var extra string
+		if err := db.QueryRowContext(ctx, `SELECT extra FROM p4_amb_tbl WHERE id = 2`).Scan(&extra); err != nil || extra != "ok" {
+			t.Fatalf("row 2 extra after ErrCommitAmbiguous = (%q, %v), want ok (undo should be skipped)", extra, err)
+		}
+	})
+}
+
+func TestDocAlter_BackupCleanupRetainsRLSPolicyOnReboundBackup(t *testing.T) {
+	mgr, db, cleanup := openDocAlterTestDB(t, false)
+	defer cleanup()
+	ctx := context.Background()
+
+	if _, err := db.ExecContext(ctx, `CREATE TABLE bak_rls_tbl (id INT, tenant_id TEXT) ENGINE = document WITH (document_format = 'json')`); err != nil {
+		t.Fatalf("CREATE TABLE: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO bak_rls_tbl (id, tenant_id) VALUES (1, 't1')`); err != nil {
+		t.Fatalf("INSERT: %v", err)
+	}
+
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatalf("BeginTx: %v", err)
+	}
+	if _, err := tx.ExecContext(ctx, `ALTER TABLE bak_rls_tbl ADD COLUMN extra TEXT`); err != nil {
+		_ = tx.Rollback()
+		t.Fatalf("ALTER TABLE: %v", err)
+	}
+
+	restorePreSwap := tdbsql.SetStageAndSwapBeforeBackupRenameHookForTest(func(table string) {
+		if table == "bak_rls_tbl" {
+			mgr.SetCollectionRLSPolicy(table, collections.RLSPolicy{
+				Enabled:     true,
+				TenantField: "tenant_id",
+			})
+		}
+	})
+	defer restorePreSwap()
+
+	var capturedBackup string
+	restorePostSwap := tdbsql.SetSwapCollectionsAfterPublishErrHookForTest(func(swaps []collections.CollectionSwapSpec) (collections.SwapCollectionsResult, error) {
+		if len(swaps) == 1 {
+			capturedBackup = swaps[0].Backup
+		}
+		return collections.SwapCollectionsResult{Published: true}, nil
+	})
+	defer restorePostSwap()
+
+	// Right before Phase 4 finishes and backup cleanup defer runs, rebind the
+	// backup name to a new collection incarnation so DropCollectionIfIncarnation
+	// refuses to drop it and must retain the RLS policy + surface the error.
+	restorePhase4 := tdbsql.SetPhase4CommitHookForTest(func(ctx context.Context, innerTx *collections.Transaction) error {
+		if cErr := innerTx.Commit(ctx); cErr != nil {
+			return cErr
+		}
+		if capturedBackup != "" {
+			if _, dErr := mgr.DropCollection(capturedBackup); dErr != nil {
+				return dErr
+			}
+			if _, cErr := mgr.CreateCollection(&collections.CollectionMeta{
+				Name:    capturedBackup,
+				Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatJSON},
+			}); cErr != nil {
+				return cErr
+			}
+		}
+		return nil
+	})
+	defer restorePhase4()
+
+	commitErr := tx.Commit()
+	if capturedBackup == "" {
+		t.Fatalf("expected backup name to be captured")
+	}
+	if !errors.Is(commitErr, collections.ErrTxnConflict) {
+		t.Fatalf("commitErr = %v, want ErrTxnConflict from backup incarnation mismatch", commitErr)
+	}
+	// Rebound collection must still exist and its RLS policy must NOT have been cleared!
+	if _, err := mgr.OpenCollection(capturedBackup); err != nil {
+		t.Fatalf("rebound backup collection %q was dropped unexpectedly: %v", capturedBackup, err)
+	}
+	if !mgr.CollectionRLSPolicy(capturedBackup).Enabled {
+		t.Fatalf("RLS policy on %q was cleared despite failed DropCollectionIfIncarnation", capturedBackup)
+	}
+}

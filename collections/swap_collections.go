@@ -29,21 +29,44 @@ type CollectionSwapSpec struct {
 }
 
 // CollectionSwapInstalledState captures the exact post-swap identity and
-// committed state installed at Target so RollbackSwappedCollections can
-// conditionally reverse a published swap batch only if Target has not received
-// any concurrent write or DDL mutation since the swap.
+// committed state installed at both Target and Backup so
+// RollbackSwappedCollections can conditionally reverse a published swap batch
+// only if neither Target nor Backup has been mutated or rebound since the swap.
 type CollectionSwapInstalledState struct {
-	Target                 string
-	Backup                 string
-	native                 bool
-	nativeIncarnation      uint64
-	nativeDocGen           uint64
-	nativeSchemaHash       [32]byte
-	nativeSchemaHashValid  bool
-	legacyIncarnation      uint64
-	legacyPrimaryRoot      uint64
-	legacyCatalogHash      [32]byte
-	legacyCatalogHashValid bool
+	Target                       string
+	Backup                       string
+	native                       bool
+	nativeIncarnation            uint64
+	nativeDocGen                 uint64
+	nativeSchemaHash             [32]byte
+	nativeSchemaHashValid        bool
+	nativeBackupIncarnation      uint64
+	nativeBackupDocGen           uint64
+	nativeBackupSchemaHash       [32]byte
+	nativeBackupSchemaHashValid  bool
+	legacyIncarnation            uint64
+	legacyPrimaryRoot            uint64
+	legacyCatalogHash            [32]byte
+	legacyCatalogHashValid       bool
+	legacyBackupIncarnation      uint64
+	legacyBackupPrimaryRoot      uint64
+	legacyBackupCatalogHash      [32]byte
+	legacyBackupCatalogHashValid bool
+}
+
+// BackupIncarnation returns the persisted catalog incarnation of the backup
+// collection created by this swap (or 0 if no backup was created).
+func (s CollectionSwapInstalledState) BackupIncarnation() uint64 {
+	if s.native {
+		return s.nativeBackupIncarnation
+	}
+	return s.legacyBackupIncarnation
+}
+
+// CanSwapCollectionMeta reports whether meta is eligible for atomic
+// SwapCollections / RenameCollection catalog swaps.
+func CanSwapCollectionMeta(meta CollectionMeta) bool {
+	return validateRenameCollectionMeta(meta.Name, meta) == nil
 }
 
 // SwapCollectionsResult reports the storage publication outcome of
@@ -164,7 +187,7 @@ func swapSpecsToCommandWALEntries(swaps []CollectionSwapSpec) []commitlog.Catalo
 // catalog commit without releasing the namespace lock between moving Target to
 // Backup and installing Replacement under Target.
 func (m *CollectionManager) SwapCollections(swaps []CollectionSwapSpec) (SwapCollectionsResult, error) {
-	return m.swapCollectionsWithCommandWALIntentAndExpectations(swaps, nil, nil)
+	return m.swapCollectionsWithCommandWALIntentAndExpectations(swaps, nil, nil, nil)
 }
 
 // SwapCollectionsIfTxFresh atomically validates tx's snapshot-captured
@@ -213,55 +236,130 @@ func (m *CollectionManager) SwapCollectionsIfTxFresh(tx *Transaction, swaps []Co
 		}
 		expectations[i] = exp
 	}
-	return m.swapCollectionsWithCommandWALIntentAndExpectations(swaps, nil, expectations)
+	return m.swapCollectionsWithCommandWALIntentAndExpectations(swaps, nil, expectations, nil)
+}
+
+func (m *CollectionManager) swapInstalledStateMatchesTarget(st CollectionSwapInstalledState) (bool, error) {
+	if st.native && m.nativeJSON != nil {
+		if err := m.nativeJSON.db.SyncNativeSemanticPrefix(); err != nil && !errors.Is(err, backenddb.ErrNativeSemanticUnsupported) {
+			return false, err
+		}
+		capture, err := m.nativeJSON.db.CaptureNativeSemanticState()
+		if err != nil {
+			return false, err
+		}
+		defer func() { _ = capture.Close() }()
+		basis := capture.State()
+		base, ok := basis.(*nativeEngineVersion)
+		if basis != nil && !ok {
+			return false, backenddb.ErrNativeSemanticUnsupported
+		}
+		if base == nil {
+			base, err = importNativeJSONCatalog(capture)
+			if base != nil {
+				defer func() { _ = finishPrivateNative(base.Release()) }()
+			}
+			if err != nil {
+				return false, err
+			}
+		}
+		target, found := base.names.Get(st.Target)
+		if !found || target == nil {
+			return false, nil
+		}
+		return target.incarnation == st.nativeIncarnation, nil
+	}
+	if m.db == nil {
+		return false, nil
+	}
+	snap := m.db.AcquireSnapshot()
+	if snap == nil {
+		return false, fmt.Errorf("collections: database is closed")
+	}
+	defer func() { _ = snap.Close() }()
+	cat, err := loadCollectionCatalog(snap, st.Target)
+	if err != nil || cat == nil {
+		return false, err
+	}
+	if st.legacyIncarnation != 0 {
+		inc, incErr := loadLegacyCatalogIncarnation(snap, st.Target)
+		if incErr != nil {
+			return false, incErr
+		}
+		return inc == st.legacyIncarnation, nil
+	}
+	if st.legacyCatalogHashValid {
+		h, fpErr := legacyCatalogFingerprint(cat)
+		if fpErr != nil {
+			return false, fpErr
+		}
+		return h == st.legacyCatalogHash, nil
+	}
+	return false, nil
 }
 
 // RollbackSwappedCollections conditionally and atomically reverses a published
 // swap batch (moving each Backup back onto Target and dropping the aborted
-// replacement) ONLY if every Target still matches the exact identity and
-// committed generation/root state captured in installed. Never falls back to an
-// unconditional overwrite; if any Target received a concurrent write or DDL
-// mutation, ErrTxnConflict is returned with all backups intact.
-func (m *CollectionManager) RollbackSwappedCollections(installed []CollectionSwapInstalledState) error {
+// replacement) ONLY if every Target and every Backup still match the exact
+// identity and committed generation/root/schema state captured in installed.
+// Never falls back to an unconditional overwrite; if any Target or Backup
+// received a concurrent write, rebind, or DDL mutation, ErrTxnConflict is
+// returned with all backups intact. The returned SwapCollectionsResult preserves
+// the exact publication outcome of the reverse swap.
+func (m *CollectionManager) RollbackSwappedCollections(installed []CollectionSwapInstalledState, forwardPublished bool) (SwapCollectionsResult, error) {
 	if m == nil || m.backingDB() == nil {
-		return fmt.Errorf("collections: nil manager")
+		return SwapCollectionsResult{}, fmt.Errorf("collections: nil manager")
 	}
 	if m.isClosing() {
-		return fmt.Errorf("collections: manager is closing")
+		return SwapCollectionsResult{}, fmt.Errorf("collections: manager is closing")
 	}
 	if len(installed) == 0 {
-		return nil
+		return SwapCollectionsResult{}, nil
 	}
 	bakPresent := 0
 	for _, st := range installed {
 		if st.Backup == "" {
-			return fmt.Errorf("%w: rollback state for %q has no backup name", ErrTxnConflict, st.Target)
+			return SwapCollectionsResult{}, fmt.Errorf("%w: rollback state for %q has no backup name", ErrTxnConflict, st.Target)
 		}
 		_, err := m.OpenCollection(st.Backup)
 		if err == nil {
 			bakPresent++
 		} else if !errors.Is(err, ErrCollectionNotFound) {
-			return err
+			return SwapCollectionsResult{}, err
 		}
 	}
 	if bakPresent == 0 {
-		// None of the backup collections exist (for example, an ambiguous swap
-		// that failed before logical installation); nothing to roll back.
-		return nil
+		if forwardPublished {
+			return SwapCollectionsResult{}, fmt.Errorf("%w: published swap has 0/%d backups present for rollback", ErrTxnConflict, len(installed))
+		}
+		// Ambiguous forward swap: confirm via catalog state that none of the
+		// targets actually reflect the installed swap before treating missing
+		// backups as a clean no-op.
+		for _, st := range installed {
+			matched, err := m.swapInstalledStateMatchesTarget(st)
+			if err != nil {
+				return SwapCollectionsResult{}, err
+			}
+			if matched {
+				return SwapCollectionsResult{}, fmt.Errorf("%w: swap installed on %q but 0/%d backups remain for rollback", ErrTxnConflict, st.Target, len(installed))
+			}
+		}
+		return SwapCollectionsResult{}, nil
 	}
 	if bakPresent != len(installed) {
-		return fmt.Errorf("%w: partial swap backup state (%d/%d backups present)", ErrTxnConflict, bakPresent, len(installed))
+		return SwapCollectionsResult{}, fmt.Errorf("%w: partial swap backup state (%d/%d backups present)", ErrTxnConflict, bakPresent, len(installed))
 	}
 
 	reverseSpecs := make([]CollectionSwapSpec, len(installed))
-	expectations := make([]txnCollectionFreshnessExpectation, len(installed))
+	targetExpectations := make([]txnCollectionFreshnessExpectation, len(installed))
+	backupExpectations := make([]txnCollectionFreshnessExpectation, len(installed))
 	for i, st := range installed {
 		reverseSpecs[i] = CollectionSwapSpec{
 			Target:      st.Target,
 			Replacement: st.Backup,
 		}
 		if st.native {
-			expectations[i] = txnCollectionFreshnessExpectation{
+			targetExpectations[i] = txnCollectionFreshnessExpectation{
 				active:                true,
 				name:                  st.Target,
 				nativeIncarnation:     st.nativeIncarnation,
@@ -269,8 +367,16 @@ func (m *CollectionManager) RollbackSwappedCollections(installed []CollectionSwa
 				nativeSchemaHash:      st.nativeSchemaHash,
 				nativeSchemaHashValid: st.nativeSchemaHashValid,
 			}
+			backupExpectations[i] = txnCollectionFreshnessExpectation{
+				active:                true,
+				name:                  st.Backup,
+				nativeIncarnation:     st.nativeBackupIncarnation,
+				nativeDocGen:          st.nativeBackupDocGen,
+				nativeSchemaHash:      st.nativeBackupSchemaHash,
+				nativeSchemaHashValid: st.nativeBackupSchemaHashValid,
+			}
 		} else {
-			expectations[i] = txnCollectionFreshnessExpectation{
+			targetExpectations[i] = txnCollectionFreshnessExpectation{
 				active:                 true,
 				name:                   st.Target,
 				skipLegacyDomainCheck:  true,
@@ -279,16 +385,25 @@ func (m *CollectionManager) RollbackSwappedCollections(installed []CollectionSwa
 				legacyCatalogHash:      st.legacyCatalogHash,
 				legacyCatalogHashValid: st.legacyCatalogHashValid,
 			}
+			backupExpectations[i] = txnCollectionFreshnessExpectation{
+				active:                 true,
+				name:                   st.Backup,
+				skipLegacyDomainCheck:  true,
+				legacyIncarnation:      st.legacyBackupIncarnation,
+				legacyPrimaryRoot:      st.legacyBackupPrimaryRoot,
+				legacyCatalogHash:      st.legacyBackupCatalogHash,
+				legacyCatalogHashValid: st.legacyBackupCatalogHashValid,
+			}
 		}
 	}
-	res, err := m.swapCollectionsWithCommandWALIntentAndExpectations(reverseSpecs, nil, expectations)
+	res, err := m.swapCollectionsWithCommandWALIntentAndExpectations(reverseSpecs, nil, targetExpectations, backupExpectations)
 	if err != nil {
-		return err
+		return res, err
 	}
 	if !res.Published {
-		return fmt.Errorf("%w: conditional rollback swap was not confirmed published", ErrCommitAmbiguous)
+		return res, fmt.Errorf("%w: conditional rollback swap was not confirmed published", ErrCommitAmbiguous)
 	}
-	return nil
+	return res, nil
 }
 
 func (m *CollectionManager) emitSwapCollectionChangeEvents(swaps []CollectionSwapSpec) {
@@ -303,13 +418,14 @@ func (m *CollectionManager) emitSwapCollectionChangeEvents(swaps []CollectionSwa
 }
 
 func (m *CollectionManager) swapCollectionsWithCommandWALIntent(swaps []CollectionSwapSpec, replay *backenddb.CommandWALIntent) (SwapCollectionsResult, error) {
-	return m.swapCollectionsWithCommandWALIntentAndExpectations(swaps, replay, nil)
+	return m.swapCollectionsWithCommandWALIntentAndExpectations(swaps, replay, nil, nil)
 }
 
 func (m *CollectionManager) swapCollectionsWithCommandWALIntentAndExpectations(
 	swaps []CollectionSwapSpec,
 	replay *backenddb.CommandWALIntent,
 	expectations []txnCollectionFreshnessExpectation,
+	replExpectations []txnCollectionFreshnessExpectation,
 ) (SwapCollectionsResult, error) {
 	if m == nil {
 		return SwapCollectionsResult{}, fmt.Errorf("collections: nil manager")
@@ -326,10 +442,13 @@ func (m *CollectionManager) swapCollectionsWithCommandWALIntentAndExpectations(
 	if len(expectations) != 0 && len(expectations) != len(swaps) {
 		return SwapCollectionsResult{}, fmt.Errorf("collections: swap expectation count mismatch (%d vs %d)", len(expectations), len(swaps))
 	}
+	if len(replExpectations) != 0 && len(replExpectations) != len(swaps) {
+		return SwapCollectionsResult{}, fmt.Errorf("collections: swap replacement expectation count mismatch (%d vs %d)", len(replExpectations), len(swaps))
+	}
 	if m.nativeJSON != nil && replay == nil {
 		csCaptured, csExclusive := m.enterChangeStreamCommit()
 		defer m.exitChangeStreamCommit(csExclusive)
-		res, err := m.nativeJSON.swapCollectionsWithExpectations(swaps, expectations)
+		res, err := m.nativeJSON.swapCollectionsWithExpectations(swaps, expectations, replExpectations)
 		// Emit catalog change events only after confirmed logical installation;
 		// ambiguous failures (e.g. WAL assigned before install) must not tell
 		// subscribers that the swap happened when the original catalog may still
@@ -417,10 +536,19 @@ func (m *CollectionManager) swapCollectionsWithCommandWALIntentAndExpectations(
 			if preTarget == nil && i < len(expectations) && expectations[i].active {
 				return SwapCollectionsResult{}, ErrTxnConflict
 			}
+			if preRepl == nil && i < len(replExpectations) && replExpectations[i].active {
+				return SwapCollectionsResult{}, ErrTxnConflict
+			}
 			return SwapCollectionsResult{}, ErrCollectionNotFound
 		}
 		if i < len(expectations) && expectations[i].active {
 			if err := expectations[i].checkLegacyIncarnation(snap, spec.Target); err != nil {
+				_ = snap.Close()
+				return SwapCollectionsResult{}, err
+			}
+		}
+		if i < len(replExpectations) && replExpectations[i].active {
+			if err := replExpectations[i].checkLegacyIncarnation(snap, spec.Replacement); err != nil {
 				_ = snap.Close()
 				return SwapCollectionsResult{}, err
 			}
@@ -504,10 +632,19 @@ func (m *CollectionManager) swapCollectionsWithCommandWALIntentAndExpectations(
 			if targetCat == nil && i < len(expectations) && expectations[i].active {
 				return SwapCollectionsResult{}, ErrTxnConflict
 			}
+			if replCat == nil && i < len(replExpectations) && replExpectations[i].active {
+				return SwapCollectionsResult{}, ErrTxnConflict
+			}
 			return SwapCollectionsResult{}, ErrCollectionNotFound
 		}
 		if i < len(expectations) && expectations[i].active {
 			if err := expectations[i].checkLegacyCatalog(m, spec.Target, snap, targetCat); err != nil {
+				_ = snap.Close()
+				return SwapCollectionsResult{}, err
+			}
+		}
+		if i < len(replExpectations) && replExpectations[i].active {
+			if err := replExpectations[i].checkLegacyCatalog(m, spec.Replacement, snap, replCat); err != nil {
 				_ = snap.Close()
 				return SwapCollectionsResult{}, err
 			}
@@ -678,6 +815,8 @@ func (m *CollectionManager) swapCollectionsWithCommandWALIntentAndExpectations(
 		}
 
 		// 3. Populate Backup entries from old Target when Backup != "".
+		var newBackupRoots map[string]uint64
+		var newBackupOverlays map[string][]uint64
 		if spec.Backup != "" {
 			setInline(systemCollectionMetaKey(spec.Backup), item.backupBytes)
 			if item.hasTargetInc {
@@ -686,13 +825,19 @@ func (m *CollectionManager) swapCollectionsWithCommandWALIntentAndExpectations(
 			if item.hasTargetDocGen {
 				setInline(systemCollectionDocumentGenerationKey(spec.Backup), item.targetDocGen)
 			}
+			newBackupRoots = make(map[string]uint64, len(backupRootNames))
 			for j, oldRootName := range oldTargetRootNames {
 				bakRootName := backupRootNames[j]
 				if rootID, ok := item.targetCat.roots[oldRootName]; ok {
 					setInline(systemCollectionRootKey(bakRootName), encodeRootID(rootID))
+					newBackupRoots[bakRootName] = rootID
 				}
 				if overlay, ok := item.targetCat.rootOverlays[oldRootName]; ok && len(overlay) > 0 {
 					setInline(systemCollectionRootOverlayKey(bakRootName), encodeRootIDList(overlay))
+					if newBackupOverlays == nil {
+						newBackupOverlays = make(map[string][]uint64, len(item.targetCat.rootOverlays))
+					}
+					newBackupOverlays[bakRootName] = overlay
 				}
 			}
 			for idxName, rawVer := range item.targetVecVers {
@@ -750,6 +895,26 @@ func (m *CollectionManager) swapCollectionsWithCommandWALIntentAndExpectations(
 			legacyPrimaryRoot:      installedCat.rootID(installedCat.primaryRootName),
 			legacyCatalogHash:      catHash,
 			legacyCatalogHashValid: true,
+		}
+		if spec.Backup != "" {
+			installedBakCat := &collectionCatalog{
+				meta:            item.backupMeta,
+				primaryRootName: collectionPrimaryRootName(item.backupMeta.Name),
+				roots:           newBackupRoots,
+				rootOverlays:    newBackupOverlays,
+			}
+			var bakInc uint64
+			if item.hasTargetInc {
+				bakInc, _ = nativeCatalogIdentityValue(item.targetIncarnation, false)
+			}
+			bakHash, bakFpErr := legacyCatalogFingerprint(installedBakCat)
+			if bakFpErr != nil {
+				return SwapCollectionsResult{}, bakFpErr
+			}
+			item.installedState.legacyBackupIncarnation = bakInc
+			item.installedState.legacyBackupPrimaryRoot = installedBakCat.rootID(installedBakCat.primaryRootName)
+			item.installedState.legacyBackupCatalogHash = bakHash
+			item.installedState.legacyBackupCatalogHashValid = true
 		}
 	}
 
@@ -924,6 +1089,7 @@ func (m *CollectionManager) swapCollectionsWithCommandWALIntentAndExpectations(
 func (m *NativeJSONManager) swapCollectionsWithExpectations(
 	swaps []CollectionSwapSpec,
 	expectations []txnCollectionFreshnessExpectation,
+	replExpectations []txnCollectionFreshnessExpectation,
 ) (SwapCollectionsResult, error) {
 	if m == nil || m.db == nil {
 		return SwapCollectionsResult{}, backenddb.ErrClosed
@@ -946,7 +1112,7 @@ func (m *NativeJSONManager) swapCollectionsWithExpectations(
 		if err := m.db.SyncNativeSemanticPrefix(); err != nil && !errors.Is(err, backenddb.ErrNativeSemanticUnsupported) {
 			return SwapCollectionsResult{}, err
 		}
-		retry, detachedWorkers, outcome, err := m.swapCollectionsOnce(swaps, expectations)
+		retry, detachedWorkers, outcome, err := m.swapCollectionsOnce(swaps, expectations, replExpectations)
 		for _, w := range detachedWorkers {
 			w.Stop()
 		}
@@ -974,6 +1140,7 @@ type nativeCatalogSwapInput struct {
 func (m *NativeJSONManager) swapCollectionsOnce(
 	swaps []CollectionSwapSpec,
 	expectations []txnCollectionFreshnessExpectation,
+	replExpectations []txnCollectionFreshnessExpectation,
 ) (retry bool, detachedWorkers []*BackgroundColumnCompactionController, outcome SwapCollectionsResult, resultErr error) {
 	coord := collectionDBSchemaCoordinatorForDB(m.db)
 	if coord == nil {
@@ -1028,7 +1195,15 @@ func (m *NativeJSONManager) swapCollectionsOnce(
 
 		repl, replFound := base.names.Get(spec.Replacement)
 		if !replFound || repl == nil {
+			if i < len(replExpectations) && replExpectations[i].active {
+				return false, nil, SwapCollectionsResult{}, ErrTxnConflict
+			}
 			return false, nil, SwapCollectionsResult{}, ErrCollectionNotFound
+		}
+		if i < len(replExpectations) && replExpectations[i].active {
+			if err := replExpectations[i].checkNativeCollection(repl); err != nil {
+				return false, nil, SwapCollectionsResult{}, err
+			}
 		}
 		if err := validateRenameCollectionMeta(spec.Replacement, *repl.schema.meta); err != nil {
 			return false, nil, SwapCollectionsResult{}, err
@@ -1227,6 +1402,16 @@ func (m *NativeJSONManager) swapCollectionsOnce(
 			nativeDocGen:          in.replacement.documentGeneration,
 			nativeSchemaHash:      schemaHash,
 			nativeSchemaHashValid: true,
+		}
+		if in.hasBackup {
+			bakSchemaHash, bakFpErr := collectionMetaSchemaFingerprint(in.newBackupMeta)
+			if bakFpErr != nil {
+				return false, nil, SwapCollectionsResult{}, errors.Join(bakFpErr, cancelPrivateNativePublication(native))
+			}
+			installedStates[i].nativeBackupIncarnation = in.target.incarnation
+			installedStates[i].nativeBackupDocGen = in.target.documentGeneration
+			installedStates[i].nativeBackupSchemaHash = bakSchemaHash
+			installedStates[i].nativeBackupSchemaHashValid = true
 		}
 	}
 

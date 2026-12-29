@@ -363,6 +363,21 @@ func TestPGWire_RewriteCreateTableDefaultEngineDocument(t *testing.T) {
 			in:        `CREATE TABLE uq_b_t (id BIGINT PRIMARY KEY, raw BYTEA UNIQUE) WITH (document_format = 'bson')`,
 			wantExact: `CREATE TABLE uq_b_t (id BIGINT PRIMARY KEY, raw BYTEA UNIQUE) WITH (document_format = 'bson')`,
 		},
+		{
+			name:      "unique_bytes_bson_stays_row",
+			in:        `CREATE TABLE uq_bytes_t (id BIGINT PRIMARY KEY, raw BYTES UNIQUE) WITH (document_format = 'bson')`,
+			wantExact: `CREATE TABLE uq_bytes_t (id BIGINT PRIMARY KEY, raw BYTES UNIQUE) WITH (document_format = 'bson')`,
+		},
+		{
+			name:      "unique_binary_bson_stays_row",
+			in:        `CREATE TABLE uq_bin_t (id BIGINT PRIMARY KEY, raw BINARY UNIQUE) WITH (document_format = 'bson')`,
+			wantExact: `CREATE TABLE uq_bin_t (id BIGINT PRIMARY KEY, raw BINARY UNIQUE) WITH (document_format = 'bson')`,
+		},
+		{
+			name:      "unique_varbinary_bson_stays_row",
+			in:        `CREATE TABLE uq_vbin_t (id BIGINT PRIMARY KEY, raw VARBINARY UNIQUE) WITH (document_format = 'bson')`,
+			wantExact: `CREATE TABLE uq_vbin_t (id BIGINT PRIMARY KEY, raw VARBINARY UNIQUE) WITH (document_format = 'bson')`,
+		},
 	}
 	for _, tc := range fmtCases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -597,6 +612,31 @@ func TestPGWire_DefaultEngineDocument_ReviewRegressions(t *testing.T) {
 			}
 			if got := col.Meta().Options.Engine; got != collections.EngineRow {
 				t.Fatalf("%s Engine = %q, want %q", name, got, collections.EngineRow)
+			}
+		}
+
+		// Under DefaultEngine=document, DefaultFormat=bson, plain CREATE TABLE with
+		// binary-alias UNIQUE columns must stay ENGINE = row (without injecting bson).
+		bsonEnv := startTestServer(t, Config{DefaultEngine: "document", DefaultFormat: collections.DocumentFormatBSON})
+		bc := dialPG(t, "tcp", bsonEnv.addr, false)
+		defer bc.close()
+		for _, tc := range []struct {
+			name string
+			ddl  string
+		}{
+			{"uq_bytes_bson_t", `CREATE TABLE uq_bytes_bson_t (id BIGINT PRIMARY KEY, raw BYTES UNIQUE)`},
+			{"uq_binary_bson_t", `CREATE TABLE uq_binary_bson_t (id BIGINT PRIMARY KEY, raw BINARY UNIQUE)`},
+			{"uq_varbinary_bson_t", `CREATE TABLE uq_varbinary_bson_t (id BIGINT PRIMARY KEY, raw VARBINARY UNIQUE)`},
+		} {
+			if res := bc.simpleQuery(tc.ddl); res.err != nil {
+				t.Fatalf("CREATE TABLE %s: %v", tc.name, res.err)
+			}
+			col, err := bsonEnv.mgr.OpenCollection(tc.name)
+			if err != nil {
+				t.Fatalf("OpenCollection(%s): %v", tc.name, err)
+			}
+			if got := col.Meta().Options.Engine; got != collections.EngineRow {
+				t.Fatalf("%s Engine = %q, want %q", tc.name, got, collections.EngineRow)
 			}
 		}
 	})

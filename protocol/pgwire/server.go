@@ -4219,8 +4219,11 @@ func isDocUnsupportedUniqueCol(col tdbsql.ColumnDef, effDocFmt string) bool {
 	if col.VectorDims > 0 || tn == "VECTOR" || tn == "JSON" || tn == "JSONB" {
 		return true
 	}
-	if effDocFmt == "bson" && (tn == "BYTEA" || tn == "BLOB") {
-		return true
+	if effDocFmt == "bson" {
+		switch tn {
+		case "BYTEA", "BYTES", "BLOB", "BINARY", "VARBINARY":
+			return true
+		}
 	}
 	return false
 }

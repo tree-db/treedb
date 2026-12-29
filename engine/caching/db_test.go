@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"reflect"
 	"sort"
 	"strconv"
 	"strings"
@@ -20,6 +21,9 @@ import (
 	"treedb.dev/engine/page"
 	"treedb.dev/internal/commitlog"
 	"treedb.dev/internal/iterator"
+	"treedb.dev/internal/memtable"
+	"treedb.dev/internal/mvccadmission"
+	"treedb.dev/internal/mvcckey"
 	"treedb.dev/internal/node"
 	"treedb.dev/internal/valuelog"
 )
@@ -4033,4 +4037,253 @@ func TestAdvanceValueLogWriterPastObservedSeq_RollsBackToOriginalSeqOnRegisterFa
 		t.Fatalf("ptr fileID=%d want %d", got, oldFileID)
 	}
 	putValueLogPtrs(ptrs)
+}
+
+func TestLockUpdateKeyWithHashSingleShardAndMVCCAffinityParity(t *testing.T) {
+	guardStripeIndex := func(g interface{}) uint64 {
+		return reflect.ValueOf(g).FieldByName("index").Uint()
+	}
+
+	for _, shardCount := range []int{1, 16} {
+		mask := uint64(shardCount - 1)
+		cdb := &DB{
+			mutableShards:    make([]memShard, shardCount),
+			mutableShardMask: mask,
+		}
+		seenStripes := make(map[uint64]struct{})
+		for i := 0; i < 256; i++ {
+			rawKey := []byte(fmt.Sprintf("raw-point-key-%04d", i))
+			_, keyHash, hasKeyHash := cdb.shardIndexAndKeyHash(rawKey)
+			if shardCount == 1 && hasKeyHash {
+				t.Fatalf("1-shard DB unexpectedly reported hasKeyHash=true")
+			}
+			if shardCount > 1 && !hasKeyHash {
+				t.Fatalf("multi-shard DB unexpectedly reported hasKeyHash=false for raw key")
+			}
+			gDirect := cdb.lockUpdateKey(rawKey)
+			wantIdx := guardStripeIndex(gDirect)
+			gDirect.Unlock()
+
+			gHashed := cdb.lockUpdateKeyWithHash(rawKey, keyHash, hasKeyHash)
+			gotIdx := guardStripeIndex(gHashed)
+			gHashed.Unlock()
+			if gotIdx != wantIdx {
+				t.Fatalf("shards=%d raw key %q stripe=%d want=%d", shardCount, rawKey, gotIdx, wantIdx)
+			}
+			seenStripes[gotIdx] = struct{}{}
+
+			mvccPhysical, err := mvcckey.Encode([]byte(fmt.Sprintf("mvcc-logical-%04d", i)), uint64(i+1))
+			if err != nil {
+				t.Fatalf("mvcckey.Encode: %v", err)
+			}
+			_, mvccHash, mvccHasHash := cdb.shardIndexAndKeyHash(mvccPhysical)
+			if mvccHasHash {
+				t.Fatalf("MVCC version-affinity key unexpectedly reported hasKeyHash=true")
+			}
+			gMVCCDirect := cdb.lockUpdateKey(mvccPhysical)
+			wantMVCCIdx := guardStripeIndex(gMVCCDirect)
+			gMVCCDirect.Unlock()
+
+			gMVCCHashed := cdb.lockUpdateKeyWithHash(mvccPhysical, mvccHash, mvccHasHash)
+			gotMVCCIdx := guardStripeIndex(gMVCCHashed)
+			gMVCCHashed.Unlock()
+			if gotMVCCIdx != wantMVCCIdx {
+				t.Fatalf("shards=%d mvcc key %d stripe=%d want=%d", shardCount, i, gotMVCCIdx, wantMVCCIdx)
+			}
+		}
+		if len(seenStripes) < 32 {
+			t.Fatalf("shards=%d lockUpdateKeyWithHash collapsed stripes: unique=%d", shardCount, len(seenStripes))
+		}
+	}
+}
+
+func TestNoteWriteBurstFreshnessPreservesTrickleBoundsIdleAndStoreOverrides(t *testing.T) {
+	t.Run("trickle_and_burst_invariants", func(t *testing.T) {
+		cdb := &DB{closeCh: make(chan struct{})}
+		defer cdb.stopForegroundWriteBurstTimer()
+
+		// 1. Trickle writes spaced >= 1ms always sample synchronously within [start, end]
+		// and never arm the burst timer.
+		for i := 0; i < 4; i++ {
+			if i > 0 {
+				time.Sleep(2 * foregroundWriteStampMinAge)
+			}
+			start := time.Now().UnixNano()
+			cdb.noteWrite()
+			end := time.Now().UnixNano()
+			stamp := cdb.lastForegroundWriteUnixNano.Load()
+			if stamp < start || stamp > end {
+				t.Fatalf("trickle write %d stamp=%d outside [%d, %d]", i, stamp, start, end)
+			}
+			cdb.foregroundWriteBurstMu.Lock()
+			armed := cdb.foregroundWriteBurstArmed
+			cdb.foregroundWriteBurstMu.Unlock()
+			if armed || cdb.foregroundWriteBurstFresh.Load() {
+				t.Fatalf("trickle write %d unexpectedly armed burst timer", i)
+			}
+		}
+
+		// 2. Tight burst (>= 4 consecutive sub-1ms writes) arms one-shot freshness;
+		// retry at most 16 attempts in case OS scheduling preempts across a 1ms boundary.
+		armBurst := func() {
+			t.Helper()
+			for attempt := 0; attempt < 16; attempt++ {
+				for j := 0; j < 32; j++ {
+					cdb.noteWrite()
+				}
+				if cdb.foregroundWriteBurstFresh.Load() {
+					return
+				}
+			}
+			t.Fatal("tight write burst did not arm foregroundWriteBurstFresh")
+		}
+		armBurst()
+		if got, sampled := cdb.lastForegroundWriteUnixNano.Load(), cdb.lastForegroundWriteSampledUnixNano.Load(); got <= 0 || got != sampled {
+			t.Fatalf("armed burst mismatch: last=%d sampled=%d", got, sampled)
+		}
+
+		// 3. One-shot timer expires automatically when writes stop (no periodic re-arm).
+		deadline := time.Now().Add(200 * time.Millisecond)
+		for {
+			cdb.foregroundWriteBurstMu.Lock()
+			armed := cdb.foregroundWriteBurstArmed
+			cdb.foregroundWriteBurstMu.Unlock()
+			if !armed && !cdb.foregroundWriteBurstFresh.Load() {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatal("burst freshness timer did not expire after writes stopped")
+			}
+			time.Sleep(foregroundWriteStampMinAge)
+		}
+
+		// 4. External .Store(...) override during active burst is never masked.
+		armBurst()
+		oldOverride := time.Now().Add(-time.Second).UnixNano()
+		cdb.lastForegroundWriteUnixNano.Store(oldOverride)
+		start := time.Now().UnixNano()
+		cdb.noteWrite()
+		end := time.Now().UnixNano()
+		if got := cdb.lastForegroundWriteUnixNano.Load(); got < start || got > end {
+			t.Fatalf("Store override masked by burst cache: got=%d want in [%d, %d]", got, start, end)
+		}
+
+		// 5. Dirty-since reset to 0 during active burst forces synchronous timestamp sample.
+		armBurst()
+		cdb.autoCheckpointDirtySinceUnixNano.Store(0)
+		cdb.noteWrite()
+		if cdb.autoCheckpointDirtySinceUnixNano.Load() == 0 {
+			t.Fatal("noteWrite failed to repopulate autoCheckpointDirtySinceUnixNano during burst")
+		}
+
+		// 6. Active foregroundMaintenanceGraceState forces synchronous grace notification.
+		armBurst()
+		cdb.foregroundMaintenanceGraceState.Store(2)
+		cdb.foregroundMaintenanceGraceDeadlineUnixNano.Store(time.Now().Add(-time.Second).UnixNano())
+		beforeGrace := cdb.foregroundMaintenanceGraceActivity.Load()
+		cdb.noteWrite()
+		if got := cdb.foregroundMaintenanceGraceActivity.Load(); got != beforeGrace+1 {
+			t.Fatalf("foregroundMaintenanceGraceActivity=%d want %d", got, beforeGrace+1)
+		}
+		cdb.foregroundMaintenanceGraceState.Store(0)
+	})
+
+	t.Run("command_wal_point_set_delete_lazy_memtable_and_close_teardown", func(t *testing.T) {
+		dir := t.TempDir()
+		backend := NewMockBackend()
+		cdb, err := Open(dir, backend, Options{
+			AllowUnsafe:        true,
+			RelaxedSync:        true,
+			ExternalCommandWAL: true,
+			MemtableMode:       "append_only",
+			MemtableShards:     4,
+			FlushThreshold:     64 << 20,
+		})
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		closed := false
+		defer func() {
+			if !closed {
+				_ = cdb.Close()
+			}
+		}()
+
+		var nextTicket uint64
+		cdb.SetCommandWALPointAppendHook(func(isDelete bool, key, value []byte, sync bool, assignRevision func() page.EntryRevision) (page.EntryRevision, uint64, error) {
+			rev := assignRevision()
+			if rev == page.LegacyEntryRevision {
+				return 0, 0, errors.New("missing revision")
+			}
+			nextTicket++
+			return rev, nextTicket, nil
+		})
+
+		// Verify trimEmptyAppendOnlyMutableShards(0) preserves lazy latest-index config.
+		cdb.trimEmptyAppendOnlyMutableShards(0)
+
+		const numPointKeys = 1200 // > 256 per shard across 4 shards
+		for i := numPointKeys; i >= 1; i-- {
+			k := []byte(fmt.Sprintf("point-k-%04d", i))
+			v := []byte(fmt.Sprintf("point-v-%04d", i))
+			if _, err := cdb.SetPointViaCommandWALHookWithMVCCInput(k, v, false, mvccadmission.Input{}); err != nil {
+				t.Fatalf("SetPointViaCommandWALHookWithMVCCInput(%d): %v", i, err)
+			}
+		}
+		for i := 1; i <= numPointKeys; i += 2 {
+			k := []byte(fmt.Sprintf("point-k-%04d", i))
+			if _, err := cdb.DeletePointViaCommandWALHook(k, false); err != nil {
+				t.Fatalf("DeletePointViaCommandWALHook(%d): %v", i, err)
+			}
+		}
+
+		for i := 1; i <= numPointKeys; i++ {
+			k := []byte(fmt.Sprintf("point-k-%04d", i))
+			got, err := cdb.Get(k)
+			if i%2 == 1 {
+				if err == nil && got != nil {
+					t.Fatalf("expected deleted key %s to be absent, got %q", k, got)
+				}
+				continue
+			}
+			if err != nil {
+				t.Fatalf("Get(%s): %v", k, err)
+			}
+			want := []byte(fmt.Sprintf("point-v-%04d", i))
+			if !bytes.Equal(got, want) {
+				t.Fatalf("Get(%s)=%q want %q", k, got, want)
+			}
+		}
+
+		// Trigger an active burst immediately before Close() to verify clean timer stop/wait.
+		for i := 0; i < 64; i++ {
+			k := []byte(fmt.Sprintf("burst-close-%04d", i))
+			if _, err := cdb.DeletePointViaCommandWALHook(k, false); err != nil {
+				t.Fatalf("burst DeletePointViaCommandWALHook(%d): %v", i, err)
+			}
+		}
+		closed = true
+		if err := cdb.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+		cdb.foregroundWriteBurstMu.Lock()
+		timerClosed := cdb.foregroundWriteBurstClosed
+		timerArmed := cdb.foregroundWriteBurstArmed
+		cdb.foregroundWriteBurstMu.Unlock()
+		if !timerClosed || timerArmed || cdb.foregroundWriteBurstFresh.Load() {
+			t.Fatalf("burst timer not cleanly stopped on Close: closed=%v armed=%v fresh=%v",
+				timerClosed, timerArmed, cdb.foregroundWriteBurstFresh.Load())
+		}
+
+		// Verify newly allocated mutable memtable via newMutableMemtableWithCapacityMode also enables lazyLatest.
+		mt, err := cdb.newMutableMemtableWithCapacityMode(16<<10, memtable.ModeAppendOnly)
+		if err != nil {
+			t.Fatalf("newMutableMemtableWithCapacityMode: %v", err)
+		}
+		ao, ok := mt.(*memtable.AppendOnly)
+		if !ok || ao == nil {
+			t.Fatalf("expected *memtable.AppendOnly, got %T", mt)
+		}
+		ao.ReleaseDropEntries()
+	})
 }

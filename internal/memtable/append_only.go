@@ -585,14 +585,16 @@ type AppendOnly struct {
 	snapCount         int
 	sizeBytes         int64
 
-	ordered     bool
-	latestDirty bool
-	frozen      bool
-	frozenFast  atomic.Bool
-	hasPointers atomic.Bool
-	hasLast     bool
-	lastIdx     int
-	lastKey     []byte
+	ordered         bool
+	latestDirty     bool
+	lazyLatest      bool
+	hasPointReaders bool
+	frozen          bool
+	frozenFast      atomic.Bool
+	hasPointers     atomic.Bool
+	hasLast         bool
+	lastIdx         int
+	lastKey         []byte
 
 	_                    cpu.CacheLinePad
 	iteratorLeases       atomic.Int64
@@ -641,6 +643,21 @@ type AppendOnlyValueArenaPoolStats struct {
 }
 
 func (*AppendOnly) StableUnsafeIteratorSlices() bool { return true }
+
+// SetLazyLatestIndex controls whether unordered latest-key hash-index
+// construction is deferred until a point reader or sort/flush requires it.
+// Standalone NewAppendOnly* constructors keep lazyLatest disabled by default.
+func (m *AppendOnly) SetLazyLatestIndex(enabled bool) {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	m.lazyLatest = enabled
+	if !enabled && !m.ordered && m.latestDirty {
+		m.rebuildLatestIndexLocked()
+	}
+	m.mu.Unlock()
+}
 
 // PreferSortedPointProbes reports whether a sorted batch of point probes should
 // use individual GetEntry lookups instead of one iterator scan. Frozen
@@ -1985,6 +2002,16 @@ func (m *AppendOnly) extendSortedRunsLocked(idx int, key []byte) {
 	m.latestDirty = false
 	m.clearSnapshotLocked()
 	if len(m.sortedRuns) > appendOnlySortedRunMaxCount {
+		if m.lazyLatest && !m.hasPointReaders {
+			m.clearSortedRunsLocked()
+			m.latest.clear()
+			if m.latest64 != nil {
+				clear(m.latest64)
+			}
+			m.latestDirty = m.count > 0
+			m.clearSnapshotLocked()
+			return
+		}
 		// Arbitrary point-write streams can create one run per write. Fall back to
 		// the hash latest-index once the run table stops being a compact sorted-run
 		// description; sorted batch workloads normally stay at one or two runs and
@@ -2205,6 +2232,9 @@ func (m *AppendOnly) rebuildLatestIndexLocked() {
 		}
 		m.latestDirty = false
 		m.clearSnapshotLocked()
+		if m.frozen {
+			m.frozenFast.Store(true)
+		}
 		return
 	}
 	m.latest.clear()
@@ -2237,6 +2267,9 @@ func (m *AppendOnly) rebuildLatestIndexLocked() {
 	}
 	m.latestDirty = false
 	m.clearSnapshotLocked()
+	if m.frozen {
+		m.frozenFast.Store(true)
+	}
 }
 
 func (m *AppendOnly) updateLatestIndexLocked(key []byte, idx int) {
@@ -3541,6 +3574,9 @@ func (m *AppendOnly) Get(key []byte) ([]byte, bool, bool) {
 		// Unordered but dirty: rebuild the latest-key index to avoid linear scans.
 		m.mu.Lock()
 		if !m.ordered && m.latestDirty {
+			if !m.frozen {
+				m.hasPointReaders = true
+			}
 			m.rebuildLatestIndexLocked()
 		}
 		m.mu.Unlock()
@@ -3647,6 +3683,9 @@ func (m *AppendOnly) getEntryWithRevision(key []byte, keyHash uint64, hasHash bo
 		// Unordered but dirty: rebuild the latest-key index to avoid linear scans.
 		m.mu.Lock()
 		if !m.ordered && m.latestDirty {
+			if !m.frozen {
+				m.hasPointReaders = true
+			}
 			m.rebuildLatestIndexLocked()
 		}
 		m.mu.Unlock()
@@ -3739,6 +3778,9 @@ func (m *AppendOnly) SeekGE(start, end []byte) ([]byte, []byte, page.ValuePtr, b
 			m.mu.RUnlock()
 			m.mu.Lock()
 			if !m.ordered && len(m.sortedRuns) == 0 && m.latestDirty {
+				if !m.frozen {
+					m.hasPointReaders = true
+				}
 				m.rebuildLatestIndexLocked()
 			}
 			m.mu.Unlock()
@@ -3877,7 +3919,9 @@ func (m *AppendOnly) Freeze() {
 	}
 	m.buildOrderedKey64Locked()
 	m.frozen = true
-	m.frozenFast.Store(true)
+	if !m.latestDirty {
+		m.frozenFast.Store(true)
+	}
 	m.mu.Unlock()
 }
 
@@ -3945,17 +3989,17 @@ func (m *AppendOnly) Reset() {
 // longer needed. Unlike Reset, it does not retain warm capacity on the table
 // itself, so callers should only use it for short-lived tables they will drop.
 func (m *AppendOnly) Release() {
-	m.release(true)
+	m.release(true, true)
 }
 
 // ReleaseDropEntries releases the table without returning its entry backing
 // slice to the package pool. Use this for cold paths where the caller does not
 // expect near-term append-only reuse and wants to shed post-spike heap.
 func (m *AppendOnly) ReleaseDropEntries() {
-	m.release(false)
+	m.release(false, true)
 }
 
-func (m *AppendOnly) release(poolEntries bool) {
+func (m *AppendOnly) release(poolEntries, clearConfig bool) {
 	if m == nil {
 		return
 	}
@@ -3990,6 +4034,10 @@ func (m *AppendOnly) release(poolEntries bool) {
 	m.sizeBytes = 0
 	m.ordered = true
 	m.latestDirty = false
+	m.hasPointReaders = false
+	if clearConfig {
+		m.lazyLatest = false
+	}
 	m.frozen = false
 	m.frozenFast.Store(false)
 	m.hasPointers.Store(false)
@@ -4037,7 +4085,7 @@ func (m *AppendOnly) ResetWithCapacityLimit(capacity, estimatedBytesPerEntry int
 // ResetDropEntries resets the table for reuse without retaining entry backing.
 // The next write will allocate from the normal minimum append-only capacity.
 func (m *AppendOnly) ResetDropEntries() {
-	m.release(false)
+	m.release(false, false)
 }
 
 type appendOnlyResetPolicy uint8
@@ -4133,6 +4181,7 @@ func (m *AppendOnly) resetLockedWithPolicy(capacity, estimatedBytesPerEntry int,
 	m.orderedKey64 = m.orderedKey64[:0]
 	m.ordered = true
 	m.latestDirty = false
+	m.hasPointReaders = false
 	m.frozen = false
 	m.frozenFast.Store(false)
 	m.hasPointers.Store(false)

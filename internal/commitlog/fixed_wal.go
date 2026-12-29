@@ -68,6 +68,26 @@ func crc32IEEECombine(crc1, crc2 uint32, len2 int) uint32 {
 	return crc.Combine(crc1, crc2, len2)
 }
 
+func (state *fixedWAL) extentWitnessHeaderCRC(header []byte) uint32 {
+	if len(header) < 92 {
+		return crc.Checksum(header)
+	}
+	if state == nil ||
+		[8]byte(header[:8]) != fixedWALExtentMagic ||
+		[16]byte(header[8:24]) != state.identity {
+		return crc.Checksum(header[:92])
+	}
+	if !state.headerPrefixValid || state.headerPrefixIdentity != state.identity {
+		var prefix [24]byte
+		copy(prefix[:8], fixedWALExtentMagic[:])
+		copy(prefix[8:24], state.identity[:])
+		state.headerPrefixCRC = crc.Checksum(prefix[:])
+		state.headerPrefixIdentity = state.identity
+		state.headerPrefixValid = true
+	}
+	return crc.Update(state.headerPrefixCRC, header[24:92])
+}
+
 var fixedWALExtentBufBucketCaps = [...]int{
 	256 << 10,
 	512 << 10,
@@ -297,6 +317,9 @@ type fixedWALValidatedFrame struct {
 }
 type fixedWAL struct {
 	identity                    [16]byte
+	headerPrefixIdentity        [16]byte
+	headerPrefixCRC             uint32
+	headerPrefixValid           bool
 	storeID                     uint64
 	capacity, physical, logical int64
 	syncedPhysical              int64

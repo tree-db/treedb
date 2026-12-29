@@ -32,7 +32,19 @@ func (g Guard) Unlock() {
 // Lock locks the stripe for key and returns a guard that unlocks it. Hash
 // collisions only reduce concurrency; they do not affect correctness.
 func (l *Locks) Lock(key []byte) Guard {
-	idx := xxhash.Sum64(key) & (stripes - 1)
+	if l == nil {
+		return Guard{}
+	}
+	return l.LockHash(xxhash.Sum64(key))
+}
+
+// LockHash locks the stripe selected by a precomputed xxhash.Sum64(key) hash
+// and returns a guard that unlocks it.
+func (l *Locks) LockHash(hash uint64) Guard {
+	if l == nil {
+		return Guard{}
+	}
+	idx := hash & (stripes - 1)
 	l.stripes[idx].Lock()
 	return Guard{locks: l, index: idx}
 }

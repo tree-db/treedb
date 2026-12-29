@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"encoding/binary"
 	"errors"
+	"fmt"
+	"sync"
 	"testing"
 	"time"
 
@@ -1065,4 +1067,169 @@ func TestAppendOnlyApplyIndexedBatch(t *testing.T) {
 			t.Fatal("expected borrowed=false when no non-empty values were written")
 		}
 	})
+}
+
+func TestAppendOnlyLazyLatestIndexReadWriteResetDropAndConcurrentFrozenRebuild(t *testing.T) {
+	runCapExceed := appendOnlySortedRunMaxCount + 8
+
+	// 1. Standalone default keeps lazyLatest == false (eager hash-index build).
+	// Use != 8-byte keys so entries route to m.latest (appendOnlyHashIndex) rather than latest64.
+	eager := NewAppendOnlyWithCapacity(0)
+	for i := runCapExceed; i >= 1; i-- {
+		eager.Set([]byte(fmt.Sprintf("varlen-key-%04d", i)), []byte("v1"))
+	}
+	eager.mu.RLock()
+	if eager.lazyLatest || eager.latestDirty || eager.latest.len() != runCapExceed {
+		eager.mu.RUnlock()
+		t.Fatalf("standalone default should stay eager: lazy=%v dirty=%v len=%d want=%d",
+			eager.lazyLatest, eager.latestDirty, eager.latest.len(), runCapExceed)
+	}
+	eager.mu.RUnlock()
+
+	// 2. Opt-in SetLazyLatestIndex(true) defers hash-index construction across >appendOnlySortedRunMaxCount runs.
+	m := NewAppendOnlyWithCapacity(0)
+	m.SetLazyLatestIndex(true)
+	for i := runCapExceed; i >= 1; i-- {
+		k := []byte(fmt.Sprintf("lazy-key-%04d", i))
+		m.SetEntryWithRevisionHash(k, []byte("val-1"), page.ValuePtr{}, node.FlagInline, page.EntryRevision(i), xxhash.Sum64(k))
+	}
+	// Overwrite and delete while write-only without allocating m.latest.
+	k10 := []byte("lazy-key-0010")
+	m.SetEntryWithRevisionHash(k10, []byte("val-2"), page.ValuePtr{}, node.FlagInline, 1000, xxhash.Sum64(k10))
+	k05 := []byte("lazy-key-0005")
+	m.DeleteWithRevisionHash(k05, 1001, xxhash.Sum64(k05))
+
+	m.mu.RLock()
+	if m.ordered || len(m.sortedRuns) != 0 || !m.latestDirty || m.latest.len() != 0 || m.hasPointReaders {
+		m.mu.RUnlock()
+		t.Fatalf("expected deferred write-only state: ordered=%v runs=%d dirty=%v latest=%d readers=%v",
+			m.ordered, len(m.sortedRuns), m.latestDirty, m.latest.len(), m.hasPointReaders)
+	}
+	m.mu.RUnlock()
+
+	// 3. First point reader promotes hasPointReaders=true and rebuilds m.latest once;
+	// subsequent writes maintain m.latest inline.
+	got, deleted, found := m.Get(k10)
+	if !found || deleted || !bytes.Equal(got, []byte("val-2")) {
+		t.Fatalf("Get(k10)=(%q, deleted=%v, found=%v), want (val-2, false, true)", got, deleted, found)
+	}
+	_, deleted, found = m.Get(k05)
+	if !found || !deleted {
+		t.Fatalf("Get(k05)=(deleted=%v, found=%v), want (true, true)", deleted, found)
+	}
+	m.mu.RLock()
+	if m.latestDirty || !m.hasPointReaders || m.latest.len() != runCapExceed {
+		m.mu.RUnlock()
+		t.Fatalf("expected reader promotion: dirty=%v readers=%v latest=%d want=%d",
+			m.latestDirty, m.hasPointReaders, m.latest.len(), runCapExceed)
+	}
+	m.mu.RUnlock()
+
+	kNew := []byte("lazy-key-9999")
+	m.SetEntryWithRevisionHash(kNew, []byte("inline-after-reader"), page.ValuePtr{}, node.FlagInline, 1002, xxhash.Sum64(kNew))
+	m.mu.RLock()
+	if m.latestDirty || m.latest.len() != runCapExceed+1 {
+		m.mu.RUnlock()
+		t.Fatalf("expected inline maintenance after reader promotion: dirty=%v latest=%d want=%d",
+			m.latestDirty, m.latest.len(), runCapExceed+1)
+	}
+	m.mu.RUnlock()
+
+	// 4. ResetDropEntries() preserves lazyLatest=true while clearing hasPointReaders=false.
+	m.ResetDropEntries()
+	m.mu.RLock()
+	if !m.lazyLatest || m.hasPointReaders || m.latestDirty {
+		m.mu.RUnlock()
+		t.Fatalf("ResetDropEntries state: lazy=%v readers=%v dirty=%v", m.lazyLatest, m.hasPointReaders, m.latestDirty)
+	}
+	m.mu.RUnlock()
+
+	for i := runCapExceed; i >= 1; i-- {
+		k := []byte(fmt.Sprintf("post-reset-%04d", i))
+		m.SetEntryWithRevisionHash(k, []byte(fmt.Sprintf("v-%04d", i)), page.ValuePtr{}, node.FlagInline, page.EntryRevision(i), xxhash.Sum64(k))
+	}
+	// Also mix 8-byte uint64 keys to exercise latest64 under concurrent frozen rebuild.
+	const u64Count = 20
+	for i := u64Count; i >= 1; i-- {
+		var u64Key [8]byte
+		binary.BigEndian.PutUint64(u64Key[:], uint64(i))
+		m.Set(u64Key[:], []byte{byte(i)})
+	}
+	m.mu.RLock()
+	if !m.latestDirty || m.latest.len() != 0 || len(m.latest64) != 0 {
+		m.mu.RUnlock()
+		t.Fatalf("expected lazy deferral after ResetDropEntries: dirty=%v latest=%d latest64=%d",
+			m.latestDirty, m.latest.len(), len(m.latest64))
+	}
+	m.mu.RUnlock()
+
+	// 5. Freeze() while latestDirty==true keeps frozenFast==false until rebuildLatestIndexLocked()
+	// finishes under m.mu.Lock(), remaining race-free under concurrent Get/GetEntry/SeekGE/NewIterator.
+	m.Freeze()
+	if m.frozenFast.Load() {
+		t.Fatal("Freeze() must not publish frozenFast=true while latestDirty=true")
+	}
+
+	wantTotal := runCapExceed + u64Count
+	startCh := make(chan struct{})
+	var wg sync.WaitGroup
+	for g := 0; g < 8; g++ {
+		wg.Add(1)
+		go func(worker int) {
+			defer wg.Done()
+			<-startCh
+			for iter := 0; iter < 16; iter++ {
+				idx := ((worker + iter) % runCapExceed) + 1
+				k := []byte(fmt.Sprintf("post-reset-%04d", idx))
+				want := []byte(fmt.Sprintf("v-%04d", idx))
+				switch (worker + iter) % 4 {
+				case 0:
+					val, del, ok := m.Get(k)
+					if !ok || del || !bytes.Equal(val, want) {
+						t.Errorf("concurrent Get(%s)=(%q,%v,%v)", k, val, del, ok)
+						return
+					}
+				case 1:
+					val, _, flags, _, ok := m.GetEntryWithRevisionHash(k, xxhash.Sum64(k))
+					if !ok || flags&node.FlagTombstone != 0 || !bytes.Equal(val, want) {
+						t.Errorf("concurrent GetEntryWithRevisionHash(%s)=(%q,%d,%v)", k, val, flags, ok)
+						return
+					}
+				case 2:
+					sk, val, _, flags, _, ok := m.SeekGE(k, nil)
+					if !ok || flags&node.FlagTombstone != 0 || !bytes.Equal(sk, k) || !bytes.Equal(val, want) {
+						t.Errorf("concurrent SeekGE(%s)=(%q,%q,%d,%v)", k, sk, val, flags, ok)
+						return
+					}
+				case 3:
+					it := m.NewIterator(nil, nil)
+					count := 0
+					for it.Valid() {
+						count++
+						it.Next()
+					}
+					_ = it.Close()
+					if count != wantTotal {
+						t.Errorf("concurrent iterator count=%d want %d", count, wantTotal)
+						return
+					}
+				}
+			}
+		}(g)
+	}
+	close(startCh)
+	wg.Wait()
+
+	if !m.frozenFast.Load() {
+		t.Fatal("expected frozenFast=true after frozen lazy latest index rebuild")
+	}
+
+	// 6. ReleaseDropEntries() clears lazyLatest=false.
+	m.ReleaseDropEntries()
+	m.mu.RLock()
+	if m.lazyLatest || m.hasPointReaders {
+		m.mu.RUnlock()
+		t.Fatalf("ReleaseDropEntries should clear config: lazy=%v readers=%v", m.lazyLatest, m.hasPointReaders)
+	}
+	m.mu.RUnlock()
 }

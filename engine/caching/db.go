@@ -11490,6 +11490,14 @@ type DB struct {
 	flushApplyCoordinatorBlockingFallbacks                       atomic.Uint64
 	flushApplyCoordinatorHardOverloadFallbacks                   atomic.Uint64
 	lastForegroundWriteUnixNano                                  atomic.Int64
+	lastForegroundWriteSampledUnixNano                           atomic.Int64
+	foregroundWriteBurstStreak                                   atomic.Uint32
+	foregroundWriteBurstFresh                                    atomic.Bool
+	foregroundWriteBurstMu                                       sync.Mutex
+	foregroundWriteBurstTimer                                    *time.Timer
+	foregroundWriteBurstArmed                                    bool
+	foregroundWriteBurstClosed                                   bool
+	foregroundWriteBurstWG                                       sync.WaitGroup
 	_                                                            [56]byte
 	activeForegroundWrites                                       atomic.Int64
 	_                                                            [56]byte
@@ -14179,6 +14187,7 @@ func (db *DB) newMutableMemtableWithCapacityMode(capacity int, mode memtable.Mod
 		if mt := db.popAppendOnlyMemLease(); mt != nil {
 			db.appendOnlyMemLeaseHitTotal.Add(1)
 			mt.ResetWithCapacityLimit(capacity, estimate)
+			mt.SetLazyLatestIndex(true)
 			return mt, nil
 		}
 		if pool := db.appendOnlyMemtablePool(); pool != nil {
@@ -14186,6 +14195,7 @@ func (db *DB) newMutableMemtableWithCapacityMode(capacity int, mode memtable.Mod
 				if mt, ok := v.(*memtable.AppendOnly); ok && mt != nil {
 					db.appendOnlyMemPoolHitTotal.Add(1)
 					mt.ResetWithCapacityLimit(capacity, estimate)
+					mt.SetLazyLatestIndex(true)
 					return mt, nil
 				}
 			}
@@ -14197,7 +14207,9 @@ func (db *DB) newMutableMemtableWithCapacityMode(capacity int, mode memtable.Mod
 			db.appendOnlyMemNewAllocQueueBytes.Add(uint64(backlog))
 		}
 		db.appendOnlyMemNewAllocTotal.Add(1)
-		return memtable.NewAppendOnlyWithCapacityHint(capacity, estimate), nil
+		mt := memtable.NewAppendOnlyWithCapacityHint(capacity, estimate)
+		mt.SetLazyLatestIndex(true)
+		return mt, nil
 	}
 	if db != nil && mode == memtable.ModeHashSorted {
 		capacity = mutableMemtableCapacityForMode(capacity, mode)
@@ -14220,7 +14232,14 @@ func (db *DB) newMutableMemtableWithCapacityMode(capacity int, mode memtable.Mod
 	if mode == memtable.ModeHashSorted {
 		indexer = db.ensureHashSortedIndexer()
 	}
-	return memtable.NewWithCapacityModeAndIndexer(capacity, mode, indexer)
+	mt, err := memtable.NewWithCapacityModeAndIndexer(capacity, mode, indexer)
+	if err != nil {
+		return nil, err
+	}
+	if ao, ok := mt.(*memtable.AppendOnly); ok && ao != nil {
+		ao.SetLazyLatestIndex(true)
+	}
+	return mt, nil
 }
 
 func (db *DB) ensureHashSortedIndexer() *memtable.HashSortedIndexer {
@@ -15357,7 +15376,9 @@ func Open(dir string, backend BackendDB, opts Options) (*DB, error) {
 			continue
 		}
 		if mode == memtable.ModeAppendOnly {
-			mutableShards[i] = memShard{mem: memtable.NewAppendOnlyWithCapacityHint(initialAppendOnlyCap, appendOnlyEstimate)}
+			mt := memtable.NewAppendOnlyWithCapacityHint(initialAppendOnlyCap, appendOnlyEstimate)
+			mt.SetLazyLatestIndex(true)
+			mutableShards[i] = memShard{mem: mt}
 			continue
 		}
 		mt, err := memtable.NewWithCapacityModeAndIndexer(warmupCap, mode, indexer)
@@ -17085,6 +17106,47 @@ func (db *DB) endForegroundWrite() {
 	}
 }
 
+func (db *DB) armForegroundWriteBurstFreshness(sampled int64, rem time.Duration) {
+	if rem <= 0 || db == nil || db.closing.Load() {
+		return
+	}
+	db.foregroundWriteBurstMu.Lock()
+	if db.foregroundWriteBurstClosed || db.foregroundWriteBurstArmed || db.lastForegroundWriteUnixNano.Load() != sampled {
+		db.foregroundWriteBurstMu.Unlock()
+		return
+	}
+	db.lastForegroundWriteSampledUnixNano.Store(sampled)
+	db.foregroundWriteBurstFresh.Store(true)
+	db.foregroundWriteBurstArmed = true
+	db.foregroundWriteBurstWG.Add(1)
+	db.foregroundWriteBurstTimer = time.AfterFunc(rem, func() {
+		defer db.foregroundWriteBurstWG.Done()
+		db.foregroundWriteBurstMu.Lock()
+		db.foregroundWriteBurstFresh.Store(false)
+		db.foregroundWriteBurstArmed = false
+		db.foregroundWriteBurstTimer = nil
+		db.foregroundWriteBurstMu.Unlock()
+	})
+	db.foregroundWriteBurstMu.Unlock()
+}
+
+func (db *DB) stopForegroundWriteBurstTimer() {
+	if db == nil {
+		return
+	}
+	db.foregroundWriteBurstMu.Lock()
+	db.foregroundWriteBurstClosed = true
+	db.foregroundWriteBurstFresh.Store(false)
+	timer := db.foregroundWriteBurstTimer
+	if timer != nil && timer.Stop() {
+		db.foregroundWriteBurstArmed = false
+		db.foregroundWriteBurstTimer = nil
+		db.foregroundWriteBurstWG.Done()
+	}
+	db.foregroundWriteBurstMu.Unlock()
+	db.foregroundWriteBurstWG.Wait()
+}
+
 func (db *DB) noteWrite() {
 	if db == nil {
 		return
@@ -17094,16 +17156,28 @@ func (db *DB) noteWrite() {
 			(*fnPtr)()
 		}
 	}
-	now := time.Now().UnixNano()
-	if last := db.lastForegroundWriteUnixNano.Load(); last <= 0 || now-last >= int64(foregroundWriteStampMinAge) || now < last {
-		db.lastForegroundWriteUnixNano.Store(now)
-	}
 	wasClean := false
-	if db.autoCheckpointDirtySinceUnixNano.Load() == 0 {
-		wasClean = db.autoCheckpointDirtySinceUnixNano.CompareAndSwap(0, now)
-	}
-	if db.foregroundMaintenanceGraceState.Load() != 0 {
-		db.noteForegroundMaintenanceGraceActivity(now)
+	dirty := db.autoCheckpointDirtySinceUnixNano.Load() != 0
+	graceActive := db.foregroundMaintenanceGraceState.Load() != 0
+	last := db.lastForegroundWriteUnixNano.Load()
+	if !(dirty && !graceActive && db.foregroundWriteBurstFresh.Load() && last > 0 && last == db.lastForegroundWriteSampledUnixNano.Load()) {
+		now := time.Now().UnixNano()
+		if last <= 0 || now-last >= int64(foregroundWriteStampMinAge) || now < last {
+			db.foregroundWriteBurstStreak.Store(0)
+			db.lastForegroundWriteUnixNano.Store(now)
+		} else if dirty && !graceActive && !db.closing.Load() {
+			if db.foregroundWriteBurstStreak.Add(1) >= foregroundWriteBurstMinStreak {
+				if rem := foregroundWriteStampMinAge - time.Duration(now-last); rem > 0 {
+					db.armForegroundWriteBurstFreshness(last, rem)
+				}
+			}
+		}
+		if !dirty || db.autoCheckpointDirtySinceUnixNano.Load() == 0 {
+			wasClean = db.autoCheckpointDirtySinceUnixNano.CompareAndSwap(0, now)
+		}
+		if graceActive || db.foregroundMaintenanceGraceState.Load() != 0 {
+			db.noteForegroundMaintenanceGraceActivity(now)
+		}
 	}
 	if !db.autoCheckpointOn.Load() {
 		return
@@ -17261,7 +17335,8 @@ const (
 	autoCheckpointMinIdleInterval          = 10 * time.Second
 	// Coalesce foreground write timestamp stores so high-frequency writes avoid
 	// cross-core cache-line invalidation while keeping quiet-window detection accurate.
-	foregroundWriteStampMinAge = time.Millisecond
+	foregroundWriteStampMinAge    = time.Millisecond
+	foregroundWriteBurstMinStreak = 4
 	// Sample every 64 foreground reads per cache-line-padded stripe to amortize
 	// lastForegroundReadUnixNano store invalidations while keeping activity updates responsive.
 	foregroundReadStampStride = 64
@@ -33086,6 +33161,7 @@ func (db *DB) Close() error {
 	if err := db.ownedCloseGuard.CheckClose(); err != nil {
 		return err
 	}
+	defer db.stopForegroundWriteBurstTimer()
 	defer func() {
 		db.conditionalOracle.mu.Lock()
 		defer db.conditionalOracle.mu.Unlock()
@@ -33204,6 +33280,7 @@ func (db *DB) Close() error {
 	}
 	db.flushMu.Unlock()
 	db.wg.Wait()
+	db.stopForegroundWriteBurstTimer()
 	if waitRetiredVlogReconcile && db.retiredVlogReconcileDone != nil {
 		<-db.retiredVlogReconcileDone
 	}
@@ -33691,9 +33768,10 @@ func (db *DB) setAfterCommandWALAppendWithMVCCInput(key, value []byte, input mvc
 	db.beginForegroundWrite()
 	defer db.endForegroundWrite()
 	db.waitForCheckpointForWrite()
-	guard := db.lockUpdateKey(key)
+	shardIdx, keyHash, hasKeyHash := db.shardIndexAndKeyHash(key)
+	guard := db.lockUpdateKeyWithHash(key, keyHash, hasKeyHash)
 	defer guard.Unlock()
-	_, err := db.setDirectAfterCommandWALAppendCore(key, value, input, false, nil, appendCommand)
+	_, err := db.setDirectAfterCommandWALAppendPrehashed(key, value, shardIdx, keyHash, hasKeyHash, input, false, nil, appendCommand)
 	return err
 }
 
@@ -33713,9 +33791,10 @@ func (db *DB) SetPointViaCommandWALHookWithMVCCInput(key, value []byte, sync boo
 	db.beginForegroundWrite()
 	defer db.endForegroundWrite()
 	db.waitForCheckpointForWrite()
-	guard := db.lockUpdateKey(key)
+	shardIdx, keyHash, hasKeyHash := db.shardIndexAndKeyHash(key)
+	guard := db.lockUpdateKeyWithHash(key, keyHash, hasKeyHash)
 	defer guard.Unlock()
-	return db.setDirectAfterCommandWALAppendCore(key, value, input, sync, box.fn, nil)
+	return db.setDirectAfterCommandWALAppendPrehashed(key, value, shardIdx, keyHash, hasKeyHash, input, sync, box.fn, nil)
 }
 
 // Update applies fn to the current value for key and writes the returned
@@ -34163,6 +34242,11 @@ func (db *DB) invokeCommandWALPointAppendLegacy(appendCommand func(func() page.E
 }
 
 func (db *DB) setDirectAfterCommandWALAppendCore(key, value []byte, input mvccadmission.Input, sync bool, hook CommandWALPointAppendFunc, appendCommand func(func() page.EntryRevision) error) (uint64, error) {
+	shardIdx, keyHash, hasKeyHash := db.shardIndexAndKeyHash(key)
+	return db.setDirectAfterCommandWALAppendPrehashed(key, value, shardIdx, keyHash, hasKeyHash, input, sync, hook, appendCommand)
+}
+
+func (db *DB) setDirectAfterCommandWALAppendPrehashed(key, value []byte, shardIdx int, keyHash uint64, hasKeyHash bool, input mvccadmission.Input, sync bool, hook CommandWALPointAppendFunc, appendCommand func(func() page.EntryRevision) error) (uint64, error) {
 	if !db.externalCommandWAL {
 		return 0, fmt.Errorf("cachingdb: command wal point writes require external command wal cached mode")
 	}
@@ -34177,7 +34261,6 @@ func (db *DB) setDirectAfterCommandWALAppendCore(key, value []byte, input mvccad
 	usePointer := false
 	debugPtr := db.debugFlushPointers
 
-	shardIdx, keyHash, hasKeyHash := db.shardIndexAndKeyHash(key)
 	shard := &db.mutableShards[shardIdx]
 
 	eligible := db.shouldWriteViaValueLogForKeyValue(key, value)
@@ -35250,9 +35333,10 @@ func (db *DB) DeleteAfterCommandWALAppendWithPreparedRevision(key []byte, append
 	db.beginForegroundWrite()
 	defer db.endForegroundWrite()
 	db.waitForCheckpointForWrite()
-	guard := db.lockUpdateKey(key)
+	shardIdx, keyHash, hasKeyHash := db.shardIndexAndKeyHash(key)
+	guard := db.lockUpdateKeyWithHash(key, keyHash, hasKeyHash)
 	defer guard.Unlock()
-	_, err := db.deleteDirectAfterCommandWALAppendCore(key, false, nil, appendCommand)
+	_, err := db.deleteDirectAfterCommandWALAppendPrehashed(key, shardIdx, keyHash, hasKeyHash, false, nil, appendCommand)
 	return err
 }
 
@@ -35271,14 +35355,25 @@ func (db *DB) DeletePointViaCommandWALHook(key []byte, sync bool) (uint64, error
 	db.beginForegroundWrite()
 	defer db.endForegroundWrite()
 	db.waitForCheckpointForWrite()
-	guard := db.lockUpdateKey(key)
+	shardIdx, keyHash, hasKeyHash := db.shardIndexAndKeyHash(key)
+	guard := db.lockUpdateKeyWithHash(key, keyHash, hasKeyHash)
 	defer guard.Unlock()
-	return db.deleteDirectAfterCommandWALAppendCore(key, sync, box.fn, nil)
+	return db.deleteDirectAfterCommandWALAppendPrehashed(key, shardIdx, keyHash, hasKeyHash, sync, box.fn, nil)
 }
 
 func (db *DB) lockUpdateKey(key []byte) keyupdate.Guard {
 	if db == nil {
 		return keyupdate.Guard{}
+	}
+	return db.updateLocks.Lock(key)
+}
+
+func (db *DB) lockUpdateKeyWithHash(key []byte, keyHash uint64, hasKeyHash bool) keyupdate.Guard {
+	if db == nil {
+		return keyupdate.Guard{}
+	}
+	if hasKeyHash {
+		return db.updateLocks.LockHash(keyHash)
 	}
 	return db.updateLocks.Lock(key)
 }
@@ -35461,6 +35556,11 @@ func (db *DB) deleteDirectAfterCommandWALAppendWithPreparedRevision(key []byte, 
 }
 
 func (db *DB) deleteDirectAfterCommandWALAppendCore(key []byte, sync bool, hook CommandWALPointAppendFunc, appendCommand func(func() page.EntryRevision) error) (uint64, error) {
+	shardIdx, keyHash, hasKeyHash := db.shardIndexAndKeyHash(key)
+	return db.deleteDirectAfterCommandWALAppendPrehashed(key, shardIdx, keyHash, hasKeyHash, sync, hook, appendCommand)
+}
+
+func (db *DB) deleteDirectAfterCommandWALAppendPrehashed(key []byte, shardIdx int, keyHash uint64, hasKeyHash bool, sync bool, hook CommandWALPointAppendFunc, appendCommand func(func() page.EntryRevision) error) (uint64, error) {
 	if !db.externalCommandWAL {
 		return 0, fmt.Errorf("cachingdb: command wal point writes require external command wal cached mode")
 	}
@@ -35469,15 +35569,21 @@ func (db *DB) deleteDirectAfterCommandWALAppendCore(key []byte, sync bool, hook 
 	}
 	needRotate := false
 
-	shardIdx, keyHash, hasKeyHash := db.shardIndexAndKeyHash(key)
 	shard := &db.mutableShards[shardIdx]
-	shard.mu.Lock()
-	if db.shardExceedsLimit(shard, int64(len(key))) {
+	addBytesForLimit := int64(len(key))
+	if maxMemtableBytesPerShard > 0 {
+		if addBytesForLimit > maxMemtableBytesPerShard {
+			db.writeMu.RUnlock()
+			return 0, ErrMemtableFull
+		}
+		shard.mu.Lock()
+		exceedsLimit := db.shardExceedsLimit(shard, addBytesForLimit)
 		shard.mu.Unlock()
-		db.writeMu.RUnlock()
-		return 0, ErrMemtableFull
+		if exceedsLimit {
+			db.writeMu.RUnlock()
+			return 0, ErrMemtableFull
+		}
 	}
-	shard.mu.Unlock()
 
 	var revision page.EntryRevision
 	var ticket uint64

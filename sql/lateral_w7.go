@@ -824,7 +824,7 @@ func buildLateralJoinedSchema(left *memTable, leftAlias, leftTable string, right
 	}
 	explicitForeignDoc := left.explicitDocRootAlias || right.explicitDocRootAlias ||
 		(leftAlias == "doc" && !left.isDeclaredDocColumn()) ||
-		(rightAlias == "doc" && !right.isDeclaredDocColumn())
+		rightAlias == "doc"
 	docRootDeclared := !explicitForeignDoc && (left.docRootIsDeclaredCol || right.docRootIsDeclaredCol)
 	return &memTable{
 		columns:              outCols,

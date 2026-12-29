@@ -1787,8 +1787,10 @@ func postJoinUnnestResolvesToJoin(mgr *collections.CollectionManager, sel *Selec
 		}
 		root := id.Parts[0]
 		fromCols, fromKnown := collectTableRefColumns(sel.From, mgr, ctes)
-		joinCols, joinKnown := collectTableRefColumns(TableRef{Name: sel.Join.Table, Alias: sel.Join.Alias}, mgr, ctes)
-		return (fromKnown && !fromCols[root]) && (!joinKnown || joinCols[root])
+		// Only keep native pre-lookup UNNEST when an unqualified post-join path
+		// is known to bind to the primary source; otherwise evaluate against the
+		// joined row in the extended executor.
+		return !(fromKnown && fromCols[root])
 	}
 	if sel.Unnest.Path == "" {
 		return false
@@ -1801,8 +1803,7 @@ func postJoinUnnestResolvesToJoin(mgr *collections.CollectionManager, sel *Selec
 		return false
 	}
 	fromCols, fromKnown := collectTableRefColumns(sel.From, mgr, ctes)
-	joinCols, joinKnown := collectTableRefColumns(TableRef{Name: sel.Join.Table, Alias: sel.Join.Alias}, mgr, ctes)
-	return (fromKnown && !fromCols[root]) && (!joinKnown || joinCols[root])
+	return !(fromKnown && fromCols[root])
 }
 
 func collectionDeclaredColumnNames(meta collections.CollectionMeta) []string {
@@ -3975,7 +3976,7 @@ func (ec *extendedExecCtx) execMemJoin(
 		}
 		explicitForeignDoc := left.explicitDocRootAlias || right.explicitDocRootAlias ||
 			(leftAlias == "doc" && !left.isDeclaredDocColumn()) ||
-			(rightAlias == "doc" && !right.isDeclaredDocColumn())
+			rightAlias == "doc"
 		docRootDeclared := !explicitForeignDoc && (left.docRootIsDeclaredCol || right.docRootIsDeclaredCol)
 		return &memTable{
 			columns:              outCols,
@@ -8657,6 +8658,14 @@ func lowerExprForMem(e Expr, tbl *memTable, params []ParamValue) (*query.Expr, e
 								}
 								return query.Call("JSON_EXTRACT", query.Field(fmt.Sprintf("__slot_%d", docSlot)), a1), nil
 							}
+							a1, err := lowerExprForMem(n.Args[1], tbl, params)
+							if err != nil {
+								return nil, err
+							}
+							if rowJSON, ok := memDerivedSourceJSONExpr(tbl, base); ok {
+								return query.Call("JSON_EXTRACT", rowJSON, a1), nil
+							}
+							return query.Call("JSON_EXTRACT", query.Lit(query.StringValue("{}")), a1), nil
 						}
 						if isDoc {
 							if docSlot, ok := tbl.resolveSyntheticDocSlot(""); ok {
@@ -8672,6 +8681,13 @@ func lowerExprForMem(e Expr, tbl *memTable, params []ParamValue) (*query.Expr, e
 									return nil, err
 								}
 								return query.Call("JSON_EXTRACT", query.Field(fmt.Sprintf("__slot_%d", docSlot)), a1), nil
+							}
+							if rowJSON, ok := memDerivedSourceJSONExpr(tbl, ""); ok {
+								a1, err := lowerExprForMem(n.Args[1], tbl, params)
+								if err != nil {
+									return nil, err
+								}
+								return query.Call("JSON_EXTRACT", rowJSON, a1), nil
 							}
 						}
 					}
@@ -9060,4 +9076,57 @@ func (ec *extendedExecCtx) evalValuesListWithOptions(stmt *SelectStmt, outer *ou
 		rowsHandle = nil
 	}
 	return tbl, nil
+}
+
+func memDerivedSourceJSONExpr(tbl *memTable, source string) (*query.Expr, bool) {
+	if tbl == nil {
+		return nil, false
+	}
+	type colEntry struct {
+		name string
+		slot int
+	}
+	var entries []colEntry
+	if source != "" {
+		for rc, slot := range tbl.qualIndex {
+			if rc.source != source || slot < 0 || slot >= len(tbl.columns) {
+				continue
+			}
+			if tbl.isSyntheticRawDocCol(slot) {
+				continue
+			}
+			entries = append(entries, colEntry{name: rc.field, slot: slot})
+		}
+		sort.Slice(entries, func(i, j int) bool {
+			if entries[i].slot != entries[j].slot {
+				return entries[i].slot < entries[j].slot
+			}
+			return entries[i].name < entries[j].name
+		})
+	} else {
+		for i, name := range tbl.columns {
+			if tbl.isSyntheticRawDocCol(i) || (i < len(tbl.hidden) && tbl.hidden[i]) {
+				continue
+			}
+			entries = append(entries, colEntry{name: name, slot: i})
+		}
+	}
+	if len(entries) == 0 {
+		return nil, false
+	}
+	args := make([]*query.Expr, 0, len(entries)*2)
+	shapes := make([]jsonbBuildValShape, 0, len(entries))
+	for _, e := range entries {
+		args = append(args, query.Lit(query.StringValue(e.name)), query.Field(fmt.Sprintf("__slot_%d", e.slot)))
+		shape := jsonbBuildValShape{}
+		if tbl.isJSONB(e.slot) {
+			shape.typ = SQLType{Kind: SQLTypeJSONB}
+		} else if e.slot < len(tbl.asPGArrayCols) && tbl.asPGArrayCols[e.slot] {
+			shape.typ = SQLType{Kind: SQLTypeArray, ElemKind: SQLTypeJSONB, ArrayDims: 1}
+		}
+		shapes = append(shapes, shape)
+	}
+	return query.CallCustom("__MEM_ROW_JSON", func(v []query.Value) (query.Value, error) {
+		return evalJSONBBuildObjectShaped(v, shapes, query.DefaultMaxMemoryBytes)
+	}, args...), true
 }

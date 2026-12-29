@@ -152,18 +152,22 @@ func compileSelectWithContext(
 			}
 		}
 	}
-	if stmt.Unnest != nil && stmt.Unnest.Path != "" {
-		uPath := stmt.Unnest.Path
+	if stmt.Unnest != nil && (stmt.Unnest.Path != "" || (stmt.Unnest.PathIdent != nil && len(stmt.Unnest.PathIdent.Parts) > 0)) {
+		isJoin, fieldParts, _ := c.resolveUnnestBinding()
+		var fieldName string
+		if len(fieldParts) == 1 {
+			fieldName = fieldParts[0]
+		} else if len(fieldParts) > 1 {
+			fieldName = strings.Join(fieldParts, ".")
+		} else {
+			fieldName = c.stripPrimaryPrefix(stmt.Unnest.Path)
+		}
 		var decodeTarget string
-		if c.joinAlias != "" && strings.HasPrefix(uPath, c.joinAlias+".") {
-			if t, ok := rowSchemaArrayReadDecodeTarget(c.joinSchema, strings.TrimPrefix(uPath, c.joinAlias+".")); ok {
+		if isJoin {
+			if t, ok := rowSchemaArrayReadDecodeTarget(c.joinSchema, fieldName); ok {
 				decodeTarget = strings.TrimSuffix(t, "[]")
 			}
-		} else if c.joinTable != "" && strings.HasPrefix(uPath, c.joinTable+".") {
-			if t, ok := rowSchemaArrayReadDecodeTarget(c.joinSchema, strings.TrimPrefix(uPath, c.joinTable+".")); ok {
-				decodeTarget = strings.TrimSuffix(t, "[]")
-			}
-		} else if t, ok := rowSchemaArrayReadDecodeTarget(c.meta.Options.RowSchema, c.stripPrimaryPrefix(uPath)); ok {
+		} else if t, ok := rowSchemaArrayReadDecodeTarget(c.meta.Options.RowSchema, fieldName); ok {
 			decodeTarget = strings.TrimSuffix(t, "[]")
 		}
 		c.unnestDecodeTarget = decodeTarget
@@ -300,28 +304,21 @@ func (c *selectCompiler) buildPlan() (query.QueryPlan, error) {
 
 	// UNNEST.
 	if c.stmt.Unnest != nil {
-		if c.stmt.Unnest.PathIdent != nil && len(c.stmt.Unnest.PathIdent.Parts) > 0 {
-			if c.stmt.Join != nil && len(c.stmt.Unnest.PathIdent.Parts) >= 2 {
-				if !identMatchesSourceQualifier(c.stmt.Unnest.PathIdent, c.primaryAlias, c.primaryTable) &&
-					identMatchesSourceQualifier(c.stmt.Unnest.PathIdent, c.joinAlias, c.stmt.Join.Table) {
-					return plan, fmt.Errorf("%w: UNNEST on joined table %q is not supported", ErrUnsupportedSQL, c.stmt.Unnest.PathIdent.Path())
-				}
+		isJoin, parts, hasExplicitParts := c.resolveUnnestBinding()
+		if isJoin {
+			targetName := c.stmt.Unnest.Path
+			if c.stmt.Unnest.PathIdent != nil {
+				targetName = c.stmt.Unnest.PathIdent.Path()
 			}
-			parts := c.stripPrimaryParts(c.stmt.Unnest.PathIdent.Parts)
+			return plan, fmt.Errorf("%w: UNNEST on joined table %q is not supported", ErrUnsupportedSQL, targetName)
+		}
+		if hasExplicitParts {
 			plan.Unnest = &query.UnnestSpec{
 				Path:      strings.Join(parts, "."),
 				PathParts: parts,
 				Alias:     c.stmt.Unnest.Alias,
 			}
 		} else {
-			if c.stmt.Join != nil {
-				if dot := strings.IndexByte(c.stmt.Unnest.Path, '.'); dot >= 0 {
-					first := c.stmt.Unnest.Path[:dot]
-					if c.isForeignPrefix(first) {
-						return plan, fmt.Errorf("%w: UNNEST on joined table %q is not supported", ErrUnsupportedSQL, first)
-					}
-				}
-			}
 			plan.Unnest = &query.UnnestSpec{
 				Path:  c.stripPrimaryPrefix(c.stmt.Unnest.Path),
 				Alias: c.stmt.Unnest.Alias,
@@ -3501,13 +3498,48 @@ func (c *selectCompiler) isForeignPrefix(name string) bool {
 	return c.joinTable != "" && name == c.joinTable
 }
 
+func (c *selectCompiler) resolveUnnestBinding() (isJoin bool, fieldParts []string, hasExplicitParts bool) {
+	if c.stmt == nil || c.stmt.Unnest == nil {
+		return false, nil, false
+	}
+	if id := c.stmt.Unnest.PathIdent; id != nil && len(id.Parts) > 0 {
+		if c.stmt.Join != nil && len(id.Parts) >= 2 {
+			if joinParts, ok := c.matchJoinFieldSegments(id); ok {
+				return true, joinParts, true
+			}
+		}
+		return false, c.stripPrimaryParts(id.Parts), true
+	}
+	uPath := c.stmt.Unnest.Path
+	if c.stmt.Join != nil {
+		if dot := strings.IndexByte(uPath, '.'); dot >= 0 {
+			first := uPath[:dot]
+			if c.isForeignPrefix(first) {
+				return true, []string{uPath[dot+1:]}, false
+			}
+		}
+	}
+	stripped := c.stripPrimaryPrefix(uPath)
+	if stripped == "" {
+		return false, nil, false
+	}
+	return false, []string{stripped}, false
+}
+
 func (c *selectCompiler) exprReferencesForeign(e Expr) bool {
 	if e == nil || (c.joinAlias == "" && c.joinTable == "") {
 		return false
 	}
 	switch n := e.(type) {
 	case *IdentExpr:
-		return len(n.Parts) > 0 && c.isForeignPrefix(n.Parts[0])
+		if len(n.Parts) == 0 {
+			return false
+		}
+		if len(n.Parts) == 1 {
+			return c.isForeignPrefix(n.Parts[0])
+		}
+		_, isForeign := c.matchJoinFieldSegments(n)
+		return isForeign
 	case *JSONPathExpr:
 		return c.exprReferencesForeign(n.Target)
 	case *BinaryExpr:

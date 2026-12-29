@@ -3,6 +3,7 @@ package sql_test
 import (
 	stdsql "database/sql"
 	"encoding/json"
+	"errors"
 	"strings"
 	"testing"
 
@@ -2790,6 +2791,216 @@ func TestDocLiteralPath_AutoreviewRound3Regressions(t *testing.T) {
 		}
 		if latNested != "nested_b" || latLit != "lit_ab" {
 			t.Fatalf("LATERAL qual got (nested=%q, lit=%q), want (nested_b, lit_ab)", latNested, latLit)
+		}
+	})
+}
+
+func TestDocLiteralPath_Autoreview6551144145(t *testing.T) {
+	mgr, cleanup := openTestManager(t)
+	defer cleanup()
+	db := tdbsql.OpenDB(mgr)
+	defer func() { _ = db.Close() }()
+
+	// 1. Native UNNEST on literal JSON object keys "[0]" and "a\b" (JSON + template-v1).
+	for _, tc := range []struct {
+		name string
+		fmt  collections.DocumentFormat
+	}{
+		{"unnest_lit_json", collections.DocumentFormatJSON},
+		{"unnest_lit_tv1", collections.DocumentFormatTemplateV1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+				Name: tc.name,
+				Options: collections.CollectionOptions{
+					Engine:         collections.EngineDocument,
+					DocumentFormat: tc.fmt,
+				},
+			}); err != nil {
+				t.Fatalf("CreateCollection(%s): %v", tc.name, err)
+			}
+			col, _ := mgr.OpenCollection(tc.name)
+			rawDoc := []byte(`{"id":1,"[0]":["bracket_ok"],"a\\b":["bslash_ok"]}`)
+			if tc.fmt == collections.DocumentFormatTemplateV1 {
+				var enc collections.TemplateV1Encoder
+				encoded, err := enc.EncodeDocumentJSON(rawDoc)
+				if err != nil {
+					t.Fatalf("EncodeDocumentJSON(%s): %v", tc.name, err)
+				}
+				if _, err := col.InsertBatchWithTemplateV1Encoder([][]byte{[]byte("k1")}, [][]byte{encoded}, &enc); err != nil {
+					t.Fatalf("InsertBatchWithTemplateV1Encoder(%s): %v", tc.name, err)
+				}
+			} else if _, err := col.Insert([]byte("k1"), rawDoc); err != nil {
+				t.Fatalf("Insert(%s): %v", tc.name, err)
+			}
+			var v0, v1 string
+			if err := db.QueryRow(`SELECT el FROM ` + tc.name + `, UNNEST("[0]") AS el`).Scan(&v0); err != nil {
+				t.Fatalf("UNNEST(\"[0]\") on %s: %v", tc.name, err)
+			}
+			if v0 != "bracket_ok" {
+				t.Fatalf("UNNEST(\"[0]\") = %q, want bracket_ok", v0)
+			}
+			if err := db.QueryRow(`SELECT el FROM ` + tc.name + `, UNNEST("a\b") AS el`).Scan(&v1); err != nil {
+				t.Fatalf("UNNEST(\"a\\b\") on %s: %v", tc.name, err)
+			}
+			if v1 != "bslash_ok" {
+				t.Fatalf("UNNEST(\"a\\b\") = %q, want bslash_ok", v1)
+			}
+		})
+	}
+
+	// 2. WHERE guard matches JOIN lowering for public.rhs.id and self-join t.id.
+	t.Run("where_guard_matches_join_lowering", func(t *testing.T) {
+		if _, err := db.Exec(`CREATE TABLE wg_lhs (id INT PRIMARY KEY, val TEXT)`); err != nil {
+			t.Fatalf("CREATE wg_lhs: %v", err)
+		}
+		if _, err := db.Exec(`CREATE TABLE wg_rhs (id INT PRIMARY KEY, tag TEXT)`); err != nil {
+			t.Fatalf("CREATE wg_rhs: %v", err)
+		}
+		if _, err := db.Exec(`INSERT INTO wg_lhs VALUES (1, 'a'), (2, 'b')`); err != nil {
+			t.Fatalf("INSERT wg_lhs: %v", err)
+		}
+		if _, err := db.Exec(`INSERT INTO wg_rhs VALUES (1, 'ok'), (2, 'no')`); err != nil {
+			t.Fatalf("INSERT wg_rhs: %v", err)
+		}
+		// public.wg_rhs.tag in WHERE must be rejected by the native WHERE guard
+		// (matching JOIN lowering, rather than running before lookup).
+		var gotVal string
+		if err := db.QueryRow(`SELECT l.val FROM wg_lhs AS l JOIN wg_rhs AS r ON l.id = r.id WHERE public.wg_rhs.tag = 'ok'`).Scan(&gotVal); !errors.Is(err, tdbsql.ErrUnsupportedSQL) {
+			t.Fatalf("WHERE public.wg_rhs.tag got (%q, %v), want ErrUnsupportedSQL", gotVal, err)
+		}
+		// Self-join WHERE wg_lhs.id = 2 binds to primary wg_lhs and must succeed.
+		var selfVal string
+		if err := db.QueryRow(`SELECT l.val FROM wg_lhs AS l JOIN wg_lhs AS r ON l.id = r.id WHERE wg_lhs.id = 2`).Scan(&selfVal); err != nil {
+			t.Fatalf("self-join WHERE wg_lhs.id: %v", err)
+		}
+		if selfVal != "b" {
+			t.Fatalf("self-join WHERE wg_lhs.id got %q, want b", selfVal)
+		}
+	})
+
+	// 3. Runtime JSON_EXTRACT(r, l.path) against a derived source row without raw _doc.
+	t.Run("runtime_json_extract_derived_row", func(t *testing.T) {
+		if _, err := db.Exec(`CREATE TABLE dyn_path_lhs (id INT PRIMARY KEY, path TEXT)`); err != nil {
+			t.Fatalf("CREATE dyn_path_lhs: %v", err)
+		}
+		if _, err := db.Exec(`INSERT INTO dyn_path_lhs VALUES (1, '$.city')`); err != nil {
+			t.Fatalf("INSERT dyn_path_lhs: %v", err)
+		}
+		var city string
+		if err := db.QueryRow(`SELECT JSON_EXTRACT(r, l.path) FROM dyn_path_lhs AS l CROSS JOIN (SELECT 'Paris' AS city) AS r`).Scan(&city); err != nil {
+			t.Fatalf("JSON_EXTRACT(r, l.path) on derived row: %v", err)
+		}
+		if city != "Paris" {
+			t.Fatalf("JSON_EXTRACT(r, l.path) = %q, want Paris", city)
+		}
+	})
+
+	// 4. Native UNNEST("r.items") decoder selection uses the bound primary field,
+	//    NOT right-hand join schema's `items BYTEA[]`.
+	t.Run("unnest_quoted_r_dot_items_bytea_decoder", func(t *testing.T) {
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+			Name: "unnest_bytea_lhs",
+			Options: collections.CollectionOptions{
+				Engine:         collections.EngineDocument,
+				DocumentFormat: collections.DocumentFormatJSON,
+			},
+		}); err != nil {
+			t.Fatalf("CreateCollection unnest_bytea_lhs: %v", err)
+		}
+		if _, err := db.Exec(`CREATE TABLE unnest_bytea_rhs (id INT PRIMARY KEY, items BYTEA[])`); err != nil {
+			t.Fatalf("CREATE unnest_bytea_rhs: %v", err)
+		}
+		lCol, _ := mgr.OpenCollection("unnest_bytea_lhs")
+		if _, err := lCol.Insert([]byte("b1"), []byte(`{"id":1,"r.items":["\\x6869"]}`)); err != nil {
+			t.Fatalf("Insert unnest_bytea_lhs: %v", err)
+		}
+		if _, err := db.Exec(`INSERT INTO unnest_bytea_rhs VALUES (1, ARRAY['\x6162'::bytea])`); err != nil {
+			t.Fatalf("INSERT unnest_bytea_rhs: %v", err)
+		}
+		var elem string
+		if err := db.QueryRow(`SELECT e FROM unnest_bytea_lhs AS l JOIN unnest_bytea_rhs AS r ON l.id = r.id, UNNEST("r.items") AS e`).Scan(&elem); err != nil {
+			t.Fatalf("UNNEST(\"r.items\"): %v", err)
+		}
+		if elem != `\x6869` {
+			t.Fatalf("UNNEST(\"r.items\") = %q, want literal string %q (must not decode using r.items BYTEA[])", elem, `\x6869`)
+		}
+	})
+
+	// 5. Explicit joined `AS doc` stays visible even when the right table declares a `doc` column.
+	t.Run("joined_as_doc_visible_when_right_declares_doc", func(t *testing.T) {
+		if _, err := db.Exec(`CREATE TABLE jdoc_left (id INT PRIMARY KEY, doc JSONB)`); err != nil {
+			t.Fatalf("CREATE jdoc_left: %v", err)
+		}
+		if _, err := db.Exec(`CREATE TABLE jdoc_right (id INT PRIMARY KEY, city TEXT, doc JSONB)`); err != nil {
+			t.Fatalf("CREATE jdoc_right: %v", err)
+		}
+		if _, err := db.Exec(`INSERT INTO jdoc_left VALUES (1, '{"city":"LeftCol"}')`); err != nil {
+			t.Fatalf("INSERT jdoc_left: %v", err)
+		}
+		if _, err := db.Exec(`INSERT INTO jdoc_right VALUES (1, 'RightRow', '{"city":"RightCol"}')`); err != nil {
+			t.Fatalf("INSERT jdoc_right: %v", err)
+		}
+		// Ordinary JOIN (extended via CROSS/window): right `AS doc` must expose RightRow.
+		var joinCity string
+		if err := db.QueryRow(`SELECT doc->>'city' FROM jdoc_left AS l LEFT JOIN jdoc_right AS doc ON l.id = doc.id`).Scan(&joinCity); err != nil {
+			t.Fatalf("LEFT JOIN jdoc_right AS doc: %v", err)
+		}
+		if joinCity != "RightRow" {
+			t.Fatalf("LEFT JOIN jdoc_right AS doc got %q, want RightRow", joinCity)
+		}
+		// LATERAL JOIN: right `AS doc` must also expose RightRow.
+		var latCity string
+		if err := db.QueryRow(`SELECT doc->>'city' FROM jdoc_left AS l CROSS JOIN LATERAL (SELECT r.city, r.doc FROM jdoc_right AS r WHERE r.id = l.id) AS doc`).Scan(&latCity); err != nil {
+			t.Fatalf("LATERAL AS doc: %v", err)
+		}
+		if latCity != "RightRow" {
+			t.Fatalf("LATERAL AS doc got %q, want RightRow", latCity)
+		}
+		// Primary `FROM jdoc_left AS doc` keeps declared-column precedence.
+		var primaryCity string
+		if err := db.QueryRow(`SELECT doc->>'city' FROM jdoc_left AS doc`).Scan(&primaryCity); err != nil {
+			t.Fatalf("primary AS doc: %v", err)
+		}
+		if primaryCity != "LeftCol" {
+			t.Fatalf("primary AS doc got %q, want LeftCol", primaryCity)
+		}
+	})
+
+	// 6. Post-join UNNEST(items) with schemaless primary must resolve against joined row.
+	t.Run("post_join_unnest_schemaless_primary", func(t *testing.T) {
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+			Name: "sl_unnest_lhs",
+			Options: collections.CollectionOptions{
+				Engine:         collections.EngineDocument,
+				DocumentFormat: collections.DocumentFormatJSON,
+			},
+		}); err != nil {
+			t.Fatalf("CreateCollection sl_unnest_lhs: %v", err)
+		}
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+			Name: "sl_unnest_rhs",
+			Options: collections.CollectionOptions{
+				Engine:         collections.EngineDocument,
+				DocumentFormat: collections.DocumentFormatJSON,
+			},
+		}); err != nil {
+			t.Fatalf("CreateCollection sl_unnest_rhs: %v", err)
+		}
+		lc, _ := mgr.OpenCollection("sl_unnest_lhs")
+		rc, _ := mgr.OpenCollection("sl_unnest_rhs")
+		if _, err := lc.Insert([]byte("s1"), []byte(`{"id":1}`)); err != nil {
+			t.Fatalf("Insert sl_unnest_lhs: %v", err)
+		}
+		if _, err := rc.Insert([]byte("s1"), []byte(`{"id":1,"items":["from_right"]}`)); err != nil {
+			t.Fatalf("Insert sl_unnest_rhs: %v", err)
+		}
+		var el string
+		if err := db.QueryRow(`SELECT e FROM sl_unnest_lhs AS l JOIN sl_unnest_rhs AS r ON l.id = r.id, UNNEST(items) AS e`).Scan(&el); err != nil {
+			t.Fatalf("schemaless primary post-join UNNEST(items): %v", err)
+		}
+		if el != "from_right" {
+			t.Fatalf("schemaless primary post-join UNNEST(items) = %q, want from_right", el)
 		}
 	})
 }

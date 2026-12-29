@@ -30,6 +30,7 @@ func streamUnnestDocument(
 	format collections.DocumentFormat,
 	doc []byte,
 	pathParts []string,
+	literalKeys bool,
 	preserveEmpty bool,
 	preserveScalar bool,
 	mat *collections.StoredDocumentJSONMaterializer,
@@ -48,21 +49,85 @@ func streamUnnestDocument(
 		if err != nil {
 			return err
 		}
-		return streamUnnestJSON(scratch.JSONBuf, pathParts, preserveEmpty, preserveScalar, &scratch.RowArena, emit)
+		return streamUnnestJSON(scratch.JSONBuf, pathParts, literalKeys, preserveEmpty, preserveScalar, &scratch.RowArena, emit)
 	default:
-		return streamUnnestJSON(doc, pathParts, preserveEmpty, preserveScalar, &scratch.RowArena, emit)
+		return streamUnnestJSON(doc, pathParts, literalKeys, preserveEmpty, preserveScalar, &scratch.RowArena, emit)
 	}
+}
+
+func lookupLiteralJSONObjectPath(doc []byte, keys []string) ([]byte, jsonparser.ValueType, bool) {
+	if len(keys) == 0 {
+		return nil, jsonparser.NotExist, false
+	}
+	cur := bytes.TrimLeft(doc, " \t\r\n")
+	if len(cur) == 0 || cur[0] != '{' {
+		return nil, jsonparser.NotExist, false
+	}
+	dt := jsonparser.Object
+	for _, k := range keys {
+		if dt != jsonparser.Object {
+			return nil, jsonparser.NotExist, false
+		}
+		// jsonparser.Get interprets "[N]" as an array index rather than a literal
+		// object key, and compares raw JSON key bytes without unescaping
+		// backslashes/quotes. Walk the object directly in those cases.
+		if (len(k) >= 2 && k[0] == '[' && k[len(k)-1] == ']') || strings.ContainsAny(k, `\"`) {
+			var foundRaw []byte
+			var foundType jsonparser.ValueType
+			found := false
+			err := jsonparser.ObjectEach(cur, func(key []byte, value []byte, dataType jsonparser.ValueType, _ int) error {
+				if found {
+					return nil
+				}
+				// jsonparser.ObjectEach already unescapes keys before invoking
+				// the callback; do not unescape a second time.
+				if string(key) == k {
+					foundRaw = value
+					foundType = dataType
+					found = true
+				}
+				return nil
+			})
+			if err != nil || !found {
+				return nil, jsonparser.NotExist, false
+			}
+			cur = foundRaw
+			dt = foundType
+			continue
+		}
+		nextRaw, nextType, _, err := jsonparser.Get(cur, k)
+		if err != nil {
+			return nil, jsonparser.NotExist, false
+		}
+		cur = nextRaw
+		dt = nextType
+	}
+	return cur, dt, true
 }
 
 func streamUnnestJSON(
 	doc []byte,
 	pathParts []string,
+	literalKeys bool,
 	preserveEmpty bool,
 	preserveScalar bool,
 	arena *ByteArena,
 	emit func(elem Value, idx int64) error,
 ) error {
-	raw, dt, _, err := jsonparser.Get(doc, pathParts...)
+	var (
+		raw []byte
+		dt  jsonparser.ValueType
+		err error
+	)
+	if literalKeys {
+		var ok bool
+		raw, dt, ok = lookupLiteralJSONObjectPath(doc, pathParts)
+		if !ok {
+			err = jsonparser.KeyPathNotFoundError
+		}
+	} else {
+		raw, dt, _, err = jsonparser.Get(doc, pathParts...)
+	}
 	if err != nil {
 		if preserveEmpty {
 			if preserveScalar {

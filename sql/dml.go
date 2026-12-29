@@ -6362,7 +6362,9 @@ func evalMultiDMLJoin(
 		prefixLen := len(targetAlias) + 1
 		for i, c := range targetTbl.columns {
 			n := prefixLen + len(c)
-			colIdx[packed[off:off+n]] = i
+			if !targetTbl.isSyntheticRawDocCol(i) {
+				colIdx[packed[off:off+n]] = i
+			}
 			off += n
 		}
 		outRoots[targetAlias] = true
@@ -6392,11 +6394,15 @@ func evalMultiDMLJoin(
 		barePrefixLen := len(bareTarget) + 1
 		for i, c := range targetTbl.columns {
 			n := tablePrefixLen + len(c)
-			colIdx[packed[off:off+n]] = i
+			if !targetTbl.isSyntheticRawDocCol(i) {
+				colIdx[packed[off:off+n]] = i
+			}
 			off += n
 			if hasBareTarget {
 				bn := barePrefixLen + len(c)
-				colIdx[packed[off:off+bn]] = i
+				if !targetTbl.isSyntheticRawDocCol(i) {
+					colIdx[packed[off:off+bn]] = i
+				}
 				off += bn
 			}
 		}
@@ -6420,13 +6426,31 @@ func evalMultiDMLJoin(
 
 	// Register unqualified names (target first, then fromTbl if not colliding).
 	for i, c := range targetTbl.columns {
+		if targetTbl.isSyntheticRawDocCol(i) {
+			continue
+		}
 		if _, exists := colIdx[c]; !exists {
 			colIdx[c] = i
 		}
 	}
 	for i, c := range fromTbl.columns {
+		if fromTbl.isSyntheticRawDocCol(i) {
+			continue
+		}
 		if _, exists := colIdx[c]; !exists {
 			colIdx[c] = nTarget + i
+		}
+	}
+
+	joinedSynDocSlots := joinSyntheticDocSlots(targetTbl, fromTbl, targetAlias, targetTable, "", "")
+	if targetAlias == "" && bareTarget != "" && bareTarget != targetTable {
+		if def, ok := targetTbl.syntheticDocSlots[""]; ok {
+			if joinedSynDocSlots == nil {
+				joinedSynDocSlots = make(map[string]int, 2)
+			}
+			if _, exists := joinedSynDocSlots[bareTarget]; !exists {
+				joinedSynDocSlots[bareTarget] = def
+			}
 		}
 	}
 
@@ -6437,6 +6461,7 @@ func evalMultiDMLJoin(
 		decodedJSONCols:   joinColumnMetadata(targetTbl.decodedJSONCols, fromTbl.decodedJSONCols, nTarget, nFrom),
 		hidden:            outHidden,
 		syntheticDocCols:  joinColumnMetadata(targetTbl.syntheticDocCols, fromTbl.syntheticDocCols, nTarget, nFrom),
+		syntheticDocSlots: joinedSynDocSlots,
 		colIndex:          colIdx,
 		rootAliases:       outRoots,
 		hasDeclaredDocCol: targetTbl.hasDeclaredDocCol || fromTbl.hasDeclaredDocCol,

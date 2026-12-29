@@ -1587,3 +1587,179 @@ func TestDocLiteralPath_LookupGroupByRawDocDoesNotSplitAndAliasPreservesRaw(t *t
 		t.Fatalf("materialized JSON_EXTRACT reparsed intermediate string: root=%v doc=%v rn=%d, want (NULL, NULL, 1)", jeRoot, jeDoc, jeRN)
 	}
 }
+
+func TestDocLiteralPath_BoundNULPathAndBSONLookupRawDocProjectionAndMemRawSlotIsolation(t *testing.T) {
+	mgr, cleanup := openTestManager(t)
+	defer cleanup()
+	db := tdbsql.OpenDB(mgr)
+	defer func() { _ = db.Close() }()
+
+	// 1. Bound NUL-prefixed JSON path matching Lookup.RawDocAs must NOT collide
+	// with the hidden lookup raw-document slot.
+	for _, name := range []string{"nul_left", "nul_right"} {
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+			Name:    name,
+			Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatJSON},
+		}); err != nil {
+			t.Fatalf("CreateCollection %s: %v", name, err)
+		}
+	}
+	nlCol, _ := mgr.OpenCollection("nul_left")
+	nrCol, _ := mgr.OpenCollection("nul_right")
+	if _, err := nlCol.Insert([]byte("l1"), []byte(`{"fk":"r1","val":"left_v"}`)); err != nil {
+		t.Fatalf("Insert nul_left: %v", err)
+	}
+	if _, err := nrCol.Insert([]byte("r1"), []byte(`{"secret":"right_doc"}`)); err != nil {
+		t.Fatalf("Insert nul_right: %v", err)
+	}
+	var gotNul, gotRID stdsql.NullString
+	if err := db.QueryRow(
+		`SELECT JSON_EXTRACT(l, ?), r->>'_id' FROM nul_left AS l INNER JOIN nul_right AS r ON l.fk = r._id`,
+		"$.\x00__join_raw_doc_r",
+	).Scan(&gotNul, &gotRID); err != nil {
+		t.Fatalf("bound NUL path join query: %v", err)
+	}
+	if gotNul.Valid {
+		t.Fatalf("JSON_EXTRACT(l, '$.\\x00__join_raw_doc_r') = %q, want NULL (must not read joined raw doc)", gotNul.String)
+	}
+	if gotRID.Valid {
+		t.Fatalf("r->>'_id' = %q, want NULL (no stored _id in nul_right)", gotRID.String)
+	}
+
+	// 2. Projected lookup arrow on a BSON foreign collection containing an
+	// unrelated non-int64 Decimal128 member must NOT fail (both unindexed and indexed).
+	for _, indexed := range []bool{false, true} {
+		suffix := "unindexed"
+		if indexed {
+			suffix = "indexed"
+		}
+		lName := "bson_dec_l_" + suffix
+		rName := "bson_dec_r_" + suffix
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+			Name:    lName,
+			Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatJSON},
+		}); err != nil {
+			t.Fatalf("CreateCollection %s: %v", lName, err)
+		}
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+			Name:    rName,
+			Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatBSON},
+		}); err != nil {
+			t.Fatalf("CreateCollection %s: %v", rName, err)
+		}
+		if indexed {
+			if _, err := db.Exec(`CREATE INDEX idx_k_` + suffix + ` ON ` + rName + ` (k)`); err != nil {
+				t.Fatalf("CREATE INDEX %s: %v", rName, err)
+			}
+		}
+		lc, _ := mgr.OpenCollection(lName)
+		rc, _ := mgr.OpenCollection(rName)
+		_, _ = lc.Insert([]byte("a"), []byte(`{"k":1}`))
+		_, _ = lc.Insert([]byte("b"), []byte(`{"k":2}`))
+
+		dec15, err := bson.ParseDecimal128("1.5")
+		if err != nil {
+			t.Fatalf("ParseDecimal128: %v", err)
+		}
+		bDoc1, err := bson.Marshal(bson.D{
+			{Key: "k", Value: int64(1)},
+			{Key: "amount", Value: dec15},
+		})
+		if err != nil {
+			t.Fatalf("bson.Marshal doc1: %v", err)
+		}
+		bDoc2, err := bson.Marshal(bson.D{
+			{Key: "k", Value: int64(2)},
+			{Key: "_score", Value: "lit_score"},
+			{Key: "amount", Value: dec15},
+		})
+		if err != nil {
+			t.Fatalf("bson.Marshal doc2: %v", err)
+		}
+		if _, err := rc.Insert([]byte("rb1"), bDoc1); err != nil {
+			t.Fatalf("Insert rb1: %v", err)
+		}
+		if _, err := rc.Insert([]byte("rb2"), bDoc2); err != nil {
+			t.Fatalf("Insert rb2: %v", err)
+		}
+
+		rows, err := db.Query(`SELECT l.k, r->>'_score' FROM ` + lName + ` AS l INNER JOIN ` + rName + ` AS r ON l.k = r.k ORDER BY l.k`)
+		if err != nil {
+			t.Fatalf("BSON lookup (%s) query: %v", suffix, err)
+		}
+		var scores []stdsql.NullString
+		for rows.Next() {
+			var k int64
+			var sc stdsql.NullString
+			if err := rows.Scan(&k, &sc); err != nil {
+				_ = rows.Close()
+				t.Fatalf("BSON lookup (%s) scan: %v", suffix, err)
+			}
+			scores = append(scores, sc)
+		}
+		_ = rows.Close()
+		if len(scores) != 2 || scores[0].Valid || !scores[1].Valid || scores[1].String != "lit_score" {
+			t.Fatalf("BSON lookup (%s) scores = %+v, want [NULL, 'lit_score']", suffix, scores)
+		}
+	}
+
+	// 3. In-memory raw-document slot isolation from user JSON field index:
+	// test both a bound path matching "\x00__raw_doc" when absent AND a stored
+	// JSON member literally named "\x00__raw_doc" (both window/in-mem and tx).
+	if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+		Name:    "mem_raw_iso",
+		Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatJSON},
+	}); err != nil {
+		t.Fatalf("CreateCollection mem_raw_iso: %v", err)
+	}
+	mCol, _ := mgr.OpenCollection("mem_raw_iso")
+	if _, err := mCol.Insert([]byte("m1"), []byte(`{"_doc":"stored_doc_1","k":1}`)); err != nil {
+		t.Fatalf("Insert m1: %v", err)
+	}
+	if _, err := mCol.Insert([]byte("m2"), []byte(`{"_doc":"stored_doc_2","\u0000__raw_doc":"user_nul_val","k":2}`)); err != nil {
+		t.Fatalf("Insert m2: %v", err)
+	}
+
+	checkMemRawIso := func(label string, queryFn func(string, ...any) (*stdsql.Rows, error)) {
+		t.Helper()
+		rows, err := queryFn(
+			`SELECT k, JSON_EXTRACT(t, ?), t->>'_id', ROW_NUMBER() OVER (ORDER BY k) FROM mem_raw_iso AS t ORDER BY k`,
+			"$.\x00__raw_doc",
+		)
+		if err != nil {
+			t.Fatalf("%s query: %v", label, err)
+		}
+		defer func() { _ = rows.Close() }()
+		type rec struct {
+			k   int64
+			raw stdsql.NullString
+			id  stdsql.NullString
+			rn  int64
+		}
+		var got []rec
+		for rows.Next() {
+			var r rec
+			if err := rows.Scan(&r.k, &r.raw, &r.id, &r.rn); err != nil {
+				t.Fatalf("%s scan: %v", label, err)
+			}
+			got = append(got, r)
+		}
+		if len(got) != 2 {
+			t.Fatalf("%s len = %d, want 2", label, len(got))
+		}
+		if got[0].raw.Valid || got[0].id.Valid {
+			t.Fatalf("%s row0 = %+v, want raw=NULL id=NULL", label, got[0])
+		}
+		if !got[1].raw.Valid || got[1].raw.String != "user_nul_val" || got[1].id.Valid {
+			t.Fatalf("%s row1 = %+v, want raw=user_nul_val id=NULL", label, got[1])
+		}
+	}
+
+	checkMemRawIso("direct_window", db.Query)
+	tx, err := db.Begin()
+	if err != nil {
+		t.Fatalf("db.Begin: %v", err)
+	}
+	checkMemRawIso("tx_window", tx.Query)
+	_ = tx.Rollback()
+}

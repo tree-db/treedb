@@ -180,14 +180,22 @@ func attachFromColsForReturning(
 	colIdx := make(map[string]int, nTarget*2+len(fromTbl.colIndex)+nFrom)
 	outRoots := make(map[string]bool, 4+len(fromTbl.rootAliases))
 
+	var targetTableName string
 	if targetAlias != "" {
 		for i, c := range targetTbl.columns {
+			if targetTbl.isSyntheticRawDocCol(i) {
+				continue
+			}
 			colIdx[targetAlias+"."+c] = i
 		}
 		outRoots[targetAlias] = true
 	} else {
 		bareTarget := bareTableQualifier(targetTable)
+		targetTableName = bareTarget
 		for i, c := range targetTbl.columns {
+			if targetTbl.isSyntheticRawDocCol(i) {
+				continue
+			}
 			colIdx[targetTable+"."+c] = i
 			if bareTarget != "" && bareTarget != targetTable {
 				colIdx[bareTarget+"."+c] = i
@@ -211,11 +219,17 @@ func attachFromColsForReturning(
 	}
 
 	for i, c := range targetTbl.columns {
+		if targetTbl.isSyntheticRawDocCol(i) {
+			continue
+		}
 		if _, exists := colIdx[c]; !exists {
 			colIdx[c] = i
 		}
 	}
 	for i, c := range fromTbl.columns {
+		if fromTbl.isSyntheticRawDocCol(i) {
+			continue
+		}
 		if _, exists := colIdx[c]; !exists {
 			colIdx[c] = nTarget + i
 		}
@@ -239,10 +253,23 @@ func attachFromColsForReturning(
 		outRows[i] = row
 	}
 
+	joinedSynDocSlots := joinSyntheticDocSlots(targetTbl, fromTbl, targetAlias, targetTable, "", "")
+	if targetAlias == "" && targetTableName != "" && targetTableName != targetTable {
+		if def, ok := targetTbl.syntheticDocSlots[""]; ok {
+			if joinedSynDocSlots == nil {
+				joinedSynDocSlots = make(map[string]int, 2)
+			}
+			if _, exists := joinedSynDocSlots[targetTableName]; !exists {
+				joinedSynDocSlots[targetTableName] = def
+			}
+		}
+	}
+
 	return &memTable{
 		columns:           outCols,
 		hidden:            outHidden,
 		syntheticDocCols:  joinColumnMetadata(targetTbl.syntheticDocCols, fromTbl.syntheticDocCols, nTarget, nFrom),
+		syntheticDocSlots: joinedSynDocSlots,
 		asPGArrayCols:     outAsPGArrayCols,
 		colIndex:          colIdx,
 		rootAliases:       outRoots,

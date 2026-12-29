@@ -491,6 +491,7 @@ type memTable struct {
 	recordSlots       map[recordColumn]int // source and field are distinct, even when either contains dots
 	hidden            []bool               // optional per-column flag; hidden columns are omitted from SELECT *
 	syntheticDocCols  []bool               // optional per-column flag; marks synthetic collection _doc slots independent of SELECT * visibility
+	syntheticDocSlots map[string]int       // maps source prefix ("" / alias / tableName) -> synthetic raw-doc slot index, outside colIndex
 	asPGArrayCols     []bool               // optional per-column flag; columns backed by SQL array types format in PG array text
 	asJSONBCols       []bool               // optional per-column flag; columns backed by JSONB expressions/columns
 	decodedJSONCols   []bool               // optional per-column flag; columns carrying decoded JSON values (excludes CAST(... AS JSONB) text)
@@ -956,20 +957,29 @@ func newMemTable(cols []string) *memTable {
 	}
 }
 
-func buildAliasedColIndex(cols []string, alias, tableName string) (map[string]int, map[string]bool) {
+func buildAliasedColIndexExcluding(cols []string, syntheticDocCols []bool, alias, tableName string) (map[string]int, map[string]bool) {
 	hasAlias := alias != ""
 	hasTable := tableName != "" && tableName != alias
 	keysPerCol := 1
 	totalQualLen := 0
+	isSyntheticRaw := func(i int, c string) bool {
+		return i < len(syntheticDocCols) && syntheticDocCols[i] && c == memTableRawDocCol
+	}
 	if hasAlias {
 		keysPerCol++
-		for _, c := range cols {
+		for i, c := range cols {
+			if isSyntheticRaw(i, c) {
+				continue
+			}
 			totalQualLen += len(alias) + 1 + len(c)
 		}
 	}
 	if hasTable {
 		keysPerCol++
-		for _, c := range cols {
+		for i, c := range cols {
+			if isSyntheticRaw(i, c) {
+				continue
+			}
 			totalQualLen += len(tableName) + 1 + len(c)
 		}
 	}
@@ -977,7 +987,10 @@ func buildAliasedColIndex(cols []string, alias, tableName string) (map[string]in
 	if totalQualLen > 0 {
 		var sb strings.Builder
 		sb.Grow(totalQualLen)
-		for _, c := range cols {
+		for i, c := range cols {
+			if isSyntheticRaw(i, c) {
+				continue
+			}
 			if hasAlias {
 				sb.WriteString(alias)
 				sb.WriteByte('.')
@@ -995,6 +1008,9 @@ func buildAliasedColIndex(cols []string, alias, tableName string) (map[string]in
 	idx := make(map[string]int, len(cols)*keysPerCol)
 	off := 0
 	for i, c := range cols {
+		if isSyntheticRaw(i, c) {
+			continue
+		}
 		if _, exists := idx[c]; !exists {
 			idx[c] = i
 		}
@@ -1032,6 +1048,10 @@ func buildAliasedColIndex(cols []string, alias, tableName string) (map[string]in
 	return idx, roots
 }
 
+func buildAliasedColIndex(cols []string, alias, tableName string) (map[string]int, map[string]bool) {
+	return buildAliasedColIndexExcluding(cols, nil, alias, tableName)
+}
+
 func newAliasedMemTable(cols []string, alias, tableName string) *memTable {
 	idx, roots := buildAliasedColIndex(cols, alias, tableName)
 	return &memTable{
@@ -1042,13 +1062,42 @@ func newAliasedMemTable(cols []string, alias, tableName string) *memTable {
 }
 
 func (t *memTable) cloneWithAlias(alias, tableName string) *memTable {
-	idx, roots := buildAliasedColIndex(t.columns, alias, tableName)
+	idx, roots := buildAliasedColIndexExcluding(t.columns, t.syntheticDocCols, alias, tableName)
+	var synSlots map[string]int
+	if len(t.syntheticDocSlots) > 0 || len(t.syntheticDocCols) > 0 {
+		synSlots = make(map[string]int, len(t.syntheticDocSlots)+3)
+		for k, v := range t.syntheticDocSlots {
+			synSlots[k] = v
+		}
+		if defaultSlot, ok := synSlots[""]; ok {
+			if alias != "" {
+				synSlots[alias] = defaultSlot
+			}
+			if tableName != "" {
+				synSlots[tableName] = defaultSlot
+			}
+		} else {
+			for i, isSyn := range t.syntheticDocCols {
+				if isSyn {
+					synSlots[""] = i
+					if alias != "" {
+						synSlots[alias] = i
+					}
+					if tableName != "" {
+						synSlots[tableName] = i
+					}
+					break
+				}
+			}
+		}
+	}
 	return &memTable{
 		columns:           t.columns,
 		populateCols:      t.populateCols,
 		recordSlots:       t.recordIndex(alias, tableName),
 		hidden:            t.hidden,
 		syntheticDocCols:  t.syntheticDocCols,
+		syntheticDocSlots: synSlots,
 		asPGArrayCols:     t.asPGArrayCols,
 		asJSONBCols:       t.asJSONBCols,
 		decodedJSONCols:   t.decodedJSONCols,
@@ -1118,6 +1167,12 @@ func normalizeDerivedMemTable(tbl *memTable, stmt *SelectStmt) *memTable {
 	out := newMemTable(cols)
 	out.hidden = tbl.hidden
 	out.syntheticDocCols = tbl.syntheticDocCols
+	out.syntheticDocSlots = tbl.syntheticDocSlots
+	for i, isSyn := range out.syntheticDocCols {
+		if isSyn && i < len(out.columns) && out.columns[i] == memTableRawDocCol && out.colIndex[memTableRawDocCol] == i {
+			delete(out.colIndex, memTableRawDocCol)
+		}
+	}
 	out.inheritColumnMetadata(tbl)
 	out.rootAliases = tbl.rootAliases
 	out.hasDeclaredDocCol = tbl.hasDeclaredDocCol
@@ -1147,6 +1202,9 @@ func (t *memTable) resolvePath(path string) (slot int, subPath string, ok bool) 
 	// to that source (qualified colIndex entries checked above, or its _doc slot
 	// if present). Never fall back to an unqualified column from another source.
 	if t.rootAliases[parts[0]] {
+		if docSlot, ok := t.resolveSyntheticDocSlot(parts[0]); ok {
+			return docSlot, strings.Join(parts[1:], "."), true
+		}
 		if docSlot, exists := t.colIndex[parts[0]+"._doc"]; exists {
 			return docSlot, strings.Join(parts[1:], "."), true
 		}
@@ -1177,6 +1235,10 @@ func (t *memTable) isDeclaredDocColumn() bool {
 // whole-document "doc" shorthand from a regular column named "doc".
 const memTableRawDocCol = "\x00__raw_doc"
 
+func (t *memTable) isSyntheticRawDocCol(idx int) bool {
+	return t != nil && idx >= 0 && idx < len(t.syntheticDocCols) && t.syntheticDocCols[idx] && idx < len(t.columns) && t.columns[idx] == memTableRawDocCol
+}
+
 func (t *memTable) markSyntheticDocSlot(idx int) {
 	if t == nil || idx < 0 {
 		return
@@ -1187,20 +1249,88 @@ func (t *memTable) markSyntheticDocSlot(idx int) {
 		t.syntheticDocCols = grown
 	}
 	t.syntheticDocCols[idx] = true
+	if t.syntheticDocSlots == nil {
+		t.syntheticDocSlots = make(map[string]int, 3)
+	}
+	t.syntheticDocSlots[""] = idx
+	if idx < len(t.columns) && t.columns[idx] == memTableRawDocCol && t.colIndex != nil {
+		if cur, ok := t.colIndex[memTableRawDocCol]; ok && cur == idx {
+			delete(t.colIndex, memTableRawDocCol)
+		}
+	}
+}
+
+func joinSyntheticDocSlots(left, right *memTable, leftAlias, leftTable, rightAlias, rightTable string) map[string]int {
+	if left == nil && right == nil {
+		return nil
+	}
+	nLeft := 0
+	if left != nil {
+		nLeft = len(left.columns)
+	}
+	var out map[string]int
+	ensure := func() {
+		if out == nil {
+			out = make(map[string]int, 4)
+		}
+	}
+	if left != nil {
+		for k, v := range left.syntheticDocSlots {
+			ensure()
+			out[k] = v
+		}
+		if def, ok := left.syntheticDocSlots[""]; ok {
+			if leftAlias != "" {
+				ensure()
+				out[leftAlias] = def
+			}
+			if leftTable != "" {
+				ensure()
+				if _, exists := out[leftTable]; !exists {
+					out[leftTable] = def
+				}
+			}
+		}
+	}
+	if right != nil {
+		for k, v := range right.syntheticDocSlots {
+			ensure()
+			if k == "" {
+				if _, exists := out[""]; !exists {
+					out[""] = nLeft + v
+				}
+				continue
+			}
+			if _, exists := out[k]; !exists {
+				out[k] = nLeft + v
+			}
+		}
+		if def, ok := right.syntheticDocSlots[""]; ok {
+			if rightAlias != "" {
+				ensure()
+				out[rightAlias] = nLeft + def
+			}
+			if rightTable != "" {
+				ensure()
+				if _, exists := out[rightTable]; !exists {
+					out[rightTable] = nLeft + def
+				}
+			}
+		}
+	}
+	return out
 }
 
 func (t *memTable) resolveSyntheticDocSlot(prefix string) (int, bool) {
 	if t == nil {
 		return -1, false
 	}
-	rawKey := memTableRawDocCol
+	if slot, ok := t.syntheticDocSlots[prefix]; ok && slot >= 0 && slot < len(t.syntheticDocCols) && t.syntheticDocCols[slot] {
+		return slot, true
+	}
 	docKey := "_doc"
 	if prefix != "" {
-		rawKey = prefix + "." + memTableRawDocCol
 		docKey = prefix + "._doc"
-	}
-	if rawSlot, ok := t.colIndex[rawKey]; ok && rawSlot >= 0 && rawSlot < len(t.syntheticDocCols) && t.syntheticDocCols[rawSlot] {
-		return rawSlot, true
 	}
 	if docSlot, ok := t.colIndex[docKey]; ok && docSlot >= 0 && docSlot < len(t.syntheticDocCols) && t.syntheticDocCols[docSlot] {
 		return docSlot, true
@@ -3201,6 +3331,7 @@ func (ec *extendedExecCtx) applyMemUnnest(src *memTable, u *UnnestClause) (*memT
 		recordSlots:       src.recordSlots,
 		hidden:            outHidden,
 		syntheticDocCols:  outSyntheticDocCols,
+		syntheticDocSlots: src.syntheticDocSlots,
 		asPGArrayCols:     outAsPGArrayCols,
 		asJSONBCols:       outAsJSONBCols,
 		decodedJSONCols:   outDecodedJSONCols,
@@ -3542,6 +3673,9 @@ func (ec *extendedExecCtx) execMemJoin(
 	}
 	// Register qualified names for current left/right sources so they never collide.
 	for i, c := range left.columns {
+		if left.isSyntheticRawDocCol(i) {
+			continue
+		}
 		if leftAlias != "" {
 			colIdx[leftAlias+"."+c] = i
 		}
@@ -3550,6 +3684,9 @@ func (ec *extendedExecCtx) execMemJoin(
 		}
 	}
 	for i, c := range right.columns {
+		if right.isSyntheticRawDocCol(i) {
+			continue
+		}
 		if rightAlias != "" {
 			colIdx[rightAlias+"."+c] = nLeft + i
 		}
@@ -3561,11 +3698,17 @@ func (ec *extendedExecCtx) execMemJoin(
 	}
 	// Register unqualified names (left first, then right if not colliding).
 	for i, c := range left.columns {
+		if left.isSyntheticRawDocCol(i) {
+			continue
+		}
 		if _, exists := colIdx[c]; !exists {
 			colIdx[c] = i
 		}
 	}
 	for i, c := range right.columns {
+		if right.isSyntheticRawDocCol(i) {
+			continue
+		}
 		if _, exists := colIdx[c]; !exists {
 			colIdx[c] = nLeft + i
 		}
@@ -3597,6 +3740,7 @@ func (ec *extendedExecCtx) execMemJoin(
 			recordSlots:       joinRecordIndexes(left, right),
 			hidden:            joinColumnMetadata(left.hidden, right.hidden, nLeft, nRight),
 			syntheticDocCols:  joinColumnMetadata(left.syntheticDocCols, right.syntheticDocCols, nLeft, nRight),
+			syntheticDocSlots: joinSyntheticDocSlots(left, right, leftAlias, leftTable, rightAlias, j.Table),
 			asPGArrayCols:     joinColumnMetadata(left.asPGArrayCols, right.asPGArrayCols, nLeft, nRight),
 			asJSONBCols:       joinColumnMetadata(left.asJSONBCols, right.asJSONBCols, nLeft, nRight),
 			decodedJSONCols:   joinColumnMetadata(left.decodedJSONCols, right.decodedJSONCols, nLeft, nRight),

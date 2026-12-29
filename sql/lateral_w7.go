@@ -743,6 +743,9 @@ func buildLateralJoinedSchema(left *memTable, leftAlias, leftTable string, right
 		}
 	}
 	for i, c := range left.columns {
+		if left.isSyntheticRawDocCol(i) {
+			continue
+		}
 		if leftAlias != "" {
 			colIdx[leftAlias+"."+c] = i
 		}
@@ -751,6 +754,9 @@ func buildLateralJoinedSchema(left *memTable, leftAlias, leftTable string, right
 		}
 	}
 	for i, c := range right.columns {
+		if right.isSyntheticRawDocCol(i) {
+			continue
+		}
 		if rightAlias != "" {
 			colIdx[rightAlias+"."+c] = nLeft + i
 		}
@@ -761,11 +767,17 @@ func buildLateralJoinedSchema(left *memTable, leftAlias, leftTable string, right
 		}
 	}
 	for i, c := range left.columns {
+		if left.isSyntheticRawDocCol(i) {
+			continue
+		}
 		if _, exists := colIdx[c]; !exists {
 			colIdx[c] = i
 		}
 	}
 	for i, c := range right.columns {
+		if right.isSyntheticRawDocCol(i) {
+			continue
+		}
 		if _, exists := colIdx[c]; !exists {
 			colIdx[c] = nLeft + i
 		}
@@ -788,6 +800,7 @@ func buildLateralJoinedSchema(left *memTable, leftAlias, leftTable string, right
 		recordSlots:       joinRecordIndexes(left, right),
 		hidden:            joinColumnMetadata(left.hidden, right.hidden, nLeft, nRight),
 		syntheticDocCols:  joinColumnMetadata(left.syntheticDocCols, right.syntheticDocCols, nLeft, nRight),
+		syntheticDocSlots: joinSyntheticDocSlots(left, right, leftAlias, leftTable, rightAlias, rightTable),
 		asPGArrayCols:     joinColumnMetadata(left.asPGArrayCols, right.asPGArrayCols, nLeft, nRight),
 		asJSONBCols:       joinColumnMetadata(left.asJSONBCols, right.asJSONBCols, nLeft, nRight),
 		decodedJSONCols:   joinColumnMetadata(left.decodedJSONCols, right.decodedJSONCols, nLeft, nRight),

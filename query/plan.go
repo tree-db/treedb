@@ -173,6 +173,10 @@ type LookupSpec struct {
 	// "_id" key) so JSON arrow/extract operations on reserved metadata names
 	// read only real document keys while ordinary alias._id stays intact.
 	RawDocAs string
+	// RawDocFields optionally restricts RawDocAs to only the listed literal
+	// top-level document paths (without injecting synthetic _id/_score metadata).
+	// When empty and RawDocAs is set, the full raw document is decoded.
+	RawDocFields []string
 }
 
 // NamedExpr pairs an output alias with an expression.

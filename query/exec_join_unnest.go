@@ -649,7 +649,7 @@ func (cp *CompiledPlan) applyLookup(
 				}
 			}
 			if needRawDoc {
-				rawObj, err = decodeDocumentAsObjectOpts(docFmt, nil, scratch.DocBuf, mat, scratch, cp.opts.NullSemantics == NullSemanticsMongo, false)
+				rawObj, err = decodeLookupRawDoc(docFmt, scratch.DocBuf, spec.RawDocFields, mat, scratch, cp.opts.NullSemantics == NullSemanticsMongo)
 				if err != nil {
 					return nil, err
 				}
@@ -832,11 +832,13 @@ func (cp *CompiledPlan) applyLookup(
 							scratch.RowArena.Reset()
 							continue
 						}
-						rawObj, err = decodeDocumentAsObjectOpts(rowFmt, nil, scratch.DocBuf, mat, scratch, cp.opts.NullSemantics == NullSemanticsMongo, false)
+						rawObj, err = decodeLookupRawDoc(rowFmt, scratch.DocBuf, spec.RawDocFields, mat, scratch, cp.opts.NullSemantics == NullSemanticsMongo)
 						if err != nil {
 							return nil, err
 						}
-						stats.FullDocsMaterialized++
+						if len(spec.RawDocFields) == 0 {
+							stats.FullDocsMaterialized++
+						}
 					}
 				} else {
 					if cp.opts.MaxScanDocs > 0 && stats.PrimaryDocsRead >= cp.opts.MaxScanDocs {
@@ -875,7 +877,7 @@ func (cp *CompiledPlan) applyLookup(
 						return nil, err
 					}
 					if needRawDoc {
-						rawObj, err = decodeDocumentAsObjectOpts(docFmt, nil, scratch.DocBuf, mat, scratch, cp.opts.NullSemantics == NullSemanticsMongo, false)
+						rawObj, err = decodeLookupRawDoc(docFmt, scratch.DocBuf, spec.RawDocFields, mat, scratch, cp.opts.NullSemantics == NullSemanticsMongo)
 						if err != nil {
 							return nil, err
 						}
@@ -1071,11 +1073,11 @@ func (cp *CompiledPlan) applyLookup(
 					}
 					var rawObj Value
 					if needRawDoc {
-						rawObj, err = decodeDocumentAsObjectOpts(foreignFmt, nil, rec.Document, mat, scratch, cp.opts.NullSemantics == NullSemanticsMongo, false)
+						rawObj, err = decodeLookupRawDoc(foreignFmt, rec.Document, spec.RawDocFields, mat, scratch, cp.opts.NullSemantics == NullSemanticsMongo)
 						if err != nil {
 							return err
 						}
-						if !needFullObj {
+						if !needFullObj && len(spec.RawDocFields) == 0 {
 							localFullMats++
 						}
 					}
@@ -1605,6 +1607,52 @@ func (cp *CompiledPlan) tryLookupColumnarSemiJoin(
 		mergedMatches = append(mergedMatches, wm...)
 	}
 	return mergedMatches, true, nil
+}
+
+func decodeLookupRawDoc(
+	format collections.DocumentFormat,
+	rawDoc []byte,
+	fields []string,
+	mat *collections.StoredDocumentJSONMaterializer,
+	scratch *ExecutorScratch,
+	decodeExtJSON bool,
+) (Value, error) {
+	if len(fields) == 0 {
+		return decodeDocumentAsObjectOpts(format, nil, rawDoc, mat, scratch, decodeExtJSON, false)
+	}
+	hasNested := false
+	for _, fn := range fields {
+		if strings.Contains(fn, ".") {
+			hasNested = true
+			break
+		}
+	}
+	if !hasNested {
+		kv := make([]Value, 0, len(fields)*2)
+		for _, fn := range fields {
+			fv, err := extractStructuredFieldValue(format, rawDoc, fn, mat, scratch, decodeExtJSON)
+			if err != nil {
+				return Value{}, err
+			}
+			if fv.Kind == KindMissing {
+				continue
+			}
+			kv = append(kv, StringValue(fn), CloneValueOwned(fv))
+		}
+		return ObjectValue(kv), nil
+	}
+	var root []Value
+	for _, fn := range fields {
+		fv, err := extractStructuredFieldValue(format, rawDoc, fn, mat, scratch, decodeExtJSON)
+		if err != nil {
+			return Value{}, err
+		}
+		if fv.Kind == KindMissing {
+			continue
+		}
+		root = setNestedObjectField(root, strings.Split(fn, "."), CloneValueOwned(fv))
+	}
+	return ObjectValue(root), nil
 }
 
 func buildProjectedForeignObject(fields []string, vals []Value) Value {

@@ -7055,10 +7055,28 @@ func postJoinUnnestNeedsExtended(stmt *SelectStmt, u *UnnestClause) bool {
 	return false
 }
 
+// joinHasLiteralPathSeparatorKey reports whether an equality JOIN ON operand
+// contains a literal '.' or '\' within a single identifier segment. Native
+// LookupSpec takes flattened projector paths, so these joins route to the
+// segment-aware extended hash join (which compiles equalityKeys() directly).
+func joinHasLiteralPathSeparatorKey(j *JoinClause) bool {
+	if j == nil {
+		return false
+	}
+	l, r := j.equalityKeys()
+	if l != nil && segmentsHavePathSeparator(l.Parts) {
+		return true
+	}
+	if r != nil && segmentsHavePathSeparator(r.Parts) {
+		return true
+	}
+	return false
+}
+
 // appendOnJoin attaches an ON-based join; later joins chain left-associatively
 // through ExtraJoins, which execMemJoin applies to the accumulated source.
 func appendOnJoin(stmt *SelectStmt, j *JoinClause) {
-	if j.IsRight || j.IsFull || j.Subquery != nil || j.TableFunc != nil || j.OnExpr != nil || stmt.Join != nil || j.Lateral {
+	if j.IsRight || j.IsFull || j.Subquery != nil || j.TableFunc != nil || j.OnExpr != nil || stmt.Join != nil || j.Lateral || joinHasLiteralPathSeparatorKey(j) {
 		stmt.HasExtended = true
 	}
 	if stmt.Join == nil {

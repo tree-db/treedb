@@ -320,7 +320,8 @@ func (c *selectCompiler) buildPlan() (query.QueryPlan, error) {
 		if j.OnExpr != nil {
 			return plan, fmt.Errorf("%w: general JOIN ON conditions require execution via database/sql rather than CompileSelect", ErrUnsupportedSQL)
 		}
-		localField, foreignField, err := c.resolveJoinOn(j.LeftField, j.RightField)
+		leftID, rightID := j.equalityKeys()
+		localField, foreignField, err := c.resolveJoinOnIdents(leftID, rightID)
 		if err != nil {
 			return plan, err
 		}
@@ -611,31 +612,37 @@ func (c *selectCompiler) buildPlan() (query.QueryPlan, error) {
 		// Check if this SELECT item is a direct reference to a joined foreign field (e.g. u.name).
 		// When DISTINCT is set, project individual expressions directly so deduplication
 		// compares only visible SQL columns rather than the hidden joined object.
+		// Also skip this fast path when any foreign field segment contains '.' or '\' so
+		// literal dotted/backslash keys flow through lowerExprWithGroup (JSON_EXTRACT_KEYS)
+		// and recordJoinFieldSegments consistently (including ORDER BY alias/position).
 		if c.joinAlias != "" && !c.hasAgg && !c.stmt.Distinct {
-			if fField, ok := c.matchJoinField(item.Expr); ok {
-				if _, needsDecode := rowSchemaArrayReadDecodeTarget(c.joinSchema, fField); !needsDecode {
-					c.recordJoinField(fField)
-					srcIdx := ensureJoinObjCol()
-					outIdx := len(c.outColumns)
-					c.outColumns = append(c.outColumns, colName)
-					if rowSchemaHasArrayCol(c.joinSchema, fField) {
-						markAsPGArrayCol(&c.asPGArrayCols, outIdx)
-					} else if rowSchemaHasJSONBCol(c.joinSchema, fField) {
-						markAsPGArrayCol(&c.asJSONBCols, outIdx)
-						markAsPGArrayCol(&c.decodedJSONCols, outIdx)
+			if id, ok := item.Expr.(*IdentExpr); ok {
+				if fSegs, ok := c.matchJoinFieldSegments(id); ok && !segmentsHavePathSeparator(fSegs) {
+					fField := strings.Join(fSegs, ".")
+					if _, needsDecode := rowSchemaArrayReadDecodeTarget(c.joinSchema, fField); !needsDecode {
+						c.recordJoinField(fField)
+						srcIdx := ensureJoinObjCol()
+						outIdx := len(c.outColumns)
+						c.outColumns = append(c.outColumns, colName)
+						if rowSchemaHasArrayCol(c.joinSchema, fField) {
+							markAsPGArrayCol(&c.asPGArrayCols, outIdx)
+						} else if rowSchemaHasJSONBCol(c.joinSchema, fField) {
+							markAsPGArrayCol(&c.asJSONBCols, outIdx)
+							markAsPGArrayCol(&c.decodedJSONCols, outIdx)
+						}
+						jExpr := query.Field(c.joinAlias + "." + fField)
+						c.outColExprs = append(c.outColExprs, jExpr)
+						c.outColIsVecDist = append(c.outColIsVecDist, false)
+						c.joinExtracts = append(c.joinExtracts, joinFieldExtract{
+							OutColIdx:    outIdx,
+							SourceColIdx: srcIdx,
+							Field:        fField,
+						})
+						if item.Alias != "" {
+							c.registerSelectAlias(item.Alias, jExpr, false)
+						}
+						continue
 					}
-					jExpr := query.Field(c.joinAlias + "." + fField)
-					c.outColExprs = append(c.outColExprs, jExpr)
-					c.outColIsVecDist = append(c.outColIsVecDist, false)
-					c.joinExtracts = append(c.joinExtracts, joinFieldExtract{
-						OutColIdx:    outIdx,
-						SourceColIdx: srcIdx,
-						Field:        fField,
-					})
-					if item.Alias != "" {
-						c.registerSelectAlias(item.Alias, jExpr, false)
-					}
-					continue
 				}
 			}
 		}
@@ -929,12 +936,55 @@ func (c *selectCompiler) stripPrimaryPrefix(path string) string {
 	return path
 }
 
+func segmentsHavePathSeparator(segs []string) bool {
+	for _, s := range segs {
+		if strings.IndexByte(s, '.') >= 0 || strings.IndexByte(s, '\\') >= 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func (c *selectCompiler) matchesPrimaryQualifier(parts []string) bool {
+	if len(parts) < 2 {
+		return false
+	}
+	if c.primaryAlias != "" && parts[0] == c.primaryAlias {
+		return true
+	}
+	if c.joinAlias != "" && parts[0] == c.joinAlias {
+		return false
+	}
+	if c.unnestAlias != "" && parts[0] == c.unnestAlias {
+		return false
+	}
+	if c.primaryTable != "" {
+		if parts[0] == c.primaryTable {
+			return true
+		}
+		if strings.Contains(c.primaryTable, ".") {
+			if len(parts) >= 3 && parts[0]+"."+parts[1] == c.primaryTable {
+				return true
+			}
+		} else if len(parts) >= 3 && strings.EqualFold(parts[0], "public") && parts[1] == c.primaryTable {
+			return true
+		}
+	}
+	return false
+}
+
 func (c *selectCompiler) matchJoinFieldSegments(id *IdentExpr) ([]string, bool) {
 	if id == nil || len(id.Parts) < 2 {
 		return nil, false
 	}
 	if c.joinAlias != "" && id.Parts[0] == c.joinAlias {
 		return id.Parts[1:], true
+	}
+	// Explicit primary alias or primary table qualification takes precedence
+	// over falling back to the physical joined table name (e.g. primary aliased
+	// as "public" or self-join SELECT public.t.id FROM t AS l JOIN t AS r).
+	if c.matchesPrimaryQualifier(id.Parts) {
+		return nil, false
 	}
 	if c.isForeignPrefix(id.Parts[0]) {
 		return id.Parts[1:], true
@@ -1008,40 +1058,27 @@ func (c *selectCompiler) recordJoinField(field string) {
 	}
 }
 
-func (c *selectCompiler) resolveJoinOn(left, right string) (localField, foreignField string, err error) {
-	isForeign := func(path string) (string, bool) {
-		if c.joinAlias != "" && strings.HasPrefix(path, c.joinAlias+".") {
-			return path[len(c.joinAlias)+1:], true
-		}
-		// Check explicit local alias before falling back to physical join table name (self-join support).
-		if c.primaryAlias != "" && strings.HasPrefix(path, c.primaryAlias+".") {
-			return "", false
-		}
-		if c.joinTable != "" {
-			if strings.HasPrefix(path, c.joinTable+".") {
-				return path[len(c.joinTable)+1:], true
-			}
-			if !strings.Contains(c.joinTable, ".") && len(path) > 7 && strings.EqualFold(path[:7], "public.") {
-				rest := path[7:]
-				if strings.HasPrefix(rest, c.joinTable+".") {
-					return rest[len(c.joinTable)+1:], true
-				}
-			}
-		}
-		return "", false
-	}
-	leftFF, leftIsForeign := isForeign(left)
-	rightFF, rightIsForeign := isForeign(right)
+func (c *selectCompiler) resolveJoinOnIdents(leftID, rightID *IdentExpr) (localField, foreignField string, err error) {
+	leftFF, leftIsForeign := c.matchJoinFieldSegments(leftID)
+	rightFF, rightIsForeign := c.matchJoinFieldSegments(rightID)
 	if leftIsForeign && rightIsForeign {
-		return "", "", fmt.Errorf("%w: JOIN ON must reference one local and one foreign operand (got %s = %s)", ErrUnsupportedSQL, left, right)
+		return "", "", fmt.Errorf("%w: JOIN ON must reference one local and one foreign operand (got %s = %s)", ErrUnsupportedSQL, leftID.Path(), rightID.Path())
 	}
-	if rightIsForeign {
-		return c.stripPrimaryPrefix(left), rightFF, nil
+	var localSegs, foreignSegs []string
+	switch {
+	case rightIsForeign:
+		localSegs = c.stripPrimaryParts(leftID.Parts)
+		foreignSegs = rightFF
+	case leftIsForeign:
+		localSegs = c.stripPrimaryParts(rightID.Parts)
+		foreignSegs = leftFF
+	default:
+		return "", "", fmt.Errorf("%w: JOIN ON must reference joined table %q (got %s = %s)", ErrSyntax, c.joinAlias, leftID.Path(), rightID.Path())
 	}
-	if leftIsForeign {
-		return c.stripPrimaryPrefix(right), leftFF, nil
+	if segmentsHavePathSeparator(localSegs) || segmentsHavePathSeparator(foreignSegs) {
+		return "", "", fmt.Errorf("%w: JOIN ON keys with literal path separators require execution via database/sql rather than CompileSelect", ErrUnsupportedSQL)
 	}
-	return "", "", fmt.Errorf("%w: JOIN ON must reference joined table %q (got %s = %s)", ErrSyntax, c.joinAlias, left, right)
+	return strings.Join(localSegs, "."), strings.Join(foreignSegs, "."), nil
 }
 
 func (c *selectCompiler) lowerWhere(e Expr) (*query.Expr, error) {
@@ -1332,6 +1369,21 @@ func (c *selectCompiler) lowerExprWithGroup(e Expr, inPostGroup bool, groupKeyNa
 		parts := c.stripPrimaryParts(n.Parts)
 		if c.unnestAlias != "" && c.unnestDecodeTarget != "" && len(parts) == 1 && parts[0] == c.unnestAlias {
 			return query.Call("CAST", query.Field(parts[0]), query.Lit(query.StringValue(c.unnestDecodeTarget))), nil
+		}
+		// If an explicitly primary-qualified path starts with the same name as
+		// a Lookup or Unnest virtual alias (e.g. `SELECT public.rhs."a.b" FROM
+		// lhs AS public JOIN rhs`), reading `query.Field("rhs.a\\.b")` would be
+		// shadowed by activeVirtual["rhs"] in query.Compile. Extract directly
+		// from the primary document "_doc" with literal key segments instead.
+		if len(parts) > 0 && c.matchesPrimaryQualifier(n.Parts) &&
+			((c.joinAlias != "" && parts[0] == c.joinAlias) || (c.unnestAlias != "" && parts[0] == c.unnestAlias)) {
+			baseExpr := makeJSONExtractKeysExpr(query.Field("_doc"), parts)
+			if len(parts) == 1 {
+				if castTarget, needsDecode := rowSchemaArrayReadDecodeTarget(c.meta.Options.RowSchema, parts[0]); needsDecode {
+					return query.Call("CAST", baseExpr, query.Lit(query.StringValue(castTarget))), nil
+				}
+			}
+			return baseExpr, nil
 		}
 		if len(parts) == 1 {
 			if castTarget, needsDecode := rowSchemaArrayReadDecodeTarget(c.meta.Options.RowSchema, parts[0]); needsDecode {
@@ -2599,12 +2651,33 @@ func (c *selectCompiler) stripPrimaryParts(parts []string) []string {
 }
 
 func (c *selectCompiler) resolveIdentProjectorPath(id *IdentExpr) string {
-	parts := c.stripPrimaryParts(id.Parts)
-	if len(parts) > 1 && (c.isForeignPrefix(parts[0]) ||
-		(c.unnestAlias != "" && parts[0] == c.unnestAlias) ||
-		(c.joinTable != "" && !strings.Contains(c.joinTable, ".") && len(parts) >= 3 && strings.EqualFold(parts[0], "public") && parts[1] == c.joinTable)) {
+	if id == nil || len(id.Parts) == 0 {
+		return ""
+	}
+	// Bare foreign table/alias or unnest alias reference (e.g. SELECT rhs FROM l JOIN rhs AS r):
+	// resolve directly to the join/unnest alias before primary column escaping.
+	if len(id.Parts) == 1 {
+		if (c.joinAlias != "" && id.Parts[0] == c.joinAlias) || c.isForeignPrefix(id.Parts[0]) {
+			return c.joinAlias
+		}
+		if c.unnestAlias != "" && id.Parts[0] == c.unnestAlias {
+			return c.unnestAlias
+		}
+		if metaHasDeclaredColumn(c.meta, id.Parts[0]) {
+			return escapeRowFieldProjectorPath(id.Parts[0])
+		}
+		return escapeRowFieldProjectorPathForMeta(c.meta, id.Parts[0])
+	}
+	// Multi-part identifier: resolve table qualification BEFORE stripping the
+	// primary prefix so an explicitly primary-qualified path like l.rhs."a.b"
+	// is never reclassified as a foreign reference after stripping "l".
+	if _, isForeign := c.matchJoinFieldSegments(id); isForeign {
 		return c.stripPrimaryPrefix(id.Path())
 	}
+	if c.unnestAlias != "" && id.Parts[0] == c.unnestAlias {
+		return c.stripPrimaryPrefix(id.Path())
+	}
+	parts := c.stripPrimaryParts(id.Parts)
 	if len(parts) == 1 {
 		if metaHasDeclaredColumn(c.meta, parts[0]) {
 			return escapeRowFieldProjectorPath(parts[0])

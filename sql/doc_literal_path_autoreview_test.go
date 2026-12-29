@@ -2101,3 +2101,179 @@ func TestDocLiteralPath_NestedJSONDistinctFromQuotedDottedColumnAndJoinBoundarie
 			extSumR, extSumLit, extAggR, extAggLit)
 	}
 }
+
+func TestDocLiteralPath_JoinDirectProjOnKeyQualifierPrecedenceAndBareForeign(t *testing.T) {
+	mgr, cleanup := openTestManager(t)
+	defer cleanup()
+	db := tdbsql.OpenDB(mgr)
+	defer func() { _ = db.Close() }()
+
+	// Create lhs and rhs where rhs has BOTH literal "a.b" and nested {"a":{"b":...}}
+	// with distinct values, and lhs has a local field named `rhs` holding {"a.b":...}
+	// and {"a":{"b":...}} as well as literal "a.b" and nested {"a":{"b":...}}.
+	if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+		Name: "jlit_lhs",
+		Options: collections.CollectionOptions{
+			Engine:         collections.EngineDocument,
+			DocumentFormat: collections.DocumentFormatJSON,
+		},
+	}); err != nil {
+		t.Fatalf("CreateCollection jlit_lhs: %v", err)
+	}
+	if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+		Name: "jlit_rhs",
+		Options: collections.CollectionOptions{
+			Engine:         collections.EngineDocument,
+			DocumentFormat: collections.DocumentFormatJSON,
+		},
+	}); err != nil {
+		t.Fatalf("CreateCollection jlit_rhs: %v", err)
+	}
+	lCol, _ := mgr.OpenCollection("jlit_lhs")
+	rCol, _ := mgr.OpenCollection("jlit_rhs")
+	if _, err := lCol.Insert([]byte("l1"), []byte(`{"id":1,"fk":100,"a.b":100,"a":{"b":999},"jlit_rhs":{"a.b":"local_lit_1","a":{"b":"local_nested_1"}},"tag":"lhs_1"}`)); err != nil {
+		t.Fatalf("Insert l1: %v", err)
+	}
+	if _, err := lCol.Insert([]byte("l2"), []byte(`{"id":2,"fk":200,"a.b":200,"a":{"b":999},"jlit_rhs":{"a.b":"local_lit_2","a":{"b":"local_nested_2"}},"tag":"lhs_2"}`)); err != nil {
+		t.Fatalf("Insert l2: %v", err)
+	}
+	if _, err := rCol.Insert([]byte("r1"), []byte(`{"id":100,"a.b":100,"a":{"b":999},"val":"rhs_100"}`)); err != nil {
+		t.Fatalf("Insert r1: %v", err)
+	}
+	if _, err := rCol.Insert([]byte("r2"), []byte(`{"id":200,"a.b":200,"a":{"b":999},"val":"rhs_200"}`)); err != nil {
+		t.Fatalf("Insert r2: %v", err)
+	}
+	if _, err := rCol.Insert([]byte("r_wrong"), []byte(`{"id":999,"a.b":777,"a":{"b":100},"val":"wrong_nested_match"}`)); err != nil {
+		t.Fatalf("Insert r_wrong: %v", err)
+	}
+
+	// 1. Direct JOIN projection of r."a.b" (with alias + ORDER BY alias and ORDER BY 1)
+	//    must read literal "a.b" (100, 200), never nested a.b (999).
+	rows, err := db.Query(`
+		SELECT r."a.b" AS x, r.a.b AS y
+		FROM jlit_lhs AS l
+		JOIN jlit_rhs AS r ON l.fk = r.id
+		ORDER BY x DESC
+	`)
+	if err != nil {
+		t.Fatalf("direct JOIN projection r.\"a.b\" ORDER BY alias: %v", err)
+	}
+	type pair struct{ x, y int64 }
+	var gotPairs []pair
+	for rows.Next() {
+		var p pair
+		if err := rows.Scan(&p.x, &p.y); err != nil {
+			rows.Close()
+			t.Fatalf("scan direct JOIN projection: %v", err)
+		}
+		gotPairs = append(gotPairs, p)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		t.Fatalf("rows.Err: %v", err)
+	}
+	wantPairs := []pair{{200, 999}, {100, 999}}
+	if len(gotPairs) != len(wantPairs) || gotPairs[0] != wantPairs[0] || gotPairs[1] != wantPairs[1] {
+		t.Fatalf("direct JOIN projection ORDER BY alias = %+v, want %+v", gotPairs, wantPairs)
+	}
+
+	var firstByPos int64
+	if err := db.QueryRow(`
+		SELECT r."a.b"
+		FROM jlit_lhs AS l
+		JOIN jlit_rhs AS r ON l.fk = r.id
+		ORDER BY 1 ASC
+		LIMIT 1
+	`).Scan(&firstByPos); err != nil {
+		t.Fatalf("direct JOIN projection ORDER BY 1: %v", err)
+	}
+	if firstByPos != 100 {
+		t.Fatalf("direct JOIN projection ORDER BY 1 = %d, want 100", firstByPos)
+	}
+
+	// 2. JOIN ON with literal dotted foreign key `ON l.fk = r."a.b"` and local
+	//    key `ON l."a.b" = r."a.b"` must match literal "a.b" (rhs_100, rhs_200),
+	//    never r_wrong (whose nested a.b is 100 while literal "a.b" is 777).
+	var joinedVal string
+	if err := db.QueryRow(`
+		SELECT r.val
+		FROM jlit_lhs AS l
+		JOIN jlit_rhs AS r ON l.fk = r."a.b"
+		WHERE l.id = 1
+	`).Scan(&joinedVal); err != nil {
+		t.Fatalf("JOIN ON l.fk = r.\"a.b\": %v", err)
+	}
+	if joinedVal != "rhs_100" {
+		t.Fatalf("JOIN ON l.fk = r.\"a.b\" got %q, want rhs_100", joinedVal)
+	}
+	var joinedValBoth string
+	if err := db.QueryRow(`
+		SELECT r.val
+		FROM jlit_lhs AS l
+		JOIN jlit_rhs AS r ON l."a.b" = r."a.b"
+		WHERE l.id = 2
+	`).Scan(&joinedValBoth); err != nil {
+		t.Fatalf("JOIN ON l.\"a.b\" = r.\"a.b\": %v", err)
+	}
+	if joinedValBoth != "rhs_200" {
+		t.Fatalf("JOIN ON l.\"a.b\" = r.\"a.b\" got %q, want rhs_200", joinedValBoth)
+	}
+
+	// 3. Primary-qualified local field named like the joined table (`l.jlit_rhs."a.b"`)
+	//    must stay local and escape `"a.b"` rather than being reclassified as foreign.
+	var localLikeJoin string
+	if err := db.QueryRow(`
+		SELECT l.jlit_rhs."a.b"
+		FROM jlit_lhs AS l
+		JOIN jlit_rhs AS r ON l.fk = r.id
+		WHERE l.id = 1
+	`).Scan(&localLikeJoin); err != nil {
+		t.Fatalf("SELECT l.jlit_rhs.\"a.b\": %v", err)
+	}
+	if localLikeJoin != "local_lit_1" {
+		t.Fatalf("SELECT l.jlit_rhs.\"a.b\" = %q, want local_lit_1", localLikeJoin)
+	}
+
+	// 4. Bare foreign table name (`SELECT jlit_rhs->>'val' FROM jlit_lhs AS l JOIN jlit_rhs AS r`)
+	//    must resolve to the foreign object rather than a missing local column.
+	var bareForeignVal string
+	if err := db.QueryRow(`
+		SELECT jlit_rhs->>'val'
+		FROM jlit_lhs AS l
+		JOIN jlit_rhs AS r ON l.fk = r.id
+		WHERE l.id = 1
+	`).Scan(&bareForeignVal); err != nil {
+		t.Fatalf("SELECT jlit_rhs->>'val': %v", err)
+	}
+	if bareForeignVal != "rhs_100" {
+		t.Fatalf("SELECT jlit_rhs->>'val' = %q, want rhs_100", bareForeignVal)
+	}
+
+	// 5. Primary alias `public` and self-join `public.<table>.<col>` must resolve
+	//    to the primary table rather than falling back to the joined table.
+	var pubAliasLocal string
+	if err := db.QueryRow(`
+		SELECT public.jlit_rhs."a.b"
+		FROM jlit_lhs AS public
+		JOIN jlit_rhs ON public.fk = jlit_rhs.id
+		WHERE public.id = 1
+	`).Scan(&pubAliasLocal); err != nil {
+		t.Fatalf("SELECT public.jlit_rhs.\"a.b\" with primary AS public: %v", err)
+	}
+	if pubAliasLocal != "local_lit_1" {
+		t.Fatalf("primary AS public got %q, want local_lit_1", pubAliasLocal)
+	}
+
+	var selfLeftTag, selfRightTag string
+	if err := db.QueryRow(`
+		SELECT public.jlit_lhs.tag, r.tag
+		FROM jlit_lhs AS l
+		JOIN jlit_lhs AS r ON l.id = r.id - 1
+		WHERE l.id = 1
+	`).Scan(&selfLeftTag, &selfRightTag); err != nil {
+		t.Fatalf("self-join SELECT public.jlit_lhs.tag, r.tag: %v", err)
+	}
+	if selfLeftTag != "lhs_1" || selfRightTag != "lhs_2" {
+		t.Fatalf("self-join got (left=%q, right=%q), want (lhs_1, lhs_2)", selfLeftTag, selfRightTag)
+	}
+}

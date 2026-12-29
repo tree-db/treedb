@@ -537,9 +537,108 @@ func TestRadixZeroCopyHighCore_LayoutAndSlabScaling(t *testing.T) {
 			{"spillTrigger_gt_maxMem", 16, 512, 1 << 30, 2 << 30, math.MaxInt64, 0},
 			{"overflow_workers_parts", math.MaxInt, 1024, 0, 0, math.MaxInt64, 0},
 		} {
-			got := chooseRadixZeroCopyMaxSlabWithInputs(tc.workers, tc.activeParts, tc.maxMem, tc.spillTrigger, tc.goMemLimit)
+			got := chooseRadixZeroCopyMaxSlabWithInputs(tc.workers, tc.activeParts, tc.maxMem, tc.spillTrigger, 0, tc.goMemLimit)
 			if got != tc.want {
 				t.Errorf("%s: got=%d want=%d", tc.name, got, tc.want)
+			}
+		}
+	})
+
+	t.Run("ReservedDictAndLUTHeadroomNeverExceedsMaxMem", func(t *testing.T) {
+		// Regression for Codex P2: dictPinCap and lutMemCap deducted from
+		// store.spillTrigger in execRadixGroupByPass must also be excluded from
+		// available zero-copy slab headroom so spillTrigger + dictPinCap +
+		// lutMemCap + slabBudget <= maxMem.
+		const (
+			mem4GiB  = int64(4) << 30
+			mem64GiB = int64(64) << 30
+		)
+		// 192w x 1024p @ 4 GiB: newRadixSpillStore starts spillTrigger at 3584 MiB
+		// (512 MiB headroom). Deducting 1 GiB dictPinCap lowers spillTrigger to
+		// 2560 MiB, leaving only 512 MiB unreserved headroom (< 768 MiB needed for
+		// 192*1024*4KiB), so zero-copy must disable (0) instead of overshooting 4 GiB.
+		if got := chooseRadixZeroCopyMaxSlabWithReserved(192, 1024, mem4GiB, 2560<<20, 1<<30); got != 0 {
+			t.Fatalf("192x1024@4GiB dictPin=1GiB: got=%d want=0", got)
+		}
+		if got := chooseRadixZeroCopyMaxSlabWithReserved(192, 1024, mem4GiB, 3072<<20, 512<<20); got != 0 {
+			t.Fatalf("192x1024@4GiB lutMem=512MiB: got=%d want=0", got)
+		}
+		if got := chooseRadixZeroCopyMaxSlabWithReserved(192, 1024, mem4GiB, 2048<<20, (1<<30)+(512<<20)); got != 0 {
+			t.Fatalf("192x1024@4GiB dictPin+lutMem=1.5GiB: got=%d want=0", got)
+		}
+
+		// 192w x 1024p @ 64 GiB with both dictPin (16 GiB) and lutMem (8 GiB)
+		// reserved (spillTrigger=32 GiB) still leaves 8 GiB headroom >= 768 MiB.
+		if got := chooseRadixZeroCopyMaxSlabWithReserved(192, 1024, mem64GiB, 32<<30, (16<<30)+(8<<30)); got < radixMemSlabTinyBytes {
+			t.Fatalf("192x1024@64GiB dictPin+lutMem=24GiB: got=%d want>=%d", got, radixMemSlabTinyBytes)
+		}
+
+		// 192w x 512p @ 3 GiB with both dictPin (768 MiB) and lutMem (384 MiB)
+		// reserved (spillTrigger=1408 MiB) leaves 512 MiB headroom >= 384 MiB.
+		if got := chooseRadixZeroCopyMaxSlabWithReserved(192, 512, 3<<30, 1408<<20, (768<<20)+(384<<20)); got != radixMemSlabTinyBytes {
+			t.Fatalf("192x512@3GiB dictPin+lutMem=1152MiB: got=%d want=%d", got, radixMemSlabTinyBytes)
+		}
+
+		// Small-host parity with both dictPin and lutMem reserved.
+		if got := chooseRadixZeroCopyMaxSlabWithReserved(16, 1024, mem4GiB, 2048<<20, (1<<30)+(512<<20)); got != radixMemSlabMedBytes {
+			t.Fatalf("16x1024@4GiB dictPin+lutMem=1.5GiB: got=%d want=%d", got, radixMemSlabMedBytes)
+		}
+
+		// Exhausted headroom via reservedBytes.
+		if got := chooseRadixZeroCopyMaxSlabWithReserved(16, 512, 1<<30, 512<<20, 512<<20); got != 0 {
+			t.Fatalf("exhausted reservedBytes: got=%d want=0", got)
+		}
+
+		// Mirror execRadixGroupByPass spillTrigger + dictPinCap + lutMemCap
+		// accounting across regimes and verify the combined budget never exceeds maxMem.
+		for _, maxMem := range []int64{16 << 20, 2 << 30, 3 << 30, 4 << 30, 6 << 30, 64 << 30} {
+			for _, parts := range []int{512, 1024} {
+				for _, withDict := range []bool{false, true} {
+					for _, withFilter := range []bool{false, true} {
+						store := newRadixSpillStore(parts, maxMem, "")
+						trigger := store.spillTrigger
+						store.Close()
+
+						var dictPinCap, lutMemCap int64
+						if withDict && maxMem >= 4096 {
+							dictPinCap = maxMem / 4
+							if reduced := trigger - dictPinCap; reduced >= 4096 {
+								trigger = reduced
+							} else if maxMem/4 >= 1024 {
+								trigger = maxMem / 4
+							} else {
+								trigger = 1024
+							}
+						}
+						if withFilter {
+							if maxMem >= 8192 {
+								lutMemCap = maxMem / 8
+							} else if maxMem >= 4096 {
+								lutMemCap = maxMem / 4
+							} else {
+								lutMemCap = maxMem
+							}
+							if reduced := trigger - lutMemCap; reduced >= 4096 {
+								trigger = reduced
+							} else if maxMem/4 >= 1024 {
+								trigger = maxMem / 4
+							} else {
+								trigger = 1024
+							}
+						}
+						reserved := dictPinCap + lutMemCap
+						for _, workers := range []int{16, 65, 128, 192} {
+							slab := chooseRadixZeroCopyMaxSlabWithReserved(workers, parts, maxMem, trigger, reserved)
+							if slab > 0 {
+								slabBudget := int64(workers) * int64(parts) * int64(slab)
+								if trigger+reserved+slabBudget > maxMem {
+									t.Errorf("workers=%d parts=%d maxMem=%d dict=%v filter=%v: trigger(%d)+reserved(%d)+slabBudget(%d)=%d > maxMem",
+										workers, parts, maxMem, withDict, withFilter, trigger, reserved, slabBudget, trigger+reserved+slabBudget)
+								}
+							}
+						}
+					}
+				}
 			}
 		}
 	})

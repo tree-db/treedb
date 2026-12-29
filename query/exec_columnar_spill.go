@@ -244,17 +244,25 @@ func chooseRadixPartitionLayout(workers int, maxMem int64) (numParts int, worker
 // pooled chunk size for zero-copy Phase-1 handoff, or 0 when the memory budget
 // is too tight for 4 KiB pooled slabs (falling back to compact staging slabs).
 func chooseRadixZeroCopyMaxSlab(workers, activeParts int, maxMem, spillTrigger int64) int {
+	return chooseRadixZeroCopyMaxSlabWithReserved(workers, activeParts, maxMem, spillTrigger, 0)
+}
+
+// chooseRadixZeroCopyMaxSlabWithReserved is like chooseRadixZeroCopyMaxSlab
+// but also excludes pre-reserved Phase-1 budgets (such as pinned dictionary and
+// pushed-filter LUT caps already deducted from spillTrigger) from available
+// slab headroom so spillTrigger + reservedBytes + slabBudget <= maxMem.
+func chooseRadixZeroCopyMaxSlabWithReserved(workers, activeParts int, maxMem, spillTrigger, reservedBytes int64) int {
 	goMemLimit := int64(math.MaxInt64)
 	if maxMem <= 0 {
 		goMemLimit = debug.SetMemoryLimit(-1)
 	}
-	return chooseRadixZeroCopyMaxSlabWithInputs(workers, activeParts, maxMem, spillTrigger, goMemLimit)
+	return chooseRadixZeroCopyMaxSlabWithInputs(workers, activeParts, maxMem, spillTrigger, reservedBytes, goMemLimit)
 }
 
 // chooseRadixZeroCopyMaxSlabWithInputs computes the zero-copy slab ceiling from
 // explicit inputs (with goMemLimit matching runtime/debug.SetMemoryLimit(-1),
 // where math.MaxInt64 or a negative value indicates no finite memory limit).
-func chooseRadixZeroCopyMaxSlabWithInputs(workers, activeParts int, maxMem, spillTrigger, goMemLimit int64) int {
+func chooseRadixZeroCopyMaxSlabWithInputs(workers, activeParts int, maxMem, spillTrigger, reservedBytes, goMemLimit int64) int {
 	if workers < 1 {
 		workers = 1
 	}
@@ -282,13 +290,21 @@ func chooseRadixZeroCopyMaxSlabWithInputs(workers, activeParts int, maxMem, spil
 		if budget > capBytes {
 			budget = capBytes
 		}
+		headroom := maxMem
 		if spillTrigger > 0 {
-			if spillTrigger >= maxMem {
+			if spillTrigger >= headroom {
 				return 0
 			}
-			if headroom := maxMem - spillTrigger; budget > headroom {
-				budget = headroom
+			headroom -= spillTrigger
+		}
+		if reservedBytes > 0 {
+			if reservedBytes >= headroom {
+				return 0
 			}
+			headroom -= reservedBytes
+		}
+		if budget > headroom {
+			budget = headroom
 		}
 	} else {
 		budget = radixUnboundedZeroCopyBudgetBytes

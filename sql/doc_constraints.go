@@ -363,13 +363,7 @@ func isSameDocUpdateTarget(dc *collections.DocumentConstraints, target string, i
 	if dc == nil {
 		return rhs == target
 	}
-	rhsQuoted := false
-	for _, q := range id.quotedParts {
-		if q {
-			rhsQuoted = true
-			break
-		}
-	}
+	rhsQuoted := len(id.quotedParts) > 0 && id.quotedParts[0]
 	return resolveDocAssignmentColumn(dc, rhs, rhsQuoted) == target
 }
 

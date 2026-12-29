@@ -2293,8 +2293,6 @@ func exprIsJSON(expr Expr, identIsJSON func(*IdentExpr) bool) bool {
 		return identIsJSON != nil && identIsJSON(e)
 	case *LiteralExpr:
 		return e.Val.Kind == query.KindNull
-	case *CastExpr:
-		return strings.EqualFold(e.TargetType, "JSON") || strings.EqualFold(e.TargetType, "JSONB")
 	case *FuncExpr:
 		switch e.Name {
 		case "COALESCE":

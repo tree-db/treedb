@@ -1849,6 +1849,28 @@ func TestDocConstraintsReviewRound2(t *testing.T) {
 					}
 				}
 			}
+
+			// #22 (PRRT_kwDOWSOVKs7J0xK2): CAST('{"x":1}' AS JSONB) stores object {"x":1}, never double-quoted string.
+			if _, err := db.ExecContext(ctx, `INSERT INTO oc_json (id, payload, note) VALUES (1, '{}', 'x') ON CONFLICT (id) DO UPDATE SET payload = CAST('{"x":1}' AS JSONB)`); err != nil {
+				t.Fatalf("ON CONFLICT CAST JSONB: %v", err)
+			}
+			if got := readPayload(1); got != `{"x":1}` {
+				t.Fatalf("ON CONFLICT CAST JSONB got %s, want {\"x\":1}", got)
+			}
+			if _, err := db.ExecContext(ctx, `UPDATE oc_json AS dst SET payload = CAST('{"x":2}' AS JSONB) FROM oc_json AS src WHERE dst.id = 1 AND src.id = 2`); err != nil {
+				t.Fatalf("UPDATE FROM CAST JSONB: %v", err)
+			}
+			if got := readPayload(1); got != `{"x":2}` {
+				t.Fatalf("UPDATE FROM CAST JSONB got %s, want {\"x\":2}", got)
+			}
+
+			// #23 (PRRT_kwDOWSOVKs7J0xK4): UPDATE SET PAYLOAD."x" = PAYLOAD."x" + 1 increments payload.x.
+			if _, err := db.ExecContext(ctx, `UPDATE ins_fold SET PAYLOAD."x" = PAYLOAD."x" + 1 WHERE id = 1`); err != nil {
+				t.Fatalf("UPDATE PAYLOAD.\"x\" = PAYLOAD.\"x\" + 1: %v", err)
+			}
+			if err := db.QueryRowContext(ctx, `SELECT (payload->>'x')::bigint FROM ins_fold WHERE id = 1`).Scan(&gotPX); err != nil || gotPX != 10 {
+				t.Fatalf("ins_fold payload.x after PAYLOAD.\"x\"+1 = %d err=%v, want 10", gotPX, err)
+			}
 		})
 	}
 }

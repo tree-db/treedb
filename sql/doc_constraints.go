@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"strconv"
 	"strings"
 
 	"treedb.dev/collections"
@@ -157,38 +158,65 @@ func checkDocIntWidthBounds(col collections.RowColumnDef, v int64) error {
 }
 
 func checkDocSignedIncResult(op compiledUpdateOp, next any) error {
-	if op.RowCol == nil || op.RowCol.Type != collections.RowColInt64 {
+	if op.RowCol == nil {
 		return nil
 	}
-	switch v := next.(type) {
-	case int64:
-		return checkDocIntWidthBounds(*op.RowCol, v)
-	case uint64:
-		if v > math.MaxInt64 {
+	switch op.RowCol.Type {
+	case collections.RowColInt64:
+		switch v := next.(type) {
+		case int64:
+			return checkDocIntWidthBounds(*op.RowCol, v)
+		case uint64:
+			if v > math.MaxInt64 {
+				return schemaErr("22003", "bigint out of range for column %q", op.RowCol.Name)
+			}
+			return checkDocIntWidthBounds(*op.RowCol, int64(v))
+		case json.Number:
+			if i, err := v.Int64(); err == nil {
+				return checkDocIntWidthBounds(*op.RowCol, i)
+			}
 			return schemaErr("22003", "bigint out of range for column %q", op.RowCol.Name)
 		}
-		return checkDocIntWidthBounds(*op.RowCol, int64(v))
-	case json.Number:
-		if i, err := v.Int64(); err == nil {
-			return checkDocIntWidthBounds(*op.RowCol, i)
+	case collections.RowColUint64:
+		switch v := next.(type) {
+		case int64:
+			if v < 0 {
+				return schemaErr("22003", "ubigint out of range for column %q", op.RowCol.Name)
+			}
+		case uint64:
+			return nil
+		case json.Number:
+			if _, err := strconv.ParseUint(v.String(), 10, 64); err != nil {
+				return schemaErr("22003", "ubigint out of range for column %q", op.RowCol.Name)
+			}
+		case float64:
+			if math.IsNaN(v) || math.IsInf(v, 0) || v < 0 || v >= 18446744073709551616.0 {
+				return schemaErr("22003", "ubigint out of range for column %q", op.RowCol.Name)
+			}
 		}
-		return schemaErr("22003", "bigint out of range for column %q", op.RowCol.Name)
 	}
 	return nil
 }
 
 func checkDocUpdateOpIntBounds(op compiledUpdateOp) error {
-	if op.Kind != updateOpSet || op.RowCol == nil || op.DefaultCol != nil || op.RowCol.Type != collections.RowColInt64 {
+	if op.Kind != updateOpSet || op.RowCol == nil || op.DefaultCol != nil {
 		return nil
 	}
-	switch op.Val.Kind {
-	case query.KindInt64:
-		return checkDocIntWidthBounds(*op.RowCol, op.Val.I64)
-	case query.KindUint64:
-		if op.Val.U64 > math.MaxInt64 {
-			return schemaErr("22003", "treedb/sql: column %q int64 overflow", op.RowCol.Name)
+	switch op.RowCol.Type {
+	case collections.RowColInt64:
+		switch op.Val.Kind {
+		case query.KindInt64:
+			return checkDocIntWidthBounds(*op.RowCol, op.Val.I64)
+		case query.KindUint64:
+			if op.Val.U64 > math.MaxInt64 {
+				return schemaErr("22003", "treedb/sql: column %q int64 overflow", op.RowCol.Name)
+			}
+			return checkDocIntWidthBounds(*op.RowCol, int64(op.Val.U64))
 		}
-		return checkDocIntWidthBounds(*op.RowCol, int64(op.Val.U64))
+	case collections.RowColUint64:
+		if op.Val.Kind == query.KindInt64 && op.Val.I64 < 0 {
+			return schemaErr("22003", "ubigint out of range for column %q", op.RowCol.Name)
+		}
 	}
 	return nil
 }

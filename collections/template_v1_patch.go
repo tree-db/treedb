@@ -2946,7 +2946,7 @@ func validatePatchedTemplateV1DocumentConstraints(dc *DocumentConstraints, patch
 			continue
 		}
 		for _, col := range dc.Columns {
-			if col.Name == p.Path && col.Type == RowColInt64 {
+			if col.Name == p.Path && (col.Type == RowColInt64 || col.Type == RowColUint64) {
 				incCols = append(incCols, col)
 				break
 			}
@@ -2962,6 +2962,24 @@ func validatePatchedTemplateV1DocumentConstraints(dc *DocumentConstraints, patch
 	for _, col := range incCols {
 		raw, exists := obj[col.Name]
 		if !exists || raw == nil {
+			continue
+		}
+		if col.Type == RowColUint64 {
+			switch x := raw.(type) {
+			case int64:
+				if x < 0 {
+					return fmt.Errorf("collections: ubigint out of range for column %q", col.Name)
+				}
+			case uint64:
+			case json.Number:
+				if _, uErr := strconv.ParseUint(x.String(), 10, 64); uErr != nil {
+					return fmt.Errorf("collections: ubigint out of range for column %q", col.Name)
+				}
+			case float64:
+				if math.IsNaN(x) || math.IsInf(x, 0) || x < 0 || x >= 18446744073709551616.0 {
+					return fmt.Errorf("collections: ubigint out of range for column %q", col.Name)
+				}
+			}
 			continue
 		}
 		var (

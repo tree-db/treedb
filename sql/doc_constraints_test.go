@@ -1144,6 +1144,26 @@ func TestDocConstraintsReviewBatch(t *testing.T) {
 			_, err = db.ExecContext(ctx, `INSERT INTO dom_pt (id, v) VALUES (2, 9223372036854775808)`)
 			assertSQLState(t, err, "22003", "INSERT BIGINT overflow")
 
+			// #3b: UBIGINT increment underflow (0 - 1) and overflow (MaxUint64 + 1) -> SQLSTATE 22003.
+			if _, err := db.ExecContext(ctx, fmt.Sprintf(`CREATE TABLE ub_inc (id BIGINT PRIMARY KEY, v UBIGINT NOT NULL) ENGINE = document%s`, tc.withOpt)); err != nil {
+				t.Fatalf("CREATE ub_inc: %v", err)
+			}
+			if _, err := db.ExecContext(ctx, `INSERT INTO ub_inc (id, v) VALUES (1, 0), (2, 18446744073709551615)`); err != nil {
+				t.Fatalf("INSERT ub_inc: %v", err)
+			}
+			_, err = db.ExecContext(ctx, `UPDATE ub_inc SET v = v - 1 WHERE id = 1`)
+			assertSQLState(t, err, "22003", "UBIGINT underflow")
+			var gotU0 uint64
+			if err := db.QueryRowContext(ctx, `SELECT v FROM ub_inc WHERE id = 1`).Scan(&gotU0); err != nil || gotU0 != 0 {
+				t.Fatalf("ub_inc(1).v after underflow = %d err=%v, want 0", gotU0, err)
+			}
+			_, err = db.ExecContext(ctx, `UPDATE ub_inc SET v = v + 1 WHERE id = 2`)
+			assertSQLState(t, err, "22003", "UBIGINT overflow")
+			var gotUMax uint64
+			if err := db.QueryRowContext(ctx, `SELECT v FROM ub_inc WHERE id = 2`).Scan(&gotUMax); err != nil || gotUMax != math.MaxUint64 {
+				t.Fatalf("ub_inc(2).v after overflow = %d err=%v, want %d", gotUMax, err, uint64(math.MaxUint64))
+			}
+
 			// #4 + #5 + #6: BYTEA hex literal on UPDATE, EXCLUDED/existing BYTEA octet_length, direct JSON copy precision & scalar strings.
 			if _, err := db.ExecContext(ctx, fmt.Sprintf(`CREATE TABLE bin_json (id BIGINT PRIMARY KEY, b BYTEA NOT NULL, j JSON NOT NULL, n_excl BIGINT NOT NULL DEFAULT 0, n_old BIGINT NOT NULL DEFAULT 0) ENGINE = document%s`, tc.withOpt)); err != nil {
 				t.Fatalf("CREATE bin_json: %v", err)

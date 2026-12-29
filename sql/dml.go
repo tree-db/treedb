@@ -2971,7 +2971,7 @@ func filterTemplateV1IncOpsForRawDocWithProj(
 				if err != nil {
 					return nil, err
 				}
-				if op.RowCol != nil && op.RowCol.Type == collections.RowColInt64 {
+				if op.RowCol != nil && (op.RowCol.Type == collections.RowColInt64 || op.RowCol.Type == collections.RowColUint64) {
 					if err := checkDocUpdateOpIntBounds(compiledUpdateOp{Kind: updateOpSet, RowCol: op.RowCol, Val: nextVal}); err != nil {
 						return nil, err
 					}
@@ -2983,9 +2983,13 @@ func filterTemplateV1IncOpsForRawDocWithProj(
 				if err != nil {
 					return nil, err
 				}
-				if op.RowCol != nil && op.RowCol.Type == collections.RowColInt64 {
-					if err := checkDocIntWidthBounds(*op.RowCol, next); err != nil {
-						return nil, err
+				if op.RowCol != nil {
+					if op.RowCol.Type == collections.RowColInt64 {
+						if err := checkDocIntWidthBounds(*op.RowCol, next); err != nil {
+							return nil, err
+						}
+					} else if op.RowCol.Type == collections.RowColUint64 && next < 0 {
+						return nil, schemaErr("22003", "ubigint out of range for column %q", op.RowCol.Name)
 					}
 				}
 			}
@@ -2995,13 +2999,21 @@ func filterTemplateV1IncOpsForRawDocWithProj(
 				if err != nil {
 					return nil, err
 				}
-				if op.RowCol != nil && op.RowCol.Type == collections.RowColInt64 {
+				if op.RowCol != nil && (op.RowCol.Type == collections.RowColInt64 || op.RowCol.Type == collections.RowColUint64) {
 					if err := checkDocUpdateOpIntBounds(compiledUpdateOp{Kind: updateOpSet, RowCol: op.RowCol, Val: nextVal}); err != nil {
 						return nil, err
 					}
 				}
 				ensureRewritten()
 				rewritten[oi] = compiledUpdateOp{Path: op.Path, Kind: updateOpSet, Val: nextVal, RowCol: op.RowCol}
+			} else if !op.IsFloat && op.RowCol != nil && op.RowCol.Type == collections.RowColUint64 {
+				if op.DeltaI64 >= 0 {
+					if uint64(op.DeltaI64) > math.MaxUint64-v.Uint64 {
+						return nil, schemaErr("22003", "ubigint out of range for column %q", op.RowCol.Name)
+					}
+				} else if uint64(-(op.DeltaI64+1))+1 > v.Uint64 {
+					return nil, schemaErr("22003", "ubigint out of range for column %q", op.RowCol.Name)
+				}
 			}
 		case collections.ProjectedScalarFloat64:
 			if op.IsUint {

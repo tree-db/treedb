@@ -483,7 +483,7 @@ jobs:
           name: ${{ steps.changes.outputs.oracle_artifact }}
           path: internal/proofs/.lake/build/bin/treedb-lean-oracle
           if-no-files-found: error
-          retention-days: 1
+          retention-days: 30
       - name: Verify Live Lean Proof Contracts (-race)
         if: steps.changes.outputs.run_lean == 'true'
         env:

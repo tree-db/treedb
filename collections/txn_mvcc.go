@@ -11704,7 +11704,7 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 		if mustRecord {
 			tx.addRebaseCommitStats(fastPathCount, rebasedCount)
 			if csCaptured && (err == nil || outcome.Published) {
-				tx.manager.emitSwapCollectionChangeEvents(swapState.swaps)
+				tx.manager.emitSwapCollectionChangeEvents(swapState.swaps, swapInstalled)
 				tx.emitChangeStreamEventsLocked(attemptRebaseUpdates)
 			}
 		}
@@ -12687,7 +12687,7 @@ func (tx *Transaction) commitLegacyInnerLocked(ctx context.Context, replayIntent
 				}
 			}
 			if replayIntent == nil && (publishErr == nil || swapOutcome.Published) && csCaptured {
-				m.emitSwapCollectionChangeEvents(swapState.swaps)
+				m.emitSwapCollectionChangeEvents(swapState.swaps, swapInstalled)
 				tx.emitChangeStreamEventsLocked(legacyRebaseOutcomes)
 			}
 		} else if replayIntent == nil && (publishErr == nil || backenddb.CommitPublicationAccepted(publishErr) || errors.Is(publishErr, ErrCommitAmbiguous)) && csCaptured {

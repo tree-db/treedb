@@ -73,7 +73,7 @@ func (c *Collection) nativeTryUpsertTypedBatchGroup(ids, retained [][]byte, colu
 	if err := c.nativeJSON.db.PrepareNativeProducer(); err != nil {
 		return 0, true, stats, err
 	}
-	read, err := c.nativeJSON.Capture(c.name)
+	read, err := c.captureNativeRead()
 	if err != nil {
 		return 0, true, stats, err
 	}

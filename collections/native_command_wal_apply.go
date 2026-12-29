@@ -27,7 +27,7 @@ func (m *CollectionManager) ApplyNativeCommandWALCreate(meta CollectionMeta, syn
 	if !m.UsesNativeCommandWALApply() || m.isClosing() {
 		return result, backenddb.ErrClosed
 	}
-	if meta.Options.ColumnStore != nil {
+	if meta.Options.ColumnStore != nil || meta.PrivateStaging {
 		return result, backenddb.ErrNativeSemanticUnsupported
 	}
 	apply := nativeCommandWALApplyCommit{sync: sync, observe: observe}
@@ -109,7 +109,7 @@ func (m *CollectionManager) PreflightNativeCommandWALCreate(meta CollectionMeta)
 	}
 	// Typed columns remain a different producer. Template requests use canonical
 	// hash-keyed envelopes, never a caller-selected collection-local compact ID.
-	if meta.Options.ColumnStore != nil {
+	if meta.Options.ColumnStore != nil || meta.PrivateStaging {
 		return backenddb.ErrNativeSemanticUnsupported
 	}
 	_, err := nativeJSONMeta(meta)
@@ -159,7 +159,7 @@ func (m *CollectionManager) beginNativeCommandWALMutation(name string, format Do
 	if kind != commitlog.CommandKindCollectionDeleteBatchByID && len(ids) != len(documents) {
 		return nil, backenddb.ErrNativeSemanticUnsupported
 	}
-	tx, err := m.nativeJSON.beginAllowPrivate(name)
+	tx, err := m.nativeJSON.Begin(name)
 	if err != nil {
 		return nil, err
 	}

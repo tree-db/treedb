@@ -347,6 +347,7 @@ type CollectionSwapInstalledState struct {
 	Backup                       string
 	native                       bool
 	db                           *backenddb.DB
+	replacementWasPrivate        bool
 	nativeIncarnation            uint64
 	nativeDocGen                 uint64
 	nativeSchemaHash             [32]byte
@@ -756,8 +757,35 @@ func (m *CollectionManager) attachSwapBackupPrivateStagingLeases(swaps []Collect
 	}
 }
 
-func (m *CollectionManager) emitSwapCollectionChangeEvents(swaps []CollectionSwapSpec) {
-	for _, spec := range swaps {
+func (m *CollectionManager) emitSwapCollectionChangeEvents(swaps []CollectionSwapSpec, installed []CollectionSwapInstalledState) {
+	if !m.changeStreamEnabled() {
+		return
+	}
+	for i, spec := range swaps {
+		replPrivate := spec.ReplacementLease != nil || (i < len(installed) && installed[i].replacementWasPrivate)
+		if replPrivate {
+			if spec.Backup != "" && !spec.FenceBackupPrivateStaging {
+				m.emitRenameCollectionChangeEvent(spec.Target, spec.Backup, false)
+				m.emitChangeEvents([]changeEventDraft{
+					{
+						op:         ChangeOpInvalidate,
+						collection: spec.Target,
+					},
+				})
+			} else {
+				m.emitChangeEvents([]changeEventDraft{
+					{
+						op:         ChangeOpDrop,
+						collection: spec.Target,
+					},
+					{
+						op:         ChangeOpInvalidate,
+						collection: spec.Target,
+					},
+				})
+			}
+			continue
+		}
 		if spec.Backup != "" && !spec.FenceBackupPrivateStaging {
 			m.emitRenameCollectionChangeEvent(spec.Target, spec.Backup, false)
 			m.emitRenameCollectionChangeEvent(spec.Replacement, spec.Target, false)
@@ -1074,7 +1102,7 @@ func (m *CollectionManager) swapCollectionsWithCommandWALIntentAndExpectations(
 			}
 		}
 		if replay == nil && (publishErr == nil || outcome.Published) && csCaptured {
-			m.emitSwapCollectionChangeEvents(swaps)
+			m.emitSwapCollectionChangeEvents(swaps, installedStates)
 		}
 	}()
 
@@ -1532,6 +1560,7 @@ func loadAndBuildLegacySwapEntries(
 			Backup:                 spec.Backup,
 			native:                 false,
 			db:                     m.backingDB(),
+			replacementWasPrivate:  item.replCat.meta.PrivateStaging || spec.ReplacementLease != nil,
 			legacyIncarnation:      replInc,
 			legacyPrimaryRoot:      installedCat.rootID(installedCat.primaryRootName),
 			legacyCatalogHash:      catHash,
@@ -1761,7 +1790,7 @@ func (m *NativeJSONManager) swapCollectionsOnce(
 				}
 			}
 			if csCaptured {
-				owner.emitSwapCollectionChangeEvents(swaps)
+				owner.emitSwapCollectionChangeEvents(swaps, installedStates)
 			}
 		}
 
@@ -2073,6 +2102,7 @@ func prepareNativeSwapInputsAndEffects(
 			Backup:                in.spec.Backup,
 			native:                true,
 			db:                    db,
+			replacementWasPrivate: in.replacement.schema.meta.PrivateStaging || in.spec.ReplacementLease != nil,
 			nativeIncarnation:     in.replacement.incarnation,
 			nativeDocGen:          in.replacement.documentGeneration,
 			nativeSchemaHash:      schemaHash,

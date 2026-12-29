@@ -72,7 +72,7 @@ func (c *Collection) WithVectorIndexDDL(definitions []VectorIndexDefinition, fn 
 		defer unlockMutation()
 		c.nativeJSON.mu.Lock()
 		defer c.nativeJSON.mu.Unlock()
-		read, err := c.nativeJSON.Capture(c.name)
+		read, err := c.captureNativeRead()
 		if err != nil {
 			return err
 		}
@@ -184,7 +184,7 @@ func (c *Collection) nativeVectorIndexDDLPreflight(validate func(CollectionMeta)
 	defer unlock()
 	c.nativeJSON.mu.Lock()
 	defer c.nativeJSON.mu.Unlock()
-	read, err := c.nativeJSON.Capture(c.name)
+	read, err := c.captureNativeRead()
 	if err != nil {
 		return err
 	}

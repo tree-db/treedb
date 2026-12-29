@@ -556,7 +556,7 @@ func (c *Collection) nativeVectorGraphStatus(name string) (out VectorIndexStatus
 	if err := ValidateIndexName(name); err != nil {
 		return out, err
 	}
-	r, err := c.nativeJSON.Capture(c.name)
+	r, err := c.captureNativeRead()
 	if err != nil {
 		return out, err
 	}

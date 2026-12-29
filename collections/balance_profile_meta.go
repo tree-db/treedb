@@ -64,13 +64,10 @@ func (c *Collection) setBalanceProfileWithReplay(ctx context.Context, profile Co
 	if snap == nil {
 		return backenddb.ErrClosed
 	}
-	catalog, err := loadCollectionCatalog(snap, c.currentMeta().Name)
+	catalog, err := c.loadLegacySchemaWriteCatalog(snap, replay != nil)
 	_ = snap.Close()
 	if err != nil {
 		return err
-	}
-	if catalog == nil {
-		return errCollectionNotFound
 	}
 	if err := rejectCatalogRootOverlaysForWrite(catalog); err != nil {
 		return err
@@ -180,13 +177,13 @@ func replayCatalogCollectionBalanceProfileCommandWAL(db *backenddb.DB, env commi
 	if !profile.Valid() {
 		return commitlog.ErrCorrupt
 	}
-	manager := newCommandWALReplayCollectionManager(db)
-	defer func() { replayErr = errors.Join(replayErr, manager.Close()) }()
-	col, err := manager.OpenCollection(p.Collection)
+	intent, err := db.NewCommandWALReplayIntent(env)
 	if err != nil {
 		return err
 	}
-	intent, err := db.NewCommandWALReplayIntent(env)
+	manager := newCommandWALReplayCollectionManager(db)
+	defer func() { replayErr = errors.Join(replayErr, manager.Close()) }()
+	col, err := manager.openCollectionWithCommandWALIntent(p.Collection, intent)
 	if err != nil {
 		return err
 	}

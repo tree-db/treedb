@@ -5872,6 +5872,26 @@ func (l *PrivateStagingLease) consumeOnSwapPublication() {
 	mu.Unlock()
 }
 
+func (c *Collection) loadLegacySchemaWriteCatalog(snap *backenddb.Snapshot, isReplay bool) (*collectionCatalog, error) {
+	catalog, err := loadCollectionCatalog(snap, c.currentMeta().Name)
+	if err != nil {
+		return nil, err
+	}
+	if catalog == nil {
+		return nil, errCollectionNotFound
+	}
+	if !isReplay {
+		allowed, privErr := c.allowsLegacyPrivateStagingCatalog(snap, catalog)
+		if privErr != nil {
+			return nil, privErr
+		}
+		if !allowed {
+			return nil, errCollectionNotFound
+		}
+	}
+	return catalog, nil
+}
+
 func (c *Collection) allowsLegacyPrivateStagingCatalog(snap *backenddb.Snapshot, catalog *collectionCatalog) (bool, error) {
 	if catalog == nil || !catalog.meta.PrivateStaging {
 		return true, nil
@@ -6758,14 +6778,10 @@ func (c *Collection) createIndexOnceSchemaLockedWithReplay(def IndexDefinition, 
 	if snap == nil {
 		return nil, backenddb.ErrClosed
 	}
-	catalog, err := loadCollectionCatalog(snap, c.currentMeta().Name)
+	catalog, err := c.loadLegacySchemaWriteCatalog(snap, appliedIntent != nil)
 	if err != nil {
 		_ = snap.Close()
 		return nil, err
-	}
-	if catalog == nil {
-		_ = snap.Close()
-		return nil, errCollectionNotFound
 	}
 	if err := rejectCatalogRootOverlaysForWrite(catalog); err != nil {
 		_ = snap.Close()
@@ -6953,14 +6969,10 @@ func (c *Collection) createVectorIndexSchemaLocked(def VectorIndexDefinition) (*
 	if snap == nil {
 		return nil, backenddb.ErrClosed
 	}
-	catalog, err := loadCollectionCatalog(snap, c.currentMeta().Name)
+	catalog, err := c.loadLegacySchemaWriteCatalog(snap, false)
 	if err != nil {
 		_ = snap.Close()
 		return nil, err
-	}
-	if catalog == nil {
-		_ = snap.Close()
-		return nil, errCollectionNotFound
 	}
 	if err := rejectCatalogRootOverlaysForWrite(catalog); err != nil {
 		_ = snap.Close()
@@ -7054,12 +7066,9 @@ func (c *Collection) reconcileColumnSidecarsWithReplay(cols []ColumnStoreColumn,
 	}
 	defer func() { _ = snap.Close() }()
 
-	catalog, err := loadCollectionCatalog(snap, c.currentMeta().Name)
+	catalog, err := c.loadLegacySchemaWriteCatalog(snap, appliedIntent != nil)
 	if err != nil {
 		return 0, err
-	}
-	if catalog == nil {
-		return 0, errCollectionNotFound
 	}
 	if err := rejectCatalogRootOverlaysForWrite(catalog); err != nil {
 		return 0, err
@@ -7439,13 +7448,13 @@ func applyCatalogCollectionColumnSidecarsCommandWAL(db *backenddb.DB, env commit
 	if err := json.Unmarshal(p.ColumnsJSON, &cols); err != nil {
 		return commitlog.ErrCorrupt
 	}
-	manager := newCommandWALReplayCollectionManager(db)
-	defer func() { applyErr = errors.Join(applyErr, manager.Close()) }()
-	col, err := manager.OpenCollection(p.Collection)
+	intent, err := db.NewCommandWALReplayIntent(env)
 	if err != nil {
 		return err
 	}
-	intent, err := db.NewCommandWALReplayIntent(env)
+	manager := newCommandWALReplayCollectionManager(db)
+	defer func() { applyErr = errors.Join(applyErr, manager.Close()) }()
+	col, err := manager.openCollectionWithCommandWALIntent(p.Collection, intent)
 	if err != nil {
 		return err
 	}
@@ -7505,14 +7514,10 @@ func (c *Collection) DropVectorIndex(name string) (*CollectionMeta, error) {
 	if snap == nil {
 		return nil, backenddb.ErrClosed
 	}
-	catalog, err := loadCollectionCatalog(snap, c.currentMeta().Name)
+	catalog, err := c.loadLegacySchemaWriteCatalog(snap, false)
 	if err != nil {
 		_ = snap.Close()
 		return nil, err
-	}
-	if catalog == nil {
-		_ = snap.Close()
-		return nil, errCollectionNotFound
 	}
 	if err := rejectCatalogRootOverlaysForWrite(catalog); err != nil {
 		_ = snap.Close()
@@ -7651,14 +7656,10 @@ func (c *Collection) dropIndexesWithConstraintCheck(names map[string]struct{}, a
 	if snap == nil {
 		return nil, backenddb.ErrClosed
 	}
-	catalog, err := loadCollectionCatalog(snap, c.currentMeta().Name)
+	catalog, err := c.loadLegacySchemaWriteCatalog(snap, appliedIntent != nil)
 	if err != nil {
 		_ = snap.Close()
 		return nil, err
-	}
-	if catalog == nil {
-		_ = snap.Close()
-		return nil, errCollectionNotFound
 	}
 	if err := rejectCatalogRootOverlaysForWrite(catalog); err != nil {
 		_ = snap.Close()
@@ -29420,7 +29421,7 @@ func (c *Collection) Get(documentID []byte) ([]byte, error) {
 // are shared across the request.
 func (c *Collection) NewStoredDocumentJSONMaterializer() (*StoredDocumentJSONMaterializer, error) {
 	if c != nil && c.nativeJSON != nil {
-		read, err := c.nativeJSON.Capture(c.name)
+		read, err := c.captureNativeRead()
 		if err != nil {
 			return nil, err
 		}

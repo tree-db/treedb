@@ -1935,7 +1935,7 @@ func (c *Collection) nativeScanBorrowedDocumentsRange(startBound, endBound []byt
 	if c.manager.isClosing() {
 		return false, backenddb.ErrClosed
 	}
-	read, err := c.nativeJSON.Capture(c.name)
+	read, err := c.captureNativeRead()
 	if err != nil {
 		return false, err
 	}

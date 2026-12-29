@@ -966,7 +966,7 @@ func (c *Collection) queryNativeLateMaterialized(
 	orderSlots []int,
 	workers int,
 ) (res LateMaterializedQueryResult, resultErr error) {
-	r, err := c.nativeJSON.Capture(c.name)
+	r, err := c.captureNativeRead()
 	if err != nil {
 		return res, err
 	}

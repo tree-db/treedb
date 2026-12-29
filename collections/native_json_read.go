@@ -184,6 +184,13 @@ func (m *NativeJSONManager) newReadFromCaptureWithLease(capture backenddb.Native
 	return r, nil
 }
 
+func (c *Collection) captureNativeRead() (*NativeJSONRead, error) {
+	if c == nil || c.nativeJSON == nil {
+		return nil, backenddb.ErrClosed
+	}
+	return c.nativeJSON.captureWithPrivateLease(c.name, c.privateStagingLease)
+}
+
 // Static adapter avoids a newly allocated callback closure on every capture.
 // Successful import transfers its original reference to the retained cut. On
 // error its partial engine returns to the caller's original private cleanup.

@@ -3206,6 +3206,11 @@ func TestPrivateStagingSwap_EmitsIncomingRenameAfterReleasingLease(t *testing.T)
 					t.Fatalf("Watch: %v", err)
 				}
 				defer func() { _ = watch.Close() }()
+				targetWatch, err := m.Watch(watchCtx, WatchOptions{Collection: "cs_target"})
+				if err != nil {
+					t.Fatalf("Watch(cs_target): %v", err)
+				}
+				defer func() { _ = targetWatch.Close() }()
 
 				replCol, replInc, existed, replLease, err := m.CreatePrivateStagingCollection(CollectionMeta{
 					Name:    "cs_repl_stage",
@@ -3255,16 +3260,16 @@ func TestPrivateStagingSwap_EmitsIncomingRenameAfterReleasingLease(t *testing.T)
 					}
 				}
 
-				var sawTargetDrop, sawIn bool
+				var sawTargetDrop bool
 				pollCtx, pollCancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
 				defer pollCancel()
-				for !sawTargetDrop || !sawIn {
+				for {
 					ev, nextErr := watch.Next(pollCtx)
 					if nextErr != nil {
 						break
 					}
-					if ev.Collection == "cs_repl_stage" && ev.OperationType == ChangeOpInsert {
-						t.Fatalf("pre-publication staging insert leaked into change stream: %+v", ev)
+					if ev.Collection == "cs_repl_stage" || ev.ToCollection == "cs_repl_stage" {
+						t.Fatalf("private staging name leaked into live change stream: %+v", ev)
 					}
 					if ev.Collection == "cs_bak" || ev.ToCollection == "cs_bak" {
 						t.Fatalf("fenced backup name leaked into live change stream: %+v", ev)
@@ -3272,14 +3277,35 @@ func TestPrivateStagingSwap_EmitsIncomingRenameAfterReleasingLease(t *testing.T)
 					if ev.OperationType == ChangeOpDrop && ev.Collection == "cs_target" {
 						sawTargetDrop = true
 					}
-					if ev.OperationType == ChangeOpRename && ev.Collection == "cs_repl_stage" && ev.ToCollection == "cs_target" {
-						sawIn = true
+				}
+				if !sawTargetDrop {
+					t.Fatalf("missing swap target drop event on global watcher")
+				}
+				var sawScopedDrop, sawScopedInvalidate bool
+				scopedCtx, scopedCancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+				defer scopedCancel()
+				for !sawScopedDrop || !sawScopedInvalidate {
+					ev, nextErr := targetWatch.Next(scopedCtx)
+					if nextErr != nil {
+						break
+					}
+					if ev.Collection == "cs_repl_stage" || ev.ToCollection == "cs_repl_stage" {
+						t.Fatalf("private staging name leaked into scoped change stream: %+v", ev)
+					}
+					if ev.Collection == "cs_bak" || ev.ToCollection == "cs_bak" {
+						t.Fatalf("fenced backup name leaked into scoped change stream: %+v", ev)
+					}
+					if ev.OperationType == ChangeOpDrop && ev.Collection == "cs_target" {
+						sawScopedDrop = true
+					}
+					if ev.OperationType == ChangeOpInvalidate && ev.Collection == "cs_target" {
+						sawScopedInvalidate = true
 					}
 				}
-				if !sawTargetDrop || !sawIn {
-					t.Fatalf("missing swap change events: sawTargetDrop=%v sawIn=%v", sawTargetDrop, sawIn)
+				if !sawScopedDrop || !sawScopedInvalidate {
+					t.Fatalf("missing swap change events on scoped watcher: sawScopedDrop=%v sawScopedInvalidate=%v", sawScopedDrop, sawScopedInvalidate)
 				}
-				// Also verify durable/resumed change-stream history does NOT expose cs_bak.
+				// Also verify durable/resumed change-stream history does NOT expose cs_bak or cs_repl_stage.
 				histWatch, hErr := m.Watch(watchCtx, WatchOptions{StartAfter: &ChangeResumeToken{}})
 				if hErr == nil {
 					defer func() { _ = histWatch.Close() }()
@@ -3290,8 +3316,8 @@ func TestPrivateStagingSwap_EmitsIncomingRenameAfterReleasingLease(t *testing.T)
 						if err != nil {
 							break
 						}
-						if ev.Collection == "cs_bak" || ev.ToCollection == "cs_bak" {
-							t.Fatalf("fenced backup name leaked into resumed change-stream history: %+v", ev)
+						if ev.Collection == "cs_bak" || ev.ToCollection == "cs_bak" || ev.Collection == "cs_repl_stage" || ev.ToCollection == "cs_repl_stage" {
+							t.Fatalf("private staging or fenced backup name leaked into resumed change-stream history: %+v", ev)
 						}
 					}
 				}
@@ -4006,6 +4032,108 @@ func TestPrivateStaging_Autoreview6551437990(t *testing.T) {
 				}
 				if err := mgr.RenameCollectionIfTxFresh(rcTx, "rc_rename_src", "rc_rename_dst", false, true); !errors.Is(err, ErrTxnConflict) {
 					t.Fatalf("native RenameCollectionIfTxFresh with stale tracked point read = %v, want ErrTxnConflict", err)
+				}
+
+				// 2h. Autoreview 6552771531 native checks:
+				//     - Live WAL create + preflight reject PrivateStaging
+				//     - Live WAL mutation + preflight reject unleased private staging names
+				//     - Owner handle can create stored-doc JSON materializer on private staging
+				privMeta := CollectionMeta{
+					Name:           "wal_live_priv_reject",
+					PrivateStaging: true,
+					Options:        CollectionOptions{DocumentFormat: DocumentFormatJSON},
+				}
+				if err := mgr.PreflightNativeCommandWALCreate(privMeta); !errors.Is(err, backenddb.ErrNativeSemanticUnsupported) {
+					t.Fatalf("PreflightNativeCommandWALCreate(PrivateStaging) = %v, want ErrNativeSemanticUnsupported", err)
+				}
+				if _, err := mgr.ApplyNativeCommandWALCreate(privMeta, false, nil); !errors.Is(err, backenddb.ErrNativeSemanticUnsupported) {
+					t.Fatalf("ApplyNativeCommandWALCreate(PrivateStaging) = %v, want ErrNativeSemanticUnsupported", err)
+				}
+				ownerPrivCol, _, _, ownerPrivLease, err := mgr.CreatePrivateStagingCollection(CollectionMeta{
+					Name:    "wal_mut_priv_owner",
+					Options: CollectionOptions{DocumentFormat: DocumentFormatJSON},
+				})
+				if err != nil {
+					t.Fatalf("CreatePrivateStagingCollection wal_mut_priv_owner: %v", err)
+				}
+				defer func() { _, _ = ownerPrivLease.Drop() }()
+				if err := mgr.PreflightNativeCommandWALMutation("wal_mut_priv_owner", DocumentFormatJSON, commitlog.CommandKindCollectionInsertBatchByID, [][]byte{[]byte("k1")}, [][]byte{[]byte(`{"a":1}`)}); !errors.Is(err, tree.ErrKeyNotFound) {
+					t.Fatalf("PreflightNativeCommandWALMutation on private staging = %v, want ErrKeyNotFound", err)
+				}
+				if _, err := mgr.ApplyNativeCommandWALMutation("wal_mut_priv_owner", DocumentFormatJSON, commitlog.CommandKindCollectionInsertBatchByID, [][]byte{[]byte("k1")}, [][]byte{[]byte(`{"a":1}`)}, false, nil); !errors.Is(err, tree.ErrKeyNotFound) {
+					t.Fatalf("ApplyNativeCommandWALMutation on private staging = %v, want ErrKeyNotFound", err)
+				}
+				mat, err := ownerPrivCol.NewStoredDocumentJSONMaterializer()
+				if err != nil {
+					t.Fatalf("ownerPrivCol.NewStoredDocumentJSONMaterializer failed: %v", err)
+				}
+				_ = mat.Close()
+			} else {
+				// 2i. Legacy stale public handle cannot CreateIndex on a private staging incarnation.
+				if _, err := mgr.CreateCollection(&CollectionMeta{
+					Name:    "leg_idx_priv_rebind",
+					Options: CollectionOptions{DocumentFormat: DocumentFormatJSON},
+				}); err != nil {
+					t.Fatalf("CreateCollection leg_idx_priv_rebind: %v", err)
+				}
+				staleIdxCol, err := mgr.OpenCollection("leg_idx_priv_rebind")
+				if err != nil {
+					t.Fatalf("OpenCollection leg_idx_priv_rebind: %v", err)
+				}
+				if _, err := mgr.DropCollection("leg_idx_priv_rebind"); err != nil {
+					t.Fatalf("DropCollection leg_idx_priv_rebind: %v", err)
+				}
+				_, _, _, legIdxLease, err := mgr.CreatePrivateStagingCollection(CollectionMeta{
+					Name:    "leg_idx_priv_rebind",
+					Options: CollectionOptions{DocumentFormat: DocumentFormatJSON},
+				})
+				if err != nil {
+					t.Fatalf("CreatePrivateStagingCollection leg_idx_priv_rebind: %v", err)
+				}
+				defer func() { _, _ = legIdxLease.Drop() }()
+				if _, err := staleIdxCol.CreateIndex(IndexDefinition{Name: "idx_x", Field: "x", ValueType: IndexValueString}); !errors.Is(err, ErrCollectionNotFound) {
+					t.Fatalf("stale public handle CreateIndex on legacy private staging = %v, want ErrCollectionNotFound", err)
+				}
+			}
+
+			// 2j. Private-replacement swap must NOT leak the private staging source name into public change stream events.
+			if _, err := mgr.CreateCollection(&CollectionMeta{
+				Name:    "cs_swap_tgt",
+				Options: CollectionOptions{DocumentFormat: DocumentFormatJSON},
+			}); err != nil {
+				t.Fatalf("CreateCollection cs_swap_tgt: %v", err)
+			}
+			_, csReplInc, _, csReplLease, err := mgr.CreatePrivateStagingCollection(CollectionMeta{
+				Name:    "cs_swap_priv_secret_src",
+				Options: CollectionOptions{DocumentFormat: DocumentFormatJSON},
+			})
+			if err != nil {
+				t.Fatalf("CreatePrivateStagingCollection cs_swap_priv_secret_src: %v", err)
+			}
+			csCtx, csCancel := context.WithCancel(context.Background())
+			defer csCancel()
+			stream, err := mgr.Watch(csCtx, WatchOptions{})
+			if err != nil {
+				t.Fatalf("WatchChanges: %v", err)
+			}
+			defer func() { _ = stream.Close() }()
+			if _, err := mgr.SwapCollections([]CollectionSwapSpec{{
+				Target:                         "cs_swap_tgt",
+				Replacement:                    "cs_swap_priv_secret_src",
+				ExpectedReplacementIncarnation: csReplInc,
+				ReplacementLease:               csReplLease,
+			}}); err != nil {
+				t.Fatalf("SwapCollections private repl with change stream in %s: %v", mode, err)
+			}
+			drainCtx, drainCancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+			defer drainCancel()
+			for {
+				ev, evErr := stream.Next(drainCtx)
+				if evErr != nil {
+					break
+				}
+				if ev.Collection == "cs_swap_priv_secret_src" || ev.ToCollection == "cs_swap_priv_secret_src" {
+					t.Fatalf("private staging name leaked into change stream event in %s: %+v", mode, ev)
 				}
 			}
 		})

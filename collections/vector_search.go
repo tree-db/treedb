@@ -159,7 +159,7 @@ func (c *Collection) searchVectorsExactWithRead(query []float32, opts VectorSear
 	var scratch func(uint64) error
 	if c.nativeJSON != nil {
 		if read == nil {
-			read, err = c.nativeJSON.Capture(c.name)
+			read, err = c.captureNativeRead()
 			if err != nil {
 				return nil, err
 			}

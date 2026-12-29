@@ -104,7 +104,7 @@ func (c *Collection) openNativeSourceReaderV2(expected VectorPartitionSourceSnap
 	if c.manager.isClosing() {
 		return nil, backenddb.ErrClosed
 	}
-	read, e := c.nativeJSON.Capture(c.name)
+	read, e := c.captureNativeRead()
 	if e != nil {
 		return nil, e
 	}

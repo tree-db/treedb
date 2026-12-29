@@ -11985,6 +11985,7 @@ type radixPhase2Collector struct {
 	memWaitMu       sync.Mutex
 	memWaitCond     *sync.Cond
 	waiterHeldCount int32
+	waiterHeldGen   uint64
 	mu              sync.Mutex
 	topKHeap        []radixTopKItem
 	topKMem         int64
@@ -12000,14 +12001,26 @@ func (c *radixPhase2Collector) liveStoreBytes() int64 {
 	return c.store.LiveMemBytes()
 }
 
+func (c *radixPhase2Collector) broadcastMemWaitersLocked() {
+	if c == nil || c.memWaitCond == nil {
+		return
+	}
+	// All currently sleeping waiters are being woken and are no longer blocked
+	// on memory; clear waiterHeldCount and bump waiterHeldGen so a goroutine
+	// that immediately re-enters acquireActiveMemWait does not falsely see
+	// woken-but-not-yet-resumed peers as deadlocked, and woken peers do not
+	// double-subtract their old count.
+	c.waiterHeldCount = 0
+	c.waiterHeldGen++
+	c.memWaitCond.Broadcast()
+}
+
 func (c *radixPhase2Collector) broadcastMemReleased() {
 	if c == nil {
 		return
 	}
 	c.memWaitMu.Lock()
-	if c.memWaitCond != nil {
-		c.memWaitCond.Broadcast()
-	}
+	c.broadcastMemWaitersLocked()
 	c.memWaitMu.Unlock()
 }
 
@@ -12067,9 +12080,12 @@ func (c *radixPhase2Collector) acquireActiveMemWait(ctx context.Context, delta i
 		if c.memWaitCond == nil {
 			c.memWaitCond = sync.NewCond(&c.memWaitMu)
 		}
+		waitGen := c.waiterHeldGen
 		c.waiterHeldCount += selfHolders
 		c.memWaitCond.Wait()
-		c.waiterHeldCount -= selfHolders
+		if c.waiterHeldGen == waitGen {
+			c.waiterHeldCount -= selfHolders
+		}
 		if c.tryReserveActiveMemLocked(delta) {
 			c.memHolders.Add(1)
 			c.observePeakMemLocked(c.liveStoreBytes() + c.pinnedDictMem)
@@ -12122,9 +12138,12 @@ func (c *radixPhase2Collector) acquireActiveMemDeltaWait(ctx context.Context, de
 		if c.memWaitCond == nil {
 			c.memWaitCond = sync.NewCond(&c.memWaitMu)
 		}
+		waitGen := c.waiterHeldGen
 		c.waiterHeldCount += selfHolders
 		c.memWaitCond.Wait()
-		c.waiterHeldCount -= selfHolders
+		if c.waiterHeldGen == waitGen {
+			c.waiterHeldCount -= selfHolders
+		}
 		if c.tryReserveActiveMemLocked(delta) {
 			c.observePeakMemLocked(c.liveStoreBytes() + c.pinnedDictMem)
 			c.memWaitMu.Unlock()
@@ -12158,9 +12177,7 @@ func (c *radixPhase2Collector) releaseActiveMemHolders(delta int64, holders int3
 	if holders > 0 {
 		c.memHolders.Add(-holders)
 	}
-	if c.memWaitCond != nil {
-		c.memWaitCond.Broadcast()
-	}
+	c.broadcastMemWaitersLocked()
 	c.memWaitMu.Unlock()
 }
 
@@ -12214,9 +12231,7 @@ func (c *radixPhase2Collector) releaseActiveMem(delta int64) {
 	}
 	c.memWaitMu.Lock()
 	c.activeHTMem.Add(-delta)
-	if c.memWaitCond != nil {
-		c.memWaitCond.Broadcast()
-	}
+	c.broadcastMemWaitersLocked()
 	c.memWaitMu.Unlock()
 }
 
@@ -12248,9 +12263,7 @@ func (c *radixPhase2Collector) commitCollectedMem(reserved int64, held bool, fal
 	}
 	if held {
 		c.memHolders.Add(-1)
-		if c.memWaitCond != nil {
-			c.memWaitCond.Broadcast()
-		}
+		c.broadcastMemWaitersLocked()
 	}
 	c.observePeakMemLocked(c.liveStoreBytes() + c.pinnedDictMem)
 	c.memWaitMu.Unlock()
@@ -12668,8 +12681,8 @@ func (c *radixPhase2Collector) pushGlobalTopKFromReservedLocked(item radixTopKIt
 			c.topKMem -= oldCapMem
 			c.topKHeapCapMem = growAllocBytes
 			c.topKMemAtomic.Store(c.topKMem)
-			if oldCapMem > 0 && c.memWaitCond != nil {
-				c.memWaitCond.Broadcast()
+			if oldCapMem > 0 {
+				c.broadcastMemWaitersLocked()
 			}
 			c.memWaitMu.Unlock()
 		}
@@ -12707,8 +12720,8 @@ func (c *radixPhase2Collector) pushGlobalTopKFromReservedLocked(item radixTopKIt
 		c.topKMem += delta
 		c.topKMemAtomic.Store(c.topKMem)
 		c.observePeakMemLocked(c.liveStoreBytes() + c.pinnedDictMem)
-		if netAdd < 0 && c.memWaitCond != nil {
-			c.memWaitCond.Broadcast()
+		if netAdd < 0 {
+			c.broadcastMemWaitersLocked()
 		}
 		c.memWaitMu.Unlock()
 		h[0] = item
@@ -12742,9 +12755,7 @@ func (c *radixPhase2Collector) pushGlobalTopKFromReservedLocked(item radixTopKIt
 		c.memWaitMu.Lock()
 		c.activeHTMem.Add(-transfer)
 		*preReserved -= transfer
-		if c.memWaitCond != nil {
-			c.memWaitCond.Broadcast()
-		}
+		c.broadcastMemWaitersLocked()
 		c.memWaitMu.Unlock()
 	}
 	return nil

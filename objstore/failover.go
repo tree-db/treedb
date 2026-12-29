@@ -492,6 +492,11 @@ func (f *FailoverBackend) tryPrimaryGetRangeVerified(ctx context.Context, key st
 		probeHandled = true
 		return RangeResponse{}, f.fallbackOnNotFound, err
 	}
+	if errors.Is(err, ErrRemoteSnapshotStale) && !errors.Is(err, ErrNotFound) {
+		f.releaseProbe(isProbe)
+		probeHandled = true
+		return RangeResponse{}, false, err
+	}
 	useFallback, retErr := f.shouldFallback(ctx, err, isProbe)
 	probeHandled = true
 	return resp, useFallback, retErr
@@ -499,10 +504,10 @@ func (f *FailoverBackend) tryPrimaryGetRangeVerified(ctx context.Context, key st
 
 var errFailoverTryMirror = errors.New("objstore: failover retry on mirror")
 
-func readCandidateRangeForCachedReader(ctx context.Context, b Backend, key string, offset, length, expectedSize int64, expectedETag string, allowRaw, isFallback bool, seen map[*FailoverBackend]struct{}) ([]byte, string, bool, error) {
+func readCandidateRangeForCachedReader(ctx context.Context, b Backend, key string, offset, length, expectedSize int64, expectedETag string, allowRaw, verifiedModeLatched, isFallback bool, seen map[*FailoverBackend]struct{}) ([]byte, string, bool, error) {
 	if nf, meters := transparentFailoverBackendWithMeters(b); nf != nil {
 		start := time.Now()
-		data, etag, verified, err := nf.readRangeForCachedReaderWithSeen(ctx, key, offset, length, expectedSize, expectedETag, allowRaw, seen)
+		data, etag, verified, err := nf.readRangeForCachedReaderWithSeen(ctx, key, offset, length, expectedSize, expectedETag, allowRaw, verifiedModeLatched, isFallback, seen)
 		elapsed := time.Since(start)
 		for _, m := range meters {
 			m.RecordTransparentRangeRead(verified, uint64(len(data)), elapsed, err)
@@ -555,11 +560,11 @@ func readCandidateRangeForCachedReader(ctx context.Context, b Backend, key strin
 // on a base-only candidate when allowRaw is true) strictly on the exact
 // candidate backend that serves the range bytes. Never runs Stat on primary
 // followed by GetRange on fallback.
-func (f *FailoverBackend) readRangeForCachedReader(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string, allowRaw bool) ([]byte, string, bool, error) {
-	return f.readRangeForCachedReaderWithSeen(ctx, key, offset, length, expectedSize, expectedETag, allowRaw, nil)
+func (f *FailoverBackend) readRangeForCachedReader(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string, allowRaw, verifiedModeLatched bool) ([]byte, string, bool, error) {
+	return f.readRangeForCachedReaderWithSeen(ctx, key, offset, length, expectedSize, expectedETag, allowRaw, verifiedModeLatched, false, nil)
 }
 
-func (f *FailoverBackend) readRangeForCachedReaderWithSeen(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string, allowRaw bool, seen map[*FailoverBackend]struct{}) ([]byte, string, bool, error) {
+func (f *FailoverBackend) readRangeForCachedReaderWithSeen(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string, allowRaw, verifiedModeLatched, inFallback bool, seen map[*FailoverBackend]struct{}) ([]byte, string, bool, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -575,9 +580,12 @@ func (f *FailoverBackend) readRangeForCachedReaderWithSeen(ctx context.Context, 
 	if primaryOnlyReads(ctx) {
 		pctx, cancel := f.primaryContext(ctx)
 		defer cancel()
-		data, etag, verified, err := readCandidateRangeForCachedReader(pctx, f.primary, key, offset, length, expectedSize, expectedETag, allowRaw, false, seen)
+		data, etag, verified, err := readCandidateRangeForCachedReader(pctx, f.primary, key, offset, length, expectedSize, expectedETag, allowRaw, verifiedModeLatched, inFallback, seen)
 		if err == nil {
 			f.primaryReads.Add(1)
+			if inFallback {
+				etag = ""
+			}
 		}
 		return data, etag, verified, err
 	}
@@ -592,7 +600,7 @@ func (f *FailoverBackend) readRangeForCachedReaderWithSeen(ctx context.Context, 
 					f.releaseProbe(true)
 				}
 			}()
-			d, e, v, rerr := readCandidateRangeForCachedReader(pctx, f.primary, key, offset, length, expectedSize, expectedETag, allowRaw, false, seen)
+			d, e, v, rerr := readCandidateRangeForCachedReader(pctx, f.primary, key, offset, length, expectedSize, expectedETag, allowRaw, verifiedModeLatched, inFallback, seen)
 			if errors.Is(rerr, ErrNotFound) {
 				f.releaseProbe(isProbe)
 				probeHandled = true
@@ -614,9 +622,12 @@ func (f *FailoverBackend) readRangeForCachedReaderWithSeen(ctx context.Context, 
 			return nil, "", false, errFailoverTryMirror
 		}()
 		if !errors.Is(err, errFailoverTryMirror) {
-			if !(errors.Is(err, errors.ErrUnsupported) && f.fallbackOnNotFound && f.fallback != nil) {
+			if !(errors.Is(err, errors.ErrUnsupported) && (f.fallbackOnNotFound || verifiedModeLatched) && f.fallback != nil) {
 				if err == nil {
 					f.primaryReads.Add(1)
+					if inFallback {
+						etag = ""
+					}
 				}
 				return data, etag, verified, err
 			}
@@ -626,7 +637,7 @@ func (f *FailoverBackend) readRangeForCachedReaderWithSeen(ctx context.Context, 
 		return nil, "", false, errors.ErrUnsupported
 	}
 	f.fallbackReads.Add(1)
-	data, _, verified, err := readCandidateRangeForCachedReader(ctx, f.fallback, key, offset, length, expectedSize, expectedETag, allowRaw, true, seen)
+	data, _, verified, err := readCandidateRangeForCachedReader(ctx, f.fallback, key, offset, length, expectedSize, expectedETag, allowRaw, verifiedModeLatched, true, seen)
 	if err != nil {
 		return nil, "", verified, err
 	}

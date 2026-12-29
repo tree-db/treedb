@@ -185,6 +185,10 @@ func backendSupportsVerifiedRangeForReader(b Backend, allowFallback bool, seenFa
 		}
 		return false
 	}
+	if sv, ok := b.(SelfVerifyingRangeBackend); ok && sv.SelfVerifiesRange() {
+		_, hasVR := b.(VerifiedRangeBackend)
+		return hasVR
+	}
 	if uw, ok := b.(transparentBackendUnwrapper); ok {
 		if transparentDepth >= maxBackendUnwrapDepth {
 			return false
@@ -218,6 +222,21 @@ func transparentFailoverBackend(b Backend) *FailoverBackend {
 	return fb
 }
 
+func wrapperOwnsVerifiedRange(b Backend) bool {
+	if sv, ok := b.(SelfVerifyingRangeBackend); ok && sv.SelfVerifiesRange() {
+		_, hasVR := b.(VerifiedRangeBackend)
+		return hasVR
+	}
+	if fwd, ok := b.(interface{ ForwardsVerifiedRange() bool }); ok && fwd.ForwardsVerifiedRange() {
+		return false
+	}
+	if _, hasRVR := b.(RoutedVerifiedRangeBackend); hasRVR {
+		return true
+	}
+	vr, ok := unroutedVerifiedRangeBackend(b)
+	return ok && vr != nil
+}
+
 func transparentFailoverBackendWithMeters(b Backend) (*FailoverBackend, []TransparentRangeMeter) {
 	var meters []TransparentRangeMeter
 	cur := b
@@ -227,6 +246,9 @@ func transparentFailoverBackendWithMeters(b Backend) (*FailoverBackend, []Transp
 		}
 		if fb, ok := cur.(*FailoverBackend); ok {
 			return fb, meters
+		}
+		if wrapperOwnsVerifiedRange(cur) {
+			return nil, nil
 		}
 		uw, ok := cur.(transparentBackendUnwrapper)
 		if !ok {
@@ -305,10 +327,11 @@ type rangeSource struct {
 func (r *rangeSource) read(ctx context.Context, startOff, fetchLen int64) ([]byte, error) {
 	r.etagMu.Lock()
 	expectedETag := r.etag
+	verifiedModeLatched := r.mode == rangeModeVerified
 	// When a failover reader has verified-range capability (e.g. a verified
 	// mirror with FallbackOnNotFound: true) and is pinned by an ETag, disallow
 	// raw primary results so the read routes through the verified mirror.
-	allowRaw := r.mode != rangeModeVerified && !(r.hasVerifier && expectedETag != "")
+	allowRaw := !verifiedModeLatched && !(r.hasVerifier && expectedETag != "")
 	r.etagMu.Unlock()
 
 	var (
@@ -325,7 +348,7 @@ func (r *rangeSource) read(ctx context.Context, startOff, fetchLen int64) ([]byt
 		// candidate backend that serves the range bytes. This also keeps a
 		// verified mirror available when a base-only primary's circuit opens.
 		start := time.Now()
-		data, etag, verified, ferr := r.failover.readRangeForCachedReader(ctx, r.key, startOff, fetchLen, r.size, expectedETag, allowRaw)
+		data, etag, verified, ferr := r.failover.readRangeForCachedReader(ctx, r.key, startOff, fetchLen, r.size, expectedETag, allowRaw, verifiedModeLatched)
 		elapsed := time.Since(start)
 		for _, m := range r.failoverMeters {
 			m.RecordTransparentRangeRead(verified, uint64(len(data)), elapsed, ferr)

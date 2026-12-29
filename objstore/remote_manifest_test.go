@@ -5882,3 +5882,364 @@ func TestCachedRangeReaderAt_PinnedBasePrimaryRoutesToVerifiedMirror(t *testing.
 		t.Fatalf("got=%q primaryGetRange=%d, want mirror bytes with 0 raw primary reads", got, primary.getRangeCalls.Load())
 	}
 }
+
+type customETagVerifiedBackend struct {
+	data             []byte
+	etag             string
+	rangeErr         error
+	verifiedCalls    atomic.Int64
+	lastExpectedETag string
+}
+
+func (b *customETagVerifiedBackend) Put(context.Context, string, []byte, string) error {
+	return errors.ErrUnsupported
+}
+func (b *customETagVerifiedBackend) Get(context.Context, string) ([]byte, error) {
+	return append([]byte(nil), b.data...), nil
+}
+func (b *customETagVerifiedBackend) GetRange(_ context.Context, _ string, offset, length int64) ([]byte, error) {
+	end := min(offset+length, int64(len(b.data)))
+	return append([]byte(nil), b.data[offset:end]...), nil
+}
+func (b *customETagVerifiedBackend) Stat(context.Context, string) (ObjectMeta, error) {
+	return ObjectMeta{Size: int64(len(b.data)), ETag: b.etag}, nil
+}
+func (b *customETagVerifiedBackend) GetRangeVerified(_ context.Context, _ string, offset, length, expectedSize int64, expectedETag string) (RangeResponse, error) {
+	b.verifiedCalls.Add(1)
+	b.lastExpectedETag = expectedETag
+	if b.rangeErr != nil {
+		return RangeResponse{}, b.rangeErr
+	}
+	if expectedSize >= 0 && int64(len(b.data)) != expectedSize {
+		return RangeResponse{}, fmt.Errorf("%w: size mismatch", ErrRemoteSnapshotStale)
+	}
+	if expectedETag != "" && !etagsMatch(normalizeETag(b.etag), expectedETag) {
+		return RangeResponse{}, fmt.Errorf("%w: etag mismatch (%q != %q)", ErrRemoteSnapshotStale, b.etag, expectedETag)
+	}
+	end := min(offset+length, int64(len(b.data)))
+	return RangeResponse{Data: append([]byte(nil), b.data[offset:end]...), TotalSize: int64(len(b.data)), ETag: b.etag}, nil
+}
+
+func TestCachedRangeReaderAt_NestedMirrorSuppressesOuterPrimaryETag(t *testing.T) {
+	ctx := context.Background()
+	want := []byte("nested-mirror-identical-bytes-distinct-etag")
+	sha := sha256HexBytes(want)
+
+	outerPrimary := &customETagVerifiedBackend{data: want, etag: `"outer-primary-etag"`, rangeErr: context.DeadlineExceeded}
+	nestedMirrorPrimary := &customETagVerifiedBackend{data: want, etag: `"nested-mirror-az-etag"`}
+	nestedMirrorFallback := NewMemoryBackend()
+	innerFB, err := NewFailoverBackend(nestedMirrorPrimary, nestedMirrorFallback, FailoverOptions{})
+	if err != nil {
+		t.Fatalf("inner NewFailoverBackend: %v", err)
+	}
+	outerFB, err := NewFailoverBackend(outerPrimary, innerFB, FailoverOptions{})
+	if err != nil {
+		t.Fatalf("outer NewFailoverBackend: %v", err)
+	}
+	r, err := NewCachedRangeReaderAt(outerFB, "seg.log", sha, int64(len(want)), RangeReaderOptions{
+		ETag:    `"outer-primary-etag"`,
+		Context: ctx,
+	})
+	if err != nil {
+		t.Fatalf("NewCachedRangeReaderAt: %v", err)
+	}
+	defer func() { _ = r.Close() }()
+
+	got := make([]byte, len(want))
+	if _, err := r.ReadAt(got, 0); err != nil {
+		t.Fatalf("ReadAt nested mirror with distinct ETag failed: %v", err)
+	}
+	if !bytes.Equal(got, want) || nestedMirrorPrimary.verifiedCalls.Load() != 1 || nestedMirrorPrimary.lastExpectedETag != "" {
+		t.Fatalf("got=%q calls=%d lastExpectedETag=%q, want mirror bytes with cleared expectedETag", got, nestedMirrorPrimary.verifiedCalls.Load(), nestedMirrorPrimary.lastExpectedETag)
+	}
+
+	// Size mismatch inside nested mirror must still fail closed with ErrRemoteSnapshotStale.
+	badMirrorPrimary := &customETagVerifiedBackend{data: append(append([]byte(nil), want...), 'X'), etag: `"nested-mirror-az-etag"`}
+	badInnerFB, err := NewFailoverBackend(badMirrorPrimary, nestedMirrorFallback, FailoverOptions{})
+	if err != nil {
+		t.Fatalf("bad inner NewFailoverBackend: %v", err)
+	}
+	badOuterFB, err := NewFailoverBackend(outerPrimary, badInnerFB, FailoverOptions{})
+	if err != nil {
+		t.Fatalf("bad outer NewFailoverBackend: %v", err)
+	}
+	rBad, err := NewCachedRangeReaderAt(badOuterFB, "seg.log", sha, int64(len(want)), RangeReaderOptions{
+		ETag:    `"outer-primary-etag"`,
+		Context: ctx,
+	})
+	if err != nil {
+		t.Fatalf("NewCachedRangeReaderAt bad size: %v", err)
+	}
+	defer func() { _ = rBad.Close() }()
+	if _, err := rBad.ReadAt(make([]byte, len(want)), 0); !errors.Is(err, ErrRemoteSnapshotStale) {
+		t.Fatalf("nested mirror wrong size err=%v, want ErrRemoteSnapshotStale", err)
+	}
+}
+
+func TestCachedRangeReaderAt_FailoverStaysOnVerifiedMirrorAfterPrimaryCooldown(t *testing.T) {
+	ctx := context.Background()
+	const blockSize = 64 << 10
+	data := make([]byte, 2*blockSize)
+	copy(data[:blockSize], bytes.Repeat([]byte("A"), blockSize))
+	copy(data[blockSize:], bytes.Repeat([]byte("B"), blockSize))
+
+	now := time.Unix(1_700_000_000, 0)
+	primary := &failGetRangePlainBackend{data: data, rangeErr: context.DeadlineExceeded}
+	mirror := NewMemoryBackend()
+	if err := mirror.Put(ctx, "seg.log", data, "application/octet-stream"); err != nil {
+		t.Fatalf("seed mirror: %v", err)
+	}
+	fb, err := NewFailoverBackend(primary, mirror, FailoverOptions{
+		FallbackOnNotFound: false,
+		Cooldown:           10 * time.Second,
+		Now:                func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatalf("NewFailoverBackend: %v", err)
+	}
+	r, err := NewCachedRangeReaderAt(fb, "seg.log", sha256HexBytes(data), int64(len(data)), RangeReaderOptions{
+		BlockSize: blockSize,
+		Context:   ctx,
+	})
+	if err != nil {
+		t.Fatalf("NewCachedRangeReaderAt: %v", err)
+	}
+	defer func() { _ = r.Close() }()
+
+	// Block 0: primary times out -> verified mirror serves and latches verified mode.
+	buf0 := make([]byte, 16)
+	if _, err := r.ReadAt(buf0, 0); err != nil {
+		t.Fatalf("ReadAt block 0: %v", err)
+	}
+	if !bytes.Equal(buf0, bytes.Repeat([]byte("A"), 16)) {
+		t.Fatalf("buf0=%q, want AAA...", buf0)
+	}
+	statsAfterTrip := fb.Stats()
+	rawCallsAfterTrip := primary.getRangeCalls.Load()
+
+	// Cooldown expires and base-only primary recovers.
+	now = now.Add(15 * time.Second)
+	primary.rangeErr = nil
+
+	// Block 1 (uncached): primary cannot verify so verified mirror must continue serving
+	// without ErrUnsupported, without raw reads, and without tripping the circuit again.
+	buf1 := make([]byte, 16)
+	if _, err := r.ReadAt(buf1, blockSize); err != nil {
+		t.Fatalf("ReadAt block 1 after cooldown: %v", err)
+	}
+	if !bytes.Equal(buf1, bytes.Repeat([]byte("B"), 16)) {
+		t.Fatalf("buf1=%q, want BBB...", buf1)
+	}
+	if primary.getRangeCalls.Load() != rawCallsAfterTrip {
+		t.Fatalf("primary raw GetRange calls changed after verified mode latched: got %d, want %d", primary.getRangeCalls.Load(), rawCallsAfterTrip)
+	}
+	statsAfterRecover := fb.Stats()
+	if statsAfterRecover.CircuitTrips != statsAfterTrip.CircuitTrips || statsAfterRecover.PrimaryErrors != statsAfterTrip.PrimaryErrors {
+		t.Fatalf("post-cooldown verified mirror fallback tripped circuit: before=%+v after=%+v", statsAfterTrip, statsAfterRecover)
+	}
+	if statsAfterRecover.FallbackReads != statsAfterTrip.FallbackReads+1 {
+		t.Fatalf("FallbackReads=%d, want %d", statsAfterRecover.FallbackReads, statsAfterTrip.FallbackReads+1)
+	}
+}
+
+type transparentSelfVerifyingFailoverWrapper struct {
+	inner Backend
+	data  []byte
+	etag  string
+	calls atomic.Int64
+}
+
+func (w *transparentSelfVerifyingFailoverWrapper) Put(ctx context.Context, key string, data []byte, contentType string) error {
+	return w.inner.Put(ctx, key, data, contentType)
+}
+func (w *transparentSelfVerifyingFailoverWrapper) Get(ctx context.Context, key string) ([]byte, error) {
+	return w.inner.Get(ctx, key)
+}
+func (w *transparentSelfVerifyingFailoverWrapper) GetRange(ctx context.Context, key string, offset, length int64) ([]byte, error) {
+	return w.inner.GetRange(ctx, key, offset, length)
+}
+func (w *transparentSelfVerifyingFailoverWrapper) Stat(ctx context.Context, key string) (ObjectMeta, error) {
+	return w.inner.Stat(ctx, key)
+}
+func (w *transparentSelfVerifyingFailoverWrapper) UnwrapTransparentBackend() Backend {
+	return w.inner
+}
+func (w *transparentSelfVerifyingFailoverWrapper) SelfVerifiesRange() bool { return true }
+func (w *transparentSelfVerifyingFailoverWrapper) GetRangeVerified(_ context.Context, _ string, offset, length, expectedSize int64, expectedETag string) (RangeResponse, error) {
+	w.calls.Add(1)
+	if expectedSize >= 0 && int64(len(w.data)) != expectedSize {
+		return RangeResponse{}, ErrRemoteSnapshotStale
+	}
+	if expectedETag != "" && !etagsMatch(normalizeETag(w.etag), expectedETag) {
+		return RangeResponse{}, ErrRemoteSnapshotStale
+	}
+	end := min(offset+length, int64(len(w.data)))
+	return RangeResponse{Data: append([]byte(nil), w.data[offset:end]...), TotalSize: int64(len(w.data)), ETag: w.etag}, nil
+}
+
+type transparentRoutedVerifyingFailoverWrapper struct {
+	inner Backend
+	data  []byte
+	etag  string
+	calls atomic.Int64
+}
+
+func (w *transparentRoutedVerifyingFailoverWrapper) Put(ctx context.Context, key string, data []byte, contentType string) error {
+	return w.inner.Put(ctx, key, data, contentType)
+}
+func (w *transparentRoutedVerifyingFailoverWrapper) Get(ctx context.Context, key string) ([]byte, error) {
+	return w.inner.Get(ctx, key)
+}
+func (w *transparentRoutedVerifyingFailoverWrapper) GetRange(ctx context.Context, key string, offset, length int64) ([]byte, error) {
+	return w.inner.GetRange(ctx, key, offset, length)
+}
+func (w *transparentRoutedVerifyingFailoverWrapper) Stat(ctx context.Context, key string) (ObjectMeta, error) {
+	return w.inner.Stat(ctx, key)
+}
+func (w *transparentRoutedVerifyingFailoverWrapper) UnwrapTransparentBackend() Backend {
+	return w.inner
+}
+func (w *transparentRoutedVerifyingFailoverWrapper) GetRangeVerifiedRouted(_ context.Context, _ string, offset, length, expectedSize int64, expectedETag string) (RangeResponse, error) {
+	w.calls.Add(1)
+	if expectedSize >= 0 && int64(len(w.data)) != expectedSize {
+		return RangeResponse{}, ErrRemoteSnapshotStale
+	}
+	if expectedETag != "" && !etagsMatch(normalizeETag(w.etag), expectedETag) {
+		return RangeResponse{}, ErrRemoteSnapshotStale
+	}
+	end := min(offset+length, int64(len(w.data)))
+	return RangeResponse{Data: append([]byte(nil), w.data[offset:end]...), TotalSize: int64(len(w.data)), ETag: w.etag}, nil
+}
+
+func TestCachedRangeReaderAt_WrapperOwnedVerificationNotBypassed(t *testing.T) {
+	ctx := context.Background()
+	want := []byte("wrapper-owned-verifier-bytes")
+	sha := sha256HexBytes(want)
+
+	t.Run("self_verifying_wrapper_top_level_and_nested", func(t *testing.T) {
+		basePrimary := &failGetRangePlainBackend{data: bytes.Repeat([]byte("X"), len(want)), etag: `"wrong"`}
+		baseFallback := &failGetRangePlainBackend{data: bytes.Repeat([]byte("Y"), len(want)), etag: `"wrong"`}
+		innerFB, err := NewFailoverBackend(basePrimary, baseFallback, FailoverOptions{})
+		if err != nil {
+			t.Fatalf("inner NewFailoverBackend: %v", err)
+		}
+		wrapper := &transparentSelfVerifyingFailoverWrapper{inner: innerFB, data: want, etag: `"wrapper-etag"`}
+
+		// Top-level reader must use wrapper's SelfVerifyingRangeBackend instead of unwrapping.
+		rTop, err := NewCachedRangeReaderAt(wrapper, "seg.log", sha, int64(len(want)), RangeReaderOptions{
+			ETag:    `"wrapper-etag"`,
+			Context: ctx,
+		})
+		if err != nil {
+			t.Fatalf("NewCachedRangeReaderAt top: %v", err)
+		}
+		defer func() { _ = rTop.Close() }()
+		got := make([]byte, len(want))
+		if _, err := rTop.ReadAt(got, 0); err != nil {
+			t.Fatalf("ReadAt top: %v", err)
+		}
+		if !bytes.Equal(got, want) || wrapper.calls.Load() != 1 {
+			t.Fatalf("top got=%q wrapperCalls=%d, want (%q, 1)", got, wrapper.calls.Load(), want)
+		}
+
+		// Nested as outer failover primary must also honor wrapper's verifier.
+		outerFB, err := NewFailoverBackend(wrapper, NewMemoryBackend(), FailoverOptions{})
+		if err != nil {
+			t.Fatalf("outer NewFailoverBackend: %v", err)
+		}
+		rNested, err := NewCachedRangeReaderAt(outerFB, "seg.log", sha, int64(len(want)), RangeReaderOptions{
+			ETag:    `"wrapper-etag"`,
+			Context: ctx,
+		})
+		if err != nil {
+			t.Fatalf("NewCachedRangeReaderAt nested: %v", err)
+		}
+		defer func() { _ = rNested.Close() }()
+		got2 := make([]byte, len(want))
+		if _, err := rNested.ReadAt(got2, 0); err != nil {
+			t.Fatalf("ReadAt nested: %v", err)
+		}
+		if !bytes.Equal(got2, want) || wrapper.calls.Load() != 2 {
+			t.Fatalf("nested got=%q wrapperCalls=%d, want (%q, 2)", got2, wrapper.calls.Load(), want)
+		}
+	})
+
+	t.Run("routed_verified_wrapper_top_level_and_nested", func(t *testing.T) {
+		innerMem := NewMemoryBackend()
+		if err := innerMem.Put(ctx, "seg.log", bytes.Repeat([]byte("Z"), len(want)), "application/octet-stream"); err != nil {
+			t.Fatalf("seed innerMem: %v", err)
+		}
+		innerFB, err := NewFailoverBackend(innerMem, NewMemoryBackend(), FailoverOptions{})
+		if err != nil {
+			t.Fatalf("inner NewFailoverBackend: %v", err)
+		}
+		wrapper := &transparentRoutedVerifyingFailoverWrapper{inner: innerFB, data: want, etag: `"routed-etag"`}
+
+		rTop, err := NewCachedRangeReaderAt(wrapper, "seg.log", sha, int64(len(want)), RangeReaderOptions{
+			ETag:    `"routed-etag"`,
+			Context: ctx,
+		})
+		if err != nil {
+			t.Fatalf("NewCachedRangeReaderAt routed top: %v", err)
+		}
+		defer func() { _ = rTop.Close() }()
+		got := make([]byte, len(want))
+		if _, err := rTop.ReadAt(got, 0); err != nil {
+			t.Fatalf("ReadAt routed top: %v", err)
+		}
+		if !bytes.Equal(got, want) || wrapper.calls.Load() != 1 {
+			t.Fatalf("routed top got=%q calls=%d, want (%q, 1)", got, wrapper.calls.Load(), want)
+		}
+
+		outerFB, err := NewFailoverBackend(wrapper, NewMemoryBackend(), FailoverOptions{})
+		if err != nil {
+			t.Fatalf("outer NewFailoverBackend routed: %v", err)
+		}
+		rNested, err := NewCachedRangeReaderAt(outerFB, "seg.log", sha, int64(len(want)), RangeReaderOptions{
+			ETag:    `"routed-etag"`,
+			Context: ctx,
+		})
+		if err != nil {
+			t.Fatalf("NewCachedRangeReaderAt routed nested: %v", err)
+		}
+		defer func() { _ = rNested.Close() }()
+		got2 := make([]byte, len(want))
+		if _, err := rNested.ReadAt(got2, 0); err != nil {
+			t.Fatalf("ReadAt routed nested: %v", err)
+		}
+		if !bytes.Equal(got2, want) || wrapper.calls.Load() != 2 {
+			t.Fatalf("routed nested got=%q calls=%d, want (%q, 2)", got2, wrapper.calls.Load(), want)
+		}
+	})
+}
+
+func TestFailoverBackend_GetRangeVerified_SnapshotMismatchDoesNotFailoverOrTripCircuit(t *testing.T) {
+	ctx := context.Background()
+	want := []byte("verified-snapshot-mismatch-payload")
+
+	primary := NewMemoryBackend()
+	mirror := NewMemoryBackend()
+	if err := primary.Put(ctx, "seg.log", want, "application/octet-stream"); err != nil {
+		t.Fatalf("seed primary: %v", err)
+	}
+	if err := mirror.Put(ctx, "seg.log", want, "application/octet-stream"); err != nil {
+		t.Fatalf("seed mirror: %v", err)
+	}
+	fb, err := NewFailoverBackend(primary, mirror, FailoverOptions{FallbackOnNotFound: true})
+	if err != nil {
+		t.Fatalf("NewFailoverBackend: %v", err)
+	}
+
+	// Size mismatch must return ErrRemoteSnapshotStale directly without hitting mirror or tripping circuit.
+	if _, err := fb.GetRangeVerified(ctx, "seg.log", 0, 4, int64(len(want))+1, ""); !errors.Is(err, ErrRemoteSnapshotStale) || errors.Is(err, ErrNotFound) {
+		t.Fatalf("size mismatch err=%v, want ErrRemoteSnapshotStale (not ErrNotFound)", err)
+	}
+	// ETag mismatch must also return ErrRemoteSnapshotStale directly without hitting mirror or tripping circuit.
+	if _, err := fb.GetRangeVerified(ctx, "seg.log", 0, 4, int64(len(want)), `"wrong-etag"`); !errors.Is(err, ErrRemoteSnapshotStale) || errors.Is(err, ErrNotFound) {
+		t.Fatalf("etag mismatch err=%v, want ErrRemoteSnapshotStale (not ErrNotFound)", err)
+	}
+	st := fb.Stats()
+	if st.FallbackReads != 0 || st.PrimaryErrors != 0 || st.CircuitTrips != 0 || st.CircuitOpen || fb.consecutiveFailures != 0 {
+		t.Fatalf("unexpected failover stats after snapshot mismatch: stats=%+v consecutiveFailures=%d", st, fb.consecutiveFailures)
+	}
+}

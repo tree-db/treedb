@@ -11,6 +11,7 @@ import (
 	"runtime"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	treedb "treedb.dev"
@@ -1838,4 +1839,389 @@ func TestColumnBlockCache_Default64BitCapSupportsMultiColDictWorkingSet(t *testi
 	if got := c.dictColSoftCap(); got < maxSingleColDict {
 		t.Fatalf("dictColSoftCap=%d MiB < %d MiB", got>>20, maxSingleColDict>>20)
 	}
+}
+
+func TestColumnBlockCache_ResolveDefaultMaxBytesScalingAndGoMemLimit(t *testing.T) {
+	if strconv.IntSize < 64 {
+		if got := resolveDefaultColumnBlockCacheMaxBytesWithInputs(384<<30, math.MaxInt64); got != defaultColumnBlockCacheMaxBytes32 {
+			t.Fatalf("32-bit default=%d want %d", got, defaultColumnBlockCacheMaxBytes32)
+		}
+		return
+	}
+
+	const unset = math.MaxInt64
+	cases := []struct {
+		name       string
+		hostMem    int64
+		goMemLimit int64
+		want       int64
+	}{
+		{name: "unknown_host", hostMem: 0, goMemLimit: unset, want: 1536 << 20},
+		{name: "16GiB_host", hostMem: 16 << 30, goMemLimit: unset, want: 1536 << 20},
+		{name: "32GiB_host", hostMem: 32 << 30, goMemLimit: unset, want: 1536 << 20},
+		{name: "64GiB_host", hostMem: 64 << 30, goMemLimit: unset, want: 8 << 30},
+		{name: "128GiB_host", hostMem: 128 << 30, goMemLimit: unset, want: 16 << 30},
+		{name: "384GiB_host_capped_16GiB", hostMem: 384 << 30, goMemLimit: unset, want: 16 << 30},
+		{name: "384GiB_with_32GiB_memlimit", hostMem: 384 << 30, goMemLimit: 32 << 30, want: 8 << 30},
+		{name: "384GiB_with_4GiB_memlimit", hostMem: 384 << 30, goMemLimit: 4 << 30, want: 1 << 30},
+		{name: "16GiB_with_1GiB_memlimit", hostMem: 16 << 30, goMemLimit: 1 << 30, want: 256 << 20},
+		{name: "16GiB_with_tiny_memlimit_floor", hostMem: 16 << 30, goMemLimit: 128 << 20, want: 64 << 20},
+		{name: "16GiB_with_generous_memlimit", hostMem: 16 << 30, goMemLimit: 64 << 30, want: 1536 << 20},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := resolveDefaultColumnBlockCacheMaxBytesWithInputs(tc.hostMem, tc.goMemLimit); got != tc.want {
+				t.Fatalf("resolveDefaultColumnBlockCacheMaxBytesWithInputs(%d, %d) = %d (%d MiB), want %d (%d MiB)",
+					tc.hostMem, tc.goMemLimit, got, got>>20, tc.want, tc.want>>20)
+			}
+		})
+	}
+
+	// TREEDB_COLUMN_BLOCK_CACHE_MB override must take precedence over host scaling.
+	t.Setenv(columnBlockCacheEnvMB, "256")
+	if got := columnBlockCacheMaxBytesFromEnv(); got != 256<<20 {
+		t.Fatalf("env override=%d want %d", got, int64(256<<20))
+	}
+	t.Setenv(columnBlockCacheEnvMB, "0")
+	if got := columnBlockCacheMaxBytesFromEnv(); got != 0 {
+		t.Fatalf("env disable=%d want 0", got)
+	}
+}
+
+func TestColumnBlockCache_ShardCountScaling(t *testing.T) {
+	cases := []struct {
+		maxBytes int64
+		procs    int
+		want     int
+	}{
+		{maxBytes: 512 << 10, procs: 192, want: 1},
+		{maxBytes: 4 << 20, procs: 192, want: 4},
+		{maxBytes: 16 << 20, procs: 192, want: 16},
+		{maxBytes: 64 << 20, procs: 192, want: 64},
+		{maxBytes: 128 << 20, procs: 192, want: 128},
+		{maxBytes: 256 << 20, procs: 192, want: 256},
+		{maxBytes: 512 << 20, procs: 1, want: 64},
+		{maxBytes: 512 << 20, procs: 16, want: 64},
+		{maxBytes: 512 << 20, procs: 32, want: 64},
+		{maxBytes: 512 << 20, procs: 33, want: 128},
+		{maxBytes: 512 << 20, procs: 64, want: 128},
+		{maxBytes: 512 << 20, procs: 65, want: 256},
+		{maxBytes: 512 << 20, procs: 128, want: 256},
+		{maxBytes: 512 << 20, procs: 129, want: 512},
+		{maxBytes: 16 << 30, procs: 192, want: 512},
+		{maxBytes: 16 << 30, procs: 512, want: 512},
+	}
+	for _, tc := range cases {
+		if got := columnBlockCacheShardCountForProcs(tc.maxBytes, tc.procs); got != tc.want {
+			t.Fatalf("columnBlockCacheShardCountForProcs(%d MiB, procs=%d) = %d, want %d",
+				tc.maxBytes>>20, tc.procs, got, tc.want)
+		}
+	}
+}
+
+func TestColumnBlockCache_EvictColdBytesOver64Shards(t *testing.T) {
+	// Construct a 512-shard cache to verify evictColdBytes processes shards 64..511
+	// (no hardcoded [64] truncation) and supports oversized-skip resume on high shards.
+	const numShards = 512
+	cache := newColumnBlockCacheWithShardCount(64<<20, numShards)
+	defer cache.Close()
+	if len(cache.shards) != numShards {
+		t.Fatalf("expected %d shards, got %d", numShards, len(cache.shards))
+	}
+
+	makeGran := func(numInt64s int) *columnBlockCachedGranule {
+		vals := make([]int64, numInt64s)
+		vals[0] = int64(1) << 40 // keep 64-bit width
+		return newColumnBlockCachedInt64Granule(vals, nil, nil)
+	}
+	gCold := makeGran(2048) // ~16 KiB
+	gHot := makeGran(2048)  // ~16 KiB
+
+	colCold := cache.internCol("cold_high_shards")
+	colHot := cache.internCol("hot_low_shards")
+
+	// Insert cold entries strictly into shards >= 64 (specifically targeting 64..511).
+	const targetColdEntries = 128
+	var coldKeys []columnBlockCompactKey
+	for id := uint32(1); len(coldKeys) < targetColdEntries && id < 200000; id++ {
+		pk := i5BlockCachePartKey("/tmp/p04_high_shards", "cold", id, 0)
+		ck := columnBlockCompactKey{
+			part:       cache.internPartKey(pk),
+			colID:      colCold,
+			granuleIdx: 0,
+			kind:       columnBlockCacheKindGranule,
+		}
+		if cache.shardIndexCompact(ck) < 64 {
+			continue
+		}
+		if !cache.putGranuleCompact(ck, gCold) {
+			t.Fatalf("put cold granule %d failed", id)
+		}
+		coldKeys = append(coldKeys, ck)
+	}
+	if len(coldKeys) != targetColdEntries {
+		t.Fatalf("found only %d cold keys in shards >= 64", len(coldKeys))
+	}
+
+	// Insert strictly newer hot entries into shards < 64.
+	const targetHotEntries = 32
+	var hotKeys []columnBlockCompactKey
+	for id := uint32(1); len(hotKeys) < targetHotEntries && id < 200000; id++ {
+		pk := i5BlockCachePartKey("/tmp/p04_high_shards", "hot", id, 0)
+		ck := columnBlockCompactKey{
+			part:       cache.internPartKey(pk),
+			colID:      colHot,
+			granuleIdx: 0,
+			kind:       columnBlockCacheKindGranule,
+		}
+		if cache.shardIndexCompact(ck) >= 64 {
+			continue
+		}
+		if !cache.putGranuleCompact(ck, gHot) {
+			t.Fatalf("put hot granule %d failed", id)
+		}
+		hotKeys = append(hotKeys, ck)
+	}
+	if len(hotKeys) != targetHotEntries {
+		t.Fatalf("found only %d hot keys in shards < 64", len(hotKeys))
+	}
+
+	// Evict ~half of the cold bytes. Every evicted entry must come from cold shards >= 64,
+	// and ALL hot entries in shards < 64 must survive!
+	targetFree := int64(targetColdEntries/2) * gCold.approxBytes
+	freed := cache.evictColdBytes(targetFree, 0)
+	if freed < targetFree {
+		t.Fatalf("evictColdBytes freed=%d < target=%d", freed, targetFree)
+	}
+
+	coldEvicted := 0
+	for _, ck := range coldKeys {
+		if _, ok := cache.getGranuleCompact(ck); !ok {
+			coldEvicted++
+		}
+	}
+	if coldEvicted < targetColdEntries/2 {
+		t.Fatalf("expected >= %d cold entries evicted from shards >= 64, got %d", targetColdEntries/2, coldEvicted)
+	}
+	hotSurviving := 0
+	for _, ck := range hotKeys {
+		if _, ok := cache.getGranuleCompact(ck); ok {
+			hotSurviving++
+		}
+	}
+	if hotSurviving != targetHotEntries {
+		t.Fatalf("hot entries in shards < 64 evicted while cold entries in shards >= 64 existed: surviving=%d/%d",
+			hotSurviving, targetHotEntries)
+	}
+	assertColumnBlockCacheInvariants(t, cache)
+
+	// Sub-test: oversized-skip resume (>64 oversized entries followed by a fitting entry)
+	// placed strictly in a high shard index (>= 64).
+	cache2 := newColumnBlockCacheWithShardCount(64<<20, numShards)
+	defer cache2.Close()
+	gBig := makeGran((12 << 10) / 8)
+	gSmall := makeGran((4 << 10) / 8)
+	cid := cache2.internCol("resume_high")
+	const targetShard = 300
+	var highKeys []columnBlockCompactKey
+	for id := uint32(1); len(highKeys) < 72 && id < 500000; id++ {
+		pk := i5BlockCachePartKey("/tmp/p04_resume_high", "ns", id, 0)
+		ck := columnBlockCompactKey{
+			part:       cache2.internPartKey(pk),
+			colID:      cid,
+			granuleIdx: 0,
+			kind:       columnBlockCacheKindGranule,
+		}
+		if cache2.shardIndexCompact(ck) != targetShard {
+			continue
+		}
+		highKeys = append(highKeys, ck)
+	}
+	if len(highKeys) != 72 {
+		t.Fatalf("could not find 72 keys for shard %d (got %d)", targetShard, len(highKeys))
+	}
+	for i := 0; i < 71; i++ {
+		if !cache2.putGranuleCompact(highKeys[i], gBig) {
+			t.Fatalf("put big %d failed", i)
+		}
+	}
+	if !cache2.putGranuleCompact(highKeys[71], gSmall) {
+		t.Fatalf("put small failed")
+	}
+	freed2 := cache2.evictColdBytes(gSmall.approxBytes, gSmall.approxBytes+1024)
+	if freed2 != gSmall.approxBytes {
+		t.Fatalf("high-shard resume evictColdBytes freed=%d want %d", freed2, gSmall.approxBytes)
+	}
+	if _, ok := cache2.getGranuleCompact(highKeys[71]); ok {
+		t.Fatalf("expected small entry in shard %d to be evicted after resuming past 64 oversized entries", targetShard)
+	}
+	assertColumnBlockCacheInvariants(t, cache2)
+}
+
+func TestColumnBlockCache_SampledAccessClockAndHighConcurrencyStress(t *testing.T) {
+	cache := newColumnBlockCacheWithShardCount(64<<20, 256)
+	defer cache.Close()
+
+	// Populate dict, granule, and partCol entries and verify 1/64th accessClock sampling.
+	pk := i5BlockCachePartKey("/tmp/p04_sampled_clock", "ns", 1, 0)
+	cp := cache.internPartKey(pk)
+	partHash := hashColumnBlockPartPrefix(cp)
+	colDict := cache.internCol("url")
+	colGran := cache.internCol("amount")
+	colPart := cache.internCol("day")
+
+	dict := newColumnBlockCachedDictFromFlat(nil, nil, []string{"a", "b", "c"}, nil, nil)
+	if !cache.putDictCompact(cp, colDict, columnBlockDictModeValuesByCode, dict) {
+		t.Fatalf("putDictCompact failed")
+	}
+	vals := make([]int64, 512)
+	vals[0] = int64(1) << 40
+	gran := newColumnBlockCachedInt64Granule(vals, nil, nil)
+	granKey := columnBlockCompactKey{part: cp, colID: colGran, granuleIdx: 0, kind: columnBlockCacheKindGranule}
+	if !cache.putGranuleCompact(granKey, gran) {
+		t.Fatalf("putGranuleCompact failed")
+	}
+	partKey := columnBlockCompactKey{part: cp, colID: colPart, granuleIdx: 0, kind: columnBlockCacheKindPartCol}
+	if !cache.putPartColCompact(partKey, gran) {
+		t.Fatalf("putPartColCompact failed")
+	}
+	dictKey := columnBlockCompactKey{part: cp, colID: colDict, kind: columnBlockCacheKindDict, dictMode: columnBlockDictModeValuesByCode}
+
+	const hitsPerKind = 256
+	clockBefore := cache.accessClock.Load()
+	for i := 0; i < hitsPerKind; i++ {
+		if _, ok := cache.lookupDictCompact(dictKey, true); !ok {
+			t.Fatalf("dict miss on iter %d", i)
+		}
+		if _, ok := cache.getGranuleCompactWithPartHash(partHash, granKey); !ok {
+			t.Fatalf("granule miss on iter %d", i)
+		}
+		if _, ok := cache.getPartColCompactWithPartHash(partHash, partKey); !ok {
+			t.Fatalf("partCol miss on iter %d", i)
+		}
+	}
+	clockDelta := cache.accessClock.Load() - clockBefore
+	// 3 kinds × 256 hits / 64 = ~12 increments (strictly far below 768 un-sampled increments).
+	if clockDelta == 0 || clockDelta > 32 {
+		t.Fatalf("accessClock delta=%d for %d total hits (want sampled in [1, 32])", clockDelta, 3*hitsPerKind)
+	}
+
+	// 64-goroutine concurrent read/write/evictColdBytes stress under -race.
+	const workers = 64
+	var wg sync.WaitGroup
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for iter := 0; iter < 150; iter++ {
+				switch (id + iter) % 5 {
+				case 0:
+					cache.lookupDictCompact(dictKey, true)
+				case 1:
+					cache.getGranuleCompactWithPartHash(partHash, granKey)
+				case 2:
+					cache.getPartColCompactWithPartHash(partHash, partKey)
+				case 3:
+					p := i5BlockCachePartKey("/tmp/p04_stress", "ns", uint32(100+id*4+(iter%4)), 0)
+					cache.putGranule(p, "stress_col", int32(iter%8), gran)
+				case 4:
+					if iter%30 == 0 {
+						cache.evictColdBytes(16<<10, 0)
+					} else {
+						cache.peekPartColCompactWithPartHash(partHash, partKey)
+					}
+				}
+			}
+		}(w)
+	}
+	wg.Wait()
+	assertColumnBlockCacheInvariants(t, cache)
+}
+
+func BenchmarkColumnBlockCache_ParallelHits(b *testing.B) {
+	const numKeys = 512
+	cache := newColumnBlockCacheWithShardCount(256<<20, 512)
+	defer cache.Close()
+
+	vals := make([]int64, 128)
+	vals[0] = int64(1) << 40
+	gran := newColumnBlockCachedInt64Granule(vals, nil, nil)
+	dict := newColumnBlockCachedDictFromFlat(nil, nil, []string{"alpha", "beta", "gamma"}, nil, nil)
+
+	dictKeys := make([]columnBlockCompactKey, numKeys)
+	granKeys := make([]columnBlockCompactKey, numKeys)
+	partKeys := make([]columnBlockCompactKey, numKeys)
+	partHashes := make([]uint64, numKeys)
+	colDict := cache.internCol("url")
+	colGran := cache.internCol("amount")
+	colPart := cache.internCol("day")
+
+	for i := 0; i < numKeys; i++ {
+		pk := i5BlockCachePartKey("/tmp/bench_p04_hits", "ns", uint32(i+1), 0)
+		cp := cache.internPartKey(pk)
+		partHashes[i] = hashColumnBlockPartPrefix(cp)
+		dictKeys[i] = columnBlockCompactKey{part: cp, colID: colDict, kind: columnBlockCacheKindDict, dictMode: columnBlockDictModeValuesByCode}
+		granKeys[i] = columnBlockCompactKey{part: cp, colID: colGran, granuleIdx: int32(i % 16), kind: columnBlockCacheKindGranule}
+		partKeys[i] = columnBlockCompactKey{part: cp, colID: colPart, granuleIdx: 0, kind: columnBlockCacheKindPartCol}
+		if !cache.putDictCompact(cp, colDict, columnBlockDictModeValuesByCode, dict) {
+			b.Fatalf("putDict %d failed", i)
+		}
+		if !cache.putGranuleCompact(granKeys[i], gran) {
+			b.Fatalf("putGranule %d failed", i)
+		}
+		if !cache.putPartColCompact(partKeys[i], gran) {
+			b.Fatalf("putPartCol %d failed", i)
+		}
+	}
+
+	b.Run("Dict", func(b *testing.B) {
+		var seed atomic.Uint64
+		b.ReportAllocs()
+		b.ResetTimer()
+		b.RunParallel(func(pb *testing.PB) {
+			idx := int(seed.Add(1) * 7)
+			for pb.Next() {
+				k := dictKeys[idx&(numKeys-1)]
+				idx++
+				if _, ok := cache.lookupDictCompact(k, true); !ok {
+					b.Error("unexpected dict miss")
+					return
+				}
+			}
+		})
+	})
+
+	b.Run("Granule", func(b *testing.B) {
+		var seed atomic.Uint64
+		b.ReportAllocs()
+		b.ResetTimer()
+		b.RunParallel(func(pb *testing.PB) {
+			idx := int(seed.Add(1) * 7)
+			for pb.Next() {
+				slot := idx & (numKeys - 1)
+				idx++
+				if _, ok := cache.getGranuleCompactWithPartHash(partHashes[slot], granKeys[slot]); !ok {
+					b.Error("unexpected granule miss")
+					return
+				}
+			}
+		})
+	})
+
+	b.Run("PartCol", func(b *testing.B) {
+		var seed atomic.Uint64
+		b.ReportAllocs()
+		b.ResetTimer()
+		b.RunParallel(func(pb *testing.PB) {
+			idx := int(seed.Add(1) * 7)
+			for pb.Next() {
+				slot := idx & (numKeys - 1)
+				idx++
+				if _, ok := cache.getPartColCompactWithPartHash(partHashes[slot], partKeys[slot]); !ok {
+					b.Error("unexpected partCol miss")
+					return
+				}
+			}
+		})
+	})
 }

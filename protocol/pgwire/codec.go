@@ -187,6 +187,9 @@ func MapError(err error) *PGError {
 		}
 		return &PGError{Code: code, Message: err.Error()}
 	}
+	if errors.Is(err, collections.ErrRLSMissingPrincipal) || errors.Is(err, collections.ErrRLSDenied) {
+		return &PGError{Code: SQLStateInsufficientPrivilege, Message: err.Error()}
+	}
 	var stateErr *tdbsql.SQLStateError
 	if errors.As(err, &stateErr) {
 		return &PGError{Code: stateErr.Code, Message: stateErr.Message}

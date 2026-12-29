@@ -1252,6 +1252,50 @@ func TestPGWireDefaultEngineColumnAndHybridPreserveColumnSchemas(t *testing.T) {
 			}
 		})
 	}
+
+	// Verify restarting against a populated TemplateV1 hybrid data directory succeeds cleanly.
+	t.Run("hybrid_template_v1_restart", func(t *testing.T) {
+		dir := t.TempDir()
+		args := []string{
+			"-dir", dir,
+			"-durability", "durable",
+			"-format", "template-v1",
+			"-default-engine", "hybrid",
+		}
+		cfg1, err := parsePGWireArgs(args)
+		if err != nil {
+			t.Fatalf("parsePGWireArgs(first): %v", err)
+		}
+		addr1, stop1 := startTestPGWireServerWithBackend(t, cfg1.storageBackend, cfg1.storeOpts, cfg1.serverConfig())
+		cli1 := dialMinimalPG(t, addr1)
+		if _, err := cli1.query(`CREATE TABLE events (id BIGINT NOT NULL, score DOUBLE PRECISION, note TEXT) ORDER BY (id)`); err != nil {
+			cli1.close()
+			t.Fatalf("CREATE TABLE events: %v", err)
+		}
+		if _, err := cli1.query(`INSERT INTO events (id, score, note) VALUES (7, 9.25, 'hello')`); err != nil {
+			cli1.close()
+			t.Fatalf("INSERT events: %v", err)
+		}
+		cli1.close()
+		if err := stop1(); err != nil {
+			t.Fatalf("stop first server: %v", err)
+		}
+
+		cfg2, err := parsePGWireArgs(args)
+		if err != nil {
+			t.Fatalf("parsePGWireArgs(restart): %v", err)
+		}
+		addr2, _ := startTestPGWireServerWithBackend(t, cfg2.storageBackend, cfg2.storeOpts, cfg2.serverConfig())
+		cli2 := dialMinimalPG(t, addr2)
+		defer cli2.close()
+		rows, err := cli2.query(`SELECT id, score, note FROM events`)
+		if err != nil {
+			t.Fatalf("SELECT events after restart: %v", err)
+		}
+		if len(rows) != 1 || len(rows[0]) != 3 || rows[0][0] != "7" || rows[0][2] != "hello" {
+			t.Fatalf("SELECT events after restart = %v, want [[7 9.25 hello]]", rows)
+		}
+	})
 }
 
 func TestPGWireStorageBackendNativeSupportsCreateTextIndexWithColumnAndHybridDefault(t *testing.T) {

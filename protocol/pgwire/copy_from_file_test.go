@@ -314,14 +314,66 @@ func TestPGWire_CopyFromFile_PostCompactErrorSealsLegacyDurableWrite(t *testing.
 		t.Fatalf("pgSealErr.Message = %q, want both committed count and seal failure", pgSealErr.Message)
 	}
 
-	// 3. Zero committed rows or non-CopyPostCompactError must NOT invoke SealLegacyDurableWrite.
+	// 3. Zero committed rows or non-CopyPostCompactError must NOT invoke SealLegacyDurableWrite,
+	//    and bare RLS sentinels must map to SQLSTATE 42501 (insufficient_privilege).
 	_ = ch.mapCopyFromFileError(&tdbsql.CopyPostCompactError{
 		Table:         "hits",
 		RowsCommitted: 0,
 		Err:           context.Canceled,
 	})
-	_ = ch.mapCopyFromFileError(collections.ErrRLSDenied)
+	mappedRLSDenied := ch.mapCopyFromFileError(collections.ErrRLSDenied)
+	mappedRLSMissing := ch.mapCopyFromFileError(collections.ErrRLSMissingPrincipal)
 	if sealCalls != 2 {
 		t.Fatalf("unexpected SealLegacyDurableWrite call on 0-row / non-post-compact error: calls=%d want 2", sealCalls)
+	}
+	for name, mappedErr := range map[string]error{
+		"ErrRLSDenied":           mappedRLSDenied,
+		"ErrRLSMissingPrincipal": mappedRLSMissing,
+	} {
+		var rlsPG *PGError
+		if !errors.As(mappedErr, &rlsPG) {
+			t.Fatalf("%s: expected *PGError, got %T (%v)", name, mappedErr, mappedErr)
+		}
+		if rlsPG.Code != SQLStateInsufficientPrivilege {
+			t.Fatalf("%s: pgErr.Code = %q, want %q (msg=%q)", name, rlsPG.Code, SQLStateInsufficientPrivilege, rlsPG.Message)
+		}
+	}
+}
+
+func TestPGWire_CopyFromFile_CompactPreIngestRLSDeniedReturns42501(t *testing.T) {
+	dataDir := t.TempDir()
+	ndjsonPath := filepath.Join(dataDir, "rows.ndjson")
+	if err := os.WriteFile(ndjsonPath, []byte(`{"id":1,"tenant_id":"t1","val":"x"}`+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	env := startTestServer(t, Config{AllowCopyFromFile: true, CopyFromRoots: []string{dataDir}})
+	conn := dialPG(t, "tcp", env.addr, false)
+	defer conn.close()
+
+	_, _, code := ingestFilesPGSimpleQuery(t, conn, `CREATE TABLE rls_copy_wire (id INT PRIMARY KEY, tenant_id TEXT, val TEXT)`)
+	if code != "" {
+		t.Fatalf("CREATE TABLE failed: %s", code)
+	}
+	env.mgr.SetCollectionRLSPolicy("rls_copy_wire", collections.RLSPolicy{
+		Enabled:     true,
+		TenantField: "tenant_id",
+	})
+
+	// Without an AllowBypass principal, COPY ... (COMPACT true) must fail
+	// pre-ingest with SQLSTATE 42501 and commit 0 rows.
+	_, _, code = ingestFilesPGSimpleQuery(t, conn, fmt.Sprintf(`COPY rls_copy_wire FROM '%s' (FORMAT ndjson, COMPACT true)`, ndjsonPath))
+	if code != SQLStateInsufficientPrivilege {
+		t.Fatalf("wire ErrorResponse code = %q, want %q", code, SQLStateInsufficientPrivilege)
+	}
+
+	// Verify zero rows were ingested before authorization failed.
+	env.mgr.SetCollectionRLSPolicy("rls_copy_wire", collections.RLSPolicy{Enabled: false})
+	_, rows, countCode := ingestFilesPGSimpleQuery(t, conn, `SELECT COUNT(*) FROM rls_copy_wire`)
+	if countCode != "" {
+		t.Fatalf("SELECT COUNT(*) failed: %s", countCode)
+	}
+	if len(rows) != 1 || len(rows[0]) != 1 || rows[0][0] != "0" {
+		t.Fatalf("expected 0 rows ingested after pre-ingest RLS denial, got %v", rows)
 	}
 }

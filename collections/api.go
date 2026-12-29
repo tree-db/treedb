@@ -5707,13 +5707,21 @@ func (m *CollectionManager) ValidateCollectionIncarnation(col *Collection) error
 	return nil
 }
 
+func (m *CollectionManager) stagingFence() (*sync.RWMutex, *map[string]uint64, *atomic.Uint64) {
+	if dbCoord := collectionDBSchemaCoordinatorForDB(m.backingDB()); dbCoord != nil {
+		return &dbCoord.stagingMu, &dbCoord.privateStaging, &dbCoord.privateStagingSeq
+	}
+	return &m.stagingMu, &m.privateStaging, &m.privateStagingSeq
+}
+
 func (m *CollectionManager) isPrivateStagingCollection(name string) bool {
 	if m == nil || name == "" {
 		return false
 	}
-	m.stagingMu.RLock()
-	_, active := m.privateStaging[name]
-	m.stagingMu.RUnlock()
+	mu, priv, _ := m.stagingFence()
+	mu.RLock()
+	_, active := (*priv)[name]
+	mu.RUnlock()
 	return active
 }
 
@@ -5730,17 +5738,18 @@ func (m *CollectionManager) CreatePrivateStagingCollection(meta CollectionMeta) 
 	if name == "" {
 		return nil, 0, false, nil, fmt.Errorf("collections: staging collection name must be non-empty")
 	}
-	m.stagingMu.Lock()
-	if m.privateStaging == nil {
-		m.privateStaging = make(map[string]uint64)
+	mu, priv, seq := m.stagingFence()
+	mu.Lock()
+	if *priv == nil {
+		*priv = make(map[string]uint64)
 	}
-	if _, exists := m.privateStaging[name]; exists {
-		m.stagingMu.Unlock()
+	if _, exists := (*priv)[name]; exists {
+		mu.Unlock()
 		return nil, 0, true, nil, nil
 	}
-	tok := m.privateStagingSeq.Add(1)
-	m.privateStaging[name] = tok
-	m.stagingMu.Unlock()
+	tok := seq.Add(1)
+	(*priv)[name] = tok
+	mu.Unlock()
 
 	released := false
 	release := func() {
@@ -5748,11 +5757,11 @@ func (m *CollectionManager) CreatePrivateStagingCollection(meta CollectionMeta) 
 			return
 		}
 		released = true
-		m.stagingMu.Lock()
-		if cur, ok := m.privateStaging[name]; ok && cur == tok {
-			delete(m.privateStaging, name)
+		mu.Lock()
+		if cur, ok := (*priv)[name]; ok && cur == tok {
+			delete(*priv, name)
 		}
-		m.stagingMu.Unlock()
+		mu.Unlock()
 	}
 
 	_, existed, err := m.CreateCollectionWithStatus(meta)

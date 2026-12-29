@@ -103,6 +103,9 @@ func (m *CollectionManager) renameCollectionWithCommandWALIntentAndExpectation(f
 	if from == to {
 		return fmt.Errorf("collections: cannot rename collection %q to itself", from)
 	}
+	if replay == nil && (m.isPrivateStagingCollection(from) || m.isPrivateStagingCollection(to)) {
+		return fmt.Errorf("%w: collection %q is private staging", ErrCollectionNotFound, from)
+	}
 	if m.nativeJSON != nil && replay == nil {
 		csCaptured, csExclusive := m.enterChangeStreamCommit()
 		defer m.exitChangeStreamCommit(csExclusive)

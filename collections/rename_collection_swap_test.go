@@ -2776,13 +2776,13 @@ func TestCommitWithCollectionSwaps_LegacyReadOnlyReplacementAndGuardedRLSCleanup
 	// restore any prior policy on failed swap, guarded drop, and reverse swap
 	// without clobbering concurrent policy updates or rebound collections, and
 	// CreatePrivateStagingCollection blocks external Open/Drop until released.
-	for _, native := range []bool{false, true} {
-		mode := "legacy"
-		if native {
-			mode = "native"
+	for _, legacy := range []bool{false, true} {
+		mode := "native"
+		if legacy {
+			mode = "legacy"
 		}
 		t.Run(mode, func(t *testing.T) {
-			m, _, clean := openSwapTestManager(t, native)
+			m, _, clean := openSwapTestManager(t, legacy)
 			defer clean()
 
 			pol := RLSPolicy{Enabled: true, TenantField: "tenant"}
@@ -2899,9 +2899,37 @@ func TestCommitWithCollectionSwaps_LegacyReadOnlyReplacementAndGuardedRLSCleanup
 			if _, insErr := privCol.Insert([]byte("s1"), []byte(`{"v":1}`)); insErr != nil {
 				t.Fatalf("private staging handle Insert: %v", insErr)
 			}
+			// A second CollectionManager sharing the same backing DB must also
+			// observe the DB-scoped staging privacy fence.
+			mgr2 := NewCollectionManager(m.backingDB())
+			defer func() { _ = mgr2.Close() }()
+			if _, openErr := mgr2.OpenCollection("priv_stage_col"); !errors.Is(openErr, ErrCollectionNotFound) {
+				t.Fatalf("second-manager OpenCollection on private staging = %v, want ErrCollectionNotFound", openErr)
+			}
+			if _, openSharedErr := mgr2.OpenCollectionShared("priv_stage_col"); !errors.Is(openSharedErr, ErrCollectionNotFound) {
+				t.Fatalf("second-manager OpenCollectionShared on private staging = %v, want ErrCollectionNotFound", openSharedErr)
+			}
+			if _, dropErr := mgr2.DropCollection("priv_stage_col"); !errors.Is(dropErr, ErrTxnConflict) {
+				t.Fatalf("second-manager DropCollection on private staging = %v, want ErrTxnConflict", dropErr)
+			}
+			if renameErr := mgr2.RenameCollection("priv_stage_col", "priv_stage_col_renamed", false); !errors.Is(renameErr, ErrCollectionNotFound) {
+				t.Fatalf("second-manager RenameCollection on private staging = %v, want ErrCollectionNotFound", renameErr)
+			}
+			if _, _, existed2, rel2, err2 := mgr2.CreatePrivateStagingCollection(CollectionMeta{
+				Name:    "priv_stage_col",
+				Options: CollectionOptions{DocumentFormat: DocumentFormatJSON},
+			}); err2 != nil || !existed2 {
+				if rel2 != nil {
+					rel2()
+				}
+				t.Fatalf("second-manager CreatePrivateStagingCollection on active private staging = (existed=%v, err=%v), want (true, nil)", existed2, err2)
+			}
 			releasePriv()
 			if _, openErr := m.OpenCollection("priv_stage_col"); openErr != nil {
 				t.Fatalf("OpenCollection after releasePriv: %v", openErr)
+			}
+			if _, openErr2 := mgr2.OpenCollection("priv_stage_col"); openErr2 != nil {
+				t.Fatalf("second-manager OpenCollection after releasePriv: %v", openErr2)
 			}
 		})
 	}

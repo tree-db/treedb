@@ -11,6 +11,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unsafe"
 
 	treedb "treedb.dev"
 	"treedb.dev/collections"
@@ -1547,5 +1548,580 @@ func BenchmarkRadixTopKCensus_AllEqualCount(b *testing.B) {
 				}
 			}
 		})
+	}
+}
+
+func TestRadixTopKCensus_SpillReaderAndScratchBudgetCharging(t *testing.T) {
+	t.Run("ReaderBufferExceedsBudgetRejectsBeforeRead", func(t *testing.T) {
+		store := newRadixSpillStore(1, 0, t.TempDir()) // spillReaderBufBytes = 64 KiB
+		defer store.Close()
+		ch := makeCensusInlineStrChunk(1, 1, 1, 32)
+		if err := store.AppendChunk(0, ch, 1); err != nil {
+			t.Fatalf("AppendChunk: %v", err)
+		}
+		if err := store.SealForRead(); err != nil {
+			t.Fatalf("SealForRead: %v", err)
+		}
+		if err := store.EnsureMaxLiveBytes(0); err != nil {
+			t.Fatalf("EnsureMaxLiveBytes: %v", err)
+		}
+
+		const tightMax = 8 << 10
+		collector := &radixPhase2Collector{maxMem: tightMax}
+		mem := &radixCensusMemTracker{collector: collector, store: store}
+		var scratch radixCensusChunkScratch
+		defer scratch.release(mem)
+
+		called := false
+		err := forEachCensusChunk(store, 0, &scratch, mem, func([]byte) error {
+			called = true
+			return nil
+		})
+		if !errors.Is(err, errCensusMemExceeded) {
+			t.Fatalf("got err=%v, want errCensusMemExceeded", err)
+		}
+		if called {
+			t.Fatal("callback must not run when spill reader buffer exceeds budget")
+		}
+		if scratch.buf != nil || scratch.reserved != 0 {
+			t.Fatalf("expected unallocated scratch on reader reject, got cap=%d reserved=%d", cap(scratch.buf), scratch.reserved)
+		}
+		if got := collector.activeHTMem.Load(); got != 0 {
+			t.Fatalf("activeHTMem leaked %d bytes", got)
+		}
+		if peak := collector.peakMem.Load(); peak > tightMax {
+			t.Fatalf("peakMem=%d exceeded tightMax=%d", peak, tightMax)
+		}
+	})
+
+	t.Run("ScratchGrowthExceedsBudgetRejectsBeforeAlloc", func(t *testing.T) {
+		store := newRadixSpillStore(1, 32<<10, t.TempDir()) // spillReaderBufBytes = 4096
+		defer store.Close()
+		ch1 := makeCensusInlineStrChunk(1, 1, 1, 1004)  // 1024 B
+		ch2 := makeCensusInlineStrChunk(2, 1, 1, 12268) // 12288 B
+		if err := store.AppendChunk(0, ch1, 1); err != nil {
+			t.Fatalf("AppendChunk(1): %v", err)
+		}
+		if err := store.AppendChunk(0, ch2, 1); err != nil {
+			t.Fatalf("AppendChunk(2): %v", err)
+		}
+		if err := store.SealForRead(); err != nil {
+			t.Fatalf("SealForRead: %v", err)
+		}
+		if err := store.EnsureMaxLiveBytes(0); err != nil {
+			t.Fatalf("EnsureMaxLiveBytes: %v", err)
+		}
+
+		// Fits reader (4096) + ch1 (1024) = 5120, but NOT reader (4096) + ch2 (12288) = 16384.
+		const tightMax = 12 << 10
+		collector := &radixPhase2Collector{maxMem: tightMax}
+		mem := &radixCensusMemTracker{collector: collector, store: store}
+		var scratch radixCensusChunkScratch
+		defer scratch.release(mem)
+
+		chunksSeen := 0
+		err := forEachCensusChunk(store, 0, &scratch, mem, func(ch []byte) error {
+			chunksSeen++
+			return nil
+		})
+		if !errors.Is(err, errCensusMemExceeded) {
+			t.Fatalf("got err=%v, want errCensusMemExceeded", err)
+		}
+		if chunksSeen != 1 {
+			t.Fatalf("chunksSeen=%d want 1", chunksSeen)
+		}
+		if scratch.buf != nil || scratch.reserved != 0 {
+			t.Fatalf("expected scratch released on failed growth, got cap=%d reserved=%d", cap(scratch.buf), scratch.reserved)
+		}
+		if got := collector.activeHTMem.Load(); got != 0 {
+			t.Fatalf("activeHTMem leaked %d bytes", got)
+		}
+		if peak := collector.peakMem.Load(); peak > tightMax {
+			t.Fatalf("peakMem=%d exceeded tightMax=%d", peak, tightMax)
+		}
+	})
+
+	t.Run("ScratchStaysChargedAcrossPartitionsUntilReleased", func(t *testing.T) {
+		store := newRadixSpillStore(2, 32<<10, t.TempDir()) // spillReaderBufBytes = 4096
+		defer store.Close()
+		ch0 := makeCensusInlineStrChunk(1, 1, 1, 1004) // 1024 B
+		ch1 := makeCensusInlineStrChunk(2, 1, 1, 2028) // 2048 B
+		if err := store.AppendChunk(0, ch0, 1); err != nil {
+			t.Fatalf("AppendChunk(0): %v", err)
+		}
+		if err := store.AppendChunk(1, ch1, 1); err != nil {
+			t.Fatalf("AppendChunk(1): %v", err)
+		}
+		if err := store.SealForRead(); err != nil {
+			t.Fatalf("SealForRead: %v", err)
+		}
+		if err := store.EnsureMaxLiveBytes(0); err != nil {
+			t.Fatalf("EnsureMaxLiveBytes: %v", err)
+		}
+
+		readerBytes := int64(store.spillReaderBufBytes)
+		collector := &radixPhase2Collector{maxMem: 32 << 10}
+		mem := &radixCensusMemTracker{collector: collector, store: store}
+		var scratch radixCensusChunkScratch
+
+		var inScan0 int64
+		if err := forEachCensusChunk(store, 0, &scratch, mem, func(ch []byte) error {
+			inScan0 = collector.activeHTMem.Load()
+			return nil
+		}); err != nil {
+			t.Fatalf("scan 0: %v", err)
+		}
+		if inScan0 != readerBytes+int64(len(ch0)) {
+			t.Fatalf("during scan 0: activeHTMem=%d want %d", inScan0, readerBytes+int64(len(ch0)))
+		}
+		if after0 := collector.activeHTMem.Load(); after0 != int64(len(ch0)) {
+			t.Fatalf("after scan 0: activeHTMem=%d want %d (reader released, scratch retained)", after0, len(ch0))
+		}
+
+		var inScan1 int64
+		if err := forEachCensusChunk(store, 1, &scratch, mem, func(ch []byte) error {
+			inScan1 = collector.activeHTMem.Load()
+			return nil
+		}); err != nil {
+			t.Fatalf("scan 1: %v", err)
+		}
+		if inScan1 != readerBytes+int64(len(ch1)) {
+			t.Fatalf("during scan 1: activeHTMem=%d want %d", inScan1, readerBytes+int64(len(ch1)))
+		}
+		if after1 := collector.activeHTMem.Load(); after1 != int64(len(ch1)) {
+			t.Fatalf("after scan 1: activeHTMem=%d want %d", after1, len(ch1))
+		}
+
+		scratch.release(mem)
+		if got := collector.activeHTMem.Load(); got != 0 {
+			t.Fatalf("after scratch release: activeHTMem=%d want 0", got)
+		}
+	})
+}
+
+func TestRadixTopKCensus_Phase2aPreAllocationReservations(t *testing.T) {
+	t.Run("ResetRejectsBeforeAllocating", func(t *testing.T) {
+		store := newRadixSpillStore(1, 0, t.TempDir())
+		defer store.Close()
+		collector := &radixPhase2Collector{maxMem: 512} // < 64*16 = 1024
+		mem := &radixCensusMemTracker{collector: collector, store: store}
+		tbl, ok := acquireRadixPartCensusTableWithMem(64, 0, mem)
+		if ok || tbl != nil {
+			releaseRadixPartCensusTable(tbl)
+			t.Fatalf("expected acquire to fail before allocating, got tbl=%v ok=%v", tbl, ok)
+		}
+		if got := collector.activeHTMem.Load(); got != 0 {
+			t.Fatalf("activeHTMem=%d want 0", got)
+		}
+		if peak := collector.peakMem.Load(); peak != 0 {
+			t.Fatalf("peakMem=%d want 0", peak)
+		}
+	})
+
+	t.Run("GrowReservesOldAndNewDuringRehash", func(t *testing.T) {
+		store := newRadixSpillStore(1, 0, t.TempDir())
+		defer store.Close()
+
+		// 64 slots = 1024 B, 128 slots = 2048 B. Rehashing requires 1024 + 2048 = 3072 B.
+		// Budget 2560 fits 1024 and 2048 individually, but NOT simultaneously during rehash.
+		collector := &radixPhase2Collector{maxMem: 2560}
+		mem := &radixCensusMemTracker{collector: collector, store: store}
+		tbl, ok := acquireRadixPartCensusTableWithMem(16, 0, mem)
+		if !ok {
+			t.Fatal("initial 64-slot table should fit in 2560 B")
+		}
+		defer releaseRadixPartCensusTable(tbl)
+
+		var failedAt uint64
+		for i := uint64(1); i <= 60; i++ {
+			if !tbl.add(i, 1, 0) {
+				failedAt = i
+				break
+			}
+		}
+		if failedAt == 0 || !tbl.memExceeded || tbl.overflow {
+			t.Fatalf("expected memExceeded on grow (failedAt=%d memExceeded=%v overflow=%v)", failedAt, tbl.memExceeded, tbl.overflow)
+		}
+		if len(tbl.slots) != 64 {
+			t.Fatalf("table grew to %d slots despite failed reservation", len(tbl.slots))
+		}
+		if tbl.reserved != 1024 || collector.activeHTMem.Load() != 1024 {
+			t.Fatalf("reserved=%d activeHTMem=%d want 1024", tbl.reserved, collector.activeHTMem.Load())
+		}
+		if peak := collector.peakMem.Load(); peak > 2560 {
+			t.Fatalf("peakMem=%d exceeded 2560", peak)
+		}
+
+		// With 3072 B, rehash succeeds, peaks at 3072, and releases old 1024 down to 2048.
+		collector.maxMem = 3072
+		tbl.memExceeded = false
+		if !tbl.add(failedAt, 1, 0) {
+			t.Fatalf("expected grow to succeed with maxMem=3072")
+		}
+		if len(tbl.slots) != 128 {
+			t.Fatalf("len(slots)=%d want 128", len(tbl.slots))
+		}
+		if peak := collector.peakMem.Load(); peak != 3072 {
+			t.Fatalf("peakMem=%d want 3072 (old+new during rehash)", peak)
+		}
+		if tbl.reserved != 2048 || collector.activeHTMem.Load() != 2048 {
+			t.Fatalf("after rehash: reserved=%d activeHTMem=%d want 2048", tbl.reserved, collector.activeHTMem.Load())
+		}
+	})
+
+	t.Run("ExtractTopKReservesCandsAndTempHeapBeforeAlloc", func(t *testing.T) {
+		store := newRadixSpillStore(1, 0, t.TempDir())
+		defer store.Close()
+
+		const keep = 32 // > 16 stackTop so temp heap = 32*16 = 512 B, cands = 32*32 = 1024 B
+		candBytes := int64(keep) * int64(unsafe.Sizeof(radixCensusCand{}))
+		tempHeapBytes := int64(keep) * int64(unsafe.Sizeof(radixFlatK64Slot{}))
+
+		collector := &radixPhase2Collector{maxMem: 8192}
+		mem := &radixCensusMemTracker{collector: collector, store: store}
+		tbl, ok := acquireRadixPartCensusTableWithMem(32, 0, mem)
+		if !ok {
+			t.Fatal("acquire table failed")
+		}
+		defer releaseRadixPartCensusTable(tbl)
+		for i := uint64(1); i <= 32; i++ {
+			if !tbl.add(i*7, i, 0) {
+				t.Fatalf("add(%d) failed", i)
+			}
+		}
+		baseMem := tbl.reserved
+
+		// Fits candBytes alone, but NOT candBytes + tempHeapBytes.
+		collector.maxMem = baseMem + candBytes + tempHeapBytes - 1
+		collector.peakMem.Store(baseMem)
+		cands, _, _, ok := tbl.extractTopKWithMem(0, keep, mem)
+		if ok || cands != nil {
+			t.Fatalf("expected extractTopKWithMem to fail before allocating temp heap, got ok=%v len=%d", ok, len(cands))
+		}
+		if got := collector.activeHTMem.Load(); got != baseMem {
+			t.Fatalf("activeHTMem=%d want %d", got, baseMem)
+		}
+
+		// Exact budget for candBytes + tempHeapBytes succeeds and releases tempHeapBytes.
+		collector.maxMem = baseMem + candBytes + tempHeapBytes
+		cands, nextUpper, candMem, ok := tbl.extractTopKWithMem(0, keep, mem)
+		if !ok || len(cands) != keep || nextUpper != 0 || candMem != candBytes {
+			t.Fatalf("extractTopKWithMem got ok=%v len=%d nextUpper=%d candMem=%d", ok, len(cands), nextUpper, candMem)
+		}
+		if peak := collector.peakMem.Load(); peak != baseMem+candBytes+tempHeapBytes {
+			t.Fatalf("peakMem=%d want %d", peak, baseMem+candBytes+tempHeapBytes)
+		}
+		if got := collector.activeHTMem.Load(); got != baseMem+candBytes {
+			t.Fatalf("after extract: activeHTMem=%d want %d (temp heap released)", got, baseMem+candBytes)
+		}
+		mem.release(candMem)
+	})
+}
+
+func TestRadixTopKCensus_VerifierKeyCopyAndRowMaterializationPreReserve(t *testing.T) {
+	ctx := context.Background()
+
+	type shapeCase struct {
+		name      string
+		strLen    int
+		numCols   int
+		keySlot   int
+		cntSlot   int
+		makeChunk func(rep int, strLen int) []byte
+		verify    func(cp *CompiledPlan, store *radixSpillStore, mem *radixCensusMemTracker, scratch *ExecutorScratch, cs *radixCensusChunkScratch) ([]radixTopKItem, int64, error)
+	}
+
+	cases := []shapeCase{
+		{
+			name:    "dictPreAggStr",
+			strLen:  6144,
+			numCols: 2,
+			keySlot: 0,
+			cntSlot: 1,
+			makeChunk: func(rep int, strLen int) []byte {
+				one := makeCensusInlineStrChunk(42, 1, 1, strLen)
+				out := make([]byte, 0, len(one)*rep)
+				for i := 0; i < rep; i++ {
+					out = append(out, one...)
+				}
+				return out
+			},
+			verify: func(cp *CompiledPlan, store *radixSpillStore, mem *radixCensusMemTracker, scratch *ExecutorScratch, cs *radixCensusChunkScratch) ([]radixTopKItem, int64, error) {
+				return cp.verifyCensusKeysInPartition(ctx, store, nil, 0, []uint64{42}, cs, scratch, mem)
+			},
+		},
+		{
+			name:    "I64Str",
+			strLen:  6144,
+			numCols: 3,
+			keySlot: 1,
+			cntSlot: 2,
+			makeChunk: func(rep int, strLen int) []byte {
+				one := makeCensusInlineI64StrChunk(42, 1, strLen)
+				out := make([]byte, 0, len(one)*rep)
+				for i := 0; i < rep; i++ {
+					out = append(out, one...)
+				}
+				return out
+			},
+			verify: func(cp *CompiledPlan, store *radixSpillStore, mem *radixCensusMemTracker, scratch *ExecutorScratch, cs *radixCensusChunkScratch) ([]radixTopKItem, int64, error) {
+				plan := &radixGroupByPlan{
+					shape:         radixShapeInt64String,
+					origKeyRole:   []uint8{radixKeyRoleInt0, radixKeyRoleStr},
+					aggs:          []radixAggSpec{{op: AggCountStar}},
+					countStarOnly: true,
+				}
+				return cp.verifyCensusKeysInPartitionI64Str(ctx, plan, store, nil, 0, []uint64{42}, cs, scratch, mem)
+			},
+		},
+		{
+			name:    "I64I64Str",
+			strLen:  6144,
+			numCols: 4,
+			keySlot: 2,
+			cntSlot: 3,
+			makeChunk: func(rep int, strLen int) []byte {
+				one := makeCensusInlineI64I64StrChunk(42, 1, strLen)
+				out := make([]byte, 0, len(one)*rep)
+				for i := 0; i < rep; i++ {
+					out = append(out, one...)
+				}
+				return out
+			},
+			verify: func(cp *CompiledPlan, store *radixSpillStore, mem *radixCensusMemTracker, scratch *ExecutorScratch, cs *radixCensusChunkScratch) ([]radixTopKItem, int64, error) {
+				plan := &radixGroupByPlan{
+					shape:         radixShapeInt64Int64String,
+					origKeyRole:   []uint8{radixKeyRoleInt0, radixKeyRoleInt1, radixKeyRoleStr},
+					aggs:          []radixAggSpec{{op: AggCountStar}},
+					countStarOnly: true,
+				}
+				return cp.verifyCensusKeysInPartitionI64I64Str(ctx, plan, store, nil, 0, []uint64{42}, cs, scratch, mem)
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			// Use a spilled store with small reader buffer (4 KiB) and 40 identical
+			// 6 KiB records split across chunks so non-owning lookup hits 39 times.
+			store := newRadixSpillStore(1, 32<<10, t.TempDir())
+			defer store.Close()
+			for i := 0; i < 40; i++ {
+				ch := tc.makeChunk(1, tc.strLen)
+				if err := store.AppendChunk(0, ch, 1); err != nil {
+					t.Fatalf("AppendChunk(%d): %v", i, err)
+				}
+			}
+			if err := store.SealForRead(); err != nil {
+				t.Fatalf("SealForRead: %v", err)
+			}
+			if err := store.EnsureMaxLiveBytes(0); err != nil {
+				t.Fatalf("EnsureMaxLiveBytes: %v", err)
+			}
+
+			cp := &CompiledPlan{
+				orderBy: []compiledOrderBy{
+					{expr: &CompiledExpr{kind: ExprFieldRef, slotIdx: tc.cntSlot}, desc: true},
+					{expr: &CompiledExpr{kind: ExprFieldRef, slotIdx: tc.keySlot}, desc: false},
+				},
+			}
+			scratch := AcquireExecutorScratch(0)
+			defer scratch.Release()
+
+			// Subcase 1: Budget fits spill reader (4 KiB) + chunkScratch (~6.2 KiB)
+			// = ~10.2 KiB, but NOT the owned 6 KiB key copy in exact (~16.4 KiB).
+			{
+				const keyRejectBudget = 12 << 10
+				collector := &radixPhase2Collector{maxMem: keyRejectBudget}
+				mem := &radixCensusMemTracker{collector: collector, store: store}
+				var cs radixCensusChunkScratch
+				items, itemsMem, err := tc.verify(cp, store, mem, scratch, &cs)
+				cs.release(mem)
+				if !errors.Is(err, errCensusMemExceeded) {
+					t.Fatalf("key-copy budget: got err=%v items=%d, want errCensusMemExceeded", err, len(items))
+				}
+				if itemsMem != 0 || collector.activeHTMem.Load() != 0 {
+					t.Fatalf("key-copy reject leaked memory: itemsMem=%d activeHTMem=%d", itemsMem, collector.activeHTMem.Load())
+				}
+				if peak := collector.peakMem.Load(); peak > keyRejectBudget {
+					t.Fatalf("key-copy reject peakMem=%d exceeded %d", peak, keyRejectBudget)
+				}
+			}
+
+			// Subcase 2: Budget fits reader (4 KiB) + chunkScratch (~6.2 KiB) + exact key (~6.3 KiB)
+			// = ~16.5 KiB, and even after reader is released (~12.5 KiB), does NOT fit materializing
+			// the result row StringValue copy (~6.5 KiB -> ~19 KiB total).
+			{
+				const rowRejectBudget = 17 << 10
+				collector := &radixPhase2Collector{maxMem: rowRejectBudget}
+				mem := &radixCensusMemTracker{collector: collector, store: store}
+				var cs radixCensusChunkScratch
+				items, itemsMem, err := tc.verify(cp, store, mem, scratch, &cs)
+				cs.release(mem)
+				if !errors.Is(err, errCensusMemExceeded) {
+					t.Fatalf("row-materialize budget: got err=%v items=%d, want errCensusMemExceeded", err, len(items))
+				}
+				if itemsMem != 0 || collector.activeHTMem.Load() != 0 {
+					t.Fatalf("row-materialize reject leaked memory: itemsMem=%d activeHTMem=%d", itemsMem, collector.activeHTMem.Load())
+				}
+				if peak := collector.peakMem.Load(); peak > rowRejectBudget {
+					t.Fatalf("row-materialize reject peakMem=%d exceeded %d", peak, rowRejectBudget)
+				}
+			}
+
+			// Subcase 3: Budget fits chunkScratch (~6.2 KiB) + exact key (~6.3 KiB) + ONE copy
+			// of result row payload (~6.5 KiB) = ~19 KiB, while 40 repeated records hit the
+			// non-owning lookup path AND aliased orderKeys[1] is NOT double-charged (+6 KiB = 25 KiB).
+			{
+				const fitBudget = 22 << 10
+				collector := &radixPhase2Collector{maxMem: fitBudget}
+				mem := &radixCensusMemTracker{collector: collector, store: store}
+				var cs radixCensusChunkScratch
+				items, itemsMem, err := tc.verify(cp, store, mem, scratch, &cs)
+				if err != nil {
+					cs.release(mem)
+					t.Fatalf("expected fit under %d B (no double-charge on aliased orderKey or repeated lookups), got %v", fitBudget, err)
+				}
+				if len(items) != 1 || items[0].row[tc.cntSlot].I64 != 40 {
+					t.Fatalf("unexpected verified items: %+v", items)
+				}
+				wantItemMem := int64(tc.numCols+len(cp.orderBy))*2*valueElemSize + int64(tc.strLen)
+				if items[0].memBytes != wantItemMem {
+					t.Fatalf("item.memBytes=%d want %d (aliased string payload must not be charged twice)", items[0].memBytes, wantItemMem)
+				}
+				if peak := collector.peakMem.Load(); peak > fitBudget {
+					t.Fatalf("peakMem=%d exceeded fitBudget=%d", peak, fitBudget)
+				}
+				mem.release(itemsMem)
+				cs.release(mem)
+				if got := collector.activeHTMem.Load(); got != 0 {
+					t.Fatalf("activeHTMem=%d want 0 after release", got)
+				}
+			}
+		})
+	}
+
+	t.Run("Int64PairRowMaterializationPreReserve", func(t *testing.T) {
+		store := newRadixSpillStore(1, 0, t.TempDir())
+		defer store.Close()
+		ch := makeCensusInt64PairChunk(10, 4, false)
+		if err := store.AppendChunk(0, ch, 4); err != nil {
+			t.Fatalf("AppendChunk: %v", err)
+		}
+		if err := store.SealForRead(); err != nil {
+			t.Fatalf("SealForRead: %v", err)
+		}
+		live := store.LiveMemBytes()
+		plan := &radixGroupByPlan{
+			shape:         radixShapeInt64Pair,
+			origKeyRole:   []uint8{radixKeyRoleInt0, radixKeyRoleInt1},
+			aggs:          []radixAggSpec{{op: AggCountStar}},
+			countStarOnly: true,
+			fixedBytes:    40,
+		}
+		cp := &CompiledPlan{
+			orderBy: []compiledOrderBy{
+				{expr: &CompiledExpr{kind: ExprFieldRef, slotIdx: 2}, desc: true},
+				{expr: &CompiledExpr{kind: ExprFieldRef, slotIdx: 0}, desc: false},
+			},
+		}
+		scratch := AcquireExecutorScratch(0)
+		defer scratch.Release()
+
+		// Fits wantSet + exactCounts + keys + items header (~800 B), but NOT 4 rows + orderKeys (~1500 B).
+		tightMax := live + 1024
+		collector := &radixPhase2Collector{maxMem: tightMax}
+		mem := &radixCensusMemTracker{collector: collector, store: store}
+		var cs radixCensusChunkScratch
+		items, itemsMem, err := cp.verifyCensusKeysInPartitionInt64Pair(ctx, plan, store, 0, []uint64{10, 11, 12, 13}, &cs, scratch, mem)
+		cs.release(mem)
+		if !errors.Is(err, errCensusMemExceeded) {
+			t.Fatalf("Int64Pair row-materialize: got err=%v items=%d, want errCensusMemExceeded", err, len(items))
+		}
+		if itemsMem != 0 || collector.activeHTMem.Load() != 0 {
+			t.Fatalf("Int64Pair reject leaked memory: itemsMem=%d activeHTMem=%d", itemsMem, collector.activeHTMem.Load())
+		}
+		if peak := collector.peakMem.Load(); peak > tightMax {
+			t.Fatalf("peakMem=%d exceeded tightMax=%d", peak, tightMax)
+		}
+	})
+}
+
+func TestRadixTopKCensus_SentinelReleasesAggregationBuffersBetweenIterations(t *testing.T) {
+	ctx := context.Background()
+	const numParts = 4
+	const keep = 2
+	const origPartBudget = 64 << 10
+
+	store := newRadixSpillStore(numParts, 0, t.TempDir())
+	defer store.Close()
+	// Partitions 0 and 1 have 4 keys each (> keep=2) with high counts so both
+	// emit high-upper sentinels and invoke aggregatePartition serially (p2Workers=1).
+	// Partitions 2 and 3 have 1 low-count key each so they verify normally.
+	if err := store.AppendChunk(0, makeCensusInlineStrChunk(1, 4, 100, 16), 4); err != nil {
+		t.Fatalf("AppendChunk(0): %v", err)
+	}
+	if err := store.AppendChunk(1, makeCensusInlineStrChunk(101, 4, 90, 16), 4); err != nil {
+		t.Fatalf("AppendChunk(1): %v", err)
+	}
+	if err := store.AppendChunk(2, makeCensusInlineStrChunk(201, 1, 10, 16), 1); err != nil {
+		t.Fatalf("AppendChunk(2): %v", err)
+	}
+	if err := store.AppendChunk(3, makeCensusInlineStrChunk(301, 1, 5, 16), 1); err != nil {
+		t.Fatalf("AppendChunk(3): %v", err)
+	}
+	if err := store.SealForRead(); err != nil {
+		t.Fatalf("SealForRead: %v", err)
+	}
+
+	cp := &CompiledPlan{
+		orderBy: []compiledOrderBy{
+			{expr: &CompiledExpr{kind: ExprFieldRef, slotIdx: 1}, desc: true},
+			{expr: &CompiledExpr{kind: ExprFieldRef, slotIdx: 0}, desc: false},
+		},
+	}
+	plan := &radixGroupByPlan{
+		dictPreAggStr: true,
+		origKeyRole:   []uint8{radixKeyRoleStr},
+		aggs:          []radixAggSpec{{op: AggCountStar}},
+	}
+	collector := &radixPhase2Collector{
+		cp:     cp,
+		mode:   radixOutTopK,
+		keep:   keep,
+		maxMem: 512 << 10,
+	}
+
+	var sentinelCalls int
+	err := cp.execDictPreAggTopKCensus(ctx, plan, store, 0, nil, numParts, 1, origPartBudget, keep, collector,
+		func(wCtx context.Context, st *radixSpillStore, partIdx int, partSeq int64, depth int, seed uint64, budget int64, reusableTbl **radixPartTable, l2Split **radixL2SubSplitter, chunkScratch *[]byte, scratch *ExecutorScratch) error {
+			sentinelCalls++
+			if budget != origPartBudget {
+				t.Errorf("sentinel call %d (part %d): budget=%d want original %d", sentinelCalls, partIdx, budget, origPartBudget)
+			}
+			if *reusableTbl != nil {
+				t.Errorf("sentinel call %d (part %d): reusableTbl was retained across census iterations", sentinelCalls, partIdx)
+			}
+			if *l2Split != nil {
+				t.Errorf("sentinel call %d (part %d): l2Split was retained across census iterations", sentinelCalls, partIdx)
+			}
+			if cap(*chunkScratch) != 0 {
+				t.Errorf("sentinel call %d (part %d): chunkScratch cap=%d was retained across census iterations", sentinelCalls, partIdx, cap(*chunkScratch))
+			}
+			// Simulate aggregatePartition leaving backing buffers in both pointers and scratch.
+			*reusableTbl = &radixPartTable{}
+			*l2Split = &radixL2SubSplitter{}
+			*chunkScratch = make([]byte, 4096)
+			collector.totalGroups.Add(4)
+			return nil
+		})
+	if err != nil {
+		t.Fatalf("execDictPreAggTopKCensus: %v", err)
+	}
+	if sentinelCalls < 2 {
+		t.Fatalf("expected >= 2 sentinel aggregatePartition calls, got %d", sentinelCalls)
+	}
+	if got := collector.activeHTMem.Load(); got != 0 {
+		t.Fatalf("activeHTMem=%d want 0", got)
 	}
 }

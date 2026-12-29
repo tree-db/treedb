@@ -11556,58 +11556,54 @@ func estimateCappedTopKReserve(keep int, perWinnerBytes, capBytes int64) int64 {
 	return est
 }
 
-func encodeRadixSpillValue(w *bufio.Writer, v Value) error {
-	if err := w.WriteByte(byte(v.Kind)); err != nil {
-		return err
-	}
-	var buf [8]byte
+func encodeRadixSpillValue(w io.Writer, v Value) error {
+	var buf [10]byte
+	buf[0] = byte(v.Kind)
 	switch v.Kind {
 	case KindNull, KindMissing:
-		return nil
+		_, err := w.Write(buf[:1])
+		return err
 	case KindBool:
 		if v.Bool {
-			return w.WriteByte(1)
+			buf[1] = 1
 		}
-		return w.WriteByte(0)
+		_, err := w.Write(buf[:2])
+		return err
 	case KindInt64:
-		if err := w.WriteByte(v.tsUnit); err != nil {
-			return err
-		}
-		binary.LittleEndian.PutUint64(buf[:], uint64(v.I64))
-		_, err := w.Write(buf[:])
+		buf[1] = v.tsUnit
+		binary.LittleEndian.PutUint64(buf[2:10], uint64(v.I64))
+		_, err := w.Write(buf[:10])
 		return err
 	case KindDateTime:
-		binary.LittleEndian.PutUint64(buf[:], uint64(v.I64))
-		_, err := w.Write(buf[:])
+		binary.LittleEndian.PutUint64(buf[1:9], uint64(v.I64))
+		_, err := w.Write(buf[:9])
 		return err
 	case KindUint64:
-		binary.LittleEndian.PutUint64(buf[:], v.U64)
-		_, err := w.Write(buf[:])
+		binary.LittleEndian.PutUint64(buf[1:9], v.U64)
+		_, err := w.Write(buf[:9])
 		return err
 	case KindFloat64:
-		binary.LittleEndian.PutUint64(buf[:], math.Float64bits(v.F64))
-		_, err := w.Write(buf[:])
+		binary.LittleEndian.PutUint64(buf[1:9], math.Float64bits(v.F64))
+		_, err := w.Write(buf[:9])
 		return err
 	case KindString, KindObjectID:
-		binary.LittleEndian.PutUint32(buf[:4], uint32(len(v.Bytes)))
-		if _, err := w.Write(buf[:4]); err != nil {
+		binary.LittleEndian.PutUint32(buf[1:5], uint32(len(v.Bytes)))
+		if _, err := w.Write(buf[:5]); err != nil {
 			return err
 		}
 		_, err := w.Write(v.Bytes)
 		return err
 	case KindBytes:
-		if err := w.WriteByte(byte(v.I64)); err != nil {
-			return err
-		}
-		binary.LittleEndian.PutUint32(buf[:4], uint32(len(v.Bytes)))
-		if _, err := w.Write(buf[:4]); err != nil {
+		buf[1] = byte(v.I64)
+		binary.LittleEndian.PutUint32(buf[2:6], uint32(len(v.Bytes)))
+		if _, err := w.Write(buf[:6]); err != nil {
 			return err
 		}
 		_, err := w.Write(v.Bytes)
 		return err
 	case KindArray, KindObject:
-		binary.LittleEndian.PutUint32(buf[:4], uint32(len(v.Elems)))
-		if _, err := w.Write(buf[:4]); err != nil {
+		binary.LittleEndian.PutUint32(buf[1:5], uint32(len(v.Elems)))
+		if _, err := w.Write(buf[:5]); err != nil {
 			return err
 		}
 		for _, el := range v.Elems {
@@ -11617,7 +11613,8 @@ func encodeRadixSpillValue(w *bufio.Writer, v Value) error {
 		}
 		return nil
 	default:
-		return nil
+		_, err := w.Write(buf[:1])
+		return err
 	}
 }
 
@@ -11710,7 +11707,7 @@ func decodeRadixSpillValue(r *bufio.Reader) (Value, error) {
 	}
 }
 
-func encodeRadixTopKItem(w *bufio.Writer, item radixTopKItem) error {
+func encodeRadixTopKItem(w io.Writer, item radixTopKItem) error {
 	var hdr [28]byte
 	binary.LittleEndian.PutUint64(hdr[0:8], uint64(item.partSeq))
 	binary.LittleEndian.PutUint64(hdr[8:16], uint64(item.entryIdx))
@@ -12934,6 +12931,16 @@ func (c *radixPhase2Collector) harvestTableWithRelease(
 				var spillPath string
 				var spillFile *os.File
 				var spillBuf *bufio.Writer
+				var spillWriter io.Writer
+				var spillWriterReserved int64
+				releaseSpillWriter := func() {
+					spillBuf = nil
+					spillWriter = nil
+					if spillWriterReserved > 0 {
+						c.releaseActiveMem(spillWriterReserved)
+						spillWriterReserved = 0
+					}
+				}
 				startSpillWinners := func() error {
 					if c.store == nil {
 						return ErrMemoryLimitExceeded
@@ -12950,10 +12957,25 @@ func (c *radixPhase2Collector) harvestTableWithRelease(
 					}
 					spillPath = f.Name()
 					spillFile = f
-					spillBuf = bufio.NewWriterSize(f, 4096)
+					// Reserve the writer buffer from the shared budget before
+					// constructing it; if no headroom remains, write directly
+					// to the file with zero extra heap allocation.
+					writerBufBytes := int64(4096)
+					if c.maxMem > 0 && c.maxMem <= 256<<10 {
+						writerBufBytes = 512
+					}
+					if c.maxMem <= 0 || c.tryReserveActiveMem(writerBufBytes) {
+						if c.maxMem > 0 {
+							spillWriterReserved = writerBufBytes
+						}
+						spillBuf = bufio.NewWriterSize(f, int(writerBufBytes))
+						spillWriter = spillBuf
+					} else {
+						spillWriter = f
+					}
 					spilledWinners = true
 					for _, prev := range remWinners {
-						if err := encodeRadixTopKItem(spillBuf, prev); err != nil {
+						if err := encodeRadixTopKItem(spillWriter, prev); err != nil {
 							return err
 						}
 					}
@@ -12962,6 +12984,7 @@ func (c *radixPhase2Collector) harvestTableWithRelease(
 					return nil
 				}
 				defer func() {
+					releaseSpillWriter()
 					if spillFile != nil {
 						_ = spillFile.Close()
 					}
@@ -12979,7 +13002,7 @@ func (c *radixPhase2Collector) harvestTableWithRelease(
 					if err := startSpillWinners(); err != nil {
 						return err
 					}
-					if err := encodeRadixTopKItem(spillBuf, w); err != nil {
+					if err := encodeRadixTopKItem(spillWriter, w); err != nil {
 						return err
 					}
 				}
@@ -13014,21 +13037,23 @@ func (c *radixPhase2Collector) harvestTableWithRelease(
 							return err
 						}
 					}
-					if err := encodeRadixTopKItem(spillBuf, item); err != nil {
+					if err := encodeRadixTopKItem(spillWriter, item); err != nil {
 						return err
 					}
 				}
 
 				if spilledWinners {
-					if err := spillBuf.Flush(); err != nil {
-						return err
+					if spillBuf != nil {
+						if err := spillBuf.Flush(); err != nil {
+							return err
+						}
 					}
+					releaseSpillWriter()
 					if err := spillFile.Close(); err != nil {
 						spillFile = nil
 						return err
 					}
 					spillFile = nil
-					spillBuf = nil
 					// Release tbl and consumed partition chunks BEFORE streaming winners back.
 					onTableDone()
 

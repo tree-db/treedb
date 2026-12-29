@@ -2705,17 +2705,18 @@ func TestColumnBlockCache_TrimFloorHoldsUnderConcurrentInvalidationAndReservatio
 			t.Fatalf("unexpected minFloor=%d want %d", minFloor, simLimit/columnBlockCacheMemTrimFloorLimitDiv)
 		}
 
-		// Populate shard 0 with 160 cold granules (fileID=1, spanning >64 lock cap)
-		// plus 60 newer granules in fileID=2 that will be invalidated mid-trim.
-		// After pass 0 evicts 64 granules and InvalidateSegment removes 60 granules,
-		// 96 granules (~1.60 MiB) remain (> minFloor = 1.25 MiB), so pass 1 may
-		// evict only the ~17 granules above minFloor and must stop at >= minFloor.
+		// Populate shard 0 with 620 cold granules (fileID=1, exceeding the 512-evict
+		// foreground chunk cap) plus 60 newer granules in fileID=2 invalidated
+		// between chunk 0 (foreground) and chunk 1 (background).
+		// After chunk 0 evicts 512 cold granules and InvalidateSegment removes 60
+		// granules, 108 granules (~1.80 MiB) remain (> minFloor = 1.25 MiB), so
+		// chunk 1 may evict only the ~29 granules above minFloor and must stop at >= minFloor.
 		cid := cache.internCol("floor_inv")
 		pkCold := i5BlockCachePartKey("/tmp/floor_race", "ns", 1, 0)
 		cpCold := cache.internPartKey(pkCold)
 		var entryBytes int64
 		placedCold := 0
-		for gidx := int32(0); placedCold < 160 && gidx < 10000; gidx++ {
+		for gidx := int32(0); placedCold < 620 && gidx < 20000; gidx++ {
 			ck := columnBlockCompactKey{part: cpCold, colID: cid, granuleIdx: gidx, kind: columnBlockCacheKindGranule}
 			if cache.shardIndexCompact(ck) != 0 {
 				continue
@@ -2727,8 +2728,8 @@ func TestColumnBlockCache_TrimFloorHoldsUnderConcurrentInvalidationAndReservatio
 			}
 			placedCold++
 		}
-		if placedCold != 160 {
-			t.Fatalf("placed only %d/160 cold granules", placedCold)
+		if placedCold != 620 {
+			t.Fatalf("placed only %d/620 cold granules", placedCold)
 		}
 		pkInv := i5BlockCachePartKey("/tmp/floor_race", "ns", 2, 0)
 		cpInv := cache.internPartKey(pkInv)
@@ -2739,21 +2740,20 @@ func TestColumnBlockCache_TrimFloorHoldsUnderConcurrentInvalidationAndReservatio
 			}
 		}
 
-		// After pass 0 evicts 64 cold granules, invalidating fileID=2 removes 60
-		// granules (~1.0 MiB). Without atomic residentBytes CAS enforcement, pass 1
-		// would use the stale initial avail snapshot and evict below minFloor.
+		// After foreground chunk 0 evicts 512 cold granules, invalidating fileID=2
+		// removes 60 granules (~1.0 MiB) before background chunk 1 runs. Atomic
+		// residentBytes CAS enforcement must prevent chunk 1 from dropping below minFloor.
 		var invOnce sync.Once
-		cache.testEvictColdPassHook = func(pass int) {
-			if pass == 0 {
-				invOnce.Do(func() {
-					cache.InvalidateSegment("/tmp/floor_race", "ns", 2)
-				})
-			}
+		cache.testEvictColdChunkFn = func(int64, int, int, bool) {
+			invOnce.Do(func() {
+				cache.InvalidateSegment("/tmp/floor_race", "ns", 2)
+			})
 		}
 
 		cache.memLimitFn = func() int64 { return simLimit }
-		// Large runtimeUsed forces trim to request the entire initial avail.
-		cache.memUsageFn = func() (int64, uint64, bool) { return simLimit - (1 << 20), 1, true }
+		// Large runtimeUsed (> 620*entryBytes + targetUsed) forces foreground
+		// chunk 0 to hit maxEvicts=512 and hand off to background chunk 1.
+		cache.memUsageFn = func() (int64, uint64, bool) { return simLimit + (16 << 20), 1, true }
 
 		cache.maybeTrimForMemoryLimit()
 		cache.trimWG.Wait()
@@ -3438,6 +3438,551 @@ func TestColumnBlockCache_ResumedEvictionsPreserveCursorPastOversizedPrefix(t *t
 	}
 	if st := cache.Stats(); st.ActiveEntries != oversizedCount {
 		t.Fatalf("expected %d oversized entries retained, got %d", oversizedCount, st.ActiveEntries)
+	}
+	assertColumnBlockCacheInvariants(t, cache)
+}
+
+func TestColumnBlockCache_SweepPreservesWatermarkAcrossShardLockCapAndChunkBoundary(t *testing.T) {
+	// 5 populated shards with equal-sized entries inserted in exact age order:
+	//   shard 0: [1, 300]
+	//   shard 1: [2..199] (198 entries)
+	//   shard 2: [200]
+	//   shard 3: [500]
+	//   shard 4: [600]
+	// Initial median watermark is 200. A 66-entry trim evicts 1 from shard 0 and
+	// 2..65 from shard 1 (hitting the 64-evict per-shard lock cap). Re-entering
+	// shard 1 (or resuming across a chunk boundary) must preserve watermark=200
+	// and sweep position so entry 66 is evicted from shard 1 and warmer entry 300
+	// in shard 0 survives.
+	setupFiveShards := func(t *testing.T) (
+		cache *columnBlockCache,
+		k1, k300, k200, k500, k600 columnBlockCompactKey,
+		s1Keys []columnBlockCompactKey,
+		entryBytes int64,
+	) {
+		t.Helper()
+		cache = newColumnBlockCacheWithShardCount(32<<20, 8)
+		vals := make([]int64, 512) // ~4 KiB shared read-only payload
+		vals[0] = int64(1) << 40
+		cid := cache.internCol("sweep_wm_5")
+		pk := i5BlockCachePartKey("/tmp/sweep_wm_5", "ns", 1, 0)
+		cp := cache.internPartKey(pk)
+
+		gather := func(targetShard, count int, startGIdx int32) ([]columnBlockCompactKey, int32) {
+			out := make([]columnBlockCompactKey, 0, count)
+			g := startGIdx
+			for len(out) < count {
+				ck := columnBlockCompactKey{part: cp, colID: cid, granuleIdx: g, kind: columnBlockCacheKindGranule}
+				g++
+				if cache.shardIndexCompact(ck) == targetShard {
+					out = append(out, ck)
+				}
+			}
+			return out, g
+		}
+		var nextG int32
+		s0, nextG := gather(0, 2, nextG)
+		s1Keys, nextG = gather(1, 198, nextG)
+		s2, nextG := gather(2, 1, nextG)
+		s3, nextG := gather(3, 1, nextG)
+		s4, _ := gather(4, 1, nextG)
+
+		put := func(ck columnBlockCompactKey) {
+			g := newColumnBlockCachedInt64Granule(vals, nil, nil)
+			entryBytes = g.approxBytes
+			if !cache.putGranuleCompact(ck, g) {
+				t.Fatalf("put key %+v failed", ck)
+			}
+		}
+		k1, k300 = s0[0], s0[1]
+		k200, k500, k600 = s2[0], s3[0], s4[0]
+
+		// Insert in strict chronological order: 1, 2..199, 200, 300, 500, 600.
+		put(k1)
+		for _, ck := range s1Keys {
+			put(ck)
+		}
+		put(k200)
+		put(k300)
+		put(k500)
+		put(k600)
+		return cache, k1, k300, k200, k500, k600, s1Keys, entryBytes
+	}
+
+	assertEvicted1And2Through66 := func(
+		t *testing.T,
+		cache *columnBlockCache,
+		k1, k300, k200, k500, k600 columnBlockCompactKey,
+		s1Keys []columnBlockCompactKey,
+	) {
+		t.Helper()
+		if _, ok := cache.getGranuleCompact(k1); ok {
+			t.Fatal("expected oldest entry 1 (shard 0) to be evicted")
+		}
+		for i := 0; i < 65; i++ {
+			if _, ok := cache.getGranuleCompact(s1Keys[i]); ok {
+				t.Fatalf("expected shard 1 entry %d (ts=%d) to be evicted", i, i+2)
+			}
+		}
+		if _, ok := cache.getGranuleCompact(s1Keys[65]); !ok {
+			t.Fatal("expected shard 1 entry ts=67 to survive")
+		}
+		if _, ok := cache.getGranuleCompact(k300); !ok {
+			t.Fatal("warmer shard 0 entry ts=300 was evicted while colder shard 1 entries remained")
+		}
+		if _, ok := cache.getGranuleCompact(k200); !ok {
+			t.Fatal("expected shard 2 entry ts=200 to survive")
+		}
+		if _, ok := cache.getGranuleCompact(k500); !ok {
+			t.Fatal("expected shard 3 entry ts=500 to survive")
+		}
+		if _, ok := cache.getGranuleCompact(k600); !ok {
+			t.Fatal("expected shard 4 entry ts=600 to survive")
+		}
+		assertColumnBlockCacheInvariants(t, cache)
+	}
+
+	t.Run("single_chunk_5_shards_lock_cap", func(t *testing.T) {
+		cache, k1, k300, k200, k500, k600, s1Keys, entryBytes := setupFiveShards(t)
+		defer cache.Close()
+
+		want := 66 * entryBytes
+		freed := cache.evictColdBytes(want, want)
+		if freed != want {
+			t.Fatalf("evictColdBytes freed=%d want %d", freed, want)
+		}
+		assertEvicted1And2Through66(t, cache, k1, k300, k200, k500, k600, s1Keys)
+	})
+
+	t.Run("across_chunk_boundary_max_evicts", func(t *testing.T) {
+		cache, k1, k300, k200, k500, k600, s1Keys, entryBytes := setupFiveShards(t)
+		defer cache.Close()
+
+		want := 66 * entryBytes
+		var cur evictColdScanCursor
+		cur.init(len(cache.shards), false)
+
+		freed1, incomp1 := cache.evictColdBytesChunk(want, want, 0, &cur, 64, 65, 512, 64)
+		if freed1 != 65*entryBytes || !incomp1 {
+			t.Fatalf("chunk 1 freed=%d (want %d) incomp=%v (want true)", freed1, 65*entryBytes, incomp1)
+		}
+		if !cur.hasSweep || cur.sweepNextShard != 1 {
+			t.Fatalf("expected saved sweep at shard 1, got hasSweep=%v nextShard=%d", cur.hasSweep, cur.sweepNextShard)
+		}
+		bgCur := cur.clone()
+		freed2, incomp2 := cache.evictColdBytesChunk(want-freed1, want-freed1, 0, bgCur, 0, 512, 4096, 256)
+		if freed2 != entryBytes || incomp2 {
+			t.Fatalf("chunk 2 freed=%d (want %d) incomp=%v (want false)", freed2, entryBytes, incomp2)
+		}
+		assertEvicted1And2Through66(t, cache, k1, k300, k200, k500, k600, s1Keys)
+	})
+
+	t.Run("across_chunk_boundary_max_shard_locks", func(t *testing.T) {
+		cache, k1, k300, k200, k500, k600, s1Keys, entryBytes := setupFiveShards(t)
+		defer cache.Close()
+
+		want := 66 * entryBytes
+		var cur evictColdScanCursor
+		cur.init(len(cache.shards), false)
+
+		// Lock 1: shard 0 (evicts 1). Lock 2: shard 1 (evicts 2..65, hits 64 cap -> i-- -> maxShardLocks=2 fires at shard 1).
+		freed1, incomp1 := cache.evictColdBytesChunk(want, want, 0, &cur, 64, 512, 512, 2)
+		if freed1 != 65*entryBytes || !incomp1 {
+			t.Fatalf("chunk 1 freed=%d (want %d) incomp=%v (want true)", freed1, 65*entryBytes, incomp1)
+		}
+		if !cur.hasSweep || cur.sweepNextShard != 1 {
+			t.Fatalf("expected saved sweep at shard 1, got hasSweep=%v nextShard=%d", cur.hasSweep, cur.sweepNextShard)
+		}
+		bgCur := cur.clone()
+		freed2, incomp2 := cache.evictColdBytesChunk(want-freed1, want-freed1, 0, bgCur, 0, 512, 4096, 256)
+		if freed2 != entryBytes || incomp2 {
+			t.Fatalf("chunk 2 freed=%d (want %d) incomp=%v (want false)", freed2, entryBytes, incomp2)
+		}
+		assertEvicted1And2Through66(t, cache, k1, k300, k200, k500, k600, s1Keys)
+	})
+}
+
+func TestColumnBlockCache_TrimCASContentionYieldsShardLockAndBoundsForeground(t *testing.T) {
+	setupCache := func(t *testing.T) (*columnBlockCache, columnBlockCompactKey, int64, int64) {
+		t.Helper()
+		const (
+			maxBytes = int64(16 << 20)
+			simLimit = int64(32 << 20) // minFloor = 2 MiB
+		)
+		cache := newColumnBlockCacheWithShardCount(maxBytes, 4)
+		vals := make([]int64, 2048) // ~16 KiB
+		vals[0] = int64(1) << 40
+		cid := cache.internCol("cas_contend")
+		pk := i5BlockCachePartKey("/tmp/cas_contend", "ns", 1, 0)
+		cp := cache.internPartKey(pk)
+
+		var entryBytes int64
+		var oldestKey columnBlockCompactKey
+		placed := 0
+		for gidx := int32(0); placed < 150; gidx++ {
+			ck := columnBlockCompactKey{part: cp, colID: cid, granuleIdx: gidx, kind: columnBlockCacheKindGranule}
+			if cache.shardIndexCompact(ck) != 0 {
+				continue
+			}
+			g := newColumnBlockCachedInt64Granule(vals, nil, nil)
+			entryBytes = g.approxBytes
+			if !cache.putGranuleCompact(ck, g) {
+				t.Fatalf("put granule %d failed", placed)
+			}
+			if placed == 0 {
+				oldestKey = ck
+			}
+			placed++
+		}
+		return cache, oldestKey, simLimit, entryBytes
+	}
+
+	t.Run("recovers_and_evicts_cold_entry_after_contention", func(t *testing.T) {
+		cache, oldestKey, simLimit, entryBytes := setupCache(t)
+		defer cache.Close()
+
+		// Force 2 full 8-retry CAS contentions (16 attempts) before allowing CAS to succeed.
+		var attempts atomic.Int32
+		cache.testTrimCASContendHook = func(int) bool {
+			return attempts.Add(1) <= int32(2*columnBlockCacheMaxTrimCASRetries)
+		}
+		var totalLocks atomic.Int32
+		cache.testEvictColdChunkFn = func(_ int64, _, locks int, _ bool) {
+			totalLocks.Add(int32(locks))
+		}
+		targetUsed := (simLimit / 100) * columnBlockCacheMemTargetPct
+		cache.memLimitFn = func() int64 { return simLimit }
+		cache.memUsageFn = func() (int64, uint64, bool) { return targetUsed + (5 << 20), 1, true }
+
+		cache.maybeTrimForMemoryLimit()
+		cache.trimWG.Wait()
+
+		if locks := totalLocks.Load(); locks < 3 {
+			t.Fatalf("expected >=3 shard lock acquisitions across contention yields, got %d", locks)
+		}
+		if _, ok := cache.getGranuleCompact(oldestKey); ok {
+			t.Fatal("coldest entry was skipped instead of retried and evicted after CAS contention")
+		}
+		if got := cache.residentBytes.Load(); got < cache.memTrimFloorBytes(simLimit) {
+			t.Fatalf("residentBytes=%d dropped below floor=%d (entryBytes=%d)", got, cache.memTrimFloorBytes(simLimit), entryBytes)
+		}
+		assertColumnBlockCacheInvariants(t, cache)
+	})
+
+	t.Run("foreground_bounded_and_hands_off_to_background_under_heavy_contention", func(t *testing.T) {
+		cache, oldestKey, simLimit, _ := setupCache(t)
+		defer cache.Close()
+
+		var allowSucceed atomic.Bool
+		cache.testTrimCASContendHook = func(int) bool {
+			return !allowSucceed.Load()
+		}
+		var mu sync.Mutex
+		type chunkRec struct {
+			freed  int64
+			locks  int
+			incomp bool
+		}
+		var chunks []chunkRec
+		cache.testEvictColdChunkFn = func(freed int64, _, locks int, incomp bool) {
+			mu.Lock()
+			chunks = append(chunks, chunkRec{freed: freed, locks: locks, incomp: incomp})
+			n := len(chunks)
+			mu.Unlock()
+			if n == 1 {
+				// Let the background worker succeed once foreground yields.
+				allowSucceed.Store(true)
+			}
+		}
+		targetUsed := (simLimit / 100) * columnBlockCacheMemTargetPct
+		cache.memLimitFn = func() int64 { return simLimit }
+		cache.memUsageFn = func() (int64, uint64, bool) { return targetUsed + (5 << 20), 1, true }
+
+		cache.maybeTrimForMemoryLimit()
+		cache.trimWG.Wait()
+
+		mu.Lock()
+		got := append([]chunkRec(nil), chunks...)
+		mu.Unlock()
+		if len(got) < 2 {
+			t.Fatalf("expected foreground handoff + background completion (>=2 chunks), got %+v", got)
+		}
+		if got[0].locks > columnBlockCacheForegroundMaxShardLocks || got[0].freed != 0 || !got[0].incomp {
+			t.Fatalf("unexpected foreground contended chunk: %+v", got[0])
+		}
+		if _, ok := cache.getGranuleCompact(oldestKey); ok {
+			t.Fatal("expected background worker to evict coldest entry once contention cleared")
+		}
+		assertColumnBlockCacheInvariants(t, cache)
+	})
+
+	t.Run("continuous_contention_terminates_cleanly", func(t *testing.T) {
+		cache, _, simLimit, _ := setupCache(t)
+		defer cache.Close()
+
+		cache.testTrimCASContendHook = func(int) bool { return true }
+		var chunks atomic.Int32
+		cache.testEvictColdChunkFn = func(int64, int, int, bool) { chunks.Add(1) }
+		targetUsed := (simLimit / 100) * columnBlockCacheMemTargetPct
+		cache.memLimitFn = func() int64 { return simLimit }
+		cache.memUsageFn = func() (int64, uint64, bool) { return targetUsed + (5 << 20), 1, true }
+
+		cache.maybeTrimForMemoryLimit()
+		cache.trimWG.Wait()
+
+		if got := chunks.Load(); got == 0 || got > columnBlockCacheMaxContendedNoFreeChunks {
+			t.Fatalf("expected bounded termination in 1..%d chunks, got %d", columnBlockCacheMaxContendedNoFreeChunks, got)
+		}
+		assertColumnBlockCacheInvariants(t, cache)
+	})
+}
+
+func TestColumnBlockCache_BackgroundReopensSkippedShardWhenHeadroomGrows(t *testing.T) {
+	// Shard 0 holds 1 cold ~6 MiB entry (ts=1); shard 1 holds 600 warmer ~4 KiB
+	// entries (ts=2..601). Foreground starts with ~4 MiB headroom above minFloor,
+	// skips the 6 MiB entry in shard 0, and hits maxEvicts=512 in shard 1.
+	setup := func(t *testing.T) (
+		cache *columnBlockCache,
+		bigKey columnBlockCompactKey,
+		smallKeys []columnBlockCompactKey,
+		simLimit int64,
+	) {
+		t.Helper()
+		const (
+			maxBytes = int64(64 << 20)
+		)
+		simLimit = int64(256 << 20) // maxBytes/4 = 16 MiB, limit/16 = 16 MiB
+		cache = newColumnBlockCacheWithShardCount(maxBytes, 4)
+
+		bigVals := make([]int64, 768<<10) // 6 MiB payload (shared read-only)
+		bigVals[0] = int64(1) << 40
+		smallVals := make([]int64, 512) // 4 KiB payload (shared read-only)
+		smallVals[0] = int64(1) << 40
+
+		cid := cache.internCol("reopen_headroom")
+		pk := i5BlockCachePartKey("/tmp/reopen_headroom", "ns", 1, 0)
+		cp := cache.internPartKey(pk)
+
+		var gidx int32
+		foundBig := false
+		for !foundBig {
+			ck := columnBlockCompactKey{part: cp, colID: cid, granuleIdx: gidx, kind: columnBlockCacheKindGranule}
+			gidx++
+			if cache.shardIndexCompact(ck) == 0 {
+				if !cache.putGranuleCompact(ck, newColumnBlockCachedInt64Granule(bigVals, nil, nil)) {
+					t.Fatal("put big cold granule failed")
+				}
+				bigKey = ck
+				foundBig = true
+			}
+		}
+		smallKeys = make([]columnBlockCompactKey, 0, 600)
+		for len(smallKeys) < 600 {
+			ck := columnBlockCompactKey{part: cp, colID: cid, granuleIdx: gidx, kind: columnBlockCacheKindGranule}
+			gidx++
+			if cache.shardIndexCompact(ck) == 1 {
+				if !cache.putGranuleCompact(ck, newColumnBlockCachedInt64Granule(smallVals, nil, nil)) {
+					t.Fatalf("put small granule %d failed", len(smallKeys))
+				}
+				smallKeys = append(smallKeys, ck)
+			}
+		}
+		// Initial resident ~8.4 MiB. Set floor to resident - 4 MiB so initial
+		// avail = 4 MiB (< 6 MiB big entry, > 512 * 4 KiB = ~2.1 MiB).
+		before := cache.residentBytes.Load()
+		cache.memTrimFloorCap = before - (4 << 20)
+		if got := cache.memTrimFloorBytes(simLimit); got != cache.memTrimFloorCap {
+			t.Fatalf("memTrimFloorBytes=%d want %d", got, cache.memTrimFloorCap)
+		}
+		return cache, bigKey, smallKeys, simLimit
+	}
+
+	t.Run("reopens_skipped_cold_entry_when_admissions_raise_headroom", func(t *testing.T) {
+		cache, bigKey, smallKeys, simLimit := setup(t)
+		defer cache.Close()
+
+		// Admit +4.3 MiB into shard 2 right after foreground chunk completes,
+		// raising avail from ~1.86 MiB to ~6.16 MiB (> 6.00 MiB) without changing
+		// minFloor. After background reopens shard 0 and evicts the 6 MiB cold
+		// entry first, only ~160 KiB of headroom remains so the newest warmer
+		// entries in shard 1 and the newly admitted shard 2 entry survive.
+		admitVals := make([]int64, 563200) // ~4.30 MiB payload
+		admitVals[0] = int64(1) << 40
+		cidAdmit := cache.internCol("reopen_admit")
+		pkAdmit := i5BlockCachePartKey("/tmp/reopen_headroom", "ns", 2, 0)
+		cpAdmit := cache.internPartKey(pkAdmit)
+		var admitKey columnBlockCompactKey
+		for gidx := int32(0); ; gidx++ {
+			ck := columnBlockCompactKey{part: cpAdmit, colID: cidAdmit, granuleIdx: gidx, kind: columnBlockCacheKindGranule}
+			if cache.shardIndexCompact(ck) == 2 {
+				admitKey = ck
+				break
+			}
+		}
+
+		var chunks atomic.Int32
+		cache.testEvictColdChunkFn = func(int64, int, int, bool) {
+			if chunks.Add(1) == 1 {
+				if !cache.putGranuleCompact(admitKey, newColumnBlockCachedInt64Granule(admitVals, nil, nil)) {
+					t.Errorf("concurrent admission failed")
+				}
+			}
+		}
+		cache.memLimitFn = func() int64 { return simLimit }
+		cache.memUsageFn = func() (int64, uint64, bool) { return simLimit - (1 << 20), 1, true }
+
+		cache.maybeTrimForMemoryLimit()
+		cache.trimWG.Wait()
+
+		if _, ok := cache.getGranuleCompact(bigKey); ok {
+			t.Fatal("expected background chunk to reopen shard 0 and evict 6 MiB cold entry after headroom grew")
+		}
+		// Remaining newest small entries in shard 1 and the newly admitted shard 2
+		// entry should survive since the 6 MiB cold entry satisfied the target first.
+		if _, ok := cache.getGranuleCompact(smallKeys[len(smallKeys)-1]); !ok {
+			t.Fatal("expected newest warmer entry in shard 1 to survive")
+		}
+		if _, ok := cache.getGranuleCompact(admitKey); !ok {
+			t.Fatal("expected newly admitted entry in shard 2 to survive")
+		}
+		assertColumnBlockCacheInvariants(t, cache)
+	})
+
+	t.Run("preserves_cursor_when_headroom_does_not_reach_min_skipped", func(t *testing.T) {
+		cache, bigKey, smallKeys, simLimit := setup(t)
+		defer cache.Close()
+
+		var totalInspected atomic.Int64
+		cache.testEvictColdChunkFn = func(_ int64, inspected, _ int, _ bool) {
+			totalInspected.Add(int64(inspected))
+		}
+		cache.memLimitFn = func() int64 { return simLimit }
+		cache.memUsageFn = func() (int64, uint64, bool) { return simLimit - (1 << 20), 1, true }
+
+		cache.maybeTrimForMemoryLimit()
+		cache.trimWG.Wait()
+
+		if _, ok := cache.getGranuleCompact(bigKey); !ok {
+			t.Fatal("6 MiB entry should remain resident when headroom never reaches 6 MiB")
+		}
+		if _, ok := cache.getGranuleCompact(smallKeys[len(smallKeys)-1]); ok {
+			t.Fatal("expected smaller warmer entries in shard 1 to be evicted")
+		}
+		if insp := totalInspected.Load(); insp > 610 {
+			t.Fatalf("unexpected re-scan when headroom did not increase: inspected=%d want <=610", insp)
+		}
+		assertColumnBlockCacheInvariants(t, cache)
+	})
+}
+
+func TestColumnBlockCache_512ShardsMultiChunkSweepReachesLateShards(t *testing.T) {
+	// On >128-core hosts (512 shards), foreground (64 shard locks) and background
+	// (256 shard locks) sweeps can span multiple chunks. If shards 0..399 warm
+	// concurrently after lock-free tailAccess sampling (yielding 0 frees across
+	// the first 64 fg + 256 bg locks), the sweep must still continue to shards
+	// 400..511 and evict the genuinely cold entries there.
+	const (
+		shardCount = 512
+		maxBytes   = int64(64 << 20)
+		simLimit   = int64(128 << 20)
+	)
+	cache := newColumnBlockCacheWithShardCount(maxBytes, shardCount)
+	defer cache.Close()
+
+	vals := make([]int64, 512) // ~4 KiB shared read-only payload
+	vals[0] = int64(1) << 40
+	cid := cache.internCol("sweep_512")
+	pk := i5BlockCachePartKey("/tmp/sweep_512", "ns", 1, 0)
+	cp := cache.internPartKey(pk)
+
+	// Place 1 entry in each of the 512 shards.
+	keys := make([]columnBlockCompactKey, shardCount)
+	placed := make([]bool, shardCount)
+	remaining := shardCount
+	var entryBytes int64
+	for gidx := int32(0); remaining > 0 && gidx < 200000; gidx++ {
+		ck := columnBlockCompactKey{part: cp, colID: cid, granuleIdx: gidx, kind: columnBlockCacheKindGranule}
+		si := cache.shardIndexCompact(ck)
+		if placed[si] {
+			continue
+		}
+		g := newColumnBlockCachedInt64Granule(vals, nil, nil)
+		entryBytes = g.approxBytes
+		if !cache.putGranuleCompact(ck, g) {
+			t.Fatalf("put shard %d entry failed", si)
+		}
+		keys[si] = ck
+		placed[si] = true
+		remaining--
+	}
+	if remaining != 0 {
+		t.Fatalf("failed to populate all 512 shards (%d missing)", remaining)
+	}
+
+	// Simulate concurrent hits warming shards 0..399 after lock-free tailAccess
+	// was populated (stale tailAccess == 10 <= median watermark 10, live slot
+	// lastAccess > 10), while shards 400..449 hold genuinely cold entries (ts=10)
+	// and shards 450..511 hold warm entries (ts=1000). All 400 warmed shards lock
+	// and yield 0 frees across 64 fg + 256 bg + 80 bg2 locks before reaching 400..449.
+	for i := 0; i < 400; i++ {
+		s := &cache.shards[i]
+		s.mu.Lock()
+		s.slots[s.tail].lastAccess = 1000000 + uint64(i)
+		s.tailAccess.Store(10)
+		s.mu.Unlock()
+	}
+	for i := 400; i < 450; i++ {
+		s := &cache.shards[i]
+		s.mu.Lock()
+		s.slots[s.tail].lastAccess = 10
+		s.tailAccess.Store(10)
+		s.mu.Unlock()
+	}
+	for i := 450; i < 512; i++ {
+		s := &cache.shards[i]
+		s.mu.Lock()
+		ts := uint64(1000 + i)
+		s.slots[s.tail].lastAccess = ts
+		s.tailAccess.Store(ts)
+		s.mu.Unlock()
+	}
+
+	// Set floor to allow evicting up to 50 entries from shards 400..511.
+	before := cache.residentBytes.Load()
+	cache.memTrimFloorCap = before - 50*entryBytes
+	if got := cache.memTrimFloorBytes(simLimit); got != cache.memTrimFloorCap {
+		t.Fatalf("memTrimFloorBytes=%d want %d", got, cache.memTrimFloorCap)
+	}
+
+	var chunks atomic.Int32
+	cache.testEvictColdChunkFn = func(int64, int, int, bool) {
+		chunks.Add(1)
+	}
+	cache.memLimitFn = func() int64 { return simLimit }
+	cache.memUsageFn = func() (int64, uint64, bool) { return simLimit - (1 << 20), 1, true }
+
+	cache.maybeTrimForMemoryLimit()
+	cache.trimWG.Wait()
+
+	// Restore tailAccess on surviving warmed shards before checking invariants.
+	for i := 0; i < 400; i++ {
+		s := &cache.shards[i]
+		s.mu.Lock()
+		s.updateTailAccessLocked()
+		s.mu.Unlock()
+	}
+
+	if got := chunks.Load(); got < 3 {
+		t.Fatalf("expected >=3 bounded chunks to traverse 400 warmed shards (64 fg + 256 bg + remaining), got %d", got)
+	}
+	evictedLate := 0
+	for i := 400; i < 512; i++ {
+		if _, ok := cache.getGranuleCompact(keys[i]); !ok {
+			evictedLate++
+		}
+	}
+	if evictedLate == 0 {
+		t.Fatal("512-shard multi-chunk sweep stopped before reaching cold victims in shards 400..511")
 	}
 	assertColumnBlockCacheInvariants(t, cache)
 }

@@ -2741,10 +2741,32 @@ func TestCommitWithCollectionSwaps_LegacyReadOnlyReplacementAndGuardedRLSCleanup
 		t.Fatalf("stale read-only replacement swap = (res=%+v, err=%v), want ErrTxnConflict", staleRes, staleErr)
 	}
 
-	// 2. Both native and legacy: DropCollectionIfIncarnation clears RLS policy
-	// atomically under its namespace lock (and leaves rebound collection's RLS
-	// untouched on mismatch), and RollbackSwappedCollections clears the backup's
-	// RLS policy inside the reverse swap.
+	// 1b. StageAlterMeta + buffered DML on swap target without
+	// TargetWritesIncorporated must still be rejected with ErrTxnConflict.
+	txAlter, err := mgr.BeginTransaction()
+	if err != nil {
+		t.Fatalf("BeginTransaction txAlter: %v", err)
+	}
+	if _, err := txAlter.Insert("ro_t", []byte("k_uninc"), []byte(`{"v":"uninc"}`)); err != nil {
+		t.Fatalf("txAlter.Insert ro_t: %v", err)
+	}
+	if err := txAlter.StageAlterMeta("ro_t", CollectionMeta{
+		Name:    "ro_t",
+		Options: CollectionOptions{DocumentFormat: DocumentFormatJSON},
+	}); err != nil {
+		t.Fatalf("txAlter.StageAlterMeta: %v", err)
+	}
+	if alterRes, alterErr := txAlter.CommitWithCollectionSwaps(context.Background(), []CollectionSwapSpec{{
+		Target:      "ro_t",
+		Replacement: "ro_r2",
+	}}); !errors.Is(alterErr, ErrTxnConflict) || alterRes.Published {
+		t.Fatalf("StageAlterMeta + unincorporated target write = (res=%+v, err=%v), want ErrTxnConflict", alterRes, alterErr)
+	}
+
+	// 2. Both native and legacy: swap-owned temporary backup RLS bindings
+	// restore any prior policy on failed swap, guarded drop, and reverse swap
+	// without clobbering concurrent policy updates or rebound collections, and
+	// CreatePrivateStagingCollection blocks external Open/Drop until released.
 	for _, native := range []bool{false, true} {
 		mode := "legacy"
 		if native {
@@ -2755,6 +2777,7 @@ func TestCommitWithCollectionSwaps_LegacyReadOnlyReplacementAndGuardedRLSCleanup
 			defer clean()
 
 			pol := RLSPolicy{Enabled: true, TenantField: "tenant"}
+			priorBakPol := RLSPolicy{Enabled: true, TenantField: "prior_tenant"}
 			for _, name := range []string{"rls_t", "rls_r"} {
 				if _, err := m.CreateCollection(&CollectionMeta{
 					Name:    name,
@@ -2764,6 +2787,7 @@ func TestCommitWithCollectionSwaps_LegacyReadOnlyReplacementAndGuardedRLSCleanup
 				}
 			}
 			m.SetCollectionRLSPolicy("rls_t", pol)
+			m.SetCollectionRLSPolicy("rls_bak", priorBakPol)
 
 			res, err := m.SwapCollections([]CollectionSwapSpec{{
 				Target:                    "rls_t",
@@ -2774,36 +2798,71 @@ func TestCommitWithCollectionSwaps_LegacyReadOnlyReplacementAndGuardedRLSCleanup
 			if err != nil || !res.Published || len(res.Installed) != 1 {
 				t.Fatalf("SwapCollections: res=%+v err=%v", res, err)
 			}
-			if !m.CollectionRLSPolicy("rls_bak").Enabled {
-				t.Fatalf("expected rls_bak to inherit target RLS policy")
+			if got := m.CollectionRLSPolicy("rls_bak"); !got.Enabled || got.TenantField != "tenant" {
+				t.Fatalf("expected rls_bak to inherit target RLS policy, got %+v", got)
 			}
 
-			// RollbackSwappedCollections clears rls_bak's RLS policy atomically.
+			// RollbackSwappedCollections restores priorBakPol atomically.
 			rbRes, rbErr := m.RollbackSwappedCollections(res.Installed, true)
 			if rbErr != nil || !rbRes.Published {
 				t.Fatalf("RollbackSwappedCollections: res=%+v err=%v", rbRes, rbErr)
 			}
-			if m.CollectionRLSPolicy("rls_bak").Enabled {
-				t.Fatalf("expected RollbackSwappedCollections to clear rls_bak RLS policy under namespace lock")
+			if got := m.CollectionRLSPolicy("rls_bak"); !got.Enabled || got.TenantField != "prior_tenant" {
+				t.Fatalf("expected RollbackSwappedCollections to restore prior rls_bak policy, got %+v", got)
 			}
 
-			// DropCollectionIfIncarnation clears RLS on matching drop, and does
-			// NOT clear RLS on incarnation mismatch.
-			inc, err := m.CollectionIncarnation("rls_t")
-			if err != nil || inc == 0 {
-				t.Fatalf("CollectionIncarnation: inc=%d err=%v", inc, err)
+			// Swap again into rls_bak2 (no prior policy), verify mismatched
+			// DropCollectionIfIncarnation leaves RLS intact and matching drop
+			// clears the temporary swap-owned backup policy under lock.
+			if _, err := m.CreateCollection(&CollectionMeta{
+				Name:    "rls_r2",
+				Options: CollectionOptions{DocumentFormat: DocumentFormatJSON},
+			}); err != nil {
+				t.Fatalf("CreateCollection rls_r2: %v", err)
 			}
-			if dropped, err := m.DropCollectionIfIncarnation("rls_t", inc+999); !errors.Is(err, ErrTxnConflict) || dropped {
+			res2, err := m.SwapCollections([]CollectionSwapSpec{{
+				Target:                    "rls_t",
+				Replacement:               "rls_r2",
+				Backup:                    "rls_bak2",
+				PreserveTargetRLSOnBackup: true,
+			}})
+			if err != nil || !res2.Published || len(res2.Installed) != 1 {
+				t.Fatalf("SwapCollections 2: res=%+v err=%v", res2, err)
+			}
+			bakInc := res2.Installed[0].BackupIncarnation()
+			if dropped, err := m.DropCollectionIfIncarnation("rls_bak2", bakInc+999); !errors.Is(err, ErrTxnConflict) || dropped {
 				t.Fatalf("mismatched drop = (%v, %v), want (false, ErrTxnConflict)", dropped, err)
 			}
-			if !m.CollectionRLSPolicy("rls_t").Enabled {
-				t.Fatalf("mismatched DropCollectionIfIncarnation must not clear rls_t RLS policy")
+			if !m.CollectionRLSPolicy("rls_bak2").Enabled {
+				t.Fatalf("mismatched DropCollectionIfIncarnation must not clear rls_bak2 RLS policy")
 			}
-			if dropped, err := m.DropCollectionIfIncarnation("rls_t", inc); err != nil || !dropped {
+			if dropped, err := m.DropCollectionIfIncarnation("rls_bak2", bakInc); err != nil || !dropped {
 				t.Fatalf("matching drop = (%v, %v), want (true, nil)", dropped, err)
 			}
-			if m.CollectionRLSPolicy("rls_t").Enabled {
-				t.Fatalf("matching DropCollectionIfIncarnation must clear rls_t RLS policy under namespace lock")
+			if m.CollectionRLSPolicy("rls_bak2").Enabled {
+				t.Fatalf("matching DropCollectionIfIncarnation must clear temporary swap-owned rls_bak2 policy")
+			}
+
+			// Private staging collection blocks external Open/Drop until released.
+			privCol, privInc, existed, releasePriv, err := m.CreatePrivateStagingCollection(CollectionMeta{
+				Name:    "priv_stage_col",
+				Options: CollectionOptions{DocumentFormat: DocumentFormatJSON},
+			})
+			if err != nil || existed || privCol == nil || privInc == 0 {
+				t.Fatalf("CreatePrivateStagingCollection = (%v, %d, %v, %v)", privCol, privInc, existed, err)
+			}
+			if _, openErr := m.OpenCollection("priv_stage_col"); !errors.Is(openErr, ErrCollectionNotFound) {
+				t.Fatalf("external OpenCollection on private staging = %v, want ErrCollectionNotFound", openErr)
+			}
+			if _, dropErr := m.DropCollection("priv_stage_col"); !errors.Is(dropErr, ErrTxnConflict) {
+				t.Fatalf("external DropCollection on private staging = %v, want ErrTxnConflict", dropErr)
+			}
+			if _, insErr := privCol.Insert([]byte("s1"), []byte(`{"v":1}`)); insErr != nil {
+				t.Fatalf("private staging handle Insert: %v", insErr)
+			}
+			releasePriv()
+			if _, openErr := m.OpenCollection("priv_stage_col"); openErr != nil {
+				t.Fatalf("OpenCollection after releasePriv: %v", openErr)
 			}
 		})
 	}

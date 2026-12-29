@@ -2594,9 +2594,10 @@ func (c *sqlConn) commitActiveTxWithDDL(
 			} else if hasOtherCommittedWork && (swapRes.Published || swapRes.Ambiguous || errors.Is(swapErr, collections.ErrCommitAmbiguous)) {
 				// Combined swap + DML/CREATE commit may already be logically
 				// installed atomically: preserve the entire possibly-published
-				// transaction and run non-destructive metadata/temp-table
-				// finalization rather than destructive undo.
-				return errors.Join(swapErr, finalizePossiblyPublishedMeta(true))
+				// transaction without running destructive undo, and only
+				// persist schema sidecars when installation is confirmed
+				// (swapRes.Published), never for unconfirmed Ambiguous outcomes.
+				return errors.Join(swapErr, finalizePossiblyPublishedMeta(swapRes.Published))
 			} else {
 				var recErr error
 				if swapRes.Published || swapRes.Ambiguous || errors.Is(swapErr, collections.ErrCommitAmbiguous) {
@@ -2860,41 +2861,38 @@ func stageTxTableReplacement(
 	finalMeta collections.CollectionMeta,
 	policy collections.RLSPolicy,
 ) (string, uint64, collections.CollectionFreshnessToken, error) {
-	var tempName string
+	var (
+		tempName    string
+		tempCol     *collections.Collection
+		tempInc     uint64
+		releasePriv func()
+	)
 	for attempt := 0; attempt < 32; attempt++ {
 		cand := fmt.Sprintf("__treedb_sql_alter_%d_%d", time.Now().UnixNano(), alterTempSeq.Add(1))
 		tempMeta := finalMeta
 		tempMeta.Name = cand
-		_, existed, cErr := mgr.CreateCollectionWithStatus(tempMeta)
+		col, inc, existed, rel, cErr := mgr.CreatePrivateStagingCollection(tempMeta)
 		if cErr != nil {
 			return "", 0, collections.CollectionFreshnessToken{}, cErr
 		}
 		if !existed {
 			tempName = cand
+			tempCol = col
+			tempInc = inc
+			releasePriv = rel
 			break
 		}
 	}
-	if tempName == "" {
+	if tempName == "" || tempCol == nil || releasePriv == nil {
 		return "", 0, collections.CollectionFreshnessToken{}, fmt.Errorf("treedb/sql: failed to allocate staging collection for transactional DDL on %q", table)
-	}
-	tempInc, incErr := mgr.CollectionIncarnation(tempName)
-	if incErr != nil || tempInc == 0 {
-		if incErr == nil {
-			incErr = fmt.Errorf("treedb/sql: staging collection %q has zero incarnation", tempName)
-		}
-		return "", 0, collections.CollectionFreshnessToken{}, incErr
 	}
 	stagedOK := false
 	defer func() {
 		if !stagedOK {
-			_, _ = mgr.DropCollectionIfIncarnation(tempName, tempInc)
+			_, _ = mgr.DropPrivateStagingCollection(tempName, tempInc)
 		}
+		releasePriv()
 	}()
-
-	tempCol, err := mgr.OpenCollection(tempName)
-	if err != nil {
-		return "", 0, collections.CollectionFreshnessToken{}, err
-	}
 
 	if finalMeta.Options.RowSchema != nil {
 		ids, rows, err := extractRowSchemaValuesFromTx(ctx, origCol, tx, stagedTemplateJSON, table, finalMeta)
@@ -2915,9 +2913,10 @@ func stageTxTableReplacement(
 		format := docFormatForTx(origCol, finalMeta)
 		var mat *collections.StoredDocumentJSONMaterializer
 		if format == collections.DocumentFormatTemplateV1 && origCol != nil {
-			mat, err = origCol.NewStoredDocumentJSONMaterializer()
-			if err != nil {
-				return "", 0, collections.CollectionFreshnessToken{}, err
+			var matErr error
+			mat, matErr = origCol.NewStoredDocumentJSONMaterializer()
+			if matErr != nil {
+				return "", 0, collections.CollectionFreshnessToken{}, matErr
 			}
 			defer func() { _ = mat.Close() }()
 		}

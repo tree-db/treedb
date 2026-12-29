@@ -2357,7 +2357,7 @@ func (p *nativeJSONLogicalGroup) PrepareNativePublication(latest backenddb.Nativ
 			if *p.swapPlan.rollbackBackupRLS != nil {
 				(*p.swapPlan.rollbackBackupRLS)()
 			}
-			*p.swapPlan.rollbackBackupRLS = bindSwapBackupRLSPolicies(p.swapPlan.owner, p.swapPlan.swaps)
+			*p.swapPlan.rollbackBackupRLS = bindSwapBackupRLSPolicies(p.swapPlan.owner, p.swapPlan.swaps, installed)
 		}
 		swapNames := make(map[string]struct{}, 3*len(p.swapPlan.swaps))
 		for _, spec := range p.swapPlan.swaps {

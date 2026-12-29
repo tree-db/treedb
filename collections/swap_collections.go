@@ -101,7 +101,7 @@ type CollectionSwapSpec struct {
 	ExpectedReplacementFreshness   *CollectionFreshnessToken
 	BackupRLSPolicy                *RLSPolicy
 	PreserveTargetRLSOnBackup      bool
-	ClearReplacementRLS            bool
+	ClearReplacementRLSIncarnation uint64
 }
 
 // CaptureCollectionFreshness returns a point-in-time freshness token for name
@@ -219,16 +219,23 @@ func (m *CollectionManager) CollectionIncarnation(name string) (uint64, error) {
 	return inc, nil
 }
 
-// bindSwapBackupRLSPolicies binds any BackupRLSPolicy specs onto their backup
-// collection names AFTER storage has confirmed backup-name vacancy under the
-// catalog swap lock. The returned rollback closure clears ONLY the policies
-// bound by this call if publication fails before becoming visible.
-func bindSwapBackupRLSPolicies(owner *CollectionManager, swaps []CollectionSwapSpec) func() {
+// bindSwapBackupRLSPolicies binds any BackupRLSPolicy / PreserveTargetRLSOnBackup
+// specs onto their backup collection names AFTER storage has confirmed
+// backup-name vacancy under the catalog swap lock. Each temporary binding
+// records the prior policy on spec.Backup and the backup's installed
+// incarnation so rollback restores the prior policy (only if the temporary
+// binding is still current) and guarded drop / reverse-swap cleanup restores
+// only the binding belonging to the removed backup incarnation.
+func bindSwapBackupRLSPolicies(owner *CollectionManager, swaps []CollectionSwapSpec, installed []CollectionSwapInstalledState) func() {
 	if owner == nil {
 		return func() {}
 	}
-	var bound []string
-	for _, spec := range swaps {
+	type boundEntry struct {
+		name  string
+		token uint64
+	}
+	var bound []boundEntry
+	for i, spec := range swaps {
 		if spec.Backup == "" {
 			continue
 		}
@@ -239,8 +246,13 @@ func bindSwapBackupRLSPolicies(owner *CollectionManager, swaps []CollectionSwapS
 			pol = owner.CollectionRLSPolicy(spec.Target)
 		}
 		if pol.Enabled {
-			owner.SetCollectionRLSPolicy(spec.Backup, pol)
-			bound = append(bound, spec.Backup)
+			var bakInc uint64
+			if i < len(installed) {
+				bakInc = installed[i].BackupIncarnation()
+			}
+			if tok := owner.bindSwapBackupRLSPolicy(spec.Backup, pol, bakInc); tok != 0 {
+				bound = append(bound, boundEntry{name: spec.Backup, token: tok})
+			}
 		}
 	}
 	if len(bound) == 0 {
@@ -252,8 +264,8 @@ func bindSwapBackupRLSPolicies(owner *CollectionManager, swaps []CollectionSwapS
 			return
 		}
 		rolledBack = true
-		for _, name := range bound {
-			owner.SetCollectionRLSPolicy(name, RLSPolicy{})
+		for _, entry := range bound {
+			owner.restoreSwapBackupRLSPolicyByToken(entry.name, entry.token)
 		}
 	}
 }
@@ -622,9 +634,9 @@ func (m *CollectionManager) RollbackSwappedCollections(installed []CollectionSwa
 	backupExpectations := make([]txnCollectionFreshnessExpectation, len(installed))
 	for i, st := range installed {
 		reverseSpecs[i] = CollectionSwapSpec{
-			Target:              st.Target,
-			Replacement:         st.Backup,
-			ClearReplacementRLS: true,
+			Target:                         st.Target,
+			Replacement:                    st.Backup,
+			ClearReplacementRLSIncarnation: st.BackupIncarnation(),
 		}
 		if st.native {
 			targetExpectations[i] = txnCollectionFreshnessExpectation{
@@ -943,7 +955,7 @@ func (m *CollectionManager) swapCollectionsWithCommandWALIntentAndExpectations(
 		rollbackBackupRLS = func() {}
 	)
 	if replay == nil {
-		rollbackBackupRLS = bindSwapBackupRLSPolicies(m, swaps)
+		rollbackBackupRLS = bindSwapBackupRLSPolicies(m, swaps, installedStates)
 	}
 	func() {
 		var csCaptured bool
@@ -988,13 +1000,14 @@ func (m *CollectionManager) swapCollectionsWithCommandWALIntentAndExpectations(
 		return outcome, publishErr
 	}
 
-	// Publication succeeded or became visible/ambiguous. Clear any consumed
-	// replacement RLS policies (e.g., reverse-swap backups) while still holding
-	// schemaMu so a concurrently recreated name cannot have its policy stripped.
+	// Publication succeeded or became visible/ambiguous. Restore any consumed
+	// replacement swap-backup RLS bindings (e.g., reverse-swap backups) while
+	// still holding schemaMu so a concurrently recreated or updated policy is
+	// never clobbered.
 	if replay == nil && (publishErr == nil || outcome.Published) {
 		for _, spec := range swaps {
-			if spec.ClearReplacementRLS {
-				m.SetCollectionRLSPolicy(spec.Replacement, RLSPolicy{})
+			if spec.ClearReplacementRLSIncarnation != 0 {
+				m.restoreSwapBackupRLSPolicyByIncarnation(spec.Replacement, spec.ClearReplacementRLSIncarnation)
 			}
 		}
 	}
@@ -1615,7 +1628,7 @@ func (m *NativeJSONManager) swapCollectionsOnce(
 		// Backup vacancy is now confirmed under nativeCreateMu + m.mu; bind
 		// any backup RLS policies BEFORE publication and roll them back only
 		// if publication fails without becoming visible.
-		rollbackBackupRLS := bindSwapBackupRLSPolicies(owner, swaps)
+		rollbackBackupRLS := bindSwapBackupRLSPolicies(owner, swaps, installedStates)
 
 		var result backenddb.NativePublicationResult
 		if hookRes, hookErr, fired := runTestNativeSwapWriteHook(swaps); fired {
@@ -1640,8 +1653,8 @@ func (m *NativeJSONManager) swapCollectionsOnce(
 		}
 		if owner != nil && (err == nil || outcome.Published || backenddb.CommitPublicationAccepted(err)) {
 			for _, spec := range swaps {
-				if spec.ClearReplacementRLS {
-					owner.SetCollectionRLSPolicy(spec.Replacement, RLSPolicy{})
+				if spec.ClearReplacementRLSIncarnation != 0 {
+					owner.restoreSwapBackupRLSPolicyByIncarnation(spec.Replacement, spec.ClearReplacementRLSIncarnation)
 				}
 			}
 			if csCaptured {

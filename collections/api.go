@@ -549,6 +549,11 @@ type CollectionManager struct {
 	rlsAnyEnabled        atomic.Bool
 	rlsMu                sync.RWMutex
 	rlsPolicies          map[string]*rlsPolicySlot
+	swapBackupRLS        map[string]swapBackupRLSBinding
+	swapBackupRLSSeq     uint64
+	stagingMu            sync.RWMutex
+	privateStaging       map[string]uint64
+	privateStagingSeq    atomic.Uint64
 	changeStreamInitMu   sync.Mutex
 	changeStreams        *changeStreamHub
 	changeStreamShared   atomic.Pointer[sharedChangeStreamState]
@@ -5702,8 +5707,89 @@ func (m *CollectionManager) ValidateCollectionIncarnation(col *Collection) error
 	return nil
 }
 
+func (m *CollectionManager) isPrivateStagingCollection(name string) bool {
+	if m == nil || name == "" {
+		return false
+	}
+	m.stagingMu.RLock()
+	_, active := m.privateStaging[name]
+	m.stagingMu.RUnlock()
+	return active
+}
+
+// CreatePrivateStagingCollection creates a brand-new collection under meta.Name
+// that is hidden from external OpenCollection / DropCollection callers until
+// the returned release closure is invoked. While private, only the returned
+// *Collection handle may populate it, ensuring CaptureCollectionFreshness
+// certifies solely the staging writer's own mutations.
+func (m *CollectionManager) CreatePrivateStagingCollection(meta CollectionMeta) (*Collection, uint64, bool, func(), error) {
+	if m == nil {
+		return nil, 0, false, nil, errCollectionManagerNil
+	}
+	name := strings.TrimSpace(meta.Name)
+	if name == "" {
+		return nil, 0, false, nil, fmt.Errorf("collections: staging collection name must be non-empty")
+	}
+	m.stagingMu.Lock()
+	if m.privateStaging == nil {
+		m.privateStaging = make(map[string]uint64)
+	}
+	if _, exists := m.privateStaging[name]; exists {
+		m.stagingMu.Unlock()
+		return nil, 0, true, nil, nil
+	}
+	tok := m.privateStagingSeq.Add(1)
+	m.privateStaging[name] = tok
+	m.stagingMu.Unlock()
+
+	released := false
+	release := func() {
+		if released {
+			return
+		}
+		released = true
+		m.stagingMu.Lock()
+		if cur, ok := m.privateStaging[name]; ok && cur == tok {
+			delete(m.privateStaging, name)
+		}
+		m.stagingMu.Unlock()
+	}
+
+	_, existed, err := m.CreateCollectionWithStatus(meta)
+	if err != nil {
+		release()
+		return nil, 0, false, nil, err
+	}
+	if existed {
+		release()
+		return nil, 0, true, nil, nil
+	}
+	inc, incErr := m.CollectionIncarnation(name)
+	if incErr != nil || inc == 0 {
+		if incErr == nil {
+			incErr = fmt.Errorf("collections: staging collection %q has zero incarnation", name)
+		}
+		release()
+		return nil, 0, false, nil, incErr
+	}
+	col, openErr := m.openCollectionWithCommandWALIntentAndPrivacy(name, nil, true)
+	if openErr != nil {
+		_, _ = m.dropCollectionWithCommandWALIntentAndIncarnationAndPrivacy(name, nil, inc, true)
+		release()
+		return nil, 0, false, nil, openErr
+	}
+	col.ensureAutoCompactionStartedAndTrigger()
+	return col, inc, false, release, nil
+}
+
+// DropPrivateStagingCollection drops an active private staging collection owned
+// by the caller when its persisted incarnation matches expectedIncarnation.
+func (m *CollectionManager) DropPrivateStagingCollection(name string, expectedIncarnation uint64) (bool, error) {
+	return m.dropCollectionWithCommandWALIntentAndIncarnationAndPrivacy(name, nil, expectedIncarnation, true)
+}
+
 func (m *CollectionManager) OpenCollection(name string) (*Collection, error) {
-	collection, err := m.openCollectionWithCommandWALIntent(name, nil)
+	collection, err := m.openCollectionWithCommandWALIntentAndPrivacy(name, nil, false)
 	if err != nil {
 		return nil, err
 	}
@@ -5712,6 +5798,13 @@ func (m *CollectionManager) OpenCollection(name string) (*Collection, error) {
 }
 
 func (m *CollectionManager) openCollectionWithCommandWALIntent(name string, commandWALIntent *backenddb.CommandWALIntent) (*Collection, error) {
+	return m.openCollectionWithCommandWALIntentAndPrivacy(name, commandWALIntent, false)
+}
+
+func (m *CollectionManager) openCollectionWithCommandWALIntentAndPrivacy(name string, commandWALIntent *backenddb.CommandWALIntent, allowPrivateStaging bool) (*Collection, error) {
+	if !allowPrivateStaging && commandWALIntent == nil && m.isPrivateStagingCollection(name) {
+		return nil, ErrCollectionNotFound
+	}
 	if m != nil && m.nativeJSON != nil {
 		if m.isClosing() {
 			return nil, backenddb.ErrClosed

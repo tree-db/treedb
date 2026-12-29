@@ -73,6 +73,10 @@ func (m *CollectionManager) dropCollectionWithCommandWALIntent(name string, repl
 }
 
 func (m *CollectionManager) dropCollectionWithCommandWALIntentAndIncarnation(name string, replay *backenddb.CommandWALIntent, expectedIncarnation uint64) (bool, error) {
+	return m.dropCollectionWithCommandWALIntentAndIncarnationAndPrivacy(name, replay, expectedIncarnation, false)
+}
+
+func (m *CollectionManager) dropCollectionWithCommandWALIntentAndIncarnationAndPrivacy(name string, replay *backenddb.CommandWALIntent, expectedIncarnation uint64, allowPrivateStaging bool) (bool, error) {
 	if m == nil {
 		return false, fmt.Errorf("collections: nil manager")
 	}
@@ -81,6 +85,9 @@ func (m *CollectionManager) dropCollectionWithCommandWALIntentAndIncarnation(nam
 	}
 	if strings.TrimSpace(name) == "" {
 		return false, fmt.Errorf("collections: collection name must be non-empty")
+	}
+	if !allowPrivateStaging && replay == nil && m.isPrivateStagingCollection(name) {
+		return false, ErrTxnConflict
 	}
 	if m.nativeJSON != nil && replay == nil {
 		csCaptured, csExclusive := m.enterChangeStreamCommit()
@@ -326,8 +333,8 @@ func (m *CollectionManager) dropCollectionWithCommandWALIntentAndIncarnation(nam
 		}
 	}()
 	if publishErr != nil {
-		if backenddb.CommitPublicationAccepted(publishErr) {
-			m.SetCollectionRLSPolicy(name, RLSPolicy{})
+		if expectedIncarnation != 0 && backenddb.CommitPublicationAccepted(publishErr) {
+			m.restoreSwapBackupRLSPolicyByIncarnation(name, expectedIncarnation)
 		}
 		if backenddb.CommitPublicationAccepted(publishErr) || errors.Is(publishErr, ErrCommitAmbiguous) {
 			if countCoord := collectionSchemaCoordinatorForDBCollection(m.db, name); countCoord != nil {
@@ -339,7 +346,9 @@ func (m *CollectionManager) dropCollectionWithCommandWALIntentAndIncarnation(nam
 	if countCoord := collectionSchemaCoordinatorForDBCollection(m.db, name); countCoord != nil {
 		countCoord.liveDocCount.invalidate()
 	}
-	m.SetCollectionRLSPolicy(name, RLSPolicy{})
+	if expectedIncarnation != 0 {
+		m.restoreSwapBackupRLSPolicyByIncarnation(name, expectedIncarnation)
+	}
 
 	// Tombstones are now published. Mark every retiring domain dropped and
 	// detach it while still holding schemaMu so any concurrent writer or queued
@@ -697,8 +706,8 @@ func (m *NativeJSONManager) dropCollectionOnce(owner *CollectionManager, name st
 		}
 	}
 	if err != nil {
-		if owner != nil && (result.LogicalInstalled || backenddb.CommitPublicationAccepted(err)) {
-			owner.SetCollectionRLSPolicy(name, RLSPolicy{})
+		if owner != nil && expectedIncarnation != 0 && (result.LogicalInstalled || backenddb.CommitPublicationAccepted(err)) {
+			owner.restoreSwapBackupRLSPolicyByIncarnation(name, expectedIncarnation)
 		}
 		if result.Assigned || result.LogicalInstalled {
 			return result.LogicalInstalled, false, false, detachBackgroundColumnCompactionWithSchemaFence(m.db, name), commitAmbiguousError("native collection drop completion", err)
@@ -715,8 +724,8 @@ func (m *NativeJSONManager) dropCollectionOnce(owner *CollectionManager, name st
 		}
 		return false, false, false, nil, err
 	}
-	if owner != nil {
-		owner.SetCollectionRLSPolicy(name, RLSPolicy{})
+	if owner != nil && expectedIncarnation != 0 {
+		owner.restoreSwapBackupRLSPolicyByIncarnation(name, expectedIncarnation)
 	}
 	m.openCache.Delete(name)
 	detachedBgWorker = detachBackgroundColumnCompactionWithSchemaFence(m.db, name)

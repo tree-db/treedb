@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"reflect"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -263,15 +264,18 @@ func (s *rlsPolicySlot) load() RLSPolicy {
 	return *p
 }
 
-// SetCollectionRLSPolicy sets the RLS policy for a named collection on this
-// manager. All existing and future Collection handles for that name observe
-// the updated policy immediately.
-func (m *CollectionManager) SetCollectionRLSPolicy(name string, policy RLSPolicy) {
-	if m == nil || name == "" {
-		return
-	}
-	norm := normalizeRLSPolicy(policy)
-	m.rlsMu.Lock()
+type swapBackupRLSBinding struct {
+	token       uint64
+	incarnation uint64
+	installed   RLSPolicy
+	prev        RLSPolicy
+}
+
+func rlsPoliciesEqual(a, b RLSPolicy) bool {
+	return reflect.DeepEqual(normalizeRLSPolicy(a), normalizeRLSPolicy(b))
+}
+
+func (m *CollectionManager) setCollectionRLSPolicyLocked(name string, norm RLSPolicy) {
 	if m.rlsPolicies == nil {
 		m.rlsPolicies = make(map[string]*rlsPolicySlot)
 	}
@@ -289,6 +293,84 @@ func (m *CollectionManager) SetCollectionRLSPolicy(name string, policy RLSPolicy
 		}
 	}
 	m.rlsAnyEnabled.Store(anyEnabled)
+}
+
+func (m *CollectionManager) bindSwapBackupRLSPolicy(name string, policy RLSPolicy, incarnation uint64) uint64 {
+	if m == nil || name == "" {
+		return 0
+	}
+	norm := normalizeRLSPolicy(policy)
+	m.rlsMu.Lock()
+	var prev RLSPolicy
+	if slot, ok := m.rlsPolicies[name]; ok && slot != nil {
+		prev = slot.load()
+	}
+	m.setCollectionRLSPolicyLocked(name, norm)
+	m.swapBackupRLSSeq++
+	tok := m.swapBackupRLSSeq
+	if m.swapBackupRLS == nil {
+		m.swapBackupRLS = make(map[string]swapBackupRLSBinding)
+	}
+	m.swapBackupRLS[name] = swapBackupRLSBinding{
+		token:       tok,
+		incarnation: incarnation,
+		installed:   norm,
+		prev:        prev,
+	}
+	m.rlsMu.Unlock()
+	return tok
+}
+
+func (m *CollectionManager) restoreSwapBackupRLSPolicyByToken(name string, token uint64) {
+	if m == nil || name == "" || token == 0 {
+		return
+	}
+	m.rlsMu.Lock()
+	defer m.rlsMu.Unlock()
+	b, ok := m.swapBackupRLS[name]
+	if !ok || b.token != token {
+		return
+	}
+	delete(m.swapBackupRLS, name)
+	var cur RLSPolicy
+	if slot, exists := m.rlsPolicies[name]; exists && slot != nil {
+		cur = slot.load()
+	}
+	if rlsPoliciesEqual(cur, b.installed) {
+		m.setCollectionRLSPolicyLocked(name, b.prev)
+	}
+}
+
+func (m *CollectionManager) restoreSwapBackupRLSPolicyByIncarnation(name string, incarnation uint64) {
+	if m == nil || name == "" || incarnation == 0 {
+		return
+	}
+	m.rlsMu.Lock()
+	defer m.rlsMu.Unlock()
+	b, ok := m.swapBackupRLS[name]
+	if !ok || b.incarnation == 0 || b.incarnation != incarnation {
+		return
+	}
+	delete(m.swapBackupRLS, name)
+	var cur RLSPolicy
+	if slot, exists := m.rlsPolicies[name]; exists && slot != nil {
+		cur = slot.load()
+	}
+	if rlsPoliciesEqual(cur, b.installed) {
+		m.setCollectionRLSPolicyLocked(name, b.prev)
+	}
+}
+
+// SetCollectionRLSPolicy sets the RLS policy for a named collection on this
+// manager. All existing and future Collection handles for that name observe
+// the updated policy immediately.
+func (m *CollectionManager) SetCollectionRLSPolicy(name string, policy RLSPolicy) {
+	if m == nil || name == "" {
+		return
+	}
+	norm := normalizeRLSPolicy(policy)
+	m.rlsMu.Lock()
+	m.setCollectionRLSPolicyLocked(name, norm)
 	m.rlsMu.Unlock()
 }
 

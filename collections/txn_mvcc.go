@@ -8937,7 +8937,7 @@ func (tx *Transaction) commitWithCollectionSwapsAndCommandWALIntent(ctx context.
 		}
 		var swapOverlapErr error
 		tx.forEachColLocked(func(name string, st *txnCollectionState) bool {
-			if st == nil || st.stagedCreated || st.stagedDropped || st.schemaAltered {
+			if st == nil || st.stagedCreated || st.stagedDropped {
 				return true
 			}
 			if _, isTarget := swapTargetSet[name]; isTarget {
@@ -8945,6 +8945,9 @@ func (tx *Transaction) commitWithCollectionSwapsAndCommandWALIntent(ctx context.
 					swapOverlapErr = fmt.Errorf("%w: buffered DML on swap target %q not marked incorporated into replacement", ErrTxnConflict, name)
 					return false
 				}
+				return true
+			}
+			if st.schemaAltered {
 				return true
 			}
 			if _, clash := swapNonTargetSet[name]; clash && st.hasWrites && len(st.writes) > 0 {
@@ -12433,7 +12436,7 @@ func (tx *Transaction) commitLegacyInnerLocked(ctx context.Context, replayIntent
 			return nil
 		}
 		if replayIntent == nil {
-			rollbackBackupRLS = bindSwapBackupRLSPolicies(m, swapState.swaps)
+			rollbackBackupRLS = bindSwapBackupRLSPolicies(m, swapState.swaps, swapInstalled)
 			defer func() {
 				if !swapState.result.Published && !swapState.result.Ambiguous {
 					rollbackBackupRLS()

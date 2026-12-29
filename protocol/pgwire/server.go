@@ -45,6 +45,10 @@ type Config struct {
 	// MaxFrameBytes bounds incoming PG wire message lengths (defaults to 64 MiB).
 	MaxFrameBytes int
 
+	// MaxMemoryBytes sets the per-query memory budget in bytes for SQL sessions
+	// opened by the server. Values <= 0 use the engine default (64 MiB).
+	MaxMemoryBytes int64
+
 	// SQLOptions are forwarded to tdbsql.OpenDB when DB is nil.
 	SQLOptions []tdbsql.Option
 
@@ -103,7 +107,7 @@ func New(mgr *collections.CollectionManager, cfg Config) *Server {
 	if cfg.DB != nil {
 		db = cfg.DB
 	} else if mgr != nil {
-		opts := make([]tdbsql.Option, 0, len(cfg.SQLOptions)+4)
+		opts := make([]tdbsql.Option, 0, len(cfg.SQLOptions)+5)
 		if cfg.DefaultFormat != "" {
 			opts = append(opts, tdbsql.WithDefaultFormat(cfg.DefaultFormat))
 		}
@@ -111,6 +115,9 @@ func New(mgr *collections.CollectionManager, cfg Config) *Server {
 			opts = append(opts, tdbsql.WithDefaultCompressionProfile(cfg.DefaultCompressionProfile))
 		}
 		opts = append(opts, cfg.SQLOptions...)
+		if cfg.MaxMemoryBytes > 0 {
+			opts = append(opts, tdbsql.WithMaxMemoryBytes(cfg.MaxMemoryBytes))
+		}
 		// Apply server-level COPY FROM security guardrails last so cfg.SQLOptions
 		// cannot relax AllowCopyFromFile or CopyFromRoots.
 		opts = append(opts, tdbsql.WithAllowCopyFromFile(cfg.AllowCopyFromFile))

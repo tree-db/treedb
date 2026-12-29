@@ -12032,16 +12032,16 @@ type DB struct {
 	autoCheckpointMaxWALBytes              atomic.Int64
 	// Immutable thresholds captured by the actually started worker, not a later
 	// StartAutoCheckpoint notification reconfiguration.
-	autoCheckpointWorkerMaxWALBytes    atomic.Int64
-	autoCheckpointWorkerInterval       atomic.Int64
-	commandWALCleanupPending           atomic.Bool
-	commandWALCleanupActive            atomic.Bool
-	commandWALCleanupRequests          atomic.Uint64
-	commandWALCleanupCoalesced         atomic.Uint64
-	commandWALCleanupCompletions       atomic.Uint64
-	commandWALCleanupRetries           atomic.Uint64
-	commandWALCleanupDeferredSince         atomic.Pointer[time.Time]
-	commandWALCleanupDeferTimeoutNanos     atomic.Int64 // optional test override; 0 uses defaultCommandWALCleanupMaxDeferAge
+	autoCheckpointWorkerMaxWALBytes       atomic.Int64
+	autoCheckpointWorkerInterval          atomic.Int64
+	commandWALCleanupPending              atomic.Bool
+	commandWALCleanupActive               atomic.Bool
+	commandWALCleanupRequests             atomic.Uint64
+	commandWALCleanupCoalesced            atomic.Uint64
+	commandWALCleanupCompletions          atomic.Uint64
+	commandWALCleanupRetries              atomic.Uint64
+	commandWALCleanupDeferredSince        atomic.Pointer[time.Time]
+	commandWALCleanupDeferTimeoutNanos    atomic.Int64 // optional test override; 0 uses defaultCommandWALCleanupMaxDeferAge
 	commandWALCleanupBackoffUntil         atomic.Pointer[time.Time]
 	commandWALCleanupBackoffNanos         atomic.Int64
 	commandWALCleanupBackoffMinNanos      atomic.Int64 // optional test override; 0 uses commandWALCleanupRetryInterval

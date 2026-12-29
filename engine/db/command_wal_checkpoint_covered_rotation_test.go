@@ -418,41 +418,108 @@ func TestCloseCommandWALCheckpointPrefixPreservesDurableAnchorWhenCleanupDecline
 		t.Fatalf("expected distinct SKIPPED_SEG and ANCHOR_SEG from child, got skipped=%q anchor=%q\n%s", skippedPath, anchorPath, string(out))
 	}
 
-	// Verify covered rotated WAL segments remain on disk (Close did not clean them).
+	// Verify covered rotated WAL segments and the reported recovery anchor
+	// remain on disk (Close did not clean them).
 	segs, err := listWALSegments(dir)
 	if err != nil {
 		t.Fatalf("listWALSegments(%s): %v", dir, err)
 	}
 	cmdSegs := 0
-	var skippedDiskPath string
+	var skippedSeg, anchorSeg logSegment
+	var hasSkippedSeg, hasAnchorSeg bool
 	skippedBase := filepath.Base(skippedPath)
+	anchorBase := filepath.Base(anchorPath)
 	for _, seg := range segs {
 		if !seg.valueLog && isCommandWALLaneSegment(seg) && strings.HasPrefix(filepath.Base(seg.path), "commit-") {
 			cmdSegs++
-			if filepath.Base(seg.path) == skippedBase {
-				skippedDiskPath = seg.path
+			switch filepath.Base(seg.path) {
+			case skippedBase:
+				skippedSeg = seg
+				hasSkippedSeg = true
+			case anchorBase:
+				anchorSeg = seg
+				hasAnchorSeg = true
 			}
 		}
 	}
 	if cmdSegs < 3 {
 		t.Fatalf("expected >= 3 command WAL segments retained on disk after crash-exit before cleanup, got %d", cmdSegs)
 	}
-	if skippedDiskPath == "" {
+	if !hasSkippedSeg {
 		t.Fatalf("reported skipped segment %q (base %q) not found in retained WAL segments", skippedPath, skippedBase)
 	}
+	if !hasAnchorSeg {
+		t.Fatalf("reported recovery anchor %q (base %q) not found in retained WAL segments", anchorPath, anchorBase)
+	}
+	if anchorSeg.lane != skippedSeg.lane || anchorSeg.seq <= skippedSeg.seq {
+		t.Fatalf("expected recovery anchor (%s lane=%d seq=%d) after skipped segment (%s lane=%d seq=%d) on same lane",
+			anchorBase, anchorSeg.lane, anchorSeg.seq, skippedBase, skippedSeg.lane, skippedSeg.seq)
+	}
 
-	// Truncate the unsynced earlier segment inside its final frame while
-	// leaving the synced recovery anchor intact so reopen exercises the
-	// covered-tail torn-frame recovery path.
-	info, err := os.Stat(skippedDiskPath)
+	// Remove any other later same-lane segments so anchorSeg is the sole later
+	// same-lane segment capable of proving coverage for skippedSeg during recovery.
+	for _, seg := range segs {
+		if seg.valueLog || !isCommandWALLaneSegment(seg) || seg.lane != skippedSeg.lane {
+			continue
+		}
+		if seg.seq > skippedSeg.seq && filepath.Base(seg.path) != anchorBase {
+			if err := os.Remove(seg.path); err != nil {
+				t.Fatalf("Remove extra later same-lane segment %s: %v", seg.path, err)
+			}
+		}
+	}
+
+	// Damage the final occupied frame of the unsynced earlier segment without
+	// altering a fixed WAL container's physical size/capacity, so recovery must
+	// inspect the torn frame and rely on the synced recovery anchor.
+	damageOccupiedFrame := func(segPath string) {
+		f, err := os.OpenFile(segPath, os.O_RDWR, 0)
+		if err != nil {
+			t.Fatalf("OpenFile(%s): %v", segPath, err)
+		}
+		defer f.Close()
+		logicalSize, err := commitlog.LogicalFileSize(f)
+		if err != nil {
+			t.Fatalf("LogicalFileSize(%s): %v", segPath, err)
+		}
+		fixed, err := commitlog.HasFixedWALMagic(f)
+		if err != nil {
+			t.Fatalf("HasFixedWALMagic(%s): %v", segPath, err)
+		}
+		if logicalSize <= 32 {
+			t.Fatalf("skipped segment %s logicalSize=%d too small to damage last occupied frame", segPath, logicalSize)
+		}
+		off := logicalSize - 16
+		if fixed {
+			off += 4096
+		}
+		var buf [8]byte
+		if _, err := f.ReadAt(buf[:], off); err != nil {
+			t.Fatalf("ReadAt(%s@%d): %v", segPath, off, err)
+		}
+		for i := range buf {
+			buf[i] ^= 0xff
+		}
+		if _, err := f.WriteAt(buf[:], off); err != nil {
+			t.Fatalf("WriteAt(%s@%d): %v", segPath, off, err)
+		}
+	}
+	damageOccupiedFrame(skippedSeg.path)
+
+	// Negative control: without the synced recovery anchor, recovery must
+	// reject the torn skipped segment.
+	negDir := t.TempDir()
+	copyDirExceptLockForTest(t, dir, negDir)
+	relAnchor, err := filepath.Rel(dir, anchorSeg.path)
 	if err != nil {
-		t.Fatalf("Stat(%s): %v", skippedDiskPath, err)
+		t.Fatalf("Rel(%s, %s): %v", dir, anchorSeg.path, err)
 	}
-	if info.Size() <= 16 {
-		t.Fatalf("skipped segment %s unexpectedly small (%d bytes)", skippedDiskPath, info.Size())
+	if err := os.Remove(filepath.Join(negDir, relAnchor)); err != nil {
+		t.Fatalf("Remove anchor in negative control dir: %v", err)
 	}
-	if err := os.Truncate(skippedDiskPath, info.Size()-7); err != nil {
-		t.Fatalf("Truncate(%s): %v", skippedDiskPath, err)
+	if negDB, negErr := Open(makeOpts(negDir)); negErr == nil {
+		_ = negDB.Close()
+		t.Fatalf("expected Open to reject torn skipped segment %s when recovery anchor %s is removed", skippedBase, anchorBase)
 	}
 
 	reopened, err := Open(makeOpts(dir))

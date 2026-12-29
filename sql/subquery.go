@@ -1795,7 +1795,7 @@ func postJoinUnnestResolvesToJoin(mgr *collections.CollectionManager, sel *Selec
 	if sel.Unnest.PathIdent != nil && len(sel.Unnest.PathIdent.Parts) > 0 {
 		id := sel.Unnest.PathIdent
 		if len(id.Parts) >= 2 {
-			if identMatchesSourceQualifier(id, sel.From.Alias, sel.From.Name) {
+			if _, ok := splitPrimarySourceQualifier(id, sel.From.Alias, sel.From.Name, sel.Join.Alias, sel.Unnest.Alias); ok {
 				return false
 			}
 			if identMatchesSourceQualifier(id, sel.Join.Alias, sel.Join.Table) {
@@ -1804,10 +1804,18 @@ func postJoinUnnestResolvesToJoin(mgr *collections.CollectionManager, sel *Selec
 		}
 		root := id.Parts[0]
 		fromCols, fromKnown := collectTableRefColumns(sel.From, mgr, ctes)
+		if fromKnown && fromCols[root] {
+			return false
+		}
+		if len(id.Parts) >= 2 {
+			if _, ok := splitPrimarySourceQualifier(id, sel.Join.Alias, sel.Join.Table, sel.From.Alias, sel.Unnest.Alias); ok {
+				return true
+			}
+		}
 		// Only keep native pre-lookup UNNEST when an unqualified post-join path
 		// is known to bind to the primary source; otherwise evaluate against the
 		// joined row in the extended executor.
-		return !(fromKnown && fromCols[root])
+		return true
 	}
 	if sel.Unnest.Path == "" {
 		return false
@@ -3587,7 +3595,7 @@ func navigateUnnestValueParts(v query.Value, parts []string) query.Value {
 				return query.NullValue()
 			}
 			u, err := strconv.ParseUint(part[1:len(part)-1], 10, strconv.IntSize)
-			if err != nil || int(u) >= len(cur.Elems) {
+			if err != nil || u >= uint64(len(cur.Elems)) {
 				return query.NullValue()
 			}
 			cur = cur.Elems[int(u)]
@@ -4035,7 +4043,11 @@ func (ec *extendedExecCtx) execMemJoin(
 			outRoots[rightAlias] = true
 		}
 		if j.Table != "" {
-			outRoots[j.Table] = true
+			if j.Table == rightAlias {
+				outRoots[j.Table] = true
+			} else if _, leftHasCol := left.colIndex[j.Table]; !leftHasCol {
+				outRoots[j.Table] = true
+			}
 		}
 		outSchemaQual := make(map[string]bool, len(left.schemaQualSources)+len(right.schemaQualSources)+2)
 		for k, v := range left.schemaQualSources {

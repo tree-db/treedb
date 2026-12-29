@@ -345,7 +345,7 @@ func lookupOrderedJSONPathPartsWithArray(root query.Value, parts []string) query
 				return query.MissingValue()
 			}
 			u, err := strconv.ParseUint(p[1:len(p)-1], 10, strconv.IntSize)
-			if err != nil || int(u) >= len(cur.Elems) {
+			if err != nil || u >= uint64(len(cur.Elems)) {
 				return query.MissingValue()
 			}
 			cur = cur.Elems[int(u)]

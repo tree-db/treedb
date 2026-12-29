@@ -117,10 +117,21 @@ func registerReturningTableAliases(tbl *memTable, tableName string) {
 		return
 	}
 	bare := bareTableQualifier(tableName)
+	if tbl.qualIndex == nil {
+		tbl.qualIndex = make(map[recordColumn]int, len(tbl.columns)*2)
+	}
+	if strings.Contains(tableName, ".") {
+		if tbl.schemaQualSources == nil {
+			tbl.schemaQualSources = make(map[string]bool, 1)
+		}
+		tbl.schemaQualSources[tableName] = true
+	}
 	for i, c := range tbl.columns {
 		tbl.colIndex[tableName+"."+c] = i
+		tbl.qualIndex[recordColumn{source: tableName, field: c}] = i
 		if bare != "" && bare != tableName {
 			tbl.colIndex[bare+"."+c] = i
+			tbl.qualIndex[recordColumn{source: bare, field: c}] = i
 		}
 	}
 	if tbl.rootAliases == nil {
@@ -139,8 +150,12 @@ func registerReturningTableAlias(tbl *memTable, alias string) {
 	if tbl == nil || alias == "" {
 		return
 	}
+	if tbl.qualIndex == nil {
+		tbl.qualIndex = make(map[recordColumn]int, len(tbl.columns))
+	}
 	for i, c := range tbl.columns {
 		tbl.colIndex[alias+"."+c] = i
+		tbl.qualIndex[recordColumn{source: alias, field: c}] = i
 	}
 	if tbl.rootAliases == nil {
 		tbl.rootAliases = make(map[string]bool, 2)

@@ -3806,5 +3806,102 @@ func TestDocLiteralPath_Autoreview6551485427(t *testing.T) {
 		if latArrV != 7 {
 			t.Fatalf("LATERAL array traversal got %d, want 7", latArrV)
 		}
+
+		// 14g. Signed-int64 overflow array index [9223372036854775808] must NOT panic in LATERAL or extended UNNEST.
+		var bigLat stdsql.NullInt64
+		if err := db.QueryRow(`SELECT s.v FROM ar6552_lat_arr AS l CROSS JOIN LATERAL (SELECT l.arr."[9223372036854775808]".v AS v) AS s`).Scan(&bigLat); err != nil {
+			t.Fatalf("LATERAL signed-int64 overflow index: %v", err)
+		}
+		if bigLat.Valid {
+			t.Fatalf("LATERAL signed-int64 overflow index = %+v, want NULL", bigLat)
+		}
+		var bigUnnestCnt int64
+		if err := db.QueryRow(`SELECT COUNT(*) FROM (SELECT ROW_NUMBER() OVER () AS rn, u.v FROM ar6552_unnest_arr, UNNEST(groups."[9223372036854775808]".items) AS u) AS sub`).Scan(&bigUnnestCnt); err != nil {
+			t.Fatalf("extended UNNEST signed-int64 overflow index: %v", err)
+		}
+		if bigUnnestCnt != 0 {
+			t.Fatalf("extended UNNEST signed-int64 overflow count = %d, want 0", bigUnnestCnt)
+		}
+
+		// 14h. DELETE RETURNING distinguishes declared literal `t."a.b"` from nested `t.a.b`.
+		retDotCols := []string{"id", "a.b", "a"}
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+			Name: "ar6552_ret_dot",
+			Options: collections.CollectionOptions{
+				Engine:          collections.EngineDocument,
+				DocumentFormat:  collections.DocumentFormatJSON,
+				DeclaredColumns: &retDotCols,
+			},
+		}); err != nil {
+			t.Fatalf("CreateCollection ar6552_ret_dot: %v", err)
+		}
+		retDotCol, _ := mgr.OpenCollection("ar6552_ret_dot")
+		if _, err := retDotCol.Insert([]byte("1"), []byte(`{"id":1,"a.b":111,"a":{"b":222}}`)); err != nil {
+			t.Fatalf("Insert ar6552_ret_dot: %v", err)
+		}
+		var retLit, retNest int64
+		if err := db.QueryRow(`DELETE FROM ar6552_ret_dot AS t WHERE t.id = 1 RETURNING t."a.b", t.a.b`).Scan(&retLit, &retNest); err != nil {
+			t.Fatalf("DELETE RETURNING t.\"a.b\", t.a.b: %v", err)
+		}
+		if retLit != 111 || retNest != 222 {
+			t.Fatalf("DELETE RETURNING got (%d, %d), want (111, 222)", retLit, retNest)
+		}
+
+		// 14i. Post-join UNNEST with aliased joined table referenced by physical table name
+		//      when primary also has a field with that name (including CTAS materialization).
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+			Name: "ar6552_pju_lhs",
+			Options: collections.CollectionOptions{
+				Engine:         collections.EngineDocument,
+				DocumentFormat: collections.DocumentFormatJSON,
+			},
+		}); err != nil {
+			t.Fatalf("CreateCollection ar6552_pju_lhs: %v", err)
+		}
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+			Name: "ar6552_pju_rhs",
+			Options: collections.CollectionOptions{
+				Engine:         collections.EngineDocument,
+				DocumentFormat: collections.DocumentFormatJSON,
+			},
+		}); err != nil {
+			t.Fatalf("CreateCollection ar6552_pju_rhs: %v", err)
+		}
+		plCol, _ := mgr.OpenCollection("ar6552_pju_lhs")
+		prCol, _ := mgr.OpenCollection("ar6552_pju_rhs")
+		if _, err := plCol.Insert([]byte("l1"), []byte(`{"id":1,"ar6552_pju_rhs":{"items":[900,901]}}`)); err != nil {
+			t.Fatalf("Insert plCol: %v", err)
+		}
+		if _, err := prCol.Insert([]byte("r1"), []byte(`{"id":1,"items":[10,20]}`)); err != nil {
+			t.Fatalf("Insert prCol: %v", err)
+		}
+		var pjuSum int64
+		if err := db.QueryRow(`
+			SELECT SUM(u)
+			FROM ar6552_pju_lhs AS l
+			JOIN ar6552_pju_rhs AS r ON l.id = r.id
+			CROSS JOIN UNNEST(ar6552_pju_rhs.items) AS u
+		`).Scan(&pjuSum); err != nil {
+			t.Fatalf("post-join UNNEST physical join name after alias: %v", err)
+		}
+		if pjuSum != 30 {
+			t.Fatalf("post-join UNNEST sum = %d, want 30 (from rhs, not lhs.ar6552_pju_rhs)", pjuSum)
+		}
+		if _, err := db.Exec(`
+			CREATE TABLE ar6552_pju_ctas AS
+			SELECT u AS val
+			FROM ar6552_pju_lhs AS l
+			JOIN ar6552_pju_rhs AS r ON l.id = r.id
+			CROSS JOIN UNNEST(ar6552_pju_rhs.items) AS u
+		`); err != nil {
+			t.Fatalf("CTAS post-join UNNEST physical join name: %v", err)
+		}
+		var ctasSum int64
+		if err := db.QueryRow(`SELECT SUM(val) FROM ar6552_pju_ctas`).Scan(&ctasSum); err != nil {
+			t.Fatalf("SELECT SUM(val) from CTAS: %v", err)
+		}
+		if ctasSum != 30 {
+			t.Fatalf("CTAS post-join UNNEST sum = %d, want 30", ctasSum)
+		}
 	})
 }

@@ -3524,7 +3524,10 @@ func (c *selectCompiler) resolveUnnestBinding() (isJoin bool, fieldParts []strin
 				return false, primParts, true
 			}
 			if c.stmt.Join != nil {
-				if joinParts, ok := identSplitSourceQualifier(id, c.joinAlias, c.stmt.Join.Table); ok {
+				if joinParts, ok := splitPrimarySourceQualifier(id, c.joinAlias, c.stmt.Join.Table, c.primaryAlias, c.unnestAlias); ok {
+					if c.joinAlias != "" && id.Parts[0] != c.joinAlias && metaHasDeclaredColumn(c.meta, id.Parts[0]) {
+						return false, id.Parts, true
+					}
 					return true, joinParts, true
 				}
 			}

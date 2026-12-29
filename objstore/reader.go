@@ -82,7 +82,8 @@ func NewCachedRangeReaderAt(backend Backend, key, segmentSHA256 string, size int
 		rvr = v
 	}
 	vr, _ = unroutedVerifiedRangeBackend(backend)
-	source := rangeSource{backend: backend, routedVerified: rvr, verified: vr, key: cleanedKey, size: size, etag: opts.ETag}
+	hasVerifier := vr != nil || primarySupportsVerifiedRangeThroughTransparent(backend)
+	source := rangeSource{backend: backend, routedVerified: rvr, verified: vr, hasVerifier: hasVerifier, key: cleanedKey, size: size, etag: opts.ETag}
 	cfg := remotereader.Options{
 		BlockSize:           opts.BlockSize,
 		PrefetchBlocks:      opts.PrefetchBlocks,
@@ -148,18 +149,27 @@ func (r *CachedRangeReaderAt) PrefetchRange(ctx context.Context, offset, length 
 	return (*remotereader.Reader)(r).PrefetchRange(ctx, offset, length)
 }
 
+type rangeReadMode uint8
+
+const (
+	rangeModeUnset rangeReadMode = iota
+	rangeModeVerified
+	rangeModeRaw
+)
+
 // rangeSource verifies object-storage identity. Its ETag mutex is never held
 // across a backend read.
 type rangeSource struct {
 	backend        Backend
 	routedVerified RoutedVerifiedRangeBackend
 	verified       VerifiedRangeBackend
+	hasVerifier    bool
 	key            string
 	size           int64
 
-	etagMu          sync.Mutex
-	etag            string
-	hasVerifiedRead bool
+	etagMu sync.Mutex
+	etag   string
+	mode   rangeReadMode
 }
 
 func (r *rangeSource) read(ctx context.Context, startOff, fetchLen int64) ([]byte, error) {
@@ -202,10 +212,12 @@ func (r *rangeSource) read(ctx context.Context, startOff, fetchLen int64) ([]byt
 		verifiedOK = true
 	}
 	if !handled {
-		// Never downgrade to raw GetRange when the snapshot is pinned by an
-		// ETag or after any verified read has succeeded on this reader.
+		// Never downgrade to raw GetRange after verified mode is latched, or
+		// when a snapshot with a verified-range capability is pinned by ETag.
+		// Plain backends implementing no verified-range capability preserve
+		// legacy GetRange reads even with a nonempty manifest ETag.
 		r.etagMu.Lock()
-		disallowRaw := r.hasVerifiedRead || r.etag != "" || expectedETag != ""
+		disallowRaw := r.mode == rangeModeVerified || (r.hasVerifier && (r.etag != "" || expectedETag != ""))
 		r.etagMu.Unlock()
 		if disallowRaw {
 			if routedErr != nil {
@@ -217,33 +229,34 @@ func (r *rangeSource) read(ctx context.Context, startOff, fetchLen int64) ([]byt
 		if err != nil {
 			return nil, err
 		}
-		// Re-check after the in-flight raw read returns so a concurrent span
-		// that established verification cannot mix verified and unverified
-		// bytes in the cache or caller buffer.
-		r.etagMu.Lock()
-		disallowRaw = r.hasVerifiedRead || r.etag != ""
-		r.etagMu.Unlock()
-		if disallowRaw {
-			if routedErr != nil {
-				return nil, routedErr
-			}
-			return nil, errors.ErrUnsupported
-		}
 	}
 
 	if int64(len(raw)) == fetchLen {
 		r.etagMu.Lock()
-		if respETag != "" {
-			if r.etag == "" {
-				r.etag = respETag
-			} else if r.etag != respETag {
-				got := r.etag
-				r.etagMu.Unlock()
-				return raw, fmt.Errorf("%w: ETag drifted from %q to %q for %q", ErrRemoteSnapshotStale, got, respETag, r.key)
-			}
-		}
 		if verifiedOK {
-			r.hasVerifiedRead = true
+			if r.mode == rangeModeRaw {
+				r.etagMu.Unlock()
+				return nil, errors.ErrUnsupported
+			}
+			if respETag != "" {
+				if r.etag == "" {
+					r.etag = respETag
+				} else if r.etag != respETag {
+					got := r.etag
+					r.etagMu.Unlock()
+					return raw, fmt.Errorf("%w: ETag drifted from %q to %q for %q", ErrRemoteSnapshotStale, got, respETag, r.key)
+				}
+			}
+			r.mode = rangeModeVerified
+		} else {
+			if r.mode == rangeModeVerified || (r.hasVerifier && r.etag != "") {
+				r.etagMu.Unlock()
+				if routedErr != nil {
+					return nil, routedErr
+				}
+				return nil, errors.ErrUnsupported
+			}
+			r.mode = rangeModeRaw
 		}
 		r.etagMu.Unlock()
 	}

@@ -5119,9 +5119,10 @@ func TestFailoverBackend_ReadRangeVerifiedPreservesKeyRouting(t *testing.T) {
 	})
 
 	t.Run("opaque_wrapper_returns_unsupported_no_stat_getrange_downgrade", func(t *testing.T) {
-		mem, mirror := seed(t)
+		mem, _ := seed(t)
+		nonVRMirror := &plainNoVRFOBackend{inner: NewMemoryBackend()}
 		primary := &foKeyRewriteMem{MemoryBackend: mem, prefix: "ns/"}
-		fb, err := NewFailoverBackend(primary, mirror, FailoverOptions{})
+		fb, err := NewFailoverBackend(primary, nonVRMirror, FailoverOptions{})
 		if err != nil {
 			t.Fatalf("NewFailoverBackend: %v", err)
 		}
@@ -5130,6 +5131,35 @@ func TestFailoverBackend_ReadRangeVerifiedPreservesKeyRouting(t *testing.T) {
 		}
 		if primary.statCalls.Load() != 0 || primary.getRngCalls.Load() != 0 {
 			t.Fatalf("statCalls=%d getRngCalls=%d, want (0, 0)", primary.statCalls.Load(), primary.getRngCalls.Load())
+		}
+	})
+
+	t.Run("plain_primary_uses_verified_mirror", func(t *testing.T) {
+		mirrorBytes := []byte("verified-mirror-bytes-ok!")
+		mirror := NewMemoryBackend()
+		if err := mirror.Put(ctx, "obj.bin", mirrorBytes, "application/octet-stream"); err != nil {
+			t.Fatalf("seed mirror: %v", err)
+		}
+		plainPrimary := &plainNoVRFOBackend{inner: NewMemoryBackend()}
+		fb, err := NewFailoverBackend(plainPrimary, mirror, FailoverOptions{})
+		if err != nil {
+			t.Fatalf("NewFailoverBackend: %v", err)
+		}
+		// Normal read falls back to verified mirror without stripping safety,
+		// returns empty ETag, and does not trip the circuit breaker.
+		resp, err := fb.GetRangeVerified(ctx, "obj.bin", 0, int64(len(mirrorBytes)), int64(len(mirrorBytes)), `"v1"`)
+		if err != nil {
+			t.Fatalf("GetRangeVerified via verified mirror: %v", err)
+		}
+		if !bytes.Equal(resp.Data, mirrorBytes) || resp.ETag != "" {
+			t.Fatalf("resp=(%q, %q), want (%q, \"\")", resp.Data, resp.ETag, mirrorBytes)
+		}
+		if got := fb.Stats().FallbackReads; got != 1 || fb.consecutiveFailures != 0 {
+			t.Fatalf("FallbackReads=%d consecutiveFailures=%d, want (1, 0)", got, fb.consecutiveFailures)
+		}
+		// Primary-only read must still return ErrUnsupported without hitting mirror.
+		if _, err := fb.GetRangeVerified(withPrimaryOnlyReads(ctx), "obj.bin", 0, int64(len(mirrorBytes)), int64(len(mirrorBytes)), `"v1"`); !errors.Is(err, errors.ErrUnsupported) {
+			t.Fatalf("primary-only GetRangeVerified err=%v, want ErrUnsupported", err)
 		}
 	})
 
@@ -5255,5 +5285,101 @@ func TestCachedRangeReaderAt_ConcurrentRawBlockedByVerifiedRead(t *testing.T) {
 	}
 	if bytes.Contains(retry, []byte("Z")) {
 		t.Fatalf("poisoned unverified bytes leaked into cache: %q", retry)
+	}
+}
+
+type plainNoVRFOBackend struct {
+	inner *MemoryBackend
+}
+
+func (b *plainNoVRFOBackend) Put(ctx context.Context, key string, data []byte, contentType string) error {
+	return b.inner.Put(ctx, key, data, contentType)
+}
+func (b *plainNoVRFOBackend) Get(ctx context.Context, key string) ([]byte, error) {
+	return b.inner.Get(ctx, key)
+}
+func (b *plainNoVRFOBackend) GetRange(ctx context.Context, key string, offset, length int64) ([]byte, error) {
+	return b.inner.GetRange(ctx, key, offset, length)
+}
+func (b *plainNoVRFOBackend) Stat(ctx context.Context, key string) (ObjectMeta, error) {
+	return b.inner.Stat(ctx, key)
+}
+
+func TestCachedRangeReaderAt_PlainBackendWithPinnedETag(t *testing.T) {
+	ctx := context.Background()
+	mem := NewMemoryBackend()
+	data := []byte("plain-backend-with-manifest-etag")
+	if err := mem.Put(ctx, "seg.log", data, "application/octet-stream"); err != nil {
+		t.Fatalf("Put: %v", err)
+	}
+	plain := &plainNoVRFOBackend{inner: mem}
+	r, err := NewCachedRangeReaderAt(plain, "seg.log", sha256HexBytes(data), int64(len(data)), RangeReaderOptions{
+		ETag:    `"manifest-etag"`,
+		Context: ctx,
+	})
+	if err != nil {
+		t.Fatalf("NewCachedRangeReaderAt: %v", err)
+	}
+	defer func() { _ = r.Close() }()
+	got := make([]byte, len(data))
+	if _, err := r.ReadAt(got, 0); err != nil {
+		t.Fatalf("ReadAt plain backend with manifest ETag: %v", err)
+	}
+	if !bytes.Equal(got, data) {
+		t.Fatalf("got=%q, want %q", got, data)
+	}
+}
+
+type rawThenVerifiedBackend struct {
+	data []byte
+}
+
+func (b *rawThenVerifiedBackend) Put(context.Context, string, []byte, string) error {
+	return errors.ErrUnsupported
+}
+func (b *rawThenVerifiedBackend) Get(_ context.Context, _ string) ([]byte, error) {
+	return append([]byte(nil), b.data...), nil
+}
+func (b *rawThenVerifiedBackend) Stat(_ context.Context, _ string) (ObjectMeta, error) {
+	return ObjectMeta{Size: int64(len(b.data))}, nil
+}
+func (b *rawThenVerifiedBackend) GetRange(_ context.Context, _ string, offset, length int64) ([]byte, error) {
+	return append([]byte(nil), b.data[offset:offset+length]...), nil
+}
+func (b *rawThenVerifiedBackend) GetRangeVerifiedRouted(_ context.Context, _ string, offset, length, expectedSize int64, _ string) (RangeResponse, error) {
+	if offset == 0 {
+		return RangeResponse{}, errors.ErrUnsupported
+	}
+	return RangeResponse{
+		Data:      append([]byte(nil), b.data[offset:offset+length]...),
+		TotalSize: expectedSize,
+		ETag:      `"v1"`,
+	}, nil
+}
+
+func TestCachedRangeReaderAt_SequentialRawToVerifiedRejected(t *testing.T) {
+	ctx := context.Background()
+	const blockSize = 64 << 10
+	data := make([]byte, 2*blockSize)
+	copy(data[:blockSize], bytes.Repeat([]byte("A"), blockSize))
+	copy(data[blockSize:], bytes.Repeat([]byte("B"), blockSize))
+
+	b := &rawThenVerifiedBackend{data: data}
+	r, err := NewCachedRangeReaderAt(b, "seg.log", sha256HexBytes(data), int64(len(data)), RangeReaderOptions{
+		BlockSize: blockSize,
+		Context:   ctx,
+	})
+	if err != nil {
+		t.Fatalf("NewCachedRangeReaderAt: %v", err)
+	}
+	defer func() { _ = r.Close() }()
+
+	// Block 0 declines verified read and latches rangeModeRaw via GetRange.
+	if _, err := r.ReadAt(make([]byte, 16), 0); err != nil {
+		t.Fatalf("ReadAt block 0 raw: %v", err)
+	}
+	// Block 1 returns a verified response: must reject raw->verified transition.
+	if _, err := r.ReadAt(make([]byte, 16), blockSize); !errors.Is(err, errors.ErrUnsupported) {
+		t.Fatalf("ReadAt block 1 err=%v, want ErrUnsupported (no raw->verified switch)", err)
 	}
 }

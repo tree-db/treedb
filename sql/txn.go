@@ -9752,6 +9752,13 @@ func executeSelectInTxCoreWithMeta(
 		defer orderChunker.release()
 	}
 	idChunker := txSelectByteChunker{exactOnly: hasPointID, valChunker: valChunker}
+	coerceDocSchema := txMeta.Options.RowSchema
+	if coerceDocSchema == nil && txMeta.Options.DocumentConstraints != nil {
+		coerceDocSchema = docConstraintsTempRowSchemaCached(txMeta.Options.DocumentConstraints)
+		if coerceDocSchema == nil {
+			coerceDocSchema = docConstraintsAsTempRowSchema(txMeta)
+		}
+	}
 
 	evalDoc := func(id, doc []byte) (query.Row, []query.Value, bool, error) {
 		rowDoc := doc
@@ -9763,7 +9770,7 @@ func executeSelectInTxCoreWithMeta(
 				rowFmt = collections.DocumentFormatJSON
 				rowMat = nil
 				if len(paths) > 0 {
-					if err := extractJSONFieldsForTx(stagedRaw, paths, txMeta.Options.RowSchema, tuple); err != nil {
+					if err := extractJSONFieldsForTx(stagedRaw, paths, coerceDocSchema, tuple); err != nil {
 						return query.Row{}, nil, false, err
 					}
 				}
@@ -9774,8 +9781,13 @@ func executeSelectInTxCoreWithMeta(
 				if err := fillTupleFromScalarsForTx(col, docFmt, doc, paths, scalars, tuple); err != nil {
 					return query.Row{}, nil, false, err
 				}
+				if txMeta.Options.RowSchema == nil && coerceDocSchema != nil {
+					for pi, path := range paths {
+						tuple[pi] = coerceRowSchemaQueryValue(coerceDocSchema, path, tuple[pi])
+					}
+				}
 			} else if len(paths) > 0 {
-				if err := extractDocFieldsWithoutColForTx(docFmt, doc, paths, txMeta.Options.RowSchema, tuple); err != nil {
+				if err := extractDocFieldsWithoutColForTx(docFmt, doc, paths, coerceDocSchema, tuple); err != nil {
 					return query.Row{}, nil, false, err
 				}
 			}
@@ -9786,8 +9798,13 @@ func executeSelectInTxCoreWithMeta(
 			if err := fillTupleFromScalarsForTx(col, docFmt, doc, paths, scalars, tuple); err != nil {
 				return query.Row{}, nil, false, err
 			}
+			if txMeta.Options.RowSchema == nil && coerceDocSchema != nil {
+				for pi, path := range paths {
+					tuple[pi] = coerceRowSchemaQueryValue(coerceDocSchema, path, tuple[pi])
+				}
+			}
 		} else if len(paths) > 0 {
-			if err := extractDocFieldsWithoutColForTx(docFmt, doc, paths, txMeta.Options.RowSchema, tuple); err != nil {
+			if err := extractDocFieldsWithoutColForTx(docFmt, doc, paths, coerceDocSchema, tuple); err != nil {
 				return query.Row{}, nil, false, err
 			}
 		}

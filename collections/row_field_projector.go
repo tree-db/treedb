@@ -2405,16 +2405,24 @@ type RowSchemaFastProjection struct {
 	FieldCount    int
 	SlotIndices   []int
 	Schema        *RowSchema
+	cachedSchema  *RowSchema // private ref for DocumentConstraints cache so callers cannot mutate shared state
 }
 
 // MatchesSchema reports whether p was compiled against a RowSchema matching
 // schema, checking fast pointer equality before falling back to structural
 // equality when a caller holds a separate copy of the same schema.
 func (p *RowSchemaFastProjection) MatchesSchema(schema *RowSchema) bool {
-	if p == nil || p.Schema == nil || schema == nil {
+	if p == nil || schema == nil {
 		return false
 	}
-	return p.Schema == schema || rowSchemaEqual(p.Schema, schema)
+	ref := p.Schema
+	if ref == nil {
+		ref = p.cachedSchema
+	}
+	if ref == nil {
+		return false
+	}
+	return ref == schema || rowSchemaEqual(ref, schema)
 }
 
 const compiledDocConstraintsCacheSlots = 64
@@ -2555,12 +2563,17 @@ func (c *Collection) buildRowSchemaFastProjectionWithCompiled(rowTplID uint64, c
 		}
 		slots[i] = compiled.colToSorted[colIdx]
 	}
-	return RowSchemaFastProjection{
+	fp := RowSchemaFastProjection{
 		RowTemplateID: rowTplID,
 		FieldCount:    len(compiled.sortedFields),
 		SlotIndices:   slots,
-		Schema:        schema,
-	}, true
+	}
+	if isDocConstraints {
+		fp.cachedSchema = schema
+	} else {
+		fp.Schema = schema
+	}
+	return fp, true
 }
 
 func (c *Collection) buildRowSchemaFastProjectionWithSchema(rowTplID uint64, schema *RowSchema, colNames []string, slotBuf []int) (RowSchemaFastProjection, bool) {

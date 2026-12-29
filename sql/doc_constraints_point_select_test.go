@@ -711,3 +711,129 @@ func BenchmarkDocConstraintsDirectPKPointSelect(b *testing.B) {
 		}
 	}
 }
+
+func TestDocConstraintsPointSelect_CachedSchemaPrivateAndRangeParity(t *testing.T) {
+	ctx := context.Background()
+	db, conn, cleanup := openDocPKTestDB(t)
+	defer cleanup()
+
+	// 1. Cached DocumentConstraints schema is private (fp.Schema == nil) so callers
+	// cannot corrupt shared state across collections with equal constraints.
+	for _, tbl := range []string{"dc_priv_a", "dc_priv_b"} {
+		if _, err := db.ExecContext(ctx, fmt.Sprintf(`CREATE TABLE %s (id BIGINT PRIMARY KEY, bal BIGINT NOT NULL) ENGINE = document`, tbl)); err != nil {
+			t.Fatalf("CREATE TABLE %s: %v", tbl, err)
+		}
+		if _, err := db.ExecContext(ctx, fmt.Sprintf(`INSERT INTO %s (id, bal) VALUES (1, 42)`, tbl)); err != nil {
+			t.Fatalf("INSERT %s: %v", tbl, err)
+		}
+	}
+	colA, err := conn.mgr.OpenCollection("dc_priv_a")
+	if err != nil {
+		t.Fatalf("OpenCollection dc_priv_a: %v", err)
+	}
+	colB, err := conn.mgr.OpenCollection("dc_priv_b")
+	if err != nil {
+		t.Fatalf("OpenCollection dc_priv_b: %v", err)
+	}
+	var bal int64
+	if err := db.QueryRowContext(ctx, `SELECT bal FROM dc_priv_a WHERE id = 1`).Scan(&bal); err != nil || bal != 42 {
+		t.Fatalf("warm dc_priv_a: bal=%d err=%v", bal, err)
+	}
+	var slotBuf [4]int
+	fpA, ok := colA.BuildDirectPKFastProjection([]string{"bal"}, slotBuf[:0])
+	if !ok {
+		// Warm via explicit tx direct path.
+		txW, err := db.BeginTx(ctx, nil)
+		if err != nil {
+			t.Fatalf("BeginTx warm: %v", err)
+		}
+		if err := txW.QueryRowContext(ctx, `SELECT bal FROM dc_priv_a WHERE id = 1`).Scan(&bal); err != nil {
+			_ = txW.Rollback()
+			t.Fatalf("tx warm dc_priv_a: %v", err)
+		}
+		_ = txW.Rollback()
+		fpA, ok = colA.BuildDirectPKFastProjection([]string{"bal"}, slotBuf[:0])
+		if !ok {
+			t.Fatal("BuildDirectPKFastProjection(dc_priv_a) returned false after tx warm")
+		}
+	}
+	if fpA.Schema != nil {
+		t.Fatalf("expected fpA.Schema == nil for DocumentConstraints so callers cannot mutate shared cache, got %+v", fpA.Schema)
+	}
+	// MatchesSchema still validates against the private cachedSchema.
+	metaA := colA.Meta()
+	if !fpA.MatchesSchema(docConstraintsTempRowSchemaCached(metaA.Options.DocumentConstraints)) {
+		t.Fatal("expected fpA.MatchesSchema to return true via private cachedSchema")
+	}
+	// Second collection with equal constraints builds cleanly without panic.
+	txB, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatalf("BeginTx B: %v", err)
+	}
+	if err := txB.QueryRowContext(ctx, `SELECT bal FROM dc_priv_b WHERE id = 1`).Scan(&bal); err != nil {
+		_ = txB.Rollback()
+		t.Fatalf("tx warm dc_priv_b: %v", err)
+	}
+	_ = txB.Rollback()
+	fpB, _, ok := colB.BuildDirectPKFastProjectionWithPK([]string{"bal"}, slotBuf[:0])
+	if !ok || fpB.Schema != nil {
+		t.Fatalf("BuildDirectPKFastProjectionWithPK(dc_priv_b) = (ok=%v, Schema=%v), want (true, nil)", ok, fpB.Schema)
+	}
+
+	// 2. BYTEA, integral DOUBLE PRECISION, and small UBIGINT (<= MaxInt64) yield
+	// identical query.Value Kind between direct PK point SELECT and general tx range scan.
+	if _, err := db.ExecContext(ctx, `CREATE TABLE dc_parity (id BIGINT PRIMARY KEY, raw BYTEA NOT NULL, f DOUBLE PRECISION NOT NULL, u UBIGINT NOT NULL) ENGINE = document`); err != nil {
+		t.Fatalf("CREATE TABLE dc_parity: %v", err)
+	}
+	wantBytes := []byte{0xde, 0xad, 0xbe, 0xef}
+	if _, err := db.ExecContext(ctx, `INSERT INTO dc_parity (id, raw, f, u) VALUES (1, $1, 42.0, 7)`, wantBytes); err != nil {
+		t.Fatalf("INSERT dc_parity: %v", err)
+	}
+	colP, err := conn.mgr.OpenCollection("dc_parity")
+	if err != nil {
+		t.Fatalf("OpenCollection dc_parity: %v", err)
+	}
+	pStmtPoint, err := Parse(`SELECT raw, f, u FROM dc_parity WHERE id = 1`)
+	if err != nil {
+		t.Fatalf("Parse point: %v", err)
+	}
+	pStmtRange, err := Parse(`SELECT raw, f, u FROM dc_parity WHERE id >= 1 ORDER BY id LIMIT 1`)
+	if err != nil {
+		t.Fatalf("Parse range: %v", err)
+	}
+	mTx, err := conn.mgr.BeginTransaction(collections.TransactionOptions{Isolation: collections.IsolationRepeatableRead})
+	if err != nil {
+		t.Fatalf("BeginTransaction: %v", err)
+	}
+	defer func() { _ = mTx.Abort() }()
+
+	_, resPt, relPt, err := executeSelectInTxWithPoolEx(ctx, colP, conn.mgr, mTx, nil, pStmtPoint.(*SelectStmt), nil, query.QueryOptions{}, false, false)
+	if err != nil || len(resPt.Rows) != 1 {
+		t.Fatalf("point select: err=%v rows=%d", err, len(resPt.Rows))
+	}
+	if relPt != nil {
+		defer relPt()
+	}
+	_, resRg, relRg, err := executeSelectInTxWithPoolEx(ctx, colP, conn.mgr, mTx, nil, pStmtRange.(*SelectStmt), nil, query.QueryOptions{}, false, false)
+	if err != nil || len(resRg.Rows) != 1 {
+		t.Fatalf("range select: err=%v rows=%d", err, len(resRg.Rows))
+	}
+	if relRg != nil {
+		defer relRg()
+	}
+	for i, name := range []string{"raw", "f", "u"} {
+		vp, vr := resPt.Rows[0].Values[i], resRg.Rows[0].Values[i]
+		if vp.Kind != vr.Kind {
+			t.Fatalf("col %s kind mismatch: point=%v range=%v", name, vp.Kind, vr.Kind)
+		}
+	}
+	if resPt.Rows[0].Values[0].Kind != query.KindBytes || !bytes.Equal(resPt.Rows[0].Values[0].Bytes, wantBytes) {
+		t.Fatalf("col raw: got (%v, %x), want (KindBytes, %x)", resPt.Rows[0].Values[0].Kind, resPt.Rows[0].Values[0].Bytes, wantBytes)
+	}
+	if resPt.Rows[0].Values[1].Kind != query.KindFloat64 || resPt.Rows[0].Values[1].F64 != 42.0 {
+		t.Fatalf("col f: got (%v, %v), want (KindFloat64, 42)", resPt.Rows[0].Values[1].Kind, resPt.Rows[0].Values[1].F64)
+	}
+	if resPt.Rows[0].Values[2].Kind != query.KindUint64 || resPt.Rows[0].Values[2].U64 != 7 {
+		t.Fatalf("col u: got (%v, %v), want (KindUint64, 7)", resPt.Rows[0].Values[2].Kind, resPt.Rows[0].Values[2].U64)
+	}
+}

@@ -11679,6 +11679,13 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 		if !needDetachFence && rollbackBackupRLS != nil {
 			rollbackBackupRLS()
 		}
+		if err == nil || outcome.Published || backenddb.CommitPublicationAccepted(err) {
+			for _, spec := range swapState.swaps {
+				if spec.ClearReplacementRLSIncarnation != 0 {
+					m.restoreSwapBackupRLSPolicyByIncarnation(spec.Replacement, spec.ClearReplacementRLSIncarnation)
+				}
+			}
+		}
 		if needDetachFence {
 			m.nativeJSON.invalidateNativeSwapCaches(swapInputs, allSwapNames)
 		}
@@ -12653,6 +12660,13 @@ func (tx *Transaction) commitLegacyInnerLocked(ctx context.Context, replayIntent
 		}
 	}()
 	if swapState != nil && (publishErr == nil || swapOutcome.Published || swapOutcome.Ambiguous) {
+		if replayIntent == nil && (publishErr == nil || swapOutcome.Published) {
+			for _, spec := range swapState.swaps {
+				if spec.ClearReplacementRLSIncarnation != 0 {
+					m.restoreSwapBackupRLSPolicyByIncarnation(spec.Replacement, spec.ClearReplacementRLSIncarnation)
+				}
+			}
+		}
 		swapDetachedBufs, swapDetachedWorkers = m.retireLegacySwappedCollectionsLocked(swapAllNames, swapLoaded, swapCoordsByName, swapDomainsByName)
 		swapRetirePending = true
 	}

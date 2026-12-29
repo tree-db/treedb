@@ -370,6 +370,7 @@ func (m *CollectionManager) SetCollectionRLSPolicy(name string, policy RLSPolicy
 	}
 	norm := normalizeRLSPolicy(policy)
 	m.rlsMu.Lock()
+	delete(m.swapBackupRLS, name)
 	m.setCollectionRLSPolicyLocked(name, norm)
 	m.rlsMu.Unlock()
 }

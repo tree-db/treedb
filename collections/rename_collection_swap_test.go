@@ -2663,104 +2663,113 @@ func TestCommitWithCollectionSwaps_RejectsUnincorporatedTargetWritesAndMutatedRe
 }
 
 func TestCommitWithCollectionSwaps_LegacyReadOnlyReplacementAndGuardedRLSCleanup(t *testing.T) {
-	// 1. Legacy mixed commit: reading the replacement (read-only) while writing
-	// an unrelated collection and swapping target->replacement must succeed when
-	// the replacement is fresh, and fail with ErrTxnConflict if mutated.
-	mgr, _, cleanup := openSwapTestManager(t, false)
-	defer cleanup()
-
-	for _, name := range []string{"ro_t", "ro_r", "ro_other"} {
-		if _, err := mgr.CreateCollection(&CollectionMeta{
-			Name:    name,
-			Options: CollectionOptions{DocumentFormat: DocumentFormatJSON},
-		}); err != nil {
-			t.Fatalf("CreateCollection %s: %v", name, err)
+	// 1. Both legacy (true) and native (false) mixed commits: reading the
+	// replacement (read-only) while writing an unrelated collection and swapping
+	// target->replacement must succeed when fresh, conflict when mutated, and
+	// reject StageAlterMeta + unincorporated target writes.
+	for _, legacy := range []bool{true, false} {
+		bkName := "native"
+		if legacy {
+			bkName = "legacy"
 		}
-	}
-	tCol, _ := mgr.OpenCollection("ro_t")
-	rCol, _ := mgr.OpenCollection("ro_r")
-	oCol, _ := mgr.OpenCollection("ro_other")
-	_, _ = tCol.Insert([]byte("k1"), []byte(`{"v":"old_t"}`))
-	_, _ = rCol.Insert([]byte("k1"), []byte(`{"v":"new_r"}`))
-	_, _ = oCol.Insert([]byte("o1"), []byte(`{"v":"o1"}`))
+		t.Run("mixed_ro_"+bkName, func(t *testing.T) {
+			mgr, _, cleanup := openSwapTestManager(t, legacy)
+			defer cleanup()
 
-	tx, err := mgr.BeginTransaction(TransactionOptions{TrackReadSet: true})
-	if err != nil {
-		t.Fatalf("BeginTransaction: %v", err)
-	}
-	if _, err := tx.Get("ro_t", []byte("k1")); err != nil {
-		t.Fatalf("tx.Get ro_t: %v", err)
-	}
-	if _, err := tx.Get("ro_r", []byte("k1")); err != nil {
-		t.Fatalf("tx.Get ro_r: %v", err)
-	}
-	if _, err := tx.Insert("ro_other", []byte("o2"), []byte(`{"v":"o2"}`)); err != nil {
-		t.Fatalf("tx.Insert ro_other: %v", err)
-	}
-	res, err := tx.CommitWithCollectionSwaps(context.Background(), []CollectionSwapSpec{{
-		Target:      "ro_t",
-		Replacement: "ro_r",
-	}})
-	if err != nil || !res.Published {
-		t.Fatalf("legacy mixed commit with read-only replacement: res=%+v err=%v", res, err)
-	}
-	if got, err := oCol.Get([]byte("o2")); err != nil || string(got) != `{"v":"o2"}` {
-		t.Fatalf("ro_other o2 = (%q, %v), want o2", string(got), err)
-	}
+			for _, name := range []string{"ro_t", "ro_r", "ro_other"} {
+				if _, err := mgr.CreateCollection(&CollectionMeta{
+					Name:    name,
+					Options: CollectionOptions{DocumentFormat: DocumentFormatJSON},
+				}); err != nil {
+					t.Fatalf("CreateCollection %s: %v", name, err)
+				}
+			}
+			tCol, _ := mgr.OpenCollection("ro_t")
+			rCol, _ := mgr.OpenCollection("ro_r")
+			oCol, _ := mgr.OpenCollection("ro_other")
+			_, _ = tCol.Insert([]byte("k1"), []byte(`{"v":"old_t"}`))
+			_, _ = rCol.Insert([]byte("k1"), []byte(`{"v":"new_r"}`))
+			_, _ = oCol.Insert([]byte("o1"), []byte(`{"v":"o1"}`))
 
-	// Negative control: if the read-only replacement IS concurrently mutated
-	// before CommitWithCollectionSwaps, the tracked read expectation MUST reject.
-	if _, err := mgr.CreateCollection(&CollectionMeta{
-		Name:    "ro_r2",
-		Options: CollectionOptions{DocumentFormat: DocumentFormatJSON},
-	}); err != nil {
-		t.Fatalf("CreateCollection ro_r2: %v", err)
-	}
-	r2Col, _ := mgr.OpenCollection("ro_r2")
-	_, _ = r2Col.Insert([]byte("k1"), []byte(`{"v":"r2_v1"}`))
-	txStale, err := mgr.BeginTransaction(TransactionOptions{TrackReadSet: true})
-	if err != nil {
-		t.Fatalf("BeginTransaction txStale: %v", err)
-	}
-	if _, err := txStale.Get("ro_t", []byte("k1")); err != nil {
-		t.Fatalf("txStale.Get ro_t: %v", err)
-	}
-	if _, err := txStale.Get("ro_r2", []byte("k1")); err != nil {
-		t.Fatalf("txStale.Get ro_r2: %v", err)
-	}
-	if _, err := txStale.Insert("ro_other", []byte("o3"), []byte(`{"v":"o3"}`)); err != nil {
-		t.Fatalf("txStale.Insert ro_other: %v", err)
-	}
-	if _, err := r2Col.Replace([]byte("k1"), []byte(`{"v":"r2_v2"}`)); err != nil {
-		t.Fatalf("concurrent Replace ro_r2: %v", err)
-	}
-	if staleRes, staleErr := txStale.CommitWithCollectionSwaps(context.Background(), []CollectionSwapSpec{{
-		Target:      "ro_t",
-		Replacement: "ro_r2",
-	}}); !errors.Is(staleErr, ErrTxnConflict) || staleRes.Published {
-		t.Fatalf("stale read-only replacement swap = (res=%+v, err=%v), want ErrTxnConflict", staleRes, staleErr)
-	}
+			tx, err := mgr.BeginTransaction(TransactionOptions{TrackReadSet: true})
+			if err != nil {
+				t.Fatalf("BeginTransaction: %v", err)
+			}
+			if _, err := tx.Get("ro_t", []byte("k1")); err != nil {
+				t.Fatalf("tx.Get ro_t: %v", err)
+			}
+			if _, err := tx.Get("ro_r", []byte("k1")); err != nil {
+				t.Fatalf("tx.Get ro_r: %v", err)
+			}
+			if _, err := tx.Insert("ro_other", []byte("o2"), []byte(`{"v":"o2"}`)); err != nil {
+				t.Fatalf("tx.Insert ro_other: %v", err)
+			}
+			res, err := tx.CommitWithCollectionSwaps(context.Background(), []CollectionSwapSpec{{
+				Target:      "ro_t",
+				Replacement: "ro_r",
+			}})
+			if err != nil || !res.Published {
+				t.Fatalf("%s mixed commit with read-only replacement: res=%+v err=%v", bkName, res, err)
+			}
+			if got, err := oCol.Get([]byte("o2")); err != nil || string(got) != `{"v":"o2"}` {
+				t.Fatalf("ro_other o2 = (%q, %v), want o2", string(got), err)
+			}
 
-	// 1b. StageAlterMeta + buffered DML on swap target without
-	// TargetWritesIncorporated must still be rejected with ErrTxnConflict.
-	txAlter, err := mgr.BeginTransaction()
-	if err != nil {
-		t.Fatalf("BeginTransaction txAlter: %v", err)
-	}
-	if _, err := txAlter.Insert("ro_t", []byte("k_uninc"), []byte(`{"v":"uninc"}`)); err != nil {
-		t.Fatalf("txAlter.Insert ro_t: %v", err)
-	}
-	if err := txAlter.StageAlterMeta("ro_t", CollectionMeta{
-		Name:    "ro_t",
-		Options: CollectionOptions{DocumentFormat: DocumentFormatJSON},
-	}); err != nil {
-		t.Fatalf("txAlter.StageAlterMeta: %v", err)
-	}
-	if alterRes, alterErr := txAlter.CommitWithCollectionSwaps(context.Background(), []CollectionSwapSpec{{
-		Target:      "ro_t",
-		Replacement: "ro_r2",
-	}}); !errors.Is(alterErr, ErrTxnConflict) || alterRes.Published {
-		t.Fatalf("StageAlterMeta + unincorporated target write = (res=%+v, err=%v), want ErrTxnConflict", alterRes, alterErr)
+			// Negative control: if the read-only replacement IS concurrently mutated
+			// before CommitWithCollectionSwaps, the tracked read expectation MUST reject.
+			if _, err := mgr.CreateCollection(&CollectionMeta{
+				Name:    "ro_r2",
+				Options: CollectionOptions{DocumentFormat: DocumentFormatJSON},
+			}); err != nil {
+				t.Fatalf("CreateCollection ro_r2: %v", err)
+			}
+			r2Col, _ := mgr.OpenCollection("ro_r2")
+			_, _ = r2Col.Insert([]byte("k1"), []byte(`{"v":"r2_v1"}`))
+			txStale, err := mgr.BeginTransaction(TransactionOptions{TrackReadSet: true})
+			if err != nil {
+				t.Fatalf("BeginTransaction txStale: %v", err)
+			}
+			if _, err := txStale.Get("ro_t", []byte("k1")); err != nil {
+				t.Fatalf("txStale.Get ro_t: %v", err)
+			}
+			if _, err := txStale.Get("ro_r2", []byte("k1")); err != nil {
+				t.Fatalf("txStale.Get ro_r2: %v", err)
+			}
+			if _, err := txStale.Insert("ro_other", []byte("o3"), []byte(`{"v":"o3"}`)); err != nil {
+				t.Fatalf("txStale.Insert ro_other: %v", err)
+			}
+			if _, err := r2Col.Replace([]byte("k1"), []byte(`{"v":"r2_v2"}`)); err != nil {
+				t.Fatalf("concurrent Replace ro_r2: %v", err)
+			}
+			if staleRes, staleErr := txStale.CommitWithCollectionSwaps(context.Background(), []CollectionSwapSpec{{
+				Target:      "ro_t",
+				Replacement: "ro_r2",
+			}}); !errors.Is(staleErr, ErrTxnConflict) || staleRes.Published {
+				t.Fatalf("stale read-only replacement swap = (res=%+v, err=%v), want ErrTxnConflict", staleRes, staleErr)
+			}
+
+			// 1b. StageAlterMeta + buffered DML on swap target without
+			// TargetWritesIncorporated must still be rejected with ErrTxnConflict.
+			txAlter, err := mgr.BeginTransaction()
+			if err != nil {
+				t.Fatalf("BeginTransaction txAlter: %v", err)
+			}
+			if _, err := txAlter.Insert("ro_t", []byte("k_uninc"), []byte(`{"v":"uninc"}`)); err != nil {
+				t.Fatalf("txAlter.Insert ro_t: %v", err)
+			}
+			if err := txAlter.StageAlterMeta("ro_t", CollectionMeta{
+				Name:    "ro_t",
+				Options: CollectionOptions{DocumentFormat: DocumentFormatJSON},
+			}); err != nil {
+				t.Fatalf("txAlter.StageAlterMeta: %v", err)
+			}
+			if alterRes, alterErr := txAlter.CommitWithCollectionSwaps(context.Background(), []CollectionSwapSpec{{
+				Target:      "ro_t",
+				Replacement: "ro_r2",
+			}}); !errors.Is(alterErr, ErrTxnConflict) || alterRes.Published {
+				t.Fatalf("StageAlterMeta + unincorporated target write = (res=%+v, err=%v), want ErrTxnConflict", alterRes, alterErr)
+			}
+		})
 	}
 
 	// 2. Both native and legacy: swap-owned temporary backup RLS bindings
@@ -2843,7 +2852,34 @@ func TestCommitWithCollectionSwaps_LegacyReadOnlyReplacementAndGuardedRLSCleanup
 				t.Fatalf("matching DropCollectionIfIncarnation must clear temporary swap-owned rls_bak2 policy")
 			}
 
-			// Private staging collection blocks external Open/Drop until released.
+			// Private staging collection blocks external Open, OpenCollectionShared,
+			// and Drop until released; explicit SetCollectionRLSPolicy invalidates
+			// swap ownership even when setting the same policy value.
+			if _, err := m.CreateCollection(&CollectionMeta{
+				Name:    "rls_r3",
+				Options: CollectionOptions{DocumentFormat: DocumentFormatJSON},
+			}); err != nil {
+				t.Fatalf("CreateCollection rls_r3: %v", err)
+			}
+			res3, err := m.SwapCollections([]CollectionSwapSpec{{
+				Target:                    "rls_t",
+				Replacement:               "rls_r3",
+				Backup:                    "rls_bak3",
+				PreserveTargetRLSOnBackup: true,
+			}})
+			if err != nil || !res3.Published || len(res3.Installed) != 1 {
+				t.Fatalf("SwapCollections 3: res=%+v err=%v", res3, err)
+			}
+			// Explicit public SetCollectionRLSPolicy with the same policy value
+			// must invalidate temporary swap ownership so guarded drop preserves it.
+			m.SetCollectionRLSPolicy("rls_bak3", pol)
+			if dropped, err := m.DropCollectionIfIncarnation("rls_bak3", res3.Installed[0].BackupIncarnation()); err != nil || !dropped {
+				t.Fatalf("drop rls_bak3 = (%v, %v), want (true, nil)", dropped, err)
+			}
+			if !m.CollectionRLSPolicy("rls_bak3").Enabled {
+				t.Fatalf("explicit SetCollectionRLSPolicy on rls_bak3 must invalidate temporary swap ownership")
+			}
+
 			privCol, privInc, existed, releasePriv, err := m.CreatePrivateStagingCollection(CollectionMeta{
 				Name:    "priv_stage_col",
 				Options: CollectionOptions{DocumentFormat: DocumentFormatJSON},
@@ -2853,6 +2889,9 @@ func TestCommitWithCollectionSwaps_LegacyReadOnlyReplacementAndGuardedRLSCleanup
 			}
 			if _, openErr := m.OpenCollection("priv_stage_col"); !errors.Is(openErr, ErrCollectionNotFound) {
 				t.Fatalf("external OpenCollection on private staging = %v, want ErrCollectionNotFound", openErr)
+			}
+			if _, openSharedErr := m.OpenCollectionShared("priv_stage_col"); !errors.Is(openSharedErr, ErrCollectionNotFound) {
+				t.Fatalf("external OpenCollectionShared on private staging = %v, want ErrCollectionNotFound", openSharedErr)
 			}
 			if _, dropErr := m.DropCollection("priv_stage_col"); !errors.Is(dropErr, ErrTxnConflict) {
 				t.Fatalf("external DropCollection on private staging = %v, want ErrTxnConflict", dropErr)

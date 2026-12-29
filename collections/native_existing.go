@@ -112,6 +112,9 @@ func isRetryableBulkCapacityRefusal(err error, journal *nativeOperationJournal) 
 // and transaction execution paths that never read per-handle stats. Exported
 // OpenCollection continues to return an independent handle per call.
 func (m *CollectionManager) OpenCollectionShared(name string) (*Collection, error) {
+	if m != nil && m.isPrivateStagingCollection(name) {
+		return nil, ErrCollectionNotFound
+	}
 	if m != nil && m.nativeJSON != nil {
 		if m.isClosing() {
 			return nil, backenddb.ErrClosed

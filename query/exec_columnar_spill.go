@@ -157,13 +157,14 @@ type radixSpillStore struct {
 	spillWriterBufBytes int
 	spillReaderBufBytes int
 
-	liveMemBytes   atomic.Int64
-	phase1BudgetMu sync.Mutex
-	phase1ExtraMem *atomic.Int64
-	phase1Cap      int64
-	spillMu        sync.Mutex
-	spillDir       string
-	parentDir      string
+	liveMemBytes     atomic.Int64
+	phase1BudgetMu   sync.Mutex
+	phase1BudgetCond *sync.Cond
+	phase1ExtraMem   *atomic.Int64
+	phase1Cap        int64
+	spillMu          sync.Mutex
+	spillDir         string
+	parentDir        string
 
 	spillCount   atomic.Int64
 	spilledParts atomic.Int64
@@ -487,6 +488,36 @@ func (s *radixSpillStore) effectivePhase1CapLocked() int64 {
 	return capBytes
 }
 
+func (s *radixSpillStore) broadcastPhase1Budget() {
+	if s == nil {
+		return
+	}
+	s.phase1BudgetMu.Lock()
+	if s.phase1BudgetCond != nil {
+		s.phase1BudgetCond.Broadcast()
+	}
+	s.phase1BudgetMu.Unlock()
+}
+
+func (s *radixSpillStore) releaseExtraMem(delta int64) {
+	if s == nil || delta <= 0 || s.phase1ExtraMem == nil {
+		return
+	}
+	s.phase1BudgetMu.Lock()
+	s.phase1ExtraMem.Add(-delta)
+	if s.phase1BudgetCond != nil {
+		s.phase1BudgetCond.Broadcast()
+	}
+	s.phase1BudgetMu.Unlock()
+}
+
+func (s *radixSpillStore) maybeRestoreSpillWriterBufLocked(p *radixPartition) {
+	if p.spillBuf == nil && p.spillFile != nil && s.spillWriterBufBytes > 0 && s.tryReservePhase1Mem(int64(s.spillWriterBufBytes)) {
+		p.spillBuf = bufio.NewWriterSize(p.spillFile, s.spillWriterBufBytes)
+		p.spillBufBytes = int64(s.spillWriterBufBytes)
+	}
+}
+
 func (s *radixSpillStore) tryReservePhase1Mem(delta int64) bool {
 	if delta <= 0 {
 		return true
@@ -536,6 +567,7 @@ func (s *radixSpillStore) AppendChunk(partIdx int, data []byte, rows int64) erro
 	p.rowCount += rows
 	p.totalBytes += n
 	if p.spilled {
+		s.maybeRestoreSpillWriterBufLocked(p)
 		err := writeFramedChunkLocked(p, data)
 		if err == nil {
 			p.diskBytes += n
@@ -694,6 +726,7 @@ func (s *radixSpillStore) AppendOwnedChunk(partIdx int, chunk []byte, rows int64
 	p.rowCount += rows
 	p.totalBytes += n
 	if p.spilled {
+		s.maybeRestoreSpillWriterBufLocked(p)
 		err := writeFramedChunkLocked(p, chunk)
 		if err == nil {
 			p.diskBytes += n

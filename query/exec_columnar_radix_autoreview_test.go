@@ -3246,4 +3246,77 @@ func TestFitRadixCompactPhase1Budget_RespectsRemainingUpperBoundAndNeverDisables
 		t.Fatalf("peer reserveOversizeBuf(6144) failed after worker 1 prompt flush: %v", err)
 	}
 	wPeer.releaseOversizePart(1)
+
+	// 13. Concurrent peer contention on shared Phase-1 oversize budget: worker 2
+	//     must wait cleanly while worker 1 temporarily holds 6 KiB of an 8 KiB
+	//     cap, then succeed once worker 1 releases; individually oversized records
+	//     (> 8 KiB) still fail immediately, and context cancellation unblocks wait.
+	if err := wTwo.reserveOversizeBuf(0, 6144, twoStore); err != nil {
+		t.Fatalf("worker 1 reserveOversizeBuf(6144): %v", err)
+	}
+	peerDone := make(chan error, 1)
+	go func() {
+		peerDone <- wPeer.reserveOversizeBuf(1, 6144, twoStore)
+	}()
+	// Cancelled third worker must unblock cleanly with context.Canceled.
+	cancelCtx, cancel := context.WithCancel(context.Background())
+	stCancel := acquireRadixPhase1StagingBounded(2, 256)
+	wCancel := &radixPhase1Worker{
+		ctx:         cancelCtx,
+		staging:     stCancel,
+		bufs:        stCancel.bufs,
+		counts:      stCancel.counts,
+		oversizeMem: &twoExtra,
+		oversizeCap: 8192,
+	}
+	defer wCancel.release()
+	cancelDone := make(chan error, 1)
+	go func() {
+		cancelDone <- wCancel.reserveOversizeBuf(1, 6144, twoStore)
+	}()
+	cancel()
+	if err := <-cancelDone; !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelled peer reserveOversizeBuf = %v, want context.Canceled", err)
+	}
+	// Release worker 1 -> waiting peer worker 2 must wake and succeed.
+	wTwo.releaseOversizePart(0)
+	if err := <-peerDone; err != nil {
+		t.Fatalf("waiting peer reserveOversizeBuf failed: %v", err)
+	}
+	wPeer.releaseOversizePart(1)
+	// Individually oversized record (> 8 KiB) still fails immediately.
+	if err := wPeer.reserveOversizeBuf(1, 9000, twoStore); !errors.Is(err, ErrMemoryLimitExceeded) {
+		t.Fatalf("individually oversized reserveOversizeBuf(9000) = %v, want ErrMemoryLimitExceeded", err)
+	}
+
+	// 14. Reclaimed spill-writer buffers are automatically restored when Phase-1
+	//     headroom returns on subsequent AppendChunk / AppendOwnedChunk calls.
+	if reclaimStore.parts[0].spillBuf != nil {
+		// Force reclaim again if AppendChunk restored it in test 10.
+		if err := reclaimStore.evictToTarget(0); err != nil {
+			t.Fatalf("evictToTarget(0): %v", err)
+		}
+	}
+	if reclaimStore.parts[0].spillBuf != nil {
+		t.Fatalf("expected spillBuf nil after evictToTarget(0)")
+	}
+	if err := reclaimStore.AppendChunk(0, make([]byte, 128), 1); err != nil {
+		t.Fatalf("AppendChunk after headroom returned: %v", err)
+	}
+	if reclaimStore.parts[0].spillBuf == nil {
+		t.Fatalf("expected AppendChunk to restore spillBuf when headroom returned")
+	}
+	if err := reclaimStore.evictToTarget(0); err != nil {
+		t.Fatalf("evictToTarget(0) #2: %v", err)
+	}
+	if reclaimStore.parts[0].spillBuf != nil {
+		t.Fatalf("expected spillBuf nil after second evictToTarget(0)")
+	}
+	ownedCh := make([]byte, 128)
+	if err := reclaimStore.AppendOwnedChunk(0, ownedCh, 1); err != nil {
+		t.Fatalf("AppendOwnedChunk after headroom returned: %v", err)
+	}
+	if reclaimStore.parts[0].spillBuf == nil {
+		t.Fatalf("expected AppendOwnedChunk to restore spillBuf when headroom returned")
+	}
 }

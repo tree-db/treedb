@@ -2815,9 +2815,19 @@ type radixPhase1Worker struct {
 	lastDictRefID    uint32
 	l1PairStage      []radixRec5U64
 	l1Rec4Stage      []radixRec4U64
+	ctx              context.Context
+	phase1Store      *radixSpillStore
 	oversizeMem      *atomic.Int64
 	oversizeCap      int64
 	oversizeByPart   []int64
+}
+
+func (w *radixPhase1Worker) selfOversizeBytes() int64 {
+	var total int64
+	for _, n := range w.oversizeByPart {
+		total += n
+	}
+	return total
 }
 
 func (w *radixPhase1Worker) hasOversizePart(partIdx int) bool {
@@ -2889,33 +2899,72 @@ func (w *radixPhase1Worker) reserveOversizeBuf(partIdx, need int, store *radixSp
 		w.oversizeByPart[partIdx] += delta
 	}
 	if store != nil && store.phase1Cap > 0 {
+		w.phase1Store = store
 		if store.tryReserveExtraMem(delta) {
 			recordCharge()
 			return nil
 		}
 		// Flush any completed oversized records staged for other partitions on
-		// this worker first so they release their staging charges before failing.
+		// this worker first so we never wait while holding a reservation a peer
+		// worker needs.
 		if err := w.flushOtherOversizeParts(partIdx, store); err != nil {
 			return err
 		}
-		if store.tryReserveExtraMem(delta) {
-			recordCharge()
-			return nil
+		selfHeld := w.selfOversizeBytes()
+		if selfHeld+delta > store.phase1Cap {
+			return ErrMemoryLimitExceeded
 		}
-		if store.liveMemBytes.Load() > 0 {
-			target := store.phase1Cap - w.oversizeMem.Load() - delta
-			if target < 0 {
-				target = 0
+		var stopCancel func() bool
+		defer func() {
+			if stopCancel != nil {
+				stopCancel()
 			}
-			if err := store.evictToTarget(target); err != nil {
-				return err
-			}
+		}()
+		for {
 			if store.tryReserveExtraMem(delta) {
 				recordCharge()
 				return nil
 			}
+			if store.liveMemBytes.Load() > 0 {
+				target := store.phase1Cap - w.oversizeMem.Load() - delta
+				if target < 0 {
+					target = 0
+				}
+				if err := store.evictToTarget(target); err != nil {
+					return err
+				}
+				if store.tryReserveExtraMem(delta) {
+					recordCharge()
+					return nil
+				}
+			}
+			store.phase1BudgetMu.Lock()
+			if w.ctx != nil && w.ctx.Err() != nil {
+				err := w.ctx.Err()
+				store.phase1BudgetMu.Unlock()
+				return err
+			}
+			curExtra := store.phase1ExtraMem.Load()
+			if store.liveMemBytes.Load()+curExtra+delta <= store.phase1Cap {
+				store.phase1ExtraMem.Add(delta)
+				store.phase1BudgetMu.Unlock()
+				recordCharge()
+				return nil
+			}
+			peerExtra := curExtra - selfHeld
+			if peerExtra <= 0 {
+				store.phase1BudgetMu.Unlock()
+				return ErrMemoryLimitExceeded
+			}
+			if store.phase1BudgetCond == nil {
+				store.phase1BudgetCond = sync.NewCond(&store.phase1BudgetMu)
+			}
+			if stopCancel == nil && w.ctx != nil {
+				stopCancel = context.AfterFunc(w.ctx, store.broadcastPhase1Budget)
+			}
+			store.phase1BudgetCond.Wait()
+			store.phase1BudgetMu.Unlock()
 		}
-		return ErrMemoryLimitExceeded
 	}
 	flushedOther := false
 	evicted := false
@@ -2976,8 +3025,12 @@ func (w *radixPhase1Worker) releaseOversizePart(partIdx int) {
 		return
 	}
 	if n := w.oversizeByPart[partIdx]; n > 0 {
-		w.oversizeMem.Add(-n)
 		w.oversizeByPart[partIdx] = 0
+		if w.phase1Store != nil && w.phase1Store.phase1ExtraMem == w.oversizeMem {
+			w.phase1Store.releaseExtraMem(n)
+		} else {
+			w.oversizeMem.Add(-n)
+		}
 	}
 }
 
@@ -4570,6 +4623,8 @@ func (w *radixPhase1Worker) release() {
 	w.oversizeByPart = nil
 	w.oversizeMem = nil
 	w.oversizeCap = 0
+	w.phase1Store = nil
+	w.ctx = nil
 	w.bufs = nil
 	w.counts = nil
 	w.flushes = nil
@@ -20040,6 +20095,7 @@ func (cp *CompiledPlan) execRadixGroupByPass(
 				st = acquireRadixPhase1Staging(activeParts, workerBufBytes)
 			}
 			ws = &radixPhase1Worker{
+				ctx:         ctx,
 				staging:     st,
 				bufs:        st.bufs,
 				counts:      st.counts,

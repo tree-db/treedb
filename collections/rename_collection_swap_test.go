@@ -3337,6 +3337,9 @@ func TestPrivateStagingAndFencedBackup_CrashReopenIsolationAndReclamation(t *tes
 			// then close without dropping either (simulating crash).
 			db1, closeDB1 := openDB()
 			m1 := NewCollectionManager(db1)
+			if err := m1.EnableChangeStreamHistory(256); err != nil {
+				t.Fatalf("EnableChangeStreamHistory: %v", err)
+			}
 			if _, err := m1.CreateCollection(&CollectionMeta{
 				Name:    "tenant_tbl",
 				Options: CollectionOptions{DocumentFormat: DocumentFormatJSON},
@@ -3447,6 +3450,26 @@ func TestPrivateStagingAndFencedBackup_CrashReopenIsolationAndReclamation(t *tes
 			}
 			if got, err := pubCol.Get([]byte("t2")); err != nil || string(got) != `{"tenant":"secret_a","v":2}` {
 				t.Fatalf("tenant_tbl Get(t2) after recovery = (%q, %v), want ({tenant:secret_a,v:2}, nil)", string(got), err)
+			}
+			// Durable change-stream history must NOT contain drop/invalidate events
+			// from startup reclamation of abandoned private staging or fenced backups.
+			histCtx, histCancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+			defer histCancel()
+			histWatch, hErr := m2.Watch(histCtx, WatchOptions{StartAfter: &ChangeResumeToken{}})
+			if hErr != nil {
+				t.Fatalf("Watch durable change-stream history after reclamation: %v", hErr)
+			}
+			defer func() { _ = histWatch.Close() }()
+			for {
+				ev, err := histWatch.Next(histCtx)
+				if err != nil {
+					break
+				}
+				for _, hidden := range []string{"__treedb_sql_alter_abandoned", "__treedb_sql_alter_bak"} {
+					if ev.Collection == hidden || ev.ToCollection == hidden {
+						t.Fatalf("reclaimed private collection %q leaked into durable change-stream history: %+v", hidden, ev)
+					}
+				}
 			}
 		})
 	}

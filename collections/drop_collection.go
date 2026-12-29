@@ -363,7 +363,7 @@ func (m *CollectionManager) dropCollectionInternal(name string, replay *backendd
 				return &systemTargetIterator{entries: entries}, nil
 			})
 		}
-		if replay == nil && (publishErr == nil || backenddb.CommitPublicationAccepted(publishErr) || errors.Is(publishErr, ErrCommitAmbiguous)) && csCaptured {
+		if replay == nil && !catalog.meta.PrivateStaging && (publishErr == nil || backenddb.CommitPublicationAccepted(publishErr) || errors.Is(publishErr, ErrCommitAmbiguous)) && csCaptured {
 			m.emitDropCollectionChangeEvent(name)
 		}
 	}()

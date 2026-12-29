@@ -394,6 +394,16 @@ func verifyExistingStreamOrFullRead(ctx context.Context, b Backend, fullKey stri
 			return "", streamErr
 		}
 	}
+	if expectedSize > 0 {
+		if vr, hasVR := isVerifiedRangeBackendForVerify(b); hasVR {
+			if rETag, rErr := verifyExistingObjectWithRangeSHA256(ctx, b, vr, fullKey, expectedSize, expectedSHA, ObjectMeta{}, requireETag); !errors.Is(rErr, errors.ErrUnsupported) {
+				return rETag, rErr
+			}
+		}
+		if rETag, handled, rErr := tryRoutedVerifiedRangeFallback(ctx, b, fullKey, expectedSize, expectedSHA, ObjectMeta{}, requireETag); handled {
+			return rETag, rErr
+		}
+	}
 	return verifyExistingFullRead(ctx, b, fullKey, expectedSize, expectedSHA, requireETag)
 }
 
@@ -866,16 +876,13 @@ func verifyExistingObjectSHA256Mode(ctx context.Context, b Backend, fullKey stri
 	}
 
 	vr, hasVR := isVerifiedRangeBackendForVerify(b)
-	if expectedSize == 0 || !hasVR {
-		etag, fullErr := verifyExistingFullRead(ctx, b, fullKey, expectedSize, expectedSHA, requireETag)
-		if errors.Is(fullErr, errors.ErrUnsupported) && expectedSize > 0 {
-			if rETag, handled, rErr := tryRoutedVerifiedRangeFallback(ctx, b, fullKey, expectedSize, expectedSHA, meta, requireETag); handled {
-				return rETag, rErr
-			}
-		}
-		return etag, fullErr
+	if expectedSize > 0 && hasVR {
+		return verifyExistingObjectWithRangeSHA256(ctx, b, vr, fullKey, expectedSize, expectedSHA, meta, requireETag)
 	}
-	return verifyExistingObjectWithRangeSHA256(ctx, b, vr, fullKey, expectedSize, expectedSHA, meta, requireETag)
+	if rETag, handled, rErr := tryRoutedVerifiedRangeFallback(ctx, b, fullKey, expectedSize, expectedSHA, meta, requireETag); handled {
+		return rETag, rErr
+	}
+	return verifyExistingFullRead(ctx, b, fullKey, expectedSize, expectedSHA, requireETag)
 }
 
 func isStrongETag(etag string) bool {
@@ -1971,6 +1978,20 @@ func StageIncrementalSnapshot(ctx context.Context, d *treedb.DB, localDir string
 						alreadyVerified = true
 					} else if errors.Is(vErr, ErrNotFound) {
 						needUpload = true
+					} else if !errors.Is(vErr, ErrPreconditionFailed) &&
+						!errors.Is(vErr, ErrRemoteSnapshotStale) &&
+						!errors.Is(vErr, context.Canceled) &&
+						!errors.Is(vErr, context.DeadlineExceeded) &&
+						workCtx.Err() == nil {
+						// Some endpoints return a non-404 error on GET (e.g. 403)
+						// while HEAD reports 404 and conditional PUT succeeds.
+						// Fall back to Stat strictly for existence probing; if Stat
+						// does not report ErrNotFound, preserve the original error.
+						if _, statErr := authBackend.Stat(workCtx, fullKey); errors.Is(statErr, ErrNotFound) {
+							needUpload = true
+						} else {
+							return RemoteObjectRef{}, vErr
+						}
 					} else {
 						return RemoteObjectRef{}, vErr
 					}

@@ -3605,3 +3605,69 @@ func TestPublishManifestConditional_WildcardLeaseETagRecoversAndReleases(t *test
 		t.Fatalf("pointer=%+v, want SnapshotID=snap-wild-2 and empty GCLeaseID", got)
 	}
 }
+
+type routedRangePreferredBackend struct {
+	inner      *MemoryBackend
+	statErr    error
+	rangeCalls int
+	fullCalls  int
+}
+
+func (b *routedRangePreferredBackend) Put(ctx context.Context, key string, data []byte, ct string) error {
+	return b.inner.Put(ctx, key, data, ct)
+}
+func (b *routedRangePreferredBackend) Get(ctx context.Context, key string) ([]byte, error) {
+	b.fullCalls++
+	return b.inner.Get(ctx, key)
+}
+func (b *routedRangePreferredBackend) GetRange(ctx context.Context, key string, off, n int64) ([]byte, error) {
+	return b.inner.GetRange(ctx, key, off, n)
+}
+func (b *routedRangePreferredBackend) Stat(ctx context.Context, key string) (ObjectMeta, error) {
+	if b.statErr != nil {
+		return ObjectMeta{}, b.statErr
+	}
+	return b.inner.Stat(ctx, key)
+}
+func (b *routedRangePreferredBackend) GetWithETagRouted(ctx context.Context, key string) ([]byte, string, error) {
+	b.fullCalls++
+	return b.inner.GetWithETag(ctx, key)
+}
+func (b *routedRangePreferredBackend) GetRangeVerifiedRouted(ctx context.Context, key string, off, n, expectedSize int64, expectedETag string) (RangeResponse, error) {
+	b.rangeCalls++
+	return b.inner.GetRangeVerified(ctx, key, off, n, expectedSize, expectedETag)
+}
+
+func TestVerifyExisting_RoutedRangePreferredOverFullRead(t *testing.T) {
+	// PRRT_kwDOWSOVKs7KAs8T: a wrapper implementing GetRangeVerifiedRouted
+	// (without self-verifying/built-in qualification or streaming verifier)
+	// uses routed range reads before buffering a full GET in both the main
+	// branch and the Stat-error conflict path.
+	ctx := context.Background()
+	data := []byte("routed-range-preferred-over-full-read")
+	sha := sha256HexBytes(data)
+
+	for _, tc := range []struct {
+		name    string
+		statErr error
+	}{
+		{name: "main_branch"},
+		{name: "stat_error_conflict_path", statErr: ErrNotFound},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mem := NewMemoryBackend()
+			wantETag, err := mem.PutIfAbsent(ctx, "seg", data, "application/octet-stream")
+			if err != nil {
+				t.Fatalf("PutIfAbsent: %v", err)
+			}
+			b := &routedRangePreferredBackend{inner: mem, statErr: tc.statErr}
+			got, err := verifyExistingObjectSHA256Mode(ctx, b, "seg", int64(len(data)), sha, ObjectMeta{}, false, true)
+			if err != nil || got != wantETag {
+				t.Fatalf("got=(%q, %v), want (%q, nil)", got, err, wantETag)
+			}
+			if b.rangeCalls != 1 || b.fullCalls != 0 {
+				t.Fatalf("rangeCalls=%d fullCalls=%d, want (1, 0)", b.rangeCalls, b.fullCalls)
+			}
+		})
+	}
+}

@@ -4059,3 +4059,80 @@ func TestMeter_ConditionalPutMissingETagCountsUploadedBytes(t *testing.T) {
 		t.Fatalf("OpPutReaderIfAbsent=%+v, want Calls=2 Errors=2 BytesIn=%d", got, len(p3))
 	}
 }
+
+func TestStageIncrementalSnapshot_MeteredHTTPGet403Head404UploadsConditionally(t *testing.T) {
+	// PRRT_kwDOWSOVKs7KAs8D: when metered HTTP GET returns 403 (non-404 request
+	// error, not mismatch or cancellation), StageIncrementalSnapshot falls back
+	// to HEAD; if HEAD returns 404, conditional PUT proceeds and succeeds.
+	ctx := context.Background()
+	segData := []byte("metered-http-get403-head404")
+	segSum := sha256.Sum256(segData)
+	segSHA := hex.EncodeToString(segSum[:])
+	idxData := []byte("idx-metered-http-get403-head404")
+	idxSum := sha256.Sum256(idxData)
+	idxSHA := hex.EncodeToString(idxSum[:])
+	localDir := t.TempDir()
+	vlogDir := filepath.Join(localDir, "value_vlog")
+	if err := os.MkdirAll(vlogDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(localDir, "index.db"), idxData, 0o644); err != nil {
+		t.Fatalf("WriteFile index.db: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(vlogDir, "value-l255-000001.log"), segData, 0o644); err != nil {
+		t.Fatalf("WriteFile seg: %v", err)
+	}
+	segKey := "pfx/objects/" + segSHA[:2] + "/" + segSHA + "/value-l255-000001.log"
+	var headCalls, putCalls atomic.Int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodGet:
+			if strings.HasSuffix(r.URL.Path, segKey) {
+				w.WriteHeader(http.StatusForbidden)
+				return
+			}
+			w.WriteHeader(http.StatusNotFound)
+		case http.MethodHead:
+			if strings.HasSuffix(r.URL.Path, segKey) {
+				headCalls.Add(1)
+			}
+			w.WriteHeader(http.StatusNotFound)
+		case http.MethodPut:
+			_, _ = io.Copy(io.Discard, r.Body)
+			if strings.HasSuffix(r.URL.Path, segKey) {
+				putCalls.Add(1)
+				w.Header().Set("ETag", `"created-after-head404"`)
+			} else {
+				w.Header().Set("ETag", `"meta-created"`)
+			}
+			w.WriteHeader(http.StatusCreated)
+		default:
+			w.WriteHeader(http.StatusMethodNotAllowed)
+		}
+	}))
+	defer srv.Close()
+
+	hb := objstore.NewHTTPBackend(srv.URL, srv.Client(), nil)
+	wrapped, _ := WrapBackend(hb, Meta{Provider: "custom"})
+	inv := &objstore.SnapshotInventory{
+		SchemaVersion: objstore.SnapshotManifestSchemaVersion,
+		Files: []objstore.SnapshotFile{
+			{Path: "index.db", Bytes: int64(len(idxData)), SHA256: idxSHA},
+			{Path: "value_vlog/value-l255-000001.log", Bytes: int64(len(segData)), SHA256: segSHA},
+		},
+	}
+	m, err := objstore.StageIncrementalSnapshot(ctx, nil, localDir, wrapped, "pfx", nil, objstore.PublishOptions{
+		SnapshotID:  "snap-get403-head404",
+		Inventory:   inv,
+		Concurrency: 1,
+	})
+	if err != nil {
+		t.Fatalf("StageIncrementalSnapshot: %v", err)
+	}
+	if headCalls.Load() != 1 || putCalls.Load() != 1 {
+		t.Fatalf("headCalls=%d putCalls=%d, want (1, 1)", headCalls.Load(), putCalls.Load())
+	}
+	if len(m.RemoteSegments) != 1 || m.RemoteSegments[0].ETag != `"created-after-head404"` {
+		t.Fatalf("RemoteSegments=%+v, want ETag \"created-after-head404\"", m.RemoteSegments)
+	}
+}

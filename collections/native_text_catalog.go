@@ -39,6 +39,7 @@ type nativeTextCatalog struct {
 	// per-family high-water-mark delta admission. Cleared on exact fallback.
 	servingStreaming       bool
 	servingTerms           uint64
+	servingMaxNormBlocks   uint64
 	servingTopK            uint64
 	servingSourceHighWater [8]uint64
 	servingRecordHighWater [8]uint64

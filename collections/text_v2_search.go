@@ -308,15 +308,16 @@ func evictTextV2SmallestBlockKey[V any](m map[uint64]V) {
 }
 
 type textV2SearchFlatNormBlock struct {
-	blockStart uint64
-	blockSize  uint32
-	fieldCount uint32
-	present    [2]uint64
-	flags      [128]byte
-	gen        [128]uint64
-	len16      []uint16
-	len32      []uint32
-	lenScratch [4]uint32
+	blockStart      uint64
+	blockSize       uint32
+	fieldCount      uint32
+	present         [2]uint64
+	flags           [128]byte
+	gen             [128]uint64
+	len16           []uint16
+	len32           []uint32
+	lenScratch      [4]uint32
+	lenScratchSlice []uint32
 }
 
 func (f *textV2SearchFlatNormBlock) generationAt(slot uint64) uint64 {
@@ -333,7 +334,10 @@ func (f *textV2SearchFlatNormBlock) lengthsAt(slot uint64) []uint32 {
 	if fc <= len(f.lenScratch) {
 		out = f.lenScratch[:fc]
 	} else {
-		out = make([]uint32, fc)
+		if cap(f.lenScratchSlice) < fc {
+			f.lenScratchSlice = make([]uint32, fc)
+		}
+		out = f.lenScratchSlice[:fc]
 	}
 	for j := 0; j < fc; j++ {
 		out[j] = uint32(f.len16[base+j])
@@ -807,26 +811,40 @@ func (t *textV2SearchTopK) finalizeSorted(
 	if t == nil || len(t.candidates) == 0 {
 		return nil
 	}
-	var unresolved []int
-	for i := range t.candidates {
-		if !t.candidates[i].hasID() {
-			unresolved = append(unresolved, i)
+	if ctx != nil {
+		if err := ctx.reqErr(); err != nil {
+			return err
 		}
 	}
-	if len(unresolved) > 0 {
-		// Sort by ordinal so docmap block fetches proceed monotonically and
-		// each 128-doc block is loaded at most once even for large Top-K.
-		slices.SortFunc(unresolved, func(a, b int) int {
-			if t.candidates[a].ordinal < t.candidates[b].ordinal {
+	hasUnresolved := false
+	for i := range t.candidates {
+		if !t.candidates[i].hasID() {
+			hasUnresolved = true
+			break
+		}
+	}
+	if hasUnresolved {
+		// Sort in place by ordinal (zero scratch allocation) so docmap block
+		// fetches proceed monotonically and each 128-doc block is loaded at most once.
+		slices.SortFunc(t.candidates, func(a, b textV2SearchTopCandidate) int {
+			if a.ordinal < b.ordinal {
 				return -1
 			}
-			if t.candidates[a].ordinal > t.candidates[b].ordinal {
+			if a.ordinal > b.ordinal {
 				return 1
 			}
 			return 0
 		})
-		for _, idx := range unresolved {
-			c := &t.candidates[idx]
+		for i := range t.candidates {
+			c := &t.candidates[i]
+			if c.hasID() {
+				continue
+			}
+			if ctx != nil {
+				if err := ctx.reqErr(); err != nil {
+					return err
+				}
+			}
 			loaded, ok, err := cache.identityEntry(snap, catalog, ctx, c.ordinal)
 			if err != nil {
 				return err

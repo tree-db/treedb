@@ -222,6 +222,9 @@ func (n *nativeTextCatalog) servingHighWaterSlots(family textV2RootFamily) uint6
 		}
 		return 1
 	case textV2RootFamilyNormBlocks:
+		if n.servingMaxNormBlocks > 0 {
+			return n.servingMaxNormBlocks
+		}
 		return textV2SearchMaxNormBlocks // direct-indexed 128-slot flat norm blocks capped at maxNormBlocks (32)
 	case textV2RootFamilyDocMap:
 		return textV2SearchDefaultDocMapMaxBlocks // evict-before-decode caps live docmap blocks to maxBlocks (4)
@@ -396,6 +399,8 @@ func nativeTextStreamingNormRecordCharge(fields uint64) (uint64, error) {
 	s.array(uint64(textV2DefaultNormBlockSize)*fields, uint64(unsafe.Sizeof(uint32(0))))
 	// Account for the transient len16 arena held alongside len32 during promotion.
 	s.array(uint64(textV2DefaultNormBlockSize)*fields, uint64(unsafe.Sizeof(uint16(0))))
+	// Account for the per-slot retained field-minimum summary array.
+	s.array(fields, uint64(unsafe.Sizeof(uint32(0))))
 	s.mapEntries(1, uint64(unsafe.Sizeof(uint64(0)))+uint64(unsafe.Sizeof(textV2SearchNormBlock{})))
 	if s.bad {
 		return 0, memtable.ErrCOWCapacity

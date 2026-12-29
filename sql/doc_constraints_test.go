@@ -2633,6 +2633,35 @@ func TestDocConstraintsReviewRound2(t *testing.T) {
 					t.Fatalf("json_sel_dst(%d).payload = (%q, ok=%v), want %s", check.id, got, ok, check.want)
 				}
 			}
+
+			// #51 (Codex P2 PRRT_kwDOWSOVKs7J3oNk): Mixed-JSON COALESCE over joined RHS JSONB column.
+			if _, err := db.ExecContext(ctx, `CREATE TABLE join_ids (id BIGINT PRIMARY KEY) ENGINE = row`); err != nil {
+				t.Fatalf("CREATE join_ids: %v", err)
+			}
+			if _, err := db.ExecContext(ctx, `CREATE TABLE join_rhs_json (id BIGINT PRIMARY KEY, payload JSONB) ENGINE = row`); err != nil {
+				t.Fatalf("CREATE join_rhs_json: %v", err)
+			}
+			if _, err := db.ExecContext(ctx, `INSERT INTO join_ids (id) VALUES (1), (2), (3)`); err != nil {
+				t.Fatalf("seed join_ids: %v", err)
+			}
+			if _, err := db.ExecContext(ctx, `INSERT INTO join_rhs_json (id, payload) VALUES (1, '"hello"'), (2, '"123"'), (3, NULL)`); err != nil {
+				t.Fatalf("seed join_rhs_json: %v", err)
+			}
+			if _, err := db.ExecContext(ctx, `INSERT INTO json_sel_dst (id, payload) SELECT l.id + 150, COALESCE(r.payload, CAST('{}' AS JSONB)) FROM join_ids AS l JOIN join_rhs_json AS r ON l.id = r.id`); err != nil {
+				t.Fatalf("INSERT ... SELECT JOIN mixed COALESCE: %v", err)
+			}
+			for _, check := range []struct {
+				id   int64
+				want string
+			}{
+				{151, `"hello"`},
+				{152, `"123"`},
+				{153, `{}`},
+			} {
+				if got, ok := readDstPayload(check.id); !ok || got != check.want {
+					t.Fatalf("json_sel_dst(%d).payload from JOIN = (%q, ok=%v), want %s", check.id, got, ok, check.want)
+				}
+			}
 		})
 	}
 }

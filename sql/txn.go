@@ -3086,7 +3086,13 @@ func (c *sqlConn) materializeSelectForInsertInTxWithJSONCols(
 			} else {
 				return 0, nil, nil, metaErr
 			}
-		} else if selectHasMixedJSON(sel, meta) {
+		} else if selectHasMixedJSONWithLookup(sel, meta, func(name string) (collections.CollectionMeta, bool) {
+			jm, jErr := c.activeTx.MetaView(name)
+			if jErr != nil {
+				return collections.CollectionMeta{}, false
+			}
+			return jm, true
+		}) {
 			rows, qErr = c.execExtendedSelectInTx(ctx, sel, params)
 		} else {
 			col := openCollectionSharedOptionalInTx(c.connector.mgr, c.activeTx, sel.From.Name)

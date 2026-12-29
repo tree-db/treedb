@@ -612,37 +612,102 @@ func (t *memTable) isDecodedJSONIdent(id *IdentExpr) bool {
 }
 
 func selectHasMixedJSON(sel *SelectStmt, meta collections.CollectionMeta) bool {
+	return selectHasMixedJSONWithLookup(sel, meta, nil)
+}
+
+func selectHasMixedJSONWithLookup(
+	sel *SelectStmt,
+	meta collections.CollectionMeta,
+	lookupMeta func(name string) (collections.CollectionMeta, bool),
+) bool {
 	if sel == nil || len(sel.Select) == 0 {
 		return false
 	}
-	schema := meta.Options.RowSchema
-	dc := meta.Options.DocumentConstraints
-	if schema == nil && dc == nil {
+	type jsonSrc struct {
+		name     string
+		bareName string
+		alias    string
+		meta     collections.CollectionMeta
+		resolved bool
+	}
+	matchJSON := func(m collections.CollectionMeta, id *IdentExpr, colIdx int) (bool, bool) {
+		if schema := m.Options.RowSchema; schema != nil {
+			if col, ok := rowSchemaColumnByName(schema, id.Parts[colIdx]); ok {
+				return col.Type == collections.RowColJSON && col.ArrayElementType == "", true
+			}
+		}
+		if dc := m.Options.DocumentConstraints; dc != nil {
+			quoted := len(id.quotedParts) > colIdx && id.quotedParts[colIdx]
+			field := resolveDocAssignmentColumn(dc, id.Parts[colIdx], quoted)
+			if col, _, ok := docConstraintsColumnByName(dc, field); ok {
+				return col.Type == collections.RowColJSON && col.ToRowColumnDef().ArrayElementType == "", true
+			}
+		}
+		return false, false
+	}
+	var srcBuf [4]jsonSrc
+	srcs := srcBuf[:0]
+	addSrc := func(name, alias string, m collections.CollectionMeta, resolved bool) {
+		srcs = append(srcs, jsonSrc{
+			name:     name,
+			bareName: bareTableQualifier(name),
+			alias:    alias,
+			meta:     m,
+			resolved: resolved,
+		})
+	}
+	addSrc(sel.From.Name, sel.From.Alias, meta, true)
+	addJoin := func(j *JoinClause) {
+		if j == nil {
+			return
+		}
+		if j.Table != "" && lookupMeta != nil {
+			if jm, ok := lookupMeta(j.Table); ok {
+				addSrc(j.Table, j.Alias, jm, true)
+				return
+			}
+		}
+		addSrc(j.Table, j.Alias, collections.CollectionMeta{}, false)
+	}
+	addJoin(sel.Join)
+	for _, j := range sel.ExtraJoins {
+		addJoin(j)
+	}
+	anyRelevant := false
+	for _, s := range srcs {
+		if !s.resolved || s.meta.Options.RowSchema != nil || s.meta.Options.DocumentConstraints != nil {
+			anyRelevant = true
+			break
+		}
+	}
+	if !anyRelevant {
 		return false
 	}
-	fromName := sel.From.Name
-	fromAlias := sel.From.Alias
-	bareFrom := bareTableQualifier(fromName)
 	identIsJSON := func(id *IdentExpr) bool {
 		if id == nil || len(id.Parts) == 0 {
 			return false
 		}
-		colIdx := 0
-		if len(id.Parts) >= 2 && (strings.EqualFold(id.Parts[0], fromName) ||
-			strings.EqualFold(id.Parts[0], bareFrom) ||
-			(fromAlias != "" && strings.EqualFold(id.Parts[0], fromAlias))) {
-			colIdx = 1
-		}
-		if schema != nil {
-			if col, ok := rowSchemaColumnByName(schema, id.Parts[colIdx]); ok {
-				return col.Type == collections.RowColJSON && col.ArrayElementType == ""
+		if len(id.Parts) >= 2 {
+			qual := id.Parts[0]
+			for _, s := range srcs {
+				if (s.name != "" && strings.EqualFold(qual, s.name)) ||
+					(s.bareName != "" && strings.EqualFold(qual, s.bareName)) ||
+					(s.alias != "" && strings.EqualFold(qual, s.alias)) {
+					if !s.resolved {
+						return true
+					}
+					if isJSON, found := matchJSON(s.meta, id, 1); found {
+						return isJSON
+					}
+				}
 			}
 		}
-		if dc != nil {
-			quoted := len(id.quotedParts) > colIdx && id.quotedParts[colIdx]
-			field := resolveDocAssignmentColumn(dc, id.Parts[colIdx], quoted)
-			if col, _, ok := docConstraintsColumnByName(dc, field); ok {
-				return col.Type == collections.RowColJSON && col.ToRowColumnDef().ArrayElementType == ""
+		for _, s := range srcs {
+			if !s.resolved {
+				return true
+			}
+			if isJSON, found := matchJSON(s.meta, id, 0); found {
+				return isJSON
 			}
 		}
 		return false
@@ -1492,7 +1557,14 @@ func (ec *extendedExecCtx) evalSelectWithMode(stmt *SelectStmt, outer *outerScop
 				if err == nil {
 					meta := col.Meta()
 					fromHasRowSchema := len(collectionDeclaredColumnNames(meta)) > 0
-					if (!hasStar || (!fromHasRowSchema && !joinHasRowSchema)) && !selectHasMixedJSON(stmt, meta) {
+					lookupMeta := func(name string) (collections.CollectionMeta, bool) {
+						jc, jErr := ec.mgr.OpenCollection(name)
+						if jErr != nil {
+							return collections.CollectionMeta{}, false
+						}
+						return jc.Meta(), true
+					}
+					if (!hasStar || (!fromHasRowSchema && !joinHasRowSchema)) && !selectHasMixedJSONWithLookup(stmt, meta, lookupMeta) {
 						return ec.evalNativeSelect(col, stmt, meta.Options.RowSchema)
 					}
 				} else if !errors.Is(err, collections.ErrCollectionNotFound) {

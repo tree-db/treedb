@@ -5405,7 +5405,14 @@ func materializeSelectWithColsAndJSON(
 			return drainDriverRowsWithColsAndJSON(rows)
 		}
 	}
-	if selectHasMixedJSON(sel, col.Meta()) {
+	lookupMeta := func(name string) (collections.CollectionMeta, bool) {
+		jc, jErr := mgr.OpenCollection(name)
+		if jErr != nil {
+			return collections.CollectionMeta{}, false
+		}
+		return jc.Meta(), true
+	}
+	if selectHasMixedJSONWithLookup(sel, col.Meta(), lookupMeta) {
 		rows, err := execExtendedSelect(ctx, mgr, sel, params, qOpts)
 		if err != nil {
 			return nil, nil, nil, err

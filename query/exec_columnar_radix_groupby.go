@@ -7788,10 +7788,11 @@ func (t *radixPartTable) consumeChunkInt64(ctx context.Context, chunk []byte) er
 				t.count = count
 				t.entI64 = entI64
 				t.counts = counts
-				if err := t.prepareInsertSlow(h, 0, &slot, &wantMeta); err != nil {
-					syncOut()
-					return err
-				}
+				meta = nil
+				slots = nil
+				entI64 = nil
+				counts = nil
+				prepErr := t.prepareInsertSlow(h, 0, &slot, &wantMeta)
 				curGenHi = uint16(t.gen) << 8
 				meta = t.slotMeta
 				slots = t.slots
@@ -7799,6 +7800,10 @@ func (t *radixPartTable) consumeChunkInt64(ctx context.Context, chunk []byte) er
 				growAt = t.growAt
 				entI64 = t.entI64
 				counts = t.counts
+				if prepErr != nil {
+					syncOut()
+					return prepErr
+				}
 			}
 			idx := count
 			count++
@@ -8016,10 +8021,11 @@ func (t *radixPartTable) consumeChunkInt64(ctx context.Context, chunk []byte) er
 			t.count = count
 			t.entI64 = entI64
 			t.aggs = aggs
-			if err := t.prepareInsertSlow(h, 0, &slot, &wantMeta); err != nil {
-				syncOut()
-				return err
-			}
+			meta = nil
+			slots = nil
+			entI64 = nil
+			aggs = nil
+			prepErr := t.prepareInsertSlow(h, 0, &slot, &wantMeta)
 			curGenHi = uint16(t.gen) << 8
 			meta = t.slotMeta
 			slots = t.slots
@@ -8027,6 +8033,10 @@ func (t *radixPartTable) consumeChunkInt64(ctx context.Context, chunk []byte) er
 			growAt = t.growAt
 			entI64 = t.entI64
 			aggs = t.aggs
+			if prepErr != nil {
+				syncOut()
+				return prepErr
+			}
 		}
 		idx := count
 		count++
@@ -8211,10 +8221,11 @@ func (t *radixPartTable) consumeChunkInt64Pair(ctx context.Context, chunk []byte
 				t.count = count
 				t.entPair = entPair
 				t.counts = counts
-				if err := t.prepareInsertSlow(h, 0, &slot, &wantMeta); err != nil {
-					syncOut()
-					return err
-				}
+				meta = nil
+				slots = nil
+				entPair = nil
+				counts = nil
+				prepErr := t.prepareInsertSlow(h, 0, &slot, &wantMeta)
 				curGenHi = uint16(t.gen) << 8
 				meta = t.slotMeta
 				slots = t.slots
@@ -8222,6 +8233,10 @@ func (t *radixPartTable) consumeChunkInt64Pair(ctx context.Context, chunk []byte
 				growAt = t.growAt
 				entPair = t.entPair
 				counts = t.counts
+				if prepErr != nil {
+					syncOut()
+					return prepErr
+				}
 			}
 			idx := count
 			count++
@@ -8431,10 +8446,11 @@ func (t *radixPartTable) consumeChunkInt64Pair(ctx context.Context, chunk []byte
 				t.count = count
 				t.entPair = entPair
 				t.aggs = aggs
-				if err := t.prepareInsertSlow(hdr, 0, &slot, &wantMeta); err != nil {
-					syncOut()
-					return err
-				}
+				meta = nil
+				slots = nil
+				entPair = nil
+				aggs = nil
+				prepErr := t.prepareInsertSlow(hdr, 0, &slot, &wantMeta)
 				curGenHi = uint16(t.gen) << 8
 				meta = t.slotMeta
 				slots = t.slots
@@ -8442,6 +8458,10 @@ func (t *radixPartTable) consumeChunkInt64Pair(ctx context.Context, chunk []byte
 				growAt = t.growAt
 				entPair = t.entPair
 				aggs = t.aggs
+				if prepErr != nil {
+					syncOut()
+					return prepErr
+				}
 			}
 			idx := count
 			count++
@@ -8627,10 +8647,11 @@ func (t *radixPartTable) consumeChunkInt64Pair(ctx context.Context, chunk []byte
 			t.count = count
 			t.entPair = entPair
 			t.aggs = aggs
-			if err := t.prepareInsertSlow(h, 0, &slot, &wantMeta); err != nil {
-				syncOut()
-				return err
-			}
+			meta = nil
+			slots = nil
+			entPair = nil
+			aggs = nil
+			prepErr := t.prepareInsertSlow(h, 0, &slot, &wantMeta)
 			curGenHi = uint16(t.gen) << 8
 			meta = t.slotMeta
 			slots = t.slots
@@ -8638,6 +8659,10 @@ func (t *radixPartTable) consumeChunkInt64Pair(ctx context.Context, chunk []byte
 			growAt = t.growAt
 			entPair = t.entPair
 			aggs = t.aggs
+			if prepErr != nil {
+				syncOut()
+				return prepErr
+			}
 		}
 		idx := count
 		count++
@@ -8972,10 +8997,12 @@ func (t *radixPartTable) consumeChunkString(ctx context.Context, chunk []byte) e
 					t.entStr = entStr
 					t.counts = counts
 					t.strArena = strArena
-					if err := t.prepareInsertSlow(hdr, 0, &slot, &wantMeta); err != nil {
-						syncOut()
-						return err
-					}
+					meta = nil
+					slots = nil
+					entStr = nil
+					counts = nil
+					strArena = nil
+					prepErr := t.prepareInsertSlow(hdr, 0, &slot, &wantMeta)
 					curGenHi = uint16(t.gen) << 8
 					meta = t.slotMeta
 					slots = t.slots
@@ -8984,6 +9011,10 @@ func (t *radixPartTable) consumeChunkString(ctx context.Context, chunk []byte) e
 					entStr = t.entStr
 					counts = t.counts
 					strArena = t.strArena
+					if prepErr != nil {
+						syncOut()
+						return prepErr
+					}
 				}
 				idx := count
 				count++
@@ -9082,10 +9113,12 @@ func (t *radixPartTable) consumeChunkString(ctx context.Context, chunk []byte) e
 				t.entStr = entStr
 				t.counts = counts
 				t.strArena = strArena
-				if err := t.prepareInsertSlow(hdr, strAdd, &slot, &wantMeta); err != nil {
-					syncOut()
-					return err
-				}
+				meta = nil
+				slots = nil
+				entStr = nil
+				counts = nil
+				strArena = nil
+				prepErr := t.prepareInsertSlow(hdr, strAdd, &slot, &wantMeta)
 				curGenHi = uint16(t.gen) << 8
 				meta = t.slotMeta
 				slots = t.slots
@@ -9094,6 +9127,10 @@ func (t *radixPartTable) consumeChunkString(ctx context.Context, chunk []byte) e
 				entStr = t.entStr
 				counts = t.counts
 				strArena = t.strArena
+				if prepErr != nil {
+					syncOut()
+					return prepErr
+				}
 			}
 			idx := count
 			count++
@@ -9383,10 +9420,12 @@ func (t *radixPartTable) consumeChunkI64Str(ctx context.Context, chunk []byte) e
 					t.entI64Str = entI64Str
 					t.counts = counts
 					t.strArena = strArena
-					if err := t.prepareInsertSlow(h, 0, &slot, &wantMeta); err != nil {
-						syncOut()
-						return err
-					}
+					meta = nil
+					slots = nil
+					entI64Str = nil
+					counts = nil
+					strArena = nil
+					prepErr := t.prepareInsertSlow(h, 0, &slot, &wantMeta)
 					curGenHi = uint16(t.gen) << 8
 					meta = t.slotMeta
 					slots = t.slots
@@ -9395,6 +9434,10 @@ func (t *radixPartTable) consumeChunkI64Str(ctx context.Context, chunk []byte) e
 					entI64Str = t.entI64Str
 					counts = t.counts
 					strArena = t.strArena
+					if prepErr != nil {
+						syncOut()
+						return prepErr
+					}
 				}
 				idx := count
 				count++
@@ -9505,10 +9548,12 @@ func (t *radixPartTable) consumeChunkI64Str(ctx context.Context, chunk []byte) e
 				t.entI64Str = entI64Str
 				t.counts = counts
 				t.strArena = strArena
-				if err := t.prepareInsertSlow(h, strAdd, &slot, &wantMeta); err != nil {
-					syncOut()
-					return err
-				}
+				meta = nil
+				slots = nil
+				entI64Str = nil
+				counts = nil
+				strArena = nil
+				prepErr := t.prepareInsertSlow(h, strAdd, &slot, &wantMeta)
 				curGenHi = uint16(t.gen) << 8
 				meta = t.slotMeta
 				slots = t.slots
@@ -9517,6 +9562,10 @@ func (t *radixPartTable) consumeChunkI64Str(ctx context.Context, chunk []byte) e
 				entI64Str = t.entI64Str
 				counts = t.counts
 				strArena = t.strArena
+				if prepErr != nil {
+					syncOut()
+					return prepErr
+				}
 			}
 			idx := count
 			count++
@@ -9801,10 +9850,12 @@ func (t *radixPartTable) consumeChunkI64I64Str(ctx context.Context, chunk []byte
 						t.entI64I64Str = entI64I64Str
 						t.counts = counts
 						t.strArena = strArena
-						if err := t.prepareInsertSlow(hdr, 0, &slot, &wantMeta); err != nil {
-							syncOut()
-							return err
-						}
+						meta = nil
+						slots = nil
+						entI64I64Str = nil
+						counts = nil
+						strArena = nil
+						prepErr := t.prepareInsertSlow(hdr, 0, &slot, &wantMeta)
 						curGenHi = uint16(t.gen) << 8
 						meta = t.slotMeta
 						slots = t.slots
@@ -9813,6 +9864,10 @@ func (t *radixPartTable) consumeChunkI64I64Str(ctx context.Context, chunk []byte
 						entI64I64Str = t.entI64I64Str
 						counts = t.counts
 						strArena = t.strArena
+						if prepErr != nil {
+							syncOut()
+							return prepErr
+						}
 					}
 					idx := count
 					count++
@@ -9921,10 +9976,12 @@ func (t *radixPartTable) consumeChunkI64I64Str(ctx context.Context, chunk []byte
 					t.entI64I64Str = entI64I64Str
 					t.counts = counts
 					t.strArena = strArena
-					if err := t.prepareInsertSlow(h, 0, &slot, &wantMeta); err != nil {
-						syncOut()
-						return err
-					}
+					meta = nil
+					slots = nil
+					entI64I64Str = nil
+					counts = nil
+					strArena = nil
+					prepErr := t.prepareInsertSlow(h, 0, &slot, &wantMeta)
 					curGenHi = uint16(t.gen) << 8
 					meta = t.slotMeta
 					slots = t.slots
@@ -9933,6 +9990,10 @@ func (t *radixPartTable) consumeChunkI64I64Str(ctx context.Context, chunk []byte
 					entI64I64Str = t.entI64I64Str
 					counts = t.counts
 					strArena = t.strArena
+					if prepErr != nil {
+						syncOut()
+						return prepErr
+					}
 				}
 				idx := count
 				count++
@@ -10045,10 +10106,12 @@ func (t *radixPartTable) consumeChunkI64I64Str(ctx context.Context, chunk []byte
 				t.entI64I64Str = entI64I64Str
 				t.counts = counts
 				t.strArena = strArena
-				if err := t.prepareInsertSlow(h, strAdd, &slot, &wantMeta); err != nil {
-					syncOut()
-					return err
-				}
+				meta = nil
+				slots = nil
+				entI64I64Str = nil
+				counts = nil
+				strArena = nil
+				prepErr := t.prepareInsertSlow(h, strAdd, &slot, &wantMeta)
 				curGenHi = uint16(t.gen) << 8
 				meta = t.slotMeta
 				slots = t.slots
@@ -10057,6 +10120,10 @@ func (t *radixPartTable) consumeChunkI64I64Str(ctx context.Context, chunk []byte
 				entI64I64Str = t.entI64I64Str
 				counts = t.counts
 				strArena = t.strArena
+				if prepErr != nil {
+					syncOut()
+					return prepErr
+				}
 			}
 			idx := count
 			count++
@@ -22741,9 +22808,10 @@ func (cp *CompiledPlan) execRadixGroupByPass(
 						}
 						firstSub = false
 
-						// Re-reserve sub-table memory if a previous sub-partition's
-						// Top-K retry refunded it before replaying winners.
-						if collector.maxMem > 0 && !subTblHeld && maxSubTblNeed > 0 {
+						// Recompute and resize the L2 sub-table reservation on every
+						// non-empty sub-partition so a smaller post-replay reservation
+						// never starves a subsequent larger sub-partition.
+						if collector.maxMem > 0 && maxSubTblNeed > 0 {
 							need := plan.worstCasePhase2TableBytes(initCnt, initTB, canSubZC) + radixSubTableDecodeScratchBytes(plan, subBuf)
 							if need > maxSubTblNeed {
 								need = maxSubTblNeed
@@ -22755,16 +22823,29 @@ func (cp *CompiledPlan) execRadixGroupByPass(
 							if splitter.heldHolder {
 								splitterHolders = 1
 							}
-							if !collector.acquireActiveMemWait(wCtx, need, splitterHolders, splitter.chargedBytes+curHeldBytes()) {
-								if err := wCtx.Err(); err != nil {
-									firstErr = err
-								} else {
-									firstErr = ErrMemoryLimitExceeded
+							if !subTblHeld {
+								if !collector.acquireActiveMemWait(wCtx, need, splitterHolders, splitter.chargedBytes+curHeldBytes()) {
+									if err := wCtx.Err(); err != nil {
+										firstErr = err
+									} else {
+										firstErr = ErrMemoryLimitExceeded
+									}
+									break
 								}
-								break
+								subTblReserved = need
+								subTblHeld = true
+							} else if need > subTblReserved {
+								delta := need - subTblReserved
+								if !collector.acquireActiveMemDeltaWait(wCtx, delta, splitterHolders+1, splitter.chargedBytes+subTblReserved+curHeldBytes()) {
+									if err := wCtx.Err(); err != nil {
+										firstErr = err
+									} else {
+										firstErr = ErrMemoryLimitExceeded
+									}
+									break
+								}
+								subTblReserved = need
 							}
-							subTblReserved = need
-							subTblHeld = true
 						}
 						curSubBudget := subBudget
 						if collector.maxMem > 0 && subTblReserved > 0 && (curSubBudget <= 0 || subTblReserved < curSubBudget) {
@@ -22883,13 +22964,15 @@ func (cp *CompiledPlan) execRadixGroupByPass(
 		}
 
 		spillReadNeed := int64(0)
+		forceDirectRead := false
 		if st.parts[partIdx].spilled && st.readBudget != nil && st.readBudget.maxMem > 0 {
 			spillReadNeed = st.PartitionSpillReadMemBytes(partIdx)
 			minReadNeed := st.PartitionSpillMinReadMemBytes(partIdx)
 			if collector.maxMem > 0 {
-				remAvail := collector.maxMem - collector.liveStoreBytes() - collector.activeHTMem.Load() - collector.topKMemAtomic.Load()
+				remAvail := collector.currentHeadroomBytes()
 				if spillReadNeed+4096 > remAvail {
 					spillReadNeed = minReadNeed
+					forceDirectRead = true
 				}
 			}
 		}
@@ -22902,7 +22985,7 @@ func (cp *CompiledPlan) execRadixGroupByPass(
 				}
 			}
 			if collector.maxMem > 0 {
-				remAfterRead := collector.maxMem - collector.liveStoreBytes() - collector.activeHTMem.Load() - collector.topKMemAtomic.Load() - spillReadNeed
+				remAfterRead := collector.currentHeadroomBytes() - spillReadNeed
 				if remAfterRead < 4096 {
 					remAfterRead = 4096
 				}
@@ -22914,7 +22997,6 @@ func (cp *CompiledPlan) execRadixGroupByPass(
 
 		var tbl *radixPartTable
 		var err error
-		forceDirectRead := false
 		for tryShared := 0; tryShared < 2; tryShared++ {
 			if tryShared == 0 && collector.maxMem <= 0 && reusableTbl != nil && *reusableTbl != nil && (tblBudget <= 0 || (*reusableTbl).memBytes() <= tblBudget) {
 				tbl = *reusableTbl

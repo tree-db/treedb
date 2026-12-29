@@ -1606,3 +1606,137 @@ func TestDropCollectionIfIncarnation_RefusesReboundCollection(t *testing.T) {
 		})
 	}
 }
+
+func TestSwapCollectionsIfTxFresh_TemplateV1PreserveDMLChangeEvents(t *testing.T) {
+	mgr, _, cleanup := openSwapTestManager(t, false)
+	defer cleanup()
+
+	for _, name := range []string{"tv1_dml", "tv1_dml_repl"} {
+		if _, err := mgr.CreateCollection(&CollectionMeta{
+			Name:    name,
+			Options: CollectionOptions{DocumentFormat: DocumentFormatTemplateV1},
+		}); err != nil {
+			t.Fatalf("CreateCollection %s: %v", name, err)
+		}
+	}
+
+	origCol, err := mgr.OpenCollection("tv1_dml")
+	if err != nil {
+		t.Fatalf("OpenCollection tv1_dml: %v", err)
+	}
+	// Seed original collection with a pre-update document whose template
+	// schema will NOT exist in the rebuilt replacement collection (and
+	// whose template ID will be reused for a different schema there).
+	var origEnc TemplateV1Encoder
+	oldDoc, err := origEnc.EncodeDocument([]string{"old_only_a", "old_only_b"}, []any{int64(1), "before"})
+	if err != nil {
+		t.Fatalf("EncodeDocument oldDoc: %v", err)
+	}
+	if _, err := origCol.InsertBatchWithTemplateV1Encoder([][]byte{[]byte("k1")}, [][]byte{oldDoc}, &origEnc); err != nil {
+		t.Fatalf("InsertBatchWithTemplateV1Encoder orig: %v", err)
+	}
+
+	watchCtx, cancelWatch := context.WithCancel(context.Background())
+	defer cancelWatch()
+	csDefault, err := mgr.Watch(watchCtx, WatchOptions{
+		Collection: "tv1_dml",
+		BufferSize: 16,
+	})
+	if err != nil {
+		t.Fatalf("Watch default: %v", err)
+	}
+	defer func() { _ = csDefault.Close() }()
+	csLookup, err := mgr.Watch(watchCtx, WatchOptions{
+		Collection:   "tv1_dml",
+		FullDocument: "updateLookup",
+		BufferSize:   16,
+	})
+	if err != nil {
+		t.Fatalf("Watch updateLookup: %v", err)
+	}
+	defer func() { _ = csLookup.Close() }()
+
+	tx, err := mgr.BeginTransaction()
+	if err != nil {
+		t.Fatalf("BeginTransaction: %v", err)
+	}
+	defer func() { _ = tx.Abort() }()
+
+	var newEnc TemplateV1Encoder
+	newDoc, err := newEnc.EncodeDocument([]string{"new_only_x", "new_only_y"}, []any{"after", int64(2)})
+	if err != nil {
+		t.Fatalf("EncodeDocument newDoc: %v", err)
+	}
+	if matched, modified, err := tx.Update("tv1_dml", []byte("k1"), func(current []byte) ([]byte, bool, error) {
+		return newDoc, true, nil
+	}); err != nil || !matched || !modified {
+		t.Fatalf("tx.Update: matched=%v modified=%v err=%v", matched, modified, err)
+	}
+
+	// Rebuild replacement with only the final post-update document, so
+	// the pre-update template ID disappears from tv1_dml's new catalog.
+	replCol, err := mgr.OpenCollection("tv1_dml_repl")
+	if err != nil {
+		t.Fatalf("OpenCollection tv1_dml_repl: %v", err)
+	}
+	var replEnc TemplateV1Encoder
+	replDoc, err := replEnc.EncodeDocument([]string{"new_only_x", "new_only_y"}, []any{"after", int64(2)})
+	if err != nil {
+		t.Fatalf("EncodeDocument replDoc: %v", err)
+	}
+	if _, err := replCol.InsertBatchWithTemplateV1Encoder([][]byte{[]byte("k1")}, [][]byte{replDoc}, &replEnc); err != nil {
+		t.Fatalf("InsertBatchWithTemplateV1Encoder repl: %v", err)
+	}
+
+	res, err := mgr.SwapCollectionsIfTxFresh(tx, []CollectionSwapSpec{{
+		Target:                  "tv1_dml",
+		Replacement:             "tv1_dml_repl",
+		Backup:                  "tv1_dml_bak",
+		RequireSnapshotFresh:    true,
+		PreserveDMLChangeEvents: true,
+	}})
+	if err != nil || !res.Published {
+		t.Fatalf("SwapCollectionsIfTxFresh: res=%+v err=%v", res, err)
+	}
+
+	// Default watcher receives pre-materialized JSON draft (PriorDocument
+	// resolved against the original catalog before the swap replaced it).
+	evDef, ok, err := csDefault.TryNext()
+	if err != nil || !ok {
+		t.Fatalf("expected default logical DML Watch event, got ok=%v err=%v", ok, err)
+	}
+	if evDef.OperationType != ChangeOpUpdate {
+		t.Fatalf("default op = %q, want %q", evDef.OperationType, ChangeOpUpdate)
+	}
+	if evDef.DocumentFormat != DocumentFormatJSON {
+		t.Fatalf("default DocumentFormat = %q, want %q", evDef.DocumentFormat, DocumentFormatJSON)
+	}
+	if !bytes.Contains(evDef.PriorDocument, []byte(`"old_only_b"`)) || !bytes.Contains(evDef.PriorDocument, []byte(`"before"`)) {
+		t.Fatalf("default PriorDocument not materialized from original template-v1 catalog: %q", evDef.PriorDocument)
+	}
+
+	// updateLookup watcher receives PriorDocument materialized from the
+	// original catalog and FullDocument looked up from the newly swapped live
+	// collection (decodable via liveCol.StoredDocumentJSON).
+	ev, ok, err := csLookup.TryNext()
+	if err != nil || !ok {
+		t.Fatalf("expected updateLookup logical DML Watch event, got ok=%v err=%v", ok, err)
+	}
+	if ev.OperationType != ChangeOpUpdate {
+		t.Fatalf("lookup op = %q, want %q", ev.OperationType, ChangeOpUpdate)
+	}
+	if !bytes.Contains(ev.PriorDocument, []byte(`"old_only_b"`)) || !bytes.Contains(ev.PriorDocument, []byte(`"before"`)) {
+		t.Fatalf("lookup PriorDocument not materialized from original template-v1 catalog: %q", ev.PriorDocument)
+	}
+	liveCol, err := mgr.OpenCollection("tv1_dml")
+	if err != nil {
+		t.Fatalf("OpenCollection swapped tv1_dml: %v", err)
+	}
+	fullJSON, err := liveCol.StoredDocumentJSON(ev.FullDocument)
+	if err != nil {
+		t.Fatalf("StoredDocumentJSON(ev.FullDocument): %v", err)
+	}
+	if !bytes.Contains(fullJSON, []byte(`"new_only_x"`)) || !bytes.Contains(fullJSON, []byte(`"after"`)) {
+		t.Fatalf("FullDocument JSON = %q, want new_only_x/after", fullJSON)
+	}
+}

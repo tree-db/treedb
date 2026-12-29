@@ -245,6 +245,11 @@ func (m *CollectionManager) SwapCollectionsIfTxFresh(tx *Transaction, swaps []Co
 		expectations[i] = exp
 		if spec.PreserveDMLChangeEvents {
 			if drafts := tx.captureChangeStreamDraftsForCollection(spec.Target); len(drafts) > 0 {
+				// Materialize template-v1 payloads against the original
+				// collection's template catalog before the swap replaces it
+				// with a rebuilt replacement whose template IDs can differ or
+				// omit templates used only by pre-update documents.
+				m.materializeTemplateV1ChangeEventDrafts(drafts)
 				if dmlEventsByTarget == nil {
 					dmlEventsByTarget = make(map[string][]changeEventDraft)
 				}

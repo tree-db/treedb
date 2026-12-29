@@ -6436,6 +6436,7 @@ func evalMultiDMLJoin(
 		dbTypes:           joinColumnMetadata(targetTbl.dbTypes, fromTbl.dbTypes, nTarget, nFrom),
 		decodedJSONCols:   joinColumnMetadata(targetTbl.decodedJSONCols, fromTbl.decodedJSONCols, nTarget, nFrom),
 		hidden:            outHidden,
+		syntheticDocCols:  joinColumnMetadata(targetTbl.syntheticDocCols, fromTbl.syntheticDocCols, nTarget, nFrom),
 		colIndex:          colIdx,
 		rootAliases:       outRoots,
 		hasDeclaredDocCol: targetTbl.hasDeclaredDocCol || fromTbl.hasDeclaredDocCol,

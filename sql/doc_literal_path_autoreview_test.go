@@ -1432,4 +1432,29 @@ func TestDocLiteralPath_ReturningDerivedRealDocColumnAndLiteralDocMember(t *test
 	if !txLitDoc.Valid || txLitDoc.String != "inner_val" || txLitID.Valid || rn != 1 {
 		t.Fatalf("tx window query got (_doc->>'_doc'=%v, _doc->>'_id'=%v, rn=%d), want (inner_val, NULL, 1)", txLitDoc, txLitID, rn)
 	}
+	if err := tx.Rollback(); err != nil {
+		t.Fatalf("Rollback: %v", err)
+	}
+
+	// 4. DELETE ... USING with schemaless USING source containing literal "_doc"
+	// member must preserve syntheticDocCols on the DML join schema so
+	// d->>'_doc' extracts "inner_val" rather than returning the whole document.
+	res, err := db.Exec(`DELETE FROM b1target USING sl_lit_doc_ret AS d WHERE d->>'_doc' = 'inner_val'`)
+	if err != nil {
+		t.Fatalf("DELETE USING schemaless source literal _doc: %v", err)
+	}
+	if n, err := res.RowsAffected(); err != nil || n != 1 {
+		t.Fatalf("DELETE USING source rows affected = (%d, %v), want (1, nil)", n, err)
+	}
+
+	// 5. DELETE ... USING with schemaless target containing literal "_doc"
+	// member must preserve target syntheticDocCols on the DML join schema so
+	// t->>'_doc' extracts "inner_val" rather than returning the whole document.
+	res, err = db.Exec(`DELETE FROM sl_lit_doc_ret AS t USING (SELECT 1 AS k) AS s WHERE t->>'_doc' = 'inner_val'`)
+	if err != nil {
+		t.Fatalf("DELETE USING schemaless target literal _doc: %v", err)
+	}
+	if n, err := res.RowsAffected(); err != nil || n != 1 {
+		t.Fatalf("DELETE USING target rows affected = (%d, %v), want (1, nil)", n, err)
+	}
 }

@@ -11490,6 +11490,7 @@ type DB struct {
 	flushApplyCoordinatorBlockingFallbacks                       atomic.Uint64
 	flushApplyCoordinatorHardOverloadFallbacks                   atomic.Uint64
 	lastForegroundWriteUnixNano                                  atomic.Int64
+	foregroundWriteNowFn                                         func() time.Time
 	_                                                            [56]byte
 	activeForegroundWrites                                       atomic.Int64
 	_                                                            [56]byte
@@ -14172,14 +14173,19 @@ func (db *DB) ReleaseQuiescentArenas() {
 	commitlog.TrimRawKVBatchCompressPools()
 }
 
+func (db *DB) shouldUseLazyAppendOnlyLatestIndex() bool {
+	return db != nil && db.externalCommandWAL && db.relaxedSync
+}
+
 func (db *DB) newMutableMemtableWithCapacityMode(capacity int, mode memtable.Mode) (memtable.Table, error) {
 	if db != nil && mode == memtable.ModeAppendOnly {
+		lazyLatest := db.shouldUseLazyAppendOnlyLatestIndex()
 		estimate := appendOnlyEstimatedBytesPerEntryDefault
 		capacity = db.appendOnlyMemtableCapacityHint(capacity, estimate)
 		if mt := db.popAppendOnlyMemLease(); mt != nil {
 			db.appendOnlyMemLeaseHitTotal.Add(1)
 			mt.ResetWithCapacityLimit(capacity, estimate)
-			mt.SetLazyLatestIndex(true)
+			mt.SetLazyLatestIndex(lazyLatest)
 			return mt, nil
 		}
 		if pool := db.appendOnlyMemtablePool(); pool != nil {
@@ -14187,7 +14193,7 @@ func (db *DB) newMutableMemtableWithCapacityMode(capacity int, mode memtable.Mod
 				if mt, ok := v.(*memtable.AppendOnly); ok && mt != nil {
 					db.appendOnlyMemPoolHitTotal.Add(1)
 					mt.ResetWithCapacityLimit(capacity, estimate)
-					mt.SetLazyLatestIndex(true)
+					mt.SetLazyLatestIndex(lazyLatest)
 					return mt, nil
 				}
 			}
@@ -14200,7 +14206,7 @@ func (db *DB) newMutableMemtableWithCapacityMode(capacity int, mode memtable.Mod
 		}
 		db.appendOnlyMemNewAllocTotal.Add(1)
 		mt := memtable.NewAppendOnlyWithCapacityHint(capacity, estimate)
-		mt.SetLazyLatestIndex(true)
+		mt.SetLazyLatestIndex(lazyLatest)
 		return mt, nil
 	}
 	if db != nil && mode == memtable.ModeHashSorted {
@@ -14229,7 +14235,7 @@ func (db *DB) newMutableMemtableWithCapacityMode(capacity int, mode memtable.Mod
 		return nil, err
 	}
 	if ao, ok := mt.(*memtable.AppendOnly); ok && ao != nil {
-		ao.SetLazyLatestIndex(true)
+		ao.SetLazyLatestIndex(db.shouldUseLazyAppendOnlyLatestIndex())
 	}
 	return mt, nil
 }
@@ -15369,7 +15375,7 @@ func Open(dir string, backend BackendDB, opts Options) (*DB, error) {
 		}
 		if mode == memtable.ModeAppendOnly {
 			mt := memtable.NewAppendOnlyWithCapacityHint(initialAppendOnlyCap, appendOnlyEstimate)
-			mt.SetLazyLatestIndex(true)
+			mt.SetLazyLatestIndex(opts.ExternalCommandWAL && opts.RelaxedSync)
 			mutableShards[i] = memShard{mem: mt}
 			continue
 		}
@@ -17098,6 +17104,13 @@ func (db *DB) endForegroundWrite() {
 	}
 }
 
+func (db *DB) foregroundWriteNowUnixNano() int64 {
+	if db != nil && db.foregroundWriteNowFn != nil {
+		return db.foregroundWriteNowFn().UnixNano()
+	}
+	return time.Now().UnixNano()
+}
+
 func (db *DB) noteWrite() {
 	if db == nil {
 		return
@@ -17107,7 +17120,7 @@ func (db *DB) noteWrite() {
 			(*fnPtr)()
 		}
 	}
-	now := time.Now().UnixNano()
+	now := db.foregroundWriteNowUnixNano()
 	if last := db.lastForegroundWriteUnixNano.Load(); last <= 0 || now-last >= int64(foregroundWriteStampMinAge) || now < last {
 		db.lastForegroundWriteUnixNano.Store(now)
 	}

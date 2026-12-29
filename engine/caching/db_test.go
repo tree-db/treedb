@@ -4097,68 +4097,121 @@ func TestLockUpdateKeyWithHashSingleShardAndMVCCAffinityParity(t *testing.T) {
 	}
 }
 
-func TestNoteWriteBurstFreshnessPreservesTrickleBoundsIdleAndStoreOverrides(t *testing.T) {
-	t.Run("synchronous_elapsed_coalescing_and_store_overrides", func(t *testing.T) {
-		cdb := &DB{closeCh: make(chan struct{})}
-
-		// 1. Trickle writes spaced >= 1ms always sample synchronously within [start, end].
-		for i := 0; i < 4; i++ {
-			if i > 0 {
-				time.Sleep(2 * foregroundWriteStampMinAge)
-			}
-			start := time.Now().UnixNano()
-			cdb.noteWrite()
-			end := time.Now().UnixNano()
-			stamp := cdb.lastForegroundWriteUnixNano.Load()
-			if stamp < start || stamp > end {
-				t.Fatalf("trickle write %d stamp=%d outside [%d, %d]", i, stamp, start, end)
-			}
+func TestNoteWriteCoalescesSubMillisecondStoresAndLazyMemtableProfileScope(t *testing.T) {
+	t.Run("synchronous_elapsed_coalescing_with_controllable_clock", func(t *testing.T) {
+		base := time.Date(2026, 12, 29, 0, 0, 0, 0, time.UTC)
+		current := base
+		cdb := &DB{
+			closeCh:              make(chan struct{}),
+			foregroundWriteNowFn: func() time.Time { return current },
 		}
 
-		// 2. Synchronous elapsed-time check guarantees stamp is never older than
-		// foregroundWriteStampMinAge relative to the write's completion time, even
-		// without any background timer callback running.
-		for j := 0; j < 64; j++ {
-			cdb.noteWrite()
-		}
-		afterBurst := time.Now().UnixNano()
-		if age := afterBurst - cdb.lastForegroundWriteUnixNano.Load(); age < 0 || age > int64(50*time.Millisecond) {
-			t.Fatalf("unexpected stamp age after synchronous burst: age=%dns", age)
-		}
-		time.Sleep(2 * foregroundWriteStampMinAge)
-		startRefresh := time.Now().UnixNano()
+		// 1. First write stores initial timestamp.
 		cdb.noteWrite()
-		endRefresh := time.Now().UnixNano()
-		if got := cdb.lastForegroundWriteUnixNano.Load(); got < startRefresh || got > endRefresh {
-			t.Fatalf("post-window write did not refresh synchronously: got=%d want in [%d, %d]", got, startRefresh, endRefresh)
+		firstStamp := base.UnixNano()
+		if got := cdb.lastForegroundWriteUnixNano.Load(); got != firstStamp {
+			t.Fatalf("initial stamp=%d want %d", got, firstStamp)
+		}
+		if gotDirty := cdb.autoCheckpointDirtySinceUnixNano.Load(); gotDirty != firstStamp {
+			t.Fatalf("initial autoCheckpointDirtySinceUnixNano=%d want %d", gotDirty, firstStamp)
 		}
 
-		// 3. External .Store(...) override is never masked.
-		oldOverride := time.Now().Add(-time.Second).UnixNano()
-		cdb.lastForegroundWriteUnixNano.Store(oldOverride)
-		start := time.Now().UnixNano()
+		// 2. Sub-millisecond writes (< foregroundWriteStampMinAge) coalesce and
+		// leave lastForegroundWriteUnixNano unchanged.
+		for _, delta := range []time.Duration{200 * time.Microsecond, 750 * time.Microsecond, foregroundWriteStampMinAge - time.Nanosecond} {
+			current = base.Add(delta)
+			cdb.noteWrite()
+			if got := cdb.lastForegroundWriteUnixNano.Load(); got != firstStamp {
+				t.Fatalf("sub-window write at +%s overwrote coalesced stamp: got=%d want=%d", delta, got, firstStamp)
+			}
+		}
+
+		// 3. Reaching >= foregroundWriteStampMinAge refreshes synchronously.
+		current = base.Add(foregroundWriteStampMinAge)
+		refreshedStamp := current.UnixNano()
 		cdb.noteWrite()
-		end := time.Now().UnixNano()
-		if got := cdb.lastForegroundWriteUnixNano.Load(); got < start || got > end {
-			t.Fatalf("Store override masked: got=%d want in [%d, %d]", got, start, end)
+		if got := cdb.lastForegroundWriteUnixNano.Load(); got != refreshedStamp {
+			t.Fatalf("boundary write at +%s did not refresh stamp: got=%d want=%d", foregroundWriteStampMinAge, got, refreshedStamp)
 		}
 
-		// 4. Dirty-since reset to 0 repopulates synchronously on noteWrite.
+		// 4. External .Store(...) override to an older timestamp refreshes immediately.
+		cdb.lastForegroundWriteUnixNano.Store(base.Add(-time.Second).UnixNano())
+		current = base.Add(1200 * time.Microsecond)
+		cdb.noteWrite()
+		if got := cdb.lastForegroundWriteUnixNano.Load(); got != current.UnixNano() {
+			t.Fatalf("Store override masked: got=%d want=%d", got, current.UnixNano())
+		}
+
+		// 5. Dirty-since reset to 0 repopulates synchronously even within a coalesced window.
 		cdb.autoCheckpointDirtySinceUnixNano.Store(0)
+		current = base.Add(1300 * time.Microsecond)
 		cdb.noteWrite()
-		if cdb.autoCheckpointDirtySinceUnixNano.Load() == 0 {
-			t.Fatal("noteWrite failed to repopulate autoCheckpointDirtySinceUnixNano")
+		if got := cdb.autoCheckpointDirtySinceUnixNano.Load(); got != current.UnixNano() {
+			t.Fatalf("autoCheckpointDirtySinceUnixNano=%d want=%d", got, current.UnixNano())
 		}
 
-		// 5. Active foregroundMaintenanceGraceState notifies synchronously.
+		// 6. Active foregroundMaintenanceGraceState notifies synchronously even within a coalesced window.
 		cdb.foregroundMaintenanceGraceState.Store(2)
-		cdb.foregroundMaintenanceGraceDeadlineUnixNano.Store(time.Now().Add(-time.Second).UnixNano())
+		cdb.foregroundMaintenanceGraceDeadlineUnixNano.Store(base.UnixNano())
 		beforeGrace := cdb.foregroundMaintenanceGraceActivity.Load()
+		current = base.Add(1400 * time.Microsecond)
 		cdb.noteWrite()
 		if got := cdb.foregroundMaintenanceGraceActivity.Load(); got != beforeGrace+1 {
 			t.Fatalf("foregroundMaintenanceGraceActivity=%d want %d", got, beforeGrace+1)
 		}
 		cdb.foregroundMaintenanceGraceState.Store(0)
+	})
+
+	t.Run("lazy_memtable_scoped_to_relaxed_command_wal", func(t *testing.T) {
+		isLazy := func(mt memtable.Table) bool {
+			t.Helper()
+			ao, ok := mt.(*memtable.AppendOnly)
+			if !ok || ao == nil {
+				t.Fatalf("expected *memtable.AppendOnly, got %T", mt)
+			}
+			return reflect.ValueOf(ao).Elem().FieldByName("lazyLatest").Bool()
+		}
+
+		for _, tc := range []struct {
+			name        string
+			externalWAL bool
+			relaxedSync bool
+			wantLazy    bool
+		}{
+			{name: "relaxed_command_wal", externalWAL: true, relaxedSync: true, wantLazy: true},
+			{name: "strict_command_wal", externalWAL: true, relaxedSync: false, wantLazy: false},
+			{name: "relaxed_legacy_wal", externalWAL: false, relaxedSync: true, wantLazy: false},
+			{name: "strict_legacy_wal", externalWAL: false, relaxedSync: false, wantLazy: false},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				cdb, err := Open(t.TempDir(), NewMockBackend(), Options{
+					AllowUnsafe:        tc.relaxedSync,
+					RelaxedSync:        tc.relaxedSync,
+					ExternalCommandWAL: tc.externalWAL,
+					MemtableMode:       "append_only",
+					MemtableShards:     2,
+					FlushThreshold:     64 << 20,
+				})
+				if err != nil {
+					t.Fatalf("Open(%s): %v", tc.name, err)
+				}
+				defer func() { _ = cdb.Close() }()
+
+				for idx := range cdb.mutableShards {
+					if got := isLazy(cdb.mutableShards[idx].mem); got != tc.wantLazy {
+						t.Fatalf("Open(%s) shard %d lazyLatest=%v want %v", tc.name, idx, got, tc.wantLazy)
+					}
+				}
+				rotated, err := cdb.newMutableMemtableWithCapacityMode(16<<10, memtable.ModeAppendOnly)
+				if err != nil {
+					t.Fatalf("newMutableMemtableWithCapacityMode(%s): %v", tc.name, err)
+				}
+				defer rotated.(*memtable.AppendOnly).ReleaseDropEntries()
+				if got := isLazy(rotated); got != tc.wantLazy {
+					t.Fatalf("rotated(%s) lazyLatest=%v want %v", tc.name, got, tc.wantLazy)
+				}
+			})
+		}
 	})
 
 	t.Run("command_wal_point_set_delete_lazy_memtable_and_close_teardown", func(t *testing.T) {

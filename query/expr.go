@@ -259,6 +259,7 @@ const (
 	fnCase
 	fnJSONExtract
 	fnJSONExtractKeys
+	fnJSONExtractKeysStrict
 	fnJSONText
 	fnMeta
 	fnMongoConcat
@@ -467,6 +468,8 @@ func lookupFuncID(name string) (funcID, bool) {
 		return fnJSONExtract, true
 	case "JSON_EXTRACT_KEYS":
 		return fnJSONExtractKeys, true
+	case "JSON_EXTRACT_KEYS_STRICT":
+		return fnJSONExtractKeysStrict, true
 	case "JSON_TEXT":
 		return fnJSONText, true
 	case "META":
@@ -1011,7 +1014,7 @@ func CompileExpr(e *Expr, resolveSlot func(path string) int, params []Value) (*C
 			if len(args) == 2 && args[1].kind == ExprLiteral && args[1].lit.Kind == KindString {
 				ce.jsonPath = parseJSONPathSegments(args[1].lit.AsString())
 			}
-		case fnJSONExtractKeys:
+		case fnJSONExtractKeys, fnJSONExtractKeysStrict:
 			if len(args) >= 2 {
 				allLit := true
 				keys := make([]string, 0, len(args)-1)
@@ -1345,11 +1348,14 @@ func traverseObjectPath(v Value, parts []string) Value {
 	return cur
 }
 
-func traverseLiteralObjectKeysWithArena(v Value, keys []string, arena *ByteArena) (Value, error) {
+func traverseLiteralObjectKeysWithArena(v Value, keys []string, arena *ByteArena, reparseStrings bool) (Value, error) {
 	cur := v
 	for ki, k := range keys {
 		if cur.Kind == KindString || cur.Kind == KindBytes {
-			return extractLiteralJSONKeys(cur.Bytes, keys[ki:], arena)
+			if !reparseStrings {
+				return MissingValue(), nil
+			}
+			return extractLiteralJSONKeys(cur.Bytes, keys[ki:], arena, true)
 		}
 		if cur.Kind == KindArray {
 			if len(k) >= 3 && k[0] == '[' && k[len(k)-1] == ']' {
@@ -1381,14 +1387,14 @@ func traverseLiteralObjectKeysWithArena(v Value, keys []string, arena *ByteArena
 }
 
 func traverseLiteralObjectKeys(v Value, keys []string) Value {
-	res, err := traverseLiteralObjectKeysWithArena(v, keys, nil)
+	res, err := traverseLiteralObjectKeysWithArena(v, keys, nil, true)
 	if err != nil {
 		return MissingValue()
 	}
 	return res
 }
 
-func extractLiteralJSONKeys(doc []byte, keys []string, arena *ByteArena) (Value, error) {
+func extractLiteralJSONKeys(doc []byte, keys []string, arena *ByteArena, reparseStrings bool) (Value, error) {
 	if len(keys) == 0 {
 		return NullValue(), nil
 	}
@@ -1407,6 +1413,9 @@ func extractLiteralJSONKeys(doc []byte, keys []string, arena *ByteArena) (Value,
 	}
 	for _, k := range keys {
 		if dt == jsonparser.String {
+			if !reparseStrings {
+				return NullValue(), nil
+			}
 			unescaped, err := jsonparser.Unescape(cur, nil)
 			if err != nil {
 				return NullValue(), nil
@@ -3033,7 +3042,7 @@ func (ce *CompiledExpr) evalFunc(tuple []Value, meta RowMeta, arena *ByteArena, 
 		}
 		return parseJSONParserValue(raw, dt, arena)
 
-	case fnJSONExtractKeys:
+	case fnJSONExtractKeys, fnJSONExtractKeysStrict:
 		if len(ce.args) < 2 {
 			return NullValue(), nil
 		}
@@ -3058,8 +3067,9 @@ func (ce *CompiledExpr) evalFunc(tuple []Value, meta RowMeta, arena *ByteArena, 
 				keys = append(keys, kv.AsString())
 			}
 		}
+		reparseStrings := ce.fn == fnJSONExtractKeys
 		if src.Kind == KindObject || src.Kind == KindArray {
-			res, err := traverseLiteralObjectKeysWithArena(src, keys, arena)
+			res, err := traverseLiteralObjectKeysWithArena(src, keys, arena, reparseStrings)
 			if err != nil {
 				return Value{}, err
 			}
@@ -3071,7 +3081,7 @@ func (ce *CompiledExpr) evalFunc(tuple []Value, meta RowMeta, arena *ByteArena, 
 		if src.Kind != KindString && src.Kind != KindBytes {
 			return NullValue(), nil
 		}
-		return extractLiteralJSONKeys(src.Bytes, keys, arena)
+		return extractLiteralJSONKeys(src.Bytes, keys, arena, reparseStrings)
 
 	case fnJSONText:
 		if len(ce.args) != 1 {

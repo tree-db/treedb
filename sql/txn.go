@@ -7637,11 +7637,6 @@ func loadCollectionToMemTableInTx(
 		docBytes := int64(56) + int64(len(rec.ID)) + estimateValueBytes(docVal)
 		for k, v := range fields {
 			docBytes += 48 + int64(len(k)) + estimateValueBytes(v)
-			if k == "_doc" {
-				// Preserve synthetic hidden "_doc" slot for the full raw document payload
-				// so JSON_EXTRACT(_doc, '$._doc') and _doc->>'_doc' inspect the raw JSON.
-				continue
-			}
 			if _, exists := colSet[k]; !exists {
 				colSet[k] = len(cols)
 				cols = append(cols, k)
@@ -7665,18 +7660,19 @@ func loadCollectionToMemTableInTx(
 		sort.Strings(cols[1:])
 	}
 
-	docColIdx := -1
+	docColIdx := len(cols)
 	if _, hasDoc := colSet["_doc"]; !hasDoc {
-		docColIdx = len(cols)
 		cols = append(cols, "_doc")
+	} else {
+		// Preserve the stored "_doc" field as a visible column and carry the
+		// full raw document payload in a separate hidden synthetic slot.
+		cols = append(cols, memTableRawDocCol)
 	}
 	tbl := newMemTable(cols)
 	tbl.hasDeclaredDocCol = metaHasDeclaredColumn(meta, "doc")
-	if docColIdx >= 0 {
-		tbl.hidden = make([]bool, len(cols))
-		tbl.hidden[docColIdx] = true
-		tbl.markSyntheticDocSlot(docColIdx)
-	}
+	tbl.hidden = make([]bool, len(cols))
+	tbl.hidden[docColIdx] = true
+	tbl.markSyntheticDocSlot(docColIdx)
 	tbl.rows = make([][]query.Value, len(docFields))
 	rowOverhead := int64(24) + int64(len(cols))*int64(unsafe.Sizeof(query.Value{}))
 	for i, fields := range docFields {

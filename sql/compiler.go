@@ -789,16 +789,19 @@ func (c *selectCompiler) buildPlan() (query.QueryPlan, error) {
 		rawAlias := c.joinRawDocAlias()
 		plan.Lookup.RawDocAs = rawAlias
 		if c.joinGroupNeedsRawDoc && plan.GroupBy != nil {
-			hasRawKey := false
-			for _, gk := range plan.GroupBy.Keys {
-				if gk.Name == rawAlias {
-					hasRawKey = true
+			hasRawAgg := false
+			for _, agg := range plan.GroupBy.Aggs {
+				if agg.Name == rawAlias {
+					hasRawAgg = true
 					break
 				}
 			}
-			if !hasRawKey {
-				plan.GroupBy.Keys = append(plan.GroupBy.Keys, query.NamedExpr{
+			if !hasRawAgg {
+				// Carry a representative raw document via AggFirst instead of
+				// adding it to GroupBy.Keys so group membership never splits.
+				plan.GroupBy.Aggs = append(plan.GroupBy.Aggs, query.AggSpec{
 					Name: rawAlias,
+					Op:   query.AggFirst,
 					Expr: query.Field(rawAlias),
 				})
 			}
@@ -1332,11 +1335,11 @@ func (c *selectCompiler) lowerExprWithGroup(e Expr, inPostGroup bool, groupKeyNa
 				for k := len(id.Parts); k >= 1; k-- {
 					prefix := &IdentExpr{Parts: id.Parts[:k]}
 					if key, found := groupKeyNames[c.canonicalKey(prefix)]; found {
-						// When grouping by the join alias itself (GROUP BY r),
-						// literal JSON arrows on reserved metadata names must
-						// read the raw foreign document slot rather than the
-						// synthetic storage _id injected onto the ordinary r slot.
-						if k == 1 && len(id.Parts) == 1 && c.joinAlias != "" && id.Parts[0] == c.joinAlias && len(firstLink.Path) > 0 && isReservedJSONMetadataName(firstLink.Path[0]) {
+						// When grouping by the join alias itself (GROUP BY r or an
+						// alias rr backed by r), literal JSON arrows on reserved
+						// metadata names must read the raw foreign document slot
+						// rather than the synthetic storage _id injected onto r.
+						if k == 1 && len(id.Parts) == 1 && c.isJoinLookupGroupKey(key) && len(firstLink.Path) > 0 && isReservedJSONMetadataName(firstLink.Path[0]) {
 							c.joinNeedsRawDoc = true
 							c.joinGroupNeedsRawDoc = true
 							curExpr = query.Field(c.joinRawDocAlias())
@@ -1356,9 +1359,16 @@ func (c *selectCompiler) lowerExprWithGroup(e Expr, inPostGroup bool, groupKeyNa
 			}
 			if curExpr == nil && inPostGroup && len(id.Parts) >= 1 && c.aliasToExpr != nil && !c.ambiguousSelectAlias[id.Parts[0]] {
 				if aliased, found := c.aliasToExpr[id.Parts[0]]; found {
-					suffix := append(append([]string(nil), id.Parts[1:]...), firstLink.Path...)
-					curExpr = makeJSONExtractKeysExpr(aliased, suffix)
-					startLink = 1
+					if len(id.Parts) == 1 && c.isJoinLookupPostGroupExpr(aliased, groupKeyNames) && len(firstLink.Path) > 0 && isReservedJSONMetadataName(firstLink.Path[0]) {
+						c.joinNeedsRawDoc = true
+						c.joinGroupNeedsRawDoc = true
+						curExpr = makeJSONExtractKeysExpr(query.Field(c.joinRawDocAlias()), firstLink.Path)
+						startLink = 1
+					} else {
+						suffix := append(append([]string(nil), id.Parts[1:]...), firstLink.Path...)
+						curExpr = makeJSONExtractKeysExpr(aliased, suffix)
+						startLink = 1
+					}
 				}
 			}
 			if curExpr == nil {
@@ -1751,7 +1761,7 @@ func (c *selectCompiler) lowerFunc(fn *FuncExpr, inPostGroup bool, groupKeyNames
 						if err != nil {
 							return nil, err
 						}
-						if len(id.Parts) == 1 && c.joinAlias != "" && id.Parts[0] == c.joinAlias && isReservedJSONMetadataName(segs[0]) {
+						if len(id.Parts) == 1 && c.isJoinLookupGroupKey(key) && isReservedJSONMetadataName(segs[0]) {
 							c.joinNeedsRawDoc = true
 							c.joinGroupNeedsRawDoc = true
 							return query.Call("JSON_EXTRACT", query.Field(c.joinRawDocAlias()), a1), nil
@@ -1765,6 +1775,11 @@ func (c *selectCompiler) lowerFunc(fn *FuncExpr, inPostGroup bool, groupKeyNames
 						a1, err := c.lowerExprWithGroup(fn.Args[1], inPostGroup, groupKeyNames)
 						if err != nil {
 							return nil, err
+						}
+						if c.isJoinLookupPostGroupExpr(aliased, groupKeyNames) && isReservedJSONMetadataName(segs[0]) {
+							c.joinNeedsRawDoc = true
+							c.joinGroupNeedsRawDoc = true
+							return query.Call("JSON_EXTRACT", query.Field(c.joinRawDocAlias()), a1), nil
 						}
 						if aliased.Kind == query.ExprFieldRef && !c.isJoinAliasPath(aliased.Path) {
 							return query.Call("COALESCE", query.Field(aliased.Path+"."+encodedChildPath), query.Call("JSON_EXTRACT", aliased, a1)), nil
@@ -1804,7 +1819,7 @@ func (c *selectCompiler) lowerFunc(fn *FuncExpr, inPostGroup bool, groupKeyNames
 		if id, ok := fn.Args[0].(*IdentExpr); ok {
 			if inPostGroup && groupKeyNames != nil {
 				if key, found := groupKeyNames[c.canonicalKey(id)]; found {
-					if len(id.Parts) == 1 && c.joinAlias != "" && id.Parts[0] == c.joinAlias {
+					if len(id.Parts) == 1 && c.isJoinLookupGroupKey(key) {
 						c.joinNeedsRawDoc = true
 						c.joinGroupNeedsRawDoc = true
 						a0 = query.Field(c.joinRawDocAlias())
@@ -1815,7 +1830,13 @@ func (c *selectCompiler) lowerFunc(fn *FuncExpr, inPostGroup bool, groupKeyNames
 			}
 			if a0 == nil && inPostGroup && len(id.Parts) == 1 && c.aliasToExpr != nil && !c.ambiguousSelectAlias[id.Parts[0]] {
 				if aliased, found := c.aliasToExpr[id.Parts[0]]; found {
-					a0 = aliased
+					if c.isJoinLookupPostGroupExpr(aliased, groupKeyNames) {
+						c.joinNeedsRawDoc = true
+						c.joinGroupNeedsRawDoc = true
+						a0 = query.Field(c.joinRawDocAlias())
+					} else {
+						a0 = aliased
+					}
 				}
 			}
 			if a0 == nil && c.isWholeDocumentIdent(id.Path()) {
@@ -2638,6 +2659,25 @@ func trimJSONRootPrefix(raw string) string {
 	return strings.TrimPrefix(raw, "$")
 }
 
+func (c *selectCompiler) isJoinLookupGroupKey(key query.NamedExpr) bool {
+	return c.joinAlias != "" && key.Expr != nil && key.Expr.Kind == query.ExprFieldRef && key.Expr.Path == c.joinAlias
+}
+
+func (c *selectCompiler) isJoinLookupPostGroupExpr(e *query.Expr, groupKeyNames map[string]query.NamedExpr) bool {
+	if c.joinAlias == "" || e == nil || e.Kind != query.ExprFieldRef {
+		return false
+	}
+	if e.Path == c.joinAlias {
+		return true
+	}
+	for _, gk := range groupKeyNames {
+		if gk.Name == e.Path && c.isJoinLookupGroupKey(gk) {
+			return true
+		}
+	}
+	return false
+}
+
 func makeJSONExtractKeysExpr(target *query.Expr, keys []string) *query.Expr {
 	args := make([]*query.Expr, 1+len(keys))
 	args[0] = target
@@ -2645,6 +2685,15 @@ func makeJSONExtractKeysExpr(target *query.Expr, keys []string) *query.Expr {
 		args[1+i] = query.Lit(query.StringValue(k))
 	}
 	return query.Call("JSON_EXTRACT_KEYS", args...)
+}
+
+func makeJSONExtractKeysStrictExpr(target *query.Expr, keys []string) *query.Expr {
+	args := make([]*query.Expr, 1+len(keys))
+	args[0] = target
+	for i, k := range keys {
+		args[1+i] = query.Lit(query.StringValue(k))
+	}
+	return query.Call("JSON_EXTRACT_KEYS_STRICT", args...)
 }
 
 func (c *selectCompiler) exprTypeScope() ExprTypeScope {

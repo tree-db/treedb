@@ -1414,23 +1414,42 @@ func TestDocLiteralPath_ReturningDerivedRealDocColumnAndLiteralDocMember(t *test
 	}
 
 	// 3. Transactional mem-table window query over a schemaless document with
-	// a literal "_doc" member must mark its raw _doc slot synthetic so
-	// _doc->>'_doc' extracts "inner_val" instead of returning the whole doc.
+	// a literal "_doc" member preserves the stored "_doc" column in SELECT *
+	// and explicit _doc projections while keeping document-root JSON operations
+	// (t->>'_doc', t->>'_id', doc->>'_doc') inspecting the full raw document.
 	tx, err := db.Begin()
 	if err != nil {
 		t.Fatalf("Begin: %v", err)
 	}
 	defer func() { _ = tx.Rollback() }()
-	var txLitDoc, txLitID stdsql.NullString
+	var txLitDoc, txLitID, txStoredDoc stdsql.NullString
 	var rn int
 	if err := tx.QueryRow(`
-		SELECT _doc->>'_doc', _doc->>'_id', ROW_NUMBER() OVER ()
-		FROM sl_lit_doc_ret
-	`).Scan(&txLitDoc, &txLitID, &rn); err != nil {
+		SELECT t->>'_doc', t->>'_id', _doc, ROW_NUMBER() OVER ()
+		FROM sl_lit_doc_ret AS t
+	`).Scan(&txLitDoc, &txLitID, &txStoredDoc, &rn); err != nil {
 		t.Fatalf("tx window query on schemaless literal _doc: %v", err)
 	}
-	if !txLitDoc.Valid || txLitDoc.String != "inner_val" || txLitID.Valid || rn != 1 {
-		t.Fatalf("tx window query got (_doc->>'_doc'=%v, _doc->>'_id'=%v, rn=%d), want (inner_val, NULL, 1)", txLitDoc, txLitID, rn)
+	if !txLitDoc.Valid || txLitDoc.String != "inner_val" || txLitID.Valid || !txStoredDoc.Valid || txStoredDoc.String != "inner_val" || rn != 1 {
+		t.Fatalf("tx window query got (t->>'_doc'=%v, t->>'_id'=%v, _doc=%v, rn=%d), want (inner_val, NULL, inner_val, 1)", txLitDoc, txLitID, txStoredDoc, rn)
+	}
+	starRows, err := tx.Query(`WITH w AS (SELECT * FROM sl_lit_doc_ret) SELECT * FROM w`)
+	if err != nil {
+		t.Fatalf("tx CTE SELECT * on schemaless literal _doc: %v", err)
+	}
+	starCols, err := starRows.Columns()
+	if err != nil {
+		t.Fatalf("Columns: %v", err)
+	}
+	_ = starRows.Close()
+	hasStoredDocCol := false
+	for _, cn := range starCols {
+		if cn == "_doc" {
+			hasStoredDocCol = true
+		}
+	}
+	if !hasStoredDocCol {
+		t.Fatalf("materialized SELECT * dropped stored _doc column: cols=%v", starCols)
 	}
 	if err := tx.Rollback(); err != nil {
 		t.Fatalf("Rollback: %v", err)
@@ -1456,5 +1475,115 @@ func TestDocLiteralPath_ReturningDerivedRealDocColumnAndLiteralDocMember(t *test
 	}
 	if n, err := res.RowsAffected(); err != nil || n != 1 {
 		t.Fatalf("DELETE USING target rows affected = (%d, %v), want (1, nil)", n, err)
+	}
+}
+
+func TestDocLiteralPath_LookupGroupByRawDocDoesNotSplitAndAliasPreservesRaw(t *testing.T) {
+	mgr, cleanup := openTestManager(t)
+	defer cleanup()
+	db := tdbsql.OpenDB(mgr)
+	defer func() { _ = db.Close() }()
+
+	if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+		Name:    "lg_left",
+		Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatJSON},
+	}); err != nil {
+		t.Fatalf("CreateCollection lg_left: %v", err)
+	}
+	if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+		Name:    "lg_right",
+		Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatJSON},
+	}); err != nil {
+		t.Fatalf("CreateCollection lg_right: %v", err)
+	}
+	lCol, _ := mgr.OpenCollection("lg_left")
+	rCol, _ := mgr.OpenCollection("lg_right")
+	// Two foreign docs that produce identical ordinary lookup objects ({"_id":"a","k":1})
+	// even though one has no stored "_id" and one has literal "_id":"a".
+	if _, err := rCol.Insert([]byte("a"), []byte(`{"k":1}`)); err != nil {
+		t.Fatalf("Insert r a: %v", err)
+	}
+	if _, err := rCol.Insert([]byte("b"), []byte(`{"k":1,"_id":"a"}`)); err != nil {
+		t.Fatalf("Insert r b: %v", err)
+	}
+	if _, err := lCol.Insert([]byte("l1"), []byte(`{"fk":"a"}`)); err != nil {
+		t.Fatalf("Insert l1: %v", err)
+	}
+	if _, err := lCol.Insert([]byte("l2"), []byte(`{"fk":"b"}`)); err != nil {
+		t.Fatalf("Insert l2: %v", err)
+	}
+
+	// 1. GROUP BY r with JSON_EXTRACT(r, '$._id') must NOT split the single count-2 group.
+	rows, err := db.Query(`
+		SELECT COUNT(*), JSON_EXTRACT(r, '$._id')
+		FROM lg_left AS l
+		INNER JOIN lg_right AS r ON l.fk = r._id
+		GROUP BY r
+	`)
+	if err != nil {
+		t.Fatalf("GROUP BY r with JSON_EXTRACT: %v", err)
+	}
+	defer func() { _ = rows.Close() }()
+	var counts []int64
+	for rows.Next() {
+		var cnt int64
+		var rawID stdsql.NullString
+		if err := rows.Scan(&cnt, &rawID); err != nil {
+			t.Fatalf("Scan: %v", err)
+		}
+		counts = append(counts, cnt)
+	}
+	if len(counts) != 1 || counts[0] != 2 {
+		t.Fatalf("GROUP BY r counts = %v, want single merged group [2]", counts)
+	}
+
+	// 2. SELECT r AS rr ... GROUP BY rr HAVING JSON_EXTRACT(rr, '$._id') IS NOT NULL
+	// must inspect the raw document (not synthetic storage _id) for groups where
+	// the foreign doc lacks a stored _id.
+	if _, err := rCol.Insert([]byte("c"), []byte(`{"k":99}`)); err != nil {
+		t.Fatalf("Insert r c: %v", err)
+	}
+	if _, err := lCol.Insert([]byte("l3"), []byte(`{"fk":"c"}`)); err != nil {
+		t.Fatalf("Insert l3: %v", err)
+	}
+	var kept int64
+	if err := db.QueryRow(`
+		SELECT COUNT(*) FROM (
+			SELECT r AS rr, COUNT(*) AS c
+			FROM lg_left AS l
+			INNER JOIN lg_right AS r ON l.fk = r._id
+			WHERE l.fk = 'c'
+			GROUP BY rr
+			HAVING JSON_EXTRACT(rr, '$._id') IS NOT NULL OR rr->>'_id' IS NOT NULL
+		) AS sub
+	`).Scan(&kept); err != nil {
+		t.Fatalf("GROUP BY rr HAVING JSON_EXTRACT(rr, '$._id'): %v", err)
+	}
+	if kept != 0 {
+		t.Fatalf("GROUP BY rr HAVING JSON_EXTRACT/arrow kept %d groups, want 0 (doc c has no stored _id)", kept)
+	}
+
+	// 3. Materialized JSON_EXTRACT must NOT reparse intermediate JSON strings
+	// inside nested objects (unlike ->/->> arrow chains).
+	if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+		Name:    "je_strict_str",
+		Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatJSON},
+	}); err != nil {
+		t.Fatalf("CreateCollection je_strict_str: %v", err)
+	}
+	sCol, _ := mgr.OpenCollection("je_strict_str")
+	if _, err := sCol.Insert([]byte("s1"), []byte(`{"a":{"b":"{\"c\":1}"}}`)); err != nil {
+		t.Fatalf("Insert s1: %v", err)
+	}
+	var jeRoot, jeDoc stdsql.NullString
+	var jeRN int
+	if err := db.QueryRow(`
+		SELECT JSON_EXTRACT(t, '$.a.b.c'), JSON_EXTRACT(_doc, '$.a.b.c'), ROW_NUMBER() OVER ()
+		FROM je_strict_str AS t
+	`).Scan(&jeRoot, &jeDoc, &jeRN); err != nil {
+		t.Fatalf("materialized strict JSON_EXTRACT: %v", err)
+	}
+	if jeRoot.Valid || jeDoc.Valid || jeRN != 1 {
+		t.Fatalf("materialized JSON_EXTRACT reparsed intermediate string: root=%v doc=%v rn=%d, want (NULL, NULL, 1)", jeRoot, jeDoc, jeRN)
 	}
 }

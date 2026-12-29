@@ -2280,36 +2280,35 @@ type radixVarCursor struct {
 }
 
 type radixPhase1Worker struct {
-	staging           *radixPhase1Staging
-	zcMeta            *radixPhase1ZeroCopyBufs
-	zeroCopy          bool
-	maxSlab           int
-	bufs              [][]byte
-	counts            []int64
-	flushes           []uint8
-	rec5Cursors       []radixRec5Cursor
-	varCursors        []radixVarCursor
-	selRows           []int
-	lutScratch        []uint8
-	dictFilterScratch []uint8
-	dictCounts        []int64
-	dictHashes        []uint64
-	dictGen           []uint32
-	dictCurGen        uint32
-	dictActive        []uint32
-	dictAggs          []radixAggState
-	extractVals       [2][]int64
-	extractNull       [2][]uint8
-	localPreAgg       *radixLocalPreAgg
-	scratch           *ExecutorScratch
-	dictReg           *radixDictRefRegistry
-	lastDictOffPtr    unsafe.Pointer
-	lastDictOffLen    int
-	lastDictArenaPtr  unsafe.Pointer
-	lastDictArenaLen  int
-	lastDictRefID     uint32
-	l1PairStage       []radixRec5U64
-	l1Rec4Stage       []radixRec4U64
+	staging          *radixPhase1Staging
+	zcMeta           *radixPhase1ZeroCopyBufs
+	zeroCopy         bool
+	maxSlab          int
+	bufs             [][]byte
+	counts           []int64
+	flushes          []uint8
+	rec5Cursors      []radixRec5Cursor
+	varCursors       []radixVarCursor
+	selRows          []int
+	partLUTs         columnarPartLUTCache
+	dictCounts       []int64
+	dictHashes       []uint64
+	dictGen          []uint32
+	dictCurGen       uint32
+	dictActive       []uint32
+	dictAggs         []radixAggState
+	extractVals      [2][]int64
+	extractNull      [2][]uint8
+	localPreAgg      *radixLocalPreAgg
+	scratch          *ExecutorScratch
+	dictReg          *radixDictRefRegistry
+	lastDictOffPtr   unsafe.Pointer
+	lastDictOffLen   int
+	lastDictArenaPtr unsafe.Pointer
+	lastDictArenaLen int
+	lastDictRefID    uint32
+	l1PairStage      []radixRec5U64
+	l1Rec4Stage      []radixRec4U64
 }
 
 func (w *radixPhase1Worker) tryRegisterImmutableDict(sc *collections.ProjectedColumnSlice, dictLen int) (uint32, bool) {
@@ -3572,6 +3571,7 @@ func (w *radixPhase1Worker) flushAll(store *radixSpillStore) error {
 }
 
 func (w *radixPhase1Worker) release() {
+	w.partLUTs.release()
 	if w.localPreAgg != nil {
 		releaseRadixLocalPreAgg(w.localPreAgg)
 		w.localPreAgg = nil
@@ -17713,6 +17713,30 @@ func (cp *CompiledPlan) execRadixGroupByPass(
 		}
 	}
 
+	var lutMem atomic.Int64
+	var lutMemCap int64
+	if hasPushedFilter && maxMem > 0 {
+		// Reserve a bounded slice of the Phase-1 budget for PREWHERE and
+		// worker dictionary-filter LUTs and deduct it from store.spillTrigger
+		// so live spill chunks, pinned dictionaries, and LUTs stay within maxMem.
+		if maxMem >= 8192 {
+			lutMemCap = maxMem / 8
+		} else if maxMem >= 4096 {
+			lutMemCap = maxMem / 4
+		} else {
+			lutMemCap = maxMem
+		}
+		if store.spillTrigger > 0 {
+			if reduced := store.spillTrigger - lutMemCap; reduced >= 4096 {
+				store.spillTrigger = reduced
+			} else if maxMem/4 >= 1024 {
+				store.spillTrigger = maxMem / 4
+			} else {
+				store.spillTrigger = 1024
+			}
+		}
+	}
+
 	// Phase 1: Parallel scan & radix partitioning into hash-disjoint partitions.
 	var (
 		scanCount   atomic.Int64
@@ -17731,16 +17755,16 @@ func (cp *CompiledPlan) execRadixGroupByPass(
 	if maxMem > 0 && zeroCopyMaxSlab == 0 {
 		// Compact staging can consume up to maxMem/4 (exceeding the 256 MiB
 		// zero-copy staging cap on very high worker counts); reserve actual
-		// compact-staging capacity + pinned dict cap + headroom before spilling.
+		// compact-staging capacity + pinned dict cap + LUT cap + headroom before spilling.
 		compactStaging := int64(workers) * int64(activeParts) * int64(workerBufBytes)
-		reserve := compactStaging + dictPinCap + maxMem/8
+		reserve := compactStaging + dictPinCap + lutMemCap + maxMem/8
 		if minReserve := int64(2) * radixMaxZeroCopyWorkerBudgetBytes; reserve < minReserve {
 			reserve = minReserve
 		}
 		if maxTrigger := maxMem - reserve; maxTrigger < store.spillTrigger {
 			minTrigger := maxMem / 2
-			if dictPinCap > 0 {
-				if adj := minTrigger - dictPinCap; adj >= 1024 {
+			if dictPinCap+lutMemCap > 0 {
+				if adj := minTrigger - dictPinCap - lutMemCap; adj >= 1024 {
 					minTrigger = adj
 				} else {
 					minTrigger = 1024
@@ -17780,6 +17804,9 @@ func (cp *CompiledPlan) execRadixGroupByPass(
 			}
 		}
 		ws.dictReg = dictReg
+		if hasPushedFilter {
+			ws.partLUTs.setMemoryBudget(&lutMem, lutMemCap)
+		}
 		wStates[workerID] = ws
 		return ws, nil
 	}
@@ -17813,6 +17840,8 @@ func (cp *CompiledPlan) execRadixGroupByPass(
 	var preFilter *columnarPreFilterSpec
 	if hasPushedFilter {
 		preFilter = buildColumnarPreFilterSpec(cp.columnarFields, cp.filterExpr, fastFilter, cp.opts.NullSemantics, workers, false)
+		preFilter.setMemoryBudget(&lutMem, lutMemCap)
+		defer preFilter.release()
 	}
 	sameColDictFilter := false
 	if hasFastFilter && len(fastFilter) > 0 &&
@@ -17971,42 +18000,51 @@ func (cp *CompiledPlan) execRadixGroupByPass(
 					var luts [][]uint8
 					var order []int
 					var allTrue, impossible bool
+					haveLUTs := false
 					if cachedLuts, cachedOrder, cached := preFilter.consumeCachedActiveLUTs(workerID, batch); cached {
 						luts, order = cachedLuts, cachedOrder
+						haveLUTs = true
 					} else {
-						luts, order, allTrue, impossible = buildActiveDictPredLUTs(batch, fastFilter, &ws.lutScratch, cp.opts.NullSemantics)
+						var ok bool
+						luts, order, allTrue, impossible, ok = ws.partLUTs.evalActiveLUTs(batch, fastFilter, cp.opts.NullSemantics)
+						if err := ws.partLUTs.takeBudgetErr(); err != nil {
+							return err
+						}
 						if impossible {
 							return nil
 						}
+						haveLUTs = ok
 					}
-					if allTrue || len(order) == 0 {
-						pushedDictFilter = true
-					} else if len(order) == 1 {
-						dictFilterLUT = luts[order[0]]
-						pushedDictFilter = true
-					} else {
-						src0 := luts[order[0]]
-						if cap(ws.dictFilterScratch) < len(src0) {
-							ws.dictFilterScratch = make([]uint8, len(src0))
-						}
-						lut := ws.dictFilterScratch[:len(src0)]
-						copy(lut, src0)
-						for oi := 1; oi < len(order); oi++ {
-							other := luts[order[oi]]
-							anyHit := false
-							for ci := range lut {
-								if lut[ci] != 0 && other[ci] != 0 {
-									anyHit = true
-								} else {
-									lut[ci] = 0
+					if haveLUTs {
+						if allTrue || len(order) == 0 {
+							pushedDictFilter = true
+						} else if len(order) == 1 {
+							dictFilterLUT = luts[order[0]]
+							pushedDictFilter = true
+						} else {
+							src0 := luts[order[0]]
+							lut, lutErr := ws.partLUTs.ensureLUTBuf(len(fastFilter), len(src0))
+							if lutErr != nil {
+								return lutErr
+							}
+							copy(lut, src0)
+							for oi := 1; oi < len(order); oi++ {
+								other := luts[order[oi]]
+								anyHit := false
+								for ci := range lut {
+									if lut[ci] != 0 && other[ci] != 0 {
+										anyHit = true
+									} else {
+										lut[ci] = 0
+									}
+								}
+								if !anyHit {
+									return nil
 								}
 							}
-							if !anyHit {
-								return nil
-							}
+							dictFilterLUT = lut
+							pushedDictFilter = true
 						}
-						dictFilterLUT = lut
-						pushedDictFilter = true
 					}
 				}
 			}
@@ -18018,10 +18056,24 @@ func (cp *CompiledPlan) execRadixGroupByPass(
 						matched = evalColumnarDictFilterMaskWithLUTs(batch, fastFilter, cachedLuts, cachedOrder, ws.selRows[:0])
 						ws.selRows = matched[:0]
 						fastMatched = true
-					} else if m, fastOK := evalColumnarDictFilterMask(batch, fastFilter, ws.selRows[:0], &ws.lutScratch, cp.opts.NullSemantics); fastOK {
-						matched = m
-						ws.selRows = m[:0]
+					} else if luts, order, allTrue, impossible, ok := ws.partLUTs.evalActiveLUTs(batch, fastFilter, cp.opts.NullSemantics); ok {
+						if impossible {
+							return nil
+						}
+						if allTrue || len(order) == 0 {
+							if hasResidualFilter {
+								matched = fillAllVisibleRowIndices(batch, ws.selRows[:0])
+								ws.selRows = matched[:0]
+							} else {
+								filtered = false
+							}
+						} else {
+							matched = evalColumnarDictFilterMaskWithLUTs(batch, fastFilter, luts, order, ws.selRows[:0])
+							ws.selRows = matched[:0]
+						}
 						fastMatched = true
+					} else if err := ws.partLUTs.takeBudgetErr(); err != nil {
+						return err
 					}
 				}
 				if fastMatched && hasResidualFilter && len(matched) > 0 {
@@ -18105,6 +18157,12 @@ func (cp *CompiledPlan) execRadixGroupByPass(
 
 		return cp.partitionBatchRadix(ctx, plan, batch, ws, store, scatterShift, activeParts, isSampled, perWorkerPreAggBudget, filtered, matched, dictFilterLUT)
 	})
+	preFilter.release()
+	for _, ws := range wStates {
+		if ws != nil {
+			ws.partLUTs.release()
+		}
+	}
 	if err != nil {
 		if errors.Is(err, errRadixFallback) {
 			return nil, false, false, nil

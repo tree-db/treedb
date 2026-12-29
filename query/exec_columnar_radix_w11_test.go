@@ -666,25 +666,29 @@ func TestRadixW11_SameColDictFilter_ReorderedPredsPreserveSourceLUTs(t *testing.
 		{slotIdx: 0, kind: colPredDictLt, strVal: []byte("c")},
 	}
 	var ws radixPhase1Worker
-	luts, order, allTrue, impossible := buildActiveDictPredLUTs(batch, fastFilter, &ws.lutScratch, NullSemanticsSQL)
-	if allTrue || impossible || len(order) != 2 {
-		t.Fatalf("unexpected buildActiveDictPredLUTs result: order=%v allTrue=%v impossible=%v", order, allTrue, impossible)
+	defer ws.partLUTs.release()
+	luts, order, allTrue, impossible, ok := ws.partLUTs.evalActiveLUTs(batch, fastFilter, NullSemanticsSQL)
+	if !ok || allTrue || impossible || len(order) != 2 {
+		t.Fatalf("unexpected evalActiveLUTs result: ok=%v order=%v allTrue=%v impossible=%v", ok, order, allTrue, impossible)
 	}
 	src0 := luts[order[0]]
-	ws.dictFilterScratch = make([]uint8, len(src0))
-	copy(ws.dictFilterScratch, src0)
+	combined, err := ws.partLUTs.ensureLUTBuf(len(fastFilter), len(src0))
+	if err != nil {
+		t.Fatalf("ensureLUTBuf: %v", err)
+	}
+	copy(combined, src0)
 	for oi := 1; oi < len(order); oi++ {
 		other := luts[order[oi]]
-		for ci := range ws.dictFilterScratch {
-			if ws.dictFilterScratch[ci] == 0 || other[ci] == 0 {
-				ws.dictFilterScratch[ci] = 0
+		for ci := range combined {
+			if combined[ci] == 0 || other[ci] == 0 {
+				combined[ci] = 0
 			}
 		}
 	}
 	wantMask := []uint8{0, 1, 0, 0, 0}
 	for ci, wv := range wantMask {
-		if ws.dictFilterScratch[ci] != wv {
-			t.Fatalf("code %d (%q): got %d want %d (full=%v)", ci, vals[ci], ws.dictFilterScratch[ci], wv, ws.dictFilterScratch)
+		if combined[ci] != wv {
+			t.Fatalf("code %d (%q): got %d want %d (full=%v)", ci, vals[ci], combined[ci], wv, combined)
 		}
 	}
 }

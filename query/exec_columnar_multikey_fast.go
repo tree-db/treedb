@@ -6730,6 +6730,10 @@ func (cp *CompiledPlan) tryExecColumnarMultiKeyGroupBy(
 		anyWordFallback atomic.Bool
 		workerState     = make([]*mkPhase1Worker, workers)
 	)
+	if preFilter != nil {
+		preFilter.setMemoryBudget(&curMem, maxMem)
+		defer preFilter.release()
+	}
 
 	var dictReg *mkDictRefRegistry
 	if plan.hasStrColKey && plan.dictRefBytes > 0 && !mkDictRefForceDisable.Load() {
@@ -7508,6 +7512,16 @@ func (cp *CompiledPlan) tryExecColumnarMultiKeyGroupBy(
 		mkDictRefLastPassPinnedBytes.Store(0)
 	}
 
+	// Release scan-only LUT caches before flushing worker partitions so
+	// flush slab reservations have full headroom under MaxMemoryBytes.
+	preFilter.release()
+	for _, ws := range workerState {
+		if ws != nil {
+			ws.partLUTs.release()
+			ws.lazyLike.release()
+		}
+	}
+
 	wordModePhase2 := planWordCapable && !anyWordFallback.Load()
 
 	// Flush all remaining worker-local pre-agg tables into their 64 partition
@@ -7577,14 +7591,6 @@ func (cp *CompiledPlan) tryExecColumnarMultiKeyGroupBy(
 				ws.parts[p].sealCur()
 				partCounts[p] += ws.parts[p].count
 			}
-		}
-	}
-
-	// Release scan-only LUT caches before Phase-2 budgeting begins.
-	for _, ws := range workerState {
-		if ws != nil {
-			ws.partLUTs.release()
-			ws.lazyLike.release()
 		}
 	}
 

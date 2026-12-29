@@ -8868,12 +8868,8 @@ func tryExecuteDirectPKPointSelectInTx(
 	if col == nil {
 		return nil, nil, nil, false, nil
 	}
-	if tx != nil && tx.HasStagedDDL() {
-		for _, st := range tx.StagedDDLCollections() {
-			if st.Name == sel.From.Name && (st.StagedCreated || st.SchemaAltered) {
-				return nil, nil, nil, false, nil
-			}
-		}
+	if tx != nil && !tx.CanDirectProjectCollection(sel.From.Name, col) {
+		return nil, nil, nil, false, nil
 	}
 	schema := txMeta.Options.RowSchema
 	if schema == nil {

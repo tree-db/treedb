@@ -862,3 +862,87 @@ func TestDocConstraintsSelect_JSONByteaAutocommitTxParity(t *testing.T) {
 		t.Fatalf("tag mismatch: auto=%q tx=%q", autoTag, txTag)
 	}
 }
+
+func TestDocConstraintsPointSelect_IncarnationMismatchAndUnrelatedDDL(t *testing.T) {
+	ctx := context.Background()
+	db, conn, cleanup := openDocPKTestDB(t)
+	defer cleanup()
+
+	if _, err := db.ExecContext(ctx, `CREATE TABLE dc_inc (id BIGINT PRIMARY KEY, val BIGINT NOT NULL) ENGINE = document`); err != nil {
+		t.Fatalf("CREATE TABLE dc_inc: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO dc_inc (id, val) VALUES (1, 111)`); err != nil {
+		t.Fatalf("INSERT dc_inc: %v", err)
+	}
+
+	// 1. Unrelated staged DDL in the same tx must NOT disable the direct PK fast path.
+	txUnrel, err := conn.mgr.BeginTransaction(collections.TransactionOptions{Isolation: collections.IsolationRepeatableRead})
+	if err != nil {
+		t.Fatalf("BeginTransaction unrelated: %v", err)
+	}
+	defer func() { _ = txUnrel.Abort() }()
+	metaUnrel, err := txUnrel.MetaView("dc_inc")
+	if err != nil {
+		t.Fatalf("MetaView dc_inc: %v", err)
+	}
+	colOld, err := conn.mgr.OpenCollection("dc_inc")
+	if err != nil {
+		t.Fatalf("OpenCollection dc_inc: %v", err)
+	}
+	if err := txUnrel.StageCreateCollection(collections.CollectionMeta{
+		Name:    "dc_other_staged",
+		Options: collections.CollectionOptions{Engine: collections.EngineDocument, DocumentFormat: collections.DocumentFormatTemplateV1},
+	}); err != nil {
+		t.Fatalf("StageCreateCollection dc_other_staged: %v", err)
+	}
+	if !txUnrel.CanDirectProjectCollection("dc_inc", colOld) {
+		t.Fatal("expected CanDirectProjectCollection=true when staged DDL only affects an unrelated table")
+	}
+	stmt, err := Parse(`SELECT val FROM dc_inc WHERE id = 1`)
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	sel := stmt.(*SelectStmt)
+	beforeHits := txDirectPKPointFastPathHits.Load()
+	_, res, rel, handled, derr := tryExecuteDirectPKPointSelectInTx(ctx, colOld, conn.mgr, txUnrel, metaUnrel, nil, sel, nil, query.QueryOptions{}, false, false)
+	if rel != nil {
+		rel()
+	}
+	if derr != nil || !handled || len(res.Rows) != 1 || res.Rows[0].Values[0].I64 != 111 {
+		t.Fatalf("unrelated DDL direct select: handled=%v err=%v rows=%+v, want (true, nil, val=111)", handled, derr, res)
+	}
+	if got := txDirectPKPointFastPathHits.Load() - beforeHits; got != 1 {
+		t.Fatalf("txDirectPKPointFastPathHits delta = %d, want 1", got)
+	}
+
+	// 2. Concurrent DROP + CREATE with the exact same DocumentConstraints schema
+	// changes the collection incarnation: CanDirectProjectCollection and
+	// tryExecuteDirectPKPointSelectInTx must fail closed against the stale snapshot.
+	if _, err := db.ExecContext(ctx, `DROP TABLE dc_inc`); err != nil {
+		t.Fatalf("DROP TABLE dc_inc: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `CREATE TABLE dc_inc (id BIGINT PRIMARY KEY, val BIGINT NOT NULL) ENGINE = document`); err != nil {
+		t.Fatalf("recreate dc_inc: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO dc_inc (id, val) VALUES (1, 222)`); err != nil {
+		t.Fatalf("INSERT recreated dc_inc: %v", err)
+	}
+	colNew, err := conn.mgr.OpenCollection("dc_inc")
+	if err != nil {
+		t.Fatalf("OpenCollection recreated dc_inc: %v", err)
+	}
+	if txUnrel.CanDirectProjectCollection("dc_inc", colNew) {
+		t.Fatal("expected CanDirectProjectCollection=false after same-schema drop+recreate")
+	}
+	beforeHits = txDirectPKPointFastPathHits.Load()
+	_, _, rel2, handled2, derr2 := tryExecuteDirectPKPointSelectInTx(ctx, colNew, conn.mgr, txUnrel, metaUnrel, nil, sel, nil, query.QueryOptions{}, false, false)
+	if rel2 != nil {
+		rel2()
+	}
+	if derr2 != nil || handled2 {
+		t.Fatalf("incarnation mismatch direct select: handled=%v err=%v, want (false, nil)", handled2, derr2)
+	}
+	if got := txDirectPKPointFastPathHits.Load() - beforeHits; got != 0 {
+		t.Fatalf("txDirectPKPointFastPathHits delta after drop+recreate = %d, want 0", got)
+	}
+}

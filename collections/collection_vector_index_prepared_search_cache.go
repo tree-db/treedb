@@ -7,6 +7,7 @@ import (
 
 	backenddb "treedb.dev/engine/db"
 	"treedb.dev/internal/brq"
+	"treedb.dev/internal/crypto"
 	"treedb.dev/internal/mappedresource"
 	"treedb.dev/internal/memtable"
 	"treedb.dev/internal/quantizedasset"
@@ -250,6 +251,16 @@ func (c *Collection) acquireCollectionVectorIndexPreparedSearchAtIdentity(opts V
 }
 
 func (c *Collection) acquireCollectionVectorIndexPreparedSearchAtIdentityWithPin(opts VectorIndexSearchOptions, slot collectionVectorIndexPreparedSearchCacheSlot, build func() (*collectionVectorIndexPreparedSearch, VectorIndexSearchResponse, error), database *backenddb.DB, commitSeq, systemRoot uint64, identity nativeColumnGraphPreparedIdentity, pin bool) (*collectionVectorIndexPreparedSearch, VectorIndexSearchResponse, collectionVectorIndexPreparedSearchAcquireStats, error) {
+	var buildWithPolicy func(*crypto.FrameCipher, bool, columnAssetCipherStamp) (*collectionVectorIndexPreparedSearch, VectorIndexSearchResponse, error)
+	if build != nil {
+		buildWithPolicy = func(*crypto.FrameCipher, bool, columnAssetCipherStamp) (*collectionVectorIndexPreparedSearch, VectorIndexSearchResponse, error) {
+			return build()
+		}
+	}
+	return c.acquireCollectionVectorIndexPreparedSearchAtIdentityWithPinAndPolicy(opts, slot, buildWithPolicy, database, commitSeq, systemRoot, identity, pin)
+}
+
+func (c *Collection) acquireCollectionVectorIndexPreparedSearchAtIdentityWithPinAndPolicy(opts VectorIndexSearchOptions, slot collectionVectorIndexPreparedSearchCacheSlot, build func(*crypto.FrameCipher, bool, columnAssetCipherStamp) (*collectionVectorIndexPreparedSearch, VectorIndexSearchResponse, error), database *backenddb.DB, commitSeq, systemRoot uint64, identity nativeColumnGraphPreparedIdentity, pin bool) (*collectionVectorIndexPreparedSearch, VectorIndexSearchResponse, collectionVectorIndexPreparedSearchAcquireStats, error) {
 	var response VectorIndexSearchResponse
 	var acquireStats collectionVectorIndexPreparedSearchAcquireStats
 	if database == nil || database.IsClosing() || (c.manager != nil && c.manager.isClosing()) {
@@ -261,7 +272,7 @@ func (c *Collection) acquireCollectionVectorIndexPreparedSearchAtIdentityWithPin
 				return nil, response, acquireStats, err
 			}
 		}
-		_, _, cipherStamp := resolveHandleColumnAssetCipherWithStamp(database)
+		cipher, cipherBound, cipherStamp := resolveHandleColumnAssetCipherWithStamp(database)
 		// Fast path: check for a valid, already-built cache entry under RLock
 		// so concurrent searches do not serialize on vectorBufferedSearchMu.
 		c.vectorBufferedSearchMu.RLock()
@@ -384,9 +395,9 @@ func (c *Collection) acquireCollectionVectorIndexPreparedSearchAtIdentityWithPin
 		var buildResponse VectorIndexSearchResponse
 		var buildErr error
 		if build != nil {
-			prepared, buildResponse, buildErr = build()
+			prepared, buildResponse, buildErr = build(cipher, cipherBound, cipherStamp)
 		} else {
-			prepared, buildResponse, buildErr = c.openCollectionVectorIndexPreparedSearch(opts)
+			prepared, buildResponse, buildErr = c.openCollectionVectorIndexPreparedSearchWithCipher(opts, cipher, cipherBound, cipherStamp)
 		}
 		collectionVectorIndexPreparedSearchBuildHookForTest.mu.Lock()
 		afterBuild := collectionVectorIndexPreparedSearchBuildHookForTest.afterBuild
@@ -459,6 +470,11 @@ func (c *Collection) acquireCollectionVectorIndexPreparedSearchAtIdentityWithPin
 }
 
 func (c *Collection) openCollectionVectorIndexPreparedSearch(opts VectorIndexSearchOptions) (*collectionVectorIndexPreparedSearch, VectorIndexSearchResponse, error) {
+	cipher, cipherBound, cipherStamp := resolveHandleColumnAssetCipherWithStamp(c.db)
+	return c.openCollectionVectorIndexPreparedSearchWithCipher(opts, cipher, cipherBound, cipherStamp)
+}
+
+func (c *Collection) openCollectionVectorIndexPreparedSearchWithCipher(opts VectorIndexSearchOptions, cipher *crypto.FrameCipher, cipherBound bool, cipherStamp columnAssetCipherStamp) (*collectionVectorIndexPreparedSearch, VectorIndexSearchResponse, error) {
 	queryMode, err := normalizeVectorIndexSearchQueryMode(opts.QueryMode, opts.QuantizedIndexName, opts.QuantizedRerankCandidates, opts.TopK)
 	if err != nil {
 		return nil, VectorIndexSearchResponse{}, err
@@ -474,11 +490,11 @@ func (c *Collection) openCollectionVectorIndexPreparedSearch(opts VectorIndexSea
 	err = WithVectorPartitionStorageBarrierWithContextV1(opts.Context, c.db.Dir(), func() error {
 		var err error
 		if queryMode.quantized() {
-			prepared, response, err = c.openCollectionVectorIndexPreparedQuantizedSearch(opts, queryMode)
+			prepared, response, err = c.openCollectionVectorIndexPreparedQuantizedSearchWithCipher(opts, queryMode, cipher, cipherBound, cipherStamp)
 		} else {
 			// This cache has no snapshot/lazy document consumer: its mapped pack
 			// supplies physical lifetime protection after this acquisition gate.
-			prepared, response, err = c.openCollectionVectorIndexPreparedExactSearch(opts)
+			prepared, response, err = c.openCollectionVectorIndexPreparedExactSearchWithCipher(opts, cipher, cipherBound, cipherStamp)
 		}
 		return err
 	})
@@ -486,6 +502,11 @@ func (c *Collection) openCollectionVectorIndexPreparedSearch(opts VectorIndexSea
 }
 
 func (c *Collection) openCollectionVectorIndexPreparedExactSearch(opts VectorIndexSearchOptions) (*collectionVectorIndexPreparedSearch, VectorIndexSearchResponse, error) {
+	cipher, cipherBound, cipherStamp := resolveHandleColumnAssetCipherWithStamp(c.db)
+	return c.openCollectionVectorIndexPreparedExactSearchWithCipher(opts, cipher, cipherBound, cipherStamp)
+}
+
+func (c *Collection) openCollectionVectorIndexPreparedExactSearchWithCipher(opts VectorIndexSearchOptions, cipher *crypto.FrameCipher, cipherBound bool, cipherStamp columnAssetCipherStamp) (*collectionVectorIndexPreparedSearch, VectorIndexSearchResponse, error) {
 	var response VectorIndexSearchResponse
 	if c == nil {
 		return nil, response, errCollectionNil
@@ -523,7 +544,7 @@ func (c *Collection) openCollectionVectorIndexPreparedExactSearch(opts VectorInd
 		return nil, response, fmt.Errorf("%w: vector index %q SearchVectorIndexWithBuffer uses unsupported metric %q", ErrVectorIndexSearchUnavailable, def.Name, def.Metric)
 	}
 
-	readerDef, graph, view, err := c.columnVectorGraphPhysicalRowReaderSnapshotViewAtSnapshot(def.Name, snap)
+	readerDef, graph, view, err := c.columnVectorGraphPhysicalRowReaderSnapshotViewAtSnapshotWithOwnerAndCipher(def.Name, snap, nil, cipher, cipherBound, cipherStamp)
 	if err != nil {
 		status, statusErr := c.columnGraphVectorIndexStatusAtSnapshot(def.Name, snap)
 		if statusErr != nil {
@@ -567,14 +588,23 @@ func (c *Collection) validateCollectionVectorIndexPreparedExactSearchView(opts V
 	if !columnVectorGraphDocumentIDProviderPresent(view.VectorIndexState) {
 		return "", response, fmt.Errorf("%w: vector index %q SearchVectorIndexWithBuffer requires vector-index document-id state for no-document result IDs; rebuild the vector index", ErrVectorIndexSearchUnavailable, def.Name)
 	}
-	if err := validateColumnVectorGraphDocumentIDStateAssetPayloadWithCipher(c.db.ColumnAssetRootDir(), readerCatalog.meta.Name, *readerCatalog.meta.Options.ColumnStore, def, graph, view.VectorIndexState, handleColumnAssetCipher(c.db)); err != nil {
+	if err := validateColumnVectorGraphDocumentIDStateAssetPayloadWithCipher(c.db.ColumnAssetRootDir(), readerCatalog.meta.Name, *readerCatalog.meta.Options.ColumnStore, def, graph, view.VectorIndexState, func() *crypto.FrameCipher {
+		if view.cipherBound {
+			return view.cipher
+		}
+		return handleColumnAssetCipher(c.db)
+	}()); err != nil {
 		return "", response, fmt.Errorf("%w: vector index %q SearchVectorIndexWithBuffer requires valid vector-index document-id state for no-document result IDs; rebuild the vector index", ErrVectorIndexSearchUnavailable, def.Name)
 	}
 	return key, response, nil
 }
 
 func (c *Collection) openCollectionVectorIndexPreparedExactSearchPack(def VectorIndexDefinition, graph columnVectorGraphManifestSnapshot, view columnPhysicalScanSnapshotView, commitSeq, systemRoot uint64, key string, response VectorIndexSearchResponse) (*collectionVectorIndexPreparedSearch, VectorIndexSearchResponse, error) {
-	pack, packStatus, packOpenNanos, packErr := c.openColumnHNSWSearchPackPreparedViewForReader(view.Catalog.meta.Name, *view.Catalog.meta.Options.ColumnStore, def, graph, view.VectorIndexState)
+	packCipher, packCipherBound := view.cipher, view.cipherBound
+	if !packCipherBound {
+		packCipher, packCipherBound = resolveHandleColumnAssetCipher(c.db)
+	}
+	pack, packStatus, packOpenNanos, packErr := c.openColumnHNSWSearchPackPreparedViewForReaderWithCipherBound(view.Catalog.meta.Name, *view.Catalog.meta.Options.ColumnStore, def, graph, view.VectorIndexState, packCipher, packCipherBound)
 	if packErr != nil {
 		response.Stats = VectorIndexSearchStats{}
 		vectorIndexSearchRouteStatsForHNSWSearchPackFastStatus(vectorIndexSearchRouteStats{}, columnHNSWSearchPackPreparedStatusInvalid).apply(&response.Stats)
@@ -613,6 +643,11 @@ func collectionVectorIndexPreparedSearchCacheKey(collection string, namespace st
 }
 
 func (c *Collection) openCollectionVectorIndexPreparedQuantizedSearch(opts VectorIndexSearchOptions, queryMode columnVectorGraphNativeSearchQueryMode) (*collectionVectorIndexPreparedSearch, VectorIndexSearchResponse, error) {
+	cipher, cipherBound, cipherStamp := resolveHandleColumnAssetCipherWithStamp(c.db)
+	return c.openCollectionVectorIndexPreparedQuantizedSearchWithCipher(opts, queryMode, cipher, cipherBound, cipherStamp)
+}
+
+func (c *Collection) openCollectionVectorIndexPreparedQuantizedSearchWithCipher(opts VectorIndexSearchOptions, queryMode columnVectorGraphNativeSearchQueryMode, cipher *crypto.FrameCipher, cipherBound bool, cipherStamp columnAssetCipherStamp) (*collectionVectorIndexPreparedSearch, VectorIndexSearchResponse, error) {
 	var response VectorIndexSearchResponse
 	if c == nil {
 		return nil, response, errCollectionNil
@@ -657,7 +692,7 @@ func (c *Collection) openCollectionVectorIndexPreparedQuantizedSearch(opts Vecto
 		return nil, response, fmt.Errorf("%w: vector index %q SearchVectorIndexWithBuffer quantized mode uses unsupported metric %q", ErrVectorIndexSearchUnavailable, def.Name, def.Metric)
 	}
 
-	readerDef, graph, view, err := c.columnVectorGraphPhysicalRowReaderSnapshotViewAtSnapshotWithOwner(def.Name, snap, &lifecyclePin)
+	readerDef, graph, view, err := c.columnVectorGraphPhysicalRowReaderSnapshotViewAtSnapshotWithOwnerAndCipher(def.Name, snap, &lifecyclePin, cipher, cipherBound, cipherStamp)
 	if err != nil {
 		status, statusErr := c.columnGraphVectorIndexStatusAtSnapshot(def.Name, snap)
 		if statusErr != nil {
@@ -682,11 +717,11 @@ func (c *Collection) openCollectionVectorIndexPreparedQuantizedSearch(opts Vecto
 	if !columnVectorGraphDocumentIDProviderPresent(view.VectorIndexState) {
 		return nil, response, fmt.Errorf("%w: vector index %q SearchVectorIndexWithBuffer quantized mode requires vector-index document-id state for no-document result IDs; rebuild the vector index", ErrVectorIndexSearchUnavailable, def.Name)
 	}
-	if err := validateColumnVectorGraphDocumentIDStateAssetPayloadWithCipher(c.db.ColumnAssetRootDir(), readerCatalog.meta.Name, *readerCatalog.meta.Options.ColumnStore, def, graph, view.VectorIndexState, handleColumnAssetCipher(c.db)); err != nil {
+	if err := validateColumnVectorGraphDocumentIDStateAssetPayloadWithCipher(c.db.ColumnAssetRootDir(), readerCatalog.meta.Name, *readerCatalog.meta.Options.ColumnStore, def, graph, view.VectorIndexState, cipher); err != nil {
 		return nil, response, fmt.Errorf("%w: vector index %q SearchVectorIndexWithBuffer quantized mode requires valid vector-index document-id state for no-document result IDs; rebuild the vector index", ErrVectorIndexSearchUnavailable, def.Name)
 	}
 
-	reader, err := c.openColumnVectorGraphPhysicalRowReaderAtSnapshot(def.Name, snap, columnVectorGraphPhysicalRowReaderOptions{MaxDecodedBlocks: opts.MaxDecodedBlocks, UseResourceQuantizedAssets: true})
+	reader, err := c.openColumnVectorGraphPhysicalRowReaderAtSnapshotWithCipher(def.Name, snap, columnVectorGraphPhysicalRowReaderOptions{MaxDecodedBlocks: opts.MaxDecodedBlocks, UseResourceQuantizedAssets: true}, cipher, cipherBound, cipherStamp)
 	if err != nil {
 		status, statusErr := c.columnGraphVectorIndexStatusAtSnapshot(def.Name, snap)
 		if statusErr != nil {

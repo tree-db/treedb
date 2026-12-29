@@ -152,6 +152,11 @@ func (c *Collection) newColumnVectorGraphTypedColumnVectorSource(catalog *collec
 		return nil, fmt.Errorf("%w: column_graph typed-column vector source over sorted typed_column_part assets is deferred", ErrColumnQueryPlanUnsupported)
 	}
 
+	sourceCipher := reader.cipher
+	sourceCipherBound := reader.cipherBound
+	if !sourceCipherBound {
+		sourceCipher, sourceCipherBound = resolveHandleColumnAssetCipher(c.db)
+	}
 	locations := make([]columnVectorGraphTypedColumnVectorLocation, graph.RowCount)
 	physicalRowsByGeneration, physicalPartByGeneration, err := columnVectorGraphTypedColumnPhysicalRowsByGenerationFromRefs(physicalRefs)
 	if err != nil {
@@ -200,7 +205,7 @@ func (c *Collection) newColumnVectorGraphTypedColumnVectorSource(catalog *collec
 		if len(graphIDs) != graph.RowCount {
 			return nil, fmt.Errorf("collections: column_graph %q typed-column vector source graph ids=%d want row_count=%d", graph.IndexName, len(graphIDs), graph.RowCount)
 		}
-		physicalLocations, scannedRowsByGeneration, err := c.columnVectorGraphTypedColumnPhysicalLocations(catalog.meta.Name, cfg, physicalRefs)
+		physicalLocations, scannedRowsByGeneration, err := c.columnVectorGraphTypedColumnPhysicalLocationsWithCipher(catalog.meta.Name, cfg, physicalRefs, sourceCipher, sourceCipherBound)
 		if err != nil {
 			return nil, err
 		}
@@ -242,7 +247,7 @@ func (c *Collection) newColumnVectorGraphTypedColumnVectorSource(catalog *collec
 		if !ok {
 			return nil, fmt.Errorf("collections: column_graph %q typed-column vector source missing physical rows for generation=%d", graph.IndexName, generation)
 		}
-		part, decodedBytes, loadErr := c.loadColumnVectorGraphTypedColumnVectorPartWithSourceAccess(catalog.meta.Name, cfg, typedRef, physicalRows, field, adapterColumn, source.manager, reader.sourceAccess)
+		part, decodedBytes, loadErr := loadColumnVectorGraphTypedColumnVectorPartAtRootWithCipherBound(c.db.ColumnAssetRootDir(), catalog.meta.Name, cfg, typedRef, physicalRows, field, adapterColumn, source.manager, reader.sourceAccess, sourceCipher, sourceCipherBound)
 		if loadErr != nil {
 			return nil, fmt.Errorf("collections: column_graph %q typed-column vector source load generation=%d part_id=%d: %w", graph.IndexName, typedRef.Ref.Generation, typedRef.Ref.PartID, loadErr)
 		}
@@ -360,6 +365,11 @@ func columnVectorGraphTypedColumnPhysicalRowsByGenerationFromRefs(refs []columnM
 }
 
 func (c *Collection) columnVectorGraphTypedColumnPhysicalLocations(collection string, cfg ColumnStoreConfig, refs []columnManifestAssetRefForScan) (map[string]columnVectorGraphTypedColumnPhysicalLocation, map[uint64]int, error) {
+	cipher, bound := resolveHandleColumnAssetCipher(c.db)
+	return c.columnVectorGraphTypedColumnPhysicalLocationsWithCipher(collection, cfg, refs, cipher, bound)
+}
+
+func (c *Collection) columnVectorGraphTypedColumnPhysicalLocationsWithCipher(collection string, cfg ColumnStoreConfig, refs []columnManifestAssetRefForScan, cipher *crypto.FrameCipher, cipherBound bool) (map[string]columnVectorGraphTypedColumnPhysicalLocation, map[uint64]int, error) {
 	if len(refs) == 0 {
 		return nil, nil, errors.New("collections: column_graph typed-column vector source missing physical row refs")
 	}
@@ -372,7 +382,7 @@ func (c *Collection) columnVectorGraphTypedColumnPhysicalLocations(collection st
 	if err != nil {
 		return nil, nil, err
 	}
-	readCache.setCipherBound(resolveHandleColumnAssetCipher(c.db))
+	readCache.setCipherBound(cipher, cipherBound)
 	// The scan only retains row locations.  View each physical image directly so
 	// a large insert part is never copied into the rebuild heap.
 	readCache.returnViews = true

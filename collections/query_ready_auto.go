@@ -70,6 +70,7 @@ type queryReadyAutoCacheState struct {
 	detached          bool
 	valid             bool
 	identity          ColumnStoreCacheIdentity
+	cipherStamp       columnAssetCipherStamp
 	baseIdentity      ColumnStoreCacheIdentity
 	baseGen           uint64
 	baseAsset         *queryReadySharedAsset
@@ -133,6 +134,7 @@ func (c *Collection) closeQueryReadyAutoCache() error {
 	state.detached = true
 	state.valid = false
 	state.identity = ColumnStoreCacheIdentity{}
+	state.cipherStamp = columnAssetCipherStamp{}
 	state.baseIdentity = ColumnStoreCacheIdentity{}
 	state.baseGen = 0
 	state.baseAsset = nil
@@ -294,7 +296,7 @@ func (c *Collection) ensureQueryReadyColumnGeneration(ctx context.Context, opts 
 		return files.lifetime.release, nil
 	}
 
-	if state.valid && state.identity == identity {
+	if state.valid && state.identity == identity && state.cipherStamp == view.cipherStamp {
 		files := cloneQueryReadyAutoFiles(state.files)
 		releaseFn, pinErr := pinFilesLocked(files)
 		if pinErr != nil {
@@ -310,6 +312,7 @@ func (c *Collection) ensureQueryReadyColumnGeneration(ctx context.Context, opts 
 	}
 
 	baseReusable := state.valid && state.baseAsset != nil &&
+		state.cipherStamp == view.cipherStamp &&
 		state.baseIdentity.Collection == identity.Collection &&
 		state.baseIdentity.SchemaHash == identity.SchemaHash &&
 		state.baseIdentity.ManifestRootName == identity.ManifestRootName &&
@@ -343,7 +346,7 @@ func (c *Collection) ensureQueryReadyColumnGeneration(ctx context.Context, opts 
 					allDeltaDescs := append(append([]typedcolumn.QueryReadyGenerationFile(nil), state.deltaDescriptors...), newDescs...)
 					deltaStats.TotalTime = time.Since(started)
 					files, err := c.installQueryReadyAutoSnapshotLocked(
-						state, identity, key, state.baseIdentity, state.baseGen, state.baseAsset, state.baseFile, state.baseDescriptor, state.baseParts, state.baseNextPrimaryID,
+						state, identity, view.cipherStamp, key, state.baseIdentity, state.baseGen, state.baseAsset, state.baseFile, state.baseDescriptor, state.baseParts, state.baseNextPrimaryID,
 						allDeltas, allDeltaFiles, allDeltaDescs, state.deltaPartCount+len(newRefs), identity.ManifestGeneration, nextPrimaryID, false, deltaStats,
 					)
 					if err == nil {
@@ -378,7 +381,7 @@ func (c *Collection) ensureQueryReadyColumnGeneration(ctx context.Context, opts 
 				if deltaErr == nil {
 					deltaStats.TotalTime = time.Since(started)
 					files, err := c.installQueryReadyAutoSnapshotLocked(
-						state, identity, key, state.baseIdentity, state.baseGen, state.baseAsset, state.baseFile, state.baseDescriptor, state.baseParts, state.baseNextPrimaryID,
+						state, identity, view.cipherStamp, key, state.baseIdentity, state.baseGen, state.baseAsset, state.baseFile, state.baseDescriptor, state.baseParts, state.baseNextPrimaryID,
 						newAssets, newFiles, newDescs, len(tailRefs), identity.ManifestGeneration, nextPrimaryID, true, deltaStats,
 					)
 					if err == nil {
@@ -417,7 +420,7 @@ func (c *Collection) ensureQueryReadyColumnGeneration(ctx context.Context, opts 
 		applyQueryReadyBuildStats(&stats, prepared.Stats)
 		stats.TotalTime = time.Since(started)
 		files, err := c.installQueryReadyAutoSnapshotLocked(
-			state, identity, key, identity, identity.ManifestGeneration, baseAsset, baseFile, baseDesc, baseParts, nextPrimaryID,
+			state, identity, view.cipherStamp, key, identity, identity.ManifestGeneration, baseAsset, baseFile, baseDesc, baseParts, nextPrimaryID,
 			nil, nil, nil, 0, 0, nextPrimaryID, false, stats,
 		)
 		if err != nil {
@@ -485,7 +488,7 @@ func (c *Collection) ensureQueryReadyColumnGeneration(ctx context.Context, opts 
 	stats.BuildTime += deltaStats.BuildTime
 	stats.TotalTime = time.Since(started)
 	files, err := c.installQueryReadyAutoSnapshotLocked(
-		state, identity, key, identity, baseGen, baseAsset, baseFile, baseDesc, baseParts, baseNextPrimaryID,
+		state, identity, view.cipherStamp, key, identity, baseGen, baseAsset, baseFile, baseDesc, baseParts, baseNextPrimaryID,
 		deltaAssets, deltaFiles, deltaDescs, len(deltaRefs), identity.ManifestGeneration, nextPrimaryID, true, stats,
 	)
 	if err != nil {
@@ -505,6 +508,7 @@ func (c *Collection) ensureQueryReadyColumnGeneration(ctx context.Context, opts 
 func (c *Collection) installQueryReadyAutoSnapshotLocked(
 	state *queryReadyAutoCacheState,
 	identity ColumnStoreCacheIdentity,
+	cipherStamp columnAssetCipherStamp,
 	key typedcolumn.QueryReadyGenerationOpenKey,
 	baseIdentity ColumnStoreCacheIdentity,
 	baseGen uint64,
@@ -593,6 +597,7 @@ func (c *Collection) installQueryReadyAutoSnapshotLocked(
 
 	state.valid = true
 	state.identity = identity
+	state.cipherStamp = cipherStamp
 	state.baseIdentity = baseIdentity
 	state.baseGen = baseGen
 	state.baseAsset = baseAsset

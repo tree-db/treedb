@@ -2515,7 +2515,11 @@ func (c *Collection) prepareColumnVectorGraphQuantizedAssetsForReader(graphReade
 	if c == nil || c.db == nil || graphReader == nil || graphReader.skipQuantizedAssets || graphReader.catalog == nil || graphReader.catalog.meta.Options.ColumnStore == nil || len(graphReader.def.QuantizedIndexes) == 0 || !view.VectorIndexStateFound {
 		return
 	}
-	graphReader.quantizedAssetStatus = loadColumnVectorGraphQuantizedAssetsForReaderWithCipher(c.db.ColumnAssetRootDir(), graphReader.catalog.meta.Name, *graphReader.catalog.meta.Options.ColumnStore, graphReader.def, graphReader.graph, view.VectorIndexState, graphReader.useResourceQuantizedAssets, handleColumnAssetCipher(c.db))
+	cipher := view.cipher
+	if !view.cipherBound {
+		cipher = handleColumnAssetCipher(c.db)
+	}
+	graphReader.quantizedAssetStatus = loadColumnVectorGraphQuantizedAssetsForReaderWithCipher(c.db.ColumnAssetRootDir(), graphReader.catalog.meta.Name, *graphReader.catalog.meta.Options.ColumnStore, graphReader.def, graphReader.graph, view.VectorIndexState, graphReader.useResourceQuantizedAssets, cipher)
 }
 
 func loadColumnVectorGraphQuantizedAssetsForReader(rootDir, collection string, cfg ColumnStoreConfig, def VectorIndexDefinition, graph columnVectorGraphManifestSnapshot, state columnVectorIndexStateSnapshot, useResourceScalarU8 bool) map[string]columnVectorGraphQuantizedAssetLoadStatus {

@@ -16,6 +16,7 @@ import (
 	"unsafe"
 
 	internalcrc "treedb.dev/internal/crc"
+	"treedb.dev/internal/crypto"
 	"treedb.dev/internal/mappedresource"
 	"treedb.dev/internal/remotecolumn"
 )
@@ -165,9 +166,18 @@ func (c *Collection) openColumnHNSWSearchPackPreparedViewForReader(collection st
 	return c.openColumnHNSWSearchPackPreparedViewForReaderWithSourceAccess(collection, cfg, def, graph, state, nil)
 }
 
+func (c *Collection) openColumnHNSWSearchPackPreparedViewForReaderWithCipherBound(collection string, cfg ColumnStoreConfig, def VectorIndexDefinition, graph columnVectorGraphManifestSnapshot, state columnVectorIndexStateSnapshot, cipher *crypto.FrameCipher, cipherBound bool) (*columnHNSWSearchPackPreparedView, columnHNSWSearchPackPreparedStatus, uint64, error) {
+	return c.openColumnHNSWSearchPackPreparedViewForReaderWithSourceAccessAndCipherBound(collection, cfg, def, graph, state, nil, cipher, cipherBound)
+}
+
 func (c *Collection) openColumnHNSWSearchPackPreparedViewForReaderWithSourceAccess(collection string, cfg ColumnStoreConfig, def VectorIndexDefinition, graph columnVectorGraphManifestSnapshot, state columnVectorIndexStateSnapshot, access *columnVectorGraphSourceAccess) (*columnHNSWSearchPackPreparedView, columnHNSWSearchPackPreparedStatus, uint64, error) {
+	packCipher, packCipherBound := resolveHandleColumnAssetCipher(c.db)
+	return c.openColumnHNSWSearchPackPreparedViewForReaderWithSourceAccessAndCipherBound(collection, cfg, def, graph, state, access, packCipher, packCipherBound)
+}
+
+func (c *Collection) openColumnHNSWSearchPackPreparedViewForReaderWithSourceAccessAndCipherBound(collection string, cfg ColumnStoreConfig, def VectorIndexDefinition, graph columnVectorGraphManifestSnapshot, state columnVectorIndexStateSnapshot, access *columnVectorGraphSourceAccess, packCipher *crypto.FrameCipher, packCipherBound bool) (*columnHNSWSearchPackPreparedView, columnHNSWSearchPackPreparedStatus, uint64, error) {
 	start := time.Now()
-	view, status, err := c.openColumnHNSWSearchPackPreparedViewForReaderNoTimerWithSourceAccess(collection, cfg, def, graph, state, access)
+	view, status, err := c.openColumnHNSWSearchPackPreparedViewForReaderNoTimerWithSourceAccessAndCipherBound(collection, cfg, def, graph, state, access, packCipher, packCipherBound)
 	elapsedNanos := time.Since(start).Nanoseconds()
 	if elapsedNanos < 0 {
 		elapsedNanos = 0
@@ -189,6 +199,11 @@ func (c *Collection) openColumnHNSWSearchPackPreparedViewForReaderNoTimer(collec
 }
 
 func (c *Collection) openColumnHNSWSearchPackPreparedViewForReaderNoTimerWithSourceAccess(collection string, cfg ColumnStoreConfig, def VectorIndexDefinition, graph columnVectorGraphManifestSnapshot, state columnVectorIndexStateSnapshot, access *columnVectorGraphSourceAccess) (*columnHNSWSearchPackPreparedView, columnHNSWSearchPackPreparedStatus, error) {
+	packCipher, packCipherBound := resolveHandleColumnAssetCipher(c.db)
+	return c.openColumnHNSWSearchPackPreparedViewForReaderNoTimerWithSourceAccessAndCipherBound(collection, cfg, def, graph, state, access, packCipher, packCipherBound)
+}
+
+func (c *Collection) openColumnHNSWSearchPackPreparedViewForReaderNoTimerWithSourceAccessAndCipherBound(collection string, cfg ColumnStoreConfig, def VectorIndexDefinition, graph columnVectorGraphManifestSnapshot, state columnVectorIndexStateSnapshot, access *columnVectorGraphSourceAccess, packCipher *crypto.FrameCipher, packCipherBound bool) (*columnHNSWSearchPackPreparedView, columnHNSWSearchPackPreparedStatus, error) {
 	asset, found, err := findColumnHNSWSearchPackStateAsset(state)
 	if err != nil {
 		return nil, columnHNSWSearchPackPreparedStatusInvalid, err
@@ -236,7 +251,6 @@ func (c *Collection) openColumnHNSWSearchPackPreparedViewForReaderNoTimerWithSou
 	if err != nil {
 		return nil, columnHNSWSearchPackPreparedStatusInvalid, err
 	}
-	packCipher, packCipherBound := resolveHandleColumnAssetCipher(c.db)
 	view, err := newColumnHNSWSearchPackPreparedViewFromHandle(manager, handle, columnHNSWSearchPackDecodeOptions{
 		DecryptRootDir:     c.db.ColumnAssetRootDir(),
 		DecryptCipher:      packCipher,

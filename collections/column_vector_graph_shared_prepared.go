@@ -299,10 +299,16 @@ type columnVectorGraphSharedPreparedSearchCacheSnapshot struct {
 }
 
 func (c *Collection) acquireColumnVectorGraphSharedPreparedSearch(key string, build func() (*columnVectorGraphSharedPreparedSearch, error)) (*columnVectorGraphSharedPreparedSearchRef, error) {
-	k := genericColumnVectorGraphSharedPreparedSearchKey(key)
+	var stamp columnAssetCipherStamp
 	if c != nil && c.db != nil {
-		_, _, k.cipherStamp = resolveHandleColumnAssetCipherWithStamp(c.db)
+		_, _, stamp = resolveHandleColumnAssetCipherWithStamp(c.db)
 	}
+	return c.acquireColumnVectorGraphSharedPreparedSearchWithCipherStamp(key, stamp, build)
+}
+
+func (c *Collection) acquireColumnVectorGraphSharedPreparedSearchWithCipherStamp(key string, cipherStamp columnAssetCipherStamp, build func() (*columnVectorGraphSharedPreparedSearch, error)) (*columnVectorGraphSharedPreparedSearchRef, error) {
+	k := genericColumnVectorGraphSharedPreparedSearchKey(key)
+	k.cipherStamp = cipherStamp
 	return c.acquireColumnVectorGraphSharedPreparedSearchWithContext(context.Background(), k, build)
 }
 

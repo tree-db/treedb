@@ -2258,3 +2258,341 @@ func TestQueryReadyStreamingEncryptionAdmissionBudget(t *testing.T) {
 		t.Fatal("expected overflow error for huge plainOutputBytes")
 	}
 }
+
+func openEncryptedColumnGraphCollectionForTOCTOUTest(t *testing.T, keyID uint32, keyByte byte) (*backenddb.DB, *Collection, VectorIndexDefinition, *crypto.FrameCipher) {
+	t.Helper()
+	dir := t.TempDir()
+	if err := backenddb.SaveFormatConfig(dir, backenddb.FormatConfig{RequiredFeatures: []string{backenddb.RequiredFeatureCommandWALV1}}); err != nil {
+		t.Fatalf("SaveFormatConfig: %v", err)
+	}
+	d := openCollectionCommandWALDB(t, dir)
+	fc, err := crypto.NewFrameCipher(testTCAKeyRing(t, keyID, keyByte))
+	if err != nil {
+		_ = d.Close()
+		t.Fatal(err)
+	}
+	RegisterColumnAssetCipher(d.ColumnAssetRootDir(), fc)
+	dims, m := 8, 16
+	def := columnGraphRebuildVectorIndexDefinitionV2A(dims, m)
+	mgr := NewCollectionManager(d)
+	if _, err := mgr.CreateCollection(&CollectionMeta{
+		Name: "docs",
+		Options: CollectionOptions{
+			DocumentFormat: DocumentFormatJSON,
+			ColumnStore:    columnGraphTypedColumnVectorStoreConfig1782(dims),
+		},
+		VectorIndexes: []VectorIndexDefinition{def},
+	}); err != nil {
+		UnregisterColumnAssetCipher(d.ColumnAssetRootDir())
+		_ = d.Close()
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection("docs")
+	if err != nil {
+		UnregisterColumnAssetCipher(d.ColumnAssetRootDir())
+		_ = d.Close()
+		t.Fatalf("OpenCollection: %v", err)
+	}
+	rows := columnGraphRebuildSyntheticRowsV2A(32, dims)
+	insertColumnGraphRebuildRowsV2A(t, col, rows)
+	if _, err := col.RebuildVectorIndex(def.Name); err != nil {
+		UnregisterColumnAssetCipher(d.ColumnAssetRootDir())
+		_ = d.Close()
+		t.Fatalf("RebuildVectorIndex: %v", err)
+	}
+	return d, col, def, fc
+}
+
+func TestSharedGraphHolderCipherPolicyNoTOCTOU(t *testing.T) {
+	requireTypedGraphPreparedHolderTest(t)
+	dir := t.TempDir()
+	if err := backenddb.SaveFormatConfig(dir, backenddb.FormatConfig{RequiredFeatures: []string{backenddb.RequiredFeatureCommandWALV1}}); err != nil {
+		t.Fatalf("SaveFormatConfig: %v", err)
+	}
+	d := openCollectionCommandWALDB(t, dir)
+	defer func() { _ = d.Close() }()
+	fc, err := crypto.NewFrameCipher(testTCAKeyRing(t, 151, 0x61))
+	if err != nil {
+		t.Fatal(err)
+	}
+	RegisterColumnAssetCipher(d.ColumnAssetRootDir(), fc)
+	registered := true
+	defer func() {
+		if registered {
+			UnregisterColumnAssetCipher(d.ColumnAssetRootDir())
+		}
+	}()
+
+	meta := typedMinimaCollectionMeta()
+	meta.VectorIndexes[0].M = 16
+	mgr := NewCollectionManager(d)
+	if _, err := mgr.CreateCollection(&meta); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection(meta.Name)
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+	const n = 32
+	ids, retained := make([][]byte, n), make([][]byte, n)
+	columns := []TypedColumnBatch{{Name: "embedding"}, {Name: "content"}, {Name: "user"}, {Name: "path"}}
+	for i := range n {
+		ids[i] = []byte(fmt.Sprintf("row-%05d", i))
+		retained[i] = []byte(fmt.Sprintf(`{"id":%q}`, ids[i]))
+		columns[0].Float32Vectors = append(columns[0].Float32Vectors, vectorBenchmarkEmbedding(i, 8))
+		columns[1].Strings = append(columns[1].Strings, "content")
+		columns[2].Strings = append(columns[2].Strings, fmt.Sprintf("%05d", i))
+		columns[3].Strings = append(columns[3].Strings, "source")
+	}
+	if _, _, err := col.InsertTypedBatchWithStats(ids, retained, columns); err != nil {
+		t.Fatalf("InsertTypedBatchWithStats: %v", err)
+	}
+	if _, err := col.RebuildVectorIndex("embedding_graph"); err != nil {
+		t.Fatalf("RebuildVectorIndex: %v", err)
+	}
+
+	limits := typedGraphOverlapLimits()
+	installTypedGraphServingStateForInternalTest(t, col, "embedding_graph", limits)
+	state := col.collectionSchemaCoordinator().typedPublication.Load()
+	if state == nil || state.servingBase == nil {
+		t.Fatal("missing serving base")
+	}
+
+	// Remove the explicit cipher so the pre-build sample is bound-nil (zero stamp).
+	UnregisterColumnAssetCipher(d.ColumnAssetRootDir())
+	registered = false
+
+	// Inject a temporary registration between stamp sampling and source opening.
+	hookRan := false
+	typedGraphServingBuildHookForTest.mu.Lock()
+	typedGraphServingBuildHookForTest.beforeBuild = func() {
+		hookRan = true
+		RegisterColumnAssetCipher(d.ColumnAssetRootDir(), fc)
+		registered = true
+	}
+	typedGraphServingBuildHookForTest.mu.Unlock()
+	defer func() {
+		typedGraphServingBuildHookForTest.mu.Lock()
+		typedGraphServingBuildHookForTest.beforeBuild = nil
+		typedGraphServingBuildHookForTest.mu.Unlock()
+	}()
+
+	cap, _, _, err := state.servingBase.acquireServingHolder(context.Background(), col, state.servingRefs, "toctou-serving-test", limits.Physical)
+	if cap != nil {
+		_ = cap.Close()
+	}
+	if !hookRan {
+		t.Fatal("expected typedGraphServingBuildHookForTest.beforeBuild to run")
+	}
+	if err == nil {
+		t.Fatal("expected serving holder build to fail under pre-registration bound-nil policy despite concurrent registration")
+	}
+
+	// Remove the temporary registration and verify no holder was poisoned under the zero stamp.
+	if registered {
+		UnregisterColumnAssetCipher(d.ColumnAssetRootDir())
+		registered = false
+	}
+	if snap := col.columnVectorGraphSharedPreparedSearchCacheSnapshot(); snap.Entries != 0 || snap.Refs != 0 {
+		t.Fatalf("expected empty serving holder cache after TOCTOU rejection, got %+v", snap)
+	}
+	typedGraphServingBuildHookForTest.mu.Lock()
+	typedGraphServingBuildHookForTest.beforeBuild = nil
+	typedGraphServingBuildHookForTest.mu.Unlock()
+	if cap2, _, _, err2 := state.servingBase.acquireServingHolder(context.Background(), col, state.servingRefs, "toctou-serving-recheck", limits.Physical); err2 == nil {
+		_ = cap2.Close()
+		t.Fatal("expected serving holder lookup without cipher to fail")
+	}
+
+	// Positive control: registering the cipher BEFORE acquisition succeeds.
+	RegisterColumnAssetCipher(d.ColumnAssetRootDir(), fc)
+	registered = true
+	cap3, _, _, err3 := state.servingBase.acquireServingHolder(context.Background(), col, state.servingRefs, "toctou-serving-positive", limits.Physical)
+	if err3 != nil {
+		t.Fatalf("expected serving holder lookup with cipher registered before sampling to succeed: %v", err3)
+	}
+	if err := cap3.Close(); err != nil {
+		t.Fatalf("cap3.Close: %v", err)
+	}
+}
+
+func TestPreparedSearchCacheCipherPolicyNoTOCTOU(t *testing.T) {
+	d, col, def, fc := openEncryptedColumnGraphCollectionForTOCTOUTest(t, 152, 0x62)
+	defer func() { _ = d.Close() }()
+	registered := true
+	defer func() {
+		if registered {
+			UnregisterColumnAssetCipher(d.ColumnAssetRootDir())
+		}
+	}()
+
+	// Remove the explicit cipher so the pre-build sample is bound-nil (zero stamp).
+	UnregisterColumnAssetCipher(d.ColumnAssetRootDir())
+	registered = false
+
+	// Inject a temporary registration between stamp sampling and pack opening.
+	hookRan := false
+	collectionVectorIndexPreparedSearchBuildHookForTest.mu.Lock()
+	collectionVectorIndexPreparedSearchBuildHookForTest.fn = func(indexName string) {
+		if indexName == def.Name {
+			hookRan = true
+			RegisterColumnAssetCipher(d.ColumnAssetRootDir(), fc)
+			registered = true
+		}
+	}
+	collectionVectorIndexPreparedSearchBuildHookForTest.mu.Unlock()
+	defer func() {
+		collectionVectorIndexPreparedSearchBuildHookForTest.mu.Lock()
+		collectionVectorIndexPreparedSearchBuildHookForTest.fn = nil
+		collectionVectorIndexPreparedSearchBuildHookForTest.mu.Unlock()
+	}()
+
+	opts := VectorIndexSearchOptions{IndexName: def.Name, TopK: 4, Query: make([]float32, def.Dimensions)}
+	if _, _, _, err := col.acquireCollectionVectorIndexPreparedSearchWithPin(opts, false); err == nil {
+		t.Fatal("expected prepared search build to fail under pre-registration bound-nil policy despite concurrent registration")
+	}
+	if !hookRan {
+		t.Fatal("expected collectionVectorIndexPreparedSearchBuildHookForTest.fn to run")
+	}
+
+	// Remove the temporary registration and verify no entry was poisoned under the zero stamp.
+	if registered {
+		UnregisterColumnAssetCipher(d.ColumnAssetRootDir())
+		registered = false
+	}
+	col.vectorBufferedSearchMu.RLock()
+	entries := len(col.vectorBufferedSearch)
+	col.vectorBufferedSearchMu.RUnlock()
+	if entries != 0 {
+		t.Fatalf("expected empty vectorBufferedSearch cache after TOCTOU rejection, got %d entries", entries)
+	}
+	collectionVectorIndexPreparedSearchBuildHookForTest.mu.Lock()
+	collectionVectorIndexPreparedSearchBuildHookForTest.fn = nil
+	collectionVectorIndexPreparedSearchBuildHookForTest.mu.Unlock()
+	if _, _, _, err := col.acquireCollectionVectorIndexPreparedSearchWithPin(opts, false); err == nil {
+		t.Fatal("expected prepared search lookup without cipher to fail")
+	}
+
+	// Positive control: registering the cipher BEFORE acquisition succeeds.
+	RegisterColumnAssetCipher(d.ColumnAssetRootDir(), fc)
+	registered = true
+	if _, _, _, err := col.acquireCollectionVectorIndexPreparedSearchWithPin(opts, false); err != nil {
+		t.Fatalf("expected prepared search lookup with cipher registered before sampling to succeed: %v", err)
+	}
+}
+
+func TestQueryReadyAutoCacheInvalidatesOnCipherStampChange(t *testing.T) {
+	dir := t.TempDir()
+	if err := backenddb.SaveFormatConfig(dir, backenddb.FormatConfig{
+		RequiredFeatures: []string{backenddb.RequiredFeatureCommandWALV1},
+	}); err != nil {
+		t.Fatalf("SaveFormatConfig: %v", err)
+	}
+	d, err := backenddb.Open(backenddb.Options{Dir: dir})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = d.Close() }()
+	fc, err := crypto.NewFrameCipher(testTCAKeyRing(t, 153, 0x63))
+	if err != nil {
+		t.Fatal(err)
+	}
+	RegisterColumnAssetCipher(d.ColumnAssetRootDir(), fc)
+	registered := true
+	defer func() {
+		if registered {
+			UnregisterColumnAssetCipher(d.ColumnAssetRootDir())
+		}
+	}()
+
+	mgr := NewCollectionManager(d)
+	defer func() { _ = mgr.Close() }()
+	cfg := &ColumnStoreConfig{
+		Enabled:                 true,
+		RetainedPayload:         ColumnRetainedPayloadFull,
+		RetainedPayloadEncoding: ColumnRetainedPayloadEncodingJSON,
+		Columns: []ColumnStoreColumn{
+			{Name: "ts", Path: "ts", ValueType: ColumnStoreValueInt64, Owner: TypedStorageOwnerColumnPart},
+		},
+	}
+	if _, err := mgr.CreateCollection(&CollectionMeta{
+		Name:    "qr_cipher_stamp",
+		Options: CollectionOptions{DocumentFormat: DocumentFormatJSON, ColumnStore: cfg},
+	}); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection("qr_cipher_stamp")
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+	if _, err := col.InsertBatch(
+		[][]byte{[]byte("a"), []byte("b")},
+		[][]byte{[]byte(`{"ts":10}`), []byte(`{"ts":20}`)},
+	); err != nil {
+		t.Fatalf("InsertBatch(1): %v", err)
+	}
+
+	// Warm the auto cache under stamp1.
+	_, _, _, rel1, err := col.ensurePinnedQueryReadyFiles(context.Background(), QueryReadyColumnPreparationOptions{}, false)
+	if err != nil {
+		t.Fatalf("warm ensurePinnedQueryReadyFiles: %v", err)
+	}
+	if rel1 != nil {
+		_ = rel1()
+	}
+	state := queryReadyAutoStateFor(col)
+	state.mu.Lock()
+	base1 := state.baseAsset
+	stamp1 := state.cipherStamp
+	state.mu.Unlock()
+	if base1 == nil || stamp1 == (columnAssetCipherStamp{}) {
+		t.Fatalf("expected non-nil baseAsset and non-zero stamp1, got base=%p stamp=%+v", base1, stamp1)
+	}
+
+	// Unrelated registration MUST preserve cache reuse (same baseAsset).
+	unrelatedDir := t.TempDir()
+	RegisterColumnAssetCipher(unrelatedDir, fc)
+	_, _, _, rel2, err := col.ensurePinnedQueryReadyFiles(context.Background(), QueryReadyColumnPreparationOptions{}, false)
+	if err != nil {
+		UnregisterColumnAssetCipher(unrelatedDir)
+		t.Fatalf("unrelated ensurePinnedQueryReadyFiles: %v", err)
+	}
+	if rel2 != nil {
+		_ = rel2()
+	}
+	UnregisterColumnAssetCipher(unrelatedDir)
+	state.mu.Lock()
+	baseAfterUnrelated := state.baseAsset
+	state.mu.Unlock()
+	if baseAfterUnrelated != base1 {
+		t.Fatalf("expected unrelated registration to reuse baseAsset %p, got %p", base1, baseAfterUnrelated)
+	}
+
+	// Unregistering the explicit cipher on an unchanged snapshot MUST miss cache and fail closed.
+	UnregisterColumnAssetCipher(d.ColumnAssetRootDir())
+	registered = false
+	if _, _, _, rel3, err := col.ensurePinnedQueryReadyFiles(context.Background(), QueryReadyColumnPreparationOptions{}, false); err == nil {
+		if rel3 != nil {
+			_ = rel3()
+		}
+		t.Fatal("expected ensurePinnedQueryReadyFiles to fail after unregistering explicit cipher")
+	}
+
+	// Re-registering gets a new monotonic regID/stamp, so even the same key MUST rebuild instead of reusing base1.
+	RegisterColumnAssetCipher(d.ColumnAssetRootDir(), fc)
+	registered = true
+	_, _, _, rel4, err := col.ensurePinnedQueryReadyFiles(context.Background(), QueryReadyColumnPreparationOptions{}, false)
+	if err != nil {
+		t.Fatalf("re-registered ensurePinnedQueryReadyFiles: %v", err)
+	}
+	if rel4 != nil {
+		_ = rel4()
+	}
+	state.mu.Lock()
+	baseAfterRereg := state.baseAsset
+	stampAfterRereg := state.cipherStamp
+	state.mu.Unlock()
+	if baseAfterRereg == base1 || stampAfterRereg == stamp1 {
+		t.Fatalf("expected re-registered cipher to rebuild base under new stamp: base1=%p base2=%p stamp1=%+v stamp2=%+v", base1, baseAfterRereg, stamp1, stampAfterRereg)
+	}
+}

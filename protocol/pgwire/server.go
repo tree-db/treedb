@@ -4200,12 +4200,33 @@ func shouldInjectDocumentDefaultEngine(ct *tdbsql.CreateTableStmt, effDocFmt str
 	}
 	if len(ct.UniqueConstraints) > 0 {
 		colByName := make(map[string]tdbsql.ColumnDef, len(ct.Columns))
+		colByFold := make(map[string]tdbsql.ColumnDef, len(ct.Columns))
+		foldAmbiguous := make(map[string]bool, len(ct.Columns))
 		for _, col := range ct.Columns {
 			colByName[col.Name] = col
+			fold := strings.ToLower(col.Name)
+			if _, exists := colByFold[fold]; exists {
+				foldAmbiguous[fold] = true
+			} else {
+				colByFold[fold] = col
+			}
 		}
 		for _, uq := range ct.UniqueConstraints {
-			for _, colName := range uq.Columns {
-				if col, ok := colByName[colName]; ok && isDocUnsupportedUniqueCol(col, effDocFmt) {
+			for i, colName := range uq.Columns {
+				var (
+					col tdbsql.ColumnDef
+					ok  bool
+				)
+				if i < len(uq.QuotedCols) && !uq.QuotedCols[i] {
+					fold := strings.ToLower(colName)
+					if foldAmbiguous[fold] {
+						return false
+					}
+					col, ok = colByFold[fold]
+				} else {
+					col, ok = colByName[colName]
+				}
+				if !ok || isDocUnsupportedUniqueCol(col, effDocFmt) {
 					return false
 				}
 			}
@@ -4215,17 +4236,27 @@ func shouldInjectDocumentDefaultEngine(ct *tdbsql.CreateTableStmt, effDocFmt str
 }
 
 func isDocUnsupportedUniqueCol(col tdbsql.ColumnDef, effDocFmt string) bool {
-	tn := strings.ToUpper(strings.TrimSpace(col.TypeName))
-	if col.VectorDims > 0 || tn == "VECTOR" || tn == "JSON" || tn == "JSONB" {
+	if col.VectorDims > 0 {
 		return true
 	}
-	if effDocFmt == "bson" {
-		switch tn {
-		case "BYTEA", "BYTES", "BLOB", "BINARY", "VARBINARY":
-			return true
-		}
+	switch strings.ToUpper(strings.TrimSpace(col.TypeName)) {
+	case "BIGINT", "INT8", "INT64", "INT", "INTEGER", "INT4", "SMALLINT", "INT2",
+		"SERIAL", "SMALLSERIAL", "BIGSERIAL", "SERIAL2", "SERIAL4", "SERIAL8", "OID",
+		"UBIGINT", "UINT64", "UINT", "UINT32",
+		"DOUBLE", "DOUBLE PRECISION", "FLOAT8", "FLOAT64", "FLOAT", "REAL", "FLOAT4",
+		"NUMERIC", "DECIMAL",
+		"BOOL", "BOOLEAN",
+		"TEXT", "STRING", "VARCHAR", "CHAR", "NAME", "DATE", "TIMESTAMP", "TIMESTAMPTZ", "UUID",
+		"INTERVAL", "INET", "CIDR", "MACADDR", "MACADDR8", "BIT", "VARBIT", "BIT VARYING", "TIMETZ", "MONEY",
+		"REGCLASS", "REGTYPE", "REGPROC", "JSONPATH", "TSVECTOR", "TSQUERY", "REGCONFIG":
+		return false
+	case "BYTEA", "BYTES", "BLOB", "BINARY", "VARBINARY":
+		return effDocFmt == "bson"
+	default:
+		// Conservatively keep ENGINE = row for JSON/JSONB, VECTOR, arrays, and
+		// any DOMAIN or user-defined type whose underlying storage type is unknown.
+		return true
 	}
-	return false
 }
 
 func findCreateTableEngineInsertPos(sqlStr string, lex *tdbsql.Lexer) (insertPos, withLParenPos int) {

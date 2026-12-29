@@ -378,6 +378,21 @@ func TestPGWire_RewriteCreateTableDefaultEngineDocument(t *testing.T) {
 			in:        `CREATE TABLE uq_vbin_t (id BIGINT PRIMARY KEY, raw VARBINARY UNIQUE) WITH (document_format = 'bson')`,
 			wantExact: `CREATE TABLE uq_vbin_t (id BIGINT PRIMARY KEY, raw VARBINARY UNIQUE) WITH (document_format = 'bson')`,
 		},
+		{
+			name:      "unique_domain_bson_stays_row",
+			in:        `CREATE TABLE uq_dom_t (id BIGINT PRIMARY KEY, payload binary_payload UNIQUE) WITH (document_format = 'bson')`,
+			wantExact: `CREATE TABLE uq_dom_t (id BIGINT PRIMARY KEY, payload binary_payload UNIQUE) WITH (document_format = 'bson')`,
+		},
+		{
+			name:      "table_unique_folded_bytea_bson_stays_row",
+			in:        `CREATE TABLE uq_fold_t (id BIGINT PRIMARY KEY, payload BYTEA, UNIQUE(PAYLOAD)) WITH (document_format = 'bson')`,
+			wantExact: `CREATE TABLE uq_fold_t (id BIGINT PRIMARY KEY, payload BYTEA, UNIQUE(PAYLOAD)) WITH (document_format = 'bson')`,
+		},
+		{
+			name:    "unique_text_gets_document",
+			in:      `CREATE TABLE uq_txt_t (id BIGINT PRIMARY KEY, email TEXT UNIQUE)`,
+			wantSub: "\n ENGINE = document WITH (document_format = 'json') ",
+		},
 	}
 	for _, tc := range fmtCases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -620,6 +635,9 @@ func TestPGWire_DefaultEngineDocument_ReviewRegressions(t *testing.T) {
 		bsonEnv := startTestServer(t, Config{DefaultEngine: "document", DefaultFormat: collections.DocumentFormatBSON})
 		bc := dialPG(t, "tcp", bsonEnv.addr, false)
 		defer bc.close()
+		if res := bc.simpleQuery(`CREATE DOMAIN binary_payload AS BYTEA`); res.err != nil {
+			t.Fatalf("CREATE DOMAIN binary_payload: %v", res.err)
+		}
 		for _, tc := range []struct {
 			name string
 			ddl  string
@@ -627,6 +645,8 @@ func TestPGWire_DefaultEngineDocument_ReviewRegressions(t *testing.T) {
 			{"uq_bytes_bson_t", `CREATE TABLE uq_bytes_bson_t (id BIGINT PRIMARY KEY, raw BYTES UNIQUE)`},
 			{"uq_binary_bson_t", `CREATE TABLE uq_binary_bson_t (id BIGINT PRIMARY KEY, raw BINARY UNIQUE)`},
 			{"uq_varbinary_bson_t", `CREATE TABLE uq_varbinary_bson_t (id BIGINT PRIMARY KEY, raw VARBINARY UNIQUE)`},
+			{"uq_domain_bson_t", `CREATE TABLE uq_domain_bson_t (id BIGINT PRIMARY KEY, payload binary_payload UNIQUE)`},
+			{"uq_folded_bytea_bson_t", `CREATE TABLE uq_folded_bytea_bson_t (id BIGINT PRIMARY KEY, payload BYTEA, UNIQUE(PAYLOAD))`},
 		} {
 			if res := bc.simpleQuery(tc.ddl); res.err != nil {
 				t.Fatalf("CREATE TABLE %s: %v", tc.name, res.err)
@@ -638,6 +658,18 @@ func TestPGWire_DefaultEngineDocument_ReviewRegressions(t *testing.T) {
 			if got := col.Meta().Options.Engine; got != collections.EngineRow {
 				t.Fatalf("%s Engine = %q, want %q", tc.name, got, collections.EngineRow)
 			}
+		}
+
+		// Scalar UNIQUE column still gets ENGINE = document.
+		if res := bc.simpleQuery(`CREATE TABLE uq_email_doc_t (id BIGINT PRIMARY KEY, email TEXT UNIQUE)`); res.err != nil {
+			t.Fatalf("CREATE TABLE uq_email_doc_t: %v", res.err)
+		}
+		emailCol, err := bsonEnv.mgr.OpenCollection("uq_email_doc_t")
+		if err != nil {
+			t.Fatalf("OpenCollection(uq_email_doc_t): %v", err)
+		}
+		if opts := emailCol.Meta().Options; opts.Engine != collections.EngineDocument || opts.DocumentFormat != collections.DocumentFormatBSON {
+			t.Fatalf("uq_email_doc_t opts = %+v, want EngineDocument + DocumentFormatBSON", opts)
 		}
 	})
 }

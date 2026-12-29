@@ -13406,13 +13406,26 @@ func (c *radixPhase2Collector) harvestTableWithRelease(
 				}
 			}
 			borrowOrderKeys := allDirectOrder && !tbl.plan.hasDerivedKeys && !tbl.plan.hasDateTruncKey
-			if len(lh) < keep {
-				kb := int64(len(cp.orderBy)) * valueElemSize
-				if !borrowOrderKeys {
-					for oi := range keyScratch {
-						kb += ValueApproxBytes(keyScratch[oi])
+			numGroupKeySlots := len(tbl.plan.origKeyRole)
+			// Only direct group-key slots are table-backed and zero-copy
+			// borrowed; aggregate slots (e.g. ExactIntSumString decimal strings)
+			// allocate owned payloads during readSlotValue and must be charged
+			// immediately while retained in lh.
+			orderKeyIsTableBacked := func(oi int) bool {
+				return borrowOrderKeys && cp.orderBy[oi].expr.slotIdx < numGroupKeySlots
+			}
+			orderKeyPayloadBytes := func(keys []Value) int64 {
+				var b int64
+				for oi := range keys {
+					if !orderKeyIsTableBacked(oi) {
+						b += ValueApproxBytes(keys[oi])
 					}
 				}
+				return b
+			}
+			sliceHeaderBytes := int64(len(cp.orderBy)) * valueElemSize
+			if len(lh) < keep {
+				kb := sliceHeaderBytes + orderKeyPayloadBytes(keyScratch)
 				if len(lh) == cap(lh) {
 					nextCap := cap(lh) * 2
 					if nextCap == 0 {
@@ -13477,14 +13490,16 @@ func (c *radixPhase2Collector) harvestTableWithRelease(
 				continue
 			}
 			if c.compareTopK(keyScratch, partSeq, i, lh[0].orderKeys, partSeq, lh[0].entryIdx) < 0 {
-				var newKB int64 = int64(len(cp.orderBy)) * valueElemSize
-				if !borrowOrderKeys {
-					for oi := range keyScratch {
-						newKB += ValueApproxBytes(keyScratch[oi])
-					}
+				newPayload := orderKeyPayloadBytes(keyScratch)
+				oldPayload := lh[0].keyBytes - sliceHeaderBytes
+				if oldPayload < 0 {
+					oldPayload = 0
 				}
-				deltaKB := newKB - lh[0].keyBytes
-				if deltaKB > 0 && !reserveLH(deltaKB) {
+				newKB := sliceHeaderBytes + newPayload
+				// Reserve replacement payload BEFORE overwriting/cloning into
+				// the reused slice so peak concurrent live bytes stay within
+				// the shared budget, then refund the replaced payload after.
+				if newPayload > 0 && !reserveLH(newPayload) {
 					scratch.RowArena.Reset()
 					return ErrMemoryLimitExceeded
 				}
@@ -13499,10 +13514,10 @@ func (c *radixPhase2Collector) harvestTableWithRelease(
 				if !allDirectOrder || cp.havingExpr != nil || tbl.plan.hasDerivedKeys || tbl.plan.hasDateTruncKey {
 					scratch.RowArena.Reset()
 				}
-				if deltaKB < 0 {
-					refundLH(-deltaKB)
+				if oldPayload > 0 {
+					refundLH(oldPayload)
 				}
-				lhMem += deltaKB
+				lhMem += newKB - lh[0].keyBytes
 				if c.maxMem > 0 && lhMem > c.maxMem {
 					return ErrMemoryLimitExceeded
 				}
@@ -13535,13 +13550,19 @@ func (c *radixPhase2Collector) harvestTableWithRelease(
 			return nil
 		}
 		borrowOrderKeys := allDirectOrder && !tbl.plan.hasDerivedKeys && !tbl.plan.hasDateTruncKey
+		numGroupKeySlots := len(tbl.plan.origKeyRole)
+		orderKeyIsTableBacked := func(oi int) bool {
+			return borrowOrderKeys && cp.orderBy[oi].expr.slotIdx < numGroupKeySlots
+		}
 		extraBorrowedKeyBytes := func(keys []Value) int64 {
 			if !borrowOrderKeys {
 				return 0
 			}
 			var extra int64
 			for oi := range keys {
-				extra += ValueApproxBytes(keys[oi])
+				if orderKeyIsTableBacked(oi) {
+					extra += ValueApproxBytes(keys[oi])
+				}
 			}
 			return extra
 		}
@@ -13550,7 +13571,9 @@ func (c *radixPhase2Collector) harvestTableWithRelease(
 				return keys
 			}
 			for oi := range keys {
-				keys[oi] = CloneValueOwned(keys[oi])
+				if orderKeyIsTableBacked(oi) {
+					keys[oi] = CloneValueOwned(keys[oi])
+				}
 			}
 			return keys
 		}
@@ -13575,6 +13598,58 @@ func (c *radixPhase2Collector) harvestTableWithRelease(
 				scratch.RowArena.Reset()
 				return err
 			}
+			// tryMaterializeWinner reserves the full owned row + borrowed key
+			// cost BEFORE cloning so derived keys / exact SUM string payloads
+			// never allocate uncharged owned rows. Returns ok=false when the
+			// budget cannot accommodate the winner so callers spill directly.
+			needsDynamicRowSizing := tbl.plan.hasDerivedKeys || tbl.plan.hasDateTruncKey || tbl.exactSumStr
+			tryMaterializeWinner := func(entryIdx int, extraKeyB int64) (row []Value, matCharge int64, actualRowBytes int64, ok bool, err error) {
+				if needsDynamicRowSizing {
+					if err := tbl.fillTuple(entryIdx, tupScratch, false, &scratch.RowArena); err != nil {
+						scratch.RowArena.Reset()
+						return nil, 0, 0, false, err
+					}
+					exactRowBytes := tupleOwnedBytes(tupScratch)
+					matNeed := extraKeyB + exactRowBytes
+					if !c.tryReserveActiveMem(matNeed) {
+						scratch.RowArena.Reset()
+						return nil, 0, 0, false, nil
+					}
+					ownedRow := make([]Value, len(tupScratch))
+					for k := range tupScratch {
+						ownedRow[k] = CloneValueOwned(tupScratch[k])
+					}
+					scratch.RowArena.Reset()
+					return ownedRow, matNeed, exactRowBytes, true, nil
+				}
+				rowBound := tbl.entryOwnedBytesBound(entryIdx)
+				matReserve := extraKeyB + rowBound
+				if !c.tryReserveActiveMem(matReserve) {
+					return nil, 0, 0, false, nil
+				}
+				ownedRow, matErr := tbl.materializeEntryOwned(entryIdx, &scratch.RowArena)
+				if matErr != nil {
+					c.releaseActiveMem(matReserve)
+					c.broadcastMemReleased()
+					return nil, 0, 0, false, matErr
+				}
+				exactRowBytes := tupleOwnedBytes(ownedRow)
+				actualMat := extraKeyB + exactRowBytes
+				if matReserve > actualMat {
+					c.releaseActiveMem(matReserve - actualMat)
+					c.broadcastMemReleased()
+					return ownedRow, actualMat, exactRowBytes, true, nil
+				}
+				if actualMat > matReserve {
+					if !c.tryReserveActiveMem(actualMat - matReserve) {
+						c.releaseActiveMem(matReserve)
+						c.broadcastMemReleased()
+						return nil, 0, 0, false, nil
+					}
+					return ownedRow, actualMat, exactRowBytes, true, nil
+				}
+				return ownedRow, matReserve, exactRowBytes, true, nil
+			}
 			// Stream one materialized winner at a time first, reserving a
 			// conservative bound for the owned row BEFORE materializing it. If
 			// reserving or pushing hits ErrMemoryLimitExceeded while tbl is
@@ -13590,33 +13665,17 @@ func (c *radixPhase2Collector) harvestTableWithRelease(
 					}
 				}
 				extraKeyB := extraBorrowedKeyBytes(item.orderKeys)
-				rowBound := tbl.entryOwnedBytesBound(item.entryIdx)
-				matReserve := extraKeyB + rowBound
 				var (
 					hasFirstMat bool
 					firstW      radixTopKItem
 					firstRes    int64
 				)
-				if c.tryReserveActiveMem(matReserve) {
-					row, err := tbl.materializeEntryOwned(item.entryIdx, &scratch.RowArena)
-					if err != nil {
-						c.releaseActiveMem(matReserve)
-						c.broadcastMemReleased()
-						return err
-					}
-					actualRowBytes := tupleOwnedBytes(row)
-					matCharge := matReserve
+				row, matCharge, actualRowBytes, matOK, matErr := tryMaterializeWinner(item.entryIdx, extraKeyB)
+				if matErr != nil {
+					return matErr
+				}
+				if matOK {
 					actualMat := extraKeyB + actualRowBytes
-					if matCharge > actualMat {
-						excess := matCharge - actualMat
-						c.releaseActiveMem(excess)
-						c.broadcastMemReleased()
-						matCharge = actualMat
-					} else if actualMat > matCharge {
-						if c.tryReserveActiveMem(actualMat - matCharge) {
-							matCharge = actualMat
-						}
-					}
 					keyTransfer := min(item.keyBytes, lhReserved)
 					lhReserved -= keyTransfer
 					ownedKeys := materializeOrderKeys(item.orderKeys)
@@ -13795,28 +13854,12 @@ func (c *radixPhase2Collector) harvestTableWithRelease(
 						continue
 					}
 					remExtraKeyB := extraBorrowedKeyBytes(remItem.orderKeys)
-					remRowBound := tbl.entryOwnedBytesBound(remItem.entryIdx)
-					remMatReserve := remExtraKeyB + remRowBound
-					if c.tryReserveActiveMem(remMatReserve) {
-						remRow, matErr := tbl.materializeEntryOwned(remItem.entryIdx, &scratch.RowArena)
-						if matErr != nil {
-							c.releaseActiveMem(remMatReserve)
-							c.broadcastMemReleased()
-							return matErr
-						}
-						actualRemRowBytes := tupleOwnedBytes(remRow)
-						remMatCharge := remMatReserve
+					remRow, remMatCharge, actualRemRowBytes, remOK, matErr := tryMaterializeWinner(remItem.entryIdx, remExtraKeyB)
+					if matErr != nil {
+						return matErr
+					}
+					if remOK {
 						actualRemMat := remExtraKeyB + actualRemRowBytes
-						if remMatCharge > actualRemMat {
-							excess := remMatCharge - actualRemMat
-							c.releaseActiveMem(excess)
-							c.broadcastMemReleased()
-							remMatCharge = actualRemMat
-						} else if actualRemMat > remMatCharge {
-							if c.tryReserveActiveMem(actualRemMat - remMatCharge) {
-								remMatCharge = actualRemMat
-							}
-						}
 						keyTransfer := min(remItem.keyBytes, lhReserved)
 						lhReserved -= keyTransfer
 						ownedRemKeys := materializeOrderKeys(remItem.orderKeys)

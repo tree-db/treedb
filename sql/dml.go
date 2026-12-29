@@ -662,6 +662,7 @@ func compileUpdateOpsWithDocConstraintsInto(dst []compiledUpdateOp, ctx context.
 				rowCol = sc
 			}
 		} else if dc != nil {
+			a.Column = resolveDocAssignmentColumn(dc, a.Column, a.ColumnQuoted)
 			var dcErr error
 			rowCol, dcErr = docConstraintRowColDef(dc, a.Column)
 			if dcErr != nil {
@@ -673,7 +674,7 @@ func compileUpdateOpsWithDocConstraintsInto(dst []compiledUpdateOp, ctx context.
 		}
 		// Check for increment pattern: col = col + delta or col = col - delta.
 		if bin, ok := a.Value.(*BinaryExpr); ok && (bin.Op == query.OpAdd || bin.Op == query.OpSub) {
-			if id, ok := bin.Left.(*IdentExpr); ok && id.Path() == a.Column {
+			if id, ok := bin.Left.(*IdentExpr); ok && (id.Path() == a.Column || (dc != nil && !a.ColumnQuoted && strings.EqualFold(id.Path(), a.Column))) {
 				dv, err := evalDMLExprContext(ctx, bin.Right, params, mgr)
 				if err != nil {
 					return nil, err
@@ -1582,18 +1583,7 @@ func applyUpdateChunk(
 				}
 				return matched, stats, nil
 			}
-			var matched int64
-			for _, id := range ids {
-				m, _, err := col.UpdateBSONSet(id, fields)
-				if err != nil {
-					return matched, stats, err
-				}
-				stats.BSONSetUsed++
-				if m {
-					matched++
-				}
-			}
-			return matched, stats, nil
+			// Fall through to atomic UpdateBatch when secondary unique indexes change.
 		}
 		items := make([]collections.UpdateBatchItem, len(ids))
 		for i, id := range ids {
@@ -1997,7 +1987,15 @@ func applyOpsToMap(m map[string]any, ops []compiledUpdateOp) error {
 			}
 			switch cv := cur.(type) {
 			case int64:
-				next, err := applyInt64Inc(cv, op)
+				var (
+					next any
+					err  error
+				)
+				if op.RowCol != nil && op.RowCol.Type == collections.RowColUint64 && !op.IsFloat && !op.IsUint && cv >= 0 {
+					next, err = applyUint64Inc(uint64(cv), op)
+				} else {
+					next, err = applyInt64Inc(cv, op)
+				}
 				if err != nil {
 					return err
 				}
@@ -2006,7 +2004,15 @@ func applyOpsToMap(m map[string]any, ops []compiledUpdateOp) error {
 				}
 				setNestedMap(m, op.Path, next)
 			case int32:
-				next, err := applyInt64Inc(int64(cv), op)
+				var (
+					next any
+					err  error
+				)
+				if op.RowCol != nil && op.RowCol.Type == collections.RowColUint64 && !op.IsFloat && !op.IsUint && cv >= 0 {
+					next, err = applyUint64Inc(uint64(cv), op)
+				} else {
+					next, err = applyInt64Inc(int64(cv), op)
+				}
 				if err != nil {
 					return err
 				}
@@ -2048,9 +2054,17 @@ func applyOpsToMap(m map[string]any, ops []compiledUpdateOp) error {
 			case json.Number:
 				if !op.IsFloat {
 					if i, err := cv.Int64(); err == nil {
-						next, err := applyInt64Inc(i, op)
-						if err != nil {
-							return err
+						var (
+							next any
+							iErr error
+						)
+						if op.RowCol != nil && op.RowCol.Type == collections.RowColUint64 && !op.IsUint && i >= 0 {
+							next, iErr = applyUint64Inc(uint64(i), op)
+						} else {
+							next, iErr = applyInt64Inc(i, op)
+						}
+						if iErr != nil {
+							return iErr
 						}
 						if err := checkDocSignedIncResult(op, next); err != nil {
 							return err
@@ -2979,17 +2993,37 @@ func filterTemplateV1IncOpsForRawDocWithProj(
 				ensureRewritten()
 				rewritten[oi] = compiledUpdateOp{Path: op.Path, Kind: updateOpSet, Val: nextVal, RowCol: op.RowCol}
 			} else if !op.IsFloat {
-				next, err := checkedAddInt64(v.Int64, op.DeltaI64, op.Path)
-				if err != nil {
-					return nil, err
-				}
-				if op.RowCol != nil {
-					if op.RowCol.Type == collections.RowColInt64 {
+				if op.RowCol != nil && op.RowCol.Type == collections.RowColUint64 {
+					if v.Int64 < 0 {
+						return nil, schemaErr("22003", "ubigint out of range for column %q", op.RowCol.Name)
+					}
+					u := uint64(v.Int64)
+					var nextU uint64
+					if op.DeltaI64 >= 0 {
+						if uint64(op.DeltaI64) > math.MaxUint64-u {
+							return nil, schemaErr("22003", "ubigint out of range for column %q", op.RowCol.Name)
+						}
+						nextU = u + uint64(op.DeltaI64)
+					} else {
+						mag := uint64(-(op.DeltaI64 + 1)) + 1
+						if mag > u {
+							return nil, schemaErr("22003", "ubigint out of range for column %q", op.RowCol.Name)
+						}
+						nextU = u - mag
+					}
+					if nextU > math.MaxInt64 {
+						ensureRewritten()
+						rewritten[oi] = compiledUpdateOp{Path: op.Path, Kind: updateOpSet, Val: query.Uint64Value(nextU), RowCol: op.RowCol}
+					}
+				} else {
+					next, err := checkedAddInt64(v.Int64, op.DeltaI64, op.Path)
+					if err != nil {
+						return nil, err
+					}
+					if op.RowCol != nil && op.RowCol.Type == collections.RowColInt64 {
 						if err := checkDocIntWidthBounds(*op.RowCol, next); err != nil {
 							return nil, err
 						}
-					} else if op.RowCol.Type == collections.RowColUint64 && next < 0 {
-						return nil, schemaErr("22003", "ubigint out of range for column %q", op.RowCol.Name)
 					}
 				}
 			}
@@ -3007,13 +3041,21 @@ func filterTemplateV1IncOpsForRawDocWithProj(
 				ensureRewritten()
 				rewritten[oi] = compiledUpdateOp{Path: op.Path, Kind: updateOpSet, Val: nextVal, RowCol: op.RowCol}
 			} else if !op.IsFloat && op.RowCol != nil && op.RowCol.Type == collections.RowColUint64 {
+				var nextU uint64
 				if op.DeltaI64 >= 0 {
 					if uint64(op.DeltaI64) > math.MaxUint64-v.Uint64 {
 						return nil, schemaErr("22003", "ubigint out of range for column %q", op.RowCol.Name)
 					}
-				} else if uint64(-(op.DeltaI64+1))+1 > v.Uint64 {
-					return nil, schemaErr("22003", "ubigint out of range for column %q", op.RowCol.Name)
+					nextU = v.Uint64 + uint64(op.DeltaI64)
+				} else {
+					mag := uint64(-(op.DeltaI64 + 1)) + 1
+					if mag > v.Uint64 {
+						return nil, schemaErr("22003", "ubigint out of range for column %q", op.RowCol.Name)
+					}
+					nextU = v.Uint64 - mag
 				}
+				ensureRewritten()
+				rewritten[oi] = compiledUpdateOp{Path: op.Path, Kind: updateOpSet, Val: query.Uint64Value(nextU), RowCol: op.RowCol}
 			}
 		case collections.ProjectedScalarFloat64:
 			if op.IsUint {
@@ -6653,7 +6695,8 @@ func evalMultiUpdateOpsWithDocConstraintsCore(
 					hasSC = true
 				}
 			} else {
-				rc, dcErr := docConstraintRowColDef(dc, a.Column)
+				targetCol := resolveDocAssignmentColumn(dc, a.Column, a.ColumnQuoted)
+				rc, dcErr := docConstraintRowColDef(dc, targetCol)
 				if dcErr != nil {
 					return nil, lease, dcErr
 				}
@@ -6665,12 +6708,12 @@ func evalMultiUpdateOpsWithDocConstraintsCore(
 					targetMgr = res.ec.mgr
 					targetTable = res.targetTable
 				}
-				if err := rejectDocNestedDomainUpdate(res.ec.ctx, targetMgr, targetTable, dc, a.Column, &enumCols, &enumColsLoaded); err != nil {
+				if err := rejectDocNestedDomainUpdate(res.ec.ctx, targetMgr, targetTable, dc, targetCol, &enumCols, &enumColsLoaded); err != nil {
 					return nil, lease, err
 				}
 				if rc != nil {
 					if rc.PrimaryKey {
-						return nil, lease, fmt.Errorf("%w: updating PRIMARY KEY column %q is not supported", ErrUnsupportedSQL, a.Column)
+						return nil, lease, fmt.Errorf("%w: updating PRIMARY KEY column %q is not supported", ErrUnsupportedSQL, targetCol)
 					}
 					sc = *rc
 					hasSC = true
@@ -6848,8 +6891,12 @@ func evalMultiUpdateOpsWithDocConstraintsCore(
 			if skipAssign[i] {
 				continue
 			}
+			path := a.Column
+			if dc != nil {
+				path = resolveDocAssignmentColumn(dc, a.Column, a.ColumnQuoted)
+			}
 			op := compiledUpdateOp{
-				Path:   a.Column,
+				Path:   path,
 				Kind:   updateOpSet,
 				RowCol: rowCols[i],
 			}

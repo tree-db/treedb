@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -81,11 +82,11 @@ func extractRawJSONFieldBytes(
 		if !ok {
 			return nil, false, nil
 		}
-		b, err := json.Marshal(v)
-		if err != nil {
+		var buf bytes.Buffer
+		if err := marshalBSONJSONPreserveFloats(&buf, v); err != nil {
 			return nil, false, err
 		}
-		return b, true, nil
+		return buf.Bytes(), true, nil
 	case collections.DocumentFormatTemplateV1:
 		if hasStagedRaw && len(stagedRawJSON) > 0 {
 			rawJSON = stagedRawJSON
@@ -342,15 +343,101 @@ func docConstraintsAssignmentsTouchPK(dc *collections.DocumentConstraints, assig
 		if a.Column == "_id" {
 			continue
 		}
-		top := a.Column
-		if dot := strings.IndexByte(a.Column, '.'); dot >= 0 {
-			top = a.Column[:dot]
+		resolved := resolveDocAssignmentColumn(dc, a.Column, a.ColumnQuoted)
+		top := resolved
+		if dot := strings.IndexByte(resolved, '.'); dot >= 0 {
+			top = resolved[:dot]
 		}
 		if col, _, ok := docConstraintsColumnByName(dc, top); ok && col.PrimaryKey {
 			return true
 		}
 	}
 	return false
+}
+
+func resolveDocAssignmentColumn(dc *collections.DocumentConstraints, colName string, quoted bool) string {
+	if dc == nil || colName == "" {
+		return colName
+	}
+	if dot := strings.IndexByte(colName, '.'); dot >= 0 {
+		top := colName[:dot]
+		if docConstraintsColumnIndexByName(dc, top) >= 0 || quoted {
+			return colName
+		}
+		lower := strings.ToLower(top)
+		if docConstraintsColumnIndexByName(dc, lower) >= 0 {
+			return lower + colName[dot:]
+		}
+		return colName
+	}
+	if docConstraintsColumnIndexByName(dc, colName) >= 0 || quoted {
+		return colName
+	}
+	lower := strings.ToLower(colName)
+	if docConstraintsColumnIndexByName(dc, lower) >= 0 {
+		return lower
+	}
+	return colName
+}
+
+func marshalBSONJSONPreserveFloats(buf *bytes.Buffer, v any) error {
+	switch x := v.(type) {
+	case nil:
+		buf.WriteString("null")
+		return nil
+	case float64:
+		if math.IsNaN(x) || math.IsInf(x, 0) {
+			return fmt.Errorf("treedb/sql: invalid JSON float64 value %v", x)
+		}
+		s := strconv.FormatFloat(x, 'g', -1, 64)
+		if !strings.ContainsAny(s, ".eE") {
+			s += ".0"
+		}
+		buf.WriteString(s)
+		return nil
+	case []any:
+		buf.WriteByte('[')
+		for i, elem := range x {
+			if i > 0 {
+				buf.WriteByte(',')
+			}
+			if err := marshalBSONJSONPreserveFloats(buf, elem); err != nil {
+				return err
+			}
+		}
+		buf.WriteByte(']')
+		return nil
+	case map[string]any:
+		keys := make([]string, 0, len(x))
+		for k := range x {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		buf.WriteByte('{')
+		for i, k := range keys {
+			if i > 0 {
+				buf.WriteByte(',')
+			}
+			kb, err := json.Marshal(k)
+			if err != nil {
+				return err
+			}
+			buf.Write(kb)
+			buf.WriteByte(':')
+			if err := marshalBSONJSONPreserveFloats(buf, x[k]); err != nil {
+				return err
+			}
+		}
+		buf.WriteByte('}')
+		return nil
+	default:
+		b, err := json.Marshal(v)
+		if err != nil {
+			return err
+		}
+		buf.Write(b)
+		return nil
+	}
 }
 
 func docConstraintsRejectPKUpdate(dc *collections.DocumentConstraints, table string, assignments []Assignment) error {

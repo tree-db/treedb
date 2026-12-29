@@ -1694,18 +1694,6 @@ func applyUpdateChunkReturningIDs(
 				}
 				return matchedIDs, stats, nil
 			}
-			matchedIDs := make([][]byte, 0, len(ids))
-			for _, id := range ids {
-				m, _, err := col.UpdateBSONSet(id, fields)
-				if err != nil {
-					return matchedIDs, stats, err
-				}
-				stats.BSONSetUsed++
-				if m {
-					matchedIDs = append(matchedIDs, id)
-				}
-			}
-			return matchedIDs, stats, nil
 		}
 		items := make([]collections.UpdateBatchItem, len(ids))
 		for i, id := range ids {
@@ -2084,15 +2072,8 @@ func execUpdateReturning(
 		return nil, stats, err
 	}
 	var allMatched [][]byte
-	for start := 0; start < len(ids); start += chunkSize {
-		if err := ctx.Err(); err != nil {
-			return nil, stats, err
-		}
-		end := start + chunkSize
-		if end > len(ids) {
-			end = len(ids)
-		}
-		matched, st, err := applyUpdateChunkReturningIDs(ctx, mgr, col, format, ids[start:end], ops)
+	if dc != nil && len(ids) > chunkSize {
+		matched, st, err := applyUpdateChunkReturningIDs(ctx, mgr, col, format, ids, ops)
 		stats.add(st)
 		stats.ChunksExecuted++
 		if err != nil {
@@ -2103,6 +2084,28 @@ func execUpdateReturning(
 				return nil, stats, err
 			}
 			allMatched = append(allMatched, id)
+		}
+	} else {
+		for start := 0; start < len(ids); start += chunkSize {
+			if err := ctx.Err(); err != nil {
+				return nil, stats, err
+			}
+			end := start + chunkSize
+			if end > len(ids) {
+				end = len(ids)
+			}
+			matched, st, err := applyUpdateChunkReturningIDs(ctx, mgr, col, format, ids[start:end], ops)
+			stats.add(st)
+			stats.ChunksExecuted++
+			if err != nil {
+				return nil, stats, err
+			}
+			for _, id := range matched {
+				if err := budget.addBytes(int64(len(id)) + 24); err != nil {
+					return nil, stats, err
+				}
+				allMatched = append(allMatched, id)
+			}
 		}
 	}
 	if preRows != nil {

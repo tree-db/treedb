@@ -1427,3 +1427,239 @@ func mustEncodeDocForFormat(t *testing.T, format collections.DocumentFormat, raw
 		return []byte(rawJSON)
 	}
 }
+
+func TestDocConstraintsReviewRound2(t *testing.T) {
+	for _, tc := range docFormatMatrix() {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			mgr, cleanup := openDocConstraintsWALManager(t, t.TempDir())
+			defer cleanup()
+			db := tdbsql.OpenDB(mgr)
+			defer func() { _ = db.Close() }()
+
+			// #1: execUpdateReturning atomicity across chunks with WithDMLChunkSize(1).
+			if _, err := db.ExecContext(ctx, fmt.Sprintf(`CREATE TABLE ret_atom (id BIGINT PRIMARY KEY, s SMALLINT NOT NULL) ENGINE = document%s`, tc.withOpt)); err != nil {
+				t.Fatalf("CREATE ret_atom: %v", err)
+			}
+			if _, err := db.ExecContext(ctx, `INSERT INTO ret_atom (id, s) VALUES (1, 10), (2, 32767)`); err != nil {
+				t.Fatalf("seed ret_atom: %v", err)
+			}
+			chunkDB := stdsql.OpenDB(tdbsql.NewConnector(mgr, tdbsql.WithDMLChunkSize(1)))
+			defer func() { _ = chunkDB.Close() }()
+			if rows, rErr := chunkDB.QueryContext(ctx, `UPDATE ret_atom SET s = s + 1 RETURNING id`); rErr == nil {
+				_ = rows.Close()
+				t.Fatalf("expected SMALLINT overflow on row 2 in chunked UPDATE RETURNING")
+			}
+			var s1 int64
+			if err := db.QueryRowContext(ctx, `SELECT s FROM ret_atom WHERE id = 1`).Scan(&s1); err != nil || s1 != 10 {
+				t.Fatalf("ret_atom row 1 mutated: s=%d err=%v, want 10", s1, err)
+			}
+
+			// #2: UBIGINT math.MaxInt64 + 1 and back across all 3 formats.
+			if _, err := db.ExecContext(ctx, fmt.Sprintf(`CREATE TABLE ub_mid (id BIGINT PRIMARY KEY, v UBIGINT NOT NULL) ENGINE = document%s`, tc.withOpt)); err != nil {
+				t.Fatalf("CREATE ub_mid: %v", err)
+			}
+			if _, err := db.ExecContext(ctx, `INSERT INTO ub_mid (id, v) VALUES (1, 9223372036854775807)`); err != nil {
+				t.Fatalf("INSERT ub_mid: %v", err)
+			}
+			if _, err := db.ExecContext(ctx, `UPDATE ub_mid SET v = v + 1 WHERE id = 1`); err != nil {
+				t.Fatalf("UPDATE ub_mid + 1: %v", err)
+			}
+			var gotU uint64
+			if err := db.QueryRowContext(ctx, `SELECT v FROM ub_mid WHERE id = 1`).Scan(&gotU); err != nil || gotU != uint64(math.MaxInt64)+1 {
+				t.Fatalf("ub_mid after +1 = %d err=%v, want %d", gotU, err, uint64(math.MaxInt64)+1)
+			}
+			if _, err := db.ExecContext(ctx, `UPDATE ub_mid SET v = v - 1 WHERE id = 1`); err != nil {
+				t.Fatalf("UPDATE ub_mid - 1: %v", err)
+			}
+			if err := db.QueryRowContext(ctx, `SELECT v FROM ub_mid WHERE id = 1`).Scan(&gotU); err != nil || gotU != uint64(math.MaxInt64) {
+				t.Fatalf("ub_mid after -1 = %d err=%v, want %d", gotU, err, uint64(math.MaxInt64))
+			}
+
+			// #3: Non-boolean ON CONFLICT WHERE predicate rejected before arbiter selection.
+			_, err := db.ExecContext(ctx, `INSERT INTO ub_mid (id, v) VALUES (2, 1) ON CONFLICT (id) WHERE 42 DO NOTHING`)
+			assertSQLState(t, err, "42804", "non-boolean ON CONFLICT WHERE")
+
+			// #4: Quoted "A" PK + lowercase a UNIQUE target disambiguation.
+			if _, err := db.ExecContext(ctx, fmt.Sprintf(`CREATE TABLE case_arb ("A" BIGINT PRIMARY KEY, a BIGINT UNIQUE, tag TEXT NOT NULL) ENGINE = document%s`, tc.withOpt)); err != nil {
+				t.Fatalf("CREATE case_arb: %v", err)
+			}
+			if _, err := db.ExecContext(ctx, `INSERT INTO case_arb ("A", a, tag) VALUES (1, 100, 'init')`); err != nil {
+				t.Fatalf("seed case_arb: %v", err)
+			}
+			if _, err := db.ExecContext(ctx, `INSERT INTO case_arb ("A", a, tag) VALUES (2, 100, 'dup-a') ON CONFLICT (a) DO NOTHING`); err != nil {
+				t.Fatalf("ON CONFLICT (a) DO NOTHING: %v", err)
+			}
+			if _, err := db.ExecContext(ctx, `INSERT INTO case_arb ("A", a, tag) VALUES (1, 200, 'dup-A') ON CONFLICT ("A") DO NOTHING`); err != nil {
+				t.Fatalf("ON CONFLICT (\"A\") DO NOTHING: %v", err)
+			}
+			var cnt int64
+			if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM case_arb`).Scan(&cnt); err != nil || cnt != 1 {
+				t.Fatalf("case_arb count = %d err=%v, want 1", cnt, err)
+			}
+
+			// #5 + #6 + #7: BSON float preservation, resolved EXCLUDED.PAYLOAD, and TEXT source not raw-copied.
+			if _, err := db.ExecContext(ctx, fmt.Sprintf(`CREATE TABLE oc_json (id BIGINT PRIMARY KEY, payload JSON NOT NULL, note TEXT NOT NULL) ENGINE = document%s`, tc.withOpt)); err != nil {
+				t.Fatalf("CREATE oc_json: %v", err)
+			}
+			readPayload := func(pk int64) string {
+				t.Helper()
+				rCol, rErr := mgr.OpenCollectionShared("oc_json")
+				if rErr != nil {
+					t.Fatalf("OpenCollectionShared oc_json: %v", rErr)
+				}
+				pkBytes, _ := collections.EncodeRowPrimaryKeyID(collections.RowColumnDef{Name: "id", Type: collections.RowColInt64}, collections.RowInt64(pk))
+				doc, found, gErr := rCol.GetInto(pkBytes, nil)
+				if gErr != nil || !found {
+					t.Fatalf("GetInto oc_json(%d): found=%v err=%v", pk, found, gErr)
+				}
+				if tc.format == collections.DocumentFormatBSON {
+					var docD bson.D
+					if uErr := bson.Unmarshal(doc, &docD); uErr != nil {
+						t.Fatalf("bson.Unmarshal: %v", uErr)
+					}
+					for _, e := range docD {
+						if e.Key == "payload" {
+							b, _ := json.Marshal(e.Value)
+							return string(b)
+						}
+					}
+					return ""
+				}
+				raw := doc
+				if tc.format == collections.DocumentFormatTemplateV1 {
+					mat, mErr := rCol.NewStoredDocumentJSONMaterializer()
+					if mErr != nil {
+						t.Fatalf("materializer: %v", mErr)
+					}
+					defer func() { _ = mat.Close() }()
+					raw, mErr = mat.MaterializeJSONInto(nil, doc)
+					if mErr != nil {
+						t.Fatalf("MaterializeJSONInto: %v", mErr)
+					}
+				}
+				var obj map[string]json.RawMessage
+				if uErr := json.Unmarshal(raw, &obj); uErr != nil {
+					t.Fatalf("json.Unmarshal: %v", uErr)
+				}
+				return strings.TrimSpace(string(obj["payload"]))
+			}
+			if _, err := db.ExecContext(ctx, `INSERT INTO oc_json (id, payload, note) VALUES (1, '{}', '{"a":1}')`); err != nil {
+				t.Fatalf("seed oc_json: %v", err)
+			}
+			if _, err := db.ExecContext(ctx, `INSERT INTO oc_json (id, payload, note) VALUES (1, '"42"', 'x') ON CONFLICT (id) DO UPDATE SET payload = EXCLUDED.PAYLOAD`); err != nil {
+				t.Fatalf("ON CONFLICT EXCLUDED.PAYLOAD: %v", err)
+			}
+			if got := readPayload(1); got != `"42"` {
+				t.Fatalf("EXCLUDED.PAYLOAD got %s, want \"42\"", got)
+			}
+			if _, err := db.ExecContext(ctx, `INSERT INTO oc_json (id, payload, note) VALUES (1, '{}', '{"a":1}') ON CONFLICT (id) DO UPDATE SET payload = EXCLUDED.note`); err != nil {
+				t.Fatalf("ON CONFLICT EXCLUDED.note valid JSON text: %v", err)
+			}
+			if got := readPayload(1); got != `{"a":1}` {
+				t.Fatalf("EXCLUDED.note got %s, want {\"a\":1}", got)
+			}
+			if _, err := db.ExecContext(ctx, `INSERT INTO oc_json (id, payload, note) VALUES (1, '{}', 'not json') ON CONFLICT (id) DO UPDATE SET payload = EXCLUDED.note`); err == nil {
+				t.Fatalf("expected error assigning invalid JSON TEXT EXCLUDED.note to JSON column")
+			}
+			if tc.format == collections.DocumentFormatBSON {
+				if _, err := db.ExecContext(ctx, `INSERT INTO oc_json (id, payload, note) VALUES (1, '{"d":1.0,"big":1e19,"arr":[1.0,1e19]}', 'x') ON CONFLICT (id) DO UPDATE SET payload = EXCLUDED.payload`); err != nil {
+					t.Fatalf("ON CONFLICT BSON float64: %v", err)
+				}
+				rCol, _ := mgr.OpenCollectionShared("oc_json")
+				pkB, _ := collections.EncodeRowPrimaryKeyID(collections.RowColumnDef{Name: "id", Type: collections.RowColInt64}, collections.RowInt64(1))
+				doc, _, _ := rCol.GetInto(pkB, nil)
+				var docD bson.D
+				if err := bson.Unmarshal(doc, &docD); err != nil {
+					t.Fatalf("bson.Unmarshal float64: %v", err)
+				}
+				foundD := false
+				for _, e := range docD {
+					if e.Key != "payload" {
+						continue
+					}
+					sub, ok := e.Value.(bson.D)
+					if !ok {
+						t.Fatalf("payload not bson.D: %T", e.Value)
+					}
+					for _, se := range sub {
+						if se.Key == "d" {
+							if f, ok := se.Value.(float64); !ok || f != 1.0 {
+								t.Fatalf("payload.d = %T(%v), want float64(1.0)", se.Value, se.Value)
+							}
+							foundD = true
+						}
+						if se.Key == "big" {
+							if f, ok := se.Value.(float64); !ok || f != 1e19 {
+								t.Fatalf("payload.big = %T(%v), want float64(1e19)", se.Value, se.Value)
+							}
+						}
+					}
+				}
+				if !foundD {
+					t.Fatalf("payload.d missing after BSON ON CONFLICT round-trip")
+				}
+			}
+
+			// #8 + #9: BSON unique fallback atomicity on UPDATE and UPDATE RETURNING.
+			if _, err := db.ExecContext(ctx, fmt.Sprintf(`CREATE TABLE u_atom (id BIGINT PRIMARY KEY, u TEXT UNIQUE NOT NULL) ENGINE = document%s`, tc.withOpt)); err != nil {
+				t.Fatalf("CREATE u_atom: %v", err)
+			}
+			if _, err := db.ExecContext(ctx, `INSERT INTO u_atom (id, u) VALUES (1, 'a'), (2, 'b'), (3, 'c')`); err != nil {
+				t.Fatalf("seed u_atom: %v", err)
+			}
+			if _, err := db.ExecContext(ctx, `UPDATE u_atom SET u = 'c' WHERE id IN (1, 2)`); err == nil {
+				t.Fatalf("expected unique conflict on multi-row UPDATE u='c'")
+			}
+			var u1 string
+			if err := db.QueryRowContext(ctx, `SELECT u FROM u_atom WHERE id = 1`).Scan(&u1); err != nil || u1 != "a" {
+				t.Fatalf("u_atom(1).u mutated after failed UPDATE: %q err=%v, want \"a\"", u1, err)
+			}
+			var retID int64
+			if err := db.QueryRowContext(ctx, `UPDATE u_atom SET u = 'c' WHERE id IN (1, 2) RETURNING id`).Scan(&retID); err == nil {
+				t.Fatalf("expected unique conflict on multi-row UPDATE RETURNING u='c'")
+			}
+			if err := db.QueryRowContext(ctx, `SELECT u FROM u_atom WHERE id = 1`).Scan(&u1); err != nil || u1 != "a" {
+				t.Fatalf("u_atom(1).u mutated after failed UPDATE RETURNING: %q err=%v, want \"a\"", u1, err)
+			}
+
+			// #10: Same-tx CREATE TABLE with non-key BIGSERIAL + UPDATE SET s = DEFAULT [RETURNING s].
+			txS, err := db.BeginTx(ctx, nil)
+			if err != nil {
+				t.Fatalf("BeginTx same-tx serial: %v", err)
+			}
+			if _, err := txS.ExecContext(ctx, fmt.Sprintf(`CREATE TABLE tx_ser (id BIGINT PRIMARY KEY, s BIGSERIAL NOT NULL) ENGINE = document%s`, tc.withOpt)); err != nil {
+				_ = txS.Rollback()
+				t.Fatalf("tx CREATE tx_ser: %v", err)
+			}
+			if _, err := txS.ExecContext(ctx, `INSERT INTO tx_ser (id) VALUES (1)`); err != nil {
+				_ = txS.Rollback()
+				t.Fatalf("tx INSERT tx_ser: %v", err)
+			}
+			if _, err := txS.ExecContext(ctx, `UPDATE tx_ser SET s = DEFAULT WHERE id = 1`); err != nil {
+				_ = txS.Rollback()
+				t.Fatalf("tx UPDATE tx_ser SET s = DEFAULT: %v", err)
+			}
+			var txSerVal int64
+			if err := txS.QueryRowContext(ctx, `UPDATE tx_ser SET s = DEFAULT WHERE id = 1 RETURNING s`).Scan(&txSerVal); err != nil || txSerVal != 3 {
+				_ = txS.Rollback()
+				t.Fatalf("tx UPDATE tx_ser RETURNING s = %d err=%v, want 3", txSerVal, err)
+			}
+			if err := txS.Commit(); err != nil {
+				t.Fatalf("tx Commit tx_ser: %v", err)
+			}
+
+			// #11: Unquoted SET BALANCE = NULL resolves to balance INTEGER NOT NULL -> 23502.
+			if _, err := db.ExecContext(ctx, fmt.Sprintf(`CREATE TABLE fold_upd (id BIGINT PRIMARY KEY, balance INTEGER NOT NULL) ENGINE = document%s`, tc.withOpt)); err != nil {
+				t.Fatalf("CREATE fold_upd: %v", err)
+			}
+			if _, err := db.ExecContext(ctx, `INSERT INTO fold_upd (id, balance) VALUES (1, 10)`); err != nil {
+				t.Fatalf("seed fold_upd: %v", err)
+			}
+			_, err = db.ExecContext(ctx, `UPDATE fold_upd SET BALANCE = NULL WHERE id = 1`)
+			assertSQLState(t, err, "23502", "unquoted SET BALANCE = NULL")
+			_, err = db.ExecContext(ctx, `INSERT INTO fold_upd (id, balance) VALUES (1, 20) ON CONFLICT (id) DO UPDATE SET BALANCE = NULL`)
+			assertSQLState(t, err, "23502", "unquoted ON CONFLICT SET BALANCE = NULL")
+		})
+	}
+}

@@ -3391,6 +3391,7 @@ func (c *sqlConn) execUpdateReturningInTx(
 	if err != nil {
 		return nil, err
 	}
+	ctx = c.withStagedSerialCtx(ctx, c.activeTx, stmt.Table)
 	if meta.Options.RowSchema == nil {
 		if err := docConstraintsRejectPKUpdate(meta.Options.DocumentConstraints, stmt.Table, stmt.Assignments); err != nil {
 			return nil, err
@@ -3565,6 +3566,11 @@ func (c *sqlConn) execUpdateReturningInTx(
 		postDoc := cur
 		if changed {
 			postDoc = repl
+			if format == collections.DocumentFormatTemplateV1 && col == nil && len(patchedJSON) > 0 {
+				postDoc = patchedJSON
+			}
+		} else if format == collections.DocumentFormatTemplateV1 && col == nil && hasStagedRaw && len(stagedRaw) > 0 {
+			postDoc = stagedRaw
 		}
 		pending = append(pending, pendingTxUpdate{
 			id:          id,
@@ -3586,7 +3592,11 @@ func (c *sqlConn) execUpdateReturningInTx(
 	// Build and project RETURNING rows BEFORE staging any tx mutations so
 	// memory-budget, partition-bounds, or runtime expression errors leave zero
 	// partial writes.
-	src, err := buildReturningMemTableFromStoredDocs(ctx, col, meta, stmt.Table, matchedIDs, postDocs, format, budget)
+	retFmt := format
+	if format == collections.DocumentFormatTemplateV1 && col == nil {
+		retFmt = collections.DocumentFormatJSON
+	}
+	src, err := buildReturningMemTableFromStoredDocs(ctx, col, meta, stmt.Table, matchedIDs, postDocs, retFmt, budget)
 	if err != nil {
 		return nil, err
 	}
@@ -4774,6 +4784,7 @@ func execUpdateInTx(
 	if err != nil {
 		return 0, err
 	}
+	ctx = conn.withStagedSerialCtx(ctx, tx, stmt.Table)
 	col := openCollectionSharedOptionalInTx(mgr, tx, stmt.Table)
 	format := docFormatForTx(col, meta)
 	hasChecks := meta.Options.RowSchema != nil && len(meta.Options.RowSchema.CheckConstraints) > 0

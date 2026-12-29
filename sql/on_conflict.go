@@ -70,7 +70,7 @@ func sameColumnSetTarget(a []string, aQuoted []bool, b []string) bool {
 					matched = true
 					break
 				}
-			} else if strings.EqualFold(target, s) {
+			} else if target == strings.ToLower(s) {
 				used[j] = true
 				matched = true
 				break
@@ -87,7 +87,72 @@ func onConflictColMatches(want string, quoted bool, actual string) bool {
 	if quoted {
 		return actual == want
 	}
-	return strings.EqualFold(actual, want)
+	return actual == strings.ToLower(want)
+}
+
+func validateOnConflictTargetWhere(meta collections.CollectionMeta, table string, expr Expr, params []ParamValue) error {
+	switch e := expr.(type) {
+	case nil:
+		return nil
+	case *LiteralExpr:
+		if e.Val.Kind == query.KindBool || e.Val.Kind == query.KindNull {
+			return nil
+		}
+		return schemaErr("42804", "argument of ON CONFLICT WHERE must be type boolean")
+	case *ParamExpr:
+		if e.Index >= 0 && e.Index < len(params) {
+			if params[e.Index].Val.Kind != query.KindBool && params[e.Index].Val.Kind != query.KindNull {
+				return schemaErr("42804", "argument of ON CONFLICT WHERE must be type boolean")
+			}
+		}
+		return nil
+	case *IdentExpr:
+		if len(e.Parts) == 0 {
+			return nil
+		}
+		name := e.Parts[len(e.Parts)-1]
+		quoted := len(e.quotedParts) > 0 && e.quotedParts[len(e.quotedParts)-1]
+		if !quoted {
+			name = strings.ToLower(name)
+		}
+		if meta.Options.RowSchema != nil {
+			if col, ok := rowSchemaColumnByName(meta.Options.RowSchema, name); ok && col.Type != collections.RowColBool {
+				return schemaErr("42804", "argument of ON CONFLICT WHERE must be type boolean")
+			}
+		} else if meta.Options.DocumentConstraints != nil {
+			if col, _, ok := docConstraintsColumnByName(meta.Options.DocumentConstraints, name); ok && col.Type != collections.RowColBool {
+				return schemaErr("42804", "argument of ON CONFLICT WHERE must be type boolean")
+			}
+		}
+		return nil
+	case *UnaryExpr:
+		switch e.Op {
+		case query.OpNot:
+			return validateOnConflictTargetWhere(meta, table, e.Child, params)
+		case query.OpIsNull, query.OpIsNotNull:
+			return nil
+		default:
+			return schemaErr("42804", "argument of ON CONFLICT WHERE must be type boolean")
+		}
+	case *BinaryExpr:
+		switch e.Op {
+		case query.OpAnd, query.OpOr:
+			if err := validateOnConflictTargetWhere(meta, table, e.Left, params); err != nil {
+				return err
+			}
+			return validateOnConflictTargetWhere(meta, table, e.Right, params)
+		case query.OpEq, query.OpNeq, query.OpLt, query.OpLte, query.OpGt, query.OpGte:
+			return nil
+		default:
+			return schemaErr("42804", "argument of ON CONFLICT WHERE must be type boolean")
+		}
+	case *BetweenExpr, *InExpr, *LikeExpr, *ExistsExpr:
+		return nil
+	case *ArrayExpr:
+		return schemaErr("42804", "argument of ON CONFLICT WHERE must be type boolean")
+	default:
+		return nil
+	}
 }
 
 func validateOnConflictTarget(meta collections.CollectionMeta, table string, oc *OnConflictClause, params []ParamValue) (onConflictTarget, error) {
@@ -153,6 +218,11 @@ func validateOnConflictTarget(meta collections.CollectionMeta, table string, oc 
 			matchPK:          true,
 			uniqueIndexNames: names,
 		}, nil
+	}
+	if oc.TargetWhere != nil {
+		if err := validateOnConflictTargetWhere(meta, table, oc.TargetWhere, params); err != nil {
+			return onConflictTarget{}, err
+		}
 	}
 	if len(oc.TargetColumns) == 1 {
 		col := oc.TargetColumns[0]
@@ -1673,7 +1743,11 @@ func execInsertOnConflictInTxWithTargetInner(
 				}
 			}
 			for aIdx, assign := range stmt.OnConflict.Assignments {
-				if strings.EqualFold(assign.Column, "_id") {
+				targetCol := assign.Column
+				if dc != nil {
+					targetCol = resolveDocAssignmentColumn(dc, assign.Column, assign.ColumnQuoted)
+				}
+				if strings.EqualFold(targetCol, "_id") {
 					if evaluatedVals[aIdx].Kind != query.KindString || string(evaluatedVals[aIdx].Bytes) != string(conflictID) {
 						rollbackStmt()
 						return 0, target, nil, fmt.Errorf("%w: updating _id in ON CONFLICT DO UPDATE is not supported", ErrUnsupportedSQL)
@@ -1681,18 +1755,18 @@ func execInsertOnConflictInTxWithTargetInner(
 					continue
 				}
 				op := compiledUpdateOp{
-					Path: assign.Column,
+					Path: targetCol,
 					Kind: updateOpSet,
 					Val:  evaluatedVals[aIdx],
 				}
 				if dc != nil {
-					rc, dcErr := docConstraintRowColDef(dc, assign.Column)
+					rc, dcErr := docConstraintRowColDef(dc, targetCol)
 					if dcErr != nil {
 						rollbackStmt()
 						return 0, target, nil, dcErr
 					}
 					enumLoaded := true
-					if err := rejectDocNestedDomainUpdate(ctx, mgr, stmt.Table, dc, assign.Column, &enumCols, &enumLoaded); err != nil {
+					if err := rejectDocNestedDomainUpdate(ctx, mgr, stmt.Table, dc, targetCol, &enumCols, &enumLoaded); err != nil {
 						rollbackStmt()
 						return 0, target, nil, err
 					}
@@ -1710,9 +1784,11 @@ func execInsertOnConflictInTxWithTargetInner(
 									srcRaw       []byte
 									hasSrcRaw    bool
 									srcFieldName string
+									srcQuoted    bool
 									isDirectCopy bool
 								)
 								if len(idExpr.Parts) == 2 {
+									srcQuoted = len(idExpr.quotedParts) > 1 && idExpr.quotedParts[1]
 									if strings.EqualFold(idExpr.Parts[0], "excluded") {
 										srcDoc, srcRaw, hasSrcRaw = proposedDoc, proposedRawJSON, len(proposedRawJSON) > 0
 										srcFieldName = idExpr.Parts[1]
@@ -1723,9 +1799,15 @@ func execInsertOnConflictInTxWithTargetInner(
 										isDirectCopy = true
 									}
 								} else {
+									srcQuoted = len(idExpr.quotedParts) > 0 && idExpr.quotedParts[0]
 									srcDoc, srcRaw, hasSrcRaw = existingDoc, stagedRaw, hasStagedRaw
 									srcFieldName = idExpr.Parts[0]
 									isDirectCopy = true
+								}
+								if isDirectCopy {
+									srcFieldName = resolveDocAssignmentColumn(dc, srcFieldName, srcQuoted)
+									srcCol, _, hasSrcCol := docConstraintsColumnByName(dc, srcFieldName)
+									isDirectCopy = hasSrcCol && srcCol.Type == collections.RowColJSON && srcCol.ToRowColumnDef().ArrayElementType == ""
 								}
 								if isDirectCopy {
 									rawBytes, foundRaw, rErr := extractRawJSONFieldBytes(col, format, srcDoc, srcRaw, hasSrcRaw, srcFieldName)

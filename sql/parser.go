@@ -2767,9 +2767,17 @@ func (p *parser) parseOnConflictClause() (*OnConflictClause, error) {
 			if err != nil {
 				return nil, err
 			}
+			quoted := false
+			for _, q := range colIdent.quotedParts {
+				if q {
+					quoted = true
+					break
+				}
+			}
 			clause.Assignments = append(clause.Assignments, Assignment{
-				Column: colIdent.Path(),
-				Value:  val,
+				Column:       colIdent.Path(),
+				ColumnQuoted: quoted,
+				Value:        val,
 			})
 			if p.cur.Kind != TokComma {
 				break
@@ -2957,9 +2965,17 @@ func (p *parser) parseUpdate() (*UpdateStmt, error) {
 		if err != nil {
 			return nil, err
 		}
+		quoted := false
+		for _, q := range colIdent.quotedParts {
+			if q {
+				quoted = true
+				break
+			}
+		}
 		stmt.Assignments = append(stmt.Assignments, Assignment{
-			Column: colIdent.Path(),
-			Value:  val,
+			Column:       colIdent.Path(),
+			ColumnQuoted: quoted,
+			Value:        val,
 		})
 		if p.cur.Kind != TokComma {
 			break

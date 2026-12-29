@@ -297,6 +297,7 @@ func (*UpdateStmt) stmtNode() {}
 // Assignment is one col = expr pair in an UPDATE SET clause.
 type Assignment struct {
 	Column              string
+	ColumnQuoted        bool
 	Value               Expr
 	deferredNullDefault bool
 	parentDefaultCol    *collections.RowColumnDef

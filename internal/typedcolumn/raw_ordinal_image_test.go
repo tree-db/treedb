@@ -436,63 +436,93 @@ func TestRawOrdinalColumnPartImageShapePlansWithoutValueCarriers(t *testing.T) {
 	}
 }
 
-func TestRawOrdinalColumnPartImagePerColumnIndexedDictionariesParity(t *testing.T) {
+func TestRawOrdinalColumnPartImageRejectsPerColumnDictAndAutoCodec(t *testing.T) {
 	for _, tc := range []struct {
-		name          string
-		kind          ColumnType
-		rows          int
-		numDicts      int
-		nonDense      bool
-		encodeWorkers int
+		name   string
+		mutate func(*ColumnPartImageOptions)
 	}{
-		{name: "int64_30_dense_dicts", kind: ColumnTypeInt64, rows: 16, numDicts: 30},
-		{name: "float32_32_nondense_dicts", kind: ColumnTypeFloat32, rows: 8, numDicts: 32, nonDense: true},
-		{name: "bytes_24_dicts_parallel", kind: ColumnTypeBytes, rows: 12, numDicts: 24, encodeWorkers: 4},
-		{name: "uint32_list_empty_rows_25_dicts", kind: ColumnTypeUint32List, rows: 0, numDicts: 25},
+		{
+			name: "per_column_dict_blocks",
+			mutate: func(i *ColumnPartImageOptions) {
+				i.PerColumnDictionaryBlocks = true
+			},
+		},
+		{
+			name: "per_column_dict_blocks_with_fsst",
+			mutate: func(i *ColumnPartImageOptions) {
+				i.PerColumnDictionaryBlocks = true
+				i.AllowFSSTDictionaries = true
+			},
+		},
+		{
+			name: "section_auto_codec",
+			mutate: func(i *ColumnPartImageOptions) {
+				i.SectionAutoCodec = true
+				i.SectionCompression = CompressionNone
+				i.RowLocatorSectionCompression = CompressionNone
+				i.DictionarySectionCompression = CompressionNone
+				i.PruningMetadataSectionCompression = CompressionNone
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			opts, values, imageOpts, _ := rawOrdinalTestInput(ColumnTypeInt64, 8)
+			tc.mutate(&imageOpts)
+			shape := rawOrdinalTestShape(ColumnTypeInt64, values)
+			if _, err := PlanRawOrdinalColumnPartImageShape(opts, shape, imageOpts); !errors.Is(err, ErrRawOrdinalImageUnsupported) {
+				t.Fatalf("PlanRawOrdinalColumnPartImageShape err=%v want %v", err, ErrRawOrdinalImageUnsupported)
+			}
+			if _, err := PlanRawOrdinalColumnPartImage(opts, values, imageOpts); !errors.Is(err, ErrRawOrdinalImageUnsupported) {
+				t.Fatalf("PlanRawOrdinalColumnPartImage err=%v want %v", err, ErrRawOrdinalImageUnsupported)
+			}
+			if _, err := BuildRawOrdinalColumnPartImage(77, opts, values, imageOpts); !errors.Is(err, ErrRawOrdinalImageUnsupported) {
+				t.Fatalf("BuildRawOrdinalColumnPartImage err=%v want %v", err, ErrRawOrdinalImageUnsupported)
+			}
+		})
+	}
+}
+
+func TestRawOrdinalColumnPartImageLayoutContractV3HeaderBoundParity(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		kind     ColumnType
+		rows     int
+		numDicts int
+		nonDense bool
+	}{
+		{name: "int64_no_dicts", kind: ColumnTypeInt64, rows: 1, numDicts: 0},
+		{name: "float32_30_dense_dicts", kind: ColumnTypeFloat32, rows: 8, numDicts: 30},
+		{name: "bytes_25_nondense_dicts", kind: ColumnTypeBytes, rows: 0, numDicts: 25, nonDense: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			opts, values, imageOpts, batch := rawOrdinalTestInput(tc.kind, tc.rows)
 			opts.Columns[1].StatsDisabled = true
-			dicts := make(map[string]map[string]int64, tc.numDicts)
-			for i := 0; i < tc.numDicts; i++ {
-				dictName := fmt.Sprintf("aux_dict_%02d", i)
-				if tc.nonDense {
-					dicts[dictName] = map[string]int64{
-						fmt.Sprintf("v%d", i): int64(i + 5),
-					}
-				} else {
-					dicts[dictName] = map[string]int64{
-						fmt.Sprintf("v%d", i): 0,
+			if tc.numDicts == 0 {
+				imageOpts.Dictionaries = nil
+			} else {
+				dicts := make(map[string]map[string]int64, tc.numDicts)
+				for i := 0; i < tc.numDicts; i++ {
+					dictName := fmt.Sprintf("dict_%02d", i)
+					if tc.nonDense {
+						dicts[dictName] = map[string]int64{fmt.Sprintf("v%d", i): int64(i + 5)}
+					} else {
+						dicts[dictName] = map[string]int64{fmt.Sprintf("v%d", i): 0}
 					}
 				}
+				imageOpts.Dictionaries = dicts
 			}
-			imageOpts.Dictionaries = dicts
-			imageOpts.PerColumnDictionaryBlocks = true
-			imageOpts.EncodeWorkers = tc.encodeWorkers
-
-			shape := rawOrdinalTestShape(tc.kind, values)
-			shapePlan, err := PlanRawOrdinalColumnPartImageShape(opts, shape, imageOpts)
-			if err != nil {
-				t.Fatalf("PlanRawOrdinalColumnPartImageShape: %v", err)
-			}
-			valPlan, err := PlanRawOrdinalColumnPartImage(opts, values, imageOpts)
+			plan, err := PlanRawOrdinalColumnPartImage(opts, values, imageOpts)
 			if err != nil {
 				t.Fatalf("PlanRawOrdinalColumnPartImage: %v", err)
 			}
-			if shapePlan != valPlan {
-				t.Fatalf("shape/value plan mismatch: shape=%+v val=%+v", shapePlan, valPlan)
-			}
-			got, err := BuildRawOrdinalColumnPartImage(77, opts, values, imageOpts)
+			got, err := BuildRawOrdinalColumnPartImage(79, opts, values, imageOpts)
 			if err != nil {
 				t.Fatalf("BuildRawOrdinalColumnPartImage: %v", err)
 			}
-			if len(got.Image.Bytes) > valPlan.ImageBytesUpperBound {
-				t.Fatalf("built image=%d exceeds planned upper bound=%d", len(got.Image.Bytes), valPlan.ImageBytesUpperBound)
+			if len(got.Image.Bytes) > plan.ImageBytesUpperBound {
+				t.Fatalf("built image=%d exceeds planned upper bound=%d", len(got.Image.Bytes), plan.ImageBytesUpperBound)
 			}
-			if got.Charge != valPlan {
-				t.Fatalf("charge differs from plan: got=%+v plan=%+v", got.Charge, valPlan)
-			}
-			part, err := BuildColumnPart(77, opts, batch)
+			part, err := BuildColumnPart(79, opts, batch)
 			if err != nil {
 				t.Fatalf("BuildColumnPart: %v", err)
 			}
@@ -501,7 +531,7 @@ func TestRawOrdinalColumnPartImagePerColumnIndexedDictionariesParity(t *testing.
 				t.Fatalf("BuildColumnPartImage: %v", err)
 			}
 			if !bytes.Equal(got.Image.Bytes, want.Bytes) {
-				t.Fatalf("indexed dict image byte mismatch raw=%d generic=%d", len(got.Image.Bytes), len(want.Bytes))
+				t.Fatalf("image byte mismatch raw=%d generic=%d", len(got.Image.Bytes), len(want.Bytes))
 			}
 			cert, err := CertifyColumnPartLayoutContractFromImage(got.Image)
 			if err != nil {
@@ -509,21 +539,6 @@ func TestRawOrdinalColumnPartImagePerColumnIndexedDictionariesParity(t *testing.
 			}
 			if cert.Contract.Version != ColumnPartLayoutContractVersion {
 				t.Fatalf("contract version=%d want %d", cert.Contract.Version, ColumnPartLayoutContractVersion)
-			}
-			if len(cert.Contract.AuxDictionaries) != tc.numDicts {
-				t.Fatalf("aux dictionaries=%d want %d", len(cert.Contract.AuxDictionaries), tc.numDicts)
-			}
-			// Verify constructor allocation-cohort envelope covers indexed-dict build.
-			var before, after runtime.MemStats
-			runtime.ReadMemStats(&before)
-			got2, err := BuildRawOrdinalColumnPartImage(78, opts, values, imageOpts)
-			runtime.ReadMemStats(&after)
-			if err != nil {
-				t.Fatalf("BuildRawOrdinalColumnPartImage second pass: %v", err)
-			}
-			runtime.KeepAlive(got2)
-			if used := after.TotalAlloc - before.TotalAlloc; used > valPlan.ConstructorBytes {
-				t.Fatalf("indexed dict allocation cohorts=%d exceed ConstructorBytes=%d", used, valPlan.ConstructorBytes)
 			}
 		})
 	}

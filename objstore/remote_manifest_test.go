@@ -3011,7 +3011,14 @@ func (b *gcGetWithETagOnlyMissingETagBackend) GetWithETag(ctx context.Context, k
 	return b.inner.GetWithETag(ctx, key)
 }
 func (b *gcGetWithETagOnlyMissingETagBackend) PutIfAbsent(ctx context.Context, key string, data []byte, ct string) (string, error) {
-	return b.inner.PutIfAbsent(ctx, key, data, ct)
+	etag, err := b.inner.PutIfAbsent(ctx, key, data, ct)
+	if err != nil {
+		return "", err
+	}
+	if strings.HasSuffix(key, "/"+DefaultManifestFileName) {
+		return "", ErrConditionalPutMissingETag
+	}
+	return etag, nil
 }
 func (b *gcGetWithETagOnlyMissingETagBackend) PutIfMatch(ctx context.Context, key string, data []byte, ct, expectedETag string) (string, error) {
 	if _, err := b.inner.PutIfMatch(ctx, key, data, ct, expectedETag); err != nil {
@@ -3022,25 +3029,40 @@ func (b *gcGetWithETagOnlyMissingETagBackend) PutIfMatch(ctx context.Context, ke
 }
 
 func TestGarbageCollectRemote_CustomGetWithETagNoRoutedMissingETagRecovers(t *testing.T) {
-	// Cross-file gc.go:627-632: custom backend implementing GetWithETagBackend
-	// (no routed read interface) recovers lease acquire ETag when PutIfMatch
-	// returns ErrConditionalPutMissingETag.
+	// Cross-file gc.go:627-632 & manifest.go:2585-2800: custom backend
+	// implementing GetWithETagBackend (no routed read interface) recovers
+	// initial pointer PutIfAbsent, fenced publish lease acquire + final
+	// pointer PutIfMatch, and GC lease acquire/release on
+	// ErrConditionalPutMissingETag.
 	ctx := context.Background()
 	b := &gcGetWithETagOnlyMissingETagBackend{inner: NewMemoryBackend()}
-	m := &SnapshotManifest{
+	m1 := &SnapshotManifest{
 		SchemaVersion: SnapshotManifestSchemaVersion,
 		SnapshotID:    "snap-gc-gwe-only-1",
 		MetaFile:      "snapshots/snap-gc-gwe-only-1/meta.tar.zst",
 		MetaSHA256:    sha256HexBytes([]byte("meta-gc-gwe-only-1")),
 		MetaBytes:     int64(len("meta-gc-gwe-only-1")),
 	}
-	if _, err := PublishManifestConditional(ctx, b, "pfx", m, ""); err != nil {
-		t.Fatalf("PublishManifestConditional: %v", err)
+	etag1, err := PublishManifestConditional(ctx, b, "pfx", m1, "")
+	if err != nil || !isStrongETag(etag1) {
+		t.Fatalf("initial PublishManifestConditional got=(%q, %v), want strong ETag", etag1, err)
+	}
+	m2 := &SnapshotManifest{
+		SchemaVersion: SnapshotManifestSchemaVersion,
+		SnapshotID:    "snap-gc-gwe-only-2",
+		MetaFile:      "snapshots/snap-gc-gwe-only-2/meta.tar.zst",
+		MetaSHA256:    sha256HexBytes([]byte("meta-gc-gwe-only-2")),
+		MetaBytes:     int64(len("meta-gc-gwe-only-2")),
+	}
+	etag2, err := PublishManifestConditional(ctx, b, "pfx", m2, etag1)
+	if err != nil || !isStrongETag(etag2) {
+		t.Fatalf("fenced PublishManifestConditional got=(%q, %v), want strong ETag", etag2, err)
 	}
 	if _, err := GarbageCollectRemote(ctx, b, "pfx", GCOptions{KeepRecentSnapshots: 1}); err != nil {
 		t.Fatalf("GarbageCollectRemote: %v", err)
 	}
-	if b.putIfMatchCount != 2 {
-		t.Fatalf("putIfMatchCount=%d, want 2 (acquire + release)", b.putIfMatchCount)
+	// 2 from fenced publish (lease acquire + final commit, no rollback) + 2 from GC (acquire + release).
+	if b.putIfMatchCount != 4 {
+		t.Fatalf("putIfMatchCount=%d, want 4", b.putIfMatchCount)
 	}
 }

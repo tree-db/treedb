@@ -2584,6 +2584,7 @@ func PublishManifestConditional(ctx context.Context, backend ConditionalBackend,
 		authAny = unwrapped
 	}
 	authBackend, _ := authAny.(Backend)
+	authGWE, hasAuthGWE := authAny.(GetWithETagBackend)
 	if _, ok := authAny.(ConditionalBackend); !ok {
 		return "", fmt.Errorf("objstore: authoritative primary backend does not support ConditionalBackend: %w", errors.ErrUnsupported)
 	}
@@ -2629,7 +2630,7 @@ func PublishManifestConditional(ctx context.Context, backend ConditionalBackend,
 		}
 		newETag, err = backend.PutIfAbsent(ctx, pointerKey, versionedJSON, "application/json")
 		if errors.Is(err, ErrConditionalPutMissingETag) {
-			newETag, err = recoverCommittedPointerETag(ctx, authBackend, pointerKey, versionedJSON)
+			newETag, err = recoverCommittedPointerETagWithGetter(ctx, authBackend, authGWE, pointerKey, versionedJSON)
 		}
 		if err != nil {
 			return "", fmt.Errorf("objstore: publish pointer manifest %q: %w", pointerKey, err)
@@ -2645,8 +2646,8 @@ func PublishManifestConditional(ctx context.Context, backend ConditionalBackend,
 		curETag string
 		getErr  error
 	)
-	if gwe, ok := authAny.(GetWithETagBackend); ok {
-		curRaw, curETag, getErr = gwe.GetWithETag(ctx, pointerKey)
+	if hasAuthGWE {
+		curRaw, curETag, getErr = authGWE.GetWithETag(ctx, pointerKey)
 	} else {
 		curRaw, getErr = getter.Get(ctx, pointerKey)
 	}
@@ -2697,7 +2698,7 @@ func PublishManifestConditional(ctx context.Context, backend ConditionalBackend,
 		// PutIfAbsent(versionedKey), so any intervening GC fails this CAS cleanly.
 		newETag, err = backend.PutIfMatch(ctx, pointerKey, pointerJSON, "application/json", expected)
 		if errors.Is(err, ErrConditionalPutMissingETag) {
-			newETag, err = recoverCommittedPointerETag(ctx, authBackend, pointerKey, pointerJSON)
+			newETag, err = recoverCommittedPointerETagWithGetter(ctx, authBackend, authGWE, pointerKey, pointerJSON)
 		}
 		if err != nil {
 			return "", fmt.Errorf("objstore: publish pointer manifest %q: %w", pointerKey, err)
@@ -2747,7 +2748,7 @@ func PublishManifestConditional(ctx context.Context, backend ConditionalBackend,
 
 	pubFenceETag, err := backend.PutIfMatch(ctx, pointerKey, fencedCurJSON, "application/json", expected)
 	if errors.Is(err, ErrConditionalPutMissingETag) {
-		pubFenceETag, err = recoverCommittedPointerETag(ctx, authBackend, pointerKey, fencedCurJSON)
+		pubFenceETag, err = recoverCommittedPointerETagWithGetter(ctx, authBackend, authGWE, pointerKey, fencedCurJSON)
 	}
 	if err != nil {
 		return "", fmt.Errorf("objstore: acquire publish lease on %q: %w", pointerKey, err)
@@ -2793,7 +2794,7 @@ func PublishManifestConditional(ctx context.Context, backend ConditionalBackend,
 	newETag, err = backend.PutIfMatch(ctx, pointerKey, pointerJSON, "application/json", pubFenceETag)
 	if errors.Is(err, ErrConditionalPutMissingETag) {
 		committed = true
-		newETag, err = recoverCommittedPointerETag(ctx, authBackend, pointerKey, pointerJSON)
+		newETag, err = recoverCommittedPointerETagWithGetter(ctx, authBackend, authGWE, pointerKey, pointerJSON)
 		if err != nil {
 			return "", fmt.Errorf("objstore: publish pointer manifest %q: %w", pointerKey, err)
 		}
@@ -2806,14 +2807,12 @@ func PublishManifestConditional(ctx context.Context, backend ConditionalBackend,
 	return newETag, nil
 }
 
-// recoverCommittedPointerETag recovers a strong ETag after a conditional PUT
-// committed (2xx) without returning an ETag header. It always reads from the
-// authoritative primary backend (never a failover mirror), verifies exact byte
-// equality against expectedBytes, and requires a strong ETag.
-func recoverCommittedPointerETag(ctx context.Context, b Backend, key string, expectedBytes []byte) (string, error) {
-	return recoverCommittedPointerETagWithGetter(ctx, b, nil, key, expectedBytes)
-}
-
+// recoverCommittedPointerETagWithGetter recovers a strong ETag after a
+// conditional PUT committed (2xx) without returning an ETag header. It always
+// reads from the authoritative primary backend (never a failover mirror),
+// verifies exact byte equality against expectedBytes, and requires a strong
+// ETag. When b lacks a built-in or routed ETag-bearing read interface,
+// fallbackGetter (resolved from the same authoritative backend) is used.
 func recoverCommittedPointerETagWithGetter(ctx context.Context, b Backend, fallbackGetter GetWithETagBackend, key string, expectedBytes []byte) (string, error) {
 	if ctx != nil {
 		if err := ctx.Err(); err != nil {

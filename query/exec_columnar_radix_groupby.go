@@ -14909,6 +14909,14 @@ func (cp *CompiledPlan) tryLocalPreAggBatch(
 		}
 	}
 
+	// Local pre-aggregation is about to aggregate and may flush into w.bufs;
+	// finalize and invalidate any batch-scoped raw int64 scatter cursors first
+	// so open raw blocks are never overwritten or invalidated.
+	if preparedLUTs != nil && preparedLUTs.rawI64Cursors != nil {
+		w.syncRawI64Cursors(preparedLUTs.rawI64Cursors)
+		preparedLUTs.rawI64Cursors = nil
+	}
+
 	unallocatedLP := (lp.isFlatI64 && cap(lp.flatI64) == 0) || (!lp.isFlatI64 && cap(lp.slotMeta) == 0)
 	if unallocatedLP {
 		sampleNearUnique := false

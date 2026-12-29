@@ -2214,4 +2214,111 @@ func TestRadixChunkedRawI64Scatter_ReusesOpenCursorsAndCoalescesSparseLUTWindows
 	if totalWritten != int64(len(coalesced)) {
 		t.Fatalf("totalWritten = %d, want %d", totalWritten, len(coalesced))
 	}
+
+	// 3. When adaptive local pre-aggregation resumes after lp.bypassLeft expires
+	// on a later chunk, open rawI64Cursors must be synced & invalidated before
+	// tryLocalPreAggBatch writes into w.bufs so no raw keys/headers are corrupted.
+	store2 := newRadixSpillStore(numParts, 64<<20, t.TempDir())
+	defer store2.Close()
+	st2 := acquireRadixPhase1Staging(numParts, 4096)
+	w2 := &radixPhase1Worker{
+		staging: st2,
+		bufs:    st2.bufs,
+		counts:  st2.counts,
+	}
+	defer w2.release()
+	plan := &radixGroupByPlan{
+		shape:               radixShapeInt64,
+		numIntKeys:          1,
+		intKeys:             [2]radixIntKeySource{{colSlot: 0}},
+		aggs:                []radixAggSpec{{op: AggCountStar}},
+		countStarOnly:       true,
+		packHashMask:        true,
+		keyOffset:           8,
+		fixedBytes:          16,
+		preAggBit:           1 << 1,
+		preAggFixedBytes:    24,
+		supportsLocalPreAgg: true,
+	}
+	// Repeat keys so resumed local pre-aggregation actually aggregates & flushes.
+	repKeys := make([]int64, 512)
+	for i := range repKeys {
+		repKeys[i] = int64(i % 8)
+	}
+	repBatch := &collections.ProjectedColumnBatch{
+		Rows: len(repKeys),
+		Columns: []collections.ProjectedColumnSlice{{
+			Name:   "k",
+			Kind:   collections.ProjectedColumnInt64,
+			Int64s: repKeys,
+		}},
+	}
+	w2.localPreAgg = &radixLocalPreAgg{
+		plan:       plan,
+		sem:        NullSemanticsSQL,
+		isFlatI64:  plan.useFlatI64Table(),
+		bypassLeft: 16,
+		bypassStep: radixLocalPreAggBypassInit,
+	}
+	prepLUTs := radixBatchComputedLUTs{prepared: true, deferRawI64Sync: true}
+	cp := &CompiledPlan{opts: QueryOptions{NullSemantics: NullSemanticsSQL}}
+	chunkA := make([]int, 16)
+	for i := range chunkA {
+		chunkA[i] = i
+	}
+	chunkB := make([]int, len(repKeys)-16)
+	for i := range chunkB {
+		chunkB[i] = 16 + i
+	}
+	// Chunk A hits bypassLeft==16 -> opens rawI64Cursors (stays open).
+	if err := cp.partitionBatchRadixWithLUTs(context.Background(), plan, repBatch, w2, store2, shift, numParts, false, 1<<20, true, chunkA, nil, &prepLUTs); err != nil {
+		t.Fatalf("partitionBatch chunkA: %v", err)
+	}
+	if prepLUTs.rawI64Cursors == nil {
+		t.Fatalf("expected rawI64Cursors to remain open after bypassed chunkA")
+	}
+	// Chunk B expires bypassLeft -> tryLocalPreAggBatch must sync & clear rawI64Cursors
+	// before aggregating and flushing into w2.bufs.
+	if err := cp.partitionBatchRadixWithLUTs(context.Background(), plan, repBatch, w2, store2, shift, numParts, false, 1<<20, true, chunkB, nil, &prepLUTs); err != nil {
+		t.Fatalf("partitionBatch chunkB: %v", err)
+	}
+	if prepLUTs.rawI64Cursors != nil {
+		t.Fatalf("expected rawI64Cursors to be synced and cleared when local pre-agg resumed")
+	}
+	if err := w2.flushLocalPreAggCrossPart(context.Background(), store2, shift); err != nil {
+		t.Fatalf("flushLocalPreAggCrossPart: %v", err)
+	}
+	if err := w2.flushAll(store2); err != nil {
+		t.Fatalf("flushAll: %v", err)
+	}
+	// Verify every key in repKeys was counted exactly once across all partitions.
+	var totalCount int64
+	for p := 0; p < numParts; p++ {
+		if store2.PartitionRowCount(p) == 0 {
+			continue
+		}
+		tbl, err := newRadixPartTable(plan, 0, 64, 0, NullSemanticsSQL, false)
+		if err != nil {
+			t.Fatalf("newRadixPartTable: %v", err)
+		}
+		var scratch []byte
+		if err := store2.ForEachChunk(p, &scratch, func(ch []byte) error {
+			return tbl.consumeChunk(context.Background(), ch)
+		}); err != nil {
+			t.Fatalf("consumeChunk part %d: %v", p, err)
+		}
+		if tbl.plan.useFlatI64Table() {
+			for _, slot := range tbl.flatI64 {
+				totalCount += int64(slot.count)
+			}
+			totalCount += int64(tbl.flatNullCount)
+		} else {
+			for _, c := range tbl.counts {
+				totalCount += c
+			}
+		}
+	}
+	if totalCount != int64(len(repKeys)) {
+		t.Fatalf("totalCount across partitions = %d, want %d (corrupted raw block / pre-agg flush)", totalCount, len(repKeys))
+	}
 }

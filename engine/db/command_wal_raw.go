@@ -1563,9 +1563,9 @@ func (db *DB) cleanupCommandWALCoveredSegmentsWithPreScanV1(scanSealedPrefix, al
 						return false, retainErr
 					}
 					var removeErr error
-					proof.segments, removeErr = removeCoveredCommandWALSegmentsWithRegistries(proof.segments, registries)
+					proof.segments, removeErr = removeCoveredCommandWALSegmentsWithRegistriesAndPreSync(proof.segments, registries, db.syncCommandWALCleanupNamespaceIfDirty)
 					for i := range proof.segments {
-						if proof.segments[i].Removed {
+						if proof.segments[i].Removed || proof.segments[i].namespaceMutated {
 							return true, removeErr
 						}
 					}
@@ -1580,9 +1580,13 @@ func (db *DB) cleanupCommandWALCoveredSegmentsWithPreScanV1(scanSealedPrefix, al
 						return false, retainErr
 					}
 					var removeErr error
-					proof.segments, removeErr = removeCoveredCommandWALSegmentsWithRegistry(proof.segments, registry)
+					var registries []*rootpublication.IdentityPinRegistry
+					if registry != nil {
+						registries = []*rootpublication.IdentityPinRegistry{registry}
+					}
+					proof.segments, removeErr = removeCoveredCommandWALSegmentsWithRegistriesAndPreSync(proof.segments, registries, db.syncCommandWALCleanupNamespaceIfDirty)
 					for i := range proof.segments {
-						if proof.segments[i].Removed {
+						if proof.segments[i].Removed || proof.segments[i].namespaceMutated {
 							return true, removeErr
 						}
 					}
@@ -1594,6 +1598,7 @@ func (db *DB) cleanupCommandWALCoveredSegmentsWithPreScanV1(scanSealedPrefix, al
 	}
 	decisions = proof.segments
 	removed := uint64(0)
+	namespaceMutated := false
 	removedBytes := uint64(0)
 	removedLogicalBytes := int64(0)
 	scannedBytes := uint64(0)
@@ -1619,6 +1624,9 @@ func (db *DB) cleanupCommandWALCoveredSegmentsWithPreScanV1(scanSealedPrefix, al
 			}
 		}
 		if !decision.Removed {
+			if decision.namespaceMutated {
+				namespaceMutated = true
+			}
 			retained++
 			if decision.Size > 0 {
 				retainedBytes += uint64(decision.Size)
@@ -1672,16 +1680,18 @@ func (db *DB) cleanupCommandWALCoveredSegmentsWithPreScanV1(scanSealedPrefix, al
 		db.commandWALCleanupRetainedError.Add(retainedError)
 	}
 	db.commandWALCleanupOldestPinnedLSN.Store(oldestPinnedLSN)
-	if removed > 0 {
-		db.commandWALCleanupUnlinkedPending.Add(removed)
-		db.commandWALCleanupBytesPending.Add(removedBytes)
-		db.commandWALCleanupNamespaceDirty.Store(true)
-		if removedLogicalBytes > 0 {
-			db.commandWALClosedBytes.Add(-removedLogicalBytes)
+	if removed > 0 || namespaceMutated {
+		if removed > 0 {
+			db.commandWALCleanupUnlinkedPending.Add(removed)
+			db.commandWALCleanupBytesPending.Add(removedBytes)
+			if removedLogicalBytes > 0 {
+				db.commandWALClosedBytes.Add(-removedLogicalBytes)
+			}
 		}
+		db.commandWALCleanupNamespaceDirty.Store(true)
 		if err != nil {
-			// At least one unlink completed, but cleanup stopped before the
-			// deletion directory could be proven durable.
+			// At least one namespace mutation completed, but cleanup stopped
+			// before the deletion directory could be proven durable.
 			return errors.Join(err, ErrRecoveryRequired)
 		}
 	}

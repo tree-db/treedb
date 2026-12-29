@@ -199,6 +199,7 @@ func TestRemoveCoveredCommandWALSegmentsDefersPerLaneAnchorUntilAfterDirSync(t *
 			}
 			decisions[i] = commandWALSegmentCleanupDecision{
 				Path:            p,
+				Frames:          1,
 				Covered:         true,
 				file:            f,
 				identity:        id,
@@ -276,6 +277,7 @@ func TestRemoveCoveredCommandWALSegmentsDefersPerLaneAnchorUntilAfterDirSync(t *
 			}
 			decisions[i] = commandWALSegmentCleanupDecision{
 				Path:            p,
+				Frames:          1,
 				Covered:         true,
 				file:            f,
 				identity:        id,
@@ -305,6 +307,86 @@ func TestRemoveCoveredCommandWALSegmentsDefersPerLaneAnchorUntilAfterDirSync(t *
 		}
 		if _, statErr := os.Stat(anchorPath); statErr != nil {
 			t.Fatalf("expected anchor file %s to remain on disk after wave1 failure, statErr=%v", anchorPath, statErr)
+		}
+	})
+
+	t.Run("trailing_empty_fixed_does_not_steal_anchor", func(t *testing.T) {
+		dir := t.TempDir()
+		registry := rootpublication.NewIdentityPinRegistry()
+		// seq 1 & 2 carry frames; seq 3 is a trailing empty fixed container (Frames == 0).
+		// seq 2 (not seq 3) MUST be held as the Wave 2 anchor after WAL dir sync.
+		frameCounts := []uint64{2, 2, 0}
+		decisions := make([]commandWALSegmentCleanupDecision, len(frameCounts))
+		for i, frames := range frameCounts {
+			p := filepath.Join(dir, fmt.Sprintf("commit-l0-%06d.log", i+1))
+			if err := os.WriteFile(p, []byte("closed-segment"), 0o600); err != nil {
+				t.Fatalf("write %s: %v", p, err)
+			}
+			f, err := os.Open(p)
+			if err != nil {
+				t.Fatalf("open %s: %v", p, err)
+			}
+			id, err := rootpublication.StableIdentityFromFile(f)
+			if err != nil {
+				_ = f.Close()
+				t.Fatalf("identity %s: %v", p, err)
+			}
+			decisions[i] = commandWALSegmentCleanupDecision{
+				Path:            p,
+				Frames:          frames,
+				Covered:         true,
+				file:            f,
+				identity:        id,
+				lane:            0,
+				seq:             uint64(i + 1),
+				generationKnown: true,
+			}
+		}
+		realAnchorPath := decisions[1].Path
+
+		var dirSynced atomic.Bool
+		var anchorUnlinkedBeforeSync atomic.Bool
+		var wave1Removed atomic.Int32
+		origRemove := commandWALSegmentRemoveFn
+		origSyncDir := syncDirFn
+		commandWALSegmentRemoveFn = func(path string) error {
+			if path == realAnchorPath {
+				if !dirSynced.Load() {
+					anchorUnlinkedBeforeSync.Store(true)
+				}
+			} else {
+				wave1Removed.Add(1)
+			}
+			return os.Remove(path)
+		}
+		syncDirFn = func(syncPath string) error {
+			if syncPath == dir {
+				if wave1Removed.Load() != 2 {
+					return fmt.Errorf("dir sync ran before Wave 1 (older + trailing empty) completed: %d/2", wave1Removed.Load())
+				}
+				dirSynced.Store(true)
+			}
+			return nil
+		}
+		defer func() {
+			commandWALSegmentRemoveFn = origRemove
+			syncDirFn = origSyncDir
+		}()
+
+		got, err := removeCoveredCommandWALSegmentsWithRegistry(decisions, registry)
+		if err != nil {
+			t.Fatalf("removeCoveredCommandWALSegmentsWithRegistry: %v", err)
+		}
+		if !dirSynced.Load() {
+			t.Fatalf("expected WAL dir sync barrier before unlinking real frame-bearing anchor")
+		}
+		if anchorUnlinkedBeforeSync.Load() {
+			t.Fatalf("real frame-bearing anchor %s was unlinked before WAL dir sync barrier", realAnchorPath)
+		}
+		for i, d := range got {
+			if !d.Removed || d.Error != "" {
+				t.Fatalf("decision[%d]: removed=%v err=%q", i, d.Removed, d.Error)
+			}
 		}
 	})
 }

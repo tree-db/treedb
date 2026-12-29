@@ -1016,11 +1016,12 @@ type commandWALSegmentCleanupDecision struct {
 	Frames          uint64
 	MinLSN          uint64
 	MaxLSN          uint64
-	Active          bool
-	Covered         bool
-	Removed         bool
-	Pinned          bool
-	Error           string
+	Active           bool
+	Covered          bool
+	Removed          bool
+	namespaceMutated bool
+	Pinned           bool
+	Error            string
 	identity        rootpublication.StableIdentity
 	file            *os.File
 	lane            int
@@ -1639,6 +1640,10 @@ func removeCoveredCommandWALSegmentsWithRegistry(decisions []commandWALSegmentCl
 }
 
 func removeCoveredCommandWALSegmentsWithRegistries(decisions []commandWALSegmentCleanupDecision, registries []*rootpublication.IdentityPinRegistry) (_ []commandWALSegmentCleanupDecision, retErr error) {
+	return removeCoveredCommandWALSegmentsWithRegistriesAndPreSync(decisions, registries, nil)
+}
+
+func removeCoveredCommandWALSegmentsWithRegistriesAndPreSync(decisions []commandWALSegmentCleanupDecision, registries []*rootpublication.IdentityPinRegistry, flushPriorDeletionDebt func() error) (_ []commandWALSegmentCleanupDecision, retErr error) {
 	defer func() {
 		if closeErr := closeCommandWALCleanupDecisions(decisions); closeErr != nil {
 			retErr = errors.Join(retErr, closeErr)
@@ -1731,6 +1736,15 @@ func removeCoveredCommandWALSegmentsWithRegistries(decisions []commandWALSegment
 			return decisions, err
 		}
 	}
+	if len(leases) > 0 && flushPriorDeletionDebt != nil {
+		// Flush any prior deletion-directory sync debt AFTER pin/handle
+		// validation and BEFORE unlinking any segment (such as a lone
+		// remaining recovery anchor on retry after a failed inter-wave sync).
+		if err := flushPriorDeletionDebt(); err != nil {
+			abortLeases()
+			return decisions, err
+		}
+	}
 	allowRecycle := !durabilitycut.Enabled() && commitlog.FixedWALCreationSupported() && isDefaultCommandWALSegmentRemoveFn()
 	unlinkWave := func(wave []cleanupLease) error {
 		if len(wave) == 0 {
@@ -1738,9 +1752,10 @@ func removeCoveredCommandWALSegmentsWithRegistries(decisions []commandWALSegment
 		}
 		if len(wave) > 1 && !durabilitycut.Enabled() {
 			type unlinkResult struct {
-				err     error
-				removed bool
-				staged  *commitlog.RecycledFixedWALStage
+				err              error
+				removed          bool
+				namespaceMutated bool
+				staged           *commitlog.RecycledFixedWALStage
 			}
 			results := make([]unlinkResult, len(wave))
 			wCount := min(len(wave), 4)
@@ -1789,7 +1804,10 @@ func removeCoveredCommandWALSegmentsWithRegistries(decisions []commandWALSegment
 								if errors.Is(stageErr, rootpublication.ErrResourceConflict) {
 									results[leaseIndex].err = errors.Join(ErrRecoveryRequired, stageErr)
 								} else {
-									results[leaseIndex].err = stageErr
+									// Non-conflict error from StageRecycledFixedWALSegment occurs after
+									// RenameStableChildFile succeeded and SyncStableNamespace failed.
+									results[leaseIndex].namespaceMutated = true
+									results[leaseIndex].err = errors.Join(ErrRecoveryRequired, stageErr)
 								}
 								continue
 							}
@@ -1817,6 +1835,9 @@ func removeCoveredCommandWALSegmentsWithRegistries(decisions []commandWALSegment
 				res := results[leaseIndex]
 				if res.err != nil {
 					res.staged.Discard()
+					if res.namespaceMutated {
+						decision.namespaceMutated = true
+					}
 					decision.Error = res.err.Error()
 					abortEntry(*entry)
 					entry.leases = nil
@@ -1891,6 +1912,11 @@ func removeCoveredCommandWALSegmentsWithRegistries(decisions []commandWALSegment
 				if stageErr != nil {
 					if errors.Is(stageErr, rootpublication.ErrResourceConflict) {
 						stageErr = errors.Join(ErrRecoveryRequired, stageErr)
+					} else {
+						// Non-conflict error from StageRecycledFixedWALSegment occurs after
+						// RenameStableChildFile succeeded and SyncStableNamespace failed.
+						decision.namespaceMutated = true
+						stageErr = errors.Join(ErrRecoveryRequired, stageErr)
 					}
 					decision.Error = stageErr.Error()
 					for i := leaseIndex; i < len(wave); i++ {
@@ -1953,31 +1979,44 @@ func removeCoveredCommandWALSegmentsWithRegistries(decisions []commandWALSegment
 
 	// Partition per-lane removable segments so older covered segments are
 	// unlinked and their WAL directory synced BEFORE removing the newest
-	// covered segment (the synced same-lane recovery anchor) in that lane.
-	// This guarantees a crash mid-cleanup never leaves an unsynced older
-	// covered segment on disk without its later synced same-lane anchor.
+	// frame-bearing covered segment (the synced same-lane recovery anchor) in
+	// that lane. Empty fixed segments (Frames == 0) cannot serve as a recovery
+	// anchor (recovery requires a decoded first frame) and stay in Wave 1 so a
+	// trailing empty segment never shifts the real frame-bearing anchor ahead
+	// of the directory-sync barrier.
 	type laneSpan struct {
-		maxSeq     uint64
-		maxLease   int
-		hasEarlier bool
+		maxFrameSeq   uint64
+		maxFrameLease int
+		hasAnchor     bool
+		hasEarlier    bool
 	}
 	lanes := make(map[int]laneSpan)
 	for idx, entry := range leases {
 		d := &decisions[entry.decision]
-		if !d.generationKnown || d.lane < 0 {
+		if !d.generationKnown || d.lane < 0 || d.Frames == 0 {
 			continue
 		}
 		span, ok := lanes[d.lane]
 		if !ok {
-			lanes[d.lane] = laneSpan{maxSeq: d.seq, maxLease: idx}
+			lanes[d.lane] = laneSpan{maxFrameSeq: d.seq, maxFrameLease: idx, hasAnchor: true}
 			continue
 		}
-		if d.seq > span.maxSeq {
-			span.maxSeq = d.seq
-			span.maxLease = idx
+		if d.seq > span.maxFrameSeq {
+			span.maxFrameSeq = d.seq
+			span.maxFrameLease = idx
 			span.hasEarlier = true
 			lanes[d.lane] = span
-		} else if d.seq < span.maxSeq {
+		} else if d.seq < span.maxFrameSeq {
+			span.hasEarlier = true
+			lanes[d.lane] = span
+		}
+	}
+	for _, entry := range leases {
+		d := &decisions[entry.decision]
+		if !d.generationKnown || d.lane < 0 {
+			continue
+		}
+		if span, ok := lanes[d.lane]; ok && span.hasAnchor && d.seq < span.maxFrameSeq {
 			span.hasEarlier = true
 			lanes[d.lane] = span
 		}
@@ -1987,7 +2026,7 @@ func removeCoveredCommandWALSegmentsWithRegistries(decisions []commandWALSegment
 	for idx, entry := range leases {
 		d := &decisions[entry.decision]
 		if d.generationKnown && d.lane >= 0 {
-			if span, ok := lanes[d.lane]; ok && span.hasEarlier && idx == span.maxLease {
+			if span, ok := lanes[d.lane]; ok && span.hasAnchor && span.hasEarlier && idx == span.maxFrameLease {
 				anchorWave = append(anchorWave, entry)
 				continue
 			}
@@ -2010,7 +2049,7 @@ func removeCoveredCommandWALSegmentsWithRegistries(decisions []commandWALSegment
 	dirSet := make(map[string]struct{}, 1)
 	for _, entry := range earlierWave {
 		d := &decisions[entry.decision]
-		if d.Removed {
+		if d.Removed || d.namespaceMutated {
 			dirSet[filepath.Dir(d.Path)] = struct{}{}
 		}
 	}

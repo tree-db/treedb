@@ -6612,7 +6612,16 @@ func (db *DB) checkpointTeardownPinned(maintenanceAlreadyHeld, cleanupCommandWAL
 			return err
 		}
 		unlockCommandWALPublish = db.lockCommandWALRawPublish()
-		rotatedCommandWAL, commandWALPrefixAdvanced, err := db.closeCommandWALCheckpointPrefixWithDurableApplied(commitlog.SealedRotationDebt{}, visibleAppliedLSN, deferCoveredRelaxedRotationSync)
+		skipAppliedLSN := visibleAppliedLSN
+		if deferCoveredRelaxedRotationSync {
+			// Cap the skip frontier by the minimum AppliedCommandLSN across all
+			// recovery-selectable durable root slots so rotated segments still
+			// needed by the older fallback slot never skip their sync barrier.
+			if recoverableAppliedLSN := db.durableRootAppliedCommandLSN(); recoverableAppliedLSN < skipAppliedLSN {
+				skipAppliedLSN = recoverableAppliedLSN
+			}
+		}
+		rotatedCommandWAL, commandWALPrefixAdvanced, err := db.closeCommandWALCheckpointPrefixWithDurableApplied(commitlog.SealedRotationDebt{}, skipAppliedLSN, deferCoveredRelaxedRotationSync)
 		if err != nil {
 			return err
 		}

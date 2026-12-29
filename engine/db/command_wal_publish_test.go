@@ -2745,6 +2745,67 @@ func TestCommandWALCleanupSyncsDirectoryBeforeUnlinkingPerLaneAnchor(t *testing.
 	}
 }
 
+func TestCommandWALCleanupRetryFlushesPendingDeletionDebtBeforeUnlinkingLoneAnchor(t *testing.T) {
+	dir := t.TempDir()
+	writeCommandWALFrame(t, dir, 1, 1)
+	writeCommandWALFrame(t, dir, 2, 2)
+	writeCommandWALFrame(t, dir, 3, 3)
+
+	db := &DB{dir: dir, commandWAL: true, durability: DurabilityDurable}
+	db.state.Store(&DBState{AppliedCommandLSN: 2})
+	installCommandWALCleanupRootForTest(t, db, 1, 2)
+
+	anchorPath := filepath.Join(WALDirPath(dir), "commit-l0-000002.log")
+
+	// Pass 1: fail the inter-wave directory sync AFTER Wave 1 unlinks segment 1.
+	// Segment 2 (anchor) must remain on disk and namespace dirty debt must stay latched.
+	injectedSyncErr := errors.New("injected inter-wave dir sync failure")
+	restore1 := durabilitycut.Install(func(event durabilitycut.Event) error {
+		if event.Point == durabilitycut.BeforeDeletionDirectorySync {
+			return injectedSyncErr
+		}
+		return nil
+	})
+	err := db.CleanupCommandWALCoveredSegments(true)
+	restore1()
+	if !errors.Is(err, injectedSyncErr) || !errors.Is(err, ErrRecoveryRequired) {
+		t.Fatalf("pass 1 err=%v, want injectedSyncErr + ErrRecoveryRequired", err)
+	}
+	if !db.commandWALCleanupNamespaceDirty.Load() {
+		t.Fatal("pass 1 failed to retain commandWALCleanupNamespaceDirty debt")
+	}
+	if _, statErr := os.Stat(anchorPath); statErr != nil {
+		t.Fatalf("expected anchor %s to remain on disk after inter-wave dir sync failure: %v", anchorPath, statErr)
+	}
+
+	// Pass 2 (retry): scan now sees ONLY the lone remaining anchor segment 2.
+	// Cleanup MUST flush pending deletion-directory sync debt BEFORE unlinking segment 2.
+	var retryPoints []durabilitycut.Point
+	var flushedBeforeAnchorUnlink bool
+	var anchorUnlinked bool
+	restore2 := durabilitycut.Install(func(event durabilitycut.Event) error {
+		retryPoints = append(retryPoints, event.Point)
+		if event.Point == durabilitycut.AfterDeletionDirectorySync && !anchorUnlinked {
+			flushedBeforeAnchorUnlink = true
+		}
+		if event.Point == durabilitycut.BeforeWALOrAssetUnlink && event.Path == anchorPath {
+			anchorUnlinked = true
+		}
+		return nil
+	})
+	err = db.CleanupCommandWALCoveredSegments(true)
+	restore2()
+	if err != nil {
+		t.Fatalf("pass 2 retry err=%v, want nil", err)
+	}
+	if !anchorUnlinked || !flushedBeforeAnchorUnlink {
+		t.Fatalf("retry anchorUnlinked=%v flushedBeforeAnchorUnlink=%v (points=%v)", anchorUnlinked, flushedBeforeAnchorUnlink, retryPoints)
+	}
+	if db.commandWALCleanupNamespaceDirty.Load() {
+		t.Fatal("expected namespace dirty debt cleared after successful retry")
+	}
+}
+
 func TestCommandWALCheckpointScanDoesNotRemoveCoveredSegment(t *testing.T) {
 	dir := t.TempDir()
 	writeCommandWALFrame(t, dir, 1, 1)

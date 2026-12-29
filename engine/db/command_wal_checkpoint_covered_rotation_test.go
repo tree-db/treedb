@@ -9,6 +9,7 @@ import (
 
 	"treedb.dev/internal/commitlog"
 	"treedb.dev/internal/durabilitycut"
+	"treedb.dev/internal/rootpublication"
 )
 
 func commandWALFileSyncCalls(t *testing.T, d *DB) uint64 {
@@ -91,6 +92,12 @@ func TestCloseCommandWALCheckpointPrefixSkipsCoveredRotationSyncs(t *testing.T) 
 	// Verify multiple rotated WAL segments accumulated in dependency debt before Checkpoint.
 	if !d.commandWALDebt.hasPhysicalDependenciesThrough(d.CommandWALNextLSN() - 1) {
 		t.Fatalf("expected rotated WAL segments in commandWALDebt before Checkpoint")
+	}
+
+	// Converge both recoverable durable root slots so durableRootAppliedCommandLSN
+	// covers the rotated segments before testing immediate-cleanup sync skipping.
+	if got := waitForDurableRootThroughVisible7055(t, d); got < d.CommandWALNextLSN()-1 {
+		t.Fatalf("durableRootAppliedCommandLSN=%d want >= %d", got, d.CommandWALNextLSN()-1)
 	}
 
 	// Count closed rotated segments before Checkpoint so we can verify that
@@ -293,6 +300,75 @@ func TestCloseCommandWALCheckpointPrefixPreservesDurableAnchorWhenCleanupDecline
 		}
 		if !bytes.Equal(got, relaxedRotatedCommandWALTestValue('a', idx)) {
 			t.Fatalf("Get(%d) mismatch", idx)
+		}
+	}
+}
+
+func TestCheckpointForImmediateCommandWALCleanupBoundsSkipByOlderRecoverableRoot(t *testing.T) {
+	dir := t.TempDir()
+	opts := Options{
+		Dir:                             dir,
+		Durability:                      DurabilityWALOnRelaxed,
+		CommandWAL:                      true,
+		WALMaxSegmentBytes:              64 << 10,
+		FreshRelaxedStandaloneWALStream: true,
+		IndexOuterLeavesInValueLog:      true,
+		DisableBackgroundPrune:          true,
+		ValueLog: ValueLogOptions{
+			PointerThreshold: 1 << 20,
+		},
+	}
+	d, err := Open(opts)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer d.Close()
+
+	// Write ONE large batch (256 KiB > 4x 64 KiB WALMaxSegmentBytes) so multiple
+	// rotated WAL segments accumulate under a SINGLE CommitSeq. WaitThrough then
+	// publishes only one root slot while the older recoverable root slot remains
+	// at AppliedCommandLSN == 0.
+	b := d.NewBatch()
+	for i := 0; i < 256; i++ {
+		var k [8]byte
+		binary.BigEndian.PutUint64(k[:], uint64(i))
+		if err := b.Set(k[:], relaxedRotatedCommandWALTestValue('u', i)); err != nil {
+			t.Fatalf("Set: %v", err)
+		}
+	}
+	if err := b.Write(); err != nil {
+		t.Fatalf("Write: %v", err)
+	}
+	if err := b.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	frontier := d.CommandWALNextLSN() - 1
+	tokens, err := d.commandWALDebt.rotationFileViewThrough(frontier)
+	if err != nil {
+		t.Fatalf("rotationFileViewThrough: %v", err)
+	}
+	if len(tokens) < 2 {
+		t.Fatalf("expected >= 2 rotated WAL tokens before checkpoint, got %d", len(tokens))
+	}
+
+	synced := make(map[string]int, len(tokens))
+	d.commandWALDebt.testObserveRotationFileSync = func(tok *rootpublication.StableResourceToken) {
+		synced[tok.ResourceID()]++
+	}
+	defer func() { d.commandWALDebt.testObserveRotationFileSync = nil }()
+
+	// Because the older recoverable slot still has AppliedCommandLSN=0 (not yet
+	// converged by RefreshCommandWALCheckpointFallback), CheckpointForImmediateCommandWALCleanup
+	// must NOT skip syncing rotated WAL segments needed if recovery selects the older slot.
+	if err := d.CheckpointForImmediateCommandWALCleanup(); err != nil {
+		t.Fatalf("CheckpointForImmediateCommandWALCleanup: %v", err)
+	}
+	if got := d.durableRootAppliedCommandLSN(); got != 0 {
+		t.Fatalf("expected unconverged older slot durableRootAppliedCommandLSN=0, got %d", got)
+	}
+	for _, tok := range tokens {
+		if synced[tok.ResourceID()] == 0 {
+			t.Fatalf("rotated WAL token %s skipped sync while older recoverable root slot had not converged", tok.ResourceID())
 		}
 	}
 }

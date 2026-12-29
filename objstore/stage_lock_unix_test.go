@@ -7,6 +7,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"syscall"
 	"testing"
@@ -820,21 +821,25 @@ func TestStageSnapshot_QuarantineDetectsSwapBeforeFinalRemoval(t *testing.T) {
 	if rmErr == nil || removed {
 		t.Fatalf("expected swap failure (false, non-nil), got (%t, %v)", removed, rmErr)
 	}
-	if !strings.Contains(rmErr.Error(), "quarantined at") {
-		t.Fatalf("expected swap error to report quarantine location, got %v", rmErr)
-	}
-	// The unrelated entry must be preserved (either in quarantine or at original path)
-	// and never deleted; the replacement must NOT be overwritten.
-	found := false
-	if got, readErr := os.ReadFile(unrelatedKeep); readErr == nil && string(got) == "precious" {
-		found = true
-	}
-	if !found {
-		if got, readErr := os.ReadFile(filepath.Join(stageDir, "keep.txt")); readErr == nil && string(got) == "precious" {
-			found = true
+	if runtime.GOOS == "linux" || runtime.GOOS == "darwin" {
+		if !strings.Contains(rmErr.Error(), "restored unrelated entry") {
+			t.Fatalf("expected vacant swap error to confirm atomic restore, got %v", rmErr)
 		}
-	}
-	if !found {
+		got, readErr := os.ReadFile(filepath.Join(stageDir, "keep.txt"))
+		if readErr != nil || string(got) != "precious" {
+			t.Fatalf("expected swapped-in directory restored to %q: got=%q err=%v", stageDir, got, readErr)
+		}
+		entries, _ := os.ReadDir(base)
+		for _, e := range entries {
+			if strings.HasPrefix(e.Name(), stageReapDirPrefix) {
+				t.Fatalf("expected quarantine artifact %q cleaned up after atomic restore", e.Name())
+			}
+		}
+	} else {
+		if !strings.Contains(rmErr.Error(), "quarantined at") {
+			t.Fatalf("expected swap error to report quarantine location, got %v", rmErr)
+		}
+		found := false
 		entries, _ := os.ReadDir(base)
 		for _, e := range entries {
 			if strings.HasPrefix(e.Name(), stageReapDirPrefix) && !strings.HasSuffix(e.Name(), stageReapOwnerSuffix) {
@@ -844,9 +849,75 @@ func TestStageSnapshot_QuarantineDetectsSwapBeforeFinalRemoval(t *testing.T) {
 				}
 			}
 		}
+		if !found {
+			t.Fatal("unrelated directory disturbed or lost during swap race")
+		}
 	}
-	if !found {
-		t.Fatal("unrelated directory disturbed or lost during swap race")
+
+	// Subcase: when a third directory occupies stageDir before the atomic
+	// no-replace restore, preserve both the occupant and the quarantined entry.
+	stageDir2, err := os.MkdirTemp(base, "stage-swap-occupied-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	stageInfo2, err := os.Lstat(stageDir2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	nonce2, _, unlock2, err := acquireStageDirLock(stageDir2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unlock2()
+	unrelatedDir2 := filepath.Join(base, "unrelated-moved-2")
+	if err := os.MkdirAll(unrelatedDir2, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(unrelatedDir2, "keep.txt"), []byte("quarantine-precious"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	thirdDir := filepath.Join(base, "third-occupant")
+	if err := os.MkdirAll(thirdDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(thirdDir, "occupant.txt"), []byte("keep-occupant"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	beforeFinalReapMove = func(int, string) {
+		_ = os.Rename(stageDir2, stageDir2+".orig")
+		_ = os.Rename(unrelatedDir2, stageDir2)
+	}
+	origAfterHook := afterFinalReapMove
+	afterFinalReapMove = func(int, string) {
+		_ = os.Rename(thirdDir, stageDir2)
+	}
+	t.Cleanup(func() {
+		afterFinalReapMove = origAfterHook
+		_ = os.RemoveAll(stageDir2 + ".orig")
+	})
+
+	removed2, rmErr2 := removeStageDirContentsThenDir(stageDir2, stageInfo2, nonce2, nil)
+	if rmErr2 == nil || removed2 {
+		t.Fatalf("expected occupied swap failure (false, non-nil), got (%t, %v)", removed2, rmErr2)
+	}
+	if !strings.Contains(rmErr2.Error(), "quarantined at") {
+		t.Fatalf("expected occupied swap error to report quarantine location, got %v", rmErr2)
+	}
+	if got, readErr := os.ReadFile(filepath.Join(stageDir2, "occupant.txt")); readErr != nil || string(got) != "keep-occupant" {
+		t.Fatalf("expected third occupant untouched at %q: got=%q err=%v", stageDir2, got, readErr)
+	}
+	foundQuarantined := false
+	entries2, _ := os.ReadDir(base)
+	for _, e := range entries2 {
+		if strings.HasPrefix(e.Name(), stageReapDirPrefix) && !strings.HasSuffix(e.Name(), stageReapOwnerSuffix) {
+			if got, readErr := os.ReadFile(filepath.Join(base, e.Name(), "stage", "keep.txt")); readErr == nil && string(got) == "quarantine-precious" {
+				foundQuarantined = true
+				break
+			}
+		}
+	}
+	if !foundQuarantined {
+		t.Fatal("expected displaced directory to remain preserved in quarantine when original path is occupied")
 	}
 }
 

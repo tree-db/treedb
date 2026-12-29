@@ -29,6 +29,7 @@ var (
 		return unix.Unlinkat(parentFD, base, unix.AT_REMOVEDIR)
 	}
 	beforeFinalReapMove func(parentFD int, base string)
+	afterFinalReapMove  func(parentFD int, base string)
 )
 
 const (
@@ -1037,6 +1038,9 @@ func removeStageDirContentsThenDirState(stageDir string, expectedInfo os.FileInf
 		}
 		return stageCleanupResult{}, err
 	}
+	if afterFinalReapMove != nil {
+		afterFinalReapMove(parentFD, base)
+	}
 	var movedSt unix.Stat_t
 	if err := unix.Fstatat(reapFD, "stage", &movedSt, unix.AT_SYMLINK_NOFOLLOW); err != nil {
 		_ = unix.Close(reapFD)
@@ -1048,14 +1052,23 @@ func removeStageDirContentsThenDirState(stageDir string, expectedInfo os.FileInf
 	}
 	if movedSt.Mode&unix.S_IFMT != unix.S_IFDIR || movedSt.Dev != st.Dev || movedSt.Ino != st.Ino || (expectedInfo != nil && !sameStatFileInfo(&movedSt, expectedInfo)) {
 		// Concurrent rename moved an unrelated entry into our quarantine dir.
-		// Leave it untouched inside quarantine (never plain-rename back over
-		// a possible replacement at base, and never delete it) and fail closed.
+		// Attempt an atomic no-replace rename back to base so a vacant path is
+		// restored immediately without overwriting any replacement; if occupied
+		// or unavailable, preserve the quarantine entry and report its location.
+		restoreErr := renameatNoReplace(reapFD, "stage", parentFD, base)
+		if restoreErr == nil {
+			cleanupReapDir()
+			if ownerWritten {
+				_ = unix.Unlinkat(parentFD, reapDirName+stageReapOwnerSuffix, 0)
+			}
+			return stageCleanupResult{}, fmt.Errorf("objstore: stage directory %q changed before final removal (restored unrelated entry)", stageDir)
+		}
 		_ = unix.Close(reapFD)
 		return stageCleanupResult{
 			reapDir:     reapDirPath,
 			reapEntry:   "stage",
 			reapDirInfo: reapDirInfo,
-		}, fmt.Errorf("objstore: stage directory %q changed before final removal (quarantined at %q)", stageDir, filepath.Join(reapDirPath, "stage"))
+		}, fmt.Errorf("objstore: stage directory %q changed before final removal (quarantined at %q; restore failed: %v)", stageDir, filepath.Join(reapDirPath, "stage"), restoreErr)
 	}
 	if nonceEntry != "" {
 		if err := unix.Unlinkat(dirFD, nonceEntry, 0); err != nil && !errors.Is(err, unix.ENOENT) {

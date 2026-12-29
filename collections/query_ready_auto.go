@@ -825,6 +825,10 @@ func buildQueryReadyAutoDeltaChain(
 		if groupIdx == len(groups)-1 {
 			tombstones = finalTombstones
 		}
+		writeCipher, writeCipherBound := cipher, cipherBound
+		if coordinator != nil && coordinator.collection != nil && coordinator.collection.db != nil {
+			writeCipher, writeCipherBound = resolveHandleColumnAssetWriteCipher(coordinator.collection.db)
+		}
 		req := queryReadyBuildRequest{
 			Kind:               queryReadyBuildDelta,
 			Identity:           typedcolumn.QueryReadyBaseIdentity{Generation: group.generation, SchemaHash: schemaHash},
@@ -833,6 +837,8 @@ func buildQueryReadyAutoDeltaChain(
 			RetainedInputBytes: retainedBytes,
 			Cipher:             cipher,
 			CipherBound:        cipherBound,
+			WriteCipher:        writeCipher,
+			WriteCipherBound:   writeCipherBound,
 		}
 		prepared, err := coordinator.prepare(ctx, req)
 		if err != nil {

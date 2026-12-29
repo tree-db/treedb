@@ -1015,6 +1015,13 @@ func (c *Collection) requestAndAttachColumnVectorGraphSharedPreparedLegacyScalar
 			return fmt.Errorf("%w: %w: column_graph %q quantized index %q has no matching scalar_u8 alpha metadata identity", ErrVectorIndexSearchUnavailable, errColumnVectorGraphQuantizedAssetMissing, reader.def.Name, name)
 		}
 	}
+	if existing, exists := reader.quantizedAssetStatus[name]; exists && !existing.ownsResource {
+		check := existing
+		check.ownsResource = true
+		if columnVectorGraphSharedPreparedLegacyScalarU8AssetStatusReady(check, descriptor) {
+			return nil
+		}
+	}
 	access := ref.holder.servingSourceAccess
 	if ref.key.family == columnVectorGraphSharedPreparedSearchKeyServing && (access == nil || access.pool != ref.holder.servingSegments) {
 		return fmt.Errorf("%w: %w: column_graph %q quantized index %q has no serving source capability", ErrVectorIndexSearchUnavailable, errColumnVectorGraphQuantizedAssetClosed, reader.def.Name, name)

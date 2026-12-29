@@ -2823,7 +2823,9 @@ func prepareColumnVectorGraphQuantizedAssetFromImages(def VectorIndexDefinition,
 	codeAssetBytes := assets.Codes.AssetBytes
 	if int64(len(codeImage.Bytes)) != codeRef.Length && columnAssetMatchesDecryptedRefLen(int64(len(codeImage.Bytes)), assets.Codes.Ref) {
 		codeRef.Length = int64(len(codeImage.Bytes))
+		codeRef.Checksum = 0 // On-disk ciphertext checksum was verified before decryption.
 		codeAssetBytes = int64(len(codeImage.Bytes))
+		assets.Codes.AssetBytes = codeAssetBytes
 	}
 	alphaRef := quantizedasset.AssetRefIdentity{}
 	alphaAssetBytes := assets.Alpha.AssetBytes
@@ -2831,7 +2833,9 @@ func prepareColumnVectorGraphQuantizedAssetFromImages(def VectorIndexDefinition,
 		alphaRef = columnVectorGraphQuantizedAssetRefIdentity(assets.Alpha.Ref)
 		if int64(len(alphaImage.Bytes)) != alphaRef.Length && columnAssetMatchesDecryptedRefLen(int64(len(alphaImage.Bytes)), assets.Alpha.Ref) {
 			alphaRef.Length = int64(len(alphaImage.Bytes))
+			alphaRef.Checksum = 0 // On-disk ciphertext checksum was verified before decryption.
 			alphaAssetBytes = int64(len(alphaImage.Bytes))
+			assets.Alpha.AssetBytes = alphaAssetBytes
 		}
 	}
 	schema, err := columnVectorGraphQuantizedAssetSchemaFromAssets(def, graph, q, assets, codeRef, alphaRef)

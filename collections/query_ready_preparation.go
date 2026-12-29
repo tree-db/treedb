@@ -629,7 +629,11 @@ func prepareQueryReadyBaseAssetFromRefs(
 	if err != nil {
 		return nil, stats, nil, err
 	}
-	if cipher != nil {
+	writeCipher, writeCipherBound := cipher, cipherBound
+	if coordinator != nil && coordinator.collection != nil && coordinator.collection.db != nil {
+		writeCipher, writeCipherBound = resolveHandleColumnAssetWriteCipher(coordinator.collection.db)
+	}
+	if writeCipher != nil {
 		extra, encErr := estimateQueryReadyStreamingEncryptionOverheadBytes(plan.OutputBytes())
 		if encErr != nil {
 			return nil, stats, nil, encErr
@@ -643,7 +647,7 @@ func prepareQueryReadyBaseAssetFromRefs(
 		return nil, stats, nil, &QueryReadyColumnPreparationBoundError{RequiredBytes: buildWorkingBytes, MaxBytes: preparationBudget}
 	}
 	var emitReadNanos, emitDecodeNanos atomic.Int64
-	request := queryReadyBuildRequest{Kind: queryReadyBuildBase, Identity: baseIdentity, Cipher: cipher, CipherBound: cipherBound, StreamingBasePlan: plan, StreamingBaseLoad: func(index int) (typedcolumn.QueryReadyBasePartInput, error) {
+	request := queryReadyBuildRequest{Kind: queryReadyBuildBase, Identity: baseIdentity, Cipher: cipher, CipherBound: cipherBound, WriteCipher: writeCipher, WriteCipherBound: writeCipherBound, StreamingBasePlan: plan, StreamingBaseLoad: func(index int) (typedcolumn.QueryReadyBasePartInput, error) {
 		if err := ctx.Err(); err != nil {
 			return typedcolumn.QueryReadyBasePartInput{}, err
 		}

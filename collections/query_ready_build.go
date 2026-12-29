@@ -45,6 +45,8 @@ type queryReadyBuildRequest struct {
 	RetainedInputBytes int64
 	Cipher             *crypto.FrameCipher
 	CipherBound        bool
+	WriteCipher        *crypto.FrameCipher
+	WriteCipherBound   bool
 }
 
 type queryReadyBuildLimits struct {
@@ -222,8 +224,8 @@ func (c *queryReadyBuildCoordinator) prepare(ctx context.Context, request queryR
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	writeCipher := request.Cipher
-	writeCipherBound := request.CipherBound
+	writeCipher := request.WriteCipher
+	writeCipherBound := request.WriteCipherBound
 	if !writeCipherBound {
 		writeCipher, writeCipherBound = resolveHandleColumnAssetWriteCipher(c.collection.db)
 	}

@@ -2717,8 +2717,8 @@ func TestQueryReadyEncryptedBuildRejectsOversizedRange(t *testing.T) {
 	if _, err := coordinator.prepare(context.Background(), queryReadyBuildRequest{
 		Kind:              queryReadyBuildBase,
 		Identity:          identity,
-		Cipher:            fc,
-		CipherBound:       true,
+		WriteCipher:       fc,
+		WriteCipherBound:  true,
 		StreamingBasePlan: plan,
 		StreamingBaseLoad: func(index int) (typedcolumn.QueryReadyBasePartInput, error) {
 			loadCalled = true
@@ -2739,11 +2739,11 @@ func TestQueryReadyEncryptedBuildRejectsOversizedRange(t *testing.T) {
 	beforeEntries, _ := os.ReadDir(ns.SegmentDir)
 	queryReadyMaxEncryptedOpenRangeBytes = 16
 	if _, err := coordinator.prepare(context.Background(), queryReadyBuildRequest{
-		Kind:        queryReadyBuildDelta,
-		Identity:    identity,
-		Parts:       parts,
-		Cipher:      fc,
-		CipherBound: true,
+		Kind:             queryReadyBuildDelta,
+		Identity:         identity,
+		Parts:            parts,
+		WriteCipher:      fc,
+		WriteCipherBound: true,
 	}); err == nil || !strings.Contains(err.Error(), "per-range limit") {
 		t.Fatalf("non-streaming oversized encrypted build err=%v, want per-range limit error", err)
 	}
@@ -2761,11 +2761,11 @@ func TestQueryReadyNonStreamingEncryptedAdmissionIncludesCipherBuffer(t *testing
 		t.Fatal(err)
 	}
 	req := queryReadyBuildRequest{
-		Kind:        queryReadyBuildDelta,
-		Identity:    identity,
-		Parts:       parts,
-		Cipher:      fc,
-		CipherBound: true,
+		Kind:             queryReadyBuildDelta,
+		Identity:         identity,
+		Parts:            parts,
+		WriteCipher:      fc,
+		WriteCipherBound: true,
 	}
 	plainEst, err := estimateQueryReadyBuildWorkingBytesWithCipher(req, nil)
 	if err != nil {
@@ -2793,10 +2793,10 @@ func TestQueryReadyBuildChargesRetainedInputBytesWithWorkspace(t *testing.T) {
 	d, col, identity, parts := queryReadyBuildFixture(t, 12)
 	defer func() { _ = d.Close() }()
 	req := queryReadyBuildRequest{
-		Kind:        queryReadyBuildDelta,
-		Identity:    identity,
-		Parts:       parts,
-		CipherBound: true,
+		Kind:             queryReadyBuildDelta,
+		Identity:         identity,
+		Parts:            parts,
+		WriteCipherBound: true,
 	}
 	workspace, err := estimateQueryReadyBuildWorkingBytesWithCipher(req, nil)
 	if err != nil {
@@ -3851,5 +3851,208 @@ func TestTypedGraphServingBaseMetadataOpenPhysicalReaderRebindsCipher(t *testing
 	defer func() { _ = reader2.Close() }()
 	if !reader2.cipherBound || reader2.cipher != nil {
 		t.Fatalf("expected reader2 after unregister to have bound nil cipher, got bound=%t cipher=%v", reader2.cipherBound, reader2.cipher)
+	}
+}
+
+func TestQueryReadyOutputUsesWriteCipherPolicy(t *testing.T) {
+	dir := t.TempDir()
+	dbRing := testTCAKeyRing(t, 187, 0x71)
+	explicitFC := testTCAFrameCipher(t, 188, 0x81)
+	if err := backenddb.SaveFormatConfig(dir, backenddb.FormatConfig{
+		RequiredFeatures: []string{backenddb.RequiredFeatureCommandWALV1},
+	}); err != nil {
+		t.Fatalf("SaveFormatConfig: %v", err)
+	}
+	d, err := backenddb.Open(backenddb.Options{
+		Dir:               dir,
+		EncryptionKeyRing: dbRing,
+	})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = d.Close() }()
+
+	mgr := NewCollectionManager(d)
+	defer func() { _ = mgr.Close() }()
+	cfg := &ColumnStoreConfig{
+		Enabled:                 true,
+		RetainedPayload:         ColumnRetainedPayloadFull,
+		RetainedPayloadEncoding: ColumnRetainedPayloadEncodingJSON,
+		Columns: []ColumnStoreColumn{
+			{Name: "ts", Path: "ts", ValueType: ColumnStoreValueInt64, Owner: TypedStorageOwnerColumnPart},
+		},
+	}
+	if _, err := mgr.CreateCollection(&CollectionMeta{
+		Name:    "qr_write_cipher",
+		Options: CollectionOptions{DocumentFormat: DocumentFormatJSON, ColumnStore: cfg},
+	}); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection("qr_write_cipher")
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+	if _, err := col.InsertBatch(
+		[][]byte{[]byte("a"), []byte("b")},
+		[][]byte{[]byte(`{"ts":10}`), []byte(`{"ts":20}`)},
+	); err != nil {
+		t.Fatalf("InsertBatch(1): %v", err)
+	}
+
+	RegisterColumnAssetCipher(d.ColumnAssetRootDir(), explicitFC)
+	defer UnregisterColumnAssetCipher(d.ColumnAssetRootDir())
+
+	assertExplicitRefEncrypted := func(label string, ref ColumnAssetRef) {
+		t.Helper()
+		if ref.Length <= 0 {
+			t.Fatalf("%s: expected non-empty query-ready asset ref, got %+v", label, ref)
+		}
+		if !columnAssetIsEncryptedOnDisk(d.ColumnAssetRootDir(), ref) {
+			t.Fatalf("%s: expected query-ready asset %+v to be encrypted on disk", label, ref)
+		}
+		if _, err := readColumnPhysicalAssetFromManagerIntoWithIntegrityAndCipherBound(d.ColumnAssetRootDir(), ref, nil, ColumnAssetReadIntegrityVerify, explicitFC, true); err != nil {
+			t.Fatalf("%s: expected explicit write cipher to decrypt %+v: %v", label, ref, err)
+		}
+		if _, err := readColumnPhysicalAssetFromManagerIntoWithIntegrityAndCipherBound(d.ColumnAssetRootDir(), ref, nil, ColumnAssetReadIntegrityVerify, d.FrameCipher(), true); err == nil {
+			t.Fatalf("%s: expected DB key alone not to decrypt %+v encrypted with explicit write cipher", label, ref)
+		}
+	}
+
+	// Base generation.
+	_, _, _, relBase, err := col.ensurePinnedQueryReadyFiles(context.Background(), QueryReadyColumnPreparationOptions{}, false)
+	if err != nil {
+		t.Fatalf("base ensurePinnedQueryReadyFiles: %v", err)
+	}
+	state := queryReadyAutoStateFor(col)
+	state.mu.Lock()
+	baseRef := state.baseAsset.prepared.Asset.Ref
+	state.mu.Unlock()
+	assertExplicitRefEncrypted("base", baseRef)
+	if relBase != nil {
+		_ = relBase()
+	}
+
+	// Delta generation.
+	if _, err := col.InsertBatch(
+		[][]byte{[]byte("c")},
+		[][]byte{[]byte(`{"ts":30}`)},
+	); err != nil {
+		t.Fatalf("InsertBatch(2): %v", err)
+	}
+	_, _, _, relDelta, err := col.ensurePinnedQueryReadyFiles(context.Background(), QueryReadyColumnPreparationOptions{}, false)
+	if err != nil {
+		t.Fatalf("delta ensurePinnedQueryReadyFiles: %v", err)
+	}
+	state.mu.Lock()
+	if len(state.deltas) == 0 {
+		state.mu.Unlock()
+		t.Fatal("expected at least one query-ready delta asset")
+	}
+	baseRef2 := state.baseAsset.prepared.Asset.Ref
+	deltaRef := state.deltas[len(state.deltas)-1].prepared.Asset.Ref
+	state.mu.Unlock()
+	assertExplicitRefEncrypted("base-after-delta", baseRef2)
+	assertExplicitRefEncrypted("delta", deltaRef)
+	if relDelta != nil {
+		_ = relDelta()
+	}
+}
+
+func TestHybridPreflightReusesLeasedCodePlaneAcrossCipherChange(t *testing.T) {
+	requireTypedGraphPublicServingTest(t)
+	dir := t.TempDir()
+	if err := backenddb.SaveFormatConfig(dir, backenddb.FormatConfig{
+		RequiredFeatures: []string{backenddb.RequiredFeatureCommandWALV1},
+	}); err != nil {
+		t.Fatalf("SaveFormatConfig: %v", err)
+	}
+	d := openCollectionCommandWALDB(t, dir)
+	defer func() { _ = d.Close() }()
+
+	fc1 := testTCAFrameCipher(t, 189, 0x91)
+	fc2 := testTCAFrameCipher(t, 190, 0x92)
+	RegisterColumnAssetCipher(d.ColumnAssetRootDir(), fc1)
+	registered := true
+	defer func() {
+		if registered {
+			UnregisterColumnAssetCipher(d.ColumnAssetRootDir())
+		}
+	}()
+
+	meta := typedMinimaCollectionMeta()
+	meta.VectorIndexes[0].QuantizedIndexes = []QuantizedVectorIndexDefinition{{
+		Name:                "embedding.scalar_u8.legacy",
+		ScalarU8Calibration: &ScalarU8CalibrationConfig{Mode: ScalarU8CalibrationModeLegacy},
+	}}
+	mgr := NewCollectionManager(d)
+	if _, err := mgr.CreateCollection(&meta); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection(meta.Name)
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+	ids := [][]byte{[]byte("a"), []byte("b"), []byte("c")}
+	retained := [][]byte{[]byte(`{"id":"a"}`), []byte(`{"id":"b"}`), []byte(`{"id":"c"}`)}
+	columns := []TypedColumnBatch{
+		{Name: "embedding", Float32Vectors: [][]float32{{1, 0, 0, 0, 0, 0, 0, 0}, {0.9, 0.1, 0, 0, 0, 0, 0, 0}, {0, 1, 0, 0, 0, 0, 0, 0}}},
+		{Name: "content", Strings: []string{"a", "b", "c"}},
+		{Name: "user", Strings: []string{"u", "u", "u"}},
+		{Name: "path", Strings: []string{"p", "p", "p"}},
+	}
+	if _, _, err := col.InsertTypedBatchWithStats(ids, retained, columns); err != nil {
+		t.Fatalf("InsertTypedBatchWithStats: %v", err)
+	}
+	if _, err := col.RebuildVectorIndex("embedding_graph"); err != nil {
+		t.Fatalf("RebuildVectorIndex: %v", err)
+	}
+	serveOpts := typedGraphPublicTestOptions()
+	if err := col.EnsureColumnGraphServing(context.Background(), "embedding_graph", serveOpts); errors.Is(err, errColumnVectorGraphSharedPreparedSearchNotEligible) {
+		t.Skip("typed shared prepared holder is unavailable on this host")
+	} else if err != nil {
+		t.Fatalf("EnsureColumnGraphServing: %v", err)
+	}
+
+	owner, err := col.openTypedGraphReadOwnerWithContext(context.Background(), serveOpts.Owners)
+	if err != nil {
+		t.Fatalf("openTypedGraphReadOwnerWithContext: %v", err)
+	}
+	defer func() { _ = owner.Close() }()
+
+	// Simulate hybrid preflight pinning the code plane.
+	if err := owner.attachTypedGraphLegacyScalarU8QuantizedAssetWithContext(context.Background(), "embedding.scalar_u8.legacy"); err != nil {
+		t.Fatalf("preflight attach: %v", err)
+	}
+	preflightRes := owner.overlay.base.reader.quantizedAssetStatus["embedding.scalar_u8.legacy"].resource
+	preflightLeases := len(owner.overlay.base.reader.legacyScalarU8Leases)
+	if preflightRes == nil || preflightLeases == 0 {
+		t.Fatalf("expected non-nil preflight resource and lease, got res=%p leases=%d", preflightRes, preflightLeases)
+	}
+
+	// Rotate explicit cipher registration between preflight and reranking.
+	UnregisterColumnAssetCipher(d.ColumnAssetRootDir())
+	RegisterColumnAssetCipher(d.ColumnAssetRootDir(), fc2)
+
+	var buffer VectorIndexSearchBuffer
+	results, _, _, err := owner.searchScalarU8QuantizedRerankWithContext(context.Background(), VectorIndexSearchOptions{
+		IndexName:                 "embedding_graph",
+		Query:                     columns[0].Float32Vectors[0],
+		QueryMode:                 VectorIndexQueryModeQuantizedRerank,
+		QuantizedIndexName:        "embedding.scalar_u8.legacy",
+		QuantizedRerankCandidates: 3,
+		TopK:                      2,
+		EfSearch:                  3,
+	}, nil, 32, &buffer, false)
+	if err != nil {
+		t.Fatalf("rerank after cipher change should reuse preflight lease, got %v", err)
+	}
+	if len(results) != 2 || string(results[0].ID) != "a" || string(results[1].ID) != "b" {
+		t.Fatalf("unexpected rerank results=%+v want [a b]", results)
+	}
+	if got := len(owner.overlay.base.reader.legacyScalarU8Leases); got != preflightLeases {
+		t.Fatalf("expected no redundant lease during rerank: got=%d want=%d", got, preflightLeases)
+	}
+	if got := owner.overlay.base.reader.quantizedAssetStatus["embedding.scalar_u8.legacy"].resource; got != preflightRes {
+		t.Fatalf("expected rerank to reuse preflight resource %p, got %p", preflightRes, got)
 	}
 }

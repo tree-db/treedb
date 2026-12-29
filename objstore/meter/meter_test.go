@@ -4743,14 +4743,35 @@ func TestStageIncrementalSnapshot_RoutedOnlyVerifiedRangePinsETag(t *testing.T) 
 	})
 }
 
+type statETagPlainBackend struct {
+	*plainNoVRStageBackend
+	etag          string
+	getRangeCalls atomic.Int64
+}
+
+func (b *statETagPlainBackend) Stat(_ context.Context, key string) (objstore.ObjectMeta, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	v, ok := b.data[key]
+	if !ok {
+		return objstore.ObjectMeta{}, objstore.ErrNotFound
+	}
+	return objstore.ObjectMeta{Size: int64(len(v)), ETag: b.etag}, nil
+}
+
+func (b *statETagPlainBackend) GetRange(ctx context.Context, key string, offset, length int64) ([]byte, error) {
+	b.getRangeCalls.Add(1)
+	return b.plainNoVRStageBackend.GetRange(ctx, key, offset, length)
+}
+
 func TestCachedRangeReaderAt_BaseOnlyFailoverDirectAndMetered(t *testing.T) {
 	ctx := context.Background()
 	data := []byte("base-only-failover-cached-reader-data")
 	sum := sha256.Sum256(data)
 	sha := hex.EncodeToString(sum[:])
 
-	primary := &plainNoVRStageBackend{data: map[string][]byte{"seg.log": data}}
-	mirror := &plainNoVRStageBackend{data: map[string][]byte{"seg.log": data}}
+	primary := &statETagPlainBackend{plainNoVRStageBackend: &plainNoVRStageBackend{data: map[string][]byte{"seg.log": data}}, etag: `"manifest-etag"`}
+	mirror := &statETagPlainBackend{plainNoVRStageBackend: &plainNoVRStageBackend{data: map[string][]byte{"seg.log": data}}, etag: `"manifest-etag"`}
 	fb, err := objstore.NewFailoverBackend(primary, mirror, objstore.FailoverOptions{})
 	if err != nil {
 		t.Fatalf("NewFailoverBackend: %v", err)
@@ -4784,7 +4805,8 @@ func TestCachedRangeReaderAt_BaseOnlyFailoverDirectAndMetered(t *testing.T) {
 				t.Fatalf("got=%q, want %q", got, data)
 			}
 		})
-		t.Run(tc.name+"_pinned_fails_closed", func(t *testing.T) {
+		t.Run(tc.name+"_pinned_matching_stat_etag_succeeds", func(t *testing.T) {
+			primary.etag = `"manifest-etag"`
 			r, err := objstore.NewCachedRangeReaderAt(tc.b, "seg.log", sha, int64(len(data)), objstore.RangeReaderOptions{
 				ETag:    `"manifest-etag"`,
 				Context: ctx,
@@ -4793,10 +4815,86 @@ func TestCachedRangeReaderAt_BaseOnlyFailoverDirectAndMetered(t *testing.T) {
 				t.Fatalf("NewCachedRangeReaderAt: %v", err)
 			}
 			defer func() { _ = r.Close() }()
-			if _, err := r.ReadAt(make([]byte, len(data)), 0); !errors.Is(err, errors.ErrUnsupported) {
-				t.Fatalf("ReadAt pinned err=%v, want ErrUnsupported", err)
+			got := make([]byte, len(data))
+			if _, err := r.ReadAt(got, 0); err != nil {
+				t.Fatalf("ReadAt pinned matching ETag: %v", err)
+			}
+			if !bytes.Equal(got, data) {
+				t.Fatalf("got=%q, want %q", got, data)
 			}
 		})
+		t.Run(tc.name+"_pinned_mismatched_stat_etag_rejected", func(t *testing.T) {
+			primary.etag = `"different-etag"`
+			beforeCalls := primary.getRangeCalls.Load()
+			r, err := objstore.NewCachedRangeReaderAt(tc.b, "seg.log", sha, int64(len(data)), objstore.RangeReaderOptions{
+				ETag:    `"manifest-etag"`,
+				Context: ctx,
+			})
+			if err != nil {
+				t.Fatalf("NewCachedRangeReaderAt: %v", err)
+			}
+			defer func() { _ = r.Close() }()
+			if _, err := r.ReadAt(make([]byte, len(data)), 0); !errors.Is(err, objstore.ErrRemoteSnapshotStale) {
+				t.Fatalf("ReadAt pinned mismatched ETag err=%v, want ErrRemoteSnapshotStale", err)
+			}
+			if primary.getRangeCalls.Load() != beforeCalls {
+				t.Fatalf("GetRange called despite Stat ETag mismatch")
+			}
+		})
+	}
+}
+
+func TestCachedRangeReaderAt_BaseOnlyPrimaryDefaultNoFallbackUsesPrimary(t *testing.T) {
+	ctx := context.Background()
+	data := []byte("healthy-base-only-primary-default-policy")
+	sum := sha256.Sum256(data)
+	sha := hex.EncodeToString(sum[:])
+
+	primary := &statETagPlainBackend{plainNoVRStageBackend: &plainNoVRStageBackend{data: map[string][]byte{"seg.log": data}}}
+	mirror := objstore.NewMemoryBackend()
+	if err := mirror.Put(ctx, "seg.log", bytes.Repeat([]byte("M"), len(data)), "application/octet-stream"); err != nil {
+		t.Fatalf("seed mirror: %v", err)
+	}
+	fb, err := objstore.NewFailoverBackend(primary, mirror, objstore.FailoverOptions{FallbackOnNotFound: false})
+	if err != nil {
+		t.Fatalf("NewFailoverBackend: %v", err)
+	}
+	r, err := objstore.NewCachedRangeReaderAt(fb, "seg.log", sha, int64(len(data)), objstore.RangeReaderOptions{
+		Context: ctx,
+	})
+	if err != nil {
+		t.Fatalf("NewCachedRangeReaderAt: %v", err)
+	}
+	defer func() { _ = r.Close() }()
+	got := make([]byte, len(data))
+	if _, err := r.ReadAt(got, 0); err != nil {
+		t.Fatalf("ReadAt unpinned default no-fallback: %v", err)
+	}
+	if !bytes.Equal(got, data) || primary.getRangeCalls.Load() == 0 {
+		t.Fatalf("got=%q primaryCalls=%d, want primary bytes with >0 calls", got, primary.getRangeCalls.Load())
+	}
+}
+
+type selfVerifyingUnsupportedVR struct {
+	*minimalStubBackend
+}
+
+func (b *selfVerifyingUnsupportedVR) SelfVerifiesRange() bool { return true }
+
+func (b *selfVerifyingUnsupportedVR) GetRangeVerified(context.Context, string, int64, int64, int64, string) (objstore.RangeResponse, error) {
+	return objstore.RangeResponse{}, errors.ErrUnsupported
+}
+
+func TestMeteredSelfVerifyingRange_ErrUnsupportedNotCounted(t *testing.T) {
+	raw := &selfVerifyingUnsupportedVR{minimalStubBackend: &minimalStubBackend{data: map[string][]byte{}}}
+	wrapped, mb := WrapBackend(raw, Meta{Provider: "custom"})
+	_, err := wrapped.(objstore.RoutedVerifiedRangeBackend).GetRangeVerifiedRouted(context.Background(), "k", 0, 4, 4, "")
+	if !errors.Is(err, errors.ErrUnsupported) {
+		t.Fatalf("err=%v, want ErrUnsupported", err)
+	}
+	st := mb.Snapshot().Ops[OpGetRangeVerified]
+	if st.Calls != 0 || st.Errors != 0 {
+		t.Fatalf("OpGetRangeVerified=%+v, want Calls=0 Errors=0", st)
 	}
 }
 

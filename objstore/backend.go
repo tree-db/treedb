@@ -662,7 +662,13 @@ func (b *FSBackend) objectETagFromFileCtx(ctx context.Context, cleanKey string, 
 		}
 	}
 	size := info.Size()
-	preID, okPre := fsFileIdentityOfFile(f, info)
+	var (
+		preID fsFileIdentity
+		okPre bool
+	)
+	if !testDisableFSFileIdentity {
+		preID, okPre = fsFileIdentityOfFile(f, info)
+	}
 	preSize, hasPreSize := int64(0), false
 	if okPre {
 		preSize, hasPreSize = preID.fileSize()
@@ -909,7 +915,13 @@ func (b *FSBackend) GetWithETag(ctx context.Context, key string) ([]byte, string
 		return nil, "", err
 	}
 	defer func() { _ = f.Close() }()
-	preID, okPre := fsFileIdentityOfFile(f, info)
+	var (
+		preID fsFileIdentity
+		okPre bool
+	)
+	if !testDisableFSFileIdentity {
+		preID, okPre = fsFileIdentityOfFile(f, info)
+	}
 	preSize, hasPreSize := int64(0), false
 	if okPre {
 		preSize, hasPreSize = preID.fileSize()
@@ -983,7 +995,13 @@ func (b *FSBackend) OpenGetWithETag(ctx context.Context, key string) (io.ReadClo
 	}
 	// Capture file identity before reading so Windows live-handle queries
 	// compare pre-hash and post-hash identities rather than two post-hash snapshots.
-	preID, okPre := fsFileIdentityOfFile(f, info)
+	var (
+		preID fsFileIdentity
+		okPre bool
+	)
+	if !testDisableFSFileIdentity {
+		preID, okPre = fsFileIdentityOfFile(f, info)
+	}
 	preSize, hasPreSize := int64(0), false
 	if okPre {
 		preSize, hasPreSize = preID.fileSize()
@@ -1044,7 +1062,13 @@ func (b *FSBackend) VerifyObjectSHA256(ctx context.Context, key string, expected
 	}
 	// Capture file identity before reading so Windows live-handle queries
 	// compare pre-hash and post-hash identities rather than two post-hash snapshots.
-	preID, okPre := fsFileIdentityOfFile(f, info)
+	var (
+		preID fsFileIdentity
+		okPre bool
+	)
+	if !testDisableFSFileIdentity {
+		preID, okPre = fsFileIdentityOfFile(f, info)
+	}
 	preSize, hasPreSize := int64(0), false
 	if okPre {
 		preSize, hasPreSize = preID.fileSize()

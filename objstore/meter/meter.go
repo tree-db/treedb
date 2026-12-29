@@ -848,7 +848,9 @@ func (b *MeteredBackend) getRangeVerifiedRouted(ctx context.Context, key string,
 		if vr, hasVR := b.inner.(objstore.VerifiedRangeBackend); hasVR {
 			start := time.Now()
 			rr, err := vr.GetRangeVerified(ctx, key, offset, length, expectedSize, expectedETag)
-			b.meter.record(opGetRangeVerified, 0, uint64(len(rr.Data)), time.Since(start), err)
+			if !errors.Is(err, errors.ErrUnsupported) {
+				b.meter.record(opGetRangeVerified, 0, uint64(len(rr.Data)), time.Since(start), err)
+			}
 			return rr, err
 		}
 	}

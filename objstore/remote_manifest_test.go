@@ -4685,14 +4685,16 @@ func TestVerifyExistingObjectWithRangeSHA256_DigestOnlyMissingETagRetry(t *testi
 	data := bytes.Repeat([]byte("m"), int(verifyObjectChunkBytes)+16)
 	sha := sha256HexBytes(data)
 
-	t.Run("digest_only_retries_untagged_and_unpins", func(t *testing.T) {
+	t.Run("single_chunk_digest_only_retries_untagged", func(t *testing.T) {
+		small := bytes.Repeat([]byte("s"), 64)
+		smallSHA := sha256HexBytes(small)
 		b := &digestOnlyMissingETagVRBackend{
 			MemoryBackend: NewMemoryBackend(),
-			data:          data,
+			data:          small,
 			errOnTagged:   rangehttp.ErrMissingETag,
 		}
-		gotETag, err := verifyExistingObjectWithRangeSHA256(ctx, b, b, "meta.tar.zst", int64(len(data)), sha, ObjectMeta{
-			Size: int64(len(data)),
+		gotETag, err := verifyExistingObjectWithRangeSHA256(ctx, b, b, "meta.tar.zst", int64(len(small)), smallSHA, ObjectMeta{
+			Size: int64(len(small)),
 			ETag: `"head-strong"`,
 		}, false)
 		if err != nil {
@@ -4704,14 +4706,27 @@ func TestVerifyExistingObjectWithRangeSHA256_DigestOnlyMissingETagRetry(t *testi
 		if b.fullReadCalls != 0 {
 			t.Fatalf("fullReadCalls=%d, want 0", b.fullReadCalls)
 		}
-		wantSeen := []string{`"head-strong"`, "", ""}
-		if len(b.seenETags) != len(wantSeen) {
+		wantSeen := []string{`"head-strong"`, ""}
+		if len(b.seenETags) != len(wantSeen) || b.seenETags[0] != wantSeen[0] || b.seenETags[1] != wantSeen[1] {
 			t.Fatalf("seenETags=%v, want %v", b.seenETags, wantSeen)
 		}
-		for i := range wantSeen {
-			if b.seenETags[i] != wantSeen[i] {
-				t.Fatalf("seenETags[%d]=%q, want %q (all=%v)", i, b.seenETags[i], wantSeen[i], b.seenETags)
-			}
+	})
+
+	t.Run("multi_chunk_digest_only_does_not_stitch_untagged", func(t *testing.T) {
+		b := &digestOnlyMissingETagVRBackend{
+			MemoryBackend: NewMemoryBackend(),
+			data:          data,
+			errOnTagged:   rangehttp.ErrMissingETag,
+		}
+		gotETag, err := verifyExistingObjectWithRangeSHA256(ctx, b, b, "meta.tar.zst", int64(len(data)), sha, ObjectMeta{
+			Size: int64(len(data)),
+			ETag: `"head-strong"`,
+		}, false)
+		if err != nil {
+			t.Fatalf("verify multi-chunk fallback failed: %v", err)
+		}
+		if gotETag != `"full-strong"` || b.fullReadCalls != 1 || b.rangeCalls != 1 {
+			t.Fatalf("gotETag=%q fullReadCalls=%d rangeCalls=%d, want (\"full-strong\", 1, 1)", gotETag, b.fullReadCalls, b.rangeCalls)
 		}
 	})
 

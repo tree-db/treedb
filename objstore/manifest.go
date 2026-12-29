@@ -760,6 +760,7 @@ func verifyExistingObjectWithRangeSHA256(ctx context.Context, b Backend, vr Veri
 		verifiedETag = normalizeETag(meta.ETag)
 	}
 	h := sha256.New()
+	singleChunk := expectedSize <= verifyObjectChunkBytes
 	for off := int64(0); off < expectedSize; {
 		if ctx != nil {
 			if err := ctx.Err(); err != nil {
@@ -771,20 +772,27 @@ func verifyExistingObjectWithRangeSHA256(ctx context.Context, b Backend, vr Veri
 			chunkLen = rem
 		}
 		resp, vrErr := vr.GetRangeVerified(ctx, fullKey, off, chunkLen, expectedSize, verifiedETag)
-		if !requireETag && verifiedETag != "" && errors.Is(vrErr, rangehttp.ErrMissingETag) {
-			// Digest-only verification: retry this chunk once without a
-			// validator and clear the pinned ETag for remaining chunks so
-			// untagged 206 responses still verify total size and SHA-256.
+		if !requireETag && singleChunk && verifiedETag != "" && errors.Is(vrErr, rangehttp.ErrMissingETag) {
+			// Single-chunk digest-only verification: retry once without a
+			// validator so a coherent single-response untagged 206 still
+			// verifies exact size and SHA-256. Multi-chunk reads must not
+			// stitch untagged chunks across versions.
 			verifiedETag = ""
 			anyNonStrongETag = true
 			resp, vrErr = vr.GetRangeVerified(ctx, fullKey, off, chunkLen, expectedSize, "")
 		}
 		if vrErr != nil {
 			if errors.Is(vrErr, rangehttp.ErrMissingETag) {
-				return verifyExistingFullRead(ctx, b, fullKey, expectedSize, expectedSHA, requireETag)
+				if !requireETag && !singleChunk {
+					if etag, fErr := verifyExistingFullRead(withSkipRangeRetry(ctx), b, fullKey, expectedSize, expectedSHA, false); !errors.Is(fErr, errors.ErrUnsupported) {
+						return etag, fErr
+					}
+					return "", fmt.Errorf("objstore: immutable object %q multi-chunk verification missing strong ETag: %w: %w", fullKey, errRangeValidatorUnavailable, ErrPreconditionFailed)
+				}
+				return verifyExistingFullRead(withSkipRangeRetry(ctx), b, fullKey, expectedSize, expectedSHA, requireETag)
 			}
 			if !requireETag && (errors.Is(vrErr, errors.ErrUnsupported) || errors.Is(vrErr, rangehttp.ErrContentEncoding)) {
-				return verifyExistingFullRead(ctx, b, fullKey, expectedSize, expectedSHA, false)
+				return verifyExistingFullRead(withSkipRangeRetry(ctx), b, fullKey, expectedSize, expectedSHA, false)
 			}
 			if errors.Is(vrErr, ErrRemoteSnapshotStale) {
 				if errors.Is(vrErr, rangehttp.ErrRangeIgnored) {
@@ -799,12 +807,18 @@ func verifyExistingObjectWithRangeSHA256(ctx context.Context, b Backend, vr Veri
 		}
 		respETag := normalizeETag(resp.ETag)
 		if !isStrongETag(respETag) {
-			if requireETag {
-				return verifyExistingFullRead(ctx, b, fullKey, expectedSize, expectedSHA, true)
+			if requireETag || !singleChunk {
+				if !requireETag {
+					if etag, fErr := verifyExistingFullRead(withSkipRangeRetry(ctx), b, fullKey, expectedSize, expectedSHA, false); !errors.Is(fErr, errors.ErrUnsupported) {
+						return etag, fErr
+					}
+					return "", fmt.Errorf("objstore: immutable object %q multi-chunk verification missing strong ETag: %w: %w", fullKey, errRangeValidatorUnavailable, ErrPreconditionFailed)
+				}
+				return verifyExistingFullRead(withSkipRangeRetry(ctx), b, fullKey, expectedSize, expectedSHA, true)
 			}
-			// Digest-only metadata verification (requireETag == false): hash
-			// verified range bytes without requiring a strong ETag, keeping
-			// total-size, chunk-length, and final SHA-256 checks.
+			// Single-chunk digest-only metadata verification (requireETag == false):
+			// one coherent response supplied all bytes, so hash without requiring
+			// a strong ETag while keeping total-size and final SHA-256 checks.
 			anyNonStrongETag = true
 		} else if !anyNonStrongETag {
 			if verifiedETag == "" {

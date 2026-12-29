@@ -178,7 +178,7 @@ func backendSupportsVerifiedRangeForReader(b Backend, allowFallback bool, seenFa
 		if backendSupportsVerifiedRangeForReader(fb.primary, allowFallback, seenFailover, 0) {
 			return true
 		}
-		if allowFallback && fb.fallback != nil && backendSupportsVerifiedRangeForReader(fb.fallback, allowFallback, seenFailover, 0) {
+		if allowFallback && fb.fallbackOnNotFound && fb.fallback != nil && backendSupportsVerifiedRangeForReader(fb.fallback, allowFallback, seenFailover, 0) {
 			return true
 		}
 		return false
@@ -293,16 +293,31 @@ func (r *rangeSource) read(ctx context.Context, startOff, fetchLen int64) ([]byt
 	if !handled {
 		// Never downgrade to raw GetRange after verified mode is latched, or
 		// when a snapshot with a verified-range capability is pinned by ETag.
-		// Plain backends implementing no verified-range capability preserve
-		// legacy GetRange reads even with a nonempty manifest ETag.
+		// Plain non-failover backends implementing no verified-range capability
+		// preserve legacy GetRange reads even with a nonempty manifest ETag.
+		// On a base-only *FailoverBackend (direct or metered), direct
+		// GetRangeVerified stays fail-closed (ErrUnsupported), while
+		// CachedRangeReaderAt checks Stat.ETag before calling GetRange (note:
+		// non-atomic without VerifiedRangeBackend on primary/fallback).
 		r.etagMu.Lock()
-		disallowRaw := r.mode == rangeModeVerified || ((r.hasVerifier || r.isFailover) && (r.etag != "" || expectedETag != ""))
+		disallowRaw := r.mode == rangeModeVerified || (r.hasVerifier && (r.etag != "" || expectedETag != ""))
+		pinnedBaseFailover := !disallowRaw && r.isFailover && !r.hasVerifier && expectedETag != ""
 		r.etagMu.Unlock()
 		if disallowRaw {
 			if routedErr != nil {
 				return nil, routedErr
 			}
 			return nil, errors.ErrUnsupported
+		}
+		if pinnedBaseFailover {
+			meta, statErr := r.backend.Stat(ctx, r.key)
+			if statErr != nil {
+				return nil, statErr
+			}
+			metaETag := normalizeETag(meta.ETag)
+			if metaETag == "" || !etagsMatch(metaETag, expectedETag) {
+				return nil, fmt.Errorf("%w: base-only failover etag mismatch for %q (got %q, want %q)", ErrRemoteSnapshotStale, r.key, metaETag, expectedETag)
+			}
 		}
 		raw, err = r.backend.GetRange(ctx, r.key, startOff, fetchLen)
 		if err != nil {
@@ -328,7 +343,7 @@ func (r *rangeSource) read(ctx context.Context, startOff, fetchLen int64) ([]byt
 			}
 			r.mode = rangeModeVerified
 		} else {
-			if r.mode == rangeModeVerified || ((r.hasVerifier || r.isFailover) && r.etag != "") {
+			if r.mode == rangeModeVerified || (r.hasVerifier && r.etag != "") {
 				r.etagMu.Unlock()
 				if routedErr != nil {
 					return nil, routedErr

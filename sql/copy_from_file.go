@@ -33,6 +33,83 @@ var ErrCopyFromPathDenied = &SQLStateError{
 	Message: "treedb/sql: COPY FROM path is outside allowed roots",
 }
 
+// CopyPostCompactError is returned when COPY ... WITH (COMPACT) commits rows
+// via file ingest, then fails during the post-ingest column-store compaction
+// step. It preserves the committed row count and underlying compaction error
+// across database/sql and pgwire error mapping (including cancellation and
+// deadline errors).
+type CopyPostCompactError struct {
+	Table         string
+	RowsCommitted int64
+	Err           error
+}
+
+func (e *CopyPostCompactError) Error() string {
+	if e == nil {
+		return ""
+	}
+	if e.Err == nil {
+		return fmt.Sprintf("treedb/sql: COPY %q committed %d rows, but post-COPY COMPACT failed", e.Table, e.RowsCommitted)
+	}
+	return fmt.Sprintf("treedb/sql: COPY %q committed %d rows, but post-COPY COMPACT failed: %v", e.Table, e.RowsCommitted, e.Err)
+}
+
+func (e *CopyPostCompactError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.Err
+}
+
+// SQLState returns the PostgreSQL SQLSTATE code for the post-COPY compaction
+// failure while allowing pgwire.MapError to preserve the full error message
+// (including RowsCommitted) instead of replacing cancellation or timeout errors
+// with generic static strings.
+func (e *CopyPostCompactError) SQLState() string {
+	if e == nil {
+		return "XX000"
+	}
+	if errors.Is(e.Err, context.Canceled) || errors.Is(e.Err, context.DeadlineExceeded) {
+		return "57014"
+	}
+	var stateErr *SQLStateError
+	if errors.As(e.Err, &stateErr) && stateErr.Code != "" {
+		return stateErr.Code
+	}
+	var stater interface{ SQLState() string }
+	if errors.As(e.Err, &stater) {
+		if code := stater.SQLState(); code != "" {
+			return code
+		}
+	}
+	if errors.Is(e.Err, collections.ErrRLSDenied) || errors.Is(e.Err, collections.ErrRLSMissingPrincipal) {
+		return "42501"
+	}
+	if errors.Is(e.Err, collections.ErrLockNotAvailable) {
+		return "55P03"
+	}
+	if errors.Is(e.Err, collections.ErrTxnConflict) {
+		return "40001"
+	}
+	return "XX000"
+}
+
+var copyFromFileCompactFn = func(ctx context.Context, col *collections.Collection, opts collections.ColumnStoreCompactOptions) (collections.ColumnStoreCompactStats, error) {
+	return col.ColumnStoreCompact(ctx, opts)
+}
+
+// SetCopyFromFileCompactHookForTest replaces the post-COPY compaction function
+// for cross-package tests (e.g. protocol/pgwire) and returns a restore callback.
+func SetCopyFromFileCompactHookForTest(fn func(context.Context, *collections.Collection, collections.ColumnStoreCompactOptions) (collections.ColumnStoreCompactStats, error)) func() {
+	prev := copyFromFileCompactFn
+	if fn != nil {
+		copyFromFileCompactFn = fn
+	}
+	return func() {
+		copyFromFileCompactFn = prev
+	}
+}
+
 // WithAllowCopyFromFile enables or disables SQL `COPY <table> FROM '<path_or_glob>'`.
 // Disabled (fail-closed) by default so untrusted remote connections cannot read
 // arbitrary server-side files.
@@ -690,6 +767,11 @@ func execCopyFromFileResolved(ctx context.Context, mgr *collections.CollectionMa
 			}
 		}
 	}
+	if spec.Compact && meta.Options.ColumnStore != nil && meta.Options.ColumnStore.Enabled {
+		if err := checkCompactAuthorization(ctx, tableName, col.RLSPolicy()); err != nil {
+			return collections.IngestFilesResult{}, "", false, err
+		}
+	}
 	ingestOpts := collections.IngestFilesOptions{
 		Format:         spec.Format,
 		OnError:        spec.OnError,
@@ -712,18 +794,33 @@ func execCopyFromFileResolved(ctx context.Context, mgr *collections.CollectionMa
 	}
 	compacted := false
 	if spec.Compact && res.RowsInserted > 0 && meta.Options.ColumnStore != nil && meta.Options.ColumnStore.Enabled {
+		if err := checkCompactAuthorization(ctx, tableName, col.RLSPolicy()); err != nil {
+			return res, tableName, false, &CopyPostCompactError{
+				Table:         tableName,
+				RowsCommitted: res.RowsInserted,
+				Err:           err,
+			}
+		}
 		compactOpts := collections.ColumnStoreCompactOptions{
 			MergeInsertOnlyParts: true,
 			GlobalSortMerge:      len(collections.CollectionOrderByColumns(meta)) > 0,
 		}
-		compactStats, err := col.ColumnStoreCompact(ctx, compactOpts)
+		compactStats, err := copyFromFileCompactFn(ctx, col, compactOpts)
 		if err != nil {
-			return res, tableName, true, err
+			return res, tableName, true, &CopyPostCompactError{
+				Table:         tableName,
+				RowsCommitted: res.RowsInserted,
+				Err:           err,
+			}
 		}
 		compacted = true
 		if len(compactStats.SupersededRefs) > 0 {
 			if _, gcErr := col.ReclaimSupersededColumnAssets(ctx, compactStats.SupersededRefs); isFatalPostCompactReclaimError(gcErr) {
-				return res, tableName, true, gcErr
+				return res, tableName, true, &CopyPostCompactError{
+					Table:         tableName,
+					RowsCommitted: res.RowsInserted,
+					Err:           gcErr,
+				}
 			}
 		}
 	}

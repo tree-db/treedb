@@ -2016,7 +2016,16 @@ func evalColumnarDictFilterMaskWithLUTsChunked(
 	// Evaluate bounded row windows using evalColumnarDictFilterMaskWithLUTsRange
 	// and coalesce surviving rows into out up to chunkCap before flushing so
 	// sparse selections avoid emitting tiny per-window chunks while strictly
-	// bounding selection memory to <= chunkCap rows.
+	// bounding selection memory to <= chunkCap rows. Flush a nearly full chunk
+	// before scanning the next window when remaining capacity drops below a
+	// useful minimum window size so a long run of rejected rows never degrades
+	// into 1-row evaluator/cancellation iterations.
+	minWin := chunkCap / 4
+	if minWin < 1 {
+		minWin = 1
+	} else if minWin > 64 {
+		minWin = 64
+	}
 	for winStart := 0; winStart < n; {
 		if ctx != nil {
 			if err := ctx.Err(); err != nil {
@@ -2024,6 +2033,13 @@ func evalColumnarDictFilterMaskWithLUTsChunked(
 			}
 		}
 		rem := chunkCap - len(out)
+		if len(out) > 0 && rem < minWin && winStart+rem < n {
+			if err := flush(out); err != nil {
+				return err
+			}
+			out = out[:0]
+			rem = chunkCap
+		}
 		winEnd := winStart + rem
 		if winEnd > n {
 			winEnd = n

@@ -319,6 +319,7 @@ type columnarPreFilterWorkerState struct {
 	lutBufs         [][]uint8
 	lutBufAcc       []int64
 	luts            [][]uint8
+	lutHits         []int // cached buildDictPredLUT hit counts aligned with luts; <0 means unset
 	order           []int
 	fnOrder         []int // rebuilt per batch in consumeCachedActiveLUTs so fallback combined batches never omit active predicates
 	physStarts      []int // physical start row offset for each kept granule when trackPhysGranules is true
@@ -1082,6 +1083,7 @@ func (pf *columnarPreFilterSpec) release() {
 		clear(ws.luts)
 		clear(ws.lutBufs)
 		ws.luts = ws.luts[:0]
+		ws.lutHits = ws.lutHits[:0]
 		ws.lutBufs = ws.lutBufs[:0]
 		ws.lutScratch = nil
 		ws.order = ws.order[:0]
@@ -1184,6 +1186,9 @@ func (pf *columnarPreFilterSpec) ensureWorkerLUTBuf(ws *columnarPreFilterWorkerS
 	if i < len(ws.luts) {
 		ws.luts[i] = nil
 	}
+	if i < len(ws.lutHits) {
+		ws.lutHits[i] = -1
+	}
 	ws.lutBufs[i] = nil
 	if ws.lutBufAcc[i] > 0 && pf.curMem != nil {
 		pf.curMem.Add(-ws.lutBufAcc[i])
@@ -1239,6 +1244,9 @@ func (pf *columnarPreFilterSpec) releaseWorkerSlot(ws *columnarPreFilterWorkerSt
 	if i < len(ws.luts) {
 		ws.luts[i] = nil
 	}
+	if i < len(ws.lutHits) {
+		ws.lutHits[i] = -1
+	}
 	if i < len(ws.lutBufs) {
 		ws.lutBufs[i] = nil
 	}
@@ -1257,6 +1265,7 @@ func (pf *columnarPreFilterSpec) releaseWorkerState(ws *columnarPreFilterWorkerS
 	clear(ws.luts)
 	clear(ws.lutBufs)
 	ws.luts = ws.luts[:0]
+	ws.lutHits = ws.lutHits[:0]
 	ws.lutBufs = ws.lutBufs[:0]
 	ws.lutScratch = nil
 	ws.order = ws.order[:0]
@@ -1280,6 +1289,14 @@ func (pf *columnarPreFilterSpec) prepareWorkerLUTSlices(ws *columnarPreFilterWor
 	} else {
 		ws.luts = ws.luts[:n]
 		clear(ws.luts)
+	}
+	if cap(ws.lutHits) < n {
+		ws.lutHits = make([]int, n)
+	} else {
+		ws.lutHits = ws.lutHits[:n]
+	}
+	for i := range ws.lutHits {
+		ws.lutHits[i] = -1
 	}
 	if len(ws.lutBufs) < n {
 		next := make([][]uint8, n)
@@ -1555,6 +1572,9 @@ func (pf *columnarPreFilterSpec) makePreFilterFn(
 					return false, nil
 				}
 				activeWS.luts[i] = buf
+				if i < len(activeWS.lutHits) {
+					activeWS.lutHits[i] = hits
+				}
 				if len(pf.prePreds) > 1 {
 					ratio := float64(hits) / float64(dLen)
 					if ratio < bestDictRatio {
@@ -1799,6 +1819,9 @@ func (pf *columnarPreFilterSpec) makePreFilterGranuleFn(
 						return false, nil
 					}
 					activeWS.luts[i] = buf
+					if i < len(activeWS.lutHits) {
+						activeWS.lutHits[i] = hits
+					}
 					if len(pf.prePreds) > 1 {
 						ratio := float64(hits) / float64(dLen)
 						if ratio < bestDictRatio {
@@ -1893,6 +1916,20 @@ func (pf *columnarPreFilterSpec) consumeCachedActiveLUTs(
 		}
 	}
 	return ws.luts, ws.fnOrder, true
+}
+
+// cachedLUTHits returns the precomputed buildDictPredLUT hit count for predIdx
+// on workerID when valid for the current part, avoiding per-granule rescans of
+// borrowed PREWHERE LUTs.
+func (pf *columnarPreFilterSpec) cachedLUTHits(workerID, predIdx int) (int, bool) {
+	if pf == nil || workerID < 0 || workerID >= len(pf.workers) || predIdx < 0 {
+		return 0, false
+	}
+	ws := &pf.workers[workerID]
+	if predIdx >= len(ws.lutHits) || ws.lutHits[predIdx] < 0 {
+		return 0, false
+	}
+	return ws.lutHits[predIdx], true
 }
 
 // cachedLUTsForPart returns PREWHERE's already-built per-predicate dictionary

@@ -2749,6 +2749,7 @@ func TestResolveSameColDictFilter_DoesNotRetainBorrowedPreFilterLUT(t *testing.T
 				partID:      1,
 				partIdx:     0,
 				luts:        [][]uint8{borrowedLUT},
+				lutHits:     []int{2},
 				order:       []int{0},
 			},
 		},

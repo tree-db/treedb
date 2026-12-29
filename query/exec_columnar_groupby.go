@@ -3434,11 +3434,15 @@ func resolveSameColDictFilter(
 	borrowedFromPreFilter := false
 	if cachedLuts, cachedOrder, cached := preFilter.consumeCachedActiveLUTs(workerID, batch); cached {
 		if len(cachedOrder) == 1 {
-			lut := cachedLuts[cachedOrder[0]]
-			hits := 0
-			for _, b := range lut {
-				if b != 0 {
-					hits++
+			predIdx := cachedOrder[0]
+			lut := cachedLuts[predIdx]
+			hits, ok := preFilter.cachedLUTHits(workerID, predIdx)
+			if !ok {
+				hits = 0
+				for _, b := range lut {
+					if b != 0 {
+						hits++
+					}
 				}
 			}
 			filterLUT = lut

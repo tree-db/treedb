@@ -204,6 +204,51 @@ func streamUnnestJSON(
 	return nil
 }
 
+func lookupBSONUnnestPath(doc []byte, pathParts []string) (bsoncore.Value, bool) {
+	if len(pathParts) == 0 {
+		return bsoncore.Value{}, false
+	}
+	cur := bsoncore.Value{Type: bsoncore.TypeEmbeddedDocument, Data: doc}
+	for _, part := range pathParts {
+		switch cur.Type {
+		case bsoncore.TypeEmbeddedDocument:
+			d, ok := cur.DocumentOK()
+			if !ok {
+				return bsoncore.Value{}, false
+			}
+			next, err := d.LookupErr(part)
+			if err != nil {
+				return bsoncore.Value{}, false
+			}
+			cur = next
+		case bsoncore.TypeArray:
+			if len(part) < 3 || part[0] != '[' || part[len(part)-1] != ']' {
+				return bsoncore.Value{}, false
+			}
+			idx := uint(0)
+			for i := 1; i < len(part)-1; i++ {
+				ch := part[i]
+				if ch < '0' || ch > '9' {
+					return bsoncore.Value{}, false
+				}
+				idx = idx*10 + uint(ch-'0')
+			}
+			arr, ok := cur.ArrayOK()
+			if !ok {
+				return bsoncore.Value{}, false
+			}
+			next, err := arr.IndexErr(idx)
+			if err != nil {
+				return bsoncore.Value{}, false
+			}
+			cur = next
+		default:
+			return bsoncore.Value{}, false
+		}
+	}
+	return cur, true
+}
+
 func streamUnnestBSON(
 	doc []byte,
 	pathParts []string,
@@ -212,8 +257,8 @@ func streamUnnestBSON(
 	arena *ByteArena,
 	emit func(elem Value, idx int64) error,
 ) error {
-	rv, err := bsoncore.Document(doc).LookupErr(pathParts...)
-	if err != nil {
+	rv, found := lookupBSONUnnestPath(doc, pathParts)
+	if !found {
 		if preserveEmpty {
 			if preserveScalar {
 				return emit(MissingValue(), -1)

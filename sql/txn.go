@@ -6594,7 +6594,7 @@ func newTxWhereEvaluator(
 		if path == "_id" {
 			return -1
 		}
-		if path == "_doc" {
+		if path == "_doc" || path == query.PrimaryRawDocField {
 			needsDoc = true
 			return -1
 		}
@@ -9557,7 +9557,7 @@ func executeSelectInTxCoreWithMeta(
 		if path == "_id" {
 			return -1
 		}
-		if path == "_doc" {
+		if path == "_doc" || path == query.PrimaryRawDocField {
 			needsDoc = true
 			return -1
 		}

@@ -3634,4 +3634,108 @@ func TestDocLiteralPath_Autoreview6551485427(t *testing.T) {
 			t.Fatalf("JOIN ON t.e = r.id got %q, want matched_primary", gotLabel)
 		}
 	})
+
+	// 14. Autoreview 6552459906 regressions:
+	//     - Transactional SELECT and UPDATE evaluate `_doc->>'_id'` via PrimaryRawDocField
+	//     - BSON native UNNEST(groups."[0]".items) matches extended window UNNEST parity
+	t.Run("autoreview_6552459906_tx_rawdoc_and_bson_unnest_array_idx", func(t *testing.T) {
+		// 14a. Transactional SELECT and UPDATE using `_doc->>'_id'`.
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+			Name: "ar6552_tx_rawdoc",
+			Options: collections.CollectionOptions{
+				Engine:         collections.EngineDocument,
+				DocumentFormat: collections.DocumentFormatJSON,
+			},
+		}); err != nil {
+			t.Fatalf("CreateCollection ar6552_tx_rawdoc: %v", err)
+		}
+		txCol, _ := mgr.OpenCollection("ar6552_tx_rawdoc")
+		if _, err := txCol.Insert([]byte("storage_k1"), []byte(`{"id":1,"_id":"json_inner_1","tag":"before"}`)); err != nil {
+			t.Fatalf("Insert txCol: %v", err)
+		}
+		tx, err := db.Begin()
+		if err != nil {
+			t.Fatalf("db.Begin: %v", err)
+		}
+		var txInnerID string
+		if err := tx.QueryRow(`SELECT _doc->>'_id' FROM ar6552_tx_rawdoc WHERE _doc->>'_id' = 'json_inner_1'`).Scan(&txInnerID); err != nil {
+			_ = tx.Rollback()
+			t.Fatalf("tx SELECT _doc->>'_id': %v", err)
+		}
+		if txInnerID != "json_inner_1" {
+			_ = tx.Rollback()
+			t.Fatalf("tx SELECT _doc->>'_id' = %q, want json_inner_1", txInnerID)
+		}
+		res, err := tx.Exec(`UPDATE ar6552_tx_rawdoc SET tag = 'after' WHERE _doc->>'_id' = 'json_inner_1'`)
+		if err != nil {
+			_ = tx.Rollback()
+			t.Fatalf("tx UPDATE WHERE _doc->>'_id': %v", err)
+		}
+		if aff, _ := res.RowsAffected(); aff != 1 {
+			_ = tx.Rollback()
+			t.Fatalf("tx UPDATE RowsAffected = %d, want 1", aff)
+		}
+		if err := tx.Commit(); err != nil {
+			t.Fatalf("tx.Commit: %v", err)
+		}
+		var updatedTag string
+		if err := db.QueryRow(`SELECT tag FROM ar6552_tx_rawdoc WHERE id = 1`).Scan(&updatedTag); err != nil {
+			t.Fatalf("SELECT updated tag: %v", err)
+		}
+		if updatedTag != "after" {
+			t.Fatalf("updated tag = %q, want after", updatedTag)
+		}
+
+		// 14b. BSON native UNNEST(groups."[0]".items) parity with extended window UNNEST,
+		//      plus literal "[0]" object key on BSON document.
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+			Name: "ar6552_bson_unnest",
+			Options: collections.CollectionOptions{
+				Engine:         collections.EngineDocument,
+				DocumentFormat: collections.DocumentFormatBSON,
+			},
+		}); err != nil {
+			t.Fatalf("CreateCollection ar6552_bson_unnest: %v", err)
+		}
+		bCol, _ := mgr.OpenCollection("ar6552_bson_unnest")
+		bDoc, err := bson.Marshal(bson.D{
+			{Key: "id", Value: int64(1)},
+			{Key: "groups", Value: bson.A{
+				bson.D{{Key: "items", Value: bson.A{
+					bson.D{{Key: "v", Value: int64(11)}},
+					bson.D{{Key: "v", Value: int64(22)}},
+				}}},
+			}},
+			{Key: "[0]", Value: bson.A{int64(100), int64(200)}},
+		})
+		if err != nil {
+			t.Fatalf("bson.Marshal: %v", err)
+		}
+		if _, err := bCol.Insert([]byte("b1"), bDoc); err != nil {
+			t.Fatalf("Insert bDoc: %v", err)
+		}
+		var nativeSum, extSum, litSum int64
+		if err := db.QueryRow(`SELECT SUM(u.v) FROM ar6552_bson_unnest, UNNEST(groups."[0]".items) AS u`).Scan(&nativeSum); err != nil {
+			t.Fatalf("native BSON UNNEST(groups.\"[0]\".items): %v", err)
+		}
+		wRows, err := db.Query(`SELECT ROW_NUMBER() OVER (ORDER BY u.v), u.v FROM ar6552_bson_unnest, UNNEST(groups."[0]".items) AS u ORDER BY u.v`)
+		if err != nil {
+			t.Fatalf("extended window BSON UNNEST(groups.\"[0]\".items): %v", err)
+		}
+		for wRows.Next() {
+			var rn, v int64
+			if err := wRows.Scan(&rn, &v); err != nil {
+				wRows.Close()
+				t.Fatalf("scan bson window row: %v", err)
+			}
+			extSum += v
+		}
+		wRows.Close()
+		if err := db.QueryRow(`SELECT SUM(v) FROM ar6552_bson_unnest, UNNEST("[0]") AS v`).Scan(&litSum); err != nil {
+			t.Fatalf("native BSON UNNEST(\"[0]\") literal key: %v", err)
+		}
+		if nativeSum != 33 || extSum != 33 || litSum != 300 {
+			t.Fatalf("BSON UNNEST sums = (native=%d, ext=%d, lit=%d), want (33, 33, 300)", nativeSum, extSum, litSum)
+		}
+	})
 }

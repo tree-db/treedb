@@ -1172,12 +1172,12 @@ func TestRadixChunkedDictPreAgg_BatchLevelDedupAndParity(t *testing.T) {
 		store := newRadixSpillStore(numParts, 64<<20, t.TempDir())
 		defer store.Close()
 		st := acquireRadixPhase1Staging(numParts, 4096)
-		defer radixPhase1StagingPool.Put(st)
 		ws := &radixPhase1Worker{
 			staging: st,
 			bufs:    st.bufs,
 			counts:  st.counts,
 		}
+		defer ws.release()
 		cp := &CompiledPlan{opts: QueryOptions{NullSemantics: NullSemanticsSQL}}
 
 		acc := initRadixChunkedDictPreAgg(plan, batch, ws, budget)
@@ -1718,7 +1718,6 @@ func TestRadixChunkedCompositeDictPreAgg_PreservesDedupAndAvoidsFalseCutoff(t *t
 			store := newRadixSpillStore(numParts, 64<<20, t.TempDir())
 			defer store.Close()
 			st := acquireRadixPhase1Staging(numParts, 4096)
-			defer radixPhase1StagingPool.Put(st)
 			ws := &radixPhase1Worker{
 				staging: st,
 				bufs:    st.bufs,

@@ -7567,6 +7567,8 @@ func (t *radixPartTable) consumeChunkInt64(ctx context.Context, chunk []byte) er
 						slots = t.slots
 						mask = uint64(len(meta) - 1)
 						growAt = t.growAt
+						entI64 = t.entI64
+						counts = t.counts
 					}
 					idx := count
 					count++
@@ -7668,6 +7670,8 @@ func (t *radixPartTable) consumeChunkInt64(ctx context.Context, chunk []byte) er
 				slots = t.slots
 				mask = uint64(len(meta) - 1)
 				growAt = t.growAt
+				entI64 = t.entI64
+				counts = t.counts
 			}
 			idx := count
 			count++
@@ -7894,6 +7898,8 @@ func (t *radixPartTable) consumeChunkInt64(ctx context.Context, chunk []byte) er
 			slots = t.slots
 			mask = uint64(len(meta) - 1)
 			growAt = t.growAt
+			entI64 = t.entI64
+			aggs = t.aggs
 		}
 		idx := count
 		count++
@@ -8084,6 +8090,8 @@ func (t *radixPartTable) consumeChunkInt64Pair(ctx context.Context, chunk []byte
 				slots = t.slots
 				mask = uint64(len(meta) - 1)
 				growAt = t.growAt
+				entPair = t.entPair
+				counts = t.counts
 			}
 			idx := count
 			count++
@@ -8302,6 +8310,8 @@ func (t *radixPartTable) consumeChunkInt64Pair(ctx context.Context, chunk []byte
 				slots = t.slots
 				mask = uint64(len(meta) - 1)
 				growAt = t.growAt
+				entPair = t.entPair
+				aggs = t.aggs
 			}
 			idx := count
 			count++
@@ -8496,6 +8506,8 @@ func (t *radixPartTable) consumeChunkInt64Pair(ctx context.Context, chunk []byte
 			slots = t.slots
 			mask = uint64(len(meta) - 1)
 			growAt = t.growAt
+			entPair = t.entPair
+			aggs = t.aggs
 		}
 		idx := count
 		count++
@@ -8837,6 +8849,9 @@ func (t *radixPartTable) consumeChunkString(ctx context.Context, chunk []byte) e
 					slots = t.slots
 					mask = uint64(len(meta) - 1)
 					growAt = t.growAt
+					entStr = t.entStr
+					counts = t.counts
+					strArena = t.strArena
 				}
 				idx := count
 				count++
@@ -8944,6 +8959,9 @@ func (t *radixPartTable) consumeChunkString(ctx context.Context, chunk []byte) e
 				slots = t.slots
 				mask = uint64(len(meta) - 1)
 				growAt = t.growAt
+				entStr = t.entStr
+				counts = t.counts
+				strArena = t.strArena
 			}
 			idx := count
 			count++
@@ -9240,6 +9258,9 @@ func (t *radixPartTable) consumeChunkI64Str(ctx context.Context, chunk []byte) e
 					slots = t.slots
 					mask = uint64(len(meta) - 1)
 					growAt = t.growAt
+					entI64Str = t.entI64Str
+					counts = t.counts
+					strArena = t.strArena
 				}
 				idx := count
 				count++
@@ -9359,6 +9380,9 @@ func (t *radixPartTable) consumeChunkI64Str(ctx context.Context, chunk []byte) e
 				slots = t.slots
 				mask = uint64(len(meta) - 1)
 				growAt = t.growAt
+				entI64Str = t.entI64Str
+				counts = t.counts
+				strArena = t.strArena
 			}
 			idx := count
 			count++
@@ -9650,6 +9674,9 @@ func (t *radixPartTable) consumeChunkI64I64Str(ctx context.Context, chunk []byte
 						slots = t.slots
 						mask = uint64(len(meta) - 1)
 						growAt = t.growAt
+						entI64I64Str = t.entI64I64Str
+						counts = t.counts
+						strArena = t.strArena
 					}
 					idx := count
 					count++
@@ -9767,6 +9794,9 @@ func (t *radixPartTable) consumeChunkI64I64Str(ctx context.Context, chunk []byte
 					slots = t.slots
 					mask = uint64(len(meta) - 1)
 					growAt = t.growAt
+					entI64I64Str = t.entI64I64Str
+					counts = t.counts
+					strArena = t.strArena
 				}
 				idx := count
 				count++
@@ -9888,6 +9918,9 @@ func (t *radixPartTable) consumeChunkI64I64Str(ctx context.Context, chunk []byte
 				slots = t.slots
 				mask = uint64(len(meta) - 1)
 				growAt = t.growAt
+				entI64I64Str = t.entI64I64Str
+				counts = t.counts
+				strArena = t.strArena
 			}
 			idx := count
 			count++
@@ -13639,6 +13672,9 @@ func (c *radixPhase2Collector) harvestTableWithRelease(
 					newSliceBytes := int64(nextCap) * localTopKStructBytes
 					if !reserveLH(newSliceBytes) {
 						scratch.RowArena.Reset()
+						if ctx != nil && ctx.Err() != nil {
+							return ctx.Err()
+						}
 						return ErrMemoryLimitExceeded
 					}
 					next := make([]localTopK, len(lh), nextCap)
@@ -13652,6 +13688,9 @@ func (c *radixPhase2Collector) harvestTableWithRelease(
 				}
 				if !reserveLH(kb) {
 					scratch.RowArena.Reset()
+					if ctx != nil && ctx.Err() != nil {
+						return ctx.Err()
+					}
 					return ErrMemoryLimitExceeded
 				}
 				owned := make([]Value, len(cp.orderBy))
@@ -13696,6 +13735,9 @@ func (c *radixPhase2Collector) harvestTableWithRelease(
 				// the shared budget, then refund the replaced payload after.
 				if newPayload > 0 && !reserveLH(newPayload) {
 					scratch.RowArena.Reset()
+					if ctx != nil && ctx.Err() != nil {
+						return ctx.Err()
+					}
 					return ErrMemoryLimitExceeded
 				}
 				owned := lh[0].orderKeys
@@ -14118,8 +14160,12 @@ func (c *radixPhase2Collector) harvestTableWithRelease(
 							if step > maxStep {
 								step = maxStep
 							}
-							if _, err := io.CopyN(io.Discard, br, step); err != nil {
+							discarded, err := br.Discard(int(step))
+							if err != nil {
 								return err
+							}
+							if int64(discarded) != step {
+								return io.ErrUnexpectedEOF
 							}
 							n -= step
 						}

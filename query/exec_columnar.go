@@ -2232,6 +2232,11 @@ func (cp *CompiledPlan) execColumnarGroupBy(
 
 	zonePreds := cp.extractColumnarZonePredicates()
 	fastFilter, residualFilter := compileColumnarFastFilterSplit(cp.filterExpr)
+	if columnarMixedFilterHasFallibleResidual(fastFilter, residualFilter) {
+		zonePreds = nil
+		fastFilter = nil
+		residualFilter = nil
+	}
 	hasPushedFilter := len(fastFilter) > 0
 	hasResidualFilter := len(residualFilter) > 0
 	hasFastFilter := hasPushedFilter && !hasResidualFilter
@@ -2752,6 +2757,11 @@ func (cp *CompiledPlan) execColumnarRows(
 
 	emptyMeta := RowMeta{}
 	fastFilter, residualFilter := compileColumnarFastFilterSplit(cp.filterExpr)
+	if columnarMixedFilterHasFallibleResidual(fastFilter, residualFilter) {
+		zonePreds = nil
+		fastFilter = nil
+		residualFilter = nil
+	}
 	hasPushedFilter := len(fastFilter) > 0
 	hasResidualFilter := len(residualFilter) > 0
 	if hasPushedFilter {

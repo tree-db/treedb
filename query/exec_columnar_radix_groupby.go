@@ -11687,6 +11687,23 @@ func (c *radixPhase2Collector) pushGlobalTopKLocked(item radixTopKItem) error {
 	return nil
 }
 
+// columnarMixedFilterHasFallibleResidual reports whether a split filter
+// (fastFilter + residualFilter) contains any residual conjunct that may
+// return a runtime evaluation error. Pushing fastFilter or zone predicates
+// ahead of a fallible residual could skip rows that must error under
+// left-to-right evaluation of the original WHERE expression.
+func columnarMixedFilterHasFallibleResidual(fastFilter []columnarFastPred, residualFilter []*CompiledExpr) bool {
+	if len(fastFilter) == 0 || len(residualFilter) == 0 {
+		return false
+	}
+	for _, r := range residualFilter {
+		if !isInfallibleRadixExpr(r) {
+			return true
+		}
+	}
+	return false
+}
+
 // isInfallibleRadixExpr reports whether e is guaranteed not to return an
 // evaluation error, allowing Top-K threshold pruning to skip entries before
 // evaluating HAVING and secondary ORDER BY expressions.
@@ -19251,6 +19268,11 @@ func (cp *CompiledPlan) execRadixGroupByPass(
 	isSampled := sampleParts > 0
 	zonePreds := cp.extractColumnarZonePredicates()
 	fastFilter, residualFilter := compileColumnarFastFilterSplit(cp.filterExpr)
+	if columnarMixedFilterHasFallibleResidual(fastFilter, residualFilter) {
+		zonePreds = nil
+		fastFilter = nil
+		residualFilter = nil
+	}
 	hasPushedFilter := len(fastFilter) > 0
 	hasResidualFilter := len(residualFilter) > 0
 	hasFastFilter := hasPushedFilter && !hasResidualFilter

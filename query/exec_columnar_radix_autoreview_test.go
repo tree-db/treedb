@@ -1790,3 +1790,139 @@ func TestRadixChunkedCompositeDictPreAgg_PreservesDedupAndAvoidsFalseCutoff(t *t
 		t.Fatalf("nullable LUT got (%+v, %v), want hasExtLUT=true extLUTHasNull=true", gotWithNull, err)
 	}
 }
+
+func TestRadixGroupBy_FallibleMixedFilterPreservesEvalOrderAndZoneParity(t *testing.T) {
+	ctx := context.Background()
+
+	// Build a typed-column-part collection where:
+	// - Row 0 has x = math.MaxInt64 (overflows x * x), tag = "skip"
+	// - Row 1 has x = 5, tag = "keep"
+	// - Row 2 has x = 7, tag = "keep"
+	// Left-to-right WHERE (x * x > 0) AND tag = 'keep' MUST raise an overflow
+	// error on Row 0 across BOTH radix GROUP BY and generic columnar GROUP BY
+	// instead of letting pushed predicate tag = 'keep' silently hide the error.
+	// Also test a zone-proven filter-only column (flag = 1 on all rows) with a
+	// fallible residual after tag = 'keep' to verify short-circuiting and that
+	// flag is NOT omitted from projection.
+	d, cleanup, err := treedb.OpenBackendWithCachedLeafLog(treedb.Options{Dir: t.TempDir()})
+	if err != nil {
+		t.Fatalf("OpenBackendWithCachedLeafLog: %v", err)
+	}
+	defer func() { _ = cleanup() }()
+	mgr := collections.NewCollectionManager(d)
+
+	cols := []collections.ColumnStoreColumn{
+		{Name: "grp", Path: "grp", ValueType: collections.ColumnStoreValueInt64, Owner: collections.TypedStorageOwnerColumnPart},
+		{Name: "x", Path: "x", ValueType: collections.ColumnStoreValueInt64, Owner: collections.TypedStorageOwnerColumnPart},
+		{Name: "flag", Path: "flag", ValueType: collections.ColumnStoreValueInt64, Owner: collections.TypedStorageOwnerColumnPart},
+		{Name: "tag", Path: "tag", ValueType: collections.ColumnStoreValueString, Dictionary: true, Owner: collections.TypedStorageOwnerColumnPart},
+	}
+	colOpts, err := collections.NewColumnCollectionOptions(collections.EnginePresetConfig{
+		DocumentFormat:      collections.DocumentFormatJSON,
+		Columns:             cols,
+		RetainedPayload:     collections.ColumnRetainedPayloadNonColumn,
+		ProfileSupport:      collections.ColumnStoreProfileBenchmarkRelaxed,
+		OmitPrimaryKeyIndex: true,
+	})
+	if err != nil {
+		t.Fatalf("NewColumnCollectionOptions: %v", err)
+	}
+	if _, err := mgr.CreateCollection(&collections.CollectionMeta{Name: "fallible_mixed_col", Options: colOpts}); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection("fallible_mixed_col")
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+	docs := [][]byte{
+		[]byte(`{"grp":1,"x":9223372036854775807,"flag":1,"tag":"skip"}`),
+		[]byte(`{"grp":1,"x":5,"flag":1,"tag":"keep"}`),
+		[]byte(`{"grp":2,"x":7,"flag":1,"tag":"keep"}`),
+	}
+	ids := [][]byte{[]byte("r0"), []byte("r1"), []byte("r2")}
+	if _, err := col.InsertBatch(ids, docs); err != nil {
+		t.Fatalf("InsertBatch: %v", err)
+	}
+
+	opts := QueryOptions{
+		NullSemantics:            NullSemanticsSQL,
+		Workers:                  2,
+		OmitRowID:                true,
+		SkipOrderByDocIDTieBreak: true,
+	}
+
+	// 1. Fallible residual BEFORE pushed predicate: x * x > 0 AND tag = 'keep'
+	// must error identically on BOTH radix GROUP BY (single key) and generic
+	// columnar GROUP BY (multi-key).
+	mulXX := &Expr{Kind: ExprBinary, BinOp: OpMul, Left: Field("x"), Right: Field("x")}
+	fallibleFirstFilter := And(Gt(mulXX, Lit(Int64Value(0))), Eq(Field("tag"), Lit(StringValue("keep"))))
+
+	radixPlan := QueryPlan{
+		Filter: fallibleFirstFilter,
+		GroupBy: &GroupBySpec{
+			Keys: []NamedExpr{{Name: "grp", Expr: Field("grp")}},
+			Aggs: []AggSpec{{Name: "cnt", Op: AggCountStar}},
+		},
+	}
+	if _, _, err := w8bExec(ctx, col, mgr, radixPlan, opts); err == nil {
+		t.Fatalf("expected overflow error from radix GROUP BY on (x * x > 0) AND tag = 'keep', got nil")
+	}
+
+	genericPlan := QueryPlan{
+		Filter: fallibleFirstFilter,
+		GroupBy: &GroupBySpec{
+			Keys: []NamedExpr{
+				{Name: "grp", Expr: Field("grp")},
+				{Name: "g2", Expr: Field("flag")},
+				{Name: "g3", Expr: Field("x")},
+			},
+			Aggs: []AggSpec{{Name: "cnt", Op: AggCountStar}},
+		},
+	}
+	if _, _, err := w8bExec(ctx, col, mgr, genericPlan, opts); err == nil {
+		t.Fatalf("expected overflow error from generic columnar GROUP BY on (x * x > 0) AND tag = 'keep', got nil")
+	}
+
+	// 2. Short-circuit safety + zone-proven filter-only column parity:
+	// tag = 'keep' AND flag = 1 AND (x * x > 0) skips Row 0 (tag='skip') before
+	// evaluating x * x, AND flag = 1 (zone-proven true across all rows) must
+	// still be projected and evaluate true for Rows 1 & 2 instead of reading NULL.
+	shortCircuitFilter := And(
+		And(Eq(Field("tag"), Lit(StringValue("keep"))), Eq(Field("flag"), Lit(Int64Value(1)))),
+		Gt(mulXX, Lit(Int64Value(0))),
+	)
+	radixPlanOK := QueryPlan{
+		Filter: shortCircuitFilter,
+		GroupBy: &GroupBySpec{
+			Keys: []NamedExpr{{Name: "grp", Expr: Field("grp")}},
+			Aggs: []AggSpec{{Name: "cnt", Op: AggCountStar}},
+		},
+		OrderBy: []OrderBySpec{{Field: "grp"}},
+	}
+	resRadix, _, err := w8bExec(ctx, col, mgr, radixPlanOK, opts)
+	if err != nil {
+		t.Fatalf("Execute radix shortCircuit: %v", err)
+	}
+	if len(resRadix.Rows) != 2 {
+		t.Fatalf("radix shortCircuit rows = %d, want 2 (zone-proven flag=1 must not read as NULL)", len(resRadix.Rows))
+	}
+
+	genericPlanOK := QueryPlan{
+		Filter: shortCircuitFilter,
+		GroupBy: &GroupBySpec{
+			Keys: []NamedExpr{
+				{Name: "grp", Expr: Field("grp")},
+				{Name: "flag", Expr: Field("flag")},
+				{Name: "x", Expr: Field("x")},
+			},
+			Aggs: []AggSpec{{Name: "cnt", Op: AggCountStar}},
+		},
+	}
+	resGeneric, _, err := w8bExec(ctx, col, mgr, genericPlanOK, opts)
+	if err != nil {
+		t.Fatalf("Execute generic shortCircuit: %v", err)
+	}
+	if len(resGeneric.Rows) != 2 {
+		t.Fatalf("generic shortCircuit rows = %d, want 2", len(resGeneric.Rows))
+	}
+}

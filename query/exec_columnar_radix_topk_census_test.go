@@ -12,6 +12,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1059,16 +1060,17 @@ func TestRadixTopKCensus_MemoryBudgetReservationAndFallback(t *testing.T) {
 	t.Run("DirectTightBudgetFallsBackAndRefunds", func(t *testing.T) {
 		const numParts = 16
 		const keep = 64
-		const tightMaxMem = 16 << 10
+		const keysPerPart = 32
+		const tightMaxMem = 12 << 10
 		store := newRadixSpillStore(numParts, tightMaxMem, t.TempDir())
 		defer store.Close()
 		for p := 0; p < numParts; p++ {
-			// Split 64 keys across 4 small chunks so spill reader (4 KiB) + largest
-			// chunk (~2.4 KiB) fit well inside tightMaxMem (16 KiB) during legacy
-			// fallback, while census candidates (16*64*32 = 32 KiB) exceed tightMaxMem.
-			for c := 0; c < 4; c++ {
-				// Use a uniform score across all partitions so kth pruning does
-				// not drop partitions 1..15 before candidate retention exceeds tightMaxMem.
+			// Split 32 keys across 2 small chunks so per-partition census table
+			// stays at 64 slots (1024 B == perW floor) and never prematurely
+			// overflows to 1-element sentinels before candidate retention
+			// (16*32*24 = 12 KiB + scratch) deterministically exceeds tightMaxMem
+			// regardless of GOMAXPROCS scheduling.
+			for c := 0; c < 2; c++ {
 				ch := makeCensusInlineStrChunk(uint64(p*100+c*16+1), 16, 100, 128)
 				if err := store.AppendChunk(p, ch, 16); err != nil {
 					t.Fatalf("AppendChunk(%d, %d): %v", p, c, err)
@@ -4062,6 +4064,139 @@ func TestRadixTopKReplay_TwoPassSkipsWideEarlyLoserAndLargeTrailingSortKey(t *te
 		if len(cMixed.topKHeap) != 1 || cMixed.topKHeap[0].row[0].AsString() != "win" || cMixed.topKHeap[0].orderKeys[0].AsString() != winnerStr {
 			t.Fatalf("mixed wide string winner mismatch: got row=%v keyLen=%d want keyLen=%d",
 				cMixed.topKHeap[0].row, len(cMixed.topKHeap[0].orderKeys[0].Bytes), len(winnerStr))
+		}
+
+		// 10c. Codex P1 regression: array ORDER BY key whose Pass-1 reservation fails
+		//      must preserve an undecided comparison state instead of falling through
+		//      to trailing keys / partSeq tie-breakers as if equal to the cutoff.
+		arrCP := &CompiledPlan{
+			orderBy: []compiledOrderBy{
+				{expr: &CompiledExpr{kind: ExprFieldRef, slotIdx: 0}, desc: false},
+			},
+		}
+		makeArrKey := func(prefix string, payloadLen int) Value {
+			return ArrayValue([]Value{StringValue(prefix + strings.Repeat("m", payloadLen))})
+		}
+		seedArr0 := radixTopKItem{
+			orderKeys: []Value{makeArrKey("b0", 1024)},
+			row:       []Value{StringValue("seed_arr_0")},
+			partSeq:   0,
+			entryIdx:  0,
+		}
+		seedArr0.memBytes = tupleOwnedBytes(seedArr0.orderKeys) + tupleOwnedBytes(seedArr0.row)
+		seedArr1 := radixTopKItem{
+			orderKeys: []Value{makeArrKey("c0", 1024)},
+			row:       []Value{StringValue("seed_arr_1")},
+			partSeq:   1,
+			entryIdx:  0,
+		}
+		seedArr1.memBytes = tupleOwnedBytes(seedArr1.orderKeys) + tupleOwnedBytes(seedArr1.row)
+		// Two spilled candidates fill pass1Heap (keep=2) and consume Pass-1 key memory.
+		candArr1 := radixTopKItem{
+			orderKeys: []Value{makeArrKey("a2", 1024)},
+			row:       []Value{StringValue("cand_arr_1")},
+			partSeq:   2,
+			entryIdx:  0,
+		}
+		candArr1.memBytes = tupleOwnedBytes(candArr1.orderKeys) + tupleOwnedBytes(candArr1.row)
+		candArr2 := radixTopKItem{
+			orderKeys: []Value{makeArrKey("a1", 1024)},
+			row:       []Value{StringValue("cand_arr_2")},
+			partSeq:   3,
+			entryIdx:  0,
+		}
+		candArr2.memBytes = tupleOwnedBytes(candArr2.orderKeys) + tupleOwnedBytes(candArr2.row)
+		// Better ascending key ("a0" < "a1" < "a2"), LARGER partSeq (5 > 2) so
+		// erroneously treating the skipped array key as cmpState==0 would discard it!
+		winArr := radixTopKItem{
+			orderKeys: []Value{makeArrKey("a0", 1024)},
+			row:       []Value{StringValue("win_arr")},
+			partSeq:   5,
+			entryIdx:  0,
+		}
+		winArr.memBytes = tupleOwnedBytes(winArr.orderKeys) + tupleOwnedBytes(winArr.row)
+		spillArrP1 := filepath.Join(t.TempDir(), "arr_undecided.spill")
+		fa, err := os.Create(spillArrP1)
+		if err != nil {
+			t.Fatalf("create arr_undecided.spill: %v", err)
+		}
+		for _, it := range []radixTopKItem{candArr1, candArr2, winArr} {
+			if err := encodeRadixTopKItem(fa, it); err != nil {
+				_ = fa.Close()
+				t.Fatalf("encode %v: %v", it.row, err)
+			}
+		}
+		if err := fa.Close(); err != nil {
+			t.Fatalf("close arr_undecided.spill: %v", err)
+		}
+		// Budget fits topKHeap (seedArr0+seedArr1) + two array keys (candArr1+candArr2)
+		// plus Pass-1 heap metadata, but NOT a third simultaneous array key: winArr
+		// hits keysOnDisk=true during Pass 1, preserves undecided comparison state,
+		// demotes candArr2 to compare on-disk within budget, and wins into top-2!
+		seedPairMem := seedArr0.memBytes + seedArr1.memBytes
+		cArrP1 := &radixPhase2Collector{
+			cp:       arrCP,
+			mode:     radixOutTopK,
+			keep:     2,
+			topKHeap: []radixTopKItem{seedArr1, seedArr0}, // max-heap: worst (c0) at root
+			topKMem:  seedPairMem,
+			maxMem:   seedPairMem + candArr1.memBytes + candArr2.memBytes + 768,
+		}
+		cArrP1.topKMemAtomic.Store(seedPairMem)
+		if err := cArrP1.replaySpilledTopKWinners(context.Background(), spillArrP1, 0, 0); err != nil {
+			t.Fatalf("replaySpilledTopKWinners array undecided compare: %v", err)
+		}
+		var gotRows []string
+		for _, it := range cArrP1.topKHeap {
+			gotRows = append(gotRows, it.row[0].AsString())
+		}
+		sort.Strings(gotRows)
+		if len(gotRows) != 2 || gotRows[0] != "cand_arr_2" || gotRows[1] != "win_arr" {
+			t.Fatalf("array undecided compare wrong top-2: got %v, want [cand_arr_2 win_arr]", gotRows)
+		}
+		if peak := cArrP1.peakMem.Load(); peak > cArrP1.maxMem {
+			t.Fatalf("array undecided compare peakMem=%d exceeded maxMem=%d", peak, cArrP1.maxMem)
+		}
+
+		// 10d. Codex P2 regression: oversized array ORDER BY key that cannot fit in
+		//      shared maxMem MUST fail closed with ErrMemoryLimitExceeded during
+		//      on-disk comparison rather than decoding outside activeHTMem.
+		hugeArr := radixTopKItem{
+			orderKeys: []Value{makeArrKey("a", 32<<10)},
+			row:       []Value{StringValue("huge_arr")},
+			partSeq:   1,
+			entryIdx:  0,
+		}
+		hugeArr.memBytes = tupleOwnedBytes(hugeArr.orderKeys) + tupleOwnedBytes(hugeArr.row)
+		spillArrP2 := filepath.Join(t.TempDir(), "arr_oversize.spill")
+		fa2, err := os.Create(spillArrP2)
+		if err != nil {
+			t.Fatalf("create arr_oversize.spill: %v", err)
+		}
+		if err := encodeRadixTopKItem(fa2, hugeArr); err != nil {
+			_ = fa2.Close()
+			t.Fatalf("encode hugeArr: %v", err)
+		}
+		if err := fa2.Close(); err != nil {
+			t.Fatalf("close arr_oversize.spill: %v", err)
+		}
+		cArrP2 := &radixPhase2Collector{
+			cp:       arrCP,
+			mode:     radixOutTopK,
+			keep:     1,
+			topKHeap: []radixTopKItem{seedArr0},
+			topKMem:  seedArr0.memBytes,
+			maxMem:   seedArr0.memBytes + 4096, // well below 32 KiB hugeArr key
+		}
+		cArrP2.topKMemAtomic.Store(seedArr0.memBytes)
+		if err := cArrP2.replaySpilledTopKWinners(context.Background(), spillArrP2, 0, 0); !errors.Is(err, ErrMemoryLimitExceeded) {
+			t.Fatalf("oversized array on-disk compare err=%v, want ErrMemoryLimitExceeded", err)
+		}
+		if peak := cArrP2.peakMem.Load(); peak > cArrP2.maxMem {
+			t.Fatalf("oversized array on-disk compare peakMem=%d exceeded maxMem=%d", peak, cArrP2.maxMem)
+		}
+		if leaked := cArrP2.activeHTMem.Load(); leaked != 0 {
+			t.Fatalf("oversized array on-disk compare leaked activeHTMem=%d", leaked)
 		}
 	})
 }

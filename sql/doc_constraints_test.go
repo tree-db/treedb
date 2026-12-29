@@ -2441,6 +2441,50 @@ func TestDocConstraintsReviewRound2(t *testing.T) {
 			if got, ok := readDstPayload(50); !ok || got != `"123"` {
 				t.Fatalf("json_sel_dst(50).payload after UPDATE FROM ->'x' = (%q, ok=%v), want \"123\"", got, ok)
 			}
+
+			// #47 (Codex P2 PRRT_kwDOWSOVKs7J2kY9 + PRRT_kwDOWSOVKs7J2kZF):
+			// (a) Non-text extraction from CAST(... AS JSONB)->'x' still returns decoded JSON strings ("123", "hello").
+			if _, err := db.ExecContext(ctx, `INSERT INTO json_sel_dst (id, payload) SELECT 70, CAST('{"x":"123"}' AS JSONB)->'x'`); err != nil {
+				t.Fatalf("INSERT ... SELECT CAST JSONB ->'x' 123: %v", err)
+			}
+			if _, err := db.ExecContext(ctx, `INSERT INTO json_sel_dst (id, payload) SELECT 71, CAST('{"x":"hello"}' AS JSONB)->'x'`); err != nil {
+				t.Fatalf("INSERT ... SELECT CAST JSONB ->'x' hello: %v", err)
+			}
+			if _, err := db.ExecContext(ctx, `INSERT INTO json_sel_dst (id, payload) SELECT 72, CAST('{"x":"hello"}' AS JSONB)->>'x'`); err == nil {
+				t.Fatalf("expected CAST JSONB ->>'x' of \"hello\" to fail raw JSON validation")
+			}
+			for _, check := range []struct {
+				id   int64
+				want string
+			}{
+				{70, `"123"`},
+				{71, `"hello"`},
+			} {
+				if got, ok := readDstPayload(check.id); !ok || got != check.want {
+					t.Fatalf("json_sel_dst(%d).payload from CAST->'x' = (%q, ok=%v), want %s", check.id, got, ok, check.want)
+				}
+			}
+			// (b) Multi-row template-v1 update with domain inc + volatile DEFAULT + RETURNING executes cleanly with deduplicated domChecks.
+			if _, err := db.ExecContext(ctx, `INSERT INTO dom_vol_conc (id, v) VALUES (10, 5), (11, 6), (12, 7)`); err != nil {
+				t.Fatalf("seed dom_vol_conc multi-row: %v", err)
+			}
+			rows, err := db.QueryContext(ctx, `UPDATE dom_vol_conc SET v = v - 1, s = DEFAULT WHERE id IN (10, 11, 12) RETURNING id, v`)
+			if err != nil {
+				t.Fatalf("multi-row UPDATE domain inc + volatile DEFAULT RETURNING: %v", err)
+			}
+			gotMulti := map[int64]int64{}
+			for rows.Next() {
+				var rid, rv int64
+				if err := rows.Scan(&rid, &rv); err != nil {
+					_ = rows.Close()
+					t.Fatalf("scan multi-row RETURNING: %v", err)
+				}
+				gotMulti[rid] = rv
+			}
+			_ = rows.Close()
+			if len(gotMulti) != 3 || gotMulti[10] != 4 || gotMulti[11] != 5 || gotMulti[12] != 6 {
+				t.Fatalf("multi-row UPDATE RETURNING got %v, want {10:4, 11:5, 12:6}", gotMulti)
+			}
 		})
 	}
 }

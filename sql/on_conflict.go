@@ -2330,7 +2330,7 @@ func exprIsJSON(expr Expr, identIsJSON func(*IdentExpr) bool) bool {
 	case *IdentExpr:
 		return identIsJSON != nil && identIsJSON(e)
 	case *JSONPathExpr:
-		return !e.AsText && exprIsJSON(e.Target, identIsJSON)
+		return !e.AsText
 	case *LiteralExpr:
 		return e.Val.Kind == query.KindNull
 	case *FuncExpr:

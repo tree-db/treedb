@@ -1344,6 +1344,27 @@ func buildTemplateV1UpdateItems(
 	return items, noopMatched, nil
 }
 
+type docDomainCheckKey struct {
+	path   string
+	utName string
+}
+
+func appendUniqueDocDomainIncChecks(dst []docDomainIncCheck, seen map[docDomainCheckKey]struct{}, src []docDomainIncCheck) []docDomainIncCheck {
+	for _, ck := range src {
+		var utName string
+		if ck.ut != nil {
+			utName = ck.ut.Name
+		}
+		key := docDomainCheckKey{path: ck.op.Path, utName: utName}
+		if _, dup := seen[key]; dup {
+			continue
+		}
+		seen[key] = struct{}{}
+		dst = append(dst, ck)
+	}
+	return dst
+}
+
 func applyUpdateMultiRowAtomic(
 	ctx context.Context,
 	mgr *collections.CollectionManager,
@@ -1356,8 +1377,11 @@ func applyUpdateMultiRowAtomic(
 		if col != nil && rowSchemaHasGeneratedCols(col.Meta().Options.RowSchema) {
 			return applyUpdateMultiRowWithGeneratedCols(ctx, mgr, col, format, ids, allOps)
 		}
-		var stats UpdateStats
-		var domChecks []docDomainIncCheck
+		var (
+			stats     UpdateStats
+			domChecks []docDomainIncCheck
+			seenDom   map[docDomainCheckKey]struct{}
+		)
 		needLockedJSON := false
 		for _, rowOps := range allOps {
 			if hasUint64DocIncOp(rowOps) {
@@ -1369,7 +1393,10 @@ func applyUpdateMultiRowAtomic(
 			}
 			if len(rowDC) > 0 {
 				needLockedJSON = true
-				domChecks = append(domChecks, rowDC...)
+				if seenDom == nil {
+					seenDom = make(map[docDomainCheckKey]struct{}, len(rowDC))
+				}
+				domChecks = appendUniqueDocDomainIncChecks(domChecks, seenDom, rowDC)
 			}
 		}
 		if needLockedJSON {

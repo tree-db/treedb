@@ -2084,7 +2084,17 @@ func (ec *extendedExecCtx) evalSelectWithMode(stmt *SelectStmt, outer *outerScop
 		} else if (ce.slotOnly && src.isJSONB(ce.slotIdx)) || classifySQLJSONBExpr(item.Expr, src.lookupColumnType) == sqlJSONBYes {
 			markAsPGArrayCol(&outAsJSONBCols, outIdx)
 		}
-		if (ce.slotOnly && src.isDecodedJSON(ce.slotIdx)) || exprIsJSON(item.Expr, src.isDecodedJSONIdent) {
+		isDecJSON := (ce.slotOnly && src.isDecodedJSON(ce.slotIdx)) || exprIsJSON(item.Expr, src.isDecodedJSONIdent)
+		if isDecJSON {
+			if jp, ok := item.Expr.(*JSONPathExpr); ok && !jp.AsText && len(jp.Path) == 1 {
+				if id, ok := jp.Target.(*IdentExpr); ok && len(id.Parts) == 1 && src.rootAliases[id.Parts[0]] {
+					if slot, exists := src.colIndex[id.Parts[0]+"."+jp.Path[0]]; exists && !src.isDecodedJSON(slot) {
+						isDecJSON = false
+					}
+				}
+			}
+		}
+		if isDecJSON {
 			markAsPGArrayCol(&outDecodedJSONCols, outIdx)
 		}
 		if item.Alias != "" {

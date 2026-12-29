@@ -7472,22 +7472,7 @@ func (cp *CompiledPlan) tryExecColumnarGlobalStringCountDistinct(
 									}
 								}
 								b := dictArena[dictOffsets[ci]:dictOffsets[ci+1]]
-								if len(b) == 0 {
-									hasEmpty.Store(true)
-									continue
-								}
-								if uint64(len(b)) > math.MaxUint32-12 {
-									return ErrMemoryLimitExceeded
-								}
-								h := preHashes[ci]
-								partIdx := int(h >> globalStrDistinctPartShift)
-								pb := &wp.parts[partIdx]
-								recSize := 12 + len(b)
-								if len(pb.buf)+recSize <= cap(pb.buf) {
-									pb.appendInline(h, b, recSize)
-									continue
-								}
-								if err := appendPartitionedSlow(workerID, wp, partIdx, h, b, recSize); err != nil {
+								if err := appendPartitionedWithHash(workerID, wp, preHashes[ci], b); err != nil {
 									return err
 								}
 							}
@@ -7500,22 +7485,7 @@ func (cp *CompiledPlan) tryExecColumnarGlobalStringCountDistinct(
 								}
 							}
 							b := dictArena[dictOffsets[ci]:dictOffsets[ci+1]]
-							if len(b) == 0 {
-								hasEmpty.Store(true)
-								continue
-							}
-							if uint64(len(b)) > math.MaxUint32-12 {
-								return ErrMemoryLimitExceeded
-							}
-							h := xxh3.Hash(b)
-							partIdx := int(h >> globalStrDistinctPartShift)
-							pb := &wp.parts[partIdx]
-							recSize := 12 + len(b)
-							if len(pb.buf)+recSize <= cap(pb.buf) {
-								pb.appendInline(h, b, recSize)
-								continue
-							}
-							if err := appendPartitionedSlow(workerID, wp, partIdx, h, b, recSize); err != nil {
+							if err := appendPartitioned(workerID, wp, b); err != nil {
 								return err
 							}
 						}

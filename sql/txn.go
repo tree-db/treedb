@@ -8969,7 +8969,7 @@ func tryExecuteDirectPKPointSelectInTx(
 		}
 	}
 	if shape != nil && shape.eligible && !shapeHasQualifiedUnaliased && len(shape.preds) == 1 && shape.preds[0].op == query.OpEq {
-		fp, pkCol, ok := col.BuildRowSchemaFastProjectionWithPK(shape.colNames, slotStack[:0])
+		fp, pkCol, ok := col.BuildDirectPKFastProjectionWithPK(shape.colNames, slotStack[:0])
 		if ok && fp.MatchesSchema(schema) && shape.whereColName == pkCol.Name && pkCol.Type != collections.RowColFloat64 {
 			hasFastProj = true
 			fastProj = fp
@@ -9144,7 +9144,7 @@ func tryExecuteDirectPKPointSelectInTx(
 			}
 		}
 		if len(nonIDCols) > 0 {
-			fp, ok := col.BuildRowSchemaFastProjection(nonIDCols, slotStack[:0])
+			fp, ok := col.BuildDirectPKFastProjection(nonIDCols, slotStack[:0])
 			if ok {
 				if !fp.MatchesSchema(schema) {
 					return nil, nil, nil, false, nil

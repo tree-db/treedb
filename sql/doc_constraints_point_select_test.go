@@ -64,17 +64,25 @@ func TestDocConstraintsPointSelect_FastProjectionAndLiteralBackslash(t *testing.
 		t.Fatalf("txDirectPKPointFastPathHits delta (first) = %d, want 1", got)
 	}
 
-	// After warming, BuildRowSchemaFastProjectionWithPK and BuildRowSchemaFastProjection return true.
+	// After warming, BuildRowSchemaFastProjection* must stay false for DocumentConstraints
+	// (keeping non-tx sql/pk_fastpath.go strictly RowSchema-only), while
+	// BuildDirectPKFastProjection* return true for plain DocumentConstraints template-v1 tables.
 	var slotBuf [8]int
-	fp, pkCol, ok := col.BuildRowSchemaFastProjectionWithPK([]string{"balance", "name", "active"}, slotBuf[:0])
+	if _, ok := col.BuildRowSchemaFastProjection([]string{"name"}, slotBuf[:0]); ok {
+		t.Fatal("expected BuildRowSchemaFastProjection=false for DocumentConstraints (non-tx pk_fastpath boundary)")
+	}
+	if _, _, ok := col.BuildRowSchemaFastProjectionWithPK([]string{"balance", "name", "active"}, slotBuf[:0]); ok {
+		t.Fatal("expected BuildRowSchemaFastProjectionWithPK=false for DocumentConstraints (non-tx pk_fastpath boundary)")
+	}
+	fp, pkCol, ok := col.BuildDirectPKFastProjectionWithPK([]string{"balance", "name", "active"}, slotBuf[:0])
 	if !ok {
-		t.Fatal("BuildRowSchemaFastProjectionWithPK returned false for plain DocumentConstraints template-v1 table")
+		t.Fatal("BuildDirectPKFastProjectionWithPK returned false for plain DocumentConstraints template-v1 table")
 	}
 	if pkCol.Name != "id" || pkCol.Type != collections.RowColInt64 {
 		t.Fatalf("unexpected pkCol: %+v", pkCol)
 	}
-	if fp2, ok2 := col.BuildRowSchemaFastProjection([]string{"name"}, slotBuf[:0]); !ok2 || fp2.RowTemplateID != fp.RowTemplateID {
-		t.Fatalf("BuildRowSchemaFastProjection returned (%+v, %v), want ok=true tid=%d", fp2, ok2, fp.RowTemplateID)
+	if fp2, ok2 := col.BuildDirectPKFastProjection([]string{"name"}, slotBuf[:0]); !ok2 || fp2.RowTemplateID != fp.RowTemplateID {
+		t.Fatalf("BuildDirectPKFastProjection returned (%+v, %v), want ok=true tid=%d", fp2, ok2, fp.RowTemplateID)
 	}
 	tempMeta := col.Meta()
 	tempSchema := docConstraintsTempRowSchemaCached(tempMeta.Options.DocumentConstraints)
@@ -177,13 +185,13 @@ func TestDocConstraintsPointSelect_FastProjectionAndLiteralBackslash(t *testing.
 		_ = txEsc.Rollback()
 		t.Fatalf("tx SELECT plain: got %q err=%v, want ok", plainVal, err)
 	}
-	if _, ok := colEsc.BuildRowSchemaFastProjection([]string{`a\b`}, slotBuf[:0]); ok {
+	if _, ok := colEsc.BuildDirectPKFastProjection([]string{`a\b`}, slotBuf[:0]); ok {
 		_ = txEsc.Rollback()
-		t.Fatal("expected BuildRowSchemaFastProjection=false for column containing backslash")
+		t.Fatal("expected BuildDirectPKFastProjection=false for column containing backslash")
 	}
-	if _, _, ok := colEsc.BuildRowSchemaFastProjectionWithPK([]string{`a\b`}, slotBuf[:0]); ok {
+	if _, _, ok := colEsc.BuildDirectPKFastProjectionWithPK([]string{`a\b`}, slotBuf[:0]); ok {
 		_ = txEsc.Rollback()
-		t.Fatal("expected BuildRowSchemaFastProjectionWithPK=false for column containing backslash")
+		t.Fatal("expected BuildDirectPKFastProjectionWithPK=false for column containing backslash")
 	}
 	beforeDirect = txDirectPKPointFastPathHits.Load()
 	var escVal string
@@ -217,8 +225,8 @@ func TestDocConstraintsPointSelect_FastProjectionAndLiteralBackslash(t *testing.
 		if err != nil {
 			t.Fatalf("OpenCollection %s: %v", tbl, err)
 		}
-		if _, _, ok := cFmt.BuildRowSchemaFastProjectionWithPK([]string{"v"}, slotBuf[:0]); ok {
-			t.Fatalf("expected BuildRowSchemaFastProjectionWithPK=false for document_format=%s", fm.name)
+		if _, _, ok := cFmt.BuildDirectPKFastProjectionWithPK([]string{"v"}, slotBuf[:0]); ok {
+			t.Fatalf("expected BuildDirectPKFastProjectionWithPK=false for document_format=%s", fm.name)
 		}
 	}
 
@@ -257,11 +265,11 @@ func TestDocConstraintsPointSelect_FastProjectionAndLiteralBackslash(t *testing.
 	var sc [1]collections.ProjectedScalar
 	_, _ = pUnord.Extract(uDoc, sc[:])
 	_ = pUnord.Close()
-	if _, ok := cUnord.BuildRowSchemaFastProjection([]string{"v"}, slotBuf[:0]); ok {
-		t.Fatal("expected BuildRowSchemaFastProjection=false when OrderedPrimaryKeyIDs=false")
+	if _, ok := cUnord.BuildDirectPKFastProjection([]string{"v"}, slotBuf[:0]); ok {
+		t.Fatal("expected BuildDirectPKFastProjection=false when OrderedPrimaryKeyIDs=false")
 	}
-	if _, _, ok := cUnord.BuildRowSchemaFastProjectionWithPK([]string{"v"}, slotBuf[:0]); ok {
-		t.Fatal("expected BuildRowSchemaFastProjectionWithPK=false when OrderedPrimaryKeyIDs=false")
+	if _, _, ok := cUnord.BuildDirectPKFastProjectionWithPK([]string{"v"}, slotBuf[:0]); ok {
+		t.Fatal("expected BuildDirectPKFastProjectionWithPK=false when OrderedPrimaryKeyIDs=false")
 	}
 }
 
@@ -302,11 +310,11 @@ func TestDocConstraintsPointSelect_CoercionAndUUIDPK(t *testing.T) {
 	}
 	_ = txWarm.Rollback()
 
-	// Unsafe coercion-requiring types must fail closed in BuildRowSchemaFastProjectionWithPK.
+	// Unsafe coercion-requiring types must fail closed in BuildDirectPKFastProjectionWithPK.
 	var slotBuf [8]int
 	for _, colName := range []string{"raw", "u", "f"} {
-		if _, _, ok := col.BuildRowSchemaFastProjectionWithPK([]string{colName}, slotBuf[:0]); ok {
-			t.Fatalf("expected BuildRowSchemaFastProjectionWithPK=false for coercion-requiring column %q", colName)
+		if _, _, ok := col.BuildDirectPKFastProjectionWithPK([]string{colName}, slotBuf[:0]); ok {
+			t.Fatalf("expected BuildDirectPKFastProjectionWithPK=false for coercion-requiring column %q", colName)
 		}
 	}
 

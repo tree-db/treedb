@@ -2585,11 +2585,68 @@ func (c *Collection) loadRowTemplateID() uint64 {
 }
 
 // BuildRowSchemaFastProjection compiles a zero-allocation stateless fast
-// projection for top-level non-JSON RowSchema columns (or lossless
-// DocumentConstraints{OrderedPrimaryKeyIDs: true} columns with plain names)
-// when the collection's canonical rowTemplateID is warm.
+// projection for top-level non-JSON RowSchema columns when the collection's
+// canonical rowTemplateID is warm (without requiring OrderedPrimaryKeyIDs).
 // slotBuf is used as backing storage for SlotIndices when cap(slotBuf) >= len(colNames).
 func (c *Collection) BuildRowSchemaFastProjection(colNames []string, slotBuf []int) (RowSchemaFastProjection, bool) {
+	if c == nil || len(colNames) == 0 {
+		return RowSchemaFastProjection{}, false
+	}
+	rowTplID := c.rowTemplateID.Load()
+	if rowTplID == 0 {
+		return RowSchemaFastProjection{}, false
+	}
+	meta := c.currentMeta()
+	schema := meta.Options.RowSchema
+	if schema == nil || normalizedDocumentFormat(meta.Options.DocumentFormat) != DocumentFormatTemplateV1 {
+		return RowSchemaFastProjection{}, false
+	}
+	return c.buildRowSchemaFastProjectionWithSchema(rowTplID, schema, colNames, slotBuf)
+}
+
+// BuildRowSchemaFastProjectionWithPK compiles a zero-allocation stateless fast
+// projection for top-level non-JSON RowSchema columns when the collection's
+// canonical rowTemplateID is warm and OrderedPrimaryKeyIDs is enabled.
+// slotBuf is used as backing storage for SlotIndices when cap(slotBuf) >= len(colNames).
+func (c *Collection) BuildRowSchemaFastProjectionWithPK(colNames []string, slotBuf []int) (RowSchemaFastProjection, RowColumnDef, bool) {
+	if c == nil || len(colNames) == 0 {
+		return RowSchemaFastProjection{}, RowColumnDef{}, false
+	}
+	rowTplID := c.rowTemplateID.Load()
+	if rowTplID == 0 {
+		return RowSchemaFastProjection{}, RowColumnDef{}, false
+	}
+	meta := c.currentMeta()
+	schema := meta.Options.RowSchema
+	if schema == nil || !schema.OrderedPrimaryKeyIDs || normalizedDocumentFormat(meta.Options.DocumentFormat) != DocumentFormatTemplateV1 {
+		return RowSchemaFastProjection{}, RowColumnDef{}, false
+	}
+	var pkCol RowColumnDef
+	hasPK := false
+	for i := range schema.Columns {
+		col := schema.Columns[i]
+		if col.PrimaryKey && col.Name != "" && col.Name != "_id" {
+			pkCol = col
+			hasPK = true
+			break
+		}
+	}
+	if !hasPK {
+		return RowSchemaFastProjection{}, RowColumnDef{}, false
+	}
+	fp, ok := c.buildRowSchemaFastProjectionWithSchema(rowTplID, schema, colNames, slotBuf)
+	if !ok {
+		return RowSchemaFastProjection{}, RowColumnDef{}, false
+	}
+	return fp, pkCol, true
+}
+
+// BuildDirectPKFastProjection compiles a zero-allocation stateless fast
+// projection for single-row direct PK point lookups on template-v1 collections
+// declaring either RowSchema or DocumentConstraints{OrderedPrimaryKeyIDs: true}.
+// Kept separate from BuildRowSchemaFastProjection so non-transactional range
+// scan callers (e.g., sql/pk_fastpath.go) stay strictly RowSchema-only.
+func (c *Collection) BuildDirectPKFastProjection(colNames []string, slotBuf []int) (RowSchemaFastProjection, bool) {
 	if c == nil || len(colNames) == 0 {
 		return RowSchemaFastProjection{}, false
 	}
@@ -2614,13 +2671,11 @@ func (c *Collection) BuildRowSchemaFastProjection(colNames []string, slotBuf []i
 	return RowSchemaFastProjection{}, false
 }
 
-// BuildRowSchemaFastProjectionWithPK compiles a zero-allocation stateless fast
-// projection for top-level non-JSON RowSchema columns (or lossless
-// DocumentConstraints{OrderedPrimaryKeyIDs: true} columns with plain names)
-// when the collection's canonical rowTemplateID is warm and OrderedPrimaryKeyIDs
-// is enabled.
-// slotBuf is used as backing storage for SlotIndices when cap(slotBuf) >= len(colNames).
-func (c *Collection) BuildRowSchemaFastProjectionWithPK(colNames []string, slotBuf []int) (RowSchemaFastProjection, RowColumnDef, bool) {
+// BuildDirectPKFastProjectionWithPK is the OrderedPrimaryKeyIDs variant of
+// BuildDirectPKFastProjection for single-row direct PK point lookups.
+// Kept separate from BuildRowSchemaFastProjectionWithPK so non-transactional
+// range scan callers (e.g., sql/pk_fastpath.go) stay strictly RowSchema-only.
+func (c *Collection) BuildDirectPKFastProjectionWithPK(colNames []string, slotBuf []int) (RowSchemaFastProjection, RowColumnDef, bool) {
 	if c == nil || len(colNames) == 0 {
 		return RowSchemaFastProjection{}, RowColumnDef{}, false
 	}

@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"math/rand"
 	"slices"
 	"strings"
@@ -512,5 +513,33 @@ func TestTextV2FlatNormBlockPromoteLen32PreservesCurrentEntry(t *testing.T) {
 	})
 	if _, err := decodeTextV2SearchNormBlockFlatInto(textV2SearchNormBlock{}, hdrBadSize, 2, nil); err == nil {
 		t.Fatal("expected non-128 block size header to fail closed")
+	}
+}
+
+func TestTextV2BM25FSaturateOverflowAndNaNPruningGuard(t *testing.T) {
+	const idf = 1.5
+	wantMax := idf * (textSearchBM25K1 + 1)
+	if got := textV2BM25FSaturate(idf, math.MaxFloat64); got != wantMax || math.IsNaN(got) || math.IsInf(got, 0) {
+		t.Fatalf("saturate(MaxFloat64) = %v, want %v", got, wantMax)
+	}
+	if got := textV2BM25FSaturate(idf, math.Inf(1)); got != wantMax || math.IsNaN(got) {
+		t.Fatalf("saturate(+Inf) = %v, want %v", got, wantMax)
+	}
+	if got := textV2BM25FSaturate(idf, math.NaN()); got != 0 {
+		t.Fatalf("saturate(NaN) = %v, want 0", got)
+	}
+
+	top := textV2SearchTopK{limit: 1, useHeap: true}
+	if _, admitted, _, err := top.addCandidateHeap(textV2SearchTopCandidate{ordinal: 1, score: math.NaN()}, textV2SearchIdentity{}, false, nil); err != nil || admitted {
+		t.Fatalf("expected NaN candidate rejected, admitted=%v err=%v", admitted, err)
+	}
+	if _, admitted, _, err := top.addCandidateHeap(textV2SearchTopCandidate{ordinal: 2, score: 2.0, documentID: []byte("doc-2"), docIDResolved: true}, textV2SearchIdentity{}, false, nil); err != nil || !admitted {
+		t.Fatalf("expected finite candidate admitted, admitted=%v err=%v", admitted, err)
+	}
+	if _, admitted, _, err := top.addCandidateHeap(textV2SearchTopCandidate{ordinal: 3, score: math.Inf(1)}, textV2SearchIdentity{}, false, nil); err != nil || admitted {
+		t.Fatalf("expected +Inf candidate rejected, admitted=%v err=%v", admitted, err)
+	}
+	if skip, err := textV2SearchTightUpperBoundSkipsRangeWithMinDocID(nil, nil, nil, nil, nil, math.NaN(), 1, 10, []byte("zzz"), &top); err != nil || skip {
+		t.Fatalf("expected NaN upper bound never to skip range via tiebreak, skip=%v err=%v", skip, err)
 	}
 }

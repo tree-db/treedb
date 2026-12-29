@@ -615,7 +615,7 @@ func (t *textV2SearchTopK) addCandidateHeap(
 	hasIncomingDocMap bool,
 	r *textV2TopCandidateResolver,
 ) (int, bool, bool, error) {
-	if t == nil || t.limit <= 0 {
+	if t == nil || t.limit <= 0 || math.IsNaN(candidate.score) || math.IsInf(candidate.score, 0) {
 		return -1, false, false, nil
 	}
 	beforeThreshold, beforeReady := t.threshold()
@@ -3040,7 +3040,7 @@ func scoreTextV2ANDBlockMaxCandidate(states []*textV2ANDBlockMaxTermState, ctx *
 			combinedTF += ctx.fieldWeights[fieldIdx] * normalizedTF
 		}
 		if combinedTF > 0 {
-			score += idf * ((combinedTF * (textSearchBM25K1 + 1)) / (combinedTF + textSearchBM25K1))
+			score += textV2BM25FSaturate(idf, combinedTF)
 		}
 	}
 	return score, nil
@@ -3460,7 +3460,19 @@ func textV2SearchBlockUpperBoundWithIDFAndFieldLengthMinimums(idf float64, summa
 	if combinedTFUpper <= 0 {
 		return 0, nil
 	}
-	return idf * ((combinedTFUpper * (textSearchBM25K1 + 1)) / (combinedTFUpper + textSearchBM25K1)), nil
+	return textV2BM25FSaturate(idf, combinedTFUpper), nil
+}
+
+func textV2BM25FSaturate(idf, combinedTF float64) float64 {
+	if combinedTF <= 0 || idf == 0 || math.IsNaN(combinedTF) || math.IsNaN(idf) {
+		return 0
+	}
+	num := combinedTF * (textSearchBM25K1 + 1)
+	den := combinedTF + textSearchBM25K1
+	if math.IsInf(num, 1) || math.IsInf(den, 1) {
+		return idf * (textSearchBM25K1 + 1)
+	}
+	return idf * (num / den)
 }
 
 func textV2SearchTightUpperBoundSkipsRange(snap *backenddb.Snapshot, catalog *collectionCatalog, ctx *textV2SearchContext, cache *textV2SearchBlockCache, allowSet *textV2SearchOrdinalAllowSet, upperBound float64, first, last uint64, top *textV2SearchTopK) (bool, error) {
@@ -3470,6 +3482,9 @@ func textV2SearchTightUpperBoundSkipsRange(snap *backenddb.Snapshot, catalog *co
 func textV2SearchTightUpperBoundSkipsRangeWithMinDocID(snap *backenddb.Snapshot, catalog *collectionCatalog, ctx *textV2SearchContext, cache *textV2SearchBlockCache, allowSet *textV2SearchOrdinalAllowSet, upperBound float64, first, last uint64, supersetMinDocID []byte, top *textV2SearchTopK) (bool, error) {
 	worst, ok := top.worst()
 	if !ok {
+		return false, nil
+	}
+	if math.IsNaN(upperBound) || math.IsNaN(worst.score) {
 		return false, nil
 	}
 	if upperBound < worst.score {
@@ -3539,7 +3554,7 @@ func scoreTextV2SearchPostingValue(term string, posting textV2SearchPostingValue
 	if combinedTF <= 0 {
 		return 0, nil
 	}
-	return idf * ((combinedTF * (textSearchBM25K1 + 1)) / (combinedTF + textSearchBM25K1)), nil
+	return textV2BM25FSaturate(idf, combinedTF), nil
 }
 
 func scoreTextV2SearchCandidate(candidate *textV2SearchCandidate, terms []string, ctx *textV2SearchContext, norm textV2SearchNormEntry) (float64, error) {
@@ -3580,7 +3595,7 @@ func scoreTextV2SearchCandidate(candidate *textV2SearchCandidate, terms []string
 			combinedTF += ctx.fieldWeights[fieldIdx] * normalizedTF
 		}
 		if combinedTF > 0 {
-			score += idf * ((combinedTF * (textSearchBM25K1 + 1)) / (combinedTF + textSearchBM25K1))
+			score += textV2BM25FSaturate(idf, combinedTF)
 		}
 	}
 	return score, nil

@@ -3490,88 +3490,118 @@ func scanJSONStringEnd(b []byte, start int) (int, error) {
 	return 0, fmt.Errorf("treedb/sql: unterminated JSON string")
 }
 
-func scanJSONValueEnd(b []byte, start int, depth int) (int, error) {
-	if depth > maxJSONPatchDepth {
-		return 0, fmt.Errorf("treedb/sql: JSON nesting depth exceeded")
-	}
-	if start >= len(b) {
-		return 0, fmt.Errorf("treedb/sql: unexpected end of JSON value")
-	}
-	switch b[start] {
-	case '"':
-		return scanJSONStringEnd(b, start)
-	case '{':
-		pos := skipJSONWhitespace(b, start+1)
-		if pos < len(b) && b[pos] == '}' {
-			return pos + 1, nil
+func scanJSONValueEnd(b []byte, start int, _ int) (int, error) {
+	const (
+		jsonContainerObj byte = '{'
+		jsonContainerArr byte = '['
+	)
+	var stack []byte
+	pos := start
+	for {
+		if pos >= len(b) {
+			return 0, fmt.Errorf("treedb/sql: unexpected end of JSON value")
 		}
-		for {
-			kEnd, err := scanJSONStringEnd(b, pos)
+		var err error
+		switch b[pos] {
+		case '"':
+			pos, err = scanJSONStringEnd(b, pos)
 			if err != nil {
 				return 0, err
+			}
+		case '{':
+			pos = skipJSONWhitespace(b, pos+1)
+			if pos < len(b) && b[pos] == '}' {
+				pos++
+				break
+			}
+			stack = append(stack, jsonContainerObj)
+			kEnd, kErr := scanJSONStringEnd(b, pos)
+			if kErr != nil {
+				return 0, kErr
 			}
 			pos = skipJSONWhitespace(b, kEnd)
 			if pos >= len(b) || b[pos] != ':' {
 				return 0, fmt.Errorf("treedb/sql: expected ':' in JSON object")
 			}
 			pos = skipJSONWhitespace(b, pos+1)
-			vEnd, err := scanJSONValueEnd(b, pos, depth+1)
+			continue
+		case '[':
+			pos = skipJSONWhitespace(b, pos+1)
+			if pos < len(b) && b[pos] == ']' {
+				pos++
+				break
+			}
+			stack = append(stack, jsonContainerArr)
+			continue
+		case 't':
+			if pos+4 <= len(b) && bytes.Equal(b[pos:pos+4], []byte("true")) {
+				pos += 4
+			} else {
+				return 0, fmt.Errorf("treedb/sql: invalid JSON literal")
+			}
+		case 'f':
+			if pos+5 <= len(b) && bytes.Equal(b[pos:pos+5], []byte("false")) {
+				pos += 5
+			} else {
+				return 0, fmt.Errorf("treedb/sql: invalid JSON literal")
+			}
+		case 'n':
+			if pos+4 <= len(b) && bytes.Equal(b[pos:pos+4], []byte("null")) {
+				pos += 4
+			} else {
+				return 0, fmt.Errorf("treedb/sql: invalid JSON literal")
+			}
+		default:
+			pos, err = scanJSONNumberEnd(b, pos)
 			if err != nil {
 				return 0, err
 			}
-			pos = skipJSONWhitespace(b, vEnd)
-			if pos >= len(b) {
-				return 0, fmt.Errorf("treedb/sql: unterminated JSON object")
-			}
-			if b[pos] == ',' {
-				pos = skipJSONWhitespace(b, pos+1)
-				continue
-			}
-			if b[pos] == '}' {
-				return pos + 1, nil
-			}
-			return 0, fmt.Errorf("treedb/sql: invalid token in JSON object")
 		}
-	case '[':
-		pos := skipJSONWhitespace(b, start+1)
-		if pos < len(b) && b[pos] == ']' {
-			return pos + 1, nil
-		}
-		for {
-			vEnd, err := scanJSONValueEnd(b, pos, depth+1)
-			if err != nil {
-				return 0, err
+
+		for len(stack) > 0 {
+			pos = skipJSONWhitespace(b, pos)
+			top := stack[len(stack)-1]
+			if top == jsonContainerObj {
+				if pos >= len(b) {
+					return 0, fmt.Errorf("treedb/sql: unterminated JSON object")
+				}
+				if b[pos] == '}' {
+					pos++
+					stack = stack[:len(stack)-1]
+					continue
+				}
+				if b[pos] == ',' {
+					pos = skipJSONWhitespace(b, pos+1)
+					kEnd, kErr := scanJSONStringEnd(b, pos)
+					if kErr != nil {
+						return 0, kErr
+					}
+					pos = skipJSONWhitespace(b, kEnd)
+					if pos >= len(b) || b[pos] != ':' {
+						return 0, fmt.Errorf("treedb/sql: expected ':' in JSON object")
+					}
+					pos = skipJSONWhitespace(b, pos+1)
+					break
+				}
+				return 0, fmt.Errorf("treedb/sql: invalid token in JSON object")
 			}
-			pos = skipJSONWhitespace(b, vEnd)
 			if pos >= len(b) {
 				return 0, fmt.Errorf("treedb/sql: unterminated JSON array")
 			}
-			if b[pos] == ',' {
-				pos = skipJSONWhitespace(b, pos+1)
+			if b[pos] == ']' {
+				pos++
+				stack = stack[:len(stack)-1]
 				continue
 			}
-			if b[pos] == ']' {
-				return pos + 1, nil
+			if b[pos] == ',' {
+				pos = skipJSONWhitespace(b, pos+1)
+				break
 			}
 			return 0, fmt.Errorf("treedb/sql: invalid token in JSON array")
 		}
-	case 't':
-		if start+4 <= len(b) && bytes.Equal(b[start:start+4], []byte("true")) {
-			return start + 4, nil
+		if len(stack) == 0 {
+			return pos, nil
 		}
-		return 0, fmt.Errorf("treedb/sql: invalid JSON literal")
-	case 'f':
-		if start+5 <= len(b) && bytes.Equal(b[start:start+5], []byte("false")) {
-			return start + 5, nil
-		}
-		return 0, fmt.Errorf("treedb/sql: invalid JSON literal")
-	case 'n':
-		if start+4 <= len(b) && bytes.Equal(b[start:start+4], []byte("null")) {
-			return start + 4, nil
-		}
-		return 0, fmt.Errorf("treedb/sql: invalid JSON literal")
-	default:
-		return scanJSONNumberEnd(b, start)
 	}
 }
 

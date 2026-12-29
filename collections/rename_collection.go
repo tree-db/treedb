@@ -637,6 +637,13 @@ func (m *NativeJSONManager) renameCollectionOnce(from, to string, dropTarget boo
 		if err := expected.checkNativeCollection(existing); err != nil {
 			return false, nil, nil, err
 		}
+		var valReader backenddb.NativePhysicalValueReader
+		if vr, ok := capture.(backenddb.NativePhysicalValueReader); ok {
+			valReader = vr
+		}
+		if retryPointReads, err := expected.checkNativePointReads(existing, capture.Snapshot(), valReader); err != nil {
+			return retryPointReads, nil, nil, err
+		}
 	}
 	if err := validateRenameCollectionMeta(from, *existing.schema.meta); err != nil {
 		return false, nil, nil, err

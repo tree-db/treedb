@@ -5858,13 +5858,18 @@ func (l *PrivateStagingLease) Release() {
 // binding owned by this lease on its originating manager before releasing
 // the lease after confirmed swap publication.
 func (l *PrivateStagingLease) consumeOnSwapPublication() {
-	if l == nil {
+	if l == nil || l.mgr == nil {
 		return
 	}
-	if l.mgr != nil && l.incarnation != 0 {
+	mu, priv, _ := l.mgr.stagingFence()
+	mu.Lock()
+	if cur, ok := (*priv)[l.name]; ok && cur.token == l.token {
+		delete(*priv, l.name)
+	}
+	if l.incarnation != 0 {
 		l.mgr.restoreSwapBackupRLSPolicyByIncarnation(l.name, l.incarnation)
 	}
-	l.Release()
+	mu.Unlock()
 }
 
 func (c *Collection) allowsLegacyPrivateStagingCatalog(snap *backenddb.Snapshot, catalog *collectionCatalog) (bool, error) {
@@ -5885,7 +5890,14 @@ func (c *Collection) allowsLegacyPrivateStagingCatalog(snap *backenddb.Snapshot,
 // the private staging collection so it is restored automatically when the swap
 // consumes this incarnation or Drop() removes it.
 func (l *PrivateStagingLease) BindTemporaryRLSPolicy(policy RLSPolicy) {
-	if l == nil || l.mgr == nil || !l.mgr.ownsPrivateStagingCollection(l.name, l.token, l.incarnation) {
+	if l == nil || l.mgr == nil || l.incarnation == 0 {
+		return
+	}
+	mu, priv, _ := l.mgr.stagingFence()
+	mu.Lock()
+	defer mu.Unlock()
+	cur, ok := (*priv)[l.name]
+	if !ok || cur.token != l.token || cur.incarnation != l.incarnation {
 		return
 	}
 	l.mgr.bindSwapBackupRLSPolicy(l.name, policy, l.incarnation)
@@ -6006,7 +6018,7 @@ func (l *PrivateStagingLease) Drop() (bool, error) {
 	}
 	dropped, err := l.mgr.dropOwnedPrivateStagingIfIncarnation(l.name, l.incarnation)
 	if err == nil || dropped || errors.Is(err, ErrCollectionNotFound) || backenddb.CommitPublicationAccepted(err) {
-		l.Release()
+		l.consumeOnSwapPublication()
 	}
 	return dropped, err
 }

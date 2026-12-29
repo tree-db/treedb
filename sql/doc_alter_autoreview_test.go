@@ -2677,5 +2677,44 @@ func TestDocAlter_AutocommitAndTxDomainDefaultNotNullParity(t *testing.T) {
 		if !bytes.Contains(afterRJ, []byte(`"dup":1,"dup":2,"esc":"\ud800"`)) || !bytes.Contains(afterRJ, []byte(`"st":"ready"`)) {
 			t.Fatalf("autocommit JSON ALTER rewrote untouched fields: got %s", string(afterRJ))
 		}
+
+		// 4. Deeply nested sibling (>1024 nesting depth) survives both autocommit and explicit-tx domain backfill.
+		deepVal := strings.Repeat("[", 1100) + "1" + strings.Repeat("]", 1100)
+		deepDoc := []byte(`{"id":1,"deep":` + deepVal + `}`)
+		if _, err := db2.ExecContext(ctx, `CREATE TABLE doc_dom_deepjson (id INT NOT NULL) ENGINE = document WITH (document_format = 'json')`); err != nil {
+			t.Fatalf("CREATE doc_dom_deepjson: %v", err)
+		}
+		djCol, err := mgr.OpenCollection("doc_dom_deepjson")
+		if err != nil {
+			t.Fatalf("OpenCollection doc_dom_deepjson: %v", err)
+		}
+		if _, err := djCol.Insert([]byte("d1"), deepDoc); err != nil {
+			t.Fatalf("Insert doc_dom_deepjson: %v", err)
+		}
+		if _, err := db2.ExecContext(ctx, `ALTER TABLE doc_dom_deepjson ADD COLUMN st1 st_dom NOT NULL`); err != nil {
+			t.Fatalf("autocommit ALTER with >1024-deep sibling: %v", err)
+		}
+		txDeep, err := db2.BeginTx(ctx, nil)
+		if err != nil {
+			t.Fatalf("BeginTx txDeep: %v", err)
+		}
+		if _, err := txDeep.ExecContext(ctx, `ALTER TABLE doc_dom_deepjson ADD COLUMN st2 st_dom NOT NULL`); err != nil {
+			_ = txDeep.Rollback()
+			t.Fatalf("explicit-tx ALTER with >1024-deep sibling: %v", err)
+		}
+		if err := txDeep.Commit(); err != nil {
+			t.Fatalf("txDeep Commit: %v", err)
+		}
+		reopenDJ, err := mgr.OpenCollection("doc_dom_deepjson")
+		if err != nil {
+			t.Fatalf("reopen doc_dom_deepjson: %v", err)
+		}
+		afterDJ, err := reopenDJ.Get([]byte("d1"))
+		if err != nil {
+			t.Fatalf("Get doc_dom_deepjson: %v", err)
+		}
+		if !bytes.Contains(afterDJ, []byte(deepVal)) || !bytes.Contains(afterDJ, []byte(`"st1":"ready"`)) || !bytes.Contains(afterDJ, []byte(`"st2":"ready"`)) {
+			t.Fatalf("deep JSON sibling or domain defaults missing after backfill: len=%d", len(afterDJ))
+		}
 	})
 }

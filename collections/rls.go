@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
-	"reflect"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -267,12 +266,7 @@ func (s *rlsPolicySlot) load() RLSPolicy {
 type swapBackupRLSBinding struct {
 	token       uint64
 	incarnation uint64
-	installed   RLSPolicy
 	prev        RLSPolicy
-}
-
-func rlsPoliciesEqual(a, b RLSPolicy) bool {
-	return reflect.DeepEqual(normalizeRLSPolicy(a), normalizeRLSPolicy(b))
 }
 
 func (m *CollectionManager) setCollectionRLSPolicyLocked(name string, norm RLSPolicy) {
@@ -302,7 +296,9 @@ func (m *CollectionManager) bindSwapBackupRLSPolicy(name string, policy RLSPolic
 	norm := normalizeRLSPolicy(policy)
 	m.rlsMu.Lock()
 	var prev RLSPolicy
-	if slot, ok := m.rlsPolicies[name]; ok && slot != nil {
+	if existing, ok := m.swapBackupRLS[name]; ok && incarnation != 0 && existing.incarnation == incarnation {
+		prev = existing.prev
+	} else if slot, ok := m.rlsPolicies[name]; ok && slot != nil {
 		prev = slot.load()
 	}
 	m.setCollectionRLSPolicyLocked(name, norm)
@@ -314,7 +310,6 @@ func (m *CollectionManager) bindSwapBackupRLSPolicy(name string, policy RLSPolic
 	m.swapBackupRLS[name] = swapBackupRLSBinding{
 		token:       tok,
 		incarnation: incarnation,
-		installed:   norm,
 		prev:        prev,
 	}
 	m.rlsMu.Unlock()
@@ -332,13 +327,7 @@ func (m *CollectionManager) restoreSwapBackupRLSPolicyByToken(name string, token
 		return
 	}
 	delete(m.swapBackupRLS, name)
-	var cur RLSPolicy
-	if slot, exists := m.rlsPolicies[name]; exists && slot != nil {
-		cur = slot.load()
-	}
-	if rlsPoliciesEqual(cur, b.installed) {
-		m.setCollectionRLSPolicyLocked(name, b.prev)
-	}
+	m.setCollectionRLSPolicyLocked(name, b.prev)
 }
 
 func (m *CollectionManager) restoreSwapBackupRLSPolicyByIncarnation(name string, incarnation uint64) {
@@ -352,13 +341,7 @@ func (m *CollectionManager) restoreSwapBackupRLSPolicyByIncarnation(name string,
 		return
 	}
 	delete(m.swapBackupRLS, name)
-	var cur RLSPolicy
-	if slot, exists := m.rlsPolicies[name]; exists && slot != nil {
-		cur = slot.load()
-	}
-	if rlsPoliciesEqual(cur, b.installed) {
-		m.setCollectionRLSPolicyLocked(name, b.prev)
-	}
+	m.setCollectionRLSPolicyLocked(name, b.prev)
 }
 
 // SetCollectionRLSPolicy sets the RLS policy for a named collection on this

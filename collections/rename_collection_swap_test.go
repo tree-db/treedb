@@ -3931,6 +3931,83 @@ func TestPrivateStaging_Autoreview6551437990(t *testing.T) {
 					t.Fatalf("legacy CollectionIncarnation on persisted PrivateStaging without live fence = %v, want ErrCollectionNotFound", incErr)
 				}
 			}
+
+			// 2f. Callback-bearing temporary RLS policy restore & double BindTemporaryRLSPolicy
+			//     must restore the original pre-lease policy on Drop() / swap consumption,
+			//     and BindTemporaryRLSPolicy after Drop() must be a no-op.
+			_, _, _, cbLease, err := mgr.CreatePrivateStagingCollection(CollectionMeta{
+				Name:    "stage_cb_rls",
+				Options: CollectionOptions{DocumentFormat: DocumentFormatJSON},
+			})
+			if err != nil {
+				t.Fatalf("CreatePrivateStagingCollection stage_cb_rls: %v", err)
+			}
+			cbPolicy1 := RLSPolicy{
+				Enabled:     true,
+				TenantField: "tenant_a",
+				ReadPredicate: func(_ context.Context, _ Principal, _ []byte) (bool, error) {
+					return true, nil
+				},
+			}
+			cbPolicy2 := RLSPolicy{
+				Enabled:     true,
+				TenantField: "tenant_b",
+				ReadPredicate: func(_ context.Context, _ Principal, _ []byte) (bool, error) {
+					return true, nil
+				},
+			}
+			cbLease.BindTemporaryRLSPolicy(cbPolicy1)
+			cbLease.BindTemporaryRLSPolicy(cbPolicy2)
+			if p := mgr.CollectionRLSPolicy("stage_cb_rls"); !p.Enabled || p.TenantField != "tenant_b" {
+				t.Fatalf("expected second temporary RLS policy active, got %+v", p)
+			}
+			if _, err := cbLease.Drop(); err != nil {
+				t.Fatalf("cbLease.Drop: %v", err)
+			}
+			if p := mgr.CollectionRLSPolicy("stage_cb_rls"); p.Enabled {
+				t.Fatalf("callback-bearing double-bound temporary RLS policy was not restored on Drop in %s: %+v", mode, p)
+			}
+			cbLease.BindTemporaryRLSPolicy(cbPolicy1)
+			if p := mgr.CollectionRLSPolicy("stage_cb_rls"); p.Enabled {
+				t.Fatalf("BindTemporaryRLSPolicy after Drop leaked policy in %s: %+v", mode, p)
+			}
+
+			// 2g. Native READ COMMITTED TrackReadSet point-read conflict on RenameCollectionIfTxFresh.
+			if !legacy {
+				if _, err := mgr.CreateCollection(&CollectionMeta{
+					Name:    "rc_rename_src",
+					Options: CollectionOptions{DocumentFormat: DocumentFormatJSON},
+				}); err != nil {
+					t.Fatalf("CreateCollection rc_rename_src: %v", err)
+				}
+				rcCol, err := mgr.OpenCollection("rc_rename_src")
+				if err != nil {
+					t.Fatalf("OpenCollection rc_rename_src: %v", err)
+				}
+				if _, err := rcCol.Insert([]byte("k1"), []byte(`{"v":1}`)); err != nil {
+					t.Fatalf("Insert k1: %v", err)
+				}
+				rcTx, err := mgr.BeginTransaction(TransactionOptions{
+					Isolation:    IsolationReadCommitted,
+					TrackReadSet: true,
+				})
+				if err != nil {
+					t.Fatalf("BeginTransaction rcTx: %v", err)
+				}
+				defer func() { _ = rcTx.Abort() }()
+				if _, err := rcTx.Get("rc_rename_src", []byte("k1")); err != nil {
+					t.Fatalf("rcTx.Get k1: %v", err)
+				}
+				if _, err := rcCol.Replace([]byte("k1"), []byte(`{"v":2}`)); err != nil {
+					t.Fatalf("concurrent Replace k1: %v", err)
+				}
+				if err := rcTx.RefreshSnapshot(); err != nil {
+					t.Fatalf("rcTx.RefreshSnapshot: %v", err)
+				}
+				if err := mgr.RenameCollectionIfTxFresh(rcTx, "rc_rename_src", "rc_rename_dst", false, true); !errors.Is(err, ErrTxnConflict) {
+					t.Fatalf("native RenameCollectionIfTxFresh with stale tracked point read = %v, want ErrTxnConflict", err)
+				}
+			}
 		})
 	}
 }

@@ -574,7 +574,7 @@ func buildDictPredLUT(col *collections.ProjectedColumnSlice, p *columnarFastPred
 			if p.likeFast == likeFastContains {
 				return evalDictContainsContiguous(col.DictArena, col.DictOffsets, p.likeNeedle, p.negated, nil, lut)
 			}
-			if p.likeFast == likeFastGeneral && len(p.prefilterLiteral) >= 2 {
+			if p.likeFast == likeFastGeneral && len(p.prefilterLiteral) >= 2 && (col.DictAllASCII || col.DictValidUTF8 || isASCIIBytes(p.prefilterLiteral)) {
 				return evalDictContainsContiguous(col.DictArena, col.DictOffsets, p.prefilterLiteral, p.negated, func(b []byte) bool {
 					return matchSQLLike(b, p.likePattern, false)
 				}, lut)

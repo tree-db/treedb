@@ -136,6 +136,9 @@ func (c *dictTrigramCache) getOrBuild(arena []byte, offs []uint32, dictLen int) 
 	if ent, ok := sh.entries[key]; ok {
 		if ent.weakArena.Value() == basePtr {
 			sh.mu.Unlock()
+			if ent.numBlocks == 0 {
+				return nil // negative-cached permanent build-limit failure
+			}
 			return ent
 		}
 		// Stale GC'd entry whose address was reused: drop it and its FIFO slot.
@@ -160,6 +163,28 @@ func (c *dictTrigramCache) getOrBuild(arena []byte, offs []uint32, dictLen int) 
 	idx := buildDictTrigramIndex(arena, offs, dictLen, basePtr)
 	dictTrigramBuildsInFlight.Add(-1)
 	if idx == nil {
+		// Negative-cache deterministic build failure so repeated LIKE queries
+		// on an oversized immutable dictionary skip rebuilding until GC drops
+		// the arena.
+		rej := &dictTrigramIndex{
+			weakArena: weak.Make(basePtr),
+			arenaPtr:  uintptr(unsafe.Pointer(basePtr)),
+		}
+		sh.mu.Lock()
+		if existing, ok := sh.entries[key]; ok && existing.weakArena.Value() == basePtr {
+			sh.mu.Unlock()
+			if existing.numBlocks == 0 {
+				return nil
+			}
+			return existing
+		}
+		if old, ok := sh.entries[key]; ok {
+			sh.removeOrderKeyLocked(key)
+			c.totalBytes.Add(-old.memBytes)
+		}
+		sh.entries[key] = rej
+		sh.order = append(sh.order, key)
+		sh.mu.Unlock()
 		return nil
 	}
 

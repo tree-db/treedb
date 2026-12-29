@@ -154,6 +154,46 @@ func TestDictTrigramLikeParityAndUnicode(t *testing.T) {
 	if warmed || built {
 		t.Fatalf("ineligible pattern warmed=%t built=%t, want false/false", warmed, built)
 	}
+
+	// 4. Cold vs warm general LIKE parity with prefilterLiteral on invalid UTF-8 dict.
+	rawBad := []byte{0xff, 'a', 'b', 'c', 'd', 'e', 'f'}
+	arena := make([]byte, 0, 2560*8)
+	offs := make([]uint32, 0, 2561)
+	offs = append(offs, 0)
+	for i := 0; i < 2560; i++ {
+		if i == 0 {
+			arena = append(arena, rawBad...)
+		} else {
+			arena = append(arena, fmt.Sprintf("z%05dxy", i)...)
+		}
+		offs = append(offs, uint32(len(arena)))
+	}
+	badUTFCol := &collections.ProjectedColumnSlice{
+		DictArena:     arena,
+		DictOffsets:   offs,
+		DictAllASCII:  false,
+		DictValidUTF8: false,
+		DictImmutable: true,
+	}
+	badUTFRef := *badUTFCol
+	badUTFRef.DictImmutable = false
+	pPref := &columnarFastPred{
+		kind:             colPredDictLike,
+		likeFast:         likeFastGeneral,
+		likePattern:      []byte("%\uFFFD%abc%"),
+		prefilterLiteral: []byte("\uFFFD"),
+	}
+	clear(lutRef)
+	clear(lutGot)
+	wantPref := buildDictPredLUT(&badUTFRef, pPref, lutRef[:2560])
+	coldPref := buildDictPredLUT(badUTFCol, pPref, lutGot[:2560])
+	clear(lutGot)
+	_ = buildDictPredLUT(badUTFCol, pPref, lutGot[:2560])
+	clear(lutGot)
+	warmPref := buildDictPredLUT(badUTFCol, pPref, lutGot[:2560])
+	if coldPref != wantPref || warmPref != wantPref || coldPref != 1 {
+		t.Fatalf("invalid-UTF8 cold/warm mismatch: ref=%d cold=%d warm=%d want=1", wantPref, coldPref, warmPref)
+	}
 }
 
 func TestDictTrigramWeakPointerRelease(t *testing.T) {

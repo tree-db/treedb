@@ -27,6 +27,7 @@ import (
 	"unsafe"
 
 	"github.com/jpg/goaring"
+	"github.com/tidwall/btree"
 )
 
 // Kind identifies the active internal representation of a Set.
@@ -444,7 +445,7 @@ func FromSorted(ords []uint64) (*Set, error) {
 		b.Bitmap(dst)
 		memSize := dst.MemSize()
 		releaseBuilder(b, memSize, addedItems, false)
-		if err := checkBitmapBytesLimit(is32BitPlatform, memSize); err != nil {
+		if err := checkBitmapMemLimit(dst); err != nil {
 			releaseBitmap(dst)
 			return nil, err
 		}
@@ -464,6 +465,7 @@ func FromSorted(ords []uint64) (*Set, error) {
 	var curAdded uint64
 	var curCount uint64
 	var total uint64
+	var totalBytes uint64
 	var chunk [256]uint32
 	cn := 0
 
@@ -484,7 +486,8 @@ func FromSorted(ords []uint64) (*Set, error) {
 		releaseBuilder(curBuilder, memSize, curAdded, false)
 		curBuilder = nil
 		curAdded = 0
-		if err := checkBitmapBytesLimit(is32BitPlatform, memSize); err != nil {
+		var err error
+		if totalBytes, err = checkEpochMemAccum(totalBytes, bm); err != nil {
 			releaseBitmap(bm)
 			return err
 		}
@@ -623,7 +626,7 @@ func FromSortedU32(ords []uint32) (*Set, error) {
 	b.Bitmap(dst)
 	memSize := dst.MemSize()
 	releaseBuilder(b, memSize, uint64(smallLen)+uint64(len(ords)-i), false)
-	if err := checkBitmapBytesLimit(is32BitPlatform, memSize); err != nil {
+	if err := checkBitmapMemLimit(dst); err != nil {
 		releaseBitmap(dst)
 		return nil, err
 	}
@@ -717,7 +720,7 @@ func buildRangeBitmap(lo, hiExcl uint64) (*goaring.Bitmap, error) {
 	memSize := dst.MemSize()
 	oversize := hiExcl-lo > maxPooledBuilderItems
 	releaseBuilder(b, memSize, 0, oversize)
-	if err := checkBitmapBytesLimit(is32BitPlatform, memSize); err != nil {
+	if err := checkBitmapMemLimit(dst); err != nil {
 		releaseBitmap(dst)
 		return nil, err
 	}
@@ -736,7 +739,7 @@ type Builder struct {
 	b0        goaring.Builder // zero-value embedded; NEVER call goaring.NewBuilder
 	epochs    map[uint32]*goaring.Builder
 
-	rangeContainers []containerSpan // sorted, merged half-open container ID ranges [lo, hiExcl)
+	rangeContainers *btree.BTreeG[containerSpan] // sorted, disjoint half-open container ID ranges [lo, hiExcl)
 	rangeEstBytes   uint64
 
 	err error
@@ -745,6 +748,10 @@ type Builder struct {
 type containerSpan struct {
 	lo     uint64
 	hiExcl uint64
+}
+
+func lessContainerSpan(a, b containerSpan) bool {
+	return a.lo < b.lo
 }
 
 // Reset clears all values and any latched error while retaining allocated
@@ -760,7 +767,9 @@ func (b *Builder) Reset() {
 	if len(b.epochs) > 0 {
 		clear(b.epochs)
 	}
-	b.rangeContainers = b.rangeContainers[:0]
+	if b.rangeContainers != nil {
+		b.rangeContainers.Clear()
+	}
 	b.rangeEstBytes = 0
 	b.err = nil
 }
@@ -884,6 +893,10 @@ func (b *Builder) addPromoted(ord uint64) {
 }
 
 func (b *Builder) addPromotedErr(ord uint64) error {
+	cid := ord >> 16
+	if !b.chargeContainerSpan(cid, cid+1, estBuilderBytesPerPoint) {
+		return ErrOrdinalSetMemoryLimit
+	}
 	hi := uint32(ord >> 32)
 	eb, err := b.epochBuilder(hi)
 	if err != nil {
@@ -1016,20 +1029,33 @@ func (b *Builder) Build() (*Set, error) {
 // chargeRangeBudget merges the half-open 65,536-ordinal container interval for
 // [lo, hiExcl) into b.rangeContainers without double-charging overlaps. It
 // returns false (without mutating b.rangeContainers) if total estimated bytes
-// would exceed maxTotalMaterializedBytes.
+// would exceed maxBuilderScratchBytes.
 func (b *Builder) chargeRangeBudget(lo, hiExcl uint64) bool {
 	cLo := lo >> 16
 	cHiExcl := ((hiExcl - 1) >> 16) + 1
-	// Find first span that could overlap or touch [cLo, cHiExcl].
-	idx := sort.Search(len(b.rangeContainers), func(i int) bool {
-		return b.rangeContainers[i].hiExcl >= cLo
+	return b.chargeContainerSpan(cLo, cHiExcl, estBuilderBytesPerRangeCall)
+}
+
+func (b *Builder) chargeContainerSpan(cLo, cHiExcl, perCallBytes uint64) bool {
+	if b.rangeContainers == nil {
+		b.rangeContainers = btree.NewBTreeG(lessContainerSpan)
+	}
+	startKey := cLo
+	b.rangeContainers.Descend(containerSpan{lo: cLo}, func(sp containerSpan) bool {
+		if sp.hiExcl >= cLo {
+			startKey = sp.lo
+		}
+		return false
 	})
 	mergedLo := cLo
 	mergedHi := cHiExcl
-	end := idx
 	var overlap uint64
-	for end < len(b.rangeContainers) && b.rangeContainers[end].lo <= mergedHi {
-		sp := b.rangeContainers[end]
+	var delBuf [8]containerSpan
+	toDelete := delBuf[:0]
+	b.rangeContainers.Ascend(containerSpan{lo: startKey}, func(sp containerSpan) bool {
+		if sp.lo > mergedHi {
+			return false
+		}
 		if sp.lo < mergedLo {
 			mergedLo = sp.lo
 		}
@@ -1037,8 +1063,9 @@ func (b *Builder) chargeRangeBudget(lo, hiExcl uint64) bool {
 			mergedHi = sp.hiExcl
 		}
 		overlap += sp.hiExcl - sp.lo
-		end++
-	}
+		toDelete = append(toDelete, sp)
+		return true
+	})
 	addedContainers := (mergedHi - mergedLo) - overlap
 	var addedBytes uint64
 	if addedContainers > 0 {
@@ -1047,12 +1074,10 @@ func (b *Builder) chargeRangeBudget(lo, hiExcl uint64) bool {
 		}
 		addedBytes = addedContainers * estBuilderBytesPerContainer
 	}
-	// Charge per-call growth even when touching already-charged containers so
-	// repeated disjoint AddRange calls cannot grow mutable scratch unboundedly.
-	if addedBytes > maxBuilderScratchBytes-estBuilderBytesPerRangeCall {
+	if addedBytes > maxBuilderScratchBytes-perCallBytes {
 		return false
 	}
-	addedBytes += estBuilderBytesPerRangeCall
+	addedBytes += perCallBytes
 	if addedBytes > maxBuilderScratchBytes-b.rangeEstBytes {
 		return false
 	}
@@ -1060,13 +1085,10 @@ func (b *Builder) chargeRangeBudget(lo, hiExcl uint64) bool {
 	if addedContainers == 0 {
 		return true
 	}
-	merged := containerSpan{lo: mergedLo, hiExcl: mergedHi}
-	if end == idx {
-		b.rangeContainers = slices.Insert(b.rangeContainers, idx, merged)
-	} else {
-		b.rangeContainers[idx] = merged
-		b.rangeContainers = slices.Delete(b.rangeContainers, idx+1, end)
+	for _, sp := range toDelete {
+		b.rangeContainers.Delete(sp)
 	}
+	b.rangeContainers.Set(containerSpan{lo: mergedLo, hiExcl: mergedHi})
 	return true
 }
 
@@ -1977,6 +1999,7 @@ func orSetWithSmall(dst, base *Set, small []uint64) *Set {
 	// Build small bitmap(s) directly so we avoid recursing back into orSetWithSmall.
 	var epochs []epochBitmap
 	var total uint64
+	var totalBytes uint64
 	smallByEpoch := buildEpochMapFromSorted(small)
 	defer releaseEpochs(smallByEpoch)
 	tmpSmall := &Set{kind: KindEpochRoaring, epochs: smallByEpoch}
@@ -2004,6 +2027,12 @@ func orSetWithSmall(dst, base *Set, small []uint64) *Set {
 		default:
 			bm = cloneBitmapDirect(nil, bmB)
 		}
+		var err error
+		if totalBytes, err = checkEpochMemAccum(totalBytes, bm); err != nil {
+			releaseBitmap(bm)
+			releaseEpochs(epochs)
+			panic(err)
+		}
 		total += bm.Count()
 		epochs = append(epochs, epochBitmap{hi32: hi, bm: bm})
 	})
@@ -2015,6 +2044,7 @@ func buildEpochMapFromSorted(vals []uint64) []epochBitmap {
 		return nil
 	}
 	var out []epochBitmap
+	var totalBytes uint64
 	i := 0
 	for i < len(vals) {
 		hi := uint32(vals[i] >> 32)
@@ -2027,7 +2057,8 @@ func buildEpochMapFromSorted(vals []uint64) []epochBitmap {
 		b.Bitmap(bm)
 		memSize := bm.MemSize()
 		releaseBuilder(b, memSize, uint64(len(vals)), false)
-		if err := checkBitmapBytesLimit(is32BitPlatform, memSize); err != nil {
+		var err error
+		if totalBytes, err = checkEpochMemAccum(totalBytes, bm); err != nil {
 			releaseBitmap(bm)
 			releaseEpochs(out)
 			panic(err)
@@ -2040,6 +2071,7 @@ func buildEpochMapFromSorted(vals []uint64) []epochBitmap {
 func orEpochs(dst, a, b *Set) *Set {
 	var epochs []epochBitmap
 	var total uint64
+	var totalBytes uint64
 	visitEpochs(a, b, func(hi uint32, bmA, bmB *goaring.Bitmap) {
 		if len(epochs)+1 > maxEpochsDefault {
 			releaseEpochs(epochs)
@@ -2063,6 +2095,12 @@ func orEpochs(dst, a, b *Set) *Set {
 			bm = cloneBitmapDirect(nil, bmA)
 		default:
 			bm = cloneBitmapDirect(nil, bmB)
+		}
+		var err error
+		if totalBytes, err = checkEpochMemAccum(totalBytes, bm); err != nil {
+			releaseBitmap(bm)
+			releaseEpochs(epochs)
+			panic(err)
 		}
 		total += bm.Count()
 		epochs = append(epochs, epochBitmap{hi32: hi, bm: bm})
@@ -2338,83 +2376,36 @@ func OrAll(dst *Set, sets ...*Set) *Set {
 		}
 	}
 	if hasAll {
-		// Single forward cursor merge across all non-All operands that reach
-		// at or above maxAll: avoids repeated RangeCount/Rank calls on long
-		// alternating bitmap tails.
-		type tailCursor struct {
-			it   Iterator
-			cur  uint64
-			done bool
-		}
-		var cursorsBuf [16]tailCursor
-		cursors := cursorsBuf[:0]
-		for _, s := range nonEmpty {
-			if s.kind == KindAll {
-				continue
-			}
-			maxS, ok := s.Max()
-			if !ok || maxS < maxAll {
-				continue
-			}
-			it := s.Iterator()
-			v, okAdv := it.Advance(maxAll)
-			if okAdv {
-				cursors = append(cursors, tailCursor{it: it, cur: v})
-			}
-		}
-		allCovered := len(cursors) == 0
-		if !allCovered {
-			for {
-				advanced := false
-				remaining := 0
-				for i := range cursors {
-					tc := &cursors[i]
-					if tc.done {
+		// Jump across verified contiguous runs with a bounded pass count so
+		// large dense runs resolve in O(runs) while interleaved sparse tails
+		// fall through immediately to the standard union.
+		const maxOrAllPrefixPasses = 8
+		for pass := 0; pass < maxOrAllPrefixPasses; pass++ {
+			extended := false
+			allCovered := true
+			for _, s := range nonEmpty {
+				if s.kind == KindAll {
+					continue
+				}
+				maxS, ok := s.Max()
+				if !ok || maxS < maxAll {
+					continue
+				}
+				if nextAll, okExt := contiguousPrefixEnd(s, maxAll, maxS); okExt {
+					maxAll = nextAll
+					extended = true
+					if maxS < maxAll {
 						continue
 					}
-					for !tc.done && tc.cur < maxAll {
-						v, okNext := tc.it.Next()
-						if !okNext {
-							tc.done = true
-						} else {
-							tc.cur = v
-						}
-					}
-					if tc.done {
-						continue
-					}
-					remaining++
-					if tc.cur == maxAll {
-						if maxAll == math.MaxUint64 {
-							// Cannot represent All(2^64).
-							remaining = -1
-							break
-						}
-						maxAll++
-						advanced = true
-						v, okNext := tc.it.Next()
-						if !okNext {
-							tc.done = true
-							remaining--
-						} else {
-							tc.cur = v
-						}
-					}
 				}
-				if remaining < 0 {
-					break
-				}
-				if remaining == 0 {
-					allCovered = true
-					break
-				}
-				if !advanced {
-					break
-				}
+				allCovered = false
 			}
-		}
-		if allCovered {
-			return dst.setAll(maxAll)
+			if allCovered {
+				return dst.setAll(maxAll)
+			}
+			if !extended {
+				break
+			}
 		}
 	}
 

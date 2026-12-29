@@ -41,6 +41,10 @@ const (
 	// finished bitmap size.
 	estBuilderBytesPerContainer = 48
 
+	// estBuilderBytesPerPoint conservatively charges mutable builder scratch
+	// growth per promoted Add call.
+	estBuilderBytesPerPoint = 8
+
 	// estBuilderBytesPerRangeCall conservatively charges run-payload/slice growth
 	// when an AddRange call touches already-charged container IDs.
 	estBuilderBytesPerRangeCall = 64
@@ -242,7 +246,25 @@ func checkBitmapMemLimit(bm *goaring.Bitmap) error {
 	if bm == nil {
 		return nil
 	}
-	return checkBitmapBytesLimit(is32BitPlatform, bm.MemSize())
+	memSize := bm.MemSize()
+	if memSize < 0 || uint64(memSize) > maxTotalMaterializedBytes {
+		return ErrOrdinalSetMemoryLimit
+	}
+	return checkBitmapBytesLimit(is32BitPlatform, memSize)
+}
+
+func checkEpochMemAccum(total uint64, bm *goaring.Bitmap) (uint64, error) {
+	if bm == nil {
+		return total, nil
+	}
+	if err := checkBitmapMemLimit(bm); err != nil {
+		return total, err
+	}
+	ms := uint64(bm.MemSize())
+	if ms > maxTotalMaterializedBytes-total {
+		return total, ErrOrdinalSetMemoryLimit
+	}
+	return total + ms, nil
 }
 
 func checkBitmapBytesLimit(is32Bit bool, memSize int) error {

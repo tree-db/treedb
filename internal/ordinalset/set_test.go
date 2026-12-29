@@ -1563,6 +1563,75 @@ func TestReviewFix_AlignedDenseBoundaryAndPrefixAndNot(t *testing.T) {
 	}
 }
 
+func TestReviewFix_BuilderPointBudgetAndDescendingRanges(t *testing.T) {
+	// Point inserts across containers must charge the same scratch budget.
+	var bp Builder
+	for i := uint64(0); i < maxSmallSorted+1; i++ {
+		bp.Add(i << 16)
+	}
+	if bp.rangeEstBytes == 0 {
+		t.Fatal("promoted point inserts did not charge builder scratch budget")
+	}
+	bp.Reset()
+	if bp.rangeEstBytes != 0 {
+		t.Fatalf("Reset did not clear rangeEstBytes: %d", bp.rangeEstBytes)
+	}
+
+	// Descending disjoint ranges must insert in sublinear time without quadratic moves.
+	var bd Builder
+	const numRanges = 20000
+	for i := numRanges; i > 0; i-- {
+		lo := uint64(i) * (2 << 16)
+		bd.AddRange(lo, lo+65)
+	}
+	s, err := bd.Build()
+	if err != nil {
+		t.Fatalf("descending disjoint AddRange Build: %v", err)
+	}
+	defer ReleaseSet(s)
+	if s.Count() != numRanges*65 {
+		t.Fatalf("count = %d, want %d", s.Count(), numRanges*65)
+	}
+}
+
+func TestReviewFix_OrAllContiguousRuns(t *testing.T) {
+	// Contiguous dense bitmap tails extending All(1) should collapse cleanly in O(runs).
+	r1, err := FromRange(1, 1<<20)
+	if err != nil {
+		t.Fatalf("FromRange r1: %v", err)
+	}
+	defer ReleaseSet(r1)
+	r2, err := FromRange(1<<20, 1<<21)
+	if err != nil {
+		t.Fatalf("FromRange r2: %v", err)
+	}
+	defer ReleaseSet(r2)
+	u := OrAll(nil, All(1), r1, r2)
+	defer ReleaseSet(u)
+	if u.Kind() != KindAll || u.Count() != 1<<21 {
+		t.Fatalf("OrAll contiguous runs = kind %v count %d, want KindAll count %d", u.Kind(), u.Count(), 1<<21)
+	}
+
+	// Interleaved sparse tails must stay exact even when bounded prefix passes exit early.
+	var be, bo Builder
+	for i := uint64(1); i <= 400; i++ {
+		if i%2 == 0 {
+			be.Add(i)
+		} else {
+			bo.Add(i)
+		}
+	}
+	even, _ := be.Build()
+	odd, _ := bo.Build()
+	defer ReleaseSet(even)
+	defer ReleaseSet(odd)
+	uSparse := OrAll(nil, All(1), even, odd)
+	defer ReleaseSet(uSparse)
+	if uSparse.Count() != 401 || !uSparse.Contains(400) || uSparse.Contains(401) {
+		t.Fatalf("OrAll sparse tails count=%d contains(400)=%t contains(401)=%t", uSparse.Count(), uSparse.Contains(400), uSparse.Contains(401))
+	}
+}
+
 func TestReviewFix_SymmetricCodec32BitLimit(t *testing.T) {
 	limit32 := maxEncodedBitmapBytes(true)
 	if err := checkEncodedSizeLimit(true, limit32); err != nil {

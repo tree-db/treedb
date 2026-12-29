@@ -1709,6 +1709,8 @@ type columnPhysicalAssetSegmentAppender struct {
 	closeFile                  bool
 	unlockLock                 bool
 	created                    bool
+	cipher                     *crypto.FrameCipher
+	cipherBound                bool
 	stableParent               *os.File
 	stableRegistry             *rootpublication.IdentityPinRegistry
 	stableChildName            string
@@ -1923,6 +1925,37 @@ type columnPhysicalAssetAppendSession struct {
 	stableBuilder          *rootpublication.StableResourceSetBuilder
 	stableRecoveryRetainer StableResourceCaptureRecoveryRetainer
 	newStableLinks         []columnPhysicalAssetStableLink
+	cipher                 *crypto.FrameCipher
+	cipherBound            bool
+}
+
+func (a *columnPhysicalAssetSegmentAppender) setCipherBound(fc *crypto.FrameCipher, bound bool) {
+	if a == nil {
+		return
+	}
+	a.cipher = fc
+	a.cipherBound = bound
+}
+
+func (a *columnPhysicalAssetSegmentAppender) effectiveCipher() *crypto.FrameCipher {
+	if a != nil && a.cipherBound {
+		return a.cipher
+	}
+	if a == nil {
+		return nil
+	}
+	return columnAssetCipherForRoot(a.namespace.ManagerRootDir)
+}
+
+func (s *columnPhysicalAssetAppendSession) setCipherBound(fc *crypto.FrameCipher, bound bool) {
+	if s == nil {
+		return
+	}
+	s.cipher = fc
+	s.cipherBound = bound
+	if s.active != nil {
+		s.active.setCipherBound(fc, bound)
+	}
 }
 
 type columnPhysicalAssetStableLink struct {
@@ -1992,6 +2025,7 @@ func (s *columnPhysicalAssetAppendSession) appender(fileID uint32) (*columnPhysi
 	}
 	appender.stableRecoveryRetainer = s.stableRecoveryRetainer
 	appender.candidateAdmission = s.candidateAdmission
+	appender.setCipherBound(s.cipher, s.cipherBound)
 	s.active = appender
 	s.activeFile = fileID
 	return appender, nil
@@ -2012,6 +2046,7 @@ func (s *columnPhysicalAssetAppendSession) freshAppender() (*columnPhysicalAsset
 	}
 	appender.candidateAdmission = s.candidateAdmission
 	appender.stableRecoveryRetainer = s.stableRecoveryRetainer
+	appender.setCipherBound(s.cipher, s.cipherBound)
 	s.active, s.activeFile = appender, appender.fileID
 	return appender, nil
 }
@@ -2543,11 +2578,19 @@ func (a *columnPhysicalAssetSegmentAppender) appendKindWithAlignment(payload []b
 			return ColumnAssetRef{}, err
 		}
 	}
+	fc := a.effectiveCipher()
 	padding := columnAssetSegmentPrefixPadding(a.offset, alignment)
-	if int64(len(payload)) > int64(1<<63-1)-int64(padding) {
+	chargeLen := int64(len(payload))
+	if fc != nil {
+		if int64(len(payload)) > int64(1<<63-1)-columnAssetEncryptedOverhead {
+			return ColumnAssetRef{}, errors.New("collections: asset length overflow")
+		}
+		chargeLen += columnAssetEncryptedOverhead
+	}
+	if chargeLen > int64(1<<63-1)-int64(padding) {
 		return ColumnAssetRef{}, errors.New("collections: asset length overflow")
 	}
-	if err := a.candidateAdmission.charge(int64(padding)+int64(len(payload)), 0); err != nil {
+	if err := a.candidateAdmission.charge(int64(padding)+chargeLen, 0); err != nil {
 		return ColumnAssetRef{}, err
 	}
 	if padding > 0 {
@@ -2562,7 +2605,7 @@ func (a *columnPhysicalAssetSegmentAppender) appendKindWithAlignment(payload []b
 			return ColumnAssetRef{}, io.ErrShortWrite
 		}
 	}
-	if fc := columnAssetCipherForRoot(a.namespace.ManagerRootDir); fc != nil {
+	if fc != nil {
 		sealed, sealErr := SealColumnAssetBlock(fc, a.fileID, a.offset, payload)
 		if sealErr != nil {
 			a.failed = true
@@ -2648,7 +2691,7 @@ func (a *columnPhysicalAssetSegmentAppender) appendKindWithReservedPayload(lengt
 			return ColumnAssetRef{}, err
 		}
 	}
-	fc := columnAssetCipherForRoot(a.namespace.ManagerRootDir)
+	fc := a.effectiveCipher()
 	padding := columnAssetSegmentPrefixPadding(a.offset, alignment)
 	chargeLen := length
 	if fc != nil {
@@ -2812,7 +2855,7 @@ func (a *columnPhysicalAssetSegmentAppender) appendKinds(items []columnPhysicalA
 	}
 	const maxInt64 = int64(1<<63 - 1)
 	maxInt := int(^uint(0) >> 1)
-	fc := columnAssetCipherForRoot(a.namespace.ManagerRootDir)
+	fc := a.effectiveCipher()
 	var sealedItems [][]byte
 	if fc != nil {
 		sealedItems = make([][]byte, len(items))

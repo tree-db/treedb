@@ -1143,6 +1143,8 @@ func (c *Collection) prepareColumnPhysicalAssetRowsForCompaction(prepared Column
 	return (columnPhysicalAssetBuildContext{
 		rootDir:      c.db.ColumnAssetRootDir(),
 		registry:     c.db.StableResourceIdentityPinRegistry(),
+		cipher:       handleColumnAssetCipher(c.db),
+		cipherBound:  true,
 		singleOutput: ordinaryColumnStableAuthorityEnabled(),
 	}).prepareRows(prepared, input, hookInput, rows, nil, nil, generation, columnPhysicalRowAssetPartID+input.partIDOffset, typedColumnPartAssetPartID)
 }

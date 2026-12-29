@@ -1195,4 +1195,42 @@ func TestColumnAssetEncryptionUnkeyedHandleDoesNotInheritKeyedCipher(t *testing.
 	if len(summaries) != 1 || summaries[0].Generation != srcRow.Ref.Generation || summaries[0].Rows != srcRow.Rows || summaries[0].TypedPartBytes != encTypedRefs[0].Length {
 		t.Fatalf("unexpected summaries: %+v", summaries)
 	}
+
+	// 8. All 4 pooled graph-state decoders MUST reject encrypted state with
+	// crypto.ErrMissingKeyRing when cipher==nil && cipherBound==true even while
+	// a sibling handle holds a key in DirCipher.
+	encRaw, err := SealColumnAssetBlock(fc, ref.FileID, ref.Offset, plain)
+	if err != nil {
+		t.Fatalf("SealColumnAssetBlock(pooled state): %v", err)
+	}
+	stateAsset := columnVectorIndexStateAssetSnapshot{AssetBytes: int64(len(plain)), Ref: ref}
+	if _, _, err := newColumnVectorGraphAdjacencyStateDirectSourceFromRawWithCipher(rootDir, "docs", VectorIndexDefinition{Name: "v"}, columnVectorIndexStateSnapshot{}, stateAsset, 0, cfg, typedColumnAdapterColumn{}, encRaw, nil, nil); !errors.Is(err, crypto.ErrMissingKeyRing) {
+		t.Fatalf("adjacency pooled bound-nil err=%v, want ErrMissingKeyRing", err)
+	}
+	if _, _, err := newColumnVectorGraphDocumentIDStateSourceFromRawImageWithSourceAccessAndCipher(rootDir, "docs", VectorIndexDefinition{Name: "v"}, cfg, typedColumnAdapterColumn{}, columnVectorIndexStateSnapshot{}, stateAsset, encRaw, nil, nil); !errors.Is(err, crypto.ErrMissingKeyRing) {
+		t.Fatalf("document_id pooled bound-nil err=%v, want ErrMissingKeyRing", err)
+	}
+	if _, _, err := newColumnVectorGraphInvNormStateSourceFromRawWithCipher(rootDir, "docs", VectorIndexDefinition{Name: "v"}, columnVectorIndexStateSnapshot{}, stateAsset, cfg, typedColumnAdapterColumn{}, encRaw, nil, nil); !errors.Is(err, crypto.ErrMissingKeyRing) {
+		t.Fatalf("inv_norm pooled bound-nil err=%v, want ErrMissingKeyRing", err)
+	}
+	if _, _, err := openColumnVectorGraphRowRefStateFieldDirectViewFromRawWithCipher(rootDir, "docs", columnVectorIndexStateSnapshot{}, stateAsset, "", mappedresource.NewManager(), cfg, typedColumnAdapterColumn{}, encRaw, nil, nil); !errors.Is(err, crypto.ErrMissingKeyRing) {
+		t.Fatalf("row_ref pooled bound-nil err=%v, want ErrMissingKeyRing", err)
+	}
+	// Non-pooled bound-nil setup also fails closed with ErrMissingKeyRing.
+	if err := withColumnVectorGraphSourceAssetWithCipher(nil, context.Background(), rootDir, ref, "non-pooled bound-nil", nil, func([]byte) error { return nil }); !errors.Is(err, crypto.ErrMissingKeyRing) {
+		t.Fatalf("non-pooled bound-nil err=%v, want ErrMissingKeyRing", err)
+	}
+	// Unbound pooled decoders still resolve DirCipher (do NOT return ErrMissingKeyRing).
+	if _, _, err := newColumnVectorGraphAdjacencyStateDirectSourceFromRaw(rootDir, "docs", VectorIndexDefinition{Name: "v"}, columnVectorIndexStateSnapshot{}, stateAsset, 0, cfg, typedColumnAdapterColumn{}, encRaw, nil); errors.Is(err, crypto.ErrMissingKeyRing) {
+		t.Fatalf("expected unbound adjacency pooled decode to resolve DirCipher, got %v", err)
+	}
+	if _, _, err := newColumnVectorGraphDocumentIDStateSourceFromRawImageWithSourceAccess(rootDir, "docs", VectorIndexDefinition{Name: "v"}, cfg, typedColumnAdapterColumn{}, columnVectorIndexStateSnapshot{}, stateAsset, encRaw, nil); errors.Is(err, crypto.ErrMissingKeyRing) {
+		t.Fatalf("expected unbound document_id pooled decode to resolve DirCipher, got %v", err)
+	}
+	if _, _, err := newColumnVectorGraphInvNormStateSourceFromRaw(rootDir, "docs", VectorIndexDefinition{Name: "v"}, columnVectorIndexStateSnapshot{}, stateAsset, cfg, typedColumnAdapterColumn{}, encRaw, nil); errors.Is(err, crypto.ErrMissingKeyRing) {
+		t.Fatalf("expected unbound inv_norm pooled decode to resolve DirCipher, got %v", err)
+	}
+	if _, _, err := openColumnVectorGraphRowRefStateFieldDirectViewFromRaw(rootDir, "docs", columnVectorIndexStateSnapshot{}, stateAsset, "", mappedresource.NewManager(), cfg, typedColumnAdapterColumn{}, encRaw, nil); errors.Is(err, crypto.ErrMissingKeyRing) {
+		t.Fatalf("expected unbound row_ref pooled decode to resolve DirCipher, got %v", err)
+	}
 }

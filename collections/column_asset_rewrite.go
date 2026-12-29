@@ -221,7 +221,7 @@ func (c *Collection) columnAssetRewrite(ctx context.Context, opts columnAssetRew
 		stats.BytesReclaimable += reclaimable
 	}
 	stats.RefsEligible = len(refs)
-	encryptedRoot := columnAssetCipherForRoot(c.db.ColumnAssetRootDir()) != nil
+	encryptedRoot := handleColumnAssetCipher(c.db) != nil
 	var bytesToCopy int64
 	for _, ref := range refs {
 		bytesToCopy += ref.Length
@@ -339,7 +339,7 @@ func (c *Collection) columnAssetRewrite(ctx context.Context, opts columnAssetRew
 	}
 
 	baseRecords := slices.Clone(state.records)
-	encrypted := columnAssetCipherForRoot(c.db.ColumnAssetRootDir()) != nil
+	encrypted := handleColumnAssetCipher(c.db) != nil
 	patchedRecords, patched, err := patchColumnAssetRewriteManifestRecordsWithMode(state.records, remap.byOldRef, state.cfg.AssetManager.Namespace, true, encrypted)
 	if err != nil {
 		stats.Plan = columnAssetRewritePlanForDetail(stats.Plan, opts.Detailed)
@@ -541,6 +541,7 @@ func (c *Collection) copyColumnAssetRewriteRefs(ctx context.Context, cfg ColumnS
 	if err != nil {
 		return columnAssetRewriteCopyResult{}, err
 	}
+	readCache.setCipherBound(resolveHandleColumnAssetCipher(c.db))
 	defer func() { _ = readCache.close() }()
 	appender, err := newNextColumnPhysicalAssetSegmentAppenderWithStableResources(
 		c.db.ColumnAssetRootDir(), cfg, c.db.StableResourceIdentityPinRegistry(),
@@ -548,6 +549,7 @@ func (c *Collection) copyColumnAssetRewriteRefs(ctx context.Context, cfg ColumnS
 	if err != nil {
 		return columnAssetRewriteCopyResult{}, err
 	}
+	appender.setCipherBound(resolveHandleColumnAssetCipher(c.db))
 	closed := false
 	defer func() {
 		if closed {
@@ -561,7 +563,7 @@ func (c *Collection) copyColumnAssetRewriteRefs(ctx context.Context, cfg ColumnS
 		byOldRef:      make(map[ColumnAssetRef]ColumnAssetRef, len(refs)),
 		segmentFileID: appender.fileID,
 	}
-	encrypted := columnAssetCipherForRoot(c.db.ColumnAssetRootDir()) != nil
+	encrypted := handleColumnAssetCipher(c.db) != nil
 	var rawScratch []byte
 	for _, oldRef := range refs {
 		if err := ctx.Err(); err != nil {

@@ -438,6 +438,7 @@ func (c *Collection) ConsolidateColumnAggregateMetadata(ctx context.Context) (Co
 	if err != nil {
 		return stats, err
 	}
+	appender.setCipherBound(resolveHandleColumnAssetCipher(c.db))
 	appenderClosed := false
 	var cleanupErr error
 	defer func() {

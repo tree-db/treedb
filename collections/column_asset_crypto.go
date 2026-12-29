@@ -29,9 +29,10 @@ var (
 // transparent encrypt-after-compress .tca column-asset block writes and reads.
 // Passing nil unregisters the newest explicit cipher for rootDir.
 func RegisterColumnAssetCipher(rootDir string, fc *crypto.FrameCipher) {
+	explicitColumnAssetCiphersMu.Lock()
+	defer explicitColumnAssetCiphersMu.Unlock()
 	if rootDir != "" {
 		clean := filepath.Clean(rootDir)
-		explicitColumnAssetCiphersMu.Lock()
 		if fc != nil {
 			explicitColumnAssetCiphers[clean] = append(explicitColumnAssetCiphers[clean], fc)
 		} else if stack := explicitColumnAssetCiphers[clean]; len(stack) > 1 {
@@ -39,7 +40,6 @@ func RegisterColumnAssetCipher(rootDir string, fc *crypto.FrameCipher) {
 		} else {
 			delete(explicitColumnAssetCiphers, clean)
 		}
-		explicitColumnAssetCiphersMu.Unlock()
 	}
 	crypto.RegisterDirCipher(rootDir, fc)
 }

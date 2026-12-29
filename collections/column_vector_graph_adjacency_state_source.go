@@ -159,12 +159,20 @@ func newColumnVectorGraphAdjacencyStateDirectSourceFromRootWithSourceAccessAndCi
 }
 
 func newColumnVectorGraphAdjacencyStateDirectSourceFromRaw(rootDir, collection string, def VectorIndexDefinition, state columnVectorIndexStateSnapshot, asset columnVectorIndexStateAssetSnapshot, layer int, sourceCfg ColumnStoreConfig, adapterColumn typedColumnAdapterColumn, raw []byte, access *columnVectorGraphSourceAccess) (*columnVectorGraphLayer0AdjacencyDirectSource, typeddecode.Reason, error) {
-	return newColumnVectorGraphAdjacencyStateDirectSourceFromRawWithCipher(rootDir, collection, def, state, asset, layer, sourceCfg, adapterColumn, raw, access, nil)
+	return newColumnVectorGraphAdjacencyStateDirectSourceFromRawWithCipherBound(rootDir, collection, def, state, asset, layer, sourceCfg, adapterColumn, raw, access, nil, false)
 }
 
 func newColumnVectorGraphAdjacencyStateDirectSourceFromRawWithCipher(rootDir, collection string, def VectorIndexDefinition, state columnVectorIndexStateSnapshot, asset columnVectorIndexStateAssetSnapshot, layer int, sourceCfg ColumnStoreConfig, adapterColumn typedColumnAdapterColumn, raw []byte, access *columnVectorGraphSourceAccess, cipher *crypto.FrameCipher) (*columnVectorGraphLayer0AdjacencyDirectSource, typeddecode.Reason, error) {
+	return newColumnVectorGraphAdjacencyStateDirectSourceFromRawWithCipherBound(rootDir, collection, def, state, asset, layer, sourceCfg, adapterColumn, raw, access, cipher, true)
+}
+
+func newColumnVectorGraphAdjacencyStateDirectSourceFromRawWithCipherBound(rootDir, collection string, def VectorIndexDefinition, state columnVectorIndexStateSnapshot, asset columnVectorIndexStateAssetSnapshot, layer int, sourceCfg ColumnStoreConfig, adapterColumn typedColumnAdapterColumn, raw []byte, access *columnVectorGraphSourceAccess, cipher *crypto.FrameCipher, cipherBound bool) (*columnVectorGraphLayer0AdjacencyDirectSource, typeddecode.Reason, error) {
 	if hasColumnAssetEncryptedEnvelope(raw) {
-		plain, decErr := OpenColumnAssetBlock(columnAssetCipherOrRoot(cipher, rootDir), asset.Ref.FileID, asset.Ref.Offset, raw)
+		decryptCipher := cipher
+		if !cipherBound {
+			decryptCipher = columnAssetCipherOrRoot(cipher, rootDir)
+		}
+		plain, decErr := OpenColumnAssetBlock(decryptCipher, asset.Ref.FileID, asset.Ref.Offset, raw)
 		if decErr != nil {
 			return nil, typeddecode.ReasonValidationFailed, decErr
 		}

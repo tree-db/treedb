@@ -661,12 +661,20 @@ func openColumnVectorGraphRowRefStateFieldDirectViewWithSourceAccessAndCipher(ro
 }
 
 func openColumnVectorGraphRowRefStateFieldDirectViewFromRaw(rootDir, collection string, state columnVectorIndexStateSnapshot, asset columnVectorIndexStateAssetSnapshot, field columnVectorGraphRowRefStateField, manager *mappedresource.Manager, sourceCfg ColumnStoreConfig, adapterColumn typedColumnAdapterColumn, raw []byte, access *columnVectorGraphSourceAccess) (typeddecode.PreparedInt64DirectView, bool, error) {
-	return openColumnVectorGraphRowRefStateFieldDirectViewFromRawWithCipher(rootDir, collection, state, asset, field, manager, sourceCfg, adapterColumn, raw, access, nil)
+	return openColumnVectorGraphRowRefStateFieldDirectViewFromRawWithCipherBound(rootDir, collection, state, asset, field, manager, sourceCfg, adapterColumn, raw, access, nil, false)
 }
 
 func openColumnVectorGraphRowRefStateFieldDirectViewFromRawWithCipher(rootDir, collection string, state columnVectorIndexStateSnapshot, asset columnVectorIndexStateAssetSnapshot, field columnVectorGraphRowRefStateField, manager *mappedresource.Manager, sourceCfg ColumnStoreConfig, adapterColumn typedColumnAdapterColumn, raw []byte, access *columnVectorGraphSourceAccess, cipher *crypto.FrameCipher) (typeddecode.PreparedInt64DirectView, bool, error) {
+	return openColumnVectorGraphRowRefStateFieldDirectViewFromRawWithCipherBound(rootDir, collection, state, asset, field, manager, sourceCfg, adapterColumn, raw, access, cipher, true)
+}
+
+func openColumnVectorGraphRowRefStateFieldDirectViewFromRawWithCipherBound(rootDir, collection string, state columnVectorIndexStateSnapshot, asset columnVectorIndexStateAssetSnapshot, field columnVectorGraphRowRefStateField, manager *mappedresource.Manager, sourceCfg ColumnStoreConfig, adapterColumn typedColumnAdapterColumn, raw []byte, access *columnVectorGraphSourceAccess, cipher *crypto.FrameCipher, cipherBound bool) (typeddecode.PreparedInt64DirectView, bool, error) {
 	if hasColumnAssetEncryptedEnvelope(raw) {
-		plain, decErr := OpenColumnAssetBlock(columnAssetCipherOrRoot(cipher, rootDir), asset.Ref.FileID, asset.Ref.Offset, raw)
+		decryptCipher := cipher
+		if !cipherBound {
+			decryptCipher = columnAssetCipherOrRoot(cipher, rootDir)
+		}
+		plain, decErr := OpenColumnAssetBlock(decryptCipher, asset.Ref.FileID, asset.Ref.Offset, raw)
 		if decErr != nil {
 			return typeddecode.PreparedInt64DirectView{}, false, decErr
 		}

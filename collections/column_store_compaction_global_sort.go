@@ -7139,6 +7139,8 @@ func (c *Collection) prepareColumnStoreCompactionAssetsFromCompactBucketWithScra
 	return (columnPhysicalAssetBuildContext{
 		rootDir:      c.db.ColumnAssetRootDir(),
 		registry:     c.db.StableResourceIdentityPinRegistry(),
+		cipher:       handleColumnAssetCipher(c.db),
+		cipherBound:  true,
 		singleOutput: ordinaryColumnStableAuthorityEnabled(),
 	}).prepareRows(prepared, input, hookInput, nil, view, view, generation, columnPhysicalRowAssetPartID+input.partIDOffset, typedColumnPartAssetPartID)
 }
@@ -7157,7 +7159,7 @@ func (c *Collection) columnStoreCompactGlobalSortMerge(
 	}
 	// Decline unencrypted disk-spill global sort-merge when column-asset
 	// encryption at rest is enabled so plaintext rows are never spilled to disk.
-	if columnAssetCipherForRoot(c.db.ColumnAssetRootDir()) != nil {
+	if handleColumnAssetCipher(c.db) != nil {
 		return stats, false, nil
 	}
 	typedFields := columnStoreTypedColumnPartFields(state.cfg)

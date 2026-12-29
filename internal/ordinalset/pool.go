@@ -41,6 +41,10 @@ const (
 	// finished bitmap size.
 	estBuilderBytesPerContainer = 48
 
+	// estBuilderBytesPerLookupPage charges each newly touched 256-container
+	// lookup page (1 KiB) allocated by goaring.Builder for sparse ordinals.
+	estBuilderBytesPerLookupPage = 1024
+
 	// estBuilderBytesPerPoint conservatively charges mutable builder scratch
 	// growth per promoted Add call.
 	estBuilderBytesPerPoint = 8

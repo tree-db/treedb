@@ -1387,7 +1387,8 @@ func TestReviewFix_BuilderCumulativeRangeBudget(t *testing.T) {
 	// cumulatively exceed 256 MiB must latch ErrOrdinalSetMemoryLimit.
 	// Using container spans directly avoids allocating huge bitmaps in unit test.
 	var bCum Builder
-	const containersPerBatch = (maxBuilderScratchBytes/estBuilderBytesPerContainer)/2 - 4
+	const effBytesPerContainer = estBuilderBytesPerContainer + estBuilderBytesPerLookupPage/256
+	const containersPerBatch = (maxBuilderScratchBytes/effBytesPerContainer)/2 - 4
 	const batchSpan = containersPerBatch << 16
 	if !bCum.chargeRangeBudget(0, batchSpan) {
 		t.Fatal("first half batch unexpectedly rejected")

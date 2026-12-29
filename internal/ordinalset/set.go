@@ -740,6 +740,7 @@ type Builder struct {
 	epochs    map[uint32]*goaring.Builder
 
 	rangeContainers *btree.BTreeG[containerSpan] // sorted, disjoint half-open container ID ranges [lo, hiExcl)
+	lookupPages     *btree.BTreeG[containerSpan] // sorted, disjoint half-open 256-container lookup page ranges
 	rangeEstBytes   uint64
 
 	err error
@@ -769,6 +770,9 @@ func (b *Builder) Reset() {
 	}
 	if b.rangeContainers != nil {
 		b.rangeContainers.Clear()
+	}
+	if b.lookupPages != nil {
+		b.lookupPages.Clear()
 	}
 	b.rangeEstBytes = 0
 	b.err = nil
@@ -1036,23 +1040,19 @@ func (b *Builder) chargeRangeBudget(lo, hiExcl uint64) bool {
 	return b.chargeContainerSpan(cLo, cHiExcl, estBuilderBytesPerRangeCall)
 }
 
-func (b *Builder) chargeContainerSpan(cLo, cHiExcl, perCallBytes uint64) bool {
-	if b.rangeContainers == nil {
-		b.rangeContainers = btree.NewBTreeG(lessContainerSpan)
-	}
-	startKey := cLo
-	b.rangeContainers.Descend(containerSpan{lo: cLo}, func(sp containerSpan) bool {
-		if sp.hiExcl >= cLo {
+func computeSpanMerge(tree *btree.BTreeG[containerSpan], lo, hiExcl uint64, delBuf []containerSpan) (added, mergedLo, mergedHi uint64, toDelete []containerSpan) {
+	startKey := lo
+	tree.Descend(containerSpan{lo: lo}, func(sp containerSpan) bool {
+		if sp.hiExcl >= lo {
 			startKey = sp.lo
 		}
 		return false
 	})
-	mergedLo := cLo
-	mergedHi := cHiExcl
+	mergedLo = lo
+	mergedHi = hiExcl
 	var overlap uint64
-	var delBuf [8]containerSpan
-	toDelete := delBuf[:0]
-	b.rangeContainers.Ascend(containerSpan{lo: startKey}, func(sp containerSpan) bool {
+	toDelete = delBuf[:0]
+	tree.Ascend(containerSpan{lo: startKey}, func(sp containerSpan) bool {
 		if sp.lo > mergedHi {
 			return false
 		}
@@ -1066,13 +1066,49 @@ func (b *Builder) chargeContainerSpan(cLo, cHiExcl, perCallBytes uint64) bool {
 		toDelete = append(toDelete, sp)
 		return true
 	})
-	addedContainers := (mergedHi - mergedLo) - overlap
+	return (mergedHi - mergedLo) - overlap, mergedLo, mergedHi, toDelete
+}
+
+func applySpanMerge(tree *btree.BTreeG[containerSpan], added, mergedLo, mergedHi uint64, toDelete []containerSpan) {
+	if added == 0 {
+		return
+	}
+	for _, sp := range toDelete {
+		tree.Delete(sp)
+	}
+	tree.Set(containerSpan{lo: mergedLo, hiExcl: mergedHi})
+}
+
+func (b *Builder) chargeContainerSpan(cLo, cHiExcl, perCallBytes uint64) bool {
+	if b.rangeContainers == nil {
+		b.rangeContainers = btree.NewBTreeG(lessContainerSpan)
+	}
+	if b.lookupPages == nil {
+		b.lookupPages = btree.NewBTreeG(lessContainerSpan)
+	}
+	var cDelBuf [8]containerSpan
+	addedContainers, cMergedLo, cMergedHi, cToDelete := computeSpanMerge(b.rangeContainers, cLo, cHiExcl, cDelBuf[:])
+	pLo := cLo >> 8
+	pHiExcl := ((cHiExcl - 1) >> 8) + 1
+	var pDelBuf [8]containerSpan
+	addedPages, pMergedLo, pMergedHi, pToDelete := computeSpanMerge(b.lookupPages, pLo, pHiExcl, pDelBuf[:])
+
 	var addedBytes uint64
 	if addedContainers > 0 {
 		if addedContainers > maxBuilderScratchBytes/estBuilderBytesPerContainer {
 			return false
 		}
 		addedBytes = addedContainers * estBuilderBytesPerContainer
+	}
+	if addedPages > 0 {
+		if addedPages > maxBuilderScratchBytes/estBuilderBytesPerLookupPage {
+			return false
+		}
+		pageBytes := addedPages * estBuilderBytesPerLookupPage
+		if addedBytes > maxBuilderScratchBytes-pageBytes {
+			return false
+		}
+		addedBytes += pageBytes
 	}
 	if addedBytes > maxBuilderScratchBytes-perCallBytes {
 		return false
@@ -1082,13 +1118,8 @@ func (b *Builder) chargeContainerSpan(cLo, cHiExcl, perCallBytes uint64) bool {
 		return false
 	}
 	b.rangeEstBytes += addedBytes
-	if addedContainers == 0 {
-		return true
-	}
-	for _, sp := range toDelete {
-		b.rangeContainers.Delete(sp)
-	}
-	b.rangeContainers.Set(containerSpan{lo: mergedLo, hiExcl: mergedHi})
+	applySpanMerge(b.rangeContainers, addedContainers, cMergedLo, cMergedHi, cToDelete)
+	applySpanMerge(b.lookupPages, addedPages, pMergedLo, pMergedHi, pToDelete)
 	return true
 }
 
@@ -1642,10 +1673,26 @@ func cloneInto(dst, src *Set) *Set {
 		bm = cloneBitmapDirect(bm, src.epoch0)
 		return dst.setRoaring32Take(bm, src.count)
 	case KindEpochRoaring:
-		epochs := make([]epochBitmap, len(src.epochs))
-		for i, e := range src.epochs {
+		epochs := make([]epochBitmap, 0, len(src.epochs))
+		var totalBytes uint64
+		for _, e := range src.epochs {
 			bm := cloneBitmapDirect(nil, e.bm)
-			epochs[i] = epochBitmap{hi32: e.hi32, bm: bm}
+			nextTotal, err := checkEpochMemAccum(totalBytes, bm)
+			if err != nil {
+				// Retry into a fresh Bitmap so oversized pooled capacity cannot
+				// fail cloning an in-budget source set.
+				releaseBitmap(bm)
+				bm = new(goaring.Bitmap)
+				goaring.Or(bm, e.bm, &emptyBitmap)
+				nextTotal, err = checkEpochMemAccum(totalBytes, bm)
+				if err != nil {
+					releaseBitmap(bm)
+					releaseEpochs(epochs)
+					panic(err)
+				}
+			}
+			totalBytes = nextTotal
+			epochs = append(epochs, epochBitmap{hi32: e.hi32, bm: bm})
 		}
 		return dst.setEpochsTake(epochs, src.count)
 	default:
@@ -1762,12 +1809,19 @@ func andAllWith(dst *Set, limit uint64, b *Set) *Set {
 	// KindEpochRoaring: keep full epochs < maxHi, intersect epoch == maxHi.
 	var epochs []epochBitmap
 	var total uint64
+	var totalBytes uint64
 	for _, e := range b.epochs {
 		if e.hi32 > maxHi {
 			break
 		}
 		if e.hi32 < maxHi || (e.hi32 == maxHi && maxLoExcl == uint64(1)<<32) {
 			bm := cloneBitmapDirect(nil, e.bm)
+			var err error
+			if totalBytes, err = checkEpochMemAccum(totalBytes, bm); err != nil {
+				releaseBitmap(bm)
+				releaseEpochs(epochs)
+				panic(err)
+			}
 			total += bm.Count()
 			epochs = append(epochs, epochBitmap{hi32: e.hi32, bm: bm})
 			continue
@@ -1788,6 +1842,11 @@ func andAllWith(dst *Set, limit uint64, b *Set) *Set {
 		if bm.IsEmpty() {
 			releaseBitmap(bm)
 			continue
+		}
+		if totalBytes, err = checkEpochMemAccum(totalBytes, bm); err != nil {
+			releaseBitmap(bm)
+			releaseEpochs(epochs)
+			panic(err)
 		}
 		total += bm.Count()
 		epochs = append(epochs, epochBitmap{hi32: e.hi32, bm: bm})
@@ -1810,6 +1869,7 @@ func andSmallWith(dst *Set, small []uint64, b *Set) *Set {
 func andEpochs(dst, a, b *Set) *Set {
 	var epochs []epochBitmap
 	var total uint64
+	var totalBytes uint64
 	visitEpochs(a, b, func(hi uint32, bmA, bmB *goaring.Bitmap) {
 		if bmA == nil || bmB == nil {
 			return
@@ -1824,6 +1884,12 @@ func andEpochs(dst, a, b *Set) *Set {
 		if bm.IsEmpty() {
 			releaseBitmap(bm)
 			return
+		}
+		var err error
+		if totalBytes, err = checkEpochMemAccum(totalBytes, bm); err != nil {
+			releaseBitmap(bm)
+			releaseEpochs(epochs)
+			panic(err)
 		}
 		total += bm.Count()
 		epochs = append(epochs, epochBitmap{hi32: hi, bm: bm})
@@ -2254,12 +2320,19 @@ func andNotByAll(dst, a *Set, limit uint64) *Set {
 
 	var epochs []epochBitmap
 	var total uint64
+	var totalBytes uint64
 	for _, e := range a.epochs {
 		if e.hi32 < maxHi || (e.hi32 == maxHi && maxLoExcl == uint64(1)<<32) {
 			continue
 		}
 		if e.hi32 > maxHi {
 			bm := cloneBitmapDirect(nil, e.bm)
+			var err error
+			if totalBytes, err = checkEpochMemAccum(totalBytes, bm); err != nil {
+				releaseBitmap(bm)
+				releaseEpochs(epochs)
+				panic(err)
+			}
 			total += bm.Count()
 			epochs = append(epochs, epochBitmap{hi32: e.hi32, bm: bm})
 			continue
@@ -2280,6 +2353,11 @@ func andNotByAll(dst, a *Set, limit uint64) *Set {
 		if bm.IsEmpty() {
 			releaseBitmap(bm)
 			continue
+		}
+		if totalBytes, err = checkEpochMemAccum(totalBytes, bm); err != nil {
+			releaseBitmap(bm)
+			releaseEpochs(epochs)
+			panic(err)
 		}
 		total += bm.Count()
 		epochs = append(epochs, epochBitmap{hi32: e.hi32, bm: bm})

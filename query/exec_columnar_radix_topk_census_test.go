@@ -3415,4 +3415,106 @@ func TestRadixTopKReplay_TwoPassSkipsWideEarlyLoserAndLargeTrailingSortKey(t *te
 			t.Fatalf("peakMem=%d exceeded maxMem=%d", c.peakMem.Load(), maxMem)
 		}
 	})
+
+	// 8. Global string bound pins topKHeap[0] under finite maxMem (never leaves
+	//    unpinned string bytes in globalBound) and unpins cleanly on release.
+	t.Run("string_global_bound_pinned_under_budget", func(t *testing.T) {
+		cp := &CompiledPlan{
+			opts:    QueryOptions{NullSemantics: NullSemanticsSQL},
+			orderBy: []compiledOrderBy{{desc: false, nullsLast: true}},
+		}
+		wideStr := strings.Repeat("S", 4096)
+		it1 := radixTopKItem{
+			orderKeys: []Value{StringValue(wideStr)},
+			row:       []Value{StringValue(wideStr)},
+			partSeq:   0,
+			entryIdx:  0,
+		}
+		it1.memBytes = tupleOwnedBytes(it1.orderKeys) + tupleOwnedBytes(it1.row)
+		it2 := radixTopKItem{
+			orderKeys: []Value{StringValue("0")},
+			row:       []Value{StringValue("0")},
+			partSeq:   1,
+			entryIdx:  0,
+		}
+		it2.memBytes = tupleOwnedBytes(it2.orderKeys) + tupleOwnedBytes(it2.row)
+
+		c := &radixPhase2Collector{
+			cp:     cp,
+			mode:   radixOutTopK,
+			keep:   1,
+			maxMem: it1.memBytes + it2.memBytes + 4096,
+		}
+		c.mu.Lock()
+		if err := c.pushGlobalTopKLocked(it1); err != nil {
+			c.mu.Unlock()
+			t.Fatalf("push it1: %v", err)
+		}
+		c.mu.Unlock()
+		if c.globalBound.Load() != nil {
+			t.Fatalf("expected globalBound nil for heap-backed string key under finite maxMem")
+		}
+		gb, pin := c.pinGlobalBound()
+		if gb == nil || pin == nil || !bytes.Equal(valueZeroCopyBytes(gb.key0), []byte(wideStr)) {
+			t.Fatalf("pinGlobalBound returned unexpected (%+v, %+v)", gb, pin)
+		}
+		pinnedKeyMem := pin.keyMem
+		// Evict it1 while pruning worker holds pin: evicted key bytes must stay charged.
+		c.mu.Lock()
+		if err := c.pushGlobalTopKLocked(it2); err != nil {
+			c.mu.Unlock()
+			t.Fatalf("push it2: %v", err)
+		}
+		memWhilePinned := c.topKMem
+		c.mu.Unlock()
+		if memWhilePinned < it2.memBytes+pinnedKeyMem {
+			t.Fatalf("topKMem while pruning bound pinned = %d, want >= %d", memWhilePinned, it2.memBytes+pinnedKeyMem)
+		}
+		c.unpinTopKKey(pin)
+		if got := c.topKMemAtomic.Load(); got != it2.memBytes+c.topKHeapCapMem {
+			t.Fatalf("topKMem after unpin = %d, want %d", got, it2.memBytes+c.topKHeapCapMem)
+		}
+	})
+
+	// 9. Int64 COUNT(*) fast path keeps table slices consistent on entry-growth failure.
+	t.Run("int64_fastpath_syncout_preserves_table_slices_on_failure", func(t *testing.T) {
+		plan := &radixGroupByPlan{
+			shape:            radixShapeInt64,
+			countStarOnly:    true,
+			packHashMask:     true,
+			keyOffset:        8,
+			fixedBytes:       16,
+			preAggFixedBytes: 24,
+			preAggBit:        1,
+		}
+		// Build a 16-bucket table with tiny budget that allows counts growth but
+		// rejects subsequent entI64 growth in ensureEntryBudget.
+		tbl := &radixPartTable{
+			plan:     plan,
+			slotMeta: make([]uint16, 128),
+			slots:    make([]uint32, 128),
+			gen:      1,
+			growAt:   100,
+			counts:   make([]int64, 0, 16),
+			entI64:   make([]radixEntryI64, 0, 16),
+		}
+		// Allow counts growth (16 -> 64 = +48*8 net, peak +64*8), then deny entI64 growth (64 * 16B).
+		tbl.budgetBytes = tbl.memBytes() + 48*8 + 64*radixEntryI64Bytes - 1
+		// Build 17 distinct 16B records so 17th insert triggers prepareInsertSlow.
+		chunk := make([]byte, 17*16)
+		for i := 0; i < 17; i++ {
+			k := int64(i + 1)
+			h := fmix64(uint64(k))
+			binary.LittleEndian.PutUint64(chunk[i*16:i*16+8], packRadixHdr(h, 0))
+			binary.LittleEndian.PutUint64(chunk[i*16+8:i*16+16], uint64(k))
+		}
+		err := tbl.consumeChunk(context.Background(), chunk)
+		if !errors.Is(err, errRadixPartitionTooLarge) {
+			t.Fatalf("consumeChunk err = %v, want errRadixPartitionTooLarge", err)
+		}
+		// syncOut must NOT have overwritten t.counts back to the old 16-cap slice!
+		if cap(tbl.counts) < 64 {
+			t.Fatalf("syncOut restored stale pre-growth counts slice: cap=%d, want >= 64", cap(tbl.counts))
+		}
+	})
 }

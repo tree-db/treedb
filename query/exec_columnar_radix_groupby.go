@@ -5348,14 +5348,19 @@ func (t *radixPartTable) preSizeSlicesMode(initBuckets int, estRows, estTotalByt
 						delta := int64(entCap-curEntCap) * perEnt
 						switch plan.shape {
 						case radixShapeInt64:
+							t.entI64 = nil
 							t.entI64 = make([]radixEntryI64, 0, entCap)
 						case radixShapeInt64Pair:
+							t.entPair = nil
 							t.entPair = make([]radixEntryI64Pair, 0, entCap)
 						case radixShapeString:
+							t.entStr = nil
 							t.entStr = make([]radixEntryStr, 0, entCap)
 						case radixShapeInt64String:
+							t.entI64Str = nil
 							t.entI64Str = make([]radixEntryI64Str, 0, entCap)
 						case radixShapeInt64Int64String:
+							t.entI64I64Str = nil
 							t.entI64I64Str = make([]radixEntryI64I64Str, 0, entCap)
 						}
 						if budgetBytes > 0 {
@@ -5372,6 +5377,7 @@ func (t *radixPartTable) preSizeSlicesMode(initBuckets int, estRows, estTotalByt
 					}
 					if cntCap >= 32 && cntCap > cap(t.counts) {
 						delta := int64(cntCap-cap(t.counts)) * 8
+						t.counts = nil
 						t.counts = make([]int64, 0, cntCap)
 						if budgetBytes > 0 {
 							maxExtra -= delta
@@ -5387,6 +5393,7 @@ func (t *radixPartTable) preSizeSlicesMode(initBuckets int, estRows, estTotalByt
 					}
 					if wantAggs >= 32*nAggs && wantAggs > cap(t.aggs) {
 						delta := int64(wantAggs-cap(t.aggs)) * radixAggStateBytes
+						t.aggs = nil
 						t.aggs = make([]radixAggState, 0, wantAggs)
 						if budgetBytes > 0 {
 							maxExtra -= delta
@@ -5408,6 +5415,7 @@ func (t *radixPartTable) preSizeSlicesMode(initBuckets int, estRows, estTotalByt
 			}
 		}
 		if wantArena >= 4096 && int(wantArena) > cap(t.strArena) {
+			t.strArena = nil
 			t.strArena = make([]byte, 0, int(wantArena))
 		}
 	}
@@ -5897,6 +5905,9 @@ func (t *radixPartTable) resetForNextPartitionInternal(seed uint64, estRows, est
 			if wantBuckets <= cap(t.flatI64) {
 				t.flatI64 = t.flatI64[:wantBuckets]
 			} else {
+				// Drop the undersized pooled array BEFORE allocating the
+				// replacement so old+new arrays are never simultaneously live.
+				t.flatI64 = nil
 				t.flatI64 = make([]radixFlatI64Slot, wantBuckets)
 			}
 		}
@@ -5928,6 +5939,8 @@ func (t *radixPartTable) resetForNextPartitionInternal(seed uint64, estRows, est
 		if wantBuckets <= bucketCap {
 			t.advanceEpoch(wantBuckets)
 		} else {
+			t.slotMeta = nil
+			t.slots = nil
 			t.slotMeta = make([]uint16, wantBuckets)
 			t.slots = make([]uint32, wantBuckets)
 			t.gen = 1
@@ -7337,6 +7350,8 @@ func (t *radixPartTable) consumeChunkInt64Flat(ctx context.Context, chunk []byte
 									if nonNullCount >= growAt {
 										t.flatNonNullCount = nonNullCount
 										t.count = totalCount
+										tbl = nil
+										tblBase = nil
 										if err := t.growFlatI64(); err != nil {
 											syncOut()
 											return err
@@ -7395,6 +7410,8 @@ func (t *radixPartTable) consumeChunkInt64Flat(ctx context.Context, chunk []byte
 								if nonNullCount >= growAt {
 									t.flatNonNullCount = nonNullCount
 									t.count = totalCount
+									tbl = nil
+									tblBase = nil
 									if err := t.growFlatI64(); err != nil {
 										syncOut()
 										return err
@@ -7474,6 +7491,8 @@ func (t *radixPartTable) consumeChunkInt64Flat(ctx context.Context, chunk []byte
 				if nonNullCount >= growAt {
 					t.flatNonNullCount = nonNullCount
 					t.count = totalCount
+					tbl = nil
+					tblBase = nil
 					if err := t.growFlatI64(); err != nil {
 						syncOut()
 						return err
@@ -7516,7 +7535,7 @@ func (t *radixPartTable) consumeChunkInt64Flat(ctx context.Context, chunk []byte
 }
 
 func (t *radixPartTable) consumeChunkInt64(ctx context.Context, chunk []byte) error {
-	if t.plan.useFlatI64Table() {
+	if t.plan.useFlatI64Table() && len(t.flatI64) > 0 {
 		return t.consumeChunkInt64Flat(ctx, chunk)
 	}
 	words, err := t.decodeChunkWords(chunk)
@@ -7613,10 +7632,15 @@ func (t *radixPartTable) consumeChunkInt64(ctx context.Context, chunk []byte) er
 						t.count = count
 						t.entI64 = entI64
 						t.counts = counts
-						if err := t.prepareInsertSlow(h, 0, &slot, &wantMeta); err != nil {
-							syncOut()
-							return err
-						}
+						// Release fast-path aliases BEFORE prepareInsertSlow so t
+						// is the sole owner during growth/refund, then reload on
+						// both success and failure so syncOut never resurrects
+						// pre-growth slices.
+						meta = nil
+						slots = nil
+						entI64 = nil
+						counts = nil
+						prepErr := t.prepareInsertSlow(h, 0, &slot, &wantMeta)
 						curGenHi = uint16(t.gen) << 8
 						meta = t.slotMeta
 						slots = t.slots
@@ -7624,6 +7648,10 @@ func (t *radixPartTable) consumeChunkInt64(ctx context.Context, chunk []byte) er
 						growAt = t.growAt
 						entI64 = t.entI64
 						counts = t.counts
+						if prepErr != nil {
+							syncOut()
+							return prepErr
+						}
 					}
 					idx := count
 					count++
@@ -11995,6 +12023,7 @@ type radixPhase2Collector struct {
 	l2SubSplits        atomic.Int64
 	earlyStop          atomic.Bool
 	globalBound        atomic.Pointer[radixGlobalTopKBound]
+	hasHeapGlobalBound atomic.Bool
 
 	memWaitMu           sync.Mutex
 	memWaitCond         *sync.Cond
@@ -12762,10 +12791,7 @@ func (c *radixPhase2Collector) pushGlobalTopKFromReservedLocked(item radixTopKIt
 		}
 		c.topKHeap = h
 		if len(h) == c.keep && len(h[0].orderKeys) > 0 {
-			c.globalBound.Store(&radixGlobalTopKBound{
-				key0:    h[0].orderKeys[0],
-				partSeq: h[0].partSeq,
-			})
+			c.setGlobalBoundLocked(h[0].orderKeys[0], h[0].partSeq)
 		}
 		return nil
 	}
@@ -12823,10 +12849,7 @@ func (c *radixPhase2Collector) pushGlobalTopKFromReservedLocked(item radixTopKIt
 		}
 		c.topKHeap = h
 		if len(h[0].orderKeys) > 0 {
-			c.globalBound.Store(&radixGlobalTopKBound{
-				key0:    h[0].orderKeys[0],
-				partSeq: h[0].partSeq,
-			})
+			c.setGlobalBoundLocked(h[0].orderKeys[0], h[0].partSeq)
 		}
 		return nil
 	}
@@ -12879,6 +12902,41 @@ func tupleOwnedBytes(row []Value) int64 {
 		b += ValueApproxBytes(row[i])
 	}
 	return b
+}
+
+func (c *radixPhase2Collector) setGlobalBoundLocked(key0 Value, partSeq int64) {
+	if c.maxMem > 0 && (key0.Kind == KindString || key0.Kind == KindBytes) {
+		// Never retain unpinned heap-backed string/bytes keys in globalBound
+		// under a finite memory budget; workers pin topKHeap[0] via pinGlobalBound.
+		c.globalBound.Store(nil)
+		c.hasHeapGlobalBound.Store(true)
+		return
+	}
+	c.hasHeapGlobalBound.Store(false)
+	c.globalBound.Store(&radixGlobalTopKBound{
+		key0:    key0,
+		partSeq: partSeq,
+	})
+}
+
+func (c *radixPhase2Collector) pinGlobalBound() (*radixGlobalTopKBound, *radixTopKKeyPin) {
+	if !c.hasHeapGlobalBound.Load() {
+		return c.globalBound.Load(), nil
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if len(c.topKHeap) < c.keep || len(c.topKHeap[0].orderKeys) == 0 {
+		return nil, nil
+	}
+	pin := c.pinTopKItemLocked(&c.topKHeap[0])
+	return &radixGlobalTopKBound{
+		key0:    c.topKHeap[0].orderKeys[0],
+		partSeq: c.topKHeap[0].partSeq,
+	}, pin
+}
+
+func valueZeroCopyBytes(v Value) []byte {
+	return v.Bytes
 }
 
 func (c *radixPhase2Collector) pinTopKItemLocked(item *radixTopKItem) *radixTopKKeyPin {
@@ -13883,14 +13941,30 @@ func (c *radixPhase2Collector) harvestTableWithRelease(
 			threshKind         ValueKind
 			threshI64          int64
 			threshF64          float64
-			threshStr          string
+			threshBytes        []byte
 			threshPruneEq      bool
 			hasIntCut          bool
 			intCut             int64
 			hasDateTruncThresh bool
 			threshDateTruncI64 int64
+			gbPin              *radixTopKKeyPin
 			sem                = cp.opts.NullSemantics
 		)
+		defer func() {
+			if gbPin != nil {
+				c.unpinTopKKey(gbPin)
+				gbPin = nil
+			}
+		}()
+		loadPinnedGlobalBound := func() *radixGlobalTopKBound {
+			if gbPin != nil {
+				c.unpinTopKKey(gbPin)
+				gbPin = nil
+			}
+			gb, pin := c.pinGlobalBound()
+			gbPin = pin
+			return gb
+		}
 		setThresh := func(k Value, pruneEq bool) {
 			threshActive = true
 			threshKind = k.Kind
@@ -13898,15 +13972,15 @@ func (c *radixPhase2Collector) harvestTableWithRelease(
 			threshF64 = k.F64
 			hasDateTruncThresh = false
 			if k.Kind == KindString {
-				threshStr = k.AsString()
+				threshBytes = valueZeroCopyBytes(k)
 				if pruneKind == pruneKeyDateTrunc0 || pruneKind == pruneKeyDateTrunc1 {
-					if sec, isNull, ok := evalRadixDateTruncBytes(dateUnitSecond, []byte(threshStr)); ok && !isNull {
+					if sec, isNull, ok := evalRadixDateTruncBytes(dateUnitSecond, threshBytes); ok && !isNull {
 						threshDateTruncI64 = sec
 						hasDateTruncThresh = true
 					}
 				}
 			} else {
-				threshStr = ""
+				threshBytes = nil
 			}
 			threshPruneEq = pruneEq
 			hasIntCut = false
@@ -13949,11 +14023,12 @@ func (c *radixPhase2Collector) harvestTableWithRelease(
 				setThresh(gb.key0, singleOrderBy && partSeq > gb.partSeq)
 			default:
 				threshActive = false
+				threshBytes = nil
 				hasIntCut = false
 			}
 		}
 		if pruneKind != pruneNone {
-			refreshThresh(c.globalBound.Load())
+			refreshThresh(loadPinnedGlobalBound())
 		}
 
 		pruneInt64 := func(v int64, isNull bool) bool {
@@ -14021,10 +14096,11 @@ func (c *radixPhase2Collector) harvestTableWithRelease(
 				return !ob0NullsLast
 			}
 			if threshKind == KindString {
+				cmp := bytes.Compare(sb, threshBytes)
 				if ob0Desc {
-					return string(sb) < threshStr || (threshPruneEq && string(sb) == threshStr)
+					return cmp < 0 || (threshPruneEq && cmp == 0)
 				}
-				return string(sb) > threshStr || (threshPruneEq && string(sb) == threshStr)
+				return cmp > 0 || (threshPruneEq && cmp == 0)
 			}
 			return false
 		}
@@ -14775,7 +14851,7 @@ func (c *radixPhase2Collector) harvestTableWithRelease(
 					idx = best
 				}
 				if pruneKind != pruneNone {
-					refreshThresh(c.globalBound.Load())
+					refreshThresh(loadPinnedGlobalBound())
 				}
 			} else if !allDirectOrder || cp.havingExpr != nil || tbl.plan.hasDerivedKeys || tbl.plan.hasDateTruncKey {
 				scratch.RowArena.Reset()
@@ -14814,7 +14890,7 @@ func (c *radixPhase2Collector) harvestTableWithRelease(
 		}
 		// Final check against the latest global bound before materializing owned
 		// tuples so entries already beaten by other partitions skip allocation.
-		gbFinal := c.globalBound.Load()
+		gbFinal := loadPinnedGlobalBound()
 		if c.maxMem > 0 {
 			// Helper that streams an entry straight from tbl into the spill file
 			// via zero-copy tupScratch without allocating an owned row copy.
@@ -14931,7 +15007,7 @@ func (c *radixPhase2Collector) harvestTableWithRelease(
 							c.releaseActiveMem(itemRes)
 							c.broadcastMemReleased()
 						}
-						gbFinal = c.globalBound.Load()
+						gbFinal = loadPinnedGlobalBound()
 						continue
 					}
 					if !errors.Is(pushErr, ErrMemoryLimitExceeded) || onTableDone == nil {
@@ -15069,7 +15145,7 @@ func (c *radixPhase2Collector) harvestTableWithRelease(
 					refundLH(item.keyBytes)
 				}
 
-				gbFinal = c.globalBound.Load()
+				gbFinal = loadPinnedGlobalBound()
 				for ri := li + 1; ri < len(lh); ri++ {
 					remItem := lh[ri]
 					if gbFinal != nil && len(remItem.orderKeys) > 0 {
@@ -22698,30 +22774,50 @@ func (cp *CompiledPlan) execRadixGroupByPass(
 
 		var tbl *radixPartTable
 		var err error
-		if collector.maxMem <= 0 && reusableTbl != nil && *reusableTbl != nil && (tblBudget <= 0 || (*reusableTbl).memBytes() <= tblBudget) {
-			tbl = *reusableTbl
-			*reusableTbl = nil
-			tbl.resetForNextPartitionWithOpts(seed, rc, tb, tblBudget, canZeroCopyStr)
-		} else {
-			if reusableTbl != nil && *reusableTbl != nil {
-				releaseRadixPartTable(*reusableTbl)
+		for tryShared := 0; tryShared < 2; tryShared++ {
+			if tryShared == 0 && collector.maxMem <= 0 && reusableTbl != nil && *reusableTbl != nil && (tblBudget <= 0 || (*reusableTbl).memBytes() <= tblBudget) {
+				tbl = *reusableTbl
 				*reusableTbl = nil
+				tbl.resetForNextPartitionWithOpts(seed, rc, tb, tblBudget, canZeroCopyStr)
+			} else {
+				if reusableTbl != nil && *reusableTbl != nil {
+					releaseRadixPartTable(*reusableTbl)
+					*reusableTbl = nil
+				}
+				tbl, err = acquireRadixPartTableWithSharedBudget(plan, seed, rc, tb, tblBudget, cp.opts.NullSemantics, cp.opts.ExactIntSumString, canZeroCopyStr, false, collector)
 			}
-			tbl, err = acquireRadixPartTableWithSharedBudget(plan, seed, rc, tb, tblBudget, cp.opts.NullSemantics, cp.opts.ExactIntSumString, canZeroCopyStr, false, collector)
-		}
-		if err == nil {
-			tbl.dictRefs = dictRefs
-			tbl.allSingleRow = true
-			tbl.maxCountStar = 0
-			tblHolders := int32(0)
-			tblHeldBytes := curHeldBytes()
-			if tbl.sharedReserved > 0 {
-				tblHolders = 1
-				tblHeldBytes += tbl.sharedReserved
+			if err == nil {
+				tbl.dictRefs = dictRefs
+				tbl.allSingleRow = true
+				tbl.maxCountStar = 0
+				tblHolders := int32(0)
+				tblHeldBytes := curHeldBytes()
+				if tbl.sharedReserved > 0 {
+					tblHolders = 1
+					tblHeldBytes += tbl.sharedReserved
+				}
+				err = st.ForEachChunkWithHeld(wCtx, partIdx, chunkScratch, tblHolders, tblHeldBytes, func(ch []byte) error {
+					return tbl.consumeChunk(wCtx, ch)
+				})
 			}
-			err = st.ForEachChunkWithHeld(wCtx, partIdx, chunkScratch, tblHolders, tblHeldBytes, func(ch []byte) error {
-				return tbl.consumeChunk(wCtx, ch)
-			})
+			if err == nil {
+				break
+			}
+			releaseRadixPartTable(tbl)
+			tbl = nil
+			// Before recursively re-splitting a spilled partition (which cannot
+			// shrink a single wide inline string record), retry once with a table
+			// cap sized to the collector's current shared headroom after
+			// accounting for the spill reader. Collector reservations remain the
+			// hard limit.
+			if tryShared == 0 && st.parts[partIdx].spilled && errors.Is(err, errRadixPartitionTooLarge) && collector.maxMem > 0 {
+				sharedCap := collector.maxMem - collector.liveStoreBytes() - collector.activeHTMem.Load() - collector.topKMemAtomic.Load() - spillReadNeed
+				if sharedCap > tblBudget && sharedCap >= 4096 {
+					tblBudget = sharedCap
+					continue
+				}
+			}
+			break
 		}
 
 		if err == nil {

@@ -1853,6 +1853,171 @@ func copyShortPtr(dst, src unsafe.Pointer, n int) {
 	copy(unsafe.Slice((*byte)(dst), n), unsafe.Slice((*byte)(src), n))
 }
 
+// evalColumnarFastFilterMaskNoLUT evaluates preds directly row-by-row without
+// allocating per-dictionary LUT buffers. Unlike a generic cp.filterExpr.EvalBool
+// fallback, it honors fastPredAlwaysTrue so FilterOnlyColumns whose value slices
+// were legitimately omitted by zone metadata remain satisfied.
+func evalColumnarFastFilterMaskNoLUT(
+	batch *collections.ProjectedColumnBatch,
+	preds []columnarFastPred,
+	dstRows []int,
+	semantics NullSemantics,
+) ([]int, bool) {
+	n := batch.Rows
+	if n == 0 {
+		return dstRows[:0], true
+	}
+	var activeStack [16]int
+	var active []int
+	if len(preds) <= len(activeStack) {
+		active = activeStack[:0]
+	} else {
+		active = make([]int, 0, len(preds))
+	}
+	for i := range preds {
+		p := &preds[i]
+		if p.slotIdx < 0 || p.slotIdx >= len(batch.Columns) {
+			return nil, false
+		}
+		if fastPredAlwaysTrue(batch, p, semantics) {
+			continue
+		}
+		col := &batch.Columns[p.slotIdx]
+		if !isNullPredKind(p.kind) && (col.Valid != nil || col.Missing != nil) && semantics != NullSemanticsSQL {
+			return nil, false
+		}
+		switch p.kind {
+		case colPredIsNull, colPredIsNotNull:
+			if (col.Valid != nil && len(col.Valid) < n) || (col.Missing != nil && len(col.Missing) < n) {
+				return nil, false
+			}
+		case colPredIntEq, colPredIntNeq, colPredIntLt, colPredIntLte, colPredIntGt, colPredIntGte, colPredIntIn:
+			if col.Kind != collections.ProjectedColumnInt64 || len(col.Int64s) != n {
+				return nil, false
+			}
+		case colPredDictLike, colPredDictMultiLike, colPredDictEq, colPredDictNeq, colPredDictLt, colPredDictLte, colPredDictGt, colPredDictGte, colPredDictIn:
+			if !isDictStringColumn(col, n) && !(col.Kind == collections.ProjectedColumnString && len(col.Strings) == n) {
+				return nil, false
+			}
+		default:
+			return nil, false
+		}
+		active = append(active, i)
+	}
+	if len(active) == 0 {
+		return fillAllVisibleRowIndices(batch, dstRows), true
+	}
+
+	out := dstRows[:0]
+	vis := batch.Visible
+	for r := 0; r < n; r++ {
+		if vis != nil && !vis[r] {
+			continue
+		}
+		keep := true
+		for _, pi := range active {
+			p := &preds[pi]
+			col := &batch.Columns[p.slotIdx]
+			nullable := col.Valid != nil || col.Missing != nil
+			switch p.kind {
+			case colPredIsNull, colPredIsNotNull:
+				isNotNull := p.kind == colPredIsNotNull
+				if columnarColumnHasNoNulls(col, n) {
+					keep = isNotNull
+				} else {
+					keep = columnarNullPredRowMatches(col, r, isNotNull, columnarColumnNeedsFullNullCheck(col, n))
+				}
+			case colPredIntEq:
+				keep = (!nullable || !columnarRowIsNullOrMissing(col, r)) && col.Int64s[r] == p.intVal
+			case colPredIntNeq:
+				keep = (!nullable || !columnarRowIsNullOrMissing(col, r)) && col.Int64s[r] != p.intVal
+			case colPredIntLt:
+				keep = (!nullable || !columnarRowIsNullOrMissing(col, r)) && col.Int64s[r] < p.intVal
+			case colPredIntLte:
+				keep = (!nullable || !columnarRowIsNullOrMissing(col, r)) && col.Int64s[r] <= p.intVal
+			case colPredIntGt:
+				keep = (!nullable || !columnarRowIsNullOrMissing(col, r)) && col.Int64s[r] > p.intVal
+			case colPredIntGte:
+				keep = (!nullable || !columnarRowIsNullOrMissing(col, r)) && col.Int64s[r] >= p.intVal
+			case colPredIntIn:
+				if nullable && columnarRowIsNullOrMissing(col, r) {
+					keep = false
+				} else {
+					_, ok := p.intSet[col.Int64s[r]]
+					keep = ok != p.negated
+				}
+			case colPredDictLike, colPredDictMultiLike, colPredDictEq, colPredDictNeq, colPredDictLt, colPredDictLte, colPredDictGt, colPredDictGte, colPredDictIn:
+				if nullable && columnarRowIsNullOrMissing(col, r) {
+					keep = false
+					break
+				}
+				var b []byte
+				if isDictStringColumn(col, n) {
+					code, ok := colDictCodeAt(col, r)
+					dictLen := dictColumnLen(col)
+					if !ok || code < 0 || int(code) >= dictLen {
+						keep = false
+						break
+					}
+					b = dictColumnBytesAt(col, int(code))
+				} else {
+					s := col.Strings[r]
+					if len(s) > 0 {
+						b = unsafe.Slice(unsafe.StringData(s), len(s))
+					}
+				}
+				keep = evalDictPredBytes(b, p)
+			}
+			if !keep {
+				break
+			}
+		}
+		if keep {
+			out = append(out, r)
+		}
+	}
+	return out, true
+}
+
+func evalDictPredBytes(b []byte, p *columnarFastPred) bool {
+	switch p.kind {
+	case colPredDictEq:
+		return bytes.Equal(b, p.strVal)
+	case colPredDictNeq:
+		return !bytes.Equal(b, p.strVal)
+	case colPredDictLt:
+		return bytes.Compare(b, p.strVal) < 0
+	case colPredDictLte:
+		return bytes.Compare(b, p.strVal) <= 0
+	case colPredDictGt:
+		return bytes.Compare(b, p.strVal) > 0
+	case colPredDictGte:
+		return bytes.Compare(b, p.strVal) >= 0
+	case colPredDictIn:
+		_, m := p.strSet[string(b)]
+		if p.negated {
+			return !m
+		}
+		return m
+	case colPredDictMultiLike:
+		m := false
+		for _, needle := range p.acNeedles {
+			if bytes.Contains(b, needle) {
+				m = true
+				break
+			}
+		}
+		if p.negated {
+			return !m
+		}
+		return m
+	case colPredDictLike:
+		return evalDictLikeEntry(b, p)
+	default:
+		return false
+	}
+}
+
 // copyShortBytes copies len(src) bytes into dst using copyShortPtr when non-empty.
 func copyShortBytes(dst, src []byte) {
 	n := len(src)
@@ -18857,6 +19022,13 @@ func (cp *CompiledPlan) execRadixGroupByPass(
 					} else if err := ws.partLUTs.takeBudgetErr(); err != nil {
 						if !(errors.Is(err, ErrMemoryLimitExceeded) && lutMemCap > 0 && lutMemCap < maxMem) {
 							return err
+						}
+					}
+					if !fastMatched {
+						if rows, ok := evalColumnarFastFilterMaskNoLUT(batch, fastFilter, ws.selRows[:0], cp.opts.NullSemantics); ok {
+							matched = rows
+							ws.selRows = matched[:0]
+							fastMatched = true
 						}
 					}
 				}

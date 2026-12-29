@@ -3,6 +3,7 @@ package query
 import (
 	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"sync/atomic"
 	"testing"
@@ -321,5 +322,67 @@ func TestRadixFlushI64I64Dict_UnalignedLittleEndianCompactRecords(t *testing.T) 
 	}
 	if seenNull+seenDict != totalEntries || seenNull == 0 || seenDict == 0 {
 		t.Fatalf("record count mismatch: seenNull=%d seenDict=%d want total=%d", seenNull, seenDict, totalEntries)
+	}
+}
+
+func TestEvalColumnarFastFilterMaskNoLUTPreservesAlwaysTrueOmittedFilterOnlyColumn(t *testing.T) {
+	// Simulate a batch where `flag = 1` is proven always-true by zone metadata
+	// and FilterOnlyColumns omitted its Int64s slice, while `URL LIKE '%needle%'`
+	// exceeds the LUT sub-budget and falls back to row-wise evaluation.
+	dictVals := []string{"https://alpha.example/x", "https://hit.example/needle/1", "https://beta.example/y"}
+	var arena []byte
+	offs := make([]uint32, len(dictVals)+1)
+	for i, s := range dictVals {
+		offs[i] = uint32(len(arena))
+		arena = append(arena, s...)
+	}
+	offs[len(dictVals)] = uint32(len(arena))
+
+	zonePreds := []collections.ColumnZonePredicate{
+		{Column: "flag", Op: collections.ColumnZoneOpEq, IntVal: 1},
+	}
+	batch := &collections.ProjectedColumnBatch{
+		Rows:               4,
+		ZonePredicates:     zonePreds,
+		AlwaysTrueZoneMask: 1 << 0,
+		Columns: []collections.ProjectedColumnSlice{
+			{
+				Name:   "flag",
+				Kind:   collections.ProjectedColumnInt64,
+				Int64s: nil, // omitted by FilterOnlyColumns because zone-proven always true
+			},
+			{
+				Name:         "URL",
+				Kind:         collections.ProjectedColumnString,
+				DictArena:    arena,
+				DictOffsets:  offs,
+				DictCodesU32: []uint32{0, 1, 2, 1},
+			},
+		},
+	}
+	preds := []columnarFastPred{
+		{slotIdx: 0, kind: colPredIntEq, intVal: 1},
+		{slotIdx: 1, kind: colPredDictLike, likeFast: likeFastContains, likeNeedle: []byte("needle")},
+	}
+	bindColumnarFastPredsToZone(preds, []string{"flag", "URL"}, zonePreds)
+
+	// Force LUT sub-budget exhaustion on the URL dict predicate.
+	var lutMem atomic.Int64
+	var partLUTs columnarPartLUTCache
+	partLUTs.setMemoryBudget(&lutMem, 1) // 1 byte < dictLen(3)
+	if _, _, _, _, ok := partLUTs.evalActiveLUTs(batch, preds, NullSemanticsSQL); ok {
+		t.Fatalf("expected evalActiveLUTs to reject under tiny LUT sub-budget")
+	}
+	if err := partLUTs.takeBudgetErr(); !errors.Is(err, ErrMemoryLimitExceeded) {
+		t.Fatalf("expected ErrMemoryLimitExceeded from takeBudgetErr, got %v", err)
+	}
+
+	got, ok := evalColumnarFastFilterMaskNoLUT(batch, preds, nil, NullSemanticsSQL)
+	if !ok {
+		t.Fatalf("expected evalColumnarFastFilterMaskNoLUT to succeed")
+	}
+	want := []int{1, 3}
+	if len(got) != len(want) || got[0] != want[0] || got[1] != want[1] {
+		t.Fatalf("matched rows = %v, want %v", got, want)
 	}
 }

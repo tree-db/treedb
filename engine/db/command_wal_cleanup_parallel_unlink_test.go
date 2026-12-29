@@ -1,6 +1,7 @@
 package db
 
 import (
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"os"
@@ -8,6 +9,7 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"treedb.dev/internal/commitlog"
 	"treedb.dev/internal/rootpublication"
 )
 
@@ -389,4 +391,110 @@ func TestRemoveCoveredCommandWALSegmentsDefersPerLaneAnchorUntilAfterDirSync(t *
 			}
 		}
 	})
+}
+
+func TestCommandWALCleanupRecyclePostRenameSyncFailureRetiresClosedBytesOnce(t *testing.T) {
+	if !commitlog.FixedWALCreationSupported() {
+		t.Skip("fixed WAL recycling not supported on this platform")
+	}
+	dir := t.TempDir()
+	opts := Options{
+		Dir:                             dir,
+		Durability:                      DurabilityWALOnRelaxed,
+		CommandWAL:                      true,
+		WALMaxSegmentBytes:              64 << 10,
+		FreshRelaxedStandaloneWALStream: true,
+		IndexOuterLeavesInValueLog:      true,
+		DisableBackgroundPrune:          true,
+		ValueLog: ValueLogOptions{
+			PointerThreshold: 1 << 20,
+		},
+	}
+	d, err := Open(opts)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() {
+		_ = d.Close()
+	}()
+
+	// Seed rotated closed command-WAL segments and checkpoint WITHOUT cleanup so
+	// covered closed segments remain on disk with positive commandWALClosedBytes.
+	for batchIdx := 0; batchIdx < 12; batchIdx++ {
+		b := d.NewBatch()
+		for i := 0; i < 16; i++ {
+			var k [8]byte
+			binary.BigEndian.PutUint64(k[:], uint64(batchIdx*16+i))
+			if err := b.Set(k[:], relaxedRotatedCommandWALTestValue('z', batchIdx*16+i)); err != nil {
+				t.Fatalf("Set: %v", err)
+			}
+		}
+		if err := b.Write(); err != nil {
+			t.Fatalf("Write: %v", err)
+		}
+		if err := b.Close(); err != nil {
+			t.Fatalf("Close batch: %v", err)
+		}
+	}
+	if err := d.CheckpointWithoutCommandWALCleanup(); err != nil {
+		t.Fatalf("CheckpointWithoutCommandWALCleanup: %v", err)
+	}
+	// Converge both durable root slots so every closed rotated segment is
+	// covered by durableRootAppliedCommandLSN and eligible for cleanup.
+	if got := waitForDurableRootThroughVisible7055(t, d); got < d.CommandWALNextLSN()-1 {
+		t.Fatalf("durableRootAppliedCommandLSN=%d want >= %d", got, d.CommandWALNextLSN()-1)
+	}
+	closedBefore := d.commandWALClosedBytes.Load()
+	if closedBefore <= 0 {
+		t.Fatalf("expected positive commandWALClosedBytes before cleanup, got %d", closedBefore)
+	}
+
+	// Inject a post-rename directory sync failure on the first recycled segment:
+	// rename the original journal name out of the WAL namespace (matching
+	// StageRecycledFixedWALSegment after RenameStableChildFile succeeds) and
+	// return a non-conflict sync error.
+	origStage := stageRecycledFixedWALSegmentFn
+	var injected atomic.Bool
+	injectedSyncErr := errors.New("injected post-rename namespace sync error")
+	stageRecycledFixedWALSegmentFn = func(path string, expectedIdentity rootpublication.StableIdentity, size int64) (*commitlog.RecycledFixedWALStage, bool, error) {
+		if injected.CompareAndSwap(false, true) {
+			recycledPath := filepath.Join(filepath.Dir(path), ".tmp-recycle-failed-"+filepath.Base(path))
+			if err := os.Rename(path, recycledPath); err != nil {
+				return nil, false, err
+			}
+			_ = os.Remove(recycledPath)
+			return nil, false, injectedSyncErr
+		}
+		return origStage(path, expectedIdentity, size)
+	}
+	defer func() { stageRecycledFixedWALSegmentFn = origStage }()
+
+	complete, err := d.CleanupCommandWALCoveredPrefix()
+	if !injected.Load() {
+		t.Fatalf("expected stageRecycledFixedWALSegmentFn hook to fire")
+	}
+	if err == nil || !errors.Is(err, ErrRecoveryRequired) || !errors.Is(err, injectedSyncErr) {
+		t.Fatalf("expected ErrRecoveryRequired wrapping injected post-rename sync error, got complete=%v err=%v", complete, err)
+	}
+	if !d.commandWALCleanupNamespaceDirty.Load() {
+		t.Fatalf("expected commandWALCleanupNamespaceDirty=true after post-rename sync failure")
+	}
+	closedAfterFail := d.commandWALClosedBytes.Load()
+	if closedAfterFail >= closedBefore {
+		t.Fatalf("expected post-rename sync failure to retire removed journal name's logical bytes immediately: before=%d afterFail=%d", closedBefore, closedAfterFail)
+	}
+	// Restore normal recycling and retry cleanup: dirty directory sync flushes,
+	// remaining covered segments are cleaned up, and closed-WAL bytes must drop
+	// to 0 without leaking the segment whose journal name was already removed.
+	stageRecycledFixedWALSegmentFn = origStage
+	complete, err = d.CleanupCommandWALCoveredPrefix()
+	if err != nil || !complete {
+		t.Fatalf("retry CleanupCommandWALCoveredPrefix: complete=%v err=%v", complete, err)
+	}
+	if d.commandWALCleanupNamespaceDirty.Load() {
+		t.Fatalf("expected commandWALCleanupNamespaceDirty cleared after successful retry")
+	}
+	if got := d.commandWALClosedBytes.Load(); got != 0 {
+		t.Fatalf("expected commandWALClosedBytes=0 after retry (no leaked or double-subtracted logical bytes), got %d (before=%d afterFail=%d)", got, closedBefore, closedAfterFail)
+	}
 }

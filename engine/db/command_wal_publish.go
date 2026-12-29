@@ -1009,24 +1009,25 @@ func validateContiguousAppliedCommandLSN(current, next uint64, covered []Command
 }
 
 type commandWALSegmentCleanupDecision struct {
-	Path            string
-	Size            int64 // Physical file footprint, including initialized reserve.
-	LogicalSize     int64 // Command-stream debt charged to commandWALClosedBytes.
-	ScannedBytes    int64
-	Frames          uint64
-	MinLSN          uint64
-	MaxLSN          uint64
-	Active           bool
-	Covered          bool
-	Removed          bool
-	namespaceMutated bool
-	Pinned           bool
-	Error            string
-	identity        rootpublication.StableIdentity
-	file            *os.File
-	lane            int
-	seq             uint64
-	generationKnown bool
+	Path               string
+	Size               int64 // Physical file footprint, including initialized reserve.
+	LogicalSize        int64 // Command-stream debt charged to commandWALClosedBytes.
+	ScannedBytes       int64
+	Frames             uint64
+	MinLSN             uint64
+	MaxLSN             uint64
+	Active             bool
+	Covered            bool
+	Removed            bool
+	namespaceMutated   bool
+	journalNameRemoved bool
+	Pinned             bool
+	Error              string
+	identity           rootpublication.StableIdentity
+	file               *os.File
+	lane               int
+	seq                uint64
+	generationKnown    bool
 }
 
 type commandWALSegmentScanResult struct {
@@ -1752,10 +1753,11 @@ func removeCoveredCommandWALSegmentsWithRegistriesAndPreSync(decisions []command
 		}
 		if len(wave) > 1 && !durabilitycut.Enabled() {
 			type unlinkResult struct {
-				err              error
-				removed          bool
-				namespaceMutated bool
-				staged           *commitlog.RecycledFixedWALStage
+				err                error
+				removed            bool
+				namespaceMutated   bool
+				journalNameRemoved bool
+				staged             *commitlog.RecycledFixedWALStage
 			}
 			results := make([]unlinkResult, len(wave))
 			wCount := min(len(wave), 4)
@@ -1799,7 +1801,7 @@ func removeCoveredCommandWALSegmentsWithRegistriesAndPreSync(decisions []command
 							continue
 						}
 						if allowRecycle && statErr == nil && currentInfo.Mode().IsRegular() {
-							staged, ok, stageErr := commitlog.StageRecycledFixedWALSegment(decision.Path, decision.identity, currentInfo.Size())
+							staged, ok, stageErr := stageRecycledFixedWALSegmentFn(decision.Path, decision.identity, currentInfo.Size())
 							if stageErr != nil {
 								if errors.Is(stageErr, rootpublication.ErrResourceConflict) {
 									results[leaseIndex].err = errors.Join(ErrRecoveryRequired, stageErr)
@@ -1807,6 +1809,7 @@ func removeCoveredCommandWALSegmentsWithRegistriesAndPreSync(decisions []command
 									// Non-conflict error from StageRecycledFixedWALSegment occurs after
 									// RenameStableChildFile succeeded and SyncStableNamespace failed.
 									results[leaseIndex].namespaceMutated = true
+									results[leaseIndex].journalNameRemoved = true
 									results[leaseIndex].err = errors.Join(ErrRecoveryRequired, stageErr)
 								}
 								continue
@@ -1837,6 +1840,9 @@ func removeCoveredCommandWALSegmentsWithRegistriesAndPreSync(decisions []command
 					res.staged.Discard()
 					if res.namespaceMutated {
 						decision.namespaceMutated = true
+					}
+					if res.journalNameRemoved {
+						decision.journalNameRemoved = true
 					}
 					decision.Error = res.err.Error()
 					abortEntry(*entry)
@@ -1908,7 +1914,7 @@ func removeCoveredCommandWALSegmentsWithRegistriesAndPreSync(decisions []command
 			recycled := false
 			if allowRecycle && statErr == nil && currentInfo.Mode().IsRegular() {
 				var stageErr error
-				staged, recycled, stageErr = commitlog.StageRecycledFixedWALSegment(decision.Path, decision.identity, currentInfo.Size())
+				staged, recycled, stageErr = stageRecycledFixedWALSegmentFn(decision.Path, decision.identity, currentInfo.Size())
 				if stageErr != nil {
 					if errors.Is(stageErr, rootpublication.ErrResourceConflict) {
 						stageErr = errors.Join(ErrRecoveryRequired, stageErr)
@@ -1916,6 +1922,7 @@ func removeCoveredCommandWALSegmentsWithRegistriesAndPreSync(decisions []command
 						// Non-conflict error from StageRecycledFixedWALSegment occurs after
 						// RenameStableChildFile succeeded and SyncStableNamespace failed.
 						decision.namespaceMutated = true
+						decision.journalNameRemoved = true
 						stageErr = errors.Join(ErrRecoveryRequired, stageErr)
 					}
 					decision.Error = stageErr.Error()
@@ -2098,6 +2105,7 @@ func closeCommandWALCleanupDecisions(decisions []commandWALSegmentCleanupDecisio
 }
 
 var commandWALSegmentRemoveFn = os.Remove
+var stageRecycledFixedWALSegmentFn = commitlog.StageRecycledFixedWALSegment
 
 const (
 	commandWALSegmentRemoveWindowsAttempts = 40

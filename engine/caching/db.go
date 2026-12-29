@@ -12032,16 +12032,16 @@ type DB struct {
 	autoCheckpointMaxWALBytes              atomic.Int64
 	// Immutable thresholds captured by the actually started worker, not a later
 	// StartAutoCheckpoint notification reconfiguration.
-	autoCheckpointWorkerMaxWALBytes atomic.Int64
-	autoCheckpointWorkerInterval    atomic.Int64
-	commandWALCleanupPending               atomic.Bool
-	commandWALCleanupActive                atomic.Bool
-	commandWALCleanupRequests              atomic.Uint64
-	commandWALCleanupCoalesced             atomic.Uint64
-	commandWALCleanupCompletions           atomic.Uint64
-	commandWALCleanupRetries               atomic.Uint64
-	commandWALCleanupDeferredSinceUnixNano atomic.Int64
-	commandWALCleanupDeferTimeoutNanos     atomic.Int64 // optional test override; 0 uses defaultCommandWALCleanupMaxDeferAge
+	autoCheckpointWorkerMaxWALBytes    atomic.Int64
+	autoCheckpointWorkerInterval       atomic.Int64
+	commandWALCleanupPending           atomic.Bool
+	commandWALCleanupActive            atomic.Bool
+	commandWALCleanupRequests          atomic.Uint64
+	commandWALCleanupCoalesced         atomic.Uint64
+	commandWALCleanupCompletions       atomic.Uint64
+	commandWALCleanupRetries           atomic.Uint64
+	commandWALCleanupDeferredSince     atomic.Pointer[time.Time]
+	commandWALCleanupDeferTimeoutNanos atomic.Int64 // optional test override; 0 uses defaultCommandWALCleanupMaxDeferAge
 
 	checkpointCutoverLastNanos    atomic.Int64
 	checkpointCutoverMaxNanos     atomic.Int64
@@ -23259,7 +23259,7 @@ func (db *DB) autoCheckpointLoop(interval time.Duration, maxWALBytes int64, idle
 				armIdle(delay)
 			}
 			if hasCleanup {
-				if cleanupRetryCh == nil && intervalCh == nil && idleCh == nil {
+				if cleanupRetryCh == nil {
 					armCleanupRetry()
 				}
 			} else {
@@ -23278,7 +23278,7 @@ func (db *DB) autoCheckpointLoop(interval time.Duration, maxWALBytes int64, idle
 	}
 
 	ensureDeferredCleanupRetry := func(deferred bool) {
-		if deferred && cleanupRetryCh == nil {
+		if (deferred || db.commandWALCleanupPending.Load()) && cleanupRetryCh == nil {
 			armCleanupRetry()
 			db.autoCheckpointTimersArmed.Store(true)
 		}
@@ -31964,21 +31964,24 @@ func (db *DB) runPendingCommandWALCleanup() bool {
 		return false
 	}
 	if !db.commandWALCleanupPending.Load() {
-		db.commandWALCleanupDeferredSinceUnixNano.Store(0)
+		db.commandWALCleanupDeferredSince.Store(nil)
 		return false
 	}
 	if db.activeForegroundIterators.Load() > 0 {
-		now := time.Now().UnixNano()
-		since := db.commandWALCleanupDeferredSinceUnixNano.Load()
-		if since == 0 {
-			db.commandWALCleanupDeferredSinceUnixNano.CompareAndSwap(0, now)
-			since = db.commandWALCleanupDeferredSinceUnixNano.Load()
+		since := db.commandWALCleanupDeferredSince.Load()
+		if since == nil {
+			now := time.Now()
+			if db.commandWALCleanupDeferredSince.CompareAndSwap(nil, &now) {
+				since = &now
+			} else {
+				since = db.commandWALCleanupDeferredSince.Load()
+			}
 		}
 		maxDefer := time.Duration(db.commandWALCleanupDeferTimeoutNanos.Load())
 		if maxDefer <= 0 {
 			maxDefer = defaultCommandWALCleanupMaxDeferAge
 		}
-		ageExceeded := since > 0 && time.Duration(now-since) >= maxDefer
+		ageExceeded := since != nil && time.Since(*since) >= maxDefer
 		maxWAL := db.autoCheckpointWorkerMaxWALBytes.Load()
 		if maxWAL <= 0 {
 			maxWAL = db.autoCheckpointMaxWALBytes.Load()
@@ -31991,7 +31994,7 @@ func (db *DB) runPendingCommandWALCleanup() bool {
 	if !db.commandWALCleanupPending.CompareAndSwap(true, false) {
 		return false
 	}
-	db.commandWALCleanupDeferredSinceUnixNano.Store(0)
+	db.commandWALCleanupDeferredSince.Store(nil)
 	maintainer, ok := db.backend.(backendDeferredCoveredPrefixMaintainer)
 	if !ok {
 		db.commandWALCleanupPending.Store(true)

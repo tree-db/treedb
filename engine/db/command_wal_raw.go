@@ -1627,6 +1627,20 @@ func (db *DB) cleanupCommandWALCoveredSegmentsWithPreScanV1(scanSealedPrefix, al
 			if decision.namespaceMutated {
 				namespaceMutated = true
 			}
+			if decision.journalNameRemoved {
+				// The original journal filename was renamed out of the WAL
+				// namespace before directory sync failed; retire its logical
+				// closed-WAL bytes and cached summary once now because future
+				// cleanup retries will no longer see the original filename.
+				if decision.generationKnown {
+					if proof.journalPool != nil {
+						proof.journalPool.EvictSealedSegmentSummary(decision.lane, decision.seq)
+					} else if proof.journalOwner != nil {
+						proof.journalOwner.EvictSealedSegmentSummary(decision.seq)
+					}
+				}
+				removedLogicalBytes += decision.LogicalSize
+			}
 			retained++
 			if decision.Size > 0 {
 				retainedBytes += uint64(decision.Size)
@@ -1684,9 +1698,9 @@ func (db *DB) cleanupCommandWALCoveredSegmentsWithPreScanV1(scanSealedPrefix, al
 		if removed > 0 {
 			db.commandWALCleanupUnlinkedPending.Add(removed)
 			db.commandWALCleanupBytesPending.Add(removedBytes)
-			if removedLogicalBytes > 0 {
-				db.commandWALClosedBytes.Add(-removedLogicalBytes)
-			}
+		}
+		if removedLogicalBytes > 0 {
+			db.commandWALClosedBytes.Add(-removedLogicalBytes)
 		}
 		db.commandWALCleanupNamespaceDirty.Store(true)
 		if err != nil {

@@ -3,7 +3,11 @@ package db
 import (
 	"bytes"
 	"encoding/binary"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"strconv"
+	"strings"
 	"sync/atomic"
 	"testing"
 
@@ -241,54 +245,106 @@ func TestCloseCommandWALCheckpointPrefixStillSyncsUnderDurabilityCut(t *testing.
 }
 
 func TestCloseCommandWALCheckpointPrefixPreservesDurableAnchorWhenCleanupDeclines(t *testing.T) {
-	dir := t.TempDir()
-	opts := Options{
-		Dir:                             dir,
-		Durability:                      DurabilityWALOnRelaxed,
-		CommandWAL:                      true,
-		WALMaxSegmentBytes:              64 << 10,
-		FreshRelaxedStandaloneWALStream: true,
-		IndexOuterLeavesInValueLog:      true,
-		DisableBackgroundPrune:          true,
-		ValueLog: ValueLogOptions{
-			PointerThreshold: 1 << 20,
-		},
-	}
-	d, err := Open(opts)
-	if err != nil {
-		t.Fatalf("Open: %v", err)
-	}
-	defer func() {
-		if d != nil {
-			_ = d.Close()
+	const (
+		envChildFlag = "TREEDB_TEST_CRASH_IMMEDIATE_CHECKPOINT_CHILD"
+		envChildDir  = "TREEDB_TEST_CRASH_IMMEDIATE_CHECKPOINT_DIR"
+		numBatches   = 16
+		keysPerBatch = 16
+	)
+
+	makeOpts := func(dir string) Options {
+		return Options{
+			Dir:                             dir,
+			Durability:                      DurabilityWALOnRelaxed,
+			CommandWAL:                      true,
+			WALMaxSegmentBytes:              64 << 10,
+			FreshRelaxedStandaloneWALStream: true,
+			IndexOuterLeavesInValueLog:      true,
+			DisableBackgroundPrune:          true,
+			ValueLog: ValueLogOptions{
+				PointerThreshold: 1 << 20,
+			},
 		}
-	}()
-
-	const numBatches = 16
-	const keysPerBatch = 16
-	seedRelaxedRotatedCommandWAL(t, d, numBatches, keysPerBatch, 'a')
-
-	// Close the checkpoint prefix with immediate-cleanup options WITHOUT
-	// unlinking covered segments (simulating a pinned segment or crash before
-	// cleanup runs). The final segment containing frontier MUST be synced as a
-	// durable same-lane anchor so recovery succeeds cleanly.
-	syncsBefore := commandWALFileSyncCalls(t, d)
-	if err := d.CheckpointForImmediateCommandWALCleanup(); err != nil {
-		t.Fatalf("CheckpointForImmediateCommandWALCleanup: %v", err)
-	}
-	syncsAfter := commandWALFileSyncCalls(t, d)
-	if syncsAfter <= syncsBefore {
-		t.Fatalf("expected CheckpointForImmediateCommandWALCleanup to sync durable recovery anchor: before=%d after=%d", syncsBefore, syncsAfter)
 	}
 
-	if err := d.Close(); err != nil {
-		t.Fatalf("Close: %v", err)
-	}
-	d = nil
+	if os.Getenv(envChildFlag) == "1" {
+		dir := os.Getenv(envChildDir)
+		d, err := Open(makeOpts(dir))
+		if err != nil {
+			t.Fatalf("child Open: %v", err)
+		}
+		seedRelaxedRotatedCommandWAL(t, d, numBatches, keysPerBatch, 'a')
+		// Converge both durable root slots so durableRootAppliedCommandLSN covers
+		// the earlier rotated segments, letting CheckpointForImmediateCommandWALCleanup
+		// skip syncing earlier covered segments while syncing the final anchor.
+		frontier := d.CommandWALNextLSN() - 1
+		if got := waitForDurableRootThroughVisible7055(t, d); got < frontier {
+			t.Fatalf("child durableRootAppliedCommandLSN=%d want >= %d", got, frontier)
+		}
 
-	reopened, err := Open(opts)
+		tokens, err := d.commandWALDebt.rotationFileViewThrough(frontier)
+		if err != nil {
+			t.Fatalf("child rotationFileViewThrough: %v", err)
+		}
+		if len(tokens) < 2 {
+			t.Fatalf("child expected >= 2 rotated WAL tokens before checkpoint, got %d", len(tokens))
+		}
+		// rotationFileViewThrough returns rotated segments in rotation order:
+		// the final token is the per-lane recovery anchor and earlier tokens are
+		// superseded covered segments.
+		anchorToken := tokens[len(tokens)-1]
+		earlierTokens := tokens[:len(tokens)-1]
+
+		synced := make(map[string]int, len(tokens))
+		d.commandWALDebt.testObserveRotationFileSync = func(tok *rootpublication.StableResourceToken) {
+			synced[tok.ResourceID()]++
+		}
+		if err := d.CheckpointForImmediateCommandWALCleanup(); err != nil {
+			t.Fatalf("child CheckpointForImmediateCommandWALCleanup: %v", err)
+		}
+		if synced[anchorToken.ResourceID()] == 0 {
+			t.Fatalf("child expected CheckpointForImmediateCommandWALCleanup to sync recovery anchor %s", anchorToken.ResourceID())
+		}
+		skippedEarlier := 0
+		for _, tok := range earlierTokens {
+			if synced[tok.ResourceID()] == 0 {
+				skippedEarlier++
+			}
+		}
+		if skippedEarlier == 0 {
+			t.Fatalf("child expected CheckpointForImmediateCommandWALCleanup to skip syncing at least one earlier covered segment (earlier=%d)", len(earlierTokens))
+		}
+		// Exit immediately WITHOUT calling d.Close() so Close cannot run
+		// covered-segment cleanup before the parent inspects the WAL namespace
+		// and reopens from the crashed post-checkpoint state.
+		os.Exit(0)
+	}
+
+	dir := t.TempDir()
+	cmd := exec.Command(os.Args[0], "-test.run=^TestCloseCommandWALCheckpointPrefixPreservesDurableAnchorWhenCleanupDeclines$")
+	cmd.Env = append(os.Environ(), envChildFlag+"=1", envChildDir+"="+dir)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("crash-exit child failed: %v\n%s", err, string(out))
+	}
+
+	// Verify covered rotated WAL segments remain on disk (Close did not clean them).
+	segs, err := listWALSegments(dir)
 	if err != nil {
-		t.Fatalf("Reopen after immediate-cleanup checkpoint with retained covered segments: %v", err)
+		t.Fatalf("listWALSegments(%s): %v", dir, err)
+	}
+	cmdSegs := 0
+	for _, seg := range segs {
+		if !seg.valueLog && isCommandWALLaneSegment(seg) && strings.HasPrefix(filepath.Base(seg.path), "commit-") {
+			cmdSegs++
+		}
+	}
+	if cmdSegs < 3 {
+		t.Fatalf("expected >= 3 command WAL segments retained on disk after crash-exit before cleanup, got %d", cmdSegs)
+	}
+
+	reopened, err := Open(makeOpts(dir))
+	if err != nil {
+		t.Fatalf("Reopen after immediate-cleanup checkpoint crash with retained covered segments: %v", err)
 	}
 	defer reopened.Close()
 	for idx := 0; idx < numBatches*keysPerBatch; idx++ {

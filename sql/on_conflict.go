@@ -1873,7 +1873,7 @@ func execInsertOnConflictInTxWithTargetInner(
 								}
 							}
 						}
-						if rc.Type == collections.RowColJSON && rc.ArrayElementType == "" && op.Val.Kind == query.KindString && onConflictExprIsJSON(dc, assign.Value) {
+						if rc.Type == collections.RowColJSON && rc.ArrayElementType == "" && op.Val.Kind == query.KindString && onConflictExprIsJSON(dc, stmt.Table, assign.Value) {
 							if quoted, mErr := json.Marshal(op.Val.AsString()); mErr == nil {
 								op.Val = query.StringValue(string(quoted))
 								evaluatedVals[aIdx] = op.Val
@@ -2301,21 +2301,22 @@ func buildOnConflictEvalTable(table string, existing, excluded map[string]query.
 // normalizeOnConflictExpr rewrites case variations of EXCLUDED.<col> and
 // <TABLE>.<col> prefixes to lowercase ("excluded.<col>", "<table>.<col>") so
 // memTable.resolvePath matches them regardless of SQL identifier casing.
-func onConflictExprIsJSON(dc *collections.DocumentConstraints, expr Expr) bool {
+func onConflictExprIsJSON(dc *collections.DocumentConstraints, table string, expr Expr) bool {
 	if dc == nil {
 		return false
 	}
+	bareTable := bareTableQualifier(table)
 	return exprIsJSON(expr, func(id *IdentExpr) bool {
 		if len(id.Parts) == 0 {
 			return false
 		}
-		quoted := false
-		if len(id.Parts) >= 2 {
-			quoted = len(id.quotedParts) > 1 && id.quotedParts[1]
-		} else {
-			quoted = len(id.quotedParts) > 0 && id.quotedParts[0]
+		colIdx := 0
+		if len(id.Parts) >= 2 && (strings.EqualFold(id.Parts[0], "excluded") ||
+			(table != "" && (strings.EqualFold(id.Parts[0], table) || strings.EqualFold(id.Parts[0], bareTable)))) {
+			colIdx = 1
 		}
-		field := resolveDocAssignmentColumn(dc, id.Parts[len(id.Parts)-1], quoted)
+		quoted := len(id.quotedParts) > colIdx && id.quotedParts[colIdx]
+		field := resolveDocAssignmentColumn(dc, id.Parts[colIdx], quoted)
 		col, _, ok := docConstraintsColumnByName(dc, field)
 		return ok && col.Type == collections.RowColJSON && col.ToRowColumnDef().ArrayElementType == ""
 	})

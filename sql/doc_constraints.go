@@ -125,6 +125,20 @@ func memTableColIsJSON(tbl *memTable, id *IdentExpr) bool {
 	if !ok && len(id.Parts) == 1 {
 		slot, ok = tbl.colIndex[strings.ToLower(id.Parts[0])]
 	}
+	if !ok && len(id.Parts) >= 2 {
+		if s, found := tbl.colIndex[id.Parts[0]]; found {
+			slot, ok = s, true
+		} else if s, found := tbl.colIndex[strings.ToLower(id.Parts[0])]; found {
+			slot, ok = s, true
+		} else {
+			qualCol := id.Parts[0] + "." + id.Parts[1]
+			if s, found := tbl.colIndex[qualCol]; found {
+				slot, ok = s, true
+			} else if s, found := tbl.colIndex[strings.ToLower(qualCol)]; found {
+				slot, ok = s, true
+			}
+		}
+	}
 	if !ok || slot < 0 {
 		return false
 	}

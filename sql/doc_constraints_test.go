@@ -2331,6 +2331,37 @@ func TestDocConstraintsReviewRound2(t *testing.T) {
 			if err := db.QueryRowContext(ctx, `SELECT v FROM flt_ovf WHERE id = 1`).Scan(&gotFlt); err != nil || gotFlt != 1e308 || math.IsInf(gotFlt, 0) {
 				t.Fatalf("flt_ovf.v after failed overflow = %v err=%v, want 1e308", gotFlt, err)
 			}
+
+			// #44 (Codex P2 PRRT_kwDOWSOVKs7J19MX): Preserve JSON scalar types when copying nested upsert / UPDATE FROM paths.
+			for _, tc44 := range []struct {
+				sql  string
+				want string
+			}{
+				{`INSERT INTO oc_json (id, payload, note) VALUES (1, '{"x":"123"}', 'x') ON CONFLICT (id) DO UPDATE SET payload = EXCLUDED.payload.x`, `"123"`},
+				{`INSERT INTO oc_json (id, payload, note) VALUES (1, '{"x":"hello"}', 'x') ON CONFLICT (id) DO UPDATE SET payload = EXCLUDED.payload.x`, `"hello"`},
+				{`INSERT INTO oc_json (id, payload, note) VALUES (1, '{"x":123}', 'x') ON CONFLICT (id) DO UPDATE SET payload = EXCLUDED.payload.x`, `123`},
+				{`INSERT INTO oc_json (id, payload, note) VALUES (1, '{"x":{"k":"v"}}', 'x') ON CONFLICT (id) DO UPDATE SET payload = EXCLUDED.payload.x`, `{"k":"v"}`},
+				{`INSERT INTO oc_json (id, payload, note) VALUES (1, '{"a":{"b":"123"}}', 'x') ON CONFLICT (id) DO UPDATE SET payload = EXCLUDED.payload.a.b`, `"123"`},
+				{`INSERT INTO oc_json (id, payload, note) VALUES (1, '{"a":{"b":"hello"}}', 'x') ON CONFLICT (id) DO UPDATE SET payload = EXCLUDED.payload.a.b`, `"hello"`},
+				{`INSERT INTO oc_json (id, payload, note) VALUES (1, '{"x":"123"}', 'x') ON CONFLICT (id) DO UPDATE SET payload = COALESCE(EXCLUDED.payload.x, payload)`, `"123"`},
+			} {
+				if _, err := db.ExecContext(ctx, tc44.sql); err != nil {
+					t.Fatalf("nested upsert %s: %v", tc44.sql, err)
+				}
+				if got := readPayload(1); got != tc44.want {
+					t.Fatalf("nested upsert %s got %s, want %s", tc44.sql, got, tc44.want)
+				}
+			}
+			// Also verify sibling UPDATE ... FROM nested path (src.payload.x).
+			if _, err := db.ExecContext(ctx, `INSERT INTO oc_json (id, payload, note) VALUES (40, '{"x":"123"}', 'x')`); err != nil {
+				t.Fatalf("seed oc_json 40: %v", err)
+			}
+			if _, err := db.ExecContext(ctx, `UPDATE oc_json AS dst SET payload = src.payload.x FROM oc_json AS src WHERE dst.id = 1 AND src.id = 40`); err != nil {
+				t.Fatalf("UPDATE FROM src.payload.x: %v", err)
+			}
+			if got := readPayload(1); got != `"123"` {
+				t.Fatalf("UPDATE FROM src.payload.x got %s, want \"123\"", got)
+			}
 		})
 	}
 }

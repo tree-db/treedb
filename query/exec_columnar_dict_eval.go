@@ -563,6 +563,11 @@ func buildDictPredLUT(col *collections.ProjectedColumnSlice, p *columnarFastPred
 	if dictLen == 0 {
 		return 0
 	}
+	if col.DictImmutable && (p.kind == colPredDictLike || p.kind == colPredDictMultiLike) {
+		if hits, ok := tryBuildDictPredLUTWithTrigram(col, p, lut, dictLen); ok {
+			return hits
+		}
+	}
 	// Contiguous-arena SIMD fast paths when DictArena + DictOffsets are present.
 	if len(col.DictOffsets) == dictLen+1 {
 		if p.kind == colPredDictLike && !p.caseInsensitive {

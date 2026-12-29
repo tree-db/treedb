@@ -13939,11 +13939,22 @@ func tryLocalPreAggDenseI64I64DictCountStar[C1, C2 ~int64 | ~uint32](
 			}
 		} else {
 			k1s := c1.Int64s
+			useI8Fallback := k1IsLUT && len(lutI8) > 0 && !w.extractI8HasNull[1]
+			uLutFallback := uLut
+			if useI8Fallback {
+				uLutFallback = uint32(len(lutI8))
+			}
 			readK1 := func(r int) (int64, uint8) {
 				if !k1IsLUT {
 					return k1s[r], 0
 				}
 				uc1 := uint32(k1Codes[r])
+				if useI8Fallback {
+					if uc1 < uLutFallback {
+						return int64(lutI8[uc1]), 0
+					}
+					return 0, 2
+				}
 				if uc1 < uLut && (!lutHasNull || lutNulls[uc1] == 0) {
 					return lutVals[uc1], 0
 				}
@@ -15626,27 +15637,27 @@ func (cp *CompiledPlan) partitionBatchRadix(
 		w.extractI8HasNull[i] = false
 		src := plan.intKeys[i]
 		if src.isExtract && src.isStrExtract {
-			if i == 1 && plan.shape == radixShapeInt64Int64String && plan.countStarOnly &&
+			if i == 1 && !filtered && batch.Visible == nil &&
+				plan.shape == radixShapeInt64Int64String && plan.countStarOnly && plan.packHashMask &&
 				src.extractField >= extractFieldMonth && src.extractField <= extractFieldSecond {
-				okI8, hn := prepareExtractLUTI8(&batch.Columns[src.colSlot], src.extractField, &w.extractValsI8[i])
-				if okI8 {
-					w.extractI8HasNull[i] = hn
-					if !hn && batch.Visible == nil {
-						// Fast compact []int8 LUT only (9x smaller, L2-resident) when no fallback path needs []int64.
-						sc := &batch.Columns[plan.strKeySlot]
-						c0 := &batch.Columns[plan.intKeys[0].colSlot]
-						c1 := &batch.Columns[src.colSlot]
-						if !plan.intKeys[0].isComputed() && c0.Valid == nil && c0.Missing == nil &&
-							c1.Valid == nil && c1.Missing == nil &&
-							sc.Valid == nil && sc.Missing == nil &&
-							radixDictLen(sc) > 0 {
-							hasExtLUT[i] = true
-							continue
-						}
+				sc := &batch.Columns[plan.strKeySlot]
+				c0 := &batch.Columns[plan.intKeys[0].colSlot]
+				c1 := &batch.Columns[src.colSlot]
+				if !plan.intKeys[0].isComputed() &&
+					c0.Valid == nil && c0.Missing == nil && len(c0.Int64s) >= batch.Rows &&
+					c1.Valid == nil && c1.Missing == nil && (len(c1.DictCodesU32) >= batch.Rows || len(c1.DictCodes) >= batch.Rows) &&
+					sc.Valid == nil && sc.Missing == nil && radixDictLen(sc) > 0 && (len(sc.DictCodesU32) >= batch.Rows || len(sc.DictCodes) >= batch.Rows) {
+					okI8, hn := prepareExtractLUTI8(c1, src.extractField, &w.extractValsI8[i])
+					if okI8 && !hn {
+						w.extractI8HasNull[i] = false
+						w.extractVals[i] = w.extractVals[i][:0]
+						w.extractNull[i] = w.extractNull[i][:0]
+						hasExtLUT[i] = true
+						continue
 					}
+					w.extractValsI8[i] = w.extractValsI8[i][:0]
+					w.extractI8HasNull[i] = false
 				}
-				w.extractValsI8[i] = w.extractValsI8[i][:0]
-				w.extractI8HasNull[i] = false
 			}
 			hasExtLUT[i] = prepareExtractLUT(
 				&batch.Columns[src.colSlot],
@@ -17518,7 +17529,12 @@ func scatterDenseI64I64StrCodes[C1, C2 ~int64 | ~uint32](
 						c1Code := uint32(k1Codes[r])
 						uc := uint32(strCodes[r])
 						if c1Code < uLut && uc < uFlat {
-							k1 := lutVals[c1Code]
+							var k1 int64
+							if useLutI8 {
+								k1 = int64(lutValsI8[c1Code])
+							} else {
+								k1 = lutVals[c1Code]
+							}
 							strHash := refHashes[uc]
 							h := radixMixI64I64Str0(k0, k1, strHash)
 							partIdx := int(h >> shift)
@@ -17546,7 +17562,11 @@ func scatterDenseI64I64StrCodes[C1, C2 ~int64 | ~uint32](
 						var k1 int64
 						var keyMask uint8
 						if c1Code < uLut {
-							k1 = lutVals[c1Code]
+							if useLutI8 {
+								k1 = int64(lutValsI8[c1Code])
+							} else {
+								k1 = lutVals[c1Code]
+							}
 						} else {
 							keyMask = 2
 						}
@@ -17624,8 +17644,12 @@ func scatterDenseI64I64StrCodes[C1, C2 ~int64 | ~uint32](
 						var k1 int64
 						var keyMask uint8
 						c1Code := uint32(k1Codes[r])
-						if c1Code < uLut && (!lutHasNull || lutNulls[c1Code] == 0) {
-							k1 = lutVals[c1Code]
+						if c1Code < uLut && (useLutI8 || !lutHasNull || lutNulls[c1Code] == 0) {
+							if useLutI8 {
+								k1 = int64(lutValsI8[c1Code])
+							} else {
+								k1 = lutVals[c1Code]
+							}
 						} else {
 							keyMask = 2
 						}
@@ -17775,7 +17799,12 @@ func scatterDenseI64I64StrCodes[C1, C2 ~int64 | ~uint32](
 				c1Code := uint32(k1Codes[r])
 				uc := uint32(strCodes[r])
 				if c1Code < uLut && uc < uDict {
-					k1 := lutVals[c1Code]
+					var k1 int64
+					if useLutI8 {
+						k1 = int64(lutValsI8[c1Code])
+					} else {
+						k1 = lutVals[c1Code]
+					}
 					sStart := dictOffsets[uc]
 					sEnd := dictOffsets[uc+1]
 					strLen := int(sEnd - sStart)
@@ -17822,7 +17851,11 @@ func scatterDenseI64I64StrCodes[C1, C2 ~int64 | ~uint32](
 				var k1 int64
 				var keyMask uint8
 				if c1Code < uLut {
-					k1 = lutVals[c1Code]
+					if useLutI8 {
+						k1 = int64(lutValsI8[c1Code])
+					} else {
+						k1 = lutVals[c1Code]
+					}
 				} else {
 					keyMask = 2
 				}
@@ -17896,8 +17929,12 @@ func scatterDenseI64I64StrCodes[C1, C2 ~int64 | ~uint32](
 				var k1 int64
 				var keyMask uint8
 				c1Code := uint32(k1Codes[r])
-				if c1Code < uLut && (!lutHasNull || lutNulls[c1Code] == 0) {
-					k1 = lutVals[c1Code]
+				if c1Code < uLut && (useLutI8 || !lutHasNull || lutNulls[c1Code] == 0) {
+					if useLutI8 {
+						k1 = int64(lutValsI8[c1Code])
+					} else {
+						k1 = lutVals[c1Code]
+					}
 				} else {
 					keyMask = 2
 				}
@@ -18055,8 +18092,12 @@ func scatterDenseI64I64StrCodes[C1, C2 ~int64 | ~uint32](
 			var keyMask uint8
 			if k1IsLUT {
 				c1Code := uint32(k1Codes[r])
-				if c1Code < uLut && (!lutHasNull || lutNulls[c1Code] == 0) {
-					k1 = lutVals[c1Code]
+				if c1Code < uLut && (useLutI8 || !lutHasNull || lutNulls[c1Code] == 0) {
+					if useLutI8 {
+						k1 = int64(lutValsI8[c1Code])
+					} else {
+						k1 = lutVals[c1Code]
+					}
 				} else {
 					keyMask = 2
 				}

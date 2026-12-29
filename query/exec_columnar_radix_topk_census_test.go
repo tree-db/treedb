@@ -395,6 +395,27 @@ func TestRadixTopKCensus_I64Str_I64I64Str_And_Int64PairPackedI32Parity(t *testin
 			},
 		},
 		{
+			name: "Q18_I64I64Str_extract_minute_filtered",
+			plan: QueryPlan{
+				Filter: Neq(Field("SearchPhrase"), Lit(StringValue(""))),
+				GroupBy: &GroupBySpec{
+					Keys: []NamedExpr{
+						{Name: "UserID", Expr: Field("UserID")},
+						{Name: "m", Expr: extractMinute},
+						{Name: "SearchPhrase", Expr: Field("SearchPhrase")},
+					},
+					Aggs: []AggSpec{{Name: "c", Op: AggCountStar}},
+				},
+				OrderBy: []OrderBySpec{
+					{Expr: Field("c"), Desc: true},
+					{Expr: Field("UserID"), Desc: false},
+					{Expr: Field("m"), Desc: false},
+					{Expr: Field("SearchPhrase"), Desc: false},
+				},
+				Limit: 10,
+			},
+		},
+		{
 			name: "Q32_Int64Pair_packedI32_and_overflow_with_tiebreak",
 			plan: QueryPlan{
 				GroupBy: &GroupBySpec{
@@ -501,6 +522,21 @@ func TestRadixTopKCensus_I64Str_I64I64Str_And_Int64PairPackedI32Parity(t *testin
 			}
 			if got.Stats.GroupsCreated != ref.Stats.GroupsCreated {
 				t.Fatalf("%s: GroupsCreated got=%d want=%d", tc.name, got.Stats.GroupsCreated, ref.Stats.GroupsCreated)
+			}
+			// Also verify parity when dict-ref scattering is disabled (exercises inline flat/DictBytes scatter fallback).
+			if tc.name == "Q18_I64I64Str_extract_minute_with_tiebreak" || tc.name == "Q18_I64I64Str_extract_minute_filtered" {
+				radixDictRefForceDisable.Store(true)
+				cpInline, err := Compile(col, mgr, tc.plan, opts)
+				if err != nil {
+					radixDictRefForceDisable.Store(false)
+					t.Fatalf("compile inline: %v", err)
+				}
+				gotInline, err := cpInline.Execute(ctx)
+				radixDictRefForceDisable.Store(false)
+				if err != nil {
+					t.Fatalf("exec inline: %v", err)
+				}
+				assertRowsExactMatch(t, tc.name+"/inline", gotInline.Rows, ref.Rows, true)
 			}
 		})
 	}

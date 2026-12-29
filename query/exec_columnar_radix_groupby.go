@@ -1856,6 +1856,9 @@ func copyShortPtr(dst, src unsafe.Pointer, n int) {
 // radixSelChunkCap returns the per-worker row-selection chunk capacity used by
 // bounded no-LUT/generic filter fallbacks when a query memory budget is active.
 // Returning 0 indicates an unbounded query (no MaxMemoryBytes configured).
+// Returning -1 indicates that even 1 index per worker exceeds the bounded
+// selection sub-budget (maxMem/8), so the caller must reduce worker concurrency
+// or reject the query with ErrMemoryLimitExceeded.
 func radixSelChunkCap(maxMem int64, workers int) int {
 	if maxMem <= 0 {
 		return 0
@@ -1864,15 +1867,43 @@ func radixSelChunkCap(maxMem int64, workers int) int {
 		workers = 1
 	}
 	const intBytes = int64(unsafe.Sizeof(int(0)))
-	perWorkerSelBytes := maxMem / int64(8*workers)
+	perWorkerSelBytes := (maxMem / 8) / int64(workers)
 	capRows := int(perWorkerSelBytes / intBytes)
-	if capRows < 16 {
-		return 16
+	if capRows < 1 {
+		return -1
 	}
 	if capRows > 4096 {
 		return 4096
 	}
 	return capRows
+}
+
+// planRadixSelectionBudget reserves bounded Phase-1 selection-buffer memory
+// from maxMem/8 and clamps worker concurrency when needed so total per-worker
+// selection slices never exceed the query memory budget.
+func planRadixSelectionBudget(maxMem int64, workers int, needsSelection bool) (effWorkers int, selChunkCap int, selMemCap int64, err error) {
+	if workers < 1 {
+		workers = 1
+	}
+	if maxMem <= 0 || !needsSelection {
+		return workers, 0, 0, nil
+	}
+	const intBytes = int64(unsafe.Sizeof(int(0)))
+	selBudget := maxMem / 8
+	maxWorkers := int(selBudget / intBytes)
+	if maxWorkers < 1 {
+		return 0, 0, 0, ErrMemoryLimitExceeded
+	}
+	effWorkers = workers
+	if effWorkers > maxWorkers {
+		effWorkers = maxWorkers
+	}
+	selChunkCap = radixSelChunkCap(maxMem, effWorkers)
+	if selChunkCap < 1 {
+		return 0, 0, 0, ErrMemoryLimitExceeded
+	}
+	selMemCap = int64(effWorkers) * int64(selChunkCap) * intBytes
+	return effWorkers, selChunkCap, selMemCap, nil
 }
 
 // emitVisibleRowChunks streams every visible row index in batch to flush in
@@ -3424,6 +3455,23 @@ func (w *radixPhase1Worker) scatterDenseInt64Pair5U64Filtered(
 		return nil
 	}
 	cursors := w.initRec5Cursors(partLimit)
+	err := w.scatterDenseInt64Pair5U64FilteredWithCursors(ctx, k0s, k1s, v0s, v1s, matched, shift, partLimit, store, cursors)
+	w.syncRec5Cursors(cursors)
+	return err
+}
+
+func (w *radixPhase1Worker) scatterDenseInt64Pair5U64FilteredWithCursors(
+	ctx context.Context,
+	k0s, k1s, v0s, v1s []int64,
+	matched []int,
+	shift uint,
+	partLimit int,
+	store *radixSpillStore,
+	cursors []radixRec5Cursor,
+) error {
+	if len(matched) == 0 || partLimit <= 0 {
+		return nil
+	}
 	cursorBase := unsafe.Pointer(unsafe.SliceData(cursors))
 	numParts := 1 << (64 - shift)
 	checkLimit := partLimit < numParts
@@ -3431,7 +3479,6 @@ func (w *radixPhase1Worker) scatterDenseInt64Pair5U64Filtered(
 
 	for blk := 0; blk < len(matched); blk += 4096 {
 		if err := ctx.Err(); err != nil {
-			w.syncRec5Cursors(cursors)
 			return err
 		}
 		blkEnd := min(blk+4096, len(matched))
@@ -3445,7 +3492,6 @@ func (w *radixPhase1Worker) scatterDenseInt64Pair5U64Filtered(
 				off := c.off
 				if off+40 > c.cap {
 					if err := w.refillRec5Cursor(partIdx, c, store); err != nil {
-						w.syncRec5Cursors(cursors)
 						return err
 					}
 					off = c.off
@@ -3471,7 +3517,6 @@ func (w *radixPhase1Worker) scatterDenseInt64Pair5U64Filtered(
 				off := c.off
 				if off+40 > c.cap {
 					if err := w.refillRec5Cursor(partIdx, c, store); err != nil {
-						w.syncRec5Cursors(cursors)
 						return err
 					}
 					off = c.off
@@ -3486,7 +3531,6 @@ func (w *radixPhase1Worker) scatterDenseInt64Pair5U64Filtered(
 			}
 		}
 	}
-	w.syncRec5Cursors(cursors)
 	return nil
 }
 
@@ -3952,6 +3996,24 @@ func (w *radixPhase1Worker) scatterDenseInt64Pair5U64RLEFiltered(
 		return nil
 	}
 	cursors := w.initVarCursors(partLimit)
+	err := w.scatterDenseInt64Pair5U64RLEFilteredWithCursors(ctx, k0s, k1s, v0s, v1s, matched, shift, partLimit, preFlag, store, cursors)
+	w.syncVarCursors(cursors)
+	return err
+}
+
+func (w *radixPhase1Worker) scatterDenseInt64Pair5U64RLEFilteredWithCursors(
+	ctx context.Context,
+	k0s, k1s, v0s, v1s []int64,
+	matched []int,
+	shift uint,
+	partLimit int,
+	preFlag byte,
+	store *radixSpillStore,
+	cursors []radixVarCursor,
+) error {
+	if len(matched) == 0 || partLimit <= 0 {
+		return nil
+	}
 	cursorBase := unsafe.Pointer(unsafe.SliceData(cursors))
 	numParts := 1 << (64 - shift)
 	checkLimit := partLimit < numParts
@@ -4088,7 +4150,6 @@ func (w *radixPhase1Worker) scatterDenseInt64Pair5U64RLEFiltered(
 		for blk := 1; blk < len(matched); blk += 4096 {
 			if blk > 1 {
 				if err := ctx.Err(); err != nil {
-					w.syncVarCursors(cursors)
 					return err
 				}
 			}
@@ -4113,7 +4174,6 @@ func (w *radixPhase1Worker) scatterDenseInt64Pair5U64RLEFiltered(
 				if runCount == 1 {
 					if ((uint64(runSum0)+0x80000000)|(uint64(runSum1)+0x80000000))>>32 != 0 {
 						if err := emitWide5(partIdx, h, prevK0, prevK1, runSum0, runSum1); err != nil {
-							w.syncVarCursors(cursors)
 							return err
 						}
 					} else {
@@ -4131,7 +4191,6 @@ func (w *radixPhase1Worker) scatterDenseInt64Pair5U64RLEFiltered(
 						stageLen[sb] = uint16(n)
 						if n == l1SuperBucketCap {
 							if err := flushSuper(sb); err != nil {
-								w.syncVarCursors(cursors)
 								return err
 							}
 						}
@@ -4141,7 +4200,6 @@ func (w *radixPhase1Worker) scatterDenseInt64Pair5U64RLEFiltered(
 					off := c.off
 					if uint64(80) > uint64(c.cap-off) {
 						if err := w.refillVarCursor(partIdx, c, 80, store); err != nil {
-							w.syncVarCursors(cursors)
 							return err
 						}
 						off = c.off
@@ -4169,22 +4227,18 @@ func (w *radixPhase1Worker) scatterDenseInt64Pair5U64RLEFiltered(
 		}
 		for sb := 0; sb < l1SuperBuckets; sb++ {
 			if err := flushSuper(sb); err != nil {
-				w.syncVarCursors(cursors)
 				return err
 			}
 		}
 		if err := emitRun(prevK0, prevK1, runCount, runSum0, runSum1); err != nil {
-			w.syncVarCursors(cursors)
 			return err
 		}
-		w.syncVarCursors(cursors)
 		return nil
 	}
 
 	for blk := 1; blk < len(matched); blk += 4096 {
 		if blk > 1 {
 			if err := ctx.Err(); err != nil {
-				w.syncVarCursors(cursors)
 				return err
 			}
 		}
@@ -4205,7 +4259,6 @@ func (w *radixPhase1Worker) scatterDenseInt64Pair5U64RLEFiltered(
 				}
 			}
 			if err := emitRun(prevK0, prevK1, runCount, runSum0, runSum1); err != nil {
-				w.syncVarCursors(cursors)
 				return err
 			}
 			prevK0 = k0
@@ -4216,10 +4269,8 @@ func (w *radixPhase1Worker) scatterDenseInt64Pair5U64RLEFiltered(
 		}
 	}
 	if err := emitRun(prevK0, prevK1, runCount, runSum0, runSum1); err != nil {
-		w.syncVarCursors(cursors)
 		return err
 	}
-	w.syncVarCursors(cursors)
 	return nil
 }
 
@@ -14912,10 +14963,7 @@ func (cp *CompiledPlan) tryLocalPreAggBatch(
 	// Local pre-aggregation is about to aggregate and may flush into w.bufs;
 	// finalize and invalidate any batch-scoped raw int64 scatter cursors first
 	// so open raw blocks are never overwritten or invalidated.
-	if preparedLUTs != nil && preparedLUTs.rawI64Cursors != nil {
-		w.syncRawI64Cursors(preparedLUTs.rawI64Cursors)
-		preparedLUTs.rawI64Cursors = nil
-	}
+	preparedLUTs.syncOpenScatterCursors(w)
 
 	unallocatedLP := (lp.isFlatI64 && cap(lp.flatI64) == 0) || (!lp.isFlatI64 && cap(lp.slotMeta) == 0)
 	if unallocatedLP {
@@ -16275,10 +16323,30 @@ type radixBatchComputedLUTs struct {
 	deferDictFlush    bool
 	deferRawI64Sync   bool
 	rawI64Cursors     []radixRec5Cursor
+	pair5Cursors      []radixRec5Cursor
+	pair5VarCursors   []radixVarCursor
 	dictPreAggChecked bool
 	skipDictPreAgg    bool
 	hasExtLUT         [2]bool
 	extLUTHasNull     [2]bool
+}
+
+func (b *radixBatchComputedLUTs) syncOpenScatterCursors(w *radixPhase1Worker) {
+	if b == nil || w == nil {
+		return
+	}
+	if b.rawI64Cursors != nil {
+		w.syncRawI64Cursors(b.rawI64Cursors)
+		b.rawI64Cursors = nil
+	}
+	if b.pair5Cursors != nil {
+		w.syncRec5Cursors(b.pair5Cursors)
+		b.pair5Cursors = nil
+	}
+	if b.pair5VarCursors != nil {
+		w.syncVarCursors(b.pair5VarCursors)
+		b.pair5VarCursors = nil
+	}
 }
 
 func prepareRadixBatchComputedLUTs(
@@ -17107,9 +17175,23 @@ func (cp *CompiledPlan) partitionBatchRadixWithLUTs(
 					plan.preAggFixedBytes == 80 && plan.preAggBit != 0
 				if filtered {
 					if useRLE5U64 && len(matched) > 0 {
+						if preparedLUTs != nil && preparedLUTs.deferRawI64Sync {
+							if preparedLUTs.pair5VarCursors == nil {
+								preparedLUTs.syncOpenScatterCursors(w)
+								preparedLUTs.pair5VarCursors = w.initVarCursors(partLimit)
+							}
+							return w.scatterDenseInt64Pair5U64RLEFilteredWithCursors(ctx, k0s, k1s, v0s, v1s, matched, shift, partLimit, byte(plan.preAggBit), store, preparedLUTs.pair5VarCursors)
+						}
 						return w.scatterDenseInt64Pair5U64RLEFiltered(ctx, k0s, k1s, v0s, v1s, matched, shift, partLimit, byte(plan.preAggBit), store)
 					}
 					if radixNativeLE && len(matched) > 0 {
+						if preparedLUTs != nil && preparedLUTs.deferRawI64Sync {
+							if preparedLUTs.pair5Cursors == nil {
+								preparedLUTs.syncOpenScatterCursors(w)
+								preparedLUTs.pair5Cursors = w.initRec5Cursors(partLimit)
+							}
+							return w.scatterDenseInt64Pair5U64FilteredWithCursors(ctx, k0s, k1s, v0s, v1s, matched, shift, partLimit, store, preparedLUTs.pair5Cursors)
+						}
 						return w.scatterDenseInt64Pair5U64Filtered(ctx, k0s, k1s, v0s, v1s, matched, shift, partLimit, store)
 					}
 					for blk := 0; blk < len(matched); blk += 4096 {
@@ -19469,6 +19551,23 @@ func (cp *CompiledPlan) execRadixGroupByPass(
 		}
 	}
 
+	needsSelection := cp.filterExpr != nil || useLeadingKeySample
+	var selChunkCap int
+	var selMemCap int64
+	workers, selChunkCap, selMemCap, err := planRadixSelectionBudget(maxMem, workers, needsSelection)
+	if err != nil {
+		return nil, false, false, err
+	}
+	if selMemCap > 0 && store.spillTrigger > 0 {
+		if reduced := store.spillTrigger - selMemCap; reduced >= 4096 {
+			store.spillTrigger = reduced
+		} else if maxMem/4 >= 1024 {
+			store.spillTrigger = maxMem / 4
+		} else {
+			store.spillTrigger = 1024
+		}
+	}
+
 	// Phase 1: Parallel scan & radix partitioning into hash-disjoint partitions.
 	var (
 		scanCount   atomic.Int64
@@ -19483,20 +19582,21 @@ func (cp *CompiledPlan) execRadixGroupByPass(
 		}
 	}()
 
-	zeroCopyMaxSlab := chooseRadixZeroCopyMaxSlabWithReserved(workers, activeParts, maxMem, store.spillTrigger, dictPinCap+lutMemCap)
+	phase1Reserved := dictPinCap + lutMemCap + selMemCap
+	zeroCopyMaxSlab := chooseRadixZeroCopyMaxSlabWithReserved(workers, activeParts, maxMem, store.spillTrigger, phase1Reserved)
 	if maxMem > 0 && zeroCopyMaxSlab == 0 {
 		// Compact staging can consume up to maxMem/4 (exceeding the 256 MiB
 		// zero-copy staging cap on very high worker counts); reserve actual
-		// compact-staging capacity + pinned dict cap + LUT cap + headroom before spilling.
+		// compact-staging capacity + pinned dict cap + LUT cap + selection cap + headroom before spilling.
 		compactStaging := int64(workers) * int64(activeParts) * int64(workerBufBytes)
-		reserve := compactStaging + dictPinCap + lutMemCap + maxMem/8
+		reserve := compactStaging + phase1Reserved + maxMem/8
 		if minReserve := int64(2) * radixMaxZeroCopyWorkerBudgetBytes; reserve < minReserve {
 			reserve = minReserve
 		}
 		if maxTrigger := maxMem - reserve; maxTrigger < store.spillTrigger {
 			minTrigger := maxMem / 2
-			if dictPinCap+lutMemCap > 0 {
-				if adj := minTrigger - dictPinCap - lutMemCap; adj >= 1024 {
+			if phase1Reserved > 0 {
+				if adj := minTrigger - phase1Reserved; adj >= 1024 {
 					minTrigger = adj
 				} else {
 					minTrigger = 1024
@@ -19706,7 +19806,6 @@ func (cp *CompiledPlan) execRadixGroupByPass(
 		if maxMem > 0 {
 			perWorkerPreAggBudget = maxMem / int64(8*workers)
 		}
-		selChunkCap := radixSelChunkCap(maxMem, workers)
 
 		allPredsTrue := hasFastFilter && allColumnarFastPredsAlwaysTrue(batch, fastFilter, cp.opts.NullSemantics)
 		filtered := false
@@ -19834,10 +19933,7 @@ func (cp *CompiledPlan) execRadixGroupByPass(
 				}
 				isCompositeDictPreAgg := plan.shape == radixShapeInt64String || plan.shape == radixShapeInt64Int64String
 				finishChunked := func(chunkErr error) error {
-					if batchComputedLUTs.rawI64Cursors != nil {
-						ws.syncRawI64Cursors(batchComputedLUTs.rawI64Cursors)
-						batchComputedLUTs.rawI64Cursors = nil
-					}
+					batchComputedLUTs.syncOpenScatterCursors(ws)
 					if chunkErr != nil {
 						dictAcc.abort()
 						if isCompositeDictPreAgg && batchComputedLUTs.deferDictFlush && ws.localPreAgg != nil {

@@ -2322,3 +2322,186 @@ func TestRadixChunkedRawI64Scatter_ReusesOpenCursorsAndCoalescesSparseLUTWindows
 		t.Fatalf("totalCount across partitions = %d, want %d (corrupted raw block / pre-agg flush)", totalCount, len(repKeys))
 	}
 }
+
+func TestRadixSelectionBudget_ClampsWorkersAndAccountsZeroCopySlab(t *testing.T) {
+	const intBytes = int64(unsafe.Sizeof(int(0)))
+
+	// 64 workers with 4 KiB budget: total selection slice bytes MUST stay
+	// <= maxMem/8 (512 B), never overridden by a 16-row floor (8 KiB).
+	effW, capRows, selMem, err := planRadixSelectionBudget(4096, 64, true)
+	if err != nil {
+		t.Fatalf("planRadixSelectionBudget(4096, 64): %v", err)
+	}
+	if effW < 1 || effW > 64 || capRows < 1 {
+		t.Fatalf("unexpected effW=%d capRows=%d", effW, capRows)
+	}
+	if selMem != int64(effW)*int64(capRows)*intBytes || selMem > 4096/8 {
+		t.Fatalf("selMem=%d exceeds maxMem/8=%d (effW=%d capRows=%d)", selMem, 4096/8, effW, capRows)
+	}
+
+	// 64 workers with 256 B budget: maxMem/8=32 B fits at most 32/intBytes workers.
+	if raw := radixSelChunkCap(256, 64); raw != -1 {
+		t.Fatalf("radixSelChunkCap(256, 64) = %d, want -1", raw)
+	}
+	effW2, capRows2, selMem2, err := planRadixSelectionBudget(256, 64, true)
+	if err != nil {
+		t.Fatalf("planRadixSelectionBudget(256, 64): %v", err)
+	}
+	wantMaxW := int((256 / 8) / intBytes)
+	if effW2 != wantMaxW || capRows2 != 1 || selMem2 != int64(wantMaxW)*intBytes {
+		t.Fatalf("planRadixSelectionBudget(256, 64) = (effW=%d, cap=%d, mem=%d), want (%d, 1, %d)",
+			effW2, capRows2, selMem2, wantMaxW, int64(wantMaxW)*intBytes)
+	}
+
+	// Budget too small for even 1 selection index returns ErrMemoryLimitExceeded
+	// rather than falling back to 0 (unbounded).
+	if _, _, _, err := planRadixSelectionBudget(intBytes*4, 4, true); !errors.Is(err, ErrMemoryLimitExceeded) {
+		t.Fatalf("planRadixSelectionBudget(tiny) err = %v, want ErrMemoryLimitExceeded", err)
+	}
+
+	// Unbounded or non-selection plans do not clamp workers or reserve selection bytes.
+	if w0, c0, m0, err := planRadixSelectionBudget(0, 16, true); err != nil || w0 != 16 || c0 != 0 || m0 != 0 {
+		t.Fatalf("planRadixSelectionBudget(0, 16, true) = (%d, %d, %d, %v), want (16, 0, 0, nil)", w0, c0, m0, err)
+	}
+	if w0, c0, m0, err := planRadixSelectionBudget(256, 16, false); err != nil || w0 != 16 || c0 != 0 || m0 != 0 {
+		t.Fatalf("planRadixSelectionBudget(256, 16, false) = (%d, %d, %d, %v), want (16, 0, 0, nil)", w0, c0, m0, err)
+	}
+}
+
+func TestRadixChunkedPair5Scatter_ReusesOpenCursorsAcrossChunks(t *testing.T) {
+	if !radixNativeLE {
+		t.Skip("little-endian dense pair5 fast path test")
+	}
+	const numParts = 16
+	const shift = uint(60) // 64 - log2(16)
+	const nRows = 128
+	k0s := make([]int64, nRows)
+	k1s := make([]int64, nRows)
+	v0s := make([]int64, nRows)
+	v1s := make([]int64, nRows)
+	for i := 0; i < nRows; i++ {
+		// Consecutive runs of 2 identical keys exercise RLE coalescing too.
+		k0s[i] = int64(i / 2)
+		k1s[i] = int64((i / 2) * 3)
+		v0s[i] = int64(i + 1)
+		v1s[i] = int64((i + 1) * 10)
+	}
+	batch := &collections.ProjectedColumnBatch{
+		Rows: nRows,
+		Columns: []collections.ProjectedColumnSlice{
+			{Name: "k0", Kind: collections.ProjectedColumnInt64, Int64s: k0s},
+			{Name: "k1", Kind: collections.ProjectedColumnInt64, Int64s: k1s},
+			{Name: "v0", Kind: collections.ProjectedColumnInt64, Int64s: v0s},
+			{Name: "v1", Kind: collections.ProjectedColumnInt64, Int64s: v1s},
+		},
+	}
+
+	cp := &CompiledPlan{opts: QueryOptions{NullSemantics: NullSemanticsSQL}}
+
+	for _, rle := range []bool{false, true} {
+		name := "fixed5U64"
+		if rle {
+			name = "rle5U64"
+		}
+		t.Run(name, func(t *testing.T) {
+			store := newRadixSpillStore(numParts, 64<<20, t.TempDir())
+			defer store.Close()
+			st := acquireRadixPhase1Staging(numParts, 4096)
+			w := &radixPhase1Worker{staging: st, bufs: st.bufs, counts: st.counts}
+			defer w.release()
+
+			plan := &radixGroupByPlan{
+				shape:         radixShapeInt64Pair,
+				numIntKeys:    2,
+				intKeys:       [2]radixIntKeySource{{colSlot: 0}, {colSlot: 1}},
+				packHashMask:  true,
+				keyOffset:     8,
+				fixedBytes:    40,
+				valInputCount: 2,
+				aggInputs: []radixAggInput{
+					{colSlot: 2, needVal: true, valPos: 0},
+					{colSlot: 3, needVal: true, valPos: 1},
+				},
+				aggs: []radixAggSpec{
+					{op: AggCountStar, inputIdx: -1, valPos: -1, wireBytes: 8},
+					{op: AggSum, inputIdx: 0, valPos: 0, wireBytes: 24},
+					{op: AggAvg, inputIdx: 1, valPos: 1, wireBytes: 24},
+				},
+				fastValPos: [4]int{-1, 0, 1, -1},
+			}
+			if rle {
+				plan.aggFastKind = radixAggFastCountStar2IntSumAvg
+				plan.preAggFixedBytes = 80
+				plan.preAggBit = 1 << 5
+				plan.supportsLocalPreAgg = true
+			}
+			prep := radixBatchComputedLUTs{prepared: true, deferRawI64Sync: true}
+			var firstPtr uintptr
+			for off := 0; off < nRows; off += 16 {
+				chunk := make([]int, 16)
+				for j := range chunk {
+					chunk[j] = off + j
+				}
+				if err := cp.partitionBatchRadixWithLUTs(context.Background(), plan, batch, w, store, shift, numParts, false, 0, true, chunk, nil, &prep); err != nil {
+					t.Fatalf("partitionBatch chunk %d: %v", off, err)
+				}
+				if rle {
+					if prep.pair5VarCursors == nil {
+						t.Fatalf("expected pair5VarCursors to remain open after chunk %d", off)
+					}
+					ptr := uintptr(unsafe.Pointer(unsafe.SliceData(prep.pair5VarCursors)))
+					if firstPtr == 0 {
+						firstPtr = ptr
+					} else if ptr != firstPtr {
+						t.Fatalf("pair5VarCursors re-initialized across chunks")
+					}
+				} else {
+					if prep.pair5Cursors == nil {
+						t.Fatalf("expected pair5Cursors to remain open after chunk %d", off)
+					}
+					ptr := uintptr(unsafe.Pointer(unsafe.SliceData(prep.pair5Cursors)))
+					if firstPtr == 0 {
+						firstPtr = ptr
+					} else if ptr != firstPtr {
+						t.Fatalf("pair5Cursors re-initialized across chunks")
+					}
+				}
+			}
+			prep.syncOpenScatterCursors(w)
+			if prep.pair5Cursors != nil || prep.pair5VarCursors != nil {
+				t.Fatalf("expected open pair cursors cleared after syncOpenScatterCursors")
+			}
+			if err := w.flushAll(store); err != nil {
+				t.Fatalf("flushAll: %v", err)
+			}
+			var totalGroups int
+			var totalCount, totalSum0, totalSum1 int64
+			for p := 0; p < numParts; p++ {
+				if store.PartitionRowCount(p) == 0 {
+					continue
+				}
+				tbl, err := newRadixPartTable(plan, 0, 64, 0, NullSemanticsSQL, false)
+				if err != nil {
+					t.Fatalf("newRadixPartTable: %v", err)
+				}
+				var scratch []byte
+				if err := store.ForEachChunk(p, &scratch, func(ch []byte) error {
+					return tbl.consumeChunk(context.Background(), ch)
+				}); err != nil {
+					t.Fatalf("consumeChunk part %d: %v", p, err)
+				}
+				totalGroups += tbl.count
+				for i := 0; i < tbl.count; i++ {
+					totalCount += tbl.aggs[i*3+0].count
+					totalSum0 += tbl.aggs[i*3+1].i64
+					totalSum1 += tbl.aggs[i*3+2].i64
+				}
+			}
+			wantSum0 := int64(nRows * (nRows + 1) / 2)
+			if totalGroups != nRows/2 || totalCount != nRows || totalSum0 != wantSum0 || totalSum1 != wantSum0*10 {
+				t.Fatalf("got (groups=%d, count=%d, sum0=%d, sum1=%d), want (%d, %d, %d, %d)",
+					totalGroups, totalCount, totalSum0, totalSum1, nRows/2, nRows, wantSum0, wantSum0*10)
+			}
+		})
+	}
+}

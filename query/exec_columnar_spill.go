@@ -37,10 +37,10 @@ const (
 // radixSpillTestHooks provides optional deterministic test instrumentation
 // (only mutated by single-threaded unit tests in exec_columnar_radix_groupby_test.go).
 type radixSpillTestHooks struct {
-	forcePartitions  int // if > 0 and power-of-two, override partition count
-	forceSampleParts int // if > 0, override sampled-partition count M for unordered LIMIT
-	forceL2SubParts  int // if > 0 and power-of-two, force Phase-2 L2 sub-partition count; if < 0, disable L2 sub-split
-	forceDisable     bool
+	forcePartitions       int // if > 0 and power-of-two, override partition count
+	forceSampleParts      int // if > 0, override sampled-partition count M for unordered LIMIT
+	forceL2SubParts       int // if > 0 and power-of-two, force Phase-2 L2 sub-partition count; if < 0, disable L2 sub-split
+	forceDisable          bool
 	onSpillDir            func(dir string)
 	onComplete            func(stats radixExecTelemetry)
 	onCombinedLUTFallback func()
